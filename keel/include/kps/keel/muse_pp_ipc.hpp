@@ -3,8 +3,11 @@
 //
 // Pure-POSIX multi-process pipeline-parallel (PP) IPC transport over /dev/shm.
 // Isolates each GPU stage in its own OS process (with ZE_AFFINITY_MASK set before
-// driver init) so the coordinator never loads libze and sibling stages cannot
-// trigger cross-device driver probing or teardown hangs on a faulted GPU.
+// driver init on Catalyst-ZE, or clean post-exec CUDA context creation on Catalyst-CUDA)
+// so the coordinator never loads libze/libcuda and sibling stages cannot trigger
+// cross-device driver probing or teardown hangs on a faulted GPU.
+// Note: Uses POSIX shm_open/mmap/fork/execv (/proc/self/exe on Linux & WSL2);
+// native Win32 IPC is not supported.
 
 #pragma once
 
@@ -176,47 +179,10 @@ inline void pp_copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexce
   dst[n] = '\0';
 }
 
-inline bool parse_pci_bdf_tuple(std::string_view s, uint32_t out[4]) noexcept {
-  s = trim_ascii(s);
-  // Accept "0000:05:00.0" or shorthand "05:00.0".
-  auto parse_hex = [](std::string_view sv, uint32_t& val) noexcept -> bool {
-    if (sv.empty() || sv.size() > 8u) return false;
-    uint32_t acc = 0;
-    for (char c : sv) {
-      uint32_t d = 0;
-      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
-      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
-      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
-      else return false;
-      acc = (acc << 4) | d;
-    }
-    val = acc;
-    return true;
-  };
-  const size_t dot = s.rfind('.');
-  if (dot == std::string_view::npos) return false;
-  if (!parse_hex(s.substr(dot + 1u), out[3])) return false;
-  const std::string_view head = s.substr(0u, dot);
-  const size_t c1 = head.rfind(':');
-  if (c1 == std::string_view::npos) return false;
-  if (!parse_hex(head.substr(c1 + 1u), out[2])) return false;
-  const std::string_view head2 = head.substr(0u, c1);
-  const size_t c0 = head2.rfind(':');
-  if (c0 == std::string_view::npos) {
-    out[0] = 0u;
-    return parse_hex(head2, out[1]);
-  }
-  return parse_hex(head2.substr(0u, c0), out[0]) &&
-         parse_hex(head2.substr(c0 + 1u), out[1]);
-}
-
-[[nodiscard]] inline bool pp_bdf_equal(std::string_view a, std::string_view b) noexcept {
-  uint32_t ta[4]{}, tb[4]{};
-  if (parse_pci_bdf_tuple(a, ta) && parse_pci_bdf_tuple(b, tb)) {
-    return ta[0] == tb[0] && ta[1] == tb[1] && ta[2] == tb[2] && ta[3] == tb[3];
-  }
-  return trim_ascii(a) == trim_ascii(b);
-}
+enum class PpSpawnBackend : uint8_t {
+  CatalystZe = 0,
+  CatalystCuda = 1,
+};
 
 // Enumerates Intel DRM render nodes in ascending PCI BDF order (matching
 // ZE_ENABLE_PCI_ID_DEVICE_ORDER=1) without initializing libze in the coordinator.
@@ -722,19 +688,32 @@ class PpIpcCoordinator {
     return true;
   }
 
-  // Spawns all N workers via fork()+execv() with isolated ZE_AFFINITY_MASK ordinals.
+  // Spawns all N workers via fork()+execv() (safe because the coordinator never
+  // initializes libze or libcuda). On Catalyst-ZE each worker is isolated via
+  // ZE_AFFINITY_MASK; on Catalyst-CUDA each worker selects its ordinal or PCIe BDF
+  // via cuDeviceGet / cuDeviceGetByPCIBusId after execv().
   bool spawn_exec_workers(
       const std::vector<MusePpStageSpec>& specs,
       const std::vector<std::string>& base_argv,
-      std::string& err) {
+      std::string& err,
+      PpSpawnBackend backend = PpSpawnBackend::CatalystZe) {
     if (!shm_.valid() || static_cast<int32_t>(specs.size()) != n_stages_) {
       err = "PP IPC: init_shm must be called before spawn_exec_workers";
       return false;
     }
     std::vector<int32_t> ordinals(static_cast<size_t>(n_stages_), -1);
-    for (int32_t si = 0; si < n_stages_; ++si) {
-      if (!resolve_pci_bdf_to_ze_ordinal(specs[static_cast<size_t>(si)].pci_bdf, ordinals[si], err)) {
-        return false;
+    if (backend == PpSpawnBackend::CatalystZe) {
+      for (int32_t si = 0; si < n_stages_; ++si) {
+        if (!resolve_pci_bdf_to_ze_ordinal(specs[static_cast<size_t>(si)].pci_bdf, ordinals[si], err)) {
+          return false;
+        }
+      }
+    } else {
+      for (int32_t si = 0; si < n_stages_; ++si) {
+        PpCudaDeviceSpec cspec{};
+        if (!parse_pp_cuda_device_spec(specs[static_cast<size_t>(si)].pci_bdf, cspec, err)) {
+          return false;
+        }
       }
     }
     std::vector<std::string> exec_args = base_argv;
@@ -758,8 +737,12 @@ class PpIpcCoordinator {
         return false;
       }
       if (pid == 0) {
-        ::setenv("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1", 1);
-        ::setenv("ZE_AFFINITY_MASK", ord_str.c_str(), 1);
+        if (backend == PpSpawnBackend::CatalystZe) {
+          ::setenv("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1", 1);
+          ::setenv("ZE_AFFINITY_MASK", ord_str.c_str(), 1);
+        } else {
+          ::setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
+        }
         ::execv("/proc/self/exe", cargv.data());
         ::dprintf(STDERR_FILENO, "PP IPC: execv(/proc/self/exe) failed: %s\n", std::strerror(errno));
         ::_exit(127);

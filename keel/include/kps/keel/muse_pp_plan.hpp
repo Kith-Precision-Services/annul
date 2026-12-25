@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <span>
 #include <string>
@@ -73,6 +74,127 @@ inline bool parse_pp_devices(
     out.emplace_back(tok);
     if (comma == std::string_view::npos) break;
     pos = comma + 1;
+  }
+  return true;
+}
+
+inline bool parse_pci_bdf_tuple(std::string_view s, uint32_t out[4]) noexcept {
+  s = trim_ascii(s);
+  // Accept "0000:05:00.0" or shorthand "05:00.0".
+  auto parse_hex = [](std::string_view sv, uint32_t& val) noexcept -> bool {
+    if (sv.empty() || sv.size() > 8u) return false;
+    uint32_t acc = 0;
+    for (char c : sv) {
+      uint32_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+      else return false;
+      acc = (acc << 4) | d;
+    }
+    val = acc;
+    return true;
+  };
+  const size_t dot = s.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  if (!parse_hex(s.substr(dot + 1u), out[3])) return false;
+  const std::string_view head = s.substr(0u, dot);
+  const size_t c1 = head.rfind(':');
+  if (c1 == std::string_view::npos) return false;
+  if (!parse_hex(head.substr(c1 + 1u), out[2])) return false;
+  const std::string_view head2 = head.substr(0u, c1);
+  const size_t c0 = head2.rfind(':');
+  if (c0 == std::string_view::npos) {
+    out[0] = 0u;
+    return parse_hex(head2, out[1]);
+  }
+  return parse_hex(head2.substr(0u, c0), out[0]) &&
+         parse_hex(head2.substr(c0 + 1u), out[1]);
+}
+
+[[nodiscard]] inline bool pp_bdf_equal(std::string_view a, std::string_view b) noexcept {
+  uint32_t ta[4]{}, tb[4]{};
+  if (parse_pci_bdf_tuple(a, ta) && parse_pci_bdf_tuple(b, tb)) {
+    return ta[0] == tb[0] && ta[1] == tb[1] && ta[2] == tb[2] && ta[3] == tb[3];
+  }
+  return trim_ascii(a) == trim_ascii(b);
+}
+
+inline bool format_canonical_pci_bdf(std::string_view s, std::string& out_bdf) {
+  out_bdf.clear();
+  uint32_t t[4]{};
+  if (!parse_pci_bdf_tuple(s, t)) return false;
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", t[0], t[1], t[2], t[3]);
+  out_bdf = buf;
+  return true;
+}
+
+enum class PpCudaDeviceKind : uint8_t {
+  Invalid = 0,
+  Ordinal = 1,
+  PciBdf = 2,
+};
+
+struct PpCudaDeviceSpec {
+  PpCudaDeviceKind kind = PpCudaDeviceKind::Invalid;
+  int32_t ordinal = -1;
+  std::string canonical_bdf;
+};
+
+// Parses a Catalyst-CUDA --pp-devices entry: either a non-negative integer GPU
+// ordinal ("0", "1") or a PCIe BDF ("01:00.0" or "0000:01:00.0").
+inline bool parse_pp_cuda_device_spec(
+    std::string_view raw,
+    PpCudaDeviceSpec& out,
+    std::string& err) {
+  out = {};
+  const std::string_view sv = trim_ascii(raw);
+  if (sv.empty()) {
+    err = "PP CUDA: empty device selector";
+    return false;
+  }
+  bool all_digits = true;
+  for (char ch : sv) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    int64_t val = 0;
+    for (char ch : sv) {
+      val = val * 10 + (ch - '0');
+      if (val > 1024) {
+        err = "PP CUDA: device ordinal out of range: " + std::string(sv);
+        return false;
+      }
+    }
+    out.kind = PpCudaDeviceKind::Ordinal;
+    out.ordinal = static_cast<int32_t>(val);
+    return true;
+  }
+  std::string canon;
+  if (format_canonical_pci_bdf(sv, canon)) {
+    out.kind = PpCudaDeviceKind::PciBdf;
+    out.canonical_bdf = std::move(canon);
+    return true;
+  }
+  err = "PP CUDA: invalid device selector '" + std::string(sv) +
+        "' (expected numeric ordinal like '0' or PCIe BDF like '01:00.0' / '0000:01:00.0')";
+  return false;
+}
+
+inline bool validate_pp_cuda_devices(
+    const std::vector<std::string>& devices,
+    std::string& err) {
+  if (devices.size() < 2u) {
+    err = "PP CUDA: requires at least 2 devices in --pp-devices";
+    return false;
+  }
+  for (const auto& d : devices) {
+    PpCudaDeviceSpec spec{};
+    if (!parse_pp_cuda_device_spec(d, spec, err)) return false;
   }
   return true;
 }

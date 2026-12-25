@@ -586,12 +586,85 @@ void test_all_bounce_pipelines() {
   std::printf("[PASS] OffloadBounceCoordinator async pipeline tests (K=3/2/1, B=3/2/1, fused lookahead, loops, abort recovery)\n");
 }
 
+void test_cuda_device_spec_selection() {
+  std::string err;
+  ParsedCudaDeviceSpec p{};
+  assert(parse_cuda_device_spec("0", p, err) && p.is_ordinal && !p.is_pci_bdf && p.ordinal == 0);
+  assert(parse_cuda_device_spec(" 1 ", p, err) && p.is_ordinal && p.ordinal == 1);
+  assert(parse_cuda_device_spec("01:00.0", p, err) && p.is_pci_bdf && p.canonical_bdf == "0000:01:00.0");
+  assert(parse_cuda_device_spec("0000:02:00.0", p, err) && p.is_pci_bdf && p.canonical_bdf == "0000:02:00.0");
+  assert(!parse_cuda_device_spec("", p, err));
+  assert(!parse_cuda_device_spec("-1", p, err));
+  assert(!parse_cuda_device_spec("gpu0", p, err));
+  assert(cuda_pci_bdf_matches("0000:01:00.0", "01:00.0"));
+  assert(cuda_pci_bdf_matches("0000:0A:00.0", "0000:0a:00.0"));
+  assert(!cuda_pci_bdf_matches("0000:01:00.0", "0000:02:00.0"));
+
+  // Mock 2-GPU dual-RTX-3080 system: dev 10 @ 0000:01:00.0, dev 20 @ 0000:02:00.0.
+  const std::vector<std::pair<CUdevice, std::string>> gpus = {
+      {10, "0000:01:00.0"},
+      {20, "0000:02:00.0"},
+  };
+  auto get_dev = [&](int ord, CUdevice& d) -> bool {
+    if (ord < 0 || ord >= static_cast<int>(gpus.size())) return false;
+    d = gpus[static_cast<size_t>(ord)].first;
+    return true;
+  };
+  auto get_bdf = [&](CUdevice d, std::string& b) -> bool {
+    for (const auto& g : gpus) {
+      if (g.first == d) { b = g.second; return true; }
+    }
+    return false;
+  };
+  auto get_by_bdf_ok = [&](const std::string& canon, CUdevice& d) -> bool {
+    for (const auto& g : gpus) {
+      if (cuda_pci_bdf_matches(g.second, canon)) { d = g.first; return true; }
+    }
+    return false;
+  };
+  auto get_by_bdf_unavail = [&](const std::string&, CUdevice&) -> bool { return false; };
+
+  CUdevice dev = 0;
+  int ord = -1;
+  std::string bdf;
+
+  // 1. Numeric ordinals "0" and "1".
+  assert(select_cuda_device_by_spec(2, 0, "0", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(dev == 10 && ord == 0 && bdf == "0000:01:00.0");
+  assert(select_cuda_device_by_spec(2, 0, "1", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(dev == 20 && ord == 1 && bdf == "0000:02:00.0");
+  // Out-of-range ordinal in PP spec MUST fail loudly (never silently clamp to GPU 0!).
+  assert(!select_cuda_device_by_spec(2, 0, "2", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(err.find("out of range") != std::string::npos);
+
+  // 2. PCIe BDF selection via cuDeviceGetByPCIBusId (full + shorthand).
+  assert(select_cuda_device_by_spec(2, 0, "02:00.0", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(dev == 20 && ord == 1 && bdf == "0000:02:00.0");
+  assert(select_cuda_device_by_spec(2, 0, "0000:01:00.0", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(dev == 10 && ord == 0 && bdf == "0000:01:00.0");
+
+  // 3. PCIe BDF fallback scan via cuDeviceGetPCIBusId when cuDeviceGetByPCIBusId is absent/fails.
+  assert(select_cuda_device_by_spec(2, 0, "02:00.0", get_by_bdf_unavail, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(dev == 20 && ord == 1 && bdf == "0000:02:00.0");
+
+  // 4. Unknown BDF fails loudly.
+  assert(!select_cuda_device_by_spec(2, 0, "09:00.0", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(err.find("not found") != std::string::npos);
+
+  // 5. Empty device_spec preserves legacy single-GPU fallback_ordinal clamping.
+  assert(select_cuda_device_by_spec(2, 5, "", get_by_bdf_ok, get_dev, get_bdf, dev, ord, bdf, err));
+  assert(dev == 10 && ord == 0 && bdf == "0000:01:00.0");
+
+  std::printf("[PASS] Catalyst-CUDA ordinal & PCIe BDF device selection tests\n");
+}
+
 }  // namespace
 
 int main() {
   test_cubin_abi_preflight();
   test_pinned_quota_demotion_and_stepdown();
   test_all_bounce_pipelines();
-  std::printf("[ALL PASS] Catalyst-CUDA WSL2 cubin ABI pre-flight + pinned bounce-buffer offload tests passed!\n");
+  test_cuda_device_spec_selection();
+  std::printf("[ALL PASS] Catalyst-CUDA WSL2 + PP device selection tests passed!\n");
   return 0;
 }

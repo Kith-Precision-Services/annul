@@ -48,6 +48,13 @@
 #define ANNUL_MUSE_HAS_GPU 0
 #endif
 
+#if (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+#define ANNUL_MUSE_HAS_PP_GPU 1
+#else
+#define ANNUL_MUSE_HAS_PP_GPU 0
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -321,6 +328,7 @@ enum class MusePrefillShadowMode : uint8_t {
 struct MuseInitOptions {
   int32_t device_ordinal = 0;
   std::string ze_pci_bdf;
+  std::string cuda_device_spec;    // Optional Catalyst-CUDA device selector: ordinal ("0") or PCIe BDF ("01:00.0")
   int32_t max_ctx = 131072;
   int32_t max_batch = 512;
   bool auto_max_batch_uma = false; // Auto-promote max_batch -> 2048 ONLY on large UMA AQL hosts (>=40 GiB RAM), never discrete VRAM
@@ -372,7 +380,7 @@ struct MuseInitOptions {
   int32_t gpu_layers = -1;      // -1 = auto (all resident on UMA or when VRAM fits; discrete CUDA budgets automatically), >=0 = exact resident prefix count
   int32_t prefetch_layers = 3;  // Async H2D lookahead staging ring slots for offloaded CUDA layers (default 3, clamped 1..4; ring uses 2..4 when >=2 layers offloaded)
   // Optional asymmetric pipeline-parallel (PP) stage settings (empty pp_devices = single-GPU).
-  std::vector<std::string> pp_devices;  // Ordered PCI BDFs for stages [0 .. N-1]
+  std::vector<std::string> pp_devices;  // Ordered PCI BDFs (ZE) or ordinals/PCI BDFs (CUDA) for stages [0 .. N-1]
   std::vector<int32_t> pp_layers;       // Layer counts per stage summing to arch.n_layers
   bool pp_expect_dflash2 = false;       // Hint for auto PP split when DFlash-2 assistant loads after init()
   int32_t pp_layer_start = 0;           // Internal stage slice start (inclusive)
@@ -1215,11 +1223,11 @@ class MuseGlimmerEngine {
       int32_t stage_idx,
       const std::filesystem::path& model_dir,
       std::string& err) {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
     return run_pp_worker_loop_gpu(base_opts, shm_name, stage_idx, model_dir, err);
 #else
     (void)base_opts; (void)shm_name; (void)stage_idx; (void)model_dir;
-    err = "MuseGlimmerEngine: PP worker requires Catalyst-ZE backend";
+    err = "MuseGlimmerEngine: PP worker requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
   }
@@ -1240,16 +1248,19 @@ class MuseGlimmerEngine {
         err = "MuseGlimmerEngine: runtime LoRAs are not yet supported with pipeline parallelism";
         return false;
       }
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-      // Coordinator never loads libze or calls zeInit; each stage runs in its own
-      // ZE_AFFINITY_MASK-isolated child process spawned during load_model_dir_pp().
+#if ANNUL_MUSE_HAS_PP_GPU
+      // Coordinator never loads libze/libcuda or calls driver init; each stage runs in
+      // its own isolated child process spawned via fork()+execv() during load_model_dir_pp().
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (!muse_pp::validate_pp_cuda_devices(opts_.pp_devices, err)) return false;
+#endif
       bool dummy_swa = false;
       std::vector<uint8_t> dummy_hi;
       if (!parse_muse_kv_blendq_spec(opts_.kv_blendq, -1, dummy_swa, dummy_hi, err)) return false;
       initialized_ = true;
       return true;
 #else
-      err = "MuseGlimmerEngine: pipeline parallelism currently requires Catalyst-ZE backend";
+      err = "MuseGlimmerEngine: pipeline parallelism requires Catalyst-ZE or Catalyst-CUDA backend";
       return false;
 #endif
     }
@@ -1316,7 +1327,7 @@ class MuseGlimmerEngine {
     }
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     cuda_ = std::make_unique<catalyst_cuda::CudaRuntime>();
-    if (!cuda_->init(std::max(0, opts_.device_ordinal), err)) {
+    if (!cuda_->init(std::max(0, opts_.device_ordinal), err, opts_.cuda_device_spec)) {
       cuda_.reset();
       return false;
     }
@@ -4311,7 +4322,7 @@ class MuseGlimmerEngine {
         all_reqs, sampling, max_rounds, verify_bucket, complete_fn, out_total_tokens, err);
 #else
     (void)all_reqs; (void)sampling; (void)max_rounds; (void)verify_bucket; (void)complete_fn;
-    err = "MuseGlimmerEngine: run_pp_dflash2_cohort_ring requires Catalyst-ZE backend";
+    err = "MuseGlimmerEngine: run_pp_dflash2_cohort_ring requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
   }
@@ -4355,7 +4366,7 @@ class MuseGlimmerEngine {
 #else
     (void)slot_ids; (void)init_tokens; (void)max_rounds; (void)want_logits;
     (void)want_sparse; (void)resume_sampled; (void)complete_fn;
-    err = "MuseGlimmerEngine: run_pp_cohort_ring requires Catalyst-ZE backend";
+    err = "MuseGlimmerEngine: run_pp_cohort_ring requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
   }
@@ -4399,7 +4410,7 @@ class MuseGlimmerEngine {
     return ok;
 #else
     (void)slot_ids; (void)io_tokens; (void)steps;
-    err = "MuseGlimmerEngine: decode_pp_ring_steps requires Catalyst-ZE backend";
+    err = "MuseGlimmerEngine: decode_pp_ring_steps requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
   }
@@ -8780,27 +8791,34 @@ class MuseGlimmerEngine {
     ifs.read(reinterpret_cast<char*>(slab_sizes.data()), static_cast<std::streamsize>(slab_sizes.size() * sizeof(uint64_t)));
     if (!ifs) { err = "muse_target.amuse truncated metadata"; return false; }
 
+#if ANNUL_MUSE_HAS_PP_GPU
+    const bool pp_slice =
+        (opts_.pp_layer_end >= 0 || !opts_.pp_has_embed || !opts_.pp_has_lm_head);
+#endif
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     cleanup_cuda_offload_state();
-    std::vector<size_t> amuse_layer_bytes(static_cast<size_t>(arch.n_layers), 0u);
-    for (int32_t l = 0; l < arch.n_layers; ++l) {
-      size_t lb = 0u;
-      for (size_t j = 0; j < 8u; ++j) {
-        lb = align_up(lb, 256u) + static_cast<size_t>(metas[3u + static_cast<size_t>(l) * 8u + j].bytes);
-      }
-      amuse_layer_bytes[static_cast<size_t>(l)] = align_up(lb, 256u);
-    }
-    const size_t amuse_global_bytes =
-        align_up(static_cast<size_t>(metas[0].bytes), 256u) +
-        align_up(static_cast<size_t>(metas[1].bytes), 256u) +
-        align_up(static_cast<size_t>(metas[2].bytes), 256u) +
-        ((arch.vocab_size >= opts_.lm_head_shortlist_min_vocab) ? (32ull << 20) : 0u);
     int32_t amuse_gpu_layers = arch.n_layers;
     int32_t amuse_ring_slots = 0;
     size_t amuse_slot_bytes = 0u;
-    resolve_cuda_offload_plan(arch, amuse_layer_bytes, /*is_mixa=*/false, amuse_global_bytes,
-                              amuse_gpu_layers, amuse_ring_slots, amuse_slot_bytes);
-    if (amuse_gpu_layers < arch.n_layers) {
+    std::vector<size_t> amuse_layer_bytes;
+    if (!pp_slice) {
+      amuse_layer_bytes.assign(static_cast<size_t>(arch.n_layers), 0u);
+      for (int32_t l = 0; l < arch.n_layers; ++l) {
+        size_t lb = 0u;
+        for (size_t j = 0; j < 8u; ++j) {
+          lb = align_up(lb, 256u) + static_cast<size_t>(metas[3u + static_cast<size_t>(l) * 8u + j].bytes);
+        }
+        amuse_layer_bytes[static_cast<size_t>(l)] = align_up(lb, 256u);
+      }
+      const size_t amuse_global_bytes =
+          align_up(static_cast<size_t>(metas[0].bytes), 256u) +
+          align_up(static_cast<size_t>(metas[1].bytes), 256u) +
+          align_up(static_cast<size_t>(metas[2].bytes), 256u) +
+          ((arch.vocab_size >= opts_.lm_head_shortlist_min_vocab) ? (32ull << 20) : 0u);
+      resolve_cuda_offload_plan(arch, amuse_layer_bytes, /*is_mixa=*/false, amuse_global_bytes,
+                                amuse_gpu_layers, amuse_ring_slots, amuse_slot_bytes);
+    }
+    if (!pp_slice && amuse_gpu_layers < arch.n_layers) {
       const unsigned n_threads =
           std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
       dev_layers_.assign(static_cast<size_t>(arch.n_layers), DevLayer{});
@@ -8929,10 +8947,8 @@ class MuseGlimmerEngine {
       }
     } else
 #endif
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-    const bool pp_slice_ze =
-        (opts_.pp_layer_end >= 0 || !opts_.pp_has_embed || !opts_.pp_has_lm_head);
-    if (pp_slice_ze) {
+#if ANNUL_MUSE_HAS_PP_GPU
+    if (pp_slice) {
       const int32_t pp_ls = std::max<int32_t>(0, opts_.pp_layer_start);
       const int32_t pp_le = (opts_.pp_layer_end >= 0) ? opts_.pp_layer_end : arch.n_layers;
       if (pp_ls >= pp_le || pp_le > arch.n_layers) {
@@ -8940,6 +8956,10 @@ class MuseGlimmerEngine {
               std::to_string(pp_le) + ")";
         return false;
       }
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      const unsigned n_threads =
+          std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+#endif
       auto owns_item = [&](size_t iidx) -> bool {
         if (iidx == 0u) return opts_.pp_has_embed;
         if (iidx == 1u || iidx == 2u) return opts_.pp_has_lm_head;
@@ -8984,6 +9004,15 @@ class MuseGlimmerEngine {
         if (!ifs) { err = "amuse: truncated slab data"; return false; }
         for (size_t iidx : items_in_slab[sidx]) {
           const auto& m = metas[iidx];
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          if (m.kind == static_cast<uint32_t>(PackKind::MatrixHad128S4H75)) {
+            if (!repack_had128s4_inter_inplace_host(
+                    file_slab.data() + m.slab_off, static_cast<size_t>(m.sc_off),
+                    m.rows, m.cols, m.sc_stride, n_threads, err)) {
+              return false;
+            }
+          }
+#endif
           if (iidx == 2u && m.kind == static_cast<uint32_t>(PackKind::MatrixQ8)) {
             if (!init_lm_head_shortlist_from_q8_host(
                     file_slab.data() + m.slab_off, static_cast<size_t>(m.sc_off),
@@ -9035,6 +9064,11 @@ class MuseGlimmerEngine {
           k += 8u;
         }
       }
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      cuda_gpu_layers_resident_ = pp_le - pp_ls;
+      cuda_gpu_layers_offloaded_ = 0;
+      cuda_offload_active_ = false;
+#endif
     } else
 #endif
     {
@@ -9519,37 +9553,44 @@ class MuseGlimmerEngine {
 
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     cleanup_cuda_offload_state();
-    // Upload global tensors (embed, final_norm, lm_head + shortlist) first so free VRAM query is exact.
-    if (!upload_mixa_job_range(0u, global_jobs_end)) return false;
+    const bool pp_slice_cuda =
+        (opts_.pp_layer_end >= 0 || !opts_.pp_has_embed || !opts_.pp_has_lm_head);
     int32_t mixa_gpu_layers = arch.n_layers;
     int32_t mixa_ring_slots = 0;
     size_t mixa_slot_bytes = 0u;
-    resolve_cuda_offload_plan(arch, layer_slab_bytes, /*is_mixa=*/true, /*extra_prealloc=*/0u,
-                              mixa_gpu_layers, mixa_ring_slots, mixa_slot_bytes);
-    const size_t resident_jobs_end =
-        (mixa_gpu_layers > 0) ? layer_job_end[static_cast<size_t>(mixa_gpu_layers - 1)] : global_jobs_end;
-    if (resident_jobs_end > global_jobs_end) {
-      if (!upload_mixa_job_range(global_jobs_end, resident_jobs_end)) return false;
-    }
-    if (mixa_gpu_layers < arch.n_layers) {
-      offload_host_slabs_.resize(static_cast<size_t>(arch.n_layers));
-      offload_host_slab_bytes_.assign(static_cast<size_t>(arch.n_layers), 0u);
-      for (int32_t l = mixa_gpu_layers; l < arch.n_layers; ++l) {
-        const size_t lb = std::max<size_t>(256u, layer_slab_bytes[static_cast<size_t>(l)]);
-        if (!alloc_offload_host_slab_cuda(l, lb, err)) {
-          cleanup_cuda_offload_state();
-          return false;
+    if (pp_slice_cuda) {
+      // PP worker owns [pp_ls, pp_le) resident in VRAM with full CUDA Graphs enabled.
+      if (!upload_mixa_job_range(0u, jobs.size())) return false;
+    } else {
+      // Upload global tensors (embed, final_norm, lm_head + shortlist) first so free VRAM query is exact.
+      if (!upload_mixa_job_range(0u, global_jobs_end)) return false;
+      resolve_cuda_offload_plan(arch, layer_slab_bytes, /*is_mixa=*/true, /*extra_prealloc=*/0u,
+                                mixa_gpu_layers, mixa_ring_slots, mixa_slot_bytes);
+      const size_t resident_jobs_end =
+          (mixa_gpu_layers > 0) ? layer_job_end[static_cast<size_t>(mixa_gpu_layers - 1)] : global_jobs_end;
+      if (resident_jobs_end > global_jobs_end) {
+        if (!upload_mixa_job_range(global_jobs_end, resident_jobs_end)) return false;
+      }
+      if (mixa_gpu_layers < arch.n_layers) {
+        offload_host_slabs_.resize(static_cast<size_t>(arch.n_layers));
+        offload_host_slab_bytes_.assign(static_cast<size_t>(arch.n_layers), 0u);
+        for (int32_t l = mixa_gpu_layers; l < arch.n_layers; ++l) {
+          const size_t lb = std::max<size_t>(256u, layer_slab_bytes[static_cast<size_t>(l)]);
+          if (!alloc_offload_host_slab_cuda(l, lb, err)) {
+            cleanup_cuda_offload_state();
+            return false;
+          }
+          uint8_t* hptr = offload_host_slabs_[static_cast<size_t>(l)].bytes();
+          std::memset(hptr, 0, lb);
+          size_t off = 0u;
+          for (size_t ji = layer_job_begin[static_cast<size_t>(l)]; ji < layer_job_end[static_cast<size_t>(l)]; ++ji) {
+            off = align_up(off, 256u);
+            pack_one_mixa_job(jobs[ji], hptr + off, kCudaOffloadTempBase + off);
+            off += jobs[ji].bytes;
+          }
+          offload_host_slab_bytes_[static_cast<size_t>(l)] = lb;
+          offload_host_total_bytes_ += lb;
         }
-        uint8_t* hptr = offload_host_slabs_[static_cast<size_t>(l)].bytes();
-        std::memset(hptr, 0, lb);
-        size_t off = 0u;
-        for (size_t ji = layer_job_begin[static_cast<size_t>(l)]; ji < layer_job_end[static_cast<size_t>(l)]; ++ji) {
-          off = align_up(off, 256u);
-          pack_one_mixa_job(jobs[ji], hptr + off, kCudaOffloadTempBase + off);
-          off += jobs[ji].bytes;
-        }
-        offload_host_slab_bytes_[static_cast<size_t>(l)] = lb;
-        offload_host_total_bytes_ += lb;
       }
     }
 #else
@@ -9597,7 +9638,7 @@ class MuseGlimmerEngine {
       }
     }
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-    if (mixa_gpu_layers < arch.n_layers) {
+    if (!pp_slice_cuda && mixa_gpu_layers < arch.n_layers) {
       for (int32_t l = mixa_gpu_layers; l < arch.n_layers; ++l) {
         capture_and_unbind_offloaded_layer_cuda(l, kCudaOffloadTempBase);
       }
@@ -9605,7 +9646,7 @@ class MuseGlimmerEngine {
         return false;
       }
     } else {
-      cuda_gpu_layers_resident_ = arch.n_layers;
+      cuda_gpu_layers_resident_ = pp_le - pp_ls;
       cuda_gpu_layers_offloaded_ = 0;
       cuda_offload_active_ = false;
     }
@@ -9876,7 +9917,9 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: mlp_sparse requires D and H divisible by 32";
       return false;
     }
-    for (const auto& dl : dev_layers_) {
+    const auto [sp_ls, sp_le] = stage_layer_bounds();
+    for (int32_t li = sp_ls; li < sp_le; ++li) {
+      const auto& dl = dev_layers_[static_cast<size_t>(li)];
       if (dl.mlp_gu.kind != DevMatKind::Mxfp4Soa || dl.mlp_down.kind != DevMatKind::Mxfp4Soa) {
         err = "MuseGlimmerEngine: mlp_sparse requires MXFP4 MLP layers";
         return false;
@@ -9923,11 +9966,12 @@ class MuseGlimmerEngine {
     };
 
     constexpr size_t kSlabCap = 2ull << 30;
-    size_t l = 0;
-    while (l < static_cast<size_t>(arch_.n_layers)) {
+    size_t l = static_cast<size_t>(sp_ls);
+    const size_t l_end = static_cast<size_t>(sp_le);
+    while (l < l_end) {
       size_t end = l;
       size_t slab_sz = 0;
-      while (end < static_cast<size_t>(arch_.n_layers) &&
+      while (end < l_end &&
              (end == l || slab_sz + layer_bytes <= kSlabCap)) {
         slab_sz += layer_bytes;
         ++end;
@@ -11749,8 +11793,16 @@ class MuseGlimmerEngine {
   }
   void update_kv_pool_limit_bytes(bool include_resident_kv) noexcept {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-    const bool is_discrete_gpu = true;
-    const int32_t min_free_mib = opts_.min_free_ram_mib;
+    const bool is_uma = (cuda_ != nullptr && cuda_->is_unified_memory());
+    const bool is_discrete_gpu = !is_uma;
+    const int32_t discrete_cap =
+        (cuda_ != nullptr && cuda_->total_vram_bytes() > 0u &&
+         cuda_->total_vram_bytes() <= (16ull << 30))
+            ? 512
+            : 2048;
+    const int32_t min_free_mib = is_uma
+        ? opts_.min_free_ram_mib
+        : std::min<int32_t>(discrete_cap, opts_.min_free_ram_mib);
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     const bool is_discrete_gpu = true;
     const int32_t min_free_mib = std::min<int32_t>(2048, opts_.min_free_ram_mib);
@@ -16210,6 +16262,8 @@ class MuseGlimmerEngine {
   struct PpPinnedBuf {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     catalyst_ze::ZeDeviceBuffer ze_buf{};
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    catalyst_cuda::CudaHostBuffer cuda_buf{};
 #endif
     std::vector<uint8_t> host_vec{};
     void* ptr = nullptr;
@@ -16245,9 +16299,12 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     return ze_->copy_h2d_copyq(
         reinterpret_cast<void*>(static_cast<uintptr_t>(dst_va)), src_pinned, bytes, err);
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return cuda_->copy_h2d(
+        reinterpret_cast<void*>(static_cast<uintptr_t>(dst_va)), src_pinned, bytes, err);
 #else
     (void)dst_va; (void)src_pinned;
-    err = "MuseGlimmerEngine: PP H2D requires Catalyst-ZE";
+    err = "MuseGlimmerEngine: PP H2D requires Catalyst-ZE or Catalyst-CUDA";
     return false;
 #endif
   }
@@ -16257,9 +16314,12 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     return ze_->copy_d2h_copyq(
         dst_pinned, reinterpret_cast<const void*>(static_cast<uintptr_t>(src_va)), bytes, err);
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return cuda_->copy_d2h(
+        dst_pinned, reinterpret_cast<const void*>(static_cast<uintptr_t>(src_va)), bytes, err);
 #else
     (void)dst_pinned; (void)src_va;
-    err = "MuseGlimmerEngine: PP D2H requires Catalyst-ZE";
+    err = "MuseGlimmerEngine: PP D2H requires Catalyst-ZE or Catalyst-CUDA";
     return false;
 #endif
   }
@@ -16276,8 +16336,17 @@ class MuseGlimmerEngine {
       return true;
     }
     return false;
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (owner && owner->cuda_ && owner->cuda_->alloc_host_pinned(bytes, out.cuda_buf, err)) {
+      out.ptr = out.cuda_buf.ptr;
+      out.size = out.cuda_buf.size;
+      std::memset(out.ptr, 0, out.size);
+      return true;
+    }
+    return false;
 #else
     (void)owner;
+    (void)err;
     out.host_vec.assign(bytes, 0u);
     out.ptr = out.host_vec.data();
     out.size = bytes;
@@ -16288,6 +16357,8 @@ class MuseGlimmerEngine {
   void pp_free_pinned_on(MuseGlimmerEngine* owner, PpPinnedBuf& buf) noexcept {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (owner && owner->ze_ && buf.ze_buf.valid()) owner->ze_->free_buffer(buf.ze_buf);
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (owner && owner->cuda_ && buf.cuda_buf.valid()) owner->cuda_->free_host_pinned(buf.cuda_buf);
 #else
     (void)owner;
 #endif
@@ -16627,15 +16698,19 @@ class MuseGlimmerEngine {
       const std::filesystem::path& model_dir,
       const MuseGlimmerArchConfig& arch,
       std::string& err) {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
     const bool is_mxfp4_amuse =
         (opts_.weight_mode == MuseWeightMode::Mxfp4 && opts_.mixa_gguf_path.empty() &&
          std::filesystem::is_regular_file(model_dir / "muse_target.amuse"));
-    if (!is_mxfp4_amuse && opts_.weight_mode != MuseWeightMode::MixA && opts_.mixa_gguf_path.empty()) {
-      err = "MuseGlimmerEngine: PP requires either Mix-A/FITQ2 GGUF (--mixa-gguf) or MXFP4 muse_target.amuse";
+    const bool is_had128s4_amuse =
+        (opts_.weight_mode == MuseWeightMode::Had128S4 && opts_.mixa_gguf_path.empty() &&
+         std::filesystem::is_regular_file(model_dir / "muse_target_had128s4.amuse"));
+    if (!is_mxfp4_amuse && !is_had128s4_amuse &&
+        opts_.weight_mode != MuseWeightMode::MixA && opts_.mixa_gguf_path.empty()) {
+      err = "MuseGlimmerEngine: PP requires Mix-A/FITQ2 GGUF (--mixa-gguf) or MXFP4/Had128S4 .amuse";
       return false;
     }
-    if (!is_mxfp4_amuse) opts_.weight_mode = MuseWeightMode::MixA;
+    if (!is_mxfp4_amuse && !is_had128s4_amuse) opts_.weight_mode = MuseWeightMode::MixA;
     arch_ = arch;
     std::vector<int32_t> resolved_pp_layers = opts_.pp_layers;
     if (resolved_pp_layers.empty()) {
@@ -16670,7 +16745,12 @@ class MuseGlimmerEngine {
       free_pp_resources_gpu();
       return false;
     }
-    if (!pp_ipc_->spawn_exec_workers(pp_specs_, opts_.pp_worker_argv, err)) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    const auto spawn_backend = muse_pp::PpSpawnBackend::CatalystCuda;
+#else
+    const auto spawn_backend = muse_pp::PpSpawnBackend::CatalystZe;
+#endif
+    if (!pp_ipc_->spawn_exec_workers(pp_specs_, opts_.pp_worker_argv, err, spawn_backend)) {
       free_pp_resources_gpu();
       return false;
     }
@@ -16704,13 +16784,13 @@ class MuseGlimmerEngine {
     return true;
 #else
     (void)model_dir; (void)arch;
-    err = "MuseGlimmerEngine: PP requires Catalyst-ZE backend";
+    err = "MuseGlimmerEngine: PP requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
   }
 
   bool load_dflash2_dir_pp_ipc(const std::filesystem::path& assistant_dir, std::string& err) {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
     const int32_t tail_si = pp_ipc_->n_stages() - 1;
     auto* tc = pp_ipc_->ctrl(tail_si);
     muse_pp::pp_copy_cstr(tc->path_arg, sizeof(tc->path_arg), assistant_dir.string());
@@ -16765,7 +16845,7 @@ class MuseGlimmerEngine {
     return true;
 #else
     (void)assistant_dir;
-    err = "MuseGlimmerEngine: PP DFlash-2 requires Catalyst-ZE backend";
+    err = "MuseGlimmerEngine: PP DFlash-2 requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
   }
@@ -17585,7 +17665,7 @@ class MuseGlimmerEngine {
     return true;
   }
 
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
   void fill_pp_worker_meta(int32_t slot_id, muse_pp::PpWorkerMeta& m) const noexcept {
     const MuseMemoryStats st = memory_stats_local();
     m.weight_bytes = static_cast<uint64_t>(st.weight_bytes);
@@ -17676,9 +17756,13 @@ class MuseGlimmerEngine {
     wopts.pp_layers.clear();
     wopts.pp_worker_shm.clear();
     wopts.pp_worker_argv.clear();
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     wopts.ze_pci_bdf = c->pci_bdf;
     wopts.ze_shared_context = nullptr;
     wopts.ze_use_dedicated_copy_queue = true;
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    wopts.cuda_device_spec = c->pci_bdf;
+#endif
     wopts.pp_layer_start = c->layer_start;
     wopts.pp_layer_end = c->layer_end;
     wopts.pp_has_embed = (c->has_embed != 0);
@@ -17691,6 +17775,7 @@ class MuseGlimmerEngine {
       w.mark_ready(false, err);
       return false;
     }
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (!catalyst_ze::detail::pci_bdf_matches(ze_->device_info().pci_bdf, c->pci_bdf)) {
       err = "PP worker stage " + std::to_string(stage_idx) + " expected PCI BDF '" +
             std::string(c->pci_bdf) + "' but ZE_AFFINITY_MASK exposed '" +
@@ -17699,9 +17784,26 @@ class MuseGlimmerEngine {
       shutdown();
       return false;
     }
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    {
+      muse_pp::PpCudaDeviceSpec dspec{};
+      std::string serr;
+      if (muse_pp::parse_pp_cuda_device_spec(c->pci_bdf, dspec, serr) &&
+          dspec.kind == muse_pp::PpCudaDeviceKind::PciBdf &&
+          !cuda_->pci_bdf().empty() &&
+          !muse_pp::pp_bdf_equal(cuda_->pci_bdf(), dspec.canonical_bdf)) {
+        err = "PP worker stage " + std::to_string(stage_idx) + " expected CUDA PCI BDF '" +
+              dspec.canonical_bdf + "' but initialized '" + cuda_->pci_bdf() + "'";
+        w.mark_ready(false, err);
+        shutdown();
+        return false;
+      }
+    }
+#endif
 
-    // Default to USM pinned host bounce buffers because pageable /dev/shm userptr DMA
-    // regresses prefill/decode throughput on Xe KMD; set ANNUL_PP_DIRECT_SHM=1 to opt in.
+    // Default to pinned host bounce buffers (USM host on Catalyst-ZE; cuMemHostAlloc on
+    // Catalyst-CUDA) because pageable /dev/shm userptr DMA regresses PCIe transfer bandwidth;
+    // set ANNUL_PP_DIRECT_SHM=1 to opt in to direct /dev/shm transfers.
     const bool direct_shm = []() {
       const char* e = std::getenv("ANNUL_PP_DIRECT_SHM");
       return (e != nullptr && e[0] == '1');
@@ -17728,7 +17830,9 @@ class MuseGlimmerEngine {
         free_worker_bounce();
         gpu_free(pp_tap_buf_);
         w.finish_cmd(seq, true);
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
         if (ze_ && ze_->device_faulted()) ::_exit(0);
+#endif
         shutdown();
         return true;
       } else if (op == muse_pp::PpIpcOpcode::LoadModel) {
@@ -17740,12 +17844,28 @@ class MuseGlimmerEngine {
                 std::string_view(reinterpret_cast<const char*>(cfg_mf.data()), cfg_mf.size()),
                 arch, op_err)) {
           ok = false;
-        } else if (opts_.weight_mode == MuseWeightMode::Mxfp4 && opts_.mixa_gguf_path.empty()) {
-          if (!mxfp4_ze_kernels_ready_) {
+        } else if ((opts_.weight_mode == MuseWeightMode::Mxfp4 ||
+                    opts_.weight_mode == MuseWeightMode::Had128S4) &&
+                   opts_.mixa_gguf_path.empty()) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+          if (opts_.weight_mode == MuseWeightMode::Mxfp4 && !mxfp4_ze_kernels_ready_) {
             op_err = "MuseGlimmerEngine: GPU module missing Catalyst-ZE MXFP4 kernels";
             ok = false;
+          } else if (opts_.weight_mode == MuseWeightMode::Had128S4 && !had128s4_kernels_ready_) {
+            op_err = "MuseGlimmerEngine: GPU module missing Had128S4 kernels";
+            ok = false;
           } else {
-            ok = load_target_amuse_aql(mdir / "muse_target.amuse", arch, op_err);
+#else
+          if (opts_.weight_mode == MuseWeightMode::Had128S4 && !had128s4_kernels_ready_) {
+            op_err = "MuseGlimmerEngine: GPU module missing Had128S4 kernels";
+            ok = false;
+          } else {
+#endif
+            const std::filesystem::path ap =
+                (opts_.weight_mode == MuseWeightMode::Had128S4)
+                    ? (mdir / "muse_target_had128s4.amuse")
+                    : (mdir / "muse_target.amuse");
+            ok = load_target_amuse_aql(ap, arch, op_err);
           }
         } else {
           opts_.weight_mode = MuseWeightMode::MixA;
@@ -18372,7 +18492,9 @@ class MuseGlimmerEngine {
     }
     free_worker_bounce();
     gpu_free(pp_tap_buf_);
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (ze_ && ze_->device_faulted()) ::_exit(0);
+#endif
     shutdown();
     return true;
   }
@@ -28874,13 +28996,13 @@ class MuseGlimmerEngine {
       return false;
     }
     if (pp_active()) {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
       auto* c = pp_ipc_->ctrl(0);
       muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), path.string());
       c->int_arg0 = max_image_tokens;
       return pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::LoadVision, err);
 #else
-      err = "MuseGlimmerEngine: PP vision requires Catalyst-ZE backend";
+      err = "MuseGlimmerEngine: PP vision requires Catalyst-ZE or Catalyst-CUDA backend";
       return false;
 #endif
     }
@@ -28941,7 +29063,7 @@ class MuseGlimmerEngine {
     out_embeds_f32.clear();
     out_encode_ms = 0.0;
     if (pp_active()) {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
       if (!has_vision()) {
         err = "MuseGlimmerEngine: vision model not loaded";
         return false;
@@ -28995,7 +29117,7 @@ class MuseGlimmerEngine {
       if (embeds_bytes > 0u) std::memcpy(out_embeds_f32.data(), vshm.data() + embeds_off, embeds_bytes);
       return true;
 #else
-      err = "MuseGlimmerEngine: PP vision requires Catalyst-ZE backend";
+      err = "MuseGlimmerEngine: PP vision requires Catalyst-ZE or Catalyst-CUDA backend";
       return false;
 #endif
     }
@@ -29250,7 +29372,7 @@ class MuseGlimmerEngine {
         }
       }
       if (pp_active()) {
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+#if ANNUL_MUSE_HAS_PP_GPU
         muse_pp::PpShmRegion sshm;
         if (!chunk_rows.empty()) {
           const size_t cn = chunk_rows.size();
@@ -29291,7 +29413,7 @@ class MuseGlimmerEngine {
         off += chunk;
         continue;
 #else
-        err = "MuseGlimmerEngine: PP multimodal prefill requires Catalyst-ZE backend";
+        err = "MuseGlimmerEngine: PP multimodal prefill requires Catalyst-ZE or Catalyst-CUDA backend";
         return false;
 #endif
       }
