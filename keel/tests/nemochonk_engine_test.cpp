@@ -1898,6 +1898,345 @@ int main() {
     std::printf("[PASS] FITQ2 FM2E end-to-end NemoChonkAqlEngine prefill/decode (max_diff=%.2e) + MTP depth-3 (12/12) exact parity!\n",
                 md_e2e);
   });
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  run_isolated([&]() {
+    catalyst_metal::MetalDevice dev;
+    catalyst_metal::MetalModule mod;
+    std::string merr;
+    assert(dev.init(0, merr));
+    assert(mod.load_default_directory(dev, merr));
+    auto must_find = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+      const catalyst_metal::MetalKernelInfo* k = nullptr;
+      assert(mod.resolve(name, k, merr));
+      return k;
+    };
+    const auto* k_gemm = must_find("k_muse_vis_bf16_wmma64");
+    const auto* k_rms = must_find("k_pixtral_rmsnorm_bf16");
+    const auto* k_rope = must_find("k_pixtral_rope2d_interleaved_f32");
+    const auto* k_attn = must_find("k_pixtral_attn_hd128_f32");
+    const auto* k_swiglu = must_find("k_pixtral_swiglu_bf16");
+    const auto* k_gelu = must_find("k_pixtral_gelu_tanh_bf16");
+    const auto* k_merge = must_find("k_pixtral_patch_merge_bf16");
+    const auto* k_scatter = must_find("k_nc_scatter_embeds_streams_f32");
+
+    auto bf16_to_f32 = [](uint16_t h) -> float {
+      const uint32_t u = static_cast<uint32_t>(h) << 16u;
+      float f = 0.0f;
+      std::memcpy(&f, &u, 4u);
+      return f;
+    };
+    auto f32_to_bf16 = [](float v) -> uint16_t { return muse_vision::f32_to_bf16_rn(v); };
+    auto alloc_copy = [&](const void* src, size_t bytes) -> catalyst_metal::MetalUmaAlloc {
+      catalyst_metal::MetalUmaAlloc b{};
+      assert(dev.alloc_shared(bytes, b, merr));
+      if (src != nullptr && bytes > 0u) std::memcpy(b.host_ptr, src, bytes);
+      return b;
+    };
+    auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki,
+                     uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
+                     auto&&... args) {
+      catalyst_metal::MetalBurstBuilder mb(dev);
+      assert(mb.begin(merr));
+      assert(mb.push_args(*ki, gx, gy, gz, bx, 1u, 1u, true, merr, args...));
+      assert(mb.submit_and_wait(merr));
+    };
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    // 1. k_muse_vis_bf16_wmma64 on Pixtral patch_dim=588 (588 % 8 == 4 odd-aligned K!)
+    {
+      const int32_t M = 69, N = 131, K = 588;
+      std::vector<uint16_t> x(static_cast<size_t>(M) * K), w(static_cast<size_t>(N) * K);
+      for (auto& v : x) v = f32_to_bf16(dist(rng));
+      for (auto& v : w) v = f32_to_bf16(dist(rng));
+      std::vector<float> ref(static_cast<size_t>(M) * N);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t k = 0; k < K; ++k) {
+            acc += static_cast<double>(bf16_to_f32(x[m * K + k])) *
+                   static_cast<double>(bf16_to_f32(w[n * K + k]));
+          }
+          ref[m * N + n] = static_cast<float>(acc);
+        }
+      }
+      auto bx = alloc_copy(x.data(), x.size() * 2u);
+      auto bw = alloc_copy(w.data(), w.size() * 2u);
+      auto bo = alloc_copy(nullptr, ref.size() * 4u);
+      run_k(k_gemm, static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 63) / 64), 1u, 128u,
+            bx.gpu_addr, bw.gpu_addr, uint64_t{0}, bo.gpu_addr, uint64_t{0}, M, N, K, 0, 0);
+      std::vector<float> got(ref.size());
+      std::memcpy(got.data(), bo.host_ptr, got.size() * 4u);
+      assert(cosine_similarity_vec(got, ref) > 0.999999f);
+      assert(max_abs_diff_vec(got, ref) < 1e-3f);
+      dev.free_shared(bx); dev.free_shared(bw); dev.free_shared(bo);
+    }
+
+    // 2. k_pixtral_rmsnorm_bf16 (write_in_f32=1, add_f32!=null, out_bf16!=null, D=2048 & odd D=259)
+    for (int32_t D : {2048, 259}) {
+      const int32_t S = 13;
+      const float eps = 1e-5f;
+      std::vector<float> in(static_cast<size_t>(S) * D), add(static_cast<size_t>(S) * D);
+      std::vector<uint16_t> nw(static_cast<size_t>(D));
+      for (auto& v : in) v = dist(rng);
+      for (auto& v : add) v = dist(rng);
+      for (auto& v : nw) v = f32_to_bf16(0.5f + std::fabs(dist(rng)));
+      for (int32_t mode = 0; mode < 2; ++mode) {
+        const bool use_add = (mode == 1);
+        const int32_t write_in = (mode == 0) ? 1 : 0;
+        const bool write_bf = (mode == 1);
+        std::vector<float> ref_in = in, ref_bf(static_cast<size_t>(S) * D, 0.0f);
+        for (int32_t r = 0; r < S; ++r) {
+          double sq = 0.0;
+          for (int32_t c = 0; c < D; ++c) {
+            if (use_add) ref_in[r * D + c] += add[r * D + c];
+            const float x = ref_in[r * D + c];
+            sq += static_cast<double>(x) * x;
+          }
+          const float inv = 1.0f / std::sqrt(static_cast<float>(sq / D) + eps);
+          for (int32_t c = 0; c < D; ++c) {
+            const float y = ref_in[r * D + c] * inv * bf16_to_f32(nw[c]);
+            if (write_in) ref_in[r * D + c] = y;
+            if (write_bf) ref_bf[r * D + c] = bf16_to_f32(f32_to_bf16(y));
+          }
+        }
+        auto bi = alloc_copy(in.data(), in.size() * 4u);
+        auto ba = use_add ? alloc_copy(add.data(), add.size() * 4u) : catalyst_metal::MetalUmaAlloc{};
+        auto bnw = alloc_copy(nw.data(), nw.size() * 2u);
+        auto bo = write_bf ? alloc_copy(nullptr, ref_bf.size() * 2u) : catalyst_metal::MetalUmaAlloc{};
+        run_k(k_rms, static_cast<uint32_t>(S), 1u, 1u, 256u,
+              bi.gpu_addr, ba.gpu_addr, bnw.gpu_addr, bo.gpu_addr, S, D, eps, write_in);
+        std::vector<float> got_in(ref_in.size());
+        std::memcpy(got_in.data(), bi.host_ptr, got_in.size() * 4u);
+        assert(max_abs_diff_vec(got_in, ref_in) < 1e-5f);
+        if (write_bf) {
+          std::vector<float> got_bf(ref_bf.size());
+          const auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+          for (size_t i = 0; i < got_bf.size(); ++i) got_bf[i] = bf16_to_f32(op[i]);
+          assert(cosine_similarity_vec(got_bf, ref_bf) > 0.99999f);
+        }
+        dev.free_shared(bi); if (use_add) dev.free_shared(ba);
+        dev.free_shared(bnw); if (write_bf) dev.free_shared(bo);
+      }
+    }
+
+    // 3. k_pixtral_rope2d_interleaved_f32 (real build_pixtral_rope_tables, hd=128, H=16)
+    {
+      const auto pcfg = pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
+      const int32_t gh = 4, gw = 5, S = gh * gw, H = pcfg.num_heads, hd = pcfg.head_dim;
+      std::vector<float> rc, rs;
+      pixtral_vision::build_pixtral_rope_tables(gh, gw, pcfg, rc, rs);
+      std::vector<float> q(static_cast<size_t>(S) * H * hd), k(static_cast<size_t>(S) * H * hd);
+      for (auto& v : q) v = dist(rng);
+      for (auto& v : k) v = dist(rng);
+      std::vector<float> qr = q, kr = k;
+      const int32_t hhd = hd / 2;
+      for (int32_t s = 0; s < S; ++s) {
+        for (int32_t h = 0; h < H; ++h) {
+          for (int32_t i = 0; i < hhd; ++i) {
+            const size_t base = (static_cast<size_t>(s) * H + h) * hd + static_cast<size_t>(i * 2);
+            const float c = rc[s * hhd + i], sn = rs[s * hhd + i];
+            const float q0 = qr[base], q1 = qr[base + 1];
+            qr[base] = q0 * c - q1 * sn; qr[base + 1] = q0 * sn + q1 * c;
+            const float k0 = kr[base], k1 = kr[base + 1];
+            kr[base] = k0 * c - k1 * sn; kr[base + 1] = k0 * sn + k1 * c;
+          }
+        }
+      }
+      auto bq = alloc_copy(q.data(), q.size() * 4u);
+      auto bk = alloc_copy(k.data(), k.size() * 4u);
+      auto bc = alloc_copy(rc.data(), rc.size() * 4u);
+      auto bs = alloc_copy(rs.data(), rs.size() * 4u);
+      run_k(k_rope, static_cast<uint32_t>(S), static_cast<uint32_t>(H), 1u, static_cast<uint32_t>(hhd),
+            bq.gpu_addr, bk.gpu_addr, bc.gpu_addr, bs.gpu_addr, S, H, hd);
+      std::memcpy(q.data(), bq.host_ptr, q.size() * 4u);
+      std::memcpy(k.data(), bk.host_ptr, k.size() * 4u);
+      assert(max_abs_diff_vec(q, qr) < 1e-5f);
+      assert(max_abs_diff_vec(k, kr) < 1e-5f);
+      dev.free_shared(bq); dev.free_shared(bk); dev.free_shared(bc); dev.free_shared(bs);
+    }
+
+    // 4. k_pixtral_attn_hd128_f32 (non-multiple S=1, 5, 19, 37, 65 spanning BR=32 / BC=16 tiles)
+    for (int32_t S : {1, 5, 19, 37, 65}) {
+      const int32_t H = 4, hd = 128;
+      const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+      std::vector<float> q(static_cast<size_t>(S) * H * hd);
+      std::vector<float> k(static_cast<size_t>(S) * H * hd);
+      std::vector<float> v(static_cast<size_t>(S) * H * hd);
+      std::vector<float> ref(static_cast<size_t>(S) * H * hd, 0.0f);
+      for (auto& x : q) x = dist(rng) * 0.7f;
+      for (auto& x : k) x = dist(rng) * 0.7f;
+      for (auto& x : v) x = dist(rng) * 0.7f;
+      for (int32_t h = 0; h < H; ++h) {
+        for (int32_t qi = 0; qi < S; ++qi) {
+          std::vector<double> sc(static_cast<size_t>(S));
+          double mx = -1e30;
+          for (int32_t ki = 0; ki < S; ++ki) {
+            double dot = 0.0;
+            for (int32_t d = 0; d < hd; ++d) {
+              dot += static_cast<double>(q[(qi * H + h) * hd + d]) *
+                     static_cast<double>(k[(ki * H + h) * hd + d]);
+            }
+            sc[ki] = dot * scale;
+            mx = std::max(mx, sc[ki]);
+          }
+          double l = 0.0;
+          for (auto& x : sc) { x = std::exp(x - mx); l += x; }
+          for (int32_t d = 0; d < hd; ++d) {
+            double o = 0.0;
+            for (int32_t ki = 0; ki < S; ++ki) o += sc[ki] * v[(ki * H + h) * hd + d];
+            ref[(qi * H + h) * hd + d] = bf16_to_f32(f32_to_bf16(static_cast<float>(o / l)));
+          }
+        }
+      }
+      auto bq = alloc_copy(q.data(), q.size() * 4u);
+      auto bk = alloc_copy(k.data(), k.size() * 4u);
+      auto bv = alloc_copy(v.data(), v.size() * 4u);
+      auto bo = alloc_copy(nullptr, ref.size() * 2u);
+      run_k(k_attn, static_cast<uint32_t>((S + 31) / 32), static_cast<uint32_t>(H), 1u, 128u,
+            bq.gpu_addr, bk.gpu_addr, bv.gpu_addr, bo.gpu_addr, S, H, scale);
+      std::vector<float> got(ref.size());
+      const auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+      for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(op[i]);
+      assert(cosine_similarity_vec(got, ref) > 0.9999f);
+      dev.free_shared(bq); dev.free_shared(bk); dev.free_shared(bv); dev.free_shared(bo);
+    }
+
+    // 5. k_pixtral_swiglu_bf16 & k_pixtral_gelu_tanh_bf16 (odd tail n=517, edge values [-12..12])
+    {
+      const int32_t n = 517;
+      std::vector<float> g(n), u(n), r_sw(n), r_gl(n);
+      for (int32_t i = 0; i < n; ++i) { g[i] = dist(rng) * 3.0f; u[i] = dist(rng) * 2.0f; }
+      const float edges[] = {-12.0f, -10.01f, -5.0f, -1.0f, 0.0f, 1.0f, 5.0f, 10.01f, 12.0f};
+      for (int i = 0; i < 9; ++i) g[i] = edges[i];
+      for (int32_t i = 0; i < n; ++i) {
+        r_sw[i] = bf16_to_f32(f32_to_bf16((g[i] / (1.0f + std::exp(-g[i]))) * u[i]));
+        float gv = g[i];
+        if (gv > 10.0f) gv = g[i];
+        else if (gv < -10.0f) gv = 0.0f;
+        else gv = 0.5f * g[i] * (1.0f + std::tanh(0.79788456080286535588f * (g[i] + 0.044715f * g[i] * g[i] * g[i])));
+        r_gl[i] = bf16_to_f32(f32_to_bf16(gv));
+      }
+      auto bg = alloc_copy(g.data(), g.size() * 4u);
+      auto bu = alloc_copy(u.data(), u.size() * 4u);
+      auto bo = alloc_copy(nullptr, static_cast<size_t>(n) * 2u);
+      run_k(k_swiglu, static_cast<uint32_t>((n + 255) / 256), 1u, 1u, 256u, bg.gpu_addr, bu.gpu_addr, bo.gpu_addr, n);
+      std::vector<float> got(n);
+      auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+      for (int i = 0; i < n; ++i) got[i] = bf16_to_f32(op[i]);
+      assert(cosine_similarity_vec(got, r_sw) > 0.99999f);
+      run_k(k_gelu, static_cast<uint32_t>((n + 255) / 256), 1u, 1u, 256u, bg.gpu_addr, bo.gpu_addr, n);
+      for (int i = 0; i < n; ++i) got[i] = bf16_to_f32(op[i]);
+      assert(cosine_similarity_vec(got, r_gl) > 0.99999f);
+      dev.free_shared(bg); dev.free_shared(bu); dev.free_shared(bo);
+    }
+
+    // 6. k_pixtral_patch_merge_bf16 (grid 6x8, N_merged=12, odd D=259)
+    {
+      const int32_t gh = 6, gw = 8, S = gh * gw, D = 259;
+      const auto midx = pixtral_vision::build_pixtral_patch_merge_src_indices(gh, gw, 2);
+      const int32_t N_m = (gh / 2) * (gw / 2);
+      const float eps = 1e-5f;
+      std::vector<float> h(static_cast<size_t>(S) * D), ref(static_cast<size_t>(N_m) * D * 4, 0.0f);
+      std::vector<uint16_t> nw(D);
+      for (auto& v : h) v = dist(rng);
+      for (auto& v : nw) v = f32_to_bf16(0.5f + std::fabs(dist(rng)));
+      for (int32_t m = 0; m < N_m; ++m) {
+        for (int32_t k = 0; k < 4; ++k) {
+          const int32_t sr = midx[m * 4 + k];
+          double sq = 0.0;
+          for (int32_t c = 0; c < D; ++c) sq += static_cast<double>(h[sr * D + c]) * h[sr * D + c];
+          const float inv = 1.0f / std::sqrt(static_cast<float>(sq / D) + eps);
+          for (int32_t c = 0; c < D; ++c) {
+            ref[static_cast<size_t>(m) * D * 4 + c * 4 + k] =
+                bf16_to_f32(f32_to_bf16(h[sr * D + c] * inv * bf16_to_f32(nw[c])));
+          }
+        }
+      }
+      auto bh = alloc_copy(h.data(), h.size() * 4u);
+      auto bmi = alloc_copy(midx.data(), midx.size() * 4u);
+      auto bnw = alloc_copy(nw.data(), nw.size() * 2u);
+      auto bo = alloc_copy(nullptr, ref.size() * 2u);
+      run_k(k_merge, static_cast<uint32_t>(N_m), 4u, 1u, 256u,
+            bh.gpu_addr, bmi.gpu_addr, bnw.gpu_addr, bo.gpu_addr, N_m, D, eps);
+      std::vector<float> got(ref.size());
+      const auto* op = static_cast<const uint16_t*>(bo.host_ptr);
+      for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(op[i]);
+      assert(cosine_similarity_vec(got, ref) > 0.99999f);
+      dev.free_shared(bh); dev.free_shared(bmi); dev.free_shared(bnw); dev.free_shared(bo);
+    }
+
+    // 7. k_nc_scatter_embeds_streams_f32 (3 streams, unsorted dst_rows, sentinel intact)
+    {
+      const int32_t M = 23, D = 300, S = 3;
+      const std::vector<int32_t> dst_rows = {20, 0, 11, 4, 22, 7, 15};
+      const int32_t nr = static_cast<int32_t>(dst_rows.size());
+      std::vector<float> src(static_cast<size_t>(nr) * D);
+      std::vector<float> init(static_cast<size_t>(M) * S * D, -91.25f), ref = init;
+      for (auto& v : src) v = dist(rng) * 4.0f;
+      for (int32_t i = 0; i < nr; ++i) {
+        for (int32_t s = 0; s < S; ++s) {
+          std::memcpy(ref.data() + (static_cast<size_t>(dst_rows[i]) * S + s) * D,
+                      src.data() + static_cast<size_t>(i) * D, static_cast<size_t>(D) * 4u);
+        }
+      }
+      auto bs = alloc_copy(src.data(), src.size() * 4u);
+      auto bd = alloc_copy(dst_rows.data(), dst_rows.size() * 4u);
+      auto bst = alloc_copy(init.data(), init.size() * 4u);
+      run_k(k_scatter, static_cast<uint32_t>(nr), 1u, 1u, 256u,
+            bs.gpu_addr, bd.gpu_addr, bst.gpu_addr, nr, D, S);
+      std::vector<float> got(ref.size());
+      std::memcpy(got.data(), bst.host_ptr, got.size() * 4u);
+      assert(max_abs_diff_vec(got, ref) == 0.0f);
+      dev.free_shared(bs); dev.free_shared(bd); dev.free_shared(bst);
+    }
+
+    mod.unload();
+    dev.shutdown();
+
+    // 8. End-to-end NemoChonkAqlEngine multimodal scatter + chunked prefill on Metal
+    const auto fq_gguf = build_fitq2_nemochonk_gguf();
+    std::vector<std::span<const uint8_t>> fq_shards = {
+        std::span<const uint8_t>(fq_gguf.data(), fq_gguf.size())};
+    NemoChonkAqlEngine eng;
+    NemoChonkInitOptions opts = make_test_init_opts(128, 6, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    assert(eng.init(opts, merr));
+    assert(eng.load_model_from_memory(fq_shards, merr));
+    const int32_t D = eng.arch().dim;
+    const std::vector<int32_t> p = {3, 10, 10, 10, 12, 10, 10, 13, 7, 19, 22, 1};
+    const std::vector<int32_t> vrows = {1, 2, 3, 5, 6};
+    std::vector<float> vemb(vrows.size() * static_cast<size_t>(D));
+    for (auto& x : vemb) x = dist(rng) * 2.0f;
+    VisionScatterView vv{vemb.data(), vrows.data(), static_cast<int32_t>(vrows.size())};
+
+    int32_t tok_txt = -1, tok_mm = -1, tok_mm_un = -1;
+    std::vector<float> lg_txt, lg_mm, lg_mm_un;
+    assert(eng.prefill(p, tok_txt, &lg_txt, false, merr));
+    eng.reset_state();
+    assert(eng.prefill_multimodal(p, vv, tok_mm, &lg_mm, false, merr));
+    assert(max_abs_diff_vec(lg_mm, lg_txt) > 1e-2f);
+
+    // Compare chunked (max_batch=6) vs single-chunk (max_batch=32) and cold Run1 vs Run2.
+    NemoChonkAqlEngine eng_un;
+    NemoChonkInitOptions opts_un = make_test_init_opts(128, 32, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    assert(eng_un.init(opts_un, merr));
+    assert(eng_un.load_model_from_memory(fq_shards, merr));
+    assert(eng_un.prefill_multimodal(p, vv, tok_mm_un, &lg_mm_un, false, merr));
+    assert(tok_mm == tok_mm_un);
+    assert(max_abs_diff_vec(lg_mm, lg_mm_un) < 1e-3f);
+    // Repeat on eng to verify cold first-call residency matches subsequent calls bit-for-bit.
+    int32_t tok_mm_r2 = -1;
+    std::vector<float> lg_mm_r2;
+    eng.reset_state();
+    assert(eng.prefill_multimodal(p, vv, tok_mm_r2, &lg_mm_r2, false, merr));
+    assert(tok_mm_r2 == tok_mm);
+    assert(max_abs_diff_vec(lg_mm, lg_mm_r2) == 0.0f);
+
+    std::printf("[PASS] Metal Pixtral Vision parity: all 8 kernels (K=588, rmsnorm, rope2d, attn hd=128, swiglu, gelu_tanh, patch_merge, scatter_streams) + cold/repeat chunked multimodal E2E!\n");
+    std::fflush(stdout);
+  });
+#endif
 #endif
   return 0;
 }

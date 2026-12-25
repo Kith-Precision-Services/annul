@@ -678,6 +678,13 @@ class NemoChonkAqlEngine {
       m_lora_layers_.clear();
       m_host_token_embd_ = nullptr;
       metal_dev_.free_shared(m_idx_scores_buf_);
+    metal_dev_.free_shared(m_vis_weights_slab_);
+    metal_dev_.free_shared(m_vis_scratch_slab_);
+    metal_dev_.free_shared(m_vis_scatter_buf_);
+    metal_dev_.free_shared(m_vis_scatter_rows_buf_);
+    m_vis_loaded_ = false;
+    m_vis_weights_ = {};
+    m_vis_scratch_layout_ = {};
     metal_dev_.free_shared(m_scratch_buf_);
     metal_dev_.free_shared(m_logits_buf_);
     metal_mod_.unload();
@@ -8248,10 +8255,20 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* add_f32 = nullptr;
     const catalyst_metal::MetalKernelInfo* copy_f32 = nullptr;
     const catalyst_metal::MetalKernelInfo* argmax_f32 = nullptr;
+    // Optional Pixtral Vision kernels (reusing k_muse_vis_bf16_wmma64 from metal_muse.metal).
+    const catalyst_metal::MetalKernelInfo* vis_bf16_wmma64 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_rope2d_f32 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_rmsnorm_bf16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_attn_hd128_f32 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_swiglu_bf16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_gelu_tanh_bf16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_patch_merge_bf16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* vis_scatter_streams = nullptr;
   };
 
   bool resolve_metal_kernels(std::string& err) {
-    return metal_mod_.resolve("k_ncm_quant_x_q8_1", mk_.quant_x, err) &&
+    const bool ok_core =
+        metal_mod_.resolve("k_ncm_quant_x_q8_1", mk_.quant_x, err) &&
            metal_mod_.resolve("k_ncm_embed_init_streams", mk_.embed_streams, err) &&
            metal_mod_.resolve("k_ncm_wide_read_rms", mk_.wide_read_rms, err) &&
            metal_mod_.resolve("k_ncm_wide_write", mk_.wide_write, err) &&
@@ -8324,6 +8341,16 @@ class NemoChonkAqlEngine {
            metal_mod_.resolve("k_ncm_add_f32", mk_.add_f32, err) &&
            metal_mod_.resolve("k_ncm_copy_f32", mk_.copy_f32, err) &&
            metal_mod_.resolve("k_ncm_argmax_f32", mk_.argmax_f32, err);
+    if (!ok_core) return false;
+    mk_.vis_bf16_wmma64 = metal_mod_.find("k_muse_vis_bf16_wmma64");
+    mk_.vis_rope2d_f32 = metal_mod_.find("k_pixtral_rope2d_interleaved_f32");
+    mk_.vis_rmsnorm_bf16 = metal_mod_.find("k_pixtral_rmsnorm_bf16");
+    mk_.vis_attn_hd128_f32 = metal_mod_.find("k_pixtral_attn_hd128_f32");
+    mk_.vis_swiglu_bf16 = metal_mod_.find("k_pixtral_swiglu_bf16");
+    mk_.vis_gelu_tanh_bf16 = metal_mod_.find("k_pixtral_gelu_tanh_bf16");
+    mk_.vis_patch_merge_bf16 = metal_mod_.find("k_pixtral_patch_merge_bf16");
+    mk_.vis_scatter_streams = metal_mod_.find("k_nc_scatter_embeds_streams_f32");
+    return true;
   }
 
   bool upload_weights_metal(const NemoChonkModelWeights& w, std::string& err) {
@@ -8939,29 +8966,218 @@ class NemoChonkAqlEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       const VisionScatterView* vis_scatter = nullptr) {
-    if (vis_scatter && vis_scatter->n_rows > 0) {
-      err = "NemoChonk Metal backend does not yet support Pixtral vision scatter";
-      return false;
-    }
     return forward_trunk_chunk_metal_impl(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
-                                          std::span<const int32_t>{}, out_all_logits, false, err);
+                                          std::span<const int32_t>{}, out_all_logits, false, err,
+                                          vis_scatter);
   }
 
  public:
-  [[nodiscard]] bool has_vision() const noexcept { return false; }
-  [[nodiscard]] size_t vision_weights_bytes() const noexcept { return 0u; }
-  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return 0; }
-  bool load_vision_model(const std::filesystem::path&, int32_t, std::string& err) {
-    err = "NemoChonk Metal backend does not yet support Pixtral vision";
-    return false;
+  [[nodiscard]] bool has_vision() const noexcept { return m_vis_loaded_; }
+  [[nodiscard]] size_t vision_weights_bytes() const noexcept {
+    return m_vis_loaded_ ? m_vis_weights_.total_bytes : 0u;
   }
+  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return m_vis_max_image_tokens_; }
+
+  bool load_vision_model(const std::filesystem::path& path, int32_t max_image_tokens, std::string& err) {
+    if (!model_loaded_) {
+      err = "NemoChonkAqlEngine: load_model must run before load_vision_model";
+      return false;
+    }
+    if (!mk_.vis_bf16_wmma64 || !mk_.vis_rope2d_f32 || !mk_.vis_rmsnorm_bf16 ||
+        !mk_.vis_attn_hd128_f32 || !mk_.vis_swiglu_bf16 || !mk_.vis_gelu_tanh_bf16 ||
+        !mk_.vis_patch_merge_bf16 || !mk_.vis_scatter_streams) {
+      err = "NemoChonkAqlEngine: Metal library missing Pixtral vision kernels (k_pixtral_* / k_muse_vis_bf16_wmma64 / k_nc_scatter_embeds_streams_f32)";
+      return false;
+    }
+    const int32_t eff_max_tokens = std::clamp<int32_t>(max_image_tokens, 64, 4096);
+    pixtral_vision::PixtralWeightsLayout next{};
+    catalyst_metal::MetalUmaAlloc next_slab{};
+    const bool ok = pixtral_vision::load_pixtral_weights_to_slab(
+        path, next,
+        [&](size_t bytes, uint64_t& base_va, std::string& aerr) -> bool {
+          if (!metal_dev_.alloc_shared(std::max<size_t>(4096u, bytes), next_slab, aerr)) {
+            return false;
+          }
+          base_va = next_slab.gpu_addr;
+          return true;
+        },
+        [&](size_t off, const void* src, size_t bytes, std::string&) -> bool {
+          std::memcpy(next_slab.host_bytes() + off, src, bytes);
+          return true;
+        },
+        err);
+    if (!ok) {
+      metal_dev_.free_shared(next_slab);
+      return false;
+    }
+    if (next.cfg.text_hidden_size != arch_.dim) {
+      metal_dev_.free_shared(next_slab);
+      err = "NemoChonkAqlEngine: Pixtral text_hidden_size mismatch with loaded GGUF";
+      return false;
+    }
+    const int32_t cap_patches = std::max<int32_t>(1024, eff_max_tokens * next.cfg.merge_area());
+    const auto sc_layout = pixtral_vision::PixtralScratchLayout::Build(cap_patches, next.cfg);
+    catalyst_metal::MetalUmaAlloc next_scratch{};
+    if (!metal_dev_.alloc_shared(sc_layout.total_bytes, next_scratch, err)) {
+      metal_dev_.free_shared(next_slab);
+      return false;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    metal_dev_.free_shared(m_vis_weights_slab_);
+    metal_dev_.free_shared(m_vis_scratch_slab_);
+    m_vis_weights_slab_ = std::move(next_slab);
+    m_vis_scratch_slab_ = std::move(next_scratch);
+    m_vis_weights_ = std::move(next);
+    m_vis_scratch_layout_ = sc_layout;
+    m_vis_max_image_tokens_ = eff_max_tokens;
+    m_vis_loaded_ = true;
+    return true;
+  }
+
   bool encode_vision_images(
-      std::span<const pixtral_vision::PreprocessedPixtralImage>,
-      std::vector<float>&,
-      double&,
+      std::span<const pixtral_vision::PreprocessedPixtralImage> images,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
       std::string& err) {
-    err = "NemoChonk Metal backend does not yet support Pixtral vision";
-    return false;
+    out_embeds_f32.clear();
+    out_encode_ms = 0.0;
+    if (!m_vis_loaded_) {
+      err = "NemoChonkAqlEngine: vision model not loaded";
+      return false;
+    }
+    if (images.empty()) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& cfg = m_vis_weights_.cfg;
+    const auto& sc = m_vis_scratch_layout_;
+    const int32_t D = cfg.hidden_size;
+    const int32_t F = cfg.intermediate_size;
+    const int32_t H = cfg.num_heads;
+    const int32_t hd = cfg.head_dim;
+    const int32_t TD = cfg.text_hidden_size;
+    const int32_t pdim = cfg.patch_dim();
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    auto sva = [&](size_t off) -> uint64_t { return m_vis_scratch_slab_.gpu_addr + off; };
+
+    size_t total_merged = 0;
+    for (const auto& img : images) total_merged += static_cast<size_t>(img.num_merged_tokens);
+    out_embeds_f32.reserve(total_merged * static_cast<size_t>(TD));
+
+    std::vector<float> rope_cos, rope_sin;
+    for (const auto& img : images) {
+      const int32_t S = img.num_patches;
+      const int32_t N = img.num_merged_tokens;
+      if (S <= 0 || N <= 0 || S > sc.cap_patches) {
+        err = "NemoChonkAqlEngine: image patch count exceeds vision scratch capacity";
+        return false;
+      }
+      if (img.pixel_values_bf16.size() != static_cast<size_t>(S) * static_cast<size_t>(pdim)) {
+        err = "NemoChonkAqlEngine: image pixel_values_bf16 size mismatch";
+        return false;
+      }
+      pixtral_vision::build_pixtral_rope_tables(img.grid_h, img.grid_w, cfg, rope_cos, rope_sin);
+      const auto merge_idx = pixtral_vision::build_pixtral_patch_merge_src_indices(
+          img.grid_h, img.grid_w, cfg.spatial_merge_size);
+
+      uint8_t* sb = m_vis_scratch_slab_.host_bytes();
+      std::memcpy(sb + sc.pixel_bf16_off, img.pixel_values_bf16.data(),
+                  img.pixel_values_bf16.size() * sizeof(uint16_t));
+      std::memcpy(sb + sc.merge_src_idx_off, merge_idx.data(), merge_idx.size() * sizeof(int32_t));
+      std::memcpy(sb + sc.rope_cos_off, rope_cos.data(), rope_cos.size() * sizeof(float));
+      std::memcpy(sb + sc.rope_sin_off, rope_sin.data(), rope_sin.size() * sizeof(float));
+      std::atomic_thread_fence(std::memory_order_release);
+
+      catalyst_metal::MetalBurstBuilder burst(metal_dev_);
+      if (!burst.begin(err)) return false;
+
+      auto emit_gemm = [&](uint64_t x_bf16, uint64_t w_bf16, uint64_t out_f32, uint64_t out_bf16,
+                           int32_t M, int32_t No, int32_t Ko, int32_t add_res) -> bool {
+        return burst.push_args(*mk_.vis_bf16_wmma64,
+                               static_cast<uint32_t>((No + 63) / 64),
+                               static_cast<uint32_t>((M + 63) / 64), 1u,
+                               128u, 1u, 1u, true, err,
+                               x_bf16, w_bf16, uint64_t{0}, out_f32, out_bf16,
+                               M, No, Ko, add_res, 0);
+      };
+      auto emit_rmsnorm = [&](uint64_t in_f32, uint64_t norm_w, uint64_t out_bf16,
+                              int32_t rows, int32_t dim, float eps, int32_t write_in_f32) -> bool {
+        return burst.push_args(*mk_.vis_rmsnorm_bf16,
+                               static_cast<uint32_t>(rows), 1u, 1u,
+                               256u, 1u, 1u, true, err,
+                               in_f32, uint64_t{0}, norm_w, out_bf16,
+                               rows, dim, eps, write_in_f32);
+      };
+
+      // 1. patch_conv -> in-place ln_pre (residual entering layer 0 is ln_pre(patch_conv(x)))
+      if (!emit_gemm(sva(sc.pixel_bf16_off), m_vis_weights_.patch_conv_w,
+                     sva(sc.hidden_f32_off), 0ull, S, D, pdim, 0) ||
+          !emit_rmsnorm(sva(sc.hidden_f32_off), m_vis_weights_.ln_pre_w,
+                        0ull, S, D, cfg.norm_eps, /*write_in_f32=*/1)) {
+        return false;
+      }
+
+      // 2. 30 Pixtral ViT layers (bidirectional attention + 2D RoPE + SwiGLU)
+      for (int32_t l = 0; l < cfg.num_layers; ++l) {
+        const auto& lp = m_vis_weights_.layers[static_cast<size_t>(l)];
+        if (!emit_rmsnorm(sva(sc.hidden_f32_off), lp.attn_norm_w,
+                          sva(sc.norm_bf16_off), S, D, cfg.norm_eps, /*write_in_f32=*/0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wq, sva(sc.q_f32_off), 0ull, S, D, D, 0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wk, sva(sc.k_f32_off), 0ull, S, D, D, 0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wv, sva(sc.v_f32_off), 0ull, S, D, D, 0) ||
+            !burst.push_args(*mk_.vis_rope2d_f32,
+                             static_cast<uint32_t>(S), static_cast<uint32_t>(H), 1u,
+                             static_cast<uint32_t>(hd / 2), 1u, 1u, true, err,
+                             sva(sc.q_f32_off), sva(sc.k_f32_off),
+                             sva(sc.rope_cos_off), sva(sc.rope_sin_off),
+                             S, H, hd) ||
+            !burst.push_args(*mk_.vis_attn_hd128_f32,
+                             static_cast<uint32_t>((S + 31) / 32), static_cast<uint32_t>(H), 1u,
+                             128u, 1u, 1u, true, err,
+                             sva(sc.q_f32_off), sva(sc.k_f32_off), sva(sc.v_f32_off),
+                             sva(sc.norm_bf16_off), S, H, attn_scale) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.wo, sva(sc.hidden_f32_off), 0ull, S, D, D, 1) ||
+            !emit_rmsnorm(sva(sc.hidden_f32_off), lp.ffn_norm_w,
+                          sva(sc.norm_bf16_off), S, D, cfg.norm_eps, /*write_in_f32=*/0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.w1, sva(sc.gate_f32_off), 0ull, S, F, D, 0) ||
+            !emit_gemm(sva(sc.norm_bf16_off), lp.w3, sva(sc.q_f32_off), 0ull, S, F, D, 0) ||
+            !burst.push_args(*mk_.vis_swiglu_bf16,
+                             static_cast<uint32_t>((S * F + 255) / 256), 1u, 1u,
+                             256u, 1u, 1u, true, err,
+                             sva(sc.gate_f32_off), sva(sc.q_f32_off),
+                             sva(sc.mlp_bf16_off), S * F) ||
+            !emit_gemm(sva(sc.mlp_bf16_off), lp.w2, sva(sc.hidden_f32_off), 0ull, S, D, F, 1)) {
+          return false;
+        }
+      }
+
+      // 3. pre_mm_projector_norm + 2x2 patch merge + merging_layer + w_in -> GELU(tanh) -> w_out
+      if (!burst.push_args(*mk_.vis_patch_merge_bf16,
+                           static_cast<uint32_t>(N), 4u, 1u,
+                           256u, 1u, 1u, true, err,
+                           sva(sc.hidden_f32_off), sva(sc.merge_src_idx_off),
+                           m_vis_weights_.pre_mm_projector_norm_w, sva(sc.merged_bf16_off),
+                           N, D, cfg.projector_norm_eps) ||
+          !emit_gemm(sva(sc.merged_bf16_off), m_vis_weights_.merging_layer_w,
+                     0ull, sva(sc.proj_bf16_off), N, D, cfg.merged_hidden_size(), 0) ||
+          !emit_gemm(sva(sc.proj_bf16_off), m_vis_weights_.adapter_w_in,
+                     sva(sc.ad1_f32_off), 0ull, N, TD, D, 0) ||
+          !burst.push_args(*mk_.vis_gelu_tanh_bf16,
+                           static_cast<uint32_t>((N * TD + 255) / 256), 1u, 1u,
+                           256u, 1u, 1u, true, err,
+                           sva(sc.ad1_f32_off), sva(sc.ad1_bf16_off), N * TD) ||
+          !emit_gemm(sva(sc.ad1_bf16_off), m_vis_weights_.adapter_w_out,
+                     sva(sc.out_f32_off), 0ull, N, TD, TD, 0)) {
+        return false;
+      }
+
+      if (!burst.submit_and_wait(err)) return false;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const float* out_ptr = reinterpret_cast<const float*>(sb + sc.out_f32_off);
+      out_embeds_f32.insert(out_embeds_f32.end(), out_ptr, out_ptr + static_cast<size_t>(N) * TD);
+    }
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return true;
   }
 
  private:
@@ -9196,8 +9412,14 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> multi_slots,
       std::vector<std::vector<float>>* out_all_logits,
       bool tree_mode,
-      std::string& err) {
+      std::string& err,
+      const VisionScatterView* vis_scatter = nullptr) {
     const bool is_multi = !multi_slots.empty();
+    const bool has_vis_scatter = (vis_scatter != nullptr && vis_scatter->n_rows > 0);
+    if (has_vis_scatter && is_multi) {
+      err = "NemoChonk Metal backend: vision scatter is not supported in multi-slot decode";
+      return false;
+    }
     const int32_t M = static_cast<int32_t>(tokens.size());
     const int32_t D = arch_.dim;
     const int32_t S = arch_.num_residuals;
@@ -9264,6 +9486,41 @@ class NemoChonkAqlEngine {
       }
     }
 
+    // Pre-allocate & populate optional Pixtral vision scatter buffers BEFORE burst.begin()
+    // so MetalBurstBuilder binds their MTLBuffers into the encoder residency set on the first call.
+    if (has_vis_scatter) {
+      if (!mk_.vis_scatter_streams) {
+        err = "NemoChonk Metal library missing k_nc_scatter_embeds_streams_f32 kernel";
+        return false;
+      }
+      const int32_t vn = vis_scatter->n_rows;
+      if (vn > M || !vis_scatter->host_embeds || !vis_scatter->local_rows) {
+        err = "NemoChonk invalid VisionScatterView";
+        return false;
+      }
+      for (int32_t i = 0; i < vn; ++i) {
+        const int32_t lr = vis_scatter->local_rows[i];
+        if (lr < 0 || lr >= M) {
+          err = "NemoChonk VisionScatterView row out of chunk bounds";
+          return false;
+        }
+      }
+      const size_t emb_bytes = static_cast<size_t>(vn) * static_cast<size_t>(D) * sizeof(float);
+      const size_t row_bytes = static_cast<size_t>(vn) * sizeof(int32_t);
+      if (m_vis_scatter_buf_.size < emb_bytes) {
+        metal_dev_.free_shared(m_vis_scatter_buf_);
+        const size_t cap = std::max<size_t>(emb_bytes, 64u * static_cast<size_t>(D) * sizeof(float));
+        if (!metal_dev_.alloc_shared(cap, m_vis_scatter_buf_, err)) return false;
+      }
+      if (m_vis_scatter_rows_buf_.size < row_bytes) {
+        metal_dev_.free_shared(m_vis_scatter_rows_buf_);
+        const size_t cap = std::max<size_t>(4096u, row_bytes);
+        if (!metal_dev_.alloc_shared(cap, m_vis_scatter_rows_buf_, err)) return false;
+      }
+      std::memcpy(m_vis_scatter_buf_.host_bytes(), vis_scatter->host_embeds, emb_bytes);
+      std::memcpy(m_vis_scatter_rows_buf_.host_bytes(), vis_scatter->local_rows, row_bytes);
+    }
+
     std::memcpy(m_scratch_buf_.host_bytes() + sc_.tok_off, tokens.data(),
                 static_cast<size_t>(M) * sizeof(int32_t));
     std::atomic_thread_fence(std::memory_order_release);
@@ -9283,6 +9540,17 @@ class NemoChonkAqlEngine {
                          dev_token_embd_, sc_va(sc_.tok_off), sc_va(sc_.streams_off),
                          M, D, S, embed_fmt_)) {
       return false;
+    }
+
+    // 1b. Optional Pixtral Vision embedding scatter into all wide-residual streams
+    if (has_vis_scatter) {
+      const int32_t vn = vis_scatter->n_rows;
+      if (!burst.push_args(*mk_.vis_scatter_streams, static_cast<uint32_t>(vn), 1u, 1u,
+                           256u, 1u, 1u, true, err,
+                           m_vis_scatter_buf_.gpu_addr, m_vis_scatter_rows_buf_.gpu_addr,
+                           sc_va(sc_.streams_off), vn, D, S)) {
+        return false;
+      }
     }
 
     // 2. All trunk blocks
@@ -10474,6 +10742,12 @@ class NemoChonkAqlEngine {
   size_t m_kv_half_bytes_ = 0, m_idx_half_bytes_ = 0;
   size_t m_chunk_layer_bytes_ = 0, m_idx_base_off_ = 0, m_chunk_total_bytes_ = 0;
   catalyst_metal::MetalUmaAlloc m_scratch_buf_{}, m_logits_buf_{};
+  catalyst_metal::MetalUmaAlloc m_vis_weights_slab_{}, m_vis_scratch_slab_{};
+  catalyst_metal::MetalUmaAlloc m_vis_scatter_buf_{}, m_vis_scatter_rows_buf_{};
+  pixtral_vision::PixtralWeightsLayout m_vis_weights_{};
+  pixtral_vision::PixtralScratchLayout m_vis_scratch_layout_{};
+  bool m_vis_loaded_ = false;
+  int32_t m_vis_max_image_tokens_ = 1024;
   ScratchOffsets sc_{};
   size_t gdp_ssm_layer_bytes_ = 0, gdp_conv_layer_bytes_ = 0;
 
