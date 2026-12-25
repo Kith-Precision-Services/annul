@@ -7,17 +7,20 @@
 // a message's words stay whole, and RenderedPrompt keeps them words.
 #pragma once
 
+#include "kps/keel/muse_vision_config.hpp"
 #include "kps/keel/native_json_constraint.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/rendered_prompt.hpp"
 
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -200,6 +203,84 @@ inline std::string content_of(std::string_view v) {
   return out;
 }
 
+inline void append_muse_image_part(
+    const Fields& fields,
+    bool allow_images,
+    int32_t vision_max_tokens,
+    RenderedPrompt& out,
+    std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
+    uint64_t* vision_sig) {
+  if (!allow_images) {
+    throw std::runtime_error("vision model is not loaded on this server");
+  }
+  std::string url;
+  if (const auto img_v = field(fields, "image_url"); given(img_v)) {
+    if (img_v.front() == '"') {
+      url = wire::string(img_v);
+    } else if (img_v.front() == '{') {
+      url = text_field(fields_of(img_v), "url");
+    }
+  } else if (const auto url_v = field(fields, "url"); given(url_v) && url_v.front() == '"') {
+    url = wire::string(url_v);
+  }
+  if (url.empty() || url.rfind("data:", 0) != 0) {
+    throw std::runtime_error("image_url must be a base64 data: URI");
+  }
+  const std::size_t comma = url.find(',');
+  if (comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos) {
+    throw std::runtime_error("image_url data URI must specify ;base64,");
+  }
+  std::vector<uint8_t> raw_bytes;
+  std::string derr;
+  constexpr std::size_t kMaxImgBytes = 20ull << 20;
+  if (!kps::keel::gemma4::decode_base64(
+          std::string_view(url).substr(comma + 1), raw_bytes, derr, kMaxImgBytes)) {
+    throw std::runtime_error("invalid image_url base64: " + derr);
+  }
+  kps::keel::gemma4::ImageBuffer img;
+  if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
+    throw std::runtime_error("failed to decode image: " + derr);
+  }
+  const auto vcfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
+  auto pre = kps::keel::muse_vision::preprocess_muse_image(img, vcfg, vision_max_tokens);
+  if (vision_sig) {
+    if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
+    *vision_sig = kps::keel::muse_vision::fnv1a_update(
+        *vision_sig, &pre.content_hash, sizeof(pre.content_hash));
+  }
+  const int32_t n_img_toks = pre.num_merged_tokens;
+  if (images) images->push_back(std::move(pre));
+  out.tmpl("<|image_start|>");
+  std::string patches;
+  patches.reserve(static_cast<std::size_t>(n_img_toks) * 9u);
+  for (int32_t k = 0; k < n_img_toks; ++k) patches.append("<|patch|>");
+  out.tmpl(patches).tmpl("<|image_end|>");
+}
+
+inline void append_user_content(
+    std::string_view v,
+    bool allow_images,
+    int32_t vision_max_tokens,
+    RenderedPrompt& out,
+    std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
+    uint64_t* vision_sig) {
+  if (!given(v)) return;
+  if (v.front() == '"') {
+    out.content(wire::string(v));
+    return;
+  }
+  if (v.front() != '[') return;
+  for (const auto part : wire::array(v)) {
+    const auto fields = fields_of(part);
+    const auto type = text_field(fields, "type");
+    if (type == "image_url" || type == "input_image" || type == "image") {
+      append_muse_image_part(fields, allow_images, vision_max_tokens, out, images, vision_sig);
+    } else if (type == "text" || type == "input_text" || type == "output_text") {
+      out.content(text_field(fields, "text"));
+    }
+  }
+}
+
 // A past call in her own form. One whose arguments are not an object is written as the words they are.
 inline std::string atem_call(const std::string& name, std::string_view arguments) {
   const std::string text = given(arguments) && arguments.front() == '"' ? wire::string(arguments) : std::string(arguments);
@@ -324,6 +405,10 @@ struct MuseFrameRequest {
   int32_t strength = 8;
   bool someone_wakes = false;    // the caller's own words say who thinks with her
   std::string_view named_tool;   // the call is already hers to write
+  bool allow_images = false;
+  int32_t vision_max_tokens = 1024;
+  std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images = nullptr;
+  uint64_t* vision_sig = nullptr;
 };
 
 // The page in the maker's form. Throws where a request holds no messages or a role nobody here knows.
@@ -388,10 +473,14 @@ inline MusePage render_muse_page(const MuseFrameRequest& r) {
     const auto role = text_field(m, "role");
     page.answered = page.answered || role == "assistant";
     auto& to = page.answered ? page.rest : page.opening;
-    const auto body = content_of(field(m, "content"));
-    if (role == "system" || role == "developer" || role == "user") {
-      to.tmpl("<|start|>" + role + "<|message|>").content(body).tmpl("<|eot|>");
+    if (role == "user") {
+      to.tmpl("<|start|>user<|message|>");
+      append_user_content(field(m, "content"), r.allow_images, r.vision_max_tokens, to, r.images, r.vision_sig);
+      to.tmpl("<|eot|>");
+    } else if (role == "system" || role == "developer") {
+      to.tmpl("<|start|>" + role + "<|message|>").content(content_of(field(m, "content"))).tmpl("<|eot|>");
     } else if (role == "tool") {
+      const auto body = content_of(field(m, "content"));
       std::string name = text_field(m, "name");
       if (name.empty()) {
         const auto id = text_field(m, "tool_call_id");
@@ -401,6 +490,7 @@ inline MusePage render_muse_page(const MuseFrameRequest& r) {
       to.tmpl("<|start|>tool ").content(in_header(name)).tmpl("<|message|><tool_output name=\"").content(in_attribute(name));
       to.tmpl("\">\n").content(body).tmpl("\n</tool_output><|eot|>");
     } else if (role == "assistant") {
+      const auto body = content_of(field(m, "content"));
       auto thought = text_field(m, "reasoning_content");
       if (thought.empty()) thought = text_field(m, "reasoning");
       if (!thought.empty()) to.tmpl("<|start|>assistant to=self<|message|>").content(thought).tmpl("<|eom|>");

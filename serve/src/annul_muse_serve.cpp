@@ -3312,7 +3312,6 @@ void append_user_content_with_images(
     return;
   }
   if (val.front() != '[') return;
-  const auto vcfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
   bool need_nl = false;
   for (auto part_v : kps::serve::native_json_wire::array(val)) {
     auto pobj = kps::serve::native_json_wire::object(part_v);
@@ -3321,51 +3320,9 @@ void append_user_content_with_images(
       ptype = kps::serve::native_json_wire::string(it->second);
     }
     if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
-      if (!allow_images) {
-        throw std::runtime_error("vision model is not loaded on this server");
-      }
-      std::string url;
-      if (auto it = pobj.find("image_url"); it != pobj.end() && it->second != "null") {
-        if (it->second.front() == '"') {
-          url = kps::serve::native_json_wire::string(it->second);
-        } else if (it->second.front() == '{') {
-          auto uobj = kps::serve::native_json_wire::object(it->second);
-          if (auto uit = uobj.find("url"); uit != uobj.end() && uit->second != "null") {
-            url = kps::serve::native_json_wire::string(uit->second);
-          }
-        }
-      } else if (auto uit = pobj.find("url"); uit != pobj.end() && uit->second != "null") {
-        url = kps::serve::native_json_wire::string(uit->second);
-      }
-      if (url.empty() || url.rfind("data:", 0) != 0) {
-        throw std::runtime_error("image_url must be a base64 data: URI");
-      }
-      const size_t comma = url.find(',');
-      if (comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos) {
-        throw std::runtime_error("image_url data URI must specify ;base64,");
-      }
-      std::vector<uint8_t> raw_bytes;
-      std::string derr;
-      constexpr size_t kMaxImgBytes = 20ull << 20;
-      if (!kps::keel::gemma4::decode_base64(
-              std::string_view(url).substr(comma + 1), raw_bytes, derr, kMaxImgBytes)) {
-        throw std::runtime_error("invalid image_url base64: " + derr);
-      }
-      kps::keel::gemma4::ImageBuffer img;
-      if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
-        throw std::runtime_error("failed to decode image: " + derr);
-      }
-      auto pre = kps::keel::muse_vision::preprocess_muse_image(img, vcfg, opts.vision_max_tokens);
-      if (req.vision_sig == 0u) req.vision_sig = 14695981039346656037ull;
-      req.vision_sig = kps::keel::muse_vision::fnv1a_update(
-          req.vision_sig, &pre.content_hash, sizeof(pre.content_hash));
-      const int32_t n_img_toks = pre.num_merged_tokens;
-      req.images.push_back(std::move(pre));
-      conv.tmpl("<|image_start|>");
-      std::string patches;
-      patches.reserve(static_cast<size_t>(n_img_toks) * 9u);
-      for (int32_t k = 0; k < n_img_toks; ++k) patches.append("<|patch|>");
-      conv.tmpl(patches).tmpl("<|image_end|>");
+      kps::serve::muse_frame_detail::append_muse_image_part(
+          kps::serve::muse_frame_detail::fields_of(part_v),
+          allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig);
       need_nl = false;
     } else if (auto tit = pobj.find("text"); tit != pobj.end() && tit->second != "null") {
       if (need_nl) conv.content("\n");
@@ -3596,6 +3553,10 @@ ParsedChatRequest parse_openai_chat_request(
     frame.strength = *strength;
     frame.someone_wakes = someone_wakes;
     frame.named_tool = req.tool_choice == ToolChoiceMode::Named ? std::string_view(req.forced_tool_name) : std::string_view{};
+    frame.allow_images = allow_images;
+    frame.vision_max_tokens = opts.vision_max_tokens;
+    frame.images = &req.images;
+    frame.vision_sig = &req.vision_sig;
     req.page = kps::serve::render_muse_page(frame);
     return req;
   }
@@ -3708,7 +3669,7 @@ std::vector<MuseDayPage> muse_day_pages(const kps::keel::TokenizerTable& tok, co
     out.push_back(std::move(page));
   };
   write(today);
-  if (req.page.dated && req.page.answered) {
+  if (req.page.dated && req.page.answered && req.images.empty()) {
     for (const int32_t day : earlier) write(day);
   }
   return out;
@@ -4542,15 +4503,16 @@ class MuseScheduler {
   }
 
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
-  int32_t pick_idle_slot(std::span<const int32_t> toks, int32_t first_message_end) const {
+  int32_t pick_idle_slot(std::span<const int32_t> toks, int32_t first_message_end, bool has_vision = false) const {
     const auto snaps = engine_.slot_snapshots();
     kps::serve::SlotChoice choice(first_message_end, /*short_page=*/0);  // a full seat gives its oldest page
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
       // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
+      const int32_t shared = has_vision ? 0 : engine_.reusable_prefix_len(s, toks, /*may_draft=*/false);
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    engine_.reusable_prefix_len(s, toks, /*may_draft=*/false),
+                    shared,
                     snaps[static_cast<size_t>(s)].last_used_seq});
     }
     return choice.slot();
@@ -4559,11 +4521,12 @@ class MuseScheduler {
   // The day is set when a page opens and stays for that page: a conversation that goes on after midnight finds its own
   // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
   int32_t pick_page(MuseJob& job) const {
-    if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end);
-    int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end);
+    const bool has_vision = !job.req.images.empty();
+    if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end, has_vision);
+    int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end, has_vision);
     const MuseDayPage* page = &job.days.front();
-    int32_t held = sid < 0 ? 0 : engine_.reusable_prefix_len(sid, page->toks, /*may_draft=*/false);
-    for (size_t d = 1; d < job.days.size() && sid >= 0; ++d) {
+    int32_t held = (sid < 0 || has_vision) ? 0 : engine_.reusable_prefix_len(sid, page->toks, /*may_draft=*/false);
+    for (size_t d = 1; d < job.days.size() && sid >= 0 && !has_vision; ++d) {
       const auto& earlier = job.days[d];
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         const auto& slot = slots_[static_cast<size_t>(s)];

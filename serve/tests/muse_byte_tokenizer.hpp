@@ -38,7 +38,8 @@ kps::keel::TokenizerTable byte_tokenizer() {
   add("\">", kps::keel::TokenType::Normal);  // as her own tokenizer has it: one token closes a name and its tag
   t.bpe_ranks.emplace("t h", 0);
   t.bpe_ranks.emplace("\" >", 1);
-  for (const char* c : {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
+  for (const char* c : {"<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>",
+                        "<|image_start|>", "<|image_end|>", "<|patch|>"}) {
     add(c, kps::keel::TokenType::Control);
   }
   finalize_tokenizer_table(&t);
