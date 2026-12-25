@@ -521,6 +521,7 @@ struct NanoMmServerConfig {
   double fewshot_ttt_lam{0.0};
   double fewshot_ttt_ridge{0.0};
   double fewshot_ttt_alpha{1.0};
+  bool fewshot_ttt_ridge_l14{false};
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   bool audio_event_sidecar{false};
   std::string audio_event_model_path;
@@ -917,6 +918,7 @@ class NanoMmServer {
     out += ",\"max_body_bytes\":" + std::to_string(cfg_.max_body_bytes);
     out += ",\"choice_lm\":" + std::string(engine_.has_choice_lm() ? "true" : "false");
     out += ",\"choice_span\":" + std::string(engine_.has_choice_span() ? "true" : "false");
+    out += ",\"choice_span_xopt\":" + std::string(engine_.has_choice_span_xopt() ? "true" : "false");
     out += ",\"xval_num\":" + std::string(engine_.has_xval_num() ? "true" : "false");
     out += ",\"compare_facts\":" + std::string(compare_facts_active() ? "true" : "false");
     out += ",\"choice_rev_margin\":" + json_double(cfg_.choice_rev_margin);
@@ -925,6 +927,7 @@ class NanoMmServer {
     out += ",\"fewshot_ttt_lam\":" + json_double(cfg_.fewshot_ttt_lam);
     out += ",\"fewshot_ttt_ridge\":" + json_double(cfg_.fewshot_ttt_ridge);
     out += ",\"fewshot_ttt_alpha\":" + json_double(cfg_.fewshot_ttt_alpha);
+    out += ",\"fewshot_ttt_ridge_l14\":" + std::string(cfg_.fewshot_ttt_ridge_l14 ? "true" : "false");
     out += ",\"bidirectional_full\":" +
            std::string(engine_.arch().bidirectional_full ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
@@ -1954,6 +1957,80 @@ class NanoMmServer {
       y_onehot[m * num_classes + support_y[m]] = 1.0;
     }
     return solve_kernel_ridge_targets(support_h, y_onehot, target_h, num_classes, mu);
+  }
+
+  // Center each hidden block across the support set and L2-normalize each block independently,
+  // then concatenate `[L2_norm(h_l14 - mean_l14_supp) ; L2_norm(h_l34 - mean_l34_supp)]` into
+  // `[M][2*H]` support vectors and `[2*H]` target vector for `solve_kernel_ridge_targets`.
+  static bool build_concat_l14_l34_ridge_features(
+      const std::vector<std::vector<float>>& support_l14,
+      const std::vector<float>& target_l14,
+      const std::vector<std::vector<float>>& support_l34,
+      const std::vector<float>& target_l34,
+      std::vector<std::vector<float>>& out_support,
+      std::vector<float>& out_target) {
+    out_support.clear();
+    out_target.clear();
+    const size_t m_cnt = support_l14.size();
+    if (m_cnt == 0u || support_l34.size() != m_cnt || target_l14.empty() || target_l34.empty()) {
+      return false;
+    }
+    const size_t d14 = target_l14.size();
+    const size_t d34 = target_l34.size();
+    auto check_block = [&](const std::vector<std::vector<float>>& supp,
+                           const std::vector<float>& tgt, size_t dim) {
+      for (float v : tgt) {
+        if (!std::isfinite(v)) return false;
+      }
+      for (const auto& row : supp) {
+        if (row.size() != dim) return false;
+        for (float v : row) {
+          if (!std::isfinite(v)) return false;
+        }
+      }
+      return true;
+    };
+    if (!check_block(support_l14, target_l14, d14) ||
+        !check_block(support_l34, target_l34, d34)) {
+      return false;
+    }
+
+    auto compute_mean = [&](const std::vector<std::vector<float>>& supp, size_t dim) {
+      std::vector<double> mean(dim, 0.0);
+      for (const auto& row : supp) {
+        for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(row[d]);
+      }
+      const double inv_m = 1.0 / static_cast<double>(m_cnt);
+      for (double& v : mean) v *= inv_m;
+      return mean;
+    };
+    const auto mean14 = compute_mean(support_l14, d14);
+    const auto mean34 = compute_mean(support_l34, d34);
+
+    auto write_normed = [](const std::vector<float>& raw, const std::vector<double>& mean,
+                           float* dst) {
+      const size_t dim = raw.size();
+      double norm2 = 0.0;
+      for (size_t d = 0u; d < dim; ++d) {
+        const double c = static_cast<double>(raw[d]) - mean[d];
+        norm2 += c * c;
+      }
+      const double inv_n = 1.0 / (std::sqrt(norm2) + 1e-6);
+      for (size_t d = 0u; d < dim; ++d) {
+        dst[d] = static_cast<float>((static_cast<double>(raw[d]) - mean[d]) * inv_n);
+      }
+    };
+
+    const size_t total_d = d14 + d34;
+    out_support.resize(m_cnt, std::vector<float>(total_d, 0.0f));
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      write_normed(support_l14[m], mean14, out_support[m].data());
+      write_normed(support_l34[m], mean34, out_support[m].data() + d14);
+    }
+    out_target.assign(total_d, 0.0f);
+    write_normed(target_l14, mean14, out_target.data());
+    write_normed(target_l34, mean34, out_target.data() + d14);
+    return true;
   }
 
   static bool hoist_fewshot_examples_to_prefix(std::string& state, std::string& ask) {
@@ -3221,7 +3298,8 @@ class NanoMmServer {
       int& out_status,
       std::string& out_err,
       const kps::keel::gemma4::Gemma4ChoiceSpan* choice_spans = nullptr,
-      size_t n_choice_spans = 0u) {
+      size_t n_choice_spans = 0u,
+      bool capture_l14_mean = false) {
     out_cached_tokens = 0u;
     out_slot = -1;
     out_lease.reset();
@@ -3339,10 +3417,11 @@ class NanoMmServer {
             out_fwd = {};
           } else if (sb.checkpoint.seq_len == static_cast<int32_t>(reuse_len) && sb.has_last_fwd &&
                      (!compute_logits || !sb.last_fwd.logits.empty()) &&
-                     (!compute_choice || sb.last_fwd_has_choice)) {
+                     (!compute_choice || sb.last_fwd_has_choice) &&
+                     (!capture_l14_mean || !sb.last_fwd.l14_mean_hidden.empty())) {
             exact_full_hit = true;
             out_fwd = sb.last_fwd;
-          } else if (reuse_len > 1u &&
+          } else if (!capture_l14_mean && reuse_len > 1u &&
                      engine_.can_truncate_slot_seq_len(sb.checkpoint.seq_len,
                                                        static_cast<int32_t>(reuse_len - 1u))) {
             // Evaluate only the final token to obtain logits/choice without recomputing the prefix.
@@ -3350,6 +3429,9 @@ class NanoMmServer {
           } else {
             reuse_len = 0u;
           }
+        } else if (capture_l14_mean) {
+          // Capturing full-sequence L14 mean requires running lower layers over all sequence tokens.
+          reuse_len = 0u;
         }
       }
     }
@@ -3465,7 +3547,8 @@ class NanoMmServer {
             nullptr,
             transport_cancelled,
             choice_spans,
-            n_choice_spans)) {
+            n_choice_spans,
+            capture_l14_mean)) {
       const bool cancelled =
           (transport_cancelled && transport_cancelled()) ||
           (out_err.find("cancelled") != std::string::npos);
@@ -3551,11 +3634,13 @@ class NanoMmServer {
     double fewshot_ttt_lam{0.0};
     double fewshot_ttt_ridge{0.0};
     double fewshot_ttt_alpha{1.0};
+    bool fewshot_ttt_ridge_l14{false};
   };
 
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
-    return {cfg_.choice_rev_margin, cfg_.fewshot_debias_gamma, cfg_.fewshot_zs_fuse,
-            cfg_.fewshot_ttt_lam,   cfg_.fewshot_ttt_ridge,    cfg_.fewshot_ttt_alpha};
+    return {cfg_.choice_rev_margin,  cfg_.fewshot_debias_gamma, cfg_.fewshot_zs_fuse,
+            cfg_.fewshot_ttt_lam,    cfg_.fewshot_ttt_ridge,    cfg_.fewshot_ttt_alpha,
+            cfg_.fewshot_ttt_ridge_l14};
   }
 
   [[nodiscard]] bool parse_wave2_readout_params(const kps::keel::gemma4::JsonValue& root,
@@ -3589,6 +3674,15 @@ class NanoMmServer {
                        "fewshot_ttt_ridge must be finite and >= 0.0")) return false;
     if (!parse_bounded("fewshot_ttt_alpha", out.fewshot_ttt_alpha, 0.0, std::nullopt,
                        "fewshot_ttt_alpha must be finite and >= 0.0")) return false;
+    if (const auto* l14_v = root.get("fewshot_ttt_ridge_l14"); l14_v && !l14_v->is_null()) {
+      const auto b = l14_v->as_bool();
+      if (!b) {
+        out_status = 400;
+        out_err = "fewshot_ttt_ridge_l14 must be a boolean";
+        return false;
+      }
+      out.fewshot_ttt_ridge_l14 = *b;
+    }
     out_status = 200;
     return true;
   }
@@ -3615,7 +3709,9 @@ class NanoMmServer {
             ",\"fewshot_zs_fuse\":" + json_double(fwd_w2.fewshot_zs_fuse) +
             ",\"fewshot_ttt_lam\":" + json_double(fwd_w2.fewshot_ttt_lam) +
             ",\"fewshot_ttt_ridge\":" + json_double(fwd_w2.fewshot_ttt_ridge) +
-            ",\"fewshot_ttt_alpha\":" + json_double(fwd_w2.fewshot_ttt_alpha);
+            ",\"fewshot_ttt_alpha\":" + json_double(fwd_w2.fewshot_ttt_alpha) +
+            ",\"fewshot_ttt_ridge_l14\":" +
+            std::string(fwd_w2.fewshot_ttt_ridge_l14 ? "true" : "false");
     return true;
   }
 
@@ -3668,6 +3764,7 @@ class NanoMmServer {
     std::vector<double> raw_logits;
     double seat_tau{1.0};
     std::vector<float> last_hidden;
+    std::vector<float> l14_mean_hidden;
   };
 
   struct TttSupportBranch {
@@ -3733,7 +3830,8 @@ class NanoMmServer {
       SupportCacheEntry& out_entry,
       uint32_t& out_cached_tokens,
       int& out_status,
-      std::string& out_err) {
+      std::string& out_err,
+      bool capture_l14_mean = false) {
     out_cached_tokens = 0u;
     // Key by tenant namespace when authenticated/strict so private scopes stay isolated, while
     // always caching pure stateless (logits, hidden) entries even on bidir/xval architectures.
@@ -3744,24 +3842,28 @@ class NanoMmServer {
     {
       std::lock_guard<std::mutex> lk(support_cache_mu_);
       if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
-        support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
-        out_entry = it->second->second;
-        support_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
-        out_status = 200;
-        return true;
+        if (!capture_l14_mean || !it->second->second.l14_mean_hidden.empty()) {
+          support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+          out_entry = it->second->second;
+          support_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+          out_status = 200;
+          return true;
+        }
       }
     }
     ChoiceLmRawOut s_out;
     ParsedMediaRequest empty_media;
     if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, ex_state, bare_ask, options,
                             empty_media, loop_passes, transport_cancelled, s_out, out_status,
-                            out_err, sandwich_ask, /*think_tokens=*/0, /*think_margin=*/0.0)) {
+                            out_err, sandwich_ask, /*think_tokens=*/0, /*think_margin=*/0.0,
+                            capture_l14_mean)) {
       return false;
     }
     out_cached_tokens = s_out.cached_tokens;
     out_entry.raw_logits = std::move(s_out.raw_logits);
     out_entry.seat_tau = s_out.seat_tau;
     out_entry.last_hidden = std::move(s_out.last_hidden);
+    out_entry.l14_mean_hidden = std::move(s_out.l14_mean_hidden);
     support_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(support_cache_mu_);
@@ -3804,11 +3906,23 @@ class NanoMmServer {
       out_status = 200;
       return true;
     }
+    std::vector<std::pair<const FewShotExample*, size_t>> matched;
+    if (w2.fewshot_ttt_lam > 0.0) {
+      matched.reserve(fs_ctx.examples.size());
+      for (const auto& ex : fs_ctx.examples) {
+        const int idx = match_option_key(ex.label, orig_keys);
+        if (idx >= 0) matched.emplace_back(&ex, static_cast<size_t>(idx));
+      }
+    }
+    const bool want_l14 =
+        (w2.fewshot_ttt_ridge_l14 && w2.fewshot_ttt_lam > 0.0 && w2.fewshot_ttt_ridge > 0.0 &&
+         matched.size() >= 2u && matched.size() <= kKernelRidgeMaxSupport);
+
     ChoiceLmRawOut zs_out;
     if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, fs_ctx.target_state,
                             fs_ctx.bare_ask, options, media, loop_passes, transport_cancelled,
                             zs_out, out_status, out_err, sandwich_ask, /*think_tokens=*/0,
-                            /*think_margin=*/0.0)) {
+                            /*think_margin=*/0.0, want_l14)) {
       return false;
     }
     io_cached_tokens += zs_out.cached_tokens;
@@ -3816,12 +3930,6 @@ class NanoMmServer {
     out_branch.applied = true;
 
     if (w2.fewshot_ttt_lam > 0.0) {
-      std::vector<std::pair<const FewShotExample*, size_t>> matched;
-      matched.reserve(fs_ctx.examples.size());
-      for (const auto& ex : fs_ctx.examples) {
-        const int idx = match_option_key(ex.label, orig_keys);
-        if (idx >= 0) matched.emplace_back(&ex, static_cast<size_t>(idx));
-      }
       if (matched.size() >= 2u) {
         const bool want_ridge =
             (w2.fewshot_ttt_ridge > 0.0 && matched.size() <= kKernelRidgeMaxSupport &&
@@ -3829,18 +3937,22 @@ class NanoMmServer {
         std::vector<std::vector<double>> z_supp;
         std::vector<size_t> y_supp;
         std::vector<std::vector<float>> h_supp;
+        std::vector<std::vector<float>> l14_supp;
         z_supp.reserve(matched.size());
         y_supp.reserve(matched.size());
         if (want_ridge) h_supp.reserve(matched.size());
+        if (want_l14) l14_supp.reserve(matched.size());
         bool h_dims_ok = want_ridge;
+        bool l14_dims_ok = (want_ridge && want_l14 && !zs_out.l14_mean_hidden.empty());
         const size_t h_dim = zs_out.last_hidden.size();
+        const size_t l14_dim = zs_out.l14_mean_hidden.size();
         for (const auto& [ex_ptr, y_idx] : matched) {
           SupportCacheEntry entry;
           uint32_t s_cached = 0u;
           if (!get_or_eval_support_entry(scope, scope_ns, allow_shared_cache, ex_ptr->state,
                                          fs_ctx.bare_ask, options, loop_passes, sandwich_ask,
                                          transport_cancelled, entry, s_cached, out_status,
-                                         out_err)) {
+                                         out_err, want_l14)) {
             return false;
           }
           io_cached_tokens += s_cached;
@@ -3849,6 +3961,10 @@ class NanoMmServer {
           if (want_ridge) {
             if (entry.last_hidden.size() != h_dim) h_dims_ok = false;
             h_supp.push_back(std::move(entry.last_hidden));
+          }
+          if (want_l14) {
+            if (entry.l14_mean_hidden.size() != l14_dim) l14_dims_ok = false;
+            l14_supp.push_back(std::move(entry.l14_mean_hidden));
           }
         }
         const auto b_star = solve_convex_support_bias(z_supp, y_supp, options.size(),
@@ -3870,8 +3986,21 @@ class NanoMmServer {
               residual_targets[m * k_cls + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal_m[c];
             }
           }
-          const auto s_ridge = solve_kernel_ridge_targets(
-              h_supp, residual_targets, zs_out.last_hidden, k_cls, 0.25);
+          std::vector<double> s_ridge;
+          if (l14_dims_ok) {
+            std::vector<std::vector<float>> concat_supp;
+            std::vector<float> concat_tgt;
+            if (build_concat_l14_l34_ridge_features(
+                    l14_supp, zs_out.l14_mean_hidden, h_supp, zs_out.last_hidden,
+                    concat_supp, concat_tgt)) {
+              s_ridge = solve_kernel_ridge_targets(
+                  concat_supp, residual_targets, concat_tgt, k_cls, 0.25);
+            }
+          }
+          if (s_ridge.empty()) {
+            s_ridge = solve_kernel_ridge_targets(
+                h_supp, residual_targets, zs_out.last_hidden, k_cls, 0.25);
+          }
           for (size_t i = 0u; i < out_branch.z_branch.size() && i < s_ridge.size(); ++i) {
             out_branch.z_branch[i] += w2.fewshot_ttt_ridge * s_ridge[i];
           }
@@ -3994,6 +4123,7 @@ class NanoMmServer {
     std::vector<double> raw_logits;
     double seat_tau{1.0};
     std::vector<float> last_hidden;
+    std::vector<float> l14_mean_hidden;
     uint32_t cached_tokens{0};
     // System-1.5 short-thought readout (all zero/empty on the fast T=1 path).
     int32_t thought_tokens_used{0};
@@ -4024,6 +4154,7 @@ class NanoMmServer {
       out.seat_tau = 1.0;
     }
     out.last_hidden = std::move(fwd.last_hidden);
+    out.l14_mean_hidden = std::move(fwd.l14_mean_hidden);
     out.raw_logits.assign(n_options, 0.0);
     for (size_t i = 0; i < n_options; ++i) {
       if (use_choice_lm) {
@@ -4231,7 +4362,8 @@ class NanoMmServer {
       ChoiceLmRawOut& out,
       int& out_status,
       std::string& out_err,
-      bool sandwich_ask = false, int32_t think_tokens = 0, double think_margin = 0.0) {
+      bool sandwich_ask = false, int32_t think_tokens = 0, double think_margin = 0.0,
+      bool capture_l14_mean = false) {
     out = {};
     if (options.empty()) {
       out_status = 400;
@@ -4314,8 +4446,8 @@ class NanoMmServer {
     std::optional<SlotLease> q_lease;
     const bool think_active = (think_tokens > 0 && use_choice_lm);
     const size_t hoisted_len =
-        (allow_shared_cache && media.payloads.empty() && !engine_.arch().bidirectional_full &&
-         !engine_.has_choice_span() && !engine_.has_xval_num())
+        (!capture_l14_mean && allow_shared_cache && media.payloads.empty() &&
+         !engine_.arch().bidirectional_full && !engine_.has_choice_span() && !engine_.has_xval_num())
             ? find_hoisted_prefix_tokens(prompt, qseq)
             : 0u;
     if (hoisted_len > 0u) {
@@ -4380,7 +4512,7 @@ class NanoMmServer {
                                         transport_cancelled, q_slot, q_lease,
                                         fwd, out.cached_tokens, out_status, out_err,
                                         span_vec.empty() ? nullptr : span_vec.data(),
-                                        span_vec.size())) {
+                                        span_vec.size(), capture_l14_mean)) {
         return false;
       }
       if (think_active) {

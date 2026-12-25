@@ -30,6 +30,8 @@
 namespace kps::keel::gemma4 {
 
 inline constexpr int32_t kChoiceSpanRank = 256;
+inline constexpr int32_t kChoiceSpanXoptHeads = 4;
+inline constexpr double kChoiceSpanXoptRmsEps = 1e-6;
 inline constexpr int32_t kXvalNumFeats = 4;
 inline constexpr char kXvalSpecialSentinel = '\x01';
 inline constexpr size_t kLegacyChoiceOptions = 26u;
@@ -53,6 +55,14 @@ struct ChoiceSpanWeights {
   std::vector<float> w_v;      // [rank, hidden_size]
   std::vector<float> w_unary;  // [hidden_size]
   float g_span = 0.0f;         // zero at birth -> exact identity
+  // Optional `choice_span.v2` permutation-equivariant KxK cross-option attention block.
+  bool xopt_active = false;
+  std::vector<float> xopt_wq;   // [rank, rank]
+  std::vector<float> xopt_wk;   // [rank, rank]
+  std::vector<float> xopt_wv;   // [rank, rank]
+  std::vector<float> xopt_wo;   // [rank, rank]
+  std::vector<float> xopt_out;  // [rank]
+  float g_xopt = 0.0f;          // zero at birth -> exact 0.00e+00 identity
 };
 
 struct XvalNumWeights {
@@ -560,6 +570,23 @@ inline void apply_xval_num_host(
     v_vec[static_cast<size_t>(ri)] = acc;
   }
 
+  const bool run_xopt = (cs.xopt_active && cs.g_xopt != 0.0f);
+  std::vector<double> u_rows;
+  if (run_xopt) {
+    if (r <= 0 || (r % kChoiceSpanXoptHeads) != 0) {
+      err = "choice_span.xopt: rank must be positive and divisible by 4";
+      return false;
+    }
+    const size_t rr = static_cast<size_t>(r) * static_cast<size_t>(r);
+    if (cs.xopt_wq.size() != rr || cs.xopt_wk.size() != rr ||
+        cs.xopt_wv.size() != rr || cs.xopt_wo.size() != rr ||
+        cs.xopt_out.size() != static_cast<size_t>(r)) {
+      err = "choice_span.xopt: weight shape mismatch";
+      return false;
+    }
+    u_rows.resize(n_opts * static_cast<size_t>(r), 0.0);
+  }
+
   std::vector<float> h_opt(static_cast<size_t>(h), 0.0f);
   for (size_t k = 0u; k < n_opts; ++k) {
     const auto sp = opt_spans[k];
@@ -589,6 +616,9 @@ inline void apply_xval_num_host(
       for (int32_t d = 0; d < h; ++d) {
         u_i += static_cast<double>(h_opt[static_cast<size_t>(d)]) * static_cast<double>(wu_row[d]);
       }
+      if (run_xopt) {
+        u_rows[k * static_cast<size_t>(r) + static_cast<size_t>(ri)] = u_i;
+      }
       dot += u_i * v_vec[static_cast<size_t>(ri)];
     }
     double unary = 0.0;
@@ -597,6 +627,95 @@ inline void apply_xval_num_host(
                static_cast<double>(cs.w_unary[static_cast<size_t>(d)]);
     }
     out_s_raw[k] = static_cast<float>(dot * static_cast<double>(inv_sqrt_r) + unary);
+  }
+
+  if (run_xopt) {
+    const size_t n_tok = n_opts + 1u;
+    const size_t ru = static_cast<size_t>(r);
+    const size_t nh = static_cast<size_t>(kChoiceSpanXoptHeads);
+    const size_t dh = ru / nh;
+    const double inv_sqrt_dh = 1.0 / std::sqrt(static_cast<double>(dh));
+
+    auto rmsnorm_row = [&](const double* src, double* dst) {
+      double ms = 0.0;
+      for (size_t d = 0u; d < ru; ++d) ms += src[d] * src[d];
+      const double inv = 1.0 / std::sqrt(ms / static_cast<double>(ru) + kChoiceSpanXoptRmsEps);
+      for (size_t d = 0u; d < ru; ++d) dst[d] = src[d] * inv;
+    };
+
+    // X = [rmsnorm(u_0), ..., rmsnorm(u_{K-1}), rmsnorm(v_ctx)]  [K+1, R], zero positional enc.
+    std::vector<double> x_mat(n_tok * ru, 0.0);
+    for (size_t k = 0u; k < n_opts; ++k) {
+      rmsnorm_row(u_rows.data() + k * ru, x_mat.data() + k * ru);
+    }
+    rmsnorm_row(v_vec.data(), x_mat.data() + n_opts * ru);
+
+    auto matmul_nt = [&](const std::vector<double>& x, const std::vector<float>& w,
+                         std::vector<double>& y) {
+      y.assign(n_tok * ru, 0.0);
+      for (size_t t = 0u; t < n_tok; ++t) {
+        const double* xr = x.data() + t * ru;
+        double* yr = y.data() + t * ru;
+        for (size_t o = 0u; o < ru; ++o) {
+          const float* wr = w.data() + o * ru;
+          double acc = 0.0;
+          for (size_t d = 0u; d < ru; ++d) acc += xr[d] * static_cast<double>(wr[d]);
+          yr[o] = acc;
+        }
+      }
+    };
+
+    std::vector<double> q_mat, k_mat, v_mat;
+    matmul_nt(x_mat, cs.xopt_wq, q_mat);
+    matmul_nt(x_mat, cs.xopt_wk, k_mat);
+    matmul_nt(x_mat, cs.xopt_wv, v_mat);
+
+    // 4-head full bidirectional attention over [0..K] -> ctx [K+1, R].
+    std::vector<double> ctx_mat(n_tok * ru, 0.0);
+    std::vector<double> scores(n_tok, 0.0);
+    for (size_t hi = 0u; hi < nh; ++hi) {
+      const size_t h_off = hi * dh;
+      for (size_t i = 0u; i < n_tok; ++i) {
+        const double* qi = q_mat.data() + i * ru + h_off;
+        double mx = -std::numeric_limits<double>::infinity();
+        for (size_t j = 0u; j < n_tok; ++j) {
+          const double* kj = k_mat.data() + j * ru + h_off;
+          double s = 0.0;
+          for (size_t d = 0u; d < dh; ++d) s += qi[d] * kj[d];
+          s *= inv_sqrt_dh;
+          scores[j] = s;
+          if (s > mx) mx = s;
+        }
+        double denom = 0.0;
+        for (size_t j = 0u; j < n_tok; ++j) {
+          scores[j] = std::exp(scores[j] - mx);
+          denom += scores[j];
+        }
+        const double inv_denom = 1.0 / denom;
+        double* ci = ctx_mat.data() + i * ru + h_off;
+        for (size_t j = 0u; j < n_tok; ++j) {
+          const double wj = scores[j] * inv_denom;
+          const double* vj = v_mat.data() + j * ru + h_off;
+          for (size_t d = 0u; d < dh; ++d) ci[d] += wj * vj[d];
+        }
+      }
+    }
+
+    // Residual Y[k] = X[k] + ctx[k] @ W_o^T and gated score s_total[k] = s_v1[k] + g_xopt * (xopt_out . Y[k]).
+    for (size_t k = 0u; k < n_opts; ++k) {
+      const double* xk = x_mat.data() + k * ru;
+      const double* ck = ctx_mat.data() + k * ru;
+      double s_xopt = 0.0;
+      for (size_t o = 0u; o < ru; ++o) {
+        const float* wor = cs.xopt_wo.data() + o * ru;
+        double ao = 0.0;
+        for (size_t d = 0u; d < ru; ++d) ao += ck[d] * static_cast<double>(wor[d]);
+        const double y_ko = xk[o] + ao;
+        s_xopt += static_cast<double>(cs.xopt_out[o]) * y_ko;
+      }
+      out_s_raw[k] = static_cast<float>(
+          static_cast<double>(out_s_raw[k]) + static_cast<double>(cs.g_xopt) * s_xopt);
+    }
   }
   return true;
 }

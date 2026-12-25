@@ -5363,6 +5363,428 @@ void test_glowup_residual_ridge_debias_hoist_and_compare_v2() {
 
   std::printf("[PASS] test_glowup_residual_ridge_debias_hoist_and_compare_v2\n");
 }
+
+void test_rung2_choice_span_xopt_and_l14_ridge() {
+  using namespace kps::keel::gemma4;
+
+  // Shared deterministic bit-exact F32 generator matching Rust `choice_body.rs`.
+  auto det_f32 = [](uint32_t seed, size_t idx, float scale) -> float {
+    uint32_t x = seed + static_cast<uint32_t>(idx) * 0x9E3779B9u;
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    const double u = (static_cast<double>(x) / static_cast<double>(0xFFFFFFFFu)) * 2.0 - 1.0;
+    return static_cast<float>(u) * scale;
+  };
+  auto make_vec = [&](uint32_t seed, size_t len, float scale) {
+    std::vector<float> out(len);
+    for (size_t i = 0u; i < len; ++i) out[i] = det_f32(seed, i, scale);
+    return out;
+  };
+
+  // 1. choice_span.v2 xopt: exact 0.00e+00 birth identity, K=6 permutation equivariance,
+  //    and exact Rust <-> C++20 synthetic parity fixture.
+  {
+    const int32_t h = 8;
+    const int32_t r = kChoiceSpanRank;
+    const size_t tail_k = 10u;
+    const size_t options_start = 4u;
+    const std::vector<Gemma4ChoiceSpan> spans = {
+        {4u, 5u}, {5u, 7u}, {7u, 8u}, {8u, 10u}, {10u, 12u}, {12u, 14u},
+    };
+    const auto h_tail = make_vec(101u, tail_k * static_cast<size_t>(h), 0.5f);
+
+    ChoiceSpanWeights cs_v1;
+    cs_v1.active = true;
+    cs_v1.rank = r;
+    cs_v1.w_u = make_vec(202u, static_cast<size_t>(r * h), 0.25f);
+    cs_v1.w_v = make_vec(303u, static_cast<size_t>(r * h), 0.25f);
+    cs_v1.w_unary = make_vec(404u, static_cast<size_t>(h), 0.1f);
+    cs_v1.g_span = 0.75f;
+
+    ChoiceSpanWeights cs_birth = cs_v1;
+    cs_birth.xopt_active = true;
+    cs_birth.xopt_wq = make_vec(505u, static_cast<size_t>(r * r), 0.08f);
+    cs_birth.xopt_wk = make_vec(606u, static_cast<size_t>(r * r), 0.08f);
+    cs_birth.xopt_wv = make_vec(707u, static_cast<size_t>(r * r), 0.08f);
+    cs_birth.xopt_wo = make_vec(808u, static_cast<size_t>(r * r), 0.08f);
+    cs_birth.xopt_out = make_vec(909u, static_cast<size_t>(r), 0.15f);
+    cs_birth.g_xopt = 0.0f;
+
+    ChoiceSpanWeights cs_act = cs_birth;
+    cs_act.g_xopt = 0.75f;
+
+    std::array<float, kMaxChoiceOptions> s_v1{}, s_birth{}, s_act{};
+    std::string err;
+    assert(score_choice_span_s_raw(cs_v1, h_tail.data(), tail_k, h, spans.data(), spans.size(),
+                                   options_start, s_v1, err));
+    assert(score_choice_span_s_raw(cs_birth, h_tail.data(), tail_k, h, spans.data(), spans.size(),
+                                   options_start, s_birth, err));
+    assert(score_choice_span_s_raw(cs_act, h_tail.data(), tail_k, h, spans.data(), spans.size(),
+                                   options_start, s_act, err));
+
+    // Exact 0.00e+00 birth identity.
+    for (size_t k = 0u; k < spans.size(); ++k) {
+      assert(s_v1[k] == s_birth[k]);
+    }
+    double act_delta = 0.0;
+    for (size_t k = 0u; k < spans.size(); ++k) {
+      act_delta = std::max(act_delta, std::abs(static_cast<double>(s_act[k] - s_v1[k])));
+    }
+    assert(act_delta > 1e-3);
+    // Locked C++20 <-> Rust (`incubator` `ChoiceSpanHead`) parity golden vector (max_diff = 5.5e-7).
+    const std::array<double, 6> rust_golden = {
+        -0.04296504, -0.24346459, -0.91871506, 0.15682548, 0.63537991, -0.10163348,
+    };
+    double max_parity_diff = 0.0;
+    for (size_t k = 0u; k < 6u; ++k) {
+      max_parity_diff = std::max(max_parity_diff, std::abs(static_cast<double>(s_act[k]) - rust_golden[k]));
+    }
+    assert(max_parity_diff < 1e-5);
+
+    // Permutation equivariance on K=6 options.
+    const std::array<std::array<size_t, 6>, 3> perms = {{
+        {5u, 2u, 0u, 4u, 1u, 3u},
+        {1u, 0u, 3u, 2u, 5u, 4u},
+        {3u, 4u, 5u, 0u, 1u, 2u},
+    }};
+    for (const auto& perm : perms) {
+      std::vector<Gemma4ChoiceSpan> pspans(6u);
+      for (size_t i = 0u; i < 6u; ++i) pspans[i] = spans[perm[i]];
+      std::array<float, kMaxChoiceOptions> sp{};
+      assert(score_choice_span_s_raw(cs_act, h_tail.data(), tail_k, h, pspans.data(), pspans.size(),
+                                     options_start, sp, err));
+      double max_pdiff = 0.0;
+      for (size_t i = 0u; i < 6u; ++i) {
+        max_pdiff = std::max(max_pdiff, std::abs(static_cast<double>(sp[i] - s_act[perm[i]])));
+      }
+      assert(max_pdiff < 1e-5);
+    }
+  }
+
+  // Helper to parse JSON + enable bidirectional_full on synthetic bundles.
+  auto parse_or_die = [](const std::string& body) {
+    JsonValue j;
+    std::string jerr;
+    assert(parse_json(body, j, jerr));
+    return j;
+  };
+  auto enable_bidir = [](const std::filesystem::path& dir) {
+    std::ifstream ifs(dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string needle = "\"use_double_wide_mlp\": true,";
+    const size_t pos = txt.find(needle);
+    assert(pos != std::string::npos);
+    txt.replace(pos, needle.size(),
+                "\"use_double_wide_mlp\": true,\n    \"bidirectional_full\": true,");
+    std::ofstream ofs(dir / "config.json");
+    ofs << txt;
+  };
+
+  // 2. End-to-end /health + /v1/decide for choice_span.v1 vs choice_span.v2 (birth & active).
+  {
+    auto cfg = make_synth_mm_arch();
+    cfg.layer_types = {
+        Gemma4LayerType::FullAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::FullAttention,
+    };
+    cfg.recompute_kv_producer_and_head_dims();
+    const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+    const uint64_t r = static_cast<uint64_t>(kChoiceSpanRank);
+    const auto wu = make_vec(21u, static_cast<size_t>(r * h), 0.1f);
+    const auto wv = make_vec(22u, static_cast<size_t>(r * h), 0.1f);
+    const auto wun = make_vec(23u, static_cast<size_t>(h), 0.08f);
+    const auto wq = make_vec(24u, static_cast<size_t>(r * r), 0.06f);
+    const auto wk = make_vec(25u, static_cast<size_t>(r * r), 0.06f);
+    const auto wvv = make_vec(26u, static_cast<size_t>(r * r), 0.06f);
+    const auto wo = make_vec(27u, static_cast<size_t>(r * r), 0.06f);
+    const auto xout = make_vec(28u, static_cast<size_t>(r), 0.15f);
+
+    const auto d_v1 = std::filesystem::temp_directory_path() / "annul_r2_xopt_v1";
+    const auto d_birth = std::filesystem::temp_directory_path() / "annul_r2_xopt_birth";
+    const auto d_act = std::filesystem::temp_directory_path() / "annul_r2_xopt_act";
+    write_synth_mm_bundle(d_v1, cfg, {
+        {"choice_span_on", {1u}, true, {1.0f}},
+        {"choice_span.w_u", {r, h}, true, wu},
+        {"choice_span.w_v", {r, h}, true, wv},
+        {"choice_span.w_unary", {1u, h}, true, wun},
+        {"choice_span.g_span", {1u}, true, {0.75f}},
+    });
+    write_synth_mm_bundle(d_birth, cfg, {
+        {"choice_span_on", {1u}, true, {1.0f}},
+        {"choice_span.w_u", {r, h}, true, wu},
+        {"choice_span.w_v", {r, h}, true, wv},
+        {"choice_span.w_unary", {1u, h}, true, wun},
+        {"choice_span.g_span", {1u}, true, {0.75f}},
+        {"choice_span.xopt_wq", {r, r}, true, wq},
+        {"choice_span.xopt_wk", {r, r}, true, wk},
+        {"choice_span.xopt_wv", {r, r}, true, wvv},
+        {"choice_span.xopt_wo", {r, r}, true, wo},
+        {"choice_span.xopt_out", {1u, r}, true, xout},
+        {"choice_span.g_xopt", {1u}, true, {0.0f}},
+    });
+    write_synth_mm_bundle(d_act, cfg, {
+        {"choice_span_on", {1u}, true, {1.0f}},
+        {"choice_span.w_u", {r, h}, true, wu},
+        {"choice_span.w_v", {r, h}, true, wv},
+        {"choice_span.w_unary", {1u, h}, true, wun},
+        {"choice_span.g_span", {1u}, true, {0.75f}},
+        {"choice_span.xopt_wq", {r, r}, true, wq},
+        {"choice_span.xopt_wk", {r, r}, true, wk},
+        {"choice_span.xopt_wv", {r, r}, true, wvv},
+        {"choice_span.xopt_wo", {r, r}, true, wo},
+        {"choice_span.xopt_out", {1u, r}, true, xout},
+        {"choice_span.g_xopt", {1u}, true, {0.75f}},
+    });
+    for (const auto& d : {d_v1, d_birth, d_act}) enable_bidir(d);
+
+    const std::string body =
+        R"({"state":"Canary breach on prod node","questions":{"q1":{"type":"choice","criteria":["hold","promote","rollback"]}}})";
+    auto run_srv = [&](const std::filesystem::path& dir, bool& out_xopt) {
+      NanoMmServerConfig scfg;
+      scfg.model_path = dir.string();
+      scfg.device = RequestedDevice::Cpu;
+      scfg.max_slots = 1;
+      scfg.max_ctx = 512;
+      NanoMmServer srv(scfg);
+      std::string err;
+      assert(srv.init(err));
+      const auto hj = parse_or_die(srv.health_json());
+      assert(hj.get_bool("choice_span").value_or(false));
+      out_xopt = hj.get_bool("choice_span_xopt").value_or(false);
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/decide";
+      req.body = body;
+      const auto resp = srv.handle_decide_request(std::move(req));
+      assert(resp.http_status == 200);
+      return parse_or_die(resp.body);
+    };
+
+    bool xo_v1 = true, xo_birth = false, xo_act = false;
+    const auto j_v1 = run_srv(d_v1, xo_v1);
+    const auto j_birth = run_srv(d_birth, xo_birth);
+    const auto j_act = run_srv(d_act, xo_act);
+    assert(!xo_v1 && xo_birth && xo_act);
+
+    const auto* pv1 = j_v1.get("answers")->get("q1")->get("probabilities")->as_object();
+    const auto* pbi = j_birth.get("answers")->get("q1")->get("probabilities")->as_object();
+    const auto* pac = j_act.get("answers")->get("q1")->get("probabilities")->as_object();
+    double act_shift = 0.0;
+    for (const auto& [k, v] : *pv1) {
+      assert(*v.as_number() == *pbi->at(k).as_number());  // bit-for-bit birth identity!
+      act_shift = std::max(act_shift, std::abs(*v.as_number() - *pac->at(k).as_number()));
+    }
+    assert(act_shift > 1e-4);
+
+    for (const auto& d : {d_v1, d_birth, d_act}) std::filesystem::remove_all(d);
+  }
+
+  // 3. Pre-collapse L14 mean-state hidden capture (causal & bidir, chunk-invariant)
+  //    + end-to-end eval_fewshot_ttt_branch with fewshot_ttt_ridge_l14 = true/false.
+  {
+    auto cfg = make_synth_mm_arch();
+    cfg.layer_types = {
+        Gemma4LayerType::FullAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::FullAttention,
+    };
+    cfg.recompute_kv_producer_and_head_dims();
+    const auto d_causal = std::filesystem::temp_directory_path() / "annul_r2_l14_causal";
+    const auto d_bidir = std::filesystem::temp_directory_path() / "annul_r2_l14_bidir";
+    write_synth_mm_bundle(d_causal, cfg);
+    write_synth_mm_bundle(d_bidir, cfg);
+    enable_bidir(d_bidir);
+
+    const std::vector<uint32_t> toks = {2u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u};
+    for (const auto& dir : {d_causal, d_bidir}) {
+      Gemma4ModelArchive arch;
+      std::string err;
+      assert(arch.open(dir.string(), err));
+
+      auto run_engine = [&](int32_t chunk_sz, bool cap_l14) {
+        Gemma4EngineOptions eopts;
+        eopts.backend = Gemma4BackendKind::Cpu;
+        eopts.max_slots = 1;
+        eopts.max_full_ctx = 128;
+        eopts.prefill_chunk_size = chunk_sz;
+        Gemma4Engine eng;
+        std::string eerr;
+        assert(eng.init(arch, eopts, eerr));
+        Gemma4ForwardResult fwd;
+        assert(eng.prefill_and_eval(0, toks.data(), toks.size(), nullptr, 0u, 1,
+                                    /*compute_logits=*/false, /*compute_choice=*/true, fwd, eerr,
+                                    nullptr, {}, nullptr, 0u, cap_l14));
+        return fwd;
+      };
+
+      const auto fwd_off = run_engine(64, false);
+      assert(fwd_off.l14_mean_hidden.empty());
+
+      const auto fwd_c64 = run_engine(64, true);
+      const auto fwd_c2 = run_engine(2, true);
+      assert(fwd_c64.l14_mean_hidden.size() == static_cast<size_t>(cfg.hidden_size));
+      assert(fwd_c2.l14_mean_hidden.size() == static_cast<size_t>(cfg.hidden_size));
+
+      double l14_norm2 = 0.0;
+      double max_chunk_diff = 0.0;
+      for (size_t d = 0u; d < fwd_c64.l14_mean_hidden.size(); ++d) {
+        const float a = fwd_c64.l14_mean_hidden[d];
+        const float b = fwd_c2.l14_mean_hidden[d];
+        assert(std::isfinite(a) && std::isfinite(b));
+        l14_norm2 += static_cast<double>(a) * static_cast<double>(a);
+        max_chunk_diff = std::max(max_chunk_diff, std::abs(static_cast<double>(a - b)));
+      }
+      assert(std::sqrt(l14_norm2) > 1e-4);
+      assert(max_chunk_diff < 1e-5);
+    }
+
+    // Feature concatenation helper check (`[L2_norm(h14 - mean14) ; L2_norm(h34 - mean34)]`).
+    {
+      const std::vector<std::vector<float>> s14 = {{10.0f, 0.0f}, {0.0f, 10.0f}};
+      const std::vector<float> t14 = {9.0f, 1.0f};
+      const std::vector<std::vector<float>> s34 = {{0.01f, 0.0f}, {0.0f, 0.01f}};
+      const std::vector<float> t34 = {0.009f, 0.001f};
+      std::vector<std::vector<float>> c_supp;
+      std::vector<float> c_tgt;
+      assert(NanoMmServer::build_concat_l14_l34_ridge_features(s14, t14, s34, t34, c_supp, c_tgt));
+      assert(c_supp.size() == 2u && c_supp[0].size() == 4u && c_tgt.size() == 4u);
+      // Both L14 and L34 blocks are independently L2-normalized despite 1000x raw scale difference!
+      const double n14 = std::hypot(c_tgt[0], c_tgt[1]);
+      const double n34 = std::hypot(c_tgt[2], c_tgt[3]);
+      assert(std::abs(n14 - 1.0) < 1e-3 && std::abs(n34 - 1.0) < 1e-3);
+    }
+
+    // End-to-end server test: default false bit-identical, server flag true, per-request upgrade,
+    // /v1/decide + /v1/systemone + /v1/decisions, and fail-closed 400 on non-boolean override.
+    const std::string ex_block =
+        "Classify the alert.\\n"
+        "Example 1:\\nInput: database timeout on checkout\\nAnswer: alpha\\n\\n"
+        "Example 2:\\nInput: stripe invoice duplicate\\nAnswer: beta\\n\\n"
+        "Example 3:\\nInput: redis cache miss storm\\nAnswer: gamma";
+
+    // (a) Default off -> per-request true upgrades cached support entries cleanly.
+    {
+      NanoMmServerConfig scfg;
+      scfg.model_path = d_bidir.string();
+      scfg.device = RequestedDevice::Cpu;
+      scfg.max_slots = 2;
+      scfg.max_ctx = 512;
+      scfg.fewshot_zs_fuse = 0.5;
+      scfg.fewshot_ttt_lam = 0.15;
+      scfg.fewshot_ttt_ridge = 2.0;
+      scfg.fewshot_ttt_alpha = 1.0;
+      scfg.fewshot_ttt_ridge_l14 = false;
+      NanoMmServer srv(scfg);
+      std::string err;
+      assert(srv.init(err));
+      assert(srv.health_json().find("\"fewshot_ttt_ridge_l14\":false") != std::string::npos);
+
+      HttpRequest r_off;
+      r_off.method = "POST";
+      r_off.target = "/v1/decide";
+      r_off.body = R"({"state":"database timeout on login","questions":{"q1":{"type":"choice","ask":")" +
+                   ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+      const auto resp_off = srv.handle_decide_request(std::move(r_off));
+      assert(resp_off.http_status == 200);
+      assert(srv.support_cache_size() == 3u);
+
+      // Explicit false is bit-for-bit identical.
+      HttpRequest r_off2;
+      r_off2.method = "POST";
+      r_off2.target = "/v1/decide";
+      r_off2.body =
+          R"({"state":"database timeout on login","fewshot_ttt_ridge_l14":false,"questions":{"q1":{"type":"choice","ask":")" +
+          ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+      const auto resp_off2 = srv.handle_decide_request(std::move(r_off2));
+      assert(resp_off2.http_status == 200);
+      const auto j_off = parse_or_die(resp_off.body);
+      const auto j_off2 = parse_or_die(resp_off2.body);
+      const auto* p_off = j_off.get("answers")->get("q1")->get("probabilities")->as_object();
+      const auto* p_off2 = j_off2.get("answers")->get("q1")->get("probabilities")->as_object();
+      for (const auto& [k, v] : *p_off) {
+        assert(*v.as_number() == *p_off2->at(k).as_number());
+      }
+
+      // Per-request `fewshot_ttt_ridge_l14: true` upgrades cached entries cleanly and hits on repeat!
+      HttpRequest r_l14;
+      r_l14.method = "POST";
+      r_l14.target = "/v1/decide";
+      r_l14.body =
+          R"({"state":"database timeout on login","fewshot_ttt_ridge_l14":true,"questions":{"q1":{"type":"choice","ask":")" +
+          ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+      const auto resp_l14 = srv.handle_decide_request(std::move(r_l14));
+      assert(resp_l14.http_status == 200);
+      const auto j_l14 = parse_or_die(resp_l14.body);
+      assert(j_l14.get("answers")->get("q1")->get_bool("fewshot_ttt_ridge_applied").value_or(false));
+      assert(srv.support_cache_size() == 3u);
+      const uint64_t hits_before = srv.support_cache_hits();
+
+      HttpRequest r_l14_2;
+      r_l14_2.method = "POST";
+      r_l14_2.target = "/v1/decide";
+      r_l14_2.body =
+          R"({"state":"billing invoice retry","fewshot_ttt_ridge_l14":true,"questions":{"q1":{"type":"choice","ask":")" +
+          ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+      const auto resp_l14_2 = srv.handle_decide_request(std::move(r_l14_2));
+      assert(resp_l14_2.http_status == 200);
+      assert(srv.support_cache_hits() == hits_before + 3u);
+
+      // Fail closed with 400 on non-boolean override across endpoints.
+      HttpRequest bad_b;
+      bad_b.method = "POST";
+      bad_b.target = "/v1/decide";
+      bad_b.body = R"({"state":"x","fewshot_ttt_ridge_l14":"yes","questions":{"q1":{"type":"choice","criteria":["a","b"]}}})";
+      assert(srv.handle_decide_request(std::move(bad_b)).http_status == 400);
+    }
+
+    // (b) Server flag enabled by default across /v1/decide, /v1/systemone, /v1/decisions.
+    {
+      NanoMmServerConfig scfg;
+      scfg.model_path = d_bidir.string();
+      scfg.device = RequestedDevice::Cpu;
+      scfg.max_slots = 2;
+      scfg.max_ctx = 512;
+      scfg.fewshot_zs_fuse = 0.5;
+      scfg.fewshot_ttt_lam = 0.15;
+      scfg.fewshot_ttt_ridge = 2.0;
+      scfg.fewshot_ttt_alpha = 1.0;
+      scfg.fewshot_ttt_ridge_l14 = true;
+      NanoMmServer srv(scfg);
+      std::string err;
+      assert(srv.init(err));
+      assert(srv.health_json().find("\"fewshot_ttt_ridge_l14\":true") != std::string::npos);
+
+      HttpRequest r_sys;
+      r_sys.method = "POST";
+      r_sys.target = "/v1/systemone";
+      r_sys.body =
+          R"({"state":"api gateway timeout","questions":{"q1":{"type":"choice","instructions":")" +
+          ex_block + R"(","criteria":{"alpha":"","beta":"","gamma":""}}}})";
+      assert(srv.handle_systemone_request(std::move(r_sys)).http_status == 200);
+
+      HttpRequest r_dec;
+      r_dec.method = "POST";
+      r_dec.target = "/v1/decisions";
+      r_dec.body =
+          R"({"input":"search latency spike","questions":[{"type":"choice","name":"q1","instructions":")" +
+          ex_block +
+          R"(","choices":[{"value":"alpha"},{"value":"beta"},{"value":"gamma"}]}]})";
+      assert(srv.handle_decisions_request(std::move(r_dec)).http_status == 200);
+      assert(srv.support_cache_size() == 3u && srv.support_cache_hits() == 3u);
+    }
+
+    std::filesystem::remove_all(d_causal);
+    std::filesystem::remove_all(d_bidir);
+  }
+
+  std::printf("[PASS] test_rung2_choice_span_xopt_and_l14_ridge\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5402,6 +5824,8 @@ int main(int argc, char** argv) {
       test_fewshot_ttt_support_and_kernel_ridge);
   run("glowup_residual_ridge_debias_hoist_and_compare_v2",
       test_glowup_residual_ridge_debias_hoist_and_compare_v2);
+  run("rung2_choice_span_xopt_and_l14_ridge",
+      test_rung2_choice_span_xopt_and_l14_ridge);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

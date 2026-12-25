@@ -104,6 +104,7 @@ void print_usage(const char* argv0) {
       << "  --fewshot-ttt-lam <f64>        Convex support bias L2 regularization >= 0.0 (default: 0.0, off)\n"
       << "  --fewshot-ttt-ridge <f64>      Weight >= 0.0 on Kernel Ridge Prototype s_ridge (default: 0.0)\n"
       << "  --fewshot-ttt-alpha <f64>      Scale >= 0.0 on convex support bias b* (default: 1.0)\n"
+      << "  --fewshot-ttt-ridge-l14        Concatenate pre-collapse L14 mean hidden state with L34 in Kernel Ridge\n"
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
@@ -416,6 +417,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.fewshot_ttt_alpha = d;
+    } else if (arg == "--fewshot-ttt-ridge-l14") {
+      opts.srv.fewshot_ttt_ridge_l14 = true;
     } else if (arg == "--require-auth-scope") {
       opts.srv.require_authenticated_scope = true;
     } else if (arg == "--scope-hmac-key") {
