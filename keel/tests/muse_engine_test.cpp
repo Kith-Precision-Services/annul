@@ -8060,6 +8060,375 @@ void run_metal_solospec_bf16_path_parity_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_solospec_wmma_litetree_parity_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err));
+  if (hsaco_env && hsaco_env[0] != '\0') assert(mod.load_metallib_file(dev, hsaco_env, err));
+  else assert(mod.load_default_directory(dev, err));
+
+  auto must_resolve = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+    const catalyst_metal::MetalKernelInfo* k = nullptr;
+    assert(mod.resolve(name, k, err));
+    return k;
+  };
+  const auto* k_lora_dn     = must_resolve("k_muse_lora_down_wmma");
+  const auto* k_lora_up     = must_resolve("k_muse_lora_up_add_wmma");
+  const auto* k_lora_dn16   = must_resolve("k_muse_lora_down_wmma_m16");
+  const auto* k_lora_up16   = must_resolve("k_muse_lora_up_add_wmma_m16");
+  const auto* k_tf_gemm_t   = must_resolve("k_muse_tail_fusion_gemm_m_tiled");
+  const auto* k_tf_lmix     = must_resolve("k_muse_tail_fusion_layer_mix");
+  const auto* k_lt_cb       = must_resolve("k_muse_litetree_embed_cb");
+  const auto* k_lt_ctx      = must_resolve("k_muse_litetree_ctx_proj");
+  const auto* k_fq_pair     = must_resolve("k_muse_fitq2_wmma16_pair");
+  const auto* k_fq_t3_pair  = must_resolve("k_muse_fitq2_t3_wmma16_pair");
+  const auto* k_fq_sg16     = must_resolve("k_muse_fitq2_sg_tg_m16");
+
+  auto f32_to_f16 = [](float v) -> uint16_t {
+    __fp16 h = static_cast<__fp16>(v);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2u);
+    return u;
+  };
+  auto f16_to_f32 = [](uint16_t u) -> float {
+    __fp16 h = 0;
+    std::memcpy(&h, &u, 2u);
+    return static_cast<float>(h);
+  };
+  auto f32_to_bf16 = [](float v) -> uint16_t { return muse_vision::f32_to_bf16_rn(v); };
+  auto bf16_to_f32 = [](uint16_t h) -> float {
+    const uint32_t u = static_cast<uint32_t>(h) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4u);
+    return f;
+  };
+  auto silu_ref = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+  auto run_k = [&](const catalyst_metal::MetalKernelInfo* ki, const void* arg, size_t sz,
+                   uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx_t) {
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push(*ki, gx, gy, gz, bx_t, 1u, 1u, arg, sz, true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  DetRng rng(2026122502ull);
+  auto rand_f = [&](float lo, float hi) -> float {
+    const float u = static_cast<float>(rng.next_u64() & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+    return lo + (hi - lo) * u;
+  };
+
+  // 1. WMMA LoRA (both general M=1..64 and M16 specialized, x_f32 and x_f16, strided y_stride)
+  {
+    struct DownWmmaArgs { uint64_t xf32, xf16, a, z; int32_t M, in_d, rank; };
+    struct UpWmmaArgs   { uint64_t z, b, y; int32_t y_stride, M, out_d, rank; float scale; };
+    const int32_t K = 256, N = 160, y_stride = 192;
+    const float scale = 0.75f;
+    for (int32_t R : {16, 64, 256}) {
+      for (int32_t M : {1, 7, 16, 23, 32, 48, 64}) {
+        if (R == 256 && (M == 7 || M == 23 || M == 48)) continue;
+        std::vector<float> X(static_cast<size_t>(M) * K);
+        std::vector<uint16_t> X16(static_cast<size_t>(M) * K);
+        std::vector<uint16_t> A(static_cast<size_t>(R) * K);
+        std::vector<uint16_t> B(static_cast<size_t>(N) * R);
+        std::vector<float> Y0(static_cast<size_t>(M) * y_stride);
+        std::vector<float> Zref(static_cast<size_t>(M) * R, 0.0f);
+        std::vector<float> Yref(static_cast<size_t>(M) * y_stride, 0.0f);
+        for (size_t i = 0; i < X.size(); ++i) {
+          X[i] = rand_f(-0.5f, 0.5f);
+          X16[i] = f32_to_f16(X[i]);
+        }
+        for (auto& h : A) h = f32_to_f16(rand_f(-0.2f, 0.2f));
+        for (auto& h : B) h = f32_to_f16(rand_f(-0.2f, 0.2f));
+        for (auto& v : Y0) v = rand_f(-1.5f, 1.5f);
+        Yref = Y0;
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t r = 0; r < R; ++r) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < K; ++k) {
+              acc += static_cast<double>(f16_to_f32(X16[static_cast<size_t>(m) * K + k])) *
+                     f16_to_f32(A[static_cast<size_t>(r) * K + k]);
+            }
+            Zref[static_cast<size_t>(m) * R + r] = static_cast<float>(acc);
+          }
+          for (int32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int32_t r = 0; r < R; ++r) {
+              acc += static_cast<double>(f16_to_f32(f32_to_f16(Zref[static_cast<size_t>(m) * R + r]))) *
+                     f16_to_f32(B[static_cast<size_t>(n) * R + r]);
+            }
+            Yref[static_cast<size_t>(m) * y_stride + n] =
+                Y0[static_cast<size_t>(m) * y_stride + n] + scale * static_cast<float>(acc);
+          }
+        }
+        catalyst_metal::MetalUmaAlloc bx{}, bx16{}, ba{}, bb{}, bz{}, by{};
+        assert(dev.alloc_shared(X.size() * 4u, bx, err));
+        assert(dev.alloc_shared(X16.size() * 2u, bx16, err));
+        assert(dev.alloc_shared(A.size() * 2u, ba, err));
+        assert(dev.alloc_shared(B.size() * 2u, bb, err));
+        assert(dev.alloc_shared(Zref.size() * 4u, bz, err));
+        assert(dev.alloc_shared(Y0.size() * 4u, by, err));
+        std::memcpy(bx.host_ptr, X.data(), bx.size);
+        std::memcpy(bx16.host_ptr, X16.data(), bx16.size);
+        std::memcpy(ba.host_ptr, A.data(), ba.size);
+        std::memcpy(bb.host_ptr, B.data(), bb.size);
+
+        for (int use_f16 : {0, 1}) {
+          std::memcpy(by.host_ptr, Y0.data(), by.size);
+          DownWmmaArgs da{use_f16 ? 0ull : bx.gpu_addr, use_f16 ? bx16.gpu_addr : 0ull,
+                          ba.gpu_addr, bz.gpu_addr, M, K, R};
+          UpWmmaArgs ua{bz.gpu_addr, bb.gpu_addr, by.gpu_addr, y_stride, M, N, R, scale};
+          run_k(k_lora_dn, &da, sizeof(da), static_cast<uint32_t>(R / 16), 1u, 1u, 256u);
+          run_k(k_lora_up, &ua, sizeof(ua), static_cast<uint32_t>((N + 31) / 32), 1u, 1u, 256u);
+          const auto* gz = static_cast<const float*>(bz.host_ptr);
+          const auto* gy = static_cast<const float*>(by.host_ptr);
+          float mdz = 0.0f, mdy = 0.0f;
+          for (size_t i = 0; i < Zref.size(); ++i) mdz = std::max(mdz, std::fabs(gz[i] - Zref[i]));
+          for (size_t i = 0; i < Yref.size(); ++i) mdy = std::max(mdy, std::fabs(gy[i] - Yref[i]));
+          assert(mdz < 1e-4f);
+          assert(mdy < 5e-4f);
+
+          if (M <= 16) {
+            std::memcpy(by.host_ptr, Y0.data(), by.size);
+            std::memset(bz.host_ptr, 0, bz.size);
+            run_k(k_lora_dn16, &da, sizeof(da), static_cast<uint32_t>(R / 8), 1u, 1u, 128u);
+            run_k(k_lora_up16, &ua, sizeof(ua), static_cast<uint32_t>((N + 31) / 32), 1u, 1u, 256u);
+            mdz = 0.0f; mdy = 0.0f;
+            for (size_t i = 0; i < Zref.size(); ++i) mdz = std::max(mdz, std::fabs(gz[i] - Zref[i]));
+            for (size_t i = 0; i < Yref.size(); ++i) mdy = std::max(mdy, std::fabs(gy[i] - Yref[i]));
+            assert(mdz < 1e-4f);
+            assert(mdy < 5e-4f);
+          }
+        }
+        for (auto* b : {&bx, &bx16, &ba, &bb, &bz, &by}) dev.free_shared(*b);
+      }
+    }
+  }
+
+  // 2. k_muse_tail_fusion_gemm_m_tiled (M=1,4,5,7,8,16,23; vec4 + odd K; silu/res)
+  {
+    struct GemmMArgs { uint64_t w, x, y; int32_t M, N, K, apply_silu, add_residual; };
+    const int32_t N = 67;
+    for (int32_t M : {1, 4, 5, 7, 8, 16, 23}) {
+      for (int32_t K : {128, 71}) {
+        for (int32_t silu : {0, 1}) {
+          const int32_t add_res = (M & 1);
+          std::vector<float> W(static_cast<size_t>(N) * K), X(static_cast<size_t>(M) * K);
+          std::vector<float> Y0(static_cast<size_t>(M) * N), ref(static_cast<size_t>(M) * N);
+          for (auto& v : W) v = rand_f(-0.5f, 0.5f);
+          for (auto& v : X) v = rand_f(-1.0f, 1.0f);
+          for (auto& v : Y0) v = rand_f(-2.0f, 2.0f);
+          for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+              double acc = 0.0;
+              for (int32_t k = 0; k < K; ++k) {
+                acc += static_cast<double>(W[static_cast<size_t>(n) * K + k]) *
+                       X[static_cast<size_t>(m) * K + k];
+              }
+              const float v = silu ? silu_ref(static_cast<float>(acc)) : static_cast<float>(acc);
+              const size_t yi = static_cast<size_t>(m) * N + n;
+              ref[yi] = add_res ? (Y0[yi] + v) : v;
+            }
+          }
+          catalyst_metal::MetalUmaAlloc bw{}, bx{}, by{};
+          assert(dev.alloc_shared(W.size() * 4u, bw, err));
+          assert(dev.alloc_shared(X.size() * 4u, bx, err));
+          assert(dev.alloc_shared(Y0.size() * 4u, by, err));
+          std::memcpy(bw.host_ptr, W.data(), bw.size);
+          std::memcpy(bx.host_ptr, X.data(), bx.size);
+          std::memcpy(by.host_ptr, Y0.data(), by.size);
+          GemmMArgs args{bw.gpu_addr, bx.gpu_addr, by.gpu_addr, M, N, K, silu, add_res};
+          run_k(k_tf_gemm_t, &args, sizeof(args),
+                static_cast<uint32_t>((N + 3) / 4), static_cast<uint32_t>((M + 7) / 8), 1u, 128u);
+          const auto* got = static_cast<const float*>(by.host_ptr);
+          float md = 0.0f;
+          for (size_t i = 0; i < ref.size(); ++i) md = std::max(md, std::fabs(got[i] - ref[i]));
+          assert(md < 2e-5f);
+          for (auto* b : {&bw, &bx, &by}) dev.free_shared(*b);
+        }
+      }
+    }
+  }
+
+  // 3. k_muse_tail_fusion_layer_mix multi-TG grid == single-TG grid == FP64 CPU reference
+  {
+    struct LmixArgs { uint64_t fc, conv, gate, h; int32_t B, D; };
+    const int32_t B = 16, D = 773;
+    std::vector<float> fc(D), conv(3 * D), gate(static_cast<size_t>(B) * D), h0(static_cast<size_t>(B) * D);
+    for (auto& v : fc) v = rand_f(-1.0f, 1.0f);
+    for (auto& v : conv) v = rand_f(-0.3f, 0.3f);
+    for (auto& v : gate) v = rand_f(-0.5f, 0.5f);
+    for (auto& v : h0) v = rand_f(-1.0f, 1.0f);
+    std::vector<float> ref(h0.size(), 0.0f);
+    for (int32_t c = 0; c < D; ++c) {
+      for (int32_t j = 0; j < B; ++j) {
+        const double prev = (j > 0) ? h0[static_cast<size_t>(j - 1) * D + c] : 0.0;
+        const double cur  = h0[static_cast<size_t>(j) * D + c];
+        const double next = (j + 1 < B) ? h0[static_cast<size_t>(j + 1) * D + c] : 0.0;
+        ref[static_cast<size_t>(j) * D + c] = static_cast<float>(
+            cur + conv[c] * prev + conv[D + c] * cur + conv[2 * D + c] * next +
+            gate[static_cast<size_t>(j) * D + c] * fc[c]);
+      }
+    }
+    catalyst_metal::MetalUmaAlloc bfc{}, bconv{}, bgate{}, bh1{}, bh2{};
+    assert(dev.alloc_shared(fc.size() * 4u, bfc, err));
+    assert(dev.alloc_shared(conv.size() * 4u, bconv, err));
+    assert(dev.alloc_shared(gate.size() * 4u, bgate, err));
+    assert(dev.alloc_shared(h0.size() * 4u, bh1, err));
+    assert(dev.alloc_shared(h0.size() * 4u, bh2, err));
+    std::memcpy(bfc.host_ptr, fc.data(), bfc.size);
+    std::memcpy(bconv.host_ptr, conv.data(), bconv.size);
+    std::memcpy(bgate.host_ptr, gate.data(), bgate.size);
+    std::memcpy(bh1.host_ptr, h0.data(), bh1.size);
+    std::memcpy(bh2.host_ptr, h0.data(), bh2.size);
+    LmixArgs a1{bfc.gpu_addr, bconv.gpu_addr, bgate.gpu_addr, bh1.gpu_addr, B, D};
+    LmixArgs a2{bfc.gpu_addr, bconv.gpu_addr, bgate.gpu_addr, bh2.gpu_addr, B, D};
+    run_k(k_tf_lmix, &a1, sizeof(a1), 1u, 1u, 1u, 256u);
+    run_k(k_tf_lmix, &a2, sizeof(a2), static_cast<uint32_t>((D + 255) / 256), 1u, 1u, 256u);
+    assert(std::memcmp(bh1.host_ptr, bh2.host_ptr, bh1.size) == 0);
+    const auto* got = static_cast<const float*>(bh2.host_ptr);
+    float md = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) md = std::max(md, std::fabs(got[i] - ref[i]));
+    assert(md < 2e-6f);
+    for (auto* b : {&bfc, &bconv, &bgate, &bh1, &bh2}) dev.free_shared(*b);
+  }
+
+  // 4. k_muse_litetree_embed_cb (Q8Soa fmt=0 and BF16 fmt=1) + k_muse_litetree_ctx_proj
+  {
+    struct LtCbArgs  { uint64_t ew, esc; int32_t esc_st, fmt; uint64_t wm, bi, out; int32_t V, R, D; float sc; };
+    struct LtCtxArgs { uint64_t h, w, b, out; int32_t M, R, D; float sc; };
+    const int32_t V = 17, R = 64, D = 128, M = 12;
+    const float sc = 0.5f;
+    std::vector<float> E_f32(static_cast<size_t>(V) * D), W(static_cast<size_t>(R) * D), bias(R);
+    std::vector<int8_t> E_q8(static_cast<size_t>(V) * D);
+    std::vector<uint16_t> E_sc(static_cast<size_t>(V) * (D / 32)), E_bf16(static_cast<size_t>(V) * D);
+    for (int32_t v = 0; v < V; ++v) {
+      for (int32_t b = 0; b < D / 32; ++b) {
+        const float d = rand_f(0.01f, 0.05f);
+        E_sc[static_cast<size_t>(v) * (D / 32) + b] = f32_to_f16(d);
+        const float df = f16_to_f32(E_sc[static_cast<size_t>(v) * (D / 32) + b]);
+        for (int32_t j = 0; j < 32; ++j) {
+          const int8_t q = static_cast<int8_t>(static_cast<int32_t>(rng.next_u64() % 201) - 100);
+          E_q8[static_cast<size_t>(v) * D + b * 32 + j] = q;
+          E_f32[static_cast<size_t>(v) * D + b * 32 + j] = df * static_cast<float>(q);
+          E_bf16[static_cast<size_t>(v) * D + b * 32 + j] = f32_to_bf16(E_f32[static_cast<size_t>(v) * D + b * 32 + j]);
+        }
+      }
+    }
+    for (auto& v : W) v = rand_f(-0.25f, 0.25f);
+    for (auto& v : bias) v = rand_f(-0.5f, 0.5f);
+    catalyst_metal::MetalUmaAlloc bq8{}, bsc{}, bbf{}, bw{}, bbi{}, bout{};
+    assert(dev.alloc_shared(E_q8.size(), bq8, err));
+    assert(dev.alloc_shared(E_sc.size() * 2u, bsc, err));
+    assert(dev.alloc_shared(E_bf16.size() * 2u, bbf, err));
+    assert(dev.alloc_shared(W.size() * 4u, bw, err));
+    assert(dev.alloc_shared(bias.size() * 4u, bbi, err));
+    assert(dev.alloc_shared(static_cast<size_t>(V) * R * 2u, bout, err));
+    std::memcpy(bq8.host_ptr, E_q8.data(), bq8.size);
+    std::memcpy(bsc.host_ptr, E_sc.data(), bsc.size);
+    std::memcpy(bbf.host_ptr, E_bf16.data(), bbf.size);
+    std::memcpy(bw.host_ptr, W.data(), bw.size);
+    std::memcpy(bbi.host_ptr, bias.data(), bbi.size);
+    for (int32_t fmt : {0, 1}) {
+      LtCbArgs a{fmt == 0 ? bq8.gpu_addr : bbf.gpu_addr, fmt == 0 ? bsc.gpu_addr : 0ull,
+                 fmt == 0 ? (D / 32) : 0, fmt, bw.gpu_addr, bbi.gpu_addr, bout.gpu_addr, V, R, D, sc};
+      run_k(k_lt_cb, &a, sizeof(a), static_cast<uint32_t>(V), 1u, 1u, 128u);
+      const auto* got = static_cast<const uint16_t*>(bout.host_ptr);
+      float md = 0.0f;
+      for (int32_t v = 0; v < V; ++v) {
+        for (int32_t r = 0; r < R; ++r) {
+          double acc = 0.0;
+          for (int32_t c = 0; c < D; ++c) {
+            const float e = (fmt == 0) ? E_f32[static_cast<size_t>(v) * D + c]
+                                       : bf16_to_f32(E_bf16[static_cast<size_t>(v) * D + c]);
+            acc += static_cast<double>(e) * W[static_cast<size_t>(r) * D + c];
+          }
+          const float ref_v = bf16_to_f32(f32_to_bf16((static_cast<float>(acc) + bias[r]) * sc));
+          md = std::max(md, std::fabs(bf16_to_f32(got[static_cast<size_t>(v) * R + r]) - ref_v));
+        }
+      }
+      assert(md < 1e-2f);
+    }
+    // k_muse_litetree_ctx_proj
+    std::vector<float> H_in(static_cast<size_t>(M) * D);
+    for (auto& v : H_in) v = rand_f(-1.0f, 1.0f);
+    catalyst_metal::MetalUmaAlloc bh{}, bof{};
+    assert(dev.alloc_shared(H_in.size() * 4u, bh, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M) * R * 4u, bof, err));
+    std::memcpy(bh.host_ptr, H_in.data(), bh.size);
+    LtCtxArgs ca{bh.gpu_addr, bw.gpu_addr, bbi.gpu_addr, bof.gpu_addr, M, R, D, sc};
+    run_k(k_lt_ctx, &ca, sizeof(ca), static_cast<uint32_t>((R + 3) / 4), static_cast<uint32_t>(M), 1u, 128u);
+    const auto* got_ctx = static_cast<const float*>(bof.host_ptr);
+    float md_ctx = 0.0f;
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t r = 0; r < R; ++r) {
+        double acc = 0.0;
+        for (int32_t c = 0; c < D; ++c) acc += static_cast<double>(H_in[static_cast<size_t>(m) * D + c]) * W[static_cast<size_t>(r) * D + c];
+        const float rv = (static_cast<float>(acc) + bias[r]) * sc;
+        md_ctx = std::max(md_ctx, std::fabs(got_ctx[static_cast<size_t>(m) * R + r] - rv));
+      }
+    }
+    assert(md_ctx < 2e-5f);
+    for (auto* b : {&bq8, &bsc, &bbf, &bw, &bbi, &bout, &bh, &bof}) dev.free_shared(*b);
+  }
+
+  // 5. k_muse_fitq2[_t3]_wmma16_pair parity vs 2x k_muse_fitq2_sg_tg_m16 (code_id 0..3, M=1,7,12,16)
+  {
+    struct WmmaArgs { uint64_t tiles, seff, xq, xds, y; int32_t M, N, K_pad, off, stride, cid, add; };
+    struct PairArgs { uint64_t t0, s0, t1, s1, xq, xds, y; int32_t M, N0, N1, K_pad, off0, off1, stride, c0, c1; };
+    const int32_t N0 = 128, N1 = 192, K = 256, stride = 384;
+    const size_t max_t_bytes = static_cast<size_t>(N1 / 16) * static_cast<size_t>(K / 16) * 28u * 4u;
+    catalyst_metal::MetalUmaAlloc bt0{}, bs0{}, bt1{}, bs1{}, bxq{}, bxds{}, by0{}, by1{};
+    assert(dev.alloc_shared(max_t_bytes, bt0, err));
+    assert(dev.alloc_shared(static_cast<size_t>(N0) * 4u, bs0, err));
+    assert(dev.alloc_shared(max_t_bytes, bt1, err));
+    assert(dev.alloc_shared(static_cast<size_t>(N1) * 4u, bs1, err));
+    assert(dev.alloc_shared(16u * static_cast<size_t>(K), bxq, err));
+    assert(dev.alloc_shared(16u * static_cast<size_t>(K / 128) * 8u, bxds, err));
+    assert(dev.alloc_shared(16u * static_cast<size_t>(stride) * 4u, by0, err));
+    assert(dev.alloc_shared(16u * static_cast<size_t>(stride) * 4u, by1, err));
+    for (size_t i = 0; i < max_t_bytes / 4u; ++i) {
+      static_cast<uint32_t*>(bt0.host_ptr)[i] = static_cast<uint32_t>(rng.next_u64());
+      static_cast<uint32_t*>(bt1.host_ptr)[i] = static_cast<uint32_t>(rng.next_u64());
+    }
+    for (int32_t i = 0; i < N0; ++i) static_cast<float*>(bs0.host_ptr)[i] = rand_f(0.005f, 0.02f);
+    for (int32_t i = 0; i < N1; ++i) static_cast<float*>(bs1.host_ptr)[i] = rand_f(0.005f, 0.02f);
+    for (size_t i = 0; i < 16u * K; ++i) static_cast<int8_t*>(bxq.host_ptr)[i] = static_cast<int8_t>(static_cast<int32_t>(rng.next_u64() % 255) - 127);
+    for (size_t i = 0; i < 16u * (K / 128); ++i) {
+      static_cast<float*>(bxds.host_ptr)[2 * i + 0] = rand_f(0.01f, 0.05f);
+      static_cast<float*>(bxds.host_ptr)[2 * i + 1] = rand_f(-1.0f, 1.0f);
+    }
+    for (int32_t cid : {0, 1, 2, 3}) {
+      for (int32_t M : {1, 7, 12, 16}) {
+        std::memset(by0.host_ptr, 0, by0.size);
+        std::memset(by1.host_ptr, 0, by1.size);
+        PairArgs pa{bt0.gpu_addr, bs0.gpu_addr, bt1.gpu_addr, bs1.gpu_addr, bxq.gpu_addr, bxds.gpu_addr,
+                    by0.gpu_addr, M, N0, N1, K, 0, N0, stride, cid, cid};
+        const auto* pk = (cid == 2) ? k_fq_t3_pair : k_fq_pair;
+        run_k(pk, &pa, sizeof(pa), static_cast<uint32_t>((N0 + 63) / 64 + (N1 + 63) / 64), 1u, 1u, 128u);
+        WmmaArgs w0{bt0.gpu_addr, bs0.gpu_addr, bxq.gpu_addr, bxds.gpu_addr, by1.gpu_addr, M, N0, K, 0, stride, cid, 0};
+        WmmaArgs w1{bt1.gpu_addr, bs1.gpu_addr, bxq.gpu_addr, bxds.gpu_addr, by1.gpu_addr, M, N1, K, N0, stride, cid, 0};
+        run_k(k_fq_sg16, &w0, sizeof(w0), static_cast<uint32_t>((N0 + 63) / 64), 1u, 1u, 128u);
+        run_k(k_fq_sg16, &w1, sizeof(w1), static_cast<uint32_t>((N1 + 63) / 64), 1u, 1u, 128u);
+        float md = 0.0f;
+        const auto* g0 = static_cast<const float*>(by0.host_ptr);
+        const auto* g1 = static_cast<const float*>(by1.host_ptr);
+        for (size_t i = 0; i < static_cast<size_t>(M) * stride; ++i) md = std::max(md, std::fabs(g0[i] - g1[i]));
+        assert(md < 1e-5f);
+      }
+    }
+    for (auto* b : {&bt0, &bs0, &bt1, &bs1, &bxq, &bxds, &by0, &by1}) dev.free_shared(*b);
+  }
+
+  mod.unload();
+  dev.shutdown();
+  std::printf("[Metal-SoloSpec-WMMA-LiteTree] PASS: lora_wmma[_m16] + tf_gemm_m_tiled + multi-TG layer_mix + litetree_embed_cb/ctx_proj + fitq2_wmma16_pair verified\n");
+#else
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -8094,6 +8463,7 @@ int main() {
   run_metal_fitq2_sg_tg_parity_test(hsaco_env);
   run_metal_vision_parity_test(hsaco_env);
   run_metal_solospec_bf16_path_parity_test(hsaco_env);
+  run_metal_solospec_wmma_litetree_parity_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
