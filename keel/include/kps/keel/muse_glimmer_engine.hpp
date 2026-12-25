@@ -16234,9 +16234,7 @@ class MuseGlimmerEngine {
     const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
     const auto mbs = muse_pp::compute_pp_micro_batches(B, static_cast<int32_t>(n_stages));
     const size_t K = mbs.size();
-    const bool discard_taps = !resume_sampled;
-    const DFlashTaps taps_mode =
-        resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
+    const bool df_ready = has_dflash2();
 
     struct PpTicket {
       size_t ci = 0u;
@@ -16257,6 +16255,7 @@ class MuseGlimmerEngine {
       std::vector<int32_t> cur_toks;
       std::vector<int32_t> in_toks_snap;
       std::vector<int32_t> slot_ids;
+      bool resume_taps = false;
       bool abort = false;
     };
     std::vector<PpEdge> edges(n_stages - 1u);
@@ -16267,6 +16266,9 @@ class MuseGlimmerEngine {
           init_tokens.begin() + mb.offset, init_tokens.begin() + mb.offset + mb.count);
       cohorts[c].slot_ids.assign(
           slot_ids.begin() + mb.offset, slot_ids.begin() + mb.offset + mb.count);
+      cohorts[c].resume_taps = muse_pp::pp_cohort_wants_resume_taps(
+          df_ready, resume_sampled, cohorts[c].slot_ids,
+          [this](int32_t sid) noexcept { return slot_dflash2_synced(sid); });
     }
     std::atomic<bool> drain_req{false};
     std::atomic<int64_t> total_toks{0};
@@ -16324,6 +16326,7 @@ class MuseGlimmerEngine {
               return;
             }
           }
+          const bool ch_resume = cohorts[ci].resume_taps;
           const PpTicket tk{ci, round, static_cast<int>(ti & 1u)};
           PpPipelineJob jb{};
           jb.tokens = cohorts[ci].in_toks_snap;
@@ -16331,8 +16334,8 @@ class MuseGlimmerEngine {
           jb.batch_slots = cohorts[ci].slot_ids;
           jb.n_logit_rows = 0;
           jb.mode = ForwardMode::Standard;
-          jb.discard_taps = discard_taps;
-          jb.taps_mode = taps_mode;
+          jb.discard_taps = !ch_resume;
+          jb.taps_mode = ch_resume ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
           if (!run_pp_stage_step(0u, tk.slot_idx, jb, stage_errs[0])) {
             stage_ok[0] = false;
             abort_all();
@@ -16377,6 +16380,7 @@ class MuseGlimmerEngine {
           }
         }
 
+        const bool ch_resume = cohorts[tk.ci].resume_taps;
         PpRingCohortResult res{};
         PpPipelineJob jb{};
         jb.tokens = cohorts[tk.ci].in_toks_snap;
@@ -16387,8 +16391,8 @@ class MuseGlimmerEngine {
         jb.out_argmax = is_tail ? &res.argmax : nullptr;
         jb.out_logits = (is_tail && want_logits) ? &res.logits : nullptr;
         jb.out_sparse = (is_tail && want_sparse) ? &res.sparse : nullptr;
-        jb.discard_taps = discard_taps;
-        jb.taps_mode = taps_mode;
+        jb.discard_taps = !ch_resume;
+        jb.taps_mode = ch_resume ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
         const bool ok = run_pp_stage_step(si, tk.slot_idx, jb, stage_errs[si]);
         if (!ok) {
           stage_ok[si] = false;
@@ -16414,7 +16418,7 @@ class MuseGlimmerEngine {
           const auto& in_snap = cohorts[tk.ci].in_toks_snap;
           for (size_t i = 0u; i < sids_c.size(); ++i) {
             const bool has_tok = (i < in_snap.size());
-            commit_pp_decode_slot(sids_c[i], has_tok ? in_snap[i] : 0, has_tok, resume_sampled, now);
+            commit_pp_decode_slot(sids_c[i], has_tok ? in_snap[i] : 0, has_tok, ch_resume, now);
           }
           total_toks.fetch_add(static_cast<int64_t>(sids_c.size()), std::memory_order_relaxed);
           std::vector<int32_t> next_toks;
@@ -16611,10 +16615,14 @@ class MuseGlimmerEngine {
       std::string& err) {
     const int32_t B = static_cast<int32_t>(slot_ids.size());
     const auto mbs = muse_pp::compute_pp_micro_batches(B, pp_stage_count());
-    const bool discard_taps = !resume_sampled;
-    const DFlashTaps taps_mode =
-        resume_sampled ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
+    const bool df_ready = has_dflash2();
+    auto mb_wants_taps = [&](std::span<const int32_t> sids) noexcept {
+      return muse_pp::pp_cohort_wants_resume_taps(
+          df_ready, resume_sampled, sids,
+          [this](int32_t sid) noexcept { return slot_dflash2_synced(sid); });
+    };
     if (mbs.size() <= 1u) {
+      const bool mb_resume = mb_wants_taps(slot_ids);
       PpPipelineJob jb{};
       jb.tokens = tokens;
       jb.single_slot_id = -1;
@@ -16624,13 +16632,13 @@ class MuseGlimmerEngine {
       jb.out_argmax = &out_argmax;
       jb.out_logits = out_all_logits;
       jb.out_sparse = out_sparse;
-      jb.discard_taps = discard_taps;
-      jb.taps_mode = taps_mode;
+      jb.discard_taps = !mb_resume;
+      jb.taps_mode = mb_resume ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
       if (!run_pp_single_job(jb, err)) return false;
       const auto now = std::chrono::steady_clock::now();
       for (int32_t b = 0; b < B; ++b) {
         commit_pp_decode_slot(slot_ids[static_cast<size_t>(b)], tokens[static_cast<size_t>(b)],
-                              /*push_tok=*/true, resume_sampled, now);
+                              /*push_tok=*/true, mb_resume, now);
       }
       return true;
     }
@@ -16640,6 +16648,7 @@ class MuseGlimmerEngine {
     std::vector<std::vector<float>> mb_lg(n_mb);
     std::vector<SparseLogitsBatch> mb_sp(n_mb);
     std::vector<PpPipelineJob> jobs(n_mb);
+    std::vector<uint8_t> mb_resume(n_mb, 0u);
     for (size_t i = 0u; i < n_mb; ++i) {
       const auto mb = mbs[i];
       auto& jb = jobs[i];
@@ -16651,8 +16660,10 @@ class MuseGlimmerEngine {
       jb.out_argmax = &mb_am[i];
       jb.out_logits = out_all_logits ? &mb_lg[i] : nullptr;
       jb.out_sparse = out_sparse ? &mb_sp[i] : nullptr;
-      jb.discard_taps = discard_taps;
-      jb.taps_mode = taps_mode;
+      const bool want = mb_wants_taps(jb.batch_slots);
+      mb_resume[i] = want ? 1u : 0u;
+      jb.discard_taps = !want;
+      jb.taps_mode = want ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
     }
     if (!run_pp_pipeline_jobs(jobs, err)) return false;
 
@@ -16698,9 +16709,13 @@ class MuseGlimmerEngine {
       }
     }
     const auto now = std::chrono::steady_clock::now();
-    for (int32_t b = 0; b < B; ++b) {
-      commit_pp_decode_slot(slot_ids[static_cast<size_t>(b)], tokens[static_cast<size_t>(b)],
-                            /*push_tok=*/true, resume_sampled, now);
+    for (size_t i = 0u; i < n_mb; ++i) {
+      const auto mb = mbs[i];
+      const bool want = (mb_resume[i] != 0u);
+      for (int32_t j = 0; j < mb.count; ++j) {
+        const size_t b = static_cast<size_t>(mb.offset + j);
+        commit_pp_decode_slot(slot_ids[b], tokens[b], /*push_tok=*/true, want, now);
+      }
     }
     return true;
   }

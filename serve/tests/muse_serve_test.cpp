@@ -259,6 +259,8 @@ void test_one_oom_slot_does_not_fail_its_wave(const std::vector<uint8_t>& blob,
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
+  assert(test_pp_ring_pending_admission_guard());
+  std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {

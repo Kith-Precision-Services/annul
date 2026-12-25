@@ -96,6 +96,18 @@ int main() {
   };
   assert(dst == exp);
 
+  // 7. PP cohort DFlash-2 resume-tap gating: only transport taps across stages
+  // when DFlash-2 + resume_sampled are active AND every slot in the cohort is synced.
+  const std::vector<int32_t> cohort_all = {0, 1, 2};
+  const std::vector<int32_t> cohort_mixed = {0, 3, 2};
+  const std::vector<int32_t> cohort_empty = {};
+  auto synced_012 = [](int32_t sid) noexcept { return sid == 0 || sid == 1 || sid == 2; };
+  assert(pp_cohort_wants_resume_taps(true, true, cohort_all, synced_012));
+  assert(!pp_cohort_wants_resume_taps(true, true, cohort_mixed, synced_012));
+  assert(!pp_cohort_wants_resume_taps(true, false, cohort_all, synced_012));
+  assert(!pp_cohort_wants_resume_taps(false, true, cohort_all, synced_012));
+  assert(!pp_cohort_wants_resume_taps(true, true, cohort_empty, synced_012));
+
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;

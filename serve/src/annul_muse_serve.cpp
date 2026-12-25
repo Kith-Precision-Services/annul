@@ -4154,6 +4154,19 @@ struct DecodeConcurrencyGovernor {
   }
 };
 
+// Only break the zero-bubble PP cohort ring for queued HTTP work when the
+// scheduler can actually admit another slot (or on shutdown). Otherwise a
+// full active wave with waiting callers aborts on round 0 every token.
+[[nodiscard]] inline bool should_break_pp_ring_for_pending(
+    bool stop,
+    bool has_pending,
+    int32_t active_jobs,
+    int32_t effective_cap,
+    bool has_idle_slot) noexcept {
+  if (stop) return true;
+  return has_pending && has_idle_slot && (active_jobs < effective_cap);
+}
+
 class MuseScheduler {
  public:
   MuseScheduler(
@@ -6077,10 +6090,17 @@ class MuseScheduler {
             const bool ring_want_sparse = any_logits && !any_exact && engine_.lm_head_shortlist_active();
             // Zero-bubble continuous cohort ring across PP stages: circulates min(B, n_stages)
             // disjoint cohorts without per-token drain bubbles, stopping cleanly when a slot
-            // finishes/cancels or a new HTTP prompt arrives.
-            const auto has_pending_req = [&]() {
-              std::lock_guard<std::mutex> lk(q_mu_);
-              return stop_ || !pending_.empty();
+            // finishes/cancels or a pending HTTP prompt can actually be admitted.
+            const auto has_admittable_pending_req = [&]() {
+              bool stop_now = false;
+              bool has_pending = false;
+              {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                stop_now = stop_;
+                has_pending = !pending_.empty();
+              }
+              return should_break_pp_ring_for_pending(
+                  stop_now, has_pending, active_job_count(), effective_max_active_decode(), has_idle_slot());
             };
             int64_t ring_toks = 0;
             const auto ring_cb = [&](size_t, std::span<const int32_t> csids,
@@ -6098,7 +6118,7 @@ class MuseScheduler {
                 }
                 if (accept_generated_token(sid, next_toks[b])) cohort_alive = false;
               }
-              keep_going = cohort_alive && !has_pending_req();
+              keep_going = cohort_alive && !has_admittable_pending_req();
               if (keep_going) next_out.swap(next_toks);
               return true;
             };
@@ -7333,6 +7353,27 @@ bool test_dflash_move2_cli() {
   return true;
 }
 
+bool test_pp_ring_pending_admission_guard() {
+  // Full active wave at governor cap: waiting pending_ work must NOT abort round 0.
+  if (should_break_pp_ring_for_pending(/*stop=*/false, /*has_pending=*/true,
+                                       /*active_jobs=*/9, /*effective_cap=*/9,
+                                       /*has_idle_slot=*/true)) {
+    return false;
+  }
+  // Active wave above cap (after governor shrink): must NOT break while still full.
+  if (should_break_pp_ring_for_pending(false, true, 12, 9, true)) return false;
+  // No idle slot available: cannot admit pending work, must NOT break.
+  if (should_break_pp_ring_for_pending(false, true, 4, 9, false)) return false;
+  // Nothing pending: must NOT break.
+  if (should_break_pp_ring_for_pending(false, false, 4, 9, true)) return false;
+  // Under cap AND idle slot exists AND pending work exists: MUST break to admit.
+  if (!should_break_pp_ring_for_pending(false, true, 8, 9, true)) return false;
+  // Shutdown MUST always break immediately even at full capacity.
+  if (!should_break_pp_ring_for_pending(true, false, 9, 9, false)) return false;
+  if (!should_break_pp_ring_for_pending(true, true, 9, 9, true)) return false;
+  return true;
+}
+
 int run_self_test() {
   if (!test_dflash_live_tail()) {
     std::cerr << "[annul_muse] self-test failed: DFlash prefill ring coverage\n";
@@ -7344,6 +7385,10 @@ int run_self_test() {
   }
   if (!test_muse_tree_wave()) {
     std::cerr << "[annul_muse] self-test failed: request RNG or mixed tree cohort\n";
+    return 1;
+  }
+  if (!test_pp_ring_pending_admission_guard()) {
+    std::cerr << "[annul_muse] self-test failed: PP cohort ring pending admission guard\n";
     return 1;
   }
   const std::string& boot = process_boot_nonce();

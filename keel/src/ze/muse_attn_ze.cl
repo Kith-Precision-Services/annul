@@ -1685,6 +1685,39 @@ __kernel void k_muse_gqa16_tree_attn_gate(
   }
 }
 
+inline void ze_gqa16_tree_tail_tq_accum(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    __global const int* dev_rope_pos,
+    int base_p, int q_pos, int M, uint mask_m,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes,
+    int n_kv, int kvh, int tid, int lane,
+    int is_bidir, int is_k_tq8,
+    int has0, int has1,
+    const float q0[8], const float q1[8],
+    float* m0, float* l0, float o0[8],
+    float* m1, float* l1, float o1[8],
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  for (int j0 = 0; j0 < M; j0 += 16) {
+    int cnt = min(16, M - j0);
+    ze_fa2_load_kv_tq_bx(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh,
+                         swa_ring_cap, tid, 128, is_k_tq8, sK, sV);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int jj = 0; jj < cnt; ++jj) {
+      int j = j0 + jj;
+      int k_pos = dev_rope_pos ? dev_rope_pos[j] : (base_p + j);
+      int ok = ((is_bidir != 0) || (((mask_m >> (uint)j) & 1u) != 0u)) &&
+               (swa_window <= 0 || k_pos > q_pos - swa_window);
+      if (!ok) continue;
+      float kv[8], vv[8];
+      ze_unpack_kv_f16_row(sK[jj], sV[jj], lane, kv, vv);
+      if (has0) ze_gqa_head_step_regs(q0, kv, vv, m0, l0, o0);
+      if (has1) ze_gqa_head_step_regs(q1, kv, vv, m1, l1, o1);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
+
 inline void ze_gqa16_tree_attn_gate_tq_impl(
     __global const float* qkvg,
     __global const uchar* k_cache_single,
@@ -1700,7 +1733,7 @@ inline void ze_gqa16_tree_attn_gate_tq_impl(
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir,
     int is_k_tq8, int salt_layer,
-    __local float sK[4][128], __local float sV[4][128]) {
+    __local uint sK[16][65], __local ushort sV[16][132]) {
   int kvh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   if (kvh >= n_kv || m >= M || head_dim != 128) return;
@@ -1738,29 +1771,18 @@ inline void ze_gqa16_tree_attn_gate_tq_impl(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  for (int t = t_start; t < prefix_end; t += 4) {
-    int cnt = min(4, prefix_end - t);
-    for (int j = 0; j < cnt; ++j) {
-      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[j], sV[j]);
-    }
+  for (int t = t_start; t < prefix_end; t += 16) {
+    int cnt = min(16, prefix_end - t);
+    ze_fa2_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, is_k_tq8, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_f16_tile_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (tree_or_bidir) {
-    for (int j = 0; j < M; ++j) {
-      int k_pos = dev_rope_pos ? dev_rope_pos[j] : (base_p + j);
-      int ok = ((is_bidir != 0) || (((mask_m >> (uint)j) & 1u) != 0u)) &&
-               (swa_window <= 0 || k_pos > q_pos - swa_window);
-      if (!ok) continue;
-      int t = base_p + j;
-      int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[0], sV[0]);
-      barrier(CLK_LOCAL_MEM_FENCE);
-      ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    ze_gqa16_tree_tail_tq_accum(
+        kc, vc, dev_rope_pos, base_p, q_pos, M, mask_m,
+        swa_window, swa_ring_cap, tq4_row_bytes, n_kv, kvh, tid, lane,
+        is_bidir, is_k_tq8, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1, sK, sV);
   }
   uint salt = ze_fwht_kv_salt(salt_layer, kvh);
   __global float* om = out_f32 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u;
@@ -1803,7 +1825,8 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
     __global ushort* out_bf16,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir, int salt_layer) {
-  __local float sK[4][128], sV[4][128];
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
   ze_gqa16_tree_attn_gate_tq_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
       dev_rope_pos, dev_base_pos, dev_ancestry_mask,
@@ -1827,7 +1850,8 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq8k(
     __global ushort* out_bf16,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir, int salt_layer) {
-  __local float sK[4][128], sV[4][128];
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
   ze_gqa16_tree_attn_gate_tq_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
       dev_rope_pos, dev_base_pos, dev_ancestry_mask,
@@ -1954,7 +1978,7 @@ inline void ze_gqa16_flash_split_tree_tq_impl(
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir,
-    int is_k_tq8, __local float sK[4][128], __local float sV[4][128]) {
+    int is_k_tq8, __local uint sK[16][65], __local ushort sV[16][132]) {
   int kvh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   int split_id = (int)get_group_id(2);
@@ -2005,29 +2029,18 @@ inline void ze_gqa16_flash_split_tree_tq_impl(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
-    int cnt = min(4, (t_start + s_hi) - t);
-    for (int j = 0; j < cnt; ++j) {
-      int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[j], sV[j]);
-    }
+  for (int t = t_start + s_lo; t < t_start + s_hi; t += 16) {
+    int cnt = min(16, (t_start + s_hi) - t);
+    ze_fa2_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, is_k_tq8, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
-    ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
+    ze_gqa16_f16_tile_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (do_tree) {
-    for (int j = 0; j < M; ++j) {
-      int k_pos = dev_rope_pos ? dev_rope_pos[j] : (base_p + j);
-      int ok = ((is_bidir != 0) || (((mask_m >> (uint)j) & 1u) != 0u)) &&
-               (swa_window <= 0 || k_pos > q_pos - swa_window);
-      if (!ok) continue;
-      int t = base_p + j;
-      int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[0], sV[0]);
-      barrier(CLK_LOCAL_MEM_FENCE);
-      ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    ze_gqa16_tree_tail_tq_accum(
+        kc, vc, dev_rope_pos, base_p, q_pos, M, mask_m,
+        swa_window, swa_ring_cap, tq4_row_bytes, n_kv, kvh, tid, lane,
+        is_bidir, is_k_tq8, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1, sK, sV);
   }
   if (has0) {
     size_t ml = ((size_t)m * (size_t)n_heads + (size_t)(q_base + gh0)) * (size_t)n_splits + (size_t)split_id;
@@ -2057,7 +2070,8 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
-  __local float sK[4][128], sV[4][128];
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
   ze_gqa16_flash_split_tree_tq_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
       dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_n_splits_ptr,
@@ -2082,7 +2096,8 @@ __kernel void k_muse_gqa16_flash_split_tree_tq8k(
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
-  __local float sK[4][128], sV[4][128];
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
   ze_gqa16_flash_split_tree_tq_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
       dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_n_splits_ptr,
