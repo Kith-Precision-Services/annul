@@ -3191,6 +3191,7 @@ class NemoChonkAqlEngine {
       size_t n_rows = 0;
       size_t nblk = 0;
       size_t sc_row_stride = 0;
+      bool madvise_drop = true;  // Only drop mmap'd GGUF pages, NEVER anonymous heap vectors!
     };
 
     std::vector<Item> items;
@@ -3377,6 +3378,7 @@ class NemoChonkAqlEngine {
       d2t_it.src_bytes = mtp_draft_vocab_.size() * sizeof(int32_t);
       d2t_it.bytes = d2t_it.src_bytes;
       d2t_it.dst_va = &dev_mtp_d2t_va_;
+      d2t_it.madvise_drop = false;  // Heap std::vector: Linux MADV_DONTNEED would zero anonymous RAM!
       items.push_back(std::move(d2t_it));
     }
 
@@ -3606,7 +3608,7 @@ class NemoChonkAqlEngine {
           for (auto& th : pthrs) th.join();
         }
 #if defined(__linux__)
-        if (it.src && it.src_bytes >= 65536u) {
+        if (it.madvise_drop && it.src && it.src_bytes >= 65536u) {
           const uintptr_t p0 = (reinterpret_cast<uintptr_t>(it.src) + 4095u) & ~uintptr_t(4095u);
           const uintptr_t p1 = (reinterpret_cast<uintptr_t>(it.src) + it.src_bytes) & ~uintptr_t(4095u);
           if (p1 > p0) (void)::madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);

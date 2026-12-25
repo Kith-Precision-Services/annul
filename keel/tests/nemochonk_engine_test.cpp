@@ -3081,6 +3081,22 @@ int main() {
     assert(eng_plain.init(opts_p, werr) && eng_plain.load_model_from_memory(v256_shards, werr));
     assert(eng_d2t.init(opts_d, werr) && eng_d2t.load_model_from_memory(v256_shards, werr));
     assert(eng_d2t.mtp_draft_vocab_active() && eng_d2t.mtp_draft_vocab_size() == 128);
+    assert(eng_d2t.mtp_draft_vocab_ids() == d2t);
+
+    // Regression guard: >=64 KiB heap d2t LUT must survive upload_weights_aql without Linux MADV_DONTNEED zeroing!
+    {
+      const auto v20k_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/20480u);
+      std::vector<std::span<const uint8_t>> v20k_shards = {
+          std::span<const uint8_t>(v20k_gguf.data(), v20k_gguf.size())};
+      std::vector<int32_t> big_d2t(16384);  // 65,536 B == madvise threshold, 16384 % 128 == 0!
+      for (int32_t i = 0; i < 16384; ++i) big_d2t[static_cast<size_t>(i)] = 20479 - i;
+      NemoChonkAqlEngine eng_big;
+      auto opts_big = make_test_init_opts(64, 32, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      opts_big.mtp_draft_vocab_ids = big_d2t;
+      assert(eng_big.init(opts_big, werr) && eng_big.load_model_from_memory(v20k_shards, werr));
+      assert(eng_big.mtp_draft_vocab_ids() == big_d2t);
+      assert(eng_big.remap_mtp_draft_token(4096) == 20479 - 4096);
+    }
 
     // 1. Test non-identity d2t on step 1 (record), step 2 (baked replay), step 3 (baked replay),
     //    AND second from_trunk_h=true call (baked mtp_slot=1 replay)!
