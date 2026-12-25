@@ -9053,6 +9053,694 @@ void run_metal_mxfp4_gemv_precision_test(const char* hsaco_env) {
 #endif
 }
 
+void run_metal_loop_sidecar_parity_test(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  std::string err;
+  catalyst_metal::MetalDevice dev;
+  if (!dev.init(0, err)) {
+    std::fprintf(stderr, "[Metal-Loop] dev.init failed: %s\n", err.c_str());
+    std::abort();
+  }
+  catalyst_metal::MetalModule mod;
+  const std::string override_dir = (hsaco_env && hsaco_env[0] != '\0') ? std::string(hsaco_env) : std::string();
+  if (!mod.load_default_directory(dev, err, override_dir)) {
+    std::fprintf(stderr, "[Metal-Loop] module load failed: %s\n", err.c_str());
+    std::abort();
+  }
+  auto must_resolve = [&](const char* name) -> const catalyst_metal::MetalKernelInfo* {
+    const catalyst_metal::MetalKernelInfo* ki = nullptr;
+    if (!mod.resolve(name, ki, err) || !ki) {
+      std::fprintf(stderr, "[Metal-Loop] missing kernel %s: %s\n", name, err.c_str());
+      std::abort();
+    }
+    return ki;
+  };
+  const auto* k_copy_rms   = must_resolve("k_muse_loop_copy_rms");
+  const auto* k_messages   = must_resolve("k_muse_loop_messages");
+  const auto* k_ctrl_prep  = must_resolve("k_muse_loop_ctrl_prep");
+  const auto* k_ctrl_down  = must_resolve("k_muse_loop_ctrl_down");
+  const auto* k_down_m32   = must_resolve("k_muse_loop_ctrl_down_m32");
+  const auto* k_down_sk    = must_resolve("k_muse_loop_ctrl_down_m32_splitk");
+  const auto* k_down_red   = must_resolve("k_muse_loop_ctrl_down_reduce");
+  const auto* k_ctrl_apply = must_resolve("k_muse_loop_ctrl_apply");
+  const auto* k_apply_m32  = must_resolve("k_muse_loop_ctrl_apply_m32");
+  const auto* k_rel_delta  = must_resolve("k_muse_loop_rel_delta");
+  const auto* k_copy_kv    = must_resolve("k_muse_loop_copy_kv_rows");
+  const auto* k_copy_cols  = must_resolve("k_muse_copy_cols_f32");
+
+  auto launch = [&](const catalyst_metal::MetalKernelInfo* ki,
+                    uint32_t gx, uint32_t gy, uint32_t gz,
+                    uint32_t bx, const catalyst_metal::MetalArgPacker& pk) {
+    catalyst_metal::MetalBurstBuilder mb(dev);
+    assert(mb.begin(err));
+    assert(mb.push(*ki, gx, gy, gz, bx, 1u, 1u, pk.data(), pk.size(), true, err));
+    assert(mb.submit_and_wait(err));
+  };
+
+  DetRng rng(0x4C0092026ull);
+  constexpr float kEps = 1e-6f;
+  double max_err_copy_rms = 0.0, max_err_messages = 0.0, max_err_prep = 0.0;
+  double max_err_down_m1 = 0.0, max_err_down_m32 = 0.0, max_err_down_sk = 0.0;
+  double max_err_apply_m1 = 0.0, max_err_apply_m32 = 0.0, max_err_delta = 0.0;
+
+  // 1. k_muse_loop_copy_rms (copy-only, state-only, copy+state, multi state_idx)
+  {
+    constexpr int32_t M = 13, S = 4, D = 256;
+    std::vector<float> src(static_cast<size_t>(M) * D);
+    for (float& v : src) v = rng.next_normal(1.2f);
+    catalyst_metal::MetalUmaAlloc b_src{}, b_cp{}, b_st{};
+    assert(dev.alloc_shared(src.size() * sizeof(float), b_src, err));
+    assert(dev.alloc_shared(src.size() * sizeof(float), b_cp, err));
+    assert(dev.alloc_shared(static_cast<size_t>(S) * M * D * sizeof(float), b_st, err));
+    std::memcpy(b_src.host_ptr, src.data(), src.size() * sizeof(float));
+    std::memset(b_cp.host_ptr, 0, b_cp.size);
+    std::memset(b_st.host_ptr, 0, b_st.size);
+
+    // (a) copy + state at state_idx=2
+    catalyst_metal::MetalArgPacker pk;
+    pk.pack_all(b_src.gpu_addr, b_cp.gpu_addr, b_st.gpu_addr, int32_t{2}, M, D, kEps);
+    launch(k_copy_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, pk);
+    const auto* cp_got = static_cast<const float*>(b_cp.host_ptr);
+    const auto* st_got = static_cast<const float*>(b_st.host_ptr);
+    assert(std::memcmp(cp_got, src.data(), src.size() * sizeof(float)) == 0);
+    for (int32_t m = 0; m < M; ++m) {
+      double ss = 0.0;
+      for (int32_t c = 0; c < D; ++c) {
+        const double v = static_cast<double>(src[static_cast<size_t>(m) * D + c]);
+        ss += v * v;
+      }
+      const double inv = 1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(kEps));
+      const size_t st_base = (static_cast<size_t>(2) * M + m) * D;
+      for (int32_t c = 0; c < D; ++c) {
+        const double ref_v = static_cast<double>(src[static_cast<size_t>(m) * D + c]) * inv;
+        max_err_copy_rms = std::max(max_err_copy_rms, std::fabs(static_cast<double>(st_got[st_base + c]) - ref_v));
+      }
+    }
+    assert(max_err_copy_rms < 1e-5);
+
+    // (b) copy-only (dst_state = 0) leaves state untouched
+    std::memset(b_cp.host_ptr, 0, b_cp.size);
+    pk.pack_all(b_src.gpu_addr, b_cp.gpu_addr, uint64_t{0}, int32_t{0}, M, D, kEps);
+    launch(k_copy_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, pk);
+    assert(std::memcmp(cp_got, src.data(), src.size() * sizeof(float)) == 0);
+    for (size_t i = 0; i < static_cast<size_t>(M) * D; ++i) assert(st_got[i] == 0.0f);
+
+    // (c) state-only (dst_copy = 0) at state_idx=0
+    pk.pack_all(b_src.gpu_addr, uint64_t{0}, b_st.gpu_addr, int32_t{0}, M, D, kEps);
+    launch(k_copy_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, pk);
+    assert(std::memcmp(st_got, st_got + static_cast<size_t>(2) * M * D,
+                       static_cast<size_t>(M) * D * sizeof(float)) == 0);
+
+    for (auto* b : {&b_src, &b_cp, &b_st}) dev.free_shared(*b);
+  }
+
+  // 2. k_muse_loop_messages (M=1 and M=13, S={1, 4, 8})
+  for (int32_t M : {1, 13}) {
+    for (int32_t S : {1, 4, 8}) {
+      constexpr int32_t D = 256;
+      std::vector<float> states(static_cast<size_t>(S) * M * D);
+      std::vector<float> query(static_cast<size_t>(4) * D);
+      for (float& v : states) v = rng.next_normal(0.7f);
+      for (float& v : query) v = rng.next_normal(0.5f);
+
+      catalyst_metal::MetalUmaAlloc b_st{}, b_q{}, b_out{};
+      assert(dev.alloc_shared(states.size() * sizeof(float), b_st, err));
+      assert(dev.alloc_shared(query.size() * sizeof(float), b_q, err));
+      assert(dev.alloc_shared(static_cast<size_t>(4) * M * D * sizeof(float), b_out, err));
+      std::memcpy(b_st.host_ptr, states.data(), states.size() * sizeof(float));
+      std::memcpy(b_q.host_ptr, query.data(), query.size() * sizeof(float));
+      std::memset(b_out.host_ptr, 0, b_out.size);
+
+      catalyst_metal::MetalArgPacker pk;
+      pk.pack_all(b_st.gpu_addr, b_q.gpu_addr, b_out.gpu_addr, M, S, D);
+      launch(k_messages, static_cast<uint32_t>(M), 1u, 1u, 256u, pk);
+
+      const auto* got = static_cast<const float*>(b_out.host_ptr);
+      const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+      for (int32_t m = 0; m < M; ++m) {
+        double w[4][8]{};
+        for (int32_t c = 0; c < 4; ++c) {
+          double mx = -1e300;
+          for (int32_t s = 0; s < S; ++s) {
+            double dot = 0.0;
+            const size_t sb = (static_cast<size_t>(s) * M + m) * D;
+            for (int32_t i = 0; i < D; ++i) {
+              dot += static_cast<double>(states[sb + i]) *
+                     static_cast<double>(query[static_cast<size_t>(c) * D + i]);
+            }
+            w[c][s] = dot * scale;
+            mx = std::max(mx, w[c][s]);
+          }
+          double sum = 0.0;
+          for (int32_t s = 0; s < S; ++s) { w[c][s] = std::exp(w[c][s] - mx); sum += w[c][s]; }
+          for (int32_t s = 0; s < S; ++s) w[c][s] /= sum;
+        }
+        for (int32_t c = 0; c < 4; ++c) {
+          const size_t ob = (static_cast<size_t>(c) * M + m) * D;
+          for (int32_t i = 0; i < D; ++i) {
+            double ref_v = 0.0;
+            for (int32_t s = 0; s < S; ++s) {
+              ref_v += w[c][s] * static_cast<double>(states[(static_cast<size_t>(s) * M + m) * D + i]);
+            }
+            max_err_messages = std::max(max_err_messages, std::fabs(static_cast<double>(got[ob + i]) - ref_v));
+          }
+        }
+      }
+      for (auto* b : {&b_st, &b_q, &b_out}) dev.free_shared(*b);
+    }
+  }
+  assert(max_err_messages < 2e-5);
+
+  // 3. k_muse_loop_ctrl_prep (M={1, 17})
+  for (int32_t M : {1, 17}) {
+    constexpr int32_t D = 256;
+    std::vector<float> x(static_cast<size_t>(M) * D), msg(static_cast<size_t>(M) * D);
+    for (float& v : x) v = rng.next_normal(0.9f);
+    for (float& v : msg) v = rng.next_normal(1.1f);
+    catalyst_metal::MetalUmaAlloc b_x{}, b_m{}, b_cat{};
+    assert(dev.alloc_shared(x.size() * sizeof(float), b_x, err));
+    assert(dev.alloc_shared(msg.size() * sizeof(float), b_m, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M) * 2u * D * sizeof(float), b_cat, err));
+    std::memcpy(b_x.host_ptr, x.data(), x.size() * sizeof(float));
+    std::memcpy(b_m.host_ptr, msg.data(), msg.size() * sizeof(float));
+    catalyst_metal::MetalArgPacker pk;
+    pk.pack_all(b_x.gpu_addr, b_m.gpu_addr, b_cat.gpu_addr, M, D, kEps);
+    launch(k_ctrl_prep, static_cast<uint32_t>(M), 1u, 1u, 256u, pk);
+    const auto* got = static_cast<const float*>(b_cat.host_ptr);
+    for (int32_t m = 0; m < M; ++m) {
+      double ssx = 0.0, ssm = 0.0;
+      for (int32_t c = 0; c < D; ++c) {
+        const double xv = static_cast<double>(x[static_cast<size_t>(m) * D + c]);
+        const double mv = static_cast<double>(msg[static_cast<size_t>(m) * D + c]);
+        ssx += xv * xv;
+        ssm += mv * mv;
+      }
+      const double ix = 1.0 / std::sqrt(ssx / static_cast<double>(D) + static_cast<double>(kEps));
+      const double im = 1.0 / std::sqrt(ssm / static_cast<double>(D) + static_cast<double>(kEps));
+      for (int32_t c = 0; c < D; ++c) {
+        const double r0 = static_cast<double>(x[static_cast<size_t>(m) * D + c]) * ix;
+        const double r1 = static_cast<double>(msg[static_cast<size_t>(m) * D + c]) * im;
+        max_err_prep = std::max(max_err_prep, std::fabs(static_cast<double>(got[static_cast<size_t>(m) * 2 * D + c]) - r0));
+        max_err_prep = std::max(max_err_prep, std::fabs(static_cast<double>(got[static_cast<size_t>(m) * 2 * D + D + c]) - r1));
+      }
+    }
+    for (auto* b : {&b_x, &b_m, &b_cat}) dev.free_shared(*b);
+  }
+  assert(max_err_prep < 1e-5);
+
+  // 4. k_muse_loop_ctrl_down (M=1,3) + k_muse_loop_ctrl_down_m32 (M=4,32,37)
+  //    + k_muse_loop_ctrl_down_m32_splitk + k_muse_loop_ctrl_down_reduce (k_splits={2,4,8} + determinism)
+  //    + k_muse_loop_ctrl_apply (M=1,3) + k_muse_loop_ctrl_apply_m32 (M=4,32,37)
+  for (int32_t R : {19, 64}) {
+    constexpr int32_t D = 256;
+    constexpr int32_t two_D = 2 * D;
+    std::vector<float> down_w(static_cast<size_t>(R) * two_D);
+    std::vector<float> gain_w(static_cast<size_t>(D) * R);
+    std::vector<float> forget_w(static_cast<size_t>(D) * R);
+    for (float& v : down_w) v = rng.next_normal(0.08f);
+    for (float& v : gain_w) v = rng.next_normal(0.08f);
+    for (float& v : forget_w) v = rng.next_normal(0.08f);
+
+    catalyst_metal::MetalUmaAlloc b_dw{}, b_gw{}, b_fw{};
+    assert(dev.alloc_shared(down_w.size() * sizeof(float), b_dw, err));
+    assert(dev.alloc_shared(gain_w.size() * sizeof(float), b_gw, err));
+    assert(dev.alloc_shared(forget_w.size() * sizeof(float), b_fw, err));
+    std::memcpy(b_dw.host_ptr, down_w.data(), down_w.size() * sizeof(float));
+    std::memcpy(b_gw.host_ptr, gain_w.data(), gain_w.size() * sizeof(float));
+    std::memcpy(b_fw.host_ptr, forget_w.data(), forget_w.size() * sizeof(float));
+
+    for (int32_t M : {1, 3, 4, 32, 37}) {
+      std::vector<float> cat(static_cast<size_t>(M) * two_D);
+      std::vector<float> x(static_cast<size_t>(M) * D);
+      std::vector<float> msg(static_cast<size_t>(M) * D);
+      for (float& v : cat) v = rng.next_normal(0.5f);
+      for (float& v : x) v = rng.next_normal(0.6f);
+      for (float& v : msg) v = rng.next_normal(0.6f);
+
+      std::vector<double> z_ref(static_cast<size_t>(M) * R, 0.0);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t r = 0; r < R; ++r) {
+          double acc = 0.0;
+          for (int32_t k = 0; k < two_D; ++k) {
+            acc += static_cast<double>(cat[static_cast<size_t>(m) * two_D + k]) *
+                   static_cast<double>(down_w[static_cast<size_t>(r) * two_D + k]);
+          }
+          z_ref[static_cast<size_t>(m) * R + r] = acc;
+        }
+      }
+      std::vector<double> out_ref(static_cast<size_t>(M) * D, 0.0);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t d = 0; d < D; ++d) {
+          double gl = 0.0, fl = 0.0;
+          for (int32_t r = 0; r < R; ++r) {
+            const double zv = z_ref[static_cast<size_t>(m) * R + r];
+            gl += zv * static_cast<double>(gain_w[static_cast<size_t>(d) * R + r]);
+            fl += zv * static_cast<double>(forget_w[static_cast<size_t>(d) * R + r]);
+          }
+          const size_t idx = static_cast<size_t>(m) * D + d;
+          const double g = std::tanh(gl), f = std::tanh(fl);
+          out_ref[idx] = static_cast<double>(x[idx]) - f * static_cast<double>(x[idx]) +
+                         g * static_cast<double>(msg[idx]);
+        }
+      }
+
+      catalyst_metal::MetalUmaAlloc b_cat{}, b_x{}, b_m{}, b_z{}, b_zp{}, b_out{};
+      assert(dev.alloc_shared(cat.size() * sizeof(float), b_cat, err));
+      assert(dev.alloc_shared(x.size() * sizeof(float), b_x, err));
+      assert(dev.alloc_shared(msg.size() * sizeof(float), b_m, err));
+      assert(dev.alloc_shared(static_cast<size_t>(M) * R * sizeof(float), b_z, err));
+      assert(dev.alloc_shared(static_cast<size_t>(8) * M * R * sizeof(float), b_zp, err));
+      assert(dev.alloc_shared(x.size() * sizeof(float), b_out, err));
+      std::memcpy(b_cat.host_ptr, cat.data(), cat.size() * sizeof(float));
+      std::memcpy(b_x.host_ptr, x.data(), x.size() * sizeof(float));
+      std::memcpy(b_m.host_ptr, msg.data(), msg.size() * sizeof(float));
+
+      catalyst_metal::MetalArgPacker pk;
+      // Scalar down
+      std::memset(b_z.host_ptr, 0, b_z.size);
+      pk.pack_all(b_cat.gpu_addr, b_dw.gpu_addr, b_z.gpu_addr, M, R, two_D);
+      launch(k_ctrl_down, static_cast<uint32_t>(R), static_cast<uint32_t>(M), 1u, 128u, pk);
+      const auto* z_got = static_cast<const float*>(b_z.host_ptr);
+      for (size_t i = 0; i < z_ref.size(); ++i) {
+        max_err_down_m1 = std::max(max_err_down_m1, std::fabs(static_cast<double>(z_got[i]) - z_ref[i]));
+      }
+
+      // M32 tiled down
+      std::memset(b_z.host_ptr, 0, b_z.size);
+      pk.pack_all(b_cat.gpu_addr, b_dw.gpu_addr, b_z.gpu_addr, M, R, two_D);
+      launch(k_down_m32, static_cast<uint32_t>((R + 7) / 8), static_cast<uint32_t>((M + 31) / 32), 1u, 256u, pk);
+      for (size_t i = 0; i < z_ref.size(); ++i) {
+        max_err_down_m32 = std::max(max_err_down_m32, std::fabs(static_cast<double>(z_got[i]) - z_ref[i]));
+      }
+
+      // Split-K down + reduce (k_splits = {2, 4, 8}) + bit-exact determinism check
+      for (int32_t ks : {2, 4, 8}) {
+        std::vector<float> z_run0(static_cast<size_t>(M) * R, 0.0f);
+        for (int rep = 0; rep < 2; ++rep) {
+          std::memset(b_zp.host_ptr, 0, b_zp.size);
+          std::memset(b_z.host_ptr, 0, b_z.size);
+          pk.pack_all(b_cat.gpu_addr, b_dw.gpu_addr, b_zp.gpu_addr, M, R, two_D);
+          launch(k_down_sk, static_cast<uint32_t>((R + 7) / 8), static_cast<uint32_t>((M + 31) / 32),
+                 static_cast<uint32_t>(ks), 256u, pk);
+          pk.pack_all(b_zp.gpu_addr, b_z.gpu_addr, M, R, ks);
+          launch(k_down_red, static_cast<uint32_t>((M * R + 255) / 256), 1u, 1u, 256u, pk);
+          if (rep == 0) {
+            std::memcpy(z_run0.data(), z_got, z_run0.size() * sizeof(float));
+          } else {
+            assert(std::memcmp(z_run0.data(), z_got, z_run0.size() * sizeof(float)) == 0);
+          }
+          for (size_t i = 0; i < z_ref.size(); ++i) {
+            max_err_down_sk = std::max(max_err_down_sk, std::fabs(static_cast<double>(z_got[i]) - z_ref[i]));
+          }
+        }
+      }
+
+      // Scalar apply (using z_got)
+      std::memset(b_out.host_ptr, 0, b_out.size);
+      pk.pack_all(b_x.gpu_addr, b_m.gpu_addr, b_z.gpu_addr, b_gw.gpu_addr, b_fw.gpu_addr, b_out.gpu_addr, M, D, R);
+      launch(k_ctrl_apply, static_cast<uint32_t>((D + 3) / 4), static_cast<uint32_t>(M), 1u, 128u, pk);
+      const auto* out_got = static_cast<const float*>(b_out.host_ptr);
+      for (size_t i = 0; i < out_ref.size(); ++i) {
+        max_err_apply_m1 = std::max(max_err_apply_m1, std::fabs(static_cast<double>(out_got[i]) - out_ref[i]));
+      }
+
+      // M32 tiled apply
+      std::memset(b_out.host_ptr, 0, b_out.size);
+      pk.pack_all(b_x.gpu_addr, b_m.gpu_addr, b_z.gpu_addr, b_gw.gpu_addr, b_fw.gpu_addr, b_out.gpu_addr, M, D, R);
+      launch(k_apply_m32, static_cast<uint32_t>((D + 31) / 32), static_cast<uint32_t>((M + 31) / 32), 1u, 256u, pk);
+      for (size_t i = 0; i < out_ref.size(); ++i) {
+        max_err_apply_m32 = std::max(max_err_apply_m32, std::fabs(static_cast<double>(out_got[i]) - out_ref[i]));
+      }
+
+      for (auto* b : {&b_cat, &b_x, &b_m, &b_z, &b_zp, &b_out}) dev.free_shared(*b);
+    }
+    for (auto* b : {&b_dw, &b_gw, &b_fw}) dev.free_shared(*b);
+  }
+  assert(max_err_down_m1 < 2e-5);
+  assert(max_err_down_m32 < 2e-5);
+  assert(max_err_down_sk < 2e-5);
+  assert(max_err_apply_m1 < 2e-5);
+  assert(max_err_apply_m32 < 2e-5);
+
+  // 5. k_muse_loop_rel_delta (identical, opposite, orthogonal, random, zero-vector)
+  {
+    constexpr int32_t M = 5, D = 256;
+    std::vector<float> cur(static_cast<size_t>(M) * D, 0.0f);
+    std::vector<float> prev(static_cast<size_t>(M) * D, 0.0f);
+    for (int32_t c = 0; c < D; ++c) {
+      cur[0 * D + c] = 1.0f;  prev[0 * D + c] = 1.0f;                           // identical -> 0
+      cur[1 * D + c] = 1.0f;  prev[1 * D + c] = -1.0f;                          // opposite  -> ~2
+      cur[2 * D + c] = 1.0f;  prev[2 * D + c] = (c < D / 2) ? 1.0f : -1.0f;     // ortho     -> ~sqrt(2)
+      cur[3 * D + c] = rng.next_normal(0.8f); prev[3 * D + c] = rng.next_normal(0.8f);
+      cur[4 * D + c] = 0.0f;  prev[4 * D + c] = 0.0f;                           // zero      -> 0
+    }
+    catalyst_metal::MetalUmaAlloc b_cur{}, b_prev{}, b_del{};
+    assert(dev.alloc_shared(cur.size() * sizeof(float), b_cur, err));
+    assert(dev.alloc_shared(prev.size() * sizeof(float), b_prev, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M) * sizeof(float), b_del, err));
+    std::memcpy(b_cur.host_ptr, cur.data(), cur.size() * sizeof(float));
+    std::memcpy(b_prev.host_ptr, prev.data(), prev.size() * sizeof(float));
+    catalyst_metal::MetalArgPacker pk;
+    pk.pack_all(b_cur.gpu_addr, b_prev.gpu_addr, b_del.gpu_addr, M, D);
+    launch(k_rel_delta, static_cast<uint32_t>(M), 1u, 1u, 256u, pk);
+    const auto* got = static_cast<const float*>(b_del.host_ptr);
+    for (int32_t m = 0; m < M; ++m) {
+      const float ref_d = MuseGlimmerEngine::compute_loop_rel_delta(
+          cur.data() + static_cast<size_t>(m) * D, prev.data() + static_cast<size_t>(m) * D, D);
+      max_err_delta = std::max(max_err_delta, std::fabs(static_cast<double>(got[m]) - static_cast<double>(ref_d)));
+      assert(std::isfinite(got[m]));
+    }
+    assert(got[0] == 0.0f && got[4] == 0.0f);
+    assert(max_err_delta < 1e-5);
+    for (auto* b : {&b_cur, &b_prev, &b_del}) dev.free_shared(*b);
+  }
+
+  // 6. k_muse_loop_copy_kv_rows: SWA ring wrap + flat unaligned + elastic paged + batched dev_kv_pos + dv==dk
+  {
+    // (a) SWA ring wrap (aligned16 row_bytes=256, swa_ring_cap=8, pos0=6, M=5)
+    {
+      constexpr int32_t cap = 8, rb = 256, pos0 = 6, M = 5;
+      catalyst_metal::MetalUmaAlloc sk{}, sv{}, dk{}, dv{};
+      for (auto* b : {&sk, &sv, &dk, &dv}) assert(dev.alloc_shared(static_cast<size_t>(cap) * rb, *b, err));
+      auto* skp = sk.host_bytes();
+      auto* svp = sv.host_bytes();
+      for (size_t i = 0; i < sk.size; ++i) {
+        skp[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+        svp[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xffu);
+      }
+      std::memset(dk.host_ptr, 0, dk.size);
+      std::memset(dv.host_ptr, 0, dv.size);
+      catalyst_metal::MetalArgPacker pk;
+      pk.pack_all(sk.gpu_addr, sv.gpu_addr, dk.gpu_addr, dv.gpu_addr,
+                  uint64_t{0}, uint64_t{0}, uint64_t{0}, uint64_t{0},
+                  uint64_t{0}, uint64_t{0}, pos0, M, rb, cap, int32_t{0});
+      launch(k_copy_kv, static_cast<uint32_t>(M), 1u, 1u, 128u, pk);
+      for (int32_t m = 0; m < M; ++m) {
+        const size_t off = static_cast<size_t>((pos0 + m) % cap) * rb;
+        assert(std::memcmp(dk.host_bytes() + off, skp + off, rb) == 0);
+        assert(std::memcmp(dv.host_bytes() + off, svp + off, rb) == 0);
+      }
+      for (auto* b : {&sk, &sv, &dk, &dv}) dev.free_shared(*b);
+    }
+
+    // (b) Elastic paged full KV (full_page_toks=4, 3 pages, unaligned row_bytes=132, batched + dev_kv_pos)
+    {
+      constexpr int32_t page_toks = 4, n_pages = 3, rb = 132, M = 6;
+      const size_t pg_bytes = static_cast<size_t>(page_toks) * rb;
+      catalyst_metal::MetalUmaAlloc sk_pg[n_pages]{}, sv_pg[n_pages]{}, dk_pg[n_pages]{}, dv_pg[n_pages]{};
+      catalyst_metal::MetalUmaAlloc sk_tbl{}, sv_tbl{}, dk_tbl{}, dv_tbl{};
+      catalyst_metal::MetalUmaAlloc sk_ptrs{}, sv_ptrs{}, dk_ptrs{}, dv_ptrs{}, kv_pos{};
+      for (int p = 0; p < n_pages; ++p) {
+        assert(dev.alloc_shared(pg_bytes, sk_pg[p], err));
+        assert(dev.alloc_shared(pg_bytes, sv_pg[p], err));
+        assert(dev.alloc_shared(pg_bytes, dk_pg[p], err));
+        assert(dev.alloc_shared(pg_bytes, dv_pg[p], err));
+        for (size_t i = 0; i < pg_bytes; ++i) {
+          sk_pg[p].host_bytes()[i] = static_cast<uint8_t>((p * 97u + i * 13u + 3u) & 0xffu);
+          sv_pg[p].host_bytes()[i] = static_cast<uint8_t>((p * 41u + i * 29u + 5u) & 0xffu);
+        }
+        std::memset(dk_pg[p].host_ptr, 0, pg_bytes);
+        std::memset(dv_pg[p].host_ptr, 0, pg_bytes);
+      }
+      for (auto* t : {&sk_tbl, &sv_tbl, &dk_tbl, &dv_tbl}) assert(dev.alloc_shared(n_pages * sizeof(uint64_t), *t, err));
+      for (int p = 0; p < n_pages; ++p) {
+        static_cast<uint64_t*>(sk_tbl.host_ptr)[p] = sk_pg[p].gpu_addr;
+        static_cast<uint64_t*>(sv_tbl.host_ptr)[p] = sv_pg[p].gpu_addr;
+        static_cast<uint64_t*>(dk_tbl.host_ptr)[p] = dk_pg[p].gpu_addr;
+        static_cast<uint64_t*>(dv_tbl.host_ptr)[p] = dv_pg[p].gpu_addr;
+      }
+      for (auto* p : {&sk_ptrs, &sv_ptrs, &dk_ptrs, &dv_ptrs}) assert(dev.alloc_shared(M * sizeof(uint64_t), *p, err));
+      assert(dev.alloc_shared(M * sizeof(int32_t), kv_pos, err));
+      const int32_t positions[M] = {0, 3, 4, 7, 8, 11};
+      for (int m = 0; m < M; ++m) {
+        static_cast<uint64_t*>(sk_ptrs.host_ptr)[m] = sk_tbl.gpu_addr;
+        static_cast<uint64_t*>(sv_ptrs.host_ptr)[m] = sv_tbl.gpu_addr;
+        static_cast<uint64_t*>(dk_ptrs.host_ptr)[m] = dk_tbl.gpu_addr;
+        static_cast<uint64_t*>(dv_ptrs.host_ptr)[m] = dv_tbl.gpu_addr;
+        static_cast<int32_t*>(kv_pos.host_ptr)[m] = positions[m];
+      }
+      catalyst_metal::MetalArgPacker pk;
+      pk.pack_all(uint64_t{0}, uint64_t{0}, uint64_t{0}, uint64_t{0},
+                  sk_ptrs.gpu_addr, sv_ptrs.gpu_addr, dk_ptrs.gpu_addr, dv_ptrs.gpu_addr,
+                  kv_pos.gpu_addr, uint64_t{0}, int32_t{0}, M, rb, int32_t{0}, page_toks);
+      launch(k_copy_kv, static_cast<uint32_t>(M), 1u, 1u, 128u, pk);
+      for (int m = 0; m < M; ++m) {
+        const int pg = positions[m] / page_toks;
+        const size_t off = static_cast<size_t>(positions[m] % page_toks) * rb;
+        assert(std::memcmp(dk_pg[pg].host_bytes() + off, sk_pg[pg].host_bytes() + off, rb) == 0);
+        assert(std::memcmp(dv_pg[pg].host_bytes() + off, sv_pg[pg].host_bytes() + off, rb) == 0);
+      }
+      // Verify dv == dk single-buffer copy path (TQ8-K split-copy path)
+      for (int p = 0; p < n_pages; ++p) std::memset(dk_pg[p].host_ptr, 0, pg_bytes);
+      pk.pack_all(sk_tbl.gpu_addr, sk_tbl.gpu_addr, dk_tbl.gpu_addr, dk_tbl.gpu_addr,
+                  uint64_t{0}, uint64_t{0}, uint64_t{0}, uint64_t{0},
+                  kv_pos.gpu_addr, uint64_t{0}, int32_t{0}, M, rb, int32_t{0}, page_toks);
+      launch(k_copy_kv, static_cast<uint32_t>(M), 1u, 1u, 128u, pk);
+      for (int m = 0; m < M; ++m) {
+        const int pg = positions[m] / page_toks;
+        const size_t off = static_cast<size_t>(positions[m] % page_toks) * rb;
+        assert(std::memcmp(dk_pg[pg].host_bytes() + off, sk_pg[pg].host_bytes() + off, rb) == 0);
+      }
+      for (int p = 0; p < n_pages; ++p) {
+        dev.free_shared(sk_pg[p]); dev.free_shared(sv_pg[p]);
+        dev.free_shared(dk_pg[p]); dev.free_shared(dv_pg[p]);
+      }
+      for (auto* t : {&sk_tbl, &sv_tbl, &dk_tbl, &dv_tbl, &sk_ptrs, &sv_ptrs, &dk_ptrs, &dv_ptrs, &kv_pos}) {
+        dev.free_shared(*t);
+      }
+    }
+  }
+
+  // 7. k_muse_copy_cols_f32
+  {
+    constexpr int32_t M = 7, cols = 192, dst_col_off = 64, dst_stride = 512;
+    std::vector<float> src(static_cast<size_t>(M) * cols);
+    for (float& v : src) v = rng.next_normal(1.0f);
+    catalyst_metal::MetalUmaAlloc b_src{}, b_dst{};
+    assert(dev.alloc_shared(src.size() * sizeof(float), b_src, err));
+    assert(dev.alloc_shared(static_cast<size_t>(M) * dst_stride * sizeof(float), b_dst, err));
+    std::memcpy(b_src.host_ptr, src.data(), src.size() * sizeof(float));
+    std::memset(b_dst.host_ptr, 0, b_dst.size);
+    catalyst_metal::MetalArgPacker pk;
+    pk.pack_all(b_src.gpu_addr, b_dst.gpu_addr, M, cols, dst_col_off, dst_stride);
+    launch(k_copy_cols, static_cast<uint32_t>((cols + 255) / 256), static_cast<uint32_t>(M), 1u, 256u, pk);
+    const auto* got = static_cast<const float*>(b_dst.host_ptr);
+    for (int32_t m = 0; m < M; ++m) {
+      assert(std::memcmp(got + static_cast<size_t>(m) * dst_stride + dst_col_off,
+                         src.data() + static_cast<size_t>(m) * cols,
+                         static_cast<size_t>(cols) * sizeof(float)) == 0);
+    }
+    dev.free_shared(b_src);
+    dev.free_shared(b_dst);
+  }
+
+  mod.unload();
+  dev.shutdown();
+
+  // 8. End-to-End Metal MuseGlimmerEngine Loop Sidecar test:
+  //    - Synthetic loop GGUF spanning layers [1, 4) (includes BOTH SWA L1/L2 AND Full-Attn L3!)
+  //    - Tests BF16+FP16(elastic), MXFP4+TQ4(elastic), MXFP4+FP16(flat)
+  //    - Tests M=12 prefill (M32 Split-K path) + M=1 decode (scalar path)
+  //    - Tests eps=10.0f early-exit == fixed 2-pass AND SplitLoopGraph (use_graphs=true) == eager!
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_metal_loop_sidecar_test";
+  std::filesystem::create_directories(tmp_dir);
+  const auto sidecar_path = tmp_dir / "metal_loop_1_4.gguf";
+  {
+    auto append_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+      const size_t o = b.size(); b.resize(o + 4u); std::memcpy(b.data() + o, &v, 4u);
+    };
+    auto append_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+      const size_t o = b.size(); b.resize(o + 8u); std::memcpy(b.data() + o, &v, 8u);
+    };
+    auto append_str = [&](std::vector<uint8_t>& b, const std::string& s) {
+      append_u64(b, static_cast<uint64_t>(s.size()));
+      b.insert(b.end(), s.begin(), s.end());
+    };
+    struct TDef { std::string name; uint64_t ne0, ne1; std::vector<float> data; };
+    std::vector<TDef> ts;
+    DetRng srng(0xA11CE4E7A1ull);
+    const char* sites[4] = {"q", "k", "v", "ffn"};
+    auto add_t = [&](const std::string& nm, int32_t ne0, int32_t ne1) {
+      TDef t{nm, static_cast<uint64_t>(ne0), static_cast<uint64_t>(ne1), {}};
+      t.data.resize(static_cast<size_t>(ne0) * static_cast<size_t>(ne1));
+      for (float& x : t.data) x = srng.next_normal(0.05f);
+      ts.push_back(std::move(t));
+    };
+    const int32_t loop_start = 1, loop_end = 4, rank = 16;
+    for (int32_t il = loop_start; il < loop_end; ++il) {
+      const std::string pfx = "blk." + std::to_string(il) + ".";
+      add_t(pfx + "loop_msg_query.weight", arch.dim, 4);
+      for (const char* s : sites) {
+        const std::string sp = pfx + "loop_" + s + "_ctrl_";
+        add_t(sp + "down.weight", 2 * arch.dim, rank);
+        add_t(sp + "gain.weight", rank, arch.dim);
+        add_t(sp + "forget.weight", rank, arch.dim);
+      }
+    }
+    std::vector<uint8_t> g;
+    g.insert(g.end(), {'G', 'G', 'U', 'F'});
+    append_u32(g, 3u);
+    append_u64(g, static_cast<uint64_t>(ts.size()));
+    append_u64(g, 6u);
+    auto kv_s = [&](const std::string& k, const std::string& v) {
+      append_str(g, k); append_u32(g, 8u); append_str(g, v);
+    };
+    auto kv_u = [&](const std::string& k, uint32_t v) {
+      append_str(g, k); append_u32(g, 4u); append_u32(g, v);
+    };
+    kv_s("general.type", "loop");
+    kv_s("general.architecture", "muse_glimmer");
+    kv_u("muse_glimmer.loop.start", static_cast<uint32_t>(loop_start));
+    kv_u("muse_glimmer.loop.end", static_cast<uint32_t>(loop_end));
+    kv_u("muse_glimmer.loop.count", 4u);
+    kv_u("muse_glimmer.loop.gate_rank", static_cast<uint32_t>(rank));
+    uint64_t doff = 0u;
+    for (const auto& t : ts) {
+      doff = (doff + 31u) & ~uint64_t{31u};
+      append_str(g, t.name);
+      append_u32(g, 2u);
+      append_u64(g, t.ne0);
+      append_u64(g, t.ne1);
+      append_u32(g, muse_exl3::kGgufTypeF32);
+      append_u64(g, doff);
+      doff += static_cast<uint64_t>(t.data.size()) * sizeof(float);
+    }
+    while ((g.size() % 32u) != 0u) g.push_back(0u);
+    const size_t dbase = g.size();
+    doff = 0u;
+    for (const auto& t : ts) {
+      doff = (doff + 31u) & ~uint64_t{31u};
+      g.resize(dbase + static_cast<size_t>(doff));
+      const auto* raw = reinterpret_cast<const uint8_t*>(t.data.data());
+      g.insert(g.end(), raw, raw + t.data.size() * sizeof(float));
+      doff += static_cast<uint64_t>(t.data.size()) * sizeof(float);
+    }
+    std::ofstream ofs(sidecar_path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(g.data()), static_cast<std::streamsize>(g.size()));
+    assert(ofs.good());
+  }
+
+  struct LoopE2eCfg {
+    MuseWeightMode wmode;
+    tq_kv::VellumKvQuantMode kv;
+    bool elastic;
+    const char* name;
+  };
+  const LoopE2eCfg cfgs[3] = {
+      {MuseWeightMode::Bf16,  tq_kv::VellumKvQuantMode::FP16, true,  "BF16-FP16-Elastic"},
+      {MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::TQ4,  true,  "MXFP4-TQ4-Elastic"},
+      {MuseWeightMode::Mxfp4, tq_kv::VellumKvQuantMode::FP16, false, "MXFP4-FP16-Flat"},
+  };
+  const std::vector<int32_t> prompt{3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47};
+  const std::vector<int32_t> dec_toks{51, 55, 59};
+  double max_e2e_ee_diff = 0.0;
+  double max_e2e_graph_diff = 0.0;
+
+  for (const auto& c : cfgs) {
+    auto init_eng = [&](MuseGlimmerEngine& eng, int32_t passes, int32_t min_p, float eps, bool graphs) {
+      MuseInitOptions opts{};
+      opts.max_slots = 1;
+      opts.max_batch = 32;
+      opts.max_ctx = 64;
+      opts.elastic_kv = c.elastic;
+      opts.weight_mode = c.wmode;
+      opts.kv_quant = c.kv;
+      opts.use_graphs = graphs;
+      opts.loop_sidecar_path = sidecar_path.string();
+      opts.loop_passes = passes;
+      opts.loop_min_passes = min_p;
+      opts.loop_exit_eps = eps;
+      if (hsaco_env) opts.hsaco_path = hsaco_env;
+      if (!init_engine_with_retry(eng, opts, err) || !eng.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "[Metal-Loop E2E %s] init/load failed: %s\n", c.name, err.c_str());
+        std::abort();
+      }
+    };
+
+    // (a) eps=10.0f (always exit at pass 2) vs fixed 2-pass across prefill (M=12) + decode (M=1 x 3)
+    MuseGlimmerEngine e2, e_ee_graph, e_ee_eager, e4;
+    init_eng(e2,         2, 2, 0.0f,  false);
+    init_eng(e_ee_graph, 4, 2, 10.0f, true);
+    init_eng(e_ee_eager, 4, 2, 10.0f, false);
+    init_eng(e4,         4, 2, 0.0f,  true);
+
+    int32_t t2 = -1, tg = -1, te = -1, t4 = -1;
+    std::vector<float> lg2, lgg, lge, lg4;
+    assert(e2.prefill_slot(0, prompt, t2, &lg2, err));
+    assert(e_ee_graph.prefill_slot(0, prompt, tg, &lgg, err));
+    assert(e_ee_eager.prefill_slot(0, prompt, te, &lge, err));
+    assert(e4.prefill_slot(0, prompt, t4, &lg4, err));
+    assert(tg == t2 && te == t2);
+    for (size_t i = 0; i < lg2.size(); ++i) {
+      max_e2e_ee_diff = std::max(max_e2e_ee_diff, std::fabs(static_cast<double>(lgg[i]) - static_cast<double>(lg2[i])));
+      max_e2e_graph_diff = std::max(max_e2e_graph_diff, std::fabs(static_cast<double>(lgg[i]) - static_cast<double>(lge[i])));
+    }
+    assert(max_e2e_ee_diff < 1e-4);
+    assert(max_e2e_graph_diff < 1e-5);
+    // Ensure 4-pass differs from 2-pass (loop controllers actually ran!)
+    double diff_2_4 = 0.0;
+    for (size_t i = 0; i < lg2.size(); ++i) {
+      diff_2_4 = std::max(diff_2_4, std::fabs(static_cast<double>(lg4[i]) - static_cast<double>(lg2[i])));
+    }
+    assert(diff_2_4 > 1e-3);
+
+    for (int32_t tok : dec_toks) {
+      const int32_t one[1] = {tok};
+      assert(e2.prefill_slot(0, one, t2, &lg2, err));
+      assert(e_ee_graph.prefill_slot(0, one, tg, &lgg, err));
+      assert(e_ee_eager.prefill_slot(0, one, te, &lge, err));
+      assert(tg == t2 && te == t2);
+      for (size_t i = 0; i < lg2.size(); ++i) {
+        max_e2e_ee_diff = std::max(max_e2e_ee_diff, std::fabs(static_cast<double>(lgg[i]) - static_cast<double>(lg2[i])));
+        max_e2e_graph_diff = std::max(max_e2e_graph_diff, std::fabs(static_cast<double>(lgg[i]) - static_cast<double>(lge[i])));
+      }
+    }
+    const auto st_g = e_ee_graph.loop_stats();
+    const auto st_e = e_ee_eager.loop_stats();
+    assert(st_g.active && st_g.passes == 4 && st_g.min_passes == 2);
+    assert(st_g.exit_counts.size() == 4u && st_g.exit_counts[1] == prompt.size() + dec_toks.size());
+    assert(st_g.exit_counts == st_e.exit_counts);
+    assert(std::fabs(st_g.avg_passes - 2.0) < 1e-9);
+
+    // (b) Realistic eps=0.05f SplitLoopGraph vs eager parity across prefill + multi-step decode
+    MuseGlimmerEngine e05_g, e05_e;
+    init_eng(e05_g, 4, 2, 0.05f, true);
+    init_eng(e05_e, 4, 2, 0.05f, false);
+    assert(e05_g.prefill_slot(0, prompt, tg, &lgg, err));
+    assert(e05_e.prefill_slot(0, prompt, te, &lge, err));
+    assert(tg == te);
+    for (size_t i = 0; i < lgg.size(); ++i) {
+      max_e2e_graph_diff = std::max(max_e2e_graph_diff, std::fabs(static_cast<double>(lgg[i]) - static_cast<double>(lge[i])));
+    }
+    for (int32_t tok : dec_toks) {
+      const int32_t one[1] = {tok};
+      assert(e05_g.prefill_slot(0, one, tg, &lgg, err));
+      assert(e05_e.prefill_slot(0, one, te, &lge, err));
+      assert(tg == te);
+      for (size_t i = 0; i < lgg.size(); ++i) {
+        max_e2e_graph_diff = std::max(max_e2e_graph_diff, std::fabs(static_cast<double>(lgg[i]) - static_cast<double>(lge[i])));
+      }
+    }
+    assert(e05_g.loop_stats().exit_counts == e05_e.loop_stats().exit_counts);
+  }
+  std::filesystem::remove_all(tmp_dir);
+
+  std::printf("[Metal-Loop-Sidecar] PASS: copy_rms=%.2e msgs=%.2e prep=%.2e down(m1=%.2e m32=%.2e sk=%.2e) "
+              "apply(m1=%.2e m32=%.2e) delta=%.2e kv_copy+cols=exact e2e(ee=%.2e graph=%.2e)\n",
+              max_err_copy_rms, max_err_messages, max_err_prep,
+              max_err_down_m1, max_err_down_m32, max_err_down_sk,
+              max_err_apply_m1, max_err_apply_m32, max_err_delta,
+              max_e2e_ee_diff, max_e2e_graph_diff);
+#else
+  (void)arch;
+  (void)blob;
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -9091,6 +9779,7 @@ int main() {
   run_metal_fitq2_solospec_parity_test(hsaco_env);
   run_metal_solospec_wmma_litetree_parity_test(hsaco_env);
   run_metal_mxfp4_gemv_precision_test(hsaco_env);
+  run_metal_loop_sidecar_parity_test(arch, blob, hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {

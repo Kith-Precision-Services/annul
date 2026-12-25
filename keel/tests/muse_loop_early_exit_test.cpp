@@ -178,12 +178,14 @@ bool vec_bit_equal(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
+#if !ANNUL_MUSE_HAS_GPU
 bool vec_has_nonzero(const std::vector<float>& a) {
   for (float x : a) {
     if (x != 0.0f) return true;
   }
   return false;
 }
+#endif
 
 int test_math_and_validation() {
   constexpr int32_t D = 128;
@@ -260,6 +262,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
   CHECK(vec_bit_equal(lg_ee, lg2));
   CHECK(!vec_bit_equal(lg_ee, lg4_a));
 
+#if !ANNUL_MUSE_HAS_GPU
   for (int32_t l = loop_start; l < loop_end; ++l) {
     const int32_t v2 = e_ee.loop_visit_idx(l, 2);
     const int32_t v3 = e_ee.loop_visit_idx(l, 3);
@@ -275,6 +278,10 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
     CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
     CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
   }
+#else
+  (void)loop_start;
+  (void)loop_end;
+#endif
 
   // Single-token decode step (M=1) also exits cleanly at Pass 2 and populates Pass-3/4 KV identically.
   const std::vector<int32_t> one{next_tok};
@@ -283,6 +290,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
   CHECK(e2.prefill_slot(0, one, t2_d, &lg2_d, err));
   CHECK(e_ee.prefill_slot(0, one, t_ee_d, &lg_ee_d, err));
   CHECK(t_ee_d == t2_d && vec_bit_equal(lg_ee_d, lg2_d));
+#if !ANNUL_MUSE_HAS_GPU
   for (int32_t l = loop_start; l < loop_end; ++l) {
     const auto* k2 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 2));
     const auto* v2_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 2));
@@ -293,6 +301,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
     CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
     CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
   }
+#endif
   const auto st_ee = e_ee.loop_stats();
   CHECK(st_ee.exit_counts[0] == 0u && st_ee.exit_counts[1] == prompt.size() + 1u &&
         st_ee.exit_counts[2] == 0u && st_ee.exit_counts[3] == 0u);
@@ -315,6 +324,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
     CHECK(vec_bit_equal(lg_m1, lg2) && e_m1.loop_stats().exit_counts[1] == prompt.size());
     CHECK(vec_bit_equal(lg_m3, lg3) && e_m3.loop_stats().exit_counts[2] == prompt.size());
     CHECK(std::fabs(e_m3.loop_stats().avg_passes - 3.0) < 1e-9);
+#if !ANNUL_MUSE_HAS_GPU
     for (int32_t l = loop_start; l < loop_end; ++l) {
       const auto* k3 = e_m3.debug_host_visit_k(0, e_m3.loop_visit_idx(l, 3));
       const auto* v3_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 3));
@@ -322,6 +332,7 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
       const auto* v4_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 4));
       CHECK(vec_bit_equal(*k4, *k3) && vec_bit_equal(*v4_buf, *v3_buf));
     }
+#endif
     CHECK(vec_bit_equal(lg_m99, lg4_a) && e_m99.loop_stats().min_passes == 4);
     CHECK(e_m99.loop_stats().exit_counts[3] == prompt.size());
   }

@@ -15877,3 +15877,726 @@ kernel void k_muse_scatter_rows_f32(
   device float* dp = a.out_h_f32 + ulong(dst) * ulong(a.D);
   for (int c = int(tid); c < a.D; c += 256) dp[c] = sp[c];
 }
+
+// ---------------------------------------------------------------------------
+// Muse Glimmer 1.5 Gated Loop-Sidecar Kernels (4-Site GlimmerLoopCtrls)
+// ---------------------------------------------------------------------------
+
+// 1. Copy src -> dst_copy (nullable) and/or write weightless RMSNorm(src, eps)
+//    into dst_state[state_idx, m, :].
+//    Grid: (M, 1, 1), Block: (256, 1, 1).
+struct MuseLoopCopyRmsArgs {
+  device const float* src;        // [M, D]
+  device float*       dst_copy;   // [M, D] or nullptr
+  device float*       dst_state;  // [S, M, D] or nullptr
+  int                 state_idx;
+  int                 M;
+  int                 D;
+  float               eps;
+};
+
+kernel void k_muse_loop_copy_rms(
+    constant MuseLoopCopyRmsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+
+  const ulong row_off = ulong(m) * ulong(a.D);
+  device const float* x = a.src + row_off;
+  const bool vec4_ok = ((a.D & 3) == 0);
+  const int d4 = a.D >> 2;
+
+  float ss = 0.0f;
+  if (a.dst_copy != nullptr) {
+    device float* cp = a.dst_copy + row_off;
+    if (vec4_ok) {
+      device const float4* x4 = (device const float4*)x;
+      device float4* c4 = (device float4*)cp;
+      for (int c = int(tid); c < d4; c += 256) {
+        const float4 v = x4[c];
+        c4[c] = v;
+        ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
+      }
+    } else {
+      for (int c = int(tid); c < a.D; c += 256) {
+        const float v = x[c];
+        cp[c] = v;
+        ss = fma(v, v, ss);
+      }
+    }
+  } else if (a.dst_state != nullptr) {
+    if (vec4_ok) {
+      device const float4* x4 = (device const float4*)x;
+      for (int c = int(tid); c < d4; c += 256) {
+        const float4 v = x4[c];
+        ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
+      }
+    } else {
+      for (int c = int(tid); c < a.D; c += 256) {
+        const float v = x[c];
+        ss = fma(v, v, ss);
+      }
+    }
+  }
+  if (a.dst_state == nullptr) return;
+
+  threadgroup float s_wave[8];
+  const float tot = metal_tg_sum256(ss, s_wave, lane, sg);
+  const float inv = rsqrt(tot / float(a.D) + a.eps);
+
+  device float* st =
+      a.dst_state + (ulong(a.state_idx) * ulong(a.M) + ulong(m)) * ulong(a.D);
+  if (vec4_ok) {
+    device const float4* x4 = (device const float4*)x;
+    device float4* st4 = (device float4*)st;
+    for (int c = int(tid); c < d4; c += 256) {
+      st4[c] = x4[c] * inv;
+    }
+  } else {
+    for (int c = int(tid); c < a.D; c += 256) {
+      st[c] = x[c] * inv;
+    }
+  }
+}
+
+// 2. Mix S previous-pass RMS-normed states [S, M, D] using query [4, D] -> out_msgs [4, M, D].
+//    scores[c, s] = dot(query[c], states[s, m]) / sqrt(D), softmax over s in 0..S, weighted sum.
+//    Grid: (M, 1, 1), Block: (256, 1, 1).
+struct MuseLoopMessagesArgs {
+  device const float* states;    // [S, M, D]
+  device const float* query;     // [4, D]
+  device float*       out_msgs;  // [4, M, D]
+  int                 M;
+  int                 S;
+  int                 D;
+};
+
+kernel void k_muse_loop_messages(
+    constant MuseLoopMessagesArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M || a.S <= 0 || a.S > 64) return;
+
+  const bool vec4_ok = ((a.D & 3) == 0);
+  const int d4 = a.D >> 2;
+  const float scale = rsqrt(float(a.D));
+  threadgroup float sRed[4][8];
+  threadgroup float sW[4][64];
+
+  device const float* q_0 = a.query + 0ul * ulong(a.D);
+  device const float* q_1 = a.query + 1ul * ulong(a.D);
+  device const float* q_2 = a.query + 2ul * ulong(a.D);
+  device const float* q_3 = a.query + 3ul * ulong(a.D);
+
+  for (int s = 0; s < a.S; ++s) {
+    device const float* st =
+        a.states + (ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    if (vec4_ok) {
+      device const float4* st4 = (device const float4*)st;
+      device const float4* q4_0 = (device const float4*)q_0;
+      device const float4* q4_1 = (device const float4*)q_1;
+      device const float4* q4_2 = (device const float4*)q_2;
+      device const float4* q4_3 = (device const float4*)q_3;
+      for (int i = int(tid); i < d4; i += 256) {
+        const float4 sv = st4[i];
+        const float4 q0 = q4_0[i];
+        const float4 q1 = q4_1[i];
+        const float4 q2 = q4_2[i];
+        const float4 q3 = q4_3[i];
+        d0 = fma(sv.x, q0.x, fma(sv.y, q0.y, fma(sv.z, q0.z, fma(sv.w, q0.w, d0))));
+        d1 = fma(sv.x, q1.x, fma(sv.y, q1.y, fma(sv.z, q1.z, fma(sv.w, q1.w, d1))));
+        d2 = fma(sv.x, q2.x, fma(sv.y, q2.y, fma(sv.z, q2.z, fma(sv.w, q2.w, d2))));
+        d3 = fma(sv.x, q3.x, fma(sv.y, q3.y, fma(sv.z, q3.z, fma(sv.w, q3.w, d3))));
+      }
+    } else {
+      for (int i = int(tid); i < a.D; i += 256) {
+        const float sv = st[i];
+        d0 = fma(sv, q_0[i], d0);
+        d1 = fma(sv, q_1[i], d1);
+        d2 = fma(sv, q_2[i], d2);
+        d3 = fma(sv, q_3[i], d3);
+      }
+    }
+    d0 = simd_sum(d0);
+    d1 = simd_sum(d1);
+    d2 = simd_sum(d2);
+    d3 = simd_sum(d3);
+    if (lane == 0u) {
+      sRed[0][sg] = d0;
+      sRed[1][sg] = d1;
+      sRed[2][sg] = d2;
+      sRed[3][sg] = d3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4u) {
+      float tot = 0.0f;
+      for (int w = 0; w < 8; ++w) tot += sRed[tid][w];
+      sW[tid][s] = tot * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid < 4u) {
+    const uint c = tid;
+    float mx = sW[c][0];
+    for (int s = 1; s < a.S; ++s) mx = max(mx, sW[c][s]);
+    float sum = 0.0f;
+    for (int s = 0; s < a.S; ++s) {
+      const float e = exp(sW[c][s] - mx);
+      sW[c][s] = e;
+      sum += e;
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : (1.0f / float(a.S));
+    for (int s = 0; s < a.S; ++s) sW[c][s] *= inv;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* out0 = a.out_msgs + (0ul * ulong(a.M) + ulong(m)) * ulong(a.D);
+  device float* out1 = a.out_msgs + (1ul * ulong(a.M) + ulong(m)) * ulong(a.D);
+  device float* out2 = a.out_msgs + (2ul * ulong(a.M) + ulong(m)) * ulong(a.D);
+  device float* out3 = a.out_msgs + (3ul * ulong(a.M) + ulong(m)) * ulong(a.D);
+  if (vec4_ok) {
+    device float4* o4_0 = (device float4*)out0;
+    device float4* o4_1 = (device float4*)out1;
+    device float4* o4_2 = (device float4*)out2;
+    device float4* o4_3 = (device float4*)out3;
+    for (int i = int(tid); i < d4; i += 256) {
+      float4 acc0 = float4(0.0f);
+      float4 acc1 = float4(0.0f);
+      float4 acc2 = float4(0.0f);
+      float4 acc3 = float4(0.0f);
+      for (int s = 0; s < a.S; ++s) {
+        device const float4* st4 = (device const float4*)(
+            a.states + (ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D));
+        const float4 v = st4[i];
+        acc0 = fma(float4(sW[0][s]), v, acc0);
+        acc1 = fma(float4(sW[1][s]), v, acc1);
+        acc2 = fma(float4(sW[2][s]), v, acc2);
+        acc3 = fma(float4(sW[3][s]), v, acc3);
+      }
+      o4_0[i] = acc0;
+      o4_1[i] = acc1;
+      o4_2[i] = acc2;
+      o4_3[i] = acc3;
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+      for (int s = 0; s < a.S; ++s) {
+        device const float* st =
+            a.states + (ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D);
+        const float v = st[i];
+        acc0 = fma(sW[0][s], v, acc0);
+        acc1 = fma(sW[1][s], v, acc1);
+        acc2 = fma(sW[2][s], v, acc2);
+        acc3 = fma(sW[3][s], v, acc3);
+      }
+      out0[i] = acc0;
+      out1[i] = acc1;
+      out2[i] = acc2;
+      out3[i] = acc3;
+    }
+  }
+}
+
+// 3. Prepare concatenated RMS-normed inputs cat[m, 0..2D) = [rms(x, eps); rms(msg, eps)].
+//    Grid: (M, 1, 1), Block: (256, 1, 1).
+struct MuseLoopCtrlPrepArgs {
+  device const float* x;        // [M, D]
+  device const float* msg;      // [M, D]
+  device float*       out_cat;  // [M, 2*D]
+  int                 M;
+  int                 D;
+  float               eps;
+};
+
+kernel void k_muse_loop_ctrl_prep(
+    constant MuseLoopCtrlPrepArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+
+  const bool vec4_ok = ((a.D & 3) == 0);
+  const int d4 = a.D >> 2;
+  device const float* xm = a.x + ulong(m) * ulong(a.D);
+  device const float* mm = a.msg + ulong(m) * ulong(a.D);
+
+  float ssx = 0.0f, ssm = 0.0f;
+  if (vec4_ok) {
+    device const float4* x4 = (device const float4*)xm;
+    device const float4* m4 = (device const float4*)mm;
+    for (int i = int(tid); i < d4; i += 256) {
+      const float4 xv = x4[i];
+      const float4 mv = m4[i];
+      ssx = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, fma(xv.w, xv.w, ssx))));
+      ssm = fma(mv.x, mv.x, fma(mv.y, mv.y, fma(mv.z, mv.z, fma(mv.w, mv.w, ssm))));
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      const float xv = xm[i];
+      const float mv = mm[i];
+      ssx = fma(xv, xv, ssx);
+      ssm = fma(mv, mv, ssm);
+    }
+  }
+  ssx = simd_sum(ssx);
+  ssm = simd_sum(ssm);
+  threadgroup float sX[8];
+  threadgroup float sM[8];
+  if (lane == 0u) {
+    sX[sg] = ssx;
+    sM[sg] = ssm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tx = simd_sum((lane < 8u) ? sX[lane] : 0.0f);
+  const float tm = simd_sum((lane < 8u) ? sM[lane] : 0.0f);
+  const float ix = rsqrt(tx / float(a.D) + a.eps);
+  const float im = rsqrt(tm / float(a.D) + a.eps);
+
+  device float* c0 = a.out_cat + ulong(m) * (2ul * ulong(a.D));
+  device float* c1 = c0 + ulong(a.D);
+  if (vec4_ok) {
+    device const float4* x4 = (device const float4*)xm;
+    device const float4* m4 = (device const float4*)mm;
+    device float4* c0_4 = (device float4*)c0;
+    device float4* c1_4 = (device float4*)c1;
+    for (int i = int(tid); i < d4; i += 256) {
+      c0_4[i] = x4[i] * ix;
+      c1_4[i] = m4[i] * im;
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      c0[i] = xm[i] * ix;
+      c1[i] = mm[i] * im;
+    }
+  }
+}
+
+// 4. Bottleneck projection z[m, r] = dot(cat[m, 0..2D), down_w[r, 0..2D)).
+//    Grid: (R, M, 1), Block: (128, 1, 1).
+struct MuseLoopCtrlDownArgs {
+  device const float* cat;     // [M, 2*D]
+  device const float* down_w;  // [R, 2*D]
+  device float*       out_z;   // [M, R] or [k_splits, M, R]
+  int                 M;
+  int                 R;
+  int                 two_D;
+};
+
+kernel void k_muse_loop_ctrl_down(
+    constant MuseLoopCtrlDownArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.x);
+  const int m = int(tgid.y);
+  if (r >= a.R || m >= a.M) return;
+
+  device const float* cm = a.cat + ulong(m) * ulong(a.two_D);
+  device const float* wr = a.down_w + ulong(r) * ulong(a.two_D);
+  float acc = 0.0f;
+  if ((a.two_D & 3) == 0) {
+    const int k4 = a.two_D >> 2;
+    device const float4* c4 = (device const float4*)cm;
+    device const float4* w4 = (device const float4*)wr;
+    for (int i = int(tid); i < k4; i += 128) {
+      const float4 cv = c4[i];
+      const float4 wv = w4[i];
+      acc = fma(cv.x, wv.x, fma(cv.y, wv.y, fma(cv.z, wv.z, fma(cv.w, wv.w, acc))));
+    }
+  } else {
+    for (int i = int(tid); i < a.two_D; i += 128) {
+      acc = fma(cm[i], wr[i], acc);
+    }
+  }
+  acc = simd_sum(acc);
+  threadgroup float sRed[4];
+  if (lane == 0u) sRed[sg] = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    a.out_z[ulong(m) * ulong(a.R) + ulong(r)] = sRed[0] + sRed[1] + sRed[2] + sRed[3];
+  }
+}
+
+// 5. Apply gain & forget gates (M=1..3 scalar GEMV path):
+//    g = tanh(dot(z[m], gain_w[d])), f = tanh(dot(z[m], forget_w[d]))
+//    out[m, d] = x[m, d] - f * x[m, d] + g * msg[m, d]
+//    Grid: ((D + 3) / 4, M, 1), Block: (128, 1, 1) (4 simdgroups = 4 dims/TG).
+struct MuseLoopCtrlApplyArgs {
+  device const float* x;         // [M, D]
+  device const float* msg;       // [M, D]
+  device const float* z;         // [M, R]
+  device const float* gain_w;    // [D, R]
+  device const float* forget_w;  // [D, R]
+  device float*       out;       // [M, D]
+  int                 M;
+  int                 D;
+  int                 R;
+};
+
+kernel void k_muse_loop_ctrl_apply(
+    constant MuseLoopCtrlApplyArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int d = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (d >= a.D || m >= a.M) return;
+
+  device const float* zm = a.z + ulong(m) * ulong(a.R);
+  device const float* gw = a.gain_w + ulong(d) * ulong(a.R);
+  device const float* fw = a.forget_w + ulong(d) * ulong(a.R);
+  float g_lin = 0.0f, f_lin = 0.0f;
+  for (int r = int(lane); r < a.R; r += 32) {
+    const float zv = zm[r];
+    g_lin = fma(zv, gw[r], g_lin);
+    f_lin = fma(zv, fw[r], f_lin);
+  }
+  g_lin = simd_sum(g_lin);
+  f_lin = simd_sum(f_lin);
+  if (lane == 0u) {
+    const ulong idx = ulong(m) * ulong(a.D) + ulong(d);
+    const float xv = a.x[idx];
+    const float mv = a.msg[idx];
+    const float g = precise::tanh(g_lin);
+    const float f = precise::tanh(f_lin);
+    a.out[idx] = xv - f * xv + g * mv;
+  }
+}
+
+// 6 & 7. M-tiled bottleneck projection z[M, R] = cat[M, 2D] @ down_w^T[R, 2D] (M >= 4).
+//    Tiles M by 32 and R by 8 (5.28 KiB TG mem, zero bank conflicts).
+//    kSplitK=true writes slice tgid.z into out_z[tgid.z * M * R] for k_muse_loop_ctrl_down_reduce.
+template <bool kSplitK>
+inline void muse_loop_ctrl_down_m32_impl(
+    constant MuseLoopCtrlDownArgs& a,
+    uint3 tgid,
+    uint3 ntg,
+    uint  tid,
+    threadgroup float (&sCat)[32][33],
+    threadgroup float (&sW)[8][33]) {
+  const int r_base = int(tgid.x) * 8;
+  const int m_base = int(tgid.y) * 32;
+  if (r_base >= a.R || m_base >= a.M) return;
+
+  const int out_mr = int(tid >> 3u);   // 0..31
+  const int out_rr = int(tid & 7u);    // 0..7
+  const int w_rr   = int(tid >> 5u);   // 0..7
+  const int w_kk   = int(tid & 31u);   // 0..31
+  const int c_mr   = int(tid >> 3u);   // 0..31
+  const int c_k4   = int(tid & 7u);    // 0..7 (x4 floats = 32)
+
+  const int c_gm = m_base + c_mr;
+  const int w_gr = r_base + w_rr;
+  const bool c_valid_m = (c_gm < a.M);
+  const bool w_valid_r = (w_gr < a.R);
+  const bool cat_vec4_ok = ((a.two_D & 3) == 0);
+  device const float* cat_row = c_valid_m ? (a.cat + ulong(c_gm) * ulong(a.two_D)) : nullptr;
+  device const float* w_row   = w_valid_r ? (a.down_w + ulong(w_gr) * ulong(a.two_D)) : nullptr;
+
+  int k_beg = 0;
+  int k_end = a.two_D;
+  if (kSplitK) {
+    const int k_splits = max(1, int(ntg.z));
+    const int k_sid = int(tgid.z);
+    const int n_k32 = (a.two_D + 31) >> 5;
+    const int chunk_k32 = (n_k32 + k_splits - 1) / k_splits;
+    k_beg = min(a.two_D, (k_sid * chunk_k32) << 5);
+    k_end = min(a.two_D, ((k_sid + 1) * chunk_k32) << 5);
+  }
+
+  float acc = 0.0f;
+  for (int k0 = k_beg; k0 < k_end; k0 += 32) {
+    const int kc = k0 + (c_k4 << 2);
+    if (cat_vec4_ok && c_valid_m && (kc + 3 < k_end)) {
+      const float4 v = *((device const float4*)(cat_row + kc));
+      sCat[c_mr][(c_k4 << 2) + 0] = v.x;
+      sCat[c_mr][(c_k4 << 2) + 1] = v.y;
+      sCat[c_mr][(c_k4 << 2) + 2] = v.z;
+      sCat[c_mr][(c_k4 << 2) + 3] = v.w;
+    } else {
+      for (int j = 0; j < 4; ++j) {
+        sCat[c_mr][(c_k4 << 2) + j] =
+            (c_valid_m && (kc + j < k_end)) ? cat_row[kc + j] : 0.0f;
+      }
+    }
+    const int kw = k0 + w_kk;
+    sW[w_rr][w_kk] = (w_valid_r && (kw < k_end)) ? w_row[kw] : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+      acc = fma(sCat[out_mr][k], sW[out_rr][k], acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int gm = m_base + out_mr;
+  const int gr = r_base + out_rr;
+  if (gm < a.M && gr < a.R) {
+    const ulong base_off = kSplitK
+        ? (ulong(tgid.z) * ulong(a.M) * ulong(a.R))
+        : 0ul;
+    a.out_z[base_off + ulong(gm) * ulong(a.R) + ulong(gr)] = acc;
+  }
+}
+
+// Grid: ((R + 7) / 8, (M + 31) / 32, 1), Block: (256, 1, 1).
+kernel void k_muse_loop_ctrl_down_m32(
+    constant MuseLoopCtrlDownArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  threadgroup float sCat[32][33];
+  threadgroup float sW[8][33];
+  muse_loop_ctrl_down_m32_impl<false>(a, tgid, ntg, tid, sCat, sW);
+}
+
+// Grid: ((R + 7) / 8, (M + 31) / 32, k_splits), Block: (256, 1, 1).
+kernel void k_muse_loop_ctrl_down_m32_splitk(
+    constant MuseLoopCtrlDownArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  threadgroup float sCat[32][33];
+  threadgroup float sW[8][33];
+  muse_loop_ctrl_down_m32_impl<true>(a, tgid, ntg, tid, sCat, sW);
+}
+
+// 8. Deterministic Split-K partial reduction for k_muse_loop_ctrl_down_m32_splitk.
+//    Grid: ((M * R + 255) / 256, 1, 1), Block: (256, 1, 1).
+struct MuseLoopCtrlDownReduceArgs {
+  device const float* partials;  // [k_splits, M, R]
+  device float*       out_z;     // [M, R]
+  int                 M;
+  int                 R;
+  int                 k_splits;
+};
+
+kernel void k_muse_loop_ctrl_down_reduce(
+    constant MuseLoopCtrlDownReduceArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int total = a.M * a.R;
+  const int idx = int(tgid.x) * 256 + int(tid);
+  if (idx >= total) return;
+  float sum = 0.0f;
+  for (int s = 0; s < a.k_splits; ++s) {
+    sum += a.partials[ulong(s) * ulong(total) + ulong(idx)];
+  }
+  a.out_z[idx] = sum;
+}
+
+// 9. M-tiled gain & forget gate apply (M >= 4):
+//    Tiles M by 32 and D by 32 (R_CHUNK=32, 12.67 KiB TG mem, 8 float accs/thread).
+//    Grid: ((D + 31) / 32, (M + 31) / 32, 1), Block: (256, 1, 1).
+kernel void k_muse_loop_ctrl_apply_m32(
+    constant MuseLoopCtrlApplyArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int d_base = int(tgid.x) * 32;
+  const int m_base = int(tgid.y) * 32;
+  if (d_base >= a.D || m_base >= a.M) return;
+
+  const int mr0 = int(tid >> 5u);  // 0..7 (4 rows/thread: mr0 + 0, 8, 16, 24)
+  const int dc  = int(tid & 31u);  // 0..31 (coalesced D output column)
+  const int gd  = d_base + dc;
+
+  threadgroup float sZ[32][33];
+  threadgroup float sG[32][33];
+  threadgroup float sF[32][33];
+
+  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+  float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+
+  for (int r0 = 0; r0 < a.R; r0 += 32) {
+    const int rc = r0 + dc;
+    const bool r_ok = (rc < a.R);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int loc = mr0 + j * 8;
+      const int gm = m_base + loc;
+      const int d_ld = d_base + loc;
+      sZ[loc][dc] = (gm < a.M && r_ok) ? a.z[ulong(gm) * ulong(a.R) + ulong(rc)] : 0.0f;
+      sG[loc][dc] = (d_ld < a.D && r_ok) ? a.gain_w[ulong(d_ld) * ulong(a.R) + ulong(rc)] : 0.0f;
+      sF[loc][dc] = (d_ld < a.D && r_ok) ? a.forget_w[ulong(d_ld) * ulong(a.R) + ulong(rc)] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int r_lim = min(32, a.R - r0);
+    for (int r = 0; r < r_lim; ++r) {
+      const float gw = sG[dc][r];
+      const float fw = sF[dc][r];
+      const float z0 = sZ[mr0 + 0][r];
+      const float z1 = sZ[mr0 + 8][r];
+      const float z2 = sZ[mr0 + 16][r];
+      const float z3 = sZ[mr0 + 24][r];
+      g0 = fma(z0, gw, g0); f0 = fma(z0, fw, f0);
+      g1 = fma(z1, gw, g1); f1 = fma(z1, fw, f1);
+      g2 = fma(z2, gw, g2); f2 = fma(z2, fw, f2);
+      g3 = fma(z3, gw, g3); f3 = fma(z3, fw, f3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (gd < a.D) {
+    const float gv[4] = {g0, g1, g2, g3};
+    const float fv[4] = {f0, f1, f2, f3};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int gm = m_base + mr0 + j * 8;
+      if (gm < a.M) {
+        const ulong idx = ulong(gm) * ulong(a.D) + ulong(gd);
+        const float xv = a.x[idx];
+        const float mv = a.msg[idx];
+        const float g = precise::tanh(gv[j]);
+        const float f = precise::tanh(fv[j]);
+        a.out[idx] = xv - f * xv + g * mv;
+      }
+    }
+  }
+}
+
+// 10. Per-row scale-invariant angular delta between cur_states[0, m, :] and prev_states[0, m, :]:
+//     out_deltas[m] = ||cur - prev||_2 / (||cur||_2 + 1e-6f)
+//     Grid: (M, 1, 1), Block: (256, 1, 1).
+struct MuseLoopRelDeltaArgs {
+  device const float* cur_states;   // [S, M, D] (reads state_idx=0)
+  device const float* prev_states;  // [S, M, D] (reads state_idx=0)
+  device float*       out_deltas;   // [M]
+  int                 M;
+  int                 D;
+};
+
+kernel void k_muse_loop_rel_delta(
+    constant MuseLoopRelDeltaArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+
+  const ulong row_off = ulong(m) * ulong(a.D);
+  device const float* cp = a.cur_states + row_off;
+  device const float* pp = a.prev_states + row_off;
+
+  float diff_sq = 0.0f;
+  float cur_sq = 0.0f;
+  if ((a.D & 3) == 0) {
+    const int d4 = a.D >> 2;
+    device const float4* c4 = (device const float4*)cp;
+    device const float4* p4 = (device const float4*)pp;
+    for (int i = int(tid); i < d4; i += 256) {
+      const float4 cv = c4[i];
+      const float4 pv = p4[i];
+      const float4 dv = cv - pv;
+      diff_sq = fma(dv.x, dv.x, fma(dv.y, dv.y, fma(dv.z, dv.z, fma(dv.w, dv.w, diff_sq))));
+      cur_sq  = fma(cv.x, cv.x, fma(cv.y, cv.y, fma(cv.z, cv.z, fma(cv.w, cv.w, cur_sq))));
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      const float cv = cp[i];
+      const float dv = cv - pp[i];
+      diff_sq = fma(dv, dv, diff_sq);
+      cur_sq  = fma(cv, cv, cur_sq);
+    }
+  }
+  diff_sq = simd_sum(diff_sq);
+  cur_sq  = simd_sum(cur_sq);
+  threadgroup float sDiff[8];
+  threadgroup float sCur[8];
+  if (lane == 0u) {
+    sDiff[sg] = diff_sq;
+    sCur[sg]  = cur_sq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float td = 0.0f, tc = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+      td += sDiff[w];
+      tc += sCur[w];
+    }
+    a.out_deltas[m] = sqrt(td) / (sqrt(tc) + 1e-6f);
+  }
+}
+
+// 11. Copy M K/V rows (row_bytes each) from source pass cache to destination pass cache.
+//     Supports SWA ring caches, elastic paged full KV tables (full_page_toks > 0), and
+//     flat contiguous full KV buffers for both TQ4/TQ8K and FP16 KV caches.
+//     Grid: (M, 1, 1), Block: (128, 1, 1).
+struct MuseLoopCopyKvRowsArgs {
+  device const uchar* src_k_single;
+  device const uchar* src_v_single;
+  device uchar*       dst_k_single;
+  device uchar*       dst_v_single;
+  device const ulong* src_k_ptrs;    // nullable [M]
+  device const ulong* src_v_ptrs;    // nullable [M]
+  device const ulong* dst_k_ptrs;    // nullable [M]
+  device const ulong* dst_v_ptrs;    // nullable [M]
+  device const int*   dev_kv_pos;    // nullable [M]
+  device const int*   dev_base_pos;  // nullable
+  int                 pos0;
+  int                 M;
+  int                 row_bytes;
+  int                 swa_ring_cap;
+  int                 full_page_toks;
+};
+
+kernel void k_muse_loop_copy_kv_rows(
+    constant MuseLoopCopyKvRowsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M || a.row_bytes <= 0) return;
+
+  const int base_p = (a.dev_base_pos != nullptr) ? a.dev_base_pos[0] : a.pos0;
+  const int kv_pos = (a.dev_kv_pos != nullptr) ? a.dev_kv_pos[m] : (base_p + m);
+  const int page_toks = (a.swa_ring_cap > 0) ? 0 : a.full_page_toks;
+
+  device const uchar* sk_base =
+      (a.src_k_ptrs != nullptr) ? (device const uchar*)a.src_k_ptrs[m] : a.src_k_single;
+  device const uchar* sv_base =
+      (a.src_v_ptrs != nullptr) ? (device const uchar*)a.src_v_ptrs[m] : a.src_v_single;
+  device uchar* dk_base =
+      (a.dst_k_ptrs != nullptr) ? (device uchar*)a.dst_k_ptrs[m] : a.dst_k_single;
+  device uchar* dv_base =
+      (a.dst_v_ptrs != nullptr) ? (device uchar*)a.dst_v_ptrs[m] : a.dst_v_single;
+  if (sk_base == nullptr || sv_base == nullptr || dk_base == nullptr || dv_base == nullptr) return;
+
+  device const uchar* sk = muse_kv_row_ro_bytes(sk_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks);
+  device const uchar* sv = muse_kv_row_ro_bytes(sv_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks);
+  device uchar*       dk = muse_kv_row_rw_bytes(dk_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks);
+  device uchar*       dv = muse_kv_row_rw_bytes(dv_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks);
+
+  const bool copy_v = (dv != dk);
+  const bool aligned16 =
+      (((ulong(sk) | ulong(sv) | ulong(dk) | ulong(dv) | ulong(a.row_bytes)) & 15ul) == 0ul);
+  if (aligned16) {
+    const int n16 = a.row_bytes >> 4;
+    device const uint4* sk4 = (device const uint4*)sk;
+    device const uint4* sv4 = (device const uint4*)sv;
+    device uint4*       dk4 = (device uint4*)dk;
+    device uint4*       dv4 = (device uint4*)dv;
+    for (int i = int(tid); i < n16; i += 128) {
+      dk4[i] = sk4[i];
+      if (copy_v) dv4[i] = sv4[i];
+    }
+  } else {
+    for (int i = int(tid); i < a.row_bytes; i += 128) {
+      dk[i] = sk[i];
+      if (copy_v) dv[i] = sv[i];
+    }
+  }
+}
