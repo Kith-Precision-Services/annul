@@ -288,7 +288,8 @@ struct SoloSpecTreeScratch {
     int32_t hidden_dim = 0,
     const solospec::GumbelHedgeParams& hedge = {},
     solospec::TokenEmbedLookup embed_lookup = {},
-    const solospec::B4VerifyCosts* b4_costs = nullptr) {
+    const solospec::B4VerifyCosts* b4_costs = nullptr,
+    int32_t max_tree_depth = 0) {
   if (max_nodes < 1 || max_nodes > solospec::kMaxTreeNodes || base_pos < 0) return false;
 
   out_plan = solospec::VellumTreePlan{};
@@ -314,7 +315,7 @@ struct SoloSpecTreeScratch {
 
   const auto expand_node = [&](int32_t parent_u) {
     const int32_t d = out_plan.depth[static_cast<size_t>(parent_u)];
-    if (d >= max_depth) return;
+    if (d >= max_depth || (max_tree_depth > 0 && d >= max_tree_depth)) return;
     const auto& dc = depth_candidates[static_cast<size_t>(d)];
     const size_t K = std::min(dc.token_ids.size(), dc.log_probs.size());
     if (K == 0) return;

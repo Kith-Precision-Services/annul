@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <span>
 #include <string>
@@ -1897,6 +1898,149 @@ int main() {
     assert(run_fq_gen(0) == run_fq_gen(3));
     std::printf("[PASS] FITQ2 FM2E end-to-end NemoChonkAqlEngine prefill/decode (max_diff=%.2e) + MTP depth-3 (12/12) exact parity!\n",
                 md_e2e);
+
+    // 9. Wave 3 hooks: uniform_code_id detection, blk.2 MTP LoRA (non-SoloSpec), and blk_mtp_override_v1
+    {
+      // 9a. parse_fm2e_dims uniform_code_id (uniform=3 vs mixed=0xFF)
+      const auto make_fm2e_hdr = [](uint8_t c0, uint8_t c1) {
+        constexpr uint32_t E = 2, R = 16, C = 128;
+        auto exp_len = [&](uint8_t cid) -> uint32_t {
+          const uint32_t tw = 16u + 4u * cid;
+          const uint32_t tb = (R >> 4) * (C >> 4) * tw * 4u;
+          const uint32_t so = (32u + tb + 31u) & ~31u;
+          return so + R * 4u;
+        };
+        const uint32_t l0 = exp_len(c0), l1 = exp_len(c1);
+        const uint64_t o0 = (16u + E * 32u + 31u) & ~31ull;
+        const uint64_t o1 = (o0 + l0 + 31u) & ~31ull;
+        std::vector<uint8_t> buf(static_cast<size_t>(o1 + l1), 0u);
+        std::memcpy(buf.data(), "FM2E", 4u);
+        const uint32_t ver = 1u;
+        std::memcpy(buf.data() + 4, &ver, 4u);
+        std::memcpy(buf.data() + 8, &E, 4u);
+        Fm2eExpertEntry e0{o0, l0, R, C, R, c0, {}}, e1{o1, l1, R, C, R, c1, {}};
+        std::memcpy(buf.data() + 16u, &e0, 32u);
+        std::memcpy(buf.data() + 48u, &e1, 32u);
+        return buf;
+      };
+      auto b_uni = make_fm2e_hdr(3u, 3u);
+      auto b_mix = make_fm2e_hdr(2u, 3u);
+      GgufTensorView tv_uni{}; tv_uni.data = b_uni.data(); tv_uni.n_bytes = b_uni.size(); tv_uni.raw_type_id = 24u;
+      GgufTensorView tv_mix{}; tv_mix.data = b_mix.data(); tv_mix.n_bytes = b_mix.size(); tv_mix.raw_type_id = 24u;
+      uint32_t ne = 0, mr = 0, mc = 0; uint8_t uc = 0;
+      assert(parse_fm2e_dims(tv_uni, ne, mr, mc, true, &uc) && uc == 3u);
+      assert(parse_fm2e_dims(tv_mix, ne, mr, mc, true, &uc) && uc == 0xFFu);
+
+      // 9b. MTP LoRA hook (blk.2 on synthetic 2+1 model) keeps has_solospec_adapter()==false and restores exact logits
+      fq_eng.reset_state();
+      int32_t tok0 = 0;
+      assert(fq_eng.prefill(p, tok0, nullptr, true, err));
+      std::vector<float> base_mtp_lg;
+      int32_t base_mtp_tok = 0;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, base_mtp_tok, &base_mtp_lg, err));
+#endif
+      (void)base_mtp_tok;
+
+      const int32_t D = fq_eng.arch().dim;
+      const int32_t q_out = fq_eng.arch().n_heads * fq_eng.arch().head_dim;
+      constexpr int32_t R = 4;
+      std::vector<float> la(static_cast<size_t>(R) * D, 0.05f);
+      std::vector<float> lb(static_cast<size_t>(q_out) * R, 0.05f);
+      solospec::SoloSpecAdapter mtp_ad{};
+      mtp_ad.layers.resize(static_cast<size_t>(fq_eng.arch().n_blocks + 1));
+      auto& qs = mtp_ad.layers[static_cast<size_t>(fq_eng.arch().n_blocks)]
+                     .projs[static_cast<size_t>(solospec::LoraTargetProj::Q)];
+      qs.present = true; qs.rank = R; qs.in_dim = D; qs.out_dim = q_out; qs.scale = 1.0f;
+      qs.a_dtype = solospec::LoraWeightDtype::F32; qs.b_dtype = solospec::LoraWeightDtype::F32;
+      qs.a_data = reinterpret_cast<const uint8_t*>(la.data()); qs.a_bytes = la.size() * sizeof(float);
+      qs.b_data = reinterpret_cast<const uint8_t*>(lb.data()); qs.b_bytes = lb.size() * sizeof(float);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      assert(fq_eng.load_mtp_lora(mtp_ad, err));
+      assert(fq_eng.has_mtp_lora() && !fq_eng.has_solospec_adapter());
+      std::vector<float> lora_mtp_lg;
+      int32_t lora_mtp_tok = 0;
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &lora_mtp_lg, err));
+      assert(max_abs_diff_vec(base_mtp_lg, lora_mtp_lg) > 1e-4f);
+      fq_eng.clear_mtp_lora();
+      assert(!fq_eng.has_mtp_lora());
+      std::vector<float> restored_lg;
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &restored_lg, err));
+      assert(max_abs_diff_vec(base_mtp_lg, restored_lg) < 1e-5f);
+#else
+      err.clear();
+      assert(!fq_eng.load_mtp_lora(mtp_ad, err));
+      assert(!fq_eng.has_mtp_lora() && !err.empty());
+#endif
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      // 9c. Zero-overhead blk_mtp_override_v1 safetensors loader (AQL): shifts logits, rejects bad/missing format & shape, preserves live on failed reload, restores exact
+      auto write_st = [](const std::string& path, const std::string& meta_fmt,
+                         const std::string& tname, const std::vector<int64_t>& shape,
+                         const std::vector<float>& data) {
+        std::string sh = "[";
+        for (size_t i = 0; i < shape.size(); ++i) {
+          if (i) sh += ",";
+          sh += std::to_string(shape[i]);
+        }
+        sh += "]";
+        const size_t nbytes = data.size() * sizeof(float);
+        const std::string meta = meta_fmt.empty()
+                                     ? std::string()
+                                     : "\"__metadata__\":{\"format\":\"" + meta_fmt + "\"},";
+        std::string hdr = "{" + meta + "\"" + tname +
+                          "\":{\"dtype\":\"F32\",\"shape\":" + sh + ",\"data_offsets\":[0," +
+                          std::to_string(nbytes) + "]}}";
+        const uint64_t hlen = hdr.size();
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(nbytes));
+      };
+      const std::string pid = std::to_string(getpid());
+      const std::string ov_path = "/tmp/annul_nc_mtp_ov_test_" + pid + ".safetensors";
+      const std::string bad_path = "/tmp/annul_nc_mtp_ov_bad_" + pid + ".safetensors";
+      const std::string nofmt_path = "/tmp/annul_nc_mtp_ov_nofmt_" + pid + ".safetensors";
+      const std::string bad_shape = "/tmp/annul_nc_mtp_ov_shape_" + pid + ".safetensors";
+      const std::string nan_path = "/tmp/annul_nc_mtp_ov_nan_" + pid + ".safetensors";
+      std::vector<float> ov_norm(static_cast<size_t>(D), 2.5f);
+      std::vector<float> bad_norm(static_cast<size_t>(D + 1), 1.0f);
+      std::vector<float> nan_norm(static_cast<size_t>(D), std::numeric_limits<float>::quiet_NaN());
+      const std::string norm_key =
+          "blk." + std::to_string(fq_eng.arch().n_blocks) + ".nextn.shared_head_norm.weight";
+      write_st(ov_path, "blk_mtp_override_v1", norm_key, {D}, ov_norm);
+      write_st(bad_path, "wrong_fmt", norm_key, {D}, ov_norm);
+      write_st(nofmt_path, "", norm_key, {D}, ov_norm);
+      write_st(bad_shape, "blk_mtp_override_v1", norm_key, {D + 1}, bad_norm);
+      write_st(nan_path, "blk_mtp_override_v1", norm_key, {D}, nan_norm);
+      assert(!fq_eng.load_mtp_override_safetensors(bad_path, err));
+      assert(!fq_eng.load_mtp_override_safetensors(nofmt_path, err));
+      assert(!fq_eng.load_mtp_override_safetensors(bad_shape, err));
+      assert(fq_eng.load_mtp_override_safetensors(ov_path, err));
+      assert(fq_eng.has_mtp_override());
+      std::vector<float> ov_lg;
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &ov_lg, err));
+      assert(max_abs_diff_vec(base_mtp_lg, ov_lg) > 1e-4f);
+      // Failed reload (NaN) must leave the live override intact.
+      assert(!fq_eng.load_mtp_override_safetensors(nan_path, err));
+      assert(fq_eng.has_mtp_override());
+      std::vector<float> ov_still_lg;
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &ov_still_lg, err));
+      assert(max_abs_diff_vec(ov_lg, ov_still_lg) < 1e-6f);
+      fq_eng.clear_mtp_override();
+      assert(!fq_eng.has_mtp_override());
+      std::vector<float> ov_restored_lg;
+      assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, lora_mtp_tok, &ov_restored_lg, err));
+      assert(max_abs_diff_vec(base_mtp_lg, ov_restored_lg) < 1e-5f);
+      std::error_code ec;
+      std::filesystem::remove(ov_path, ec);
+      std::filesystem::remove(bad_path, ec);
+      std::filesystem::remove(nofmt_path, ec);
+      std::filesystem::remove(bad_shape, ec);
+      std::filesystem::remove(nan_path, ec);
+#endif
+      std::printf("[PASS] Wave 3 hooks: FM2E uniform_code_id, blk.N MTP LoRA (non-SoloSpec), and blk_mtp_override_v1 verified!\n");
+    }
   });
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL

@@ -8790,6 +8790,18 @@ __device__ __forceinline__ void nc_fitq2_wave_lds_sync() noexcept {
   nc_wave_lds_sync();
 }
 
+// 1-cycle DPP cross-half-wave swap on RDNA3/4 (replaces ds_bpermute_b32 LDS shuffle).
+__device__ __forceinline__ uint32_t nc_shfl_xor16(uint32_t v) noexcept {
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+  return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+#else
+  return __shfl_xor(v, 16, 32);
+#endif
+}
+
 template <int CODE_ID>
 struct NcFitq2KSupWords;
 
@@ -8817,11 +8829,30 @@ struct NcFitq2KSupWords<3> {
   uint32_t c;
 };
 
-template <int CODE_ID>
+template <int CODE_ID, bool USE_NT = false>
 __device__ __forceinline__ NcFitq2KSupWords<CODE_ID> nc_fitq2_load_ksup_vec(
     const uint32_t* __restrict__ tbase,
     int32_t lane) noexcept {
   NcFitq2KSupWords<CODE_ID> kw{};
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  if constexpr (USE_NT) {
+    using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+    const u32x4 a = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(tbase) + lane);
+    kw.a = make_uint4(a.x, a.y, a.z, a.w);
+    if constexpr (CODE_ID == 1) {
+      kw.b = __builtin_nontemporal_load(tbase + 128 + lane);
+    } else if constexpr (CODE_ID == 2) {
+      const u32x2 b = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(tbase + 128) + lane);
+      kw.b = make_uint2(b.x, b.y);
+    } else if constexpr (CODE_ID == 3) {
+      const u32x2 b = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(tbase + 128) + lane);
+      kw.b = make_uint2(b.x, b.y);
+      kw.c = __builtin_nontemporal_load(tbase + 192 + lane);
+    }
+    return kw;
+  }
+#endif
   kw.a = reinterpret_cast<const uint4*>(tbase)[lane];
   if constexpr (CODE_ID == 1) {
     kw.b = tbase[128 + lane];
@@ -9339,7 +9370,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_fitq2_moe_w2_accum(
 // Shared core for BOTH Grouped (M >= 4) and SoloSpec Block-Shared (B >= 4) Hardware IU8 WMMA FITQ2 MoE!
 // ALLOW_HI=false (M<=16 / B<=16): half LDS (5.7 KiB), zero acc1/z1 VGPRs, 2x occupancy (<=112 VGPRs)!
 // Cold CODE_ID 0/1 (t2/t2p5) marked noinline so hot t3p5/t3 stay ultra-compact and 0-spill!
-template <int CODE_ID, bool ALLOW_HI>
+template <int CODE_ID, bool ALLOW_HI, bool USE_NT = false>
 __device__ __forceinline__ void nc_fitq2_wmma_chunk_body(
     const uint32_t* __restrict__ tiles,
     const int8_t* __restrict__ X_q8,
@@ -9389,7 +9420,7 @@ __device__ __forceinline__ void nc_fitq2_wmma_chunk_body(
                            : (n_ksup >= 4)  ? ((wg_rt >> 2) & 3) : 0;
   NcFitq2KSupWords<CODE_ID> pf_w{};
   if (valid_w && n_ksup > 0) {
-    pf_w = nc_fitq2_load_ksup_vec<CODE_ID>(row_tiles + static_cast<size_t>(sb_stagger) * kSupU32, lane);
+    pf_w = nc_fitq2_load_ksup_vec<CODE_ID, USE_NT>(row_tiles + static_cast<size_t>(sb_stagger) * kSupU32, lane);
   }
 
 #pragma unroll 1
@@ -9423,7 +9454,7 @@ __device__ __forceinline__ void nc_fitq2_wmma_chunk_body(
     if (valid_w && sbi + 1 < n_ksup) {
       int32_t sb_n = sbi + 1 + sb_stagger;
       if (sb_n >= n_ksup) sb_n -= n_ksup;
-      pf_w = nc_fitq2_load_ksup_vec<CODE_ID>(row_tiles + static_cast<size_t>(sb_n) * kSupU32, lane);
+      pf_w = nc_fitq2_load_ksup_vec<CODE_ID, USE_NT>(row_tiles + static_cast<size_t>(sb_n) * kSupU32, lane);
     }
 
     if (valid_w) {
@@ -9433,8 +9464,8 @@ __device__ __forceinline__ void nc_fitq2_wmma_chunk_body(
       for (int32_t S = 0; S < 8; ++S) {
         uint32_t v0, v1;
         nc_fitq2_decode_pair_lds<CODE_ID>(sW[wave] + static_cast<uint32_t>(S) * kTW, static_cast<uint32_t>(l16), pl, v0, v1);
-        const uint32_t o0 = __shfl_xor(v0, 16, 32);
-        const uint32_t o1 = __shfl_xor(v1, 16, 32);
+        const uint32_t o0 = nc_shfl_xor16(v0);
+        const uint32_t o1 = nc_shfl_xor16(v1);
         const i32_vec4_t b_frag = (lhi == 0)
             ? i32_vec4_t{static_cast<int32_t>(v0), static_cast<int32_t>(v1),
                          static_cast<int32_t>(o0), static_cast<int32_t>(o1)}
@@ -9501,10 +9532,10 @@ __device__ __forceinline__ void nc_fitq2_wmma_chunk_dispatch(
   }
 }
 
-// Zero-Barrier Wave-Private sdot4 Fast Path for Grouped FITQ2 Experts with cnt <= 4 tokens!
-// Avoids 16x16 WMMA overhead & eliminates ALL WG __syncthreads() in the K-loop when cnt in 1..4
-// (99%+ of active experts at M=4..8!), reading each unique expert weight ONCE at 215+ GB/s!
-template <int CODE_ID, bool SINGLE_TOK = false>
+// Zero-Barrier Wave-Private sdot4 Fast Path for Grouped FITQ2 Experts with cnt <= 2 tokens!
+// Avoids 16x16 WMMA overhead & eliminates ALL WG __syncthreads() in the K-loop when cnt in 1..2;
+// cnt >= 3 routes to hardware IU8 WMMA (measured faster across both W1 and W2 on gfx1151).
+template <int CODE_ID, bool SINGLE_TOK = false, bool USE_NT = false>
 __device__ __forceinline__ void nc_fitq2_grouped_sdot4_body(
     const uint32_t* __restrict__ tiles,
     const int8_t* __restrict__ X_q8,
@@ -9553,7 +9584,7 @@ __device__ __forceinline__ void nc_fitq2_grouped_sdot4_body(
                            : (n_ksup >= 4)  ? (rt_w & 3) : 0;
   NcFitq2KSupWords<CODE_ID> pf_w{};
   if (n_ksup > 0) {
-    pf_w = nc_fitq2_load_ksup_vec<CODE_ID>(row_tiles + static_cast<size_t>(sb_stagger) * kSupU32, lane);
+    pf_w = nc_fitq2_load_ksup_vec<CODE_ID, USE_NT>(row_tiles + static_cast<size_t>(sb_stagger) * kSupU32, lane);
   }
 
 #pragma unroll 1
@@ -9571,7 +9602,7 @@ __device__ __forceinline__ void nc_fitq2_grouped_sdot4_body(
     if (sbi + 1 < n_ksup) {
       int32_t sb_n = sbi + 1 + sb_stagger;
       if (sb_n >= n_ksup) sb_n -= n_ksup;
-      pf_w = nc_fitq2_load_ksup_vec<CODE_ID>(row_tiles + static_cast<size_t>(sb_n) * kSupU32, lane);
+      pf_w = nc_fitq2_load_ksup_vec<CODE_ID, USE_NT>(row_tiles + static_cast<size_t>(sb_n) * kSupU32, lane);
     }
     nc_fitq2_wave_lds_sync();
 
@@ -9687,7 +9718,7 @@ __device__ __forceinline__ void nc_fitq2_moe_m16_tile_body(
   const float se = (static_cast<uint32_t>(out_n) < ent.rows) ? s_eff[out_n] : 0.0f;
 
   const int32_t total_cnt = t1 - t0;
-  if (total_cnt <= 4) {
+  if (total_cnt <= 2) {
     if (tid < total_cnt) {
       s_pidx[tid] = g_m[t0 + tid] * top_k + g_slot[t0 + tid];
       s_w[tid] = is_w1 ? 1.0f : g_w[t0 + tid];
@@ -9712,7 +9743,7 @@ __device__ __forceinline__ void nc_fitq2_moe_m16_tile_body(
       }
     }
 #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
+    for (int32_t j = 0; j < 2; ++j) {
       if (j < total_cnt) {
         acc[j] += __shfl_xor(acc[j], 16, 32);
         if (lhi == 0 && out_n < N_stride) {
@@ -9803,6 +9834,236 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_fitq2_moe_iu8_grouped_
       g_active_eids[blockIdx.y], static_cast<int32_t>(blockIdx.x) * 64,
       top_k, N_stride, K_stride, clamp_scale, tid, wave, lane, lane & 15, lane >> 4,
       sX, sXd, sW, s_pidx, s_w);
+}
+
+// Specialized uniform code_id==3 active-only grouped FITQ2 kernel:
+// Cuts VGPRs 143->107..117 (0 spills) and shrinks I-cache footprint ~4x.
+// When USE_NT=true (W1 M<=48), streaming weight loads preserve X_q8/act_out in cache;
+// when COAL_W1=true, 4 waves stage [cnt][64] FP16 in sW for 128B full-cacheline stores.
+template <bool USE_NT, bool COAL_W1>
+__device__ __forceinline__ void nc_fitq2_moe_m16_c3_body(
+    const uint8_t* __restrict__ fm2e_blob,
+    const int8_t* __restrict__ X_q8,
+    const float2* __restrict__ X_ds,
+    const int32_t* __restrict__ g_off,
+    const int32_t* __restrict__ g_m,
+    const int32_t* __restrict__ g_slot,
+    const float* __restrict__ g_w,
+    const int32_t* __restrict__ g_active_eids,
+    uint16_t* __restrict__ act_out,
+    float* __restrict__ lat_partial,
+    int32_t top_k,
+    int32_t N_stride,
+    int32_t K_stride,
+    float clamp_scale) noexcept {
+  using kps::keel::gpu_compat::f32_vec8_t;
+  const int32_t eid = g_active_eids[blockIdx.y];
+  const int32_t wg_n = static_cast<int32_t>(blockIdx.x) * 64;
+  if (eid < 0 || wg_n >= N_stride) return;
+  const int32_t t0 = g_off[eid];
+  const int32_t t1 = g_off[eid + 1];
+  if (t0 >= t1) return;
+
+  const NcFm2eEntry ent = reinterpret_cast<const NcFm2eEntry*>(fm2e_blob + 16u)[eid];
+  const bool is_w1 = (clamp_scale > 0.0f);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (is_w1 && static_cast<uint32_t>(wg_n) >= ent.rows) {
+    if (tid < 64 && wg_n + tid < N_stride) {
+      for (int32_t t = t0; t < t1; ++t) {
+        const size_t pidx = static_cast<size_t>(g_m[t]) * static_cast<size_t>(top_k) + static_cast<size_t>(g_slot[t]);
+        act_out[pidx * static_cast<size_t>(N_stride) + static_cast<size_t>(wg_n + tid)] = 0u;
+      }
+    }
+    return;
+  }
+
+  const uint8_t* ftq = fm2e_blob + ent.byte_offset;
+  const uint32_t tr = ent.rows >> 4u;
+  const uint32_t tc = ent.cols >> 4u;
+  const size_t tiles_bytes = static_cast<size_t>(tr) * static_cast<size_t>(tc) * 28u * 4u;
+  const size_t scales_off = (32u + tiles_bytes + 31u) & ~static_cast<size_t>(31u);
+  const uint32_t* tiles = reinterpret_cast<const uint32_t*>(ftq + 32u);
+  const float* s_eff = reinterpret_cast<const float*>(ftq + scales_off);
+  const float inv_c = is_w1 ? (1.0f / clamp_scale) : 0.0f;
+
+  const int32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int32_t lane = tid & 31;
+  const int32_t l16 = lane & 15;
+  const int32_t lhi = lane >> 4;
+  const int32_t out_n = wg_n + wave * 16 + l16;
+  const float se = (static_cast<uint32_t>(out_n) < ent.rows) ? s_eff[out_n] : 0.0f;
+
+  __shared__ uint4 sX[16][8];
+  __shared__ float2 sXd[16];
+  alignas(16) __shared__ uint32_t sW[4][224];
+  __shared__ int32_t s_pidx[16];
+  __shared__ float s_w[16];
+
+  auto flush_coal_w1 = [&](int32_t cnt) __attribute__((always_inline)) {
+    __syncthreads();
+    const uint16_t* s_out = reinterpret_cast<const uint16_t*>(&sW[0][0]);
+    const int32_t total_u2 = cnt * 16;  // 16 uint2 = 64 FP16 = 128 B cacheline per token
+    for (int32_t idx = tid; idx < total_u2; idx += 128) {
+      const int32_t j = idx >> 4;
+      const int32_t c = idx & 15;
+      reinterpret_cast<uint2*>(
+          act_out + static_cast<size_t>(s_pidx[j]) * static_cast<size_t>(N_stride) + wg_n)[c] =
+          reinterpret_cast<const uint2*>(s_out + j * 64)[c];
+    }
+  };
+
+  const int32_t total_cnt = t1 - t0;
+  if (total_cnt <= 2) {
+    if (tid < total_cnt) {
+      s_pidx[tid] = g_m[t0 + tid] * top_k + g_slot[t0 + tid];
+      s_w[tid] = is_w1 ? 1.0f : g_w[t0 + tid];
+    }
+    __syncthreads();
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    uint32_t* sxw = reinterpret_cast<uint32_t*>(&sX[0][0]) + wave * 128;
+    if (total_cnt == 1) {
+      nc_fitq2_grouped_sdot4_body<3, true, USE_NT>(
+          tiles, X_q8, X_ds, s_pidx, sxw, sW[wave], 1, wg_n >> 4, tr, tc, K_stride, wave, lane, l16, lhi, acc);
+    } else {
+      nc_fitq2_grouped_sdot4_body<3, false, USE_NT>(
+          tiles, X_q8, X_ds, s_pidx, sxw, sW[wave], total_cnt, wg_n >> 4, tr, tc, K_stride, wave, lane, l16, lhi, acc);
+    }
+    if constexpr (COAL_W1) {
+      if (is_w1 && (wg_n + 64 <= N_stride) && ((N_stride & 3) == 0)) {
+        __syncthreads();
+        uint16_t* s_out = reinterpret_cast<uint16_t*>(&sW[0][0]);
+#pragma unroll
+        for (int32_t j = 0; j < 2; ++j) {
+          if (j < total_cnt) {
+            acc[j] += __shfl_xor(acc[j], 16, 32);
+            if (lhi == 0) {
+              s_out[j * 64 + wave * 16 + l16] =
+                  (static_cast<uint32_t>(out_n) < ent.live_dim)
+                      ? dev_f32_to_f16(nc_clamped_relu2(acc[j] * se, clamp_scale, inv_c))
+                      : 0u;
+            }
+          }
+        }
+        flush_coal_w1(total_cnt);
+        return;
+      }
+    }
+#pragma unroll
+    for (int32_t j = 0; j < 2; ++j) {
+      if (j < total_cnt) {
+        acc[j] += __shfl_xor(acc[j], 16, 32);
+        if (lhi == 0 && out_n < N_stride) {
+          const size_t pidx = static_cast<size_t>(s_pidx[j]);
+          const float y = acc[j] * se;
+          if (is_w1) {
+            act_out[pidx * static_cast<size_t>(N_stride) + static_cast<size_t>(out_n)] =
+                (static_cast<uint32_t>(out_n) < ent.live_dim)
+                    ? dev_f32_to_f16(nc_clamped_relu2(y, clamp_scale, inv_c))
+                    : 0u;
+          } else {
+            lat_partial[pidx * static_cast<size_t>(N_stride) + static_cast<size_t>(out_n)] = y * s_w[j];
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  for (int32_t t = t0; t < t1; t += 16) {
+    const int32_t cnt = min(16, t1 - t);
+    if (tid < 16) {
+      if (tid < cnt) {
+        s_pidx[tid] = g_m[t + tid] * top_k + g_slot[t + tid];
+        s_w[tid] = is_w1 ? 1.0f : g_w[t + tid];
+      } else {
+        s_pidx[tid] = -1;
+        s_w[tid] = 0.0f;
+      }
+    }
+    __syncthreads();
+    f32_vec8_t acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    f32_vec8_t acc_unused = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    nc_fitq2_wmma_chunk_body<3, false, USE_NT>(
+        tiles, X_q8, X_ds, s_pidx, sX, sXd, sW, false,
+        wg_n >> 4, tr, tc, K_stride, tid, wave, lane, l16, lhi, acc0, acc_unused);
+    if constexpr (COAL_W1) {
+      if (is_w1 && (wg_n + 64 <= N_stride) && ((N_stride & 3) == 0)) {
+        uint16_t* s_out = reinterpret_cast<uint16_t*>(&sW[0][0]);
+#pragma unroll
+        for (int32_t k = 0; k < 8; ++k) {
+          const int32_t j0 = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+          if (j0 < cnt) {
+            s_out[j0 * 64 + wave * 16 + l16] =
+                (static_cast<uint32_t>(out_n) < ent.live_dim)
+                    ? dev_f32_to_f16(nc_clamped_relu2(acc0[k] * se, clamp_scale, inv_c))
+                    : 0u;
+          }
+        }
+        flush_coal_w1(cnt);
+        if (t + 16 < t1) __syncthreads();
+        continue;
+      }
+    }
+    if (out_n < N_stride) {
+#pragma unroll
+      for (int32_t k = 0; k < 8; ++k) {
+        const int32_t j0 = kps::keel::gpu_compat::wmma_row_off(lhi, k);
+        if (j0 < cnt) {
+          const size_t pidx = static_cast<size_t>(s_pidx[j0]);
+          const float y = acc0[k] * se;
+          if (is_w1) {
+            act_out[pidx * static_cast<size_t>(N_stride) + static_cast<size_t>(out_n)] =
+                (static_cast<uint32_t>(out_n) < ent.live_dim)
+                    ? dev_f32_to_f16(nc_clamped_relu2(y, clamp_scale, inv_c))
+                    : 0u;
+          } else {
+            lat_partial[pidx * static_cast<size_t>(N_stride) + static_cast<size_t>(out_n)] = y * s_w[j0];
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) k_nc_fitq2_moe_iu8_grouped_m16_c3_w1(
+    const uint8_t* __restrict__ fm2e_blob,
+    const int8_t* __restrict__ X_q8,
+    const float2* __restrict__ X_ds,
+    const int32_t* __restrict__ g_off,
+    const int32_t* __restrict__ g_m,
+    const int32_t* __restrict__ g_slot,
+    const float* __restrict__ g_w,
+    const int32_t* __restrict__ g_active_eids,
+    uint16_t* __restrict__ act_out,
+    float* __restrict__ lat_partial,
+    int32_t top_k,
+    int32_t N_stride,
+    int32_t K_stride,
+    float clamp_scale) {
+  nc_fitq2_moe_m16_c3_body<true, true>(
+      fm2e_blob, X_q8, X_ds, g_off, g_m, g_slot, g_w, g_active_eids,
+      act_out, lat_partial, top_k, N_stride, K_stride, clamp_scale);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) k_nc_fitq2_moe_iu8_grouped_m16_c3(
+    const uint8_t* __restrict__ fm2e_blob,
+    const int8_t* __restrict__ X_q8,
+    const float2* __restrict__ X_ds,
+    const int32_t* __restrict__ g_off,
+    const int32_t* __restrict__ g_m,
+    const int32_t* __restrict__ g_slot,
+    const float* __restrict__ g_w,
+    const int32_t* __restrict__ g_active_eids,
+    uint16_t* __restrict__ act_out,
+    float* __restrict__ lat_partial,
+    int32_t top_k,
+    int32_t N_stride,
+    int32_t K_stride,
+    float clamp_scale) {
+  nc_fitq2_moe_m16_c3_body<false, false>(
+      fm2e_blob, X_q8, X_ds, g_off, g_m, g_slot, g_w, g_active_eids,
+      act_out, lat_partial, top_k, N_stride, K_stride, clamp_scale);
 }
 
 // 36D. Hardware IU8 WMMA Grouped FITQ2 MoE for Prefill (M > 16) — BOTH W1 and W2!

@@ -41,7 +41,9 @@ inline bool parse_fm2e_dims(
     uint32_t& n_experts,
     uint32_t& max_rows,
     uint32_t& max_cols,
-    bool is_w1) noexcept {
+    bool is_w1,
+    uint8_t* out_uniform_code_id = nullptr) noexcept {
+  if (out_uniform_code_id) *out_uniform_code_id = 0xFFu;
   if (!is_fm2e_tensor(tv)) return false;
   uint32_t ver = 0;
   std::memcpy(&ver, tv.data + 4, 4);
@@ -53,6 +55,7 @@ inline bool parse_fm2e_dims(
   const uint64_t hdr_end = 16u + static_cast<uint64_t>(n_experts) * 32u;
   max_rows = 0;
   max_cols = 0;
+  uint8_t uniform_cid = 0xFFu;
   for (uint32_t e = 0; e < n_experts; ++e) {
     Fm2eExpertEntry ent{};
     std::memcpy(&ent, tv.data + 16u + static_cast<size_t>(e) * 32u, 32u);
@@ -71,9 +74,12 @@ inline bool parse_fm2e_dims(
     if (scales_off < 32u || min_len < scales_off || static_cast<uint64_t>(ent.byte_len) < min_len) {
       return false;
     }
+    if (e == 0u) uniform_cid = ent.code_id;
+    else if (ent.code_id != uniform_cid) uniform_cid = 0xFFu;
     max_rows = std::max(max_rows, ent.rows);
     max_cols = std::max(max_cols, ent.cols);
   }
+  if (out_uniform_code_id) *out_uniform_code_id = uniform_cid;
   return max_rows > 0u && max_cols > 0u;
 }
 
