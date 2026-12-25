@@ -4782,6 +4782,69 @@ void test_wave2_commas_units_years_delta_and_k40() {
   run_k_req(k40_span_dir, 65u, st, body);
   assert(st == 400);
 
+  // Verify sliding-window ring retains tail_k > 1025 (e.g. >= 1200 tokens) for K=40 choice_span.
+  {
+    std::string long_body =
+        "{\"state\":\"s\",\"questions\":{\"act\":{\"type\":\"choice\",\"ask\":\"pick\",\"criteria\":{";
+    std::vector<std::pair<std::string, std::string>> long_opts;
+    long_opts.reserve(40u);
+    // Synthetic tokenizer is single-char ASCII: 18 'a' chars + ~13 key/label chars ~= 31 tok/opt -> tail_k ~= 1240.
+    const std::string pad_desc(18u, 'a');
+    for (size_t i = 0u; i < 40u; ++i) {
+      if (i > 0u) long_body += ",";
+      char kbuf[16];
+      std::snprintf(kbuf, sizeof(kbuf), "opt_%02zu", i);
+      const std::string desc = pad_desc + " " + std::to_string(i);
+      long_body += "\"" + std::string(kbuf) + "\":\"" + desc + "\"";
+      long_opts.emplace_back(kbuf, desc);
+    }
+    long_body += "}}}}";
+
+    Gemma4ModelArchive arc;
+    std::string aerr;
+    assert(arc.open(k40_span_dir.string(), aerr));
+    const std::string p_long = build_lm_choice_prompt_text(
+        "gemma4-chat", "s", "pick", long_opts, 2048u, false, {}, false);
+    std::vector<uint32_t> ids_long;
+    assert(arc.tokenize(p_long, ids_long, true, true, aerr));
+    const auto spans_long = find_lm_choice_option_token_spans(
+        arc.tokenizer(), ids_long.data(), ids_long.size(), 40u);
+    assert(spans_long.size() == 40u);
+    const size_t tail_k_long = ids_long.size() - spans_long.front().start;
+    assert(tail_k_long > 1025u && tail_k_long < 2000u);
+
+    NanoMmServerConfig scfg;
+    scfg.model_path = k40_span_dir.string();
+    scfg.model_alias = "kith-nano-k40-long-tail";
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 1;
+    scfg.max_ctx = 2048;
+    scfg.prefill_chunk = 512;
+    scfg.default_loop_passes = 1;
+    NanoMmServer server(scfg);
+    std::string serr;
+    assert(server.init(serr));
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = long_body;
+    auto resp = server.handle_decide_request(std::move(req));
+    assert(resp.http_status == 200);
+    kps::keel::gemma4::JsonValue j_long;
+    std::string jlerr;
+    assert(kps::keel::gemma4::parse_json(resp.body, j_long, jlerr));
+    const auto* pl = j_long.get("answers")->get("act")->get("probabilities")->as_object();
+    assert(pl && pl->size() == 40u);
+    double pl_sum = 0.0;
+    for (const auto& [k, v] : *pl) {
+      (void)k;
+      assert(v.as_number() != nullptr && std::isfinite(*v.as_number()));
+      pl_sum += *v.as_number();
+    }
+    assert(std::abs(pl_sum - 1.0) < 1e-3);
+    std::printf("[PASS] k40_long_tail (tail_k=%zu)\n", tail_k_long);
+  }
+
   std::filesystem::remove_all(k40_span_dir);
   std::filesystem::remove_all(k40_plain_dir);
   std::printf("[PASS] test_wave2_commas_units_years_delta_and_k40\n");

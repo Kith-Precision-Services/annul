@@ -597,10 +597,10 @@ class Gemma4Engine {
         }
         choice_span_.rank = static_cast<int32_t>(wu_tv->shape[0]);
         choice_span_.active = true;
-        // Ensure sliding-window ring holds up to 1024 tail tokens for upper-layer span pooling.
+        // Ensure sliding-window ring holds up to 2048 tail tokens for upper-layer span pooling.
         slot_ring_tokens_ = std::max<int32_t>(
             slot_ring_tokens_,
-            ((arch_.sliding_window + 1024 + 63) / 64) * 64);
+            ((arch_.sliding_window + 2048 + 63) / 64) * 64);
         vram_.device_choice_bytes +=
             (choice_span_.w_u.size() + choice_span_.w_v.size() + choice_span_.w_unary.size()) *
             sizeof(float);
