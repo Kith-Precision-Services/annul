@@ -4780,6 +4780,10 @@ class MuseGlimmerEngine {
       if (!commit_dflash2_taps_aql(slot_id, keep, err, /*skipped=*/0, tap_off)) {
         return false;
       }
+    } else if (ssar_loaded_ && s.ssar_kv_pos == base_pos && s.ssar_has_prev_tap) {
+      if (!commit_ssar_linear_verify_aql(slot_id, base_pos, accepted_tokens, tap_off, err)) {
+        return false;
+      }
     }
 #endif
     if (solospec_tail_fusion_loaded_) {
@@ -25884,6 +25888,50 @@ class MuseGlimmerEngine {
       return false;
     }
     s.ssar_kv_pos = q_end;
+    s.ssar_has_prev_tap = true;
+    return true;
+  }
+
+  bool commit_ssar_linear_verify_aql(
+      int32_t slot_id,
+      int32_t base_pos,
+      std::span<const int32_t> accepted_tokens,
+      int32_t tap_off,
+      std::string& err) {
+    if (!ssar_loaded_ || accepted_tokens.empty()) return true;
+    if (!ensure_ssar_slot_backed(slot_id, err)) return false;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    const int32_t keep = static_cast<int32_t>(accepted_tokens.size());
+    if (tap_off < 0 || static_cast<size_t>(tap_off + keep) > ssar_tap_rows_cap_) {
+      s.ssar_kv_pos = 0;
+      s.ssar_has_prev_tap = false;
+      return true;
+    }
+    const size_t tap_bytes = static_cast<size_t>(ssar_cfg_.fuser_in_dim()) * sizeof(float);
+    std::vector<SsarPrefixRow> rows;
+    rows.reserve(static_cast<size_t>(keep));
+    for (int32_t i = 0; i < keep; ++i) {
+      const int32_t q = base_pos + i;
+      if (q < 1) continue;
+      const uint64_t tap_prev_va = (i == 0)
+          ? s.ssar_prev_tap_buf.va
+          : (ssar_tap_buf_.va + static_cast<size_t>(tap_off + i - 1) * tap_bytes);
+      rows.push_back(SsarPrefixRow{slot_id, tap_prev_va, accepted_tokens[static_cast<size_t>(i)], q});
+    }
+    if (!commit_ssar_prefix_rows_aql(rows, err)) return false;
+
+    const uint64_t last_tap_va = ssar_tap_buf_.va + static_cast<size_t>(tap_off + keep - 1) * tap_bytes;
+    const uint32_t cp_gx = static_cast<uint32_t>(std::min<size_t>(256u, ((tap_bytes + 15u) / 16u + 255u) / 256u));
+    GpuBurst cp_burst(this, 2u);
+    if (!cp_burst.emit(k_.memcpy_bytes, cp_gx, 1, 1, 256, 1, 1,
+                       [&](GpuArgPacker& kp) {
+                         return kp.push_ptr(s.ssar_prev_tap_buf.va, err) && kp.push_ptr(last_tap_va, err) &&
+                                kp.push<uint64_t>(static_cast<uint64_t>(tap_bytes), err);
+                       }, err) ||
+        !cp_burst.flush(err)) {
+      return false;
+    }
+    s.ssar_kv_pos = base_pos + keep;
     s.ssar_has_prev_tap = true;
     return true;
   }
