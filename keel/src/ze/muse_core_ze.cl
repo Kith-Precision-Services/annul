@@ -116,12 +116,27 @@ inline void ze_quant_q8_block32_sg16(
 #define ZE_FWHT_SIGN3 0x4b9ace1du
 #define ZE_INV_SQRT_128 0.08838834764831844f
 
-inline float ze_tq4_fwht_sign(int d) {
-  uint w = (d < 32) ? ZE_FWHT_SIGN0
-         : (d < 64) ? ZE_FWHT_SIGN1
-         : (d < 96) ? ZE_FWHT_SIGN2
-                    : ZE_FWHT_SIGN3;
+inline uint ze_splitmix32(uint x) {
+  x += 0x9e3779b9u;
+  x = (x ^ (x >> 16u)) * 0x85ebca6bu;
+  x = (x ^ (x >> 13u)) * 0xc2b2ae35u;
+  return x ^ (x >> 16u);
+}
+
+inline uint ze_fwht_kv_salt(int layer_idx, int kv_head) {
+  return (layer_idx < 0) ? 0u : ze_splitmix32((uint)layer_idx * 131u + (uint)kv_head);
+}
+
+inline float ze_tq4_fwht_sign_salted(int d, uint salt) {
+  uint w = ((d < 32) ? ZE_FWHT_SIGN0
+          : (d < 64) ? ZE_FWHT_SIGN1
+          : (d < 96) ? ZE_FWHT_SIGN2
+                     : ZE_FWHT_SIGN3) ^ salt;
   return ((w >> (uint)(d & 31)) & 1u) ? 1.0f : -1.0f;
+}
+
+inline float ze_tq4_fwht_sign(int d) {
+  return ze_tq4_fwht_sign_salted(d, 0u);
 }
 
 inline uint ze_tq4_quantize(float xn) {
@@ -156,9 +171,9 @@ inline float ze_tq4_centroid(uint q) {
 
 // In-place 128-element TurboQuant FWHT on a 128-float SLM buffer using 16 lanes (1 subgroup)
 // OR 32 threads (2 subgroups): simple, exact, race-free SLM butterfly.
-inline void ze_tq4_fwht128_slm(__local float* x, int tid, int n_thr, int inverse) {
+inline void ze_tq4_fwht128_slm_salted(__local float* x, int tid, int n_thr, int inverse, uint salt) {
   if (!inverse) {
-    for (int d = tid; d < 128; d += n_thr) x[d] *= ze_tq4_fwht_sign(d);
+    for (int d = tid; d < 128; d += n_thr) x[d] *= ze_tq4_fwht_sign_salted(d, salt);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   for (int h = 1; h < 128; h <<= 1) {
@@ -176,10 +191,14 @@ inline void ze_tq4_fwht128_slm(__local float* x, int tid, int n_thr, int inverse
   }
   for (int d = tid; d < 128; d += n_thr) {
     float v = x[d] * ZE_INV_SQRT_128;
-    if (inverse) v *= ze_tq4_fwht_sign(d);
+    if (inverse) v *= ze_tq4_fwht_sign_salted(d, salt);
     x[d] = v;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+inline void ze_tq4_fwht128_slm(__local float* x, int tid, int n_thr, int inverse) {
+  ze_tq4_fwht128_slm_salted(x, tid, n_thr, inverse, 0u);
 }
 
 // ---------------------------------------------------------------------------

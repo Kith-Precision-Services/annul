@@ -229,7 +229,7 @@ void print_usage(const char* argv0) {
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
-      << "  --kv-blendq <spec>     Selective FP16 KV promotion: off|swa-f16|global-early|balanced|full:<list> (default: off)\n"
+      << "  --kv-blendq <spec>     Selective KV promotion: off|swa-f16|global-early|balanced|full-k=tq8|full:<list> (default: off)\n"
       << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"

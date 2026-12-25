@@ -3970,9 +3970,11 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
     int32_t swa_window,
     int32_t swa_ring_cap,
     int32_t tq4_row_bytes,
-    float clip) {
+    float clip,
+    int32_t salt_layer) {
   muse_gqa16_prefill_fa2_tq4_w8_impl(
       qkvg, k_cache, v_cache, pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes,
+      salt_layer,
       [&](int32_t r_abs, int32_t qh, int32_t qdim, int32_t n_heads_v, int32_t lane, int32_t /*d4*/, float4 v) __attribute__((always_inline)) {
         const size_t q_off = static_cast<size_t>(r_abs) * static_cast<size_t>(qdim >> 1) +
                              static_cast<size_t>(qh) * 64u;

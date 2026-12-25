@@ -123,6 +123,22 @@ inline constexpr std::array<float, 15> kTq4Thresholds = {
      1.4371388f,  1.8435318f,  2.4008034f,
 };
 
+[[nodiscard]] constexpr uint32_t splitmix32(uint32_t x) noexcept {
+  x += 0x9e3779b9u;
+  x = (x ^ (x >> 16u)) * 0x85ebca6bu;
+  x = (x ^ (x >> 13u)) * 0xc2b2ae35u;
+  return x ^ (x >> 16u);
+}
+
+// Per-(layer, kv_head) orthogonal sign-mask salt for NoPE KV decorrelation.
+// Returns 0u (legacy unsalted mask) when layer_idx < 0.
+[[nodiscard]] constexpr uint32_t fwht_kv_salt(int32_t layer_idx, int32_t kv_head) noexcept {
+  return (layer_idx < 0)
+             ? 0u
+             : splitmix32(static_cast<uint32_t>(layer_idx) * 131u +
+                          static_cast<uint32_t>(kv_head));
+}
+
 [[nodiscard]] constexpr float fwht_sign_for_dim(int32_t d, uint32_t salt = 0u) noexcept {
   const uint32_t word = ((d < 32)   ? kFwhtSignMask0
                          : (d < 64) ? kFwhtSignMask1
@@ -182,10 +198,11 @@ inline void tq4_quantize_128_host(
     const float* x_in,
     bool is_key,
     uint8_t* out64,
-    uint16_t* out_scale_f16) noexcept {
+    uint16_t* out_scale_f16,
+    uint32_t salt = 0u) noexcept {
   float u[128];
   std::memcpy(u, x_in, sizeof(u));
-  fwht128_host(u, /*inverse=*/false);
+  fwht128_host(u, /*inverse=*/false, salt);
 
   float uu = 0.0f;
   for (int32_t d = 0; d < 128; ++d) uu += u[d] * u[d];
@@ -229,10 +246,11 @@ inline void tq4_dequantize_128_host(
 inline void tq8_quantize_128_host(
     const float* x_in,
     int8_t* out128,
-    uint16_t* out_scale_f16) noexcept {
+    uint16_t* out_scale_f16,
+    uint32_t salt = 0u) noexcept {
   float u[128];
   std::memcpy(u, x_in, sizeof(u));
-  fwht128_host(u, /*inverse=*/false);
+  fwht128_host(u, /*inverse=*/false, salt);
 
   float amax = 0.0f;
   for (int32_t d = 0; d < 128; ++d) amax = std::max(amax, std::fabs(u[d]));
@@ -504,6 +522,20 @@ inline void tq8_dequantize_64_host(
 // ---------------------------------------------------------------------------
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
+__device__ __forceinline__ uint32_t dev_splitmix32(uint32_t x) noexcept {
+  x += 0x9e3779b9u;
+  x = (x ^ (x >> 16u)) * 0x85ebca6bu;
+  x = (x ^ (x >> 13u)) * 0xc2b2ae35u;
+  return x ^ (x >> 16u);
+}
+
+__device__ __forceinline__ uint32_t dev_fwht_kv_salt(int32_t layer_idx, int32_t kv_head) noexcept {
+  return (layer_idx < 0)
+             ? 0u
+             : dev_splitmix32(static_cast<uint32_t>(layer_idx) * 131u +
+                              static_cast<uint32_t>(kv_head));
+}
+
 __device__ __forceinline__ float dev_fwht_sign(int32_t d, uint32_t salt = 0u) noexcept {
   const uint32_t word = ((d < 32)   ? kFwhtSignMask0
                          : (d < 64) ? kFwhtSignMask1
@@ -750,10 +782,10 @@ __device__ __forceinline__ void dev_i4_blk128_quant_wave32(
 // In-place Wave32 128-dim FWHT for strided layout (lane holds d = lane + i*32, i in 0..3).
 // Used directly inside split-KV reduce with zero transposes!
 __device__ __forceinline__ void dev_fwht128_wave32_strided(
-    float o[4], int32_t lane, bool inverse) noexcept {
+    float o[4], int32_t lane, bool inverse, uint32_t salt = 0u) noexcept {
   if (!inverse) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32);
+    for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32, salt);
   }
   // Stages 0..4 (strides 1, 2, 4, 8, 16): 5 Wave32 XOR butterflies on lane.
 #pragma unroll
@@ -776,7 +808,7 @@ __device__ __forceinline__ void dev_fwht128_wave32_strided(
   }
   if (inverse) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32);
+    for (int i = 0; i < 4; ++i) o[i] *= dev_fwht_sign(lane + i * 32, salt);
   }
 }
 

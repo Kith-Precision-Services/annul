@@ -321,12 +321,30 @@ constant float kTq4Thresholds[15] = {
      1.4371388f,  1.8435318f,  2.4008034f,
 };
 
+inline uint tq_splitmix32(uint x) {
+  x += 0x9e3779b9u;
+  x = (x ^ (x >> 16u)) * 0x85ebca6bu;
+  x = (x ^ (x >> 13u)) * 0xc2b2ae35u;
+  return x ^ (x >> 16u);
+}
+
+inline uint tq_fwht_kv_salt(int layer_idx, int kv_head) {
+  return (layer_idx < 0) ? 0u : tq_splitmix32(uint(layer_idx) * 131u + uint(kv_head));
+}
+
 inline float tq_fwht_sign(int d, uint salt = 0u) {
   const uint word = ((d < 32) ? kTqFwhtSignMask0
                    : (d < 64) ? kTqFwhtSignMask1
                    : (d < 96) ? kTqFwhtSignMask2
                               : kTqFwhtSignMask3) ^ salt;
   return ((word >> uint(d & 31)) & 1u) ? 1.0f : -1.0f;
+}
+
+inline half4 tq_tq8_unpack_h4(uint pk4, half sc) {
+  return half4(half(float(as_type<char>(uchar(pk4 & 0xffu))) * float(sc)),
+               half(float(as_type<char>(uchar((pk4 >> 8u) & 0xffu))) * float(sc)),
+               half(float(as_type<char>(uchar((pk4 >> 16u) & 0xffu))) * float(sc)),
+               half(float(as_type<char>(uchar((pk4 >> 24u) & 0xffu))) * float(sc)));
 }
 
 inline float tq_tq4_centroid(uint idx) {
@@ -391,13 +409,13 @@ inline void tq_fwht128_simd32(thread float4& v, uint lane, bool inverse, uint sa
 }
 
 // 32-lane simdgroup 128-dim signed FWHT for strided layout (d = lane + i*32, i in 0..3).
-inline void tq_fwht128_simd32_strided(thread float o[4], uint lane, bool inverse) {
+inline void tq_fwht128_simd32_strided(thread float o[4], uint lane, bool inverse, uint salt = 0u) {
   const int il = int(lane);
   if (!inverse) {
-    o[0] *= tq_fwht_sign(il + 0);
-    o[1] *= tq_fwht_sign(il + 32);
-    o[2] *= tq_fwht_sign(il + 64);
-    o[3] *= tq_fwht_sign(il + 96);
+    o[0] *= tq_fwht_sign(il + 0, salt);
+    o[1] *= tq_fwht_sign(il + 32, salt);
+    o[2] *= tq_fwht_sign(il + 64, salt);
+    o[3] *= tq_fwht_sign(il + 96, salt);
   }
   for (ushort mask = 1u; mask < 32u; mask <<= 1u) {
     const float sgn = ((lane & uint(mask)) != 0u) ? -1.0f : 1.0f;
@@ -415,10 +433,10 @@ inline void tq_fwht128_simd32_strided(thread float o[4], uint lane, bool inverse
     o[3] = (b0 - b1) * kTqInvSqrt128;
   }
   if (inverse) {
-    o[0] *= tq_fwht_sign(il + 0);
-    o[1] *= tq_fwht_sign(il + 32);
-    o[2] *= tq_fwht_sign(il + 64);
-    o[3] *= tq_fwht_sign(il + 96);
+    o[0] *= tq_fwht_sign(il + 0, salt);
+    o[1] *= tq_fwht_sign(il + 32, salt);
+    o[2] *= tq_fwht_sign(il + 64, salt);
+    o[3] *= tq_fwht_sign(il + 96, salt);
   }
 }
 

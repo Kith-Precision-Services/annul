@@ -1744,7 +1744,9 @@ class ZeElasticKvBand {
       size_t n_layers,
       size_t layer_stride_bytes,
       size_t requested_page_bytes,
-      std::string& err) {
+      std::string& err,
+      size_t v_layer_stride_bytes = 0u,
+      size_t v_requested_page_bytes = 0u) {
     shutdown();
     if (!rt || !rt->vmm_available()) {
       err = "ZeElasticKvBand: Level Zero VMM not available";
@@ -1753,35 +1755,43 @@ class ZeElasticKvBand {
     const size_t gran = rt->vmm_granularity();
     page_bytes_ = align_up(std::max(requested_page_bytes, gran), gran);
     layer_stride_ = align_up(layer_stride_bytes, page_bytes_);
+    v_page_bytes_ = (v_requested_page_bytes > 0u)
+                        ? align_up(std::max(v_requested_page_bytes, gran), gran)
+                        : page_bytes_;
+    v_layer_stride_ = (v_layer_stride_bytes > 0u)
+                          ? align_up(v_layer_stride_bytes, v_page_bytes_)
+                          : align_up(layer_stride_bytes, v_page_bytes_);
     n_layers_ = n_layers;
     n_pages_ = (layer_stride_ + page_bytes_ - 1u) / page_bytes_;
+    v_n_pages_ = (v_layer_stride_ + v_page_bytes_ - 1u) / v_page_bytes_;
     total_half_bytes_ = n_layers_ * layer_stride_;
+    v_total_half_bytes_ = n_layers_ * v_layer_stride_;
     rt_ = rt;
 
     if (!rt_->vmm_reserve(total_half_bytes_, k_va_, err)) return false;
-    if (!rt_->vmm_reserve(total_half_bytes_, v_va_, err)) {
+    if (!rt_->vmm_reserve(v_total_half_bytes_, v_va_, err)) {
       rt_->vmm_free_va(k_va_, total_half_bytes_);
       k_va_ = 0u;
       return false;
     }
     k_handles_.assign(n_pages_ * n_layers_, nullptr);
-    v_handles_.assign(n_pages_ * n_layers_, nullptr);
-    page_backed_.assign(n_pages_, 0u);
+    v_handles_.assign(v_n_pages_ * n_layers_, nullptr);
+    k_page_backed_.assign(n_pages_, 0u);
+    v_page_backed_.assign(v_n_pages_, 0u);
     resident_bytes_ = 0u;
     return true;
   }
 
-  [[nodiscard]] bool ensure_page(size_t page_idx, std::string& err) {
+  [[nodiscard]] bool ensure_k_page(size_t page_idx, std::string& err) {
     if (page_idx >= n_pages_) {
-      err = "ZeElasticKvBand: page_idx out of range";
+      err = "ZeElasticKvBand: k page_idx out of range";
       return false;
     }
-    if (page_backed_[page_idx]) return true;
+    if (k_page_backed_[page_idx]) return true;
     for (size_t l = 0u; l < n_layers_; ++l) {
       const size_t off = l * layer_stride_ + page_idx * page_bytes_;
       const size_t slot = page_idx * n_layers_ + l;
-      if (!rt_->vmm_map_chunk(k_va_ + off, page_bytes_, k_handles_[slot], err) ||
-          !rt_->vmm_map_chunk(v_va_ + off, page_bytes_, v_handles_[slot], err)) {
+      if (!rt_->vmm_map_chunk(k_va_ + off, page_bytes_, k_handles_[slot], err)) {
         for (size_t rl = 0u; rl <= l; ++rl) {
           const size_t roff = rl * layer_stride_ + page_idx * page_bytes_;
           const size_t rslot = page_idx * n_layers_ + rl;
@@ -1789,21 +1799,52 @@ class ZeElasticKvBand {
             rt_->vmm_unmap_chunk(k_va_ + roff, page_bytes_, k_handles_[rslot]);
             k_handles_[rslot] = nullptr;
           }
+        }
+        return false;
+      }
+    }
+    k_page_backed_[page_idx] = 1u;
+    resident_bytes_ += n_layers_ * page_bytes_;
+    return true;
+  }
+
+  [[nodiscard]] bool ensure_v_page(size_t page_idx, std::string& err) {
+    if (page_idx >= v_n_pages_) {
+      err = "ZeElasticKvBand: v page_idx out of range";
+      return false;
+    }
+    if (v_page_backed_[page_idx]) return true;
+    for (size_t l = 0u; l < n_layers_; ++l) {
+      const size_t off = l * v_layer_stride_ + page_idx * v_page_bytes_;
+      const size_t slot = page_idx * n_layers_ + l;
+      if (!rt_->vmm_map_chunk(v_va_ + off, v_page_bytes_, v_handles_[slot], err)) {
+        for (size_t rl = 0u; rl <= l; ++rl) {
+          const size_t roff = rl * v_layer_stride_ + page_idx * v_page_bytes_;
+          const size_t rslot = page_idx * n_layers_ + rl;
           if (v_handles_[rslot]) {
-            rt_->vmm_unmap_chunk(v_va_ + roff, page_bytes_, v_handles_[rslot]);
+            rt_->vmm_unmap_chunk(v_va_ + roff, v_page_bytes_, v_handles_[rslot]);
             v_handles_[rslot] = nullptr;
           }
         }
         return false;
       }
     }
-    page_backed_[page_idx] = 1u;
-    resident_bytes_ += 2u * n_layers_ * page_bytes_;
+    v_page_backed_[page_idx] = 1u;
+    resident_bytes_ += n_layers_ * v_page_bytes_;
     return true;
   }
 
-  void release(size_t page_idx) noexcept {
-    if (!rt_ || rt_->device_faulted() || page_idx >= n_pages_ || !page_backed_[page_idx]) return;
+  [[nodiscard]] bool ensure_page(size_t page_idx, std::string& err) {
+    if (!ensure_k_page(page_idx, err)) return false;
+    if (!ensure_v_page(page_idx, err)) {
+      release_k(page_idx);
+      return false;
+    }
+    return true;
+  }
+
+  void release_k(size_t page_idx) noexcept {
+    if (!rt_ || rt_->device_faulted() || page_idx >= n_pages_ || !k_page_backed_[page_idx]) return;
     for (size_t l = 0u; l < n_layers_; ++l) {
       const size_t off = l * layer_stride_ + page_idx * page_bytes_;
       const size_t slot = page_idx * n_layers_ + l;
@@ -1811,43 +1852,68 @@ class ZeElasticKvBand {
         rt_->vmm_unmap_chunk(k_va_ + off, page_bytes_, k_handles_[slot]);
         k_handles_[slot] = nullptr;
       }
+    }
+    k_page_backed_[page_idx] = 0u;
+    const size_t dec = n_layers_ * page_bytes_;
+    resident_bytes_ = (resident_bytes_ >= dec) ? (resident_bytes_ - dec) : 0u;
+  }
+
+  void release_v(size_t page_idx) noexcept {
+    if (!rt_ || rt_->device_faulted() || page_idx >= v_n_pages_ || !v_page_backed_[page_idx]) return;
+    for (size_t l = 0u; l < n_layers_; ++l) {
+      const size_t off = l * v_layer_stride_ + page_idx * v_page_bytes_;
+      const size_t slot = page_idx * n_layers_ + l;
       if (v_handles_[slot]) {
-        rt_->vmm_unmap_chunk(v_va_ + off, page_bytes_, v_handles_[slot]);
+        rt_->vmm_unmap_chunk(v_va_ + off, v_page_bytes_, v_handles_[slot]);
         v_handles_[slot] = nullptr;
       }
     }
-    page_backed_[page_idx] = 0u;
-    const size_t dec = 2u * n_layers_ * page_bytes_;
+    v_page_backed_[page_idx] = 0u;
+    const size_t dec = n_layers_ * v_page_bytes_;
     resident_bytes_ = (resident_bytes_ >= dec) ? (resident_bytes_ - dec) : 0u;
+  }
+
+  void release(size_t page_idx) noexcept {
+    release_k(page_idx);
+    release_v(page_idx);
   }
 
   void shutdown() noexcept {
     if (rt_ && !rt_->device_faulted()) {
-      for (size_t p = 0u; p < n_pages_; ++p) release(p);
+      for (size_t p = 0u; p < n_pages_; ++p) release_k(p);
+      for (size_t p = 0u; p < v_n_pages_; ++p) release_v(p);
       if (k_va_) rt_->vmm_free_va(k_va_, total_half_bytes_);
-      if (v_va_) rt_->vmm_free_va(v_va_, total_half_bytes_);
+      if (v_va_) rt_->vmm_free_va(v_va_, v_total_half_bytes_);
     }
     rt_ = nullptr;
     k_va_ = 0u;
     v_va_ = 0u;
     n_layers_ = 0u;
     layer_stride_ = 0u;
+    v_layer_stride_ = 0u;
     page_bytes_ = 0u;
+    v_page_bytes_ = 0u;
     n_pages_ = 0u;
+    v_n_pages_ = 0u;
     total_half_bytes_ = 0u;
+    v_total_half_bytes_ = 0u;
     resident_bytes_ = 0u;
     k_handles_.clear();
     v_handles_.clear();
-    page_backed_.clear();
+    k_page_backed_.clear();
+    v_page_backed_.clear();
   }
 
   [[nodiscard]] bool initialized() const noexcept { return rt_ != nullptr && k_va_ != 0u && v_va_ != 0u; }
   [[nodiscard]] uint64_t k_va() const noexcept { return k_va_; }
   [[nodiscard]] uint64_t v_va() const noexcept { return v_va_; }
   [[nodiscard]] size_t layer_stride() const noexcept { return layer_stride_; }
+  [[nodiscard]] size_t v_layer_stride() const noexcept { return v_layer_stride_; }
   [[nodiscard]] size_t page_bytes() const noexcept { return page_bytes_; }
+  [[nodiscard]] size_t v_page_bytes() const noexcept { return v_page_bytes_; }
   [[nodiscard]] size_t n_pages() const noexcept { return n_pages_; }
-  [[nodiscard]] size_t reserved_bytes() const noexcept { return 2u * total_half_bytes_; }
+  [[nodiscard]] size_t v_n_pages() const noexcept { return v_n_pages_; }
+  [[nodiscard]] size_t reserved_bytes() const noexcept { return total_half_bytes_ + v_total_half_bytes_; }
   [[nodiscard]] size_t resident_bytes() const noexcept { return resident_bytes_; }
 
  private:
@@ -1856,13 +1922,18 @@ class ZeElasticKvBand {
   uint64_t v_va_ = 0u;
   size_t n_layers_ = 0u;
   size_t layer_stride_ = 0u;
+  size_t v_layer_stride_ = 0u;
   size_t page_bytes_ = 0u;
+  size_t v_page_bytes_ = 0u;
   size_t n_pages_ = 0u;
+  size_t v_n_pages_ = 0u;
   size_t total_half_bytes_ = 0u;
+  size_t v_total_half_bytes_ = 0u;
   size_t resident_bytes_ = 0u;
   std::vector<ze_physical_mem_handle_t> k_handles_{};
   std::vector<ze_physical_mem_handle_t> v_handles_{};
-  std::vector<uint8_t> page_backed_{};
+  std::vector<uint8_t> k_page_backed_{};
+  std::vector<uint8_t> v_page_backed_{};
 };
 
 }  // namespace kps::keel::catalyst_ze

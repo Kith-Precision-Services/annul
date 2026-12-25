@@ -147,7 +147,11 @@ __kernel void k_muse_qk_norm_rope_kv_write_tree(
       qk_scale_factor);
 }
 
-// TQ4 KV Write (Local: 32 = 2 simd16 subgroups, head_dim == 128)
+inline int ze_tq8_row_bytes(int n_kv) {
+  return (n_kv * 130 + 15) & ~15;
+}
+
+// TQ4 / TQ8K KV Write (Local: 32 = 2 simd16 subgroups, head_dim == 128)
 inline void ze_qk_norm_rope_kv_tq4_impl(
     __global float* qkvg,
     __global uchar* k_cache_single,
@@ -166,17 +170,22 @@ inline void ze_qk_norm_rope_kv_tq4_impl(
     int tq4_row_bytes,
     float rope_theta,
     float qk_eps,
-    float qk_scale_factor) {
+    float qk_scale_factor,
+    int is_k_tq8,
+    int salt_layer) {
   int tid = (int)get_local_id(0);  // 0..31
   int sg = tid >> 4;
   int lane = tid & 15;
   int qdim = n_heads * 128;
   int kvdim = n_kv * 128;
   int stride = 2 * qdim + 2 * kvdim;
+  int G = n_heads / n_kv;
   __global float* row = qkvg + (size_t)m * (size_t)stride;
 
   int is_q = (h_idx < n_heads);
   int kh = is_q ? h_idx : (h_idx - n_heads);
+  int kvh = is_q ? (kh / G) : kh;
+  uint salt = ze_fwht_kv_salt(salt_layer, kvh);
   __global float* vec = is_q ? (row + (size_t)kh * 128u)
                              : (row + (size_t)(2 * qdim) + (size_t)kh * 128u);
 
@@ -211,18 +220,19 @@ inline void ze_qk_norm_rope_kv_tq4_impl(
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // Forward FWHT-128
-  ze_tq4_fwht128_slm(s_vec, tid, 32, 0);
+  // Forward FWHT-128 (salted per layer/kv_head)
+  ze_tq4_fwht128_slm_salted(s_vec, tid, 32, 0, salt);
   if (is_q) {
     for (int i = 0; i < 4; ++i) vec[tid * 4 + i] = s_vec[tid * 4 + i];
     return;
   }
 
-  // Quantize K (unbiased scale) and V (MSE scale)
+  // Quantize K (TQ8 if is_k_tq8 else unbiased TQ4) and V (MSE TQ4)
   int wpos = (swa_ring_cap > 0) ? (kv_pos % swa_ring_cap) : kv_pos;
+  int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
   __global uchar* kc = slot_k_ptrs ? (__global uchar*)slot_k_ptrs[m] : k_cache_single;
   __global uchar* vc = slot_v_ptrs ? (__global uchar*)slot_v_ptrs[m] : v_cache_single;
-  __global uchar* krow = kc + (size_t)wpos * (size_t)tq4_row_bytes;
+  __global uchar* krow = kc + (size_t)wpos * (size_t)k_row_bytes;
   __global uchar* vrow = vc + (size_t)wpos * (size_t)tq4_row_bytes;
 
   // Pass 0 = K (already in s_vec), Pass 1 = V (load + FWHT-128)
@@ -231,10 +241,39 @@ inline void ze_qk_norm_rope_kv_tq4_impl(
       __global const float* vsrc = row + (size_t)(2 * qdim + kvdim) + (size_t)kh * 128u;
       for (int i = 0; i < 4; ++i) s_vec[tid * 4 + i] = vsrc[tid * 4 + i];
       barrier(CLK_LOCAL_MEM_FENCE);
-      ze_tq4_fwht128_slm(s_vec, tid, 32, 0);
+      ze_tq4_fwht128_slm_salted(s_vec, tid, 32, 0, salt);
     }
     float u0 = s_vec[tid * 4 + 0], u1 = s_vec[tid * 4 + 1],
           u2 = s_vec[tid * 4 + 2], u3 = s_vec[tid * 4 + 3];
+    if (pass == 0 && is_k_tq8) {
+      float lm = fmax(fmax(fabs(u0), fabs(u1)), fmax(fabs(u2), fabs(u3)));
+      float lm16 = sub_group_reduce_max(lm);
+      if (lane == 0) s_red[sg] = lm16;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float mx = fmax(s_red[0], s_red[1]);
+      barrier(CLK_LOCAL_MEM_FENCE);
+      ushort sc = ze_f32_to_f16((mx > 1e-12f) ? (mx * (1.0f / 127.0f)) : 0.0f);
+      float eff_sc = ze_f16_to_f32(sc);
+      uint pk = 0u;
+      if (eff_sc > 0.0f) {
+        float inv_sc = 1.0f / eff_sc;
+        int q0 = clamp((int)rint(u0 * inv_sc), -127, 127);
+        int q1 = clamp((int)rint(u1 * inv_sc), -127, 127);
+        int q2 = clamp((int)rint(u2 * inv_sc), -127, 127);
+        int q3 = clamp((int)rint(u3 * inv_sc), -127, 127);
+        pk = (uint)((uchar)((char)q0)) |
+             ((uint)((uchar)((char)q1)) << 8u) |
+             ((uint)((uchar)((char)q2)) << 16u) |
+             ((uint)((uchar)((char)q3)) << 24u);
+      }
+      ((__global uint*)(krow + (size_t)kh * 128u))[tid] = pk;
+      if (tid == 0) {
+        size_t sc_off = (size_t)n_kv * 128u + (size_t)kh * 2u;
+        *((__global ushort*)(krow + sc_off)) = sc;
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      continue;
+    }
     float uu16 = sub_group_reduce_add(u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3);
     if (lane == 0) s_red[sg] = uu16;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -291,7 +330,8 @@ __kernel void k_muse_qk_norm_rope_kv_write_tq4(
     int tq4_row_bytes,
     float rope_theta,
     float qk_eps,
-    float qk_scale_factor) {
+    float qk_scale_factor,
+    int salt_layer) {
   int h_idx = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   if (m >= M || h_idx >= n_heads + n_kv || head_dim != 128) return;
@@ -301,7 +341,38 @@ __kernel void k_muse_qk_norm_rope_kv_write_tq4(
   ze_qk_norm_rope_kv_tq4_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, s_vec, s_red,
       pos, pos, h_idx, m, n_heads, n_kv, swa_ring_cap, tq4_row_bytes,
-      rope_theta, qk_eps, qk_scale_factor);
+      rope_theta, qk_eps, qk_scale_factor, 0, salt_layer);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_qk_norm_rope_kv_write_tq8k(
+    __global float* qkvg,
+    __global uchar* k_cache_single,
+    __global uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* slot_pos,
+    int pos0,
+    int M,
+    int n_heads,
+    int n_kv,
+    int head_dim,
+    int swa_ring_cap,
+    int tq4_row_bytes,
+    float rope_theta,
+    float qk_eps,
+    float qk_scale_factor,
+    int salt_layer) {
+  int h_idx = (int)get_group_id(0);
+  int m = (int)get_group_id(1);
+  if (m >= M || h_idx >= n_heads + n_kv || head_dim != 128) return;
+  int pos = slot_pos ? slot_pos[m] : (pos0 + m);
+  __local float s_vec[128];
+  __local float s_red[2];
+  ze_qk_norm_rope_kv_tq4_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, s_vec, s_red,
+      pos, pos, h_idx, m, n_heads, n_kv, swa_ring_cap, tq4_row_bytes,
+      rope_theta, qk_eps, qk_scale_factor, 1, salt_layer);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -323,7 +394,8 @@ __kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
     int tq4_row_bytes,
     float rope_theta,
     float qk_eps,
-    float qk_scale_factor) {
+    float qk_scale_factor,
+    int salt_layer) {
   int h_idx = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   if (m >= M || h_idx >= n_heads + n_kv || head_dim != 128) return;
@@ -335,7 +407,42 @@ __kernel void k_muse_qk_norm_rope_kv_write_tree_tq4(
   ze_qk_norm_rope_kv_tq4_impl(
       qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, s_vec, s_red,
       rope_pos, kv_pos, h_idx, m, n_heads, n_kv, swa_ring_cap, tq4_row_bytes,
-      rope_theta, qk_eps, qk_scale_factor);
+      rope_theta, qk_eps, qk_scale_factor, 0, salt_layer);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_qk_norm_rope_kv_write_tree_tq8k(
+    __global float* qkvg,
+    __global uchar* k_cache_single,
+    __global uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* dev_rope_pos,
+    __global const int* dev_kv_pos,
+    __global const int* dev_base_pos,
+    int pos0,
+    int M,
+    int n_heads,
+    int n_kv,
+    int head_dim,
+    int swa_ring_cap,
+    int tq4_row_bytes,
+    float rope_theta,
+    float qk_eps,
+    float qk_scale_factor,
+    int salt_layer) {
+  int h_idx = (int)get_group_id(0);
+  int m = (int)get_group_id(1);
+  if (m >= M || h_idx >= n_heads + n_kv || head_dim != 128) return;
+  int base_p = dev_base_pos ? (*dev_base_pos) : pos0;
+  int rope_pos = dev_rope_pos ? dev_rope_pos[m] : (base_p + m);
+  int kv_pos = dev_kv_pos ? dev_kv_pos[m] : (base_p + m);
+  __local float s_vec[128];
+  __local float s_red[2];
+  ze_qk_norm_rope_kv_tq4_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, s_vec, s_red,
+      rope_pos, kv_pos, h_idx, m, n_heads, n_kv, swa_ring_cap, tq4_row_bytes,
+      rope_theta, qk_eps, qk_scale_factor, 1, salt_layer);
 }
 
 // ---------------------------------------------------------------------------
@@ -399,30 +506,48 @@ inline void ze_load_kv_fp16_slm(
   sV[tid] = ze_f16_to_f32(vc[off]);
 }
 
+inline void ze_load_kv_tq_slm(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int slot_t, int tq4_row_bytes, int n_kv, int kvh, int tid,
+    int is_k_tq8,
+    __local float* sK, __local float* sV) {
+  __global const uchar* vrow = vc + (size_t)slot_t * (size_t)tq4_row_bytes;
+  size_t v_sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+  float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + v_sc_off)));
+  uchar vb = vrow[(size_t)kvh * 64u + (size_t)(tid >> 1)];
+  uint vq = (tid & 1) ? ((uint)(vb >> 4) & 15u) : ((uint)vb & 15u);
+  sV[tid] = ze_tq4_centroid(vq) * vsc;
+  if (is_k_tq8) {
+    int k_row_bytes = ze_tq8_row_bytes(n_kv);
+    __global const uchar* krow = kc + (size_t)slot_t * (size_t)k_row_bytes;
+    size_t k_sc_off = (size_t)n_kv * 128u + (size_t)kvh * 2u;
+    float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + k_sc_off)));
+    char kb = (char)krow[(size_t)kvh * 128u + (size_t)tid];
+    sK[tid] = (float)kb * ksc;
+  } else {
+    __global const uchar* krow = kc + (size_t)slot_t * (size_t)tq4_row_bytes;
+    float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + v_sc_off)));
+    uchar kb = krow[(size_t)kvh * 64u + (size_t)(tid >> 1)];
+    uint kq = (tid & 1) ? ((uint)(kb >> 4) & 15u) : ((uint)kb & 15u);
+    sK[tid] = ze_tq4_centroid(kq) * ksc;
+  }
+}
+
 inline void ze_load_kv_tq4_slm(
     __global const uchar* kc,
     __global const uchar* vc,
     int slot_t, int tq4_row_bytes, int n_kv, int kvh, int tid,
     __local float* sK, __local float* sV) {
-  __global const uchar* krow = kc + (size_t)slot_t * (size_t)tq4_row_bytes;
-  __global const uchar* vrow = vc + (size_t)slot_t * (size_t)tq4_row_bytes;
-  size_t sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
-  float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + sc_off)));
-  float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + sc_off)));
-  uchar kb = krow[(size_t)kvh * 64u + (size_t)(tid >> 1)];
-  uchar vb = vrow[(size_t)kvh * 64u + (size_t)(tid >> 1)];
-  uint kq = (tid & 1) ? ((uint)(kb >> 4) & 15u) : ((uint)kb & 15u);
-  uint vq = (tid & 1) ? ((uint)(vb >> 4) & 15u) : ((uint)vb & 15u);
-  sK[tid] = ze_tq4_centroid(kq) * ksc;
-  sV[tid] = ze_tq4_centroid(vq) * vsc;
+  ze_load_kv_tq_slm(kc, vc, slot_t, tq4_row_bytes, n_kv, kvh, tid, 0, sK, sV);
 }
 
 // Register-only 128-element TurboQuant FWHT across 16 lanes x 8 floats/lane (ZERO SLM/barriers!).
-inline void ze_tq4_fwht128_sg16(float v[8], int lane, int inverse) {
+inline void ze_tq4_fwht128_sg16_salted(float v[8], int lane, int inverse, uint salt) {
   int d0 = lane << 3;
   if (!inverse) {
     #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] *= ze_tq4_fwht_sign(d0 + i);
+    for (int i = 0; i < 8; ++i) v[i] *= ze_tq4_fwht_sign_salted(d0 + i, salt);
   }
   #pragma unroll
   for (int i = 0; i < 8; i += 2) {
@@ -452,13 +577,21 @@ inline void ze_tq4_fwht128_sg16(float v[8], int lane, int inverse) {
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float val = v[i] * ZE_INV_SQRT_128;
-    v[i] = inverse ? (val * ze_tq4_fwht_sign(d0 + i)) : val;
+    v[i] = inverse ? (val * ze_tq4_fwht_sign_salted(d0 + i, salt)) : val;
   }
+}
+
+inline void ze_tq4_inv_fwht128_sg16_salted(float v[8], int lane, uint salt) {
+  ze_tq4_fwht128_sg16_salted(v, lane, 1, salt);
+}
+
+inline void ze_tq4_fwht128_sg16(float v[8], int lane, int inverse) {
+  ze_tq4_fwht128_sg16_salted(v, lane, inverse, 0u);
 }
 
 // Inverse FWHT-128 in registers across 16 lanes x 8 floats/lane (ZERO SLM!).
 inline void ze_tq4_inv_fwht128_sg16(float v[8], int lane) {
-  ze_tq4_fwht128_sg16(v, lane, 1);
+  ze_tq4_inv_fwht128_sg16_salted(v, lane, 0u);
 }
 
 #define ZE_LOG2E 1.4426950408889634f
@@ -608,27 +741,55 @@ inline void ze_tq4_unpack_pair_f16(uint kp, uint vp, float ksc, float vsc,
   }
 }
 
-inline void ze_fa2_load_kv_tq4_bx(
+inline void ze_tq8k_unpack_pair_f16(uint2 kp, uint vp, float ksc, float vsc,
+                                    int tok, int u,
+                                    __local uint sK[16][65], __local ushort sV[16][132]) {
+  int d0 = u << 3;
+  uint kw[2] = {kp.x, kp.y};
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    uint w = kw[i >> 1];
+    uint sh_k = (uint)((i & 1) << 4);
+    ushort k0 = ze_f32_to_f16((float)((char)((w >> sh_k) & 0xFFu)) * ksc);
+    ushort k1 = ze_f32_to_f16((float)((char)((w >> (sh_k + 8u)) & 0xFFu)) * ksc);
+    uint sh_v = (uint)(i << 3);
+    ushort v0 = ze_f32_to_f16(ze_tq4_centroid((vp >> sh_v) & 15u) * vsc);
+    ushort v1 = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh_v + 4u)) & 15u) * vsc);
+    sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
+    sV[tok][d0 + (i << 1) + 0] = v0;
+    sV[tok][d0 + (i << 1) + 1] = v1;
+  }
+}
+
+inline void ze_fa2_load_kv_tq_bx(
     __global const uchar* kc,
     __global const uchar* vc,
     int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
-    int tid, int n_thr,
+    int tid, int n_thr, int is_k_tq8,
     __local uint sK[16][65], __local ushort sV[16][132]) {
-  // 16 tokens x 64 bytes = 256 uint32 -> coalesced uint32 bursts (1/thr @ 256, 2/thr @ 128).
+  int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
+  // 16 tokens x 16 groups = 256 coalesced loads (1/thr @ 256, 2/thr @ 128).
   for (int idx = tid; idx < 256; idx += n_thr) {
     int tok = idx >> 4;
     int u = idx & 15;
     int d0 = u << 3;
     if (tok < cnt) {
       int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
-      __global const uchar* krow = kc + (size_t)st * (size_t)tq4_row_bytes;
+      __global const uchar* krow = kc + (size_t)st * (size_t)k_row_bytes;
       __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
-      size_t sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
-      float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + sc_off)));
-      float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + sc_off)));
-      uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
+      size_t v_sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+      float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + v_sc_off)));
       uint vp = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
-      ze_tq4_unpack_pair_f16(kp, vp, ksc, vsc, tok, u, sK, sV);
+      if (is_k_tq8) {
+        size_t k_sc_off = (size_t)n_kv * 128u + (size_t)kvh * 2u;
+        float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + k_sc_off)));
+        uint2 kp = ((__global const uint2*)(krow + (size_t)kvh * 128u))[u];
+        ze_tq8k_unpack_pair_f16(kp, vp, ksc, vsc, tok, u, sK, sV);
+      } else {
+        float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + v_sc_off)));
+        uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
+        ze_tq4_unpack_pair_f16(kp, vp, ksc, vsc, tok, u, sK, sV);
+      }
     } else {
       #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -640,12 +801,30 @@ inline void ze_fa2_load_kv_tq4_bx(
   }
 }
 
+inline void ze_fa2_load_kv_tq4_bx(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
+    int tid, int n_thr,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  ze_fa2_load_kv_tq_bx(kc, vc, t_base, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, 0, sK, sV);
+}
+
+inline void ze_fa2_load_kv_tq_bx256(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
+    int tid, int is_k_tq8,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  ze_fa2_load_kv_tq_bx(kc, vc, t_base, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 256, is_k_tq8, sK, sV);
+}
+
 inline void ze_fa2_load_kv_tq4_bx256(
     __global const uchar* kc,
     __global const uchar* vc,
     int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap, int tid,
     __local uint sK[16][65], __local ushort sV[16][132]) {
-  ze_fa2_load_kv_tq4_bx(kc, vc, t_base, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 256, sK, sV);
+  ze_fa2_load_kv_tq_bx(kc, vc, t_base, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 256, 0, sK, sV);
 }
 
 inline void ze_unpack_kv_f16_row(
@@ -692,8 +871,7 @@ inline void ze_gqa16_f16_tile_accum(
   }
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_wmma_attn_gate_tq4(
+inline void ze_gqa16_wmma_attn_gate_tq_impl(
     __global const float* qkvg,
     __global const uchar* k_cache_single,
     __global const uchar* v_cache_single,
@@ -704,7 +882,9 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
     __global ushort* out_f16,
     __global ushort* out_bf16,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes) {
+    int swa_window, int swa_ring_cap, int tq4_row_bytes,
+    int is_k_tq8, int salt_layer,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
   int kvh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   if (kvh >= n_kv || m >= M || head_dim != 128) return;
@@ -735,22 +915,21 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local uint sK[16][65];
-  __local ushort sV[16][132];
   for (int t = t_start; t < t_end; t += 16) {
     int cnt = min(16, t_end - t);
-    ze_fa2_load_kv_tq4_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, sK, sV);
+    ze_fa2_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, is_k_tq8, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
     ze_gqa16_f16_tile_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
+  uint salt = ze_fwht_kv_salt(salt_layer, kvh);
   __global float* om = out_f32 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u;
   __global ushort* of = out_f16 ? (out_f16 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u) : 0;
   __global ushort* ob = out_bf16 ? (out_bf16 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u) : 0;
   if (has0) {
     float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     for (int i = 0; i < 8; ++i) o0[i] *= inv;
-    ze_tq4_inv_fwht128_sg16(o0, lane);
+    ze_tq4_inv_fwht128_sg16_salted(o0, lane, salt);
     for (int i = 0; i < 8; ++i) {
       size_t idx = (size_t)gh0 * 128u + (size_t)(lane * 8 + i);
       float v = o0[i] * ze_sigmoid(g_ptr[idx]);
@@ -762,7 +941,7 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
   if (has1) {
     float inv = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     for (int i = 0; i < 8; ++i) o1[i] *= inv;
-    ze_tq4_inv_fwht128_sg16(o1, lane);
+    ze_tq4_inv_fwht128_sg16_salted(o1, lane, salt);
     for (int i = 0; i < 8; ++i) {
       size_t idx = (size_t)gh1 * 128u + (size_t)(lane * 8 + i);
       float v = o1[i] * ze_sigmoid(g_ptr[idx]);
@@ -771,6 +950,50 @@ __kernel void k_muse_gqa16_wmma_attn_gate_tq4(
       if (ob) ob[idx] = ze_f32_to_bf16_rn(v);
     }
   }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_wmma_attn_gate_tq4(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* slot_pos,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int salt_layer) {
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  ze_gqa16_wmma_attn_gate_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, slot_pos,
+      out_f32, out_f16, out_bf16,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes,
+      0, salt_layer, sK, sV);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_wmma_attn_gate_tq8k(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* slot_pos,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int salt_layer) {
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  ze_gqa16_wmma_attn_gate_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, slot_pos,
+      out_f32, out_f16, out_bf16,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes,
+      1, salt_layer, sK, sV);
 }
 
 // ---------------------------------------------------------------------------
@@ -854,8 +1077,7 @@ __kernel void k_muse_gqa16_flash_split(
   }
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_flash_split_tq4(
+inline void ze_gqa16_flash_split_tq_impl(
     __global const float* qkvg,
     __global const uchar* k_cache_single,
     __global const uchar* v_cache_single,
@@ -866,7 +1088,8 @@ __kernel void k_muse_gqa16_flash_split_tq4(
     __global float* m_part,
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits) {
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits,
+    int is_k_tq8, __local uint sK[16][65], __local ushort sV[16][132]) {
   int kvh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   int split_id = (int)get_group_id(2);
@@ -908,11 +1131,9 @@ __kernel void k_muse_gqa16_flash_split_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local uint sK[16][65];
-  __local ushort sV[16][132];
   for (int t = t_start + s_lo; t < t_start + s_hi; t += 16) {
     int cnt = min(16, (t_start + s_hi) - t);
-    ze_fa2_load_kv_tq4_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, sK, sV);
+    ze_fa2_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 128, is_k_tq8, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
     ze_gqa16_f16_tile_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -929,6 +1150,50 @@ __kernel void k_muse_gqa16_flash_split_tq4(
   }
 }
 
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_flash_split_tq4(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* slot_pos,
+    __global float* o_part,
+    __global float* m_part,
+    __global float* l_part,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits) {
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  ze_gqa16_flash_split_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, slot_pos,
+      o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, n_splits,
+      0, sK, sV);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_flash_split_tq8k(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* slot_pos,
+    __global float* o_part,
+    __global float* m_part,
+    __global float* l_part,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits) {
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  ze_gqa16_flash_split_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs, slot_pos,
+      o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, n_splits,
+      1, sK, sV);
+}
+
 inline void ze_flash_reduce_gate_impl(
     __global const float* qkvg,
     __global const float* o_part,
@@ -943,7 +1208,7 @@ inline void ze_flash_reduce_gate_impl(
     __local float* s_o,
     __local float* s_inv_l,
     int M, int n_heads, int n_kv, int head_dim,
-    int n_splits_eff, int n_splits_stride, int is_tq4) {
+    int n_splits_eff, int n_splits_stride, int is_tq4, int salt_layer) {
   int qh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   int d = (int)get_local_id(0);
@@ -989,7 +1254,8 @@ inline void ze_flash_reduce_gate_impl(
       int c0 = d << 3;
       #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = s_o[c0 + i];
-      ze_tq4_inv_fwht128_sg16(v, d);
+      int kvh = qh / (n_heads / n_kv);
+      ze_tq4_inv_fwht128_sg16_salted(v, d, ze_fwht_kv_salt(salt_layer, kvh));
       #pragma unroll
       for (int i = 0; i < 8; ++i) s_o[c0 + i] = v[i];
     }
@@ -1016,12 +1282,12 @@ __kernel void k_muse_gqa16_flash_reduce_gate(
     __global float* out_f32,
     __global ushort* out_f16,
     __global ushort* out_bf16,
-    int M, int n_heads, int n_kv, int head_dim, int n_splits, int is_tq4) {
+    int M, int n_heads, int n_kv, int head_dim, int n_splits, int is_tq4, int salt_layer) {
   __local float s_m[64], s_l[64], s_w[64], s_o[128], s_inv_l[1];
   ze_flash_reduce_gate_impl(
       qkvg, o_part, m_part, l_part, out_f32, out_f16, out_bf16,
       s_m, s_l, s_w, s_o, s_inv_l,
-      M, n_heads, n_kv, head_dim, n_splits, n_splits, is_tq4);
+      M, n_heads, n_kv, head_dim, n_splits, n_splits, is_tq4, salt_layer);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -1034,13 +1300,13 @@ __kernel void k_muse_gqa16_flash_reduce_gate_meta(
     __global float* out_f32,
     __global ushort* out_f16,
     __global ushort* out_bf16,
-    int M, int n_heads, int n_kv, int head_dim, int n_splits_stride, int is_tq4) {
+    int M, int n_heads, int n_kv, int head_dim, int n_splits_stride, int is_tq4, int salt_layer) {
   int ns = dev_n_splits_ptr ? min(n_splits_stride, max(1, *dev_n_splits_ptr)) : n_splits_stride;
   __local float s_m[64], s_l[64], s_w[64], s_o[128], s_inv_l[1];
   ze_flash_reduce_gate_impl(
       qkvg, o_part, m_part, l_part, out_f32, out_f16, out_bf16,
       s_m, s_l, s_w, s_o, s_inv_l,
-      M, n_heads, n_kv, head_dim, ns, n_splits_stride, is_tq4);
+      M, n_heads, n_kv, head_dim, ns, n_splits_stride, is_tq4, salt_layer);
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,7 +1524,7 @@ __kernel void KNAME(                                                            
         int d0 = lane << 3;                                                                   \
         _Pragma("unroll")                                                                     \
         for (int i = 0; i < 8; ++i) v[i] = sO[sg * 128 + d0 + i];                             \
-        ze_tq4_inv_fwht128_sg16(v, lane);                                                     \
+        ze_tq4_inv_fwht128_sg16_salted(v, lane, ze_fwht_kv_salt(IS_TQ4_SALT_LAYER, kvh)); \
         __global const float* gp = qkvg + (size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qhh * 128u; \
         size_t ob = (size_t)m_idx * (size_t)qdim + (size_t)qhh * 128u;                        \
         _Pragma("unroll")                                                                     \
@@ -1296,18 +1562,25 @@ __kernel void KNAME(                                                            
 
 #define IS_TQ4_KV_TYPE ushort
 #define IS_TQ4_ARG
+#define IS_TQ4_SALT_LAYER -1
 #define IS_TQ4_LOAD_KV ze_fa2_load_kv_fp16_bx256(k_cache, v_cache, t, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV)
 DEFINE_ZE_PREFILL_FA2(k_muse_gqa16_prefill_fa2, 0)
 #undef IS_TQ4_KV_TYPE
 #undef IS_TQ4_ARG
+#undef IS_TQ4_SALT_LAYER
 #undef IS_TQ4_LOAD_KV
 
 #define IS_TQ4_KV_TYPE uchar
-#define IS_TQ4_ARG , int tq4_row_bytes
-#define IS_TQ4_LOAD_KV ze_fa2_load_kv_tq4_bx256(k_cache, v_cache, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, sK, sV)
+#define IS_TQ4_ARG , int tq4_row_bytes, int salt_layer
+#define IS_TQ4_SALT_LAYER salt_layer
+#define IS_TQ4_LOAD_KV ze_fa2_load_kv_tq_bx256(k_cache, v_cache, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 0, sK, sV)
 DEFINE_ZE_PREFILL_FA2(k_muse_gqa16_prefill_fa2_tq4, 1)
+#undef IS_TQ4_LOAD_KV
+#define IS_TQ4_LOAD_KV ze_fa2_load_kv_tq_bx256(k_cache, v_cache, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, 1, sK, sV)
+DEFINE_ZE_PREFILL_FA2(k_muse_gqa16_prefill_fa2_tq8k, 1)
 #undef IS_TQ4_KV_TYPE
 #undef IS_TQ4_ARG
+#undef IS_TQ4_SALT_LAYER
 #undef IS_TQ4_LOAD_KV
 
 // ---------------------------------------------------------------------------
@@ -1412,8 +1685,7 @@ __kernel void k_muse_gqa16_tree_attn_gate(
   }
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_tree_attn_gate_tq4(
+inline void ze_gqa16_tree_attn_gate_tq_impl(
     __global const float* qkvg,
     __global const uchar* k_cache_single,
     __global const uchar* v_cache_single,
@@ -1426,7 +1698,9 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
     __global ushort* out_f16,
     __global ushort* out_bf16,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir) {
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir,
+    int is_k_tq8, int salt_layer,
+    __local float sK[4][128], __local float sV[4][128]) {
   int kvh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   if (kvh >= n_kv || m >= M || head_dim != 128) return;
@@ -1464,12 +1738,11 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[4][128], sV[4][128];
   for (int t = t_start; t < prefix_end; t += 4) {
     int cnt = min(4, prefix_end - t);
     for (int j = 0; j < cnt; ++j) {
       int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[j], sV[j]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
@@ -1483,19 +1756,20 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
       if (!ok) continue;
       int t = base_p + j;
       int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[0], sV[0]);
+      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[0], sV[0]);
       barrier(CLK_LOCAL_MEM_FENCE);
       ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
       barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
+  uint salt = ze_fwht_kv_salt(salt_layer, kvh);
   __global float* om = out_f32 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u;
   __global ushort* of = out_f16 ? (out_f16 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u) : 0;
   __global ushort* ob = out_bf16 ? (out_bf16 + (size_t)m * (size_t)qdim + (size_t)q_base * 128u) : 0;
   if (has0) {
     float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     for (int i = 0; i < 8; ++i) o0[i] *= inv;
-    ze_tq4_inv_fwht128_sg16(o0, lane);
+    ze_tq4_inv_fwht128_sg16_salted(o0, lane, salt);
     for (int i = 0; i < 8; ++i) {
       size_t idx = (size_t)gh0 * 128u + (size_t)(lane * 8 + i);
       float v = o0[i] * ze_sigmoid(g_ptr[idx]);
@@ -1505,13 +1779,61 @@ __kernel void k_muse_gqa16_tree_attn_gate_tq4(
   if (has1) {
     float inv = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     for (int i = 0; i < 8; ++i) o1[i] *= inv;
-    ze_tq4_inv_fwht128_sg16(o1, lane);
+    ze_tq4_inv_fwht128_sg16_salted(o1, lane, salt);
     for (int i = 0; i < 8; ++i) {
       size_t idx = (size_t)gh1 * 128u + (size_t)(lane * 8 + i);
       float v = o1[i] * ze_sigmoid(g_ptr[idx]);
       om[idx] = v; if (of) of[idx] = ze_f32_to_f16(v); if (ob) ob[idx] = ze_f32_to_bf16_rn(v);
     }
   }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_tree_attn_gate_tq4(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* dev_rope_pos,
+    __global const int* dev_base_pos,
+    __global const uint* dev_ancestry_mask,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir, int salt_layer) {
+  __local float sK[4][128], sV[4][128];
+  ze_gqa16_tree_attn_gate_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask,
+      out_f32, out_f16, out_bf16,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, is_bidir,
+      0, salt_layer, sK, sV);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_tree_attn_gate_tq8k(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* dev_rope_pos,
+    __global const int* dev_base_pos,
+    __global const uint* dev_ancestry_mask,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int is_bidir, int salt_layer) {
+  __local float sK[4][128], sV[4][128];
+  ze_gqa16_tree_attn_gate_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask,
+      out_f32, out_f16, out_bf16,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, is_bidir,
+      1, salt_layer, sK, sV);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -1617,8 +1939,7 @@ __kernel void k_muse_gqa16_flash_split_tree(
   }
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_flash_split_tree_tq4(
+inline void ze_gqa16_flash_split_tree_tq_impl(
     __global const float* qkvg,
     __global const uchar* k_cache_single,
     __global const uchar* v_cache_single,
@@ -1632,7 +1953,8 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
     __global float* m_part,
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir,
+    int is_k_tq8, __local float sK[4][128], __local float sV[4][128]) {
   int kvh = (int)get_group_id(0);
   int m = (int)get_group_id(1);
   int split_id = (int)get_group_id(2);
@@ -1683,12 +2005,11 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
     o0[i] = 0.0f; o1[i] = 0.0f;
   }
   float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
-  __local float sK[4][128], sV[4][128];
   for (int t = t_start + s_lo; t < t_start + s_hi; t += 4) {
     int cnt = min(4, (t_start + s_hi) - t);
     for (int j = 0; j < cnt; ++j) {
       int st = (swa_ring_cap > 0) ? ((t + j) % swa_ring_cap) : (t + j);
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[j], sV[j]);
+      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[j], sV[j]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     ze_gqa16_tile4_accum(sK, sV, cnt, lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
@@ -1702,7 +2023,7 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
       if (!ok) continue;
       int t = base_p + j;
       int st = (swa_ring_cap > 0) ? (t % swa_ring_cap) : t;
-      ze_load_kv_tq4_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, sK[0], sV[0]);
+      ze_load_kv_tq_slm(kc, vc, st, tq4_row_bytes, n_kv, kvh, tid, is_k_tq8, sK[0], sV[0]);
       barrier(CLK_LOCAL_MEM_FENCE);
       ze_gqa16_step_accum(sK[0], sV[0], lane, has0, has1, q0, q1, &m0, &l0, o0, &m1, &l1, o1);
       barrier(CLK_LOCAL_MEM_FENCE);
@@ -1718,6 +2039,56 @@ __kernel void k_muse_gqa16_flash_split_tree_tq4(
     for (int i = 0; i < 8; ++i) o_part[ml * 128u + (size_t)(lane * 8 + i)] = o1[i];
     if (lane == 0) { m_part[ml] = m1; l_part[ml] = l1; }
   }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_flash_split_tree_tq4(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* dev_rope_pos,
+    __global const int* dev_base_pos,
+    __global const uint* dev_ancestry_mask,
+    __global const int* dev_n_splits_ptr,
+    __global float* o_part,
+    __global float* m_part,
+    __global float* l_part,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
+  __local float sK[4][128], sV[4][128];
+  ze_gqa16_flash_split_tree_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_n_splits_ptr,
+      o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, n_splits, is_bidir,
+      0, sK, sV);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_flash_split_tree_tq8k(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* dev_rope_pos,
+    __global const int* dev_base_pos,
+    __global const uint* dev_ancestry_mask,
+    __global const int* dev_n_splits_ptr,
+    __global float* o_part,
+    __global float* m_part,
+    __global float* l_part,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
+  __local float sK[4][128], sV[4][128];
+  ze_gqa16_flash_split_tree_tq_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_n_splits_ptr,
+      o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, n_splits, is_bidir,
+      1, sK, sV);
 }
 
 // ---------------------------------------------------------------------------
@@ -1958,6 +2329,63 @@ __kernel void k_muse_kv_tree_compact(
       swa_ring_cap, 32, sK, sV);
 }
 
+inline void ze_kv_tree_compact_tq8k_impl(
+    __global uchar* k_cache_single,
+    __global uchar* v_cache_single,
+    __global const ulong* layer_k_ptrs,
+    __global const ulong* layer_v_ptrs,
+    __global const int* layer_ring_caps,
+    __global const int* accepted_path,
+    __global const int* dev_base_pos,
+    __global const int* dev_keep,
+    int base_pos, int keep, int n_layers, int n_kv, int head_dim, int swa_ring_cap,
+    int tq4_row_bytes, int max_keep,
+    __local ushort* sK_pay, __local ushort* sV_pay,
+    __local ushort* sK_sc, __local ushort* sV_sc) {
+  int kvh = (int)get_group_id(0);
+  int lyr = (int)get_group_id(1);
+  int tid = (int)get_local_id(0);
+  if (kvh >= n_kv || lyr >= n_layers || head_dim != 128) return;
+  int bp = dev_base_pos ? (*dev_base_pos) : base_pos;
+  int kp = min(max_keep, dev_keep ? (*dev_keep) : keep);
+  if (kp <= 0) return;
+  int rc = layer_ring_caps ? layer_ring_caps[lyr] : swa_ring_cap;
+  int k_row_bytes = ze_tq8_row_bytes(n_kv);
+  __global uchar* kc = layer_k_ptrs ? (__global uchar*)layer_k_ptrs[lyr] : k_cache_single;
+  __global uchar* vc = layer_v_ptrs ? (__global uchar*)layer_v_ptrs[lyr] : v_cache_single;
+  size_t k_pay_off = (size_t)kvh * 128u;
+  size_t v_pay_off = (size_t)kvh * 64u;
+  size_t k_sc_off = (size_t)n_kv * 128u + (size_t)kvh * 2u;
+  size_t v_sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+  for (int i = 0; i < kp; ++i) {
+    int src_pos = bp + accepted_path[i];
+    int src_slot = (rc > 0) ? (src_pos % rc) : src_pos;
+    size_t k_row_off = (size_t)src_slot * (size_t)k_row_bytes;
+    size_t v_row_off = (size_t)src_slot * (size_t)tq4_row_bytes;
+    sK_pay[(i << 6) + tid] = ((__global const ushort*)(kc + k_row_off + k_pay_off))[tid];
+    if (tid < 32) {
+      sV_pay[(i << 5) + tid] = ((__global const ushort*)(vc + v_row_off + v_pay_off))[tid];
+    } else if (tid == 32) {
+      sK_sc[i] = *((__global const ushort*)(kc + k_row_off + k_sc_off));
+      sV_sc[i] = *((__global const ushort*)(vc + v_row_off + v_sc_off));
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < kp; ++i) {
+    int dst_pos = bp + i;
+    int dst_slot = (rc > 0) ? (dst_pos % rc) : dst_pos;
+    size_t k_row_off = (size_t)dst_slot * (size_t)k_row_bytes;
+    size_t v_row_off = (size_t)dst_slot * (size_t)tq4_row_bytes;
+    ((__global ushort*)(kc + k_row_off + k_pay_off))[tid] = sK_pay[(i << 6) + tid];
+    if (tid < 32) {
+      ((__global ushort*)(vc + v_row_off + v_pay_off))[tid] = sV_pay[(i << 5) + tid];
+    } else if (tid == 32) {
+      *((__global ushort*)(kc + k_row_off + k_sc_off)) = sK_sc[i];
+      *((__global ushort*)(vc + v_row_off + v_sc_off)) = sV_sc[i];
+    }
+  }
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_kv_tree_compact_tq4(
     __global uchar* k_cache_single,
@@ -1975,6 +2403,28 @@ __kernel void k_muse_kv_tree_compact_tq4(
   __local ushort sK_sc[32];
   __local ushort sV_sc[32];
   ze_kv_tree_compact_tq4_impl(
+      k_cache_single, v_cache_single, layer_k_ptrs, layer_v_ptrs, layer_ring_caps,
+      accepted_path, dev_base_pos, dev_keep, base_pos, keep, n_layers, n_kv, head_dim,
+      swa_ring_cap, tq4_row_bytes, 32, sK_pay, sV_pay, sK_sc, sV_sc);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_kv_tree_compact_tq8k(
+    __global uchar* k_cache_single,
+    __global uchar* v_cache_single,
+    __global const ulong* layer_k_ptrs,
+    __global const ulong* layer_v_ptrs,
+    __global const int* layer_ring_caps,
+    __global const int* accepted_path,
+    __global const int* dev_base_pos,
+    __global const int* dev_keep,
+    int base_pos, int keep, int n_layers, int n_kv, int head_dim, int swa_ring_cap,
+    int tq4_row_bytes) {
+  __local ushort sK_pay[32 * 64];
+  __local ushort sV_pay[32 * 32];
+  __local ushort sK_sc[32];
+  __local ushort sV_sc[32];
+  ze_kv_tree_compact_tq8k_impl(
       k_cache_single, v_cache_single, layer_k_ptrs, layer_v_ptrs, layer_ring_caps,
       accepted_path, dev_base_pos, dev_keep, base_pos, keep, n_layers, n_kv, head_dim,
       swa_ring_cap, tq4_row_bytes, 32, sK_pay, sV_pay, sK_sc, sV_sc);
@@ -2016,6 +2466,28 @@ __kernel void k_muse_kv_tree_compact64_tq4(
   __local ushort sK_sc[64];
   __local ushort sV_sc[64];
   ze_kv_tree_compact_tq4_impl(
+      k_cache_single, v_cache_single, layer_k_ptrs, layer_v_ptrs, layer_ring_caps,
+      accepted_path, dev_base_pos, dev_keep, base_pos, keep, n_layers, n_kv, head_dim,
+      swa_ring_cap, tq4_row_bytes, 64, sK_pay, sV_pay, sK_sc, sV_sc);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_kv_tree_compact64_tq8k(
+    __global uchar* k_cache_single,
+    __global uchar* v_cache_single,
+    __global const ulong* layer_k_ptrs,
+    __global const ulong* layer_v_ptrs,
+    __global const int* layer_ring_caps,
+    __global const int* accepted_path,
+    __global const int* dev_base_pos,
+    __global const int* dev_keep,
+    int base_pos, int keep, int n_layers, int n_kv, int head_dim, int swa_ring_cap,
+    int tq4_row_bytes) {
+  __local ushort sK_pay[64 * 64];
+  __local ushort sV_pay[64 * 32];
+  __local ushort sK_sc[64];
+  __local ushort sV_sc[64];
+  ze_kv_tree_compact_tq8k_impl(
       k_cache_single, v_cache_single, layer_k_ptrs, layer_v_ptrs, layer_ring_caps,
       accepted_path, dev_base_pos, dev_keep, base_pos, keep, n_layers, n_kv, head_dim,
       swa_ring_cap, tq4_row_bytes, 64, sK_pay, sV_pay, sK_sc, sV_sc);
@@ -2085,8 +2557,8 @@ inline void ze_gqa16_tree_shared_impl(
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
     int swa_window, int swa_ring_cap,
-    int is_tq4, int tq4_row_bytes,
-    int n_splits, int is_bidir,
+    int is_tq4, int is_k_tq8, int tq4_row_bytes,
+    int n_splits, int is_bidir, int salt_layer,
     __local uint sK[16][65], __local ushort sV[16][132],
     __local float s_rm[16][8], __local float s_rl[16][8]) {
   if (head_dim != 128 || M <= 0) return;
@@ -2173,7 +2645,7 @@ inline void ze_gqa16_tree_shared_impl(
    * all 256 threads active, 4x fewer barriers & 4x fewer redundant q_ptr reads! */
   for (int t = wg_t_start + s_lo; t < wg_t_start + s_hi; t += 16) {
     int cnt = min(16, (wg_t_start + s_hi) - t);
-    if (is_tq4) ze_fa2_load_kv_tq4_bx256(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, sK, sV);
+    if (is_tq4) ze_fa2_load_kv_tq_bx256(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, is_k_tq8, sK, sV);
     else ze_fa2_load_kv_fp16_bx256((__global const ushort*)kc, (__global const ushort*)vc, t, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
     int t_ok = 0;
@@ -2184,7 +2656,7 @@ inline void ze_gqa16_tree_shared_impl(
   if (do_tail) {
     for (int j0 = 0; j0 < tail_len; j0 += 16) {
       int cnt = min(16, tail_len - j0);
-      if (is_tq4) ze_fa2_load_kv_tq4_bx256(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, sK, sV);
+      if (is_tq4) ze_fa2_load_kv_tq_bx256(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, is_k_tq8, sK, sV);
       else ze_fa2_load_kv_fp16_bx256((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
       barrier(CLK_LOCAL_MEM_FENCE);
       int t_ok = 0;
@@ -2215,7 +2687,7 @@ inline void ze_gqa16_tree_shared_impl(
       float ov[8];
       #pragma unroll
       for (int i = 0; i < 8; ++i) ov[i] = o[h][i] * inv;
-      if (is_tq4) ze_tq4_inv_fwht128_sg16(ov, lane);
+      if (is_tq4) ze_tq4_inv_fwht128_sg16_salted(ov, lane, ze_fwht_kv_salt(salt_layer, kvh));
       size_t out_off = (size_t)m_row * (size_t)qdim + (size_t)(q_base + gh) * 128u + (size_t)d0;
       size_t g_off = (size_t)gh * 128u + (size_t)d0;
       for (int i = 0; i < 8; ++i) {
@@ -2259,7 +2731,7 @@ __kernel void k_muse_gqa16_tree_shared(
       dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
       out_f32, out_f16, out_bf16, o_part, m_part, l_part,
       pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,
-      0, 0, n_splits, is_bidir, sK, sV, s_rm, s_rl);
+      0, 0, 0, n_splits, is_bidir, -1, sK, sV, s_rm, s_rl);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -2283,7 +2755,7 @@ __kernel void k_muse_gqa16_tree_shared_tq4(
     __global float* m_part,
     __global float* l_part,
     int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir) {
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir, int salt_layer) {
   __local uint sK[16][65];
   __local ushort sV[16][132];
   __local float s_rm[16][8], s_rl[16][8];
@@ -2293,7 +2765,41 @@ __kernel void k_muse_gqa16_tree_shared_tq4(
       dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
       out_f32, out_f16, out_bf16, o_part, m_part, l_part,
       pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,
-      1, tq4_row_bytes, n_splits, is_bidir, sK, sV, s_rm, s_rl);
+      1, 0, tq4_row_bytes, n_splits, is_bidir, salt_layer, sK, sV, s_rm, s_rl);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_tree_shared_tq8k(
+    __global const float* qkvg,
+    __global const uchar* k_cache_single,
+    __global const uchar* v_cache_single,
+    __global const ulong* slot_k_ptrs,
+    __global const ulong* slot_v_ptrs,
+    __global const int* dev_rope_pos,
+    __global const int* dev_base_pos,
+    __global const ulong* dev_ancestry_mask,
+    __global const int* dev_row_base_pos,
+    __global const int* dev_row_tail_off,
+    __global const int* dev_row_tail_len,
+    __global const int* dev_n_splits_ptr,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    __global float* o_part,
+    __global float* m_part,
+    __global float* l_part,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir, int salt_layer) {
+  __local uint sK[16][65];
+  __local ushort sV[16][132];
+  __local float s_rm[16][8], s_rl[16][8];
+  ze_gqa16_tree_shared_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,
+      dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
+      out_f32, out_f16, out_bf16, o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,
+      1, 1, tq4_row_bytes, n_splits, is_bidir, salt_layer, sK, sV, s_rm, s_rl);
 }
 
 #endif  // ANNUL_MUSE_ATTN_ZE_CL
