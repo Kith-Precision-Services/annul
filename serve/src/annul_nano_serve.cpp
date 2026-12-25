@@ -100,6 +100,10 @@ void print_usage(const char* argv0) {
       << "  --compare-facts                Append deterministic [COMPARE] numeric-comparison facts to state\n"
       << "  --choice-rev-margin <f64>      Run reversed-option T=1 pass & average logits when top1-top2 < margin (default: 0.0)\n"
       << "  --fewshot-debias-gamma <f64>   Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
+      << "  --fewshot-zs-fuse <f64>        Blend weight in [0.0, 1.0] on de-diluted zero-shot TTT branch (default: 0.0)\n"
+      << "  --fewshot-ttt-lam <f64>        Convex support bias L2 regularization >= 0.0 (default: 0.0, off)\n"
+      << "  --fewshot-ttt-ridge <f64>      Weight >= 0.0 on Kernel Ridge Prototype s_ridge (default: 0.0)\n"
+      << "  --fewshot-ttt-alpha <f64>      Scale >= 0.0 on convex support bias b* (default: 1.0)\n"
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
@@ -376,6 +380,42 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.fewshot_debias_gamma = d;
+    } else if (arg == "--fewshot-zs-fuse") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --fewshot-zs-fuse (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_zs_fuse = d;
+    } else if (arg == "--fewshot-ttt-lam") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-lam (expected finite float >= 0.0): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_ttt_lam = d;
+    } else if (arg == "--fewshot-ttt-ridge") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-ridge (expected finite float >= 0.0): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_ttt_ridge = d;
+    } else if (arg == "--fewshot-ttt-alpha") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-alpha (expected finite float >= 0.0): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_ttt_alpha = d;
     } else if (arg == "--require-auth-scope") {
       opts.srv.require_authenticated_scope = true;
     } else if (arg == "--scope-hmac-key") {

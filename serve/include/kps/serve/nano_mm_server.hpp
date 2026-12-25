@@ -517,6 +517,10 @@ struct NanoMmServerConfig {
   bool compare_facts{false};
   double choice_rev_margin{0.0};
   double fewshot_debias_gamma{0.0};
+  double fewshot_zs_fuse{0.0};
+  double fewshot_ttt_lam{0.0};
+  double fewshot_ttt_ridge{0.0};
+  double fewshot_ttt_alpha{1.0};
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   bool audio_event_sidecar{false};
   std::string audio_event_model_path;
@@ -577,6 +581,23 @@ class NanoMmServer {
     if (!std::isfinite(cfg_.fewshot_debias_gamma) || cfg_.fewshot_debias_gamma < 0.0 ||
         cfg_.fewshot_debias_gamma > 2.0) {
       err = "NanoMmServer: fewshot_debias_gamma must be in [0.0, 2.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_zs_fuse) || cfg_.fewshot_zs_fuse < 0.0 ||
+        cfg_.fewshot_zs_fuse > 1.0) {
+      err = "NanoMmServer: fewshot_zs_fuse must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_ttt_lam) || cfg_.fewshot_ttt_lam < 0.0) {
+      err = "NanoMmServer: fewshot_ttt_lam must be finite and >= 0.0";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_ttt_ridge) || cfg_.fewshot_ttt_ridge < 0.0) {
+      err = "NanoMmServer: fewshot_ttt_ridge must be finite and >= 0.0";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_ttt_alpha) || cfg_.fewshot_ttt_alpha < 0.0) {
+      err = "NanoMmServer: fewshot_ttt_alpha must be finite and >= 0.0";
       return false;
     }
 
@@ -900,6 +921,10 @@ class NanoMmServer {
     out += ",\"compare_facts\":" + std::string(compare_facts_active() ? "true" : "false");
     out += ",\"choice_rev_margin\":" + json_double(cfg_.choice_rev_margin);
     out += ",\"fewshot_debias_gamma\":" + json_double(cfg_.fewshot_debias_gamma);
+    out += ",\"fewshot_zs_fuse\":" + json_double(cfg_.fewshot_zs_fuse);
+    out += ",\"fewshot_ttt_lam\":" + json_double(cfg_.fewshot_ttt_lam);
+    out += ",\"fewshot_ttt_ridge\":" + json_double(cfg_.fewshot_ttt_ridge);
+    out += ",\"fewshot_ttt_alpha\":" + json_double(cfg_.fewshot_ttt_alpha);
     out += ",\"bidirectional_full\":" +
            std::string(engine_.arch().bidirectional_full ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
@@ -1047,7 +1072,13 @@ class NanoMmServer {
             crit_json = "{";
             bool first_c = true;
             std::vector<std::pair<std::string, std::string>> crit_examples;
-            for (const auto& [k, v] : *co) {
+            std::vector<std::string> ckeys = crit->ordered_keys();
+            if (ckeys.empty()) {
+              for (const auto& [k, _] : *co) ckeys.push_back(k);
+              std::sort(ckeys.begin(), ckeys.end());
+            }
+            for (const auto& k : ckeys) {
+              const auto& v = co->at(k);
               std::string desc, ex;
               if (!sys1_crit_desc(v, desc, ex)) {
                 return error_result(400, "question '" + qid + "' has malformed criteria for '" + k + "'",
@@ -1122,23 +1153,11 @@ class NanoMmServer {
     }
     body += "}";
     {
-      // Forward System-1.5 think overrides (validated here, re-validated by decide).
-      int32_t fwd_think_tokens = cfg_.default_think_tokens;
-      double fwd_think_margin = cfg_.default_think_margin;
-      int tk_status = 200;
-      std::string tk_err;
-      if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, tk_status, tk_err)) {
-        return error_result(tk_status, tk_err, "invalid_request_error");
+      int fwd_status = 200;
+      std::string fwd_err;
+      if (!append_forwarded_readout_params(root, body, fwd_status, fwd_err)) {
+        return error_result(fwd_status, fwd_err, "invalid_request_error");
       }
-      body += ",\"think_tokens\":" + std::to_string(fwd_think_tokens) +
-              ",\"think_margin\":" + json_double(fwd_think_margin);
-      double fwd_rev_margin = cfg_.choice_rev_margin;
-      double fwd_debias_gamma = cfg_.fewshot_debias_gamma;
-      if (!parse_wave2_readout_params(root, fwd_rev_margin, fwd_debias_gamma, tk_status, tk_err)) {
-        return error_result(tk_status, tk_err, "invalid_request_error");
-      }
-      body += ",\"choice_rev_margin\":" + json_double(fwd_rev_margin) +
-              ",\"fewshot_debias_gamma\":" + json_double(fwd_debias_gamma);
     }
     body += "}";
     HttpRequest sub;
@@ -1300,23 +1319,11 @@ class NanoMmServer {
     }
     body += "}";
     {
-      // Forward System-1.5 think overrides (validated here, re-validated by decide).
-      int32_t fwd_think_tokens = cfg_.default_think_tokens;
-      double fwd_think_margin = cfg_.default_think_margin;
-      int tk_status = 200;
-      std::string tk_err;
-      if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, tk_status, tk_err)) {
-        return error_result(tk_status, tk_err, "invalid_request_error");
+      int fwd_status = 200;
+      std::string fwd_err;
+      if (!append_forwarded_readout_params(root, body, fwd_status, fwd_err)) {
+        return error_result(fwd_status, fwd_err, "invalid_request_error");
       }
-      body += ",\"think_tokens\":" + std::to_string(fwd_think_tokens) +
-              ",\"think_margin\":" + json_double(fwd_think_margin);
-      double fwd_rev_margin = cfg_.choice_rev_margin;
-      double fwd_debias_gamma = cfg_.fewshot_debias_gamma;
-      if (!parse_wave2_readout_params(root, fwd_rev_margin, fwd_debias_gamma, tk_status, tk_err)) {
-        return error_result(tk_status, tk_err, "invalid_request_error");
-      }
-      body += ",\"choice_rev_margin\":" + json_double(fwd_rev_margin) +
-              ",\"fewshot_debias_gamma\":" + json_double(fwd_debias_gamma);
     }
     body += "}";
     HttpRequest sub;
@@ -1418,72 +1425,529 @@ class NanoMmServer {
   // in `ask`. Zero-shot or non-matching prompts are left 100% bit-for-bit untouched.
   // Proven +8.00 pp on DecideBench v2 few-shot (58.00% -> 66.00%) and enables KV prefix caching.
  public:
+  struct FewShotExample {
+    std::string state;
+    std::string label;
+  };
+
+  struct FewShotContext {
+    bool found{false};
+    std::string bare_ask;
+    std::string target_state;
+    std::vector<FewShotExample> examples;
+  };
+
   [[nodiscard]] size_t prior_cache_size() const {
     std::lock_guard<std::mutex> lk(prior_cache_mu_);
     return prior_lru_map_.size();
   }
 
-  static bool hoist_fewshot_examples_to_prefix(std::string& state, std::string& ask) {
-    static constexpr std::string_view kHeaders[] = {
-        "Solved examples of this decision (the inputs below are not the input to decide):",
-        "Solved examples of this decision, for reference (not the input to decide):",
-    };
-    size_t hpos = std::string::npos;
-    std::string_view header;
-    for (const auto h : kHeaders) {
-      const size_t p = ask.find(h);
-      if (p != std::string::npos && (hpos == std::string::npos || p < hpos)) {
-        hpos = p;
-        header = h;
-      }
+  [[nodiscard]] size_t support_cache_size() const {
+    std::lock_guard<std::mutex> lk(support_cache_mu_);
+    return support_lru_map_.size();
+  }
+
+  [[nodiscard]] uint64_t support_cache_hits() const noexcept {
+    return support_cache_hits_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] uint64_t support_cache_misses() const noexcept {
+    return support_cache_misses_.load(std::memory_order_relaxed);
+  }
+
+  static std::string_view trim_sv_ws(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+                           sv.front() == '\n')) {
+      sv.remove_prefix(1);
     }
-    if (hpos == std::string::npos) return false;
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+                           sv.back() == '\n')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  }
 
-    auto trim_sv = [](std::string_view sv) -> std::string_view {
-      while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
-        sv.remove_prefix(1);
-      }
-      while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
-        sv.remove_suffix(1);
-      }
-      return sv;
-    };
-
-    const std::string_view body = std::string_view(ask).substr(hpos + header.size());
-    std::vector<std::pair<std::string, std::string>> exs;  // (answer, input)
-    size_t cur = 0;
+  static size_t find_example_marker(std::string_view body, size_t from,
+                                    bool require_dot) noexcept {
+    size_t cur = from;
     while (cur < body.size()) {
       const size_t ep = body.find("Example ", cur);
-      if (ep == std::string_view::npos) break;
-      size_t p = ep + 8;
-      if (p >= body.size() || !std::isdigit(static_cast<unsigned char>(body[p]))) {
+      if (ep == std::string_view::npos) return std::string_view::npos;
+      const bool ok_prev =
+          (ep == 0u) || (body[ep - 1u] == '\n') || (body[ep - 1u] == ' ') ||
+          (body[ep - 1u] == '\t') || (body[ep - 1u] == '#');
+      size_t p = ep + 8u;
+      if (!ok_prev || p >= body.size() || !std::isdigit(static_cast<unsigned char>(body[p]))) {
         cur = p;
         continue;
       }
       while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p]))) ++p;
-      if (p >= body.size() || body[p] != '.') {
-        cur = p;
-        continue;
+      if (p < body.size() && (body[p] == '.' || (!require_dot && body[p] == ':'))) {
+        return ep;
       }
-      ++p;
-      const size_t ip = body.find("\nInput:", p);
-      if (ip == std::string_view::npos) break;
-      const size_t ap = body.find("\nAnswer:", ip + 7);
-      if (ap == std::string_view::npos) break;
-      const size_t ans_start = ap + 8;
-      const size_t ans_end = body.find('\n', ans_start);
-      const std::string_view in_sv = trim_sv(body.substr(ip + 7, ap - (ip + 7)));
-      const std::string_view ans_sv =
-          trim_sv(body.substr(ans_start, ans_end == std::string_view::npos ? std::string_view::npos : ans_end - ans_start));
-      if (!in_sv.empty() && !ans_sv.empty()) {
-        exs.emplace_back(std::string(ans_sv), std::string(in_sv));
-      }
-      cur = (ans_end == std::string_view::npos) ? body.size() : (ans_end + 1);
+      cur = p;
     }
-    if (exs.empty()) return false;
+    return std::string_view::npos;
+  }
 
+  // Shared parser for DecideBench ("Example N.\nInput: ...\nAnswer: ...") and
+  // compact ("Example N: ... Answer: ...") worked-example blocks.
+  static size_t parse_example_entries(std::string_view body, bool strict_hoist,
+                                      std::vector<FewShotExample>& out_exs) {
+    out_exs.clear();
+    size_t cur = 0u;
+    size_t end_pos = 0u;
+    while (cur < body.size()) {
+      const size_t ep = find_example_marker(body, cur, strict_hoist);
+      if (ep == std::string_view::npos) break;
+      size_t p = ep + 8u;
+      while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p]))) ++p;
+      ++p;  // skip '.' or ':'
+      const size_t next_ep = find_example_marker(body, p, strict_hoist);
+      const size_t limit = (next_ep == std::string_view::npos) ? body.size() : next_ep;
+
+      size_t in_start = std::string_view::npos;
+      const size_t ip = body.find("\nInput:", p);
+      if (ip != std::string_view::npos && ip < limit) {
+        in_start = ip + 7u;
+      } else if (!strict_hoist) {
+        size_t ws = p;
+        while (ws < limit && (body[ws] == ' ' || body[ws] == '\t' || body[ws] == '\r' ||
+                              body[ws] == '\n')) {
+          ++ws;
+        }
+        if (limit - ws >= 6u && body.substr(ws, 6u) == "Input:") {
+          in_start = ws + 6u;
+        } else {
+          in_start = ws;
+        }
+      } else {
+        break;
+      }
+
+      size_t ap = body.find("\nAnswer:", in_start);
+      if (ap == std::string_view::npos || ap >= limit) {
+        if (strict_hoist) break;
+        ap = body.find(" Answer:", in_start);
+        if (ap == std::string_view::npos || ap >= limit) {
+          cur = limit;
+          continue;
+        }
+      }
+      const size_t ans_start = ap + 8u;
+      size_t ans_end = body.find('\n', ans_start);
+      if (ans_end == std::string_view::npos || ans_end > limit) ans_end = limit;
+      const std::string_view in_sv = trim_sv_ws(body.substr(in_start, ap - in_start));
+      const std::string_view ans_sv = trim_sv_ws(body.substr(ans_start, ans_end - ans_start));
+      if (!in_sv.empty() && !ans_sv.empty()) {
+        out_exs.push_back({std::string(in_sv), std::string(ans_sv)});
+        end_pos = ans_end;
+      }
+      cur = (ans_end >= body.size()) ? body.size()
+                                     : (body[ans_end] == '\n' ? ans_end + 1u : ans_end);
+    }
+    return end_pos;
+  }
+
+  static bool find_fewshot_header(std::string_view text, bool include_compact,
+                                  size_t& out_pos, std::string_view& out_hdr) noexcept {
+    static constexpr std::string_view kHoistHeaders[] = {
+        "Solved examples of this decision (the inputs below are not the input to decide):",
+        "Solved examples of this decision, for reference (not the input to decide):",
+    };
+    static constexpr std::string_view kCompactHeaders[] = {
+        "Worked examples:",
+        "### Examples:",
+        "### Examples",
+        "Examples:",
+        "### Example",
+    };
+    out_pos = std::string_view::npos;
+    out_hdr = {};
+    auto scan = [&](std::string_view h, bool check_boundary) {
+      size_t from = 0u;
+      while (from < text.size()) {
+        const size_t p = text.find(h, from);
+        if (p == std::string_view::npos) break;
+        bool ok = true;
+        if (check_boundary && p > 0u) {
+          const char prev = text[p - 1u];
+          ok = (prev == '\n' || prev == '\r' || prev == ' ' || prev == '\t');
+        }
+        if (ok && h == "### Example") {
+          const size_t after = p + h.size();
+          ok = (after < text.size() &&
+                (text[after] == ' ' || text[after] == '\t' || text[after] == ':'));
+        }
+        if (ok) {
+          if (out_pos == std::string_view::npos || p < out_pos ||
+              (p == out_pos && h.size() > out_hdr.size())) {
+            out_pos = p;
+            out_hdr = h;
+          }
+          break;
+        }
+        from = p + 1u;
+      }
+    };
+    for (const auto h : kHoistHeaders) scan(h, false);
+    if (include_compact) {
+      for (const auto h : kCompactHeaders) scan(h, true);
+    }
+    return out_pos != std::string_view::npos;
+  }
+
+  static bool find_target_split_marker(std::string_view text, size_t from,
+                                       size_t& out_pos, size_t& out_end) noexcept {
+    static constexpr std::string_view kMarkers[] = {
+        "now decide this input:",
+        "now decide:",
+        "now evaluate:",
+        "now classify:",
+        "now answer:",
+        "input to decide:",
+        "target input:",
+        "test input:",
+    };
+    size_t line_start = from;
+    while (line_start < text.size()) {
+      size_t line_end = text.find('\n', line_start);
+      if (line_end == std::string_view::npos) line_end = text.size();
+      const std::string_view line = trim_sv_ws(text.substr(line_start, line_end - line_start));
+      if (!line.empty()) {
+        const std::string low = ascii_lower(line);
+        for (const auto m : kMarkers) {
+          if (low.size() >= m.size() && low.compare(0u, m.size(), m) == 0) {
+            out_pos = line_start;
+            // Advance past the matched marker prefix (same byte length for ASCII).
+            const size_t raw_off = text.substr(line_start, line_end - line_start).find_first_not_of(" \t\r");
+            out_end = line_start + (raw_off == std::string_view::npos ? 0u : raw_off) + m.size();
+            return true;
+          }
+        }
+      }
+      line_start = (line_end >= text.size()) ? text.size() : (line_end + 1u);
+    }
+    return false;
+  }
+
+  // Extract structured worked examples + zero-shot (target_state, bare_ask) from either
+  // `style=ask` (examples embedded in `ask`) or `style=prefix` (examples embedded in `state`).
+  static FewShotContext extract_fewshot_context(std::string_view state, std::string_view ask) {
+    FewShotContext ctx;
+
+    // 1. style=ask: header or headerless Example block inside `ask`.
+    {
+      size_t hpos = std::string_view::npos;
+      std::string_view hdr;
+      if (find_fewshot_header(ask, /*include_compact=*/true, hpos, hdr)) {
+        const std::string_view body =
+            (hdr == "### Example") ? ask.substr(hpos) : ask.substr(hpos + hdr.size());
+        std::vector<FewShotExample> exs;
+        (void)parse_example_entries(body, /*strict_hoist=*/false, exs);
+        if (!exs.empty()) {
+          ctx.found = true;
+          ctx.bare_ask = std::string(trim_sv_ws(ask.substr(0u, hpos)));
+          ctx.target_state = std::string(state);
+          ctx.examples = std::move(exs);
+          return ctx;
+        }
+      } else {
+        const size_t ep = find_example_marker(ask, 0u, /*require_dot=*/false);
+        if (ep != std::string_view::npos) {
+          std::vector<FewShotExample> exs;
+          (void)parse_example_entries(ask.substr(ep), /*strict_hoist=*/false, exs);
+          if (!exs.empty()) {
+            ctx.found = true;
+            ctx.bare_ask = std::string(trim_sv_ws(ask.substr(0u, ep)));
+            ctx.target_state = std::string(state);
+            ctx.examples = std::move(exs);
+            return ctx;
+          }
+        }
+      }
+    }
+
+    // 2. style=prefix: header or headerless Example block inside `state`, followed by target.
+    {
+      size_t hpos = std::string_view::npos;
+      std::string_view hdr;
+      size_t body_start = std::string_view::npos;
+      size_t pre_end = 0u;
+      if (find_fewshot_header(state, /*include_compact=*/true, hpos, hdr)) {
+        body_start = (hdr == "### Example") ? hpos : (hpos + hdr.size());
+        pre_end = hpos;
+      } else {
+        const size_t ep = find_example_marker(state, 0u, /*require_dot=*/false);
+        if (ep != std::string_view::npos) {
+          body_start = ep;
+          pre_end = ep;
+        }
+      }
+      if (body_start != std::string_view::npos) {
+        size_t tpos = std::string_view::npos;
+        size_t tend = std::string_view::npos;
+        std::vector<FewShotExample> exs;
+        std::string_view target_sv;
+        if (find_target_split_marker(state, body_start, tpos, tend)) {
+          (void)parse_example_entries(state.substr(body_start, tpos - body_start),
+                                      /*strict_hoist=*/false, exs);
+          target_sv = trim_sv_ws(state.substr(tend));
+        } else {
+          const size_t end_rel =
+              parse_example_entries(state.substr(body_start), /*strict_hoist=*/false, exs);
+          if (!exs.empty() && body_start + end_rel < state.size()) {
+            target_sv = trim_sv_ws(state.substr(body_start + end_rel));
+          }
+        }
+        if (!exs.empty() && !target_sv.empty()) {
+          ctx.found = true;
+          const std::string_view trimmed_ask = trim_sv_ws(ask);
+          ctx.bare_ask = trimmed_ask.empty() ? std::string(trim_sv_ws(state.substr(0u, pre_end)))
+                                             : std::string(trimmed_ask);
+          ctx.target_state = std::string(target_sv);
+          ctx.examples = std::move(exs);
+          return ctx;
+        }
+      }
+    }
+
+    return ctx;
+  }
+
+  static int match_option_key(std::string_view raw_label,
+                              const std::vector<std::string>& keys) {
+    const std::string_view trimmed = trim_sv_ws(raw_label);
+    if (trimmed.empty()) return -1;
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      if (keys[i] == trimmed) return static_cast<int>(i);
+    }
+    const std::string low = ascii_lower(trimmed);
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      if (ascii_lower(trim_sv_ws(keys[i])) == low) return static_cast<int>(i);
+    }
+    return -1;
+  }
+
+  static std::vector<double> center_f64(std::vector<double> v) {
+    if (v.empty()) return v;
+    double mean = 0.0;
+    for (double x : v) mean += x;
+    mean /= static_cast<double>(v.size());
+    for (double& x : v) x -= mean;
+    return v;
+  }
+
+  // Strictly convex K-variable Sinkhorn/Platt calibration bias on zero-shot support logits:
+  //   b* = argmin_{sum b = 0} -(1/M) sum_m log softmax(z_m + b)_{y_m} + lam * ||b||_2^2
+  // 200 steps of zero-sum projected gradient descent (lr = 0.25, stability-clamped for large lam).
+  static std::vector<double> solve_convex_support_bias(
+      const std::vector<std::vector<double>>& z_support,
+      const std::vector<size_t>& y_support,
+      size_t num_classes,
+      double lam) {
+    if (num_classes == 0u || z_support.empty() || z_support.size() != y_support.size() ||
+        !std::isfinite(lam) || lam < 0.0) {
+      return std::vector<double>(num_classes, 0.0);
+    }
+    const size_t m_cnt = z_support.size();
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      if (z_support[m].size() != num_classes || y_support[m] >= num_classes) {
+        return std::vector<double>(num_classes, 0.0);
+      }
+      for (double v : z_support[m]) {
+        if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+      }
+    }
+    std::vector<double> b(num_classes, 0.0);
+    std::vector<double> grad(num_classes, 0.0);
+    std::vector<double> shifted(num_classes, 0.0);
+    std::vector<double> probs(num_classes, 0.0);
+    const double inv_m = 1.0 / static_cast<double>(m_cnt);
+    const double step_lr = std::min(0.25, 1.0 / (0.5 + 2.0 * lam + 1e-6));
+    for (int step = 0; step < 200; ++step) {
+      std::fill(grad.begin(), grad.end(), 0.0);
+      for (size_t m = 0u; m < m_cnt; ++m) {
+        double mx = -std::numeric_limits<double>::infinity();
+        for (size_t c = 0u; c < num_classes; ++c) {
+          const double s = z_support[m][c] + b[c];
+          shifted[c] = s;
+          if (s > mx) mx = s;
+        }
+        double sum_exp = 0.0;
+        for (size_t c = 0u; c < num_classes; ++c) {
+          const double e = std::exp(shifted[c] - mx);
+          probs[c] = e;
+          sum_exp += e;
+        }
+        if (!std::isfinite(sum_exp) || sum_exp <= 0.0) {
+          return std::vector<double>(num_classes, 0.0);
+        }
+        const double inv_s = 1.0 / sum_exp;
+        for (size_t c = 0u; c < num_classes; ++c) {
+          grad[c] += probs[c] * inv_s;
+        }
+        grad[y_support[m]] -= 1.0;
+      }
+      double sum_b = 0.0;
+      for (size_t c = 0u; c < num_classes; ++c) {
+        b[c] -= step_lr * (grad[c] * inv_m + 2.0 * lam * b[c]);
+        if (!std::isfinite(b[c])) return std::vector<double>(num_classes, 0.0);
+        sum_b += b[c];
+      }
+      const double mean_b = sum_b / static_cast<double>(num_classes);
+      for (double& v : b) v -= mean_b;
+    }
+    return b;
+  }
+
+  static constexpr size_t kKernelRidgeMaxSupport = 64u;
+
+  // Closed-form centered/L2-normalized Kernel Ridge Prototype over final decision-token hidden
+  // states (M <= 64, Gaussian elimination with partial pivoting; zero-centered output logits).
+  static std::vector<double> solve_kernel_ridge_prototype(
+      const std::vector<std::vector<float>>& support_h,
+      const std::vector<size_t>& support_y,
+      const std::vector<float>& target_h,
+      size_t num_classes,
+      double mu = 0.25) {
+    if (num_classes == 0u || support_h.empty() || support_h.size() > kKernelRidgeMaxSupport ||
+        support_h.size() != support_y.size() || target_h.empty() ||
+        !std::isfinite(mu) || mu <= 0.0) {
+      return std::vector<double>(num_classes, 0.0);
+    }
+    const size_t m_cnt = support_h.size();
+    const size_t h_dim = target_h.size();
+    for (float v : target_h) {
+      if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+    }
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      if (support_h[m].size() != h_dim || support_y[m] >= num_classes) {
+        return std::vector<double>(num_classes, 0.0);
+      }
+      for (float v : support_h[m]) {
+        if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+      }
+    }
+
+    // 1. Center across support set to remove shared boilerplate / common-mode offset.
+    std::vector<double> mean_supp(h_dim, 0.0);
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      for (size_t d = 0u; d < h_dim; ++d) mean_supp[d] += static_cast<double>(support_h[m][d]);
+    }
+    const double inv_m = 1.0 / static_cast<double>(m_cnt);
+    for (double& v : mean_supp) v *= inv_m;
+
+    auto center_norm = [&](const std::vector<float>& raw, std::vector<double>& out) {
+      out.resize(h_dim);
+      double norm2 = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) {
+        const double c = static_cast<double>(raw[d]) - mean_supp[d];
+        out[d] = c;
+        norm2 += c * c;
+      }
+      const double inv_n = 1.0 / (std::sqrt(norm2) + 1e-6);
+      for (double& v : out) v *= inv_n;
+    };
+
+    std::vector<std::vector<double>> h_supp(m_cnt);
+    for (size_t m = 0u; m < m_cnt; ++m) center_norm(support_h[m], h_supp[m]);
+    std::vector<double> h_tgt;
+    center_norm(target_h, h_tgt);
+
+    // 2. Build (G + mu * I) and Y_onehot.
+    std::vector<double> mat(m_cnt * m_cnt, 0.0);
+    std::vector<double> rhs(m_cnt * num_classes, 0.0);
+    for (size_t i = 0u; i < m_cnt; ++i) {
+      rhs[i * num_classes + support_y[i]] = 1.0;
+      for (size_t j = i; j < m_cnt; ++j) {
+        double dot = 0.0;
+        for (size_t d = 0u; d < h_dim; ++d) dot += h_supp[i][d] * h_supp[j][d];
+        mat[i * m_cnt + j] = dot;
+        mat[j * m_cnt + i] = dot;
+      }
+      mat[i * m_cnt + i] += mu;
+    }
+
+    // 3. Gaussian elimination with partial pivoting on M x M system with K RHS columns.
+    for (size_t col = 0u; col < m_cnt; ++col) {
+      size_t piv = col;
+      double piv_abs = std::abs(mat[col * m_cnt + col]);
+      for (size_t row = col + 1u; row < m_cnt; ++row) {
+        const double cand = std::abs(mat[row * m_cnt + col]);
+        if (cand > piv_abs) {
+          piv_abs = cand;
+          piv = row;
+        }
+      }
+      if (!std::isfinite(piv_abs) || piv_abs < 1e-12) {
+        return std::vector<double>(num_classes, 0.0);
+      }
+      if (piv != col) {
+        for (size_t k = col; k < m_cnt; ++k) {
+          std::swap(mat[col * m_cnt + k], mat[piv * m_cnt + k]);
+        }
+        for (size_t c = 0u; c < num_classes; ++c) {
+          std::swap(rhs[col * num_classes + c], rhs[piv * num_classes + c]);
+        }
+      }
+      const double diag = mat[col * m_cnt + col];
+      for (size_t row = col + 1u; row < m_cnt; ++row) {
+        const double factor = mat[row * m_cnt + col] / diag;
+        mat[row * m_cnt + col] = 0.0;
+        for (size_t k = col + 1u; k < m_cnt; ++k) {
+          mat[row * m_cnt + k] -= factor * mat[col * m_cnt + k];
+        }
+        for (size_t c = 0u; c < num_classes; ++c) {
+          rhs[row * num_classes + c] -= factor * rhs[col * num_classes + c];
+        }
+      }
+    }
+    for (size_t row_rev = m_cnt; row_rev > 0u; --row_rev) {
+      const size_t row = row_rev - 1u;
+      const double diag = mat[row * m_cnt + row];
+      for (size_t c = 0u; c < num_classes; ++c) {
+        double sum = rhs[row * num_classes + c];
+        for (size_t k = row + 1u; k < m_cnt; ++k) {
+          sum -= mat[row * m_cnt + k] * rhs[k * num_classes + c];
+        }
+        const double val = sum / diag;
+        if (!std::isfinite(val)) return std::vector<double>(num_classes, 0.0);
+        rhs[row * num_classes + c] = val;
+      }
+    }
+
+    // 4. Score target s_ridge = A^T k(x) and center to zero mean.
+    std::vector<double> scores(num_classes, 0.0);
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      double km = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) km += h_tgt[d] * h_supp[m][d];
+      for (size_t c = 0u; c < num_classes; ++c) {
+        scores[c] += rhs[m * num_classes + c] * km;
+      }
+    }
+    scores = center_f64(std::move(scores));
+    for (double v : scores) {
+      if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+    }
+    return scores;
+  }
+
+  static bool hoist_fewshot_examples_to_prefix(std::string& state, std::string& ask) {
+    size_t hpos = std::string_view::npos;
+    std::string_view header;
+    if (!find_fewshot_header(ask, /*include_compact=*/false, hpos, header)) return false;
+
+    const std::string_view body = std::string_view(ask).substr(hpos + header.size());
+    std::vector<FewShotExample> parsed_exs;
+    (void)parse_example_entries(body, /*strict_hoist=*/true, parsed_exs);
+    if (parsed_exs.empty()) return false;
+
+    std::vector<std::pair<std::string, std::string>> exs;  // (answer, input)
+    exs.reserve(parsed_exs.size());
+    for (auto& ex : parsed_exs) exs.emplace_back(std::move(ex.label), std::move(ex.state));
     std::sort(exs.begin(), exs.end());
-    const std::string_view bare_ask = trim_sv(std::string_view(ask).substr(0, hpos));
+    const std::string_view bare_ask = trim_sv_ws(std::string_view(ask).substr(0, hpos));
     std::string prefix;
     if (!bare_ask.empty()) {
       prefix.append(bare_ask);
@@ -3057,33 +3521,78 @@ class NanoMmServer {
     return cfg_.compare_facts || engine_.has_compare_facts();
   }
 
+  struct Wave2ReadoutParams {
+    double choice_rev_margin{0.0};
+    double fewshot_debias_gamma{0.0};
+    double fewshot_zs_fuse{0.0};
+    double fewshot_ttt_lam{0.0};
+    double fewshot_ttt_ridge{0.0};
+    double fewshot_ttt_alpha{1.0};
+  };
+
+  [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
+    return {cfg_.choice_rev_margin, cfg_.fewshot_debias_gamma, cfg_.fewshot_zs_fuse,
+            cfg_.fewshot_ttt_lam,   cfg_.fewshot_ttt_ridge,    cfg_.fewshot_ttt_alpha};
+  }
+
   [[nodiscard]] bool parse_wave2_readout_params(const kps::keel::gemma4::JsonValue& root,
-                                                double& out_rev_margin,
-                                                double& out_debias_gamma,
+                                                Wave2ReadoutParams& out,
                                                 int& out_status,
                                                 std::string& out_err) const {
-    if (const auto* rv = root.get("choice_rev_margin"); rv && !rv->is_null()) {
+    auto parse_bounded = [&](std::string_view key, double& dst, double lo,
+                             std::optional<double> hi, const char* msg) -> bool {
+      const auto* v = root.get(key);
+      if (!v || v->is_null()) return true;
       double num = 0.0;
-      std::string rerr;
-      if (!parse_finite_json_f64(*rv, "choice_rev_margin", num, rerr) || num < 0.0 || num > 1.0) {
+      std::string perr;
+      if (!parse_finite_json_f64(*v, std::string(key), num, perr) || num < lo ||
+          (hi && num > *hi)) {
         out_status = 400;
-        out_err = "choice_rev_margin must be in [0.0, 1.0]";
+        out_err = msg;
         return false;
       }
-      out_rev_margin = num;
-    }
-    if (const auto* gv = root.get("fewshot_debias_gamma"); gv && !gv->is_null()) {
-      double num = 0.0;
-      std::string gerr;
-      if (!parse_finite_json_f64(*gv, "fewshot_debias_gamma", num, gerr) ||
-          num < 0.0 || num > 2.0) {
-        out_status = 400;
-        out_err = "fewshot_debias_gamma must be in [0.0, 2.0]";
-        return false;
-      }
-      out_debias_gamma = num;
-    }
+      dst = num;
+      return true;
+    };
+    if (!parse_bounded("choice_rev_margin", out.choice_rev_margin, 0.0, 1.0,
+                       "choice_rev_margin must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("fewshot_debias_gamma", out.fewshot_debias_gamma, 0.0, 2.0,
+                       "fewshot_debias_gamma must be in [0.0, 2.0]")) return false;
+    if (!parse_bounded("fewshot_zs_fuse", out.fewshot_zs_fuse, 0.0, 1.0,
+                       "fewshot_zs_fuse must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("fewshot_ttt_lam", out.fewshot_ttt_lam, 0.0, std::nullopt,
+                       "fewshot_ttt_lam must be finite and >= 0.0")) return false;
+    if (!parse_bounded("fewshot_ttt_ridge", out.fewshot_ttt_ridge, 0.0, std::nullopt,
+                       "fewshot_ttt_ridge must be finite and >= 0.0")) return false;
+    if (!parse_bounded("fewshot_ttt_alpha", out.fewshot_ttt_alpha, 0.0, std::nullopt,
+                       "fewshot_ttt_alpha must be finite and >= 0.0")) return false;
     out_status = 200;
+    return true;
+  }
+
+  // Forward System-1.5 think and Wave-2/TTT-Support overrides from /v1/systemone and
+  // /v1/decisions into the shared /v1/decide request JSON (validated here, re-validated there).
+  [[nodiscard]] bool append_forwarded_readout_params(const kps::keel::gemma4::JsonValue& root,
+                                                     std::string& body,
+                                                     int& out_status,
+                                                     std::string& out_err) const {
+    int32_t fwd_think_tokens = cfg_.default_think_tokens;
+    double fwd_think_margin = cfg_.default_think_margin;
+    if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, out_status, out_err)) {
+      return false;
+    }
+    Wave2ReadoutParams fwd_w2 = default_wave2_readout_params();
+    if (!parse_wave2_readout_params(root, fwd_w2, out_status, out_err)) {
+      return false;
+    }
+    body += ",\"think_tokens\":" + std::to_string(fwd_think_tokens) +
+            ",\"think_margin\":" + json_double(fwd_think_margin) +
+            ",\"choice_rev_margin\":" + json_double(fwd_w2.choice_rev_margin) +
+            ",\"fewshot_debias_gamma\":" + json_double(fwd_w2.fewshot_debias_gamma) +
+            ",\"fewshot_zs_fuse\":" + json_double(fwd_w2.fewshot_zs_fuse) +
+            ",\"fewshot_ttt_lam\":" + json_double(fwd_w2.fewshot_ttt_lam) +
+            ",\"fewshot_ttt_ridge\":" + json_double(fwd_w2.fewshot_ttt_ridge) +
+            ",\"fewshot_ttt_alpha\":" + json_double(fwd_w2.fewshot_ttt_alpha);
     return true;
   }
 
@@ -3105,7 +3614,45 @@ class NanoMmServer {
     return out;
   }
 
+  static std::vector<double> centered_log_softmax_scaled(const std::vector<double>& raw_logits,
+                                                         double t_eff) {
+    std::vector<double> scaled(raw_logits.size(), 0.0);
+    for (size_t i = 0u; i < raw_logits.size(); ++i) scaled[i] = raw_logits[i] / t_eff;
+    return center_f64(log_softmax_f64(scaled));
+  }
+
+  static std::string hash_cache_key(std::string_view raw) {
+    const auto dig = kps::keel::gemma4::sha256_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
+    return kps::keel::gemma4::sha256_to_hex(dig);
+  }
+
+  static void append_options_to_key(
+      std::string& raw,
+      const std::vector<std::pair<std::string, std::string>>& options) {
+    for (const auto& [k, d] : options) {
+      raw.push_back('\x1e');
+      raw.append(k);
+      raw.push_back('\x1d');
+      raw.append(d);
+    }
+  }
+
   static constexpr size_t kPriorCacheMaxEntries = 256u;
+  static constexpr size_t kSupportCacheMaxEntries = 1024u;
+
+  struct SupportCacheEntry {
+    std::vector<double> raw_logits;
+    double seat_tau{1.0};
+    std::vector<float> last_hidden;
+  };
+
+  struct TttSupportBranch {
+    bool applied{false};
+    size_t support_n{0u};
+    bool ridge_applied{false};
+    std::vector<double> z_branch;
+  };
 
   std::string make_prior_cache_key(
       std::string_view ask,
@@ -3120,15 +3667,185 @@ class NanoMmServer {
     raw.push_back(sandwich_ask ? '1' : '0');
     raw.push_back('\x1f');
     raw.append(ask);
-    for (const auto& [k, d] : options) {
-      raw.push_back('\x1e');
-      raw.append(k);
-      raw.push_back('\x1d');
-      raw.append(d);
+    append_options_to_key(raw, options);
+    return hash_cache_key(raw);
+  }
+
+  std::string make_support_cache_key(
+      std::string_view tenant_ns,
+      std::string_view ex_state,
+      std::string_view bare_ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      int32_t loop_passes,
+      bool sandwich_ask) const {
+    std::string raw;
+    raw.reserve(160u + tenant_ns.size() + ex_state.size() + bare_ask.size());
+    if (!tenant_ns.empty()) {
+      raw.append(tenant_ns);
+      raw.push_back('\x1b');
     }
-    const auto dig = kps::keel::gemma4::sha256_bytes(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
-    return kps::keel::gemma4::sha256_to_hex(dig);
+    raw += prompt_style_;
+    raw.push_back('\x1f');
+    raw += std::to_string(loop_passes);
+    raw.push_back(sandwich_ask ? '1' : '0');
+    raw.push_back(compare_facts_active() ? '1' : '0');
+    raw.push_back('\x1f');
+    raw.append(ex_state);
+    raw.push_back('\x1c');
+    raw.append(bare_ask);
+    append_options_to_key(raw, options);
+    return hash_cache_key(raw);
+  }
+
+  [[nodiscard]] bool get_or_eval_support_entry(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::string_view ex_state,
+      std::string_view bare_ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      int32_t loop_passes,
+      bool sandwich_ask,
+      const std::function<bool()>& transport_cancelled,
+      SupportCacheEntry& out_entry,
+      uint32_t& out_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_cached_tokens = 0u;
+    // Key by tenant namespace when authenticated/strict so private scopes stay isolated, while
+    // always caching pure stateless (logits, hidden) entries even on bidir/xval architectures.
+    const std::string_view tenant_ns =
+        (scope.authenticated || cfg_.require_authenticated_scope) ? scope_ns : std::string_view{};
+    const std::string key =
+        make_support_cache_key(tenant_ns, ex_state, bare_ask, options, loop_passes, sandwich_ask);
+    {
+      std::lock_guard<std::mutex> lk(support_cache_mu_);
+      if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
+        support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+        out_entry = it->second->second;
+        support_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+        out_status = 200;
+        return true;
+      }
+    }
+    ChoiceLmRawOut s_out;
+    ParsedMediaRequest empty_media;
+    if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, ex_state, bare_ask, options,
+                            empty_media, loop_passes, transport_cancelled, s_out, out_status,
+                            out_err, sandwich_ask, /*think_tokens=*/0, /*think_margin=*/0.0)) {
+      return false;
+    }
+    out_cached_tokens = s_out.cached_tokens;
+    out_entry.raw_logits = std::move(s_out.raw_logits);
+    out_entry.seat_tau = s_out.seat_tau;
+    out_entry.last_hidden = std::move(s_out.last_hidden);
+    support_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(support_cache_mu_);
+      if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
+        it->second->second = out_entry;
+        support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+      } else {
+        while (support_lru_list_.size() >= kSupportCacheMaxEntries) {
+          support_lru_map_.erase(support_lru_list_.back().first);
+          support_lru_list_.pop_back();
+        }
+        support_lru_list_.emplace_front(key, out_entry);
+        support_lru_map_.emplace(key, support_lru_list_.begin());
+      }
+    }
+    out_status = 200;
+    return true;
+  }
+
+  [[nodiscard]] bool eval_fewshot_ttt_branch(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      const FewShotContext& fs_ctx,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const std::vector<std::string>& orig_keys,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      bool sandwich_ask,
+      double t_eff,
+      const Wave2ReadoutParams& w2,
+      const std::function<bool()>& transport_cancelled,
+      TttSupportBranch& out_branch,
+      uint32_t& io_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_branch = {};
+    if (!fs_ctx.found || fs_ctx.target_state.empty() || options.empty() ||
+        orig_keys.size() != options.size()) {
+      out_status = 200;
+      return true;
+    }
+    ChoiceLmRawOut zs_out;
+    if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, fs_ctx.target_state,
+                            fs_ctx.bare_ask, options, media, loop_passes, transport_cancelled,
+                            zs_out, out_status, out_err, sandwich_ask, /*think_tokens=*/0,
+                            /*think_margin=*/0.0)) {
+      return false;
+    }
+    io_cached_tokens += zs_out.cached_tokens;
+    out_branch.z_branch = centered_log_softmax_scaled(zs_out.raw_logits, t_eff);
+    out_branch.applied = true;
+
+    if (w2.fewshot_ttt_lam > 0.0) {
+      std::vector<std::pair<const FewShotExample*, size_t>> matched;
+      matched.reserve(fs_ctx.examples.size());
+      for (const auto& ex : fs_ctx.examples) {
+        const int idx = match_option_key(ex.label, orig_keys);
+        if (idx >= 0) matched.emplace_back(&ex, static_cast<size_t>(idx));
+      }
+      if (matched.size() >= 2u) {
+        const bool want_ridge =
+            (w2.fewshot_ttt_ridge > 0.0 && matched.size() <= kKernelRidgeMaxSupport &&
+             !zs_out.last_hidden.empty());
+        std::vector<std::vector<double>> z_supp;
+        std::vector<size_t> y_supp;
+        std::vector<std::vector<float>> h_supp;
+        z_supp.reserve(matched.size());
+        y_supp.reserve(matched.size());
+        if (want_ridge) h_supp.reserve(matched.size());
+        bool h_dims_ok = want_ridge;
+        const size_t h_dim = zs_out.last_hidden.size();
+        for (const auto& [ex_ptr, y_idx] : matched) {
+          SupportCacheEntry entry;
+          uint32_t s_cached = 0u;
+          if (!get_or_eval_support_entry(scope, scope_ns, allow_shared_cache, ex_ptr->state,
+                                         fs_ctx.bare_ask, options, loop_passes, sandwich_ask,
+                                         transport_cancelled, entry, s_cached, out_status,
+                                         out_err)) {
+            return false;
+          }
+          io_cached_tokens += s_cached;
+          z_supp.push_back(centered_log_softmax_scaled(entry.raw_logits, t_eff));
+          y_supp.push_back(y_idx);
+          if (want_ridge) {
+            if (entry.last_hidden.size() != h_dim) h_dims_ok = false;
+            h_supp.push_back(std::move(entry.last_hidden));
+          }
+        }
+        const auto b_star = solve_convex_support_bias(z_supp, y_supp, options.size(),
+                                                      w2.fewshot_ttt_lam);
+        for (size_t i = 0u; i < out_branch.z_branch.size() && i < b_star.size(); ++i) {
+          out_branch.z_branch[i] += w2.fewshot_ttt_alpha * b_star[i];
+        }
+        out_branch.support_n = matched.size();
+        if (h_dims_ok) {
+          const auto s_ridge = solve_kernel_ridge_prototype(
+              h_supp, y_supp, zs_out.last_hidden, options.size(), 0.25);
+          for (size_t i = 0u; i < out_branch.z_branch.size() && i < s_ridge.size(); ++i) {
+            out_branch.z_branch[i] += w2.fewshot_ttt_ridge * s_ridge[i];
+          }
+          out_branch.ridge_applied = true;
+        }
+      }
+    }
+    out_status = 200;
+    return true;
   }
 
   [[nodiscard]] bool get_or_eval_fewshot_prior(
@@ -4345,13 +5062,11 @@ class NanoMmServer {
         return error_result(tk_status, tk_err, "invalid_request_error");
       }
     }
-    double req_choice_rev_margin = cfg_.choice_rev_margin;
-    double req_fewshot_debias_gamma = cfg_.fewshot_debias_gamma;
+    Wave2ReadoutParams req_w2 = default_wave2_readout_params();
     {
       int w2_status = 200;
       std::string w2_err;
-      if (!parse_wave2_readout_params(root, req_choice_rev_margin, req_fewshot_debias_gamma,
-                                      w2_status, w2_err)) {
+      if (!parse_wave2_readout_params(root, req_w2, w2_status, w2_err)) {
         return error_result(w2_status, w2_err, "invalid_request_error");
       }
     }
@@ -4554,6 +5269,7 @@ class NanoMmServer {
       size_t eff_perms{1u};
       std::vector<size_t> shifts;
       std::vector<std::pair<std::string, std::string>> pairs_orig;
+      FewShotContext fs_split;
 
       // Score / Urgency fields
       std::vector<std::string> levels;
@@ -4675,11 +5391,15 @@ class NanoMmServer {
             pairs.emplace_back(label, glosses[i]);
           }
           std::string eff_ask = pq.ask;
+          if (req_w2.fewshot_zs_fuse > 0.0) {
+            pq.fs_split = extract_fewshot_context(eff_state, eff_ask);
+          }
           (void)hoist_fewshot_examples_to_prefix(eff_state, eff_ask);
           const bool eff_sandwich = should_sandwich_ask(
               cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
           pq.eff_perms = resolve_effective_choice_perms(req_choice_perms, pq.keys.size());
-          if (req_fewshot_debias_gamma > 0.0) {
+          if (req_w2.fewshot_debias_gamma > 0.0 ||
+              (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found)) {
             pq.pairs_orig = pairs;
           }
           if (pq.eff_perms <= 1u) {
@@ -4870,6 +5590,7 @@ class NanoMmServer {
         double perm_agree_rate = 1.0;
         bool rev_avg_applied = false;
         bool fewshot_debias_applied = false;
+        TttSupportBranch ttt_branch;
 
         if (pq.kind == PrepKind::ChoiceProfileRoute) {
           std::array<std::vector<double>, 5> gp;
@@ -4936,8 +5657,8 @@ class NanoMmServer {
           probs = softmax_f64(logits);
 
           // Selective T=1 option-reversal averaging when margin is narrow.
-          if (pq.keys.size() >= 2u && req_choice_rev_margin > 0.0 &&
-              top1_top2_gap(probs) < req_choice_rev_margin) {
+          if (pq.keys.size() >= 2u && req_w2.choice_rev_margin > 0.0 &&
+              top1_top2_gap(probs) < req_w2.choice_rev_margin) {
             std::vector<std::pair<std::string, std::string>> rev_opts(
                 orig_item.options.rbegin(), orig_item.options.rend());
             ChoiceLmRawOut rev_out;
@@ -4969,7 +5690,7 @@ class NanoMmServer {
           }
 
           // Cached contextual calibration for few-shot prompts.
-          if (req_fewshot_debias_gamma > 0.0 &&
+          if (req_w2.fewshot_debias_gamma > 0.0 &&
               (has_fewshot_markers(orig_item.state) || has_fewshot_markers(orig_item.ask))) {
             std::vector<double> z_prior;
             int pr_st = 200;
@@ -4986,12 +5707,34 @@ class NanoMmServer {
             for (size_t i = 0u; i < z_prior.size(); ++i) z_prior_scaled[i] = z_prior[i] / t_eff;
             const auto log_p_prior = log_softmax_f64(z_prior_scaled);
             for (size_t i = 0u; i < logits.size() && i < log_p_prior.size(); ++i) {
-              logits[i] -= req_fewshot_debias_gamma * log_p_prior[i];
+              logits[i] -= req_w2.fewshot_debias_gamma * log_p_prior[i];
             }
             fewshot_debias_applied = true;
           }
 
-          if (rev_avg_applied || fewshot_debias_applied) {
+          // TTT-Support: ZS/FS de-dilution + convex support bias b* + Kernel Ridge Prototype.
+          if (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found) {
+            int ttt_st = 200;
+            std::string ttt_err;
+            const auto& ttt_opts = pq.pairs_orig.empty() ? orig_item.options : pq.pairs_orig;
+            if (!eval_fewshot_ttt_branch(
+                    scope, scope_ns, allow_shared_cache, pq.fs_split, ttt_opts, pq.keys,
+                    parsed_media, loop_passes, orig_item.sandwich_ask, t_eff, req_w2,
+                    http_req.transport_cancelled, ttt_branch, total_cached, ttt_st, ttt_err)) {
+              if (ttt_st == 503) return busy_result();
+              return error_result(ttt_st, ttt_err,
+                                  ttt_st == 499 ? "request_cancelled" : "engine_error");
+            }
+            if (ttt_branch.applied && ttt_branch.z_branch.size() == logits.size()) {
+              const auto z_fs = center_f64(log_softmax_f64(logits));
+              for (size_t i = 0u; i < logits.size(); ++i) {
+                logits[i] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs[i] +
+                            req_w2.fewshot_zs_fuse * ttt_branch.z_branch[i];
+              }
+            }
+          }
+
+          if (rev_avg_applied || fewshot_debias_applied || ttt_branch.applied) {
             probs = softmax_f64(logits);
           }
           for (size_t i = 1; i < probs.size(); ++i) {
@@ -5004,7 +5747,7 @@ class NanoMmServer {
           const double t_eff = std::max(pq.t_call.value_or(t_seat), 1e-3);
           reported_t = t_eff;
           std::vector<double> log_p_prior;
-          if (req_fewshot_debias_gamma > 0.0 &&
+          if (req_w2.fewshot_debias_gamma > 0.0 &&
               (has_fewshot_markers(orig_item.state) || has_fewshot_markers(orig_item.ask))) {
             std::vector<double> z_prior;
             int pr_st = 200;
@@ -5022,6 +5765,19 @@ class NanoMmServer {
             log_p_prior = log_softmax_f64(z_prior_scaled);
             fewshot_debias_applied = true;
           }
+          if (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found) {
+            int ttt_st = 200;
+            std::string ttt_err;
+            const auto& ttt_opts = pq.pairs_orig.empty() ? orig_item.options : pq.pairs_orig;
+            if (!eval_fewshot_ttt_branch(
+                    scope, scope_ns, allow_shared_cache, pq.fs_split, ttt_opts, pq.keys,
+                    parsed_media, loop_passes, orig_item.sandwich_ask, t_eff, req_w2,
+                    http_req.transport_cancelled, ttt_branch, total_cached, ttt_st, ttt_err)) {
+              if (ttt_st == 503) return busy_result();
+              return error_result(ttt_st, ttt_err,
+                                  ttt_st == 499 ? "request_cancelled" : "engine_error");
+            }
+          }
           std::vector<std::vector<double>> unrot_probs;
           unrot_probs.reserve(pq.shifts.size());
           for (size_t p = 0; p < pq.shifts.size(); ++p) {
@@ -5038,9 +5794,17 @@ class NanoMmServer {
                 }
               }
               if (fewshot_debias_applied && orig_idx < log_p_prior.size()) {
-                z -= req_fewshot_debias_gamma * log_p_prior[orig_idx];
+                z -= req_w2.fewshot_debias_gamma * log_p_prior[orig_idx];
               }
               rot_logits[j] = z;
+            }
+            if (ttt_branch.applied && ttt_branch.z_branch.size() == pq.keys.size()) {
+              const auto z_fs_rot = center_f64(log_softmax_f64(rot_logits));
+              for (size_t j = 0u; j < pq.keys.size(); ++j) {
+                const size_t orig_idx = (j + pq.shifts[p]) % pq.keys.size();
+                rot_logits[j] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs_rot[j] +
+                                req_w2.fewshot_zs_fuse * ttt_branch.z_branch[orig_idx];
+              }
             }
             unrot_probs.push_back(unrotate_vector_cyclic(softmax_f64(rot_logits), pq.shifts[p]));
           }
@@ -5076,6 +5840,15 @@ class NanoMmServer {
         }
         if (fewshot_debias_applied) {
           answers_json += ",\"fewshot_debias_applied\":true";
+        }
+        if (ttt_branch.applied) {
+          answers_json += ",\"fewshot_zs_fuse_applied\":true";
+          if (ttt_branch.support_n >= 2u) {
+            answers_json += ",\"fewshot_ttt_support_n\":" + std::to_string(ttt_branch.support_n);
+          }
+          if (ttt_branch.ridge_applied) {
+            answers_json += ",\"fewshot_ttt_ridge_applied\":true";
+          }
         }
         if (profile_route) {
           answers_json += ",\"profile_route\":true,\"profile_attr\":" +
@@ -5294,6 +6067,13 @@ class NanoMmServer {
   std::unordered_map<std::string,
                      std::list<std::pair<std::string, std::vector<double>>>::iterator>
       prior_lru_map_;
+  mutable std::mutex support_cache_mu_;
+  std::list<std::pair<std::string, SupportCacheEntry>> support_lru_list_;
+  std::unordered_map<std::string,
+                     std::list<std::pair<std::string, SupportCacheEntry>>::iterator>
+      support_lru_map_;
+  std::atomic<uint64_t> support_cache_hits_{0u};
+  std::atomic<uint64_t> support_cache_misses_{0u};
   kps::keel::gemma4::IngestToolRegistry ingest_tools_;
 
   std::string prompt_style_{"base"};

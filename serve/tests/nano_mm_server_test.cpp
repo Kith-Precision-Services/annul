@@ -4786,6 +4786,334 @@ void test_wave2_commas_units_years_delta_and_k40() {
   std::filesystem::remove_all(k40_plain_dir);
   std::printf("[PASS] test_wave2_commas_units_years_delta_and_k40\n");
 }
+
+void test_fewshot_ttt_support_and_kernel_ridge() {
+  // (a) Unit test: solve_convex_support_bias
+  {
+    const std::vector<std::vector<double>> z_supp = {
+        {3.0, -1.5, -1.5},
+        {3.0, -1.5, -1.5},
+        {3.0, -1.5, -1.5},
+    };
+    const std::vector<size_t> y_supp = {1u, 2u, 1u};
+    const auto b1 = NanoMmServer::solve_convex_support_bias(z_supp, y_supp, 3u, 0.15);
+    const auto b2 = NanoMmServer::solve_convex_support_bias(z_supp, y_supp, 3u, 0.15);
+    assert(b1.size() == 3u && b1 == b2);  // deterministic
+    double sum_b = 0.0;
+    for (double v : b1) {
+      assert(std::isfinite(v));
+      sum_b += v;
+    }
+    assert(std::abs(sum_b) < 1e-12);  // zero-sum constraint
+    assert(b1[1] > b1[2] && b1[2] > b1[0] && b1[0] < 0.0);
+
+    // Verify average log-likelihood on support strictly improves.
+    auto avg_nll = [&](const std::vector<double>& b) {
+      double nll = 0.0;
+      for (size_t m = 0u; m < z_supp.size(); ++m) {
+        double mx = -1e300;
+        for (size_t c = 0u; c < 3u; ++c) mx = std::max(mx, z_supp[m][c] + b[c]);
+        double s = 0.0;
+        for (size_t c = 0u; c < 3u; ++c) s += std::exp(z_supp[m][c] + b[c] - mx);
+        nll -= (z_supp[m][y_supp[m]] + b[y_supp[m]] - mx - std::log(s));
+      }
+      return nll / static_cast<double>(z_supp.size());
+    };
+    assert(avg_nll(b1) < avg_nll({0.0, 0.0, 0.0}) - 0.5);
+
+    // Stability with large lam and NaN guard.
+    const auto b_big = NanoMmServer::solve_convex_support_bias(z_supp, y_supp, 3u, 10.0);
+    for (double v : b_big) assert(std::isfinite(v));
+    assert(std::abs(b_big[1]) < std::abs(b1[1]));
+    const auto b_nan = NanoMmServer::solve_convex_support_bias(
+        {{std::numeric_limits<double>::quiet_NaN(), 0.0}}, {0u}, 2u, 0.1);
+    assert(b_nan[0] == 0.0 && b_nan[1] == 0.0);
+  }
+
+  // (b) Unit test: solve_kernel_ridge_prototype orthogonal subspace separation under huge boilerplate.
+  {
+    constexpr size_t kDim = 8u;
+    auto make_vec = [](size_t axis, float amp, float noise_axis, float noise) {
+      std::vector<float> v(kDim, 0.0f);
+      v[0] = 1000.0f;  // huge shared boilerplate dominating raw cosine similarity (>0.9999)
+      v[axis] = amp;
+      v[noise_axis] += noise;
+      return v;
+    };
+    const std::vector<std::vector<float>> h_supp = {
+        make_vec(1u, 1.0f, 4u, 0.05f),
+        make_vec(1u, 0.9f, 5u, -0.05f),
+        make_vec(2u, 1.0f, 5u, 0.05f),
+        make_vec(2u, 0.9f, 6u, -0.05f),
+        make_vec(3u, 1.0f, 6u, 0.05f),
+        make_vec(3u, 0.9f, 7u, -0.05f),
+    };
+    const std::vector<size_t> y_supp = {0u, 0u, 1u, 1u, 2u, 2u};
+    for (size_t cls = 0u; cls < 3u; ++cls) {
+      const auto tgt = make_vec(cls + 1u, 1.0f, 4u, 0.0f);
+      const auto s = NanoMmServer::solve_kernel_ridge_prototype(h_supp, y_supp, tgt, 3u, 0.25);
+      assert(s.size() == 3u);
+      double sum_s = 0.0;
+      for (double v : s) {
+        assert(std::isfinite(v));
+        sum_s += v;
+      }
+      assert(std::abs(sum_s) < 1e-12);
+      for (size_t other = 0u; other < 3u; ++other) {
+        if (other != cls) assert(s[cls] > s[other] + 0.5);
+      }
+    }
+    // Over-limit M > 64 and mismatched dimension fail safely to zeros.
+    std::vector<std::vector<float>> h_many(65u, std::vector<float>(kDim, 1.0f));
+    std::vector<size_t> y_many(65u, 0u);
+    const auto s_many = NanoMmServer::solve_kernel_ridge_prototype(h_many, y_many, h_many[0], 3u);
+    assert(s_many[0] == 0.0 && s_many[1] == 0.0 && s_many[2] == 0.0);
+    const auto s_bad =
+        NanoMmServer::solve_kernel_ridge_prototype(h_supp, y_supp, std::vector<float>(4u, 1.0f), 3u);
+    assert(s_bad[0] == 0.0 && s_bad[1] == 0.0 && s_bad[2] == 0.0);
+  }
+
+  // (c) Parser checks: style=ask (compact & DecideBench), style=prefix (marker & blank-line), key matching.
+  {
+    assert(!NanoMmServer::extract_fewshot_context("plain state", "plain ask?").found);
+    const auto c_ask = NanoMmServer::extract_fewshot_context(
+        "TARGET_STATE",
+        "Pick tier.\n\nExamples:\nExample 1: small issue Answer: alpha\n"
+        "Example 2: huge outage Answer: Beta\nExample 3: bogus Answer: unknown_key");
+    assert(c_ask.found && c_ask.bare_ask == "Pick tier." && c_ask.target_state == "TARGET_STATE");
+    assert(c_ask.examples.size() == 3u);
+    assert(c_ask.examples[0].state == "small issue" && c_ask.examples[0].label == "alpha");
+    assert(c_ask.examples[1].state == "huge outage" && c_ask.examples[1].label == "Beta");
+    const std::vector<std::string> keys = {"alpha", "beta", "gamma"};
+    assert(NanoMmServer::match_option_key(c_ask.examples[0].label, keys) == 0);
+    assert(NanoMmServer::match_option_key(c_ask.examples[1].label, keys) == 1);  // case-insensitive
+    assert(NanoMmServer::match_option_key("  gamma \n", keys) == 2);              // trimmed fallback
+    assert(NanoMmServer::match_option_key(c_ask.examples[2].label, keys) == -1);
+
+    const std::string db_hdr =
+        "Solved examples of this decision (the inputs below are not the input to decide):";
+    std::string st_p = "TARGET_ROW";
+    std::string ask_p = "Classify.\n\n" + db_hdr +
+                        "\n\nExample 1.\nInput: row one\nAnswer: alpha"
+                        "\n\nExample 2.\nInput: row two\nAnswer: beta";
+    const auto c_pre_hoist = NanoMmServer::extract_fewshot_context(st_p, ask_p);
+    assert(c_pre_hoist.found && c_pre_hoist.examples.size() == 2u);
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_p, ask_p));
+    const auto c_post_hoist = NanoMmServer::extract_fewshot_context(st_p, ask_p);
+    assert(c_post_hoist.found && c_post_hoist.bare_ask == "Classify." &&
+           c_post_hoist.target_state == "TARGET_ROW" && c_post_hoist.examples.size() == 2u);
+
+    const auto c_prefix_bare = NanoMmServer::extract_fewshot_context(
+        "Examples:\nExample 1: ok Answer: alpha\nExample 2: fail Answer: beta\n\nLIVE_INPUT",
+        "Route.");
+    assert(c_prefix_bare.found && c_prefix_bare.bare_ask == "Route." &&
+           c_prefix_bare.target_state == "LIVE_INPUT" && c_prefix_bare.examples.size() == 2u);
+  }
+
+  // (d) End-to-end synthetic server test: bit-for-bit off, active TTT-Support + LRU cache hits, all 3 endpoints.
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const auto dir = std::filesystem::temp_directory_path() / "annul_wave2_ttt_support";
+  write_synth_mm_bundle(dir, cfg, {});
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto check_probs_sum_one = [](const kps::keel::gemma4::JsonValue* probs_obj) {
+    assert(probs_obj && probs_obj->as_object());
+    double sum = 0.0;
+    for (const auto& [k, v] : *probs_obj->as_object()) {
+      (void)k;
+      const double p = *v.as_number();
+      assert(std::isfinite(p) && p >= 0.0 && p <= 1.0);
+      sum += p;
+    }
+    assert(std::abs(sum - 1.0) < 1e-5);
+  };
+  auto check_probs_arr_sum_one = [](const kps::keel::gemma4::JsonValue* probs_arr) {
+    assert(probs_arr && probs_arr->as_array());
+    double sum = 0.0;
+    for (const auto& item : *probs_arr->as_array()) {
+      const double p = item.get_f64("probability").value_or(-1.0);
+      assert(std::isfinite(p) && p >= 0.0 && p <= 1.0);
+      sum += p;
+    }
+    assert(std::abs(sum - 1.0) < 1e-5);
+  };
+
+  const std::string ex_block =
+      R"(Classify ticket.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: minor typo in footer\nAnswer: alpha\n\nExample 2.\nInput: checkout failing for everyone\nAnswer: Beta\n\nExample 3.\nInput: intermittent latency spike\nAnswer: gamma)";
+
+  // 1. Default flags (all 0.0) match explicit zeros bit-for-bit.
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+    const std::string h = srv.health_json();
+    assert(h.find("\"fewshot_zs_fuse\":0") != std::string::npos);
+    assert(h.find("\"fewshot_ttt_lam\":0") != std::string::npos);
+    assert(h.find("\"fewshot_ttt_ridge\":0") != std::string::npos);
+    assert(h.find("\"fewshot_ttt_alpha\":1") != std::string::npos);
+
+    HttpRequest r_def;
+    r_def.method = "POST";
+    r_def.target = "/v1/decide";
+    r_def.body = R"({"state":"database timeout on login","questions":{"q1":{"type":"choice","ask":")" +
+                 ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp_def = srv.handle_decide_request(std::move(r_def));
+    assert(resp_def.http_status == 200);
+
+    HttpRequest r_zero;
+    r_zero.method = "POST";
+    r_zero.target = "/v1/decide";
+    r_zero.body =
+        R"({"state":"database timeout on login","fewshot_zs_fuse":0.0,"fewshot_ttt_lam":0.0,"fewshot_ttt_ridge":0.0,"fewshot_ttt_alpha":1.0,"questions":{"q1":{"type":"choice","ask":")" +
+        ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp_zero = srv.handle_decide_request(std::move(r_zero));
+    assert(resp_zero.http_status == 200);
+
+    const auto j_def = parse_or_die(resp_def.body);
+    const auto j_zero = parse_or_die(resp_zero.body);
+    assert(!j_def.get("answers")->get("q1")->get("fewshot_zs_fuse_applied"));
+    assert(j_def.get("answers")->get("q1")->get_str("choice") ==
+           j_zero.get("answers")->get("q1")->get_str("choice"));
+    const auto* p_def = j_def.get("answers")->get("q1")->get("probabilities")->as_object();
+    const auto* p_zero = j_zero.get("answers")->get("q1")->get("probabilities")->as_object();
+    for (const auto& [k, v] : *p_def) {
+      assert(*v.as_number() == *p_zero->at(k).as_number());  // bit-for-bit identical!
+    }
+    assert(srv.support_cache_size() == 0u);
+  }
+
+  // 2. Active server flags: cache misses once per unique example, hits on repeats, works across all 3 endpoints.
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = dir.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.fewshot_zs_fuse = 0.5;
+    scfg.fewshot_ttt_lam = 0.15;
+    scfg.fewshot_ttt_ridge = 2.0;
+    scfg.fewshot_ttt_alpha = 1.0;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+    const std::string h = srv.health_json();
+    assert(h.find("\"fewshot_zs_fuse\":0.5") != std::string::npos);
+    assert(h.find("\"fewshot_ttt_lam\":0.15") != std::string::npos);
+    assert(h.find("\"fewshot_ttt_ridge\":2") != std::string::npos);
+    assert(h.find("\"fewshot_ttt_alpha\":1") != std::string::npos);
+
+    // /v1/decide call 1 (populates 3 support cache entries).
+    HttpRequest r1;
+    r1.method = "POST";
+    r1.target = "/v1/decide";
+    r1.body = R"({"state":"database timeout on login","questions":{"q1":{"type":"choice","ask":")" +
+              ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp1 = srv.handle_decide_request(std::move(r1));
+    assert(resp1.http_status == 200);
+    const auto j1 = parse_or_die(resp1.body);
+    const auto* a1 = j1.get("answers")->get("q1");
+    assert(a1->get_bool("fewshot_zs_fuse_applied").value_or(false));
+    assert(a1->get_i64("fewshot_ttt_support_n").value_or(0) == 3);
+    assert(a1->get_bool("fewshot_ttt_ridge_applied").value_or(false));
+    check_probs_sum_one(a1->get("probabilities"));
+    assert(srv.support_cache_size() == 3u);
+    assert(srv.support_cache_misses() == 3u && srv.support_cache_hits() == 0u);
+
+    // /v1/decide call 2 (different target, same 3 examples -> 3 cache hits, 0 new misses).
+    HttpRequest r2;
+    r2.method = "POST";
+    r2.target = "/v1/decide";
+    r2.body = R"({"state":"billing page returns 500","questions":{"q1":{"type":"choice","ask":")" +
+              ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp2 = srv.handle_decide_request(std::move(r2));
+    assert(resp2.http_status == 200);
+    const auto j2 = parse_or_die(resp2.body);
+    check_probs_sum_one(j2.get("answers")->get("q1")->get("probabilities"));
+    assert(srv.support_cache_size() == 3u);
+    assert(srv.support_cache_misses() == 3u && srv.support_cache_hits() == 3u);
+
+    // /v1/decide with choice_perms=2 also hits the same 3 cached support entries.
+    HttpRequest r_perm;
+    r_perm.method = "POST";
+    r_perm.target = "/v1/decide";
+    r_perm.body =
+        R"({"state":"cache eviction loop","choice_perms":2,"questions":{"q1":{"type":"choice","ask":")" +
+        ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
+    const auto resp_perm = srv.handle_decide_request(std::move(r_perm));
+    assert(resp_perm.http_status == 200);
+    const auto jp = parse_or_die(resp_perm.body);
+    assert(jp.get("answers")->get("q1")->get_bool("fewshot_zs_fuse_applied").value_or(false));
+    check_probs_sum_one(jp.get("answers")->get("q1")->get("probabilities"));
+    assert(srv.support_cache_size() == 3u && srv.support_cache_hits() == 6u);
+
+    // /v1/decisions and /v1/systemone share the exact same TTT-Support pipeline & cache.
+    HttpRequest r_dec;
+    r_dec.method = "POST";
+    r_dec.target = "/v1/decisions";
+    r_dec.body =
+        R"({"input":"search bar slow","questions":[{"type":"choice","name":"q1","instructions":")" +
+        ex_block +
+        R"(","choices":[{"value":"alpha"},{"value":"beta"},{"value":"gamma"}]}]})";
+    const auto resp_dec = srv.handle_decisions_request(std::move(r_dec));
+    assert(resp_dec.http_status == 200);
+    const auto jd = parse_or_die(resp_dec.body);
+    check_probs_arr_sum_one((*jd.get("answers")->as_array())[0].get("probabilities"));
+    // Empty option descriptions produce distinct cache keys from array-style criteria.
+    assert(srv.support_cache_size() == 6u && srv.support_cache_misses() == 6u &&
+           srv.support_cache_hits() == 6u);
+
+    HttpRequest r_sys;
+    r_sys.method = "POST";
+    r_sys.target = "/v1/systemone";
+    r_sys.body =
+        R"({"state":"api gateway 502","questions":{"q1":{"type":"choice","instructions":")" +
+        ex_block + R"(","criteria":{"alpha":"","beta":"","gamma":""}}}})";
+    const auto resp_sys = srv.handle_systemone_request(std::move(r_sys));
+    assert(resp_sys.http_status == 200);
+    const auto js = parse_or_die(resp_sys.body);
+    check_probs_sum_one(js.get("answers")->get("q1")->get("probabilities"));
+    // /v1/systemone shares the exact same empty-description cache entries populated by /v1/decisions.
+    assert(srv.support_cache_size() == 6u && srv.support_cache_misses() == 6u &&
+           srv.support_cache_hits() == 9u);
+
+    // Invalid overrides fail closed with 400 across endpoints.
+    HttpRequest bad_d;
+    bad_d.method = "POST";
+    bad_d.target = "/v1/decide";
+    bad_d.body = R"({"state":"x","fewshot_zs_fuse":1.5,"questions":{"q1":{"type":"choice","criteria":["a","b"]}}})";
+    assert(srv.handle_decide_request(std::move(bad_d)).http_status == 400);
+    HttpRequest bad_s;
+    bad_s.method = "POST";
+    bad_s.target = "/v1/systemone";
+    bad_s.body = R"({"state":"x","fewshot_ttt_lam":-0.1,"questions":{"q1":{"type":"choice","criteria":["a","b"]}}})";
+    assert(srv.handle_systemone_request(std::move(bad_s)).http_status == 400);
+    HttpRequest bad_o;
+    bad_o.method = "POST";
+    bad_o.target = "/v1/decisions";
+    bad_o.body = R"({"input":"x","fewshot_ttt_ridge":-1.0,"questions":[{"type":"choice","name":"q1","choices":[{"value":"a"},{"value":"b"}]}]})";
+    assert(srv.handle_decisions_request(std::move(bad_o)).http_status == 400);
+  }
+
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_fewshot_ttt_support_and_kernel_ridge\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4821,6 +5149,8 @@ int main(int argc, char** argv) {
       test_compare_facts_parity_and_inference_debias_rev_margin);
   run("wave2_commas_units_years_delta_and_k40",
       test_wave2_commas_units_years_delta_and_k40);
+  run("fewshot_ttt_support_and_kernel_ridge",
+      test_fewshot_ttt_support_and_kernel_ridge);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
