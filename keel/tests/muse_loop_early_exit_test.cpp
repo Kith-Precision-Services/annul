@@ -329,6 +329,80 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
   return 0;
 }
 
+int test_pp_stage_sliced_loop_visits(const std::filesystem::path& mid_sidecar) {
+  MuseGlimmerArchConfig arch{};
+  std::vector<uint8_t> blob;
+  muse_test::build_synthetic_muse(arch, blob, 128);  // n_layers == 4; mid_sidecar loops [1, 3) passes=4
+
+  auto load_stage = [&](MuseGlimmerEngine& eng, int32_t ls, int32_t le, std::string& err) -> bool {
+    MuseInitOptions opts{};
+    opts.max_slots = 1;
+    opts.max_batch = 16;
+    opts.max_ctx = 64;
+    opts.kv_quant = VellumKvQuantMode::FP16;
+    opts.loop_sidecar_path = mid_sidecar.string();
+    opts.loop_passes = 4;
+    opts.loop_min_passes = 2;
+    opts.loop_exit_eps = 0.05f;
+    opts.pp_layer_start = ls;
+    opts.pp_layer_end = le;
+    return eng.init(opts, err) && eng.load_from_memory(blob, arch, err);
+  };
+
+  std::string err;
+  // Stage 0 [0,1): non-owning stage gets 1 visit (layer 0, pass 0) and loop inactive.
+  {
+    MuseGlimmerEngine s0;
+    CHECK(load_stage(s0, 0, 1, err));
+    CHECK(!s0.loop_stats().active);
+    const auto sched = s0.debug_kv_visit_schedule();
+    CHECK(sched.size() == 1u && sched[0] == std::make_pair(0, 0));
+    CHECK(s0.loop_visit_idx(0, 0) == 0 && s0.loop_visit_idx(1, 0) == -1);
+  }
+  // Stage 1 [1,3): owning stage gets 2 * 4 = 8 visits with [1,2] repeated 4 passes.
+  {
+    MuseGlimmerEngine s1;
+    CHECK(load_stage(s1, 1, 3, err));
+    CHECK(s1.loop_stats().active && s1.loop_stats().passes == 4);
+    const auto sched = s1.debug_kv_visit_schedule();
+    CHECK(sched.size() == 8u);
+    for (int32_t p = 1; p <= 4; ++p) {
+      CHECK(sched[static_cast<size_t>((p - 1) * 2 + 0)] == std::make_pair(1, p));
+      CHECK(sched[static_cast<size_t>((p - 1) * 2 + 1)] == std::make_pair(2, p));
+      CHECK(s1.loop_visit_idx(1, p) == (p - 1) * 2 + 0);
+      CHECK(s1.loop_visit_idx(2, p) == (p - 1) * 2 + 1);
+    }
+    CHECK(s1.loop_visit_idx(0, 0) == -1 && s1.loop_visit_idx(3, 0) == -1);
+  }
+  // Stage 2 [3,4): non-owning stage gets 1 visit (layer 3, pass 0) and loop inactive.
+  {
+    MuseGlimmerEngine s2;
+    CHECK(load_stage(s2, 3, 4, err));
+    CHECK(!s2.loop_stats().active);
+    const auto sched = s2.debug_kv_visit_schedule();
+    CHECK(sched.size() == 1u && sched[0] == std::make_pair(3, 0));
+    CHECK(s2.loop_visit_idx(3, 0) == 0 && s2.loop_visit_idx(2, 0) == -1);
+  }
+  // Stage owning pre + loop + post [0,4) vs [0,3) owning pre + loop (0 then 1..2 x4 = 9 visits).
+  {
+    MuseGlimmerEngine s_pre;
+    CHECK(load_stage(s_pre, 0, 3, err));
+    CHECK(s_pre.loop_stats().active);
+    const auto sched = s_pre.debug_kv_visit_schedule();
+    CHECK(sched.size() == 9u && sched[0] == std::make_pair(0, 0) && sched[1] == std::make_pair(1, 1));
+    CHECK(s_pre.loop_visit_idx(0, 0) == 0 && s_pre.loop_visit_idx(1, 1) == 1 && s_pre.loop_visit_idx(2, 4) == 8);
+  }
+  // Straddling stages [0,2) and [2,4) MUST fail loudly with diagnostic!
+  {
+    MuseGlimmerEngine bad0, bad1;
+    err.clear();
+    CHECK(!load_stage(bad0, 0, 2, err) && err.find("straddles PP stage layer range") != std::string::npos);
+    err.clear();
+    CHECK(!load_stage(bad1, 2, 4, err) && err.find("straddles PP stage layer range") != std::string::npos);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -352,8 +426,12 @@ int main() {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
+  if ((rc = test_pp_stage_sliced_loop_visits(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
   std::filesystem::remove_all(tmp_dir);
 
-  std::printf("[PASS] muse_loop_early_exit_test (math + eps=0 exact + eps=10 Pass-2/3 KV parity FP16/TQ4 + tail loop + telemetry)\n");
+  std::printf("[PASS] muse_loop_early_exit_test (math + eps=0 exact + eps=10 Pass-2/3 KV parity FP16/TQ4 + tail loop + PP stage slicing + telemetry)\n");
   return 0;
 }

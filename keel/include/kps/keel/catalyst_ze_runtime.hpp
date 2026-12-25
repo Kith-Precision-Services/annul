@@ -107,6 +107,8 @@ struct ZeApiTable {
       ze_kernel_handle_t, uint32_t, uint32_t, uint32_t) = nullptr;
   ze_result_t (*zeKernelSetArgumentValue)(
       ze_kernel_handle_t, uint32_t, size_t, const void*) = nullptr;
+  ze_result_t (*zeKernelSetIndirectAccess)(
+      ze_kernel_handle_t, ze_kernel_indirect_access_flags_t) = nullptr;
   ze_result_t (*zeFenceCreate)(
       ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t*) = nullptr;
   ze_result_t (*zeFenceDestroy)(ze_fence_handle_t) = nullptr;
@@ -287,6 +289,7 @@ inline bool load_ze_api_from_dlopen(ZeApiTable& api, std::string& err) {
       sym(api.zeKernelDestroy, "zeKernelDestroy") &&
       sym(api.zeKernelSetGroupSize, "zeKernelSetGroupSize") &&
       sym(api.zeKernelSetArgumentValue, "zeKernelSetArgumentValue") &&
+      sym(api.zeKernelSetIndirectAccess, "zeKernelSetIndirectAccess", false) &&
       sym(api.zeFenceCreate, "zeFenceCreate") &&
       sym(api.zeFenceDestroy, "zeFenceDestroy") &&
       sym(api.zeFenceHostSynchronize, "zeFenceHostSynchronize") &&
@@ -1025,6 +1028,29 @@ class ZeRuntime {
                 "') failed: " + detail::ze_result_hex(crc);
           destroy_module(out);
           return false;
+        }
+        // Enable indirect USM residency for kernels that dereference device/host
+        // pointers embedded inside argument structs or per-slot pointer tables
+        // (e.g. DFlash-2 tree builder codebooks, batched KV pointer arrays).
+        if (api_.zeKernelSetIndirectAccess) {
+          const ze_kernel_indirect_access_flags_t full_flags =
+              ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+              ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
+              ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+          ze_result_t irc = api_.zeKernelSetIndirectAccess(kh, full_flags);
+          if (irc == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+            const ze_kernel_indirect_access_flags_t core_flags =
+                ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+                ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE;
+            irc = api_.zeKernelSetIndirectAccess(kh, core_flags);
+          }
+          if (irc != ZE_RESULT_SUCCESS && irc != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+            if (api_.zeKernelDestroy) api_.zeKernelDestroy(kh);
+            err = std::string("Catalyst-ZE: zeKernelSetIndirectAccess('") + names[i] +
+                  "') failed: " + detail::ze_result_hex(irc);
+            destroy_module(out);
+            return false;
+          }
         }
         out.kernels.push_back(ZeKernelInfo{names[i], kh});
       }

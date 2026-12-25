@@ -318,4 +318,149 @@ template <typename SyncedFn>
   return true;
 }
 
+// Ownership classification of a recurrent loop-sidecar span [loop_start, loop_end)
+// relative to a PP stage's owned global layer interval [stage_start, stage_end).
+enum class PpLoopOwnership : uint8_t {
+  None = 0,       // Loop inactive or strictly outside [stage_start, stage_end)
+  Owned = 1,      // Entire loop span lies within [stage_start, stage_end)
+  Straddling = 2, // Partial overlap across a stage boundary (unsupported in PP)
+};
+
+[[nodiscard]] inline PpLoopOwnership classify_pp_loop_span(
+    int32_t stage_start,
+    int32_t stage_end,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes,
+    std::string* err = nullptr) {
+  if (loop_passes <= 1 || loop_end <= loop_start || stage_end <= stage_start) {
+    return PpLoopOwnership::None;
+  }
+  if (loop_start >= stage_start && loop_end <= stage_end) {
+    return PpLoopOwnership::Owned;
+  }
+  if (loop_end <= stage_start || loop_start >= stage_end) {
+    return PpLoopOwnership::None;
+  }
+  if (err != nullptr) {
+    *err = "MuseGlimmerEngine: loop sidecar layer span [" + std::to_string(loop_start) + ".." +
+           std::to_string(loop_end) + ") straddles PP stage layer range [" +
+           std::to_string(stage_start) + ".." + std::to_string(stage_end) +
+           "); adjust --pp-layers so the full loop span resides on one stage";
+  }
+  return PpLoopOwnership::Straddling;
+}
+
+// Stage-local KV visit index for (global layer, pass) on a stage owning
+// [stage_start, stage_end). Returns -1 if out of range.
+[[nodiscard]] inline int32_t compute_stage_loop_visit_idx(
+    int32_t stage_start,
+    int32_t stage_end,
+    bool loop_active_on_stage,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes,
+    int32_t layer,
+    int32_t pass) noexcept {
+  if (layer < stage_start || layer >= stage_end) return -1;
+  if (!loop_active_on_stage || loop_passes <= 1) return layer - stage_start;
+  if (layer < loop_start) return layer - stage_start;
+  const int32_t span = loop_end - loop_start;
+  if (layer < loop_end && pass >= 1 && pass <= loop_passes) {
+    return (loop_start - stage_start) + (pass - 1) * span + (layer - loop_start);
+  }
+  if (layer >= loop_end) {
+    return (loop_start - stage_start) + loop_passes * span + (layer - loop_end);
+  }
+  return -1;
+}
+
+// Stage-local index of the first post-loop visit inside visits_.
+[[nodiscard]] inline int32_t compute_stage_first_post_loop_vi(
+    int32_t stage_start,
+    bool loop_active_on_stage,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes) noexcept {
+  if (!loop_active_on_stage || loop_passes <= 1) return 0;
+  return (loop_start - stage_start) + loop_passes * (loop_end - loop_start);
+}
+
+// Resolves how a target-model prefill chunk ending at `slot_pos` (length `chunk_n`,
+// with `skipped` discarded leading rows under --dflash-live-tail) should update
+// DFlash-2's context cursor and commit taps. Shared by single-GPU and PP tail stage.
+enum class DFlashPrefillCommitAction : uint8_t {
+  Commit = 0,
+  Skip = 1,
+  Error = 2,
+};
+
+struct DFlashPrefillCommitPlan {
+  DFlashPrefillCommitAction action = DFlashPrefillCommitAction::Commit;
+  int32_t next_df_ctx_pos = 0;
+  int32_t next_df_from = 0;
+  int32_t commit_skipped = 0;
+};
+
+[[nodiscard]] inline DFlashPrefillCommitPlan resolve_dflash_prefill_commit(
+    int32_t df_ctx_pos,
+    int32_t df_from,
+    int32_t slot_pos,
+    int32_t chunk_n,
+    int32_t skipped,
+    bool in_reach) noexcept {
+  const int32_t chunk_start = slot_pos - chunk_n;
+  const int64_t expected_pos = static_cast<int64_t>(df_ctx_pos) + static_cast<int64_t>(skipped);
+  if (expected_pos == static_cast<int64_t>(chunk_start)) {
+    return DFlashPrefillCommitPlan{
+        DFlashPrefillCommitAction::Commit,
+        df_ctx_pos,
+        (skipped > 0) ? std::max(df_from, chunk_start) : df_from,
+        skipped,
+    };
+  }
+  if (expected_pos < static_cast<int64_t>(chunk_start)) {
+    if (skipped > 0 || !in_reach) {
+      return DFlashPrefillCommitPlan{
+          DFlashPrefillCommitAction::Commit,
+          chunk_start,
+          chunk_start,
+          0,
+      };
+    }
+    return DFlashPrefillCommitPlan{
+        DFlashPrefillCommitAction::Skip,
+        df_ctx_pos,
+        df_from,
+        0,
+    };
+  }
+  return DFlashPrefillCommitPlan{
+      DFlashPrefillCommitAction::Error,
+      df_ctx_pos,
+      df_from,
+      0,
+  };
+}
+
+// Formats a PP stage failure message, preferring the first failing stage that
+// reported a non-empty root-cause error over peer stages aborted by cascade.
+[[nodiscard]] inline std::string format_pp_stage_failure(
+    std::string_view prefix,
+    const std::vector<bool>& stage_ok,
+    const std::vector<std::string>& stage_errs) {
+  const size_t n = std::min(stage_ok.size(), stage_errs.size());
+  for (size_t si = 0u; si < n; ++si) {
+    if (!stage_ok[si] && !stage_errs[si].empty()) {
+      return std::string(prefix) + " " + std::to_string(si) + ": " + stage_errs[si];
+    }
+  }
+  for (size_t si = 0u; si < n; ++si) {
+    if (!stage_ok[si]) {
+      return std::string(prefix) + " " + std::to_string(si) + ": aborted by peer stage";
+    }
+  }
+  return {};
+}
+
 }  // namespace kps::keel::muse_pp

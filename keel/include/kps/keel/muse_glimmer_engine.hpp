@@ -1491,8 +1491,7 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] bool has_dflash2() const noexcept {
-    return pp_active() ? (!pp_worker_meta_.empty() && pp_worker_meta_.back().dflash2_loaded != 0)
-                       : dflash2_loaded_;
+    return pp_active() ? pp_df_cfg_.loaded : dflash2_loaded_;
   }
   [[nodiscard]] bool has_mlp_sparse() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
@@ -1673,6 +1672,8 @@ class MuseGlimmerEngine {
   }
 
   static constexpr size_t kMaxLoopTelemetryPasses = 16u;
+  static_assert(std::size(muse_pp::PpWorkerMeta{}.loop_exit_counts) == kMaxLoopTelemetryPasses,
+                "PpWorkerMeta::loop_exit_counts must match kMaxLoopTelemetryPasses");
 
   [[nodiscard]] static int32_t resolve_loop_min_passes(int32_t requested, int32_t eff_passes) noexcept {
     if (eff_passes <= 1) return 1;
@@ -1694,8 +1695,45 @@ class MuseGlimmerEngine {
     return static_cast<float>(std::sqrt(diff_sq) / (std::sqrt(cur_sq) + 1e-6));
   }
 
+  [[nodiscard]] std::pair<int32_t, int32_t> stage_layer_bounds() const noexcept {
+    const int32_t ls = std::max<int32_t>(0, opts_.pp_layer_start);
+    const int32_t le = (opts_.pp_layer_end >= 0)
+                           ? std::min<int32_t>(opts_.pp_layer_end, arch_.n_layers)
+                           : arch_.n_layers;
+    return {ls, le};
+  }
+
   [[nodiscard]] MuseLoopStats loop_stats() const {
     MuseLoopStats st{};
+    if (pp_active()) {
+      for (const auto& wm : pp_worker_meta_) {
+        if (wm.loop_active == 0) continue;
+        st.active = true;
+        st.start_layer = wm.loop_start;
+        st.end_layer = wm.loop_end;
+        st.passes = wm.loop_passes;
+        st.min_passes = wm.loop_min_passes;
+        st.exit_eps = wm.loop_exit_eps;
+        const size_t n_bins = static_cast<size_t>(
+            std::max<int32_t>(4, std::min<int32_t>(wm.loop_passes, static_cast<int32_t>(kMaxLoopTelemetryPasses))));
+        st.exit_counts.resize(n_bins, 0u);
+        uint64_t total = 0;
+        double weighted = 0.0;
+        for (size_t i = 0; i < n_bins; ++i) {
+          const uint64_t c = wm.loop_exit_counts[i];
+          st.exit_counts[i] = c;
+          total += c;
+          weighted += static_cast<double>(i + 1u) * static_cast<double>(c);
+        }
+        st.avg_passes = (total > 0u) ? (weighted / static_cast<double>(total)) : 0.0;
+        return st;
+      }
+      st.passes = 1;
+      st.min_passes = 1;
+      st.exit_eps = opts_.loop_exit_eps;
+      st.exit_counts.assign(4u, 0u);
+      return st;
+    }
     st.active = loop_sidecar_loaded_ && loop_passes_ > 1;
     st.start_layer = loop_start_;
     st.end_layer = loop_end_;
@@ -1717,16 +1755,19 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] int32_t loop_visit_idx(int32_t layer, int32_t pass) const noexcept {
-    if (!loop_sidecar_loaded_ || loop_passes_ <= 1) return layer;
-    if (layer < loop_start_) return layer;
-    const int32_t span = loop_end_ - loop_start_;
-    if (layer < loop_end_ && pass >= 1 && pass <= loop_passes_) {
-      return loop_start_ + (pass - 1) * span + (layer - loop_start_);
-    }
-    if (layer >= loop_end_) {
-      return loop_start_ + loop_passes_ * span + (layer - loop_end_);
-    }
-    return -1;
+    const auto [v_ls, v_le] = stage_layer_bounds();
+    return muse_pp::compute_stage_loop_visit_idx(
+        v_ls, v_le, loop_sidecar_loaded_, loop_start_, loop_end_, loop_passes_, layer, pass);
+  }
+
+  [[nodiscard]] int32_t kv_visit_count_public() const noexcept {
+    return static_cast<int32_t>(visits_.size());
+  }
+  [[nodiscard]] std::vector<std::pair<int32_t, int32_t>> debug_kv_visit_schedule() const {
+    std::vector<std::pair<int32_t, int32_t>> out;
+    out.reserve(visits_.size());
+    for (const auto& v : visits_) out.emplace_back(v.layer, v.pass);
+    return out;
   }
 
 #if !ANNUL_MUSE_HAS_GPU
@@ -2976,8 +3017,8 @@ class MuseGlimmerEngine {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (reuse > 0) {
 #if ANNUL_MUSE_HAS_GPU
-      if (pp_active() && reuse < s.pos) {
-        if (!pp_ipc_rewind_slot(slot_id, s.pos - reuse)) {
+      if (pp_active() && (reuse < s.pos || kept.drafter == Drafter::Starts)) {
+        if (!pp_ipc_rewind_slot(slot_id, s.pos - reuse, kept.drafter == Drafter::Starts)) {
           reset_slot(slot_id);
           out_cached_tokens = 0;
           return prefill_slot(slot_id, full_prompt_tokens, out_next_tok, out_last_logits, err);
@@ -9290,87 +9331,93 @@ class MuseGlimmerEngine {
     reset_loop_telemetry();
 
     if (!opts_.loop_sidecar_path.empty() && opts_.loop_sidecar_path != "off") {
-      if (!loop_kernels_ready_) {
-        err = "MuseGlimmerEngine: GPU module missing loop sidecar kernels (k_muse_loop_* / k_muse_copy_cols_f32)";
-        return false;
-      }
-      if (opts_.loop_exit_eps > 0.0f && (!k_.loop_rel_delta || !k_.loop_copy_kv_rows)) {
-        err = "MuseGlimmerEngine: GPU module missing loop early-exit kernels "
-              "(k_muse_loop_rel_delta / k_muse_loop_copy_kv_rows) required for --loop-exit-eps > 0";
-        return false;
-      }
       ParsedLoopSidecar parsed{};
       if (!read_loop_sidecar_gguf(opts_.loop_sidecar_path, parsed, err)) return false;
-      const size_t span = static_cast<size_t>(parsed.end - parsed.start);
-      dev_loop_layers_.assign(span, DevLoopLayer{});
-      size_t slab_bytes = 0;
-      struct LoopUpload {
-        const std::vector<float>* src = nullptr;
-        size_t off = 0;
-        uint64_t* dst_va = nullptr;
-      };
-      std::vector<LoopUpload> jobs;
-      jobs.reserve(span * 13u);
-      auto schedule = [&](const std::vector<float>& vec, uint64_t* dst_va) {
-        slab_bytes = align_up(slab_bytes, 256u);
-        jobs.push_back(LoopUpload{&vec, slab_bytes, dst_va});
-        slab_bytes += vec.size() * sizeof(float);
-      };
-      for (size_t i = 0; i < span; ++i) {
-        auto& dl = dev_loop_layers_[i];
-        const auto& src = parsed.layers[i];
-        schedule(src.query, &dl.query_va);
-        for (size_t c = 0; c < 4u; ++c) {
-          schedule(src.down[c], &dl.down_va[c]);
-          schedule(src.gain[c], &dl.gain_va[c]);
-          schedule(src.forget[c], &dl.forget_va[c]);
+      const auto [v_ls, v_le] = stage_layer_bounds();
+      const auto own = muse_pp::classify_pp_loop_span(
+          v_ls, v_le, parsed.start, parsed.end, parsed.eff_passes, &err);
+      if (own == muse_pp::PpLoopOwnership::Straddling) return false;
+      if (own == muse_pp::PpLoopOwnership::Owned) {
+        if (!loop_kernels_ready_) {
+          err = "MuseGlimmerEngine: GPU module missing loop sidecar kernels (k_muse_loop_* / k_muse_copy_cols_f32)";
+          return false;
         }
-      }
-      const size_t alloc_sz = std::max<size_t>(4096u, align_up(slab_bytes, 4096u));
-      if (!gpu_alloc_device(alloc_sz, 2ull << 20, loop_weight_slab_, err)) return false;
-      std::vector<uint8_t> host_buf;
-      uint8_t* dst_base = nullptr;
+        if (opts_.loop_exit_eps > 0.0f && (!k_.loop_rel_delta || !k_.loop_copy_kv_rows)) {
+          err = "MuseGlimmerEngine: GPU module missing loop early-exit kernels "
+                "(k_muse_loop_rel_delta / k_muse_loop_copy_kv_rows) required for --loop-exit-eps > 0";
+          return false;
+        }
+        const size_t span = static_cast<size_t>(parsed.end - parsed.start);
+        dev_loop_layers_.assign(span, DevLoopLayer{});
+        size_t slab_bytes = 0;
+        struct LoopUpload {
+          const std::vector<float>* src = nullptr;
+          size_t off = 0;
+          uint64_t* dst_va = nullptr;
+        };
+        std::vector<LoopUpload> jobs;
+        jobs.reserve(span * 13u);
+        auto schedule = [&](const std::vector<float>& vec, uint64_t* dst_va) {
+          slab_bytes = align_up(slab_bytes, 256u);
+          jobs.push_back(LoopUpload{&vec, slab_bytes, dst_va});
+          slab_bytes += vec.size() * sizeof(float);
+        };
+        for (size_t i = 0; i < span; ++i) {
+          auto& dl = dev_loop_layers_[i];
+          const auto& src = parsed.layers[i];
+          schedule(src.query, &dl.query_va);
+          for (size_t c = 0; c < 4u; ++c) {
+            schedule(src.down[c], &dl.down_va[c]);
+            schedule(src.gain[c], &dl.gain_va[c]);
+            schedule(src.forget[c], &dl.forget_va[c]);
+          }
+        }
+        const size_t alloc_sz = std::max<size_t>(4096u, align_up(slab_bytes, 4096u));
+        if (!gpu_alloc_device(alloc_sz, 2ull << 20, loop_weight_slab_, err)) return false;
+        std::vector<uint8_t> host_buf;
+        uint8_t* dst_base = nullptr;
 #if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
-      host_buf.assign(alloc_sz, 0u);
-      dst_base = host_buf.data();
+        host_buf.assign(alloc_sz, 0u);
+        dst_base = host_buf.data();
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      const bool stage_host = (loop_weight_slab_.cpu_ptr == nullptr) || (kfd_ != nullptr && kfd_->is_discrete_vram());
-      if (stage_host) host_buf.assign(alloc_sz, 0u);
-      else std::memset(loop_weight_slab_.cpu_bytes(), 0, alloc_sz);
-      dst_base = stage_host ? host_buf.data() : loop_weight_slab_.cpu_bytes();
+        const bool stage_host = (loop_weight_slab_.cpu_ptr == nullptr) || (kfd_ != nullptr && kfd_->is_discrete_vram());
+        if (stage_host) host_buf.assign(alloc_sz, 0u);
+        else std::memset(loop_weight_slab_.cpu_bytes(), 0, alloc_sz);
+        dst_base = stage_host ? host_buf.data() : loop_weight_slab_.cpu_bytes();
 #else
-      std::memset(loop_weight_slab_.cpu_bytes(), 0, alloc_sz);
-      dst_base = loop_weight_slab_.cpu_bytes();
+        std::memset(loop_weight_slab_.cpu_bytes(), 0, alloc_sz);
+        dst_base = loop_weight_slab_.cpu_bytes();
 #endif
-      for (const auto& jb : jobs) {
-        std::memcpy(dst_base + jb.off, jb.src->data(), jb.src->size() * sizeof(float));
-        *jb.dst_va = loop_weight_slab_.va + jb.off;
-      }
+        for (const auto& jb : jobs) {
+          std::memcpy(dst_base + jb.off, jb.src->data(), jb.src->size() * sizeof(float));
+          *jb.dst_va = loop_weight_slab_.va + jb.off;
+        }
 #if (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
-      if (!gpu_h2d(loop_weight_slab_, 0, host_buf.data(), alloc_sz, err)) return false;
-#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      if (stage_host) {
         if (!gpu_h2d(loop_weight_slab_, 0, host_buf.data(), alloc_sz, err)) return false;
-      } else {
-        std::atomic_thread_fence(std::memory_order_release);
-      }
+#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        if (stage_host) {
+          if (!gpu_h2d(loop_weight_slab_, 0, host_buf.data(), alloc_sz, err)) return false;
+        } else {
+          std::atomic_thread_fence(std::memory_order_release);
+        }
 #else
-      std::atomic_thread_fence(std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
 #endif
-      loop_sidecar_loaded_ = true;
-      loop_start_ = parsed.start;
-      loop_end_ = parsed.end;
-      loop_passes_ = parsed.eff_passes;
-      loop_min_passes_ = resolve_loop_min_passes(opts_.loop_min_passes, loop_passes_);
-      loop_rank_ = parsed.rank;
-      std::fprintf(stderr,
-          "[annul_muse] Loop sidecar poured: %s (layers=[%d..%d) passes=%d min_passes=%d exit_eps=%.6g rank=%d slab=%.1f MiB)\n",
-          std::filesystem::path(opts_.loop_sidecar_path).filename().string().c_str(),
-          loop_start_, loop_end_, loop_passes_, loop_min_passes_,
-          static_cast<double>(opts_.loop_exit_eps), loop_rank_,
-          static_cast<double>(alloc_sz) / (1024.0 * 1024.0));
+        loop_sidecar_loaded_ = true;
+        loop_start_ = parsed.start;
+        loop_end_ = parsed.end;
+        loop_passes_ = parsed.eff_passes;
+        loop_min_passes_ = resolve_loop_min_passes(opts_.loop_min_passes, loop_passes_);
+        loop_rank_ = parsed.rank;
+        std::fprintf(stderr,
+            "[annul_muse] Loop sidecar poured: %s (layers=[%d..%d) passes=%d min_passes=%d exit_eps=%.6g rank=%d slab=%.1f MiB)\n",
+            std::filesystem::path(opts_.loop_sidecar_path).filename().string().c_str(),
+            loop_start_, loop_end_, loop_passes_, loop_min_passes_,
+            static_cast<double>(opts_.loop_exit_eps), loop_rank_,
+            static_cast<double>(alloc_sz) / (1024.0 * 1024.0));
+      }
     }
 
     build_kv_visits();
@@ -15823,12 +15870,13 @@ class MuseGlimmerEngine {
     }
   }
 
-  bool pp_ipc_rewind_slot(int32_t slot_id, int32_t n) noexcept {
+  bool pp_ipc_rewind_slot(int32_t slot_id, int32_t n, bool drafter_starts = false) noexcept {
     if (!pp_active()) return false;
     for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
       auto* c = pp_ipc_->ctrl(si);
       c->slot_id = slot_id;
       c->int_arg0 = n;
+      c->int_arg1 = drafter_starts ? 1 : 0;
       std::string err;
       if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RewindSlot, err)) return false;
     }
@@ -16455,12 +16503,10 @@ class MuseGlimmerEngine {
     for (size_t si = 0u; si + 1u < n_stages; ++si) workers.emplace_back(stage_loop, si);
     stage_loop(n_stages - 1u);
     for (auto& w : workers) w.join();
-    for (size_t si = 0u; si < n_stages; ++si) {
-      if (!stage_ok[si]) {
-        err = "PP ring stage " + std::to_string(si) + ": " +
-              (stage_errs[si].empty() ? "aborted by peer stage" : stage_errs[si]);
-        return false;
-      }
+    if (const std::string perr = muse_pp::format_pp_stage_failure("PP ring stage", stage_ok, stage_errs);
+        !perr.empty()) {
+      err = perr;
+      return false;
     }
     out_total_tokens = total_toks.load(std::memory_order_relaxed);
     return true;
@@ -16538,12 +16584,10 @@ class MuseGlimmerEngine {
     }
     stage_loop(n_stages - 1u);
     for (auto& w : workers) w.join();
-    for (size_t si = 0u; si < n_stages; ++si) {
-      if (!stage_ok[si]) {
-        err = "PP stage " + std::to_string(si) + ": " +
-              (stage_errs[si].empty() ? "aborted by peer stage" : stage_errs[si]);
-        return false;
-      }
+    if (const std::string perr = muse_pp::format_pp_stage_failure("PP stage", stage_ok, stage_errs);
+        !perr.empty()) {
+      err = perr;
+      return false;
     }
     return true;
   }
@@ -16588,7 +16632,7 @@ class MuseGlimmerEngine {
     }
 
     if (!run_pp_pipeline_jobs(jobs, err)) {
-      if (discard > 0) reset_slot(slot_id);
+      reset_slot(slot_id);
       return false;
     }
     if (last_argmax.empty()) {
@@ -16889,6 +16933,15 @@ class MuseGlimmerEngine {
     m.vis_loaded = vis_loaded_ ? 1 : 0;
     m.vis_max_image_tokens = vis_max_image_tokens_;
     m.vis_weights_bytes = vis_loaded_ ? vis_weights_.total_bytes : 0u;
+    m.loop_active = (loop_sidecar_loaded_ && loop_passes_ > 1) ? 1 : 0;
+    m.loop_start = loop_start_;
+    m.loop_end = loop_end_;
+    m.loop_passes = loop_passes_;
+    m.loop_min_passes = loop_min_passes_;
+    m.loop_exit_eps = opts_.loop_exit_eps;
+    for (size_t i = 0; i < kMaxLoopTelemetryPasses; ++i) {
+      m.loop_exit_counts[i] = loop_exit_counts_[i].load(std::memory_order_relaxed);
+    }
     if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots_.size()) {
       const auto& s = slots_[static_cast<size_t>(slot_id)];
       m.slot_df_synced = slot_dflash2_synced(slot_id) ? 1 : 0;
@@ -17248,16 +17301,15 @@ class MuseGlimmerEngine {
               auto& ts = slots_[static_cast<size_t>(c->slot_id)];
               const int32_t n = static_cast<int32_t>(rows);
               const int32_t skipped = c->int_arg1;
-              if (ts.df_ctx_pos + skipped != ts.pos - n) {
-                if (skipped) {
-                  op_err = "MuseGlimmerEngine: DFlash prefix changed during PP prefill";
-                  ok = false;
-                } else if (!dflash2_in_reach(ts)) {
-                  ts.df_ctx_pos = ts.df_from = ts.pos - n;
-                  ok = commit_dflash2_taps_aql(c->slot_id, n, op_err, skipped);
-                }
-              } else {
-                ok = commit_dflash2_taps_aql(c->slot_id, n, op_err, skipped);
+              const auto plan = muse_pp::resolve_dflash_prefill_commit(
+                  ts.df_ctx_pos, ts.df_from, ts.pos, n, skipped, dflash2_in_reach(ts));
+              if (plan.action == muse_pp::DFlashPrefillCommitAction::Error) {
+                op_err = "MuseGlimmerEngine: DFlash prefix changed during PP prefill";
+                ok = false;
+              } else if (plan.action == muse_pp::DFlashPrefillCommitAction::Commit) {
+                ts.df_ctx_pos = plan.next_df_ctx_pos;
+                ts.df_from = plan.next_df_from;
+                ok = commit_dflash2_taps_aql(c->slot_id, n, op_err, plan.commit_skipped);
               }
             }
           }
@@ -17350,7 +17402,14 @@ class MuseGlimmerEngine {
         reset_slot(c->slot_id);
       } else if (op == muse_pp::PpIpcOpcode::RewindSlot) {
         ok = rewind_slot_kv_state(c->slot_id, c->int_arg0);
-        if (!ok) op_err = "MuseGlimmerEngine: rewind_slot_kv_state failed on PP worker";
+        if (!ok) {
+          op_err = "MuseGlimmerEngine: rewind_slot_kv_state failed on PP worker";
+        } else if (c->int_arg1 != 0 && c->slot_id >= 0 &&
+                   static_cast<size_t>(c->slot_id) < slots_.size()) {
+          auto& rs = slots_[static_cast<size_t>(c->slot_id)];
+          rs.df_ctx_pos = rs.pos;
+          rs.df_from = rs.pos;
+        }
       } else if (op == muse_pp::PpIpcOpcode::ReserveSlotKv) {
         std::span<const int32_t> peers(
             reinterpret_cast<const int32_t*>(base + c->batch_slots_off), c->n_batch_slots);
@@ -18215,8 +18274,10 @@ class MuseGlimmerEngine {
       const bool use_loop_early_exit =
           use_loop_schedule && (opts_.loop_exit_eps > 0.0f) && (loop_check_min_p < loop_passes_);
       int32_t exited_pass = 0;
-      const int32_t first_post_loop_vi =
-          use_loop_schedule ? (loop_start_ + loop_passes_ * (loop_end_ - loop_start_)) : 0;
+      const auto [v_ls_fwd, v_le_fwd] = stage_layer_bounds();
+      (void)v_le_fwd;
+      const int32_t first_post_loop_vi = muse_pp::compute_stage_first_post_loop_vi(
+          v_ls_fwd, use_loop_schedule, loop_start_, loop_end_, loop_passes_);
       GpuBurst burst(this, use_loop_schedule ? 1536u : 1024u);
       if (pending_armed) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
@@ -21965,16 +22026,10 @@ class MuseGlimmerEngine {
               }
             } else {
               const int32_t next_post_l = (*active_visits)[static_cast<size_t>(first_post_loop_vi)].layer;
-              const auto& next_dl = dev_layers_[static_cast<size_t>(next_post_l)];
-              const bool next_has_lora =
-                  (runtime_lora_loaded_ && static_cast<size_t>(next_post_l) < runtime_lora_dev_layers_.size() &&
-                   runtime_lora_dev_layers_[static_cast<size_t>(next_post_l)].has_any) ||
-                  (M_lora > 0);
-              const DevMatKind next_kind = next_dl.is_mixa_split ? next_dl.mixa_q.kind : next_dl.qkvg.kind;
-              if (!emit_pre_norm(sc_va(sc_.h_off), next_dl.input_ln, true, next_kind,
-                                 next_has_lora, /*force_write_f16=*/false, had128_norm_ready)) {
-                return false;
-              }
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+              if (!offload_ctx.acquire_visit(first_post_loop_vi, err)) return false;
+#endif
+              if (!emit_input_norm_for_layer(next_post_l)) return false;
             }
             if (opts_.profile_phases) {
               if (!burst.flush(err)) return false;
@@ -24966,15 +25021,16 @@ class MuseGlimmerEngine {
     if (!dflash2_loaded_ || discard_taps) return true;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t n = static_cast<int32_t>(tokens.size());
-    if (s.df_ctx_pos + skipped != s.pos - n) {
-      if (skipped) {
-        err = "MuseGlimmerEngine: DFlash prefix changed during prefill";
-        return false;
-      }
-      if (dflash2_in_reach(s)) return true;
-      s.df_ctx_pos = s.df_from = s.pos - n;  // its old window is out of reach: a new one starts with these rows
+    const auto plan = muse_pp::resolve_dflash_prefill_commit(
+        s.df_ctx_pos, s.df_from, s.pos, n, skipped, dflash2_in_reach(s));
+    if (plan.action == muse_pp::DFlashPrefillCommitAction::Error) {
+      err = "MuseGlimmerEngine: DFlash prefix changed during prefill";
+      return false;
     }
-    return commit_dflash2_taps_aql(slot_id, n, err, skipped);
+    if (plan.action == muse_pp::DFlashPrefillCommitAction::Skip) return true;
+    s.df_ctx_pos = plan.next_df_ctx_pos;
+    s.df_from = plan.next_df_from;
+    return commit_dflash2_taps_aql(slot_id, n, err, plan.commit_skipped);
   }
 
   bool forward_decode_slots_impl(
@@ -25383,13 +25439,19 @@ class MuseGlimmerEngine {
     if (!opts_.loop_sidecar_path.empty() && opts_.loop_sidecar_path != "off") {
       ParsedLoopSidecar parsed{};
       if (!read_loop_sidecar_gguf(opts_.loop_sidecar_path, parsed, err)) return false;
-      loop_sidecar_loaded_ = true;
-      loop_start_ = parsed.start;
-      loop_end_ = parsed.end;
-      loop_passes_ = parsed.eff_passes;
-      loop_min_passes_ = resolve_loop_min_passes(opts_.loop_min_passes, loop_passes_);
-      loop_rank_ = parsed.rank;
-      host_loop_layers_ = std::move(parsed.layers);
+      const auto [v_ls, v_le] = stage_layer_bounds();
+      const auto own = muse_pp::classify_pp_loop_span(
+          v_ls, v_le, parsed.start, parsed.end, parsed.eff_passes, &err);
+      if (own == muse_pp::PpLoopOwnership::Straddling) return false;
+      if (own == muse_pp::PpLoopOwnership::Owned) {
+        loop_sidecar_loaded_ = true;
+        loop_start_ = parsed.start;
+        loop_end_ = parsed.end;
+        loop_passes_ = parsed.eff_passes;
+        loop_min_passes_ = resolve_loop_min_passes(opts_.loop_min_passes, loop_passes_);
+        loop_rank_ = parsed.rank;
+        host_loop_layers_ = std::move(parsed.layers);
+      }
     }
     build_kv_visits();
     return true;
@@ -25565,8 +25627,10 @@ class MuseGlimmerEngine {
     const bool use_loop_early_exit =
         use_loop_schedule && (opts_.loop_exit_eps > 0.0f) && (loop_check_min_p < loop_passes_);
     const int32_t loop_span = use_loop_schedule ? (loop_end_ - loop_start_) : 0;
-    const int32_t first_post_loop_vi =
-        use_loop_schedule ? (loop_start_ + loop_passes_ * loop_span) : 0;
+    const auto [v_ls_host, v_le_host] = stage_layer_bounds();
+    (void)v_le_host;
+    const int32_t first_post_loop_vi = muse_pp::compute_stage_first_post_loop_vi(
+        v_ls_host, use_loop_schedule, loop_start_, loop_end_, loop_passes_);
     int32_t exited_pass = 0;
     constexpr float kLoopCtrlEps = 1e-6f;
     std::vector<float> loop_prelude, loop_state_a, loop_state_b, loop_msgs, loop_ctrl_x;
@@ -26695,9 +26759,10 @@ class MuseGlimmerEngine {
 
   void build_kv_visits() {
     visits_.clear();
+    const auto [v_ls, v_le] = stage_layer_bounds();
     if (loop_sidecar_loaded_ && loop_passes_ > 1) {
       const int32_t min_tap_p = std::max<int32_t>(2, loop_min_passes_);
-      for (int32_t l = 0; l < loop_start_; ++l) {
+      for (int32_t l = v_ls; l < loop_start_; ++l) {
         MuseLoopVisitSpec v{};
         v.layer = l;
         v.pass = 0;
@@ -26719,7 +26784,7 @@ class MuseGlimmerEngine {
           visits_.push_back(v);
         }
       }
-      for (int32_t l = loop_end_; l < arch_.n_layers; ++l) {
+      for (int32_t l = loop_end_; l < v_le; ++l) {
         MuseLoopVisitSpec v{};
         v.layer = l;
         v.pass = 0;
@@ -26727,9 +26792,7 @@ class MuseGlimmerEngine {
         visits_.push_back(v);
       }
     } else {
-      visits_.reserve(static_cast<size_t>(arch_.n_layers));
-      const int32_t v_ls = std::max<int32_t>(0, opts_.pp_layer_start);
-      const int32_t v_le = (opts_.pp_layer_end >= 0) ? opts_.pp_layer_end : arch_.n_layers;
+      visits_.reserve(static_cast<size_t>(std::max<int32_t>(0, v_le - v_ls)));
       for (int32_t l = v_ls; l < v_le; ++l) {
         MuseLoopVisitSpec v{};
         v.layer = l;
