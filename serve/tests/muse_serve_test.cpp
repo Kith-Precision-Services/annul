@@ -265,7 +265,33 @@ void test_chunked_prefill_interleaves_sjf_cancel_and_short_page(
     }
     const Asked l1 = ask(sched, long_traj);
     assert(l1.warm == l0.prompt - 1);
-    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + mid-prefill cancel + short_page=2048\n");
+
+    // 5. Mid-wave should_yield preemption + 256-tok microbatch override leaves exact prefix warm.
+    {
+      auto job_y = make_job(body("YIELD", {words(1500, 77)}, /*max_tokens=*/2), /*stream=*/false);
+      assert(job_y->ptoks.size() > 1024u);
+      kps::keel::MuseGlimmerEngine::ChunkedPrefillState yst{};
+      std::string yerr;
+      assert(engine.begin_prefill_with_reuse(0, job_y->ptoks, false, yst, yerr));
+      int32_t next_t = 0;
+      bool done = false;
+      int yield_checks = 0;
+      // Request full prompt with 256-tok sub-chunks, yielding after 2 chunks (512 tok).
+      assert(engine.step_prefill_chunk(
+          yst, job_y->ptoks, yst.total_new, next_t, nullptr, done, yerr,
+          /*sparse=*/nullptr, /*max_microbatch_override=*/256,
+          [&]() { return ++yield_checks >= 2; }));
+      assert(!done);
+      assert(yst.off == 512);
+      // Finish remaining suffix cleanly without yield.
+      assert(engine.step_prefill_chunk(
+          yst, job_y->ptoks, yst.total_new - yst.off, next_t, nullptr, done, yerr,
+          /*sparse=*/nullptr, /*max_microbatch_override=*/256));
+      assert(done);
+      assert(yst.off == yst.total_new);
+      engine.reset_slot(0);
+    }
+    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + mid-prefill cancel + short_page=2048 + mid-wave yield\n");
   });
 }
 
@@ -408,7 +434,8 @@ int main() {
   assert(test_pp_ring_pending_admission_guard());
   std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
   if (!hsaco || hsaco[0] == '\0') {
     std::printf("[SKIP] ANNUL_MUSE_TEST_HSACO not set; skipping live GPU test\n");
     return 0;
