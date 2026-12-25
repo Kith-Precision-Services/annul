@@ -2909,5 +2909,146 @@ int main() {
                 worst_md);
     std::fflush(stdout);
   });
+
+  // PR #201 lifts: 128/256 d2t hot-vocab Q4Soa draft head (raw + safetensors), linear mtp=4,
+  // confidence early-stop, and blk_mtp_override_v1 BF16->Q8Soa repack verification.
+  run_isolated([&]() {
+    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
+    std::vector<std::span<const uint8_t>> v256_shards = {
+        std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
+    std::vector<int32_t> d2t(128);
+    for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = i * 2 + 1;  // odd IDs only -> even IDs are OOV!
+
+    // Round-trip both raw binary and .safetensors d2t LUT loaders
+    std::string terr;
+    const std::string bin_path = "/tmp/annul_test_d2t.bin";
+    const std::string st_path = "/tmp/annul_test_d2t.safetensors";
+    {
+      std::ofstream ofs(bin_path, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(d2t.data()), static_cast<std::streamsize>(d2t.size() * 4u));
+    }
+    {
+      const std::string hdr = "{\"d2t\":{\"dtype\":\"I32\",\"shape\":[128],\"data_offsets\":[0,512]}}";
+      const uint64_t hlen = hdr.size();
+      std::ofstream ofs(st_path, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+      ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      ofs.write(reinterpret_cast<const char*>(d2t.data()), static_cast<std::streamsize>(d2t.size() * 4u));
+    }
+    std::vector<int32_t> loaded_bin, loaded_st;
+    assert(load_mtp_draft_vocab_lut(bin_path, 256, loaded_bin, terr) && loaded_bin == d2t);
+    assert(load_mtp_draft_vocab_lut(st_path, 256, loaded_st, terr) && loaded_st == d2t);
+    std::remove(bin_path.c_str());
+
+    NemoChonkAqlEngine eng_full, eng_sub;
+    auto opts_full = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    auto opts_sub = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    opts_sub.mtp_draft_vocab_path = st_path;
+    assert(eng_full.init(opts_full, terr) && eng_full.load_model_from_memory(v256_shards, terr));
+    assert(eng_sub.init(opts_sub, terr) && eng_sub.load_model_from_memory(v256_shards, terr));
+    std::remove(st_path.c_str());
+
+    assert(eng_sub.mtp_draft_vocab_active() && eng_sub.mtp_draft_vocab_size() == 128);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const char* dh_env = std::getenv("ANNUL_NEMOCHONK_DRAFT_HEAD");
+    if (!dh_env || (std::string_view(dh_env) != "bf16" && std::string_view(dh_env) != "q8")) {
+      assert(eng_sub.draft_head_shadow_is_q4());
+      assert(eng_sub.draft_head_shadow_bytes() > 0 &&
+             eng_sub.draft_head_shadow_bytes() * 2u <= eng_full.draft_head_shadow_bytes() + 512u);
+    }
+#endif
+
+    // Linear mtp=4 exact greedy parity vs plain M=1 decode (including OOV even target tokens)
+    const std::vector<int32_t> prompt = {4, 17, 88, 2, 199, 6, 42, 12};
+    int32_t tok_plain = -1, tok_sub = -1;
+    assert(eng_full.prefill(prompt, tok_plain, nullptr, false, terr));
+    assert(eng_sub.prefill(prompt, tok_sub, nullptr, false, terr));
+    assert(tok_plain == tok_sub);
+
+    // Check draft_mtp_logits returns V_d=128 logits and remaps all drafted tokens into odd d2t IDs
+    {
+      std::vector<int32_t> dtoks;
+      std::vector<std::vector<float>> dlgs;
+      assert(eng_sub.draft_mtp_logits(tok_sub, static_cast<int32_t>(prompt.size()), 4, dtoks, dlgs, terr));
+      assert(dtoks.size() == 4u && dlgs.size() == 4u);
+      for (size_t i = 0; i < 4u; ++i) {
+        assert(dlgs[i].size() == 128u);
+        assert((dtoks[i] & 1) == 1 && dtoks[i] >= 0 && dtoks[i] < 256);
+      }
+    }
+
+    // Compare 12 tokens generated via mtp=4 + sub-vocab d2t against plain M=1 decode
+    std::vector<int32_t> seq_plain = {tok_plain}, seq_mtp4 = {tok_sub};
+    int32_t cur_p = tok_plain, cur_m = tok_sub;
+    while (seq_plain.size() < 12u) {
+      std::vector<int32_t> am;
+      assert(eng_full.forward_trunk(std::span<const int32_t>(&cur_p, 1), 1, am, nullptr, terr));
+      cur_p = am[0];
+      seq_plain.push_back(cur_p);
+    }
+    while (seq_mtp4.size() < 12u) {
+      std::vector<int32_t> em;
+      NemoChonkStepStats st{};
+      assert(eng_sub.decode_greedy_step(cur_m, 4, em, st, terr));
+      assert(st.mtp_proposed == 4);
+      for (int32_t tk : em) {
+        if (seq_mtp4.size() < 12u) seq_mtp4.push_back(tk);
+      }
+      cur_m = em.back();
+    }
+    assert(seq_plain == seq_mtp4);
+
+    // Confidence early-stop (threshold 0.9999f halts rollout after depth=1, still exact greedy!)
+    {
+      eng_sub.reset_state();
+      int32_t tk0 = -1;
+      assert(eng_sub.prefill(prompt, tk0, nullptr, false, terr));
+      std::vector<int32_t> em;
+      NemoChonkStepStats st{};
+      assert(eng_sub.decode_greedy_step(tk0, 4, em, st, terr, /*conf_stop=*/0.9999f));
+      assert(st.mtp_proposed == 1);
+      assert(!em.empty() && em[0] == seq_plain[1]);
+    }
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    // Verify blk_mtp_override_v1 BF16 override repacks into Q8Soa (never left raw BF16!)
+    {
+      const std::string ov_path = "/tmp/annul_test_mtp_override.safetensors";
+      const int32_t D = eng_full.arch().dim;
+      const int32_t qdim = eng_full.arch().n_heads * eng_full.arch().head_dim;
+      const int32_t hd = eng_full.arch().head_dim;
+      std::vector<std::pair<std::string, std::pair<int32_t, int32_t>>> tensors = {
+          {"blk.2.attn_q.weight", {qdim, D}},
+          {"blk.2.attn_k.weight", {hd, D}},
+          {"blk.2.attn_v.weight", {hd, D}},
+          {"blk.2.attn_output.weight", {D, qdim}},
+      };
+      std::string hdr = "{\"__metadata__\":{\"format\":\"blk_mtp_override_v1\"}";
+      std::vector<uint16_t> blob;
+      size_t off = 0;
+      for (const auto& [name, shape] : tensors) {
+        const size_t n = static_cast<size_t>(shape.first) * static_cast<size_t>(shape.second);
+        hdr += ",\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" +
+               std::to_string(shape.first) + "," + std::to_string(shape.second) +
+               "],\"data_offsets\":[" + std::to_string(off) + "," +
+               std::to_string(off + n * 2u) + "]}";
+        blob.resize(blob.size() + n, 0x3C00u);
+        off += n * 2u;
+      }
+      hdr += "}";
+      const uint64_t hlen = hdr.size();
+      std::ofstream ofs(ov_path, std::ios::binary);
+      ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+      ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size() * 2u));
+      ofs.close();
+      assert(eng_full.load_mtp_override_safetensors(ov_path, terr));
+      std::remove(ov_path.c_str());
+      assert(eng_full.mtp_override_is_q8());
+    }
+#endif
+    std::printf("[PASS] PR #201 lifts: d2t 128/256 (bin+safetensors) exact mtp=4 greedy 12/12 parity, conf_stop early halt, and Q8Soa override check!\n");
+    std::fflush(stdout);
+  });
   return 0;
 }

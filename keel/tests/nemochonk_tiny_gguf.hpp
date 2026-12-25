@@ -156,12 +156,12 @@ inline TensorBlob make_bf16_tensor(const std::string& name, std::vector<uint64_t
   return tb;
 }
 
-inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = false) {
+inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = false, uint32_t vocab_size = 64u) {
   // Exact NemoChonk head dims (HD=256, GDP_DK=128, GDP_DV=64, GDP_HH=3) so BOTH the
   // C++20 host reference AND live gfx1151 Catalyst-AQL HSACO kernels execute bit-identically!
   constexpr uint32_t D = 128;
   constexpr uint32_t S = 3;
-  constexpr uint32_t V = 64;
+  const uint32_t V = vocab_size;
   constexpr uint32_t NH = 4;      // DSA heads
   constexpr uint32_t HD = 256;    // DSA head_dim (matches k_nc_sparse_mqa256_attn)
   constexpr uint32_t GDP_H = 2;   // GDP heads

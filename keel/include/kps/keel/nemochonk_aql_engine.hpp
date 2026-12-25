@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -38,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -184,6 +186,103 @@ namespace kps::keel {
   return true;
 }
 
+// Validates a hot-vocab draft-to-target (d2t) LUT: non-empty, multiple of 128, strictly in [0, full_vocab) and unique.
+[[nodiscard]] inline bool validate_mtp_draft_vocab_lut(
+    std::span<const int32_t> d2t,
+    int32_t full_vocab,
+    std::string& err) {
+  if (full_vocab <= 0) {
+    err = "mtp-draft-vocab requires positive full vocab_size";
+    return false;
+  }
+  if (d2t.empty()) {
+    err = "mtp-draft-vocab LUT is empty";
+    return false;
+  }
+  if ((d2t.size() % 128u) != 0u) {
+    err = "mtp-draft-vocab size must be a multiple of 128 (got " + std::to_string(d2t.size()) + ")";
+    return false;
+  }
+  if (d2t.size() > static_cast<size_t>(full_vocab)) {
+    err = "mtp-draft-vocab size exceeds full vocab_size";
+    return false;
+  }
+  std::vector<uint8_t> seen(static_cast<size_t>(full_vocab), 0u);
+  for (size_t i = 0; i < d2t.size(); ++i) {
+    const int32_t id = d2t[i];
+    if (id < 0 || id >= full_vocab) {
+      err = "mtp-draft-vocab entry out of range at index " + std::to_string(i);
+      return false;
+    }
+    if (seen[static_cast<size_t>(id)] != 0u) {
+      err = "mtp-draft-vocab contains duplicate token id " + std::to_string(id);
+      return false;
+    }
+    seen[static_cast<size_t>(id)] = 1u;
+  }
+  return true;
+}
+
+// Loads a d2t LUT from either a .safetensors file (tensor "d2t", I32[V_d]) or a raw uint32/int32 binary array.
+[[nodiscard]] inline bool load_mtp_draft_vocab_lut(
+    const std::string& path,
+    int32_t full_vocab,
+    std::vector<int32_t>& out_d2t,
+    std::string& err) {
+  out_d2t.clear();
+  if (path.empty()) {
+    err = "mtp-draft-vocab path is empty";
+    return false;
+  }
+  const std::string ext = (path.size() >= 12u) ? path.substr(path.size() - 12u) : std::string();
+  std::string ext_lo = ext;
+  for (char& c : ext_lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (ext_lo == ".safetensors") {
+    solospec::SafetensorsView st{};
+    if (!solospec::SafetensorsView::open(path, st, err)) return false;
+    const auto* tv = st.find_tensor("d2t");
+    if (!tv) {
+      err = "mtp-draft-vocab safetensors missing 'd2t' tensor: " + path;
+      return false;
+    }
+    if (tv->dtype != solospec::SafetensorsDtype::I32 || tv->shape.size() != 1) {
+      err = "mtp-draft-vocab 'd2t' must be 1D I32 tensor: " + path;
+      return false;
+    }
+    const size_t n = static_cast<size_t>(tv->shape[0]);
+    if (tv->n_bytes() != n * sizeof(int32_t)) {
+      err = "mtp-draft-vocab 'd2t' byte length mismatch: " + path;
+      return false;
+    }
+    out_d2t.resize(n);
+    std::memcpy(out_d2t.data(), tv->data, n * sizeof(int32_t));
+  } else {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+      err = "failed to open mtp-draft-vocab LUT: " + path;
+      return false;
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || (sz % 4) != 0 || sz > static_cast<std::streamoff>(16ull << 20)) {
+      err = "invalid mtp-draft-vocab raw binary size: " + path;
+      return false;
+    }
+    const size_t n = static_cast<size_t>(sz / 4);
+    out_d2t.resize(n);
+    ifs.seekg(0, std::ios::beg);
+    if (!ifs.read(reinterpret_cast<char*>(out_d2t.data()), sz)) {
+      out_d2t.clear();
+      err = "failed reading mtp-draft-vocab LUT: " + path;
+      return false;
+    }
+  }
+  if (!validate_mtp_draft_vocab_lut(out_d2t, full_vocab, err)) {
+    out_d2t.clear();
+    return false;
+  }
+  return true;
+}
+
 struct NemoChonkInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 8192;
@@ -195,6 +294,8 @@ struct NemoChonkInitOptions {
   std::string kv_blendq = "off";  // Mixed-precision KV: off|idx-f16|edges|early|balanced|attn:<list>
   bool enable_solospec = false;
   std::string hsaco_path;
+  std::string mtp_draft_vocab_path;
+  std::vector<int32_t> mtp_draft_vocab_ids;  // Optional in-memory d2t LUT for tests
 };
 
 struct NemoChonkStepStats {
@@ -913,6 +1014,7 @@ class NemoChonkAqlEngine {
       vis_weights_ = {};
       vis_scratch_layout_ = {};
       dev_output_w_q8_ = {};
+      draft_head_shadow_bytes_ = 0u;
       dev_lora_layers_.clear();
       host_token_embd_ = nullptr;
       dsa_kv_pages_ = 0;
@@ -963,6 +1065,9 @@ class NemoChonkAqlEngine {
     active_slot_ = 0;
     model_loaded_ = false;
     initialized_ = false;
+    mtp_draft_vocab_.clear();
+    mtp_draft_vocab_active_ = false;
+    draft_head_shadow_bytes_ = 0u;
     n_trunk_dsa_layers_ = 0;
     n_dsa_tq4_layers_ = 0;
     n_dsa_f16_layers_ = 0;
@@ -1636,7 +1741,7 @@ class NemoChonkAqlEngine {
       return false;
     }
     if (!has_mtp() || depth <= 0) return true;
-    const int32_t d_max = std::min<int32_t>(depth, 3);
+    const int32_t d_max = std::min<int32_t>(depth, kMaxVerifyW - 1);
     if (base_pos + d_max > opts_.max_ctx) return true;
     int32_t prev_tok = seed_tok;
     int32_t m_pos = std::max(0, base_pos - 1);
@@ -1763,7 +1868,7 @@ class NemoChonkAqlEngine {
 #endif
   }
 
-  // Greedy speculative decode step using built-in MTP (depth 0 = plain decode, 1..3 = MTP).
+  // Greedy speculative decode step using built-in MTP (depth 0 = plain decode, 1..4 = MTP).
   // Takes the last accepted token `cur_tok` (not yet fed into trunk if first decode step after prefill,
   // or already fed? Convention: `cur_tok` is the token to feed into trunk at cur_pos_!).
   // Emits 1..(1+mtp_depth) greedy tokens into `emitted`.
@@ -1772,7 +1877,8 @@ class NemoChonkAqlEngine {
       int32_t mtp_depth,
       std::vector<int32_t>& emitted,
       NemoChonkStepStats& stats,
-      std::string& err) {
+      std::string& err,
+      float conf_stop = 0.0f) {
     emitted.clear();
     stats = {};
     const auto t0 = std::chrono::steady_clock::now();
@@ -1789,8 +1895,8 @@ class NemoChonkAqlEngine {
       return true;
     }
 
-    // 1. Draft `mtp_depth` tokens sequentially using blk.40 (MTP) starting from last trunk hidden state!
-    const int32_t D_draft = std::min<int32_t>(mtp_depth, 3);
+    // 1. Draft up to `mtp_depth` tokens sequentially using blk.40 (MTP) starting from last trunk hidden state.
+    const int32_t D_draft = std::min<int32_t>(mtp_depth, kMaxVerifyW - 1);
     std::vector<int32_t> draft_tokens;
     draft_tokens.reserve(static_cast<size_t>(D_draft + 1));
     draft_tokens.push_back(cur_tok);
@@ -1801,30 +1907,46 @@ class NemoChonkAqlEngine {
     snapshot_gdp_state();
 #endif
     const int32_t base_pos = active_pos();
+    auto softmax_max_prob = [](const std::vector<float>& lg) -> float {
+      if (lg.empty()) return 1.0f;
+      float mx = lg[0];
+      for (size_t i = 1; i < lg.size(); ++i) mx = std::max(mx, lg[i]);
+      double sum = 0.0;
+      for (float v : lg) sum += std::exp(static_cast<double>(v - mx));
+      return (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+    };
 
     // Feed cur_tok through MTP using last trunk hidden state (from token at base_pos - 1) -> predicts next token!
     int32_t prev_tok = cur_tok;
     int32_t m_pos = std::max(0, base_pos - 1);
     bool use_trunk_h = true;
+    std::vector<float> step_lg;
     for (int32_t d = 0; d < D_draft; ++d) {
       int32_t pred_tok = 0;
-      if (!forward_mtp_one(prev_tok, m_pos, use_trunk_h, pred_tok, err)) return false;
+      if (!forward_mtp_one(prev_tok, m_pos, use_trunk_h, pred_tok, err,
+                           (conf_stop > 0.0f) ? &step_lg : nullptr)) {
+        return false;
+      }
       draft_tokens.push_back(pred_tok);
       prev_tok = pred_tok;
       m_pos += 1;
       use_trunk_h = false;
+      if (conf_stop > 0.0f && d + 1 < D_draft && softmax_max_prob(step_lg) < conf_stop) {
+        break;
+      }
     }
-    stats.mtp_proposed = D_draft;
+    const int32_t eff_draft = static_cast<int32_t>(draft_tokens.size()) - 1;
+    stats.mtp_proposed = eff_draft;
 
-    // 2. Verify all (1 + D_draft) tokens in ONE batched trunk forward pass (pre-baked AQL ring + per-token GDP trace!).
+    // 2. Verify all (1 + eff_draft) tokens in ONE batched trunk forward pass (pre-baked AQL ring + per-token GDP trace!).
     std::vector<int32_t> verify_argmax;
-    if (!forward_trunk_impl(draft_tokens, D_draft + 1, verify_argmax, nullptr, nullptr, err)) {
+    if (!forward_trunk_impl(draft_tokens, eff_draft + 1, verify_argmax, nullptr, nullptr, err)) {
       return false;
     }
 
     // 3. Greedy acceptance check
     int32_t n_acc = 0;
-    for (int32_t d = 0; d < D_draft; ++d) {
+    for (int32_t d = 0; d < eff_draft; ++d) {
       if (verify_argmax[static_cast<size_t>(d)] == draft_tokens[static_cast<size_t>(d + 1)]) {
         emitted.push_back(draft_tokens[static_cast<size_t>(d + 1)]);
         n_acc++;
@@ -1833,16 +1955,16 @@ class NemoChonkAqlEngine {
         break;
       }
     }
-    if (n_acc == D_draft) {
+    if (n_acc == eff_draft) {
       // All drafts accepted — also emit the bonus token from the last verified position!
-      emitted.push_back(verify_argmax[static_cast<size_t>(D_draft)]);
+      emitted.push_back(verify_argmax[static_cast<size_t>(eff_draft)]);
     }
 
     // 4. Reconcile exact state:
     // Zero-replay GPU rollback: restore per-token traced GDP state for slot (n_keep - 1),
     // copy post-output_norm hidden state row (n_keep - 1) into trunk_last_h, and rewind cur_pos!
     const int32_t n_keep = 1 + n_acc;
-    if (n_keep < D_draft + 1) {
+    if (n_keep < eff_draft + 1) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       auto& sl = slots_[static_cast<size_t>(active_slot_)];
       if (!restore_gdp_from_trace(sl, n_keep - 1, err)) return false;
@@ -1880,7 +2002,7 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  static constexpr int32_t kMaxVerifyW = 4;
+  static constexpr int32_t kMaxVerifyW = 5;
   static constexpr int32_t kMinpMaxCands = 1024;
 
   struct MinpRowData {
@@ -1891,6 +2013,8 @@ class NemoChonkAqlEngine {
     std::span<const int32_t> ids;
     std::span<const float> logits;
     const float* raw_full_row = nullptr;  // populated only when overflow != 0
+    int32_t vocab_size = 0;
+    bool is_draft_vocab = false;
   };
 
   [[nodiscard]] bool supports_minp_extract() const noexcept {
@@ -1919,6 +2043,30 @@ class NemoChonkAqlEngine {
   [[nodiscard]] bool draft_head_shadow_is_q8() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return dev_output_w_q8_.kind == MatKind::Q8Soa;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] size_t draft_head_shadow_bytes() const noexcept { return draft_head_shadow_bytes_; }
+  [[nodiscard]] bool mtp_draft_vocab_active() const noexcept {
+    return mtp_draft_vocab_active_ && !mtp_draft_vocab_.empty();
+  }
+  [[nodiscard]] int32_t mtp_draft_vocab_size() const noexcept {
+    return mtp_draft_vocab_active() ? static_cast<int32_t>(mtp_draft_vocab_.size()) : arch_.vocab_size;
+  }
+  [[nodiscard]] const std::vector<int32_t>& mtp_draft_vocab_ids() const noexcept { return mtp_draft_vocab_; }
+  [[nodiscard]] int32_t remap_mtp_draft_token(int32_t raw_id) const noexcept {
+    if (!mtp_draft_vocab_active()) return raw_id;
+    if (raw_id < 0 || static_cast<size_t>(raw_id) >= mtp_draft_vocab_.size()) return mtp_draft_vocab_[0];
+    return mtp_draft_vocab_[static_cast<size_t>(raw_id)];
+  }
+  [[nodiscard]] bool mtp_override_is_q8() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const size_t mtp_idx = static_cast<size_t>(arch_.n_blocks);
+    if (!mtp_override_loaded_ || mtp_idx >= dev_blocks_.size()) return false;
+    const auto& db = dev_blocks_[mtp_idx];
+    return db.attn_q.kind == MatKind::Q8Soa && db.attn_k.kind == MatKind::Q8Soa &&
+           db.attn_v.kind == MatKind::Q8Soa && db.attn_out.kind == MatKind::Q8Soa;
 #else
     return false;
 #endif
@@ -2441,11 +2589,32 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool configure_mtp_draft_vocab(std::string& err) {
+    mtp_draft_vocab_.clear();
+    mtp_draft_vocab_active_ = false;
+    if (!opts_.mtp_draft_vocab_ids.empty()) {
+      if (!validate_mtp_draft_vocab_lut(opts_.mtp_draft_vocab_ids, arch_.vocab_size, err)) {
+        return false;
+      }
+      mtp_draft_vocab_ = opts_.mtp_draft_vocab_ids;
+      mtp_draft_vocab_active_ = true;
+      return true;
+    }
+    if (!opts_.mtp_draft_vocab_path.empty()) {
+      if (!load_mtp_draft_vocab_lut(opts_.mtp_draft_vocab_path, arch_.vocab_size, mtp_draft_vocab_, err)) {
+        return false;
+      }
+      mtp_draft_vocab_active_ = true;
+    }
+    return true;
+  }
+
   bool load_from_bundle(HearthGgufBundle bundle, std::string& err) {
     (void)err;
     auto weights = NemoChonkGgufLoader::bind(bundle);
     arch_ = weights.arch;
     if (!configure_kv_blendq(weights, err)) return false;
+    if (!configure_mtp_draft_vocab(err)) return false;
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (!upload_weights_aql(weights, err)) return false;
@@ -2738,12 +2907,13 @@ class NemoChonkAqlEngine {
   }
 
   bool upload_weights_aql(const NemoChonkModelWeights& w, std::string& err) {
-    enum class CopyKind { Raw, VecF32, Q8Soa, Mxfp4Soa, F32ToBf16, Bf16ToQ8Soa, Bf16ToQ4Soa, Q8_0ToQ4Soa };
+    enum class CopyKind { Raw, VecF32, Q8Soa, Mxfp4Soa, F32ToBf16, Bf16ToQ8Soa, Bf16ToQ4Soa, Q8_0ToQ4Soa, Q8_0ToQ8Soa };
     struct Item {
       CopyKind kind = CopyKind::Raw;
       const uint8_t* src = nullptr;
       size_t src_bytes = 0;
       std::vector<float> vec_f32;
+      const std::vector<int32_t>* row_indices = nullptr;
       size_t bytes = 0;
       uint64_t* dst_va = nullptr;
       uint64_t* dst_sc_va = nullptr;
@@ -2878,6 +3048,7 @@ class NemoChonkAqlEngine {
     add_f32_vec(w.output_norm, &dev_output_norm_);
     add_matrix(w.output_weight, dev_output_w_);
     dev_output_w_q8_ = {};
+    draft_head_shadow_bytes_ = 0u;
     const bool out_is_bf16 = (w.output_weight.format == VellumQuantFormat::BF16);
     const bool out_is_q8 = (w.output_weight.format == VellumQuantFormat::Q8_0);
     if (w.output_weight.data && (out_is_bf16 || out_is_q8) &&
@@ -2888,31 +3059,38 @@ class NemoChonkAqlEngine {
       const bool want_q8 = (dh_env != nullptr && std::string_view(dh_env) == "q8");
       const bool want_q4 = (!want_bf16 && !want_q8 &&
                             k_.q4_iu8_wmma16 != nullptr && k_.q4_iu8_wmma32 != nullptr);
-      // Q8_0 output.weight is already Q8Soa on device, so it only needs a draft shadow when building Q4_0.
-      const bool need_shadow = want_q4 || (out_is_bf16 && !want_bf16);
+      const bool has_d2t = mtp_draft_vocab_active();
+      // Q8_0 output.weight is already Q8Soa on device, so it only needs a shadow for Q4_0 or a sub-vocab d2t LUT.
+      const bool need_shadow = want_q4 || (out_is_bf16 && !want_bf16) || (out_is_q8 && has_d2t && !want_bf16);
       if (need_shadow) {
+        const size_t shadow_rows = has_d2t ? mtp_draft_vocab_.size() : static_cast<size_t>(w.output_weight.ne[1]);
         dev_output_w_q8_.kind = want_q4 ? MatKind::Q4Soa : MatKind::Q8Soa;
         dev_output_w_q8_.cols = static_cast<int32_t>(w.output_weight.ne[0]);
-        dev_output_w_q8_.rows = static_cast<int32_t>(w.output_weight.ne[1]);
+        dev_output_w_q8_.rows = static_cast<int32_t>(shadow_rows);
         const size_t nblk = static_cast<size_t>(dev_output_w_q8_.cols) / 32u;
         const size_t sc_stride = align_up(nblk, 16u);
         dev_output_w_q8_.sc_stride = static_cast<int32_t>(sc_stride);
-        const size_t qs_bytes = static_cast<size_t>(dev_output_w_q8_.rows) * nblk * (want_q4 ? 16u : 32u);
+        const size_t qs_bytes = shadow_rows * nblk * (want_q4 ? 16u : 32u);
         const size_t sc_off = align_up(qs_bytes, 256u);
-        const size_t sc_bytes = static_cast<size_t>(dev_output_w_q8_.rows) * sc_stride * sizeof(uint16_t);
+        const size_t sc_bytes = shadow_rows * sc_stride * sizeof(uint16_t);
+        draft_head_shadow_bytes_ = sc_off + sc_bytes;
         Item q8_it{};
-        q8_it.kind = out_is_q8 ? CopyKind::Q8_0ToQ4Soa
+        q8_it.kind = out_is_q8 ? (want_q4 ? CopyKind::Q8_0ToQ4Soa : CopyKind::Q8_0ToQ8Soa)
                                : (want_q4 ? CopyKind::Bf16ToQ4Soa : CopyKind::Bf16ToQ8Soa);
         q8_it.src = w.output_weight.data;
         q8_it.src_bytes = w.output_weight.n_bytes;
+        q8_it.row_indices = has_d2t ? &mtp_draft_vocab_ : nullptr;
         q8_it.bytes = sc_off + sc_bytes;
         q8_it.dst_va = &dev_output_w_q8_.va;
         q8_it.dst_sc_va = &dev_output_w_q8_.sc_va;
         q8_it.sc_off = sc_off;
-        q8_it.n_rows = static_cast<size_t>(dev_output_w_q8_.rows);
+        q8_it.n_rows = shadow_rows;
         q8_it.nblk = nblk;
         q8_it.sc_row_stride = sc_stride;
         items.push_back(std::move(q8_it));
+      } else if (want_bf16 && has_d2t) {
+        // Explicit ANNUL_NEMOCHONK_DRAFT_HEAD=bf16 keeps full-vocab target head; disable sub-vocab remap.
+        mtp_draft_vocab_active_ = false;
       }
     }
 
@@ -3064,10 +3242,10 @@ class NemoChonkAqlEngine {
           auto* dst_b = reinterpret_cast<uint16_t*>(dst);
           for (size_t e = 0; e < it.n_rows; ++e) dst_b[e] = f32_to_bf16_host(src_f[e]);
         } else if (it.kind == CopyKind::Bf16ToQ8Soa || it.kind == CopyKind::Bf16ToQ4Soa ||
-                   it.kind == CopyKind::Q8_0ToQ4Soa) {
-          // Draft-only Q8_0 / Q4_0 SoA shadow of BF16 or Q8_0 output.weight (-47% / -72% vs BF16, -50% vs Q8_0).
-          const bool is_q4 = (it.kind != CopyKind::Bf16ToQ8Soa);
-          const bool src_is_q8 = (it.kind == CopyKind::Q8_0ToQ4Soa);
+                   it.kind == CopyKind::Q8_0ToQ4Soa || it.kind == CopyKind::Q8_0ToQ8Soa) {
+          // Draft-only Q8_0 / Q4_0 SoA shadow of BF16 or Q8_0 output.weight (full or d2t hot-vocab rows).
+          const bool is_q4 = (it.kind == CopyKind::Bf16ToQ4Soa || it.kind == CopyKind::Q8_0ToQ4Soa);
+          const bool src_is_q8 = (it.kind == CopyKind::Q8_0ToQ4Soa || it.kind == CopyKind::Q8_0ToQ8Soa);
           const auto* src_b = reinterpret_cast<const uint16_t*>(it.src);
           const uint8_t* src_q8 = it.src;
           auto* dqs = reinterpret_cast<int8_t*>(dst);
@@ -3080,8 +3258,9 @@ class NemoChonkAqlEngine {
             const size_t src_q8_row_bytes = it.nblk * 34u;
             const float q_max = is_q4 ? 7.0f : 127.0f;
             for (size_t r = r0; r < r1; ++r) {
-              const uint16_t* sr = src_b + r * k_cols;
-              const uint8_t* sqr = src_q8 + r * src_q8_row_bytes;
+              const size_t src_r = it.row_indices ? static_cast<size_t>((*it.row_indices)[r]) : r;
+              const uint16_t* sr = src_b + src_r * k_cols;
+              const uint8_t* sqr = src_q8 + src_r * src_q8_row_bytes;
               int8_t* rq = dqs + r * k_cols;
               uint8_t* rq4 = dqs_u + r * q_row_bytes;
               uint16_t* rd = dd + r * it.sc_row_stride;
@@ -3206,7 +3385,7 @@ class NemoChonkAqlEngine {
     std::vector<uint8_t> ckpt_ssm;
     std::vector<uint8_t> ckpt_conv;
     std::vector<float> ckpt_trunk_h;
-    BakedTrunkPlan baked_plans[5][2];
+    BakedTrunkPlan baked_plans[kMaxVerifyW + 1][2];
     BakedTrunkPlan baked_mtp_plans[2][2];
   };
 
@@ -3914,7 +4093,8 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  void populate_minp_rows(int32_t n_rows, std::vector<MinpRowData>& out_rows) const {
+  void populate_minp_rows(int32_t n_rows, std::vector<MinpRowData>& out_rows,
+                          int32_t eff_vocab = 0, bool is_draft_vocab = false) const {
     const uint8_t* sb = scratch_buf_.cpu_bytes();
     const auto* cnt = reinterpret_cast<const int32_t*>(sb + sc_.minp_cnt_off);
     const auto* ovf = reinterpret_cast<const int32_t*>(sb + sc_.minp_ovf_off);
@@ -3923,7 +4103,8 @@ class NemoChonkAqlEngine {
     const auto* ids_base = reinterpret_cast<const int32_t*>(sb + sc_.minp_ids_off);
     const auto* lg_base = reinterpret_cast<const float*>(sb + sc_.minp_logits_off);
     const auto* full_base = static_cast<const float*>(logits_buf_.cpu_ptr);
-    const size_t V = static_cast<size_t>(arch_.vocab_size);
+    const int32_t V_i = (eff_vocab > 0) ? eff_vocab : arch_.vocab_size;
+    const size_t V = static_cast<size_t>(V_i);
     out_rows.resize(static_cast<size_t>(n_rows));
     for (int32_t r = 0; r < n_rows; ++r) {
       auto& d = out_rows[static_cast<size_t>(r)];
@@ -3936,6 +4117,8 @@ class NemoChonkAqlEngine {
       d.logits = std::span<const float>(lg_base + static_cast<size_t>(r) * kMinpMaxCands,
                                         static_cast<size_t>(std::max(0, d.count)));
       d.raw_full_row = (d.overflow != 0) ? (full_base + static_cast<size_t>(r) * V) : nullptr;
+      d.vocab_size = V_i;
+      d.is_draft_vocab = is_draft_vocab;
     }
   }
 
@@ -4160,7 +4343,7 @@ class NemoChonkAqlEngine {
     // Fast-path Pre-Baked AQL Ring for single-slot M=1..4 decode / MTP verify (pos0 + M <= dsa_topk):
     const int32_t flash_regime = (!is_multi && (pos0 + 1 >= 256)) ? 1 : 0;
     const bool can_use_baked =
-        (!has_vis_scatter && !tree_mode && !is_multi && M >= 1 && M <= 4 && n_logit_rows == M &&
+        (!has_vis_scatter && !tree_mode && !is_multi && M >= 1 && M <= kMaxVerifyW && n_logit_rows == M &&
          out_all_h == nullptr && out_all_logits == nullptr && (pos0 + M) <= arch_.dsa_topk);
     if (can_use_baked && sl.baked_plans[M][flash_regime].valid) {
       auto& bp = sl.baked_plans[M][flash_regime];
@@ -4516,7 +4699,7 @@ class NemoChonkAqlEngine {
     };
 
     const bool want_trace =
-        !is_multi && ((has_mtp() && M >= 2 && M <= 4 && n_logit_rows == M) || tree_mode);
+        !is_multi && ((has_mtp() && M >= 2 && M <= kMaxVerifyW && n_logit_rows == M) || tree_mode);
     if (want_trace && !ensure_gdp_trace_backed(err)) return false;
     const bool record_gdp_trace = (want_trace && gdp_ssm_trace_buf_.cpu_ptr != nullptr);
 
@@ -6561,15 +6744,17 @@ class NemoChonkAqlEngine {
       return false;
     }
 
+    const DevMatrix& head_w = (dev_output_w_q8_.kind == MatKind::Q8Soa ||
+                               dev_output_w_q8_.kind == MatKind::Q4Soa)
+                                  ? dev_output_w_q8_
+                                  : dev_output_w_;
+    const bool use_d2t = (&head_w == &dev_output_w_q8_ && mtp_draft_vocab_active());
+    const int32_t head_v = use_d2t ? head_w.rows : arch_.vocab_size;
     if (compute_logits) {
-      const DevMatrix& head_w = (dev_output_w_q8_.kind == MatKind::Q8Soa ||
-                                 dev_output_w_q8_.kind == MatKind::Q4Soa)
-                                    ? dev_output_w_q8_
-                                    : dev_output_w_;
       if (!emit_lin1(head_w, sc_va(sc_.mtp_last_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), logits_buf_.va, 0) ||
           !emit(k_.argmax_f32, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
             return kp.push_ptr(logits_buf_.va, err) && kp.push_ptr(sc_va(sc_.argmax_off), err) &&
-                   kp.push<int32_t>(1, err) && kp.push<int32_t>(arch_.vocab_size, err);
+                   kp.push<int32_t>(1, err) && kp.push<int32_t>(head_v, err);
           })) {
         return false;
       }
@@ -6585,10 +6770,11 @@ class NemoChonkAqlEngine {
     out_tok = compute_logits
                   ? *reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.argmax_off)
                   : 0;
+    if (compute_logits && use_d2t) out_tok = remap_mtp_draft_token(out_tok);
     if (compute_logits && out_logits) {
-      out_logits->resize(static_cast<size_t>(arch_.vocab_size));
+      out_logits->resize(static_cast<size_t>(head_v));
       std::memcpy(out_logits->data(), logits_buf_.cpu_ptr,
-                  static_cast<size_t>(arch_.vocab_size) * sizeof(float));
+                  static_cast<size_t>(head_v) * sizeof(float));
     }
     return true;
   }
@@ -7152,6 +7338,8 @@ class NemoChonkAqlEngine {
                   sc_va(sc_.x_bf16_off), logits_buf_.va)) {
       return false;
     }
+    const bool use_d2t = (&head_w == &dev_output_w_q8_ && mtp_draft_vocab_active());
+    const int32_t head_v = use_d2t ? head_w.rows : arch_.vocab_size;
     if (out_minp_rows && k_.logits_minp_extract) {
       if (!emit(k_.logits_minp_extract, static_cast<uint32_t>(B), 1, 1, 256, 1, 1,
                 [&](catalyst::KernargPacker& kp) {
@@ -7164,14 +7352,14 @@ class NemoChonkAqlEngine {
                          kp.push_ptr(sc_va(sc_.minp_ids_off), err) &&
                          kp.push_ptr(sc_va(sc_.minp_logits_off), err) &&
                          kp.push<int32_t>(B, err) &&
-                         kp.push<int32_t>(arch_.vocab_size, err) &&
+                         kp.push<int32_t>(head_v, err) &&
                          kp.push<int32_t>(kMinpMaxCands, err);
                 })) {
         return false;
       }
     } else if (!emit(k_.argmax_f32, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
                  return kp.push_ptr(logits_buf_.va, err) && kp.push_ptr(sc_va(sc_.argmax_off), err) &&
-                        kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.vocab_size, err);
+                        kp.push<int32_t>(B, err) && kp.push<int32_t>(head_v, err);
                })) {
       return false;
     }
@@ -7182,13 +7370,16 @@ class NemoChonkAqlEngine {
     out_argmax.resize(static_cast<size_t>(B));
     std::memcpy(out_argmax.data(), scratch_buf_.cpu_bytes() + sc_.argmax_off,
                 static_cast<size_t>(B) * sizeof(int32_t));
-    if (out_minp_rows) populate_minp_rows(B, *out_minp_rows);
+    if (use_d2t) {
+      for (int32_t& id : out_argmax) id = remap_mtp_draft_token(id);
+    }
+    if (out_minp_rows) populate_minp_rows(B, *out_minp_rows, head_v, use_d2t);
     for (int32_t i = 0; i < B; ++i) {
       auto& ms = slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(i)])];
       std::memcpy(ms.mtp_last_h.data(), mh_ptr + static_cast<size_t>(i) * D, static_cast<size_t>(D) * sizeof(float));
     }
     if (out_flat_logits) {
-      const size_t n_el = static_cast<size_t>(B) * static_cast<size_t>(arch_.vocab_size);
+      const size_t n_el = static_cast<size_t>(B) * static_cast<size_t>(head_v);
       out_flat_logits->resize(n_el);
       std::memcpy(out_flat_logits->data(), logits_buf_.cpu_ptr, n_el * sizeof(float));
     }
@@ -10244,7 +10435,7 @@ class NemoChonkAqlEngine {
     int32_t max_slot_seq = 0;
 
     const bool record_gdp_trace =
-        tree_mode || (!is_multi && has_mtp() && M >= 2 && M <= 4 && n_logit_rows == M);
+        tree_mode || (!is_multi && has_mtp() && M >= 2 && M <= kMaxVerifyW && n_logit_rows == M);
     if (record_gdp_trace && !ensure_gdp_trace_backed_metal(err)) return false;
 
     if (is_multi) {
@@ -11116,7 +11307,19 @@ class NemoChonkAqlEngine {
     out_tok = compute_logits
                   ? *reinterpret_cast<const int32_t*>(m_scratch_buf_.host_bytes() + sc_.argmax_off)
                   : 0;
-    if (compute_logits && out_logits) {
+    if (compute_logits && mtp_draft_vocab_active()) {
+      const float* full_lg = static_cast<const float*>(m_logits_buf_.host_ptr);
+      const size_t vd = mtp_draft_vocab_.size();
+      std::vector<float> sub_lg(vd);
+      int32_t best_sub = 0;
+      for (size_t i = 0; i < vd; ++i) {
+        const float v = full_lg[mtp_draft_vocab_[i]];
+        sub_lg[i] = v;
+        if (v > sub_lg[static_cast<size_t>(best_sub)]) best_sub = static_cast<int32_t>(i);
+      }
+      out_tok = mtp_draft_vocab_[static_cast<size_t>(best_sub)];
+      if (out_logits) *out_logits = std::move(sub_lg);
+    } else if (compute_logits && out_logits) {
       out_logits->resize(static_cast<size_t>(arch_.vocab_size));
       std::memcpy(out_logits->data(), m_logits_buf_.host_ptr,
                   static_cast<size_t>(arch_.vocab_size) * sizeof(float));
@@ -12855,10 +13058,23 @@ class NemoChonkAqlEngine {
     if (compute_logits) {
       std::vector<float> logits(static_cast<size_t>(arch_.vocab_size));
       host_matvec(host_weights_.output_weight, sl.mtp_last_h.data(), logits.data(), 1);
-      int32_t best = 0;
-      for (int32_t v = 1; v < arch_.vocab_size; ++v) if (logits[v] > logits[best]) best = v;
-      out_tok = best;
-      if (out_logits) *out_logits = std::move(logits);
+      if (mtp_draft_vocab_active()) {
+        const size_t vd = mtp_draft_vocab_.size();
+        std::vector<float> sub_lg(vd);
+        int32_t best_sub = 0;
+        for (size_t i = 0; i < vd; ++i) {
+          const float v = logits[mtp_draft_vocab_[i]];
+          sub_lg[i] = v;
+          if (v > sub_lg[static_cast<size_t>(best_sub)]) best_sub = static_cast<int32_t>(i);
+        }
+        out_tok = mtp_draft_vocab_[static_cast<size_t>(best_sub)];
+        if (out_logits) *out_logits = std::move(sub_lg);
+      } else {
+        int32_t best = 0;
+        for (int32_t v = 1; v < arch_.vocab_size; ++v) if (logits[v] > logits[best]) best = v;
+        out_tok = best;
+        if (out_logits) *out_logits = std::move(logits);
+      }
     } else {
       out_tok = 0;
     }
@@ -12916,6 +13132,9 @@ class NemoChonkAqlEngine {
   bool solospec_litetree_loaded_ = false;
   bool mtp_lora_loaded_ = false;
   bool mtp_override_loaded_ = false;
+  std::vector<int32_t> mtp_draft_vocab_;
+  bool mtp_draft_vocab_active_ = false;
+  size_t draft_head_shadow_bytes_ = 0u;
 };
 
 }  // namespace kps::keel
