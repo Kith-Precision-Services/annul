@@ -240,6 +240,40 @@ int main() {
     assert(r_bad.tokens == 0);
   }
 
+  // 12. Visit-weighted auto PP layer split with and without recurrent loop sidecar.
+  {
+    std::vector<int32_t> auto_layers;
+    std::string aerr;
+    // 52 layers, 3 stages, loop [24,28) passes=4 -> total 64 visits; optimal max stage visits == 22!
+    assert(compute_visit_weighted_pp_layers(52, 3, 24, 28, 4, auto_layers, aerr));
+    assert(auto_layers.size() == 3u);
+    assert(auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
+    int32_t cur = 0;
+    int32_t owned_cnt = 0;
+    int32_t max_visits = 0;
+    for (int32_t cnt : auto_layers) {
+      const int32_t s_beg = cur;
+      const int32_t s_end = cur + cnt;
+      cur = s_end;
+      const auto own = classify_pp_loop_span(s_beg, s_end, 24, 28, 4, &aerr);
+      assert(own != PpLoopOwnership::Straddling);
+      if (own == PpLoopOwnership::Owned) ++owned_cnt;
+      const int32_t visits = cnt + ((own == PpLoopOwnership::Owned) ? (3 * 4) : 0);
+      if (visits > max_visits) max_visits = visits;
+    }
+    assert(owned_cnt == 1);
+    assert(max_visits <= 22);
+
+    // No loop (passes=1): balanced 52/3 -> max 18, min 17.
+    assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr));
+    assert(auto_layers.size() == 3u && auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
+    for (int32_t cnt : auto_layers) assert(cnt == 17 || cnt == 18);
+
+    // Invalid inputs fail cleanly.
+    assert(!compute_visit_weighted_pp_layers(52, 1, 24, 28, 4, auto_layers, aerr));
+    assert(!compute_visit_weighted_pp_layers(52, 3, 24, 60, 4, auto_layers, aerr));
+  }
+
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;

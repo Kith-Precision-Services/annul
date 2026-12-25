@@ -386,6 +386,100 @@ enum class PpLoopOwnership : uint8_t {
   return (loop_start - stage_start) + loop_passes * (loop_end - loop_start);
 }
 
+// Computes an optimal contiguous non-straddling PP stage layer split for
+// `total_layers` across `n_stages` devices, weighting each layer in
+// `[loop_start, loop_end)` by `loop_passes` (and treating the loop span as an
+// indivisible block so classify_pp_loop_span() is guaranteed Owned, never
+// Straddling). Minimizes the maximum per-stage visit count (breaking ties by
+// minimizing max stage layer count and variance of stage visits).
+[[nodiscard]] inline bool compute_visit_weighted_pp_layers(
+    int32_t total_layers,
+    int32_t n_stages,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes,
+    std::vector<int32_t>& out_layers,
+    std::string& err) {
+  out_layers.clear();
+  if (total_layers <= 0) {
+    err = "PP auto-split: total_layers must be > 0";
+    return false;
+  }
+  if (n_stages < 2) {
+    err = "PP auto-split: requires at least 2 stages";
+    return false;
+  }
+  const bool has_loop = (loop_passes > 1 && loop_end > loop_start);
+  if (has_loop && (loop_start < 0 || loop_end > total_layers)) {
+    err = "PP auto-split: loop span out of [0, total_layers)";
+    return false;
+  }
+  const int32_t max_possible_stages =
+      has_loop ? (total_layers - (loop_end - loop_start) + 1) : total_layers;
+  if (n_stages > max_possible_stages) {
+    err = "PP auto-split: n_stages exceeds indivisible layer blocks";
+    return false;
+  }
+
+  // Prefix sum of visits[0..L).
+  std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
+  for (int32_t l = 0; l < total_layers; ++l) {
+    const int32_t w = (has_loop && l >= loop_start && l < loop_end) ? loop_passes : 1;
+    pref[static_cast<size_t>(l + 1)] = pref[static_cast<size_t>(l)] + w;
+  }
+  // Cut point `c` in (0, total_layers) is forbidden if it falls strictly inside (loop_start, loop_end).
+  auto cut_valid = [&](int32_t c) noexcept -> bool {
+    return !has_loop || c <= loop_start || c >= loop_end;
+  };
+
+  struct State {
+    int32_t max_visits = std::numeric_limits<int32_t>::max();
+    int64_t sum_sq_visits = std::numeric_limits<int64_t>::max();
+    int32_t prev_cut = -1;
+  };
+  const int32_t L = total_layers;
+  std::vector<std::vector<State>> dp(
+      static_cast<size_t>(n_stages) + 1u,
+      std::vector<State>(static_cast<size_t>(L) + 1u));
+  dp[0][0] = State{0, 0, -1};
+
+  for (int32_t s = 1; s <= n_stages; ++s) {
+    for (int32_t e = s; e <= L; ++e) {
+      if (e < L && !cut_valid(e)) continue;
+      State best{};
+      for (int32_t p = s - 1; p < e; ++p) {
+        if (p > 0 && !cut_valid(p)) continue;
+        const State& prev = dp[static_cast<size_t>(s - 1)][static_cast<size_t>(p)];
+        if (prev.max_visits == std::numeric_limits<int32_t>::max()) continue;
+        const int32_t v = pref[static_cast<size_t>(e)] - pref[static_cast<size_t>(p)];
+        const int32_t mv = std::max(prev.max_visits, v);
+        const int64_t sq = prev.sum_sq_visits + static_cast<int64_t>(v) * static_cast<int64_t>(v);
+        if (mv < best.max_visits || (mv == best.max_visits && sq < best.sum_sq_visits)) {
+          best.max_visits = mv;
+          best.sum_sq_visits = sq;
+          best.prev_cut = p;
+        }
+      }
+      dp[static_cast<size_t>(s)][static_cast<size_t>(e)] = best;
+    }
+  }
+
+  if (dp[static_cast<size_t>(n_stages)][static_cast<size_t>(L)].max_visits ==
+      std::numeric_limits<int32_t>::max()) {
+    err = "PP auto-split: failed to find valid non-straddling stage partition";
+    return false;
+  }
+
+  out_layers.assign(static_cast<size_t>(n_stages), 0);
+  int32_t cur = L;
+  for (int32_t s = n_stages; s >= 1; --s) {
+    const int32_t prev = dp[static_cast<size_t>(s)][static_cast<size_t>(cur)].prev_cut;
+    out_layers[static_cast<size_t>(s - 1)] = cur - prev;
+    cur = prev;
+  }
+  return true;
+}
+
 // Resolves how a target-model prefill chunk ending at `slot_pos` (length `chunk_n`,
 // with `skipped` discarded leading rows under --dflash-live-tail) should update
 // DFlash-2's context cursor and commit taps. Shared by single-GPU and PP tail stage.
