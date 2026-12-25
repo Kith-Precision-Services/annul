@@ -44,6 +44,10 @@ struct MockZeState {
   int fill_calls = 0;
   int exec_calls = 0;
   int fence_sync_calls = 0;
+  int indirect_access_calls = 0;
+  ze_kernel_indirect_access_flags_t last_indirect_flags = 0u;
+  ze_result_t force_indirect_rc = ZE_RESULT_SUCCESS;
+  bool reject_shared_indirect = false;
   uint32_t last_arg_count = 0;
   ze_group_count_t last_group_count{};
   bool fail_next_alloc = false;
@@ -258,6 +262,15 @@ ze_result_t mock_zeKernelSetArgumentValue(
   ++g_mock->last_arg_count;
   return ZE_RESULT_SUCCESS;
 }
+ze_result_t mock_zeKernelSetIndirectAccess(
+    ze_kernel_handle_t, ze_kernel_indirect_access_flags_t flags) {
+  ++g_mock->indirect_access_calls;
+  g_mock->last_indirect_flags = flags;
+  if (g_mock->reject_shared_indirect && (flags & ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED) != 0u) {
+    return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+  }
+  return g_mock->force_indirect_rc;
+}
 ze_result_t mock_zeFenceCreate(
     ze_command_queue_handle_t, const ze_fence_desc_t*, ze_fence_handle_t* out) {
   *out = kMockFence;
@@ -303,6 +316,7 @@ ZeApiTable make_mock_api() {
   t.zeKernelDestroy = mock_zeKernelDestroy;
   t.zeKernelSetGroupSize = mock_zeKernelSetGroupSize;
   t.zeKernelSetArgumentValue = mock_zeKernelSetArgumentValue;
+  t.zeKernelSetIndirectAccess = mock_zeKernelSetIndirectAccess;
   t.zeFenceCreate = mock_zeFenceCreate;
   t.zeFenceDestroy = mock_zeFenceDestroy;
   t.zeFenceHostSynchronize = mock_zeFenceHostSynchronize;
@@ -363,11 +377,41 @@ void test_mock_pci_bdf_and_lifecycle() {
     assert(!rt.alloc_device_private(64u, fail_buf, err));
     assert(err.find("0x70000001") != std::string::npos);
 
-    // 5. Module load (.zebin native) + kernel discovery + pre-baked burst replay
+    // 5. Module load (.zebin native) + kernel discovery + indirect USM residency + pre-baked burst replay
     ZeModule mod{};
     std::vector<uint8_t> fake_zebin = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
     assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod, err));
     assert(st.last_mod_format == ZE_MODULE_FORMAT_NATIVE);
+    assert(st.indirect_access_calls == 2);
+    assert(st.last_indirect_flags ==
+           (ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED));
+    // Verify hard error propagation, HOST|DEVICE fallback when SHARED is unsupported, and graceful ignore.
+    {
+      ZeModule mod_err{};
+      st.force_indirect_rc = ZE_RESULT_ERROR_INVALID_ARGUMENT;
+      assert(!rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod_err, err));
+      assert(err.find("zeKernelSetIndirectAccess") != std::string::npos);
+      assert(!mod_err.valid());
+
+      st.force_indirect_rc = ZE_RESULT_SUCCESS;
+      st.reject_shared_indirect = true;
+      const int calls_before = st.indirect_access_calls;
+      assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod_err, err));
+      assert(mod_err.valid());
+      assert(st.indirect_access_calls == calls_before + 4);  // 2 kernels x (try full -> fallback HOST|DEVICE)
+      assert(st.last_indirect_flags ==
+             (ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE));
+      rt.destroy_module(mod_err);
+      st.reject_shared_indirect = false;
+
+      st.force_indirect_rc = ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+      assert(rt.load_module_bytes(fake_zebin, ZE_MODULE_FORMAT_NATIVE, mod_err, err));
+      assert(mod_err.valid());
+      rt.destroy_module(mod_err);
+      st.force_indirect_rc = ZE_RESULT_SUCCESS;
+    }
     const ZeKernelInfo* k0 = mod.find_kernel("k_muse_fitq2_prep_x");
     const ZeKernelInfo* k1 = mod.find_kernel("k_muse_fitq2_t3_dpas32");
     assert(k0 != nullptr && k1 != nullptr);
@@ -855,11 +899,191 @@ void test_kprof_timestamp_validation() {
   assert(!ZeRuntime::kprof_compute_valid_delta_ns(0x00001000u, 0x10198f1f7du, 37u, 52u, ns));
 }
 
+// Emulates the exact FP16-Q + 16-token parallel online-softmax + split-K reduction math
+// used by ze_tree_shared_dpas_tile and ze_gqa16_dpas2_tile_accum against an FP32 reference,
+// covering non-multiple-of-16 lengths, sparse tree/SWA masks, empty tiles, and split-K merge.
+void test_ze_dpas_attention_math_parity() {
+  constexpr int kG = 16;
+  constexpr int kD = 128;
+  constexpr int kSeq = 53;  // 3 full 16-tok tiles + 5-tok tail
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float scale = (1.0f / std::sqrt(static_cast<float>(kD))) * kLog2E;
+
+  auto quant_f16 = [](float x) -> float {
+    // IEEE-754 binary16 round-to-nearest-even (finite normal/subnormal range).
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    uint16_t h = 0;
+    if (exp <= 0) {
+      h = static_cast<uint16_t>(sign);
+    } else if (exp >= 31) {
+      h = static_cast<uint16_t>(sign | 0x7BFFu);
+    } else {
+      const uint32_t round_bit = 0x1000u + ((mant >> 13) & 1u);
+      mant += round_bit;
+      if (mant & 0x800000u) {
+        mant = 0;
+        ++exp;
+      }
+      h = (exp >= 31) ? static_cast<uint16_t>(sign | 0x7BFFu)
+                      : static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    }
+    const uint32_t hs = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    const uint32_t he = (h >> 10) & 0x1Fu;
+    const uint32_t hm = h & 0x3FFu;
+    uint32_t fu = (he == 0) ? hs : (hs | ((he + 112u) << 23) | (hm << 13));
+    float out = 0.0f;
+    std::memcpy(&out, &fu, sizeof(out));
+    return out;
+  };
+
+  std::vector<float> Q(kG * kD), K(kSeq * kD), V(kSeq * kD);
+  for (int h = 0; h < kG; ++h) {
+    for (int d = 0; d < kD; ++d) {
+      Q[static_cast<size_t>(h * kD + d)] = 0.35f * std::sin(0.17f * (h * 7 + d) + 0.3f);
+    }
+  }
+  for (int t = 0; t < kSeq; ++t) {
+    for (int d = 0; d < kD; ++d) {
+      K[static_cast<size_t>(t * kD + d)] = quant_f16(0.40f * std::cos(0.13f * (t * 5 + d) - 0.2f));
+      V[static_cast<size_t>(t * kD + d)] = quant_f16(0.50f * std::sin(0.11f * (t * 3 + d) + 0.7f));
+    }
+  }
+  // Sparse mask: empty tile [16..31], partial tile [0..15], sparse tail [32..52].
+  std::vector<int> valid_tok(kSeq, 0);
+  for (int t = 0; t < 16; ++t) valid_tok[static_cast<size_t>(t)] = (t % 3 != 0) ? 1 : 0;
+  for (int t = 32; t < kSeq; ++t) valid_tok[static_cast<size_t>(t)] = (t % 2 == 0) ? 1 : 0;
+
+  // FP32 reference.
+  std::vector<float> ref(kG * kD, 0.0f);
+  for (int h = 0; h < kG; ++h) {
+    float m = -1e30f;
+    for (int t = 0; t < kSeq; ++t) {
+      if (!valid_tok[static_cast<size_t>(t)]) continue;
+      float dot = 0.0f;
+      for (int d = 0; d < kD; ++d) {
+        dot += (Q[static_cast<size_t>(h * kD + d)] * scale) * K[static_cast<size_t>(t * kD + d)];
+      }
+      if (dot > m) m = dot;
+    }
+    float l = 0.0f;
+    for (int t = 0; t < kSeq; ++t) {
+      if (!valid_tok[static_cast<size_t>(t)]) continue;
+      float dot = 0.0f;
+      for (int d = 0; d < kD; ++d) {
+        dot += (Q[static_cast<size_t>(h * kD + d)] * scale) * K[static_cast<size_t>(t * kD + d)];
+      }
+      const float p = std::exp2(dot - m);
+      l += p;
+      for (int d = 0; d < kD; ++d) {
+        ref[static_cast<size_t>(h * kD + d)] += p * V[static_cast<size_t>(t * kD + d)];
+      }
+    }
+    for (int d = 0; d < kD; ++d) ref[static_cast<size_t>(h * kD + d)] /= l;
+  }
+
+  // Emulate split-K (n_splits=1 and n_splits=4) DPAS tile path.
+  for (int n_splits : {1, 4}) {
+    const int chunk = (kSeq + n_splits - 1) / n_splits;
+    std::vector<float> o_part(static_cast<size_t>(kG * n_splits * kD), 0.0f);
+    std::vector<float> m_part(static_cast<size_t>(kG * n_splits), -1e30f);
+    std::vector<float> l_part(static_cast<size_t>(kG * n_splits), 0.0f);
+    for (int sp = 0; sp < n_splits; ++sp) {
+      const int s_lo = sp * chunk;
+      const int s_hi = std::min(kSeq, s_lo + chunk);
+      for (int h = 0; h < kG; ++h) {
+        float rm = -1e30f, rl = 0.0f;
+        float o[kD] = {};
+        for (int t0 = s_lo; t0 < s_hi; t0 += 16) {
+          const int cnt = std::min(16, s_hi - t0);
+          int t_ok_mask = 0;
+          for (int j = 0; j < cnt; ++j) {
+            if (valid_tok[static_cast<size_t>(t0 + j)]) t_ok_mask |= (1 << j);
+          }
+          if (t_ok_mask == 0) continue;
+          float s[16] = {};
+          for (int j = 0; j < cnt; ++j) {
+            float acc = 0.0f;
+            for (int d = 0; d < kD; ++d) {
+              acc += quant_f16(Q[static_cast<size_t>(h * kD + d)] * scale) *
+                     K[static_cast<size_t>((t0 + j) * kD + d)];
+            }
+            s[j] = acc;
+          }
+          float row_m = -1e30f;
+          for (int j = 0; j < 16; ++j) {
+            if (j < cnt && ((t_ok_mask >> j) & 1)) row_m = std::max(row_m, s[j]);
+          }
+          if (row_m <= -1e29f) continue;
+          const float nm = std::max(rm, row_m);
+          const float al = (rm <= -1e29f) ? 0.0f : std::exp2(rm - nm);
+          float p16[16] = {};
+          float psum = 0.0f;
+          for (int j = 0; j < 16; ++j) {
+            const float p = (j < cnt && ((t_ok_mask >> j) & 1)) ? std::exp2(s[j] - nm) : 0.0f;
+            psum += p;
+            p16[j] = quant_f16(p);
+          }
+          rl = rl * al + psum;
+          rm = nm;
+          for (int d = 0; d < kD; ++d) {
+            float acc = o[d] * al;
+            for (int j = 0; j < cnt; ++j) {
+              acc += p16[j] * V[static_cast<size_t>((t0 + j) * kD + d)];
+            }
+            o[d] = acc;
+          }
+        }
+        const size_t ml = static_cast<size_t>(h * n_splits + sp);
+        m_part[ml] = rm;
+        l_part[ml] = rl;
+        for (int d = 0; d < kD; ++d) o_part[ml * kD + static_cast<size_t>(d)] = o[d];
+      }
+    }
+    // Reduce splits exactly as ze_flash_reduce_gate_impl.
+    float max_err = 0.0f;
+    for (int h = 0; h < kG; ++h) {
+      float m_tot = -1e30f;
+      for (int sp = 0; sp < n_splits; ++sp) {
+        const size_t ml = static_cast<size_t>(h * n_splits + sp);
+        if (l_part[ml] > 0.0f) m_tot = std::max(m_tot, m_part[ml]);
+      }
+      float l_tot = 0.0f;
+      float w[4] = {};
+      for (int sp = 0; sp < n_splits; ++sp) {
+        const size_t ml = static_cast<size_t>(h * n_splits + sp);
+        if (l_part[ml] > 0.0f) {
+          w[sp] = std::exp2(m_part[ml] - m_tot);
+          l_tot += w[sp] * l_part[ml];
+        }
+      }
+      const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+      for (int d = 0; d < kD; ++d) {
+        float acc = 0.0f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+          if (w[sp] > 0.0f) {
+            const size_t ml = static_cast<size_t>(h * n_splits + sp);
+            acc += w[sp] * o_part[ml * kD + static_cast<size_t>(d)];
+          }
+        }
+        const float got = acc * inv_l;
+        const float err = std::fabs(got - ref[static_cast<size_t>(h * kD + d)]);
+        if (err > max_err) max_err = err;
+      }
+    }
+    assert(max_err < 2e-3f);
+  }
+}
+
 int main() {
   test_mock_pci_bdf_and_lifecycle();
   test_flight_recorder_and_watchdog();
   test_shared_context_and_copy_queue();
   test_kprof_timestamp_validation();
+  test_ze_dpas_attention_math_parity();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");

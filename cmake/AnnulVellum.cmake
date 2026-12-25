@@ -321,6 +321,29 @@ if(ANNUL_BUILD_NEMOCHONK_SERVE
   annul_apply_common_flags(annul_nemochonk_serve)
 endif()
 
+if(ANNUL_BUILD_NEMOCHONK_SERVE
+   AND NOT TARGET annul_nemochonk_mtp_cache
+   AND TARGET annul_serve_vellum_http
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_nemochonk_mtp_cache.cpp")
+  add_executable(annul_nemochonk_mtp_cache
+    "${ANNUL_REPO_ROOT}/serve/src/annul_nemochonk_mtp_cache.cpp")
+  target_include_directories(annul_nemochonk_mtp_cache
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_nemochonk_mtp_cache
+    PRIVATE
+      annul_serve_vellum_http
+      annul_keel_vellum
+      Threads::Threads)
+  if(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(annul_nemochonk_mtp_cache PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_nemochonk_mtp_cache PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
+  annul_apply_common_flags(annul_nemochonk_mtp_cache)
+endif()
+
 # ---------------------------------------------------------------------------
 # 4D. Clean-Room Unified Muse Glimmer 1.5 Server
 # ---------------------------------------------------------------------------

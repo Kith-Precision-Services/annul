@@ -9,6 +9,7 @@
 #pragma once
 
 #include "kps/keel/hearth_gguf_loader.hpp"
+#include "kps/keel/muse_fitq2_kernels.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -34,6 +35,44 @@ static_assert(sizeof(Fm2eExpertEntry) == 32u, "Fm2eExpertEntry must be 32 bytes"
 inline bool is_fm2e_tensor(const GgufTensorView& tv) noexcept {
   return tv.data != nullptr && tv.raw_type_id == 24u && tv.n_bytes >= 16u &&
          tv.data[0] == 'F' && tv.data[1] == 'M' && tv.data[2] == '2' && tv.data[3] == 'E';
+}
+
+inline bool is_ftq2_tensor(const GgufTensorView& tv) noexcept {
+  return tv.data != nullptr && tv.raw_type_id == 24u && tv.n_bytes >= 32u &&
+         tv.data[0] == 'F' && tv.data[1] == 'T' && tv.data[2] == 'Q' && tv.data[3] == '2';
+}
+
+inline bool parse_ftq2_dims(
+    const GgufTensorView& tv,
+    uint32_t& out_rows,
+    uint32_t& out_cols,
+    uint8_t* out_code_id = nullptr,
+    bool* out_has_suh = nullptr) noexcept {
+  out_rows = 0u;
+  out_cols = 0u;
+  if (out_code_id) *out_code_id = 0u;
+  if (out_has_suh) *out_has_suh = false;
+  if (!is_ftq2_tensor(tv)) return false;
+  muse_fitq2::Fitq2TensorHeader hdr{};
+  muse_fitq2::Fitq2BlobLayout lay{};
+  if (!muse_fitq2::parse_fitq2_header(tv.data, tv.n_bytes, hdr, lay)) return false;
+  out_rows = hdr.rows;
+  out_cols = hdr.cols;
+  if (out_code_id) *out_code_id = hdr.code_id;
+  if (out_has_suh) *out_has_suh = (hdr.flags & muse_fitq2::kFitq2FlagHasSuhHad128) != 0u;
+  return true;
+}
+
+inline int32_t matrix_rows_ne1(const GgufTensorView& tv) noexcept {
+  uint32_t r = 0u, c = 0u;
+  if (parse_ftq2_dims(tv, r, c)) return static_cast<int32_t>(r);
+  return static_cast<int32_t>(tv.ne[1]);
+}
+
+inline int32_t matrix_cols_ne0(const GgufTensorView& tv) noexcept {
+  uint32_t r = 0u, c = 0u;
+  if (parse_ftq2_dims(tv, r, c)) return static_cast<int32_t>(c);
+  return static_cast<int32_t>(tv.ne[0]);
 }
 
 inline bool parse_fm2e_dims(
@@ -298,6 +337,14 @@ class NemoChonkGgufLoader {
     };
 
     w.token_embd = req("token_embd.weight");
+    if (is_ftq2_tensor(w.token_embd) || is_fm2e_tensor(w.token_embd) ||
+        (w.token_embd.format != VellumQuantFormat::Q8_0 &&
+         w.token_embd.format != VellumQuantFormat::BF16 &&
+         w.token_embd.format != VellumQuantFormat::F16 &&
+         w.token_embd.format != VellumQuantFormat::F32)) {
+      throw std::runtime_error(
+          "Unsupported token_embd.weight format in NemoChonk GGUF (expected Q8_0, BF16, F16, or F32)");
+    }
     a.vocab_size = static_cast<int32_t>(w.token_embd.ne[1]);
     w.hc_head_read = opt("hc_head_read.weight");
     w.output_norm = req("output_norm.weight");
@@ -305,6 +352,7 @@ class NemoChonkGgufLoader {
     if (!w.output_weight.data) w.output_weight = w.token_embd;
 
     bool seen_fitq2_moe = false;
+    bool seen_ffn_dim = false;
     w.blocks.resize(static_cast<size_t>(total_blocks));
     for (int32_t b = 0; b < total_blocks; ++b) {
       auto& blk = w.blocks[static_cast<size_t>(b)];
@@ -347,7 +395,7 @@ class NemoChonkGgufLoader {
         blk.attn_gate = opt_any({p + "attn_gate.weight", p + "ssm_gate.weight"});
         blk.ssm_norm = req(p + "ssm_norm.weight");
         // Infer num_householder from wk output dim: n_qk_heads * qk_head_dim * H
-        const int32_t k_out = static_cast<int32_t>(blk.attn_k.ne[1]);
+        const int32_t k_out = matrix_rows_ne1(blk.attn_k);
         const int32_t base_k = a.gdp_n_qk_heads * a.gdp_qk_head_dim;
         if (base_k > 0 && k_out >= base_k && (k_out % base_k) == 0) {
           a.gdp_num_householder = k_out / base_k;
@@ -367,7 +415,9 @@ class NemoChonkGgufLoader {
       blk.ffn_down = opt(p + "ffn_down.weight");
       blk.has_dense_ffn = (blk.ffn_up.data != nullptr && blk.ffn_down.data != nullptr);
       if (blk.has_dense_ffn) {
-        a.dense_ffn_dim = static_cast<int32_t>(blk.ffn_up.ne[1]);
+        const int32_t d_rows = matrix_rows_ne1(blk.ffn_up);
+        a.dense_ffn_dim = seen_ffn_dim ? std::max<int32_t>(a.dense_ffn_dim, d_rows) : d_rows;
+        seen_ffn_dim = true;
       }
 
       blk.ffn_up_exps = opt(p + "ffn_up_exps.weight");
@@ -382,6 +432,9 @@ class NemoChonkGgufLoader {
         blk.ffn_latent_up = req(p + "ffn_latent_up.weight");
         blk.ffn_up_shexp = req(p + "ffn_up_shexp.weight");
         blk.ffn_down_shexp = req(p + "ffn_down_shexp.weight");
+        const int32_t sh_rows = matrix_rows_ne1(blk.ffn_up_shexp);
+        a.dense_ffn_dim = seen_ffn_dim ? std::max<int32_t>(a.dense_ffn_dim, sh_rows) : sh_rows;
+        seen_ffn_dim = true;
         const bool up_fm2e = is_fm2e_tensor(blk.ffn_up_exps);
         const bool dn_fm2e = is_fm2e_tensor(blk.ffn_down_exps);
         if (up_fm2e != dn_fm2e) {

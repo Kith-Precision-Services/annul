@@ -112,15 +112,161 @@ void test_what_continues_a_page(MuseScheduler& sched) {
 
 void test_a_stopped_call_keeps_the_page(MuseScheduler& sched) {
   int seed = 20;
-  // The scheduler looks twice before it reads, so the third look is the moment a cold page has just been read.
-  for (const int looks : {2, 12}) {
+  // Mid-prefill cancel (after 1st chunk of ~1120-tok prompt) aborts cleanly without burning the
+  // remaining chunks, while keeping the already-read prefix chunk warm on the slot.
+  {
     const std::vector<std::string> said{words(1100, ++seed)};
     int seen = 0;
-    const Asked cut = ask(sched, body("S", said, /*max_tokens=*/400), [&] { return ++seen > looks; });
-    assert(cut.warm < 300 && seen > looks);
+    const Asked cut = ask(sched, body("S", said, /*max_tokens=*/400), [&] { return ++seen > 2; });
+    assert(cut.warm < 300 && seen > 2);
+    const Asked next = ask(sched, body("S", said));
+    assert(next.warm >= 320 && next.warm < cut.prompt - 1);
+  }
+  // Post-prefill cancel (during decode) keeps the entire prompt warm on the slot.
+  {
+    const std::vector<std::string> said{words(1100, ++seed)};
+    int seen = 0;
+    const Asked cut = ask(sched, body("S", said, /*max_tokens=*/400), [&] { return ++seen > 12; });
+    assert(cut.warm < 300 && seen > 12);
     assert(ask(sched, body("S", said)).warm == cut.prompt - 1);
   }
-  std::printf("[PASS] a stopped call keeps the page it read\n");
+  std::printf("[PASS] a stopped call keeps the page it read (mid-prefill and mid-decode)\n");
+}
+
+void test_chunked_prefill_interleaves_sjf_cancel_and_short_page(
+    const std::vector<uint8_t>& blob,
+    const kps::keel::MuseGlimmerArchConfig& arch,
+    const char* hsaco) {
+  kps::keel::muse_test::run_isolated([&] {
+    kps::keel::MuseInitOptions init{};
+    init.max_ctx = 8192;
+    init.max_batch = 512;
+    init.max_slots = 4;
+    if (hsaco) init.hsaco_path = hsaco;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "chunked prefill tiny model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+
+    auto make_job = [&](const std::string& json, bool stream = false) {
+      static uint64_t seq = 5000;
+      auto req = parse_openai_chat_request(json, CliOptions{});
+      req.stream = stream;
+      auto enc = encode_prompt(tokenizer(), req);
+      auto job = std::make_shared<MuseJob>("cp", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+      job->first_message_end = enc.first_message_end;
+      return job;
+    };
+
+    // 1. Reference unchunked engine prefill + 4 greedy tokens for a 4096-tok cold prompt.
+    const std::string cold_json = body("SYS", {words(4060, 77)}, /*max_tokens=*/4);
+    auto ref_job = make_job(cold_json);
+    assert(ref_job->ptoks.size() > 4000u);
+    std::vector<uint64_t> ref_gen;
+    {
+      int32_t tok = 0, cached = 0;
+      assert(engine.prefill_with_reuse(0, ref_job->ptoks, tok, cached, nullptr, err));
+      assert(cached == 0);
+      ref_gen.push_back(static_cast<uint64_t>(tok));
+      for (int step = 1; step < 4; ++step) {
+        int32_t nxt = 0;
+        const int32_t one[1] = {tok};
+        assert(engine.prefill_slot(0, one, nxt, nullptr, err));
+        tok = nxt;
+        ref_gen.push_back(static_cast<uint64_t>(tok));
+      }
+      engine.reset_slot(0);
+    }
+
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.max_batch = init.max_batch;
+    opts.min_free_ram_mib = 0;
+    opts.max_active_decode = 4;
+    MuseScheduler sched(engine, tokenizer(), opts);
+
+    // 2. Interleaved chunked prefill + Warm/Short SJF:
+    // Start active decoding stream A, then enqueue 4096-tok cold prompt C followed by short 128-tok prompt W.
+    // W must finish BEFORE C (SJF), A must make decode progress interleaved during C's chunks,
+    // and C's generated tokens must be bit-exact with ref_gen!
+    auto job_a = make_job(body("A", {words(64, 10)}, /*max_tokens=*/12), /*stream=*/true);
+    sched.enqueue(job_a);
+    // Wait until A has entered active decode (at least 1 SSE event emitted).
+    {
+      std::unique_lock<std::mutex> lk(job_a->mu);
+      job_a->cv.wait(lk, [&] { return !job_a->sse_queue.empty() || job_a->finished; });
+    }
+    auto job_c = make_job(cold_json, /*stream=*/false);
+    auto job_w = make_job(body("W", {words(96, 11)}, /*max_tokens=*/4), /*stream=*/false);
+    std::atomic<int> order_seq{0};
+    int a_done_order = 0, w_done_order = 0, c_done_order = 0;
+    std::thread waiter_a([&] {
+      std::unique_lock<std::mutex> lk(job_a->mu);
+      job_a->cv.wait(lk, [&] { return job_a->finished; });
+      a_done_order = ++order_seq;
+    });
+    std::thread waiter_w([&] {
+      std::unique_lock<std::mutex> lk(job_w->mu);
+      job_w->cv.wait(lk, [&] { return job_w->finished; });
+      w_done_order = ++order_seq;
+    });
+    std::thread waiter_c([&] {
+      std::unique_lock<std::mutex> lk(job_c->mu);
+      job_c->cv.wait(lk, [&] { return job_c->finished; });
+      c_done_order = ++order_seq;
+    });
+    sched.enqueue(job_c);
+    sched.enqueue(job_w);
+    waiter_a.join();
+    waiter_w.join();
+    waiter_c.join();
+    assert(!job_a->failed && !job_w->failed && !job_c->failed);
+    assert(a_done_order > 0 && w_done_order > 0 && c_done_order > 0);
+    assert(a_done_order < c_done_order && w_done_order < c_done_order);
+    assert(job_c->gen_ids == ref_gen);
+    // Repeat C immediately: must hit warm prefix cache (cached_toks == prompt - 1).
+    auto job_c2 = make_job(cold_json, /*stream=*/false);
+    sched.enqueue(job_c2);
+    {
+      std::unique_lock<std::mutex> lk(job_c2->mu);
+      job_c2->cv.wait(lk, [&] { return job_c2->finished; });
+    }
+    assert(!job_c2->failed && job_c2->cached_toks == static_cast<int32_t>(job_c2->ptoks.size()) - 1);
+    assert(job_c2->gen_ids == ref_gen);
+
+    // 3. Mid-prefill cancel on a 4096-tok cold prompt aborts after 1 chunk (512 tok), not 4096.
+    const std::string cancel_json = body("CAN", {words(4060, 88)}, /*max_tokens=*/4);
+    auto job_x = make_job(cancel_json, /*stream=*/false);
+    int seen_x = 0;
+    job_x->transport_cancelled = [&] { return ++seen_x > 2; };
+    sched.enqueue(job_x);
+    {
+      std::unique_lock<std::mutex> lk(job_x->mu);
+      job_x->cv.wait(lk, [&] { return job_x->finished; });
+    }
+    assert(job_x->failed && job_x->http_status == 499);
+    auto job_x2 = make_job(cancel_json, /*stream=*/false);
+    sched.enqueue(job_x2);
+    {
+      std::unique_lock<std::mutex> lk(job_x2->mu);
+      job_x2->cv.wait(lk, [&] { return job_x2->finished; });
+    }
+    assert(!job_x2->failed && job_x2->cached_toks == init.max_batch);
+
+    // 4. short_page=2048 protects a >2048-tok trajectory from eviction by <2048-tok short prompts.
+    const std::string long_traj = body("LONG", {words(2400, 91)}, /*max_tokens=*/2);
+    const Asked l0 = ask(sched, long_traj);
+    assert(l0.prompt > 2048);
+    // Fill remaining 3 slots + churn 6 more short (<2048) one-shots; long_traj must stay warm!
+    for (int i = 0; i < 9; ++i) {
+      assert(ask(sched, body("SH", {words(300, 120 + i)}, /*max_tokens=*/2)).warm < 300);
+    }
+    const Asked l1 = ask(sched, long_traj);
+    assert(l1.warm == l0.prompt - 1);
+    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + mid-prefill cancel + short_page=2048\n");
+  });
 }
 
 void test_only_an_allocator_means_memory() {
@@ -259,6 +405,8 @@ void test_one_oom_slot_does_not_fail_its_wave(const std::vector<uint8_t>& blob,
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
+  assert(test_pp_ring_pending_admission_guard());
+  std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
@@ -293,6 +441,7 @@ int main() {
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
+  test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
   test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);
   return 0;
 }

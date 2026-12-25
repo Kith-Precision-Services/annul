@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -297,6 +298,325 @@ inline void scatter_pp_taps_rows(
                   dr + static_cast<size_t>(gi) * row_d);
     }
   }
+}
+
+// Returns true iff a batched PP decode cohort needs cross-stage DFlash-2 tap
+// transport. Stage N-1 only commits ResumeSampled taps when every slot in the
+// microbatch is DFlash-2 synced, so skipping tap capture and /dev/shm bounces
+// whenever any peer is unsynced (or DFlash-2 / resume_sampled is off) is
+// lossless and avoids per-step D2H/H2D stalls on plain high-concurrency waves.
+template <typename SyncedFn>
+[[nodiscard]] inline bool pp_cohort_wants_resume_taps(
+    bool has_dflash2,
+    bool resume_sampled,
+    std::span<const int32_t> cohort_sids,
+    SyncedFn&& is_slot_synced) noexcept {
+  if (!has_dflash2 || !resume_sampled || cohort_sids.empty()) return false;
+  for (int32_t sid : cohort_sids) {
+    if (!is_slot_synced(sid)) return false;
+  }
+  return true;
+}
+
+// Ownership classification of a recurrent loop-sidecar span [loop_start, loop_end)
+// relative to a PP stage's owned global layer interval [stage_start, stage_end).
+enum class PpLoopOwnership : uint8_t {
+  None = 0,       // Loop inactive or strictly outside [stage_start, stage_end)
+  Owned = 1,      // Entire loop span lies within [stage_start, stage_end)
+  Straddling = 2, // Partial overlap across a stage boundary (unsupported in PP)
+};
+
+[[nodiscard]] inline PpLoopOwnership classify_pp_loop_span(
+    int32_t stage_start,
+    int32_t stage_end,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes,
+    std::string* err = nullptr) {
+  if (loop_passes <= 1 || loop_end <= loop_start || stage_end <= stage_start) {
+    return PpLoopOwnership::None;
+  }
+  if (loop_start >= stage_start && loop_end <= stage_end) {
+    return PpLoopOwnership::Owned;
+  }
+  if (loop_end <= stage_start || loop_start >= stage_end) {
+    return PpLoopOwnership::None;
+  }
+  if (err != nullptr) {
+    *err = "MuseGlimmerEngine: loop sidecar layer span [" + std::to_string(loop_start) + ".." +
+           std::to_string(loop_end) + ") straddles PP stage layer range [" +
+           std::to_string(stage_start) + ".." + std::to_string(stage_end) +
+           "); adjust --pp-layers so the full loop span resides on one stage";
+  }
+  return PpLoopOwnership::Straddling;
+}
+
+// Stage-local KV visit index for (global layer, pass) on a stage owning
+// [stage_start, stage_end). Returns -1 if out of range.
+[[nodiscard]] inline int32_t compute_stage_loop_visit_idx(
+    int32_t stage_start,
+    int32_t stage_end,
+    bool loop_active_on_stage,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes,
+    int32_t layer,
+    int32_t pass) noexcept {
+  if (layer < stage_start || layer >= stage_end) return -1;
+  if (!loop_active_on_stage || loop_passes <= 1) return layer - stage_start;
+  if (layer < loop_start) return layer - stage_start;
+  const int32_t span = loop_end - loop_start;
+  if (layer < loop_end && pass >= 1 && pass <= loop_passes) {
+    return (loop_start - stage_start) + (pass - 1) * span + (layer - loop_start);
+  }
+  if (layer >= loop_end) {
+    return (loop_start - stage_start) + loop_passes * span + (layer - loop_end);
+  }
+  return -1;
+}
+
+// Stage-local index of the first post-loop visit inside visits_.
+[[nodiscard]] inline int32_t compute_stage_first_post_loop_vi(
+    int32_t stage_start,
+    bool loop_active_on_stage,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes) noexcept {
+  if (!loop_active_on_stage || loop_passes <= 1) return 0;
+  return (loop_start - stage_start) + loop_passes * (loop_end - loop_start);
+}
+
+// Computes an optimal contiguous non-straddling PP stage layer split for
+// `total_layers` across `n_stages` devices, weighting each layer in
+// `[loop_start, loop_end)` by `loop_passes` (and treating the loop span as an
+// indivisible block so classify_pp_loop_span() is guaranteed Owned, never
+// Straddling). Minimizes the maximum per-stage visit count (breaking ties by
+// minimizing max stage layer count and variance of stage visits).
+[[nodiscard]] inline bool compute_visit_weighted_pp_layers(
+    int32_t total_layers,
+    int32_t n_stages,
+    int32_t loop_start,
+    int32_t loop_end,
+    int32_t loop_passes,
+    std::vector<int32_t>& out_layers,
+    std::string& err) {
+  out_layers.clear();
+  if (total_layers <= 0) {
+    err = "PP auto-split: total_layers must be > 0";
+    return false;
+  }
+  if (n_stages < 2) {
+    err = "PP auto-split: requires at least 2 stages";
+    return false;
+  }
+  const bool has_loop = (loop_passes > 1 && loop_end > loop_start);
+  if (has_loop && (loop_start < 0 || loop_end > total_layers)) {
+    err = "PP auto-split: loop span out of [0, total_layers)";
+    return false;
+  }
+  const int32_t max_possible_stages =
+      has_loop ? (total_layers - (loop_end - loop_start) + 1) : total_layers;
+  if (n_stages > max_possible_stages) {
+    err = "PP auto-split: n_stages exceeds indivisible layer blocks";
+    return false;
+  }
+
+  // Prefix sum of visits[0..L).
+  std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
+  for (int32_t l = 0; l < total_layers; ++l) {
+    const int32_t w = (has_loop && l >= loop_start && l < loop_end) ? loop_passes : 1;
+    pref[static_cast<size_t>(l + 1)] = pref[static_cast<size_t>(l)] + w;
+  }
+  // Cut point `c` in (0, total_layers) is forbidden if it falls strictly inside (loop_start, loop_end).
+  auto cut_valid = [&](int32_t c) noexcept -> bool {
+    return !has_loop || c <= loop_start || c >= loop_end;
+  };
+
+  struct State {
+    int32_t max_visits = std::numeric_limits<int32_t>::max();
+    int64_t sum_sq_visits = std::numeric_limits<int64_t>::max();
+    int32_t prev_cut = -1;
+  };
+  const int32_t L = total_layers;
+  std::vector<std::vector<State>> dp(
+      static_cast<size_t>(n_stages) + 1u,
+      std::vector<State>(static_cast<size_t>(L) + 1u));
+  dp[0][0] = State{0, 0, -1};
+
+  for (int32_t s = 1; s <= n_stages; ++s) {
+    for (int32_t e = s; e <= L; ++e) {
+      if (e < L && !cut_valid(e)) continue;
+      State best{};
+      for (int32_t p = s - 1; p < e; ++p) {
+        if (p > 0 && !cut_valid(p)) continue;
+        const State& prev = dp[static_cast<size_t>(s - 1)][static_cast<size_t>(p)];
+        if (prev.max_visits == std::numeric_limits<int32_t>::max()) continue;
+        const int32_t v = pref[static_cast<size_t>(e)] - pref[static_cast<size_t>(p)];
+        const int32_t mv = std::max(prev.max_visits, v);
+        const int64_t sq = prev.sum_sq_visits + static_cast<int64_t>(v) * static_cast<int64_t>(v);
+        if (mv < best.max_visits || (mv == best.max_visits && sq < best.sum_sq_visits)) {
+          best.max_visits = mv;
+          best.sum_sq_visits = sq;
+          best.prev_cut = p;
+        }
+      }
+      dp[static_cast<size_t>(s)][static_cast<size_t>(e)] = best;
+    }
+  }
+
+  if (dp[static_cast<size_t>(n_stages)][static_cast<size_t>(L)].max_visits ==
+      std::numeric_limits<int32_t>::max()) {
+    err = "PP auto-split: failed to find valid non-straddling stage partition";
+    return false;
+  }
+
+  out_layers.assign(static_cast<size_t>(n_stages), 0);
+  int32_t cur = L;
+  for (int32_t s = n_stages; s >= 1; --s) {
+    const int32_t prev = dp[static_cast<size_t>(s)][static_cast<size_t>(cur)].prev_cut;
+    out_layers[static_cast<size_t>(s - 1)] = cur - prev;
+    cur = prev;
+  }
+  return true;
+}
+
+// Resolves how a target-model prefill chunk ending at `slot_pos` (length `chunk_n`,
+// with `skipped` discarded leading rows under --dflash-live-tail) should update
+// DFlash-2's context cursor and commit taps. Shared by single-GPU and PP tail stage.
+enum class DFlashPrefillCommitAction : uint8_t {
+  Commit = 0,
+  Skip = 1,
+  Error = 2,
+};
+
+struct DFlashPrefillCommitPlan {
+  DFlashPrefillCommitAction action = DFlashPrefillCommitAction::Commit;
+  int32_t next_df_ctx_pos = 0;
+  int32_t next_df_from = 0;
+  int32_t commit_skipped = 0;
+};
+
+[[nodiscard]] inline DFlashPrefillCommitPlan resolve_dflash_prefill_commit(
+    int32_t df_ctx_pos,
+    int32_t df_from,
+    int32_t slot_pos,
+    int32_t chunk_n,
+    int32_t skipped,
+    bool in_reach) noexcept {
+  const int32_t chunk_start = slot_pos - chunk_n;
+  const int64_t expected_pos = static_cast<int64_t>(df_ctx_pos) + static_cast<int64_t>(skipped);
+  if (expected_pos == static_cast<int64_t>(chunk_start)) {
+    return DFlashPrefillCommitPlan{
+        DFlashPrefillCommitAction::Commit,
+        df_ctx_pos,
+        (skipped > 0) ? std::max(df_from, chunk_start) : df_from,
+        skipped,
+    };
+  }
+  if (expected_pos < static_cast<int64_t>(chunk_start)) {
+    if (skipped > 0 || !in_reach) {
+      return DFlashPrefillCommitPlan{
+          DFlashPrefillCommitAction::Commit,
+          chunk_start,
+          chunk_start,
+          0,
+      };
+    }
+    return DFlashPrefillCommitPlan{
+        DFlashPrefillCommitAction::Skip,
+        df_ctx_pos,
+        df_from,
+        0,
+    };
+  }
+  return DFlashPrefillCommitPlan{
+      DFlashPrefillCommitAction::Error,
+      df_ctx_pos,
+      df_from,
+      0,
+  };
+}
+
+// Formats a PP stage failure message, preferring the first failing stage that
+// reported a non-empty root-cause error over peer stages aborted by cascade.
+[[nodiscard]] inline std::string format_pp_stage_failure(
+    std::string_view prefix,
+    const std::vector<bool>& stage_ok,
+    const std::vector<std::string>& stage_errs) {
+  const size_t n = std::min(stage_ok.size(), stage_errs.size());
+  for (size_t si = 0u; si < n; ++si) {
+    if (!stage_ok[si] && !stage_errs[si].empty()) {
+      return std::string(prefix) + " " + std::to_string(si) + ": " + stage_errs[si];
+    }
+  }
+  for (size_t si = 0u; si < n; ++si) {
+    if (!stage_ok[si]) {
+      return std::string(prefix) + " " + std::to_string(si) + ": aborted by peer stage";
+    }
+  }
+  return {};
+}
+
+// Plans whether a PP prefix snapshot should be saved on `src_slot`.
+// Unsynced DFlash-2 slots still save trunk KV (`out_save_df = false`) so tool-constrained
+// and high-concurrency sessions keep their multi-turn trunk prefix cache across evictions.
+[[nodiscard]] inline bool should_save_pp_prefix_snapshot(
+    bool pp_active,
+    int32_t prefix_snapshots,
+    int32_t n_tok,
+    int32_t slot_pos,
+    bool slot_df_synced,
+    bool& out_save_df) noexcept {
+  out_save_df = false;
+  if (!pp_active || prefix_snapshots <= 0 || n_tok < 256 || slot_pos != n_tok) return false;
+  out_save_df = slot_df_synced;
+  return true;
+}
+
+struct PrefixSnapshotReusePlan {
+  int32_t tokens = 0;
+  bool rides_df = false;
+};
+
+// Computes how many prefix tokens can be cloned from a GPU prefix snapshot (both synced
+// `shas_df == true` and trunk-only `shas_df == false`) without violating SWA or DFlash-2
+// ring bounds. When `!shas_df`:
+//   - `!may_draft`: reuses full `common` trunk KV with zero step-back (`rides_df = false`).
+//   - `may_draft && df_on && df_w > 0`: steps back to `min(common, prompt_len - df_w)` so
+//     the trailing `df_w` tokens rebuild DFlash-2 SWA while preserving trunk KV.
+[[nodiscard]] inline PrefixSnapshotReusePlan plan_prefix_snapshot_reuse(
+    int32_t common,
+    int32_t prompt_len,
+    int32_t n_swa_layers,
+    int32_t tgt_w,
+    int32_t swa_start,
+    int32_t swa_count,
+    bool df_on,
+    bool shas_df,
+    bool may_draft,
+    int32_t df_w,
+    int32_t df_start,
+    int32_t df_count) noexcept {
+  if (common <= 0) return {};
+  auto swa_ok = [&](int32_t keep) noexcept -> bool {
+    if (n_swa_layers <= 0 || keep <= 0) return true;
+    const int32_t swa_lo = (tgt_w > 0 && keep > tgt_w) ? (keep - tgt_w) : 0;
+    return swa_lo >= swa_start && keep <= (swa_start + swa_count);
+  };
+  if (df_on && shas_df) {
+    const int32_t df_lo = (df_w > 0 && common > df_w) ? (common - df_w) : 0;
+    const bool df_ok = (df_w <= 0) || (df_lo >= df_start && common <= (df_start + df_count));
+    if (df_ok && swa_ok(common)) {
+      return PrefixSnapshotReusePlan{common, /*rides_df=*/true};
+    }
+  }
+  if (!df_on || !may_draft || df_w <= 0) {
+    return swa_ok(common) ? PrefixSnapshotReusePlan{common, /*rides_df=*/false}
+                          : PrefixSnapshotReusePlan{};
+  }
+  const int32_t window_back = std::min<int32_t>(common, std::max<int32_t>(0, prompt_len - df_w));
+  if (window_back <= 0 || !swa_ok(window_back)) return {};
+  return PrefixSnapshotReusePlan{window_back, /*rides_df=*/false};
 }
 
 }  // namespace kps::keel::muse_pp

@@ -313,6 +313,8 @@ struct PpWorkerMeta {
   int32_t dflash2_gpu_tree_ready = 0;
   int32_t slot_df_synced = 0;
   int32_t slot_df_ctx_pos = 0;
+  int32_t slot_df_from = 0;
+  int32_t slot_df_pad = 0;
   uint64_t df_synced_mask[2]{};
   int32_t max_batch = 0;
   int32_t df_dim = 0;
@@ -333,6 +335,13 @@ struct PpWorkerMeta {
   int32_t vis_loaded = 0;
   int32_t vis_max_image_tokens = 0;
   uint64_t vis_weights_bytes = 0;
+  int32_t loop_active = 0;
+  int32_t loop_start = 0;
+  int32_t loop_end = 0;
+  int32_t loop_passes = 1;
+  int32_t loop_min_passes = 1;
+  float loop_exit_eps = 0.0f;
+  uint64_t loop_exit_counts[16]{};
   int32_t df_tap_layers[kMaxPpDFlashTaps]{};
   double draft_ms = 0.0;
   double tree_draft_ms = 0.0;

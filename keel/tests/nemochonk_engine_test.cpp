@@ -3059,5 +3059,1153 @@ int main() {
     std::printf("[PASS] PR #201 lifts: d2t 128/256 (bin+safetensors) exact mtp=4 greedy 12/12 parity, conf_stop early halt, and Q8Soa override check!\n");
     std::fflush(stdout);
   });
+
+  // Wave 5 (PR #206) unit tests:
+  //   1. Non-identity d2t remap in forward_mtp_step_one on step 1 (record) AND baked step 2+ (replay) + 1-burst chain.
+  //   2. pos >= dsa_topk sparse DSA baked verify + blk.40 sliding-window + minp_extract parity.
+  //   3. bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) parity vs FP64 reference (<1e-3).
+  run_isolated([&]() {
+    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
+    std::vector<std::span<const uint8_t>> v256_shards = {
+        std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
+    // Strictly non-identity d2t LUT: d2t[i] != i for EVERY i in [0, 128) (maps 0..127 -> 128..255!)
+    std::vector<int32_t> d2t(128);
+    for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = 128 + ((i * 7 + 3) % 128);
+    for (int32_t i = 0; i < 128; ++i) assert(d2t[static_cast<size_t>(i)] != i);
+
+    std::string werr;
+    NemoChonkAqlEngine eng_plain, eng_d2t;
+    auto opts_p = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    auto opts_d = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    opts_d.mtp_draft_vocab_ids = d2t;
+    assert(eng_plain.init(opts_p, werr) && eng_plain.load_model_from_memory(v256_shards, werr));
+    assert(eng_d2t.init(opts_d, werr) && eng_d2t.load_model_from_memory(v256_shards, werr));
+    assert(eng_d2t.mtp_draft_vocab_active() && eng_d2t.mtp_draft_vocab_size() == 128);
+    assert(eng_d2t.mtp_draft_vocab_ids() == d2t);
+
+    // Regression guard: >=64 KiB heap d2t LUT must survive upload_weights_aql without Linux MADV_DONTNEED zeroing!
+    {
+      const auto v20k_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/20480u);
+      std::vector<std::span<const uint8_t>> v20k_shards = {
+          std::span<const uint8_t>(v20k_gguf.data(), v20k_gguf.size())};
+      std::vector<int32_t> big_d2t(16384);  // 65,536 B == madvise threshold, 16384 % 128 == 0!
+      for (int32_t i = 0; i < 16384; ++i) big_d2t[static_cast<size_t>(i)] = 20479 - i;
+      NemoChonkAqlEngine eng_big;
+      auto opts_big = make_test_init_opts(64, 32, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      opts_big.mtp_draft_vocab_ids = big_d2t;
+      assert(eng_big.init(opts_big, werr) && eng_big.load_model_from_memory(v20k_shards, werr));
+      assert(eng_big.mtp_draft_vocab_ids() == big_d2t);
+      assert(eng_big.remap_mtp_draft_token(4096) == 20479 - 4096);
+    }
+
+    // 1. Test non-identity d2t on step 1 (record), step 2 (baked replay), step 3 (baked replay),
+    //    AND second from_trunk_h=true call (baked mtp_slot=1 replay)!
+    const std::vector<int32_t> prompt_long = {
+        4, 17, 88, 2, 199, 6, 42, 12, 55, 73, 101, 211};
+    int32_t tok_p = -1, tok_d = -1;
+    assert(eng_plain.prefill(prompt_long, tok_p, nullptr, false, werr));
+    assert(eng_d2t.prefill(prompt_long, tok_d, nullptr, false, werr));
+    assert(tok_p == tok_d);
+
+    auto check_mtp_d2t_step = [&](int32_t in_tok, int32_t m_pos, bool from_trunk_h) -> int32_t {
+      int32_t out_tok = -1;
+      std::vector<float> lg;
+      assert(eng_d2t.forward_mtp_step_one(in_tok, m_pos, from_trunk_h, out_tok, &lg, werr));
+      assert(lg.size() == 128u);
+      int32_t best_sub = 0;
+      for (int32_t i = 1; i < 128; ++i) {
+        if (lg[static_cast<size_t>(i)] > lg[static_cast<size_t>(best_sub)]) best_sub = i;
+      }
+      assert(out_tok == d2t[static_cast<size_t>(best_sub)]);
+      assert(out_tok != best_sub);
+      if (eng_d2t.supports_minp_extract()) {
+        int32_t minp_tok = -1;
+        NemoChonkAqlEngine::MinpRowData mrow{};
+        const float delta = static_cast<float>(std::log(0.05) - 1e-4);
+        assert(eng_d2t.forward_mtp_step_one_minp(in_tok, m_pos, from_trunk_h, delta, minp_tok, mrow, werr));
+        assert(minp_tok == out_tok);
+        assert(mrow.is_draft_vocab && mrow.vocab_size == 128);
+        assert(d2t[static_cast<size_t>(mrow.best_id)] == out_tok);
+      }
+      return out_tok;
+    };
+
+    // Pass A: records baked_mtp_plans[1] on d=0 and [0] on d=1, replays [0] on d=2,3!
+    int32_t cur_dt = tok_d;
+    for (int32_t d = 0; d < 4; ++d) {
+      cur_dt = check_mtp_d2t_step(cur_dt, 11 + d, d == 0);
+    }
+    // Pass B: replays baked_mtp_plans[1] on d=0 AND baked_mtp_plans[0] on d=1..3!
+    cur_dt = tok_d;
+    for (int32_t d = 0; d < 4; ++d) {
+      cur_dt = check_mtp_d2t_step(cur_dt, 15 + d, d == 0);
+    }
+
+    // 2a. 1-burst blk.40 chain + verify parity with non-identity d2t
+    std::vector<int32_t> seq_p = {tok_p}, seq_d = {tok_d};
+    int32_t cp = tok_p, cd = tok_d;
+    while (seq_p.size() < 16u) {
+      std::vector<int32_t> am;
+      assert(eng_plain.forward_trunk(std::span<const int32_t>(&cp, 1), 1, am, nullptr, werr));
+      cp = am[0];
+      seq_p.push_back(cp);
+    }
+    while (seq_d.size() < 16u) {
+      std::vector<int32_t> em;
+      NemoChonkStepStats st{};
+      assert(eng_d2t.decode_greedy_step(cd, 4, em, st, werr));
+      assert(st.mtp_proposed == 4);
+      for (int32_t tk : em) {
+        if (seq_d.size() < 16u) seq_d.push_back(tk);
+      }
+      cd = em.back();
+    }
+    assert(seq_p == seq_d);
+
+    // 2b. pos >= dsa_topk sparse DSA baked verify + shortcut overlap + blk.40 sliding window parity!
+    {
+      const auto sparse_gguf = build_sparse_dsa_nemochonk_gguf(/*idx_topk=*/8u);
+      std::vector<std::span<const uint8_t>> sparse_shards = {
+          std::span<const uint8_t>(sparse_gguf.data(), sparse_gguf.size())};
+      NemoChonkAqlEngine sp_ref, sp_baked;
+      assert(sp_ref.init(make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env), werr) &&
+             sp_ref.load_model_from_memory(sparse_shards, werr));
+      assert(sp_baked.init(make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env), werr) &&
+             sp_baked.load_model_from_memory(sparse_shards, werr));
+
+      const std::vector<int32_t> sp_prompt = {1, 5, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53};  // 12 > idx_topk=8!
+      int32_t tr = -1, tb = -1;
+      assert(sp_ref.prefill(sp_prompt, tr, nullptr, false, werr));
+      assert(sp_baked.prefill(sp_prompt, tb, nullptr, false, werr));
+      assert(tr == tb);
+
+      // Verify multiple steps past dsa_topk=8 (records sparse baked_plans[M][2] on step 1, replays on steps 2..4!)
+      std::vector<int32_t> sp_seq_ref = {tr}, sp_seq_mtp = {tb};
+      int32_t cr = tr, cb = tb;
+      while (sp_seq_ref.size() < 16u) {
+        std::vector<int32_t> am;
+        assert(sp_ref.forward_trunk(std::span<const int32_t>(&cr, 1), 1, am, nullptr, werr));
+        cr = am[0];
+        sp_seq_ref.push_back(cr);
+      }
+      while (sp_seq_mtp.size() < 16u) {
+        std::vector<int32_t> em;
+        NemoChonkStepStats st{};
+        assert(sp_baked.decode_greedy_step(cb, 3, em, st, werr));
+        for (int32_t tk : em) {
+          if (sp_seq_mtp.size() < 16u) sp_seq_mtp.push_back(tk);
+        }
+        cb = em.back();
+      }
+      assert(sp_seq_ref == sp_seq_mtp);
+
+      // Verify verify_mtp_chain_minp at pos >= dsa_topk across 2 consecutive calls (record + baked replay!)
+      if (sp_baked.supports_minp_extract()) {
+        sp_ref.reset_state();
+        sp_baked.reset_state();
+        int32_t sr0 = -1, sb0 = -1;
+        assert(sp_ref.prefill(sp_prompt, sr0, nullptr, false, werr));
+        assert(sp_baked.prefill(sp_prompt, sb0, nullptr, false, werr));
+        const std::vector<int32_t> vtoks = {sb0, 3, 7, 11, 15};
+        const std::vector<float> vdeltas(vtoks.size(), static_cast<float>(std::log(0.05) - 1e-4));
+        for (int iter = 0; iter < 2; ++iter) {
+          std::vector<int32_t> am_dense, am_minp;
+          std::vector<std::vector<float>> lg_dense;
+          std::vector<NemoChonkAqlEngine::MinpRowData> rows_minp;
+          assert(sp_ref.verify_mtp_chain(vtoks, am_dense, &lg_dense, werr));
+          assert(sp_baked.verify_mtp_chain_minp(vtoks, vdeltas, am_minp, rows_minp, werr));
+          assert(am_dense == am_minp && rows_minp.size() == vtoks.size());
+          for (size_t r = 0; r < vtoks.size(); ++r) {
+            assert(rows_minp[r].best_id == am_dense[r]);
+            assert(rows_minp[r].count >= 1 || rows_minp[r].overflow != 0);
+          }
+        }
+      }
+    }
+
+    // 3. bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) parity vs FP64 reference (<1e-3)
+    {
+      auto f32_to_bf16_rn = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+      };
+      auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+      };
+      constexpr int32_t K = 256;
+      const int32_t ns[3] = {24, 72, 512};
+      std::mt19937 rng(20261225u);
+      std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+      std::vector<uint16_t> w0(static_cast<size_t>(ns[0]) * K);
+      std::vector<uint16_t> w1(static_cast<size_t>(ns[1]) * K);
+      std::vector<uint16_t> w2(static_cast<size_t>(ns[2]) * K);
+      for (auto& v : w0) v = f32_to_bf16_rn(dist(rng));
+      for (auto& v : w1) v = f32_to_bf16_rn(dist(rng));
+      for (auto& v : w2) v = f32_to_bf16_rn(dist(rng));
+      std::vector<float> x_all(8u * K);
+      for (auto& v : x_all) v = dist(rng);
+
+      auto ref_fp64 = [&](const std::vector<uint16_t>& w, int32_t N, int32_t M) {
+        std::vector<float> y(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < K; ++k) {
+              acc += static_cast<double>(bf16_to_f32(w[static_cast<size_t>(n) * K + k])) *
+                     static_cast<double>(x_all[static_cast<size_t>(m) * K + k]);
+            }
+            y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+          }
+        }
+        return y;
+      };
+
+      // Host FMA simulation of k_nc_bf16_multi_proj_m8 (always verified on CPU/Metal/AQL!)
+      for (int32_t M = 1; M <= 8; ++M) {
+        const std::vector<uint16_t>* ws[3] = {&w0, &w1, &w2};
+        for (int p = 0; p < 3; ++p) {
+          const int32_t N = ns[p];
+          const auto y_ref = ref_fp64(*ws[p], N, M);
+          std::vector<float> y_sim(static_cast<size_t>(M) * N, 0.0f);
+          for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+              float lane_acc[32] = {};
+              for (int32_t lane = 0; lane < 32; ++lane) {
+                for (int32_t s = 0; s + lane * 8 < K; s += 256) {
+                  const int32_t col = s + lane * 8;
+                  float d = 0.0f;
+                  for (int32_t j = 0; j < 8; ++j) {
+                    d = std::fma(bf16_to_f32((*ws[p])[static_cast<size_t>(n) * K + col + j]),
+                                 x_all[static_cast<size_t>(m) * K + col + j], d);
+                  }
+                  lane_acc[lane] += d;
+                }
+              }
+              float tot = 0.0f;
+              for (int32_t lane = 0; lane < 32; ++lane) tot += lane_acc[lane];
+              y_sim[static_cast<size_t>(m) * N + n] = tot;
+            }
+          }
+          assert(max_abs_diff_vec(y_sim, y_ref) < 1e-3f);
+        }
+      }
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      {
+        catalyst::KfdRuntime kfd;
+        catalyst::HsacoModule mod{};
+        std::string kerr;
+        assert(kfd.init(kerr));
+        const std::string hp = hsaco_env ? std::string(hsaco_env) : std::string("nemochonk_gfx1151.hsaco");
+        assert(kfd.load_hsaco_file(hp, mod, kerr));
+        const catalyst::AqlKernelInfo* km8 = nullptr;
+        for (const auto& ki : mod.parsed.kernels) {
+          if (ki.name == "k_nc_bf16_multi_proj_m8" ||
+              (ki.name.size() > 23u && ki.name.compare(0, 23u, "k_nc_bf16_multi_proj_m8") == 0 && ki.name[23] == '.')) {
+            km8 = &ki;
+            break;
+          }
+        }
+        assert(km8 != nullptr && "missing k_nc_bf16_multi_proj_m8 in HSACO");
+        catalyst::KfdBuffer bw0{}, bw1{}, bw2{}, bx{}, by0{}, by1{}, by2{}, bka{};
+        auto au = [&](size_t bytes, catalyst::KfdBuffer& b) {
+          assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, b, kerr));
+        };
+        au(w0.size() * 2u, bw0); au(w1.size() * 2u, bw1); au(w2.size() * 2u, bw2);
+        au(x_all.size() * 4u, bx);
+        au(8u * ns[0] * 4u, by0); au(8u * ns[1] * 4u, by1); au(8u * ns[2] * 4u, by2);
+        au(4096u, bka);
+        std::memcpy(bw0.cpu_ptr, w0.data(), w0.size() * 2u);
+        std::memcpy(bw1.cpu_ptr, w1.data(), w1.size() * 2u);
+        std::memcpy(bw2.cpu_ptr, w2.data(), w2.size() * 2u);
+        std::memcpy(bx.cpu_ptr, x_all.data(), x_all.size() * 4u);
+        const auto hctx = kfd.hidden_kernarg_context();
+        for (int32_t M = 1; M <= 8; ++M) {
+          const uint32_t gx = static_cast<uint32_t>((ns[0] + ns[1] + ns[2] + 3) / 4);
+          catalyst::KernargPacker kp(*km8, std::span<uint8_t>(bka.cpu_bytes(), km8->kernarg_segment_size));
+          assert(kp.push_ptr(bw0.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(ns[0], kerr) &&
+                 kp.push_ptr(bw1.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(ns[1], kerr) &&
+                 kp.push_ptr(bw2.va, kerr) && kp.push_ptr(by2.va, kerr) && kp.push<int32_t>(ns[2], kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(bx.va, kerr) && kp.push<int32_t>(M, kerr) && kp.push<int32_t>(K, kerr) &&
+                 kp.finalize(gx, 1, 1, 128, 1, 1, kerr, hctx));
+          catalyst::AqlKernelDispatchPacket pkt{};
+          assert(kfd.make_dispatch_packet(mod, *km8, bka.va, gx, 1, 1, 128, 1, 1, pkt, kerr));
+          std::atomic_thread_fence(std::memory_order_release);
+          assert(kfd.submit_raw_burst(std::span<catalyst::AqlKernelDispatchPacket>(&pkt, 1), true, kerr));
+          std::atomic_thread_fence(std::memory_order_acquire);
+          auto chk = [&](const catalyst::KfdBuffer& by, const std::vector<uint16_t>& w, int32_t N) {
+            std::vector<float> got(static_cast<size_t>(M) * N);
+            std::memcpy(got.data(), by.cpu_ptr, got.size() * 4u);
+            const auto ref = ref_fp64(w, N, M);
+            assert(max_abs_diff_vec(got, ref) < 1e-3f);
+          };
+          chk(by0, w0, ns[0]); chk(by1, w1, ns[1]); chk(by2, w2, ns[2]);
+        }
+        kfd.free_buffer(bw0); kfd.free_buffer(bw1); kfd.free_buffer(bw2);
+        kfd.free_buffer(bx); kfd.free_buffer(by0); kfd.free_buffer(by1); kfd.free_buffer(by2);
+        kfd.free_buffer(bka);
+        kfd.unload_hsaco(mod);
+        kfd.shutdown();
+      }
+#endif
+    }
+
+    std::printf("[PASS] Wave 5 (PR #206): non-identity d2t baked step1/step2+ remap, pos>=dsa_topk sparse baked + 1-burst chain + minp_extract, and bf16_multi_proj_m8 (N=24,72,512; M=1..8) <1e-3 parity!\n");
+    std::fflush(stdout);
+  });
+
+  // =========================================================================
+  // Wave 6 (PR #207):
+  //   1. Rank 4: 2-bit lm_head shortlist bit-plane packing, top-K recall, forced
+  //      draft-ID union + deduplication, and lossless boundary overflow fallback.
+  //   2. Rank 5: FM2E uniform code_id==2 (_c2) + cnt<=4 sdot4 parity (< 1e-3).
+  //   3. Rank 6: Q8 wmma48 (M=48) parity (< 1e-3) + 4-token BF16 solo GDP trace
+  //      1-launch rollback across keep=1..4 & full-accept keep=5.
+  // =========================================================================
+  run_isolated([&]() {
+    // 6A. Rank 4: 2-bit split bit-plane lm_head shortlist + forced draft-ID union + fallback
+    {
+      constexpr int32_t V = 2048;
+      constexpr int32_t D = 256;
+      constexpr int32_t nblk = D / 32;
+      constexpr int32_t d_stride = 16;  // aligned to 16 as in NemoChonk Q8Soa
+      std::mt19937 rng(20261225u);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+
+      std::vector<int8_t> w_qs(static_cast<size_t>(V) * D);
+      std::vector<uint16_t> w_d(static_cast<size_t>(V) * d_stride, 0u);
+      std::vector<uint16_t> w_bf16(static_cast<size_t>(V) * D, 0u);
+      std::vector<float> w_f32(static_cast<size_t>(V) * D);
+      for (int32_t r = 0; r < V; ++r) {
+        const float row_gain = 0.5f + 0.0005f * static_cast<float>(r);
+        for (int32_t b = 0; b < nblk; ++b) {
+          float amax = 0.0f;
+          float blk[32];
+          for (int32_t i = 0; i < 32; ++i) {
+            blk[i] = nd(rng) * row_gain;
+            amax = std::max(amax, std::fabs(blk[i]));
+            w_f32[static_cast<size_t>(r) * D + b * 32 + i] = blk[i];
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &blk[i], 4);
+            w_bf16[static_cast<size_t>(r) * D + b * 32 + i] = static_cast<uint16_t>(bits >> 16u);
+          }
+          const float d = amax * (1.0f / 127.0f);
+          const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+          w_d[static_cast<size_t>(r) * d_stride + b] = lm_head_sl::f32_to_f16(d);
+          for (int32_t i = 0; i < 32; ++i) {
+            w_qs[static_cast<size_t>(r) * D + b * 32 + i] =
+                static_cast<int8_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lrint(blk[i] * id)), -127, 127));
+          }
+        }
+      }
+
+      const auto layout = lm_head_sl::compute_bitplane_layout(V, D);
+      const size_t q8_bytes = static_cast<size_t>(V) * (static_cast<size_t>(D) + static_cast<size_t>(d_stride) * 2u);
+      assert(layout.total_bytes * 4u <= q8_bytes);  // >4x smaller than Q8Soa (2-bit + FP16 row scale)
+      std::vector<uint8_t> bp_q8(layout.total_bytes, 0u);
+      std::vector<uint8_t> bp_bf16(layout.total_bytes, 0u);
+      lm_head_sl::pack_bitplanes_from_q8_soa(w_qs.data(), w_d.data(), V, D, d_stride, bp_q8.data(), 2u);
+      lm_head_sl::pack_bitplanes_from_bf16(w_bf16.data(), V, D, bp_bf16.data(), 2u);
+
+      // Construct M=5 peaked hidden states aligned to known target rows + adversarial low-scoring forced draft IDs.
+      constexpr int32_t M = 5;
+      const int32_t targets[M] = {17, 513, 1024, 1599, 2001};
+      const int32_t adv_draft = 42;
+      std::vector<float> x(static_cast<size_t>(M) * D, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t c = 0; c < D; ++c) {
+          // Strongly align with targets[m] and anti-align with adv_draft so adv_draft is outside top-K2!
+          x[static_cast<size_t>(m) * D + c] =
+              2.5f * w_f32[static_cast<size_t>(targets[m]) * D + c] -
+              1.5f * w_f32[static_cast<size_t>(adv_draft) * D + c] + 0.05f * nd(rng);
+        }
+      }
+
+      // Reference full-vocab exact Q8_0 logits
+      std::vector<float> full_logits(static_cast<size_t>(M) * V, 0.0f);
+      const auto ref_res = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+          MuseLmHeadShortlistMode::Off, 512, 128, 0.0f, 1.0f, 0.0f, nullptr, 0, full_logits.data());
+      assert(ref_res.fell_back_full);
+
+      // Deduplicated forced IDs including adversarial low-scoring draft token & duplicates
+      const int32_t raw_force[6] = {adv_draft, adv_draft, 7, 7, targets[0], 1999};
+      int32_t uniq_force[kLmHeadMaxForceIds]{};
+      const int32_t n_uniq = lm_head_sl::dedup_force_ids(raw_force, 6, V, uniq_force);
+      assert(n_uniq == 4);
+
+      // M=1 1b2b shortlist (Plane 0 -> K1=512 -> Plane 0+1 -> K2=128 + forced -> exact Q8_0)
+      std::vector<float> sl1_logits(static_cast<size_t>(V), 0.0f);
+      const auto sl1 = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+          MuseLmHeadShortlistMode::OneTwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl1_logits.data());
+      assert(!sl1.fell_back_full);
+      assert(sl1.argmax[0] == ref_res.argmax[0]);
+      assert(std::fabs(sl1_logits[static_cast<size_t>(adv_draft)] -
+                       full_logits[static_cast<size_t>(adv_draft)]) < 1e-6f);
+      assert(std::fabs(sl1_logits[static_cast<size_t>(sl1.argmax[0])] -
+                       full_logits[static_cast<size_t>(ref_res.argmax[0])]) < 1e-6f);
+
+      // M=5 2b shortlist with forced draft IDs
+      std::vector<float> sl5_logits(static_cast<size_t>(M) * V, 0.0f);
+      const auto sl5 = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+          MuseLmHeadShortlistMode::TwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl5_logits.data());
+      assert(!sl5.fell_back_full);
+      for (int32_t m = 0; m < M; ++m) {
+        assert(sl5.argmax[static_cast<size_t>(m)] == ref_res.argmax[static_cast<size_t>(m)]);
+        // Every forced draft ID MUST receive bit-exact full-precision Q8_0 logit even when anti-aligned!
+        for (int32_t fi = 0; fi < n_uniq; ++fi) {
+          const int32_t fid = uniq_force[fi];
+          assert(std::fabs(sl5_logits[static_cast<size_t>(m) * V + fid] -
+                           full_logits[static_cast<size_t>(m) * V + fid]) < 1e-6f);
+        }
+      }
+
+      // Lossless fallback check: flat/high-margin_min forces exact full-vocab fallback
+      std::vector<float> fb_logits(static_cast<size_t>(M) * V, 0.0f);
+      const auto fb = lm_head_sl::run_host_shortlist_q8(
+          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+          MuseLmHeadShortlistMode::TwoBit, 512, 128, /*margin_min=*/1e6f, 1.0f, 0.0f,
+          raw_force, 6, fb_logits.data());
+      assert(fb.fell_back_full);
+      assert(max_abs_diff_vec(fb_logits, full_logits) < 1e-6f);
+
+      // P2-3 regression: negative Q8 block scale d < 0 must flip sign plane & use |d| for mag threshold
+      {
+        constexpr int32_t n_cols = 32;
+        int8_t neg_qs[n_cols];
+        for (int32_t i = 0; i < n_cols; ++i) neg_qs[i] = static_cast<int8_t>((i & 1) ? 100 : -100);
+        const uint16_t d_pos = lm_head_sl::f32_to_f16(0.25f);
+        const uint16_t d_neg = lm_head_sl::f32_to_f16(-0.25f);
+        const auto lay1 = lm_head_sl::compute_bitplane_layout(1, n_cols);
+        std::vector<uint8_t> bp_pos(lay1.total_bytes, 0u), bp_neg(lay1.total_bytes, 0u);
+        int8_t pos_qs[n_cols];
+        for (int32_t i = 0; i < n_cols; ++i) pos_qs[i] = static_cast<int8_t>(-neg_qs[i]);
+        lm_head_sl::pack_bitplanes_from_q8_soa(pos_qs, &d_pos, 1, n_cols, 1, bp_pos.data(), 1u);
+        lm_head_sl::pack_bitplanes_from_q8_soa(neg_qs, &d_neg, 1, n_cols, 1, bp_neg.data(), 1u);
+        // Same physical weights (pos_qs * +0.25 == neg_qs * -0.25) must produce identical bitplanes!
+        assert(bp_pos == bp_neg);
+      }
+
+      // P1-1 regression: exact 3-pass 32-bit ordered-uint32 radix select (11+11+10 bits) on
+      // float32 counterexample (N_in=8192, K=100) + NaN/-Inf/+Inf/ties -> exact wr==100, 0 duplicates!
+      {
+        auto run_exact_radix_select = [](const std::vector<float>& scores, int32_t K,
+                                         const std::vector<int32_t>& force, int32_t id_stride) {
+          const int32_t N_in = static_cast<int32_t>(scores.size());
+          const uint32_t target_k = static_cast<uint32_t>(std::min({K, N_in, id_stride}));
+          uint32_t rem = target_k;
+          uint32_t hist[2048]{};
+          uint32_t gmax_key = 0u;
+          // Pass 0: top 11 bits
+          for (float v : scores) {
+            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+            gmax_key = std::max(gmax_key, k);
+            hist[k >> 21u]++;
+          }
+          uint32_t cum = 0u, pick0 = 0u;
+          for (int32_t b = 2047; b >= 0; --b) {
+            if (cum + hist[b] >= rem) { pick0 = static_cast<uint32_t>(b); break; }
+            cum += hist[b];
+          }
+          rem -= cum;
+          // Pass 1: middle 11 bits
+          std::memset(hist, 0, sizeof(hist));
+          for (float v : scores) {
+            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+            if ((k >> 21u) == pick0) hist[(k >> 10u) & 2047u]++;
+          }
+          cum = 0u;
+          uint32_t pick1 = 0u;
+          for (int32_t b = 2047; b >= 0; --b) {
+            if (cum + hist[b] >= rem) { pick1 = static_cast<uint32_t>(b); break; }
+            cum += hist[b];
+          }
+          rem -= cum;
+          const uint32_t p1 = (pick0 << 11u) | pick1;
+          // Pass 2: low 10 bits
+          std::memset(hist, 0, 1024u * sizeof(uint32_t));
+          for (float v : scores) {
+            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+            if ((k >> 10u) == p1) hist[k & 1023u]++;
+          }
+          cum = 0u;
+          uint32_t pick2 = 0u;
+          for (int32_t b = 1023; b >= 0; --b) {
+            if (cum + hist[b] >= rem) { pick2 = static_cast<uint32_t>(b); break; }
+            cum += hist[b];
+          }
+          const uint32_t thr_key = (p1 << 10u) | pick2;
+          std::vector<int32_t> out;
+          out.reserve(static_cast<size_t>(id_stride));
+          for (int32_t i = 0; i < N_in; ++i) {
+            if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) > thr_key) {
+              out.push_back(i);
+            }
+          }
+          assert(out.size() < target_k);
+          for (int32_t i = 0; i < N_in && out.size() < target_k; ++i) {
+            if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) == thr_key) {
+              out.push_back(i);
+            }
+          }
+          assert(out.size() == target_k);
+          int32_t uniq_f[kLmHeadMaxForceIds]{};
+          const int32_t nf = lm_head_sl::dedup_force_ids(
+              force.data(), static_cast<int32_t>(force.size()), N_in, uniq_f);
+          for (int32_t j = 0; j < nf && static_cast<int32_t>(out.size()) < id_stride; ++j) {
+            if (std::find(out.begin(), out.end(), uniq_f[j]) == out.end()) out.push_back(uniq_f[j]);
+          }
+          return std::pair<std::vector<int32_t>, float>{
+              out,
+              (gmax_key != 0u && thr_key != 0u)
+                  ? (lm_head_sl::ordered_u32_to_float(gmax_key) - lm_head_sl::ordered_u32_to_float(thr_key))
+                  : 0.0f};
+        };
+
+        // Case 1: Exact float32 counterexample (1x 1023.0f, 89x 501.0001f, 200x 500.5f, 7901x 100.0f, 1x 0.0f)
+        std::vector<float> ce;
+        ce.reserve(8192);
+        ce.push_back(1023.0f);
+        for (int i = 0; i < 89; ++i) ce.push_back(501.0001f);
+        for (int i = 0; i < 200; ++i) ce.push_back(500.5f);
+        for (int i = 0; i < 7901; ++i) ce.push_back(100.0f);
+        ce.push_back(0.0f);
+        assert(ce.size() == 8192u);
+        const auto [sel1, margin1] = run_exact_radix_select(ce, 100, {}, 132);
+        assert(sel1.size() == 100u);
+        assert(std::fabs(margin1 - (1023.0f - 500.5f)) < 1e-4f);
+        {
+          std::vector<int32_t> sorted = sel1;
+          std::sort(sorted.begin(), sorted.end());
+          assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+          int32_t n_top90 = 0, n_tie = 0;
+          for (int32_t id : sel1) {
+            if (ce[static_cast<size_t>(id)] > 500.5f) ++n_top90;
+            else if (ce[static_cast<size_t>(id)] == 500.5f) ++n_tie;
+            else assert(false && "selected item below threshold");
+          }
+          assert(n_top90 == 90 && n_tie == 10);
+        }
+
+        // Case 2: NaN, -Inf, +Inf, -0.0f, +0.0f, and all-ties + duplicated forced IDs
+        std::vector<float> edge(256, std::numeric_limits<float>::quiet_NaN());
+        for (int i = 0; i < 50; ++i) edge[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
+        for (int i = 50; i < 80; ++i) edge[static_cast<size_t>(i)] = -0.0f;
+        for (int i = 80; i < 120; ++i) edge[static_cast<size_t>(i)] = +0.0f;
+        for (int i = 120; i < 130; ++i) edge[static_cast<size_t>(i)] = 1.5f;
+        const auto [sel2, margin2] = run_exact_radix_select(edge, 64, {0, 0, 255, 120}, 96);
+        assert(sel2.size() == 66u);  // 64 top + 2 unseen forced (0 and 255; 120 already in top-64)
+        assert(std::fabs(margin2 - 1.5f) < 1e-6f);
+        {
+          std::vector<int32_t> sorted = sel2;
+          std::sort(sorted.begin(), sorted.end());
+          assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+        }
+      }
+    }
+
+    // 6B. Rank 5 & 6: Uniform code_id==2 (_c2) FM2E + cnt<=4 sdot4 + M=48 wmma48 + 4-token BF16 solo GDP rollback
+    for (uint8_t ucode : {uint8_t{2u}, uint8_t{3u}}) {
+      const auto gguf_bytes = build_fitq2_nemochonk_gguf(ucode);
+      const auto path = std::filesystem::temp_directory_path() /
+          ("annul_nemochonk_wave6_c" + std::to_string(ucode) + "_" + std::to_string(getpid()) + ".gguf");
+      {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()),
+                  static_cast<std::streamsize>(gguf_bytes.size()));
+      }
+
+      std::string err;
+      // P1-2 regression: max_slots == 1 with n_logit_rows == 8 must never overflow minp_*_off buffers!
+      auto opts_w6 = make_test_init_opts(128, 64, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      opts_w6.lm_head_shortlist_mode = MuseLmHeadShortlistMode::Auto;
+      opts_w6.lm_head_shortlist_min_vocab = 32;
+      opts_w6.lm_head_shortlist_k = 32;
+      opts_w6.lm_head_shortlist_k1 = 48;
+
+      NemoChonkAqlEngine eng_bat, eng_seq;
+      assert(eng_bat.init(opts_w6, err) && eng_bat.load_model(path.string(), err));
+      auto opts_ref = make_test_init_opts(128, 64, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      opts_ref.lm_head_shortlist_mode = MuseLmHeadShortlistMode::Off;
+      assert(eng_seq.init(opts_ref, err) && eng_seq.load_model(path.string(), err));
+
+      // P1-2 & P2-2 regression: max_slots == 1 with n_logit_rows == 8 (hits Auto -> 2b path & minp_rows_cap >= 8)
+      {
+        const std::vector<int32_t> seq8 = {1, 5, 9, 13, 17, 21, 25, 29};
+        std::vector<int32_t> am8_sl, am8_ref;
+        assert(eng_bat.forward_trunk(seq8, 8, am8_sl, nullptr, err));
+        assert(eng_seq.forward_trunk(seq8, 8, am8_ref, nullptr, err));
+        assert(am8_sl.size() == 8u && am8_sl == am8_ref);
+        eng_bat.reset_state();
+        eng_seq.reset_state();
+      }
+
+      // M=48 batch forward (exercises k_nc_q8_iu8_wmma48 + multi_wmma48 + grouped _c2/_c3 MoE!)
+      std::vector<int32_t> seq48(48);
+      for (int32_t i = 0; i < 48; ++i) seq48[static_cast<size_t>(i)] = (i * 7 + 3) % 64;
+      std::vector<int32_t> am48, am1;
+      std::vector<float> lg48, lg1;
+      assert(eng_bat.forward_trunk(seq48, 1, am48, &lg48, err));
+      for (int32_t i = 0; i < 48; ++i) {
+        const int32_t one[1] = {seq48[static_cast<size_t>(i)]};
+        assert(eng_seq.forward_trunk(one, 1, am1, (i == 47) ? &lg1 : nullptr, err));
+      }
+      const float md48 = max_abs_diff_vec(lg48, lg1);
+      const float cs48 = cosine_similarity_vec(lg48, lg1);
+      assert(cs48 > 0.9995f);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      assert(md48 < 0.1f);
+#else
+      assert(md48 < 1e-3f);
+#endif
+      assert(am48[0] == am1[0]);
+
+      // Solo M=5 verify + 4-token BF16 GDP trace 1-launch restore across EVERY keep in 1..4 (and full-accept 5)!
+      const std::vector<int32_t> prefix = {3, 11, 19, 27};
+      const std::vector<int32_t> verify5 = {5, 13, 21, 29, 37};
+      const std::vector<int32_t> follow2 = {41, 43};
+      for (int32_t n_keep = 1; n_keep <= 5; ++n_keep) {
+        eng_bat.reset_state();
+        eng_seq.reset_state();
+        std::vector<int32_t> am_p, am_v, am_f, am_r;
+        std::vector<float> lg_f, lg_r;
+        assert(eng_bat.forward_trunk(prefix, 1, am_p, nullptr, err));
+        assert(eng_seq.forward_trunk(prefix, 1, am_p, nullptr, err));
+
+        const int32_t base_pos = eng_bat.pos();
+        // Verify M=5 (records 4-token BF16 solo GDP trace on AQL; exercises cnt<=4 sdot4 + _c2/_c3 + shortlist!)
+        assert(eng_bat.verify_mtp_chain(verify5, am_v, nullptr, err));
+        assert(eng_bat.rollback_mtp_chain(base_pos, n_keep, 5, err));
+        assert(eng_bat.pos() == base_pos + n_keep);
+
+        // Reference sequential decode of only the n_keep kept tokens
+        for (int32_t k = 0; k < n_keep; ++k) {
+          const int32_t one[1] = {verify5[static_cast<size_t>(k)]};
+          assert(eng_seq.forward_trunk(one, 1, am_r, nullptr, err));
+        }
+        assert(eng_seq.pos() == eng_bat.pos());
+
+        // Advance 2 more tokens after rollback and verify exact parity!
+        for (size_t fi = 0; fi < follow2.size(); ++fi) {
+          const int32_t one[1] = {follow2[fi]};
+          assert(eng_bat.forward_trunk(one, 1, am_f, &lg_f, err));
+          assert(eng_seq.forward_trunk(one, 1, am_r, &lg_r, err));
+          const float md = max_abs_diff_vec(lg_f, lg_r);
+          const float cs = cosine_similarity_vec(lg_f, lg_r);
+          assert(cs > 0.9995f);
+          assert(md < 5e-2f);
+          assert(am_f[0] == am_r[0]);
+        }
+      }
+
+      // Also verify M=5 greedy decode_greedy_step with shortlist active vs off!
+      eng_bat.reset_state();
+      eng_seq.reset_state();
+      {
+        std::vector<int32_t> am_p;
+        assert(eng_bat.forward_trunk(prefix, 1, am_p, nullptr, err));
+        assert(eng_seq.forward_trunk(prefix, 1, am_p, nullptr, err));
+        std::vector<int32_t> em_sl, em_ref;
+        NemoChonkStepStats st_sl{}, st_ref{};
+        assert(eng_bat.decode_greedy_step(am_p[0], 4, em_sl, st_sl, err));
+        assert(eng_seq.decode_greedy_step(am_p[0], 4, em_ref, st_ref, err));
+        assert(em_sl == em_ref);
+      }
+
+      std::filesystem::remove(path);
+    }
+
+    // 6C. Host tile-math verification of MTILE=48 (IM=3, JN=1) Q8 IU8 WMMA & cnt=1..4 sdot4 parity
+    {
+      constexpr int32_t M = 48, N = 128, K = 128;
+      constexpr int32_t nblk = K / 32;
+      std::mt19937 rng(20261226u);
+      std::uniform_int_distribution<int> qd(-127, 127);
+      std::uniform_real_distribution<float> sd(0.01f, 0.25f);
+      std::vector<int8_t> Wq(static_cast<size_t>(N) * K), Xq(static_cast<size_t>(M) * K);
+      std::vector<uint16_t> Wd(static_cast<size_t>(N) * nblk);
+      std::vector<float> Xd(static_cast<size_t>(M) * nblk);
+      for (auto& v : Wq) v = static_cast<int8_t>(qd(rng));
+      for (auto& v : Xq) v = static_cast<int8_t>(qd(rng));
+      for (auto& v : Wd) v = lm_head_sl::f32_to_f16(sd(rng));
+      for (auto& v : Xd) v = sd(rng);
+
+      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+      std::vector<float> y_t48(static_cast<size_t>(M) * N, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t b = 0; b < nblk; ++b) {
+            int32_t isum = 0;
+            for (int32_t k = 0; k < 32; ++k) {
+              isum += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + k]) *
+                      static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + k]);
+            }
+            acc += static_cast<double>(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b])) *
+                   static_cast<double>(Xd[static_cast<size_t>(m) * nblk + b]) * static_cast<double>(isum);
+          }
+          y_ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+        }
+      }
+      // Simulate MTILE=48 (IM=3, JN=1, 8 waves x 16 N-cols)
+      for (int32_t wave = 0; wave < 8; ++wave) {
+        for (int32_t i = 0; i < 3; ++i) {
+          for (int32_t l16 = 0; l16 < 16; ++l16) {
+            const int32_t n = wave * 16 + l16;
+            for (int32_t lhi = 0; lhi < 2; ++lhi) {
+              for (int32_t k = 0; k < 8; ++k) {
+                const int32_t m = i * 16 + k * 2 + lhi;
+                float acc = 0.0f;
+                for (int32_t b = 0; b < nblk; ++b) {
+                  int32_t z = 0;
+                  for (int32_t c = 0; c < 32; ++c) {
+                    z += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + c]) *
+                         static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + c]);
+                  }
+                  acc = std::fma(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b]) *
+                                     Xd[static_cast<size_t>(m) * nblk + b],
+                                 static_cast<float>(z), acc);
+                }
+                y_t48[static_cast<size_t>(m) * N + n] = acc;
+              }
+            }
+          }
+        }
+      }
+      assert(max_abs_diff_vec(y_t48, y_ref) < 1e-3f);
+    }
+
+    std::printf("[PASS] Wave 6 (PR #207): 2-bit lm_head shortlist + forced draft-ID union + dedup + lossless fallback, FM2E _c2/_c3 + cnt<=4 sdot4, Q8 wmma48 (M=48) <1e-3 parity, and 4-token BF16 solo GDP rollback (keep=1..5)!\n");
+    std::fflush(stdout);
+  });
+
+  // Wave 7 (PR #209) unit tests:
+  //   7A. Mixed-precision dense-trunk GGUF (single-matrix FTQ2 t3/t3p5 Hadamard-128 + Q4_0 across GDP,
+  //       dense_ffn, shared_exp, latent_down/up, and blk.40 dense) verified across M=1, 5, 16, 48!
+  //   7B. On-GPU conf_stop 1-burst blk.40 chain early-stop parity for n_valid_drafts == 0, 1, 2, 3, 4
+  //       vs step-by-step CPU conf_stop (state-machine + full E2E decode_greedy_step)!
+  run_isolated([&]() {
+    // 7A. Mixed FTQ2 + Q4_0 dense-trunk E2E across M = 1, 5, 16, 48
+    {
+      const auto gguf_bytes = build_wave7_mixed_trunk_gguf();
+      const auto path = std::filesystem::temp_directory_path() /
+          ("annul_nemochonk_wave7_mixed_" + std::to_string(getpid()) + ".gguf");
+      {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()),
+                  static_cast<std::streamsize>(gguf_bytes.size()));
+      }
+
+      std::string err;
+      auto opts = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      NemoChonkAqlEngine eng_bat, eng_seq;
+      assert(eng_bat.init(opts, err) && eng_bat.load_model(path.string(), err));
+      assert(eng_seq.init(opts, err) && eng_seq.load_model(path.string(), err));
+      assert(eng_bat.arch().dense_ffn_dim == 256);
+      assert(eng_bat.arch().gdp_num_householder == 3);
+
+      const int32_t test_ms[4] = {1, 5, 16, 48};
+      for (int32_t M_cur : test_ms) {
+        eng_bat.reset_state();
+        eng_seq.reset_state();
+        std::vector<int32_t> seq(static_cast<size_t>(M_cur));
+        for (int32_t i = 0; i < M_cur; ++i) seq[static_cast<size_t>(i)] = (i * 11 + 5) % 64;
+        std::vector<int32_t> am_b, am_s;
+        std::vector<float> lg_b, lg_s;
+        assert(eng_bat.forward_trunk(seq, 1, am_b, &lg_b, err));
+        for (int32_t i = 0; i < M_cur; ++i) {
+          const int32_t one[1] = {seq[static_cast<size_t>(i)]};
+          assert(eng_seq.forward_trunk(one, 1, am_s, (i == M_cur - 1) ? &lg_s : nullptr, err));
+        }
+        const float md = max_abs_diff_vec(lg_b, lg_s);
+        const float cs = cosine_similarity_vec(lg_b, lg_s);
+        assert(cs > 0.9995f);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        assert(md < 0.1f);
+#else
+        assert(md < 1e-3f);
+#endif
+        assert(am_b[0] == am_s[0]);
+      }
+
+      // Direct FTQ2 (t2, t2p5, t3, t3p5) + Q4_0 matmul numerical parity (< 1e-3f vs FP32 reference) across M=1,5,16,48!
+      {
+        std::mt19937 rng(20261228u);
+        std::uniform_real_distribution<float> xd(-0.5f, 0.5f);
+        constexpr int32_t N = 128, K = 256;
+        for (int32_t M_cur : test_ms) {
+          std::vector<float> x(static_cast<size_t>(M_cur) * K);
+          for (auto& v : x) v = xd(rng);
+
+          // Q4_0 dequant + Q8_1 dot parity vs exact FP32 Q4_0 matvec
+          auto q4_tb = make_q4_0_tensor("test_q4", K, N, rng, 0.25f);
+          const int32_t nblk = K / 32;
+          std::vector<float> y_fp32(static_cast<size_t>(M_cur) * N, 0.0f);
+          std::vector<float> y_q81(static_cast<size_t>(M_cur) * N, 0.0f);
+          for (int32_t m = 0; m < M_cur; ++m) {
+            std::vector<int8_t> xq(K);
+            std::vector<float> x_d(nblk);
+            for (int32_t b = 0; b < nblk; ++b) {
+              float amax = 0.0f;
+              for (int32_t j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[static_cast<size_t>(m) * K + b * 32 + j]));
+              x_d[b] = amax / 127.0f;
+              const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+              for (int32_t j = 0; j < 32; ++j) {
+                xq[b * 32 + j] = static_cast<int8_t>(std::clamp<int32_t>(
+                    static_cast<int32_t>(std::lrintf(x[static_cast<size_t>(m) * K + b * 32 + j] * id)), -127, 127));
+              }
+            }
+            for (int32_t n = 0; n < N; ++n) {
+              float a_f = 0.0f, a_q = 0.0f;
+              const uint8_t* rp = q4_tb.bytes.data() + static_cast<size_t>(n) * nblk * 18u;
+              for (int32_t b = 0; b < nblk; ++b) {
+                uint16_t d16 = 0;
+                std::memcpy(&d16, rp + b * 18u, 2);
+                const float dw = lm_head_sl::f16_to_f32(d16);
+                int32_t isum = 0;
+                float fsum = 0.0f;
+                for (int32_t j = 0; j < 16; ++j) {
+                  const uint8_t pk = rp[b * 18u + 2u + j];
+                  const int32_t q0 = static_cast<int32_t>(pk & 0xFu) - 8;
+                  const int32_t q1 = static_cast<int32_t>(pk >> 4u) - 8;
+                  fsum += static_cast<float>(q0) * x[static_cast<size_t>(m) * K + b * 32 + j] +
+                          static_cast<float>(q1) * x[static_cast<size_t>(m) * K + b * 32 + j + 16];
+                  isum += q0 * static_cast<int32_t>(xq[b * 32 + j]) +
+                          q1 * static_cast<int32_t>(xq[b * 32 + j + 16]);
+                }
+                a_f += dw * fsum;
+                a_q += dw * x_d[b] * static_cast<float>(isum);
+              }
+              y_fp32[static_cast<size_t>(m) * N + n] = a_f;
+              y_q81[static_cast<size_t>(m) * N + n] = a_q;
+            }
+          }
+          assert(cosine_similarity_vec(y_q81, y_fp32) > 0.9999f);
+          assert(max_abs_diff_vec(y_q81, y_fp32) < 1e-2f);
+
+          // Single-matrix FTQ2 (code_id = 2 t3 & code_id = 3 t3p5) int8x128 IU8 parity vs exact FP32 decode_tile_f32_host
+          for (uint8_t cid : {uint8_t{2}, uint8_t{3}}) {
+            auto ftq_tb = make_ftq2_dense_tensor("test_ftq2", K, N, cid, rng, 0.15f, true);
+            muse_fitq2::Fitq2TensorHeader hdr{};
+            muse_fitq2::Fitq2BlobLayout lay{};
+            assert(muse_fitq2::parse_fitq2_header(ftq_tb.bytes.data(), ftq_tb.bytes.size(), hdr, lay));
+            const uint32_t* tiles = reinterpret_cast<const uint32_t*>(ftq_tb.bytes.data() + lay.tiles_off);
+            const float* s_eff = reinterpret_cast<const float*>(ftq_tb.bytes.data() + lay.scales_off);
+            const uint8_t* suh = ftq_tb.bytes.data() + lay.suh_off;
+            std::vector<float> yf(static_cast<size_t>(M_cur) * N, 0.0f);
+            std::vector<float> yf_q(static_cast<size_t>(M_cur) * N, 0.0f);
+            std::vector<float> yq(static_cast<size_t>(M_cur) * N, 0.0f);
+            for (int32_t m = 0; m < M_cur; ++m) {
+              std::vector<float> xrot(K);
+              for (int32_t c = 0; c < K; ++c) {
+                float xv = x[static_cast<size_t>(m) * K + c];
+                if ((suh[c >> 3] >> (c & 7)) & 1u) xv = -xv;
+                xrot[c] = xv;
+              }
+              for (int32_t sb = 0; sb < K; sb += 128) {
+                for (int32_t st = 1; st < 128; st <<= 1) {
+                  for (int32_t i = 0; i < 128; i += st * 2) {
+                    for (int32_t j = 0; j < st; ++j) {
+                      const float a = xrot[sb + i + j], b = xrot[sb + i + j + st];
+                      xrot[sb + i + j] = a + b;
+                      xrot[sb + i + j + st] = a - b;
+                    }
+                  }
+                }
+                for (int32_t i = 0; i < 128; ++i) xrot[sb + i] *= 0.08838834764831845f;
+              }
+              std::vector<int8_t> xq(K);
+              std::vector<float> xq_f32(K);
+              std::vector<float> xd_s(K / 128), xsum_s(K / 128);
+              for (int32_t sb = 0; sb < K / 128; ++sb) {
+                float amax = 0.0f;
+                for (int32_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xrot[sb * 128 + i]));
+                const float d = amax / 127.0f;
+                const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int32_t qs = 0;
+                for (int32_t i = 0; i < 128; ++i) {
+                  const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(xrot[sb * 128 + i] * id)), -127, 127);
+                  xq[sb * 128 + i] = static_cast<int8_t>(q);
+                  xq_f32[sb * 128 + i] = d * static_cast<float>(q);
+                  qs += q;
+                }
+                xd_s[sb] = d;
+                xsum_s[sb] = d * static_cast<float>(qs);
+              }
+              const float bias = (cid == 3u) ? 0.0f : (128.0f - hdr.centre_f32);
+              for (int32_t rt = 0; rt < N / 16; ++rt) {
+                for (int32_t ct = 0; ct < K / 16; ++ct) {
+                  const int32_t sb = ct >> 3;
+                  int8_t wi8[256];
+                  float wf32[256];
+                  const uint32_t* twp = tiles + (static_cast<size_t>(rt) * (K / 16) + ct) * hdr.tile_words;
+                  muse_fitq2::decode_tile_i8_host(cid, twp, wi8);
+                  muse_fitq2::decode_tile_f32_host(hdr, twp, s_eff + rt * 16, wf32);
+                  for (int32_t lr = 0; lr < 16; ++lr) {
+                    float af = 0.0f, afq = 0.0f;
+                    int32_t isum = 0;
+                    for (int32_t lc = 0; lc < 16; ++lc) {
+                      af += wf32[lr * 16 + lc] * xrot[ct * 16 + lc];
+                      afq += wf32[lr * 16 + lc] * xq_f32[ct * 16 + lc];
+                      isum += static_cast<int32_t>(wi8[lr * 16 + lc]) * static_cast<int32_t>(xq[ct * 16 + lc]);
+                    }
+                    yf[static_cast<size_t>(m) * N + rt * 16 + lr] += af;
+                    yf_q[static_cast<size_t>(m) * N + rt * 16 + lr] += afq;
+                    yq[static_cast<size_t>(m) * N + rt * 16 + lr] += xd_s[sb] * static_cast<float>(isum);
+                  }
+                }
+                for (int32_t lr = 0; lr < 16; ++lr) {
+                  float bsum = 0.0f;
+                  for (int32_t sb = 0; sb < K / 128; ++sb) bsum += bias * xsum_s[sb];
+                  yq[static_cast<size_t>(m) * N + rt * 16 + lr] =
+                      (yq[static_cast<size_t>(m) * N + rt * 16 + lr] + bsum) * s_eff[rt * 16 + lr];
+                }
+              }
+            }
+            // Algebraic IU8 exactness (< 1e-4f) AND unquantized FP32 fidelity (cos > 0.9998f)!
+            assert(max_abs_diff_vec(yq, yf_q) < 1e-4f);
+            assert(cosine_similarity_vec(yq, yf) > 0.9998f);
+          }
+        }
+      }
+
+      // 7B-1: Full E2E decode_greedy_step with conf_stop sweep on mixed FTQ2+Q4_0 blk.40!
+      // Verify step-by-step CPU conf_stop parity across early-stop and full-draft regimes + follow-up KV integrity!
+      {
+        const std::vector<int32_t> prompt = {2, 9, 17, 25, 33};
+        // Step-by-step reference probs at each blk.40 draft depth d = 0..3
+        eng_seq.reset_state();
+        int32_t tk0 = -1;
+        assert(eng_seq.prefill(prompt, tk0, nullptr, false, err));
+        std::vector<int32_t> ref_drafts;
+        std::vector<float> ref_pmax;
+        int32_t prev = tk0;
+        int32_t mpos = eng_seq.pos() - 1;
+        for (int32_t d = 0; d < 4; ++d) {
+          int32_t pred = 0;
+          std::vector<float> lg;
+          assert(eng_seq.forward_mtp_step_one(prev, mpos, d == 0, pred, &lg, err));
+          float mx = lg[0];
+          for (float v : lg) mx = std::max(mx, v);
+          double s = 0.0;
+          for (float v : lg) s += std::exp(static_cast<double>(v - mx));
+          ref_drafts.push_back(pred);
+          ref_pmax.push_back(static_cast<float>(1.0 / s));
+          prev = pred;
+          mpos += 1;
+        }
+        // Baseline greedy sequence (no MTP) for 8 tokens
+        eng_seq.reset_state();
+        int32_t tk_plain = -1;
+        assert(eng_seq.prefill(prompt, tk_plain, nullptr, false, err));
+        std::vector<int32_t> seq_plain = {tk_plain};
+        for (int32_t i = 0; i < 8; ++i) {
+          std::vector<int32_t> am;
+          const int32_t one[1] = {seq_plain.back()};
+          assert(eng_seq.forward_trunk(one, 1, am, nullptr, err));
+          seq_plain.push_back(am[0]);
+        }
+
+        // Test thresholds hitting full depth (0.0), early stop at d=1 (0.9999), and mid thresholds!
+        std::vector<float> thresholds = {0.0f, 0.9999f};
+        for (int32_t d = 0; d < 3; ++d) {
+          thresholds.push_back(std::max(1e-4f, ref_pmax[static_cast<size_t>(d)] - 1e-4f));
+          thresholds.push_back(std::min(0.9999f, ref_pmax[static_cast<size_t>(d)] + 1e-4f));
+        }
+        for (float thr : thresholds) {
+          int32_t expected_prop = 4;
+          if (thr > 0.0f) {
+            expected_prop = 0;
+            for (int32_t d = 0; d < 4; ++d) {
+              expected_prop = d + 1;
+              if (d + 1 < 4 && ref_pmax[static_cast<size_t>(d)] < thr) break;
+            }
+          }
+          eng_bat.reset_state();
+          int32_t tk_c = -1;
+          assert(eng_bat.prefill(prompt, tk_c, nullptr, false, err));
+          assert(tk_c == tk_plain);
+          std::vector<int32_t> em;
+          NemoChonkStepStats st{};
+          assert(eng_bat.decode_greedy_step(tk_c, 4, em, st, err, thr));
+          assert(st.mtp_proposed == expected_prop);
+          assert(!em.empty());
+          for (size_t k = 0; k < em.size() && k + 1 < seq_plain.size(); ++k) {
+            assert(em[k] == seq_plain[k + 1]);
+          }
+          // Run a second step after early stop to prove blk.40 KV cache was NOT corrupted by stopped steps!
+          std::vector<int32_t> em2;
+          NemoChonkStepStats st2{};
+          assert(eng_bat.decode_greedy_step(em.back(), 4, em2, st2, err, thr));
+          assert(!em2.empty());
+          const size_t base_k = em.size();
+          for (size_t k = 0; k < em2.size() && base_k + k + 1 < seq_plain.size(); ++k) {
+            assert(em2[k] == seq_plain[base_k + k + 1]);
+          }
+        }
+      }
+
+      std::filesystem::remove(path);
+    }
+
+    // 7A-2: Negative loader check: reject unsupported token_embd.weight format (Q4_0 / FTQ2) cleanly!
+    {
+      std::mt19937 rng_bad(20261229u);
+      for (int bad_kind = 0; bad_kind < 2; ++bad_kind) {
+        std::vector<TensorBlob> ts_bad;
+        if (bad_kind == 0) {
+          ts_bad.push_back(make_q4_0_tensor("token_embd.weight", 128, 64, rng_bad, 0.2f));
+        } else {
+          ts_bad.push_back(make_ftq2_dense_tensor("token_embd.weight", 128, 64, 3u, rng_bad, 0.12f, true));
+        }
+        ts_bad.push_back(make_f32_const("output_norm.weight", {128}, std::vector<float>(128, 1.0f)));
+        GgufWriter bw;
+        bw.out.insert(bw.out.end(), {'G', 'G', 'U', 'F'});
+        bw.u32(3);
+        bw.u64(ts_bad.size());
+        bw.u64(3);
+        bw.kv_str("general.architecture", "nemochonk");
+        bw.kv_u32("nemochonk.embedding_length", 128);
+        bw.kv_u32("nemochonk.block_count", 0);
+        uint64_t rel = 0;
+        for (const auto& t : ts_bad) {
+          bw.str(t.name);
+          bw.u32(static_cast<uint32_t>(t.ne.size()));
+          for (uint64_t d : t.ne) bw.u64(d);
+          bw.u32(t.raw_type);
+          bw.u64(rel);
+          rel += ((t.bytes.size() + 31u) / 32u) * 32u;
+        }
+        bw.align32();
+        for (const auto& t : ts_bad) {
+          bw.out.insert(bw.out.end(), t.bytes.begin(), t.bytes.end());
+          bw.align32();
+        }
+        const auto bad_path = std::filesystem::temp_directory_path() /
+            ("annul_nemochonk_wave7_bad_emb_" + std::to_string(bad_kind) + "_" + std::to_string(getpid()) + ".gguf");
+        {
+          std::ofstream ofs(bad_path, std::ios::binary);
+          ofs.write(reinterpret_cast<const char*>(bw.out.data()),
+                    static_cast<std::streamsize>(bw.out.size()));
+        }
+        std::string bad_err;
+        auto bad_opts = make_test_init_opts(128, 16, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+        NemoChonkAqlEngine eng_bad;
+        assert(eng_bad.init(bad_opts, bad_err));
+        const bool loaded = eng_bad.load_model(bad_path.string(), bad_err);
+        std::filesystem::remove(bad_path);
+        assert(!loaded);
+        assert(bad_err.find("Unsupported token_embd.weight format") != std::string::npos);
+      }
+    }
+
+    // 7B-2: Exact GPU conf_stop state-machine parity across ALL n_valid_drafts == 0, 1, 2, 3, 4!
+    {
+      constexpr int32_t D_draft = 4;
+      constexpr int32_t V_head = 64;
+      const std::vector<int32_t> d2t = [&]() {
+        std::vector<int32_t> lut(V_head);
+        for (int32_t i = 0; i < V_head; ++i) lut[static_cast<size_t>(i)] = (i * 17 + 5) % 256;
+        return lut;
+      }();
+      // Construct 4-step logit vectors with controlled p_top1 = {0.80, 0.55, 0.30, 0.10}
+      auto make_logits_with_ptop1 = [](int32_t V, int32_t peak_idx, float target_p) {
+        std::vector<float> lg(static_cast<size_t>(V), 0.0f);
+        // 1 / (1 + (V - 1) * exp(-delta)) = target_p  =>  delta = log((V - 1) * target_p / (1 - target_p))
+        const float delta = std::log(static_cast<float>(V - 1) * target_p / (1.0f - target_p));
+        lg[static_cast<size_t>(peak_idx)] = delta;
+        return lg;
+      };
+      const int32_t raw_peaks[D_draft] = {7, 19, 31, 45};
+      const float step_probs[D_draft] = {0.80f, 0.55f, 0.30f, 0.10f};
+      std::vector<std::vector<float>> step_lg(D_draft);
+      for (int32_t d = 0; d < D_draft; ++d) {
+        step_lg[static_cast<size_t>(d)] = make_logits_with_ptop1(V_head, raw_peaks[d], step_probs[d]);
+      }
+
+      // Case 1: min_drafts == 0 -> exercises n_valid_drafts == 0, 1, 2, 3, 4!
+      const std::pair<float, int32_t> cases_m0[5] = {
+          {0.90f, 0},
+          {0.70f, 1},
+          {0.40f, 2},
+          {0.20f, 3},
+          {0.05f, 4},
+      };
+      for (const auto& [thr, want_n] : cases_m0) {
+        int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
+        int32_t chain_out[D_draft] = {-1, -1, -1, -1};
+        int32_t kv_writes = 0;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          if (stop_flag == 0) kv_writes++;
+          NemoChonkAqlEngine::mtp_chain_advance_step_host(
+              raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
+              thr, d, D_draft, /*min_drafts=*/0, stop_flag, valid_cnt, tok_out, chain_out);
+        }
+        // Step-by-step CPU reference (stop-before-emit)
+        std::vector<int32_t> cpu_toks;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          if (step_probs[d] < thr) break;
+          cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
+        }
+        assert(valid_cnt == want_n);
+        assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
+        for (int32_t i = 0; i < valid_cnt; ++i) {
+          assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = valid_cnt; i < D_draft; ++i) {
+          assert(chain_out[i] == -1);
+        }
+        // Stopped steps beyond the halting step never write KV!
+        assert(kv_writes == std::min(D_draft, want_n + 1));
+      }
+
+      // Case 2: min_drafts == 1 (default decode_greedy_step semantics) -> exercises n_valid_drafts == 1, 2, 3, 4!
+      const std::pair<float, int32_t> cases_m1[4] = {
+          {0.90f, 1},
+          {0.70f, 2},
+          {0.40f, 3},
+          {0.20f, 4},
+      };
+      for (const auto& [thr, want_n] : cases_m1) {
+        int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
+        int32_t chain_out[D_draft] = {-1, -1, -1, -1};
+        int32_t kv_writes = 0;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          if (stop_flag == 0) kv_writes++;
+          NemoChonkAqlEngine::mtp_chain_advance_step_host(
+              raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
+              thr, d, D_draft, /*min_drafts=*/1, stop_flag, valid_cnt, tok_out, chain_out);
+        }
+        // Exact CPU decode_greedy_step reference
+        std::vector<int32_t> cpu_toks;
+        for (int32_t d = 0; d < D_draft; ++d) {
+          cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
+          if (thr > 0.0f && d + 1 < D_draft && step_probs[d] < thr) break;
+        }
+        assert(valid_cnt == want_n);
+        assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
+        assert(kv_writes == want_n);
+        for (int32_t i = 0; i < valid_cnt; ++i) {
+          assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = valid_cnt; i < D_draft; ++i) {
+          assert(chain_out[i] == -1);
+        }
+      }
+    }
+
+    std::printf("[PASS] Wave 7 (PR #209): Mixed FTQ2 (t3/t3p5 H_128) + Q4_0 dense trunk (GDP/dense_ffn/shared_exp/blk.40) across M=1/5/16/48 + on-GPU conf_stop 1-burst early-stop parity (n_valid_drafts=0..4)!\n");
+    std::fflush(stdout);
+  });
   return 0;
 }

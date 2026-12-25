@@ -43,6 +43,7 @@ using ze_device_mem_alloc_flags_t = uint32_t;
 using ze_host_mem_alloc_flags_t = uint32_t;
 using ze_fence_flags_t = uint32_t;
 using ze_kernel_flags_t = uint32_t;
+using ze_kernel_indirect_access_flags_t = uint32_t;
 using ze_physical_mem_flags_t = uint32_t;
 using ze_memory_access_attribute_t = uint32_t;
 
@@ -93,6 +94,10 @@ inline constexpr ze_structure_type_t ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES = 0x00
 inline constexpr ze_physical_mem_flags_t ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE = 1u << 0;
 inline constexpr ze_memory_access_attribute_t ZE_MEMORY_ACCESS_ATTRIBUTE_NONE = 0u;
 inline constexpr ze_memory_access_attribute_t ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE = 1u;
+
+inline constexpr ze_kernel_indirect_access_flags_t ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST = 1u << 0;
+inline constexpr ze_kernel_indirect_access_flags_t ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE = 1u << 1;
+inline constexpr ze_kernel_indirect_access_flags_t ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED = 1u << 2;
 
 inline constexpr uint32_t ZE_DEVICE_TYPE_GPU = 1u;
 
