@@ -3741,6 +3741,8 @@ struct MuseJob {
   bool had_tool_call = false;
   bool hit_stop_str = false;
   bool async_emit = false;
+  bool prefilling = false;
+  kps::keel::MuseGlimmerEngine::ChunkedPrefillState prefill_st{};
 
   // Shared completion / streaming synchronization between scheduler thread and HTTP worker.
   std::mutex mu;
@@ -4516,9 +4518,10 @@ class MuseScheduler {
   }
 
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
+  // Protect long multi-turn trajectories (>2048 tokens) from eviction by short one-shot prompts.
   int32_t pick_idle_slot(std::span<const int32_t> toks, int32_t first_message_end, bool has_vision = false) const {
     const auto snaps = engine_.slot_snapshots();
-    kps::serve::SlotChoice choice(first_message_end, /*short_page=*/0);  // a full seat gives its oldest page
+    kps::serve::SlotChoice choice(first_message_end, /*short_page=*/2048);
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
@@ -4792,6 +4795,22 @@ class MuseScheduler {
     return !j.need_logits || (tools_may_draft(j) && tree_job_eligible(j, sampling_needs_exact_head(j)));
   }
 
+  // Maximum batch concurrency at which DFlash-2 batched tree decode can run.
+  int32_t dflash2_batch_cap() const noexcept {
+    if (!engine_.has_dflash2()) return 1;
+    if (!engine_.has_dflash2_gpu_tree() || opts_.dflash_tree_nodes <= 0 || !opts_.coupled_gumbel) return 1;
+    const int32_t tgt_bucket = (opts_.verify_bucket > 0) ? opts_.verify_bucket : 64;
+    return std::clamp<int32_t>(tgt_bucket / 8, 1, 8);
+  }
+
+  // Avoid wasted df_w=2048 SWA step-back during prefix reuse when active concurrency already
+  // exceeds the DFlash-2 batched drafting cap (the request will decode on plain batched path).
+  bool may_draft_at_admission(const MuseJob& j, int32_t projected_active) const noexcept {
+    if (!may_draft(j)) return false;
+    if (engine_.has_dflash2() && projected_active > dflash2_batch_cap()) return false;
+    return true;
+  }
+
   bool has_idle_slot() const {
     for (const auto& sl : slots_) {
       if (sl.job == nullptr) return true;
@@ -4805,6 +4824,41 @@ class MuseScheduler {
       if (sl.job != nullptr) ++cnt;
     }
     return cnt;
+  }
+
+  int32_t prefilling_job_count() const noexcept {
+    int32_t cnt = 0;
+    for (const auto& sl : slots_) {
+      if (sl.job != nullptr && sl.job->prefilling) ++cnt;
+    }
+    return cnt;
+  }
+
+  int32_t decoding_job_count() const noexcept {
+    int32_t cnt = 0;
+    for (const auto& sl : slots_) {
+      if (sl.job != nullptr && !sl.job->prefilling) ++cnt;
+    }
+    return cnt;
+  }
+
+  // Estimates remaining prefill tokens for SJF warm/short prioritization without mutating slot state.
+  int32_t estimate_pending_remaining(const MuseJob& job) const noexcept {
+    const int32_t plen = static_cast<int32_t>(job.ptoks.size());
+    if (!job.req.images.empty()) return plen;
+    int32_t best_shared = 0;
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      if (slots_[static_cast<size_t>(s)].job != nullptr || engine_.slot_in_use(s)) continue;
+      if (job.days.empty()) {
+        best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, job.ptoks, /*may_draft=*/false));
+      } else {
+        for (const auto& dp : job.days) {
+          if (dp.day != job.days.front().day && slots_[static_cast<size_t>(s)].day != dp.day) continue;
+          best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, dp.toks, /*may_draft=*/false));
+        }
+      }
+    }
+    return std::max<int32_t>(1, plen - best_shared);
   }
 
   int32_t effective_max_active_decode() const noexcept {
@@ -4855,24 +4909,49 @@ class MuseScheduler {
     }
   }
 
-  // Returns true if a prefill pass executed (caller excludes prefill time from decode step TPS).
-  bool admit_pending_jobs() {
-    bool did_prefill = false;
+  static constexpr int32_t kWarmShortPrefillTokens = 1024;
+  static constexpr int32_t kColdPrefillDecodeStride = 2;
+
+  // Binds admittable pending jobs to idle slots with Warm/Short SJF priority (<=1024 remaining
+  // tokens jump ahead of cold prompts) and prepares their KV prefix reuse without blocking on
+  // cold multi-chunk trunk prefills. Returns true if any GPU work (vision or KV clone) ran.
+  bool bind_pending_jobs(double& out_prefill_ms) {
+    bool did_gpu_work = false;
     while (active_job_count() < effective_max_active_decode() && has_idle_slot()) {
       std::shared_ptr<MuseJob> job;
       size_t q_left = 0;
       {
         std::lock_guard<std::mutex> lk(q_mu_);
+        // Drop already-cancelled jobs at front quickly.
+        while (!pending_.empty() && (!pending_.front() || pending_.front()->is_cancelled())) {
+          auto dead = std::move(pending_.front());
+          pending_.pop_front();
+          if (dead) cancel_pending_job(*dead);
+          snap_dirty_.store(true, std::memory_order_release);
+        }
         if (pending_.empty()) break;
-        job = std::move(pending_.front());
-        pending_.pop_front();
+        // Warm/Short SJF: let any queued request with <=1024 remaining tokens (warm multi-turn
+        // deltas, short prompts, short Vision) jump ahead of cold 30k-50k prefills.
+        size_t pick_idx = 0;
+        if (pending_.size() > 1u) {
+          for (size_t i = 0; i < pending_.size(); ++i) {
+            if (!pending_[i]) continue;
+            if (estimate_pending_remaining(*pending_[i]) <= kWarmShortPrefillTokens) {
+              pick_idx = i;
+              break;
+            }
+          }
+        }
+        job = std::move(pending_[pick_idx]);
+        pending_.erase(pending_.begin() + static_cast<ptrdiff_t>(pick_idx));
         q_left = pending_.size();
+        if (pick_idx > 0u && job && job->is_cancelled()) {
+          cancel_pending_job(*job);
+          snap_dirty_.store(true, std::memory_order_release);
+          continue;
+        }
       }
-      if (!job || job->is_cancelled()) {
-        if (job) cancel_pending_job(*job);
-        snap_dirty_.store(true, std::memory_order_release);
-        continue;
-      }
+      if (!job) continue;
 
       reclaim_idle_slots();
       const int32_t sid = pick_page(*job);
@@ -4882,10 +4961,12 @@ class MuseScheduler {
         break;
       }
 
+      const int32_t projected_active = active_job_count() + 1;
+      const bool may_draft_now = may_draft_at_admission(*job, projected_active);
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       const bool has_vision_req = !job->req.images.empty();
       if (pool_limit > 0u) {
-        const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->ptoks, may_draft(*job));
+        const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->ptoks, may_draft_now);
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
         const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
         if (opts_.elastic_kv && want_bytes > pool_limit) {
@@ -4916,13 +4997,7 @@ class MuseScheduler {
         }
       }
 
-      if (job->is_cancelled()) {
-        cancel_pending_job(*job);
-        snap_dirty_.store(true, std::memory_order_release);
-        continue;
-      }
-
-      // Claim slot exclusively BEFORE prefill so no concurrent/eviction path can touch it.
+      // Claim slot exclusively BEFORE prefill/clone so no concurrent/eviction path can touch it.
       slots_[static_cast<size_t>(sid)].job = job;
       slots_[static_cast<size_t>(sid)].day = job->day;
       if (static_cast<size_t>(sid) < page_days_size_) {
@@ -4931,21 +5006,21 @@ class MuseScheduler {
       engine_.set_slot_in_use(sid, true);
       maybe_refresh_snapshots(q_left, /*force=*/true);
 
-      did_prefill = true;
-      kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
+      const auto t_p0 = std::chrono::steady_clock::now();
       std::string gerr;
-      int32_t first_tok = 0;
-      std::vector<float> logits;
-      bool ok = false;
       if (has_vision_req) {
+        did_gpu_work = true;
         if (!engine_.has_vision()) {
           fail_slot_job(sid, 400, "vision model is not loaded on this server");
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
         }
+        kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
+        int32_t first_tok = 0;
+        std::vector<float> logits;
         std::vector<float> vis_embeds;
         double vis_ms = 0.0;
-        ok = engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
+        bool ok = engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
         if (ok) {
           size_t total_vis_toks = 0;
           for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
@@ -4962,36 +5037,160 @@ class MuseScheduler {
                 first_tok, job->need_logits ? &logits : nullptr, gerr);
           }
         }
-      } else {
-        ok = engine_.prefill_with_reuse(
-            sid, job->ptoks, first_tok, job->cached_toks, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
-        // When memory runs out, the page keeps what was read. Another idle page goes, and the read goes on from there.
-        while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
-          gerr.clear();
-          int32_t read_so_far = 0;
-          ok = engine_.prefill_with_reuse(
-              sid, job->ptoks, first_tok, read_so_far, job->need_logits ? &logits : nullptr, gerr, may_draft(*job));
+        out_prefill_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_p0).count();
+        if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);
+        if (cancel_slot_job_if_requested(sid)) {
+          maybe_refresh_snapshots(q_left, /*force=*/true);
+          continue;
         }
-      }
-      if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);  // after a device failure no row is to be trusted
-      if (cancel_slot_job_if_requested(sid)) {
+        if (!ok) {
+          fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+          maybe_refresh_snapshots(q_left, /*force=*/true);
+          continue;
+        }
+        if (job->constraint.active()) {
+          first_tok = job->constraint.sample_next(logits, job->req.sampling, job->rng, tok_);
+        } else if (job->need_sample) {
+          first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
+        }
+        (void)accept_generated_token(sid, first_tok);
         maybe_refresh_snapshots(q_left, /*force=*/true);
         continue;
       }
+
+      // Text prompt: match/clone/rewind prefix immediately; trunk chunks run interleaved below.
+      bool ok = engine_.begin_prefill_with_reuse(sid, job->ptoks, may_draft_now, job->prefill_st, gerr);
+      while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
+        gerr.clear();
+        ok = engine_.begin_prefill_with_reuse(sid, job->ptoks, may_draft_now, job->prefill_st, gerr);
+      }
+      out_prefill_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_p0).count();
       if (!ok) {
-        fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+        if (!is_oom_error(gerr)) engine_.reset_slot(sid);
+        if (!cancel_slot_job_if_requested(sid)) {
+          fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+        }
         maybe_refresh_snapshots(q_left, /*force=*/true);
         continue;
       }
+      job->cached_toks = job->prefill_st.cached_tokens;
+      job->prefilling = true;
+      did_gpu_work = true;
+    }
+    return did_gpu_work;
+  }
+
+  // Advances chunked prefills with Warm/Short SJF priority, active-decode interleaving, and
+  // per-chunk cancellation checks. Completed prefix chunks remain intact on the slot on cancel.
+  bool step_chunked_prefills(bool has_active_decode, double& out_prefill_ms) {
+    // Pick the bound prefilling slot with the smallest remaining tokens (ties: oldest req_seq).
+    int32_t best_sid = -1;
+    int32_t best_rem = std::numeric_limits<int32_t>::max();
+    uint64_t best_seq = std::numeric_limits<uint64_t>::max();
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      auto& job = slots_[static_cast<size_t>(s)].job;
+      if (!job || !job->prefilling) continue;
+      if (cancel_slot_job_if_requested(s)) continue;
+      const int32_t rem = job->prefill_st.total_new - job->prefill_st.off;
+      if (rem < best_rem || (rem == best_rem && job->req_seq < best_seq)) {
+        best_rem = rem;
+        best_seq = job->req_seq;
+        best_sid = s;
+      }
+    }
+    if (best_sid < 0) {
+      decode_steps_since_prefill_ = 0;
+      return false;
+    }
+
+    const bool is_warm_or_short = (best_rem <= kWarmShortPrefillTokens);
+    if (!is_warm_or_short && has_active_decode &&
+        decode_steps_since_prefill_ < kColdPrefillDecodeStride) {
+      return false;
+    }
+    if (!is_warm_or_short && has_active_decode) {
+      decode_steps_since_prefill_ = 0;
+    }
+
+    auto job = slots_[static_cast<size_t>(best_sid)].job;
+    if (!job || !job->prefilling) return false;
+
+    const auto t_p0 = std::chrono::steady_clock::now();
+    kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
+    int32_t first_tok = 0;
+    std::vector<float> logits;
+    std::string gerr;
+    bool done = false;
+    bool ok = true;
+
+    // Warm/short jobs (<=1024 remaining tokens) finish immediately in 1-2 chunks (~120-250ms)
+    // checking cancellation before each chunk; cold jobs run 1 interleaved chunk when decoding
+    // is active (or 1 full PP pipeline wave when no decode slots are active).
+    const int32_t chunk_budget =
+        (!has_active_decode && engine_.pp_active())
+            ? (opts_.max_batch * engine_.pp_stage_count())
+            : opts_.max_batch;
+    const int32_t max_steps_here = is_warm_or_short ? 4 : 1;
+    for (int32_t iter = 0; iter < max_steps_here && !done; ++iter) {
+      if (iter > 0 && cancel_slot_job_if_requested(best_sid)) {
+        out_prefill_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_p0).count();
+        return true;
+      }
+      const int32_t rem_now = job->prefill_st.total_new - job->prefill_st.off;
+      const int32_t step_budget = std::min<int32_t>(chunk_budget, rem_now);
+      const bool final_chunk = (step_budget >= rem_now);
+      ok = engine_.step_prefill_chunk(
+          job->prefill_st, job->ptoks, step_budget, first_tok,
+          (final_chunk && job->need_logits) ? &logits : nullptr, done, gerr);
+      while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) {
+        gerr.clear();
+        if (!job->prefill_st.prepared) {
+          const bool md = may_draft_at_admission(*job, active_job_count());
+          if (!engine_.begin_prefill_with_reuse(best_sid, job->ptoks, md, job->prefill_st, gerr)) {
+            continue;
+          }
+        }
+        const int32_t r2 = job->prefill_st.total_new - job->prefill_st.off;
+        const int32_t b2 = std::min<int32_t>(chunk_budget, r2);
+        ok = engine_.step_prefill_chunk(
+            job->prefill_st, job->ptoks, b2, first_tok,
+            (b2 >= r2 && job->need_logits) ? &logits : nullptr, done, gerr);
+      }
+      if (!ok) break;
+    }
+
+    out_prefill_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_p0).count();
+
+    size_t q_left = 0;
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      q_left = pending_.size();
+    }
+    if (!ok && !is_oom_error(gerr)) engine_.reset_slot(best_sid);
+    if (cancel_slot_job_if_requested(best_sid)) {
+      maybe_refresh_snapshots(q_left, /*force=*/true);
+      return true;
+    }
+    if (!ok) {
+      fail_slot_job(best_sid, is_oom_error(gerr) ? 507 : 503, gerr);
+      maybe_refresh_snapshots(q_left, /*force=*/true);
+      return true;
+    }
+    if (done) {
+      job->prefilling = false;
       if (job->constraint.active()) {
         first_tok = job->constraint.sample_next(logits, job->req.sampling, job->rng, tok_);
       } else if (job->need_sample) {
         first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
       }
-      (void)accept_generated_token(sid, first_tok);
+      (void)accept_generated_token(best_sid, first_tok);
       maybe_refresh_snapshots(q_left, /*force=*/true);
     }
-    return did_prefill;
+    return true;
   }
 
   void worker_loop() {
@@ -5008,22 +5207,37 @@ class MuseScheduler {
     while (true) {
       const auto t_iter0 = std::chrono::steady_clock::now();
       reclaim_idle_slots();
-      reap_cancelled_slots();
-      const auto t_admit0 = std::chrono::steady_clock::now();
-      const bool did_prefill = admit_pending_jobs();
-      const double admit_ms = did_prefill
-          ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_admit0).count()
-          : 0.0;
+      // Only reap decoding slots here; prefilling slots are checked per-chunk in step_chunked_prefills().
+      for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+        if (slots_[static_cast<size_t>(s)].job != nullptr &&
+            !slots_[static_cast<size_t>(s)].job->prefilling) {
+          (void)cancel_slot_job_if_requested(s);
+        }
+      }
+      double admit_ms = 0.0;
+      (void)bind_pending_jobs(admit_ms);
+      const bool has_decoding_before_prefill = (decoding_job_count() > 0);
+      (void)step_chunked_prefills(has_decoding_before_prefill, admit_ms);
 
       active_sids.clear();
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
-        if (slots_[static_cast<size_t>(s)].job != nullptr) {
+        auto& job = slots_[static_cast<size_t>(s)].job;
+        if (job != nullptr && !job->prefilling) {
           if (cancel_slot_job_if_requested(s)) continue;
           active_sids.push_back(s);
         }
       }
 
       if (active_sids.empty()) {
+        if (prefilling_job_count() > 0) {
+          std::unique_lock<std::mutex> lk(q_mu_);
+          const bool stopping = stop_;
+          const size_t qd = pending_.size();
+          lk.unlock();
+          maybe_refresh_snapshots(qd, /*force=*/false);
+          if (stopping) break;
+          continue;
+        }
         std::unique_lock<std::mutex> lk(q_mu_);
         if (stop_ && pending_.empty()) break;
         const size_t qd = pending_.size();
@@ -6064,7 +6278,7 @@ class MuseScheduler {
             if (any_logits && nr >= 4u) sampler_pool_.parallel_for(nr, sample_one);
             else for (size_t b = 0; b < nr; ++b) sample_one(b);
           };
-          int32_t ring_max_rounds = 16;
+          int32_t ring_max_rounds = (prefilling_job_count() > 0) ? 4 : 16;
           if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
             for (int32_t sid : active_sids) {
               ring_max_rounds = std::min(ring_max_rounds, opts_.ctx - engine_.slot_pos(sid));
@@ -6134,6 +6348,9 @@ class MuseScheduler {
               step_b = static_cast<int32_t>(B);
               step_toks_per_slot = static_cast<double>(ring_toks) / static_cast<double>(B);
               step_is_speculative = false;
+              if (prefilling_job_count() > 0) {
+                decode_steps_since_prefill_ = kColdPrefillDecodeStride;
+              }
             }
           } else if (!handled_batch) {
             auto run_batch = [&]() {
@@ -6180,10 +6397,15 @@ class MuseScheduler {
       }
       maybe_refresh_snapshots(qd, /*force=*/false);
       if (step_b >= 1 && step_toks_per_slot > 0.0) {
+        const int32_t n_prefilling = prefilling_job_count();
+        if (n_prefilling > 0 && decode_steps_since_prefill_ < kColdPrefillDecodeStride) {
+          ++decode_steps_since_prefill_;
+        }
         const double iter_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_iter0).count();
         const double step_ms = std::max(0.001, iter_ms - admit_ms);
-        record_decode_step_tps(step_b, step_toks_per_slot, step_ms, total_demand, step_is_speculative);
+        const int32_t gov_demand = (n_prefilling > 0) ? step_b : total_demand;
+        record_decode_step_tps(step_b, step_toks_per_slot, step_ms, gov_demand, step_is_speculative);
       }
     }
 
@@ -6228,6 +6450,7 @@ class MuseScheduler {
   SoloSpecCarryGroupMap verify_carry_groups_{};
   DecodeConcurrencyGovernor gov_{};
   size_t overflow_rr_cursor_{0};
+  int32_t decode_steps_since_prefill_{0};
   class BatchSamplerPool {
    public:
     BatchSamplerPool() = default;

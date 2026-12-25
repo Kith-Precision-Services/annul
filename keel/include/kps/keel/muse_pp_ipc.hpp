@@ -313,6 +313,8 @@ struct PpWorkerMeta {
   int32_t dflash2_gpu_tree_ready = 0;
   int32_t slot_df_synced = 0;
   int32_t slot_df_ctx_pos = 0;
+  int32_t slot_df_from = 0;
+  int32_t slot_df_pad = 0;
   uint64_t df_synced_mask[2]{};
   int32_t max_batch = 0;
   int32_t df_dim = 0;

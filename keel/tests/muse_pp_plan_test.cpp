@@ -194,6 +194,52 @@ int main() {
     assert(format_pp_stage_failure("PP stage", {true, true, true}, empty_errs).empty());
   }
 
+  // 11. Unsynced PP prefix snapshot save + trunk-only snapshot reuse planning.
+  {
+    bool save_df = true;
+    // Unsynced DFlash-2 slot MUST still save trunk KV snapshot (save_df = false).
+    assert(should_save_pp_prefix_snapshot(/*pp=*/true, /*snaps=*/4, /*n_tok=*/4096, /*pos=*/4096,
+                                          /*df_synced=*/false, save_df));
+    assert(!save_df);
+    // Synced DFlash-2 slot saves both trunk + DFlash-2 KV (save_df = true).
+    assert(should_save_pp_prefix_snapshot(true, 4, 4096, 4096, true, save_df));
+    assert(save_df);
+    // Too short, disabled, or pos mismatch rejected.
+    assert(!should_save_pp_prefix_snapshot(true, 4, 255, 255, true, save_df));
+    assert(!should_save_pp_prefix_snapshot(true, 0, 4096, 4096, true, save_df));
+    assert(!should_save_pp_prefix_snapshot(true, 4, 4096, 4095, true, save_df));
+
+    // Synced snapshot: full reuse with rides_df=true.
+    const auto r_sync = plan_prefix_snapshot_reuse(
+        /*common=*/30000, /*prompt=*/30500, /*n_swa=*/39, /*tgt_w=*/2048,
+        /*swa_start=*/27952, /*swa_count=*/2048,
+        /*df_on=*/true, /*shas_df=*/true, /*may_draft=*/true,
+        /*df_w=*/2048, /*df_start=*/27952, /*df_count=*/2048);
+    assert(r_sync.tokens == 30000 && r_sync.rides_df);
+
+    // Unsynced trunk-only snapshot under high concurrency / tool job (may_draft=false):
+    // full 30k trunk reuse with ZERO df_w=2048 step-back!
+    const auto r_nodraft = plan_prefix_snapshot_reuse(
+        30000, 30500, 39, 2048, 27952, 2048,
+        /*df_on=*/true, /*shas_df=*/false, /*may_draft=*/false,
+        2048, 0, 0);
+    assert(r_nodraft.tokens == 30000 && !r_nodraft.rides_df);
+
+    // Unsynced trunk-only snapshot for a drafting job (may_draft=true):
+    // steps back to prompt - df_w = 28452 (within SWA window [27952..30000]!) to rebuild DFlash-2 SWA.
+    const auto r_draft = plan_prefix_snapshot_reuse(
+        30000, 30500, 39, 2048, 26000, 4000,
+        /*df_on=*/true, /*shas_df=*/false, /*may_draft=*/true,
+        2048, 0, 0);
+    assert(r_draft.tokens == 28452 && !r_draft.rides_df);
+
+    // Out-of-window SWA rejected cleanly.
+    const auto r_bad = plan_prefix_snapshot_reuse(
+        30000, 30500, 39, 2048, 29000, 1000,
+        true, false, false, 2048, 0, 0);
+    assert(r_bad.tokens == 0);
+  }
+
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;
