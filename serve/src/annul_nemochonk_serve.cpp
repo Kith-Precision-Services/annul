@@ -651,73 +651,75 @@ inline void build_filtered_probs_from_minp(
   }
   out_probs.clear();
   out_best_idx = row.best_id;
-  const double max_l = static_cast<double>(row.max_logit);
-  if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l) || row.count <= 0) {
-    out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
-    return;
-  }
-  const double inv_t = 1.0 / sp.temperature;
-  const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
-  std::vector<SparseProbEntry> cand;
-  cand.reserve(static_cast<size_t>(row.count));
-  std::vector<float> cand_logits;
-  cand_logits.reserve(static_cast<size_t>(row.count));
-  for (int32_t i = 0; i < row.count; ++i) {
-    const double li = static_cast<double>(row.logits[static_cast<size_t>(i)]);
-    if (std::isfinite(li) && li >= logit_floor && std::exp((li - max_l) * inv_t) >= sp.min_p) {
-      cand.push_back(SparseProbEntry{row.ids[static_cast<size_t>(i)], 0.0});
-      cand_logits.push_back(row.logits[static_cast<size_t>(i)]);
+  do {
+    const double max_l = static_cast<double>(row.max_logit);
+    if (sp.temperature <= 0.0 || sp.min_p >= 1.0 || !std::isfinite(max_l) || row.count <= 0) {
+      out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
+      break;
     }
-  }
-  if (cand.empty()) {
-    out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
-    return;
-  }
-  std::vector<size_t> order(cand.size());
-  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-  auto cmp_desc = [&](size_t a, size_t b) { return cand_logits[a] > cand_logits[b]; };
-  if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < order.size()) {
-    std::partial_sort(order.begin(), order.begin() + sp.top_k, order.end(), cmp_desc);
-    order.resize(static_cast<size_t>(sp.top_k));
-  } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && order.size() > 1) {
-    std::sort(order.begin(), order.end(), cmp_desc);
-  }
-  if (order.size() == 1) {
-    out_probs.push_back(SparseProbEntry{cand[order[0]].id, 1.0});
-    return;
-  }
-  out_probs.resize(order.size());
-  double sum = 0.0;
-  for (size_t i = 0; i < order.size(); ++i) {
-    const size_t oi = order[i];
-    const double p = std::exp((static_cast<double>(cand_logits[oi]) - max_l) * inv_t);
-    out_probs[i] = SparseProbEntry{cand[oi].id, p};
-    sum += p;
-  }
-  if (sum <= 0.0 || !std::isfinite(sum)) {
-    out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
-    return;
-  }
-  if (sp.top_p > 0.0 && sp.top_p < 1.0) {
-    double cum = 0.0;
-    size_t keep = order.size();
-    for (size_t i = 0; i < order.size(); ++i) {
-      cum += out_probs[i].p / sum;
-      if (cum >= sp.top_p) {
-        keep = i + 1;
-        break;
+    const double inv_t = 1.0 / sp.temperature;
+    const double logit_floor = max_l + sp.temperature * std::log(sp.min_p) - 1e-6;
+    std::vector<SparseProbEntry> cand;
+    cand.reserve(static_cast<size_t>(row.count));
+    std::vector<float> cand_logits;
+    cand_logits.reserve(static_cast<size_t>(row.count));
+    for (int32_t i = 0; i < row.count; ++i) {
+      const double li = static_cast<double>(row.logits[static_cast<size_t>(i)]);
+      if (std::isfinite(li) && li >= logit_floor && std::exp((li - max_l) * inv_t) >= sp.min_p) {
+        cand.push_back(SparseProbEntry{row.ids[static_cast<size_t>(i)], 0.0});
+        cand_logits.push_back(row.logits[static_cast<size_t>(i)]);
       }
     }
-    out_probs.resize(keep);
-    sum = 0.0;
-    for (const auto& e : out_probs) sum += e.p;
-  }
-  if (sum <= 0.0 || !std::isfinite(sum)) {
-    out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
-    return;
-  }
-  const double inv_sum = 1.0 / sum;
-  for (auto& e : out_probs) e.p *= inv_sum;
+    if (cand.empty()) {
+      out_probs.push_back(SparseProbEntry{row.best_id, 1.0});
+      break;
+    }
+    std::vector<size_t> order(cand.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    auto cmp_desc = [&](size_t a, size_t b) { return cand_logits[a] > cand_logits[b]; };
+    if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < order.size()) {
+      std::partial_sort(order.begin(), order.begin() + sp.top_k, order.end(), cmp_desc);
+      order.resize(static_cast<size_t>(sp.top_k));
+    } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && order.size() > 1) {
+      std::sort(order.begin(), order.end(), cmp_desc);
+    }
+    if (order.size() == 1) {
+      out_probs.push_back(SparseProbEntry{cand[order[0]].id, 1.0});
+      break;
+    }
+    out_probs.resize(order.size());
+    double sum = 0.0;
+    for (size_t i = 0; i < order.size(); ++i) {
+      const size_t oi = order[i];
+      const double p = std::exp((static_cast<double>(cand_logits[oi]) - max_l) * inv_t);
+      out_probs[i] = SparseProbEntry{cand[oi].id, p};
+      sum += p;
+    }
+    if (sum <= 0.0 || !std::isfinite(sum)) {
+      out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
+      break;
+    }
+    if (sp.top_p > 0.0 && sp.top_p < 1.0) {
+      double cum = 0.0;
+      size_t keep = order.size();
+      for (size_t i = 0; i < order.size(); ++i) {
+        cum += out_probs[i].p / sum;
+        if (cum >= sp.top_p) {
+          keep = i + 1;
+          break;
+        }
+      }
+      out_probs.resize(keep);
+      sum = 0.0;
+      for (const auto& e : out_probs) sum += e.p;
+    }
+    if (sum <= 0.0 || !std::isfinite(sum)) {
+      out_probs.assign(1, SparseProbEntry{row.best_id, 1.0});
+      break;
+    }
+    const double inv_sum = 1.0 / sum;
+    for (auto& e : out_probs) e.p *= inv_sum;
+  } while (false);
   if (row.is_draft_vocab && d2t != nullptr && !d2t->empty()) {
     remap_sparse_probs_d2t(out_probs, out_best_idx, *d2t);
   }
@@ -4985,6 +4987,54 @@ int run_self_test() {
       }
       if (!check(sub_counts[4] == 0 && sub_counts[5] == 0 && sub_max_err < 0.008 && sub_counts[0] > 0 && sub_counts[3] > 0,
                  "d2t sub-vocab speculative verify is 100% lossless including OOV target tokens")) return 1;
+
+      // Verify build_filtered_probs_from_minp remaps d2t on EVERY early-return path
+      {
+        const std::vector<int32_t> tiny_d2t = {10, 20, 30, 40};
+        std::vector<SparseProbEntry> op;
+        int32_t ob = -1;
+
+        // (a) order.size() == 1 (sharp candidate)
+        const std::vector<int32_t> ids_sharp = {1, 2};
+        const std::vector<float> lg_sharp = {5.0f, -10.0f};
+        kps::keel::NemoChonkAqlEngine::MinpRowData r_sharp{};
+        r_sharp.count = 2; r_sharp.best_id = 1; r_sharp.max_logit = 5.0f;
+        r_sharp.ids = ids_sharp; r_sharp.logits = lg_sharp;
+        r_sharp.vocab_size = 4; r_sharp.is_draft_vocab = true;
+        SamplingParams sp_a{}; sp_a.temperature = 1.0; sp_a.min_p = 0.05; sp_a.top_p = 1.0;
+        build_filtered_probs_from_minp(sp_a, r_sharp, 4, op, ob, &tiny_d2t);
+        if (!check(ob == 20 && op.size() == 1u && op[0].id == 20,
+                   "minp d2t remap on order.size()==1 early return")) return 1;
+
+        // (b) temperature <= 0
+        SamplingParams sp_b{}; sp_b.temperature = 0.0; sp_b.min_p = 0.05;
+        r_sharp.best_id = 2;
+        build_filtered_probs_from_minp(sp_b, r_sharp, 4, op, ob, &tiny_d2t);
+        if (!check(ob == 30 && op.size() == 1u && op[0].id == 30,
+                   "minp d2t remap on temp<=0 early return")) return 1;
+
+        // (c) cand.empty()
+        const std::vector<int32_t> ids_empty = {3};
+        const std::vector<float> lg_empty = {-100.0f};
+        kps::keel::NemoChonkAqlEngine::MinpRowData r_empty{};
+        r_empty.count = 1; r_empty.best_id = 3; r_empty.max_logit = 5.0f;
+        r_empty.ids = ids_empty; r_empty.logits = lg_empty;
+        r_empty.vocab_size = 4; r_empty.is_draft_vocab = true;
+        build_filtered_probs_from_minp(sp_a, r_empty, 4, op, ob, &tiny_d2t);
+        if (!check(ob == 40 && op.size() == 1u && op[0].id == 40,
+                   "minp d2t remap on cand.empty() early return")) return 1;
+
+        // (d) !isfinite(sum)
+        const std::vector<int32_t> ids_inf = {1, 2};
+        const std::vector<float> lg_inf = {1000.0f, 999.0f};
+        kps::keel::NemoChonkAqlEngine::MinpRowData r_inf{};
+        r_inf.count = 2; r_inf.best_id = 1; r_inf.max_logit = 0.0f;
+        r_inf.ids = ids_inf; r_inf.logits = lg_inf;
+        r_inf.vocab_size = 4; r_inf.is_draft_vocab = true;
+        build_filtered_probs_from_minp(sp_a, r_inf, 4, op, ob, &tiny_d2t);
+        if (!check(ob == 20 && op.size() == 1u && op[0].id == 20,
+                   "minp d2t remap on non-finite sum early return")) return 1;
+      }
     }
   }
 

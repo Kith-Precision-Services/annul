@@ -22,9 +22,13 @@
 #include <span>
 #include <string>
 #include <vector>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #if defined(__linux__)
 #include <sys/wait.h>
-#include <unistd.h>
 #endif
 
 namespace {
@@ -2921,8 +2925,13 @@ int main() {
 
     // Round-trip both raw binary and .safetensors d2t LUT loaders
     std::string terr;
-    const std::string bin_path = "/tmp/annul_test_d2t.bin";
-    const std::string st_path = "/tmp/annul_test_d2t.safetensors";
+#if defined(_WIN32)
+    const std::string pid_tag = std::to_string(static_cast<unsigned long long>(_getpid()));
+#else
+    const std::string pid_tag = std::to_string(static_cast<unsigned long long>(getpid()));
+#endif
+    const std::string bin_path = "/tmp/annul_test_d2t_" + pid_tag + ".bin";
+    const std::string st_path = "/tmp/annul_test_d2t_" + pid_tag + ".safetensors";
     {
       std::ofstream ofs(bin_path, std::ios::binary);
       ofs.write(reinterpret_cast<const char*>(d2t.data()), static_cast<std::streamsize>(d2t.size() * 4u));
@@ -3013,7 +3022,7 @@ int main() {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     // Verify blk_mtp_override_v1 BF16 override repacks into Q8Soa (never left raw BF16!)
     {
-      const std::string ov_path = "/tmp/annul_test_mtp_override.safetensors";
+      const std::string ov_path = "/tmp/annul_test_mtp_override_" + pid_tag + ".safetensors";
       const int32_t D = eng_full.arch().dim;
       const int32_t qdim = eng_full.arch().n_heads * eng_full.arch().head_dim;
       const int32_t hd = eng_full.arch().head_dim;

@@ -249,6 +249,11 @@ namespace kps::keel {
       err = "mtp-draft-vocab 'd2t' must be 1D I32 tensor: " + path;
       return false;
     }
+    if (full_vocab <= 0 || tv->shape[0] <= 0 ||
+        static_cast<uint64_t>(tv->shape[0]) > static_cast<uint64_t>(full_vocab)) {
+      err = "mtp-draft-vocab 'd2t' length out of bounds: " + path;
+      return false;
+    }
     const size_t n = static_cast<size_t>(tv->shape[0]);
     if (tv->n_bytes() != n * sizeof(int32_t)) {
       err = "mtp-draft-vocab 'd2t' byte length mismatch: " + path;
@@ -3088,10 +3093,16 @@ class NemoChonkAqlEngine {
         q8_it.nblk = nblk;
         q8_it.sc_row_stride = sc_stride;
         items.push_back(std::move(q8_it));
-      } else if (want_bf16 && has_d2t) {
-        // Explicit ANNUL_NEMOCHONK_DRAFT_HEAD=bf16 keeps full-vocab target head; disable sub-vocab remap.
+      } else if (has_d2t) {
+        // No draft-head shadow built (e.g. explicit ANNUL_NEMOCHONK_DRAFT_HEAD=bf16); disable sub-vocab remap.
         mtp_draft_vocab_active_ = false;
+        std::fprintf(stderr,
+                     "[annul_nemochonk] warning: mtp-draft-vocab disabled (no draft-head shadow built)\n");
       }
+    } else if (mtp_draft_vocab_active()) {
+      mtp_draft_vocab_active_ = false;
+      std::fprintf(stderr,
+                   "[annul_nemochonk] warning: mtp-draft-vocab disabled (output.weight shadow unavailable)\n");
     }
 
     dev_blocks_.resize(w.blocks.size());
@@ -3259,8 +3270,6 @@ class NemoChonkAqlEngine {
             const float q_max = is_q4 ? 7.0f : 127.0f;
             for (size_t r = r0; r < r1; ++r) {
               const size_t src_r = it.row_indices ? static_cast<size_t>((*it.row_indices)[r]) : r;
-              const uint16_t* sr = src_b + src_r * k_cols;
-              const uint8_t* sqr = src_q8 + src_r * src_q8_row_bytes;
               int8_t* rq = dqs + r * k_cols;
               uint8_t* rq4 = dqs_u + r * q_row_bytes;
               uint16_t* rd = dd + r * it.sc_row_stride;
@@ -3268,6 +3277,7 @@ class NemoChonkAqlEngine {
                 float vals[32];
                 float amax = 0.0f;
                 if (src_is_q8) {
+                  const uint8_t* sqr = src_q8 + src_r * src_q8_row_bytes;
                   uint16_t d16 = 0u;
                   std::memcpy(&d16, sqr + b * 34u, 2u);
                   const float sd = f16_to_f32_host(d16);
@@ -3279,6 +3289,7 @@ class NemoChonkAqlEngine {
                     if (av > amax) amax = av;
                   }
                 } else {
+                  const uint16_t* sr = src_b + src_r * k_cols;
                   for (size_t j = 0; j < 32u; ++j) {
                     const float v = bf16_to_f32_host(sr[b * 32u + j]);
                     vals[j] = v;
