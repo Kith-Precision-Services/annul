@@ -5869,6 +5869,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* lora_up_add_m16 = nullptr;
     const GpuKernelInfo* lora_down_wmma = nullptr;
     const GpuKernelInfo* lora_up_add_wmma = nullptr;
+    const GpuKernelInfo* lora_down_wmma_m16 = nullptr;
+    const GpuKernelInfo* lora_up_add_wmma_m16 = nullptr;
     const GpuKernelInfo* lora_down_f32 = nullptr;
     const GpuKernelInfo* lora_up_add_f32 = nullptr;
     const GpuKernelInfo* solospec_soft_embed = nullptr;
@@ -5971,6 +5973,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* tf_dyn_conv = nullptr;
     const GpuKernelInfo* tf_bridge_rmsnorm = nullptr;
     const GpuKernelInfo* tf_gemm_m = nullptr;
+    const GpuKernelInfo* tf_gemm_m_tiled = nullptr;
     const GpuKernelInfo* tf_copy = nullptr;
     const GpuKernelInfo* tf_copy_from_path = nullptr;
     const GpuKernelInfo* tf_norm_batch = nullptr;
@@ -6255,6 +6258,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_tail_fusion_dyn_conv", k_.tf_dyn_conv);
     (void)try_find_sub("k_muse_tail_fusion_bridge_rmsnorm", k_.tf_bridge_rmsnorm);
     (void)try_find_sub("k_muse_tail_fusion_gemm_m", k_.tf_gemm_m);
+    (void)try_find_sub("k_muse_tail_fusion_gemm_m_tiled", k_.tf_gemm_m_tiled);
     (void)try_find_sub("k_muse_tail_fusion_copy", k_.tf_copy);
     (void)try_find_sub("k_muse_tail_fusion_copy_from_path", k_.tf_copy_from_path);
     (void)try_find_sub("k_muse_tail_fusion_norm_batch", k_.tf_norm_batch);
@@ -6267,6 +6271,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_lora_up_add_m16", k_.lora_up_add_m16);
     (void)try_find_sub("k_muse_lora_down_wmma", k_.lora_down_wmma);
     (void)try_find_sub("k_muse_lora_up_add_wmma", k_.lora_up_add_wmma);
+    (void)try_find_sub("k_muse_lora_down_wmma_m16", k_.lora_down_wmma_m16);
+    (void)try_find_sub("k_muse_lora_up_add_wmma_m16", k_.lora_up_add_wmma_m16);
     (void)try_find_sub("k_muse_solospec_refine_soft_carry", k_.solospec_refine_soft_carry);
     (void)try_find_sub("k_muse_litetree_embed_cb", k_.litetree_embed_cb);
     (void)try_find_sub("k_muse_litetree_ctx_proj", k_.litetree_ctx_proj);
@@ -14930,6 +14936,42 @@ class MuseGlimmerEngine {
       std::string& err) {
     if (!site.valid()) return true;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    const bool use_metal_wmma = (site.w_fmt == 0u) && (M >= 2) && (M <= 64) &&
+                                (site.rank > 0) && (site.rank <= 256) &&
+                                ((site.rank & 15) == 0) && ((site.in_dim & 15) == 0) &&
+                                ((site.out_dim & 15) == 0) &&
+                                (k_.lora_down_wmma != nullptr) && (k_.lora_up_add_wmma != nullptr);
+    if (use_metal_wmma) {
+      const uint64_t z_va = scratch_buf_.va + sc_.lora_z_off;
+      const bool use_m16_dn = (M <= 16) && (k_.lora_down_wmma_m16 != nullptr);
+      const bool use_m16_up = (M <= 16) && (k_.lora_up_add_wmma_m16 != nullptr);
+      return burst.emit(use_m16_dn ? k_.lora_down_wmma_m16 : k_.lora_down_wmma,
+                        static_cast<uint32_t>(use_m16_dn ? (site.rank / 8) : (site.rank / 16)),
+                        1, 1, use_m16_dn ? 128u : 256u, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(x_f32_va, err) &&
+                                 kp.push_ptr(x_f16_va, err) &&
+                                 kp.push_ptr(site.a_va, err) &&
+                                 kp.push_ptr(z_va, err) &&
+                                 kp.push<int32_t>(M, err) &&
+                                 kp.push<int32_t>(site.in_dim, err) &&
+                                 kp.push<int32_t>(site.rank, err);
+                        },
+                        err) &&
+             burst.emit(use_m16_up ? k_.lora_up_add_wmma_m16 : k_.lora_up_add_wmma,
+                        static_cast<uint32_t>((site.out_dim + 31) / 32), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(z_va, err) &&
+                                 kp.push_ptr(site.b_va, err) &&
+                                 kp.push_ptr(y_va, err) &&
+                                 kp.push<int32_t>(y_stride, err) &&
+                                 kp.push<int32_t>(M, err) &&
+                                 kp.push<int32_t>(site.out_dim, err) &&
+                                 kp.push<int32_t>(site.rank, err) &&
+                                 kp.push<float>(site.scale, err);
+                        },
+                        err);
+    }
     (void)x_f16_va;
     const uint32_t up_gx = static_cast<uint32_t>((site.out_dim + 7) / 8);
     const uint32_t m_tiles16 = static_cast<uint32_t>((M + 15) / 16);
@@ -18310,13 +18352,17 @@ class MuseGlimmerEngine {
         const uint64_t dyn_va = ss_tf_scratch_.va + dev_tf_.dyn_out_off;
         const uint64_t y_va = ss_tf_scratch_.va + dev_tf_.dyn_y_off;
         const uint64_t h_va = sc_va(sc_.h_off);
-        if (!emit(k_.tf_gemm_m, static_cast<uint32_t>((r + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
+        const bool use_dc_tiled = (M > 1) && (k_.tf_gemm_m_tiled != nullptr);
+        const GpuKernelInfo* k_dc_gemm = use_dc_tiled ? k_.tf_gemm_m_tiled : k_.tf_gemm_m;
+        const uint32_t dc_gy = use_dc_tiled ? static_cast<uint32_t>((M + 7) / 8)
+                                            : static_cast<uint32_t>(M);
+        if (!emit(k_dc_gemm, static_cast<uint32_t>((r + 3) / 4), dc_gy, 1, 128, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(wd_va, err) && kp.push_ptr(h_va, err) && kp.push_ptr(z_va, err) &&
                            kp.push<int32_t>(M, err) && kp.push<int32_t>(r, err) && kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(1, err) && kp.push<int32_t>(0, err);
                   }) ||
-            !emit(k_.tf_gemm_m, static_cast<uint32_t>((n2g + 3) / 4), static_cast<uint32_t>(M), 1, 128, 1, 1,
+            !emit(k_dc_gemm, static_cast<uint32_t>((n2g + 3) / 4), dc_gy, 1, 128, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(wu_va, err) && kp.push_ptr(z_va, err) && kp.push_ptr(dyn_va, err) &&
                            kp.push<int32_t>(M, err) && kp.push<int32_t>(n2g, err) && kp.push<int32_t>(r, err) &&
@@ -21725,7 +21771,12 @@ class MuseGlimmerEngine {
               const uint64_t fc_va = fc_base_va + seg_idx * static_cast<size_t>(D) * sizeof(float);
               const uint64_t h_seg_va =
                   sc_va(sc_.h_off) + static_cast<size_t>(row_off) * static_cast<size_t>(D) * sizeof(float);
-              return emit(k_.tf_layer_mix, 1, 1, 1, 256, 1, 1,
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+              const uint32_t lmix_gx = static_cast<uint32_t>((D + 255) / 256);
+#else
+              const uint32_t lmix_gx = 1u;
+#endif
+              return emit(k_.tf_layer_mix, lmix_gx, 1, 1, 256, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(fc_va, err) &&
                                    kp.push_ptr(lconv_va, err) &&
