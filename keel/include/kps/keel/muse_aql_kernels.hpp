@@ -16570,6 +16570,126 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_memset_zero(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 25. SoloSpec-AR v2 Centered Per-Tap RMSNorm, In-Place SiLU, and fc_in Fusion
+// ---------------------------------------------------------------------------
+
+// Centered per-tap RMSNorm: out[m, k, c] = x[m, k, c] * rsqrt(mean(x^2)+eps) * (1 + w[k, c]).
+// Grid: (num_taps, M, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_tap_norm_centered(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int32_t M,
+    int32_t K,
+    int32_t D,
+    float eps) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || k >= K || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const size_t w_off = static_cast<size_t>(k) * static_cast<size_t>(D);
+  const size_t x_off = (static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k)) * static_cast<size_t>(D);
+  const float* xk = x + x_off;
+  const float* wk = w + w_off;
+  float* ok = out + x_off;
+
+  __shared__ float s_wave[8];
+  float ss = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = xk[c];
+    ss = fmaf(v, v, ss);
+  }
+  ss = muse_wave_sum(ss);
+  if (lane == 0) s_wave[wave] = ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_wave[tid] : 0.0f;
+  tot = muse_wave_sum(tot);
+  if (tid == 0) s_wave[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+  __syncthreads();
+  const float inv = s_wave[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    ok[c] = xk[c] * inv * (1.0f + wk[c]);
+  }
+}
+
+// Elementwise in-place SiLU activation for SoloSpec-AR fuser and fc_in bottlenecks.
+// Grid: ((N + 255) / 256, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_silu_inplace(
+    float* __restrict__ x,
+    int32_t N) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (i < N) {
+    x[i] = muse_silu(x[i]);
+  }
+}
+
+// Fuses SoloSpec-AR fc_in input norms & residual:
+//   h_n = (1 + hnorm_w) * rms_norm(h_ctx, eps)
+//   e_n = (1 + enorm_w) * rms_norm(raw_emb, eps)
+//   out_res[m, c] = h_n + e_n
+//   out_cat[m, 0..D-1] = h_n, out_cat[m, D..2D-1] = e_n
+// Grid: (M, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_fc_in_fuse(
+    const float* __restrict__ h_ctx,
+    const float* __restrict__ raw_emb,
+    const float* __restrict__ hnorm_w,
+    const float* __restrict__ enorm_w,
+    float* __restrict__ out_res,
+    float* __restrict__ out_cat,
+    int32_t M,
+    int32_t D,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M || D <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const float* hm = h_ctx + static_cast<size_t>(m) * static_cast<size_t>(D);
+  const float* em = raw_emb + static_cast<size_t>(m) * static_cast<size_t>(D);
+  float* rm = out_res + static_cast<size_t>(m) * static_cast<size_t>(D);
+  float* cm = out_cat + static_cast<size_t>(m) * static_cast<size_t>(2 * D);
+
+  __shared__ float s_h[8];
+  __shared__ float s_e[8];
+  float ssh = 0.0f;
+  float sse = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float hv = hm[c];
+    const float ev = em[c];
+    ssh = fmaf(hv, hv, ssh);
+    sse = fmaf(ev, ev, sse);
+  }
+  ssh = muse_wave_sum(ssh);
+  sse = muse_wave_sum(sse);
+  if (lane == 0) {
+    s_h[wave] = ssh;
+    s_e[wave] = sse;
+  }
+  __syncthreads();
+  float th = (tid < 8) ? s_h[tid] : 0.0f;
+  float te = (tid < 8) ? s_e[tid] : 0.0f;
+  th = muse_wave_sum(th);
+  te = muse_wave_sum(te);
+  if (tid == 0) {
+    s_h[0] = rsqrtf(th / static_cast<float>(D) + eps);
+    s_e[0] = rsqrtf(te / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+  const float inv_h = s_h[0];
+  const float inv_e = s_e[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    const float hn = hm[c] * inv_h * (1.0f + hnorm_w[c]);
+    const float en = em[c] * inv_e * (1.0f + enorm_w[c]);
+    rm[c] = hn + en;
+    cm[c] = hn;
+    cm[D + c] = en;
+  }
+}
+
 #endif  // __HIP_PLATFORM_AMD__ || __HIPCC__ || __CUDACC__
 
 }  // namespace kps::keel::muse_kernels

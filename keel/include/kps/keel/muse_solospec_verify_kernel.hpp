@@ -68,6 +68,16 @@ __device__ __forceinline__ int32_t muse_sv_shfl_down_i32(int32_t v, int off) noe
 #endif
 }
 
+__device__ __forceinline__ double muse_sv_shfl_down_f64(double v, int off) noexcept {
+  const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+  const int32_t lo = static_cast<int32_t>(bits & 0xffffffffull);
+  const int32_t hi = static_cast<int32_t>(bits >> 32u);
+  const uint32_t olo = static_cast<uint32_t>(muse_sv_shfl_down_i32(lo, off));
+  const uint32_t ohi = static_cast<uint32_t>(muse_sv_shfl_down_i32(hi, off));
+  return __longlong_as_double(
+      static_cast<long long>((static_cast<uint64_t>(ohi) << 32u) | static_cast<uint64_t>(olo)));
+}
+
 __device__ __forceinline__ bool muse_sv_better(
     float av, int32_t aid, float bv, int32_t bid) noexcept {
   return (av != bv) ? (av > bv) : (aid < bid);
@@ -1357,6 +1367,436 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_dflash2_pack_lm_rows(
   const int32_t nb = D >> 5;
   if (c < nb) {
     dst_qd[static_cast<size_t>(row_out) * nb + c] = src_qd[static_cast<size_t>(row_in) * nb + c];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SoloSpec-AR v2 Full-Vocab Softcapped log_q Top-K + d2t Remap.
+// Streaming 3-pass selection (< 256 B LDS) works cleanly for any V_d.
+// Grid: (M, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_topk_d2t(
+    float* __restrict__ raw_logits,
+    const int32_t* __restrict__ d2t,  // nullable (identity when null)
+    float* __restrict__ out_log_q,
+    int32_t* __restrict__ out_ids,
+    int32_t M,
+    int32_t V_d,
+    int32_t dst_row_off,
+    int32_t k_top,
+    float output_multiplier,
+    float softcap) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M || V_d <= 0 || k_top <= 0) return;
+
+  __shared__ float   s_rv[8];
+  __shared__ int32_t s_ri[8];
+  __shared__ int32_t s_rx[8];
+  __shared__ int32_t s_rh[8];
+  __shared__ double  s_rd[8];
+  __shared__ float   s_max_z;
+  __shared__ double  s_lse;
+  __shared__ float   s_prev_v;
+  __shared__ int32_t s_prev_id;
+  __shared__ int32_t s_prev_have;
+
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t sg = tid >> 5u;
+  const float neg_inf = __int_as_float(0xff800000);
+  float* row = raw_logits + static_cast<size_t>(m) * static_cast<size_t>(V_d);
+
+  // Pass 1: apply output_multiplier + softcap once in-place and reduce exact max_z.
+  float lmax = neg_inf;
+  for (int32_t i = static_cast<int32_t>(tid); i < V_d; i += 256) {
+    const float scaled = row[i] * output_multiplier;
+    const float z = (softcap > 0.0f) ? (softcap * tanhf(scaled / softcap)) : scaled;
+    row[i] = z;
+    if (isfinite(z) && z > lmax) lmax = z;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = muse_sv_shfl_down_f32(lmax, off);
+    if (ov > lmax) lmax = ov;
+  }
+  if (lane == 0u) s_rv[sg] = lmax;
+  __syncthreads();
+  if (tid == 0u) {
+    float gmax = s_rv[0];
+    for (uint32_t w = 1u; w < 8u; ++w) {
+      if (s_rv[w] > gmax) gmax = s_rv[w];
+    }
+    s_max_z = gmax;
+  }
+  __syncthreads();
+
+  // Pass 2: exact double-precision logsumexp over full draft vocab.
+  const float gmax = s_max_z;
+  double lsum = 0.0;
+  for (int32_t i = static_cast<int32_t>(tid); i < V_d; i += 256) {
+    const float z = row[i];
+    if (isfinite(z)) lsum += exp(static_cast<double>(z - gmax));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    lsum += muse_sv_shfl_down_f64(lsum, off);
+  }
+  if (lane == 0u) s_rd[sg] = lsum;
+  __syncthreads();
+  if (tid == 0u) {
+    double gsum = 0.0;
+    for (uint32_t w = 0u; w < 8u; ++w) gsum += s_rd[w];
+    s_lse = static_cast<double>(gmax) + log((gsum > 1e-300) ? gsum : 1e-300);
+    s_prev_v = neg_inf;
+    s_prev_id = 0;
+    s_prev_have = 0;
+  }
+  __syncthreads();
+
+  // Pass 3: deterministic cursor-based top-K extraction with d2t remap.
+  const double lse = s_lse;
+  const int32_t k_lim = (k_top < V_d) ? k_top : V_d;
+  float* ov = out_log_q + static_cast<size_t>(dst_row_off + m) * static_cast<size_t>(k_top);
+  int32_t* oi = out_ids + static_cast<size_t>(dst_row_off + m) * static_cast<size_t>(k_top);
+  for (int32_t r = 0; r < k_lim; ++r) {
+    const int32_t has_prev = s_prev_have;
+    const float pv = s_prev_v;
+    const int32_t pid = s_prev_id;
+    float bv = neg_inf;
+    int32_t bi = 0;
+    int32_t bidx = 0;
+    int32_t bhave = 0;
+    for (int32_t i = static_cast<int32_t>(tid); i < V_d; i += 256) {
+      const float z = row[i];
+      if (!isfinite(z)) continue;
+      const float lq = static_cast<float>(static_cast<double>(z) - lse);
+      const int32_t gid = d2t ? d2t[i] : i;
+      if (has_prev != 0 && !muse_sv_better(pv, pid, lq, gid)) continue;
+      if (bhave == 0 || muse_sv_better(lq, gid, bv, bi)) {
+        bv = lq;
+        bi = gid;
+        bidx = i;
+        bhave = 1;
+      }
+    }
+    muse_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
+    if (tid == 0u) {
+      if (bhave != 0) {
+        ov[r] = bv;
+        oi[r] = bi;
+        s_prev_v = bv;
+        s_prev_id = bi;
+        s_prev_have = 1;
+      } else {
+        ov[r] = neg_inf;
+        oi[r] = 0;
+        s_prev_have = 0;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0u) {
+    for (int32_t r = k_lim; r < k_top; ++r) {
+      ov[r] = neg_inf;
+      oi[r] = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GPU-Resident SoloSpec-AR Autoregressive Tree Expansion Step (Zero Host Sync).
+// Expands active depth-d parent rows via Coupled Gumbel-Max (keyed only by
+// (seed, base_pos+d+1, v)), updates ancestry_mask64, rope_pos, kv_write_pos,
+// MuseTreeVerifyPlanDev, gathers winning parent h_draft rows for d+1, and
+// triggers V=16 early stop when max cumulative branch prob < early_stop_thresh.
+// Grid: (C, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
+    const kps::keel::muse_tree::MuseArTreeExpandArgs* __restrict__ args) {
+  using kps::keel::muse_tree::kMuseMaxSelectorTopK;
+  using kps::keel::muse_tree::kMuseMaxTreeNodes;
+  using kps::keel::muse_tree::kMuseArMaxWidthPerStream;
+  using kps::keel::muse_tree::muse_keyed_gumbel_noise_f64;
+
+  static constexpr int32_t kPoolMax = kMuseArMaxWidthPerStream * kMuseMaxSelectorTopK;  // 512
+  __shared__ float    s_pool_sc[kPoolMax];
+  __shared__ float    s_pool_lq[kPoolMax];
+  __shared__ int16_t  s_pool_ps[kPoolMax];
+  __shared__ int16_t  s_pool_pn[kPoolMax];
+  __shared__ int32_t  s_pool_tok[kPoolMax];
+  __shared__ uint8_t  s_pool_used[kPoolMax];
+  __shared__ int32_t  s_win_ps[kMuseArMaxWidthPerStream];
+  __shared__ float    s_edge_sc[kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_edge_tok[kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_ord[kMuseMaxSelectorTopK];
+  __shared__ double   s_exp_t[kMuseMaxSelectorTopK];
+  __shared__ double   s_exp_1[kMuseMaxSelectorTopK];
+  __shared__ double   s_z[kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_eff_expand;
+  __shared__ int32_t  s_cur_n;
+  __shared__ int32_t  s_early;
+  __shared__ int32_t  s_skip;
+
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const auto& a = args[blockIdx.x];
+  auto* __restrict__ st = reinterpret_cast<kps::keel::muse_tree::MuseArTreeStateDev*>(a.state) + blockIdx.x;
+
+  if (tid == 0u) {
+    s_skip = 0;
+    s_early = 0;
+    if (a.depth == 0) {
+      st->n_nodes = 1;
+      st->early_stopped = 0;
+      st->active_count = 1;
+      for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = 1;
+      st->active_node_ids[0] = 0;
+      st->active_cum_score[0] = 0.0f;
+      st->active_cum_log_q[0] = 0.0f;
+      st->node_parent[0] = -1;
+      st->node_tok[0] = a.anchor_tok;
+      st->node_depth[0] = 0;
+      st->node_mask[0] = 1ull;
+      if (a.out_early_stop_v16 != 0ull) {
+        *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = 0;
+      }
+    } else if (st->early_stopped != 0) {
+      s_skip = 1;
+    }
+    if (s_skip == 0) {
+      const int32_t cur_n = st->n_nodes;
+      const int32_t m_in = (a.m_in < st->active_count) ? a.m_in : st->active_count;
+      const int32_t k_top = muse_sv_clamp_i32(a.k_top, 1, kMuseMaxSelectorTopK);
+      const bool raw_logit_in =
+          (a.write_verify_meta & kps::keel::muse_tree::kArExpandInputsRawLogits) != 0;
+      const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
+      const bool do_nuc = use_coupled &&
+                          kps::keel::muse_tree::muse_tree_should_filter_nucleus(a.top_p, a.min_p);
+      const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
+      const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
+      const float* __restrict__ topk_lq = reinterpret_cast<const float*>(a.topk_log_q);
+      const int32_t* __restrict__ topk_id = reinterpret_cast<const int32_t*>(a.topk_ids);
+
+      int32_t pool_cnt = 0;
+      for (int32_t ps = 0; ps < m_in; ++ps) {
+        const int32_t row = a.in_row_off + ps;
+        const float* lq_row = topk_lq + static_cast<size_t>(row) * static_cast<size_t>(k_top);
+        const int32_t* id_row = topk_id + static_cast<size_t>(row) * static_cast<size_t>(k_top);
+        int32_t u_cnt = 0;
+        for (int32_t k = 0; k < k_top; ++k) {
+          const int32_t tok = id_row[k];
+          const float sc = lq_row[k];
+          if (tok < 0 || tok >= a.vocab_size || !isfinite(sc)) continue;
+          bool dup = false;
+          for (int32_t j = 0; j < u_cnt; ++j) {
+            if (s_edge_tok[j] == tok) {
+              if (sc > s_edge_sc[j]) s_edge_sc[j] = sc;
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            s_edge_tok[u_cnt] = tok;
+            s_edge_sc[u_cnt] = sc;
+            ++u_cnt;
+          }
+        }
+        if (u_cnt == 0) continue;
+        float max_s = s_edge_sc[0];
+        for (int32_t i = 1; i < u_cnt; ++i) {
+          if (s_edge_sc[i] > max_s) max_s = s_edge_sc[i];
+        }
+        double sum_e = 0.0;
+        double sum_1 = 0.0;
+        for (int32_t i = 0; i < u_cnt; ++i) {
+          const double dt = static_cast<double>(s_edge_sc[i] - max_s);
+          s_exp_t[i] = exp(dt * static_cast<double>(inv_t));
+          s_exp_1[i] = exp(dt);
+          sum_e += s_exp_t[i];
+          sum_1 += s_exp_1[i];
+        }
+        const uint32_t keep_mask = do_nuc
+            ? kps::keel::muse_tree::muse_tree_nucleus_keep_mask(
+                  s_edge_sc, s_edge_tok, s_exp_t, sum_e, u_cnt, a.top_p, a.min_p, s_ord)
+            : ((u_cnt >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<uint32_t>(u_cnt)) - 1u));
+        if (do_nuc) {
+          sum_e = 0.0;
+          for (int32_t i = 0; i < u_cnt; ++i) {
+            if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) sum_e += s_exp_t[i];
+          }
+        }
+        const double lse_t = static_cast<double>(max_s) * static_cast<double>(inv_t) +
+                             log((sum_e > 1e-300) ? sum_e : 1e-300);
+        const double lse_1 = static_cast<double>(max_s) + log((sum_1 > 1e-300) ? sum_1 : 1e-300);
+        const double log_mass = raw_logit_in
+            ? 0.0
+            : ((lse_1 < -70.0) ? -70.0 : ((lse_1 > 0.0) ? 0.0 : lse_1));
+        double max_z = -1e300;
+        if (use_coupled) {
+          const int32_t next_pos = a.base_pos + a.depth + 1;
+          for (int32_t i = 0; i < u_cnt; ++i) {
+            if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
+            const double lq = static_cast<double>(s_edge_sc[i]) * static_cast<double>(inv_t) - lse_t;
+            const double z = lq + muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_edge_tok[i]);
+            s_z[i] = z;
+            if (z > max_z) max_z = z;
+          }
+        }
+        double sum_z = 0.0;
+        if (use_coupled) {
+          for (int32_t i = 0; i < u_cnt; ++i) {
+            if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) {
+              sum_z += exp((s_z[i] - max_z) * static_cast<double>(inv_sig));
+            }
+          }
+        }
+        const double lse_z = max_z * static_cast<double>(inv_sig) +
+                             log((sum_z > 1e-300) ? sum_z : 1e-300);
+        for (int32_t i = 0; i < u_cnt && pool_cnt < kPoolMax; ++i) {
+          if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
+          const float true_lq = raw_logit_in
+              ? static_cast<float>(static_cast<double>(s_edge_sc[i]) - lse_1)
+              : s_edge_sc[i];
+          const float edge_lp = use_coupled
+              ? static_cast<float>(s_z[i] * static_cast<double>(inv_sig) - lse_z + log_mass)
+              : true_lq;
+          s_pool_sc[pool_cnt] = st->active_cum_score[ps] + edge_lp;
+          s_pool_lq[pool_cnt] = st->active_cum_log_q[ps] + true_lq;
+          s_pool_ps[pool_cnt] = static_cast<int16_t>(ps);
+          s_pool_pn[pool_cnt] = static_cast<int16_t>(st->active_node_ids[ps]);
+          s_pool_tok[pool_cnt] = s_edge_tok[i];
+          s_pool_used[pool_cnt] = 0u;
+          ++pool_cnt;
+        }
+      }
+
+      int32_t eff_expand = a.n_expand;
+      if (a.max_nodes - cur_n < eff_expand) eff_expand = a.max_nodes - cur_n;
+      if (pool_cnt < eff_expand) eff_expand = pool_cnt;
+      if (eff_expand < 0) eff_expand = 0;
+
+      if (a.early_stop_depth >= 0 && a.depth == a.early_stop_depth &&
+          a.early_stop_thresh > 0.0f && a.max_nodes > 16) {
+        float max_cum_lq = -1e30f;
+        for (int32_t i = 0; i < pool_cnt; ++i) {
+          if (s_pool_lq[i] > max_cum_lq) max_cum_lq = s_pool_lq[i];
+        }
+        if (pool_cnt == 0 || expf(max_cum_lq) < a.early_stop_thresh) {
+          st->early_stopped = 1;
+          s_early = 1;
+          const int32_t cap16 = (16 - cur_n > 0) ? (16 - cur_n) : 0;
+          if (eff_expand > cap16) eff_expand = cap16;
+        }
+      }
+
+      const int32_t next_rope = a.base_pos + a.depth + 1;
+      int32_t* __restrict__ next_toks = reinterpret_cast<int32_t*>(a.out_next_tokens);
+      int32_t* __restrict__ next_rope_p = reinterpret_cast<int32_t*>(a.out_next_rope_pos);
+      int32_t* __restrict__ next_kv_p = reinterpret_cast<int32_t*>(a.out_next_kv_pos);
+      uint64_t* __restrict__ next_mask_p = reinterpret_cast<uint64_t*>(a.out_next_ancestry);
+
+      for (int32_t j = 0; j < eff_expand; ++j) {
+        int32_t best = -1;
+        for (int32_t i = 0; i < pool_cnt; ++i) {
+          if (s_pool_used[i] != 0u) continue;
+          const bool take = (best < 0) ||
+              (s_pool_sc[i] > s_pool_sc[best]) ||
+              (s_pool_sc[i] == s_pool_sc[best] && s_pool_pn[i] < s_pool_pn[best]) ||
+              (s_pool_sc[i] == s_pool_sc[best] && s_pool_pn[i] == s_pool_pn[best] &&
+               s_pool_tok[i] < s_pool_tok[best]);
+          if (take) best = i;
+        }
+        s_pool_used[best] = 1u;
+        const int32_t u = cur_n + j;
+        const int32_t ps = static_cast<int32_t>(s_pool_ps[best]);
+        const int32_t pn = static_cast<int32_t>(s_pool_pn[best]);
+        const int32_t tok = s_pool_tok[best];
+        const uint64_t mask = st->node_mask[pn] | (1ull << static_cast<uint32_t>(u));
+        st->node_parent[u] = pn;
+        st->node_tok[u] = tok;
+        st->node_depth[u] = a.depth + 1;
+        st->node_mask[u] = mask;
+        st->active_node_ids[j] = u;
+        st->active_cum_score[j] = s_pool_sc[best];
+        st->active_cum_log_q[j] = s_pool_lq[best];
+        s_win_ps[j] = ps;
+        if (next_toks) next_toks[a.next_row_off + j] = tok;
+        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
+        if (next_kv_p) next_kv_p[a.next_row_off + j] = a.base_pos + a.kv_pos_bias + u;
+        if (next_mask_p) next_mask_p[a.next_row_off + j] = mask;
+      }
+      const int32_t new_n = (s_early != 0 && cur_n + eff_expand > 16) ? 16 : (cur_n + eff_expand);
+      if (s_early != 0 && a.out_early_stop_v16 != 0ull) {
+        *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = new_n;
+      }
+      st->active_count = eff_expand;
+      st->n_nodes = new_n;
+      for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = new_n;
+      s_cur_n = new_n;
+      s_eff_expand = eff_expand;
+    }
+  }
+  __syncthreads();
+  if (s_skip != 0) return;
+
+  // Cooperatively gather winning parent h_draft rows for depth d+1 across all 256 threads.
+  const float* __restrict__ in_h = reinterpret_cast<const float*>(a.in_h_draft);
+  float* __restrict__ out_h = reinterpret_cast<float*>(a.out_next_h_ctx);
+  if (in_h != nullptr && out_h != nullptr && a.hidden_dim > 0) {
+    const int32_t D = a.hidden_dim;
+    for (int32_t j = 0; j < s_eff_expand; ++j) {
+      const float* src = in_h + static_cast<size_t>(a.in_row_off + s_win_ps[j]) * static_cast<size_t>(D);
+      float* dst = out_h + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(D);
+      for (int32_t c = static_cast<int32_t>(tid); c < D; c += 256) {
+        dst[c] = src[c];
+      }
+    }
+  }
+
+  // Finalize Stage-2 verify metadata on the final depth (or immediately on V=16 early stop).
+  if ((a.write_verify_meta & 1) != 0 || s_early != 0) {
+    const int32_t n_nodes = s_cur_n;
+    const int32_t slot_rows = (a.slot_rows > n_nodes) ? a.slot_rows : n_nodes;
+    int32_t* __restrict__ out_tok = reinterpret_cast<int32_t*>(a.out_tok_ids);
+    int32_t* __restrict__ out_rope = reinterpret_cast<int32_t*>(a.out_rope_pos);
+    int32_t* __restrict__ out_kv = reinterpret_cast<int32_t*>(a.out_kv_write_pos);
+    uint64_t* __restrict__ out_mask = reinterpret_cast<uint64_t*>(a.out_ancestry);
+    int32_t* __restrict__ out_rbp = reinterpret_cast<int32_t*>(a.out_row_base_pos);
+    int32_t* __restrict__ out_rto = reinterpret_cast<int32_t*>(a.out_row_tail_off);
+    int32_t* __restrict__ out_rtl = reinterpret_cast<int32_t*>(a.out_row_tail_len);
+    auto* __restrict__ vp = reinterpret_cast<kps::keel::muse_tree::MuseTreeVerifyPlanDev*>(a.out_verify_plan);
+
+    for (int32_t r = static_cast<int32_t>(tid); r < slot_rows; r += 256) {
+      const int32_t dst = a.verify_row_off + r;
+      const bool live = (r < n_nodes);
+      const int32_t tok = live ? st->node_tok[r] : a.anchor_tok;
+      const int32_t lp = live ? (a.base_pos + st->node_depth[r]) : a.base_pos;
+      if (out_tok) out_tok[dst] = tok;
+      if (out_rope) out_rope[dst] = lp;
+      if (out_kv) out_kv[dst] = a.base_pos + r;
+      if (out_mask) out_mask[dst] = live ? st->node_mask[r] : 1ull;
+      if (out_rbp) out_rbp[dst] = a.base_pos;
+      if (out_rto) out_rto[dst] = a.verify_row_off;
+      if (out_rtl) out_rtl[dst] = n_nodes;
+      if (vp != nullptr && live) {
+        vp->parent[r] = st->node_parent[r];
+        vp->token_ids[r] = tok;
+        vp->logical_pos[r] = lp;
+      }
+    }
+    if (tid == 0u) {
+      int32_t max_d = 0;
+      for (int32_t r = 0; r < n_nodes; ++r) {
+        if (st->node_depth[r] > max_d) max_d = st->node_depth[r];
+      }
+      if (vp != nullptr) vp->n_nodes = n_nodes;
+      if (a.out_gm_n_splits != 0ull) {
+        *reinterpret_cast<int32_t*>(a.out_gm_n_splits) = a.verify_n_splits;
+      }
+      if ((a.write_verify_meta & 2) != 0) {
+        if (a.out_gm_base_pos != 0ull) *reinterpret_cast<int32_t*>(a.out_gm_base_pos) = a.base_pos;
+        if (a.out_gm_seq_len != 0ull) *reinterpret_cast<int32_t*>(a.out_gm_seq_len) = a.base_pos + max_d + 1;
+      }
+    }
   }
 }
 
