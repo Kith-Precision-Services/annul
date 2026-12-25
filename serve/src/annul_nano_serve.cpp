@@ -98,6 +98,7 @@ void print_usage(const char* argv0) {
       << "  --think-tokens <N>             System-1.5 short-thought budget 0..128 (default: 0, fast path only)\n"
       << "  --think-margin <f64>           Skip thinking when top1-top2 >= margin, in [0.0, 1.0] (default: 0.0)\n"
       << "  --think-logpool-w <f64>        Log-pool weight in [0.0, 1.0] on S1.5 readout vs T=1/TTT (default: 0.0, off)\n"
+      << "  --think-calc                   Enable deterministic S1.5 [[expr]] micro-evaluator injection (default: off)\n"
       << "  --compare-facts                Append deterministic [COMPARE] numeric-comparison facts to state\n"
       << "  --choice-rev-margin <f64>      Run reversed-option T=1 pass & average logits when top1-top2 < margin (default: 0.0)\n"
       << "  --fewshot-debias-gamma <f64>   Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
@@ -371,6 +372,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.default_think_logpool_w = d;
+    } else if (arg == "--think-calc") {
+      opts.srv.default_think_calc = true;
     } else if (arg == "--compare-facts") {
       opts.srv.compare_facts = true;
     } else if (arg == "--choice-rev-margin") {

@@ -514,6 +514,7 @@ struct NanoMmServerConfig {
   int32_t default_think_tokens{0};
   double default_think_margin{0.0};
   double default_think_logpool_w{0.0};
+  bool default_think_calc{false};
   // Wave-2 empowering unlocks (all default off -> exact bit-for-bit identity).
   bool compare_facts{false};
   double choice_rev_margin{0.0};
@@ -940,6 +941,7 @@ class NanoMmServer {
     out += ",\"think_tokens\":" + std::to_string(cfg_.default_think_tokens);
     out += ",\"think_margin\":" + json_double(cfg_.default_think_margin);
     out += ",\"think_logpool_w\":" + json_double(cfg_.default_think_logpool_w);
+    out += ",\"think_calc\":" + std::string(cfg_.default_think_calc ? "true" : "false");
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
     out += ",\"audio_event_sidecar\":" + json_quote(cfg_.audio_event_sidecar ? "on" : "off");
     out += ",\"audio_event_ready\":" + std::string(audio_event_ready_ ? "true" : "false");
@@ -3726,8 +3728,9 @@ class NanoMmServer {
     int32_t fwd_think_tokens = cfg_.default_think_tokens;
     double fwd_think_margin = cfg_.default_think_margin;
     double fwd_think_logpool_w = cfg_.default_think_logpool_w;
+    bool fwd_think_calc = cfg_.default_think_calc;
     if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, fwd_think_logpool_w,
-                            out_status, out_err)) {
+                            fwd_think_calc, out_status, out_err)) {
       return false;
     }
     Wave2ReadoutParams fwd_w2 = default_wave2_readout_params();
@@ -3737,6 +3740,7 @@ class NanoMmServer {
     body += ",\"think_tokens\":" + std::to_string(fwd_think_tokens) +
             ",\"think_margin\":" + json_double(fwd_think_margin) +
             ",\"think_logpool_w\":" + json_double(fwd_think_logpool_w) +
+            ",\"think_calc\":" + std::string(fwd_think_calc ? "true" : "false") +
             ",\"choice_rev_margin\":" + json_double(fwd_w2.choice_rev_margin) +
             ",\"fewshot_debias_gamma\":" + json_double(fwd_w2.fewshot_debias_gamma) +
             ",\"fewshot_zs_fuse\":" + json_double(fwd_w2.fewshot_zs_fuse) +
@@ -4095,10 +4099,11 @@ class NanoMmServer {
 
   // Per-request System-1.5 think overrides. Caller seeds out_* from cfg_.default_*;
   // a present, non-null field replaces them after fail-closed validation.
-  // think_tokens: integer in [0, 128]; think_margin & think_logpool_w: finite in [0.0, 1.0].
+  // think_tokens: integer in [0, 128]; think_margin & think_logpool_w: finite in [0.0, 1.0];
+  // think_calc: boolean.
   [[nodiscard]] bool parse_think_params(const kps::keel::gemma4::JsonValue& root,
                                         int32_t& out_tokens, double& out_margin,
-                                        double& out_logpool_w,
+                                        double& out_logpool_w, bool& out_calc,
                                         int& out_status, std::string& out_err) const {
     if (const auto* tv = root.get("think_tokens"); tv && !tv->is_null()) {
       double num = 0.0;
@@ -4130,6 +4135,15 @@ class NanoMmServer {
         return false;
       }
       out_logpool_w = num;
+    }
+    if (const auto* cv = root.get("think_calc"); cv && !cv->is_null()) {
+      const auto* b = cv->as_bool();
+      if (!b) {
+        out_status = 400;
+        out_err = "think_calc must be a boolean";
+        return false;
+      }
+      out_calc = *b;
     }
     out_status = 200;
     return true;
@@ -4303,7 +4317,7 @@ class NanoMmServer {
       int32_t slot, int32_t loop_passes, size_t n_options, int32_t think_tokens,
       double think_margin, const std::function<bool()>& transport_cancelled,
       kps::keel::gemma4::Gemma4ForwardResult& fast_fwd, ChoiceLmRawOut& out,
-      int& out_status, std::string& out_err) {
+      int& out_status, std::string& out_err, bool think_calc = false) {
     if (!extract_choice_lm_out(n_options, /*use_choice_lm=*/true, fast_fwd, out, out_status,
                                out_err)) {
       return false;
@@ -4363,6 +4377,9 @@ class NanoMmServer {
       next_tok = step_out.argmax_token;
     }
     std::vector<uint32_t> thought_ids;
+    std::string thought_text_acc;
+    size_t calc_triggers = 0u;
+    size_t injected_tokens = 0u;
     for (int32_t step = 0; step < think_tokens && next_tok >= 0; ++step) {
       if (transport_cancelled && transport_cancelled()) {
         out_status = 499;
@@ -4372,14 +4389,70 @@ class NanoMmServer {
       const uint32_t tok_u = static_cast<uint32_t>(next_tok);
       if (tok_u == 101u || tok_u == eot_id || tok_u == eos_id) break;
       thought_ids.push_back(tok_u);
-      if (step + 1 >= think_tokens) break;
-      kps::keel::gemma4::Gemma4ForwardResult step_out;
-      if (!engine_.decode_step(slot, tok_u, loop_passes, /*compute_logits=*/true,
-                              /*compute_choice=*/false, step_out, out_err)) {
-        out_status = 500;
-        return false;
+      bool did_inject = false;
+      if (think_calc) {
+        thought_text_acc += clean_sentencepiece_spaces(
+            kps::keel::token_to_piece(archive_.tokenizer(), tok_u, /*special=*/true));
+        if (calc_triggers < kps::keel::gemma4::kS15CalcMaxTriggers &&
+            injected_tokens < kps::keel::gemma4::kS15CalcMaxInjectedTokens &&
+            thought_text_acc.size() >= 4u &&
+            thought_text_acc.compare(thought_text_acc.size() - 2u, 2u, "]]") == 0) {
+          if (const auto res_str =
+                  kps::keel::gemma4::detect_and_eval_s15_calc_trigger(thought_text_acc)) {
+            std::vector<uint32_t> inj_ids;
+            std::string terr;
+            bool tok_ok = false;
+            try {
+              tok_ok = archive_.tokenize(*res_str, inj_ids, /*add_bos=*/false,
+                                         /*parse_special=*/false, terr);
+            } catch (const std::exception&) {
+              tok_ok = false;
+            }
+            const int32_t cur_seq = engine_.slot_seq_len(slot);
+            if (tok_ok && !inj_ids.empty() &&
+                injected_tokens + inj_ids.size() <=
+                    kps::keel::gemma4::kS15CalcMaxInjectedTokens &&
+                cur_seq + 1 + static_cast<int32_t>(inj_ids.size()) + 1 <= cfg_.max_ctx) {
+              kps::keel::gemma4::Gemma4ForwardResult tok_out;
+              if (!engine_.decode_step(slot, tok_u, loop_passes, /*compute_logits=*/false,
+                                       /*compute_choice=*/false, tok_out, out_err)) {
+                out_status = 500;
+                return false;
+              }
+              const bool want_next_logits = (step + 1 < think_tokens);
+              for (size_t ii = 0u; ii < inj_ids.size(); ++ii) {
+                const bool is_last = (ii + 1u == inj_ids.size());
+                kps::keel::gemma4::Gemma4ForwardResult inj_out;
+                if (!engine_.decode_step(slot, inj_ids[ii], loop_passes,
+                                         /*compute_logits=*/(is_last && want_next_logits),
+                                         /*compute_choice=*/false, inj_out, out_err)) {
+                  out_status = 500;
+                  return false;
+                }
+                thought_ids.push_back(inj_ids[ii]);
+                thought_text_acc += clean_sentencepiece_spaces(kps::keel::token_to_piece(
+                    archive_.tokenizer(), inj_ids[ii], /*special=*/true));
+                if (is_last && want_next_logits) {
+                  next_tok = inj_out.argmax_token;
+                }
+              }
+              ++calc_triggers;
+              injected_tokens += inj_ids.size();
+              did_inject = true;
+            }
+          }
+        }
       }
-      next_tok = step_out.argmax_token;
+      if (step + 1 >= think_tokens) break;
+      if (!did_inject) {
+        kps::keel::gemma4::Gemma4ForwardResult step_out;
+        if (!engine_.decode_step(slot, tok_u, loop_passes, /*compute_logits=*/true,
+                                 /*compute_choice=*/false, step_out, out_err)) {
+          out_status = 500;
+          return false;
+        }
+        next_tok = step_out.argmax_token;
+      }
     }
     kps::keel::gemma4::Gemma4ForwardResult final_fwd;
     if (!engine_.decode_step(slot, 101u, loop_passes, /*compute_logits=*/false,
@@ -4417,7 +4490,7 @@ class NanoMmServer {
       int& out_status,
       std::string& out_err,
       bool sandwich_ask = false, int32_t think_tokens = 0, double think_margin = 0.0,
-      bool capture_l14_mean = false) {
+      bool capture_l14_mean = false, bool think_calc = false) {
     out = {};
     if (options.empty()) {
       out_status = 400;
@@ -4600,7 +4673,7 @@ class NanoMmServer {
       if (think_active) {
         thought_ok = apply_short_thought(
             q_slot, loop_passes, options.size(), think_tokens, think_margin,
-            transport_cancelled, fwd, out, out_status, out_err);
+            transport_cancelled, fwd, out, out_status, out_err, think_calc);
       }
       std::string rerr;
       if (!engine_.rollback_slot(prefix_cp, rerr)) {
@@ -4627,7 +4700,7 @@ class NanoMmServer {
         // slot is restored/cleared below before returning.
         const bool thought_ok = apply_short_thought(
             q_slot, loop_passes, options.size(), think_tokens, think_margin,
-            transport_cancelled, fwd, out, out_status, out_err);
+            transport_cancelled, fwd, out, out_status, out_err, think_calc);
         if (!allow_shared_cache) {
           clear_ephemeral_slot(q_slot);
         } else {
@@ -4961,6 +5034,7 @@ class NanoMmServer {
     // System-1.5 short-thought (choice questions only, single non-permuted item).
     int32_t think_tokens{0};
     double think_margin{0.0};
+    bool think_calc{false};
   };
 
   // Evaluates N choice_lm items in a single /v1/decide or /v1/advise request by partitioning
@@ -5329,11 +5403,12 @@ class NanoMmServer {
     int32_t req_think_tokens = cfg_.default_think_tokens;
     double req_think_margin = cfg_.default_think_margin;
     double req_think_logpool_w = cfg_.default_think_logpool_w;
+    bool req_think_calc = cfg_.default_think_calc;
     {
       int tk_status = 200;
       std::string tk_err;
       if (!parse_think_params(root, req_think_tokens, req_think_margin, req_think_logpool_w,
-                              tk_status, tk_err)) {
+                              req_think_calc, tk_status, tk_err)) {
         return error_result(tk_status, tk_err, "invalid_request_error");
       }
     }
@@ -5686,6 +5761,7 @@ class NanoMmServer {
             if (pq.qtype == "choice") {
               batch_items.back().think_tokens = req_think_tokens;
               batch_items.back().think_margin = req_think_margin;
+              batch_items.back().think_calc = req_think_calc;
             }
           } else {
             pq.kind = PrepKind::ChoiceDirectPerms;
@@ -5825,7 +5901,8 @@ class NanoMmServer {
                                   batch_items[bi].ask, batch_items[bi].options, parsed_media,
                                   loop_passes, http_req.transport_cancelled, batch_outs[bi], est,
                                   eerr, batch_items[bi].sandwich_ask,
-                                  batch_items[bi].think_tokens, batch_items[bi].think_margin)) {
+                                  batch_items[bi].think_tokens, batch_items[bi].think_margin,
+                                  /*capture_l14_mean=*/false, batch_items[bi].think_calc)) {
             if (est == 503) return busy_result();
             return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
           }

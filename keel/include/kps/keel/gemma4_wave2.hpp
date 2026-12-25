@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -2297,6 +2298,499 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
   out.append("\n\n");
   out.append(facts);
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `5 us` Neuro-Symbolic `[[expr]]` Micro-Evaluator (S1.5)
+// Byte-identical mirror of Rust `incubator/src/nano/wave2.rs`.
+// ---------------------------------------------------------------------------
+
+inline constexpr size_t kS15CalcMaxExprBytes = 64u;
+inline constexpr size_t kS15CalcMaxOps = 12u;
+inline constexpr size_t kS15CalcMaxDepth = 12u;
+inline constexpr size_t kS15CalcMaxTriggers = 6u;
+inline constexpr size_t kS15CalcMaxInjectedTokens = 32u;
+
+namespace s15_calc_detail {
+
+enum class TopOp : uint8_t { Other = 0, Div = 1, PctChg = 2 };
+enum class CmpOp : uint8_t { Le = 0, Ge = 1, Eq = 2, Ne = 3, Lt = 4, Gt = 5 };
+
+inline bool is_ws(char c) noexcept { return c == ' ' || c == '\t'; }
+
+inline std::string_view trim_ws(std::string_view s) noexcept {
+  while (!s.empty() && is_ws(s.front())) s.remove_prefix(1u);
+  while (!s.empty() && is_ws(s.back())) s.remove_suffix(1u);
+  return s;
+}
+
+// Howard Hinnant's exact civil-to-days algorithm with strict Gregorian calendar validation.
+inline std::optional<int64_t> days_from_civil(int64_t y, uint32_t m, uint32_t d) noexcept {
+  if (y < 1 || y > 9999 || m < 1u || m > 12u) return std::nullopt;
+  const bool is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+  uint32_t max_d = 31u;
+  if (m == 4u || m == 6u || m == 9u || m == 11u) {
+    max_d = 30u;
+  } else if (m == 2u) {
+    max_d = is_leap ? 29u : 28u;
+  }
+  if (d < 1u || d > max_d) return std::nullopt;
+  const int64_t y_adj = y - (m <= 2u ? 1 : 0);
+  const int64_t era = (y_adj >= 0 ? y_adj : y_adj - 399) / 400;
+  const uint64_t yoe = static_cast<uint64_t>(y_adj - era * 400);
+  const uint64_t m_adj = static_cast<uint64_t>(m > 2u ? m - 3u : m + 9u);
+  const uint64_t doy = (153u * m_adj + 2u) / 5u + static_cast<uint64_t>(d) - 1u;
+  const uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+inline std::optional<uint32_t> parse_u32_digits(std::string_view s, size_t pos,
+                                                size_t count) noexcept {
+  if (pos + count > s.size()) return std::nullopt;
+  uint32_t val = 0u;
+  for (size_t i = 0u; i < count; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[pos + i]);
+    if (c < '0' || c > '9') return std::nullopt;
+    val = val * 10u + static_cast<uint32_t>(c - '0');
+  }
+  return val;
+}
+
+inline bool looks_like_date_prefix(std::string_view s, size_t pos) noexcept {
+  if (pos + 10u > s.size()) return false;
+  auto is_d = [&](size_t idx) noexcept {
+    const unsigned char c = static_cast<unsigned char>(s[idx]);
+    return c >= '0' && c <= '9';
+  };
+  return is_d(pos) && is_d(pos + 1u) && is_d(pos + 2u) && is_d(pos + 3u) &&
+         s[pos + 4u] == '-' && is_d(pos + 5u) && is_d(pos + 6u) && s[pos + 7u] == '-' &&
+         is_d(pos + 8u) && is_d(pos + 9u) && (pos + 10u == s.size() || !is_d(pos + 10u));
+}
+
+inline std::optional<std::string> eval_date_diff(std::string_view s) {
+  if (!looks_like_date_prefix(s, 0u)) return std::nullopt;
+  const auto y1 = parse_u32_digits(s, 0u, 4u);
+  const auto m1 = parse_u32_digits(s, 5u, 2u);
+  const auto d1 = parse_u32_digits(s, 8u, 2u);
+  if (!y1 || !m1 || !d1) return std::nullopt;
+  const auto days1 = days_from_civil(static_cast<int64_t>(*y1), *m1, *d1);
+  if (!days1) return std::nullopt;
+  size_t p = 10u;
+  while (p < s.size() && is_ws(s[p])) ++p;
+  if (p >= s.size() || s[p] != '-') return std::nullopt;
+  ++p;
+  while (p < s.size() && is_ws(s[p])) ++p;
+  if (!looks_like_date_prefix(s, p)) return std::nullopt;
+  const auto y2 = parse_u32_digits(s, p, 4u);
+  const auto m2 = parse_u32_digits(s, p + 5u, 2u);
+  const auto d2 = parse_u32_digits(s, p + 8u, 2u);
+  if (!y2 || !m2 || !d2) return std::nullopt;
+  const auto days2 = days_from_civil(static_cast<int64_t>(*y2), *m2, *d2);
+  if (!days2) return std::nullopt;
+  p += 10u;
+  while (p < s.size() && is_ws(s[p])) ++p;
+  if (p != s.size()) return std::nullopt;
+  return "=" + std::to_string(*days1 - *days2) + "d";
+}
+
+inline std::optional<int64_t> parse_hhmm(std::string_view s, size_t& p) noexcept {
+  const size_t h0 = p;
+  while (p < s.size() && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[p]))) ++p;
+  const size_t hlen = p - h0;
+  if (hlen < 1u || hlen > 2u || p >= s.size() || s[p] != ':') return std::nullopt;
+  const auto hh = parse_u32_digits(s, h0, hlen);
+  ++p;
+  const auto mm = parse_u32_digits(s, p, 2u);
+  if (!hh || !mm) return std::nullopt;
+  p += 2u;
+  if (p < s.size() && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[p]))) {
+    return std::nullopt;
+  }
+  if (*hh > 23u || *mm > 59u) return std::nullopt;
+  return static_cast<int64_t>(*hh) * 60 + static_cast<int64_t>(*mm);
+}
+
+inline std::optional<std::string> eval_time_diff(std::string_view s) {
+  size_t p = 0u;
+  const auto t1 = parse_hhmm(s, p);
+  if (!t1) return std::nullopt;
+  while (p < s.size() && is_ws(s[p])) ++p;
+  if (p >= s.size() || s[p] != '-') return std::nullopt;
+  ++p;
+  while (p < s.size() && is_ws(s[p])) ++p;
+  const auto t2 = parse_hhmm(s, p);
+  if (!t2) return std::nullopt;
+  while (p < s.size() && is_ws(s[p])) ++p;
+  if (p != s.size()) return std::nullopt;
+  return "=" + std::to_string(*t1 - *t2) + "m";
+}
+
+inline std::string format_f64(double v) {
+  const double val = (std::fabs(v) < 1e-15) ? 0.0 : v;
+  if (val == 0.0) return "0";
+  const double av = std::fabs(val);
+  char buf[64];
+  if (av >= 1e-6 && av < 1e12) {
+    std::snprintf(buf, sizeof(buf), "%.6f", val);
+    std::string s(buf);
+    if (s.find('.') != std::string::npos) {
+      while (!s.empty() && s.back() == '0') s.pop_back();
+      if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    return (s == "-0") ? std::string("0") : s;
+  }
+  std::snprintf(buf, sizeof(buf), "%.5e", val);
+  std::string raw(buf);
+  const size_t epos = raw.find_first_of("eE");
+  std::string mant = (epos == std::string::npos) ? raw : raw.substr(0u, epos);
+  const int exp = (epos == std::string::npos) ? 0 : std::atoi(raw.c_str() + epos + 1u);
+  if (mant.find('.') != std::string::npos) {
+    while (!mant.empty() && mant.back() == '0') mant.pop_back();
+    if (!mant.empty() && mant.back() == '.') mant.pop_back();
+  }
+  return mant + "e" + std::to_string(exp);
+}
+
+struct ArithParser {
+  std::string_view s;
+  size_t pos{0u};
+  size_t ops{0u};
+  size_t depth{0u};
+
+  void skip_ws() noexcept {
+    while (pos < s.size() && is_ws(s[pos])) ++pos;
+  }
+
+  bool bump_op() noexcept {
+    ++ops;
+    return ops <= kS15CalcMaxOps;
+  }
+
+  bool has_later_comma_in_call(size_t from) const noexcept {
+    size_t d = 0u;
+    for (size_t i = from; i < s.size(); ++i) {
+      if (s[i] == '(') {
+        ++d;
+      } else if (s[i] == ')') {
+        if (d == 0u) return false;
+        --d;
+      } else if (s[i] == ',' && d == 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool parse_add_sub(bool in_first_arg, double& out_v, TopOp& out_top) {
+    if (!parse_mul_div(in_first_arg, out_v, out_top)) return false;
+    while (true) {
+      skip_ws();
+      if (pos >= s.size()) break;
+      const char ch = s[pos];
+      if (ch != '+' && ch != '-') break;
+      if (!bump_op()) return false;
+      ++pos;
+      double rhs = 0.0;
+      TopOp rtop = TopOp::Other;
+      if (!parse_mul_div(in_first_arg, rhs, rtop)) return false;
+      out_v = (ch == '+') ? (out_v + rhs) : (out_v - rhs);
+      if (!std::isfinite(out_v)) return false;
+      out_top = TopOp::Other;
+    }
+    return true;
+  }
+
+  bool parse_mul_div(bool in_first_arg, double& out_v, TopOp& out_top) {
+    if (!parse_unary(in_first_arg, out_v, out_top)) return false;
+    while (true) {
+      skip_ws();
+      if (pos >= s.size()) break;
+      const char ch = s[pos];
+      if (ch != '*' && ch != '/') break;
+      if (!bump_op()) return false;
+      ++pos;
+      double rhs = 0.0;
+      TopOp rtop = TopOp::Other;
+      if (!parse_unary(in_first_arg, rhs, rtop)) return false;
+      if (ch == '*') {
+        out_v *= rhs;
+        out_top = TopOp::Other;
+      } else {
+        if (std::fabs(rhs) < 1e-15) return false;
+        out_v /= rhs;
+        out_top = TopOp::Div;
+      }
+      if (!std::isfinite(out_v)) return false;
+    }
+    return true;
+  }
+
+  bool parse_unary(bool in_first_arg, double& out_v, TopOp& out_top) {
+    skip_ws();
+    if (pos < s.size() && (s[pos] == '-' || s[pos] == '+')) {
+      const bool neg = (s[pos] == '-');
+      if (!bump_op()) return false;
+      ++pos;
+      double v = 0.0;
+      TopOp vtop = TopOp::Other;
+      if (!parse_unary(in_first_arg, v, vtop)) return false;
+      out_v = neg ? -v : v;
+      if (!std::isfinite(out_v)) return false;
+      out_top = TopOp::Other;
+      return true;
+    }
+    return parse_primary(in_first_arg, out_v, out_top);
+  }
+
+  bool parse_primary(bool in_first_arg, double& out_v, TopOp& out_top) {
+    skip_ws();
+    if (pos >= s.size()) return false;
+    const unsigned char ch = static_cast<unsigned char>(s[pos]);
+    if (ch == '(') {
+      if (depth >= kS15CalcMaxDepth) return false;
+      ++depth;
+      ++pos;
+      if (!parse_add_sub(false, out_v, out_top)) return false;
+      skip_ws();
+      if (pos >= s.size() || s[pos] != ')') return false;
+      ++pos;
+      --depth;
+      return true;
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_') {
+      const size_t id0 = pos;
+      while (pos < s.size() &&
+             wave2_detail::is_ascii_alnum_or_underscore(static_cast<unsigned char>(s[pos]))) {
+        ++pos;
+      }
+      const std::string name = ascii_lower_w2(s.substr(id0, pos - id0));
+      skip_ws();
+      if (pos >= s.size() || s[pos] != '(') return false;
+      if (depth >= kS15CalcMaxDepth) return false;
+      if (!bump_op()) return false;
+      ++depth;
+      ++pos;
+      if (name == "abs") {
+        double a = 0.0;
+        TopOp atop = TopOp::Other;
+        if (!parse_add_sub(false, a, atop)) return false;
+        skip_ws();
+        if (pos >= s.size() || s[pos] != ')') return false;
+        ++pos;
+        out_v = std::fabs(a);
+        out_top = TopOp::Other;
+      } else if (name == "min" || name == "max" || name == "pct_chg") {
+        double a = 0.0;
+        double b = 0.0;
+        TopOp atop = TopOp::Other;
+        TopOp btop = TopOp::Other;
+        if (!parse_add_sub(true, a, atop)) return false;
+        skip_ws();
+        if (pos >= s.size() || s[pos] != ',') return false;
+        ++pos;
+        if (!parse_add_sub(false, b, btop)) return false;
+        skip_ws();
+        if (pos >= s.size() || s[pos] != ')') return false;
+        ++pos;
+        if (name == "min") {
+          out_v = std::min(a, b);
+          out_top = TopOp::Other;
+        } else if (name == "max") {
+          out_v = std::max(a, b);
+          out_top = TopOp::Other;
+        } else {
+          if (std::fabs(b) < 1e-15) return false;
+          out_v = ((a - b) / std::fabs(b)) * 100.0;
+          if (!std::isfinite(out_v)) return false;
+          out_top = TopOp::PctChg;
+        }
+      } else {
+        return false;
+      }
+      --depth;
+      return true;
+    }
+    return parse_number(in_first_arg, out_v, out_top);
+  }
+
+  bool parse_number(bool in_first_arg, double& out_v, TopOp& out_top) {
+    const size_t start = pos;
+    size_t j = start;
+    bool has_comma = false;
+    while (j < s.size() && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j]))) ++j;
+    const size_t first_len = j - start;
+    if (first_len >= 1u && first_len <= 3u) {
+      while (j + 4u <= s.size() && s[j] == ',' &&
+             wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 1u])) &&
+             wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 2u])) &&
+             wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 3u])) &&
+             (j + 4u >= s.size() ||
+              !wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 4u]))) &&
+             (!in_first_arg || has_later_comma_in_call(j + 4u))) {
+        has_comma = true;
+        j += 4u;
+      }
+    }
+    bool has_digits = (j > start);
+    if (j < s.size() && s[j] == '.') {
+      ++j;
+      const size_t frac0 = j;
+      while (j < s.size() && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j]))) ++j;
+      if (j == frac0) return false;
+      has_digits = true;
+    }
+    if (!has_digits) return false;
+    double val = 0.0;
+    if (!parse_f64_strip_commas(s.substr(start, j - start), has_comma, val)) return false;
+    pos = j;
+    if (pos < s.size() && s[pos] == '%') {
+      ++pos;
+      val *= 0.01;
+      if (!std::isfinite(val)) return false;
+    }
+    out_v = val;
+    out_top = TopOp::Other;
+    return true;
+  }
+};
+
+struct CmpHit {
+  bool found{false};
+  size_t start{0u};
+  size_t end{0u};
+  CmpOp op{CmpOp::Eq};
+};
+
+inline bool find_top_level_cmp(std::string_view s, CmpHit& out) noexcept {
+  out = {};
+  int depth = 0;
+  size_t i = 0u;
+  while (i < s.size()) {
+    const char c = s[i];
+    if (c == '(') {
+      ++depth;
+      ++i;
+    } else if (c == ')') {
+      --depth;
+      if (depth < 0) return false;
+      ++i;
+    } else if (depth == 0 && (c == '<' || c == '>' || c == '=' || c == '!')) {
+      CmpOp op = CmpOp::Eq;
+      size_t len = 1u;
+      if (i + 1u < s.size() && s[i + 1u] == '=') {
+        len = 2u;
+        if (c == '<') op = CmpOp::Le;
+        else if (c == '>') op = CmpOp::Ge;
+        else if (c == '=') op = CmpOp::Eq;
+        else op = CmpOp::Ne;
+      } else {
+        if (c == '<') op = CmpOp::Lt;
+        else if (c == '>') op = CmpOp::Gt;
+        else return false;
+      }
+      if (out.found) return false;
+      out = {true, i, i + len, op};
+      i += len;
+    } else {
+      ++i;
+    }
+  }
+  return depth == 0;
+}
+
+}  // namespace s15_calc_detail
+
+// Deterministic `5 us` bounded recursive-descent micro-evaluator for S1.5 `[[expr]]` spans.
+// Mirrors Rust `wave2.rs::eval_s15_calc_span` byte-for-byte.
+[[nodiscard]] inline std::optional<std::string> eval_s15_calc_span(std::string_view expr) {
+  if (expr.size() > kS15CalcMaxExprBytes) return std::nullopt;
+  for (unsigned char b : expr) {
+    if (b >= 0x80u || (b < 0x20u && b != '\t') || b == 0x7fu) return std::nullopt;
+  }
+  const std::string_view trimmed = s15_calc_detail::trim_ws(expr);
+  if (trimmed.empty()) return std::nullopt;
+
+  // 1. Wall-clock time diff (`HH:MM - HH:MM`).
+  if (trimmed.find(':') != std::string_view::npos) {
+    return s15_calc_detail::eval_time_diff(trimmed);
+  }
+  // 2. Gregorian civil date diff (`YYYY-MM-DD - YYYY-MM-DD`).
+  if (s15_calc_detail::looks_like_date_prefix(trimmed, 0u)) {
+    return s15_calc_detail::eval_date_diff(trimmed);
+  }
+  // 3. Direct boolean comparison (`<lhs> <op> <rhs>`).
+  s15_calc_detail::CmpHit cmp{};
+  if (!s15_calc_detail::find_top_level_cmp(trimmed, cmp)) return std::nullopt;
+  if (cmp.found) {
+    const std::string_view lhs_s = s15_calc_detail::trim_ws(trimmed.substr(0u, cmp.start));
+    const std::string_view rhs_s = s15_calc_detail::trim_ws(trimmed.substr(cmp.end));
+    if (lhs_s.empty() || rhs_s.empty()) return std::nullopt;
+    s15_calc_detail::ArithParser p_lhs{lhs_s, 0u, 1u, 0u};
+    double lhs_v = 0.0;
+    s15_calc_detail::TopOp ltop = s15_calc_detail::TopOp::Other;
+    if (!p_lhs.parse_add_sub(false, lhs_v, ltop)) return std::nullopt;
+    p_lhs.skip_ws();
+    if (p_lhs.pos != lhs_s.size()) return std::nullopt;
+    s15_calc_detail::ArithParser p_rhs{rhs_s, 0u, p_lhs.ops, 0u};
+    double rhs_v = 0.0;
+    s15_calc_detail::TopOp rtop = s15_calc_detail::TopOp::Other;
+    if (!p_rhs.parse_add_sub(false, rhs_v, rtop)) return std::nullopt;
+    p_rhs.skip_ws();
+    if (p_rhs.pos != rhs_s.size() || p_rhs.ops > kS15CalcMaxOps) return std::nullopt;
+    if (!std::isfinite(lhs_v) || !std::isfinite(rhs_v)) return std::nullopt;
+    const double eps = 1e-12 * std::max({std::fabs(lhs_v), std::fabs(rhs_v), 1.0});
+    bool ok = false;
+    switch (cmp.op) {
+      case s15_calc_detail::CmpOp::Le: ok = (lhs_v <= rhs_v + eps); break;
+      case s15_calc_detail::CmpOp::Ge: ok = (lhs_v >= rhs_v - eps); break;
+      case s15_calc_detail::CmpOp::Eq: ok = (std::fabs(lhs_v - rhs_v) <= eps); break;
+      case s15_calc_detail::CmpOp::Ne: ok = (std::fabs(lhs_v - rhs_v) > eps); break;
+      case s15_calc_detail::CmpOp::Lt: ok = (lhs_v < rhs_v - eps); break;
+      case s15_calc_detail::CmpOp::Gt: ok = (lhs_v > rhs_v + eps); break;
+    }
+    return std::string(ok ? "=TRUE(" : "=FALSE(") + s15_calc_detail::format_f64(lhs_v) + " vs " +
+           s15_calc_detail::format_f64(rhs_v) + ")";
+  }
+
+  // 4. Arithmetic & functions (`f64`).
+  s15_calc_detail::ArithParser parser{trimmed, 0u, 0u, 0u};
+  double raw_val = 0.0;
+  s15_calc_detail::TopOp top_op = s15_calc_detail::TopOp::Other;
+  if (!parser.parse_add_sub(false, raw_val, top_op)) return std::nullopt;
+  parser.skip_ws();
+  if (parser.pos != trimmed.size() || parser.ops > kS15CalcMaxOps || !std::isfinite(raw_val)) {
+    return std::nullopt;
+  }
+  const double val = (std::fabs(raw_val) < 1e-15) ? 0.0 : raw_val;
+  if (top_op == s15_calc_detail::TopOp::PctChg) {
+    if (std::fabs(val) < 0.005) return std::string("=+0.00%");
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "=%c%.2f%%", (val < 0.0) ? '-' : '+', std::fabs(val));
+    return std::string(buf);
+  }
+  if (top_op == s15_calc_detail::TopOp::Div && val > 0.0 && val < 1.0) {
+    char pbuf[64];
+    std::snprintf(pbuf, sizeof(pbuf), "%.4f%%", val * 100.0);
+    return "=" + s15_calc_detail::format_f64(val) + "(" + std::string(pbuf) + ")";
+  }
+  return "=" + s15_calc_detail::format_f64(val);
+}
+
+// Trigger helper: fires ONLY when `thought_text_so_far` ends with `]]`, locates the matching
+// last `[[` without crossing another `]]`, and returns `eval_s15_calc_span(expr)`.
+[[nodiscard]] inline std::optional<std::string> detect_and_eval_s15_calc_trigger(
+    std::string_view thought_text_so_far) {
+  if (thought_text_so_far.size() < 4u ||
+      thought_text_so_far.substr(thought_text_so_far.size() - 2u) != "]]") {
+    return std::nullopt;
+  }
+  const std::string_view before_close =
+      thought_text_so_far.substr(0u, thought_text_so_far.size() - 2u);
+  const size_t open_pos = before_close.rfind("[[");
+  if (open_pos == std::string_view::npos) return std::nullopt;
+  const std::string_view expr = before_close.substr(open_pos + 2u);
+  if (expr.find("]]") != std::string_view::npos) return std::nullopt;
+  return eval_s15_calc_span(expr);
 }
 
 }  // namespace kps::keel::gemma4

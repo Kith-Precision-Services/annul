@@ -6261,6 +6261,281 @@ void test_rung3_think_logpool_and_prefix_bidir_parity() {
   std::filesystem::remove_all(d_bidir);
   std::printf("[PASS] test_rung3_think_logpool_and_prefix_bidir_parity\n");
 }
+
+void test_s15_think_calc_50_vector_parity_and_serve_injection() {
+  using kps::keel::gemma4::detect_and_eval_s15_calc_trigger;
+  using kps::keel::gemma4::eval_s15_calc_span;
+  using kps::keel::gemma4::kS15CalcMaxExprBytes;
+
+  // 1. Exact 50-vector parity table mirrored verbatim from Rust `wave2.rs`.
+  struct VecCase {
+    const char* expr;
+    const char* expected;  // nullptr -> std::nullopt
+  };
+  static constexpr VecCase kVectors[50] = {
+      // Ratios (1..10)
+      {"19/3400", "=0.005588(0.5588%)"},
+      {"78/3,400", "=0.022941(2.2941%)"},
+      {"1/2", "=0.5(50.0000%)"},
+      {"3/4", "=0.75(75.0000%)"},
+      {"1/8", "=0.125(12.5000%)"},
+      {"10/2", "=5"},
+      {"0/5", "=0"},
+      {"-1/4", "=-0.25"},
+      {"(19/3400)", "=0.005588(0.5588%)"},
+      {"3,400 / 1,000", "=3.4"},
+      // Percentages & pct_chg (11..20)
+      {"0.5%", "=0.005"},
+      {"0.59% - 0.42%", "=0.0017"},
+      {"100% - 99.95%", "=0.0005"},
+      {"250 * 12%", "=30"},
+      {"pct_chg(205, 180)", "=+13.89%"},
+      {"pct_chg(180, 200)", "=-10.00%"},
+      {"pct_chg(100, 100)", "=+0.00%"},
+      {"pct_chg(1,200, 1,000)", "=+20.00%"},
+      {"pct_chg(100, 0)", nullptr},
+      {"pct_chg(-50, -100)", "=+50.00%"},
+      // Arithmetic, unary -, abs/min/max, commas (21..30)
+      {"(84 + 29 - 18) * 1.08", "=102.6"},
+      {"-5 + 3", "=-2"},
+      {"-(4 + 6) / 2", "=-5"},
+      {"-0.0 * 5", "=0"},
+      {"abs(-42.5)", "=42.5"},
+      {"min(12, 7.5)", "=7.5"},
+      {"max(12, 7.5)", "=12"},
+      {"min(1,200)", "=1"},
+      {"max(1,200, 900)", "=1200"},
+      {"abs(min(-3, -8) + max(2, 5))", "=3"},
+      // Gregorian civil dates (31..40)
+      {"2026-04-13 - 2026-03-10", "=34d"},
+      {"2026-03-10 - 2026-04-13", "=-34d"},
+      {"2024-03-01 - 2024-02-28", "=2d"},
+      {"2026-03-01 - 2026-02-28", "=1d"},
+      {"2000-03-01 - 2000-02-28", "=2d"},
+      {"1900-03-01 - 1900-02-28", "=1d"},
+      {"2026-02-29 - 2026-02-01", nullptr},
+      {"2026-02-29", nullptr},
+      {"2024-02-29 - 2024-02-28", "=1d"},
+      {"2026-04-31 - 2026-04-01", nullptr},
+      // Wall-clock time diffs (41..44)
+      {"14:25 - 13:00", "=85m"},
+      {"13:00 - 14:25", "=-85m"},
+      {"24:00 - 23:00", nullptr},
+      {"14:60 - 14:00", nullptr},
+      // Direct boolean comparisons & fail-closed caps (45..50)
+      {"19/3400 <= 0.5%", "=FALSE(0.005588 vs 0.005)"},
+      {"0.59% - 0.42% == 0.17%", "=TRUE(0.0017 vs 0.0017)"},
+      {"102.6 > 100", "=TRUE(102.6 vs 100)"},
+      {"5 != 5", "=FALSE(5 vs 5)"},
+      {"10 / 0", nullptr},
+      {"1+1+1+1+1+1+1+1+1+1+1+1+1+1", nullptr},
+  };
+  for (size_t i = 0u; i < 50u; ++i) {
+    const auto got = eval_s15_calc_span(kVectors[i].expr);
+    if (kVectors[i].expected == nullptr) {
+      if (got.has_value()) {
+        std::fprintf(stderr, "calc vector #%zu (%s): got %s, expected nullopt\n", i + 1u,
+                     kVectors[i].expr, got->c_str());
+      }
+      assert(!got.has_value());
+    } else {
+      if (!got.has_value() || *got != kVectors[i].expected) {
+        std::fprintf(stderr, "calc vector #%zu (%s): got %s, expected %s\n", i + 1u,
+                     kVectors[i].expr, got ? got->c_str() : "<nullopt>", kVectors[i].expected);
+      }
+      assert(got.has_value() && *got == kVectors[i].expected);
+    }
+  }
+
+  // Extra fail-closed checks: >64 bytes, non-ASCII, 12 ops OK vs 13 ops fail, triggers.
+  std::string over64;
+  for (int i = 0; i < 17; ++i) over64 += "1 + ";
+  over64 += "1";
+  assert(over64.size() > kS15CalcMaxExprBytes);
+  assert(!eval_s15_calc_span(over64).has_value());
+  assert(!eval_s15_calc_span("1 + \xcf\x80").has_value());
+  assert(eval_s15_calc_span("1+1+1+1+1+1+1+1+1+1+1+1+1") == std::optional<std::string>("=13"));
+  assert(eval_s15_calc_span("5 >= 5") == std::optional<std::string>("=TRUE(5 vs 5)"));
+  assert(eval_s15_calc_span("4 < 5") == std::optional<std::string>("=TRUE(4 vs 5)"));
+
+  assert(detect_and_eval_s15_calc_trigger("rate [[19/3400]]") ==
+         std::optional<std::string>("=0.005588(0.5588%)"));
+  assert(!detect_and_eval_s15_calc_trigger("rate [[19/3400]] ").has_value());
+  assert(!detect_and_eval_s15_calc_trigger("a [[1+2]]=3 and ]]").has_value());
+  assert(!detect_and_eval_s15_calc_trigger("empty [[]] ").has_value());
+  assert(!detect_and_eval_s15_calc_trigger("empty [[]]").has_value());
+
+  // 2. Serve integration: /health flag, 400 validation, think_calc=false bit-exact parity,
+  //    and deterministic `=0.005588(0.5588%)` injection in `apply_short_thought`!
+  const auto d_calc = std::filesystem::temp_directory_path() / "annul_s15_think_calc_test";
+  const auto cfg = make_synth_mm_arch();
+  write_synth_mm_bundle(d_calc, cfg);
+
+  // Patch tokenizer.json: add tokens 200 (`[[19/3400]]`) & 201 (` [[19/3400]]`) and bias
+  // `embed_tokens` rows 200 (+20) / 201 (-20) so one is guaranteed argmax on step 0!
+  {
+    const auto tok_path = d_calc / "tokenizer.json";
+    std::ifstream ifs(tok_path);
+    std::string tok_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    const std::string anchor = "\"\\r\": 13}";
+    const size_t p = tok_json.find(anchor);
+    assert(p != std::string::npos);
+    tok_json.replace(p, anchor.size(),
+                     "\"\\r\": 13, \"[[19/3400]]\": 200, \" [[19/3400]]\": 201}");
+    std::ofstream ofs(tok_path, std::ios::binary | std::ios::trunc);
+    ofs.write(tok_json.data(), static_cast<std::streamsize>(tok_json.size()));
+    ofs.close();
+
+    // Rewrite model.safetensors biasing rows 200 (+20) & 201 (-20) of embed_tokens.weight.
+    const auto st_path = d_calc / "model.safetensors";
+    std::ifstream sifs(st_path, std::ios::binary);
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(sifs)),
+                             std::istreambuf_iterator<char>());
+    sifs.close();
+    assert(raw.size() > 8u);
+    uint64_t hdr_len = 0u;
+    std::memcpy(&hdr_len, raw.data(), 8u);
+    const std::string hdr_str(reinterpret_cast<const char*>(raw.data() + 8u),
+                              static_cast<size_t>(hdr_len));
+    kps::keel::gemma4::JsonValue hdr_j;
+    std::string herr;
+    assert(kps::keel::gemma4::parse_json(hdr_str, hdr_j, herr));
+    const auto* emb_obj = hdr_j.get("model.language_model.embed_tokens.weight");
+    assert(emb_obj != nullptr);
+    const auto* offs = emb_obj->get("data_offsets")->as_array();
+    assert(offs && offs->size() == 2u);
+    const size_t data_base = 8u + static_cast<size_t>(hdr_len) +
+                             static_cast<size_t>(*offs->at(0).as_number());
+    const std::string dtype = std::string(emb_obj->get_str("dtype").value_or(""));
+    const size_t h = static_cast<size_t>(cfg.hidden_size);
+    for (const auto [rid, val] : std::array<std::pair<size_t, float>, 2>{{{200u, 20.0f}, {201u, -20.0f}}}) {
+      if (dtype == "BF16") {
+        const uint16_t bf = quant::f32_to_bf16(val);
+        for (size_t c = 0u; c < h; ++c) {
+          std::memcpy(raw.data() + data_base + (rid * h + c) * 2u, &bf, 2u);
+        }
+      } else {
+        for (size_t c = 0u; c < h; ++c) {
+          std::memcpy(raw.data() + data_base + (rid * h + c) * 4u, &val, 4u);
+        }
+      }
+    }
+    std::ofstream sofs(st_path, std::ios::binary | std::ios::trunc);
+    sofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    sofs.close();
+  }
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+
+  NanoMmServerConfig scfg;
+  scfg.model_path = d_calc.string();
+  scfg.device = RequestedDevice::Cpu;
+  scfg.max_slots = 2;
+  scfg.max_ctx = 512;
+  NanoMmServer srv_off(scfg);
+  std::string err;
+  assert(srv_off.init(err));
+  assert(parse_or_die(srv_off.health_json()).get_bool("think_calc").value_or(true) == false);
+
+  // Validation: non-boolean think_calc -> 400 across /v1/decide, /v1/systemone, /v1/decisions.
+  {
+    HttpRequest r;
+    r.method = "POST";
+    r.target = "/v1/decide";
+    r.body = R"({"state":"Check rate","questions":{"q":{"type":"choice","criteria":["a","b"]}},"think_tokens":2,"think_calc":"yes"})";
+    assert(srv_off.handle_decide_request(std::move(r)).http_status == 400);
+
+    HttpRequest s1;
+    s1.method = "POST";
+    s1.target = "/v1/systemone";
+    s1.body = R"({"state":"Check rate","think_calc":1,"questions":{"q":{"type":"choice","instructions":"Pick","criteria":{"a":"first","b":"second"}}}})";
+    assert(srv_off.handle_systemone_request(std::move(s1)).http_status == 400);
+
+    HttpRequest dec;
+    dec.method = "POST";
+    dec.target = "/v1/decisions";
+    dec.body = R"({"input":"Check rate","think_calc":1,"questions":[{"name":"q","type":"choice","instructions":"Pick","choices":[{"value":"a","description":"first"},{"value":"b","description":"second"}]}]})";
+    assert(srv_off.handle_decisions_request(std::move(dec)).http_status == 400);
+  }
+
+  // Bit-for-bit parity when think_calc == false vs omitted.
+  const std::string req_default =
+      R"({"state":"Error count 19 of 3400","questions":{"q":{"type":"choice","criteria":["allow","block"]}},"think_tokens":1,"think_margin":1.0})";
+  const std::string req_false =
+      R"({"state":"Error count 19 of 3400","questions":{"q":{"type":"choice","criteria":["allow","block"]}},"think_tokens":1,"think_margin":1.0,"think_calc":false})";
+  const std::string req_true =
+      R"({"state":"Error count 19 of 3400","questions":{"q":{"type":"choice","criteria":["allow","block"]}},"think_tokens":1,"think_margin":1.0,"think_calc":true})";
+
+  auto run_advise = [&](NanoMmServer& srv, const std::string& body) {
+    HttpRequest r;
+    r.method = "POST";
+    r.target = "/v1/advise";
+    r.body = body;
+    return srv.handle_advise_request(std::move(r));
+  };
+
+  const auto r_def = run_advise(srv_off, req_default);
+  const auto r_off = run_advise(srv_off, req_false);
+  assert(r_def.http_status == 200 && r_off.http_status == 200);
+  const auto j_def = parse_or_die(r_def.body);
+  const auto j_off = parse_or_die(r_off.body);
+  assert(j_def.get("usage")->get_i64("thought_tokens").value_or(-1) == 1);
+  assert(j_off.get("usage")->get_i64("thought_tokens").value_or(-1) == 1);
+  const std::string th_def = std::string(j_def.get("answers")->get("q")->get_str("thought").value_or(""));
+  const std::string th_off = std::string(j_off.get("answers")->get("q")->get_str("thought").value_or(""));
+  assert(th_def == th_off);
+  assert(th_def.find("[[19/3400]]") != std::string::npos);
+  assert(th_def.find("=0.005588(0.5588%)") == std::string::npos);
+  for (const char* k : {"allow", "block"}) {
+    const double p0 = *j_def.get("answers")->get("q")->get("probabilities")->get(k)->as_number();
+    const double p1 = *j_off.get("answers")->get("q")->get("probabilities")->get(k)->as_number();
+    assert(p0 == p1);
+  }
+
+  // think_calc == true deterministically injects `=0.005588(0.5588%)`!
+  const auto r_on = run_advise(srv_off, req_true);
+  assert(r_on.http_status == 200);
+  const auto j_on = parse_or_die(r_on.body);
+  const std::string th_on = std::string(j_on.get("answers")->get("q")->get_str("thought").value_or(""));
+  assert(th_on.find("[[19/3400]]=0.005588(0.5588%)") != std::string::npos);
+  const int64_t tok_on = j_on.get("usage")->get_i64("thought_tokens").value_or(0);
+  assert(tok_on > 1);
+
+  // Server default_think_calc = true exposes /health `think_calc: true` and forwards across
+  // /v1/systemone and /v1/decisions cleanly!
+  scfg.default_think_tokens = 1;
+  scfg.default_think_margin = 1.0;
+  scfg.default_think_calc = true;
+  NanoMmServer srv_on(scfg);
+  assert(srv_on.init(err));
+  assert(parse_or_die(srv_on.health_json()).get_bool("think_calc").value_or(false) == true);
+  {
+    HttpRequest s1;
+    s1.method = "POST";
+    s1.target = "/v1/systemone";
+    s1.body = R"({"state":"Error count 19 of 3400","questions":{"q":{"type":"choice","instructions":"Pick","criteria":{"allow":"ok","block":"stop"}}}})";
+    const auto rs1 = srv_on.handle_systemone_request(std::move(s1));
+    assert(rs1.http_status == 200);
+    assert(parse_or_die(rs1.body).get("usage")->get_i64("thought_tokens").value_or(0) > 1);
+
+    HttpRequest dec;
+    dec.method = "POST";
+    dec.target = "/v1/decisions";
+    dec.body = R"({"input":"Error count 19 of 3400","questions":[{"name":"q","type":"choice","instructions":"Pick","choices":[{"value":"allow","description":"ok"},{"value":"block","description":"stop"}]}]})";
+    const auto rdec = srv_on.handle_decisions_request(std::move(dec));
+    assert(rdec.http_status == 200);
+    assert(parse_or_die(rdec.body).get("usage")->get_i64("thought_tokens").value_or(0) > 1);
+  }
+
+  std::filesystem::remove_all(d_calc);
+  std::printf("[PASS] test_s15_think_calc_50_vector_parity_and_serve_injection\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6304,6 +6579,8 @@ int main(int argc, char** argv) {
       test_rung2_choice_span_xopt_and_l14_ridge);
   run("rung3_think_logpool_and_prefix_bidir_parity",
       test_rung3_think_logpool_and_prefix_bidir_parity);
+  run("s15_think_calc_50_vector_parity_and_serve_injection",
+      test_s15_think_calc_50_vector_parity_and_serve_injection);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
