@@ -10134,8 +10134,8 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_radix(
   __shared__ uint32_t s_hist[1024];
   __shared__ float s_min[8];
   __shared__ float s_max[8];
-  __shared__ int32_t s_force[32];
-  __shared__ uint32_t s_seen_force[32];
+  __shared__ int32_t s_force[256];
+  __shared__ uint32_t s_seen_force[256];
   __shared__ float s_lo;
   __shared__ float s_hi;
   __shared__ float s_gmax;
@@ -10150,7 +10150,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_radix(
 
   if (tid == 0) {
     int32_t nf = (force_ids != nullptr) ? ((dev_n_force != nullptr) ? (*dev_n_force) : n_force_scalar) : 0;
-    s_n_force = max(0, min(32, nf));
+    s_n_force = max(0, min(256, nf));
     s_rem = static_cast<uint32_t>(max(0, min(K, N_in)));
     s_gt = 0u;
     s_eq = 0u;
@@ -10158,10 +10158,8 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_radix(
   }
   __syncthreads();
   const int32_t nf = s_n_force;
-  if (tid < 32) {
-    s_force[tid] = (tid < nf) ? force_ids[tid] : -1;
-    s_seen_force[tid] = 0u;
-  }
+  s_force[tid] = (tid < nf) ? force_ids[tid] : -1;
+  s_seen_force[tid] = 0u;
   __syncthreads();
 
   if (N_in <= K) {
@@ -14036,7 +14034,12 @@ __device__ __forceinline__ void muse_gqa16_tree_shared_tq_impl(
   const int32_t G = n_heads / n_kv;
   if (G > 16) return;
   const int32_t kvh = static_cast<int32_t>(blockIdx.x);
-  const int32_t wg_m = static_cast<int32_t>(blockIdx.y) * 8;
+  const int32_t gy_tot = static_cast<int32_t>(gridDim.y);
+  const int32_t wg_stride =
+      (slot_k_ptrs != nullptr && gy_tot > 0 && (M % gy_tot) == 0 && (M / gy_tot) > 0 && (M / gy_tot) < 8)
+          ? (M / gy_tot)
+          : 8;
+  const int32_t wg_m = static_cast<int32_t>(blockIdx.y) * wg_stride;
   const int32_t split_id = static_cast<int32_t>(blockIdx.z);
   const int32_t active_splits = dev_n_splits_ptr ? (*dev_n_splits_ptr) : n_splits;
   if (kvh >= n_kv || wg_m >= M || split_id >= n_splits) return;
@@ -14045,7 +14048,7 @@ __device__ __forceinline__ void muse_gqa16_tree_shared_tq_impl(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const int32_t m_row = wg_m + wave;
-  const int32_t q_cnt = min(8, M - wg_m);
+  const int32_t q_cnt = min(wg_stride, M - wg_m);
   const int32_t q_base = kvh * G;
   const bool active_wave = (wave < q_cnt);
 
@@ -14899,7 +14902,12 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared(
   const int32_t G = n_heads / n_kv;
   if (G > 16) return;
   const int32_t kvh = static_cast<int32_t>(blockIdx.x);
-  const int32_t wg_m = static_cast<int32_t>(blockIdx.y) * 8;
+  const int32_t gy_tot = static_cast<int32_t>(gridDim.y);
+  const int32_t wg_stride =
+      (slot_k_ptrs != nullptr && gy_tot > 0 && (M % gy_tot) == 0 && (M / gy_tot) > 0 && (M / gy_tot) < 8)
+          ? (M / gy_tot)
+          : 8;
+  const int32_t wg_m = static_cast<int32_t>(blockIdx.y) * wg_stride;
   const int32_t split_id = static_cast<int32_t>(blockIdx.z);
   const int32_t active_splits = dev_n_splits_ptr ? (*dev_n_splits_ptr) : n_splits;
   if (kvh >= n_kv || wg_m >= M || split_id >= n_splits) return;
@@ -14908,7 +14916,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const int32_t m_row = wg_m + wave;
-  const int32_t q_cnt = min(8, M - wg_m);
+  const int32_t q_cnt = min(wg_stride, M - wg_m);
   const int32_t q_base = kvh * G;
   const bool active_wave = (wave < q_cnt);
 
