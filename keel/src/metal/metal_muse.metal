@@ -8216,6 +8216,50 @@ kernel void k_muse_tail_fusion_gemv(
   }
 }
 
+struct MuseTailFusionGemvBf16Args {
+  device const ushort* w_bf16;
+  device const float*  x;
+  device float*        y;
+  int                  N;
+  int                  K;
+  int                  apply_silu;
+};
+
+// BF16-weight M=1 GEMV with optional SiLU for TailFusion fc_down/fc_up (2x less VRAM & BW).
+// Grid: ((N + 3) / 4, 1, 1), Block: 128 (4 simdgroups, 1 row/sg).
+kernel void k_muse_tail_fusion_gemv_bf16(
+    constant MuseTailFusionGemvBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  if (n >= a.N || a.K <= 0) return;
+  const ulong row_off = ulong(n) * ulong(a.K);
+  float acc = 0.0f;
+  if ((a.K & 3) == 0) {
+    const int k4 = a.K >> 2;
+    device const uint2* w2 = (device const uint2*)(a.w_bf16 + row_off);
+    device const float4* x4 = (device const float4*)a.x;
+    for (int i = int(lane); i < k4; i += 32) {
+      const uint2 wp = w2[i];
+      const float4 wv = float4(bf16_to_f32(ushort(wp.x & 0xFFFFu)),
+                               bf16_to_f32(ushort(wp.x >> 16u)),
+                               bf16_to_f32(ushort(wp.y & 0xFFFFu)),
+                               bf16_to_f32(ushort(wp.y >> 16u)));
+      acc += dot(wv, x4[i]);
+    }
+  } else {
+    device const ushort* wr = a.w_bf16 + row_off;
+    for (int i = int(lane); i < a.K; i += 32) {
+      acc = fma(bf16_to_f32(wr[i]), a.x[i], acc);
+    }
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    a.y[n] = (a.apply_silu != 0) ? muse_silu(acc) : acc;
+  }
+}
+
 struct MuseTailFusionNormInjectArgs {
   device const float* ctx_raw;
   device const float* out_norm_w;
@@ -8430,6 +8474,57 @@ kernel void k_muse_tail_fusion_gemm_m(
   }
 }
 
+struct MuseTailFusionGemmMBf16Args {
+  device const ushort* w_bf16;
+  device const float*  x;
+  device float*        y;
+  int                  M;
+  int                  N;
+  int                  K;
+  int                  apply_silu;
+  int                  add_residual;
+};
+
+// Batched BF16-weight GEMM for TailFusion ring commit (fc_down/fc_up stored as BF16).
+// Grid: ((N + 3) / 4, M, 1), Block: 128 (4 simdgroups, 1 output row/sg).
+kernel void k_muse_tail_fusion_gemm_m_bf16(
+    constant MuseTailFusionGemmMBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (m >= a.M || n >= a.N || a.K <= 0) return;
+  const ulong w_off = ulong(n) * ulong(a.K);
+  const ulong x_off = ulong(m) * ulong(a.K);
+  float acc = 0.0f;
+  if ((a.K & 3) == 0) {
+    const int k4 = a.K >> 2;
+    device const uint2* w2 = (device const uint2*)(a.w_bf16 + w_off);
+    device const float4* x4 = (device const float4*)(a.x + x_off);
+    for (int i = int(lane); i < k4; i += 32) {
+      const uint2 wp = w2[i];
+      const float4 wv = float4(bf16_to_f32(ushort(wp.x & 0xFFFFu)),
+                               bf16_to_f32(ushort(wp.x >> 16u)),
+                               bf16_to_f32(ushort(wp.y & 0xFFFFu)),
+                               bf16_to_f32(ushort(wp.y >> 16u)));
+      acc += dot(wv, x4[i]);
+    }
+  } else {
+    device const ushort* wr = a.w_bf16 + w_off;
+    device const float* xr = a.x + x_off;
+    for (int i = int(lane); i < a.K; i += 32) {
+      acc = fma(bf16_to_f32(wr[i]), xr[i], acc);
+    }
+  }
+  acc = simd_sum(acc);
+  if (lane == 0u) {
+    const float v = (a.apply_silu != 0) ? muse_silu(acc) : acc;
+    const ulong y_idx = ulong(m) * ulong(a.N) + ulong(n);
+    a.y[y_idx] = (a.add_residual != 0) ? (a.y[y_idx] + v) : v;
+  }
+}
+
 struct MuseTailFusionGemmMBf16TiledArgs {
   device const ushort* w_bf16;
   device const float*  x;
@@ -8617,6 +8712,32 @@ kernel void k_muse_tail_fusion_copy(
   const int i = int(tgid.x) * 256 + int(tid);
   if (i >= a.n_elems) return;
   a.dst[i] = a.src[a.src_off_elems + i];
+}
+
+struct MuseTailFusionCopyFromPathArgs {
+  device const float* src;
+  device float*       dst;
+  device const int*   dev_path;
+  device const int*   dev_keep;
+  int                 row_base;
+  int                 V_b;
+  int                 n_elems;
+};
+
+// Fused TailFusion accepted-tap copy driven directly from TreeVerify's device path & keep:
+//   last_node = clamp(dev_path[clamp(*dev_keep, 1, V_b) - 1], 0, V_b - 1)
+//   dst[i] = src[(row_base + last_node) * n_elems + i]
+// Grid: ((n_elems + 255) / 256, 1, 1), Block: 256.
+kernel void k_muse_tail_fusion_copy_from_path(
+    constant MuseTailFusionCopyFromPathArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x) * 256 + int(tid);
+  if (i >= a.n_elems || a.V_b <= 0) return;
+  const int kp = max(1, min(a.V_b, *a.dev_keep));
+  const int last_node = max(0, min(a.V_b - 1, a.dev_path[kp - 1]));
+  const ulong src_off = ulong(a.row_base + last_node) * ulong(a.n_elems);
+  a.dst[i] = a.src[src_off + ulong(i)];
 }
 
 struct MuseTailFusionNormBatchArgs {
