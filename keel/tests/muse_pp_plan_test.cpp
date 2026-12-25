@@ -3,6 +3,7 @@
 
 #include "kps/keel/muse_pp_ipc.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -502,6 +503,87 @@ int main() {
     assert(!any_fail.load(std::memory_order_acquire));
     assert(total_handled.load(std::memory_order_acquire) == static_cast<uint64_t>(3 * kRounds + 3 * kRounds + 3 * kRounds));
     coord.shutdown();
+  }
+
+  // 14. Catalyst-CUDA PP=2 dual-GPU config: ordinals ("0,1") + PCIe BDFs ("01:00.0,02:00.0"),
+  //     asymmetric --pp-layers 24,28 (52L) with loop span [24,28) passes=4 on Stage 1,
+  //     Vision on Stage 0, DFlash-2 on Stage 1, 29-hour idle TTL, and elastic 32-48 lane KV.
+  {
+    // Default idle TTL is 29 hours (104400 s).
+    assert(kps::keel::kDefaultSlotIdleTtlS == 29 * 3600);
+    assert(kps::keel::kDefaultSlotIdleTtlS == 104400);
+
+    // CUDA --pp-devices parser accepts ordinals, shorthand BDFs, full BDFs, and mixed lists.
+    std::vector<std::string> cuda_ords, cuda_bdfs, cuda_mixed;
+    std::string cerr;
+    assert(parse_pp_devices("0, 1", cuda_ords, cerr));
+    assert(validate_pp_cuda_devices(cuda_ords, cerr));
+    PpCudaDeviceSpec ds0{}, ds1{};
+    assert(parse_pp_cuda_device_spec(cuda_ords[0], ds0, cerr));
+    assert(ds0.kind == PpCudaDeviceKind::Ordinal && ds0.ordinal == 0);
+    assert(parse_pp_cuda_device_spec(cuda_ords[1], ds1, cerr));
+    assert(ds1.kind == PpCudaDeviceKind::Ordinal && ds1.ordinal == 1);
+
+    assert(parse_pp_devices("01:00.0, 0000:02:00.0", cuda_bdfs, cerr));
+    assert(validate_pp_cuda_devices(cuda_bdfs, cerr));
+    assert(parse_pp_cuda_device_spec(cuda_bdfs[0], ds0, cerr));
+    assert(ds0.kind == PpCudaDeviceKind::PciBdf && ds0.canonical_bdf == "0000:01:00.0");
+    assert(parse_pp_cuda_device_spec(cuda_bdfs[1], ds1, cerr));
+    assert(ds1.kind == PpCudaDeviceKind::PciBdf && ds1.canonical_bdf == "0000:02:00.0");
+
+    assert(parse_pp_devices("0, 02:00.0", cuda_mixed, cerr));
+    assert(validate_pp_cuda_devices(cuda_mixed, cerr));
+
+    // Invalid CUDA device selectors fail loudly.
+    assert(!parse_pp_cuda_device_spec("", ds0, cerr));
+    assert(!parse_pp_cuda_device_spec("-1", ds0, cerr));
+    assert(!parse_pp_cuda_device_spec("gpu0", ds0, cerr));
+    assert(!parse_pp_cuda_device_spec("9999", ds0, cerr));
+    assert(!parse_pp_cuda_device_spec("01:00", ds0, cerr));
+    assert(!validate_pp_cuda_devices({"0"}, cerr));
+    assert(!validate_pp_cuda_devices({"0", "bad-dev"}, cerr));
+
+    // PP=2 --pp-layers 24,28 (52L): Stage 0 [0,24)+embed+Vision, Stage 1 [24,52)+loop[24,28)+LM+DFlash-2.
+    std::vector<int32_t> pp2_layers;
+    assert(parse_pp_layers("24,28", pp2_layers, cerr));
+    std::vector<MusePpStageSpec> pp2_stages;
+    assert(build_pp_stage_specs(cuda_ords, pp2_layers, 52, df_taps, /*has_dflash2=*/true, pp2_stages, cerr));
+    assert(pp2_stages.size() == 2u);
+    assert(pp2_stages[0].layer_start == 0 && pp2_stages[0].layer_end == 24);
+    assert(pp2_stages[0].has_embed && !pp2_stages[0].has_lm_head && !pp2_stages[0].has_dflash2);
+    assert((pp2_stages[0].tap_layers == std::vector<int32_t>{1, 13}));
+    assert((pp2_stages[0].tap_global_indices == std::vector<int32_t>{0, 1}));
+
+    assert(pp2_stages[1].layer_start == 24 && pp2_stages[1].layer_end == 52);
+    assert(!pp2_stages[1].has_embed && pp2_stages[1].has_lm_head && pp2_stages[1].has_dflash2);
+    assert((pp2_stages[1].tap_layers == std::vector<int32_t>{25, 37, 49}));
+    assert((pp2_stages[1].tap_global_indices == std::vector<int32_t>{2, 3, 4}));
+
+    // Loop span [24,28) passes=4 sits cleanly on Stage 1 (exact start boundary 24 == 24).
+    std::string lerr;
+    assert(classify_pp_loop_span(0, 24, 24, 28, 4, &lerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(24, 52, 24, 28, 4, &lerr) == PpLoopOwnership::Owned);
+    assert(compute_stage_loop_visit_idx(24, 52, true, 24, 28, 4, 24, 1) == 0);
+    assert(compute_stage_loop_visit_idx(24, 52, true, 24, 28, 4, 27, 1) == 3);
+    assert(compute_stage_loop_visit_idx(24, 52, true, 24, 28, 4, 24, 2) == 4);
+    assert(compute_stage_loop_visit_idx(24, 52, true, 24, 28, 4, 27, 4) == 15);
+    assert(compute_stage_loop_visit_idx(24, 52, true, 24, 28, 4, 28, 0) == 16);
+    assert(compute_stage_loop_visit_idx(24, 52, true, 24, 28, 4, 51, 0) == 39);
+    assert(compute_stage_first_post_loop_vi(24, true, 24, 28, 4) == 16);
+
+    // Elastic KV bottleneck sizing across dual 10-12 GiB cards for 32 and 48 lanes.
+    const std::vector<size_t> cuda_lims = {static_cast<size_t>(2.8 * gi), static_cast<size_t>(2.6 * gi)};
+    const std::vector<size_t> cuda_fixed = {36 * mi, 44 * mi};
+    const std::vector<size_t> cuda_per_tok = {1728, 2592};
+    const int64_t bn32 = compute_pp_bottleneck_kv_tokens(cuda_lims, cuda_fixed, cuda_per_tok, 32);
+    const int64_t bn48 = compute_pp_bottleneck_kv_tokens(cuda_lims, cuda_fixed, cuda_per_tok, 48);
+    assert(bn32 > 0 && bn48 > 0 && bn32 > bn48);
+
+    // PP=2 DFlash-2 cohort ring planner scales across 2..48 lanes.
+    const auto c2_32 = plan_pp_dflash2_cohorts(32, 2, 64, 64, 32);
+    assert(c2_32.cohorts.size() == 2u && c2_32.max_cohort_streams == 16 && c2_32.per_stream_nodes == 4);
+    const auto c2_48 = plan_pp_dflash2_cohorts(48, 2, 64, 128, 32);
+    assert(c2_48.cohorts.size() == 2u && c2_48.max_cohort_streams == 24 && c2_48.per_stream_nodes == 4);
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",

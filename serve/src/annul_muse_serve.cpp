@@ -214,8 +214,8 @@ void print_usage(const char* argv0) {
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --zebin <path>         Alias for --hsaco (Catalyst-ZE .zebin module)\n"
       << "  --ze-pci-bdf <bdf>     Select Catalyst-ZE Intel GPU by PCI BDF (e.g. 05:00.0 or 86:00.0)\n"
-      << "  --pp-devices <a,b,c>   Asymmetric pipeline-parallel PCI BDFs (Catalyst-ZE)\n"
-      << "  --pp-layers <n0,n1,..> Layer counts per PP stage (sum must equal n_layers)\n"
+      << "  --pp-devices <a,b,c>   Asymmetric pipeline-parallel devices (PCI BDFs on ZE; ordinals or PCI BDFs on CUDA)\n"
+      << "  --pp-layers <n0,n1,..> Layer counts per PP stage or 'auto' (sum must equal n_layers)\n"
       << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
       << "  --exl3-fp16            Force legacy FP16 WMMA / fdot2 on EXL3T16 (default: cb12_i8 IU8 WMMA + dot4_i8)\n"
@@ -9110,8 +9110,10 @@ int main(int argc, char** argv) {
   init_opts.auto_max_batch_uma = !opts.max_batch_set;
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-  // Multi-GPU PP Catalyst-ZE: promote default max_batch 512 -> 1024 so solo prefills stream
-  // weights 2x fewer times while interleaved prefill dynamically caps chunks at 512.
+  // Multi-GPU PP Catalyst-ZE (32 GiB+ VRAM): promote default max_batch 512 -> 1024 so solo
+  // prefills stream weights 2x fewer times while interleaved prefill dynamically caps chunks at 512.
+  // Catalyst-CUDA keeps default max_batch=512 so 10-12 GiB discrete cards preserve elastic KV VRAM
+  // (pass --max-batch 1024 explicitly on 24-32 GiB CUDA rigs).
   if (!opts.max_batch_set && opts.pp_devices.size() >= 2u && init_opts.max_batch < 1024) {
     init_opts.max_batch = 1024;
   }

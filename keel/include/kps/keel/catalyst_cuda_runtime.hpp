@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -165,6 +167,208 @@ struct PrebakedCudaSequence {
 };
 
 namespace detail {
+
+[[nodiscard]] inline std::string_view trim_ascii_cuda(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+[[nodiscard]] inline bool parse_cuda_pci_bdf_tuple(std::string_view s, uint32_t out[4]) noexcept {
+  s = trim_ascii_cuda(s);
+  auto parse_hex = [](std::string_view sv, uint32_t& val) noexcept -> bool {
+    if (sv.empty() || sv.size() > 8u) return false;
+    uint32_t acc = 0;
+    for (char c : sv) {
+      uint32_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+      else return false;
+      acc = (acc << 4) | d;
+    }
+    val = acc;
+    return true;
+  };
+  const size_t dot = s.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  if (!parse_hex(s.substr(dot + 1u), out[3])) return false;
+  const std::string_view head = s.substr(0u, dot);
+  const size_t c1 = head.rfind(':');
+  if (c1 == std::string_view::npos) return false;
+  if (!parse_hex(head.substr(c1 + 1u), out[2])) return false;
+  const std::string_view head2 = head.substr(0u, c1);
+  const size_t c0 = head2.rfind(':');
+  if (c0 == std::string_view::npos) {
+    out[0] = 0u;
+    return parse_hex(head2, out[1]);
+  }
+  return parse_hex(head2.substr(0u, c0), out[0]) &&
+         parse_hex(head2.substr(c0 + 1u), out[1]);
+}
+
+[[nodiscard]] inline bool cuda_pci_bdf_matches(std::string_view a, std::string_view b) noexcept {
+  uint32_t ta[4]{}, tb[4]{};
+  if (parse_cuda_pci_bdf_tuple(a, ta) && parse_cuda_pci_bdf_tuple(b, tb)) {
+    return ta[0] == tb[0] && ta[1] == tb[1] && ta[2] == tb[2] && ta[3] == tb[3];
+  }
+  a = trim_ascii_cuda(a);
+  b = trim_ascii_cuda(b);
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct ParsedCudaDeviceSpec {
+  bool is_ordinal = false;
+  bool is_pci_bdf = false;
+  int ordinal = -1;
+  std::string canonical_bdf;
+};
+
+[[nodiscard]] inline bool parse_cuda_device_spec(
+    std::string_view raw, ParsedCudaDeviceSpec& out, std::string& err) {
+  out = {};
+  const std::string_view sv = trim_ascii_cuda(raw);
+  if (sv.empty()) {
+    err = "Catalyst-CUDA: empty device selector";
+    return false;
+  }
+  bool all_digits = true;
+  for (char c : sv) {
+    if (c < '0' || c > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    int64_t val = 0;
+    for (char c : sv) {
+      val = val * 10 + (c - '0');
+      if (val > 1024) {
+        err = "Catalyst-CUDA: device ordinal out of range: " + std::string(sv);
+        return false;
+      }
+    }
+    out.is_ordinal = true;
+    out.ordinal = static_cast<int>(val);
+    return true;
+  }
+  uint32_t t[4]{};
+  if (parse_cuda_pci_bdf_tuple(sv, t)) {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", t[0], t[1], t[2], t[3]);
+    out.is_pci_bdf = true;
+    out.canonical_bdf = buf;
+    return true;
+  }
+  err = "Catalyst-CUDA: invalid device selector '" + std::string(sv) +
+        "' (expected numeric ordinal like '0' or PCIe BDF like '01:00.0' / '0000:01:00.0')";
+  return false;
+}
+
+// Pure-CPU testable CUDA device selection across ordinal or PCIe BDF selectors.
+// `get_by_bdf(canon_bdf, out_dev)` wraps cuDeviceGetByPCIBusId (may return false if
+// unavailable or rejected); `get_dev(ord, out_dev)` wraps cuDeviceGet;
+// `get_bdf(dev, out_bdf)` wraps cuDeviceGetPCIBusId.
+template <typename GetByBdfFn, typename GetDevFn, typename GetBdfFn>
+[[nodiscard]] inline bool select_cuda_device_by_spec(
+    int device_count,
+    int fallback_ordinal,
+    std::string_view device_spec,
+    GetByBdfFn&& get_by_bdf,
+    GetDevFn&& get_dev,
+    GetBdfFn&& get_bdf,
+    CUdevice& out_dev,
+    int& out_ordinal,
+    std::string& out_pci_bdf,
+    std::string& err) {
+  out_dev = 0;
+  out_ordinal = 0;
+  out_pci_bdf.clear();
+  if (device_count <= 0) {
+    err = "Catalyst-CUDA: no CUDA devices found";
+    return false;
+  }
+  if (device_spec.empty()) {
+    int ord = fallback_ordinal;
+    if (ord < 0 || ord >= device_count) ord = 0;
+    if (!get_dev(ord, out_dev)) {
+      err = "Catalyst-CUDA: cuDeviceGet(" + std::to_string(ord) + ") failed";
+      return false;
+    }
+    out_ordinal = ord;
+  } else {
+    ParsedCudaDeviceSpec parsed{};
+    if (!parse_cuda_device_spec(device_spec, parsed, err)) return false;
+    if (parsed.is_ordinal) {
+      if (parsed.ordinal < 0 || parsed.ordinal >= device_count) {
+        err = "Catalyst-CUDA: device ordinal " + std::to_string(parsed.ordinal) +
+              " out of range [0, " + std::to_string(device_count) + ")";
+        return false;
+      }
+      if (!get_dev(parsed.ordinal, out_dev)) {
+        err = "Catalyst-CUDA: cuDeviceGet(" + std::to_string(parsed.ordinal) + ") failed";
+        return false;
+      }
+      out_ordinal = parsed.ordinal;
+    } else if (parsed.is_pci_bdf) {
+      bool found = false;
+      if (get_by_bdf(parsed.canonical_bdf, out_dev)) {
+        found = true;
+        out_ordinal = -1;
+        for (int i = 0; i < device_count; ++i) {
+          CUdevice cand = 0;
+          if (get_dev(i, cand) && cand == out_dev) {
+            out_ordinal = i;
+            break;
+          }
+        }
+      } else {
+        for (int i = 0; i < device_count; ++i) {
+          CUdevice cand = 0;
+          std::string cbdf;
+          if (get_dev(i, cand) && get_bdf(cand, cbdf) &&
+              cuda_pci_bdf_matches(cbdf, parsed.canonical_bdf)) {
+            out_dev = cand;
+            out_ordinal = i;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        err = "Catalyst-CUDA: PCIe BDF '" + std::string(trim_ascii_cuda(device_spec)) +
+              "' (canonical '" + parsed.canonical_bdf + "') not found among " +
+              std::to_string(device_count) + " CUDA devices";
+        return false;
+      }
+    }
+  }
+  std::string raw_bdf;
+  if (get_bdf(out_dev, raw_bdf)) {
+    uint32_t t[4]{};
+    if (parse_cuda_pci_bdf_tuple(raw_bdf, t)) {
+      char buf[32]{};
+      std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", t[0], t[1], t[2], t[3]);
+      out_pci_bdf = buf;
+    } else {
+      out_pci_bdf = raw_bdf;
+    }
+  }
+  return true;
+}
 
 // Parse ELF64 .symtab / .strtab from an in-memory .cubin image to discover all
 // global STT_FUNC kernel entry symbols (zero libelf dependency).
@@ -757,7 +961,7 @@ class CudaRuntime {
   CudaRuntime(const CudaRuntime&) = delete;
   CudaRuntime& operator=(const CudaRuntime&) = delete;
 
-  [[nodiscard]] bool init(int device_ordinal, std::string& err) {
+  [[nodiscard]] bool init(int device_ordinal, std::string& err, std::string_view device_spec = {}) {
     if (initialized_) return true;
     dl_ = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!dl_) dl_ = ::dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
@@ -820,6 +1024,8 @@ class CudaRuntime {
       fn = reinterpret_cast<std::decay_t<decltype(fn)>>(::dlsym(dl_, name));
     };
     opt_sym(cuDriverGetVersion_, "cuDriverGetVersion");
+    opt_sym(cuDeviceGetByPCIBusId_, "cuDeviceGetByPCIBusId");
+    opt_sym(cuDeviceGetPCIBusId_, "cuDeviceGetPCIBusId");
     opt_sym(cuLaunchKernelEx_, "cuLaunchKernelEx");
     opt_sym(cuMemGetAllocationGranularity_, "cuMemGetAllocationGranularity");
     opt_sym(cuMemAddressReserve_, "cuMemAddressReserve");
@@ -845,13 +1051,27 @@ class CudaRuntime {
       shutdown();
       return false;
     }
-    if (device_ordinal < 0 || device_ordinal >= count) device_ordinal = 0;
-    if (const CUresult rc = cuDeviceGet_(&dev_, device_ordinal); rc != kCudaSuccess) {
-      err = "Catalyst-CUDA: cuDeviceGet failed rc=" + std::to_string(rc);
+    auto get_by_bdf = [&](const std::string& canon_bdf, CUdevice& out_d) -> bool {
+      return cuDeviceGetByPCIBusId_ != nullptr &&
+             cuDeviceGetByPCIBusId_(&out_d, canon_bdf.c_str()) == kCudaSuccess;
+    };
+    auto get_dev = [&](int ord, CUdevice& out_d) -> bool {
+      return cuDeviceGet_(&out_d, ord) == kCudaSuccess;
+    };
+    auto get_bdf = [&](CUdevice d, std::string& out_b) -> bool {
+      if (cuDeviceGetPCIBusId_ == nullptr) return false;
+      char bbuf[64]{};
+      if (cuDeviceGetPCIBusId_(bbuf, sizeof(bbuf), d) != kCudaSuccess) return false;
+      out_b = bbuf;
+      return true;
+    };
+    if (!detail::select_cuda_device_by_spec(
+            count, device_ordinal, device_spec,
+            get_by_bdf, get_dev, get_bdf,
+            dev_, device_ordinal_, pci_bdf_, err)) {
       shutdown();
       return false;
     }
-    device_ordinal_ = device_ordinal;
     char name_buf[128]{};
     (void)cuDeviceGetName_(name_buf, sizeof(name_buf), dev_);
     device_name_ = name_buf;
@@ -909,11 +1129,17 @@ class CudaRuntime {
       ::dlclose(dl_);
       dl_ = nullptr;
     }
+    device_name_.clear();
+    pci_bdf_.clear();
+    device_ordinal_ = 0;
+    vmm_available_ = false;
+    vmm_granularity_ = 0;
     initialized_ = false;
   }
 
   [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
   [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
+  [[nodiscard]] const std::string& pci_bdf() const noexcept { return pci_bdf_; }
   [[nodiscard]] std::string arch_name() const {
     return "sm_" + std::to_string(cc_major_) + std::to_string(cc_minor_);
   }
@@ -1440,6 +1666,7 @@ class CudaRuntime {
   CUcontext ctx_ = nullptr;
   CUstream stream_ = nullptr;
   std::string device_name_;
+  std::string pci_bdf_;
   int sm_count_ = 0;
   int warp_size_ = 32;
   int integrated_ = 0;
@@ -1459,6 +1686,8 @@ class CudaRuntime {
   CUresult (*cuDriverGetVersion_)(int*) = nullptr;
   CUresult (*cuDeviceGetCount_)(int*) = nullptr;
   CUresult (*cuDeviceGet_)(CUdevice*, int) = nullptr;
+  CUresult (*cuDeviceGetByPCIBusId_)(CUdevice*, const char*) = nullptr;
+  CUresult (*cuDeviceGetPCIBusId_)(char*, int, CUdevice) = nullptr;
   CUresult (*cuDeviceGetName_)(char*, int, CUdevice) = nullptr;
   CUresult (*cuDeviceGetAttribute_)(int*, int, CUdevice) = nullptr;
   CUresult (*cuCtxCreate_)(CUcontext*, unsigned int, CUdevice) = nullptr;

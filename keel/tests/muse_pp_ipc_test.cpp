@@ -29,12 +29,32 @@ void test_bdf_parsing() {
   assert(pp_bdf_equal("0000:86:00.0", "86:00.0"));
   assert(!pp_bdf_equal("05:00.0", "09:00.0"));
   assert(!parse_pci_bdf_tuple("not-a-bdf", a));
+  std::string canon;
+  assert(format_canonical_pci_bdf("01:00.0", canon) && canon == "0000:01:00.0");
+  assert(format_canonical_pci_bdf("0000:86:00.0", canon) && canon == "0000:86:00.0");
+  PpCudaDeviceSpec cs{};
+  std::string cerr;
+  assert(parse_pp_cuda_device_spec("0", cs, cerr) && cs.kind == PpCudaDeviceKind::Ordinal && cs.ordinal == 0);
+  assert(parse_pp_cuda_device_spec("01:00.0", cs, cerr) && cs.kind == PpCudaDeviceKind::PciBdf &&
+         cs.canonical_bdf == "0000:01:00.0");
+  assert(!parse_pp_cuda_device_spec("bad-cuda", cs, cerr));
 #if defined(__linux__)
   int32_t ord = -1;
   std::string err;
   assert(!resolve_pci_bdf_to_ze_ordinal("00ff:ff:1f.7", ord, err));
   assert(!err.empty());
 #endif
+}
+
+void test_cuda_spawn_validation() {
+  std::vector<MusePpStageSpec> bad_specs;
+  std::string err;
+  assert(build_pp_stage_specs({"0", "not-a-device"}, {24, 28}, 52, {}, false, bad_specs, err));
+  PpIpcCoordinator coord;
+  assert(coord.init_shm(bad_specs, 16, 4, 4, 32, 2, 64, 4, err));
+  assert(!coord.spawn_exec_workers(bad_specs, {"annul_muse_serve"}, err, PpSpawnBackend::CatalystCuda));
+  assert(err.find("PP CUDA: invalid device selector") != std::string::npos);
+  coord.shutdown();
 }
 
 void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_on_fwd) {
@@ -569,6 +589,7 @@ void test_worker_crash_detection() {
 
 int main() {
   test_bdf_parsing();
+  test_cuda_spawn_validation();
   test_three_stage_shm_handoff();
   test_worker_crash_detection();
   std::puts("[PASS] muse_pp_ipc_test");
