@@ -99,8 +99,11 @@ void print_usage(const char* argv0) {
       << "  --think-margin <f64>           Skip thinking when top1-top2 >= margin, in [0.0, 1.0] (default: 0.0)\n"
       << "  --think-logpool-w <f64>        Log-pool weight in [0.0, 1.0] on S1.5 readout vs T=1/TTT (default: 0.0, off)\n"
       << "  --think-calc                   Enable deterministic S1.5 [[expr]] micro-evaluator injection (default: off)\n"
+      << "  --think-chains <N>             KV-forked S1.5 self-consistency chains 1..8 (default: 1, bit-exact v11)\n"
+      << "  --think-temp <f64>             Sampling temperature in [0.0, 2.0] for stochastic S1.5 chains (default: 0.55)\n"
       << "  --compare-facts                Append deterministic [COMPARE] numeric-comparison facts to state\n"
       << "  --choice-rev-margin <f64>      Run reversed-option T=1 pass & average logits when top1-top2 < margin (default: 0.0)\n"
+      << "  --duel-top2-margin <f64>       Symmetric AB+BA pruned top-2 duel when K>=3 and top1-top2 < margin, in [0.0, 1.0] (default: 0.0)\n"
       << "  --fewshot-debias-gamma <f64>   Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
       << "  --fewshot-zs-fuse <f64>        Blend weight in [0.0, 1.0] on de-diluted zero-shot TTT branch (default: 0.0)\n"
       << "  --fewshot-ttt-lam <f64>        Convex support bias L2 regularization >= 0.0 (default: 0.0, off)\n"
@@ -374,6 +377,24 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.default_think_logpool_w = d;
     } else if (arg == "--think-calc") {
       opts.srv.default_think_calc = true;
+    } else if (arg == "--think-chains") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > 8) {
+        err = "invalid --think-chains (expected 1..8): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_chains = static_cast<int32_t>(n);
+    } else if (arg == "--think-temp") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 2.0) {
+        err = "invalid --think-temp (expected float in [0.0, 2.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_temp = d;
     } else if (arg == "--compare-facts") {
       opts.srv.compare_facts = true;
     } else if (arg == "--choice-rev-margin") {
@@ -385,6 +406,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.choice_rev_margin = d;
+    } else if (arg == "--duel-top2-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --duel-top2-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.duel_top2_margin = d;
     } else if (arg == "--fewshot-debias-gamma") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

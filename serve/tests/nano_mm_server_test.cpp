@@ -6536,6 +6536,341 @@ void test_s15_think_calc_50_vector_parity_and_serve_injection() {
   std::filesystem::remove_all(d_calc);
   std::printf("[PASS] test_s15_think_calc_50_vector_parity_and_serve_injection\n");
 }
+
+void test_rung4_multichain_s15_and_symmetric_top2_duel() {
+  using kps::keel::gemma4::Gemma4LayerType;
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto extract_probs_map = [](const kps::keel::gemma4::JsonValue& pobj,
+                              const std::vector<std::string>& keys) {
+    std::vector<double> p(keys.size(), 0.0);
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      const auto* v = pobj.get(keys[i]);
+      assert(v && v->as_number());
+      p[i] = *v->as_number();
+    }
+    return p;
+  };
+
+  // 1. Unit checks for commit-penalty detector and pruned 2-option few-shot duel builder.
+  assert(NanoMmServer::compute_thought_commit_penalty("compare latency 19 vs 15") == 0.0);
+  assert(NanoMmServer::compute_thought_commit_penalty("clearly -> beta") == 1.0);
+  assert(NanoMmServer::compute_thought_commit_penalty("thus => alpha") == 1.0);
+  assert(NanoMmServer::compute_thought_commit_penalty("Final Answer: gamma") == 1.0);
+  assert(NanoMmServer::compute_thought_commit_penalty("we should Choose delta") == 1.0);
+  assert(NanoMmServer::compute_thought_commit_penalty("best to pick alpha") == 1.0);
+  assert(NanoMmServer::compute_thought_commit_penalty("Verdict: beta") == 1.0);
+
+  {
+    const std::string raw_ask =
+        "Classify the incident.\n\n"
+        "Solved examples of this decision (the inputs below are not the input to decide):\n\n"
+        "Example 1.\nInput: disk full on node 1\nAnswer: alpha\n\n"
+        "Example 2.\nInput: tls cert expired\nAnswer: beta\n\n"
+        "Example 3.\nInput: dns timeout\nAnswer: gamma\n\n"
+        "Example 4.\nInput: bgp flap on edge\nAnswer: delta";
+    const std::string raw_state = "packet loss on edge router";
+    const std::vector<std::string> keys = {"alpha", "beta", "gamma", "delta"};
+    const auto fs = NanoMmServer::extract_fewshot_context(raw_state, raw_ask);
+    assert(fs.found && fs.examples.size() == 4u);
+
+    std::string st_ab, ask_ab, st_ba, ask_ba;
+    NanoMmServer::build_pruned_duel_inputs(fs, raw_state, raw_ask, keys, 1u, 3u, st_ab, ask_ab);
+    NanoMmServer::build_pruned_duel_inputs(fs, raw_state, raw_ask, keys, 3u, 1u, st_ba, ask_ba);
+    assert(ask_ab == "Classify the incident.");
+    assert(ask_ba == "Classify the incident.");
+    // Keeps ONLY beta & delta examples, strips alpha & gamma, and mirrors [beta, delta] vs [delta, beta].
+    assert(st_ab.find("tls cert expired") != std::string::npos);
+    assert(st_ab.find("bgp flap on edge") != std::string::npos);
+    assert(st_ab.find("disk full on node 1") == std::string::npos);
+    assert(st_ab.find("dns timeout") == std::string::npos);
+    assert(st_ab.find("tls cert expired") < st_ab.find("bgp flap on edge"));
+    assert(st_ba.find("bgp flap on edge") < st_ba.find("tls cert expired"));
+    assert(st_ab.size() < raw_ask.size() + raw_state.size());
+  }
+
+  // 2. Synthetic causal + bidirectional_full bundles.
+  auto enable_bidir = [](const std::filesystem::path& dir) {
+    std::ifstream ifs(dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    const std::string anchor = "\"use_double_wide_mlp\": true,";
+    const size_t pos = txt.find(anchor);
+    assert(pos != std::string::npos);
+    txt.replace(pos, anchor.size(),
+                "\"use_double_wide_mlp\": true,\n    \"bidirectional_full\": true,");
+    std::ofstream ofs(dir / "config.json");
+    ofs << txt;
+  };
+
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const auto d_causal = std::filesystem::temp_directory_path() / "annul_r4_causal";
+  const auto d_bidir = std::filesystem::temp_directory_path() / "annul_r4_bidir";
+  std::filesystem::remove_all(d_causal);
+  std::filesystem::remove_all(d_bidir);
+  write_synth_mm_bundle(d_causal, cfg);
+  write_synth_mm_bundle(d_bidir, cfg);
+  enable_bidir(d_bidir);
+
+  for (const auto& bundle_dir : {d_causal, d_bidir}) {
+    NanoMmServerConfig scfg;
+    scfg.model_path = bundle_dir.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 1;  // verify zero slot deadlock even with 1 slot!
+    scfg.max_ctx = 1024;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+
+    const auto h = parse_or_die(srv.health_json());
+    assert(h.get_i64("think_chains").value_or(-1) == 1);
+    assert(std::abs(h.get_f64("think_temp").value_or(-1.0) - 0.55) < 1e-9);
+    assert(h.get_f64("duel_top2_margin").value_or(-1.0) == 0.0);
+
+    auto run_req = [&](const std::string& target, const std::string& body) {
+      HttpRequest r;
+      r.method = "POST";
+      r.target = target;
+      r.body = body;
+      if (target == "/v1/advise") return srv.handle_advise_request(std::move(r));
+      if (target == "/v1/systemone") return srv.handle_systemone_request(std::move(r));
+      if (target == "/v1/decisions") return srv.handle_decisions_request(std::move(r));
+      return srv.handle_decide_request(std::move(r));
+    };
+
+    const std::vector<std::string> keys4 = {"alpha", "beta", "gamma", "delta"};
+    const std::string fs_ask =
+        "Classify incident.\\n\\n"
+        "Solved examples of this decision (the inputs below are not the input to decide):\\n\\n"
+        "Example 1.\\nInput: disk full on node 1\\nAnswer: alpha\\n\\n"
+        "Example 2.\\nInput: tls cert expired\\nAnswer: beta\\n\\n"
+        "Example 3.\\nInput: dns timeout\\nAnswer: gamma\\n\\n"
+        "Example 4.\\nInput: bgp flap on edge\\nAnswer: delta";
+
+    // (a) Bit-for-bit v11 parity when think_chains == 1 & duel_top2_margin == 0.0.
+    const std::string req_v11 =
+        R"({"state":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"questions":{"q1":{"type":"choice","ask":")" +
+        fs_ask + R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+    const std::string req_v12_default =
+        R"({"state":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"think_chains":1,"think_temp":0.55,"duel_top2_margin":0.0,"questions":{"q1":{"type":"choice","ask":")" +
+        fs_ask + R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+    const auto r_v11 = run_req("/v1/advise", req_v11);
+    const auto r_def = run_req("/v1/advise", req_v12_default);
+    assert(r_v11.http_status == 200 && r_def.http_status == 200);
+    const auto j_v11 = parse_or_die(r_v11.body);
+    const auto j_def = parse_or_die(r_def.body);
+    const auto p_v11 = extract_probs_map(*j_v11.get("answers")->get("q1")->get("probabilities"), keys4);
+    const auto p_def = extract_probs_map(*j_def.get("answers")->get("q1")->get("probabilities"), keys4);
+    for (size_t i = 0u; i < keys4.size(); ++i) assert(p_v11[i] == p_def[i]);
+    assert(j_v11.get("usage")->get_i64("thought_tokens").value_or(-1) ==
+           j_def.get("usage")->get_i64("thought_tokens").value_or(-2));
+    assert(j_def.get("answers")->get("q1")->get("think_chains_run") == nullptr);
+    assert(j_def.get("answers")->get("q1")->get("duel_top2_applied") == nullptr);
+    const std::string chain0_thought =
+        std::string(j_v11.get("answers")->get("q1")->get_str("thought").value_or(""));
+
+    // (b) KV-checkpoint rewind exactness: think_chains=2, think_temp=0.0 (greedy chain 0 +
+    //     KV-rewound greedy chain 1) must match fresh un-cached think_chains=1 to < 1e-5!
+    const std::string req_c2_t0 =
+        R"({"state":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"think_chains":2,"think_temp":0.0,"questions":{"q1":{"type":"choice","ask":")" +
+        fs_ask + R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+    const auto r_c2 = run_req("/v1/advise", req_c2_t0);
+    assert(r_c2.http_status == 200);
+    const auto j_c2 = parse_or_die(r_c2.body);
+    assert(j_c2.get("answers")->get("q1")->get_i64("think_chains_run").value_or(0) == 2);
+    assert(j_c2.get("usage")->get_i64("thought_tokens").value_or(0) ==
+           2 * j_v11.get("usage")->get_i64("thought_tokens").value_or(-1));
+    const auto p_c2 = extract_probs_map(*j_c2.get("answers")->get("q1")->get("probabilities"), keys4);
+    for (size_t i = 0u; i < keys4.size(); ++i) {
+      assert(std::abs(p_c2[i] - p_v11[i]) < 1e-5);
+    }
+
+    // (c) Multi-chain KV-forked S1.5 with think_chains=4 (3 canonical + 1 reversed) and
+    //     think_chains=5 (3 canonical + 1 cyclic shift + 1 reversed): deterministic on repeat,
+    //     valid probabilities summing to 1.0, chain-0 thought matches fresh un-cached prefill!
+    for (int chains_n : {4, 5}) {
+      const std::string req_mc =
+          R"({"state":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"think_chains":)" +
+          std::to_string(chains_n) +
+          R"(,"think_temp":0.55,"questions":{"q1":{"type":"choice","ask":")" + fs_ask +
+          R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+      const auto r_mc1 = run_req("/v1/advise", req_mc);
+      const auto r_mc2 = run_req("/v1/advise", req_mc);
+      assert(r_mc1.http_status == 200 && r_mc2.http_status == 200);
+      const auto j_mc1 = parse_or_die(r_mc1.body);
+      const auto j_mc2 = parse_or_die(r_mc2.body);
+      assert(j_mc1.get("answers")->get("q1")->get_i64("think_chains_run").value_or(0) == chains_n);
+      assert(j_mc2.get("answers")->get("q1")->get_i64("think_chains_run").value_or(0) == chains_n);
+      assert(j_mc1.get("usage")->get_i64("thought_tokens").value_or(-1) ==
+             j_mc2.get("usage")->get_i64("thought_tokens").value_or(-2));
+      assert(std::string(j_mc1.get("answers")->get("q1")->get_str("thought").value_or("")) ==
+             chain0_thought);
+      const auto p_mc1 =
+          extract_probs_map(*j_mc1.get("answers")->get("q1")->get("probabilities"), keys4);
+      const auto p_mc2 =
+          extract_probs_map(*j_mc2.get("answers")->get("q1")->get("probabilities"), keys4);
+      double sp = 0.0;
+      for (size_t i = 0u; i < keys4.size(); ++i) {
+        assert(std::isfinite(p_mc1[i]) && p_mc1[i] >= 0.0 && p_mc1[i] <= 1.0);
+        assert(p_mc1[i] == p_mc2[i]);
+        sp += p_mc1[i];
+      }
+      assert(std::abs(sp - 1.0) < 3e-6);
+    }
+
+    // (d) Narrow-margin symmetric AB + BA top-2 counterfactual duel on K=4 few-shot prompt:
+    //     preserves exact top-2 probability mass p[c1] + p[c2], leaves non-top-2 untouched,
+    //     sums to 1.0, returns duel_top2_applied: true!
+    const std::string req_p1 =
+        R"({"state":"packet loss on edge router","questions":{"q1":{"type":"choice","ask":")" +
+        fs_ask + R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+    const std::string req_duel =
+        R"({"state":"packet loss on edge router","duel_top2_margin":0.99,"questions":{"q1":{"type":"choice","ask":")" +
+        fs_ask + R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+    const auto r_p1 = run_req("/v1/decide", req_p1);
+    const auto r_duel = run_req("/v1/decide", req_duel);
+    assert(r_p1.http_status == 200 && r_duel.http_status == 200);
+    const auto j_p1 = parse_or_die(r_p1.body);
+    const auto j_duel = parse_or_die(r_duel.body);
+    assert(j_p1.get("answers")->get("q1")->get("duel_top2_applied") == nullptr);
+    assert(j_duel.get("answers")->get("q1")->get_bool("duel_top2_applied").value_or(false));
+    const auto p_p1 = extract_probs_map(*j_p1.get("answers")->get("q1")->get("probabilities"), keys4);
+    const auto p_duel =
+        extract_probs_map(*j_duel.get("answers")->get("q1")->get("probabilities"), keys4);
+    size_t c1 = 0u;
+    for (size_t i = 1u; i < keys4.size(); ++i) {
+      if (p_p1[i] > p_p1[c1]) c1 = i;
+    }
+    size_t c2 = (c1 == 0u) ? 1u : 0u;
+    for (size_t i = 0u; i < keys4.size(); ++i) {
+      if (i != c1 && p_p1[i] > p_p1[c2]) c2 = i;
+    }
+    assert(std::abs((p_duel[c1] + p_duel[c2]) - (p_p1[c1] + p_p1[c2])) < 3e-6);
+    double sp_duel = 0.0;
+    for (size_t i = 0u; i < keys4.size(); ++i) {
+      sp_duel += p_duel[i];
+      if (i != c1 && i != c2) {
+        assert(p_duel[i] == p_p1[i]);
+      }
+    }
+    assert(std::abs(sp_duel - 1.0) < 3e-6);
+
+    // (e) Full cascade composition: Multi-Chain S1.5 (think_chains=4) + logpool + Top-2 Duel!
+    const std::string req_full =
+        R"({"state":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"think_chains":4,"think_temp":0.55,"duel_top2_margin":0.99,"questions":{"q1":{"type":"choice","ask":")" +
+        fs_ask + R"(","criteria":["alpha","beta","gamma","delta"]}}})";
+    const auto r_f1 = run_req("/v1/decide", req_full);
+    const auto r_f2 = run_req("/v1/decide", req_full);
+    assert(r_f1.http_status == 200 && r_f2.http_status == 200);
+    const auto j_f1 = parse_or_die(r_f1.body);
+    const auto j_f2 = parse_or_die(r_f2.body);
+    assert(j_f1.get("answers")->get("q1")->get_i64("think_chains_run").value_or(0) == 4);
+    assert(j_f1.get("answers")->get("q1")->get_bool("duel_top2_applied").value_or(false));
+    const auto p_f1 = extract_probs_map(*j_f1.get("answers")->get("q1")->get("probabilities"), keys4);
+    const auto p_f2 = extract_probs_map(*j_f2.get("answers")->get("q1")->get("probabilities"), keys4);
+    double sp_f = 0.0;
+    for (size_t i = 0u; i < keys4.size(); ++i) {
+      assert(p_f1[i] == p_f2[i]);
+      sp_f += p_f1[i];
+    }
+    assert(std::abs(sp_f - 1.0) < 3e-6);
+
+    // (f) Fail-closed 400 validation across /v1/decide, /v1/systemone, and /v1/decisions.
+    const std::vector<std::pair<std::string, std::string>> bad_fields = {
+        {"think_chains", "0"},      {"think_chains", "9"},
+        {"think_chains", "1.5"},    {"think_chains", "\"four\""},
+        {"think_temp", "-0.1"},     {"think_temp", "2.1"},
+        {"think_temp", "\"hot\""},  {"duel_top2_margin", "-0.01"},
+        {"duel_top2_margin", "1.1"}, {"duel_top2_margin", "\"wide\""},
+    };
+    for (const auto& [fk, fv] : bad_fields) {
+      const std::string fld = "\"" + fk + "\":" + fv;
+      assert(run_req("/v1/decide",
+                     R"({"state":"x",)" + fld +
+                         R"(,"questions":{"q":{"type":"choice","criteria":["a","b","c"]}}})")
+                 .http_status == 400);
+      assert(run_req("/v1/systemone",
+                     R"({"state":"x",)" + fld +
+                         R"(,"questions":{"q":{"type":"choice","instructions":"p","criteria":{"a":"","b":"","c":""}}}})")
+                 .http_status == 400);
+      assert(run_req("/v1/decisions",
+                     R"({"input":"x",)" + fld +
+                         R"(,"questions":[{"type":"choice","name":"q","choices":[{"value":"a"},{"value":"b"},{"value":"c"}]}]})")
+                 .http_status == 400);
+    }
+
+    // (g) Forwarding through /v1/systemone and /v1/decisions succeeds (200) and runs full cascade.
+    {
+      const auto rs1 = run_req(
+          "/v1/systemone",
+          R"({"state":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"think_chains":4,"think_temp":0.55,"duel_top2_margin":0.99,"questions":{"q1":{"type":"choice","instructions":"Pick best.","criteria":{"alpha":"a","beta":"b","gamma":"c","delta":"d"}}}})");
+      assert(rs1.http_status == 200);
+      const auto js1 = parse_or_die(rs1.body);
+      assert(js1.get("usage")->get_i64("thought_tokens").value_or(0) > 4);
+
+      const auto rdec = run_req(
+          "/v1/decisions",
+          R"({"input":"packet loss on edge router","think_tokens":4,"think_margin":1.0,"think_logpool_w":0.5,"think_chains":4,"think_temp":0.55,"duel_top2_margin":0.99,"questions":[{"type":"choice","name":"q1","instructions":"Pick best.","choices":[{"value":"alpha","description":"a"},{"value":"beta","description":"b"},{"value":"gamma","description":"c"},{"value":"delta","description":"d"}]}]})");
+      assert(rdec.http_status == 200);
+      const auto jdec = parse_or_die(rdec.body);
+      assert(jdec.get("answers")->as_array() && jdec.get("answers")->as_array()->size() == 1u);
+    }
+  }
+
+  // (h) Config init fail-closed validation + /health defaults reporting.
+  {
+    std::string err;
+    NanoMmServerConfig bad1;
+    bad1.model_path = d_bidir.string();
+    bad1.device = RequestedDevice::Cpu;
+    bad1.default_think_chains = 0;
+    NanoMmServer s1(bad1);
+    assert(!s1.init(err));
+
+    NanoMmServerConfig bad2;
+    bad2.model_path = d_bidir.string();
+    bad2.device = RequestedDevice::Cpu;
+    bad2.default_think_temp = 2.5;
+    NanoMmServer s2(bad2);
+    assert(!s2.init(err));
+
+    NanoMmServerConfig bad3;
+    bad3.model_path = d_bidir.string();
+    bad3.device = RequestedDevice::Cpu;
+    bad3.duel_top2_margin = -0.05;
+    NanoMmServer s3(bad3);
+    assert(!s3.init(err));
+
+    NanoMmServerConfig ok;
+    ok.model_path = d_bidir.string();
+    ok.device = RequestedDevice::Cpu;
+    ok.default_think_chains = 4;
+    ok.default_think_temp = 0.65;
+    ok.duel_top2_margin = 0.25;
+    NanoMmServer s_ok(ok);
+    assert(s_ok.init(err));
+    const auto h = parse_or_die(s_ok.health_json());
+    assert(h.get_i64("think_chains").value_or(-1) == 4);
+    assert(std::abs(h.get_f64("think_temp").value_or(-1.0) - 0.65) < 1e-9);
+    assert(std::abs(h.get_f64("duel_top2_margin").value_or(-1.0) - 0.25) < 1e-9);
+  }
+
+  std::filesystem::remove_all(d_causal);
+  std::filesystem::remove_all(d_bidir);
+  std::printf("[PASS] test_rung4_multichain_s15_and_symmetric_top2_duel\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6581,6 +6916,8 @@ int main(int argc, char** argv) {
       test_rung3_think_logpool_and_prefix_bidir_parity);
   run("s15_think_calc_50_vector_parity_and_serve_injection",
       test_s15_think_calc_50_vector_parity_and_serve_injection);
+  run("rung4_multichain_s15_and_symmetric_top2_duel",
+      test_rung4_multichain_s15_and_symmetric_top2_duel);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

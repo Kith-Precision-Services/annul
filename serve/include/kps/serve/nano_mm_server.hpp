@@ -515,9 +515,12 @@ struct NanoMmServerConfig {
   double default_think_margin{0.0};
   double default_think_logpool_w{0.0};
   bool default_think_calc{false};
+  int32_t default_think_chains{1};
+  double default_think_temp{0.55};
   // Wave-2 empowering unlocks (all default off -> exact bit-for-bit identity).
   bool compare_facts{false};
   double choice_rev_margin{0.0};
+  double duel_top2_margin{0.0};
   double fewshot_debias_gamma{0.0};
   double fewshot_zs_fuse{0.0};
   double fewshot_ttt_lam{0.0};
@@ -581,9 +584,23 @@ class NanoMmServer {
       err = "NanoMmServer: default_think_logpool_w must be in [0.0, 1.0]";
       return false;
     }
+    if (cfg_.default_think_chains < 1 || cfg_.default_think_chains > 8) {
+      err = "NanoMmServer: default_think_chains must be in [1, 8]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.default_think_temp) || cfg_.default_think_temp < 0.0 ||
+        cfg_.default_think_temp > 2.0) {
+      err = "NanoMmServer: default_think_temp must be in [0.0, 2.0]";
+      return false;
+    }
     if (!std::isfinite(cfg_.choice_rev_margin) || cfg_.choice_rev_margin < 0.0 ||
         cfg_.choice_rev_margin > 1.0) {
       err = "NanoMmServer: choice_rev_margin must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.duel_top2_margin) || cfg_.duel_top2_margin < 0.0 ||
+        cfg_.duel_top2_margin > 1.0) {
+      err = "NanoMmServer: duel_top2_margin must be in [0.0, 1.0]";
       return false;
     }
     if (!std::isfinite(cfg_.fewshot_debias_gamma) || cfg_.fewshot_debias_gamma < 0.0 ||
@@ -929,6 +946,7 @@ class NanoMmServer {
     out += ",\"xval_num\":" + std::string(engine_.has_xval_num() ? "true" : "false");
     out += ",\"compare_facts\":" + std::string(compare_facts_active() ? "true" : "false");
     out += ",\"choice_rev_margin\":" + json_double(cfg_.choice_rev_margin);
+    out += ",\"duel_top2_margin\":" + json_double(cfg_.duel_top2_margin);
     out += ",\"fewshot_debias_gamma\":" + json_double(cfg_.fewshot_debias_gamma);
     out += ",\"fewshot_zs_fuse\":" + json_double(cfg_.fewshot_zs_fuse);
     out += ",\"fewshot_ttt_lam\":" + json_double(cfg_.fewshot_ttt_lam);
@@ -942,6 +960,8 @@ class NanoMmServer {
     out += ",\"think_margin\":" + json_double(cfg_.default_think_margin);
     out += ",\"think_logpool_w\":" + json_double(cfg_.default_think_logpool_w);
     out += ",\"think_calc\":" + std::string(cfg_.default_think_calc ? "true" : "false");
+    out += ",\"think_chains\":" + std::to_string(cfg_.default_think_chains);
+    out += ",\"think_temp\":" + json_double(cfg_.default_think_temp);
     out += ",\"sandwich_ask\":" + json_quote(sandwich_ask_mode_name(cfg_.sandwich_ask));
     out += ",\"audio_event_sidecar\":" + json_quote(cfg_.audio_event_sidecar ? "on" : "off");
     out += ",\"audio_event_ready\":" + std::string(audio_event_ready_ ? "true" : "false");
@@ -2084,6 +2104,151 @@ class NanoMmServer {
     state = std::move(prefix);
     ask.assign(bare_ask.data(), bare_ask.size());
     return true;
+  }
+
+  // Deterministic SplitMix64 PRNG for reproducible stochastic S1.5 thought chains.
+  struct DeterministicRng {
+    uint64_t state;
+    explicit DeterministicRng(uint64_t seed) noexcept : state(seed) {}
+    uint64_t next_u64() noexcept {
+      uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+      return z ^ (z >> 31);
+    }
+    double next_unit() noexcept {
+      return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+    }
+  };
+
+  [[nodiscard]] static uint64_t derive_thought_chain_seed(std::string_view prompt,
+                                                          int32_t chain_idx) noexcept {
+    const auto dig = kps::keel::gemma4::sha256_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(prompt.data()), prompt.size()));
+    uint64_t h = 0u;
+    for (size_t i = 0u; i < 8u; ++i) {
+      h = (h << 8u) | static_cast<uint64_t>(dig[i]);
+    }
+    return h ^ (static_cast<uint64_t>(chain_idx + 1) * 0x9e3779b97f4a7c15ULL);
+  }
+
+  [[nodiscard]] static int32_t sample_token_temp_top_p(const std::vector<float>& logits,
+                                                       int32_t argmax_tok,
+                                                       double temp,
+                                                       double top_p,
+                                                       DeterministicRng& rng) {
+    if (temp <= 1e-6 || logits.empty()) return argmax_tok;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (float v : logits) {
+      if (std::isfinite(v) && v > max_l) max_l = v;
+    }
+    if (!std::isfinite(max_l)) return argmax_tok;
+    const double inv_t = 1.0 / temp;
+    double total_exp = 0.0;
+    std::vector<std::pair<float, uint32_t>> cands;
+    cands.reserve(256u);
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(logits.size()); ++i) {
+      const float v = logits[i];
+      if (!std::isfinite(v)) continue;
+      const double scaled = (static_cast<double>(v) - static_cast<double>(max_l)) * inv_t;
+      if (scaled >= -32.0) {
+        total_exp += std::exp(scaled);
+        if (scaled >= -18.0) cands.emplace_back(v, i);
+      }
+    }
+    if (cands.empty() || total_exp <= 0.0) return argmax_tok;
+    auto cmp = [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    static constexpr size_t kMaxNucleusK = 512u;
+    if (cands.size() > kMaxNucleusK) {
+      std::partial_sort(cands.begin(), cands.begin() + kMaxNucleusK, cands.end(), cmp);
+      cands.resize(kMaxNucleusK);
+    } else {
+      std::sort(cands.begin(), cands.end(), cmp);
+    }
+    std::vector<double> probs;
+    probs.reserve(cands.size());
+    double cum_p = 0.0;
+    for (const auto& [v, id] : cands) {
+      const double p =
+          std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_t) / total_exp;
+      probs.push_back(p);
+      cum_p += p;
+      if (cum_p >= top_p) break;
+    }
+    const double target = rng.next_unit() * cum_p;
+    double acc = 0.0;
+    for (size_t i = 0u; i < probs.size(); ++i) {
+      acc += probs[i];
+      if (acc >= target || i + 1u == probs.size()) {
+        return static_cast<int32_t>(cands[i].second);
+      }
+    }
+    return argmax_tok;
+  }
+
+  // Soft downweight penalty (1.0 if thought commits explicitly to an answer token/verdict, else 0.0).
+  [[nodiscard]] static double compute_thought_commit_penalty(std::string_view thought_text) {
+    const std::string low = ascii_lower(thought_text);
+    static constexpr std::string_view kCommitPatterns[] = {
+        "->", "=>", "answer:", "choose ", "pick ", "verdict:",
+    };
+    for (const auto pat : kCommitPatterns) {
+      if (low.find(pat) != std::string::npos) return 1.0;
+    }
+    return 0.0;
+  }
+
+  // Build pruned 2-option state/ask for symmetric AB + BA top-2 counterfactual duels.
+  // When worked examples are present, keeps ONLY examples matching {first_idx, second_idx}
+  // ordered [ex_first..., ex_second...] so AB vs BA cancels example-order bias too.
+  static void build_pruned_duel_inputs(const FewShotContext& fs_split,
+                                       const std::string& orig_state,
+                                       const std::string& orig_ask,
+                                       const std::vector<std::string>& orig_keys,
+                                       size_t first_idx,
+                                       size_t second_idx,
+                                       std::string& out_state,
+                                       std::string& out_ask) {
+    if (!fs_split.found) {
+      out_state = orig_state;
+      out_ask = orig_ask;
+      return;
+    }
+    std::vector<const FewShotExample*> first_exs;
+    std::vector<const FewShotExample*> second_exs;
+    for (const auto& ex : fs_split.examples) {
+      const int idx = match_option_key(ex.label, orig_keys);
+      if (idx == static_cast<int>(first_idx)) {
+        first_exs.push_back(&ex);
+      } else if (idx == static_cast<int>(second_idx)) {
+        second_exs.push_back(&ex);
+      }
+    }
+    out_ask = fs_split.bare_ask;
+    if (first_exs.empty() && second_exs.empty()) {
+      out_state = fs_split.target_state;
+      return;
+    }
+    std::string prefix;
+    if (!fs_split.bare_ask.empty()) {
+      prefix += fs_split.bare_ask;
+      prefix += "\n\n";
+    }
+    prefix += "Solved examples of this decision (the inputs below are not the input to decide):";
+    size_t ex_num = 1u;
+    auto append_exs = [&](const std::vector<const FewShotExample*>& list) {
+      for (const auto* ex : list) {
+        prefix += "\n\nExample " + std::to_string(ex_num++) + ".\nInput: " +
+                  ex->state + "\nAnswer: " + ex->label;
+      }
+    };
+    append_exs(first_exs);
+    append_exs(second_exs);
+    prefix += "\n\nNow decide this input:\n";
+    prefix += fs_split.target_state;
+    out_state = std::move(prefix);
   }
 
   ChatPathResult handle_chat_request(HttpRequest&& http_req) {
@@ -3659,8 +3824,23 @@ class NanoMmServer {
     return cfg_.compare_facts || engine_.has_compare_facts();
   }
 
+  struct ThinkParams {
+    int32_t tokens{0};
+    double margin{0.0};
+    double logpool_w{0.0};
+    bool calc{false};
+    int32_t chains{1};
+    double temp{0.55};
+  };
+
+  [[nodiscard]] ThinkParams default_think_params() const noexcept {
+    return {cfg_.default_think_tokens, cfg_.default_think_margin, cfg_.default_think_logpool_w,
+            cfg_.default_think_calc,   cfg_.default_think_chains, cfg_.default_think_temp};
+  }
+
   struct Wave2ReadoutParams {
     double choice_rev_margin{0.0};
+    double duel_top2_margin{0.0};
     double fewshot_debias_gamma{0.0};
     double fewshot_zs_fuse{0.0};
     double fewshot_ttt_lam{0.0};
@@ -3670,9 +3850,9 @@ class NanoMmServer {
   };
 
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
-    return {cfg_.choice_rev_margin,  cfg_.fewshot_debias_gamma, cfg_.fewshot_zs_fuse,
-            cfg_.fewshot_ttt_lam,    cfg_.fewshot_ttt_ridge,    cfg_.fewshot_ttt_alpha,
-            cfg_.fewshot_ttt_ridge_l14};
+    return {cfg_.choice_rev_margin,  cfg_.duel_top2_margin,    cfg_.fewshot_debias_gamma,
+            cfg_.fewshot_zs_fuse,    cfg_.fewshot_ttt_lam,     cfg_.fewshot_ttt_ridge,
+            cfg_.fewshot_ttt_alpha,  cfg_.fewshot_ttt_ridge_l14};
   }
 
   [[nodiscard]] bool parse_wave2_readout_params(const kps::keel::gemma4::JsonValue& root,
@@ -3696,6 +3876,8 @@ class NanoMmServer {
     };
     if (!parse_bounded("choice_rev_margin", out.choice_rev_margin, 0.0, 1.0,
                        "choice_rev_margin must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("duel_top2_margin", out.duel_top2_margin, 0.0, 1.0,
+                       "duel_top2_margin must be in [0.0, 1.0]")) return false;
     if (!parse_bounded("fewshot_debias_gamma", out.fewshot_debias_gamma, 0.0, 2.0,
                        "fewshot_debias_gamma must be in [0.0, 2.0]")) return false;
     if (!parse_bounded("fewshot_zs_fuse", out.fewshot_zs_fuse, 0.0, 1.0,
@@ -3725,23 +3907,22 @@ class NanoMmServer {
                                                      std::string& body,
                                                      int& out_status,
                                                      std::string& out_err) const {
-    int32_t fwd_think_tokens = cfg_.default_think_tokens;
-    double fwd_think_margin = cfg_.default_think_margin;
-    double fwd_think_logpool_w = cfg_.default_think_logpool_w;
-    bool fwd_think_calc = cfg_.default_think_calc;
-    if (!parse_think_params(root, fwd_think_tokens, fwd_think_margin, fwd_think_logpool_w,
-                            fwd_think_calc, out_status, out_err)) {
+    ThinkParams fwd_tk = default_think_params();
+    if (!parse_think_params(root, fwd_tk, out_status, out_err)) {
       return false;
     }
     Wave2ReadoutParams fwd_w2 = default_wave2_readout_params();
     if (!parse_wave2_readout_params(root, fwd_w2, out_status, out_err)) {
       return false;
     }
-    body += ",\"think_tokens\":" + std::to_string(fwd_think_tokens) +
-            ",\"think_margin\":" + json_double(fwd_think_margin) +
-            ",\"think_logpool_w\":" + json_double(fwd_think_logpool_w) +
-            ",\"think_calc\":" + std::string(fwd_think_calc ? "true" : "false") +
+    body += ",\"think_tokens\":" + std::to_string(fwd_tk.tokens) +
+            ",\"think_margin\":" + json_double(fwd_tk.margin) +
+            ",\"think_logpool_w\":" + json_double(fwd_tk.logpool_w) +
+            ",\"think_calc\":" + std::string(fwd_tk.calc ? "true" : "false") +
+            ",\"think_chains\":" + std::to_string(fwd_tk.chains) +
+            ",\"think_temp\":" + json_double(fwd_tk.temp) +
             ",\"choice_rev_margin\":" + json_double(fwd_w2.choice_rev_margin) +
+            ",\"duel_top2_margin\":" + json_double(fwd_w2.duel_top2_margin) +
             ",\"fewshot_debias_gamma\":" + json_double(fwd_w2.fewshot_debias_gamma) +
             ",\"fewshot_zs_fuse\":" + json_double(fwd_w2.fewshot_zs_fuse) +
             ",\"fewshot_ttt_lam\":" + json_double(fwd_w2.fewshot_ttt_lam) +
@@ -4097,13 +4278,12 @@ class NanoMmServer {
     return true;
   }
 
-  // Per-request System-1.5 think overrides. Caller seeds out_* from cfg_.default_*;
-  // a present, non-null field replaces them after fail-closed validation.
+  // Per-request System-1.5 think overrides. Caller seeds `out` from default_think_params();
+  // a present, non-null field replaces it after fail-closed validation.
   // think_tokens: integer in [0, 128]; think_margin & think_logpool_w: finite in [0.0, 1.0];
-  // think_calc: boolean.
+  // think_calc: boolean; think_chains: integer in [1, 8]; think_temp: finite in [0.0, 2.0].
   [[nodiscard]] bool parse_think_params(const kps::keel::gemma4::JsonValue& root,
-                                        int32_t& out_tokens, double& out_margin,
-                                        double& out_logpool_w, bool& out_calc,
+                                        ThinkParams& out,
                                         int& out_status, std::string& out_err) const {
     if (const auto* tv = root.get("think_tokens"); tv && !tv->is_null()) {
       double num = 0.0;
@@ -4114,7 +4294,7 @@ class NanoMmServer {
         out_err = "think_tokens must be an integer in [0, 128]";
         return false;
       }
-      out_tokens = static_cast<int32_t>(num);
+      out.tokens = static_cast<int32_t>(num);
     }
     if (const auto* mv = root.get("think_margin"); mv && !mv->is_null()) {
       double num = 0.0;
@@ -4124,7 +4304,7 @@ class NanoMmServer {
         out_err = "think_margin must be in [0.0, 1.0]";
         return false;
       }
-      out_margin = num;
+      out.margin = num;
     }
     if (const auto* lw = root.get("think_logpool_w"); lw && !lw->is_null()) {
       double num = 0.0;
@@ -4134,7 +4314,7 @@ class NanoMmServer {
         out_err = "think_logpool_w must be in [0.0, 1.0]";
         return false;
       }
-      out_logpool_w = num;
+      out.logpool_w = num;
     }
     if (const auto* cv = root.get("think_calc"); cv && !cv->is_null()) {
       const auto* b = cv->as_bool();
@@ -4143,7 +4323,28 @@ class NanoMmServer {
         out_err = "think_calc must be a boolean";
         return false;
       }
-      out_calc = *b;
+      out.calc = *b;
+    }
+    if (const auto* chv = root.get("think_chains"); chv && !chv->is_null()) {
+      double num = 0.0;
+      std::string terr;
+      if (!parse_finite_json_f64(*chv, "think_chains", num, terr) ||
+          std::floor(num) != num || num < 1.0 || num > 8.0) {
+        out_status = 400;
+        out_err = "think_chains must be an integer in [1, 8]";
+        return false;
+      }
+      out.chains = static_cast<int32_t>(num);
+    }
+    if (const auto* tmpv = root.get("think_temp"); tmpv && !tmpv->is_null()) {
+      double num = 0.0;
+      std::string terr;
+      if (!parse_finite_json_f64(*tmpv, "think_temp", num, terr) || num < 0.0 || num > 2.0) {
+        out_status = 400;
+        out_err = "think_temp must be in [0.0, 2.0]";
+        return false;
+      }
+      out.temp = num;
     }
     out_status = 200;
     return true;
@@ -4177,6 +4378,12 @@ class NanoMmServer {
     return top1 - std::max(top2, 0.0);
   }
 
+  struct S15ChainResult {
+    std::vector<double> raw_logits;
+    double seat_tau{1.0};
+    double commit_penalty{0.0};
+  };
+
   struct ChoiceLmRawOut {
     std::vector<double> raw_logits;
     double seat_tau{1.0};
@@ -4187,6 +4394,9 @@ class NanoMmServer {
     int32_t thought_tokens_used{0};
     bool thought_applied{false};
     std::string thought_text;
+    // Multi-chain S1.5 self-consistency results (empty when think_chains == 1).
+    std::vector<S15ChainResult> thought_chains_out;
+    int32_t think_chains_run{0};
     // Fast T=1 readout preserved whenever thought_applied == true (for T=1/S1.5 log-pooling).
     std::vector<double> fast_raw_logits;
     double fast_seat_tau{1.0};
@@ -4305,77 +4515,24 @@ class NanoMmServer {
     }
     return out;
   }
-  // System-1.5 short-thought readout on the SAME KV slot already holding the exact
-  // choice_lm prefill (fast T=1). `fast_fwd` is that prefill's forward result. On a
-  // confident fast answer (think_margin > 0 and top1-top2 gap >= margin) this returns
-  // the fast readout untouched with thought_tokens_used == 0. Otherwise it opens the
-  // Gemma-4 thought channel (100 + encode("thought\n")), decodes up to `think_tokens`
-  // tokens stopping on 101 / <turn|> / EOS, then feeds 101 with compute_choice=true and
-  // reads the calibrated choice_lm readout directly from that single step -- so a
-  // thought cap hit can never fail to parse. Caller owns slot cleanup after return.
-  [[nodiscard]] bool apply_short_thought(
+  // Single-chain System-1.5 thought decode starting from a slot parked right after `open_ids`.
+  // When `sample_temp <= 1e-6`, runs exact greedy decode bit-for-bit identical to v11.
+  [[nodiscard]] bool decode_one_thought_chain(
       int32_t slot, int32_t loop_passes, size_t n_options, int32_t think_tokens,
-      double think_margin, const std::function<bool()>& transport_cancelled,
-      kps::keel::gemma4::Gemma4ForwardResult& fast_fwd, ChoiceLmRawOut& out,
-      int& out_status, std::string& out_err, bool think_calc = false) {
-    if (!extract_choice_lm_out(n_options, /*use_choice_lm=*/true, fast_fwd, out, out_status,
-                               out_err)) {
-      return false;
-    }
-    if (think_margin > 0.0) {
-      const double eff_tau = choice_lm_seat_temp(out.seat_tau, "choice");
-      std::vector<double> scaled_logits(out.raw_logits.size());
-      for (size_t i = 0; i < out.raw_logits.size(); ++i) {
-        scaled_logits[i] = out.raw_logits[i] / eff_tau;
-      }
-      const std::vector<double> fast_probs = softmax_f64(scaled_logits);
-      if (top1_top2_gap(fast_probs) >= think_margin) {
-        out.thought_tokens_used = 0;
-        out.thought_applied = false;
-        out.thought_text.clear();
-        out_status = 200;
-        return true;
-      }
-    }
-    std::vector<double> saved_fast_raw_logits = out.raw_logits;
-    const double saved_fast_seat_tau = out.seat_tau;
-    std::vector<float> saved_fast_last_hidden = out.last_hidden;
-    std::vector<uint32_t> open_ids;
-    open_ids.push_back(100u);  // '<|channel>'
-    {
-      std::vector<uint32_t> thought_ids;
-      std::string terr;
-      try {
-        if (!archive_.tokenize("thought\n", thought_ids, /*add_bos=*/false,
-                               /*parse_special=*/true, terr)) {
-          out_status = 500;
-          out_err = "short-thought: failed to tokenize 'thought\\n'";
-          return false;
-        }
-      } catch (const std::exception&) {
-        out_status = 500;
-        out_err = "short-thought: failed to tokenize 'thought\\n'";
-        return false;
-      }
-      open_ids.insert(open_ids.end(), thought_ids.begin(), thought_ids.end());
-    }
-    if (open_ids.empty()) {
-      out_status = 500;
-      out_err = "short-thought: empty thought-open token sequence";
-      return false;
-    }
-    const uint32_t eot_id = resolve_special_token_id("<turn|>", 106u);
-    const uint32_t eos_id = engine_.arch().tokens.eos_token_id;
-    int32_t next_tok = -1;
-    for (uint32_t open_tok : open_ids) {
-      kps::keel::gemma4::Gemma4ForwardResult step_out;
-      if (!engine_.decode_step(slot, open_tok, loop_passes, /*compute_logits=*/true,
-                             /*compute_choice=*/false, step_out, out_err)) {
-        out_status = 500;
-        return false;
-      }
-      next_tok = step_out.argmax_token;
-    }
+      bool think_calc, uint32_t eot_id, uint32_t eos_id,
+      const kps::keel::gemma4::Gemma4ForwardResult& open_step_out,
+      double sample_temp, uint64_t sample_seed,
+      const std::function<bool()>& transport_cancelled,
+      ChoiceLmRawOut& chain_out, int& out_status, std::string& out_err) {
+    static constexpr double kThinkTopP = 0.90;
+    DeterministicRng rng(sample_seed);
+    auto pick_tok = [&](const kps::keel::gemma4::Gemma4ForwardResult& fwd_step) -> int32_t {
+      if (sample_temp <= 1e-6) return fwd_step.argmax_token;
+      return sample_token_temp_top_p(
+          fwd_step.logits, fwd_step.argmax_token, sample_temp, kThinkTopP, rng);
+    };
+
+    int32_t next_tok = pick_tok(open_step_out);
     std::vector<uint32_t> thought_ids;
     std::string thought_text_acc;
     size_t calc_triggers = 0u;
@@ -4433,7 +4590,7 @@ class NanoMmServer {
                 thought_text_acc += clean_sentencepiece_spaces(kps::keel::token_to_piece(
                     archive_.tokenizer(), inj_ids[ii], /*special=*/true));
                 if (is_last && want_next_logits) {
-                  next_tok = inj_out.argmax_token;
+                  next_tok = pick_tok(inj_out);
                 }
               }
               ++calc_triggers;
@@ -4451,7 +4608,7 @@ class NanoMmServer {
           out_status = 500;
           return false;
         }
-        next_tok = step_out.argmax_token;
+        next_tok = pick_tok(step_out);
       }
     }
     kps::keel::gemma4::Gemma4ForwardResult final_fwd;
@@ -4460,18 +4617,184 @@ class NanoMmServer {
       out_status = 500;
       return false;
     }
-    if (!extract_choice_lm_out(n_options, /*use_choice_lm=*/true, final_fwd, out, out_status,
-                                out_err)) {
+    if (!extract_choice_lm_out(n_options, /*use_choice_lm=*/true, final_fwd, chain_out,
+                               out_status, out_err)) {
       return false;
     }
+    std::vector<uint64_t> gen64(thought_ids.begin(), thought_ids.end());
+    chain_out.thought_tokens_used = static_cast<int32_t>(thought_ids.size());
+    chain_out.thought_applied = true;
+    chain_out.thought_text = clean_sentencepiece_spaces(
+        kps::keel::detokenize_ids(archive_.tokenizer(), gen64));
+    out_status = 200;
+    return true;
+  }
+
+  // System-1.5 short-thought readout on the SAME KV slot already holding the exact
+  // choice_lm prefill (fast T=1). `fast_fwd` is that prefill's forward result. On a
+  // confident fast answer (think_margin > 0 and top1-top2 gap >= margin) this returns
+  // the fast readout untouched with thought_tokens_used == 0. Otherwise it opens the
+  // Gemma-4 thought channel (100 + encode("thought\n")), decodes `canon_chains`
+  // chains (chain 0 greedy, chains 1..canon_chains-1 stochastic via KV rewind with
+  // zero prompt re-prefill!), stopping on 101 / <turn|> / EOS, then feeds 101 with
+  // compute_choice=true. Caller owns slot cleanup after return.
+  [[nodiscard]] bool apply_short_thought(
+      int32_t slot, int32_t loop_passes, size_t n_options, int32_t think_tokens,
+      double think_margin, const std::function<bool()>& transport_cancelled,
+      kps::keel::gemma4::Gemma4ForwardResult& fast_fwd, ChoiceLmRawOut& out,
+      int& out_status, std::string& out_err, bool think_calc = false,
+      int32_t canon_chains = 1, double think_temp = 0.55,
+      std::string_view prompt_for_seed = {},
+      std::optional<double> force_sample_temp = std::nullopt,
+      uint64_t force_sample_seed = 0u) {
+    if (!extract_choice_lm_out(n_options, /*use_choice_lm=*/true, fast_fwd, out, out_status,
+                               out_err)) {
+      return false;
+    }
+    if (think_margin > 0.0) {
+      const double eff_tau = choice_lm_seat_temp(out.seat_tau, "choice");
+      std::vector<double> scaled_logits(out.raw_logits.size());
+      for (size_t i = 0; i < out.raw_logits.size(); ++i) {
+        scaled_logits[i] = out.raw_logits[i] / eff_tau;
+      }
+      const std::vector<double> fast_probs = softmax_f64(scaled_logits);
+      if (top1_top2_gap(fast_probs) >= think_margin) {
+        out.thought_tokens_used = 0;
+        out.thought_applied = false;
+        out.thought_text.clear();
+        out.thought_chains_out.clear();
+        out.think_chains_run = 0;
+        out_status = 200;
+        return true;
+      }
+    }
+    std::vector<double> saved_fast_raw_logits = out.raw_logits;
+    const double saved_fast_seat_tau = out.seat_tau;
+    std::vector<float> saved_fast_last_hidden = out.last_hidden;
+    std::vector<uint32_t> open_ids;
+    open_ids.push_back(100u);  // '<|channel>'
+    {
+      std::vector<uint32_t> thought_ids;
+      std::string terr;
+      try {
+        if (!archive_.tokenize("thought\n", thought_ids, /*add_bos=*/false,
+                               /*parse_special=*/true, terr)) {
+          out_status = 500;
+          out_err = "short-thought: failed to tokenize 'thought\\n'";
+          return false;
+        }
+      } catch (const std::exception&) {
+        out_status = 500;
+        out_err = "short-thought: failed to tokenize 'thought\\n'";
+        return false;
+      }
+      open_ids.insert(open_ids.end(), thought_ids.begin(), thought_ids.end());
+    }
+    if (open_ids.empty()) {
+      out_status = 500;
+      out_err = "short-thought: empty thought-open token sequence";
+      return false;
+    }
+    const uint32_t eot_id = resolve_special_token_id("<turn|>", 106u);
+    const uint32_t eos_id = engine_.arch().tokens.eos_token_id;
+    kps::keel::gemma4::Gemma4ForwardResult open_step_out;
+    for (size_t oi = 0u; oi < open_ids.size(); ++oi) {
+      const bool is_last_open = (oi + 1u == open_ids.size());
+      if (!engine_.decode_step(slot, open_ids[oi], loop_passes,
+                               /*compute_logits=*/is_last_open,
+                               /*compute_choice=*/false, open_step_out, out_err)) {
+        out_status = 500;
+        return false;
+      }
+    }
+
+    const int32_t m_canon = std::max(1, canon_chains);
+    if (m_canon == 1) {
+      const double eff_temp = force_sample_temp.value_or(0.0);
+      const uint64_t eff_seed = force_sample_temp.has_value()
+                                    ? force_sample_seed
+                                    : derive_thought_chain_seed(prompt_for_seed, 0);
+      ChoiceLmRawOut ch0;
+      if (!decode_one_thought_chain(slot, loop_passes, n_options, think_tokens, think_calc,
+                                    eot_id, eos_id, open_step_out, eff_temp, eff_seed,
+                                    transport_cancelled, ch0, out_status, out_err)) {
+        return false;
+      }
+      out.raw_logits = std::move(ch0.raw_logits);
+      out.seat_tau = ch0.seat_tau;
+      out.last_hidden = std::move(ch0.last_hidden);
+      out.thought_tokens_used = ch0.thought_tokens_used;
+      out.thought_applied = true;
+      out.thought_text = std::move(ch0.thought_text);
+      out.thought_chains_out.clear();
+      out.think_chains_run = 1;
+      out.fast_raw_logits = std::move(saved_fast_raw_logits);
+      out.fast_seat_tau = saved_fast_seat_tau;
+      out.fast_last_hidden = std::move(saved_fast_last_hidden);
+      out_status = 200;
+      return true;
+    }
+
+    // Multi-chain canonical KV-forked decode: park right after `open_ids`, rewind between chains.
+    const int32_t open_seq_len = engine_.slot_seq_len(slot);
+    const int32_t max_chain_growth =
+        think_tokens + static_cast<int32_t>(kps::keel::gemma4::kS15CalcMaxInjectedTokens) + 2;
+    const bool need_seal_cp =
+        !engine_.can_truncate_slot_seq_len(open_seq_len + max_chain_growth, open_seq_len);
+    kps::keel::gemma4::Gemma4SlotCheckpoint open_cp{};
+    if (need_seal_cp) {
+      open_cp = engine_.save_seal_checkpoint(slot, 0u);
+    }
+
+    out.thought_chains_out.clear();
+    out.thought_chains_out.reserve(static_cast<size_t>(m_canon));
+    int32_t total_toks = 0;
+    for (int32_t m = 0; m < m_canon; ++m) {
+      if (m > 0) {
+        const int32_t cur_len = engine_.slot_seq_len(slot);
+        if (cur_len != open_seq_len) {
+          if (engine_.can_truncate_slot_seq_len(cur_len, open_seq_len)) {
+            if (!engine_.truncate_slot_seq_len(slot, open_seq_len)) {
+              out_status = 500;
+              out_err = "short-thought: failed to truncate slot KV between chains";
+              return false;
+            }
+          } else if (need_seal_cp) {
+            if (!engine_.rollback_slot(open_cp, out_err)) {
+              out_status = 500;
+              return false;
+            }
+          } else {
+            out_status = 500;
+            out_err = "short-thought: SWA ring wrapped unexpectedly between chains";
+            return false;
+          }
+        }
+      }
+      const double ch_temp = (m == 0) ? 0.0 : think_temp;
+      const uint64_t ch_seed = derive_thought_chain_seed(prompt_for_seed, m);
+      ChoiceLmRawOut ch_out;
+      if (!decode_one_thought_chain(slot, loop_passes, n_options, think_tokens, think_calc,
+                                    eot_id, eos_id, open_step_out, ch_temp, ch_seed,
+                                    transport_cancelled, ch_out, out_status, out_err)) {
+        return false;
+      }
+      const double pen = compute_thought_commit_penalty(ch_out.thought_text);
+      total_toks += ch_out.thought_tokens_used;
+      out.thought_chains_out.push_back({ch_out.raw_logits, ch_out.seat_tau, pen});
+      if (m == 0) {
+        out.raw_logits = std::move(ch_out.raw_logits);
+        out.seat_tau = ch_out.seat_tau;
+        out.last_hidden = std::move(ch_out.last_hidden);
+        out.thought_text = std::move(ch_out.thought_text);
+      }
+    }
+    out.thought_tokens_used = total_toks;
+    out.thought_applied = true;
+    out.think_chains_run = m_canon;
     out.fast_raw_logits = std::move(saved_fast_raw_logits);
     out.fast_seat_tau = saved_fast_seat_tau;
     out.fast_last_hidden = std::move(saved_fast_last_hidden);
-    std::vector<uint64_t> gen64(thought_ids.begin(), thought_ids.end());
-    out.thought_tokens_used = static_cast<int32_t>(thought_ids.size());
-    out.thought_applied = true;
-    out.thought_text = clean_sentencepiece_spaces(
-        kps::keel::detokenize_ids(archive_.tokenizer(), gen64));
     out_status = 200;
     return true;
   }
@@ -4490,7 +4813,10 @@ class NanoMmServer {
       int& out_status,
       std::string& out_err,
       bool sandwich_ask = false, int32_t think_tokens = 0, double think_margin = 0.0,
-      bool capture_l14_mean = false, bool think_calc = false) {
+      bool capture_l14_mean = false, bool think_calc = false,
+      int32_t think_chains = 1, double think_temp = 0.55,
+      std::optional<double> force_sample_temp = std::nullopt,
+      uint64_t force_sample_seed = 0u) {
     out = {};
     if (options.empty()) {
       out_status = 400;
@@ -4623,6 +4949,46 @@ class NanoMmServer {
     int32_t q_slot = -1;
     std::optional<SlotLease> q_lease;
     const bool think_active = (think_tokens > 0 && use_choice_lm);
+    const int32_t m_total = std::max(1, think_chains);
+    const int32_t m_perm =
+        (think_active && m_total >= 4 && options.size() >= 2u) ? (m_total >= 5 ? 2 : 1) : 0;
+    const int32_t m_canon = m_total - m_perm;
+    auto run_permuted_thought_chains = [&]() -> bool {
+      if (!out.thought_applied || m_perm <= 0) return true;
+      for (int32_t pi = 0; pi < m_perm; ++pi) {
+        const int32_t chain_idx = m_canon + pi;
+        const bool is_reversed = (pi + 1 == m_perm);
+        const size_t cyclic_shift = is_reversed ? 0u : (options.size() / 2u);
+        std::vector<std::pair<std::string, std::string>> perm_opts =
+            is_reversed
+                ? std::vector<std::pair<std::string, std::string>>(options.rbegin(), options.rend())
+                : rotate_options_cyclic(options, cyclic_shift);
+        ChoiceLmRawOut perm_out;
+        const uint64_t perm_seed = derive_thought_chain_seed(prompt, chain_idx);
+        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state, ask, perm_opts, media,
+                                loop_passes, transport_cancelled, perm_out, out_status, out_err,
+                                sandwich_ask, think_tokens, /*think_margin=*/0.0,
+                                /*capture_l14_mean=*/false, think_calc,
+                                /*think_chains=*/1, /*think_temp=*/0.35,
+                                /*force_sample_temp=*/0.35, /*force_sample_seed=*/perm_seed)) {
+          return false;
+        }
+        const size_t k = options.size();
+        std::vector<double> canon_raw(k, 0.0);
+        if (is_reversed) {
+          for (size_t c = 0u; c < k; ++c) canon_raw[c] = perm_out.raw_logits[k - 1u - c];
+        } else {
+          canon_raw = unrotate_vector_cyclic(perm_out.raw_logits, cyclic_shift);
+        }
+        out.thought_chains_out.push_back(
+            {std::move(canon_raw), perm_out.seat_tau,
+             compute_thought_commit_penalty(perm_out.thought_text)});
+        out.thought_tokens_used += perm_out.thought_tokens_used;
+        out.cached_tokens += perm_out.cached_tokens;
+        out.think_chains_run += 1;
+      }
+      return true;
+    };
     const size_t hoisted_len =
         (!capture_l14_mean && allow_shared_cache && media.payloads.empty() &&
          !engine_.arch().bidirectional_full && !engine_.has_choice_span() && !engine_.has_xval_num())
@@ -4673,7 +5039,8 @@ class NanoMmServer {
       if (think_active) {
         thought_ok = apply_short_thought(
             q_slot, loop_passes, options.size(), think_tokens, think_margin,
-            transport_cancelled, fwd, out, out_status, out_err, think_calc);
+            transport_cancelled, fwd, out, out_status, out_err, think_calc,
+            m_canon, think_temp, prompt, force_sample_temp, force_sample_seed);
       }
       std::string rerr;
       if (!engine_.rollback_slot(prefix_cp, rerr)) {
@@ -4683,7 +5050,10 @@ class NanoMmServer {
         slot_states_[static_cast<size_t>(q_slot)].seq_len = engine_.slot_seq_len(q_slot);
       }
       q_lease.reset();
-      if (think_active) return thought_ok;
+      if (think_active) {
+        if (!thought_ok) return false;
+        return run_permuted_thought_chains();
+      }
     } else {
       if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseq, qitems,
                                         loop_passes, !use_choice_lm, use_choice_lm,
@@ -4700,14 +5070,16 @@ class NanoMmServer {
         // slot is restored/cleared below before returning.
         const bool thought_ok = apply_short_thought(
             q_slot, loop_passes, options.size(), think_tokens, think_margin,
-            transport_cancelled, fwd, out, out_status, out_err, think_calc);
+            transport_cancelled, fwd, out, out_status, out_err, think_calc,
+            m_canon, think_temp, prompt, force_sample_temp, force_sample_seed);
         if (!allow_shared_cache) {
           clear_ephemeral_slot(q_slot);
         } else {
           (void)rollback_slot_safe(q_slot, scope.scope_id);
         }
         q_lease.reset();
-        return thought_ok;
+        if (!thought_ok) return false;
+        return run_permuted_thought_chains();
       }
       if (!allow_shared_cache) {
         clear_ephemeral_slot(q_slot);
@@ -5035,6 +5407,8 @@ class NanoMmServer {
     int32_t think_tokens{0};
     double think_margin{0.0};
     bool think_calc{false};
+    int32_t think_chains{1};
+    double think_temp{0.55};
   };
 
   // Evaluates N choice_lm items in a single /v1/decide or /v1/advise request by partitioning
@@ -5400,15 +5774,11 @@ class NanoMmServer {
     }
     // System-1.5 short-thought overrides (seeded from config, per-request override).
     // think_tokens == 0 keeps the fast T=1 path bit-for-bit untouched.
-    int32_t req_think_tokens = cfg_.default_think_tokens;
-    double req_think_margin = cfg_.default_think_margin;
-    double req_think_logpool_w = cfg_.default_think_logpool_w;
-    bool req_think_calc = cfg_.default_think_calc;
+    ThinkParams req_think = default_think_params();
     {
       int tk_status = 200;
       std::string tk_err;
-      if (!parse_think_params(root, req_think_tokens, req_think_margin, req_think_logpool_w,
-                              req_think_calc, tk_status, tk_err)) {
+      if (!parse_think_params(root, req_think, tk_status, tk_err)) {
         return error_result(tk_status, tk_err, "invalid_request_error");
       }
     }
@@ -5741,7 +6111,8 @@ class NanoMmServer {
             pairs.emplace_back(label, glosses[i]);
           }
           std::string eff_ask = pq.ask;
-          if (req_w2.fewshot_zs_fuse > 0.0) {
+          if (req_w2.fewshot_zs_fuse > 0.0 ||
+              (req_w2.duel_top2_margin > 0.0 && pq.keys.size() >= 3u)) {
             pq.fs_split = extract_fewshot_context(eff_state, eff_ask);
           }
           (void)hoist_fewshot_examples_to_prefix(eff_state, eff_ask);
@@ -5749,7 +6120,8 @@ class NanoMmServer {
               cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
           pq.eff_perms = resolve_effective_choice_perms(req_choice_perms, pq.keys.size());
           if ((req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0) ||
-              (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found)) {
+              (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found) ||
+              (req_w2.duel_top2_margin > 0.0 && pq.keys.size() >= 3u)) {
             pq.pairs_orig = pairs;
           }
           if (pq.eff_perms <= 1u) {
@@ -5759,9 +6131,11 @@ class NanoMmServer {
             batch_items.push_back(
                 {std::move(eff_state), std::move(eff_ask), std::move(pairs), eff_sandwich});
             if (pq.qtype == "choice") {
-              batch_items.back().think_tokens = req_think_tokens;
-              batch_items.back().think_margin = req_think_margin;
-              batch_items.back().think_calc = req_think_calc;
+              batch_items.back().think_tokens = req_think.tokens;
+              batch_items.back().think_margin = req_think.margin;
+              batch_items.back().think_calc = req_think.calc;
+              batch_items.back().think_chains = req_think.chains;
+              batch_items.back().think_temp = req_think.temp;
             }
           } else {
             pq.kind = PrepKind::ChoiceDirectPerms;
@@ -5902,7 +6276,8 @@ class NanoMmServer {
                                   loop_passes, http_req.transport_cancelled, batch_outs[bi], est,
                                   eerr, batch_items[bi].sandwich_ask,
                                   batch_items[bi].think_tokens, batch_items[bi].think_margin,
-                                  /*capture_l14_mean=*/false, batch_items[bi].think_calc)) {
+                                  /*capture_l14_mean=*/false, batch_items[bi].think_calc,
+                                  batch_items[bi].think_chains, batch_items[bi].think_temp)) {
             if (est == 503) return busy_result();
             return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
           }
@@ -5914,6 +6289,8 @@ class NanoMmServer {
         return error_result(est, eerr, est == 499 ? "request_cancelled" : "engine_error");
       }
     }
+
+    int32_t extra_thought_tokens = 0;
 
     // Pass 3: Render answers in exact question order with identical calibration & substrates.
     for (const auto& pq : prep_qs) {
@@ -5943,6 +6320,7 @@ class NanoMmServer {
         bool rev_avg_applied = false;
         bool fewshot_debias_applied = false;
         bool think_logpool_applied = false;
+        bool duel_top2_applied = false;
         TttSupportBranch ttt_branch;
 
         if (pq.kind == PrepKind::ChoiceProfileRoute) {
@@ -5991,8 +6369,51 @@ class NanoMmServer {
           const auto& c_out = batch_outs[pq.batch_start];
           const auto& orig_item = batch_items[pq.batch_start];
           total_cached += c_out.cached_tokens;
+          const bool has_multichain_s15 =
+              (c_out.thought_applied && c_out.think_chains_run > 1 &&
+               c_out.thought_chains_out.size() >= 2u);
+          auto compute_s15_mixture_probs = [&](std::vector<double>& out_p_s15) {
+            const size_t k = pq.keys.size();
+            out_p_s15.assign(k, 0.0);
+            double sum_w = 0.0;
+            std::vector<double> ws;
+            ws.reserve(c_out.thought_chains_out.size());
+            for (const auto& ch : c_out.thought_chains_out) {
+              const double w = std::exp(-2.0 * ch.commit_penalty);
+              ws.push_back(w);
+              sum_w += w;
+            }
+            const double inv_sum_w =
+                (sum_w > 0.0) ? (1.0 / sum_w) : (1.0 / static_cast<double>(ws.size()));
+            for (size_t ci = 0u; ci < c_out.thought_chains_out.size(); ++ci) {
+              const auto& ch = c_out.thought_chains_out[ci];
+              const double w_norm = ws[ci] * inv_sum_w;
+              const double t_seat_c = choice_lm_seat_temp(ch.seat_tau, "choice");
+              const double t_eff_c = std::max(pq.t_call.value_or(t_seat_c), 1e-3);
+              std::vector<double> z_c(k, 0.0);
+              for (size_t i = 0u; i < k; ++i) {
+                double z = ch.raw_logits[i] / t_eff_c;
+                if (pq.legacy_route) {
+                  if (const auto bonus = route_profile_.score_entry_legacy(
+                          route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
+                    z += *bonus / t_eff_c;
+                  }
+                }
+                z_c[i] = z;
+              }
+              const auto p_c = softmax_f64(z_c);
+              for (size_t i = 0u; i < k; ++i) {
+                out_p_s15[i] += w_norm * p_c[i];
+              }
+            }
+            double sp = 0.0;
+            for (double v : out_p_s15) sp += v;
+            if (sp > 0.0) {
+              for (double& v : out_p_s15) v /= sp;
+            }
+          };
           const bool do_think_logpool =
-              (c_out.thought_applied && req_think_logpool_w > 0.0 &&
+              (c_out.thought_applied && req_think.logpool_w > 0.0 &&
                c_out.fast_raw_logits.size() == pq.keys.size());
           const std::vector<double>& base_raw_logits =
               do_think_logpool ? c_out.fast_raw_logits : c_out.raw_logits;
@@ -6006,17 +6427,24 @@ class NanoMmServer {
           std::vector<double> raw_comb = base_raw_logits;
           std::vector<double> logits;
           logits.reserve(pq.keys.size());
-          for (size_t i = 0; i < pq.keys.size(); ++i) {
-            double z = raw_comb[i] / t_eff;
-            if (pq.legacy_route) {
-              if (const auto bonus = route_profile_.score_entry_legacy(
-                      route_profile_.resolve_option_legacy(pq.keys[i]), base_last_hidden)) {
-                z += *bonus / t_eff;
-              }
+          if (has_multichain_s15 && !do_think_logpool) {
+            compute_s15_mixture_probs(probs);
+            for (size_t i = 0u; i < pq.keys.size(); ++i) {
+              logits.push_back(std::log(std::max(probs[i], 1e-12)));
             }
-            logits.push_back(z);
+          } else {
+            for (size_t i = 0; i < pq.keys.size(); ++i) {
+              double z = raw_comb[i] / t_eff;
+              if (pq.legacy_route) {
+                if (const auto bonus = route_profile_.score_entry_legacy(
+                        route_profile_.resolve_option_legacy(pq.keys[i]), base_last_hidden)) {
+                  z += *bonus / t_eff;
+                }
+              }
+              logits.push_back(z);
+            }
+            probs = softmax_f64(logits);
           }
-          probs = softmax_f64(logits);
 
           // Selective T=1 option-reversal averaging when margin is narrow.
           if (pq.keys.size() >= 2u && req_w2.choice_rev_margin > 0.0 &&
@@ -6097,25 +6525,36 @@ class NanoMmServer {
           }
 
           // Rung-3 T=1 / System-1.5 log-pool: combine centered log-probs of the T=1 (or TTT-Support)
-          // readout z_t1 and the post-thought S1.5 readout z_s15.
+          // readout z_t1 and the post-thought S1.5 readout z_s15 (single chain or Bayesian mixture).
           if (do_think_logpool) {
-            const double t_seat_s15 = choice_lm_seat_temp(c_out.seat_tau, "choice");
-            const double t_eff_s15 = std::max(pq.t_call.value_or(t_seat_s15), 1e-3);
-            std::vector<double> s15_logits;
-            s15_logits.reserve(pq.keys.size());
-            for (size_t i = 0u; i < pq.keys.size(); ++i) {
-              double z = c_out.raw_logits[i] / t_eff_s15;
-              if (pq.legacy_route) {
-                if (const auto bonus = route_profile_.score_entry_legacy(
-                        route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
-                  z += *bonus / t_eff_s15;
-                }
+            std::vector<double> z_s15;
+            if (has_multichain_s15) {
+              std::vector<double> p_s15;
+              compute_s15_mixture_probs(p_s15);
+              std::vector<double> log_p_s15(pq.keys.size(), 0.0);
+              for (size_t i = 0u; i < pq.keys.size(); ++i) {
+                log_p_s15[i] = std::log(std::max(p_s15[i], 1e-12));
               }
-              s15_logits.push_back(z);
+              z_s15 = center_f64(std::move(log_p_s15));
+            } else {
+              const double t_seat_s15 = choice_lm_seat_temp(c_out.seat_tau, "choice");
+              const double t_eff_s15 = std::max(pq.t_call.value_or(t_seat_s15), 1e-3);
+              std::vector<double> s15_logits;
+              s15_logits.reserve(pq.keys.size());
+              for (size_t i = 0u; i < pq.keys.size(); ++i) {
+                double z = c_out.raw_logits[i] / t_eff_s15;
+                if (pq.legacy_route) {
+                  if (const auto bonus = route_profile_.score_entry_legacy(
+                          route_profile_.resolve_option_legacy(pq.keys[i]), c_out.last_hidden)) {
+                    z += *bonus / t_eff_s15;
+                  }
+                }
+                s15_logits.push_back(z);
+              }
+              z_s15 = center_f64(log_softmax_f64(s15_logits));
             }
             const auto z_t1 = center_f64(log_softmax_f64(logits));
-            const auto z_s15 = center_f64(log_softmax_f64(s15_logits));
-            const double w = req_think_logpool_w;
+            const double w = req_think.logpool_w;
             for (size_t i = 0u; i < logits.size(); ++i) {
               logits[i] = (1.0 - w) * z_t1[i] + w * z_s15[i];
             }
@@ -6204,6 +6643,112 @@ class NanoMmServer {
           perm_agree_rate = agg.perm_agree_rate;
         }
 
+        // Narrow-margin symmetric AB + BA pruned top-2 counterfactual duel (K >= 3).
+        if ((pq.kind == PrepKind::ChoiceDirectSingle || pq.kind == PrepKind::ChoiceDirectPerms) &&
+            pq.keys.size() >= 3u && req_w2.duel_top2_margin > 0.0 &&
+            probs.size() == pq.keys.size()) {
+          size_t c1 = 0u;
+          for (size_t i = 1u; i < probs.size(); ++i) {
+            if (probs[i] > probs[c1]) c1 = i;
+          }
+          size_t c2 = (c1 == 0u) ? 1u : 0u;
+          for (size_t i = 0u; i < probs.size(); ++i) {
+            if (i != c1 && probs[i] > probs[c2]) c2 = i;
+          }
+          if (probs[c1] - probs[c2] < req_w2.duel_top2_margin) {
+            const auto& orig_item = batch_items[pq.batch_start];
+            const auto& orig_pairs = pq.pairs_orig.empty() ? orig_item.options : pq.pairs_orig;
+            const int32_t duel_think_tokens =
+                (req_think.tokens > 0 && pq.qtype == "choice")
+                    ? std::min(req_think.tokens, 40)
+                    : 0;
+            auto eval_duel_dir = [&](size_t first_idx, size_t second_idx,
+                                     std::array<double, 2>& out_p, int& d_st,
+                                     std::string& d_err) -> bool {
+              std::string duel_state;
+              std::string duel_ask;
+              build_pruned_duel_inputs(pq.fs_split, orig_item.state, orig_item.ask, pq.keys,
+                                       first_idx, second_idx, duel_state, duel_ask);
+              const std::vector<std::pair<std::string, std::string>> duel_opts = {
+                  orig_pairs[first_idx], orig_pairs[second_idx]};
+              const bool duel_sandwich = should_sandwich_ask(
+                  cfg_.sandwich_ask, req_sandwich_ask, duel_state, !parsed_media.payloads.empty());
+              ChoiceLmRawOut d_out;
+              if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, duel_state, duel_ask,
+                                      duel_opts, parsed_media, loop_passes,
+                                      http_req.transport_cancelled, d_out, d_st, d_err,
+                                      duel_sandwich, duel_think_tokens, /*think_margin=*/0.0,
+                                      /*capture_l14_mean=*/false, req_think.calc,
+                                      /*think_chains=*/1, req_think.temp)) {
+                return false;
+              }
+              total_cached += d_out.cached_tokens;
+              extra_thought_tokens += d_out.thought_tokens_used;
+              const auto score_pair = [&](const std::vector<double>& raw_l, double stau,
+                                          const std::vector<float>& hid) {
+                const double ts = choice_lm_seat_temp(stau, "choice");
+                const double te = std::max(pq.t_call.value_or(ts), 1e-3);
+                const size_t idxs[2] = {first_idx, second_idx};
+                std::vector<double> z(2u, 0.0);
+                for (size_t j = 0u; j < 2u; ++j) {
+                  z[j] = raw_l[j] / te;
+                  if (pq.legacy_route) {
+                    if (const auto bonus = route_profile_.score_entry_legacy(
+                            route_profile_.resolve_option_legacy(pq.keys[idxs[j]]), hid)) {
+                      z[j] += *bonus / te;
+                    }
+                  }
+                }
+                return z;
+              };
+              std::vector<double> z_d =
+                  score_pair(d_out.raw_logits, d_out.seat_tau, d_out.last_hidden);
+              if (d_out.thought_applied && req_think.logpool_w > 0.0 &&
+                  d_out.fast_raw_logits.size() == 2u) {
+                const auto z_fast = center_f64(log_softmax_f64(score_pair(
+                    d_out.fast_raw_logits, d_out.fast_seat_tau, d_out.fast_last_hidden)));
+                const auto z_s15 = center_f64(log_softmax_f64(z_d));
+                const double w = req_think.logpool_w;
+                z_d[0] = (1.0 - w) * z_fast[0] + w * z_s15[0];
+                z_d[1] = (1.0 - w) * z_fast[1] + w * z_s15[1];
+              }
+              const auto p2 = softmax_f64(z_d);
+              out_p = {p2[0], p2[1]};
+              return true;
+            };
+
+            std::array<double, 2> p_ab{0.5, 0.5};
+            std::array<double, 2> p_ba{0.5, 0.5};
+            int d_st = 200;
+            std::string d_err;
+            if (!eval_duel_dir(c1, c2, p_ab, d_st, d_err) ||
+                !eval_duel_dir(c2, c1, p_ba, d_st, d_err)) {
+              if (d_st == 503) return busy_result();
+              return error_result(d_st, d_err,
+                                  d_st == 499 ? "request_cancelled" : "engine_error");
+            }
+            const double lo_ab =
+                std::log(std::max(p_ab[0], 1e-12)) - std::log(std::max(p_ab[1], 1e-12));
+            const double lo_ba =
+                std::log(std::max(p_ba[1], 1e-12)) - std::log(std::max(p_ba[0], 1e-12));
+            const double delta_12 = 0.5 * (lo_ab + lo_ba);
+            const double lo_p1 =
+                std::log(std::max(probs[c1], 1e-12)) - std::log(std::max(probs[c2], 1e-12));
+            const double lo_blend = 0.5 * lo_p1 + 0.5 * delta_12;
+            const double s1 = (lo_blend >= 0.0)
+                                  ? (1.0 / (1.0 + std::exp(-lo_blend)))
+                                  : (std::exp(lo_blend) / (1.0 + std::exp(lo_blend)));
+            const double mass = probs[c1] + probs[c2];
+            probs[c1] = mass * s1;
+            probs[c2] = mass * (1.0 - s1);
+            best_i = 0u;
+            for (size_t i = 1u; i < probs.size(); ++i) {
+              if (probs[i] > probs[best_i]) best_i = i;
+            }
+            duel_top2_applied = true;
+          }
+        }
+
         const double best_p = std::max(probs[best_i], 0.0);
         const double sure = competing_log_odds(probs);
 
@@ -6241,6 +6786,16 @@ class NanoMmServer {
         }
         if (think_logpool_applied) {
           answers_json += ",\"think_logpool_applied\":true";
+        }
+        if (pq.kind == PrepKind::ChoiceDirectSingle &&
+            pq.batch_start < batch_outs.size() &&
+            batch_outs[pq.batch_start].thought_applied &&
+            batch_outs[pq.batch_start].think_chains_run > 1) {
+          answers_json += ",\"think_chains_run\":" +
+                          std::to_string(batch_outs[pq.batch_start].think_chains_run);
+        }
+        if (duel_top2_applied) {
+          answers_json += ",\"duel_top2_applied\":true";
         }
         if (profile_route) {
           answers_json += ",\"profile_route\":true,\"profile_attr\":" +
@@ -6395,7 +6950,7 @@ class NanoMmServer {
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
-    int32_t total_thought_tokens = 0;
+    int32_t total_thought_tokens = extra_thought_tokens;
     for (const auto& bo : batch_outs) total_thought_tokens += bo.thought_tokens_used;
     std::string resp = "{\"answers\":" + answers_json +
                        ",\"usage\":{\"input_tokens\":" +
