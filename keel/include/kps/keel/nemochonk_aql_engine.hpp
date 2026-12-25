@@ -4466,12 +4466,13 @@ class NemoChonkAqlEngine {
     carve(ns * D * sizeof(float), sc_.mtp_res_off);
     carve(std::max<size_t>(M, multi_slots_ptr_cap_) * sizeof(int32_t), sc_.argmax_off);
     carve(static_cast<size_t>(kMaxVerifyW) * sizeof(int32_t), sc_.mtp_chain_toks_off);
-    carve(multi_slots_ptr_cap_ * sizeof(float), sc_.minp_deltas_off);
-    carve(multi_slots_ptr_cap_ * sizeof(int32_t), sc_.minp_cnt_off);
-    carve(multi_slots_ptr_cap_ * sizeof(int32_t), sc_.minp_ovf_off);
-    carve(multi_slots_ptr_cap_ * sizeof(float), sc_.minp_max_off);
-    carve(multi_slots_ptr_cap_ * static_cast<size_t>(kMinpMaxCands) * sizeof(int32_t), sc_.minp_ids_off);
-    carve(multi_slots_ptr_cap_ * static_cast<size_t>(kMinpMaxCands) * sizeof(float), sc_.minp_logits_off);
+    const size_t minp_rows_cap = std::max<size_t>(multi_slots_ptr_cap_, 8u);
+    carve(minp_rows_cap * sizeof(float), sc_.minp_deltas_off);
+    carve(minp_rows_cap * sizeof(int32_t), sc_.minp_cnt_off);
+    carve(minp_rows_cap * sizeof(int32_t), sc_.minp_ovf_off);
+    carve(minp_rows_cap * sizeof(float), sc_.minp_max_off);
+    carve(minp_rows_cap * static_cast<size_t>(kMinpMaxCands) * sizeof(int32_t), sc_.minp_ids_off);
+    carve(minp_rows_cap * static_cast<size_t>(kMinpMaxCands) * sizeof(float), sc_.minp_logits_off);
 
     if (!kfd_->alloc_coherent_uma(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
     const size_t min_logits =
@@ -6948,7 +6949,9 @@ class NemoChonkAqlEngine {
         const uint64_t out_margin_va = sl_scratch_buf_.va + sl_out_margin_off_;
         const uint64_t force_ids_va = sc_va(sc_.tok_off);
         const int32_t n_force = std::min<int32_t>(M, kLmHeadMaxForceIds);
-        const bool use_1b2b = (opts_.lm_head_shortlist_mode != MuseLmHeadShortlistMode::TwoBit);
+        const bool use_1b2b =
+            (opts_.lm_head_shortlist_mode == MuseLmHeadShortlistMode::OneTwoBit) ||
+            (opts_.lm_head_shortlist_mode == MuseLmHeadShortlistMode::Auto && n_logit_rows <= 5);
         if (use_1b2b) {
           const int32_t n_k1 = std::min(V, sl_k1_);
           if (!emit(k_.lm_head_1b_score_m8, static_cast<uint32_t>((V + 3) / 4), 1, 1, 128, 1, 1,

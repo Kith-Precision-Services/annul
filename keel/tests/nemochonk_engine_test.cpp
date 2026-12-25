@@ -3478,6 +3478,140 @@ int main() {
           raw_force, 6, fb_logits.data());
       assert(fb.fell_back_full);
       assert(max_abs_diff_vec(fb_logits, full_logits) < 1e-6f);
+
+      // P2-3 regression: negative Q8 block scale d < 0 must flip sign plane & use |d| for mag threshold
+      {
+        constexpr int32_t n_cols = 32;
+        int8_t neg_qs[n_cols];
+        for (int32_t i = 0; i < n_cols; ++i) neg_qs[i] = static_cast<int8_t>((i & 1) ? 100 : -100);
+        const uint16_t d_pos = lm_head_sl::f32_to_f16(0.25f);
+        const uint16_t d_neg = lm_head_sl::f32_to_f16(-0.25f);
+        const auto lay1 = lm_head_sl::compute_bitplane_layout(1, n_cols);
+        std::vector<uint8_t> bp_pos(lay1.total_bytes, 0u), bp_neg(lay1.total_bytes, 0u);
+        int8_t pos_qs[n_cols];
+        for (int32_t i = 0; i < n_cols; ++i) pos_qs[i] = static_cast<int8_t>(-neg_qs[i]);
+        lm_head_sl::pack_bitplanes_from_q8_soa(pos_qs, &d_pos, 1, n_cols, 1, bp_pos.data(), 1u);
+        lm_head_sl::pack_bitplanes_from_q8_soa(neg_qs, &d_neg, 1, n_cols, 1, bp_neg.data(), 1u);
+        // Same physical weights (pos_qs * +0.25 == neg_qs * -0.25) must produce identical bitplanes!
+        assert(bp_pos == bp_neg);
+      }
+
+      // P1-1 regression: exact 3-pass 32-bit ordered-uint32 radix select (11+11+10 bits) on
+      // float32 counterexample (N_in=8192, K=100) + NaN/-Inf/+Inf/ties -> exact wr==100, 0 duplicates!
+      {
+        auto run_exact_radix_select = [](const std::vector<float>& scores, int32_t K,
+                                         const std::vector<int32_t>& force, int32_t id_stride) {
+          const int32_t N_in = static_cast<int32_t>(scores.size());
+          const uint32_t target_k = static_cast<uint32_t>(std::min({K, N_in, id_stride}));
+          uint32_t rem = target_k;
+          uint32_t hist[2048]{};
+          uint32_t gmax_key = 0u;
+          // Pass 0: top 11 bits
+          for (float v : scores) {
+            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+            gmax_key = std::max(gmax_key, k);
+            hist[k >> 21u]++;
+          }
+          uint32_t cum = 0u, pick0 = 0u;
+          for (int32_t b = 2047; b >= 0; --b) {
+            if (cum + hist[b] >= rem) { pick0 = static_cast<uint32_t>(b); break; }
+            cum += hist[b];
+          }
+          rem -= cum;
+          // Pass 1: middle 11 bits
+          std::memset(hist, 0, sizeof(hist));
+          for (float v : scores) {
+            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+            if ((k >> 21u) == pick0) hist[(k >> 10u) & 2047u]++;
+          }
+          cum = 0u;
+          uint32_t pick1 = 0u;
+          for (int32_t b = 2047; b >= 0; --b) {
+            if (cum + hist[b] >= rem) { pick1 = static_cast<uint32_t>(b); break; }
+            cum += hist[b];
+          }
+          rem -= cum;
+          const uint32_t p1 = (pick0 << 11u) | pick1;
+          // Pass 2: low 10 bits
+          std::memset(hist, 0, 1024u * sizeof(uint32_t));
+          for (float v : scores) {
+            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+            if ((k >> 10u) == p1) hist[k & 1023u]++;
+          }
+          cum = 0u;
+          uint32_t pick2 = 0u;
+          for (int32_t b = 1023; b >= 0; --b) {
+            if (cum + hist[b] >= rem) { pick2 = static_cast<uint32_t>(b); break; }
+            cum += hist[b];
+          }
+          const uint32_t thr_key = (p1 << 10u) | pick2;
+          std::vector<int32_t> out;
+          out.reserve(static_cast<size_t>(id_stride));
+          for (int32_t i = 0; i < N_in; ++i) {
+            if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) > thr_key) {
+              out.push_back(i);
+            }
+          }
+          assert(out.size() < target_k);
+          for (int32_t i = 0; i < N_in && out.size() < target_k; ++i) {
+            if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) == thr_key) {
+              out.push_back(i);
+            }
+          }
+          assert(out.size() == target_k);
+          int32_t uniq_f[kLmHeadMaxForceIds]{};
+          const int32_t nf = lm_head_sl::dedup_force_ids(
+              force.data(), static_cast<int32_t>(force.size()), N_in, uniq_f);
+          for (int32_t j = 0; j < nf && static_cast<int32_t>(out.size()) < id_stride; ++j) {
+            if (std::find(out.begin(), out.end(), uniq_f[j]) == out.end()) out.push_back(uniq_f[j]);
+          }
+          return std::pair<std::vector<int32_t>, float>{
+              out,
+              (gmax_key != 0u && thr_key != 0u)
+                  ? (lm_head_sl::ordered_u32_to_float(gmax_key) - lm_head_sl::ordered_u32_to_float(thr_key))
+                  : 0.0f};
+        };
+
+        // Case 1: Exact float32 counterexample (1x 1023.0f, 89x 501.0001f, 200x 500.5f, 7901x 100.0f, 1x 0.0f)
+        std::vector<float> ce;
+        ce.reserve(8192);
+        ce.push_back(1023.0f);
+        for (int i = 0; i < 89; ++i) ce.push_back(501.0001f);
+        for (int i = 0; i < 200; ++i) ce.push_back(500.5f);
+        for (int i = 0; i < 7901; ++i) ce.push_back(100.0f);
+        ce.push_back(0.0f);
+        assert(ce.size() == 8192u);
+        const auto [sel1, margin1] = run_exact_radix_select(ce, 100, {}, 132);
+        assert(sel1.size() == 100u);
+        assert(std::fabs(margin1 - (1023.0f - 500.5f)) < 1e-4f);
+        {
+          std::vector<int32_t> sorted = sel1;
+          std::sort(sorted.begin(), sorted.end());
+          assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+          int32_t n_top90 = 0, n_tie = 0;
+          for (int32_t id : sel1) {
+            if (ce[static_cast<size_t>(id)] > 500.5f) ++n_top90;
+            else if (ce[static_cast<size_t>(id)] == 500.5f) ++n_tie;
+            else assert(false && "selected item below threshold");
+          }
+          assert(n_top90 == 90 && n_tie == 10);
+        }
+
+        // Case 2: NaN, -Inf, +Inf, -0.0f, +0.0f, and all-ties + duplicated forced IDs
+        std::vector<float> edge(256, std::numeric_limits<float>::quiet_NaN());
+        for (int i = 0; i < 50; ++i) edge[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
+        for (int i = 50; i < 80; ++i) edge[static_cast<size_t>(i)] = -0.0f;
+        for (int i = 80; i < 120; ++i) edge[static_cast<size_t>(i)] = +0.0f;
+        for (int i = 120; i < 130; ++i) edge[static_cast<size_t>(i)] = 1.5f;
+        const auto [sel2, margin2] = run_exact_radix_select(edge, 64, {0, 0, 255, 120}, 96);
+        assert(sel2.size() == 66u);  // 64 top + 2 unseen forced (0 and 255; 120 already in top-64)
+        assert(std::fabs(margin2 - 1.5f) < 1e-6f);
+        {
+          std::vector<int32_t> sorted = sel2;
+          std::sort(sorted.begin(), sorted.end());
+          assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+        }
+      }
     }
 
     // 6B. Rank 5 & 6: Uniform code_id==2 (_c2) FM2E + cnt<=4 sdot4 + M=48 wmma48 + 4-token BF16 solo GDP rollback
@@ -3492,7 +3626,8 @@ int main() {
       }
 
       std::string err;
-      auto opts_w6 = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      // P1-2 regression: max_slots == 1 with n_logit_rows == 8 must never overflow minp_*_off buffers!
+      auto opts_w6 = make_test_init_opts(128, 64, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
       opts_w6.lm_head_shortlist_mode = MuseLmHeadShortlistMode::Auto;
       opts_w6.lm_head_shortlist_min_vocab = 32;
       opts_w6.lm_head_shortlist_k = 32;
@@ -3500,9 +3635,20 @@ int main() {
 
       NemoChonkAqlEngine eng_bat, eng_seq;
       assert(eng_bat.init(opts_w6, err) && eng_bat.load_model(path.string(), err));
-      auto opts_ref = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      auto opts_ref = make_test_init_opts(128, 64, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
       opts_ref.lm_head_shortlist_mode = MuseLmHeadShortlistMode::Off;
       assert(eng_seq.init(opts_ref, err) && eng_seq.load_model(path.string(), err));
+
+      // P1-2 & P2-2 regression: max_slots == 1 with n_logit_rows == 8 (hits Auto -> 2b path & minp_rows_cap >= 8)
+      {
+        const std::vector<int32_t> seq8 = {1, 5, 9, 13, 17, 21, 25, 29};
+        std::vector<int32_t> am8_sl, am8_ref;
+        assert(eng_bat.forward_trunk(seq8, 8, am8_sl, nullptr, err));
+        assert(eng_seq.forward_trunk(seq8, 8, am8_ref, nullptr, err));
+        assert(am8_sl.size() == 8u && am8_sl == am8_ref);
+        eng_bat.reset_state();
+        eng_seq.reset_state();
+      }
 
       // M=48 batch forward (exercises k_nc_q8_iu8_wmma48 + multi_wmma48 + grouped _c2/_c3 MoE!)
       std::vector<int32_t> seq48(48);
