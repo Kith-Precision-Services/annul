@@ -96,9 +96,12 @@ struct CliOptions {
   bool kv_quant_set{false};
   std::string solospec_adapter_path;
   std::string solospec_litetree_path;
+  std::string mtp_lora_path;
+  std::string mtp_override_path;
   int32_t solospec_block{0};
   int32_t solospec_verify{0};
   int32_t solospec_max_batch{32};
+  int32_t solospec_spine_cap{0};  // 0=auto/unbounded, -1=off, 1..15=max tree depth
   int32_t solospec_tree_override{-1};  // -1 = auto, 0 = chain, 1 = tree
   bool ink_prompt_reuse{false};
   bool adaptive_b4{false};
@@ -132,13 +135,16 @@ void print_usage(const char* argv0) {
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
       << "  --mtp-depth <0..3>        Built-in MTP draft depth for single-slot greedy (default: 3; 0 disables)\n"
+      << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
+      << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
       << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
       << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
-      << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors\n"
+      << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors (alias: --mtp-litetree)\n"
       << "  --solospec-block <2..16>       SoloSpec draft block width (default: 0 = adapter config)\n"
       << "  --solospec-verify <2..16>      SoloSpec verify tree/chain width (default: 0 = adapter config)\n"
       << "  --solospec-max-batch <1..64>   Max concurrent decode lanes using SoloSpec (default: 32)\n"
+      << "  --solospec-spine-cap <N>       Tree depth cap -1..15 (0=unbounded, -1=off; alias: --tree-spine-depth)\n"
       << "  --solospec-chain               Force linear chain verification\n"
       << "  --solospec-tree                Force best-first tree verification\n"
       << "  --ink-prompt-reuse             Verify matched prompt spans before neural drafting\n"
@@ -279,14 +285,29 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.warm_mtp_max_tokens = static_cast<int32_t>(n);
     } else if (arg == "--no-warm-mtp") {
       opts.warm_mtp = false;
+    } else if (arg == "--mtp-override") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.mtp_override_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--mtp-lora") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.mtp_lora_path = (v == "off") ? std::string() : std::string(v);
     } else if (arg == "--solospec-adapter") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.solospec_adapter_path = (v == "off") ? std::string() : std::string(v);
-    } else if (arg == "--solospec-litetree") {
+    } else if (arg == "--solospec-litetree" || arg == "--mtp-litetree") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.solospec_litetree_path = std::string(v);
+    } else if (arg == "--solospec-spine-cap" || arg == "--tree-spine-depth") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < -1 || n > 15) {
+        err = "invalid --solospec-spine-cap (-1..15)";
+        return false;
+      }
+      opts.solospec_spine_cap = static_cast<int32_t>(n);
     } else if (arg == "--solospec-block") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -2386,8 +2407,11 @@ class NanoScheduler {
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
+        << ",\"mtp_override\":" << (engine_.has_mtp_override() ? "true" : "false")
+        << ",\"mtp_lora\":" << (engine_.has_mtp_lora() ? "true" : "false")
         << ",\"solospec\":" << (engine_.has_solospec_adapter() ? "true" : "false")
         << ",\"solospec_litetree\":" << (engine_.has_solospec_litetree() ? "true" : "false")
+        << ",\"solospec_spine_cap\":" << opts_.solospec_spine_cap
         << ",\"solospec_block\":" << (engine_.has_solospec_adapter() ? eff_solospec_block(1) : 0)
         << ",\"solospec_verify\":" << (engine_.has_solospec_adapter() ? eff_solospec_verify(1) : 0)
         << ",\"solospec_max_batch\":" << opts_.solospec_max_batch
@@ -2470,8 +2494,11 @@ class NanoScheduler {
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
         << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
         << ",\"mtp_with_sampling\":" << (engine_.has_mtp() ? "true" : "false")
+        << ",\"mtp_override\":" << (engine_.has_mtp_override() ? "true" : "false")
+        << ",\"mtp_lora\":" << (engine_.has_mtp_lora() ? "true" : "false")
         << ",\"mtp_batched\":" << (engine_.supports_batched_mtp() ? "true" : "false")
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
+        << ",\"solospec_spine_cap\":" << opts_.solospec_spine_cap
         << ",\"solospec_with_sampling\":true"
         << ",\"elastic_kv\":" << (engine_.elastic_kv_enabled() ? "true" : "false") << "}";
     return oss.str();
@@ -2955,7 +2982,8 @@ class NanoScheduler {
                   s.next_tok, base_pos, eff_verify, dcands, plan, s.tree_scratch,
                   engine_.solospec_litetree(), nullptr, V,
                   need_draft_h ? draft_h.data() : nullptr, engine_.arch().dim,
-                  hedge, emb_lk, use_b4 ? &s.b4_costs : nullptr)) {
+                  hedge, emb_lk, use_b4 ? &s.b4_costs : nullptr,
+                  opts_.solospec_spine_cap > 0 ? opts_.solospec_spine_cap : 0)) {
             err = "build_verify_tree_fast failed";
             return false;
           }
@@ -4738,9 +4766,16 @@ int run_self_test() {
     {
       CliOptions o_mb{};
       std::string e_mb;
-      const char* argv_mb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-batch-depth", "2"};
-      if (!check(parse_cli(5, const_cast<char**>(argv_mb), o_mb, e_mb) && o_mb.mtp_batch_depth == 2,
-                 "--mtp-batch-depth parses cleanly")) return 1;
+      const char* argv_mb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-batch-depth", "2",
+                               "--mtp-override", "/tmp/blk40.safetensors", "--mtp-lora", "/tmp/ml",
+                               "--mtp-litetree", "/tmp/mlt.safetensors", "--solospec-spine-cap", "4"};
+      if (!check(parse_cli(13, const_cast<char**>(argv_mb), o_mb, e_mb) &&
+                     o_mb.mtp_batch_depth == 2 &&
+                     o_mb.mtp_override_path == "/tmp/blk40.safetensors" &&
+                     o_mb.mtp_lora_path == "/tmp/ml" &&
+                     o_mb.solospec_litetree_path == "/tmp/mlt.safetensors" &&
+                     o_mb.solospec_spine_cap == 4,
+                 "--mtp-batch-depth / --mtp-override / --mtp-lora / --mtp-litetree / --solospec-spine-cap parse cleanly")) return 1;
 
       SamplingParams sp_mc{};
       sp_mc.temperature = 1.0;
@@ -4949,6 +4984,30 @@ int main(int argc, char** argv) {
       std::cerr << "[annul_nemochonk] load_solospec_litetree failed: " << err << "\n";
       return 1;
     }
+  }
+  if (!opts.mtp_override_path.empty()) {
+    if (!engine.load_mtp_override_safetensors(opts.mtp_override_path, err)) {
+      std::cerr << "[annul_nemochonk] MTP override load failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_nemochonk] loaded MTP override: " << opts.mtp_override_path << "\n";
+  }
+  if (!opts.mtp_lora_path.empty()) {
+    kps::keel::solospec::SoloSpecAdapter mtp_adapter{};
+    const std::string& mp = opts.mtp_lora_path;
+    const bool is_gguf = (mp.size() >= 5u && mp.compare(mp.size() - 5u, 5u, ".gguf") == 0);
+    const bool loaded = is_gguf
+                            ? kps::keel::solospec::SoloSpecAdapter::load_from_gguf(mp, mtp_adapter, err)
+                            : kps::keel::solospec::SoloSpecAdapter::load_from_directory(mp, mtp_adapter, err);
+    if (!loaded) {
+      std::cerr << "[annul_nemochonk] MTP LoRA adapter load failed: " << err << "\n";
+      return 1;
+    }
+    if (!engine.load_mtp_lora(mtp_adapter, err)) {
+      std::cerr << "[annul_nemochonk] load_mtp_lora failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_nemochonk] loaded MTP LoRA: " << mp << "\n";
   }
 
   const double load_s = std::chrono::duration<double>(

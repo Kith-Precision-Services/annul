@@ -641,6 +641,13 @@ class NemoChonkAqlEngine {
       slots_trace_cap_b_ = 0;
       slots_trace_cap_wm1_ = 0;
       kfd_->free_buffer(solospec_lora_slab_);
+      kfd_->free_buffer(mtp_lora_slab_);
+      kfd_->free_buffer(mtp_override_slab_);
+      mtp_lora_layer_ = {};
+      mtp_lora_loaded_ = false;
+      mtp_override_loaded_ = false;
+      orig_mtp_block_saved_ = false;
+      orig_mtp_block_ = {};
       kfd_->free_buffer(vis_weights_slab_);
       kfd_->free_buffer(vis_scratch_slab_);
       kfd_->free_buffer(vis_scatter_buf_);
@@ -675,6 +682,9 @@ class NemoChonkAqlEngine {
       metal_dev_.free_shared(m_gdp_ssm_trace_buf_);
       metal_dev_.free_shared(m_gdp_conv_trace_buf_);
       metal_dev_.free_shared(m_solospec_lora_slab_);
+      metal_dev_.free_shared(m_mtp_lora_slab_);
+      m_mtp_lora_layer_ = {};
+      mtp_lora_loaded_ = false;
       m_lora_layers_.clear();
       m_host_token_embd_ = nullptr;
       metal_dev_.free_shared(m_idx_scores_buf_);
@@ -876,6 +886,8 @@ class NemoChonkAqlEngine {
   // SoloSpec + Tree Verification + Draft Block + Token Embed + MTP Composition APIs
   [[nodiscard]] bool has_solospec_adapter() const noexcept { return solospec_adapter_loaded_; }
   [[nodiscard]] bool has_solospec_litetree() const noexcept { return solospec_litetree_loaded_; }
+  [[nodiscard]] bool has_mtp_lora() const noexcept { return mtp_lora_loaded_; }
+  [[nodiscard]] bool has_mtp_override() const noexcept { return mtp_override_loaded_; }
   [[nodiscard]] const solospec::SoloSpecConfig& solospec_config() const noexcept {
     return solospec_config_;
   }
@@ -940,6 +952,302 @@ class NemoChonkAqlEngine {
     solospec_adapter_loaded_ = true;
     opts_.enable_solospec = true;
     return true;
+  }
+
+  bool load_mtp_lora(const solospec::SoloSpecAdapter& adapter, std::string& err) {
+    if (!model_loaded_) {
+      err = "NemoChonk model must be loaded before load_mtp_lora";
+      return false;
+    }
+    if (!has_mtp()) {
+      err = "NemoChonk model has no built-in MTP block (blk." + std::to_string(arch_.n_blocks) + ")";
+      return false;
+    }
+    const size_t mtp_phys = static_cast<size_t>(arch_.n_blocks);
+    if (mtp_phys >= adapter.layers.size()) {
+      err = "MTP LoRA adapter missing layer index " + std::to_string(mtp_phys);
+      return false;
+    }
+    bool any_site = false;
+    for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
+      if (adapter.layers[mtp_phys].projs[pi].complete()) {
+        any_site = true;
+        break;
+      }
+    }
+    if (!any_site) {
+      err = "MTP LoRA adapter has no complete projection weights at blk." + std::to_string(mtp_phys);
+      return false;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    for (auto& sl : slots_) invalidate_slot_baked_plans(sl);
+    if (!upload_single_lora_layer_aql(adapter.layers[mtp_phys], mtp_lora_slab_, mtp_lora_layer_, err)) {
+      return false;
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (!upload_single_lora_layer_metal(adapter.layers[mtp_phys], m_mtp_lora_slab_, m_mtp_lora_layer_, err)) {
+      return false;
+    }
+#endif
+    mtp_lora_loaded_ = true;
+    return true;
+  }
+
+  void clear_mtp_lora() noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    for (auto& sl : slots_) invalidate_slot_baked_plans(sl);
+    if (kfd_) kfd_->free_buffer(mtp_lora_slab_);
+    mtp_lora_layer_ = {};
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    metal_dev_.free_shared(m_mtp_lora_slab_);
+    m_mtp_lora_layer_ = {};
+#endif
+    mtp_lora_loaded_ = false;
+  }
+
+  // Zero-overhead blk.N MTP weight override loader (re-quantizes once at startup into existing Q8Soa/BF16/F32 layout).
+  bool load_mtp_override_safetensors(const std::string& path, std::string& err) {
+    if (!model_loaded_) {
+      err = "NemoChonk model must be loaded before load_mtp_override_safetensors";
+      return false;
+    }
+    if (!has_mtp()) {
+      err = "NemoChonk model has no built-in MTP block (blk." + std::to_string(arch_.n_blocks) + ")";
+      return false;
+    }
+    solospec::SafetensorsView st{};
+    if (!solospec::SafetensorsView::open(path, st, err)) return false;
+    const auto& meta = st.metadata();
+    if (auto it = meta.find("format"); it != meta.end() && it->second != "blk_mtp_override_v1") {
+      err = "unexpected MTP override metadata.format: '" + it->second + "' (expected blk_mtp_override_v1)";
+      return false;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const size_t mtp_idx = static_cast<size_t>(arch_.n_blocks);
+    if (mtp_idx >= dev_blocks_.size()) {
+      err = "MTP dev_block missing";
+      return false;
+    }
+    if (!orig_mtp_block_saved_) {
+      orig_mtp_block_ = dev_blocks_[mtp_idx];
+      orig_mtp_block_saved_ = true;
+    }
+    DevBlock next_db = orig_mtp_block_;
+    const std::string p = "blk." + std::to_string(arch_.n_blocks) + ".";
+    auto find_any = [&](std::initializer_list<std::string> names) -> const solospec::SafetensorsTensorView* {
+      for (const auto& n : names) {
+        if (const auto* tv = st.find_tensor(n)) return tv;
+      }
+      return nullptr;
+    };
+    struct MatBind {
+      const solospec::SafetensorsTensorView* tv = nullptr;
+      DevMatrix* dst = nullptr;
+      int32_t rows = 0;
+      int32_t cols = 0;
+      size_t qs_off = 0;
+      size_t sc_off = 0;
+      size_t bf16_off = 0;
+    };
+    struct VecBind {
+      const solospec::SafetensorsTensorView* tv = nullptr;
+      uint64_t* dst = nullptr;
+      int32_t len = 0;
+      size_t off = 0;
+    };
+    std::vector<MatBind> mats;
+    std::vector<VecBind> vecs;
+    const int32_t D = arch_.dim;
+    const int32_t L = arch_.moe_latent_dim;
+    const int32_t qdim = arch_.n_heads * arch_.head_dim;
+    auto push_mat = [&](const solospec::SafetensorsTensorView* tv, DevMatrix& mat) -> bool {
+      if (!tv || mat.kind == MatKind::None) return true;
+      if (tv->shape.size() != 2 ||
+          static_cast<int32_t>(tv->shape[0]) != mat.rows ||
+          static_cast<int32_t>(tv->shape[1]) != mat.cols) {
+        err = "MTP override matrix shape mismatch for '" + tv->name + "'";
+        return false;
+      }
+      if (!solospec::safetensors_to_lora_dtype(tv->dtype)) {
+        err = "MTP override unsupported dtype for '" + tv->name + "'";
+        return false;
+      }
+      if (mat.kind == MatKind::Q8Soa && (mat.cols % 32) != 0) {
+        err = "MTP override Q8Soa matrix cols not divisible by 32: '" + tv->name + "'";
+        return false;
+      }
+      mats.push_back(MatBind{tv, &mat, mat.rows, mat.cols, 0, 0, 0});
+      return true;
+    };
+    auto push_vec = [&](const solospec::SafetensorsTensorView* tv, uint64_t& va, int32_t expected_len) -> bool {
+      if (!tv || va == 0 || expected_len <= 0) return true;
+      if (tv->shape.size() != 1 || static_cast<int32_t>(tv->shape[0]) != expected_len) {
+        err = "MTP override norm shape mismatch for '" + tv->name + "'";
+        return false;
+      }
+      if (!solospec::safetensors_to_lora_dtype(tv->dtype)) {
+        err = "MTP override unsupported norm dtype for '" + tv->name + "'";
+        return false;
+      }
+      vecs.push_back(VecBind{tv, &va, expected_len, 0});
+      return true;
+    };
+    if (!push_mat(st.find_tensor(p + "nextn.eh_proj.weight"), next_db.nextn_eh_proj) ||
+        !push_mat(st.find_tensor(p + "attn_q.weight"), next_db.attn_q) ||
+        !push_mat(st.find_tensor(p + "attn_k.weight"), next_db.attn_k) ||
+        !push_mat(st.find_tensor(p + "attn_v.weight"), next_db.attn_v) ||
+        !push_mat(find_any({p + "attn_output.weight", p + "ssm_out.weight"}), next_db.attn_out) ||
+        !push_mat(st.find_tensor(p + "ffn_up_shexp.weight"), next_db.ffn_up_shexp) ||
+        !push_mat(st.find_tensor(p + "ffn_down_shexp.weight"), next_db.ffn_down_shexp) ||
+        !push_mat(st.find_tensor(p + "ffn_latent_down.weight"), next_db.ffn_latent_down) ||
+        !push_mat(st.find_tensor(p + "ffn_latent_up.weight"), next_db.ffn_latent_up) ||
+        !push_mat(st.find_tensor(p + "ffn_gate_inp.weight"), next_db.ffn_gate_inp) ||
+        !push_vec(st.find_tensor(p + "nextn.enorm.weight"), next_db.nextn_enorm, D) ||
+        !push_vec(st.find_tensor(p + "nextn.hnorm.weight"), next_db.nextn_hnorm, D) ||
+        !push_vec(st.find_tensor(p + "nextn.shared_head_norm.weight"), next_db.nextn_shared_head_norm, D) ||
+        !push_vec(st.find_tensor(p + "attn_norm.weight"), next_db.attn_norm, D) ||
+        !push_vec(st.find_tensor(p + "ffn_norm.weight"), next_db.ffn_norm, D) ||
+        !push_vec(find_any({p + "ffn_pre_exp_norm.weight", p + "ffn_shexp_norm.weight"}),
+                  next_db.ffn_pre_exp_norm, D) ||
+        !push_vec(find_any({p + "ffn_routed_norm.weight", p + "ffn_latent_norm.weight"}),
+                  next_db.ffn_routed_norm, L) ||
+        !push_vec(find_any({p + "exp_probs_b.bias", p + "ffn_exp_probs_b.bias",
+                            p + "exp_probs_b", p + "ffn_exp_probs_b"}),
+                  next_db.ffn_exp_probs_b, arch_.n_experts)) {
+      return false;
+    }
+    (void)qdim;
+    if (mats.empty() && vecs.empty()) {
+      err = "MTP override safetensors contained no matching " + p + "* tensors";
+      return false;
+    }
+    size_t total_bytes = 0;
+    for (auto& mb : mats) {
+      total_bytes = align_up(total_bytes, 256u);
+      mb.qs_off = total_bytes;
+      const size_t n_el = static_cast<size_t>(mb.rows) * static_cast<size_t>(mb.cols);
+      if (mb.dst->kind == MatKind::Q8Soa) {
+        const size_t nblk = static_cast<size_t>(mb.cols) / 32u;
+        const size_t sc_stride = align_up(nblk, 16u);
+        mb.dst->sc_stride = static_cast<int32_t>(sc_stride);
+        total_bytes += n_el;
+        total_bytes = align_up(total_bytes, 256u);
+        mb.sc_off = total_bytes;
+        total_bytes += static_cast<size_t>(mb.rows) * sc_stride * sizeof(uint16_t);
+      } else if (mb.dst->kind == MatKind::BF16 || mb.dst->kind == MatKind::F16) {
+        total_bytes += n_el * sizeof(uint16_t);
+      } else if (mb.dst->kind == MatKind::F32) {
+        total_bytes += n_el * sizeof(float);
+        if (mb.dst->bf16_va != 0) {
+          total_bytes = align_up(total_bytes, 256u);
+          mb.bf16_off = total_bytes;
+          total_bytes += n_el * sizeof(uint16_t);
+        }
+      }
+    }
+    for (auto& vb : vecs) {
+      total_bytes = align_up(total_bytes, 256u);
+      vb.off = total_bytes;
+      total_bytes += static_cast<size_t>(vb.len) * sizeof(float);
+    }
+    if (kfd_) kfd_->free_buffer(mtp_override_slab_);
+    if (!kfd_->alloc_coherent_uma(align_up(total_bytes, 4096u), 2ull << 20, mtp_override_slab_, err)) {
+      return false;
+    }
+    uint8_t* slab_cpu = mtp_override_slab_.cpu_bytes();
+    const uint64_t slab_va = mtp_override_slab_.va;
+    std::vector<float> row_f32;
+    for (auto& mb : mats) {
+      const auto dt = *solospec::safetensors_to_lora_dtype(mb.tv->dtype);
+      row_f32.resize(static_cast<size_t>(mb.cols));
+      const size_t nblk = static_cast<size_t>(mb.cols) / 32u;
+      const size_t sc_stride = static_cast<size_t>(mb.dst->sc_stride);
+      for (int32_t r = 0; r < mb.rows; ++r) {
+        if (!solospec::decode_lora_row_f32(
+                mb.tv->data, mb.tv->n_bytes(), dt, r, mb.cols, row_f32.data())) {
+          kfd_->free_buffer(mtp_override_slab_);
+          err = "failed decoding MTP override matrix row for '" + mb.tv->name + "'";
+          return false;
+        }
+        for (int32_t c = 0; c < mb.cols; ++c) {
+          if (!std::isfinite(row_f32[static_cast<size_t>(c)])) {
+            kfd_->free_buffer(mtp_override_slab_);
+            err = "non-finite value in MTP override matrix '" + mb.tv->name + "'";
+            return false;
+          }
+        }
+        if (mb.dst->kind == MatKind::Q8Soa) {
+          auto* rq = reinterpret_cast<int8_t*>(slab_cpu + mb.qs_off) + static_cast<size_t>(r) * mb.cols;
+          auto* rd = reinterpret_cast<uint16_t*>(slab_cpu + mb.sc_off) + static_cast<size_t>(r) * sc_stride;
+          for (size_t b = 0; b < nblk; ++b) {
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32u; ++j) amax = std::max(amax, std::fabs(row_f32[b * 32u + j]));
+            const uint16_t dh = f32_to_f16_host(amax / 127.0f);
+            const float d = f16_to_f32_host(dh);
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            rd[b] = dh;
+            for (size_t j = 0; j < 32u; ++j) {
+              const int32_t q = static_cast<int32_t>(std::lrintf(row_f32[b * 32u + j] * id));
+              rq[b * 32u + j] = static_cast<int8_t>(std::clamp<int32_t>(q, -127, 127));
+            }
+          }
+          if (sc_stride > nblk) std::memset(rd + nblk, 0, (sc_stride - nblk) * sizeof(uint16_t));
+        } else if (mb.dst->kind == MatKind::BF16) {
+          auto* dst_b = reinterpret_cast<uint16_t*>(slab_cpu + mb.qs_off) + static_cast<size_t>(r) * mb.cols;
+          for (int32_t c = 0; c < mb.cols; ++c) dst_b[c] = f32_to_bf16_host(row_f32[static_cast<size_t>(c)]);
+        } else if (mb.dst->kind == MatKind::F16) {
+          auto* dst_h = reinterpret_cast<uint16_t*>(slab_cpu + mb.qs_off) + static_cast<size_t>(r) * mb.cols;
+          for (int32_t c = 0; c < mb.cols; ++c) dst_h[c] = f32_to_f16_host(row_f32[static_cast<size_t>(c)]);
+        } else if (mb.dst->kind == MatKind::F32) {
+          auto* dst_f = reinterpret_cast<float*>(slab_cpu + mb.qs_off) + static_cast<size_t>(r) * mb.cols;
+          std::memcpy(dst_f, row_f32.data(), static_cast<size_t>(mb.cols) * sizeof(float));
+          if (mb.bf16_off != 0) {
+            auto* dst_b = reinterpret_cast<uint16_t*>(slab_cpu + mb.bf16_off) + static_cast<size_t>(r) * mb.cols;
+            for (int32_t c = 0; c < mb.cols; ++c) dst_b[c] = f32_to_bf16_host(row_f32[static_cast<size_t>(c)]);
+          }
+        }
+      }
+      mb.dst->va = slab_va + mb.qs_off;
+      if (mb.dst->kind == MatKind::Q8Soa) mb.dst->sc_va = slab_va + mb.sc_off;
+      if (mb.dst->kind == MatKind::F32 && mb.bf16_off != 0) mb.dst->bf16_va = slab_va + mb.bf16_off;
+    }
+    for (auto& vb : vecs) {
+      const auto dt = *solospec::safetensors_to_lora_dtype(vb.tv->dtype);
+      auto* dst_f = reinterpret_cast<float*>(slab_cpu + vb.off);
+      if (!solospec::decode_lora_row_f32(vb.tv->data, vb.tv->n_bytes(), dt, 0, vb.len, dst_f)) {
+        kfd_->free_buffer(mtp_override_slab_);
+        err = "failed decoding MTP override vector '" + vb.tv->name + "'";
+        return false;
+      }
+      for (int32_t i = 0; i < vb.len; ++i) {
+        if (!std::isfinite(dst_f[i])) {
+          kfd_->free_buffer(mtp_override_slab_);
+          err = "non-finite value in MTP override vector '" + vb.tv->name + "'";
+          return false;
+        }
+      }
+      *vb.dst = slab_va + vb.off;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    dev_blocks_[mtp_idx] = next_db;
+    for (auto& sl : slots_) invalidate_slot_baked_plans(sl);
+    mtp_override_loaded_ = true;
+    return true;
+#else
+    err = "load_mtp_override_safetensors is currently implemented for Catalyst-AQL backend";
+    return false;
+#endif
+  }
+
+  void clear_mtp_override() noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (orig_mtp_block_saved_ && static_cast<size_t>(arch_.n_blocks) < dev_blocks_.size()) {
+      dev_blocks_[static_cast<size_t>(arch_.n_blocks)] = orig_mtp_block_;
+    }
+    for (auto& sl : slots_) invalidate_slot_baked_plans(sl);
+    if (kfd_) kfd_->free_buffer(mtp_override_slab_);
+#endif
+    mtp_override_loaded_ = false;
   }
 
   void clear_solospec() noexcept {
@@ -1547,6 +1855,7 @@ class NemoChonkAqlEngine {
 
   struct DevMxfp4Exps {
     bool is_fitq2 = false;
+    uint8_t uniform_code_id = 0xFFu;
     uint64_t fm2e_va = 0;
     uint64_t qs_va = 0;
     uint64_t sc_va = 0;
@@ -1614,6 +1923,61 @@ class NemoChonkAqlEngine {
 
   static inline size_t align_up(size_t v, size_t a) noexcept {
     return (v + (a - 1u)) & ~(a - 1u);
+  }
+
+  static size_t lora_layer_bytes(const solospec::LoraLayerWeights& layer) noexcept {
+    size_t total_bytes = 0;
+    for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
+      const auto& s = layer.projs[pi];
+      if (!s.complete()) continue;
+      total_bytes = align_up(total_bytes, 256u);
+      total_bytes += static_cast<size_t>(s.rank) * static_cast<size_t>(s.in_dim) * sizeof(float);
+      total_bytes = align_up(total_bytes, 256u);
+      total_bytes += static_cast<size_t>(s.out_dim) * static_cast<size_t>(s.rank) * sizeof(float);
+    }
+    return total_bytes;
+  }
+
+  static bool write_lora_layer_to_slab(
+      const solospec::LoraLayerWeights& layer,
+      uint8_t* slab_cpu,
+      uint64_t slab_va,
+      size_t& off,
+      DevLoraLayer& dst_layer,
+      std::string& err) {
+    for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
+      const auto& s = layer.projs[pi];
+      if (!s.complete()) continue;
+      auto& dst = dst_layer.projs[pi];
+      dst.present = true;
+      dst.rank = s.rank;
+      dst.in_dim = s.in_dim;
+      dst.out_dim = s.out_dim;
+      dst.scale = s.scale;
+      off = align_up(off, 256u);
+      dst.a_va = slab_va + off;
+      auto* a_dst = reinterpret_cast<float*>(slab_cpu + off);
+      for (int32_t r = 0; r < s.rank; ++r) {
+        if (!solospec::decode_lora_row_f32(s.a_data, s.a_bytes, s.a_dtype, r, s.in_dim,
+                                           a_dst + static_cast<size_t>(r) * s.in_dim)) {
+          err = "failed decoding lora_a row";
+          return false;
+        }
+      }
+      off += static_cast<size_t>(s.rank) * static_cast<size_t>(s.in_dim) * sizeof(float);
+      off = align_up(off, 256u);
+      dst.b_va = slab_va + off;
+      auto* b_dst = reinterpret_cast<float*>(slab_cpu + off);
+      for (int32_t r = 0; r < s.out_dim; ++r) {
+        if (!solospec::decode_lora_row_f32(s.b_data, s.b_bytes, s.b_dtype, r, s.rank,
+                                           b_dst + static_cast<size_t>(r) * s.rank)) {
+          err = "failed decoding lora_b row";
+          return false;
+        }
+      }
+      off += static_cast<size_t>(s.out_dim) * static_cast<size_t>(s.rank) * sizeof(float);
+    }
+    return true;
   }
 
   static inline float f16_to_f32_host(uint16_t h) noexcept {
@@ -1785,6 +2149,8 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* fitq2_moe_w1 = nullptr;
     const catalyst::AqlKernelInfo* fitq2_moe_w2 = nullptr;
     const catalyst::AqlKernelInfo* fitq2_moe_grouped_m16 = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_grouped_m16_c3_w1 = nullptr;
+    const catalyst::AqlKernelInfo* fitq2_moe_grouped_m16_c3 = nullptr;
     const catalyst::AqlKernelInfo* fitq2_moe_grouped = nullptr;
     const catalyst::AqlKernelInfo* fitq2_moe_block_shared = nullptr;
     const catalyst::AqlKernelInfo* moe_group_sort = nullptr;
@@ -1993,6 +2359,8 @@ class NemoChonkAqlEngine {
     try_find("k_nc_gdp_step_slots_verify", k_.gdp_step_slots_verify);
     try_find("k_nc_gdp_restore_slots_trace", k_.gdp_restore_slots_trace);
     try_find("k_nc_logits_minp_extract", k_.logits_minp_extract);
+    try_find("k_nc_fitq2_moe_iu8_grouped_m16_c3_w1", k_.fitq2_moe_grouped_m16_c3_w1);
+    try_find("k_nc_fitq2_moe_iu8_grouped_m16_c3", k_.fitq2_moe_grouped_m16_c3);
     return true;
   }
 
@@ -2089,10 +2457,12 @@ class NemoChonkAqlEngine {
       if (!tv.data) return;
       if (is_fm2e_tensor(tv)) {
         uint32_t ne = 0, mr = 0, mc = 0;
-        if (!parse_fm2e_dims(tv, ne, mr, mc, is_w1)) {
+        uint8_t u_cid = 0xFFu;
+        if (!parse_fm2e_dims(tv, ne, mr, mc, is_w1, &u_cid)) {
           throw std::runtime_error("Invalid FM2E FITQ2 MoE blob during Catalyst-AQL upload");
         }
         de.is_fitq2 = true;
+        de.uniform_code_id = u_cid;
         de.rows = static_cast<int32_t>(mr);
         de.cols = static_cast<int32_t>(mc);
         add_raw(tv, &de.fm2e_va);
@@ -2500,20 +2870,94 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  template <typename EmitImplFn, typename ScVaFn>
+  bool emit_lora_site_aql(
+      const DevLoraSite& site,
+      uint64_t x_va,
+      uint64_t y_va,
+      int32_t m_rows,
+      int32_t tmp_slot,
+      bool barrier,
+      EmitImplFn&& emit_impl,
+      ScVaFn&& sc_va,
+      std::string& err) const {
+    if (!site.present || site.rank <= 0) return true;
+    if (m_rows <= 16 && site.rank <= 128 && (site.in_dim & 3) == 0 && (site.rank & 3) == 0 &&
+        k_.lora_down != nullptr && k_.lora_up != nullptr) {
+      const uint64_t tmp_va =
+          sc_va(sc_.lora_tmp_off) + static_cast<size_t>(tmp_slot & 3) * 2048u * sizeof(float);
+      return emit_impl(k_.lora_down, static_cast<uint32_t>(site.rank), 1, 1, 256, 1, 1, barrier,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(x_va, err) && kp.push_ptr(site.a_va, err) &&
+                                kp.push_ptr(tmp_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                kp.push<int32_t>(site.in_dim, err) &&
+                                kp.push<int32_t>(site.rank, err) &&
+                                kp.push<float>(site.scale, err);
+                       }) &&
+             emit_impl(k_.lora_up, static_cast<uint32_t>((site.out_dim + 15) / 16),
+                       1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(tmp_va, err) && kp.push_ptr(site.b_va, err) &&
+                                kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                kp.push<int32_t>(site.out_dim, err) &&
+                                kp.push<int32_t>(site.rank, err);
+                       });
+    }
+    return emit_impl(k_.lora_add, static_cast<uint32_t>((site.out_dim + 255) / 256),
+                     static_cast<uint32_t>(m_rows), 1, 256, 1, 1, barrier,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(x_va, err) && kp.push_ptr(site.a_va, err) &&
+                              kp.push_ptr(site.b_va, err) && kp.push_ptr(y_va, err) &&
+                              kp.push<int32_t>(m_rows, err) && kp.push<int32_t>(site.out_dim, err) &&
+                              kp.push<int32_t>(site.in_dim, err) && kp.push<int32_t>(site.rank, err) &&
+                              kp.push<float>(site.scale, err);
+                     });
+  }
+
+  [[nodiscard]] const catalyst::AqlKernelInfo* select_fitq2_m16_ki(
+      const DevMxfp4Exps& exps, bool is_w1, int32_t m_rows) const noexcept {
+    if (exps.uniform_code_id == 3u) {
+      if (is_w1 && m_rows <= 48 && k_.fitq2_moe_grouped_m16_c3_w1 != nullptr) {
+        return k_.fitq2_moe_grouped_m16_c3_w1;
+      }
+      if (k_.fitq2_moe_grouped_m16_c3 != nullptr) {
+        return k_.fitq2_moe_grouped_m16_c3;
+      }
+    }
+    return k_.fitq2_moe_grouped_m16;
+  }
+
+  bool upload_single_lora_layer_aql(
+      const solospec::LoraLayerWeights& layer,
+      catalyst::KfdBuffer& slab,
+      DevLoraLayer& dst_layer,
+      std::string& err) {
+    if (kfd_) kfd_->free_buffer(slab);
+    dst_layer = {};
+    const size_t total_bytes = lora_layer_bytes(layer);
+    if (total_bytes == 0u) return true;
+    if (!kfd_->alloc_coherent_uma(align_up(total_bytes, 4096u), 2ull << 20, slab, err)) {
+      return false;
+    }
+    size_t off = 0;
+    if (!write_lora_layer_to_slab(layer, slab.cpu_bytes(), slab.va, off, dst_layer, err)) {
+      kfd_->free_buffer(slab);
+      dst_layer = {};
+      return false;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+  }
+
   bool upload_solospec_lora_aql(const solospec::SoloSpecAdapter& adapter, std::string& err) {
     if (kfd_) kfd_->free_buffer(solospec_lora_slab_);
-    dev_lora_layers_.assign(static_cast<size_t>(arch_.n_blocks), DevLoraLayer{});
+    const size_t n_total = static_cast<size_t>(arch_.n_blocks + arch_.n_mtp_blocks);
+    dev_lora_layers_.assign(n_total, DevLoraLayer{});
     size_t total_bytes = 0;
-    const size_t limit_layers = std::min(adapter.layers.size(), static_cast<size_t>(arch_.n_blocks));
+    const size_t limit_layers = std::min(adapter.layers.size(), n_total);
     for (size_t li = 0; li < limit_layers; ++li) {
-      for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
-        const auto& s = adapter.layers[li].projs[pi];
-        if (!s.complete()) continue;
-        total_bytes = align_up(total_bytes, 256u);
-        total_bytes += static_cast<size_t>(s.rank) * static_cast<size_t>(s.in_dim) * sizeof(float);
-        total_bytes = align_up(total_bytes, 256u);
-        total_bytes += static_cast<size_t>(s.out_dim) * static_cast<size_t>(s.rank) * sizeof(float);
-      }
+      total_bytes = align_up(total_bytes, 256u);
+      total_bytes += lora_layer_bytes(adapter.layers[li]);
     }
     if (total_bytes == 0u) return true;
     if (!kfd_->alloc_coherent_uma(align_up(total_bytes, 4096u), 2ull << 20, solospec_lora_slab_, err)) {
@@ -2521,37 +2965,11 @@ class NemoChonkAqlEngine {
     }
     size_t off = 0;
     for (size_t li = 0; li < limit_layers; ++li) {
-      for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
-        const auto& s = adapter.layers[li].projs[pi];
-        if (!s.complete()) continue;
-        auto& dst = dev_lora_layers_[li].projs[pi];
-        dst.present = true;
-        dst.rank = s.rank;
-        dst.in_dim = s.in_dim;
-        dst.out_dim = s.out_dim;
-        dst.scale = s.scale;
-        off = align_up(off, 256u);
-        dst.a_va = solospec_lora_slab_.va + off;
-        auto* a_dst = reinterpret_cast<float*>(solospec_lora_slab_.cpu_bytes() + off);
-        for (int32_t r = 0; r < s.rank; ++r) {
-          if (!solospec::decode_lora_row_f32(s.a_data, s.a_bytes, s.a_dtype, r, s.in_dim,
-                                             a_dst + static_cast<size_t>(r) * s.in_dim)) {
-            err = "failed decoding lora_a row";
-            return false;
-          }
-        }
-        off += static_cast<size_t>(s.rank) * static_cast<size_t>(s.in_dim) * sizeof(float);
-        off = align_up(off, 256u);
-        dst.b_va = solospec_lora_slab_.va + off;
-        auto* b_dst = reinterpret_cast<float*>(solospec_lora_slab_.cpu_bytes() + off);
-        for (int32_t r = 0; r < s.out_dim; ++r) {
-          if (!solospec::decode_lora_row_f32(s.b_data, s.b_bytes, s.b_dtype, r, s.rank,
-                                             b_dst + static_cast<size_t>(r) * s.rank)) {
-            err = "failed decoding lora_b row";
-            return false;
-          }
-        }
-        off += static_cast<size_t>(s.out_dim) * static_cast<size_t>(s.rank) * sizeof(float);
+      off = align_up(off, 256u);
+      if (!write_lora_layer_to_slab(
+              adapter.layers[li], solospec_lora_slab_.cpu_bytes(), solospec_lora_slab_.va,
+              off, dev_lora_layers_[li], err)) {
+        return false;
       }
     }
     std::atomic_thread_fence(std::memory_order_release);
@@ -3642,7 +4060,8 @@ class NemoChonkAqlEngine {
                        });
     };
     const uint32_t fitq2_act_gy = static_cast<uint32_t>(std::min<int32_t>(arch_.n_experts, M * arch_.top_k));
-    auto emit_fitq2_w1 = [&](uint64_t fm2e_va, int32_t H_exp, int32_t L, bool bar) -> bool {
+    auto emit_fitq2_w1 = [&](const DevMxfp4Exps& exps, int32_t H_exp, int32_t L, bool bar) -> bool {
+      const uint64_t fm2e_va = exps.fm2e_va;
       if (M > 64) {
         return emit_impl(k_.fitq2_moe_grouped, static_cast<uint32_t>((H_exp + 63) / 64),
                          static_cast<uint32_t>(arch_.n_experts), 1, 128, 1, 1, bar,
@@ -3662,7 +4081,8 @@ class NemoChonkAqlEngine {
                          });
       }
       if (M >= 4) {
-        return emit_impl(k_.fitq2_moe_grouped_m16, static_cast<uint32_t>((H_exp + 63) / 64),
+        return emit_impl(select_fitq2_m16_ki(exps, /*is_w1=*/true, M),
+                         static_cast<uint32_t>((H_exp + 63) / 64),
                          fitq2_act_gy, 1, 128, 1, 1, bar,
                          [&](catalyst::KernargPacker& kp) {
                            return kp.push_ptr(fm2e_va, err) &&
@@ -3693,7 +4113,8 @@ class NemoChonkAqlEngine {
                                 kp.push<float>(arch_.clamp_scale, err);
                        });
     };
-    auto emit_fitq2_w2 = [&](uint64_t fm2e_va, int32_t L, int32_t H_exp, bool bar) -> bool {
+    auto emit_fitq2_w2 = [&](const DevMxfp4Exps& exps, int32_t L, int32_t H_exp, bool bar) -> bool {
+      const uint64_t fm2e_va = exps.fm2e_va;
       if (M > 64) {
         return emit_impl(k_.fitq2_moe_grouped, static_cast<uint32_t>((L + 63) / 64),
                          static_cast<uint32_t>(arch_.n_experts), 1, 128, 1, 1, bar,
@@ -3713,7 +4134,8 @@ class NemoChonkAqlEngine {
                          });
       }
       if (M >= 4) {
-        return emit_impl(k_.fitq2_moe_grouped_m16, static_cast<uint32_t>((L + 63) / 64),
+        return emit_impl(select_fitq2_m16_ki(exps, /*is_w1=*/false, M),
+                         static_cast<uint32_t>((L + 63) / 64),
                          fitq2_act_gy, 1, 128, 1, 1, bar,
                          [&](catalyst::KernargPacker& kp) {
                            return kp.push_ptr(fm2e_va, err) &&
@@ -4626,7 +5048,7 @@ class NemoChonkAqlEngine {
         if (use_shortcut_overlap) {
           // Stage 4 overlap: 1-WG wide_write_read_rms hides 100% inside FITQ2 W1 (or MXFP4 W2)!
           if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
-            if (!emit_fitq2_w1(db.ffn_up_exps.fm2e_va, H_exp_ov, L_ov, false)) {
+            if (!emit_fitq2_w1(db.ffn_up_exps, H_exp_ov, L_ov, false)) {
               return false;
             }
           } else if (!emit_nb(k_.moe_w2, static_cast<uint32_t>((L_ov + 7) / 8),
@@ -4768,7 +5190,7 @@ class NemoChonkAqlEngine {
                       }) ||
                 !emit_linear(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off),
                              sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), M, 0, true) ||
-                !emit_fitq2_w2(db.ffn_down_exps.fm2e_va, L_ov, H_exp_ov, false) ||
+                !emit_fitq2_w2(db.ffn_down_exps, L_ov, H_exp_ov, false) ||
                 !emit(k_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                       [&](catalyst::KernargPacker& kp) {
                         return kp.push_ptr(sc_va(sc_.moe_lat_part_off), err) &&
@@ -4882,9 +5304,9 @@ class NemoChonkAqlEngine {
             } else if (M >= 4) {
               if (!emit_fitq2_sort(false)) return false;
             }
-            if (!emit_fitq2_w1(db.ffn_up_exps.fm2e_va, H_exp, L, true) ||
+            if (!emit_fitq2_w1(db.ffn_up_exps, H_exp, L, true) ||
                 !emit_fitq2_prep(db.ffn_down_exps.fm2e_va, 0ull, sc_va(sc_.moe_act_off), H_exp, 0, true) ||
-                !emit_fitq2_w2(db.ffn_down_exps.fm2e_va, L, H_exp, true)) {
+                !emit_fitq2_w2(db.ffn_down_exps, L, H_exp, true)) {
               return false;
             }
           } else if (M >= 8) {
@@ -5423,6 +5845,11 @@ class NemoChonkAqlEngine {
     }
 
     // 3. MQA-256 Attention (fused 3-way Q/K/V GEMV!)
+    auto emit_lora_one = [&](solospec::LoraTargetProj proj, uint64_t x_va, uint64_t y_va, int32_t tmp_slot) -> bool {
+      if (!mtp_lora_loaded_) return true;
+      return emit_lora_site_aql(
+          mtp_lora_layer_.projs[static_cast<size_t>(proj)], x_va, y_va, 1, tmp_slot, true, emit_impl, sc_va, err);
+    };
     const int32_t qdim = arch_.n_heads * arch_.head_dim;
     const bool mtp_qkv_fused =
         (db.attn_q.kind == MatKind::Q8Soa && db.attn_k.kind == MatKind::Q8Soa &&
@@ -5447,6 +5874,11 @@ class NemoChonkAqlEngine {
     } else if (!emit_lin1(db.attn_q, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.q_off), 0, true) ||
                !emit_lin1(db.attn_k, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.k_off), 0, false) ||
                !emit_lin1(db.attn_v, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.v_off), 0, false)) {
+      return false;
+    }
+    if (!emit_lora_one(solospec::LoraTargetProj::Q, sc_va(sc_.norm1_f32_off), sc_va(sc_.q_off), 0) ||
+        !emit_lora_one(solospec::LoraTargetProj::K, sc_va(sc_.norm1_f32_off), sc_va(sc_.k_off), 1) ||
+        !emit_lora_one(solospec::LoraTargetProj::V, sc_va(sc_.norm1_f32_off), sc_va(sc_.v_off), 2)) {
       return false;
     }
     const bool tq4_mtp = use_tq4_kv();
@@ -5543,6 +5975,7 @@ class NemoChonkAqlEngine {
     }
     if (!emit_quant(sc_va(sc_.attn_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), qdim) ||
         !emit_lin1(db.attn_out, sc_va(sc_.attn_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.upd1_off), 0) ||
+        !emit_lora_one(solospec::LoraTargetProj::O, sc_va(sc_.attn_out_off), sc_va(sc_.upd1_off), 0) ||
         // Residual add + post-attn RMSNorm -> norm1
         !emit(k_.rms_norm, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
           return kp.push_ptr(sc_va(sc_.mtp_res_off), err) && kp.push_ptr(sc_va(sc_.upd1_off), err) &&
@@ -5561,6 +5994,7 @@ class NemoChonkAqlEngine {
     if (!emit_lin1(db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.ffn_h_off), 0, true) ||
         !emit_lin1(db.ffn_gate_inp, r_f32, r_qs, r_qd, sc_va(sc_.router_logits_off), 0, false) ||
         !emit_lin1(db.ffn_latent_down, r_f32, r_qs, r_qd, sc_va(sc_.lat_in_off), 0, false) ||
+        !emit_lora_one(solospec::LoraTargetProj::FfnUp, sc_va(sc_.norm1_f32_off), sc_va(sc_.ffn_h_off), 0) ||
         !emit(k_.clamped_relu2, 1, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
           return kp.push_ptr(sc_va(sc_.ffn_h_off), err) && kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
                  kp.push_ptr(sc_va(sc_.x_qs_off), err) && kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
@@ -5574,7 +6008,8 @@ class NemoChonkAqlEngine {
                  kp.push<int32_t>(arch_.top_k, err) && kp.push<float>(arch_.routed_scale, err) &&
                  kp.push<int32_t>(arch_.router_bias_in_score_space ? 1 : 0, err);
         }) ||
-        !emit_lin1(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.upd1_off), 0, true)) {
+        !emit_lin1(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.upd1_off), 0, true) ||
+        !emit_lora_one(solospec::LoraTargetProj::FfnDown, sc_va(sc_.ffn_h_off), sc_va(sc_.upd1_off), 0)) {
       return false;
     }
     if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
@@ -6002,12 +6437,20 @@ class NemoChonkAqlEngine {
         return false;
       }
     }
+    auto emit_lora_b = [&](solospec::LoraTargetProj proj, uint64_t x_va, uint64_t y_va, int32_t tmp_slot) -> bool {
+      if (!mtp_lora_loaded_) return true;
+      return emit_lora_site_aql(
+          mtp_lora_layer_.projs[static_cast<size_t>(proj)], x_va, y_va, B, tmp_slot, true, emit_impl, sc_va, err);
+    };
     if (!emit_lin(db.attn_q, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                   sc_va(sc_.x_bf16_off), sc_va(sc_.q_off), true) ||
         !emit_lin(db.attn_k, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                   sc_va(sc_.x_bf16_off), sc_va(sc_.k_off), false) ||
         !emit_lin(db.attn_v, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                  sc_va(sc_.x_bf16_off), sc_va(sc_.v_off), false)) {
+                  sc_va(sc_.x_bf16_off), sc_va(sc_.v_off), false) ||
+        !emit_lora_b(solospec::LoraTargetProj::Q, sc_va(sc_.norm1_f32_off), sc_va(sc_.q_off), 0) ||
+        !emit_lora_b(solospec::LoraTargetProj::K, sc_va(sc_.norm1_f32_off), sc_va(sc_.k_off), 1) ||
+        !emit_lora_b(solospec::LoraTargetProj::V, sc_va(sc_.norm1_f32_off), sc_va(sc_.v_off), 2)) {
       return false;
     }
     const auto* kw_ki = tq4 ? k_.mqa_kv_write_slots_tq4 : k_.mqa_kv_write_slots;
@@ -6072,6 +6515,7 @@ class NemoChonkAqlEngine {
     if (!emit_quant(sc_va(sc_.attn_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), qdim) ||
         !emit_lin(db.attn_out, sc_va(sc_.attn_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                   sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off)) ||
+        !emit_lora_b(solospec::LoraTargetProj::O, sc_va(sc_.attn_out_off), sc_va(sc_.upd1_off), 0) ||
         !emit(k_.rms_norm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
           return kp.push_ptr(sc_va(sc_.mtp_res_off), err) && kp.push_ptr(sc_va(sc_.upd1_off), err) &&
                  kp.push_ptr(sc_va(sc_.mtp_res_off), err) && kp.push_ptr(db.ffn_norm, err) &&
@@ -6089,6 +6533,7 @@ class NemoChonkAqlEngine {
                   sc_va(sc_.x_bf16_off), sc_va(sc_.ffn_h_off), true) ||
         !emit_lin(db.ffn_gate_inp, r_f32, r_qs, r_qd, r_bf, sc_va(sc_.router_logits_off), false) ||
         !emit_lin(db.ffn_latent_down, r_f32, r_qs, r_qd, r_bf, sc_va(sc_.lat_in_off), false) ||
+        !emit_lora_b(solospec::LoraTargetProj::FfnUp, sc_va(sc_.norm1_f32_off), sc_va(sc_.ffn_h_off), 0) ||
         !emit(k_.clamped_relu2, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
           return kp.push_ptr(sc_va(sc_.ffn_h_off), err) && kp.push_ptr(sc_va(sc_.ffn_h_off), err) &&
                  kp.push_ptr(sc_va(sc_.x_qs_off), err) && kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
@@ -6103,7 +6548,8 @@ class NemoChonkAqlEngine {
                  kp.push<int32_t>(arch_.router_bias_in_score_space ? 1 : 0, err);
         }) ||
         !emit_lin(db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                  sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), true)) {
+                  sc_va(sc_.x_bf16_off), sc_va(sc_.upd1_off), true) ||
+        !emit_lora_b(solospec::LoraTargetProj::FfnDown, sc_va(sc_.ffn_h_off), sc_va(sc_.upd1_off), 0)) {
       return false;
     }
     if (db.ffn_up_exps.is_fitq2 && db.ffn_down_exps.is_fitq2) {
@@ -6130,7 +6576,8 @@ class NemoChonkAqlEngine {
                      kp.push_ptr(sc_va(sc_.moe_gactive_off), err) && kp.push<int32_t>(B, err) &&
                      kp.push<int32_t>(arch_.n_experts, err) && kp.push<int32_t>(arch_.top_k, err);
             }) ||
-            !emit(k_.fitq2_moe_grouped_m16, static_cast<uint32_t>((H_exp + 63) / 64), act_gy, 1, 128, 1, 1,
+            !emit(select_fitq2_m16_ki(db.ffn_up_exps, /*is_w1=*/true, B),
+                  static_cast<uint32_t>((H_exp + 63) / 64), act_gy, 1, 128, 1, 1,
                   [&](catalyst::KernargPacker& kp) {
                     return kp.push_ptr(db.ffn_up_exps.fm2e_va, err) && kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
                            kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) && kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
@@ -6148,7 +6595,8 @@ class NemoChonkAqlEngine {
                            kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.top_k, err) &&
                            kp.push<int32_t>(H_exp, err) && kp.push<int32_t>(0, err);
                   }) ||
-            !emit(k_.fitq2_moe_grouped_m16, static_cast<uint32_t>((L + 63) / 64), act_gy, 1, 128, 1, 1,
+            !emit(select_fitq2_m16_ki(db.ffn_down_exps, /*is_w1=*/false, B),
+                  static_cast<uint32_t>((L + 63) / 64), act_gy, 1, 128, 1, 1,
                   [&](catalyst::KernargPacker& kp) {
                     return kp.push_ptr(db.ffn_down_exps.fm2e_va, err) && kp.push_ptr(sc_va(sc_.fitq2_rot_off), err) &&
                            kp.push_ptr(sc_va(sc_.fitq2_sum_off), err) && kp.push_ptr(sc_va(sc_.moe_goff_off), err) &&
@@ -6693,37 +7141,7 @@ class NemoChonkAqlEngine {
 
     auto emit_lora = [&](const DevLoraSite& site, uint64_t x_va, uint64_t y_va,
                          bool barrier = true, int32_t tmp_slot = 0) -> bool {
-      if (!site.present || site.rank <= 0) return true;
-      if (B <= 16 && site.rank <= 128 && (site.in_dim & 3) == 0 && (site.rank & 3) == 0 &&
-          k_.lora_down != nullptr && k_.lora_up != nullptr) {
-        const uint64_t tmp_va =
-            sc_va(sc_.lora_tmp_off) + static_cast<size_t>(tmp_slot & 3) * 2048u * sizeof(float);
-        return emit_impl(k_.lora_down, static_cast<uint32_t>(site.rank), 1, 1, 256, 1, 1, barrier,
-                         [&](catalyst::KernargPacker& kp) {
-                           return kp.push_ptr(x_va, err) && kp.push_ptr(site.a_va, err) &&
-                                  kp.push_ptr(tmp_va, err) && kp.push<int32_t>(B, err) &&
-                                  kp.push<int32_t>(site.in_dim, err) &&
-                                  kp.push<int32_t>(site.rank, err) &&
-                                  kp.push<float>(site.scale, err);
-                         }) &&
-               emit_impl(k_.lora_up, static_cast<uint32_t>((site.out_dim + 15) / 16),
-                         1, 1, 256, 1, 1, true,
-                         [&](catalyst::KernargPacker& kp) {
-                           return kp.push_ptr(tmp_va, err) && kp.push_ptr(site.b_va, err) &&
-                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(B, err) &&
-                                  kp.push<int32_t>(site.out_dim, err) &&
-                                  kp.push<int32_t>(site.rank, err);
-                         });
-      }
-      return emit_impl(k_.lora_add, static_cast<uint32_t>((site.out_dim + 255) / 256),
-                       static_cast<uint32_t>(B), 1, 256, 1, 1, barrier,
-                       [&](catalyst::KernargPacker& kp) {
-                         return kp.push_ptr(x_va, err) && kp.push_ptr(site.a_va, err) &&
-                                kp.push_ptr(site.b_va, err) && kp.push_ptr(y_va, err) &&
-                                kp.push<int32_t>(B, err) && kp.push<int32_t>(site.out_dim, err) &&
-                                kp.push<int32_t>(site.in_dim, err) && kp.push<int32_t>(site.rank, err) &&
-                                kp.push<float>(site.scale, err);
-                       });
+      return emit_lora_site_aql(site, x_va, y_va, B, tmp_slot, barrier, emit_impl, sc_va, err);
     };
 
     auto try_emit_q8_multi_draft = [&](const DevMatrix* mats[6], const uint64_t ys[6], int32_t n_mats,
@@ -7896,6 +8314,11 @@ class NemoChonkAqlEngine {
   catalyst::KfdBuffer gdp_ssm_trace_buf_{}, gdp_conv_trace_buf_{};
   catalyst::KfdBuffer slots_trace_ssm_buf_{}, slots_trace_conv_buf_{}, slots_keep_buf_{};
   catalyst::KfdBuffer solospec_lora_slab_{};
+  catalyst::KfdBuffer mtp_lora_slab_{};
+  catalyst::KfdBuffer mtp_override_slab_{};
+  DevLoraLayer mtp_lora_layer_{};
+  DevBlock orig_mtp_block_{};
+  bool orig_mtp_block_saved_ = false;
   std::vector<DevLoraLayer> dev_lora_layers_;
   catalyst::KfdBuffer vis_weights_slab_{}, vis_scratch_slab_{};
   catalyst::KfdBuffer vis_scatter_buf_{}, vis_scatter_rows_buf_{};
@@ -8699,20 +9122,37 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool upload_single_lora_layer_metal(
+      const solospec::LoraLayerWeights& layer,
+      catalyst_metal::MetalUmaAlloc& slab,
+      DevLoraLayer& dst_layer,
+      std::string& err) {
+    metal_dev_.free_shared(slab);
+    dst_layer = {};
+    const size_t total_bytes = lora_layer_bytes(layer);
+    if (total_bytes == 0u) return true;
+    if (!metal_dev_.alloc_shared(align_up(total_bytes, 4096u), slab, err)) {
+      return false;
+    }
+    size_t off = 0;
+    if (!write_lora_layer_to_slab(layer, slab.host_bytes(), slab.gpu_addr, off, dst_layer, err)) {
+      metal_dev_.free_shared(slab);
+      dst_layer = {};
+      return false;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+  }
+
   bool upload_solospec_lora_metal(const solospec::SoloSpecAdapter& adapter, std::string& err) {
     metal_dev_.free_shared(m_solospec_lora_slab_);
-    m_lora_layers_.assign(static_cast<size_t>(arch_.n_blocks), DevLoraLayer{});
+    const size_t n_total = static_cast<size_t>(arch_.n_blocks + arch_.n_mtp_blocks);
+    m_lora_layers_.assign(n_total, DevLoraLayer{});
     size_t total_bytes = 0;
-    const size_t limit_layers = std::min(adapter.layers.size(), static_cast<size_t>(arch_.n_blocks));
+    const size_t limit_layers = std::min(adapter.layers.size(), n_total);
     for (size_t li = 0; li < limit_layers; ++li) {
-      for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
-        const auto& s = adapter.layers[li].projs[pi];
-        if (!s.complete()) continue;
-        total_bytes = align_up(total_bytes, 256u);
-        total_bytes += static_cast<size_t>(s.rank) * static_cast<size_t>(s.in_dim) * sizeof(float);
-        total_bytes = align_up(total_bytes, 256u);
-        total_bytes += static_cast<size_t>(s.out_dim) * static_cast<size_t>(s.rank) * sizeof(float);
-      }
+      total_bytes = align_up(total_bytes, 256u);
+      total_bytes += lora_layer_bytes(adapter.layers[li]);
     }
     if (total_bytes == 0u) return true;
     if (!metal_dev_.alloc_shared(align_up(total_bytes, 4096u), m_solospec_lora_slab_, err)) {
@@ -8720,37 +9160,11 @@ class NemoChonkAqlEngine {
     }
     size_t off = 0;
     for (size_t li = 0; li < limit_layers; ++li) {
-      for (size_t pi = 0; pi < solospec::kLoraTargetProjCount; ++pi) {
-        const auto& s = adapter.layers[li].projs[pi];
-        if (!s.complete()) continue;
-        auto& dst = m_lora_layers_[li].projs[pi];
-        dst.present = true;
-        dst.rank = s.rank;
-        dst.in_dim = s.in_dim;
-        dst.out_dim = s.out_dim;
-        dst.scale = s.scale;
-        off = align_up(off, 256u);
-        dst.a_va = m_solospec_lora_slab_.gpu_addr + off;
-        auto* a_dst = reinterpret_cast<float*>(m_solospec_lora_slab_.host_bytes() + off);
-        for (int32_t r = 0; r < s.rank; ++r) {
-          if (!solospec::decode_lora_row_f32(s.a_data, s.a_bytes, s.a_dtype, r, s.in_dim,
-                                             a_dst + static_cast<size_t>(r) * s.in_dim)) {
-            err = "failed decoding lora_a row";
-            return false;
-          }
-        }
-        off += static_cast<size_t>(s.rank) * static_cast<size_t>(s.in_dim) * sizeof(float);
-        off = align_up(off, 256u);
-        dst.b_va = m_solospec_lora_slab_.gpu_addr + off;
-        auto* b_dst = reinterpret_cast<float*>(m_solospec_lora_slab_.host_bytes() + off);
-        for (int32_t r = 0; r < s.out_dim; ++r) {
-          if (!solospec::decode_lora_row_f32(s.b_data, s.b_bytes, s.b_dtype, r, s.rank,
-                                             b_dst + static_cast<size_t>(r) * s.rank)) {
-            err = "failed decoding lora_b row";
-            return false;
-          }
-        }
-        off += static_cast<size_t>(s.out_dim) * static_cast<size_t>(s.rank) * sizeof(float);
+      off = align_up(off, 256u);
+      if (!write_lora_layer_to_slab(
+              adapter.layers[li], m_solospec_lora_slab_.host_bytes(), m_solospec_lora_slab_.gpu_addr,
+              off, m_lora_layers_[li], err)) {
+        return false;
       }
     }
     std::atomic_thread_fence(std::memory_order_release);
@@ -10732,6 +11146,8 @@ class NemoChonkAqlEngine {
   std::deque<MetalSlotState> mslots_;
   catalyst_metal::MetalUmaAlloc m_gdp_ssm_trace_buf_{}, m_gdp_conv_trace_buf_{};
   catalyst_metal::MetalUmaAlloc m_solospec_lora_slab_{};
+  catalyst_metal::MetalUmaAlloc m_mtp_lora_slab_{};
+  DevLoraLayer m_mtp_lora_layer_{};
   std::vector<DevLoraLayer> m_lora_layers_;
   catalyst_metal::MetalUmaAlloc m_idx_scores_buf_{};
   bool metal_elastic_kv_active_ = false;
@@ -12035,6 +12451,8 @@ class NemoChonkAqlEngine {
   solospec::SoloSpecLiteTreeHead solospec_litetree_{};
   bool solospec_adapter_loaded_ = false;
   bool solospec_litetree_loaded_ = false;
+  bool mtp_lora_loaded_ = false;
+  bool mtp_override_loaded_ = false;
 };
 
 }  // namespace kps::keel
