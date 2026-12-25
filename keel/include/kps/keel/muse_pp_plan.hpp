@@ -463,4 +463,66 @@ struct DFlashPrefillCommitPlan {
   return {};
 }
 
+// Plans whether a PP prefix snapshot should be saved on `src_slot`.
+// Unsynced DFlash-2 slots still save trunk KV (`out_save_df = false`) so tool-constrained
+// and high-concurrency sessions keep their multi-turn trunk prefix cache across evictions.
+[[nodiscard]] inline bool should_save_pp_prefix_snapshot(
+    bool pp_active,
+    int32_t prefix_snapshots,
+    int32_t n_tok,
+    int32_t slot_pos,
+    bool slot_df_synced,
+    bool& out_save_df) noexcept {
+  out_save_df = false;
+  if (!pp_active || prefix_snapshots <= 0 || n_tok < 256 || slot_pos != n_tok) return false;
+  out_save_df = slot_df_synced;
+  return true;
+}
+
+struct PrefixSnapshotReusePlan {
+  int32_t tokens = 0;
+  bool rides_df = false;
+};
+
+// Computes how many prefix tokens can be cloned from a GPU prefix snapshot (both synced
+// `shas_df == true` and trunk-only `shas_df == false`) without violating SWA or DFlash-2
+// ring bounds. When `!shas_df`:
+//   - `!may_draft`: reuses full `common` trunk KV with zero step-back (`rides_df = false`).
+//   - `may_draft && df_on && df_w > 0`: steps back to `min(common, prompt_len - df_w)` so
+//     the trailing `df_w` tokens rebuild DFlash-2 SWA while preserving trunk KV.
+[[nodiscard]] inline PrefixSnapshotReusePlan plan_prefix_snapshot_reuse(
+    int32_t common,
+    int32_t prompt_len,
+    int32_t n_swa_layers,
+    int32_t tgt_w,
+    int32_t swa_start,
+    int32_t swa_count,
+    bool df_on,
+    bool shas_df,
+    bool may_draft,
+    int32_t df_w,
+    int32_t df_start,
+    int32_t df_count) noexcept {
+  if (common <= 0) return {};
+  auto swa_ok = [&](int32_t keep) noexcept -> bool {
+    if (n_swa_layers <= 0 || keep <= 0) return true;
+    const int32_t swa_lo = (tgt_w > 0 && keep > tgt_w) ? (keep - tgt_w) : 0;
+    return swa_lo >= swa_start && keep <= (swa_start + swa_count);
+  };
+  if (df_on && shas_df) {
+    const int32_t df_lo = (df_w > 0 && common > df_w) ? (common - df_w) : 0;
+    const bool df_ok = (df_w <= 0) || (df_lo >= df_start && common <= (df_start + df_count));
+    if (df_ok && swa_ok(common)) {
+      return PrefixSnapshotReusePlan{common, /*rides_df=*/true};
+    }
+  }
+  if (!df_on || !may_draft || df_w <= 0) {
+    return swa_ok(common) ? PrefixSnapshotReusePlan{common, /*rides_df=*/false}
+                          : PrefixSnapshotReusePlan{};
+  }
+  const int32_t window_back = std::min<int32_t>(common, std::max<int32_t>(0, prompt_len - df_w));
+  if (window_back <= 0 || !swa_ok(window_back)) return {};
+  return PrefixSnapshotReusePlan{window_back, /*rides_df=*/false};
+}
+
 }  // namespace kps::keel::muse_pp

@@ -2283,7 +2283,7 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
         (swa_ring_cap_ > 0) ? static_cast<size_t>(swa_ring_cap_) : tgt_w;
 #else
-        tgt_w;
+        (host_swa_ring_cap_ > 0) ? static_cast<size_t>(host_swa_ring_cap_) : tgt_w;
 #endif
 #if ANNUL_MUSE_HAS_GPU
     if (has_dflash2()) {
@@ -2519,6 +2519,15 @@ class MuseGlimmerEngine {
     runtime_lora_generation_ = 0;
   }
 
+  struct ChunkedPrefillState {
+    int32_t slot_id = -1;
+    int32_t cached_tokens = 0;
+    int32_t off = 0;
+    int32_t total_new = 0;
+    int32_t discard = 0;
+    bool prepared = false;
+  };
+
   // Prefill (or continue) a single slot with `tokens`, returning next greedy token + optional logits.
   bool prefill_slot(
       int32_t slot_id,
@@ -2530,6 +2539,105 @@ class MuseGlimmerEngine {
   }
 
  private:
+  [[nodiscard]] int32_t compute_prefill_discard(int32_t slot_id, int32_t total_new) const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    const auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (pp_active()) {
+      const int32_t df_ring_cap = pp_worker_meta_.back().df_swa_ring_cap;
+      const int32_t df_ctx_pos = (static_cast<size_t>(slot_id) < pp_slot_df_ctx_pos_.size())
+                                     ? pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)]
+                                     : 0;
+      return muse_dflash_discard_rows(
+          total_new, opts_.max_batch, df_ring_cap,
+          opts_.dflash_live_tail && has_dflash2() && pp_df_cfg_.sliding_window > 0 &&
+              df_ctx_pos == s.pos);
+    }
+    return muse_dflash_discard_rows(
+        total_new, opts_.max_batch, df_swa_ring_cap_,
+        opts_.dflash_live_tail && dflash2_loaded_ && df_eff_swa_window_ > 0 &&
+            !solospec_tail_fusion_loaded_ && s.df_ctx_pos == s.pos);
+#else
+    (void)slot_id;
+    (void)total_new;
+    return 0;
+#endif
+  }
+
+  bool step_prefill_chunk_suffix(
+      ChunkedPrefillState& st,
+      std::span<const int32_t> suffix,
+      int32_t max_chunk_tokens,
+      int32_t& out_next_tok,
+      std::vector<float>* out_last_logits,
+      bool& out_done,
+      std::string& err,
+      SparseLogitsBatch* sparse = nullptr) {
+    out_done = false;
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (!st.prepared || st.slot_id < 0 || st.slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid chunked prefill state";
+      return false;
+    }
+    if (suffix.size() != static_cast<size_t>(st.total_new) || st.off < 0 || st.off >= st.total_new) {
+      err = "MuseGlimmerEngine: chunked prefill suffix size mismatch";
+      return false;
+    }
+    auto& s = slots_[static_cast<size_t>(st.slot_id)];
+    const int32_t remaining = st.total_new - st.off;
+    if (s.pos < 0 || s.pos > opts_.max_ctx || remaining > (opts_.max_ctx - s.pos)) {
+      err = "MuseGlimmerEngine: context length exceeded max_ctx";
+      return false;
+    }
+    const int32_t budget = std::max<int32_t>(1, std::min<int32_t>(max_chunk_tokens, remaining));
+#if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      return step_prefill_chunk_pp(st, suffix, budget, out_next_tok, out_last_logits, out_done, sparse, err);
+    }
+#else
+    (void)sparse;
+#endif
+    int32_t done_here = 0;
+    std::vector<int32_t> argmax;
+    while (done_here < budget) {
+      int32_t chunk = std::min<int32_t>(opts_.max_batch, budget - done_here);
+      if (st.off < st.discard) chunk = std::min<int32_t>(chunk, st.discard - st.off);
+      const bool is_last = (st.off + chunk == st.total_new);
+      const auto sub = suffix.subspan(static_cast<size_t>(st.off), static_cast<size_t>(chunk));
+      const bool ok = forward_single_slot_chunk(
+          st.slot_id, sub, is_last ? 1 : 0, argmax,
+          is_last ? out_last_logits : nullptr, err
+#if ANNUL_MUSE_HAS_GPU
+          , is_last ? sparse : nullptr,
+          st.off < st.discard, st.off == st.discard ? st.discard : 0
+#endif
+      );
+      if (!ok) {
+#if ANNUL_MUSE_HAS_GPU
+        if (st.discard > 0) {
+          reset_slot(st.slot_id);
+          st.prepared = false;
+          return false;
+        }
+#endif
+        s.max_written_pos = std::max(s.max_written_pos, s.pos + chunk);
+        return false;
+      }
+      s.cached_tokens.insert(s.cached_tokens.end(), sub.begin(), sub.end());
+      st.off += chunk;
+      done_here += chunk;
+    }
+    touch_slot_state(s);
+    if (st.off == st.total_new) {
+      out_next_tok = argmax[0];
+      out_done = true;
+      st.prepared = false;
+    }
+    return true;
+  }
+
   bool prefill_impl(int32_t slot_id, std::span<const int32_t> tokens, int32_t& out_next_tok,
                     std::vector<float>* out_last_logits, SparseLogitsBatch* sparse, std::string& err) {
     if (!model_loaded_) {
@@ -2544,57 +2652,16 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: prefill requires at least 1 token";
       return false;
     }
-    auto& s = slots_[static_cast<size_t>(slot_id)];
-    if (s.pos < 0 || s.pos > opts_.max_ctx || tokens.size() > static_cast<size_t>(opts_.max_ctx - s.pos)) {
-      err = "MuseGlimmerEngine: context length exceeded max_ctx";
-      return false;
-    }
-#if ANNUL_MUSE_HAS_GPU
-    if (pp_active()) {
-      return prefill_impl_pp(slot_id, tokens, out_next_tok, out_last_logits, sparse, err);
-    }
-#endif
     const int32_t N = static_cast<int32_t>(tokens.size());
-#if ANNUL_MUSE_HAS_GPU
-    const int32_t discard = muse_dflash_discard_rows(N, opts_.max_batch, df_swa_ring_cap_,
-        opts_.dflash_live_tail && dflash2_loaded_ && df_eff_swa_window_ > 0 &&
-        !solospec_tail_fusion_loaded_ && s.df_ctx_pos == s.pos);
-#else
-    (void)sparse;
-#endif
-
-    const int32_t start = s.pos;
-    int32_t off = 0;
-    std::vector<int32_t> argmax;
-    while (off < N) {
-      const int32_t chunk = std::min(opts_.max_batch, N - off);
-      const bool is_last = (off + chunk == N);
-      auto sub = tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk));
-      const bool ok = forward_single_slot_chunk(slot_id, sub, is_last ? 1 : 0, argmax,
-                                                is_last ? out_last_logits : nullptr, err
-#if ANNUL_MUSE_HAS_GPU
-                                                , is_last ? sparse : nullptr,
-                                                off < discard, off == discard ? discard : 0
-#endif
-      );
-      if (!ok) {
-#if ANNUL_MUSE_HAS_GPU
-        if (discard > 0) {
-          reset_slot(slot_id);
-          return false;
-        }
-#endif
-        // The page keeps the chunks that were read, and counts the rows the failed one may have written over.
-        s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.begin() + (s.pos - start));
-        s.max_written_pos = std::max(s.max_written_pos, start + off + chunk);
-        return false;
-      }
-      off += chunk;
-    }
-    out_next_tok = argmax[0];
-    s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.end());
-    touch_slot_state(s);
-    return true;
+    ChunkedPrefillState st{};
+    st.slot_id = slot_id;
+    st.cached_tokens = 0;
+    st.off = 0;
+    st.total_new = N;
+    st.discard = compute_prefill_discard(slot_id, N);
+    st.prepared = true;
+    bool done = false;
+    return step_prefill_chunk_suffix(st, tokens, N, out_next_tok, out_last_logits, done, err, sparse);
   }
 
  public:
@@ -2980,16 +3047,27 @@ class MuseGlimmerEngine {
 #endif
   }
 
-  // Convenience single-slot prefill with automatic SWA-safe prefix reuse +
-  // cross-slot GPU KV prefix cloning (from any active/idle slot or pinned checkpoint).
-  bool prefill_with_reuse(
+  // Begins a single-slot prefill by matching/cloning/rewinding any reusable KV prefix and
+  // initializing `st` without running any trunk forward chunks yet.
+  bool begin_prefill_with_reuse(
       int32_t slot_id,
       std::span<const int32_t> full_prompt_tokens,
-      int32_t& out_next_tok,
-      int32_t& out_cached_tokens,
-      std::vector<float>* out_last_logits,
-      std::string& err,
-      bool may_draft = true) {
+      bool may_draft,
+      ChunkedPrefillState& st,
+      std::string& err) {
+    st = ChunkedPrefillState{};
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: model not loaded";
+      return false;
+    }
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid slot_id";
+      return false;
+    }
+    if (full_prompt_tokens.empty()) {
+      err = "MuseGlimmerEngine: prefill requires at least 1 token";
+      return false;
+    }
 #if ANNUL_MUSE_HAS_GPU
     last_prefix_clone_ms_ = 0.0;
 #endif
@@ -3013,47 +3091,93 @@ class MuseGlimmerEngine {
       }
     }
 #endif
-    const int32_t reuse = kept.tokens;
+    int32_t reuse = kept.tokens;
     auto& s = slots_[static_cast<size_t>(slot_id)];
     if (reuse > 0) {
 #if ANNUL_MUSE_HAS_GPU
       if (pp_active() && (reuse < s.pos || kept.drafter == Drafter::Starts)) {
         if (!pp_ipc_rewind_slot(slot_id, s.pos - reuse, kept.drafter == Drafter::Starts)) {
           reset_slot(slot_id);
-          out_cached_tokens = 0;
-          return prefill_slot(slot_id, full_prompt_tokens, out_next_tok, out_last_logits, err);
+          reuse = 0;
         }
       }
 #endif
-      s.pos = reuse;
-      s.cached_tokens.resize(static_cast<size_t>(reuse));
+      if (reuse > 0) {
+        s.pos = reuse;
+        s.cached_tokens.resize(static_cast<size_t>(reuse));
 #if ANNUL_MUSE_HAS_GPU
-      if (kept.drafter != Drafter::Waits) {
-        s.df_ctx_pos = reuse;
-        if (pp_active() && static_cast<size_t>(slot_id) < pp_slot_df_ctx_pos_.size()) {
-          pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)] = reuse;
+        if (kept.drafter != Drafter::Waits) {
+          s.df_ctx_pos = reuse;
+          if (pp_active() && static_cast<size_t>(slot_id) < pp_slot_df_ctx_pos_.size()) {
+            pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)] = reuse;
+          }
         }
-      }
-      if (kept.drafter == Drafter::Starts) s.df_from = reuse;
+        if (kept.drafter == Drafter::Starts) s.df_from = reuse;
 #endif
+      }
     } else {
       reset_slot(slot_id);
     }
-    out_cached_tokens = reuse;
-    const bool ok = prefill_slot(slot_id, full_prompt_tokens.subspan(static_cast<size_t>(reuse)),
-                                 out_next_tok, out_last_logits, err);
+    const int32_t total_new = static_cast<int32_t>(full_prompt_tokens.size()) - reuse;
+    if (s.pos < 0 || s.pos > opts_.max_ctx || total_new > (opts_.max_ctx - s.pos)) {
+      err = "MuseGlimmerEngine: context length exceeded max_ctx";
+      return false;
+    }
+    st.slot_id = slot_id;
+    st.cached_tokens = reuse;
+    st.off = 0;
+    st.total_new = total_new;
+    st.discard = compute_prefill_discard(slot_id, total_new);
+    st.prepared = true;
+    return true;
+  }
+
+  // Advances an active chunked prefill by up to `max_chunk_tokens` tokens.
+  // When `out_done` becomes true, `out_next_tok` (and optional `out_last_logits`) is populated
+  // and any eligible prefix snapshot is saved.
+  bool step_prefill_chunk(
+      ChunkedPrefillState& st,
+      std::span<const int32_t> full_prompt_tokens,
+      int32_t max_chunk_tokens,
+      int32_t& out_next_tok,
+      std::vector<float>* out_last_logits,
+      bool& out_done,
+      std::string& err,
+      SparseLogitsBatch* sparse = nullptr) {
+    const auto suffix = full_prompt_tokens.subspan(static_cast<size_t>(st.cached_tokens));
+    const bool ok = step_prefill_chunk_suffix(
+        st, suffix, max_chunk_tokens, out_next_tok, out_last_logits, out_done, err, sparse);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
-    if (ok && full_prompt_tokens.size() >= 256u) {
+    if (ok && out_done && full_prompt_tokens.size() >= 256u) {
       if (pp_active()) {
-        if (opts_.prefix_snapshots > 0) maybe_save_pp_prefix_snapshot(slot_id);
+        if (opts_.prefix_snapshots > 0) maybe_save_pp_prefix_snapshot(st.slot_id);
       } else if (k_.kv_clone_2d != nullptr && k_.kv_clone_ring != nullptr) {
-        maybe_save_prefix_snapshot(slot_id);
+        maybe_save_prefix_snapshot(st.slot_id);
       }
     }
 #endif
     return ok;
+  }
+
+  // Convenience single-slot prefill with automatic SWA-safe prefix reuse +
+  // cross-slot GPU KV prefix cloning (from any active/idle slot or pinned checkpoint).
+  bool prefill_with_reuse(
+      int32_t slot_id,
+      std::span<const int32_t> full_prompt_tokens,
+      int32_t& out_next_tok,
+      int32_t& out_cached_tokens,
+      std::vector<float>* out_last_logits,
+      std::string& err,
+      bool may_draft = true) {
+    ChunkedPrefillState st{};
+    if (!begin_prefill_with_reuse(slot_id, full_prompt_tokens, may_draft, st, err)) {
+      return false;
+    }
+    out_cached_tokens = st.cached_tokens;
+    bool done = false;
+    return step_prefill_chunk(st, full_prompt_tokens, st.total_new, out_next_tok, out_last_logits, done, err);
   }
 
   [[nodiscard]] const MusePhaseTimings& last_phase_timings() const noexcept {
@@ -10914,25 +11038,17 @@ class MuseGlimmerEngine {
                              bool shas_df, int32_t sswa_start, int32_t sswa_count,
                              int32_t sdf_start, int32_t sdf_count) {
       if (stoks.empty() || shh != hh) return;
-      if (df_on && !shas_df) return;
       const size_t lim = std::min(stoks.size(), tokens.size());
       size_t common = 0;
       while (common < lim && stoks[common] == tokens[common]) ++common;
       if (common == tokens.size() && common > 0) --common;
       if (static_cast<int32_t>(common) <= best.tokens) return;
-      const size_t swa_lo = (tgt_w > 0 && common > tgt_w) ? (common - tgt_w) : 0u;
-      if (n_swa_layers_ > 0 && (swa_lo < static_cast<size_t>(sswa_start) ||
-                                common > static_cast<size_t>(sswa_start + sswa_count))) {
-        return;
-      }
-      if (df_on && df_w > 0) {
-        const size_t df_lo = (common > df_w) ? (common - df_w) : 0u;
-        if (df_lo < static_cast<size_t>(sdf_start) ||
-            common > static_cast<size_t>(sdf_start + sdf_count)) {
-          return;
-        }
-      }
-      best = {static_cast<int32_t>(common), shas_df ? Drafter::Rides : Drafter::Starts};
+      const auto plan = muse_pp::plan_prefix_snapshot_reuse(
+          static_cast<int32_t>(common), static_cast<int32_t>(tokens.size()),
+          n_swa_layers_, static_cast<int32_t>(tgt_w), sswa_start, sswa_count,
+          df_on, shas_df, may_draft, static_cast<int32_t>(df_w), sdf_start, sdf_count);
+      if (plan.tokens <= best.tokens) return;
+      best = {plan.tokens, plan.rides_df ? Drafter::Rides : Drafter::Starts};
       out_donor_slot = -1;
       out_snap_idx = static_cast<int32_t>(idx);
     };
@@ -11144,10 +11260,6 @@ class MuseGlimmerEngine {
     const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
     const int32_t swa_count = n_tok - swa_start;
     const bool has_df = slot_dflash2_synced(src_slot);
-    if (dflash2_loaded_ && !has_df) {
-      err = "MuseGlimmerEngine: snapshot source slot DFlash-2 unsynced";
-      return false;
-    }
     const int32_t df_w = (has_df && df_eff_swa_window_ > 0) ? df_eff_swa_window_ : 0;
     const int32_t df_start = (df_w > 0 && n_tok > df_w) ? (n_tok - df_w) : 0;
     const int32_t df_count = has_df ? (n_tok - df_start) : 0;
@@ -11870,7 +11982,7 @@ class MuseGlimmerEngine {
     sc_.soft_prob_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, probabilities);
     sc_.soft_cnt_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, counts);
     carve(M * sizeof(int32_t), sc_.argmax_off);
-    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (256);
+    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (512);
     // full-tree verify partials need 64 * kMuseVerifyKvSplits slots.
     const size_t flash_heads =
         static_cast<size_t>(std::max<int32_t>(kFlashSplitSlots, 64 * kMuseVerifyKvSplits)) *
@@ -15685,6 +15797,9 @@ class MuseGlimmerEngine {
       pp_slot_df_synced_[static_cast<size_t>(slot_id)] = wm.slot_df_synced ? 1u : 0u;
       pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)] = wm.slot_df_ctx_pos;
     }
+    if (static_cast<size_t>(slot_id) < slots_.size()) {
+      slots_[static_cast<size_t>(slot_id)].df_from = wm.slot_df_from;
+    }
   }
 
   bool pp_ipc_call_and_sync(int32_t si, muse_pp::PpIpcOpcode op, std::string& err) {
@@ -15795,9 +15910,13 @@ class MuseGlimmerEngine {
     }
     const auto& src = slots_[static_cast<size_t>(src_slot)];
     const int32_t n_tok = static_cast<int32_t>(src.cached_tokens.size());
-    if (n_tok < 256 || src.pos != n_tok) return;
-    const bool has_df = slot_dflash2_synced(src_slot);
-    if (has_dflash2() && !has_df) return;
+    bool save_df = false;
+    if (!muse_pp::should_save_pp_prefix_snapshot(
+            pp_active(), opts_.prefix_snapshots, n_tok, src.pos,
+            slot_dflash2_synced(src_slot), save_df)) {
+      return;
+    }
+    const bool has_df = save_df;
     const uint64_t hh = hash_prefix_head(src.cached_tokens);
     for (auto& ps : pp_prefix_snaps_) {
       if (ps.head_hash == hh && ps.tokens == src.cached_tokens) {
@@ -16592,60 +16711,63 @@ class MuseGlimmerEngine {
     return true;
   }
 
-  bool prefill_impl_pp(
-      int32_t slot_id,
-      std::span<const int32_t> tokens,
+  bool step_prefill_chunk_pp(
+      ChunkedPrefillState& st,
+      std::span<const int32_t> suffix,
+      int32_t budget,
       int32_t& out_next_tok,
       std::vector<float>* out_last_logits,
+      bool& out_done,
       SparseLogitsBatch* sparse,
       std::string& err) {
-    const int32_t N = static_cast<int32_t>(tokens.size());
-    const auto& s_coord = slots_[static_cast<size_t>(slot_id)];
-    const int32_t df_ring_cap = pp_worker_meta_.back().df_swa_ring_cap;
-    const int32_t df_ctx_pos = (static_cast<size_t>(slot_id) < pp_slot_df_ctx_pos_.size())
-                                   ? pp_slot_df_ctx_pos_[static_cast<size_t>(slot_id)]
-                                   : 0;
-    const int32_t discard = muse_dflash_discard_rows(
-        N, opts_.max_batch, df_ring_cap,
-        opts_.dflash_live_tail && has_dflash2() && pp_df_cfg_.sliding_window > 0 &&
-            df_ctx_pos == s_coord.pos);
-
+    out_done = false;
     std::vector<PpPipelineJob> jobs;
     std::vector<int32_t> last_argmax;
-    for (int32_t off = 0; off < N;) {
-      const int32_t chunk = std::min(opts_.max_batch, N - off);
-      const bool is_last = (off + chunk == N);
+    const int32_t end_off = st.off + budget;
+    for (int32_t cur_off = st.off; cur_off < end_off;) {
+      int32_t chunk = std::min<int32_t>(opts_.max_batch, end_off - cur_off);
+      if (cur_off < st.discard) chunk = std::min<int32_t>(chunk, st.discard - cur_off);
+      const bool is_last = (cur_off + chunk == st.total_new);
       PpPipelineJob jb{};
-      jb.tokens = tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk));
-      jb.single_slot_id = slot_id;
+      jb.tokens = suffix.subspan(static_cast<size_t>(cur_off), static_cast<size_t>(chunk));
+      jb.single_slot_id = st.slot_id;
       jb.n_logit_rows = is_last ? 1 : 0;
       jb.mode = ForwardMode::Standard;
       jb.out_argmax = is_last ? &last_argmax : nullptr;
       jb.out_logits = is_last ? out_last_logits : nullptr;
       jb.out_sparse = is_last ? sparse : nullptr;
-      jb.discard_taps = (off < discard);
-      jb.skipped = (off == discard) ? discard : 0;
+      jb.discard_taps = (cur_off < st.discard);
+      jb.skipped = (cur_off == st.discard) ? st.discard : 0;
       jb.commit_df_taps = has_dflash2();
       jb.taps_mode = jb.discard_taps ? DFlashTaps::DiscardOverwritten : DFlashTaps::Default;
       jobs.push_back(jb);
-      off += chunk;
+      cur_off += chunk;
     }
 
     if (!run_pp_pipeline_jobs(jobs, err)) {
-      reset_slot(slot_id);
+      reset_slot(st.slot_id);
+      st.prepared = false;
       return false;
     }
-    if (last_argmax.empty()) {
-      err = "MuseGlimmerEngine: PP prefill returned empty argmax";
-      return false;
-    }
-    out_next_tok = last_argmax[0];
+    const auto slice = suffix.subspan(static_cast<size_t>(st.off), static_cast<size_t>(budget));
     const auto now = std::chrono::steady_clock::now();
-    auto& s = slots_[static_cast<size_t>(slot_id)];
-    s.pos += N;
+    auto& s = slots_[static_cast<size_t>(st.slot_id)];
+    s.pos += budget;
     s.max_written_pos = std::max(s.max_written_pos, s.pos);
-    s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.end());
+    s.cached_tokens.insert(s.cached_tokens.end(), slice.begin(), slice.end());
     touch_slot_state(s, /*set_touched=*/true, now);
+    st.off = end_off;
+    if (st.off == st.total_new) {
+      if (last_argmax.empty()) {
+        err = "MuseGlimmerEngine: PP prefill returned empty argmax";
+        reset_slot(st.slot_id);
+        st.prepared = false;
+        return false;
+      }
+      out_next_tok = last_argmax[0];
+      out_done = true;
+      st.prepared = false;
+    }
     return true;
   }
 
@@ -16946,6 +17068,7 @@ class MuseGlimmerEngine {
       const auto& s = slots_[static_cast<size_t>(slot_id)];
       m.slot_df_synced = slot_dflash2_synced(slot_id) ? 1 : 0;
       m.slot_df_ctx_pos = s.df_ctx_pos;
+      m.slot_df_from = s.df_from;
     }
   }
 
@@ -18070,7 +18193,7 @@ class MuseGlimmerEngine {
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     const bool want_mxfp4_q8 = true;
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    const bool want_mxfp4_q8 = (M > 16);
+    const bool want_mxfp4_q8 = (M > 16 || (M >= 5 && k_.mxfp4_wmma16_int8 != nullptr));
 #else
     const bool want_mxfp4_q8 = false;
 #endif
@@ -25045,7 +25168,7 @@ class MuseGlimmerEngine {
                            nullptr, false, sparse, nullptr, {}, {}, nullptr, false, 0, 0, false, taps);
   }
 
-  static constexpr int32_t kFlashSplitSlots = 256;
+  static constexpr int32_t kFlashSplitSlots = 512;
   #if ((defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)) && \
       defined(ANNUL_MUSE_VERIFY_KV_SPLITS)
