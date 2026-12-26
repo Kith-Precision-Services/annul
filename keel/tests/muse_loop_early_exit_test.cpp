@@ -2426,6 +2426,62 @@ int test_q8_soa_m1_null_qs_and_loop_split_graph(
   CHECK(gtp == etp && gd1t == ed1t && gd2t == ed2t);
   CHECK(vec_bit_equal(gp, ep) && vec_bit_equal(gd1, ed1) && vec_bit_equal(gd2, ed2));
   std::printf("[PASS] Q8Soa M=1 (X_qs==0 o_proj) + loop_ctrl pre_ffn_qs + eps=0.05 SplitLoopGraph vs eager\n");
+
+  // Verify --embed-offload host vs gpu bit-exact parity (logits + read_token_embedding_f32)
+  // and split io_scratch_buf_ end-to-end behavior.
+  auto run_embed_mode = [&](kps::keel::MuseEmbedOffloadMode emode, size_t& out_host_bytes,
+                            std::vector<float>& lg_p, std::vector<float>& lg_d1,
+                            int32_t& tp, int32_t& td1,
+                            std::vector<std::vector<float>>& emb_rows) -> int {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_slots = 1;
+    opts.max_batch = 16;
+    opts.max_ctx = 64;
+    opts.kv_quant = VellumKvQuantMode::FP16;
+    opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+    opts.mixa_gguf_path = gguf_path.string();
+    opts.loop_sidecar_path = mid_sidecar.string();
+    opts.loop_passes = 4;
+    opts.loop_min_passes = 2;
+    opts.loop_exit_eps = 0.05f;
+    opts.use_graphs = true;
+    opts.embed_offload = emode;
+    apply_test_hsaco(opts);
+    std::string err;
+    CHECK(eng.init(opts, err) && eng.load_model_dir(model_dir, err));
+    out_host_bytes = eng.embed_host_bytes();
+    emb_rows.clear();
+    for (int32_t tid : {0, 7, 39, 127}) {
+      std::vector<float> row(static_cast<size_t>(D), 0.0f);
+      CHECK(eng.read_token_embedding_f32(tid, row));
+      emb_rows.push_back(std::move(row));
+    }
+    CHECK(eng.prefill_slot(0, prompt, tp, &lg_p, err));
+    const std::vector<int32_t> tok1{tp};
+    CHECK(eng.prefill_slot(0, tok1, td1, &lg_d1, err));
+    return 0;
+  };
+  size_t emb_b_gpu = 0, emb_b_host = 0;
+  std::vector<float> eg_p, eg_d1, eh_p, eh_d1;
+  int32_t egtp = 0, egtd1 = 0, ehtp = 0, ehtd1 = 0;
+  std::vector<std::vector<float>> er_gpu, er_host;
+  CHECK(run_embed_mode(kps::keel::MuseEmbedOffloadMode::Gpu, emb_b_gpu, eg_p, eg_d1, egtp, egtd1, er_gpu) == 0);
+  CHECK(run_embed_mode(kps::keel::MuseEmbedOffloadMode::Host, emb_b_host, eh_p, eh_d1, ehtp, ehtd1, er_host) == 0);
+  CHECK(emb_b_gpu == 0u);
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+  CHECK(emb_b_host > 0u);
+#endif
+  CHECK(egtp == ehtp && egtd1 == ehtd1);
+  CHECK(vec_bit_equal(eg_p, eh_p) && vec_bit_equal(eg_d1, eh_d1));
+  CHECK(er_gpu.size() == er_host.size());
+  for (size_t i = 0; i < er_gpu.size(); ++i) {
+    CHECK(vec_bit_equal(er_gpu[i], er_host[i]));
+  }
+  std::printf("[PASS] embed_offload host vs gpu bit-exact (host_bytes=%zu) + io_scratch_buf_ split\n",
+              emb_b_host);
   return 0;
 }
 

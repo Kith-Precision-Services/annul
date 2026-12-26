@@ -150,6 +150,7 @@ struct CliOptions {
   double tree_spine_min_prob{0.0};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
+  kps::keel::MuseEmbedOffloadMode embed_offload{kps::keel::MuseEmbedOffloadMode::Auto};
   double prefill_iu4_clip{0.90};
   int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
@@ -247,6 +248,7 @@ void print_usage(const char* argv0) {
       << "  --solospec-sparse-draft <F> Opt-in block-shared sparse MLP keep fraction for SoloSpecDraft only (0.1..1.0, default: 1.0 = off; verify stays exact dense)\n"
       << "  --prefill-mode <m>     AMD gfx1151 / CUDA sm_80+ prefill engine: exact|iu8|iu4 (default: exact)\n"
       << "  --prefill-shadow <m>   Prefill weight buffer mode: auto|persistent|stream (default: auto)\n"
+      << "  --embed-offload <m>    token_embd placement: auto|gpu|host (default: auto = host/GTT on discrete AQL/ZE)\n"
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
@@ -673,6 +675,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else if (v == "persistent") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Persistent;
       else if (v == "stream") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Stream;
       else { err = "invalid --prefill-shadow (expected auto, persistent, or stream)"; return false; }
+    } else if (arg == "--embed-offload") {
+      auto v = need_val(arg);
+      if (v == "auto") opts.embed_offload = kps::keel::MuseEmbedOffloadMode::Auto;
+      else if (v == "gpu") opts.embed_offload = kps::keel::MuseEmbedOffloadMode::Gpu;
+      else if (v == "host") opts.embed_offload = kps::keel::MuseEmbedOffloadMode::Host;
+      else { err = "invalid --embed-offload (expected auto, gpu, or host)"; return false; }
     } else if (arg == "--no-prefill-iu4") {
       opts.prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
     } else if (arg == "--prefill-iu4-clip") {
@@ -8095,6 +8103,22 @@ bool test_dflash_move2_cli() {
     const char* bad[] = {"annul_muse_serve", "--self-test", "--dflash-kv-quant", "int9"};
     if (parse_cli(4, const_cast<char**>(bad), o, e)) return false;
   }
+  for (const auto& [val, want] : std::initializer_list<std::pair<const char*, kps::keel::MuseEmbedOffloadMode>>{
+           {"auto", kps::keel::MuseEmbedOffloadMode::Auto},
+           {"gpu", kps::keel::MuseEmbedOffloadMode::Gpu},
+           {"host", kps::keel::MuseEmbedOffloadMode::Host},
+       }) {
+    CliOptions o{};
+    std::string e;
+    const char* argv[] = {"annul_muse_serve", "--self-test", "--embed-offload", val};
+    if (!parse_cli(4, const_cast<char**>(argv), o, e) || o.embed_offload != want) return false;
+  }
+  {
+    CliOptions o{};
+    std::string e;
+    const char* bad[] = {"annul_muse_serve", "--self-test", "--embed-offload", "disk"};
+    if (parse_cli(4, const_cast<char**>(bad), o, e)) return false;
+  }
   return true;
 }
 
@@ -9527,6 +9551,7 @@ int main(int argc, char** argv) {
   init_opts.tree_spine_min_prob = static_cast<float>(opts.tree_spine_min_prob);
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
+  init_opts.embed_offload = opts.embed_offload;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefix_snapshots = opts.prefix_snapshots;
