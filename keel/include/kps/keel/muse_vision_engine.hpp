@@ -40,6 +40,13 @@ struct VisionWeightsLayout {
   MuseVisionConfig cfg = MuseVisionConfig::DefaultGlimmer15();
   uint64_t slab_base_va = 0;
   size_t total_bytes = 0;
+  size_t pre_off = 0;
+  size_t pre_bytes = 0;
+  size_t post_off = 0;
+  size_t post_bytes = 0;
+  size_t max_layer_bytes = 0;
+  std::array<size_t, 50> layer_offs{};
+  std::array<size_t, 50> layer_bytes{};
   uint64_t patch_embed_w = 0;
   uint64_t pos_emb_table = 0;
   uint64_t ln_pre_w = 0, ln_pre_b = 0;
@@ -48,6 +55,34 @@ struct VisionWeightsLayout {
   uint64_t adapter_fc2_w = 0;
   uint64_t vision_proj_w = 0;
   std::array<VisionLayerPtrs, 50> layers{};
+
+  [[nodiscard]] size_t stage_buffer_bytes() const noexcept {
+    return std::max({pre_bytes, max_layer_bytes, post_bytes});
+  }
+
+  [[nodiscard]] uint64_t rebase_pre(uint64_t va, uint64_t stage_base_va) const noexcept {
+    return stage_base_va + (va - (slab_base_va + static_cast<uint64_t>(pre_off)));
+  }
+
+  [[nodiscard]] uint64_t rebase_post(uint64_t va, uint64_t stage_base_va) const noexcept {
+    return stage_base_va + (va - (slab_base_va + static_cast<uint64_t>(post_off)));
+  }
+
+  [[nodiscard]] VisionLayerPtrs rebased_layer(int32_t l, uint64_t stage_base_va) const noexcept {
+    const auto& src = layers[static_cast<size_t>(l)];
+    const uint64_t base_va = slab_base_va + static_cast<uint64_t>(layer_offs[static_cast<size_t>(l)]);
+    auto r = [&](uint64_t va) noexcept -> uint64_t { return stage_base_va + (va - base_va); };
+    VisionLayerPtrs out{};
+    out.norm1_w = r(src.norm1_w); out.norm1_b = r(src.norm1_b);
+    out.q_w = r(src.q_w); out.q_b = r(src.q_b);
+    out.k_w = r(src.k_w); out.k_b = r(src.k_b);
+    out.v_w = r(src.v_w); out.v_b = r(src.v_b);
+    out.o_w = r(src.o_w); out.o_b = r(src.o_b);
+    out.norm2_w = r(src.norm2_w); out.norm2_b = r(src.norm2_b);
+    out.fc1_w = r(src.fc1_w); out.fc1_b = r(src.fc1_b);
+    out.fc2_w = r(src.fc2_w); out.fc2_b = r(src.fc2_b);
+    return out;
+  }
 };
 
 struct VisionScratchLayout {
@@ -197,26 +232,21 @@ template <typename AllocFn, typename H2dFn>
   };
 
   const auto& c = out.cfg;
+  out.pre_off = total;
   if (!req("model.vision_tower.patch_embedder.patch_embedding.weight", &out.patch_embed_w,
            {c.hidden_size, c.patch_dim()}) ||
       !req("model.vision_tower.patch_embedder.position_embedding_table.weight", &out.pos_emb_table,
            {c.pos_emb_height * c.pos_emb_width, c.hidden_size}) ||
       !req("model.vision_tower.ln_pre.weight", &out.ln_pre_w, {c.hidden_size}) ||
-      !req("model.vision_tower.ln_pre.bias", &out.ln_pre_b, {c.hidden_size}) ||
-      !req("model.vision_tower.ln_post.weight", &out.ln_post_w, {c.hidden_size}) ||
-      !req("model.vision_tower.ln_post.bias", &out.ln_post_b, {c.hidden_size}) ||
-      !req("model.vision_adapter.fc1.weight", &out.adapter_fc1_w,
-           {c.projector_hidden_size, c.out_hidden_size}) ||
-      !req("model.vision_adapter.fc2.weight", &out.adapter_fc2_w,
-           {c.projector_hidden_size, c.projector_hidden_size}) ||
-      !req("model.vision_projection.weight", &out.vision_proj_w,
-           {c.text_hidden_size, c.projector_hidden_size})) {
+      !req("model.vision_tower.ln_pre.bias", &out.ln_pre_b, {c.hidden_size})) {
     return false;
   }
+  out.pre_bytes = total - out.pre_off;
 
   for (int32_t l = 0; l < c.num_layers; ++l) {
     const std::string pfx = "model.vision_tower.layers." + std::to_string(l) + ".";
     auto& lp = out.layers[static_cast<size_t>(l)];
+    out.layer_offs[static_cast<size_t>(l)] = total;
     if (!req(pfx + "norm1.weight", &lp.norm1_w, {c.hidden_size}) ||
         !req(pfx + "norm1.bias", &lp.norm1_b, {c.hidden_size}) ||
         !req(pfx + "attn.q_proj.weight", &lp.q_w, {c.hidden_size, c.hidden_size}) ||
@@ -235,7 +265,23 @@ template <typename AllocFn, typename H2dFn>
         !req(pfx + "mlp.fc2.bias", &lp.fc2_b, {c.hidden_size})) {
       return false;
     }
+    const size_t lbytes = total - out.layer_offs[static_cast<size_t>(l)];
+    out.layer_bytes[static_cast<size_t>(l)] = lbytes;
+    out.max_layer_bytes = std::max(out.max_layer_bytes, lbytes);
   }
+
+  out.post_off = total;
+  if (!req("model.vision_tower.ln_post.weight", &out.ln_post_w, {c.hidden_size}) ||
+      !req("model.vision_tower.ln_post.bias", &out.ln_post_b, {c.hidden_size}) ||
+      !req("model.vision_adapter.fc1.weight", &out.adapter_fc1_w,
+           {c.projector_hidden_size, c.out_hidden_size}) ||
+      !req("model.vision_adapter.fc2.weight", &out.adapter_fc2_w,
+           {c.projector_hidden_size, c.projector_hidden_size}) ||
+      !req("model.vision_projection.weight", &out.vision_proj_w,
+           {c.text_hidden_size, c.projector_hidden_size})) {
+    return false;
+  }
+  out.post_bytes = total - out.post_off;
 
   uint64_t base_va = 0;
   if (!alloc_slab(total, base_va, err)) return false;
