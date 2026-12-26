@@ -131,8 +131,9 @@ void print_usage(std::ostream& os) {
   os << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL --out-dir DIR "
         "[--weight-format had128s4|mxfp4|mixa|fitq2] [--mixa-gguf FILE] "
         "[--loop-sidecar FILE] [--loop-passes N] [--loop-min-passes N] [--loop-exit-eps F] "
-        "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--tap-pre-window 0] [--max-ctx 8192] "
-        "[--max-batch 512] [--max-logit-rows 128] [--max-rows 0] [--max-turn-tokens 0]\n";
+        "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--unnormalized-topk] "
+        "[--tap-pre-window 0] [--max-ctx 8192] [--max-batch 512] [--max-logit-rows 128] "
+        "[--max-rows 0] [--max-turn-tokens 0]\n";
 }
 
 }  // namespace
@@ -147,12 +148,14 @@ int main(int argc, char** argv) {
   int32_t loop_min_passes = 2;
   float loop_exit_eps = 0.0f;
   int32_t top_k = 64;
+  bool unnormalized_topk = false;
   int32_t tap_pre_window = 0;
   int32_t max_rows = 0;
   int32_t max_turn_tokens = 0;
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_logit_rows = 128;
+  bool max_logit_rows_explicit = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string_view a = argv[i];
@@ -187,12 +190,16 @@ int main(int argc, char** argv) {
       loop_exit_eps = std::stof(need("--loop-exit-eps"));
     }
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
+    else if (a == "--unnormalized-topk") unnormalized_topk = true;
     else if (a == "--tap-pre-window") tap_pre_window = std::stoi(need("--tap-pre-window"));
     else if (a == "--max-rows") max_rows = std::stoi(need("--max-rows"));
     else if (a == "--max-turn-tokens") max_turn_tokens = std::stoi(need("--max-turn-tokens"));
     else if (a == "--max-ctx") max_ctx = std::stoi(need("--max-ctx"));
     else if (a == "--max-batch") max_batch = std::stoi(need("--max-batch"));
-    else if (a == "--max-logit-rows") max_logit_rows = std::stoi(need("--max-logit-rows"));
+    else if (a == "--max-logit-rows") {
+      max_logit_rows = std::stoi(need("--max-logit-rows"));
+      max_logit_rows_explicit = true;
+    }
     else {
       std::cerr << "unknown arg: " << a << "\n";
       return 2;
@@ -236,14 +243,27 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (loop_exit_eps > 0.0f && !max_logit_rows_explicit) {
+    // Match live adaptive-loop pass-2/3/4 chunking distribution by default.
+    max_logit_rows = 16;
+  }
+  if (max_logit_rows <= 0) {
+    std::cerr << "--max-logit-rows must be > 0\n";
+    return 2;
+  }
+  if (top_k <= 0) {
+    std::cerr << "--top-k must be > 0\n";
+    return 2;
+  }
   if (tap_pre_window < 0) {
     std::cerr << "--tap-pre-window must be >= 0\n";
     return 2;
   }
-  std::vector<int32_t> draft_layers = parse_layer_spec(draft_spec);
+  std::vector<int32_t> draft_layers =
+      (draft_spec == "none" || draft_spec == "off") ? std::vector<int32_t>{} : parse_layer_spec(draft_spec);
   std::vector<int32_t> tap_layers = parse_layer_spec(tap_spec);
-  if (draft_layers.empty()) {
-    std::cerr << "empty --draft-layers\n";
+  if (draft_layers.empty() && tap_layers.empty()) {
+    std::cerr << "empty --draft-layers and --tap-layers\n";
     return 2;
   }
 
@@ -327,13 +347,17 @@ int main(int argc, char** argv) {
   if (!opts.mixa_gguf_path.empty()) std::cerr << " (" << opts.mixa_gguf_path << ")";
   std::cerr << " in " << load_s << "s; rows=" << rows.size()
             << " taps=" << tap_layers.size() << " draft=" << draft_layers.size()
-            << " top_k=" << top_k << "\n";
+            << " top_k=" << top_k
+            << " max_logit_rows=" << max_logit_rows
+            << " unnormalized_topk=" << (unnormalized_topk ? "true" : "false") << "\n";
 
   kps::keel::MuseGlimmerEngine::MuseTeacherCaptureSpec spec{};
   spec.draft_layers = draft_layers;
   spec.tap_layers = tap_layers;
   spec.top_k = top_k;
   spec.tap_pre_window = tap_pre_window;
+  spec.max_sup_chunk = max_logit_rows;
+  spec.unnormalized_topk = unnormalized_topk;
 
   std::vector<TensorEntry> entries;
   std::vector<std::vector<uint8_t>> blobs;
@@ -406,6 +430,8 @@ int main(int argc, char** argv) {
     write_int_vec_json(mfs, tap_layers);
     mfs << ",\"hidden_size\":" << engine.arch().dim
         << ",\"top_k\":" << top_k
+        << ",\"unnormalized_topk\":" << (unnormalized_topk ? "true" : "false")
+        << ",\"max_logit_rows\":" << max_logit_rows
         << ",\"kv_dim\":" << kvdim
         << ",\"rows\":" << rows_meta.str() << "}\n";
   }

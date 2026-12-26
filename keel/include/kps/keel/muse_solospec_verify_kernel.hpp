@@ -68,6 +68,38 @@ __device__ __forceinline__ int32_t muse_sv_shfl_down_i32(int32_t v, int off) noe
 #endif
 }
 
+__device__ __forceinline__ float muse_sv_shfl_xor_f32(float v, int mask) noexcept {
+#if defined(__CUDACC__)
+  return __shfl_xor_sync(0xffffffffu, v, mask, 32);
+#else
+  return __shfl_xor(v, mask, 32);
+#endif
+}
+
+__device__ __forceinline__ int32_t muse_sv_shfl_xor_i32(int32_t v, int mask) noexcept {
+#if defined(__CUDACC__)
+  return __shfl_xor_sync(0xffffffffu, v, mask, 32);
+#else
+  return __shfl_xor(v, mask, 32);
+#endif
+}
+
+__device__ __forceinline__ float muse_sv_shfl_f32(float v, int src_lane) noexcept {
+#if defined(__CUDACC__)
+  return __shfl_sync(0xffffffffu, v, src_lane, 32);
+#else
+  return __shfl(v, src_lane, 32);
+#endif
+}
+
+__device__ __forceinline__ int32_t muse_sv_shfl_i32(int32_t v, int src_lane) noexcept {
+#if defined(__CUDACC__)
+  return __shfl_sync(0xffffffffu, v, src_lane, 32);
+#else
+  return __shfl(v, src_lane, 32);
+#endif
+}
+
 __device__ __forceinline__ double muse_sv_shfl_down_f64(double v, int off) noexcept {
   uint64_t bits = 0ull;
   __builtin_memcpy(&bits, &v, sizeof(bits));
@@ -426,11 +458,15 @@ __device__ __forceinline__ float muse_bf16_to_f32_dev(uint16_t b) noexcept {
   return __uint_as_float(static_cast<uint32_t>(b) << 16u);
 }
 
-__device__ __forceinline__ float muse_sv_shfl_xor_f32(float v, int mask) noexcept {
+__device__ __forceinline__ void muse_sv_wave_lds_sync() noexcept {
 #if defined(__CUDACC__)
-  return __shfl_xor_sync(0xffffffffu, v, mask, 32);
-#else
-  return __shfl_xor(v, mask, 32);
+  __syncwarp();
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+  __builtin_amdgcn_wave_barrier();
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+  __builtin_amdgcn_wave_barrier();
 #endif
 }
 
@@ -1374,8 +1410,320 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_dflash2_pack_lm_rows(
 }
 
 // ---------------------------------------------------------------------------
-// SoloSpec-AR v2 Full-Vocab Softcapped log_q Top-K + d2t Remap.
-// Streaming 3-pass selection (< 256 B LDS) works cleanly for any V_d.
+// Pure-FP32 Warp-Bitonic Top-32 Helpers (Shared by 64-WG Split-Vocab Top-K & Merge)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void muse_ssar_warp_bitonic_merge_desc32(
+    float& val, int32_t& id, uint32_t lane) noexcept {
+#pragma unroll
+  for (uint32_t j = 16u; j > 0u; j >>= 1u) {
+    const float ov = muse_sv_shfl_xor_f32(val, static_cast<int>(j));
+    const int32_t oi = muse_sv_shfl_xor_i32(id, static_cast<int>(j));
+    const bool is_upper = ((lane & j) != 0u);
+    const bool other_better = muse_sv_better(ov, oi, val, id);
+    if ((!is_upper && other_better) || (is_upper && !other_better)) {
+      val = ov;
+      id = oi;
+    }
+  }
+}
+
+__device__ __forceinline__ void muse_ssar_warp_bitonic_sort_desc32(
+    float& val, int32_t& id, uint32_t lane) noexcept {
+#pragma unroll
+  for (uint32_t k = 2u; k <= 32u; k <<= 1u) {
+#pragma unroll
+    for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+      const float ov = muse_sv_shfl_xor_f32(val, static_cast<int>(j));
+      const int32_t oi = muse_sv_shfl_xor_i32(id, static_cast<int>(j));
+      const bool asc = ((lane & k) != 0u);
+      const bool is_upper = ((lane & j) != 0u);
+      const bool other_better = muse_sv_better(ov, oi, val, id);
+      const bool swap = (asc == is_upper) ? other_better : !other_better;
+      if (swap) {
+        val = ov;
+        id = oi;
+      }
+    }
+  }
+}
+
+// Reduces 8 warps (256 elements) to the exact top-32 sorted descending in s_wv[0][0..31],
+// then merges into running top-32 accumulator s_acc_v[0..31], s_acc_i[0..31] when has_acc != 0.
+__device__ __forceinline__ void muse_ssar_block_reduce_top32(
+    float val,
+    int32_t id,
+    float (&s_wv)[8][32],
+    int32_t (&s_wi)[8][32],
+    float (&s_acc_v)[32],
+    int32_t (&s_acc_i)[32],
+    bool has_acc,
+    uint32_t sg,
+    uint32_t lane) noexcept {
+  muse_ssar_warp_bitonic_sort_desc32(val, id, lane);
+  s_wv[sg][lane] = val;
+  s_wi[sg][lane] = id;
+  __syncthreads();
+
+  auto merge_pair = [&](uint32_t a, uint32_t b) __attribute__((always_inline)) {
+    float v0 = s_wv[a][lane];
+    int32_t i0 = s_wi[a][lane];
+    const float v1 = s_wv[b][31u - lane];
+    const int32_t i1 = s_wi[b][31u - lane];
+    if (muse_sv_better(v1, i1, v0, i0)) {
+      v0 = v1;
+      i0 = i1;
+    }
+    muse_ssar_warp_bitonic_merge_desc32(v0, i0, lane);
+    s_wv[a][lane] = v0;
+    s_wi[a][lane] = i0;
+  };
+
+  if (sg < 4u) merge_pair(sg, sg + 4u);
+  __syncthreads();
+  if (sg < 2u) merge_pair(sg, sg + 2u);
+  __syncthreads();
+  if (sg == 0u) {
+    merge_pair(0u, 1u);
+    float v0 = s_wv[0][lane];
+    int32_t i0 = s_wi[0][lane];
+    if (has_acc) {
+      const float v1 = s_acc_v[31u - lane];
+      const int32_t i1 = s_acc_i[31u - lane];
+      if (muse_sv_better(v1, i1, v0, i0)) {
+        v0 = v1;
+        i0 = i1;
+      }
+      muse_ssar_warp_bitonic_merge_desc32(v0, i0, lane);
+    }
+    s_acc_v[lane] = v0;
+    s_acc_i[lane] = i0;
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ void muse_ssar_lse_combine_f32(
+    float& m0, float& s0, float m1, float s1) noexcept {
+  if (!(s1 > 0.0f) || !isfinite(m1)) return;
+  if (!(s0 > 0.0f) || !isfinite(m0)) {
+    m0 = m1;
+    s0 = s1;
+    return;
+  }
+  if (m1 > m0) {
+    s0 = s0 * expf(m0 - m1) + s1;
+    m0 = m1;
+  } else {
+    s0 = s0 + s1 * expf(m1 - m0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 64-WG Split-Vocab Pure-FP32 Register Top-K + Online LogSumExp (Stage 1)
+// Single DRAM read per row across n_splits (up to 64) WGs, zero FP64.
+// Grid: (n_splits, M, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_topk_d2t_split(
+    const float* __restrict__ raw_logits,
+    const int32_t* __restrict__ d2t,  // nullable (identity when null)
+    float* __restrict__ part_max,     // [M, n_splits]
+    float* __restrict__ part_sum,     // [M, n_splits]
+    float* __restrict__ part_vals,    // [M, n_splits, k_top]
+    int32_t* __restrict__ part_ids,   // [M, n_splits, k_top]
+    const int32_t* __restrict__ dev_alive,  // nullable; if *dev_alive == 0 early return
+    int32_t M,
+    int32_t V_active,
+    int32_t k_top,
+    int32_t n_splits,
+    float output_multiplier,
+    float softcap) {
+  if (dev_alive != nullptr && *dev_alive == 0) return;
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || s >= n_splits || V_active <= 0 || k_top <= 0 || k_top > 32) return;
+
+  __shared__ float   s_wv[8][32];
+  __shared__ int32_t s_wi[8][32];
+  __shared__ float   s_acc_v[32];
+  __shared__ int32_t s_acc_i[32];
+  __shared__ float   s_wm[8];
+  __shared__ float   s_ws[8];
+
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t sg = tid >> 5u;
+  const float neg_inf = __int_as_float(0xff800000);
+  const int32_t k_lim = (k_top <= 32) ? k_top : 32;
+
+  const int32_t chunk = (V_active + n_splits - 1) / n_splits;
+  const int32_t lo = s * chunk;
+  const int32_t hi = (lo + chunk < V_active) ? (lo + chunk) : V_active;
+  const float* row = raw_logits + static_cast<size_t>(m) * static_cast<size_t>(V_active);
+
+  float t_max = neg_inf;
+  float t_sum = 0.0f;
+  bool has_acc = false;
+
+  if (lo >= hi) {
+    if (tid == 0u) {
+      const size_t ms_idx = static_cast<size_t>(m) * static_cast<size_t>(n_splits) + static_cast<size_t>(s);
+      part_max[ms_idx] = neg_inf;
+      part_sum[ms_idx] = 0.0f;
+    }
+    if (tid < static_cast<uint32_t>(k_lim)) {
+      const size_t p_off = (static_cast<size_t>(m) * static_cast<size_t>(n_splits) + static_cast<size_t>(s)) *
+                           static_cast<size_t>(k_top) + tid;
+      part_vals[p_off] = neg_inf;
+      part_ids[p_off] = 0x7fffffff;
+    }
+    return;
+  }
+
+  for (int32_t base = lo; base < hi; base += 256) {
+    const int32_t idx = base + static_cast<int32_t>(tid);
+    float z = neg_inf;
+    int32_t gid = 0x7fffffff;
+    if (idx < hi) {
+      const float scaled = row[idx] * output_multiplier;
+      const float c = (softcap > 0.0f) ? (softcap * tanhf(scaled / softcap)) : scaled;
+      if (isfinite(c)) {
+        z = c;
+        gid = d2t ? d2t[idx] : idx;
+        if (z > t_max) {
+          t_sum = (t_sum > 0.0f) ? (t_sum * expf(t_max - z) + 1.0f) : 1.0f;
+          t_max = z;
+        } else {
+          t_sum += expf(z - t_max);
+        }
+      }
+    }
+    muse_ssar_block_reduce_top32(z, gid, s_wv, s_wi, s_acc_v, s_acc_i, has_acc, sg, lane);
+    has_acc = true;
+  }
+
+  // Online FP32 LSE reduction across 8 warps.
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float om = muse_sv_shfl_xor_f32(t_max, off);
+    const float os = muse_sv_shfl_xor_f32(t_sum, off);
+    muse_ssar_lse_combine_f32(t_max, t_sum, om, os);
+  }
+  if (lane == 0u) {
+    s_wm[sg] = t_max;
+    s_ws[sg] = t_sum;
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    float gm = neg_inf;
+    float gs = 0.0f;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+      muse_ssar_lse_combine_f32(gm, gs, s_wm[w], s_ws[w]);
+    }
+    const size_t ms_idx = static_cast<size_t>(m) * static_cast<size_t>(n_splits) + static_cast<size_t>(s);
+    part_max[ms_idx] = gm;
+    part_sum[ms_idx] = gs;
+  }
+  if (tid < static_cast<uint32_t>(k_lim)) {
+    const size_t p_off = (static_cast<size_t>(m) * static_cast<size_t>(n_splits) + static_cast<size_t>(s)) *
+                         static_cast<size_t>(k_top) + tid;
+    part_vals[p_off] = s_acc_v[tid];
+    part_ids[p_off] = s_acc_i[tid];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 64-WG Split-Vocab Pure-FP32 Merge (Stage 2)
+// Grid: (M, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_topk_d2t_merge(
+    const float* __restrict__ part_max,     // [M, n_splits]
+    const float* __restrict__ part_sum,     // [M, n_splits]
+    const float* __restrict__ part_vals,    // [M, n_splits, k_top]
+    const int32_t* __restrict__ part_ids,   // [M, n_splits, k_top]
+    float* __restrict__ out_log_q,          // [*, k_top]
+    int32_t* __restrict__ out_ids,          // [*, k_top]
+    const int32_t* __restrict__ dev_alive,  // nullable
+    int32_t M,
+    int32_t dst_row_off,
+    int32_t k_top,
+    int32_t n_splits) {
+  if (dev_alive != nullptr && *dev_alive == 0) return;
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M || k_top <= 0 || k_top > 32 || n_splits <= 0) return;
+
+  __shared__ float   s_wv[8][32];
+  __shared__ int32_t s_wi[8][32];
+  __shared__ float   s_acc_v[32];
+  __shared__ int32_t s_acc_i[32];
+  __shared__ float   s_wm[8];
+  __shared__ float   s_ws[8];
+  __shared__ float   s_lse;
+
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t sg = tid >> 5u;
+  const float neg_inf = __int_as_float(0xff800000);
+  const int32_t k_lim = (k_top <= 32) ? k_top : 32;
+
+  // 1. Reduce online FP32 LSE across n_splits.
+  float tm = neg_inf;
+  float ts = 0.0f;
+  const size_t ms_base = static_cast<size_t>(m) * static_cast<size_t>(n_splits);
+  for (int32_t s = static_cast<int32_t>(tid); s < n_splits; s += 256) {
+    muse_ssar_lse_combine_f32(tm, ts, part_max[ms_base + s], part_sum[ms_base + s]);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float om = muse_sv_shfl_xor_f32(tm, off);
+    const float os = muse_sv_shfl_xor_f32(ts, off);
+    muse_ssar_lse_combine_f32(tm, ts, om, os);
+  }
+  if (lane == 0u) {
+    s_wm[sg] = tm;
+    s_ws[sg] = ts;
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    float gm = neg_inf;
+    float gs = 0.0f;
+    for (uint32_t w = 0u; w < 8u; ++w) {
+      muse_ssar_lse_combine_f32(gm, gs, s_wm[w], s_ws[w]);
+    }
+    s_lse = isfinite(gm) ? (gm + logf((gs > 1e-38f) ? gs : 1e-38f)) : 0.0f;
+  }
+  __syncthreads();
+
+  // 2. Parallel warp-bitonic merge over n_splits * k_top candidates.
+  const int32_t total = n_splits * k_top;
+  const size_t p_base = static_cast<size_t>(m) * static_cast<size_t>(total);
+  bool has_acc = false;
+  for (int32_t base = 0; base < total; base += 256) {
+    const int32_t idx = base + static_cast<int32_t>(tid);
+    const float v = (idx < total) ? part_vals[p_base + idx] : neg_inf;
+    const int32_t id = (idx < total) ? part_ids[p_base + idx] : 0x7fffffff;
+    muse_ssar_block_reduce_top32(v, id, s_wv, s_wi, s_acc_v, s_acc_i, has_acc, sg, lane);
+    has_acc = true;
+  }
+
+  // 3. Emit exact normalized FP32 log_q + d2t-remapped token IDs.
+  const float lse = s_lse;
+  float* ov = out_log_q + static_cast<size_t>(dst_row_off + m) * static_cast<size_t>(k_top);
+  int32_t* oi = out_ids + static_cast<size_t>(dst_row_off + m) * static_cast<size_t>(k_top);
+  if (tid < static_cast<uint32_t>(k_lim)) {
+    const float v = s_acc_v[tid];
+    if (isfinite(v)) {
+      ov[tid] = v - lse;
+      oi[tid] = s_acc_i[tid];
+    } else {
+      ov[tid] = neg_inf;
+      oi[tid] = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Single-WG SoloSpec-AR v2 Full-Vocab Softcapped log_q Top-K + d2t Remap
+// (Retained for backwards compatibility with older callers/tests).
 // Grid: (M, 1, 1), Block: 256.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_topk_d2t(
@@ -1507,18 +1855,26 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_topk_d2t(
 }
 
 // ---------------------------------------------------------------------------
-// GPU-Resident SoloSpec-AR Autoregressive Tree Expansion Step (Zero Host Sync).
-// Expands active depth-d parent rows via Coupled Gumbel-Max (keyed only by
-// (seed, base_pos+d+1, v)), updates ancestry_mask64, rope_pos, kv_write_pos,
-// MuseTreeVerifyPlanDev, gathers winning parent h_draft rows for d+1, and
-// triggers V=16 early stop when max cumulative branch prob < early_stop_thresh.
+// GPU-Resident Parallel-Warp SoloSpec-AR Autoregressive Tree Expansion Step
+// (Zero Host Sync, EAGLE-2/3 D=7 Global Best-First Post-Pruning, tail_pos SWA fix).
+//   - 8 warps score m_in <= 16 parents & all k_top <= 32 edges in parallel (FP32 LSE +
+//     parallel Coupled Gumbel-Max noise across all lanes!).
+//   - 256 threads pick top edges in parallel (exact tie-break).
+//   - When kArExpandPostPrune is set: accumulates top candidate edges across beam depths
+//     and runs 256-thread prefix-closed global best-first post-pruning before TreeVerify.
+//   - Writes per-KV-slot out_tail_pos[u], out_next_gqa_tail_len, and device-side out_alive.
 // Grid: (C, 1, 1), Block: 256.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
     const kps::keel::muse_tree::MuseArTreeExpandArgs* __restrict__ args) {
+  using kps::keel::muse_tree::kArExpandInputsRawLogits;
+  using kps::keel::muse_tree::kArExpandPostPrune;
+  using kps::keel::muse_tree::kArExpandWriteSingleScalars;
+  using kps::keel::muse_tree::kArExpandWriteVerifySlots;
+  using kps::keel::muse_tree::kMuseArMaxCands;
+  using kps::keel::muse_tree::kMuseArMaxWidthPerStream;
   using kps::keel::muse_tree::kMuseMaxSelectorTopK;
   using kps::keel::muse_tree::kMuseMaxTreeNodes;
-  using kps::keel::muse_tree::kMuseArMaxWidthPerStream;
   using kps::keel::muse_tree::muse_keyed_gumbel_noise_f64;
 
   static constexpr int32_t kPoolMax = kMuseArMaxWidthPerStream * kMuseMaxSelectorTopK;  // 512
@@ -1526,241 +1882,96 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
   __shared__ float    s_pool_lq[kPoolMax];
   __shared__ int16_t  s_pool_ps[kPoolMax];
   __shared__ int16_t  s_pool_pn[kPoolMax];
+  __shared__ int16_t  s_pool_pc[kPoolMax];
   __shared__ int32_t  s_pool_tok[kPoolMax];
-  __shared__ uint8_t  s_pool_used[kPoolMax];
-  __shared__ int32_t  s_win_ps[kMuseArMaxWidthPerStream];
-  __shared__ float    s_edge_sc[kMuseMaxSelectorTopK];
-  __shared__ int32_t  s_edge_tok[kMuseMaxSelectorTopK];
-  __shared__ int32_t  s_ord[kMuseMaxSelectorTopK];
-  __shared__ double   s_exp_t[kMuseMaxSelectorTopK];
-  __shared__ double   s_exp_1[kMuseMaxSelectorTopK];
-  __shared__ double   s_z[kMuseMaxSelectorTopK];
+  __shared__ uint8_t  s_pool_valid[kPoolMax];
+  __shared__ int32_t  s_win_ps[kMuseMaxTreeNodes];
+  // Per-warp LDS scratch for optional nucleus filtering (in-place in LDS -> zero VGPR/scratch spills!).
+  __shared__ float    s_nuc_sc[8][kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_nuc_tok[8][kMuseMaxSelectorTopK];
+  __shared__ int32_t  s_nuc_ord[8][kMuseMaxSelectorTopK];
+  __shared__ double   s_nuc_exp[8][kMuseMaxSelectorTopK];
+  __shared__ uint8_t  s_nuc_lane[8][kMuseMaxSelectorTopK];
+  // Shared block-reduction scratch (256-thread parallel argmax).
+  __shared__ float    s_rv[8];
+  __shared__ int32_t  s_ri[8];
+  __shared__ int32_t  s_rx[8];
+  __shared__ int32_t  s_rh[8];
+  __shared__ int32_t  s_cand_to_final[kMuseArMaxCands];
   __shared__ int32_t  s_eff_expand;
   __shared__ int32_t  s_cur_n;
   __shared__ int32_t  s_early;
   __shared__ int32_t  s_skip;
+  __shared__ int32_t  s_best_idx;
+  __shared__ int32_t  s_best_have;
 
   const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t lane = tid & 31u;
+  const uint32_t sg = tid >> 5u;
+  const float neg_inf = __int_as_float(0xff800000);
   const auto& a = args[blockIdx.x];
-  auto* __restrict__ st = reinterpret_cast<kps::keel::muse_tree::MuseArTreeStateDev*>(a.state) + blockIdx.x;
+  auto* __restrict__ st =
+      reinterpret_cast<kps::keel::muse_tree::MuseArTreeStateDev*>(a.state) + blockIdx.x;
 
   if (tid == 0u) {
     s_skip = 0;
     s_early = 0;
+    s_eff_expand = 0;
     if (a.depth == 0) {
       st->n_nodes = 1;
       st->early_stopped = 0;
       st->active_count = 1;
+      st->cand_count = 1;
       for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = 1;
       st->active_node_ids[0] = 0;
+      st->active_cand_ids[0] = 0;
       st->active_cum_score[0] = 0.0f;
       st->active_cum_log_q[0] = 0.0f;
       st->node_parent[0] = -1;
       st->node_tok[0] = a.anchor_tok;
       st->node_depth[0] = 0;
       st->node_mask[0] = 1ull;
+      st->cand_parent[0] = -1;
+      st->cand_tok[0] = a.anchor_tok;
+      st->cand_depth[0] = 0;
+      st->cand_cum_score[0] = 0.0f;
+      st->cand_cum_log_q[0] = 0.0f;
+      if (a.out_tail_pos != 0ull) {
+        reinterpret_cast<int32_t*>(a.out_tail_pos)[0] = a.base_pos + a.kv_pos_bias;
+      }
       if (a.out_early_stop_v16 != 0ull) {
         *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = 0;
       }
+      if (a.out_alive != 0ull) {
+        *reinterpret_cast<int32_t*>(a.out_alive) = 1;
+      }
     } else if (st->early_stopped != 0) {
       s_skip = 1;
-      s_eff_expand = 0;
-      const int32_t next_rope = a.base_pos + a.depth + 1;
-      const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
-      int32_t* __restrict__ next_toks = reinterpret_cast<int32_t*>(a.out_next_tokens);
-      int32_t* __restrict__ next_rope_p = reinterpret_cast<int32_t*>(a.out_next_rope_pos);
-      int32_t* __restrict__ next_kv_p = reinterpret_cast<int32_t*>(a.out_next_kv_pos);
-      uint64_t* __restrict__ next_mask_p = reinterpret_cast<uint64_t*>(a.out_next_ancestry);
-      for (int32_t j = 0; j < a.n_expand; ++j) {
-        if (next_toks) next_toks[a.next_row_off + j] = a.anchor_tok;
-        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
-        if (next_kv_p) next_kv_p[a.next_row_off + j] = dummy_kv;
-        if (next_mask_p) next_mask_p[a.next_row_off + j] = 1ull;
-      }
-    }
-    if (s_skip == 0) {
-      const int32_t cur_n = st->n_nodes;
-      const int32_t m_in = (a.m_in < st->active_count) ? a.m_in : st->active_count;
-      const int32_t k_top = muse_sv_clamp_i32(a.k_top, 1, kMuseMaxSelectorTopK);
-      const bool raw_logit_in =
-          (a.write_verify_meta & kps::keel::muse_tree::kArExpandInputsRawLogits) != 0;
-      const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
-      const bool do_nuc = use_coupled &&
-                          kps::keel::muse_tree::muse_tree_should_filter_nucleus(a.top_p, a.min_p);
-      const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
-      const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
-      const float* __restrict__ topk_lq = reinterpret_cast<const float*>(a.topk_log_q);
-      const int32_t* __restrict__ topk_id = reinterpret_cast<const int32_t*>(a.topk_ids);
-
-      int32_t pool_cnt = 0;
-      for (int32_t ps = 0; ps < m_in; ++ps) {
-        const int32_t row = a.in_row_off + ps;
-        const float* lq_row = topk_lq + static_cast<size_t>(row) * static_cast<size_t>(k_top);
-        const int32_t* id_row = topk_id + static_cast<size_t>(row) * static_cast<size_t>(k_top);
-        int32_t u_cnt = 0;
-        for (int32_t k = 0; k < k_top; ++k) {
-          const int32_t tok = id_row[k];
-          const float sc = lq_row[k];
-          if (tok < 0 || tok >= a.vocab_size || !isfinite(sc)) continue;
-          bool dup = false;
-          for (int32_t j = 0; j < u_cnt; ++j) {
-            if (s_edge_tok[j] == tok) {
-              if (sc > s_edge_sc[j]) s_edge_sc[j] = sc;
-              dup = true;
-              break;
-            }
-          }
-          if (!dup) {
-            s_edge_tok[u_cnt] = tok;
-            s_edge_sc[u_cnt] = sc;
-            ++u_cnt;
-          }
-        }
-        if (u_cnt == 0) continue;
-        float max_s = s_edge_sc[0];
-        for (int32_t i = 1; i < u_cnt; ++i) {
-          if (s_edge_sc[i] > max_s) max_s = s_edge_sc[i];
-        }
-        double sum_e = 0.0;
-        double sum_1 = 0.0;
-        for (int32_t i = 0; i < u_cnt; ++i) {
-          const double dt = static_cast<double>(s_edge_sc[i] - max_s);
-          s_exp_t[i] = exp(dt * static_cast<double>(inv_t));
-          s_exp_1[i] = exp(dt);
-          sum_e += s_exp_t[i];
-          sum_1 += s_exp_1[i];
-        }
-        const uint32_t keep_mask = do_nuc
-            ? kps::keel::muse_tree::muse_tree_nucleus_keep_mask(
-                  s_edge_sc, s_edge_tok, s_exp_t, sum_e, u_cnt, a.top_p, a.min_p, s_ord)
-            : ((u_cnt >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<uint32_t>(u_cnt)) - 1u));
-        if (do_nuc) {
-          sum_e = 0.0;
-          for (int32_t i = 0; i < u_cnt; ++i) {
-            if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) sum_e += s_exp_t[i];
-          }
-        }
-        const double lse_t = static_cast<double>(max_s) * static_cast<double>(inv_t) +
-                             log((sum_e > 1e-300) ? sum_e : 1e-300);
-        const double lse_1 = static_cast<double>(max_s) + log((sum_1 > 1e-300) ? sum_1 : 1e-300);
-        const double log_mass = raw_logit_in
-            ? 0.0
-            : ((lse_1 < -70.0) ? -70.0 : ((lse_1 > 0.0) ? 0.0 : lse_1));
-        double max_z = -1e300;
-        if (use_coupled) {
-          const int32_t next_pos = a.base_pos + a.depth + 1;
-          for (int32_t i = 0; i < u_cnt; ++i) {
-            if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
-            const double lq = static_cast<double>(s_edge_sc[i]) * static_cast<double>(inv_t) - lse_t;
-            const double z = lq + muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, s_edge_tok[i]);
-            s_z[i] = z;
-            if (z > max_z) max_z = z;
-          }
-        }
-        double sum_z = 0.0;
-        if (use_coupled) {
-          for (int32_t i = 0; i < u_cnt; ++i) {
-            if ((keep_mask & (1u << static_cast<uint32_t>(i))) != 0u) {
-              sum_z += exp((s_z[i] - max_z) * static_cast<double>(inv_sig));
-            }
-          }
-        }
-        const double lse_z = max_z * static_cast<double>(inv_sig) +
-                             log((sum_z > 1e-300) ? sum_z : 1e-300);
-        for (int32_t i = 0; i < u_cnt && pool_cnt < kPoolMax; ++i) {
-          if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
-          const float true_lq = raw_logit_in
-              ? static_cast<float>(static_cast<double>(s_edge_sc[i]) - lse_1)
-              : s_edge_sc[i];
-          const float edge_lp = use_coupled
-              ? static_cast<float>(s_z[i] * static_cast<double>(inv_sig) - lse_z + log_mass)
-              : true_lq;
-          s_pool_sc[pool_cnt] = st->active_cum_score[ps] + edge_lp;
-          s_pool_lq[pool_cnt] = st->active_cum_log_q[ps] + true_lq;
-          s_pool_ps[pool_cnt] = static_cast<int16_t>(ps);
-          s_pool_pn[pool_cnt] = static_cast<int16_t>(st->active_node_ids[ps]);
-          s_pool_tok[pool_cnt] = s_edge_tok[i];
-          s_pool_used[pool_cnt] = 0u;
-          ++pool_cnt;
-        }
-      }
-
-      int32_t eff_expand = a.n_expand;
-      if (a.max_nodes - cur_n < eff_expand) eff_expand = a.max_nodes - cur_n;
-      if (pool_cnt < eff_expand) eff_expand = pool_cnt;
-      if (eff_expand < 0) eff_expand = 0;
-
-      if (a.early_stop_depth >= 0 && a.depth == a.early_stop_depth &&
-          a.early_stop_thresh > 0.0f && a.max_nodes > 16) {
-        float max_cum_lq = -1e30f;
-        for (int32_t i = 0; i < pool_cnt; ++i) {
-          if (s_pool_lq[i] > max_cum_lq) max_cum_lq = s_pool_lq[i];
-        }
-        if (pool_cnt == 0 || expf(max_cum_lq) < a.early_stop_thresh) {
-          st->early_stopped = 1;
-          s_early = 1;
-          const int32_t cap16 = (16 - cur_n > 0) ? (16 - cur_n) : 0;
-          if (eff_expand > cap16) eff_expand = cap16;
-        }
-      }
-
-      const int32_t next_rope = a.base_pos + a.depth + 1;
-      int32_t* __restrict__ next_toks = reinterpret_cast<int32_t*>(a.out_next_tokens);
-      int32_t* __restrict__ next_rope_p = reinterpret_cast<int32_t*>(a.out_next_rope_pos);
-      int32_t* __restrict__ next_kv_p = reinterpret_cast<int32_t*>(a.out_next_kv_pos);
-      uint64_t* __restrict__ next_mask_p = reinterpret_cast<uint64_t*>(a.out_next_ancestry);
-
-      for (int32_t j = 0; j < eff_expand; ++j) {
-        int32_t best = -1;
-        for (int32_t i = 0; i < pool_cnt; ++i) {
-          if (s_pool_used[i] != 0u) continue;
-          const bool take = (best < 0) ||
-              (s_pool_sc[i] > s_pool_sc[best]) ||
-              (s_pool_sc[i] == s_pool_sc[best] && s_pool_pn[i] < s_pool_pn[best]) ||
-              (s_pool_sc[i] == s_pool_sc[best] && s_pool_pn[i] == s_pool_pn[best] &&
-               s_pool_tok[i] < s_pool_tok[best]);
-          if (take) best = i;
-        }
-        s_pool_used[best] = 1u;
-        const int32_t u = cur_n + j;
-        const int32_t ps = static_cast<int32_t>(s_pool_ps[best]);
-        const int32_t pn = static_cast<int32_t>(s_pool_pn[best]);
-        const int32_t tok = s_pool_tok[best];
-        const uint64_t mask = st->node_mask[pn] | (1ull << static_cast<uint32_t>(u));
-        st->node_parent[u] = pn;
-        st->node_tok[u] = tok;
-        st->node_depth[u] = a.depth + 1;
-        st->node_mask[u] = mask;
-        st->active_node_ids[j] = u;
-        st->active_cum_score[j] = s_pool_sc[best];
-        st->active_cum_log_q[j] = s_pool_lq[best];
-        s_win_ps[j] = ps;
-        if (next_toks) next_toks[a.next_row_off + j] = tok;
-        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
-        if (next_kv_p) next_kv_p[a.next_row_off + j] = a.base_pos + a.kv_pos_bias + u;
-        if (next_mask_p) next_mask_p[a.next_row_off + j] = mask;
-      }
-      const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
-      for (int32_t j = eff_expand; j < a.n_expand; ++j) {
-        if (next_toks) next_toks[a.next_row_off + j] = a.anchor_tok;
-        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
-        if (next_kv_p) next_kv_p[a.next_row_off + j] = dummy_kv;
-        if (next_mask_p) next_mask_p[a.next_row_off + j] = 1ull;
-      }
-      const int32_t new_n = (s_early != 0 && cur_n + eff_expand > 16) ? 16 : (cur_n + eff_expand);
-      if (s_early != 0 && a.out_early_stop_v16 != 0ull) {
-        *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = new_n;
-      }
-      st->active_count = eff_expand;
-      st->n_nodes = new_n;
-      for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = new_n;
-      s_cur_n = new_n;
-      s_eff_expand = eff_expand;
     }
   }
   __syncthreads();
-  float* __restrict__ out_h = reinterpret_cast<float*>(a.out_next_h_ctx);
+
+  auto pad_next_parallel = [&](int32_t j_from) {
+    const int32_t next_rope = a.base_pos + a.depth + 1;
+    const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
+    int32_t* __restrict__ next_toks = reinterpret_cast<int32_t*>(a.out_next_tokens);
+    int32_t* __restrict__ next_rope_p = reinterpret_cast<int32_t*>(a.out_next_rope_pos);
+    int32_t* __restrict__ next_kv_p = reinterpret_cast<int32_t*>(a.out_next_kv_pos);
+    uint64_t* __restrict__ next_mask_p = reinterpret_cast<uint64_t*>(a.out_next_ancestry);
+    int32_t* __restrict__ next_gtl = reinterpret_cast<int32_t*>(a.out_next_gqa_tail_len);
+    const int32_t tl_val = st->n_nodes;
+    for (int32_t j = j_from + static_cast<int32_t>(tid); j < a.n_expand; j += 256) {
+      if (next_toks) next_toks[a.next_row_off + j] = a.anchor_tok;
+      if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
+      if (next_kv_p) next_kv_p[a.next_row_off + j] = dummy_kv;
+      if (next_mask_p) next_mask_p[a.next_row_off + j] = 1ull;
+      if (next_gtl) next_gtl[a.next_row_off + j] = tl_val;
+    }
+  };
+
   if (s_skip != 0) {
+    pad_next_parallel(0);
+    float* __restrict__ out_h = reinterpret_cast<float*>(a.out_next_h_ctx);
     if (out_h != nullptr && a.hidden_dim > 0) {
       const int32_t D = a.hidden_dim;
       for (int32_t j = 0; j < a.n_expand; ++j) {
@@ -1771,9 +1982,506 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
     return;
   }
 
-  // Cooperatively gather winning parent h_draft rows for depth d+1 across all 256 threads,
-  // and zero-fill any padded inactive rows [s_eff_expand .. a.n_expand) when nucleus pruning shrinks pool.
+  // Clear pool valid flags in parallel.
+  const int32_t m_in = (a.m_in < st->active_count) ? a.m_in : st->active_count;
+  const int32_t k_top = muse_sv_clamp_i32(a.k_top, 1, kMuseMaxSelectorTopK);
+  const int32_t pool_slots = m_in * k_top;
+  for (int32_t i = static_cast<int32_t>(tid); i < pool_slots; i += 256) {
+    s_pool_valid[i] = 0u;
+    s_pool_sc[i] = neg_inf;
+    s_pool_lq[i] = neg_inf;
+  }
+  __syncthreads();
+
+  // Stage 1: 8-warp parallel per-parent edge scoring + Coupled Gumbel-Max.
+  const bool raw_logit_in = (a.write_verify_meta & kArExpandInputsRawLogits) != 0;
+  const bool post_prune = (a.write_verify_meta & kArExpandPostPrune) != 0;
+  const bool is_final = (a.write_verify_meta & kArExpandWriteVerifySlots) != 0;
+  const bool use_coupled = (a.greedy == 0 && a.coupled_gumbel != 0 && a.temperature > 1e-6f);
+  const bool do_nuc = use_coupled &&
+                      kps::keel::muse_tree::muse_tree_should_filter_nucleus(a.top_p, a.min_p);
+  const float inv_t = use_coupled ? (1.0f / a.temperature) : 1.0f;
+  const float inv_sig = (a.edge_sigma > 1e-4f) ? (1.0f / a.edge_sigma) : 1.0f;
+  const float* __restrict__ topk_lq = reinterpret_cast<const float*>(a.topk_log_q);
+  const int32_t* __restrict__ topk_id = reinterpret_cast<const int32_t*>(a.topk_ids);
+
+  for (int32_t ps = static_cast<int32_t>(sg); ps < m_in; ps += 8) {
+    const int32_t row = a.in_row_off + ps;
+    const float* lq_row = topk_lq + static_cast<size_t>(row) * static_cast<size_t>(k_top);
+    const int32_t* id_row = topk_id + static_cast<size_t>(row) * static_cast<size_t>(k_top);
+
+    int32_t my_tok = -1;
+    float my_sc = neg_inf;
+    bool my_valid = false;
+    if (static_cast<int32_t>(lane) < k_top) {
+      const int32_t tok = id_row[lane];
+      const float sc = lq_row[lane];
+      if (tok >= 0 && tok < a.vocab_size && isfinite(sc)) {
+        my_tok = tok;
+        my_sc = sc;
+        my_valid = true;
+      }
+    }
+    // Deduplicate across lanes within the warp (keeps highest score at first occurrence).
+    for (int32_t j = 0; j < k_top; ++j) {
+      const int32_t ot = muse_sv_shfl_i32(my_tok, j);
+      const float os = muse_sv_shfl_f32(my_sc, j);
+      if (ot >= 0) {
+        if (static_cast<int32_t>(lane) > j && my_valid && my_tok == ot) {
+          my_valid = false;
+        } else if (static_cast<int32_t>(lane) < j && my_valid && my_tok == ot && os > my_sc) {
+          my_sc = os;
+        }
+      }
+    }
+
+    float max_s = my_valid ? my_sc : neg_inf;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = muse_sv_shfl_xor_f32(max_s, off);
+      if (ov > max_s) max_s = ov;
+    }
+    if (!isfinite(max_s)) continue;
+
+    const float dt = my_valid ? (my_sc - max_s) : 0.0f;
+    const float my_et = my_valid ? expf(dt * inv_t) : 0.0f;
+    const float my_e1 = my_valid ? expf(dt) : 0.0f;
+
+    float sum_e = my_et;
+    float sum_1 = my_e1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum_e += muse_sv_shfl_xor_f32(sum_e, off);
+      sum_1 += muse_sv_shfl_xor_f32(sum_1, off);
+    }
+
+    uint32_t keep_mask = 0xFFFFFFFFu;
+    if (do_nuc) {
+      if (static_cast<int32_t>(lane) < k_top) {
+        s_nuc_sc[sg][lane] = my_valid ? my_sc : neg_inf;
+        s_nuc_tok[sg][lane] = my_valid ? my_tok : -1;
+        s_nuc_exp[sg][lane] = my_valid ? static_cast<double>(my_et) : 0.0;
+      }
+      muse_sv_wave_lds_sync();
+      int32_t lane_mask_i32 = 0;
+      if (lane == 0u) {
+        // Compact valid entries in-place inside LDS [0..u_cnt) -> zero private-scratch spills!
+        int32_t u_cnt = 0;
+        for (int32_t k = 0; k < k_top; ++k) {
+          if (s_nuc_tok[sg][k] >= 0) {
+            s_nuc_lane[sg][u_cnt] = static_cast<uint8_t>(k);
+            s_nuc_sc[sg][u_cnt] = s_nuc_sc[sg][k];
+            s_nuc_tok[sg][u_cnt] = s_nuc_tok[sg][k];
+            s_nuc_exp[sg][u_cnt] = s_nuc_exp[sg][k];
+            ++u_cnt;
+          }
+        }
+        const uint32_t km = kps::keel::muse_tree::muse_tree_nucleus_keep_mask(
+            s_nuc_sc[sg], s_nuc_tok[sg], s_nuc_exp[sg],
+            static_cast<double>(sum_e), u_cnt, a.top_p, a.min_p, s_nuc_ord[sg]);
+        uint32_t lane_mask = 0u;
+        for (int32_t i = 0; i < u_cnt; ++i) {
+          if ((km & (1u << static_cast<uint32_t>(i))) != 0u) {
+            lane_mask |= (1u << static_cast<uint32_t>(s_nuc_lane[sg][i]));
+          }
+        }
+        lane_mask_i32 = static_cast<int32_t>(lane_mask);
+      }
+      keep_mask = static_cast<uint32_t>(muse_sv_shfl_i32(lane_mask_i32, 0));
+      muse_sv_wave_lds_sync();
+      const bool kept = my_valid && ((keep_mask & (1u << lane)) != 0u);
+      sum_e = kept ? my_et : 0.0f;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) sum_e += muse_sv_shfl_xor_f32(sum_e, off);
+      my_valid = kept;
+    }
+
+    const float lse_t = max_s * inv_t + logf((sum_e > 1e-38f) ? sum_e : 1e-38f);
+    const float lse_1 = max_s + logf((sum_1 > 1e-38f) ? sum_1 : 1e-38f);
+    const float log_mass = raw_logit_in
+        ? 0.0f
+        : ((lse_1 < -70.0f) ? -70.0f : ((lse_1 > 0.0f) ? 0.0f : lse_1));
+
+    float my_z = neg_inf;
+    if (use_coupled && my_valid) {
+      const int32_t next_pos = a.base_pos + a.depth + 1;
+      const double lq_d = static_cast<double>(my_sc) * static_cast<double>(inv_t) - static_cast<double>(lse_t);
+      my_z = static_cast<float>(lq_d + muse_keyed_gumbel_noise_f64(a.gumbel_seed, next_pos, my_tok));
+    }
+    float max_z = (use_coupled && my_valid) ? my_z : neg_inf;
+    float sum_z = 0.0f;
+    if (use_coupled) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float ov = muse_sv_shfl_xor_f32(max_z, off);
+        if (ov > max_z) max_z = ov;
+      }
+      sum_z = (my_valid && isfinite(max_z)) ? expf((my_z - max_z) * inv_sig) : 0.0f;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) sum_z += muse_sv_shfl_xor_f32(sum_z, off);
+    }
+    const float lse_z = max_z * inv_sig + logf((sum_z > 1e-38f) ? sum_z : 1e-38f);
+
+    if (my_valid && static_cast<int32_t>(lane) < k_top) {
+      const int32_t slot = ps * k_top + static_cast<int32_t>(lane);
+      const float true_lq = raw_logit_in ? (my_sc - lse_1) : my_sc;
+      const float edge_lp = use_coupled ? (my_z * inv_sig - lse_z + log_mass) : true_lq;
+      s_pool_sc[slot] = st->active_cum_score[ps] + edge_lp;
+      s_pool_lq[slot] = st->active_cum_log_q[ps] + true_lq;
+      s_pool_ps[slot] = static_cast<int16_t>(ps);
+      s_pool_pn[slot] = static_cast<int16_t>(st->active_node_ids[ps]);
+      s_pool_pc[slot] = static_cast<int16_t>(st->active_cand_ids[ps]);
+      s_pool_tok[slot] = my_tok;
+      s_pool_valid[slot] = 1u;
+    }
+  }
+  __syncthreads();
+
+  // Stage 2: Parallel early-stop max_cum_log_q check across all pool_slots.
+  if (a.early_stop_depth >= 0 && a.depth >= a.early_stop_depth &&
+      a.early_stop_thresh > 0.0f && a.max_nodes > 16) {
+    float lmax = neg_inf;
+    int32_t lcnt = 0;
+    for (int32_t i = static_cast<int32_t>(tid); i < pool_slots; i += 256) {
+      if (s_pool_valid[i] != 0u) {
+        if (s_pool_lq[i] > lmax) lmax = s_pool_lq[i];
+        ++lcnt;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = muse_sv_shfl_xor_f32(lmax, off);
+      if (ov > lmax) lmax = ov;
+      lcnt += muse_sv_shfl_xor_i32(lcnt, off);
+    }
+    if (lane == 0u) {
+      s_rv[sg] = lmax;
+      s_rh[sg] = lcnt;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+      float gmax = neg_inf;
+      int32_t gcnt = 0;
+      for (uint32_t w = 0u; w < 8u; ++w) {
+        if (s_rv[w] > gmax) gmax = s_rv[w];
+        gcnt += s_rh[w];
+      }
+      if (gcnt == 0 || expf(gmax) < a.early_stop_thresh) {
+        st->early_stopped = 1;
+        s_early = 1;
+        if (a.out_alive != 0ull) {
+          *reinterpret_cast<int32_t*>(a.out_alive) = 0;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Helper: 256-thread parallel argmax over s_pool[0..pool_slots) with exact tie-break
+  // (cum_score DESC, parent_node ASC, tok ASC).
+  auto pick_best_pool = [&]() -> int32_t {
+    float bv = neg_inf;
+    int32_t bpn = 0x7fffffff;
+    int32_t btok = 0x7fffffff;
+    int32_t bidx = -1;
+    for (int32_t i = static_cast<int32_t>(tid); i < pool_slots; i += 256) {
+      if (s_pool_valid[i] == 0u) continue;
+      const float sc = s_pool_sc[i];
+      const int32_t pn = static_cast<int32_t>(s_pool_pn[i]);
+      const int32_t tk = s_pool_tok[i];
+      const bool better = (bidx < 0) || (sc > bv) ||
+                          (sc == bv && pn < bpn) ||
+                          (sc == bv && pn == bpn && tk < btok);
+      if (better) {
+        bv = sc;
+        bpn = pn;
+        btok = tk;
+        bidx = i;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = muse_sv_shfl_down_f32(bv, off);
+      const int32_t opn = muse_sv_shfl_down_i32(bpn, off);
+      const int32_t otk = muse_sv_shfl_down_i32(btok, off);
+      const int32_t oidx = muse_sv_shfl_down_i32(bidx, off);
+      if (oidx >= 0) {
+        const bool better = (bidx < 0) || (ov > bv) ||
+                            (ov == bv && opn < bpn) ||
+                            (ov == bv && opn == bpn && otk < btok);
+        if (better) {
+          bv = ov; bpn = opn; btok = otk; bidx = oidx;
+        }
+      }
+    }
+    if (lane == 0u) {
+      s_rv[sg] = bv;
+      s_ri[sg] = bpn;
+      s_rx[sg] = btok;
+      s_rh[sg] = bidx;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+      int32_t best = -1;
+      float gbv = neg_inf;
+      int32_t gpn = 0x7fffffff;
+      int32_t gtk = 0x7fffffff;
+      for (uint32_t w = 0u; w < 8u; ++w) {
+        const int32_t idx = s_rh[w];
+        if (idx < 0) continue;
+        const bool better = (best < 0) || (s_rv[w] > gbv) ||
+                            (s_rv[w] == gbv && s_ri[w] < gpn) ||
+                            (s_rv[w] == gbv && s_ri[w] == gpn && s_rx[w] < gtk);
+        if (better) {
+          gbv = s_rv[w]; gpn = s_ri[w]; gtk = s_rx[w]; best = idx;
+        }
+      }
+      s_best_idx = best;
+    }
+    __syncthreads();
+    return s_best_idx;
+  };
+
+  // Stage 3: Select winning edges into beam / candidate pool.
+  const int32_t cur_n = st->n_nodes;
+  const int32_t next_rope = a.base_pos + a.depth + 1;
+  int32_t* __restrict__ next_toks = reinterpret_cast<int32_t*>(a.out_next_tokens);
+  int32_t* __restrict__ next_rope_p = reinterpret_cast<int32_t*>(a.out_next_rope_pos);
+  int32_t* __restrict__ next_kv_p = reinterpret_cast<int32_t*>(a.out_next_kv_pos);
+  uint64_t* __restrict__ next_mask_p = reinterpret_cast<uint64_t*>(a.out_next_ancestry);
+  int32_t* __restrict__ out_tp = reinterpret_cast<int32_t*>(a.out_tail_pos);
+  int32_t* __restrict__ next_gtl = reinterpret_cast<int32_t*>(a.out_next_gqa_tail_len);
+
+  if (post_prune) {
+    const int32_t want_keep = (a.post_prune_keep > 0) ? a.post_prune_keep : ((a.n_expand > 24) ? a.n_expand : 24);
+    const int32_t cand_base = st->cand_count;
+    const int32_t cand_room = kMuseArMaxCands - cand_base;
+    const int32_t pick_lim = (want_keep < cand_room) ? want_keep : cand_room;
+    const int32_t raw_beam_lim =
+        (a.n_expand < (kMuseMaxTreeNodes - cur_n)) ? a.n_expand : (kMuseMaxTreeNodes - cur_n);
+    const int32_t beam_lim = (!is_final && s_early == 0)
+        ? ((raw_beam_lim < kMuseArMaxWidthPerStream) ? raw_beam_lim : kMuseArMaxWidthPerStream)
+        : 0;
+    int32_t added = 0;
+    for (int32_t j = 0; j < pick_lim; ++j) {
+      const int32_t best = pick_best_pool();
+      if (best < 0) break;
+      if (tid == 0u) {
+        s_pool_valid[best] = 0u;
+        const int32_t cid = cand_base + j;
+        const int32_t ps = static_cast<int32_t>(s_pool_ps[best]);
+        const int32_t pn = static_cast<int32_t>(s_pool_pn[best]);
+        const int32_t pc = static_cast<int32_t>(s_pool_pc[best]);
+        const int32_t tok = s_pool_tok[best];
+        st->cand_parent[cid] = pc;
+        st->cand_tok[cid] = tok;
+        st->cand_depth[cid] = a.depth + 1;
+        st->cand_cum_score[cid] = s_pool_sc[best];
+        st->cand_cum_log_q[cid] = s_pool_lq[best];
+        if (j < beam_lim) {
+          const int32_t u = cur_n + j;
+          const uint64_t mask = st->node_mask[pn] | (1ull << static_cast<uint32_t>(u));
+          st->node_parent[u] = pn;
+          st->node_tok[u] = tok;
+          st->node_depth[u] = a.depth + 1;
+          st->node_mask[u] = mask;
+          st->active_node_ids[j] = u;
+          st->active_cand_ids[j] = cid;
+          st->active_cum_score[j] = s_pool_sc[best];
+          st->active_cum_log_q[j] = s_pool_lq[best];
+          s_win_ps[j] = ps;
+          if (out_tp) out_tp[u] = a.base_pos + a.kv_pos_bias + a.depth + 1;
+          if (next_toks) next_toks[a.next_row_off + j] = tok;
+          if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
+          if (next_kv_p) next_kv_p[a.next_row_off + j] = a.base_pos + a.kv_pos_bias + u;
+          if (next_mask_p) next_mask_p[a.next_row_off + j] = mask;
+        }
+      }
+      ++added;
+      __syncthreads();
+    }
+    const int32_t eff_beam = (added < beam_lim) ? added : beam_lim;
+    if (tid == 0u) {
+      st->cand_count = cand_base + added;
+      if (!is_final && s_early == 0) {
+        const int32_t new_n = cur_n + eff_beam;
+        st->active_count = eff_beam;
+        st->n_nodes = new_n;
+        for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = new_n;
+        s_cur_n = new_n;
+        s_eff_expand = eff_beam;
+      } else {
+        s_eff_expand = 0;
+      }
+    }
+    __syncthreads();
+    if (!is_final && s_early == 0) {
+      if (next_gtl) {
+        const int32_t new_n = s_cur_n;
+        for (int32_t j = static_cast<int32_t>(tid); j < eff_beam; j += 256) {
+          next_gtl[a.next_row_off + j] = new_n;
+        }
+      }
+      pad_next_parallel(eff_beam);
+    } else {
+      // EAGLE-2/3 prefix-closed global best-first post-pruning across all 256 threads!
+      const int32_t c_tot = st->cand_count;
+      const int32_t max_keep = (s_early != 0 && a.max_nodes > 16) ? 16 : a.max_nodes;
+      const int32_t target_n = (max_keep < c_tot) ? max_keep : c_tot;
+      if (tid < static_cast<uint32_t>(kMuseArMaxCands)) {
+        s_cand_to_final[tid] = (tid == 0u) ? 0 : -1;
+      }
+      if (tid == 0u) {
+        st->node_parent[0] = -1;
+        st->node_tok[0] = a.anchor_tok;
+        st->node_depth[0] = 0;
+        st->node_mask[0] = 1ull;
+      }
+      __syncthreads();
+
+      int32_t final_n = 1;
+      for (int32_t fn = 1; fn < target_n; ++fn) {
+        const int32_t ci = static_cast<int32_t>(tid);
+        bool avail = (ci >= 1 && ci < c_tot && s_cand_to_final[ci] < 0);
+        int32_t pf = -1;
+        if (avail) {
+          const int32_t pc = st->cand_parent[ci];
+          pf = (pc >= 0) ? s_cand_to_final[pc] : -1;
+          avail = (pf >= 0);
+        }
+        float bv = avail ? st->cand_cum_score[ci] : neg_inf;
+        int32_t bd = avail ? st->cand_depth[ci] : 0x7fffffff;
+        int32_t bpf = avail ? pf : 0x7fffffff;
+        int32_t btk = avail ? st->cand_tok[ci] : 0x7fffffff;
+        int32_t bci = avail ? ci : -1;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          const float ov = muse_sv_shfl_down_f32(bv, off);
+          const int32_t od = muse_sv_shfl_down_i32(bd, off);
+          const int32_t opf = muse_sv_shfl_down_i32(bpf, off);
+          const int32_t otk = muse_sv_shfl_down_i32(btk, off);
+          const int32_t oci = muse_sv_shfl_down_i32(bci, off);
+          if (oci >= 0) {
+            const bool better = (bci < 0) || (ov > bv) ||
+                                (ov == bv && od < bd) ||
+                                (ov == bv && od == bd && opf < bpf) ||
+                                (ov == bv && od == bd && opf == bpf && otk < btk);
+            if (better) {
+              bv = ov; bd = od; bpf = opf; btk = otk; bci = oci;
+            }
+          }
+        }
+        if (lane == 0u) {
+          s_rv[sg] = bv;
+          s_ri[sg] = (bci >= 0) ? ((bd << 16) | (bpf & 0xffff)) : 0x7fffffff;
+          s_rx[sg] = btk;
+          s_rh[sg] = bci;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+          int32_t best = -1;
+          float gbv = neg_inf;
+          int32_t gdpf = 0x7fffffff;
+          int32_t gtk = 0x7fffffff;
+          for (uint32_t w = 0u; w < 8u; ++w) {
+            const int32_t oci = s_rh[w];
+            if (oci < 0) continue;
+            const bool better = (best < 0) || (s_rv[w] > gbv) ||
+                                (s_rv[w] == gbv && s_ri[w] < gdpf) ||
+                                (s_rv[w] == gbv && s_ri[w] == gdpf && s_rx[w] < gtk);
+            if (better) {
+              gbv = s_rv[w]; gdpf = s_ri[w]; gtk = s_rx[w]; best = oci;
+            }
+          }
+          s_best_have = (best >= 0) ? 1 : 0;
+          if (best >= 0) {
+            const int32_t p_fin = s_cand_to_final[st->cand_parent[best]];
+            s_cand_to_final[best] = fn;
+            st->node_parent[fn] = p_fin;
+            st->node_tok[fn] = st->cand_tok[best];
+            st->node_depth[fn] = st->cand_depth[best];
+            st->node_mask[fn] = st->node_mask[p_fin] | (1ull << static_cast<uint32_t>(fn));
+          }
+        }
+        __syncthreads();
+        if (s_best_have == 0) break;
+        final_n = fn + 1;
+      }
+      if (tid == 0u) {
+        st->n_nodes = final_n;
+        st->active_count = 0;
+        for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = final_n;
+        s_cur_n = final_n;
+        if (s_early != 0 && a.out_early_stop_v16 != 0ull) {
+          *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = final_n;
+        }
+      }
+      __syncthreads();
+      pad_next_parallel(0);
+    }
+  } else {
+    int32_t eff_lim = a.n_expand;
+    if (a.max_nodes - cur_n < eff_lim) eff_lim = a.max_nodes - cur_n;
+    if (!is_final && eff_lim > kMuseArMaxWidthPerStream) eff_lim = kMuseArMaxWidthPerStream;
+    if (s_early != 0) {
+      const int32_t cap16 = (16 - cur_n > 0) ? (16 - cur_n) : 0;
+      if (eff_lim > cap16) eff_lim = cap16;
+    }
+    if (eff_lim < 0) eff_lim = 0;
+    int32_t picked = 0;
+    for (int32_t j = 0; j < eff_lim; ++j) {
+      const int32_t best = pick_best_pool();
+      if (best < 0) break;
+      if (tid == 0u) {
+        s_pool_valid[best] = 0u;
+        const int32_t u = cur_n + j;
+        const int32_t ps = static_cast<int32_t>(s_pool_ps[best]);
+        const int32_t pn = static_cast<int32_t>(s_pool_pn[best]);
+        const int32_t tok = s_pool_tok[best];
+        const uint64_t mask = st->node_mask[pn] | (1ull << static_cast<uint32_t>(u));
+        st->node_parent[u] = pn;
+        st->node_tok[u] = tok;
+        st->node_depth[u] = a.depth + 1;
+        st->node_mask[u] = mask;
+        if (j < kMuseArMaxWidthPerStream) {
+          st->active_node_ids[j] = u;
+          st->active_cum_score[j] = s_pool_sc[best];
+          st->active_cum_log_q[j] = s_pool_lq[best];
+        }
+        s_win_ps[j] = ps;
+        if (out_tp) out_tp[u] = a.base_pos + a.kv_pos_bias + a.depth + 1;
+        if (next_toks) next_toks[a.next_row_off + j] = tok;
+        if (next_rope_p) next_rope_p[a.next_row_off + j] = next_rope;
+        if (next_kv_p) next_kv_p[a.next_row_off + j] = a.base_pos + a.kv_pos_bias + u;
+        if (next_mask_p) next_mask_p[a.next_row_off + j] = mask;
+      }
+      ++picked;
+      __syncthreads();
+    }
+    if (tid == 0u) {
+      const int32_t new_n = (s_early != 0 && cur_n + picked > 16) ? 16 : (cur_n + picked);
+      if (s_early != 0 && a.out_early_stop_v16 != 0ull) {
+        *reinterpret_cast<int32_t*>(a.out_early_stop_v16) = new_n;
+      }
+      st->active_count = (picked < kMuseArMaxWidthPerStream) ? picked : kMuseArMaxWidthPerStream;
+      st->n_nodes = new_n;
+      for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) st->row_tail_len[r] = new_n;
+      s_cur_n = new_n;
+      s_eff_expand = picked;
+    }
+    __syncthreads();
+    if (next_gtl) {
+      const int32_t new_n = s_cur_n;
+      for (int32_t j = static_cast<int32_t>(tid); j < picked; j += 256) {
+        next_gtl[a.next_row_off + j] = new_n;
+      }
+    }
+    pad_next_parallel(picked);
+  }
+
+  // Cooperatively gather winning parent h_draft rows for depth d+1 across all 256 threads.
   const float* __restrict__ in_h = reinterpret_cast<const float*>(a.in_h_draft);
+  float* __restrict__ out_h = reinterpret_cast<float*>(a.out_next_h_ctx);
   if (out_h != nullptr && a.hidden_dim > 0) {
     const int32_t D = a.hidden_dim;
     if (in_h != nullptr) {
@@ -1793,8 +2501,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
     }
   }
 
-  // Finalize Stage-2 verify metadata on the final depth (or immediately on V=16 early stop).
-  if ((a.write_verify_meta & 1) != 0 || s_early != 0) {
+  // Finalize Stage-2 verify metadata on the final depth (or immediately on early stop).
+  if (is_final || s_early != 0) {
     const int32_t n_nodes = s_cur_n;
     const int32_t slot_rows = (a.slot_rows > n_nodes) ? a.slot_rows : n_nodes;
     int32_t* __restrict__ out_tok = reinterpret_cast<int32_t*>(a.out_tok_ids);
@@ -1833,7 +2541,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_ar_tree_expand_step(
       if (a.out_gm_n_splits != 0ull) {
         *reinterpret_cast<int32_t*>(a.out_gm_n_splits) = a.verify_n_splits;
       }
-      if ((a.write_verify_meta & 2) != 0) {
+      if ((a.write_verify_meta & kArExpandWriteSingleScalars) != 0) {
         if (a.out_gm_base_pos != 0ull) *reinterpret_cast<int32_t*>(a.out_gm_base_pos) = a.base_pos;
         if (a.out_gm_seq_len != 0ull) *reinterpret_cast<int32_t*>(a.out_gm_seq_len) = a.base_pos + max_d + 1;
       }

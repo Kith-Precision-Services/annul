@@ -14870,7 +14870,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared_tq8k(
 //   - Split-K partial outputs compatible with k_muse_gqa16_flash_reduce_gate_meta(is_tq4=0)
 // Grid: (n_kv, (M + 7) / 8, n_splits), Block: 256 (8 Wave32s).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared(
+__device__ __forceinline__ void muse_gqa16_tree_shared_fp16_impl(
     const float* __restrict__ qkvg,
     const uint16_t* __restrict__ k_cache_single,
     const uint16_t* __restrict__ v_cache_single,
@@ -15380,6 +15380,80 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared(
     }
   }
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared(
+    const float* __restrict__ qkvg,
+    const uint16_t* __restrict__ k_cache_single,
+    const uint16_t* __restrict__ v_cache_single,
+    const uint64_t* __restrict__ slot_k_ptrs,
+    const uint64_t* __restrict__ slot_v_ptrs,
+    const int32_t* __restrict__ dev_rope_pos,
+    const int32_t* __restrict__ dev_base_pos,
+    const uint64_t* __restrict__ dev_ancestry_mask,
+    const int32_t* __restrict__ dev_row_base_pos,
+    const int32_t* __restrict__ dev_row_tail_off,
+    const int32_t* __restrict__ dev_row_tail_len,
+    const int32_t* __restrict__ dev_n_splits_ptr,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ o_part,
+    float* __restrict__ m_part,
+    float* __restrict__ l_part,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t n_splits,
+    int32_t is_bidir) {
+  muse_gqa16_tree_shared_fp16_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask,
+      dev_row_base_pos, dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
+      out_f32, out_f16, out_bf16, o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, n_splits, is_bidir);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_tree_shared_guarded(
+    const float* __restrict__ qkvg,
+    const uint16_t* __restrict__ k_cache_single,
+    const uint16_t* __restrict__ v_cache_single,
+    const uint64_t* __restrict__ slot_k_ptrs,
+    const uint64_t* __restrict__ slot_v_ptrs,
+    const int32_t* __restrict__ dev_rope_pos,
+    const int32_t* __restrict__ dev_base_pos,
+    const uint64_t* __restrict__ dev_ancestry_mask,
+    const int32_t* __restrict__ dev_row_base_pos,
+    const int32_t* __restrict__ dev_row_tail_off,
+    const int32_t* __restrict__ dev_row_tail_len,
+    const int32_t* __restrict__ dev_n_splits_ptr,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ o_part,
+    float* __restrict__ m_part,
+    float* __restrict__ l_part,
+    const int32_t* __restrict__ dev_alive,
+    int32_t pos0,
+    int32_t M,
+    int32_t n_heads,
+    int32_t n_kv,
+    int32_t head_dim,
+    int32_t swa_window,
+    int32_t swa_ring_cap,
+    int32_t n_splits,
+    int32_t is_bidir) {
+  if (dev_alive != nullptr && *dev_alive == 0) return;
+  muse_gqa16_tree_shared_fp16_impl(
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask,
+      dev_row_base_pos, dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
+      out_f32, out_f16, out_bf16, o_part, m_part, l_part,
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, n_splits, is_bidir);
 }
 
 // ---------------------------------------------------------------------------
@@ -17458,8 +17532,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_silu_inplace(
 //   e_n = (1 + enorm_w) * rms_norm(raw_emb, eps)
 //   out_res[m, c] = h_n + e_n
 //   out_cat[m, 0..D-1] = h_n, out_cat[m, D..2D-1] = e_n
-// Grid: (M, 1, 1), Block: 256.
-extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_fc_in_fuse(
+__device__ __forceinline__ void muse_ssar_fc_in_fuse_impl(
     const float* __restrict__ h_ctx,
     const float* __restrict__ raw_emb,
     const float* __restrict__ hnorm_w,
@@ -17468,7 +17541,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_fc_in_fuse(
     float* __restrict__ out_cat,
     int32_t M,
     int32_t D,
-    float eps) {
+    float eps) noexcept {
   const int32_t m = static_cast<int32_t>(blockIdx.x);
   if (m >= M || D <= 0) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -17514,6 +17587,146 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_fc_in_fuse(
     rm[c] = hn + en;
     cm[c] = hn;
     cm[D + c] = en;
+  }
+}
+
+// Grid: (M, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_fc_in_fuse(
+    const float* __restrict__ h_ctx,
+    const float* __restrict__ raw_emb,
+    const float* __restrict__ hnorm_w,
+    const float* __restrict__ enorm_w,
+    float* __restrict__ out_res,
+    float* __restrict__ out_cat,
+    int32_t M,
+    int32_t D,
+    float eps) {
+  muse_ssar_fc_in_fuse_impl(h_ctx, raw_emb, hnorm_w, enorm_w, out_res, out_cat, M, D, eps);
+}
+
+// Guarded variant for zero-sync PrebakedAqlSequence dead-depth early return (< 2 us).
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_fc_in_fuse_guarded(
+    const float* __restrict__ h_ctx,
+    const float* __restrict__ raw_emb,
+    const float* __restrict__ hnorm_w,
+    const float* __restrict__ enorm_w,
+    float* __restrict__ out_res,
+    float* __restrict__ out_cat,
+    const int32_t* __restrict__ dev_alive,
+    int32_t M,
+    int32_t D,
+    float eps) {
+  if (dev_alive != nullptr && *dev_alive == 0) return;
+  muse_ssar_fc_in_fuse_impl(h_ctx, raw_emb, hnorm_w, enorm_w, out_res, out_cat, M, D, eps);
+}
+
+// Slot-independent batched tap gather for PrebakedAqlSequence Stage-1 draft & Stage-3 commit:
+// Copies C tap vectors from src_ptrs[b] -> dst + b * elems (16-byte vectorized).
+// Grid: (min(256, ceil(elems / 1024)), C, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_ssar_gather_taps(
+    const uint64_t* __restrict__ src_ptrs,
+    float* __restrict__ dst,
+    int32_t C,
+    int32_t elems) {
+  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  if (b >= C || elems <= 0) return;
+  const float* __restrict__ src = reinterpret_cast<const float*>(src_ptrs[b]);
+  if (src == nullptr) return;
+  float* __restrict__ out = dst + static_cast<size_t>(b) * static_cast<size_t>(elems);
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t stride = static_cast<int32_t>(gridDim.x) * 256;
+  if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u) {
+    const int32_t n4 = elems >> 2;
+    const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(out);
+    for (int32_t i = tid; i < n4; i += stride) {
+      out4[i] = src4[i];
+    }
+    const int32_t tail = n4 << 2;
+    for (int32_t i = tail + tid; i < elems; i += stride) {
+      out[i] = src[i];
+    }
+  } else {
+    for (int32_t i = tid; i < elems; i += stride) {
+      out[i] = src[i];
+    }
+  }
+}
+
+// Guarded BF16 multi-row GEMV (supports arbitrary M >= 1 via gy = ceil(M / 8)) for dead-depth early return.
+// Grid: (ceil(N / 8), ceil(M / 8), 1), Block: 128.
+extern "C" __global__ void __launch_bounds__(128) k_muse_ssar_bf16_gemv_multi_guarded(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    const int32_t* __restrict__ dev_alive,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_residual) {
+  if (dev_alive != nullptr && *dev_alive == 0) return;
+  const int32_t wave = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t n0 = (static_cast<int32_t>(blockIdx.x) * 4 + wave) * 2;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 8;
+  const int32_t m_cnt = min(8, M - m_base);
+  if (n0 >= N || m_cnt <= 0 || K <= 0) return;
+  const bool has1 = (n0 + 1 < N);
+
+  const uint16_t* w0 = W + static_cast<size_t>(n0) * static_cast<size_t>(K);
+  const uint16_t* w1 = has1 ? (w0 + static_cast<size_t>(K)) : w0;
+  auto dot_bf16x4 = [](uint2 p2, float4 xv) __attribute__((always_inline)) -> float {
+    const float f0 = dev_bf16_to_f32(static_cast<uint16_t>(p2.x & 0xffffu));
+    const float f1 = dev_bf16_to_f32(static_cast<uint16_t>(p2.x >> 16u));
+    const float f2 = dev_bf16_to_f32(static_cast<uint16_t>(p2.y & 0xffffu));
+    const float f3 = dev_bf16_to_f32(static_cast<uint16_t>(p2.y >> 16u));
+    return fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, f3 * xv.w)));
+  };
+
+  float a0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float a1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  if ((K & 3) == 0 &&
+      ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(W) & 7u) == 0u)) {
+#pragma unroll 1
+    for (int32_t col = lane * 4; col < K; col += 128) {
+      const uint2 p0 = *reinterpret_cast<const uint2*>(w0 + col);
+      const uint2 p1 = *reinterpret_cast<const uint2*>(w1 + col);
+#pragma unroll
+      for (int32_t m = 0; m < 8; ++m) {
+        if (m < m_cnt) {
+          const float4 xv = *reinterpret_cast<const float4*>(
+              X + static_cast<size_t>(m_base + m) * static_cast<size_t>(K) + col);
+          a0[m] += dot_bf16x4(p0, xv);
+          a1[m] += dot_bf16x4(p1, xv);
+        }
+      }
+    }
+  } else {
+    for (int32_t col = lane; col < K; col += 32) {
+      const float f0 = dev_bf16_to_f32(w0[col]);
+      const float f1 = dev_bf16_to_f32(w1[col]);
+#pragma unroll
+      for (int32_t m = 0; m < 8; ++m) {
+        if (m < m_cnt) {
+          const float xv = X[static_cast<size_t>(m_base + m) * static_cast<size_t>(K) + col];
+          a0[m] = fmaf(f0, xv, a0[m]);
+          a1[m] = fmaf(f1, xv, a1[m]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int32_t m = 0; m < 8; ++m) {
+    if (m < m_cnt) {
+      float s0 = muse_wave_sum(a0[m]);
+      float s1 = muse_wave_sum(a1[m]);
+      if (lane == 0) {
+        const size_t i0 = static_cast<size_t>(m_base + m) * static_cast<size_t>(N) + n0;
+        Y[i0] = add_residual ? (Y[i0] + s0) : s0;
+        if (has1) Y[i0 + 1] = add_residual ? (Y[i0 + 1] + s1) : s1;
+      }
+    }
   }
 }
 

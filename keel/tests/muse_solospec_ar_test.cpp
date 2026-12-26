@@ -1437,6 +1437,725 @@ void test_wire_vtype_and_expand_nucleus_padding() {
   std::printf("[SoloSpecAR] PASS: empty-array/wrong-vtype GGUF rejection & nucleus-pruned AR expand padding\n");
 }
 
+void test_eagle3_v64_d7_post_prune_and_early_stop() {
+  const auto s64_d7 = plan_ar_tree_schedule(1, 64, 7);
+  assert(s64_d7.n_depths == 7 && s64_d7.per_stream_nodes == 64);
+  int32_t beam_nodes = 1;
+  for (int32_t d = 0; d < s64_d7.n_depths; ++d) {
+    assert(s64_d7.input_width[d] >= 1 && s64_d7.input_width[d] <= kMuseArMaxWidthPerStream);
+    assert(s64_d7.expand_count[d] >= 1);
+    if (d + 1 < s64_d7.n_depths) beam_nodes += s64_d7.expand_count[d];
+  }
+  assert(beam_nodes <= kMuseMaxTreeNodes);
+
+  // 1. Global best-first post-pruning shifts slots dynamically + GPU alive_flag early-stop.
+  constexpr int32_t D = 8;
+  constexpr int32_t K = 8;
+  {
+    MuseArTreeStateDev st{};
+    MuseTreeVerifyPlanDev vp{};
+    int32_t es_flag = 0;
+    int32_t alive_flag = 1;
+    std::vector<float> h_buf(static_cast<size_t>(16 * D), 0.0f), next_h(static_cast<size_t>(16 * D), 0.0f);
+    std::vector<int32_t> tok_out(64, 0), rope_out(64, 0), kv_out(64, 0);
+    std::vector<uint64_t> mask_out(64, 0ull);
+    std::vector<int32_t> next_tok(16, 0), next_rope(16, 0), next_kv(16, 0);
+    std::vector<uint64_t> next_mask(16, 0ull);
+    std::vector<int32_t> tail_pos(64, -999);
+
+    for (int32_t d = 0; d < s64_d7.n_depths; ++d) {
+      const int32_t m_in = s64_d7.input_width[d];
+      std::vector<float> lq(static_cast<size_t>(m_in * K));
+      std::vector<int32_t> ids(static_cast<size_t>(m_in * K));
+      for (int32_t ps = 0; ps < m_in; ++ps) {
+        for (int32_t k = 0; k < K; ++k) {
+          ids[static_cast<size_t>(ps * K + k)] = (d * 13 + ps * 7 + k) % 100;
+          // Parent 0 stays high-confidence all the way to depth 7; other parents decay sharply.
+          lq[static_cast<size_t>(ps * K + k)] = (ps == 0) ? (-0.05f - 0.35f * k) : (-2.5f - 0.6f * k);
+        }
+      }
+      MuseArTreeExpandArgs a{};
+      a.anchor_tok = 9;
+      a.base_pos = 30;
+      a.kv_pos_bias = -1;
+      a.depth = d;
+      a.m_in = m_in;
+      a.k_top = K;
+      a.n_expand = s64_d7.expand_count[d];
+      a.max_nodes = 64;
+      a.slot_rows = 64;
+      a.hidden_dim = D;
+      a.vocab_size = 100;
+      a.greedy = 1;
+      a.early_stop_depth = 2;
+      a.write_verify_meta = kArExpandPostPrune |
+                            ((d + 1 == s64_d7.n_depths) ? kArExpandWriteVerifySlots : 0);
+      a.post_prune_keep = 32;
+      a.temperature = 1.0f;
+      a.top_p = 1.0f;
+      a.early_stop_thresh = 0.04f;
+      ssar_ar_expand_step_host(
+          a, &st, lq.data(), ids.data(), h_buf.data(), next_h.data(),
+          next_tok.data(), next_rope.data(), next_kv.data(), next_mask.data(),
+          tok_out.data(), rope_out.data(), kv_out.data(), mask_out.data(),
+          &vp, &es_flag, tail_pos.data(), &alive_flag);
+    }
+    assert(es_flag == 0 && alive_flag == 1);
+    assert(st.cand_count > 64);
+    assert(vp.n_nodes == 64);
+    MuseTreePlan plan{};
+    plan.n_nodes = vp.n_nodes;
+    plan.base_pos = 30;
+    for (int32_t u = 0; u < plan.n_nodes; ++u) {
+      plan.token_ids[u] = vp.token_ids[u];
+      plan.parent_idx[u] = vp.parent[u];
+    }
+    assert(plan.rebuild_metadata() && plan.validate());
+    int32_t max_d_reached = 0;
+    for (int32_t u = 0; u < plan.n_nodes; ++u) {
+      if (plan.depth[u] > max_d_reached) max_d_reached = plan.depth[u];
+    }
+    assert(max_d_reached == 7);
+    for (int32_t u = 0; u < plan.n_nodes; ++u) {
+      assert(mask_out[u] == plan.ancestry_mask[u]);
+      assert(rope_out[u] == 30 + plan.depth[u]);
+    }
+
+    // Now test zero-sync early-stop (`alive_flag -> 0`) at d=2 with flat low-confidence logits!
+    MuseArTreeStateDev st_es{};
+    MuseTreeVerifyPlanDev vp_es{};
+    int32_t es2 = 0, alive2 = 1;
+    for (int32_t d = 0; d < s64_d7.n_depths; ++d) {
+      const int32_t m_in = s64_d7.input_width[d];
+      std::vector<float> lq(static_cast<size_t>(m_in * K), -5.0f);
+      std::vector<int32_t> ids(static_cast<size_t>(m_in * K));
+      for (int32_t i = 0; i < m_in * K; ++i) ids[static_cast<size_t>(i)] = (d * 11 + i) % 100;
+      MuseArTreeExpandArgs a{};
+      a.anchor_tok = 9;
+      a.base_pos = 30;
+      a.kv_pos_bias = -1;
+      a.depth = d;
+      a.m_in = m_in;
+      a.k_top = K;
+      a.n_expand = s64_d7.expand_count[d];
+      a.max_nodes = 64;
+      a.slot_rows = 64;
+      a.hidden_dim = D;
+      a.vocab_size = 100;
+      a.greedy = 1;
+      a.early_stop_depth = 2;
+      a.write_verify_meta = kArExpandPostPrune |
+                            ((d + 1 == s64_d7.n_depths) ? kArExpandWriteVerifySlots : 0);
+      a.post_prune_keep = 32;
+      a.temperature = 1.0f;
+      a.top_p = 1.0f;
+      a.early_stop_thresh = 0.04f;
+      ssar_ar_expand_step_host(
+          a, &st_es, lq.data(), ids.data(), h_buf.data(), next_h.data(),
+          next_tok.data(), next_rope.data(), next_kv.data(), next_mask.data(),
+          tok_out.data(), rope_out.data(), kv_out.data(), mask_out.data(),
+          &vp_es, &es2, tail_pos.data(), &alive2);
+      if (d == 2) assert(alive2 == 0 && es2 > 0 && es2 <= 16);
+    }
+    assert(alive2 == 0 && st_es.early_stopped == 1 && vp_es.n_nodes <= 16 && vp_es.n_nodes >= 2);
+    MuseTreePlan es_plan{};
+    es_plan.n_nodes = vp_es.n_nodes;
+    es_plan.base_pos = 30;
+    for (int32_t u = 0; u < es_plan.n_nodes; ++u) {
+      es_plan.token_ids[u] = vp_es.token_ids[u];
+      es_plan.parent_idx[u] = vp_es.parent[u];
+    }
+    assert(es_plan.rebuild_metadata() && es_plan.validate());
+  }
+
+  // 2. Full 64/64 exact parity (greedy & Coupled Gumbel-Max T=1.0) using V=64, D=7 post-pruned tree!
+  const auto arch = make_tiny_arch();
+  const auto m = make_tiny_model(arch, 12, false, 1001u, 2, {50, 51}, {500000.0f, 0.0f});
+  const int32_t Dm = m.cfg.hidden_size;
+  const int32_t f_in = m.cfg.fuser_in_dim();
+  const int32_t V = arch.vocab_size;
+  std::mt19937 rng(1002u);
+  const auto embs = rand_vec(rng, static_cast<size_t>(V) * Dm, -1.0f, 1.0f);
+
+  auto oracle_logits = [&](int32_t pos, int32_t tok, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(V));
+    for (int32_t v = 0; v < V; ++v) {
+      out[static_cast<size_t>(v)] = std::sin(0.31f * (pos + 1) + 1.17f * (tok + 1) + 0.59f * v) * 3.0f;
+    }
+  };
+  auto oracle_tap = [&](int32_t pos, int32_t tok, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(f_in));
+    for (int32_t i = 0; i < f_in; ++i) {
+      out[static_cast<size_t>(i)] = std::cos(0.17f * (pos + 1) + 0.47f * (tok + 1) + 0.19f * i);
+    }
+  };
+
+  auto run_mode = [&](bool greedy, uint64_t seed) {
+    const std::vector<int32_t> prompt = {1, 3, 5, 7};
+    std::vector<int32_t> base_seq;
+    int32_t cur = prompt.back();
+    int32_t pos = static_cast<int32_t>(prompt.size());
+    std::vector<float> lg;
+    for (int32_t step = 0; step < 64; ++step) {
+      oracle_logits(pos - 1, cur, lg);
+      int32_t next_tok = 0;
+      if (greedy) {
+        next_tok = static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      } else {
+        const float max_l = *std::max_element(lg.begin(), lg.end());
+        double best_z = -1e300;
+        for (int32_t v = 0; v < V; ++v) {
+          const double z = static_cast<double>(lg[v] - max_l) + muse_keyed_gumbel_noise_f64(seed, pos, v);
+          if (z > best_z || (z == best_z && v < next_tok)) { best_z = z; next_tok = v; }
+        }
+      }
+      base_seq.push_back(next_tok);
+      cur = next_tok;
+      ++pos;
+    }
+
+    std::vector<HostKvRing> kvs(2);
+    for (int32_t l = 0; l < 2; ++l) kvs[l].init(m.cfg.swa_window + 64, m.cfg.kv_dim());
+    std::vector<float> tap_prev, tap_cur;
+    oracle_tap(0, prompt[0], tap_prev);
+    for (int32_t q = 1; q < static_cast<int32_t>(prompt.size()); ++q) {
+      ssar_prefix_commit_host(m, tap_prev.data(), embs.data() + static_cast<size_t>(prompt[q]) * Dm, q, kvs);
+      oracle_tap(q, prompt[q], tap_cur);
+      tap_prev = tap_cur;
+    }
+
+    std::vector<int32_t> tree_seq;
+    cur = base_seq[0];
+    tree_seq.push_back(cur);
+    pos = static_cast<int32_t>(prompt.size()) + 1;
+
+    while (tree_seq.size() < 64u) {
+      const int32_t base_pos = pos - 1;
+      const int32_t kv_base = base_pos - 1;
+      MuseArTreeStateDev st{};
+      MuseTreeVerifyPlanDev vp{};
+      int32_t es_flag = 0, alive_flag = 1;
+      std::vector<float> hc(Dm), next_h(16 * Dm);
+      ssar_fuser_fwd(m, tap_prev.data(), 1, hc.data());
+      std::vector<int32_t> cur_toks = {cur}, cur_ropes = {base_pos}, cur_kvs = {kv_base};
+      std::vector<uint64_t> cur_masks = {1ull};
+      std::vector<int32_t> all_ropes(64, base_pos);
+      std::vector<int32_t> tail_pos(64, base_pos - 1);
+      std::vector<int32_t> tok_out(64, 0), rope_out(64, 0), kv_out(64, 0);
+      std::vector<uint64_t> mask_out(64, 0ull);
+
+      for (int32_t d = 0; d < s64_d7.n_depths; ++d) {
+        const int32_t m_in = s64_d7.input_width[d];
+        std::vector<float> h_draft(static_cast<size_t>(m_in * Dm));
+        std::vector<float> lq(static_cast<size_t>(m_in * 8));
+        std::vector<int32_t> d_ids(static_cast<size_t>(m_in * 8));
+        if (alive_flag != 0) {
+          for (int32_t ps = 0; ps < m_in; ++ps) {
+            std::vector<float> r_in(Dm), d_lg(static_cast<size_t>(m.cfg.draft_vocab_size));
+            ssar_fc_in_fwd(m, hc.data() + ps * Dm, embs.data() + static_cast<size_t>(cur_toks[ps]) * Dm, d == 0, 1, r_in.data());
+            const int32_t tail_len = (d == 0) ? 1 : st.n_nodes;
+            ssar_block_step_fwd_host(m, r_in.data(), cur_ropes[ps], kv_base, cur_kvs[ps],
+                                     tail_len, cur_masks[ps], all_ropes.data(), kvs, h_draft.data() + ps * Dm);
+            ssar_draft_logits_fwd_host(m, h_draft.data() + ps * Dm, 1, d_lg.data());
+            ssar_topk_d2t_host(d_lg.data(), m.d2t.data(), m.cfg.draft_vocab_size, 8,
+                               lq.data() + ps * 8, d_ids.data() + ps * 8);
+          }
+        }
+        std::vector<int32_t> nt(16, 0), nr(16, 0), nk(16, 0);
+        std::vector<uint64_t> nm(16, 0ull);
+        MuseArTreeExpandArgs a{};
+        a.anchor_tok = cur; a.base_pos = base_pos; a.kv_pos_bias = -1; a.depth = d;
+        a.m_in = m_in; a.k_top = 8; a.n_expand = s64_d7.expand_count[d];
+        a.max_nodes = 64; a.slot_rows = 64; a.hidden_dim = Dm; a.vocab_size = V;
+        a.greedy = greedy ? 1 : 0; a.coupled_gumbel = greedy ? 0 : 1;
+        a.early_stop_depth = -1;
+        a.write_verify_meta = kArExpandPostPrune |
+                              ((d + 1 == s64_d7.n_depths) ? kArExpandWriteVerifySlots : 0);
+        a.post_prune_keep = 32;
+        a.temperature = 1.0f; a.edge_sigma = 1.0f; a.top_p = 1.0f; a.gumbel_seed = seed;
+        ssar_ar_expand_step_host(a, &st, lq.data(), d_ids.data(), h_draft.data(), next_h.data(),
+                                 nt.data(), nr.data(), nk.data(), nm.data(),
+                                 tok_out.data(), rope_out.data(), kv_out.data(), mask_out.data(),
+                                 &vp, &es_flag, tail_pos.data(), &alive_flag);
+        const int32_t ex = s64_d7.expand_count[d];
+        hc.assign(next_h.begin(), next_h.begin() + static_cast<ptrdiff_t>(ex * Dm));
+        cur_toks.assign(nt.begin(), nt.begin() + ex);
+        cur_ropes.assign(nr.begin(), nr.begin() + ex);
+        cur_kvs.assign(nk.begin(), nk.begin() + ex);
+        cur_masks.assign(nm.begin(), nm.begin() + ex);
+        for (int32_t u = 0; u < st.n_nodes; ++u) {
+          if (d + 1 < s64_d7.n_depths) {
+            assert(tail_pos[u] == (base_pos - 1) + st.node_depth[u]);
+          }
+          all_ropes[u] = base_pos + st.node_depth[u];
+        }
+      }
+
+      MuseTreePlan plan{};
+      plan.n_nodes = vp.n_nodes;
+      plan.base_pos = base_pos;
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        plan.token_ids[u] = vp.token_ids[u];
+        plan.parent_idx[u] = vp.parent[u];
+      }
+      assert(plan.rebuild_metadata() && plan.validate());
+
+      std::vector<int32_t> sp_ids(static_cast<size_t>(plan.n_nodes * V));
+      std::vector<float> sp_lg(static_cast<size_t>(plan.n_nodes * V));
+      std::vector<int32_t> sp_cnt(static_cast<size_t>(plan.n_nodes), V);
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        oracle_logits(plan.logical_pos[u], plan.token_ids[u], lg);
+        for (int32_t v = 0; v < V; ++v) {
+          sp_ids[static_cast<size_t>(u * V + v)] = v;
+          sp_lg[static_cast<size_t>(u * V + v)] = lg[static_cast<size_t>(v)];
+        }
+      }
+      MuseTreeVerifySampling sv{};
+      sv.eos_token_id = arch.eos_token_id;
+      sv.eot_token_id = arch.eot_token_id;
+      sv.max_accept = static_cast<int32_t>(64u - tree_seq.size());
+      sv.temperature = greedy ? 0.0f : 1.0f;
+      sv.top_p = 1.0f;
+      sv.top_k = V;
+      sv.greedy = greedy;
+      sv.coupled_gumbel = !greedy;
+      sv.gumbel_seed = seed;
+      MuseTreeVerifySummary sum{};
+      assert(verify_muse_tree_sparse_host(plan, sp_ids.data(), sp_lg.data(), sp_cnt.data(), V, sv, sum));
+
+      for (int32_t i = 0; i < sum.keep_count; ++i) {
+        const int32_t q = base_pos + i;
+        const int32_t tok_q = (i == 0) ? cur : sum.emitted_tokens[i - 1];
+        ssar_prefix_commit_host(m, tap_prev.data(), embs.data() + static_cast<size_t>(tok_q) * Dm, q, kvs);
+        oracle_tap(q, tok_q, tap_cur);
+        tap_prev = tap_cur;
+      }
+      for (int32_t i = 0; i < sum.n_sampled && tree_seq.size() < 64u; ++i) {
+        tree_seq.push_back(sum.emitted_tokens[i]);
+      }
+      cur = tree_seq.back();
+      pos = base_pos + sum.keep_count + 1;
+    }
+    assert(tree_seq.size() == 64u);
+    for (size_t i = 0; i < 64u; ++i) assert(tree_seq[i] == base_seq[i]);
+  };
+
+  run_mode(true, 777ull);
+  run_mode(false, 20261226ull);
+  std::printf("[SoloSpecAR] PASS: V=64 D=7 EAGLE-2/3 global best-first post-pruning, zero-sync alive_flag early-stop, 64/64 exact parity\n");
+}
+
+void test_batched_concurrency_c1_to_c96_cohorts() {
+  // 1. Single-cohort batched schedules across C=1..64 and V=2..64 (ZERO C<=8 cap!).
+  struct Case { int32_t C; int32_t V; int32_t D; };
+  const Case cases[] = {
+      {1, 64, 7}, {1, 64, 6}, {1, 32, 5}, {2, 32, 7}, {2, 32, 6},
+      {4, 16, 6}, {8, 8, 5},  {12, 8, 4}, {12, 4, 3}, {16, 8, 4},
+      {16, 4, 3}, {32, 4, 3}, {32, 2, 1}, {48, 4, 3}, {48, 2, 1},
+      {64, 4, 3}, {64, 2, 1},
+  };
+  for (const auto& tc : cases) {
+    const auto sc = plan_ar_tree_schedule(tc.C, tc.V, tc.D);
+    assert(sc.n_depths >= 1 && sc.n_depths <= kMuseArMaxDepth);
+    assert(sc.per_stream_nodes == tc.V);
+    int32_t beam_nodes = 1;
+    for (int32_t d = 0; d < sc.n_depths; ++d) {
+      assert(sc.input_width[d] >= 1 && sc.input_width[d] <= kMuseArMaxWidthPerStream);
+      assert(tc.C * sc.input_width[d] <= kMuseArMaxDraftBatch);
+      if (tc.C >= 2) assert(sc.input_width[d] <= 8);
+      assert(sc.expand_count[d] >= 1);
+      if (d + 1 < sc.n_depths) beam_nodes += sc.expand_count[d];
+    }
+    assert(beam_nodes <= kMuseMaxTreeNodes);
+    if (tc.V == 2) assert(sc.n_depths == 1 && sc.input_width[0] == 1 && sc.expand_count[0] == 1);
+    if (tc.V == 4 && tc.D >= 3) assert(sc.n_depths == 3 && sc.input_width[0] == 1 && sc.input_width[1] == 1 && sc.input_width[2] == 1);
+  }
+
+  // 2. Cohort planning for C=1..96 (never dropping to 1.0 tok/step!).
+  // Bucket 64: C=1..32 -> 1 cohort matching DFlash-2 exact shapes!
+  {
+    const int32_t cs[] = {1, 2, 4, 8, 12, 16, 32};
+    const int32_t exp_v[] = {64, 32, 16, 8, 4, 4, 2};
+    for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); ++i) {
+      const auto cp = plan_ar_tree_cohorts(cs[i], 64, 64);
+      assert(cp.n_cohorts == 1 && cp.cohort_size[0] == cs[i] && cp.per_stream_nodes == exp_v[i]);
+    }
+  }
+  // Bucket 256: C=48 -> 1 cohort V=4; C=64 -> 1 cohort V=4; C=96 -> 2 cohorts (48+48) V=4!
+  {
+    const auto cp48 = plan_ar_tree_cohorts(48, 64, 256);
+    assert(cp48.n_cohorts == 1 && cp48.cohort_size[0] == 48 && cp48.per_stream_nodes == 4);
+
+    const auto cp64 = plan_ar_tree_cohorts(64, 64, 256);
+    assert(cp64.n_cohorts == 1 && cp64.cohort_size[0] == 64 && cp64.per_stream_nodes == 4);
+
+    const auto cp96 = plan_ar_tree_cohorts(96, 64, 256);
+    assert(cp96.n_cohorts == 2 && cp96.cohort_size[0] == 48 && cp96.cohort_size[1] == 48 && cp96.per_stream_nodes == 4);
+
+    const auto cp96_128 = plan_ar_tree_cohorts(96, 64, 128);
+    assert(cp96_128.n_cohorts == 2 && cp96_128.cohort_size[0] == 48 && cp96_128.cohort_size[1] == 48 && cp96_128.per_stream_nodes == 2);
+
+    const auto cp96_64 = plan_ar_tree_cohorts(96, 64, 64);
+    assert(cp96_64.n_cohorts == 3 && cp96_64.cohort_size[0] == 32 && cp96_64.cohort_size[1] == 32 &&
+           cp96_64.cohort_size[2] == 32 && cp96_64.per_stream_nodes == 2);
+  }
+  std::printf("[SoloSpecAR] PASS: C=1..64 batched schedules (M<=128) & C=1..96 balanced speculative cohorts\n");
+}
+
+void test_two_tier_draft_head_slice_parity() {
+  const auto arch = make_tiny_arch();
+  const auto m = make_tiny_model(arch, 16, false, 1101u, 2, {50, 51}, {500000.0f, 0.0f});
+  const int32_t Dm = m.cfg.hidden_size;
+  const int32_t f_in = m.cfg.fuser_in_dim();
+  const int32_t V = arch.vocab_size;
+  constexpr int32_t kDeepV = 8;  // Mirrors 8192-row frequency slice of 16384+ draft_head at d >= 2!
+  std::mt19937 rng(1102u);
+
+  // Verify exact normalized log_q over v_active = 8 rows matches prefix slice of full draft_head.
+  const auto h = rand_vec(rng, static_cast<size_t>(Dm), -1.0f, 1.0f);
+  std::vector<float> lg_full(16), lg_slice(kDeepV);
+  ssar_draft_logits_fwd_host(m, h.data(), 1, lg_full.data(), 0);
+  ssar_draft_logits_fwd_host(m, h.data(), 1, lg_slice.data(), kDeepV);
+  for (int32_t i = 0; i < kDeepV; ++i) assert(std::fabs(lg_full[i] - lg_slice[i]) < 1e-6f);
+
+  std::vector<float> lq(kDeepV);
+  std::vector<int32_t> ids(kDeepV);
+  ssar_topk_d2t_host(lg_slice.data(), m.d2t.data(), kDeepV, kDeepV, lq.data(), ids.data());
+  double psum = 0.0;
+  for (int32_t i = 0; i < kDeepV; ++i) {
+    psum += std::exp(static_cast<double>(lq[i]));
+    assert(std::find(m.d2t.begin(), m.d2t.begin() + kDeepV, ids[i]) != m.d2t.begin() + kDeepV);
+  }
+  assert(std::fabs(psum - 1.0) < 1e-5);
+
+  // End-to-end 64/64 lossless greedy & Coupled Gumbel-Max parity when d>=2 uses v_active=8 slice.
+  const auto embs = rand_vec(rng, static_cast<size_t>(V) * Dm, -1.0f, 1.0f);
+  auto oracle_logits = [&](int32_t pos, int32_t tok, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(V));
+    for (int32_t v = 0; v < V; ++v) {
+      out[static_cast<size_t>(v)] = std::sin(0.29f * (pos + 1) + 1.23f * (tok + 1) + 0.61f * v) * 3.0f;
+    }
+  };
+  auto oracle_tap = [&](int32_t pos, int32_t tok, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(f_in));
+    for (int32_t i = 0; i < f_in; ++i) {
+      out[static_cast<size_t>(i)] = std::cos(0.13f * (pos + 1) + 0.61f * (tok + 1) + 0.23f * i);
+    }
+  };
+  const auto sched = plan_ar_tree_schedule(1, 32, 5);
+  for (bool greedy : {true, false}) {
+    const uint64_t seed = greedy ? 42ull : 987654321ull;
+    const std::vector<int32_t> prompt = {2, 4, 6, 8};
+    std::vector<int32_t> base_seq;
+    int32_t cur = prompt.back();
+    int32_t pos = static_cast<int32_t>(prompt.size());
+    std::vector<float> lg;
+    for (int32_t step = 0; step < 64; ++step) {
+      oracle_logits(pos - 1, cur, lg);
+      int32_t next_tok = 0;
+      if (greedy) {
+        next_tok = static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      } else {
+        const float max_l = *std::max_element(lg.begin(), lg.end());
+        double best_z = -1e300;
+        for (int32_t v = 0; v < V; ++v) {
+          const double z = static_cast<double>(lg[v] - max_l) + muse_keyed_gumbel_noise_f64(seed, pos, v);
+          if (z > best_z || (z == best_z && v < next_tok)) { best_z = z; next_tok = v; }
+        }
+      }
+      base_seq.push_back(next_tok);
+      cur = next_tok;
+      ++pos;
+    }
+
+    std::vector<HostKvRing> kvs(2);
+    for (int32_t l = 0; l < 2; ++l) kvs[l].init(m.cfg.swa_window + 64, m.cfg.kv_dim());
+    std::vector<float> tap_prev, tap_cur;
+    oracle_tap(0, prompt[0], tap_prev);
+    for (int32_t q = 1; q < static_cast<int32_t>(prompt.size()); ++q) {
+      ssar_prefix_commit_host(m, tap_prev.data(), embs.data() + static_cast<size_t>(prompt[q]) * Dm, q, kvs);
+      oracle_tap(q, prompt[q], tap_cur);
+      tap_prev = tap_cur;
+    }
+
+    std::vector<int32_t> tree_seq = {base_seq[0]};
+    cur = base_seq[0];
+    pos = static_cast<int32_t>(prompt.size()) + 1;
+    while (tree_seq.size() < 64u) {
+      const int32_t base_pos = pos - 1;
+      const int32_t kv_base = base_pos - 1;
+      MuseArTreeStateDev st{};
+      MuseTreeVerifyPlanDev vp{};
+      std::vector<float> hc(Dm), next_h(16 * Dm);
+      ssar_fuser_fwd(m, tap_prev.data(), 1, hc.data());
+      std::vector<int32_t> cur_toks = {cur}, cur_ropes = {base_pos}, cur_kvs = {kv_base};
+      std::vector<uint64_t> cur_masks = {1ull};
+      std::vector<int32_t> all_ropes(32, base_pos);
+      for (int32_t d = 0; d < sched.n_depths; ++d) {
+        const int32_t m_in = sched.input_width[d];
+        const int32_t v_act = (d >= 2) ? kDeepV : m.cfg.draft_vocab_size;
+        std::vector<float> h_draft(static_cast<size_t>(m_in * Dm));
+        std::vector<float> dlq(static_cast<size_t>(m_in * 8));
+        std::vector<int32_t> dids(static_cast<size_t>(m_in * 8));
+        for (int32_t ps = 0; ps < m_in; ++ps) {
+          std::vector<float> r_in(Dm), d_lg(static_cast<size_t>(v_act));
+          ssar_fc_in_fwd(m, hc.data() + ps * Dm, embs.data() + static_cast<size_t>(cur_toks[ps]) * Dm, d == 0, 1, r_in.data());
+          ssar_block_step_fwd_host(m, r_in.data(), cur_ropes[ps], kv_base, cur_kvs[ps],
+                                   (d == 0) ? 1 : st.n_nodes, cur_masks[ps], all_ropes.data(), kvs, h_draft.data() + ps * Dm);
+          ssar_draft_logits_fwd_host(m, h_draft.data() + ps * Dm, 1, d_lg.data(), v_act);
+          ssar_topk_d2t_host(d_lg.data(), m.d2t.data(), v_act, 8, dlq.data() + ps * 8, dids.data() + ps * 8);
+        }
+        std::vector<int32_t> nt(16, 0), nr(16, 0), nk(16, 0);
+        std::vector<uint64_t> nm(16, 0ull);
+        MuseArTreeExpandArgs a{};
+        a.anchor_tok = cur; a.base_pos = base_pos; a.kv_pos_bias = -1; a.depth = d;
+        a.m_in = m_in; a.k_top = 8; a.n_expand = sched.expand_count[d];
+        a.max_nodes = 32; a.slot_rows = 32; a.hidden_dim = Dm; a.vocab_size = V;
+        a.greedy = greedy ? 1 : 0; a.coupled_gumbel = greedy ? 0 : 1;
+        a.early_stop_depth = -1; a.write_verify_meta = (d + 1 == sched.n_depths) ? 1 : 0;
+        a.temperature = 1.0f; a.edge_sigma = 1.0f; a.top_p = 1.0f; a.gumbel_seed = seed;
+        ssar_ar_expand_step_host(a, &st, dlq.data(), dids.data(), h_draft.data(), next_h.data(),
+                                 nt.data(), nr.data(), nk.data(), nm.data(),
+                                 nullptr, nullptr, nullptr, nullptr, &vp, nullptr);
+        const int32_t ex = sched.expand_count[d];
+        hc.assign(next_h.begin(), next_h.begin() + static_cast<ptrdiff_t>(ex * Dm));
+        cur_toks.assign(nt.begin(), nt.begin() + ex);
+        cur_ropes.assign(nr.begin(), nr.begin() + ex);
+        cur_kvs.assign(nk.begin(), nk.begin() + ex);
+        cur_masks.assign(nm.begin(), nm.begin() + ex);
+        for (int32_t u = 0; u < st.n_nodes; ++u) all_ropes[u] = base_pos + st.node_depth[u];
+      }
+      MuseTreePlan plan{};
+      plan.n_nodes = vp.n_nodes; plan.base_pos = base_pos;
+      for (int32_t u = 0; u < plan.n_nodes; ++u) { plan.token_ids[u] = vp.token_ids[u]; plan.parent_idx[u] = vp.parent[u]; }
+      assert(plan.rebuild_metadata() && plan.validate());
+      std::vector<int32_t> sp_ids(static_cast<size_t>(plan.n_nodes * V));
+      std::vector<float> sp_lg(static_cast<size_t>(plan.n_nodes * V));
+      std::vector<int32_t> sp_cnt(static_cast<size_t>(plan.n_nodes), V);
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        oracle_logits(plan.logical_pos[u], plan.token_ids[u], lg);
+        for (int32_t v = 0; v < V; ++v) { sp_ids[u * V + v] = v; sp_lg[u * V + v] = lg[v]; }
+      }
+      MuseTreeVerifySampling sv{};
+      sv.eos_token_id = arch.eos_token_id; sv.eot_token_id = arch.eot_token_id;
+      sv.max_accept = static_cast<int32_t>(64u - tree_seq.size());
+      sv.temperature = greedy ? 0.0f : 1.0f; sv.top_p = 1.0f; sv.top_k = V;
+      sv.greedy = greedy; sv.coupled_gumbel = !greedy; sv.gumbel_seed = seed;
+      MuseTreeVerifySummary sum{};
+      assert(verify_muse_tree_sparse_host(plan, sp_ids.data(), sp_lg.data(), sp_cnt.data(), V, sv, sum));
+      for (int32_t i = 0; i < sum.keep_count; ++i) {
+        const int32_t q = base_pos + i;
+        const int32_t tok_q = (i == 0) ? cur : sum.emitted_tokens[i - 1];
+        ssar_prefix_commit_host(m, tap_prev.data(), embs.data() + static_cast<size_t>(tok_q) * Dm, q, kvs);
+        oracle_tap(q, tok_q, tap_cur);
+        tap_prev = tap_cur;
+      }
+      for (int32_t i = 0; i < sum.n_sampled && tree_seq.size() < 64u; ++i) tree_seq.push_back(sum.emitted_tokens[i]);
+      cur = tree_seq.back();
+      pos = base_pos + sum.keep_count + 1;
+    }
+    assert(tree_seq.size() == 64u);
+    for (size_t i = 0; i < 64u; ++i) assert(tree_seq[i] == base_seq[i]);
+  }
+  std::printf("[SoloSpecAR] PASS: 2-tier draft_head slice (d>=2 active vocab) normalized log_q & 64/64 exact parity\n");
+}
+
+void test_tail_pos_swa_window_and_fp16_kv_sizing() {
+  // 1. Exact FP16 KV row sizing & arbitrary swa_window ring capacity (6, 64, 128, 256, 512).
+  const size_t fp16_row_k = static_cast<size_t>(2) * 128u * sizeof(uint16_t);
+  assert(fp16_row_k == 512u);  // 2 * 128 * 2 B = 512 B for K, 1,024 B/tok/layer for K+V!
+  const int32_t swas[] = {6, 64, 128, 256, 512};
+  for (int32_t w : swas) {
+    const int32_t ring_cap = w + kMuseMaxTreeNodes;
+    assert(ring_cap == w + 64);
+    const size_t bytes_48_2l = static_cast<size_t>(48) * 2u * static_cast<size_t>(ring_cap) * (2u * fp16_row_k);
+    if (w == 128) assert(bytes_48_2l == 18u * 1024u * 1024u);  // Exactly 18.0 MiB!
+  }
+
+  // 2. Latent D >= swa_window tail_pos SWA visibility fix (swa_window=6, D=7).
+  const auto arch = make_tiny_arch();
+  const auto m = make_tiny_model(arch, 12, false, 1201u, 1, {50}, {500000.0f});
+  const int32_t Dm = m.cfg.hidden_size;
+  const int32_t f_in = m.cfg.fuser_in_dim();
+  std::mt19937 rng(1202u);
+  const auto taps = rand_vec(rng, static_cast<size_t>(16) * f_in, -1.0f, 1.0f);
+  const auto embs = rand_vec(rng, static_cast<size_t>(arch.vocab_size) * Dm, -1.0f, 1.0f);
+
+  HostKvRing kv;
+  kv.init(m.cfg.swa_window + 64, m.cfg.kv_dim());
+  for (int32_t q = 1; q < 10; ++q) {
+    ssar_prefix_commit_host(m, taps.data() + static_cast<size_t>(q - 1) * f_in,
+                            embs.data() + static_cast<size_t>(q % arch.vocab_size) * Dm, q, kv);
+  }
+
+  // Simulate a 7-node chain (depths 0..6) rooted at base_pos=10 (kv_base=9):
+  // Tail node u has logical pos 10 + u and lives at kv slot 9 + u.
+  // At depth d = 6 (q_pos = 16, swa_window = 6):
+  //   - Tail node 0 (k_pos = 10) has distance 16 - 10 = 6 >= swa_window -> MUST BE MASKED OUT!
+  //   - Tail node 1 (k_pos = 11) has distance 16 - 11 = 5 <  swa_window -> MUST BE VISIBLE!
+  const int32_t base_pos = 10;
+  const int32_t kv_base = base_pos - 1;
+  std::vector<int32_t> tail_ropes(7);
+  for (int32_t u = 0; u < 7; ++u) tail_ropes[static_cast<size_t>(u)] = base_pos + u;
+  std::vector<float> r_in(Dm, 0.25f), hd_ref(Dm), hd_mut0(Dm), hd_mut1(Dm);
+  for (int32_t u = 0; u < 6; ++u) {
+    const uint64_t mask = (1ull << (u + 1)) - 1ull;
+    std::vector<float> tmp_out(Dm);
+    ssar_block_step_fwd_host(m, r_in.data(), base_pos + u, kv_base, kv_base + u,
+                             u + 1, mask, tail_ropes.data(), kv, tmp_out.data());
+  }
+  const uint64_t mask6 = (1ull << 7) - 1ull;  // All 7 chain nodes in ancestry!
+  HostKvRing kv_snap = kv;
+  ssar_block_step_fwd_host(m, r_in.data(), base_pos + 6, kv_base, kv_base + 6,
+                           7, mask6, tail_ropes.data(), kv, hd_ref.data());
+
+  // Mutate tail node 0 (outside SWA-6 from depth 6) -> zero change!
+  HostKvRing kv_m0 = kv_snap;
+  for (int32_t c = 0; c < m.cfg.kv_dim(); ++c) {
+    kv_m0.k[static_cast<size_t>((kv_base % kv_m0.ring_cap) * m.cfg.kv_dim() + c)] += 500.0f;
+    kv_m0.v[static_cast<size_t>((kv_base % kv_m0.ring_cap) * m.cfg.kv_dim() + c)] -= 500.0f;
+  }
+  ssar_block_step_fwd_host(m, r_in.data(), base_pos + 6, kv_base, kv_base + 6,
+                           7, mask6, tail_ropes.data(), kv_m0, hd_mut0.data());
+  for (int32_t c = 0; c < Dm; ++c) assert(std::fabs(hd_ref[c] - hd_mut0[c]) < 1e-6f);
+
+  // Mutate tail node 1 (distance 5 < SWA-6 from depth 6) -> MUST change h_draft!
+  HostKvRing kv_m1 = kv_snap;
+  for (int32_t c = 0; c < m.cfg.kv_dim(); ++c) {
+    kv_m1.v[static_cast<size_t>(((kv_base + 1) % kv_m1.ring_cap) * m.cfg.kv_dim() + c)] += 25.0f;
+  }
+  ssar_block_step_fwd_host(m, r_in.data(), base_pos + 6, kv_base, kv_base + 6,
+                           7, mask6, tail_ropes.data(), kv_m1, hd_mut1.data());
+  float d1 = 0.0f;
+  for (int32_t c = 0; c < Dm; ++c) d1 += std::fabs(hd_ref[c] - hd_mut1[c]);
+  assert(d1 > 1e-3f);
+
+  // 3. Large SWA window (swa_window = 128) prefix commit + draft step sanity.
+  auto arch128 = arch;
+  arch128.sliding_window = 128;
+  auto m128 = make_tiny_model(arch128, 12, false, 1203u, 2, {50, 51}, {500000.0f, 0.0f});
+  assert(m128.cfg.swa_window == 128);
+  std::vector<HostKvRing> kvs128(2);
+  for (int32_t l = 0; l < 2; ++l) kvs128[l].init(m128.cfg.swa_window + 64, m128.cfg.kv_dim());
+  const auto taps128 = rand_vec(rng, static_cast<size_t>(140) * f_in, -0.5f, 0.5f);
+  for (int32_t q = 1; q < 140; ++q) {
+    ssar_prefix_commit_host(m128, taps128.data() + static_cast<size_t>(q - 1) * f_in,
+                            embs.data() + static_cast<size_t>(q % arch.vocab_size) * Dm, q, kvs128);
+  }
+  const int32_t pos140 = 140;
+  std::vector<float> hd128(Dm);
+  ssar_block_step_fwd_host(m128, r_in.data(), pos140, pos140 - 1, pos140 - 1,
+                           1, 1ull, &pos140, kvs128, hd128.data());
+  for (int32_t c = 0; c < Dm; ++c) assert(std::isfinite(hd128[c]));
+
+  std::printf("[SoloSpecAR] PASS: exact FP16 KV sizing (1024 B/tok/L, 18 MiB @ 48L/swa128), swa=128 & D>=swa tail_pos visibility\n");
+}
+
+void test_non_post_prune_large_expand_and_small_bucket_cohorts() {
+  // 1. Regression: D=1 (e={63}), D=2 (e={16, 47}), and D=6 (e={8,8,10,10,10,17}) where
+  // final n_expand > kMuseArMaxWidthPerStream (16) must never overflow MuseArTreeStateDev::active_*[16].
+  const int32_t Dm = 32;
+  const int32_t V = 128;
+  const int32_t base_pos = 12;
+  for (bool with_nuc : {false, true}) {
+    for (int32_t req_d : {1, 2, 6}) {
+      const auto sched = plan_ar_tree_schedule(1, 64, req_d);
+      assert(sched.n_depths == req_d);
+      assert(sched.expand_count[req_d - 1] > kMuseArMaxWidthPerStream);
+      const bool use_pp = (sched.n_depths >= 3);
+
+      MuseArTreeStateDev st{};
+      MuseTreeVerifyPlanDev vp{};
+      int32_t es_flag = 0, alive_flag = 1;
+      std::vector<int32_t> tail_pos(64, base_pos - 1);
+      std::vector<int32_t> tok_out(64, 0), rope_out(64, 0), kv_out(64, 0);
+      std::vector<uint64_t> mask_out(64, 0ull);
+
+      for (int32_t d = 0; d < sched.n_depths; ++d) {
+        const int32_t m_in = sched.input_width[d];
+        const int32_t k_top = (req_d == 1) ? 32 : 16;
+        const bool is_last = (d + 1 == sched.n_depths);
+        std::vector<float> h_draft(static_cast<size_t>(m_in * Dm), 0.1f);
+        std::vector<float> lq(static_cast<size_t>(m_in * k_top));
+        std::vector<int32_t> ids(static_cast<size_t>(m_in * k_top));
+        for (int32_t p = 0; p < m_in; ++p) {
+          for (int32_t k = 0; k < k_top; ++k) {
+            lq[static_cast<size_t>(p * k_top + k)] = -0.15f * static_cast<float>(k + 1) - 0.03f * static_cast<float>(p);
+            ids[static_cast<size_t>(p * k_top + k)] = (p * 7 + k + 3) % V;
+          }
+        }
+        const int32_t next_cap = is_last ? 1 : sched.expand_count[d];
+        std::vector<float> next_h(static_cast<size_t>(next_cap * Dm), 0.0f);
+        std::vector<int32_t> nt(static_cast<size_t>(next_cap), 0), nr(static_cast<size_t>(next_cap), 0), nk(static_cast<size_t>(next_cap), 0);
+        std::vector<uint64_t> nm(static_cast<size_t>(next_cap), 0ull);
+
+        MuseArTreeExpandArgs a{};
+        a.anchor_tok = 2;
+        a.base_pos = base_pos;
+        a.kv_pos_bias = -1;
+        a.depth = d;
+        a.m_in = m_in;
+        a.k_top = k_top;
+        a.n_expand = sched.expand_count[d];
+        a.max_nodes = 64;
+        a.slot_rows = 64;
+        a.hidden_dim = Dm;
+        a.vocab_size = V;
+        a.greedy = 0;
+        a.coupled_gumbel = 1;
+        a.early_stop_depth = -1;
+        a.write_verify_meta = (use_pp ? kArExpandPostPrune : 0) | (is_last ? kArExpandWriteVerifySlots : 0);
+        a.post_prune_keep = use_pp ? std::max<int32_t>(a.n_expand, 32) : 0;
+        a.temperature = 0.8f;
+        a.edge_sigma = 1.0f;
+        a.top_p = with_nuc ? 0.95f : 1.0f;
+        a.min_p = with_nuc ? 0.01f : 0.0f;
+        a.gumbel_seed = 424242ull + static_cast<uint64_t>(req_d);
+
+        ssar_ar_expand_step_host(
+            a, &st, lq.data(), ids.data(),
+            is_last ? nullptr : h_draft.data(),
+            is_last ? nullptr : next_h.data(),
+            is_last ? nullptr : nt.data(),
+            is_last ? nullptr : nr.data(),
+            is_last ? nullptr : nk.data(),
+            is_last ? nullptr : nm.data(),
+            tok_out.data(), rope_out.data(), kv_out.data(), mask_out.data(),
+            &vp, &es_flag, tail_pos.data(), &alive_flag);
+        assert(st.active_count >= 0 && st.active_count <= kMuseArMaxWidthPerStream);
+      }
+
+      const int32_t expected_n = (req_d == 1) ? 33 : 64;  // D=1 has 1 parent * k_top=32 -> 1 + 32 = 33
+      if (!with_nuc) {
+        assert(vp.n_nodes == expected_n);
+      } else {
+        assert((req_d == 1) ? (vp.n_nodes >= 8 && vp.n_nodes <= expected_n)
+                            : (vp.n_nodes > 1 + kMuseArMaxWidthPerStream && vp.n_nodes <= expected_n));
+      }
+      assert(st.n_nodes == vp.n_nodes);
+      MuseTreePlan plan{};
+      plan.n_nodes = vp.n_nodes;
+      plan.base_pos = base_pos;
+      for (int32_t u = 0; u < plan.n_nodes; ++u) {
+        plan.token_ids[u] = vp.token_ids[u];
+        plan.parent_idx[u] = vp.parent[u];
+        if (u > 0) assert(plan.parent_idx[u] >= 0 && plan.parent_idx[u] < u);
+      }
+      assert(plan.rebuild_metadata() && plan.validate());
+    }
+  }
+
+  // 2. Small verify bucket (target_bucket = 16) cohort ceiling: 8 cohorts * (8 streams * V=2) = C=64 max.
+  const auto p64_b16 = plan_ar_tree_cohorts(64, 64, 16);
+  assert(p64_b16.n_cohorts == 8 && p64_b16.per_stream_nodes == 2);
+  for (int32_t k = 0; k < p64_b16.n_cohorts; ++k) {
+    assert(p64_b16.cohort_size[k] == 8);
+  }
+  const auto p65_b16 = plan_ar_tree_cohorts(65, 64, 16);
+  assert(p65_b16.n_cohorts == 0);
+  std::printf("[SoloSpecAR] PASS: D=1/D=2/D=6 large final n_expand (>16) bounds safety & bucket=16 cohort ceiling\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1448,6 +2167,11 @@ int main() {
   test_fuser_last_tap_skip_and_nope();
   test_two_layer_rope_nope_wire_and_64_parity();
   test_wire_vtype_and_expand_nucleus_padding();
+  test_eagle3_v64_d7_post_prune_and_early_stop();
+  test_batched_concurrency_c1_to_c96_cohorts();
+  test_two_tier_draft_head_slice_parity();
+  test_tail_pos_swa_window_and_fp16_kv_sizing();
+  test_non_post_prune_large_expand_and_small_bucket_cohorts();
   std::printf("[SoloSpecAR] ALL TESTS PASSED\n");
   return 0;
 }

@@ -86,8 +86,9 @@ inline constexpr std::string_view kTFinalNorm = "ssar.final_norm.weight";
 inline constexpr std::string_view kTDraftHeadD2t = "ssar.draft_head.d2t";
 inline constexpr std::string_view kTDraftHeadW = "ssar.draft_head.weight";
 
-inline constexpr int32_t kDefaultDraftDepth = 5;
-inline constexpr float kDefaultEarlyStop = 0.08f;
+inline constexpr int32_t kDefaultDraftDepth = 7;
+inline constexpr float kDefaultEarlyStop = 0.04f;
+inline constexpr int32_t kDefaultDeepVocab = 8192;
 
 [[nodiscard]] inline std::string ssar_blk_tensor_name(int32_t layer_idx, std::string_view suffix) {
   if (layer_idx == 0) {
@@ -1089,14 +1090,18 @@ inline void ssar_block_step_fwd_host(
       tail_rope_pos, kv, /*kv_only=*/false, out_h_draft);
 }
 
-// Applies UNSHIFTED final_norm (w * rms_norm(x)), draft_head, output_multiplier, and softcap.
+// Applies UNSHIFTED final_norm (w * rms_norm(x)), draft_head (optionally sliced to
+// the first `v_active` hot rows when v_active > 0), output_multiplier, and softcap.
 inline void ssar_draft_logits_fwd_host(
     const SoloSpecArHostModel& m,
     const float* h_draft,
     int32_t rows,
-    float* out_logits) {
+    float* out_logits,
+    int32_t v_active = 0) {
   const int32_t D = m.cfg.hidden_size;
-  const int32_t Vd = m.cfg.draft_vocab_size;
+  const int32_t Vd = (v_active > 0 && v_active < m.cfg.draft_vocab_size)
+                         ? v_active
+                         : m.cfg.draft_vocab_size;
   std::vector<float> h_out(static_cast<size_t>(rows) * static_cast<size_t>(D));
   // CRITICAL: final_norm is stored UNSHIFTED (w ~ 1.0), NEVER centered!
   ssar_rmsnorm(h_draft, m.final_norm.data(), /*centered=*/false, m.cfg.rms_norm_eps, rows, D, h_out.data());
@@ -1149,7 +1154,8 @@ inline void ssar_topk_d2t_host(
 }
 
 // Host mirror of k_muse_ar_tree_expand_step for bit-exact unit testing of ancestry masks,
-// Coupled Gumbel-Max invariance, C=1 V=32 / C=4 V=8 schedules, and V=16 early stop.
+// Coupled Gumbel-Max invariance, EAGLE-2/3 D=7 global best-first post-pruning,
+// C=1..64 schedules, tail_pos SWA visibility, and GPU confidence early stop.
 inline void ssar_ar_expand_step_host(
     const muse_tree::MuseArTreeExpandArgs& a,
     muse_tree::MuseArTreeStateDev* state,
@@ -1166,10 +1172,14 @@ inline void ssar_ar_expand_step_host(
     int32_t* out_kv_write_pos,
     uint64_t* out_ancestry,
     muse_tree::MuseTreeVerifyPlanDev* out_verify_plan,
-    int32_t* out_early_stop_v16) {
+    int32_t* out_early_stop_v16,
+    int32_t* out_tail_pos = nullptr,
+    int32_t* out_alive = nullptr) {
+  using muse_tree::kMuseArMaxCands;
   using muse_tree::kMuseArMaxWidthPerStream;
   using muse_tree::kMuseMaxSelectorTopK;
   using muse_tree::kMuseMaxTreeNodes;
+  const bool post_prune = (a.write_verify_meta & muse_tree::kArExpandPostPrune) != 0;
   auto pad_inactive_next = [&](int32_t j_from) {
     const int32_t rope_p = a.base_pos + a.depth + 1;
     const int32_t dummy_kv = a.base_pos + a.kv_pos_bias + a.max_nodes;
@@ -1189,15 +1199,24 @@ inline void ssar_ar_expand_step_host(
     state->n_nodes = 1;
     state->early_stopped = 0;
     state->active_count = 1;
+    state->cand_count = 1;
     for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) state->row_tail_len[r] = 1;
     state->active_node_ids[0] = 0;
+    state->active_cand_ids[0] = 0;
     state->active_cum_score[0] = 0.0f;
     state->active_cum_log_q[0] = 0.0f;
     state->node_parent[0] = -1;
     state->node_tok[0] = a.anchor_tok;
     state->node_depth[0] = 0;
     state->node_mask[0] = 1ull;
+    state->cand_parent[0] = -1;
+    state->cand_tok[0] = a.anchor_tok;
+    state->cand_depth[0] = 0;
+    state->cand_cum_score[0] = 0.0f;
+    state->cand_cum_log_q[0] = 0.0f;
+    if (out_tail_pos) out_tail_pos[0] = a.base_pos + a.kv_pos_bias;
     if (out_early_stop_v16) *out_early_stop_v16 = 0;
+    if (out_alive) *out_alive = 1;
   } else if (state->early_stopped != 0) {
     pad_inactive_next(0);
     return;
@@ -1217,6 +1236,7 @@ inline void ssar_ar_expand_step_host(
     float cum_log_q;
     int32_t parent_slot;
     int32_t parent_node;
+    int32_t parent_cand;
     int32_t tok;
   };
   std::vector<PoolCand> pool;
@@ -1296,6 +1316,7 @@ inline void ssar_ar_expand_step_host(
           state->active_cum_log_q[ps] + true_lq,
           ps,
           state->active_node_ids[ps],
+          state->active_cand_ids[ps],
           ut[static_cast<size_t>(i)],
       });
     }
@@ -1307,53 +1328,160 @@ inline void ssar_ar_expand_step_host(
     return x.tok < y.tok;
   });
 
-  int32_t eff_expand = std::min({a.n_expand, a.max_nodes - cur_n, static_cast<int32_t>(pool.size())});
-  if (a.early_stop_depth >= 0 && a.depth == a.early_stop_depth &&
+  const bool is_final = (a.write_verify_meta & muse_tree::kArExpandWriteVerifySlots) != 0;
+  bool triggered_early = false;
+  if (a.early_stop_depth >= 0 && a.depth >= a.early_stop_depth &&
       a.early_stop_thresh > 0.0f && a.max_nodes > 16) {
     float max_cum_lq = -1e30f;
     for (const auto& pc : pool) max_cum_lq = std::max(max_cum_lq, pc.cum_log_q);
     if (pool.empty() || std::exp(max_cum_lq) < a.early_stop_thresh) {
       state->early_stopped = 1;
+      triggered_early = true;
+      if (out_alive) *out_alive = 0;
+    }
+  }
+
+  int32_t new_n = cur_n;
+  if (post_prune) {
+    const int32_t want_keep = (a.post_prune_keep > 0) ? a.post_prune_keep : std::max(a.n_expand, 24);
+    const int32_t add_cands = std::min({want_keep, kMuseArMaxCands - state->cand_count, static_cast<int32_t>(pool.size())});
+    const int32_t cand_base = state->cand_count;
+    for (int32_t j = 0; j < add_cands; ++j) {
+      const auto& pc = pool[static_cast<size_t>(j)];
+      const int32_t cid = cand_base + j;
+      state->cand_parent[cid] = pc.parent_cand;
+      state->cand_tok[cid] = pc.tok;
+      state->cand_depth[cid] = a.depth + 1;
+      state->cand_cum_score[cid] = pc.cum_score;
+      state->cand_cum_log_q[cid] = pc.cum_log_q;
+    }
+    state->cand_count = cand_base + add_cands;
+
+    if (!is_final && !triggered_early) {
+      const int32_t eff_beam = std::min({a.n_expand, kMuseArMaxWidthPerStream, kMuseMaxTreeNodes - cur_n, add_cands});
+      state->active_count = eff_beam;
+      for (int32_t j = 0; j < eff_beam; ++j) {
+        const auto& pc = pool[static_cast<size_t>(j)];
+        const int32_t u = cur_n + j;
+        const uint64_t mask = state->node_mask[pc.parent_node] | (1ull << static_cast<uint32_t>(u));
+        const int32_t rope_p = a.base_pos + a.depth + 1;
+        const int32_t kv_p = a.base_pos + a.kv_pos_bias + u;
+        state->node_parent[u] = pc.parent_node;
+        state->node_tok[u] = pc.tok;
+        state->node_depth[u] = a.depth + 1;
+        state->node_mask[u] = mask;
+        state->active_node_ids[j] = u;
+        state->active_cand_ids[j] = cand_base + j;
+        state->active_cum_score[j] = pc.cum_score;
+        state->active_cum_log_q[j] = pc.cum_log_q;
+        if (out_tail_pos) out_tail_pos[u] = a.base_pos + a.kv_pos_bias + a.depth + 1;
+        if (out_next_tokens) out_next_tokens[a.next_row_off + j] = pc.tok;
+        if (out_next_rope_pos) out_next_rope_pos[a.next_row_off + j] = rope_p;
+        if (out_next_kv_pos) out_next_kv_pos[a.next_row_off + j] = kv_p;
+        if (out_next_ancestry) out_next_ancestry[a.next_row_off + j] = mask;
+        if (out_next_h_ctx && in_h_draft && a.hidden_dim > 0) {
+          std::copy_n(in_h_draft + static_cast<size_t>(a.in_row_off + pc.parent_slot) * static_cast<size_t>(a.hidden_dim),
+                      a.hidden_dim,
+                      out_next_h_ctx + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(a.hidden_dim));
+        }
+      }
+      pad_inactive_next(eff_beam);
+      new_n = cur_n + eff_beam;
+      state->n_nodes = new_n;
+      for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) state->row_tail_len[r] = new_n;
+    } else {
+      // EAGLE-2/3 prefix-closed global best-first post-pruning over all accumulated candidates.
+      const int32_t c_tot = state->cand_count;
+      const int32_t max_keep = (triggered_early && a.max_nodes > 16) ? 16 : a.max_nodes;
+      const int32_t target_n = std::min(max_keep, c_tot);
+      std::array<int32_t, kMuseArMaxCands> cand_to_final{};
+      cand_to_final.fill(-1);
+      cand_to_final[0] = 0;
+      state->node_parent[0] = -1;
+      state->node_tok[0] = a.anchor_tok;
+      state->node_depth[0] = 0;
+      state->node_mask[0] = 1ull;
+      int32_t fn = 1;
+      for (; fn < target_n; ++fn) {
+        int32_t best = -1;
+        for (int32_t ci = 1; ci < c_tot; ++ci) {
+          if (cand_to_final[static_cast<size_t>(ci)] >= 0) continue;
+          const int32_t pc = state->cand_parent[ci];
+          if (pc < 0 || cand_to_final[static_cast<size_t>(pc)] < 0) continue;
+          const bool take = (best < 0) ||
+              (state->cand_cum_score[ci] > state->cand_cum_score[best]) ||
+              (state->cand_cum_score[ci] == state->cand_cum_score[best] &&
+               state->cand_depth[ci] < state->cand_depth[best]) ||
+              (state->cand_cum_score[ci] == state->cand_cum_score[best] &&
+               state->cand_depth[ci] == state->cand_depth[best] &&
+               cand_to_final[static_cast<size_t>(pc)] < cand_to_final[static_cast<size_t>(state->cand_parent[best])]) ||
+              (state->cand_cum_score[ci] == state->cand_cum_score[best] &&
+               state->cand_depth[ci] == state->cand_depth[best] &&
+               cand_to_final[static_cast<size_t>(pc)] == cand_to_final[static_cast<size_t>(state->cand_parent[best])] &&
+               state->cand_tok[ci] < state->cand_tok[best]);
+          if (take) best = ci;
+        }
+        if (best < 0) break;
+        const int32_t pf = cand_to_final[static_cast<size_t>(state->cand_parent[best])];
+        cand_to_final[static_cast<size_t>(best)] = fn;
+        state->node_parent[fn] = pf;
+        state->node_tok[fn] = state->cand_tok[best];
+        state->node_depth[fn] = state->cand_depth[best];
+        state->node_mask[fn] = state->node_mask[pf] | (1ull << static_cast<uint32_t>(fn));
+      }
+      new_n = fn;
+      state->n_nodes = new_n;
+      state->active_count = 0;
+      for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) state->row_tail_len[r] = new_n;
+      pad_inactive_next(0);
+      if (triggered_early && out_early_stop_v16) *out_early_stop_v16 = new_n;
+    }
+  } else {
+    int32_t eff_expand = std::min({a.n_expand, a.max_nodes - cur_n, static_cast<int32_t>(pool.size())});
+    if (!is_final) {
+      eff_expand = std::min(eff_expand, kMuseArMaxWidthPerStream);
+    }
+    if (triggered_early) {
       eff_expand = std::min(eff_expand, std::max(0, 16 - cur_n));
     }
-  }
-
-  state->active_count = eff_expand;
-  const int32_t new_n = (state->early_stopped != 0)
-      ? std::min(cur_n + eff_expand, 16)
-      : (cur_n + eff_expand);
-  if (state->early_stopped != 0 && out_early_stop_v16) {
-    *out_early_stop_v16 = new_n;
-  }
-  for (int32_t j = 0; j < eff_expand; ++j) {
-    const auto& pc = pool[static_cast<size_t>(j)];
-    const int32_t u = cur_n + j;
-    const uint64_t mask = state->node_mask[pc.parent_node] | (1ull << static_cast<uint32_t>(u));
-    const int32_t rope_p = a.base_pos + a.depth + 1;
-    const int32_t kv_p = a.base_pos + a.kv_pos_bias + u;
-    state->node_parent[u] = pc.parent_node;
-    state->node_tok[u] = pc.tok;
-    state->node_depth[u] = a.depth + 1;
-    state->node_mask[u] = mask;
-    state->active_node_ids[j] = u;
-    state->active_cum_score[j] = pc.cum_score;
-    state->active_cum_log_q[j] = pc.cum_log_q;
-
-    if (out_next_tokens) out_next_tokens[a.next_row_off + j] = pc.tok;
-    if (out_next_rope_pos) out_next_rope_pos[a.next_row_off + j] = rope_p;
-    if (out_next_kv_pos) out_next_kv_pos[a.next_row_off + j] = kv_p;
-    if (out_next_ancestry) out_next_ancestry[a.next_row_off + j] = mask;
-    if (out_next_h_ctx && in_h_draft && a.hidden_dim > 0) {
-      std::copy_n(in_h_draft + static_cast<size_t>(a.in_row_off + pc.parent_slot) * static_cast<size_t>(a.hidden_dim),
-                  a.hidden_dim,
-                  out_next_h_ctx + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(a.hidden_dim));
+    state->active_count = std::min(eff_expand, kMuseArMaxWidthPerStream);
+    new_n = triggered_early ? std::min(cur_n + eff_expand, 16) : (cur_n + eff_expand);
+    if (triggered_early && out_early_stop_v16) {
+      *out_early_stop_v16 = new_n;
     }
-  }
-  pad_inactive_next(eff_expand);
-  state->n_nodes = new_n;
-  for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) state->row_tail_len[r] = new_n;
+    for (int32_t j = 0; j < eff_expand; ++j) {
+      const auto& pc = pool[static_cast<size_t>(j)];
+      const int32_t u = cur_n + j;
+      const uint64_t mask = state->node_mask[pc.parent_node] | (1ull << static_cast<uint32_t>(u));
+      const int32_t rope_p = a.base_pos + a.depth + 1;
+      const int32_t kv_p = a.base_pos + a.kv_pos_bias + u;
+      state->node_parent[u] = pc.parent_node;
+      state->node_tok[u] = pc.tok;
+      state->node_depth[u] = a.depth + 1;
+      state->node_mask[u] = mask;
+      if (j < kMuseArMaxWidthPerStream) {
+        state->active_node_ids[j] = u;
+        state->active_cum_score[j] = pc.cum_score;
+        state->active_cum_log_q[j] = pc.cum_log_q;
+      }
+      if (out_tail_pos) out_tail_pos[u] = a.base_pos + a.kv_pos_bias + a.depth + 1;
 
-  if ((a.write_verify_meta & muse_tree::kArExpandWriteVerifySlots) != 0 || state->early_stopped != 0) {
+      if (out_next_tokens) out_next_tokens[a.next_row_off + j] = pc.tok;
+      if (out_next_rope_pos) out_next_rope_pos[a.next_row_off + j] = rope_p;
+      if (out_next_kv_pos) out_next_kv_pos[a.next_row_off + j] = kv_p;
+      if (out_next_ancestry) out_next_ancestry[a.next_row_off + j] = mask;
+      if (out_next_h_ctx && in_h_draft && a.hidden_dim > 0) {
+        std::copy_n(in_h_draft + static_cast<size_t>(a.in_row_off + pc.parent_slot) * static_cast<size_t>(a.hidden_dim),
+                    a.hidden_dim,
+                    out_next_h_ctx + static_cast<size_t>(a.next_row_off + j) * static_cast<size_t>(a.hidden_dim));
+      }
+    }
+    pad_inactive_next(eff_expand);
+    state->n_nodes = new_n;
+    for (int32_t r = 0; r < kMuseArMaxWidthPerStream; ++r) state->row_tail_len[r] = new_n;
+  }
+
+  if (is_final || triggered_early) {
     const int32_t slot_rows = std::max(a.slot_rows, new_n);
     for (int32_t r = 0; r < slot_rows; ++r) {
       const int32_t dst = a.verify_row_off + r;
