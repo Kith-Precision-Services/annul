@@ -281,6 +281,37 @@ int main() {
     assert(classify_pp_loop_span(23, 31, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
     assert(classify_pp_loop_span(31, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
 
+    // 52 layers, 3 stages, loop [24,28) passes=4 + DFlash-2 + adaptive early-exit (min=2, eps=0.05):
+    // balances Stage 0 (210) / Stage 1 (110 + 4*24 = 206) / Stage 2 (160 + 50 = 210) -> {21, 15, 16}.
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
+    assert((auto_layers == std::vector<int32_t>{21, 15, 16}));
+    assert(classify_pp_loop_span(0, 21, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(21, 36, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(36, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+
+    // 52 layers, 3 stages, loop [24,28) passes=4, no DFlash-2, adaptive early-exit (min=2, eps=0.05):
+    // Stage 1 takes more layers than without early-exit and never straddles [24,28).
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/false, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
+    assert(auto_layers.size() == 3u && auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
+    assert(auto_layers[1] >= 13);
+    assert(classify_pp_loop_span(auto_layers[0], auto_layers[0] + auto_layers[1], 24, 28, 4, &aerr) ==
+           PpLoopOwnership::Owned);
+
+    // loop_min_passes == 1 clamps to eff_min_passes == 2 (matching runtime early-exit floor):
+    // - loop_passes == 2: eff_min_passes == loop_passes -> non-adaptive (same split as eps == 0).
+    // - loop_passes == 4: eff_min_passes == 2 -> adaptive {21, 15, 16}.
+    std::vector<int32_t> p2_nonadapt, p2_eps;
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 2, p2_nonadapt, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/0, /*loop_exit_eps=*/0.0f));
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 2, p2_eps, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/1, /*loop_exit_eps=*/0.05f));
+    assert(p2_eps == p2_nonadapt);
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/1, /*loop_exit_eps=*/0.05f));
+    assert((auto_layers == std::vector<int32_t>{21, 15, 16}));
+
     // 52 layers, 3 stages, no loop + DFlash-2 on Stage 2 -> {18, 18, 16} (180 / 180 / 180).
     assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
     assert((auto_layers == std::vector<int32_t>{18, 18, 16}));
@@ -326,23 +357,26 @@ int main() {
         96, 3, 64, clamp_verify_bucket_to_batch(256, 32), 32);
     assert(pp_clamped.cohorts.empty());  // 32 slots/cohort cannot fit V_b>=2 in max_batch=32
 
-    // PP=3 per-cohort DFlash-2 ring planner from C=2 all the way to C=96 (3 cohorts x 32 slots).
+    // PP=3 per-cohort DFlash-2 ring planner from C=2 all the way to C=128 (K = N+1 = 4 cohorts x <=32 slots).
     const auto pp2 = plan_pp_dflash2_cohorts(2, 3, 64, 32, 32);
     assert(pp2.cohorts.size() == 2u && pp2.max_cohort_streams == 1 && pp2.per_stream_nodes == 32);
     const auto pp12_32 = plan_pp_dflash2_cohorts(12, 3, 64, 32, 32);
-    assert(pp12_32.cohorts.size() == 3u && pp12_32.max_cohort_streams == 4 &&
-           pp12_32.per_stream_nodes == 8 && pp12_32.max_cohort_rows == 32);
+    assert(pp12_32.cohorts.size() == 4u && pp12_32.max_cohort_streams == 3 &&
+           pp12_32.per_stream_nodes == 8 && pp12_32.max_cohort_rows == 24);
     const auto pp12_64 = plan_pp_dflash2_cohorts(12, 3, 64, 64, 32);
-    assert(pp12_64.cohorts.size() == 3u && pp12_64.max_cohort_streams == 4 &&
-           pp12_64.per_stream_nodes == 16 && pp12_64.max_cohort_rows == 64);
+    assert(pp12_64.cohorts.size() == 4u && pp12_64.max_cohort_streams == 3 &&
+           pp12_64.per_stream_nodes == 16 && pp12_64.max_cohort_rows == 48);
+    const auto pp32_64 = plan_pp_dflash2_cohorts(32, 3, 64, 64, 32);
+    assert(pp32_64.cohorts.size() == 4u && pp32_64.max_cohort_streams == 8 &&
+           pp32_64.per_stream_nodes == 8 && pp32_64.max_cohort_rows == 64);
     const auto pp32_128 = plan_pp_dflash2_cohorts(32, 3, 64, 128, 32);
-    assert(pp32_128.cohorts.size() == 3u && pp32_128.max_cohort_streams == 11 &&
-           pp32_128.per_stream_nodes == 8 && pp32_128.max_cohort_rows == 88);
+    assert(pp32_128.cohorts.size() == 4u && pp32_128.max_cohort_streams == 8 &&
+           pp32_128.per_stream_nodes == 16 && pp32_128.max_cohort_rows == 128);
     const auto pp96_128 = plan_pp_dflash2_cohorts(96, 3, 64, 128, 32);
-    assert(pp96_128.cohorts.size() == 3u && pp96_128.max_cohort_streams == 32 &&
-           pp96_128.per_stream_nodes == 4 && pp96_128.max_cohort_rows == 128);
-    const auto pp97_128 = plan_pp_dflash2_cohorts(97, 3, 64, 128, 32);
-    assert(pp97_128.cohorts.empty());
+    assert(pp96_128.cohorts.size() == 4u && pp96_128.max_cohort_streams == 24 &&
+           pp96_128.per_stream_nodes == 4 && pp96_128.max_cohort_rows == 96);
+    const auto pp129_128 = plan_pp_dflash2_cohorts(129, 3, 64, 128, 32);
+    assert(pp129_128.cohorts.empty());
 
     // Compact mini-tree build + greedy and Coupled Gumbel-Max verification parity for V_b = 2, 3, 4, 8.
     constexpr int32_t kTop = 4;
@@ -591,26 +625,27 @@ int main() {
     const int64_t bn48 = compute_pp_bottleneck_kv_tokens(cuda_lims, cuda_fixed, cuda_per_tok, 48);
     assert(bn32 > 0 && bn48 > 0 && bn32 > bn48);
 
-    // PP=2 DFlash-2 cohort ring planner scales across 2..48 lanes.
+    // PP=2 DFlash-2 cohort ring planner scales across 2..96 lanes (K = N+1 = 3 cohorts).
     const auto c2_32 = plan_pp_dflash2_cohorts(32, 2, 64, 64, 32);
-    assert(c2_32.cohorts.size() == 2u && c2_32.max_cohort_streams == 16 && c2_32.per_stream_nodes == 4);
+    assert(c2_32.cohorts.size() == 3u && c2_32.max_cohort_streams == 11 && c2_32.per_stream_nodes == 4);
     const auto c2_48 = plan_pp_dflash2_cohorts(48, 2, 64, 128, 32);
-    assert(c2_48.cohorts.size() == 2u && c2_48.max_cohort_streams == 24 && c2_48.per_stream_nodes == 4);
+    assert(c2_48.cohorts.size() == 3u && c2_48.max_cohort_streams == 16 && c2_48.per_stream_nodes == 8);
 
-    // PP=8 (8-GPU rig) and PP=16 DFlash-2 cohort ring fill all stages up to kMaxPpTreeCohorts=16.
+    // PP=8 (8-GPU rig) and PP=16 DFlash-2 cohort ring fill all stages up to kMaxPpTreeCohorts=16
+    // (K = min(n_streams, min(n_stages + 1, kMaxPpTreeCohorts))).
     static_assert(kMaxPpTreeCohorts == 16);
     const auto pp8_8 = plan_pp_dflash2_cohorts(8, 8, 64, 64, 32);
     assert(pp8_8.cohorts.size() == 8u && pp8_8.max_cohort_streams == 1 &&
            pp8_8.per_stream_nodes == 64 && pp8_8.max_cohort_rows == 64);
     const auto pp8_32 = plan_pp_dflash2_cohorts(32, 8, 64, 64, 32);
-    assert(pp8_32.cohorts.size() == 8u && pp8_32.max_cohort_streams == 4 &&
+    assert(pp8_32.cohorts.size() == 9u && pp8_32.max_cohort_streams == 4 &&
            pp8_32.per_stream_nodes == 16 && pp8_32.max_cohort_rows == 64);
     const auto pp8_64 = plan_pp_dflash2_cohorts(64, 8, 64, 64, 32);
-    assert(pp8_64.cohorts.size() == 8u && pp8_64.max_cohort_streams == 8 &&
+    assert(pp8_64.cohorts.size() == 9u && pp8_64.max_cohort_streams == 8 &&
            pp8_64.per_stream_nodes == 8 && pp8_64.max_cohort_rows == 64);
     const auto pp8_128 = plan_pp_dflash2_cohorts(128, 8, 64, 128, 32);
-    assert(pp8_128.cohorts.size() == 8u && pp8_128.max_cohort_streams == 16 &&
-           pp8_128.per_stream_nodes == 8 && pp8_128.max_cohort_rows == 128);
+    assert(pp8_128.cohorts.size() == 9u && pp8_128.max_cohort_streams == 15 &&
+           pp8_128.per_stream_nodes == 8 && pp8_128.max_cohort_rows == 120);
     const auto pp16_64 = plan_pp_dflash2_cohorts(64, 16, 64, 64, 32);
     assert(pp16_64.cohorts.size() == 16u && pp16_64.max_cohort_streams == 4 &&
            pp16_64.per_stream_nodes == 16 && pp16_64.max_cohort_rows == 64);

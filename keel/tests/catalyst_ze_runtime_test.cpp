@@ -449,7 +449,8 @@ void test_mock_pci_bdf_and_lifecycle() {
     rt.free_buffer(h_buf);
   }
   assert(st.ctx_create_calls == 1 && st.ctx_destroy_calls == 1);
-  assert(st.free_calls == 2);
+  // d_buf + h_buf + runtime's reusable pinned host_staging_ buffer.
+  assert(st.free_calls == 3);
   g_mock = nullptr;
 }
 
@@ -1380,6 +1381,78 @@ void test_ze_crown_kernels_parity() {
         for (int m = 0; m < M; ++m) assert(seen128[static_cast<size_t>(m)] == 1);
       }
     }
+  }
+  // 7. Batched H2D / D2H transfers coalesce into a single fence sync per batch.
+  {
+    MockZeState st{};
+    g_mock = &st;
+    ZeRuntime rt;
+    rt.set_api_table(make_mock_api());
+    ZeRuntimeOptions opts{};
+    opts.pci_bdf = "0000:86:00.0";
+    std::string err;
+    assert(rt.init(opts, err));
+
+    ZeDeviceBuffer d0{}, d1{}, d2{}, d3{}, d4{};
+    assert(rt.alloc_device_private(256u, d0, err));
+    assert(rt.alloc_device_private(512u, d1, err));
+    assert(rt.alloc_device_private(128u, d2, err));
+    assert(rt.alloc_device_private(384u, d3, err));
+    assert(rt.alloc_device_private(64u, d4, err));
+
+    std::vector<uint8_t> s0(256u, 0x11u), s1(512u, 0x22u), s2(128u, 0x33u),
+                         s3(384u, 0x44u), s4(64u, 0x55u);
+    const ZeRuntime::CopyOp h2d_ops[5] = {
+        {d0.ptr, s0.data(), s0.size()},
+        {d1.ptr, s1.data(), s1.size()},
+        {d2.ptr, s2.data(), s2.size()},
+        {d3.ptr, s3.data(), s3.size()},
+        {d4.ptr, s4.data(), s4.size()},
+    };
+    const int f0 = st.fence_sync_calls;
+    assert(rt.copy_h2d_batch(h2d_ops, err));
+    assert(st.fence_sync_calls == f0 + 1);
+
+    std::vector<uint8_t> r0(256u, 0u), r1(512u, 0u), r2(128u, 0u),
+                         r3(384u, 0u), r4(64u, 0u);
+    const ZeRuntime::CopyOp d2h_ops[5] = {
+        {r0.data(), d0.ptr, r0.size()},
+        {r1.data(), d1.ptr, r1.size()},
+        {r2.data(), d2.ptr, r2.size()},
+        {r3.data(), d3.ptr, r3.size()},
+        {r4.data(), d4.ptr, r4.size()},
+    };
+    const int f1 = st.fence_sync_calls;
+    assert(rt.copy_d2h_batch(d2h_ops, err));
+    assert(st.fence_sync_calls == f1 + 1);
+    assert(r0 == s0 && r1 == s1 && r2 == s2 && r3 == s3 && r4 == s4);
+
+    // Overflow staging capacity (2 x 1.5 MiB > 2 MiB) flushes cleanly into 2 fences.
+    constexpr size_t kBigBytes = 1536u * 1024u;
+    ZeDeviceBuffer big0{}, big1{};
+    assert(rt.alloc_device_private(kBigBytes, big0, err));
+    assert(rt.alloc_device_private(kBigBytes, big1, err));
+    std::vector<uint8_t> sb0(kBigBytes, 0xA5u), sb1(kBigBytes, 0x5Au), rb0(kBigBytes, 0u), rb1(kBigBytes, 0u);
+    const ZeRuntime::CopyOp big_h2d[2] = {
+        {big0.ptr, sb0.data(), sb0.size()},
+        {big1.ptr, sb1.data(), sb1.size()},
+    };
+    const int f2 = st.fence_sync_calls;
+    assert(rt.copy_h2d_batch(big_h2d, err));
+    assert(st.fence_sync_calls == f2 + 2);
+    const ZeRuntime::CopyOp big_d2h[2] = {
+        {rb0.data(), big0.ptr, rb0.size()},
+        {rb1.data(), big1.ptr, rb1.size()},
+    };
+    const int f3 = st.fence_sync_calls;
+    assert(rt.copy_d2h_batch(big_d2h, err));
+    assert(st.fence_sync_calls == f3 + 2);
+    assert(rb0 == sb0 && rb1 == sb1);
+
+    rt.free_buffer(big1); rt.free_buffer(big0);
+    rt.free_buffer(d4); rt.free_buffer(d3); rt.free_buffer(d2); rt.free_buffer(d1); rt.free_buffer(d0);
+    rt.shutdown();
+    g_mock = nullptr;
   }
 }
 

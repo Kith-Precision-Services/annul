@@ -527,7 +527,9 @@ enum class PpLoopOwnership : uint8_t {
     int32_t loop_passes,
     std::vector<int32_t>& out_layers,
     std::string& err,
-    bool has_dflash2 = false) {
+    bool has_dflash2 = false,
+    int32_t loop_min_passes = 0,
+    float loop_exit_eps = 0.0f) {
   out_layers.clear();
   if (total_layers <= 0) {
     err = "PP auto-split: total_layers must be > 0";
@@ -550,13 +552,23 @@ enum class PpLoopOwnership : uint8_t {
   }
 
   // Fixed-point tenths (10 == 1 standard layer visit):
-  // - Loop layers cost `loop_passes * 10 + (loop_passes - 1) * 2` (extra ~0.2
-  //   visit/transition for loop controller down/apply + message prep).
-  // - Final stage adds `tail_extra` (2.0 visits when DFlash-2 + LM head live
-  //   on Stage N-1; 0.5 visit for LM head when loop is active without DFlash-2).
-  const int32_t loop_layer_weight =
-      has_loop ? (loop_passes * 10 + (loop_passes - 1) * 2) : 10;
-  const int32_t tail_extra = has_dflash2 ? 20 : (has_loop ? 5 : 0);
+  // - When adaptive early-exit is active (loop_exit_eps > 0 && loop_min_passes < loop_passes),
+  //   weight loop layers by expected realized decode passes (~loop_min_passes + 0.2) plus
+  //   loop-controller overhead instead of worst-case loop_passes, so the loop stage does not
+  //   sit idle during concurrent decode; also give Stage N-1 full DFlash-2 + LM-head tail weight.
+  // - Without early-exit, weight by full loop_passes * 10 + (loop_passes - 1) * 2.
+  const int32_t eff_min_passes =
+      (loop_min_passes > 0) ? std::max<int32_t>(2, loop_min_passes) : 0;
+  const bool adaptive_early_exit =
+      has_loop && (loop_exit_eps > 0.0f) && (eff_min_passes > 0) && (eff_min_passes < loop_passes);
+  const int32_t eff_passes_tenths =
+      adaptive_early_exit ? std::min<int32_t>(loop_passes * 10, eff_min_passes * 10 + 2)
+                          : (loop_passes * 10);
+  const int32_t ctrl_tenths =
+      has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2) / 10) : 0;
+  const int32_t loop_layer_weight = has_loop ? (eff_passes_tenths + ctrl_tenths) : 10;
+  const int32_t tail_extra =
+      has_dflash2 ? (adaptive_early_exit ? 50 : 20) : (has_loop ? 5 : 0);
 
   // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
@@ -764,9 +776,11 @@ struct MusePpDFlash2CohortPlan {
   int32_t max_cohort_rows = 0;
 };
 
-// Splits `n_streams` active DFlash-2 slots into K = min(n_streams, n_stages) balanced
-// pipeline cohorts and selects a uniform per-stream tree width V_b (>= 2) so every cohort
-// fits inside `verify_bucket` and circulates through all PP stages without bubble.
+// Splits `n_streams` active DFlash-2 slots into K = min(n_streams, min(n_stages + 1, kMaxPpTreeCohorts))
+// balanced pipeline cohorts and selects a uniform per-stream tree width V_b (>= 2) so every
+// cohort fits inside `verify_bucket` and circulates through all PP stages + tail DFlash-2 draft
+// without Little's-Law pipeline bubbles (K = N + 1 keeps Stages 0..N-1 100% fed while one
+// cohort is in tail draft/compact!).
 [[nodiscard]] inline MusePpDFlash2CohortPlan plan_pp_dflash2_cohorts(
     int32_t n_streams,
     int32_t n_stages,
@@ -777,7 +791,9 @@ struct MusePpDFlash2CohortPlan {
   if (n_streams <= 0 || n_stages <= 0 || max_nodes_per_stream <= 0 || max_cohort_streams <= 0) {
     return out;
   }
-  const int32_t eff_stages = std::min<int32_t>(n_stages, kMaxPpTreeCohorts);
+  const int32_t target_cohorts =
+      (n_stages >= 2 && n_streams >= n_stages + 1) ? (n_stages + 1) : n_stages;
+  const int32_t eff_stages = std::min<int32_t>(target_cohorts, kMaxPpTreeCohorts);
   const auto mbs = compute_pp_micro_batches(n_streams, eff_stages);
   if (mbs.empty()) return out;
   int32_t max_c = 0;
