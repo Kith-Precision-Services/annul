@@ -81,6 +81,8 @@ class Gemma4CudaRuntime {
     };
     k_gemv_bf16_vec_ = opt("gemma4_gemv_bf16_vec_f32");
     k_gemm_bf16_tc_ = opt("gemma4_gemm_bf16_tc_f32");
+    k_attn_warp_ = opt("gemma4_attn_fp16_warp_f32");
+    k_layout_ops_ = opt("gemma4_layout_ops_f32");
     k_vision_attn_ = opt("gemma4_vision_attn_tiled_f32");
 
     info_.device_name = rt_->device_name();
@@ -104,6 +106,8 @@ class Gemma4CudaRuntime {
     k_rmsnorm_ = nullptr;
     k_rope_ = nullptr;
     k_attn_ = nullptr;
+    k_attn_warp_ = nullptr;
+    k_layout_ops_ = nullptr;
     k_elem_ = nullptr;
     k_kv_write_ = nullptr;
     k_vision_attn_ = nullptr;
@@ -111,6 +115,7 @@ class Gemma4CudaRuntime {
   }
 
   [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+  [[nodiscard]] bool has_layout_ops() const noexcept { return k_layout_ops_ != nullptr; }
   [[nodiscard]] const DeviceInfo& device_info() const noexcept { return info_; }
 
   [[nodiscard]] bool alloc_buffer(uint64_t bytes,
@@ -281,10 +286,38 @@ class Gemma4CudaRuntime {
                                    uint32_t ring_cap,
                                    float scale,
                                    std::string& err) {
+    if (q_rows == 0u || n_q_heads == 0u) return true;
     uint64_t p_q = dptr(q_f32), p_k = dptr(k_fp16), p_v = dptr(v_fp16), p_o = dptr(out_f32);
+    if (k_attn_warp_ != nullptr && head_dim <= 512u && (head_dim & 1u) == 0u) {
+      void* args[] = {&p_q, &p_k, &p_v, &p_o, &n_q_heads, &n_kv_heads, &head_dim,
+                      &kv_len, &q_pos, &q_rows, &sliding_window, &ring_cap, &scale};
+      return rt_->launch_raw(*k_attn_warp_, n_q_heads, (q_rows + 3u) / 4u, 1u, 128u, 1u, 1u, args, err);
+    }
     void* args[] = {&p_q, &p_k, &p_v, &p_o, &n_q_heads, &n_kv_heads, &head_dim,
                     &kv_len, &q_pos, &sliding_window, &ring_cap, &scale};
     return rt_->launch_raw(*k_attn_, n_q_heads, q_rows, 1u, 128u, 1u, 1u, args, err);
+  }
+
+  [[nodiscard]] bool dispatch_layout_ops(const Buffer& src_f32,
+                                         const Buffer* idx_u32,
+                                         const Buffer& dst_f32,
+                                         uint32_t mode,
+                                         uint32_t d0,
+                                         uint32_t d1,
+                                         uint32_t d2,
+                                         uint32_t d3,
+                                         uint32_t d4,
+                                         uint32_t total_elems,
+                                         std::string& err) {
+    if (total_elems == 0u) return true;
+    if (!k_layout_ops_) {
+      err = "Gemma4CudaRuntime: missing gemma4_layout_ops_f32 in cubin";
+      return false;
+    }
+    uint64_t p_src = dptr(src_f32), p_idx = dptr_opt(idx_u32), p_dst = dptr(dst_f32);
+    const uint32_t gx = (total_elems + 255u) / 256u;
+    void* args[] = {&p_src, &p_idx, &p_dst, &mode, &d0, &d1, &d2, &d3, &d4};
+    return rt_->launch_raw(*k_layout_ops_, gx, 1u, 1u, 256u, 1u, 1u, args, err);
   }
 
   [[nodiscard]] bool dispatch_elementwise(const Buffer& a_f32,
@@ -742,6 +775,8 @@ class Gemma4CudaRuntime {
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_rmsnorm_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_rope_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_warp_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_layout_ops_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_elem_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_kv_write_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_vision_attn_ = nullptr;

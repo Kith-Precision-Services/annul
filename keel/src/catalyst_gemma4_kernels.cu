@@ -338,6 +338,209 @@ __global__ void gemma4_attn_fp16_f32(const float* __restrict__ q,
   }
 }
 
+// Zero-barrier warp-per-Q-row MQA/GQA attention over FP16 KV cache (4 warps = 4 Q-rows/CTA).
+// Requires even head_dim <= 512 (256 sliding / 512 full). Uses coalesced half2 loads and
+// warp_reduce_sum (0 __syncthreads(), 0 SMEM) with exact sliding_win==0xFFFFFFFFu bidir support.
+// Grid: (n_q_heads, (q_rows + 3) / 4, 1), Block: (128, 1, 1).
+__global__ void __launch_bounds__(128, 4) gemma4_attn_fp16_warp_f32(
+    const float* __restrict__ q,
+    const uint16_t* __restrict__ k_fp16,
+    const uint16_t* __restrict__ v_fp16,
+    float* __restrict__ out,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    uint32_t kv_len,
+    uint32_t q_pos,
+    uint32_t q_rows,
+    uint32_t sliding_win,
+    uint32_t ring_cap,
+    float scale) {
+  const uint32_t h = blockIdx.x;
+  const uint32_t warp_id = threadIdx.x >> 5u;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t q_row = blockIdx.y * 4u + warp_id;
+  if (h >= n_q_heads || q_row >= q_rows) return;
+
+  const uint32_t kv_head = h / (n_q_heads / n_kv_heads);
+  const float* q_ptr = q + (static_cast<size_t>(q_row) * n_q_heads + h) * head_dim;
+  float* out_ptr = out + (static_cast<size_t>(q_row) * n_q_heads + h) * head_dim;
+  const uint32_t abs_q_pos = q_pos + q_row;
+  const uint32_t half_hd = head_dim >> 1u;
+
+  const bool bidir = (sliding_win == 0xFFFFFFFFu);
+  uint32_t k_start = 0u;
+  if (!bidir && sliding_win > 0u && abs_q_pos + 1u > sliding_win) {
+    k_start = abs_q_pos + 1u - sliding_win;
+  }
+  const uint32_t k_end = bidir ? kv_len
+                               : ((kv_len < abs_q_pos + 1u) ? kv_len : (abs_q_pos + 1u));
+
+  float q0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float q1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    const uint32_t p = lane + i * 32u;
+    if (p < half_hd) {
+      q0[i] = q_ptr[p * 2u + 0u] * scale;
+      q1[i] = q_ptr[p * 2u + 1u] * scale;
+    }
+  }
+
+  float m_run = -1.0e30f;
+  float l_run = 0.0f;
+
+  if (head_dim == 512u) {
+    for (uint32_t t = k_start; t < k_end; ++t) {
+      const uint32_t phys_t = (ring_cap > 0u) ? (t % ring_cap) : t;
+      const size_t kv_base = (static_cast<size_t>(phys_t) * n_kv_heads + kv_head) * 512u;
+      const __half2* k2 = reinterpret_cast<const __half2*>(k_fp16 + kv_base);
+      const __half2* v2 = reinterpret_cast<const __half2*>(v_fp16 + kv_base);
+
+      float partial = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        const float2 kf = __half22float2(k2[lane + i * 32u]);
+        partial = fmaf(q0[i], kf.x, fmaf(q1[i], kf.y, partial));
+      }
+      const float sc = warp_reduce_sum(partial);
+      const float m_new = fmaxf(m_run, sc);
+      const float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
+      const float w = __expf(sc - m_new);
+      l_run = fmaf(l_run, alpha, w);
+      m_run = m_new;
+
+#pragma unroll
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        const float2 vf = __half22float2(v2[lane + i * 32u]);
+        acc0[i] = fmaf(acc0[i], alpha, w * vf.x);
+        acc1[i] = fmaf(acc1[i], alpha, w * vf.y);
+      }
+    }
+  } else if (head_dim == 256u) {
+    for (uint32_t t = k_start; t < k_end; ++t) {
+      const uint32_t phys_t = (ring_cap > 0u) ? (t % ring_cap) : t;
+      const size_t kv_base = (static_cast<size_t>(phys_t) * n_kv_heads + kv_head) * 256u;
+      const __half2* k2 = reinterpret_cast<const __half2*>(k_fp16 + kv_base);
+      const __half2* v2 = reinterpret_cast<const __half2*>(v_fp16 + kv_base);
+
+      float partial = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        const float2 kf = __half22float2(k2[lane + i * 32u]);
+        partial = fmaf(q0[i], kf.x, fmaf(q1[i], kf.y, partial));
+      }
+      const float sc = warp_reduce_sum(partial);
+      const float m_new = fmaxf(m_run, sc);
+      const float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
+      const float w = __expf(sc - m_new);
+      l_run = fmaf(l_run, alpha, w);
+      m_run = m_new;
+
+#pragma unroll
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        const float2 vf = __half22float2(v2[lane + i * 32u]);
+        acc0[i] = fmaf(acc0[i], alpha, w * vf.x);
+        acc1[i] = fmaf(acc1[i], alpha, w * vf.y);
+      }
+    }
+  } else {
+    for (uint32_t t = k_start; t < k_end; ++t) {
+      const uint32_t phys_t = (ring_cap > 0u) ? (t % ring_cap) : t;
+      const size_t kv_base = (static_cast<size_t>(phys_t) * n_kv_heads + kv_head) * head_dim;
+      const __half2* k2 = reinterpret_cast<const __half2*>(k_fp16 + kv_base);
+      const __half2* v2 = reinterpret_cast<const __half2*>(v_fp16 + kv_base);
+
+      float partial = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t p = lane + i * 32u;
+        if (p < half_hd) {
+          const float2 kf = __half22float2(k2[p]);
+          partial = fmaf(q0[i], kf.x, fmaf(q1[i], kf.y, partial));
+        }
+      }
+      const float sc = warp_reduce_sum(partial);
+      const float m_new = fmaxf(m_run, sc);
+      const float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
+      const float w = __expf(sc - m_new);
+      l_run = fmaf(l_run, alpha, w);
+      m_run = m_new;
+
+#pragma unroll
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t p = lane + i * 32u;
+        if (p < half_hd) {
+          const float2 vf = __half22float2(v2[p]);
+          acc0[i] = fmaf(acc0[i], alpha, w * vf.x);
+          acc1[i] = fmaf(acc1[i], alpha, w * vf.y);
+        }
+      }
+    }
+  }
+
+  const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+#pragma unroll
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    const uint32_t p = lane + i * 32u;
+    if (p < half_hd) {
+      out_ptr[p * 2u + 0u] = acc0[i] * inv_l;
+      out_ptr[p * 2u + 1u] = acc1[i] * inv_l;
+    }
+  }
+}
+
+// On-GPU layout & gather helpers (exact mirror of gemma4_layout_ops.comp):
+//   mode == 0: PLE transpose [M, n_l, ple_d] -> [n_l, dst_layer_stride]
+//              (d0=M, d1=n_l, d2=ple_d, d3=dst_layer_stride)
+//   mode == 1: Row gather dst[(dst_row_off + q) * dim + d] = src[idx[q] * dim + d]
+//              (d0=Q, d1=dim, d2=dst_row_off)
+//   mode == 2: PLE row gather dst[li * dst_layer_stride + (dst_row_off + q) * ple_d + d]
+//              = src[(idx[q] * n_l + li) * ple_d + d]
+//              (d0=Q, d1=n_l, d2=ple_d, d3=dst_layer_stride, d4=dst_row_off)
+// Grid: ((total_elems + 255) / 256, 1, 1), Block: (256, 1, 1).
+__global__ void gemma4_layout_ops_f32(const float* __restrict__ src_data,
+                                      const uint32_t* __restrict__ idx_data,
+                                      float* __restrict__ dst_data,
+                                      uint32_t mode,
+                                      uint32_t d0,
+                                      uint32_t d1,
+                                      uint32_t d2,
+                                      uint32_t d3,
+                                      uint32_t d4) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (mode == 0u) {
+    const uint32_t total = d0 * d1 * d2;
+    if (i >= total) return;
+    const uint32_t d = i % d2;
+    const uint32_t tmp = i / d2;
+    const uint32_t li = tmp % d1;
+    const uint32_t m = tmp / d1;
+    dst_data[static_cast<size_t>(li) * d3 + static_cast<size_t>(m) * d2 + d] = src_data[i];
+  } else if (mode == 1u) {
+    const uint32_t total = d0 * d1;
+    if (i >= total) return;
+    const uint32_t q = i / d1;
+    const uint32_t d = i % d1;
+    const uint32_t src_row = idx_data[q];
+    dst_data[static_cast<size_t>(d2 + q) * d1 + d] =
+        src_data[static_cast<size_t>(src_row) * d1 + d];
+  } else if (mode == 2u) {
+    const uint32_t total = d0 * d1 * d2;
+    if (i >= total) return;
+    const uint32_t d = i % d2;
+    const uint32_t tmp = i / d2;
+    const uint32_t li = tmp % d1;
+    const uint32_t q = tmp / d1;
+    const uint32_t src_row = idx_data[q];
+    dst_data[static_cast<size_t>(li) * d3 + static_cast<size_t>(d4 + q) * d2 + d] =
+        src_data[(static_cast<size_t>(src_row) * d1 + li) * d2 + d];
+  }
+}
+
 // Elementwise GeGLU / SiLU-mul / Scaled residual add / ClippableLinear clamp.
 // mode == 0: GeGLU (gelu_tanh(a) * b)
 // mode == 1: SiLU-mul (silu(a) * b)

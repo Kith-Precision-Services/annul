@@ -765,8 +765,13 @@ class NanoMmServer {
     eng_opts.max_full_ctx = std::max(64, cfg_.max_ctx);
     eng_opts.elastic_global_kv = cfg_.elastic_global_kv;
     const bool vk_backend = (engine_backend == kps::keel::gemma4::Gemma4BackendKind::Vulkan);
-    const int32_t default_chunk = (vk_backend && !cfg_.prefill_chunk_explicit) ? 512 : cfg_.prefill_chunk;
-    eng_opts.prefill_chunk_size = std::clamp(default_chunk, 1, vk_backend ? 512 : 64);
+    const bool cuda_backend = (engine_backend == kps::keel::gemma4::Gemma4BackendKind::Cuda);
+    const bool gpu_rt_backend = (vk_backend || cuda_backend);
+    const int32_t default_chunk =
+        !cfg_.prefill_chunk_explicit
+            ? (cuda_backend ? 1024 : (vk_backend ? 512 : cfg_.prefill_chunk))
+            : cfg_.prefill_chunk;
+    eng_opts.prefill_chunk_size = std::clamp(default_chunk, 1, gpu_rt_backend ? 4096 : 64);
     eng_opts.lm_head_tile_rows = std::max(256, cfg_.lm_head_tile_rows);
     eng_opts.default_loop_passes = cfg_.default_loop_passes;
 
