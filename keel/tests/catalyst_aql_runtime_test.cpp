@@ -1572,6 +1572,208 @@ void test_discrete_vram_private_flags_and_chained_agent_fences() {
   assert(pkts[2].completion_signal == 0x1000ull);
 }
 
+void test_vis_vram_scratch_budget_and_fallback() {
+  using namespace kps::keel::catalyst;
+
+  // Helper: create a MockKfdState with synthetic virtual-only VA reservations for
+  // multi-hundred-MiB allocations so we can test exact BAR budgets without real RAM cost.
+  auto make_budget_rt = [](MockKfdState& mock, uint64_t vis_vram, uint64_t local_mem,
+                           bool* reject_public_vram, bool* synth_large_va) -> KfdSyscallOps {
+    auto ops = mock.make_ops();
+    auto base_topo = ops.discover_topology_fn;
+    ops.discover_topology_fn = [base_topo, vis_vram, local_mem](std::string& e) {
+      auto nodes = base_topo(e);
+      for (auto& n : nodes) {
+        n.gfx_target_version = 120001;
+        n.unique_id = 0x123456789abcdef2ull;
+        n.vis_vram_bytes = vis_vram;
+        n.local_mem_size = local_mem;
+      }
+      return nodes;
+    };
+    auto base_mmap = ops.mmap_fn;
+    auto base_munmap = ops.munmap_fn;
+    auto base_ioctl = ops.ioctl_fn;
+    auto next_synth_va = std::make_shared<std::atomic<uint64_t>>(0x10000000000ull);
+    ops.mmap_fn = [base_mmap, next_synth_va, synth_large_va](void* addr, size_t len, int prot, int flags,
+                                                             int fd, off_t offset, int& err_no) -> void* {
+      // Virtual-only anonymous reservation & MAP_FIXED DRM mapping for large (>= 1 MiB) test BOs
+      // after init_aql_queue() finishes so CWSR/ring buffers keep real host backing.
+      if (synth_large_va && *synth_large_va && fd == -1 && prot == PROT_NONE && len >= (1ull << 20)) {
+        err_no = 0;
+        const size_t stride = (len + (4ull << 20) - 1u) & ~((4ull << 20) - 1u);
+        const uint64_t va = next_synth_va->fetch_add(stride, std::memory_order_relaxed);
+        return reinterpret_cast<void*>(va);
+      }
+      if (fd == MockKfdState::kDrmFd && (flags & MAP_FIXED) != 0 &&
+          reinterpret_cast<uint64_t>(addr) >= 0x10000000000ull) {
+        err_no = 0;
+        return addr;
+      }
+      return base_mmap(addr, len, prot, flags, fd, offset, err_no);
+    };
+    ops.munmap_fn = [base_munmap](void* addr, size_t len, int& err_no) -> int {
+      if (reinterpret_cast<uint64_t>(addr) >= 0x10000000000ull) {
+        err_no = 0;
+        return 0;
+      }
+      return base_munmap(addr, len, err_no);
+    };
+    ops.ioctl_fn = [base_ioctl, reject_public_vram](int fd, unsigned long req, void* arg, int& err_no) -> int {
+      if (reject_public_vram && *reject_public_vram && req == kfd::kIocAllocMemoryOfGpu) {
+        auto* a = static_cast<kfd::KfdAllocMemoryOfGpuArgs*>(arg);
+        if ((a->flags & (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic)) ==
+            (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic)) {
+          err_no = ENOMEM;
+          return -1;
+        }
+      }
+      return base_ioctl(fd, req, arg, err_no);
+    };
+    return ops;
+  };
+
+  // 1. Legacy 256 MiB BAR discrete GPU: budget == 0, stays on private DeviceLocal VRAM.
+  {
+    MockKfdState mock;
+    bool reject_pub = false;
+    bool synth_va = false;
+    KfdRuntimeConfig cfg{};
+    cfg.probe_ext_coherent = false;
+    KfdRuntime rt(cfg, make_budget_rt(mock, 256ull << 20, 16ull << 30, &reject_pub, &synth_va));
+    std::string err;
+    assert(rt.init(err));
+    synth_va = true;
+    assert(rt.is_discrete_vram());
+    assert(!rt.node().has_large_rebar());
+    assert(rt.vis_vram_budget_bytes() == 0u);
+    assert(rt.vis_vram_used_bytes() == 0u);
+
+    KfdBuffer sc{};
+    assert(rt.alloc_scratch_vram(32ull << 20, 2ull << 20, sc, err));
+    assert(sc.valid() && sc.gpu_mapped && !sc.cpu_mapped && sc.cpu_ptr == nullptr);
+    assert((sc.flags & kfd::kAllocMemFlagVram) != 0u);
+    assert((sc.flags & kfd::kAllocMemFlagPublic) == 0u);
+    assert(sc.vis_vram_charged == 0u);
+    assert(rt.vis_vram_used_bytes() == 0u);
+    rt.free_buffer(sc);
+    rt.shutdown();
+  }
+
+  // 2. 1 GiB BAR discrete GPU: 50% (512 MiB) PUBLIC VRAM scratch budget, reclaim on free,
+  //    overflow fallback to private DeviceLocal VRAM, and KFD ENOMEM budget rollback.
+  {
+    MockKfdState mock;
+    bool reject_pub = false;
+    bool synth_va = false;
+    KfdRuntimeConfig cfg{};
+    cfg.probe_ext_coherent = false;
+    KfdRuntime rt(cfg, make_budget_rt(mock, 1ull << 30, 32ull << 30, &reject_pub, &synth_va));
+    std::string err;
+    assert(rt.init(err));
+    synth_va = true;
+    assert(rt.is_discrete_vram());
+    assert(!rt.node().has_large_rebar());
+    assert(rt.vis_vram_budget_bytes() == (512ull << 20));
+    assert(rt.vis_vram_used_bytes() == 0u);
+
+    // Allocate realistic sl_scratch (28 MiB) + scratch (256 MiB) + df_scratch (164 MiB) = 448 MiB <= 512 MiB.
+    KfdBuffer sl{}, sc{}, df{};
+    assert(rt.alloc_scratch_vram(28ull << 20, 2ull << 20, sl, err));
+    assert(rt.alloc_scratch_vram(256ull << 20, 2ull << 20, sc, err));
+    assert(rt.alloc_scratch_vram(164ull << 20, 2ull << 20, df, err));
+    for (const auto* b : {&sl, &sc, &df}) {
+      assert(b->valid() && b->gpu_mapped && b->cpu_mapped && b->cpu_ptr != nullptr);
+      assert((b->flags & (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic)) ==
+             (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic));
+      assert(b->vis_vram_charged == b->size);
+    }
+    assert(rt.vis_vram_used_bytes() == ((28ull + 256ull + 164ull) << 20));
+
+    // Overflow (128 MiB would push 448 + 128 = 576 > 512 MiB): falls back to private DeviceLocal!
+    KfdBuffer over{};
+    assert(rt.alloc_scratch_vram(128ull << 20, 2ull << 20, over, err));
+    assert(over.valid() && over.gpu_mapped && !over.cpu_mapped && over.cpu_ptr == nullptr);
+    assert((over.flags & kfd::kAllocMemFlagVram) != 0u);
+    assert((over.flags & kfd::kAllocMemFlagPublic) == 0u);
+    assert(over.vis_vram_charged == 0u);
+    assert(rt.vis_vram_used_bytes() == ((28ull + 256ull + 164ull) << 20));
+    rt.free_buffer(over);
+
+    // Free df (164 MiB) -> budget reclaimed -> 128 MiB now fits in PUBLIC VRAM!
+    rt.free_buffer(df);
+    assert(rt.vis_vram_used_bytes() == ((28ull + 256ull) << 20));
+    KfdBuffer reclaimed{};
+    assert(rt.alloc_scratch_vram(128ull << 20, 2ull << 20, reclaimed, err));
+    assert(reclaimed.valid() && reclaimed.cpu_mapped &&
+           (reclaimed.flags & kfd::kAllocMemFlagPublic) != 0u);
+    assert(rt.vis_vram_used_bytes() == ((28ull + 256ull + 128ull) << 20));
+    rt.free_buffer(reclaimed);
+
+    // Simulate KFD rejecting PUBLIC VRAM (ENOMEM): budget MUST roll back and fall back to DeviceLocal.
+    reject_pub = true;
+    const uint64_t used_before = rt.vis_vram_used_bytes();
+    KfdBuffer fb{};
+    assert(rt.alloc_scratch_vram(64ull << 20, 2ull << 20, fb, err));
+    assert(fb.valid() && fb.gpu_mapped && !fb.cpu_mapped &&
+           (fb.flags & kfd::kAllocMemFlagPublic) == 0u && fb.vis_vram_charged == 0u);
+    assert(rt.vis_vram_used_bytes() == used_before);
+    rt.free_buffer(fb);
+    rt.free_buffer(sc);
+    rt.free_buffer(sl);
+    assert(rt.vis_vram_used_bytes() == 0u);
+    rt.shutdown();
+  }
+
+  // 3. 32 GiB ReBAR discrete GPU with local_mem_size == 0 (KFD topology omits local_mem_size):
+  //    Full 32 GiB vis_vram budget, CoherentData & scratch get PUBLIC VRAM, alloc_coherent_gtt gets GTT.
+  {
+    MockKfdState mock;
+    bool reject_pub = false;
+    bool synth_va = false;
+    KfdRuntimeConfig cfg{};
+    cfg.probe_ext_coherent = false;
+    KfdRuntime rt(cfg, make_budget_rt(mock, 32ull << 30, 0u, &reject_pub, &synth_va));
+    std::string err;
+    assert(rt.init(err));
+    synth_va = true;
+    assert(rt.is_discrete_vram());
+    assert(rt.node().has_large_rebar());
+    assert(rt.vis_vram_budget_bytes() == (32ull << 30));
+
+    KfdBuffer sc{}, coh{}, gtt{};
+    assert(rt.alloc_scratch_vram(256ull << 20, 2ull << 20, sc, err));
+    assert(sc.valid() && sc.cpu_mapped &&
+           (sc.flags & (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic)) ==
+               (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic));
+    assert(rt.alloc_coherent_uma(16ull << 20, 2ull << 20, coh, err));
+    assert(coh.valid() && coh.cpu_mapped &&
+           (coh.flags & (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic)) ==
+               (kfd::kAllocMemFlagVram | kfd::kAllocMemFlagPublic));
+    assert(rt.vis_vram_used_bytes() == ((256ull + 16ull) << 20));
+
+    // Explicit GTT readback must stay in GTT host RAM (not uncached PCIe BAR VRAM).
+    assert(rt.alloc_coherent_gtt(4096u, 4096u, gtt, err));
+    assert(gtt.valid() && gtt.cpu_mapped && (gtt.flags & kfd::kAllocMemFlagGtt) != 0u &&
+           (gtt.flags & kfd::kAllocMemFlagVram) == 0u && gtt.vis_vram_charged == 0u);
+
+    // If PUBLIC VRAM is rejected on ReBAR CoherentData, falls back cleanly to GTT (no double-retry failure).
+    reject_pub = true;
+    KfdBuffer coh_fb{};
+    assert(rt.alloc_coherent_uma(16ull << 20, 2ull << 20, coh_fb, err));
+    assert(coh_fb.valid() && coh_fb.cpu_mapped && (coh_fb.flags & kfd::kAllocMemFlagGtt) != 0u &&
+           coh_fb.vis_vram_charged == 0u);
+    assert(rt.vis_vram_used_bytes() == ((256ull + 16ull) << 20));
+
+    rt.free_buffer(coh_fb);
+    rt.free_buffer(gtt);
+    rt.free_buffer(coh);
+    rt.free_buffer(sc);
+    assert(rt.vis_vram_used_bytes() == 0u);
+    rt.shutdown();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1585,5 +1787,6 @@ int main() {
   test_gate2_edge_case_regressions();
   test_catalyst_gov_telemetry();
   test_discrete_vram_private_flags_and_chained_agent_fences();
+  test_vis_vram_scratch_budget_and_fallback();
   return 0;
 }
