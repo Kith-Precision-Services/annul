@@ -7364,6 +7364,7 @@ int run_benchmark(
               << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok
               << ", kv_res=" << ((ms_mem.kv_full_resident_bytes + ms_mem.kv_swa_resident_bytes) / (1024.0 * 1024.0))
               << " MiB)\n";
+    engine.kprof_dump("pp" + pp_lbl);
     if (opts.bench_profile) {
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
@@ -7404,6 +7405,7 @@ int run_benchmark(
               << b1_tps << " agg tok/s  (" << b1_tps << " tok/s/slot, "
               << ms << " ms, " << (ms / n_gen) << " ms/tok)  ["
               << (meets_floor ? "OK" : "BELOW_FLOOR") << "]\n";
+    engine.kprof_dump("tg64");
     if (opts.bench_profile) {
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
@@ -7439,6 +7441,7 @@ int run_benchmark(
       std::cerr << "verify M=16 warmup failed: " << err << "\n";
       return 1;
     }
+    engine.kprof_reset();
     const int32_t v_iters = 8;
     const auto tv0 = std::chrono::steady_clock::now();
     for (int32_t it = 0; it < v_iters; ++it) {
@@ -7452,6 +7455,7 @@ int run_benchmark(
     std::cout << "  verify M=16 : " << std::fixed << std::setprecision(2)
               << per_step << " ms/step  (ceiling=" << (1000.0 * 16.0 / std::max(1e-3, per_step))
               << " tok/s @ 16/step)\n";
+    engine.kprof_dump("verify M=16 x" + std::to_string(v_iters));
     if (opts.bench_profile) {
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
@@ -7550,6 +7554,7 @@ int run_benchmark(
             for (int32_t t : outs[0].committed_tokens) stream_first_seq.push_back(t);
           }
         }
+        engine.kprof_reset();
         int32_t steps = 0, total_toks = 0, total_acc = 0, total_prop = 0;
         double d_sum = 0.0, v_sum = 0.0;
         const auto tb0 = std::chrono::steady_clock::now();
@@ -7585,6 +7590,7 @@ int run_benchmark(
                   << (ms / std::max(1, steps)) << " ms/step, mean_tok/step=" << mean_acc
                   << ", acc=" << (100.0 * total_acc / std::max(1, total_prop)) << "%"
                   << ", d=" << (d_sum / std::max(1, steps)) << "ms, v=" << (v_sum / std::max(1, steps)) << "ms)\n";
+        engine.kprof_dump(std::string(arm.name) + " C=" + std::to_string(C) + " steps=" + std::to_string(steps));
         if (C == 1 && arm.temp <= 1e-6 && !base_greedy_seq.empty()) {
           size_t n_cmp = std::min(base_greedy_seq.size(), stream_first_seq.size());
           size_t matched = 0;
@@ -7946,7 +7952,7 @@ int run_benchmark(
   // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32, 48, 64, 96 up to opts.slots)
   for (int32_t B : {2, 4, 8, 16, 28, 32, 48, 64, 96}) {
     if (B > opts.slots) continue;
-    engine.ze_kprof_reset();
+    engine.kprof_reset();
     engine.reset_all_slots();
     std::vector<int32_t> sids(static_cast<size_t>(B));
     std::vector<int32_t> toks(static_cast<size_t>(B));
@@ -7981,7 +7987,7 @@ int run_benchmark(
       toks = out_am;
     }
     if (B == 16 || B == 32 || B == 48 || B == 64) {
-      engine.ze_kprof_dump("tg32 B=" + std::to_string(B));
+      engine.kprof_dump("tg32 B=" + std::to_string(B));
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const double agg = (ms > 0.0) ? (1000.0 * (steps * B) / ms) : 0.0;

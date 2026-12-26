@@ -1423,6 +1423,7 @@ class MuseGlimmerEngine {
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     catalyst::KfdRuntimeConfig rcfg{};
+    if (const char* v = std::getenv("ANNUL_AQL_KPROF"); v && *v && *v != '0') rcfg.kprof = true;
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
     rcfg.queue_ring_packets = 4096u;
     rcfg.max_wait_total_ms = 180000u;
@@ -2616,17 +2617,21 @@ class MuseGlimmerEngine {
     return page_reuse(slot_id, tokens, may_draft).tokens;
   }
 
-  void ze_kprof_dump(std::string_view label) {
+  void kprof_dump(std::string_view label) {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (ze_) ze_->kprof_dump_and_reset(label);
+#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (kfd_) kfd_->kprof_dump_and_reset(label);
 #else
     (void)label;
 #endif
   }
 
-  void ze_kprof_reset() noexcept {
+  void kprof_reset() noexcept {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (ze_) ze_->kprof_reset();
+#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (kfd_) kfd_->kprof_reset();
 #endif
   }
 
@@ -6433,6 +6438,16 @@ class MuseGlimmerEngine {
       if (!eng->kfd_->make_dispatch_packet(
               eng->hsaco_, *ki, eng->kernarg_buf_.va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
         return false;
+      }
+      if (eng->kfd_->kprof_enabled()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!eng->kfd_->submit_raw_burst(
+                std::span<catalyst::AqlKernelDispatchPacket>(&pkt, 1u), /*wait_completion=*/true, err)) {
+          return false;
+        }
+        eng->kfd_->kprof_record(
+            ki->name, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        return true;
       }
       pkts.push_back(pkt);
       ka_off += ki->kernarg_segment_size;
