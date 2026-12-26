@@ -691,6 +691,25 @@ class MuseGlimmerEngine {
   [[nodiscard]] bool pp_active() const noexcept {
     return pp_ipc_ != nullptr && pp_ipc_->active();
   }
+  // True when KV cache allocations consume host RAM (UMA / integrated GPU / CPU).
+  // Discrete-VRAM GPUs (CUDA discrete single-GPU or PP, Catalyst-ZE discrete,
+  // Catalyst-AQL discrete) hold KV in dedicated device VRAM: evicting idle KV
+  // slots reclaims zero host RAM and must not be driven by host MemAvailable.
+  [[nodiscard]] bool kv_backed_by_host_ram() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return !pp_active() && cuda_ != nullptr && cuda_->is_unified_memory();
+#elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return !(kfd_ != nullptr && kfd_->is_discrete_vram());
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return false;
+#else
+    return true;
+#endif
+  }
+  [[nodiscard]] static constexpr int32_t effective_host_ram_reclaim_mib(
+      int32_t min_free_ram_mib, bool kv_in_host_ram) noexcept {
+    return kv_in_host_ram ? min_free_ram_mib : 0;
+  }
   [[nodiscard]] int32_t pp_stage_count() const noexcept {
     return pp_active() ? pp_ipc_->n_stages() : 1;
   }

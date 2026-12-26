@@ -5106,7 +5106,10 @@ class MuseScheduler {
   }
 
   void reclaim_idle_slots() {
-    if (opts_.slot_idle_ttl_s <= 0 && opts_.min_free_ram_mib <= 0) return;
+    const int32_t host_ram_reclaim_mib =
+        kps::keel::MuseGlimmerEngine::effective_host_ram_reclaim_mib(
+            opts_.min_free_ram_mib, engine_.kv_backed_by_host_ram());
+    if (opts_.slot_idle_ttl_s <= 0 && host_ram_reclaim_mib <= 0) return;
     struct SnapshotPtr {
       using element_type = kps::keel::MuseGlimmerEngine::SlotSnapshot;
       element_type* p{nullptr};
@@ -5120,7 +5123,7 @@ class MuseScheduler {
     (void)kps::serve::run_idle_reclaim(
         ptrs,
         opts_.slot_idle_ttl_s,
-        opts_.min_free_ram_mib,
+        host_ram_reclaim_mib,
         std::chrono::steady_clock::now(),
         [](const Snap& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
         [](const Snap& s) { return s.last_used; },

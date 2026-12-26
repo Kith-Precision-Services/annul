@@ -570,7 +570,9 @@ void test_fair_chunked_prefill_policy() {
   assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 1) == 2);
   assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 11) == 2);
   assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 1) == 4);
-  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 11) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 3) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 4) == 1);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 11) == 1);
 
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 1) == 4);
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 2) == 2);
@@ -758,6 +760,85 @@ int main() {
   test_adaptive_spec_crossover_regime_switching();
   assert(test_pp_ring_pending_admission_guard());
   std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
+  // Discrete-VRAM KV must not be evicted by host MemAvailable pressure (evicting
+  // device-VRAM slots frees 0 bytes of host RAM and wipes 100% of cached slots on
+  // low-RAM multi-GPU rigs), while TTL reclamation and UMA pressure eviction remain intact.
+  {
+    using kps::keel::MuseGlimmerEngine;
+    assert(MuseGlimmerEngine::effective_host_ram_reclaim_mib(256, false) == 0);
+    assert(MuseGlimmerEngine::effective_host_ram_reclaim_mib(256, true) == 256);
+    assert(MuseGlimmerEngine::effective_host_ram_reclaim_mib(0, true) == 0);
+
+    struct FakeSlot {
+      int32_t id = 0;
+      bool in_use = false;
+      bool touched = true;
+      size_t kv_resident_bytes = 64u << 20;
+      std::chrono::steady_clock::time_point last_used{};
+      uint64_t last_used_seq = 0;
+    };
+    struct Ptr {
+      using element_type = FakeSlot;
+      FakeSlot* p = nullptr;
+      FakeSlot& operator*() const noexcept { return *p; }
+    };
+
+    const auto now = std::chrono::steady_clock::now();
+    // Discrete VRAM: host MemAvailable (64 MiB) < 256 MiB keeps fresh slots and only TTL-evicts expired slot 0.
+    {
+      std::vector<FakeSlot> slots{
+          FakeSlot{0, false, true, 64u << 20, now - std::chrono::seconds(400), 1},
+          FakeSlot{1, false, true, 64u << 20, now - std::chrono::seconds(10), 2},
+          FakeSlot{2, false, true, 64u << 20, now - std::chrono::seconds(5), 3},
+      };
+      std::vector<Ptr> ptrs{Ptr{&slots[0]}, Ptr{&slots[1]}, Ptr{&slots[2]}};
+      const auto rr = kps::serve::run_idle_reclaim(
+          ptrs,
+          /*slot_idle_ttl_s=*/300,
+          MuseGlimmerEngine::effective_host_ram_reclaim_mib(256, /*kv_in_host_ram=*/false),
+          now,
+          [](const FakeSlot& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
+          [](const FakeSlot& s) { return s.last_used; },
+          [](const FakeSlot& s) { return s.last_used_seq; },
+          [](FakeSlot& s) {
+            s.touched = false;
+            s.kv_resident_bytes = 0;
+            return true;
+          },
+          []() noexcept -> uint64_t { return 64ull << 20; });
+      assert(rr.ttl_evictions == 1);
+      assert(rr.pressure_evictions == 0);
+      assert(!slots[0].touched && slots[1].touched && slots[2].touched);
+    }
+    // UMA / host-backed KV: host MemAvailable (64 MiB) < 256 MiB still evicts oldest idle slots.
+    {
+      std::vector<FakeSlot> slots{
+          FakeSlot{0, false, true, 64u << 20, now - std::chrono::seconds(20), 1},
+          FakeSlot{1, false, true, 64u << 20, now - std::chrono::seconds(10), 2},
+      };
+      std::vector<Ptr> ptrs{Ptr{&slots[0]}, Ptr{&slots[1]}};
+      uint64_t avail = 64ull << 20;
+      const auto rr = kps::serve::run_idle_reclaim(
+          ptrs,
+          /*slot_idle_ttl_s=*/300,
+          MuseGlimmerEngine::effective_host_ram_reclaim_mib(256, /*kv_in_host_ram=*/true),
+          now,
+          [](const FakeSlot& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
+          [](const FakeSlot& s) { return s.last_used; },
+          [](const FakeSlot& s) { return s.last_used_seq; },
+          [&](FakeSlot& s) {
+            s.touched = false;
+            s.kv_resident_bytes = 0;
+            avail += (256ull << 20);
+            return true;
+          },
+          [&]() noexcept -> uint64_t { return avail; });
+      assert(rr.ttl_evictions == 0);
+      assert(rr.pressure_evictions == 1);
+      assert(!slots[0].touched && slots[1].touched);
+    }
+    std::printf("[PASS] discrete-VRAM idle reclaim ignores host MemAvailable pressure\n");
+  }
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
