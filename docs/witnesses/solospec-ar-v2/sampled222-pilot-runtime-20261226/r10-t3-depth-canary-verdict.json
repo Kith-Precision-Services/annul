@@ -1,0 +1,29 @@
+{
+  "scope": "two short heldout C1 sampled222 requests;270W;whole-call completion tok/s;not32k nor fullcurve",
+  "per_case": [
+    {
+      "case_id": "404fb9150e6a5d70",
+      "depth7_tps": 45.71337780746207,
+      "depth2_tps": 42.4233537027706,
+      "delta_pct": -7.197070666159389,
+      "finishes": [
+        "stop",
+        "stop"
+      ]
+    },
+    {
+      "case_id": "3d793264b2bf76e1",
+      "depth7_tps": 41.38204533990361,
+      "depth2_tps": 40.88034454689655,
+      "delta_pct": -1.2123634510720627,
+      "finishes": [
+        "stop",
+        "stop"
+      ]
+    }
+  ],
+  "depth7_aggregate_tps": 43.12276074375966,
+  "depth2_aggregate_tps": 41.519035448918785,
+  "aggregate_delta_pct": -3.718976399424878,
+  "verdict": "reject depth2 on tested slice;preserve depth7"
+}

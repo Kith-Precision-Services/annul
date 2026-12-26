@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "case_id": "404fb9150e6a5d70",
+      "control_tps": 36.59239191331539,
+      "candidate_tps": 31.88992564658485,
+      "delta_pct": -12.85093982888663,
+      "control_finish": "stop",
+      "candidate_finish": "stop"
+    },
+    {
+      "case_id": "3d793264b2bf76e1",
+      "control_tps": 33.028068505339704,
+      "candidate_tps": 30.949845825661466,
+      "delta_pct": -6.292292506727259,
+      "control_finish": "stop",
+      "candidate_finish": "stop"
+    }
+  ],
+  "aggregate_control_tps": 34.55041294560216,
+  "aggregate_candidate_tps": 31.33744371220101,
+  "aggregate_delta_pct": -9.299365650013513,
+  "verdict": "reject pilot for these checks; restore kept R10; no promotion"
+}
