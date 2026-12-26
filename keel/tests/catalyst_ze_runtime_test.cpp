@@ -1517,6 +1517,30 @@ void test_ze_pr233_math_parity() {
                         : static_cast<uint32_t>(p12 >> (64u - o3));
   };
 
+  auto fast_win4_32bit = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+    const uint32_t i0 = bit0 >> 5;
+    const uint32_t s0 = bit0 & 31u;
+    const uint32_t i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+    const uint32_t i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+    const uint32_t w0 = tw[i0], w1 = tw[i1], w2 = tw[i2];
+    assert(s0 > 0u && s0 < 32u);
+    out[0] = (w0 << s0) | (w1 >> (32u - s0));
+    const uint32_t o1 = s0 + 6u;
+    const uint32_t sh1 = o1 & 31u;
+    assert(sh1 > 0u);
+    out[1] = (((o1 < 32u) ? w0 : w1) << sh1) | (((o1 < 32u) ? w1 : w2) >> (32u - sh1));
+    const uint32_t o2 = s0 + 12u;
+    const uint32_t sh2 = o2 & 31u;
+    assert(sh2 > 0u);
+    out[2] = (((o2 < 32u) ? w0 : w1) << sh2) | (((o2 < 32u) ? w1 : w2) >> (32u - sh2));
+    const uint32_t o3 = s0 + 18u;
+    const uint32_t h3 = (o3 < 32u) ? w0 : w1;
+    const uint32_t l3 = (o3 < 32u) ? w1 : w2;
+    const uint32_t sh3 = o3 & 31u;
+    out[3] = (sh3 == 0u) ? h3 : ((h3 << sh3) | (l3 >> (32u - sh3)));
+  };
+
   uint64_t rng = 0x9E3779B97F4A7C15ull;
   for (int trial = 0; trial < 256; ++trial) {
     uint32_t tw[12];
@@ -1527,10 +1551,38 @@ void test_ze_pr233_math_parity() {
       tw[i] = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
     }
     for (uint32_t r = 0; r < 16u; ++r) {
-      uint32_t exp_w[4], got_w[4];
+      uint32_t exp_w[4], got_w[4], got_32[4];
       ref_win4(tw, r, exp_w);
       fast_win4(tw, r, got_w);
-      for (int k = 0; k < 4; ++k) assert(exp_w[k] == got_w[k]);
+      fast_win4_32bit(tw, r, got_32);
+      for (int k = 0; k < 4; ++k) {
+        assert(exp_w[k] == got_w[k]);
+        assert(exp_w[k] == got_32[k]);
+      }
+    }
+  }
+
+  // Verify tightened 8-op fitq2_t3p5_u_to_s4_lo16 matches reference across all valid byte values [0..42].
+  auto ref_u_to_s4 = [](uint32_t u) -> uint32_t {
+    const uint32_t q_lo = (((u & 0x00FF00FFu) * 86u) >> 8u) & 0x000F000Fu;
+    const uint32_t q_hi = ((((u >> 8u) & 0x00FF00FFu) * 86u) >> 8u) & 0x000F000Fu;
+    const uint32_t s_lo = (q_lo + 0x00090009u) & 0x000F000Fu;
+    const uint32_t s_hi = (q_hi + 0x00090009u) & 0x000F000Fu;
+    const uint32_t p4 = s_lo | (s_hi << 4u);
+    return (p4 & 0xFFu) | ((p4 >> 8u) & 0xFF00u);
+  };
+  auto fast_u_to_s4 = [](uint32_t u) -> uint32_t {
+    const uint32_t s_lo = (((u & 0x00FF00FFu) * 86u + 0x09000900u) >> 8u) & 0x000F000Fu;
+    const uint32_t s_hi = ((((u >> 8u) & 0x00FF00FFu) * 86u + 0x09000900u) >> 4u) & 0x00F000F0u;
+    const uint32_t p4 = s_lo | s_hi;
+    return (p4 & 0xFFu) | ((p4 >> 8u) & 0xFF00u);
+  };
+  for (uint32_t b0 = 0; b0 <= 42u; ++b0) {
+    for (uint32_t b1 = 0; b1 <= 42u; ++b1) {
+      const uint32_t b2 = (b0 * 7u + b1 * 3u) % 43u;
+      const uint32_t b3 = (b0 * 11u + b1 * 5u + 13u) % 43u;
+      const uint32_t u = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+      assert(ref_u_to_s4(u) == fast_u_to_s4(u));
     }
   }
 

@@ -1670,10 +1670,12 @@ inline void ze_fa2_load_kv_tq32_bx512(
     __global const uchar* kc,
     __global const uchar* vc,
     int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
-    int tid, int is_k_tq8,
+    int tid, int is_k_tq8, float c_lut,
     __local uint sK[32][65], __local ushort sV[32][132]) {
   int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
   // 32 tokens x 16 groups = 512 threads -> exactly 1 coalesced 8-elem group per thread!
+  // All 16 lanes of a subgroup share the same `tok`, so `tok < cnt` is subgroup-uniform
+  // and `intel_sub_group_shuffle(c_lut, q)` replaces constant-cache gathers with 1 register op.
   int tok = tid >> 4;
   int u = tid & 15;
   int d0 = u << 3;
@@ -1697,8 +1699,8 @@ inline void ze_fa2_load_kv_tq32_bx512(
         ushort k0 = ze_f32_to_f16((float)((char)((w >> sh_k) & 0xFFu)) * ksc);
         ushort k1 = ze_f32_to_f16((float)((char)((w >> (sh_k + 8u)) & 0xFFu)) * ksc);
         uint sh_v = (uint)(i << 3);
-        ushort v0 = ze_f32_to_f16(ze_tq4_centroid((vp >> sh_v) & 15u) * vsc);
-        ushort v1 = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh_v + 4u)) & 15u) * vsc);
+        ushort v0 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> sh_v) & 15u) * vsc);
+        ushort v1 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> (sh_v + 4u)) & 15u) * vsc);
         sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
         sV[tok][d0 + (i << 1) + 0] = v0;
         sV[tok][d0 + (i << 1) + 1] = v1;
@@ -1709,10 +1711,10 @@ inline void ze_fa2_load_kv_tq32_bx512(
       #pragma unroll
       for (int i = 0; i < 4; ++i) {
         uint sh = (uint)(i << 3);
-        ushort k0 = ze_f32_to_f16(ze_tq4_centroid((kp >> sh) & 15u) * ksc);
-        ushort k1 = ze_f32_to_f16(ze_tq4_centroid((kp >> (sh + 4u)) & 15u) * ksc);
-        ushort v0 = ze_f32_to_f16(ze_tq4_centroid((vp >> sh) & 15u) * vsc);
-        ushort v1 = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh + 4u)) & 15u) * vsc);
+        ushort k0 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (kp >> sh) & 15u) * ksc);
+        ushort k1 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (kp >> (sh + 4u)) & 15u) * ksc);
+        ushort v0 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> sh) & 15u) * vsc);
+        ushort v1 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> (sh + 4u)) & 15u) * vsc);
         sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
         sV[tok][d0 + (i << 1) + 0] = v0;
         sV[tok][d0 + (i << 1) + 1] = v1;
@@ -1884,10 +1886,11 @@ inline void ze_prefill_fa2_tq_w8_impl(
   float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
   float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
 
+  float c_lut = ze_tq4_centroid((uint)lane);
   __attribute__((opencl_unroll_hint(1)))
   for (int t = t_start_min; t < t_end_max; t += 32) {
     int cnt = min(32, t_end_max - t);
-    ze_fa2_load_kv_tq32_bx512(k_cache, v_cache, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, is_k_tq8, sK, sV);
+    ze_fa2_load_kv_tq32_bx512(k_cache, v_cache, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, is_k_tq8, c_lut, sK, sV);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active_sg) {
       int c0 = min(16, cnt);
@@ -1958,6 +1961,142 @@ __kernel void k_muse_gqa16_prefill_fa2_tq8k_w8(
       qkvg, k_cache, v_cache, out_f32, out_f16, out_bf16,
       pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap, tq4_row_bytes, salt_layer, 1,
       sK, sV, s_rm, s_rl);
+}
+
+// Wide-Share 32x8 FP16 SWA prefill FA2 (512 thr = 32 sg = 4 M-quarters x 8 Q-heads sharing 1 KV head):
+// Halves FP16 KV DRAM reads (8 Q-heads/WG vs 4) and doubles DPAS work per barrier (32 KV toks/iter).
+inline void ze_fa2_load_kv_fp16_32_bx512(
+    __global const ushort* kc,
+    __global const ushort* vc,
+    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap,
+    int tid,
+    __local uint sK[32][65], __local ushort sV[32][132]) {
+  int tok = tid >> 4;
+  int u = tid & 15;
+  int d0 = u << 3;
+  if (tok < cnt) {
+    int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+    size_t base = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)d0;
+    uint4 kv = vload4(0, (__global const uint*)(kc + base));
+    sK[tok][(u << 2) + 0] = kv.x;
+    sK[tok][(u << 2) + 1] = kv.y;
+    sK[tok][(u << 2) + 2] = kv.z;
+    sK[tok][(u << 2) + 3] = kv.w;
+    ushort8 vv = vload8(0, vc + base);
+    sV[tok][d0 + 0] = vv.s0; sV[tok][d0 + 1] = vv.s1;
+    sV[tok][d0 + 2] = vv.s2; sV[tok][d0 + 3] = vv.s3;
+    sV[tok][d0 + 4] = vv.s4; sV[tok][d0 + 5] = vv.s5;
+    sV[tok][d0 + 6] = vv.s6; sV[tok][d0 + 7] = vv.s7;
+  } else {
+    sK[tok][(u << 2) + 0] = 0u;
+    sK[tok][(u << 2) + 1] = 0u;
+    sK[tok][(u << 2) + 2] = 0u;
+    sK[tok][(u << 2) + 3] = 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) sV[tok][d0 + i] = 0u;
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_gqa16_prefill_fa2_w8(
+    __global const float* qkvg,
+    __global const ushort* k_cache,
+    __global const ushort* v_cache,
+    __global float* out_f32,
+    __global ushort* out_f16,
+    __global ushort* out_bf16,
+    int pos0, int M, int n_heads, int n_kv, int head_dim,
+    int swa_window, int swa_ring_cap) {
+  if (head_dim != 128 || M <= 0) return;
+  int G = n_heads / n_kv;
+  int g_grp_cnt = (G + 7) / 8;
+  int bx_id = (int)get_group_id(0);
+  int kvh = bx_id / g_grp_cnt;
+  int g_grp = bx_id - kvh * g_grp_cnt;
+  int q_base_m = (int)get_group_id(1) * 32;
+  int q_cnt = min(32, M - q_base_m);
+  if (kvh >= n_kv || q_cnt <= 0) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int m_grp = sg & 3;
+  int h_loc = sg >> 2;
+  int gh = g_grp * 8 + h_loc;
+  int qh = kvh * G + gh;
+  int active_sg = (gh < G) && ((m_grp * 8) < q_cnt);
+  int mb = m_grp * 8;
+  int qdim = n_heads * 128;
+  int kvdim = n_kv * 128;
+  int stride = 2 * qdim + 2 * kvdim;
+  float scale = rsqrt(128.0f) * ZE_LOG2E;
+
+  __local uint __attribute__((aligned(16))) sK[32][65];
+  __local ushort __attribute__((aligned(16))) sV[32][132];
+  __local float s_rm[32][8];
+  __local float s_rl[32][8];
+  __local float* rm_s = s_rm[sg];
+  __local float* rl_s = s_rl[sg];
+  if (lane < 8) { rm_s[lane] = -1e30f; rl_s[lane] = 0.0f; }
+
+  short8 q_reg[8];
+  #pragma unroll
+  for (int ks = 0; ks < 8; ++ks) {
+    int kc = (ks << 4) + lane;
+    ushort qv[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      int rm = mb + r;
+      qv[r] = (active_sg && rm < q_cnt)
+          ? ze_f32_to_f16(qkvg[(size_t)(q_base_m + rm) * (size_t)stride + (size_t)qh * 128u + (size_t)kc] * scale)
+          : (ushort)0u;
+    }
+    q_reg[ks] = as_short8((ushort8)(qv[0], qv[1], qv[2], qv[3], qv[4], qv[5], qv[6], qv[7]));
+  }
+
+  int t_end_max = pos0 + q_base_m + q_cnt;
+  int t_start_min = (swa_window > 0 && (pos0 + q_base_m + 1) > swa_window)
+                        ? (pos0 + q_base_m + 1 - swa_window) : 0;
+  float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+  float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int t = t_start_min; t < t_end_max; t += 32) {
+    int cnt = min(32, t_end_max - t);
+    ze_fa2_load_kv_fp16_32_bx512(k_cache, v_cache, t, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (active_sg) {
+      int c0 = min(16, cnt);
+      ze_fa2_w8_dpas_step16(q_reg, &sK[0], &sV[0], mb, lane, t, c0, q_cnt,
+                            pos0 + q_base_m + mb, swa_window, rm_s, rl_s,
+                            &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
+      if (cnt > 16) {
+        ze_fa2_w8_dpas_step16(q_reg, &sK[16], &sV[16], mb, lane, t + 16, cnt - 16, q_cnt,
+                              pos0 + q_base_m + mb, swa_window, rm_s, rl_s,
+                              &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (!active_sg) return;
+  float8 oa[8] = {o0, o1, o2, o3, o4, o5, o6, o7};
+  #pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    float a[8] = {oa[nt].s0, oa[nt].s1, oa[nt].s2, oa[nt].s3,
+                  oa[nt].s4, oa[nt].s5, oa[nt].s6, oa[nt].s7};
+    int col = (nt << 4) + lane;
+    for (int r = 0; r < 8 && (mb + r) < q_cnt; ++r) {
+      int m_idx = q_base_m + mb + r;
+      float l_m = rl_s[r];
+      float inv = (l_m > 0.0f) ? (1.0f / l_m) : 0.0f;
+      size_t ob = (size_t)m_idx * (size_t)qdim + (size_t)qh * 128u + (size_t)col;
+      float g = qkvg[(size_t)m_idx * (size_t)stride + (size_t)qdim + (size_t)qh * 128u + (size_t)col];
+      float val = (a[r] * inv) * ze_sigmoid(g);
+      if (out_f32) out_f32[ob] = val;
+      if (out_f16) out_f16[ob] = ze_f32_to_f16(val);
+      if (out_bf16) out_bf16[ob] = ze_f32_to_bf16_rn(val);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2888,7 +3027,7 @@ inline void ze_tree_load_kv_tq_bx(
     __global const uchar* kc,
     __global const uchar* vc,
     int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
-    int tid, int n_thr, int is_k_tq8,
+    int tid, int n_thr, int is_k_tq8, float c_lut,
     __local uint sK[16][65], __local ushort sVt[128][18]) {
   int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
   for (int idx = tid; idx < 256; idx += n_thr) {
@@ -2915,8 +3054,8 @@ inline void ze_tree_load_kv_tq_bx(
           ushort k1 = ze_f32_to_f16((float)((char)((w >> (sh_k + 8u)) & 0xFFu)) * ksc);
           uint sh_v = (uint)(i << 3);
           sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
-          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> sh_v) & 15u) * vsc);
-          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh_v + 4u)) & 15u) * vsc);
+          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> sh_v) & 15u) * vsc);
+          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> (sh_v + 4u)) & 15u) * vsc);
         }
       } else {
         float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + v_sc_off)));
@@ -2924,11 +3063,11 @@ inline void ze_tree_load_kv_tq_bx(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
           uint sh = (uint)(i << 3);
-          ushort k0 = ze_f32_to_f16(ze_tq4_centroid((kp >> sh) & 15u) * ksc);
-          ushort k1 = ze_f32_to_f16(ze_tq4_centroid((kp >> (sh + 4u)) & 15u) * ksc);
+          ushort k0 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (kp >> sh) & 15u) * ksc);
+          ushort k1 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (kp >> (sh + 4u)) & 15u) * ksc);
           sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
-          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> sh) & 15u) * vsc);
-          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh + 4u)) & 15u) * vsc);
+          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> sh) & 15u) * vsc);
+          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> (sh + 4u)) & 15u) * vsc);
         }
       }
     } else {
@@ -3203,10 +3342,11 @@ inline void ze_gqa16_tree_shared_impl(
   float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
   float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
 
+  float c_lut = is_tq4 ? ze_tq4_centroid((uint)lane) : 0.0f;
   // 16-token coalesced FP16 SLM tiles + Xe2 XMX DPAS.f16 Q@K^T & P@V (0 global Q reloads!).
   for (int t = wg_t_start + s_lo; t < wg_t_start + s_hi; t += 16) {
     int cnt = min(16, (wg_t_start + s_hi) - t);
-    if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, slm->kv.sK, slm->kv.sVt);
+    if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, c_lut, slm->kv.sK, slm->kv.sVt);
     else ze_tree_load_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, t, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, slm->kv.sK, slm->kv.sVt);
     barrier(CLK_LOCAL_MEM_FENCE);
     int skip = clamp(t_start_w - t, 0, cnt);
@@ -3218,7 +3358,7 @@ inline void ze_gqa16_tree_shared_impl(
   if (do_tail) {
     for (int j0 = 0; j0 < tail_len; j0 += 16) {
       int cnt = min(16, tail_len - j0);
-      if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, slm->kv.sK, slm->kv.sVt);
+      if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, c_lut, slm->kv.sK, slm->kv.sVt);
       else ze_tree_load_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, slm->kv.sK, slm->kv.sVt);
       barrier(CLK_LOCAL_MEM_FENCE);
       int t_ok = 0;
