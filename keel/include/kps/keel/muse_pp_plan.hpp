@@ -378,6 +378,76 @@ inline bool assign_pp_dflash2_taps(
   return (best == std::numeric_limits<int64_t>::max()) ? 0 : best;
 }
 
+struct PpStageKvBudget {
+  size_t limit_bytes = 0;
+  size_t resident_bytes = 0;
+  size_t fixed_per_slot_bytes = 0;
+  size_t full_per_tok_bytes = 0;
+};
+
+struct PpPendingPrefillKv {
+  int32_t cur_pos = 0;
+  int32_t need_tokens = 0;
+};
+
+[[nodiscard]] inline size_t estimate_pp_stage_slot_kv_bytes(
+    const PpStageKvBudget& st,
+    int32_t n_tokens) noexcept {
+  if (n_tokens <= 0) return 0u;
+  return st.fixed_per_slot_bytes + static_cast<size_t>(n_tokens) * st.full_per_tok_bytes;
+}
+
+[[nodiscard]] inline size_t estimate_pp_stage_unbacked_prefill_bytes(
+    const PpStageKvBudget& st,
+    std::span<const PpPendingPrefillKv> pending_prefills) noexcept {
+  size_t extra = 0u;
+  for (const auto& p : pending_prefills) {
+    if (p.need_tokens <= 0) continue;
+    if (p.cur_pos <= 0) {
+      extra += estimate_pp_stage_slot_kv_bytes(st, p.need_tokens);
+    } else if (p.need_tokens > p.cur_pos) {
+      extra += static_cast<size_t>(p.need_tokens - p.cur_pos) * st.full_per_tok_bytes;
+    }
+  }
+  return extra;
+}
+
+// Returns true if a single slot of `n_tokens` by itself exceeds ANY stage's KV pool limit.
+[[nodiscard]] inline bool pp_slot_exceeds_any_stage_limit(
+    std::span<const PpStageKvBudget> stages,
+    int32_t n_tokens) noexcept {
+  if (n_tokens <= 0) return false;
+  for (const auto& st : stages) {
+    if (st.limit_bytes == 0u) continue;
+    if (estimate_pp_stage_slot_kv_bytes(st, n_tokens) > st.limit_bytes) return true;
+  }
+  return false;
+}
+
+// Returns true iff EVERY PP stage has sufficient elastic KV headroom to admit `n_tokens`
+// onto a slot currently holding `cur_slot_pos` tokens (with prefix reuse or reset),
+// accounting for already-admitted prefilling slots whose KV has not been backed yet.
+[[nodiscard]] inline bool pp_stages_can_admit_slot(
+    std::span<const PpStageKvBudget> stages,
+    int32_t n_tokens,
+    int32_t cur_slot_pos,
+    bool reuse,
+    std::span<const PpPendingPrefillKv> pending_prefills = {}) noexcept {
+  if (n_tokens <= 0) return true;
+  for (const auto& st : stages) {
+    if (st.limit_bytes == 0u) continue;
+    const size_t want = estimate_pp_stage_slot_kv_bytes(st, n_tokens);
+    const size_t cur = (cur_slot_pos > 0) ? estimate_pp_stage_slot_kv_bytes(st, cur_slot_pos) : 0u;
+    const size_t add = reuse ? ((want > cur) ? (want - cur) : 0u) : want;
+    const size_t freed = reuse ? 0u : cur;
+    const size_t projected =
+        st.resident_bytes + estimate_pp_stage_unbacked_prefill_bytes(st, pending_prefills);
+    const size_t base = (projected >= freed) ? (projected - freed) : 0u;
+    if (add > st.limit_bytes || base > st.limit_bytes - add) return false;
+  }
+  return true;
+}
+
 // Partitions `batch_size` into up to `n_stages` contiguous non-empty micro-batches
 // for overlapped pipeline decode execution.
 [[nodiscard]] inline std::vector<MusePpMicroBatch> compute_pp_micro_batches(

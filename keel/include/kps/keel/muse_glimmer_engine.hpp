@@ -1206,6 +1206,14 @@ class MuseGlimmerEngine {
     if (n_tokens <= 0) return 0;
     const int32_t clamped = std::min(n_tokens, opts_.max_ctx);
 #if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      size_t total = 0u;
+      for (const auto& wm : pp_worker_meta_) {
+        total += static_cast<size_t>(wm.kv_fixed_per_slot_bytes) +
+                 static_cast<size_t>(clamped) * static_cast<size_t>(wm.full_kv_per_tok_bytes);
+      }
+      return total;
+    }
     size_t total = static_cast<size_t>(n_swa_layers_) * 2u * swa_kv_layer_bytes_;
     total += 2u * dflash2_kv_buffer_bytes();
     total += estimate_full_pool_bytes(full_lo_geom_, clamped);
@@ -1217,6 +1225,85 @@ class MuseGlimmerEngine {
     return static_cast<size_t>(n_swa_layers_) * swa_toks * 2u * swa_rb +
            static_cast<size_t>(clamped) * full_kv_bytes_per_token();
 #endif
+  }
+
+  [[nodiscard]] bool slot_exceeds_kv_pool_limit(int32_t n_tokens) const noexcept {
+    if (n_tokens <= 0) return false;
+    const int32_t clamped = std::min(n_tokens, opts_.max_ctx);
+#if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      std::array<muse_pp::PpStageKvBudget, 32> stages{};
+      const size_t n = std::min(pp_worker_meta_.size(), stages.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto& wm = pp_worker_meta_[i];
+        stages[i] = muse_pp::PpStageKvBudget{
+            static_cast<size_t>(wm.kv_pool_limit_bytes),
+            static_cast<size_t>(wm.kv_resident_bytes),
+            static_cast<size_t>(wm.kv_fixed_per_slot_bytes),
+            static_cast<size_t>(wm.full_kv_per_tok_bytes)};
+      }
+      return muse_pp::pp_slot_exceeds_any_stage_limit(std::span(stages).first(n), clamped);
+    }
+#endif
+    const size_t limit = kv_pool_limit_bytes();
+    return limit > 0u && estimate_slot_kv_bytes(clamped) > limit;
+  }
+
+  [[nodiscard]] bool can_admit_slot_kv(
+      int32_t slot_id,
+      int32_t n_tokens,
+      bool reuse,
+      std::span<const muse_pp::PpPendingPrefillKv> pending_prefills = {}) const noexcept {
+    if (n_tokens <= 0) return true;
+    const int32_t clamped = std::min(n_tokens, opts_.max_ctx);
+#if ANNUL_MUSE_HAS_GPU
+    if (pp_active()) {
+      std::array<muse_pp::PpStageKvBudget, 32> stages{};
+      const size_t n = std::min(pp_worker_meta_.size(), stages.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto& wm = pp_worker_meta_[i];
+        stages[i] = muse_pp::PpStageKvBudget{
+            static_cast<size_t>(wm.kv_pool_limit_bytes),
+            static_cast<size_t>(wm.kv_resident_bytes),
+            static_cast<size_t>(wm.kv_fixed_per_slot_bytes),
+            static_cast<size_t>(wm.full_kv_per_tok_bytes)};
+      }
+      const int32_t cur_pos = (slot_id >= 0 && static_cast<size_t>(slot_id) < slots_.size())
+                                  ? slots_[static_cast<size_t>(slot_id)].pos
+                                  : 0;
+      return muse_pp::pp_stages_can_admit_slot(
+          std::span(stages).first(n), clamped, cur_pos, reuse, pending_prefills);
+    }
+#endif
+    const size_t pool_limit = kv_pool_limit_bytes();
+    if (pool_limit == 0u) return true;
+    const size_t want_bytes = estimate_slot_kv_bytes(clamped);
+    size_t cur_slot_bytes = 0u;
+#if ANNUL_MUSE_HAS_GPU
+    if (slot_id >= 0 && static_cast<size_t>(slot_id) < slots_.size()) {
+      cur_slot_bytes = slot_total_kv_resident_bytes(slots_[static_cast<size_t>(slot_id)]);
+    }
+#else
+    (void)slot_id;
+#endif
+    size_t pending_extra = 0u;
+    for (const auto& p : pending_prefills) {
+      if (p.need_tokens <= 0) continue;
+      const int32_t pc = std::min(p.need_tokens, opts_.max_ctx);
+      if (p.cur_pos <= 0) {
+        pending_extra += estimate_slot_kv_bytes(pc);
+      } else if (pc > p.cur_pos) {
+        const size_t w_p = estimate_slot_kv_bytes(pc);
+        const size_t c_p = estimate_slot_kv_bytes(p.cur_pos);
+        if (w_p > c_p) pending_extra += (w_p - c_p);
+      }
+    }
+    const size_t add_bytes =
+        reuse ? ((want_bytes > cur_slot_bytes) ? (want_bytes - cur_slot_bytes) : 0u) : want_bytes;
+    const size_t freed_if_reset = reuse ? 0u : cur_slot_bytes;
+    const size_t cur_used = kv_resident_bytes() + pending_extra;
+    const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
+    return add_bytes <= pool_limit && base_used <= pool_limit - add_bytes;
   }
 
   [[nodiscard]] static bool parse_layer_spec(
@@ -12318,6 +12405,15 @@ class MuseGlimmerEngine {
       update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
     }
   }
+  // Re-probe live free VRAM/RAM after an actual allocation OOM (e.g., post-CUDA-graph
+  // VRAM shrink) so `kv_pool_limit_bytes_` reflects true remaining headroom immediately.
+  void refresh_auto_kv_pool_limit_after_oom() noexcept {
+    if (!opts_.elastic_kv || opts_.kv_pool_bytes > 0u || opts_.kv_pool_tokens > 0 ||
+        opts_.min_free_ram_mib <= 0 || kv_pool_limit_bytes_ == 0u) {
+      return;
+    }
+    update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
+  }
   size_t slot_total_kv_resident_bytes(const MuseSlotState& s) const noexcept {
     const size_t full_b = opts_.elastic_kv
                               ? slot_full_resident_bytes(s)
@@ -13132,6 +13228,14 @@ class MuseGlimmerEngine {
 
   bool reclaim_idle_kv(int32_t slot_id, muse_kv::Hold hold) {
     if (!opts_.elastic_kv) return false;
+    // A PP worker must never unilaterally evict a slot or prefix snapshot behind the
+    // coordinator's back: workers do not track global `in_use` or peer stages' slot
+    // state, so stage-local eviction causes silent split-brain KV corruption across
+    // PP stages. Returning false surfaces OOM cleanly to the coordinator, which owns
+    // lockstep cross-stage eviction via `evict_lru_slot()` (ResetSlot / EvictPrefixSnapshot).
+    if (opts_.pp_layer_end >= 0 || !opts_.pp_has_embed || !opts_.pp_has_lm_head) {
+      return false;
+    }
     if (evict_one_prefix_snapshot(hold.snapshot)) return true;  // a copy goes before any slot's own page
     int32_t victim = -1;
     auto oldest = std::chrono::steady_clock::time_point::max();
@@ -13148,11 +13252,13 @@ class MuseGlimmerEngine {
   bool back_kv_pair(int32_t sid, muse_kv::Hold hold, size_t bytes,
                     GpuBuf& k, GpuBuf& v, std::string& err) {
     refresh_auto_kv_pool_limit_if_needed(2u * bytes);
-    return muse_kv::back_pair(bytes, opts_.elastic_kv ? kv_pool_limit_bytes_ : 0u, k, v,
+    const bool ok = muse_kv::back_pair(bytes, opts_.elastic_kv ? kv_pool_limit_bytes_ : 0u, k, v,
         [this] { return kv_resident_bytes(); },
         [&] { return reclaim_idle_kv(sid, hold); },
         [this](size_t n, GpuBuf& buf, std::string& why) { return gpu_alloc_device(n, 2ull << 20, buf, why); },
         [this](GpuBuf& buf) { gpu_free(buf); }, err);
+    if (!ok && muse_kv::is_oom_error(err)) refresh_auto_kv_pool_limit_after_oom();
+    return ok;
   }
 
   bool ensure_slot_full_pool_backed(
@@ -13188,7 +13294,10 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           if (!muse_kv::is_oom_error(err)) return false;
 #endif
-          if (!reclaim()) return false;
+          if (!reclaim()) {
+            refresh_auto_kv_pool_limit_after_oom();
+            return false;
+          }
           err.clear();
         }
         ++p.backed_pages;
@@ -13202,7 +13311,10 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           if (!muse_kv::is_oom_error(err)) return false;
 #endif
-          if (!reclaim()) return false;
+          if (!reclaim()) {
+            refresh_auto_kv_pool_limit_after_oom();
+            return false;
+          }
           err.clear();
         }
         ++p.v_backed_pages;
@@ -13244,7 +13356,10 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
         if (!muse_kv::is_oom_error(err)) return false;
 #endif
-        if (!reclaim()) return false;
+        if (!reclaim()) {
+          refresh_auto_kv_pool_limit_after_oom();
+          return false;
+        }
         err.clear();
       }
       ++p.backed_pages;
@@ -17390,11 +17505,14 @@ class MuseGlimmerEngine {
   }
 
   bool pp_ipc_call_and_sync(int32_t si, muse_pp::PpIpcOpcode op, std::string& err) {
-    if (!pp_ipc_->call(si, op, muse_pp::kPpDefaultRpcTimeoutMs, err)) return false;
+    const bool ok = pp_ipc_->call(si, op, muse_pp::kPpDefaultRpcTimeoutMs, err);
     auto* c = pp_ipc_->ctrl(si);
-    pp_worker_meta_[static_cast<size_t>(si)] = c->meta;
-    if (si + 1 == pp_ipc_->n_stages()) pp_update_slot_df_from_tail(c->slot_id);
-    return true;
+    // Workers populate `c->meta` before acking even on error (e.g., post-graph OOM limit shrink).
+    if (c && c->ack_seq.load(std::memory_order_acquire) == c->cmd_seq.load(std::memory_order_relaxed)) {
+      pp_worker_meta_[static_cast<size_t>(si)] = c->meta;
+      if (ok && si + 1 == pp_ipc_->n_stages()) pp_update_slot_df_from_tail(c->slot_id);
+    }
+    return ok;
   }
 
   bool pp_ipc_call_parallel_and_sync(
@@ -17402,9 +17520,9 @@ class MuseGlimmerEngine {
     const bool ok = pp_ipc_->call_parallel(stages, op, muse_pp::kPpDefaultRpcTimeoutMs, err);
     for (int32_t si : stages) {
       auto* c = pp_ipc_->ctrl(si);
-      if (c->ok) {
+      if (c && c->ack_seq.load(std::memory_order_acquire) == c->cmd_seq.load(std::memory_order_relaxed)) {
         pp_worker_meta_[static_cast<size_t>(si)] = c->meta;
-        if (si + 1 == pp_ipc_->n_stages()) pp_update_slot_df_from_tail(c->slot_id);
+        if (c->ok && si + 1 == pp_ipc_->n_stages()) pp_update_slot_df_from_tail(c->slot_id);
       }
     }
     return ok;

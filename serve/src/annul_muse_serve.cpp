@@ -4219,9 +4219,10 @@ struct DecodeConcurrencyGovernor {
     bool has_pending,
     int32_t active_jobs,
     int32_t effective_cap,
-    bool has_idle_slot) noexcept {
+    bool has_idle_slot,
+    bool has_kv_headroom = true) noexcept {
   if (stop) return true;
-  return has_pending && has_idle_slot && (active_jobs < effective_cap);
+  return has_pending && has_idle_slot && has_kv_headroom && (active_jobs < effective_cap);
 }
 
 static constexpr int32_t kWarmShortPrefillTokens = 2048;
@@ -4781,6 +4782,7 @@ class MuseScheduler {
   void release_slot(int32_t sid) {
     slots_[static_cast<size_t>(sid)].job.reset();
     engine_.set_slot_in_use(sid, false);
+    kv_admission_blocked_ = false;
   }
 
   void finish_slot_job(int32_t sid, const std::string& finish_reason) {
@@ -5188,6 +5190,7 @@ class MuseScheduler {
   // cold multi-chunk trunk prefills. Returns true if any GPU work (vision or KV clone) ran.
   bool bind_pending_jobs(double& out_prefill_ms) {
     bool did_gpu_work = false;
+    kv_admission_blocked_ = false;
     while (active_job_count() < effective_max_active_decode() && has_idle_slot()) {
       std::shared_ptr<MuseJob> job;
       size_t q_left = 0;
@@ -5239,29 +5242,30 @@ class MuseScheduler {
       if (pool_limit > 0u) {
         const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->ptoks, may_draft_now);
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
-        const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
-        if (opts_.elastic_kv && want_bytes > pool_limit) {
+        if (opts_.elastic_kv && engine_.slot_exceeds_kv_pool_limit(required)) {
           fail_job_detached(*job, 507, "Muse request exceeds the elastic KV pool (out of memory)");
           snap_dirty_.store(true, std::memory_order_release);
           continue;
         }
-        const auto snaps = engine_.slot_snapshots();
-        const size_t cur_slot_bytes =
-            (static_cast<size_t>(sid) < snaps.size()) ? snaps[static_cast<size_t>(sid)].kv_resident_bytes : 0u;
-        const size_t add_bytes =
-            (reuse > 0) ? ((want_bytes > cur_slot_bytes) ? (want_bytes - cur_slot_bytes) : 0u) : want_bytes;
-        const size_t freed_if_reset = (reuse > 0) ? 0u : cur_slot_bytes;
+        std::vector<kps::keel::muse_pp::PpPendingPrefillKv> pending_prefills;
+        pending_prefills.reserve(slots_.size());
+        for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+          if (s == sid) continue;
+          const auto& sj = slots_[static_cast<size_t>(s)].job;
+          if (!sj || !sj->prefilling) continue;
+          const int32_t s_need = static_cast<int32_t>(sj->ptoks.size()) + (sj->req.max_tokens > 1 ? 1 : 0);
+          pending_prefills.push_back(kps::keel::muse_pp::PpPendingPrefillKv{engine_.slot_pos(s), s_need});
+        }
         bool pool_ready = false;
         while (true) {
-          const size_t cur_used = engine_.kv_resident_bytes();
-          const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
-          if (add_bytes <= pool_limit && base_used <= pool_limit - add_bytes) {
+          if (engine_.can_admit_slot_kv(sid, required, reuse > 0, pending_prefills)) {
             pool_ready = true;
             break;
           }
           if (!engine_.evict_lru_idle_slot(sid)) break;
         }
         if (!pool_ready && active_job_count() > 0) {
+          kv_admission_blocked_ = true;
           std::lock_guard<std::mutex> lk(q_mu_);
           pending_.push_front(std::move(job));
           break;
@@ -5316,6 +5320,21 @@ class MuseScheduler {
           continue;
         }
         if (!ok) {
+          if (is_oom_error(gerr) && active_job_count() > 1) {
+            engine_.reset_slot(sid);
+            release_slot(sid);
+            kv_admission_blocked_ = true;
+            job->cached_toks = 0;
+            job->prefilling = false;
+            job->prefill_st = {};
+            {
+              std::lock_guard<std::mutex> lk(q_mu_);
+              pending_.push_front(std::move(job));
+              q_left = pending_.size();
+            }
+            maybe_refresh_snapshots(q_left, /*force=*/true);
+            break;
+          }
           fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
@@ -5341,6 +5360,21 @@ class MuseScheduler {
       if (!ok) {
         if (!is_oom_error(gerr)) engine_.reset_slot(sid);
         if (!cancel_slot_job_if_requested(sid)) {
+          if (is_oom_error(gerr) && active_job_count() > 1) {
+            engine_.reset_slot(sid);
+            release_slot(sid);
+            kv_admission_blocked_ = true;
+            job->cached_toks = 0;
+            job->prefilling = false;
+            job->prefill_st = {};
+            {
+              std::lock_guard<std::mutex> lk(q_mu_);
+              pending_.push_front(std::move(job));
+              q_left = pending_.size();
+            }
+            maybe_refresh_snapshots(q_left, /*force=*/true);
+            break;
+          }
           fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
         }
         maybe_refresh_snapshots(q_left, /*force=*/true);
@@ -5507,6 +5541,22 @@ class MuseScheduler {
         return true;
       }
       if (!ok) {
+        if (is_oom_error(gerr) && job->n_gen == 0 && active_job_count() > 1) {
+          engine_.reset_slot(best_sid);
+          release_slot(best_sid);
+          kv_admission_blocked_ = true;
+          job->cached_toks = 0;
+          job->prefilling = false;
+          job->prefill_st = {};
+          {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            pending_.push_front(std::move(job));
+            q_left = pending_.size();
+          }
+          maybe_refresh_snapshots(q_left, /*force=*/true);
+          out_ok = false;
+          return true;
+        }
         fail_slot_job(best_sid, is_oom_error(gerr) ? 507 : 503, gerr);
         maybe_refresh_snapshots(q_left, /*force=*/true);
         out_ok = false;
@@ -6448,7 +6498,8 @@ class MuseScheduler {
                   has_pending = !pending_.empty();
                 }
                 return should_break_pp_ring_for_pending(
-                    stop_now, has_pending, active_job_count(), effective_max_active_decode(), has_idle_slot());
+                    stop_now, has_pending, active_job_count(), effective_max_active_decode(),
+                    has_idle_slot(), !kv_admission_blocked_);
               };
               const int32_t n_prefill_df = prefilling_job_count();
               const int32_t df_ring_rounds =
@@ -6856,7 +6907,8 @@ class MuseScheduler {
                 has_pending = !pending_.empty();
               }
               return should_break_pp_ring_for_pending(
-                  stop_now, has_pending, active_job_count(), effective_max_active_decode(), has_idle_slot());
+                  stop_now, has_pending, active_job_count(), effective_max_active_decode(),
+                  has_idle_slot(), !kv_admission_blocked_);
             };
             int64_t ring_toks = 0;
             int64_t plain_round_toks = 0;
@@ -7027,6 +7079,7 @@ class MuseScheduler {
   size_t overflow_rr_cursor_{0};
   int32_t decode_steps_since_prefill_{0};
   int32_t last_warm_prefill_sid_{-1};
+  bool kv_admission_blocked_{false};
   class BatchSamplerPool {
    public:
     BatchSamplerPool() = default;
@@ -8238,9 +8291,11 @@ bool test_pp_ring_pending_admission_guard() {
   if (should_break_pp_ring_for_pending(false, false, 4, 9, true)) return false;
   // Under cap AND idle slot exists AND pending work exists: MUST break to admit.
   if (!should_break_pp_ring_for_pending(false, true, 8, 9, true)) return false;
-  // Shutdown MUST always break immediately even at full capacity.
+  // Under cap with idle slot & pending work, but KV pool is full: must NOT abort ring on round 0.
+  if (should_break_pp_ring_for_pending(false, true, 7, 8, true, /*has_kv_headroom=*/false)) return false;
+  // Shutdown MUST always break immediately even at full capacity or KV-blocked.
   if (!should_break_pp_ring_for_pending(true, false, 9, 9, false)) return false;
-  if (!should_break_pp_ring_for_pending(true, true, 9, 9, true)) return false;
+  if (!should_break_pp_ring_for_pending(true, true, 9, 9, true, false)) return false;
   return true;
 }
 
