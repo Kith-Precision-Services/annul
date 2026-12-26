@@ -27,6 +27,9 @@
 #define FITQ2_T3P5_SCALE_S4 3.0f
 #define FITQ2_T3P5_BIAS_S4  1.0f        // 22.0f - 21.0f
 #define FITQ2_T3P5_BIAS_S4_UNIT 0.333333343f // FITQ2_T3P5_BIAS_S4 / 3.0f
+#define FITQ2_T1P5_SCALE_S4 2.0f
+#define FITQ2_T1P5_BIAS_S4  1.5f        // 16.5f - 15.0f
+#define FITQ2_T1P5_BIAS_S4_UNIT 0.75f   // FITQ2_T1P5_BIAS_S4 / 2.0f
 
 // SOA subgroup-private decoded weight pack/load helpers (16 lanes x 8 uints = 128 uints per c,
 // zero SLM bank conflicts across Xe2 32-bank SLM, single decode shared across M-tiles/M-groups).
@@ -58,7 +61,7 @@ inline float fitq2_sign_at(__global const uchar* suh_bits, int c) {
 }
 
 inline uint fitq2_tile_words(int code_id) {
-  return (code_id == 0) ? 16u : (code_id == 1) ? 20u : (code_id == 2) ? 24u : 28u;
+  return (code_id == 0) ? 16u : (code_id == 1) ? 20u : (code_id == 2) ? 24u : (code_id == 3) ? 28u : 12u;
 }
 
 inline uint fitq2_ring_slm_u32(
@@ -186,8 +189,38 @@ inline uint2 fitq2_decode_row16_s4_t3p5(__global const uint* tw, uint r) {
   return (uint2)(w0, w1);
 }
 
+inline uint fitq2_t1p5_u_to_s4_lo16(uint u) {
+  uint q = ((u >> 1u) & 0x0F0F0F0Fu) ^ 0x08080808u;
+  q |= (q >> 4u);
+  return (q & 0xFFu) | ((q >> 8u) & 0xFF00u);
+}
+
+inline uint fitq2_decode_step_t1p5_s4_lo16(
+    __global const uint* tw, uint r, uint p) {
+  uint t = (r << 2) | p;
+  uint end_bit = (t + 1u) * 6u;
+  uint start_bit = (end_bit >= 24u) ? (end_bit - 24u) : (end_bit + 360u);
+  uint x_c = fitq2_ring_u32(tw, 12u, start_bit) >> 8u;
+  uint k0 = (p == 0u) ? 0xA4B0A0D3u
+          : (p == 1u) ? 0x56A38BFBu
+          : (p == 2u) ? 0x67BC822Du
+                      : 0xED744423u;
+  uint a = x_c * k0;
+  uint c = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu);
+  return fitq2_t1p5_u_to_s4_lo16(c);
+}
+
+inline uint2 fitq2_decode_row16_s4_t1p5(__global const uint* tw, uint r) {
+  uint w0 = fitq2_decode_step_t1p5_s4_lo16(tw, r, 0u) |
+            (fitq2_decode_step_t1p5_s4_lo16(tw, r, 1u) << 16u);
+  uint w1 = fitq2_decode_step_t1p5_s4_lo16(tw, r, 2u) |
+            (fitq2_decode_step_t1p5_s4_lo16(tw, r, 3u) << 16u);
+  return (uint2)(w0, w1);
+}
+
 inline uint2 fitq2_decode_row16_s4_gen(__global const uint* tw, int cid, uint r) {
   if (cid == 3) return fitq2_decode_row16_s4_t3p5(tw, r);
+  if (cid == 4) return fitq2_decode_row16_s4_t1p5(tw, r);
   uint k_s = (cid == 0) ? 8u : (cid == 1) ? 10u : 12u;
   uint W = (cid == 0) ? 16u : (cid == 1) ? 20u : 24u;
   uint tb = 64u * k_s;
@@ -265,7 +298,7 @@ inline void fitq2_quant_store_s4_simd16(
 }
 
 inline Fitq2WinParams fitq2_make_win_params_cid(int cid, uint r) {
-  if (cid == 3) return fitq2_make_win_params(6u, 12u, 24u, r);
+  if (cid == 3 || cid == 4) return fitq2_make_win_params(6u, 12u, 24u, r);
   uint k_s = (cid == 0) ? 8u : (cid == 1) ? 10u : 12u;
   uint W = (cid == 0) ? 16u : (cid == 1) ? 20u : 24u;
   return fitq2_make_win_params(k_s, W, 32u, r);
@@ -395,8 +428,26 @@ inline uint4 fitq2_dec16_t3p5_slm(__local const uint* tw, uint r) {
       ((c3 + f3) + 0x6B6B6B6Bu) ^ 0x80808080u);
 }
 
+inline uint4 fitq2_dec16_t1p5_slm(__local const uint* tw, uint r) {
+  uint4 st = fitq2_t3p5_win4_slm(tw, r);
+  uint a0 = (st.x >> 8u) * 0xA4B0A0D3u;
+  uint a1 = (st.y >> 8u) * 0x56A38BFBu;
+  uint a2 = (st.z >> 8u) * 0x67BC822Du;
+  uint a3 = (st.w >> 8u) * 0xED744423u;
+  uint c0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4u) & 0x0F0F0F0Fu);
+  uint c1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4u) & 0x0F0F0F0Fu);
+  uint c2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4u) & 0x0F0F0F0Fu);
+  uint c3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4u) & 0x0F0F0F0Fu);
+  return (uint4)(
+      (c0 + 0x71717171u) ^ 0x80808080u,
+      (c1 + 0x71717171u) ^ 0x80808080u,
+      (c2 + 0x71717171u) ^ 0x80808080u,
+      (c3 + 0x71717171u) ^ 0x80808080u);
+}
+
 inline uint4 fitq2_dec16_gen_slm(__local const uint* tw, int cid, Fitq2WinParams wp, uint r) {
-  return (cid == 3) ? fitq2_dec16_t3p5_slm(tw, r) : fitq2_dec16_syav_slm(tw, wp);
+  return (cid == 3) ? fitq2_dec16_t3p5_slm(tw, r)
+                    : ((cid == 4) ? fitq2_dec16_t1p5_slm(tw, r) : fitq2_dec16_syav_slm(tw, wp));
 }
 
 // Fast SLM-backed s4 decoders composing the exact shared win4 + i8 helpers (0 global scalar reads).
@@ -433,8 +484,24 @@ inline uint2 fitq2_dec16_t3p5_s4_slm(__local const uint* tw, uint r) {
   return (uint2)(w0, w1);
 }
 
+inline uint2 fitq2_dec16_t1p5_s4_slm(__local const uint* tw, uint r) {
+  uint4 st = fitq2_t3p5_win4_slm(tw, r);
+  uint a0 = (st.x >> 8u) * 0xA4B0A0D3u;
+  uint a1 = (st.y >> 8u) * 0x56A38BFBu;
+  uint a2 = (st.z >> 8u) * 0x67BC822Du;
+  uint a3 = (st.w >> 8u) * 0xED744423u;
+  uint c0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4u) & 0x0F0F0F0Fu);
+  uint c1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4u) & 0x0F0F0F0Fu);
+  uint c2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4u) & 0x0F0F0F0Fu);
+  uint c3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4u) & 0x0F0F0F0Fu);
+  uint w0 = fitq2_t1p5_u_to_s4_lo16(c0) | (fitq2_t1p5_u_to_s4_lo16(c1) << 16u);
+  uint w1 = fitq2_t1p5_u_to_s4_lo16(c2) | (fitq2_t1p5_u_to_s4_lo16(c3) << 16u);
+  return (uint2)(w0, w1);
+}
+
 inline uint2 fitq2_dec16_gen_s4_slm(__local const uint* tw, int cid, Fitq2WinParams wp, uint r) {
   if (cid == 3) return fitq2_dec16_t3p5_s4_slm(tw, r);
+  if (cid == 4) return fitq2_dec16_t1p5_s4_slm(tw, r);
   uint4 u = fitq2_dec16_syav_slm(tw, wp);
   return (uint2)(fitq2_pack_i8x8_to_s4(u.x, u.y), fitq2_pack_i8x8_to_s4(u.z, u.w));
 }
@@ -505,8 +572,14 @@ inline Fitq2KSupT3p5 fitq2_load_ksup_gen(__global const uint* p, int cid, int la
   __global const uint4* p4 = (__global const uint4*)p;
   Fitq2KSupT3p5 k;
   k.v0 = p4[lane];
+  if (cid == 4) {
+    k.v1 = (uint4)(0u);
+    k.v2 = (uint4)(0u);
+    k.tail = ((__global const uint2*)(p + 64))[lane];
+    return k;
+  }
   k.v1 = p4[16 + lane];
-  k.v2 = (cid >= 2) ? p4[32 + lane] : (uint4)(0u);
+  k.v2 = (cid == 2 || cid == 3) ? p4[32 + lane] : (uint4)(0u);
   if (cid == 1) {
     k.tail = ((__global const uint2*)(p + 128))[lane];
   } else if (cid == 3) {
@@ -520,8 +593,12 @@ inline Fitq2KSupT3p5 fitq2_load_ksup_gen(__global const uint* p, int cid, int la
 inline void fitq2_store_ksup_gen(__local uint* sw, Fitq2KSupT3p5 k, int cid, int lane) {
   __local uint4* s4 = (__local uint4*)sw;
   s4[lane] = k.v0;
+  if (cid == 4) {
+    ((__local uint2*)(sw + 64))[lane] = k.tail;
+    return;
+  }
   s4[16 + lane] = k.v1;
-  if (cid >= 2) s4[32 + lane] = k.v2;
+  if (cid == 2 || cid == 3) s4[32 + lane] = k.v2;
   if (cid == 1) {
     ((__local uint2*)(sw + 128))[lane] = k.tail;
   } else if (cid == 3) {
@@ -798,7 +875,7 @@ __kernel void KNAME(                                                            
       FITQ2_M1_LOOP_BODY(FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
     } else {                                                                                  \
       Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                         \
-      FITQ2_M1_LOOP_BODY_NOPF(FITQ2_LD_GEN, FITQ2_ST_GEN, tw_u32, FITQ2_DC_GEN, (cid != 3));  \
+      FITQ2_M1_LOOP_BODY_NOPF(FITQ2_LD_GEN, FITQ2_ST_GEN, tw_u32, FITQ2_DC_GEN, (cid != 3 && cid != 4));  \
     }                                                                                         \
   }                                                                                           \
   __local float s_red[2][8][16];                                                              \
@@ -884,7 +961,7 @@ __kernel void k_muse_fitq2_gemv_m1_pair(
       #define _LD(P) fitq2_load_ksup_gen((P), cid, lane)
       #define _ST(S, K) fitq2_store_ksup_gen((S), (K), cid, lane)
       #define _DC(T) fitq2_dec16_gen_slm((T), cid, wp, (uint)lane)
-      FITQ2_M1_LOOP_BODY_NOPF(_LD, _ST, tw_u32, _DC, (cid != 3));
+      FITQ2_M1_LOOP_BODY_NOPF(_LD, _ST, tw_u32, _DC, (cid != 3 && cid != 4));
       #undef _LD
       #undef _ST
       #undef _DC
@@ -1232,7 +1309,7 @@ __kernel void KNAME(                                                            
     FITQ2_KS_EVAL_LOOP_U4(M_TILES, K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
   } else {                                                                                    \
     Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                           \
-    FITQ2_KS_EVAL_LOOP_U4(M_TILES, K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
+    FITQ2_KS_EVAL_LOOP_U4(M_TILES, K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3 && cid != 4)); \
   }                                                                                           \
   barrier(CLK_LOCAL_MEM_FENCE);                                                               \
   int out_n = (tr << 4) + lane;                                                               \
@@ -1322,7 +1399,7 @@ __kernel void KNAME(                                                            
       FITQ2_KS_EVAL_LOOP_U4(M_TILES, K_SPLITS, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0); \
     } else {                                                                                  \
       Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                         \
-      FITQ2_KS_EVAL_LOOP_U4(M_TILES, K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
+      FITQ2_KS_EVAL_LOOP_U4(M_TILES, K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3 && cid != 4)); \
     }                                                                                         \
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
     FITQ2_KS_EPILOGUE(M_TILES, K_SPLITS, 0);                                                  \
@@ -1349,7 +1426,7 @@ __kernel void KNAME(                                                            
   }                                                                                           \
   {                                                                                           \
     Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                           \
-    FITQ2_KS_EVAL_LOOP_LOWGRF(M_TILES, K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3)); \
+    FITQ2_KS_EVAL_LOOP_LOWGRF(M_TILES, K_SPLITS, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3 && cid != 4)); \
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
     FITQ2_KS_EPILOGUE(M_TILES, K_SPLITS, 0);                                                  \
   }                                                                                           \
@@ -1468,7 +1545,7 @@ __kernel void KNAME(                                                            
   __global const uint* x_u32 = (__global const uint*)x_q8;                                    \
   int n_ksup = K_pad >> 7;                                                                    \
   int row_stride_u32 = K_pad >> 2;                                                            \
-  float bias = (FIXED_CID == 3) ? 0.0f : ((cid == 3) ? 0.0f : FITQ2_SYAV_BIAS_I8);            \
+  float bias = (FIXED_CID == 3) ? 0.0f : ((cid == 3 || cid == 4) ? 0.0f : FITQ2_SYAV_BIAS_I8); \
                                                                                               \
   /* 16 KiB A + 1 KiB x_ds + 3.5 KiB raw B + 8 KiB pre-decoded i8 B = 28.5 KiB SLM! */        \
   __local short __attribute__((aligned(16))) s_xq[128][64];                                   \
@@ -2376,10 +2453,12 @@ __kernel void KNAME(                                                            
   uint tw_u32 = (FIXED_CID == 2) ? 24u : ((FIXED_CID == 3) ? 28u : fitq2_tile_words(cid));    \
   float s_scale = (FIXED_CID == 2) ? FITQ2_SYAV_SCALE_S4                                      \
                 : (FIXED_CID == 3) ? FITQ2_T3P5_SCALE_S4                                      \
-                                   : ((cid == 3) ? FITQ2_T3P5_SCALE_S4 : FITQ2_SYAV_SCALE_S4);\
+                                   : ((cid == 3) ? FITQ2_T3P5_SCALE_S4                        \
+                                                 : ((cid == 4) ? FITQ2_T1P5_SCALE_S4 : FITQ2_SYAV_SCALE_S4)); \
   float s_bias  = (FIXED_CID == 2) ? FITQ2_SYAV_BIAS_S4                                       \
                 : (FIXED_CID == 3) ? FITQ2_T3P5_BIAS_S4                                       \
-                                   : ((cid == 3) ? FITQ2_T3P5_BIAS_S4 : FITQ2_SYAV_BIAS_S4);  \
+                                   : ((cid == 3) ? FITQ2_T3P5_BIAS_S4                         \
+                                                 : ((cid == 4) ? FITQ2_T1P5_BIAS_S4 : FITQ2_SYAV_BIAS_S4)); \
   size_t row_stride = (size_t)(K_pad >> 4) * (size_t)tw_u32;                                  \
   __global const uint* rt = valid_n ? (tiles + (size_t)tr * row_stride) : 0;                  \
   __global const uint* x_u32 = (__global const uint*)x_q4;                                    \
@@ -2541,10 +2620,12 @@ __kernel void KNAME(                                                            
   uint tw_u32 = (FIXED_CID == 2) ? 24u : ((FIXED_CID == 3) ? 28u : fitq2_tile_words(cid));    \
   float s_scale = (FIXED_CID == 2) ? FITQ2_SYAV_SCALE_S4                                      \
                 : (FIXED_CID == 3) ? FITQ2_T3P5_SCALE_S4                                      \
-                                   : ((cid == 3) ? FITQ2_T3P5_SCALE_S4 : FITQ2_SYAV_SCALE_S4);\
+                                   : ((cid == 3) ? FITQ2_T3P5_SCALE_S4                        \
+                                                 : ((cid == 4) ? FITQ2_T1P5_SCALE_S4 : FITQ2_SYAV_SCALE_S4)); \
   float s_bias  = (FIXED_CID == 2) ? FITQ2_SYAV_BIAS_S4                                       \
                 : (FIXED_CID == 3) ? FITQ2_T3P5_BIAS_S4                                       \
-                                   : ((cid == 3) ? FITQ2_T3P5_BIAS_S4 : FITQ2_SYAV_BIAS_S4);  \
+                                   : ((cid == 3) ? FITQ2_T3P5_BIAS_S4                         \
+                                                 : ((cid == 4) ? FITQ2_T1P5_BIAS_S4 : FITQ2_SYAV_BIAS_S4)); \
   size_t row_stride = (size_t)(K_pad >> 4) * (size_t)tw_u32;                                  \
   __global const uint* rt = valid_n ? (tiles + (size_t)tr * row_stride) : 0;                  \
   __global const uint* x_u32 = (__global const uint*)x_q4;                                    \
@@ -3452,7 +3533,7 @@ __kernel void KNAME(                                                            
       FITQ2_KS_EVAL_LOOP_EX(M_TILES, 0, 1, FITQ2_LD_T3P5, FITQ2_ST_T3P5, Fitq2KSupT3p5, 28u, FITQ2_DC_T3P5, 0, 1); \
     } else {                                                                                  \
       Fitq2WinParams wp = fitq2_make_win_params_cid(cid, (uint)lane);                         \
-      FITQ2_KS_EVAL_LOOP_EX(M_TILES, 0, 1, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3), 1); \
+      FITQ2_KS_EVAL_LOOP_EX(M_TILES, 0, 1, FITQ2_LD_GEN, FITQ2_ST_GEN, Fitq2KSupT3p5, tw_u32, FITQ2_DC_GEN, (cid != 3 && cid != 4), 1); \
     }                                                                                         \
     int out_n = (tr << 4) + lane;                                                             \
     if (out_n < N) {                                                                          \

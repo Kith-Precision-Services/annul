@@ -7197,7 +7197,7 @@ void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
     for (int i = 0; i < 128; ++i) p[i] *= s;
   };
 
-  // Test all 4 code_ids (0=t2, 1=t2p5, 2=t3, 3=t3p5) with non-aligned N tail (logical_N=100, N_pad=112)
+  // Test all 5 code_ids (0=t2, 1=t2p5, 2=t3, 3=t3p5, 4=t1p5) with non-aligned N tail (logical_N=100, N_pad=112)
   // and K=256 across M=1, 7, 8, 16, 31, 32, 64, 128 plus Split-K, strided dst_col_off, and add_mode=1!
   DetRng rng(20261225ull);
   const int32_t N_pad = 112;
@@ -7235,7 +7235,7 @@ void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
   PrepArgs pa{bx.gpu_addr, bsuh.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, maxM, K, K};
   run_k(k_prep, &pa, sizeof(pa), ((K >> 7) + 7) / 8, maxM, 1, 256);
 
-  for (uint8_t cid = 0u; cid <= 3u; ++cid) {
+  for (uint8_t cid = 0u; cid <= 4u; ++cid) {
     const uint32_t tw = muse_fitq2::expected_tile_words(cid);
     muse_fitq2::Fitq2TensorHeader h{};
     h.magic[0] = 'F'; h.magic[1] = 'T'; h.magic[2] = 'Q'; h.magic[3] = '2';
@@ -7246,8 +7246,9 @@ void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
     h.rows = static_cast<uint32_t>(N_pad);
     h.cols = static_cast<uint32_t>(K);
     h.tile_words = tw;
-    h.unit_f32 = (cid == 3u) ? muse_fitq2::kUnitT3P5 : muse_fitq2::kUnitT3;
-    h.centre_f32 = (cid == 3u) ? muse_fitq2::kSplitT3P5Centre : muse_fitq2::kSyAvCentre;
+    h.unit_f32 = (cid == 3u) ? muse_fitq2::kUnitT3P5 : (cid == 4u) ? muse_fitq2::kUnitT1P5 : muse_fitq2::kUnitT3;
+    h.centre_f32 = (cid == 3u) ? muse_fitq2::kSplitT3P5Centre
+                               : (cid == 4u) ? muse_fitq2::kSplitT1P5Centre : muse_fitq2::kSyAvCentre;
 
     std::vector<uint32_t> tiles(static_cast<size_t>(N_pad / 16) * (K / 16) * tw);
     for (auto& w : tiles) w = static_cast<uint32_t>(rng.next_u64());
@@ -7370,6 +7371,98 @@ void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
     dev.free_shared(bsc);
   }
 
+  // 2b. Verify legacy Metal wmma16, wmma32_regb, gemv_m1_pair, and (if present) MPP INT8 on T1p5 (cid=4)
+  {
+    const auto* k_wmma16 = must_resolve("k_muse_fitq2_wmma16");
+    const auto* k_wmma32 = must_resolve("k_muse_fitq2_wmma32_regb");
+    const auto* k_pair1 = must_resolve("k_muse_fitq2_gemv_m1_pair");
+    const catalyst_metal::MetalKernelInfo* k_mpp16 = nullptr;
+    {
+      std::string mpp_err;
+      (void)mod.resolve("k_muse_fitq2_mpp_i8_tg_m16", k_mpp16, mpp_err);
+    }
+    const uint8_t cid = 4u;
+    const uint32_t tw = muse_fitq2::expected_tile_words(cid);
+    assert(tw == 12u);
+    muse_fitq2::Fitq2TensorHeader h{};
+    h.magic[0] = 'F'; h.magic[1] = 'T'; h.magic[2] = 'Q'; h.magic[3] = '2';
+    h.code_id = cid; h.kS = 6u; h.L = 24u;
+    h.flags = muse_fitq2::kFitq2FlagHasSuhHad128;
+    h.rows = static_cast<uint32_t>(N_pad); h.cols = static_cast<uint32_t>(K);
+    h.tile_words = tw; h.unit_f32 = muse_fitq2::kUnitT1P5; h.centre_f32 = muse_fitq2::kSplitT1P5Centre;
+    std::vector<uint32_t> tiles(static_cast<size_t>(N_pad / 16) * (K / 16) * tw);
+    for (auto& w : tiles) w = static_cast<uint32_t>(rng.next_u64());
+    std::vector<float> s_eff(N_pad);
+    for (int32_t i = 0; i < N_pad; ++i) s_eff[i] = 0.006f + 0.0015f * static_cast<float>(i % 7);
+    std::vector<float> w_rot(static_cast<size_t>(N_log) * K, 0.0f);
+    for (int32_t tr = 0; tr < N_pad / 16; ++tr) {
+      for (int32_t tc = 0; tc < K / 16; ++tc) {
+        float tile[256];
+        muse_fitq2::decode_tile_f32_host(
+            h, tiles.data() + (static_cast<size_t>(tr) * (K / 16) + tc) * tw,
+            s_eff.data() + tr * 16, tile);
+        for (int r = 0; r < 16; ++r) {
+          const int gr = tr * 16 + r;
+          if (gr >= N_log) continue;
+          for (int c = 0; c < 16; ++c) w_rot[static_cast<size_t>(gr) * K + (tc * 16 + c)] = tile[r * 16 + c];
+        }
+      }
+    }
+    std::vector<float> y_ref(static_cast<size_t>(32) * N_log, 0.0f);
+    for (int32_t m = 0; m < 32; ++m) {
+      for (int32_t n = 0; n < N_log; ++n) {
+        double acc = 0.0;
+        for (int32_t c = 0; c < K; ++c) acc += xr[m * K + c] * w_rot[n * K + c];
+        y_ref[m * N_log + n] = static_cast<float>(acc);
+      }
+    }
+    catalyst_metal::MetalUmaAlloc bt{}, bsc{};
+    assert(dev.alloc_shared(tiles.size() * 4u, bt, err));
+    assert(dev.alloc_shared(s_eff.size() * 4u, bsc, err));
+    std::memcpy(bt.host_ptr, tiles.data(), tiles.size() * 4u);
+    std::memcpy(bsc.host_ptr, s_eff.data(), s_eff.size() * 4u);
+
+    auto check_mm = [&](const catalyst_metal::MetalKernelInfo* ki, int32_t M_cur, int32_t N_arg,
+                        uint32_t gx, uint32_t gy, uint32_t bx_t) {
+      std::memset(by.host_ptr, 0, by.size);
+      MmArgs ma{bt.gpu_addr, bsc.gpu_addr, bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr,
+                M_cur, N_arg, K, dst_off, dst_stride, cid, 0};
+      run_k(ki, &ma, sizeof(ma), gx, gy, 1, bx_t);
+      std::vector<float> got(static_cast<size_t>(M_cur) * N_log), ref(static_cast<size_t>(M_cur) * N_log);
+      const auto* y_ptr = static_cast<const float*>(by.host_ptr);
+      for (int32_t m = 0; m < M_cur; ++m) {
+        for (int32_t n = 0; n < N_log; ++n) {
+          got[m * N_log + n] = y_ptr[m * dst_stride + dst_off + n];
+          ref[m * N_log + n] = y_ref[m * N_log + n];
+        }
+      }
+      assert(vec_cosine_f32(got, ref) > 0.9999);
+    };
+    check_mm(k_wmma16, 16, N_pad, static_cast<uint32_t>((N_pad + 63) / 64), 1, 128);
+    check_mm(k_wmma32, 32, N_pad, static_cast<uint32_t>((N_pad + 63) / 64), 1, 256);
+    if (k_mpp16 != nullptr) {
+      check_mm(k_mpp16, 16, N_log, static_cast<uint32_t>((N_log + 63) / 64), 1, 128);
+    }
+
+    struct GemvPairArgs {
+      uint64_t t0, sc0, t1, sc1, xq, xd, y;
+      int32_t N0, N1, K_pad, dcol0, dcol1, cid0, cid1;
+    };
+    std::memset(by.host_ptr, 0, by.size);
+    GemvPairArgs pa_pair{bt.gpu_addr, bsc.gpu_addr, bt.gpu_addr, bsc.gpu_addr,
+                         bxq.gpu_addr, bxd.gpu_addr, by.gpu_addr,
+                         N_log, N_log, K, 0, N_log, 4, 4};
+    run_k(k_pair1, &pa_pair, sizeof(pa_pair), static_cast<uint32_t>((N_log + 15) / 16 * 2), 1, 1, 128);
+    const auto* y_ptr = static_cast<const float*>(by.host_ptr);
+    std::vector<float> got0(y_ptr, y_ptr + N_log), got1(y_ptr + N_log, y_ptr + 2 * N_log);
+    std::vector<float> ref0(y_ref.begin(), y_ref.begin() + N_log);
+    assert(vec_cosine_f32(got0, ref0) > 0.9999);
+    assert(vec_cosine_f32(got1, ref0) > 0.9999);
+
+    dev.free_shared(bt);
+    dev.free_shared(bsc);
+  }
+
   // 3. Fused M=1 t3 MLP (k_muse_fitq2_t3_mlp_gu_swiglu_m1) parity check (H=128, K=256)
   {
     const int32_t H = 128;
@@ -7479,7 +7572,7 @@ void run_metal_fitq2_sg_tg_parity_test(const char* hsaco_env) {
   for (auto* b : {&bsuh, &bx, &bxq, &bxd, &by, &bpart}) dev.free_shared(*b);
   mod.unload();
   dev.shutdown();
-  std::printf("[Metal-FITQ2-SG-TG] PASS: sg_tg_m8/m16/m32/m64/m128x64 (code_id 0..3, tails, strided, add, splitK) + gemv_m1 + mlp_m1 + q8_wmma32/64\n");
+  std::printf("[Metal-FITQ2-SG-TG] PASS: sg_tg_m8/m16/m32/m64/m128x64 (code_id 0..4, tails, strided, add, splitK) + gemv_m1 + wmma16/32 + mlp_m1 + q8_wmma32/64\n");
 #else
   (void)hsaco_env;
 #endif
@@ -9053,6 +9146,253 @@ void run_metal_mxfp4_gemv_precision_test(const char* hsaco_env) {
 #endif
 }
 
+void run_t1p5_q40_mouth_mixa_e2e_test(const char* hsaco_env) {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_test_muse_t1p5_q40_mouth";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir);
+
+  const int32_t D = 256, H = 512, V = 64, qdim = 16 * 128, kvdim = 128, n_layers = 4;
+  {
+    std::ofstream cfg(tmp_dir / "config.json");
+    cfg << R"({
+      "text_config": {
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "vocab_size": 64,
+        "sliding_window": 8,
+        "rms_norm_eps": 1e-5,
+        "post_norm_eps": 1e-8,
+        "qk_scale_factor": 3.87,
+        "output_multiplier": 0.25,
+        "final_logit_softcapping": 20.0,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "rope_parameters": {
+          "sliding_attention": {"rope_theta": 500000.0},
+          "full_attention": {"rope_theta": 0.0}
+        }
+      }
+    })";
+    assert(cfg.good());
+  }
+
+  DetRng rng(0x202612264015ull);
+  struct Entry {
+    std::string name;
+    std::vector<uint64_t> ne;
+    uint32_t gguf_type = 0u;
+    std::vector<uint8_t> data;
+  };
+  std::vector<Entry> entries;
+
+  auto add_norm = [&](const std::string& name, float v) {
+    Entry e{};
+    e.name = name;
+    e.ne = {static_cast<uint64_t>(D)};
+    e.gguf_type = muse_exl3::kGgufTypeF32;
+    e.data.resize(static_cast<size_t>(D) * 4u);
+    auto* p = reinterpret_cast<float*>(e.data.data());
+    for (int32_t i = 0; i < D; ++i) p[i] = v;
+    entries.push_back(std::move(e));
+  };
+  auto make_q4_0_mat = [&](int32_t rows, int32_t cols, uint16_t d_h) {
+    const size_t nblk = static_cast<size_t>(cols) / 32u;
+    std::vector<uint8_t> buf(static_cast<size_t>(rows) * nblk * 18u, 0u);
+    for (int32_t r = 0; r < rows; ++r) {
+      for (size_t b = 0; b < nblk; ++b) {
+        uint8_t* blk = buf.data() + (static_cast<size_t>(r) * nblk + b) * 18u;
+        std::memcpy(blk, &d_h, 2u);
+        for (size_t j = 0; j < 16u; ++j) {
+          blk[2u + j] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        }
+      }
+    }
+    return buf;
+  };
+  auto make_q8_0_mat = [&](int32_t rows, int32_t cols, uint16_t d_h) {
+    const size_t nblk = static_cast<size_t>(cols) / 32u;
+    std::vector<uint8_t> buf(static_cast<size_t>(rows) * nblk * 34u, 0u);
+    for (int32_t r = 0; r < rows; ++r) {
+      for (size_t b = 0; b < nblk; ++b) {
+        uint8_t* blk = buf.data() + (static_cast<size_t>(r) * nblk + b) * 34u;
+        std::memcpy(blk, &d_h, 2u);
+        for (size_t j = 0; j < 32u; ++j) {
+          blk[2u + j] = static_cast<uint8_t>(static_cast<int8_t>((rng.next_u64() % 127u) - 63));
+        }
+      }
+    }
+    return buf;
+  };
+  auto make_t1p5_blob = [&](int32_t rows, int32_t cols, float sc,
+                            const std::vector<uint8_t>* shared_suh = nullptr) {
+    muse_fitq2::Fitq2TensorHeader h{};
+    std::memcpy(h.magic, "FTQ2", 4u);
+    h.code_id = static_cast<uint8_t>(muse_fitq2::Fitq2CodeId::T1P5);
+    h.kS = 6u; h.L = 24u;
+    h.flags = muse_fitq2::kFitq2FlagHasSuhHad128;
+    h.rows = static_cast<uint32_t>(rows);
+    h.cols = static_cast<uint32_t>(cols);
+    h.tile_words = 12u;
+    h.unit_f32 = muse_fitq2::kUnitT1P5;
+    h.centre_f32 = muse_fitq2::kSplitT1P5Centre;
+    const size_t tiles_b = (static_cast<size_t>(rows) / 16u) * (static_cast<size_t>(cols) / 16u) * 12u * 4u;
+    const size_t scales_off = ((32u + tiles_b) + 31u) & ~size_t{31u};
+    const size_t scales_b = static_cast<size_t>(rows) * sizeof(float);
+    const size_t suh_off = scales_off + scales_b;
+    const size_t suh_b = static_cast<size_t>(cols) / 8u;
+    std::vector<uint8_t> blob(suh_off + suh_b, 0u);
+    std::memcpy(blob.data(), &h, sizeof(h));
+    auto* tw = reinterpret_cast<uint32_t*>(blob.data() + 32u);
+    for (size_t i = 0; i < tiles_b / 4u; ++i) tw[i] = static_cast<uint32_t>(rng.next_u64());
+    auto* scp = reinterpret_cast<float*>(blob.data() + scales_off);
+    for (int32_t r = 0; r < rows; ++r) scp[r] = sc;
+    if (shared_suh != nullptr) {
+      std::memcpy(blob.data() + suh_off, shared_suh->data(), suh_b);
+    } else {
+      for (size_t i = 0; i < suh_b; ++i) blob[suh_off + i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    }
+    muse_fitq2::Fitq2TensorHeader chk{};
+    muse_fitq2::Fitq2BlobLayout lay{};
+    assert(muse_fitq2::parse_fitq2_header(blob.data(), blob.size(), chk, lay));
+    return blob;
+  };
+
+  // Q4_0 mouth tensors (256-padded cols = 256, rows = V)
+  const auto emb_q4 = make_q4_0_mat(V, D, 0x2C00u);  // d = 0.0625
+  const auto out_q4 = make_q4_0_mat(V, D, 0x2800u);  // d = 0.03125
+  entries.push_back({"token_embd.weight", {static_cast<uint64_t>(D), static_cast<uint64_t>(V)},
+                     muse_exl3::kGgufTypeQ4_0, emb_q4});
+  add_norm("output_norm.weight", 1.0f);
+  entries.push_back({"output.weight", {static_cast<uint64_t>(D), static_cast<uint64_t>(V)},
+                     muse_exl3::kGgufTypeQ4_0, out_q4});
+
+  for (int32_t l = 0; l < n_layers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    add_norm(p + "attn_norm.weight", 1.02f);
+    add_norm(p + "post_attention_norm.weight", 1.01f);
+    add_norm(p + "ffn_norm.weight", 1.02f);
+    add_norm(p + "post_ffw_norm.weight", 1.01f);
+    std::vector<uint8_t> suh_a(static_cast<size_t>(D) / 8u);
+    std::vector<uint8_t> suh_f(static_cast<size_t>(D) / 8u);
+    for (auto& b : suh_a) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    for (auto& b : suh_f) b = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    auto add_ftq = [&](const std::string& n, int32_t r, int32_t c, float sc,
+                       const std::vector<uint8_t>* sh = nullptr) {
+      auto bl = make_t1p5_blob(r, c, sc, sh);
+      entries.push_back({n, {static_cast<uint64_t>(bl.size())}, muse_exl3::kGgufTypeI8, std::move(bl)});
+    };
+    add_ftq(p + "attn_q.weight", qdim, D, 0.02f, &suh_a);
+    add_ftq(p + "attn_gate.weight", qdim, D, 0.02f, &suh_a);
+    entries.push_back({p + "attn_k.weight", {static_cast<uint64_t>(D), static_cast<uint64_t>(kvdim)},
+                       muse_exl3::kGgufTypeQ8_0, make_q8_0_mat(kvdim, D, 0x2400u)});
+    entries.push_back({p + "attn_v.weight", {static_cast<uint64_t>(D), static_cast<uint64_t>(kvdim)},
+                       muse_exl3::kGgufTypeQ8_0, make_q8_0_mat(kvdim, D, 0x2400u)});
+    add_ftq(p + "attn_output.weight", D, qdim, 0.015f);
+    add_ftq(p + "ffn_gate.weight", H, D, 0.02f, &suh_f);
+    add_ftq(p + "ffn_up.weight", H, D, 0.02f, &suh_f);
+    add_ftq(p + "ffn_down.weight", D, H, 0.015f);
+  }
+
+  std::vector<uint8_t> gguf;
+  auto push_bytes = [&](const void* ptr, size_t n) {
+    const auto* bp = static_cast<const uint8_t*>(ptr);
+    gguf.insert(gguf.end(), bp, bp + n);
+  };
+  auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4u); };
+  auto push_u64 = [&](uint64_t v) { push_bytes(&v, 8u); };
+  auto push_str = [&](const std::string& s) { push_u64(s.size()); push_bytes(s.data(), s.size()); };
+  auto align32 = [](size_t v) { return (v + 31u) & ~size_t{31u}; };
+  push_bytes("GGUF", 4u);
+  push_u32(3u);
+  push_u64(entries.size());
+  push_u64(0u);
+  std::vector<uint64_t> rel(entries.size(), 0u);
+  size_t cur = 0u;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    cur = align32(cur);
+    rel[i] = cur;
+    cur += entries[i].data.size();
+  }
+  for (size_t i = 0; i < entries.size(); ++i) {
+    push_str(entries[i].name);
+    push_u32(static_cast<uint32_t>(entries[i].ne.size()));
+    for (uint64_t dim : entries[i].ne) push_u64(dim);
+    push_u32(entries[i].gguf_type);
+    push_u64(rel[i]);
+  }
+  const size_t data_base = align32(gguf.size());
+  gguf.resize(data_base, 0u);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    gguf.resize(data_base + static_cast<size_t>(rel[i]), 0u);
+    push_bytes(entries[i].data.data(), entries[i].data.size());
+  }
+  {
+    std::ofstream gf(tmp_dir / "model.mixa.gguf", std::ios::binary | std::ios::trunc);
+    gf.write(reinterpret_cast<const char*>(gguf.data()), static_cast<std::streamsize>(gguf.size()));
+    assert(gf.good());
+  }
+
+  auto run_mode = [&](MuseEmbedOffloadMode emb_mode, std::vector<float>& out_logits) {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_ctx = 64;
+    opts.max_batch = 16;
+    opts.max_slots = 2;
+    opts.elastic_kv = true;
+    opts.use_graphs = false;
+    opts.weight_mode = MuseWeightMode::MixA;
+    opts.mixa_gguf_path = (tmp_dir / "model.mixa.gguf").string();
+    opts.embed_offload = emb_mode;
+    if (hsaco_env && hsaco_env[0] != '\0') opts.hsaco_path = hsaco_env;
+    std::string err;
+    if (!eng.init(opts, err) || !eng.load_model_dir(tmp_dir, err)) {
+      std::fprintf(stderr, "[T1p5+Q4_0 E2E] load failed: %s\n", err.c_str());
+      std::abort();
+    }
+    // Verify read_token_embedding_f32() matches exact Q4_0 dequantization!
+    std::vector<float> emb_got(static_cast<size_t>(D), 0.0f);
+    std::vector<float> emb_ref(static_cast<size_t>(D), 0.0f);
+    assert(eng.read_token_embedding_f32(11, emb_got));
+    const size_t row_b = (static_cast<size_t>(D) / 32u) * 18u;
+    muse_exl3::dequant_gguf_q4_0_row(emb_q4.data() + 11u * row_b, static_cast<size_t>(D), emb_ref.data());
+    assert(vec_cosine_f32(emb_got, emb_ref) > 0.9995);
+
+    // Run 6-token prefill + 1-token decode!
+    const std::vector<int32_t> prompt = {1, 7, 11, 23, 31, 42};
+    std::vector<float> logits_p;
+    int32_t next_tok = -1;
+    assert(eng.prefill_slot(0, prompt, next_tok, &logits_p, err));
+    assert(next_tok >= 0 && next_tok < V && static_cast<int32_t>(logits_p.size()) == V);
+    for (float v : logits_p) assert(std::isfinite(v));
+
+    std::vector<int32_t> slots = {0};
+    std::vector<int32_t> toks = {next_tok};
+    std::vector<int32_t> dec_toks;
+    out_logits.clear();
+    assert(eng.decode_slots_batch(slots, toks, dec_toks, &out_logits, err));
+    assert(dec_toks.size() == 1u && dec_toks[0] >= 0 && dec_toks[0] < V &&
+           static_cast<int32_t>(out_logits.size()) == V);
+    for (float v : out_logits) assert(std::isfinite(v));
+    eng.shutdown();
+  };
+
+  std::vector<float> logits_vram, logits_host;
+  run_mode(MuseEmbedOffloadMode::Gpu, logits_vram);
+  run_mode(MuseEmbedOffloadMode::Host, logits_host);
+  assert(vec_cosine_f32(logits_vram, logits_host) > 0.99999);
+  for (int32_t i = 0; i < V; ++i) assert(std::fabs(logits_vram[i] - logits_host[i]) < 1e-5f);
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::printf("[PASS] Mix-A T1p5 (code_id=4) + Q4_0 mouth E2E (VRAM + Host embed offload)\n");
+#else
+  (void)hsaco_env;
+#endif
+}
+
 int main() {
   MuseGlimmerArchConfig arch{};
   std::vector<uint8_t> blob;
@@ -9085,6 +9425,7 @@ int main() {
   run_tap_attn_tiled_bf16_test(hsaco_env);
   run_dflash2_tq4_swa_kv_test(hsaco_env);
   run_metal_fitq2_sg_tg_parity_test(hsaco_env);
+  run_t1p5_q40_mouth_mixa_e2e_test(hsaco_env);
   run_metal_vision_parity_test(hsaco_env);
   run_metal_solospec_bf16_path_parity_test(hsaco_env);
   run_metal_lora_parity_test(hsaco_env);

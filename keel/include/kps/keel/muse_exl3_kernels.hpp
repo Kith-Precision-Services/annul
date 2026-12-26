@@ -56,6 +56,7 @@ inline constexpr size_t kExl3Cb12I8ScaleOffsetF2 = kExl3Cb12I8x2OffsetF2 + (kExl
 
 inline constexpr uint32_t kGgufTypeF32 = 0u;
 inline constexpr uint32_t kGgufTypeF16 = 1u;
+inline constexpr uint32_t kGgufTypeQ4_0 = 2u;
 inline constexpr uint32_t kGgufTypeQ8_0 = 8u;
 inline constexpr uint32_t kGgufTypeQ6_K = 14u;
 inline constexpr uint32_t kGgufTypeI8 = 24u;
@@ -581,6 +582,7 @@ class MixAGgufFile {
     switch (t) {
       case kGgufTypeF32:  blk_elems = 1u;   blk_bytes = 4u;   return true;
       case kGgufTypeF16:  blk_elems = 1u;   blk_bytes = 2u;   return true;
+      case kGgufTypeQ4_0: blk_elems = 32u;  blk_bytes = 18u;  return true;
       case kGgufTypeQ8_0: blk_elems = 32u;  blk_bytes = 34u;  return true;
       case kGgufTypeQ6_K: blk_elems = 256u; blk_bytes = 210u; return true;
       case kGgufTypeI8:   blk_elems = 1u;   blk_bytes = 1u;   return true;
@@ -765,6 +767,23 @@ class MixAGgufFile {
   float f = 0.0f;
   std::memcpy(&f, &u, sizeof(float));
   return f;
+}
+
+inline void dequant_gguf_q4_0_row(const uint8_t* row_raw, size_t padded_cols, float* out_f32) noexcept {
+  const size_t nblk = padded_cols / 32u;
+  for (size_t b = 0; b < nblk; ++b) {
+    const uint8_t* blk = row_raw + b * 18u;
+    uint16_t d_h = 0;
+    std::memcpy(&d_h, blk, 2u);
+    const float d = host_f16_to_f32(d_h);
+    const uint8_t* qs = blk + 2u;
+    float* y = out_f32 + b * 32u;
+    for (size_t j = 0; j < 16u; ++j) {
+      const uint8_t byte = qs[j];
+      y[j]       = d * static_cast<float>(static_cast<int32_t>(byte & 0x0Fu) - 8);
+      y[j + 16u] = d * static_cast<float>(static_cast<int32_t>(byte >> 4u) - 8);
+    }
+  }
 }
 
 inline void dequant_gguf_q6_k_row(const uint8_t* row_raw, size_t padded_cols, float* out_f32) noexcept {
