@@ -567,9 +567,10 @@ enum class PpLoopOwnership : uint8_t {
       adaptive_early_exit ? std::min<int32_t>(loop_passes * 10, eff_min_passes * 10 + 4)
                           : (loop_passes * 10);
   const int32_t ctrl_tenths =
-      has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2) / 10) : 0;
+      has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2 + 5) / 10) : 0;
   const int32_t loop_layer_weight = has_loop ? (eff_passes_tenths + ctrl_tenths) : 10;
-  const int32_t tail_extra = has_loop ? (has_dflash2 ? 40 : 30) : (has_dflash2 ? 20 : 0);
+  const int32_t tail_extra =
+      has_loop ? (has_dflash2 ? (adaptive_early_exit ? 95 : 40) : 30) : (has_dflash2 ? 20 : 0);
 
   // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
@@ -821,8 +822,8 @@ struct MusePpDFlash2CohortPlan {
 // yield <1 token per trunk GEMM row while pure batched AR yields 1.0 token/row with zero
 // draft/compact overhead. Defined once here and composed by serve + tests.
 struct SpecCrossoverPolicy {
-  int32_t spec_min_verify_nodes = 0;  // 0 = auto (4 single-GPU, 5 PP); >=2 explicit floor
-  int32_t pp_spec_max_conc = -1;      // -1 = auto (24 on PP); 0 = uncapped; >0 explicit cap
+  int32_t spec_min_verify_nodes = 0;  // 0 = auto (2); >=2 explicit floor
+  int32_t pp_spec_max_conc = -1;      // -1 = auto (0 / uncapped on PP); >0 explicit cap
 };
 
 struct SpecCrossoverDecision {
@@ -839,9 +840,9 @@ struct SpecCrossoverDecision {
   SpecCrossoverDecision d{};
   d.effective_min_verify_nodes = (policy.spec_min_verify_nodes > 0)
       ? ((policy.spec_min_verify_nodes < 2) ? 2 : policy.spec_min_verify_nodes)
-      : (pp_active ? 5 : 4);
+      : 2;
   if (pp_active) {
-    d.effective_pp_max_conc = (policy.pp_spec_max_conc < 0) ? 24 : policy.pp_spec_max_conc;
+    d.effective_pp_max_conc = (policy.pp_spec_max_conc < 0) ? 0 : policy.pp_spec_max_conc;
   }
   const bool conc_ok =
       !pp_active || (d.effective_pp_max_conc == 0) || (active_streams <= d.effective_pp_max_conc);

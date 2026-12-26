@@ -284,15 +284,14 @@ int main() {
     assert(classify_pp_loop_span(32, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
 
     // 52 layers, 3 stages, loop [24,28) passes=4 + DFlash-2 + adaptive early-exit (min=2, eps=0.05):
-    // Realistic blended 2.4 passes + ctrl (w=26) + Stage 2 LM/shortlist/DF2 tail (40):
-    // balances Stage 0 (210) / Stage 1 (100 + 4*26 = 204) / Stage 2 (170 + 40 = 210) -> {21, 14, 17}.
-    // Also shifts full-KV layer L35 off Stage 1 onto Stage 2 (5/6/5 vs 5/7/4) and cuts Stage 1 prefill 27 -> 26.
+    // Realistic blended 2.4 passes + ctrl (w=27) + Stage 2 LM/shortlist/DF2 tail (95):
+    // balances Stage 0 (230) / Stage 1 (120 + 4*27 = 228) / Stage 2 (130 + 95 = 225) -> {23, 16, 13}.
     assert(compute_visit_weighted_pp_layers(
         52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
-    assert((auto_layers == std::vector<int32_t>{21, 14, 17}));
-    assert(classify_pp_loop_span(0, 21, 24, 28, 4, &aerr) == PpLoopOwnership::None);
-    assert(classify_pp_loop_span(21, 35, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
-    assert(classify_pp_loop_span(35, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+    assert((auto_layers == std::vector<int32_t>{23, 16, 13}));
+    assert(classify_pp_loop_span(0, 23, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(23, 39, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(39, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
 
     // 52 layers, 3 stages, loop [24,28) passes=4, no DFlash-2 (AR), adaptive early-exit (min=2, eps=0.05):
     // Stage 2 still receives LM-head+shortlist weight (30) so it is not starved; Stage 1 owns [24,28).
@@ -305,7 +304,7 @@ int main() {
 
     // loop_min_passes == 1 clamps to eff_min_passes == 2 (matching runtime early-exit floor):
     // - loop_passes == 2: eff_min_passes == loop_passes -> non-adaptive (same split as eps == 0).
-    // - loop_passes == 4: eff_min_passes == 2 -> adaptive {21, 14, 17}.
+    // - loop_passes == 4: eff_min_passes == 2 -> adaptive {23, 16, 13}.
     std::vector<int32_t> p2_nonadapt, p2_eps;
     assert(compute_visit_weighted_pp_layers(
         52, 3, 24, 28, 2, p2_nonadapt, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/0, /*loop_exit_eps=*/0.0f));
@@ -314,7 +313,7 @@ int main() {
     assert(p2_eps == p2_nonadapt);
     assert(compute_visit_weighted_pp_layers(
         52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/1, /*loop_exit_eps=*/0.05f));
-    assert((auto_layers == std::vector<int32_t>{21, 14, 17}));
+    assert((auto_layers == std::vector<int32_t>{23, 16, 13}));
 
     // 52 layers, 3 stages, no loop + DFlash-2 on Stage 2 -> {18, 18, 16} (180 / 180 / 180).
     assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
@@ -669,57 +668,54 @@ int main() {
   {
     using namespace kps::keel::muse_tree;
 
-    // Single-GPU defaults: auto min_verify_nodes = 4 (V_b <= 3 crosses over to pure AR).
+    // Single-GPU defaults: auto min_verify_nodes = 2 (DFlash-2 stays speculative whenever V_b >= 2).
     const SpecCrossoverPolicy def_pol{};
     {
-      const auto d16 = evaluate_dflash2_spec_crossover(
-          16, plan_batched_tree_layout(16, 64, 64).per_stream_nodes, /*pp=*/false, def_pol);
-      assert(d16.allow_tree_spec && d16.effective_min_verify_nodes == 4 && d16.effective_pp_max_conc == 0);
+      for (int32_t c : {16, 24, 32}) {
+        const auto d = evaluate_dflash2_spec_crossover(
+            c, plan_batched_tree_layout(c, 64, 64).per_stream_nodes, /*pp=*/false, def_pol);
+        assert(d.allow_tree_spec && d.effective_min_verify_nodes == 2 && d.effective_pp_max_conc == 0);
+      }
 
-      // Single-GPU C=24 & C=32 at vb=64 have V_b=2 -> must cross over to batched AR!
-      const auto d24 = evaluate_dflash2_spec_crossover(
-          24, plan_batched_tree_layout(24, 64, 64).per_stream_nodes, /*pp=*/false, def_pol);
-      assert(!d24.allow_tree_spec);
-      const auto d32 = evaluate_dflash2_spec_crossover(
-          32, plan_batched_tree_layout(32, 64, 64).per_stream_nodes, /*pp=*/false, def_pol);
-      assert(!d32.allow_tree_spec);
-
-      // Single-GPU C=32 at vb=128 has V_b=4 -> stays speculative; C=48 has V_b=2 -> AR!
-      const auto d32_128 = evaluate_dflash2_spec_crossover(
-          32, plan_batched_tree_layout(32, 64, 128).per_stream_nodes, /*pp=*/false, def_pol);
-      assert(d32_128.allow_tree_spec);
-      const auto d48_128 = evaluate_dflash2_spec_crossover(
-          48, plan_batched_tree_layout(48, 64, 128).per_stream_nodes, /*pp=*/false, def_pol);
-      assert(!d48_128.allow_tree_spec);
-
-      // Explicit --spec-min-verify-nodes 2 restores legacy V_b=2 speculation.
-      const SpecCrossoverPolicy legacy_pol{2, 0};
+      // Opt-in --spec-min-verify-nodes 4 crosses over V_b=2 (C=24/32 @ vb=64, C=48 @ vb=128) to AR!
+      const SpecCrossoverPolicy opt_v4{4, 0};
       assert(evaluate_dflash2_spec_crossover(
-          32, plan_batched_tree_layout(32, 64, 64).per_stream_nodes, /*pp=*/false, legacy_pol).allow_tree_spec);
+          16, plan_batched_tree_layout(16, 64, 64).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          24, plan_batched_tree_layout(24, 64, 64).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          32, plan_batched_tree_layout(32, 64, 64).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(evaluate_dflash2_spec_crossover(
+          32, plan_batched_tree_layout(32, 64, 128).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          48, plan_batched_tree_layout(48, 64, 128).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
     }
 
-    // PP=3 defaults: auto min_verify_nodes = 5, auto pp_spec_max_conc = 24.
+    // PP=3 defaults: auto min_verify_nodes = 2, auto pp_spec_max_conc = 0 (uncapped!).
     {
-      for (int32_t c : {2, 8, 12, 16, 24}) {
+      for (int32_t c : {2, 8, 12, 16, 24, 32, 48, 64, 96}) {
         const auto plan = plan_pp_dflash2_cohorts(c, 3, 32, 64, 32);
         const auto d = evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, def_pol);
-        assert(d.allow_tree_spec && d.effective_min_verify_nodes == 5 && d.effective_pp_max_conc == 24);
+        assert(d.allow_tree_spec && d.effective_min_verify_nodes == 2 && d.effective_pp_max_conc == 0);
       }
-      // PP=3 C=32, 48, 64, 96 all cross over cleanly to zero-bubble K=3 AR!
+      // Explicit --pp-spec-max-conc 24 crosses over C > 24 to zero-bubble K=3 AR!
+      const SpecCrossoverPolicy cap24_pp{0, 24};
+      for (int32_t c : {2, 16, 24}) {
+        const auto plan = plan_pp_dflash2_cohorts(c, 3, 32, 64, 32);
+        assert(evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, cap24_pp).allow_tree_spec);
+      }
       for (int32_t c : {32, 48, 64, 96}) {
         const auto plan = plan_pp_dflash2_cohorts(c, 3, 32, 64, 32);
-        const auto d = evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, def_pol);
-        assert(!d.allow_tree_spec);
+        assert(!evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, cap24_pp).allow_tree_spec);
       }
-      // Uncapped PP concurrency (--pp-spec-max-conc 0) falls back strictly on V_b >= 5:
-      // C=32 (V_b=8) stays speculative, C=48 & C=64 (V_b=4) cross over to AR!
-      const SpecCrossoverPolicy uncapped_pp{0, 0};
+      // Explicit --spec-min-verify-nodes 5 keeps C=32 (V_b=8) speculative and drops C=48/64 (V_b=4) to AR!
+      const SpecCrossoverPolicy opt_v5_pp{5, 0};
       assert(evaluate_dflash2_spec_crossover(
-          32, plan_pp_dflash2_cohorts(32, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, uncapped_pp).allow_tree_spec);
+          32, plan_pp_dflash2_cohorts(32, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
       assert(!evaluate_dflash2_spec_crossover(
-          48, plan_pp_dflash2_cohorts(48, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, uncapped_pp).allow_tree_spec);
+          48, plan_pp_dflash2_cohorts(48, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
       assert(!evaluate_dflash2_spec_crossover(
-          64, plan_pp_dflash2_cohorts(64, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, uncapped_pp).allow_tree_spec);
+          64, plan_pp_dflash2_cohorts(64, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
     }
 
     // PP tail stage verify-first backpressure policy.

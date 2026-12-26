@@ -590,36 +590,39 @@ void test_adaptive_spec_crossover_regime_switching() {
   using namespace kps::keel::muse_pp;
   using namespace kps::keel::muse_tree;
 
-  // 1. Dynamic C=1 -> C=32 -> C=1 regime transitions on Single-GPU (vb=64) and PP=3 (vb=64).
+  // 1. Default policy keeps DFlash-2 speculative whenever V_b >= 2 (uncapped on PP),
+  //    while opt-in crossover flags ({4, 0} single-GPU, {5, 24} PP=3) cleanly switch regimes.
   const SpecCrossoverPolicy auto_pol{};
-  // Single-GPU trajectory: C=1 (solo path), C=8 (V_b=8 -> Tree), C=16 (V_b=4 -> Tree),
-  // C=32 (V_b=2 -> AR crossover!), C=48 (V_b=1 -> AR crossover!), C=8 (Tree resumed!), C=1 (solo).
   struct StepExpect {
     int32_t c;
     bool pp;
-    bool want_tree;
+    bool want_auto_tree;
+    bool want_optin_tree;
   };
   const std::vector<StepExpect> traj = {
-      {8,  false, true},
-      {16, false, true},
-      {32, false, false},
-      {48, false, false},
-      {16, false, true},
-      {8,  false, true},
-      {12, true,  true},
-      {24, true,  true},
-      {32, true,  false},
-      {48, true,  false},
-      {64, true,  false},
-      {24, true,  true},
-      {12, true,  true},
+      {8,  false, true,  true},
+      {16, false, true,  true},
+      {32, false, true,  false},
+      {48, false, false, false},  // V_b = 1 < 2 on single-GPU vb=64
+      {16, false, true,  true},
+      {8,  false, true,  true},
+      {12, true,  true,  true},
+      {24, true,  true,  true},
+      {32, true,  true,  false},
+      {48, true,  true,  false},
+      {64, true,  true,  false},
+      {24, true,  true,  true},
+      {12, true,  true,  true},
   };
   for (const auto& s : traj) {
     const int32_t vb = s.pp
         ? plan_pp_dflash2_cohorts(s.c, 3, 32, 64, 32).per_stream_nodes
         : plan_batched_tree_layout(s.c, 32, 64).per_stream_nodes;
-    const auto dec = evaluate_dflash2_spec_crossover(s.c, vb, s.pp, auto_pol);
-    assert(dec.allow_tree_spec == s.want_tree);
+    const auto dec_auto = evaluate_dflash2_spec_crossover(s.c, vb, s.pp, auto_pol);
+    assert(dec_auto.allow_tree_spec == s.want_auto_tree);
+    const SpecCrossoverPolicy optin_pol = s.pp ? SpecCrossoverPolicy{5, 24} : SpecCrossoverPolicy{4, 0};
+    const auto dec_optin = evaluate_dflash2_spec_crossover(s.c, vb, s.pp, optin_pol);
+    assert(dec_optin.allow_tree_spec == s.want_optin_tree);
   }
 
   // 2. DFlashFallback coherence across C=1 -> C=32 -> C=1 crossover:

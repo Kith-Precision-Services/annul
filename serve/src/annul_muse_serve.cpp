@@ -99,8 +99,8 @@ struct CliOptions {
   bool coupled_gumbel{true};
   bool mixed_tree = false;
   int32_t verify_bucket{0};
-  int32_t spec_min_verify_nodes{0};  // 0 = auto (4 single-GPU, 5 PP); 2..64 explicit floor
-  int32_t pp_spec_max_conc{-1};      // -1 = auto (24 on PP); 0 = uncapped; 1..128 explicit cap
+  int32_t spec_min_verify_nodes{0};  // 0 = auto (2); 2..64 explicit floor
+  int32_t pp_spec_max_conc{-1};      // -1 = auto (0 / uncapped on PP); 1..128 explicit cap
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8146};
@@ -219,8 +219,8 @@ void print_usage(const char* argv0) {
       << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
       << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64|128|256 (default: 0 = auto)\n"
-      << "  --spec-min-verify-nodes <N>  Min per-stream tree nodes before batched-AR crossover (0=auto: 4 single-GPU, 5 PP; 2..64)\n"
-      << "  --pp-spec-max-conc <C>       Max active PP decode streams for DFlash-2 tree spec (-1=auto: 24; 0=uncapped; 1..128)\n"
+      << "  --spec-min-verify-nodes <N>  Min per-stream tree nodes before batched-AR crossover (0=auto: 2; 2..64)\n"
+      << "  --pp-spec-max-conc <C>       Max active PP decode streams for DFlash-2 tree spec (-1=auto: 0/uncapped; 1..128)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
