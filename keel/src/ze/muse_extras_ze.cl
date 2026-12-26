@@ -672,9 +672,10 @@ __kernel void k_muse_loop_ctrl_apply(
 }
 
 // M-tiled bottleneck projection z[M, R] = cat[M, 2D] @ down_w^T[R, 2D] (M >= 4).
+// Xe2 XMX DPAS.f16 M-tiled loop controller down projection: out_z[M, R] = cat[M, 2D] @ down_w[R, 2D]^T.
 // Supports deterministic split-K via gz = k_splits (k_splits == 1 writes out_z directly;
 // k_splits > 1 writes slice ks into out_z[ks * M * R] for k_muse_loop_ctrl_down_reduce).
-// Grid: ((R + 7) / 8, (M + 31) / 32, k_splits), Local: 256 (5.28 KiB SLM, 0 spills @ GRF=128).
+// Grid: ((R + 15) / 16, (M + 31) / 32, k_splits), Local: 64 (4 sg = 4 x 8 M-rows x 16 R-cols, 6 KiB SLM).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_loop_ctrl_down_m32(
     __global const float* cat,
@@ -683,67 +684,103 @@ __kernel void k_muse_loop_ctrl_down_m32(
     int M,
     int R,
     int two_D) {
-  int r_base = (int)get_group_id(0) * 8;
+  int r_base = (int)get_group_id(0) * 16;
   int m_base = (int)get_group_id(1) * 32;
   int ks = (int)get_group_id(2);
   int k_splits = max(1, (int)get_num_groups(2));
   if (r_base >= R || m_base >= M || ks >= k_splits) return;
 
   int tid = (int)get_local_id(0);
-  int out_mr = tid >> 3;
-  int out_rr = tid & 7;
-  int w_rr = tid >> 5;
-  int w_kk = tid & 31;
-  int c_mr = tid >> 3;
-  int c_k4 = tid & 7;
+  int sg = tid >> 4;     // 0..3 -> 8 M-rows each
+  int lane = tid & 15;   // 0..15 -> 16 R-cols
 
-  __local float sCat[32][33];
-  __local float sW[8][33];
+  __local short __attribute__((aligned(16))) sCat[32][64];
+  __local uint __attribute__((aligned(16))) sB[4][8][16];
 
-  int c_gm = m_base + c_mr;
-  int w_gr = r_base + w_rr;
-  int c_valid_m = (c_gm < M);
-  int w_valid_r = (w_gr < R);
-  __global const float* cat_row = c_valid_m ? (cat + (size_t)c_gm * (size_t)two_D) : 0;
-  __global const float* w_row = w_valid_r ? (down_w + (size_t)w_gr * (size_t)two_D) : 0;
-
-  // Partition two_D across k_splits in 32-element aligned chunks.
-  int n_kblk = (two_D + 31) >> 5;
+  // Partition two_D across k_splits in 64-element aligned chunks.
+  int n_kblk = (two_D + 63) >> 6;
   int blk_per_split = (n_kblk + k_splits - 1) / k_splits;
-  int k_lo = min(two_D, (ks * blk_per_split) << 5);
-  int k_hi = min(two_D, ((ks + 1) * blk_per_split) << 5);
+  int k_lo = min(two_D, (ks * blk_per_split) << 6);
+  int k_hi = min(two_D, ((ks + 1) * blk_per_split) << 6);
 
-  float acc = 0.0f;
+  int c_mr = tid >> 1;      // 0..31
+  int c_half = (tid & 1) << 5; // 0 or 32
+  int c_gm = m_base + c_mr;
+  int c_valid = (c_gm < M);
+  __global const float* cat_row = c_valid ? (cat + (size_t)c_gm * (size_t)two_D) : 0;
+
+  int w_rr = tid >> 2;      // 0..15
+  int w_kt = tid & 3;       // 0..3 (each loads 16 floats -> 8 packed f16 pairs)
+  int w_gr = r_base + w_rr;
+  int w_valid = (w_gr < R);
+  __global const float* w_row = w_valid ? (down_w + (size_t)w_gr * (size_t)two_D) : 0;
+
+  float8 acc = (float8)(0.0f);
   __attribute__((opencl_unroll_hint(1)))
-  for (int k0 = k_lo; k0 < k_hi; k0 += 32) {
-    int kc = k0 + (c_k4 << 2);
-    if (c_valid_m && (kc + 3 < k_hi)) {
-      float4 v = vload4(0, cat_row + kc);
-      sCat[c_mr][(c_k4 << 2) + 0] = v.x;
-      sCat[c_mr][(c_k4 << 2) + 1] = v.y;
-      sCat[c_mr][(c_k4 << 2) + 2] = v.z;
-      sCat[c_mr][(c_k4 << 2) + 3] = v.w;
+  for (int k0 = k_lo; k0 < k_hi; k0 += 64) {
+    // 1) Load cat[32, 64] -> FP16 into sCat[32][64] (coalesced float4 bursts).
+    int kc0 = k0 + c_half;
+    if (c_valid && (kc0 + 31 < k_hi)) {
+      #pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        float4 v = vload4(0, cat_row + kc0 + (q << 2));
+        half4 h = convert_half4(v);
+        short4 hs = as_short4(h);
+        sCat[c_mr][c_half + (q << 2) + 0] = hs.x;
+        sCat[c_mr][c_half + (q << 2) + 1] = hs.y;
+        sCat[c_mr][c_half + (q << 2) + 2] = hs.z;
+        sCat[c_mr][c_half + (q << 2) + 3] = hs.w;
+      }
     } else {
-      for (int j = 0; j < 4; ++j) {
-        sCat[c_mr][(c_k4 << 2) + j] = (c_valid_m && (kc + j < k_hi)) ? cat_row[kc + j] : 0.0f;
+      for (int j = 0; j < 32; ++j) {
+        float fv = (c_valid && (kc0 + j < k_hi)) ? cat_row[kc0 + j] : 0.0f;
+        sCat[c_mr][c_half + j] = as_short((half)fv);
       }
     }
-    int kw = k0 + w_kk;
-    sW[w_rr][w_kk] = (w_valid_r && (kw < k_hi)) ? w_row[kw] : 0.0f;
+    // 2) Load down_w[16, 64] -> packed FP16 pairs into bank-conflict-free sB[4][8][16].
+    int kw0 = k0 + (w_kt << 4);
+    if (w_valid && (kw0 + 15 < k_hi)) {
+      #pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        float4 v = vload4(0, w_row + kw0 + (q << 2));
+        ushort4 hu = as_ushort4(convert_half4(v));
+        sB[w_kt][2 * q + 0][w_rr] = (uint)hu.x | ((uint)hu.y << 16u);
+        sB[w_kt][2 * q + 1][w_rr] = (uint)hu.z | ((uint)hu.w << 16u);
+      }
+    } else {
+      for (int j = 0; j < 8; ++j) {
+        float f0 = (w_valid && (kw0 + 2 * j + 0 < k_hi)) ? w_row[kw0 + 2 * j + 0] : 0.0f;
+        float f1 = (w_valid && (kw0 + 2 * j + 1 < k_hi)) ? w_row[kw0 + 2 * j + 1] : 0.0f;
+        sB[w_kt][j][w_rr] = (uint)as_ushort((half)f0) | ((uint)as_ushort((half)f1) << 16u);
+      }
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    #pragma unroll 4
-    for (int k = 0; k < 32; ++k) {
-      acc = fma(sCat[out_mr][k], sW[out_rr][k], acc);
+    int mb = sg << 3;
+    #pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {
+      int kc = (kt << 4) + lane;
+      short8 a = (short8)(
+          sCat[mb + 0][kc], sCat[mb + 1][kc], sCat[mb + 2][kc], sCat[mb + 3][kc],
+          sCat[mb + 4][kc], sCat[mb + 5][kc], sCat[mb + 6][kc], sCat[mb + 7][kc]);
+      int8 b = as_int8((uint8)(
+          sB[kt][0][lane], sB[kt][1][lane], sB[kt][2][lane], sB[kt][3][lane],
+          sB[kt][4][lane], sB[kt][5][lane], sB[kt][6][lane], sB[kt][7][lane]));
+      acc = intel_sub_group_f16_f16_matrix_mad_k16(a, b, acc);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 
-  int gm = m_base + out_mr;
-  int gr = r_base + out_rr;
-  if (gm < M && gr < R) {
+  int gr = r_base + lane;
+  if (gr < R) {
     size_t slice_off = (k_splits > 1) ? ((size_t)ks * (size_t)M * (size_t)R) : 0u;
-    out_z[slice_off + (size_t)gm * (size_t)R + (size_t)gr] = acc;
+    float av[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+    int gm0 = m_base + (sg << 3);
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      int gm = gm0 + r;
+      if (gm < M) out_z[slice_off + (size_t)gm * (size_t)R + (size_t)gr] = av[r];
+    }
   }
 }
 
@@ -765,8 +802,8 @@ __kernel void k_muse_loop_ctrl_down_reduce(
   out_z[(size_t)idx] = sum;
 }
 
-// M-tiled gain & forget gate apply (M >= 8).
-// Grid: ((D + 31) / 32, (M + 31) / 32, 1), Local: 256 (12.67 KiB SLM, 0 spills @ GRF=128).
+// Xe2 XMX DPAS.f16 M-tiled gain & forget gate apply (M >= 4).
+// Grid: ((D + 31) / 32, (M + 31) / 32, 1), Local: 128 (8 sg = 4 M-chunks x 2 D-chunks, 6 KiB SLM).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_loop_ctrl_apply_m32(
     __global const float* x,
@@ -783,60 +820,119 @@ __kernel void k_muse_loop_ctrl_apply_m32(
   if (d_base >= D || m_base >= M) return;
 
   int tid = (int)get_local_id(0);
-  int mr0 = tid >> 5;
-  int dc = tid & 31;
-  int gd = d_base + dc;
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int sg_d = sg & 1;     // 0..1 -> 16 D-cols each
+  int sg_m = sg >> 1;    // 0..3 -> 8 M-rows each
 
-  __local float sZ[32][33];
-  __local float sG[32][33];
-  __local float sF[32][33];
+  __local short __attribute__((aligned(16))) sZ[32][32];
+  __local uint __attribute__((aligned(16))) sBG[2][2][8][16];
+  __local uint __attribute__((aligned(16))) sBF[2][2][8][16];
 
-  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-  float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+  int z_mr = tid >> 2;         // 0..31
+  int z_r8 = (tid & 3) << 3;   // 0, 8, 16, 24
+  int z_gm = m_base + z_mr;
+  int z_valid = (z_gm < M);
+  __global const float* z_row = z_valid ? (z + (size_t)z_gm * (size_t)R) : 0;
+
+  int w_dl = tid >> 2;         // 0..31
+  int w_dh = w_dl >> 4;        // 0..1
+  int w_d16 = w_dl & 15;       // 0..15
+  int w_rt = (tid >> 1) & 1;   // 0..1 (16-elem half of R_TILE=32)
+  int w_jh = (tid & 1) << 2;   // 0 or 4 (4 uint pairs = 8 floats)
+  int w_gd = d_base + w_dl;
+  int w_valid = (w_gd < D);
+  __global const float* g_row = w_valid ? (gain_w + (size_t)w_gd * (size_t)R) : 0;
+  __global const float* f_row = w_valid ? (forget_w + (size_t)w_gd * (size_t)R) : 0;
+
+  float8 accG = (float8)(0.0f);
+  float8 accF = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
   for (int r0 = 0; r0 < R; r0 += 32) {
-    int rc = r0 + dc;
-    int r_ok = (rc < R);
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      int loc = mr0 + j * 8;
-      int gm = m_base + loc;
-      int d_ld = d_base + loc;
-      sZ[loc][dc] = (gm < M && r_ok) ? z[(size_t)gm * (size_t)R + (size_t)rc] : 0.0f;
-      sG[loc][dc] = (d_ld < D && r_ok) ? gain_w[(size_t)d_ld * (size_t)R + (size_t)rc] : 0.0f;
-      sF[loc][dc] = (d_ld < D && r_ok) ? forget_w[(size_t)d_ld * (size_t)R + (size_t)rc] : 0.0f;
+    int zr0 = r0 + z_r8;
+    if (z_valid && (zr0 + 7 < R)) {
+      float4 v0 = vload4(0, z_row + zr0);
+      float4 v1 = vload4(0, z_row + zr0 + 4);
+      short4 h0 = as_short4(convert_half4(v0));
+      short4 h1 = as_short4(convert_half4(v1));
+      sZ[z_mr][z_r8 + 0] = h0.x; sZ[z_mr][z_r8 + 1] = h0.y;
+      sZ[z_mr][z_r8 + 2] = h0.z; sZ[z_mr][z_r8 + 3] = h0.w;
+      sZ[z_mr][z_r8 + 4] = h1.x; sZ[z_mr][z_r8 + 5] = h1.y;
+      sZ[z_mr][z_r8 + 6] = h1.z; sZ[z_mr][z_r8 + 7] = h1.w;
+    } else {
+      for (int j = 0; j < 8; ++j) {
+        float fv = (z_valid && (zr0 + j < R)) ? z_row[zr0 + j] : 0.0f;
+        sZ[z_mr][z_r8 + j] = as_short((half)fv);
+      }
+    }
+
+    int wr0 = r0 + (w_rt << 4) + (w_jh << 1);
+    if (w_valid && (wr0 + 7 < R)) {
+      float4 gv0 = vload4(0, g_row + wr0);
+      float4 gv1 = vload4(0, g_row + wr0 + 4);
+      ushort4 gh0 = as_ushort4(convert_half4(gv0));
+      ushort4 gh1 = as_ushort4(convert_half4(gv1));
+      sBG[w_dh][w_rt][w_jh + 0][w_d16] = (uint)gh0.x | ((uint)gh0.y << 16u);
+      sBG[w_dh][w_rt][w_jh + 1][w_d16] = (uint)gh0.z | ((uint)gh0.w << 16u);
+      sBG[w_dh][w_rt][w_jh + 2][w_d16] = (uint)gh1.x | ((uint)gh1.y << 16u);
+      sBG[w_dh][w_rt][w_jh + 3][w_d16] = (uint)gh1.z | ((uint)gh1.w << 16u);
+
+      float4 fv0 = vload4(0, f_row + wr0);
+      float4 fv1 = vload4(0, f_row + wr0 + 4);
+      ushort4 fh0 = as_ushort4(convert_half4(fv0));
+      ushort4 fh1 = as_ushort4(convert_half4(fv1));
+      sBF[w_dh][w_rt][w_jh + 0][w_d16] = (uint)fh0.x | ((uint)fh0.y << 16u);
+      sBF[w_dh][w_rt][w_jh + 1][w_d16] = (uint)fh0.z | ((uint)fh0.w << 16u);
+      sBF[w_dh][w_rt][w_jh + 2][w_d16] = (uint)fh1.x | ((uint)fh1.y << 16u);
+      sBF[w_dh][w_rt][w_jh + 3][w_d16] = (uint)fh1.z | ((uint)fh1.w << 16u);
+    } else {
+      for (int j = 0; j < 4; ++j) {
+        int r_a = wr0 + 2 * j;
+        int r_b = r_a + 1;
+        float ga = (w_valid && r_a < R) ? g_row[r_a] : 0.0f;
+        float gb = (w_valid && r_b < R) ? g_row[r_b] : 0.0f;
+        sBG[w_dh][w_rt][w_jh + j][w_d16] = (uint)as_ushort((half)ga) | ((uint)as_ushort((half)gb) << 16u);
+        float fa = (w_valid && r_a < R) ? f_row[r_a] : 0.0f;
+        float fb = (w_valid && r_b < R) ? f_row[r_b] : 0.0f;
+        sBF[w_dh][w_rt][w_jh + j][w_d16] = (uint)as_ushort((half)fa) | ((uint)as_ushort((half)fb) << 16u);
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    int r_lim = min(32, R - r0);
-    for (int r = 0; r < r_lim; ++r) {
-      float gw = sG[dc][r];
-      float fw = sF[dc][r];
-      float z0 = sZ[mr0 + 0][r];
-      float z1 = sZ[mr0 + 8][r];
-      float z2 = sZ[mr0 + 16][r];
-      float z3 = sZ[mr0 + 24][r];
-      g0 = fma(z0, gw, g0); f0 = fma(z0, fw, f0);
-      g1 = fma(z1, gw, g1); f1 = fma(z1, fw, f1);
-      g2 = fma(z2, gw, g2); f2 = fma(z2, fw, f2);
-      g3 = fma(z3, gw, g3); f3 = fma(z3, fw, f3);
+    int mb = sg_m << 3;
+    #pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+      int rc = (rt << 4) + lane;
+      short8 a = (short8)(
+          sZ[mb + 0][rc], sZ[mb + 1][rc], sZ[mb + 2][rc], sZ[mb + 3][rc],
+          sZ[mb + 4][rc], sZ[mb + 5][rc], sZ[mb + 6][rc], sZ[mb + 7][rc]);
+      int8 bg = as_int8((uint8)(
+          sBG[sg_d][rt][0][lane], sBG[sg_d][rt][1][lane], sBG[sg_d][rt][2][lane], sBG[sg_d][rt][3][lane],
+          sBG[sg_d][rt][4][lane], sBG[sg_d][rt][5][lane], sBG[sg_d][rt][6][lane], sBG[sg_d][rt][7][lane]));
+      int8 bf = as_int8((uint8)(
+          sBF[sg_d][rt][0][lane], sBF[sg_d][rt][1][lane], sBF[sg_d][rt][2][lane], sBF[sg_d][rt][3][lane],
+          sBF[sg_d][rt][4][lane], sBF[sg_d][rt][5][lane], sBF[sg_d][rt][6][lane], sBF[sg_d][rt][7][lane]));
+      accG = intel_sub_group_f16_f16_matrix_mad_k16(a, bg, accG);
+      accF = intel_sub_group_f16_f16_matrix_mad_k16(a, bf, accF);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 
+  int gd = d_base + (sg_d << 4) + lane;
   if (gd < D) {
-    float gv[4] = {g0, g1, g2, g3};
-    float fv[4] = {f0, f1, f2, f3};
+    float gv[8] = {accG.s0, accG.s1, accG.s2, accG.s3, accG.s4, accG.s5, accG.s6, accG.s7};
+    float fv[8] = {accF.s0, accF.s1, accF.s2, accF.s3, accF.s4, accF.s5, accF.s6, accF.s7};
+    int gm0 = m_base + (sg_m << 3);
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      int gm = m_base + mr0 + j * 8;
+    for (int r = 0; r < 8; ++r) {
+      int gm = gm0 + r;
       if (gm < M) {
         size_t idx = (size_t)gm * (size_t)D + (size_t)gd;
         float xv = x[idx];
         float mv = msg[idx];
-        float g = tanh(gv[j]);
-        float f = tanh(fv[j]);
+        float g = tanh(gv[r]);
+        float f = tanh(fv[r]);
         out[idx] = xv - f * xv + g * mv;
       }
     }

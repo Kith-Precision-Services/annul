@@ -91,6 +91,7 @@ struct CliOptions {
   int32_t dflash_draft{15};
   int32_t dflash_tree_nodes{64};
   int32_t dflash_swa_window{0};
+  int32_t dflash_draft_block{0};
   kps::keel::tq_kv::VellumKvQuantMode dflash_kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   std::string assistant_fitq2_gguf_path;
   std::string solospec_ar_path;
@@ -200,6 +201,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --dflash-swa-window <W> DFlash-2 SWA context window (alias: --dflash-swa-cap; 0=cfg default)\n"
+      << "  --dflash-draft-block <N> Compact DFlash-2 draft block for C>=2 (0=full block_size, 2..16)\n"
       << "  --dflash-kv-quant <m>  DFlash-2 context KV format: fp16|tq4 (default: fp16)\n"
       << "  --assistant-fitq2-gguf <p> Optional companion FTQ2 GGUF overlay for DFlash-2 weights\n"
       << "  --solospec-ar <path.gguf> Optional SoloSpec-AR v2 (solospec_ar_v1) GGUF drafter\n"
@@ -220,8 +222,8 @@ void print_usage(const char* argv0) {
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
       << "  --zebin <path>         Alias for --hsaco (Catalyst-ZE .zebin module)\n"
       << "  --ze-pci-bdf <bdf>     Select Catalyst-ZE Intel GPU by PCI BDF (e.g. 05:00.0 or 86:00.0)\n"
-      << "  --pp-devices <a,b,c>   Asymmetric pipeline-parallel PCI BDFs (Catalyst-ZE)\n"
-      << "  --pp-layers <n0,n1,..> Layer counts per PP stage (sum must equal n_layers)\n"
+      << "  --pp-devices <a,b,c>   Asymmetric pipeline-parallel devices (PCI BDFs on ZE; ordinals or PCI BDFs on CUDA)\n"
+      << "  --pp-layers <n0,n1,..> Layer counts per PP stage or 'auto' (sum must equal n_layers)\n"
       << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
       << "  --exl3-fp16            Force legacy FP16 WMMA / fdot2 on EXL3T16 (default: cb12_i8 IU8 WMMA + dot4_i8)\n"
@@ -432,6 +434,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--dflash-swa-window" || arg == "--dflash-swa-cap") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65536) { err = "invalid --dflash-swa-window/--dflash-swa-cap (0..65536)"; return false; }
       opts.dflash_swa_window = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-draft-block") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && (n < 2 || n > 16))) { err = "invalid --dflash-draft-block (0 or 2..16)"; return false; }
+      opts.dflash_draft_block = static_cast<int32_t>(n);
     } else if (arg == "--dflash-kv-quant") {
       auto v = need_val(arg);
       if (v == "fp16") opts.dflash_kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
@@ -4203,6 +4208,144 @@ struct DecodeConcurrencyGovernor {
   return has_pending && has_idle_slot && (active_jobs < effective_cap);
 }
 
+static constexpr int32_t kWarmShortPrefillTokens = 2048;
+static constexpr int32_t kColdPrefillDecodeStride = 16;
+
+// Single source of truth for warm/short prefill classification: strictly uses the
+// initial suffix length (`total_new`), never the dwindling remaining count (`rem`),
+// so a long cold prompt cannot hijack the warm lane for its final 2048 tokens.
+[[nodiscard]] inline constexpr bool is_warm_or_short_prefill(int32_t initial_total_new) noexcept {
+  return initial_total_new <= kWarmShortPrefillTokens;
+}
+
+// Backend- and crowd-aware decode steps required between prefill quanta when
+// active decoders are running:
+//  - Warm/short: 2 steps (single-GPU) / 4 steps (PP) so active decoders never freeze.
+//  - Cold: scales inversely with waiting prefill demand (16->2 on PP, 4->1 single-GPU)
+//    so C=12 cold crowds drain rapidly without starving behind active decoders.
+[[nodiscard]] inline constexpr int32_t compute_prefill_decode_stride(
+    bool is_warm_or_short,
+    bool pp_active,
+    int32_t n_waiting_prefill) noexcept {
+  if (is_warm_or_short) {
+    return pp_active ? 4 : 2;
+  }
+  const int32_t base_cold_stride = pp_active ? 16 : 4;
+  const int32_t min_cold_stride = pp_active ? 2 : 1;
+  const int32_t waiting = (n_waiting_prefill > 1) ? n_waiting_prefill : 1;
+  const int32_t scaled = base_cold_stride / waiting;
+  return (scaled < min_cold_stride) ? min_cold_stride
+       : (scaled > base_cold_stride) ? base_cold_stride
+                                     : scaled;
+}
+
+// Maximum prefill chunks per scheduler turn:
+//  - Always 1 when active decoders are running (zero multi-chunk decode freeze).
+//  - Always 1 when multiple warm prompts co-arrive without active decode (fair round-robin
+//    so co-arriving warm prompts enter decode together in lockstep).
+//  - Up to 4 when a single solo warm prompt prefills with no active decoders.
+[[nodiscard]] inline constexpr int32_t compute_prefill_max_steps(
+    bool is_warm_or_short,
+    bool has_active_decode,
+    int32_t n_warm_prefilling) noexcept {
+  if (!is_warm_or_short || has_active_decode || n_warm_prefilling > 1) return 1;
+  return 4;
+}
+
+struct PrefillCandidate {
+  int32_t sid{-1};
+  int32_t total_new{0};
+  int32_t rem{0};
+  uint64_t req_seq{0};
+};
+
+struct PrefillPick {
+  int32_t sid{-1};
+  int32_t rem{0};
+  bool is_warm_or_short{false};
+  int32_t n_warm{0};
+  int32_t n_bound{0};
+};
+
+inline constexpr int32_t kTinyWarmDrainTokens = 64;
+inline constexpr int32_t kTinyWarmDrainMaxSlots = 16;
+inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
+
+[[nodiscard]] inline PrefillPick pick_next_tiny_warm_slot(
+    const std::vector<PrefillCandidate>& cands) noexcept {
+  PrefillPick out{};
+  out.n_bound = static_cast<int32_t>(cands.size());
+  const PrefillCandidate* best = nullptr;
+  for (const auto& c : cands) {
+    if (!is_warm_or_short_prefill(c.total_new) || c.rem <= 0 || c.rem > kTinyWarmDrainTokens) {
+      continue;
+    }
+    if (!best || c.rem < best->rem || (c.rem == best->rem && c.req_seq < best->req_seq)) {
+      best = &c;
+    }
+  }
+  if (!best) return out;
+  out.sid = best->sid;
+  out.rem = best->rem;
+  out.is_warm_or_short = true;
+  out.n_warm = 1;
+  return out;
+}
+
+[[nodiscard]] inline constexpr bool should_continue_tiny_warm_drain(
+    const PrefillPick& next_pick,
+    int32_t drained_slots,
+    int32_t drained_tokens) noexcept {
+  if (next_pick.sid < 0 || next_pick.rem <= 0 || next_pick.rem > kTinyWarmDrainTokens) return false;
+  if (drained_slots >= kTinyWarmDrainMaxSlots) return false;
+  return (drained_tokens + next_pick.rem) <= kTinyWarmDrainMaxTotalTokens;
+}
+
+// Picks the next bound prefilling slot:
+//  - Warm/short slots (initial total_new <= 2048) strictly preempt cold slots and
+//    round-robin fairly starting strictly after `last_warm_sid` (wrapping around).
+//  - Cold slots use SJF by remaining tokens (ties broken by oldest req_seq).
+[[nodiscard]] inline PrefillPick pick_next_prefill_slot(
+    const std::vector<PrefillCandidate>& cands,
+    int32_t last_warm_sid) noexcept {
+  PrefillPick out{};
+  out.n_bound = static_cast<int32_t>(cands.size());
+  if (cands.empty()) return out;
+
+  for (const auto& c : cands) {
+    if (is_warm_or_short_prefill(c.total_new)) ++out.n_warm;
+  }
+
+  if (out.n_warm > 0) {
+    out.is_warm_or_short = true;
+    const PrefillCandidate* best_after = nullptr;
+    const PrefillCandidate* best_wrap = nullptr;
+    for (const auto& c : cands) {
+      if (!is_warm_or_short_prefill(c.total_new)) continue;
+      if (c.sid > last_warm_sid) {
+        if (!best_after || c.sid < best_after->sid) best_after = &c;
+      } else {
+        if (!best_wrap || c.sid < best_wrap->sid) best_wrap = &c;
+      }
+    }
+    const PrefillCandidate* pick = best_after ? best_after : best_wrap;
+    out.sid = pick->sid;
+    out.rem = pick->rem;
+    return out;
+  }
+
+  const PrefillCandidate* best = nullptr;
+  for (const auto& c : cands) {
+    if (!best || c.rem < best->rem || (c.rem == best->rem && c.req_seq < best->req_seq)) {
+      best = &c;
+    }
+  }
+  out.sid = best->sid;
+  out.rem = best->rem;
+  out.is_warm_or_short = false;
+  return out;
+}
+
 class MuseScheduler {
  public:
   MuseScheduler(
@@ -4760,9 +4903,21 @@ class MuseScheduler {
     return false;
   }
 
+  struct DeferredDraftRewind {
+    int32_t sid = -1;
+    int32_t n = 0;
+    bool finished = false;
+  };
+
   // Hands a request the words its draft wrote, up to its end or to the first its tool rule refuses, and takes the rest
   // of the `rows` it wrote back off the page. A page then holds every word given but the last. Returns how many it took.
-  int32_t accept_drafted(int32_t sid, std::span<const int32_t> toks, int32_t rows) {
+  // When `deferred_rewinds` is non-null (e.g. inside an active PP cohort ring callback while peer stages still hold
+  // in-flight RPCs / pending KvTreeCompact64), non-zero rewinds are recorded for replay after the ring joins.
+  int32_t accept_drafted(
+      int32_t sid,
+      std::span<const int32_t> toks,
+      int32_t rows,
+      std::vector<DeferredDraftRewind>* deferred_rewinds = nullptr) {
     const auto job = slots_[static_cast<size_t>(sid)].job;
     int32_t taken = 0;
     bool finished = false;
@@ -4772,9 +4927,14 @@ class MuseScheduler {
       finished = accept_generated_token(sid, t);
       if (finished) break;
     }
-    if (!engine_.rewind_slot(sid, rows - taken) && !finished) {
-      engine_.reset_slot(sid);
-      fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+    const int32_t rewind_n = rows - taken;
+    if (rewind_n != 0) {
+      if (deferred_rewinds != nullptr) {
+        deferred_rewinds->push_back(DeferredDraftRewind{sid, rewind_n, finished});
+      } else if (!engine_.rewind_slot(sid, rewind_n) && !finished) {
+        engine_.reset_slot(sid);
+        fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+      }
     }
     return taken;
   }
@@ -4953,24 +5113,30 @@ class MuseScheduler {
     }
   }
 
-  static constexpr int32_t kWarmShortPrefillTokens = 2048;
-  static constexpr int32_t kColdPrefillDecodeStride = 16;
-
   bool has_warm_or_short_pending_locked() const noexcept {
     if (stop_) return true;
     for (const auto& pj : pending_) {
       if (pj && !pj->is_cancelled() &&
-          estimate_pending_remaining(*pj) <= kWarmShortPrefillTokens) {
+          is_warm_or_short_prefill(estimate_pending_remaining(*pj))) {
         return true;
       }
     }
     return false;
   }
 
+  int32_t pending_prefill_count() noexcept {
+    std::lock_guard<std::mutex> lk(q_mu_);
+    int32_t n = 0;
+    for (const auto& pj : pending_) {
+      if (pj && !pj->is_cancelled()) ++n;
+    }
+    return n;
+  }
+
   bool has_warm_prefilling_job() const noexcept {
     for (const auto& sl : slots_) {
       if (sl.job != nullptr && sl.job->prefilling && !sl.job->is_cancelled()) {
-        if ((sl.job->prefill_st.total_new - sl.job->prefill_st.off) <= kWarmShortPrefillTokens) {
+        if (is_warm_or_short_prefill(sl.job->prefill_st.total_new)) {
           return true;
         }
       }
@@ -5148,145 +5314,194 @@ class MuseScheduler {
     return did_gpu_work;
   }
 
-  // Advances chunked prefills with Warm/Short SJF priority, active-decode interleaving, and
-  // per-chunk cancellation checks. Completed prefix chunks remain intact on the slot on cancel.
+  // Advances chunked prefills with Warm/Short SJF priority, fair co-arriving warm round-robin,
+  // active-decode interleaving, and per-chunk cancellation checks.
   bool step_chunked_prefills(bool has_active_decode, double& out_prefill_ms) {
-    // Pick the bound prefilling slot with the smallest remaining tokens (ties: oldest req_seq).
-    int32_t best_sid = -1;
-    int32_t best_rem = std::numeric_limits<int32_t>::max();
-    uint64_t best_seq = std::numeric_limits<uint64_t>::max();
-    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
-      auto& job = slots_[static_cast<size_t>(s)].job;
-      if (!job || !job->prefilling) continue;
-      if (cancel_slot_job_if_requested(s)) continue;
-      const int32_t rem = job->prefill_st.total_new - job->prefill_st.off;
-      if (rem < best_rem || (rem == best_rem && job->req_seq < best_seq)) {
-        best_rem = rem;
-        best_seq = job->req_seq;
-        best_sid = s;
+    auto collect_cands = [&](std::vector<PrefillCandidate>& cands) {
+      cands.clear();
+      cands.reserve(slots_.size());
+      for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+        auto& job = slots_[static_cast<size_t>(s)].job;
+        if (!job || !job->prefilling) continue;
+        if (cancel_slot_job_if_requested(s)) continue;
+        cands.push_back(PrefillCandidate{
+            s,
+            job->prefill_st.total_new,
+            job->prefill_st.total_new - job->prefill_st.off,
+            job->req_seq});
       }
-    }
-    if (best_sid < 0) {
-      decode_steps_since_prefill_ = 0;
-      return false;
-    }
-
-    const bool is_warm_or_short = (best_rem <= kWarmShortPrefillTokens);
-    if (!is_warm_or_short && has_active_decode &&
-        decode_steps_since_prefill_ < kColdPrefillDecodeStride) {
-      return false;
-    }
-    if (!is_warm_or_short && has_active_decode) {
-      decode_steps_since_prefill_ = 0;
-    }
-
-    auto job = slots_[static_cast<size_t>(best_sid)].job;
-    if (!job || !job->prefilling) return false;
-
-    const auto t_p0 = std::chrono::steady_clock::now();
-    kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
-    int32_t first_tok = 0;
-    std::vector<float> logits;
-    std::string gerr;
-    bool done = false;
-    bool ok = true;
-
-    // Prefill wave & microbatch sizing:
-    //  - Solo PP=N (no active decode): stream deep preemptible waves (up to 16 * max_batch)
-    //    so all N stages stay saturated (~95% overlap instead of 60% K=3 fill-and-drain),
-    //    and sub-chunk medium prompts (512 < rem <= 2048) into 256-tok PP microbatches.
-    //  - Interleaved PP=N (active decode > 0): feed N microbatches per quantum (zero 67% PP
-    //    bubble) spaced every kColdPrefillDecodeStride=16 decode steps so active decode holds
-    //    10-15+ tok/s while prefill sustains full N-stage speed.
-    //  - Non-PP: use full engine_.max_batch() when solo, or cap at 512 when interleaving.
-    const int32_t stages = engine_.pp_active() ? engine_.pp_stage_count() : 1;
-    const int32_t alloc_mb = std::max<int32_t>(64, engine_.max_batch());
-    int32_t eff_mb = alloc_mb;
-    int32_t chunk_budget = alloc_mb;
-    if (engine_.pp_active()) {
-      if (!has_active_decode) {
-        if (best_rem > 512 && best_rem <= kWarmShortPrefillTokens) {
-          eff_mb = std::min<int32_t>(alloc_mb, 256);
-          chunk_budget = best_rem;
-        } else {
-          eff_mb = alloc_mb;
-          chunk_budget = std::min<int32_t>(best_rem, 16 * eff_mb);
-        }
-      } else {
-        eff_mb = std::min<int32_t>(alloc_mb, is_warm_or_short ? 256 : 512);
-        chunk_budget = std::min<int32_t>(best_rem, eff_mb * stages);
-      }
-    } else if (has_active_decode) {
-      eff_mb = std::min<int32_t>(alloc_mb, 512);
-      chunk_budget = eff_mb;
-    }
-    const auto should_yield = [&]() -> bool {
-      if (job->is_cancelled()) return true;
-      if (!has_active_decode && !is_warm_or_short) {
-        std::lock_guard<std::mutex> lk(q_mu_);
-        return has_warm_or_short_pending_locked();
-      }
-      return false;
     };
-    const int32_t max_steps_here = is_warm_or_short ? 4 : 1;
-    for (int32_t iter = 0; iter < max_steps_here && !done; ++iter) {
-      if (iter > 0 && cancel_slot_job_if_requested(best_sid)) {
-        out_prefill_ms += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_p0).count();
+
+    std::vector<PrefillCandidate> cands;
+    collect_cands(cands);
+    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_);
+    if (pick.sid < 0) {
+      decode_steps_since_prefill_ = 0;
+      last_warm_prefill_sid_ = -1;
+      return false;
+    }
+    // Prefer draining tiny warm hits (rem <= 64, e.g. 1-tok warm KV reuse) in one tick so
+    // co-arriving warm callers don't stall behind N full decode waves.
+    const PrefillPick tiny_first = pick_next_tiny_warm_slot(cands);
+    const bool tiny_drain_mode = (tiny_first.sid >= 0);
+    if (tiny_drain_mode) {
+      pick = tiny_first;
+    }
+    if (pick.n_warm == 0) {
+      last_warm_prefill_sid_ = -1;
+    }
+
+    const bool is_warm_or_short = pick.is_warm_or_short;
+    const int32_t n_waiting_prefill = pick.n_bound + pending_prefill_count();
+    const int32_t eff_stride =
+        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
+    if (has_active_decode && decode_steps_since_prefill_ < eff_stride) {
+      return false;
+    }
+    if (has_active_decode) {
+      decode_steps_since_prefill_ = 0;
+    }
+
+    auto run_one_slot = [&](const PrefillPick& cur, bool& out_ok, bool& out_done) -> bool {
+      out_ok = true;
+      out_done = false;
+      const int32_t best_sid = cur.sid;
+      const int32_t best_rem = cur.rem;
+      if (!tiny_drain_mode && cur.is_warm_or_short) {
+        last_warm_prefill_sid_ = best_sid;
+      }
+      auto job = slots_[static_cast<size_t>(best_sid)].job;
+      if (!job || !job->prefilling) return false;
+
+      const auto t_p0 = std::chrono::steady_clock::now();
+      kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
+      int32_t first_tok = 0;
+      std::vector<float> logits;
+      std::string gerr;
+      bool done = false;
+      bool ok = true;
+
+      // Prefill wave & microbatch sizing:
+      //  - Solo PP=N (no active decode, not round-robining co-arriving warm prompts): stream deep
+      //    preemptible waves (up to 16 * max_batch) so all N stages stay saturated, and sub-chunk
+      //    medium prompts (512 < rem <= 2048) into 256-tok PP microbatches.
+      //  - Interleaved (active decode > 0) or co-arriving warm round-robin (n_warm > 1): cap to one
+      //    bounded quantum (512 tok single-GPU / 256*stages or 512*stages PP) so decoders never
+      //    freeze and co-arriving warm prompts enter decode in lockstep.
+      const int32_t stages = engine_.pp_active() ? engine_.pp_stage_count() : 1;
+      const int32_t alloc_mb = std::max<int32_t>(64, engine_.max_batch());
+      const bool bounded_quantum = has_active_decode || (cur.is_warm_or_short && cur.n_warm > 1);
+      int32_t eff_mb = alloc_mb;
+      int32_t chunk_budget = alloc_mb;
+      if (engine_.pp_active()) {
+        if (!bounded_quantum) {
+          if (best_rem > 512 && best_rem <= kWarmShortPrefillTokens) {
+            eff_mb = std::min<int32_t>(alloc_mb, 256);
+            chunk_budget = best_rem;
+          } else {
+            eff_mb = alloc_mb;
+            chunk_budget = std::min<int32_t>(best_rem, 16 * eff_mb);
+          }
+        } else {
+          eff_mb = std::min<int32_t>(alloc_mb, cur.is_warm_or_short ? 256 : 512);
+          chunk_budget = std::min<int32_t>(best_rem, eff_mb * stages);
+        }
+      } else if (bounded_quantum) {
+        eff_mb = std::min<int32_t>(alloc_mb, 512);
+        chunk_budget = eff_mb;
+      }
+      const auto should_yield = [&]() -> bool {
+        if (job->is_cancelled()) return true;
+        if (!has_active_decode && !cur.is_warm_or_short) {
+          std::lock_guard<std::mutex> lk(q_mu_);
+          return has_warm_or_short_pending_locked();
+        }
+        return false;
+      };
+      const int32_t max_steps_here =
+          compute_prefill_max_steps(cur.is_warm_or_short, has_active_decode, cur.n_warm);
+      for (int32_t iter = 0; iter < max_steps_here && !done; ++iter) {
+        if (iter > 0 && cancel_slot_job_if_requested(best_sid)) {
+          out_prefill_ms += std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_p0).count();
+          return true;
+        }
+        const int32_t rem_now = job->prefill_st.total_new - job->prefill_st.off;
+        const int32_t step_budget = std::min<int32_t>(chunk_budget, rem_now);
+        const bool final_chunk = (step_budget >= rem_now);
+        ok = engine_.step_prefill_chunk(
+            job->prefill_st, job->ptoks, step_budget, first_tok,
+            (final_chunk && job->need_logits) ? &logits : nullptr, done, gerr,
+            /*sparse=*/nullptr, eff_mb, should_yield);
+        while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) {
+          gerr.clear();
+          if (!job->prefill_st.prepared) {
+            const bool md = may_draft_at_admission(*job, active_job_count());
+            if (!engine_.begin_prefill_with_reuse(best_sid, job->ptoks, md, job->prefill_st, gerr)) {
+              continue;
+            }
+          }
+          const int32_t r2 = job->prefill_st.total_new - job->prefill_st.off;
+          const int32_t b2 = std::min<int32_t>(chunk_budget, r2);
+          ok = engine_.step_prefill_chunk(
+              job->prefill_st, job->ptoks, b2, first_tok,
+              (b2 >= r2 && job->need_logits) ? &logits : nullptr, done, gerr,
+              /*sparse=*/nullptr, eff_mb, should_yield);
+        }
+        if (!ok) break;
+      }
+
+      out_prefill_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_p0).count();
+
+      size_t q_left = 0;
+      {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        q_left = pending_.size();
+      }
+      if (!ok && !is_oom_error(gerr)) engine_.reset_slot(best_sid);
+      if (cancel_slot_job_if_requested(best_sid)) {
+        maybe_refresh_snapshots(q_left, /*force=*/true);
         return true;
       }
-      const int32_t rem_now = job->prefill_st.total_new - job->prefill_st.off;
-      const int32_t step_budget = std::min<int32_t>(chunk_budget, rem_now);
-      const bool final_chunk = (step_budget >= rem_now);
-      ok = engine_.step_prefill_chunk(
-          job->prefill_st, job->ptoks, step_budget, first_tok,
-          (final_chunk && job->need_logits) ? &logits : nullptr, done, gerr,
-          /*sparse=*/nullptr, eff_mb, should_yield);
-      while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) {
-        gerr.clear();
-        if (!job->prefill_st.prepared) {
-          const bool md = may_draft_at_admission(*job, active_job_count());
-          if (!engine_.begin_prefill_with_reuse(best_sid, job->ptoks, md, job->prefill_st, gerr)) {
-            continue;
-          }
+      if (!ok) {
+        fail_slot_job(best_sid, is_oom_error(gerr) ? 507 : 503, gerr);
+        maybe_refresh_snapshots(q_left, /*force=*/true);
+        out_ok = false;
+        return true;
+      }
+      if (done) {
+        job->prefilling = false;
+        if (job->constraint.active()) {
+          first_tok = job->constraint.sample_next(logits, job->req.sampling, job->rng, tok_);
+        } else if (job->need_sample) {
+          first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
         }
-        const int32_t r2 = job->prefill_st.total_new - job->prefill_st.off;
-        const int32_t b2 = std::min<int32_t>(chunk_budget, r2);
-        ok = engine_.step_prefill_chunk(
-            job->prefill_st, job->ptoks, b2, first_tok,
-            (b2 >= r2 && job->need_logits) ? &logits : nullptr, done, gerr,
-            /*sparse=*/nullptr, eff_mb, should_yield);
+        (void)accept_generated_token(best_sid, first_tok);
+        maybe_refresh_snapshots(q_left, /*force=*/true);
       }
-      if (!ok) break;
-    }
-
-    out_prefill_ms += std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - t_p0).count();
-
-    size_t q_left = 0;
-    {
-      std::lock_guard<std::mutex> lk(q_mu_);
-      q_left = pending_.size();
-    }
-    if (!ok && !is_oom_error(gerr)) engine_.reset_slot(best_sid);
-    if (cancel_slot_job_if_requested(best_sid)) {
-      maybe_refresh_snapshots(q_left, /*force=*/true);
+      out_ok = ok;
+      out_done = done;
       return true;
-    }
-    if (!ok) {
-      fail_slot_job(best_sid, is_oom_error(gerr) ? 507 : 503, gerr);
-      maybe_refresh_snapshots(q_left, /*force=*/true);
-      return true;
-    }
-    if (done) {
-      job->prefilling = false;
-      if (job->constraint.active()) {
-        first_tok = job->constraint.sample_next(logits, job->req.sampling, job->rng, tok_);
-      } else if (job->need_sample) {
-        first_tok = sample_logits_span(logits, job->req.sampling, job->rng);
+    };
+
+    bool ok = true;
+    bool done = false;
+    if (!run_one_slot(pick, ok, done)) return false;
+    if (tiny_drain_mode && ok && done) {
+      int32_t drained_slots = 1;
+      int32_t drained_tokens = pick.rem;
+      while (drained_slots < kTinyWarmDrainMaxSlots) {
+        collect_cands(cands);
+        const PrefillPick next = pick_next_tiny_warm_slot(cands);
+        if (!should_continue_tiny_warm_drain(next, drained_slots, drained_tokens)) break;
+        bool nok = true;
+        bool ndone = false;
+        if (!run_one_slot(next, nok, ndone)) break;
+        if (!nok || !ndone) break;
+        ++drained_slots;
+        drained_tokens += next.rem;
       }
-      (void)accept_generated_token(best_sid, first_tok);
-      maybe_refresh_snapshots(q_left, /*force=*/true);
     }
     return true;
   }
@@ -6232,8 +6447,19 @@ class MuseScheduler {
               };
               const int32_t n_prefill_df = prefilling_job_count();
               const int32_t df_ring_rounds =
-                  (n_prefill_df > 0) ? (has_warm_prefilling_job() ? 1 : 4) : 8;
+                  (n_prefill_df > 0)
+                      ? (has_warm_prefilling_job()
+                             ? 1
+                             : std::max<int32_t>(
+                                   1,
+                                   compute_prefill_decode_stride(
+                                       /*is_warm_or_short=*/false,
+                                       /*pp_active=*/true,
+                                       n_prefill_df + pending_prefill_count()) /
+                                       4))
+                      : 8;
               int64_t ring_toks = 0;
+              std::vector<DeferredDraftRewind> deferred_rewinds;
               const auto df_ring_cb =
                   [&](size_t,
                       std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> creqs,
@@ -6250,9 +6476,16 @@ class MuseScheduler {
                       static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
                   total_draft_accepted_.fetch_add(
                       static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
-                  total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count);
+                  const size_t prev_deferred = deferred_rewinds.size();
+                  total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count, &deferred_rewinds);
+                  if (deferred_rewinds.size() > prev_deferred) {
+                    cohort_alive = false;
+                  }
                   if (cancel_slot_job_if_requested(sid)) {
                     cohort_alive = false;
+                    continue;
+                  }
+                  if (deferred_rewinds.size() > prev_deferred) {
                     continue;
                   }
                   auto& sl = slots_[static_cast<size_t>(sid)];
@@ -6284,6 +6517,16 @@ class MuseScheduler {
               };
               ok = engine_.run_pp_dflash2_cohort_ring(
                   tree_reqs, sv, df_ring_rounds, tgt_bucket, df_ring_cb, ring_toks, gerr);
+              // Replay any non-zero draft rewinds ONLY after all PP worker threads have joined and
+              // all non-tail KvTreeCompact64 RPCs have completed so stage positions stay coherent.
+              if (ok) {
+                for (const auto& dr : deferred_rewinds) {
+                  if (!engine_.rewind_slot(dr.sid, dr.n) && !dr.finished) {
+                    engine_.reset_slot(dr.sid);
+                    fail_slot_job(dr.sid, 503, "a draft left the page out of step with its words");
+                  }
+                }
+              }
               if (ok && ring_toks > 0 && n_prefill_df > 0) {
                 decode_steps_since_prefill_ = kColdPrefillDecodeStride;
               }
@@ -6531,7 +6774,14 @@ class MuseScheduler {
             if (any_logits && nr >= 4u) sampler_pool_.parallel_for(nr, sample_one);
             else for (size_t b = 0; b < nr; ++b) sample_one(b);
           };
-          int32_t ring_max_rounds = has_warm_prefilling_job() ? 4 : 16;
+          const int32_t n_prefill_ring = prefilling_job_count();
+          int32_t ring_max_rounds = 16;
+          if (n_prefill_ring > 0) {
+            ring_max_rounds = compute_prefill_decode_stride(
+                has_warm_prefilling_job(),
+                /*pp_active=*/true,
+                n_prefill_ring + pending_prefill_count());
+          }
           if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
             for (int32_t sid : active_sids) {
               ring_max_rounds = std::min(ring_max_rounds, opts_.ctx - engine_.slot_pos(sid));
@@ -6704,6 +6954,7 @@ class MuseScheduler {
   DecodeConcurrencyGovernor gov_{};
   size_t overflow_rr_cursor_{0};
   int32_t decode_steps_since_prefill_{0};
+  int32_t last_warm_prefill_sid_{-1};
   class BatchSamplerPool {
    public:
     BatchSamplerPool() = default;
@@ -9168,6 +9419,7 @@ int main(int argc, char** argv) {
   init_opts.ze_pci_bdf = opts.ze_pci_bdf;
   init_opts.pp_devices = opts.pp_devices;
   init_opts.pp_layers = opts.pp_layers;
+  init_opts.pp_expect_dflash2 = !opts.assistant_dir.empty();
   init_opts.pp_worker_shm = opts.pp_worker_shm;
   init_opts.pp_worker_stage = opts.pp_worker_stage;
   if (opts.pp_worker_shm.empty() && !opts.pp_devices.empty()) {
@@ -9184,8 +9436,10 @@ int main(int argc, char** argv) {
   init_opts.auto_max_batch_uma = !opts.max_batch_set;
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-  // Multi-GPU PP Catalyst-ZE: promote default max_batch 512 -> 1024 so solo prefills stream
-  // weights 2x fewer times while interleaved prefill dynamically caps chunks at 512.
+  // Multi-GPU PP Catalyst-ZE (32 GiB+ VRAM): promote default max_batch 512 -> 1024 so solo
+  // prefills stream weights 2x fewer times while interleaved prefill dynamically caps chunks at 512.
+  // Catalyst-CUDA keeps default max_batch=512 so 10-12 GiB discrete cards preserve elastic KV VRAM
+  // (pass --max-batch 1024 explicitly on 24-32 GiB CUDA rigs).
   if (!opts.max_batch_set && opts.pp_devices.size() >= 2u && init_opts.max_batch < 1024) {
     init_opts.max_batch = 1024;
   }
@@ -9229,6 +9483,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.dflash_swa_window = opts.dflash_swa_window;
+  init_opts.dflash_draft_block = opts.dflash_draft_block;
   init_opts.dflash_kv_quant = opts.dflash_kv_quant;
   init_opts.assistant_fitq2_gguf_path = opts.assistant_fitq2_gguf_path;
   init_opts.solospec_ar_gguf_path = opts.solospec_ar_path;

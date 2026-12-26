@@ -16921,6 +16921,253 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_loop_ctrl_down_reduce(
   out_z[idx] = sum;
 }
 
+// Fused single-pass RMS-norm + bottleneck projection (M >= 4, 1 <= R <= 64, (D & 3) == 0):
+//   z[m, r] = inv_x[m] * dot(x[m], W[r, 0..D)) + inv_m[m] * dot(msg[m], W[r, D..2D))
+// Eliminates the [M, 2*D] FP32 loop_cat DRAM buffer and computes all R <= 64 outputs in one WG
+// per 32-row tile (10x less DRAM traffic vs prep + R/8 down_m32 on 109 MiB loop_cat).
+// Tiles: M=32, R=64, K=32, 2x4 outputs/thread, 12.6 KiB LDS (zero spills).
+// Optional Split-K (kSplitK=true, gridDim.z = k_splits) splits D across CUs when M <= 512.
+template <bool kSplitK>
+__device__ __forceinline__ void muse_loop_ctrl_prep_down_m32_r64_impl(
+    const float* __restrict__ x,         // [M, D]
+    const float* __restrict__ msg,       // [M, D]
+    const float* __restrict__ down_w,    // [R, 2*D]
+    float* __restrict__ out_buf,         // [M, R] (!kSplitK) or [2, k_splits, M, R] (kSplitK)
+    float* __restrict__ ss_part,         // nullptr (!kSplitK) or [2, k_splits, M] (kSplitK)
+    int32_t M,
+    int32_t R,
+    int32_t D,
+    float eps) noexcept {
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 32;
+  if (m_base >= M || R <= 0 || R > 64 || D <= 0) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t c_mr = tid >> 3;       // 0..31 (row inside 32-row tile)
+  const int32_t c_k4 = tid & 7;        // 0..7  (x4 floats = 32)
+  const int32_t out_mr0 = tid >> 4;    // 0..15 (rows out_mr0, out_mr0 + 16)
+  const int32_t out_rc0 = tid & 15;    // 0..15 (cols out_rc0 + 0, 16, 32, 48)
+  const int32_t c_gm = m_base + c_mr;
+  const bool c_valid_m = (c_gm < M);
+  const int32_t two_D = D << 1;
+  const int32_t k_off = c_k4 << 2;
+
+  __shared__ float sX[32][33];
+  __shared__ float sW[64][33];
+  __shared__ float sSSx[32];
+  __shared__ float sSSm[32];
+
+  int32_t d_beg = 0;
+  int32_t d_end = D;
+  if constexpr (kSplitK) {
+    const int32_t k_splits = static_cast<int32_t>(gridDim.z);
+    const int32_t k_sid = static_cast<int32_t>(blockIdx.z);
+    const int32_t n_d32 = (D + 31) >> 5;
+    const int32_t chunk_d32 = (n_d32 + k_splits - 1) / k_splits;
+    d_beg = min(D, (k_sid * chunk_d32) << 5);
+    d_end = min(D, ((k_sid + 1) * chunk_d32) << 5);
+  }
+
+  auto load_w_row = [&](const float* w_row, int32_t s_r, int32_t kc) {
+    if (w_row != nullptr && (kc + 3 < d_end)) {
+      const float4 wv = *reinterpret_cast<const float4*>(w_row + kc);
+      sW[s_r][k_off + 0] = wv.x;
+      sW[s_r][k_off + 1] = wv.y;
+      sW[s_r][k_off + 2] = wv.z;
+      sW[s_r][k_off + 3] = wv.w;
+    } else {
+#pragma unroll
+      for (int32_t j = 0; j < 4; ++j) {
+        sW[s_r][k_off + j] = (w_row != nullptr && (kc + j < d_end)) ? w_row[kc + j] : 0.0f;
+      }
+    }
+  };
+
+  auto run_half = [&](const float* src, int32_t w_d_off, float (&acc)[2][4], float& row_ss) {
+    row_ss = 0.0f;
+    const float* src_row =
+        c_valid_m ? (src + static_cast<size_t>(c_gm) * static_cast<size_t>(D)) : nullptr;
+    const float* w0_row =
+        (c_mr < R) ? (down_w + static_cast<size_t>(c_mr) * static_cast<size_t>(two_D) + w_d_off) : nullptr;
+    const float* w1_row =
+        (c_mr + 32 < R) ? (down_w + static_cast<size_t>(c_mr + 32) * static_cast<size_t>(two_D) + w_d_off) : nullptr;
+    for (int32_t d0 = d_beg; d0 < d_end; d0 += 32) {
+      const int32_t kc = d0 + k_off;
+      float sx = 0.0f;
+      if (c_valid_m && (kc + 3 < d_end)) {
+        const float4 xv = *reinterpret_cast<const float4*>(src_row + kc);
+        sX[c_mr][k_off + 0] = xv.x;
+        sX[c_mr][k_off + 1] = xv.y;
+        sX[c_mr][k_off + 2] = xv.z;
+        sX[c_mr][k_off + 3] = xv.w;
+        sx = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, xv.w * xv.w)));
+      } else {
+#pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+          const float vv = (c_valid_m && (kc + j < d_end)) ? src_row[kc + j] : 0.0f;
+          sX[c_mr][k_off + j] = vv;
+          sx = fmaf(vv, vv, sx);
+        }
+      }
+#if defined(__CUDACC__)
+      sx += __shfl_xor_sync(0xFFFFFFFFu, sx, 4, 8);
+      sx += __shfl_xor_sync(0xFFFFFFFFu, sx, 2, 8);
+      sx += __shfl_xor_sync(0xFFFFFFFFu, sx, 1, 8);
+#else
+      sx += __shfl_xor(sx, 4, 8);
+      sx += __shfl_xor(sx, 2, 8);
+      sx += __shfl_xor(sx, 1, 8);
+#endif
+      if (c_k4 == 0 && c_valid_m) row_ss += sx;
+      load_w_row(w0_row, c_mr, kc);
+      load_w_row(w1_row, c_mr + 32, kc);
+      __syncthreads();
+
+#pragma unroll 4
+      for (int32_t k = 0; k < 32; ++k) {
+        const float x0 = sX[out_mr0][k];
+        const float x1 = sX[out_mr0 + 16][k];
+#pragma unroll
+        for (int32_t c = 0; c < 4; ++c) {
+          const float wv = sW[out_rc0 + (c << 4)][k];
+          acc[0][c] = fmaf(x0, wv, acc[0][c]);
+          acc[1][c] = fmaf(x1, wv, acc[1][c]);
+        }
+      }
+      __syncthreads();
+    }
+  };
+
+  float acc_x[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc_m[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+  float row_ssx = 0.0f;
+  float row_ssm = 0.0f;
+  run_half(x, 0, acc_x, row_ssx);
+  run_half(msg, D, acc_m, row_ssm);
+
+  if constexpr (kSplitK) {
+    const size_t k_splits = static_cast<size_t>(gridDim.z);
+    const size_t k_sid = static_cast<size_t>(blockIdx.z);
+    const size_t plane = k_splits * static_cast<size_t>(M) * static_cast<size_t>(R);
+    const size_t base = k_sid * static_cast<size_t>(M) * static_cast<size_t>(R);
+    if (c_k4 == 0 && c_valid_m) {
+      const size_t ss_plane = k_splits * static_cast<size_t>(M);
+      const size_t ss_idx = k_sid * static_cast<size_t>(M) + static_cast<size_t>(c_gm);
+      ss_part[ss_idx] = row_ssx;
+      ss_part[ss_plane + ss_idx] = row_ssm;
+    }
+#pragma unroll
+    for (int32_t j = 0; j < 2; ++j) {
+      const int32_t gm = m_base + out_mr0 + (j << 4);
+      if (gm < M) {
+        const size_t roff = base + static_cast<size_t>(gm) * static_cast<size_t>(R);
+#pragma unroll
+        for (int32_t c = 0; c < 4; ++c) {
+          const int32_t gr = out_rc0 + (c << 4);
+          if (gr < R) {
+            out_buf[roff + static_cast<size_t>(gr)] = acc_x[j][c];
+            out_buf[plane + roff + static_cast<size_t>(gr)] = acc_m[j][c];
+          }
+        }
+      }
+    }
+  } else {
+    if (c_k4 == 0 && c_valid_m) {
+      sSSx[c_mr] = row_ssx;
+      sSSm[c_mr] = row_ssm;
+    }
+    __syncthreads();
+    const float inv_d = 1.0f / static_cast<float>(D);
+#pragma unroll
+    for (int32_t j = 0; j < 2; ++j) {
+      const int32_t lr = out_mr0 + (j << 4);
+      const int32_t gm = m_base + lr;
+      if (gm < M) {
+        const float ix = rsqrtf(sSSx[lr] * inv_d + eps);
+        const float im = rsqrtf(sSSm[lr] * inv_d + eps);
+        const size_t roff = static_cast<size_t>(gm) * static_cast<size_t>(R);
+#pragma unroll
+        for (int32_t c = 0; c < 4; ++c) {
+          const int32_t gr = out_rc0 + (c << 4);
+          if (gr < R) {
+            out_buf[roff + static_cast<size_t>(gr)] = acc_x[j][c] * ix + acc_m[j][c] * im;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Grid: (1, (M + 31) / 32, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_loop_ctrl_prep_down_m32_r64(
+    const float* __restrict__ x,         // [M, D]
+    const float* __restrict__ msg,       // [M, D]
+    const float* __restrict__ down_w,    // [R, 2*D]
+    float* __restrict__ out_z,           // [M, R]
+    int32_t M,
+    int32_t R,
+    int32_t D,
+    float eps) {
+  muse_loop_ctrl_prep_down_m32_r64_impl<false>(x, msg, down_w, out_z, nullptr, M, R, D, eps);
+}
+
+// Grid: (1, (M + 31) / 32, k_splits), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_loop_ctrl_prep_down_m32_r64_splitk(
+    const float* __restrict__ x,         // [M, D]
+    const float* __restrict__ msg,       // [M, D]
+    const float* __restrict__ down_w,    // [R, 2*D]
+    float* __restrict__ partials,        // [2, k_splits, M, R]
+    float* __restrict__ ss_part,         // [2, k_splits, M]
+    int32_t M,
+    int32_t R,
+    int32_t D,
+    float eps) {
+  muse_loop_ctrl_prep_down_m32_r64_impl<true>(x, msg, down_w, partials, ss_part, M, R, D, eps);
+}
+
+// Deterministic Split-K reducer for k_muse_loop_ctrl_prep_down_m32_r64_splitk.
+// Grid: (M, 1, 1), Block: 64.
+extern "C" __global__ void __launch_bounds__(64) k_muse_loop_ctrl_prep_down_r64_reduce(
+    const float* __restrict__ partials,  // [2, k_splits, M, R]
+    const float* __restrict__ ss_part,   // [2, k_splits, M]
+    float* __restrict__ out_z,           // [M, R]
+    int32_t M,
+    int32_t R,
+    int32_t D,
+    int32_t k_splits,
+    float eps) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  const int32_t r = static_cast<int32_t>(threadIdx.x);
+  if (m >= M || R <= 0 || R > 64 || D <= 0) return;
+
+  __shared__ float sInvX, sInvM;
+  if (r == 0) {
+    const size_t ss_plane = static_cast<size_t>(k_splits) * static_cast<size_t>(M);
+    float ssx = 0.0f, ssm = 0.0f;
+    for (int32_t s = 0; s < k_splits; ++s) {
+      const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m);
+      ssx += ss_part[idx];
+      ssm += ss_part[ss_plane + idx];
+    }
+    const float inv_d = 1.0f / static_cast<float>(D);
+    sInvX = rsqrtf(ssx * inv_d + eps);
+    sInvM = rsqrtf(ssm * inv_d + eps);
+  }
+  __syncthreads();
+
+  if (r < R) {
+    const size_t stride = static_cast<size_t>(M) * static_cast<size_t>(R);
+    const size_t plane = static_cast<size_t>(k_splits) * stride;
+    const size_t base = static_cast<size_t>(m) * static_cast<size_t>(R) + static_cast<size_t>(r);
+    float sx = 0.0f, sm = 0.0f;
+    for (int32_t s = 0; s < k_splits; ++s) {
+      const size_t off = static_cast<size_t>(s) * stride + base;
+      sx += partials[off];
+      sm += partials[plane + off];
+    }
+    out_z[base] = sx * sInvX + sm * sInvM;
+  }
+}
+
 // M-tiled gain & forget gate apply (M >= 8):
 //   g = tanhf(dot(z[m], gain_w[d])), f = tanhf(dot(z[m], forget_w[d]))
 //   out[m, d] = x[m, d] - f * x[m, d] + g * msg[m, d]

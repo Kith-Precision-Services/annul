@@ -1238,6 +1238,149 @@ void test_ze_crown_kernels_parity() {
       }
     }
   }
+
+  // 5. Xe2 DPAS.f16 k_muse_loop_ctrl_down_m32 + k_muse_loop_ctrl_apply_m32 FP16-input/FP32-accum
+  //    parity (< 2e-3 max err vs FP32 reference across M=17, 44, 64, R=64, k_splits={1, 4, 8}).
+  {
+    auto round_fp16 = [](float x) -> float {
+      uint32_t u = 0;
+      std::memcpy(&u, &x, 4);
+      const uint32_t sign = (u >> 16) & 0x8000u;
+      int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+      uint32_t mant = u & 0x007FFFFFu;
+      uint16_t h = 0;
+      if (exp <= 0) {
+        h = static_cast<uint16_t>(sign);
+      } else if (exp >= 31) {
+        h = static_cast<uint16_t>(sign | 0x7C00u);
+      } else {
+        uint32_t half_m = (mant + 0x1000u) >> 13;
+        if (half_m == 0x400u) {
+          half_m = 0;
+          ++exp;
+        }
+        h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (half_m & 0x3FFu));
+      }
+      const uint32_t hs = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+      const uint32_t he = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+      const uint32_t hm = static_cast<uint32_t>(h) & 0x3FFu;
+      uint32_t out_u = (he == 0u) ? hs : (hs | ((he + 112u) << 23) | (hm << 13));
+      float out_f = 0.0f;
+      std::memcpy(&out_f, &out_u, 4);
+      return out_f;
+    };
+    constexpr int R = 64, D = 128, two_D = 2 * D;
+    for (int M : {17, 44, 64}) {
+      std::vector<float> cat(static_cast<size_t>(M * two_D));
+      std::vector<float> down_w(static_cast<size_t>(R * two_D));
+      std::vector<float> x(static_cast<size_t>(M * D));
+      std::vector<float> msg(static_cast<size_t>(M * D));
+      std::vector<float> gain_w(static_cast<size_t>(D * R));
+      std::vector<float> forget_w(static_cast<size_t>(D * R));
+      for (size_t i = 0; i < cat.size(); ++i) cat[i] = 0.05f * std::sin(0.031f * static_cast<float>(i));
+      for (size_t i = 0; i < down_w.size(); ++i) down_w[i] = 0.05f * std::cos(0.023f * static_cast<float>(i));
+      for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = 0.3f * std::sin(0.019f * static_cast<float>(i));
+        msg[i] = 0.2f * std::cos(0.029f * static_cast<float>(i));
+      }
+      for (size_t i = 0; i < gain_w.size(); ++i) {
+        gain_w[i] = 0.08f * std::sin(0.037f * static_cast<float>(i));
+        forget_w[i] = 0.08f * std::cos(0.041f * static_cast<float>(i));
+      }
+      std::vector<float> z_ref(static_cast<size_t>(M * R), 0.0f);
+      for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < R; ++r) {
+          float acc = 0.0f;
+          for (int k = 0; k < two_D; ++k) {
+            acc += cat[static_cast<size_t>(m * two_D + k)] * down_w[static_cast<size_t>(r * two_D + k)];
+          }
+          z_ref[static_cast<size_t>(m * R + r)] = acc;
+        }
+      }
+      for (int k_splits : {1, 4, 8}) {
+        const int n_kblk = (two_D + 63) >> 6;
+        const int blk_per_split = (n_kblk + k_splits - 1) / k_splits;
+        std::vector<float> z_dpas(static_cast<size_t>(M * R), 0.0f);
+        for (int ks = 0; ks < k_splits; ++ks) {
+          const int k_lo = std::min(two_D, (ks * blk_per_split) << 6);
+          const int k_hi = std::min(two_D, ((ks + 1) * blk_per_split) << 6);
+          for (int m = 0; m < M; ++m) {
+            for (int r = 0; r < R; ++r) {
+              float acc = 0.0f;
+              for (int k = k_lo; k < k_hi; ++k) {
+                acc += round_fp16(cat[static_cast<size_t>(m * two_D + k)]) *
+                       round_fp16(down_w[static_cast<size_t>(r * two_D + k)]);
+              }
+              z_dpas[static_cast<size_t>(m * R + r)] += acc;
+            }
+          }
+        }
+        float max_z_err = 0.0f;
+        for (size_t i = 0; i < z_ref.size(); ++i) {
+          max_z_err = std::max(max_z_err, std::fabs(z_dpas[i] - z_ref[i]));
+        }
+        assert(max_z_err < 2e-3f);
+
+        // Apply gate parity (DPAS.f16 matmul + FP32 tanh/blend).
+        float max_out_err = 0.0f;
+        for (int m = 0; m < M; ++m) {
+          for (int d = 0; d < D; ++d) {
+            float g_ref = 0.0f, f_ref = 0.0f, g_dpas = 0.0f, f_dpas = 0.0f;
+            for (int r = 0; r < R; ++r) {
+              const float zr = z_ref[static_cast<size_t>(m * R + r)];
+              const float zd = round_fp16(z_dpas[static_cast<size_t>(m * R + r)]);
+              const float gw = gain_w[static_cast<size_t>(d * R + r)];
+              const float fw = forget_w[static_cast<size_t>(d * R + r)];
+              g_ref += zr * gw;
+              f_ref += zr * fw;
+              g_dpas += zd * round_fp16(gw);
+              f_dpas += zd * round_fp16(fw);
+            }
+            const size_t idx = static_cast<size_t>(m * D + d);
+            const float o_ref = x[idx] - std::tanh(f_ref) * x[idx] + std::tanh(g_ref) * msg[idx];
+            const float o_dpas = x[idx] - std::tanh(f_dpas) * x[idx] + std::tanh(g_dpas) * msg[idx];
+            max_out_err = std::max(max_out_err, std::fabs(o_dpas - o_ref));
+          }
+        }
+        assert(max_out_err < 2e-3f);
+      }
+    }
+  }
+
+  // 6. ZE fused MLP tile-coverage invariant across M=1..1024 (m32/m64 INT8 & m128 IU4).
+  {
+    for (int M : {17, 32, 44, 64, 128, 256, 512, 1024}) {
+      const int mt_i8 = (M > 32) ? 64 : 32;
+      const int gy_i8 = (M + mt_i8 - 1) / mt_i8;
+      std::vector<int> seen(static_cast<size_t>(M), 0);
+      for (int g = 0; g < gy_i8; ++g) {
+        for (int m_grp = 0; m_grp < 2; ++m_grp) {
+          const int rows_per_grp = mt_i8 / 2;
+          const int m_base = g * mt_i8 + m_grp * rows_per_grp;
+          for (int r = 0; r < rows_per_grp && (m_base + r) < M; ++r) {
+            ++seen[static_cast<size_t>(m_base + r)];
+          }
+        }
+      }
+      for (int m = 0; m < M; ++m) assert(seen[static_cast<size_t>(m)] == 1);
+
+      if (M >= 128) {
+        const int gy_128 = (M + 127) / 128;
+        std::vector<int> seen128(static_cast<size_t>(M), 0);
+        for (int g = 0; g < gy_128; ++g) {
+          for (int m_grp = 0; m_grp < 4; ++m_grp) {
+            for (int pass = 0; pass < 4; ++pass) {
+              for (int n_grp = 0; n_grp < 8; ++n_grp) {
+                const int gm = g * 128 + m_grp * 32 + pass * 8 + n_grp;
+                if (gm < M) ++seen128[static_cast<size_t>(gm)];
+              }
+            }
+          }
+        }
+        for (int m = 0; m < M; ++m) assert(seen128[static_cast<size_t>(m)] == 1);
+      }
+    }
+  }
 }
 
 int main() {

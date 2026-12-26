@@ -289,9 +289,35 @@ void test_chunked_prefill_interleaves_sjf_cancel_and_short_page(
           /*sparse=*/nullptr, /*max_microbatch_override=*/256));
       assert(done);
       assert(yst.off == yst.total_new);
+      // 6. rewind_slot(0, 0) is a validated no-op; negative/over-range rewinds fail cleanly.
+      const int32_t pos_before = engine.slot_pos(0);
+      assert(pos_before > 0);
+      assert(engine.rewind_slot(0, 0));
+      assert(engine.slot_pos(0) == pos_before);
+      assert(!engine.rewind_slot(0, -1));
+      assert(!engine.rewind_slot(0, pos_before + 1));
+      assert(engine.rewind_slot(0, 2));
+      assert(engine.slot_pos(0) == pos_before - 2);
       engine.reset_slot(0);
     }
-    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + mid-prefill cancel + short_page=2048 + mid-wave yield\n");
+
+    // 7. Co-arriving warm prompts (4x ~1.5k) advance via fair round-robin and enter decode
+    // together without HOL starvation (every peer produces tokens cleanly with zero failure).
+    {
+      std::vector<std::shared_ptr<MuseJob>> co_jobs;
+      co_jobs.reserve(4u);
+      for (int i = 0; i < 4; ++i) {
+        co_jobs.push_back(make_job(body("CO", {words(1450, 200 + i)}, /*max_tokens=*/8), /*stream=*/true));
+        assert(co_jobs.back()->ptoks.size() > 1024u && co_jobs.back()->ptoks.size() <= 2048u);
+      }
+      for (auto& j : co_jobs) sched.enqueue(j);
+      for (auto& j : co_jobs) {
+        std::unique_lock<std::mutex> lk(j->mu);
+        j->cv.wait(lk, [&] { return j->finished; });
+        assert(!j->failed && j->n_gen == 8);
+      }
+    }
+    std::printf("[PASS] chunked prefill interleaving + warm/short SJF + fair warm RR + mid-prefill cancel + short_page=2048 + mid-wave yield + rewind_slot(0)\n");
   });
 }
 
@@ -426,11 +452,146 @@ void test_one_oom_slot_does_not_fail_its_wave(const std::vector<uint8_t>& blob,
 #endif
 }
 
+void test_fair_chunked_prefill_policy() {
+  // 1. Warm/short classification strictly uses initial `total_new <= 2048`, NEVER remaining `rem`.
+  assert(is_warm_or_short_prefill(1));
+  assert(is_warm_or_short_prefill(1500));
+  assert(is_warm_or_short_prefill(2048));
+  assert(!is_warm_or_short_prefill(2049));
+  assert(!is_warm_or_short_prefill(3000));
+  {
+    // A 3000-tok cold prompt at rem=500 MUST remain cold, and a 1500-tok warm prompt at rem=1500 MUST preempt it.
+    const std::vector<PrefillCandidate> cold_only{{/*sid=*/0, /*total_new=*/3000, /*rem=*/500, /*req_seq=*/1}};
+    const auto p_cold = pick_next_prefill_slot(cold_only, -1);
+    assert(p_cold.sid == 0 && p_cold.rem == 500 && !p_cold.is_warm_or_short && p_cold.n_warm == 0 && p_cold.n_bound == 1);
+
+    const std::vector<PrefillCandidate> mixed{
+        {0, 3000, 500, 1},
+        {2, 1500, 1500, 2},
+    };
+    const auto p_mix = pick_next_prefill_slot(mixed, -1);
+    assert(p_mix.sid == 2 && p_mix.rem == 1500 && p_mix.is_warm_or_short && p_mix.n_warm == 1 && p_mix.n_bound == 2);
+  }
+
+  // 2. Co-arriving warm round-robin when !has_active_decode + max_steps_here=1 when has_active_decode.
+  {
+    const std::vector<PrefillCandidate> four_warm{
+        {0, 1500, 1500, 10},
+        {1, 1500, 1500, 11},
+        {2, 1500, 1500, 12},
+        {3, 1500, 1500, 13},
+    };
+    int32_t last = -1;
+    std::vector<int32_t> order;
+    for (int step = 0; step < 6; ++step) {
+      const auto pk = pick_next_prefill_slot(four_warm, last);
+      assert(pk.is_warm_or_short && pk.n_warm == 4);
+      assert(compute_prefill_max_steps(pk.is_warm_or_short, /*has_active_decode=*/false, pk.n_warm) == 1);
+      order.push_back(pk.sid);
+      last = pk.sid;
+    }
+    const std::vector<int32_t> expect{0, 1, 2, 3, 0, 1};
+    assert(order == expect);
+
+    // Tiny warm-hit drain: 16 x 1-tok warm hits drain in one tick, never pulling rem=65,
+    // and bounded strictly by kTinyWarmDrainMaxSlots (16) and kTinyWarmDrainMaxTotalTokens (256).
+    {
+      std::vector<PrefillCandidate> sixteen_tiny;
+      for (int32_t i = 0; i < 16; ++i) {
+        sixteen_tiny.push_back(PrefillCandidate{i, 800, 1, static_cast<uint64_t>(i + 1)});
+      }
+      sixteen_tiny.push_back(PrefillCandidate{16, 800, 65, 17});
+      int32_t drained_slots = 0;
+      int32_t drained_tokens = 0;
+      while (!sixteen_tiny.empty()) {
+        const PrefillPick pk = pick_next_tiny_warm_slot(sixteen_tiny);
+        if (drained_slots > 0 &&
+            !should_continue_tiny_warm_drain(pk, drained_slots, drained_tokens)) {
+          break;
+        }
+        if (pk.sid < 0) break;
+        assert(pk.rem == 1);
+        ++drained_slots;
+        drained_tokens += pk.rem;
+        sixteen_tiny.erase(
+            std::remove_if(sixteen_tiny.begin(), sixteen_tiny.end(),
+                           [&](const PrefillCandidate& c) { return c.sid == pk.sid; }),
+            sixteen_tiny.end());
+      }
+      assert(drained_slots == 16 && drained_tokens == 16);
+      assert(sixteen_tiny.size() == 1u && sixteen_tiny[0].sid == 16);
+      assert(!should_continue_tiny_warm_drain(PrefillPick{0, 1, true, 1, 1}, 16, 16));
+      assert(!should_continue_tiny_warm_drain(PrefillPick{0, 64, true, 1, 1}, 4, 193));
+      assert(should_continue_tiny_warm_drain(PrefillPick{0, 64, true, 1, 1}, 4, 192));
+      assert(!should_continue_tiny_warm_drain(PrefillPick{0, 65, true, 1, 1}, 1, 1));
+      // Cold prompt tail (total_new > 2048) must never hijack the tiny warm lane even when rem <= 64.
+      assert(pick_next_tiny_warm_slot({{0, /*total_new=*/24000, /*rem=*/32, 1}}).sid == -1);
+      const PrefillPick mixed_tail = pick_next_tiny_warm_slot({
+          {0, /*total_new=*/24000, /*rem=*/16, 1},
+          {1, /*total_new=*/800, /*rem=*/32, 2},
+      });
+      assert(mixed_tail.sid == 1 && mixed_tail.rem == 32 && mixed_tail.is_warm_or_short);
+    }
+
+    // --dflash-draft-block CLI validation (0 or 2..16).
+    {
+      CliOptions o{};
+      std::string cli_err;
+      const char* good_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "6"};
+      assert(parse_cli(4, const_cast<char**>(good_args), o, cli_err) && o.dflash_draft_block == 6);
+      const char* zero_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "0"};
+      assert(parse_cli(4, const_cast<char**>(zero_args), o, cli_err) && o.dflash_draft_block == 0);
+      const char* bad_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "1"};
+      assert(!parse_cli(4, const_cast<char**>(bad_args), o, cli_err));
+      const char* bad_hi[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "17"};
+      assert(!parse_cli(4, const_cast<char**>(bad_hi), o, cli_err));
+    }
+
+    // Solo warm with no active decode still runs 4-step fast path; active decode ALWAYS caps at 1 step.
+    assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/false, /*n_warm=*/1) == 4);
+    assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/true, /*n_warm=*/1) == 1);
+    assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/true, /*n_warm=*/4) == 1);
+    assert(compute_prefill_max_steps(/*warm=*/false, /*has_active_decode=*/false, /*n_warm=*/0) == 1);
+    assert(compute_prefill_max_steps(/*warm=*/false, /*has_active_decode=*/true, /*n_warm=*/0) == 1);
+  }
+
+  // 3. Cold SJF tie-breaking (smallest rem, then oldest req_seq).
+  {
+    const std::vector<PrefillCandidate> colds{
+        {0, 32000, 28000, 1},
+        {1, 2580, 2580, 3},
+        {2, 2580, 2580, 2},
+    };
+    const auto pk = pick_next_prefill_slot(colds, -1);
+    assert(!pk.is_warm_or_short && pk.sid == 2 && pk.rem == 2580);
+  }
+
+  // 4. Backend- and crowd-aware decode stride scaling (single-GPU vs PP=3, n_waiting=1 vs 11).
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 1) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 11) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 1) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 11) == 4);
+
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 1) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 2) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 4) == 1);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 11) == 1);
+
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 1) == 16);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 2) == 8);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 4) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 8) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 11) == 2);
+
+  std::printf("[PASS] fair chunked prefill policy (total_new warm gate + warm RR + crowd/backend stride)\n");
+}
+
 }  // namespace
 
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
+  test_fair_chunked_prefill_policy();
   assert(test_pp_ring_pending_admission_guard());
   std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");

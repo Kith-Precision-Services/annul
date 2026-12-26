@@ -3,14 +3,18 @@
 //
 // Pure-POSIX multi-process pipeline-parallel (PP) IPC transport over /dev/shm.
 // Isolates each GPU stage in its own OS process (with ZE_AFFINITY_MASK set before
-// driver init) so the coordinator never loads libze and sibling stages cannot
-// trigger cross-device driver probing or teardown hangs on a faulted GPU.
+// driver init on Catalyst-ZE, or clean post-exec CUDA context creation on Catalyst-CUDA)
+// so the coordinator never loads libze/libcuda and sibling stages cannot trigger
+// cross-device driver probing or teardown hangs on a faulted GPU.
+// Note: Uses POSIX shm_open/mmap/fork/execv (/proc/self/exe on Linux & WSL2);
+// native Win32 IPC is not supported.
 
 #pragma once
 
 #include "kps/keel/muse_pp_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -22,6 +26,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -174,47 +179,10 @@ inline void pp_copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexce
   dst[n] = '\0';
 }
 
-inline bool parse_pci_bdf_tuple(std::string_view s, uint32_t out[4]) noexcept {
-  s = trim_ascii(s);
-  // Accept "0000:05:00.0" or shorthand "05:00.0".
-  auto parse_hex = [](std::string_view sv, uint32_t& val) noexcept -> bool {
-    if (sv.empty() || sv.size() > 8u) return false;
-    uint32_t acc = 0;
-    for (char c : sv) {
-      uint32_t d = 0;
-      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
-      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
-      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
-      else return false;
-      acc = (acc << 4) | d;
-    }
-    val = acc;
-    return true;
-  };
-  const size_t dot = s.rfind('.');
-  if (dot == std::string_view::npos) return false;
-  if (!parse_hex(s.substr(dot + 1u), out[3])) return false;
-  const std::string_view head = s.substr(0u, dot);
-  const size_t c1 = head.rfind(':');
-  if (c1 == std::string_view::npos) return false;
-  if (!parse_hex(head.substr(c1 + 1u), out[2])) return false;
-  const std::string_view head2 = head.substr(0u, c1);
-  const size_t c0 = head2.rfind(':');
-  if (c0 == std::string_view::npos) {
-    out[0] = 0u;
-    return parse_hex(head2, out[1]);
-  }
-  return parse_hex(head2.substr(0u, c0), out[0]) &&
-         parse_hex(head2.substr(c0 + 1u), out[1]);
-}
-
-[[nodiscard]] inline bool pp_bdf_equal(std::string_view a, std::string_view b) noexcept {
-  uint32_t ta[4]{}, tb[4]{};
-  if (parse_pci_bdf_tuple(a, ta) && parse_pci_bdf_tuple(b, tb)) {
-    return ta[0] == tb[0] && ta[1] == tb[1] && ta[2] == tb[2] && ta[3] == tb[3];
-  }
-  return trim_ascii(a) == trim_ascii(b);
-}
+enum class PpSpawnBackend : uint8_t {
+  CatalystZe = 0,
+  CatalystCuda = 1,
+};
 
 // Enumerates Intel DRM render nodes in ascending PCI BDF order (matching
 // ZE_ENABLE_PCI_ID_DEVICE_ORDER=1) without initializing libze in the coordinator.
@@ -720,19 +688,32 @@ class PpIpcCoordinator {
     return true;
   }
 
-  // Spawns all N workers via fork()+execv() with isolated ZE_AFFINITY_MASK ordinals.
+  // Spawns all N workers via fork()+execv() (safe because the coordinator never
+  // initializes libze or libcuda). On Catalyst-ZE each worker is isolated via
+  // ZE_AFFINITY_MASK; on Catalyst-CUDA each worker selects its ordinal or PCIe BDF
+  // via cuDeviceGet / cuDeviceGetByPCIBusId after execv().
   bool spawn_exec_workers(
       const std::vector<MusePpStageSpec>& specs,
       const std::vector<std::string>& base_argv,
-      std::string& err) {
+      std::string& err,
+      PpSpawnBackend backend = PpSpawnBackend::CatalystZe) {
     if (!shm_.valid() || static_cast<int32_t>(specs.size()) != n_stages_) {
       err = "PP IPC: init_shm must be called before spawn_exec_workers";
       return false;
     }
     std::vector<int32_t> ordinals(static_cast<size_t>(n_stages_), -1);
-    for (int32_t si = 0; si < n_stages_; ++si) {
-      if (!resolve_pci_bdf_to_ze_ordinal(specs[static_cast<size_t>(si)].pci_bdf, ordinals[si], err)) {
-        return false;
+    if (backend == PpSpawnBackend::CatalystZe) {
+      for (int32_t si = 0; si < n_stages_; ++si) {
+        if (!resolve_pci_bdf_to_ze_ordinal(specs[static_cast<size_t>(si)].pci_bdf, ordinals[si], err)) {
+          return false;
+        }
+      }
+    } else {
+      for (int32_t si = 0; si < n_stages_; ++si) {
+        PpCudaDeviceSpec cspec{};
+        if (!parse_pp_cuda_device_spec(specs[static_cast<size_t>(si)].pci_bdf, cspec, err)) {
+          return false;
+        }
       }
     }
     std::vector<std::string> exec_args = base_argv;
@@ -756,8 +737,12 @@ class PpIpcCoordinator {
         return false;
       }
       if (pid == 0) {
-        ::setenv("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1", 1);
-        ::setenv("ZE_AFFINITY_MASK", ord_str.c_str(), 1);
+        if (backend == PpSpawnBackend::CatalystZe) {
+          ::setenv("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1", 1);
+          ::setenv("ZE_AFFINITY_MASK", ord_str.c_str(), 1);
+        } else {
+          ::setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
+        }
         ::execv("/proc/self/exe", cargv.data());
         ::dprintf(STDERR_FILENO, "PP IPC: execv(/proc/self/exe) failed: %s\n", std::strerror(errno));
         ::_exit(127);
@@ -832,50 +817,15 @@ class PpIpcCoordinator {
     return true;
   }
 
-  bool submit_stage_cmd(int32_t si, PpIpcOpcode op, uint32_t& out_seq, std::string& err) {
-    out_seq = 0u;
-    if (!shm_.valid() || si < 0 || si >= n_stages_) {
+  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+    if (!shm_.valid() || si < 0 || si >= n_stages_ || si >= 32) {
       err = "PP IPC: invalid worker stage";
       return false;
     }
-    PpWorkerControl* c = ctrl(si);
-    c->opcode = static_cast<uint32_t>(op);
-    c->ok = 0;
-    c->err_msg[0] = '\0';
-    out_seq = ++last_cmd_seq_[static_cast<size_t>(si)];
-    c->cmd_seq.store(out_seq, std::memory_order_release);
-    pp_futex_wake_one(&c->cmd_seq);
-    return true;
-  }
-
-  bool wait_stage_ack(int32_t si, uint32_t seq, uint32_t timeout_ms, std::string& err) {
-    PpWorkerControl* c = ctrl(si);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    for (int spin = 0; spin < 512; ++spin) {
-      if (c->ack_seq.load(std::memory_order_acquire) == seq) goto done;
-      pp_cpu_relax();
-    }
-    while (c->ack_seq.load(std::memory_order_acquire) != seq) {
-      if (check_dead(si, err)) return false;
-      if (std::chrono::steady_clock::now() >= deadline) {
-        err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") RPC timed out";
-        return false;
-      }
-      pp_futex_wait_ne(&c->ack_seq, seq - 1u, 100);
-    }
-  done:
-    if (!c->ok) {
-      err = (c->err_msg[0] != '\0') ? std::string(c->err_msg)
-                                    : ("PP worker stage " + std::to_string(si) + " command failed");
-      return false;
-    }
-    return true;
-  }
-
-  bool call(int32_t si, PpIpcOpcode op, uint32_t timeout_ms, std::string& err) {
+    std::lock_guard<std::mutex> lk(stage_mu_[static_cast<size_t>(si)]);
     uint32_t seq = 0u;
-    if (!submit_stage_cmd(si, op, seq, err)) return false;
-    return wait_stage_ack(si, seq, timeout_ms, err);
+    if (!submit_stage_cmd_locked(si, op, seq, err)) return false;
+    return wait_stage_ack_locked(si, seq, timeout_ms, err);
   }
 
   // Dispatches `op` to every stage in `stages` before waiting on all of them so
@@ -893,7 +843,9 @@ class PpIpcCoordinator {
       return false;
     }
     uint32_t seen_mask = 0u;
-    for (int32_t si : stages) {
+    int32_t sorted_stages[32]{};
+    for (size_t i = 0u; i < stages.size(); ++i) {
+      const int32_t si = stages[i];
       if (si < 0 || si >= n_stages_ || si >= 32) {
         err = "PP IPC: call_parallel stage index out of range";
         return false;
@@ -904,12 +856,20 @@ class PpIpcCoordinator {
         return false;
       }
       seen_mask |= bit;
+      sorted_stages[i] = si;
+    }
+    // Acquire per-stage mutexes in canonical ascending order to prevent ABBA deadlock.
+    std::sort(sorted_stages, sorted_stages + stages.size());
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(stages.size());
+    for (size_t i = 0u; i < stages.size(); ++i) {
+      locks.emplace_back(stage_mu_[static_cast<size_t>(sorted_stages[i])]);
     }
     bool all_ok = true;
     std::string first_err;
     for (size_t i = 0u; i < stages.size(); ++i) {
       std::string serr;
-      if (submit_stage_cmd(stages[i], op, seqs[i], serr)) {
+      if (submit_stage_cmd_locked(stages[i], op, seqs[i], serr)) {
         submitted[i] = true;
       } else if (all_ok) {
         all_ok = false;
@@ -919,7 +879,7 @@ class PpIpcCoordinator {
     for (size_t i = 0u; i < stages.size(); ++i) {
       if (!submitted[i]) continue;
       std::string werr;
-      if (!wait_stage_ack(stages[i], seqs[i], timeout_ms, werr) && all_ok) {
+      if (!wait_stage_ack_locked(stages[i], seqs[i], timeout_ms, werr) && all_ok) {
         all_ok = false;
         first_err = std::move(werr);
       }
@@ -933,6 +893,7 @@ class PpIpcCoordinator {
       for (int32_t si = 0; si < n_stages_; ++si) {
         const pid_t pid = pids_[static_cast<size_t>(si)];
         if (pid <= 0) continue;
+        std::lock_guard<std::mutex> lk(stage_mu_[static_cast<size_t>(si)]);
         PpWorkerControl* c = ctrl(si);
         c->opcode = static_cast<uint32_t>(PpIpcOpcode::Shutdown);
         const uint32_t seq = ++last_cmd_seq_[static_cast<size_t>(si)];
@@ -991,6 +952,46 @@ class PpIpcCoordinator {
   }
 
  private:
+  bool submit_stage_cmd_locked(int32_t si, PpIpcOpcode op, uint32_t& out_seq, std::string& err) {
+    out_seq = 0u;
+    if (!shm_.valid() || si < 0 || si >= n_stages_) {
+      err = "PP IPC: invalid worker stage";
+      return false;
+    }
+    PpWorkerControl* c = ctrl(si);
+    c->opcode = static_cast<uint32_t>(op);
+    c->ok = 0;
+    c->err_msg[0] = '\0';
+    out_seq = ++last_cmd_seq_[static_cast<size_t>(si)];
+    c->cmd_seq.store(out_seq, std::memory_order_release);
+    pp_futex_wake_one(&c->cmd_seq);
+    return true;
+  }
+
+  bool wait_stage_ack_locked(int32_t si, uint32_t seq, uint32_t timeout_ms, std::string& err) {
+    PpWorkerControl* c = ctrl(si);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (int spin = 0; spin < 512; ++spin) {
+      if (c->ack_seq.load(std::memory_order_acquire) == seq) goto done;
+      pp_cpu_relax();
+    }
+    while (c->ack_seq.load(std::memory_order_acquire) != seq) {
+      if (check_dead(si, err)) return false;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf + ") RPC timed out";
+        return false;
+      }
+      pp_futex_wait_ne(&c->ack_seq, seq - 1u, 100);
+    }
+  done:
+    if (!c->ok) {
+      err = (c->err_msg[0] != '\0') ? std::string(c->err_msg)
+                                    : ("PP worker stage " + std::to_string(si) + " command failed");
+      return false;
+    }
+    return true;
+  }
+
   bool check_dead(int32_t si, std::string& err) {
     const pid_t pid = pids_[static_cast<size_t>(si)];
     if (pid <= 0) return false;
@@ -1011,6 +1012,7 @@ class PpIpcCoordinator {
   PpShmRegion tap_shm_;
   std::vector<pid_t> pids_;
   std::vector<uint32_t> last_cmd_seq_;
+  std::array<std::mutex, 32> stage_mu_;
   int32_t n_stages_ = 0;
 };
 

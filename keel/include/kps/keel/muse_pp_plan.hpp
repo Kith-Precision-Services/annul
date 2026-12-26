@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <span>
 #include <string>
@@ -73,6 +74,127 @@ inline bool parse_pp_devices(
     out.emplace_back(tok);
     if (comma == std::string_view::npos) break;
     pos = comma + 1;
+  }
+  return true;
+}
+
+inline bool parse_pci_bdf_tuple(std::string_view s, uint32_t out[4]) noexcept {
+  s = trim_ascii(s);
+  // Accept "0000:05:00.0" or shorthand "05:00.0".
+  auto parse_hex = [](std::string_view sv, uint32_t& val) noexcept -> bool {
+    if (sv.empty() || sv.size() > 8u) return false;
+    uint32_t acc = 0;
+    for (char c : sv) {
+      uint32_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+      else return false;
+      acc = (acc << 4) | d;
+    }
+    val = acc;
+    return true;
+  };
+  const size_t dot = s.rfind('.');
+  if (dot == std::string_view::npos) return false;
+  if (!parse_hex(s.substr(dot + 1u), out[3])) return false;
+  const std::string_view head = s.substr(0u, dot);
+  const size_t c1 = head.rfind(':');
+  if (c1 == std::string_view::npos) return false;
+  if (!parse_hex(head.substr(c1 + 1u), out[2])) return false;
+  const std::string_view head2 = head.substr(0u, c1);
+  const size_t c0 = head2.rfind(':');
+  if (c0 == std::string_view::npos) {
+    out[0] = 0u;
+    return parse_hex(head2, out[1]);
+  }
+  return parse_hex(head2.substr(0u, c0), out[0]) &&
+         parse_hex(head2.substr(c0 + 1u), out[1]);
+}
+
+[[nodiscard]] inline bool pp_bdf_equal(std::string_view a, std::string_view b) noexcept {
+  uint32_t ta[4]{}, tb[4]{};
+  if (parse_pci_bdf_tuple(a, ta) && parse_pci_bdf_tuple(b, tb)) {
+    return ta[0] == tb[0] && ta[1] == tb[1] && ta[2] == tb[2] && ta[3] == tb[3];
+  }
+  return trim_ascii(a) == trim_ascii(b);
+}
+
+inline bool format_canonical_pci_bdf(std::string_view s, std::string& out_bdf) {
+  out_bdf.clear();
+  uint32_t t[4]{};
+  if (!parse_pci_bdf_tuple(s, t)) return false;
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", t[0], t[1], t[2], t[3]);
+  out_bdf = buf;
+  return true;
+}
+
+enum class PpCudaDeviceKind : uint8_t {
+  Invalid = 0,
+  Ordinal = 1,
+  PciBdf = 2,
+};
+
+struct PpCudaDeviceSpec {
+  PpCudaDeviceKind kind = PpCudaDeviceKind::Invalid;
+  int32_t ordinal = -1;
+  std::string canonical_bdf;
+};
+
+// Parses a Catalyst-CUDA --pp-devices entry: either a non-negative integer GPU
+// ordinal ("0", "1") or a PCIe BDF ("01:00.0" or "0000:01:00.0").
+inline bool parse_pp_cuda_device_spec(
+    std::string_view raw,
+    PpCudaDeviceSpec& out,
+    std::string& err) {
+  out = {};
+  const std::string_view sv = trim_ascii(raw);
+  if (sv.empty()) {
+    err = "PP CUDA: empty device selector";
+    return false;
+  }
+  bool all_digits = true;
+  for (char ch : sv) {
+    if (ch < '0' || ch > '9') {
+      all_digits = false;
+      break;
+    }
+  }
+  if (all_digits) {
+    int64_t val = 0;
+    for (char ch : sv) {
+      val = val * 10 + (ch - '0');
+      if (val > 1024) {
+        err = "PP CUDA: device ordinal out of range: " + std::string(sv);
+        return false;
+      }
+    }
+    out.kind = PpCudaDeviceKind::Ordinal;
+    out.ordinal = static_cast<int32_t>(val);
+    return true;
+  }
+  std::string canon;
+  if (format_canonical_pci_bdf(sv, canon)) {
+    out.kind = PpCudaDeviceKind::PciBdf;
+    out.canonical_bdf = std::move(canon);
+    return true;
+  }
+  err = "PP CUDA: invalid device selector '" + std::string(sv) +
+        "' (expected numeric ordinal like '0' or PCIe BDF like '01:00.0' / '0000:01:00.0')";
+  return false;
+}
+
+inline bool validate_pp_cuda_devices(
+    const std::vector<std::string>& devices,
+    std::string& err) {
+  if (devices.size() < 2u) {
+    err = "PP CUDA: requires at least 2 devices in --pp-devices";
+    return false;
+  }
+  for (const auto& d : devices) {
+    PpCudaDeviceSpec spec{};
+    if (!parse_pp_cuda_device_spec(d, spec, err)) return false;
   }
   return true;
 }
@@ -390,10 +512,11 @@ enum class PpLoopOwnership : uint8_t {
 
 // Computes an optimal contiguous non-straddling PP stage layer split for
 // `total_layers` across `n_stages` devices, weighting each layer in
-// `[loop_start, loop_end)` by `loop_passes` (and treating the loop span as an
-// indivisible block so classify_pp_loop_span() is guaranteed Owned, never
-// Straddling). Minimizes the maximum per-stage visit count (breaking ties by
-// minimizing max stage layer count and variance of stage visits).
+// `[loop_start, loop_end)` by `loop_passes` plus loop-controller overhead,
+// and accounting for final-stage tail work (LM head + optional DFlash-2 draft
+// + verify) while treating the loop span as an indivisible block so
+// classify_pp_loop_span() is guaranteed Owned, never Straddling. Minimizes the
+// maximum per-stage weighted cost (breaking ties by variance).
 [[nodiscard]] inline bool compute_visit_weighted_pp_layers(
     int32_t total_layers,
     int32_t n_stages,
@@ -401,7 +524,8 @@ enum class PpLoopOwnership : uint8_t {
     int32_t loop_end,
     int32_t loop_passes,
     std::vector<int32_t>& out_layers,
-    std::string& err) {
+    std::string& err,
+    bool has_dflash2 = false) {
   out_layers.clear();
   if (total_layers <= 0) {
     err = "PP auto-split: total_layers must be > 0";
@@ -423,10 +547,19 @@ enum class PpLoopOwnership : uint8_t {
     return false;
   }
 
-  // Prefix sum of visits[0..L).
+  // Fixed-point tenths (10 == 1 standard layer visit):
+  // - Loop layers cost `loop_passes * 10 + (loop_passes - 1) * 2` (extra ~0.2
+  //   visit/transition for loop controller down/apply + message prep).
+  // - Final stage adds `tail_extra` (2.0 visits when DFlash-2 + LM head live
+  //   on Stage N-1; 0.5 visit for LM head when loop is active without DFlash-2).
+  const int32_t loop_layer_weight =
+      has_loop ? (loop_passes * 10 + (loop_passes - 1) * 2) : 10;
+  const int32_t tail_extra = has_dflash2 ? 20 : (has_loop ? 5 : 0);
+
+  // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
   for (int32_t l = 0; l < total_layers; ++l) {
-    const int32_t w = (has_loop && l >= loop_start && l < loop_end) ? loop_passes : 1;
+    const int32_t w = (has_loop && l >= loop_start && l < loop_end) ? loop_layer_weight : 10;
     pref[static_cast<size_t>(l + 1)] = pref[static_cast<size_t>(l)] + w;
   }
   // Cut point `c` in (0, total_layers) is forbidden if it falls strictly inside (loop_start, loop_end).
@@ -446,6 +579,7 @@ enum class PpLoopOwnership : uint8_t {
   dp[0][0] = State{0, 0, -1};
 
   for (int32_t s = 1; s <= n_stages; ++s) {
+    const int32_t stage_extra = (s == n_stages) ? tail_extra : 0;
     for (int32_t e = s; e <= L; ++e) {
       if (e < L && !cut_valid(e)) continue;
       State best{};
@@ -453,7 +587,7 @@ enum class PpLoopOwnership : uint8_t {
         if (p > 0 && !cut_valid(p)) continue;
         const State& prev = dp[static_cast<size_t>(s - 1)][static_cast<size_t>(p)];
         if (prev.max_visits == std::numeric_limits<int32_t>::max()) continue;
-        const int32_t v = pref[static_cast<size_t>(e)] - pref[static_cast<size_t>(p)];
+        const int32_t v = (pref[static_cast<size_t>(e)] - pref[static_cast<size_t>(p)]) + stage_extra;
         const int32_t mv = std::max(prev.max_visits, v);
         const int64_t sq = prev.sum_sq_visits + static_cast<int64_t>(v) * static_cast<int64_t>(v);
         if (mv < best.max_visits || (mv == best.max_visits && sq < best.sum_sq_visits)) {
