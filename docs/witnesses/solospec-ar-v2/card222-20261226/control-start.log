@@ -1,0 +1,7 @@
+[annul_muse] token_embd offloaded to host/GTT (1362.69 MiB VRAM saved)
+[annul_muse] Loop sidecar poured: Muse-Glimmer-1.5-30B-BTX1-b-loop-v2-on-bare-L24-28-p4.gguf (layers=[24..28) passes=4 min_passes=2 exit_eps=0.05 rank=64 slab=104.4 MiB)
+[annul_muse] Mix-A GGUF poured: Muse-Glimmer-1.5-30B-BTX1-w80v2-Crown-13p01G-k256.gguf (fitq2=260 exl3_t16=0[none] exl3_i8=0 q8_0=156 q6_k=2 pad_sliced=2 pad_blk=256 vocab=202048/202240)
+[annul_muse] prefill Had128+g128 INT4 active (0 MiB persistent shadow)
+[annul_muse] SoloSpec-AR v2 loaded (layers=2 taps=4 fusion_dim=1024 fc_in_dim=2048 mlp_hidden=4608 draft_vocab=32768 tree_nodes=32 depth=7 early_stop=0.04 deep_vocab=-1)
+[annul_muse] loaded in 14.91s (backend=catalyst-aql kv_quant=tq4 kv_blendq=swa-f16,full-k=tq8 graphs=on layers=52 weights=12.82GiB slots=32 ctx=131072 elastic_kv=on kv_reserved=26624.00MiB kv_resident=0.00MiB kv_pool_limit=16268.66MiB max_active_decode=0 min_slot_tps=10.00)
+[annul_muse] listening on http://127.0.0.1:18198 (workers=72 slots=32)
