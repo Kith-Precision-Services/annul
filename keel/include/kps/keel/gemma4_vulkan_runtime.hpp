@@ -195,6 +195,22 @@ class Gemma4VulkanRuntime {
                                           float inv_sqrt_h,
                                           std::string& err);
 
+  [[nodiscard]] bool dispatch_engram_v3_gate(const VulkanBuffer& h_io_f32,
+                                             const VulkanBuffer& k_raw_f32,
+                                             const VulkanBuffer& u_ctx_f32,
+                                             const VulkanBuffer& q_norm_f32,
+                                             const VulkanBuffer& k_norm_f32,
+                                             const VulkanBuffer& sconv_dw_f32,
+                                             const VulkanBuffer& loop_gamma_f32,
+                                             uint32_t rows,
+                                             uint32_t cols,
+                                             uint32_t lead,
+                                             uint32_t k_lead,
+                                             uint32_t loop_step,
+                                             float eps,
+                                             float inv_sqrt_h,
+                                             std::string& err);
+
   [[nodiscard]] bool dispatch_elementwise(const VulkanBuffer& a_f32,
                                           const VulkanBuffer* b_f32,
                                           const VulkanBuffer& out_f32,

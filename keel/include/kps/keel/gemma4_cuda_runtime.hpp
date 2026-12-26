@@ -81,10 +81,14 @@ class Gemma4CudaRuntime {
     };
     k_gemv_bf16_vec_ = opt("gemma4_gemv_bf16_vec_f32");
     k_gemm_bf16_tc_ = opt("gemma4_gemm_bf16_tc_f32");
+    k_gemm_bf16_tc_64x128_ = opt("gemma4_gemm_bf16_tc_64x128_f32");
     k_gemm_f32_tiled_ = opt("gemma4_gemm_f32_tiled_f32");
     k_attn_warp_ = opt("gemma4_attn_fp16_warp_f32");
+    k_attn_tc_d256_ = opt("gemma4_attn_fp16_tc_d256_f32");
+    k_attn_tc_d512_ = opt("gemma4_attn_fp16_tc_d512_f32");
     k_layout_ops_ = opt("gemma4_layout_ops_f32");
     k_engram_gate_ = opt("gemma4_engram_gate_f32");
+    k_engram_v3_gate_ = opt("gemma4_engram_v3_gate_sconv_f32");
     k_vision_attn_ = opt("gemma4_vision_attn_tiled_f32");
 
     info_.device_name = rt_->device_name();
@@ -104,14 +108,18 @@ class Gemma4CudaRuntime {
     k_gemm_bf16_ = nullptr;
     k_gemv_bf16_vec_ = nullptr;
     k_gemm_bf16_tc_ = nullptr;
+    k_gemm_bf16_tc_64x128_ = nullptr;
     k_gemm_f32_ = nullptr;
     k_gemm_f32_tiled_ = nullptr;
     k_rmsnorm_ = nullptr;
     k_rope_ = nullptr;
     k_attn_ = nullptr;
     k_attn_warp_ = nullptr;
+    k_attn_tc_d256_ = nullptr;
+    k_attn_tc_d512_ = nullptr;
     k_layout_ops_ = nullptr;
     k_engram_gate_ = nullptr;
+    k_engram_v3_gate_ = nullptr;
     k_elem_ = nullptr;
     k_kv_write_ = nullptr;
     k_vision_attn_ = nullptr;
@@ -121,6 +129,7 @@ class Gemma4CudaRuntime {
   [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
   [[nodiscard]] bool has_layout_ops() const noexcept { return k_layout_ops_ != nullptr; }
   [[nodiscard]] bool has_engram_gate() const noexcept { return k_engram_gate_ != nullptr; }
+  [[nodiscard]] bool has_engram_v3_gate() const noexcept { return k_engram_v3_gate_ != nullptr; }
   [[nodiscard]] const DeviceInfo& device_info() const noexcept { return info_; }
 
   [[nodiscard]] bool alloc_buffer(uint64_t bytes,
@@ -234,6 +243,11 @@ class Gemma4CudaRuntime {
         void* args[] = {&p_w, &p_x, &p_b, &p_y, &rows, &cols, &out_stride};
         return rt_->launch_raw(*k_gemv_bf16_vec_, (rows + 7u) / 8u, 1u, 1u, 256u, 1u, 1u, args, err);
       }
+      if (batch >= 48u && rows >= 128u && k_gemm_bf16_tc_64x128_ != nullptr) {
+        void* args[] = {&p_w, &p_x, &p_b, &p_y, &rows, &cols, &batch, &out_stride};
+        return rt_->launch_raw(*k_gemm_bf16_tc_64x128_, (rows + 127u) / 128u,
+                               (batch + 63u) / 64u, 1u, 256u, 1u, 1u, args, err);
+      }
       if (batch >= 2u && k_gemm_bf16_tc_ != nullptr) {
         void* args[] = {&p_w, &p_x, &p_b, &p_y, &rows, &cols, &batch, &out_stride};
         return rt_->launch_raw(*k_gemm_bf16_tc_, (rows + 63u) / 64u, (batch + 31u) / 32u, 1u,
@@ -298,6 +312,20 @@ class Gemma4CudaRuntime {
                                    std::string& err) {
     if (q_rows == 0u || n_q_heads == 0u) return true;
     uint64_t p_q = dptr(q_f32), p_k = dptr(k_fp16), p_v = dptr(v_fp16), p_o = dptr(out_f32);
+    if (q_rows >= 16u) {
+      if (head_dim == 512u && k_attn_tc_d512_ != nullptr) {
+        void* args[] = {&p_q, &p_k, &p_v, &p_o, &n_q_heads, &n_kv_heads, &head_dim,
+                        &kv_len, &q_pos, &q_rows, &sliding_window, &ring_cap, &scale};
+        return rt_->launch_raw(*k_attn_tc_d512_, n_q_heads, (q_rows + 31u) / 32u, 1u,
+                               256u, 1u, 1u, args, err);
+      }
+      if (head_dim == 256u && k_attn_tc_d256_ != nullptr) {
+        void* args[] = {&p_q, &p_k, &p_v, &p_o, &n_q_heads, &n_kv_heads, &head_dim,
+                        &kv_len, &q_pos, &q_rows, &sliding_window, &ring_cap, &scale};
+        return rt_->launch_raw(*k_attn_tc_d256_, n_q_heads, (q_rows + 31u) / 32u, 1u,
+                               256u, 1u, 1u, args, err);
+      }
+    }
     if (k_attn_warp_ != nullptr && head_dim <= 512u && (head_dim & 1u) == 0u) {
       void* args[] = {&p_q, &p_k, &p_v, &p_o, &n_q_heads, &n_kv_heads, &head_dim,
                       &kv_len, &q_pos, &q_rows, &sliding_window, &ring_cap, &scale};
@@ -349,6 +377,34 @@ class Gemma4CudaRuntime {
              p_qn = dptr(q_norm_f32), p_kn = dptr(k_norm_f32);
     void* args[] = {&p_h, &p_k, &p_v, &p_qn, &p_kn, &rows, &cols, &eps, &inv_sqrt_h};
     return rt_->launch_raw(*k_engram_gate_, rows, 1u, 1u, 256u, 1u, 1u, args, err);
+  }
+
+  [[nodiscard]] bool dispatch_engram_v3_gate(const Buffer& h_io_f32,
+                                             const Buffer& k_raw_f32,
+                                             const Buffer& u_ctx_f32,
+                                             const Buffer& q_norm_f32,
+                                             const Buffer& k_norm_f32,
+                                             const Buffer& sconv_dw_f32,
+                                             const Buffer& loop_gamma_f32,
+                                             uint32_t rows,
+                                             uint32_t cols,
+                                             uint32_t lead,
+                                             uint32_t k_lead,
+                                             uint32_t loop_step,
+                                             float eps,
+                                             float inv_sqrt_h,
+                                             std::string& err) {
+    if (rows == 0u || cols == 0u) return true;
+    if (!k_engram_v3_gate_) {
+      err = "Gemma4CudaRuntime: missing gemma4_engram_v3_gate_sconv_f32 in cubin";
+      return false;
+    }
+    uint64_t p_h = dptr(h_io_f32), p_k = dptr(k_raw_f32), p_u = dptr(u_ctx_f32),
+             p_qn = dptr(q_norm_f32), p_kn = dptr(k_norm_f32),
+             p_sc = dptr(sconv_dw_f32), p_lg = dptr(loop_gamma_f32);
+    void* args[] = {&p_h, &p_k, &p_u, &p_qn, &p_kn, &p_sc, &p_lg,
+                    &rows, &cols, &lead, &k_lead, &loop_step, &eps, &inv_sqrt_h};
+    return rt_->launch_raw(*k_engram_v3_gate_, rows, 1u, 1u, 256u, 1u, 1u, args, err);
   }
 
   [[nodiscard]] bool dispatch_elementwise(const Buffer& a_f32,
@@ -802,14 +858,18 @@ class Gemma4CudaRuntime {
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_gemm_bf16_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_gemv_bf16_vec_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_gemm_bf16_tc_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_gemm_bf16_tc_64x128_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_gemm_f32_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_gemm_f32_tiled_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_rmsnorm_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_rope_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_warp_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_tc_d256_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_tc_d512_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_layout_ops_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_engram_gate_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_engram_v3_gate_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_elem_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_kv_write_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_vision_attn_ = nullptr;

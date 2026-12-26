@@ -4435,8 +4435,13 @@ void test_engram_v3_canonical_hash_sconv_loop_gamma_and_rust_parity() {
     Gemma4Engine eng;
     assert(eng.init(arch, eopts, e));
     Gemma4ForwardResult fwd;
-    assert(eng.prefill_and_eval(0, seq_ids.data(), seq_ids.size(), nullptr, 0u, passes,
-                                false, true, fwd, e));
+    const bool ok = eng.prefill_and_eval(0, seq_ids.data(), seq_ids.size(), nullptr, 0u, passes,
+                                         false, true, fwd, e);
+    if (!ok) {
+      std::fprintf(stderr, "eval_bundle FAILED (bk=%d chunk=%d passes=%d dir=%s): %s\n",
+                   static_cast<int>(bk), chunk_sz, passes, dir.c_str(), e.c_str());
+    }
+    assert(ok);
     out_h = fwd.last_hidden;
   };
 
@@ -4537,6 +4542,351 @@ void test_engram_v3_canonical_hash_sconv_loop_gamma_and_rust_parity() {
       "rust_cpp_p1=%.2e rust_cpp_p2=%.2e chunk3=%.2e decode=%.2e tail_batch=%.2e metal=%.2e)\n",
       rust_cpp_iso, rust_cpp_iso_chunk3, rust_cpp_base,
       rust_cpp_p1, rust_cpp_p2, chunk3_diff, decode_diff, tail_batch_diff, metal_diff);
+}
+
+void test_engram_v3_gpu_gate_sconv_kernel_parity() {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  using kps::keel::gemma4_vulkan::Gemma4VulkanRuntime;
+  using kps::keel::gemma4_vulkan::VulkanBuffer;
+
+  Gemma4VulkanRuntime vk;
+  std::string err;
+  if (!vk.init(0, err)) {
+    std::printf("[SKIP] test_engram_v3_gpu_gate_sconv_kernel_parity (no Vulkan device: %s)\n",
+                err.c_str());
+    return;
+  }
+
+  auto gen_vec = [](uint64_t seed, size_t n, float scale, float bias) {
+    uint64_t s = seed;
+    std::vector<float> out(n);
+    for (size_t i = 0u; i < n; ++i) {
+      s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+      const float u = static_cast<float>(s >> 40u) / 16777216.0f;
+      out[i] = bias + (u - 0.5f) * 2.0f * scale;
+    }
+    return out;
+  };
+
+  auto host_ref = [](std::vector<float>& h_io,
+                     const std::vector<float>& k_raw,
+                     const std::vector<float>& u_ctx,
+                     const std::vector<float>& q_norm,
+                     const std::vector<float>& k_norm,
+                     const std::vector<float>& sconv_dw,
+                     const std::vector<float>& loop_gamma,
+                     uint32_t M,
+                     uint32_t H,
+                     uint32_t lead,
+                     uint32_t k_lead,
+                     uint32_t loop_step,
+                     float eps) {
+    const uint32_t k_idx = std::min<uint32_t>(loop_step, 7u);
+    const float gamma_k = loop_gamma[k_idx];
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
+    for (uint32_t m = 0u; m < M; ++m) {
+      float* hr = h_io.data() + static_cast<size_t>(m) * H;
+      const float* kr = k_raw.data() + static_cast<size_t>(k_lead + m) * H;
+      double sum_h2 = 0.0, sum_k2 = 0.0;
+      for (uint32_t d = 0u; d < H; ++d) {
+        sum_h2 += double(hr[d]) * double(hr[d]);
+        sum_k2 += double(kr[d]) * double(kr[d]);
+      }
+      const float inv_rms_h = 1.0f / std::sqrt(static_cast<float>(sum_h2 / double(H)) + eps);
+      const float inv_rms_k = 1.0f / std::sqrt(static_cast<float>(sum_k2 / double(H)) + eps);
+      double dot = 0.0;
+      for (uint32_t d = 0u; d < H; ++d) {
+        dot += double(hr[d] * inv_rms_h * q_norm[d]) * double(kr[d] * inv_rms_k * k_norm[d]);
+      }
+      const float alpha = 1.0f / (1.0f + std::exp(-static_cast<float>(dot) * inv_sqrt_h));
+      const float scaled_gate = gamma_k * alpha;
+      const int32_t r = static_cast<int32_t>(lead + m);
+      for (uint32_t d = 0u; d < H; ++d) {
+        float conv = 0.0f;
+        for (int32_t tap = 0; tap < 4; ++tap) {
+          const int32_t src = r + tap - 3;
+          if (src >= 0) {
+            conv += sconv_dw[static_cast<size_t>(d) * 4u + static_cast<size_t>(tap)] *
+                    u_ctx[static_cast<size_t>(src) * H + d];
+          }
+        }
+        const float silu_v = conv / (1.0f + std::exp(-conv));
+        hr[d] += scaled_gate * silu_v;
+      }
+    }
+  };
+
+  struct Case {
+    uint32_t M;
+    uint32_t H;
+    uint32_t lead;
+    uint32_t k_lead;
+    uint32_t loop_step;
+  };
+  const std::vector<Case> cases = {
+      {1u, 16u, 0u, 0u, 0u},
+      {1u, 16u, 3u, 0u, 1u},
+      {1u, 16u, 3u, 3u, 2u},
+      {7u, 256u, 0u, 0u, 0u},
+      {7u, 256u, 3u, 0u, 1u},
+      {32u, 1536u, 0u, 0u, 0u},
+      {32u, 1536u, 3u, 0u, 2u},
+      {64u, 1536u, 0u, 0u, 1u},
+      {64u, 1536u, 3u, 3u, 9u},  // verify clamp loop_step > 7 -> 7
+  };
+
+  const float eps = 1e-6f;
+  const std::vector<float> loop_gamma = {1.0f, 0.35f, 0.15f, 0.08f, 0.04f, 0.02f, 0.01f, 0.22f};
+  double worst_diff = 0.0;
+  uint64_t seed = 424242ULL;
+
+  for (const auto& tc : cases) {
+    const auto h_init = gen_vec(seed + 1u, static_cast<size_t>(tc.M) * tc.H, 1.5f, 0.0f);
+    const auto k_raw = gen_vec(seed + 2u, static_cast<size_t>(tc.k_lead + tc.M) * tc.H, 1.2f, 0.0f);
+    const auto u_ctx = gen_vec(seed + 3u, static_cast<size_t>(tc.lead + tc.M) * tc.H, 1.1f, 0.0f);
+    const auto q_norm = gen_vec(seed + 4u, tc.H, 0.3f, 1.0f);
+    const auto k_norm = gen_vec(seed + 5u, tc.H, 0.3f, 1.0f);
+    const auto sconv_dw = gen_vec(seed + 6u, static_cast<size_t>(tc.H) * 4u, 0.7f, 0.15f);
+    seed += 100u;
+
+    std::vector<float> h_ref = h_init;
+    host_ref(h_ref, k_raw, u_ctx, q_norm, k_norm, sconv_dw, loop_gamma,
+             tc.M, tc.H, tc.lead, tc.k_lead, tc.loop_step, eps);
+
+    VulkanBuffer b_h, b_k, b_u, b_qn, b_kn, b_sc, b_lg;
+    auto mk = [&](const std::vector<float>& v, VulkanBuffer& b) {
+      const uint64_t nbytes = static_cast<uint64_t>(v.size()) * sizeof(float);
+      assert(vk.alloc_buffer(nbytes, false, b, err));
+      assert(vk.upload(b, v.data(), nbytes, 0u, err));
+    };
+    mk(h_init, b_h);
+    mk(k_raw, b_k);
+    mk(u_ctx, b_u);
+    mk(q_norm, b_qn);
+    mk(k_norm, b_kn);
+    mk(sconv_dw, b_sc);
+    mk(loop_gamma, b_lg);
+
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(tc.H));
+    assert(vk.dispatch_engram_v3_gate(b_h, b_k, b_u, b_qn, b_kn, b_sc, b_lg,
+                                      tc.M, tc.H, tc.lead, tc.k_lead, tc.loop_step,
+                                      eps, inv_sqrt_h, err));
+
+    std::vector<float> h_gpu(h_init.size(), 0.0f);
+    assert(vk.download(h_gpu.data(), b_h, static_cast<uint64_t>(h_gpu.size()) * sizeof(float), 0u, err));
+
+    double max_d = 0.0;
+    for (size_t i = 0u; i < h_gpu.size(); ++i) {
+      max_d = std::max(max_d, std::abs(static_cast<double>(h_gpu[i]) - static_cast<double>(h_ref[i])));
+    }
+    assert(max_d <= 1e-5);
+    worst_diff = std::max(worst_diff, max_d);
+
+    vk.free_buffer(b_h);
+    vk.free_buffer(b_k);
+    vk.free_buffer(b_u);
+    vk.free_buffer(b_qn);
+    vk.free_buffer(b_kn);
+    vk.free_buffer(b_sc);
+    vk.free_buffer(b_lg);
+  }
+
+  vk.shutdown();
+
+  // End-to-end Gemma4Engine CPU vs Vulkan parity on an active engram.v3 model with native
+  // Gemma-4 head dims (hd=256, ghd=512), covering BOTH:
+  //   1) causal single-chunk (lead=0) and multi-chunk (chunk=3 -> lead=3 crossing sconv(k=4) seams)
+  //   2) bidirectional_full GPU-resident preuploaded engram.v3 + upper_loop (loop_passes=2)
+  //   3) both 256B-aligned slice_dim=256 AND unaligned slice_dim=32 (k_lead fallback)
+  using kps::keel::gemma4::Gemma4BackendKind;
+  using kps::keel::gemma4::Gemma4Engine;
+  using kps::keel::gemma4::Gemma4EngineOptions;
+  using kps::keel::gemma4::Gemma4ForwardResult;
+  using kps::keel::gemma4::Gemma4ModelArchive;
+  using kps::keel::gemma4::engram_v3_hash_bytes;
+  using kps::keel::gemma4::kEngramV3Primes64;
+
+  auto run_engine_vk_parity = [&](uint64_t slice_dim, bool bidir_full, int32_t chunk_sz,
+                                  int32_t passes, const std::string& tag) -> double {
+    const uint64_t vocab = 64u, h = 64u, n_layers = 8u, n_heads = 2u, n_kv = 1u;
+    const uint64_t hd = 256u, ghd = 512u, ffn = 128u, ple_d = 16u, buckets = 32u, full_hd = 64u;
+    const auto dir = std::filesystem::temp_directory_path() / ("annul_engram_v3_vk_" + tag);
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "tokenizers" / "trunk");
+    {
+      std::ofstream tfs(dir / "tokenizers" / "trunk" / "tokenizer.json");
+      tfs << "{\n  \"added_tokens\": [{\"id\": 0, \"special\": true}, {\"id\": 1, \"special\": true}, {\"id\": 2, \"special\": true}],\n"
+          << "  \"model\": {\"vocab\": {\"<pad>\": 0, \"<eos>\": 1, \"<bos>\": 2";
+      for (uint64_t i = 3u; i < vocab; ++i) {
+        tfs << ", \"\xe2\x96\x81""tok" << i << "\": " << i;
+      }
+      tfs << "}}\n}\n";
+    }
+    std::vector<SynthTensor> ts;
+    const auto emb_w = gen_vec(101ULL, vocab * h, 0.2f, 0.0f);
+    ts.push_back({"model.language_model.embed_tokens.weight", {vocab, h}, false, emb_w, false, {}});
+    ts.push_back({"model.language_model.embed_tokens_per_layer.weight", {vocab, n_layers * ple_d}, false, gen_vec(102ULL, vocab * n_layers * ple_d, 0.15f, 0.0f), false, {}});
+    ts.push_back({"model.language_model.per_layer_model_projection.weight", {n_layers * ple_d, h}, false, gen_vec(103ULL, n_layers * ple_d * h, 0.15f, 0.0f), false, {}});
+    ts.push_back({"model.language_model.per_layer_projection_norm.weight", {ple_d}, false, gen_vec(104ULL, ple_d, 0.1f, 1.0f), false, {}});
+    ts.push_back({"model.language_model.norm.weight", {h}, false, gen_vec(105ULL, h, 0.1f, 1.0f), false, {}});
+    ts.push_back({"choice_lm.e_letters", {26u, h}, true, std::vector<float>(emb_w.begin() + 3u * h, emb_w.begin() + 29u * h), false, {}});
+    ts.push_back({"choice_lm.log_tau", {1u}, true, {0.0f}, false, {}});
+    ts.push_back({"upper_loop.g_res", {h}, true, gen_vec(106ULL, h, 0.3f, 0.0f), false, {}});
+    for (uint64_t i = 0u; i < n_layers; ++i) {
+      const bool is_full = (i == 2u || i == 5u || i == 7u);
+      const bool is_shared = (i >= 6u);
+      const uint64_t lhd = is_full ? ghd : hd;
+      const uint64_t q_out = n_heads * lhd, kv_out = n_kv * lhd;
+      const uint64_t lffn = is_shared ? (ffn * 2u) : ffn;
+      const std::string lp = "model.language_model.layers." + std::to_string(i) + ".";
+      const uint64_t s = (i + 1ULL) * 2000ULL;
+      ts.push_back({lp + "input_layernorm.weight", {h}, false, gen_vec(s + 1ULL, h, 0.1f, 1.0f), false, {}});
+      ts.push_back({lp + "post_attention_layernorm.weight", {h}, false, gen_vec(s + 2ULL, h, 0.1f, 1.0f), false, {}});
+      ts.push_back({lp + "pre_feedforward_layernorm.weight", {h}, false, gen_vec(s + 3ULL, h, 0.1f, 1.0f), false, {}});
+      ts.push_back({lp + "post_feedforward_layernorm.weight", {h}, false, gen_vec(s + 4ULL, h, 0.1f, 1.0f), false, {}});
+      ts.push_back({lp + "layer_scalar", {1u}, true, {0.95f}, false, {}});
+      ts.push_back({lp + "self_attn.q_proj.weight", {q_out, h}, false, gen_vec(s + 5ULL, q_out * h, 0.02f, 0.0f), false, {}});
+      ts.push_back({lp + "self_attn.q_norm.weight", {lhd}, false, gen_vec(s + 6ULL, lhd, 0.05f, 0.15f), false, {}});
+      ts.push_back({lp + "self_attn.o_proj.weight", {h, q_out}, false, gen_vec(s + 7ULL, h * q_out, 0.02f, 0.0f), false, {}});
+      if (!is_shared) {
+        ts.push_back({lp + "self_attn.k_proj.weight", {kv_out, h}, false, gen_vec(s + 8ULL, kv_out * h, 0.02f, 0.0f), false, {}});
+        ts.push_back({lp + "self_attn.v_proj.weight", {kv_out, h}, false, gen_vec(s + 9ULL, kv_out * h, 0.02f, 0.0f), false, {}});
+        ts.push_back({lp + "self_attn.k_norm.weight", {lhd}, false, gen_vec(s + 10ULL, lhd, 0.05f, 0.15f), false, {}});
+      }
+      ts.push_back({lp + "mlp.gate_proj.weight", {lffn, h}, false, gen_vec(s + 11ULL, lffn * h, 0.02f, 0.0f), false, {}});
+      ts.push_back({lp + "mlp.up_proj.weight", {lffn, h}, false, gen_vec(s + 12ULL, lffn * h, 0.02f, 0.0f), false, {}});
+      ts.push_back({lp + "mlp.down_proj.weight", {h, lffn}, false, gen_vec(s + 13ULL, h * lffn, 0.02f, 0.0f), false, {}});
+      ts.push_back({lp + "per_layer_input_gate.weight", {ple_d, h}, false, gen_vec(s + 14ULL, ple_d * h, 0.03f, 0.0f), false, {}});
+      ts.push_back({lp + "per_layer_projection.weight", {h, ple_d}, false, gen_vec(s + 15ULL, h * ple_d, 0.03f, 0.0f), false, {}});
+      ts.push_back({lp + "post_per_layer_input_norm.weight", {h}, false, gen_vec(s + 16ULL, h, 0.1f, 1.0f), false, {}});
+    }
+    ts.push_back({"engram.version", {1u}, false, {}, true, {3}});
+    ts.push_back({"engram.slice_dim", {1u}, false, {}, true, {static_cast<int32_t>(slice_dim)}});
+    for (uint64_t site : {1ULL, 3ULL, 5ULL, 6ULL}) {
+      const uint64_t es = (site + 1ULL) * 8888ULL;
+      const std::string ep = "engram.l" + std::to_string(site) + ".";
+      ts.push_back({ep + "table", {8u * buckets, full_hd}, false, gen_vec(es + 1ULL, 8u * buckets * full_hd, 0.7f, 0.0f), false, {}});
+      ts.push_back({ep + "w_k", {h, slice_dim}, true, gen_vec(es + 2ULL, h * slice_dim, 0.2f, 0.0f), false, {}});
+      ts.push_back({ep + "w_v", {h, slice_dim}, true, gen_vec(es + 3ULL, h * slice_dim, 0.3f, 0.0f), false, {}});
+      ts.push_back({ep + "q_norm", {h}, true, gen_vec(es + 4ULL, h, 0.15f, 1.0f), false, {}});
+      ts.push_back({ep + "k_norm", {h}, true, gen_vec(es + 5ULL, h, 0.15f, 1.0f), false, {}});
+      ts.push_back({ep + "sconv_dw", {h, 4u}, true, gen_vec(es + 6ULL, h * 4u, 0.5f, 0.2f), false, {}});
+      ts.push_back({ep + "loop_gamma", {8u}, true, {1.0f, 0.20f, 0.10f, 0.05f, 0.0f, 0.0f, 0.0f, 0.0f}, false, {}});
+    }
+    {
+      std::string hdr = "{";
+      uint64_t offset = 0u;
+      std::vector<uint8_t> payload;
+      for (size_t idx = 0u; idx < ts.size(); ++idx) {
+        const auto& t = ts[idx];
+        const size_t elem_b = (t.is_f32 || t.is_i32) ? 4u : 2u;
+        const size_t n_elems = t.is_i32 ? t.i32_data.size() : t.data.size();
+        const uint64_t n_bytes = static_cast<uint64_t>(n_elems) * elem_b;
+        const char* dt_str = t.is_i32 ? "I32" : (t.is_f32 ? "F32" : "BF16");
+        if (idx > 0u) hdr += ",";
+        hdr += "\"" + t.name + "\":{\"dtype\":\"" + dt_str + "\",\"shape\":[";
+        for (size_t s = 0u; s < t.shape.size(); ++s) {
+          if (s > 0u) hdr += ",";
+          hdr += std::to_string(t.shape[s]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + n_bytes) + "]}";
+        offset += n_bytes;
+        if (t.is_i32) {
+          const auto* p = reinterpret_cast<const uint8_t*>(t.i32_data.data());
+          payload.insert(payload.end(), p, p + n_bytes);
+        } else if (t.is_f32) {
+          const auto* p = reinterpret_cast<const uint8_t*>(t.data.data());
+          payload.insert(payload.end(), p, p + n_bytes);
+        } else {
+          for (float v : t.data) write_le16(payload, quant::f32_to_bf16(v));
+        }
+      }
+      hdr += "}";
+      std::ofstream ofs(dir / "model.safetensors", std::ios::binary);
+      const uint64_t hlen = hdr.size();
+      ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+      ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      ofs.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    {
+      std::ofstream cfs(dir / "config.json");
+      cfs << "{\n"
+          << "  \"engram_version\": 3,\n"
+          << "  \"engram_layers\": [1, 3, 5, 6],\n"
+          << "  \"engram_slice_dim\": " << slice_dim << ",\n"
+          << "  \"weights\": {\"model\": \"model.safetensors\"},\n"
+          << "  \"tokenizers\": {\"trunk\": \"tokenizers/trunk\"},\n"
+          << "  \"text_config\": {\n"
+          << "    \"vocab_size\": " << vocab << ",\n"
+          << "    \"vocab_size_per_layer_input\": " << vocab << ",\n"
+          << "    \"hidden_size\": " << h << ",\n"
+          << "    \"num_hidden_layers\": " << n_layers << ",\n"
+          << "    \"num_attention_heads\": " << n_heads << ",\n"
+          << "    \"num_key_value_heads\": " << n_kv << ",\n"
+          << "    \"head_dim\": " << hd << ",\n"
+          << "    \"global_head_dim\": " << ghd << ",\n"
+          << "    \"intermediate_size\": " << ffn << ",\n"
+          << "    \"hidden_size_per_layer_input\": " << ple_d << ",\n"
+          << "    \"num_kv_shared_layers\": 2,\n"
+          << "    \"use_double_wide_mlp\": true,\n"
+          << "    \"bidirectional_full\": " << (bidir_full ? "true" : "false") << ",\n"
+          << "    \"sliding_window\": 16,\n"
+          << "    \"rms_norm_eps\": 1e-6,\n"
+          << "    \"final_logit_softcapping\": 30.0,\n"
+          << "    \"sliding_rope_theta\": 10000.0,\n"
+          << "    \"full_rope_theta\": 1000000.0,\n"
+          << "    \"full_partial_rotary_factor\": 0.25,\n"
+          << "    \"max_seq\": 64,\n"
+          << "    \"bos_token_id\": 2,\n"
+          << "    \"unk_token_id\": 0,\n"
+          << "    \"upper_loop\": {\"start_layer\": 6, \"end_layer\": 8, \"default_passes\": 1, \"max_passes\": 4, \"damping_alpha\": 0.25},\n"
+          << "    \"layer_types\": [\"sliding_attention\", \"sliding_attention\", \"full_attention\", \"sliding_attention\", \"sliding_attention\", \"full_attention\", \"sliding_attention\", \"full_attention\"]\n"
+          << "  }\n}\n";
+    }
+    const std::vector<uint32_t> seq = {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u};
+    auto eval_bk = [&](Gemma4BackendKind bk) {
+      Gemma4ModelArchive a;
+      std::string e;
+      assert(a.open(dir.string(), e));
+      Gemma4EngineOptions o;
+      o.backend = bk;
+      o.max_slots = 1;
+      o.max_full_ctx = 64;
+      o.prefill_chunk_size = chunk_sz;
+      Gemma4Engine eng;
+      assert(eng.init(a, o, e));
+      Gemma4ForwardResult r;
+      assert(eng.prefill_and_eval(0, seq.data(), seq.size(), nullptr, 0u, passes, false, true, r, e));
+      return r.last_hidden;
+    };
+    const auto h_cpu = eval_bk(Gemma4BackendKind::Cpu);
+    const auto h_vk = eval_bk(Gemma4BackendKind::Vulkan);
+    assert(h_cpu.size() == h && h_vk.size() == h);
+    double mx = 0.0;
+    for (size_t i = 0u; i < h; ++i) {
+      mx = std::max(mx, std::abs(static_cast<double>(h_cpu[i]) - static_cast<double>(h_vk[i])));
+    }
+    std::filesystem::remove_all(dir);
+    return mx;
+  };
+
+  const double e2e_causal_c64 = run_engine_vk_parity(256u, false, 64, 2, "c64");
+  const double e2e_causal_c3 = run_engine_vk_parity(256u, false, 3, 2, "c3");
+  const double e2e_bidir = run_engine_vk_parity(256u, true, 64, 2, "bidir");
+  const double e2e_unaligned_c3 = run_engine_vk_parity(32u, false, 3, 2, "unaligned_c3");
+  assert(e2e_causal_c64 <= 2e-3);
+  assert(e2e_causal_c3 <= 2e-3);
+  assert(e2e_bidir <= 2e-3);
+  assert(e2e_unaligned_c3 <= 2e-3);
+
+  std::printf(
+      "[PASS] test_engram_v3_gpu_gate_sconv_kernel_parity "
+      "(cases=%zu kernel_max_diff=%.2e vk_e2e_c64=%.2e vk_e2e_c3=%.2e "
+      "vk_e2e_bidir=%.2e vk_e2e_unaligned_c3=%.2e)\n",
+      cases.size(), worst_diff, e2e_causal_c64, e2e_causal_c3, e2e_bidir, e2e_unaligned_c3);
+#else
+  std::printf("[SKIP] test_engram_v3_gpu_gate_sconv_kernel_parity (ANNUL_HAS_GEMMA4_VULKAN=0)\n");
+#endif
 }
 
 void test_bidirectional_full_differs_from_causal_and_chunk_invariance() {
@@ -8143,6 +8493,8 @@ int main(int argc, char** argv) {
       test_engram_v2_dynamic_sites_canon_skipgram_parity);
   run("engram_v3_canonical_hash_sconv_loop_gamma_and_rust_parity",
       test_engram_v3_canonical_hash_sconv_loop_gamma_and_rust_parity);
+  run("engram_v3_gpu_gate_sconv_kernel_parity",
+      test_engram_v3_gpu_gate_sconv_kernel_parity);
   run("bidirectional_full_differs_from_causal_and_chunk_invariance",
       test_bidirectional_full_differs_from_causal_and_chunk_invariance);
   run("choice_span_and_xval_num_parity", test_choice_span_and_xval_num_parity);

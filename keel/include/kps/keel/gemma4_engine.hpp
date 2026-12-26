@@ -1024,6 +1024,14 @@ class Gemma4Engine {
             !alloc_and_upload_f32(lw.engram.k_norm, lw.engram.vk_k_norm, err)) {
           return false;
         }
+        if (lw.engram.version == 3) {
+          const std::vector<float> lg_upload(lw.engram.loop_gamma.begin(),
+                                             lw.engram.loop_gamma.end());
+          if (!alloc_and_upload_f32(lw.engram.sconv_dw, lw.engram.vk_sconv_dw, err) ||
+              !alloc_and_upload_f32(lg_upload, lw.engram.vk_loop_gamma, err)) {
+            return false;
+          }
+        }
       }
 #endif
     }
@@ -1226,15 +1234,16 @@ class Gemma4Engine {
       }
 #endif
 
+      const size_t engram_lead_pad = static_cast<size_t>(kEngramV3SconvK - 1);
       if (!alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.h, err) ||
-          !alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.norm, err) ||
+          !alloc_scratch_f32((static_cast<size_t>(max_m) + engram_lead_pad) * h, sl.sc.norm, err) ||
           !alloc_scratch_f32(static_cast<size_t>(max_m) * max_q_dim, sl.sc.q, err) ||
           !alloc_scratch_f32(static_cast<size_t>(max_m) * max_kv_dim, sl.sc.k, err) ||
           !alloc_scratch_f32(static_cast<size_t>(max_m) * max_kv_dim, sl.sc.v, err) ||
           !alloc_scratch_f32(static_cast<size_t>(max_m) * max_q_dim, sl.sc.attn, err) ||
           !alloc_scratch_f32(static_cast<size_t>(max_m) * max_ffn, sl.sc.gate, err) ||
           !alloc_scratch_f32(static_cast<size_t>(max_m) * max_ffn, sl.sc.up, err) ||
-          !alloc_scratch_f32(static_cast<size_t>(max_m) * h, sl.sc.proj, err) ||
+          !alloc_scratch_f32((static_cast<size_t>(max_m) + engram_lead_pad) * h, sl.sc.proj, err) ||
           !alloc_scratch_f32(static_cast<size_t>(h), sl.sc.loop_base, err) ||
           !alloc_scratch_f32(static_cast<size_t>(h), sl.sc.loop_in, err)) {
         return false;
@@ -1292,8 +1301,10 @@ class Gemma4Engine {
         if (num_engram_sites_ > 0) {
           const size_t engram_dim =
               std::max<size_t>(max_engram_slice_dim_, static_cast<size_t>(kEngramDim));
+          const size_t engram_rows_max =
+              static_cast<size_t>(max_m) + static_cast<size_t>(kEngramV3SconvK - 1);
           const size_t engram_site_stride_f32 =
-              (((static_cast<size_t>(max_m) * engram_dim) + 63u) / 64u) * 64u;
+              (((engram_rows_max * engram_dim) + 63u) / 64u) * 64u;
           const size_t engram_elems =
               static_cast<size_t>(num_engram_sites_) * engram_site_stride_f32;
           if (!alloc_scratch_f32(engram_elems, sl.sc.engram_e, err)) {
@@ -2155,6 +2166,8 @@ class Gemma4Engine {
     Buffer vk_w_v;
     Buffer vk_q_norm;
     Buffer vk_k_norm;
+    Buffer vk_sconv_dw;
+    Buffer vk_loop_gamma;
 #endif
   };
 
@@ -4407,11 +4420,12 @@ class Gemma4Engine {
         um, uh, arch_.rms_norm_eps, inv_sqrt_h, err);
   }
 
-  // Execute `engram.v3` heavy `W_K`/`W_V` projections (`[M, slice_dim] @ [h, slice_dim]^T`) on GPU
-  // via `dispatch_gemm(..., GemmDtype::F32, ...)` (tiled FP32 GEMM on CUDA / FP32 GEMM on Vulkan),
-  // then run ONLY the tiny `O(M * h)` `sconv(k=4) + SiLU + loop_gamma` gated residual on host.
+  // Execute `engram.v3` 100% GPU-resident: `W_K`/`W_V` projections (`[M, slice_dim] @ [h, slice_dim]^T`)
+  // + fused GPU `sconv(k=4) + SiLU + loop_gamma` gated residual in-place on `sl.sc.h.vk_buf` with
+  // ZERO host syncs and ZERO `h`/`k_raw`/`u_ctx` PCIe round-trips.
   // When `preuploaded_e_buf != nullptr`, `pos_start` MUST be `0` (`lead == 0`) and `preuploaded_e_buf`
-  // already holds `[M, eg.slice_dim]` on GPU.
+  // already holds `[M, eg.slice_dim]` on GPU. Falls back to host gate ONLY if running an older cubin
+  // lacking `gemma4_engram_v3_gate_sconv_f32`.
   bool vk_apply_engram_v3_gpu(
       SlotState& sl,
       const EngramSiteWeights& eg,
@@ -4430,6 +4444,13 @@ class Gemma4Engine {
     const uint32_t um = static_cast<uint32_t>(M);
     const uint32_t uh_u32 = static_cast<uint32_t>(h);
     const uint32_t usd = static_cast<uint32_t>(sd);
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(h));
+    const uint32_t k_idx = static_cast<uint32_t>(
+        std::min<int32_t>(std::max<int32_t>(loop_step, 0), kEngramV3LoopGammaLen - 1));
+
+    const bool gpu_fused_gate = gpu_rt_.has_engram_v3_gate() &&
+                                eg.vk_sconv_dw.vk_buf.valid() &&
+                                eg.vk_loop_gamma.vk_buf.valid();
 
     int32_t lead = 0;
     std::vector<float> e_ctx;
@@ -4448,12 +4469,52 @@ class Gemma4Engine {
         in_batch = false;
         batch_ops = 0u;
       }
-      const float* e_active = e_ctx.data() + static_cast<size_t>(lead) * sd;
-      if (!gpu_rt_->upload(sl.sc.engram_e.vk_buf, e_active,
-                           static_cast<size_t>(M) * sd * sizeof(float), 0u, err)) {
-        return false;
+      if (gpu_fused_gate) {
+        if (!gpu_rt_->upload(sl.sc.engram_e.vk_buf, e_ctx.data(),
+                             static_cast<size_t>(lead + M) * sd * sizeof(float), 0u, err)) {
+          return false;
+        }
+      } else {
+        const float* e_active = e_ctx.data() + static_cast<size_t>(lead) * sd;
+        if (!gpu_rt_->upload(sl.sc.engram_e.vk_buf, e_active,
+                             static_cast<size_t>(M) * sd * sizeof(float), 0u, err)) {
+          return false;
+        }
       }
       e_gpu = &sl.sc.engram_e.vk_buf;
+    }
+
+    if (gpu_fused_gate) {
+      const uint32_t u_rows = static_cast<uint32_t>(lead + M);
+      const uint64_t lead_bytes = static_cast<uint64_t>(lead) * sd * sizeof(float);
+      kps::keel::gemma4_vulkan::VulkanBuffer e_k_view = *e_gpu;
+      uint32_t k_rows = um;
+      uint32_t k_lead = 0u;
+      if (lead > 0) {
+        if ((lead_bytes & 255u) == 0u) {
+          e_k_view.offset += lead_bytes;
+          if (e_k_view.size > lead_bytes) e_k_view.size -= lead_bytes;
+        } else {
+          k_rows = u_rows;
+          k_lead = static_cast<uint32_t>(lead);
+        }
+      }
+      if (!vk_ensure_batch(in_batch, batch_ops, 4u, err)) return false;
+      gpu_rt_->set_auto_barrier(false);
+      const bool kv_ok =
+          gpu_rt_->dispatch_gemm(eg.vk_w_k.vk_buf, e_k_view, nullptr, sl.sc.norm.vk_buf,
+                                 uh_u32, usd, k_rows, GemmDtype::F32, uh_u32, err) &&
+          gpu_rt_->dispatch_gemm(eg.vk_w_v.vk_buf, *e_gpu, nullptr, sl.sc.proj.vk_buf,
+                                 uh_u32, usd, u_rows, GemmDtype::F32, uh_u32, err);
+      gpu_rt_->set_auto_barrier(true);
+      gpu_rt_->emit_barrier();
+      if (!kv_ok) return false;
+      return gpu_rt_->dispatch_engram_v3_gate(
+          sl.sc.h.vk_buf, sl.sc.norm.vk_buf, sl.sc.proj.vk_buf,
+          eg.vk_q_norm.vk_buf, eg.vk_k_norm.vk_buf,
+          eg.vk_sconv_dw.vk_buf, eg.vk_loop_gamma.vk_buf,
+          um, uh_u32, static_cast<uint32_t>(lead), k_lead, k_idx,
+          arch_.rms_norm_eps, inv_sqrt_h, err);
     }
 
     if (!vk_ensure_batch(in_batch, batch_ops, 4u, err)) return false;
@@ -7507,6 +7568,15 @@ class Gemma4Engine {
 #endif
       return false;
     }
+    [[nodiscard]] bool has_engram_v3_gate() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->has_engram_v3_gate();
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return true;
+#endif
+      return false;
+    }
     [[nodiscard]] bool supports_fp16_wmma() const noexcept {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
       return vk != nullptr && vk->supports_fp16_wmma();
@@ -7687,6 +7757,16 @@ class Gemma4Engine {
 #endif
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
       if (vk) return vk->dispatch_engram_gate(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_engram_v3_gate(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_engram_v3_gate(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_engram_v3_gate(std::forward<Args>(a)...);
 #endif
       return false;
     }

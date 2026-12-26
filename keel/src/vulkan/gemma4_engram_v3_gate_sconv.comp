@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Fused `engram.v3` context-aware gate +
+// causal depthwise `sconv(k=4)` + `SiLU` + `loop_gamma[min(loop_step, 7)]` residual.
+//   inv_rms_h   = rsqrt(mean(h^2) + eps)
+//   inv_rms_k   = rsqrt(mean(k_raw^2) + eps)
+//   dot         = sum_d ((h[d] * inv_rms_h * q_norm[d]) * (k_raw[d] * inv_rms_k * k_norm[d]))
+//   scaled_gate = loop_gamma[min(loop_step, 7)] * sigmoid(dot * inv_sqrt_h)
+//   conv[d]     = sum_{tap=0..3, src=lead+m+tap-3 >= 0} sconv_dw[d*4 + tap] * u_ctx[src, d]
+//   h[m, d]    += scaled_gate * silu(conv[d])
+// Grid: (rows, 1, 1), Local: (256, 1, 1).
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer HBuf {
+    float h_io[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer KBuf {
+    float k_raw[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer UBuf {
+    float u_ctx[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer QNormBuf {
+    float q_norm[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer KNormBuf {
+    float k_norm[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer SconvBuf {
+    float sconv_dw[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer LoopGammaBuf {
+    float loop_gamma[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint lead;
+    uint k_lead;
+    uint loop_step;
+    float eps;
+    float inv_sqrt_h;
+} pc;
+
+shared float s_h2[256];
+shared float s_k2[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.rows) return;
+
+    uint h_base = row * pc.cols;
+    uint k_base = (pc.k_lead + row) * pc.cols;
+
+    float h2 = 0.0;
+    float k2 = 0.0;
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        float hv = h_io[h_base + j];
+        float kv = k_raw[k_base + j];
+        h2 += hv * hv;
+        k2 += kv * kv;
+    }
+    s_h2[tid] = h2;
+    s_k2[tid] = k2;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_h2[tid] += s_h2[tid + stride];
+            s_k2[tid] += s_k2[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_rms_h = inversesqrt(s_h2[0] / float(pc.cols) + pc.eps);
+    float inv_rms_k = inversesqrt(s_k2[0] / float(pc.cols) + pc.eps);
+    barrier();
+
+    float dot = 0.0;
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        float qh = h_io[h_base + j] * inv_rms_h * q_norm[j];
+        float ke = k_raw[k_base + j] * inv_rms_k * k_norm[j];
+        dot += qh * ke;
+    }
+    s_h2[tid] = dot;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_h2[tid] += s_h2[tid + stride];
+        }
+        barrier();
+    }
+
+    float arg = clamp(-s_h2[0] * pc.inv_sqrt_h, -80.0, 80.0);
+    float alpha = 1.0 / (1.0 + exp(arg));
+    uint k_idx = min(pc.loop_step, 7u);
+    float scaled_gate = loop_gamma[k_idx] * alpha;
+
+    int r = int(pc.lead + row);
+    for (uint d = tid; d < pc.cols; d += 256u) {
+        uint w_base = d * 4u;
+        float conv = 0.0;
+        for (int tap = 0; tap < 4; ++tap) {
+            int src = r + tap - 3;
+            if (src >= 0) {
+                conv += sconv_dw[w_base + uint(tap)] * u_ctx[uint(src) * pc.cols + d];
+            }
+        }
+        float carg = clamp(-conv, -80.0, 80.0);
+        float silu_v = conv / (1.0 + exp(carg));
+        h_io[h_base + d] += scaled_gate * silu_v;
+    }
+}
