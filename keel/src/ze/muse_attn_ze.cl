@@ -3000,117 +3000,235 @@ __kernel void k_muse_kv_tree_compact64_tq8k(
 //    epilogue sO) for 2x-4x higher Xe2 WG occupancy and zero idle subgroups at V_b<=4.
 // ---------------------------------------------------------------------------
 
-inline void ze_tree_load_kv_fp16_bx(
-    __global const ushort* kc,
-    __global const ushort* vc,
-    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid, int n_thr,
-    __local uint sK[16][65], __local ushort sVt[128][18]) {
-  // 16 tokens x 128 half = 1024 uint32 -> 4 uint32/thr @ 256, 8 uint32/thr @ 128.
-  for (int idx = tid; idx < 1024; idx += n_thr) {
-    int tok = idx >> 6;
-    int u = idx & 63;
-    uint kv = 0u, vv = 0u;
-    if (tok < cnt) {
-      int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
-      size_t off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)(u << 1);
-      kv = *((__global const uint*)(kc + off));
-      vv = *((__global const uint*)(vc + off));
-    }
-    sK[tok][u] = kv;
-    int d0 = u << 1;
-    sVt[d0 + 0][tok] = (ushort)(vv & 0xFFFFu);
-    sVt[d0 + 1][tok] = (ushort)(vv >> 16u);
-  }
-}
-
-inline void ze_tree_load_kv_tq_bx(
-    __global const uchar* kc,
-    __global const uchar* vc,
-    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
-    int tid, int n_thr, int is_k_tq8, float c_lut,
-    __local uint sK[16][65], __local ushort sVt[128][18]) {
-  int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
-  for (int idx = tid; idx < 256; idx += n_thr) {
-    int tok = idx >> 4;
-    int u = idx & 15;
-    int d0 = u << 3;
-    if (tok < cnt) {
-      int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
-      __global const uchar* krow = kc + (size_t)st * (size_t)k_row_bytes;
-      __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
-      size_t v_sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
-      float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + v_sc_off)));
-      uint vp = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
-      if (is_k_tq8) {
-        size_t k_sc_off = (size_t)n_kv * 128u + (size_t)kvh * 2u;
-        float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + k_sc_off)));
-        __global const uint* k_u32 = (__global const uint*)(krow + (size_t)kvh * 128u);
-        uint kw[2] = {k_u32[(u << 1) + 0], k_u32[(u << 1) + 1]};
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          uint w = kw[i >> 1];
-          uint sh_k = (uint)((i & 1) << 4);
-          ushort k0 = ze_f32_to_f16((float)((char)((w >> sh_k) & 0xFFu)) * ksc);
-          ushort k1 = ze_f32_to_f16((float)((char)((w >> (sh_k + 8u)) & 0xFFu)) * ksc);
-          uint sh_v = (uint)(i << 3);
-          sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
-          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> sh_v) & 15u) * vsc);
-          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> (sh_v + 4u)) & 15u) * vsc);
-        }
-      } else {
-        float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + v_sc_off)));
-        uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          uint sh = (uint)(i << 3);
-          ushort k0 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (kp >> sh) & 15u) * ksc);
-          ushort k1 = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (kp >> (sh + 4u)) & 15u) * ksc);
-          sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
-          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> sh) & 15u) * vsc);
-          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(intel_sub_group_shuffle(c_lut, (vp >> (sh + 4u)) & 15u) * vsc);
-        }
-      }
-    } else {
-      #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        sK[tok][(u << 2) + i] = 0u;
-        sVt[d0 + (i << 1) + 0][tok] = 0u;
-        sVt[d0 + (i << 1) + 1][tok] = 0u;
-      }
-    }
-  }
-}
+typedef struct {
+  uint4 sK4[16][17];
+  uint4 sVt4[128][3];
+} ZeTreeKvTile;
 
 typedef union {
-  struct {
-    uint sK[16][65];
-    ushort sVt[128][18];
-  } kv;
+  ZeTreeKvTile kv[2];
   float sO[16][128];
 } ZeTreeSharedSlm;
 
+typedef struct {
+  uint2 kv[4];
+  uint2 vv[4];
+} ZeTreeFp16Raw;
+
+typedef struct {
+  uint2 kw[2];
+  uint vp[2];
+  ushort ksc[2];
+  ushort vsc[2];
+} ZeTreeTqRaw;
+
+inline void ze_tree_prefetch_kv_fp16_bx(
+    __global const ushort* kc,
+    __global const ushort* vc,
+    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid, int n_thr,
+    ZeTreeFp16Raw* raw) {
+  // 16 tokens x 128 half = 512 uint2 -> 4 uint2/thr @ bx=128, 2 uint2/thr @ bx=256.
+  int n_it = (n_thr == 128) ? 4 : 2;
+  #pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    if (it < n_it) {
+      int idx = tid + it * n_thr;
+      int tok = idx >> 5;
+      int u2 = idx & 31;
+      if (tok < cnt) {
+        int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+        size_t off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)(u2 << 2);
+        raw->kv[it] = *((__global const uint2*)(kc + off));
+        raw->vv[it] = *((__global const uint2*)(vc + off));
+      } else {
+        raw->kv[it] = (uint2)(0u);
+        raw->vv[it] = (uint2)(0u);
+      }
+    }
+  }
+}
+
+inline void ze_tree_store_kv_fp16_bx(
+    int tid, int n_thr, const ZeTreeFp16Raw* raw, __local ZeTreeKvTile* dst) {
+  int n_it = (n_thr == 128) ? 4 : 2;
+  #pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    if (it < n_it) {
+      int idx = tid + it * n_thr;
+      int tok = idx >> 5;
+      int u2 = idx & 31;
+      uint2 kv = raw->kv[it];
+      uint2 vv = raw->vv[it];
+      ((__local uint2*)&dst->sK4[tok][u2 >> 1])[u2 & 1] = kv;
+      int d0 = u2 << 2;
+      ((__local ushort*)&dst->sVt4[d0 + 0][0])[tok] = (ushort)(vv.x & 0xFFFFu);
+      ((__local ushort*)&dst->sVt4[d0 + 1][0])[tok] = (ushort)(vv.x >> 16u);
+      ((__local ushort*)&dst->sVt4[d0 + 2][0])[tok] = (ushort)(vv.y & 0xFFFFu);
+      ((__local ushort*)&dst->sVt4[d0 + 3][0])[tok] = (ushort)(vv.y >> 16u);
+    }
+  }
+}
+
+inline void ze_tree_prefetch_kv_tq_bx(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
+    int tid, int n_thr, int is_k_tq8, ZeTreeTqRaw* raw) {
+  // 16 tokens x 16 u-lanes = 256 -> 2 adjacent tokens/thr @ bx=128 (tok = 2*sg, 2*sg+1),
+  // 1 token/thr @ bx=256 (tok = sg). tok is subgroup-uniform -> uniform sub_group_broadcast!
+  int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
+  size_t v_sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+  size_t k_sc_off = (size_t)n_kv * 128u + (size_t)kvh * 2u;
+  int sg = tid >> 4;
+  int u = tid & 15;
+  int n_it = (n_thr == 128) ? 2 : 1;
+  #pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    if (it < n_it) {
+      int tok = (n_thr == 128) ? ((sg << 1) + it) : sg;
+      if (tok < cnt) {
+        int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+        __global const uchar* krow = kc + (size_t)st * (size_t)k_row_bytes;
+        __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
+        ushort vsc_u = (u == 0) ? *((__global const ushort*)(vrow + v_sc_off)) : 0u;
+        raw->vsc[it] = sub_group_broadcast(vsc_u, 0);
+        raw->vp[it] = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
+        if (is_k_tq8) {
+          ushort ksc_u = (u == 0) ? *((__global const ushort*)(krow + k_sc_off)) : 0u;
+          raw->ksc[it] = sub_group_broadcast(ksc_u, 0);
+          raw->kw[it] = ((__global const uint2*)(krow + (size_t)kvh * 128u))[u];
+        } else {
+          ushort ksc_u = (u == 0) ? *((__global const ushort*)(krow + v_sc_off)) : 0u;
+          raw->ksc[it] = sub_group_broadcast(ksc_u, 0);
+          raw->kw[it] = (uint2)(((__global const uint*)(krow + (size_t)kvh * 64u))[u], 0u);
+        }
+      } else {
+        raw->kw[it] = (uint2)(0u);
+        raw->vp[it] = 0u;
+        raw->ksc[it] = 0u;
+        raw->vsc[it] = 0u;
+      }
+    }
+  }
+}
+
+inline void ze_tree_dequant_kv_tq_bx(
+    int cnt, int tid, int n_thr, int is_k_tq8, ushort c_lut_h,
+    const ZeTreeTqRaw* raw, __local ZeTreeKvTile* dst) {
+  int sg = tid >> 4;
+  int u = tid & 15;
+  int d0 = u << 3;
+  if (n_thr == 128) {
+    // Adjacent tokens (2*sg, 2*sg+1): pack pairs into 8 aligned 32-bit sVt stores (2x fewer SLM writes!).
+    int tok0 = sg << 1;
+    int tok1 = tok0 + 1;
+    int ok0 = (tok0 < cnt);
+    int ok1 = (tok1 < cnt);
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      int tok = tok0 + it;
+      if (tok < cnt) {
+        half ksc = as_half(raw->ksc[it]);
+        if (is_k_tq8) {
+          uint2 kw = raw->kw[it];
+          uint2 kp0 = as_uint2(convert_half4(as_char4(kw.x)) * ksc);
+          uint2 kp1 = as_uint2(convert_half4(as_char4(kw.y)) * ksc);
+          dst->sK4[tok][u] = (uint4)(kp0.x, kp0.y, kp1.x, kp1.y);
+        } else {
+          uint kp = raw->kw[it].x;
+          uint kw_out[4];
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            uint sh = (uint)(i << 3);
+            ushort k0 = as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (kp >> sh) & 15u)) * ksc);
+            ushort k1 = as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (kp >> (sh + 4u)) & 15u)) * ksc);
+            kw_out[i] = (uint)k0 | ((uint)k1 << 16u);
+          }
+          dst->sK4[tok][u] = (uint4)(kw_out[0], kw_out[1], kw_out[2], kw_out[3]);
+        }
+      } else {
+        dst->sK4[tok][u] = (uint4)(0u);
+      }
+    }
+    half vsc0 = ok0 ? as_half(raw->vsc[0]) : (half)0.0f;
+    half vsc1 = ok1 ? as_half(raw->vsc[1]) : (half)0.0f;
+    uint vp0 = ok0 ? raw->vp[0] : 0u;
+    uint vp1 = ok1 ? raw->vp[1] : 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint sh_v = (uint)(i << 3);
+      ushort a0 = ok0 ? as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (vp0 >> sh_v) & 15u)) * vsc0) : 0u;
+      ushort b0 = ok1 ? as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (vp1 >> sh_v) & 15u)) * vsc1) : 0u;
+      ((__local uint*)&dst->sVt4[d0 + (i << 1) + 0][0])[sg] = (uint)a0 | ((uint)b0 << 16u);
+      ushort a1 = ok0 ? as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (vp0 >> (sh_v + 4u)) & 15u)) * vsc0) : 0u;
+      ushort b1 = ok1 ? as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (vp1 >> (sh_v + 4u)) & 15u)) * vsc1) : 0u;
+      ((__local uint*)&dst->sVt4[d0 + (i << 1) + 1][0])[sg] = (uint)a1 | ((uint)b1 << 16u);
+    }
+    return;
+  }
+  int tok = sg;
+  if (tok < cnt) {
+    half vsc = as_half(raw->vsc[0]);
+    half ksc = as_half(raw->ksc[0]);
+    uint vp = raw->vp[0];
+    if (is_k_tq8) {
+      uint2 kw = raw->kw[0];
+      uint2 kp0 = as_uint2(convert_half4(as_char4(kw.x)) * ksc);
+      uint2 kp1 = as_uint2(convert_half4(as_char4(kw.y)) * ksc);
+      dst->sK4[tok][u] = (uint4)(kp0.x, kp0.y, kp1.x, kp1.y);
+    } else {
+      uint kp = raw->kw[0].x;
+      uint kw_out[4];
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        uint sh = (uint)(i << 3);
+        ushort k0 = as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (kp >> sh) & 15u)) * ksc);
+        ushort k1 = as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (kp >> (sh + 4u)) & 15u)) * ksc);
+        kw_out[i] = (uint)k0 | ((uint)k1 << 16u);
+      }
+      dst->sK4[tok][u] = (uint4)(kw_out[0], kw_out[1], kw_out[2], kw_out[3]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint sh_v = (uint)(i << 3);
+      ((__local ushort*)&dst->sVt4[d0 + (i << 1) + 0][0])[tok] =
+          as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (vp >> sh_v) & 15u)) * vsc);
+      ((__local ushort*)&dst->sVt4[d0 + (i << 1) + 1][0])[tok] =
+          as_ushort(as_half(intel_sub_group_shuffle(c_lut_h, (vp >> (sh_v + 4u)) & 15u)) * vsc);
+    }
+  } else {
+    dst->sK4[tok][u] = (uint4)(0u);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      ((__local ushort*)&dst->sVt4[d0 + (i << 1) + 0][0])[tok] = 0u;
+      ((__local ushort*)&dst->sVt4[d0 + (i << 1) + 1][0])[tok] = 0u;
+    }
+  }
+}
+
 inline void ze_tree_shared_dpas_tile(
     const short8 q_reg[8],
-    __local const uint sK[16][65],
-    __local const ushort sVt[128][18],
+    __local const uint4 sK4[16][17],
+    __local const uint4 sVt4[128][3],
     int G, int h_half, int lane,
     int cnt, int valid_row, int t_ok_mask,
     float rm[8], float rl[8],
     float8* o0, float8* o1, float8* o2, float8* o3,
     float8* o4, float8* o5, float8* o6, float8* o7) {
   if (!valid_row || t_ok_mask == 0) return;
-  // 1) S[8x16] = Q_sg[8x128] @ K^T[128x16] via 8 native Xe2 XMX DPAS.f16
+  // 1) S[8x16] = Q_sg[8x128] @ K^T[128x16] via 8 native Xe2 XMX DPAS.f16 (2 uint4 SLM loads/DPAS!)
   float8 s = (float8)(0.0f);
   #pragma unroll
   for (int ks = 0; ks < 8; ++ks) {
-    int u0 = ks << 3;
-    int8 b = as_int8((uint8)(
-        sK[lane][u0 + 0], sK[lane][u0 + 1], sK[lane][u0 + 2], sK[lane][u0 + 3],
-        sK[lane][u0 + 4], sK[lane][u0 + 5], sK[lane][u0 + 6], sK[lane][u0 + 7]));
+    uint4 b0 = sK4[lane][(ks << 1) + 0];
+    uint4 b1 = sK4[lane][(ks << 1) + 1];
+    int8 b = as_int8((uint8)(b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w));
     s = intel_sub_group_f16_f16_matrix_mad_k16(q_reg[ks], b, s);
   }
-  // 2) Parallel 16-token online softmax in uniform subgroup registers (0 SLM, 0 barriers)
+  // 2) Parallel 16-token online softmax in uniform subgroup registers (0 SLM, 0 barriers).
+  //    Uses single-instruction Xe2 native_exp2 + subgroup-uniform FP16-exact zero-tile skip!
   ushort p16[8];
+  int any_nz = 0;
   int tok_ok = (lane < cnt) && (((t_ok_mask >> lane) & 1) != 0);
   int h_base = h_half << 3;
   #define _TREE_SM_ROW(H)                                                                     \
@@ -3118,19 +3236,24 @@ inline void ze_tree_shared_dpas_tile(
       if (h_base + (H) < G) {                                                                 \
         float _sc = tok_ok ? s.s##H : -1e30f;                                                 \
         float _row_m = sub_group_reduce_max(_sc);                                             \
-        if (_row_m <= -1e29f) {                                                               \
+        float _cur_rm = rm[H];                                                                \
+        if (_row_m <= -1e29f || (_cur_rm > -1e29f && _row_m < _cur_rm - 25.0f)) {             \
           p16[H] = 0u;                                                                        \
+        } else if (_row_m <= _cur_rm) {                                                       \
+          float _p = tok_ok ? native_exp2(_sc - _cur_rm) : 0.0f;                              \
+          rl[H] += sub_group_reduce_add(_p);                                                  \
+          p16[H] = ze_f32_to_f16(_p);                                                         \
+          any_nz = 1;                                                                         \
         } else {                                                                              \
-          float _cur_rm = rm[H];                                                              \
           float _cur_rl = rl[H];                                                              \
-          float _nm = fmax(_cur_rm, _row_m);                                                  \
-          float _al = (_cur_rm <= -1e29f) ? 0.0f : exp2(_cur_rm - _nm);                       \
-          float _p = tok_ok ? exp2(_sc - _nm) : 0.0f;                                         \
-          rm[H] = _nm;                                                                        \
+          float _al = (_cur_rm <= -1e29f) ? 0.0f : native_exp2(_cur_rm - _row_m);             \
+          float _p = tok_ok ? native_exp2(_sc - _row_m) : 0.0f;                               \
+          rm[H] = _row_m;                                                                     \
           rl[H] = _cur_rl * _al + sub_group_reduce_add(_p);                                   \
           o0->s##H *= _al; o1->s##H *= _al; o2->s##H *= _al; o3->s##H *= _al;                 \
           o4->s##H *= _al; o5->s##H *= _al; o6->s##H *= _al; o7->s##H *= _al;                 \
           p16[H] = ze_f32_to_f16(_p);                                                         \
+          any_nz = 1;                                                                         \
         }                                                                                     \
       } else {                                                                                \
         p16[H] = 0u;                                                                          \
@@ -3139,15 +3262,14 @@ inline void ze_tree_shared_dpas_tile(
   _TREE_SM_ROW(0); _TREE_SM_ROW(1); _TREE_SM_ROW(2); _TREE_SM_ROW(3);
   _TREE_SM_ROW(4); _TREE_SM_ROW(5); _TREE_SM_ROW(6); _TREE_SM_ROW(7);
   #undef _TREE_SM_ROW
-  // 3) O[8x128] += P[8x16] @ V[16x128] via 8 native Xe2 XMX DPAS.f16
-  //    sVt[d][18] is transposed [d][tok] with 36 B stride (gcd(9,32)=1 -> 0 bank conflicts,
-  //    8 aligned 32-bit SLM reads instead of 16 scattered 16-bit reads + shifts + ORs!).
+  if (!any_nz) return;
+  // 3) O[8x128] += P[8x16] @ V[16x128] via 8 native Xe2 XMX DPAS.f16 (2 uint4 SLM loads/DPAS!)
   short8 pa = as_short8((ushort8)(p16[0], p16[1], p16[2], p16[3], p16[4], p16[5], p16[6], p16[7]));
   #define _TREE_PV(OACC, DC)                                                                  \
     do {                                                                                      \
-      __local const uint* _vp = (__local const uint*)sVt[(DC)];                               \
-      int8 _bv = as_int8((uint8)(                                                             \
-          _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5], _vp[6], _vp[7]));                   \
+      uint4 _v0 = sVt4[(DC)][0];                                                              \
+      uint4 _v1 = sVt4[(DC)][1];                                                              \
+      int8 _bv = as_int8((uint8)(_v0.x, _v0.y, _v0.z, _v0.w, _v1.x, _v1.y, _v1.z, _v1.w));    \
       *(OACC) = intel_sub_group_f16_f16_matrix_mad_k16(pa, _bv, *(OACC));                     \
     } while (0)
   _TREE_PV(o0, lane + 0);   _TREE_PV(o1, lane + 16);
@@ -3342,24 +3464,73 @@ inline void ze_gqa16_tree_shared_impl(
   float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
   float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
 
-  float c_lut = is_tq4 ? ze_tq4_centroid((uint)lane) : 0.0f;
-  // 16-token coalesced FP16 SLM tiles + Xe2 XMX DPAS.f16 Q@K^T & P@V (0 global Q reloads!).
-  for (int t = wg_t_start + s_lo; t < wg_t_start + s_hi; t += 16) {
-    int cnt = min(16, (wg_t_start + s_hi) - t);
-    if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, c_lut, slm->kv.sK, slm->kv.sVt);
-    else ze_tree_load_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, t, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, slm->kv.sK, slm->kv.sVt);
-    barrier(CLK_LOCAL_MEM_FENCE);
-    int skip = clamp(t_start_w - t, 0, cnt);
-    int t_ok = ((1 << cnt) - 1) & ~((1 << skip) - 1);
-    ze_tree_shared_dpas_tile(q_reg, slm->kv.sK, slm->kv.sVt, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
-                             &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
+  ushort c_lut_h = is_tq4 ? ze_f32_to_f16(ze_tq4_centroid((uint)lane)) : 0u;
+  // Double-buffered software-pipelined 16-token FP16 SLM tiles + Xe2 XMX DPAS.f16:
+  // ONE WG barrier per 16 tokens (2x fewer barriers!) with next-tile DRAM loads overlapping DPAS.
+  if (range_len > 0) {
+    int t0 = wg_t_start + s_lo;
+    int t_end = wg_t_start + s_hi;
+    int cnt0 = min(16, t_end - t0);
+    int buf = 0;
+    if (is_tq4) {
+      ZeTreeTqRaw raw;
+      ze_tree_prefetch_kv_tq_bx(kc, vc, t0, cnt0, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, &raw);
+      ze_tree_dequant_kv_tq_bx(cnt0, tid, n_thr, is_k_tq8, c_lut_h, &raw, &slm->kv[0]);
+      for (int t = t0; t < t_end; t += 16) {
+        int cnt = min(16, t_end - t);
+        int t_next = t + 16;
+        int has_next = (t_next < t_end);
+        int cnt_next = has_next ? min(16, t_end - t_next) : 0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (has_next) {
+          ze_tree_prefetch_kv_tq_bx(kc, vc, t_next, cnt_next, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, &raw);
+        }
+        int skip = clamp(t_start_w - t, 0, cnt);
+        int t_ok = ((1 << cnt) - 1) & ~((1 << skip) - 1);
+        ze_tree_shared_dpas_tile(q_reg, slm->kv[buf].sK4, slm->kv[buf].sVt4, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
+                                 &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
+        if (has_next) {
+          ze_tree_dequant_kv_tq_bx(cnt_next, tid, n_thr, is_k_tq8, c_lut_h, &raw, &slm->kv[buf ^ 1]);
+        }
+        buf ^= 1;
+      }
+    } else {
+      ZeTreeFp16Raw raw;
+      ze_tree_prefetch_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, t0, cnt0, kvdim, kvh, swa_ring_cap, tid, n_thr, &raw);
+      ze_tree_store_kv_fp16_bx(tid, n_thr, &raw, &slm->kv[0]);
+      for (int t = t0; t < t_end; t += 16) {
+        int cnt = min(16, t_end - t);
+        int t_next = t + 16;
+        int has_next = (t_next < t_end);
+        int cnt_next = has_next ? min(16, t_end - t_next) : 0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (has_next) {
+          ze_tree_prefetch_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, t_next, cnt_next, kvdim, kvh, swa_ring_cap, tid, n_thr, &raw);
+        }
+        int skip = clamp(t_start_w - t, 0, cnt);
+        int t_ok = ((1 << cnt) - 1) & ~((1 << skip) - 1);
+        ze_tree_shared_dpas_tile(q_reg, slm->kv[buf].sK4, slm->kv[buf].sVt4, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
+                                 &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
+        if (has_next) {
+          ze_tree_store_kv_fp16_bx(tid, n_thr, &raw, &slm->kv[buf ^ 1]);
+        }
+        buf ^= 1;
+      }
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (do_tail) {
     for (int j0 = 0; j0 < tail_len; j0 += 16) {
       int cnt = min(16, tail_len - j0);
-      if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, c_lut, slm->kv.sK, slm->kv.sVt);
-      else ze_tree_load_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, slm->kv.sK, slm->kv.sVt);
+      if (is_tq4) {
+        ZeTreeTqRaw raw;
+        ze_tree_prefetch_kv_tq_bx(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, &raw);
+        ze_tree_dequant_kv_tq_bx(cnt, tid, n_thr, is_k_tq8, c_lut_h, &raw, &slm->kv[0]);
+      } else {
+        ZeTreeFp16Raw raw;
+        ze_tree_prefetch_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, &raw);
+        ze_tree_store_kv_fp16_bx(tid, n_thr, &raw, &slm->kv[0]);
+      }
       barrier(CLK_LOCAL_MEM_FENCE);
       int t_ok = 0;
       if (valid_row) {
@@ -3370,7 +3541,7 @@ inline void ze_gqa16_tree_shared_impl(
           if (anc && (swa_window <= 0 || k_pos > q_pos_w - swa_window)) t_ok |= (1 << j);
         }
       }
-      ze_tree_shared_dpas_tile(q_reg, slm->kv.sK, slm->kv.sVt, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
+      ze_tree_shared_dpas_tile(q_reg, slm->kv[0].sK4, slm->kv[0].sVt4, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
                                &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
       barrier(CLK_LOCAL_MEM_FENCE);
     }

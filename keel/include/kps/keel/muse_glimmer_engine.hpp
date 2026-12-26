@@ -14176,7 +14176,11 @@ class MuseGlimmerEngine {
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     const bool ze_m16_override = (M > 16 && M <= 64 && cid != 2 && cid != 3 && k_.fitq2_wmma16 != nullptr);
-    const bool use_m32 = (!ze_m16_override && M > 16 && M <= 32 && k_.fitq2_wmma32_regb != nullptr);
+    // On Xe2 (18 MiB L2), dpas32_ks (gy=2, 0 K-barriers) beats dpas64_slm by 1.3-4.5x for
+    // L2-resident projections (N <= 4096: Q/K/V & DFlash-2), while dpas64_slm (gy=1) avoids a
+    // second DRAM read on large 58 MiB mlp_down (N > 4096) when M > 32.
+    const bool use_m32 = (!ze_m16_override && M > 16 && (M <= 32 || (M <= 64 && logical_N <= 4096)) &&
+                          k_.fitq2_wmma32_regb != nullptr);
     const bool use_m16 = (M <= 16 || ze_m16_override);
 #else
     const bool use_m32 = (M > 16 && M <= 32 && k_.fitq2_wmma32_regb != nullptr);
@@ -14549,7 +14553,7 @@ class MuseGlimmerEngine {
     }
     (void)f_bx;
     const uint16_t fused_prep_bx = 128u;
-    const uint16_t fused_mlp_bx = (fm_tile >= 64) ? 256u : 128u;
+    const uint16_t fused_mlp_bx = (fm_tile >= 16) ? 256u : 128u;
 #else
     const uint16_t fused_prep_bx = 256u;
     const uint16_t fused_mlp_bx = f_bx;
@@ -15700,7 +15704,7 @@ class MuseGlimmerEngine {
             return emit_q8_int8(k_.q8_wmma32_int8, static_cast<uint32_t>((N + 63) / 64), 1, 256);
           }
         }
-        if ((M <= 48 || (M <= 64 && N <= 1024)) && q8_ks_ok) {
+        if (((M <= 48 && k_.q8_wmma64_int8 == nullptr) || (M <= 64 && N <= 1024)) && q8_ks_ok) {
           if (M > 32 && M <= 48) {
             const bool narrow48 = (N <= 1024 && k_.q8_wmma48_ks16_int8 != nullptr);
             const GpuKernelInfo* qk48 = narrow48 ? k_.q8_wmma48_ks16_int8 : k_.q8_wmma48_ks_int8;
@@ -20420,8 +20424,9 @@ class MuseGlimmerEngine {
         // while keeping split-K partial traffic small (~0.5..1 ms across 13 full layers).
         const int32_t want = (max_possible_seq >= 32768) ? 16 : 8;
         full_tree_n_splits = std::min<int32_t>(kMuseVerifyKvSplits, want);
-      } else if (max_possible_seq >= 32768) {
-        // M=64 launches 16 WGs/split; cap at 8 splits (128 WGs) to avoid L2/o_part thrashing.
+      } else if (max_possible_seq >= 16384) {
+        // M=64 launches 16-32 WGs/split; 8 splits saturate 24-40 CUs across 16k..64k+ while
+        // keeping split-K partial traffic small (~0.5 ms across full layers).
         full_tree_n_splits = std::min<int32_t>(kMuseVerifyKvSplits, 8);
       }
     }
@@ -24539,7 +24544,7 @@ class MuseGlimmerEngine {
             }
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
             const uint16_t fused_prep_bx = 128u;
-            const uint16_t fused_mlp_bx = (fm_tile >= 64) ? 256u : 128u;
+            const uint16_t fused_mlp_bx = (fm_tile >= 16) ? 256u : 128u;
 #else
             const uint16_t fused_prep_bx = 256u;
             const uint16_t fused_mlp_bx = f_bx;
