@@ -6124,6 +6124,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* gqa16_prefill_fa2_mpp = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_mpp_tq4 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_mpp_tq8k = nullptr;
+    const GpuKernelInfo* gqa16_tree_shared_mpp = nullptr;
+    const GpuKernelInfo* gqa16_tree_shared_mpp_tq4 = nullptr;
+    const GpuKernelInfo* gqa16_tree_shared_mpp_tq8k = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4_w8 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq8k_w8 = nullptr;
     const GpuKernelInfo* gqa16_prefill_fa2_tq4_w8_hads4 = nullptr;
@@ -6615,6 +6618,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp", k_.gqa16_prefill_fa2_mpp);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp_tq4", k_.gqa16_prefill_fa2_mpp_tq4);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_mpp_tq8k", k_.gqa16_prefill_fa2_mpp_tq8k);
+    (void)try_find_sub("k_muse_gqa16_tree_shared_mpp", k_.gqa16_tree_shared_mpp);
+    (void)try_find_sub("k_muse_gqa16_tree_shared_mpp_tq4", k_.gqa16_tree_shared_mpp_tq4);
+    (void)try_find_sub("k_muse_gqa16_tree_shared_mpp_tq8k", k_.gqa16_tree_shared_mpp_tq8k);
     (void)try_find_sub("k_muse_q8_0_wmma_1sg_n16_m16", k_.q8_wmma_1sg_n16_m16);
     (void)try_find_sub("k_muse_q8_0_wmma32", k_.q8_wmma32);
     (void)try_find_sub("k_muse_q8_0_mpp_i8_m16", k_.q8_mpp_i8_m16);
@@ -21278,13 +21284,33 @@ class MuseGlimmerEngine {
               const uint64_t op_va = use_sp ? sc_va(sc_.flash_o_off) : 0ull;
               const uint64_t mp_va = use_sp ? sc_va(sc_.flash_m_off) : 0ull;
               const uint64_t lp_va = use_sp ? sc_va(sc_.flash_l_off) : 0ull;
-              const bool ok_sh = emit(
+              const GpuKernelInfo* sh_k =
                   tq4 ? (k_tq8 ? k_.gqa16_tree_shared_tq8k : k_.gqa16_tree_shared_tq4)
-                      : k_.gqa16_tree_shared,
+                      : k_.gqa16_tree_shared;
+              uint32_t sh_gy = static_cast<uint32_t>((M + tree_wg_stride - 1) / tree_wg_stride);
+              uint16_t sh_bx = 256u;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+              const GpuKernelInfo* sh_mpp_k =
+                  tq4 ? (k_tq8 ? k_.gqa16_tree_shared_mpp_tq8k : k_.gqa16_tree_shared_mpp_tq4)
+                      : k_.gqa16_tree_shared_mpp;
+              const bool mpp_stride_ok =
+                  !is_batched ||
+                  (prepopulated_gpu_tree && fused_verify != nullptr &&
+                   (fused_verify->per_stream_rows < 4 || (fused_verify->per_stream_rows % 4) == 0));
+              if (sh_mpp_k != nullptr && arch_.head_dim == 128 && arch_.n_kv_heads > 0 &&
+                  (arch_.n_heads / arch_.n_kv_heads) == 16 && mpp_stride_ok) {
+                const int32_t mpp_stride = (tree_wg_stride < 4) ? tree_wg_stride : 4;
+                sh_k = sh_mpp_k;
+                sh_gy = static_cast<uint32_t>((M + mpp_stride - 1) / mpp_stride);
+                sh_bx = 128u;
+              }
+#endif
+              const bool ok_sh = emit(
+                  sh_k,
                   static_cast<uint32_t>(arch_.n_kv_heads),
-                  static_cast<uint32_t>((M + tree_wg_stride - 1) / tree_wg_stride),
+                  sh_gy,
                   static_cast<uint32_t>(full_n_splits),
-                  256, 1, 1,
+                  sh_bx, 1, 1,
                   [&](GpuArgPacker& kp) {
                     bool ok = kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
                               kp.push_ptr(kc_single, err) && kp.push_ptr(vc_single, err) &&
@@ -27006,7 +27032,8 @@ class MuseGlimmerEngine {
       defined(ANNUL_MUSE_VERIFY_KV_SPLITS)
     static constexpr int32_t kMuseVerifyKvSplits = ANNUL_MUSE_VERIFY_KV_SPLITS;
   #elif (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+        (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+        (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     static constexpr int32_t kMuseVerifyKvSplits = 16;
   #else
     static constexpr int32_t kMuseVerifyKvSplits = 4;
