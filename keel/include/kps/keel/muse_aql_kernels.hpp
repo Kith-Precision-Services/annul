@@ -3132,6 +3132,69 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_muse_mxfp4_wmma128x64_int
 #endif
 }
 
+// Where an int8 kernel finds Q8 weight bytes. A positive d_stride is the row-major [N, K] layout.
+// On AMD a negative d_stride marks 64-row x 128-byte tiles ([N/64][K/128][64][128]): a workgroup
+// then streams one contiguous 8 KiB run per 4-block step instead of touching 64 separate pages.
+struct MuseQ8Walk {
+  const uint8_t* w_qs;
+  int32_t K;
+  bool tiled;
+
+  __device__ __forceinline__ const uint4* row(int32_t gr) const noexcept {
+    const size_t byte = tiled
+        ? (static_cast<size_t>(gr & ~63) * K + (static_cast<size_t>(gr & 63) << 7))
+        : (static_cast<size_t>(gr) * K);
+    return reinterpret_cast<const uint4*>(w_qs + byte);
+  }
+  // uint4 offset of 32-byte block b from its row pointer.
+  __device__ __forceinline__ int32_t at(int32_t b) const noexcept {
+    return tiled ? (((b >> 2) << 9) + ((b & 3) << 1)) : (b << 1);
+  }
+};
+
+__device__ __forceinline__ MuseQ8Walk muse_q8_walk(const uint8_t* w_qs, int32_t K, int32_t& d_stride) noexcept {
+#if defined(__CUDACC__)
+  return MuseQ8Walk{w_qs, K, false};
+#else
+  const bool tiled = d_stride < 0;
+  if (tiled) d_stride = -d_stride;
+  return MuseQ8Walk{w_qs, K, tiled};
+#endif
+}
+
+#if !defined(__CUDACC__)
+// One wave of the tiled M=1 GEMV: 4 rows x 8 lanes, so every load is one contiguous 512-byte run.
+__device__ __forceinline__ void muse_q8_0_gemv_m1_tiled(
+    const uint8_t* __restrict__ w_qs, const uint16_t* __restrict__ w_d, int32_t d_stride,
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_qd, float* __restrict__ y,
+    int32_t N, int32_t K, int32_t add_res, int32_t n0, int32_t lane) noexcept {
+  const int32_t row = n0 + (lane >> 3);
+  if (n0 >= N) return;
+  const int32_t c16 = lane & 7;  // 16-byte column inside the row's 128 bytes
+  const uint4* wq = MuseQ8Walk{w_qs, K, true}.row(row) + c16;
+  const uint16_t* wd = w_d + static_cast<size_t>(row) * d_stride + (c16 >> 1);
+  const uint4* xq = reinterpret_cast<const uint4*>(x_qs) + c16;
+  const float* xd = x_qd + (c16 >> 1);
+  const int32_t n128 = K >> 7;
+  // Neighbouring tiles start at different columns so they do not all pull on one memory channel.
+  const int32_t k0 = ((n0 >> 6) * 5) % n128;
+  float acc = 0.0f;
+  auto run = [&](int32_t beg, int32_t end) __attribute__((always_inline)) {
+#pragma unroll 4
+    for (int32_t k = beg; k < end; ++k) {
+      const float d = dev_f16_to_f32(wd[k << 2]) * xd[k << 2];
+      acc = fmaf(d, static_cast<float>(muse_sdot16(wq[static_cast<size_t>(k) << 9], xq[k << 3])), acc);
+    }
+  };
+  run(k0, n128);
+  run(0, k0);
+  acc += __shfl_xor(acc, 4, 8);
+  acc += __shfl_xor(acc, 2, 8);
+  acc += __shfl_xor(acc, 1, 8);
+  if (c16 == 0) y[row] = add_res ? (y[row] + acc) : acc;
+}
+#endif
+
 // Streaming Q8_0 SOA x Q8_1 M=1 GEMV (for 1.43 GB lm_head [202048, 6656]!).
 // CUDA: ld.global.cs.v4.u32 streaming loads + __dp4a; gfx1151: N-staggered v_dot4_i32_i8.
 // Grid: ((N + 7) / 8, 1, 1), Block: 128 (4 waves x 2 rows/wave = 8 rows/WG).
@@ -3149,6 +3212,12 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_q8_0_gemv_m1_q8(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const int32_t wave_gid = static_cast<int32_t>(blockIdx.x) * 4 + wave;
+#if !defined(__CUDACC__)
+  if (d_stride < 0) {
+    muse_q8_0_gemv_m1_tiled(w_qs, w_d, -d_stride, x_qs, x_qd, y, N, K, add_res, wave_gid * 4, lane);
+    return;
+  }
+#endif
   const int32_t n0 = wave_gid * 2;
   if (n0 >= N) return;
   const bool has1 = (n0 + 1 < N);
@@ -3274,11 +3343,12 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
 
   const int32_t wr8 = tid >> 3;  // 0..M_TILE-1 (Q_PASSES -> 64 rows x 8 uint4 = 128B/row!)
   const int32_t wc8 = tid & 7;   // 0..7
+  const MuseQ8Walk walk = muse_q8_walk(w_qs, K, d_stride);
   const uint4* wp[Q_PASSES];
 #pragma unroll
   for (int32_t p = 0; p < Q_PASSES; ++p) {
     const int32_t gr = wg_n + p * M_TILE + wr8;
-    wp[p] = (gr < N) ? reinterpret_cast<const uint4*>(w_qs + static_cast<size_t>(gr) * K) : nullptr;
+    wp[p] = (gr < N) ? walk.row(gr) : nullptr;
   }
 
   const int32_t wdr = tid >> 2;  // 0..D_ROWS_PER_PASS-1 (D_PASSES -> 64 rows x 4 scales)
@@ -3293,9 +3363,10 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
   const int32_t q4_lim = nblk * 2;
   auto prefetch_q8 = [&](int32_t b0, uint4 q[Q_PASSES], uint16_t ds[D_PASSES]) __attribute__((always_inline)) {
     const int32_t q4_idx = b0 * 2 + wc8;
+    const int32_t w4_idx = walk.at(b0) + wc8;
 #pragma unroll
     for (int32_t p = 0; p < Q_PASSES; ++p) {
-      q[p] = (q4_idx < q4_lim && wp[p]) ? muse_ld_cs_v4_u32(&wp[p][q4_idx]) : make_uint4(0u, 0u, 0u, 0u);
+      q[p] = (q4_idx < q4_lim && wp[p]) ? muse_ld_cs_v4_u32(&wp[p][w4_idx]) : make_uint4(0u, 0u, 0u, 0u);
     }
     const int32_t d_idx = b0 + wdc;
 #pragma unroll
@@ -3309,6 +3380,8 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
   const int32_t wave_m = (M_TILE == 16) ? 0 : (wave >> 2);
   const int32_t wave_n = (M_TILE == 16) ? wave : (wave & 3);
   const int32_t m_base = wave_m * 16;
+  const int32_t blk_beg = 0;
+  const int32_t blk_end = nblk;
   const int32_t b0_stagger = 0;
   const int32_t gid = lane >> 2;
   const int32_t tid4 = lane & 3;
@@ -3320,7 +3393,14 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
   const int32_t wave_m = (M_TILE == 16) ? 0 : (wave >> 2);
   const int32_t wave_n = (M_TILE == 16) ? wave : (wave & 3);
   const int32_t m_base = wave_m * 16;
-  const int32_t b0_stagger = ((nblk & 15) == 0 && nblk >= 128)
+  // Optional Split-K for narrow N (gridDim.z = k_splits): each slice covers its own block range and
+  // writes [k_splits, M, N] partials for k_muse_q8_0_reduce_splitk.
+  const int32_t k_splits = kStrided ? static_cast<int32_t>(gridDim.z) : 1;
+  const int32_t k_sid = static_cast<int32_t>(blockIdx.z);
+  const int32_t k_chunk = (k_splits > 1) ? ((((nblk + 3) >> 2) + k_splits - 1) / k_splits) * 4 : nblk;
+  const int32_t blk_beg = min(nblk, k_sid * k_chunk);
+  const int32_t blk_end = min(nblk, blk_beg + k_chunk);
+  const int32_t b0_stagger = (k_splits > 1) ? 0 : ((nblk & 15) == 0 && nblk >= 128)
       ? ((static_cast<int32_t>(blockIdx.x) & 7) << 4)
       : ((nblk >= 128 && (nblk & 7) == 0)
              ? ((static_cast<int32_t>(blockIdx.x) & 7) << 3)
@@ -3338,14 +3418,14 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
 
   uint4 pf_q[Q_PASSES];
   uint16_t pf_d[D_PASSES];
-  if (nblk > 0) prefetch_q8(b0_stagger, pf_q, pf_d);
+  if (blk_beg < blk_end) prefetch_q8(blk_beg + b0_stagger, pf_q, pf_d);
 
   const int32_t x_sw = wc8 ^ (wr8 & 7);
   const int32_t a_sb = wc8 >> 1;
   const int32_t xdr = tid >> 2;  // 0..M_TILE-1 (tid < M_TILE * 4)
   const int32_t xdc = tid & 3;
 
-  for (int32_t bs = 0; bs < nblk; bs += 4) {
+  for (int32_t bs = blk_beg; bs < blk_end; bs += 4) {
     int32_t b0 = bs + b0_stagger;
     if (b0 >= nblk) b0 -= nblk;
     const int32_t blk_cnt = min(4, nblk - b0);
@@ -3371,7 +3451,7 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
     }
     __syncthreads();
 
-    if (bs + 4 < nblk) {
+    if (bs + 4 < blk_end) {
       int32_t b_next = bs + 4 + b0_stagger;
       if (b_next >= nblk) b_next -= nblk;
       prefetch_q8(b_next, pf_q, pf_d);
@@ -3439,8 +3519,13 @@ __device__ __forceinline__ void muse_q8_0_wmma_int8_body(
   }
 #else
   const int32_t out_n0 = wg_n + wn + l16;
-  const int32_t out_stride = kStrided ? dst_stride : N;
-  const int32_t out_off = kStrided ? dst_col_off : 0;
+  const bool to_partials = kStrided && k_splits > 1;
+  const int32_t out_stride = (kStrided && !to_partials) ? dst_stride : N;
+  const int32_t out_off = (kStrided && !to_partials) ? dst_col_off : 0;
+  if (to_partials) {
+    y += static_cast<size_t>(k_sid) * static_cast<size_t>(M) * static_cast<size_t>(N);
+    add_res = 0;
+  }
   if (out_n0 < N) {
 #pragma unroll
     for (int32_t k = 0; k < 8; ++k) {
@@ -3483,6 +3568,28 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_muse_q8_0_wmma16_int8_str
     int32_t dst_stride,
     int32_t add_res) {
   muse_q8_0_wmma_int8_body<16, true>(w_qs, w_d, d_stride, x_qs, x_qd, y, M, N, K, add_res, dst_col_off, dst_stride);
+}
+
+// Sums the Split-K partials of the strided int8 kernels above into y[m, dst_col_off + n].
+// Grid: ((N + 255) / 256, M, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_q8_0_reduce_splitk(
+    const float* __restrict__ partials,  // [k_splits, M, N]
+    float* __restrict__ y,
+    int32_t M,
+    int32_t N,
+    int32_t dst_col_off,
+    int32_t dst_stride,
+    int32_t k_splits,
+    int32_t add_res) {
+  const int32_t n = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M || n >= N) return;
+  const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
+  const size_t src = static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n);
+  float sum = 0.0f;
+  for (int32_t k = 0; k < k_splits; ++k) sum += partials[static_cast<size_t>(k) * mn + src];
+  float& dst = y[static_cast<size_t>(m) * static_cast<size_t>(dst_stride) + static_cast<size_t>(dst_col_off + n)];
+  dst = add_res ? (dst + sum) : sum;
 }
 
 // Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: 256 (2x4 waves covering 32x64).
@@ -3564,11 +3671,12 @@ __device__ __forceinline__ void muse_q8_0_wmma64_int8_body(
 
   const int32_t wr8 = tid >> 3;  // 0..15 (M_WAVES=1) or 0..31 (M_WAVES=2)
   const int32_t wc8 = tid & 7;   // 0..7
+  const MuseQ8Walk walk = muse_q8_walk(w_qs, K, d_stride);
   const uint4* wp[kWPasses];
 #pragma unroll
   for (int32_t p = 0; p < kWPasses; ++p) {
     const int32_t gr = wg_n + p * kWRowStep + wr8;
-    wp[p] = (gr < N) ? reinterpret_cast<const uint4*>(w_qs + static_cast<size_t>(gr) * K) : nullptr;
+    wp[p] = (gr < N) ? walk.row(gr) : nullptr;
   }
 
   const int32_t wdr = tid >> 2;  // 0..31 (M_WAVES=1) or 0..63 (M_WAVES=2)
@@ -3583,22 +3691,23 @@ __device__ __forceinline__ void muse_q8_0_wmma64_int8_body(
   const int32_t q4_lim = nblk * 2;
   auto prefetch_q8 = [&](int32_t b0, uint4 q[kWPasses], uint16_t ds[kDPasses]) __attribute__((always_inline)) {
     const int32_t q4_idx = b0 * 2 + wc8;
+    const int32_t w4_idx = walk.at(b0) + wc8;
 #pragma unroll
     for (int32_t p = 0; p < kWPasses; ++p) {
 #if !defined(__CUDACC__) && (!defined(ANNUL_AMD_GFX12) || !ANNUL_AMD_GFX12)
       if constexpr (M_WAVES == 1) {
         using u32_v4 = uint32_t __attribute__((ext_vector_type(4)));
         if (q4_idx < q4_lim && wp[p]) {
-          const u32_v4 v = __builtin_nontemporal_load(reinterpret_cast<const u32_v4*>(&wp[p][q4_idx]));
+          const u32_v4 v = __builtin_nontemporal_load(reinterpret_cast<const u32_v4*>(&wp[p][w4_idx]));
           q[p] = make_uint4(v.x, v.y, v.z, v.w);
         } else {
           q[p] = make_uint4(0u, 0u, 0u, 0u);
         }
       } else {
-        q[p] = (q4_idx < q4_lim && wp[p]) ? muse_ld_cs_v4_u32(&wp[p][q4_idx]) : make_uint4(0u, 0u, 0u, 0u);
+        q[p] = (q4_idx < q4_lim && wp[p]) ? muse_ld_cs_v4_u32(&wp[p][w4_idx]) : make_uint4(0u, 0u, 0u, 0u);
       }
 #else
-      q[p] = (q4_idx < q4_lim && wp[p]) ? muse_ld_cs_v4_u32(&wp[p][q4_idx]) : make_uint4(0u, 0u, 0u, 0u);
+      q[p] = (q4_idx < q4_lim && wp[p]) ? muse_ld_cs_v4_u32(&wp[p][w4_idx]) : make_uint4(0u, 0u, 0u, 0u);
 #endif
     }
     const int32_t d_idx = b0 + wdc;

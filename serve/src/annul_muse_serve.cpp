@@ -9740,6 +9740,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefill_iu4_q8_oproj = opts.prefill_iu4_q8_oproj;
+  init_opts.q8_tiles = opts.runtime_loras.empty() && opts.solospec_adapter_path.empty();
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;

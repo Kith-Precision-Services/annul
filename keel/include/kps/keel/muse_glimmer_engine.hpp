@@ -376,6 +376,7 @@ struct MuseInitOptions {
   MusePrefillShadowMode prefill_shadow = MusePrefillShadowMode::Auto;
   MuseEmbedOffloadMode embed_offload = MuseEmbedOffloadMode::Auto;
   float prefill_iu4_clip = 0.90f;
+  bool q8_tiles = true;  // AMD: store Q8_0 o_proj and k/v in 64-row tiles (needs a plain target, no adapters)
   bool prefill_iu4_q8_oproj = false;  // Opt-in runtime Had128+g128 INT4 prefill shadow for interior Q8_0 o_proj
   int32_t prefix_snapshots = 0;      // >0: copies of read prompts kept beside the slots, at most this many
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
@@ -3592,6 +3593,21 @@ class MuseGlimmerEngine {
   };
 
  public:
+  // Adapter rows read o_proj and k/v through row-major kernels, so an adapter needs q8_tiles off.
+  [[nodiscard]] bool adapters_allowed(std::string& err) const {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    for (const auto& dl : dev_layers_) {
+      if (dl.o_proj.q8_tiled || dl.mixa_kv.q8_tiled) {
+        err = "MuseGlimmerEngine: adapters need MuseInitOptions::q8_tiles = false";
+        return false;
+      }
+    }
+#else
+    (void)err;
+#endif
+    return true;
+  }
+
   bool load_runtime_loras(const std::vector<MuseRuntimeLoraSpec>& specs, std::string& err) {
     if (!model_loaded_) {
       err = "MuseGlimmerEngine: load base model before loading runtime LoRA adapters";
@@ -3601,6 +3617,7 @@ class MuseGlimmerEngine {
       clear_runtime_loras();
       return true;
     }
+    if (!adapters_allowed(err)) return false;
 
     const int32_t nl = arch_.n_layers;
     const int32_t D = arch_.dim;
@@ -4103,6 +4120,7 @@ class MuseGlimmerEngine {
   }
 
   bool load_solospec_adapter(const std::filesystem::path& path, std::string& err) {
+    if (!adapters_allowed(err)) return false;
     if (!model_loaded_) {
       err = "MuseGlimmerEngine: load base model before loading SoloSpec adapter";
       return false;
@@ -6579,6 +6597,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* q8_wmma64_int8 = nullptr;
     const GpuKernelInfo* q8_wmma128x64_int8 = nullptr;
     const GpuKernelInfo* q8_wmma16_int8_strided = nullptr;
+    const GpuKernelInfo* q8_reduce_splitk = nullptr;
     const GpuKernelInfo* q8_wmma32_int8_strided = nullptr;
     const GpuKernelInfo* q8_wmma64x32_int8_strided = nullptr;
     const GpuKernelInfo* q8_wmma64_int8_strided = nullptr;
@@ -7435,6 +7454,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_q8_0_wmma64_int8", k_.q8_wmma64_int8);
     (void)try_find_sub("k_muse_q8_0_wmma128x64_int8", k_.q8_wmma128x64_int8);
     (void)try_find_sub("k_muse_q8_0_wmma16_int8_strided", k_.q8_wmma16_int8_strided);
+    (void)try_find_sub("k_muse_q8_0_reduce_splitk", k_.q8_reduce_splitk);
     (void)try_find_sub("k_muse_q8_0_wmma32_int8_strided", k_.q8_wmma32_int8_strided);
     (void)try_find_sub("k_muse_q8_0_wmma64x32_int8_strided", k_.q8_wmma64x32_int8_strided);
     (void)try_find_sub("k_muse_q8_0_wmma64_int8_strided", k_.q8_wmma64_int8_strided);
@@ -7713,7 +7733,25 @@ class MuseGlimmerEngine {
     uint8_t exl3_l_bits = 0;
     uint16_t exl3_had_in = 128;
     uint16_t exl3_had_out = 128;
+    bool q8_tiled = false;  // Q8Soa in 64-row x 128-byte tiles; only the int8 kernels can read it
+
+    // The int8 kernels take the tiled layout as a negative scale stride.
+    [[nodiscard]] int32_t q8_stride() const noexcept { return q8_tiled ? -sc_stride : sc_stride; }
   };
+
+  // Tiled Q8 needs whole tiles, kernels that can walk them, and every reader on the int8 path.
+  [[nodiscard]] bool can_tile_q8(int32_t rows, int32_t cols) const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return opts_.q8_tiles && !opts_.prefill_iu4_q8_oproj && k_.q8_reduce_splitk != nullptr &&
+           k_.q8_gemv_m1_q8 != nullptr && k_.q8_wmma16_int8 != nullptr && k_.q8_wmma32_int8 != nullptr &&
+           k_.q8_wmma16_int8_strided != nullptr && k_.q8_wmma32_int8_strided != nullptr &&
+           (rows & 63) == 0 && (cols & 127) == 0;
+#else
+    (void)rows;
+    (void)cols;
+    return false;
+#endif
+  }
 
   struct DevLoraSite {
     uint64_t a_va = 0;  // [rank, in_dim] FP16 (w_fmt=0) or FP32 (w_fmt=2)
@@ -9872,6 +9910,7 @@ class MuseGlimmerEngine {
         jb.sc_off = align_up(qs_b, 256u);
         jb.bytes = jb.sc_off + static_cast<size_t>(l_rows) * jb.sc_stride * sizeof(uint16_t);
         dm.kind = DevMatKind::Q8Soa;
+        dm.q8_tiled = (&dm != &dev_embed_) && (&dm != &dev_lm_head_) && can_tile_q8(l_rows, l_cols);
         dm.rows = l_rows;
         dm.cols = l_cols;
         dm.logical_rows = l_rows;
@@ -9920,6 +9959,7 @@ class MuseGlimmerEngine {
       jb.sc_off = align_up(qs_b, 256u);
       jb.bytes = jb.sc_off + static_cast<size_t>(2 * kvdim) * jb.sc_stride * sizeof(uint16_t);
       dm.kind = DevMatKind::Q8Soa;
+      dm.q8_tiled = can_tile_q8(2 * kvdim, D);
       dm.rows = 2 * kvdim;
       dm.cols = D;
       dm.logical_rows = 2 * kvdim;
@@ -9983,7 +10023,7 @@ class MuseGlimmerEngine {
         std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
     auto write_q8_rows = [&](const muse_exl3::MixAGgufTensor* t, int32_t row_dst_off,
                              int32_t n_rows, int32_t l_cols, size_t sc_off,
-                             size_t sc_stride, uint8_t* dst_base) {
+                             size_t sc_stride, uint8_t* dst_base, bool tiled = false) {
       const size_t pad_cols = static_cast<size_t>(t->ne[0]);
       const bool is_q8 = (t->gguf_type == muse_exl3::kGgufTypeQ8_0);
       const bool is_q4_0 = (t->gguf_type == muse_exl3::kGgufTypeQ4_0);
@@ -9992,10 +10032,12 @@ class MuseGlimmerEngine {
           : (is_q4_0 ? ((pad_cols / 32u) * 18u) : ((pad_cols / 256u) * 210u));
       auto worker = [&](int32_t r0, int32_t r1) {
         std::vector<float> tmp(is_q8 ? 0u : pad_cols, 0.0f);
+        std::vector<int8_t> row_qs(tiled ? static_cast<size_t>(l_cols) : 0u);
         for (int32_t r = r0; r < r1; ++r) {
           const uint8_t* src_r = t->data + static_cast<size_t>(r) * raw_row_b;
-          int8_t* dst_qs = reinterpret_cast<int8_t*>(dst_base) +
-                           static_cast<size_t>(row_dst_off + r) * static_cast<size_t>(l_cols);
+          const size_t dr = static_cast<size_t>(row_dst_off + r);
+          int8_t* dst_qs = tiled ? row_qs.data()
+                                 : reinterpret_cast<int8_t*>(dst_base) + dr * static_cast<size_t>(l_cols);
           uint16_t* dst_sc = reinterpret_cast<uint16_t*>(dst_base + sc_off) +
                              static_cast<size_t>(row_dst_off + r) * sc_stride;
           if (is_q8) {
@@ -10011,6 +10053,12 @@ class MuseGlimmerEngine {
             const size_t nblk = static_cast<size_t>(l_cols) / 32u;
             if (sc_stride > nblk) {
               std::memset(dst_sc + nblk, 0, (sc_stride - nblk) * sizeof(uint16_t));
+            }
+          }
+          if (tiled) {
+            uint8_t* tile = dst_base + (dr & ~size_t{63}) * static_cast<size_t>(l_cols) + ((dr & 63u) << 7);
+            for (size_t c = 0; c < static_cast<size_t>(l_cols); c += 128u) {
+              std::memcpy(tile + (c << 6), row_qs.data() + c, 128u);
             }
           }
         }
@@ -10080,12 +10128,12 @@ class MuseGlimmerEngine {
         jb.dst_mat->suh_va = (jb.fq2_lay.suh_bytes > 0u) ? (item_va + jb.suh_off) : 0ull;
         jb.dst_mat->svh_va = 0ull;
       } else if (jb.kind == MixASlabJob::Q8Single) {
-        write_q8_rows(jb.t0, 0, jb.logical_rows, jb.logical_cols, jb.sc_off, jb.sc_stride, dst);
+        write_q8_rows(jb.t0, 0, jb.logical_rows, jb.logical_cols, jb.sc_off, jb.sc_stride, dst, jb.dst_mat->q8_tiled);
         jb.dst_mat->va = item_va;
         jb.dst_mat->sc_va = item_va + jb.sc_off;
       } else if (jb.kind == MixASlabJob::Q8FusedKv) {
-        write_q8_rows(jb.t0, 0, kvdim, jb.logical_cols, jb.sc_off, jb.sc_stride, dst);
-        write_q8_rows(jb.t1, kvdim, kvdim, jb.logical_cols, jb.sc_off, jb.sc_stride, dst);
+        write_q8_rows(jb.t0, 0, kvdim, jb.logical_cols, jb.sc_off, jb.sc_stride, dst, jb.dst_mat->q8_tiled);
+        write_q8_rows(jb.t1, kvdim, kvdim, jb.logical_cols, jb.sc_off, jb.sc_stride, dst, jb.dst_mat->q8_tiled);
         jb.dst_mat->va = item_va;
         jb.dst_mat->sc_va = item_va + jb.sc_off;
       }
@@ -15789,11 +15837,16 @@ class MuseGlimmerEngine {
                         });
       }
 #else
+      if (mat.q8_tiled && (x_qs_va == 0ull || x_qd_va == 0ull)) {
+        err = "MuseGlimmerEngine: tiled Q8 weights reached a kernel path that reads rows";
+        return false;
+      }
       if (M == 1 && x_qs_va != 0ull && x_qd_va != 0ull && k_.q8_gemv_m1_q8 != nullptr) {
-        return emit_one(k_.q8_gemv_m1_q8, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1,
+        const int32_t rows_per_wg = mat.q8_tiled ? 16 : 8;
+        return emit_one(k_.q8_gemv_m1_q8, static_cast<uint32_t>((N + rows_per_wg - 1) / rows_per_wg), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) &&
                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15804,7 +15857,7 @@ class MuseGlimmerEngine {
         return emit_one(k_.q8_gemv_m1, static_cast<uint32_t>((N + 15) / 16), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) && kp.push_ptr(0ull, err) &&
                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15815,7 +15868,7 @@ class MuseGlimmerEngine {
         return emit_one(k_.q8_gemv_m1, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) && kp.push_ptr(0ull, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) && kp.push_ptr(0ull, err) &&
                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(N, err) &&
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15827,7 +15880,7 @@ class MuseGlimmerEngine {
         return emit_one(k, gx, gy, 1, bx, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) &&
                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                                  kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
@@ -15847,7 +15900,7 @@ class MuseGlimmerEngine {
                           1, 1, 128u, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
@@ -15859,7 +15912,7 @@ class MuseGlimmerEngine {
                           1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
                                    kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
                                    kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15872,7 +15925,7 @@ class MuseGlimmerEngine {
                         1, 1, q8_1sg ? 32 : 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) &&
                                  kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
                                  kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15899,7 +15952,7 @@ class MuseGlimmerEngine {
           return emit_one(k_.q8_wmma16_ks, static_cast<uint32_t>((N + 15) / 16), 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
                                    kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
                                    kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15909,7 +15962,7 @@ class MuseGlimmerEngine {
         return emit_one(k_.q8_wmma16, static_cast<uint32_t>((N + 63) / 64), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) &&
                                  kp.push_ptr(x_f16_va, err) && kp.push_ptr(y_va, err) &&
                                  kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
                                  kp.push<int32_t>(K, err) && kp.push<int32_t>(add_res, err);
@@ -15961,7 +16014,7 @@ class MuseGlimmerEngine {
                           static_cast<uint32_t>((M + 127) / 128), 1, 256, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
@@ -15973,7 +16026,7 @@ class MuseGlimmerEngine {
                           static_cast<uint32_t>((M + 63) / 64), 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
@@ -15990,7 +16043,7 @@ class MuseGlimmerEngine {
                           static_cast<uint32_t>((M + 63) / 64), 1, kQ8Wmma64Bx, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
@@ -16002,7 +16055,7 @@ class MuseGlimmerEngine {
                           static_cast<uint32_t>((M + 31) / 32), 1, 256, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                   kp.push<int32_t>(mat.sc_stride, err) &&
+                                   kp.push<int32_t>(mat.q8_stride(), err) &&
                                    kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
                                    kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
                                    kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
@@ -16172,13 +16225,14 @@ class MuseGlimmerEngine {
       std::string& err) {
     const int32_t N = mat.rows;
     const int32_t K = mat.cols;
-    auto emit_q8_strided = [&](const GpuKernelInfo* ki, uint32_t gx, uint32_t gy, uint16_t bx) {
-      return burst.emit(ki, gx, gy, 1, bx, 1, 1,
+    auto emit_q8_strided = [&](const GpuKernelInfo* ki, uint32_t gx, uint32_t gy, uint16_t bx,
+                               uint32_t gz = 1u, uint64_t partials_va = 0ull) {
+      return burst.emit(ki, gx, gy, gz, bx, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
-                                 kp.push<int32_t>(mat.sc_stride, err) &&
+                                 kp.push<int32_t>(mat.q8_stride(), err) &&
                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
-                                 kp.push_ptr(y_va, err) && kp.push<int32_t>(M, err) &&
+                                 kp.push_ptr(gz > 1u ? partials_va : y_va, err) && kp.push<int32_t>(M, err) &&
                                  kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
                                  kp.push<int32_t>(dst_col_off, err) &&
                                  kp.push<int32_t>(dst_stride, err) &&
@@ -16232,6 +16286,31 @@ class MuseGlimmerEngine {
       bx = 128u;
 #endif
     }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    // k/v is only 512 rows wide, i.e. 8 workgroups: split K until the whole GPU has work.
+    if ((k == k_.q8_wmma16_int8_strided || k == k_.q8_wmma32_int8_strided) && k_.q8_reduce_splitk != nullptr) {
+      constexpr uint32_t kTargetWgs = 96u;
+      const size_t slice_b = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+      const size_t avail = (exl3_scratch_buf_.size > exl3_y_rot_f32_off_)
+                               ? (exl3_scratch_buf_.size - exl3_y_rot_f32_off_) : 0u;
+      const uint32_t max_ks = static_cast<uint32_t>(std::min<size_t>(
+          static_cast<size_t>(std::max(1, K >> 9)), avail / std::max<size_t>(1u, slice_b)));
+      const uint32_t ks = std::min(max_ks, (kTargetWgs + gx * gy - 1u) / (gx * gy));
+      if (ks > 1u) {
+        const uint64_t partials_va = exl3_scratch_buf_.va + exl3_y_rot_f32_off_;
+        return emit_q8_strided(k, gx, gy, bx, ks, partials_va) &&
+               burst.emit(k_.q8_reduce_splitk, static_cast<uint32_t>((N + 255) / 256),
+                          static_cast<uint32_t>(M), 1, 256, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(partials_va, err) && kp.push_ptr(y_va, err) &&
+                                   kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
+                                   kp.push<int32_t>(dst_col_off, err) && kp.push<int32_t>(dst_stride, err) &&
+                                   kp.push<int32_t>(static_cast<int32_t>(ks), err) &&
+                                   kp.push<int32_t>(add_res, err);
+                          }, err);
+      }
+    }
+#endif
     return emit_q8_strided(k, gx, gy, bx);
   }
 
