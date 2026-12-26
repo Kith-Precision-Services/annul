@@ -135,6 +135,7 @@ struct CliOptions {
   double loop_exit_eps{0.0};
   int32_t loop_min_passes{2};
   bool loop_tree_root_only{true};
+  bool loop_prefill_compact{true};
   int32_t gpu_layers{-1};      // -1 = auto
   int32_t prefetch_layers{3};  // 1..4 (default 3)
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -152,6 +153,7 @@ struct CliOptions {
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
   kps::keel::MuseEmbedOffloadMode embed_offload{kps::keel::MuseEmbedOffloadMode::Auto};
   double prefill_iu4_clip{0.90};
+  bool prefill_iu4_q8_oproj{false};
   int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
@@ -234,6 +236,7 @@ void print_usage(const char* argv0) {
       << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
       << "  --loop-exit-eps <F>    Adaptive early-exit angular delta threshold (0 = off, default: 0.0)\n"
       << "  --loop-min-passes <N>  Minimum loop passes before early exit 1..16 (default: 2, clamped to [1, loop_passes])\n"
+      << "  --[no-]loop-prefill-compact Per-token selective loop early-exit compaction in prefill M>=64 (default: on)\n"
       << "  --gpu-layers <N|auto>  CUDA resident layer prefix (default: auto; all on UMA or when VRAM fits)\n"
       << "  --prefetch-layers <K>  CUDA async lookahead staging ring slots for offloaded layers 1..4 (default: 3)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
@@ -252,6 +255,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --[no-]prefill-iu4-q8-oproj Opt-in Had128+g128 INT4 prefill shadow for interior Q8_0 o_proj (default: off)\n"
       << "  --prefix-snapshots <N> Keep copies of up to N read prompts, 0..8, dropped before any slot's page (default: 0)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
@@ -579,6 +583,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.loop_min_passes = static_cast<int32_t>(n);
     } else if (arg == "--loop-tree-all-rows") {
       opts.loop_tree_root_only = false;
+    } else if (arg == "--loop-prefill-compact") {
+      opts.loop_prefill_compact = true;
+    } else if (arg == "--no-loop-prefill-compact") {
+      opts.loop_prefill_compact = false;
     } else if (arg == "--gpu-layers") {
       auto v = need_val(arg);
       if (err.empty()) {
@@ -690,6 +698,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefill-iu4-q8-oproj") {
+      opts.prefill_iu4_q8_oproj = true;
+    } else if (arg == "--no-prefill-iu4-q8-oproj") {
+      opts.prefill_iu4_q8_oproj = false;
     } else if (arg == "--prefix-snapshots") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 8) {
@@ -4619,6 +4631,7 @@ class MuseScheduler {
          << "\",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary())
          << "\",\"loop_exit_eps\":" << loop_eps_buf
          << ",\"loop_min_passes\":" << lst.min_passes
+         << ",\"loop_prefill_compact\":" << (opts_.loop_prefill_compact ? "true" : "false")
          << ",\"loop_exit_counts\":" << lcnt.str()
          << ",\"loop_avg_passes\":" << loop_avg_buf
          << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
@@ -9358,7 +9371,8 @@ int run_self_test() {
     }
   }
 
-  // Test --vision-offload CLI parsing + VisionWeightsLayout 3-phase rebase + transient scratch sizing.
+  // Test --vision-offload, --[no-]loop-prefill-compact, and --[no-]prefill-iu4-q8-oproj CLI parsing
+  // + VisionWeightsLayout 3-phase rebase + transient scratch sizing.
   {
     auto parse_args = [](std::initializer_list<const char*> args, CliOptions& out, std::string& perr) -> bool {
       std::vector<std::string> storage(args.begin(), args.end());
@@ -9371,8 +9385,17 @@ int run_self_test() {
     };
     CliOptions o_def{}, o_gpu{}, o_host{}, o_bad{};
     std::string perr;
-    if (!parse_args({"annul_muse_serve", "--self-test"}, o_def, perr) || o_def.vision_offload_host) {
-      std::cerr << "[annul_muse] self-test failed: default vision_offload_host must be false\n";
+    if (!parse_args({"annul_muse_serve", "--self-test"}, o_def, perr) || o_def.vision_offload_host ||
+        !o_def.loop_prefill_compact || o_def.prefill_iu4_q8_oproj) {
+      std::cerr << "[annul_muse] self-test failed: default vision_offload_host/loop_prefill_compact/prefill_iu4_q8_oproj\n";
+      return 1;
+    }
+    CliOptions o_off{}, o_on{}, o_q8o_on{}, o_q8o_off{};
+    if (!parse_args({"annul_muse_serve", "--self-test", "--no-loop-prefill-compact"}, o_off, perr) || o_off.loop_prefill_compact ||
+        !parse_args({"annul_muse_serve", "--self-test", "--no-loop-prefill-compact", "--loop-prefill-compact"}, o_on, perr) || !o_on.loop_prefill_compact ||
+        !parse_args({"annul_muse_serve", "--self-test", "--prefill-iu4-q8-oproj"}, o_q8o_on, perr) || !o_q8o_on.prefill_iu4_q8_oproj ||
+        !parse_args({"annul_muse_serve", "--self-test", "--prefill-iu4-q8-oproj", "--no-prefill-iu4-q8-oproj"}, o_q8o_off, perr) || o_q8o_off.prefill_iu4_q8_oproj) {
+      std::cerr << "[annul_muse] self-test failed: --[no-]loop-prefill-compact / --[no-]prefill-iu4-q8-oproj CLI parse\n";
       return 1;
     }
     if (!parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "gpu"}, o_gpu, perr) ||
@@ -9442,7 +9465,7 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear, vision-offload-host)\n";
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear, vision-offload-host, loop-prefill-compact, prefill-iu4-q8-oproj)\n";
   return 0;
 }
 
@@ -9554,6 +9577,7 @@ int main(int argc, char** argv) {
   init_opts.embed_offload = opts.embed_offload;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefill_iu4_q8_oproj = opts.prefill_iu4_q8_oproj;
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
@@ -9568,6 +9592,7 @@ int main(int argc, char** argv) {
   init_opts.loop_exit_eps = static_cast<float>(opts.loop_exit_eps);
   init_opts.loop_min_passes = opts.loop_min_passes;
   init_opts.loop_tree_root_only = opts.loop_tree_root_only;
+  init_opts.loop_prefill_compact = opts.loop_prefill_compact;
   init_opts.gpu_layers = opts.gpu_layers;
   init_opts.prefetch_layers = opts.prefetch_layers;
   if (!opts.pp_worker_shm.empty()) {

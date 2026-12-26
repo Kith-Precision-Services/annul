@@ -376,6 +376,7 @@ struct MuseInitOptions {
   MusePrefillShadowMode prefill_shadow = MusePrefillShadowMode::Auto;
   MuseEmbedOffloadMode embed_offload = MuseEmbedOffloadMode::Auto;
   float prefill_iu4_clip = 0.90f;
+  bool prefill_iu4_q8_oproj = false;  // Opt-in runtime Had128+g128 INT4 prefill shadow for interior Q8_0 o_proj
   int32_t prefix_snapshots = 0;      // >0: copies of read prompts kept beside the slots, at most this many
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
   std::string hsaco_path;
@@ -386,6 +387,7 @@ struct MuseInitOptions {
   float loop_exit_eps = 0.0f;   // 0 = disabled (bit-exact fixed loop_passes); >0 = angular delta early-exit threshold
   int32_t loop_min_passes = 2;  // minimum passes before early exit (clamped to [1, loop_passes])
   bool loop_tree_root_only = true;  // In TreeVerify, evaluate early-exit deltas on stream root-anchor rows (m % V_b == 0)
+  bool loop_prefill_compact = true;  // Per-token selective loop early-exit compaction during prefill (M >= 64)
   int32_t gpu_layers = -1;      // -1 = auto (all resident on UMA or when VRAM fits; discrete CUDA budgets automatically), >=0 = exact resident prefix count
   int32_t prefetch_layers = 3;  // Async H2D lookahead staging ring slots for offloaded CUDA layers (default 3, clamped 1..4; ring uses 2..4 when >=2 layers offloaded)
   bool vision_offload_host = false;  // Keep BF16 vision weights in host RAM (0 MiB idle VRAM) and stream layer-by-layer during encode_vision_images()
@@ -1754,14 +1756,16 @@ class MuseGlimmerEngine {
 
   static constexpr int32_t kLoopPrefillSkipEarlyExitMinM = 64;
 
-  // Until per-token selective loop compaction lands, skip mid-chunk whole-batch
+  // When per-token selective loop compaction is NOT active, skip mid-chunk whole-batch
   // early-exit sync stalls on M >= 64 non-tree prefill chunks where
   // max_{m=0..M-1} delta_m <= eps has ~0% trigger probability.
   [[nodiscard]] static bool should_skip_whole_batch_loop_early_exit(
       bool is_standard_mode,
       int32_t M,
-      bool is_batched) noexcept {
-    return is_standard_mode && !is_batched && (M >= kLoopPrefillSkipEarlyExitMinM);
+      bool is_batched,
+      bool prefill_compact_active = false) noexcept {
+    return !prefill_compact_active && is_standard_mode && !is_batched &&
+           (M >= kLoopPrefillSkipEarlyExitMinM);
   }
 
   [[nodiscard]] static bool should_enable_loop_early_exit(
@@ -1771,10 +1775,12 @@ class MuseGlimmerEngine {
       float loop_exit_eps,
       bool is_standard_mode,
       int32_t M,
-      bool is_batched) noexcept {
+      bool is_batched,
+      bool prefill_compact_active = false) noexcept {
     const int32_t check_min_p = std::max<int32_t>(2, loop_min_passes);
     return use_loop_schedule && (loop_exit_eps > 0.0f) && (check_min_p < loop_passes) &&
-           !should_skip_whole_batch_loop_early_exit(is_standard_mode, M, is_batched);
+           !should_skip_whole_batch_loop_early_exit(is_standard_mode, M, is_batched,
+                                                    prefill_compact_active);
   }
 
   // Determines the early-exit row stride for check_loop_early_exit_deltas:
@@ -2567,6 +2573,7 @@ class MuseGlimmerEngine {
       gpu_free(loop_weight_slab_);
       gpu_free(loop_scratch_buf_);
       gpu_free(loop_deltas_buf_);
+      gpu_free(loop_compact_idx_buf_);
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       for (auto& sl : split_graph_slab_pool_) gpu_free(sl);
       split_graph_slab_pool_.clear();
@@ -2681,6 +2688,36 @@ class MuseGlimmerEngine {
       std::vector<float>* out_last_logits,
       std::string& err) {
     return prefill_impl(slot_id, tokens, out_next_tok, out_last_logits, nullptr, err);
+  }
+
+  // Single-chunk prefill returning per-token argmax and all [tokens.size() * vocab_size] logits
+  // (requires tokens.size() <= max_batch and max_logit_rows >= tokens.size() on GPU).
+  bool prefill_slot_all_logits(
+      int32_t slot_id,
+      std::span<const int32_t> tokens,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>& out_all_logits,
+      std::string& err) {
+    if (!model_loaded_ || slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) ||
+        tokens.empty() || static_cast<int32_t>(tokens.size()) > opts_.max_batch) {
+      err = "MuseGlimmerEngine: invalid state/size for prefill_slot_all_logits";
+      return false;
+    }
+    const int32_t M_tok = static_cast<int32_t>(tokens.size());
+#if ANNUL_MUSE_HAS_GPU
+    if (!forward_single_slot_chunk(slot_id, tokens, M_tok, out_argmax, &out_all_logits, err)) {
+      return false;
+    }
+#else
+    if (!forward_single_slot_chunk(slot_id, tokens, M_tok, out_argmax, nullptr, err,
+                                   /*advance_pos=*/true, &out_all_logits)) {
+      return false;
+    }
+#endif
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    s.cached_tokens.insert(s.cached_tokens.end(), tokens.begin(), tokens.end());
+    touch_slot_state(s, /*set_touched=*/true);
+    return true;
   }
 
  private:
@@ -6393,6 +6430,7 @@ class MuseGlimmerEngine {
 
     // Optional AMD gfx1151 Had128+g128 INT4 / Had128+g256 INT8 prefill kernels (resolved softly).
     const GpuKernelInfo* pack_mxfp4_had128_q4 = nullptr;
+    const GpuKernelInfo* pack_q8_had128_q4 = nullptr;
     const GpuKernelInfo* quant_x_had128_q4 = nullptr;
     const GpuKernelInfo* swiglu_had128_q4 = nullptr;
     const GpuKernelInfo* mxfp4_wmma128x128_iu4 = nullptr;
@@ -6560,6 +6598,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m64 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_mlp_gu_swiglu_prep_x_m64 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m128 = nullptr;
+    const GpuKernelInfo* fitq2_t3p5_mlp_gu_swiglu_prep_x_m128 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m64_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m128_iu4 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_mlp_gu_swiglu_prep_x_m64_iu4 = nullptr;
@@ -6627,6 +6666,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* loop_ctrl_apply_m32 = nullptr;
     const GpuKernelInfo* loop_rel_delta = nullptr;
     const GpuKernelInfo* loop_copy_kv_rows = nullptr;
+    const GpuKernelInfo* loop_gather_rows_f32 = nullptr;
+    const GpuKernelInfo* loop_scatter_rows = nullptr;
     const GpuKernelInfo* memcpy_bytes = nullptr;
     const GpuKernelInfo* memset_zero = nullptr;
 
@@ -6941,6 +6982,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_loop_ctrl_apply_m32", k_.loop_ctrl_apply_m32);
     (void)try_find_sub("k_muse_loop_rel_delta", k_.loop_rel_delta);
     (void)try_find_sub("k_muse_loop_copy_kv_rows", k_.loop_copy_kv_rows);
+    (void)try_find_sub("k_muse_loop_gather_rows_f32", k_.loop_gather_rows_f32);
+    (void)try_find_sub("k_muse_loop_scatter_rows", k_.loop_scatter_rows);
     err.clear();
     return find_sub("k_muse_mxfp4_mlp_gu_swiglu_m1", k_.mxfp4_mlp_gu_swiglu_m1) &&
            find_sub("k_muse_q8_0_gemv_m1", k_.muse_q8_gemv_m1);
@@ -7073,6 +7116,12 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_loop_ctrl_apply_m32", k_.loop_ctrl_apply_m32);
     (void)try_find_sub("k_muse_loop_rel_delta", k_.loop_rel_delta);
     (void)try_find_sub("k_muse_loop_copy_kv_rows", k_.loop_copy_kv_rows);
+    (void)try_find_sub("k_muse_loop_gather_rows_f32", k_.loop_gather_rows_f32);
+    (void)try_find_sub("k_muse_loop_scatter_rows", k_.loop_scatter_rows);
+    q8_iu4_kernels_ready_ =
+        try_find_sub("k_muse_pack_q8_had128_q4", k_.pack_q8_had128_q4) &&
+        try_find_sub("k_muse_quant_x_had128_q4", k_.quant_x_had128_q4) &&
+        try_find_sub("k_muse_mxfp4_wmma128x128_iu4", k_.mxfp4_wmma128x128_iu4);
     mxfp4_ze_kernels_ready_ =
         (k_.centered_rmsnorm_q8 != nullptr) &&
         (k_.quant_x_q8_1 != nullptr) &&
@@ -7111,6 +7160,10 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_quant_x_had128_q4", k_.quant_x_had128_q4) &&
         try_find_sub("k_muse_swiglu_had128_q4", k_.swiglu_had128_q4) &&
         try_find_sub("k_muse_mxfp4_wmma128x128_iu4", k_.mxfp4_wmma128x128_iu4);
+    q8_iu4_kernels_ready_ =
+        try_find_sub("k_muse_pack_q8_had128_q4", k_.pack_q8_had128_q4) &&
+        (k_.quant_x_had128_q4 != nullptr) &&
+        (k_.mxfp4_wmma128x128_iu4 != nullptr);
     iu8_g256_kernels_ready_ =
         try_find_sub("k_muse_pack_mxfp4_had128_q8_g256", k_.pack_mxfp4_had128_q8_g256) &&
         try_find_sub("k_muse_quant_x_had128_q8_g256", k_.quant_x_had128_q8_g256) &&
@@ -7265,6 +7318,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_t3_wmma128x64_prefill", k_.fitq2_t3_wmma128x64_prefill);
     (void)try_find_sub("k_muse_fitq2_t3p5_wmma128x64_prefill", k_.fitq2_t3p5_wmma128x64_prefill);
     (void)try_find_sub("k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128", k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128);
+    (void)try_find_sub("k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m128", k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m128);
     (void)try_find_sub("k_muse_gqa16_prefill_fa2_tq4_w8_fitq2", k_.gqa16_prefill_fa2_tq4_w8_fitq2);
     (void)try_find_sub("k_muse_centered_rmsnorm_fitq2_prep_x", k_.centered_rmsnorm_fitq2_prep_x);
     (void)try_find_sub("k_muse_post_res_pre_norm_fitq2_prep_x", k_.post_res_pre_norm_fitq2_prep_x);
@@ -7312,6 +7366,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_loop_ctrl_apply_m32", k_.loop_ctrl_apply_m32);
     (void)try_find_sub("k_muse_loop_rel_delta", k_.loop_rel_delta);
     (void)try_find_sub("k_muse_loop_copy_kv_rows", k_.loop_copy_kv_rows);
+    (void)try_find_sub("k_muse_loop_gather_rows_f32", k_.loop_gather_rows_f32);
+    (void)try_find_sub("k_muse_loop_scatter_rows", k_.loop_scatter_rows);
 #endif
     err.clear();
     return find_sub("k_muse_centered_rmsnorm_q8", k_.centered_rmsnorm_q8) &&
@@ -12607,7 +12663,8 @@ class MuseGlimmerEngine {
     if (!gpu_alloc_host(8ull << 20, 2ull << 20, kernarg_buf_, err)) return false;
 #endif
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     if (!init_prefill_iu4_shadow_aql(err)) return false;
 #endif
     if (loop_sidecar_loaded_ && loop_passes_ > 1) {
@@ -12621,6 +12678,8 @@ class MuseGlimmerEngine {
         loff += b;
       };
       carve_l(lm * D * sizeof(float), loop_prelude_off_);
+      carve_l(lm * D * sizeof(float), loop_prelude_compact_off_);
+      carve_l(lm * D * sizeof(float), loop_h_saved_off_);
       carve_l(ls * lm * D * sizeof(float), loop_state_a_off_);
       carve_l(ls * lm * D * sizeof(float), loop_state_b_off_);
       carve_l(4u * lm * D * sizeof(float), loop_msgs_off_);
@@ -12644,6 +12703,11 @@ class MuseGlimmerEngine {
       if (!gpu_alloc_host(align_up(lm * sizeof(float), 4096u), 4096u, loop_deltas_buf_, err)) {
         return false;
       }
+      // Ping-pong orig_idx [2 * lm] + rel_idx [lm] for per-token selective loop compaction.
+      loop_compact_idx_stride_ = align_up(lm * sizeof(int32_t), 256u);
+      if (!gpu_alloc_host(align_up(3u * loop_compact_idx_stride_, 4096u), 4096u, loop_compact_idx_buf_, err)) {
+        return false;
+      }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       if (opts_.use_graphs && split_graph_slab_pool_.empty()) {
         // Pre-allocate 32 x 1 MiB reusable host kernarg slabs for SplitLoopGraph segments
@@ -12659,10 +12723,14 @@ class MuseGlimmerEngine {
 #endif
     }
 
-    // Per-visit batched slot pointer/pos metadata buffer for decode_slots_batch:
+    // Per-visit batched slot pointer/pos metadata buffer for decode_slots_batch & selective loop compaction:
     const size_t n_kv = static_cast<size_t>(kv_visit_count());
-    const size_t meta_rows = static_cast<size_t>(std::max({kMaxTreeGraphTokens, opts_.max_slots,
-                                                         std::min(opts_.max_batch, MuseSoftDraftScratch::kMaxRows)}));
+    size_t meta_rows = static_cast<size_t>(std::max({kMaxTreeGraphTokens, opts_.max_slots,
+                                                     std::min(opts_.max_batch, MuseSoftDraftScratch::kMaxRows)}));
+    if (loop_sidecar_loaded_ && loop_passes_ > 1) {
+      meta_rows = std::max<size_t>(meta_rows, static_cast<size_t>(opts_.max_batch));
+    }
+    slot_meta_cap_rows_ = meta_rows;
     const MuseSlotMetaLayout layout(n_kv, meta_rows, true);
     slot_meta_stride_ = align_up(layout.bytes, 4096u);
     if (!gpu_alloc_host(2u * slot_meta_stride_, 4096u, slot_meta_buf_, err)) return false;
@@ -12702,8 +12770,15 @@ class MuseGlimmerEngine {
       std::string& err) {
     const uint32_t gx = static_cast<uint32_t>(want_iu4 ? (mat.cols >> 7) : (mat.cols >> 8));
     const uint32_t gy = static_cast<uint32_t>((mat.rows + 7) / 8);
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    const uint16_t pack_bx = 128u;
+#else
+    const uint16_t pack_bx = 256u;
+#endif
     if (want_iu4) {
-      return burst.emit(k_.pack_mxfp4_had128_q4, gx, gy, 1, 256, 1, 1,
+      const GpuKernelInfo* pk =
+          (mat.kind == DevMatKind::Q8Soa) ? k_.pack_q8_had128_q4 : k_.pack_mxfp4_had128_q4;
+      return burst.emit(pk, gx, gy, 1, pack_bx, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                  kp.push<int32_t>(mat.sc_stride, err) &&
@@ -12725,7 +12800,8 @@ class MuseGlimmerEngine {
 
   bool init_prefill_iu4_shadow_aql(std::string& err) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
     prefill_iu4_ready_ = false;
     prefill_iu8_ready_ = false;
     prefill_shadow_stream_ = false;
@@ -12738,11 +12814,12 @@ class MuseGlimmerEngine {
       req = MusePrefillQuantMode::Had128Iu4G128;
     }
     if (req == MusePrefillQuantMode::Exact ||
-        opts_.weight_mode != MuseWeightMode::Mxfp4 || arch_.n_layers < 3) {
+        (opts_.weight_mode != MuseWeightMode::Mxfp4 && opts_.weight_mode != MuseWeightMode::MixA) ||
+        arch_.n_layers < 3) {
       return true;
     }
     const bool want_iu4 = (req == MusePrefillQuantMode::Had128Iu4G128);
-    if (want_iu4 && !iu4_kernels_ready_) return true;
+    if (want_iu4 && !iu4_kernels_ready_ && !q8_iu4_kernels_ready_) return true;
     if (!want_iu4 && !iu8_g256_kernels_ready_) return true;
 
     constexpr size_t kSlabCap = 2ull << 30;
@@ -12759,11 +12836,16 @@ class MuseGlimmerEngine {
     size_t est_persistent_bytes = 0u;
     size_t max_d_off = 0u;
     size_t max_single_bytes = 0u;
-    auto maybe_add = [&](DevMatrix& mat) {
-      if (mat.kind != DevMatKind::Mxfp4Soa || mat.va == 0ull || mat.sc_va == 0ull ||
+    bool has_non_q8_pack = false;
+    auto maybe_add = [&](DevMatrix& mat, bool allow_q8) {
+      const bool kind_ok =
+          (mat.kind == DevMatKind::Mxfp4Soa && (want_iu4 ? iu4_kernels_ready_ : iu8_g256_kernels_ready_)) ||
+          (allow_q8 && want_iu4 && q8_iu4_kernels_ready_ && mat.kind == DevMatKind::Q8Soa);
+      if (!kind_ok || mat.va == 0ull || mat.sc_va == 0ull ||
           mat.rows <= 0 || mat.cols <= 0 || (mat.cols % col_align) != 0) {
         return;
       }
+      if (mat.kind != DevMatKind::Q8Soa) has_non_q8_pack = true;
       const size_t q_b = want_iu4
           ? (static_cast<size_t>(mat.rows) * static_cast<size_t>(mat.cols >> 1))
           : (static_cast<size_t>(mat.rows) * static_cast<size_t>(mat.cols));
@@ -12778,34 +12860,40 @@ class MuseGlimmerEngine {
       }
       packs.push_back(PendingPack{&mat, q_b, d_off, tot});
     };
-    // Keep layer 0 and final layer on untouched lossless iu8/MXFP4.
+    // Keep layer 0 and final layer on untouched lossless iu8/MXFP4/Q8_0.
     for (int32_t l = 1; l < arch_.n_layers - 1; ++l) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
       if (is_layer_offloaded_cuda(l)) continue;
 #endif
       auto& dl = dev_layers_[static_cast<size_t>(l)];
-      maybe_add(dl.qkvg);
-      maybe_add(dl.o_proj);
-      maybe_add(dl.mlp_gu);
-      maybe_add(dl.mlp_down);
+      maybe_add(dl.qkvg, /*allow_q8=*/false);
+      maybe_add(dl.o_proj, /*allow_q8=*/opts_.prefill_iu4_q8_oproj);
+      maybe_add(dl.mlp_gu, /*allow_q8=*/false);
+      maybe_add(dl.mlp_down, /*allow_q8=*/false);
     }
     if (packs.empty()) return true;
 
     bool use_stream = (opts_.prefill_shadow == MusePrefillShadowMode::Stream);
     if (opts_.prefill_shadow == MusePrefillShadowMode::Auto) {
-      const size_t avail = query_avail_kv_memory_bytes();
+      if (!has_non_q8_pack) {
+        // Q8_0-only shadow (e.g. Mix-A o_proj): default to 14.2 MiB streaming scratch instead of
+        // ~710 MiB persistent VRAM unless --prefill-shadow persistent is explicitly requested.
+        use_stream = true;
+      } else {
+        const size_t avail = query_avail_kv_memory_bytes();
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-      constexpr size_t kCudaHeadroom = 4ull << 30;
-      if (avail > 0u && avail < est_persistent_bytes + kCudaHeadroom) {
-        use_stream = true;
-      }
+        constexpr size_t kCudaHeadroom = 4ull << 30;
+        if (avail > 0u && avail < est_persistent_bytes + kCudaHeadroom) {
+          use_stream = true;
+        }
 #else
-      const size_t headroom = std::max<size_t>(
-          10ull << 30, static_cast<size_t>(std::max<int32_t>(0, opts_.min_free_ram_mib)) << 20);
-      if (avail > 0u && avail < est_persistent_bytes + headroom) {
-        use_stream = true;
-      }
+        const size_t headroom = std::max<size_t>(
+            10ull << 30, static_cast<size_t>(std::max<int32_t>(0, opts_.min_free_ram_mib)) << 20);
+        if (avail > 0u && avail < est_persistent_bytes + headroom) {
+          use_stream = true;
+        }
 #endif
+      }
     }
 
     if (use_stream) {
@@ -14182,7 +14270,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* mlp_m64_k =
         (cid == 2) ? k_.fitq2_t3_mlp_gu_swiglu_prep_x_m64 : k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m64;
     const GpuKernelInfo* mlp_m128_k =
-        (cid == 2) ? k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128 : nullptr;
+        (cid == 2) ? k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128 : k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m128;
 
     const GpuKernelInfo* fk = nullptr;
     int32_t fm_tile = 16;
@@ -19241,8 +19329,8 @@ class MuseGlimmerEngine {
                                 (mode == ForwardMode::Standard ||
                                  mode == ForwardMode::TreeVerify ||
                                  mode == ForwardMode::LinearVerify);
-    const bool is_batched = (single_slot_id < 0);
-    const int32_t M = prepopulated_gpu_tree
+    bool is_batched = (single_slot_id < 0);
+    int32_t M = prepopulated_gpu_tree
                           ? prepopulated_M
                           : ((mode == ForwardMode::SoloSpecDraft)
                                  ? (is_batched ? static_cast<int32_t>(batch_slots.size())
@@ -19385,7 +19473,7 @@ class MuseGlimmerEngine {
 #else
         false;
 #endif
-    const bool is_prefill_fa2 =
+    bool is_prefill_fa2 =
         (!is_batched && is_linear && M > 16 && use_wmma_attn && !ze_short_warm_tail);
     const bool has_tree64 = (tree_plan64 != nullptr) || prepopulated_gpu_tree;
     bool batched_bidir_shared_ok = false;
@@ -19425,10 +19513,18 @@ class MuseGlimmerEngine {
         (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir || batched_standard_64 ||
          ze_short_warm_tail) &&
         !is_prefill_fa2;
+    const bool prefill_compact_capable =
+        opts_.loop_prefill_compact && !is_batched &&
+        (mode == ForwardMode::Standard) && !use_graph_meta &&
+        (k_.loop_gather_rows_f32 != nullptr) && (k_.loop_scatter_rows != nullptr) &&
+        loop_h_saved_off_ > 0u && loop_prelude_compact_off_ > 0u &&
+        loop_compact_idx_buf_.va != 0ull &&
+        (slot_meta_cap_rows_ >= static_cast<size_t>(M));
     const bool loop_early_exit_active =
         should_enable_loop_early_exit(loop_sidecar_loaded_ && (loop_passes_ > 1),
                                       loop_passes_, loop_min_passes_, opts_.loop_exit_eps,
-                                      mode == ForwardMode::Standard, M, is_batched);
+                                      mode == ForwardMode::Standard, M, is_batched,
+                                      prefill_compact_capable);
     const bool base_graph_shape_ok =
         opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
         (vis_scatter_n_ == 0) &&
@@ -19912,7 +20008,8 @@ class MuseGlimmerEngine {
       const int32_t loop_check_min_p = std::max<int32_t>(2, loop_min_passes_);
       const bool use_loop_early_exit =
           should_enable_loop_early_exit(use_loop_schedule, loop_passes_, loop_min_passes_,
-                                        opts_.loop_exit_eps, mode == ForwardMode::Standard, M, is_batched);
+                                        opts_.loop_exit_eps, mode == ForwardMode::Standard, M, is_batched,
+                                        prefill_compact_capable && (split_g == nullptr));
       int32_t exited_pass = 0;
       const auto [v_ls_fwd, v_le_fwd] = stage_layer_bounds();
       (void)v_le_fwd;
@@ -20464,28 +20561,41 @@ class MuseGlimmerEngine {
       const bool fast_iu4 = prefill_iu4_ready_;
       const bool fast_iu8 = prefill_iu8_ready_;
       const int32_t fast_col_align = fast_iu4 ? 128 : 256;
-      auto can_iu4 = [&](int32_t layer_idx, const DevMatrix& mat, bool has_lora) -> bool {
+      auto can_iu4 = [&](int32_t layer_idx, const DevMatrix& mat, bool has_lora,
+                         bool allow_q8 = false) -> bool {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+        const bool is_q8_iu4 = allow_q8 && fast_iu4 && q8_iu4_kernels_ready_ && (mat.kind == DevMatKind::Q8Soa);
+        const bool is_mxfp4_iu4 = (fast_iu4 ? iu4_kernels_ready_ : iu8_g256_kernels_ready_) &&
+                                  (mat.kind == DevMatKind::Mxfp4Soa);
+        if (!is_q8_iu4 && !is_mxfp4_iu4) return false;
         const bool weights_ready = prefill_shadow_stream_
             ? (mat.va != 0ull && mat.sc_va != 0ull && stream_q_va_ != 0ull && stream_d_va_ != 0ull)
             : (mat.q4_va != 0ull && mat.q4d_va != 0ull);
-        // Streaming mode repacks 50 layers on the fly (~258-306 ms on Strix Halo); require
-        // larger M so repack cost stays strictly below GEMM savings.
-        const int32_t min_m = prefill_shadow_stream_ ? (fast_iu4 ? 256 : 384) : 128;
-        return (fast_iu4 || fast_iu8) && want_mxfp4_q8 && mode == ForwardMode::Standard &&
+        // Streaming mode repacks on the fly; Q8 o_proj (13.5 MiB) wins from M>=128,
+        // while full-layer MXFP4 streaming (50x4 mats) requires larger M.
+        const int32_t min_m = prefill_shadow_stream_
+            ? (is_q8_iu4 ? 128 : (fast_iu4 ? 256 : 384))
+            : 128;
+        return (fast_iu4 || fast_iu8) && (want_mxfp4_q8 || is_q8_iu4) &&
+               mode == ForwardMode::Standard &&
                M >= min_m && layer_idx > 0 && layer_idx < arch_.n_layers - 1 &&
-               mat.kind == DevMatKind::Mxfp4Soa && weights_ready &&
-               (mat.cols % fast_col_align == 0) && !has_lora;
+               weights_ready && (mat.cols % fast_col_align == 0) && !has_lora;
 #else
-        (void)layer_idx; (void)mat; (void)has_lora;
+        (void)layer_idx; (void)mat; (void)has_lora; (void)allow_q8;
         return false;
 #endif
       };
       auto emit_iu4_quant = [&](uint64_t x_f32_va, uint64_t out_q_va, uint64_t out_d_va, int32_t K_dim) -> bool {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        const uint16_t q_bx = 128u;
+#else
+        const uint16_t q_bx = 256u;
+#endif
         if (fast_iu4) {
           return emit(k_.quant_x_had128_q4, static_cast<uint32_t>(((K_dim >> 7) + 7) / 8),
-                      static_cast<uint32_t>(M), 1, 256, 1, 1,
+                      static_cast<uint32_t>(M), 1, q_bx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(x_f32_va, err) && kp.push_ptr(out_q_va, err) &&
                                kp.push_ptr(out_d_va, err) && kp.push<int32_t>(M, err) &&
@@ -20510,9 +20620,14 @@ class MuseGlimmerEngine {
           }
         }
         const GpuKernelInfo* gk = fast_iu4 ? k_.mxfp4_wmma128x128_iu4 : k_.mxfp4_wmma128x128_iu8_g256;
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        const uint32_t gemm_gy = static_cast<uint32_t>((M + 127) / 128);
+#else
+        const uint32_t gemm_gy = static_cast<uint32_t>((M + 63) / 64);
+#endif
         return emit(gk,
                     static_cast<uint32_t>((mat.rows + 127) / 128),
-                    static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1,
+                    gemm_gy, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(w_q_va, err) && kp.push_ptr(w_d_va, err) &&
                              kp.push_ptr(x_q_va, err) && kp.push_ptr(x_d_va, err) &&
@@ -20760,7 +20875,10 @@ class MuseGlimmerEngine {
 
       uint64_t loop_prev_states_va = loop_scratch_buf_.va + loop_state_a_off_;
       uint64_t loop_cur_states_va = loop_scratch_buf_.va + loop_state_b_off_;
-      const uint64_t loop_prelude_va = loop_scratch_buf_.va + loop_prelude_off_;
+      uint64_t loop_prelude_va = loop_scratch_buf_.va + loop_prelude_off_;
+      const uint64_t loop_prelude_base_va = loop_prelude_va;
+      const uint64_t loop_prelude_compact_va = loop_scratch_buf_.va + loop_prelude_compact_off_;
+      const uint64_t loop_h_saved_va = loop_scratch_buf_.va + loop_h_saved_off_;
       const uint64_t loop_msgs_va = loop_scratch_buf_.va + loop_msgs_off_;
       const uint64_t loop_cat_va = loop_scratch_buf_.va + loop_cat_off_;
       const uint64_t loop_z_va = loop_scratch_buf_.va + loop_z_off_;
@@ -21153,25 +21271,44 @@ class MuseGlimmerEngine {
         return true;
       };
 
+      const int32_t M_full = M;
+      const bool is_batched_full = is_batched;
+      const bool is_prefill_fa2_full = is_prefill_fa2;
+      const int32_t runtime_n_splits_full = runtime_n_splits;
+      const uint64_t slot_pos_va_full = slot_pos_va;
+      const uint64_t slot_k_base_va_full = slot_k_base_va;
+      const uint64_t slot_v_base_va_full = slot_v_base_va;
+      const bool can_loop_prefill_compact =
+          use_loop_early_exit && prefill_compact_capable &&
+          split_g == nullptr && M_full >= 64;
+      bool loop_compacted = false;
+      int32_t compact_orig_slot = 0;
+      uint64_t compact_orig_idx_va = loop_compact_idx_buf_.va;
+      std::vector<int32_t> compact_active_orig;
+      int32_t compact_recorded_exits = 0;
+
       const int32_t loop_early_exit_row_stride = resolve_loop_early_exit_row_stride(
           mode == ForwardMode::TreeVerify, M,
           (fused_verify != nullptr) ? fused_verify->per_stream_rows : 0,
           opts_.loop_tree_root_only);
+      auto read_loop_deltas = [&](std::vector<float>& out_deltas) -> bool {
+        out_deltas.assign(static_cast<size_t>(M), std::numeric_limits<float>::infinity());
+        return gpu_d2h(out_deltas.data(), loop_deltas_buf_, 0u,
+                       static_cast<size_t>(M) * sizeof(float), err);
+      };
+
       auto check_loop_early_exit_deltas = [&](bool& out_converged) -> bool {
         out_converged = false;
-        std::vector<float> host_deltas(static_cast<size_t>(M), std::numeric_limits<float>::infinity());
-        if (!gpu_d2h(host_deltas.data(), loop_deltas_buf_, 0u,
-                     static_cast<size_t>(M) * sizeof(float), err)) {
-          return false;
-        }
+        std::vector<float> host_deltas;
+        if (!read_loop_deltas(host_deltas)) return false;
         out_converged = evaluate_loop_early_exit_deltas(
             host_deltas, opts_.loop_exit_eps, loop_early_exit_row_stride);
         return true;
       };
 
-      auto emit_early_exit_kv_copy_and_norm = [&](int32_t src_pass) -> bool {
-        // Copy Pass src_pass KV rows into skipped Pass src_pass+1..loop_passes_ slots (TQ4/TQ8K/FP16).
-        for (int32_t q = src_pass + 1; q <= loop_passes_; ++q) {
+      auto emit_loop_kv_copy_range = [&](int32_t src_pass, int32_t dst_pass_beg, int32_t dst_pass_end) -> bool {
+        // Always copy across all M_full rows from visit(il, src_pass) -> visit(il, dst_pass_beg..dst_pass_end).
+        for (int32_t q = dst_pass_beg; q <= dst_pass_end; ++q) {
           for (int32_t il = loop_start_; il < loop_end_; ++il) {
             const int32_t src_vi = loop_visit_idx(il, src_pass);
             const int32_t dst_vi = loop_visit_idx(il, q);
@@ -21191,27 +21328,27 @@ class MuseGlimmerEngine {
 #endif
             uint64_t sk_s = 0, sv_s = 0, dk_s = 0, dv_s = 0;
             uint64_t sk_p = 0, sv_p = 0, dk_p = 0, dv_p = 0;
-            if (!is_batched) {
+            if (!is_batched_full) {
               const auto& s = slots_[static_cast<size_t>(single_slot_id)];
               std::tie(sk_s, sv_s) = slot_visit_kv_vas(s, src_vi);
               std::tie(dk_s, dv_s) = slot_visit_kv_vas(s, dst_vi);
             } else {
-              sk_p = slot_k_base_va + static_cast<size_t>(src_vi) * static_cast<size_t>(M) * sizeof(uint64_t);
-              sv_p = slot_v_base_va + static_cast<size_t>(src_vi) * static_cast<size_t>(M) * sizeof(uint64_t);
-              dk_p = slot_k_base_va + static_cast<size_t>(dst_vi) * static_cast<size_t>(M) * sizeof(uint64_t);
-              dv_p = slot_v_base_va + static_cast<size_t>(dst_vi) * static_cast<size_t>(M) * sizeof(uint64_t);
+              sk_p = slot_k_base_va_full + static_cast<size_t>(src_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
+              sv_p = slot_v_base_va_full + static_cast<size_t>(src_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
+              dk_p = slot_k_base_va_full + static_cast<size_t>(dst_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
+              dv_p = slot_v_base_va_full + static_cast<size_t>(dst_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
             }
             auto emit_loop_copy = [&](uint64_t c_sk, uint64_t c_sv, uint64_t c_dk, uint64_t c_dv,
                                       uint64_t c_skp, uint64_t c_svp, uint64_t c_dkp, uint64_t c_dvp,
                                       int32_t rb) -> bool {
-              return emit(k_.loop_copy_kv_rows, static_cast<uint32_t>(M), 1, 1, 128, 1, 1,
+              return emit(k_.loop_copy_kv_rows, static_cast<uint32_t>(M_full), 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(c_sk, err) && kp.push_ptr(c_sv, err) &&
                                    kp.push_ptr(c_dk, err) && kp.push_ptr(c_dv, err) &&
                                    kp.push_ptr(c_skp, err) && kp.push_ptr(c_svp, err) &&
                                    kp.push_ptr(c_dkp, err) && kp.push_ptr(c_dvp, err) &&
                                    kp.push_ptr(dev_kv_va, err) && kp.push_ptr(dev_base_va, err) &&
-                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M, err) &&
+                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M_full, err) &&
                                    kp.push<int32_t>(rb, err) && kp.push<int32_t>(il_swa_cap, err)
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
                                    && kp.push<int32_t>(il_full_page_toks, err)
@@ -21227,11 +21364,11 @@ class MuseGlimmerEngine {
             } else if (!emit_loop_copy(sk_s, sv_s, dk_s, dv_s, sk_p, sv_p, dk_p, dv_p, row_b)) {
               return false;
             }
-            if (!is_batched && !il_swa && il_tq4 && !il_k_tq8 && opts_.prefill_sparse_pages > 0 &&
+            if (!is_batched_full && !il_swa && il_tq4 && !il_k_tq8 && opts_.prefill_sparse_pages > 0 &&
                 k_.build_kv_page_centroids_tq4 != nullptr) {
               const auto& s = slots_[static_cast<size_t>(single_slot_id)];
               const int32_t p_beg = pos0 >> 6;
-              const int32_t p_end = (pos0 + M) >> 6;
+              const int32_t p_end = (pos0 + M_full) >> 6;
               if (s.full_k_centroids_buf.va != 0ull && p_end > p_beg) {
                 const size_t max_pages = (static_cast<size_t>(opts_.max_ctx) + 63u) / 64u;
                 const size_t cent_layer_b = max_pages * static_cast<size_t>(arch_.n_kv_heads) * 144u;
@@ -21254,7 +21391,14 @@ class MuseGlimmerEngine {
             }
           }
         }
+        return true;
+      };
+
+      auto emit_post_loop_input_norm = [&]() -> bool {
         // Prepare normalized input for first post-loop layer (or final_norm if loop reaches last layer).
+        had128_norm_ready = false;
+        fitq2_norm_ready = false;
+        fitq2_norm_is_s4 = false;
         if (first_post_loop_vi >= n_active) {
           if (n_logit_rows > 0) {
             if (!emit_pre_norm(sc_va(sc_.h_off), dev_final_norm_, false, dev_lm_head_.kind,
@@ -21269,6 +21413,47 @@ class MuseGlimmerEngine {
 #endif
           if (!emit_input_norm_for_layer(next_post_l)) return false;
         }
+        return true;
+      };
+
+      auto emit_early_exit_kv_copy_and_norm = [&](int32_t src_pass) -> bool {
+        return emit_loop_kv_copy_range(src_pass, src_pass + 1, loop_passes_) &&
+               emit_post_loop_input_norm();
+      };
+
+      auto restore_from_loop_compaction = [&]() -> bool {
+        if (!loop_compacted) return true;
+        if (!emit(k_.loop_scatter_rows, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                           kp.push_ptr(loop_h_saved_va, err) &&
+                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(compact_orig_idx_va, err) &&
+                           kp.push<int32_t>(M, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(D, err);
+                  }) ||
+            !emit(k_.loop_copy_rms, static_cast<uint32_t>(M_full), 1, 1, 256, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(loop_h_saved_va, err) &&
+                           kp.push_ptr(sc_va(sc_.h_off), err) &&
+                           kp.push_ptr(0ull, err) &&
+                           kp.push<int32_t>(0, err) &&
+                           kp.push<int32_t>(M_full, err) && kp.push<int32_t>(D, err) &&
+                           kp.push<float>(kLoopCtrlEps, err);
+                  })) {
+          return false;
+        }
+        M = M_full;
+        is_batched = is_batched_full;
+        is_prefill_fa2 = is_prefill_fa2_full;
+        runtime_n_splits = runtime_n_splits_full;
+        slot_pos_va = slot_pos_va_full;
+        slot_k_base_va = slot_k_base_va_full;
+        slot_v_base_va = slot_v_base_va_full;
+        loop_prelude_va = loop_prelude_base_va;
+        loop_compacted = false;
+        compact_active_orig.clear();
         return true;
       };
 
@@ -21687,7 +21872,9 @@ class MuseGlimmerEngine {
         const bool q8_int8_ready_for_o =
             (k_.q8_wmma16_int8 != nullptr &&
              (k_.q8_wmma32_int8 != nullptr || k_.q8_wmma64_int8 != nullptr || k_.q8_wmma128x64_int8 != nullptr));
-        const bool omit_attn_fp16 = (!layer_has_lora && dl.o_proj.kind == DevMatKind::Q8Soa && q8_int8_ready_for_o);
+        const bool omit_attn_fp16 =
+            (!layer_has_lora && dl.o_proj.kind == DevMatKind::Q8Soa &&
+             (q8_int8_ready_for_o || can_iu4(l, dl.o_proj, layer_has_lora, /*allow_q8=*/opts_.prefill_iu4_q8_oproj)));
 #else
         const bool omit_attn_fp16 = false;
         (void)omit_attn_fp16;
@@ -21893,7 +22080,7 @@ class MuseGlimmerEngine {
                 }
                 attn_fitq2_preq = true;
                 attn_fitq2_is_s4 = use_o_s4;
-              } else if (omit_attn_fp16 && (arch_.head_dim == 128) &&
+              } else if (omit_attn_fp16 && !can_iu4(l, dl.o_proj, layer_has_lora, /*allow_q8=*/opts_.prefill_iu4_q8_oproj) && (arch_.head_dim == 128) &&
                          ((k_tq8 ? k_.gqa16_prefill_fa2_tq8k_w8_q8_1 : k_.gqa16_prefill_fa2_tq4_w8_q8_1) != nullptr)) {
                 const GpuKernelInfo* fa2_q8_k =
                     k_tq8 ? k_.gqa16_prefill_fa2_tq8k_w8_q8_1 : k_.gqa16_prefill_fa2_tq4_w8_q8_1;
@@ -21998,7 +22185,7 @@ class MuseGlimmerEngine {
                 }
                 attn_fitq2_preq = true;
                 attn_fitq2_is_s4 = true;
-              } else if (omit_attn_fp16 && (arch_.head_dim == 128) &&
+              } else if (omit_attn_fp16 && !can_iu4(l, dl.o_proj, layer_has_lora, /*allow_q8=*/opts_.prefill_iu4_q8_oproj) && (arch_.head_dim == 128) &&
                          (k_.gqa16_prefill_fa2_f16_q8_1 != nullptr)) {
                 if (!emit(k_.gqa16_prefill_fa2_f16_q8_1, gx_fa2, gy_fa2, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
@@ -22542,7 +22729,7 @@ class MuseGlimmerEngine {
                                     sc_va(sc_.mlp_gu_off), attn_had128_preq)) {
             return false;
           }
-        } else if (can_iu4(l, dl.o_proj, layer_has_lora)) {
+        } else if (can_iu4(l, dl.o_proj, layer_has_lora, /*allow_q8=*/opts_.prefill_iu4_q8_oproj)) {
           if (!emit_iu4_quant(sc_va(sc_.attn_out_off), sc_va(sc_.act_q8_qs_off),
                               sc_va(sc_.act_q8_d_off), qdim) ||
               !emit_iu4_gemm(dl.o_proj, sc_va(sc_.act_q8_qs_off), sc_va(sc_.act_q8_d_off),
@@ -23256,6 +23443,7 @@ class MuseGlimmerEngine {
                                                  : nullptr;
           const GpuKernelInfo* mlp_m128_k =
               (mlp_cid_g == 2 && mlp_cid_u == 2) ? k_.fitq2_t3_mlp_gu_swiglu_prep_x_m128
+            : (mlp_cid_g == 3 && mlp_cid_u == 3) ? k_.fitq2_t3p5_mlp_gu_swiglu_prep_x_m128
                                                  : nullptr;
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
@@ -23967,6 +24155,15 @@ class MuseGlimmerEngine {
             }
           }
         }
+        uint64_t compact_tap_va = 0ull, compact_tap_f16_va = 0ull;
+        int32_t compact_tap_stride = 0;
+        if (loop_compacted && (tap_va != 0ull || tap_f16_va != 0ull)) {
+          compact_tap_va = tap_va;
+          compact_tap_f16_va = tap_f16_va;
+          compact_tap_stride = tap_stride;
+          tap_va = 0ull;
+          tap_f16_va = 0ull;
+        }
         const bool next_has_lora_had =
             !is_last_active && !next_skip_prenorm &&
             ((runtime_lora_loaded_ && static_cast<size_t>(next_l) < runtime_lora_dev_layers_.size() &&
@@ -24151,6 +24348,20 @@ class MuseGlimmerEngine {
             if (!emit_input_norm_for_layer(next_l)) return false;
           }
         }
+        if (compact_tap_va != 0ull || compact_tap_f16_va != 0ull) {
+          if (!emit(k_.loop_scatter_rows, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                             kp.push_ptr(compact_tap_va, err) &&
+                             kp.push_ptr(compact_tap_f16_va, err) &&
+                             kp.push_ptr(compact_orig_idx_va, err) &&
+                             kp.push<int32_t>(M, err) &&
+                             kp.push<int32_t>(D, err) &&
+                             kp.push<int32_t>(compact_tap_stride, err);
+                    })) {
+            return false;
+          }
+        }
         if (vspec.record_state) {
           if (!emit(k_.loop_copy_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
@@ -24182,27 +24393,223 @@ class MuseGlimmerEngine {
             active_rec_seq = nullptr;
             disarm_burst_graph_seq(burst);
           }
-          bool converged = false;
-          if (!check_loop_early_exit_deltas(converged)) return false;
-          if (converged) {
-            exited_pass = vspec.pass;
-            if (split_g != nullptr) {
-              const size_t pu = static_cast<size_t>(exited_pass);
-              if (split_g->post[pu].ready) {
-                if (!replay_graph_seq(split_g->post[pu], wait_main, err)) return false;
-                record_loop_exit(exited_pass, M);
-                goto readback_outputs;
+          if (can_loop_prefill_compact) {
+            std::vector<float> host_deltas;
+            if (!read_loop_deltas(host_deltas)) return false;
+            std::vector<int32_t> next_rel;
+            std::vector<int32_t> next_orig;
+            next_rel.reserve(static_cast<size_t>(M));
+            next_orig.reserve(static_cast<size_t>(M));
+            for (int32_t r = 0; r < M; ++r) {
+              const float d = host_deltas[static_cast<size_t>(r)];
+              if (!std::isfinite(d) || d > opts_.loop_exit_eps) {
+                next_rel.push_back(r);
+                next_orig.push_back(loop_compacted ? compact_active_orig[static_cast<size_t>(r)] : r);
               }
-              if (!arm_burst_graph_seq(burst, split_g->post[pu], 1ull << 20, err)) return false;
-              active_rec_seq = &split_g->post[pu];
             }
-            if (!emit_early_exit_kv_copy_and_norm(exited_pass)) return false;
-            if (opts_.profile_phases) {
-              if (!burst.flush(err)) return false;
-              prof_mlp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            const int32_t M_next = static_cast<int32_t>(next_rel.size());
+            const int32_t n_conv_now = M - M_next;
+            if (n_conv_now > 0) {
+              record_loop_exit(vspec.pass, n_conv_now);
+              compact_recorded_exits += n_conv_now;
             }
-            li = first_post_loop_vi - 1;
-            continue;
+            if (M_next == 0) {
+              exited_pass = vspec.pass;
+              if (!restore_from_loop_compaction() ||
+                  !emit_early_exit_kv_copy_and_norm(exited_pass)) {
+                return false;
+              }
+              if (opts_.profile_phases) {
+                if (!burst.flush(err)) return false;
+                prof_mlp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+              }
+              li = first_post_loop_vi - 1;
+              continue;
+            }
+            if (M_next < M_full) {
+              // 1. Seed visit(il, pass+1) for all M_full rows with converged KV from pass.
+              if (!emit_loop_kv_copy_range(vspec.pass, vspec.pass + 1, vspec.pass + 1)) return false;
+              // 2. Preserve/update full h_saved with pass outputs for current active rows.
+              if (!loop_compacted) {
+                if (!emit(k_.loop_copy_rms, static_cast<uint32_t>(M_full), 1, 1, 256, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                                   kp.push_ptr(loop_h_saved_va, err) &&
+                                   kp.push_ptr(0ull, err) &&
+                                   kp.push<int32_t>(0, err) &&
+                                   kp.push<int32_t>(M_full, err) && kp.push<int32_t>(D, err) &&
+                                   kp.push<float>(kLoopCtrlEps, err);
+                          })) {
+                  return false;
+                }
+              } else {
+                if (!emit(k_.loop_scatter_rows, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(sc_va(sc_.h_off), err) &&
+                                   kp.push_ptr(loop_h_saved_va, err) &&
+                                   kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(compact_orig_idx_va, err) &&
+                                   kp.push<int32_t>(M, err) &&
+                                   kp.push<int32_t>(D, err) &&
+                                   kp.push<int32_t>(D, err);
+                          })) {
+                  return false;
+                }
+              }
+              // 3. Upload ping-pong orig_idx, rel_idx, and per-row slot metadata (pos0 + orig_idx[i]) for pass+1.
+              const int32_t next_slot = compact_orig_slot ^ 1;
+              const size_t next_orig_off = static_cast<size_t>(next_slot) * loop_compact_idx_stride_;
+              const size_t rel_off = 2u * loop_compact_idx_stride_;
+              if (!gpu_h2d(loop_compact_idx_buf_, next_orig_off, next_orig.data(),
+                           static_cast<size_t>(M_next) * sizeof(int32_t), err) ||
+                  !gpu_h2d(loop_compact_idx_buf_, rel_off, next_rel.data(),
+                           static_cast<size_t>(M_next) * sizeof(int32_t), err)) {
+                return false;
+              }
+              const uint64_t next_orig_va = loop_compact_idx_buf_.va + next_orig_off;
+              const uint64_t rel_va = loop_compact_idx_buf_.va + rel_off;
+
+              const int32_t n_kv = kv_visit_count();
+              const MuseSlotMetaLayout meta_l(static_cast<size_t>(n_kv), static_cast<size_t>(M_next), false);
+              std::vector<uint8_t> meta_host(meta_l.bytes, 0u);
+              uint64_t* kp_h = reinterpret_cast<uint64_t*>(meta_host.data());
+              uint64_t* vp_h = reinterpret_cast<uint64_t*>(meta_host.data() + meta_l.v_offset);
+              int32_t* pp_h = reinterpret_cast<int32_t*>(meta_host.data() + meta_l.pos_offset);
+              const auto& s_single = slots_[static_cast<size_t>(single_slot_id)];
+              for (int32_t il = loop_start_; il < loop_end_; ++il) {
+                const int32_t vi = loop_visit_idx(il, vspec.pass + 1);
+                const auto [kva, vva] = slot_visit_kv_vas(s_single, vi);
+                uint64_t* kr = kp_h + static_cast<size_t>(vi) * static_cast<size_t>(M_next);
+                uint64_t* vr = vp_h + static_cast<size_t>(vi) * static_cast<size_t>(M_next);
+                for (int32_t i = 0; i < M_next; ++i) {
+                  kr[i] = kva;
+                  vr[i] = vva;
+                }
+              }
+              for (int32_t i = 0; i < M_next; ++i) pp_h[i] = pos0 + next_orig[static_cast<size_t>(i)];
+              const size_t meta_off = static_cast<size_t>(next_slot) * slot_meta_stride_;
+              if (!gpu_h2d(slot_meta_buf_, meta_off, meta_host.data(), meta_l.bytes, err)) return false;
+
+              // 4. Gather compacted h, prelude, and loop states directly into loop_prev_states_va.
+              const int32_t loop_span_c = loop_end_ - loop_start_;
+              if (!emit(k_.loop_gather_rows_f32, static_cast<uint32_t>(M_next), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(loop_h_saved_va, err) &&
+                                 kp.push_ptr(sc_va(sc_.h_off), err) &&
+                                 kp.push_ptr(next_orig_va, err) &&
+                                 kp.push<int32_t>(M_next, err) && kp.push<int32_t>(D, err);
+                        }) ||
+                  !emit(k_.loop_gather_rows_f32, static_cast<uint32_t>(M_next), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(loop_prelude_base_va, err) &&
+                                 kp.push_ptr(loop_prelude_compact_va, err) &&
+                                 kp.push_ptr(next_orig_va, err) &&
+                                 kp.push<int32_t>(M_next, err) && kp.push<int32_t>(D, err);
+                        })) {
+                return false;
+              }
+              for (int32_t st = 0; st < loop_span_c; ++st) {
+                const uint64_t src_st_va = loop_cur_states_va +
+                    static_cast<size_t>(st) * static_cast<size_t>(M) * static_cast<size_t>(D) * sizeof(float);
+                const uint64_t dst_st_va = loop_prev_states_va +
+                    static_cast<size_t>(st) * static_cast<size_t>(M_next) * static_cast<size_t>(D) * sizeof(float);
+                if (!emit(k_.loop_gather_rows_f32, static_cast<uint32_t>(M_next), 1, 1, 256, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(src_st_va, err) &&
+                                   kp.push_ptr(dst_st_va, err) &&
+                                   kp.push_ptr(rel_va, err) &&
+                                   kp.push<int32_t>(M_next, err) && kp.push<int32_t>(D, err);
+                          })) {
+                  return false;
+                }
+              }
+
+              // 5. Switch active pass state to compacted M_next rows (skip swap_states since cur -> prev already gathered).
+              M = M_next;
+              is_batched = true;
+              is_prefill_fa2 = false;
+              runtime_n_splits = 1;
+              slot_k_base_va = slot_meta_buf_.va + meta_off;
+              slot_v_base_va = slot_meta_buf_.va + meta_off + meta_l.v_offset;
+              slot_pos_va = slot_meta_buf_.va + meta_off + meta_l.pos_offset;
+              loop_prelude_va = loop_prelude_compact_va;
+              compact_orig_slot = next_slot;
+              compact_orig_idx_va = next_orig_va;
+              compact_active_orig = std::move(next_orig);
+              loop_compacted = true;
+              if (opts_.profile_phases) {
+                if (!burst.flush(err)) return false;
+                prof_mlp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+              }
+              continue;
+            }
+          } else {
+            bool converged = false;
+            if (!check_loop_early_exit_deltas(converged)) return false;
+            if (converged) {
+              exited_pass = vspec.pass;
+              if (split_g != nullptr) {
+                const size_t pu = static_cast<size_t>(exited_pass);
+                if (split_g->post[pu].ready) {
+                  if (!replay_graph_seq(split_g->post[pu], wait_main, err)) return false;
+                  record_loop_exit(exited_pass, M);
+                  goto readback_outputs;
+                }
+                if (!arm_burst_graph_seq(burst, split_g->post[pu], 1ull << 20, err)) return false;
+                active_rec_seq = &split_g->post[pu];
+              }
+              if (!emit_early_exit_kv_copy_and_norm(exited_pass)) return false;
+              if (opts_.profile_phases) {
+                if (!burst.flush(err)) return false;
+                prof_mlp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+              }
+              li = first_post_loop_vi - 1;
+              continue;
+            }
+          }
+        }
+        if (loop_compacted && vspec.layer == (loop_end_ - 1) && vspec.pass == loop_passes_) {
+          if (!restore_from_loop_compaction() || !emit_post_loop_input_norm()) {
+            return false;
+          }
+          if (!is_batched_full && opts_.prefill_sparse_pages > 0 &&
+              k_.build_kv_page_centroids_tq4 != nullptr) {
+            const auto& s = slots_[static_cast<size_t>(single_slot_id)];
+            const int32_t p_beg = pos0 >> 6;
+            const int32_t p_end = (pos0 + M_full) >> 6;
+            if (s.full_k_centroids_buf.va != 0ull && p_end > p_beg) {
+              const size_t max_pages = (static_cast<size_t>(opts_.max_ctx) + 63u) / 64u;
+              const size_t cent_layer_b = max_pages * static_cast<size_t>(arch_.n_kv_heads) * 144u;
+              for (int32_t il = loop_start_; il < loop_end_; ++il) {
+                const bool il_swa = arch_.is_sliding[static_cast<size_t>(il)];
+                const bool il_tq4 = layer_kv_tq4(il);
+                const bool il_k_tq8 = layer_kv_k_tq8(il);
+                if (il_swa || !il_tq4 || il_k_tq8) continue;
+                const int32_t dst_vi = loop_visit_idx(il, loop_passes_);
+                const auto [dk_s, dv_s] = slot_visit_kv_vas(s, dst_vi);
+                (void)dv_s;
+                const int32_t dst_pool_slot = (*active_visits)[static_cast<size_t>(dst_vi)].full_pool_slot;
+                const uint64_t dst_cent_va =
+                    s.full_k_centroids_buf.va + static_cast<size_t>(dst_pool_slot) * cent_layer_b;
+                if (!emit(k_.build_kv_page_centroids_tq4,
+                          static_cast<uint32_t>(p_end - p_beg),
+                          static_cast<uint32_t>(arch_.n_kv_heads), 1, 128, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(dk_s, err) && kp.push_ptr(dst_cent_va, err) &&
+                                   kp.push<int32_t>(p_beg, err) &&
+                                   kp.push<int32_t>(p_end - p_beg, err) &&
+                                   kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                   kp.push<int32_t>(static_cast<int32_t>(tq4_kv_row_bytes_), err);
+                          })) {
+                  return false;
+                }
+              }
+            }
+          }
+          const int32_t rem = M_full - compact_recorded_exits;
+          if (rem > 0) {
+            record_loop_exit(loop_passes_, rem);
+            compact_recorded_exits += rem;
           }
         }
         if (vspec.swap_states) {
@@ -24216,8 +24623,8 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
       fitq2_ze_cur_iu4_ = false;
 #endif
-      if (use_loop_schedule) {
-        record_loop_exit((exited_pass > 0) ? exited_pass : loop_passes_, M);
+      if (use_loop_schedule && compact_recorded_exits == 0) {
+        record_loop_exit((exited_pass > 0) ? exited_pass : loop_passes_, M_full);
       }
 
       // 4. LM Head + output_multiplier + final_logit_softcapping + argmax (only for last n_logit_rows!)
@@ -28016,7 +28423,12 @@ class MuseGlimmerEngine {
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   bool had128s4_iu4_kernels_ready_ = false;
   bool fitq2_iu4_kernels_ready_ = false;
+#endif
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
   bool iu4_kernels_ready_ = false;
+  bool q8_iu4_kernels_ready_ = false;
   bool iu8_g256_kernels_ready_ = false;
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
@@ -28099,6 +28511,7 @@ class MuseGlimmerEngine {
 
   GpuBuf scratch_buf_{}, io_scratch_buf_{}, logits_buf_{}, kernarg_buf_{}, slot_meta_buf_{}, graph_meta_buf_{};
   size_t slot_meta_stride_ = 0;
+  size_t slot_meta_cap_rows_ = 0;
   size_t logit_cap_ = 32u;
   GpuBuf sl_weights_buf_{}, sl_scratch_buf_{}, sl_io_scratch_buf_{};
   lm_head_sl::BitPlaneLayout sl_layout_{};
@@ -28229,9 +28642,11 @@ class MuseGlimmerEngine {
   size_t exl3_min_split_bytes_ = 0;
   bool loop_kernels_ready_ = false;
   std::vector<DevLoopLayer> dev_loop_layers_;
-  GpuBuf loop_weight_slab_{}, loop_scratch_buf_{}, loop_deltas_buf_{};
-  size_t loop_prelude_off_ = 0, loop_state_a_off_ = 0, loop_state_b_off_ = 0;
+  GpuBuf loop_weight_slab_{}, loop_scratch_buf_{}, loop_deltas_buf_{}, loop_compact_idx_buf_{};
+  size_t loop_prelude_off_ = 0, loop_prelude_compact_off_ = 0, loop_h_saved_off_ = 0;
+  size_t loop_state_a_off_ = 0, loop_state_b_off_ = 0;
   size_t loop_msgs_off_ = 0, loop_cat_off_ = 0, loop_z_off_ = 0, loop_z_part_off_ = 0, loop_ss_part_off_ = 0, loop_ctrl_x_off_ = 0;
+  size_t loop_compact_idx_stride_ = 0;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   std::vector<GpuBuf> split_graph_slab_pool_;
 #endif
@@ -28497,7 +28912,8 @@ class MuseGlimmerEngine {
       std::vector<float>* out_all_logits = nullptr) {
     (void)err;
     auto& s = slots_[static_cast<size_t>(slot_id)];
-    const int32_t M = static_cast<int32_t>(tokens.size());
+    int32_t M = static_cast<int32_t>(tokens.size());
+    const int32_t M_full = M;
     const int32_t D = arch_.dim;
     const int32_t H = arch_.intermediate_size;
     const int32_t nh = arch_.n_heads;
@@ -28519,7 +28935,7 @@ class MuseGlimmerEngine {
     const bool use_loop_early_exit =
         should_enable_loop_early_exit(use_loop_schedule, loop_passes_, loop_min_passes_,
                                       opts_.loop_exit_eps, /*is_standard_mode=*/true, M,
-                                      /*is_batched=*/false);
+                                      /*is_batched=*/false, opts_.loop_prefill_compact);
     const int32_t loop_span = use_loop_schedule ? (loop_end_ - loop_start_) : 0;
     const auto [v_ls_host, v_le_host] = stage_layer_bounds();
     (void)v_le_host;
@@ -28557,6 +28973,48 @@ class MuseGlimmerEngine {
     std::vector<float> K(static_cast<size_t>(M) * nkv * hd), V(static_cast<size_t>(M) * nkv * hd);
     std::vector<float> aout(static_cast<size_t>(M) * nh * hd), delta(static_cast<size_t>(M) * D);
     std::vector<float> mg(static_cast<size_t>(M) * H), mu(static_cast<size_t>(M) * H);
+
+    const bool can_loop_prefill_compact =
+        use_loop_early_exit && opts_.loop_prefill_compact && M_full >= 64;
+    bool loop_compacted = false;
+    std::vector<int32_t> compact_active_orig;
+    std::vector<float> loop_h_saved, loop_prelude_base;
+    int32_t compact_recorded_exits = 0;
+
+    auto host_copy_loop_kv_range = [&](int32_t src_pass, int32_t dst_pass_beg, int32_t dst_pass_end) {
+      const size_t kvdim = static_cast<size_t>(nkv) * hd;
+      for (int32_t q = dst_pass_beg; q <= dst_pass_end; ++q) {
+        for (int32_t il = loop_start_; il < loop_end_; ++il) {
+          const int32_t src_vi = loop_visit_idx(il, src_pass);
+          const int32_t dst_vi = loop_visit_idx(il, q);
+          const bool il_swa = arch_.is_sliding[static_cast<size_t>(il)];
+          const int32_t il_rc = il_swa ? host_swa_ring_cap_ : 0;
+          auto& sk = s.host_k[static_cast<size_t>(src_vi)];
+          auto& sv = s.host_v[static_cast<size_t>(src_vi)];
+          auto& dk = s.host_k[static_cast<size_t>(dst_vi)];
+          auto& dv = s.host_v[static_cast<size_t>(dst_vi)];
+          for (int32_t m = 0; m < M_full; ++m) {
+            const int32_t wpos = il_swa ? ((pos0 + m) % il_rc) : (pos0 + m);
+            const size_t off = static_cast<size_t>(wpos) * kvdim;
+            std::memcpy(dk.data() + off, sk.data() + off, kvdim * sizeof(float));
+            std::memcpy(dv.data() + off, sv.data() + off, kvdim * sizeof(float));
+          }
+        }
+      }
+    };
+    auto host_restore_compaction = [&]() {
+      if (!loop_compacted) return;
+      for (int32_t i = 0; i < M; ++i) {
+        const int32_t orig = compact_active_orig[static_cast<size_t>(i)];
+        std::memcpy(loop_h_saved.data() + static_cast<size_t>(orig) * D,
+                    h.data() + static_cast<size_t>(i) * D,
+                    static_cast<size_t>(D) * sizeof(float));
+      }
+      std::memcpy(h.data(), loop_h_saved.data(), static_cast<size_t>(M_full) * D * sizeof(float));
+      M = M_full;
+      loop_compacted = false;
+      compact_active_orig.clear();
+    };
 
     for (int32_t li = 0; li < n_active; ++li) {
       const auto& vspec = (*active_visits)[static_cast<size_t>(li)];
@@ -28624,7 +29082,7 @@ class MuseGlimmerEngine {
       auto& vc = s.host_v[static_cast<size_t>(vspec.kv_visit_idx)];
       const int32_t half_hd = hd / 2;
       for (int32_t m = 0; m < M; ++m) {
-        const int32_t pos = pos0 + m;
+        const int32_t pos = loop_compacted ? (pos0 + compact_active_orig[static_cast<size_t>(m)]) : (pos0 + m);
         for (int32_t qh = 0; qh < nh; ++qh) {
           float* qv = Q.data() + (static_cast<size_t>(m) * nh + qh) * hd;
           host_rmsnorm(qv, nullptr, false, qv, hd, arch_.rms_norm_eps);
@@ -28723,7 +29181,9 @@ class MuseGlimmerEngine {
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpGate, xn.data(), mg.data(), M, D, H);
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpUp, xn.data(), mu.data(), M, D, H);
       }
-      for (size_t i = 0; i < mg.size(); ++i) mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
+      for (size_t i = 0; i < static_cast<size_t>(M) * static_cast<size_t>(H); ++i) {
+        mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
+      }
       host_matvec(L.mlp_down_proj, mg.data(), delta.data(), M);
       if (runtime_lora_loaded_) {
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpDown, mg.data(), delta.data(), M, H, D);
@@ -28738,17 +29198,24 @@ class MuseGlimmerEngine {
         const int32_t ti = ss_tap_index_[static_cast<size_t>(l)];
         if (ti >= 0) {
           if (advance_pos) {
-            std::memcpy(s.host_ss_last_tap.data() + static_cast<size_t>(ti) * static_cast<size_t>(D),
-                        h.data() + static_cast<size_t>(M - 1) * static_cast<size_t>(D),
-                        static_cast<size_t>(D) * sizeof(float));
+            if (!loop_compacted) {
+              std::memcpy(s.host_ss_last_tap.data() + static_cast<size_t>(ti) * static_cast<size_t>(D),
+                          h.data() + static_cast<size_t>(M - 1) * static_cast<size_t>(D),
+                          static_cast<size_t>(D) * sizeof(float));
+            } else if (!compact_active_orig.empty() && compact_active_orig.back() == M_full - 1) {
+              std::memcpy(s.host_ss_last_tap.data() + static_cast<size_t>(ti) * static_cast<size_t>(D),
+                          h.data() + static_cast<size_t>(M - 1) * static_cast<size_t>(D),
+                          static_cast<size_t>(D) * sizeof(float));
+            }
           }
           if (!advance_pos || solospec_adapter_.tail_fusion.has_tap_attn()) {
             const size_t in_d = static_cast<size_t>(solospec_adapter_.tail_fusion.in_dim());
-            if (host_ss_tap_scratch_.size() != static_cast<size_t>(M) * in_d) {
-              host_ss_tap_scratch_.assign(static_cast<size_t>(M) * in_d, 0.0f);
+            if (host_ss_tap_scratch_.size() != static_cast<size_t>(M_full) * in_d) {
+              host_ss_tap_scratch_.assign(static_cast<size_t>(M_full) * in_d, 0.0f);
             }
             for (int32_t m = 0; m < M; ++m) {
-              std::memcpy(host_ss_tap_scratch_.data() + static_cast<size_t>(m) * in_d + static_cast<size_t>(ti) * D,
+              const int32_t dst_r = loop_compacted ? compact_active_orig[static_cast<size_t>(m)] : m;
+              std::memcpy(host_ss_tap_scratch_.data() + static_cast<size_t>(dst_r) * in_d + static_cast<size_t>(ti) * D,
                           h.data() + static_cast<size_t>(m) * static_cast<size_t>(D),
                           static_cast<size_t>(D) * sizeof(float));
             }
@@ -28760,49 +29227,105 @@ class MuseGlimmerEngine {
       }
       if (use_loop_early_exit && vspec.layer == (loop_end_ - 1) &&
           vspec.pass >= loop_check_min_p && vspec.pass < loop_passes_) {
-        float max_delta = 0.0f;
-        bool all_finite = true;
-        for (int32_t m = 0; m < M; ++m) {
-          const float d = compute_loop_rel_delta(
-              loop_cur_states->data() + static_cast<size_t>(m) * D,
-              loop_prev_states->data() + static_cast<size_t>(m) * D, D);
-          if (!std::isfinite(d)) {
-            all_finite = false;
-            break;
-          }
-          if (d > max_delta) max_delta = d;
-        }
-        if (all_finite && max_delta <= opts_.loop_exit_eps) {
-          exited_pass = vspec.pass;
-          const size_t kvdim = static_cast<size_t>(nkv) * hd;
-          for (int32_t q = vspec.pass + 1; q <= loop_passes_; ++q) {
-            for (int32_t il = loop_start_; il < loop_end_; ++il) {
-              const int32_t src_vi = loop_visit_idx(il, vspec.pass);
-              const int32_t dst_vi = loop_visit_idx(il, q);
-              const bool il_swa = arch_.is_sliding[static_cast<size_t>(il)];
-              const int32_t il_rc = il_swa ? host_swa_ring_cap_ : 0;
-              auto& sk = s.host_k[static_cast<size_t>(src_vi)];
-              auto& sv = s.host_v[static_cast<size_t>(src_vi)];
-              auto& dk = s.host_k[static_cast<size_t>(dst_vi)];
-              auto& dv = s.host_v[static_cast<size_t>(dst_vi)];
-              for (int32_t m = 0; m < M; ++m) {
-                const int32_t wpos = il_swa ? ((pos0 + m) % il_rc) : (pos0 + m);
-                const size_t off = static_cast<size_t>(wpos) * kvdim;
-                std::memcpy(dk.data() + off, sk.data() + off, kvdim * sizeof(float));
-                std::memcpy(dv.data() + off, sv.data() + off, kvdim * sizeof(float));
-              }
+        if (can_loop_prefill_compact) {
+          std::vector<int32_t> next_rel;
+          std::vector<int32_t> next_orig;
+          next_rel.reserve(static_cast<size_t>(M));
+          next_orig.reserve(static_cast<size_t>(M));
+          for (int32_t r = 0; r < M; ++r) {
+            const float d = compute_loop_rel_delta(
+                loop_cur_states->data() + static_cast<size_t>(r) * D,
+                loop_prev_states->data() + static_cast<size_t>(r) * D, D);
+            if (!std::isfinite(d) || d > opts_.loop_exit_eps) {
+              next_rel.push_back(r);
+              next_orig.push_back(loop_compacted ? compact_active_orig[static_cast<size_t>(r)] : r);
             }
           }
-          li = first_post_loop_vi - 1;
-          continue;
+          const int32_t M_next = static_cast<int32_t>(next_rel.size());
+          const int32_t n_conv_now = M - M_next;
+          if (n_conv_now > 0) {
+            record_loop_exit(vspec.pass, n_conv_now);
+            compact_recorded_exits += n_conv_now;
+          }
+          if (M_next == 0) {
+            exited_pass = vspec.pass;
+            host_restore_compaction();
+            host_copy_loop_kv_range(vspec.pass, vspec.pass + 1, loop_passes_);
+            li = first_post_loop_vi - 1;
+            continue;
+          }
+          if (M_next < M_full) {
+            host_copy_loop_kv_range(vspec.pass, vspec.pass + 1, vspec.pass + 1);
+            if (!loop_compacted) {
+              loop_h_saved = h;
+              loop_prelude_base = loop_prelude;
+            } else {
+              for (int32_t i = 0; i < M; ++i) {
+                const int32_t orig = compact_active_orig[static_cast<size_t>(i)];
+                std::memcpy(loop_h_saved.data() + static_cast<size_t>(orig) * D,
+                            h.data() + static_cast<size_t>(i) * D,
+                            static_cast<size_t>(D) * sizeof(float));
+              }
+            }
+            for (int32_t i = 0; i < M_next; ++i) {
+              const int32_t orig = next_orig[static_cast<size_t>(i)];
+              std::memcpy(h.data() + static_cast<size_t>(i) * D,
+                          loop_h_saved.data() + static_cast<size_t>(orig) * D,
+                          static_cast<size_t>(D) * sizeof(float));
+              std::memcpy(loop_prelude.data() + static_cast<size_t>(i) * D,
+                          loop_prelude_base.data() + static_cast<size_t>(orig) * D,
+                          static_cast<size_t>(D) * sizeof(float));
+            }
+            for (int32_t st = 0; st < loop_span; ++st) {
+              const float* src_st = loop_cur_states->data() + static_cast<size_t>(st) * M * D;
+              float* dst_st = loop_prev_states->data() + static_cast<size_t>(st) * M_next * D;
+              for (int32_t i = 0; i < M_next; ++i) {
+                const int32_t rel = next_rel[static_cast<size_t>(i)];
+                std::memcpy(dst_st + static_cast<size_t>(i) * D,
+                            src_st + static_cast<size_t>(rel) * D,
+                            static_cast<size_t>(D) * sizeof(float));
+              }
+            }
+            M = M_next;
+            compact_active_orig = std::move(next_orig);
+            loop_compacted = true;
+            continue;
+          }
+        } else {
+          float max_delta = 0.0f;
+          bool all_finite = true;
+          for (int32_t m = 0; m < M; ++m) {
+            const float d = compute_loop_rel_delta(
+                loop_cur_states->data() + static_cast<size_t>(m) * D,
+                loop_prev_states->data() + static_cast<size_t>(m) * D, D);
+            if (!std::isfinite(d)) {
+              all_finite = false;
+              break;
+            }
+            if (d > max_delta) max_delta = d;
+          }
+          if (all_finite && max_delta <= opts_.loop_exit_eps) {
+            exited_pass = vspec.pass;
+            host_copy_loop_kv_range(vspec.pass, vspec.pass + 1, loop_passes_);
+            li = first_post_loop_vi - 1;
+            continue;
+          }
+        }
+      }
+      if (loop_compacted && vspec.layer == (loop_end_ - 1) && vspec.pass == loop_passes_) {
+        host_restore_compaction();
+        const int32_t rem = M_full - compact_recorded_exits;
+        if (rem > 0) {
+          record_loop_exit(loop_passes_, rem);
+          compact_recorded_exits += rem;
         }
       }
       if (vspec.swap_states) {
         std::swap(loop_prev_states, loop_cur_states);
       }
     }
-    if (use_loop_schedule) {
-      record_loop_exit((exited_pass > 0) ? exited_pass : loop_passes_, M);
+    if (use_loop_schedule && compact_recorded_exits == 0) {
+      record_loop_exit((exited_pass > 0) ? exited_pass : loop_passes_, M_full);
     }
 
     if (advance_pos) {
@@ -29128,7 +29651,9 @@ class MuseGlimmerEngine {
           }
         }
       }
-      for (size_t i = 0; i < mg.size(); ++i) mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
+      for (size_t i = 0; i < static_cast<size_t>(M) * static_cast<size_t>(H); ++i) {
+        mg[i] = (mg[i] / (1.0f + std::exp(-mg[i]))) * mu[i];
+      }
       host_matvec(L.mlp_down_proj, mg.data(), delta.data(), M);
       if (runtime_lora_loaded_) {
         apply_runtime_lora_sites_host(l, MuseRuntimeLoraProj::MlpDown, mg.data(), delta.data(), M, H, D);

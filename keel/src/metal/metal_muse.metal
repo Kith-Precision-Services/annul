@@ -17535,3 +17535,67 @@ kernel void k_muse_loop_copy_kv_rows(
     }
   }
 }
+
+struct MuseLoopGatherRowsArgs {
+  device const float* src;
+  device float*       dst;
+  device const int*   idx;
+  int                 M_act;
+  int                 D;
+};
+
+// Grid: (M_act, 1, 1), Block: 256.
+kernel void k_muse_loop_gather_rows_f32(
+    constant MuseLoopGatherRowsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x);
+  if (i >= a.M_act || a.D <= 0) return;
+  const int src_row = a.idx[i];
+  device const float* s = a.src + ulong(src_row) * ulong(a.D);
+  device float* d = a.dst + ulong(i) * ulong(a.D);
+  if ((a.D & 3) == 0) {
+    const int d4 = a.D >> 2;
+    device const float4* s4 = reinterpret_cast<device const float4*>(s);
+    device float4* d4p = reinterpret_cast<device float4*>(d);
+    for (int c = int(tid); c < d4; c += 256) d4p[c] = s4[c];
+  } else {
+    for (int c = int(tid); c < a.D; c += 256) d[c] = s[c];
+  }
+}
+
+struct MuseLoopScatterRowsArgs {
+  device const float* src;
+  device float*       dst_f32;
+  device half*        dst_f16;
+  device const int*   idx;
+  int                 M_act;
+  int                 D;
+  int                 dst_stride;
+};
+
+// Grid: (M_act, 1, 1), Block: 256.
+kernel void k_muse_loop_scatter_rows(
+    constant MuseLoopScatterRowsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x);
+  if (i >= a.M_act || a.D <= 0) return;
+  const int dst_row = a.idx[i];
+  device const float* s = a.src + ulong(i) * ulong(a.D);
+  const ulong dst_off = ulong(dst_row) * ulong(a.dst_stride);
+  if (a.dst_f32 != nullptr && a.dst_f16 == nullptr && ((a.D & 3) == 0) && ((a.dst_stride & 3) == 0)) {
+    const int d4 = a.D >> 2;
+    device const float4* s4 = reinterpret_cast<device const float4*>(s);
+    device float4* d4p = reinterpret_cast<device float4*>(a.dst_f32 + dst_off);
+    for (int c = int(tid); c < d4; c += 256) d4p[c] = s4[c];
+    return;
+  }
+  device float* df = (a.dst_f32 != nullptr) ? (a.dst_f32 + dst_off) : nullptr;
+  device half* dh = (a.dst_f16 != nullptr) ? (a.dst_f16 + dst_off) : nullptr;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = s[c];
+    if (df != nullptr) df[c] = v;
+    if (dh != nullptr) dh[c] = half(v);
+  }
+}

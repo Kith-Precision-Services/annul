@@ -1309,6 +1309,62 @@ __kernel void k_muse_loop_copy_kv_rows(
   }
 }
 
+// Per-token selective loop compaction: gather M_act rows [idx[i]] from src -> contiguous dst [M_act, D].
+// Grid: (M_act, 1, 1), Local: (256, 1, 1).
+__kernel void k_muse_loop_gather_rows_f32(
+    __global const float* src,
+    __global float* dst,
+    __global const int* idx,
+    int M_act,
+    int D) {
+  int i = (int)get_group_id(0);
+  int tid = (int)get_local_id(0);
+  if (i >= M_act || D <= 0) return;
+  int src_row = idx[i];
+  __global const float* s = src + (size_t)src_row * (size_t)D;
+  __global float* d = dst + (size_t)i * (size_t)D;
+  if ((D & 3) == 0) {
+    int d4 = D >> 2;
+    __global const float4* s4 = (__global const float4*)s;
+    __global float4* d4p = (__global float4*)d;
+    for (int c = tid; c < d4; c += 256) d4p[c] = s4[c];
+  } else {
+    for (int c = tid; c < D; c += 256) d[c] = s[c];
+  }
+}
+
+// Per-token selective loop compaction: scatter M_act rows from contiguous src [M_act, D] -> dst[idx[i] * dst_stride].
+// Grid: (M_act, 1, 1), Local: (256, 1, 1).
+__kernel void k_muse_loop_scatter_rows(
+    __global const float* src,
+    __global float* dst_f32,
+    __global ushort* dst_f16,
+    __global const int* idx,
+    int M_act,
+    int D,
+    int dst_stride) {
+  int i = (int)get_group_id(0);
+  int tid = (int)get_local_id(0);
+  if (i >= M_act || D <= 0) return;
+  int dst_row = idx[i];
+  __global const float* s = src + (size_t)i * (size_t)D;
+  size_t dst_off = (size_t)dst_row * (size_t)dst_stride;
+  if (dst_f32 && !dst_f16 && ((D & 3) == 0) && ((dst_stride & 3) == 0)) {
+    int d4 = D >> 2;
+    __global const float4* s4 = (__global const float4*)s;
+    __global float4* d4p = (__global float4*)(dst_f32 + dst_off);
+    for (int c = tid; c < d4; c += 256) d4p[c] = s4[c];
+    return;
+  }
+  __global float* df = dst_f32 ? (dst_f32 + dst_off) : 0;
+  __global ushort* dh = dst_f16 ? (dst_f16 + dst_off) : 0;
+  for (int c = tid; c < D; c += 256) {
+    float v = s[c];
+    if (df) df[c] = v;
+    if (dh) dh[c] = ze_f32_to_f16(v);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 5. GPU-Resident 64-Node Speculative Tree & DFlash-2 Batch Kernels
 //    Exact ABI match to muse_tree_spec.hpp (MuseTreeVerifyPlanDev = 1136 B,
