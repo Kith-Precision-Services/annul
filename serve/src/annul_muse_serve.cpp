@@ -5172,23 +5172,14 @@ class MuseScheduler {
       if (pool_limit > 0u) {
         const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->ptoks, may_draft_now);
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
-        const size_t want_bytes = engine_.estimate_slot_kv_bytes(required);
-        if (opts_.elastic_kv && want_bytes > pool_limit) {
+        if (opts_.elastic_kv && engine_.slot_exceeds_kv_pool_limit(required)) {
           fail_job_detached(*job, 507, "Muse request exceeds the elastic KV pool (out of memory)");
           snap_dirty_.store(true, std::memory_order_release);
           continue;
         }
-        const auto snaps = engine_.slot_snapshots();
-        const size_t cur_slot_bytes =
-            (static_cast<size_t>(sid) < snaps.size()) ? snaps[static_cast<size_t>(sid)].kv_resident_bytes : 0u;
-        const size_t add_bytes =
-            (reuse > 0) ? ((want_bytes > cur_slot_bytes) ? (want_bytes - cur_slot_bytes) : 0u) : want_bytes;
-        const size_t freed_if_reset = (reuse > 0) ? 0u : cur_slot_bytes;
         bool pool_ready = false;
         while (true) {
-          const size_t cur_used = engine_.kv_resident_bytes();
-          const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
-          if (add_bytes <= pool_limit && base_used <= pool_limit - add_bytes) {
+          if (engine_.can_admit_slot_kv(sid, required, reuse > 0)) {
             pool_ready = true;
             break;
           }
@@ -5249,6 +5240,20 @@ class MuseScheduler {
           continue;
         }
         if (!ok) {
+          if (is_oom_error(gerr) && active_job_count() > 1) {
+            engine_.reset_slot(sid);
+            release_slot(sid);
+            job->cached_toks = 0;
+            job->prefilling = false;
+            job->prefill_st = {};
+            {
+              std::lock_guard<std::mutex> lk(q_mu_);
+              pending_.push_front(std::move(job));
+              q_left = pending_.size();
+            }
+            maybe_refresh_snapshots(q_left, /*force=*/true);
+            break;
+          }
           fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
@@ -5274,6 +5279,20 @@ class MuseScheduler {
       if (!ok) {
         if (!is_oom_error(gerr)) engine_.reset_slot(sid);
         if (!cancel_slot_job_if_requested(sid)) {
+          if (is_oom_error(gerr) && active_job_count() > 1) {
+            engine_.reset_slot(sid);
+            release_slot(sid);
+            job->cached_toks = 0;
+            job->prefilling = false;
+            job->prefill_st = {};
+            {
+              std::lock_guard<std::mutex> lk(q_mu_);
+              pending_.push_front(std::move(job));
+              q_left = pending_.size();
+            }
+            maybe_refresh_snapshots(q_left, /*force=*/true);
+            break;
+          }
           fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
         }
         maybe_refresh_snapshots(q_left, /*force=*/true);

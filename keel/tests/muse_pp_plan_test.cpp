@@ -652,6 +652,23 @@ int main() {
     const auto pp20_clamped = plan_pp_dflash2_cohorts(32, 20, 64, 64, 32);
     assert(pp20_clamped.cohorts.size() == 16u && pp20_clamped.max_cohort_streams == 2 &&
            pp20_clamped.per_stream_nodes == 32 && pp20_clamped.max_cohort_rows == 64);
+
+    // Per-stage PP elastic KV admission checks catch single-stage saturation even when
+    // summed pool headroom across stages appears sufficient (e.g., dual 10 GiB GPUs).
+    const std::array<PpStageKvBudget, 2> asym_stages = {{
+        {/*limit_bytes=*/800 * mi, /*resident_bytes=*/700 * mi, /*fixed_per_slot_bytes=*/120 * mi, /*full_per_tok_bytes=*/4096},
+        {/*limit_bytes=*/1000 * mi, /*resident_bytes=*/500 * mi, /*fixed_per_slot_bytes=*/100 * mi, /*full_per_tok_bytes=*/4096},
+    }};
+    // Summed resident=1200 MiB + want~222 MiB <= summed limit=1800 MiB, yet Stage 0 needs
+    // 700 + 122 = 822 > 800 MiB -> MUST refuse admission so server queues instead of 507.
+    assert(!pp_slot_exceeds_any_stage_limit(asym_stages, 512));
+    assert(!pp_stages_can_admit_slot(asym_stages, 512, /*cur_slot_pos=*/0, /*reuse=*/false));
+    // Reusing a warm slot already holding 512 tokens adds 0 bytes -> allowed!
+    assert(pp_stages_can_admit_slot(asym_stages, 512, /*cur_slot_pos=*/512, /*reuse=*/true));
+    // Resetting a warm idle slot holding 256 tokens frees its fixed + full KV -> fits!
+    assert(pp_stages_can_admit_slot(asym_stages, 512, /*cur_slot_pos=*/256, /*reuse=*/false));
+    // A single request exceeding Stage 0's entire 800 MiB pool alone -> fails fast (507).
+    assert(pp_slot_exceeds_any_stage_limit(asym_stages, 200000));
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
