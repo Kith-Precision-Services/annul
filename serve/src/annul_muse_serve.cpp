@@ -6369,7 +6369,7 @@ class MuseScheduler {
                                        /*pp_active=*/true,
                                        n_prefill_df + pending_prefill_count()) /
                                        4))
-                      : 8;
+                      : 64;
               int64_t ring_toks = 0;
               std::vector<DeferredDraftRewind> deferred_rewinds;
               const auto df_ring_cb =
@@ -6685,7 +6685,7 @@ class MuseScheduler {
             else for (size_t b = 0; b < nr; ++b) sample_one(b);
           };
           const int32_t n_prefill_ring = prefilling_job_count();
-          int32_t ring_max_rounds = 16;
+          int32_t ring_max_rounds = 64;
           if (n_prefill_ring > 0) {
             ring_max_rounds = compute_prefill_decode_stride(
                 has_warm_prefilling_job(),
