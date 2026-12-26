@@ -4175,9 +4175,10 @@ struct DecodeConcurrencyGovernor {
     bool has_pending,
     int32_t active_jobs,
     int32_t effective_cap,
-    bool has_idle_slot) noexcept {
+    bool has_idle_slot,
+    bool has_kv_headroom = true) noexcept {
   if (stop) return true;
-  return has_pending && has_idle_slot && (active_jobs < effective_cap);
+  return has_pending && has_idle_slot && has_kv_headroom && (active_jobs < effective_cap);
 }
 
 static constexpr int32_t kWarmShortPrefillTokens = 2048;
@@ -4717,6 +4718,7 @@ class MuseScheduler {
   void release_slot(int32_t sid) {
     slots_[static_cast<size_t>(sid)].job.reset();
     engine_.set_slot_in_use(sid, false);
+    kv_admission_blocked_ = false;
   }
 
   void finish_slot_job(int32_t sid, const std::string& finish_reason) {
@@ -5121,6 +5123,7 @@ class MuseScheduler {
   // cold multi-chunk trunk prefills. Returns true if any GPU work (vision or KV clone) ran.
   bool bind_pending_jobs(double& out_prefill_ms) {
     bool did_gpu_work = false;
+    kv_admission_blocked_ = false;
     while (active_job_count() < effective_max_active_decode() && has_idle_slot()) {
       std::shared_ptr<MuseJob> job;
       size_t q_left = 0;
@@ -5195,6 +5198,7 @@ class MuseScheduler {
           if (!engine_.evict_lru_idle_slot(sid)) break;
         }
         if (!pool_ready && active_job_count() > 0) {
+          kv_admission_blocked_ = true;
           std::lock_guard<std::mutex> lk(q_mu_);
           pending_.push_front(std::move(job));
           break;
@@ -5252,6 +5256,7 @@ class MuseScheduler {
           if (is_oom_error(gerr) && active_job_count() > 1) {
             engine_.reset_slot(sid);
             release_slot(sid);
+            kv_admission_blocked_ = true;
             job->cached_toks = 0;
             job->prefilling = false;
             job->prefill_st = {};
@@ -5291,6 +5296,7 @@ class MuseScheduler {
           if (is_oom_error(gerr) && active_job_count() > 1) {
             engine_.reset_slot(sid);
             release_slot(sid);
+            kv_admission_blocked_ = true;
             job->cached_toks = 0;
             job->prefilling = false;
             job->prefill_st = {};
@@ -5468,6 +5474,7 @@ class MuseScheduler {
         if (is_oom_error(gerr) && job->n_gen == 0 && active_job_count() > 1) {
           engine_.reset_slot(best_sid);
           release_slot(best_sid);
+          kv_admission_blocked_ = true;
           job->cached_toks = 0;
           job->prefilling = false;
           job->prefill_st = {};
@@ -6398,7 +6405,8 @@ class MuseScheduler {
                   has_pending = !pending_.empty();
                 }
                 return should_break_pp_ring_for_pending(
-                    stop_now, has_pending, active_job_count(), effective_max_active_decode(), has_idle_slot());
+                    stop_now, has_pending, active_job_count(), effective_max_active_decode(),
+                    has_idle_slot(), !kv_admission_blocked_);
               };
               const int32_t n_prefill_df = prefilling_job_count();
               const int32_t df_ring_rounds =
@@ -6770,7 +6778,8 @@ class MuseScheduler {
                 has_pending = !pending_.empty();
               }
               return should_break_pp_ring_for_pending(
-                  stop_now, has_pending, active_job_count(), effective_max_active_decode(), has_idle_slot());
+                  stop_now, has_pending, active_job_count(), effective_max_active_decode(),
+                  has_idle_slot(), !kv_admission_blocked_);
             };
             int64_t ring_toks = 0;
             const auto ring_cb = [&](size_t, std::span<const int32_t> csids,
@@ -6908,6 +6917,7 @@ class MuseScheduler {
   size_t overflow_rr_cursor_{0};
   int32_t decode_steps_since_prefill_{0};
   int32_t last_warm_prefill_sid_{-1};
+  bool kv_admission_blocked_{false};
   class BatchSamplerPool {
    public:
     BatchSamplerPool() = default;
@@ -8081,9 +8091,11 @@ bool test_pp_ring_pending_admission_guard() {
   if (should_break_pp_ring_for_pending(false, false, 4, 9, true)) return false;
   // Under cap AND idle slot exists AND pending work exists: MUST break to admit.
   if (!should_break_pp_ring_for_pending(false, true, 8, 9, true)) return false;
-  // Shutdown MUST always break immediately even at full capacity.
+  // Under cap with idle slot & pending work, but KV pool is full: must NOT abort ring on round 0.
+  if (should_break_pp_ring_for_pending(false, true, 7, 8, true, /*has_kv_headroom=*/false)) return false;
+  // Shutdown MUST always break immediately even at full capacity or KV-blocked.
   if (!should_break_pp_ring_for_pending(true, false, 9, 9, false)) return false;
-  if (!should_break_pp_ring_for_pending(true, true, 9, 9, true)) return false;
+  if (!should_break_pp_ring_for_pending(true, true, 9, 9, true, false)) return false;
   return true;
 }
 
