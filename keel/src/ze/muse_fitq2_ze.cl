@@ -345,48 +345,26 @@ inline uint2 fitq2_dec16_t2_s4_slm(__local const uint* tw, uint r) {
   return (uint2)(fitq2_pack_i8x8_to_s4(u.x, u.y), fitq2_pack_i8x8_to_s4(u.z, u.w));
 }
 
-// Fast specialized t3p5 (kS=6, W=12, total_bits=384, win=24) window extractor:
-// at most 3 SLM words (2.67x fewer send.slm), zero Fitq2WinParams (-16 GRFs/thr).
+// Branchless specialized t3p5 (kS=6, W=12, total_bits=384, win=24) window extractor:
+// 3 SLM words + 64-bit funnel shifts eliminate 4-way SIMD16 branch divergence across lane=0..15.
 inline uint4 fitq2_t3p5_win4_slm(__local const uint* tw, uint r) {
-  uint q = r >> 2;
-  uint m = r & 3u;
-  uint b3 = 3u * q;
-  if (m == 0u) {
-    uint a = tw[(q == 0u) ? 11u : (b3 - 1u)];
-    uint b = tw[b3];
-    return (uint4)(
-        (a << 14u) | (b >> 18u),
-        (a << 20u) | (b >> 12u),
-        (a << 26u) | (b >> 6u),
-        b);
-  }
-  if (m == 1u) {
-    uint a = tw[b3];
-    uint b = tw[b3 + 1u];
-    return (uint4)(
-        (a << 6u)  | (b >> 26u),
-        (a << 12u) | (b >> 20u),
-        (a << 18u) | (b >> 14u),
-        (a << 24u) | (b >> 8u));
-  }
-  if (m == 2u) {
-    uint a = tw[b3];
-    uint b = tw[b3 + 1u];
-    uint c = tw[b3 + 2u];
-    return (uint4)(
-        (a << 30u) | (b >> 2u),
-        (b << 4u)  | (c >> 28u),
-        (b << 10u) | (c >> 22u),
-        (b << 16u) | (c >> 16u));
-  }
-  uint a = tw[b3 + 1u];
-  uint b = tw[b3 + 2u];
-  uint c = tw[(b3 + 3u == 12u) ? 0u : (b3 + 3u)];
-  return (uint4)(
-      (a << 22u) | (b >> 10u),
-      (a << 28u) | (b >> 4u),
-      (b << 2u)  | (c >> 30u),
-      (b << 8u)  | (c >> 24u));
+  uint bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+  uint i0 = bit0 >> 5;
+  uint s0 = bit0 & 31u;
+  uint i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+  uint i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+  uint w0 = tw[i0], w1 = tw[i1], w2 = tw[i2];
+  ulong p01 = ((ulong)w0 << 32) | (ulong)w1;
+  ulong p12 = ((ulong)w1 << 32) | (ulong)w2;
+  uint o0 = s0;
+  uint o1 = s0 + 6u;
+  uint o2 = s0 + 12u;
+  uint o3 = s0 + 18u;
+  uint r0 = (uint)(p01 >> (32u - o0));
+  uint r1 = (o1 < 32u) ? (uint)(p01 >> (32u - o1)) : (uint)(p12 >> (64u - o1));
+  uint r2 = (o2 < 32u) ? (uint)(p01 >> (32u - o2)) : (uint)(p12 >> (64u - o2));
+  uint r3 = (o3 < 32u) ? (uint)(p01 >> (32u - o3)) : (uint)(p12 >> (64u - o3));
+  return (uint4)(r0, r1, r2, r3);
 }
 
 inline uint4 fitq2_dec16_t3p5_slm(__local const uint* tw, uint r) {

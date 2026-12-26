@@ -800,7 +800,12 @@ struct MusePpDFlash2CohortPlan {
   for (const auto& mb : mbs) max_c = std::max(max_c, mb.count);
   if (max_c <= 0 || max_c > max_cohort_streams) return out;
   const int32_t tgt_bucket = (verify_bucket > 0) ? verify_bucket : 64;
-  const auto layout = muse_tree::plan_batched_tree_layout(max_c, max_nodes_per_stream, tgt_bucket);
+  // At >= 3 streams/cohort (e.g. C=12..16 on PP=3), cap per-stream verify tree at 8 nodes
+  // so each stream stays inside one 8-row shared-KV workgroup (1x KV read instead of 2x)
+  // and keeps total cohort rows inside the fast M<=32 MLP/attention tile regime.
+  const int32_t eff_max_nodes =
+      (max_c >= 3) ? std::min<int32_t>(max_nodes_per_stream, 8) : max_nodes_per_stream;
+  const auto layout = muse_tree::plan_batched_tree_layout(max_c, eff_max_nodes, tgt_bucket);
   if (layout.per_stream_nodes < 2) return out;
   out.cohorts = mbs;
   out.max_cohort_streams = max_c;

@@ -1388,13 +1388,13 @@ __kernel void k_muse_gqa16_flash_reduce_gate_meta(
 //    Zero 4x KV re-read, coalesced uint TQ4 loads, native Xe2 DPAS.f16 Q@K^T & P@V.
 // ---------------------------------------------------------------------------
 
-inline void ze_fa2_load_kv_fp16_bx256(
+inline void ze_fa2_load_kv_fp16_bx(
     __global const ushort* kc,
     __global const ushort* vc,
-    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid,
+    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid, int n_thr,
     __local uint sK[16][65], __local ushort sV[16][132]) {
-  // 16 tokens x 128 half = 1024 uint32 -> 4 uint32 per thread (256 threads).
-  for (int idx = tid; idx < 1024; idx += 256) {
+  // 16 tokens x 128 half = 1024 uint32 -> 4 uint32/thr @ 256, 8 uint32/thr @ 128.
+  for (int idx = tid; idx < 1024; idx += n_thr) {
     int tok = idx >> 6;
     int u = idx & 63;
     uint kv = 0u, vv = 0u;
@@ -1407,6 +1407,14 @@ inline void ze_fa2_load_kv_fp16_bx256(
     sK[tok][u] = kv;
     *((__local uint*)(&sV[tok][u << 1])) = vv;
   }
+}
+
+inline void ze_fa2_load_kv_fp16_bx256(
+    __global const ushort* kc,
+    __global const ushort* vc,
+    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid,
+    __local uint sK[16][65], __local ushort sV[16][132]) {
+  ze_fa2_load_kv_fp16_bx(kc, vc, t_base, cnt, kvdim, kvh, swa_ring_cap, tid, 256, sK, sV);
 }
 
 inline void ze_fa2_dpas_step(
@@ -2846,37 +2854,123 @@ __kernel void k_muse_kv_tree_compact64_tq8k(
 
 // ---------------------------------------------------------------------------
 // 7. Shared-KV 64-Node Tree Attention (FP16 & TQ4/TQ8K, optional Split-K)
-//    Grid: (n_kv, (M + 7) / 8, n_splits), Block: 256 (16 simd16 subgroups:
-//    8 query rows x 2 head-halves). Q*scale is cooperatively hoisted ONCE into
-//    sQ[16][8][128] FP16 SLM (zero per-token global Q reloads!) and each
-//    16-token KV tile executes native Xe2 XMX DPAS.f16 Q@K^T & P@V.
+//    - w8: Grid (n_kv, ceil(M/wg_stride), n_splits), Block 256 (16 sg: 8 Q rows x 2 head-halves)
+//    - w4: Grid (n_kv, ceil(M/wg_stride), n_splits), Block 128 (8 sg: 4 Q rows x 2 head-halves)
+//    Q*scale and online-softmax (rm, rl) live in subgroup registers (zero sQ SLM,
+//    zero per-tile softmax barriers!), cutting SLM to 8.2 KiB (sK+sV overlaid with
+//    epilogue sO) for 2x-4x higher Xe2 WG occupancy and zero idle subgroups at V_b<=4.
 // ---------------------------------------------------------------------------
 
+inline void ze_tree_load_kv_fp16_bx(
+    __global const ushort* kc,
+    __global const ushort* vc,
+    int t_base, int cnt, int kvdim, int kvh, int swa_ring_cap, int tid, int n_thr,
+    __local uint sK[16][65], __local ushort sVt[128][18]) {
+  // 16 tokens x 128 half = 1024 uint32 -> 4 uint32/thr @ 256, 8 uint32/thr @ 128.
+  for (int idx = tid; idx < 1024; idx += n_thr) {
+    int tok = idx >> 6;
+    int u = idx & 63;
+    uint kv = 0u, vv = 0u;
+    if (tok < cnt) {
+      int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+      size_t off = (size_t)st * (size_t)kvdim + (size_t)kvh * 128u + (size_t)(u << 1);
+      kv = *((__global const uint*)(kc + off));
+      vv = *((__global const uint*)(vc + off));
+    }
+    sK[tok][u] = kv;
+    int d0 = u << 1;
+    sVt[d0 + 0][tok] = (ushort)(vv & 0xFFFFu);
+    sVt[d0 + 1][tok] = (ushort)(vv >> 16u);
+  }
+}
+
+inline void ze_tree_load_kv_tq_bx(
+    __global const uchar* kc,
+    __global const uchar* vc,
+    int t_base, int cnt, int tq4_row_bytes, int n_kv, int kvh, int swa_ring_cap,
+    int tid, int n_thr, int is_k_tq8,
+    __local uint sK[16][65], __local ushort sVt[128][18]) {
+  int k_row_bytes = is_k_tq8 ? ze_tq8_row_bytes(n_kv) : tq4_row_bytes;
+  for (int idx = tid; idx < 256; idx += n_thr) {
+    int tok = idx >> 4;
+    int u = idx & 15;
+    int d0 = u << 3;
+    if (tok < cnt) {
+      int st = (swa_ring_cap > 0) ? ((t_base + tok) % swa_ring_cap) : (t_base + tok);
+      __global const uchar* krow = kc + (size_t)st * (size_t)k_row_bytes;
+      __global const uchar* vrow = vc + (size_t)st * (size_t)tq4_row_bytes;
+      size_t v_sc_off = (size_t)n_kv * 64u + (size_t)kvh * 2u;
+      float vsc = ze_f16_to_f32(*((__global const ushort*)(vrow + v_sc_off)));
+      uint vp = ((__global const uint*)(vrow + (size_t)kvh * 64u))[u];
+      if (is_k_tq8) {
+        size_t k_sc_off = (size_t)n_kv * 128u + (size_t)kvh * 2u;
+        float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + k_sc_off)));
+        __global const uint* k_u32 = (__global const uint*)(krow + (size_t)kvh * 128u);
+        uint kw[2] = {k_u32[(u << 1) + 0], k_u32[(u << 1) + 1]};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          uint w = kw[i >> 1];
+          uint sh_k = (uint)((i & 1) << 4);
+          ushort k0 = ze_f32_to_f16((float)((char)((w >> sh_k) & 0xFFu)) * ksc);
+          ushort k1 = ze_f32_to_f16((float)((char)((w >> (sh_k + 8u)) & 0xFFu)) * ksc);
+          uint sh_v = (uint)(i << 3);
+          sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
+          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> sh_v) & 15u) * vsc);
+          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh_v + 4u)) & 15u) * vsc);
+        }
+      } else {
+        float ksc = ze_f16_to_f32(*((__global const ushort*)(krow + v_sc_off)));
+        uint kp = ((__global const uint*)(krow + (size_t)kvh * 64u))[u];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          uint sh = (uint)(i << 3);
+          ushort k0 = ze_f32_to_f16(ze_tq4_centroid((kp >> sh) & 15u) * ksc);
+          ushort k1 = ze_f32_to_f16(ze_tq4_centroid((kp >> (sh + 4u)) & 15u) * ksc);
+          sK[tok][(u << 2) + i] = (uint)k0 | ((uint)k1 << 16u);
+          sVt[d0 + (i << 1) + 0][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> sh) & 15u) * vsc);
+          sVt[d0 + (i << 1) + 1][tok] = ze_f32_to_f16(ze_tq4_centroid((vp >> (sh + 4u)) & 15u) * vsc);
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        sK[tok][(u << 2) + i] = 0u;
+        sVt[d0 + (i << 1) + 0][tok] = 0u;
+        sVt[d0 + (i << 1) + 1][tok] = 0u;
+      }
+    }
+  }
+}
+
+typedef union {
+  struct {
+    uint sK[16][65];
+    ushort sVt[128][18];
+  } kv;
+  float sO[16][128];
+} ZeTreeSharedSlm;
+
 inline void ze_tree_shared_dpas_tile(
-    __local const ushort sQ[16][8][128],
+    const short8 q_reg[8],
     __local const uint sK[16][65],
-    __local const ushort sV[16][132],
-    int sg, int G, int h_half, int lane,
+    __local const ushort sVt[128][18],
+    int G, int h_half, int lane,
     int cnt, int valid_row, int t_ok_mask,
-    __local float* rm_s, __local float* rl_s,
+    float rm[8], float rl[8],
     float8* o0, float8* o1, float8* o2, float8* o3,
     float8* o4, float8* o5, float8* o6, float8* o7) {
   if (!valid_row || t_ok_mask == 0) return;
   // 1) S[8x16] = Q_sg[8x128] @ K^T[128x16] via 8 native Xe2 XMX DPAS.f16
   float8 s = (float8)(0.0f);
-  __attribute__((opencl_unroll_hint(1)))
+  #pragma unroll
   for (int ks = 0; ks < 8; ++ks) {
-    int kc = (ks << 4) + lane;
-    short8 a = as_short8((ushort8)(
-        sQ[sg][0][kc], sQ[sg][1][kc], sQ[sg][2][kc], sQ[sg][3][kc],
-        sQ[sg][4][kc], sQ[sg][5][kc], sQ[sg][6][kc], sQ[sg][7][kc]));
     int u0 = ks << 3;
     int8 b = as_int8((uint8)(
         sK[lane][u0 + 0], sK[lane][u0 + 1], sK[lane][u0 + 2], sK[lane][u0 + 3],
         sK[lane][u0 + 4], sK[lane][u0 + 5], sK[lane][u0 + 6], sK[lane][u0 + 7]));
-    s = intel_sub_group_f16_f16_matrix_mad_k16(a, b, s);
+    s = intel_sub_group_f16_f16_matrix_mad_k16(q_reg[ks], b, s);
   }
-  // 2) Parallel 16-token online softmax (1 rescale per 16 tokens vs 16 scalar)
+  // 2) Parallel 16-token online softmax in uniform subgroup registers (0 SLM, 0 barriers)
   ushort p16[8];
   int tok_ok = (lane < cnt) && (((t_ok_mask >> lane) & 1) != 0);
   int h_base = h_half << 3;
@@ -2888,14 +2982,13 @@ inline void ze_tree_shared_dpas_tile(
         if (_row_m <= -1e29f) {                                                               \
           p16[H] = 0u;                                                                        \
         } else {                                                                              \
-          float _cur_rm = rm_s[H];                                                            \
-          float _cur_rl = rl_s[H];                                                            \
+          float _cur_rm = rm[H];                                                              \
+          float _cur_rl = rl[H];                                                              \
           float _nm = fmax(_cur_rm, _row_m);                                                  \
           float _al = (_cur_rm <= -1e29f) ? 0.0f : exp2(_cur_rm - _nm);                       \
           float _p = tok_ok ? exp2(_sc - _nm) : 0.0f;                                         \
-          float _rl_new = _cur_rl * _al + sub_group_reduce_add(_p);                           \
-          sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                             \
-          if (lane == 0) { rm_s[H] = _nm; rl_s[H] = _rl_new; }                                \
+          rm[H] = _nm;                                                                        \
+          rl[H] = _cur_rl * _al + sub_group_reduce_add(_p);                                   \
           o0->s##H *= _al; o1->s##H *= _al; o2->s##H *= _al; o3->s##H *= _al;                 \
           o4->s##H *= _al; o5->s##H *= _al; o6->s##H *= _al; o7->s##H *= _al;                 \
           p16[H] = ze_f32_to_f16(_p);                                                         \
@@ -2908,19 +3001,14 @@ inline void ze_tree_shared_dpas_tile(
   _TREE_SM_ROW(4); _TREE_SM_ROW(5); _TREE_SM_ROW(6); _TREE_SM_ROW(7);
   #undef _TREE_SM_ROW
   // 3) O[8x128] += P[8x16] @ V[16x128] via 8 native Xe2 XMX DPAS.f16
+  //    sVt[d][18] is transposed [d][tok] with 36 B stride (gcd(9,32)=1 -> 0 bank conflicts,
+  //    8 aligned 32-bit SLM reads instead of 16 scattered 16-bit reads + shifts + ORs!).
   short8 pa = as_short8((ushort8)(p16[0], p16[1], p16[2], p16[3], p16[4], p16[5], p16[6], p16[7]));
   #define _TREE_PV(OACC, DC)                                                                  \
     do {                                                                                      \
-      int _c = (DC);                                                                          \
+      __local const uint* _vp = (__local const uint*)sVt[(DC)];                               \
       int8 _bv = as_int8((uint8)(                                                             \
-          (uint)sV[0][_c]  | ((uint)sV[1][_c]  << 16u),                                       \
-          (uint)sV[2][_c]  | ((uint)sV[3][_c]  << 16u),                                       \
-          (uint)sV[4][_c]  | ((uint)sV[5][_c]  << 16u),                                       \
-          (uint)sV[6][_c]  | ((uint)sV[7][_c]  << 16u),                                       \
-          (uint)sV[8][_c]  | ((uint)sV[9][_c]  << 16u),                                       \
-          (uint)sV[10][_c] | ((uint)sV[11][_c] << 16u),                                       \
-          (uint)sV[12][_c] | ((uint)sV[13][_c] << 16u),                                       \
-          (uint)sV[14][_c] | ((uint)sV[15][_c] << 16u)));                                     \
+          _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5], _vp[6], _vp[7]));                   \
       *(OACC) = intel_sub_group_f16_f16_matrix_mad_k16(pa, _bv, *(OACC));                     \
     } while (0)
   _TREE_PV(o0, lane + 0);   _TREE_PV(o1, lane + 16);
@@ -3012,16 +3100,15 @@ inline void ze_gqa16_tree_shared_impl(
     int swa_window, int swa_ring_cap,
     int is_tq4, int is_k_tq8, int tq4_row_bytes,
     int n_splits, int is_bidir, int salt_layer,
-    __local ushort sQ[16][8][128],
-    __local uint sK[16][65], __local ushort sV[16][132],
-    __local float s_rm[16][8], __local float s_rl[16][8]) {
+    int n_qrows, int n_thr,
+    __local ZeTreeSharedSlm* slm) {
   if (head_dim != 128 || M <= 0) return;
   int G = n_heads / n_kv;
   if (G > 16) return;
   int kvh = (int)get_group_id(0);
   int gy_tot = (int)get_num_groups(1);
-  int wg_stride = (slot_k_ptrs != 0 && gy_tot > 0 && (M % gy_tot) == 0 && (M / gy_tot) > 0 && (M / gy_tot) < 8)
-      ? (M / gy_tot) : 8;
+  int wg_stride = (slot_k_ptrs != 0 && gy_tot > 0 && (M % gy_tot) == 0 && (M / gy_tot) > 0 && (M / gy_tot) < n_qrows)
+      ? (M / gy_tot) : n_qrows;
   int wg_m = (int)get_group_id(1) * wg_stride;
   int split_id = (int)get_group_id(2);
   int active_splits = dev_n_splits_ptr ? min(n_splits, max(1, *dev_n_splits_ptr)) : n_splits;
@@ -3088,31 +3175,30 @@ inline void ze_gqa16_tree_shared_impl(
   __global const float* q_ptr = qkvg + (size_t)min(m_row, M - 1) * (size_t)stride + (size_t)q_base * 128u;
   __global const float* g_ptr = q_ptr + (size_t)qdim;
   ulong mask_w = (dev_ancestry_mask && valid_row) ? dev_ancestry_mask[m_row] : 0ul;
-  __local float* rm = s_rm[sg];
-  __local float* rl = s_rl[sg];
-  if (lane < 8) { rm[lane] = -1e30f; rl[lane] = 0.0f; }
 
-  // Cooperatively hoist Q*scale ONCE into half SLM sQ[16][8][128] (16 coalesced float4/thr).
-  for (int idx = tid; idx < 4096; idx += 256) {
-    int r = idx >> 9;
-    int gh = (idx >> 5) & 15;
-    int d4 = (idx & 31) << 2;
-    int sgi = (r << 1) | (gh >> 3);
-    int hl = gh & 7;
-    ushort q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
-    if (r < q_cnt && gh < G) {
-      __global const float* qp = qkvg + (size_t)(wg_m + r) * (size_t)stride
-                               + (size_t)(q_base + gh) * 128u + (size_t)d4;
-      float4 qv = vload4(0, qp) * scale;
-      q0 = ze_f32_to_f16(qv.x); q1 = ze_f32_to_f16(qv.y);
-      q2 = ze_f32_to_f16(qv.z); q3 = ze_f32_to_f16(qv.w);
+  // Hoist Q*scale ONCE into subgroup registers q_reg[8] (coalesced 64B reads, 0 SLM).
+  short8 q_reg[8];
+  int h0 = h_half << 3;
+  #pragma unroll
+  for (int ks = 0; ks < 8; ++ks) {
+    if (valid_row) {
+      int kc_d = (ks << 4) + lane;
+      ushort q0 = (h0 + 0 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 0) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q1 = (h0 + 1 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 1) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q2 = (h0 + 2 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 2) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q3 = (h0 + 3 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 3) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q4 = (h0 + 4 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 4) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q5 = (h0 + 5 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 5) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q6 = (h0 + 6 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 6) * 128u + (size_t)kc_d] * scale) : 0u;
+      ushort q7 = (h0 + 7 < G) ? ze_f32_to_f16(q_ptr[(size_t)(h0 + 7) * 128u + (size_t)kc_d] * scale) : 0u;
+      q_reg[ks] = as_short8((ushort8)(q0, q1, q2, q3, q4, q5, q6, q7));
+    } else {
+      q_reg[ks] = (short8)(0);
     }
-    sQ[sgi][hl][d4 + 0] = q0;
-    sQ[sgi][hl][d4 + 1] = q1;
-    sQ[sgi][hl][d4 + 2] = q2;
-    sQ[sgi][hl][d4 + 3] = q3;
   }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  float rm[8], rl[8];
+  #pragma unroll
+  for (int h = 0; h < 8; ++h) { rm[h] = -1e30f; rl[h] = 0.0f; }
 
   float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
   float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
@@ -3120,20 +3206,20 @@ inline void ze_gqa16_tree_shared_impl(
   // 16-token coalesced FP16 SLM tiles + Xe2 XMX DPAS.f16 Q@K^T & P@V (0 global Q reloads!).
   for (int t = wg_t_start + s_lo; t < wg_t_start + s_hi; t += 16) {
     int cnt = min(16, (wg_t_start + s_hi) - t);
-    if (is_tq4) ze_fa2_load_kv_tq_bx256(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, is_k_tq8, sK, sV);
-    else ze_fa2_load_kv_fp16_bx256((__global const ushort*)kc, (__global const ushort*)vc, t, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
+    if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, t, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, slm->kv.sK, slm->kv.sVt);
+    else ze_tree_load_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, t, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, slm->kv.sK, slm->kv.sVt);
     barrier(CLK_LOCAL_MEM_FENCE);
-    int t_ok = 0;
-    for (int j = 0; j < cnt; ++j) { if ((t + j) >= t_start_w) t_ok |= (1 << j); }
-    ze_tree_shared_dpas_tile(sQ, sK, sV, sg, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
+    int skip = clamp(t_start_w - t, 0, cnt);
+    int t_ok = ((1 << cnt) - 1) & ~((1 << skip) - 1);
+    ze_tree_shared_dpas_tile(q_reg, slm->kv.sK, slm->kv.sVt, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
                              &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (do_tail) {
     for (int j0 = 0; j0 < tail_len; j0 += 16) {
       int cnt = min(16, tail_len - j0);
-      if (is_tq4) ze_fa2_load_kv_tq_bx256(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, is_k_tq8, sK, sV);
-      else ze_fa2_load_kv_fp16_bx256((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, sK, sV);
+      if (is_tq4) ze_tree_load_kv_tq_bx(kc, vc, base_p + j0, cnt, tq4_row_bytes, n_kv, kvh, swa_ring_cap, tid, n_thr, is_k_tq8, slm->kv.sK, slm->kv.sVt);
+      else ze_tree_load_kv_fp16_bx((__global const ushort*)kc, (__global const ushort*)vc, base_p + j0, cnt, kvdim, kvh, swa_ring_cap, tid, n_thr, slm->kv.sK, slm->kv.sVt);
       barrier(CLK_LOCAL_MEM_FENCE);
       int t_ok = 0;
       if (valid_row) {
@@ -3144,13 +3230,13 @@ inline void ze_gqa16_tree_shared_impl(
           if (anc && (swa_window <= 0 || k_pos > q_pos_w - swa_window)) t_ok |= (1 << j);
         }
       }
-      ze_tree_shared_dpas_tile(sQ, sK, sV, sg, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
+      ze_tree_shared_dpas_tile(q_reg, slm->kv.sK, slm->kv.sVt, G, h_half, lane, cnt, valid_row, t_ok, rm, rl,
                                &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
       barrier(CLK_LOCAL_MEM_FENCE);
     }
   }
   if (!valid_row) return;
-  __local float* sO_sg = ((__local float*)sQ) + (sg << 7);
+  __local float* sO_sg = slm->sO[sg];
   #define _TREE_STORE_H(H)                                                                    \
     ze_tree_shared_store_head(                                                                \
         (H), G, h_half, m_row, q_base, n_heads, qdim, n_splits, split_id, use_split_out,      \
@@ -3162,109 +3248,77 @@ inline void ze_gqa16_tree_shared_impl(
   #undef _TREE_STORE_H
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_tree_shared(
-    __global const float* qkvg,
-    __global const uchar* k_cache_single,
-    __global const uchar* v_cache_single,
-    __global const ulong* slot_k_ptrs,
-    __global const ulong* slot_v_ptrs,
-    __global const int* dev_rope_pos,
-    __global const int* dev_base_pos,
-    __global const ulong* dev_ancestry_mask,
-    __global const int* dev_row_base_pos,
-    __global const int* dev_row_tail_off,
-    __global const int* dev_row_tail_len,
-    __global const int* dev_n_splits_ptr,
-    __global float* out_f32,
-    __global ushort* out_f16,
-    __global ushort* out_bf16,
-    __global float* o_part,
-    __global float* m_part,
-    __global float* l_part,
-    int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int n_splits, int is_bidir) {
-  __local ushort __attribute__((aligned(16))) sQ[16][8][128];
-  __local uint __attribute__((aligned(16))) sK[16][65];
-  __local ushort __attribute__((aligned(16))) sV[16][132];
-  __local float s_rm[16][8], s_rl[16][8];
-  ze_gqa16_tree_shared_impl(
-      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
-      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,
-      dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
-      out_f32, out_f16, out_bf16, o_part, m_part, l_part,
-      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,
-      0, 0, 0, n_splits, is_bidir, -1, sQ, sK, sV, s_rm, s_rl);
+#define DEFINE_ZE_TREE_SHARED_F16(KNAME, N_QROWS, N_THR)                                      \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const float* qkvg,                                                               \
+    __global const uchar* k_cache_single,                                                     \
+    __global const uchar* v_cache_single,                                                     \
+    __global const ulong* slot_k_ptrs,                                                        \
+    __global const ulong* slot_v_ptrs,                                                        \
+    __global const int* dev_rope_pos,                                                         \
+    __global const int* dev_base_pos,                                                         \
+    __global const ulong* dev_ancestry_mask,                                                  \
+    __global const int* dev_row_base_pos,                                                     \
+    __global const int* dev_row_tail_off,                                                     \
+    __global const int* dev_row_tail_len,                                                     \
+    __global const int* dev_n_splits_ptr,                                                     \
+    __global float* out_f32,                                                                  \
+    __global ushort* out_f16,                                                                 \
+    __global ushort* out_bf16,                                                                \
+    __global float* o_part,                                                                   \
+    __global float* m_part,                                                                   \
+    __global float* l_part,                                                                   \
+    int pos0, int M, int n_heads, int n_kv, int head_dim,                                     \
+    int swa_window, int swa_ring_cap, int n_splits, int is_bidir) {                           \
+  __local ZeTreeSharedSlm __attribute__((aligned(16))) slm;                                   \
+  ze_gqa16_tree_shared_impl(                                                                  \
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,                         \
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,                        \
+      dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,                                   \
+      out_f32, out_f16, out_bf16, o_part, m_part, l_part,                                     \
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,                             \
+      0, 0, 0, n_splits, is_bidir, -1, (N_QROWS), (N_THR), &slm);                             \
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_tree_shared_tq4(
-    __global const float* qkvg,
-    __global const uchar* k_cache_single,
-    __global const uchar* v_cache_single,
-    __global const ulong* slot_k_ptrs,
-    __global const ulong* slot_v_ptrs,
-    __global const int* dev_rope_pos,
-    __global const int* dev_base_pos,
-    __global const ulong* dev_ancestry_mask,
-    __global const int* dev_row_base_pos,
-    __global const int* dev_row_tail_off,
-    __global const int* dev_row_tail_len,
-    __global const int* dev_n_splits_ptr,
-    __global float* out_f32,
-    __global ushort* out_f16,
-    __global ushort* out_bf16,
-    __global float* o_part,
-    __global float* m_part,
-    __global float* l_part,
-    int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir, int salt_layer) {
-  __local ushort __attribute__((aligned(16))) sQ[16][8][128];
-  __local uint __attribute__((aligned(16))) sK[16][65];
-  __local ushort __attribute__((aligned(16))) sV[16][132];
-  __local float s_rm[16][8], s_rl[16][8];
-  ze_gqa16_tree_shared_impl(
-      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
-      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,
-      dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
-      out_f32, out_f16, out_bf16, o_part, m_part, l_part,
-      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,
-      1, 0, tq4_row_bytes, n_splits, is_bidir, salt_layer, sQ, sK, sV, s_rm, s_rl);
+#define DEFINE_ZE_TREE_SHARED_TQ(KNAME, IS_K_TQ8, N_QROWS, N_THR)                             \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const float* qkvg,                                                               \
+    __global const uchar* k_cache_single,                                                     \
+    __global const uchar* v_cache_single,                                                     \
+    __global const ulong* slot_k_ptrs,                                                        \
+    __global const ulong* slot_v_ptrs,                                                        \
+    __global const int* dev_rope_pos,                                                         \
+    __global const int* dev_base_pos,                                                         \
+    __global const ulong* dev_ancestry_mask,                                                  \
+    __global const int* dev_row_base_pos,                                                     \
+    __global const int* dev_row_tail_off,                                                     \
+    __global const int* dev_row_tail_len,                                                     \
+    __global const int* dev_n_splits_ptr,                                                     \
+    __global float* out_f32,                                                                  \
+    __global ushort* out_f16,                                                                 \
+    __global ushort* out_bf16,                                                                \
+    __global float* o_part,                                                                   \
+    __global float* m_part,                                                                   \
+    __global float* l_part,                                                                   \
+    int pos0, int M, int n_heads, int n_kv, int head_dim,                                     \
+    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir, int salt_layer) { \
+  __local ZeTreeSharedSlm __attribute__((aligned(16))) slm;                                   \
+  ze_gqa16_tree_shared_impl(                                                                  \
+      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,                         \
+      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,                        \
+      dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,                                   \
+      out_f32, out_f16, out_bf16, o_part, m_part, l_part,                                     \
+      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,                             \
+      1, (IS_K_TQ8), tq4_row_bytes, n_splits, is_bidir, salt_layer, (N_QROWS), (N_THR), &slm);\
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_gqa16_tree_shared_tq8k(
-    __global const float* qkvg,
-    __global const uchar* k_cache_single,
-    __global const uchar* v_cache_single,
-    __global const ulong* slot_k_ptrs,
-    __global const ulong* slot_v_ptrs,
-    __global const int* dev_rope_pos,
-    __global const int* dev_base_pos,
-    __global const ulong* dev_ancestry_mask,
-    __global const int* dev_row_base_pos,
-    __global const int* dev_row_tail_off,
-    __global const int* dev_row_tail_len,
-    __global const int* dev_n_splits_ptr,
-    __global float* out_f32,
-    __global ushort* out_f16,
-    __global ushort* out_bf16,
-    __global float* o_part,
-    __global float* m_part,
-    __global float* l_part,
-    int pos0, int M, int n_heads, int n_kv, int head_dim,
-    int swa_window, int swa_ring_cap, int tq4_row_bytes, int n_splits, int is_bidir, int salt_layer) {
-  __local ushort __attribute__((aligned(16))) sQ[16][8][128];
-  __local uint __attribute__((aligned(16))) sK[16][65];
-  __local ushort __attribute__((aligned(16))) sV[16][132];
-  __local float s_rm[16][8], s_rl[16][8];
-  ze_gqa16_tree_shared_impl(
-      qkvg, k_cache_single, v_cache_single, slot_k_ptrs, slot_v_ptrs,
-      dev_rope_pos, dev_base_pos, dev_ancestry_mask, dev_row_base_pos,
-      dev_row_tail_off, dev_row_tail_len, dev_n_splits_ptr,
-      out_f32, out_f16, out_bf16, o_part, m_part, l_part,
-      pos0, M, n_heads, n_kv, head_dim, swa_window, swa_ring_cap,
-      1, 1, tq4_row_bytes, n_splits, is_bidir, salt_layer, sQ, sK, sV, s_rm, s_rl);
-}
+DEFINE_ZE_TREE_SHARED_F16(k_muse_gqa16_tree_shared, 8, 256)
+DEFINE_ZE_TREE_SHARED_TQ(k_muse_gqa16_tree_shared_tq4, 0, 8, 256)
+DEFINE_ZE_TREE_SHARED_TQ(k_muse_gqa16_tree_shared_tq8k, 1, 8, 256)
+DEFINE_ZE_TREE_SHARED_F16(k_muse_gqa16_tree_shared_w4, 4, 128)
+DEFINE_ZE_TREE_SHARED_TQ(k_muse_gqa16_tree_shared_w4_tq4, 0, 4, 128)
+DEFINE_ZE_TREE_SHARED_TQ(k_muse_gqa16_tree_shared_w4_tq8k, 1, 4, 128)
 
 #endif  // ANNUL_MUSE_ATTN_ZE_CL

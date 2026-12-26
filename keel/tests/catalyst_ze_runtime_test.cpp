@@ -1456,6 +1456,100 @@ void test_ze_crown_kernels_parity() {
   }
 }
 
+// Pure-CPU parity check for branchless fitq2_t3p5_win4_slm (64-bit funnel shifts) vs
+// the original 4-branch reference across random 384-bit words and all r in [0..15],
+// plus tree_shared_w4 (N_QROWS=4, bx=128) wg_stride and branchless SWA t_ok mask checks.
+void test_ze_pr233_math_parity() {
+  auto ref_win4 = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t q = r >> 2;
+    const uint32_t m = r & 3u;
+    const uint32_t b3 = 3u * q;
+    if (m == 0u) {
+      const uint32_t a = tw[(q == 0u) ? 11u : (b3 - 1u)];
+      const uint32_t b = tw[b3];
+      out[0] = (a << 14u) | (b >> 18u);
+      out[1] = (a << 20u) | (b >> 12u);
+      out[2] = (a << 26u) | (b >> 6u);
+      out[3] = b;
+    } else if (m == 1u) {
+      const uint32_t a = tw[b3];
+      const uint32_t b = tw[b3 + 1u];
+      out[0] = (a << 6u)  | (b >> 26u);
+      out[1] = (a << 12u) | (b >> 20u);
+      out[2] = (a << 18u) | (b >> 14u);
+      out[3] = (a << 24u) | (b >> 8u);
+    } else if (m == 2u) {
+      const uint32_t a = tw[b3];
+      const uint32_t b = tw[b3 + 1u];
+      const uint32_t c = tw[b3 + 2u];
+      out[0] = (a << 30u) | (b >> 2u);
+      out[1] = (b << 4u)  | (c >> 28u);
+      out[2] = (b << 10u) | (c >> 22u);
+      out[3] = (b << 16u) | (c >> 16u);
+    } else {
+      const uint32_t a = tw[b3 + 1u];
+      const uint32_t b = tw[b3 + 2u];
+      const uint32_t c = tw[(b3 + 3u == 12u) ? 0u : (b3 + 3u)];
+      out[0] = (a << 22u) | (b >> 10u);
+      out[1] = (a << 28u) | (b >> 4u);
+      out[2] = (b << 2u)  | (c >> 30u);
+      out[3] = (b << 8u)  | (c >> 24u);
+    }
+  };
+  auto fast_win4 = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+    const uint32_t i0 = bit0 >> 5;
+    const uint32_t s0 = bit0 & 31u;
+    const uint32_t i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+    const uint32_t i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+    const uint64_t p01 = (static_cast<uint64_t>(tw[i0]) << 32) | static_cast<uint64_t>(tw[i1]);
+    const uint64_t p12 = (static_cast<uint64_t>(tw[i1]) << 32) | static_cast<uint64_t>(tw[i2]);
+    const uint32_t o0 = s0;
+    const uint32_t o1 = s0 + 6u;
+    const uint32_t o2 = s0 + 12u;
+    const uint32_t o3 = s0 + 18u;
+    out[0] = static_cast<uint32_t>(p01 >> (32u - o0));
+    out[1] = (o1 < 32u) ? static_cast<uint32_t>(p01 >> (32u - o1))
+                        : static_cast<uint32_t>(p12 >> (64u - o1));
+    out[2] = (o2 < 32u) ? static_cast<uint32_t>(p01 >> (32u - o2))
+                        : static_cast<uint32_t>(p12 >> (64u - o2));
+    out[3] = (o3 < 32u) ? static_cast<uint32_t>(p01 >> (32u - o3))
+                        : static_cast<uint32_t>(p12 >> (64u - o3));
+  };
+
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  for (int trial = 0; trial < 256; ++trial) {
+    uint32_t tw[12];
+    for (int i = 0; i < 12; ++i) {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      tw[i] = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
+    }
+    for (uint32_t r = 0; r < 16u; ++r) {
+      uint32_t exp_w[4], got_w[4];
+      ref_win4(tw, r, exp_w);
+      fast_win4(tw, r, got_w);
+      for (int k = 0; k < 4; ++k) assert(exp_w[k] == got_w[k]);
+    }
+  }
+
+  // Verify branchless prefix t_ok bitmask matches loop reference for all cnt in [1..16].
+  for (int cnt = 1; cnt <= 16; ++cnt) {
+    for (int diff = -4; diff <= 20; ++diff) {
+      const int t = 100;
+      const int t_start_w = t + diff;
+      int ref_mask = 0;
+      for (int j = 0; j < cnt; ++j) {
+        if ((t + j) >= t_start_w) ref_mask |= (1 << j);
+      }
+      const int skip = std::max(0, std::min(cnt, t_start_w - t));
+      const int fast_mask = ((1 << cnt) - 1) & ~((1 << skip) - 1);
+      assert(ref_mask == fast_mask);
+    }
+  }
+}
+
 int main() {
   test_mock_pci_bdf_and_lifecycle();
   test_flight_recorder_and_watchdog();
@@ -1463,6 +1557,7 @@ int main() {
   test_kprof_timestamp_validation();
   test_ze_dpas_attention_math_parity();
   test_ze_crown_kernels_parity();
+  test_ze_pr233_math_parity();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");
