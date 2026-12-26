@@ -2581,7 +2581,7 @@ class NanoMmServer {
     out_tails.reserve(options.size());
     for (size_t k = 0u; k < options.size(); ++k) {
       std::string tail;
-      tail += "Candidate Option: ";
+      tail += "Question: Candidate Option: ";
       tail += options[k].first;
       if (!options[k].second.empty()) {
         tail.append(dash);
@@ -2589,7 +2589,7 @@ class NanoMmServer {
       }
       tail += "\nDoes the Case State satisfy ALL required conditions and precedence rules for '";
       tail += options[k].first;
-      tail += "'?\nOptions:\n"
+      tail += "'?\n\nOptions:\n"
               "A) yes: All required conditions, thresholds, and precedence rules hold.\n"
               "B) no: At least one condition fails or a higher-precedence option applies.";
       if (is_chat) {
