@@ -95,6 +95,11 @@ struct CliOptions {
   int32_t dflash_draft_block{0};
   kps::keel::tq_kv::VellumKvQuantMode dflash_kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   std::string assistant_fitq2_gguf_path;
+  std::string solospec_ar_path;
+  int32_t solospec_ar_depth{kps::keel::solospec_ar::kDefaultDraftDepth};
+  double solospec_ar_early_stop{kps::keel::solospec_ar::kDefaultEarlyStop};
+  int32_t solospec_ar_tree_nodes{kps::keel::muse_tree::kMuseMaxTreeNodes};
+  int32_t solospec_ar_deep_vocab{-1};
   int32_t solospec_tree_nodes{64};
   bool coupled_gumbel{true};
   bool mixed_tree = false;
@@ -209,6 +214,11 @@ void print_usage(const char* argv0) {
       << "  --dflash-draft-block <N> Compact DFlash-2 draft block for C>=2 (0=full block_size, 2..16)\n"
       << "  --dflash-kv-quant <m>  DFlash-2 context KV format: fp16|tq4 (default: fp16)\n"
       << "  --assistant-fitq2-gguf <p> Optional companion FTQ2 GGUF overlay for DFlash-2 weights\n"
+      << "  --solospec-ar <path.gguf> Optional SoloSpec-AR v2 (solospec_ar_v1) GGUF drafter\n"
+      << "  --solospec-ar-depth <N> SoloSpec-AR draft depth 1..7 (default: 7)\n"
+      << "  --solospec-ar-early-stop <f> SoloSpec-AR V=16 confidence early-stop cum prob (default: 0.04, 0=off)\n"
+      << "  --solospec-ar-tree-nodes <N> SoloSpec-AR GPU tree verify budget 0..64 (0=off, default: 64)\n"
+      << "  --solospec-ar-deep-vocab <N> SoloSpec-AR depth>=2 draft_head vocab slice (-1=auto 8192, 0=full, >=256)\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
       << "  --solospec-refine-passes <N> In-block soft-embedding refine passes 0..4 (default: 0)\n"
       << "  --solospec-refine-carry-k <K> Top-K soft-carry tokens per refine pass 1..32 (default: 16)\n"
@@ -466,7 +476,38 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else if (v == "host") opts.vision_offload_host = true;
       else { err = "invalid --vision-offload (expected gpu or host)"; return false; }
     }
-    else if (arg == "--solospec-tree-nodes") {
+    else if (arg == "--solospec-ar") {
+      auto v = need_val(arg);
+      if (err.empty()) opts.solospec_ar_path = (v == "off") ? std::string() : std::string(v);
+    } else if (arg == "--solospec-ar-depth") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > kps::keel::muse_tree::kMuseArMaxDepth) {
+        err = "invalid --solospec-ar-depth (expected 1..7)";
+        return false;
+      }
+      opts.solospec_ar_depth = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-ar-early-stop") {
+      double f = 0.0;
+      if (!parse_f64(need_val(arg), f) || !std::isfinite(f) || f < 0.0 || f > 1.0) {
+        err = "invalid --solospec-ar-early-stop (expected 0.0..1.0)";
+        return false;
+      }
+      opts.solospec_ar_early_stop = f;
+    } else if (arg == "--solospec-ar-tree-nodes") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n == 1 || n > kps::keel::muse_tree::kMuseMaxTreeNodes) {
+        err = "invalid --solospec-ar-tree-nodes (expected 0 or 2..64)";
+        return false;
+      }
+      opts.solospec_ar_tree_nodes = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-ar-deep-vocab") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || (n != -1 && n != 0 && n < 256)) {
+        err = "invalid --solospec-ar-deep-vocab (expected -1, 0, or >=256)";
+        return false;
+      }
+      opts.solospec_ar_deep_vocab = static_cast<int32_t>(n);
+    } else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
       opts.solospec_tree_nodes = static_cast<int32_t>(n);
     }
@@ -775,6 +816,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (!opts.assistant_dir.empty() && !opts.solospec_adapter_path.empty()) {
     err = "--assistant and --solospec-adapter cannot be used simultaneously";
+    return false;
+  }
+  if (!opts.solospec_ar_path.empty() &&
+      (!opts.assistant_dir.empty() || !opts.solospec_adapter_path.empty())) {
+    err = "--solospec-ar cannot be combined with --assistant or --solospec-adapter";
     return false;
   }
   if (opts.dflash_resume_sampled &&
@@ -5043,11 +5089,25 @@ class MuseScheduler {
     return std::clamp<int32_t>(tgt_bucket / 2, 1, kps::keel::muse_tree::kMuseMaxTreeStreams);
   }
 
+  // Maximum batch concurrency at which SoloSpec-AR v2 batched tree decode can run.
+  // Supports C=1..64 in one cohort and up to MuseTreeWave::kMaxWaveSlots (96) via balanced cohorts.
+  int32_t solospec_ar_batch_cap() const noexcept {
+    if (!engine_.has_solospec_ar()) return 1;
+    if (!engine_.has_solospec_ar_gpu() || opts_.solospec_ar_tree_nodes <= 0 || !opts_.coupled_gumbel) return 1;
+    const int32_t tgt_bucket = effective_verify_bucket();
+    if (tgt_bucket < 2) return 1;
+    const int32_t per_cohort = std::clamp<int32_t>(tgt_bucket / 2, 1, kps::keel::muse_tree::kMuseMaxTreeStreams);
+    return std::min<int32_t>(
+        static_cast<int32_t>(MuseTreeWave::kMaxWaveSlots),
+        kps::keel::muse_tree::SoloSpecArCohortPlan::kMaxCohorts * per_cohort);
+  }
+
   // Avoid wasted df_w=2048 SWA step-back during prefix reuse when active concurrency already
-  // exceeds the DFlash-2 batched drafting cap (the request will decode on plain batched path).
+  // exceeds the DFlash-2 / SoloSpec-AR batched drafting cap (the request will decode on plain batched path).
   bool may_draft_at_admission(const MuseJob& j, int32_t projected_active) const noexcept {
     if (!may_draft(j)) return false;
     if (engine_.has_dflash2() && projected_active > dflash2_batch_cap()) return false;
+    if (engine_.has_solospec_ar() && projected_active > solospec_ar_batch_cap()) return false;
     return true;
   }
 
@@ -6017,6 +6077,55 @@ class MuseScheduler {
           }
         }
 
+        // 2b. SoloSpec-AR v2 (GPU autoregressive EAGLE-2/3 tree + Coupled Gumbel-Max + V=16 early stop).
+        if (!handled_step && opts_.solospec_ar_tree_nodes > 0 &&
+            engine_.slot_solospec_ar_synced(sid) &&
+            engine_.has_solospec_ar_gpu() && tree_eligible) {
+          const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
+          const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+          const int32_t cap_n = (opts_.verify_bucket > 0)
+              ? std::min(opts_.solospec_ar_tree_nodes, opts_.verify_bucket)
+              : opts_.solospec_ar_tree_nodes;
+          const int32_t max_n = std::min<int32_t>({cap_n, kps::keel::muse_tree::kMuseMaxTreeNodes, rem_ctx});
+          if (max_n >= 2 && rem_gen >= 1) {
+            kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq dr{};
+            dr.slot_id = sid;
+            dr.anchor_tok = job.cur_tok;
+            dr.max_nodes = max_n;
+            dr.max_accept = std::min<int32_t>(rem_gen, 64);
+            dr.gumbel_seed = job.sampling_seed;
+            kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+            sv.eos_token_id = engine_.arch().eos_token_id;
+            sv.eot_token_id = engine_.arch().eot_token_id;
+            sv.max_accept = dr.max_accept;
+            sv.temperature = static_cast<float>(job.req.sampling.temperature);
+            sv.top_p = static_cast<float>(job.req.sampling.top_p);
+            sv.min_p = static_cast<float>(job.req.sampling.min_p);
+            sv.top_k = job.req.sampling.top_k;
+            sv.greedy = (job.req.sampling.temperature <= 1e-6);
+            sv.coupled_gumbel = opts_.coupled_gumbel;
+            sv.gumbel_seed = dr.gumbel_seed;
+            std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+            bool ok = engine_.solospec_ar_tree_decode_batch(
+                std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
+                sv, outs, gerr);
+            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+              ok = engine_.solospec_ar_tree_decode_batch(
+                  std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
+                  sv, outs, gerr);
+            }
+            if (!ok) {
+              fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+            } else {
+              const auto& sr = outs[0];
+              total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
+              total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
+              accept_drafted(sid, sr.committed_tokens, sr.keep_count);
+            }
+            handled_step = true;
+          }
+        }
+
         // 3. DFlash-2 (GPU 63/64-node Coupled Gumbel-Max tree or linear legacy) or single-slot decode fallback.
         if (!handled_step && engine_.slot_dflash2_synced(sid)) {
           const bool can_df_tree =
@@ -6271,8 +6380,9 @@ class MuseScheduler {
           handled_batch = true;
         };
 
-        // 3a. Batched Inkwell prompt-span reuse beside DFlash-2 when every active slot has a prompt hit.
-        if (!handled_batch && opts_.ink_prompt_reuse && engine_.has_dflash2() && B >= 2) {
+        // 3a. Batched Inkwell prompt-span reuse beside DFlash-2 / SoloSpec-AR when every active slot has a prompt hit.
+        if (!handled_batch && opts_.ink_prompt_reuse &&
+            (engine_.has_dflash2() || engine_.has_solospec_ar()) && B >= 2) {
           const int32_t k_ink = std::min<int32_t>({
               opts_.ink_prompt_max_verify,
               kps::keel::MuseGlimmerEngine::kMaxGraphTokens / static_cast<int32_t>(B),
@@ -6321,23 +6431,31 @@ class MuseScheduler {
           }
         }
 
-        // 3b. Batched GPU Coupled Gumbel-Max tree verify (SoloSpec C=2..8, or DFlash-2 C=2..64 single-GPU / C=2..96 pipelined PP cohorts!).
+        // 3b. Batched GPU Coupled Gumbel-Max tree verify (SoloSpec C=2..8, SoloSpec-AR C=2..64 single-cohort / C=65..96 balanced cohorts, or DFlash-2 C=2..64 single-GPU / C=2..96 pipelined PP cohorts!).
         const bool try_ss_tree_batch =
             !handled_batch && engine_.has_solospec_gpu_tree() && opts_.solospec_tree && opts_.solospec_tree_nodes > 0 &&
             (opts_.solospec_litetree_path.empty() || engine_.has_solospec_litetree_gpu()) &&
             !opts_.solospec_adaptive_b4 && !opts_.solospec_entropy_gate &&
             B >= 2 && B <= 8 && opts_.coupled_gumbel &&
             (static_cast<int32_t>(B) * engine_.solospec_config().block_size <= engine_.lm_head_shortlist_max_sparse_rows());
+        const size_t ssar_max_wave = static_cast<size_t>(MuseTreeWave::kMaxWaveSlots);
+        const bool try_ssar_tree_batch =
+            !handled_batch && !try_ss_tree_batch && engine_.has_solospec_ar_gpu() &&
+            opts_.solospec_ar_tree_nodes > 0 &&
+            B >= 2 && B <= ssar_max_wave && opts_.coupled_gumbel;
         const size_t df_max_wave = engine_.pp_active()
             ? std::min<size_t>(MuseTreeWave::kMaxWaveSlots,
                                static_cast<size_t>(engine_.pp_stage_count()) *
                                    static_cast<size_t>(kps::keel::muse_pp::kMaxPpTreeStreams))
             : static_cast<size_t>(kps::keel::muse_tree::kMuseMaxTreeStreams);
         const bool try_df_tree_batch =
-            !handled_batch && !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
+            !handled_batch && !try_ss_tree_batch && !try_ssar_tree_batch &&
+            engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
             B >= 2 && B <= df_max_wave && opts_.coupled_gumbel;
-        if (try_ss_tree_batch || try_df_tree_batch) {
-          const int32_t tree_cap = try_ss_tree_batch ? opts_.solospec_tree_nodes : opts_.dflash_tree_nodes;
+        if (try_ss_tree_batch || try_ssar_tree_batch || try_df_tree_batch) {
+          const int32_t tree_cap = try_ss_tree_batch
+              ? opts_.solospec_tree_nodes
+              : (try_ssar_tree_batch ? opts_.solospec_ar_tree_nodes : opts_.dflash_tree_nodes);
           const int32_t tgt_bucket = effective_verify_bucket();
           const bool use_pp_df_cohorts = try_df_tree_batch && engine_.pp_active();
           int32_t per_stream_nodes = 0;
@@ -6350,6 +6468,10 @@ class MuseScheduler {
                 static_cast<int32_t>(B), ring_k, tree_cap, eff_pp_bucket,
                 kps::keel::muse_pp::kMaxPpTreeStreams);
             per_stream_nodes = pp_plan.per_stream_nodes;
+          } else if (try_ssar_tree_batch) {
+            const auto ssar_cp = kps::keel::muse_tree::plan_ar_tree_cohorts(
+                static_cast<int32_t>(B), tree_cap, tgt_bucket);
+            per_stream_nodes = ssar_cp.per_stream_nodes;
           } else {
             const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
                 static_cast<int32_t>(B), tree_cap, tgt_bucket);
@@ -6361,7 +6483,7 @@ class MuseScheduler {
               {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc},
               engine_.pp_stage_count());
           const bool df_crossover_allows = try_ss_tree_batch || spec_crossover.allow_tree_spec;
-          if (try_df_tree_batch && !df_crossover_allows) {
+          if ((try_df_tree_batch || try_ssar_tree_batch) && !df_crossover_allows) {
             spec_ar_crossover_steps_.fetch_add(1, std::memory_order_relaxed);
           }
           const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
@@ -6369,24 +6491,31 @@ class MuseScheduler {
           const int32_t fit_span = df_crossover_allows ? need_span : 1;
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
-          // When adaptive crossover routes a DFlash-2 wave to batched AR, still observe
-          // `fallback` under --dflash-resume-sampled so sampled waves keep DFlash-2 KV
-          // locked to `s.pos` and resume tree drafting immediately when concurrency drops.
+          // When adaptive crossover routes a DFlash-2 or SoloSpec-AR wave to batched AR,
+          // still observe `fallback` (under --dflash-resume-sampled for DFlash-2, or
+          // unconditionally for SoloSpec-AR) so sampled waves keep drafter KV locked to
+          // `s.pos` and resume tree drafting immediately when concurrency drops.
+          const bool observe_fallback =
+              (try_df_tree_batch && opts_.dflash_resume_sampled) || try_ssar_tree_batch;
           std::array<const SamplingConfig*, MuseTreeWave::kMaxWaveSlots> eligible{};
           const bool run_elig_scan =
               (df_crossover_allows && per_stream_nodes >= min_per_stream) ||
-              (try_df_tree_batch && opts_.dflash_resume_sampled);
+              observe_fallback;
           for (size_t b = 0; run_elig_scan && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
-            const bool fits = (try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
+            const bool synced = try_ss_tree_batch
+                ? !job.constraint.active()
+                : (try_ssar_tree_batch ? engine_.slot_solospec_ar_synced(sid)
+                                       : engine_.slot_dflash2_synced(sid));
+            const bool fits = synced &&
                               tools_may_draft(job) && tree_job_fits(job, sampling_needs_exact_head(job)) &&
                               opts_.ctx - engine_.slot_pos(sid) >= fit_span;
             if (df_crossover_allows && per_stream_nodes >= min_per_stream &&
                 fits && job.constraint.may_draft()) {
               eligible[b] = &job.req.sampling;
             }
-            if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
+            if (observe_fallback) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
@@ -6570,6 +6699,47 @@ class MuseScheduler {
               }
               if (ok && ring_toks > 0 && n_prefill_df > 0) {
                 decode_steps_since_prefill_ = kColdPrefillDecodeStride;
+              }
+            } else if (try_ssar_tree_batch) {
+              const auto ssar_cp = kps::keel::muse_tree::plan_ar_tree_cohorts(
+                  static_cast<int32_t>(tree_reqs.size()), tree_cap, tgt_bucket);
+              const int32_t n_cohorts = std::max<int32_t>(1, ssar_cp.n_cohorts);
+              size_t off = 0;
+              size_t succeeded_n = 0;
+              ok = true;
+              for (int32_t ci = 0; ci < n_cohorts && off < tree_reqs.size(); ++ci) {
+                const size_t sz = (ssar_cp.n_cohorts > 0)
+                    ? std::min<size_t>(static_cast<size_t>(ssar_cp.cohort_size[ci]), tree_reqs.size() - off)
+                    : (tree_reqs.size() - off);
+                std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> sub_reqs(
+                    tree_reqs.data() + off, sz);
+                std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> sub_outs;
+                bool cok = engine_.solospec_ar_tree_decode_batch(sub_reqs, sv, sub_outs, gerr);
+                while (!cok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+                  cok = engine_.solospec_ar_tree_decode_batch(sub_reqs, sv, sub_outs, gerr);
+                }
+                if (!cok || sub_outs.size() != sz) {
+                  if (cok) gerr = "GPU tree result count mismatch";
+                  if (succeeded_n == 0) {
+                    ok = false;
+                  } else {
+                    const int cstatus = is_oom_error(gerr) ? 507 : 503;
+                    for (size_t k = off; k < tree_sids.size(); ++k) {
+                      fail_slot_job(tree_sids[k], cstatus, gerr);
+                    }
+                  }
+                  break;
+                }
+                for (size_t b = 0; b < sz; ++b) {
+                  const int32_t sid = tree_sids[off + b];
+                  const auto& sr = sub_outs[b];
+                  total_draft_proposed_.fetch_add(static_cast<uint64_t>(std::max(0, sr.n_nodes - 1)), std::memory_order_relaxed);
+                  total_draft_accepted_.fetch_add(static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
+                  total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count);
+                  (void)cancel_slot_job_if_requested(sid);
+                }
+                succeeded_n += sz;
+                off += sz;
               }
             } else {
               std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> tree_outs;
@@ -7405,12 +7575,21 @@ int run_benchmark(
       "Outline the mathematical derivation of flash attention online softmax tiling in one page.",
   };
   std::vector<int32_t> base_greedy_seq;
-  auto run_gpu_tree_bench_suite = [&](bool is_solospec, int32_t tree_nodes, int32_t max_c) -> bool {
+  enum class BenchTreeKind { DFlash2, SoloSpec, SoloSpecAr };
+  auto run_gpu_tree_bench_suite = [&](BenchTreeKind kind, int32_t tree_nodes, int32_t max_c) -> bool {
     struct TreeArm { const char* name; double temp; double top_p; int32_t top_k; };
+    const char* n0 = (kind == BenchTreeKind::SoloSpecAr)
+        ? "solospec-ar-tree t=0.0"
+        : ((kind == BenchTreeKind::SoloSpec) ? "solospec-tree t=0.0" : "dflash2-tree t=0.0 ");
+    const char* n1 = (kind == BenchTreeKind::SoloSpecAr)
+        ? "solospec-ar-tree t=1.0"
+        : ((kind == BenchTreeKind::SoloSpec) ? "solospec-tree t=1.0" : "dflash2-tree t=1.0 ");
     const TreeArm arms[2] = {
-        {is_solospec ? "solospec-tree t=0.0" : "dflash2-tree t=0.0 ", 0.0, 1.0, 0},
-        {is_solospec ? "solospec-tree t=1.0" : "dflash2-tree t=1.0 ", 1.0, 0.95, 64},
+        {n0, 0.0, 1.0, 0},
+        {n1, 1.0, 0.95, 64},
     };
+    const int32_t bucket_cap =
+        kps::keel::muse_tree::clamp_verify_bucket_to_batch(opts.verify_bucket, opts.max_batch);
     for (int32_t C : {1, 2, 4, 8, 12, 16, 32, 48}) {
       if (C > max_c) continue;
       for (const auto& arm : arms) {
@@ -7419,9 +7598,8 @@ int run_benchmark(
         std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> reqs(static_cast<size_t>(C));
         std::vector<int32_t> gen_cnt(static_cast<size_t>(C), 0);
         std::vector<int32_t> stream_first_seq;
-        const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
-            C, tree_nodes, (opts.verify_bucket > 0) ? opts.verify_bucket : 64);
-        if (layout.per_stream_nodes < (is_solospec ? 8 : 2)) continue;
+        const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(C, tree_nodes, bucket_cap);
+        if (layout.per_stream_nodes < ((kind == BenchTreeKind::SoloSpec) ? 8 : 2)) continue;
         for (int32_t b = 0; b < C; ++b) {
           std::vector<int32_t> ptoks;
           if (tok.loaded && tok.encode_ready) {
@@ -7470,9 +7648,11 @@ int run_benchmark(
 
         std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
         auto run_step = [&]() {
-          return is_solospec
-              ? engine.solospec_tree_decode_batch(reqs, sv, outs, err)
-              : engine.dflash2_tree_decode_batch(reqs, sv, outs, err);
+          return (kind == BenchTreeKind::SoloSpecAr)
+              ? engine.solospec_ar_tree_decode_batch(reqs, sv, outs, err)
+              : ((kind == BenchTreeKind::SoloSpec)
+                     ? engine.solospec_tree_decode_batch(reqs, sv, outs, err)
+                     : engine.dflash2_tree_decode_batch(reqs, sv, outs, err));
         };
         if (!run_step()) {
           std::cerr << arm.name << " C=" << C << " warmup failed: " << err << "\n";
@@ -7534,7 +7714,7 @@ int run_benchmark(
     }
     return true;
   };
-  if ((engine.has_dflash2_gpu_tree() || engine.has_solospec_gpu_tree()) &&
+  if ((engine.has_dflash2_gpu_tree() || engine.has_solospec_gpu_tree() || engine.has_solospec_ar_gpu()) &&
       opts.max_batch >= 64 && opts.ctx >= 256) {
     engine.reset_all_slots();
     std::vector<int32_t> seed(64);
@@ -7641,7 +7821,18 @@ int run_benchmark(
       }
     }
     if (!run_gpu_tree_bench_suite(
-            /*is_solospec=*/false, opts.dflash_tree_nodes,
+            BenchTreeKind::DFlash2, opts.dflash_tree_nodes,
+            std::min<int32_t>(kps::keel::muse_tree::kMuseMaxTreeStreams, opts.slots))) {
+      return 1;
+    }
+  }
+
+  // 2a-ter. SoloSpec-AR v2 autoregressive tree benchmarks (C=1..64 + 64/64 exact greedy parity)
+  if (engine.has_solospec_ar_gpu() && opts.solospec_ar_tree_nodes > 0 &&
+      opts.max_batch >= 32 && opts.ctx >= 256) {
+    if (!run_gpu_tree_bench_suite(
+            BenchTreeKind::SoloSpecAr,
+            std::min<int32_t>(opts.solospec_ar_tree_nodes, opts.max_batch),
             std::min<int32_t>(kps::keel::muse_tree::kMuseMaxTreeStreams, opts.slots))) {
       return 1;
     }
@@ -7655,7 +7846,7 @@ int run_benchmark(
       opts.max_batch >= ss_eff_nodes && opts.ctx >= 256) {
     const int32_t ss_b_blk = std::max<int32_t>(1, engine.solospec_config().block_size);
     const int32_t ss_max_c = std::min<int32_t>({8, opts.slots, engine.lm_head_shortlist_max_sparse_rows() / ss_b_blk});
-    if (!run_gpu_tree_bench_suite(/*is_solospec=*/true, opts.solospec_tree_nodes, ss_max_c)) {
+    if (!run_gpu_tree_bench_suite(BenchTreeKind::SoloSpec, opts.solospec_tree_nodes, ss_max_c)) {
       return 1;
     }
   }
@@ -9673,6 +9864,10 @@ int main(int argc, char** argv) {
   init_opts.dflash_draft_block = opts.dflash_draft_block;
   init_opts.dflash_kv_quant = opts.dflash_kv_quant;
   init_opts.assistant_fitq2_gguf_path = opts.assistant_fitq2_gguf_path;
+  init_opts.solospec_ar_gguf_path = opts.solospec_ar_path;
+  init_opts.solospec_ar_depth = opts.solospec_ar_depth;
+  init_opts.solospec_ar_early_stop = static_cast<float>(opts.solospec_ar_early_stop);
+  init_opts.solospec_ar_deep_vocab = opts.solospec_ar_deep_vocab;
   init_opts.vision_offload_host = opts.vision_offload_host;
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
@@ -9737,6 +9932,23 @@ int main(int argc, char** argv) {
     std::cerr << "[annul_muse] DFlash-2 assistant loaded (layers=" << engine.dflash2_config().n_layers
               << " block_size=" << engine.dflash2_config().block_size
               << " draft=" << opts.dflash_draft << ")\n";
+  }
+  if (!opts.solospec_ar_path.empty()) {
+    if (!engine.load_solospec_ar_gguf(opts.solospec_ar_path, err)) {
+      std::cerr << "[annul_muse] load_solospec_ar_gguf failed: " << err << "\n";
+      return 1;
+    }
+    const auto& ac = engine.solospec_ar_config();
+    std::cerr << "[annul_muse] SoloSpec-AR v2 loaded (layers=" << ac.num_layers
+              << " taps=" << ac.num_taps()
+              << " fusion_dim=" << ac.fusion_dim
+              << " fc_in_dim=" << ac.fc_in_dim
+              << " mlp_hidden=" << ac.mlp_hidden
+              << " draft_vocab=" << ac.draft_vocab_size
+              << " tree_nodes=" << opts.solospec_ar_tree_nodes
+              << " depth=" << opts.solospec_ar_depth
+              << " early_stop=" << opts.solospec_ar_early_stop
+              << " deep_vocab=" << opts.solospec_ar_deep_vocab << ")\n";
   }
   if (!opts.vision_model_path.empty()) {
     if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {

@@ -349,6 +349,280 @@ static_assert(offsetof(MuseDFlash2TreeBuildArgs, spine_max_depth) == 232u, "spin
 static_assert(offsetof(MuseDFlash2TreeBuildArgs, spine_min_cum_logp) == 236u, "spine_min_cum_logp offset mismatch");
 
 // ---------------------------------------------------------------------------
+// 3B. SoloSpec-AR Autoregressive Depth Schedule & GPU Expand Kernel ABI
+// ---------------------------------------------------------------------------
+
+inline constexpr int32_t kMuseArMaxDepth = 7;
+inline constexpr int32_t kMuseArMaxWidthPerStream = 16;
+inline constexpr int32_t kMuseArMaxDraftBatch = 128;
+inline constexpr int32_t kMuseArMaxCands = 256;
+
+struct SoloSpecArDepthSchedule {
+  int32_t n_depths = 0;                               // 1..kMuseArMaxDepth
+  int32_t per_stream_nodes = 0;                       // total nodes per stream including root
+  int32_t input_width[kMuseArMaxDepth]{};             // active parent rows per stream at depth d
+  int32_t expand_count[kMuseArMaxDepth]{};            // beam/child nodes expanded per stream after depth d
+};
+
+// Shared single-source-of-truth AR tree expansion schedule (supports C=1..64, V=2..64, D=1..7):
+//   C=1, V=64, D=7 -> input_width={1,8,8,8,8,8,8}, expand_count={8,8,8,8,8,8,15} (49 KV nodes, M<=8)
+//   C=1, V=64, D=6 -> input_width={1,8,8,10,10,10}, expand_count={8,8,10,10,10,17} (47 KV nodes, M<=10)
+//   C=1, V=64, D=5 -> input_width={1,6,12,16,16},   expand_count={6,12,16,16,13} (= 64)
+//   C=1, V=32, D=7 -> input_width={1,6,8,6,4,3,2},  expand_count={6,8,6,4,3,2,2} (= 32)
+//   C=1, V=32, D=6 -> input_width={1,6,8,8,4,3},    expand_count={6,8,8,4,3,2}   (= 32)
+//   C=1, V=32, D=5 -> input_width={1,4,8,8,6},      expand_count={4,8,8,6,5}     (= 32)
+//   C=2, V=32, D=7 -> input_width={1,4,6,6,6,4,3},  expand_count={4,6,6,6,4,3,2} (= 32/stream, M<=12)
+//   C=2, V=16, D=5 -> input_width={1,3,4,4,3},      expand_count={3,4,4,3,1}     (= 16/stream, M<=8)
+//   C=4, V=16, D=5 -> input_width={1,3,4,4,3},      expand_count={3,4,4,3,1}     (= 16/stream, M<=16)
+//   C=4, V=8,  D>=4-> input_width={1,2,2,2},        expand_count={2,2,2,1}       (= 8/stream,  M<=8)
+//   C=8..32, V=8   -> input_width={1,2,2,2},        expand_count={2,2,2,1}       (= 8/stream,  M<=64)
+//   C=12..64, V=4  -> input_width={1,1,1},          expand_count={1,1,1}         (D=3 chain,   M<=64)
+//   C=12..64, V=2  -> input_width={1},              expand_count={1}             (D=1 step,    M<=64)
+// Guarantees:
+//   - C * input_width[d] <= kMuseArMaxDraftBatch (128)
+//   - 1 + sum_{d=0}^{n_depths-2} expand_count[d] <= kMuseMaxTreeNodes (64)
+//   - For C >= 2: input_width[d] <= 8 so batched k_muse_gqa16_tree_shared executes in 1 dispatch!
+MUSE_TREE_HD SoloSpecArDepthSchedule plan_ar_tree_schedule(
+    int32_t n_streams,
+    int32_t per_stream_nodes,
+    int32_t max_depth) noexcept {
+  SoloSpecArDepthSchedule s{};
+  if (n_streams <= 0 || n_streams > kMuseMaxTreeStreams || per_stream_nodes < 2 || max_depth < 1) return s;
+  const int32_t D = (max_depth > kMuseArMaxDepth) ? kMuseArMaxDepth : max_depth;
+  const int32_t V = (per_stream_nodes > kMuseMaxTreeNodes) ? kMuseMaxTreeNodes : per_stream_nodes;
+  s.per_stream_nodes = V;
+
+  auto assign = [&](int32_t nd, const int32_t* exp_arr) noexcept {
+    int32_t total = 1;
+    for (int32_t d = 0; d < nd; ++d) {
+      s.input_width[d] = (d == 0) ? 1 : exp_arr[d - 1];
+      s.expand_count[d] = exp_arr[d];
+      total += exp_arr[d];
+    }
+    s.n_depths = nd;
+    s.per_stream_nodes = total;
+  };
+
+  if (n_streams == 1 && V == 64 && D == 7) {
+    const int32_t e[7] = {8, 8, 8, 8, 8, 8, 15};
+    assign(7, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 64 && D == 6) {
+    const int32_t e[6] = {8, 8, 10, 10, 10, 17};
+    assign(6, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 64 && D == 5) {
+    const int32_t e[5] = {6, 12, 16, 16, 13};
+    assign(5, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 32 && D == 7) {
+    const int32_t e[7] = {6, 8, 6, 4, 3, 2, 2};
+    assign(7, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 32 && D == 6) {
+    const int32_t e[6] = {6, 8, 8, 4, 3, 2};
+    assign(6, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 32 && D == 5) {
+    const int32_t e[5] = {4, 8, 8, 6, 5};
+    assign(5, e);
+    return s;
+  }
+  if (n_streams == 2 && V == 32 && D == 7) {
+    const int32_t e[7] = {4, 6, 6, 6, 4, 3, 2};
+    assign(7, e);
+    return s;
+  }
+  if (n_streams == 2 && V == 32 && D == 6) {
+    const int32_t e[6] = {4, 6, 6, 6, 5, 4};
+    assign(6, e);
+    return s;
+  }
+  if (n_streams == 2 && V == 16 && D == 5) {
+    const int32_t e[5] = {3, 4, 4, 3, 1};
+    assign(5, e);
+    return s;
+  }
+  if (n_streams == 4 && V == 16 && D >= 5) {
+    const int32_t e[5] = {3, 4, 4, 3, 1};
+    assign(5, e);
+    return s;
+  }
+  if (n_streams >= 4 && n_streams <= 32 && V == 8 && D >= 4) {
+    const int32_t e[4] = {2, 2, 2, 1};
+    assign(4, e);
+    return s;
+  }
+  if (V == 4 && D >= 3) {
+    const int32_t e[3] = {1, 1, 1};
+    assign(3, e);
+    return s;
+  }
+  if (V == 2) {
+    const int32_t e[1] = {1};
+    assign(1, e);
+    return s;
+  }
+
+  int32_t rem = V - 1;
+  int32_t cap_w = kMuseArMaxWidthPerStream;
+  if (n_streams > 1) {
+    int32_t by_c = kMuseArMaxDraftBatch / n_streams;
+    if (by_c > 8) by_c = 8;
+    if (by_c < 1) by_c = 1;
+    cap_w = by_c;
+  }
+  int32_t d = 0;
+  for (; d < D && rem > 0; ++d) {
+    s.input_width[d] = (d == 0) ? 1 : s.expand_count[d - 1];
+    const int32_t left = D - d;
+    int32_t want = (rem + left - 1) / left;
+    if (d == 0 && want > 4 && V <= 32) want = 4;
+    // Last depth emits leaf candidates and does not feed a next depth, so only non-last depths
+    // need width <= cap_w.
+    if (left > 1 && want > cap_w) want = cap_w;
+    if (want > rem) want = rem;
+    if (want < 1) want = 1;
+    s.expand_count[d] = want;
+    rem -= want;
+  }
+  s.n_depths = d;
+  s.per_stream_nodes = V - rem;
+  return s;
+}
+
+struct SoloSpecArCohortPlan {
+  static constexpr int32_t kMaxCohorts = 8;
+  int32_t n_cohorts = 0;
+  int32_t per_stream_nodes = 0;
+  int32_t cohort_size[kMaxCohorts]{};
+};
+
+// Plans 1..kMaxCohorts balanced speculative cohorts for C=1..96+ lanes so high-concurrency
+// serves (e.g. 96 lanes -> 48+48 at V=4 or V=2) NEVER drop to non-speculative 1.0 tok/step.
+inline constexpr SoloSpecArCohortPlan plan_ar_tree_cohorts(
+    int32_t n_streams,
+    int32_t max_nodes_per_stream,
+    int32_t target_bucket = 64,
+    int32_t max_streams_per_cohort = kMuseMaxTreeStreams) noexcept {
+  SoloSpecArCohortPlan out{};
+  if (n_streams <= 0 || max_nodes_per_stream < 2) return out;
+  const int32_t cap_b = (target_bucket > 0 && target_bucket <= kMuseMaxVerifyRows)
+                            ? target_bucket
+                            : kMuseMaxTreeNodes;
+  int32_t max_c = cap_b / 2;
+  if (max_c > max_streams_per_cohort) max_c = max_streams_per_cohort;
+  if (max_c > kMuseMaxTreeStreams) max_c = kMuseMaxTreeStreams;
+  if (max_c < 1) return out;
+
+  const int32_t nc = (n_streams + max_c - 1) / max_c;
+  if (nc > SoloSpecArCohortPlan::kMaxCohorts) return out;
+  const int32_t base = n_streams / nc;
+  const int32_t extra = n_streams % nc;
+  const int32_t largest = base + ((extra > 0) ? 1 : 0);
+  const auto layout = plan_batched_tree_layout(largest, max_nodes_per_stream, cap_b);
+  if (layout.per_stream_nodes < 2) return out;
+  out.n_cohorts = nc;
+  out.per_stream_nodes = layout.per_stream_nodes;
+  for (int32_t i = 0; i < nc; ++i) {
+    out.cohort_size[i] = base + ((i < extra) ? 1 : 0);
+  }
+  return out;
+}
+
+// Per-stream GPU-resident autoregressive tree expansion state (6736 B/stream).
+// Tracks both the live draft KV beam tree (up to 64 nodes) and the accumulated
+// global candidate edge pool (up to 256 edges) for EAGLE-2/3 best-first post-pruning.
+struct MuseArTreeStateDev {
+  int32_t  n_nodes;
+  int32_t  early_stopped;
+  int32_t  active_count;
+  int32_t  cand_count;
+  int32_t  row_tail_len[kMuseArMaxWidthPerStream];
+  int32_t  active_node_ids[kMuseArMaxWidthPerStream];
+  int32_t  active_cand_ids[kMuseArMaxWidthPerStream];
+  float    active_cum_score[kMuseArMaxWidthPerStream];
+  float    active_cum_log_q[kMuseArMaxWidthPerStream];
+  int32_t  node_parent[kMuseMaxTreeNodes];
+  int32_t  node_tok[kMuseMaxTreeNodes];
+  int32_t  node_depth[kMuseMaxTreeNodes];
+  uint64_t node_mask[kMuseMaxTreeNodes];
+  int32_t  cand_parent[kMuseArMaxCands];
+  int32_t  cand_tok[kMuseArMaxCands];
+  int32_t  cand_depth[kMuseArMaxCands];
+  float    cand_cum_score[kMuseArMaxCands];
+  float    cand_cum_log_q[kMuseArMaxCands];
+};
+static_assert(sizeof(MuseArTreeStateDev) == 6736u, "MuseArTreeStateDev ABI mismatch");
+
+inline constexpr int32_t kArExpandWriteVerifySlots = 1;
+inline constexpr int32_t kArExpandWriteSingleScalars = 2;
+inline constexpr int32_t kArExpandInputsRawLogits = 4;
+inline constexpr int32_t kArExpandPostPrune = 8;
+
+// Single-pointer kernarg for k_muse_ar_tree_expand_step (Grid=(C,1,1), Block=256).
+// Runs after each depth d=0..D-1 with zero host sync between depths.
+struct MuseArTreeExpandArgs {
+  uint64_t state;                  // MuseArTreeStateDev* [C]
+  uint64_t topk_log_q;             // const float*    [M_in_total, k_top] (full-vocab log_q at T=1.0)
+  uint64_t topk_ids;               // const int32_t*  [M_in_total, k_top] (full-vocab IDs, d2t-remapped)
+  uint64_t in_h_draft;             // const float*    [M_in_total, D]     (nullable on final depth)
+  uint64_t out_next_h_ctx;         // float*          [M_next_total, D]   (nullable on final depth)
+  uint64_t out_next_tokens;        // int32_t*        [M_next_total]      (nullable on final depth)
+  uint64_t out_next_rope_pos;      // int32_t*        [M_next_total]      (nullable on final depth)
+  uint64_t out_next_kv_pos;        // int32_t*        [M_next_total]      (nullable on final depth)
+  uint64_t out_next_ancestry;      // uint64_t*       [M_next_total]      (nullable on final depth)
+  uint64_t out_tok_ids;            // int32_t*        verify tok_buf base
+  uint64_t out_rope_pos;           // int32_t*        GraphMetaHost::rope_pos base
+  uint64_t out_kv_write_pos;       // int32_t*        GraphMetaHost::kv_write_pos base
+  uint64_t out_ancestry;           // uint64_t*       GraphMetaHost::ancestry_mask64 base
+  uint64_t out_row_base_pos;       // int32_t*        nullable: per-row base_pos[M]
+  uint64_t out_row_tail_off;       // int32_t*        nullable: per-row tail row0[M]
+  uint64_t out_row_tail_len;       // int32_t*        nullable: per-row tree node count[M]
+  uint64_t out_gm_base_pos;        // int32_t*        nullable (single-slot scalar)
+  uint64_t out_gm_seq_len;         // int32_t*        nullable (single-slot scalar)
+  uint64_t out_gm_n_splits;        // int32_t*        nullable
+  uint64_t out_verify_plan;        // MuseTreeVerifyPlanDev*
+  uint64_t out_early_stop_v16;     // int32_t*        nullable (written >0 if early stop fires)
+  uint64_t gumbel_seed;
+  uint64_t out_tail_pos;           // int32_t*        nullable: [64] per-KV-slot shifted pos (base_pos+kv_pos_bias+depth)
+  uint64_t out_next_gqa_tail_len;  // int32_t*        nullable: [M_next_total] next-depth GQA row_tail_len
+  uint64_t out_alive;              // int32_t*        nullable: device-side alive_m guard (set 0 on early stop)
+  int32_t  anchor_tok;
+  int32_t  base_pos;               // logical verifier position (RoPE base)
+  int32_t  kv_pos_bias;            // added to kv_write_pos (typically -1 so prefix q>=1 maps to ring q-1)
+  int32_t  depth;                  // 0..D-1
+  int32_t  in_row_off;             // row offset into topk_log_q/topk_ids/in_h_draft for stream b
+  int32_t  m_in;                   // active parent rows for stream b at this depth
+  int32_t  k_top;                  // 1..32
+  int32_t  next_row_off;           // row offset into out_next_* for stream b
+  int32_t  n_expand;               // target beam nodes to select for this depth
+  int32_t  max_nodes;              // max tree nodes for stream b (<= 64)
+  int32_t  slot_rows;              // padded verify rows reserved for stream b (>= max_nodes)
+  int32_t  verify_row_off;         // row offset into verify buffers for stream b
+  int32_t  hidden_dim;             // D for gathering winning parent h_draft rows
+  int32_t  vocab_size;             // full target vocab size for token validation
+  int32_t  greedy;                 // 1 = greedy log_q, 0 = Coupled Gumbel-Max
+  int32_t  coupled_gumbel;         // 1 = apply G(seed, base_pos+depth+1, v)
+  int32_t  early_stop_depth;       // -1 disables; default 2 (check at depth >= early_stop_depth)
+  int32_t  write_verify_meta;      // bit0: finalize verify slots; bit1: scalars; bit2: raw logits; bit3: post-prune
+  int32_t  verify_n_splits;
+  int32_t  post_prune_keep;        // edges appended to global cand pool per depth (0 -> max(n_expand, 24))
+  float    temperature;
+  float    edge_sigma;
+  float    top_p;
+  float    min_p;
+  float    early_stop_thresh;      // e.g. 0.04f (<= 0 disables)
+  int32_t  _pad_ar;
+};
+static_assert(sizeof(MuseArTreeExpandArgs) == 304u, "MuseArTreeExpandArgs ABI mismatch");
+
+// ---------------------------------------------------------------------------
 // 4. Host 64-Node Tree Plan, Best-First Builder & Lossless Verifier
 // ---------------------------------------------------------------------------
 

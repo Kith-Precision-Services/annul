@@ -563,6 +563,8 @@ if(ANNUL_BUILD_TESTS)
   endif()
   annul_add_vellum_test(annul_muse_soft_draft_cpu_test
     "keel/tests/muse_soft_draft_cpu_test.cpp")
+  annul_add_vellum_test(annul_muse_solospec_ar_test
+    "keel/tests/muse_solospec_ar_test.cpp")
   annul_add_vellum_test(annul_muse_lm_head_shortlist_test
     "keel/tests/muse_lm_head_shortlist_test.cpp")
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_lm_head_shortlist_test)

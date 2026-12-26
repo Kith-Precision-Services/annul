@@ -239,6 +239,8 @@ __device__ float __ocml_native_sin_f32(float x) { float s, c; annul_rocm_free_ma
 __device__ float __ocml_native_cos_f32(float x) { float s, c; annul_rocm_free_math::sin_cos_float(x, s, c); return c; }
 // AMDGPU v_log_f32 is log2, and v_exp_f32 is exp2.
 __device__ float __ocml_log2_f32(float x) { return __builtin_amdgcn_logf(x); }
+__device__ float __ocml_log_f32(float x) { return __builtin_amdgcn_logf(x) * 0.69314718f; }
+__device__ float __ocml_exp_f32(float x) { return __builtin_amdgcn_exp2f(x * 1.44269504f); }
 __device__ float __ocml_pow_f32(float x, float y) {
   return __builtin_amdgcn_exp2f(__builtin_amdgcn_logf(x) * y);
 }

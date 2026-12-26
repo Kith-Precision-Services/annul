@@ -60,6 +60,7 @@ inline constexpr uint32_t kGgufTypeQ4_0 = 2u;
 inline constexpr uint32_t kGgufTypeQ8_0 = 8u;
 inline constexpr uint32_t kGgufTypeQ6_K = 14u;
 inline constexpr uint32_t kGgufTypeI8 = 24u;
+inline constexpr uint32_t kGgufTypeI32 = 26u;
 inline constexpr uint32_t kGgufTypeBF16 = 30u;
 
 [[nodiscard]] inline double acklam_gaussian_icdf(double p_in) noexcept {
@@ -520,7 +521,11 @@ class MixAGgufFile {
     tensors_.clear();
     index_.clear();
     u64_kv_.clear();
+    f32_kv_.clear();
+    u32_arr_kv_.clear();
+    f32_arr_kv_.clear();
     str_kv_.clear();
+    kv_vtype_.clear();
   }
 
   void advise_dontneed() noexcept {
@@ -569,9 +574,33 @@ class MixAGgufFile {
     return (it == u64_kv_.end()) ? std::nullopt : std::optional<uint64_t>(it->second);
   }
 
+  [[nodiscard]] std::optional<float> kv_f32(std::string_view key) const {
+    const auto it = f32_kv_.find(std::string(key));
+    return (it == f32_kv_.end()) ? std::nullopt : std::optional<float>(it->second);
+  }
+
+  [[nodiscard]] const std::vector<uint32_t>* kv_u32_array(std::string_view key) const {
+    const auto it = u32_arr_kv_.find(std::string(key));
+    return (it == u32_arr_kv_.end()) ? nullptr : &it->second;
+  }
+
+  [[nodiscard]] const std::vector<float>* kv_f32_array(std::string_view key) const {
+    const auto it = f32_arr_kv_.find(std::string(key));
+    return (it == f32_arr_kv_.end()) ? nullptr : &it->second;
+  }
+
   [[nodiscard]] std::optional<std::string_view> kv_str(std::string_view key) const {
     const auto it = str_kv_.find(std::string(key));
     return (it == str_kv_.end()) ? std::nullopt : std::optional<std::string_view>(it->second);
+  }
+
+  [[nodiscard]] std::optional<uint32_t> kv_vtype(std::string_view key) const {
+    const auto it = kv_vtype_.find(std::string(key));
+    return (it == kv_vtype_.end()) ? std::nullopt : std::optional<uint32_t>(it->second);
+  }
+
+  [[nodiscard]] bool has_kv(std::string_view key) const {
+    return kv_vtype_.find(std::string(key)) != kv_vtype_.end();
   }
 
   [[nodiscard]] const std::vector<MixAGgufTensor>& tensors() const noexcept { return tensors_; }
@@ -586,12 +615,22 @@ class MixAGgufFile {
       case kGgufTypeQ8_0: blk_elems = 32u;  blk_bytes = 34u;  return true;
       case kGgufTypeQ6_K: blk_elems = 256u; blk_bytes = 210u; return true;
       case kGgufTypeI8:   blk_elems = 1u;   blk_bytes = 1u;   return true;
+      case kGgufTypeI32:  blk_elems = 1u;   blk_bytes = 4u;   return true;
       case kGgufTypeBF16: blk_elems = 1u;   blk_bytes = 2u;   return true;
       default: return false;
     }
   }
 
-  bool skip_val(uint32_t vtype, size_t& pos, std::string* cap_str, uint64_t* cap_u64, std::string& err) {
+  bool skip_val(
+      uint32_t vtype,
+      size_t& pos,
+      std::string* cap_str,
+      uint64_t* cap_u64,
+      float* cap_f32,
+      std::vector<uint32_t>* cap_u32_arr,
+      std::vector<float>* cap_f32_arr,
+      std::string& err,
+      uint32_t* out_arr_et = nullptr) {
     auto need = [&](size_t n) -> bool {
       if (n > size_ - pos) { err = "MixAGgufFile: truncated metadata"; return false; }
       return true;
@@ -612,8 +651,13 @@ class MixAGgufFile {
       }
       case 4: case 5: case 6: {
         if (!need(4u)) return false;
-        uint32_t v = 0; std::memcpy(&v, base_ + pos, 4u);
-        if (cap_u64 && vtype != 6u) *cap_u64 = v;
+        if (vtype == 6u) {
+          float fv = 0.0f; std::memcpy(&fv, base_ + pos, 4u);
+          if (cap_f32) *cap_f32 = fv;
+        } else {
+          uint32_t v = 0; std::memcpy(&v, base_ + pos, 4u);
+          if (cap_u64) *cap_u64 = v;
+        }
         pos += 4u;
         return true;
       }
@@ -640,8 +684,20 @@ class MixAGgufFile {
         std::memcpy(&et, base_ + pos, 4u);
         std::memcpy(&cnt, base_ + pos + 4u, 8u);
         pos += 12u;
+        if (out_arr_et != nullptr && cnt <= 65536u) *out_arr_et = et;
+        const bool keep_u32 = (cap_u32_arr != nullptr && et == 4u && cnt <= 65536u);
+        const bool keep_f32 = (cap_f32_arr != nullptr && et == 6u && cnt <= 65536u);
+        if (keep_u32) cap_u32_arr->reserve(static_cast<size_t>(cnt));
+        if (keep_f32) cap_f32_arr->reserve(static_cast<size_t>(cnt));
         for (uint64_t i = 0; i < cnt; ++i) {
-          if (!skip_val(et, pos, nullptr, nullptr, err)) return false;
+          uint64_t elem_u64 = 0;
+          float elem_f32 = 0.0f;
+          if (!skip_val(et, pos, nullptr, keep_u32 ? &elem_u64 : nullptr,
+                        keep_f32 ? &elem_f32 : nullptr, nullptr, nullptr, err)) {
+            return false;
+          }
+          if (keep_u32) cap_u32_arr->push_back(static_cast<uint32_t>(elem_u64));
+          if (keep_f32) cap_f32_arr->push_back(elem_f32);
         }
         return true;
       }
@@ -683,12 +739,25 @@ class MixAGgufFile {
       uint32_t vtype = 0; std::memcpy(&vtype, base_ + pos, 4u); pos += 4u;
       std::string s_val;
       uint64_t u_val = UINT64_MAX;
-      if (!skip_val(vtype, pos, &s_val, &u_val, err)) return false;
+      float f_val = 0.0f;
+      std::vector<uint32_t> u32_arr;
+      std::vector<float> f32_arr;
+      uint32_t arr_et = UINT32_MAX;
+      if (!skip_val(vtype, pos, &s_val, &u_val, (vtype == 6u) ? &f_val : nullptr,
+                    (vtype == 9u) ? &u32_arr : nullptr,
+                    (vtype == 9u) ? &f32_arr : nullptr, err,
+                    (vtype == 9u) ? &arr_et : nullptr)) {
+        return false;
+      }
       if (key == "general.alignment" && u_val != UINT64_MAX && u_val >= 1u && (u_val & (u_val - 1u)) == 0u) {
         alignment = static_cast<size_t>(u_val);
       }
+      kv_vtype_[key] = vtype;
       if (u_val != UINT64_MAX) u64_kv_[key] = u_val;
-      if (!s_val.empty()) str_kv_[key] = std::move(s_val);
+      if (vtype == 6u) f32_kv_[key] = f_val;
+      if (vtype == 9u && arr_et == 4u) u32_arr_kv_[key] = std::move(u32_arr);
+      if (vtype == 9u && arr_et == 6u) f32_arr_kv_[key] = std::move(f32_arr);
+      if (vtype == 8u) str_kv_[key] = std::move(s_val);
     }
 
     tensors_.resize(static_cast<size_t>(n_tensors));
@@ -743,7 +812,11 @@ class MixAGgufFile {
   std::vector<MixAGgufTensor> tensors_;
   std::unordered_map<std::string, size_t> index_;
   std::unordered_map<std::string, uint64_t> u64_kv_;
+  std::unordered_map<std::string, float> f32_kv_;
+  std::unordered_map<std::string, std::vector<uint32_t>> u32_arr_kv_;
+  std::unordered_map<std::string, std::vector<float>> f32_arr_kv_;
   std::unordered_map<std::string, std::string> str_kv_;
+  std::unordered_map<std::string, uint32_t> kv_vtype_;
 };
 
 [[nodiscard]] inline float host_f16_to_f32(uint16_t h) noexcept {
