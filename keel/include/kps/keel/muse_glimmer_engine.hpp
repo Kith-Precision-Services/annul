@@ -2489,6 +2489,7 @@ class MuseGlimmerEngine {
       runtime_lora_dev_layers_.clear();
       gpu_free(loop_weight_slab_);
       gpu_free(loop_scratch_buf_);
+      gpu_free(loop_deltas_buf_);
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       for (auto& sl : split_graph_slab_pool_) gpu_free(sl);
       split_graph_slab_pool_.clear();
@@ -5617,14 +5618,14 @@ class MuseGlimmerEngine {
   }
 
   // Hot GPU activation/shortlist/draft scratch accessed every layer by GPU and only
-  // via tiny gpu_h2d/gpu_d2h transfers by CPU. On ReBAR discrete GPUs and APUs,
-  // gpu_alloc() keeps CPU-mapped VRAM/UMA for zero-dispatch tiny transfers; on
-  // non-ReBAR discrete GPUs (private VRAM only, no PUBLIC VRAM bank), place in
-  // private DeviceLocal VRAM so activations never spill into host GTT over PCIe.
+  // via tiny gpu_h2d/gpu_d2h transfers by CPU. On discrete AMD GPUs, try budget-guarded
+  // CPU-mapped PUBLIC VRAM first (full vis_vram on ReBAR; 50% of vis_vram on >= 512 MiB
+  // BAR) for zero-dispatch tiny CPU transfers, falling back seamlessly to private
+  // DeviceLocal VRAM when the BAR budget would be exceeded.
   bool gpu_alloc_scratch(size_t bytes, size_t align, GpuBuf& out, std::string& err) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (kfd_ && kfd_->is_discrete_vram() && !kfd_->node().has_large_rebar()) {
-      return gpu_alloc_device(bytes, align, out, err);
+    if (kfd_ && kfd_->is_discrete_vram() && k_.memcpy_bytes != nullptr && k_.memset_zero != nullptr) {
+      return kfd_->alloc_scratch_vram(bytes, align, out, err);
     }
 #endif
     return gpu_alloc(bytes, align, out, err);
@@ -5800,9 +5801,18 @@ class MuseGlimmerEngine {
     if (bytes == 0) return true;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (src.cpu_ptr) {
-      std::atomic_thread_fence(std::memory_order_acquire);
-      std::memcpy(dst, src.cpu_bytes() + off, bytes);
-      return true;
+      // Discrete PUBLIC BAR VRAM is Write-Combining (PAT=WC): tiny <= 1 KiB reads
+      // avoid AQL dispatch latency, while > 1 KiB reads use GPU DMA (gpu_d2h_va)
+      // into CPU-cached HostStaging GTT instead of stalling on uncached PCIe BAR reads.
+      const bool uncached_bar_vram =
+          kfd_ && kfd_->is_discrete_vram() &&
+          (src.flags & catalyst::kfd::kAllocMemFlagVram) != 0u &&
+          k_.memcpy_bytes != nullptr;
+      if (!uncached_bar_vram || bytes <= 1024u) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        std::memcpy(dst, src.cpu_bytes() + off, bytes);
+        return true;
+      }
     }
     return gpu_d2h_va(dst, src.va + off, bytes, err);
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
@@ -9756,6 +9766,7 @@ class MuseGlimmerEngine {
   bool init_kv_visits_and_loop_sidecar_aql(std::string& err) {
     gpu_free(loop_weight_slab_);
     gpu_free(loop_scratch_buf_);
+    gpu_free(loop_deltas_buf_);
     dev_loop_layers_.clear();
     visits_.clear();
     loop_sidecar_loaded_ = false;
@@ -12363,8 +12374,13 @@ class MuseGlimmerEngine {
       carve_l(8u * lm * lr * sizeof(float), loop_z_part_off_);
       carve_l(2u * std::max<size_t>(2048u, 8u * lm) * sizeof(float), loop_ss_part_off_);
       carve_l(lm * D * sizeof(float), loop_ctrl_x_off_);
-      carve_l(lm * sizeof(float), loop_deltas_off_);
       if (!gpu_alloc_device(align_up(loff, 4096u), 2ull << 20, loop_scratch_buf_, err)) return false;
+      // Keep tiny per-row early-exit deltas (4*M B) in CPU-cached coherent host memory so
+      // check_loop_early_exit_deltas() never triggers a synchronous k_muse_memcpy_bytes
+      // dispatch and uses zero BAR aperture on discrete GPUs.
+      if (!gpu_alloc_host(align_up(lm * sizeof(float), 4096u), 4096u, loop_deltas_buf_, err)) {
+        return false;
+      }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       if (opts_.use_graphs && split_graph_slab_pool_.empty()) {
         // Pre-allocate 32 x 1 MiB reusable host kernarg slabs for SplitLoopGraph segments
@@ -20147,7 +20163,7 @@ class MuseGlimmerEngine {
       const uint64_t loop_z_part_va = loop_scratch_buf_.va + loop_z_part_off_;
       const uint64_t loop_ss_part_va = loop_scratch_buf_.va + loop_ss_part_off_;
       const uint64_t loop_ctrl_x_va = loop_scratch_buf_.va + loop_ctrl_x_off_;
-      const uint64_t loop_deltas_va = loop_scratch_buf_.va + loop_deltas_off_;
+      const uint64_t loop_deltas_va = loop_deltas_buf_.va;
       constexpr float kLoopCtrlEps = 1e-6f;
 
       auto emit_loop_ctrl_site = [&](const DevLoopLayer& lcl, uint64_t x_in_va, int32_t site_idx, uint64_t x_out_va) -> bool {
@@ -20481,7 +20497,7 @@ class MuseGlimmerEngine {
       auto check_loop_early_exit_deltas = [&](bool& out_converged) -> bool {
         out_converged = false;
         std::vector<float> host_deltas(static_cast<size_t>(M), std::numeric_limits<float>::infinity());
-        if (!gpu_d2h(host_deltas.data(), loop_scratch_buf_, loop_deltas_off_,
+        if (!gpu_d2h(host_deltas.data(), loop_deltas_buf_, 0u,
                      static_cast<size_t>(M) * sizeof(float), err)) {
           return false;
         }
@@ -27410,10 +27426,9 @@ class MuseGlimmerEngine {
   size_t exl3_min_split_bytes_ = 0;
   bool loop_kernels_ready_ = false;
   std::vector<DevLoopLayer> dev_loop_layers_;
-  GpuBuf loop_weight_slab_{}, loop_scratch_buf_{};
+  GpuBuf loop_weight_slab_{}, loop_scratch_buf_{}, loop_deltas_buf_{};
   size_t loop_prelude_off_ = 0, loop_state_a_off_ = 0, loop_state_b_off_ = 0;
   size_t loop_msgs_off_ = 0, loop_cat_off_ = 0, loop_z_off_ = 0, loop_z_part_off_ = 0, loop_ss_part_off_ = 0, loop_ctrl_x_off_ = 0;
-  size_t loop_deltas_off_ = 0;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   std::vector<GpuBuf> split_graph_slab_pool_;
 #endif
