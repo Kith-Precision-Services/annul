@@ -397,6 +397,19 @@ inline void append_sanitized_audio_event_text(std::string& dst, std::string_view
   if (!parse_one_media_object(item, idx, payload, http_status, err, max_decoded_bytes)) {
     return false;
   }
+  uint32_t req_soft_tokens = 0u;
+  const auto st_opt = item.get_i64("soft_tokens").has_value()
+                          ? item.get_i64("soft_tokens")
+                          : item.get_i64("target_soft_tokens");
+  if (st_opt.has_value()) {
+    const int64_t v = *st_opt;
+    if (v != 70 && v != 140 && v != 280 && v != 560 && v != 1120) {
+      http_status = 400;
+      err = "media[" + std::to_string(idx) + "] soft_tokens must be one of 70, 140, 280, 560, 1120";
+      return false;
+    }
+    req_soft_tokens = static_cast<uint32_t>(v);
+  }
   const size_t raw_sz = payload.bytes.size();
   if (out_raw_decoded_bytes) *out_raw_decoded_bytes = raw_sz;
   const auto k = payload.kind;
@@ -409,7 +422,7 @@ inline void append_sanitized_audio_event_text(std::string& dst, std::string_view
   }
   out.kinds_order.push_back(k);
   out.payloads.push_back(std::move(payload));
-  out.target_soft_tokens.push_back(0u);
+  out.target_soft_tokens.push_back(req_soft_tokens);
   out.prompt_markers += (k == kps::keel::gemma4::MediaKind::Audio) ? "<|audio|>" : "<|image|>";
   return true;
 }
