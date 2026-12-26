@@ -2207,6 +2207,24 @@ class MuseGlimmerEngine {
 #endif
   }
 
+  [[nodiscard]] static constexpr bool is_stale_slot_graph_key(
+      int32_t key_single_slot_id,
+      uint64_t key_kv_generation,
+      int32_t slot_id,
+      uint64_t live_kv_generation) noexcept {
+    return key_single_slot_id == slot_id && key_kv_generation != 0ull &&
+           key_kv_generation != live_kv_generation;
+  }
+
+  [[nodiscard]] static constexpr size_t compute_cuda_graph_cache_cap(
+      bool is_uma,
+      size_t total_vram_bytes) noexcept {
+    if (!is_uma && total_vram_bytes > 0u && total_vram_bytes <= (16ull << 30)) {
+      return 24u;
+    }
+    return 256u;
+  }
+
   void reset_slot(int32_t slot_id = 0) {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
 #if ANNUL_MUSE_HAS_GPU
@@ -2234,6 +2252,7 @@ class MuseGlimmerEngine {
     s.ss_tree_carry_pos = -1;
     s.ss_tree_carry_acc = 0;
     ++s.kv_generation;
+    const size_t purged_graphs = purge_stale_slot_graphs(slot_id, s.kv_generation);
     s.df_ctx_pos = 0;
     s.df_from = 0;
     if (s.ss_last_tap.size > 0) {
@@ -2253,6 +2272,10 @@ class MuseGlimmerEngine {
       gpu_free(s.full_k_centroids_buf);
       gpu_free(s.df_ctx_k_buf);
       gpu_free(s.df_ctx_v_buf);
+      if (purged_graphs > 0u && opts_.kv_pool_bytes == 0u && opts_.kv_pool_tokens == 0 &&
+          opts_.min_free_ram_mib > 0 && kv_pool_limit_bytes_ > 0u) {
+        update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
+      }
     } else {
       std::string zerr;
       (void)gpu_zero(s.swa_k_buf, zerr);
@@ -12004,6 +12027,7 @@ class MuseGlimmerEngine {
       dst.cached_tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
     }
     ++dst.kv_generation;
+    (void)purge_stale_slot_graphs(dst_slot, dst.kv_generation);
     touch_slot_state(dst);
     last_prefix_clone_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
@@ -13268,6 +13292,7 @@ class MuseGlimmerEngine {
       const size_t swa_tot = static_cast<size_t>(n_swa_layers_) * swa_kv_layer_bytes_;
       if (!back_kv_pair(slot_id, hold, swa_tot, s.swa_k_buf, s.swa_v_buf, err)) return false;
       ++s.kv_generation;
+      (void)purge_stale_slot_graphs(slot_id, s.kv_generation);
     }
     if (opts_.prefill_sparse_pages > 0 && use_tq4_kv() && !blendq_full_k_tq8_ && full_lo_geom_.n_layers > 0 &&
         s.full_k_centroids_buf.size == 0) {
@@ -16130,6 +16155,35 @@ class MuseGlimmerEngine {
     graph_cache_.clear();
   }
 
+  // Destroy cached single-slot graphs whose baked KV generation can never match again.
+  size_t purge_stale_slot_graphs(int32_t slot_id, uint64_t live_kv_gen) noexcept {
+    size_t purged = 0u;
+    for (size_t i = 0; i < graph_cache_.size(); ) {
+      auto& e = graph_cache_[i];
+      if (is_stale_slot_graph_key(e.key.single_slot_id, e.key.kv_generation, slot_id, live_kv_gen)) {
+        destroy_graph_entry(e);
+        if (i + 1u < graph_cache_.size()) {
+          graph_cache_[i] = std::move(graph_cache_.back());
+        }
+        graph_cache_.pop_back();
+        ++purged;
+      } else {
+        ++i;
+      }
+    }
+    return purged;
+  }
+
+  [[nodiscard]] size_t max_graph_cache_entries() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    const bool is_uma = (cuda_ != nullptr && cuda_->is_unified_memory());
+    const size_t vram = cuda_ ? cuda_->total_vram_bytes() : 0u;
+    return compute_cuda_graph_cache_cap(is_uma, vram);
+#else
+    return 64u;
+#endif
+  }
+
   bool upload_solospec_adapter_gpu(const solospec::SoloSpecAdapter& adapter, std::string& err) {
     struct LoraCopyItem {
       const void* data = nullptr;
@@ -17486,6 +17540,7 @@ class MuseGlimmerEngine {
     }
     dst.cached_tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
     ++dst.kv_generation;
+    (void)purge_stale_slot_graphs(dst_slot, dst.kv_generation);
     touch_slot_state(dst);
     return true;
   }
@@ -20792,17 +20847,18 @@ class MuseGlimmerEngine {
         }
         if (split_g == nullptr) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-          // Low-RAM host guard (<=8 GiB): relax when 64 GiB RAM arrives.
-          const size_t kMaxCacheSplit = is_low_host_ram_rig() ? 6u : 256u;
+          // Low-RAM host guard (<=8 GiB) takes precedence over discrete VRAM cap.
+          const size_t max_cache_split =
+              is_low_host_ram_rig() ? 6u : max_graph_cache_entries();
 #else
-          constexpr size_t kMaxCacheSplit = 64u;
+          const size_t max_cache_split = max_graph_cache_entries();
 #endif
           CachedGraphEntry entry{};
           entry.key = cache_key;
           entry.lru_tick = ++graph_lru_clock_;
           entry.split_loop = std::make_unique<SplitLoopGraph>();
           split_g = entry.split_loop.get();
-          if (graph_cache_.size() >= kMaxCacheSplit) {
+          if (graph_cache_.size() >= max_cache_split) {
             size_t victim = 0;
             for (size_t i = 1; i < graph_cache_.size(); ++i) {
               if (graph_cache_[i].lru_tick < graph_cache_[victim].lru_tick) victim = i;
@@ -25642,12 +25698,13 @@ class MuseGlimmerEngine {
         pending_entry.key = cache_key;
         pending_entry.lru_tick = ++graph_lru_clock_;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-        // Low-RAM host guard (<=8 GiB): relax when 64 GiB RAM arrives.
-        const size_t kMaxCache = is_low_host_ram_rig() ? 12u : 256u;
+        // Low-RAM host guard (<=8 GiB) takes precedence over discrete VRAM cap.
+        const size_t max_cache =
+            is_low_host_ram_rig() ? 12u : max_graph_cache_entries();
 #else
-        constexpr size_t kMaxCache = 64u;
+        const size_t max_cache = max_graph_cache_entries();
 #endif
-        if (graph_cache_.size() >= kMaxCache) {
+        if (graph_cache_.size() >= max_cache) {
           size_t victim = 0;
           for (size_t i = 1; i < graph_cache_.size(); ++i) {
             if (graph_cache_[i].lru_tick < graph_cache_[victim].lru_tick) victim = i;

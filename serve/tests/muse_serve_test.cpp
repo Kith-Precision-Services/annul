@@ -877,5 +877,24 @@ int main() {
   test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
   test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco);
   test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);
+  {
+    using E = kps::keel::MuseGlimmerEngine;
+    // Batched graphs (single_slot_id=-1, kv_generation=0) and live-gen / peer-slot graphs stay intact.
+    assert(!E::is_stale_slot_graph_key(-1, 0, 0, 2));
+    assert(!E::is_stale_slot_graph_key(1, 1, 0, 2));
+    assert(!E::is_stale_slot_graph_key(0, 2, 0, 2));
+    assert(!E::is_stale_slot_graph_key(0, 0, 0, 2));
+    // Old kv_generation for the same slot is permanently unreachable and MUST be purged.
+    assert(E::is_stale_slot_graph_key(0, 1, 0, 2));
+    assert(E::is_stale_slot_graph_key(3, 5, 3, 6));
+    // Tight discrete CUDA GPUs (<=16 GiB) cap graph cache at 24; >16 GiB & UMA keep 256.
+    assert(E::compute_cuda_graph_cache_cap(false, 10ull << 30) == 24u);
+    assert(E::compute_cuda_graph_cache_cap(false, 12ull << 30) == 24u);
+    assert(E::compute_cuda_graph_cache_cap(false, 16ull << 30) == 24u);
+    assert(E::compute_cuda_graph_cache_cap(false, 24ull << 30) == 256u);
+    assert(E::compute_cuda_graph_cache_cap(true, 16ull << 30) == 256u);
+    assert(E::compute_cuda_graph_cache_cap(true, 128ull << 30) == 256u);
+    std::printf("[PASS] stale single-slot graph purge predicate and <=16 GiB CUDA graph cache cap\n");
+  }
   return 0;
 }
