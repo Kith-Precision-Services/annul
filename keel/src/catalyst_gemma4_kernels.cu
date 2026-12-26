@@ -1764,4 +1764,14 @@ __global__ void gemma4_kv_write_fp16(
   v_fp16[dst_idx + 1u] = __half_as_ushort(__float2half_rn(v_f32[src_idx + 1u]));
 }
 
+// Final logit softcapping in-place: data[i] = cap * tanhf(data[i] / cap).
+// Grid: ((count + 255) / 256, 1, 1), Block: (256, 1, 1).
+__global__ void gemma4_softcap_f32(float* __restrict__ data,
+                                   uint32_t count,
+                                   float cap) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  data[i] = cap * tanhf(data[i] / cap);
+}
+
 }  // extern "C"

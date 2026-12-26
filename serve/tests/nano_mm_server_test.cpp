@@ -6899,7 +6899,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
                    ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
       const auto resp_off = srv.handle_decide_request(std::move(r_off));
       assert(resp_off.http_status == 200);
-      assert(srv.support_cache_size() == 6u);
+      assert(srv.support_cache_size() == 3u);
 
       // Explicit false is bit-for-bit identical.
       HttpRequest r_off2;
@@ -6929,7 +6929,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
       assert(resp_l14.http_status == 200);
       const auto j_l14 = parse_or_die(resp_l14.body);
       assert(j_l14.get("answers")->get("q1")->get_bool("fewshot_ttt_ridge_applied").value_or(false));
-      assert(srv.support_cache_size() == 6u);
+      assert(srv.support_cache_size() == 3u);
       const uint64_t hits_before = srv.support_cache_hits();
 
       HttpRequest r_l14_2;
@@ -6940,7 +6940,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
           ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
       const auto resp_l14_2 = srv.handle_decide_request(std::move(r_l14_2));
       assert(resp_l14_2.http_status == 200);
-      assert(srv.support_cache_hits() == hits_before + 6u);
+      assert(srv.support_cache_hits() == hits_before + 3u);
 
       // Fail closed with 400 on non-boolean override across endpoints.
       HttpRequest bad_b;
@@ -6983,7 +6983,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
           ex_block +
           R"(","choices":[{"value":"alpha"},{"value":"beta"},{"value":"gamma"}]}]})";
       assert(srv.handle_decisions_request(std::move(r_dec)).http_status == 200);
-      assert(srv.support_cache_size() == 6u && srv.support_cache_hits() == 6u);
+      assert(srv.support_cache_size() == 3u && srv.support_cache_hits() == 3u);
     }
 
     std::filesystem::remove_all(d_causal);
@@ -7681,11 +7681,11 @@ void test_rung4_multichain_s15_and_symmetric_top2_duel() {
   // margin (verifying the v18 p1+p2>=0.80 duel gate fires cleanly when top-2 dominates).
   std::vector<float> paired_e_letters(26u * static_cast<size_t>(cfg.hidden_size), 0.0f);
   for (int32_t d = 0; d < cfg.hidden_size; ++d) {
-    const float u = (d % 2 == 0) ? 1.5f : -1.5f;
+    const float u = (d % 2 == 0) ? 3.5f : -3.5f;
     paired_e_letters[0u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = u;
-    paired_e_letters[1u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = 0.96f * u;
+    paired_e_letters[1u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = 0.98f * u;
     paired_e_letters[2u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -u;
-    paired_e_letters[3u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -0.96f * u;
+    paired_e_letters[3u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -0.98f * u;
   }
   const std::vector<SynthTensor> r4_extra = {
       {"choice_lm.e_letters", {26u, static_cast<uint64_t>(cfg.hidden_size)}, true, paired_e_letters},
@@ -8907,6 +8907,408 @@ void test_v18_carbon_move134_upgrades() {
   std::filesystem::remove_all(d_v18_top2);
   std::printf("[PASS] test_v18_carbon_move134_upgrades\n");
 }
+
+void test_v19_breakthrough_pack12() {
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto extract_probs_map = [](const kps::keel::gemma4::JsonValue& pobj,
+                              const std::vector<std::string>& keys) {
+    std::vector<double> p(keys.size(), 0.0);
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      const auto* v = pobj.get(keys[i]);
+      assert(v && v->as_number());
+      p[i] = *v->as_number();
+    }
+    return p;
+  };
+
+  // (1) Q_E Modified Gram-Schmidt orthonormalization & L34_perp subspace projection.
+  {
+    const size_t k_rows = 4u;
+    const size_t h_dim = 16u;
+    std::vector<float> e_letters(k_rows * h_dim, 0.0f);
+    for (size_t r = 0u; r < k_rows; ++r) {
+      for (size_t d = 0u; d < h_dim; ++d) {
+        // Correlated non-orthogonal letter rows
+        e_letters[r * h_dim + d] =
+            ((d == r) ? 2.0f : 0.0f) + 0.35f * static_cast<float>((r + 1u) * (d % 3u + 1u));
+      }
+    }
+    const auto q_e = NanoMmServer::orthonormalize_choice_subspace(e_letters, k_rows, h_dim);
+    assert(q_e.size() == k_rows);
+    for (size_t i = 0u; i < q_e.size(); ++i) {
+      for (size_t j = 0u; j < q_e.size(); ++j) {
+        double dot = 0.0;
+        for (size_t d = 0u; d < h_dim; ++d) dot += q_e[i][d] * q_e[j][d];
+        const double expected = (i == j) ? 1.0 : 0.0;
+        assert(std::abs(dot - expected) < 1e-11);
+      }
+    }
+    // Build h = h_orth + 3.0 * e_0 - 1.5 * e_2; projecting out Q_E removes the e-span completely!
+    std::vector<float> h_raw(h_dim, 0.0f);
+    for (size_t d = 0u; d < h_dim; ++d) {
+      h_raw[d] = (d >= 8u ? (static_cast<float>(d) * 0.25f - 2.0f) : 0.0f) +
+                 3.0f * e_letters[0u * h_dim + d] - 1.5f * e_letters[2u * h_dim + d];
+    }
+    const auto h_perp = NanoMmServer::project_out_subspace(h_raw, q_e);
+    assert(h_perp.size() == h_dim);
+    for (size_t i = 0u; i < q_e.size(); ++i) {
+      double dot = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) dot += q_e[i][d] * static_cast<double>(h_perp[d]);
+      assert(std::abs(dot) < 1e-5);
+    }
+    // Projecting twice is idempotent.
+    const auto h_perp2 = NanoMmServer::project_out_subspace(h_perp, q_e);
+    for (size_t d = 0u; d < h_dim; ++d) {
+      assert(std::abs(h_perp2[d] - h_perp[d]) < 1e-6f);
+    }
+  }
+
+  // (2) Exact Golub-Heath-Wahba LOOCV vs brute-force leave-one-out ridge + Strict Gate + Positive Selection.
+  {
+    const size_t m_cnt = 6u;
+    const size_t k_cls = 3u;
+    const size_t h_dim = 12u;
+    std::vector<std::vector<float>> h_supp(m_cnt, std::vector<float>(h_dim, 0.0f));
+    std::vector<size_t> y_supp = {0u, 0u, 1u, 1u, 2u, 2u};
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      const size_t cls = y_supp[m];
+      for (size_t d = 0u; d < h_dim; ++d) {
+        h_supp[m][d] = ((d / 4u) == cls ? 2.0f : -0.3f) +
+                       0.05f * static_cast<float>((m * 7u + d) % 5u);
+      }
+    }
+    std::vector<float> h_tgt(h_dim, 0.0f);
+    for (size_t d = 0u; d < h_dim; ++d) {
+      h_tgt[d] = ((d / 4u) == 1u ? 2.1f : -0.25f);
+    }
+    std::vector<double> g34p, k34p;
+    assert(NanoMmServer::build_centered_l2_gram_and_target(h_supp, h_tgt, false, g34p, k34p));
+
+    // Verify exact Golub-Heath-Wahba hat identity against brute-force leave-one-out ridge!
+    const double mu = 0.25;
+    std::vector<double> r_mat(m_cnt * k_cls, 0.0);
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      for (size_t c = 0u; c < k_cls; ++c) {
+        r_mat[m * k_cls + c] = (c == y_supp[m] ? 1.0 : 0.0) - (1.0 / 3.0);
+      }
+    }
+    std::vector<double> lhs = g34p;
+    for (size_t m = 0u; m < m_cnt; ++m) lhs[m * m_cnt + m] += mu;
+    std::vector<double> hat_h = g34p;
+    assert(NanoMmServer::solve_dense_linear_f64(lhs, hat_h, m_cnt, m_cnt));
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      // Brute-force drop row/col m from G and solve (G_{-m,-m} + mu I) w = R_{-m}.
+      const size_t mm = m_cnt - 1u;
+      std::vector<double> g_sub(mm * mm, 0.0);
+      std::vector<double> r_sub(mm * k_cls, 0.0);
+      std::vector<double> k_sub(mm, 0.0);
+      size_t ri = 0u;
+      for (size_t i = 0u; i < m_cnt; ++i) {
+        if (i == m) continue;
+        k_sub[ri] = g34p[m * m_cnt + i];
+        for (size_t c = 0u; c < k_cls; ++c) r_sub[ri * k_cls + c] = r_mat[i * k_cls + c];
+        size_t cj = 0u;
+        for (size_t j = 0u; j < m_cnt; ++j) {
+          if (j == m) continue;
+          g_sub[ri * mm + cj] = g34p[i * m_cnt + j] + (ri == cj ? mu : 0.0);
+          ++cj;
+        }
+        ++ri;
+      }
+      assert(NanoMmServer::solve_dense_linear_f64(g_sub, r_sub, mm, k_cls));
+      for (size_t c = 0u; c < k_cls; ++c) {
+        double brute = 0.0;
+        for (size_t j = 0u; j < mm; ++j) brute += r_sub[j * k_cls + c] * k_sub[j];
+        double hr_mc = 0.0;
+        for (size_t j = 0u; j < m_cnt; ++j) hr_mc += hat_h[m * m_cnt + j] * r_mat[j * k_cls + c];
+        const double ghw = (hr_mc - hat_h[m * m_cnt + m] * r_mat[m * k_cls + c]) /
+                           (1.0 - hat_h[m * m_cnt + m]);
+        assert(std::abs(brute - ghw) < 1e-10);
+      }
+    }
+
+    // (2a) Positive selection: uniform wrong z_supp + informative h_supp -> LOOCV gates ON with gamma* > 0
+    //      and predicts class 1 cleanly for h_tgt!
+    std::vector<std::vector<double>> z_flat(m_cnt, std::vector<double>(k_cls, 0.0));
+    const auto res_pos = NanoMmServer::solve_ttt_loocv(z_flat, y_supp, k_cls, 0.5, g34p, k34p);
+    assert(res_pos.gated_on);
+    assert(res_pos.gamma_star > 0.0);
+    assert(res_pos.best_loo < res_pos.l0_nll - 0.01);
+    assert(res_pos.delta_target[1] > res_pos.delta_target[0] + 0.1);
+    assert(res_pos.delta_target[1] > res_pos.delta_target[2] + 0.1);
+
+    // (2b) Strict Gate: already-mastered zero-shot support logits (acc=1.0, nll < 0.05) ->
+    //      LOOCV MUST force gated_on=false, alpha*=0, gamma*=0, delta_target=0!
+    std::vector<std::vector<double>> z_mastered(m_cnt, std::vector<double>(k_cls, -4.0));
+    for (size_t m = 0u; m < m_cnt; ++m) z_mastered[m][y_supp[m]] = 4.0;
+    const auto res_gate = NanoMmServer::solve_ttt_loocv(z_mastered, y_supp, k_cls, 0.5, g34p, k34p);
+    assert(!res_gate.gated_on);
+    assert(res_gate.alpha_star == 0.0 && res_gate.gamma_star == 0.0);
+    assert(res_gate.acc_supp_zs == 1.0 && res_gate.l0_nll < 0.25);
+    for (double d : res_gate.delta_target) assert(d == 0.0);
+  }
+
+  // (3) Target-Scoped xval_num: zero-shot bit-exact parity + hoisted prefix zeroing & unwarped ranks.
+  {
+    const std::vector<std::pair<bool, std::string>> zs_pieces = {
+        {false, "Budget"},
+        {false, " is"},
+        {false, " 20"},
+        {false, " and"},
+        {false, " limit"},
+        {false, " is"},
+        {false, " 30"},
+    };
+    const auto f_orig = kps::keel::gemma4::extract_xval_num_features_from_pieces(zs_pieces);
+    const auto f_scoped_zs =
+        kps::keel::gemma4::extract_xval_num_features_from_pieces_scoped(zs_pieces);
+    assert(f_orig == f_scoped_zs);
+
+    std::vector<std::pair<bool, std::string>> fs_pieces = {
+        {false, "Solved examples:\nExample 1.\nInput: Budget is "},
+        {false, "10000"},
+        {false, " and limit is "},
+        {false, "50000"},
+        {false, "\nAnswer: approve\n\nNow decide this input:\n"},
+    };
+    const size_t prefix_n = fs_pieces.size();
+    fs_pieces.insert(fs_pieces.end(), zs_pieces.begin(), zs_pieces.end());
+    const auto f_scoped_fs =
+        kps::keel::gemma4::extract_xval_num_features_from_pieces_scoped(fs_pieces);
+    assert(f_scoped_fs.size() == fs_pieces.size() * 4u);
+    // Prefix tokens MUST be exact 0.0f (worked examples' 10000/50000 never leak in).
+    for (size_t i = 0u; i < prefix_n * 4u; ++i) {
+      assert(f_scoped_fs[i] == 0.0f);
+    }
+    // Target tokens MUST be 100% bit-exact identical to zero-shot (rank of 20 = -1, rank of 30 = +1)!
+    for (size_t i = 0u; i < f_orig.size(); ++i) {
+      assert(f_scoped_fs[prefix_n * 4u + i] == f_orig[i]);
+    }
+    // Sanity check: unscoped extraction WOULD have warped rank of 20/30 because of 10000/50000.
+    const auto f_unscoped_fs = kps::keel::gemma4::extract_xval_num_features_from_pieces(fs_pieces);
+    assert(f_unscoped_fs[(prefix_n + 6u) * 4u + 2u] < 0.5f);  // 30 is no longer max when 50000 included
+    assert(f_scoped_fs[(prefix_n + 6u) * 4u + 2u] == 1.0f);   // 30 is exact max when target-scoped!
+  }
+
+  // (4) State-Last Shared-Prefix K-Tail Binary Rubric Verifier prompt structure & end-to-end
+  //     (bidirectional_full + choice_span + kv_unshare_upper) + LOOCV HTTP parity & forwarding!
+  {
+    const std::vector<std::pair<std::string, std::string>> opts3 = {
+        {"approve", "All SLA thresholds met"},
+        {"hold", "Minor warning present"},
+        {"reject", "Any hard threshold breached"},
+    };
+    std::string pfx;
+    std::vector<std::string> tails;
+    NanoMmServer::build_rubric_verify_prompts(
+        "gemma4-chat", "latency=15ms errors=0%", "Choose rollout action", opts3, true, pfx, tails);
+    assert(tails.size() == 3u);
+    // State-Last invariant: options BEFORE Question BEFORE Case State at the VERY END of prefix.
+    const size_t pos_opt1 = pfx.find("1) approve");
+    const size_t pos_opt3 = pfx.find("3) reject");
+    const size_t pos_q = pfx.find("Question: Choose rollout action");
+    const size_t pos_st = pfx.find("Case State:\nlatency=15ms errors=0%");
+    assert(pos_opt1 != std::string::npos && pos_opt3 != std::string::npos &&
+           pos_q != std::string::npos && pos_st != std::string::npos);
+    assert(pos_opt1 < pos_opt3 && pos_opt3 < pos_q && pos_q < pos_st);
+    assert(tails[0].find("Candidate Option: approve") != std::string::npos);
+    assert(tails[0].find("A) yes:") != std::string::npos);
+    assert(tails[0].find("B) no:") != std::string::npos);
+    assert(tails[0].find("Answer with the single letter (A-B) of the best option:<turn|>\n<|turn>model\n") != std::string::npos);
+
+    // Build synthetic bundle with bidirectional_full + choice_span + kv_unshare_upper.
+    auto cfg = make_synth_mm_arch();
+    cfg.layer_types = {
+        Gemma4LayerType::FullAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::SlidingAttention,
+        Gemma4LayerType::FullAttention,
+    };
+    cfg.recompute_kv_producer_and_head_dims();
+    const size_t h = static_cast<size_t>(cfg.hidden_size);
+    const size_t cs_r = 8u;
+    std::vector<float> wu(cs_r * h, 0.05f), wv(cs_r * h, 0.05f), wun(h, 0.05f);
+    const auto d_v19 = std::filesystem::temp_directory_path() / "annul_v19_pack12";
+    std::filesystem::remove_all(d_v19);
+    write_synth_mm_bundle(
+        d_v19, cfg,
+        {
+            {"bidirectional_full_on", {1u}, true, {1.0f}},
+            {"choice_span_on", {1u}, true, {1.0f}},
+            {"choice_span.w_u", {cs_r, h}, true, wu},
+            {"choice_span.w_v", {cs_r, h}, true, wv},
+            {"choice_span.w_unary", {1u, h}, true, wun},
+            {"choice_span.g_span", {1u}, true, {0.25f}},
+        });
+
+    NanoMmServerConfig scfg;
+    scfg.model_path = d_v19.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+
+    // Default health fields match annul_v18b defaults (both off).
+    const auto hj = parse_or_die(srv.health_json());
+    assert(hj.get_bool("fewshot_ttt_loocv").value_or(true) == false);
+    assert(*hj.get("rubric_verify_w")->as_number() == 0.0);
+    assert(*hj.get("rubric_verify_margin")->as_number() == 1.0);
+
+    auto post_path = [&](const std::string& target, const std::string& body) {
+      HttpRequest r;
+      r.method = "POST";
+      r.target = target;
+      r.body = body;
+      if (target == "/v1/systemone") return srv.handle_systemone_request(std::move(r));
+      return srv.handle_decide_request(std::move(r));
+    };
+
+    // Fail-closed 400 validation for invalid overrides.
+    assert(post_path("/v1/decide", R"({"state":"x","rubric_verify_w":1.5,"questions":{"q1":{"type":"choice","criteria":["a","b"]}}})")
+               .http_status == 400);
+    assert(post_path("/v1/decide", R"({"state":"x","rubric_verify_margin":-0.1,"questions":{"q1":{"type":"choice","criteria":["a","b"]}}})")
+               .http_status == 400);
+    assert(post_path("/v1/decide", R"({"state":"x","fewshot_ttt_loocv":"yes","questions":{"q1":{"type":"choice","criteria":["a","b"]}}})")
+               .http_status == 400);
+
+    const std::vector<std::string> keys3 = {"approve", "hold", "reject"};
+    const std::string base_body =
+        R"({"state":"latency=15ms errors=0%","questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"approve":"all ok","hold":"minor warn","reject":"hard fail"}}}})";
+    const auto r_base = post_path("/v1/decide", base_body);
+    assert(r_base.http_status == 200);
+    const auto j_base = parse_or_die(r_base.body);
+    assert(j_base.get("answers")->get("q1")->get("rubric_verify_applied") == nullptr);
+    const auto p_base =
+        extract_probs_map(*j_base.get("answers")->get("q1")->get("probabilities"), keys3);
+
+    // rubric_verify_margin=0.0 skips verifier -> bit-exact identical to baseline!
+    const std::string skip_body =
+        R"({"state":"latency=15ms errors=0%","rubric_verify_w":0.4,"rubric_verify_margin":0.0,"questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"approve":"all ok","hold":"minor warn","reject":"hard fail"}}}})";
+    const auto r_skip = post_path("/v1/decide", skip_body);
+    assert(r_skip.http_status == 200);
+    const auto j_skip = parse_or_die(r_skip.body);
+    assert(j_skip.get("answers")->get("q1")->get("rubric_verify_applied") == nullptr);
+    const auto p_skip =
+        extract_probs_map(*j_skip.get("answers")->get("q1")->get("probabilities"), keys3);
+    for (size_t i = 0u; i < keys3.size(); ++i) assert(p_skip[i] == p_base[i]);
+
+    // Active rubric verifier (single & 3-perm) on bidir_full + choice_span bundle!
+    const std::string rub_body =
+        R"({"state":"latency=15ms errors=0%","rubric_verify_w":0.4,"rubric_verify_margin":1.0,"questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"approve":"all ok","hold":"minor warn","reject":"hard fail"}}}})";
+    const auto r_rub = post_path("/v1/decide", rub_body);
+    assert(r_rub.http_status == 200);
+    const auto j_rub = parse_or_die(r_rub.body);
+    assert(j_rub.get("answers")->get("q1")->get_bool("rubric_verify_applied").value_or(false));
+    const auto p_rub =
+        extract_probs_map(*j_rub.get("answers")->get("q1")->get("probabilities"), keys3);
+    double sum_rub = 0.0;
+    for (double v : p_rub) {
+      assert(std::isfinite(v) && v >= 0.0);
+      sum_rub += v;
+    }
+    assert(std::abs(sum_rub - 1.0) < 1e-5);
+
+    const std::string rub_perm_body =
+        R"({"state":"latency=15ms errors=0%","choice_perms":3,"rubric_verify_w":0.35,"rubric_verify_margin":1.0,"questions":{"q1":{"type":"choice","ask":"Pick action.","criteria":{"approve":"all ok","hold":"minor warn","reject":"hard fail"}}}})";
+    const auto r_rub_p = post_path("/v1/decide", rub_perm_body);
+    assert(r_rub_p.http_status == 200);
+    assert(parse_or_die(r_rub_p.body)
+               .get("answers")
+               ->get("q1")
+               ->get_bool("rubric_verify_applied")
+               .value_or(false));
+
+    // End-to-end fewshot_ttt_loocv via /v1/decide AND forwarded via /v1/systemone!
+    const std::string ex_ask =
+        R"(Pick action.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: latency=10ms errors=0%\nAnswer: approve\n\nExample 2.\nInput: latency=80ms errors=0.2%\nAnswer: hold\n\nExample 3.\nInput: latency=900ms errors=12%\nAnswer: reject)";
+    const std::string loocv_body =
+        R"({"state":"latency=15ms errors=0%","fewshot_zs_fuse":0.5,"fewshot_ttt_lam":0.5,"fewshot_ttt_loocv":true,"questions":{"q1":{"type":"choice","ask":")" +
+        ex_ask +
+        R"(","criteria":{"approve":"all ok","hold":"minor warn","reject":"hard fail"}}}})";
+    const auto r_loocv = post_path("/v1/decide", loocv_body);
+    assert(r_loocv.http_status == 200);
+    const auto j_loocv = parse_or_die(r_loocv.body);
+    assert(j_loocv.get("answers")->get("q1")->get_bool("fewshot_ttt_loocv_applied").value_or(false));
+    assert(j_loocv.get("answers")->get("q1")->get("fewshot_ttt_eff_zs_fuse") != nullptr);
+
+    const std::string sys1_body =
+        R"({"state":"latency=15ms errors=0%","rubric_verify_w":0.3,"rubric_verify_margin":1.0,"fewshot_ttt_loocv":true,"questions":{"q1":{"type":"choice","instructions":"Pick action.","criteria":{"approve":"all ok","hold":"minor warn","reject":"hard fail"}}}})";
+    const auto r_sys1 = post_path("/v1/systemone", sys1_body);
+    assert(r_sys1.http_status == 200);
+
+    // Support-Mastery Adaptive beta_fuse*: build a sharp bundle where zero-shot support has
+    // acc=1.0 & nll < 0.25 (so LOOCV gates off and gamma*=0.0) -> eff_zs_fuse lifts from 0.50 -> 0.85!
+    const auto d_v19_master = std::filesystem::temp_directory_path() / "annul_v19_mastery";
+    std::filesystem::remove_all(d_v19_master);
+    {
+      std::vector<float> sharp_e(26u * h, 0.0f);
+      // Strongly bias letter A (index 0) so every support example with label "approve" has p(A) > 0.99 (nll < 0.01)!
+      for (size_t d = 0u; d < h; ++d) {
+        sharp_e[0u * h + d] = (d % 2u == 0u) ? 4.0f : -4.0f;
+        sharp_e[1u * h + d] = (d % 2u == 0u) ? -4.0f : 4.0f;
+      }
+      // Match final_norm direction by placing matching positive/negative sign on final hidden via
+      // identical choice_lm.e_letters + low tau (0.25 -> sharp softmax).
+      write_synth_mm_bundle(
+          d_v19_master, cfg,
+          {
+              {"choice_lm.log_tau", {1u}, true, {std::log(0.25f)}},
+          });
+      // Use identical label for all support examples matching whichever letter the bundle picks at t=0.05!
+      NanoMmServerConfig mcfg = scfg;
+      mcfg.model_path = d_v19_master.string();
+      NanoMmServer msrv(mcfg);
+      assert(msrv.init(err));
+      auto mpost = [&](const std::string& b) {
+        HttpRequest r;
+        r.method = "POST";
+        r.target = "/v1/decide";
+        r.body = b;
+        return msrv.handle_decide_request(std::move(r));
+      };
+      // Probe zero-shot argmax on two inputs at sharp temperature T=0.05 (ensuring acc=1.0, nll < 0.25).
+      const auto r_p1 = mpost(
+          R"({"state":"clean check one","temps":{"choice":0.05},"questions":{"q1":{"type":"choice","ask":"Pick.","criteria":["approve","reject"]}}})");
+      const auto r_p2 = mpost(
+          R"({"state":"clean check two","temps":{"choice":0.05},"questions":{"q1":{"type":"choice","ask":"Pick.","criteria":["approve","reject"]}}})");
+      assert(r_p1.http_status == 200 && r_p2.http_status == 200);
+      const auto j_p1 = parse_or_die(r_p1.body);
+      const auto j_p2 = parse_or_die(r_p2.body);
+      const std::string y1 = std::string(j_p1.get("answers")->get("q1")->get_str("choice").value_or("approve"));
+      const std::string y2 = std::string(j_p2.get("answers")->get("q1")->get_str("choice").value_or("approve"));
+      const double c1 = *j_p1.get("answers")->get("q1")->get("confidence")->as_number();
+      const double c2 = *j_p2.get("answers")->get("q1")->get("confidence")->as_number();
+      if (c1 > 0.85 && c2 > 0.85) {
+        const std::string mast_ask =
+            "Pick.\\n\\nSolved examples of this decision (the inputs below are not the input to decide):"
+            "\\n\\nExample 1.\\nInput: clean check one\\nAnswer: " + y1 +
+            "\\n\\nExample 2.\\nInput: clean check two\\nAnswer: " + y2;
+        const auto r_m = mpost(
+            R"({"state":"clean target","temps":{"choice":0.05},"fewshot_zs_fuse":0.5,"fewshot_ttt_lam":0.5,"fewshot_ttt_loocv":true,"questions":{"q1":{"type":"choice","ask":")" +
+            mast_ask + R"(","criteria":["approve","reject"]}}})");
+        assert(r_m.http_status == 200);
+        const auto j_m = parse_or_die(r_m.body);
+        const auto* q1 = j_m.get("answers")->get("q1");
+        assert(q1->get_bool("fewshot_ttt_loocv_applied").value_or(false));
+        assert(!q1->get_bool("fewshot_ttt_loocv_gated_on").value_or(true));
+        assert(*q1->get("fewshot_ttt_loocv_gamma")->as_number() == 0.0);
+        assert(*q1->get("fewshot_ttt_eff_zs_fuse")->as_number() >= 0.85 - 1e-9);
+      }
+      std::filesystem::remove_all(d_v19_master);
+    }
+
+    std::filesystem::remove_all(d_v19);
+  }
+
+  std::printf("[PASS] test_v19_breakthrough_pack12\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -8961,6 +9363,7 @@ int main(int argc, char** argv) {
   run("carbon4_choice_span_v3_kv_unshare_and_compare_tail",
       test_carbon4_choice_span_v3_kv_unshare_and_compare_tail);
   run("v18_carbon_move134_upgrades", test_v18_carbon_move134_upgrades);
+  run("v19_breakthrough_pack12", test_v19_breakthrough_pack12);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

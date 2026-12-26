@@ -90,6 +90,7 @@ class Gemma4CudaRuntime {
     k_engram_gate_ = opt("gemma4_engram_gate_f32");
     k_engram_v3_gate_ = opt("gemma4_engram_v3_gate_sconv_f32");
     k_vision_attn_ = opt("gemma4_vision_attn_tiled_f32");
+    k_softcap_ = opt("gemma4_softcap_f32");
 
     info_.device_name = rt_->device_name();
     info_.is_discrete = true;
@@ -123,6 +124,7 @@ class Gemma4CudaRuntime {
     k_elem_ = nullptr;
     k_kv_write_ = nullptr;
     k_vision_attn_ = nullptr;
+    k_softcap_ = nullptr;
     info_ = DeviceInfo{};
   }
 
@@ -130,6 +132,10 @@ class Gemma4CudaRuntime {
   [[nodiscard]] bool has_layout_ops() const noexcept { return k_layout_ops_ != nullptr; }
   [[nodiscard]] bool has_engram_gate() const noexcept { return k_engram_gate_ != nullptr; }
   [[nodiscard]] bool has_engram_v3_gate() const noexcept { return k_engram_v3_gate_ != nullptr; }
+  [[nodiscard]] bool has_softcap() const noexcept { return k_softcap_ != nullptr; }
+  [[nodiscard]] size_t query_free_vram_bytes() const noexcept {
+    return (initialized_ && rt_) ? rt_->query_free_vram_bytes() : 0u;
+  }
   [[nodiscard]] const DeviceInfo& device_info() const noexcept { return info_; }
 
   [[nodiscard]] bool alloc_buffer(uint64_t bytes,
@@ -420,6 +426,21 @@ class Gemma4CudaRuntime {
     const uint32_t gx = (count + 255u) / 256u;
     void* args[] = {&p_a, &p_b, &p_o, &count, &m, &p0, &p1};
     return rt_->launch_raw(*k_elem_, gx, 1u, 1u, 256u, 1u, 1u, args, err);
+  }
+
+  [[nodiscard]] bool dispatch_softcap(const Buffer& data_f32,
+                                      uint32_t count,
+                                      float cap,
+                                      std::string& err) {
+    if (count == 0u || cap <= 0.0f) return true;
+    if (!k_softcap_) {
+      err = "Gemma4CudaRuntime: missing gemma4_softcap_f32 in cubin";
+      return false;
+    }
+    uint64_t p_d = dptr(data_f32);
+    const uint32_t gx = (count + 255u) / 256u;
+    void* args[] = {&p_d, &count, &cap};
+    return rt_->launch_raw(*k_softcap_, gx, 1u, 1u, 256u, 1u, 1u, args, err);
   }
 
   [[nodiscard]] bool dispatch_kv_write_fp16(const Buffer& k_f32,
@@ -873,6 +894,7 @@ class Gemma4CudaRuntime {
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_elem_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_kv_write_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_vision_attn_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_softcap_ = nullptr;
   mutable std::mutex alloc_mu_;
   std::mutex mm_mu_;
   std::unordered_map<const uint8_t*, CachedMmWeight> mm_weight_cache_;

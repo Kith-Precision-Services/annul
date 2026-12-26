@@ -317,6 +317,9 @@ class Gemma4Engine {
 #endif
 #if ANNUL_HAS_GEMMA4_GPU_RT
     if (gpu_rt_) {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      free_cuda_lm_buffers_locked();
+#endif
       free_vk_tail_ws_locked();
       for (auto& vbuf : vk_allocs_) {
         if (vbuf.valid()) gpu_rt_.free_buffer(vbuf);
@@ -1403,6 +1406,9 @@ class Gemma4Engine {
   [[nodiscard]] Gemma4BackendKind active_backend() const noexcept { return active_backend_; }
   [[nodiscard]] bool has_choice_lm() const noexcept { return has_choice_lm_; }
   [[nodiscard]] size_t choice_e_letters_rows() const noexcept { return choice_e_letters_rows_; }
+  [[nodiscard]] const std::vector<float>& choice_e_letters() const noexcept {
+    return choice_e_letters_;
+  }
   [[nodiscard]] bool has_choice_span() const noexcept { return choice_span_.active; }
   [[nodiscard]] bool has_choice_span_xopt() const noexcept {
     return choice_span_.active && choice_span_.xopt_active;
@@ -2039,6 +2045,10 @@ class Gemma4Engine {
 
     // Fallback for Metal / CUDA backends: exact checkpoint + sequential eval + restore.
     const auto cp = save_seal_checkpoint(slot, 0u);
+    if (cp.seq_len > 0 && cp.swa_ring_backups.empty()) {
+      err = "Gemma4Engine: failed to snapshot SWA ring checkpoint for shared-prefix tail batch";
+      return false;
+    }
     for (size_t q = 0; q < n_tails; ++q) {
       if ((cancel_flag && *cancel_flag) || (cancel_cb && cancel_cb())) {
         std::string rerr;
@@ -7410,6 +7420,143 @@ class Gemma4Engine {
     }
 #endif
 
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (active_backend_ == Gemma4BackendKind::Cuda && gpu_rt_.is_cuda() &&
+        embed_tokens_tv_->dtype == Gemma4TensorDtype::BF16) {
+      std::lock_guard<std::mutex> lm_lk(cuda_lm_mu_);
+      if (!cuda_lm_init_attempted_) {
+        cuda_lm_init_attempted_ = true;
+        const uint64_t embed_bytes =
+            static_cast<uint64_t>(vocab) * static_cast<uint64_t>(h) * sizeof(uint16_t);
+        const uint64_t hidden_bytes = static_cast<uint64_t>(h) * sizeof(float);
+        bool force_tiled = false;
+        uint64_t headroom_bytes = 1536ull * 1024ull * 1024ull;  // 1.5 GiB headroom (6x A100-40G safe)
+        if (const char* env_res = std::getenv("ANNUL_CUDA_LM_HEAD_RESIDENT")) {
+          if (std::string_view(env_res) == "0") {
+            force_tiled = true;
+          } else if (std::string_view(env_res) == "1") {
+            headroom_bytes = 256ull * 1024ull * 1024ull;
+          }
+        }
+        const size_t free_vram = gpu_rt_.query_free_vram_bytes();
+        const uint64_t resident_need =
+            embed_bytes + hidden_bytes + static_cast<uint64_t>(vocab) * sizeof(float);
+        std::string lerr;
+        if (!force_tiled && free_vram >= resident_need + headroom_bytes) {
+          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          if (gpu_rt_->alloc_buffer(embed_bytes, false, cuda_lm_embed_, lerr) &&
+              gpu_rt_->alloc_buffer(hidden_bytes, false, cuda_lm_hidden_, lerr) &&
+              gpu_rt_->alloc_buffer(static_cast<uint64_t>(vocab) * sizeof(float), false,
+                                    cuda_lm_logits_, lerr) &&
+              gpu_rt_->upload(cuda_lm_embed_, embed_tokens_tv_->data, embed_bytes, 0u, lerr)) {
+            cuda_lm_resident_ = true;
+          } else {
+            free_cuda_lm_buffers_locked();
+            cuda_lm_init_attempted_ = true;
+          }
+        }
+        if (!cuda_lm_resident_) {
+          const uint64_t tile_bytes_cu =
+              static_cast<uint64_t>(tile_rows) * static_cast<uint64_t>(h) * sizeof(uint16_t);
+          const uint64_t tile_logits_bytes = static_cast<uint64_t>(tile_rows) * sizeof(float);
+          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          if (!gpu_rt_->alloc_buffer(tile_bytes_cu, false, cuda_lm_tile_, lerr) ||
+              !gpu_rt_->alloc_buffer(hidden_bytes, false, cuda_lm_hidden_, lerr) ||
+              !gpu_rt_->alloc_buffer(tile_logits_bytes, false, cuda_lm_logits_, lerr)) {
+            free_cuda_lm_buffers_locked();
+            cuda_lm_init_attempted_ = true;
+          }
+        }
+      }
+
+      using kps::keel::gemma4_vulkan::GemmDtype;
+      if (cuda_lm_resident_) {
+        bool gpu_softcapped = false;
+        {
+          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          if (!gpu_rt_->upload(cuda_lm_hidden_, hidden_f32,
+                               static_cast<uint64_t>(h) * sizeof(float), 0u, err) ||
+              !gpu_rt_->dispatch_gemm(cuda_lm_embed_, cuda_lm_hidden_, nullptr, cuda_lm_logits_,
+                                      vocab, static_cast<uint32_t>(h), 1u, GemmDtype::BF16,
+                                      vocab, err)) {
+            return false;
+          }
+          if (cap > 0.0f && gpu_rt_.has_softcap()) {
+            if (!gpu_rt_->dispatch_softcap(cuda_lm_logits_, vocab, cap, err)) return false;
+            gpu_softcapped = true;
+          }
+          if (!gpu_rt_->download(out_logits.data(), cuda_lm_logits_,
+                                 static_cast<uint64_t>(vocab) * sizeof(float), 0u, err)) {
+            return false;
+          }
+        }
+        if (cap > 0.0f && !gpu_softcapped) {
+          for (uint32_t v = 0u; v < vocab; ++v) {
+            out_logits[v] = cap * std::tanh(out_logits[v] / cap);
+          }
+        }
+        out_argmax = 0;
+        float best_v = out_logits[0];
+        for (uint32_t v = 1u; v < vocab; ++v) {
+          if (out_logits[v] > best_v) {
+            best_v = out_logits[v];
+            out_argmax = static_cast<int32_t>(v);
+          }
+        }
+        return true;
+      }
+
+      if (cuda_lm_tile_.valid() && cuda_lm_hidden_.valid() && cuda_lm_logits_.valid()) {
+        bool gpu_softcapped = false;
+        {
+          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          if (!gpu_rt_->upload(cuda_lm_hidden_, hidden_f32,
+                               static_cast<uint64_t>(h) * sizeof(float), 0u, err)) {
+            return false;
+          }
+          const bool use_gpu_sc = (cap > 0.0f && gpu_rt_.has_softcap());
+          gpu_softcapped = use_gpu_sc;
+          for (uint32_t v0 = 0u; v0 < vocab; v0 += static_cast<uint32_t>(tile_rows)) {
+            const uint32_t cur_rows =
+                std::min<uint32_t>(static_cast<uint32_t>(tile_rows), vocab - v0);
+            const size_t src_off =
+                static_cast<size_t>(v0) * static_cast<size_t>(h) * sizeof(uint16_t);
+            const uint64_t cur_bytes =
+                static_cast<uint64_t>(cur_rows) * static_cast<uint64_t>(h) * sizeof(uint16_t);
+            if (!gpu_rt_->upload(cuda_lm_tile_, embed_tokens_tv_->data + src_off, cur_bytes, 0u,
+                                 err) ||
+                !gpu_rt_->dispatch_gemm(cuda_lm_tile_, cuda_lm_hidden_, nullptr, cuda_lm_logits_,
+                                        cur_rows, static_cast<uint32_t>(h), 1u, GemmDtype::BF16,
+                                        cur_rows, err)) {
+              return false;
+            }
+            if (use_gpu_sc && !gpu_rt_->dispatch_softcap(cuda_lm_logits_, cur_rows, cap, err)) {
+              return false;
+            }
+            if (!gpu_rt_->download(out_logits.data() + v0, cuda_lm_logits_,
+                                   static_cast<uint64_t>(cur_rows) * sizeof(float), 0u, err)) {
+              return false;
+            }
+          }
+        }
+        if (cap > 0.0f && !gpu_softcapped) {
+          for (uint32_t v = 0u; v < vocab; ++v) {
+            out_logits[v] = cap * std::tanh(out_logits[v] / cap);
+          }
+        }
+        out_argmax = 0;
+        float best_v = out_logits[0];
+        for (uint32_t v = 1u; v < vocab; ++v) {
+          if (out_logits[v] > best_v) {
+            best_v = out_logits[v];
+            out_argmax = static_cast<int32_t>(v);
+          }
+        }
+        return true;
+      }
+    }
+#endif
+
     // CPU tiled lm_head directly reading host-mmap'd embed_tokens.
     std::vector<float> row_buf(static_cast<size_t>(h));
     for (uint32_t v0 = 0u; v0 < vocab; v0 += static_cast<uint32_t>(tile_rows)) {
@@ -7549,6 +7696,25 @@ class Gemma4Engine {
 #else
       return false;
 #endif
+    }
+    [[nodiscard]] bool is_cuda() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      return cu != nullptr;
+#else
+      return false;
+#endif
+    }
+    [[nodiscard]] bool has_softcap() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->has_softcap();
+#endif
+      return false;
+    }
+    [[nodiscard]] size_t query_free_vram_bytes() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->query_free_vram_bytes();
+#endif
+      return 0u;
     }
     [[nodiscard]] bool has_layout_ops() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
@@ -7770,8 +7936,40 @@ class Gemma4Engine {
 #endif
       return false;
     }
+    template <typename... Args>
+    bool dispatch_softcap(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_softcap(std::forward<Args>(a)...);
+#else
+      ((void)a, ...);
+#endif
+      return false;
+    }
   };
   mutable GpuRuntimeProxy gpu_rt_;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  void free_cuda_lm_buffers_locked() noexcept {
+    if (gpu_rt_) {
+      if (cuda_lm_embed_.valid()) gpu_rt_.free_buffer(cuda_lm_embed_);
+      if (cuda_lm_tile_.valid()) gpu_rt_.free_buffer(cuda_lm_tile_);
+      if (cuda_lm_hidden_.valid()) gpu_rt_.free_buffer(cuda_lm_hidden_);
+      if (cuda_lm_logits_.valid()) gpu_rt_.free_buffer(cuda_lm_logits_);
+    }
+    cuda_lm_embed_ = {};
+    cuda_lm_tile_ = {};
+    cuda_lm_hidden_ = {};
+    cuda_lm_logits_ = {};
+    cuda_lm_resident_ = false;
+    cuda_lm_init_attempted_ = false;
+  }
+  mutable std::mutex cuda_lm_mu_;
+  bool cuda_lm_init_attempted_ = false;
+  bool cuda_lm_resident_ = false;
+  kps::keel::gemma4_vulkan::VulkanBuffer cuda_lm_embed_{};
+  kps::keel::gemma4_vulkan::VulkanBuffer cuda_lm_tile_{};
+  kps::keel::gemma4_vulkan::VulkanBuffer cuda_lm_hidden_{};
+  kps::keel::gemma4_vulkan::VulkanBuffer cuda_lm_logits_{};
+#endif
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
   std::unique_ptr<kps::keel::gemma4_vulkan::Gemma4VulkanRuntime> owned_vulkan_rt_;
 #endif

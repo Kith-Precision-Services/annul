@@ -113,6 +113,10 @@ void print_usage(const char* argv0) {
       << "  --fewshot-ttt-ridge-l14        Concatenate pre-collapse L14 mean hidden state with L34 in Kernel Ridge\n"
       << "  --fewshot-ttt-sym              Symmetric 2-perm (fwd+rev) TTT-Support evaluation (default: off)\n"
       << "  --no-fewshot-ttt-sym           Disable symmetric 2-perm TTT-Support evaluation (single shift=0 pass)\n"
+      << "  --fewshot-ttt-loocv            Closed-form Golub-Heath-Wahba LOOCV TTT gating + L34_perp + adaptive beta_fuse (default: off)\n"
+      << "  --no-fewshot-ttt-loocv         Disable LOOCV TTT gating (annul_v18b parity)\n"
+      << "  --rubric-verify-w <f64>        Blend weight in [0.0, 1.0] on State-Last K-tail binary rubric verifier (default: 0.0, off)\n"
+      << "  --rubric-verify-margin <f64>   Run rubric verifier when top1-top2 < margin, in [0.0, 1.0] (default: 1.0)\n"
       << "  --hoist-letters                Bind letter prefixes (A) <key>) & option-order sort on hoisted few-shot examples (default: off)\n"
       << "  --no-hoist-letters             Keep canonical unlettered hoisted few-shot examples (annul_v17 parity)\n"
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
@@ -473,6 +477,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.fewshot_ttt_sym = true;
     } else if (arg == "--no-fewshot-ttt-sym") {
       opts.srv.fewshot_ttt_sym = false;
+    } else if (arg == "--fewshot-ttt-loocv") {
+      opts.srv.fewshot_ttt_loocv = true;
+    } else if (arg == "--no-fewshot-ttt-loocv") {
+      opts.srv.fewshot_ttt_loocv = false;
+    } else if (arg == "--rubric-verify-w") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --rubric-verify-w (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.rubric_verify_w = d;
+    } else if (arg == "--rubric-verify-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --rubric-verify-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.rubric_verify_margin = d;
     } else if (arg == "--hoist-letters") {
       opts.srv.hoist_letters = true;
     } else if (arg == "--no-hoist-letters") {

@@ -489,14 +489,61 @@ inline std::string ascii_lower_w2(std::string_view s) {
   return pieces;
 }
 
-// Extract flat `[T * 4]` `f32` numeric features from token IDs + `TokenizerTable`.
+inline constexpr std::string_view kXvalTargetSplitMarker = "Now decide this input:\n";
+
+// Target-scoped `xval_num.v1` extraction: when `explicit_target_start > 0` or the hoisted
+// few-shot split marker `"Now decide this input:\n"` is present in the concatenated prompt,
+// computes numeric rank/median strictly on `[target_start .. T)` and leaves prefix tokens
+// `[0 .. target_start)` exact `0.0f` so worked-example numbers never warp target numeric ranks.
+// On zero-shot prompts (no marker and `explicit_target_start == 0`), bit-exact identical to
+// `extract_xval_num_features_from_pieces`.
+[[nodiscard]] inline std::vector<float> extract_xval_num_features_from_pieces_scoped(
+    const std::vector<std::pair<bool, std::string>>& pieces,
+    size_t explicit_target_start = 0u) {
+  const size_t t = pieces.size();
+  if (t == 0u) return {};
+
+  size_t target_start = explicit_target_start;
+  if (target_start == 0u) {
+    std::string concat;
+    std::vector<std::pair<size_t, size_t>> tok_ranges;
+    build_concat_and_token_ranges(pieces, concat, tok_ranges);
+    const size_t m_pos = concat.rfind(kXvalTargetSplitMarker);
+    if (m_pos == std::string::npos) {
+      return extract_xval_num_features_from_pieces(pieces);
+    }
+    const size_t target_byte_start = m_pos + kXvalTargetSplitMarker.size();
+    target_start = t;
+    for (size_t ti = 0u; ti < t; ++ti) {
+      if (tok_ranges[ti].second > target_byte_start) {
+        target_start = ti;
+        break;
+      }
+    }
+  }
+  if (target_start == 0u) {
+    return extract_xval_num_features_from_pieces(pieces);
+  }
+  std::vector<float> out(t * static_cast<size_t>(kXvalNumFeats), 0.0f);
+  if (target_start >= t) return out;
+  std::vector<std::pair<bool, std::string>> target_pieces(
+      pieces.begin() + static_cast<std::ptrdiff_t>(target_start), pieces.end());
+  const auto sub = extract_xval_num_features_from_pieces(target_pieces);
+  std::copy(sub.begin(), sub.end(),
+            out.begin() + static_cast<std::ptrdiff_t>(target_start * static_cast<size_t>(kXvalNumFeats)));
+  return out;
+}
+
+// Extract flat `[T * 4]` `f32` numeric features from token IDs + `TokenizerTable`
+// (target-scoped whenever `"Now decide this input:\n"` or `explicit_target_start > 0` is present).
 [[nodiscard]] inline std::vector<float> extract_xval_num_features_from_tokenizer(
     const kps::keel::TokenizerTable& tok,
     const uint32_t* token_ids,
     size_t n_tokens,
-    const float* const* mm_embeds = nullptr) {
-  return extract_xval_num_features_from_pieces(
-      token_ids_to_pieces(tok, token_ids, n_tokens, mm_embeds));
+    const float* const* mm_embeds = nullptr,
+    size_t explicit_target_start = 0u) {
+  return extract_xval_num_features_from_pieces_scoped(
+      token_ids_to_pieces(tok, token_ids, n_tokens, mm_embeds), explicit_target_start);
 }
 
 // Map UTF-8 byte spans inside `concat` to non-empty token spans `[start_k, end_k)`.

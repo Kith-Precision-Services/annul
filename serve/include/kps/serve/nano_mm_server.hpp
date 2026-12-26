@@ -529,6 +529,9 @@ struct NanoMmServerConfig {
   double fewshot_ttt_alpha{1.0};
   bool fewshot_ttt_ridge_l14{false};
   bool fewshot_ttt_sym{false};
+  bool fewshot_ttt_loocv{false};
+  double rubric_verify_w{0.0};
+  double rubric_verify_margin{1.0};
   bool hoist_letters{false};
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   bool audio_event_sidecar{false};
@@ -626,6 +629,16 @@ class NanoMmServer {
     }
     if (!std::isfinite(cfg_.fewshot_ttt_alpha) || cfg_.fewshot_ttt_alpha < 0.0) {
       err = "NanoMmServer: fewshot_ttt_alpha must be finite and >= 0.0";
+      return false;
+    }
+    if (!std::isfinite(cfg_.rubric_verify_w) || cfg_.rubric_verify_w < 0.0 ||
+        cfg_.rubric_verify_w > 1.0) {
+      err = "NanoMmServer: rubric_verify_w must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.rubric_verify_margin) || cfg_.rubric_verify_margin < 0.0 ||
+        cfg_.rubric_verify_margin > 1.0) {
+      err = "NanoMmServer: rubric_verify_margin must be in [0.0, 1.0]";
       return false;
     }
 
@@ -966,6 +979,9 @@ class NanoMmServer {
     out += ",\"fewshot_ttt_alpha\":" + json_double(cfg_.fewshot_ttt_alpha);
     out += ",\"fewshot_ttt_ridge_l14\":" + std::string(cfg_.fewshot_ttt_ridge_l14 ? "true" : "false");
     out += ",\"fewshot_ttt_sym\":" + std::string(cfg_.fewshot_ttt_sym ? "true" : "false");
+    out += ",\"fewshot_ttt_loocv\":" + std::string(cfg_.fewshot_ttt_loocv ? "true" : "false");
+    out += ",\"rubric_verify_w\":" + json_double(cfg_.rubric_verify_w);
+    out += ",\"rubric_verify_margin\":" + json_double(cfg_.rubric_verify_margin);
     out += ",\"hoist_letters\":" + std::string(cfg_.hoist_letters ? "true" : "false");
     out += ",\"bidirectional_full\":" +
            std::string(engine_.arch().bidirectional_full ? "true" : "false");
@@ -2098,6 +2114,491 @@ class NanoMmServer {
     write_normed(target_l14, mean14, out_target.data());
     write_normed(target_l34, mean34, out_target.data() + d14);
     return true;
+  }
+
+  // Two-pass Modified Gram-Schmidt orthonormalization of the active K rows of `choice_e_letters`
+  // into Q_E in R^{K' x H} (K' <= K <= 10).
+  static std::vector<std::vector<double>> orthonormalize_choice_subspace(
+      const std::vector<float>& e_letters,
+      size_t num_active_rows,
+      size_t h_dim) {
+    std::vector<std::vector<double>> basis;
+    if (h_dim == 0u || num_active_rows == 0u || e_letters.size() < h_dim) return basis;
+    const size_t avail_rows = e_letters.size() / h_dim;
+    const size_t k_rows = std::min(num_active_rows, avail_rows);
+    basis.reserve(k_rows);
+    for (size_t r = 0u; r < k_rows; ++r) {
+      std::vector<double> v(h_dim, 0.0);
+      const float* src = e_letters.data() + r * h_dim;
+      bool finite_ok = true;
+      for (size_t d = 0u; d < h_dim; ++d) {
+        if (!std::isfinite(src[d])) {
+          finite_ok = false;
+          break;
+        }
+        v[d] = static_cast<double>(src[d]);
+      }
+      if (!finite_ok) continue;
+      for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& q : basis) {
+          double dot = 0.0;
+          for (size_t d = 0u; d < h_dim; ++d) dot += q[d] * v[d];
+          for (size_t d = 0u; d < h_dim; ++d) v[d] -= dot * q[d];
+        }
+      }
+      double n2 = 0.0;
+      for (double x : v) n2 += x * x;
+      const double n = std::sqrt(n2);
+      if (std::isfinite(n) && n > 1e-12) {
+        const double inv_n = 1.0 / n;
+        for (double& x : v) x *= inv_n;
+        basis.push_back(std::move(v));
+      }
+    }
+    return basis;
+  }
+
+  // Project out the predicted-letter collapse subspace: h_perp = h - Q_E^T (Q_E h).
+  static std::vector<float> project_out_subspace(
+      const std::vector<float>& h,
+      const std::vector<std::vector<double>>& basis) {
+    if (basis.empty() || h.empty()) return h;
+    const size_t h_dim = h.size();
+    std::vector<double> v(h_dim, 0.0);
+    for (size_t d = 0u; d < h_dim; ++d) v[d] = static_cast<double>(h[d]);
+    for (const auto& q : basis) {
+      if (q.size() != h_dim) continue;
+      double dot = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) dot += q[d] * v[d];
+      for (size_t d = 0u; d < h_dim; ++d) v[d] -= dot * q[d];
+    }
+    std::vector<float> out(h_dim, 0.0f);
+    for (size_t d = 0u; d < h_dim; ++d) out[d] = static_cast<float>(v[d]);
+    return out;
+  }
+
+  // Build centered L2-normalized Gram matrix G [M x M] and target kernel k [M].
+  static bool build_centered_l2_gram_and_target(
+      const std::vector<std::vector<float>>& support_h,
+      const std::vector<float>& target_h,
+      bool task_mean_center,
+      std::vector<double>& out_G,
+      std::vector<double>& out_k) {
+    out_G.clear();
+    out_k.clear();
+    const size_t m_cnt = support_h.size();
+    if (m_cnt == 0u || m_cnt > kKernelRidgeMaxSupport || target_h.empty()) return false;
+    const size_t h_dim = target_h.size();
+    for (float v : target_h) {
+      if (!std::isfinite(v)) return false;
+    }
+    for (const auto& row : support_h) {
+      if (row.size() != h_dim) return false;
+      for (float v : row) {
+        if (!std::isfinite(v)) return false;
+      }
+    }
+    std::vector<double> mean(h_dim, 0.0);
+    for (const auto& row : support_h) {
+      for (size_t d = 0u; d < h_dim; ++d) mean[d] += static_cast<double>(row[d]);
+    }
+    if (task_mean_center) {
+      for (size_t d = 0u; d < h_dim; ++d) mean[d] += static_cast<double>(target_h[d]);
+    }
+    const double inv_n = 1.0 / static_cast<double>(task_mean_center ? (m_cnt + 1u) : m_cnt);
+    for (double& x : mean) x *= inv_n;
+
+    auto center_norm = [&](const std::vector<float>& raw, std::vector<double>& dst) {
+      dst.resize(h_dim);
+      double norm2 = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) {
+        const double c = static_cast<double>(raw[d]) - mean[d];
+        dst[d] = c;
+        norm2 += c * c;
+      }
+      const double inv_l = 1.0 / (std::sqrt(norm2) + 1e-6);
+      for (double& x : dst) x *= inv_l;
+    };
+    std::vector<std::vector<double>> u_supp(m_cnt);
+    for (size_t m = 0u; m < m_cnt; ++m) center_norm(support_h[m], u_supp[m]);
+    std::vector<double> u_tgt;
+    center_norm(target_h, u_tgt);
+
+    out_G.assign(m_cnt * m_cnt, 0.0);
+    for (size_t i = 0u; i < m_cnt; ++i) {
+      for (size_t j = i; j < m_cnt; ++j) {
+        double dot = 0.0;
+        for (size_t d = 0u; d < h_dim; ++d) dot += u_supp[i][d] * u_supp[j][d];
+        out_G[i * m_cnt + j] = dot;
+        out_G[j * m_cnt + i] = dot;
+      }
+    }
+    out_k.assign(m_cnt, 0.0);
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      double dot = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) dot += u_tgt[d] * u_supp[m][d];
+      out_k[m] = dot;
+    }
+    return true;
+  }
+
+  // Solve dense linear system A * X = B in-place via Gaussian elimination with partial pivoting.
+  // A is [m x m], B is [m x n_rhs] row-major (overwritten with X).
+  static bool solve_dense_linear_f64(
+      std::vector<double>& a,
+      std::vector<double>& b,
+      size_t m,
+      size_t n_rhs) {
+    if (m == 0u || n_rhs == 0u || a.size() != m * m || b.size() != m * n_rhs) return false;
+    for (size_t col = 0u; col < m; ++col) {
+      size_t piv = col;
+      double piv_abs = std::abs(a[col * m + col]);
+      for (size_t row = col + 1u; row < m; ++row) {
+        const double cand = std::abs(a[row * m + col]);
+        if (cand > piv_abs) {
+          piv_abs = cand;
+          piv = row;
+        }
+      }
+      if (!std::isfinite(piv_abs) || piv_abs < 1e-12) return false;
+      if (piv != col) {
+        for (size_t k = col; k < m; ++k) std::swap(a[col * m + k], a[piv * m + k]);
+        for (size_t c = 0u; c < n_rhs; ++c) std::swap(b[col * n_rhs + c], b[piv * n_rhs + c]);
+      }
+      const double diag = a[col * m + col];
+      for (size_t row = col + 1u; row < m; ++row) {
+        const double factor = a[row * m + col] / diag;
+        a[row * m + col] = 0.0;
+        for (size_t k = col + 1u; k < m; ++k) a[row * m + k] -= factor * a[col * m + k];
+        for (size_t c = 0u; c < n_rhs; ++c) b[row * n_rhs + c] -= factor * b[col * n_rhs + c];
+      }
+    }
+    for (size_t rev = m; rev > 0u; --rev) {
+      const size_t row = rev - 1u;
+      const double diag = a[row * m + row];
+      for (size_t c = 0u; c < n_rhs; ++c) {
+        double sum = b[row * n_rhs + c];
+        for (size_t k = row + 1u; k < m; ++k) sum -= a[row * m + k] * b[k * n_rhs + c];
+        const double val = sum / diag;
+        if (!std::isfinite(val)) return false;
+        b[row * n_rhs + c] = val;
+      }
+    }
+    return true;
+  }
+
+  struct LoocvTttResult {
+    bool gated_on{false};
+    double alpha_star{0.0};
+    double gamma_star{0.0};
+    double w14_star{0.0};
+    double mu_star{0.25};
+    double l0_nll{0.0};
+    double best_loo{0.0};
+    double acc_supp_zs{0.0};
+    std::vector<double> b_star;
+    std::vector<double> delta_target;
+  };
+
+  // Exact Closed-Form Golub-Heath-Wahba LOOCV Per-Task TTT Gating over:
+  //   alpha in {0.0, 0.5, 1.0}, gamma in {0.0, 0.75, 1.5, 3.0},
+  //   w14 in {0.0, 0.5, 1.0} (if G14 available else {0.0}), mu in {0.25, 1.0}.
+  // Strict Gate: forces (alpha*=0, gamma*=0) unless min L_loo < L_loo(0,0) - 0.01.
+  static LoocvTttResult solve_ttt_loocv(
+      const std::vector<std::vector<double>>& z_supp,
+      const std::vector<size_t>& y_supp,
+      size_t num_classes,
+      double lam,
+      const std::vector<double>& g34p,
+      const std::vector<double>& k34p,
+      const std::vector<double>& g14 = {},
+      const std::vector<double>& k14 = {}) {
+    LoocvTttResult res;
+    res.b_star.assign(num_classes, 0.0);
+    res.delta_target.assign(num_classes, 0.0);
+    const size_t m_cnt = z_supp.size();
+    if (num_classes == 0u || m_cnt < 2u || y_supp.size() != m_cnt ||
+        !std::isfinite(lam) || lam < 0.0) {
+      return res;
+    }
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      if (z_supp[m].size() != num_classes || y_supp[m] >= num_classes) return res;
+      for (double v : z_supp[m]) {
+        if (!std::isfinite(v)) return res;
+      }
+    }
+
+    // 1. Baseline zero-shot support accuracy & NLL = L_loo(0, 0).
+    size_t correct = 0u;
+    double l0_sum = 0.0;
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      size_t best_c = 0u;
+      for (size_t c = 1u; c < num_classes; ++c) {
+        if (z_supp[m][c] > z_supp[m][best_c]) best_c = c;
+      }
+      if (best_c == y_supp[m]) ++correct;
+      const auto lp = log_softmax_f64(z_supp[m]);
+      l0_sum -= lp[y_supp[m]];
+    }
+    const double inv_m = 1.0 / static_cast<double>(m_cnt);
+    res.acc_supp_zs = static_cast<double>(correct) * inv_m;
+    res.l0_nll = l0_sum * inv_m;
+    res.best_loo = res.l0_nll;
+
+    // 2. Exact LOO convex support bias b*_{-m} for each m = 0..M-1.
+    std::vector<std::vector<double>> b_loo(m_cnt);
+    std::vector<std::vector<double>> z_minus(m_cnt - 1u);
+    std::vector<size_t> y_minus(m_cnt - 1u);
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      size_t dst = 0u;
+      for (size_t j = 0u; j < m_cnt; ++j) {
+        if (j == m) continue;
+        z_minus[dst] = z_supp[j];
+        y_minus[dst] = y_supp[j];
+        ++dst;
+      }
+      b_loo[m] = solve_convex_support_bias(z_minus, y_minus, num_classes, lam);
+    }
+
+    static constexpr std::array<double, 3> kAlphas = {0.0, 0.5, 1.0};
+    static constexpr std::array<double, 4> kGammas = {0.0, 0.75, 1.5, 3.0};
+    static constexpr std::array<double, 2> kMus = {0.25, 1.0};
+
+    const bool has_g34p = (g34p.size() == m_cnt * m_cnt && k34p.size() == m_cnt);
+    const bool has_g14 = (has_g34p && g14.size() == m_cnt * m_cnt && k14.size() == m_cnt);
+    std::vector<double> w14_grid;
+    if (has_g14) {
+      w14_grid = {0.0, 0.5, 1.0};
+    } else {
+      w14_grid = {0.0};
+    }
+
+    // 3. Precompute LOO residual matrix R(alpha)[m, c] = 1[c == y_m] - softmax(z_m + alpha*b_{-m})[c].
+    std::array<std::vector<double>, 3> r_by_alpha;
+    for (size_t ai = 0u; ai < kAlphas.size(); ++ai) {
+      const double a = kAlphas[ai];
+      r_by_alpha[ai].assign(m_cnt * num_classes, 0.0);
+      std::vector<double> z_cal(num_classes, 0.0);
+      for (size_t m = 0u; m < m_cnt; ++m) {
+        for (size_t c = 0u; c < num_classes; ++c) z_cal[c] = z_supp[m][c] + a * b_loo[m][c];
+        const auto p_cal = softmax_f64(z_cal);
+        for (size_t c = 0u; c < num_classes; ++c) {
+          r_by_alpha[ai][m * num_classes + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal[c];
+        }
+      }
+    }
+
+    double best_score = res.l0_nll;
+    double best_alpha = 0.0;
+    double best_gamma = 0.0;
+    double best_w14 = 0.0;
+    double best_mu = 0.25;
+
+    // 4a. Evaluate gamma == 0.0 candidates (pure bias b*_{-m}).
+    std::vector<double> z_eval(num_classes, 0.0);
+    for (size_t ai = 0u; ai < kAlphas.size(); ++ai) {
+      const double a = kAlphas[ai];
+      double nll_sum = 0.0;
+      for (size_t m = 0u; m < m_cnt; ++m) {
+        for (size_t c = 0u; c < num_classes; ++c) z_eval[c] = z_supp[m][c] + a * b_loo[m][c];
+        const auto lp = log_softmax_f64(z_eval);
+        nll_sum -= lp[y_supp[m]];
+      }
+      const double score = nll_sum * inv_m + 0.02 * (a * a);
+      if (score < best_score) {
+        best_score = score;
+        best_alpha = a;
+        best_gamma = 0.0;
+        best_w14 = 0.0;
+        best_mu = 0.25;
+      }
+    }
+
+    // 4b. Evaluate gamma > 0.0 candidates with exact Golub-Heath-Wahba LOO hat matrix H = G (G + mu I)^{-1}.
+    if (has_g34p) {
+      std::vector<double> g_comb(m_cnt * m_cnt, 0.0);
+      std::vector<double> mat_lhs(m_cnt * m_cnt, 0.0);
+      std::vector<double> hat_h(m_cnt * m_cnt, 0.0);
+      std::vector<std::vector<double>> s_loo(m_cnt, std::vector<double>(num_classes, 0.0));
+      for (double w14 : w14_grid) {
+        for (size_t i = 0u; i < m_cnt * m_cnt; ++i) {
+          g_comb[i] = has_g14 ? ((1.0 - w14) * g34p[i] + w14 * g14[i]) : g34p[i];
+        }
+        for (double mu : kMus) {
+          mat_lhs = g_comb;
+          for (size_t m = 0u; m < m_cnt; ++m) mat_lhs[m * m_cnt + m] += mu;
+          hat_h = g_comb;
+          if (!solve_dense_linear_f64(mat_lhs, hat_h, m_cnt, m_cnt)) continue;
+
+          for (size_t ai = 0u; ai < kAlphas.size(); ++ai) {
+            const double a = kAlphas[ai];
+            const auto& r_mat = r_by_alpha[ai];
+            // Exact Golub-Heath-Wahba LOO: s_loo[m] = center(((H R)[m] - H[m,m] R[m]) / max(1 - H[m,m], 1e-6))
+            for (size_t m = 0u; m < m_cnt; ++m) {
+              const double hmm = hat_h[m * m_cnt + m];
+              const double denom = std::max(1.0 - hmm, 1e-6);
+              const double inv_d = 1.0 / denom;
+              double mean_s = 0.0;
+              for (size_t c = 0u; c < num_classes; ++c) {
+                double hr_mc = 0.0;
+                for (size_t j = 0u; j < m_cnt; ++j) {
+                  hr_mc += hat_h[m * m_cnt + j] * r_mat[j * num_classes + c];
+                }
+                const double val = (hr_mc - hmm * r_mat[m * num_classes + c]) * inv_d;
+                s_loo[m][c] = val;
+                mean_s += val;
+              }
+              mean_s /= static_cast<double>(num_classes);
+              for (size_t c = 0u; c < num_classes; ++c) s_loo[m][c] -= mean_s;
+            }
+
+            for (size_t gi = 1u; gi < kGammas.size(); ++gi) {
+              const double gam = kGammas[gi];
+              double nll_sum = 0.0;
+              for (size_t m = 0u; m < m_cnt; ++m) {
+                for (size_t c = 0u; c < num_classes; ++c) {
+                  z_eval[c] = z_supp[m][c] + a * b_loo[m][c] + gam * s_loo[m][c];
+                }
+                const auto lp = log_softmax_f64(z_eval);
+                nll_sum -= lp[y_supp[m]];
+              }
+              const double score = nll_sum * inv_m + 0.02 * (a * a + gam * gam);
+              if (score < best_score) {
+                best_score = score;
+                best_alpha = a;
+                best_gamma = gam;
+                best_w14 = w14;
+                best_mu = mu;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    res.best_loo = best_score;
+    // 5. Strict Gate: only activate if LOOCV strictly beats baseline by > 0.01 nats.
+    if (best_score >= res.l0_nll - 0.01) {
+      res.gated_on = false;
+      res.alpha_star = 0.0;
+      res.gamma_star = 0.0;
+      return res;
+    }
+
+    res.gated_on = true;
+    res.alpha_star = best_alpha;
+    res.gamma_star = best_gamma;
+    res.w14_star = best_w14;
+    res.mu_star = best_mu;
+
+    // 6. Fit full-support bias b* and (if gamma* > 0) full-support Kernel Ridge on (G*, k_tgt*, mu*).
+    res.b_star = solve_convex_support_bias(z_supp, y_supp, num_classes, lam);
+    for (size_t c = 0u; c < num_classes; ++c) {
+      res.delta_target[c] = best_alpha * res.b_star[c];
+    }
+    if (best_gamma > 0.0 && has_g34p) {
+      std::vector<double> r_full(m_cnt * num_classes, 0.0);
+      std::vector<double> z_cal(num_classes, 0.0);
+      for (size_t m = 0u; m < m_cnt; ++m) {
+        for (size_t c = 0u; c < num_classes; ++c) {
+          z_cal[c] = z_supp[m][c] + best_alpha * res.b_star[c];
+        }
+        const auto p_cal = softmax_f64(z_cal);
+        for (size_t c = 0u; c < num_classes; ++c) {
+          r_full[m * num_classes + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal[c];
+        }
+      }
+      std::vector<double> mat_lhs(m_cnt * m_cnt, 0.0);
+      std::vector<double> k_comb(m_cnt, 0.0);
+      for (size_t i = 0u; i < m_cnt * m_cnt; ++i) {
+        mat_lhs[i] = has_g14 ? ((1.0 - best_w14) * g34p[i] + best_w14 * g14[i]) : g34p[i];
+      }
+      for (size_t m = 0u; m < m_cnt; ++m) {
+        mat_lhs[m * m_cnt + m] += best_mu;
+        k_comb[m] = has_g14 ? ((1.0 - best_w14) * k34p[m] + best_w14 * k14[m]) : k34p[m];
+      }
+      if (solve_dense_linear_f64(mat_lhs, r_full, m_cnt, num_classes)) {
+        std::vector<double> s_tgt(num_classes, 0.0);
+        for (size_t m = 0u; m < m_cnt; ++m) {
+          for (size_t c = 0u; c < num_classes; ++c) {
+            s_tgt[c] += r_full[m * num_classes + c] * k_comb[m];
+          }
+        }
+        s_tgt = center_f64(std::move(s_tgt));
+        for (size_t c = 0u; c < num_classes; ++c) {
+          if (std::isfinite(s_tgt[c])) {
+            res.delta_target[c] += best_gamma * s_tgt[c];
+          }
+        }
+      }
+    }
+    return res;
+  }
+
+  // Build State-Last Shared-Prefix + K ultra-short binary verification tails for the
+  // Rubric Verifier: all K option definitions come FIRST (preserving mutual exclusion &
+  // precedence), then Question, then Case State at the VERY END so all 28 sliding-512
+  // layers attend equally to ~485 tokens of Case State across every candidate tail.
+  static void build_rubric_verify_prompts(
+      std::string_view prompt_style,
+      std::string_view target_state,
+      std::string_view bare_ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      bool supports_emdash,
+      std::string& out_prefix,
+      std::vector<std::string>& out_tails) {
+    const bool is_chat = (prompt_style == "gemma4-chat");
+    const std::string_view dash = supports_emdash ? " \xe2\x80\x94 " : " - ";
+
+    out_prefix.clear();
+    if (is_chat) {
+      out_prefix +=
+          "<|turn>system\nYou are a calibrated single-pass decision engine. Read the state, "
+          "question, and labeled options, then output only the single letter of the best "
+          "option.<turn|>\n<|turn>user\n";
+    }
+    out_prefix += "All Candidate Options (mutually exclusive):\n";
+    for (size_t k = 0u; k < options.size(); ++k) {
+      out_prefix += std::to_string(k + 1u);
+      out_prefix += ") ";
+      out_prefix += options[k].first;
+      if (!options[k].second.empty()) {
+        out_prefix.append(dash);
+        out_prefix += options[k].second;
+      }
+      out_prefix.push_back('\n');
+    }
+    if (!trim_ws(bare_ask).empty()) {
+      out_prefix += "\nQuestion: ";
+      out_prefix.append(bare_ask);
+      out_prefix.push_back('\n');
+    }
+    out_prefix += "\nCase State:\n";
+    out_prefix.append(target_state);
+    out_prefix += "\n\n";
+
+    out_tails.clear();
+    out_tails.reserve(options.size());
+    for (size_t k = 0u; k < options.size(); ++k) {
+      std::string tail;
+      tail += "Candidate Option: ";
+      tail += options[k].first;
+      if (!options[k].second.empty()) {
+        tail.append(dash);
+        tail += options[k].second;
+      }
+      tail += "\nDoes the Case State satisfy ALL required conditions and precedence rules for '";
+      tail += options[k].first;
+      tail += "'?\nOptions:\n"
+              "A) yes: All required conditions, thresholds, and precedence rules hold.\n"
+              "B) no: At least one condition fails or a higher-precedence option applies.";
+      if (is_chat) {
+        tail += "\n\nAnswer with the single letter (A-B) of the best option:<turn|>\n<|turn>model\n";
+      } else {
+        tail += "\nAnswer:";
+      }
+      out_tails.push_back(std::move(tail));
+    }
   }
 
   static bool hoist_fewshot_examples_to_prefix(
@@ -3973,12 +4474,16 @@ class NanoMmServer {
     double fewshot_ttt_alpha{1.0};
     bool fewshot_ttt_ridge_l14{false};
     bool fewshot_ttt_sym{false};
+    bool fewshot_ttt_loocv{false};
+    double rubric_verify_w{0.0};
+    double rubric_verify_margin{1.0};
   };
 
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
-    return {cfg_.choice_rev_margin,  cfg_.duel_top2_margin,    cfg_.fewshot_debias_gamma,
-            cfg_.fewshot_zs_fuse,    cfg_.fewshot_ttt_lam,     cfg_.fewshot_ttt_ridge,
-            cfg_.fewshot_ttt_alpha,  cfg_.fewshot_ttt_ridge_l14, cfg_.fewshot_ttt_sym};
+    return {cfg_.choice_rev_margin,     cfg_.duel_top2_margin,       cfg_.fewshot_debias_gamma,
+            cfg_.fewshot_zs_fuse,       cfg_.fewshot_ttt_lam,        cfg_.fewshot_ttt_ridge,
+            cfg_.fewshot_ttt_alpha,     cfg_.fewshot_ttt_ridge_l14,  cfg_.fewshot_ttt_sym,
+            cfg_.fewshot_ttt_loocv,     cfg_.rubric_verify_w,        cfg_.rubric_verify_margin};
   }
 
   [[nodiscard]] bool parse_wave2_readout_params(const kps::keel::gemma4::JsonValue& root,
@@ -4032,6 +4537,19 @@ class NanoMmServer {
       }
       out.fewshot_ttt_sym = *b;
     }
+    if (const auto* loocv_v = root.get("fewshot_ttt_loocv"); loocv_v && !loocv_v->is_null()) {
+      const auto b = loocv_v->as_bool();
+      if (!b) {
+        out_status = 400;
+        out_err = "fewshot_ttt_loocv must be a boolean";
+        return false;
+      }
+      out.fewshot_ttt_loocv = *b;
+    }
+    if (!parse_bounded("rubric_verify_w", out.rubric_verify_w, 0.0, 1.0,
+                       "rubric_verify_w must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("rubric_verify_margin", out.rubric_verify_margin, 0.0, 1.0,
+                       "rubric_verify_margin must be in [0.0, 1.0]")) return false;
     out_status = 200;
     return true;
   }
@@ -4066,7 +4584,11 @@ class NanoMmServer {
             ",\"fewshot_ttt_ridge_l14\":" +
             std::string(fwd_w2.fewshot_ttt_ridge_l14 ? "true" : "false") +
             ",\"fewshot_ttt_sym\":" +
-            std::string(fwd_w2.fewshot_ttt_sym ? "true" : "false");
+            std::string(fwd_w2.fewshot_ttt_sym ? "true" : "false") +
+            ",\"fewshot_ttt_loocv\":" +
+            std::string(fwd_w2.fewshot_ttt_loocv ? "true" : "false") +
+            ",\"rubric_verify_w\":" + json_double(fwd_w2.rubric_verify_w) +
+            ",\"rubric_verify_margin\":" + json_double(fwd_w2.rubric_verify_margin);
     return true;
   }
 
@@ -4127,6 +4649,11 @@ class NanoMmServer {
     size_t support_n{0u};
     bool ridge_applied{false};
     bool sym_applied{false};
+    bool loocv_applied{false};
+    bool loocv_gated_on{false};
+    double loocv_alpha{0.0};
+    double loocv_gamma{0.0};
+    double eff_zs_fuse{0.0};
     std::vector<double> z_branch;
     std::vector<double> b_star;
   };
@@ -4259,13 +4786,17 @@ class NanoMmServer {
       int& out_status,
       std::string& out_err) {
     out_branch = {};
+    out_branch.eff_zs_fuse = w2.fewshot_zs_fuse;
     if (!fs_ctx.found || fs_ctx.target_state.empty() || options.empty() ||
         orig_keys.size() != options.size()) {
       out_status = 200;
       return true;
     }
+    const bool use_loocv = w2.fewshot_ttt_loocv;
+    const bool use_support = (w2.fewshot_ttt_lam > 0.0 || use_loocv);
+    const double eff_lam = (w2.fewshot_ttt_lam > 0.0) ? w2.fewshot_ttt_lam : 0.5;
     std::vector<std::pair<const FewShotExample*, size_t>> matched;
-    if (w2.fewshot_ttt_lam > 0.0) {
+    if (use_support) {
       matched.reserve(fs_ctx.examples.size());
       for (const auto& ex : fs_ctx.examples) {
         const int idx = match_option_key(ex.label, orig_keys);
@@ -4273,7 +4804,8 @@ class NanoMmServer {
       }
     }
     const bool want_l14 =
-        (w2.fewshot_ttt_ridge_l14 && w2.fewshot_ttt_lam > 0.0 && w2.fewshot_ttt_ridge > 0.0 &&
+        ((use_loocv || (w2.fewshot_ttt_ridge_l14 && w2.fewshot_ttt_lam > 0.0 &&
+                        w2.fewshot_ttt_ridge > 0.0)) &&
          matched.size() >= 2u && matched.size() <= kKernelRidgeMaxSupport);
     const bool use_sym = (w2.fewshot_ttt_sym && options.size() >= 2u);
     std::vector<std::pair<std::string, std::string>> rev_opts;
@@ -4322,11 +4854,11 @@ class NanoMmServer {
     out_branch.applied = true;
     out_branch.sym_applied = use_sym;
 
-    if (w2.fewshot_ttt_lam > 0.0) {
+    if (use_support) {
       if (matched.size() >= 2u) {
         const bool want_ridge =
-            (w2.fewshot_ttt_ridge > 0.0 && matched.size() <= kKernelRidgeMaxSupport &&
-             !zs_last_hidden.empty());
+            ((use_loocv || w2.fewshot_ttt_ridge > 0.0) &&
+             matched.size() <= kKernelRidgeMaxSupport && !zs_last_hidden.empty());
         std::vector<std::vector<double>> z_supp;
         std::vector<size_t> y_supp;
         std::vector<std::vector<float>> h_supp;
@@ -4385,48 +4917,288 @@ class NanoMmServer {
             l14_supp.push_back(std::move(l14_m));
           }
         }
-        const auto b_star = solve_convex_support_bias(z_supp, y_supp, options.size(),
-                                                      w2.fewshot_ttt_lam);
-        for (size_t i = 0u; i < out_branch.z_branch.size() && i < b_star.size(); ++i) {
-          out_branch.z_branch[i] += w2.fewshot_ttt_alpha * b_star[i];
-        }
-        out_branch.b_star = b_star;
         out_branch.support_n = matched.size();
-        if (h_dims_ok) {
-          const size_t k_cls = options.size();
-          std::vector<double> residual_targets(matched.size() * k_cls, 0.0);
-          std::vector<double> z_cal_m(k_cls, 0.0);
-          for (size_t m = 0u; m < matched.size(); ++m) {
-            for (size_t c = 0u; c < k_cls; ++c) {
-              z_cal_m[c] = z_supp[m][c] + w2.fewshot_ttt_alpha * b_star[c];
+
+        if (use_loocv) {
+          // Orthonormalize active K rows of choice_e_letters into Q_E and project out collapse
+          // subspace from h_34 -> h_34_perp = h_34 - Q_E^T (Q_E h_34).
+          std::vector<double> g34p, k34p, g14, k14;
+          if (h_dims_ok) {
+            const auto& e_letters = engine_.choice_e_letters();
+            const size_t active_k = std::min(options.size(), engine_.choice_e_letters_rows());
+            const auto q_e = orthonormalize_choice_subspace(e_letters, active_k, h_dim);
+            std::vector<std::vector<float>> h_supp_perp;
+            h_supp_perp.reserve(h_supp.size());
+            for (const auto& hm : h_supp) {
+              h_supp_perp.push_back(project_out_subspace(hm, q_e));
             }
-            const auto p_cal_m = softmax_f64(z_cal_m);
-            for (size_t c = 0u; c < k_cls; ++c) {
-              residual_targets[m * k_cls + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal_m[c];
+            const auto h_tgt_perp = project_out_subspace(zs_last_hidden, q_e);
+            (void)build_centered_l2_gram_and_target(
+                h_supp_perp, h_tgt_perp, /*task_mean_center=*/false, g34p, k34p);
+            if (l14_dims_ok) {
+              (void)build_centered_l2_gram_and_target(
+                  l14_supp, zs_l14_hidden, /*task_mean_center=*/true, g14, k14);
             }
           }
-          std::vector<double> s_ridge;
-          if (l14_dims_ok) {
-            std::vector<std::vector<float>> concat_supp;
-            std::vector<float> concat_tgt;
-            if (build_concat_l14_l34_ridge_features(
-                    l14_supp, zs_l14_hidden, h_supp, zs_last_hidden,
-                    concat_supp, concat_tgt)) {
+          const auto loocv = solve_ttt_loocv(
+              z_supp, y_supp, options.size(), eff_lam, g34p, k34p, g14, k14);
+          for (size_t i = 0u; i < out_branch.z_branch.size() && i < loocv.delta_target.size();
+               ++i) {
+            out_branch.z_branch[i] += loocv.delta_target[i];
+          }
+          out_branch.b_star = loocv.b_star;
+          out_branch.loocv_applied = true;
+          out_branch.loocv_gated_on = loocv.gated_on;
+          out_branch.loocv_alpha = loocv.alpha_star;
+          out_branch.loocv_gamma = loocv.gamma_star;
+          out_branch.ridge_applied = (loocv.gamma_star > 0.0);
+          // Support-Mastery Adaptive beta_fuse*: when zero-shot support mastery is spotless and
+          // ridge is gated off, lift effective zs_fuse to >= 0.85 so long z_fs dilution cannot drag
+          // clean zero-shot predictions down.
+          if (loocv.acc_supp_zs == 1.0 && loocv.l0_nll < 0.25 && loocv.gamma_star == 0.0) {
+            out_branch.eff_zs_fuse = std::max(w2.fewshot_zs_fuse, 0.85);
+          }
+        } else {
+          const auto b_star = solve_convex_support_bias(z_supp, y_supp, options.size(),
+                                                        w2.fewshot_ttt_lam);
+          for (size_t i = 0u; i < out_branch.z_branch.size() && i < b_star.size(); ++i) {
+            out_branch.z_branch[i] += w2.fewshot_ttt_alpha * b_star[i];
+          }
+          out_branch.b_star = b_star;
+          if (h_dims_ok) {
+            const size_t k_cls = options.size();
+            std::vector<double> residual_targets(matched.size() * k_cls, 0.0);
+            std::vector<double> z_cal_m(k_cls, 0.0);
+            for (size_t m = 0u; m < matched.size(); ++m) {
+              for (size_t c = 0u; c < k_cls; ++c) {
+                z_cal_m[c] = z_supp[m][c] + w2.fewshot_ttt_alpha * b_star[c];
+              }
+              const auto p_cal_m = softmax_f64(z_cal_m);
+              for (size_t c = 0u; c < k_cls; ++c) {
+                residual_targets[m * k_cls + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal_m[c];
+              }
+            }
+            std::vector<double> s_ridge;
+            if (l14_dims_ok) {
+              std::vector<std::vector<float>> concat_supp;
+              std::vector<float> concat_tgt;
+              if (build_concat_l14_l34_ridge_features(
+                      l14_supp, zs_l14_hidden, h_supp, zs_last_hidden,
+                      concat_supp, concat_tgt)) {
+                s_ridge = solve_kernel_ridge_targets(
+                    concat_supp, residual_targets, concat_tgt, k_cls, 0.25);
+              }
+            }
+            if (s_ridge.empty()) {
               s_ridge = solve_kernel_ridge_targets(
-                  concat_supp, residual_targets, concat_tgt, k_cls, 0.25);
+                  h_supp, residual_targets, zs_last_hidden, k_cls, 0.25);
             }
+            for (size_t i = 0u; i < out_branch.z_branch.size() && i < s_ridge.size(); ++i) {
+              out_branch.z_branch[i] += w2.fewshot_ttt_ridge * s_ridge[i];
+            }
+            out_branch.ridge_applied = true;
           }
-          if (s_ridge.empty()) {
-            s_ridge = solve_kernel_ridge_targets(
-                h_supp, residual_targets, zs_last_hidden, k_cls, 0.25);
-          }
-          for (size_t i = 0u; i < out_branch.z_branch.size() && i < s_ridge.size(); ++i) {
-            out_branch.z_branch[i] += w2.fewshot_ttt_ridge * s_ridge[i];
-          }
-          out_branch.ridge_applied = true;
         }
       }
     }
+    out_status = 200;
+    return true;
+  }
+
+  // Evaluate State-Last Shared-Prefix K-Tail Binary Rubric Verifier in ONE batched
+  // `eval_shared_prefix_tails_batch` call, returning centered verification scores
+  // `center((z_tail_k[A] - z_tail_k[B]) / tau_ver)`.
+  [[nodiscard]] bool eval_rubric_verify_scores(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::string_view target_state,
+      std::string_view bare_ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      const std::function<bool()>& transport_cancelled,
+      std::vector<double>& out_v_centered,
+      uint32_t& io_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_v_centered.clear();
+    const size_t k_cnt = options.size();
+    if (k_cnt < 2u) {
+      out_status = 200;
+      return true;
+    }
+
+    std::vector<std::pair<std::string, std::string>> safe_options;
+    const auto* opts_ptr = &options;
+    if (!tokenizer_supports_emdash_) {
+      safe_options = options;
+      for (auto& kv : safe_options) {
+        size_t pos = 0u;
+        while ((pos = kv.second.find("\xe2\x80\x94", pos)) != std::string::npos) {
+          kv.second.replace(pos, 3u, "-");
+          pos += 1u;
+        }
+      }
+      opts_ptr = &safe_options;
+    }
+
+    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
+    if (!encode_media_items(media, qitems, out_status, out_err)) {
+      return false;
+    }
+
+    std::string eff_target_state(target_state);
+    std::string shared_prefix;
+    std::vector<std::string> tails;
+    build_rubric_verify_prompts(prompt_style_, eff_target_state, bare_ask, *opts_ptr,
+                                tokenizer_supports_emdash_, shared_prefix, tails);
+
+    // If text-only prompt exceeds max_ctx for any tail, head+tail truncate target_state cleanly.
+    if (media.payloads.empty() && cfg_.max_ctx > 64) {
+      const size_t cap = static_cast<size_t>(cfg_.max_ctx) - 4u;
+      auto fits_all = [&](std::string_view st) -> bool {
+        std::string pfx;
+        std::vector<std::string> ts;
+        build_rubric_verify_prompts(prompt_style_, st, bare_ask, *opts_ptr,
+                                    tokenizer_supports_emdash_, pfx, ts);
+        std::vector<uint32_t> ids;
+        std::string terr;
+        for (const auto& t : ts) {
+          if (!archive_.tokenize(pfx + t, ids, /*add_bos=*/true, /*parse_special=*/true, terr) ||
+              ids.size() > cap) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!fits_all(eff_target_state) && !eff_target_state.empty() && fits_all("")) {
+        const size_t total_chars = utf8_char_offsets(eff_target_state).size() - 1u;
+        size_t lo = 0u, hi = total_chars;
+        std::string best;
+        while (lo <= hi) {
+          const size_t mid = lo + (hi - lo) / 2u;
+          const std::string cand = truncate_state_head_tail(eff_target_state, mid);
+          if (fits_all(cand)) {
+            best = cand;
+            if (mid == total_chars) break;
+            lo = mid + 1u;
+          } else if (mid == 0u) {
+            break;
+          } else {
+            hi = mid - 1u;
+          }
+        }
+        eff_target_state = std::move(best);
+        build_rubric_verify_prompts(prompt_style_, eff_target_state, bare_ask, *opts_ptr,
+                                    tokenizer_supports_emdash_, shared_prefix, tails);
+      }
+    }
+
+    std::vector<kps::keel::gemma4::MultimodalSequence> qseqs(k_cnt);
+    size_t min_seq_len = std::numeric_limits<size_t>::max();
+    for (size_t k = 0u; k < k_cnt; ++k) {
+      const std::string full_prompt = shared_prefix + tails[k];
+      if (!tokenize_sequence_with_items(full_prompt, media, qitems, qseqs[k],
+                                        out_status, out_err)) {
+        return false;
+      }
+      min_seq_len = std::min(min_seq_len, qseqs[k].token_ids.size());
+    }
+
+    // Exact common token prefix across all K candidate tails (never splitting inside a media span).
+    size_t shared_len = (min_seq_len > 1u) ? (min_seq_len - 1u) : 0u;
+    for (size_t k = 1u; k < k_cnt && shared_len > 0u; ++k) {
+      size_t lcp = 0u;
+      while (lcp < shared_len && qseqs[k].token_ids[lcp] == qseqs[0].token_ids[lcp]) ++lcp;
+      shared_len = lcp;
+    }
+    for (const auto& sp : qseqs[0].media_spans) {
+      if (sp.span_start >= shared_len) break;
+      if (sp.span_start + sp.span_len > shared_len) {
+        shared_len = sp.span_start;
+        break;
+      }
+    }
+
+    const bool use_choice_lm = engine_.has_choice_lm();
+    std::vector<kps::keel::gemma4::Gemma4ForwardResult> fwds;
+    if (shared_len > 0u) {
+      const auto prefix_seq = slice_prefix_sequence(qseqs[0], shared_len);
+      kps::keel::gemma4::Gemma4ForwardResult prefix_fwd;
+      int32_t slot = -1;
+      std::optional<SlotLease> lease;
+      uint32_t pfx_cached = 0u;
+      if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, prefix_seq, qitems,
+                                        loop_passes, /*compute_logits=*/false,
+                                        /*compute_choice=*/false, transport_cancelled, slot, lease,
+                                        prefix_fwd, pfx_cached, out_status, out_err)) {
+        return false;
+      }
+      io_cached_tokens += pfx_cached;
+
+      std::vector<std::vector<kps::keel::gemma4::Gemma4MediaSpan>> tail_media_spans(k_cnt);
+      std::vector<kps::keel::gemma4::Gemma4TailItem> tail_items(k_cnt);
+      for (size_t k = 0u; k < k_cnt; ++k) {
+        for (size_t mi = 0u; mi < qseqs[k].media_spans.size(); ++mi) {
+          const auto& sp = qseqs[k].media_spans[mi];
+          if (sp.soft_start >= shared_len) {
+            kps::keel::gemma4::Gemma4MediaSpan ms;
+            ms.start_pos = sp.soft_start - shared_len;
+            ms.length = sp.soft_len;
+            ms.embeddings = qitems[mi].embeddings.data();
+            tail_media_spans[k].push_back(ms);
+          }
+        }
+        tail_items[k].token_ids = qseqs[k].token_ids.data() + shared_len;
+        tail_items[k].n_tokens = qseqs[k].token_ids.size() - shared_len;
+        tail_items[k].media_spans =
+            tail_media_spans[k].empty() ? nullptr : tail_media_spans[k].data();
+        tail_items[k].n_media_spans = tail_media_spans[k].size();
+      }
+
+      if (!engine_.eval_shared_prefix_tails_batch(
+              slot, tail_items.data(), tail_items.size(), loop_passes, !use_choice_lm,
+              use_choice_lm, fwds, out_err, nullptr, transport_cancelled)) {
+        const bool cancelled =
+            (transport_cancelled && transport_cancelled()) ||
+            (out_err.find("cancelled") != std::string::npos);
+        clear_ephemeral_slot(slot);
+        out_status = cancelled ? 499 : 500;
+        return false;
+      }
+      if (!allow_shared_cache) {
+        clear_ephemeral_slot(slot);
+      }
+      lease.reset();
+    } else {
+      fwds.resize(k_cnt);
+      for (size_t k = 0u; k < k_cnt; ++k) {
+        int32_t slot = -1;
+        std::optional<SlotLease> lease;
+        uint32_t cached_k = 0u;
+        if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, qseqs[k], qitems,
+                                          loop_passes, !use_choice_lm, use_choice_lm,
+                                          transport_cancelled, slot, lease, fwds[k], cached_k,
+                                          out_status, out_err)) {
+          return false;
+        }
+        io_cached_tokens += cached_k;
+        if (!allow_shared_cache) clear_ephemeral_slot(slot);
+        lease.reset();
+      }
+    }
+
+    std::vector<double> v_scores(k_cnt, 0.0);
+    for (size_t k = 0u; k < k_cnt; ++k) {
+      ChoiceLmRawOut ver_out;
+      if (!extract_choice_lm_out(2u, use_choice_lm, fwds[k], ver_out, out_status, out_err)) {
+        return false;
+      }
+      const double tau_ver = std::max(choice_lm_seat_temp(ver_out.seat_tau, "choice"), 1e-3);
+      v_scores[k] = (ver_out.raw_logits[0] - ver_out.raw_logits[1]) / tau_ver;
+    }
+    out_v_centered = center_f64(std::move(v_scores));
     out_status = 200;
     return true;
   }
@@ -6343,13 +7115,15 @@ class NanoMmServer {
           }
           std::string eff_ask = pq.ask;
           if (req_w2.fewshot_zs_fuse > 0.0 ||
-              (req_w2.duel_top2_margin > 0.0 && pq.keys.size() >= 3u)) {
+              (req_w2.duel_top2_margin > 0.0 && pq.keys.size() >= 3u) ||
+              (req_w2.rubric_verify_w > 0.0 && pq.keys.size() >= 2u)) {
             pq.fs_split = extract_fewshot_context(eff_state, eff_ask);
           }
           pq.eff_perms = resolve_effective_choice_perms(req_choice_perms, pq.keys.size());
           if ((req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0) ||
               (req_w2.fewshot_zs_fuse > 0.0 && pq.fs_split.found) ||
-              (req_w2.duel_top2_margin > 0.0 && pq.keys.size() >= 3u)) {
+              (req_w2.duel_top2_margin > 0.0 && pq.keys.size() >= 3u) ||
+              (req_w2.rubric_verify_w > 0.0 && pq.keys.size() >= 2u)) {
             pq.pairs_orig = pairs;
           }
           if (pq.eff_perms <= 1u) {
@@ -6559,6 +7333,7 @@ class NanoMmServer {
         bool rev_avg_applied = false;
         bool fewshot_debias_applied = false;
         bool think_logpool_applied = false;
+        bool rubric_verify_applied = false;
         bool duel_top2_applied = false;
         bool perms_s15_applied = false;
         int32_t perms_s15_chains_run = 0;
@@ -6794,9 +7569,10 @@ class NanoMmServer {
             }
             if (ttt_branch.applied && ttt_branch.z_branch.size() == logits.size()) {
               const auto z_fs = center_f64(log_softmax_f64(logits));
+              const double eff_fuse = ttt_branch.eff_zs_fuse;
               for (size_t i = 0u; i < logits.size(); ++i) {
-                logits[i] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs[i] +
-                            req_w2.fewshot_zs_fuse * ttt_branch.z_branch[i];
+                logits[i] = (1.0 - eff_fuse) * z_fs[i] +
+                            eff_fuse * ttt_branch.z_branch[i];
               }
             }
           }
@@ -6880,10 +7656,11 @@ class NanoMmServer {
             }
             if (ttt_branch.applied && ttt_branch.z_branch.size() == pq.keys.size()) {
               const auto z_fs_rot = center_f64(log_softmax_f64(rot_logits));
+              const double eff_fuse = ttt_branch.eff_zs_fuse;
               for (size_t j = 0u; j < pq.keys.size(); ++j) {
                 const size_t orig_idx = (j + pq.shifts[p]) % pq.keys.size();
-                rot_logits[j] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs_rot[j] +
-                                req_w2.fewshot_zs_fuse * ttt_branch.z_branch[orig_idx];
+                rot_logits[j] = (1.0 - eff_fuse) * z_fs_rot[j] +
+                                eff_fuse * ttt_branch.z_branch[orig_idx];
               }
             }
             unrot_probs.push_back(unrotate_vector_cyclic(softmax_f64(rot_logits), pq.shifts[p]));
@@ -6936,6 +7713,50 @@ class NanoMmServer {
               perms_s15_chains_run = s15_out.think_chains_run;
               perms_s15_thought_text = std::move(s15_out.thought_text);
             }
+          }
+        }
+
+        // State-Last Shared-Prefix K-Tail Binary Rubric Verifier:
+        // evaluates all K candidate binary rubrics against the State-Last prefix in ONE batched
+        // `eval_shared_prefix_tails_batch` call and blends `(1 - w) * z_joint + w * center(v)`.
+        if ((pq.kind == PrepKind::ChoiceDirectSingle || pq.kind == PrepKind::ChoiceDirectPerms) &&
+            pq.keys.size() >= 2u && req_w2.rubric_verify_w > 0.0 &&
+            probs.size() == pq.keys.size() &&
+            top1_top2_gap(probs) < req_w2.rubric_verify_margin) {
+          const auto& orig_item = batch_items[pq.batch_start];
+          const auto& orig_pairs = pq.pairs_orig.empty() ? orig_item.options : pq.pairs_orig;
+          const std::string& ver_state =
+              pq.fs_split.found ? pq.fs_split.target_state : orig_item.state;
+          const std::string& ver_ask =
+              pq.fs_split.found ? pq.fs_split.bare_ask : pq.ask;
+          std::vector<double> v_centered;
+          int v_st = 200;
+          std::string v_err;
+          if (!eval_rubric_verify_scores(scope, scope_ns, allow_shared_cache, ver_state, ver_ask,
+                                         orig_pairs, parsed_media, loop_passes,
+                                         http_req.transport_cancelled, v_centered, total_cached,
+                                         v_st, v_err)) {
+            if (v_st == 503) return busy_result();
+            return error_result(v_st, v_err,
+                                v_st == 499 ? "request_cancelled" : "engine_error");
+          }
+          if (v_centered.size() == pq.keys.size()) {
+            std::vector<double> z_joint(pq.keys.size(), 0.0);
+            for (size_t i = 0u; i < pq.keys.size(); ++i) {
+              z_joint[i] = std::log(std::max(probs[i], 1e-12));
+            }
+            z_joint = center_f64(std::move(z_joint));
+            const double w = req_w2.rubric_verify_w;
+            std::vector<double> z_blend(pq.keys.size(), 0.0);
+            for (size_t i = 0u; i < pq.keys.size(); ++i) {
+              z_blend[i] = (1.0 - w) * z_joint[i] + w * v_centered[i];
+            }
+            probs = softmax_f64(z_blend);
+            best_i = 0u;
+            for (size_t i = 1u; i < probs.size(); ++i) {
+              if (probs[i] > probs[best_i]) best_i = i;
+            }
+            rubric_verify_applied = true;
           }
         }
 
@@ -7032,8 +7853,9 @@ class NanoMmServer {
             double ttt_bias_12 = 0.0;
             if (ttt_branch.applied && c1 < ttt_branch.b_star.size() &&
                 c2 < ttt_branch.b_star.size()) {
-              ttt_bias_12 =
-                  req_w2.fewshot_ttt_alpha * (ttt_branch.b_star[c1] - ttt_branch.b_star[c2]);
+              const double eff_alpha =
+                  ttt_branch.loocv_applied ? ttt_branch.loocv_alpha : req_w2.fewshot_ttt_alpha;
+              ttt_bias_12 = eff_alpha * (ttt_branch.b_star[c1] - ttt_branch.b_star[c2]);
             }
             const double delta_12 = 0.5 * (lo_ab + lo_ba) + ttt_bias_12;
             const double lo_p1 =
@@ -7088,6 +7910,17 @@ class NanoMmServer {
           if (ttt_branch.ridge_applied) {
             answers_json += ",\"fewshot_ttt_ridge_applied\":true";
           }
+          if (ttt_branch.loocv_applied) {
+            answers_json += ",\"fewshot_ttt_loocv_applied\":true"
+                            ",\"fewshot_ttt_loocv_gated_on\":" +
+                            std::string(ttt_branch.loocv_gated_on ? "true" : "false") +
+                            ",\"fewshot_ttt_loocv_alpha\":" + json_double(ttt_branch.loocv_alpha) +
+                            ",\"fewshot_ttt_loocv_gamma\":" + json_double(ttt_branch.loocv_gamma) +
+                            ",\"fewshot_ttt_eff_zs_fuse\":" + json_double(ttt_branch.eff_zs_fuse);
+          }
+        }
+        if (rubric_verify_applied) {
+          answers_json += ",\"rubric_verify_applied\":true";
         }
         if (think_logpool_applied) {
           answers_json += ",\"think_logpool_applied\":true";
