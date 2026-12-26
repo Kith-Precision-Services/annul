@@ -340,6 +340,7 @@ struct MuseInitOptions {
   bool use_graphs = true;
   bool dflash_live_tail = false;
   int32_t dflash_swa_window = 0;   // 0 = cfg sliding_window + legacy ring cap; >0 = cap & shrink ring
+  int32_t dflash_draft_block = 0;  // 0 = full df_cfg_.block_size; 2..16 = compact draft block for C>=2
   tq_kv::VellumKvQuantMode dflash_kv_quant = tq_kv::VellumKvQuantMode::FP16;  // FP16 or TQ4
   std::string assistant_fitq2_gguf_path;  // Optional companion FTQ2 GGUF overlay for DFlash-2 weights
   bool profile_phases = false;
@@ -25774,8 +25775,7 @@ class MuseGlimmerEngine {
       max_nodes_req = std::min(max_nodes_req, std::clamp<int32_t>(r.max_nodes, 1, muse_tree::kMuseMaxTreeNodes));
     }
 
-    const int32_t B_blk = std::max(2, df_cfg_.block_size);
-    const int32_t n_draft = B_blk - 1;
+    const int32_t B_blk_full = std::max(2, df_cfg_.block_size);
     const int32_t D = df_cfg_.dim;
     const int32_t H = df_cfg_.intermediate_size;
     const int32_t V = arch_.vocab_size;
@@ -25798,6 +25798,14 @@ class MuseGlimmerEngine {
       V_b = layout.per_stream_nodes;
       total_M = layout.total_rows;
     }
+    const int32_t min_eff_blk =
+        (C == 1) ? B_blk_full
+                 : std::clamp<int32_t>(std::min(B_blk_full - 1, V_b - 1) + 1, 2, B_blk_full);
+    const int32_t B_blk =
+        (opts_.dflash_draft_block > 0 && C >= 2)
+            ? std::clamp<int32_t>(opts_.dflash_draft_block, min_eff_blk, B_blk_full)
+            : B_blk_full;
+    const int32_t n_draft = B_blk - 1;
 
     std::vector<int32_t> batch_slots(static_cast<size_t>(total_M), 0);
     std::vector<int32_t> base_pos_b(static_cast<size_t>(C), 0);

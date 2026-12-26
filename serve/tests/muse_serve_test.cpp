@@ -493,6 +493,60 @@ void test_fair_chunked_prefill_policy() {
     const std::vector<int32_t> expect{0, 1, 2, 3, 0, 1};
     assert(order == expect);
 
+    // Tiny warm-hit drain: 16 x 1-tok warm hits drain in one tick, never pulling rem=65,
+    // and bounded strictly by kTinyWarmDrainMaxSlots (16) and kTinyWarmDrainMaxTotalTokens (256).
+    {
+      std::vector<PrefillCandidate> sixteen_tiny;
+      for (int32_t i = 0; i < 16; ++i) {
+        sixteen_tiny.push_back(PrefillCandidate{i, 800, 1, static_cast<uint64_t>(i + 1)});
+      }
+      sixteen_tiny.push_back(PrefillCandidate{16, 800, 65, 17});
+      int32_t drained_slots = 0;
+      int32_t drained_tokens = 0;
+      while (!sixteen_tiny.empty()) {
+        const PrefillPick pk = pick_next_tiny_warm_slot(sixteen_tiny);
+        if (drained_slots > 0 &&
+            !should_continue_tiny_warm_drain(pk, drained_slots, drained_tokens)) {
+          break;
+        }
+        if (pk.sid < 0) break;
+        assert(pk.rem == 1);
+        ++drained_slots;
+        drained_tokens += pk.rem;
+        sixteen_tiny.erase(
+            std::remove_if(sixteen_tiny.begin(), sixteen_tiny.end(),
+                           [&](const PrefillCandidate& c) { return c.sid == pk.sid; }),
+            sixteen_tiny.end());
+      }
+      assert(drained_slots == 16 && drained_tokens == 16);
+      assert(sixteen_tiny.size() == 1u && sixteen_tiny[0].sid == 16);
+      assert(!should_continue_tiny_warm_drain(PrefillPick{0, 1, true, 1, 1}, 16, 16));
+      assert(!should_continue_tiny_warm_drain(PrefillPick{0, 64, true, 1, 1}, 4, 193));
+      assert(should_continue_tiny_warm_drain(PrefillPick{0, 64, true, 1, 1}, 4, 192));
+      assert(!should_continue_tiny_warm_drain(PrefillPick{0, 65, true, 1, 1}, 1, 1));
+      // Cold prompt tail (total_new > 2048) must never hijack the tiny warm lane even when rem <= 64.
+      assert(pick_next_tiny_warm_slot({{0, /*total_new=*/24000, /*rem=*/32, 1}}).sid == -1);
+      const PrefillPick mixed_tail = pick_next_tiny_warm_slot({
+          {0, /*total_new=*/24000, /*rem=*/16, 1},
+          {1, /*total_new=*/800, /*rem=*/32, 2},
+      });
+      assert(mixed_tail.sid == 1 && mixed_tail.rem == 32 && mixed_tail.is_warm_or_short);
+    }
+
+    // --dflash-draft-block CLI validation (0 or 2..16).
+    {
+      CliOptions o{};
+      std::string cli_err;
+      const char* good_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "6"};
+      assert(parse_cli(4, const_cast<char**>(good_args), o, cli_err) && o.dflash_draft_block == 6);
+      const char* zero_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "0"};
+      assert(parse_cli(4, const_cast<char**>(zero_args), o, cli_err) && o.dflash_draft_block == 0);
+      const char* bad_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "1"};
+      assert(!parse_cli(4, const_cast<char**>(bad_args), o, cli_err));
+      const char* bad_hi[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "17"};
+      assert(!parse_cli(4, const_cast<char**>(bad_hi), o, cli_err));
+    }
+
     // Solo warm with no active decode still runs 4-step fast path; active decode ALWAYS caps at 1 step.
     assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/false, /*n_warm=*/1) == 4);
     assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/true, /*n_warm=*/1) == 1);
