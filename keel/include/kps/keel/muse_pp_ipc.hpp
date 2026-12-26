@@ -319,6 +319,7 @@ struct PpWorkerMeta {
   int32_t vis_pad = 0;
   uint64_t vis_weights_bytes = 0;
   uint64_t vis_host_weights_bytes = 0;
+  uint64_t device_vram_bytes = 0;
   int32_t loop_active = 0;
   int32_t loop_start = 0;
   int32_t loop_end = 0;

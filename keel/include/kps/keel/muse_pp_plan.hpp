@@ -599,7 +599,8 @@ enum class PpLoopOwnership : uint8_t {
     std::string& err,
     bool has_dflash2 = false,
     int32_t loop_min_passes = 0,
-    float loop_exit_eps = 0.0f) {
+    float loop_exit_eps = 0.0f,
+    int32_t stage0_max_layers = 0) {
   out_layers.clear();
   if (total_layers <= 0) {
     err = "PP auto-split: total_layers must be > 0";
@@ -627,8 +628,10 @@ enum class PpLoopOwnership : uint8_t {
   //   measured batched decode ~2.4 passes and prefill pressure) plus loop-controller overhead.
   // - Without early-exit, weight by full loop_passes * 10 + (loop_passes - 1) * 2.
   // - Always weight Stage N-1 for 202k-vocab LM-head + shortlist overhead when a loop sidecar
-  //   is active (30 tenths), plus amortized DFlash-2 tail work (+10 tenths) so Stage 2 is not
-  //   starved in AR crossover or non-adaptive loop regimes while Stage 1 stays balanced.
+  //   is active (30 tenths), plus amortized DFlash-2 tail work. On PP>=4 with adaptive loop +
+  //   DFlash-2, the fixed 202k LM-head + 5-layer DFlash-2 draft/verify cadence runs against
+  //   fewer trunk layers per stage, so tail_extra=170 keeps Stage N-1 from saturating at 94%+
+  //   while Stages 0..N-2 sit underutilized (measured +23..26% on 4x RTX 3080 PP=4).
   const int32_t eff_min_passes =
       (loop_min_passes > 0) ? std::max<int32_t>(2, loop_min_passes) : 0;
   const bool adaptive_early_exit =
@@ -640,7 +643,9 @@ enum class PpLoopOwnership : uint8_t {
       has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2 + 5) / 10) : 0;
   const int32_t loop_layer_weight = has_loop ? (eff_passes_tenths + ctrl_tenths) : 10;
   const int32_t tail_extra =
-      has_loop ? (has_dflash2 ? (adaptive_early_exit ? 95 : 40) : 30) : (has_dflash2 ? 20 : 0);
+      has_loop
+          ? (has_dflash2 ? (adaptive_early_exit ? ((n_stages >= 4) ? 170 : 95) : 40) : 30)
+          : (has_dflash2 ? 20 : 0);
 
   // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
@@ -652,6 +657,10 @@ enum class PpLoopOwnership : uint8_t {
   auto cut_valid = [&](int32_t c) noexcept -> bool {
     return !has_loop || c <= loop_start || c >= loop_end;
   };
+  const int32_t min_stage0_end = (has_loop && loop_start == 0) ? loop_end : 1;
+  const int32_t eff_stage0_cap = (stage0_max_layers > 0)
+      ? std::clamp<int32_t>(stage0_max_layers, min_stage0_end, total_layers - (n_stages - 1))
+      : 0;
 
   struct State {
     int32_t max_visits = std::numeric_limits<int32_t>::max();
@@ -668,6 +677,7 @@ enum class PpLoopOwnership : uint8_t {
     const int32_t stage_extra = (s == n_stages) ? tail_extra : 0;
     for (int32_t e = s; e <= L; ++e) {
       if (e < L && !cut_valid(e)) continue;
+      if (s == 1 && eff_stage0_cap > 0 && e > eff_stage0_cap) continue;
       State best{};
       for (int32_t p = s - 1; p < e; ++p) {
         if (p > 0 && !cut_valid(p)) continue;
@@ -938,18 +948,49 @@ struct SpecCrossoverDecision {
   return (inbound_verify_q_size >= 2u) || (in_flight >= n_stages);
 }
 
+// Computes an upper bound on Stage 0's trunk layer count when a GPU-resident
+// BF16 vision tower shares Stage 0 VRAM with token embeddings and KV cache.
+// Returns 0 (unconstrained) whenever Stage 0 has plenty of VRAM (e.g. >=24 GiB)
+// or inputs are unset; on constrained GPUs (e.g. 10-12 GiB RTX 3080), reserves
+// space for vision + embeddings/context + KV headroom so `--pp-layers auto`
+// does not starve Stage 0 down to bottleneck_kv_tokens == 0.
+[[nodiscard]] inline constexpr int32_t compute_pp_stage0_max_layers_for_vision(
+    size_t stage0_vram_bytes,
+    size_t vision_weights_bytes,
+    size_t approx_embed_and_overhead_bytes,
+    size_t approx_layer_bytes,
+    int32_t total_layers,
+    int32_t n_stages,
+    size_t min_kv_headroom_bytes = (2560ull << 20)) noexcept {
+  if (stage0_vram_bytes == 0u || vision_weights_bytes == 0u || approx_layer_bytes == 0u ||
+      total_layers <= 1 || n_stages < 2 || n_stages > total_layers) {
+    return 0;
+  }
+  const size_t fixed_bytes =
+      vision_weights_bytes + approx_embed_and_overhead_bytes + min_kv_headroom_bytes;
+  if (stage0_vram_bytes <= fixed_bytes) return 1;
+  const size_t avail_for_layers = stage0_vram_bytes - fixed_bytes;
+  const size_t fit_layers = avail_for_layers / approx_layer_bytes;
+  if (fit_layers >= static_cast<size_t>(total_layers)) return 0;
+  const int32_t max_allowed = total_layers - (n_stages - 1);
+  return std::clamp<int32_t>(static_cast<int32_t>(fit_layers), 1, max_allowed);
+}
+
 // Selects the optimal verify row bucket per cohort on PP>=4 DFlash-2 rings:
-//  - B <= 2*n_stages (c<=2): full bucket (V_b=16..32, M<=32..64)
-//  - 2*n_stages < B <= 4*n_stages (c=3..4, e.g. B=24..32 on PP8) with compact draft_block<=8:
-//    step into the fast M<=32 sm_86 verify tile (V_b=8, M=24..32) instead of hitting M=48..64
-//  - B > 4*n_stages (c=5..8, e.g. B=48..64 on PP8): pack up to 8 streams/cohort at V_b=8 (M=48..64)
+//  - C=1 (auto bucket): M<=32 keeps fast sm_86 verify tiles and halves inter-stage
+//    PCIe activation + tap hops (+78% measured on 4x RTX 3080 PCIe x1)
+//  - 2 <= B <= 32 with compact draft_block<=8: stay in M<=32 fast verify tiles
+//    (up to 8 cohorts of c=4 x V_b=8 at B=32 on PP=4, +50% at C=8 and +3% at C=32)
+//  - B > 32 (e.g. B=48..64 on PP8): pack up to 8 streams/cohort at V_b=8 (M=48..64)
 //    so tail DFlash-2 draft + 202k lm_head weight reads amortize across 6..8 streams per cohort!
 [[nodiscard]] inline constexpr int32_t effective_pp_dflash2_verify_bucket(
     int32_t n_streams, int32_t n_stages, int32_t verify_bucket, int32_t draft_block) noexcept {
   const int32_t tgt_b = (verify_bucket > 0) ? verify_bucket : 64;
-  if (n_stages >= 4 && tgt_b == 64 && draft_block > 0 && draft_block <= 8 &&
-      n_streams > 2 * n_stages && n_streams <= 4 * n_stages) {
-    return 32;
+  if (n_stages >= 4 && tgt_b == 64) {
+    if (n_streams == 1) return 32;
+    if (draft_block > 0 && draft_block <= 8 && n_streams > 1 && n_streams <= 32) {
+      return 32;
+    }
   }
   return tgt_b;
 }

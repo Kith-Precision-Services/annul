@@ -395,6 +395,7 @@ struct MuseInitOptions {
   std::vector<std::string> pp_devices;  // Ordered PCI BDFs (ZE) or ordinals/PCI BDFs (CUDA) for stages [0 .. N-1]
   std::vector<int32_t> pp_layers;       // Layer counts per stage summing to arch.n_layers
   bool pp_expect_dflash2 = false;       // Hint for auto PP split when DFlash-2 assistant loads after init()
+  bool pp_expect_gpu_vision = false;    // Hint for auto PP split when GPU-resident vision loads onto Stage 0 after init()
   int32_t pp_layer_start = 0;           // Internal stage slice start (inclusive)
   int32_t pp_layer_end = -1;            // Internal stage slice end (exclusive; <0 = arch.n_layers)
   bool pp_has_embed = true;             // False on non-initial PP stages
@@ -17886,8 +17887,9 @@ class MuseGlimmerEngine {
     if (!is_mxfp4_amuse && !is_had128s4_amuse) opts_.weight_mode = MuseWeightMode::MixA;
     arch_ = arch;
     std::vector<int32_t> resolved_pp_layers = opts_.pp_layers;
-    if (resolved_pp_layers.empty()) {
-      int32_t ls = 0, le = 0, lp = 1, lmin = 1;
+    const bool auto_pp_layers = resolved_pp_layers.empty();
+    int32_t ls = 0, le = 0, lp = 1, lmin = 1;
+    if (auto_pp_layers) {
       if (!opts_.loop_sidecar_path.empty() && opts_.loop_sidecar_path != "off") {
         ParsedLoopSidecar parsed{};
         if (!read_loop_sidecar_gguf(opts_.loop_sidecar_path, parsed, err)) return false;
@@ -17931,6 +17933,42 @@ class MuseGlimmerEngine {
     }
 
     const int32_t n_stages = pp_ipc_->n_stages();
+    // When --pp-layers auto is paired with a GPU-resident vision tower, Stage 0 has now
+    // reported its real total VRAM without touching libcuda/libze in the coordinator.
+    // Re-plan Stage 0's layer cap on constrained GPUs (e.g. 10-12 GiB) before LoadModel
+    // so Stage 0 keeps healthy KV headroom instead of choking to bottleneck_kv_tokens == 0.
+    if (auto_pp_layers && opts_.pp_expect_gpu_vision && n_stages >= 2) {
+      const uint64_t s0_vram = pp_ipc_->ctrl(0)->meta.device_vram_bytes;
+      const int32_t s0_max = muse_pp::compute_pp_stage0_max_layers_for_vision(
+          static_cast<size_t>(s0_vram),
+          size_t{3840ull} << 20,   // ~3.75 GiB BF16 vision tower + scratch budget
+          size_t{1792ull} << 20,   // token_embd + driver context + runtime scratch
+          size_t{300ull} << 20,    // ~290 MiB/layer FITQ2/Mix-A trunk layer budget
+          arch.n_layers,
+          n_stages);
+      if (s0_max > 0 && s0_max < resolved_pp_layers[0]) {
+        std::vector<int32_t> vis_layers;
+        if (!muse_pp::compute_visit_weighted_pp_layers(
+                arch.n_layers, n_stages, ls, le, lp, vis_layers, err,
+                opts_.pp_expect_dflash2, lmin, opts_.loop_exit_eps, s0_max)) {
+          free_pp_resources_gpu();
+          return false;
+        }
+        resolved_pp_layers = std::move(vis_layers);
+        opts_.pp_layers = resolved_pp_layers;
+        if (!muse_pp::build_pp_stage_specs(
+                opts_.pp_devices, resolved_pp_layers, arch.n_layers, {}, false, pp_specs_, err) ||
+            !configure_kv_layer_maps(err)) {
+          free_pp_resources_gpu();
+          return false;
+        }
+        for (int32_t si = 0; si < n_stages; ++si) {
+          auto* sc = pp_ipc_->ctrl(si);
+          sc->layer_start = pp_specs_[static_cast<size_t>(si)].layer_start;
+          sc->layer_end = pp_specs_[static_cast<size_t>(si)].layer_end;
+        }
+      }
+    }
     pp_worker_meta_.assign(static_cast<size_t>(n_stages), muse_pp::PpWorkerMeta{});
     const std::string model_dir_s = model_dir.string();
     // Load stages sequentially to avoid concurrent multi-GiB H2D paging spikes.
@@ -18976,6 +19014,11 @@ class MuseGlimmerEngine {
     m.vis_offload_host = (vis_loaded_ && vis_offload_host_) ? 1 : 0;
     m.vis_weights_bytes = (vis_loaded_ && !vis_offload_host_) ? vis_weights_.total_bytes : 0u;
     m.vis_host_weights_bytes = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    m.device_vram_bytes = cuda_ ? static_cast<uint64_t>(cuda_->total_vram_bytes()) : 0u;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    m.device_vram_bytes = ze_ ? ze_->device_info().vram_bytes : 0u;
+#endif
     m.loop_active = (loop_sidecar_loaded_ && loop_passes_ > 1) ? 1 : 0;
     m.loop_start = loop_start_;
     m.loop_end = loop_end_;
@@ -19401,6 +19444,11 @@ class MuseGlimmerEngine {
       }
     };
 
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    c->meta.device_vram_bytes = cuda_ ? static_cast<uint64_t>(cuda_->total_vram_bytes()) : 0u;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    c->meta.device_vram_bytes = ze_ ? ze_->device_info().vram_bytes : 0u;
+#endif
     w.mark_ready(true);
     while (true) {
       uint32_t seq = 0u;
@@ -19428,6 +19476,8 @@ class MuseGlimmerEngine {
         shutdown();
         return true;
       } else if (op == muse_pp::PpIpcOpcode::LoadModel) {
+        opts_.pp_layer_start = c->layer_start;
+        opts_.pp_layer_end = c->layer_end;
         const std::filesystem::path mdir = (c->path_arg[0] != '\0') ? std::filesystem::path(c->path_arg) : model_dir;
         gemma4::Gemma4MappedFile cfg_mf;
         MuseGlimmerArchConfig arch{};
