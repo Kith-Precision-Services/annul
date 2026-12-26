@@ -380,6 +380,7 @@ struct MuseInitOptions {
   int32_t loop_min_passes = 2;  // minimum passes before early exit (clamped to [1, loop_passes])
   int32_t gpu_layers = -1;      // -1 = auto (all resident on UMA or when VRAM fits; discrete CUDA budgets automatically), >=0 = exact resident prefix count
   int32_t prefetch_layers = 3;  // Async H2D lookahead staging ring slots for offloaded CUDA layers (default 3, clamped 1..4; ring uses 2..4 when >=2 layers offloaded)
+  bool vision_offload_host = false;  // Keep BF16 vision weights in host RAM (0 MiB idle VRAM) and stream layer-by-layer during encode_vision_images()
   // Optional asymmetric pipeline-parallel (PP) stage settings (empty pp_devices = single-GPU).
   std::vector<std::string> pp_devices;  // Ordered PCI BDFs (ZE) or ordinals/PCI BDFs (CUDA) for stages [0 .. N-1]
   std::vector<int32_t> pp_layers;       // Layer counts per stage summing to arch.n_layers
@@ -2475,7 +2476,10 @@ class MuseGlimmerEngine {
       gpu_free(vis_scratch_slab_);
       gpu_free(vis_scatter_buf_);
       gpu_free(vis_scatter_rows_buf_);
+      vis_host_weights_.clear();
+      vis_host_weights_.shrink_to_fit();
       vis_loaded_ = false;
+      vis_offload_host_ = false;
       vis_weights_ = {};
       vis_scratch_layout_ = {};
       tc_active_ = nullptr;
@@ -18085,7 +18089,9 @@ class MuseGlimmerEngine {
     }
     m.vis_loaded = vis_loaded_ ? 1 : 0;
     m.vis_max_image_tokens = vis_max_image_tokens_;
-    m.vis_weights_bytes = vis_loaded_ ? vis_weights_.total_bytes : 0u;
+    m.vis_offload_host = (vis_loaded_ && vis_offload_host_) ? 1 : 0;
+    m.vis_weights_bytes = (vis_loaded_ && !vis_offload_host_) ? vis_weights_.total_bytes : 0u;
+    m.vis_host_weights_bytes = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
     m.loop_active = (loop_sidecar_loaded_ && loop_passes_ > 1) ? 1 : 0;
     m.loop_start = loop_start_;
     m.loop_end = loop_end_;
@@ -29475,11 +29481,13 @@ class MuseGlimmerEngine {
 
 #if ANNUL_MUSE_HAS_GPU
   bool vis_loaded_ = false;
+  bool vis_offload_host_ = false;
   int32_t vis_max_image_tokens_ = 1024;
   muse_vision::VisionWeightsLayout vis_weights_{};
   muse_vision::VisionScratchLayout vis_scratch_layout_{};
   GpuBuf vis_weights_slab_{};
   GpuBuf vis_scratch_slab_{};
+  std::vector<uint8_t> vis_host_weights_;
   GpuBuf vis_scatter_buf_{};
   GpuBuf vis_scatter_rows_buf_{};
   int32_t vis_scatter_n_ = 0;
@@ -29490,11 +29498,21 @@ class MuseGlimmerEngine {
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_loaded != 0;
     return vis_loaded_;
   }
+  [[nodiscard]] bool vision_offload_host() const noexcept {
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_offload_host != 0;
+    return vis_loaded_ && vis_offload_host_;
+  }
   [[nodiscard]] size_t vision_weights_bytes() const noexcept {
     if (pp_active() && !pp_worker_meta_.empty()) {
       return static_cast<size_t>(pp_worker_meta_.front().vis_weights_bytes);
     }
-    return vis_loaded_ ? vis_weights_.total_bytes : 0u;
+    return (vis_loaded_ && !vis_offload_host_) ? vis_weights_.total_bytes : 0u;
+  }
+  [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
+    if (pp_active() && !pp_worker_meta_.empty()) {
+      return static_cast<size_t>(pp_worker_meta_.front().vis_host_weights_bytes);
+    }
+    return (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
   }
   [[nodiscard]] int32_t vision_max_image_tokens() const noexcept {
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_max_image_tokens;
@@ -29524,16 +29542,33 @@ class MuseGlimmerEngine {
       return false;
     }
     const int32_t eff_max_tokens = std::clamp<int32_t>(max_image_tokens, 64, 4096);
+    const int32_t cap_patches = std::max<int32_t>(1024, eff_max_tokens * 4);
+    const bool offload_host = opts_.vision_offload_host;
+
     muse_vision::VisionWeightsLayout next{};
     GpuBuf next_slab{};
+    std::vector<uint8_t> next_host;
     const bool ok = muse_vision::load_vision_weights_to_slab(
         path, next,
         [&](size_t bytes, uint64_t& base_va, std::string& aerr) -> bool {
+          if (offload_host) {
+            next_host.resize(bytes);
+            base_va = 0ull;
+            return true;
+          }
           if (!gpu_alloc_device(bytes, 4096u, next_slab, aerr)) return false;
           base_va = next_slab.va;
           return true;
         },
         [&](size_t off, const void* src, size_t bytes, std::string& herr) -> bool {
+          if (offload_host) {
+            if (off + bytes > next_host.size()) {
+              herr = "MuseGlimmerEngine: vision host slab overflow";
+              return false;
+            }
+            std::memcpy(next_host.data() + off, src, bytes);
+            return true;
+          }
           return gpu_h2d(next_slab, off, src, bytes, herr);
         },
         err);
@@ -29546,22 +29581,30 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: vision head_dim must be in [1, 96]";
       return false;
     }
-    const int32_t cap_patches = std::max<int32_t>(1024, eff_max_tokens * 4);
+    if (offload_host && (next.pre_bytes == 0u || next.post_bytes == 0u || next.stage_buffer_bytes() == 0u)) {
+      err = "MuseGlimmerEngine: invalid vision layout for host offload";
+      return false;
+    }
     const auto sc_layout = muse_vision::VisionScratchLayout::Build(cap_patches, next.cfg);
     GpuBuf next_scratch{};
-    if (!gpu_alloc_device(sc_layout.total_bytes, 4096u, next_scratch, err)) {
-      gpu_free(next_slab);
-      return false;
+    if (!offload_host) {
+      if (!gpu_alloc_device(sc_layout.total_bytes, 4096u, next_scratch, err)) {
+        gpu_free(next_slab);
+        return false;
+      }
     }
     gpu_free(vis_weights_slab_);
     gpu_free(vis_scratch_slab_);
     vis_weights_slab_ = std::move(next_slab);
     vis_scratch_slab_ = std::move(next_scratch);
+    vis_host_weights_ = std::move(next_host);
+    if (!offload_host) vis_host_weights_.shrink_to_fit();
     vis_weights_ = std::move(next);
     vis_scratch_layout_ = sc_layout;
     vis_max_image_tokens_ = eff_max_tokens;
+    vis_offload_host_ = offload_host;
     vis_loaded_ = true;
-    // Re-size elastic KV pool cap now that vision weights + scratch are resident.
+    // Re-size elastic KV pool cap now that vision weights + scratch are resident (or host-offloaded).
     update_kv_pool_limit_bytes(/*include_resident_kv=*/true);
     return true;
   }
@@ -29636,6 +29679,7 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: vision model not loaded";
       return false;
     }
+    if (images.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
     const auto& cfg = vis_weights_.cfg;
     const int32_t D = cfg.hidden_size;
@@ -29649,44 +29693,80 @@ class MuseGlimmerEngine {
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
     size_t total_merged = 0;
-    for (const auto& img : images) total_merged += static_cast<size_t>(img.num_merged_tokens);
+    int32_t max_img_patches = 0;
+    for (const auto& img : images) {
+      if (img.num_patches <= 0 || img.num_merged_tokens <= 0 ||
+          img.num_patches > vis_scratch_layout_.cap_patches) {
+        err = "MuseGlimmerEngine: image patches exceed vision scratch capacity";
+        return false;
+      }
+      max_img_patches = std::max(max_img_patches, img.num_patches);
+      total_merged += static_cast<size_t>(img.num_merged_tokens);
+    }
+
+    struct ScopedGpuBuf {
+      MuseGlimmerEngine* eng = nullptr;
+      GpuBuf buf{};
+      ~ScopedGpuBuf() {
+        if (eng) eng->gpu_free(buf);
+      }
+    };
+    ScopedGpuBuf transient_scratch{this};
+    ScopedGpuBuf transient_stage{this};
+    muse_vision::VisionScratchLayout active_sc_layout = vis_scratch_layout_;
+    if (vis_offload_host_) {
+      if (vis_host_weights_.size() < vis_weights_.total_bytes) {
+        err = "MuseGlimmerEngine: vision host weights buffer truncated";
+        return false;
+      }
+      active_sc_layout = muse_vision::VisionScratchLayout::Build(max_img_patches, cfg);
+      auto alloc_transient = [&](size_t bytes, GpuBuf& dst) -> bool {
+        bool aok = gpu_alloc_device(bytes, 4096u, dst, err);
+        while (!aok && opts_.pp_worker_stage < 0 && muse_kv::is_oom_error(err) && evict_lru_slot(-1)) {
+          err.clear();
+          aok = gpu_alloc_device(bytes, 4096u, dst, err);
+        }
+        return aok;
+      };
+      if (!alloc_transient(active_sc_layout.total_bytes, transient_scratch.buf) ||
+          !alloc_transient(vis_weights_.stage_buffer_bytes(), transient_stage.buf)) {
+        return false;
+      }
+    }
+    GpuBuf& active_scratch = vis_offload_host_ ? transient_scratch.buf : vis_scratch_slab_;
+
     out_embeds_f32.resize(total_merged * static_cast<size_t>(TD), 0.0f);
     size_t out_row_off = 0;
 
     for (const auto& img : images) {
       const int32_t S = img.num_patches;
       const int32_t N = img.num_merged_tokens;
-      if (S <= 0 || N <= 0 || S > vis_scratch_layout_.cap_patches) {
-        err = "MuseGlimmerEngine: image patches exceed vision scratch capacity";
-        return false;
-      }
       const auto sched = muse_vision::build_muse_vision_schedule(img.grid_h, img.grid_w, cfg);
-      const auto& L = vis_scratch_layout_;
-      auto sva = [&](size_t o) -> uint64_t { return vis_scratch_slab_.va + o; };
+      const auto& L = active_sc_layout;
+      auto sva = [&](size_t o) -> uint64_t { return active_scratch.va + o; };
 
-      if (!gpu_h2d(vis_scratch_slab_, L.pixel_bf16_off, img.pixel_values_bf16.data(),
+      if (!gpu_h2d(active_scratch, L.pixel_bf16_off, img.pixel_values_bf16.data(),
                    img.pixel_values_bf16.size() * sizeof(uint16_t), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.win_idx_off, sched.window_index.data(),
+          !gpu_h2d(active_scratch, L.win_idx_off, sched.window_index.data(),
                    sched.window_index.size() * sizeof(int32_t), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.merged_src_off, sched.merged_src_indices.data(),
+          !gpu_h2d(active_scratch, L.merged_src_off, sched.merged_src_indices.data(),
                    sched.merged_src_indices.size() * sizeof(int32_t), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.cu_win_off, sched.cu_window_seqlens.data(),
+          !gpu_h2d(active_scratch, L.cu_win_off, sched.cu_window_seqlens.data(),
                    sched.cu_window_seqlens.size() * sizeof(int32_t), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.cu_full_off, sched.cu_full_seqlens.data(),
+          !gpu_h2d(active_scratch, L.cu_full_off, sched.cu_full_seqlens.data(),
                    sched.cu_full_seqlens.size() * sizeof(int32_t), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.pos_idx_off, sched.pos_interp_idx.data(),
+          !gpu_h2d(active_scratch, L.pos_idx_off, sched.pos_interp_idx.data(),
                    sched.pos_interp_idx.size() * sizeof(int32_t), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.pos_w_off, sched.pos_interp_w.data(),
+          !gpu_h2d(active_scratch, L.pos_w_off, sched.pos_interp_w.data(),
                    sched.pos_interp_w.size() * sizeof(float), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.rope_cos_off, sched.rope_cos.data(),
+          !gpu_h2d(active_scratch, L.rope_cos_off, sched.rope_cos.data(),
                    sched.rope_cos.size() * sizeof(float), err) ||
-          !gpu_h2d(vis_scratch_slab_, L.rope_sin_off, sched.rope_sin.data(),
+          !gpu_h2d(active_scratch, L.rope_sin_off, sched.rope_sin.data(),
                    sched.rope_sin.size() * sizeof(float), err)) {
         return false;
       }
 
-      GpuBurst burst(this, 640u);
-      auto emit_gemm = [&](uint64_t x_va, uint64_t w_va, uint64_t b_va,
+      auto emit_gemm = [&](GpuBurst& burst, uint64_t x_va, uint64_t w_va, uint64_t b_va,
                            uint64_t o_f32, uint64_t o_bf16,
                            int32_t M, int32_t No, int32_t Ko,
                            int32_t add_res, int32_t act_gelu) -> bool {
@@ -29707,31 +29787,31 @@ class MuseGlimmerEngine {
             }, err);
       };
 
-      // 1. Patch projection -> [S, 1536] F32 (aliased in q_f32).
-      if (!emit_gemm(sva(L.pixel_bf16_off), vis_weights_.patch_embed_w, 0ull,
-                     sva(L.q_f32_off), 0ull, S, D, PDIM, 0, 0)) return false;
+      auto emit_pre = [&](GpuBurst& burst, uint64_t patch_w, uint64_t pos_tbl,
+                          uint64_t ln_pre_w, uint64_t ln_pre_b) -> bool {
+        // 1. Patch projection -> [S, 1536] F32 (aliased in q_f32).
+        if (!emit_gemm(burst, sva(L.pixel_bf16_off), patch_w, 0ull,
+                       sva(L.q_f32_off), 0ull, S, D, PDIM, 0, 0)) return false;
+        // 2. + bilinear pos table + ln_pre + window_index gather -> hidden_f32, norm_bf16.
+        return burst.emit(
+            k_.vis_pos_ln_gather_bf16, static_cast<uint32_t>(S), 1u, 1u, 256u, 1u, 1u,
+            [&](GpuArgPacker& kp) {
+              return kp.push_ptr(sva(L.q_f32_off), err) &&
+                     kp.push_ptr(pos_tbl, err) &&
+                     kp.push_ptr(sva(L.pos_idx_off), err) &&
+                     kp.push_ptr(sva(L.pos_w_off), err) &&
+                     kp.push_ptr(sva(L.win_idx_off), err) &&
+                     kp.push_ptr(ln_pre_w, err) &&
+                     kp.push_ptr(ln_pre_b, err) &&
+                     kp.push_ptr(sva(L.hidden_f32_off), err) &&
+                     kp.push_ptr(sva(L.norm_bf16_off), err) &&
+                     kp.push<int32_t>(S, err) && kp.push<int32_t>(D, err) &&
+                     kp.push<float>(cfg.layer_norm_eps, err);
+            }, err);
+      };
 
-      // 2. + bilinear pos table + ln_pre + window_index gather -> hidden_f32, norm_bf16.
-      if (!burst.emit(
-              k_.vis_pos_ln_gather_bf16, static_cast<uint32_t>(S), 1u, 1u, 256u, 1u, 1u,
-              [&](GpuArgPacker& kp) {
-                return kp.push_ptr(sva(L.q_f32_off), err) &&
-                       kp.push_ptr(vis_weights_.pos_emb_table, err) &&
-                       kp.push_ptr(sva(L.pos_idx_off), err) &&
-                       kp.push_ptr(sva(L.pos_w_off), err) &&
-                       kp.push_ptr(sva(L.win_idx_off), err) &&
-                       kp.push_ptr(vis_weights_.ln_pre_w, err) &&
-                       kp.push_ptr(vis_weights_.ln_pre_b, err) &&
-                       kp.push_ptr(sva(L.hidden_f32_off), err) &&
-                       kp.push_ptr(sva(L.norm_bf16_off), err) &&
-                       kp.push<int32_t>(S, err) && kp.push<int32_t>(D, err) &&
-                       kp.push<float>(cfg.layer_norm_eps, err);
-              }, err)) return false;
-
-      // 3. 50 ViT-G/14 transformer layers.
       const int32_t n_win_segs = static_cast<int32_t>(sched.cu_window_seqlens.size()) - 1;
-      for (int32_t l = 0; l < cfg.num_layers; ++l) {
-        const auto& lp = vis_weights_.layers[static_cast<size_t>(l)];
+      auto emit_layer = [&](GpuBurst& burst, int32_t l, const muse_vision::VisionLayerPtrs& lp) -> bool {
         if (!burst.emit(
                 k_.vis_layernorm_bf16, static_cast<uint32_t>(S), 1u, 1u, 256u, 1u, 1u,
                 [&](GpuArgPacker& kp) {
@@ -29741,9 +29821,9 @@ class MuseGlimmerEngine {
                          kp.push<int32_t>(S, err) && kp.push<int32_t>(D, err) &&
                          kp.push<float>(cfg.layer_norm_eps, err);
                 }, err)) return false;
-        if (!emit_gemm(sva(L.norm_bf16_off), lp.q_w, lp.q_b, sva(L.q_f32_off), 0ull, S, D, D, 0, 0) ||
-            !emit_gemm(sva(L.norm_bf16_off), lp.k_w, lp.k_b, sva(L.k_f32_off), 0ull, S, D, D, 0, 0) ||
-            !emit_gemm(sva(L.norm_bf16_off), lp.v_w, lp.v_b, sva(L.v_f32_off), 0ull, S, D, D, 0, 0)) {
+        if (!emit_gemm(burst, sva(L.norm_bf16_off), lp.q_w, lp.q_b, sva(L.q_f32_off), 0ull, S, D, D, 0, 0) ||
+            !emit_gemm(burst, sva(L.norm_bf16_off), lp.k_w, lp.k_b, sva(L.k_f32_off), 0ull, S, D, D, 0, 0) ||
+            !emit_gemm(burst, sva(L.norm_bf16_off), lp.v_w, lp.v_b, sva(L.v_f32_off), 0ull, S, D, D, 0, 0)) {
           return false;
         }
         if (!burst.emit(
@@ -29776,7 +29856,7 @@ class MuseGlimmerEngine {
                          kp.push<int32_t>(n_segs, err) && kp.push<float>(scale, err);
                 }, err)) return false;
         // attn.proj + residual -> hidden_f32.
-        if (!emit_gemm(sva(L.norm_bf16_off), lp.o_w, lp.o_b, sva(L.hidden_f32_off), 0ull, S, D, D, 1, 0)) {
+        if (!emit_gemm(burst, sva(L.norm_bf16_off), lp.o_w, lp.o_b, sva(L.hidden_f32_off), 0ull, S, D, D, 1, 0)) {
           return false;
         }
         if (!burst.emit(
@@ -29789,43 +29869,108 @@ class MuseGlimmerEngine {
                          kp.push<float>(cfg.layer_norm_eps, err);
                 }, err)) return false;
         // mlp.fc1 + exact GELU -> mlp_bf16; mlp.fc2 + residual -> hidden_f32.
-        if (!emit_gemm(sva(L.norm_bf16_off), lp.fc1_w, lp.fc1_b, 0ull, sva(L.mlp_bf16_off), S, MLP, D, 0, 1) ||
-            !emit_gemm(sva(L.mlp_bf16_off), lp.fc2_w, lp.fc2_b, sva(L.hidden_f32_off), 0ull, S, D, MLP, 1, 0)) {
+        return emit_gemm(burst, sva(L.norm_bf16_off), lp.fc1_w, lp.fc1_b, 0ull, sva(L.mlp_bf16_off), S, MLP, D, 0, 1) &&
+               emit_gemm(burst, sva(L.mlp_bf16_off), lp.fc2_w, lp.fc2_b, sva(L.hidden_f32_off), 0ull, S, D, MLP, 1, 0);
+      };
+
+      auto emit_post = [&](GpuBurst& burst, uint64_t ln_post_w, uint64_t ln_post_b,
+                           uint64_t fc1_w, uint64_t fc2_w, uint64_t proj_w) -> bool {
+        // 4. Reverse window permute + ln_post + 2x2 pixel shuffle -> merged_bf16 [N, 6144].
+        if (!burst.emit(
+                k_.vis_unperm_ln_shuffle_bf16, static_cast<uint32_t>(N), 4u, 1u, 256u, 1u, 1u,
+                [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(sva(L.hidden_f32_off), err) &&
+                         kp.push_ptr(sva(L.merged_src_off), err) &&
+                         kp.push_ptr(ln_post_w, err) &&
+                         kp.push_ptr(ln_post_b, err) &&
+                         kp.push_ptr(sva(L.merged_bf16_off), err) &&
+                         kp.push<int32_t>(N, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<float>(cfg.layer_norm_eps, err);
+                }, err)) return false;
+        // 5. vision_adapter (fc1 -> gelu -> fc2 -> gelu) -> vision_projection -> weightless RMSNorm.
+        if (!emit_gemm(burst, sva(L.merged_bf16_off), fc1_w, 0ull, 0ull, sva(L.ad1_bf16_off), N, PD, OD, 0, 1) ||
+            !emit_gemm(burst, sva(L.ad1_bf16_off), fc2_w, 0ull, 0ull, sva(L.ad2_bf16_off), N, PD, PD, 0, 1) ||
+            !emit_gemm(burst, sva(L.ad2_bf16_off), proj_w, 0ull, sva(L.out_f32_off), 0ull, N, TD, PD, 0, 0)) {
           return false;
+        }
+        return burst.emit(
+            k_.vis_rmsnorm_f32, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
+            [&](GpuArgPacker& kp) {
+              return kp.push_ptr(sva(L.out_f32_off), err) &&
+                     kp.push<int32_t>(N, err) && kp.push<int32_t>(TD, err) &&
+                     kp.push<float>(cfg.text_rms_norm_eps, err);
+            }, err);
+      };
+
+      if (!vis_offload_host_) {
+        GpuBurst burst(this, 640u);
+        if (!emit_pre(burst, vis_weights_.patch_embed_w, vis_weights_.pos_emb_table,
+                      vis_weights_.ln_pre_w, vis_weights_.ln_pre_b)) {
+          return false;
+        }
+        for (int32_t l = 0; l < cfg.num_layers; ++l) {
+          if (!emit_layer(burst, l, vis_weights_.layers[static_cast<size_t>(l)])) return false;
+        }
+        if (!emit_post(burst, vis_weights_.ln_post_w, vis_weights_.ln_post_b,
+                       vis_weights_.adapter_fc1_w, vis_weights_.adapter_fc2_w,
+                       vis_weights_.vision_proj_w)) {
+          return false;
+        }
+        if (!burst.flush(err)) return false;
+      } else {
+        const uint64_t sva_stage = transient_stage.buf.va;
+        // Phase 1: pre-layer weights (~6.5 MiB).
+        if (!gpu_h2d(transient_stage.buf, 0u,
+                     vis_host_weights_.data() + vis_weights_.pre_off,
+                     vis_weights_.pre_bytes, err)) {
+          return false;
+        }
+        {
+          GpuBurst pre_burst(this, 8u);
+          if (!emit_pre(pre_burst,
+                        vis_weights_.rebase_pre(vis_weights_.patch_embed_w, sva_stage),
+                        vis_weights_.rebase_pre(vis_weights_.pos_emb_table, sva_stage),
+                        vis_weights_.rebase_pre(vis_weights_.ln_pre_w, sva_stage),
+                        vis_weights_.rebase_pre(vis_weights_.ln_pre_b, sva_stage)) ||
+              !pre_burst.flush(err)) {
+            return false;
+          }
+        }
+        // Phase 2: 50 ViT-G/14 layers streamed one layer (~70.5 MiB) at a time.
+        for (int32_t l = 0; l < cfg.num_layers; ++l) {
+          if (!gpu_h2d(transient_stage.buf, 0u,
+                       vis_host_weights_.data() + vis_weights_.layer_offs[static_cast<size_t>(l)],
+                       vis_weights_.layer_bytes[static_cast<size_t>(l)], err)) {
+            return false;
+          }
+          GpuBurst layer_burst(this, 16u);
+          if (!emit_layer(layer_burst, l, vis_weights_.rebased_layer(l, sva_stage)) ||
+              !layer_burst.flush(err)) {
+            return false;
+          }
+        }
+        // Phase 3: post-layer adapter + projection (~132.0 MiB).
+        if (!gpu_h2d(transient_stage.buf, 0u,
+                     vis_host_weights_.data() + vis_weights_.post_off,
+                     vis_weights_.post_bytes, err)) {
+          return false;
+        }
+        {
+          GpuBurst post_burst(this, 8u);
+          if (!emit_post(post_burst,
+                         vis_weights_.rebase_post(vis_weights_.ln_post_w, sva_stage),
+                         vis_weights_.rebase_post(vis_weights_.ln_post_b, sva_stage),
+                         vis_weights_.rebase_post(vis_weights_.adapter_fc1_w, sva_stage),
+                         vis_weights_.rebase_post(vis_weights_.adapter_fc2_w, sva_stage),
+                         vis_weights_.rebase_post(vis_weights_.vision_proj_w, sva_stage)) ||
+              !post_burst.flush(err)) {
+            return false;
+          }
         }
       }
 
-      // 4. Reverse window permute + ln_post + 2x2 pixel shuffle -> merged_bf16 [N, 6144].
-      if (!burst.emit(
-              k_.vis_unperm_ln_shuffle_bf16, static_cast<uint32_t>(N), 4u, 1u, 256u, 1u, 1u,
-              [&](GpuArgPacker& kp) {
-                return kp.push_ptr(sva(L.hidden_f32_off), err) &&
-                       kp.push_ptr(sva(L.merged_src_off), err) &&
-                       kp.push_ptr(vis_weights_.ln_post_w, err) &&
-                       kp.push_ptr(vis_weights_.ln_post_b, err) &&
-                       kp.push_ptr(sva(L.merged_bf16_off), err) &&
-                       kp.push<int32_t>(N, err) && kp.push<int32_t>(D, err) &&
-                       kp.push<float>(cfg.layer_norm_eps, err);
-              }, err)) return false;
-
-      // 5. vision_adapter (fc1 -> gelu -> fc2 -> gelu) -> vision_projection -> weightless RMSNorm.
-      if (!emit_gemm(sva(L.merged_bf16_off), vis_weights_.adapter_fc1_w, 0ull, 0ull, sva(L.ad1_bf16_off), N, PD, OD, 0, 1) ||
-          !emit_gemm(sva(L.ad1_bf16_off), vis_weights_.adapter_fc2_w, 0ull, 0ull, sva(L.ad2_bf16_off), N, PD, PD, 0, 1) ||
-          !emit_gemm(sva(L.ad2_bf16_off), vis_weights_.vision_proj_w, 0ull, sva(L.out_f32_off), 0ull, N, TD, PD, 0, 0)) {
-        return false;
-      }
-      if (!burst.emit(
-              k_.vis_rmsnorm_f32, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
-              [&](GpuArgPacker& kp) {
-                return kp.push_ptr(sva(L.out_f32_off), err) &&
-                       kp.push<int32_t>(N, err) && kp.push<int32_t>(TD, err) &&
-                       kp.push<float>(cfg.text_rms_norm_eps, err);
-              }, err)) return false;
-
-      if (!burst.flush(err)) return false;
-
       float* dst = out_embeds_f32.data() + out_row_off * static_cast<size_t>(TD);
-      if (!gpu_d2h(dst, vis_scratch_slab_, L.out_f32_off,
+      if (!gpu_d2h(dst, active_scratch, L.out_f32_off,
                    static_cast<size_t>(N) * static_cast<size_t>(TD) * sizeof(float), err)) {
         return false;
       }
@@ -29971,7 +30116,9 @@ class MuseGlimmerEngine {
 #else
  public:
   [[nodiscard]] bool has_vision() const noexcept { return false; }
+  [[nodiscard]] bool vision_offload_host() const noexcept { return false; }
   [[nodiscard]] size_t vision_weights_bytes() const noexcept { return 0u; }
+  [[nodiscard]] size_t vision_host_weights_bytes() const noexcept { return 0u; }
   [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return 0; }
   bool load_vision_model(const std::filesystem::path& /*path*/, int32_t /*max_image_tokens*/, std::string& err) {
     err = "vision requires GPU backend";

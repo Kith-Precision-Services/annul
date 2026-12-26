@@ -70,6 +70,7 @@ struct CliOptions {
   std::string assistant_dir;
   std::string vision_model_path;
   int32_t vision_max_tokens{1024};
+  bool vision_offload_host{false};
   std::string solospec_adapter_path;
   std::string solospec_litetree_path;
   int32_t solospec_block{0};
@@ -171,6 +172,7 @@ void print_usage(const char* argv0) {
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
       << "  --vision-model <path>  Optional Muse Glimmer 1.5 BF16 vision safetensors (or model dir)\n"
       << "  --vision-max-tokens <N> Max merged image tokens per image (64..4096, default: 1024)\n"
+      << "  --vision-offload <gpu|host> Vision weight placement: gpu (VRAM, default) or host (0 MiB idle VRAM, layer-streamed)\n"
       << "  --solospec-adapter <p> Path to SoloSpec LoRA adapter dir or GGUF sidecar ('off' clears)\n"
       << "  --solospec-litetree <p> Optional path to SoloSpec LiteTree head safetensors\n"
       << "  --solospec-block <N>   SoloSpec draft block width 2..32 (default: 0 = adapter config)\n"
@@ -447,6 +449,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.vision_max_tokens = static_cast<int32_t>(n);
+    } else if (arg == "--vision-offload") {
+      auto v = need_val(arg);
+      if (v == "gpu") opts.vision_offload_host = false;
+      else if (v == "host") opts.vision_offload_host = true;
+      else { err = "invalid --vision-offload (expected gpu or host)"; return false; }
     }
     else if (arg == "--solospec-tree-nodes") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) { err = "invalid --solospec-tree-nodes (0..64)"; return false; }
@@ -4525,7 +4532,9 @@ class MuseScheduler {
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_offload\":\"" << (engine_.vision_offload_host() ? "host" : "gpu") << "\""
         << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+        << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
         << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
@@ -4591,7 +4600,9 @@ class MuseScheduler {
          << ",\"loop_avg_passes\":" << loop_avg_buf
          << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+         << ",\"vision_offload\":\"" << (engine_.vision_offload_host() ? "host" : "gpu") << "\""
          << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+         << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
          << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
          << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
          << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
@@ -9259,7 +9270,91 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear)\n";
+  // Test --vision-offload CLI parsing + VisionWeightsLayout 3-phase rebase + transient scratch sizing.
+  {
+    auto parse_args = [](std::initializer_list<const char*> args, CliOptions& out, std::string& perr) -> bool {
+      std::vector<std::string> storage(args.begin(), args.end());
+      std::vector<char*> argv;
+      argv.reserve(storage.size());
+      for (auto& s : storage) argv.push_back(s.data());
+      out = CliOptions{};
+      perr.clear();
+      return parse_cli(static_cast<int>(argv.size()), argv.data(), out, perr);
+    };
+    CliOptions o_def{}, o_gpu{}, o_host{}, o_bad{};
+    std::string perr;
+    if (!parse_args({"annul_muse_serve", "--self-test"}, o_def, perr) || o_def.vision_offload_host) {
+      std::cerr << "[annul_muse] self-test failed: default vision_offload_host must be false\n";
+      return 1;
+    }
+    if (!parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "gpu"}, o_gpu, perr) ||
+        o_gpu.vision_offload_host) {
+      std::cerr << "[annul_muse] self-test failed: --vision-offload gpu parse\n";
+      return 1;
+    }
+    if (!parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "host"}, o_host, perr) ||
+        !o_host.vision_offload_host) {
+      std::cerr << "[annul_muse] self-test failed: --vision-offload host parse\n";
+      return 1;
+    }
+    if (parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "cpu"}, o_bad, perr) ||
+        perr.find("invalid --vision-offload") == std::string::npos) {
+      std::cerr << "[annul_muse] self-test failed: invalid --vision-offload must be rejected\n";
+      return 1;
+    }
+
+    // Verify 3-phase layout rebasing (host slab_base_va == 0 -> transient stage_va) and stage sizing.
+    kps::keel::muse_vision::VisionWeightsLayout wl{};
+    wl.slab_base_va = 0ull;
+    wl.pre_off = 0u;
+    wl.pre_bytes = 6400u;
+    wl.patch_embed_w = 0u;
+    wl.pos_emb_table = 256u;
+    wl.ln_pre_w = 5120u;
+    wl.ln_pre_b = 5632u;
+    wl.layer_offs[0] = 6400u;
+    wl.layer_bytes[0] = 73966080u;
+    wl.layers[0].norm1_w = 6400u;
+    wl.layers[0].q_w = 6400u + 8192u;
+    wl.layers[0].fc2_b = 6400u + 73965056u;
+    wl.layer_offs[1] = 6400u + 73966080u;
+    wl.layer_bytes[1] = 73966080u;
+    wl.layers[1].norm1_w = wl.layer_offs[1];
+    wl.layers[1].fc2_w = wl.layer_offs[1] + 50000000u;
+    wl.max_layer_bytes = 73966080u;
+    wl.post_off = 3700000000ull;
+    wl.post_bytes = 138412032u;
+    wl.ln_post_w = wl.post_off;
+    wl.ln_post_b = wl.post_off + 3072u;
+    wl.adapter_fc1_w = wl.post_off + 8192u;
+    wl.adapter_fc2_w = wl.post_off + 50339840u;
+    wl.vision_proj_w = wl.post_off + 83894272u;
+    const uint64_t stage_va = 0x7000000000ull;
+    if (wl.stage_buffer_bytes() != wl.post_bytes ||
+        wl.rebase_pre(wl.pos_emb_table, stage_va) != stage_va + 256u ||
+        wl.rebase_post(wl.vision_proj_w, stage_va) != stage_va + 83894272u) {
+      std::cerr << "[annul_muse] self-test failed: VisionWeightsLayout pre/post rebase mismatch\n";
+      return 1;
+    }
+    const auto rl1 = wl.rebased_layer(1, stage_va);
+    if (rl1.norm1_w != stage_va || rl1.fc2_w != stage_va + 50000000u) {
+      std::cerr << "[annul_muse] self-test failed: VisionWeightsLayout layer rebase mismatch\n";
+      return 1;
+    }
+
+    // Transient scratch scales with actual image patches (OCR 168 patches << 4096 max patches).
+    const auto cfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
+    const auto sc_ocr = kps::keel::muse_vision::VisionScratchLayout::Build(168, cfg);
+    const auto sc_max = kps::keel::muse_vision::VisionScratchLayout::Build(4096, cfg);
+    if (sc_ocr.total_bytes == 0u || sc_ocr.total_bytes >= (16ull << 20) ||
+        sc_max.total_bytes <= (200ull << 20) || sc_max.total_bytes >= (260ull << 20)) {
+      std::cerr << "[annul_muse] self-test failed: VisionScratchLayout transient sizing unexpected ("
+                << sc_ocr.total_bytes << " vs " << sc_max.total_bytes << ")\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear, vision-offload-host)\n";
   return 0;
 }
 
@@ -9377,6 +9472,7 @@ int main(int argc, char** argv) {
   init_opts.dflash_draft_block = opts.dflash_draft_block;
   init_opts.dflash_kv_quant = opts.dflash_kv_quant;
   init_opts.assistant_fitq2_gguf_path = opts.assistant_fitq2_gguf_path;
+  init_opts.vision_offload_host = opts.vision_offload_host;
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;
@@ -9444,9 +9540,15 @@ int main(int argc, char** argv) {
       std::cerr << "[annul_muse] load_vision_model failed: " << err << "\n";
       return 1;
     }
-    std::cerr << "[annul_muse] Vision tower loaded ("
-              << (engine.vision_weights_bytes() >> 20)
-              << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+    if (engine.vision_offload_host()) {
+      std::cerr << "[annul_muse] Vision tower loaded (0 MiB VRAM, "
+                << (engine.vision_host_weights_bytes() >> 20)
+                << " MiB BF16 host-offloaded, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+    } else {
+      std::cerr << "[annul_muse] Vision tower loaded ("
+                << (engine.vision_weights_bytes() >> 20)
+                << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+    }
   }
   if (!opts.solospec_adapter_path.empty()) {
     if (!engine.load_solospec_adapter(opts.solospec_adapter_path, err)) {

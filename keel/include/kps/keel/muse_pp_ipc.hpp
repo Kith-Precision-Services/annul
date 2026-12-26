@@ -304,7 +304,10 @@ struct PpWorkerMeta {
   int32_t df_has_fitq2 = 0;
   int32_t vis_loaded = 0;
   int32_t vis_max_image_tokens = 0;
+  int32_t vis_offload_host = 0;
+  int32_t vis_pad = 0;
   uint64_t vis_weights_bytes = 0;
+  uint64_t vis_host_weights_bytes = 0;
   int32_t loop_active = 0;
   int32_t loop_start = 0;
   int32_t loop_end = 0;
