@@ -1,0 +1,13 @@
+Test project /tmp/annul-warm-stride-contract-build
+    Start 41: annul_muse_calls_test
+1/4 Test #41: annul_muse_calls_test ............   Passed    0.36 sec
+    Start 42: annul_muse_frame_test
+2/4 Test #42: annul_muse_frame_test ............   Passed    0.56 sec
+    Start 43: annul_muse_tools_draft_test
+3/4 Test #43: annul_muse_tools_draft_test ......   Passed    1.58 sec
+    Start 45: annul_muse_serve_test
+4/4 Test #45: annul_muse_serve_test ............   Passed   54.75 sec
+
+100% tests passed out of 4
+
+Total Test time (real) =  57.25 sec

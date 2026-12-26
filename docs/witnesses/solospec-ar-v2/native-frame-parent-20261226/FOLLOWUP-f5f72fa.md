@@ -1,0 +1,7 @@
+# Inherited test-contract tear healed; native four-test slate green
+
+Annul f5f72fa7e86a51bb486c170ef21ecc758e5c55d8 on atlas/muse-pp-warm-stride-test-contract is based on native-export877029e. The only changed file is serve/tests/muse_serve_test.cpp (+7/-1). It aligns the warm-PP waiting11 expectation to1, adds PP waiting3->4 and4->1 and single-GPU waiting3/4->2, and preserves every cold case. No serving source, scheduler, CLI, backend, weights or runtime policy changed.
+
+The twin's own CPU-only Release build used all GPU backends/Catalyst OFF, with -UNDEBUG last in test compile flags. The torn serve test passed first (54.50s), then one full pass of calls/frame/tools_draft/serve passed4/4 (57.25s total). Parent read the diff, verified no serving-source changes, checked actual compile flags, and read the complete93-line LastTest output, not just the summary. Output and torn/full summaries are retained here. CPU-specific GPU cases are explicitly skipped; this is not live model performance or qualification.
+
+This closes the inherited test red recorded in FOLLOWUP-v3.md without changing the d3d094e winning warm-PP policy. The separate real producer/consumer sampling-shape red remains open at Starforge06a1b13: native export emits min_p0.0, but the consumer's exact-four-key validator rejects it. Do not confuse the native4/4 slate with that not-yet-passed actual-file join. No new model inference, cache generation or training was performed by the parent.
