@@ -138,7 +138,7 @@ void print_usage(std::ostream& os) {
         "[--[no-]loop-prefill-compact] "
         "[--draft-layers 48-51|none] [--tap-layers 9,19,29,39,47] [--top-k 64] [--unnormalized-topk] "
         "[--tap-pre-window 0] [--max-ctx 8192] [--max-batch 512] [--max-logit-rows 128] "
-        "[--max-rows 0] [--max-turn-tokens 0]\n";
+        "[--max-rows 0] [--max-turn-tokens 0] [--shard-rows 0]\n";
 }
 
 }  // namespace
@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
   int32_t tap_pre_window = 0;
   int32_t max_rows = 0;
   int32_t max_turn_tokens = 0;
+  int32_t shard_rows = 0;
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_logit_rows = 128;
@@ -258,6 +259,7 @@ int main(int argc, char** argv) {
     else if (a == "--tap-pre-window") tap_pre_window = std::stoi(need("--tap-pre-window"));
     else if (a == "--max-rows") max_rows = std::stoi(need("--max-rows"));
     else if (a == "--max-turn-tokens") max_turn_tokens = std::stoi(need("--max-turn-tokens"));
+    else if (a == "--shard-rows") shard_rows = std::stoi(need("--shard-rows"));
     else if (a == "--max-ctx") max_ctx = std::stoi(need("--max-ctx"));
     else if (a == "--max-batch") max_batch = std::stoi(need("--max-batch"));
     else if (a == "--max-logit-rows") {
@@ -439,84 +441,101 @@ int main(int argc, char** argv) {
   spec.max_sup_chunk = max_logit_rows;
   spec.unnormalized_topk = unnormalized_topk;
 
-  std::vector<TensorEntry> entries;
-  std::vector<std::vector<uint8_t>> blobs;
-  std::ostringstream rows_meta;
-  rows_meta << "[";
-
+  if (shard_rows < 0) {
+    std::cerr << "--shard-rows must be >= 0\n";
+    return 2;
+  }
+  const size_t rows_per_shard = (shard_rows > 0) ? static_cast<size_t>(shard_rows) : rows.size();
+  const bool multi_shard = (shard_rows > 0);
   int64_t total_toks = 0;
+  int32_t n_shards_written = 0;
   const auto t0 = std::chrono::steady_clock::now();
-  for (size_t ri = 0; ri < rows.size(); ++ri) {
-    const auto& r = rows[ri];
-    kps::keel::MuseGlimmerEngine::MuseTeacherRowCapture cap{};
-    if (!engine.capture_solospec_teacher_row(r.ids, r.p0, r.n_pos, spec, cap, err)) {
-      std::cerr << "row " << ri << " capture failed: " << err << "\n";
+
+  for (size_t s_beg = 0; s_beg < rows.size(); s_beg += rows_per_shard) {
+    const size_t s_end = std::min(rows.size(), s_beg + rows_per_shard);
+    std::vector<TensorEntry> entries;
+    std::vector<std::vector<uint8_t>> blobs;
+    std::ostringstream rows_meta;
+    rows_meta << "[";
+
+    for (size_t ri = s_beg; ri < s_end; ++ri) {
+      const size_t local_ri = ri - s_beg;
+      const auto& r = rows[ri];
+      kps::keel::MuseGlimmerEngine::MuseTeacherRowCapture cap{};
+      if (!engine.capture_solospec_teacher_row(r.ids, r.p0, r.n_pos, spec, cap, err)) {
+        std::cerr << "row " << ri << " capture failed: " << err << "\n";
+        return 1;
+      }
+      const int64_t D = engine.arch().dim;
+      const int64_t kvdim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
+      const int64_t n_tap_rows = cap.cap_len - cap.tap_start;
+      for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
+        std::vector<uint8_t> b = to_bytes(cap.htap_bf16[ti]);
+        entries.push_back({"r." + std::to_string(local_ri) + ".htap." + std::to_string(tap_layers[ti]),
+                           "BF16", {n_tap_rows, D}, b.size(), 0});
+        blobs.push_back(std::move(b));
+      }
+      for (size_t di = 0; di < draft_layers.size(); ++di) {
+        std::vector<uint8_t> kb = to_bytes(cap.k_bf16[di]);
+        std::vector<uint8_t> vb = to_bytes(cap.v_bf16[di]);
+        entries.push_back({"r." + std::to_string(local_ri) + ".k." + std::to_string(draft_layers[di]),
+                           "BF16", {cap.cap_len, kvdim}, kb.size(), 0});
+        blobs.push_back(std::move(kb));
+        entries.push_back({"r." + std::to_string(local_ri) + ".v." + std::to_string(draft_layers[di]),
+                           "BF16", {cap.cap_len, kvdim}, vb.size(), 0});
+        blobs.push_back(std::move(vb));
+      }
+      {
+        std::vector<uint8_t> ib = to_bytes(cap.topk_ids);
+        std::vector<uint8_t> pb = to_bytes(cap.topk_probs);
+        entries.push_back({"r." + std::to_string(local_ri) + ".topk_ids", "U32", {cap.n_pos, top_k}, ib.size(), 0});
+        blobs.push_back(std::move(ib));
+        entries.push_back({"r." + std::to_string(local_ri) + ".topk_probs", "F32", {cap.n_pos, top_k}, pb.size(), 0});
+        blobs.push_back(std::move(pb));
+      }
+      if (local_ri > 0) rows_meta << ",";
+      rows_meta << "{\"row_index\":" << local_ri << ",\"ids\":";
+      write_int_vec_json(rows_meta, r.ids);
+      rows_meta << ",\"p0\":" << cap.p0 << ",\"n_pos\":" << cap.n_pos
+                << ",\"tap_start\":" << cap.tap_start << "}";
+      total_toks += cap.cap_len;
+      if ((ri + 1) % 10 == 0 || ri + 1 == rows.size()) {
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::cerr << "[tcache] row=" << (ri + 1) << "/" << rows.size()
+                  << " toks=" << total_toks << " dt=" << dt << "s"
+                  << " tps=" << (static_cast<double>(total_toks) / std::max(1e-6, dt)) << "\n";
+      }
+    }
+    rows_meta << "]";
+
+    char sbuf[32];
+    std::snprintf(sbuf, sizeof(sbuf), "shard_%02d", n_shards_written);
+    const fs::path shard_dir = multi_shard ? (fs::path(out_dir) / sbuf) : fs::path(out_dir);
+    fs::create_directories(shard_dir);
+    const fs::path st_path = shard_dir / "solospec_cache.safetensors";
+    if (!write_safetensors_file(st_path, entries, blobs, err)) {
+      std::cerr << err << "\n";
       return 1;
     }
-    const int64_t D = engine.arch().dim;
-    const int64_t kvdim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
-    const int64_t n_tap_rows = cap.cap_len - cap.tap_start;
-    for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
-      std::vector<uint8_t> b = to_bytes(cap.htap_bf16[ti]);
-      entries.push_back({"r." + std::to_string(ri) + ".htap." + std::to_string(tap_layers[ti]),
-                         "BF16", {n_tap_rows, D}, b.size(), 0});
-      blobs.push_back(std::move(b));
-    }
-    for (size_t di = 0; di < draft_layers.size(); ++di) {
-      std::vector<uint8_t> kb = to_bytes(cap.k_bf16[di]);
-      std::vector<uint8_t> vb = to_bytes(cap.v_bf16[di]);
-      entries.push_back({"r." + std::to_string(ri) + ".k." + std::to_string(draft_layers[di]),
-                         "BF16", {cap.cap_len, kvdim}, kb.size(), 0});
-      blobs.push_back(std::move(kb));
-      entries.push_back({"r." + std::to_string(ri) + ".v." + std::to_string(draft_layers[di]),
-                         "BF16", {cap.cap_len, kvdim}, vb.size(), 0});
-      blobs.push_back(std::move(vb));
-    }
     {
-      std::vector<uint8_t> ib = to_bytes(cap.topk_ids);
-      std::vector<uint8_t> pb = to_bytes(cap.topk_probs);
-      entries.push_back({"r." + std::to_string(ri) + ".topk_ids", "U32", {cap.n_pos, top_k}, ib.size(), 0});
-      blobs.push_back(std::move(ib));
-      entries.push_back({"r." + std::to_string(ri) + ".topk_probs", "F32", {cap.n_pos, top_k}, pb.size(), 0});
-      blobs.push_back(std::move(pb));
+      std::ofstream mfs(shard_dir / "meta.json", std::ios::trunc);
+      const int64_t kvdim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
+      mfs << "{\"draft_layer_ids\":";
+      write_int_vec_json(mfs, draft_layers);
+      mfs << ",\"tap_layer_ids\":";
+      write_int_vec_json(mfs, tap_layers);
+      mfs << ",\"hidden_size\":" << engine.arch().dim
+          << ",\"top_k\":" << top_k
+          << ",\"unnormalized_topk\":" << (unnormalized_topk ? "true" : "false")
+          << ",\"max_logit_rows\":" << max_logit_rows
+          << ",\"kv_dim\":" << kvdim
+          << ",\"rows\":" << rows_meta.str() << "}\n";
     }
-    if (ri > 0) rows_meta << ",";
-    rows_meta << "{\"row_index\":" << ri << ",\"ids\":";
-    write_int_vec_json(rows_meta, r.ids);
-    rows_meta << ",\"p0\":" << cap.p0 << ",\"n_pos\":" << cap.n_pos
-              << ",\"tap_start\":" << cap.tap_start << "}";
-    total_toks += cap.cap_len;
-    if ((ri + 1) % 10 == 0 || ri + 1 == rows.size()) {
-      const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      std::cerr << "[tcache] row=" << (ri + 1) << "/" << rows.size()
-                << " toks=" << total_toks << " dt=" << dt << "s"
-                << " tps=" << (static_cast<double>(total_toks) / std::max(1e-6, dt)) << "\n";
-    }
-  }
-  rows_meta << "]";
-
-  fs::create_directories(out_dir);
-  const fs::path st_path = fs::path(out_dir) / "solospec_cache.safetensors";
-  if (!write_safetensors_file(st_path, entries, blobs, err)) {
-    std::cerr << err << "\n";
-    return 1;
-  }
-  {
-    std::ofstream mfs(fs::path(out_dir) / "meta.json", std::ios::trunc);
-    const int64_t kvdim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
-    mfs << "{\"draft_layer_ids\":";
-    write_int_vec_json(mfs, draft_layers);
-    mfs << ",\"tap_layer_ids\":";
-    write_int_vec_json(mfs, tap_layers);
-    mfs << ",\"hidden_size\":" << engine.arch().dim
-        << ",\"top_k\":" << top_k
-        << ",\"unnormalized_topk\":" << (unnormalized_topk ? "true" : "false")
-        << ",\"max_logit_rows\":" << max_logit_rows
-        << ",\"kv_dim\":" << kvdim
-        << ",\"rows\":" << rows_meta.str() << "}\n";
+    ++n_shards_written;
   }
   const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::cout << "{\"ok\":true,\"rows\":" << rows.size()
+            << ",\"shards\":" << n_shards_written
             << ",\"tokens\":" << total_toks
             << ",\"elapsed_s\":" << total_s
             << ",\"tok_per_s\":" << (static_cast<double>(total_toks) / std::max(1e-6, total_s))
