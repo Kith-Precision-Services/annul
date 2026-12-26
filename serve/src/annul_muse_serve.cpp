@@ -6075,8 +6075,12 @@ class MuseScheduler {
           if (can_df_tree) {
             const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid);
             const int32_t rem_gen = job.req.max_tokens - job.n_gen;
-            const int32_t cap_n = (opts_.verify_bucket > 0)
-                ? std::min(opts_.dflash_tree_nodes, opts_.verify_bucket)
+            const int32_t eff_vb = (opts_.verify_bucket == 0 && engine_.pp_active())
+                ? kps::keel::muse_pp::effective_pp_dflash2_verify_bucket(
+                      1, engine_.pp_stage_count(), effective_verify_bucket(), opts_.dflash_draft_block)
+                : opts_.verify_bucket;
+            const int32_t cap_n = (eff_vb > 0)
+                ? std::min(opts_.dflash_tree_nodes, eff_vb)
                 : opts_.dflash_tree_nodes;
             const int32_t max_n = std::min<int32_t>({cap_n, 64, rem_ctx});
             if (max_n >= 2 && rem_gen >= 1) {
@@ -9660,6 +9664,7 @@ int main(int argc, char** argv) {
   init_opts.pp_devices = opts.pp_devices;
   init_opts.pp_layers = opts.pp_layers;
   init_opts.pp_expect_dflash2 = !opts.assistant_dir.empty();
+  init_opts.pp_expect_gpu_vision = !opts.vision_model_path.empty() && !opts.vision_offload_host;
   init_opts.pp_worker_shm = opts.pp_worker_shm;
   init_opts.pp_worker_stage = opts.pp_worker_stage;
   if (opts.pp_worker_shm.empty() && !opts.pp_devices.empty()) {
