@@ -322,6 +322,39 @@ int main() {
     assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
     assert((auto_layers == std::vector<int32_t>{18, 18, 16}));
 
+    // 52 layers, 4 stages, loop [24,28) passes=4 + DFlash-2 + adaptive early-exit (min=2, eps=0.05):
+    // PP>=4 uses tail_extra=170 so Stage 3 (LM head + 5L DFlash-2) balances Stages 0..2 -> {19, 12, 19, 2}.
+    assert(compute_visit_weighted_pp_layers(
+        52, 4, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
+    assert((auto_layers == std::vector<int32_t>{19, 12, 19, 2}));
+    assert(classify_pp_loop_span(19, 31, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+
+    // 52 layers, 8 stages, loop [24,28) passes=4 + DFlash-2 + adaptive early-exit:
+    // Stage 7 gets 1 trunk layer + tail, loop [24,28) stays Owned on one stage.
+    assert(compute_visit_weighted_pp_layers(
+        52, 8, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
+    assert((auto_layers == std::vector<int32_t>{8, 8, 8, 4, 7, 8, 8, 1}));
+    assert(classify_pp_loop_span(24, 28, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+
+    // Stage-0 GPU-resident Vision VRAM cap:
+    // - 10 GiB GPU (e.g. RTX 3080) + 3.75 GiB BF16 Vision -> caps Stage 0 to 6 layers -> {6, 18, 19, 9}
+    //   so Stage 0 keeps healthy KV headroom instead of choking to bottleneck_kv_tokens == 0.
+    // - 24 GiB GPU -> unconstrained (0) -> keeps full compute-balanced {19, 12, 19, 2}.
+    const int32_t s0_10g = compute_pp_stage0_max_layers_for_vision(
+        size_t{10240ull} << 20, size_t{3840ull} << 20, size_t{1792ull} << 20,
+        size_t{300ull} << 20, 52, 4);
+    assert(s0_10g == 6);
+    assert(compute_visit_weighted_pp_layers(
+        52, 4, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true,
+        /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f, /*stage0_max_layers=*/s0_10g));
+    assert((auto_layers == std::vector<int32_t>{6, 18, 19, 9}));
+    assert(classify_pp_loop_span(24, 43, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+
+    const int32_t s0_24g = compute_pp_stage0_max_layers_for_vision(
+        size_t{24576ull} << 20, size_t{3840ull} << 20, size_t{1792ull} << 20,
+        size_t{300ull} << 20, 52, 4);
+    assert(s0_24g == 0);
+
     // Invalid inputs fail cleanly.
     assert(!compute_visit_weighted_pp_layers(52, 1, 24, 28, 4, auto_layers, aerr));
     assert(!compute_visit_weighted_pp_layers(52, 3, 24, 60, 4, auto_layers, aerr));
@@ -747,8 +780,21 @@ int main() {
       assert(!evaluate_dflash2_spec_crossover(
           64, plan_pp_dflash2_cohorts(64, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
 
+      // PP=4 keeps M<=32 fast verify tiles across C=1..32 (db=8) and honors explicit overrides;
+      // PP=3 stays unchanged at 64.
+      assert(effective_pp_dflash2_verify_bucket(1, 4, 64, 0) == 32);
+      for (int32_t c : {1, 2, 8, 16, 32}) {
+        assert(effective_pp_dflash2_verify_bucket(c, 4, 64, 8) == 32);
+      }
+      assert(effective_pp_dflash2_verify_bucket(32, 4, 128, 8) == 128);
+      assert(effective_pp_dflash2_verify_bucket(1, 3, 64, 8) == 64);
+      assert(effective_pp_dflash2_verify_bucket(8, 3, 64, 8) == 64);
+
       // PP=8 keeps B=2..64 speculative by default (effective_pp_max_conc == 0) with
-      // M<=32 verify tile at B=24..32 (draft_block=8) and V_b=8 at B=48..64.
+      // M<=32 verify tile at B=1..32 (draft_block=8) and M=48..64 at B=48..64.
+      assert(effective_pp_dflash2_verify_bucket(1, 8, 64, 8) == 32);
+      assert(effective_pp_dflash2_verify_bucket(48, 8, 64, 8) == 64);
+      assert(effective_pp_dflash2_verify_bucket(64, 8, 64, 8) == 64);
       for (int32_t c : {2, 8, 16, 24, 32, 48, 64}) {
         const int32_t eff_vb = effective_pp_dflash2_verify_bucket(c, 8, 64, 8);
         const int32_t rk = target_pp_dflash2_ring_cohorts(c, 8, eff_vb);
