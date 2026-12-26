@@ -1,0 +1,44 @@
+AUDIT REPORT — SoloSpec-AR v2 runtime, HEAD b77de8d, no changes made. No root proven. No patch, no commit, no benchmarks, no SSH.
+
+A. POST_PRUNE / TREE EXPAND
+
+Proven semantics, host and device agree:
+- use_post_prune = (V_b >= 8 && sched.n_depths >= 3) — muse_glimmer_engine.hpp:31460.
+  So C12 V=4: false. C32 V=2: false. C1 V=32 D7: true. D2: false.
+- enable_early_stop = (C==1 && early_stop>0 && V_b>16 && n_depths>3) — :31459.
+  HTTP depth2 vs depth7 confounds post_prune AND early_stop. Cannot attribute +11% to post_prune alone.
+- post_prune_keep = max(expand_count[d], min(32, V_b-1)) — :31605-31607. V=32 gives 31 per depth.
+- Intermediate depths: top want_keep edges accumulate into cand pool; only first eff_beam <= n_expand become next-depth beam — muse_solospec_ar.hpp:1345-1391; muse_solospec_verify_kernel.hpp:2255-2317.
+- Final depth: prefix-closed global best-first over accumulated cands, target min(max_nodes, cand_count), cap 16 if early-triggered — muse_solospec_ar.hpp:1392-1438; verify_kernel.hpp:2327-2421.
+
+Disproved:
+- out_tail_pos identical for siblings is correct. It is a logical depth position, base_pos+kv_pos_bias+depth+1 — host :1377,:1467; device :2293,:2452. The distinct KV slot is separate: next_kv_pos = base_pos+kv_pos_bias+u — host :1368,:1457; device :2296,:2455.
+- gqa16_tree_shared does not consume a gqa_tail_pos pointer. Engine dispatch :31715-31744 passes gqa_q_pos, row_base_pos, row_tail_off, row_tail_len, ancestry mask. Kernel muse_aql_kernels.hpp:15034-15101 uses dev_rope_pos[tail_off+j] only for SWA distance. The tail_off formula :31529-31536 lands in the following gqa_tail_pos field by layout — :32392-32394. So gqa_tail_pos is write-only as a named pointer; its bytes are only read through that alias for SWA cutoff. No KV-slot corruption shown.
+- early_stop semantics are coherent: only depth>=2, max_nodes>16, exp(max_cum_log_q) < 0.04 — host :1333-1341; device :2141-2176. It then finalizes capped at 16 and later depths pad/skip. Never enabled for C12/C32.
+
+Suspected but not proven:
+- Final global best-first may trade deep chain nodes for extra shallow leaves (want_keep 31 vs beam 6-8). Availability requires parent selected, so it is not simply "all shallow first", but depth distribution under real sampled scores is untested. Existing V64 D7 host test, muse_solospec_ar_test.cpp:1440-1518, only uses a high-confidence parent-0 chain and asserts depth 7.
+
+B. C32 V=2 vs C12 V=4 — PARADOX DISPROVED
+
+- plan_batched_tree_layout cap 64: C12 -> V=4, C32 -> V=2 — muse_tree_spec.hpp:223-246; serve/src/annul_muse_serve.cpp:7598-7618.
+- Bench loop stops when ANY stream hits 192 tokens or EOS — annul_muse_serve.cpp:7668-7688. Prompts are b%8 — :7604. C12 mixes prompts 0-7,0-3; C32 repeats 0-7 four times; C1 uses prompt 0 only.
+- mean_tok/step = total_toks/(steps*C) — :7692. acc% = total_acc/total_prop, total_prop = sum(n_nodes-1) — :7681-7682,:7697. Committed = accepted draft + 1 bonus — engine :31960-31962.
+- Therefore V=2 acc% is first-token acceptance: mean 1.39 => accepted 0.39/1 proposed. V=4 acc% is a 3-position chain average: mean 2.30 => accepted 1.30/3 proposed = 43.3%. The bridge calculation 1+3*0.389 used the C32 single-node rate as if it were C12 p0. Wrong denominator and wrong shape. Shape caps mean at V: 2 vs 4. No evidence of C32 draft corruption.
+- commit_ssar_tree_batch_aql :31326-31374 builds rows along accepted_path, per-stream tap index b*V_b+prev_node, and updates ssar_kv_pos per stream. commit_ssar_prefix_rows_aql :30980+ groups by slot. loop_tree_root_only only gates TreeVerify early-exit deltas on m%V_b==0 — :394. No C-dependent mixing found.
+
+C. FITQ2 DEEP_VOCAB — EXACT DEFAULT, NO CHANGE
+
+- solospec_ar_deep_vocab default -1 auto — serve/src/annul_muse_serve.cpp:102.
+- Engine :31463-31464: if Vd>=16384 && (!ssar_has_fitq2_ || C>2) then deep_vocab = kDefaultDeepVocab = 8192 — muse_solospec_ar.hpp:91.
+  So BF16 gets 8192 at all C; FITQ2 gets 8192 only at C>2, full Vd at C<=2. Applies only at d>=2 — engine :31765.
+- Per Neil's same-weight sampled AB: deep_vocab 0 gives no projected overtake and loses C8/12/16. No default flip. Greedy bench numbers do not override model-card sampling: temp1, top_p 0.95, top_k 64, reasoning 222.
+
+OUTCOME: No demonstrated bug. No-work. Do not force a patch.
+
+Remaining ambiguity only:
+1. Post-prune final depth distribution under real sampled222 draft scores — needs a discriminating host/live sampled test, not a code change.
+2. Whether early_stop fires in HTTP depth7 sampled222 — confounded with post_prune.
+3. Per-position acceptance by C — bench reports only aggregate acc%.
+
+Next lift should be sampled222 real-use data, per Neil's corpus finding: only 844/5600 train rows are 222, rollouts are 1115 greedy + 485 temp 0.6, none temp1.
