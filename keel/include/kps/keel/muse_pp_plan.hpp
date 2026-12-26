@@ -19,6 +19,8 @@
 
 namespace kps::keel::muse_pp {
 
+inline constexpr int32_t kMaxPpTreeCohorts = 16;
+
 struct MusePpStageSpec {
   int32_t stage_idx = 0;
   int32_t layer_start = 0;          // Inclusive global layer index
@@ -525,7 +527,9 @@ enum class PpLoopOwnership : uint8_t {
     int32_t loop_passes,
     std::vector<int32_t>& out_layers,
     std::string& err,
-    bool has_dflash2 = false) {
+    bool has_dflash2 = false,
+    int32_t loop_min_passes = 0,
+    float loop_exit_eps = 0.0f) {
   out_layers.clear();
   if (total_layers <= 0) {
     err = "PP auto-split: total_layers must be > 0";
@@ -548,13 +552,25 @@ enum class PpLoopOwnership : uint8_t {
   }
 
   // Fixed-point tenths (10 == 1 standard layer visit):
-  // - Loop layers cost `loop_passes * 10 + (loop_passes - 1) * 2` (extra ~0.2
-  //   visit/transition for loop controller down/apply + message prep).
-  // - Final stage adds `tail_extra` (2.0 visits when DFlash-2 + LM head live
-  //   on Stage N-1; 0.5 visit for LM head when loop is active without DFlash-2).
-  const int32_t loop_layer_weight =
-      has_loop ? (loop_passes * 10 + (loop_passes - 1) * 2) : 10;
-  const int32_t tail_extra = has_dflash2 ? 20 : (has_loop ? 5 : 0);
+  // - When adaptive early-exit is active (loop_exit_eps > 0 && loop_min_passes < loop_passes),
+  //   weight loop layers by realistic blended realized passes (~loop_min_passes + 0.4, matching
+  //   measured batched decode ~2.4 passes and prefill pressure) plus loop-controller overhead.
+  // - Without early-exit, weight by full loop_passes * 10 + (loop_passes - 1) * 2.
+  // - Always weight Stage N-1 for 202k-vocab LM-head + shortlist overhead when a loop sidecar
+  //   is active (30 tenths), plus amortized DFlash-2 tail work (+10 tenths) so Stage 2 is not
+  //   starved in AR crossover or non-adaptive loop regimes while Stage 1 stays balanced.
+  const int32_t eff_min_passes =
+      (loop_min_passes > 0) ? std::max<int32_t>(2, loop_min_passes) : 0;
+  const bool adaptive_early_exit =
+      has_loop && (loop_exit_eps > 0.0f) && (eff_min_passes > 0) && (eff_min_passes < loop_passes);
+  const int32_t eff_passes_tenths =
+      adaptive_early_exit ? std::min<int32_t>(loop_passes * 10, eff_min_passes * 10 + 4)
+                          : (loop_passes * 10);
+  const int32_t ctrl_tenths =
+      has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2 + 5) / 10) : 0;
+  const int32_t loop_layer_weight = has_loop ? (eff_passes_tenths + ctrl_tenths) : 10;
+  const int32_t tail_extra =
+      has_loop ? (has_dflash2 ? (adaptive_early_exit ? 95 : 40) : 30) : (has_dflash2 ? 20 : 0);
 
   // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
@@ -762,9 +778,11 @@ struct MusePpDFlash2CohortPlan {
   int32_t max_cohort_rows = 0;
 };
 
-// Splits `n_streams` active DFlash-2 slots into K = min(n_streams, n_stages) balanced
-// pipeline cohorts and selects a uniform per-stream tree width V_b (>= 2) so every cohort
-// fits inside `verify_bucket` and circulates through all PP stages without bubble.
+// Splits `n_streams` active DFlash-2 slots into K = min(n_streams, min(n_stages + 1, kMaxPpTreeCohorts))
+// balanced pipeline cohorts and selects a uniform per-stream tree width V_b (>= 2) so every
+// cohort fits inside `verify_bucket` and circulates through all PP stages + tail DFlash-2 draft
+// without Little's-Law pipeline bubbles (K = N + 1 keeps Stages 0..N-1 100% fed while one
+// cohort is in tail draft/compact!).
 [[nodiscard]] inline MusePpDFlash2CohortPlan plan_pp_dflash2_cohorts(
     int32_t n_streams,
     int32_t n_stages,
@@ -775,20 +793,77 @@ struct MusePpDFlash2CohortPlan {
   if (n_streams <= 0 || n_stages <= 0 || max_nodes_per_stream <= 0 || max_cohort_streams <= 0) {
     return out;
   }
-  const int32_t eff_stages = std::min<int32_t>(n_stages, 4);
+  const int32_t target_cohorts =
+      (n_stages >= 2 && n_streams >= n_stages + 1) ? (n_stages + 1) : n_stages;
+  const int32_t eff_stages = std::min<int32_t>(target_cohorts, kMaxPpTreeCohorts);
   const auto mbs = compute_pp_micro_batches(n_streams, eff_stages);
   if (mbs.empty()) return out;
   int32_t max_c = 0;
   for (const auto& mb : mbs) max_c = std::max(max_c, mb.count);
   if (max_c <= 0 || max_c > max_cohort_streams) return out;
   const int32_t tgt_bucket = (verify_bucket > 0) ? verify_bucket : 64;
-  const auto layout = muse_tree::plan_batched_tree_layout(max_c, max_nodes_per_stream, tgt_bucket);
+  // At >= 3 streams/cohort (e.g. C=12..16 on PP=3), cap per-stream verify tree at 8 nodes
+  // so each stream stays inside one 8-row shared-KV workgroup (1x KV read instead of 2x)
+  // and keeps total cohort rows inside the fast M<=32 MLP/attention tile regime.
+  const int32_t eff_max_nodes =
+      (max_c >= 3) ? std::min<int32_t>(max_nodes_per_stream, 8) : max_nodes_per_stream;
+  const auto layout = muse_tree::plan_batched_tree_layout(max_c, eff_max_nodes, tgt_bucket);
   if (layout.per_stream_nodes < 2) return out;
   out.cohorts = mbs;
   out.max_cohort_streams = max_c;
   out.per_stream_nodes = layout.per_stream_nodes;
   out.max_cohort_rows = max_c * layout.per_stream_nodes;
   return out;
+}
+
+// Adaptive DFlash-2 tree-speculation vs batched-AR crossover policy.
+// At high concurrency where per-stream tree width collapses (e.g. V_b <= 3 on single-GPU
+// or V_b <= 4 / C > 24 on PP=3), speculative verification + DFlash-2 draft + KV compact
+// yield <1 token per trunk GEMM row while pure batched AR yields 1.0 token/row with zero
+// draft/compact overhead. Defined once here and composed by serve + tests.
+struct SpecCrossoverPolicy {
+  int32_t spec_min_verify_nodes = 0;  // 0 = auto (2); >=2 explicit floor
+  int32_t pp_spec_max_conc = -1;      // -1 = auto (0 / uncapped on PP); >0 explicit cap
+};
+
+struct SpecCrossoverDecision {
+  bool allow_tree_spec = false;
+  int32_t effective_min_verify_nodes = 2;
+  int32_t effective_pp_max_conc = 0;  // 0 = uncapped / N/A
+};
+
+[[nodiscard]] inline constexpr SpecCrossoverDecision evaluate_dflash2_spec_crossover(
+    int32_t active_streams,
+    int32_t per_stream_nodes,
+    bool pp_active,
+    const SpecCrossoverPolicy& policy) noexcept {
+  SpecCrossoverDecision d{};
+  d.effective_min_verify_nodes = (policy.spec_min_verify_nodes > 0)
+      ? ((policy.spec_min_verify_nodes < 2) ? 2 : policy.spec_min_verify_nodes)
+      : 2;
+  if (pp_active) {
+    d.effective_pp_max_conc = (policy.pp_spec_max_conc < 0) ? 0 : policy.pp_spec_max_conc;
+  }
+  const bool conc_ok =
+      !pp_active || (d.effective_pp_max_conc == 0) || (active_streams <= d.effective_pp_max_conc);
+  d.allow_tree_spec =
+      (active_streams >= 2) && conc_ok && (per_stream_nodes >= d.effective_min_verify_nodes);
+  return d;
+}
+
+// On the PP DFlash-2 tail stage, prefer drafting while the pipeline is still priming
+// (in_flight < n_stages) so Stages 0..N-2 never starve, and prefer verifying once the
+// pipeline is full (in_flight >= n_stages) or the inbound edge queue is full (>= 2) so
+// Stage N-2 never stalls on backpressure behind a DFlash-2 draft pass.
+[[nodiscard]] inline constexpr bool should_pp_tail_verify_first(
+    size_t inbound_verify_q_size,
+    int32_t in_flight,
+    int32_t n_stages,
+    bool draft_q_empty,
+    bool drain_req) noexcept {
+  if (inbound_verify_q_size == 0u) return false;
+  if (drain_req || draft_q_empty) return true;
+  return (inbound_verify_q_size >= 2u) || (in_flight >= n_stages);
 }
 
 }  // namespace kps::keel::muse_pp

@@ -15664,7 +15664,7 @@ inline void muse_fitq2_mpp_i8_tg_body(
 ANNUL_METAL_FITQ2_MPP_TG(k_muse_fitq2_mpp_i8_tg_m8, 8, 64, 4)
 ANNUL_METAL_FITQ2_MPP_TG(k_muse_fitq2_mpp_i8_tg_m16, 16, 64, 4)
 ANNUL_METAL_FITQ2_MPP_TG(k_muse_fitq2_mpp_i8_tg_m32, 32, 64, 4)
-ANNUL_METAL_FITQ2_MPP_TG(k_muse_fitq2_mpp_i8_tg_m64, 64, 64, 4)
+ANNUL_METAL_FITQ2_MPP_TG(k_muse_fitq2_mpp_i8_tg_m64, 64, 64, 8)
 ANNUL_METAL_FITQ2_MPP_TG(k_muse_fitq2_mpp_i8_tg_m128x64, 128, 64, 8)
 #undef ANNUL_METAL_FITQ2_MPP_TG
 #endif
@@ -16633,7 +16633,226 @@ ANNUL_METAL_Q8_MPP_I8_BF16(k_muse_q8_0_mpp_i8_m32, 32, 64, 4)
 ANNUL_METAL_Q8_MPP_I8_BF16(k_muse_q8_0_mpp_i8_m64, 64, 64, 4)
 ANNUL_METAL_Q8_MPP_I8_BF16(k_muse_q8_0_mpp_i8_m128x64, 128, 64, 8)
 #undef ANNUL_METAL_Q8_MPP_I8_BF16
+
+// Pre-quantized Q8_0 MPP INT8 (4sg, zero redundant per-TG sX quantization).
+struct MuseQ8PqArgs {
+  device const uchar*  W_qs;
+  device const ushort* W_d;
+  int                  d_stride;
+  device const uchar*  X_qs;
+  device const float*  X_d;
+  device float*        Y;
+  int                  M;
+  int                  N;
+  int                  K;
+  int                  add_res;
+};
+
+template <int kTileM, int kTileN, int kSgs>
+inline void muse_q8_0_mpp_i8_pq_body(
+    constant MuseQ8PqArgs& a, uint3 tgid, uint tid,
+    threadgroup int8_t* sX, threadgroup int8_t* sW,
+    threadgroup float* sDx, threadgroup float* sDw) {
+  using namespace mpp::tensor_ops;
+  constexpr int kThreads = kSgs * 32;
+  const int n_base = int(tgid.x) * kTileN;
+  const int m_base = int(tgid.y) * kTileM;
+  if (n_base >= a.N || m_base >= a.M || a.K <= 0) return;
+
+  const int nblk = a.K >> 5;
+  const int m_rem = min(kTileM, a.M - m_base);
+  const int n_rem = min(kTileN, a.N - n_base);
+  auto tA = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+      sX, dextents<int32_t, 2>(32, kTileM));
+  auto tB = tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>(
+      sW, dextents<int32_t, 2>(32, kTileN));
+  constexpr auto desc = matmul2d_descriptor(
+      kTileM, kTileN, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<kSgs>> op;
+  auto c = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+  constexpr uint16_t kRawCap = uint16_t((kTileM * kTileN) / kThreads);
+  constexpr uint16_t kCap = (kRawCap < 8u) ? 8u : kRawCap;
+  const uint16_t cap = c.get_capacity();
+  float acc[kCap];
+#pragma unroll
+  for (uint16_t i = 0u; i < kCap; ++i) acc[i] = 0.0f;
+
+  for (int blk = 0; blk < nblk; ++blk) {
+    const int k0 = blk << 5;
+    for (int idx = int(tid); idx < kTileM * 2; idx += kThreads) {
+      const int r = idx >> 1, h = idx & 1;
+      *((threadgroup uint4*)(sX + r * 32 + (h << 4))) =
+          (r < m_rem) ? *((device const uint4*)(a.X_qs + ulong(m_base + r) * ulong(a.K) + ulong(k0 + (h << 4))))
+                      : uint4(0u);
+    }
+    for (int idx = int(tid); idx < kTileN * 2; idx += kThreads) {
+      const int r = idx >> 1, h = idx & 1;
+      *((threadgroup uint4*)(sW + r * 32 + (h << 4))) =
+          (r < n_rem) ? *((device const uint4*)(a.W_qs + ulong(n_base + r) * ulong(a.K) + ulong(k0 + (h << 4))))
+                      : uint4(0u);
+    }
+    if (int(tid) < kTileM) {
+      sDx[tid] = (int(tid) < m_rem) ? a.X_d[ulong(m_base + int(tid)) * ulong(nblk) + ulong(blk)] : 0.0f;
+    }
+    if (int(tid) < kTileN) {
+      sDw[tid] = (int(tid) < n_rem) ? f16_to_f32(a.W_d[ulong(n_base + int(tid)) * ulong(a.d_stride) + ulong(blk)]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(tA, tB, c);
+#pragma unroll
+    for (uint16_t i = 0u; i < kCap; ++i) {
+      if (i < cap && c.is_valid_element(i)) {
+        const auto ids = c.get_multidimensional_index(i);
+        acc[i] = fma(float(c[i]), sDx[ids[1]] * sDw[ids[0]], acc[i]);
+      }
+    }
+    if (blk + 1 < nblk) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (uint16_t i = 0u; i < kCap; ++i) {
+    if (i < cap && c.is_valid_element(i)) {
+      const auto ids = c.get_multidimensional_index(i);
+      const int gm = m_base + int(ids[1]);
+      const int gn = n_base + int(ids[0]);
+      if (gm < a.M && gn < a.N) {
+        const ulong oi = ulong(gm) * ulong(a.N) + ulong(gn);
+        a.Y[oi] = (a.add_res != 0) ? (a.Y[oi] + acc[i]) : acc[i];
+      }
+    }
+  }
+}
+
+#define ANNUL_METAL_Q8_MPP_PQ(NAME, KM, KN, KSGS) \
+  kernel void NAME( \
+      constant MuseQ8PqArgs& a [[buffer(0)]], \
+      uint3 tgid [[threadgroup_position_in_grid]], \
+      uint  tid  [[thread_index_in_threadgroup]]) { \
+    threadgroup int8_t sX[(KM) * 32]; \
+    threadgroup int8_t sW[(KN) * 32]; \
+    threadgroup float  sDx[KM]; \
+    threadgroup float  sDw[KN]; \
+    muse_q8_0_mpp_i8_pq_body<KM, KN, KSGS>(a, tgid, tid, sX, sW, sDx, sDw); \
+  }
+ANNUL_METAL_Q8_MPP_PQ(k_muse_q8_0_mpp_i8_pq_m16, 16, 64, 4)
+ANNUL_METAL_Q8_MPP_PQ(k_muse_q8_0_mpp_i8_pq_m32, 32, 64, 4)
+ANNUL_METAL_Q8_MPP_PQ(k_muse_q8_0_mpp_i8_pq_m64, 64, 64, 4)
+#undef ANNUL_METAL_Q8_MPP_PQ
 #endif
+
+// Portable Apple7-10 Q8_0 activation quantizers (1 simdgroup = 32 elements = 1 block).
+struct MuseQ8QuantActArgs {
+  device const ushort* x_raw;
+  device char*         x_qs;
+  device float*        x_d;
+  int                  M;
+  int                  K;
+};
+
+template <bool kIsBf16>
+inline void muse_q8_0_quant_act_body(
+    constant MuseQ8QuantActArgs& a, uint3 tgid, uint lane, uint sg) {
+  const int nblk = a.K >> 5;
+  const int blk = int(tgid.x) * 4 + int(sg);
+  const int m = int(tgid.y);
+  if (blk >= nblk || m >= a.M) return;
+  const ulong idx = ulong(m) * ulong(a.K) + ulong((blk << 5) + int(lane));
+  const ushort u = a.x_raw[idx];
+  const float xf = kIsBf16 ? bf16_to_f32(u) : float(as_type<half>(u));
+  const float amax = simd_max(fabs(xf));
+  float dx = 0.0f;
+  int q = 0;
+  if (amax > 0.0f) {
+    dx = amax * (1.0f / 127.0f);
+    q = clamp(int(rint(xf * (127.0f / amax))), -127, 127);
+  }
+  a.x_qs[idx] = char(q);
+  if (lane == 0u) a.x_d[ulong(m) * ulong(nblk) + ulong(blk)] = dx;
+}
+
+kernel void k_muse_q8_0_quant_f16(
+    constant MuseQ8QuantActArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  muse_q8_0_quant_act_body<false>(a, tgid, lane, sg);
+}
+
+kernel void k_muse_q8_0_quant_bf16(
+    constant MuseQ8QuantActArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  muse_q8_0_quant_act_body<true>(a, tgid, lane, sg);
+}
+
+// Fast barrier-free Q8_0 multi-row GEMV (M=2..4, 4 output rows/sg) beating MPP M=16 by 2.6x at M=2.
+struct MuseQ8Dot4Args {
+  device const uchar*  W_qs;
+  device const ushort* W_d;
+  int                  d_stride;
+  device const uchar*  X_qs;
+  device const float*  X_d;
+  device float*        Y;
+  int                  M;
+  int                  N;
+  int                  K;
+  int                  add_res;
+};
+
+kernel void k_muse_q8_0_dot4_m4_n4(
+    constant MuseQ8Dot4Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n0 = (int(tgid.x) * 4 + int(sg)) * 4;
+  const int m0 = int(tgid.y) * 4;
+  if (n0 >= a.N || m0 >= a.M) return;
+  const int nblk = a.K >> 5;
+  const ulong rq = ulong(a.K) >> 4;
+  const int blk_off = int(lane >> 1u);
+  const int half_i = int(lane & 1u);
+  const int m_cnt = min(4, a.M - m0);
+  float acc[4][4] = {{0.0f}};
+  device const uint4* xq_base = (device const uint4*)a.X_qs;
+  for (int b = blk_off; b < nblk; b += 16) {
+    const int idx = (b << 1) + half_i;
+    uint4 wv[4];
+    float wd[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const int nr = min(n0 + r, a.N - 1);
+      wv[r] = ((device const uint4*)(a.W_qs + ulong(nr) * ulong(a.K)))[idx];
+      wd[r] = f16_to_f32(a.W_d[ulong(nr) * ulong(a.d_stride) + ulong(b)]);
+    }
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      if (m < m_cnt) {
+        const uint4 xv = xq_base[ulong(m0 + m) * rq + ulong(idx)];
+        const float xd = a.X_d[ulong(m0 + m) * ulong(nblk) + ulong(b)];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          acc[r][m] = fma(wd[r] * xd, float(muse_dot_i8x16(wv[r], xv)), acc[r][m]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int nr = n0 + r;
+    if (nr < a.N) {
+#pragma unroll
+      for (int m = 0; m < 4; ++m) {
+        if (m < m_cnt) {
+          const float s = simd_sum(acc[r][m]);
+          if (lane == 0u) {
+            const ulong oi = ulong(m0 + m) * ulong(a.N) + ulong(nr);
+            a.Y[oi] = (a.add_res != 0) ? (a.Y[oi] + s) : s;
+          }
+        }
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 8. Muse Glimmer 1.5 Gated Loop-Sidecar Kernels (4-Site GlimmerLoopCtrls)
@@ -17314,5 +17533,69 @@ kernel void k_muse_loop_copy_kv_rows(
       dk[i] = sk[i];
       if (copy_v) dv[i] = sv[i];
     }
+  }
+}
+
+struct MuseLoopGatherRowsArgs {
+  device const float* src;
+  device float*       dst;
+  device const int*   idx;
+  int                 M_act;
+  int                 D;
+};
+
+// Grid: (M_act, 1, 1), Block: 256.
+kernel void k_muse_loop_gather_rows_f32(
+    constant MuseLoopGatherRowsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x);
+  if (i >= a.M_act || a.D <= 0) return;
+  const int src_row = a.idx[i];
+  device const float* s = a.src + ulong(src_row) * ulong(a.D);
+  device float* d = a.dst + ulong(i) * ulong(a.D);
+  if ((a.D & 3) == 0) {
+    const int d4 = a.D >> 2;
+    device const float4* s4 = reinterpret_cast<device const float4*>(s);
+    device float4* d4p = reinterpret_cast<device float4*>(d);
+    for (int c = int(tid); c < d4; c += 256) d4p[c] = s4[c];
+  } else {
+    for (int c = int(tid); c < a.D; c += 256) d[c] = s[c];
+  }
+}
+
+struct MuseLoopScatterRowsArgs {
+  device const float* src;
+  device float*       dst_f32;
+  device half*        dst_f16;
+  device const int*   idx;
+  int                 M_act;
+  int                 D;
+  int                 dst_stride;
+};
+
+// Grid: (M_act, 1, 1), Block: 256.
+kernel void k_muse_loop_scatter_rows(
+    constant MuseLoopScatterRowsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x);
+  if (i >= a.M_act || a.D <= 0) return;
+  const int dst_row = a.idx[i];
+  device const float* s = a.src + ulong(i) * ulong(a.D);
+  const ulong dst_off = ulong(dst_row) * ulong(a.dst_stride);
+  if (a.dst_f32 != nullptr && a.dst_f16 == nullptr && ((a.D & 3) == 0) && ((a.dst_stride & 3) == 0)) {
+    const int d4 = a.D >> 2;
+    device const float4* s4 = reinterpret_cast<device const float4*>(s);
+    device float4* d4p = reinterpret_cast<device float4*>(a.dst_f32 + dst_off);
+    for (int c = int(tid); c < d4; c += 256) d4p[c] = s4[c];
+    return;
+  }
+  device float* df = (a.dst_f32 != nullptr) ? (a.dst_f32 + dst_off) : nullptr;
+  device half* dh = (a.dst_f16 != nullptr) ? (a.dst_f16 + dst_off) : nullptr;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = s[c];
+    if (df != nullptr) df[c] = v;
+    if (dh != nullptr) dh[c] = half(v);
   }
 }

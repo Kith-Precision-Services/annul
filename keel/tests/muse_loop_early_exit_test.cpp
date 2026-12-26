@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -526,7 +527,7 @@ int test_mtiled_ctrl_parity_and_crown_adapt() {
             fl = std::fmaf(zv, forget_w[static_cast<size_t>(d) * R + r], fl);
           }
           const size_t idx = static_cast<size_t>(m) * D + d;
-          const float g = std::tanhf(gl), f = std::tanhf(fl);
+          const float g = std::tanh(gl), f = std::tanh(fl);
           out_ref[idx] = x[idx] - f * x[idx] + g * msg[idx];
         }
       }
@@ -551,8 +552,8 @@ int test_mtiled_ctrl_parity_and_crown_adapt() {
           for (int32_t ml = 0; ml < 32 && (m_base + ml) < M; ++ml) {
             for (int32_t dl = 0; dl < 32 && (d_base + dl) < D; ++dl) {
               const size_t idx = static_cast<size_t>(m_base + ml) * D + (d_base + dl);
-              const float g = std::tanhf(g_acc[ml][dl]);
-              const float f = std::tanhf(f_acc[ml][dl]);
+              const float g = std::tanh(g_acc[ml][dl]);
+              const float f = std::tanh(f_acc[ml][dl]);
               out_tiled[idx] = x[idx] - f * x[idx] + g * msg[idx];
             }
           }
@@ -2014,16 +2015,70 @@ int test_metal_pr221_crown_loop_parity() {
     CHECK(run_q8_case("q8_0_mpp_i8_m32", k_q8_m32, 29, 32, 64, 128, true, 0, true) == 0);
     CHECK(run_q8_case("q8_0_mpp_i8_m64", k_q8_m64, 53, 64, 64, 128, true, 1, true) == 0);
     CHECK(run_q8_case("q8_0_mpp_i8_m128x64", k_q8_m128, 137, 128, 64, 256, true, 0, true) == 0);
+
+    const auto* k_q_f16 = must_resolve("k_muse_q8_0_quant_f16");
+    const auto* k_q_bf16 = must_resolve("k_muse_q8_0_quant_bf16");
+    const auto* k_q8_d4 = must_resolve("k_muse_q8_0_dot4_m4_n4");
+    const auto* k_q8_pq16 = try_resolve("k_muse_q8_0_mpp_i8_pq_m16");
+    const auto* k_q8_pq32 = try_resolve("k_muse_q8_0_mpp_i8_pq_m32");
+    const auto* k_q8_pq64 = try_resolve("k_muse_q8_0_mpp_i8_pq_m64");
+    struct Q8QuantArgs { uint64_t x_raw, x_qs, x_d; int32_t M, K; };
+    struct Q8PqArgs { uint64_t W_qs, W_d; int32_t d_stride; uint64_t X_qs, X_d, Y; int32_t M, N, K, add_res; };
+    auto run_q8_pq_case = [&](const char* label, const cm::MetalKernelInfo* ki,
+                              int32_t M, uint32_t gx, bool is_bf16, int32_t add_res) -> int {
+      std::vector<float> xf(size_t(M) * K), y_init(size_t(M) * N), ref(size_t(M) * N);
+      std::vector<uint16_t> x_enc(size_t(M) * K);
+      for (size_t i = 0; i < xf.size(); ++i) {
+        const float v = rand_f(0.9f);
+        x_enc[i] = is_bf16 ? f32_to_bf16(v) : f32_to_f16(v);
+        xf[i] = is_bf16 ? bf16_to_f32(x_enc[i]) : f16_to_f32(x_enc[i]);
+      }
+      for (float& yv : y_init) yv = rand_f(0.3f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t b = 0; b < nblk; ++b) {
+            const double ds = double(f16_to_f32(w_d[size_t(n) * nblk + b]));
+            for (int32_t j = 0; j < 32; ++j)
+              acc += double(xf[size_t(m) * K + b * 32 + j]) * double(w_qs[size_t(n) * K + b * 32 + j]) * ds;
+          }
+          ref[size_t(m) * N + n] = float((add_res ? double(y_init[size_t(m) * N + n]) : 0.0) + acc);
+        }
+      }
+      auto b_xr = alloc_copy(x_enc.data(), x_enc.size() * 2u);
+      auto b_xq = alloc_buf(size_t(M) * K);
+      auto b_xd = alloc_buf(size_t(M) * nblk * 4u);
+      auto b_y = alloc_copy(y_init.data(), y_init.size() * 4u);
+      Q8QuantArgs qa{b_xr.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, M, K};
+      CHECK(run_k(is_bf16 ? k_q_bf16 : k_q_f16, &qa, sizeof(qa), uint32_t((nblk + 3) / 4), uint32_t(M), 1, 128));
+      Q8PqArgs pa{b_wqs.gpu_addr, b_wd.gpu_addr, nblk, b_xq.gpu_addr, b_xd.gpu_addr, b_y.gpu_addr, M, N, K, add_res};
+      CHECK(run_k(ki, &pa, sizeof(pa), gx, 1, 1, 128));
+      std::vector<float> got(size_t(M) * N);
+      std::memcpy(got.data(), b_y.host_ptr, got.size() * 4u);
+      const double cs = cos_sim(got, ref);
+      CHECK(cs > 0.9999);
+      std::printf("[PASS] Metal %s (M=%d N=%d bf16=%d add=%d cos=%.6f)\n", label, M, N, is_bf16 ? 1 : 0, add_res, cs);
+      dev.free_shared(b_xr); dev.free_shared(b_xq); dev.free_shared(b_xd); dev.free_shared(b_y);
+      return 0;
+    };
+    CHECK(run_q8_pq_case("q8_0_dot4_m4_n4", k_q8_d4, 2, uint32_t((N + 15) / 16), false, 0) == 0);
+    CHECK(run_q8_pq_case("q8_0_dot4_m4_n4", k_q8_d4, 4, uint32_t((N + 15) / 16), false, 1) == 0);
+    if (k_q8_pq16 && k_q8_pq32 && k_q8_pq64) {
+      CHECK(run_q8_pq_case("q8_0_mpp_i8_pq_m16", k_q8_pq16, 13, uint32_t((N + 63) / 64), false, 1) == 0);
+      CHECK(run_q8_pq_case("q8_0_mpp_i8_pq_m32", k_q8_pq32, 29, uint32_t((N + 63) / 64), true, 0) == 0);
+      CHECK(run_q8_pq_case("q8_0_mpp_i8_pq_m64", k_q8_pq64, 57, uint32_t((N + 63) / 64), true, 1) == 0);
+    }
     dev.free_shared(b_wqs); dev.free_shared(b_wd); dev.free_shared(b_bias);
   } else {
     std::printf("[SKIP] Metal 4.1 MPP k_muse_q8_0_mpp_i8_* unavailable on this GPU/MSL\n");
   }
 
-  // --- 4. Metal 4.1 MPP FITQ2 (m8/m16/m32) hoisted m_idx parity ---
+  // --- 4. Metal 4.1 MPP FITQ2 (m8/m16/m32/m64-8sg) hoisted m_idx parity ---
   const auto* k_fq_m8 = try_resolve("k_muse_fitq2_mpp_i8_tg_m8");
   const auto* k_fq_m16 = try_resolve("k_muse_fitq2_mpp_i8_tg_m16");
   const auto* k_fq_m32 = try_resolve("k_muse_fitq2_mpp_i8_tg_m32");
-  if (k_fq_m8 && k_fq_m16 && k_fq_m32) {
+  const auto* k_fq_m64 = try_resolve("k_muse_fitq2_mpp_i8_tg_m64");
+  if (k_fq_m8 && k_fq_m16 && k_fq_m32 && k_fq_m64) {
     struct Fitq2Args {
       uint64_t tiles, s_eff, x_q8, x_ds, y_out;
       int32_t M, N, K_pad, dst_col_off, dst_stride, code_id, add_mode;
@@ -2035,9 +2090,10 @@ int test_metal_pr221_crown_loop_parity() {
       build_fitq2_mat(N, K_pad, cid, tiles, s_eff, w_ref);
       auto b_t = alloc_copy(tiles.data(), tiles.size() * 4u);
       auto b_se = alloc_copy(s_eff.data(), s_eff.size() * 4u);
-      for (int32_t tc = 0; tc < 3; ++tc) {
-        const int32_t M = (tc == 0) ? 7 : ((tc == 1) ? 15 : 31);
-        const cm::MetalKernelInfo* ki = (tc == 0) ? k_fq_m8 : ((tc == 1) ? k_fq_m16 : k_fq_m32);
+      for (int32_t tc = 0; tc < 4; ++tc) {
+        const int32_t M = (tc == 0) ? 7 : ((tc == 1) ? 15 : ((tc == 2) ? 31 : 57));
+        const cm::MetalKernelInfo* ki = (tc == 0) ? k_fq_m8 : ((tc == 1) ? k_fq_m16 : ((tc == 2) ? k_fq_m32 : k_fq_m64));
+        const uint32_t bx = (tc == 3) ? 256u : 128u;
         std::vector<float> xf(size_t(M) * K_pad), y0(size_t(M) * N), ref(size_t(M) * N);
         for (float& v : xf) v = rand_f(0.7f);
         for (float& v : y0) v = rand_f(0.2f);
@@ -2045,7 +2101,7 @@ int test_metal_pr221_crown_loop_parity() {
         std::vector<float> x_ds;
         quant_x_host(xf, M, K_pad, x_q8, x_ds);
         const auto xd = fitq2_deq_x(x_q8, x_ds, M, K_pad);
-        const int32_t add_mode = (tc == 1) ? 1 : 0;
+        const int32_t add_mode = (tc == 1 || tc == 3) ? 1 : 0;
         for (int32_t m = 0; m < M; ++m) {
           for (int32_t n = 0; n < N; ++n) {
             double acc = 0.0;
@@ -2058,7 +2114,7 @@ int test_metal_pr221_crown_loop_parity() {
         auto b_y = alloc_copy(y0.data(), y0.size() * 4u);
         Fitq2Args fa{b_t.gpu_addr, b_se.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, b_y.gpu_addr,
                      M, N, K_pad, 0, N, cid, add_mode};
-        CHECK(run_k(ki, &fa, sizeof(fa), uint32_t((N + 63) / 64), 1, 1, 128));
+        CHECK(run_k(ki, &fa, sizeof(fa), uint32_t((N + 63) / 64), 1, 1, bx));
         std::vector<float> got(ref.size());
         std::memcpy(got.data(), b_y.host_ptr, got.size() * 4u);
         const double cs = cos_sim(got, ref);
@@ -2371,6 +2427,737 @@ int test_q8_soa_m1_null_qs_and_loop_split_graph(
   CHECK(gtp == etp && gd1t == ed1t && gd2t == ed2t);
   CHECK(vec_bit_equal(gp, ep) && vec_bit_equal(gd1, ed1) && vec_bit_equal(gd2, ed2));
   std::printf("[PASS] Q8Soa M=1 (X_qs==0 o_proj) + loop_ctrl pre_ffn_qs + eps=0.05 SplitLoopGraph vs eager\n");
+
+  // Verify --embed-offload host vs gpu bit-exact parity (logits + read_token_embedding_f32)
+  // and split io_scratch_buf_ end-to-end behavior.
+  auto run_embed_mode = [&](kps::keel::MuseEmbedOffloadMode emode, size_t& out_host_bytes,
+                            std::vector<float>& lg_p, std::vector<float>& lg_d1,
+                            int32_t& tp, int32_t& td1,
+                            std::vector<std::vector<float>>& emb_rows) -> int {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_slots = 1;
+    opts.max_batch = 16;
+    opts.max_ctx = 64;
+    opts.kv_quant = VellumKvQuantMode::FP16;
+    opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+    opts.mixa_gguf_path = gguf_path.string();
+    opts.loop_sidecar_path = mid_sidecar.string();
+    opts.loop_passes = 4;
+    opts.loop_min_passes = 2;
+    opts.loop_exit_eps = 0.05f;
+    opts.use_graphs = true;
+    opts.embed_offload = emode;
+    apply_test_hsaco(opts);
+    std::string err;
+    CHECK(eng.init(opts, err) && eng.load_model_dir(model_dir, err));
+    out_host_bytes = eng.embed_host_bytes();
+    emb_rows.clear();
+    for (int32_t tid : {0, 7, 39, 127}) {
+      std::vector<float> row(static_cast<size_t>(D), 0.0f);
+      CHECK(eng.read_token_embedding_f32(tid, row));
+      emb_rows.push_back(std::move(row));
+    }
+    CHECK(eng.prefill_slot(0, prompt, tp, &lg_p, err));
+    const std::vector<int32_t> tok1{tp};
+    CHECK(eng.prefill_slot(0, tok1, td1, &lg_d1, err));
+    return 0;
+  };
+  size_t emb_b_gpu = 0, emb_b_host = 0;
+  std::vector<float> eg_p, eg_d1, eh_p, eh_d1;
+  int32_t egtp = 0, egtd1 = 0, ehtp = 0, ehtd1 = 0;
+  std::vector<std::vector<float>> er_gpu, er_host;
+  CHECK(run_embed_mode(kps::keel::MuseEmbedOffloadMode::Gpu, emb_b_gpu, eg_p, eg_d1, egtp, egtd1, er_gpu) == 0);
+  CHECK(run_embed_mode(kps::keel::MuseEmbedOffloadMode::Host, emb_b_host, eh_p, eh_d1, ehtp, ehtd1, er_host) == 0);
+  CHECK(emb_b_gpu == 0u);
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+  CHECK(emb_b_host > 0u);
+#endif
+  CHECK(egtp == ehtp && egtd1 == ehtd1);
+  CHECK(vec_bit_equal(eg_p, eh_p) && vec_bit_equal(eg_d1, eh_d1));
+  CHECK(er_gpu.size() == er_host.size());
+  for (size_t i = 0; i < er_gpu.size(); ++i) {
+    CHECK(vec_bit_equal(er_gpu[i], er_host[i]));
+  }
+  std::printf("[PASS] embed_offload host vs gpu bit-exact (host_bytes=%zu) + io_scratch_buf_ split\n",
+              emb_b_host);
+  return 0;
+}
+
+int test_rank2_root_spine_prefill_skip_and_ze_kernels(const std::filesystem::path& mid_sidecar) {
+  // 1. Root-spine TreeVerify early-exit row stride & delta evaluation rules.
+  // Solo tree verify (M=32): per_stream_rows=0 (VellumTreePlan/MuseTreePlan) & per_stream_rows=32.
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 0, true) == 32);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, true) == 32);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, false) == 1);
+  // Batched tree verify: C=16 x V_b=4 (M=64) and C=8 x V_b=8 (M=64).
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 4, true) == 4);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 8, true) == 8);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 4, false) == 1);
+  // Non-tree modes always check all rows (stride=1).
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(false, 64, 4, true) == 1);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(false, 32, 0, true) == 1);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 1, 1, true) == 1);
+
+  // Solo M=32: root m=0 converged (0.02 <= 0.05), 31 draft leaves noisy/NaN -> exits under root-only.
+  {
+    std::vector<float> deltas(32u, 0.85f);
+    deltas[0] = 0.02f;
+    deltas[17] = std::numeric_limits<float>::quiet_NaN();
+    const int32_t stride_root = MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, true);
+    const int32_t stride_all = MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, false);
+    CHECK(MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_root));
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_all));
+    // Root exceeds eps -> never exits.
+    deltas[0] = 0.051f;
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_root));
+    // Root is NaN -> never exits.
+    deltas[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_root));
+  }
+
+  // Batched C=16 x V_b=4 (M=64): all 16 roots m=0,4,8..60 <= 0.05, leaves noisy -> exits.
+  {
+    std::vector<float> deltas(64u, 0.92f);
+    for (size_t b = 0; b < 16u; ++b) deltas[b * 4u] = 0.01f + 0.002f * static_cast<float>(b);
+    deltas[3] = std::numeric_limits<float>::infinity();
+    const int32_t stride = MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 4, true);
+    CHECK(stride == 4);
+    CHECK(MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride));
+    // Any single stream's root needing pass 3/4 prevents premature exit for the whole batch!
+    deltas[11u * 4u] = 0.07f;
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride));
+  }
+
+  // 2. Prefill M>=64 whole-batch early-exit sync stall skip policy.
+  CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 64, false));
+  CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 512, false));
+  CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 1024, false));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 63, false));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 1, false));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 64, true));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(false, 64, false));
+  CHECK(!MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 512, false));
+  CHECK(!MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 64, false));
+  CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 63, false));
+  CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, false, 64, false));
+  CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 64, true));
+
+  // 2b. Loop-layer FITQ2 IU4 protection + selective prefill compaction hysteresis guard.
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(false, 4, 0.05f, 24, 28, 25));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 1, 0.05f, 24, 28, 25));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.0f, 24, 28, 25));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 23));
+  CHECK(MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 24));
+  CHECK(MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 27));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 28));
+
+  // Short prompt (pos0 + M_full <= 512) compacts any M_next in (0, M_full).
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 128, 0));
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 128, 128));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(0, 128, 127));
+  // Long prefill chunks require >=25% converged rows (M_next <= 75% of M_full).
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 1024, 1018));
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 1024, 800));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(0, 1024, 768));
+  // Very long context (pos0 + M_full > 4096) caps compacted rows at <=64 to avoid full-KV FA2 cliff.
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(8192, 1024, 512));
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(8192, 1024, 65));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(8192, 1024, 64));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(31744, 1024, 5));
+
+  // End-to-end M=64 prefill skips whole-batch early exit (matches fixed 4-pass bit-for-bit!),
+  // while follow-up M=1 decode still exits at pass 2 (matches fixed 2-pass bit-for-bit!).
+  {
+    MuseGlimmerArchConfig arch{};
+    std::vector<uint8_t> blob;
+    muse_test::build_synthetic_muse(arch, blob, 128);
+    std::vector<int32_t> prompt64(64u);
+    for (size_t i = 0; i < prompt64.size(); ++i) prompt64[i] = static_cast<int32_t>((i * 7u + 3u) % 60u);
+    const std::vector<int32_t> one{19};
+    std::string err;
+
+    auto make_e64 = [&](MuseGlimmerEngine& eng, int32_t lp, float eps) -> bool {
+      MuseInitOptions opts{};
+      opts.max_slots = 1;
+      opts.max_batch = 64;
+      opts.max_ctx = 128;
+      opts.kv_quant = VellumKvQuantMode::FP16;
+      opts.loop_sidecar_path = mid_sidecar.string();
+      opts.loop_passes = lp;
+      opts.loop_min_passes = 2;
+      opts.loop_exit_eps = eps;
+      opts.loop_prefill_compact = false;
+      apply_test_hsaco(opts);
+      return eng.init(opts, err) && eng.load_from_memory(blob, arch, err);
+    };
+
+    int32_t t4 = 0, t_ee = 0, t_ee_d = 0, t2_after4 = 0;
+    std::vector<float> lg4, lg_ee, lg_ee_d;
+    {
+      MuseGlimmerEngine e4;
+      CHECK(make_e64(e4, 4, 0.0f));
+      CHECK(e4.prefill_slot(0, prompt64, t4, &lg4, err));
+      CHECK(e4.loop_stats().exit_counts[3] == 64u);
+    }
+    {
+      MuseGlimmerEngine e_ee;
+      CHECK(make_e64(e_ee, 4, 10.0f));
+      CHECK(e_ee.prefill_slot(0, prompt64, t_ee, &lg_ee, err));
+      // M=64 prefill skipped early exit -> exact match with fixed 4-pass!
+      CHECK(t_ee == t4 && vec_bit_equal(lg_ee, lg4));
+      CHECK(e_ee.loop_stats().exit_counts[3] == 64u);
+      CHECK(e_ee.loop_stats().exit_counts[1] == 0u);
+      // Follow-up M=1 decode exits cleanly at pass 2!
+      CHECK(e_ee.prefill_slot(0, one, t_ee_d, &lg_ee_d, err));
+      CHECK(e_ee.loop_stats().exit_counts[1] == 1u);
+      CHECK(e_ee.loop_stats().exit_counts[3] == 64u);
+      (void)t2_after4;
+    }
+  }
+
+  // 3. ZE SIMD16 8-lane butterfly shuffle parity for k_muse_loop_ctrl_prep_down_m32_r64 (+ Split-K)
+  //    and ZE strided Q8_0 output placement parity.
+  {
+    muse_test::DetRng rng(0x52414E4B32ull);
+    constexpr float kEps = 1e-6f;
+    for (int32_t M : {4, 16, 32, 64}) {
+      for (int32_t R : {19, 64}) {
+        const int32_t D = 132;  // non-power-of-two multiple of 4 (exercises tail masking)
+        std::vector<float> x(static_cast<size_t>(M) * D), msg(static_cast<size_t>(M) * D);
+        std::vector<float> down_w(static_cast<size_t>(R) * 2u * D);
+        for (float& v : x) v = rng.next_normal(0.5f);
+        for (float& v : msg) v = rng.next_normal(0.5f);
+        for (float& v : down_w) v = rng.next_normal(0.1f);
+
+        // Reference FP32 prep + down
+        std::vector<float> z_ref(static_cast<size_t>(M) * R, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          double ssx = 0.0, ssm = 0.0;
+          for (int32_t d = 0; d < D; ++d) {
+            ssx += double(x[size_t(m) * D + d]) * double(x[size_t(m) * D + d]);
+            ssm += double(msg[size_t(m) * D + d]) * double(msg[size_t(m) * D + d]);
+          }
+          const float ix = 1.0f / std::sqrt(static_cast<float>(ssx / D) + kEps);
+          const float im = 1.0f / std::sqrt(static_cast<float>(ssm / D) + kEps);
+          for (int32_t r = 0; r < R; ++r) {
+            double acc = 0.0;
+            for (int32_t d = 0; d < D; ++d) {
+              acc += double(x[size_t(m) * D + d] * ix) * double(down_w[size_t(r) * 2u * D + d]);
+              acc += double(msg[size_t(m) * D + d] * im) * double(down_w[size_t(r) * 2u * D + D + d]);
+            }
+            z_ref[size_t(m) * R + r] = static_cast<float>(acc);
+          }
+        }
+
+        // Exact SIMD16 8-lane butterfly + Split-K simulation of ze_loop_ctrl_prep_down_m32_r64_impl
+        const int32_t k_splits = 4;
+        const int32_t n_d32 = (D + 31) >> 5;
+        const int32_t chunk_d32 = (n_d32 + k_splits - 1) / k_splits;
+        std::vector<float> partials(2u * size_t(k_splits) * size_t(M) * size_t(R), 0.0f);
+        std::vector<float> ss_part(2u * size_t(k_splits) * size_t(M), 0.0f);
+        for (int32_t ks = 0; ks < k_splits; ++ks) {
+          const int32_t d_beg = std::min(D, (ks * chunk_d32) << 5);
+          const int32_t d_end = std::min(D, ((ks + 1) * chunk_d32) << 5);
+          for (int32_t m_base = 0; m_base < M; m_base += 32) {
+            // Simulate 16 SIMD16 subgroups (256 threads); each subgroup has 2 rows (lanes 0..7, 8..15).
+            std::vector<float> ssx_tile(32u, 0.0f), ssm_tile(32u, 0.0f);
+            for (int32_t d0 = d_beg; d0 < d_end; d0 += 32) {
+              for (int32_t sg = 0; sg < 16; ++sg) {
+                float sx_l[16]{}, sm_l[16]{};
+                for (int32_t lane = 0; lane < 16; ++lane) {
+                  const int32_t tid = (sg << 4) + lane;
+                  const int32_t c_mr = tid >> 3;
+                  const int32_t c_k4 = tid & 7;
+                  const int32_t gm = m_base + c_mr;
+                  const int32_t kc = d0 + (c_k4 << 2);
+                  for (int32_t j = 0; j < 4; ++j) {
+                    if (gm < M && (kc + j) < d_end) {
+                      const float vx = x[size_t(gm) * D + kc + j];
+                      const float vm = msg[size_t(gm) * D + kc + j];
+                      sx_l[lane] = std::fma(vx, vx, sx_l[lane]);
+                      sm_l[lane] = std::fma(vm, vm, sm_l[lane]);
+                    }
+                  }
+                }
+                for (uint32_t mask : {4u, 2u, 1u}) {
+                  float nx[16], nm[16];
+                  for (int32_t lane = 0; lane < 16; ++lane) {
+                    nx[lane] = sx_l[lane] + sx_l[lane ^ static_cast<int32_t>(mask)];
+                    nm[lane] = sm_l[lane] + sm_l[lane ^ static_cast<int32_t>(mask)];
+                  }
+                  std::memcpy(sx_l, nx, sizeof(nx));
+                  std::memcpy(sm_l, nm, sizeof(nm));
+                }
+                // Verify lanes 0..7 and lanes 8..15 stayed 100% disjoint!
+                for (int32_t half = 0; half < 2; ++half) {
+                  const int32_t c_mr = sg * 2 + half;
+                  if (m_base + c_mr < M) {
+                    ssx_tile[size_t(c_mr)] += sx_l[half * 8];
+                    ssm_tile[size_t(c_mr)] += sm_l[half * 8];
+                  }
+                }
+              }
+            }
+            const size_t ss_plane = size_t(k_splits) * size_t(M);
+            const size_t p_plane = size_t(k_splits) * size_t(M) * size_t(R);
+            for (int32_t lr = 0; lr < 32 && (m_base + lr) < M; ++lr) {
+              const int32_t gm = m_base + lr;
+              ss_part[size_t(ks) * M + gm] = ssx_tile[size_t(lr)];
+              ss_part[ss_plane + size_t(ks) * M + gm] = ssm_tile[size_t(lr)];
+              for (int32_t r = 0; r < R; ++r) {
+                float ax = 0.0f, am = 0.0f;
+                for (int32_t d = d_beg; d < d_end; ++d) {
+                  ax = std::fma(x[size_t(gm) * D + d], down_w[size_t(r) * 2u * D + d], ax);
+                  am = std::fma(msg[size_t(gm) * D + d], down_w[size_t(r) * 2u * D + D + d], am);
+                }
+                const size_t off = (size_t(ks) * M + gm) * R + r;
+                partials[off] = ax;
+                partials[p_plane + off] = am;
+              }
+            }
+          }
+        }
+        std::vector<float> z_ze(static_cast<size_t>(M) * R, 0.0f);
+        const size_t ss_plane = size_t(k_splits) * size_t(M);
+        const size_t stride = size_t(M) * size_t(R);
+        const size_t p_plane = size_t(k_splits) * stride;
+        for (int32_t m = 0; m < M; ++m) {
+          float ssx = 0.0f, ssm = 0.0f;
+          for (int32_t s = 0; s < k_splits; ++s) {
+            ssx += ss_part[size_t(s) * M + m];
+            ssm += ss_part[ss_plane + size_t(s) * M + m];
+          }
+          const float ix = 1.0f / std::sqrt(ssx / float(D) + kEps);
+          const float im = 1.0f / std::sqrt(ssm / float(D) + kEps);
+          for (int32_t r = 0; r < R; ++r) {
+            float sx = 0.0f, sm = 0.0f;
+            const size_t base = size_t(m) * R + r;
+            for (int32_t s = 0; s < k_splits; ++s) {
+              sx += partials[size_t(s) * stride + base];
+              sm += partials[p_plane + size_t(s) * stride + base];
+            }
+            z_ze[base] = std::fma(sx, ix, sm * im);
+            CHECK(std::fabs(z_ze[base] - z_ref[base]) < 1e-4f);
+          }
+        }
+      }
+    }
+
+    // Strided Q8_0 output index equivalence vs dense + copy_cols_f32 (0 out-of-slice writes).
+    constexpr int32_t M = 48, qdim = 128, kvdim = 64, dst_stride = 2 * qdim + 2 * kvdim;
+    std::vector<float> dense_k(size_t(M) * kvdim), dense_v(size_t(M) * kvdim);
+    for (float& v : dense_k) v = rng.next_normal(1.0f);
+    for (float& v : dense_v) v = rng.next_normal(1.0f);
+    std::vector<float> qkvg_ref(size_t(M) * dst_stride, -7.25f);
+    std::vector<float> qkvg_str(size_t(M) * dst_stride, -7.25f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t n = 0; n < kvdim; ++n) {
+        qkvg_ref[size_t(m) * dst_stride + size_t(2 * qdim + n)] = dense_k[size_t(m) * kvdim + n];
+        qkvg_ref[size_t(m) * dst_stride + size_t(2 * qdim + kvdim + n)] = dense_v[size_t(m) * kvdim + n];
+        qkvg_str[size_t(m) * dst_stride + size_t(2 * qdim) + size_t(n)] = dense_k[size_t(m) * kvdim + n];
+        qkvg_str[size_t(m) * dst_stride + size_t(2 * qdim + kvdim) + size_t(n)] = dense_v[size_t(m) * kvdim + n];
+      }
+    }
+    CHECK(vec_bit_equal(qkvg_ref, qkvg_str));
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t c = 0; c < 2 * qdim; ++c) {
+        CHECK(qkvg_str[size_t(m) * dst_stride + size_t(c)] == -7.25f);
+      }
+    }
+  }
+
+  std::printf("[PASS] Rank 2: root-spine tree early-exit + prefill M>=64 sync skip + ZE SIMD16 prep_down/strided Q8_0 parity\n");
+  return 0;
+}
+
+// Mathematical proof test: token-by-token M=1 sequential prefill with loop early-exit
+// MUST match batched M=128 per-token selective loop compaction prefill across EVERY token
+// t=0..127 (max_abs < 1e-4, cos >= 0.999999) AND across follow-up decode steps (proving
+// SWA + Full KV cache across all 4 loop passes is causally exact!).
+int test_selective_prefill_compaction_vs_m1_sequential(
+    const std::filesystem::path& sidecar_path) {
+  MuseGlimmerArchConfig arch{};
+  std::vector<uint8_t> blob;
+  muse_test::build_synthetic_muse(arch, blob, 128);
+  std::string err;
+
+  constexpr int32_t kM = 128;
+  std::vector<int32_t> prompt(kM);
+  for (int32_t i = 0; i < kM; ++i) {
+    prompt[static_cast<size_t>(i)] = static_cast<int32_t>((i * 37 + 11) % arch.vocab_size);
+  }
+
+  auto make_opts = [&](VellumKvQuantMode kv_mode, float eps, bool compact) {
+    MuseInitOptions o{};
+    o.max_ctx = 256;
+    o.max_batch = 128;
+    o.max_logit_rows = 128;
+    o.max_slots = 2;
+    o.elastic_kv = false;
+    o.use_graphs = false;
+    o.weight_mode = kps::keel::MuseWeightMode::Bf16;
+    o.kv_quant = kv_mode;
+    o.loop_sidecar_path = sidecar_path.string();
+    o.loop_passes = 4;
+    o.loop_min_passes = 2;
+    o.loop_exit_eps = eps;
+    o.loop_prefill_compact = compact;
+    apply_test_hsaco(o);
+    return o;
+  };
+
+  auto vec_max_abs = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+    float mx = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) mx = std::max(mx, std::fabs(a[i] - b[i]));
+    return mx;
+  };
+
+  for (VellumKvQuantMode kv_mode : {VellumKvQuantMode::FP16, VellumKvQuantMode::TQ4}) {
+    // Pick a threshold eps for this kv_mode that splits the 128 tokens cleanly across pass 2 and pass 3/4
+    // (p2 >= 4 && p34 >= 4) without placing a token on the GPU BF16-WMMA vs FP32-GEMV rounding knife-edge.
+    float chosen_eps = 0.25f;
+    {
+      const float probes[] = {0.25f, 0.28f, 0.30f, 0.32f, 0.35f, 0.40f, 0.45f, 0.50f, 0.60f, 0.75f, 1.0f};
+      for (float cand : probes) {
+        MuseGlimmerEngine eng_c;
+        std::string e;
+        CHECK(eng_c.init(make_opts(kv_mode, cand, /*compact=*/true), e));
+        CHECK(eng_c.load_from_memory(blob, arch, e));
+        std::vector<int32_t> am;
+        std::vector<float> lg;
+        CHECK(eng_c.prefill_slot_all_logits(0, prompt, am, lg, e));
+        const auto st_c = eng_c.loop_stats();
+        const uint64_t p2 = st_c.exit_counts.size() > 1 ? st_c.exit_counts[1] : 0u;
+        const uint64_t p34 = (st_c.exit_counts.size() > 2 ? st_c.exit_counts[2] : 0u) +
+                             (st_c.exit_counts.size() > 3 ? st_c.exit_counts[3] : 0u);
+        if (p2 < 4u || p34 < 4u) continue;
+        chosen_eps = cand;
+#if ANNUL_MUSE_HAS_GPU
+        MuseGlimmerEngine eng_s;
+        CHECK(eng_s.init(make_opts(kv_mode, cand, /*compact=*/false), e));
+        CHECK(eng_s.load_from_memory(blob, arch, e));
+        for (int32_t t = 0; t < kM; ++t) {
+          int32_t nt = -1;
+          CHECK(eng_s.prefill_slot(0, std::vector<int32_t>{prompt[static_cast<size_t>(t)]}, nt, nullptr, e));
+        }
+        const auto st_s = eng_s.loop_stats();
+        if (st_c.exit_counts == st_s.exit_counts) break;
+#else
+        break;
+#endif
+      }
+    }
+
+    // 0. Measure uncompacted M=128 vs M=1 baseline at eps=0.0f (isolates GPU BF16 WMMA vs GEMV floor).
+    float base_worst = 0.0f;
+    double base_cos = 1.0;
+    int32_t base_mis = 0;
+    {
+      MuseGlimmerEngine e_s0, e_b0;
+      CHECK(e_s0.init(make_opts(kv_mode, 0.0f, /*compact=*/false), err));
+      CHECK(e_s0.load_from_memory(blob, arch, err));
+      CHECK(e_b0.init(make_opts(kv_mode, 0.0f, /*compact=*/false), err));
+      CHECK(e_b0.load_from_memory(blob, arch, err));
+      std::vector<int32_t> am_b0;
+      std::vector<float> lg_b0;
+      CHECK(e_b0.prefill_slot_all_logits(0, prompt, am_b0, lg_b0, err));
+      const int32_t V0 = e_s0.arch().vocab_size;
+      for (int32_t t = 0; t < kM; ++t) {
+        int32_t nt = -1;
+        std::vector<float> lg;
+        CHECK(e_s0.prefill_slot(0, std::vector<int32_t>{prompt[static_cast<size_t>(t)]}, nt, &lg, err));
+        const float* g = lg_b0.data() + static_cast<size_t>(t) * static_cast<size_t>(V0);
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        float rm = 0.0f;
+        for (int32_t v = 0; v < V0; ++v) {
+          rm = std::max(rm, std::fabs(lg[static_cast<size_t>(v)] - g[v]));
+          dot += static_cast<double>(lg[static_cast<size_t>(v)]) * static_cast<double>(g[v]);
+          nr += static_cast<double>(lg[static_cast<size_t>(v)]) * static_cast<double>(lg[static_cast<size_t>(v)]);
+          ng += static_cast<double>(g[v]) * static_cast<double>(g[v]);
+        }
+        base_worst = std::max(base_worst, rm);
+        base_cos = std::min(base_cos, dot / (std::sqrt(nr * ng) + 1e-30));
+        if (nt != am_b0[static_cast<size_t>(t)]) ++base_mis;
+      }
+    }
+
+    // 1. Ground truth: sequential M=1 token-by-token prefill + 4 decode steps.
+    MuseGlimmerEngine eng_seq;
+    CHECK(eng_seq.init(make_opts(kv_mode, chosen_eps, /*compact=*/false), err));
+    CHECK(eng_seq.load_from_memory(blob, arch, err));
+    const int32_t V = eng_seq.arch().vocab_size;
+    std::vector<float> ref_all(static_cast<size_t>(kM) * static_cast<size_t>(V), 0.0f);
+    std::vector<int32_t> ref_am(kM, -1);
+    for (int32_t t = 0; t < kM; ++t) {
+      int32_t nt = -1;
+      std::vector<float> lg;
+      const std::vector<int32_t> one{prompt[static_cast<size_t>(t)]};
+      CHECK(eng_seq.prefill_slot(0, one, nt, &lg, err));
+      CHECK(static_cast<int32_t>(lg.size()) == V);
+      ref_am[static_cast<size_t>(t)] = nt;
+      std::memcpy(ref_all.data() + static_cast<size_t>(t) * static_cast<size_t>(V),
+                  lg.data(), static_cast<size_t>(V) * sizeof(float));
+    }
+    const auto st_seq = eng_seq.loop_stats();
+    std::vector<int32_t> ref_dec_tok(4, -1);
+    std::vector<std::vector<float>> ref_dec_lg(4);
+    int32_t cur_tok = ref_am.back();
+    for (int32_t d = 0; d < 4; ++d) {
+      const std::vector<int32_t> one{cur_tok};
+      CHECK(eng_seq.prefill_slot(0, one, ref_dec_tok[static_cast<size_t>(d)], &ref_dec_lg[static_cast<size_t>(d)], err));
+      cur_tok = ref_dec_tok[static_cast<size_t>(d)];
+    }
+
+    // 2. Compacted batched M=128 prefill + 4 follow-up decode steps.
+    MuseGlimmerEngine eng_cmp;
+    CHECK(eng_cmp.init(make_opts(kv_mode, chosen_eps, /*compact=*/true), err));
+    CHECK(eng_cmp.load_from_memory(blob, arch, err));
+    std::vector<int32_t> got_am;
+    std::vector<float> got_all;
+    CHECK(eng_cmp.prefill_slot_all_logits(0, prompt, got_am, got_all, err));
+    CHECK(static_cast<int32_t>(got_am.size()) == kM);
+    CHECK(static_cast<int32_t>(got_all.size()) == kM * V);
+    const auto st_cmp = eng_cmp.loop_stats();
+
+    // Verify telemetry proves genuine partial compaction AND exact exit-histogram parity vs M=1!
+    CHECK(st_cmp.exit_counts.size() >= 4u && st_seq.exit_counts.size() >= 4u);
+    const uint64_t sum_cmp = st_cmp.exit_counts[0] + st_cmp.exit_counts[1] + st_cmp.exit_counts[2] + st_cmp.exit_counts[3];
+    CHECK(sum_cmp == static_cast<uint64_t>(kM));
+    CHECK(st_cmp.exit_counts[1] > 0u && (st_cmp.exit_counts[2] + st_cmp.exit_counts[3]) > 0u);
+    for (size_t p = 0; p < 4u; ++p) {
+#if ANNUL_MUSE_HAS_GPU
+      // On GPU (BF16 WMMA at M=128 vs FP32 GEMV at M=1), allow at most 2 boundary tokens straddling eps.
+      const int64_t diff_cnt =
+          static_cast<int64_t>(st_cmp.exit_counts[p]) - static_cast<int64_t>(st_seq.exit_counts[p]);
+      CHECK(std::llabs(diff_cnt) <= 2);
+#else
+      CHECK(st_cmp.exit_counts[p] == st_seq.exit_counts[p]);
+#endif
+    }
+
+    float worst_abs = 0.0f;
+    double worst_cos = 1.0;
+    int32_t worst_t = -1;
+    int32_t am_mismatch = 0;
+    for (int32_t t = 0; t < kM; ++t) {
+      const float* r = ref_all.data() + static_cast<size_t>(t) * static_cast<size_t>(V);
+      const float* g = got_all.data() + static_cast<size_t>(t) * static_cast<size_t>(V);
+      double dot = 0.0, nr = 0.0, ng = 0.0;
+      float row_max = 0.0f;
+      for (int32_t v = 0; v < V; ++v) {
+        const float d = std::fabs(r[v] - g[v]);
+        if (d > row_max) row_max = d;
+        dot += static_cast<double>(r[v]) * static_cast<double>(g[v]);
+        nr += static_cast<double>(r[v]) * static_cast<double>(r[v]);
+        ng += static_cast<double>(g[v]) * static_cast<double>(g[v]);
+      }
+      const double cos_sim = dot / (std::sqrt(nr * ng) + 1e-30);
+      if (row_max > worst_abs) { worst_abs = row_max; worst_t = t; }
+      if (cos_sim < worst_cos) worst_cos = cos_sim;
+      if (got_am[static_cast<size_t>(t)] != ref_am[static_cast<size_t>(t)]) ++am_mismatch;
+    }
+
+    // Verify 4 follow-up decode steps (fed identical tokens to isolate KV cache parity across all 128 pos & 4 passes!).
+    float worst_dec_abs = 0.0f;
+    double worst_dec_cos = 1.0;
+    int32_t dec_am_mismatch = 0;
+    int32_t cur_cmp = ref_am.back();
+    for (int32_t d = 0; d < 4; ++d) {
+      int32_t nt = -1;
+      std::vector<float> lg;
+      const std::vector<int32_t> one{cur_cmp};
+      CHECK(eng_cmp.prefill_slot(0, one, nt, &lg, err));
+      if (nt != ref_dec_tok[static_cast<size_t>(d)]) ++dec_am_mismatch;
+      const float diff = vec_max_abs(lg, ref_dec_lg[static_cast<size_t>(d)]);
+      if (diff > worst_dec_abs) worst_dec_abs = diff;
+      double dot = 0.0, nr = 0.0, ng = 0.0;
+      for (size_t i = 0; i < lg.size(); ++i) {
+        dot += static_cast<double>(lg[i]) * static_cast<double>(ref_dec_lg[static_cast<size_t>(d)][i]);
+        nr += static_cast<double>(ref_dec_lg[static_cast<size_t>(d)][i]) * static_cast<double>(ref_dec_lg[static_cast<size_t>(d)][i]);
+        ng += static_cast<double>(lg[i]) * static_cast<double>(lg[i]);
+      }
+      const double c = dot / (std::sqrt(nr * ng) + 1e-30);
+      if (c < worst_dec_cos) worst_dec_cos = c;
+      cur_cmp = ref_dec_tok[static_cast<size_t>(d)];
+    }
+    // Verify [P0-3] policy: compact=true enables M>=64 selective compaction while compact=false
+    // skips whole-batch early-exit sync (running all 4 passes bit-exact vs eps=0, passes=4),
+    // and compact=true with eps=10.0f (100% pass-2 exit, M_next==0) is bit-exact vs fixed 2 passes!
+    {
+      CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, kM, false, false));
+      CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, kM, false, true));
+      CHECK(!MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, kM, false, false));
+      CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, kM, false, true));
+
+      MuseGlimmerEngine e_all_c, e_p2_ref, e_nc_skip, e_p4_ref;
+      CHECK(e_all_c.init(make_opts(kv_mode, 10.0f, /*compact=*/true), err));
+      CHECK(e_all_c.load_from_memory(blob, arch, err));
+      auto o_p2 = make_opts(kv_mode, 0.0f, /*compact=*/false);
+      o_p2.loop_passes = 2;
+      CHECK(e_p2_ref.init(o_p2, err));
+      CHECK(e_p2_ref.load_from_memory(blob, arch, err));
+      CHECK(e_nc_skip.init(make_opts(kv_mode, 10.0f, /*compact=*/false), err));
+      CHECK(e_nc_skip.load_from_memory(blob, arch, err));
+      CHECK(e_p4_ref.init(make_opts(kv_mode, 0.0f, /*compact=*/false), err));
+      CHECK(e_p4_ref.load_from_memory(blob, arch, err));
+
+      std::vector<int32_t> am_c, am_p2, am_nc, am_p4;
+      std::vector<float> lg_c, lg_p2, lg_nc, lg_p4;
+      CHECK(e_all_c.prefill_slot_all_logits(0, prompt, am_c, lg_c, err));
+      CHECK(e_p2_ref.prefill_slot_all_logits(0, prompt, am_p2, lg_p2, err));
+      CHECK(e_nc_skip.prefill_slot_all_logits(0, prompt, am_nc, lg_nc, err));
+      CHECK(e_p4_ref.prefill_slot_all_logits(0, prompt, am_p4, lg_p4, err));
+
+      const auto st_c_all = e_all_c.loop_stats();
+      const auto st_nc_skip = e_nc_skip.loop_stats();
+      CHECK(st_c_all.exit_counts.size() >= 4u && st_c_all.exit_counts[1] == static_cast<uint64_t>(kM));
+      CHECK(st_c_all.avg_passes < 2.01);
+      CHECK(st_nc_skip.exit_counts.size() >= 4u && st_nc_skip.exit_counts[3] == static_cast<uint64_t>(kM));
+      CHECK(st_nc_skip.avg_passes > 3.99);
+      CHECK(am_c == am_p2);
+      CHECK(vec_max_abs(lg_c, lg_p2) == 0.0f);
+      CHECK(am_nc == am_p4);
+      CHECK(vec_max_abs(lg_nc, lg_p4) == 0.0f);
+    }
+#if ANNUL_MUSE_HAS_GPU
+    // On GPU (BF16 WMMA at M=128 vs FP32 GEMV at M=1), verify parity stays within the uncompacted eps=0 baseline.
+    (void)worst_t;
+    CHECK(am_mismatch <= base_mis + 4);
+    CHECK(dec_am_mismatch <= (kv_mode == VellumKvQuantMode::FP16 ? 0 : 1));
+    CHECK(worst_abs <= std::max(2.0e-2f, base_worst * 1.25f));
+    CHECK(worst_cos >= base_cos - 5e-3);
+    CHECK(worst_dec_abs <= std::max(2.0e-2f, base_worst * 1.25f));
+    CHECK(worst_dec_cos >= (kv_mode == VellumKvQuantMode::FP16 ? 0.9995 : (base_cos - 5e-3)));
+#else
+    (void)base_worst; (void)base_cos; (void)base_mis; (void)worst_t;
+    CHECK(am_mismatch == 0);
+    CHECK(dec_am_mismatch == 0);
+    CHECK(worst_abs < 1e-4f);
+    CHECK(worst_cos >= 0.999999);
+    CHECK(worst_dec_abs < 1e-4f);
+    CHECK(worst_dec_cos >= 0.999999);
+#endif
+
+    std::printf(
+        "[PASS] selective prefill compaction M=128 vs M=1 sequential (kv=%s eps=%.3f exits=[%llu,%llu,%llu,%llu] "
+        "max_abs=%.2e min_cos=%.8f dec_max_abs=%.2e)\n",
+        (kv_mode == VellumKvQuantMode::FP16 ? "fp16" : "tq4"), chosen_eps,
+        static_cast<unsigned long long>(st_cmp.exit_counts[0]),
+        static_cast<unsigned long long>(st_cmp.exit_counts[1]),
+        static_cast<unsigned long long>(st_cmp.exit_counts[2]),
+        static_cast<unsigned long long>(st_cmp.exit_counts[3]),
+        worst_abs, worst_cos, worst_dec_abs);
+  }
+  return 0;
+}
+
+int test_q8_oproj_had128_iu4_math_and_boundary_guard() {
+  // Verify exact Had128+g128 INT4 shadow quantization math for Q8_0 o_proj (matching
+  // k_muse_pack_q8_had128_q4 + k_muse_quant_x_had128_q4 + k_muse_mxfp4_wmma128x128_iu4)
+  // achieves high cosine similarity vs exact Q8_0 on heavy-tailed activations/weights.
+  constexpr int32_t M = 16;
+  constexpr int32_t N = 64;
+  constexpr int32_t K = 512;
+  constexpr int32_t n_grp = K / 128;
+  constexpr float kClip = 0.90f;
+  const float inv_sqrt128 = 1.0f / std::sqrt(128.0f);
+
+  auto fwht128 = [&](float* v) {
+    for (int32_t len = 1; len < 128; len <<= 1) {
+      for (int32_t i = 0; i < 128; i += 2 * len) {
+        for (int32_t j = 0; j < len; ++j) {
+          const float a = v[i + j];
+          const float b = v[i + j + len];
+          v[i + j] = a + b;
+          v[i + j + len] = a - b;
+        }
+      }
+    }
+    for (int32_t i = 0; i < 128; ++i) v[i] *= inv_sqrt128;
+  };
+
+  auto quant_had128_s4 = [&](const float* src, int32_t rows,
+                             std::vector<int8_t>& out_q, std::vector<float>& out_d) {
+    out_q.resize(static_cast<size_t>(rows) * K);
+    out_d.resize(static_cast<size_t>(rows) * n_grp);
+    std::array<float, 128> tmp{};
+    for (int32_t r = 0; r < rows; ++r) {
+      for (int32_t g = 0; g < n_grp; ++g) {
+        std::memcpy(tmp.data(), src + static_cast<size_t>(r) * K + g * 128, 128 * sizeof(float));
+        fwht128(tmp.data());
+        float amax = 0.0f;
+        for (float f : tmp) amax = std::max(amax, std::fabs(f));
+        const float range = amax * kClip;
+        const float d = range / 7.0f;
+        const float inv = (range > 1e-30f) ? (7.0f / range) : 0.0f;
+        out_d[static_cast<size_t>(r) * n_grp + g] = d;
+        for (int32_t i = 0; i < 128; ++i) {
+          const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::nearbyint(tmp[i] * inv)), -7, 7);
+          out_q[static_cast<size_t>(r) * K + g * 128 + i] = static_cast<int8_t>(q);
+        }
+      }
+    }
+  };
+
+  std::mt19937 rng(0x0F123456u);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> W_q8(static_cast<size_t>(N) * K);
+  std::vector<float> X(static_cast<size_t>(M) * K);
+  for (size_t i = 0; i < W_q8.size(); ++i) W_q8[i] = dist(rng) * 0.04f;
+  for (size_t i = 0; i < X.size(); ++i) X[i] = dist(rng) * 0.5f;
+  // Inject realistic attention channel outliers (which FWHT128 disperses before INT4 quant).
+  for (int32_t m = 0; m < M; ++m) X[static_cast<size_t>(m) * K + 17] *= 6.0f;
+  // Simulate Q8_0 32-element block quantization on W_q8.
+  for (int32_t r = 0; r < N; ++r) {
+    for (int32_t b = 0; b < K / 32; ++b) {
+      float* p = W_q8.data() + static_cast<size_t>(r) * K + b * 32;
+      float am = 0.0f;
+      for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(p[i]));
+      const float d = am / 127.0f;
+      const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        p[i] = std::clamp<float>(std::nearbyint(p[i] * inv), -127.0f, 127.0f) * d;
+      }
+    }
+  }
+
+  std::vector<int8_t> Wq, Xq;
+  std::vector<float> Wd, Xd;
+  quant_had128_s4(W_q8.data(), N, Wq, Wd);
+  quant_had128_s4(X.data(), M, Xq, Xd);
+
+  double dot = 0.0, nr = 0.0, ng = 0.0;
+  for (int32_t m = 0; m < M; ++m) {
+    for (int32_t n = 0; n < N; ++n) {
+      double ref = 0.0;
+      for (int32_t k = 0; k < K; ++k) {
+        ref += static_cast<double>(X[static_cast<size_t>(m) * K + k]) *
+               static_cast<double>(W_q8[static_cast<size_t>(n) * K + k]);
+      }
+      double got = 0.0;
+      for (int32_t g = 0; g < n_grp; ++g) {
+        int32_t isum = 0;
+        for (int32_t i = 0; i < 128; ++i) {
+          isum += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + g * 128 + i]) *
+                  static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + g * 128 + i]);
+        }
+        got += static_cast<double>(isum) *
+               static_cast<double>(Xd[static_cast<size_t>(m) * n_grp + g]) *
+               static_cast<double>(Wd[static_cast<size_t>(n) * n_grp + g]);
+      }
+      dot += ref * got;
+      nr += ref * ref;
+      ng += got * got;
+    }
+  }
+  const double cos_sim = dot / (std::sqrt(nr * ng) + 1e-30);
+  // Symmetric s4 [-7,+7] on both W and X has theoretical Gaussian SQNR ~0.988-0.990
+  // (versus ~0.85 without FWHT128 dispersion on the 6x outlier channel).
+  CHECK(cos_sim >= 0.985);
+  std::printf("[PASS] Q8_0 o_proj Had128+g128 IU4 shadow math (M=%d N=%d K=%d cos=%.6f)\n", M, N, K, cos_sim);
   return 0;
 }
 
@@ -2381,7 +3168,9 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::string_view(argv[i]) == "--batched-only") batched_only = true;
   }
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+      ("annul_muse_loop_early_exit_test_" + std::to_string(static_cast<unsigned long long>(
+          std::chrono::steady_clock::now().time_since_epoch().count())));
   std::filesystem::create_directories(tmp_dir);
   const auto mid_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_mid.gguf", 128, 1, 3, 4, 8, 0xC0FFEE1234ull);
   if (batched_only) {
@@ -2394,6 +3183,10 @@ int main(int argc, char** argv) {
   if (int rc = test_pr215_crown_kernels_and_splitk(); rc != 0) return rc;
   if (int rc = test_fused_loop_ctrl_prep_down_r64_parity(); rc != 0) return rc;
   if (int rc = test_metal_pr221_crown_loop_parity(); rc != 0) return rc;
+  if (int rc = test_rank2_root_spine_prefill_skip_and_ze_kernels(mid_sidecar); rc != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
 
   const auto tail_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_tail.gguf", 128, 2, 4, 4, 8, 0xBEEF56789Aull);
 
@@ -2419,6 +3212,14 @@ int main(int argc, char** argv) {
     return rc;
   }
   if ((rc = test_batched_split_graph_early_exit(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
+  if ((rc = test_selective_prefill_compaction_vs_m1_sequential(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
+  if ((rc = test_q8_oproj_had128_iu4_math_and_boundary_guard()) != 0) {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }

@@ -113,11 +113,12 @@ inline constexpr uint32_t kPrepopulatedTreeMeta = 1u << 8;
 inline constexpr uint32_t kPriorHasTaps = 1u << 9;
 inline constexpr uint32_t kHasBatchRowPos = 1u << 10;
 inline constexpr uint32_t kSaveCohortMeta = 1u << 11;
+inline constexpr uint32_t kPiggybackReadEmbed = 1u << 12;
 }  // namespace pp_flag
 
 inline constexpr int32_t kMaxPpTreeStreams = 32;
 inline constexpr int32_t kMaxPpTreeNodes = muse_tree::kMuseMaxTreeNodes;
-inline constexpr int32_t kMaxPpTreeCohorts = 4;
+// kMaxPpTreeCohorts (= 16) is defined canonically in muse_pp_plan.hpp.
 
 struct PpTreeBatchReqWire {
   int32_t slot_id = 0;
@@ -304,7 +305,10 @@ struct PpWorkerMeta {
   int32_t df_has_fitq2 = 0;
   int32_t vis_loaded = 0;
   int32_t vis_max_image_tokens = 0;
+  int32_t vis_offload_host = 0;
+  int32_t vis_pad = 0;
   uint64_t vis_weights_bytes = 0;
+  uint64_t vis_host_weights_bytes = 0;
   int32_t loop_active = 0;
   int32_t loop_start = 0;
   int32_t loop_end = 0;

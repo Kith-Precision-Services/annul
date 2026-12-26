@@ -449,7 +449,8 @@ void test_mock_pci_bdf_and_lifecycle() {
     rt.free_buffer(h_buf);
   }
   assert(st.ctx_create_calls == 1 && st.ctx_destroy_calls == 1);
-  assert(st.free_calls == 2);
+  // d_buf + h_buf + runtime's reusable pinned host_staging_ buffer.
+  assert(st.free_calls == 3);
   g_mock = nullptr;
 }
 
@@ -1381,6 +1382,224 @@ void test_ze_crown_kernels_parity() {
       }
     }
   }
+  // 7. Batched H2D / D2H transfers coalesce into a single fence sync per batch.
+  {
+    MockZeState st{};
+    g_mock = &st;
+    ZeRuntime rt;
+    rt.set_api_table(make_mock_api());
+    ZeRuntimeOptions opts{};
+    opts.pci_bdf = "0000:86:00.0";
+    std::string err;
+    assert(rt.init(opts, err));
+
+    ZeDeviceBuffer d0{}, d1{}, d2{}, d3{}, d4{};
+    assert(rt.alloc_device_private(256u, d0, err));
+    assert(rt.alloc_device_private(512u, d1, err));
+    assert(rt.alloc_device_private(128u, d2, err));
+    assert(rt.alloc_device_private(384u, d3, err));
+    assert(rt.alloc_device_private(64u, d4, err));
+
+    std::vector<uint8_t> s0(256u, 0x11u), s1(512u, 0x22u), s2(128u, 0x33u),
+                         s3(384u, 0x44u), s4(64u, 0x55u);
+    const ZeRuntime::CopyOp h2d_ops[5] = {
+        {d0.ptr, s0.data(), s0.size()},
+        {d1.ptr, s1.data(), s1.size()},
+        {d2.ptr, s2.data(), s2.size()},
+        {d3.ptr, s3.data(), s3.size()},
+        {d4.ptr, s4.data(), s4.size()},
+    };
+    const int f0 = st.fence_sync_calls;
+    assert(rt.copy_h2d_batch(h2d_ops, err));
+    assert(st.fence_sync_calls == f0 + 1);
+
+    std::vector<uint8_t> r0(256u, 0u), r1(512u, 0u), r2(128u, 0u),
+                         r3(384u, 0u), r4(64u, 0u);
+    const ZeRuntime::CopyOp d2h_ops[5] = {
+        {r0.data(), d0.ptr, r0.size()},
+        {r1.data(), d1.ptr, r1.size()},
+        {r2.data(), d2.ptr, r2.size()},
+        {r3.data(), d3.ptr, r3.size()},
+        {r4.data(), d4.ptr, r4.size()},
+    };
+    const int f1 = st.fence_sync_calls;
+    assert(rt.copy_d2h_batch(d2h_ops, err));
+    assert(st.fence_sync_calls == f1 + 1);
+    assert(r0 == s0 && r1 == s1 && r2 == s2 && r3 == s3 && r4 == s4);
+
+    // Overflow staging capacity (2 x 1.5 MiB > 2 MiB) flushes cleanly into 2 fences.
+    constexpr size_t kBigBytes = 1536u * 1024u;
+    ZeDeviceBuffer big0{}, big1{};
+    assert(rt.alloc_device_private(kBigBytes, big0, err));
+    assert(rt.alloc_device_private(kBigBytes, big1, err));
+    std::vector<uint8_t> sb0(kBigBytes, 0xA5u), sb1(kBigBytes, 0x5Au), rb0(kBigBytes, 0u), rb1(kBigBytes, 0u);
+    const ZeRuntime::CopyOp big_h2d[2] = {
+        {big0.ptr, sb0.data(), sb0.size()},
+        {big1.ptr, sb1.data(), sb1.size()},
+    };
+    const int f2 = st.fence_sync_calls;
+    assert(rt.copy_h2d_batch(big_h2d, err));
+    assert(st.fence_sync_calls == f2 + 2);
+    const ZeRuntime::CopyOp big_d2h[2] = {
+        {rb0.data(), big0.ptr, rb0.size()},
+        {rb1.data(), big1.ptr, rb1.size()},
+    };
+    const int f3 = st.fence_sync_calls;
+    assert(rt.copy_d2h_batch(big_d2h, err));
+    assert(st.fence_sync_calls == f3 + 2);
+    assert(rb0 == sb0 && rb1 == sb1);
+
+    rt.free_buffer(big1); rt.free_buffer(big0);
+    rt.free_buffer(d4); rt.free_buffer(d3); rt.free_buffer(d2); rt.free_buffer(d1); rt.free_buffer(d0);
+    rt.shutdown();
+    g_mock = nullptr;
+  }
+}
+
+// Pure-CPU parity check for branchless fitq2_t3p5_win4_slm (64-bit funnel shifts) vs
+// the original 4-branch reference across random 384-bit words and all r in [0..15],
+// plus tree_shared_w4 (N_QROWS=4, bx=128) wg_stride and branchless SWA t_ok mask checks.
+void test_ze_pr233_math_parity() {
+  auto ref_win4 = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t q = r >> 2;
+    const uint32_t m = r & 3u;
+    const uint32_t b3 = 3u * q;
+    if (m == 0u) {
+      const uint32_t a = tw[(q == 0u) ? 11u : (b3 - 1u)];
+      const uint32_t b = tw[b3];
+      out[0] = (a << 14u) | (b >> 18u);
+      out[1] = (a << 20u) | (b >> 12u);
+      out[2] = (a << 26u) | (b >> 6u);
+      out[3] = b;
+    } else if (m == 1u) {
+      const uint32_t a = tw[b3];
+      const uint32_t b = tw[b3 + 1u];
+      out[0] = (a << 6u)  | (b >> 26u);
+      out[1] = (a << 12u) | (b >> 20u);
+      out[2] = (a << 18u) | (b >> 14u);
+      out[3] = (a << 24u) | (b >> 8u);
+    } else if (m == 2u) {
+      const uint32_t a = tw[b3];
+      const uint32_t b = tw[b3 + 1u];
+      const uint32_t c = tw[b3 + 2u];
+      out[0] = (a << 30u) | (b >> 2u);
+      out[1] = (b << 4u)  | (c >> 28u);
+      out[2] = (b << 10u) | (c >> 22u);
+      out[3] = (b << 16u) | (c >> 16u);
+    } else {
+      const uint32_t a = tw[b3 + 1u];
+      const uint32_t b = tw[b3 + 2u];
+      const uint32_t c = tw[(b3 + 3u == 12u) ? 0u : (b3 + 3u)];
+      out[0] = (a << 22u) | (b >> 10u);
+      out[1] = (a << 28u) | (b >> 4u);
+      out[2] = (b << 2u)  | (c >> 30u);
+      out[3] = (b << 8u)  | (c >> 24u);
+    }
+  };
+  auto fast_win4 = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+    const uint32_t i0 = bit0 >> 5;
+    const uint32_t s0 = bit0 & 31u;
+    const uint32_t i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+    const uint32_t i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+    const uint64_t p01 = (static_cast<uint64_t>(tw[i0]) << 32) | static_cast<uint64_t>(tw[i1]);
+    const uint64_t p12 = (static_cast<uint64_t>(tw[i1]) << 32) | static_cast<uint64_t>(tw[i2]);
+    const uint32_t o0 = s0;
+    const uint32_t o1 = s0 + 6u;
+    const uint32_t o2 = s0 + 12u;
+    const uint32_t o3 = s0 + 18u;
+    out[0] = static_cast<uint32_t>(p01 >> (32u - o0));
+    out[1] = (o1 < 32u) ? static_cast<uint32_t>(p01 >> (32u - o1))
+                        : static_cast<uint32_t>(p12 >> (64u - o1));
+    out[2] = (o2 < 32u) ? static_cast<uint32_t>(p01 >> (32u - o2))
+                        : static_cast<uint32_t>(p12 >> (64u - o2));
+    out[3] = (o3 < 32u) ? static_cast<uint32_t>(p01 >> (32u - o3))
+                        : static_cast<uint32_t>(p12 >> (64u - o3));
+  };
+
+  auto fast_win4_32bit = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+    const uint32_t i0 = bit0 >> 5;
+    const uint32_t s0 = bit0 & 31u;
+    const uint32_t i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+    const uint32_t i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+    const uint32_t w0 = tw[i0], w1 = tw[i1], w2 = tw[i2];
+    assert(s0 > 0u && s0 < 32u);
+    out[0] = (w0 << s0) | (w1 >> (32u - s0));
+    const uint32_t o1 = s0 + 6u;
+    const uint32_t sh1 = o1 & 31u;
+    assert(sh1 > 0u);
+    out[1] = (((o1 < 32u) ? w0 : w1) << sh1) | (((o1 < 32u) ? w1 : w2) >> (32u - sh1));
+    const uint32_t o2 = s0 + 12u;
+    const uint32_t sh2 = o2 & 31u;
+    assert(sh2 > 0u);
+    out[2] = (((o2 < 32u) ? w0 : w1) << sh2) | (((o2 < 32u) ? w1 : w2) >> (32u - sh2));
+    const uint32_t o3 = s0 + 18u;
+    const uint32_t h3 = (o3 < 32u) ? w0 : w1;
+    const uint32_t l3 = (o3 < 32u) ? w1 : w2;
+    const uint32_t sh3 = o3 & 31u;
+    out[3] = (sh3 == 0u) ? h3 : ((h3 << sh3) | (l3 >> (32u - sh3)));
+  };
+
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  for (int trial = 0; trial < 256; ++trial) {
+    uint32_t tw[12];
+    for (int i = 0; i < 12; ++i) {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      tw[i] = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
+    }
+    for (uint32_t r = 0; r < 16u; ++r) {
+      uint32_t exp_w[4], got_w[4], got_32[4];
+      ref_win4(tw, r, exp_w);
+      fast_win4(tw, r, got_w);
+      fast_win4_32bit(tw, r, got_32);
+      for (int k = 0; k < 4; ++k) {
+        assert(exp_w[k] == got_w[k]);
+        assert(exp_w[k] == got_32[k]);
+      }
+    }
+  }
+
+  // Verify tightened 8-op fitq2_t3p5_u_to_s4_lo16 matches reference across all valid byte values [0..42].
+  auto ref_u_to_s4 = [](uint32_t u) -> uint32_t {
+    const uint32_t q_lo = (((u & 0x00FF00FFu) * 86u) >> 8u) & 0x000F000Fu;
+    const uint32_t q_hi = ((((u >> 8u) & 0x00FF00FFu) * 86u) >> 8u) & 0x000F000Fu;
+    const uint32_t s_lo = (q_lo + 0x00090009u) & 0x000F000Fu;
+    const uint32_t s_hi = (q_hi + 0x00090009u) & 0x000F000Fu;
+    const uint32_t p4 = s_lo | (s_hi << 4u);
+    return (p4 & 0xFFu) | ((p4 >> 8u) & 0xFF00u);
+  };
+  auto fast_u_to_s4 = [](uint32_t u) -> uint32_t {
+    const uint32_t s_lo = (((u & 0x00FF00FFu) * 86u + 0x09000900u) >> 8u) & 0x000F000Fu;
+    const uint32_t s_hi = ((((u >> 8u) & 0x00FF00FFu) * 86u + 0x09000900u) >> 4u) & 0x00F000F0u;
+    const uint32_t p4 = s_lo | s_hi;
+    return (p4 & 0xFFu) | ((p4 >> 8u) & 0xFF00u);
+  };
+  for (uint32_t b0 = 0; b0 <= 42u; ++b0) {
+    for (uint32_t b1 = 0; b1 <= 42u; ++b1) {
+      const uint32_t b2 = (b0 * 7u + b1 * 3u) % 43u;
+      const uint32_t b3 = (b0 * 11u + b1 * 5u + 13u) % 43u;
+      const uint32_t u = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+      assert(ref_u_to_s4(u) == fast_u_to_s4(u));
+    }
+  }
+
+  // Verify branchless prefix t_ok bitmask matches loop reference for all cnt in [1..16].
+  for (int cnt = 1; cnt <= 16; ++cnt) {
+    for (int diff = -4; diff <= 20; ++diff) {
+      const int t = 100;
+      const int t_start_w = t + diff;
+      int ref_mask = 0;
+      for (int j = 0; j < cnt; ++j) {
+        if ((t + j) >= t_start_w) ref_mask |= (1 << j);
+      }
+      const int skip = std::max(0, std::min(cnt, t_start_w - t));
+      const int fast_mask = ((1 << cnt) - 1) & ~((1 << skip) - 1);
+      assert(ref_mask == fast_mask);
+    }
+  }
 }
 
 int main() {
@@ -1390,6 +1609,7 @@ int main() {
   test_kprof_timestamp_validation();
   test_ze_dpas_attention_math_parity();
   test_ze_crown_kernels_parity();
+  test_ze_pr233_math_parity();
   std::printf("annul_catalyst_ze_runtime_test: mock CPU PASS\n");
   const char* live = std::getenv("ANNUL_ZE_LIVE_TEST");
   const char* zebin = std::getenv("ANNUL_ZE_ZEBIN");

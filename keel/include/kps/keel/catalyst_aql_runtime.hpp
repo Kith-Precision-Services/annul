@@ -94,6 +94,18 @@ struct KfdTopologyNode {
     return vis_vram_bytes >= (4ull << 30);
   }
 
+  // Safe CPU-visible VRAM (PUBLIC BAR) budget for hot GPU scratch on discrete GPUs:
+  // - Large ReBAR (>= 4 GiB vis_vram): full vis_vram_bytes.
+  // - Small BAR (>= 512 MiB, e.g. 1 GiB BAR0/BAR2): 50% of vis_vram_bytes so hot
+  //   scratch stays CPU-mapped while reserving 50% BAR headroom for display/driver/rings.
+  // - Legacy tiny BAR (< 512 MiB, e.g. 256 MiB): 0 (use private DeviceLocal + GTT).
+  [[nodiscard]] constexpr uint64_t vis_vram_scratch_budget_bytes() const noexcept {
+    if (!is_discrete_vram()) return 0u;
+    if (has_large_rebar()) return vis_vram_bytes;
+    if (vis_vram_bytes >= (512ull << 20)) return vis_vram_bytes / 2u;
+    return 0u;
+  }
+
   [[nodiscard]] inline std::string gcn_arch_name() const {
     if (gfx_target_version == 0) return {};
     const uint32_t major = gfx_target_version / 10000u;
@@ -338,6 +350,7 @@ struct KfdBuffer {
   uint64_t handle = 0;
   uint64_t mmap_offset = 0;
   uint32_t flags = 0;
+  size_t vis_vram_charged = 0;
   bool gpu_mapped = false;
   bool cpu_mapped = false;
   bool is_aql_mirror = false;
@@ -708,6 +721,7 @@ class KfdRuntime {
     free_buffer(eop_buf_);
     free_buffer(ring_buf_);
     free_buffer(ctrl_buf_);
+    vis_vram_used_bytes_.store(0u, std::memory_order_relaxed);
 
     if (runtime_enabled_ && kfd_fd_ >= 0) {
       kfd::KfdRuntimeEnableArgs rt_args{};
@@ -779,6 +793,14 @@ class KfdRuntime {
   [[nodiscard]] const KfdBuffer& ctrl_buffer() const noexcept { return ctrl_buf_; }
   [[nodiscard]] const KfdBuffer& eop_buffer() const noexcept { return eop_buf_; }
 
+  [[nodiscard]] uint64_t vis_vram_budget_bytes() const noexcept {
+    return node_.vis_vram_scratch_budget_bytes();
+  }
+
+  [[nodiscard]] uint64_t vis_vram_used_bytes() const noexcept {
+    return vis_vram_used_bytes_.load(std::memory_order_relaxed);
+  }
+
   [[nodiscard]] uint32_t flags_for_kind(KfdMemKind kind) const noexcept {
     if (kind == KfdMemKind::DeviceLocal && node_.is_discrete_vram()) {
       // Private device-local GDDR6 VRAM: omit kAllocMemFlagPublic so multi-GiB weights
@@ -831,19 +853,26 @@ class KfdRuntime {
       return false;
     }
     const bool is_aql = (kind == KfdMemKind::AqlQueueRing);
-    // On discrete GPUs with >= 8 GiB dedicated VRAM and large ReBAR (CPU-visible BAR >= 4 GiB),
-    // prefer PUBLIC VRAM for CoherentData allocations so hot buffers sit in GDDR6 with direct CPU
-    // access. Non-ReBAR discrete GPUs (private heap_type 2 VRAM only) use DeviceLocal for GPU-hot
-    // weights/KV/scratch and HostStaging/GTT for CPU-mapped control buffers.
-    if (kind == KfdMemKind::CoherentData && node_.has_large_rebar() &&
-        node_.local_mem_size >= (8ull << 30)) {
-      // Discrete VRAM with ReBAR: omit Coherent/ExtCoherent so weights & KV cache cleanly in L2/MALL.
-      uint32_t vflags = kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable |
-                        kfd::kAllocMemFlagPublic;
-      std::string verr;
-      if (alloc_buffer_with_flags(bytes, alignment, vflags, false, map_cpu, map_gpu, out, verr)) {
-        return true;
+    // On discrete GPUs with large ReBAR (CPU-visible BAR >= 4 GiB), prefer PUBLIC VRAM
+    // for CoherentData allocations so hot buffers sit in GDDR6 with direct CPU access
+    // (tracking against vis_vram_used_bytes_ and falling back to GTT if rejected or full).
+    if (kind == KfdMemKind::CoherentData && node_.is_discrete_vram() && node_.has_large_rebar()) {
+      const size_t page_sz = std::max<size_t>(ops_.page_size_fn(), 4096u);
+      const size_t aligned_bytes = detail::align_up_sz(bytes, page_sz);
+      if (aligned_bytes > 0 && try_charge_vis_vram(aligned_bytes)) {
+        // Discrete VRAM with ReBAR: omit Coherent/ExtCoherent so weights & KV cache cleanly in L2/MALL.
+        const uint32_t vflags = kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable |
+                                kfd::kAllocMemFlagPublic;
+        std::string verr;
+        if (alloc_buffer_with_flags(bytes, alignment, vflags, false, map_cpu, map_gpu, out, verr)) {
+          out.vis_vram_charged = aligned_bytes;
+          return true;
+        }
+        release_vis_vram(aligned_bytes);
       }
+      const uint32_t gtt_flags = flags_for_kind(KfdMemKind::HostStaging);
+      return alloc_buffer_with_flags(
+          bytes, alignment, gtt_flags, false, map_cpu, map_gpu, out, err);
     }
     const uint32_t flags = flags_for_kind(kind);
     return alloc_buffer_with_flags(
@@ -856,6 +885,37 @@ class KfdRuntime {
         bytes, alignment, KfdMemKind::CoherentData, true, true, out, err);
   }
 
+  // Budget-guarded CPU-visible VRAM allocation for hot GPU scratch on discrete GPUs.
+  // - APUs: coherent UMA GTT (alloc_coherent_uma).
+  // - Discrete GPUs: tries CPU-mapped PUBLIC VRAM whenever aligned_bytes fits inside
+  //   vis_vram_budget_bytes() (full vis_vram on ReBAR; 50% of vis_vram on >= 512 MiB BAR),
+  //   reclaiming charged bytes in free_buffer(). Seamlessly falls back to private
+  //   DeviceLocal VRAM when the budget is exceeded (e.g. 256 MiB BAR or oversized batch)
+  //   or if KFD rejects PUBLIC VRAM.
+  [[nodiscard]] bool alloc_scratch_vram(
+      size_t bytes, size_t alignment, KfdBuffer& out, std::string& err) {
+    if (kfd_fd_ < 0 || drm_fd_ < 0) {
+      err = "KfdRuntime is not open";
+      return false;
+    }
+    if (!node_.is_discrete_vram()) {
+      return alloc_coherent_uma(bytes, alignment, out, err);
+    }
+    const size_t page_sz = std::max<size_t>(ops_.page_size_fn(), 4096u);
+    const size_t aligned_bytes = detail::align_up_sz(bytes, page_sz);
+    if (aligned_bytes > 0 && try_charge_vis_vram(aligned_bytes)) {
+      const uint32_t vflags = kfd::kAllocMemFlagVram | kfd::kAllocMemFlagWritable |
+                              kfd::kAllocMemFlagPublic;
+      std::string verr;
+      if (alloc_buffer_with_flags(bytes, alignment, vflags, false, true, true, out, verr)) {
+        out.vis_vram_charged = aligned_bytes;
+        return true;
+      }
+      release_vis_vram(aligned_bytes);
+    }
+    return alloc_device_local(bytes, alignment, out, err);
+  }
+
   // Explicit host-RAM GTT coherent allocation for CPU-readback buffers (logits, taps) on
   // discrete GPUs so CPU memcpy reads host RAM (~40 GB/s) instead of uncached PCIe BAR (~16 MB/s).
   [[nodiscard]] bool alloc_coherent_gtt(
@@ -864,7 +924,7 @@ class KfdRuntime {
       err = "KfdRuntime is not open";
       return false;
     }
-    const uint32_t flags = flags_for_kind(KfdMemKind::CoherentData);
+    const uint32_t flags = flags_for_kind(KfdMemKind::HostStaging);
     return alloc_buffer_with_flags(bytes, alignment, flags, false, true, true, out, err);
   }
 
@@ -928,6 +988,10 @@ class KfdRuntime {
   }
 
   void free_buffer(KfdBuffer& buf) {
+    if (buf.vis_vram_charged > 0) {
+      release_vis_vram(buf.vis_vram_charged);
+      buf.vis_vram_charged = 0;
+    }
     if (!buf.va_reserved && buf.handle == 0 && !buf.cpu_mapped && !buf.gpu_mapped) {
       buf = {};
       return;
@@ -1896,9 +1960,35 @@ class KfdRuntime {
     ops_.wake_drm_fn(render_path_.c_str());
   }
 
+  [[nodiscard]] bool try_charge_vis_vram(size_t aligned_bytes) noexcept {
+    const uint64_t budget = vis_vram_budget_bytes();
+    if (aligned_bytes == 0 || aligned_bytes > budget) return false;
+    uint64_t cur = vis_vram_used_bytes_.load(std::memory_order_relaxed);
+    while (cur <= budget && aligned_bytes <= budget - cur) {
+      if (vis_vram_used_bytes_.compare_exchange_weak(
+              cur, cur + aligned_bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void release_vis_vram(size_t bytes) noexcept {
+    if (bytes == 0) return;
+    uint64_t cur = vis_vram_used_bytes_.load(std::memory_order_relaxed);
+    while (cur > 0) {
+      const uint64_t next = (cur >= bytes) ? (cur - bytes) : 0u;
+      if (vis_vram_used_bytes_.compare_exchange_weak(
+              cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+
   std::string render_path_{};
   bool has_pending_work_ = false;
   uint64_t last_dispatch_ns_ = 0;
+  std::atomic<uint64_t> vis_vram_used_bytes_{0};
   std::mutex queue_mutex_{};
   std::vector<AqlKernelDispatchPacket> scratch_pkts_{};
 };

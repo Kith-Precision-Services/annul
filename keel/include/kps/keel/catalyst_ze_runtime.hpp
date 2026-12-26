@@ -32,6 +32,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -736,14 +737,6 @@ class ZeRuntime {
         destroy_copy_queue_handles();
       }
     }
-    // Optional reusable pinned host staging USM for zero-pin small H2D/D2H transfers.
-    // Failure is non-fatal (falls back to direct copy_sync) so mock/minimal tables pass cleanly.
-    {
-      std::string stage_err;
-      if (!alloc_host_staging(kHostStagingBytes, host_staging_, stage_err)) {
-        host_staging_ = ZeDeviceBuffer{};
-      }
-    }
     if (trace_enabled_) {
       std::fprintf(stderr,
                    "[catalyst-ze] init ok dev='%s' bdf=%s vram=%.1f MiB timeout_ms=%llu\n",
@@ -754,6 +747,14 @@ class ZeRuntime {
     pending_fence_ = false;
     device_faulted_ = false;
     initialized_ = true;
+    // Optional reusable pinned host staging USM for zero-pin small H2D/D2H transfers.
+    // Must run after initialized_=true so alloc_host_staging() succeeds; failure stays non-fatal.
+    {
+      std::string stage_err;
+      if (!alloc_host_staging(kHostStagingBytes, host_staging_, stage_err)) {
+        host_staging_ = ZeDeviceBuffer{};
+      }
+    }
     if (kprof_enabled_ && api_.zeCommandListAppendWriteGlobalTimestamp) {
       std::string kprof_err;
       if (!alloc_host_staging(kKprofMaxSlots * 8u * sizeof(uint64_t), kprof_ts_buf_, kprof_err)) {
@@ -1389,6 +1390,104 @@ class ZeRuntime {
     return copy_sync(dst_host, src_dev, bytes, err);
   }
 
+  struct CopyOp {
+    void* dst = nullptr;
+    const void* src = nullptr;
+    size_t bytes = 0;
+  };
+
+  // Batches multiple host->device transfers into a single command list + single fence sync
+  // using 64B-aligned slices of pinned host_staging_ whenever spans fit.
+  bool copy_h2d_batch(std::span<const CopyOp> ops, std::string& err) {
+    if (ops.empty()) return true;
+    if (!wait_pending_fence(err)) return false;
+    const size_t cap = host_staging_.valid() ? host_staging_.size : 0u;
+    size_t st_off = 0u;
+    bool cl_open = false;
+    auto flush_cl = [&]() -> bool {
+      if (!cl_open) return true;
+      cl_open = false;
+      st_off = 0u;
+      return execute_sync(sync_cl_, err);
+    };
+    for (const auto& op : ops) {
+      if (op.bytes == 0u) continue;
+      if (cap > 0u && op.bytes <= cap) {
+        const size_t aligned = (op.bytes + 63u) & ~size_t{63u};
+        if (st_off + op.bytes > cap) {
+          if (!flush_cl()) return false;
+        }
+        if (!cl_open) {
+          if (!reset_command_list(sync_cl_, err)) return false;
+          cl_open = true;
+        }
+        uint8_t* st_ptr = static_cast<uint8_t*>(host_staging_.ptr) + st_off;
+        std::memcpy(st_ptr, op.src, op.bytes);
+        if (!append_memcpy(sync_cl_, op.dst, st_ptr, op.bytes, err)) return false;
+        st_off += std::min(aligned, cap - st_off);
+      } else {
+        if (!cl_open) {
+          if (!reset_command_list(sync_cl_, err)) return false;
+          cl_open = true;
+        }
+        if (!append_memcpy(sync_cl_, op.dst, op.src, op.bytes, err)) return false;
+      }
+    }
+    return flush_cl();
+  }
+
+  // Batches multiple device->host transfers into a single command list + single fence sync
+  // using 64B-aligned slices of pinned host_staging_ whenever spans fit.
+  bool copy_d2h_batch(std::span<const CopyOp> ops, std::string& err) {
+    if (ops.empty()) return true;
+    if (!wait_pending_fence(err)) return false;
+    const size_t cap = host_staging_.valid() ? host_staging_.size : 0u;
+    struct PendingCopyOut {
+      void* dst = nullptr;
+      size_t st_off = 0u;
+      size_t bytes = 0u;
+    };
+    std::vector<PendingCopyOut> outs;
+    outs.reserve(ops.size());
+    size_t st_off = 0u;
+    bool cl_open = false;
+    auto flush_cl = [&]() -> bool {
+      if (!cl_open) return true;
+      cl_open = false;
+      if (!execute_sync(sync_cl_, err)) return false;
+      for (const auto& o : outs) {
+        std::memcpy(o.dst, static_cast<const uint8_t*>(host_staging_.ptr) + o.st_off, o.bytes);
+      }
+      outs.clear();
+      st_off = 0u;
+      return true;
+    };
+    for (const auto& op : ops) {
+      if (op.bytes == 0u) continue;
+      if (cap > 0u && op.bytes <= cap) {
+        const size_t aligned = (op.bytes + 63u) & ~size_t{63u};
+        if (st_off + op.bytes > cap) {
+          if (!flush_cl()) return false;
+        }
+        if (!cl_open) {
+          if (!reset_command_list(sync_cl_, err)) return false;
+          cl_open = true;
+        }
+        uint8_t* st_ptr = static_cast<uint8_t*>(host_staging_.ptr) + st_off;
+        if (!append_memcpy(sync_cl_, st_ptr, op.src, op.bytes, err)) return false;
+        outs.push_back(PendingCopyOut{op.dst, st_off, op.bytes});
+        st_off += std::min(aligned, cap - st_off);
+      } else {
+        if (!cl_open) {
+          if (!reset_command_list(sync_cl_, err)) return false;
+          cl_open = true;
+        }
+        if (!append_memcpy(sync_cl_, op.dst, op.src, op.bytes, err)) return false;
+      }
+    }
+    return flush_cl();
+  }
+
   // Zero-CPU-copy transfer between device VRAM and caller-owned pinned host USM
   // using the dedicated copy queue when available (falls back to compute queue).
   bool copy_h2d_copyq(
@@ -1719,7 +1818,7 @@ class ZeRuntime {
     kprof_slot_used_ = 0u;
   }
 
-  static constexpr size_t kHostStagingBytes = 256u * 1024u;
+  static constexpr size_t kHostStagingBytes = 2u * 1024u * 1024u;
   static constexpr size_t kKprofMaxSlots = 4096u;
   ZeApiTable api_{};
   bool owns_dl_ = false;

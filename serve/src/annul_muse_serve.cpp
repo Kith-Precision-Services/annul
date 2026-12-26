@@ -70,6 +70,7 @@ struct CliOptions {
   std::string assistant_dir;
   std::string vision_model_path;
   int32_t vision_max_tokens{1024};
+  bool vision_offload_host{false};
   std::string solospec_adapter_path;
   std::string solospec_litetree_path;
   int32_t solospec_block{0};
@@ -103,6 +104,8 @@ struct CliOptions {
   bool coupled_gumbel{true};
   bool mixed_tree = false;
   int32_t verify_bucket{0};
+  int32_t spec_min_verify_nodes{0};  // 0 = auto (2); 2..64 explicit floor
+  int32_t pp_spec_max_conc{-1};      // -1 = auto (0 / uncapped on PP); 1..128 explicit cap
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8146};
@@ -136,6 +139,8 @@ struct CliOptions {
   int32_t loop_passes{0};
   double loop_exit_eps{0.0};
   int32_t loop_min_passes{2};
+  bool loop_tree_root_only{true};
+  bool loop_prefill_compact{true};
   int32_t gpu_layers{-1};      // -1 = auto
   int32_t prefetch_layers{3};  // 1..4 (default 3)
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -151,7 +156,9 @@ struct CliOptions {
   double tree_spine_min_prob{0.0};
   kps::keel::MusePrefillQuantMode prefill_mode{kps::keel::MusePrefillQuantMode::Exact};
   kps::keel::MusePrefillShadowMode prefill_shadow{kps::keel::MusePrefillShadowMode::Auto};
+  kps::keel::MuseEmbedOffloadMode embed_offload{kps::keel::MuseEmbedOffloadMode::Auto};
   double prefill_iu4_clip{0.90};
+  bool prefill_iu4_q8_oproj{false};
   int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
@@ -176,6 +183,7 @@ void print_usage(const char* argv0) {
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
       << "  --vision-model <path>  Optional Muse Glimmer 1.5 BF16 vision safetensors (or model dir)\n"
       << "  --vision-max-tokens <N> Max merged image tokens per image (64..4096, default: 1024)\n"
+      << "  --vision-offload <gpu|host> Vision weight placement: gpu (VRAM, default) or host (0 MiB idle VRAM, layer-streamed)\n"
       << "  --solospec-adapter <p> Path to SoloSpec LoRA adapter dir or GGUF sidecar ('off' clears)\n"
       << "  --solospec-litetree <p> Optional path to SoloSpec LiteTree head safetensors\n"
       << "  --solospec-block <N>   SoloSpec draft block width 2..32 (default: 0 = adapter config)\n"
@@ -221,6 +229,8 @@ void print_usage(const char* argv0) {
       << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
       << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64|128|256 (default: 0 = auto)\n"
+      << "  --spec-min-verify-nodes <N>  Min per-stream tree nodes before batched-AR crossover (0=auto: 2; 2..64)\n"
+      << "  --pp-spec-max-conc <C>       Max active PP decode streams for DFlash-2 tree spec (-1=auto: 0/uncapped; 1..128)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
@@ -236,6 +246,7 @@ void print_usage(const char* argv0) {
       << "  --loop-passes <N>      Override loop pass count 1..16 (default: 0 = sidecar loop.count)\n"
       << "  --loop-exit-eps <F>    Adaptive early-exit angular delta threshold (0 = off, default: 0.0)\n"
       << "  --loop-min-passes <N>  Minimum loop passes before early exit 1..16 (default: 2, clamped to [1, loop_passes])\n"
+      << "  --[no-]loop-prefill-compact Per-token selective loop early-exit compaction in prefill M>=64 (default: on)\n"
       << "  --gpu-layers <N|auto>  CUDA resident layer prefix (default: auto; all on UMA or when VRAM fits)\n"
       << "  --prefetch-layers <K>  CUDA async lookahead staging ring slots for offloaded layers 1..4 (default: 3)\n"
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
@@ -250,9 +261,11 @@ void print_usage(const char* argv0) {
       << "  --solospec-sparse-draft <F> Opt-in block-shared sparse MLP keep fraction for SoloSpecDraft only (0.1..1.0, default: 1.0 = off; verify stays exact dense)\n"
       << "  --prefill-mode <m>     AMD gfx1151 / CUDA sm_80+ prefill engine: exact|iu8|iu4 (default: exact)\n"
       << "  --prefill-shadow <m>   Prefill weight buffer mode: auto|persistent|stream (default: auto)\n"
+      << "  --embed-offload <m>    token_embd placement: auto|gpu|host (default: auto = host/GTT on discrete AQL/ZE)\n"
       << "  --prefill-iu4          Alias for --prefill-mode iu4 (Had128+g128 INT4, opt-in turbo)\n"
       << "  --no-prefill-iu4       Alias for --prefill-mode exact\n"
       << "  --prefill-iu4-clip <F> Clip fraction for Had128+g128 INT4 prefill quant (default: 0.90)\n"
+      << "  --[no-]prefill-iu4-q8-oproj Opt-in Had128+g128 INT4 prefill shadow for interior Q8_0 o_proj (default: off)\n"
       << "  --prefix-snapshots <N> Keep copies of up to N read prompts, 0..8, dropped before any slot's page (default: 0)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
@@ -457,6 +470,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.vision_max_tokens = static_cast<int32_t>(n);
+    } else if (arg == "--vision-offload") {
+      auto v = need_val(arg);
+      if (v == "gpu") opts.vision_offload_host = false;
+      else if (v == "host") opts.vision_offload_host = true;
+      else { err = "invalid --vision-offload (expected gpu or host)"; return false; }
     }
     else if (arg == "--solospec-ar") {
       auto v = need_val(arg);
@@ -516,6 +534,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--verify-bucket") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64 && n != 128 && n != 256)) { err = "invalid --verify-bucket (0|16|32|64|128|256)"; return false; }
       opts.verify_bucket = static_cast<int32_t>(n);
+    }
+    else if (arg == "--spec-min-verify-nodes") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && (n < 2 || n > 64))) { err = "invalid --spec-min-verify-nodes (0=auto or 2..64)"; return false; }
+      opts.spec_min_verify_nodes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--pp-spec-max-conc") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < -1 || n > 128) { err = "invalid --pp-spec-max-conc (-1=auto, 0=uncapped, or 1..128)"; return false; }
+      opts.pp_spec_max_conc = static_cast<int32_t>(n);
     }
     else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib" || arg == "--zebin") opts.hsaco_path = std::string(need_val(arg));
     else if (arg == "--ze-pci-bdf") opts.ze_pci_bdf = std::string(need_val(arg));
@@ -596,6 +622,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.loop_min_passes = static_cast<int32_t>(n);
+    } else if (arg == "--loop-tree-all-rows") {
+      opts.loop_tree_root_only = false;
+    } else if (arg == "--loop-prefill-compact") {
+      opts.loop_prefill_compact = true;
+    } else if (arg == "--no-loop-prefill-compact") {
+      opts.loop_prefill_compact = false;
     } else if (arg == "--gpu-layers") {
       auto v = need_val(arg);
       if (err.empty()) {
@@ -692,6 +724,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else if (v == "persistent") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Persistent;
       else if (v == "stream") opts.prefill_shadow = kps::keel::MusePrefillShadowMode::Stream;
       else { err = "invalid --prefill-shadow (expected auto, persistent, or stream)"; return false; }
+    } else if (arg == "--embed-offload") {
+      auto v = need_val(arg);
+      if (v == "auto") opts.embed_offload = kps::keel::MuseEmbedOffloadMode::Auto;
+      else if (v == "gpu") opts.embed_offload = kps::keel::MuseEmbedOffloadMode::Gpu;
+      else if (v == "host") opts.embed_offload = kps::keel::MuseEmbedOffloadMode::Host;
+      else { err = "invalid --embed-offload (expected auto, gpu, or host)"; return false; }
     } else if (arg == "--no-prefill-iu4") {
       opts.prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
     } else if (arg == "--prefill-iu4-clip") {
@@ -701,6 +739,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--prefill-iu4-q8-oproj") {
+      opts.prefill_iu4_q8_oproj = true;
+    } else if (arg == "--no-prefill-iu4-q8-oproj") {
+      opts.prefill_iu4_q8_oproj = false;
     } else if (arg == "--prefix-snapshots") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 8) {
@@ -4571,7 +4613,9 @@ class MuseScheduler {
         << ",\"last_slot_tps\":" << tps_buf
         << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"vision_offload\":\"" << (engine_.vision_offload_host() ? "host" : "gpu") << "\""
         << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+        << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
         << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
@@ -4633,11 +4677,14 @@ class MuseScheduler {
          << "\",\"kv_blendq\":\"" << json_escape(engine_.kv_blendq_summary())
          << "\",\"loop_exit_eps\":" << loop_eps_buf
          << ",\"loop_min_passes\":" << lst.min_passes
+         << ",\"loop_prefill_compact\":" << (opts_.loop_prefill_compact ? "true" : "false")
          << ",\"loop_exit_counts\":" << lcnt.str()
          << ",\"loop_avg_passes\":" << loop_avg_buf
          << ",\"dflash2_enabled\":" << (engine_.has_dflash2() ? "true" : "false")
          << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+         << ",\"vision_offload\":\"" << (engine_.vision_offload_host() ? "host" : "gpu") << "\""
          << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
+         << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
          << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
          << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
          << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
@@ -4658,6 +4705,15 @@ class MuseScheduler {
          << ",\"slots_processing\":" << processing
          << ",\"mixed_tree_enabled\":" << (opts_.mixed_tree ? "true" : "false")
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
+         << ",\"spec_min_verify_nodes\":"
+         << kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
+                2, 0, engine_.pp_active(),
+                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc}).effective_min_verify_nodes
+         << ",\"pp_spec_max_conc\":"
+         << kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
+                2, 0, engine_.pp_active(),
+                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc}).effective_pp_max_conc
+         << ",\"spec_ar_crossover_steps\":" << spec_ar_crossover_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
          << ",\"min_active_decode\":" << gov_.min_active
@@ -6404,12 +6460,26 @@ class MuseScheduler {
             per_stream_nodes = layout.per_stream_nodes;
           }
           const int32_t min_per_stream = try_ss_tree_batch ? 8 : 2;
+          const auto spec_crossover = kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
+              static_cast<int32_t>(B), per_stream_nodes, engine_.pp_active(),
+              {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc});
+          const bool df_crossover_allows = try_ss_tree_batch || spec_crossover.allow_tree_spec;
+          if (try_df_tree_batch && !df_crossover_allows) {
+            spec_ar_crossover_steps_.fetch_add(1, std::memory_order_relaxed);
+          }
           const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
           const int32_t need_span = std::max(draft_width, per_stream_nodes);
+          const int32_t fit_span = df_crossover_allows ? need_span : 1;
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
+          // When adaptive crossover routes a DFlash-2 wave to batched AR, still observe
+          // `fallback` under --dflash-resume-sampled so sampled waves keep DFlash-2 KV
+          // locked to `s.pos` and resume tree drafting immediately when concurrency drops.
           std::array<const SamplingConfig*, MuseTreeWave::kMaxWaveSlots> eligible{};
-          for (size_t b = 0; per_stream_nodes >= min_per_stream && b < B; ++b) {
+          const bool run_elig_scan =
+              (df_crossover_allows && per_stream_nodes >= min_per_stream) ||
+              (try_df_tree_batch && opts_.dflash_resume_sampled);
+          for (size_t b = 0; run_elig_scan && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
             const bool synced = try_ss_tree_batch
@@ -6418,8 +6488,11 @@ class MuseScheduler {
                                        : engine_.slot_dflash2_synced(sid));
             const bool fits = synced &&
                               tools_may_draft(job) && tree_job_fits(job, sampling_needs_exact_head(job)) &&
-                              opts_.ctx - engine_.slot_pos(sid) >= need_span;
-            if (fits && job.constraint.may_draft()) eligible[b] = &job.req.sampling;
+                              opts_.ctx - engine_.slot_pos(sid) >= fit_span;
+            if (df_crossover_allows && per_stream_nodes >= min_per_stream &&
+                fits && job.constraint.may_draft()) {
+              eligible[b] = &job.req.sampling;
+            }
             if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
@@ -6495,7 +6568,7 @@ class MuseScheduler {
                                        /*pp_active=*/true,
                                        n_prefill_df + pending_prefill_count()) /
                                        4))
-                      : 8;
+                      : 64;
               int64_t ring_toks = 0;
               std::vector<DeferredDraftRewind> deferred_rewinds;
               const auto df_ring_cb =
@@ -6852,7 +6925,7 @@ class MuseScheduler {
             else for (size_t b = 0; b < nr; ++b) sample_one(b);
           };
           const int32_t n_prefill_ring = prefilling_job_count();
-          int32_t ring_max_rounds = 16;
+          int32_t ring_max_rounds = 64;
           if (n_prefill_ring > 0) {
             ring_max_rounds = compute_prefill_decode_stride(
                 has_warm_prefilling_job(),
@@ -7019,6 +7092,7 @@ class MuseScheduler {
   std::string slots_json_;
 
   std::atomic<uint64_t> mixed_tree_steps_{0};
+  std::atomic<uint64_t> spec_ar_crossover_steps_{0};
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};
   std::atomic<uint64_t> total_inkwell_hits_{0};
@@ -8146,6 +8220,28 @@ bool test_muse_tree_wave() {
     std::string e;
     if (parse_cli(4, const_cast<char**>(argv), o, e)) return false;
   }
+  // Verify --spec-min-verify-nodes and --pp-spec-max-conc CLI parsing & validation.
+  {
+    const char* ok_min[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "5",
+                            "--pp-spec-max-conc", "24"};
+    CliOptions o{};
+    std::string e;
+    if (!parse_cli(6, const_cast<char**>(ok_min), o, e) ||
+        o.spec_min_verify_nodes != 5 || o.pp_spec_max_conc != 24) return false;
+    const char* ok_zero[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "0",
+                             "--pp-spec-max-conc", "0"};
+    o = CliOptions{};
+    if (!parse_cli(6, const_cast<char**>(ok_zero), o, e) ||
+        o.spec_min_verify_nodes != 0 || o.pp_spec_max_conc != 0) return false;
+    const char* bad_min1[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "1"};
+    if (parse_cli(4, const_cast<char**>(bad_min1), o, e)) return false;
+    const char* bad_min65[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "65"};
+    if (parse_cli(4, const_cast<char**>(bad_min65), o, e)) return false;
+    const char* bad_pp_lo[] = {"annul_muse_serve", "--self-test", "--pp-spec-max-conc", "-2"};
+    if (parse_cli(4, const_cast<char**>(bad_pp_lo), o, e)) return false;
+    const char* bad_pp_hi[] = {"annul_muse_serve", "--self-test", "--pp-spec-max-conc", "129"};
+    if (parse_cli(4, const_cast<char**>(bad_pp_hi), o, e)) return false;
+  }
 
   // Verify high-concurrency MuseTreeWave (C=16, 48, 96) with mixed-tree splitting.
   for (size_t n : {size_t{16}, size_t{48}, size_t{96}}) {
@@ -8206,6 +8302,22 @@ bool test_dflash_move2_cli() {
     CliOptions o{};
     std::string e;
     const char* bad[] = {"annul_muse_serve", "--self-test", "--dflash-kv-quant", "int9"};
+    if (parse_cli(4, const_cast<char**>(bad), o, e)) return false;
+  }
+  for (const auto& [val, want] : std::initializer_list<std::pair<const char*, kps::keel::MuseEmbedOffloadMode>>{
+           {"auto", kps::keel::MuseEmbedOffloadMode::Auto},
+           {"gpu", kps::keel::MuseEmbedOffloadMode::Gpu},
+           {"host", kps::keel::MuseEmbedOffloadMode::Host},
+       }) {
+    CliOptions o{};
+    std::string e;
+    const char* argv[] = {"annul_muse_serve", "--self-test", "--embed-offload", val};
+    if (!parse_cli(4, const_cast<char**>(argv), o, e) || o.embed_offload != want) return false;
+  }
+  {
+    CliOptions o{};
+    std::string e;
+    const char* bad[] = {"annul_muse_serve", "--self-test", "--embed-offload", "disk"};
     if (parse_cli(4, const_cast<char**>(bad), o, e)) return false;
   }
   return true;
@@ -9447,7 +9559,101 @@ int run_self_test() {
     }
   }
 
-  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear)\n";
+  // Test --vision-offload, --[no-]loop-prefill-compact, and --[no-]prefill-iu4-q8-oproj CLI parsing
+  // + VisionWeightsLayout 3-phase rebase + transient scratch sizing.
+  {
+    auto parse_args = [](std::initializer_list<const char*> args, CliOptions& out, std::string& perr) -> bool {
+      std::vector<std::string> storage(args.begin(), args.end());
+      std::vector<char*> argv;
+      argv.reserve(storage.size());
+      for (auto& s : storage) argv.push_back(s.data());
+      out = CliOptions{};
+      perr.clear();
+      return parse_cli(static_cast<int>(argv.size()), argv.data(), out, perr);
+    };
+    CliOptions o_def{}, o_gpu{}, o_host{}, o_bad{};
+    std::string perr;
+    if (!parse_args({"annul_muse_serve", "--self-test"}, o_def, perr) || o_def.vision_offload_host ||
+        !o_def.loop_prefill_compact || o_def.prefill_iu4_q8_oproj) {
+      std::cerr << "[annul_muse] self-test failed: default vision_offload_host/loop_prefill_compact/prefill_iu4_q8_oproj\n";
+      return 1;
+    }
+    CliOptions o_off{}, o_on{}, o_q8o_on{}, o_q8o_off{};
+    if (!parse_args({"annul_muse_serve", "--self-test", "--no-loop-prefill-compact"}, o_off, perr) || o_off.loop_prefill_compact ||
+        !parse_args({"annul_muse_serve", "--self-test", "--no-loop-prefill-compact", "--loop-prefill-compact"}, o_on, perr) || !o_on.loop_prefill_compact ||
+        !parse_args({"annul_muse_serve", "--self-test", "--prefill-iu4-q8-oproj"}, o_q8o_on, perr) || !o_q8o_on.prefill_iu4_q8_oproj ||
+        !parse_args({"annul_muse_serve", "--self-test", "--prefill-iu4-q8-oproj", "--no-prefill-iu4-q8-oproj"}, o_q8o_off, perr) || o_q8o_off.prefill_iu4_q8_oproj) {
+      std::cerr << "[annul_muse] self-test failed: --[no-]loop-prefill-compact / --[no-]prefill-iu4-q8-oproj CLI parse\n";
+      return 1;
+    }
+    if (!parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "gpu"}, o_gpu, perr) ||
+        o_gpu.vision_offload_host) {
+      std::cerr << "[annul_muse] self-test failed: --vision-offload gpu parse\n";
+      return 1;
+    }
+    if (!parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "host"}, o_host, perr) ||
+        !o_host.vision_offload_host) {
+      std::cerr << "[annul_muse] self-test failed: --vision-offload host parse\n";
+      return 1;
+    }
+    if (parse_args({"annul_muse_serve", "--self-test", "--vision-offload", "cpu"}, o_bad, perr) ||
+        perr.find("invalid --vision-offload") == std::string::npos) {
+      std::cerr << "[annul_muse] self-test failed: invalid --vision-offload must be rejected\n";
+      return 1;
+    }
+
+    // Verify 3-phase layout rebasing (host slab_base_va == 0 -> transient stage_va) and stage sizing.
+    kps::keel::muse_vision::VisionWeightsLayout wl{};
+    wl.slab_base_va = 0ull;
+    wl.pre_off = 0u;
+    wl.pre_bytes = 6400u;
+    wl.patch_embed_w = 0u;
+    wl.pos_emb_table = 256u;
+    wl.ln_pre_w = 5120u;
+    wl.ln_pre_b = 5632u;
+    wl.layer_offs[0] = 6400u;
+    wl.layer_bytes[0] = 73966080u;
+    wl.layers[0].norm1_w = 6400u;
+    wl.layers[0].q_w = 6400u + 8192u;
+    wl.layers[0].fc2_b = 6400u + 73965056u;
+    wl.layer_offs[1] = 6400u + 73966080u;
+    wl.layer_bytes[1] = 73966080u;
+    wl.layers[1].norm1_w = wl.layer_offs[1];
+    wl.layers[1].fc2_w = wl.layer_offs[1] + 50000000u;
+    wl.max_layer_bytes = 73966080u;
+    wl.post_off = 3700000000ull;
+    wl.post_bytes = 138412032u;
+    wl.ln_post_w = wl.post_off;
+    wl.ln_post_b = wl.post_off + 3072u;
+    wl.adapter_fc1_w = wl.post_off + 8192u;
+    wl.adapter_fc2_w = wl.post_off + 50339840u;
+    wl.vision_proj_w = wl.post_off + 83894272u;
+    const uint64_t stage_va = 0x7000000000ull;
+    if (wl.stage_buffer_bytes() != wl.post_bytes ||
+        wl.rebase_pre(wl.pos_emb_table, stage_va) != stage_va + 256u ||
+        wl.rebase_post(wl.vision_proj_w, stage_va) != stage_va + 83894272u) {
+      std::cerr << "[annul_muse] self-test failed: VisionWeightsLayout pre/post rebase mismatch\n";
+      return 1;
+    }
+    const auto rl1 = wl.rebased_layer(1, stage_va);
+    if (rl1.norm1_w != stage_va || rl1.fc2_w != stage_va + 50000000u) {
+      std::cerr << "[annul_muse] self-test failed: VisionWeightsLayout layer rebase mismatch\n";
+      return 1;
+    }
+
+    // Transient scratch scales with actual image patches (OCR 168 patches << 4096 max patches).
+    const auto cfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
+    const auto sc_ocr = kps::keel::muse_vision::VisionScratchLayout::Build(168, cfg);
+    const auto sc_max = kps::keel::muse_vision::VisionScratchLayout::Build(4096, cfg);
+    if (sc_ocr.total_bytes == 0u || sc_ocr.total_bytes >= (16ull << 20) ||
+        sc_max.total_bytes <= (200ull << 20) || sc_max.total_bytes >= (260ull << 20)) {
+      std::cerr << "[annul_muse] self-test failed: VisionScratchLayout transient sizing unexpected ("
+                << sc_ocr.total_bytes << " vs " << sc_max.total_bytes << ")\n";
+      return 1;
+    }
+  }
+
+  std::cout << "[annul_muse] self-test passed (4 unique tool call IDs across 2 turns, stream/non-stream transport_cancelled, --lora parser, sparse sampler, fair eff_cap, multi-depth carry, tree-mass + M=32 carry, inkwell-128, gov-contention-guard, ngram-map-k, entropy-gate, litetree-bilinear, vision-offload-host, loop-prefill-compact, prefill-iu4-q8-oproj)\n";
   return 0;
 }
 
@@ -9556,8 +9762,10 @@ int main(int argc, char** argv) {
   init_opts.tree_spine_min_prob = static_cast<float>(opts.tree_spine_min_prob);
   init_opts.prefill_mode = opts.prefill_mode;
   init_opts.prefill_shadow = opts.prefill_shadow;
+  init_opts.embed_offload = opts.embed_offload;
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
+  init_opts.prefill_iu4_q8_oproj = opts.prefill_iu4_q8_oproj;
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
@@ -9569,11 +9777,14 @@ int main(int argc, char** argv) {
   init_opts.solospec_ar_depth = opts.solospec_ar_depth;
   init_opts.solospec_ar_early_stop = static_cast<float>(opts.solospec_ar_early_stop);
   init_opts.solospec_ar_deep_vocab = opts.solospec_ar_deep_vocab;
+  init_opts.vision_offload_host = opts.vision_offload_host;
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.loop_sidecar_path = opts.loop_sidecar_path;
   init_opts.loop_passes = opts.loop_passes;
   init_opts.loop_exit_eps = static_cast<float>(opts.loop_exit_eps);
   init_opts.loop_min_passes = opts.loop_min_passes;
+  init_opts.loop_tree_root_only = opts.loop_tree_root_only;
+  init_opts.loop_prefill_compact = opts.loop_prefill_compact;
   init_opts.gpu_layers = opts.gpu_layers;
   init_opts.prefetch_layers = opts.prefetch_layers;
   if (!opts.pp_worker_shm.empty()) {
@@ -9653,9 +9864,15 @@ int main(int argc, char** argv) {
       std::cerr << "[annul_muse] load_vision_model failed: " << err << "\n";
       return 1;
     }
-    std::cerr << "[annul_muse] Vision tower loaded ("
-              << (engine.vision_weights_bytes() >> 20)
-              << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+    if (engine.vision_offload_host()) {
+      std::cerr << "[annul_muse] Vision tower loaded (0 MiB VRAM, "
+                << (engine.vision_host_weights_bytes() >> 20)
+                << " MiB BF16 host-offloaded, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+    } else {
+      std::cerr << "[annul_muse] Vision tower loaded ("
+                << (engine.vision_weights_bytes() >> 20)
+                << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
+    }
   }
   if (!opts.solospec_adapter_path.empty()) {
     if (!engine.load_solospec_adapter(opts.solospec_adapter_path, err)) {

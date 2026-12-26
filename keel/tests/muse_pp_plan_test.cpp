@@ -248,7 +248,8 @@ int main() {
   {
     std::vector<int32_t> auto_layers;
     std::string aerr;
-    // 52 layers, 3 stages, loop [24,28) passes=4 -> total 64 visits; optimal max stage visits == 22!
+    // 52 layers, 3 stages, loop [24,28) passes=4 + Stage-2 LM-head/shortlist (3 eq layers) ->
+    // 64 raw visits + 3 tail eq layers = 67 total; optimal max raw stage visits == 23 ({23, 9, 20})!
     assert(compute_visit_weighted_pp_layers(52, 3, 24, 28, 4, auto_layers, aerr));
     assert(auto_layers.size() == 3u);
     assert(auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
@@ -266,20 +267,53 @@ int main() {
       if (visits > max_visits) max_visits = visits;
     }
     assert(owned_cnt == 1);
-    assert(max_visits <= 22);
+    assert(max_visits <= 23 && auto_layers[2] <= 20);
 
     // No loop (passes=1): balanced 52/3 -> max 18, min 17.
     assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr));
     assert(auto_layers.size() == 3u && auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
     for (int32_t cnt : auto_layers) assert(cnt == 17 || cnt == 18);
 
-    // 52 layers, 3 stages, loop [24,28) passes=4 + DFlash-2 on Stage 2:
-    // balances Stage 0 (230) / Stage 1 (40 + 4*46 = 224) / Stage 2 (210 + 20 = 230) -> {23, 8, 21}.
+    // 52 layers, 3 stages, loop [24,28) passes=4 (no early-exit) + DFlash-2 on Stage 2:
+    // Stage 2 carries LM-head+shortlist+DF2 tail weight (40 tenths):
+    // Stage 0 (230) / Stage 1 (50 + 4*46 = 234) / Stage 2 (200 + 40 = 240) -> {23, 9, 20}.
     assert(compute_visit_weighted_pp_layers(52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true));
-    assert((auto_layers == std::vector<int32_t>{23, 8, 21}));
+    assert((auto_layers == std::vector<int32_t>{23, 9, 20}));
     assert(classify_pp_loop_span(0, 23, 24, 28, 4, &aerr) == PpLoopOwnership::None);
-    assert(classify_pp_loop_span(23, 31, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
-    assert(classify_pp_loop_span(31, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(23, 32, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(32, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+
+    // 52 layers, 3 stages, loop [24,28) passes=4 + DFlash-2 + adaptive early-exit (min=2, eps=0.05):
+    // Realistic blended 2.4 passes + ctrl (w=27) + Stage 2 LM/shortlist/DF2 tail (95):
+    // balances Stage 0 (230) / Stage 1 (120 + 4*27 = 228) / Stage 2 (130 + 95 = 225) -> {23, 16, 13}.
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
+    assert((auto_layers == std::vector<int32_t>{23, 16, 13}));
+    assert(classify_pp_loop_span(0, 23, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+    assert(classify_pp_loop_span(23, 39, 24, 28, 4, &aerr) == PpLoopOwnership::Owned);
+    assert(classify_pp_loop_span(39, 52, 24, 28, 4, &aerr) == PpLoopOwnership::None);
+
+    // 52 layers, 3 stages, loop [24,28) passes=4, no DFlash-2 (AR), adaptive early-exit (min=2, eps=0.05):
+    // Stage 2 still receives LM-head+shortlist weight (30) so it is not starved; Stage 1 owns [24,28).
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/false, /*loop_min_passes=*/2, /*loop_exit_eps=*/0.05f));
+    assert(auto_layers.size() == 3u && auto_layers[0] + auto_layers[1] + auto_layers[2] == 52);
+    assert(auto_layers[1] >= 13 && auto_layers[2] <= 18);
+    assert(classify_pp_loop_span(auto_layers[0], auto_layers[0] + auto_layers[1], 24, 28, 4, &aerr) ==
+           PpLoopOwnership::Owned);
+
+    // loop_min_passes == 1 clamps to eff_min_passes == 2 (matching runtime early-exit floor):
+    // - loop_passes == 2: eff_min_passes == loop_passes -> non-adaptive (same split as eps == 0).
+    // - loop_passes == 4: eff_min_passes == 2 -> adaptive {23, 16, 13}.
+    std::vector<int32_t> p2_nonadapt, p2_eps;
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 2, p2_nonadapt, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/0, /*loop_exit_eps=*/0.0f));
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 2, p2_eps, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/1, /*loop_exit_eps=*/0.05f));
+    assert(p2_eps == p2_nonadapt);
+    assert(compute_visit_weighted_pp_layers(
+        52, 3, 24, 28, 4, auto_layers, aerr, /*has_dflash2=*/true, /*loop_min_passes=*/1, /*loop_exit_eps=*/0.05f));
+    assert((auto_layers == std::vector<int32_t>{23, 16, 13}));
 
     // 52 layers, 3 stages, no loop + DFlash-2 on Stage 2 -> {18, 18, 16} (180 / 180 / 180).
     assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
@@ -326,23 +360,32 @@ int main() {
         96, 3, 64, clamp_verify_bucket_to_batch(256, 32), 32);
     assert(pp_clamped.cohorts.empty());  // 32 slots/cohort cannot fit V_b>=2 in max_batch=32
 
-    // PP=3 per-cohort DFlash-2 ring planner from C=2 all the way to C=96 (3 cohorts x 32 slots).
+    // PP=3 per-cohort DFlash-2 ring planner from C=2 all the way to C=128 (K = N+1 = 4 cohorts x <=32 slots).
     const auto pp2 = plan_pp_dflash2_cohorts(2, 3, 64, 32, 32);
     assert(pp2.cohorts.size() == 2u && pp2.max_cohort_streams == 1 && pp2.per_stream_nodes == 32);
+    const auto pp8_c = plan_pp_dflash2_cohorts(8, 3, 16, 64, 32);
+    assert(pp8_c.cohorts.size() == 4u && pp8_c.max_cohort_streams == 2 &&
+           pp8_c.per_stream_nodes == 16 && pp8_c.max_cohort_rows == 32);
     const auto pp12_32 = plan_pp_dflash2_cohorts(12, 3, 64, 32, 32);
-    assert(pp12_32.cohorts.size() == 3u && pp12_32.max_cohort_streams == 4 &&
-           pp12_32.per_stream_nodes == 8 && pp12_32.max_cohort_rows == 32);
+    assert(pp12_32.cohorts.size() == 4u && pp12_32.max_cohort_streams == 3 &&
+           pp12_32.per_stream_nodes == 8 && pp12_32.max_cohort_rows == 24);
     const auto pp12_64 = plan_pp_dflash2_cohorts(12, 3, 64, 64, 32);
-    assert(pp12_64.cohorts.size() == 3u && pp12_64.max_cohort_streams == 4 &&
-           pp12_64.per_stream_nodes == 16 && pp12_64.max_cohort_rows == 64);
+    assert(pp12_64.cohorts.size() == 4u && pp12_64.max_cohort_streams == 3 &&
+           pp12_64.per_stream_nodes == 8 && pp12_64.max_cohort_rows == 24);
+    const auto pp16_64 = plan_pp_dflash2_cohorts(16, 3, 16, 64, 32);
+    assert(pp16_64.cohorts.size() == 4u && pp16_64.max_cohort_streams == 4 &&
+           pp16_64.per_stream_nodes == 8 && pp16_64.max_cohort_rows == 32);
+    const auto pp32_64 = plan_pp_dflash2_cohorts(32, 3, 64, 64, 32);
+    assert(pp32_64.cohorts.size() == 4u && pp32_64.max_cohort_streams == 8 &&
+           pp32_64.per_stream_nodes == 8 && pp32_64.max_cohort_rows == 64);
     const auto pp32_128 = plan_pp_dflash2_cohorts(32, 3, 64, 128, 32);
-    assert(pp32_128.cohorts.size() == 3u && pp32_128.max_cohort_streams == 11 &&
-           pp32_128.per_stream_nodes == 8 && pp32_128.max_cohort_rows == 88);
+    assert(pp32_128.cohorts.size() == 4u && pp32_128.max_cohort_streams == 8 &&
+           pp32_128.per_stream_nodes == 8 && pp32_128.max_cohort_rows == 64);
     const auto pp96_128 = plan_pp_dflash2_cohorts(96, 3, 64, 128, 32);
-    assert(pp96_128.cohorts.size() == 3u && pp96_128.max_cohort_streams == 32 &&
-           pp96_128.per_stream_nodes == 4 && pp96_128.max_cohort_rows == 128);
-    const auto pp97_128 = plan_pp_dflash2_cohorts(97, 3, 64, 128, 32);
-    assert(pp97_128.cohorts.empty());
+    assert(pp96_128.cohorts.size() == 4u && pp96_128.max_cohort_streams == 24 &&
+           pp96_128.per_stream_nodes == 4 && pp96_128.max_cohort_rows == 96);
+    const auto pp129_128 = plan_pp_dflash2_cohorts(129, 3, 64, 128, 32);
+    assert(pp129_128.cohorts.empty());
 
     // Compact mini-tree build + greedy and Coupled Gumbel-Max verification parity for V_b = 2, 3, 4, 8.
     constexpr int32_t kTop = 4;
@@ -591,11 +634,105 @@ int main() {
     const int64_t bn48 = compute_pp_bottleneck_kv_tokens(cuda_lims, cuda_fixed, cuda_per_tok, 48);
     assert(bn32 > 0 && bn48 > 0 && bn32 > bn48);
 
-    // PP=2 DFlash-2 cohort ring planner scales across 2..48 lanes.
+    // PP=2 DFlash-2 cohort ring planner scales across 2..96 lanes (K = N+1 = 3 cohorts).
     const auto c2_32 = plan_pp_dflash2_cohorts(32, 2, 64, 64, 32);
-    assert(c2_32.cohorts.size() == 2u && c2_32.max_cohort_streams == 16 && c2_32.per_stream_nodes == 4);
+    assert(c2_32.cohorts.size() == 3u && c2_32.max_cohort_streams == 11 && c2_32.per_stream_nodes == 4);
     const auto c2_48 = plan_pp_dflash2_cohorts(48, 2, 64, 128, 32);
-    assert(c2_48.cohorts.size() == 2u && c2_48.max_cohort_streams == 24 && c2_48.per_stream_nodes == 4);
+    assert(c2_48.cohorts.size() == 3u && c2_48.max_cohort_streams == 16 && c2_48.per_stream_nodes == 8);
+
+    // PP=8 (8-GPU rig) and PP=16 DFlash-2 cohort ring fill all stages up to kMaxPpTreeCohorts=16
+    // (K = min(n_streams, min(n_stages + 1, kMaxPpTreeCohorts))).
+    static_assert(kMaxPpTreeCohorts == 16);
+    const auto pp8_8 = plan_pp_dflash2_cohorts(8, 8, 64, 64, 32);
+    assert(pp8_8.cohorts.size() == 8u && pp8_8.max_cohort_streams == 1 &&
+           pp8_8.per_stream_nodes == 64 && pp8_8.max_cohort_rows == 64);
+    const auto pp8_32 = plan_pp_dflash2_cohorts(32, 8, 64, 64, 32);
+    assert(pp8_32.cohorts.size() == 9u && pp8_32.max_cohort_streams == 4 &&
+           pp8_32.per_stream_nodes == 8 && pp8_32.max_cohort_rows == 32);
+    const auto pp8_64 = plan_pp_dflash2_cohorts(64, 8, 64, 64, 32);
+    assert(pp8_64.cohorts.size() == 9u && pp8_64.max_cohort_streams == 8 &&
+           pp8_64.per_stream_nodes == 8 && pp8_64.max_cohort_rows == 64);
+    const auto pp8_128 = plan_pp_dflash2_cohorts(128, 8, 64, 128, 32);
+    assert(pp8_128.cohorts.size() == 9u && pp8_128.max_cohort_streams == 15 &&
+           pp8_128.per_stream_nodes == 8 && pp8_128.max_cohort_rows == 120);
+    const auto pp16_64 = plan_pp_dflash2_cohorts(64, 16, 64, 64, 32);
+    assert(pp16_64.cohorts.size() == 16u && pp16_64.max_cohort_streams == 4 &&
+           pp16_64.per_stream_nodes == 8 && pp16_64.max_cohort_rows == 32);
+    const auto pp20_clamped = plan_pp_dflash2_cohorts(32, 20, 64, 64, 32);
+    assert(pp20_clamped.cohorts.size() == 16u && pp20_clamped.max_cohort_streams == 2 &&
+           pp20_clamped.per_stream_nodes == 32 && pp20_clamped.max_cohort_rows == 64);
+  }
+
+  // 15. Adaptive DFlash-2 -> batched-AR crossover policy + PP tail verify-first backpressure policy
+  //     + kPiggybackReadEmbed IPC flag check.
+  {
+    using namespace kps::keel::muse_tree;
+
+    // Single-GPU defaults: auto min_verify_nodes = 2 (DFlash-2 stays speculative whenever V_b >= 2).
+    const SpecCrossoverPolicy def_pol{};
+    {
+      for (int32_t c : {16, 24, 32}) {
+        const auto d = evaluate_dflash2_spec_crossover(
+            c, plan_batched_tree_layout(c, 64, 64).per_stream_nodes, /*pp=*/false, def_pol);
+        assert(d.allow_tree_spec && d.effective_min_verify_nodes == 2 && d.effective_pp_max_conc == 0);
+      }
+
+      // Opt-in --spec-min-verify-nodes 4 crosses over V_b=2 (C=24/32 @ vb=64, C=48 @ vb=128) to AR!
+      const SpecCrossoverPolicy opt_v4{4, 0};
+      assert(evaluate_dflash2_spec_crossover(
+          16, plan_batched_tree_layout(16, 64, 64).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          24, plan_batched_tree_layout(24, 64, 64).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          32, plan_batched_tree_layout(32, 64, 64).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(evaluate_dflash2_spec_crossover(
+          32, plan_batched_tree_layout(32, 64, 128).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          48, plan_batched_tree_layout(48, 64, 128).per_stream_nodes, /*pp=*/false, opt_v4).allow_tree_spec);
+    }
+
+    // PP=3 defaults: auto min_verify_nodes = 2, auto pp_spec_max_conc = 0 (uncapped!).
+    {
+      for (int32_t c : {2, 8, 12, 16, 24, 32, 48, 64, 96}) {
+        const auto plan = plan_pp_dflash2_cohorts(c, 3, 32, 64, 32);
+        const auto d = evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, def_pol);
+        assert(d.allow_tree_spec && d.effective_min_verify_nodes == 2 && d.effective_pp_max_conc == 0);
+      }
+      // Explicit --pp-spec-max-conc 24 crosses over C > 24 to zero-bubble K=3 AR!
+      const SpecCrossoverPolicy cap24_pp{0, 24};
+      for (int32_t c : {2, 16, 24}) {
+        const auto plan = plan_pp_dflash2_cohorts(c, 3, 32, 64, 32);
+        assert(evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, cap24_pp).allow_tree_spec);
+      }
+      for (int32_t c : {32, 48, 64, 96}) {
+        const auto plan = plan_pp_dflash2_cohorts(c, 3, 32, 64, 32);
+        assert(!evaluate_dflash2_spec_crossover(c, plan.per_stream_nodes, /*pp=*/true, cap24_pp).allow_tree_spec);
+      }
+      // Explicit --spec-min-verify-nodes 5 keeps C=32 (V_b=8) speculative and drops C=48/64 (V_b=4) to AR!
+      const SpecCrossoverPolicy opt_v5_pp{5, 0};
+      assert(evaluate_dflash2_spec_crossover(
+          32, plan_pp_dflash2_cohorts(32, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          48, plan_pp_dflash2_cohorts(48, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
+      assert(!evaluate_dflash2_spec_crossover(
+          64, plan_pp_dflash2_cohorts(64, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
+    }
+
+    // PP tail stage verify-first backpressure policy.
+    // Priming (in_flight < n_stages, inbound_q == 1, draft_q non-empty) -> draft first to keep Stages 0..N-2 fed.
+    assert(!should_pp_tail_verify_first(/*inbound=*/0, /*in_flight=*/0, /*n_stages=*/3, false, false));
+    assert(!should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/2, /*n_stages=*/3, false, false));
+    // Full pipeline (in_flight >= n_stages) -> verify first!
+    assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/3, /*n_stages=*/3, false, false));
+    // Inbound queue saturated (>= 2, Stage N-2 blocked on backpressure) -> verify first even if in_flight < n_stages!
+    assert(should_pp_tail_verify_first(/*inbound=*/2, /*in_flight=*/2, /*n_stages=*/3, false, false));
+    // Draft queue empty or draining -> verify first!
+    assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/1, /*n_stages=*/3, true, false));
+    assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/1, /*n_stages=*/3, false, true));
+
+    // Verify kPiggybackReadEmbed bit does not collide with any existing pp_flag bit.
+    static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kSaveCohortMeta) == 0u);
+    static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kPrepopulatedTreeMeta) == 0u);
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
