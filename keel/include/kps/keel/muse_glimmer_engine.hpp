@@ -9567,7 +9567,12 @@ class MuseGlimmerEngine {
       return true;
     };
 
-    size_t n_exl3 = 0, n_exl3_i8 = 0, n_fitq2 = 0, n_q8 = 0, n_q6k = 0, n_padded = 0;
+    size_t n_exl3 = 0, n_exl3_i8 = 0, n_fitq2 = 0, n_q8 = 0, n_q6k = 0, n_q4_0 = 0, n_padded = 0;
+    auto is_q8_unpack_gguf_type = [](uint32_t t) noexcept -> bool {
+      return t == muse_exl3::kGgufTypeQ8_0 ||
+             t == muse_exl3::kGgufTypeQ6_K ||
+             t == muse_exl3::kGgufTypeQ4_0;
+    };
     auto add_mat = [&](const std::string& name, int32_t l_rows, int32_t l_cols,
                        DevMatrix& dm, bool is_lm_head = false) -> bool {
       const auto* t = req_tensor(name);
@@ -9650,15 +9655,17 @@ class MuseGlimmerEngine {
         jobs.push_back(jb);
         return true;
       }
-      if (t->gguf_type == muse_exl3::kGgufTypeQ8_0 || t->gguf_type == muse_exl3::kGgufTypeQ6_K) {
+      if (is_q8_unpack_gguf_type(t->gguf_type)) {
         const int32_t pad_cols = static_cast<int32_t>(t->ne[0]);
         const int32_t pad_rows = static_cast<int32_t>(t->ne[1]);
         if (pad_cols < l_cols || pad_rows < l_rows || (l_cols % 32) != 0) {
-          err = "Mix-A Q8_0/Q6_K invalid padded shape on " + name;
+          err = "Mix-A Q8_0/Q6_K/Q4_0 invalid padded shape on " + name;
           return false;
         }
         if (pad_cols != l_cols || pad_rows != l_rows) ++n_padded;
-        if (t->gguf_type == muse_exl3::kGgufTypeQ8_0) ++n_q8; else ++n_q6k;
+        if (t->gguf_type == muse_exl3::kGgufTypeQ8_0) ++n_q8;
+        else if (t->gguf_type == muse_exl3::kGgufTypeQ6_K) ++n_q6k;
+        else ++n_q4_0;
         jb.kind = MixASlabJob::Q8Single;
         const size_t nblk = static_cast<size_t>(l_cols) / 32u;
         jb.sc_stride = align_up(nblk, 16u);
@@ -9684,9 +9691,8 @@ class MuseGlimmerEngine {
       const auto* tk = req_tensor(kn);
       const auto* tv = req_tensor(vn);
       if (!tk || !tv) return false;
-      if ((tk->gguf_type != muse_exl3::kGgufTypeQ8_0 && tk->gguf_type != muse_exl3::kGgufTypeQ6_K) ||
-          (tv->gguf_type != muse_exl3::kGgufTypeQ8_0 && tv->gguf_type != muse_exl3::kGgufTypeQ6_K)) {
-        err = "Mix-A GGUF expected Q8_0/Q6_K attn_k/v on layer " + std::to_string(l);
+      if (!is_q8_unpack_gguf_type(tk->gguf_type) || !is_q8_unpack_gguf_type(tv->gguf_type)) {
+        err = "Mix-A GGUF expected Q8_0/Q6_K/Q4_0 attn_k/v on layer " + std::to_string(l);
         return false;
       }
       if (static_cast<int32_t>(tk->ne[0]) < D || static_cast<int32_t>(tk->ne[1]) < kvdim ||
@@ -9700,6 +9706,8 @@ class MuseGlimmerEngine {
               (tv->gguf_type == muse_exl3::kGgufTypeQ8_0 ? 1u : 0u);
       n_q6k += (tk->gguf_type == muse_exl3::kGgufTypeQ6_K ? 1u : 0u) +
                (tv->gguf_type == muse_exl3::kGgufTypeQ6_K ? 1u : 0u);
+      n_q4_0 += (tk->gguf_type == muse_exl3::kGgufTypeQ4_0 ? 1u : 0u) +
+                (tv->gguf_type == muse_exl3::kGgufTypeQ4_0 ? 1u : 0u);
       MixASlabJob jb{};
       jb.kind = MixASlabJob::Q8FusedKv;
       jb.t0 = tk;
@@ -9779,7 +9787,10 @@ class MuseGlimmerEngine {
                              size_t sc_stride, uint8_t* dst_base) {
       const size_t pad_cols = static_cast<size_t>(t->ne[0]);
       const bool is_q8 = (t->gguf_type == muse_exl3::kGgufTypeQ8_0);
-      const size_t raw_row_b = is_q8 ? ((pad_cols / 32u) * 34u) : ((pad_cols / 256u) * 210u);
+      const bool is_q4_0 = (t->gguf_type == muse_exl3::kGgufTypeQ4_0);
+      const size_t raw_row_b = is_q8
+          ? ((pad_cols / 32u) * 34u)
+          : (is_q4_0 ? ((pad_cols / 32u) * 18u) : ((pad_cols / 256u) * 210u));
       auto worker = [&](int32_t r0, int32_t r1) {
         std::vector<float> tmp(is_q8 ? 0u : pad_cols, 0.0f);
         for (int32_t r = r0; r < r1; ++r) {
@@ -9792,7 +9803,11 @@ class MuseGlimmerEngine {
             muse_exl3::unpack_gguf_q8_0_row_to_soa(
                 src_r, static_cast<size_t>(l_cols), dst_qs, dst_sc, sc_stride);
           } else {
-            muse_exl3::dequant_gguf_q6_k_row(src_r, pad_cols, tmp.data());
+            if (is_q4_0) {
+              muse_exl3::dequant_gguf_q4_0_row(src_r, pad_cols, tmp.data());
+            } else {
+              muse_exl3::dequant_gguf_q6_k_row(src_r, pad_cols, tmp.data());
+            }
             quant_row_q8_soa(tmp.data(), static_cast<size_t>(l_cols), dst_qs, dst_sc);
             const size_t nblk = static_cast<size_t>(l_cols) / 32u;
             if (sc_stride > nblk) {
@@ -10116,8 +10131,8 @@ class MuseGlimmerEngine {
     const char* t16_mode = (n_exl3 == 0) ? "none"
         : ((!opts_.exl3_fp16 && exl3_cb12i8_kernels_ready_) ? "cb12_i8" : "fp16");
     std::fprintf(stderr,
-        "[annul_muse] Mix-A GGUF poured: %s (fitq2=%zu exl3_t16=%zu[%s] exl3_i8=%zu q8_0=%zu q6_k=%zu pad_sliced=%zu pad_blk=%llu vocab=%d/%llu)\n",
-        gguf_path.filename().string().c_str(), n_fitq2, n_exl3, t16_mode, n_exl3_i8, n_q8, n_q6k, n_padded,
+        "[annul_muse] Mix-A GGUF poured: %s (fitq2=%zu exl3_t16=%zu[%s] exl3_i8=%zu q8_0=%zu q6_k=%zu q4_0=%zu pad_sliced=%zu pad_blk=%llu vocab=%d/%llu)\n",
+        gguf_path.filename().string().c_str(), n_fitq2, n_exl3, t16_mode, n_exl3_i8, n_q8, n_q6k, n_q4_0, n_padded,
         static_cast<unsigned long long>(pad_blk), V, static_cast<unsigned long long>(v_pad));
     gf.advise_dontneed();
     model_loaded_ = true;

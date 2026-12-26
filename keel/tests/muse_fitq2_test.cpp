@@ -5,6 +5,7 @@
 // MSB-first tail-biting ring extraction, SWAR int8x4 decode, and exact quantized-x
 // SyAv bias fixup identity.
 
+#include "kps/keel/muse_exl3_kernels.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
 
 #include <cassert>
@@ -93,6 +94,33 @@ void test_header_parse_and_reject() {
   h.cols = 112u;
   std::memcpy(blob.data(), &h, sizeof(h));
   assert(!parse_fitq2_header(blob.data(), blob.size(), out_h, lay));
+
+  // Verify T1p5 (code_id=4, kS=6, L=24, tile_words=12, f_bits=0, centre=15.0, unit=0.147).
+  Fitq2TensorHeader h4{};
+  std::memcpy(h4.magic, "FTQ2", 4u);
+  h4.code_id = static_cast<uint8_t>(Fitq2CodeId::T1P5);
+  h4.kS = 6u;
+  h4.L = 24u;
+  h4.flags = kFitq2FlagHasSuhHad128;
+  h4.rows = 32u;
+  h4.cols = 128u;
+  h4.tile_words = 12u;
+  h4.reserved = 0u;
+  h4.unit_f32 = kUnitT1P5;
+  h4.centre_f32 = kSplitT1P5Centre;
+  const size_t tiles4_b = 2u * 8u * 12u * 4u;  // 768 (32B aligned)
+  std::vector<uint8_t> blob4(32u + tiles4_b + scales_b + suh_b, 0u);
+  std::memcpy(blob4.data(), &h4, sizeof(h4));
+  assert(parse_fitq2_header(blob4.data(), blob4.size(), out_h, lay));
+  assert(out_h.code_id == 4u && lay.tiles_bytes == tiles4_b && lay.total_bytes == blob4.size());
+  assert(!parse_fitq2_header(blob4.data(), blob4.size() - 1u, out_h, lay));
+  h4.tile_words = 28u;
+  std::memcpy(blob4.data(), &h4, sizeof(h4));
+  assert(!parse_fitq2_header(blob4.data(), blob4.size(), out_h, lay));
+  h4.tile_words = 12u;
+  h4.code_id = 5u;
+  std::memcpy(blob4.data(), &h4, sizeof(h4));
+  assert(!parse_fitq2_header(blob4.data(), blob4.size(), out_h, lay));
 }
 
 void test_ring_and_swar_bit_exact() {
@@ -171,6 +199,46 @@ void test_ring_and_swar_bit_exact() {
       }
     }
   }
+
+  // Test t1p5 (code_id=4: L=24, kS=6, W=12, f_bits=0, centre=15.0) across 16 random tiles.
+  for (int trial = 0; trial < 16; ++trial) {
+    std::vector<uint32_t> c_syms(64u);
+    for (uint32_t t = 0u; t < 64u; ++t) c_syms[t] = next_u32() & 0x3Fu;
+    auto wc = pack_ring_ref(c_syms, 6u);
+    assert(wc.size() == 12u);
+
+    int8_t dec_i8[256];
+    decode_tile_i8_host(4u, wc.data(), dec_i8);
+
+    Fitq2TensorHeader h4{};
+    std::memcpy(h4.magic, "FTQ2", 4u);
+    h4.code_id = 4u;
+    h4.kS = 6u;
+    h4.L = 24u;
+    h4.tile_words = 12u;
+    h4.unit_f32 = kUnitT1P5;
+    h4.centre_f32 = kSplitT1P5Centre;
+    float s_eff[16];
+    for (uint32_t r = 0u; r < 16u; ++r) s_eff[r] = kUnitT1P5 * (0.5f + 0.1f * static_cast<float>(r));
+    float dec_f32[256];
+    decode_tile_f32_host(h4, wc.data(), s_eff, dec_f32);
+
+    for (uint32_t t = 0u; t < 64u; ++t) {
+      const uint32_t xc_ref = state_from_ring_ref(c_syms, t, 6u, 24u);
+      const uint32_t A = xc_ref * kSplitK0[t & 3u];
+      const uint32_t q_packed = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+      const uint32_t r = t >> 2;
+      const uint32_t c0 = (t & 3u) << 2;
+      for (uint32_t v = 0u; v < 4u; ++v) {
+        const int32_t q_u8 = static_cast<int32_t>((q_packed >> (8u * v)) & 0xFFu);
+        assert(q_u8 >= 0 && q_u8 <= 30);
+        const int32_t got_i8 = static_cast<int32_t>(dec_i8[r * 16u + c0 + v]);
+        assert(got_i8 == q_u8 - 15);
+        const float exp_f = (static_cast<float>(q_u8) - 15.0f) * s_eff[r];
+        assert(std::fabs(dec_f32[r * 16u + c0 + v] - exp_f) < 1e-6f);
+      }
+    }
+  }
 }
 
 void test_quantized_x_bias_identity() {
@@ -215,7 +283,7 @@ void test_wave32_3w_alignbit_exact() {
     return static_cast<uint32_t>(rng);
   };
 
-  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}}) {
     const uint32_t W = expected_tile_words(cid);
     for (int trial = 0; trial < 32; ++trial) {
       std::vector<uint32_t> tile(W);
@@ -263,7 +331,7 @@ void test_wave32_3w_alignbit_exact() {
     const uint32_t f = wf_sh & 0x03030303u;
     return ((c + (f << 2u)) + 0x6B6B6B6Bu) ^ 0x80808080u;
   };
-  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}}) {
     const uint32_t W = expected_tile_words(cid);
     for (int trial = 0; trial < 16; ++trial) {
       std::vector<uint32_t> tile(W);
@@ -298,12 +366,23 @@ void test_wave32_3w_alignbit_exact() {
             const uint32_t st_b = (hi && odd) ? w2 : alignbit_u32_host(sb_hi, sb_lo, sb_sh);
             out0 = syav_kt_host(st_a, hi ? 0x1CBE79B1u : 0x229C08B7u);
             out1 = syav_kt_host(st_b, hi ? 0xEF93FDEDu : 0x1721C301u);
-          } else {
+          } else if (cid == 3u) {
             const uint32_t p_off = hi ? 12u : 0u;
             const uint32_t wf_sh = hi ? 4u : 0u;
             out0 = t3p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off) >> 8u, wf >> wf_sh,
                                 hi ? 0x67BC822Du : 0xA4B0A0D3u);
             out1 = t3p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off + 6u) >> 8u, wf >> (wf_sh + 2u),
+                                hi ? 0xED744423u : 0x56A38BFBu);
+          } else {
+            const uint32_t p_off = hi ? 12u : 0u;
+            auto t1p5_k0_host = [](uint32_t x_c, uint32_t k0) -> uint32_t {
+              const uint32_t A = x_c * k0;
+              const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+              return (c + 0x71717171u) ^ 0x80808080u;
+            };
+            out0 = t1p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off) >> 8u,
+                                hi ? 0x67BC822Du : 0xA4B0A0D3u);
+            out1 = t1p5_k0_host(extract_3w_host(w0, w1, w2, bo0 + p_off + 6u) >> 8u,
                                 hi ? 0xED744423u : 0x56A38BFBu);
           }
           uint32_t ref0 = 0u, ref1 = 0u;
@@ -411,12 +490,12 @@ void test_iu4_zero_upscale_s4_exact_and_sqnr() {
     }
   }
 
-  // 2. Verify sequential nibble packing & exact algebraic affine identity + SQNR across all 4 code_ids.
-  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+  // 2. Verify sequential nibble packing & exact algebraic affine identity + SQNR across all 5 code_ids.
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}}) {
     const uint32_t W = expected_tile_words(cid);
-    const float kScaleW = (cid == 3u) ? 3.0f : 16.0f;
-    const float kBiasS4 = (cid == 3u) ? 1.0f : (135.5f - kSyAvCentre);
-    const float kOrigCentre = (cid == 3u) ? 21.0f : kSyAvCentre;
+    const float kScaleW = (cid == 3u) ? 3.0f : (cid == 4u) ? 2.0f : 16.0f;
+    const float kBiasS4 = (cid == 3u) ? 1.0f : (cid == 4u) ? 1.5f : (135.5f - kSyAvCentre);
+    const float kOrigCentre = (cid == 3u) ? 21.0f : (cid == 4u) ? 15.0f : kSyAvCentre;
     double sig_pow = 0.0, err_pow = 0.0;
 
     for (int trial = 0; trial < 32; ++trial) {
@@ -450,6 +529,22 @@ void test_iu4_zero_upscale_s4_exact_and_sqnr() {
                 return div3_pair_host(ru & 0x00FF00FFu) | (div3_pair_host((ru >> 8u) & 0x00FF00FFu) << 4u);
               };
               pk = perm_host(u4x4(recover_u(u[half * 2 + 1])), u4x4(recover_u(u[half * 2 + 0])), 0x06040200u);
+            } else if (cid == 4u) {
+              auto recover_u = [](uint32_t qi8_w) -> uint32_t {
+                uint32_t out = 0u;
+                for (int j = 0; j < 4; ++j) {
+                  const uint32_t b = ((qi8_w >> (j * 8)) & 0xFFu) ^ 0x80u;
+                  const uint32_t raw = (b - 0x71u) & 0xFFu;
+                  assert(raw <= 30u);
+                  out |= raw << (j * 8);
+                }
+                return out;
+              };
+              uint32_t a = ((recover_u(u[half * 2 + 0]) >> 1u) & 0x0F0F0F0Fu) ^ 0x08080808u;
+              a |= (a >> 4u);
+              uint32_t b = ((recover_u(u[half * 2 + 1]) >> 1u) & 0x0F0F0F0Fu) ^ 0x08080808u;
+              b |= (b >> 4u);
+              pk = perm_host(b, a, 0x06040200u);
             } else {
               uint32_t a = (u[half * 2 + 0] >> 4u) & 0x0F0F0F0Fu; a |= (a >> 4u);
               uint32_t b = (u[half * 2 + 1] >> 4u) & 0x0F0F0F0Fu; b |= (b >> 4u);
@@ -493,7 +588,9 @@ void test_iu4_zero_upscale_s4_exact_and_sqnr() {
           ref_s4_dot += (static_cast<double>(d_x) * static_cast<double>(xs4)) * w_approx;
           const int32_t w_u8 = (cid == 3u)
               ? ((static_cast<int32_t>(static_cast<uint8_t>(w_i8[r][k])) ^ 0x80) - 0x6B)
-              : (static_cast<int32_t>(w_i8[r][k]) + 128);
+              : ((cid == 4u)
+                     ? ((static_cast<int32_t>(static_cast<uint8_t>(w_i8[r][k])) ^ 0x80) - 0x71)
+                     : (static_cast<int32_t>(w_i8[r][k]) + 128));
           exact_w_dot += (static_cast<double>(d_x) * static_cast<double>(xs4)) *
                          (static_cast<double>(w_u8) - static_cast<double>(kOrigCentre));
         }
@@ -537,6 +634,14 @@ uint32_t pack_u4x8_t3p5_host(uint32_t u0, uint32_t u1) noexcept {
   const uint32_t lo1 = ((u1 & 0x00FF00FFu) * 86u) >> 8u;
   const uint32_t hi1 = (((u1 >> 8u) & 0x00FF00FFu) * 86u) >> 4u;
   const uint32_t b = (lo1 & 0x000F000Fu) | (hi1 & 0x00F000F0u);
+  return byte_perm_host(a, b, 0x6420u);
+}
+
+uint32_t pack_u4x8_t1p5_host(uint32_t u0, uint32_t u1) noexcept {
+  uint32_t a = (u0 >> 1u) & 0x0F0F0F0Fu;
+  a |= (a >> 4u);
+  uint32_t b = (u1 >> 1u) & 0x0F0F0F0Fu;
+  b |= (b >> 4u);
   return byte_perm_host(a, b, 0x6420u);
 }
 
@@ -588,6 +693,18 @@ void test_iu4_zero_upscale_math_and_packing() {
       const uint32_t src_b = ((k < 4u ? t0 : t1) >> (8u * (k & 3u))) & 0xFFu;
       const uint32_t got_n = (pk_t3p5 >> (4u * k)) & 0xFu;
       assert(got_n == (src_b / 3u));
+    }
+
+    uint32_t p0 = 0u, p1 = 0u;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+      p0 |= (next_u32() % 31u) << (8u * k);
+      p1 |= (next_u32() % 31u) << (8u * k);
+    }
+    const uint32_t pk_t1p5 = pack_u4x8_t1p5_host(p0, p1);
+    for (uint32_t k = 0u; k < 8u; ++k) {
+      const uint32_t src_b = ((k < 4u ? p0 : p1) >> (8u * (k & 3u))) & 0xFFu;
+      const uint32_t got_n = (pk_t1p5 >> (4u * k)) & 0xFu;
+      assert(got_n == (src_b >> 1u));
     }
   }
 
@@ -646,7 +763,7 @@ void test_iu4_zero_upscale_math_and_packing() {
     }
   }
 
-  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+  for (uint8_t cid : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}}) {
     const uint32_t tw = expected_tile_words(cid);
     const uint32_t n_tiles_k = kK / 16;
     std::vector<uint32_t> tiles(static_cast<size_t>(n_tiles_k) * tw);
@@ -654,7 +771,8 @@ void test_iu4_zero_upscale_math_and_packing() {
 
     float s_eff[kN];
     for (int32_t n = 0; n < kN; ++n) {
-      s_eff[n] = (cid == 3u ? kUnitT3P5 : kUnitT3) * (0.75f + 0.05f * static_cast<float>(n));
+      s_eff[n] = ((cid == 3u) ? kUnitT3P5 : (cid == 4u) ? kUnitT1P5 : kUnitT3) *
+                 (0.75f + 0.05f * static_cast<float>(n));
     }
 
     // Build exact FP32 reference W_f32[16][K] and exact zero-upscale IU4 reference W_iu4[16][K].
@@ -666,8 +784,8 @@ void test_iu4_zero_upscale_math_and_packing() {
     hdr.rows = kN;
     hdr.cols = kK;
     hdr.tile_words = tw;
-    hdr.unit_f32 = (cid == 3u) ? kUnitT3P5 : kUnitT3;
-    hdr.centre_f32 = (cid == 3u) ? kSplitT3P5Centre : kSyAvCentre;
+    hdr.unit_f32 = (cid == 3u) ? kUnitT3P5 : (cid == 4u) ? kUnitT1P5 : kUnitT3;
+    hdr.centre_f32 = (cid == 3u) ? kSplitT3P5Centre : (cid == 4u) ? kSplitT1P5Centre : kSyAvCentre;
 
     std::vector<float> w_f32(static_cast<size_t>(kN) * kK, 0.0f);
     std::vector<float> w_iu4_mid(static_cast<size_t>(kN) * kK, 0.0f);
@@ -683,6 +801,10 @@ void test_iu4_zero_upscale_math_and_packing() {
             const uint32_t q_u8 = static_cast<uint32_t>(static_cast<int32_t>(dec_i8[r * 16 + c]) + 21);
             const uint32_t q_u4 = (q_u8 * 86u) >> 8u;
             w_iu4_mid[r * kK + tk * 16 + c] = s_eff[r] * (3.0f * static_cast<float>(q_u4) - 20.0f);
+          } else if (cid == 4u) {
+            const uint32_t q_u8 = static_cast<uint32_t>(static_cast<int32_t>(dec_i8[r * 16 + c]) + 15);
+            const uint32_t q_u4 = q_u8 >> 1u;
+            w_iu4_mid[r * kK + tk * 16 + c] = s_eff[r] * (2.0f * static_cast<float>(q_u4) - 14.5f);
           } else {
             const uint32_t q_u8 = static_cast<uint32_t>(static_cast<int32_t>(dec_i8[r * 16 + c]) + 128);
             const uint32_t q_u4 = q_u8 >> 4u;
@@ -720,11 +842,12 @@ void test_iu4_zero_upscale_math_and_packing() {
             for (int32_t pi = 0; pi < 2; ++pi) {
               const uint32_t p = (pi == 0) ? p0 : p1;
               const uint32_t t = (static_cast<uint32_t>(r) << 2) | p;
-              if (cid == 3u) {
+              if (cid == 3u || cid == 4u) {
                 const uint32_t end_bit = (t + 1u) * 6u;
                 const uint32_t start_bit = (end_bit + 384u - 24u) % 384u;
                 const uint32_t xc = read_ring_u32_window_host(tile_w, 12u, 384u, start_bit) >> 8u;
-                u[pi] = decode_t3p5_word_host(xc, tile_w[12u + r], p);
+                u[pi] = (cid == 3u) ? decode_t3p5_word_host(xc, tile_w[12u + r], p)
+                                    : decode_t1p5_word_host(xc, p);
               } else {
                 const uint32_t kS = expected_ks(cid);
                 const uint32_t total_bits = 64u * kS;
@@ -734,8 +857,10 @@ void test_iu4_zero_upscale_math_and_packing() {
                 u[pi] = decode_syav_word_host(st, p);
               }
             }
-            sW_dec[sp][r][tid4] =
-                (cid == 3u) ? pack_u4x8_t3p5_host(u[0], u[1]) : pack_u4x8_syav_host(u[0], u[1]);
+            sW_dec[sp][r][tid4] = (cid == 3u)
+                ? pack_u4x8_t3p5_host(u[0], u[1])
+                : ((cid == 4u) ? pack_u4x8_t1p5_host(u[0], u[1])
+                               : pack_u4x8_syav_host(u[0], u[1]));
           }
         }
       }
@@ -752,8 +877,8 @@ void test_iu4_zero_upscale_math_and_packing() {
         return sum;
       };
 
-      const float step = (cid == 3u) ? 3.0f : 16.0f;
-      const float bias = (cid == 3u) ? -20.0f : kBiasSyAvIu4;
+      const float step = (cid == 3u) ? 3.0f : (cid == 4u) ? 2.0f : 16.0f;
+      const float bias = (cid == 3u) ? -20.0f : (cid == 4u) ? -14.5f : kBiasSyAvIu4;
       for (int32_t m = 0; m < 16; ++m) {
         const int32_t swz = (m & 7) >> 1;
         for (int32_t n = 0; n < 16; ++n) {
@@ -875,6 +1000,114 @@ void test_cuda_cp_async_wait_warp_barrier() {
   assert(checked == 17u);
 }
 
+void test_q4_0_mouth_dequant_and_mixa_gguf() {
+  using namespace kps::keel::muse_exl3;
+
+  // 1. Exact GGML Q4_0 block dequantization: 2B FP16 scale d + 16B packed nibbles
+  //    (low nibble -> elem j in [0..15], high nibble -> elem j+16 in [16..31], bias -8).
+  const uint16_t scales_h[4] = {0x3C00u, 0xBC00u, 0x3800u, 0x2C00u};  // +1.0, -1.0, +0.5, +0.0625
+  const float scales_f[4] = {1.0f, -1.0f, 0.5f, 0.0625f};
+  std::vector<uint8_t> row_raw(4u * 18u, 0u);
+  for (size_t b = 0; b < 4u; ++b) {
+    uint8_t* blk = row_raw.data() + b * 18u;
+    std::memcpy(blk, &scales_h[b], 2u);
+    for (size_t j = 0; j < 16u; ++j) {
+      const uint8_t lo = static_cast<uint8_t>((j + b * 3u) & 0x0Fu);
+      const uint8_t hi = static_cast<uint8_t>((15u - j + b * 5u) & 0x0Fu);
+      blk[2u + j] = static_cast<uint8_t>(lo | (hi << 4u));
+    }
+  }
+  float dec[128];
+  dequant_gguf_q4_0_row(row_raw.data(), 128u, dec);
+  for (size_t b = 0; b < 4u; ++b) {
+    for (size_t j = 0; j < 16u; ++j) {
+      const int32_t lo = static_cast<int32_t>((j + b * 3u) & 0x0Fu) - 8;
+      const int32_t hi = static_cast<int32_t>((15u - j + b * 5u) & 0x0Fu) - 8;
+      assert(std::fabs(dec[b * 32u + j] - scales_f[b] * static_cast<float>(lo)) < 1e-6f);
+      assert(std::fabs(dec[b * 32u + j + 16u] - scales_f[b] * static_cast<float>(hi)) < 1e-6f);
+    }
+  }
+
+  // 2. MixAGgufFile parsing of GGML_TYPE_Q4_0 mouth tensors (token_embd.weight + output.weight)
+  //    with 256-padded ne=[256, 32] -> exact byte sizing & dequant round-trip.
+  const auto tmp_path = std::filesystem::temp_directory_path() / "annul_test_q4_0_mouth.gguf";
+  constexpr uint64_t kPadCols = 256u;
+  constexpr uint64_t kRows = 32u;
+  const size_t row_bytes = (kPadCols / 32u) * 18u;
+  std::vector<uint8_t> emb_raw(kRows * row_bytes, 0u);
+  std::vector<uint8_t> out_raw(kRows * row_bytes, 0u);
+  for (size_t r = 0; r < kRows; ++r) {
+    for (size_t b = 0; b < kPadCols / 32u; ++b) {
+      const uint16_t dh = scales_h[(r + b) & 3u];
+      uint8_t* eb = emb_raw.data() + r * row_bytes + b * 18u;
+      uint8_t* ob = out_raw.data() + r * row_bytes + b * 18u;
+      std::memcpy(eb, &dh, 2u);
+      std::memcpy(ob, &dh, 2u);
+      for (size_t j = 0; j < 16u; ++j) {
+        eb[2u + j] = static_cast<uint8_t>(((r + j) & 0x0Fu) | (((b + j) & 0x0Fu) << 4u));
+        ob[2u + j] = static_cast<uint8_t>(((r + 2u * j) & 0x0Fu) | (((15u - j) & 0x0Fu) << 4u));
+      }
+    }
+  }
+
+  std::vector<uint8_t> gguf;
+  auto push_bytes = [&](const void* p, size_t n) {
+    const auto* bp = static_cast<const uint8_t*>(p);
+    gguf.insert(gguf.end(), bp, bp + n);
+  };
+  auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4u); };
+  auto push_u64 = [&](uint64_t v) { push_bytes(&v, 8u); };
+  auto push_str = [&](const char* s) {
+    const uint64_t len = std::strlen(s);
+    push_u64(len);
+    push_bytes(s, static_cast<size_t>(len));
+  };
+  auto align32 = [](size_t v) { return (v + 31u) & ~size_t{31u}; };
+
+  push_bytes("GGUF", 4u);
+  push_u32(3u);
+  push_u64(2u);  // n_tensors
+  push_u64(0u);  // n_kv
+  const uint64_t off0 = 0u;
+  const uint64_t off1 = static_cast<uint64_t>(align32(emb_raw.size()));
+  for (int ti = 0; ti < 2; ++ti) {
+    push_str(ti == 0 ? "token_embd.weight" : "output.weight");
+    push_u32(2u);
+    push_u64(kPadCols);
+    push_u64(kRows);
+    push_u32(kGgufTypeQ4_0);
+    push_u64(ti == 0 ? off0 : off1);
+  }
+  const size_t data_base = align32(gguf.size());
+  gguf.resize(data_base, 0u);
+  push_bytes(emb_raw.data(), emb_raw.size());
+  gguf.resize(data_base + static_cast<size_t>(off1), 0u);
+  push_bytes(out_raw.data(), out_raw.size());
+  {
+    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+    assert(f.is_open());
+    f.write(reinterpret_cast<const char*>(gguf.data()), static_cast<std::streamsize>(gguf.size()));
+  }
+
+  MixAGgufFile gf;
+  std::string err;
+  assert(gf.open(tmp_path.string(), err));
+  const auto* te = gf.find_tensor("token_embd.weight");
+  const auto* to = gf.find_tensor("output.weight");
+  assert(te != nullptr && to != nullptr);
+  assert(te->gguf_type == kGgufTypeQ4_0 && to->gguf_type == kGgufTypeQ4_0);
+  assert(te->n_bytes == emb_raw.size() && to->n_bytes == out_raw.size());
+  float row_e[kPadCols], row_o[kPadCols];
+  dequant_gguf_q4_0_row(te->data + 7u * row_bytes, kPadCols, row_e);
+  dequant_gguf_q4_0_row(to->data + 13u * row_bytes, kPadCols, row_o);
+  const float exp_e = scales_f[(7u + 3u) & 3u] * static_cast<float>(static_cast<int32_t>((7u + 5u) & 0x0Fu) - 8);
+  const float exp_o = scales_f[(13u + 2u) & 3u] * static_cast<float>(static_cast<int32_t>((15u - 9u) & 0x0Fu) - 8);
+  assert(std::fabs(row_e[3u * 32u + 5u] - exp_e) < 1e-6f);
+  assert(std::fabs(row_o[2u * 32u + 16u + 9u] - exp_o) < 1e-6f);
+  std::error_code ec;
+  std::filesystem::remove(tmp_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -886,5 +1119,6 @@ int main() {
   test_iu4_zero_upscale_math_and_packing();
   test_swizzle_grid_bijective();
   test_cuda_cp_async_wait_warp_barrier();
+  test_q4_0_mouth_dequant_and_mixa_gguf();
   return 0;
 }
