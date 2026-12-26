@@ -2,6 +2,7 @@
 // Copyright (c) 2026 KPS / Annul Contributors
 
 #include "kps/keel/muse_pp_ipc.hpp"
+#include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -804,6 +806,20 @@ int main() {
       assert(dflash2_effective_draft_block(2, 15, kFull, 16, pack) == 15);
     }
 
+  // Kernel lookup: a missing kernel is missing. It never resolves to a relative with a longer name.
+  {
+    using kps::keel::kernel_name_is;
+    assert(kernel_name_is("k_muse_q8_0_wmma32", "k_muse_q8_0_wmma32"));
+    assert(kernel_name_is("k_muse_q8_0_wmma32.kd", "k_muse_q8_0_wmma32"));
+    assert(kernel_name_is("_ZN3kps4keel14hearth_kernels19k_hearth_argmax_f32EPKfPiii", "k_hearth_argmax_f32"));
+    assert(kernel_name_is("_ZN3kps4keel14hearth_kernels20k_hearth_q8_0_wmma64EPKhPKtiPKfS5_Pfiiii", "k_hearth_q8_0_wmma64"));
+    assert(!kernel_name_is("k_muse_q8_0_wmma32_int8", "k_muse_q8_0_wmma32"));
+    assert(!kernel_name_is("k_muse_lm_head_2b_score_batch_m64_ks8", "k_muse_lm_head_2b_score_batch_m64"));
+    assert(!kernel_name_is("xk_muse_q8_0_wmma32", "k_muse_q8_0_wmma32"));
+    assert(!kernel_name_is("_ZN3kps4keel25k_hearth_argmax_f32_wideEPKf", "k_hearth_argmax_f32"));
+    assert(!kernel_name_is("_ZN3kps4keel119k_hearth_argmax_f32E", "k_hearth_argmax_f32"));
+    assert(!kernel_name_is("", "k") && !kernel_name_is("k", "") && !kernel_name_is("_Z", "k"));
+  }
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;

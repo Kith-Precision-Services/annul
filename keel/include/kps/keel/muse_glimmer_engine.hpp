@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_aql_kernels.hpp"
 #include "kps/keel/muse_exl3_kernels.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
@@ -7006,15 +7007,7 @@ class MuseGlimmerEngine {
       const auto& list = ze_mod_.kernels;
 #endif
       for (const auto& ki : list) {
-        if (ki.name == needle ||
-            (ki.name.size() > needle.size() && ki.name.compare(0, needle.size(), needle) == 0 &&
-             ki.name[needle.size()] == '.')) {
-          dst = &ki;
-          return true;
-        }
-      }
-      for (const auto& ki : list) {
-        if (ki.name.find(needle) != std::string::npos) {
+        if (kernel_name_is(ki.name, needle)) {
           dst = &ki;
           return true;
         }
