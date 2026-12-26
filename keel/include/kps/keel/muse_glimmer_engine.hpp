@@ -9830,6 +9830,7 @@ class MuseGlimmerEngine {
       return true;
     };
 
+    const size_t eff_mixa_slab_cap = is_low_host_ram_rig() ? (256ull << 20) : kSlabCap;
     auto upload_mixa_job_range = [&](size_t range_beg, size_t range_end) -> bool {
       size_t jidx = range_beg;
       while (jidx < range_end) {
@@ -9852,7 +9853,7 @@ class MuseGlimmerEngine {
         while (jend < range_end) {
           if (offload_embed_host && jobs[jend].dst_mat == &dev_embed_) break;
           const size_t nxt = align_up(slab_sz, 256u) + jobs[jend].bytes;
-          if (jend > jidx && nxt > kSlabCap) break;
+          if (jend > jidx && nxt > eff_mixa_slab_cap) break;
           slab_sz = nxt;
           ++jend;
         }
@@ -10730,6 +10731,7 @@ class MuseGlimmerEngine {
       MuseSafetensorsArchive& archive,
       std::string& err) {
     constexpr size_t kSlabCap = 2ull << 30;
+    const size_t eff_slab_cap = is_low_host_ram_rig() ? (256ull << 20) : kSlabCap;
     constexpr size_t kAlign = 256u;
     size_t idx = 0;
     const unsigned n_threads = std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
@@ -10739,7 +10741,7 @@ class MuseGlimmerEngine {
       size_t end = idx;
       while (end < items.size()) {
         const size_t nxt = align_up(slab_sz, kAlign) + items[end].bytes;
-        if (end > idx && nxt > kSlabCap) break;
+        if (end > idx && nxt > eff_slab_cap) break;
         slab_sz = nxt;
         ++end;
       }
@@ -12226,6 +12228,28 @@ class MuseGlimmerEngine {
                               : (s.full_lo.k_buf.size + s.full_lo.v_buf.size +
                                  s.full_hi.k_buf.size + s.full_hi.v_buf.size);
     return s.swa_k_buf.size + s.swa_v_buf.size + s.df_ctx_k_buf.size + s.df_ctx_v_buf.size + full_b;
+  }
+
+  static size_t query_host_total_ram_bytes() noexcept {
+#if defined(__linux__)
+    static const size_t cached_total = []() noexcept -> size_t {
+      std::ifstream ifs("/proc/meminfo");
+      std::string key, unit;
+      uint64_t kb = 0;
+      while (ifs >> key >> kb >> unit) {
+        if (key == "MemTotal:" && unit == "kB") return static_cast<size_t>(kb * 1024ull);
+      }
+      return 0u;
+    }();
+    return cached_total;
+#else
+    return 0u;
+#endif
+  }
+
+  static bool is_low_host_ram_rig() noexcept {
+    const size_t tot = query_host_total_ram_bytes();
+    return (tot > 0u && tot <= (8ull << 30));
   }
 
   static size_t query_host_avail_ram_bytes() noexcept {
@@ -18804,11 +18828,12 @@ class MuseGlimmerEngine {
           }
           const size_t tap16_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(uint16_t);
           const size_t tap32_b = max_m * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(D) * sizeof(float);
-          if (!direct_shm) {
-            for (int bi = 0; bi < 2 && ok; ++bi) {
-              if (stage_idx > 0 && stage_idx + 1 == n_stages) {
+          for (int bi = 0; bi < 2 && ok; ++bi) {
+            if (stage_idx > 0 && stage_idx + 1 == n_stages) {
+              if (pp_need_f32_taps_) {
+                ok = pp_alloc_pinned_on(this, tap32_b, bounce[bi].rx_tap_f32, op_err);
+              } else if (!direct_shm) {
                 ok = pp_alloc_pinned_on(this, tap16_b, bounce[bi].rx_tap_f16, op_err);
-                if (ok && pp_need_f32_taps_) ok = pp_alloc_pinned_on(this, tap32_b, bounce[bi].rx_tap_f32, op_err);
               }
             }
           }
@@ -18829,30 +18854,31 @@ class MuseGlimmerEngine {
         const size_t tap16_b =
             want_taps ? rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim) * sizeof(uint16_t)
                       : 0u;
-        const size_t tap32_b =
-            (want_taps && pp_need_f32_taps_)
-                ? rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim) * sizeof(float)
-                : 0u;
         if (want_taps) ok = w.ensure_tap_shm(op_err);
 
         StageIo io{};
         if (ok && stage_idx > 0) {
           if (direct_shm) {
             io.h_in_pinned = w.edge_h(stage_idx - 1, slot_idx);
-            if (want_taps && prior_has_taps && stage_idx + 1 == n_stages) {
-              io.ext_taps_f16_pinned = w.edge_tap16(stage_idx - 1, slot_idx);
-              if (pp_need_f32_taps_) io.ext_taps_f32_pinned = w.edge_tap32(stage_idx - 1, slot_idx);
-            }
           } else {
             std::memcpy(bounce[slot_idx].rx_h.ptr, w.edge_h(stage_idx - 1, slot_idx), h_bytes);
             io.h_in_pinned = bounce[slot_idx].rx_h.ptr;
-            if (want_taps && prior_has_taps && stage_idx + 1 == n_stages) {
+          }
+          if (want_taps && prior_has_taps && stage_idx + 1 == n_stages) {
+            if (pp_need_f32_taps_) {
+              const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(w.edge_tap16(stage_idx - 1, slot_idx));
+              uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(bounce[slot_idx].rx_tap_f32.ptr);
+              const size_t n_el = rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim);
+              for (size_t i = 0u; i < n_el; ++i) {
+                dst_u32[i] = static_cast<uint32_t>(src_bf16[i]) << 16;
+              }
+              io.ext_taps_f16_pinned = nullptr;
+              io.ext_taps_f32_pinned = bounce[slot_idx].rx_tap_f32.ptr;
+            } else if (direct_shm) {
+              io.ext_taps_f16_pinned = w.edge_tap16(stage_idx - 1, slot_idx);
+            } else {
               std::memcpy(bounce[slot_idx].rx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
               io.ext_taps_f16_pinned = bounce[slot_idx].rx_tap_f16.ptr;
-              if (pp_need_f32_taps_) {
-                std::memcpy(bounce[slot_idx].rx_tap_f32.ptr, w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
-                io.ext_taps_f32_pinned = bounce[slot_idx].rx_tap_f32.ptr;
-              }
             }
           }
         }
@@ -18860,18 +18886,15 @@ class MuseGlimmerEngine {
           io.h_out_pinned = direct_shm ? static_cast<void*>(w.edge_h(stage_idx, slot_idx))
                                        : bounce[slot_idx].tx_h.ptr;
           if (want_taps && !opts_.pp_tap_layers.empty()) {
-            // Scatter stage-local taps straight into edge tap SHM (single copy, no tx_tap bounce).
+            // Scatter stage-local taps straight into 2-byte edge tap SHM (FP16 or BF16).
             void* dst16 = w.edge_tap16(stage_idx, slot_idx);
-            void* dst32 = pp_need_f32_taps_ ? w.edge_tap32(stage_idx, slot_idx) : nullptr;
             if (stage_idx > 0 && prior_has_taps) {
               std::memcpy(dst16, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
-              if (dst32) std::memcpy(dst32, w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
             } else if (stage_idx > 0) {
               std::memset(dst16, 0, tap16_b);
-              if (dst32) std::memset(dst32, 0, tap32_b);
             }
             io.taps_f16_out_pinned = dst16;
-            io.taps_f32_out_pinned = dst32;
+            io.taps_f32_out_pinned = nullptr;
           }
         }
 
@@ -18976,9 +18999,6 @@ class MuseGlimmerEngine {
             }
             if (want_taps && opts_.pp_tap_layers.empty() && stage_idx > 0 && prior_has_taps) {
               std::memcpy(w.edge_tap16(stage_idx, slot_idx), w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
-              if (pp_need_f32_taps_) {
-                std::memcpy(w.edge_tap32(stage_idx, slot_idx), w.edge_tap32(stage_idx - 1, slot_idx), tap32_b);
-              }
             }
           }
           if (ok && !prepop_tree && stage_idx + 1 == n_stages) {
@@ -19482,11 +19502,13 @@ class MuseGlimmerEngine {
           return false;
         }
       }
-      if (capture_df && stage_io->ext_taps_f16_pinned != nullptr) {
+      if (capture_df) {
         const size_t total_taps = static_cast<size_t>(df_cfg_.target_layer_ids.size());
-        const size_t bytes16 = static_cast<size_t>(M) * total_taps * static_cast<size_t>(D) * sizeof(uint16_t);
-        if (!pp_copy_h2d(df_tap_buf_.va + df_sc_.tap_f16_off, stage_io->ext_taps_f16_pinned, bytes16, err)) {
-          return false;
+        if (stage_io->ext_taps_f16_pinned != nullptr) {
+          const size_t bytes16 = static_cast<size_t>(M) * total_taps * static_cast<size_t>(D) * sizeof(uint16_t);
+          if (!pp_copy_h2d(df_tap_buf_.va + df_sc_.tap_f16_off, stage_io->ext_taps_f16_pinned, bytes16, err)) {
+            return false;
+          }
         }
         if (stage_io->ext_taps_f32_pinned != nullptr) {
           const size_t bytes32 = static_cast<size_t>(M) * total_taps * static_cast<size_t>(D) * sizeof(float);
@@ -20040,7 +20062,7 @@ class MuseGlimmerEngine {
         }
         if (split_g == nullptr) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-          constexpr size_t kMaxCacheSplit = 256u;
+          const size_t kMaxCacheSplit = is_low_host_ram_rig() ? 6u : 256u;
 #else
           constexpr size_t kMaxCacheSplit = 64u;
 #endif
@@ -24828,7 +24850,7 @@ class MuseGlimmerEngine {
         pending_entry.key = cache_key;
         pending_entry.lru_tick = ++graph_lru_clock_;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-        constexpr size_t kMaxCache = 256u;
+        const size_t kMaxCache = is_low_host_ram_rig() ? 12u : 256u;
 #else
         constexpr size_t kMaxCache = 64u;
 #endif
@@ -24868,25 +24890,25 @@ class MuseGlimmerEngine {
         const int32_t k_local = static_cast<int32_t>(opts_.pp_tap_layers.size());
         const size_t local_elems = static_cast<size_t>(M) * static_cast<size_t>(k_local) * static_cast<size_t>(D);
         pp_tap_tmp_f16_.resize(local_elems);
-        if (!pp_copy_d2h(pp_tap_tmp_f16_.data(), pp_tap_buf_.va + pp_tap_f16_off_,
-                         local_elems * sizeof(uint16_t), err)) {
-          return false;
-        }
-        muse_pp::scatter_pp_taps_rows(
-            pp_tap_tmp_f16_.data(),
-            static_cast<uint16_t*>(stage_io->taps_f16_out_pinned),
-            M, D, opts_.pp_total_taps, opts_.pp_tap_global_indices);
-        if (stage_io->taps_f32_out_pinned != nullptr) {
+        if (pp_need_f32_taps_) {
           pp_tap_tmp_f32_.resize(local_elems);
           if (!pp_copy_d2h(pp_tap_tmp_f32_.data(), pp_tap_buf_.va + pp_tap_f32_off_,
                            local_elems * sizeof(float), err)) {
             return false;
           }
-          muse_pp::scatter_pp_taps_rows(
-              pp_tap_tmp_f32_.data(),
-              static_cast<float*>(stage_io->taps_f32_out_pinned),
-              M, D, opts_.pp_total_taps, opts_.pp_tap_global_indices);
+          for (size_t i = 0u; i < local_elems; ++i) {
+            pp_tap_tmp_f16_[i] = f32_to_bf16_host(pp_tap_tmp_f32_[i]);
+          }
+        } else {
+          if (!pp_copy_d2h(pp_tap_tmp_f16_.data(), pp_tap_buf_.va + pp_tap_f16_off_,
+                           local_elems * sizeof(uint16_t), err)) {
+            return false;
+          }
         }
+        muse_pp::scatter_pp_taps_rows(
+            pp_tap_tmp_f16_.data(),
+            static_cast<uint16_t*>(stage_io->taps_f16_out_pinned),
+            M, D, opts_.pp_total_taps, opts_.pp_tap_global_indices);
       }
       out_argmax.clear();
     } else if (fused_verify != nullptr && fused_verify->out_batch_summaries != nullptr &&

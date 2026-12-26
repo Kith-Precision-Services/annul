@@ -4117,15 +4117,17 @@ struct DecodeConcurrencyGovernor {
       int32_t opt_max_active_decode,
       int32_t opt_min_active_decode,
       double opt_min_slot_tps,
-      bool opt_use_graphs) noexcept {
+      bool opt_use_graphs,
+      int32_t pp_stages = 1) noexcept {
     const int32_t slots = std::max(1, max_slots);
     hard_cap = (opt_max_active_decode > 0) ? std::min<int32_t>(opt_max_active_decode, slots) : slots;
     min_active = std::clamp(std::max<int32_t>(1, opt_min_active_decode), 1, hard_cap);
     min_slot_tps = opt_min_slot_tps;
     use_graphs = opt_use_graphs;
     active = (min_slot_tps > 0.0 || opt_max_active_decode > 0);
+    const int32_t init_floor = std::max<int32_t>(4, pp_stages);
     dynamic_cap = (opt_max_active_decode == 0 && min_slot_tps > 0.0)
-                      ? std::max(min_active, std::min<int32_t>(4, hard_cap))
+                      ? std::max(min_active, std::min<int32_t>(init_floor, hard_cap))
                       : hard_cap;
     cur_b = 0;
     steps_at_b = 0;
@@ -4379,7 +4381,8 @@ class MuseScheduler {
       ngram_pool_ = std::make_unique<kps::serve::NgramMapPool>();
     }
     gov_.init(engine.max_slots(), opts.max_active_decode, opts.min_active_decode,
-              opts.min_slot_tps, opts.use_graphs);
+              opts.min_slot_tps, opts.use_graphs,
+              engine.pp_active() ? engine.pp_stage_count() : 1);
     eff_max_active_decode_.store(effective_max_active_decode(), std::memory_order_relaxed);
     refresh_snapshots(0);
     worker_ = std::thread([this]() { worker_loop(); });
@@ -6418,6 +6421,7 @@ class MuseScheduler {
             sv.coupled_gumbel = true;
             bool ok = false;
             int32_t total_toks_acc = 0;
+            bool ring_recorded_gov = false;
             if (use_pp_df_cohorts && tree_sids.size() >= 2u) {
               const auto has_admittable_pending_req = [&]() {
                 bool stop_now = false;
@@ -6444,13 +6448,41 @@ class MuseScheduler {
                                        4))
                       : 64;
               int64_t ring_toks = 0;
+              int64_t ring_round_toks = 0;
+              int32_t ring_c0_hits = 0;
+              auto t_ring_round0 = std::chrono::steady_clock::now();
               std::vector<DeferredDraftRewind> deferred_rewinds;
               const auto df_ring_cb =
-                  [&](size_t,
+                  [&](size_t ci,
                       std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> creqs,
                       std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> couts,
                       std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>& out_next,
                       bool& keep_going) -> bool {
+                if (ci == 0u) {
+                  if (ring_c0_hits > 0 && ring_round_toks > 0 && wave.n_plain == 0) {
+                    const auto t_now = std::chrono::steady_clock::now();
+                    const double round_ms = std::max(
+                        0.001, std::chrono::duration<double, std::milli>(t_now - t_ring_round0).count());
+                    int32_t q_waiting = 0;
+                    {
+                      std::lock_guard<std::mutex> lk(q_mu_);
+                      q_waiting = static_cast<int32_t>(pending_.size());
+                    }
+                    const int32_t ring_b = static_cast<int32_t>(tree_sids.size());
+                    const int32_t demand_now =
+                        (prefilling_job_count() > 0) ? ring_b : (active_job_count() + q_waiting);
+                    record_decode_step_tps(
+                        ring_b,
+                        std::max(1.0, static_cast<double>(ring_round_toks) / static_cast<double>(ring_b)),
+                        round_ms,
+                        demand_now,
+                        /*is_speculative=*/true);
+                    ring_recorded_gov = true;
+                  }
+                  t_ring_round0 = std::chrono::steady_clock::now();
+                  ring_round_toks = 0;
+                  ++ring_c0_hits;
+                }
                 bool cohort_alive = true;
                 out_next.clear();
                 out_next.reserve(creqs.size());
@@ -6462,7 +6494,9 @@ class MuseScheduler {
                   total_draft_accepted_.fetch_add(
                       static_cast<uint64_t>(sr.n_accepted), std::memory_order_relaxed);
                   const size_t prev_deferred = deferred_rewinds.size();
-                  total_toks_acc += accept_drafted(sid, sr.committed_tokens, sr.keep_count, &deferred_rewinds);
+                  const int32_t acc_now = accept_drafted(sid, sr.committed_tokens, sr.keep_count, &deferred_rewinds);
+                  total_toks_acc += acc_now;
+                  ring_round_toks += acc_now;
                   if (deferred_rewinds.size() > prev_deferred) {
                     cohort_alive = false;
                   }
@@ -6542,7 +6576,7 @@ class MuseScheduler {
               }
             }
             if (ok) {
-              if (wave.n_plain == 0) {
+              if (wave.n_plain == 0 && !ring_recorded_gov) {
                 step_b = static_cast<int32_t>(tree_sids.size());
                 step_toks_per_slot = std::max(1.0, static_cast<double>(total_toks_acc) / static_cast<double>(tree_sids.size()));
                 step_is_speculative = true;
@@ -6803,10 +6837,40 @@ class MuseScheduler {
                   stop_now, has_pending, active_job_count(), effective_max_active_decode(), has_idle_slot());
             };
             int64_t ring_toks = 0;
-            const auto ring_cb = [&](size_t, std::span<const int32_t> csids,
+            int64_t plain_round_toks = 0;
+            int32_t plain_c0_hits = 0;
+            bool plain_ring_recorded_gov = false;
+            auto t_plain_round0 = std::chrono::steady_clock::now();
+            const auto ring_cb = [&](size_t ci, std::span<const int32_t> csids,
                                      kps::keel::MuseGlimmerEngine::PpRingCohortResult& res,
                                      std::vector<int32_t>& next_out,
                                      bool& keep_going) -> bool {
+              if (ci == 0u) {
+                if (plain_c0_hits > 0 && plain_round_toks > 0) {
+                  const auto t_now = std::chrono::steady_clock::now();
+                  const double round_ms = std::max(
+                      0.001, std::chrono::duration<double, std::milli>(t_now - t_plain_round0).count());
+                  int32_t q_waiting = 0;
+                  {
+                    std::lock_guard<std::mutex> lk(q_mu_);
+                    q_waiting = static_cast<int32_t>(pending_.size());
+                  }
+                  const int32_t ring_b = static_cast<int32_t>(B);
+                  const int32_t demand_now =
+                      (prefilling_job_count() > 0) ? ring_b : (active_job_count() + q_waiting);
+                  record_decode_step_tps(
+                      ring_b,
+                      static_cast<double>(plain_round_toks) / static_cast<double>(ring_b),
+                      round_ms,
+                      demand_now,
+                      /*is_speculative=*/false);
+                  plain_ring_recorded_gov = true;
+                }
+                t_plain_round0 = std::chrono::steady_clock::now();
+                plain_round_toks = 0;
+                ++plain_c0_hits;
+              }
+              plain_round_toks += static_cast<int64_t>(csids.size());
               std::vector<int32_t> next_toks;
               sample_rows(csids, res.argmax, res.sparse, res.used_sparse, res.logits, next_toks);
               bool cohort_alive = true;
@@ -6831,9 +6895,11 @@ class MuseScheduler {
                 fail_slot_job(sid, status, gerr);
               }
             } else if (ring_toks > 0) {
-              step_b = static_cast<int32_t>(B);
-              step_toks_per_slot = static_cast<double>(ring_toks) / static_cast<double>(B);
-              step_is_speculative = false;
+              if (!plain_ring_recorded_gov) {
+                step_b = static_cast<int32_t>(B);
+                step_toks_per_slot = static_cast<double>(ring_toks) / static_cast<double>(B);
+                step_is_speculative = false;
+              }
               if (prefilling_job_count() > 0) {
                 decode_steps_since_prefill_ = kColdPrefillDecodeStride;
               }

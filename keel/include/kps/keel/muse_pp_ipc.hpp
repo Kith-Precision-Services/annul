@@ -802,13 +802,12 @@ class PpIpcCoordinator {
       }
       return true;
     }
+    // Always transport 2-byte taps in /dev/shm (FP16 when !need_f32, BF16 when need_f32)
+    // so PP8 low-RAM rigs save 3x tap SHM & 3x inter-stage copy bandwidth while preserving full F32 exponent range.
     const size_t f16_b = static_cast<size_t>(h->max_batch) * static_cast<size_t>(total_taps) *
                          static_cast<size_t>(h->dim) * sizeof(uint16_t);
-    const size_t f32_b = need_f32
-                             ? static_cast<size_t>(h->max_batch) * static_cast<size_t>(total_taps) *
-                                   static_cast<size_t>(h->dim) * sizeof(float)
-                             : 0u;
-    const size_t stride = pp_align_up(f16_b, 4096u) + (need_f32 ? pp_align_up(f32_b, 4096u) : 0u);
+    const size_t f32_b = 0u;
+    const size_t stride = pp_align_up(f16_b, 4096u);
     const size_t total = static_cast<size_t>((n_stages_ - 1) * 2) * stride;
     const std::string tname = shm_.name() + "_taps";
     if (!tap_shm_.create(tname, total, err)) return false;
