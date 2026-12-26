@@ -164,6 +164,151 @@ __global__ void gemma4_gemm_f32(const float* __restrict__ w_f32,
   }
 }
 
+// Tiled FP32 GEMM for batch >= 2 (Engram W_K/W_V & kv_unshare_upper projections).
+// Tile: BM=32 x BN=32 x BK=32, Block=(16, 16, 1) -> 2x2 output/thread, 8.4 KiB SMEM, exact FP32.
+// Grid: ((rows + 31) / 32, (batch + 31) / 32, 1), Block: (16, 16, 1).
+__global__ void __launch_bounds__(256) gemma4_gemm_f32_tiled_f32(
+    const float* __restrict__ w_f32,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t out_stride) {
+  const uint32_t n_base = blockIdx.x * 32u;
+  const uint32_t m_base = blockIdx.y * 32u;
+  if (n_base >= rows || m_base >= batch) return;
+
+  const uint32_t tx = threadIdx.x;  // 0..15
+  const uint32_t ty = threadIdx.y;  // 0..15
+
+  __shared__ float sA[32][33];  // x tile [BM=32][BK=32]
+  __shared__ float sB[32][33];  // w tile [BN=32][BK=32]
+
+  float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+
+  for (uint32_t k0 = 0u; k0 < cols; k0 += 32u) {
+#pragma unroll
+    for (uint32_t dm = 0u; dm < 2u; ++dm) {
+      const uint32_t rm = ty + dm * 16u;
+      const uint32_t gm = m_base + rm;
+#pragma unroll
+      for (uint32_t dk = 0u; dk < 2u; ++dk) {
+        const uint32_t ck = tx + dk * 16u;
+        const uint32_t gk = k0 + ck;
+        sA[rm][ck] = (gm < batch && gk < cols) ? x[static_cast<size_t>(gm) * cols + gk] : 0.0f;
+      }
+    }
+#pragma unroll
+    for (uint32_t dn = 0u; dn < 2u; ++dn) {
+      const uint32_t rn = ty + dn * 16u;
+      const uint32_t gn = n_base + rn;
+#pragma unroll
+      for (uint32_t dk = 0u; dk < 2u; ++dk) {
+        const uint32_t ck = tx + dk * 16u;
+        const uint32_t gk = k0 + ck;
+        sB[rn][ck] = (gn < rows && gk < cols) ? w_f32[static_cast<size_t>(gn) * cols + gk] : 0.0f;
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (uint32_t k = 0u; k < 32u; ++k) {
+      const float a0 = sA[ty][k];
+      const float a1 = sA[ty + 16u][k];
+      const float b0 = sB[tx][k];
+      const float b1 = sB[tx + 16u][k];
+      c00 = fmaf(a0, b0, c00);
+      c01 = fmaf(a0, b1, c01);
+      c10 = fmaf(a1, b0, c10);
+      c11 = fmaf(a1, b1, c11);
+    }
+    __syncthreads();
+  }
+
+  const uint32_t stride = (out_stride > 0u) ? out_stride : rows;
+  const uint32_t om0 = m_base + ty;
+  const uint32_t om1 = om0 + 16u;
+  const uint32_t on0 = n_base + tx;
+  const uint32_t on1 = on0 + 16u;
+  const float b0 = (bias != nullptr && on0 < rows) ? bias[on0] : 0.0f;
+  const float b1 = (bias != nullptr && on1 < rows) ? bias[on1] : 0.0f;
+  if (om0 < batch) {
+    if (on0 < rows) y[static_cast<size_t>(om0) * stride + on0] = c00 + b0;
+    if (on1 < rows) y[static_cast<size_t>(om0) * stride + on1] = c01 + b1;
+  }
+  if (om1 < batch) {
+    if (on0 < rows) y[static_cast<size_t>(om1) * stride + on0] = c10 + b0;
+    if (on1 < rows) y[static_cast<size_t>(om1) * stride + on1] = c11 + b1;
+  }
+}
+
+// Fused Engram context-aware gated residual in-place on GPU hidden states [rows, cols]:
+//   inv_rms_h = rsqrt(mean(h^2) + eps)
+//   inv_rms_k = rsqrt(mean(k_raw^2) + eps)
+//   gate      = sigmoid(dot(h * inv_rms_h * q_norm, k_raw * inv_rms_k * k_norm) * inv_sqrt_h)
+//   h        += gate * v_raw
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+__global__ void gemma4_engram_gate_f32(float* __restrict__ h_io,
+                                       const float* __restrict__ k_raw,
+                                       const float* __restrict__ v_raw,
+                                       const float* __restrict__ q_norm,
+                                       const float* __restrict__ k_norm,
+                                       uint32_t rows,
+                                       uint32_t cols,
+                                       float eps,
+                                       float inv_sqrt_h) {
+  const uint32_t row = blockIdx.x;
+  if (row >= rows) return;
+
+  float* hr = h_io + static_cast<size_t>(row) * cols;
+  const float* kr = k_raw + static_cast<size_t>(row) * cols;
+  const float* vr = v_raw + static_cast<size_t>(row) * cols;
+
+  float sum_h2 = 0.0f;
+  float sum_k2 = 0.0f;
+  for (uint32_t j = threadIdx.x; j < cols; j += blockDim.x) {
+    const float hv = hr[j];
+    const float kv = kr[j];
+    sum_h2 = fmaf(hv, hv, sum_h2);
+    sum_k2 = fmaf(kv, kv, sum_k2);
+  }
+  sum_h2 = block_reduce_sum(sum_h2);
+  __syncthreads();
+  sum_k2 = block_reduce_sum(sum_k2);
+
+  __shared__ float s_inv_rms_h;
+  __shared__ float s_inv_rms_k;
+  if (threadIdx.x == 0u) {
+    s_inv_rms_h = rsqrtf(sum_h2 / static_cast<float>(cols) + eps);
+    s_inv_rms_k = rsqrtf(sum_k2 / static_cast<float>(cols) + eps);
+  }
+  __syncthreads();
+
+  const float inv_rms_h = s_inv_rms_h;
+  const float inv_rms_k = s_inv_rms_k;
+  float dot = 0.0f;
+  for (uint32_t j = threadIdx.x; j < cols; j += blockDim.x) {
+    const float qh = hr[j] * inv_rms_h * q_norm[j];
+    const float ke = kr[j] * inv_rms_k * k_norm[j];
+    dot = fmaf(qh, ke, dot);
+  }
+  dot = block_reduce_sum(dot);
+
+  __shared__ float s_gate;
+  if (threadIdx.x == 0u) {
+    const float arg = fminf(fmaxf(-dot * inv_sqrt_h, -80.0f), 80.0f);
+    s_gate = 1.0f / (1.0f + expf(arg));
+  }
+  __syncthreads();
+
+  const float gate = s_gate;
+  for (uint32_t j = threadIdx.x; j < cols; j += blockDim.x) {
+    hr[j] = fmaf(gate, vr[j], hr[j]);
+  }
+}
+
 // Scaled / unscaled RMSNorm. mode: 0 = F32 weight, 1 = unscaled, 2 = BF16 weight.
 // Grid: (rows, 1, 1), Block: (256, 1, 1).
 __global__ void gemma4_rmsnorm_f32(const float* __restrict__ x,
