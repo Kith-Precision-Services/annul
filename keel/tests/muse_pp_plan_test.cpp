@@ -669,6 +669,16 @@ int main() {
     assert(pp_stages_can_admit_slot(asym_stages, 512, /*cur_slot_pos=*/256, /*reuse=*/false));
     // A single request exceeding Stage 0's entire 800 MiB pool alone -> fails fast (507).
     assert(pp_slot_exceeds_any_stage_limit(asym_stages, 200000));
+    // Burst admission: even when Stage 0 currently has 550 MiB resident (room for 1 slot),
+    // two already-admitted unbacked prefills (cur_pos=0) consume 240+ MiB -> MUST refuse
+    // over-admission so step_prefill_chunk never bursts into SSE OOM errors.
+    const std::array<PpStageKvBudget, 2> burst_stages = {{
+        {800 * mi, 550 * mi, 120 * mi, 4096},
+        {1000 * mi, 500 * mi, 100 * mi, 4096},
+    }};
+    assert(pp_stages_can_admit_slot(burst_stages, 512, 0, false));
+    const std::array<PpPendingPrefillKv, 2> pending_p = {{{0, 512}, {0, 512}}};
+    assert(!pp_stages_can_admit_slot(burst_stages, 512, 0, false, pending_p));
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",

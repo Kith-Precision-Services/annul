@@ -1215,7 +1215,11 @@ class MuseGlimmerEngine {
     return limit > 0u && estimate_slot_kv_bytes(clamped) > limit;
   }
 
-  [[nodiscard]] bool can_admit_slot_kv(int32_t slot_id, int32_t n_tokens, bool reuse) const noexcept {
+  [[nodiscard]] bool can_admit_slot_kv(
+      int32_t slot_id,
+      int32_t n_tokens,
+      bool reuse,
+      std::span<const muse_pp::PpPendingPrefillKv> pending_prefills = {}) const noexcept {
     if (n_tokens <= 0) return true;
     const int32_t clamped = std::min(n_tokens, opts_.max_ctx);
 #if ANNUL_MUSE_HAS_GPU
@@ -1233,7 +1237,8 @@ class MuseGlimmerEngine {
       const int32_t cur_pos = (slot_id >= 0 && static_cast<size_t>(slot_id) < slots_.size())
                                   ? slots_[static_cast<size_t>(slot_id)].pos
                                   : 0;
-      return muse_pp::pp_stages_can_admit_slot(std::span(stages).first(n), clamped, cur_pos, reuse);
+      return muse_pp::pp_stages_can_admit_slot(
+          std::span(stages).first(n), clamped, cur_pos, reuse, pending_prefills);
     }
 #endif
     const size_t pool_limit = kv_pool_limit_bytes();
@@ -1247,10 +1252,22 @@ class MuseGlimmerEngine {
 #else
     (void)slot_id;
 #endif
+    size_t pending_extra = 0u;
+    for (const auto& p : pending_prefills) {
+      if (p.need_tokens <= 0) continue;
+      const int32_t pc = std::min(p.need_tokens, opts_.max_ctx);
+      if (p.cur_pos <= 0) {
+        pending_extra += estimate_slot_kv_bytes(pc);
+      } else if (pc > p.cur_pos) {
+        const size_t w_p = estimate_slot_kv_bytes(pc);
+        const size_t c_p = estimate_slot_kv_bytes(p.cur_pos);
+        if (w_p > c_p) pending_extra += (w_p - c_p);
+      }
+    }
     const size_t add_bytes =
         reuse ? ((want_bytes > cur_slot_bytes) ? (want_bytes - cur_slot_bytes) : 0u) : want_bytes;
     const size_t freed_if_reset = reuse ? 0u : cur_slot_bytes;
-    const size_t cur_used = kv_resident_bytes();
+    const size_t cur_used = kv_resident_bytes() + pending_extra;
     const size_t base_used = (cur_used >= freed_if_reset) ? (cur_used - freed_if_reset) : 0u;
     return add_bytes <= pool_limit && base_used <= pool_limit - add_bytes;
   }

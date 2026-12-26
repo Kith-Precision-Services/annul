@@ -5177,9 +5177,18 @@ class MuseScheduler {
           snap_dirty_.store(true, std::memory_order_release);
           continue;
         }
+        std::vector<kps::keel::muse_pp::PpPendingPrefillKv> pending_prefills;
+        pending_prefills.reserve(slots_.size());
+        for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+          if (s == sid) continue;
+          const auto& sj = slots_[static_cast<size_t>(s)].job;
+          if (!sj || !sj->prefilling) continue;
+          const int32_t s_need = static_cast<int32_t>(sj->ptoks.size()) + (sj->req.max_tokens > 1 ? 1 : 0);
+          pending_prefills.push_back(kps::keel::muse_pp::PpPendingPrefillKv{engine_.slot_pos(s), s_need});
+        }
         bool pool_ready = false;
         while (true) {
-          if (engine_.can_admit_slot_kv(sid, required, reuse > 0)) {
+          if (engine_.can_admit_slot_kv(sid, required, reuse > 0, pending_prefills)) {
             pool_ready = true;
             break;
           }
@@ -5456,6 +5465,21 @@ class MuseScheduler {
         return true;
       }
       if (!ok) {
+        if (is_oom_error(gerr) && job->n_gen == 0 && active_job_count() > 1) {
+          engine_.reset_slot(best_sid);
+          release_slot(best_sid);
+          job->cached_toks = 0;
+          job->prefilling = false;
+          job->prefill_st = {};
+          {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            pending_.push_front(std::move(job));
+            q_left = pending_.size();
+          }
+          maybe_refresh_snapshots(q_left, /*force=*/true);
+          out_ok = false;
+          return true;
+        }
         fail_slot_job(best_sid, is_oom_error(gerr) ? 507 : 503, gerr);
         maybe_refresh_snapshots(q_left, /*force=*/true);
         out_ok = false;
