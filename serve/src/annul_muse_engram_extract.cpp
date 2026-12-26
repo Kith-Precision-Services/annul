@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "kps/keel/engram_hash.hpp"
+#include "kps/keel/gemma4_loader.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
 
 namespace fs = std::filesystem;
@@ -631,13 +632,113 @@ void compute_whiten_inv_std(
   std::cerr << "  inv_std(" << label << "): min=" << mn << " med=" << med << " max=" << mx << " cap=" << cap << "\n";
 }
 
+// Build top-K Hot-Token Collision Shield (`EngramHotTable`) from tokenized Nano sequences
+// using exact canonical UTF-8 6B and 12B windows (byte-identical to Rust `build_hot_collision_shield`).
+kps::keel::gemma4::EngramHotTable build_hot_shield_from_docs(
+    const Manifest& mf,
+    const std::vector<size_t>& doc_indices,
+    const kps::keel::gemma4::EngramPieceTable& piece_tbl,
+    size_t hot_per_scale,
+    size_t buckets,
+    uint64_t min_count = 2ULL) {
+  using namespace kps::keel::gemma4;
+  std::unordered_map<uint64_t, uint64_t> freq6;
+  std::unordered_map<uint64_t, uint64_t> freq12;
+  freq6.reserve(65536u);
+  freq12.reserve(65536u);
+
+  for (size_t doc_idx : doc_indices) {
+    const auto& doc = mf.docs[doc_idx];
+    EngramV3State st;
+    for (uint32_t tid : doc.nano_ids) {
+      const auto pv = piece_tbl.piece_bytes(tid);
+      if (pv.is_special) {
+        st.reset_special();
+        continue;
+      }
+      st.push_raw_bytes(pv.data, pv.len);
+      const size_t len = static_cast<size_t>(st.len);
+      if (len >= 2u) {
+        const size_t s6 = (len > 6u) ? (len - 6u) : 0u;
+        const uint64_t k6 = engram_v3_hash_bytes(st.buf.data() + s6, len - s6, kEngramV3Primes64[0]);
+        ++freq6[k6];
+      }
+      if (len >= 4u) {
+        const size_t s12 = (len > 12u) ? (len - 12u) : 0u;
+        const uint64_t k12 = engram_v3_hash_bytes(st.buf.data() + s12, len - s12, kEngramV3Primes64[1]);
+        ++freq12[k12];
+      }
+    }
+  }
+
+  const size_t cap = std::min(hot_per_scale, buckets);
+  auto select_top = [&](const std::unordered_map<uint64_t, uint64_t>& freq) {
+    std::vector<std::pair<uint64_t, uint64_t>> items;
+    items.reserve(freq.size());
+    for (const auto& [k, c] : freq) {
+      if (c >= min_count && k != kEngramV3HotPad) items.emplace_back(k, c);
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+      return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+    });
+    if (items.size() > cap) items.resize(cap);
+    std::vector<uint64_t> keys;
+    keys.reserve(items.size());
+    for (const auto& [k, _] : items) keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    return keys;
+  };
+
+  EngramHotTable hot;
+  hot.hot_6b = select_top(freq6);
+  hot.hot_12b = select_top(freq12);
+  return hot;
+}
+
+TensorBlob encode_hot_table_blob(const kps::keel::gemma4::EngramHotTable& hot) {
+  const size_t k_cap = std::max<size_t>({1u, hot.hot_6b.size(), hot.hot_12b.size()});
+  std::vector<int32_t> data(2u * k_cap * 2u, -1);
+  auto fill_row = [&](size_t row, const std::vector<uint64_t>& src) {
+    const size_t base = row * k_cap * 2u;
+    for (size_t i = 0u; i < src.size(); ++i) {
+      data[base + 2u * i] = static_cast<int32_t>(static_cast<uint32_t>(src[i] & 0xFFFFFFFFULL));
+      data[base + 2u * i + 1u] = static_cast<int32_t>(static_cast<uint32_t>(src[i] >> 32u));
+    }
+  };
+  fill_row(0u, hot.hot_6b);
+  fill_row(1u, hot.hot_12b);
+  TensorBlob b{};
+  b.name = "engram.hot_table";
+  b.dtype = "I32";
+  b.shape = {2, static_cast<int64_t>(k_cap), 2};
+  b.data.resize(data.size() * sizeof(int32_t));
+  std::memcpy(b.data.data(), data.data(), b.data.size());
+  return b;
+}
+
+TensorBlob encode_scalar_i32_blob(std::string name, int32_t val) {
+  TensorBlob b{};
+  b.name = std::move(name);
+  b.dtype = "I32";
+  b.shape = {1};
+  b.data.resize(sizeof(int32_t));
+  std::memcpy(b.data.data(), &val, sizeof(int32_t));
+  return b;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir, mixa_gguf, hsaco_path, manifest_path, canon_path, out_path, p1_cache_path;
+  std::string model_dir, mixa_gguf, hsaco_path, manifest_path, canon_path, nano_tok_path, out_path, p1_cache_path;
   std::string tap_spec = "15,31,43";
   std::string site_spec = "3,8,12";
+  bool site_explicit = false;
+  bool buckets_explicit = false;
+  int32_t engram_version = 2;
   int32_t buckets = 65536;
+  int32_t hot_per_scale = 16384;
+  int32_t full_dim = 1280;
+  int32_t slice_dim = 512;
   double shrink_k = 4.0;
   int32_t max_ctx = 4096;
   int32_t max_batch = 512;
@@ -662,10 +763,15 @@ int main(int argc, char** argv) {
     else if (a == "--hsaco") hsaco_path = need("--hsaco");
     else if (a == "--manifest") manifest_path = need("--manifest");
     else if (a == "--canon-id") canon_path = need("--canon-id");
+    else if (a == "--nano-tokenizer") nano_tok_path = need("--nano-tokenizer");
+    else if (a == "--engram-version") engram_version = std::stoi(need("--engram-version"));
+    else if (a == "--hot-per-scale") hot_per_scale = std::stoi(need("--hot-per-scale"));
+    else if (a == "--full-dim") full_dim = std::stoi(need("--full-dim"));
+    else if (a == "--slice-dim") slice_dim = std::stoi(need("--slice-dim"));
     else if (a == "--out") out_path = need("--out");
     else if (a == "--tap-layers") tap_spec = need("--tap-layers");
-    else if (a == "--engram-sites") site_spec = need("--engram-sites");
-    else if (a == "--buckets") buckets = std::stoi(need("--buckets"));
+    else if (a == "--engram-sites") { site_spec = need("--engram-sites"); site_explicit = true; }
+    else if (a == "--buckets") { buckets = std::stoi(need("--buckets")); buckets_explicit = true; }
     else if (a == "--shrink-k") shrink_k = std::stod(need("--shrink-k"));
     else if (a == "--max-ctx") max_ctx = std::stoi(need("--max-ctx"));
     else if (a == "--max-batch") max_batch = std::stoi(need("--max-batch"));
@@ -682,12 +788,28 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (engram_version != 2 && engram_version != 3) {
+    std::cerr << "--engram-version must be 2 or 3\n";
+    return 2;
+  }
+  if (engram_version == 3) {
+    if (!site_explicit) site_spec = "2,8,13";
+    if (!buckets_explicit) buckets = 32768;
+    if ((full_dim % 8) != 0 || full_dim < 512 || (slice_dim != 256 && slice_dim != 512 && slice_dim != 1280) || slice_dim > full_dim) {
+      std::cerr << "engram.v3 requires --full-dim multiple of 8 (>=512) and --slice-dim in {256, 512, 1280} <= full-dim\n";
+      return 2;
+    }
+  }
+
   if (model_dir.empty() || mixa_gguf.empty() || hsaco_path.empty() ||
-      manifest_path.empty() || canon_path.empty() || out_path.empty()) {
+      manifest_path.empty() || out_path.empty() ||
+      (engram_version == 2 && canon_path.empty()) ||
+      (engram_version == 3 && nano_tok_path.empty())) {
     std::cerr << "usage: annul_muse_engram_extract --model DIR --mixa-gguf FILE --hsaco FILE "
-                 "--manifest FILE --canon-id FILE --out FILE [--tap-layers 15,31,43] "
-                 "[--engram-sites 3,8,12] [--buckets 65536] [--shrink-k 4.0] [--max-pairs N] "
-                 "[--svd-pairs N] [--max-gen-samples 12288] [--power-iters 4] [--threads N]\n";
+                 "--manifest FILE [--engram-version 2 --canon-id FILE | --engram-version 3 --nano-tokenizer FILE] "
+                 "--out FILE [--tap-layers 15,31,43] [--engram-sites 2,8,13] [--buckets 32768] "
+                 "[--hot-per-scale 16384] [--full-dim 1280] [--slice-dim 512] [--shrink-k 4.0] "
+                 "[--max-pairs N] [--svd-pairs N] [--max-gen-samples 12288] [--power-iters 4] [--threads N]\n";
     return 2;
   }
 
@@ -706,9 +828,24 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::vector<int32_t> canon_id;
-  if (!load_canon_id(canon_path, canon_id, err)) {
-    std::cerr << "canon_id load failed: " << err << "\n";
-    return 1;
+  kps::keel::gemma4::EngramPieceTable nano_piece_tbl;
+  if (engram_version == 2) {
+    if (!load_canon_id(canon_path, canon_id, err)) {
+      std::cerr << "canon_id load failed: " << err << "\n";
+      return 1;
+    }
+  } else {
+    kps::keel::gemma4::Gemma4SpecialTokens dummy_toks{};
+    kps::keel::TokenizerTable nano_tok{};
+    if (!kps::keel::gemma4::load_gemma4_tokenizer_json(nano_tok_path, dummy_toks, nano_tok, err)) {
+      std::cerr << "nano tokenizer load failed (" << nano_tok_path << "): " << err << "\n";
+      return 1;
+    }
+    nano_piece_tbl = kps::keel::gemma4::EngramPieceTable::from_tokenizer_table(nano_tok);
+    if (nano_piece_tbl.empty()) {
+      std::cerr << "nano tokenizer produced empty EngramPieceTable\n";
+      return 1;
+    }
   }
 
   // Select pairs and singletons.
@@ -736,9 +873,10 @@ int main(int argc, char** argv) {
   }
 
   const size_t use_singletons = include_singletons ? mf.n_singletons : 0u;
-  std::cerr << "[muse-engram] manifest pairs=" << mf.n_pairs << " use_pairs=" << use_pairs
-            << " svd_pairs=" << svd_pair_indices.size() << " singletons=" << use_singletons
-            << " canon_len=" << canon_id.size() << " threads=" << n_threads << "\n";
+  std::cerr << "[muse-engram] v" << engram_version << " manifest pairs=" << mf.n_pairs
+            << " use_pairs=" << use_pairs << " svd_pairs=" << svd_pair_indices.size()
+            << " singletons=" << use_singletons << " sites=[" << site_spec
+            << "] buckets=" << buckets << " threads=" << n_threads << "\n";
 
   // Initialize MuseGlimmerEngine on gfx1151 with MixA/FITQ2.
   kps::keel::MuseInitOptions opts{};
@@ -1091,6 +1229,295 @@ int main(int argc, char** argv) {
     p1_cache_ofs.close();
     std::cerr << "[pass1] cached " << p1_cache_offsets.size() << " docs to " << p1_cache_path
               << " (" << (fs::file_size(p1_cache_path) / (1024 * 1024)) << " MiB)\n";
+  }
+
+  // ================ Engram v3: Hot Shield + Matryoshka [256 | 512 | 1280] SVD + Surprise Sketch ================
+  if (engram_version == 3) {
+    const int32_t v3_heads = kps::keel::gemma4::kEngramV3Heads;  // 8
+    const int32_t full_hd = full_dim / v3_heads;                  // 160
+    const size_t n_gen = static_cast<size_t>(gen_res_filled);
+
+    const auto hot_tbl = build_hot_shield_from_docs(
+        mf, p2_doc_indices, nano_piece_tbl,
+        static_cast<size_t>(hot_per_scale), static_cast<size_t>(buckets));
+    std::cerr << "[v3-hot] hot_6b=" << hot_tbl.hot_6b.size()
+              << " hot_12b=" << hot_tbl.hot_12b.size() << "\n";
+
+    struct V3SiteBasis {
+      std::vector<float> mean_gen;
+      double mean_centered_norm = 1.0;
+      SvdBasis q_mat;  // [full_hd, D] sorted strictly by descending singular value!
+    };
+    std::vector<V3SiteBasis> v3_bases(static_cast<size_t>(n_taps));
+    for (int32_t ti = 0; ti < n_taps; ++ti) {
+      auto& vb = v3_bases[ti];
+      const size_t n_delta = delta_norm_stats[ti].size();
+      vb.mean_gen.assign(static_cast<size_t>(D), 0.0f);
+      for (int32_t d = 0; d < D; ++d) {
+        vb.mean_gen[d] = static_cast<float>(gen_sum[ti][d] / std::max<uint64_t>(1u, gen_total_seen));
+      }
+      // Build combined matrix [2*n_delta + n_gen, D] (contrastive deltas weighted sqrt(2)x + centered unit-norm gen)
+      // so a single strictly descending singular-value basis Q_mat [full_hd, D] spans both decision & lexical subspaces!
+      const size_t n_comb = n_delta + n_gen;
+      std::vector<float> comb(n_comb * static_cast<size_t>(D), 0.0f);
+      const float cf_boost = 1.41421356f;
+      for (size_t i = 0; i < n_delta; ++i) {
+        const float* src = delta_vecs[ti].data() + i * static_cast<size_t>(D);
+        float* dst = comb.data() + i * static_cast<size_t>(D);
+        for (int32_t d = 0; d < D; ++d) dst[d] = src[d] * cf_boost;
+      }
+      delta_vecs[ti].clear();
+      delta_vecs[ti].shrink_to_fit();
+
+      double sum_cnorm = 0.0;
+      size_t cnt_cnorm = 0;
+      for (size_t i = 0; i < n_gen; ++i) {
+        const float* src = gen_res[ti].data() + i * static_cast<size_t>(D);
+        float* dst = comb.data() + (n_delta + i) * static_cast<size_t>(D);
+        double ss = 0.0;
+        for (int32_t d = 0; d < D; ++d) {
+          const float v = src[d] - vb.mean_gen[d];
+          dst[d] = v;
+          ss += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const double nrm = std::sqrt(ss);
+        if (nrm > 1e-8) {
+          sum_cnorm += nrm;
+          ++cnt_cnorm;
+          const float inv = static_cast<float>(1.0 / nrm);
+          for (int32_t d = 0; d < D; ++d) dst[d] *= inv;
+        }
+      }
+      vb.mean_centered_norm = (cnt_cnorm > 0) ? (sum_cnorm / static_cast<double>(cnt_cnorm)) : 1.0;
+      gen_res[ti].clear();
+      gen_res[ti].shrink_to_fit();
+
+      vb.q_mat = fit_randomized_svd(
+          comb.data(), n_comb, static_cast<size_t>(D),
+          static_cast<size_t>(full_hd), 24u, power_iters,
+          0xE3002026ULL ^ static_cast<uint64_t>(tap_layers[ti]), static_cast<size_t>(n_threads));
+      vb.q_mat.Q_f64.clear();
+      vb.q_mat.Q_f64.shrink_to_fit();
+      std::cerr << "[v3-svd] site engram.l" << engram_sites[ti]
+                << " sv=[" << vb.q_mat.singular_values[0] << ", " << vb.q_mat.singular_values[31]
+                << ", " << vb.q_mat.singular_values[63] << ", " << vb.q_mat.singular_values[full_hd - 1]
+                << "] orth=" << vb.q_mat.max_orth_err << "\n";
+    }
+
+    std::ifstream p1_cache_ifs_v3;
+    if (!p1_cache_path.empty()) {
+      p1_cache_ifs_v3.open(p1_cache_path, std::ios::binary);
+      if (!p1_cache_ifs_v3) {
+        std::cerr << "failed to reopen --p1-cache for read: " << p1_cache_path << "\n";
+        return 1;
+      }
+    }
+
+    const size_t rows_v3 = static_cast<size_t>(v3_heads) * static_cast<size_t>(buckets);
+    std::vector<std::vector<double>> v3_sum(
+        static_cast<size_t>(n_taps), std::vector<double>(rows_v3 * static_cast<size_t>(full_hd), 0.0));
+    std::vector<std::vector<double>> v3_w(
+        static_cast<size_t>(n_taps), std::vector<double>(rows_v3, 0.0));
+    std::vector<std::vector<uint32_t>> v3_cnt(
+        static_cast<size_t>(n_taps), std::vector<uint32_t>(rows_v3, 0u));
+
+    std::vector<float> pooled_v3;
+    const auto t_p2_v3 = std::chrono::steady_clock::now();
+    int64_t p2_muse_toks_v3 = 0, p2_gpu_toks_v3 = 0, p2_nano_pos_v3 = 0;
+    uint64_t skipped_low_w = 0, clipped_high_w = 0;
+
+    for (size_t di = 0; di < p2_doc_indices.size(); ++di) {
+      const size_t doc_idx = p2_doc_indices[di];
+      const auto& doc = mf.docs[doc_idx];
+      const auto it_c = p1_cache_offsets.find(doc_idx);
+      if (it_c != p1_cache_offsets.end()) {
+        const size_t n_nano = doc.nano_ids.size();
+        pooled_v3.assign(static_cast<size_t>(n_taps) * n_nano * static_cast<size_t>(D), 0.0f);
+        p1_cache_ifs_v3.seekg(static_cast<std::streamoff>(it_c->second), std::ios::beg);
+        uint32_t n_saved = 0;
+        if (!read_exact(p1_cache_ifs_v3, &n_saved, 1)) return 1;
+        for (uint32_t s = 0; s < n_saved; ++s) {
+          uint32_t p32 = 0;
+          if (!read_exact(p1_cache_ifs_v3, &p32, 1) ||
+              !read_exact(p1_cache_ifs_v3, p1_bf16_row.data(), p1_bf16_row.size())) return 1;
+          for (int32_t ti = 0; ti < n_taps; ++ti) {
+            const uint16_t* src = p1_bf16_row.data() + static_cast<size_t>(ti) * static_cast<size_t>(D);
+            float* dst = pooled_v3.data() + (static_cast<size_t>(ti) * n_nano + p32) * static_cast<size_t>(D);
+            for (int32_t d = 0; d < D; ++d) dst[d] = bf16_to_f32(src[d]);
+          }
+        }
+      } else {
+        if (!run_and_pool_doc(engine, doc, tap_layers, muse_buf, pooled_v3, err)) {
+          std::cerr << "pass2 v3 doc " << doc_idx << " failed: " << err << "\n";
+          return 1;
+        }
+        p2_gpu_toks_v3 += static_cast<int64_t>(doc.muse_ids.size());
+      }
+      p2_muse_toks_v3 += static_cast<int64_t>(doc.muse_ids.size());
+
+      const size_t n_nano = doc.nano_ids.size();
+      const auto row_ids = kps::keel::gemma4::compute_engram_v3_buckets(
+          doc.nano_ids.data(), n_nano, nano_piece_tbl, hot_tbl, static_cast<size_t>(buckets));
+
+      std::vector<float> proj_all(static_cast<size_t>(n_taps) * n_nano * static_cast<size_t>(full_hd), 0.0f);
+      std::vector<double> w_all(static_cast<size_t>(n_taps) * n_nano, 0.0);
+
+      parallel_for(n_nano, static_cast<size_t>(n_threads), [&](size_t, size_t lo, size_t hi) {
+        std::vector<float> h_hat(static_cast<size_t>(D));
+        for (size_t pos = lo; pos < hi; ++pos) {
+          if (!doc.has_edge[pos]) continue;
+          for (int32_t ti = 0; ti < n_taps; ++ti) {
+            const auto& vb = v3_bases[ti];
+            const float* src = pooled_v3.data() + (static_cast<size_t>(ti) * n_nano + pos) * static_cast<size_t>(D);
+            double ss = 0.0;
+            for (int32_t d = 0; d < D; ++d) {
+              const float v = src[d] - vb.mean_gen[d];
+              h_hat[d] = v;
+              ss += static_cast<double>(v) * static_cast<double>(v);
+            }
+            const double nrm = std::sqrt(ss);
+            if (!std::isfinite(nrm) || nrm < 1e-8) continue;
+            // Surprise weight: deviation energy relative to mean centered state norm
+            const double rel = nrm / std::max(1e-6, vb.mean_centered_norm);
+            const double surprise = rel * rel;
+            w_all[static_cast<size_t>(ti) * n_nano + pos] = surprise;
+            const float inv = static_cast<float>(1.0 / nrm);
+            for (int32_t d = 0; d < D; ++d) h_hat[d] *= inv;
+            float* dst = proj_all.data() + (static_cast<size_t>(ti) * n_nano + pos) * static_cast<size_t>(full_hd);
+            for (int32_t c = 0; c < full_hd; ++c) {
+              const float* qc = vb.q_mat.Q.data() + static_cast<size_t>(c) * static_cast<size_t>(D);
+              float acc = 0.0f;
+              for (int32_t d = 0; d < D; ++d) acc += h_hat[d] * qc[d];
+              dst[c] = acc;
+            }
+          }
+        }
+      });
+
+      for (size_t pos = 0; pos < n_nano; ++pos) {
+        if (!doc.has_edge[pos]) continue;
+        const uint32_t* b8 = row_ids.data() + pos * static_cast<size_t>(v3_heads);
+        bool any_bucket = false;
+        for (int h = 0; h < v3_heads; ++h) {
+          if (b8[h] != kps::keel::gemma4::kEngramV3ZeroMask) { any_bucket = true; break; }
+        }
+        if (!any_bucket) continue;
+        ++p2_nano_pos_v3;
+        for (int32_t ti = 0; ti < n_taps; ++ti) {
+          double w = w_all[static_cast<size_t>(ti) * n_nano + pos];
+          if (!std::isfinite(w) || w < 1e-3) {
+            ++skipped_low_w;
+            continue;
+          }
+          if (w > 10.0) {
+            w = 10.0;
+            ++clipped_high_w;
+          }
+          const float* pr = proj_all.data() + (static_cast<size_t>(ti) * n_nano + pos) * static_cast<size_t>(full_hd);
+          for (int h = 0; h < v3_heads; ++h) {
+            const uint32_t r = b8[h];
+            if (r == kps::keel::gemma4::kEngramV3ZeroMask || r >= rows_v3) continue;
+            v3_w[ti][r] += w;
+            v3_cnt[ti][r] += 1u;
+            double* srow = v3_sum[ti].data() + static_cast<size_t>(r) * static_cast<size_t>(full_hd);
+            for (int32_t c = 0; c < full_hd; ++c) {
+              srow[c] += w * static_cast<double>(pr[c]);
+            }
+          }
+        }
+      }
+      if ((di + 1) % 50 == 0 || di + 1 == p2_doc_indices.size()) {
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p2_v3).count();
+        std::cerr << "[pass2-v3] doc=" << (di + 1) << "/" << p2_doc_indices.size()
+                  << " muse_toks=" << p2_muse_toks_v3 << " gpu_toks=" << p2_gpu_toks_v3
+                  << " dt=" << dt << "s\n";
+      }
+    }
+
+    if (p1_cache_ifs_v3.is_open()) {
+      p1_cache_ifs_v3.close();
+      std::error_code ec;
+      fs::remove(p1_cache_path, ec);
+    }
+
+    std::vector<TensorBlob> blobs;
+    blobs.push_back(encode_scalar_i32_blob("engram.version", 3));
+    blobs.push_back(encode_scalar_i32_blob("engram.slice_dim", slice_dim));
+    blobs.push_back(encode_hot_table_blob(hot_tbl));
+
+    for (int32_t ti = 0; ti < n_taps; ++ti) {
+      // Single scalar global RMS normalization preserves strict descending singular-value
+      // Matryoshka [32 | 64 | 160] prefix energy ordering while keeping row RMS O(1)!
+      double raw_sq = 0.0;
+      size_t filled_rows = 0;
+      for (size_t r = 0; r < rows_v3; ++r) {
+        if (v3_cnt[ti][r] == 0u) continue;
+        ++filled_rows;
+        const double denom = v3_w[ti][r] + shrink_k;
+        const double* srow = v3_sum[ti].data() + r * static_cast<size_t>(full_hd);
+        for (int32_t c = 0; c < full_hd; ++c) {
+          const double v = srow[c] / denom;
+          raw_sq += v * v;
+        }
+      }
+      const double raw_rms = std::sqrt(raw_sq / std::max<size_t>(1u, filled_rows * static_cast<size_t>(full_hd)));
+      const double g_scale = (raw_rms > 1e-8) ? std::min(50.0, 1.0 / raw_rms) : 1.0;
+
+      std::vector<uint16_t> bf16_tbl(rows_v3 * static_cast<size_t>(full_hd), 0u);
+      for (size_t r = 0; r < rows_v3; ++r) {
+        if (v3_cnt[ti][r] == 0u) continue;
+        const double denom = v3_w[ti][r] + shrink_k;
+        const double* srow = v3_sum[ti].data() + r * static_cast<size_t>(full_hd);
+        uint16_t* drow = bf16_tbl.data() + r * static_cast<size_t>(full_hd);
+        for (int32_t c = 0; c < full_hd; ++c) {
+          const float fv = static_cast<float>((srow[c] / denom) * g_scale);
+          drow[c] = std::isfinite(fv) ? f32_to_bf16(fv) : 0u;
+        }
+      }
+      std::cerr << "[v3-finalize] engram.l" << engram_sites[ti] << ".table: filled="
+                << filled_rows << "/" << rows_v3 << " (" << (100.0 * filled_rows / rows_v3)
+                << "%) scale=" << g_scale << " skipped_low=" << skipped_low_w
+                << " clipped_high=" << clipped_high_w << "\n";
+
+      TensorBlob tb{};
+      tb.name = "engram.l" + std::to_string(engram_sites[ti]) + ".table";
+      tb.dtype = "BF16";
+      tb.shape = {static_cast<int64_t>(rows_v3), full_hd};
+      tb.data.resize(bf16_tbl.size() * sizeof(uint16_t));
+      std::memcpy(tb.data.data(), bf16_tbl.data(), tb.data.size());
+      blobs.push_back(std::move(tb));
+    }
+
+    std::ostringstream meta;
+    meta << "{\"schema\":\"nano.engram.v3\""
+         << ",\"engram_version\":\"3\""
+         << ",\"sites\":\"[" << site_spec << "]\""
+         << ",\"muse_layers\":\"[" << tap_spec << "]\""
+         << ",\"buckets\":\"" << buckets << "\""
+         << ",\"heads\":\"" << v3_heads << "\""
+         << ",\"head_dim\":\"" << full_hd << "\""
+         << ",\"full_dim\":\"" << full_dim << "\""
+         << ",\"slice_dim\":\"" << slice_dim << "\""
+         << ",\"matryoshka_prefixes\":\"[256,512,1280]\""
+         << ",\"hot_6b\":\"" << hot_tbl.hot_6b.size() << "\""
+         << ",\"hot_12b\":\"" << hot_tbl.hot_12b.size() << "\""
+         << ",\"shrink_k\":\"" << shrink_k << "\""
+         << ",\"teachers\":\"muse-glimmer-1.5-30b-fitq2\"}";
+
+    if (!write_safetensors_atomic(out_path, meta.str(), blobs, err)) {
+      std::cerr << "write failed: " << err << "\n";
+      return 1;
+    }
+    const double total_p2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p2_v3).count();
+    std::cout << "{\"ok\":true,\"schema\":\"nano.engram.v3\",\"out\":\"" << out_path
+              << "\",\"bytes\":" << fs::file_size(out_path)
+              << ",\"sites\":[" << site_spec << "],\"buckets\":" << buckets
+              << ",\"full_dim\":" << full_dim << ",\"slice_dim\":" << slice_dim
+              << ",\"hot_6b\":" << hot_tbl.hot_6b.size() << ",\"hot_12b\":" << hot_tbl.hot_12b.size()
+              << ",\"muse_tokens\":" << p2_muse_toks_v3 << ",\"nano_positions\":" << p2_nano_pos_v3
+              << ",\"skipped_low_w\":" << skipped_low_w << ",\"clipped_high_w\":" << clipped_high_w
+              << ",\"pass2_s\":" << total_p2 << "}\n";
+    return 0;
   }
 
   std::ifstream p1_cache_ifs;

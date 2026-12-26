@@ -163,6 +163,10 @@ struct Gemma4ArchConfig {
   Gemma4UpperLoopConfig upper_loop{};
   Gemma4SpecialTokens tokens{};
 
+  int32_t engram_version = 0;
+  int32_t engram_slice_dim = 0;
+  std::vector<int32_t> engram_layers;
+
   [[nodiscard]] int32_t first_kv_shared_layer() const noexcept {
     return num_hidden_layers - num_kv_shared_layers;
   }

@@ -1899,7 +1899,7 @@ class MuseGlimmerEngine {
                        const float* data, std::string& err)> on_chunk{};
   };
 
-#if ANNUL_MUSE_HAS_GPU && defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if ANNUL_MUSE_HAS_GPU
   // Prefills `tokens` through slot 0 with n_logit_rows=0 (skipping the LM head) and streams
   // F32 post-FFN residual hidden states at `tap.tap_layers` to `tap.on_chunk`. Zero overhead
   // when unused (`tc_active_` remains null).
@@ -1972,6 +1972,14 @@ class MuseGlimmerEngine {
       pos += chunk;
     }
     return true;
+  }
+#else
+  bool capture_prefill_layer_taps(
+      std::span<const int32_t>,
+      const PrefillLayerTap&,
+      std::string& err) {
+    err = "MuseGlimmerEngine: capture_prefill_layer_taps requires a GPU backend";
+    return false;
   }
 #endif
 
