@@ -1637,7 +1637,7 @@ int test_metal_pr221_crown_loop_parity() {
     auto b_bias = alloc_copy(bias.data(), bias.size() * 4u);
 
     auto run_q8_case = [&](const char* label, const cm::MetalKernelInfo* ki,
-                           int32_t M, int32_t tile_m, uint32_t bx, bool is_bf16, int32_t add_res, bool use_bias) -> int {
+                           int32_t M, int32_t tile_m, int32_t tile_n, uint32_t bx, bool is_bf16, int32_t add_res, bool use_bias) -> int {
       std::vector<float> xf(size_t(M) * K), y_init(size_t(M) * N), ref(size_t(M) * N);
       std::vector<uint16_t> x_enc(size_t(M) * K);
       for (size_t i = 0; i < xf.size(); ++i) {
@@ -1661,7 +1661,7 @@ int test_metal_pr221_crown_loop_parity() {
       }
       auto b_x = alloc_copy(x_enc.data(), x_enc.size() * 2u);
       auto b_y = alloc_copy(y_init.data(), y_init.size() * 4u);
-      const uint32_t gx = uint32_t((N + 63) / 64);
+      const uint32_t gx = uint32_t((N + tile_n - 1) / tile_n);
       const uint32_t gy = uint32_t((M + tile_m - 1) / tile_m);
       if (!is_bf16) {
         Q8M16Args args{b_wqs.gpu_addr, b_wd.gpu_addr, nblk, b_x.gpu_addr, b_y.gpu_addr, M, N, K, add_res};
@@ -1680,15 +1680,239 @@ int test_metal_pr221_crown_loop_parity() {
       dev.free_shared(b_x); dev.free_shared(b_y);
       return 0;
     };
-    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 1, 16, 128, false, 0, false) == 0);
-    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 13, 16, 128, false, 0, false) == 0);
-    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 16, 16, 128, false, 1, false) == 0);
-    CHECK(run_q8_case("q8_0_mpp_i8_m32", k_q8_m32, 29, 32, 128, true, 0, true) == 0);
-    CHECK(run_q8_case("q8_0_mpp_i8_m64", k_q8_m64, 53, 64, 128, true, 1, true) == 0);
-    CHECK(run_q8_case("q8_0_mpp_i8_m128x64", k_q8_m128, 137, 128, 256, true, 0, true) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 1, 16, 64, 128, false, 0, false) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 13, 16, 64, 128, false, 0, false) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 16, 16, 64, 128, false, 1, false) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m32", k_q8_m32, 29, 32, 64, 128, true, 0, true) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m64", k_q8_m64, 53, 64, 64, 128, true, 1, true) == 0);
+    CHECK(run_q8_case("q8_0_mpp_i8_m128x64", k_q8_m128, 137, 128, 64, 256, true, 0, true) == 0);
     dev.free_shared(b_wqs); dev.free_shared(b_wd); dev.free_shared(b_bias);
   } else {
     std::printf("[SKIP] Metal 4.1 MPP k_muse_q8_0_mpp_i8_* unavailable on this GPU/MSL\n");
+  }
+
+  // --- 4. Metal 4.1 MPP FITQ2 (m8/m16/m32) hoisted m_idx parity ---
+  const auto* k_fq_m8 = try_resolve("k_muse_fitq2_mpp_i8_tg_m8");
+  const auto* k_fq_m16 = try_resolve("k_muse_fitq2_mpp_i8_tg_m16");
+  const auto* k_fq_m32 = try_resolve("k_muse_fitq2_mpp_i8_tg_m32");
+  if (k_fq_m8 && k_fq_m16 && k_fq_m32) {
+    struct Fitq2Args {
+      uint64_t tiles, s_eff, x_q8, x_ds, y_out;
+      int32_t M, N, K_pad, dst_col_off, dst_stride, code_id, add_mode;
+    };
+    const int32_t N = 128, K_pad = 512;
+    for (int32_t cid : {0, 3}) {
+      std::vector<uint32_t> tiles;
+      std::vector<float> s_eff, w_ref;
+      build_fitq2_mat(N, K_pad, cid, tiles, s_eff, w_ref);
+      auto b_t = alloc_copy(tiles.data(), tiles.size() * 4u);
+      auto b_se = alloc_copy(s_eff.data(), s_eff.size() * 4u);
+      for (int32_t tc = 0; tc < 3; ++tc) {
+        const int32_t M = (tc == 0) ? 7 : ((tc == 1) ? 15 : 31);
+        const cm::MetalKernelInfo* ki = (tc == 0) ? k_fq_m8 : ((tc == 1) ? k_fq_m16 : k_fq_m32);
+        std::vector<float> xf(size_t(M) * K_pad), y0(size_t(M) * N), ref(size_t(M) * N);
+        for (float& v : xf) v = rand_f(0.7f);
+        for (float& v : y0) v = rand_f(0.2f);
+        std::vector<int8_t> x_q8;
+        std::vector<float> x_ds;
+        quant_x_host(xf, M, K_pad, x_q8, x_ds);
+        const auto xd = fitq2_deq_x(x_q8, x_ds, M, K_pad);
+        const int32_t add_mode = (tc == 1) ? 1 : 0;
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < K_pad; ++k) acc += double(xd[m * K_pad + k]) * double(w_ref[n * K_pad + k]);
+            ref[m * N + n] = float((add_mode ? double(y0[m * N + n]) : 0.0) + acc);
+          }
+        }
+        auto b_xq = alloc_copy(x_q8.data(), x_q8.size());
+        auto b_xd = alloc_copy(x_ds.data(), x_ds.size() * 4u);
+        auto b_y = alloc_copy(y0.data(), y0.size() * 4u);
+        Fitq2Args fa{b_t.gpu_addr, b_se.gpu_addr, b_xq.gpu_addr, b_xd.gpu_addr, b_y.gpu_addr,
+                     M, N, K_pad, 0, N, cid, add_mode};
+        CHECK(run_k(ki, &fa, sizeof(fa), uint32_t((N + 63) / 64), 1, 1, 128));
+        std::vector<float> got(ref.size());
+        std::memcpy(got.data(), b_y.host_ptr, got.size() * 4u);
+        const double cs = cos_sim(got, ref);
+        CHECK(cs > 0.99999);
+        std::printf("[PASS] Metal 4.1 MPP fitq2_mpp_i8_tg cid=%d M=%d add=%d cos=%.6f\n",
+                    cid, M, add_mode, cs);
+        dev.free_shared(b_xq); dev.free_shared(b_xd); dev.free_shared(b_y);
+      }
+      dev.free_shared(b_t); dev.free_shared(b_se);
+    }
+  }
+
+  // --- 5. Metal 4.1 MPP Shared-KV Tree Attention (FP16/TQ4/TQ8K, paged+SWA, splits=1/4/8, 64/2k/15.5k) ---
+  const auto* k_ts_f16 = must_resolve("k_muse_gqa16_tree_shared");
+  const auto* k_ts_tq4 = must_resolve("k_muse_gqa16_tree_shared_tq4");
+  const auto* k_ts_tq8 = must_resolve("k_muse_gqa16_tree_shared_tq8k");
+  const auto* k_red_meta = must_resolve("k_muse_gqa16_flash_reduce_gate_meta");
+  const auto* k_ts_mpp_f16 = try_resolve("k_muse_gqa16_tree_shared_mpp");
+  const auto* k_ts_mpp_tq4 = try_resolve("k_muse_gqa16_tree_shared_mpp_tq4");
+  const auto* k_ts_mpp_tq8 = try_resolve("k_muse_gqa16_tree_shared_mpp_tq8k");
+  if (k_ts_mpp_f16 && k_ts_mpp_tq4 && k_ts_mpp_tq8) {
+    struct TreeArgsF16 {
+      uint64_t qkvg, kc, vc, skp, svp, drope, dbase, dmask, drbp, drto, drtl, dns;
+      uint64_t out_f32, out_f16, out_bf16, op, mp, lp;
+      int32_t pos0, M, n_heads, n_kv, hd, swa_win, swa_cap, n_splits, is_bidir, full_page_toks;
+    };
+    struct TreeArgsTq {
+      uint64_t qkvg, kc, vc, skp, svp, drope, dbase, dmask, drbp, drto, drtl, dns;
+      uint64_t out_f32, out_f16, out_bf16, op, mp, lp;
+      int32_t pos0, M, n_heads, n_kv, hd, swa_win, swa_cap, tq4_rb, n_splits, is_bidir, full_page_toks, salt_layer;
+    };
+    struct RedMetaArgs {
+      uint64_t qkvg, op, mp, lp, dns, out_f32, out_f16, out_bf16;
+      int32_t M, n_heads, n_kv, hd, n_splits, is_tq4, salt_layer;
+    };
+    auto check_tree = [&](const char* lbl, int mode_fmt, int32_t pos0, int32_t M,
+                          int32_t swa_win, int32_t swa_cap, int32_t page_toks,
+                          int32_t n_splits, bool bench_time) -> int {
+      const int32_t n_heads = 32, n_kv = 2, hd = 128;
+      const int32_t qdim = n_heads * hd, kvdim = n_kv * hd, stride = 2 * qdim + 2 * kvdim;
+      const int32_t tq4_rb = (n_kv * 66 + 15) & ~15;
+      const int32_t tq8_rb = (n_kv * 130 + 15) & ~15;
+      const int32_t k_rb = (mode_fmt == 2) ? tq8_rb : tq4_rb;
+      const int32_t total_kv = pos0 + M;
+      const int32_t kv_rows_phys = (swa_cap > 0) ? swa_cap : total_kv;
+      std::vector<float> qkvg(size_t(M) * stride);
+      for (float& v : qkvg) v = rand_f(0.45f);
+      std::vector<int32_t> rope_pos(M);
+      std::vector<uint64_t> mask64(M, 0ull);
+      for (int32_t m = 0; m < M; ++m) {
+        const int32_t parent = (m == 0) ? -1 : ((m < 8) ? (m - 1) : ((m - 1) / 3));
+        rope_pos[m] = (parent < 0) ? pos0 : (rope_pos[parent] + 1);
+        mask64[m] = (1ull << uint64_t(m)) | ((parent >= 0) ? mask64[parent] : 0ull);
+      }
+      int32_t base_v = pos0, ns_v = n_splits;
+      auto b_qkvg = alloc_copy(qkvg.data(), qkvg.size() * 4u);
+      auto b_rope = alloc_copy(rope_pos.data(), rope_pos.size() * 4u);
+      auto b_base = alloc_copy(&base_v, 4u);
+      auto b_mask = alloc_copy(mask64.data(), mask64.size() * 8u);
+      auto b_ns = alloc_copy(&ns_v, 4u);
+
+      std::vector<cm::MetalUmaAlloc> pages_k, pages_v;
+      cm::MetalUmaAlloc b_kc{}, b_vc{};
+      if (mode_fmt == 0) {
+        std::vector<uint16_t> kf(size_t(kv_rows_phys) * kvdim), vf(size_t(kv_rows_phys) * kvdim);
+        for (size_t i = 0; i < kf.size(); ++i) {
+          kf[i] = f32_to_f16(rand_f(0.4f));
+          vf[i] = f32_to_f16(rand_f(0.4f));
+        }
+        b_kc = alloc_copy(kf.data(), kf.size() * 2u);
+        b_vc = alloc_copy(vf.data(), vf.size() * 2u);
+      } else {
+        const int32_t n_pages = (page_toks > 0) ? ((total_kv + page_toks - 1) / page_toks) : 1;
+        std::vector<uint64_t> kpt(n_pages), vpt(n_pages);
+        for (int32_t p = 0; p < n_pages; ++p) {
+          const int32_t rows = (page_toks > 0) ? page_toks : kv_rows_phys;
+          std::vector<uint8_t> kp(size_t(rows) * k_rb), vp(size_t(rows) * tq4_rb);
+          for (int32_t t = 0; t < rows; ++t) {
+            for (int32_t h = 0; h < n_kv; ++h) {
+              if (mode_fmt == 2) {
+                for (int32_t d = 0; d < 128; ++d)
+                  kp[size_t(t) * k_rb + h * 128 + d] = uint8_t(int8_t(std::clamp(int(rand_f(50.0f)), -127, 127)));
+                const uint16_t ksc = f32_to_f16(0.015f);
+                std::memcpy(kp.data() + size_t(t) * k_rb + n_kv * 128 + h * 2, &ksc, 2u);
+              } else {
+                for (int32_t b = 0; b < 64; ++b) kp[size_t(t) * k_rb + h * 64 + b] = uint8_t(rng.next_u64() & 0xFFu);
+                const uint16_t ksc = f32_to_f16(0.18f);
+                std::memcpy(kp.data() + size_t(t) * k_rb + n_kv * 64 + h * 2, &ksc, 2u);
+              }
+              for (int32_t b = 0; b < 64; ++b) vp[size_t(t) * tq4_rb + h * 64 + b] = uint8_t(rng.next_u64() & 0xFFu);
+              const uint16_t vsc = f32_to_f16(0.18f);
+              std::memcpy(vp.data() + size_t(t) * tq4_rb + n_kv * 64 + h * 2, &vsc, 2u);
+            }
+          }
+          auto pk = alloc_copy(kp.data(), kp.size());
+          auto pv = alloc_copy(vp.data(), vp.size());
+          kpt[p] = pk.gpu_addr; vpt[p] = pv.gpu_addr;
+          pages_k.push_back(pk); pages_v.push_back(pv);
+        }
+        if (page_toks > 0) {
+          b_kc = alloc_copy(kpt.data(), kpt.size() * 8u);
+          b_vc = alloc_copy(vpt.data(), vpt.size() * 8u);
+        } else {
+          b_kc = pages_k[0]; b_vc = pages_v[0];
+        }
+      }
+
+      const size_t part_cnt = size_t(M) * n_heads * n_splits;
+      auto b_o_ref = alloc_buf(size_t(M) * qdim * 4u);
+      auto b_o_mpp = alloc_buf(size_t(M) * qdim * 4u);
+      auto b_op = alloc_buf(part_cnt * hd * 4u);
+      auto b_mp = alloc_buf(part_cnt * 4u);
+      auto b_lp = alloc_buf(part_cnt * 4u);
+
+      const cm::MetalKernelInfo* k_ref = (mode_fmt == 0) ? k_ts_f16 : ((mode_fmt == 1) ? k_ts_tq4 : k_ts_tq8);
+      const cm::MetalKernelInfo* k_mpp = (mode_fmt == 0) ? k_ts_mpp_f16 : ((mode_fmt == 1) ? k_ts_mpp_tq4 : k_ts_mpp_tq8);
+      const bool use_sp = (n_splits > 1);
+      auto run_one = [&](const cm::MetalKernelInfo* ki, uint32_t stride_m, uint32_t bx, uint64_t out_va) -> int {
+        const uint32_t gy = uint32_t((M + stride_m - 1) / stride_m);
+        if (mode_fmt == 0) {
+          TreeArgsF16 a{b_qkvg.gpu_addr, b_kc.gpu_addr, b_vc.gpu_addr, 0, 0,
+                        b_rope.gpu_addr, b_base.gpu_addr, b_mask.gpu_addr, 0, 0, 0, b_ns.gpu_addr,
+                        use_sp ? 0 : out_va, 0, 0,
+                        use_sp ? b_op.gpu_addr : 0, use_sp ? b_mp.gpu_addr : 0, use_sp ? b_lp.gpu_addr : 0,
+                        pos0, M, n_heads, n_kv, hd, swa_win, swa_cap, n_splits, 0, page_toks};
+          CHECK(run_k(ki, &a, sizeof(a), uint32_t(n_kv), gy, uint32_t(n_splits), bx));
+        } else {
+          TreeArgsTq a{b_qkvg.gpu_addr, b_kc.gpu_addr, b_vc.gpu_addr, 0, 0,
+                       b_rope.gpu_addr, b_base.gpu_addr, b_mask.gpu_addr, 0, 0, 0, b_ns.gpu_addr,
+                       use_sp ? 0 : out_va, 0, 0,
+                       use_sp ? b_op.gpu_addr : 0, use_sp ? b_mp.gpu_addr : 0, use_sp ? b_lp.gpu_addr : 0,
+                       pos0, M, n_heads, n_kv, hd, swa_win, swa_cap, tq4_rb, n_splits, 0, page_toks, 3};
+          CHECK(run_k(ki, &a, sizeof(a), uint32_t(n_kv), gy, uint32_t(n_splits), bx));
+        }
+        if (use_sp) {
+          RedMetaArgs ra{b_qkvg.gpu_addr, b_op.gpu_addr, b_mp.gpu_addr, b_lp.gpu_addr, b_ns.gpu_addr,
+                         out_va, 0, 0, M, n_heads, n_kv, hd, n_splits, (mode_fmt != 0) ? 1 : 0, 3};
+          CHECK(run_k(k_red_meta, &ra, sizeof(ra), uint32_t(n_heads), uint32_t(M), 1, 128));
+        }
+        return 0;
+      };
+      CHECK(run_one(k_ref, 8, 256, b_o_ref.gpu_addr) == 0);
+      CHECK(run_one(k_mpp, 4, 128, b_o_mpp.gpu_addr) == 0);
+      std::vector<float> o_ref(size_t(M) * qdim), o_mpp(size_t(M) * qdim);
+      std::memcpy(o_ref.data(), b_o_ref.host_ptr, o_ref.size() * 4u);
+      std::memcpy(o_mpp.data(), b_o_mpp.host_ptr, o_mpp.size() * 4u);
+      const double cs = cos_sim(o_mpp, o_ref);
+      const float md = max_abs(o_mpp, o_ref);
+      CHECK(cs > 0.9999 && md < 1e-2f);
+      if (bench_time) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 20; ++it) CHECK(run_one(k_ref, 8, 256, b_o_ref.gpu_addr) == 0);
+        const double old_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20.0;
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 20; ++it) CHECK(run_one(k_mpp, 4, 128, b_o_mpp.gpu_addr) == 0);
+        const double new_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 20.0;
+        std::printf("[PASS] Metal 4.1 MPP tree_shared %s (cos=%.6f max_abs=%.2e) ref=%.3fms mpp=%.3fms (%.2fx)\n",
+                    lbl, cs, md, old_ms, new_ms, old_ms / std::max(1e-6, new_ms));
+      } else {
+        std::printf("[PASS] Metal 4.1 MPP tree_shared %s (cos=%.6f max_abs=%.2e)\n", lbl, cs, md);
+      }
+      dev.free_shared(b_qkvg); dev.free_shared(b_rope); dev.free_shared(b_base); dev.free_shared(b_mask); dev.free_shared(b_ns);
+      dev.free_shared(b_o_ref); dev.free_shared(b_o_mpp); dev.free_shared(b_op); dev.free_shared(b_mp); dev.free_shared(b_lp);
+      if (mode_fmt == 0) {
+        dev.free_shared(b_kc); dev.free_shared(b_vc);
+      } else {
+        if (page_toks > 0) { dev.free_shared(b_kc); dev.free_shared(b_vc); }
+        for (auto& p : pages_k) dev.free_shared(p);
+        for (auto& p : pages_v) dev.free_shared(p);
+      }
+      return 0;
+    };
+    CHECK(check_tree("fp16 M=32 ctx=64 s=1", 0, 64, 32, 0, 0, 0, 1, false) == 0);
+    CHECK(check_tree("fp16 M=3 ctx=128 s=1", 0, 128, 3, 0, 0, 0, 1, false) == 0);
+    CHECK(check_tree("tq4 M=32 ctx=64 s=1", 1, 64, 32, 0, 0, 0, 1, false) == 0);
+    CHECK(check_tree("tq8k M=32 ctx=64 s=1", 2, 64, 32, 0, 0, 0, 1, false) == 0);
+    CHECK(check_tree("fp16 SWA M=32 ctx=2000 s=4", 0, 2000, 32, 2048, 2048, 0, 4, true) == 0);
+    CHECK(check_tree("tq8k paged M=32 ctx=2000 s=4", 2, 2000, 32, 0, 0, 4096, 4, true) == 0);
+    CHECK(check_tree("tq8k paged M=32 ctx=15500 s=8", 2, 15500, 32, 0, 0, 4096, 8, true) == 0);
+    CHECK(check_tree("tq4 paged M=32 ctx=15500 s=8", 1, 15500, 32, 0, 0, 4096, 8, false) == 0);
+  } else {
+    std::printf("[SKIP] Metal 4.1 MPP k_muse_gqa16_tree_shared_mpp_* unavailable on this GPU/MSL\n");
   }
 #endif
   return 0;
