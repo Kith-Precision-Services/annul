@@ -26638,6 +26638,7 @@ class MuseGlimmerEngine {
     if (!back_kv_pair(slot_id, hold, dflash2_kv_buffer_bytes(),
                       s.df_ctx_k_buf, s.df_ctx_v_buf, err)) return false;
     ++s.kv_generation;
+    (void)purge_stale_slot_graphs(slot_id, s.kv_generation);
     return true;
   }
 
