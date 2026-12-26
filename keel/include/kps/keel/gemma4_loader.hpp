@@ -889,6 +889,82 @@ struct Gemma4TensorView {
     return true;
   }
 
+  // Gather only the leading `prefix_cols` (`<= shape[1]`) of each row, emitting zeros for any
+  // `row_ids[r] == zero_sentinel` (`engram.v3` Matryoshka prefix slice + zero-masked heads).
+  [[nodiscard]] bool gather_rows_prefix_f32(
+      const uint32_t* row_ids,
+      size_t n_rows,
+      size_t prefix_cols,
+      uint32_t zero_sentinel,
+      float scale,
+      float* dst,
+      std::string& err) const {
+    if (!valid() || shape.size() != 2u || prefix_cols == 0u || prefix_cols > shape[1]) {
+      err = "gather_rows_prefix_f32 shape mismatch on " + name;
+      return false;
+    }
+    const uint64_t total_rows = shape[0];
+    const uint64_t full_cols = shape[1];
+    const size_t rb = row_bytes(full_cols);
+    if (rb == 0u) {
+      err = "gather_rows_prefix_f32 unsupported dtype on " + name;
+      return false;
+    }
+    if (dtype == Gemma4TensorDtype::Q8_0 &&
+        (prefix_cols % quant::kQ8_0BlockElems) != 0u) {
+      err = "gather_rows_prefix_f32 Q8_0 prefix_cols must be a multiple of 32 on " + name;
+      return false;
+    }
+    for (size_t r = 0u; r < n_rows; ++r) {
+      float* out_row = dst + r * prefix_cols;
+      const uint32_t idx = row_ids[r];
+      if (idx == zero_sentinel) {
+        std::fill(out_row, out_row + prefix_cols, 0.0f);
+        continue;
+      }
+      if (idx >= total_rows) {
+        err = "gather_rows_prefix_f32 row index out of range on " + name;
+        return false;
+      }
+      const uint8_t* src = data + static_cast<size_t>(idx) * rb;
+      switch (dtype) {
+        case Gemma4TensorDtype::BF16:
+          for (size_t c = 0u; c < prefix_cols; ++c) {
+            out_row[c] = quant::bf16_to_f32(quant::load_le16(src + c * 2u)) * scale;
+          }
+          break;
+        case Gemma4TensorDtype::F16:
+          for (size_t c = 0u; c < prefix_cols; ++c) {
+            out_row[c] = quant::f16_to_f32(quant::load_le16(src + c * 2u)) * scale;
+          }
+          break;
+        case Gemma4TensorDtype::F32:
+          for (size_t c = 0u; c < prefix_cols; ++c) {
+            float v = 0.0f;
+            std::memcpy(&v, src + c * 4u, 4u);
+            out_row[c] = v * scale;
+          }
+          break;
+        case Gemma4TensorDtype::Q8_0: {
+          const size_t nb = prefix_cols / quant::kQ8_0BlockElems;
+          for (size_t b = 0u; b < nb; ++b) {
+            const uint8_t* blk = src + b * quant::kQ8_0BlockBytes;
+            const float sc = quant::f16_to_f32(quant::load_le16(blk)) * scale;
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            for (size_t k = 0u; k < quant::kQ8_0BlockElems; ++k) {
+              out_row[b * quant::kQ8_0BlockElems + k] = sc * static_cast<float>(qs[k]);
+            }
+          }
+          break;
+        }
+        default:
+          err = "gather_rows_prefix_f32 unsupported dtype on " + name;
+          return false;
+      }
+    }
+    return true;
+  }
+
   // Quantizes a 2D [rows, cols] matrix to Q8_0 (34 B per 32-element block) for Profile B GPU residency.
   [[nodiscard]] bool quantize_to_q8_0(std::vector<uint8_t>& out_q8, std::string& err) const {
     if (!valid() || shape.size() != 2u) {
@@ -1448,6 +1524,23 @@ class Gemma4ModelArchive {
     if (const auto v = root.get_i64("eoi_token_id")) arch_.tokens.eoi_token_id = static_cast<uint32_t>(*v);
     if (const auto v = root.get_i64("eoa_token_id")) arch_.tokens.eoa_token_id = static_cast<uint32_t>(*v);
     if (const auto v = root.get_i64("video_token_id")) arch_.tokens.video_token_id = static_cast<uint32_t>(*v);
+    if (arch_.engram_version == 0) {
+      if (const auto v = root.get_i64("engram_version")) arch_.engram_version = static_cast<int32_t>(*v);
+    }
+    if (arch_.engram_slice_dim == 0) {
+      if (const auto v = root.get_i64("engram_slice_dim")) arch_.engram_slice_dim = static_cast<int32_t>(*v);
+    }
+    if (arch_.engram_layers.empty()) {
+      if (const auto* el_jv = root.get("engram_layers")) {
+        if (const auto* arr = el_jv->as_array()) {
+          for (const auto& elem : *arr) {
+            if (const auto* num = elem.as_number()) {
+              arch_.engram_layers.push_back(static_cast<int32_t>(std::llround(*num)));
+            }
+          }
+        }
+      }
+    }
 
     if (!has_explicit_kv_prods || !has_explicit_head_dims) {
       const auto saved_kv = arch_.kv_producer_layer;
@@ -1497,9 +1590,29 @@ class Gemma4ModelArchive {
     if (const auto v = tc.get_i64("pad_token_id")) arch_.tokens.pad_token_id = static_cast<uint32_t>(*v);
     if (const auto v = tc.get_i64("eos_token_id")) arch_.tokens.eos_token_id = static_cast<uint32_t>(*v);
     if (const auto v = tc.get_i64("bos_token_id")) arch_.tokens.bos_token_id = static_cast<uint32_t>(*v);
+    if (const auto v = tc.get_i64("unk_token_id")) arch_.tokens.unk_token_id = static_cast<uint32_t>(*v);
     if (const auto v = tc.get_f64("sliding_rope_theta")) arch_.sliding_rope.theta = *v;
     if (const auto v = tc.get_f64("full_rope_theta")) arch_.full_rope.theta = *v;
     if (const auto v = tc.get_f64("full_partial_rotary_factor")) arch_.full_rope.partial_rotary_factor = *v;
+    if (const auto v = tc.get_i64("engram_version")) arch_.engram_version = static_cast<int32_t>(*v);
+    if (const auto v = tc.get_i64("engram_slice_dim")) arch_.engram_slice_dim = static_cast<int32_t>(*v);
+    if (const auto* el_jv = tc.get("engram_layers")) {
+      const auto* arr = el_jv->as_array();
+      if (!arr) {
+        err = "config.json engram_layers must be an array";
+        return false;
+      }
+      arch_.engram_layers.clear();
+      arch_.engram_layers.reserve(arr->size());
+      for (const auto& elem : *arr) {
+        const auto* num = elem.as_number();
+        if (!num) {
+          err = "config.json engram_layers entries must be integers";
+          return false;
+        }
+        arch_.engram_layers.push_back(static_cast<int32_t>(std::llround(*num)));
+      }
+    }
 
     if (const auto* rp = tc.get("rope_parameters")) {
       if (const auto* sl = rp->get("sliding_attention")) {
