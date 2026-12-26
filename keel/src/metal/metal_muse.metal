@@ -16164,33 +16164,41 @@ kernel void k_muse_loop_copy_rms(
   const int m = int(tgid.x);
   if (m >= a.M || a.D <= 0) return;
 
+  const bool vec4_ok = ((a.D & 3) == 0);
   const ulong row_off = ulong(m) * ulong(a.D);
   device const float* x = a.src + row_off;
   const int d4 = a.D >> 2;
-  device const float4* x4 = reinterpret_cast<device const float4*>(x);
 
   float ss = 0.0f;
   if (a.dst_copy != nullptr) {
     device float* cp = a.dst_copy + row_off;
-    device float4* c4 = reinterpret_cast<device float4*>(cp);
-    for (int c = int(tid); c < d4; c += 256) {
-      const float4 v = x4[c];
-      c4[c] = v;
-      ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
-    }
-    for (int c = (d4 << 2) + int(tid); c < a.D; c += 256) {
-      const float v = x[c];
-      cp[c] = v;
-      ss = fma(v, v, ss);
+    if (vec4_ok) {
+      device const float4* x4 = reinterpret_cast<device const float4*>(x);
+      device float4* c4 = reinterpret_cast<device float4*>(cp);
+      for (int c = int(tid); c < d4; c += 256) {
+        const float4 v = x4[c];
+        c4[c] = v;
+        ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
+      }
+    } else {
+      for (int c = int(tid); c < a.D; c += 256) {
+        const float v = x[c];
+        cp[c] = v;
+        ss = fma(v, v, ss);
+      }
     }
   } else if (a.dst_state != nullptr) {
-    for (int c = int(tid); c < d4; c += 256) {
-      const float4 v = x4[c];
-      ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
-    }
-    for (int c = (d4 << 2) + int(tid); c < a.D; c += 256) {
-      const float v = x[c];
-      ss = fma(v, v, ss);
+    if (vec4_ok) {
+      device const float4* x4 = reinterpret_cast<device const float4*>(x);
+      for (int c = int(tid); c < d4; c += 256) {
+        const float4 v = x4[c];
+        ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
+      }
+    } else {
+      for (int c = int(tid); c < a.D; c += 256) {
+        const float v = x[c];
+        ss = fma(v, v, ss);
+      }
     }
   }
   if (a.dst_state == nullptr) return;
@@ -16199,12 +16207,16 @@ kernel void k_muse_loop_copy_rms(
   const float tot = metal_tg_sum256(ss, s_sum, lane, sg);
   const float inv = rsqrt(tot / float(a.D) + a.eps);
   device float* st = a.dst_state + (ulong(a.state_idx) * ulong(a.M) + ulong(m)) * ulong(a.D);
-  device float4* st4 = reinterpret_cast<device float4*>(st);
-  for (int c = int(tid); c < d4; c += 256) {
-    st4[c] = x4[c] * inv;
-  }
-  for (int c = (d4 << 2) + int(tid); c < a.D; c += 256) {
-    st[c] = x[c] * inv;
+  if (vec4_ok) {
+    device const float4* x4 = reinterpret_cast<device const float4*>(x);
+    device float4* st4 = reinterpret_cast<device float4*>(st);
+    for (int c = int(tid); c < d4; c += 256) {
+      st4[c] = x4[c] * inv;
+    }
+  } else {
+    for (int c = int(tid); c < a.D; c += 256) {
+      st[c] = x[c] * inv;
+    }
   }
 }
 
@@ -16226,43 +16238,47 @@ kernel void k_muse_loop_messages(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int m = int(tgid.x);
-  if (m >= a.M || a.S <= 0 || a.S > 32 || a.D <= 0) return;
+  if (m >= a.M || a.S <= 0 || a.S > 64 || a.D <= 0) return;
 
+  const bool vec4_ok = ((a.D & 3) == 0);
   const int d4 = a.D >> 2;
   const float scale = rsqrt(float(a.D));
   threadgroup float sRed[4][8];
-  threadgroup float sW[4][32];
+  threadgroup float sW[4][64];
 
   device const float* q0_s = a.query + 0ul * ulong(a.D);
   device const float* q1_s = a.query + 1ul * ulong(a.D);
   device const float* q2_s = a.query + 2ul * ulong(a.D);
   device const float* q3_s = a.query + 3ul * ulong(a.D);
-  device const float4* q4_0 = reinterpret_cast<device const float4*>(q0_s);
-  device const float4* q4_1 = reinterpret_cast<device const float4*>(q1_s);
-  device const float4* q4_2 = reinterpret_cast<device const float4*>(q2_s);
-  device const float4* q4_3 = reinterpret_cast<device const float4*>(q3_s);
 
   for (int s = 0; s < a.S; ++s) {
     device const float* st = a.states + (ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D);
-    device const float4* st4 = reinterpret_cast<device const float4*>(st);
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int i = int(tid); i < d4; i += 256) {
-      const float4 sv = st4[i];
-      const float4 q0 = q4_0[i];
-      const float4 q1 = q4_1[i];
-      const float4 q2 = q4_2[i];
-      const float4 q3 = q4_3[i];
-      d0 = fma(sv.x, q0.x, fma(sv.y, q0.y, fma(sv.z, q0.z, fma(sv.w, q0.w, d0))));
-      d1 = fma(sv.x, q1.x, fma(sv.y, q1.y, fma(sv.z, q1.z, fma(sv.w, q1.w, d1))));
-      d2 = fma(sv.x, q2.x, fma(sv.y, q2.y, fma(sv.z, q2.z, fma(sv.w, q2.w, d2))));
-      d3 = fma(sv.x, q3.x, fma(sv.y, q3.y, fma(sv.z, q3.z, fma(sv.w, q3.w, d3))));
-    }
-    for (int i = (d4 << 2) + int(tid); i < a.D; i += 256) {
-      const float sv = st[i];
-      d0 = fma(sv, q0_s[i], d0);
-      d1 = fma(sv, q1_s[i], d1);
-      d2 = fma(sv, q2_s[i], d2);
-      d3 = fma(sv, q3_s[i], d3);
+    if (vec4_ok) {
+      device const float4* st4 = reinterpret_cast<device const float4*>(st);
+      device const float4* q4_0 = reinterpret_cast<device const float4*>(q0_s);
+      device const float4* q4_1 = reinterpret_cast<device const float4*>(q1_s);
+      device const float4* q4_2 = reinterpret_cast<device const float4*>(q2_s);
+      device const float4* q4_3 = reinterpret_cast<device const float4*>(q3_s);
+      for (int i = int(tid); i < d4; i += 256) {
+        const float4 sv = st4[i];
+        const float4 q0 = q4_0[i];
+        const float4 q1 = q4_1[i];
+        const float4 q2 = q4_2[i];
+        const float4 q3 = q4_3[i];
+        d0 = fma(sv.x, q0.x, fma(sv.y, q0.y, fma(sv.z, q0.z, fma(sv.w, q0.w, d0))));
+        d1 = fma(sv.x, q1.x, fma(sv.y, q1.y, fma(sv.z, q1.z, fma(sv.w, q1.w, d1))));
+        d2 = fma(sv.x, q2.x, fma(sv.y, q2.y, fma(sv.z, q2.z, fma(sv.w, q2.w, d2))));
+        d3 = fma(sv.x, q3.x, fma(sv.y, q3.y, fma(sv.z, q3.z, fma(sv.w, q3.w, d3))));
+      }
+    } else {
+      for (int i = int(tid); i < a.D; i += 256) {
+        const float sv = st[i];
+        d0 = fma(sv, q0_s[i], d0);
+        d1 = fma(sv, q1_s[i], d1);
+        d2 = fma(sv, q2_s[i], d2);
+        d3 = fma(sv, q3_s[i], d3);
+      }
     }
     d0 = simd_sum(d0);
     d1 = simd_sum(d1);
@@ -16298,35 +16314,38 @@ kernel void k_muse_loop_messages(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (int i = int(tid); i < d4; i += 256) {
-    float4 acc0 = float4(0.0f), acc1 = float4(0.0f), acc2 = float4(0.0f), acc3 = float4(0.0f);
-    for (int s = 0; s < a.S; ++s) {
-      device const float4* st4 = reinterpret_cast<device const float4*>(
-          a.states + (ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D));
-      const float4 v = st4[i];
-      acc0 = fma(float4(sW[0][s]), v, acc0);
-      acc1 = fma(float4(sW[1][s]), v, acc1);
-      acc2 = fma(float4(sW[2][s]), v, acc2);
-      acc3 = fma(float4(sW[3][s]), v, acc3);
+  if (vec4_ok) {
+    for (int i = int(tid); i < d4; i += 256) {
+      float4 acc0 = float4(0.0f), acc1 = float4(0.0f), acc2 = float4(0.0f), acc3 = float4(0.0f);
+      for (int s = 0; s < a.S; ++s) {
+        device const float4* st4 = reinterpret_cast<device const float4*>(
+            a.states + (ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D));
+        const float4 v = st4[i];
+        acc0 = fma(float4(sW[0][s]), v, acc0);
+        acc1 = fma(float4(sW[1][s]), v, acc1);
+        acc2 = fma(float4(sW[2][s]), v, acc2);
+        acc3 = fma(float4(sW[3][s]), v, acc3);
+      }
+      reinterpret_cast<device float4*>(a.out_msgs + (0ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc0;
+      reinterpret_cast<device float4*>(a.out_msgs + (1ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc1;
+      reinterpret_cast<device float4*>(a.out_msgs + (2ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc2;
+      reinterpret_cast<device float4*>(a.out_msgs + (3ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc3;
     }
-    reinterpret_cast<device float4*>(a.out_msgs + (0ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc0;
-    reinterpret_cast<device float4*>(a.out_msgs + (1ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc1;
-    reinterpret_cast<device float4*>(a.out_msgs + (2ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc2;
-    reinterpret_cast<device float4*>(a.out_msgs + (3ul * ulong(a.M) + ulong(m)) * ulong(a.D))[i] = acc3;
-  }
-  for (int i = (d4 << 2) + int(tid); i < a.D; i += 256) {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int s = 0; s < a.S; ++s) {
-      const float v = a.states[(ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)];
-      a0 = fma(sW[0][s], v, a0);
-      a1 = fma(sW[1][s], v, a1);
-      a2 = fma(sW[2][s], v, a2);
-      a3 = fma(sW[3][s], v, a3);
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (int s = 0; s < a.S; ++s) {
+        const float v = a.states[(ulong(s) * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)];
+        a0 = fma(sW[0][s], v, a0);
+        a1 = fma(sW[1][s], v, a1);
+        a2 = fma(sW[2][s], v, a2);
+        a3 = fma(sW[3][s], v, a3);
+      }
+      a.out_msgs[(0ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a0;
+      a.out_msgs[(1ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a1;
+      a.out_msgs[(2ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a2;
+      a.out_msgs[(3ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a3;
     }
-    a.out_msgs[(0ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a0;
-    a.out_msgs[(1ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a1;
-    a.out_msgs[(2ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a2;
-    a.out_msgs[(3ul * ulong(a.M) + ulong(m)) * ulong(a.D) + ulong(i)] = a3;
   }
 }
 
@@ -16349,40 +16368,56 @@ kernel void k_muse_loop_ctrl_prep(
   const int m = int(tgid.x);
   if (m >= a.M || a.D <= 0) return;
 
+  const bool vec4_ok = ((a.D & 3) == 0);
   const int d4 = a.D >> 2;
   device const float* xs = a.x + ulong(m) * ulong(a.D);
   device const float* ms = a.msg + ulong(m) * ulong(a.D);
-  device const float4* x4 = reinterpret_cast<device const float4*>(xs);
-  device const float4* m4 = reinterpret_cast<device const float4*>(ms);
 
   float ssx = 0.0f, ssm = 0.0f;
-  for (int i = int(tid); i < d4; i += 256) {
-    const float4 xv = x4[i];
-    const float4 mv = m4[i];
-    ssx = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, fma(xv.w, xv.w, ssx))));
-    ssm = fma(mv.x, mv.x, fma(mv.y, mv.y, fma(mv.z, mv.z, fma(mv.w, mv.w, ssm))));
+  if (vec4_ok) {
+    device const float4* x4 = reinterpret_cast<device const float4*>(xs);
+    device const float4* m4 = reinterpret_cast<device const float4*>(ms);
+    for (int i = int(tid); i < d4; i += 256) {
+      const float4 xv = x4[i];
+      const float4 mv = m4[i];
+      ssx = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, fma(xv.w, xv.w, ssx))));
+      ssm = fma(mv.x, mv.x, fma(mv.y, mv.y, fma(mv.z, mv.z, fma(mv.w, mv.w, ssm))));
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      ssx = fma(xs[i], xs[i], ssx);
+      ssm = fma(ms[i], ms[i], ssm);
+    }
   }
-  for (int i = (d4 << 2) + int(tid); i < a.D; i += 256) {
-    ssx = fma(xs[i], xs[i], ssx);
-    ssm = fma(ms[i], ms[i], ssm);
-  }
+  ssx = simd_sum(ssx);
+  ssm = simd_sum(ssm);
   threadgroup float sX[8], sM[8];
-  const float tx = metal_tg_sum256(ssx, sX, lane, sg);
-  const float tm = metal_tg_sum256(ssm, sM, lane, sg);
+  if (lane == 0u) {
+    sX[sg] = ssx;
+    sM[sg] = ssm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tx = simd_sum((lane < 8u) ? sX[lane] : 0.0f);
+  const float tm = simd_sum((lane < 8u) ? sM[lane] : 0.0f);
   const float ix = rsqrt(tx / float(a.D) + a.eps);
   const float im = rsqrt(tm / float(a.D) + a.eps);
 
-  device float* c0_s = a.out_cat + ulong(m) * ulong(2 * a.D);
+  device float* c0_s = a.out_cat + ulong(m) * (2ul * ulong(a.D));
   device float* c1_s = c0_s + ulong(a.D);
-  device float4* c0 = reinterpret_cast<device float4*>(c0_s);
-  device float4* c1 = reinterpret_cast<device float4*>(c1_s);
-  for (int i = int(tid); i < d4; i += 256) {
-    c0[i] = x4[i] * ix;
-    c1[i] = m4[i] * im;
-  }
-  for (int i = (d4 << 2) + int(tid); i < a.D; i += 256) {
-    c0_s[i] = xs[i] * ix;
-    c1_s[i] = ms[i] * im;
+  if (vec4_ok) {
+    device const float4* x4 = reinterpret_cast<device const float4*>(xs);
+    device const float4* m4 = reinterpret_cast<device const float4*>(ms);
+    device float4* c0 = reinterpret_cast<device float4*>(c0_s);
+    device float4* c1 = reinterpret_cast<device float4*>(c1_s);
+    for (int i = int(tid); i < d4; i += 256) {
+      c0[i] = x4[i] * ix;
+      c1[i] = m4[i] * im;
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      c0_s[i] = xs[i] * ix;
+      c1_s[i] = ms[i] * im;
+    }
   }
 }
 
@@ -16406,20 +16441,24 @@ kernel void k_muse_loop_ctrl_down(
   const int m = int(tgid.y);
   if (r >= a.R || m >= a.M || a.two_D <= 0) return;
 
+  const bool vec4_ok = ((a.two_D & 3) == 0);
   const int k4 = a.two_D >> 2;
   device const float* cs = a.cat + ulong(m) * ulong(a.two_D);
   device const float* ws = a.down_w + ulong(r) * ulong(a.two_D);
-  device const float4* c4 = reinterpret_cast<device const float4*>(cs);
-  device const float4* w4 = reinterpret_cast<device const float4*>(ws);
 
   float acc = 0.0f;
-  for (int i = int(tid); i < k4; i += 128) {
-    const float4 cv = c4[i];
-    const float4 wv = w4[i];
-    acc = fma(cv.x, wv.x, fma(cv.y, wv.y, fma(cv.z, wv.z, fma(cv.w, wv.w, acc))));
-  }
-  for (int i = (k4 << 2) + int(tid); i < a.two_D; i += 128) {
-    acc = fma(cs[i], ws[i], acc);
+  if (vec4_ok) {
+    device const float4* c4 = reinterpret_cast<device const float4*>(cs);
+    device const float4* w4 = reinterpret_cast<device const float4*>(ws);
+    for (int i = int(tid); i < k4; i += 128) {
+      const float4 cv = c4[i];
+      const float4 wv = w4[i];
+      acc = fma(cv.x, wv.x, fma(cv.y, wv.y, fma(cv.z, wv.z, fma(cv.w, wv.w, acc))));
+    }
+  } else {
+    for (int i = int(tid); i < a.two_D; i += 128) {
+      acc = fma(cs[i], ws[i], acc);
+    }
   }
   acc = simd_sum(acc);
   threadgroup float sRed[4];
@@ -16466,9 +16505,10 @@ inline void muse_loop_ctrl_down_m32_impl(
   }
 
   float acc = 0.0f;
+  const bool cat_vec4_ok = ((a.two_D & 3) == 0);
   for (int k0 = k_beg; k0 < k_end; k0 += 32) {
     const int kc = k0 + (c_k4 << 2);
-    if (c_valid_m && (kc + 3 < k_end)) {
+    if (cat_vec4_ok && c_valid_m && (kc + 3 < k_end)) {
       const float4 v = *reinterpret_cast<device const float4*>(cat_row + kc);
       sCat[c_mr][(c_k4 << 2) + 0] = v.x;
       sCat[c_mr][(c_k4 << 2) + 1] = v.y;
@@ -16580,8 +16620,8 @@ kernel void k_muse_loop_ctrl_apply(
     const ulong idx = ulong(m) * ulong(a.D) + ulong(d);
     const float xv = a.x[idx];
     const float mv = a.msg[idx];
-    const float g = tanh(g_lin);
-    const float f = tanh(f_lin);
+    const float g = precise::tanh(g_lin);
+    const float f = precise::tanh(f_lin);
     a.out[idx] = xv - f * xv + g * mv;
   }
 }
@@ -16646,8 +16686,8 @@ kernel void k_muse_loop_ctrl_apply_m32(
         const ulong idx = ulong(gm) * ulong(a.D) + ulong(gd);
         const float xv = a.x[idx];
         const float mv = a.msg[idx];
-        const float g = tanh(gv[j]);
-        const float f = tanh(fv[j]);
+        const float g = precise::tanh(gv[j]);
+        const float f = precise::tanh(fv[j]);
         a.out[idx] = xv - f * xv + g * mv;
       }
     }
@@ -16672,32 +16712,46 @@ kernel void k_muse_loop_rel_delta(
   const int m = int(tgid.x);
   if (m >= a.M || a.D <= 0) return;
 
+  const bool vec4_ok = ((a.D & 3) == 0);
   const int d4 = a.D >> 2;
   const ulong row_off = ulong(m) * ulong(a.D);
   device const float* cs = a.cur_states + row_off;
   device const float* ps = a.prev_states + row_off;
-  device const float4* c4 = reinterpret_cast<device const float4*>(cs);
-  device const float4* p4 = reinterpret_cast<device const float4*>(ps);
 
   float diff_sq = 0.0f;
   float cur_sq = 0.0f;
-  for (int i = int(tid); i < d4; i += 256) {
-    const float4 cv = c4[i];
-    const float4 pv = p4[i];
-    const float4 dv = cv - pv;
-    diff_sq = fma(dv.x, dv.x, fma(dv.y, dv.y, fma(dv.z, dv.z, fma(dv.w, dv.w, diff_sq))));
-    cur_sq = fma(cv.x, cv.x, fma(cv.y, cv.y, fma(cv.z, cv.z, fma(cv.w, cv.w, cur_sq))));
+  if (vec4_ok) {
+    device const float4* c4 = reinterpret_cast<device const float4*>(cs);
+    device const float4* p4 = reinterpret_cast<device const float4*>(ps);
+    for (int i = int(tid); i < d4; i += 256) {
+      const float4 cv = c4[i];
+      const float4 pv = p4[i];
+      const float4 dv = cv - pv;
+      diff_sq = fma(dv.x, dv.x, fma(dv.y, dv.y, fma(dv.z, dv.z, fma(dv.w, dv.w, diff_sq))));
+      cur_sq = fma(cv.x, cv.x, fma(cv.y, cv.y, fma(cv.z, cv.z, fma(cv.w, cv.w, cur_sq))));
+    }
+  } else {
+    for (int i = int(tid); i < a.D; i += 256) {
+      const float cv = cs[i];
+      const float dv = cv - ps[i];
+      diff_sq = fma(dv, dv, diff_sq);
+      cur_sq = fma(cv, cv, cur_sq);
+    }
   }
-  for (int i = (d4 << 2) + int(tid); i < a.D; i += 256) {
-    const float cv = cs[i];
-    const float dv = cv - ps[i];
-    diff_sq = fma(dv, dv, diff_sq);
-    cur_sq = fma(cv, cv, cur_sq);
-  }
+  diff_sq = simd_sum(diff_sq);
+  cur_sq = simd_sum(cur_sq);
   threadgroup float sDiff[8], sCur[8];
-  const float td = metal_tg_sum256(diff_sq, sDiff, lane, sg);
-  const float tc = metal_tg_sum256(cur_sq, sCur, lane, sg);
+  if (lane == 0u) {
+    sDiff[sg] = diff_sq;
+    sCur[sg] = cur_sq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
+    float td = 0.0f, tc = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+      td += sDiff[w];
+      tc += sCur[w];
+    }
     a.out_deltas[m] = sqrt(td) / (sqrt(tc) + 1e-6f);
   }
 }
@@ -16731,14 +16785,18 @@ kernel void k_muse_loop_copy_kv_rows(
 
   const int base_p = (a.dev_base_pos != nullptr) ? (*a.dev_base_pos) : a.pos0;
   const int kv_pos = (a.dev_kv_pos != nullptr) ? a.dev_kv_pos[m] : (base_p + m);
+  const int page_toks = (a.swa_ring_cap > 0) ? 0 : a.full_page_toks;
   device const uchar* sk_base = (a.src_k_ptrs != nullptr) ? (device const uchar*)(a.src_k_ptrs[m]) : a.src_k_single;
   device const uchar* sv_base = (a.src_v_ptrs != nullptr) ? (device const uchar*)(a.src_v_ptrs[m]) : a.src_v_single;
   device uchar* dk_base = (a.dst_k_ptrs != nullptr) ? (device uchar*)(a.dst_k_ptrs[m]) : a.dst_k_single;
   device uchar* dv_base = (a.dst_v_ptrs != nullptr) ? (device uchar*)(a.dst_v_ptrs[m]) : a.dst_v_single;
-  device const uchar* sk = muse_kv_row_ro_bytes(sk_base, kv_pos, a.row_bytes, a.swa_ring_cap, a.full_page_toks);
-  device const uchar* sv = muse_kv_row_ro_bytes(sv_base, kv_pos, a.row_bytes, a.swa_ring_cap, a.full_page_toks);
-  device uchar* dk = muse_kv_row_rw_bytes(dk_base, kv_pos, a.row_bytes, a.swa_ring_cap, a.full_page_toks);
-  device uchar* dv = muse_kv_row_rw_bytes(dv_base, kv_pos, a.row_bytes, a.swa_ring_cap, a.full_page_toks);
+  if (sk_base == nullptr || dk_base == nullptr) return;
+  device const uchar* sk = muse_kv_row_ro_bytes(sk_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks);
+  device uchar* dk = muse_kv_row_rw_bytes(dk_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks);
+  const bool have_v = (sv_base != nullptr && dv_base != nullptr);
+  device const uchar* sv = have_v ? muse_kv_row_ro_bytes(sv_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks) : sk;
+  device uchar* dv = have_v ? muse_kv_row_rw_bytes(dv_base, kv_pos, a.row_bytes, a.swa_ring_cap, page_toks) : dk;
+  const bool copy_v = have_v && (dv != dk);
 
   const bool aligned16 =
       (((ulong(sk) | ulong(sv) | ulong(dk) | ulong(dv) | ulong(a.row_bytes)) & 15ul) == 0ul);
@@ -16750,12 +16808,12 @@ kernel void k_muse_loop_copy_kv_rows(
     device uint4* dv4 = reinterpret_cast<device uint4*>(dv);
     for (int i = int(tid); i < n16; i += 128) {
       dk4[i] = sk4[i];
-      dv4[i] = sv4[i];
+      if (copy_v) dv4[i] = sv4[i];
     }
   } else {
     for (int i = int(tid); i < a.row_bytes; i += 128) {
       dk[i] = sk[i];
-      dv[i] = sv[i];
+      if (copy_v) dv[i] = sv[i];
     }
   }
 }
