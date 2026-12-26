@@ -716,6 +716,22 @@ int main() {
           48, plan_pp_dflash2_cohorts(48, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
       assert(!evaluate_dflash2_spec_crossover(
           64, plan_pp_dflash2_cohorts(64, 3, 32, 64, 32).per_stream_nodes, /*pp=*/true, opt_v5_pp).allow_tree_spec);
+
+      // PP=8 keeps B=2..64 speculative by default (effective_pp_max_conc == 0) with
+      // M<=32 verify tile at B=24..32 (draft_block=8) and V_b=8 at B=48..64.
+      for (int32_t c : {2, 8, 16, 24, 32, 48, 64}) {
+        const int32_t eff_vb = effective_pp_dflash2_verify_bucket(c, 8, 64, 8);
+        const int32_t rk = target_pp_dflash2_ring_cohorts(c, 8, eff_vb);
+        const auto plan8 = plan_pp_dflash2_cohorts(c, rk, 16, eff_vb, 32);
+        if (c == 24 || c == 32) {
+          assert(eff_vb == 32 && plan8.max_cohort_rows <= 32);
+        }
+        const auto d8 = evaluate_dflash2_spec_crossover(c, plan8.per_stream_nodes, /*pp=*/true, def_pol, /*pp_stages=*/8);
+        assert(d8.allow_tree_spec && d8.effective_pp_max_conc == 0);
+      }
+      const SpecCrossoverPolicy cap64_pol{0, 64};
+      const auto d8_80 = evaluate_dflash2_spec_crossover(80, 8, /*pp=*/true, cap64_pol, /*pp_stages=*/8);
+      assert(!d8_80.allow_tree_spec && d8_80.effective_pp_max_conc == 64);
     }
 
     // PP tail stage verify-first backpressure policy.
@@ -730,9 +746,11 @@ int main() {
     assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/1, /*n_stages=*/3, true, false));
     assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/1, /*n_stages=*/3, false, true));
 
-    // Verify kPiggybackReadEmbed bit does not collide with any existing pp_flag bit.
+    // Verify kPiggybackReadEmbed and async prefill bits do not collide with any existing pp_flag bit.
     static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kSaveCohortMeta) == 0u);
     static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kPrepopulatedTreeMeta) == 0u);
+    static_assert((pp_flag::kAsyncPpPrefillIn & pp_flag::kPiggybackReadEmbed) == 0u);
+    static_assert((pp_flag::kAsyncPpPrefillOut & pp_flag::kAsyncPpPrefillIn) == 0u);
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",

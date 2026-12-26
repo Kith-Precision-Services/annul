@@ -316,6 +316,36 @@ void test_wave32_3w_alignbit_exact() {
     }
   }
 
+  // Verify fast 2-word t3p5 bit-window unpack (bo0 in {6, 14, 22, 30}, never 0):
+  //   - gfx11 full 4-pack unpack4_lds matches extract_3w across all r=0..15
+  //   - gfx12 half-wave unpack2_half_lds skips w2 on !hi and matches extract_3w on both halves.
+  for (int trial = 0; trial < 64; ++trial) {
+    uint32_t tile[28];
+    for (uint32_t w = 0u; w < 28u; ++w) tile[w] = next_u32();
+    for (uint32_t r = 0u; r < 16u; ++r) {
+      uint32_t i0 = 0u, i1 = 0u, i2 = 0u, bo0 = 0u;
+      fitq2_row_window_params(3u, r, i0, i1, i2, bo0);
+      assert(bo0 == 6u || bo0 == 14u || bo0 == 22u || bo0 == 30u);
+      const uint32_t w0 = tile[i0], w1 = tile[i1], w2 = tile[i2];
+      const uint32_t sh = 32u - bo0;
+      const uint32_t a = alignbit_u32_host(w0, w1, sh);
+      const uint32_t b = alignbit_u32_host(w1, w2, sh);
+      const uint32_t x[4] = {
+          a >> 8u,
+          (a >> 2u) & 0x00FFFFFFu,
+          alignbit_u32_host(a, b, 20u) >> 8u,
+          alignbit_u32_host(a, b, 14u) >> 8u,
+      };
+      for (uint32_t p = 0u; p < 4u; ++p) {
+        assert(x[p] == (extract_3w_host(w0, w1, w2, bo0 + p * 6u) >> 8u));
+      }
+      // Half-wave !hi uses only (w0, w1) and must be invariant to w2.
+      const uint32_t w2_poison = ~w2;
+      assert(x[0] == (extract_3w_host(w0, w1, w2_poison, bo0) >> 8u));
+      assert(x[1] == (extract_3w_host(w0, w1, w2_poison, bo0 + 6u) >> 8u));
+    }
+  }
+
   // Verify v_permlanex16_b32 selector masks (0x76543210, 0xFEDCBA98) implement exact lane ^ 16
   // swap for lhi-split pair decode across all 32 lanes.
   constexpr uint32_t kSel0 = 0x76543210u;
