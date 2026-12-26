@@ -1524,131 +1524,84 @@ __kernel void k_muse_lm_head_2b_score_batch_m16_ks8(
   if (m_eff > 8) ZE_LM2B_REDUCE_8(acc1, 8);
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_lm_head_2b_score_batch_m32_ks8(
-    __global const uint* plane0, __global const uint* plane1,
-    __global const ushort* row_scale, int words_per_row,
-    __global const ushort* x_f16, __global float* out_scores,
-    int M, int V) {
-  int wg_n = (int)get_group_id(0) * 16;
-  if (wg_n >= V || M <= 0) return;
-  int tid = (int)get_local_id(0);
-  int sg = tid >> 4;
-  int lane = tid & 15;
-  int gn = wg_n + lane;
-  int active = (gn < V);
-  int m_eff = min(32, M);
-  int m_max = m_eff - 1;
-  int nblk = words_per_row;
-  int K = nblk << 5;
-  __global const uint* p0 = active ? (plane0 + (size_t)gn * (size_t)nblk) : 0;
-  __global const uint* p1 = active ? (plane1 + (size_t)gn * (size_t)nblk) : 0;
-  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
-  float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
-  int n4 = nblk >> 2;
-  __attribute__((opencl_unroll_hint(1)))
-  for (int i = sg; i < n4; i += 8) {
-    int b0 = i << 2;
-    uint4 s4 = active ? *((__global const uint4*)(p0 + b0)) : (uint4)(0u);
-    uint4 m4 = active ? *((__global const uint4*)(p1 + b0)) : (uint4)(0u);
-    uint swa[4] = {s4.x, s4.y, s4.z, s4.w}, mwa[4] = {m4.x, m4.y, m4.z, m4.w};
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      int ko = (b0 + j) << 5;
-      int8 bv0 = ze_lm2b_unpack_k16(swa[j], mwa[j], 0);
-      int8 bv1 = ze_lm2b_unpack_k16(swa[j], mwa[j], 8);
-      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
-      if (m_eff > 8)  ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
-      if (m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);
-      if (m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);
-    }
-  }
-  if (sg == 0) {
-    for (int b = n4 << 2; b < nblk; ++b) {
-      uint sw = active ? p0[b] : 0u;
-      uint mw = active ? p1[b] : 0u;
-      int ko = b << 5;
-      int8 bv0 = ze_lm2b_unpack_k16(sw, mw, 0);
-      int8 bv1 = ze_lm2b_unpack_k16(sw, mw, 8);
-      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
-      if (m_eff > 8)  ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
-      if (m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);
-      if (m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);
-    }
-  }
-  __local float s_red[8][128];
-  float rsc = active ? ze_f16_to_f32(row_scale[gn]) : 0.0f;
-  ZE_LM2B_REDUCE_8(acc0, 0);
-  if (m_eff > 8)  ZE_LM2B_REDUCE_8(acc1, 8);
-  if (m_eff > 16) ZE_LM2B_REDUCE_8(acc2, 16);
-  if (m_eff > 24) ZE_LM2B_REDUCE_8(acc3, 24);
+#define DEFINE_ZE_LM2B_SCORE_BATCH_KS8(KNAME, M_MAX, M_TILES)                                 \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uint* plane0, __global const uint* plane1,                                 \
+    __global const ushort* row_scale, int words_per_row,                                      \
+    __global const ushort* x_f16, __global float* out_scores,                                 \
+    int M, int V) {                                                                           \
+  int wg_n = (int)get_group_id(0) * 16;                                                       \
+  if (wg_n >= V || M <= 0) return;                                                            \
+  int tid = (int)get_local_id(0);                                                             \
+  int sg = tid >> 4;                                                                          \
+  int lane = tid & 15;                                                                        \
+  int gn = wg_n + lane;                                                                       \
+  int active = (gn < V);                                                                      \
+  int m_eff = min((M_MAX), M);                                                                \
+  int m_max = m_eff - 1;                                                                      \
+  int nblk = words_per_row;                                                                   \
+  int K = nblk << 5;                                                                          \
+  __global const uint* p0 = active ? (plane0 + (size_t)gn * (size_t)nblk) : 0;                \
+  __global const uint* p1 = active ? (plane1 + (size_t)gn * (size_t)nblk) : 0;                \
+  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);                                        \
+  float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);                                        \
+  float8 acc4 = (float8)(0.0f), acc5 = (float8)(0.0f);                                        \
+  float8 acc6 = (float8)(0.0f), acc7 = (float8)(0.0f);                                        \
+  int n4 = nblk >> 2;                                                                         \
+  __attribute__((opencl_unroll_hint(1)))                                                      \
+  for (int i = sg; i < n4; i += 8) {                                                          \
+    int b0 = i << 2;                                                                          \
+    uint4 s4 = active ? *((__global const uint4*)(p0 + b0)) : (uint4)(0u);                    \
+    uint4 m4 = active ? *((__global const uint4*)(p1 + b0)) : (uint4)(0u);                    \
+    uint swa[4] = {s4.x, s4.y, s4.z, s4.w}, mwa[4] = {m4.x, m4.y, m4.z, m4.w};                \
+    _Pragma("unroll")                                                                         \
+    for (int j = 0; j < 4; ++j) {                                                             \
+      int ko = (b0 + j) << 5;                                                                 \
+      int8 bv0 = ze_lm2b_unpack_k16(swa[j], mwa[j], 0);                                       \
+      int8 bv1 = ze_lm2b_unpack_k16(swa[j], mwa[j], 8);                                       \
+      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);                                                \
+      if ((M_TILES) >= 2 && m_eff > 8)  ZE_LM2B_US2_STEP(8,  ko, bv0, bv1, acc1);             \
+      if ((M_TILES) >= 4 && m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);             \
+      if ((M_TILES) >= 4 && m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);             \
+      if ((M_TILES) >= 6 && m_eff > 32) ZE_LM2B_US2_STEP(32, ko, bv0, bv1, acc4);             \
+      if ((M_TILES) >= 6 && m_eff > 40) ZE_LM2B_US2_STEP(40, ko, bv0, bv1, acc5);             \
+      if ((M_TILES) >= 8 && m_eff > 48) ZE_LM2B_US2_STEP(48, ko, bv0, bv1, acc6);             \
+      if ((M_TILES) >= 8 && m_eff > 56) ZE_LM2B_US2_STEP(56, ko, bv0, bv1, acc7);             \
+    }                                                                                         \
+  }                                                                                           \
+  if (sg == 0) {                                                                              \
+    for (int b = n4 << 2; b < nblk; ++b) {                                                    \
+      uint sw = active ? p0[b] : 0u;                                                          \
+      uint mw = active ? p1[b] : 0u;                                                          \
+      int ko = b << 5;                                                                        \
+      int8 bv0 = ze_lm2b_unpack_k16(sw, mw, 0);                                               \
+      int8 bv1 = ze_lm2b_unpack_k16(sw, mw, 8);                                               \
+      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);                                                \
+      if ((M_TILES) >= 2 && m_eff > 8)  ZE_LM2B_US2_STEP(8,  ko, bv0, bv1, acc1);             \
+      if ((M_TILES) >= 4 && m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);             \
+      if ((M_TILES) >= 4 && m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);             \
+      if ((M_TILES) >= 6 && m_eff > 32) ZE_LM2B_US2_STEP(32, ko, bv0, bv1, acc4);             \
+      if ((M_TILES) >= 6 && m_eff > 40) ZE_LM2B_US2_STEP(40, ko, bv0, bv1, acc5);             \
+      if ((M_TILES) >= 8 && m_eff > 48) ZE_LM2B_US2_STEP(48, ko, bv0, bv1, acc6);             \
+      if ((M_TILES) >= 8 && m_eff > 56) ZE_LM2B_US2_STEP(56, ko, bv0, bv1, acc7);             \
+    }                                                                                         \
+  }                                                                                           \
+  __local float s_red[8][128];                                                                \
+  float rsc = active ? ze_f16_to_f32(row_scale[gn]) : 0.0f;                                   \
+  ZE_LM2B_REDUCE_8(acc0, 0);                                                                  \
+  if ((M_TILES) >= 2 && m_eff > 8)  ZE_LM2B_REDUCE_8(acc1, 8);                                \
+  if ((M_TILES) >= 4 && m_eff > 16) ZE_LM2B_REDUCE_8(acc2, 16);                               \
+  if ((M_TILES) >= 4 && m_eff > 24) ZE_LM2B_REDUCE_8(acc3, 24);                               \
+  if ((M_TILES) >= 6 && m_eff > 32) ZE_LM2B_REDUCE_8(acc4, 32);                               \
+  if ((M_TILES) >= 6 && m_eff > 40) ZE_LM2B_REDUCE_8(acc5, 40);                               \
+  if ((M_TILES) >= 8 && m_eff > 48) ZE_LM2B_REDUCE_8(acc6, 48);                               \
+  if ((M_TILES) >= 8 && m_eff > 56) ZE_LM2B_REDUCE_8(acc7, 56);                               \
 }
 
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_lm_head_2b_score_batch_m48_ks8(
-    __global const uint* plane0, __global const uint* plane1,
-    __global const ushort* row_scale, int words_per_row,
-    __global const ushort* x_f16, __global float* out_scores,
-    int M, int V) {
-  int wg_n = (int)get_group_id(0) * 16;
-  if (wg_n >= V || M <= 0) return;
-  int tid = (int)get_local_id(0);
-  int sg = tid >> 4;
-  int lane = tid & 15;
-  int gn = wg_n + lane;
-  int active = (gn < V);
-  int m_eff = min(48, M);
-  int m_max = m_eff - 1;
-  int nblk = words_per_row;
-  int K = nblk << 5;
-  __global const uint* p0 = active ? (plane0 + (size_t)gn * (size_t)nblk) : 0;
-  __global const uint* p1 = active ? (plane1 + (size_t)gn * (size_t)nblk) : 0;
-  float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f);
-  float8 acc3 = (float8)(0.0f), acc4 = (float8)(0.0f), acc5 = (float8)(0.0f);
-  int n4 = nblk >> 2;
-  __attribute__((opencl_unroll_hint(1)))
-  for (int i = sg; i < n4; i += 8) {
-    int b0 = i << 2;
-    uint4 s4 = active ? *((__global const uint4*)(p0 + b0)) : (uint4)(0u);
-    uint4 m4 = active ? *((__global const uint4*)(p1 + b0)) : (uint4)(0u);
-    uint swa[4] = {s4.x, s4.y, s4.z, s4.w}, mwa[4] = {m4.x, m4.y, m4.z, m4.w};
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      int ko = (b0 + j) << 5;
-      int8 bv0 = ze_lm2b_unpack_k16(swa[j], mwa[j], 0);
-      int8 bv1 = ze_lm2b_unpack_k16(swa[j], mwa[j], 8);
-      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
-      if (m_eff > 8)  ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
-      if (m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);
-      if (m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);
-      if (m_eff > 32) ZE_LM2B_US2_STEP(32, ko, bv0, bv1, acc4);
-      if (m_eff > 40) ZE_LM2B_US2_STEP(40, ko, bv0, bv1, acc5);
-    }
-  }
-  if (sg == 0) {
-    for (int b = n4 << 2; b < nblk; ++b) {
-      uint sw = active ? p0[b] : 0u;
-      uint mw = active ? p1[b] : 0u;
-      int ko = b << 5;
-      int8 bv0 = ze_lm2b_unpack_k16(sw, mw, 0);
-      int8 bv1 = ze_lm2b_unpack_k16(sw, mw, 8);
-      ZE_LM2B_US2_STEP(0, ko, bv0, bv1, acc0);
-      if (m_eff > 8)  ZE_LM2B_US2_STEP(8, ko, bv0, bv1, acc1);
-      if (m_eff > 16) ZE_LM2B_US2_STEP(16, ko, bv0, bv1, acc2);
-      if (m_eff > 24) ZE_LM2B_US2_STEP(24, ko, bv0, bv1, acc3);
-      if (m_eff > 32) ZE_LM2B_US2_STEP(32, ko, bv0, bv1, acc4);
-      if (m_eff > 40) ZE_LM2B_US2_STEP(40, ko, bv0, bv1, acc5);
-    }
-  }
-  __local float s_red[8][128];
-  float rsc = active ? ze_f16_to_f32(row_scale[gn]) : 0.0f;
-  ZE_LM2B_REDUCE_8(acc0, 0);
-  if (m_eff > 8)  ZE_LM2B_REDUCE_8(acc1, 8);
-  if (m_eff > 16) ZE_LM2B_REDUCE_8(acc2, 16);
-  if (m_eff > 24) ZE_LM2B_REDUCE_8(acc3, 24);
-  if (m_eff > 32) ZE_LM2B_REDUCE_8(acc4, 32);
-  if (m_eff > 40) ZE_LM2B_REDUCE_8(acc5, 40);
-}
+DEFINE_ZE_LM2B_SCORE_BATCH_KS8(k_muse_lm_head_2b_score_batch_m32_ks8, 32, 4)
+DEFINE_ZE_LM2B_SCORE_BATCH_KS8(k_muse_lm_head_2b_score_batch_m48_ks8, 48, 6)
+DEFINE_ZE_LM2B_SCORE_BATCH_KS8(k_muse_lm_head_2b_score_batch_m64_ks8, 64, 8)
 
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_lm_head_topk_radix(

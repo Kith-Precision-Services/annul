@@ -6158,6 +6158,10 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* lm_head_2b_score_batch_m16_ks8 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_m32_ks8 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_m48_ks8 = nullptr;
+    const GpuKernelInfo* lm_head_2b_score_batch_m64_ks8 = nullptr;
+    const GpuKernelInfo* gqa16_tree_shared_w4 = nullptr;
+    const GpuKernelInfo* gqa16_tree_shared_w4_tq4 = nullptr;
+    const GpuKernelInfo* gqa16_tree_shared_w4_tq8k = nullptr;
 #endif
     const GpuKernelInfo* q8_gemv_m1_q8 = nullptr;
     const GpuKernelInfo* muse_q8_gemv_m1 = nullptr;
@@ -6886,6 +6890,10 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_m16_ks8", k_.lm_head_2b_score_batch_m16_ks8);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_m32_ks8", k_.lm_head_2b_score_batch_m32_ks8);
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_m48_ks8", k_.lm_head_2b_score_batch_m48_ks8);
+    (void)try_find_sub("k_muse_lm_head_2b_score_batch_m64_ks8", k_.lm_head_2b_score_batch_m64_ks8);
+    (void)try_find_sub("k_muse_gqa16_tree_shared_w4", k_.gqa16_tree_shared_w4);
+    (void)try_find_sub("k_muse_gqa16_tree_shared_w4_tq4", k_.gqa16_tree_shared_w4_tq4);
+    (void)try_find_sub("k_muse_gqa16_tree_shared_w4_tq8k", k_.gqa16_tree_shared_w4_tq8k);
     (void)try_find_sub("k_muse_fitq2_reduce_splitk", k_.fitq2_reduce_splitk);
     (void)try_find_sub("k_muse_fitq2_prep_x_s4", k_.fitq2_prep_x_s4);
     (void)try_find_sub("k_muse_fitq2_swiglu_prep_x_s4", k_.fitq2_swiglu_prep_x_s4);
@@ -12828,6 +12836,7 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     if (k_.q8_wmma32_int8 != nullptr) return 64;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    if (k_.lm_head_2b_score_batch_m64_ks8 != nullptr) return 64;
     if (k_.lm_head_2b_score_batch_m48_ks8 != nullptr) return 48;
     if (k_.q8_wmma32_int8 != nullptr) return 32;
 #else
@@ -12951,6 +12960,10 @@ class MuseGlimmerEngine {
             sl_bx = 128;
           } else if (mc <= 48 && k_.lm_head_2b_score_batch_m48_ks8 != nullptr) {
             sl_2b_k = k_.lm_head_2b_score_batch_m48_ks8;
+            sl_gx = static_cast<uint32_t>((V + 15) / 16);
+            sl_bx = 128;
+          } else if (mc <= 64 && k_.lm_head_2b_score_batch_m64_ks8 != nullptr) {
+            sl_2b_k = k_.lm_head_2b_score_batch_m64_ks8;
             sl_gx = static_cast<uint32_t>((V + 15) / 16);
             sl_bx = 128;
           }
@@ -15141,7 +15154,6 @@ class MuseGlimmerEngine {
           }
         }
         if (M <= 64 && q8_ks_ok) {
-          const bool narrow = (N <= 1024 && k_.q8_wmma32_ks16_int8 != nullptr);
           if (M > 32 && M <= 48) {
             const bool narrow48 = (N <= 1024 && k_.q8_wmma48_ks16_int8 != nullptr);
             const GpuKernelInfo* qk48 = narrow48 ? k_.q8_wmma48_ks16_int8 : k_.q8_wmma48_ks_int8;
@@ -15150,6 +15162,7 @@ class MuseGlimmerEngine {
                                   narrow48 ? 256 : 128);
             }
           }
+          const bool narrow = (N <= 1024 && k_.q8_wmma32_ks16_int8 != nullptr);
           const GpuKernelInfo* qk = narrow ? k_.q8_wmma32_ks16_int8 : k_.q8_wmma32_ks_int8;
           if (qk != nullptr) {
             return emit_q8_int8(qk, static_cast<uint32_t>((N + 15) / 16),
@@ -19038,7 +19051,23 @@ class MuseGlimmerEngine {
     const bool has_margin_guard = want_shortlist && (opts_.lm_head_shortlist_margin_min > 0.0f);
     const bool use_wmma_attn = (arch_.head_dim == 128 && (arch_.n_heads / arch_.n_kv_heads) <= 16);
     const bool base_tq4 = use_tq4_kv();
-    const bool is_prefill_fa2 = (!is_batched && is_linear && M > 16 && use_wmma_attn);
+    const bool shared_tree_kernels_ok =
+        (!has_any_tq4_kv() || k_.gqa16_tree_shared_tq4 != nullptr) &&
+        (!has_any_tq8k_kv() || k_.gqa16_tree_shared_tq8k != nullptr) &&
+        (!has_any_fp16_kv() || k_.gqa16_tree_shared != nullptr);
+    // On Catalyst-ZE, short warm-prefix tails (M=5..64, pos0>=2048) severely under-fill
+    // the 24 Xe2 cores on FA2-W8 (4 WGs) or re-read 32k KV M times on flash_split_tree;
+    // routing them to Split-K shared-KV tree attention shares 1 KV read per 8 Q-rows
+    // across 8..16 KV splits (16..64 WGs).
+    const bool ze_short_warm_tail =
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+        (!is_batched && is_linear && M >= 5 && M <= 64 && pos0 >= 2048 &&
+         use_wmma_attn && shared_tree_kernels_ok);
+#else
+        false;
+#endif
+    const bool is_prefill_fa2 =
+        (!is_batched && is_linear && M > 16 && use_wmma_attn && !ze_short_warm_tail);
     const bool has_tree64 = (tree_plan64 != nullptr) || prepopulated_gpu_tree;
     bool batched_bidir_shared_ok = false;
     if (is_batched_bidir && M >= 8 && M <= kMaxTreeGraphTokens) {
@@ -19056,13 +19085,9 @@ class MuseGlimmerEngine {
         seg_start = seg_end;
       }
     }
-    const bool shared_tree_kernels_ok =
-        (!has_any_tq4_kv() || k_.gqa16_tree_shared_tq4 != nullptr) &&
-        (!has_any_tq8k_kv() || k_.gqa16_tree_shared_tq8k != nullptr) &&
-        (!has_any_fp16_kv() || k_.gqa16_tree_shared != nullptr);
     const bool use_shared_tree64 =
         shared_tree_kernels_ok &&
-        (mode == ForwardMode::TreeVerify || mode == ForwardMode::SoloSpecDraft) &&
+        (mode == ForwardMode::TreeVerify || mode == ForwardMode::SoloSpecDraft || ze_short_warm_tail) &&
         M >= 2 && M <= kMaxTreeGraphTokens &&
         use_wmma_attn && !is_prefill_fa2 &&
         (!is_batched ||
@@ -19078,7 +19103,9 @@ class MuseGlimmerEngine {
     const bool batched_standard_64 =
         is_batched && mode == ForwardMode::Standard && M <= kMaxTreeGraphTokens;
     const bool use_graph_meta =
-        (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir || batched_standard_64) && !is_prefill_fa2;
+        (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir || batched_standard_64 ||
+         ze_short_warm_tail) &&
+        !is_prefill_fa2;
     const bool loop_early_exit_active =
         loop_sidecar_loaded_ && (loop_passes_ > 1) && (opts_.loop_exit_eps > 0.0f) &&
         (std::max<int32_t>(2, loop_min_passes_) < loop_passes_);
@@ -19227,6 +19254,9 @@ class MuseGlimmerEngine {
         for (int32_t m = 0; m < M; ++m) {
           gm.rope_pos[m] = pos0 + m;
           gm.kv_write_pos[m] = pos0 + m;
+          if (ze_short_warm_tail) {
+            gm.ancestry_mask64[m] = (m < 63) ? ((1ull << (m + 1)) - 1ull) : ~0ull;
+          }
         }
       }
       if (!gpu_h2d(graph_meta_buf_, 0, &gm, sizeof(gm), err)) return false;
@@ -19287,7 +19317,9 @@ class MuseGlimmerEngine {
     const uint64_t dev_mask_va =
         (mode == ForwardMode::TreeVerify) ? gm_va(offsetof(GraphMetaHost, ancestry_mask)) : slot_end_va;
     const uint64_t dev_mask64_va =
-        (mode == ForwardMode::TreeVerify) ? gm_va(offsetof(GraphMetaHost, ancestry_mask64)) : 0ull;
+        (mode == ForwardMode::TreeVerify || ze_short_warm_tail)
+            ? gm_va(offsetof(GraphMetaHost, ancestry_mask64))
+            : 0ull;
     const uint64_t dev_rbp_va =
         ((is_batched && prepopulated_gpu_tree) || batched_bidir_shared_ok)
             ? gm_va(offsetof(GraphMetaHost, row_base_pos))
@@ -21639,6 +21671,17 @@ class MuseGlimmerEngine {
                       : k_.gqa16_tree_shared;
               uint32_t sh_gy = static_cast<uint32_t>((M + tree_wg_stride - 1) / tree_wg_stride);
               uint16_t sh_bx = 256u;
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+              const GpuKernelInfo* sh_w4_k =
+                  tq4 ? (k_tq8 ? k_.gqa16_tree_shared_w4_tq8k : k_.gqa16_tree_shared_w4_tq4)
+                      : k_.gqa16_tree_shared_w4;
+              if (sh_w4_k != nullptr && (tree_wg_stride <= 4 || (!is_batched && M <= 4))) {
+                const int32_t w4_stride = (tree_wg_stride < 4) ? tree_wg_stride : 4;
+                sh_k = sh_w4_k;
+                sh_gy = static_cast<uint32_t>((M + w4_stride - 1) / w4_stride);
+                sh_bx = 128u;
+              }
+#endif
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
               const GpuKernelInfo* sh_mpp_k =
                   tq4 ? (k_tq8 ? k_.gqa16_tree_shared_mpp_tq8k : k_.gqa16_tree_shared_mpp_tq4)
@@ -27444,6 +27487,7 @@ class MuseGlimmerEngine {
     static constexpr int32_t kMuseVerifyKvSplits = ANNUL_MUSE_VERIFY_KV_SPLITS;
   #elif (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
         (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
+        (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE) || \
         (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     static constexpr int32_t kMuseVerifyKvSplits = 16;
   #else

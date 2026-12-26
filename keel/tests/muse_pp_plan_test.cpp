@@ -360,18 +360,24 @@ int main() {
     // PP=3 per-cohort DFlash-2 ring planner from C=2 all the way to C=128 (K = N+1 = 4 cohorts x <=32 slots).
     const auto pp2 = plan_pp_dflash2_cohorts(2, 3, 64, 32, 32);
     assert(pp2.cohorts.size() == 2u && pp2.max_cohort_streams == 1 && pp2.per_stream_nodes == 32);
+    const auto pp8_c = plan_pp_dflash2_cohorts(8, 3, 16, 64, 32);
+    assert(pp8_c.cohorts.size() == 4u && pp8_c.max_cohort_streams == 2 &&
+           pp8_c.per_stream_nodes == 16 && pp8_c.max_cohort_rows == 32);
     const auto pp12_32 = plan_pp_dflash2_cohorts(12, 3, 64, 32, 32);
     assert(pp12_32.cohorts.size() == 4u && pp12_32.max_cohort_streams == 3 &&
            pp12_32.per_stream_nodes == 8 && pp12_32.max_cohort_rows == 24);
     const auto pp12_64 = plan_pp_dflash2_cohorts(12, 3, 64, 64, 32);
     assert(pp12_64.cohorts.size() == 4u && pp12_64.max_cohort_streams == 3 &&
-           pp12_64.per_stream_nodes == 16 && pp12_64.max_cohort_rows == 48);
+           pp12_64.per_stream_nodes == 8 && pp12_64.max_cohort_rows == 24);
+    const auto pp16_64 = plan_pp_dflash2_cohorts(16, 3, 16, 64, 32);
+    assert(pp16_64.cohorts.size() == 4u && pp16_64.max_cohort_streams == 4 &&
+           pp16_64.per_stream_nodes == 8 && pp16_64.max_cohort_rows == 32);
     const auto pp32_64 = plan_pp_dflash2_cohorts(32, 3, 64, 64, 32);
     assert(pp32_64.cohorts.size() == 4u && pp32_64.max_cohort_streams == 8 &&
            pp32_64.per_stream_nodes == 8 && pp32_64.max_cohort_rows == 64);
     const auto pp32_128 = plan_pp_dflash2_cohorts(32, 3, 64, 128, 32);
     assert(pp32_128.cohorts.size() == 4u && pp32_128.max_cohort_streams == 8 &&
-           pp32_128.per_stream_nodes == 16 && pp32_128.max_cohort_rows == 128);
+           pp32_128.per_stream_nodes == 8 && pp32_128.max_cohort_rows == 64);
     const auto pp96_128 = plan_pp_dflash2_cohorts(96, 3, 64, 128, 32);
     assert(pp96_128.cohorts.size() == 4u && pp96_128.max_cohort_streams == 24 &&
            pp96_128.per_stream_nodes == 4 && pp96_128.max_cohort_rows == 96);
@@ -639,7 +645,7 @@ int main() {
            pp8_8.per_stream_nodes == 64 && pp8_8.max_cohort_rows == 64);
     const auto pp8_32 = plan_pp_dflash2_cohorts(32, 8, 64, 64, 32);
     assert(pp8_32.cohorts.size() == 9u && pp8_32.max_cohort_streams == 4 &&
-           pp8_32.per_stream_nodes == 16 && pp8_32.max_cohort_rows == 64);
+           pp8_32.per_stream_nodes == 8 && pp8_32.max_cohort_rows == 32);
     const auto pp8_64 = plan_pp_dflash2_cohorts(64, 8, 64, 64, 32);
     assert(pp8_64.cohorts.size() == 9u && pp8_64.max_cohort_streams == 8 &&
            pp8_64.per_stream_nodes == 8 && pp8_64.max_cohort_rows == 64);
@@ -648,7 +654,7 @@ int main() {
            pp8_128.per_stream_nodes == 8 && pp8_128.max_cohort_rows == 120);
     const auto pp16_64 = plan_pp_dflash2_cohorts(64, 16, 64, 64, 32);
     assert(pp16_64.cohorts.size() == 16u && pp16_64.max_cohort_streams == 4 &&
-           pp16_64.per_stream_nodes == 16 && pp16_64.max_cohort_rows == 64);
+           pp16_64.per_stream_nodes == 8 && pp16_64.max_cohort_rows == 32);
     const auto pp20_clamped = plan_pp_dflash2_cohorts(32, 20, 64, 64, 32);
     assert(pp20_clamped.cohorts.size() == 16u && pp20_clamped.max_cohort_streams == 2 &&
            pp20_clamped.per_stream_nodes == 32 && pp20_clamped.max_cohort_rows == 64);
