@@ -248,6 +248,22 @@ inline constexpr BatchedTreeLayout plan_batched_tree_layout(
   return out;
 }
 
+// Resolves the DFlash-2 draft block for one tree-decode step. The compact
+// --dflash-draft-block clamp only applies to narrow verify buckets (V_b < 16):
+// a wide bucket already pays for full tree depth, so the option is ignored
+// there and B_blk is exactly what it would be with the option at 0. C == 1
+// never compacts. The use_pack_lm branch keeps its own option == 0 default.
+inline constexpr int32_t dflash2_effective_draft_block(
+    int32_t n_streams, int32_t per_stream_nodes, int32_t block_size_full,
+    int32_t draft_block, bool use_pack_lm) noexcept {
+  if (n_streams <= 1) return block_size_full;
+  const int32_t max_eff_blk =
+      std::clamp<int32_t>(std::min(block_size_full, per_stream_nodes), 2, block_size_full);
+  if (draft_block <= 0 || per_stream_nodes >= 16) return use_pack_lm ? max_eff_blk : block_size_full;
+  return use_pack_lm ? std::clamp<int32_t>(std::min(draft_block, max_eff_blk), 2, block_size_full)
+                     : std::clamp<int32_t>(draft_block, 2, max_eff_blk);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Shared GPU Kernel ABIs (64-node verifier + GPU DFlash-2 tree builder)
 // ---------------------------------------------------------------------------

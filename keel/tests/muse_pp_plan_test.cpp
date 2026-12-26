@@ -780,6 +780,30 @@ int main() {
     static_assert((pp_flag::kAsyncPpPrefillOut & pp_flag::kAsyncPpPrefillIn) == 0u);
   }
 
+    // DFlash-2 effective draft block: the compact clamp only bites for C>=2
+    // with a narrow verify bucket (V_b < 16). C==1 always takes the full
+    // block; wide buckets ignore the option exactly as option==0; V_b<16
+    // keeps the pack / non-pack defaults when the option is 0.
+    using kps::keel::muse_tree::dflash2_effective_draft_block;
+    constexpr int32_t kFull = 16;
+    for (bool pack : {false, true}) {
+      for (int32_t opt : {0, 6, 16}) {
+        assert(dflash2_effective_draft_block(1, 8, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(1, 64, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 16, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 32, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 64, kFull, opt, pack) == kFull);
+      }
+      // V_b=8: max_eff_blk=8.
+      assert(dflash2_effective_draft_block(2, 8, kFull, 0, pack) == (pack ? 8 : kFull));
+      assert(dflash2_effective_draft_block(2, 8, kFull, 6, pack) == 6);
+      assert(dflash2_effective_draft_block(2, 8, kFull, 16, pack) == 8);
+      // V_b=15: max_eff_blk=15.
+      assert(dflash2_effective_draft_block(2, 15, kFull, 0, pack) == (pack ? 15 : kFull));
+      assert(dflash2_effective_draft_block(2, 15, kFull, 6, pack) == 6);
+      assert(dflash2_effective_draft_block(2, 15, kFull, 16, pack) == 15);
+    }
+
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;
