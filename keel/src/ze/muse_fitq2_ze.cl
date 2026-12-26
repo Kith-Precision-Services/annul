@@ -4,7 +4,8 @@
 // KPS Keel — Clean-Room Intel Xe2 Battlemage (bmg-g31 / bmg-g21) FITQ2-3.03 Kernels.
 //
 // Targets offline ocloc compilation (`ocloc compile -device bmg-g31 -options '-cl-std=CL3.0
-// -cl-intel-greater-than-4GB-buffer-required'`) into native .zebin for Catalyst-ZE.
+// -cl-intel-greater-than-4GB-buffer-required' -internal_options '-ze-intel-enable-auto-large-GRF-mode'`)
+// into native .zebin for Catalyst-ZE (see `tools/ze_compile_audit.py`).
 //
 // Implements the exact locked "FTQ2" wire contract:
 //   - Register-only 128-pt FWHT + LSB-first suh + symmetric int8 quant + exact

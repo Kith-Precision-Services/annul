@@ -4,10 +4,11 @@
 // KPS Keel — Offline Intel Xe2 Battlemage (bmg-g31 / bmg-g21) Muse Glimmer 1.5
 // Umbrella Kernel Export TU.
 //
-// Compiled strictly offline via:
+// Compiled strictly offline via `tools/ze_compile_audit.py --compile` or:
 //   ocloc compile -file keel/src/ze/muse_ze_kernels.cl -device bmg-g31 \
 //     -options '-cl-std=CL3.0 -cl-intel-greater-than-4GB-buffer-required -I keel/src/ze' \
-//     -output muse_bmg_g31
+//     -internal_options '-ze-intel-enable-auto-large-GRF-mode' \
+//     -output muse_bmg_g31 -output_no_suffix
 
 #include "muse_core_ze.cl"
 #include "muse_mxfp4_ze.cl"
