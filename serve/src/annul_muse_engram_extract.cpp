@@ -1091,9 +1091,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  // ---------------- Fit per-site Q_cf (Heads 0,2) and orthogonal Q_gen (Heads 1,3) ----------------
+  // ---------------- Fit per-site Q_cf (Heads 0,2) and orthogonal Q_gen (Heads 1,3) [v2 only] ----------------
   const size_t n_gen = static_cast<size_t>(gen_res_filled);
   std::vector<SiteBasis> bases(static_cast<size_t>(n_taps));
+  if (engram_version != 3)
   for (int32_t ti = 0; ti < n_taps; ++ti) {
     const auto t_svd = std::chrono::steady_clock::now();
     auto& sb = bases[ti];
@@ -1207,7 +1208,9 @@ int main(int argc, char** argv) {
   std::vector<uint64_t> cf_cnt_total(static_cast<size_t>(n_taps), 0u);
 
   // ---------------- Pass 2: Full projection & exact engram.v2 bucket accumulation ----------------
-  const size_t rows_per_site = static_cast<size_t>(kEngramHeads) * static_cast<size_t>(buckets);
+  const size_t rows_per_site = (engram_version == 3)
+      ? 0u
+      : (static_cast<size_t>(kEngramHeads) * static_cast<size_t>(buckets));
   std::vector<std::vector<double>> tbl_sum(
       static_cast<size_t>(n_taps), std::vector<double>(rows_per_site * static_cast<size_t>(kEngramHeadDim), 0.0));
   std::vector<std::vector<uint32_t>> tbl_cnt(
