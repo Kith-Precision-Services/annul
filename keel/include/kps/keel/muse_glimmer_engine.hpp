@@ -12348,10 +12348,11 @@ class MuseGlimmerEngine {
       if (!gpu_alloc_device(align_up(loff, 4096u), 2ull << 20, loop_scratch_buf_, err)) return false;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       if (opts_.use_graphs && split_graph_slab_pool_.empty()) {
-        // Pre-allocate 16 x 1 MiB reusable host kernarg slabs for SplitLoopGraph segments
-        // so mid-decode lazy graph capture never triggers synchronous KFD VMM allocations.
-        split_graph_slab_pool_.reserve(16u);
-        for (size_t pi = 0; pi < 16u; ++pi) {
+        // Pre-allocate 32 x 1 MiB reusable host kernarg slabs for SplitLoopGraph segments
+        // so mid-decode lazy graph capture across single and batched shapes never triggers
+        // synchronous KFD VMM allocations.
+        split_graph_slab_pool_.reserve(32u);
+        for (size_t pi = 0; pi < 32u; ++pi) {
           GpuBuf slab{};
           if (!gpu_alloc_host(1ull << 20, 4096u, slab, err)) return false;
           split_graph_slab_pool_.push_back(slab);
@@ -15078,7 +15079,7 @@ class MuseGlimmerEngine {
     if (ze_) ze_->destroy_sequence(s.ze_seq);
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (s.aql_seq.owned_kernarg_slab.va != 0ull) {
-      if (s.aql_seq.owned_kernarg_slab.size == (1ull << 20) && split_graph_slab_pool_.size() < 32u) {
+      if (s.aql_seq.owned_kernarg_slab.size == (1ull << 20) && split_graph_slab_pool_.size() < 64u) {
         split_graph_slab_pool_.push_back(s.aql_seq.owned_kernarg_slab);
         s.aql_seq.owned_kernarg_slab = {};
       } else if (kfd_) {
@@ -18723,8 +18724,7 @@ class MuseGlimmerEngine {
         (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir || batched_standard_64) && !is_prefill_fa2;
     const bool loop_early_exit_active =
         loop_sidecar_loaded_ && (loop_passes_ > 1) && (opts_.loop_exit_eps > 0.0f) &&
-        (std::max<int32_t>(2, loop_min_passes_) < loop_passes_) &&
-        !(is_batched && M >= 4);
+        (std::max<int32_t>(2, loop_min_passes_) < loop_passes_);
     const bool base_graph_shape_ok =
         opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
         (vis_scatter_n_ == 0) &&
@@ -19201,8 +19201,7 @@ class MuseGlimmerEngine {
       const bool use_loop_schedule = loop_sidecar_loaded_ && loop_passes_ > 1 && mode != ForwardMode::SoloSpecDraft;
       const int32_t loop_check_min_p = std::max<int32_t>(2, loop_min_passes_);
       const bool use_loop_early_exit =
-          use_loop_schedule && (opts_.loop_exit_eps > 0.0f) && (loop_check_min_p < loop_passes_) &&
-          !(is_batched && M >= 4);
+          use_loop_schedule && (opts_.loop_exit_eps > 0.0f) && (loop_check_min_p < loop_passes_);
       int32_t exited_pass = 0;
       const auto [v_ls_fwd, v_le_fwd] = stage_layer_bounds();
       (void)v_le_fwd;

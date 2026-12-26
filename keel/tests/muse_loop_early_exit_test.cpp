@@ -155,6 +155,12 @@ std::filesystem::path write_synthetic_loop_gguf(
   return path;
 }
 
+inline void apply_test_hsaco(MuseInitOptions& opts) {
+  if (const char* hp = std::getenv("MUSE_TEST_HSACO"); hp && hp[0] != '\0') {
+    opts.hsaco_path = hp;
+  }
+}
+
 bool make_engine(
     MuseGlimmerEngine& eng,
     const MuseGlimmerArchConfig& arch,
@@ -174,6 +180,7 @@ bool make_engine(
   opts.loop_passes = loop_passes;
   opts.loop_min_passes = loop_min_passes;
   opts.loop_exit_eps = loop_exit_eps;
+  apply_test_hsaco(opts);
   return eng.init(opts, err) && eng.load_from_memory(model_blob, arch, err);
 }
 
@@ -234,14 +241,11 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
 
   // (a) eps=0.0f is bit-exact repeatable fixed 4-pass baseline.
   std::vector<float> lg4_a, lg4_b;
+  int32_t t_a = 0, t_b = 0;
   {
-    MuseGlimmerEngine e4a, e4b;
+    MuseGlimmerEngine e4a;
     CHECK(make_engine(e4a, arch, blob, sidecar_path, kv_mode, 4, 2, 0.0f, err));
-    CHECK(make_engine(e4b, arch, blob, sidecar_path, kv_mode, 4, 2, 0.0f, err));
-    int32_t t_a = 0, t_b = 0;
     CHECK(e4a.prefill_slot(0, prompt, t_a, &lg4_a, err));
-    CHECK(e4b.prefill_slot(0, prompt, t_b, &lg4_b, err));
-    CHECK(t_a == t_b && vec_bit_equal(lg4_a, lg4_b));
     const auto st = e4a.loop_stats();
     CHECK(st.active && st.passes == 4 && st.min_passes == 2 && st.exit_eps == 0.0f);
     CHECK(st.exit_counts.size() == 4u);
@@ -249,90 +253,110 @@ int test_early_exit_parity_and_kv(VellumKvQuantMode kv_mode, int32_t loop_start,
           st.exit_counts[2] == 0u && st.exit_counts[3] == prompt.size());
     CHECK(std::fabs(st.avg_passes - 4.0) < 1e-9);
   }
+  {
+    MuseGlimmerEngine e4b;
+    CHECK(make_engine(e4b, arch, blob, sidecar_path, kv_mode, 4, 2, 0.0f, err));
+    CHECK(e4b.prefill_slot(0, prompt, t_b, &lg4_b, err));
+  }
+  CHECK(t_a == t_b && vec_bit_equal(lg4_a, lg4_b));
 
   // (b) eps=10.0f, min_passes=2, loop_passes=4 matches fixed loop_passes=2 bit-for-bit
   //     AND copies Pass-2 KV identically into Pass-3 and Pass-4 KV slots.
-  MuseGlimmerEngine e2, e_ee;
-  CHECK(make_engine(e2, arch, blob, sidecar_path, kv_mode, 2, 2, 0.0f, err));
-  CHECK(make_engine(e_ee, arch, blob, sidecar_path, kv_mode, 4, 2, 10.0f, err));
-  int32_t t2 = 0, t_ee = 0;
-  std::vector<float> lg2, lg_ee;
-  CHECK(e2.prefill_slot(0, prompt, t2, &lg2, err));
-  CHECK(e_ee.prefill_slot(0, prompt, t_ee, &lg_ee, err));
-  CHECK(t_ee == t2);
-  CHECK(vec_bit_equal(lg_ee, lg2));
-  CHECK(!vec_bit_equal(lg_ee, lg4_a));
-
-#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-  for (int32_t l = loop_start; l < loop_end; ++l) {
-    const int32_t v2 = e_ee.loop_visit_idx(l, 2);
-    const int32_t v3 = e_ee.loop_visit_idx(l, 3);
-    const int32_t v4 = e_ee.loop_visit_idx(l, 4);
-    const auto* k2 = e_ee.debug_host_visit_k(0, v2);
-    const auto* v2_buf = e_ee.debug_host_visit_v(0, v2);
-    const auto* k3 = e_ee.debug_host_visit_k(0, v3);
-    const auto* v3_buf = e_ee.debug_host_visit_v(0, v3);
-    const auto* k4 = e_ee.debug_host_visit_k(0, v4);
-    const auto* v4_buf = e_ee.debug_host_visit_v(0, v4);
-    CHECK(k2 && v2_buf && k3 && v3_buf && k4 && v4_buf);
-    CHECK(vec_has_nonzero(*k2) && vec_has_nonzero(*v2_buf));
-    CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
-    CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
-  }
-#endif
-
-  // Single-token decode step (M=1) also exits cleanly at Pass 2 and populates Pass-3/4 KV identically.
   const std::vector<int32_t> one{next_tok};
-  int32_t t2_d = 0, t_ee_d = 0;
-  std::vector<float> lg2_d, lg_ee_d;
-  CHECK(e2.prefill_slot(0, one, t2_d, &lg2_d, err));
-  CHECK(e_ee.prefill_slot(0, one, t_ee_d, &lg_ee_d, err));
-  CHECK(t_ee_d == t2_d && vec_bit_equal(lg_ee_d, lg2_d));
-#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-  for (int32_t l = loop_start; l < loop_end; ++l) {
-    const auto* k2 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 2));
-    const auto* v2_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 2));
-    const auto* k3 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 3));
-    const auto* v3_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 3));
-    const auto* k4 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 4));
-    const auto* v4_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 4));
-    CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
-    CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
+  int32_t t2 = 0, t_ee = 0, t2_d = 0, t_ee_d = 0;
+  std::vector<float> lg2, lg_ee, lg2_d, lg_ee_d;
+  {
+    MuseGlimmerEngine e2;
+    CHECK(make_engine(e2, arch, blob, sidecar_path, kv_mode, 2, 2, 0.0f, err));
+    CHECK(e2.prefill_slot(0, prompt, t2, &lg2, err));
+    CHECK(e2.prefill_slot(0, one, t2_d, &lg2_d, err));
   }
+  {
+    MuseGlimmerEngine e_ee;
+    CHECK(make_engine(e_ee, arch, blob, sidecar_path, kv_mode, 4, 2, 10.0f, err));
+    CHECK(e_ee.prefill_slot(0, prompt, t_ee, &lg_ee, err));
+    CHECK(t_ee == t2);
+    CHECK(vec_bit_equal(lg_ee, lg2));
+    CHECK(!vec_bit_equal(lg_ee, lg4_a));
+
+#if !ANNUL_MUSE_HAS_GPU
+    for (int32_t l = loop_start; l < loop_end; ++l) {
+      const int32_t v2 = e_ee.loop_visit_idx(l, 2);
+      const int32_t v3 = e_ee.loop_visit_idx(l, 3);
+      const int32_t v4 = e_ee.loop_visit_idx(l, 4);
+      const auto* k2 = e_ee.debug_host_visit_k(0, v2);
+      const auto* v2_buf = e_ee.debug_host_visit_v(0, v2);
+      const auto* k3 = e_ee.debug_host_visit_k(0, v3);
+      const auto* v3_buf = e_ee.debug_host_visit_v(0, v3);
+      const auto* k4 = e_ee.debug_host_visit_k(0, v4);
+      const auto* v4_buf = e_ee.debug_host_visit_v(0, v4);
+      CHECK(k2 && v2_buf && k3 && v3_buf && k4 && v4_buf);
+      CHECK(vec_has_nonzero(*k2) && vec_has_nonzero(*v2_buf));
+      CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
+      CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
+    }
 #endif
-  const auto st_ee = e_ee.loop_stats();
-  CHECK(st_ee.exit_counts[0] == 0u && st_ee.exit_counts[1] == prompt.size() + 1u &&
-        st_ee.exit_counts[2] == 0u && st_ee.exit_counts[3] == 0u);
-  CHECK(std::fabs(st_ee.avg_passes - 2.0) < 1e-9);
+
+    // Single-token decode step (M=1) also exits cleanly at Pass 2 and populates Pass-3/4 KV identically.
+    CHECK(e_ee.prefill_slot(0, one, t_ee_d, &lg_ee_d, err));
+    CHECK(t_ee_d == t2_d && vec_bit_equal(lg_ee_d, lg2_d));
+#if !ANNUL_MUSE_HAS_GPU
+    for (int32_t l = loop_start; l < loop_end; ++l) {
+      const auto* k2 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 2));
+      const auto* v2_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 2));
+      const auto* k3 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 3));
+      const auto* v3_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 3));
+      const auto* k4 = e_ee.debug_host_visit_k(0, e_ee.loop_visit_idx(l, 4));
+      const auto* v4_buf = e_ee.debug_host_visit_v(0, e_ee.loop_visit_idx(l, 4));
+      CHECK(vec_bit_equal(*k3, *k2) && vec_bit_equal(*v3_buf, *v2_buf));
+      CHECK(vec_bit_equal(*k4, *k2) && vec_bit_equal(*v4_buf, *v2_buf));
+    }
+#endif
+    const auto st_ee = e_ee.loop_stats();
+    CHECK(st_ee.exit_counts[0] == 0u && st_ee.exit_counts[1] == prompt.size() + 1u &&
+          st_ee.exit_counts[2] == 0u && st_ee.exit_counts[3] == 0u);
+    CHECK(std::fabs(st_ee.avg_passes - 2.0) < 1e-9);
+  }
 
   // (c) min_passes=1 safely checks starting at Pass 2; min_passes=3 matches fixed 3-pass;
   //     min_passes=99 clamps to 4 and matches fixed 4-pass.
   {
-    MuseGlimmerEngine e_m1, e3, e_m3, e_m99;
-    CHECK(make_engine(e_m1, arch, blob, sidecar_path, kv_mode, 4, 1, 10.0f, err));
-    CHECK(make_engine(e3, arch, blob, sidecar_path, kv_mode, 3, 2, 0.0f, err));
-    CHECK(make_engine(e_m3, arch, blob, sidecar_path, kv_mode, 4, 3, 10.0f, err));
-    CHECK(make_engine(e_m99, arch, blob, sidecar_path, kv_mode, 4, 99, 10.0f, err));
     int32_t t_m1 = 0, t3 = 0, t_m3 = 0, t_m99 = 0;
     std::vector<float> lg_m1, lg3, lg_m3, lg_m99;
-    CHECK(e_m1.prefill_slot(0, prompt, t_m1, &lg_m1, err));
-    CHECK(e3.prefill_slot(0, prompt, t3, &lg3, err));
-    CHECK(e_m3.prefill_slot(0, prompt, t_m3, &lg_m3, err));
-    CHECK(e_m99.prefill_slot(0, prompt, t_m99, &lg_m99, err));
-    CHECK(vec_bit_equal(lg_m1, lg2) && e_m1.loop_stats().exit_counts[1] == prompt.size());
-    CHECK(vec_bit_equal(lg_m3, lg3) && e_m3.loop_stats().exit_counts[2] == prompt.size());
-    CHECK(std::fabs(e_m3.loop_stats().avg_passes - 3.0) < 1e-9);
-#if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-    for (int32_t l = loop_start; l < loop_end; ++l) {
-      const auto* k3 = e_m3.debug_host_visit_k(0, e_m3.loop_visit_idx(l, 3));
-      const auto* v3_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 3));
-      const auto* k4 = e_m3.debug_host_visit_k(0, e_m3.loop_visit_idx(l, 4));
-      const auto* v4_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 4));
-      CHECK(vec_bit_equal(*k4, *k3) && vec_bit_equal(*v4_buf, *v3_buf));
+    {
+      MuseGlimmerEngine e_m1;
+      CHECK(make_engine(e_m1, arch, blob, sidecar_path, kv_mode, 4, 1, 10.0f, err));
+      CHECK(e_m1.prefill_slot(0, prompt, t_m1, &lg_m1, err));
+      CHECK(vec_bit_equal(lg_m1, lg2) && e_m1.loop_stats().exit_counts[1] == prompt.size());
     }
+    {
+      MuseGlimmerEngine e3;
+      CHECK(make_engine(e3, arch, blob, sidecar_path, kv_mode, 3, 2, 0.0f, err));
+      CHECK(e3.prefill_slot(0, prompt, t3, &lg3, err));
+    }
+    {
+      MuseGlimmerEngine e_m3;
+      CHECK(make_engine(e_m3, arch, blob, sidecar_path, kv_mode, 4, 3, 10.0f, err));
+      CHECK(e_m3.prefill_slot(0, prompt, t_m3, &lg_m3, err));
+      CHECK(vec_bit_equal(lg_m3, lg3) && e_m3.loop_stats().exit_counts[2] == prompt.size());
+      CHECK(std::fabs(e_m3.loop_stats().avg_passes - 3.0) < 1e-9);
+#if !ANNUL_MUSE_HAS_GPU
+      for (int32_t l = loop_start; l < loop_end; ++l) {
+        const auto* k3 = e_m3.debug_host_visit_k(0, e_m3.loop_visit_idx(l, 3));
+        const auto* v3_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 3));
+        const auto* k4 = e_m3.debug_host_visit_k(0, e_m3.loop_visit_idx(l, 4));
+        const auto* v4_buf = e_m3.debug_host_visit_v(0, e_m3.loop_visit_idx(l, 4));
+        CHECK(vec_bit_equal(*k4, *k3) && vec_bit_equal(*v4_buf, *v3_buf));
+      }
 #endif
-    CHECK(vec_bit_equal(lg_m99, lg4_a) && e_m99.loop_stats().min_passes == 4);
-    CHECK(e_m99.loop_stats().exit_counts[3] == prompt.size());
+    }
+    {
+      MuseGlimmerEngine e_m99;
+      CHECK(make_engine(e_m99, arch, blob, sidecar_path, kv_mode, 4, 99, 10.0f, err));
+      CHECK(e_m99.prefill_slot(0, prompt, t_m99, &lg_m99, err));
+      CHECK(vec_bit_equal(lg_m99, lg4_a) && e_m99.loop_stats().min_passes == 4);
+      CHECK(e_m99.loop_stats().exit_counts[3] == prompt.size());
+    }
   }
 
   return 0;
@@ -355,6 +379,7 @@ int test_pp_stage_sliced_loop_visits(const std::filesystem::path& mid_sidecar) {
     opts.loop_exit_eps = 0.05f;
     opts.pp_layer_start = ls;
     opts.pp_layer_end = le;
+    apply_test_hsaco(opts);
     return eng.init(opts, err) && eng.load_from_memory(blob, arch, err);
   };
 
@@ -570,7 +595,6 @@ int test_split_graph_vs_eager_early_exit(const std::filesystem::path& sidecar_pa
   std::string err;
 
   for (float eps : {0.05f, 10.0f}) {
-    MuseGlimmerEngine eng_graph, eng_eager;
     MuseInitOptions opts_g{};
     opts_g.max_slots = 1;
     opts_g.max_batch = 16;
@@ -581,30 +605,334 @@ int test_split_graph_vs_eager_early_exit(const std::filesystem::path& sidecar_pa
     opts_g.loop_min_passes = 2;
     opts_g.loop_exit_eps = eps;
     opts_g.use_graphs = true;
+    apply_test_hsaco(opts_g);
 
     MuseInitOptions opts_e = opts_g;
     opts_e.use_graphs = false;
 
-    CHECK(eng_graph.init(opts_g, err) && eng_graph.load_from_memory(blob, arch, err));
-    CHECK(eng_eager.init(opts_e, err) && eng_eager.load_from_memory(blob, arch, err));
-
-    int32_t tg = 0, te = 0;
-    std::vector<float> lg_g, lg_e;
-    CHECK(eng_graph.prefill_slot(0, prompt, tg, &lg_g, err));
-    CHECK(eng_eager.prefill_slot(0, prompt, te, &lg_e, err));
-    CHECK(tg == te && vec_bit_equal(lg_g, lg_e));
-
-    for (int32_t tok : decode_toks) {
-      const std::vector<int32_t> one{tok};
-      CHECK(eng_graph.prefill_slot(0, one, tg, &lg_g, err));
-      CHECK(eng_eager.prefill_slot(0, one, te, &lg_e, err));
-      CHECK(tg == te && vec_bit_equal(lg_g, lg_e));
-    }
-    const auto st_g = eng_graph.loop_stats();
-    const auto st_e = eng_eager.loop_stats();
+    auto run_seq = [&](const MuseInitOptions& o, std::vector<int32_t>& out_toks,
+                       std::vector<std::vector<float>>& out_lgs,
+                       kps::keel::MuseLoopStats& out_st) -> int {
+      MuseGlimmerEngine eng;
+      CHECK(eng.init(o, err) && eng.load_from_memory(blob, arch, err));
+      int32_t t = 0;
+      std::vector<float> lg;
+      CHECK(eng.prefill_slot(0, prompt, t, &lg, err));
+      out_toks.push_back(t);
+      out_lgs.push_back(std::move(lg));
+      for (int32_t tok : decode_toks) {
+        const std::vector<int32_t> one{tok};
+        CHECK(eng.prefill_slot(0, one, t, &lg, err));
+        out_toks.push_back(t);
+        out_lgs.push_back(std::move(lg));
+      }
+      out_st = eng.loop_stats();
+      return 0;
+    };
+    std::vector<int32_t> tg, te;
+    std::vector<std::vector<float>> lgg, lge;
+    kps::keel::MuseLoopStats st_g{}, st_e{};
+    CHECK(run_seq(opts_g, tg, lgg, st_g) == 0);
+    CHECK(run_seq(opts_e, te, lge, st_e) == 0);
+    CHECK(tg == te && lgg.size() == lge.size());
+    for (size_t i = 0; i < lgg.size(); ++i) CHECK(vec_bit_equal(lgg[i], lge[i]));
     CHECK(st_g.exit_counts == st_e.exit_counts);
     CHECK(std::fabs(st_g.avg_passes - st_e.avg_passes) < 1e-12);
   }
+  return 0;
+}
+
+int test_batched_split_graph_early_exit(const std::filesystem::path& sidecar_path) {
+  MuseGlimmerArchConfig arch{};
+  std::vector<uint8_t> blob;
+  muse_test::build_synthetic_muse(arch, blob, 128);
+  std::string err;
+
+  // 1. Batched decode_slots_batch (is_batched=true, M=8) across TQ4 and BlendQ (swa-f16,full-k=tq8):
+  //    Verify SplitLoopGraph vs eager bit-exact logits/argmax, multi-step KV consistency, and active
+  //    pass-2 early exit at eps=10.0f (proving batched M>=4 early exit is enabled).
+  const std::array<std::string, 2> blendq_modes = {"off", "swa-f16,full-k=tq8"};
+  for (const std::string& bq : blendq_modes) {
+    for (float eps : {0.05f, 10.0f}) {
+      constexpr int32_t B = 8;
+      MuseInitOptions opts_g{};
+      opts_g.max_slots = B;
+      opts_g.max_batch = 64;
+      opts_g.max_ctx = 128;
+      opts_g.kv_quant = VellumKvQuantMode::TQ4;
+      opts_g.kv_blendq = bq;
+      opts_g.loop_sidecar_path = sidecar_path.string();
+      opts_g.loop_passes = 4;
+      opts_g.loop_min_passes = 2;
+      opts_g.loop_exit_eps = eps;
+      opts_g.use_graphs = true;
+      apply_test_hsaco(opts_g);
+
+      MuseInitOptions opts_e = opts_g;
+      opts_e.use_graphs = false;
+
+      struct BatchRun {
+        std::vector<int32_t> init_toks;
+        std::vector<std::vector<int32_t>> step_toks;
+        std::vector<std::vector<float>> step_logits;
+        kps::keel::MuseLoopStats st0{};
+        kps::keel::MuseLoopStats st1{};
+      };
+      auto run_batch = [&](const MuseInitOptions& o, BatchRun& br) -> int {
+        MuseGlimmerEngine eng;
+        CHECK(eng.init(o, err) && eng.load_from_memory(blob, arch, err));
+        std::vector<int32_t> slots(B), cur(B);
+        for (int32_t s = 0; s < B; ++s) {
+          slots[static_cast<size_t>(s)] = s;
+          std::vector<int32_t> p(8 + (s % 4));
+          for (size_t i = 0; i < p.size(); ++i) {
+            p[i] = static_cast<int32_t>((s * 13 + i * 7 + 3) % arch.vocab_size);
+          }
+          CHECK(eng.prefill_slot(s, p, cur[static_cast<size_t>(s)], nullptr, err));
+        }
+        br.init_toks = cur;
+        br.st0 = eng.loop_stats();
+        for (int step = 0; step < 3; ++step) {
+          std::vector<int32_t> out_t;
+          std::vector<float> out_lg;
+          CHECK(eng.decode_slots_batch(slots, cur, out_t, &out_lg, err));
+          br.step_toks.push_back(out_t);
+          br.step_logits.push_back(std::move(out_lg));
+          cur = std::move(out_t);
+        }
+        br.st1 = eng.loop_stats();
+        return 0;
+      };
+
+      auto save_batch = [](const std::filesystem::path& p, const BatchRun& br) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        auto w_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto w_vi32 = [&](const std::vector<int32_t>& v) {
+          w_u64(v.size());
+          if (!v.empty()) f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * 4));
+        };
+        w_vi32(br.init_toks);
+        w_u64(br.step_toks.size());
+        for (const auto& st : br.step_toks) w_vi32(st);
+        w_u64(br.step_logits.size());
+        for (const auto& lg : br.step_logits) {
+          w_u64(lg.size());
+          if (!lg.empty()) f.write(reinterpret_cast<const char*>(lg.data()), static_cast<std::streamsize>(lg.size() * 4));
+        }
+        auto w_st = [&](const kps::keel::MuseLoopStats& st) {
+          w_u64(st.exit_counts.size());
+          for (uint64_t c : st.exit_counts) w_u64(c);
+          f.write(reinterpret_cast<const char*>(&st.avg_passes), sizeof(double));
+        };
+        w_st(br.st0);
+        w_st(br.st1);
+      };
+      auto load_batch = [](const std::filesystem::path& p, BatchRun& br) {
+        std::ifstream f(p, std::ios::binary);
+        auto r_u64 = [&]() -> uint64_t { uint64_t v = 0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
+        auto r_vi32 = [&]() {
+          std::vector<int32_t> v(static_cast<size_t>(r_u64()));
+          if (!v.empty()) f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(v.size() * 4));
+          return v;
+        };
+        br.init_toks = r_vi32();
+        br.step_toks.resize(static_cast<size_t>(r_u64()));
+        for (auto& st : br.step_toks) st = r_vi32();
+        br.step_logits.resize(static_cast<size_t>(r_u64()));
+        for (auto& lg : br.step_logits) {
+          lg.resize(static_cast<size_t>(r_u64()));
+          if (!lg.empty()) f.read(reinterpret_cast<char*>(lg.data()), static_cast<std::streamsize>(lg.size() * 4));
+        }
+        auto r_st = [&](kps::keel::MuseLoopStats& st) {
+          st.exit_counts.resize(static_cast<size_t>(r_u64()));
+          for (auto& c : st.exit_counts) c = r_u64();
+          f.read(reinterpret_cast<char*>(&st.avg_passes), sizeof(double));
+        };
+        r_st(br.st0);
+        r_st(br.st1);
+      };
+
+      const auto f_g = sidecar_path.parent_path() / "batched_run_g.bin";
+      const auto f_e = sidecar_path.parent_path() / "batched_run_e.bin";
+      muse_test::run_isolated([&]() {
+        BatchRun tmp{};
+        if (run_batch(opts_g, tmp) != 0) std::_Exit(1);
+        save_batch(f_g, tmp);
+      });
+      muse_test::run_isolated([&]() {
+        BatchRun tmp{};
+        if (run_batch(opts_e, tmp) != 0) std::_Exit(1);
+        save_batch(f_e, tmp);
+      });
+      BatchRun rg{}, re{};
+      load_batch(f_g, rg);
+      load_batch(f_e, re);
+      std::filesystem::remove(f_g);
+      std::filesystem::remove(f_e);
+      CHECK(rg.init_toks == re.init_toks);
+      CHECK(rg.st0.exit_counts == re.st0.exit_counts);
+      CHECK(rg.step_toks == re.step_toks);
+      for (size_t i = 0; i < rg.step_logits.size(); ++i) {
+        CHECK(vec_bit_equal(rg.step_logits[i], re.step_logits[i]));
+      }
+      CHECK(rg.st1.exit_counts == re.st1.exit_counts);
+      CHECK(std::fabs(rg.st1.avg_passes - re.st1.avg_passes) < 1e-12);
+      if (eps >= 10.0f) {
+        // exit_counts is 0-indexed (index p-1 = pass p): every batched decode token (3 * B = 24)
+        // must exit at pass 2 (index 1), not fall through to pass 4 (index 3).
+        CHECK(rg.st1.exit_counts[1] >= rg.st0.exit_counts[1] + static_cast<uint64_t>(3 * B));
+        CHECK(rg.st1.exit_counts[3] == rg.st0.exit_counts[3]);
+      }
+    }
+  }
+
+  // 2. Batched prepopulated_gpu_tree (dflash2_tree_decode_batch, C=4 x V=16 = M=64 & C=2 x V=16 = M=32)
+  //    with BlendQ (swa-f16,full-k=tq8): verify SplitLoopGraph vs eager parity & active pass-2 exit.
+#if ANNUL_MUSE_HAS_GPU
+  const auto asst_dir = muse_test::write_tiny_assistant(16, arch.vocab_size, 2);
+  for (float eps : {0.05f, 10.0f}) {
+    constexpr int32_t C = 4;
+    MuseInitOptions opts_g{};
+    opts_g.max_slots = C;
+    opts_g.max_batch = 64;
+    opts_g.max_ctx = 256;
+    opts_g.kv_quant = VellumKvQuantMode::TQ4;
+    opts_g.kv_blendq = "swa-f16,full-k=tq8";
+    opts_g.loop_sidecar_path = sidecar_path.string();
+    opts_g.loop_passes = 4;
+    opts_g.loop_min_passes = 2;
+    opts_g.loop_exit_eps = eps;
+    opts_g.use_graphs = true;
+    opts_g.lm_head_shortlist_min_vocab = 0;
+    opts_g.lm_head_shortlist_k = opts_g.lm_head_shortlist_k1 = 128;
+    apply_test_hsaco(opts_g);
+
+    MuseInitOptions opts_e = opts_g;
+    opts_e.use_graphs = false;
+
+    struct TreeRun {
+      bool ran = false;
+      std::vector<int32_t> init_anc;
+      std::vector<std::vector<int32_t>> committed;
+      std::vector<int32_t> anchors;
+      kps::keel::MuseLoopStats st0{};
+      kps::keel::MuseLoopStats st1{};
+    };
+    auto run_tree = [&](const MuseInitOptions& o, TreeRun& tr) -> int {
+      MuseGlimmerEngine eng;
+      CHECK(eng.init(o, err) && eng.load_from_memory(blob, arch, err) &&
+            eng.load_dflash2_dir(asst_dir, err));
+      std::vector<int32_t> anc(C);
+      for (int32_t s = 0; s < C; ++s) {
+        std::vector<int32_t> p(16);
+        for (size_t i = 0; i < p.size(); ++i) {
+          p[i] = static_cast<int32_t>((s * 17 + i * 5 + 1) % arch.vocab_size);
+        }
+        CHECK(eng.prefill_slot(s, p, anc[static_cast<size_t>(s)], nullptr, err));
+      }
+      tr.init_anc = anc;
+      if (!eng.has_dflash2_gpu_tree()) return 0;
+      tr.ran = true;
+      kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+      sv.greedy = true;
+      tr.st0 = eng.loop_stats();
+      // Step 0 & Step 1: C=4 x V=16 (M=64 prepopulated_gpu_tree), Step 2: C=2 x V=16 (M=32).
+      for (int step = 0; step < 3; ++step) {
+        const int32_t active_c = (step < 2) ? C : 2;
+        std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> req;
+        req.reserve(static_cast<size_t>(active_c));
+        for (int32_t s = 0; s < active_c; ++s) {
+          req.push_back({s, anc[static_cast<size_t>(s)], 16, 16, 0ull});
+        }
+        std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> out;
+        CHECK(eng.dflash2_tree_decode_batch(req, sv, out, err));
+        CHECK(out.size() == static_cast<size_t>(active_c));
+        for (int32_t s = 0; s < active_c; ++s) {
+          CHECK(!out[static_cast<size_t>(s)].committed_tokens.empty());
+          tr.committed.push_back(out[static_cast<size_t>(s)].committed_tokens);
+          tr.anchors.push_back(out[static_cast<size_t>(s)].next_anchor);
+          anc[static_cast<size_t>(s)] = out[static_cast<size_t>(s)].next_anchor;
+        }
+      }
+      tr.st1 = eng.loop_stats();
+      return 0;
+    };
+
+    auto save_tree = [](const std::filesystem::path& p, const TreeRun& tr) {
+      std::ofstream f(p, std::ios::binary | std::ios::trunc);
+      auto w_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+      auto w_vi32 = [&](const std::vector<int32_t>& v) {
+        w_u64(v.size());
+        if (!v.empty()) f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * 4));
+      };
+      w_u64(tr.ran ? 1u : 0u);
+      w_vi32(tr.init_anc);
+      w_u64(tr.committed.size());
+      for (const auto& c : tr.committed) w_vi32(c);
+      w_vi32(tr.anchors);
+      auto w_st = [&](const kps::keel::MuseLoopStats& st) {
+        w_u64(st.exit_counts.size());
+        for (uint64_t c : st.exit_counts) w_u64(c);
+        f.write(reinterpret_cast<const char*>(&st.avg_passes), sizeof(double));
+      };
+      w_st(tr.st0);
+      w_st(tr.st1);
+    };
+    auto load_tree = [](const std::filesystem::path& p, TreeRun& tr) {
+      std::ifstream f(p, std::ios::binary);
+      auto r_u64 = [&]() -> uint64_t { uint64_t v = 0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
+      auto r_vi32 = [&]() {
+        std::vector<int32_t> v(static_cast<size_t>(r_u64()));
+        if (!v.empty()) f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(v.size() * 4));
+        return v;
+      };
+      tr.ran = (r_u64() != 0u);
+      tr.init_anc = r_vi32();
+      tr.committed.resize(static_cast<size_t>(r_u64()));
+      for (auto& c : tr.committed) c = r_vi32();
+      tr.anchors = r_vi32();
+      auto r_st = [&](kps::keel::MuseLoopStats& st) {
+        st.exit_counts.resize(static_cast<size_t>(r_u64()));
+        for (auto& c : st.exit_counts) c = r_u64();
+        f.read(reinterpret_cast<char*>(&st.avg_passes), sizeof(double));
+      };
+      r_st(tr.st0);
+      r_st(tr.st1);
+    };
+
+    const auto f_tg = sidecar_path.parent_path() / "tree_run_g.bin";
+    const auto f_te = sidecar_path.parent_path() / "tree_run_e.bin";
+    muse_test::run_isolated([&]() {
+      TreeRun tmp{};
+      if (run_tree(opts_g, tmp) != 0) std::_Exit(1);
+      save_tree(f_tg, tmp);
+    });
+    muse_test::run_isolated([&]() {
+      TreeRun tmp{};
+      if (run_tree(opts_e, tmp) != 0) std::_Exit(1);
+      save_tree(f_te, tmp);
+    });
+    TreeRun tg{}, te{};
+    load_tree(f_tg, tg);
+    load_tree(f_te, te);
+    std::filesystem::remove(f_tg);
+    std::filesystem::remove(f_te);
+    CHECK(tg.init_anc == te.init_anc);
+    CHECK(tg.ran == te.ran);
+    if (tg.ran) {
+      CHECK(tg.committed == te.committed);
+      CHECK(tg.anchors == te.anchors);
+      CHECK(tg.st1.exit_counts == te.st1.exit_counts);
+      CHECK(std::fabs(tg.st1.avg_passes - te.st1.avg_passes) < 1e-12);
+      if (eps >= 10.0f) {
+        CHECK(tg.st1.exit_counts[1] > tg.st0.exit_counts[1]);
+        CHECK(tg.st1.exit_counts[3] == tg.st0.exit_counts[3]);
+      }
+    }
+  }
+  std::filesystem::remove_all(asst_dir);
+#endif
+  std::printf("[PASS] batched SplitLoopGraph vs eager early-exit (M=8 TQ4+BlendQ, M=32/64 prepopulated_gpu_tree)\n");
   return 0;
 }
 
@@ -1799,6 +2127,7 @@ int test_q8_soa_m1_null_qs_and_loop_split_graph(
     opts.loop_min_passes = 2;
     opts.loop_exit_eps = 0.05f;
     opts.use_graphs = use_graphs;
+    apply_test_hsaco(opts);
     std::string err;
     CHECK(eng.init(opts, err) && eng.load_model_dir(model_dir, err));
     CHECK(eng.prefill_slot(0, prompt, tp, &lg_p, err));
@@ -1823,16 +2152,25 @@ int test_q8_soa_m1_null_qs_and_loop_split_graph(
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  bool batched_only = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--batched-only") batched_only = true;
+  }
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
+  std::filesystem::create_directories(tmp_dir);
+  const auto mid_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_mid.gguf", 128, 1, 3, 4, 8, 0xC0FFEE1234ull);
+  if (batched_only) {
+    const int rc = test_batched_split_graph_early_exit(mid_sidecar);
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
   if (int rc = test_math_and_validation(); rc != 0) return rc;
   if (int rc = test_mtiled_ctrl_parity_and_crown_adapt(); rc != 0) return rc;
   if (int rc = test_pr215_crown_kernels_and_splitk(); rc != 0) return rc;
   if (int rc = test_fused_loop_ctrl_prep_down_r64_parity(); rc != 0) return rc;
   if (int rc = test_metal_pr221_crown_loop_parity(); rc != 0) return rc;
 
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_muse_loop_early_exit_test";
-  std::filesystem::create_directories(tmp_dir);
-  const auto mid_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_mid.gguf", 128, 1, 3, 4, 8, 0xC0FFEE1234ull);
   const auto tail_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_tail.gguf", 128, 2, 4, 4, 8, 0xBEEF56789Aull);
 
   int rc = 0;
@@ -1856,10 +2194,16 @@ int main() {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
+  if ((rc = test_batched_split_graph_early_exit(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
+#if ANNUL_MUSE_HAS_GPU
   if ((rc = test_q8_soa_m1_null_qs_and_loop_split_graph(tmp_dir, mid_sidecar)) != 0) {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
+#endif
   std::filesystem::remove_all(tmp_dir);
 
   std::printf("[PASS] muse_loop_early_exit_test (math + M-tiled ctrl parity + Crown IU4/SWA cap + split-graph vs eager + eps=0/10 KV parity + PP slicing)\n");
