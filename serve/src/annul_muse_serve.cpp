@@ -5436,7 +5436,10 @@ class MuseScheduler {
             chunk_budget = best_rem;
           } else {
             eff_mb = alloc_mb;
-            chunk_budget = std::min<int32_t>(best_rem, 16 * eff_mb);
+            // Stream deep continuous PP waves when no decode is active so N=8..16 stages do not
+            // repeatedly pay 7..15-chunk pipeline drain/fill bubbles every 2048 tokens; Stage 0
+            // checks should_yield() on every microbatch boundary for instant preemption.
+            chunk_budget = std::min<int32_t>(best_rem, std::max<int32_t>(16, 16 * stages) * eff_mb);
           }
         } else {
           eff_mb = std::min<int32_t>(alloc_mb, cur.is_warm_or_short ? 256 : 512);

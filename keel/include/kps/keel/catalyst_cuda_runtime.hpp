@@ -78,8 +78,10 @@ inline constexpr int kCuMemAllocGranularityMinimum = 0;
 inline constexpr CUresult kCudaSuccess = 0;
 inline constexpr unsigned int kCuStreamNonBlocking = 1u;
 inline constexpr unsigned int kCuMemHostAllocPortable = 0x01u;
+inline constexpr unsigned int kCuEventBlockingSync = 0x01u;
 inline constexpr unsigned int kCuEventDisableTiming = 0x02u;
 inline constexpr int kCuStreamCaptureModeGlobal = 0;
+inline constexpr int kCuStreamCaptureModeRelaxed = 2;
 inline constexpr int kCuDevAttrWarpSize = 10;
 inline constexpr int kCuDevAttrMultiprocessorCount = 16;
 inline constexpr int kCuDevAttrIntegrated = 18;
@@ -124,6 +126,10 @@ struct CudaKernelInfo {
 
 struct CudaModule {
   CUmodule handle = nullptr;
+  // Low-RAM host guard (<=8 GiB): comma-separated overlay .cubin modules let 4 GiB rigs
+  // load fast whole-program ptxas -O3 kernel overlays atop a base .cubin without swap-thrashing
+  // a full 368-kernel monolithic rebuild; relax when 64 GiB RAM arrives if single-file preferred.
+  std::vector<CUmodule> extra_handles;
   std::vector<CudaKernelInfo> kernels;
 
   [[nodiscard]] bool valid() const noexcept { return handle != nullptr; }
@@ -1092,6 +1098,11 @@ class CudaRuntime {
       shutdown();
       return false;
     }
+    if (const CUresult rc = cuStreamCreate_(&capture_stream_, kCuStreamNonBlocking); rc != kCudaSuccess) {
+      err = "Catalyst-CUDA: cuStreamCreate(capture) failed rc=" + std::to_string(rc);
+      shutdown();
+      return false;
+    }
     size_t free_b = 0, total_b = 0;
     if (cuMemGetInfo_(&free_b, &total_b) == kCudaSuccess) {
       total_vram_bytes_ = total_b;
@@ -1117,6 +1128,10 @@ class CudaRuntime {
   }
 
   void shutdown() noexcept {
+    if (capture_stream_ && cuStreamDestroy_) {
+      (void)cuStreamDestroy_(capture_stream_);
+      capture_stream_ = nullptr;
+    }
     if (stream_ && cuStreamDestroy_) {
       (void)cuStreamDestroy_(stream_);
       stream_ = nullptr;
@@ -1236,71 +1251,109 @@ class CudaRuntime {
       err = "Catalyst-CUDA: runtime not initialized";
       return false;
     }
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-      err = "Catalyst-CUDA: failed to open cubin: " + path;
-      return false;
+    unload_module(out);
+
+    std::vector<std::string> sub_paths;
+    size_t pos = 0;
+    while (pos <= path.size()) {
+      const size_t comma = path.find(',', pos);
+      const size_t end = (comma == std::string::npos) ? path.size() : comma;
+      size_t b = pos;
+      size_t e = end;
+      while (b < e && std::isspace(static_cast<unsigned char>(path[b]))) ++b;
+      while (e > b && std::isspace(static_cast<unsigned char>(path[e - 1u]))) --e;
+      if (e > b) sub_paths.emplace_back(path.substr(b, e - b));
+      if (comma == std::string::npos) break;
+      pos = comma + 1u;
     }
-    const auto sz = ifs.tellg();
-    if (sz <= 0) {
-      err = "Catalyst-CUDA: empty cubin: " + path;
-      return false;
-    }
-    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-    ifs.seekg(0);
-    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-      err = "Catalyst-CUDA: failed to read cubin: " + path;
+    if (sub_paths.empty()) {
+      err = "Catalyst-CUDA: empty cubin path";
       return false;
     }
 
-    if (!detail::validate_cubin_driver_compat(bytes, driver_version_, path, err)) {
-      return false;
-    }
-    std::vector<std::string> syms;
-    if (!detail::parse_cubin_kernel_symbols(bytes, syms, err)) {
-      return false;
-    }
-    CUmodule mod = nullptr;
-    if (const CUresult rc = cuModuleLoadData_(&mod, bytes.data()); rc != kCudaSuccess) {
-      err = "Catalyst-CUDA: cuModuleLoadData failed rc=" + std::to_string(rc);
-      return false;
-    }
-    out = {};
-    out.handle = mod;
-    out.kernels.reserve(syms.size());
-    for (const auto& s : syms) {
-      CUfunction fn = nullptr;
-      if (cuModuleGetFunction_(&fn, mod, s.c_str()) == kCudaSuccess && fn != nullptr) {
-        CudaKernelInfo info{};
-        info.name = s;
-        info.symbol = s;
-        info.func = fn;
-        // Opt-in extended dynamic shared memory if needed by FlashAttn / large-tile kernels.
-        if (s.find("gqa3_q32_k64") != std::string::npos && max_optin_smem_ >= 65536) {
-          (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, 65536);
-          info.dynamic_smem_bytes = 65536u;
-        } else if (s.find("had128s4_mlp_gu_swiglu_iu4_m128") != std::string::npos) {
-          if (max_optin_smem_ >= 100864) {
-            (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, 100864);
-            info.dynamic_smem_bytes = 100864u;
+    for (const auto& sp : sub_paths) {
+      std::ifstream ifs(sp, std::ios::binary | std::ios::ate);
+      if (!ifs) {
+        unload_module(out);
+        err = "Catalyst-CUDA: failed to open cubin: " + sp;
+        return false;
+      }
+      const auto sz = ifs.tellg();
+      if (sz <= 0) {
+        unload_module(out);
+        err = "Catalyst-CUDA: empty cubin: " + sp;
+        return false;
+      }
+      std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+      ifs.seekg(0);
+      if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+        unload_module(out);
+        err = "Catalyst-CUDA: failed to read cubin: " + sp;
+        return false;
+      }
+
+      if (!detail::validate_cubin_driver_compat(bytes, driver_version_, sp, err)) {
+        unload_module(out);
+        return false;
+      }
+      std::vector<std::string> syms;
+      if (!detail::parse_cubin_kernel_symbols(bytes, syms, err)) {
+        unload_module(out);
+        return false;
+      }
+      CUmodule mod = nullptr;
+      if (const CUresult rc = cuModuleLoadData_(&mod, bytes.data()); rc != kCudaSuccess) {
+        unload_module(out);
+        err = "Catalyst-CUDA: cuModuleLoadData(" + sp + ") failed rc=" + std::to_string(rc);
+        return false;
+      }
+      if (out.handle == nullptr) {
+        out.handle = mod;
+      } else {
+        out.extra_handles.push_back(mod);
+      }
+      if (out.kernels.empty()) {
+        out.kernels.reserve(syms.size());
+      }
+      for (const auto& s : syms) {
+        CUfunction fn = nullptr;
+        if (cuModuleGetFunction_(&fn, mod, s.c_str()) == kCudaSuccess && fn != nullptr) {
+          CudaKernelInfo info{};
+          info.name = s;
+          info.symbol = s;
+          info.func = fn;
+          // Opt-in extended dynamic shared memory if needed by FlashAttn / large-tile kernels.
+          if (s.find("gqa3_q32_k64") != std::string::npos && max_optin_smem_ >= 65536) {
+            (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, 65536);
+            info.dynamic_smem_bytes = 65536u;
+          } else if (s.find("had128s4_mlp_gu_swiglu_iu4_m128") != std::string::npos) {
+            if (max_optin_smem_ >= 100864) {
+              (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, 100864);
+              info.dynamic_smem_bytes = 100864u;
+            } else {
+              continue;  // Skip exposing m128 fused MLP on GPUs with <98.5 KiB opt-in SMEM.
+            }
+          }
+          // Only enable Blackwell/Hopper PDL (programmatic stream serialization) on kernels
+          // that explicitly execute griddepcontrol.wait before reading producer-written memory.
+          if (s == "k_muse_had128s4_wmma128x128_iu4" ||
+              s == "k_muse_had128s4_wmma128x128_iu4_m128" ||
+              s == "k_muse_had128s4_mlp_gu_swiglu_iu4" ||
+              s == "k_muse_had128s4_mlp_gu_swiglu_iu4_m128") {
+            info.pdl_wait_ready = true;
+          }
+          auto it = std::find_if(out.kernels.begin(), out.kernels.end(),
+                                 [&](const CudaKernelInfo& k) { return k.name == info.name; });
+          if (it != out.kernels.end()) {
+            *it = std::move(info);
           } else {
-            continue;  // Skip exposing m128 fused MLP on GPUs with <98.5 KiB opt-in SMEM.
+            out.kernels.push_back(std::move(info));
           }
         }
-        // Only enable Blackwell/Hopper PDL (programmatic stream serialization) on kernels
-        // that explicitly execute griddepcontrol.wait before reading producer-written memory.
-        if (s == "k_muse_had128s4_wmma128x128_iu4" ||
-            s == "k_muse_had128s4_wmma128x128_iu4_m128" ||
-            s == "k_muse_had128s4_mlp_gu_swiglu_iu4" ||
-            s == "k_muse_had128s4_mlp_gu_swiglu_iu4_m128") {
-          info.pdl_wait_ready = true;
-        }
-        out.kernels.push_back(std::move(info));
       }
     }
     if (out.kernels.empty()) {
-      cuModuleUnload_(mod);
-      out = {};
+      unload_module(out);
       err = "Catalyst-CUDA: no resolvable kernels in cubin: " + path;
       return false;
     }
@@ -1308,9 +1361,12 @@ class CudaRuntime {
   }
 
   void unload_module(CudaModule& mod) noexcept {
-    if (mod.handle && cuModuleUnload_) {
+    if (cuModuleUnload_ && (mod.handle || !mod.extra_handles.empty())) {
       (void)ensure_context();
-      (void)cuModuleUnload_(mod.handle);
+      for (auto it = mod.extra_handles.rbegin(); it != mod.extra_handles.rend(); ++it) {
+        if (*it) (void)cuModuleUnload_(*it);
+      }
+      if (mod.handle) (void)cuModuleUnload_(mod.handle);
     }
     mod = {};
   }
@@ -1498,14 +1554,15 @@ class CudaRuntime {
     return true;
   }
 
-  [[nodiscard]] bool copy_d2h_async(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
+  [[nodiscard]] bool copy_d2h_async_on(
+      void* dst_host, const void* src_dev, size_t bytes, CUstream s, std::string& err) {
     if (bytes == 0u) return true;
     if (!ensure_context()) {
       err = "Catalyst-CUDA: runtime not initialized";
       return false;
     }
     const CUresult rc = cuMemcpyDtoHAsync_(
-        dst_host, static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(src_dev)), bytes, stream_);
+        dst_host, static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(src_dev)), bytes, s);
     if (rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuMemcpyDtoHAsync failed rc=" + std::to_string(rc);
       return false;
@@ -1513,11 +1570,16 @@ class CudaRuntime {
     return true;
   }
 
+  [[nodiscard]] bool copy_d2h_async(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
+    return copy_d2h_async_on(dst_host, src_dev, bytes, stream_, err);
+  }
+
   [[nodiscard]] bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
     return bytes == 0u || (copy_d2h_async(dst_host, src_dev, bytes, err) && synchronize(err));
   }
 
-  [[nodiscard]] bool copy_d2d_async(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
+  [[nodiscard]] bool copy_d2d_async_on(
+      void* dst_dev, const void* src_dev, size_t bytes, CUstream s, std::string& err) {
     if (bytes == 0u) return true;
     if (!ensure_context()) {
       err = "Catalyst-CUDA: runtime not initialized";
@@ -1526,12 +1588,16 @@ class CudaRuntime {
     const CUresult rc = cuMemcpyDtoDAsync_(
         static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(dst_dev)),
         static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(src_dev)),
-        bytes, stream_);
+        bytes, s);
     if (rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuMemcpyDtoDAsync failed rc=" + std::to_string(rc);
       return false;
     }
     return true;
+  }
+
+  [[nodiscard]] bool copy_d2d_async(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
+    return copy_d2d_async_on(dst_dev, src_dev, bytes, stream_, err);
   }
 
   [[nodiscard]] bool copy_d2d(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
@@ -1575,7 +1641,9 @@ class CudaRuntime {
       uint16_t by,
       uint16_t bz,
       void** arg_ptrs,
-      std::string& err) {
+      std::string& err,
+      CUstream target_stream = nullptr) {
+    const CUstream s = target_stream ? target_stream : stream_;
     CUresult rc = kCudaSuccess;
     if (k.pdl_wait_ready && cc_major_ >= 9 && cuLaunchKernelEx_ != nullptr && !pdl_disabled_) {
       CUlaunchAttribute attr{};
@@ -1585,13 +1653,13 @@ class CudaRuntime {
       cfg.gridDimX = gx; cfg.gridDimY = gy; cfg.gridDimZ = gz;
       cfg.blockDimX = bx; cfg.blockDimY = by; cfg.blockDimZ = bz;
       cfg.sharedMemBytes = k.dynamic_smem_bytes;
-      cfg.hStream = stream_;
+      cfg.hStream = s;
       cfg.attrs = &attr;
       cfg.numAttrs = 1u;
       rc = cuLaunchKernelEx_(&cfg, k.func, arg_ptrs, nullptr);
     } else {
       rc = cuLaunchKernel_(
-          k.func, gx, gy, gz, bx, by, bz, k.dynamic_smem_bytes, stream_, arg_ptrs, nullptr);
+          k.func, gx, gy, gz, bx, by, bz, k.dynamic_smem_bytes, s, arg_ptrs, nullptr);
     }
     if (rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuLaunchKernel(" + k.name + ") failed rc=" + std::to_string(rc);
@@ -1607,7 +1675,8 @@ class CudaRuntime {
     }
     destroy_sequence(seq);
     if (seq.dispatches.empty()) return true;
-    if (const CUresult rc = cuStreamBeginCapture_(stream_, kCuStreamCaptureModeGlobal);
+    const CUstream cap_s = capture_stream_ ? capture_stream_ : stream_;
+    if (const CUresult rc = cuStreamBeginCapture_(cap_s, kCuStreamCaptureModeRelaxed);
         rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuStreamBeginCapture failed rc=" + std::to_string(rc);
       return false;
@@ -1618,15 +1687,15 @@ class CudaRuntime {
       for (uint32_t i = 0; i < d.arg_count; ++i) {
         ptrs[i] = seq.arg_blob.data() + seq.arg_offsets[d.arg_offsets_begin + i];
       }
-      if (!launch_raw(*d.kernel, d.gx, d.gy, d.gz, d.bx, d.by, d.bz, ptrs.data(), err)) {
+      if (!launch_raw(*d.kernel, d.gx, d.gy, d.gz, d.bx, d.by, d.bz, ptrs.data(), err, cap_s)) {
         CUgraph dummy = nullptr;
-        (void)cuStreamEndCapture_(stream_, &dummy);
+        (void)cuStreamEndCapture_(cap_s, &dummy);
         if (dummy) (void)cuGraphDestroy_(dummy);
         return false;
       }
     }
     CUgraph g = nullptr;
-    if (const CUresult rc = cuStreamEndCapture_(stream_, &g); rc != kCudaSuccess || !g) {
+    if (const CUresult rc = cuStreamEndCapture_(cap_s, &g); rc != kCudaSuccess || !g) {
       err = "Catalyst-CUDA: cuStreamEndCapture failed rc=" + std::to_string(rc);
       return false;
     }
@@ -1673,6 +1742,7 @@ class CudaRuntime {
   CUdevice dev_ = 0;
   CUcontext ctx_ = nullptr;
   CUstream stream_ = nullptr;
+  CUstream capture_stream_ = nullptr;
   std::string device_name_;
   std::string pci_bdf_;
   int sm_count_ = 0;

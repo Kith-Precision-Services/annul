@@ -746,9 +746,11 @@ int main() {
     assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/1, /*n_stages=*/3, true, false));
     assert(should_pp_tail_verify_first(/*inbound=*/1, /*in_flight=*/1, /*n_stages=*/3, false, true));
 
-    // Verify kPiggybackReadEmbed bit does not collide with any existing pp_flag bit.
+    // Verify kPiggybackReadEmbed and async prefill bits do not collide with any existing pp_flag bit.
     static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kSaveCohortMeta) == 0u);
     static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kPrepopulatedTreeMeta) == 0u);
+    static_assert((pp_flag::kAsyncPpPrefillIn & pp_flag::kPiggybackReadEmbed) == 0u);
+    static_assert((pp_flag::kAsyncPpPrefillOut & pp_flag::kAsyncPpPrefillIn) == 0u);
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
