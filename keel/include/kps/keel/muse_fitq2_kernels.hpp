@@ -3921,7 +3921,6 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m128_entry(
       blk, m_base, M, H, wave, wm, wn, lane, l16, lhi, 0.0f,
       ag00, ag01, ag10, ag11, au00, au01, au10, au11);
 }
-#endif  // !__CUDACC__
 
 extern "C" __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 16)))
 k_muse_fitq2_t3_mlp_gu_swiglu_prep_x_m128(
@@ -3946,6 +3945,7 @@ k_muse_fitq2_t3p5_mlp_gu_swiglu_prep_x_m128(
   muse_fitq2_mlp_gu_swiglu_prep_x_m128_entry<3>(
       tiles_g, s_eff_g, tiles_u, s_eff_u, x_q8, x_ds, suh_bits_dn, x_q8_dn, x_ds_dn, M, H, K_pad);
 }
+#endif  // !__CUDACC__
 
 // 4c2. Fused TQ4 prefill FA2 (8 waves/WG) + FITQ2 suh + FWHT-128 + x_q8/x_ds epilogue.
 //      Eliminates intermediate attn_out/act_f16/act_bf16 DRAM traffic and standalone fitq2_prep_x
