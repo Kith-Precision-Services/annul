@@ -6209,11 +6209,11 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     assert(a1->get_i64("fewshot_ttt_support_n").value_or(0) == 3);
     assert(a1->get_bool("fewshot_ttt_ridge_applied").value_or(false));
     check_probs_sum_one(a1->get("probabilities"));
-    // Default fewshot_ttt_sym=true caches both forward and reversed option orders (3 * 2 = 6).
-    assert(srv.support_cache_size() == 6u);
-    assert(srv.support_cache_misses() == 6u && srv.support_cache_hits() == 0u);
+    // Default fewshot_ttt_sym=false caches forward option order only (3 entries).
+    assert(srv.support_cache_size() == 3u);
+    assert(srv.support_cache_misses() == 3u && srv.support_cache_hits() == 0u);
 
-    // /v1/decide call 2 (different target, same 3 examples -> 6 cache hits, 0 new misses).
+    // /v1/decide call 2 (different target, same 3 examples -> 3 cache hits, 0 new misses).
     HttpRequest r2;
     r2.method = "POST";
     r2.target = "/v1/decide";
@@ -6223,10 +6223,10 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     assert(resp2.http_status == 200);
     const auto j2 = parse_or_die(resp2.body);
     check_probs_sum_one(j2.get("answers")->get("q1")->get("probabilities"));
-    assert(srv.support_cache_size() == 6u);
-    assert(srv.support_cache_misses() == 6u && srv.support_cache_hits() == 6u);
+    assert(srv.support_cache_size() == 3u);
+    assert(srv.support_cache_misses() == 3u && srv.support_cache_hits() == 3u);
 
-    // /v1/decide with choice_perms=2 also hits the same 6 cached support entries.
+    // /v1/decide with choice_perms=2 also hits the same 3 cached support entries.
     HttpRequest r_perm;
     r_perm.method = "POST";
     r_perm.target = "/v1/decide";
@@ -6238,7 +6238,7 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     const auto jp = parse_or_die(resp_perm.body);
     assert(jp.get("answers")->get("q1")->get_bool("fewshot_zs_fuse_applied").value_or(false));
     check_probs_sum_one(jp.get("answers")->get("q1")->get("probabilities"));
-    assert(srv.support_cache_size() == 6u && srv.support_cache_hits() == 12u);
+    assert(srv.support_cache_size() == 3u && srv.support_cache_hits() == 6u);
 
     // /v1/decisions and /v1/systemone share the exact same TTT-Support pipeline & cache.
     HttpRequest r_dec;
@@ -6253,8 +6253,8 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     const auto jd = parse_or_die(resp_dec.body);
     check_probs_arr_sum_one((*jd.get("answers")->as_array())[0].get("probabilities"));
     // Empty option descriptions produce distinct cache keys from array-style criteria.
-    assert(srv.support_cache_size() == 12u && srv.support_cache_misses() == 12u &&
-           srv.support_cache_hits() == 12u);
+    assert(srv.support_cache_size() == 6u && srv.support_cache_misses() == 6u &&
+           srv.support_cache_hits() == 6u);
 
     HttpRequest r_sys;
     r_sys.method = "POST";
@@ -6267,8 +6267,8 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     const auto js = parse_or_die(resp_sys.body);
     check_probs_sum_one(js.get("answers")->get("q1")->get("probabilities"));
     // /v1/systemone shares the exact same empty-description cache entries populated by /v1/decisions.
-    assert(srv.support_cache_size() == 12u && srv.support_cache_misses() == 12u &&
-           srv.support_cache_hits() == 18u);
+    assert(srv.support_cache_size() == 6u && srv.support_cache_misses() == 6u &&
+           srv.support_cache_hits() == 9u);
 
     // Invalid overrides fail closed with 400 across endpoints.
     HttpRequest bad_d;
@@ -8677,10 +8677,12 @@ void test_v18_carbon_move134_upgrades() {
     scfg.fewshot_ttt_lam = 0.15;
     scfg.fewshot_ttt_ridge = 1.5;
     scfg.fewshot_ttt_ridge_l14 = true;
+    scfg.fewshot_ttt_sym = true;
     NanoMmServer srv(scfg);
     std::string err;
     assert(srv.init(err));
     assert(parse_or_die(srv.health_json()).get_bool("fewshot_ttt_sym").value_or(false) == true);
+    assert(parse_or_die(srv.health_json()).get_bool("hoist_letters").value_or(true) == false);
 
     const std::string ex_ask =
         R"(Classify alert.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: minor typo in css\nAnswer: alpha\n\nExample 2.\nInput: payments returning 500\nAnswer: beta\n\nExample 3.\nInput: slow search query\nAnswer: gamma)";

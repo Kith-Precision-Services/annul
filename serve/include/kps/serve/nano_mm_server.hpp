@@ -528,7 +528,8 @@ struct NanoMmServerConfig {
   double fewshot_ttt_ridge{0.0};
   double fewshot_ttt_alpha{1.0};
   bool fewshot_ttt_ridge_l14{false};
-  bool fewshot_ttt_sym{true};
+  bool fewshot_ttt_sym{false};
+  bool hoist_letters{false};
   SandwichAskMode sandwich_ask{SandwichAskMode::Off};
   bool audio_event_sidecar{false};
   std::string audio_event_model_path;
@@ -965,6 +966,7 @@ class NanoMmServer {
     out += ",\"fewshot_ttt_alpha\":" + json_double(cfg_.fewshot_ttt_alpha);
     out += ",\"fewshot_ttt_ridge_l14\":" + std::string(cfg_.fewshot_ttt_ridge_l14 ? "true" : "false");
     out += ",\"fewshot_ttt_sym\":" + std::string(cfg_.fewshot_ttt_sym ? "true" : "false");
+    out += ",\"hoist_letters\":" + std::string(cfg_.hoist_letters ? "true" : "false");
     out += ",\"bidirectional_full\":" +
            std::string(engine_.arch().bidirectional_full ? "true" : "false");
     out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
@@ -3970,7 +3972,7 @@ class NanoMmServer {
     double fewshot_ttt_ridge{0.0};
     double fewshot_ttt_alpha{1.0};
     bool fewshot_ttt_ridge_l14{false};
-    bool fewshot_ttt_sym{true};
+    bool fewshot_ttt_sym{false};
   };
 
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
@@ -5193,7 +5195,8 @@ class NanoMmServer {
                 : rotate_options_cyclic(options, cyclic_shift);
         std::string perm_state(state);
         std::string perm_ask(ask);
-        (void)hoist_fewshot_examples_to_prefix(perm_state, perm_ask, &perm_opts);
+        (void)hoist_fewshot_examples_to_prefix(perm_state, perm_ask,
+                                               cfg_.hoist_letters ? &perm_opts : nullptr);
         ChoiceLmRawOut perm_out;
         const uint64_t perm_seed = derive_thought_chain_seed(prompt, chain_idx);
         if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, perm_state, perm_ask,
@@ -6350,7 +6353,8 @@ class NanoMmServer {
             pq.pairs_orig = pairs;
           }
           if (pq.eff_perms <= 1u) {
-            (void)hoist_fewshot_examples_to_prefix(eff_state, eff_ask, &pairs);
+            (void)hoist_fewshot_examples_to_prefix(eff_state, eff_ask,
+                                                   cfg_.hoist_letters ? &pairs : nullptr);
             const bool eff_sandwich = should_sandwich_ask(
                 cfg_.sandwich_ask, req_sandwich_ask, eff_state, !parsed_media.payloads.empty());
             pq.kind = PrepKind::ChoiceDirectSingle;
@@ -6374,7 +6378,8 @@ class NanoMmServer {
               auto rot_pairs = rotate_options_cyclic(pairs, pq.shifts[p]);
               std::string perm_state = eff_state;
               std::string perm_ask = eff_ask;
-              (void)hoist_fewshot_examples_to_prefix(perm_state, perm_ask, &rot_pairs);
+              (void)hoist_fewshot_examples_to_prefix(perm_state, perm_ask,
+                                                     cfg_.hoist_letters ? &rot_pairs : nullptr);
               const bool perm_sandwich = should_sandwich_ask(
                   cfg_.sandwich_ask, req_sandwich_ask, perm_state, !parsed_media.payloads.empty());
               batch_items.push_back(
@@ -6721,7 +6726,8 @@ class NanoMmServer {
                 orig_item.options.rbegin(), orig_item.options.rend());
             std::string rev_state = orig_item.state;
             std::string rev_ask = orig_item.ask;
-            (void)hoist_fewshot_examples_to_prefix(rev_state, rev_ask, &rev_opts);
+            (void)hoist_fewshot_examples_to_prefix(rev_state, rev_ask,
+                                                   cfg_.hoist_letters ? &rev_opts : nullptr);
             ChoiceLmRawOut rev_out;
             int rev_st = 200;
             std::string rev_err;
