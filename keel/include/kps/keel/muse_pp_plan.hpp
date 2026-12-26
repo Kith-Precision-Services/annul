@@ -818,7 +818,7 @@ struct MusePpDFlash2CohortPlan {
 
 // Adaptive DFlash-2 tree-speculation vs batched-AR crossover policy.
 // At high concurrency where per-stream tree width collapses (e.g. V_b <= 3 on single-GPU
-// or V_b <= 4 / C > 24 on PP=3), speculative verification + DFlash-2 draft + KV compact
+// or V_b <= 4 / C > 8*N on PP=N), speculative verification + DFlash-2 draft + KV compact
 // yield <1 token per trunk GEMM row while pure batched AR yields 1.0 token/row with zero
 // draft/compact overhead. Defined once here and composed by serve + tests.
 struct SpecCrossoverPolicy {
@@ -836,11 +836,13 @@ struct SpecCrossoverDecision {
     int32_t active_streams,
     int32_t per_stream_nodes,
     bool pp_active,
-    const SpecCrossoverPolicy& policy) noexcept {
+    const SpecCrossoverPolicy& policy,
+    int32_t pp_stages = 3) noexcept {
   SpecCrossoverDecision d{};
   d.effective_min_verify_nodes = (policy.spec_min_verify_nodes > 0)
       ? ((policy.spec_min_verify_nodes < 2) ? 2 : policy.spec_min_verify_nodes)
       : 2;
+  (void)pp_stages;
   if (pp_active) {
     d.effective_pp_max_conc = (policy.pp_spec_max_conc < 0) ? 0 : policy.pp_spec_max_conc;
   }
@@ -864,6 +866,37 @@ struct SpecCrossoverDecision {
   if (inbound_verify_q_size == 0u) return false;
   if (drain_req || draft_q_empty) return true;
   return (inbound_verify_q_size >= 2u) || (in_flight >= n_stages);
+}
+
+// Selects the optimal verify row bucket per cohort on PP>=4 DFlash-2 rings:
+//  - B <= 2*n_stages (c<=2): full bucket (V_b=16..32, M<=32..64)
+//  - 2*n_stages < B <= 4*n_stages (c=3..4, e.g. B=24..32 on PP8) with compact draft_block<=8:
+//    step into the fast M<=32 sm_86 verify tile (V_b=8, M=24..32) instead of hitting M=48..64
+//  - B > 4*n_stages (c=5..8, e.g. B=48..64 on PP8): pack up to 8 streams/cohort at V_b=8 (M=48..64)
+//    so tail DFlash-2 draft + 202k lm_head weight reads amortize across 6..8 streams per cohort!
+[[nodiscard]] inline constexpr int32_t effective_pp_dflash2_verify_bucket(
+    int32_t n_streams, int32_t n_stages, int32_t verify_bucket, int32_t draft_block) noexcept {
+  const int32_t tgt_b = (verify_bucket > 0) ? verify_bucket : 64;
+  if (n_stages >= 4 && tgt_b == 64 && draft_block > 0 && draft_block <= 8 &&
+      n_streams > 2 * n_stages && n_streams <= 4 * n_stages) {
+    return 32;
+  }
+  return tgt_b;
+}
+
+// Computes the effective stage argument passed to plan_pp_dflash2_cohorts (which adds +1
+// for Little's-Law tail draft overlap up to kMaxPpTreeCohorts). Returns n_stages whenever
+// K = min(n_stages + 1, kMaxPpTreeCohorts) cohorts can hold n_streams at <= max_c_target
+// streams/cohort, and scales up to kMaxPpTreeCohorts above that.
+[[nodiscard]] inline constexpr int32_t target_pp_dflash2_ring_cohorts(
+    int32_t n_streams, int32_t n_stages, int32_t eff_verify_bucket) noexcept {
+  if (n_stages < 4 || n_streams <= 0) return n_stages;
+  const int32_t tgt_b = (eff_verify_bucket > 0) ? eff_verify_bucket : 64;
+  const int32_t max_c_target = std::clamp<int32_t>(tgt_b / 8, 1, 8);
+  const int32_t base_cohorts = std::min<int32_t>(n_stages + 1, kMaxPpTreeCohorts);
+  if (n_streams <= base_cohorts * max_c_target) return n_stages;
+  const int32_t needed = (n_streams + max_c_target - 1) / max_c_target;
+  return std::clamp<int32_t>(needed - 1, n_stages, kMaxPpTreeCohorts);
 }
 
 }  // namespace kps::keel::muse_pp

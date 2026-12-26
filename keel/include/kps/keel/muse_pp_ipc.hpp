@@ -114,6 +114,8 @@ inline constexpr uint32_t kPriorHasTaps = 1u << 9;
 inline constexpr uint32_t kHasBatchRowPos = 1u << 10;
 inline constexpr uint32_t kSaveCohortMeta = 1u << 11;
 inline constexpr uint32_t kPiggybackReadEmbed = 1u << 12;
+inline constexpr uint32_t kAsyncPpPrefillIn = 1u << 13;
+inline constexpr uint32_t kAsyncPpPrefillOut = 1u << 14;
 }  // namespace pp_flag
 
 inline constexpr int32_t kMaxPpTreeStreams = 32;
@@ -152,6 +154,14 @@ inline void pp_cpu_relax() noexcept {
 inline void pp_futex_wake_one(std::atomic<uint32_t>* addr) noexcept {
 #if defined(__linux__)
   ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+#else
+  (void)addr;
+#endif
+}
+
+inline void pp_futex_wake_all(std::atomic<uint32_t>* addr) noexcept {
+#if defined(__linux__)
+  ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
 #else
   (void)addr;
 #endif
@@ -320,6 +330,11 @@ struct PpWorkerMeta {
   double draft_ms = 0.0;
   double tree_draft_ms = 0.0;
   double tree_verify_ms = 0.0;
+  double prof_h2d_ms = 0.0;
+  double prof_gpu_ms = 0.0;
+  double prof_d2h_ms = 0.0;
+  double prof_sub0_ms = 0.0;
+  double prof_sub1_ms = 0.0;
   int32_t tree_n_streams = 0;
   int32_t tree_per_stream_rows = 0;
   int32_t tree_total_rows = 0;
@@ -352,9 +367,14 @@ struct alignas(64) PpShmHeader {
   char tap_shm_name[128]{};
   uint32_t tap_total_taps = 0;
   uint32_t tap_need_f32 = 0;
+  uint32_t tap_max_rows = 0;
+  uint32_t tap_reserved = 0;
   size_t tap_f16_bytes = 0;
   size_t tap_f32_bytes = 0;
   size_t tap_edge_slot_stride = 0;
+  std::atomic<uint32_t> edge_seq_gen{0};
+  std::atomic<uint32_t> edge_cancel_from_seq{UINT32_MAX};
+  std::atomic<uint32_t> edge_ready_seq[32][2]{};
 };
 
 struct alignas(64) PpWorkerControl {
@@ -389,6 +409,10 @@ struct alignas(64) PpWorkerControl {
   uint32_t n_tree_reqs = 0;
   int32_t tree_cohort_idx = 0;
   int32_t tree_cohort_pad = 0;
+  uint32_t in_edge_seq = 0;
+  uint32_t out_edge_seq = 0;
+  uint32_t prefetch_in_edge_seq = 0;
+  uint32_t prefetch_in_rows = 0;
   char path_arg[512]{};
   char err_msg[512]{};
   PpWorkerMeta meta{};
@@ -651,7 +675,22 @@ class PpIpcCoordinator {
     hdr.total_bytes = cursor + edge_total;
 
     if (!shm_.create(shm_name, hdr.total_bytes, err)) return false;
-    std::memcpy(shm_.data(), &hdr, sizeof(hdr));
+    auto* shm_hdr = new (shm_.data()) PpShmHeader{};
+    shm_hdr->magic = hdr.magic;
+    shm_hdr->version = hdr.version;
+    shm_hdr->coord_pid = hdr.coord_pid;
+    shm_hdr->n_stages = hdr.n_stages;
+    shm_hdr->dim = hdr.dim;
+    shm_hdr->max_batch = hdr.max_batch;
+    shm_hdr->max_logit_rows = hdr.max_logit_rows;
+    shm_hdr->vocab_size = hdr.vocab_size;
+    shm_hdr->max_slots = hdr.max_slots;
+    shm_hdr->h_edge_bytes = hdr.h_edge_bytes;
+    shm_hdr->worker_base_off = hdr.worker_base_off;
+    std::memcpy(shm_hdr->worker_offs, hdr.worker_offs, sizeof(hdr.worker_offs));
+    shm_hdr->edge_base_off = hdr.edge_base_off;
+    shm_hdr->edge_slot_stride = hdr.edge_slot_stride;
+    shm_hdr->total_bytes = hdr.total_bytes;
     for (int32_t si = 0; si < n_stages; ++si) {
       auto* dst = new (shm_.data() + hdr.worker_offs[si]) PpWorkerControl{};
       const auto& src = plans[static_cast<size_t>(si)].proto;
@@ -788,7 +827,7 @@ class PpIpcCoordinator {
     return true;
   }
 
-  bool alloc_tap_shm(uint32_t total_taps, bool need_f32, std::string& err) {
+  bool alloc_tap_shm(uint32_t total_taps, bool need_f32, std::string& err, int32_t max_tap_rows = 0) {
     tap_shm_.close();
     PpShmHeader* h = header();
     if (!h || total_taps == 0u) {
@@ -796,25 +835,28 @@ class PpIpcCoordinator {
         h->tap_shm_name[0] = '\0';
         h->tap_total_taps = 0u;
         h->tap_need_f32 = 0u;
+        h->tap_max_rows = 0u;
         h->tap_f16_bytes = 0u;
         h->tap_f32_bytes = 0u;
         h->tap_edge_slot_stride = 0u;
       }
       return true;
     }
-    const size_t f16_b = static_cast<size_t>(h->max_batch) * static_cast<size_t>(total_taps) *
+    const int32_t tap_rows =
+        (max_tap_rows > 0) ? std::min<int32_t>(h->max_batch, max_tap_rows) : h->max_batch;
+    // Always transport 2-byte taps in /dev/shm (FP16 when !need_f32, BF16 when need_f32)
+    // so PP8 low-RAM rigs save 3x tap SHM & 3x inter-stage copy bandwidth while preserving full F32 exponent range.
+    const size_t f16_b = static_cast<size_t>(tap_rows) * static_cast<size_t>(total_taps) *
                          static_cast<size_t>(h->dim) * sizeof(uint16_t);
-    const size_t f32_b = need_f32
-                             ? static_cast<size_t>(h->max_batch) * static_cast<size_t>(total_taps) *
-                                   static_cast<size_t>(h->dim) * sizeof(float)
-                             : 0u;
-    const size_t stride = pp_align_up(f16_b, 4096u) + (need_f32 ? pp_align_up(f32_b, 4096u) : 0u);
+    const size_t f32_b = 0u;
+    const size_t stride = pp_align_up(f16_b, 4096u);
     const size_t total = static_cast<size_t>((n_stages_ - 1) * 2) * stride;
     const std::string tname = shm_.name() + "_taps";
     if (!tap_shm_.create(tname, total, err)) return false;
     pp_copy_cstr(h->tap_shm_name, sizeof(h->tap_shm_name), tname);
     h->tap_total_taps = total_taps;
     h->tap_need_f32 = need_f32 ? 1u : 0u;
+    h->tap_max_rows = static_cast<uint32_t>(tap_rows);
     h->tap_f16_bytes = f16_b;
     h->tap_f32_bytes = f32_b;
     h->tap_edge_slot_stride = stride;
@@ -1086,6 +1128,9 @@ class PpIpcWorker {
   }
 
   [[nodiscard]] int32_t stage_idx() const noexcept { return stage_idx_; }
+  [[nodiscard]] bool coord_alive() const noexcept {
+    return coord_pid_ <= 0 || ::getppid() == coord_pid_;
+  }
   [[nodiscard]] PpShmHeader* header() const noexcept {
     return reinterpret_cast<PpShmHeader*>(shm_.data());
   }
