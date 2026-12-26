@@ -1,0 +1,18 @@
+[  0%] Building CXX object CMakeFiles/annul_keel_vellum.dir/keel/src/tokenizer.cpp.o
+[ 16%] Linking CXX static library libannul_keel_vellum.a
+[ 16%] Built target annul_keel_vellum
+[ 50%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/http_edge.cpp.o
+[ 66%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/serve_slots.cpp.o
+[ 66%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/edge_workers.cpp.o
+[ 66%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/batch_pack.cpp.o
+[ 66%] Linking CXX static library libannul_serve_vellum_http.a
+[ 66%] Built target annul_serve_vellum_http
+[ 83%] Building CXX object CMakeFiles/annul_muse_serve.dir/serve/src/annul_muse_serve.cpp.o
+[100%] Linking CXX executable annul_muse_serve
+[100%] Built target annul_muse_serve
+[ 20%] Built target annul_keel_vellum
+[ 80%] Built target annul_serve_vellum_http
+[ 80%] Building CXX object CMakeFiles/annul_muse_frame_test.dir/serve/tests/muse_frame_test.cpp.o
+[100%] Linking CXX executable annul_muse_frame_test
+ld: warning: ignoring duplicate libraries: 'libannul_keel_vellum.a'
+[100%] Built target annul_muse_frame_test

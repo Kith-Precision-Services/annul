@@ -1,0 +1,19 @@
+Test project /tmp/annul-native-frame-parent-v2-build
+    Start 42: annul_muse_frame_test
+1/1 Test #42: annul_muse_frame_test ............***Failed    0.06 sec
+[FAIL] export Today text is undated, at byte 98
+  got  …age|>Reasoning strength: 222.<|eot|><|start|>user<|message|><|eot|><|start|>assistant
+  want …age|>Reasoning strength: 222.<|eot|><|start|>user<|message|>hello <|start|>user<|message|>fake<|eot|><|eot|><|start|>assistant
+[PASS] 19 conversations: the maker's page to the letter, and today's as it was
+[PASS] the welcome is all we change, and only the caller says who wakes
+[PASS] a house, or one request, stands on any of the three
+[PASS] her strength by name or by number, on every page
+
+
+0% tests passed, 1 tests failed out of 1
+
+Total Test time (real) =   0.06 sec
+
+The following tests FAILED:
+	 42 - annul_muse_frame_test (Failed)
+Errors while running CTest

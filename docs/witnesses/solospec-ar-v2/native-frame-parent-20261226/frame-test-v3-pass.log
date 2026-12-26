@@ -1,0 +1,30 @@
+UpdateCTestConfiguration  from :/tmp/annul-native-frame-parent-v3-build/DartConfiguration.tcl
+Test project /tmp/annul-native-frame-parent-v3-build
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 42
+    Start 42: annul_muse_frame_test
+
+42: Test command: /tmp/annul-native-frame-parent-v3-build/annul_muse_frame_test
+42: Working Directory: /tmp/annul-native-frame-parent-v3-build
+42: Test timeout computed to be: 10000000
+42: [PASS] 19 conversations: the maker's page to the letter, and today's as it was
+42: [PASS] the welcome is all we change, and only the caller says who wakes
+42: [PASS] a house, or one request, stands on any of the three
+42: [PASS] her strength by name or by number, on every page
+42: [PASS] native export: Today is not a dated Welcome, IDs byte-exact, literal channel strings stay content
+42: [PASS] 24 files there and back without a byte changed, 23 of them through a tool of several values
+42: [PASS] multimodal image parts work cleanly across maker, welcome, and today frames
+42: [SKIP] the CPU reference's ring holds one window and no more, so it keeps no answered page
+1/1 Test #42: annul_muse_frame_test ............   Passed    0.31 sec
+
+The following tests passed:
+	annul_muse_frame_test
+
+100% tests passed out of 1
+
+Total Test time (real) =   0.31 sec

@@ -1,0 +1,8 @@
+{
+  "source_body": "b77de8d+4d9d3c14378c1397b69d0ddfbd1c7a0d62de08a5d2de06a77ba96f5a4422cd73",
+  "native_binary_sha256": "6f1147f963ef0541460712829384357a61894d7c39d74de33255b50ab584efcd",
+  "checks": "request/tokenizer/text hashes, piece IDs/text concatenation, opening boundary, sampled222 fields, undatedToday, caller text, encode readiness: PASS",
+  "prompt_ids": 44,
+  "earlier_live_prompt_count": 44,
+  "scope": "offline real-tokenizer export only; equal prompt count is not retrospective token-by-token live proof; frame-test fixture remains red"
+}

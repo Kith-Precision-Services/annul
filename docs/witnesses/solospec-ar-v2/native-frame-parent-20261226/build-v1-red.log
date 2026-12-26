@@ -1,0 +1,36 @@
+[  0%] Building CXX object CMakeFiles/annul_keel_vellum.dir/keel/src/tokenizer.cpp.o
+[ 16%] Linking CXX static library libannul_keel_vellum.a
+[ 16%] Built target annul_keel_vellum
+[ 50%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/http_edge.cpp.o
+[ 66%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/serve_slots.cpp.o
+[ 66%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/batch_pack.cpp.o
+[ 66%] Building CXX object CMakeFiles/annul_serve_vellum_http.dir/serve/src/edge_workers.cpp.o
+[ 66%] Linking CXX static library libannul_serve_vellum_http.a
+[ 66%] Built target annul_serve_vellum_http
+[ 83%] Building CXX object CMakeFiles/annul_muse_serve.dir/serve/src/annul_muse_serve.cpp.o
+/tmp/annul-native-frame-parent-snapshot/serve/src/annul_muse_serve.cpp:3872:10: error: no member named 'sha256_hex' in namespace 'kps::keel'; did you mean 'kps::keel::gemma4::sha256_hex'?
+ 3872 |       << kps::keel::sha256_hex(request_json.data(), request_json.size()) << "\",\"prompt_text_sha256\":\""
+      |          ^~~~~~~~~~~~~~~~~~~~~
+      |          kps::keel::gemma4::sha256_hex
+/tmp/annul-native-frame-parent-snapshot/keel/include/kps/keel/gemma4_loader.hpp:184:34: note: 'kps::keel::gemma4::sha256_hex' declared here
+  184 | [[nodiscard]] inline std::string sha256_hex(const void* data, size_t len) {
+      |                                  ^
+/tmp/annul-native-frame-parent-snapshot/serve/src/annul_muse_serve.cpp:3873:10: error: no member named 'sha256_hex' in namespace 'kps::keel'; did you mean 'kps::keel::gemma4::sha256_hex'?
+ 3873 |       << kps::keel::sha256_hex(prompt_text.data(), prompt_text.size())
+      |          ^~~~~~~~~~~~~~~~~~~~~
+      |          kps::keel::gemma4::sha256_hex
+/tmp/annul-native-frame-parent-snapshot/keel/include/kps/keel/gemma4_loader.hpp:184:34: note: 'kps::keel::gemma4::sha256_hex' declared here
+  184 | [[nodiscard]] inline std::string sha256_hex(const void* data, size_t len) {
+      |                                  ^
+/tmp/annul-native-frame-parent-snapshot/serve/src/annul_muse_serve.cpp:9881:64: error: no member named 'sha256_hex' in namespace 'kps::keel'; did you mean 'kps::keel::gemma4::sha256_hex'?
+ 9881 |   const std::string tok_sha = read_file(tok_path, tok_bytes) ? kps::keel::sha256_hex(tok_bytes.data(), tok_bytes.size()) : "unknown";
+      |                                                                ^~~~~~~~~~~~~~~~~~~~~
+      |                                                                kps::keel::gemma4::sha256_hex
+/tmp/annul-native-frame-parent-snapshot/keel/include/kps/keel/gemma4_loader.hpp:184:34: note: 'kps::keel::gemma4::sha256_hex' declared here
+  184 | [[nodiscard]] inline std::string sha256_hex(const void* data, size_t len) {
+      |                                  ^
+3 errors generated.
+make[3]: *** [CMakeFiles/annul_muse_serve.dir/serve/src/annul_muse_serve.cpp.o] Error 1
+make[2]: *** [CMakeFiles/annul_muse_serve.dir/all] Error 2
+make[1]: *** [CMakeFiles/annul_muse_serve.dir/rule] Error 2
+make: *** [annul_muse_serve] Error 2

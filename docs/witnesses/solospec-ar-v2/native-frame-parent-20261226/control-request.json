@@ -1,0 +1,1 @@
+{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"Write a concise C++20 bounded single-producer/single-consumer ring buffer. Explain the acquire/release ordering and one important limitation."}],"temperature":1.0,"top_p":0.95,"top_k":64,"reasoning_effort":"222","seed":42,"stream":false}

@@ -1,0 +1,30 @@
+UpdateCTestConfiguration  from :/tmp/annul-native-frame-parent-base-build/DartConfiguration.tcl
+Test project /tmp/annul-native-frame-parent-base-build
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 45
+    Start 45: annul_muse_serve_test
+
+45: Test command: /tmp/annul-native-frame-parent-base-build/annul_muse_serve_test
+45: Working Directory: /tmp/annul-native-frame-parent-base-build
+45: Test timeout computed to be: 10000000
+45: Assertion failed: (compute_prefill_decode_stride( true, true, 11) == 4), function test_fair_chunked_prefill_policy, file muse_serve_test.cpp, line 573.
+45: [PASS] the first message ends where the tokenizer says
+45: [PASS] only an allocator's own words mean memory ran out
+1/1 Test #45: annul_muse_serve_test ............Subprocess aborted***Exception:   0.27 sec
+Assertion failed: (compute_prefill_decode_stride( true, true, 11) == 4), function test_fair_chunked_prefill_policy, file muse_serve_test.cpp, line 573.
+[PASS] the first message ends where the tokenizer says
+[PASS] only an allocator's own words mean memory ran out
+
+
+0% tests passed, 1 tests failed out of 1
+
+Total Test time (real) =   0.27 sec
+
+The following tests FAILED:
+	 45 - annul_muse_serve_test (Subprocess aborted)
+Errors while running CTest
