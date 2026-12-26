@@ -117,7 +117,7 @@ inline constexpr uint32_t kSaveCohortMeta = 1u << 11;
 
 inline constexpr int32_t kMaxPpTreeStreams = 32;
 inline constexpr int32_t kMaxPpTreeNodes = muse_tree::kMuseMaxTreeNodes;
-inline constexpr int32_t kMaxPpTreeCohorts = 4;
+// kMaxPpTreeCohorts (= 16) is defined canonically in muse_pp_plan.hpp.
 
 struct PpTreeBatchReqWire {
   int32_t slot_id = 0;

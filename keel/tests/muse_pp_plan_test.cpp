@@ -596,6 +596,27 @@ int main() {
     assert(c2_32.cohorts.size() == 2u && c2_32.max_cohort_streams == 16 && c2_32.per_stream_nodes == 4);
     const auto c2_48 = plan_pp_dflash2_cohorts(48, 2, 64, 128, 32);
     assert(c2_48.cohorts.size() == 2u && c2_48.max_cohort_streams == 24 && c2_48.per_stream_nodes == 4);
+
+    // PP=8 (8-GPU rig) and PP=16 DFlash-2 cohort ring fill all stages up to kMaxPpTreeCohorts=16.
+    static_assert(kMaxPpTreeCohorts == 16);
+    const auto pp8_8 = plan_pp_dflash2_cohorts(8, 8, 64, 64, 32);
+    assert(pp8_8.cohorts.size() == 8u && pp8_8.max_cohort_streams == 1 &&
+           pp8_8.per_stream_nodes == 64 && pp8_8.max_cohort_rows == 64);
+    const auto pp8_32 = plan_pp_dflash2_cohorts(32, 8, 64, 64, 32);
+    assert(pp8_32.cohorts.size() == 8u && pp8_32.max_cohort_streams == 4 &&
+           pp8_32.per_stream_nodes == 16 && pp8_32.max_cohort_rows == 64);
+    const auto pp8_64 = plan_pp_dflash2_cohorts(64, 8, 64, 64, 32);
+    assert(pp8_64.cohorts.size() == 8u && pp8_64.max_cohort_streams == 8 &&
+           pp8_64.per_stream_nodes == 8 && pp8_64.max_cohort_rows == 64);
+    const auto pp8_128 = plan_pp_dflash2_cohorts(128, 8, 64, 128, 32);
+    assert(pp8_128.cohorts.size() == 8u && pp8_128.max_cohort_streams == 16 &&
+           pp8_128.per_stream_nodes == 8 && pp8_128.max_cohort_rows == 128);
+    const auto pp16_64 = plan_pp_dflash2_cohorts(64, 16, 64, 64, 32);
+    assert(pp16_64.cohorts.size() == 16u && pp16_64.max_cohort_streams == 4 &&
+           pp16_64.per_stream_nodes == 16 && pp16_64.max_cohort_rows == 64);
+    const auto pp20_clamped = plan_pp_dflash2_cohorts(32, 20, 64, 64, 32);
+    assert(pp20_clamped.cohorts.size() == 16u && pp20_clamped.max_cohort_streams == 2 &&
+           pp20_clamped.per_stream_nodes == 32 && pp20_clamped.max_cohort_rows == 64);
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",

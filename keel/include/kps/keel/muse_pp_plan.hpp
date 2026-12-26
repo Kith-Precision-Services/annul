@@ -19,6 +19,8 @@
 
 namespace kps::keel::muse_pp {
 
+inline constexpr int32_t kMaxPpTreeCohorts = 16;
+
 struct MusePpStageSpec {
   int32_t stage_idx = 0;
   int32_t layer_start = 0;          // Inclusive global layer index
@@ -775,7 +777,7 @@ struct MusePpDFlash2CohortPlan {
   if (n_streams <= 0 || n_stages <= 0 || max_nodes_per_stream <= 0 || max_cohort_streams <= 0) {
     return out;
   }
-  const int32_t eff_stages = std::min<int32_t>(n_stages, 4);
+  const int32_t eff_stages = std::min<int32_t>(n_stages, kMaxPpTreeCohorts);
   const auto mbs = compute_pp_micro_batches(n_streams, eff_stages);
   if (mbs.empty()) return out;
   int32_t max_c = 0;
