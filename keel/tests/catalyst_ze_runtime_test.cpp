@@ -1541,6 +1541,23 @@ void test_ze_pr233_math_parity() {
     out[3] = (sh3 == 0u) ? h3 : ((h3 << sh3) | (l3 >> (32u - sh3)));
   };
 
+  auto fast_xc4_32bit = [](const uint32_t tw[12], uint32_t r, uint32_t out[4]) {
+    const uint32_t bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+    const uint32_t i0 = bit0 >> 5;
+    const uint32_t s0 = bit0 & 31u;
+    const uint32_t i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+    const uint32_t i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+    const uint32_t w0 = tw[i0], w1 = tw[i1], w2 = tw[i2];
+    const uint32_t sh = 32u - s0;
+    assert(s0 == 6u || s0 == 14u || s0 == 22u || s0 == 30u);
+    const uint32_t a = (w0 << s0) | (w1 >> sh);
+    const uint32_t b = (w1 << s0) | (w2 >> sh);
+    out[0] = a >> 8u;
+    out[1] = (a >> 2u) & 0x00FFFFFFu;
+    out[2] = ((a & 0x000FFFFFu) << 4u) | (b >> 28u);
+    out[3] = ((a & 0x00003FFFu) << 10u) | (b >> 22u);
+  };
+
   uint64_t rng = 0x9E3779B97F4A7C15ull;
   for (int trial = 0; trial < 256; ++trial) {
     uint32_t tw[12];
@@ -1551,13 +1568,15 @@ void test_ze_pr233_math_parity() {
       tw[i] = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
     }
     for (uint32_t r = 0; r < 16u; ++r) {
-      uint32_t exp_w[4], got_w[4], got_32[4];
+      uint32_t exp_w[4], got_w[4], got_32[4], got_xc4[4];
       ref_win4(tw, r, exp_w);
       fast_win4(tw, r, got_w);
       fast_win4_32bit(tw, r, got_32);
+      fast_xc4_32bit(tw, r, got_xc4);
       for (int k = 0; k < 4; ++k) {
         assert(exp_w[k] == got_w[k]);
         assert(exp_w[k] == got_32[k]);
+        assert((exp_w[k] >> 8u) == got_xc4[k]);
       }
     }
   }
