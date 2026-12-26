@@ -133,6 +133,7 @@ struct CliOptions {
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
   double loop_exit_eps{0.0};
+  bool loop_exit_eps_set{false};
   int32_t loop_min_passes{2};
   bool loop_tree_root_only{true};
   bool loop_prefill_compact{true};
@@ -574,6 +575,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.loop_exit_eps = f;
+      opts.loop_exit_eps_set = true;
     } else if (arg == "--loop-min-passes") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 1 || n > 16) {
@@ -794,6 +796,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (opts.bench && !opts.slots_set && opts.slots < 32) {
     opts.slots = 32;
+  }
+  if (opts.bench && !opts.loop_exit_eps_set && !opts.loop_sidecar_path.empty()) {
+    // Bench must measure the loop the way it is served: live units pass 0.05.
+    // An explicit --loop-exit-eps (even 0) still wins, and serving is unchanged.
+    opts.loop_exit_eps = 0.05;
   }
   if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
   return true;
@@ -7330,6 +7337,12 @@ int run_benchmark(
             << " solospec_refine=" << engine.solospec_refine_passes()
             << "(K=" << engine.solospec_refine_carry_k() << ")"
             << "\n\n";
+  std::cout << "loop: exit_eps=" << opts.loop_exit_eps
+            << " min_passes=" << opts.loop_min_passes
+            << " max_passes=" << opts.loop_passes
+            << " dflash_tree_nodes=" << opts.dflash_tree_nodes
+            << " verify_bucket="
+            << kps::keel::muse_tree::verify_bucket_for_nodes(opts.dflash_tree_nodes) << "\n\n";
 
   // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
   for (int32_t pp : {128, 512, 2048, 32768}) {
