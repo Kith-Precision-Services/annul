@@ -1,0 +1,29 @@
+{
+  "consumer_commit": "39f02e99e89f4d5bee942f5e050aec133fe7e145",
+  "tokenizer_package": "0.21.4",
+  "rows": [
+    {
+      "case": "kept",
+      "native_prompt_ids": 44,
+      "assistant_encoded_ids": 2620,
+      "original_usage_completion_tokens": 2619,
+      "all_prompt_ids_preserved": true,
+      "all_assistant_ids_match_real_tokenizer": true,
+      "loss_mask_boundary_exact": true,
+      "raw_provenance_roundtrip_exact": true,
+      "finish_reason": "stop"
+    },
+    {
+      "case": "early_stop0_candidate",
+      "native_prompt_ids": 44,
+      "assistant_encoded_ids": 2554,
+      "original_usage_completion_tokens": 2553,
+      "all_prompt_ids_preserved": true,
+      "all_assistant_ids_match_real_tokenizer": true,
+      "loss_mask_boundary_exact": true,
+      "raw_provenance_roundtrip_exact": true,
+      "finish_reason": "stop"
+    }
+  ],
+  "scope": "offline saved-turn/native-export CLI roundtrip, not training, quality or live decoding parity"
+}
