@@ -30428,9 +30428,9 @@ class MuseGlimmerEngine {
                                      static_cast<size_t>(b) * sizeof(muse_tree::MuseTreeVerifySummary));
       if (!prepare_tree_coupled_verify_args(
               b, b * V_b,
-              sl_scratch_buf_.va + sl_out_ids_off_,
-              sl_scratch_buf_.va + sl_out_logits_off_,
-              sl_scratch_buf_.va + sl_out_cnt_off_,
+              sl_io_scratch_buf_.va + sl_out_ids_off_,
+              sl_io_scratch_buf_.va + sl_out_logits_off_,
+              sl_io_scratch_buf_.va + sl_out_cnt_off_,
               sl_id_stride_, nullptr, sv_s, dev_kp, dev_path, dev_sum, err)) {
         return false;
       }
@@ -30488,7 +30488,7 @@ class MuseGlimmerEngine {
         ea.out_next_rope_pos = is_last ? 0ull : sv(ssar_sc_.rope_off[nxt_buf]);
         ea.out_next_kv_pos = is_last ? 0ull : sv(ssar_sc_.kv_off[nxt_buf]);
         ea.out_next_ancestry = is_last ? 0ull : sv(ssar_sc_.mask_off[nxt_buf]);
-        ea.out_tok_ids = scratch_buf_.va + sc_.tok_off;
+        ea.out_tok_ids = io_scratch_buf_.va + sc_.tok_off;
         ea.out_rope_pos = gm_va(offsetof(GraphMetaHost, rope_pos));
         ea.out_kv_write_pos = gm_va(offsetof(GraphMetaHost, kv_write_pos));
         ea.out_ancestry = gm_va(offsetof(GraphMetaHost, ancestry_mask64));
@@ -30749,9 +30749,9 @@ class MuseGlimmerEngine {
                   burst, fn_f16, fn_qs, fn_qd, M_d, 0ull, 0ull, /*sparse_only=*/true, err, /*apply_softcap=*/true) ||
               !burst.emit(k_.topk_sparse_f32, static_cast<uint32_t>(M_d), 1, 1, 256, 1, 1,
                           [&](GpuArgPacker& kp) {
-                            return kp.push_ptr(sl_scratch_buf_.va + sl_out_ids_off_, err) &&
-                                   kp.push_ptr(sl_scratch_buf_.va + sl_out_logits_off_, err) &&
-                                   kp.push_ptr(sl_scratch_buf_.va + sl_out_cnt_off_, err) &&
+                            return kp.push_ptr(sl_io_scratch_buf_.va + sl_out_ids_off_, err) &&
+                                   kp.push_ptr(sl_io_scratch_buf_.va + sl_out_logits_off_, err) &&
+                                   kp.push_ptr(sl_io_scratch_buf_.va + sl_out_cnt_off_, err) &&
                                    kp.push<int32_t>(sl_id_stride_, err) &&
                                    kp.push_ptr(sv(ssar_sc_.topk_lq_off), err) &&
                                    kp.push_ptr(sv(ssar_sc_.topk_ids_off), err) &&
@@ -30775,12 +30775,12 @@ class MuseGlimmerEngine {
       // Dedup force IDs for 2-bit shortlist verify inside the SAME Stage-1 burst / graph!
       return burst.emit(k_.dedup_force_ids, 1, 1, 1, 32, 1, 1,
                         [&](GpuArgPacker& kp) {
-                          return kp.push_ptr(scratch_buf_.va + sc_.tok_off, err) &&
+                          return kp.push_ptr(io_scratch_buf_.va + sc_.tok_off, err) &&
                                  kp.push<int32_t>(verify_M, err) &&
                                  kp.push<int32_t>(V, err) &&
                                  kp.push<int32_t>(kLmHeadMaxForceIds, err) &&
-                                 kp.push_ptr(sl_scratch_buf_.va + sl_force_ids_off_, err) &&
-                                 kp.push_ptr(sl_scratch_buf_.va + sl_force_cnt_off_, err);
+                                 kp.push_ptr(sl_io_scratch_buf_.va + sl_force_ids_off_, err) &&
+                                 kp.push_ptr(sl_io_scratch_buf_.va + sl_force_cnt_off_, err);
                         }, err);
     };
 
