@@ -11297,6 +11297,41 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_pack_mxfp4_had128_q4(
       v, lane, clip, out_q4 + q_off, out_d + static_cast<size_t>(row) * n_grp + g);
 }
 
+// Offline/streaming GPU shadow packer: Q8_0 SoA [N, K] (K % 128 == 0) -> Had128+g128 signed int4 + FP32 scale.
+// Grid: (K / 128, (N + 7) / 8, 1), Block: 256 (8 wave32s, 1 wave per (row, 128-dim group)).
+extern "C" __global__ void __launch_bounds__(256) k_muse_pack_q8_had128_q4(
+    const int8_t* __restrict__ w_qs,
+    const uint16_t* __restrict__ w_d,
+    int32_t sc_stride,
+    uint8_t* __restrict__ out_q4,
+    float* __restrict__ out_d,
+    int32_t N,
+    int32_t K,
+    float clip) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n_grp = K >> 7;
+  const int32_t g = static_cast<int32_t>(blockIdx.x);
+  const int32_t row = static_cast<int32_t>(blockIdx.y) * 8 + wave;
+  if (g >= n_grp || row >= N) return;
+
+  const size_t q8_off = static_cast<size_t>(row) * static_cast<size_t>(K) +
+                        static_cast<size_t>(g) * 128u + static_cast<size_t>(lane) * 4u;
+  const uint32_t i8x4 = *reinterpret_cast<const uint32_t*>(w_qs + q8_off);
+  const int32_t sub_blk = g * 4 + (lane >> 3);
+  const float sc = dev_f16_to_f32(w_d[static_cast<size_t>(row) * sc_stride + sub_blk]);
+  const float4 v = make_float4(
+      static_cast<float>(static_cast<int8_t>(i8x4 & 0xFFu)) * sc,
+      static_cast<float>(static_cast<int8_t>((i8x4 >> 8u) & 0xFFu)) * sc,
+      static_cast<float>(static_cast<int8_t>((i8x4 >> 16u) & 0xFFu)) * sc,
+      static_cast<float>(static_cast<int8_t>((i8x4 >> 24u) & 0xFFu)) * sc);
+  const size_t q4_off = static_cast<size_t>(row) * static_cast<size_t>(K >> 1) +
+                        static_cast<size_t>(g) * 64u;
+  muse_fwht128_pack_s4_wave32(
+      v, lane, clip, out_q4 + q4_off, out_d + static_cast<size_t>(row) * n_grp + g);
+}
+
 // Activation quantizer: F32 [M, K] (K % 128 == 0) -> Had128+g128 signed int4 + FP32 scale.
 // Grid: (((K / 128) + 7) / 8, M, 1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256) k_muse_quant_x_had128_q4(
@@ -17351,6 +17386,63 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_loop_copy_kv_rows(
       dk[i] = sk[i];
       dv[i] = sv[i];
     }
+  }
+}
+
+// Per-token selective loop compaction: gather M_act rows [idx[i]] from src -> contiguous dst [M_act, D].
+// Grid: (M_act, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_loop_gather_rows_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int32_t* __restrict__ idx,
+    int32_t M_act,
+    int32_t D) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (i >= M_act || D <= 0) return;
+  const int32_t src_row = idx[i];
+  const float* s = src + static_cast<size_t>(src_row) * static_cast<size_t>(D);
+  float* d = dst + static_cast<size_t>(i) * static_cast<size_t>(D);
+  if ((D & 3) == 0) {
+    const int32_t d4 = D >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(s);
+    float4* d4p = reinterpret_cast<float4*>(d);
+    for (int32_t c = tid; c < d4; c += 256) d4p[c] = s4[c];
+  } else {
+    for (int32_t c = tid; c < D; c += 256) d[c] = s[c];
+  }
+}
+
+// Per-token selective loop compaction: scatter M_act rows from contiguous src [M_act, D] -> dst[idx[i] * dst_stride].
+// Supports both FP32 (h_saved / taps) and optional FP16 (DFlash-2 / PP taps) in one dispatch.
+// Grid: (M_act, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_muse_loop_scatter_rows(
+    const float* __restrict__ src,
+    float* __restrict__ dst_f32,
+    uint16_t* __restrict__ dst_f16,
+    const int32_t* __restrict__ idx,
+    int32_t M_act,
+    int32_t D,
+    int32_t dst_stride) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (i >= M_act || D <= 0) return;
+  const int32_t dst_row = idx[i];
+  const float* s = src + static_cast<size_t>(i) * static_cast<size_t>(D);
+  const size_t dst_off = static_cast<size_t>(dst_row) * static_cast<size_t>(dst_stride);
+  if (dst_f32 && !dst_f16 && ((D & 3) == 0) && ((dst_stride & 3) == 0)) {
+    const int32_t d4 = D >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(s);
+    float4* d4p = reinterpret_cast<float4*>(dst_f32 + dst_off);
+    for (int32_t c = tid; c < d4; c += 256) d4p[c] = s4[c];
+    return;
+  }
+  float* df = dst_f32 ? (dst_f32 + dst_off) : nullptr;
+  uint16_t* dh = dst_f16 ? (dst_f16 + dst_off) : nullptr;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = s[c];
+    if (df) df[c] = v;
+    if (dh) dh[c] = dev_f32_to_f16(v);
   }
 }
 

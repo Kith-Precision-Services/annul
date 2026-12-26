@@ -3472,3 +3472,244 @@ DEFINE_FITQ2_DPAS_LEGACY(k_muse_fitq2_dpas16, -1, 2)
 DEFINE_FITQ2_DPAS_LEGACY(k_muse_fitq2_t3_dpas32, 2, 4)
 DEFINE_FITQ2_DPAS_LEGACY(k_muse_fitq2_t3p5_dpas32, 3, 4)
 DEFINE_FITQ2_DPAS_LEGACY(k_muse_fitq2_dpas32, -1, 4)
+
+// ---------------------------------------------------------------------------
+// 11. Runtime Had128+g128 INT4 Shadow Kernels for Q8_0 Projections (o_proj)
+//     Reuses fitq2_fwht128_simd16 + native Xe2 DPAS.s4 (600 TOPS on B70).
+// ---------------------------------------------------------------------------
+
+inline float fitq2_f16_to_f32(ushort h) {
+  uint sign = ((uint)(h & 0x8000u)) << 16u;
+  uint exp = (uint)((h >> 10u) & 0x1Fu);
+  uint mant = (uint)(h & 0x03FFu);
+  if (exp == 0u) {
+    if (mant == 0u) return as_float(sign);
+    float f = (float)mant * 5.960464477539063e-8f;
+    return sign ? -f : f;
+  }
+  if (exp == 31u) return as_float(sign | 0x7F800000u | (mant << 13u));
+  return as_float(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+inline void fitq2_had128_store_s4_scalar_d(
+    float v[8], float clip,
+    __global uchar* out_q4, __global float* out_d,
+    int row, int blk, int K, int n_grp, int lane) {
+  fitq2_fwht128_simd16(v, lane);
+  float amax = fmax(fmax(fmax(fabs(v[0]), fabs(v[1])), fmax(fabs(v[2]), fabs(v[3]))),
+                    fmax(fmax(fabs(v[4]), fabs(v[5])), fmax(fabs(v[6]), fabs(v[7]))));
+  amax = sub_group_reduce_max(amax);
+  float eff_clip = (clip > 0.0f) ? clip : 0.90f;
+  float range = amax * eff_clip;
+  float d = range * (1.0f / 7.0f);
+  float inv = (range > 1e-30f) ? (7.0f / range) : 0.0f;
+  uint pk = 0u;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int qi = clamp((int)rint(v[i] * inv), -7, 7);
+    pk |= ((uint)(qi & 0xF)) << (uint)(i * 4);
+  }
+  if (lane == 0) out_d[(size_t)row * (size_t)n_grp + (size_t)blk] = d;
+  ((__global uint*)out_q4)[(size_t)row * (size_t)(K >> 3) + (size_t)(blk << 4) + (size_t)lane] = pk;
+}
+
+// Offline/streaming GPU shadow packer: Q8_0 SoA [N, K] (K % 128 == 0) -> Had128+g128 signed int4 + FP32 scale.
+// Grid: (K / 128, (N + 7) / 8, 1), Local: (128, 1, 1) = 8 simd16 subgroups.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_pack_q8_had128_q4(
+    __global const char* w_qs,
+    __global const ushort* w_d,
+    int sc_stride,
+    __global uchar* out_q4,
+    __global float* out_d,
+    int N,
+    int K,
+    float clip) {
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  int n_grp = K >> 7;
+  int g = (int)get_group_id(0);
+  int row = (int)get_group_id(1) * 8 + sg;
+  if (g >= n_grp || row >= N) return;
+
+  size_t q8_off = (size_t)row * (size_t)K + (size_t)g * 128u + (size_t)(lane << 3);
+  int sub_blk = g * 4 + (lane >> 2);
+  float sc = fitq2_f16_to_f32(w_d[(size_t)row * (size_t)sc_stride + (size_t)sub_blk]);
+  char8 qv = *((__global const char8*)(w_qs + q8_off));
+  float v[8] = {
+      (float)qv.s0 * sc, (float)qv.s1 * sc, (float)qv.s2 * sc, (float)qv.s3 * sc,
+      (float)qv.s4 * sc, (float)qv.s5 * sc, (float)qv.s6 * sc, (float)qv.s7 * sc};
+  fitq2_had128_store_s4_scalar_d(v, clip, out_q4, out_d, row, g, K, n_grp, lane);
+}
+
+// Activation quantizer: F32 [M, K] (K % 128 == 0) -> Had128+g128 signed int4 + FP32 scale.
+// Grid: (((K / 128) + 7) / 8, M, 1), Local: (128, 1, 1) = 8 simd16 subgroups.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_quant_x_had128_q4(
+    __global const float* x,
+    __global uchar* out_q4,
+    __global float* out_d,
+    int M,
+    int K,
+    float clip) {
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  int n_grp = K >> 7;
+  int g = (int)get_group_id(0) * 8 + sg;
+  int m = (int)get_group_id(1);
+  if (m >= M || g >= n_grp) return;
+
+  size_t x_off = (size_t)m * (size_t)K + (size_t)g * 128u + (size_t)(lane << 3);
+  float4 v0 = *((__global const float4*)(x + x_off));
+  float4 v1 = *((__global const float4*)(x + x_off + 4u));
+  float v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+  fitq2_had128_store_s4_scalar_d(v, clip, out_q4, out_d, m, g, K, n_grp, lane);
+}
+
+// 128x128 Had128+g128 INT4 x INT4 XMX DPAS.s4 GEMM (600 TOPS on Xe2 B70).
+// Grid: (ceil(N / 128), ceil(M / 128), 1), Local: (256, 1, 1) = 16 simd16 subgroups.
+// 100% cooperative subgroup loads into 17.5 KiB bank-conflict-free SLM; 0 spills.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_mxfp4_wmma128x128_iu4(
+    __global const uchar* w_q4,
+    __global const float* w_q4d,
+    __global const uchar* x_q4,
+    __global const float* x_q4d,
+    __global float* y,
+    int M,
+    int N,
+    int K,
+    int add_res) {
+  int tile_n = (int)get_group_id(0) * 128;
+  int tile_m = (int)get_group_id(1) * 128;
+  if (tile_m >= M || tile_n >= N) return;
+  int m_rem = min(128, M - tile_m);
+  int n_rem = min(128, N - tile_n);
+
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  int mb = m_grp * 32;
+  int nb0 = n_grp * 32;
+  int nb1 = nb0 + 16;
+  int m_loc_rem = max(0, min(32, m_rem - mb));
+  int vn0 = (nb0 + lane < n_rem);
+  int vn1 = (nb1 + lane < n_rem);
+
+  __global const uint* w_u32 = (__global const uint*)w_q4;
+  __global const uint* x_u32 = (__global const uint*)x_q4;
+  size_t row_stride_u32 = (size_t)(K >> 3);
+  int n_ksup = K >> 7;
+
+  __local short __attribute__((aligned(16))) s_xq[128][32];
+  __local float s_xd[128];
+  __local uint __attribute__((aligned(16))) s_wq[128][17];
+  __local float s_wd[128];
+
+  float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f), a2 = (float8)(0.0f), a3 = (float8)(0.0f);
+  float8 b0 = (float8)(0.0f), b1 = (float8)(0.0f), b2 = (float8)(0.0f), b3 = (float8)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int ks = 0; ks < n_ksup; ++ks) {
+    size_t ks_u32 = (size_t)(ks << 4);
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      int idx = lid + step * 256;
+      int mr = idx >> 2;
+      int u4 = idx & 3;
+      uint4 xv = (mr < m_rem)
+          ? *((__global const uint4*)(x_u32 + (size_t)(tile_m + mr) * row_stride_u32 + ks_u32 + (size_t)(u4 << 2)))
+          : (uint4)(0u);
+      ((__local uint4*)s_xq[mr])[u4] = xv;
+      uint4 wv = (mr < n_rem)
+          ? *((__global const uint4*)(w_u32 + (size_t)(tile_n + mr) * row_stride_u32 + ks_u32 + (size_t)(u4 << 2)))
+          : (uint4)(0u);
+      s_wq[mr][(u4 << 2) + 0] = wv.x;
+      s_wq[mr][(u4 << 2) + 1] = wv.y;
+      s_wq[mr][(u4 << 2) + 2] = wv.z;
+      s_wq[mr][(u4 << 2) + 3] = wv.w;
+    }
+    if (lid < 128) {
+      s_xd[lid] = (lid < m_rem) ? x_q4d[(size_t)(tile_m + lid) * (size_t)n_ksup + (size_t)ks] : 0.0f;
+    } else {
+      int nr = lid - 128;
+      s_wd[nr] = (nr < n_rem) ? w_q4d[(size_t)(tile_n + nr) * (size_t)n_ksup + (size_t)ks] : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (m_loc_rem > 0) {
+      int w_r0 = nb0 + lane;
+      int w_r1 = nb1 + lane;
+      float wd0 = vn0 ? s_wd[w_r0] : 0.0f;
+      float wd1 = vn1 ? s_wd[w_r1] : 0.0f;
+      // Split k=0..63 (c=0) and k=64..127 (c=1) to keep live B-tile GRFs <= 16 (0 register spills).
+      __attribute__((opencl_unroll_hint(1)))
+      for (int c = 0; c < 2; ++c) {
+        int u0 = c * 8;
+        int k_off = (c << 4) + lane;
+        int8 bw0 = vn0 ? as_int8((uint8)(s_wq[w_r0][u0 + 0], s_wq[w_r0][u0 + 1], s_wq[w_r0][u0 + 2], s_wq[w_r0][u0 + 3],
+                                         s_wq[w_r0][u0 + 4], s_wq[w_r0][u0 + 5], s_wq[w_r0][u0 + 6], s_wq[w_r0][u0 + 7]))
+                       : (int8)(0);
+        int8 bw1 = vn1 ? as_int8((uint8)(s_wq[w_r1][u0 + 0], s_wq[w_r1][u0 + 1], s_wq[w_r1][u0 + 2], s_wq[w_r1][u0 + 3],
+                                         s_wq[w_r1][u0 + 4], s_wq[w_r1][u0 + 5], s_wq[w_r1][u0 + 6], s_wq[w_r1][u0 + 7]))
+                       : (int8)(0);
+        __attribute__((opencl_unroll_hint(4)))
+        for (int _r0 = 0; _r0 < 32; _r0 += 8) {
+          if (_r0 == 0 || m_loc_rem > _r0) {
+            short8 _av = FITQ2_IU4_LOAD_A_SLM(mb + _r0, k_off);
+            float8 _dv = (float8)(s_xd[mb+_r0+0], s_xd[mb+_r0+1], s_xd[mb+_r0+2], s_xd[mb+_r0+3],
+                                  s_xd[mb+_r0+4], s_xd[mb+_r0+5], s_xd[mb+_r0+6], s_xd[mb+_r0+7]);
+            if (vn0) {
+              int8 _is = intel_sub_group_i4_i4_matrix_mad_k64(_av, bw0, (int8)(0));
+              float8 _delta = convert_float8(_is) * (_dv * wd0);
+              if (_r0 == 0) a0 += _delta; else if (_r0 == 8) a1 += _delta;
+              else if (_r0 == 16) a2 += _delta; else a3 += _delta;
+            }
+            if (vn1) {
+              int8 _is = intel_sub_group_i4_i4_matrix_mad_k64(_av, bw1, (int8)(0));
+              float8 _delta = convert_float8(_is) * (_dv * wd1);
+              if (_r0 == 0) b0 += _delta; else if (_r0 == 8) b1 += _delta;
+              else if (_r0 == 16) b2 += _delta; else b3 += _delta;
+            }
+          }
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (m_loc_rem > 0) {
+    if (vn0) {
+      int out_n = tile_n + nb0 + lane;
+      float8 avs[4] = {a0, a1, a2, a3};
+      for (int q = 0; q < 4; ++q) {
+        int rbase = q * 8;
+        if (rbase >= m_loc_rem) break;
+        float vals[8] = {avs[q].s0, avs[q].s1, avs[q].s2, avs[q].s3,
+                         avs[q].s4, avs[q].s5, avs[q].s6, avs[q].s7};
+        for (int i = 0; i < 8 && (rbase + i) < m_loc_rem; ++i) {
+          size_t idx = (size_t)(tile_m + mb + rbase + i) * (size_t)N + (size_t)out_n;
+          if (add_res) y[idx] += vals[i]; else y[idx] = vals[i];
+        }
+      }
+    }
+    if (vn1) {
+      int out_n = tile_n + nb1 + lane;
+      float8 bvs[4] = {b0, b1, b2, b3};
+      for (int q = 0; q < 4; ++q) {
+        int rbase = q * 8;
+        if (rbase >= m_loc_rem) break;
+        float vals[8] = {bvs[q].s0, bvs[q].s1, bvs[q].s2, bvs[q].s3,
+                         bvs[q].s4, bvs[q].s5, bvs[q].s6, bvs[q].s7};
+        for (int i = 0; i < 8 && (rbase + i) < m_loc_rem; ++i) {
+          size_t idx = (size_t)(tile_m + mb + rbase + i) * (size_t)N + (size_t)out_n;
+          if (add_res) y[idx] += vals[i]; else y[idx] = vals[i];
+        }
+      }
+    }
+  }
+}
