@@ -18109,6 +18109,40 @@ class MuseGlimmerEngine {
     }
   }
 
+  // Shared helper composed by both ReadEmbed and KvTreeCompact64 (kPiggybackReadEmbed)
+  // on PP Stage 0 so anchor embeddings piggyback onto compact with one IPC round-trip.
+  bool read_pp_embed_batch_to_shm(
+      const muse_pp::PpWorkerControl* c,
+      uint8_t* base,
+      int32_t max_batch,
+      bool allow_single_arg0,
+      std::string& op_err) const noexcept {
+    const bool has_batch_tids = (c->n_tokens > 0u);
+    if (!has_batch_tids && !allow_single_arg0) return true;
+    const uint32_t count = has_batch_tids ? c->n_tokens : 1u;
+    if (has_batch_tids && count > static_cast<uint32_t>(std::max<int32_t>(0, max_batch))) {
+      op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds max_batch";
+      return false;
+    }
+    const size_t need_b = static_cast<size_t>(count) * static_cast<size_t>(arch_.dim) * sizeof(float);
+    if (need_b > c->embed_f32_cap_bytes) {
+      op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds IPC buffer";
+      return false;
+    }
+    float* dst = reinterpret_cast<float*>(base + c->embed_f32_off);
+    const int32_t* tids = reinterpret_cast<const int32_t*>(base + c->tokens_off);
+    for (uint32_t i = 0u; i < count; ++i) {
+      const int32_t tid = has_batch_tids ? tids[i] : c->int_arg0;
+      if (!read_token_embedding_f32(
+              tid, std::span<float>(dst + static_cast<size_t>(i) * static_cast<size_t>(arch_.dim),
+                                    static_cast<size_t>(arch_.dim)))) {
+        op_err = "MuseGlimmerEngine: failed to read embedding row on PP stage 0";
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool run_pp_worker_loop_gpu(
       const MuseInitOptions& base_opts,
       const std::string& shm_name,
@@ -18548,28 +18582,7 @@ class MuseGlimmerEngine {
           touch_slot_state(s);
         }
       } else if (op == muse_pp::PpIpcOpcode::ReadEmbed) {
-        const bool has_batch_tids = (c->n_tokens > 0u);
-        const uint32_t count = has_batch_tids ? c->n_tokens : 1u;
-        if (has_batch_tids && count > static_cast<uint32_t>(std::max<int32_t>(0, h->max_batch))) {
-          ok = false;
-          op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds max_batch";
-        } else {
-          const size_t need_b = static_cast<size_t>(count) * static_cast<size_t>(arch_.dim) * sizeof(float);
-          if (need_b > c->embed_f32_cap_bytes) {
-            ok = false;
-            op_err = "MuseGlimmerEngine: batched ReadEmbed exceeds IPC buffer";
-          } else {
-            float* dst = reinterpret_cast<float*>(base + c->embed_f32_off);
-            const int32_t* tids = reinterpret_cast<const int32_t*>(base + c->tokens_off);
-            for (uint32_t i = 0u; i < count && ok; ++i) {
-              const int32_t tid = has_batch_tids ? tids[i] : c->int_arg0;
-              ok = read_token_embedding_f32(
-                  tid, std::span<float>(dst + static_cast<size_t>(i) * static_cast<size_t>(arch_.dim),
-                                       static_cast<size_t>(arch_.dim)));
-            }
-            if (!ok) op_err = "MuseGlimmerEngine: failed to read embedding row on PP stage 0";
-          }
-        }
+        ok = read_pp_embed_batch_to_shm(c, base, h->max_batch, /*allow_single_arg0=*/true, op_err);
       } else if (op == muse_pp::PpIpcOpcode::CloneSlot) {
         const bool from_snap = (c->flags & 1u) != 0u;
         const bool need_df = (c->int_arg2 != 0);
@@ -18734,6 +18747,12 @@ class MuseGlimmerEngine {
               s.pos = cp.base_pos[b] + keep;
               s.max_written_pos = std::max(s.max_written_pos, cp.base_pos[b] + cp.per_stream_rows);
               touch_slot_state(s, /*set_touched=*/true, now);
+            }
+            if (stage_idx == 0 &&
+                (c->flags & muse_pp::pp_flag::kPiggybackReadEmbed) != 0u &&
+                c->n_tokens > 0u) {
+              ok = read_pp_embed_batch_to_shm(
+                  c, base, h->max_batch, /*allow_single_arg0=*/false, op_err);
             }
           }
         }
@@ -25419,6 +25438,8 @@ class MuseGlimmerEngine {
         auto* c = pp_ipc_->ctrl(si);
         std::memcpy(pp_ipc_->slice_base(si) + c->tree_compact_off, &cp, sizeof(cp));
         c->slot_id = (C == 1) ? reqs[0].slot_id : -1;
+        c->flags = 0u;
+        c->n_tokens = 0u;
       }
       if (!pp_ipc_call_parallel_and_sync(compact_stages, muse_pp::PpIpcOpcode::KvTreeCompact64, err)) {
         for (const auto& r : reqs) reset_slot(r.slot_id);
@@ -25691,28 +25712,46 @@ class MuseGlimmerEngine {
 
         if (do_compact) {
           auto* c = pp_ipc_->ctrl(si);
-          std::memcpy(pp_ipc_->slice_base(si) + c->tree_compact_off, &cwork.cp, sizeof(cwork.cp));
+          uint8_t* sbase = pp_ipc_->slice_base(si);
+          std::memcpy(sbase + c->tree_compact_off, &cwork.cp, sizeof(cwork.cp));
           c->slot_id = (cwork.cp.n_streams == 1) ? cwork.cp.slot_ids[0] : -1;
+          const int32_t na = (si == 0) ? static_cast<int32_t>(cwork.next_anchors.size()) : 0;
+          const int32_t max_read = (si == 0 && na > 0)
+              ? std::max<int32_t>(
+                    1, static_cast<int32_t>(c->embed_f32_cap_bytes / (static_cast<size_t>(D) * sizeof(float))))
+              : 0;
+          const bool piggyback_embed = (si == 0 && na > 0 && na <= max_read);
+          if (piggyback_embed) {
+            std::memcpy(sbase + c->tokens_off, cwork.next_anchors.data(),
+                        static_cast<size_t>(na) * sizeof(int32_t));
+            c->n_tokens = static_cast<uint32_t>(na);
+            c->flags = muse_pp::pp_flag::kPiggybackReadEmbed;
+          } else {
+            c->n_tokens = 0u;
+            c->flags = 0u;
+          }
           if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::KvTreeCompact64, stage_errs[u_si])) {
             stage_ok[u_si] = false;
             abort_all();
             return;
           }
-          if (si == 0 && !cwork.next_anchors.empty()) {
+          if (si == 0 && na > 0) {
             auto& ch = cohorts[cwork.ci];
-            const int32_t na = static_cast<int32_t>(cwork.next_anchors.size());
             ch.next_anchor_embeds.assign(static_cast<size_t>(na) * static_cast<size_t>(D), 0.0f);
-            const int32_t max_read = std::max<int32_t>(
-                1, static_cast<int32_t>(c->embed_f32_cap_bytes / (static_cast<size_t>(D) * sizeof(float))));
-            for (int32_t off = 0; off < na; off += max_read) {
-              const int32_t cnt = std::min<int32_t>(max_read, na - off);
-              if (!pp_ipc_read_embeds(
-                      std::span<const int32_t>(cwork.next_anchors.data() + off, static_cast<size_t>(cnt)),
-                      ch.next_anchor_embeds.data() + static_cast<size_t>(off) * static_cast<size_t>(D),
-                      stage_errs[0])) {
-                stage_ok[0] = false;
-                abort_all();
-                return;
+            if (piggyback_embed) {
+              std::memcpy(ch.next_anchor_embeds.data(), sbase + c->embed_f32_off,
+                          static_cast<size_t>(na) * static_cast<size_t>(D) * sizeof(float));
+            } else {
+              for (int32_t off = 0; off < na; off += max_read) {
+                const int32_t cnt = std::min<int32_t>(max_read, na - off);
+                if (!pp_ipc_read_embeds(
+                        std::span<const int32_t>(cwork.next_anchors.data() + off, static_cast<size_t>(cnt)),
+                        ch.next_anchor_embeds.data() + static_cast<size_t>(off) * static_cast<size_t>(D),
+                        stage_errs[0])) {
+                  stage_ok[0] = false;
+                  abort_all();
+                  return;
+                }
               }
             }
             {
@@ -25830,17 +25869,21 @@ class MuseGlimmerEngine {
           return (in_flight == 0 && (drain_req || pending_drafts == 0));
         });
         if (abort_flag.load(std::memory_order_acquire)) break;
-        if (!drain_req && !tail_draft_q.empty()) {
+        size_t inbound_q_sz = 0u;
+        {
+          std::lock_guard<std::mutex> elk(edges[static_cast<size_t>(tail_si - 1)].mu);
+          inbound_q_sz = edges[static_cast<size_t>(tail_si - 1)].q.size();
+          if (muse_pp::should_pp_tail_verify_first(
+                  inbound_q_sz, in_flight, n_stages, tail_draft_q.empty(), drain_req)) {
+            ver_tk = edges[static_cast<size_t>(tail_si - 1)].q.front();
+            do_verify = true;
+          }
+        }
+        if (!do_verify && !drain_req && !tail_draft_q.empty()) {
           draft_ci = tail_draft_q.front();
           tail_draft_q.pop_front();
           --pending_drafts;
           do_draft = true;
-        } else {
-          std::lock_guard<std::mutex> elk(edges[static_cast<size_t>(tail_si - 1)].mu);
-          if (!edges[static_cast<size_t>(tail_si - 1)].q.empty()) {
-            ver_tk = edges[static_cast<size_t>(tail_si - 1)].q.front();
-            do_verify = true;
-          }
         }
         if (!do_draft && !do_verify && in_flight == 0 && (drain_req || pending_drafts == 0)) {
           break;
