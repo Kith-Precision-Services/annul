@@ -1498,7 +1498,7 @@ class CudaRuntime {
     return true;
   }
 
-  [[nodiscard]] bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
+  [[nodiscard]] bool copy_d2h_async(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
     if (bytes == 0u) return true;
     if (!ensure_context()) {
       err = "Catalyst-CUDA: runtime not initialized";
@@ -1510,10 +1510,14 @@ class CudaRuntime {
       err = "Catalyst-CUDA: cuMemcpyDtoHAsync failed rc=" + std::to_string(rc);
       return false;
     }
-    return synchronize(err);
+    return true;
   }
 
-  [[nodiscard]] bool copy_d2d(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
+  [[nodiscard]] bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
+    return bytes == 0u || (copy_d2h_async(dst_host, src_dev, bytes, err) && synchronize(err));
+  }
+
+  [[nodiscard]] bool copy_d2d_async(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
     if (bytes == 0u) return true;
     if (!ensure_context()) {
       err = "Catalyst-CUDA: runtime not initialized";
@@ -1527,7 +1531,11 @@ class CudaRuntime {
       err = "Catalyst-CUDA: cuMemcpyDtoDAsync failed rc=" + std::to_string(rc);
       return false;
     }
-    return synchronize(err);
+    return true;
+  }
+
+  [[nodiscard]] bool copy_d2d(void* dst_dev, const void* src_dev, size_t bytes, std::string& err) {
+    return bytes == 0u || (copy_d2d_async(dst_dev, src_dev, bytes, err) && synchronize(err));
   }
 
   [[nodiscard]] bool memset_d8(void* dst_dev, uint8_t val, size_t bytes, std::string& err) {

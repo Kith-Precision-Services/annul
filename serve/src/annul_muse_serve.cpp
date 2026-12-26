@@ -4244,6 +4244,7 @@ static constexpr int32_t kColdPrefillDecodeStride = 16;
     bool pp_active,
     int32_t n_waiting_prefill) noexcept {
   if (is_warm_or_short) {
+    if (pp_active && n_waiting_prefill >= 4) return 1;
     return pp_active ? 4 : 2;
   }
   const int32_t base_cold_stride = pp_active ? 16 : 4;
@@ -4311,10 +4312,12 @@ inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
 [[nodiscard]] inline constexpr bool should_continue_tiny_warm_drain(
     const PrefillPick& next_pick,
     int32_t drained_slots,
-    int32_t drained_tokens) noexcept {
+    int32_t drained_tokens,
+    int32_t pp_stages = 1) noexcept {
   if (next_pick.sid < 0 || next_pick.rem <= 0 || next_pick.rem > kTinyWarmDrainTokens) return false;
+  const int32_t mult = (pp_stages >= 4) ? 4 : 1;
   if (drained_slots >= kTinyWarmDrainMaxSlots) return false;
-  return (drained_tokens + next_pick.rem) <= kTinyWarmDrainMaxTotalTokens;
+  return (drained_tokens + next_pick.rem) <= (kTinyWarmDrainMaxTotalTokens * mult);
 }
 
 // Picks the next bound prefilling slot:
@@ -4665,11 +4668,13 @@ class MuseScheduler {
          << ",\"spec_min_verify_nodes\":"
          << kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
                 2, 0, engine_.pp_active(),
-                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc}).effective_min_verify_nodes
+                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc},
+                engine_.pp_stage_count()).effective_min_verify_nodes
          << ",\"pp_spec_max_conc\":"
          << kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
                 2, 0, engine_.pp_active(),
-                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc}).effective_pp_max_conc
+                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc},
+                engine_.pp_stage_count()).effective_pp_max_conc
          << ",\"spec_ar_crossover_steps\":" << spec_ar_crossover_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -5525,7 +5530,7 @@ class MuseScheduler {
       while (drained_slots < kTinyWarmDrainMaxSlots) {
         collect_cands(cands);
         const PrefillPick next = pick_next_tiny_warm_slot(cands);
-        if (!should_continue_tiny_warm_drain(next, drained_slots, drained_tokens)) break;
+        if (!should_continue_tiny_warm_drain(next, drained_slots, drained_tokens, engine_.pp_active() ? engine_.pp_stage_count() : 1)) break;
         bool nok = true;
         bool ndone = false;
         if (!run_one_slot(next, nok, ndone)) break;
@@ -6331,8 +6336,12 @@ class MuseScheduler {
           const bool use_pp_df_cohorts = try_df_tree_batch && engine_.pp_active();
           int32_t per_stream_nodes = 0;
           if (use_pp_df_cohorts) {
+            const int32_t eff_pp_bucket = kps::keel::muse_pp::effective_pp_dflash2_verify_bucket(
+                static_cast<int32_t>(B), engine_.pp_stage_count(), tgt_bucket, opts_.dflash_draft_block);
+            const int32_t ring_k = kps::keel::muse_pp::target_pp_dflash2_ring_cohorts(
+                static_cast<int32_t>(B), engine_.pp_stage_count(), eff_pp_bucket);
             const auto pp_plan = kps::keel::muse_pp::plan_pp_dflash2_cohorts(
-                static_cast<int32_t>(B), engine_.pp_stage_count(), tree_cap, tgt_bucket,
+                static_cast<int32_t>(B), ring_k, tree_cap, eff_pp_bucket,
                 kps::keel::muse_pp::kMaxPpTreeStreams);
             per_stream_nodes = pp_plan.per_stream_nodes;
           } else {
@@ -6343,7 +6352,8 @@ class MuseScheduler {
           const int32_t min_per_stream = try_ss_tree_batch ? 8 : 2;
           const auto spec_crossover = kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
               static_cast<int32_t>(B), per_stream_nodes, engine_.pp_active(),
-              {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc});
+              {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc},
+              engine_.pp_stage_count());
           const bool df_crossover_allows = try_ss_tree_batch || spec_crossover.allow_tree_spec;
           if (try_df_tree_batch && !df_crossover_allows) {
             spec_ar_crossover_steps_.fetch_add(1, std::memory_order_relaxed);
@@ -6446,7 +6456,7 @@ class MuseScheduler {
                                        /*pp_active=*/true,
                                        n_prefill_df + pending_prefill_count()) /
                                        4))
-                      : 64;
+                      : std::max<int32_t>(64, 32 * engine_.pp_stage_count());
               int64_t ring_toks = 0;
               int64_t ring_round_toks = 0;
               int32_t ring_c0_hits = 0;
@@ -6498,27 +6508,33 @@ class MuseScheduler {
                   total_toks_acc += acc_now;
                   ring_round_toks += acc_now;
                   if (deferred_rewinds.size() > prev_deferred) {
-                    cohort_alive = false;
-                  }
-                  if (cancel_slot_job_if_requested(sid)) {
-                    cohort_alive = false;
+                    // Only force an immediate full-ring drain if the rewound slot is STILL active
+                    // (!finished); finished slots already delivered their HTTP response and their
+                    // idle KV cursor will be rewound once the ring drains or admits new work.
+                    if (!deferred_rewinds.back().finished) {
+                      cohort_alive = false;
+                    }
                     continue;
                   }
-                  if (deferred_rewinds.size() > prev_deferred) {
+                  if (cancel_slot_job_if_requested(sid)) {
                     continue;
                   }
                   auto& sl = slots_[static_cast<size_t>(sid)];
                   if (!sl.job) {
-                    cohort_alive = false;
                     continue;
                   }
                   const auto& job = *sl.job;
                   const int32_t rem_gen = job.req.max_tokens - job.n_gen;
+                  if (rem_gen <= 0) {
+                    continue;
+                  }
                   const bool still_ok =
-                      rem_gen > 0 && engine_.slot_dflash2_synced(sid) &&
+                      engine_.slot_dflash2_synced(sid) &&
                       tools_may_draft(job) && tree_job_eligible(job, sampling_needs_exact_head(job)) &&
                       (opts_.ctx - engine_.slot_pos(sid) >= per_stream_nodes);
                   if (!still_ok) {
+                    // Active unfinished job transitioned out of tree eligibility (e.g. tool schema):
+                    // drain ring so it is not starved behind continuing tree cohorts.
                     cohort_alive = false;
                     continue;
                   }

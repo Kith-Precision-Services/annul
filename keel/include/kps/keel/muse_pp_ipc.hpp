@@ -320,6 +320,11 @@ struct PpWorkerMeta {
   double draft_ms = 0.0;
   double tree_draft_ms = 0.0;
   double tree_verify_ms = 0.0;
+  double prof_h2d_ms = 0.0;
+  double prof_gpu_ms = 0.0;
+  double prof_d2h_ms = 0.0;
+  double prof_sub0_ms = 0.0;
+  double prof_sub1_ms = 0.0;
   int32_t tree_n_streams = 0;
   int32_t tree_per_stream_rows = 0;
   int32_t tree_total_rows = 0;
