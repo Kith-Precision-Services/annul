@@ -6720,6 +6720,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_fitq2_sg_tg_m32", k_.fitq2_sg_tg_m32);
     (void)try_find_sub("k_muse_fitq2_sg_tg_m64", k_.fitq2_sg_tg_m64);
     (void)try_find_sub("k_muse_fitq2_sg_tg_m128x64", k_.fitq2_sg_tg_m128x64);
+    (void)try_find_sub("k_muse_copy_cols_f32", k_.copy_cols_f32);
     loop_kernels_ready_ =
         try_find_sub("k_muse_loop_copy_rms", k_.loop_copy_rms) &&
         try_find_sub("k_muse_loop_messages", k_.loop_messages) &&
@@ -14712,7 +14713,7 @@ class MuseGlimmerEngine {
     }
     if (mat.kind == DevMatKind::Q8Soa) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-      if (M == 1) {
+      if (M == 1 && x_qs_va != 0ull && x_qd_va != 0ull) {
         return emit_one(k_.muse_q8_gemv_m1, static_cast<uint32_t>((N + 15) / 16), 1, 1, 128, 1, 1,
                         [&](GpuArgPacker& kp) {
                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
@@ -21910,6 +21911,28 @@ class MuseGlimmerEngine {
               return false;
             }
           } else
+#else
+          if (((!dl.is_mixa_split && dl.mlp_gu.kind == DevMatKind::Q8Soa) ||
+               (dl.is_mixa_split && (dl.mixa_ffn_gate.kind == DevMatKind::Q8Soa ||
+                                     dl.mixa_ffn_up.kind == DevMatKind::Q8Soa))) &&
+              k_.centered_rmsnorm_q8 != nullptr) {
+            pre_ffn_qs = sc_va(sc_.act_q8_qs_off);
+            pre_ffn_qd = sc_va(sc_.act_q8_d_off);
+            if (!emit(k_.centered_rmsnorm_q8, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(loop_ctrl_x_va, err) &&
+                               kp.push_ptr(dl.pre_ffn_ln, err) &&
+                               kp.push_ptr(sc_va(sc_.norm_f32_off), err) &&
+                               kp.push_ptr(skip_pf_f16 ? 0ull : sc_va(sc_.act_f16_off), err) &&
+                               kp.push_ptr(skip_pf_f16 ? 0ull : sc_va(sc_.act_bf16_off), err) &&
+                               kp.push_ptr(pre_ffn_qs, err) &&
+                               kp.push_ptr(pre_ffn_qd, err) &&
+                               kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                               kp.push<float>(arch_.rms_norm_eps, err);
+                      })) {
+              return false;
+            }
+          } else
 #endif
           {
             if (!emit(k_.centered_rmsnorm, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
@@ -21989,6 +22012,13 @@ class MuseGlimmerEngine {
           fitq2_mlp_is_s4 = use_fq_s4_m;
         } else {
           if ((!dl.is_mixa_split && !use_iu4_mlp_gu && want_mxfp4_q8 && dl.mlp_gu.kind == DevMatKind::Mxfp4Soa) ||
+              (dl.is_mixa_split && (dl.mixa_ffn_gate.kind == DevMatKind::Q8Soa ||
+                                    dl.mixa_ffn_up.kind == DevMatKind::Q8Soa))) {
+            pre_ffn_qs = sc_va(sc_.act_q8_qs_off);
+            pre_ffn_qd = sc_va(sc_.act_q8_d_off);
+          }
+#else
+          if ((!dl.is_mixa_split && dl.mlp_gu.kind == DevMatKind::Q8Soa) ||
               (dl.is_mixa_split && (dl.mixa_ffn_gate.kind == DevMatKind::Q8Soa ||
                                     dl.mixa_ffn_up.kind == DevMatKind::Q8Soa))) {
             pre_ffn_qs = sc_va(sc_.act_q8_qs_off);

@@ -1047,10 +1047,10 @@ int test_metal_pr221_crown_loop_parity() {
     dev.free_shared(b_src); dev.free_shared(b_cp); dev.free_shared(b_st);
   }
 
-  // 1b. k_muse_loop_messages (single-pass across 4 queries, S=4, M=7, D=130)
+    // 1b. k_muse_loop_messages (single-pass across 4 queries, S=40 > 32, M=3, D=130 odd/scalar path)
   {
     struct Args { uint64_t states, query, out_msgs; int32_t M, S, D; };
-    const int32_t M = 7, S = 4, D = 130;
+    const int32_t M = 3, S = 40, D = 130;
     std::vector<float> states(size_t(S) * M * D), query(size_t(4) * D);
     for (float& v : states) v = rand_f(0.8f);
     for (float& v : query) v = rand_f(0.5f);
@@ -1175,6 +1175,23 @@ int test_metal_pr221_crown_loop_parity() {
     std::memcpy(o2.data(), b_o2.host_ptr, o2.size() * 4u);
     CHECK(max_abs(o1, ref_out) < 2e-5f);
     CHECK(max_abs(o2, ref_out) < 2e-5f);
+    // Large magnitude check for precise::tanh (fast-math tanh returns NaN for |x| > ~44).
+    std::vector<float> z_big(size_t(M) * R, 100.0f), gw_big(size_t(D) * R, 1.0f), fw_big(size_t(D) * R, -1.0f);
+    auto b_zb = alloc_copy(z_big.data(), z_big.size() * 4u);
+    auto b_gb = alloc_copy(gw_big.data(), gw_big.size() * 4u);
+    auto b_fb = alloc_copy(fw_big.data(), fw_big.size() * 4u);
+    ApplyArgs aab1{b_x.gpu_addr, b_m.gpu_addr, b_zb.gpu_addr, b_gb.gpu_addr, b_fb.gpu_addr, b_o1.gpu_addr, M, D, R};
+    ApplyArgs aab2{b_x.gpu_addr, b_m.gpu_addr, b_zb.gpu_addr, b_gb.gpu_addr, b_fb.gpu_addr, b_o2.gpu_addr, M, D, R};
+    CHECK(run_k(k_apply, &aab1, sizeof(aab1), uint32_t((D + 3) / 4), uint32_t(M), 1, 128));
+    CHECK(run_k(k_apply_m32, &aab2, sizeof(aab2), uint32_t((D + 31) / 32), uint32_t((M + 31) / 32), 1, 256));
+    std::memcpy(o1.data(), b_o1.host_ptr, o1.size() * 4u);
+    std::memcpy(o2.data(), b_o2.host_ptr, o2.size() * 4u);
+    for (size_t i = 0; i < o1.size(); ++i) {
+      const float exp_v = 2.0f * x[i] + msg[i];
+      CHECK(std::isfinite(o1[i]) && std::isfinite(o2[i]));
+      CHECK(std::fabs(o1[i] - exp_v) < 1e-4f && std::fabs(o2[i] - exp_v) < 1e-4f);
+    }
+    dev.free_shared(b_zb); dev.free_shared(b_fb); dev.free_shared(b_gb);
     dev.free_shared(b_x); dev.free_shared(b_m); dev.free_shared(b_cat); dev.free_shared(b_dw);
     dev.free_shared(b_z1); dev.free_shared(b_z2); dev.free_shared(b_z3); dev.free_shared(b_zp);
     dev.free_shared(b_gw); dev.free_shared(b_fw); dev.free_shared(b_o1); dev.free_shared(b_o2);
@@ -1663,6 +1680,7 @@ int test_metal_pr221_crown_loop_parity() {
       dev.free_shared(b_x); dev.free_shared(b_y);
       return 0;
     };
+    CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 1, 16, 128, false, 0, false) == 0);
     CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 13, 16, 128, false, 0, false) == 0);
     CHECK(run_q8_case("q8_0_mpp_i8_m16", k_q8_m16, 16, 16, 128, false, 1, false) == 0);
     CHECK(run_q8_case("q8_0_mpp_i8_m32", k_q8_m32, 29, 32, 128, true, 0, true) == 0);
@@ -1673,6 +1691,133 @@ int test_metal_pr221_crown_loop_parity() {
     std::printf("[SKIP] Metal 4.1 MPP k_muse_q8_0_mpp_i8_* unavailable on this GPU/MSL\n");
   }
 #endif
+  return 0;
+}
+
+int test_q8_soa_m1_null_qs_and_loop_split_graph(
+    const std::filesystem::path& tmp_dir,
+    const std::filesystem::path& mid_sidecar) {
+  // Synthetic 4-layer all-Q8_0 Mix-A GGUF exercises Crown's Q8Soa o_proj (X_qs == 0ull at M=1)
+  // AND Q8Soa FFN pre_ffn_qs population inside loop_ctrl with eps=0.05 SplitLoopGraph vs eager.
+  const auto model_dir = tmp_dir / "q8_mixa_model";
+  std::filesystem::create_directories(model_dir);
+  constexpr int32_t D = 128, H = 256, V = 128, n_layers = 4, n_heads = 16, n_kv = 1, hd = 128;
+  constexpr int32_t qdim = n_heads * hd, kvdim = n_kv * hd;
+  {
+    std::ofstream cfg(model_dir / "config.json");
+    cfg << R"({"architectures":["MuseGlimmerForCausalLM"],"hidden_size":128,"intermediate_size":256,)"
+        << R"("num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":1,"head_dim":128,)"
+        << R"("vocab_size":128,"sliding_window":8,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,)"
+        << R"("qk_scale_factor":3.87,"output_multiplier":0.25,"final_logit_softcapping":20.0,)"
+        << R"("rope_theta":500000.0,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"]})";
+  }
+  muse_test::DetRng rng(202612257ull);
+  struct RawT { std::string name; uint64_t ne0, ne1; uint32_t type; std::vector<uint8_t> data; };
+  std::vector<RawT> ts;
+  auto add_f32 = [&](const std::string& name, int32_t n, float val) {
+    std::vector<uint8_t> d(size_t(n) * 4u);
+    for (int32_t i = 0; i < n; ++i) std::memcpy(d.data() + size_t(i) * 4u, &val, 4u);
+    ts.push_back({name, uint64_t(n), 1u, kps::keel::muse_exl3::kGgufTypeF32, std::move(d)});
+  };
+  auto add_q8 = [&](const std::string& name, int32_t rows, int32_t cols, float scale) {
+    const int32_t nblk = cols / 32;
+    std::vector<uint8_t> d(size_t(rows) * size_t(nblk) * 34u);
+    const uint16_t sc = kps::keel::quant::f32_to_f16(scale);
+    for (int32_t r = 0; r < rows; ++r) {
+      for (int32_t b = 0; b < nblk; ++b) {
+        uint8_t* p = d.data() + (size_t(r) * nblk + b) * 34u;
+        std::memcpy(p, &sc, 2u);
+        for (int32_t j = 0; j < 32; ++j) {
+          p[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(int(rng.next_u64() % 121u) - 60));
+        }
+      }
+    }
+    ts.push_back({name, uint64_t(cols), uint64_t(rows), kps::keel::muse_exl3::kGgufTypeQ8_0, std::move(d)});
+  };
+  add_q8("token_embd.weight", V, D, 0.008f);
+  add_f32("output_norm.weight", D, 1.0f);
+  add_q8("output.weight", V, D, 0.006f);
+  for (int32_t l = 0; l < n_layers; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    add_f32(p + "attn_norm.weight", D, 1.05f);
+    add_f32(p + "post_attention_norm.weight", D, 1.02f);
+    add_f32(p + "ffn_norm.weight", D, 1.05f);
+    add_f32(p + "post_ffw_norm.weight", D, 1.02f);
+    add_q8(p + "attn_q.weight", qdim, D, 0.003f);
+    add_q8(p + "attn_gate.weight", qdim, D, 0.003f);
+    add_q8(p + "attn_k.weight", kvdim, D, 0.003f);
+    add_q8(p + "attn_v.weight", kvdim, D, 0.003f);
+    add_q8(p + "attn_output.weight", D, qdim, 0.001f);
+    add_q8(p + "ffn_gate.weight", H, D, 0.003f);
+    add_q8(p + "ffn_up.weight", H, D, 0.003f);
+    add_q8(p + "ffn_down.weight", D, H, 0.002f);
+  }
+  std::vector<uint8_t> out;
+  out.insert(out.end(), {'G', 'G', 'U', 'F'});
+  append_u32(out, 3u);
+  append_u64(out, uint64_t(ts.size()));
+  append_u64(out, 1u);
+  append_kv_str(out, "general.architecture", "muse_glimmer");
+  uint64_t data_off = 0u;
+  for (const auto& t : ts) {
+    data_off = (data_off + 31u) & ~uint64_t{31u};
+    append_str(out, t.name);
+    append_u32(out, (t.ne1 > 1u) ? 2u : 1u);
+    append_u64(out, t.ne0);
+    if (t.ne1 > 1u) append_u64(out, t.ne1);
+    append_u32(out, t.type);
+    append_u64(out, data_off);
+    data_off += uint64_t(t.data.size());
+  }
+  align_buf(out, 32u);
+  const size_t data_base = out.size();
+  data_off = 0u;
+  for (const auto& t : ts) {
+    data_off = (data_off + 31u) & ~uint64_t{31u};
+    out.resize(data_base + size_t(data_off));
+    out.insert(out.end(), t.data.begin(), t.data.end());
+    data_off += uint64_t(t.data.size());
+  }
+  const auto gguf_path = model_dir / "model.mixa.gguf";
+  {
+    std::ofstream ofs(gguf_path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+  }
+  const std::vector<int32_t> prompt{3, 7, 11, 15, 19, 23, 27, 31, 35, 39};
+  auto run_mode = [&](bool use_graphs, std::vector<float>& lg_p, std::vector<float>& lg_d1,
+                      std::vector<float>& lg_d2, int32_t& tp, int32_t& td1, int32_t& td2) -> int {
+    MuseGlimmerEngine eng;
+    MuseInitOptions opts{};
+    opts.max_slots = 1;
+    opts.max_batch = 16;
+    opts.max_ctx = 64;
+    opts.kv_quant = VellumKvQuantMode::FP16;
+    opts.weight_mode = kps::keel::MuseWeightMode::MixA;
+    opts.mixa_gguf_path = gguf_path.string();
+    opts.loop_sidecar_path = mid_sidecar.string();
+    opts.loop_passes = 4;
+    opts.loop_min_passes = 2;
+    opts.loop_exit_eps = 0.05f;
+    opts.use_graphs = use_graphs;
+    std::string err;
+    CHECK(eng.init(opts, err) && eng.load_model_dir(model_dir, err));
+    CHECK(eng.prefill_slot(0, prompt, tp, &lg_p, err));
+    const std::vector<int32_t> tok1{tp};
+    CHECK(eng.prefill_slot(0, tok1, td1, &lg_d1, err));
+    const std::vector<int32_t> tok2{td1};
+    CHECK(eng.prefill_slot(0, tok2, td2, &lg_d2, err));
+    for (float v : lg_p) CHECK(std::isfinite(v));
+    for (float v : lg_d1) CHECK(std::isfinite(v));
+    for (float v : lg_d2) CHECK(std::isfinite(v));
+    return 0;
+  };
+  std::vector<float> gp, gd1, gd2, ep, ed1, ed2;
+  int32_t gtp = 0, gd1t = 0, gd2t = 0, etp = 0, ed1t = 0, ed2t = 0;
+  CHECK(run_mode(false, ep, ed1, ed2, etp, ed1t, ed2t) == 0);
+  CHECK(run_mode(true, gp, gd1, gd2, gtp, gd1t, gd2t) == 0);
+  CHECK(gtp == etp && gd1t == ed1t && gd2t == ed2t);
+  CHECK(vec_bit_equal(gp, ep) && vec_bit_equal(gd1, ed1) && vec_bit_equal(gd2, ed2));
+  std::printf("[PASS] Q8Soa M=1 (X_qs==0 o_proj) + loop_ctrl pre_ffn_qs + eps=0.05 SplitLoopGraph vs eager\n");
   return 0;
 }
 
@@ -1708,6 +1853,10 @@ int main() {
     return rc;
   }
   if ((rc = test_split_graph_vs_eager_early_exit(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
+  if ((rc = test_q8_soa_m1_null_qs_and_loop_split_graph(tmp_dir, mid_sidecar)) != 0) {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
