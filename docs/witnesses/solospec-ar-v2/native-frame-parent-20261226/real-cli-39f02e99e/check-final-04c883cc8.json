@@ -1,0 +1,34 @@
+{
+  "consumer_commit": "04c883cc843f84f3c4087fe3160606a3c6def2f3",
+  "recipe_sha256": "b41e6b7c90572bf4f004eae974475e9ac21a3c03406a649bc030b5359f0bff6a",
+  "valid_actual_native_export": "PASS",
+  "nonzero_boolean_unknown_missing_min_p_rejected": "4/4 PASS",
+  "standalone_runner_calls_all_defined_tests": "12/12 verified by AST",
+  "full_standalone_suite": "12/12 PASS",
+  "python_assertions_enabled": true,
+  "real_tokenizers_version": "0.21.4",
+  "real_cli_roundtrip": "train2/val0 PASS, 8192 ceiling, no truncation",
+  "accepted_outputs": {
+    "train.jsonl": {
+      "sha256": "3eef5a7f01ef225adf4b23a5486a2f1793774bfb4834d7d3761a3b0f56bbf66c",
+      "bytes": 62722,
+      "byte_identical_to_39f02e99e": true
+    },
+    "val.jsonl": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "byte_identical_to_39f02e99e": true
+    },
+    "train.provenance.jsonl": {
+      "sha256": "adedff454f6fa4d513e0dac5670c8aa349d3470bfcfc2bcb19e416499a0e2997",
+      "bytes": 26678,
+      "byte_identical_to_39f02e99e": true
+    },
+    "val.provenance.jsonl": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "byte_identical_to_39f02e99e": true
+    }
+  },
+  "scope": "controlled offline smoke only; not a training/heldout corpus or quality/performance qualification"
+}
