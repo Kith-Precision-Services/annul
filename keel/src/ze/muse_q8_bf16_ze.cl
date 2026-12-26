@@ -171,14 +171,17 @@ __kernel void k_hearth_q8_0_gemv_multi(
 //    - dpas64_int8: Grid (ceil(N/64), ceil(M/64), 1), Local 128 (4 N x 2 M-halves, 4x8=32 rows/sg)
 // ---------------------------------------------------------------------------
 
-#define ZE_Q8_DPAS_STORE8(ACC, M_OFF)                                                         \
+#define ZE_Q8_DPAS_STORE8_STRIDED(ACC, M_OFF, DST_COL_OFF, DST_STRIDE)                        \
   do {                                                                                        \
     float _a[8] = {(ACC).s0,(ACC).s1,(ACC).s2,(ACC).s3,(ACC).s4,(ACC).s5,(ACC).s6,(ACC).s7};  \
     for (int _i = 0; _i < 8 && ((M_OFF) + _i) < m_rem; ++_i) {                                \
-      size_t _oi = (size_t)(m_base + (M_OFF) + _i) * (size_t)N + (size_t)gn;                  \
+      size_t _oi = (size_t)(m_base + (M_OFF) + _i) * (size_t)(DST_STRIDE)                     \
+                 + (size_t)((DST_COL_OFF) + gn);                                              \
       Y[_oi] = add_res ? (Y[_oi] + _a[_i]) : _a[_i];                                          \
     }                                                                                         \
   } while (0)
+
+#define ZE_Q8_DPAS_STORE8(ACC, M_OFF) ZE_Q8_DPAS_STORE8_STRIDED(ACC, M_OFF, 0, N)
 
 // Coalesced BF16 W loader: 64 rows x 32 bf16 = 4096 B into bank-conflict-free sW[64][17] (4.25 KiB).
 inline void ze_load_w_bf16_coalesced(
@@ -196,6 +199,68 @@ inline void ze_load_w_bf16_coalesced(
   }
 }
 
+inline void ze_q8_0_dpas16_int8_impl(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K,
+    int dst_col_off, int dst_stride, int add_res,
+    __local short sX[16][16],
+    __local float sXd[16]) {
+  int wg_n = (int)get_group_id(0) * 64;
+  int m_tile = (int)get_group_id(1) * 16;
+  if (wg_n >= N || m_tile >= M) return;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  int gn = wg_n + n_grp * 16 + lane;
+  int active = (gn < N);
+  int m_base = m_tile + m_grp * 8;
+  int m_rem = max(0, min(8, M - m_base));
+  int m_tile_rem = min(16, M - m_tile);
+  int nblk = K >> 5;
+  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
+  __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
+  __global const uint* x_u32 = (__global const uint*)X_qs;
+  int row_u32 = K >> 2;
+
+  float8 acc0 = (float8)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int b = 0; b < nblk; ++b) {
+    // 16 rows x 32 bytes = 128 uint32 -> 1 uint32 per thread across 128 threads!
+    int mr = tid >> 3;
+    int col = tid & 7;
+    ((__local uint*)sX[mr])[col] = (mr < m_tile_rem)
+        ? x_u32[(size_t)(m_tile + mr) * (size_t)row_u32 + (b << 3) + col] : 0u;
+    if (tid < 16) sXd[tid] = (tid < m_tile_rem)
+        ? X_d[(size_t)(m_tile + tid) * (size_t)nblk + (size_t)b] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (active && m_rem > 0) {
+      uint4 lo = wq4[(b << 1) + 0];
+      uint4 hi = wq4[(b << 1) + 1];
+      int8 wv = as_int8((uint8)(lo, hi));
+      int mb = m_grp * 8;
+      short8 a0 = (short8)(sX[mb+0][lane], sX[mb+1][lane], sX[mb+2][lane], sX[mb+3][lane],
+                           sX[mb+4][lane], sX[mb+5][lane], sX[mb+6][lane], sX[mb+7][lane]);
+      int8 i0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, wv, (int8)(0));
+      float d_w = ze_f16_to_f32(wd[b]);
+      float8 d0 = (float8)(sXd[mb+0], sXd[mb+1], sXd[mb+2], sXd[mb+3],
+                           sXd[mb+4], sXd[mb+5], sXd[mb+6], sXd[mb+7]);
+      acc0 = fma(d0 * d_w, convert_float8(i0), acc0);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (active && m_rem > 0) {
+    ZE_Q8_DPAS_STORE8_STRIDED(acc0, 0, dst_col_off, dst_stride);
+  }
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_q8_0_dpas16_int8(
     __global const uchar* W_qs,
@@ -205,63 +270,37 @@ __kernel void k_muse_q8_0_dpas16_int8(
     __global const float* X_d,
     __global float* Y,
     int M, int N, int K, int add_res) {
-  int wg_n = (int)get_group_id(0) * 64;
-  if (wg_n >= N || M <= 0) return;
-  int tid = (int)get_local_id(0);
-  int sg = tid >> 4;
-  int lane = tid & 15;
-  int n_grp = sg & 3;
-  int m_grp = sg >> 2;
-  int gn = wg_n + n_grp * 16 + lane;
-  int active = (gn < N);
-  int m_base = m_grp * 8;
-  int m_rem = max(0, min(8, M - m_base));
-  int nblk = K >> 5;
-  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
-  __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
-  __global const uint* x_u32 = (__global const uint*)X_qs;
-  int row_u32 = K >> 2;
-
   __local short __attribute__((aligned(4))) sX[16][16];
   __local float sXd[16];
-  float8 acc0 = (float8)(0.0f);
-
-  __attribute__((opencl_unroll_hint(1)))
-  for (int b = 0; b < nblk; ++b) {
-    // 16 rows x 32 bytes = 128 uint32 -> 1 uint32 per thread across 128 threads!
-    int mr = tid >> 3;
-    int col = tid & 7;
-    ((__local uint*)sX[mr])[col] = (mr < M) ? x_u32[(size_t)mr * (size_t)row_u32 + (b << 3) + col] : 0u;
-    if (tid < 16) sXd[tid] = (tid < M) ? X_d[(size_t)tid * (size_t)nblk + (size_t)b] : 0.0f;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (active && m_rem > 0) {
-      uint4 lo = wq4[(b << 1) + 0];
-      uint4 hi = wq4[(b << 1) + 1];
-      int8 wv = as_int8((uint8)(lo, hi));
-      short8 a0 = (short8)(sX[m_base+0][lane], sX[m_base+1][lane], sX[m_base+2][lane], sX[m_base+3][lane],
-                           sX[m_base+4][lane], sX[m_base+5][lane], sX[m_base+6][lane], sX[m_base+7][lane]);
-      int8 i0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, wv, (int8)(0));
-      float d_w = ze_f16_to_f32(wd[b]);
-      float8 d0 = (float8)(sXd[m_base+0], sXd[m_base+1], sXd[m_base+2], sXd[m_base+3],
-                           sXd[m_base+4], sXd[m_base+5], sXd[m_base+6], sXd[m_base+7]);
-      acc0 = fma(d0 * d_w, convert_float8(i0), acc0);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  if (active && m_rem > 0) {
-    ZE_Q8_DPAS_STORE8(acc0, 0);
-  }
+  ze_q8_0_dpas16_int8_impl(W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, 0, N, add_res, sX, sXd);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_q8_0_dpas32_int8(
+__kernel void k_muse_q8_0_dpas16_int8_strided(
     __global const uchar* W_qs,
     __global const ushort* W_d,
     int d_stride,
     __global const char* X_qs,
     __global const float* X_d,
     __global float* Y,
-    int M, int N, int K, int add_res) {
+    int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
+  __local short __attribute__((aligned(4))) sX[16][16];
+  __local float sXd[16];
+  ze_q8_0_dpas16_int8_impl(
+      W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, dst_col_off, dst_stride, add_res, sX, sXd);
+}
+
+inline void ze_q8_0_dpas32_int8_impl(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K,
+    int dst_col_off, int dst_stride, int add_res,
+    __local short sX[32][16],
+    __local float sXd[32]) {
   int wg_n = (int)get_group_id(0) * 64;
   int m_tile = (int)get_group_id(1) * 32;
   if (wg_n >= N || m_tile >= M) return;
@@ -281,8 +320,6 @@ __kernel void k_muse_q8_0_dpas32_int8(
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
-  __local short __attribute__((aligned(4))) sX[32][16];
-  __local float sXd[32];
   float8 acc0 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -311,15 +348,12 @@ __kernel void k_muse_q8_0_dpas32_int8(
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (active && m_rem > 0) {
-    ZE_Q8_DPAS_STORE8(acc0, 0);
+    ZE_Q8_DPAS_STORE8_STRIDED(acc0, 0, dst_col_off, dst_stride);
   }
 }
 
-// Coalesced SLM-staged Q8_0 x Q8_1 XMX DPAS.8x8 (64 M x 64 N, Local 128).
-// Loads 2 K-blocks (64 B = 1 full cacheline per N-row) via 100% coalesced uint4 bursts
-// into bank-conflict-free sW[2][8][64] (zero 4 KiB-strided gathers, zero duplicate loads).
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_q8_0_dpas64_int8(
+__kernel void k_muse_q8_0_dpas32_int8(
     __global const uchar* W_qs,
     __global const ushort* W_d,
     int d_stride,
@@ -327,6 +361,42 @@ __kernel void k_muse_q8_0_dpas64_int8(
     __global const float* X_d,
     __global float* Y,
     int M, int N, int K, int add_res) {
+  __local short __attribute__((aligned(4))) sX[32][16];
+  __local float sXd[32];
+  ze_q8_0_dpas32_int8_impl(W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, 0, N, add_res, sX, sXd);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_q8_0_dpas32_int8_strided(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
+  __local short __attribute__((aligned(4))) sX[32][16];
+  __local float sXd[32];
+  ze_q8_0_dpas32_int8_impl(
+      W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, dst_col_off, dst_stride, add_res, sX, sXd);
+}
+
+// Coalesced SLM-staged Q8_0 x Q8_1 XMX DPAS.8x8 (64 M x 64 N, Local 128).
+// Loads 2 K-blocks (64 B = 1 full cacheline per N-row) via 100% coalesced uint4 bursts
+// into bank-conflict-free sW[2][8][64] (zero 4 KiB-strided gathers, zero duplicate loads).
+inline void ze_q8_0_dpas64_int8_impl(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K,
+    int dst_col_off, int dst_stride, int add_res,
+    __local short sX[2][64][16],
+    __local float sXd[2][64],
+    __local uint sW[2][8][64],
+    __local float sWd[2][64]) {
   int wg_n = (int)get_group_id(0) * 64;
   int m_tile = (int)get_group_id(1) * 64;
   if (wg_n >= N || m_tile >= M) return;
@@ -345,10 +415,6 @@ __kernel void k_muse_q8_0_dpas64_int8(
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
-  __local short __attribute__((aligned(16))) sX[2][64][16];
-  __local float sXd[2][64];
-  __local uint __attribute__((aligned(16))) sW[2][8][64];
-  __local float sWd[2][64];
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -433,20 +499,15 @@ __kernel void k_muse_q8_0_dpas64_int8(
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (active && m_rem > 0) {
-    ZE_Q8_DPAS_STORE8(acc0, 0);
-    if (m_rem > 8) ZE_Q8_DPAS_STORE8(acc1, 8);
-    if (m_rem > 16) ZE_Q8_DPAS_STORE8(acc2, 16);
-    if (m_rem > 24) ZE_Q8_DPAS_STORE8(acc3, 24);
+    ZE_Q8_DPAS_STORE8_STRIDED(acc0, 0, dst_col_off, dst_stride);
+    if (m_rem > 8) ZE_Q8_DPAS_STORE8_STRIDED(acc1, 8, dst_col_off, dst_stride);
+    if (m_rem > 16) ZE_Q8_DPAS_STORE8_STRIDED(acc2, 16, dst_col_off, dst_stride);
+    if (m_rem > 24) ZE_Q8_DPAS_STORE8_STRIDED(acc3, 24, dst_col_off, dst_stride);
   }
 }
 
-// Coalesced SLM-staged Q8_0 x Q8_1 XMX DPAS.8x8 (128 M x 64 N, Local 256).
-// 16 subgroups = 4 M-groups (32 rows each) x 4 N-groups (16 cols each).
-// Shares 1 coalesced 64B-cacheline weight tile across 4 M-groups (4x weight reuse,
-// 13.5 KiB SLM, 2x fewer WG barriers, 0 spills @ GRF=128).
-// Grid: (ceil(N/64), ceil(M/128), 1), Local: 256.
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_q8_0_dpas128_int8(
+__kernel void k_muse_q8_0_dpas64_int8(
     __global const uchar* W_qs,
     __global const ushort* W_d,
     int d_stride,
@@ -454,6 +515,49 @@ __kernel void k_muse_q8_0_dpas128_int8(
     __global const float* X_d,
     __global float* Y,
     int M, int N, int K, int add_res) {
+  __local short __attribute__((aligned(16))) sX[2][64][16];
+  __local float sXd[2][64];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
+  ze_q8_0_dpas64_int8_impl(
+      W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, 0, N, add_res, sX, sXd, sW, sWd);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_q8_0_dpas64_int8_strided(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
+  __local short __attribute__((aligned(16))) sX[2][64][16];
+  __local float sXd[2][64];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
+  ze_q8_0_dpas64_int8_impl(
+      W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, dst_col_off, dst_stride, add_res, sX, sXd, sW, sWd);
+}
+
+// Coalesced SLM-staged Q8_0 x Q8_1 XMX DPAS.8x8 (128 M x 64 N, Local 256).
+// 16 subgroups = 4 M-groups (32 rows each) x 4 N-groups (16 cols each).
+// Shares 1 coalesced 64B-cacheline weight tile across 4 M-groups (4x weight reuse,
+// 13.5 KiB SLM, 2x fewer WG barriers, 0 spills @ GRF=128).
+// Grid: (ceil(N/64), ceil(M/128), 1), Local: 256.
+inline void ze_q8_0_dpas128_int8_impl(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K,
+    int dst_col_off, int dst_stride, int add_res,
+    __local short sX[2][128][16],
+    __local float sXd[2][128],
+    __local uint sW[2][8][64],
+    __local float sWd[2][64]) {
   int wg_n = (int)get_group_id(0) * 64;
   int m_tile = (int)get_group_id(1) * 128;
   if (wg_n >= N || m_tile >= M) return;
@@ -472,10 +576,6 @@ __kernel void k_muse_q8_0_dpas128_int8(
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
-  __local short __attribute__((aligned(16))) sX[2][128][16];
-  __local float sXd[2][128];
-  __local uint __attribute__((aligned(16))) sW[2][8][64];
-  __local float sWd[2][64];
   float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
 
   __attribute__((opencl_unroll_hint(1)))
@@ -558,11 +658,45 @@ __kernel void k_muse_q8_0_dpas128_int8(
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (active && m_rem > 0) {
-    ZE_Q8_DPAS_STORE8(acc0, 0);
-    if (m_rem > 8) ZE_Q8_DPAS_STORE8(acc1, 8);
-    if (m_rem > 16) ZE_Q8_DPAS_STORE8(acc2, 16);
-    if (m_rem > 24) ZE_Q8_DPAS_STORE8(acc3, 24);
+    ZE_Q8_DPAS_STORE8_STRIDED(acc0, 0, dst_col_off, dst_stride);
+    if (m_rem > 8) ZE_Q8_DPAS_STORE8_STRIDED(acc1, 8, dst_col_off, dst_stride);
+    if (m_rem > 16) ZE_Q8_DPAS_STORE8_STRIDED(acc2, 16, dst_col_off, dst_stride);
+    if (m_rem > 24) ZE_Q8_DPAS_STORE8_STRIDED(acc3, 24, dst_col_off, dst_stride);
   }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_q8_0_dpas128_int8(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K, int add_res) {
+  __local short __attribute__((aligned(16))) sX[2][128][16];
+  __local float sXd[2][128];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
+  ze_q8_0_dpas128_int8_impl(
+      W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, 0, N, add_res, sX, sXd, sW, sWd);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_q8_0_dpas128_int8_strided(
+    __global const uchar* W_qs,
+    __global const ushort* W_d,
+    int d_stride,
+    __global const char* X_qs,
+    __global const float* X_d,
+    __global float* Y,
+    int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
+  __local short __attribute__((aligned(16))) sX[2][128][16];
+  __local float sXd[2][128];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
+  ze_q8_0_dpas128_int8_impl(
+      W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, dst_col_off, dst_stride, add_res, sX, sXd, sW, sWd);
 }
 
 // Legacy FP16 / BF16 Q8_0 fallback entrypoints (kept for module parity).
@@ -596,7 +730,7 @@ __kernel void k_muse_q8_0_dpas128_int8(
     (ACC) = fma(_d * (DW), convert_float8(ISUM), (ACC));                                      \
   } while (0)
 
-#define ZE_Q8_KS_REDUCE_8(ACC, OFF, K_SPLITS)                                                 \
+#define ZE_Q8_KS_REDUCE_8_STRIDED(ACC, OFF, K_SPLITS, DST_COL_OFF, DST_STRIDE)                \
   do {                                                                                        \
     __local float* _sr = s_red_f + (size_t)sg * 128u + (size_t)lane;                          \
     _sr[0*16] = (ACC).s0; _sr[1*16] = (ACC).s1; _sr[2*16] = (ACC).s2; _sr[3*16] = (ACC).s3;   \
@@ -608,23 +742,15 @@ __kernel void k_muse_q8_0_dpas128_int8(
         float _s = 0.0f;                                                                      \
         _Pragma("unroll")                                                                     \
         for (int _k = 0; _k < (K_SPLITS); ++_k) _s += s_red_f[_k * 128 + _r * 16 + lane];     \
-        size_t _oi = (size_t)(m_base + (OFF) + _r) * (size_t)N + (size_t)gn;                  \
+        size_t _oi = (size_t)(m_base + (OFF) + _r) * (size_t)(DST_STRIDE)                     \
+                   + (size_t)((DST_COL_OFF) + gn);                                            \
         Y[_oi] = add_res ? (Y[_oi] + _s) : _s;                                                \
       }                                                                                       \
     }                                                                                         \
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
   } while (0)
 
-#define DEFINE_ZE_Q8_DPAS_KS_INT8(KNAME, M_TILES, K_SPLITS)                                   \
-__attribute__((intel_reqd_sub_group_size(16)))                                                \
-__kernel void KNAME(                                                                          \
-    __global const uchar* W_qs,                                                               \
-    __global const ushort* W_d,                                                               \
-    int d_stride,                                                                             \
-    __global const char* X_qs,                                                                \
-    __global const float* X_d,                                                                \
-    __global float* Y,                                                                        \
-    int M, int N, int K, int add_res) {                                                       \
+#define DEFINE_ZE_Q8_DPAS_KS_INT8_BODY(M_TILES, K_SPLITS, DST_COL_OFF, DST_STRIDE)            \
   const int kMRows = (M_TILES) * 8;                                                           \
   int wg_n = (int)get_group_id(0) * 16;                                                       \
   int m_base = (int)get_group_id(1) * kMRows;                                                 \
@@ -706,12 +832,37 @@ __kernel void KNAME(                                                            
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                   \
   }                                                                                           \
   barrier(CLK_LOCAL_MEM_FENCE);                                                               \
-  ZE_Q8_KS_REDUCE_8(acc0, 0, K_SPLITS);                                                       \
-  if ((M_TILES) >= 2 && m_rem > 8)  ZE_Q8_KS_REDUCE_8(acc1, 8, K_SPLITS);                     \
-  if ((M_TILES) >= 4 && m_rem > 16) ZE_Q8_KS_REDUCE_8(acc2, 16, K_SPLITS);                    \
-  if ((M_TILES) >= 4 && m_rem > 24) ZE_Q8_KS_REDUCE_8(acc3, 24, K_SPLITS);                    \
-  if ((M_TILES) >= 6 && m_rem > 32) ZE_Q8_KS_REDUCE_8(acc4, 32, K_SPLITS);                    \
-  if ((M_TILES) >= 6 && m_rem > 40) ZE_Q8_KS_REDUCE_8(acc5, 40, K_SPLITS);                    \
+  ZE_Q8_KS_REDUCE_8_STRIDED(acc0, 0, K_SPLITS, DST_COL_OFF, DST_STRIDE);                      \
+  if ((M_TILES) >= 2 && m_rem > 8)  ZE_Q8_KS_REDUCE_8_STRIDED(acc1, 8, K_SPLITS, DST_COL_OFF, DST_STRIDE);  \
+  if ((M_TILES) >= 4 && m_rem > 16) ZE_Q8_KS_REDUCE_8_STRIDED(acc2, 16, K_SPLITS, DST_COL_OFF, DST_STRIDE); \
+  if ((M_TILES) >= 4 && m_rem > 24) ZE_Q8_KS_REDUCE_8_STRIDED(acc3, 24, K_SPLITS, DST_COL_OFF, DST_STRIDE); \
+  if ((M_TILES) >= 6 && m_rem > 32) ZE_Q8_KS_REDUCE_8_STRIDED(acc4, 32, K_SPLITS, DST_COL_OFF, DST_STRIDE); \
+  if ((M_TILES) >= 6 && m_rem > 40) ZE_Q8_KS_REDUCE_8_STRIDED(acc5, 40, K_SPLITS, DST_COL_OFF, DST_STRIDE);
+
+#define DEFINE_ZE_Q8_DPAS_KS_INT8(KNAME, M_TILES, K_SPLITS)                                   \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uchar* W_qs,                                                               \
+    __global const ushort* W_d,                                                               \
+    int d_stride,                                                                             \
+    __global const char* X_qs,                                                                \
+    __global const float* X_d,                                                                \
+    __global float* Y,                                                                        \
+    int M, int N, int K, int add_res) {                                                       \
+  DEFINE_ZE_Q8_DPAS_KS_INT8_BODY(M_TILES, K_SPLITS, 0, N)                                     \
+}
+
+#define DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(KNAME, M_TILES, K_SPLITS)                           \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__kernel void KNAME(                                                                          \
+    __global const uchar* W_qs,                                                               \
+    __global const ushort* W_d,                                                               \
+    int d_stride,                                                                             \
+    __global const char* X_qs,                                                                \
+    __global const float* X_d,                                                                \
+    __global float* Y,                                                                        \
+    int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {                      \
+  DEFINE_ZE_Q8_DPAS_KS_INT8_BODY(M_TILES, K_SPLITS, dst_col_off, dst_stride)                  \
 }
 
 DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas16_ks_int8, 2, 8)
@@ -720,6 +871,9 @@ DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas48_ks_int8, 6, 8)
 DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas16_ks16_int8, 2, 16)
 DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas32_ks16_int8, 4, 16)
 DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas48_ks16_int8, 6, 16)
+DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas16_ks16_int8_strided, 2, 16)
+DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas32_ks16_int8_strided, 4, 16)
+DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas48_ks16_int8_strided, 6, 16)
 
 // Coalesced zero-K-barrier K-split Q8_0 SOA x FP16 XMX DPAS.f16 (replaces scalar wmma16).
 // Grid: (ceil(N/16), 1, 1), Local: 128 (8 simd16 K-splits/N-tile, 8 KiB epilogue SLM).

@@ -132,6 +132,7 @@ struct CliOptions {
   int32_t loop_passes{0};
   double loop_exit_eps{0.0};
   int32_t loop_min_passes{2};
+  bool loop_tree_root_only{true};
   int32_t gpu_layers{-1};      // -1 = auto
   int32_t prefetch_layers{3};  // 1..4 (default 3)
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -562,6 +563,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.loop_min_passes = static_cast<int32_t>(n);
+    } else if (arg == "--loop-tree-all-rows") {
+      opts.loop_tree_root_only = false;
     } else if (arg == "--gpu-layers") {
       auto v = need_val(arg);
       if (err.empty()) {
@@ -9478,6 +9481,7 @@ int main(int argc, char** argv) {
   init_opts.loop_passes = opts.loop_passes;
   init_opts.loop_exit_eps = static_cast<float>(opts.loop_exit_eps);
   init_opts.loop_min_passes = opts.loop_min_passes;
+  init_opts.loop_tree_root_only = opts.loop_tree_root_only;
   init_opts.gpu_layers = opts.gpu_layers;
   init_opts.prefetch_layers = opts.prefetch_layers;
   if (!opts.pp_worker_shm.empty()) {
