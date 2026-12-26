@@ -567,10 +567,16 @@ void test_fair_chunked_prefill_policy() {
   }
 
   // 4. Backend- and crowd-aware decode stride scaling (single-GPU vs PP=3, n_waiting=1 vs 11).
+  //    Warm PP crowds of >= 4 waiting prefills drop to 1 step; below that PP stays 4,
+  //    and single-GPU stays 2 regardless of crowd.
   assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 1) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 3) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 4) == 2);
   assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/false, 11) == 2);
   assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 1) == 4);
-  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 11) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 3) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 4) == 1);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 11) == 1);
 
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 1) == 4);
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/false, 2) == 2);
