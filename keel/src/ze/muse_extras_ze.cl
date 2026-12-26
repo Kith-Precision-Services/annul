@@ -802,6 +802,289 @@ __kernel void k_muse_loop_ctrl_down_reduce(
   out_z[(size_t)idx] = sum;
 }
 
+// Fused single-pass RMS-norm + bottleneck projection (M >= 4, 1 <= R <= 64, (D & 3) == 0):
+//   z[m, r] = inv_x[m] * dot(x[m], W[r, 0..D)) + inv_m[m] * dot(msg[m], W[r, D..2D))
+// Eliminates the [M, 2*D] FP32 loop_cat DRAM write and re-reads across R/16 down_m32 tiles.
+// Tiles: M=32, R=64, K=32, 2x4 outputs/thread, 12.6 KiB SLM (16 SIMD16 subgroups, 0 spills).
+inline void ze_loop_ctrl_prep_down_load_w(
+    __global const float* w_row,
+    int s_r,
+    int kc,
+    int d_end,
+    int k_off,
+    __local float sW[64][33]) {
+  if (w_row != 0 && (kc + 3 < d_end)) {
+    float4 wv = vload4(0, w_row + kc);
+    sW[s_r][k_off + 0] = wv.x;
+    sW[s_r][k_off + 1] = wv.y;
+    sW[s_r][k_off + 2] = wv.z;
+    sW[s_r][k_off + 3] = wv.w;
+  } else {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      sW[s_r][k_off + j] = (w_row != 0 && (kc + j < d_end)) ? w_row[kc + j] : 0.0f;
+    }
+  }
+}
+
+inline void ze_loop_ctrl_prep_down_half(
+    __global const float* src,
+    __global const float* down_w,
+    int w_d_off,
+    int d_beg,
+    int d_end,
+    int c_mr,
+    int c_k4,
+    int c_gm,
+    int c_valid_m,
+    int out_mr0,
+    int out_rc0,
+    int R,
+    int D,
+    int two_D,
+    __local float sX[32][33],
+    __local float sW[64][33],
+    float acc[2][4],
+    float* out_row_ss) {
+  float row_ss = 0.0f;
+  int k_off = c_k4 << 2;
+  __global const float* src_row = c_valid_m ? (src + (size_t)c_gm * (size_t)D) : 0;
+  __global const float* w0_row =
+      (c_mr < R) ? (down_w + (size_t)c_mr * (size_t)two_D + (size_t)w_d_off) : 0;
+  __global const float* w1_row =
+      (c_mr + 32 < R) ? (down_w + (size_t)(c_mr + 32) * (size_t)two_D + (size_t)w_d_off) : 0;
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int d0 = d_beg; d0 < d_end; d0 += 32) {
+    int kc = d0 + k_off;
+    float sx = 0.0f;
+    if (c_valid_m && (kc + 3 < d_end)) {
+      float4 xv = vload4(0, src_row + kc);
+      sX[c_mr][k_off + 0] = xv.x;
+      sX[c_mr][k_off + 1] = xv.y;
+      sX[c_mr][k_off + 2] = xv.z;
+      sX[c_mr][k_off + 3] = xv.w;
+      sx = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, xv.w * xv.w)));
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float vv = (c_valid_m && (kc + j < d_end)) ? src_row[kc + j] : 0.0f;
+        sX[c_mr][k_off + j] = vv;
+        sx = fma(vv, vv, sx);
+      }
+    }
+    // 8-lane butterfly within each half of SIMD16 (lanes 0..7 and 8..15 stay disjoint).
+    sx += intel_sub_group_shuffle_xor(sx, 4u);
+    sx += intel_sub_group_shuffle_xor(sx, 2u);
+    sx += intel_sub_group_shuffle_xor(sx, 1u);
+    if (c_k4 == 0 && c_valid_m) row_ss += sx;
+    ze_loop_ctrl_prep_down_load_w(w0_row, c_mr, kc, d_end, k_off, sW);
+    ze_loop_ctrl_prep_down_load_w(w1_row, c_mr + 32, kc, d_end, k_off, sW);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    #pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+      float x0 = sX[out_mr0][k];
+      float x1 = sX[out_mr0 + 16][k];
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        float wv = sW[out_rc0 + (c << 4)][k];
+        acc[0][c] = fma(x0, wv, acc[0][c]);
+        acc[1][c] = fma(x1, wv, acc[1][c]);
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  *out_row_ss = row_ss;
+}
+
+inline void ze_loop_ctrl_prep_down_m32_r64_impl(
+    __global const float* x,
+    __global const float* msg,
+    __global const float* down_w,
+    __global float* out_buf,
+    __global float* ss_part,
+    int M,
+    int R,
+    int D,
+    float eps,
+    int is_splitk,
+    __local float sX[32][33],
+    __local float sW[64][33],
+    __local float sSSx[32],
+    __local float sSSm[32]) {
+  int m_base = (int)get_group_id(1) * 32;
+  if (m_base >= M || R <= 0 || R > 64 || D <= 0) return;
+
+  int tid = (int)get_local_id(0);
+  int c_mr = tid >> 3;
+  int c_k4 = tid & 7;
+  int out_mr0 = tid >> 4;
+  int out_rc0 = tid & 15;
+  int c_gm = m_base + c_mr;
+  int c_valid_m = (c_gm < M);
+  int two_D = D << 1;
+
+  int d_beg = 0;
+  int d_end = D;
+  if (is_splitk != 0) {
+    int k_splits = max(1, (int)get_num_groups(2));
+    int k_sid = (int)get_group_id(2);
+    int n_d32 = (D + 31) >> 5;
+    int chunk_d32 = (n_d32 + k_splits - 1) / k_splits;
+    d_beg = min(D, (k_sid * chunk_d32) << 5);
+    d_end = min(D, ((k_sid + 1) * chunk_d32) << 5);
+  }
+
+  float acc_x[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc_m[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+  float row_ssx = 0.0f;
+  float row_ssm = 0.0f;
+  ze_loop_ctrl_prep_down_half(
+      x, down_w, 0, d_beg, d_end, c_mr, c_k4, c_gm, c_valid_m, out_mr0, out_rc0,
+      R, D, two_D, sX, sW, acc_x, &row_ssx);
+  ze_loop_ctrl_prep_down_half(
+      msg, down_w, D, d_beg, d_end, c_mr, c_k4, c_gm, c_valid_m, out_mr0, out_rc0,
+      R, D, two_D, sX, sW, acc_m, &row_ssm);
+
+  if (is_splitk != 0) {
+    size_t k_splits = (size_t)max(1, (int)get_num_groups(2));
+    size_t k_sid = (size_t)get_group_id(2);
+    size_t plane = k_splits * (size_t)M * (size_t)R;
+    size_t base = k_sid * (size_t)M * (size_t)R;
+    if (c_k4 == 0 && c_valid_m) {
+      size_t ss_plane = k_splits * (size_t)M;
+      size_t ss_idx = k_sid * (size_t)M + (size_t)c_gm;
+      ss_part[ss_idx] = row_ssx;
+      ss_part[ss_plane + ss_idx] = row_ssm;
+    }
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      int gm = m_base + out_mr0 + (j << 4);
+      if (gm < M) {
+        size_t roff = base + (size_t)gm * (size_t)R;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          int gr = out_rc0 + (c << 4);
+          if (gr < R) {
+            out_buf[roff + (size_t)gr] = acc_x[j][c];
+            out_buf[plane + roff + (size_t)gr] = acc_m[j][c];
+          }
+        }
+      }
+    }
+  } else {
+    if (c_k4 == 0 && c_valid_m) {
+      sSSx[c_mr] = row_ssx;
+      sSSm[c_mr] = row_ssm;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_d = 1.0f / (float)D;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      int lr = out_mr0 + (j << 4);
+      int gm = m_base + lr;
+      if (gm < M) {
+        float ix = rsqrt(sSSx[lr] * inv_d + eps);
+        float im = rsqrt(sSSm[lr] * inv_d + eps);
+        size_t roff = (size_t)gm * (size_t)R;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          int gr = out_rc0 + (c << 4);
+          if (gr < R) {
+            out_buf[roff + (size_t)gr] = fma(acc_x[j][c], ix, acc_m[j][c] * im);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Grid: (1, (M + 31) / 32, 1), Local: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_ctrl_prep_down_m32_r64(
+    __global const float* x,
+    __global const float* msg,
+    __global const float* down_w,
+    __global float* out_z,
+    int M,
+    int R,
+    int D,
+    float eps) {
+  __local float sX[32][33];
+  __local float sW[64][33];
+  __local float sSSx[32];
+  __local float sSSm[32];
+  ze_loop_ctrl_prep_down_m32_r64_impl(
+      x, msg, down_w, out_z, 0, M, R, D, eps, 0, sX, sW, sSSx, sSSm);
+}
+
+// Grid: (1, (M + 31) / 32, k_splits), Local: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_ctrl_prep_down_m32_r64_splitk(
+    __global const float* x,
+    __global const float* msg,
+    __global const float* down_w,
+    __global float* partials,
+    __global float* ss_part,
+    int M,
+    int R,
+    int D,
+    float eps) {
+  __local float sX[32][33];
+  __local float sW[64][33];
+  __local float sSSx[32];
+  __local float sSSm[32];
+  ze_loop_ctrl_prep_down_m32_r64_impl(
+      x, msg, down_w, partials, ss_part, M, R, D, eps, 1, sX, sW, sSSx, sSSm);
+}
+
+// Deterministic Split-K reducer for k_muse_loop_ctrl_prep_down_m32_r64_splitk.
+// Grid: (M, 1, 1), Local: 64.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_loop_ctrl_prep_down_r64_reduce(
+    __global const float* partials,
+    __global const float* ss_part,
+    __global float* out_z,
+    int M,
+    int R,
+    int D,
+    int k_splits,
+    float eps) {
+  int m = (int)get_group_id(0);
+  int r = (int)get_local_id(0);
+  if (m >= M || R <= 0 || R > 64 || D <= 0) return;
+
+  __local float sInvX;
+  __local float sInvM;
+  if (r == 0) {
+    size_t ss_plane = (size_t)k_splits * (size_t)M;
+    float ssx = 0.0f, ssm = 0.0f;
+    for (int s = 0; s < k_splits; ++s) {
+      size_t idx = (size_t)s * (size_t)M + (size_t)m;
+      ssx += ss_part[idx];
+      ssm += ss_part[ss_plane + idx];
+    }
+    float inv_d = 1.0f / (float)D;
+    sInvX = rsqrt(ssx * inv_d + eps);
+    sInvM = rsqrt(ssm * inv_d + eps);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (r < R) {
+    size_t stride = (size_t)M * (size_t)R;
+    size_t plane = (size_t)k_splits * stride;
+    size_t base = (size_t)m * (size_t)R + (size_t)r;
+    float sx = 0.0f, sm = 0.0f;
+    for (int s = 0; s < k_splits; ++s) {
+      size_t off = (size_t)s * stride + base;
+      sx += partials[off];
+      sm += partials[plane + off];
+    }
+    out_z[base] = fma(sx, sInvX, sm * sInvM);
+  }
+}
+
 // Xe2 XMX DPAS.f16 M-tiled gain & forget gate apply (M >= 4).
 // Grid: ((D + 31) / 32, (M + 31) / 32, 1), Local: 128 (8 sg = 4 M-chunks x 2 D-chunks, 6 KiB SLM).
 __attribute__((intel_reqd_sub_group_size(16)))

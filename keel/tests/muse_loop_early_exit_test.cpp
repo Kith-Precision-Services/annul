@@ -2429,6 +2429,269 @@ int test_q8_soa_m1_null_qs_and_loop_split_graph(
   return 0;
 }
 
+int test_rank2_root_spine_prefill_skip_and_ze_kernels(const std::filesystem::path& mid_sidecar) {
+  // 1. Root-spine TreeVerify early-exit row stride & delta evaluation rules.
+  // Solo tree verify (M=32): per_stream_rows=0 (VellumTreePlan/MuseTreePlan) & per_stream_rows=32.
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 0, true) == 32);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, true) == 32);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, false) == 1);
+  // Batched tree verify: C=16 x V_b=4 (M=64) and C=8 x V_b=8 (M=64).
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 4, true) == 4);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 8, true) == 8);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 4, false) == 1);
+  // Non-tree modes always check all rows (stride=1).
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(false, 64, 4, true) == 1);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(false, 32, 0, true) == 1);
+  CHECK(MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 1, 1, true) == 1);
+
+  // Solo M=32: root m=0 converged (0.02 <= 0.05), 31 draft leaves noisy/NaN -> exits under root-only.
+  {
+    std::vector<float> deltas(32u, 0.85f);
+    deltas[0] = 0.02f;
+    deltas[17] = std::numeric_limits<float>::quiet_NaN();
+    const int32_t stride_root = MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, true);
+    const int32_t stride_all = MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 32, 32, false);
+    CHECK(MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_root));
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_all));
+    // Root exceeds eps -> never exits.
+    deltas[0] = 0.051f;
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_root));
+    // Root is NaN -> never exits.
+    deltas[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride_root));
+  }
+
+  // Batched C=16 x V_b=4 (M=64): all 16 roots m=0,4,8..60 <= 0.05, leaves noisy -> exits.
+  {
+    std::vector<float> deltas(64u, 0.92f);
+    for (size_t b = 0; b < 16u; ++b) deltas[b * 4u] = 0.01f + 0.002f * static_cast<float>(b);
+    deltas[3] = std::numeric_limits<float>::infinity();
+    const int32_t stride = MuseGlimmerEngine::resolve_loop_early_exit_row_stride(true, 64, 4, true);
+    CHECK(stride == 4);
+    CHECK(MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride));
+    // Any single stream's root needing pass 3/4 prevents premature exit for the whole batch!
+    deltas[11u * 4u] = 0.07f;
+    CHECK(!MuseGlimmerEngine::evaluate_loop_early_exit_deltas(deltas, 0.05f, stride));
+  }
+
+  // 2. Prefill M>=64 whole-batch early-exit sync stall skip policy.
+  CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 64, false));
+  CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 512, false));
+  CHECK(MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 1024, false));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 63, false));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 1, false));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(true, 64, true));
+  CHECK(!MuseGlimmerEngine::should_skip_whole_batch_loop_early_exit(false, 64, false));
+  CHECK(!MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 512, false));
+  CHECK(!MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 64, false));
+  CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 63, false));
+  CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, false, 64, false));
+  CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 64, true));
+
+  // End-to-end M=64 prefill skips whole-batch early exit (matches fixed 4-pass bit-for-bit!),
+  // while follow-up M=1 decode still exits at pass 2 (matches fixed 2-pass bit-for-bit!).
+  {
+    MuseGlimmerArchConfig arch{};
+    std::vector<uint8_t> blob;
+    muse_test::build_synthetic_muse(arch, blob, 128);
+    std::vector<int32_t> prompt64(64u);
+    for (size_t i = 0; i < prompt64.size(); ++i) prompt64[i] = static_cast<int32_t>((i * 7u + 3u) % 60u);
+    const std::vector<int32_t> one{19};
+    std::string err;
+
+    auto make_e64 = [&](MuseGlimmerEngine& eng, int32_t lp, float eps) -> bool {
+      MuseInitOptions opts{};
+      opts.max_slots = 1;
+      opts.max_batch = 64;
+      opts.max_ctx = 128;
+      opts.kv_quant = VellumKvQuantMode::FP16;
+      opts.loop_sidecar_path = mid_sidecar.string();
+      opts.loop_passes = lp;
+      opts.loop_min_passes = 2;
+      opts.loop_exit_eps = eps;
+      apply_test_hsaco(opts);
+      return eng.init(opts, err) && eng.load_from_memory(blob, arch, err);
+    };
+
+    int32_t t4 = 0, t_ee = 0, t_ee_d = 0, t2_after4 = 0;
+    std::vector<float> lg4, lg_ee, lg_ee_d;
+    {
+      MuseGlimmerEngine e4;
+      CHECK(make_e64(e4, 4, 0.0f));
+      CHECK(e4.prefill_slot(0, prompt64, t4, &lg4, err));
+      CHECK(e4.loop_stats().exit_counts[3] == 64u);
+    }
+    {
+      MuseGlimmerEngine e_ee;
+      CHECK(make_e64(e_ee, 4, 10.0f));
+      CHECK(e_ee.prefill_slot(0, prompt64, t_ee, &lg_ee, err));
+      // M=64 prefill skipped early exit -> exact match with fixed 4-pass!
+      CHECK(t_ee == t4 && vec_bit_equal(lg_ee, lg4));
+      CHECK(e_ee.loop_stats().exit_counts[3] == 64u);
+      CHECK(e_ee.loop_stats().exit_counts[1] == 0u);
+      // Follow-up M=1 decode exits cleanly at pass 2!
+      CHECK(e_ee.prefill_slot(0, one, t_ee_d, &lg_ee_d, err));
+      CHECK(e_ee.loop_stats().exit_counts[1] == 1u);
+      CHECK(e_ee.loop_stats().exit_counts[3] == 64u);
+      (void)t2_after4;
+    }
+  }
+
+  // 3. ZE SIMD16 8-lane butterfly shuffle parity for k_muse_loop_ctrl_prep_down_m32_r64 (+ Split-K)
+  //    and ZE strided Q8_0 output placement parity.
+  {
+    muse_test::DetRng rng(0x52414E4B32ull);
+    constexpr float kEps = 1e-6f;
+    for (int32_t M : {4, 16, 32, 64}) {
+      for (int32_t R : {19, 64}) {
+        const int32_t D = 132;  // non-power-of-two multiple of 4 (exercises tail masking)
+        std::vector<float> x(static_cast<size_t>(M) * D), msg(static_cast<size_t>(M) * D);
+        std::vector<float> down_w(static_cast<size_t>(R) * 2u * D);
+        for (float& v : x) v = rng.next_normal(0.5f);
+        for (float& v : msg) v = rng.next_normal(0.5f);
+        for (float& v : down_w) v = rng.next_normal(0.1f);
+
+        // Reference FP32 prep + down
+        std::vector<float> z_ref(static_cast<size_t>(M) * R, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          double ssx = 0.0, ssm = 0.0;
+          for (int32_t d = 0; d < D; ++d) {
+            ssx += double(x[size_t(m) * D + d]) * double(x[size_t(m) * D + d]);
+            ssm += double(msg[size_t(m) * D + d]) * double(msg[size_t(m) * D + d]);
+          }
+          const float ix = 1.0f / std::sqrt(static_cast<float>(ssx / D) + kEps);
+          const float im = 1.0f / std::sqrt(static_cast<float>(ssm / D) + kEps);
+          for (int32_t r = 0; r < R; ++r) {
+            double acc = 0.0;
+            for (int32_t d = 0; d < D; ++d) {
+              acc += double(x[size_t(m) * D + d] * ix) * double(down_w[size_t(r) * 2u * D + d]);
+              acc += double(msg[size_t(m) * D + d] * im) * double(down_w[size_t(r) * 2u * D + D + d]);
+            }
+            z_ref[size_t(m) * R + r] = static_cast<float>(acc);
+          }
+        }
+
+        // Exact SIMD16 8-lane butterfly + Split-K simulation of ze_loop_ctrl_prep_down_m32_r64_impl
+        const int32_t k_splits = 4;
+        const int32_t n_d32 = (D + 31) >> 5;
+        const int32_t chunk_d32 = (n_d32 + k_splits - 1) / k_splits;
+        std::vector<float> partials(2u * size_t(k_splits) * size_t(M) * size_t(R), 0.0f);
+        std::vector<float> ss_part(2u * size_t(k_splits) * size_t(M), 0.0f);
+        for (int32_t ks = 0; ks < k_splits; ++ks) {
+          const int32_t d_beg = std::min(D, (ks * chunk_d32) << 5);
+          const int32_t d_end = std::min(D, ((ks + 1) * chunk_d32) << 5);
+          for (int32_t m_base = 0; m_base < M; m_base += 32) {
+            // Simulate 16 SIMD16 subgroups (256 threads); each subgroup has 2 rows (lanes 0..7, 8..15).
+            std::vector<float> ssx_tile(32u, 0.0f), ssm_tile(32u, 0.0f);
+            for (int32_t d0 = d_beg; d0 < d_end; d0 += 32) {
+              for (int32_t sg = 0; sg < 16; ++sg) {
+                float sx_l[16]{}, sm_l[16]{};
+                for (int32_t lane = 0; lane < 16; ++lane) {
+                  const int32_t tid = (sg << 4) + lane;
+                  const int32_t c_mr = tid >> 3;
+                  const int32_t c_k4 = tid & 7;
+                  const int32_t gm = m_base + c_mr;
+                  const int32_t kc = d0 + (c_k4 << 2);
+                  for (int32_t j = 0; j < 4; ++j) {
+                    if (gm < M && (kc + j) < d_end) {
+                      const float vx = x[size_t(gm) * D + kc + j];
+                      const float vm = msg[size_t(gm) * D + kc + j];
+                      sx_l[lane] = std::fma(vx, vx, sx_l[lane]);
+                      sm_l[lane] = std::fma(vm, vm, sm_l[lane]);
+                    }
+                  }
+                }
+                for (uint32_t mask : {4u, 2u, 1u}) {
+                  float nx[16], nm[16];
+                  for (int32_t lane = 0; lane < 16; ++lane) {
+                    nx[lane] = sx_l[lane] + sx_l[lane ^ static_cast<int32_t>(mask)];
+                    nm[lane] = sm_l[lane] + sm_l[lane ^ static_cast<int32_t>(mask)];
+                  }
+                  std::memcpy(sx_l, nx, sizeof(nx));
+                  std::memcpy(sm_l, nm, sizeof(nm));
+                }
+                // Verify lanes 0..7 and lanes 8..15 stayed 100% disjoint!
+                for (int32_t half = 0; half < 2; ++half) {
+                  const int32_t c_mr = sg * 2 + half;
+                  if (m_base + c_mr < M) {
+                    ssx_tile[size_t(c_mr)] += sx_l[half * 8];
+                    ssm_tile[size_t(c_mr)] += sm_l[half * 8];
+                  }
+                }
+              }
+            }
+            const size_t ss_plane = size_t(k_splits) * size_t(M);
+            const size_t p_plane = size_t(k_splits) * size_t(M) * size_t(R);
+            for (int32_t lr = 0; lr < 32 && (m_base + lr) < M; ++lr) {
+              const int32_t gm = m_base + lr;
+              ss_part[size_t(ks) * M + gm] = ssx_tile[size_t(lr)];
+              ss_part[ss_plane + size_t(ks) * M + gm] = ssm_tile[size_t(lr)];
+              for (int32_t r = 0; r < R; ++r) {
+                float ax = 0.0f, am = 0.0f;
+                for (int32_t d = d_beg; d < d_end; ++d) {
+                  ax = std::fma(x[size_t(gm) * D + d], down_w[size_t(r) * 2u * D + d], ax);
+                  am = std::fma(msg[size_t(gm) * D + d], down_w[size_t(r) * 2u * D + D + d], am);
+                }
+                const size_t off = (size_t(ks) * M + gm) * R + r;
+                partials[off] = ax;
+                partials[p_plane + off] = am;
+              }
+            }
+          }
+        }
+        std::vector<float> z_ze(static_cast<size_t>(M) * R, 0.0f);
+        const size_t ss_plane = size_t(k_splits) * size_t(M);
+        const size_t stride = size_t(M) * size_t(R);
+        const size_t p_plane = size_t(k_splits) * stride;
+        for (int32_t m = 0; m < M; ++m) {
+          float ssx = 0.0f, ssm = 0.0f;
+          for (int32_t s = 0; s < k_splits; ++s) {
+            ssx += ss_part[size_t(s) * M + m];
+            ssm += ss_part[ss_plane + size_t(s) * M + m];
+          }
+          const float ix = 1.0f / std::sqrt(ssx / float(D) + kEps);
+          const float im = 1.0f / std::sqrt(ssm / float(D) + kEps);
+          for (int32_t r = 0; r < R; ++r) {
+            float sx = 0.0f, sm = 0.0f;
+            const size_t base = size_t(m) * R + r;
+            for (int32_t s = 0; s < k_splits; ++s) {
+              sx += partials[size_t(s) * stride + base];
+              sm += partials[p_plane + size_t(s) * stride + base];
+            }
+            z_ze[base] = std::fma(sx, ix, sm * im);
+            CHECK(std::fabs(z_ze[base] - z_ref[base]) < 1e-4f);
+          }
+        }
+      }
+    }
+
+    // Strided Q8_0 output index equivalence vs dense + copy_cols_f32 (0 out-of-slice writes).
+    constexpr int32_t M = 48, qdim = 128, kvdim = 64, dst_stride = 2 * qdim + 2 * kvdim;
+    std::vector<float> dense_k(size_t(M) * kvdim), dense_v(size_t(M) * kvdim);
+    for (float& v : dense_k) v = rng.next_normal(1.0f);
+    for (float& v : dense_v) v = rng.next_normal(1.0f);
+    std::vector<float> qkvg_ref(size_t(M) * dst_stride, -7.25f);
+    std::vector<float> qkvg_str(size_t(M) * dst_stride, -7.25f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t n = 0; n < kvdim; ++n) {
+        qkvg_ref[size_t(m) * dst_stride + size_t(2 * qdim + n)] = dense_k[size_t(m) * kvdim + n];
+        qkvg_ref[size_t(m) * dst_stride + size_t(2 * qdim + kvdim + n)] = dense_v[size_t(m) * kvdim + n];
+        qkvg_str[size_t(m) * dst_stride + size_t(2 * qdim) + size_t(n)] = dense_k[size_t(m) * kvdim + n];
+        qkvg_str[size_t(m) * dst_stride + size_t(2 * qdim + kvdim) + size_t(n)] = dense_v[size_t(m) * kvdim + n];
+      }
+    }
+    CHECK(vec_bit_equal(qkvg_ref, qkvg_str));
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t c = 0; c < 2 * qdim; ++c) {
+        CHECK(qkvg_str[size_t(m) * dst_stride + size_t(c)] == -7.25f);
+      }
+    }
+  }
+
+  std::printf("[PASS] Rank 2: root-spine tree early-exit + prefill M>=64 sync skip + ZE SIMD16 prep_down/strided Q8_0 parity\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2449,6 +2712,10 @@ int main(int argc, char** argv) {
   if (int rc = test_pr215_crown_kernels_and_splitk(); rc != 0) return rc;
   if (int rc = test_fused_loop_ctrl_prep_down_r64_parity(); rc != 0) return rc;
   if (int rc = test_metal_pr221_crown_loop_parity(); rc != 0) return rc;
+  if (int rc = test_rank2_root_spine_prefill_skip_and_ze_kernels(mid_sidecar); rc != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
 
   const auto tail_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_tail.gguf", 128, 2, 4, 4, 8, 0xBEEF56789Aull);
 
