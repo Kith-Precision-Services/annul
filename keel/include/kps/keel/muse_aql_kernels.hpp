@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/hearth_aql_kernels.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 
@@ -3141,9 +3142,7 @@ struct MuseQ8Walk {
   bool tiled;
 
   __device__ __forceinline__ const uint4* row(int32_t gr) const noexcept {
-    const size_t byte = tiled
-        ? (static_cast<size_t>(gr & ~63) * K + (static_cast<size_t>(gr & 63) << 7))
-        : (static_cast<size_t>(gr) * K);
+    const size_t byte = tiled ? muse_q8::tile_row_offset(gr, K) : (static_cast<size_t>(gr) * K);
     return reinterpret_cast<const uint4*>(w_qs + byte);
   }
   // uint4 offset of 32-byte block b from its row pointer.

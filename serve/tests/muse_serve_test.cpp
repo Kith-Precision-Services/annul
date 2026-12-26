@@ -541,6 +541,11 @@ void test_fair_chunked_prefill_policy() {
       assert(parse_cli(4, const_cast<char**>(good_args), o, cli_err) && o.dflash_draft_block == 6);
       const char* zero_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "0"};
       assert(parse_cli(4, const_cast<char**>(zero_args), o, cli_err) && o.dflash_draft_block == 0);
+      CliOptions tiles_def, tiles_off;
+      const char* def_args[] = {"annul_muse_serve", "--model", "m"};
+      const char* off_args[] = {"annul_muse_serve", "--model", "m", "--no-q8-tiles"};
+      assert(parse_cli(3, const_cast<char**>(def_args), tiles_def, cli_err) && tiles_def.q8_tiles);
+      assert(parse_cli(4, const_cast<char**>(off_args), tiles_off, cli_err) && !tiles_off.q8_tiles);
       const char* bad_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "1"};
       assert(!parse_cli(4, const_cast<char**>(bad_args), o, cli_err));
       const char* bad_hi[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "17"};

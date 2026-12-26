@@ -26,6 +26,7 @@
 #include "kps/keel/muse_lm_head_shortlist.hpp"
 #include "kps/keel/muse_pp_ipc.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
+#include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
 #include "kps/keel/muse_vision_engine.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
@@ -377,7 +378,7 @@ struct MuseInitOptions {
   MusePrefillShadowMode prefill_shadow = MusePrefillShadowMode::Auto;
   MuseEmbedOffloadMode embed_offload = MuseEmbedOffloadMode::Auto;
   float prefill_iu4_clip = 0.90f;
-  bool q8_tiles = true;  // AMD: store Q8_0 o_proj and k/v in 64-row tiles (needs a plain target, no adapters)
+  bool q8_tiles = true;  // AMD: store Mix-A Q8 layer weights in 64-row tiles and split narrow k/v (no adapters)
   bool prefill_iu4_q8_oproj = false;  // Opt-in runtime Had128+g128 INT4 prefill shadow for interior Q8_0 o_proj
   int32_t prefix_snapshots = 0;      // >0: copies of read prompts kept beside the slots, at most this many
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
@@ -3594,19 +3595,19 @@ class MuseGlimmerEngine {
   };
 
  public:
+  // True when the loaded Q8 layer weights are tiled (AMD, plain target, kernels that can walk them).
+  [[nodiscard]] bool q8_tiles_active() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    for (const auto& dl : dev_layers_) if (dl.o_proj.q8_tiled || dl.mixa_kv.q8_tiled) return true;
+#endif
+    return false;
+  }
+
   // Adapter rows read o_proj and k/v through row-major kernels, so an adapter needs q8_tiles off.
   [[nodiscard]] bool adapters_allowed(std::string& err) const {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    for (const auto& dl : dev_layers_) {
-      if (dl.o_proj.q8_tiled || dl.mixa_kv.q8_tiled) {
-        err = "MuseGlimmerEngine: adapters need MuseInitOptions::q8_tiles = false";
-        return false;
-      }
-    }
-#else
-    (void)err;
-#endif
-    return true;
+    if (!q8_tiles_active()) return true;
+    err = "MuseGlimmerEngine: adapters need MuseInitOptions::q8_tiles = false";
+    return false;
   }
 
   bool load_runtime_loras(const std::vector<MuseRuntimeLoraSpec>& specs, std::string& err) {
@@ -7738,7 +7739,7 @@ class MuseGlimmerEngine {
     return opts_.q8_tiles && !opts_.prefill_iu4_q8_oproj && k_.q8_reduce_splitk != nullptr &&
            k_.q8_gemv_m1_q8 != nullptr && k_.q8_wmma16_int8 != nullptr && k_.q8_wmma32_int8 != nullptr &&
            k_.q8_wmma16_int8_strided != nullptr && k_.q8_wmma32_int8_strided != nullptr &&
-           (rows & 63) == 0 && (cols & 127) == 0;
+           muse_q8::fits_tiles(rows, cols);
 #else
     (void)rows;
     (void)cols;
@@ -9952,7 +9953,7 @@ class MuseGlimmerEngine {
       jb.sc_off = align_up(qs_b, 256u);
       jb.bytes = jb.sc_off + static_cast<size_t>(2 * kvdim) * jb.sc_stride * sizeof(uint16_t);
       dm.kind = DevMatKind::Q8Soa;
-      dm.q8_tiled = can_tile_q8(2 * kvdim, D);
+      dm.q8_tiled = can_tile_q8(kvdim, D);  // k and v are also read as separate halves
       dm.rows = 2 * kvdim;
       dm.cols = D;
       dm.logical_rows = 2 * kvdim;
@@ -10049,9 +10050,9 @@ class MuseGlimmerEngine {
             }
           }
           if (tiled) {
-            uint8_t* tile = dst_base + (dr & ~size_t{63}) * static_cast<size_t>(l_cols) + ((dr & 63u) << 7);
-            for (size_t c = 0; c < static_cast<size_t>(l_cols); c += 128u) {
-              std::memcpy(tile + (c << 6), row_qs.data() + c, 128u);
+            uint8_t* row = dst_base + muse_q8::tile_row_offset(static_cast<int32_t>(dr), l_cols);
+            for (int32_t c = 0; c < l_cols; c += muse_q8::kTileBytes) {
+              std::memcpy(row + muse_q8::tile_col_offset(c), row_qs.data() + c, muse_q8::kTileBytes);
             }
           }
         }
@@ -16281,14 +16282,15 @@ class MuseGlimmerEngine {
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     // k/v is only 512 rows wide, i.e. 8 workgroups: split K until the whole GPU has work.
-    if ((k == k_.q8_wmma16_int8_strided || k == k_.q8_wmma32_int8_strided) && k_.q8_reduce_splitk != nullptr) {
-      constexpr uint32_t kTargetWgs = 96u;
+    if (mat.q8_tiled && (k == k_.q8_wmma16_int8_strided || k == k_.q8_wmma32_int8_strided)) {
+      constexpr int32_t kTargetWgs = 96;
       const size_t slice_b = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
       const size_t avail = (exl3_scratch_buf_.size > exl3_y_rot_f32_off_)
                                ? (exl3_scratch_buf_.size - exl3_y_rot_f32_off_) : 0u;
-      const uint32_t max_ks = static_cast<uint32_t>(std::min<size_t>(
+      const int32_t max_ks = static_cast<int32_t>(std::min<size_t>(
           static_cast<size_t>(std::max(1, K >> 9)), avail / std::max<size_t>(1u, slice_b)));
-      const uint32_t ks = std::min(max_ks, (kTargetWgs + gx * gy - 1u) / (gx * gy));
+      const uint32_t ks = static_cast<uint32_t>(
+          muse_q8::k_splits(K, static_cast<int32_t>(gx * gy), kTargetWgs, max_ks));
       if (ks > 1u) {
         const uint64_t partials_va = exl3_scratch_buf_.va + exl3_y_rot_f32_off_;
         return emit_q8_strided(k, gx, gy, bx, ks, partials_va) &&

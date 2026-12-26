@@ -155,6 +155,7 @@ struct CliOptions {
   kps::keel::MuseEmbedOffloadMode embed_offload{kps::keel::MuseEmbedOffloadMode::Auto};
   double prefill_iu4_clip{0.90};
   bool prefill_iu4_q8_oproj{false};
+  bool q8_tiles{true};
   int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
@@ -243,6 +244,7 @@ void print_usage(const char* argv0) {
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
+      << "  --no-q8-tiles          AMD: keep Q8 layer weights row-major and k/v unsplit (default: tiled when kernels and shapes allow)\n"
       << "  --kv-blendq <spec>     Selective KV promotion: off|swa-f16|global-early|balanced|full-k=tq8|full:<list> (default: off)\n"
       << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
@@ -700,6 +702,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--q8-tiles") {
+      opts.q8_tiles = true;
+    } else if (arg == "--no-q8-tiles") {
+      opts.q8_tiles = false;
     } else if (arg == "--prefill-iu4-q8-oproj") {
       opts.prefill_iu4_q8_oproj = true;
     } else if (arg == "--no-prefill-iu4-q8-oproj") {
@@ -9740,7 +9746,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefill_iu4_q8_oproj = opts.prefill_iu4_q8_oproj;
-  init_opts.q8_tiles = opts.runtime_loras.empty() && opts.solospec_adapter_path.empty();
+  init_opts.q8_tiles = opts.q8_tiles && opts.runtime_loras.empty() && opts.solospec_adapter_path.empty();
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
@@ -9892,6 +9898,7 @@ int main(int argc, char** argv) {
             << " layers=" << engine.arch().n_layers << " weights=" << (ms.weight_bytes / (1024.0 * 1024.0 * 1024.0))
             << "GiB slots=" << opts.slots << " ctx=" << opts.ctx
             << " elastic_kv=" << (opts.elastic_kv ? "on" : "off")
+            << " q8_tiles=" << (engine.q8_tiles_active() ? "on" : "off")
             << " kv_reserved=" << (ms.kv_reserved_bytes / (1024.0 * 1024.0)) << "MiB"
             << " kv_resident=" << ((ms.kv_full_resident_bytes + ms.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << "MiB"
             << " kv_pool_limit=" << (ms.kv_pool_limit_bytes / (1024.0 * 1024.0)) << "MiB"
