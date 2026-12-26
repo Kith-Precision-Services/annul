@@ -1311,6 +1311,7 @@ __kernel void k_muse_loop_copy_kv_rows(
 
 // Per-token selective loop compaction: gather M_act rows [idx[i]] from src -> contiguous dst [M_act, D].
 // Grid: (M_act, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_loop_gather_rows_f32(
     __global const float* src,
     __global float* dst,
@@ -1335,6 +1336,7 @@ __kernel void k_muse_loop_gather_rows_f32(
 
 // Per-token selective loop compaction: scatter M_act rows from contiguous src [M_act, D] -> dst[idx[i] * dst_stride].
 // Grid: (M_act, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_loop_scatter_rows(
     __global const float* src,
     __global float* dst_f32,

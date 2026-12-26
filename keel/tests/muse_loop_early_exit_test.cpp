@@ -527,7 +527,7 @@ int test_mtiled_ctrl_parity_and_crown_adapt() {
             fl = std::fmaf(zv, forget_w[static_cast<size_t>(d) * R + r], fl);
           }
           const size_t idx = static_cast<size_t>(m) * D + d;
-          const float g = std::tanhf(gl), f = std::tanhf(fl);
+          const float g = std::tanh(gl), f = std::tanh(fl);
           out_ref[idx] = x[idx] - f * x[idx] + g * msg[idx];
         }
       }
@@ -552,8 +552,8 @@ int test_mtiled_ctrl_parity_and_crown_adapt() {
           for (int32_t ml = 0; ml < 32 && (m_base + ml) < M; ++ml) {
             for (int32_t dl = 0; dl < 32 && (d_base + dl) < D; ++dl) {
               const size_t idx = static_cast<size_t>(m_base + ml) * D + (d_base + dl);
-              const float g = std::tanhf(g_acc[ml][dl]);
-              const float f = std::tanhf(f_acc[ml][dl]);
+              const float g = std::tanh(g_acc[ml][dl]);
+              const float f = std::tanh(f_acc[ml][dl]);
               out_tiled[idx] = x[idx] - f * x[idx] + g * msg[idx];
             }
           }
@@ -2544,6 +2544,29 @@ int test_rank2_root_spine_prefill_skip_and_ze_kernels(const std::filesystem::pat
   CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 63, false));
   CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, false, 64, false));
   CHECK(MuseGlimmerEngine::should_enable_loop_early_exit(true, 4, 2, 0.05f, true, 64, true));
+
+  // 2b. Loop-layer FITQ2 IU4 protection + selective prefill compaction hysteresis guard.
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(false, 4, 0.05f, 24, 28, 25));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 1, 0.05f, 24, 28, 25));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.0f, 24, 28, 25));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 23));
+  CHECK(MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 24));
+  CHECK(MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 27));
+  CHECK(!MuseGlimmerEngine::should_protect_loop_layer_from_iu4(true, 4, 0.05f, 24, 28, 28));
+
+  // Short prompt (pos0 + M_full <= 512) compacts any M_next in (0, M_full).
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 128, 0));
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 128, 128));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(0, 128, 127));
+  // Long prefill chunks require >=25% converged rows (M_next <= 75% of M_full).
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 1024, 1018));
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(0, 1024, 800));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(0, 1024, 768));
+  // Very long context (pos0 + M_full > 4096) caps compacted rows at <=64 to avoid full-KV FA2 cliff.
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(8192, 1024, 512));
+  CHECK(!MuseGlimmerEngine::should_compact_loop_prefill(8192, 1024, 65));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(8192, 1024, 64));
+  CHECK(MuseGlimmerEngine::should_compact_loop_prefill(31744, 1024, 5));
 
   // End-to-end M=64 prefill skips whole-batch early exit (matches fixed 4-pass bit-for-bit!),
   // while follow-up M=1 decode still exits at pass 2 (matches fixed 2-pass bit-for-bit!).
