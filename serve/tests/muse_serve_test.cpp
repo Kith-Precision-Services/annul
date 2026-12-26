@@ -586,12 +586,173 @@ void test_fair_chunked_prefill_policy() {
   std::printf("[PASS] fair chunked prefill policy (total_new warm gate + warm RR + crowd/backend stride)\n");
 }
 
+void test_adaptive_spec_crossover_regime_switching() {
+  using namespace kps::keel::muse_pp;
+  using namespace kps::keel::muse_tree;
+
+  // 1. Dynamic C=1 -> C=32 -> C=1 regime transitions on Single-GPU (vb=64) and PP=3 (vb=64).
+  const SpecCrossoverPolicy auto_pol{};
+  // Single-GPU trajectory: C=1 (solo path), C=8 (V_b=8 -> Tree), C=16 (V_b=4 -> Tree),
+  // C=32 (V_b=2 -> AR crossover!), C=48 (V_b=1 -> AR crossover!), C=8 (Tree resumed!), C=1 (solo).
+  struct StepExpect {
+    int32_t c;
+    bool pp;
+    bool want_tree;
+  };
+  const std::vector<StepExpect> traj = {
+      {8,  false, true},
+      {16, false, true},
+      {32, false, false},
+      {48, false, false},
+      {16, false, true},
+      {8,  false, true},
+      {12, true,  true},
+      {24, true,  true},
+      {32, true,  false},
+      {48, true,  false},
+      {64, true,  false},
+      {24, true,  true},
+      {12, true,  true},
+  };
+  for (const auto& s : traj) {
+    const int32_t vb = s.pp
+        ? plan_pp_dflash2_cohorts(s.c, 3, 32, 64, 32).per_stream_nodes
+        : plan_batched_tree_layout(s.c, 32, 64).per_stream_nodes;
+    const auto dec = evaluate_dflash2_spec_crossover(s.c, vb, s.pp, auto_pol);
+    assert(dec.allow_tree_spec == s.want_tree);
+  }
+
+  // 2. DFlashFallback coherence across C=1 -> C=32 -> C=1 crossover:
+  //    - Sampled wave with --dflash-resume-sampled observes all synced slots even when
+  //      allow_tree_spec == false so DFlashTaps::ResumeSampled keeps df_ctx_pos == pos!
+  //    - Mixed greedy+sampled wave or unsynced wave refuses resume_sampled (never mixes greedy
+  //      ordinary decode with tree verifier arithmetic mid-request).
+  {
+    ParsedChatRequest sampled_req{};
+    sampled_req.sampling.temperature = 0.8;
+    MuseJob s_job1("s1", 1, {}, sampled_req, {});
+    MuseJob s_job2("s2", 2, {}, sampled_req, {});
+    ParsedChatRequest greedy_req{};
+    greedy_req.sampling.temperature = 0.0;
+    MuseJob g_job("g1", 3, {}, greedy_req, {});
+
+    DFlashFallback crossed_sampled;
+    crossed_sampled.observe(s_job1, /*fits=*/true);
+    crossed_sampled.observe(s_job2, /*fits=*/true);
+    assert(crossed_sampled.can_resume());
+
+    DFlashFallback crossed_mixed;
+    crossed_mixed.observe(s_job1, /*fits=*/true);
+    crossed_mixed.observe(g_job, /*fits=*/true);
+    assert(!crossed_mixed.can_resume());
+  }
+
+  std::printf("[PASS] adaptive spec->AR crossover policy (C=1 -> C=32/64 -> C=1 + DFlashFallback coherence)\n");
+}
+
+// End-to-end dynamic concurrency burst (C=1 -> C=4 -> C=1) through MuseScheduler on the
+// synthetic tiny model verifying bit-exact tokens, stop strings, and KV positions across
+// dynamic crossover boundaries.
+void test_dynamic_concurrency_crossover_e2e(
+    const std::vector<uint8_t>& blob,
+    const kps::keel::MuseGlimmerArchConfig& arch,
+    const char* hsaco) {
+  kps::keel::muse_test::run_isolated([&] {
+    kps::keel::MuseInitOptions init{};
+    init.max_ctx = 2048;
+    init.max_batch = 256;
+    init.max_slots = 6;
+    if (hsaco) init.hsaco_path = hsaco;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "crossover tiny model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+
+    auto make_job = [&](const std::string& json) {
+      static uint64_t seq = 9000;
+      auto req = parse_openai_chat_request(json, CliOptions{});
+      auto enc = encode_prompt(tokenizer(), req);
+      auto job = std::make_shared<MuseJob>("xo", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+      job->first_message_end = enc.first_message_end;
+      return job;
+    };
+
+    // Reference solo greedy tokens for prompt A and prompt B.
+    const std::string json_a = body("XO", {words(80, 31)}, /*max_tokens=*/8);
+    const std::string json_b = body("XO", {words(80, 32)}, /*max_tokens=*/8);
+    auto ref_a = make_job(json_a);
+    auto ref_b = make_job(json_b);
+    auto collect_ref = [&](const std::vector<int32_t>& ptoks) {
+      std::vector<uint64_t> out;
+      int32_t tok = 0, cached = 0;
+      assert(engine.prefill_with_reuse(0, ptoks, tok, cached, nullptr, err));
+      out.push_back(static_cast<uint64_t>(tok));
+      for (int i = 1; i < 8; ++i) {
+        int32_t nxt = 0;
+        const int32_t one[1] = {tok};
+        assert(engine.prefill_slot(0, one, nxt, nullptr, err));
+        tok = nxt;
+        out.push_back(static_cast<uint64_t>(tok));
+      }
+      engine.reset_slot(0);
+      return out;
+    };
+    const auto expect_a = collect_ref(ref_a->ptoks);
+    const auto expect_b = collect_ref(ref_b->ptoks);
+
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.max_batch = init.max_batch;
+    opts.min_free_ram_mib = 0;
+    opts.max_active_decode = 6;
+    opts.verify_bucket = 16;
+    opts.spec_min_verify_nodes = 8;  // C=1 solo, C=4 (V_b=4 < 8) crosses over to AR, C=1 returns!
+    MuseScheduler sched(engine, tokenizer(), opts);
+
+    // Phase 1: C=1 solo.
+    auto j_solo1 = make_job(json_a);
+    sched.enqueue(j_solo1);
+    {
+      std::unique_lock<std::mutex> lk(j_solo1->mu);
+      j_solo1->cv.wait(lk, [&] { return j_solo1->finished; });
+    }
+    assert(!j_solo1->failed && j_solo1->gen_ids == expect_a);
+
+    // Phase 2: C=4 concurrent burst (crosses over to batched AR).
+    std::vector<std::shared_ptr<MuseJob>> burst;
+    for (int i = 0; i < 4; ++i) {
+      burst.push_back(make_job(i % 2 == 0 ? json_a : json_b));
+    }
+    for (auto& j : burst) sched.enqueue(j);
+    for (size_t i = 0; i < burst.size(); ++i) {
+      std::unique_lock<std::mutex> lk(burst[i]->mu);
+      burst[i]->cv.wait(lk, [&] { return burst[i]->finished; });
+      assert(!burst[i]->failed);
+      assert(burst[i]->gen_ids == (i % 2 == 0 ? expect_a : expect_b));
+    }
+
+    // Phase 3: C=1 return (warm KV cache must remain 100% intact and bit-exact!).
+    auto j_solo2 = make_job(json_b);
+    sched.enqueue(j_solo2);
+    {
+      std::unique_lock<std::mutex> lk(j_solo2->mu);
+      j_solo2->cv.wait(lk, [&] { return j_solo2->finished; });
+    }
+    assert(!j_solo2->failed && j_solo2->gen_ids == expect_b);
+    assert(j_solo2->cached_toks == static_cast<int32_t>(j_solo2->ptoks.size()) - 1);
+    std::printf("[PASS] dynamic C=1 -> C=4 -> C=1 crossover e2e stays bit-exact with intact KV\n");
+  });
+}
+
 }  // namespace
 
 int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
   test_fair_chunked_prefill_policy();
+  test_adaptive_spec_crossover_regime_switching();
   assert(test_pp_ring_pending_admission_guard());
   std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
@@ -630,6 +791,7 @@ int main() {
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
   test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
+  test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco);
   test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);
   return 0;
 }

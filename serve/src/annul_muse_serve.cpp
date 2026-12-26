@@ -98,6 +98,8 @@ struct CliOptions {
   bool coupled_gumbel{true};
   bool mixed_tree = false;
   int32_t verify_bucket{0};
+  int32_t spec_min_verify_nodes{0};  // 0 = auto (4 single-GPU, 5 PP); 2..64 explicit floor
+  int32_t pp_spec_max_conc{-1};      // -1 = auto (24 on PP); 0 = uncapped; 1..128 explicit cap
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8146};
@@ -211,6 +213,8 @@ void print_usage(const char* argv0) {
       << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
       << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
       << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64|128|256 (default: 0 = auto)\n"
+      << "  --spec-min-verify-nodes <N>  Min per-stream tree nodes before batched-AR crossover (0=auto: 4 single-GPU, 5 PP; 2..64)\n"
+      << "  --pp-spec-max-conc <C>       Max active PP decode streams for DFlash-2 tree spec (-1=auto: 24; 0=uncapped; 1..128)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
       << "  --cubin <path>         Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --metallib <path>      Alias for --hsaco (Catalyst-Metal .metallib or shader directory)\n"
@@ -475,6 +479,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--verify-bucket") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && n != 16 && n != 32 && n != 64 && n != 128 && n != 256)) { err = "invalid --verify-bucket (0|16|32|64|128|256)"; return false; }
       opts.verify_bucket = static_cast<int32_t>(n);
+    }
+    else if (arg == "--spec-min-verify-nodes") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && (n < 2 || n > 64))) { err = "invalid --spec-min-verify-nodes (0=auto or 2..64)"; return false; }
+      opts.spec_min_verify_nodes = static_cast<int32_t>(n);
+    }
+    else if (arg == "--pp-spec-max-conc") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < -1 || n > 128) { err = "invalid --pp-spec-max-conc (-1=auto, 0=uncapped, or 1..128)"; return false; }
+      opts.pp_spec_max_conc = static_cast<int32_t>(n);
     }
     else if (arg == "--hsaco" || arg == "--cubin" || arg == "--metallib" || arg == "--zebin") opts.hsaco_path = std::string(need_val(arg));
     else if (arg == "--ze-pci-bdf") opts.ze_pci_bdf = std::string(need_val(arg));
@@ -4612,6 +4624,15 @@ class MuseScheduler {
          << ",\"slots_processing\":" << processing
          << ",\"mixed_tree_enabled\":" << (opts_.mixed_tree ? "true" : "false")
          << ",\"mixed_tree_steps\":" << mixed_tree_steps_.load(std::memory_order_relaxed)
+         << ",\"spec_min_verify_nodes\":"
+         << kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
+                2, 0, engine_.pp_active(),
+                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc}).effective_min_verify_nodes
+         << ",\"pp_spec_max_conc\":"
+         << kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
+                2, 0, engine_.pp_active(),
+                {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc}).effective_pp_max_conc
+         << ",\"spec_ar_crossover_steps\":" << spec_ar_crossover_steps_.load(std::memory_order_relaxed)
          << ",\"queue_depth\":" << queue_depth
          << ",\"max_active_decode\":" << opts_.max_active_decode
          << ",\"min_active_decode\":" << gov_.min_active
@@ -6282,18 +6303,35 @@ class MuseScheduler {
             per_stream_nodes = layout.per_stream_nodes;
           }
           const int32_t min_per_stream = try_ss_tree_batch ? 8 : 2;
+          const auto spec_crossover = kps::keel::muse_pp::evaluate_dflash2_spec_crossover(
+              static_cast<int32_t>(B), per_stream_nodes, engine_.pp_active(),
+              {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc});
+          const bool df_crossover_allows = try_ss_tree_batch || spec_crossover.allow_tree_spec;
+          if (try_df_tree_batch && !df_crossover_allows) {
+            spec_ar_crossover_steps_.fetch_add(1, std::memory_order_relaxed);
+          }
           const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
           const int32_t need_span = std::max(draft_width, per_stream_nodes);
+          const int32_t fit_span = df_crossover_allows ? need_span : 1;
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
+          // When adaptive crossover routes a DFlash-2 wave to batched AR, still observe
+          // `fallback` under --dflash-resume-sampled so sampled waves keep DFlash-2 KV
+          // locked to `s.pos` and resume tree drafting immediately when concurrency drops.
           std::array<const SamplingConfig*, MuseTreeWave::kMaxWaveSlots> eligible{};
-          for (size_t b = 0; per_stream_nodes >= min_per_stream && b < B; ++b) {
+          const bool run_elig_scan =
+              (df_crossover_allows && per_stream_nodes >= min_per_stream) ||
+              (try_df_tree_batch && opts_.dflash_resume_sampled);
+          for (size_t b = 0; run_elig_scan && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
             const bool fits = (try_ss_tree_batch ? !job.constraint.active() : engine_.slot_dflash2_synced(sid)) &&
                               tools_may_draft(job) && tree_job_fits(job, sampling_needs_exact_head(job)) &&
-                              opts_.ctx - engine_.slot_pos(sid) >= need_span;
-            if (fits && job.constraint.may_draft()) eligible[b] = &job.req.sampling;
+                              opts_.ctx - engine_.slot_pos(sid) >= fit_span;
+            if (df_crossover_allows && per_stream_nodes >= min_per_stream &&
+                fits && job.constraint.may_draft()) {
+              eligible[b] = &job.req.sampling;
+            }
             if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
@@ -6852,6 +6890,7 @@ class MuseScheduler {
   std::string slots_json_;
 
   std::atomic<uint64_t> mixed_tree_steps_{0};
+  std::atomic<uint64_t> spec_ar_crossover_steps_{0};
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};
   std::atomic<uint64_t> total_inkwell_hits_{0};
@@ -7957,6 +7996,28 @@ bool test_muse_tree_wave() {
     CliOptions o{};
     std::string e;
     if (parse_cli(4, const_cast<char**>(argv), o, e)) return false;
+  }
+  // Verify --spec-min-verify-nodes and --pp-spec-max-conc CLI parsing & validation.
+  {
+    const char* ok_min[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "5",
+                            "--pp-spec-max-conc", "24"};
+    CliOptions o{};
+    std::string e;
+    if (!parse_cli(6, const_cast<char**>(ok_min), o, e) ||
+        o.spec_min_verify_nodes != 5 || o.pp_spec_max_conc != 24) return false;
+    const char* ok_zero[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "0",
+                             "--pp-spec-max-conc", "0"};
+    o = CliOptions{};
+    if (!parse_cli(6, const_cast<char**>(ok_zero), o, e) ||
+        o.spec_min_verify_nodes != 0 || o.pp_spec_max_conc != 0) return false;
+    const char* bad_min1[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "1"};
+    if (parse_cli(4, const_cast<char**>(bad_min1), o, e)) return false;
+    const char* bad_min65[] = {"annul_muse_serve", "--self-test", "--spec-min-verify-nodes", "65"};
+    if (parse_cli(4, const_cast<char**>(bad_min65), o, e)) return false;
+    const char* bad_pp_lo[] = {"annul_muse_serve", "--self-test", "--pp-spec-max-conc", "-2"};
+    if (parse_cli(4, const_cast<char**>(bad_pp_lo), o, e)) return false;
+    const char* bad_pp_hi[] = {"annul_muse_serve", "--self-test", "--pp-spec-max-conc", "129"};
+    if (parse_cli(4, const_cast<char**>(bad_pp_hi), o, e)) return false;
   }
 
   // Verify high-concurrency MuseTreeWave (C=16, 48, 96) with mixed-tree splitting.

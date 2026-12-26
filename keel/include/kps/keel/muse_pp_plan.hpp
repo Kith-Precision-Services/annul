@@ -553,22 +553,23 @@ enum class PpLoopOwnership : uint8_t {
 
   // Fixed-point tenths (10 == 1 standard layer visit):
   // - When adaptive early-exit is active (loop_exit_eps > 0 && loop_min_passes < loop_passes),
-  //   weight loop layers by expected realized decode passes (~loop_min_passes + 0.2) plus
-  //   loop-controller overhead instead of worst-case loop_passes, so the loop stage does not
-  //   sit idle during concurrent decode; also give Stage N-1 full DFlash-2 + LM-head tail weight.
+  //   weight loop layers by realistic blended realized passes (~loop_min_passes + 0.4, matching
+  //   measured batched decode ~2.4 passes and prefill pressure) plus loop-controller overhead.
   // - Without early-exit, weight by full loop_passes * 10 + (loop_passes - 1) * 2.
+  // - Always weight Stage N-1 for 202k-vocab LM-head + shortlist overhead when a loop sidecar
+  //   is active (30 tenths), plus amortized DFlash-2 tail work (+10 tenths) so Stage 2 is not
+  //   starved in AR crossover or non-adaptive loop regimes while Stage 1 stays balanced.
   const int32_t eff_min_passes =
       (loop_min_passes > 0) ? std::max<int32_t>(2, loop_min_passes) : 0;
   const bool adaptive_early_exit =
       has_loop && (loop_exit_eps > 0.0f) && (eff_min_passes > 0) && (eff_min_passes < loop_passes);
   const int32_t eff_passes_tenths =
-      adaptive_early_exit ? std::min<int32_t>(loop_passes * 10, eff_min_passes * 10 + 2)
+      adaptive_early_exit ? std::min<int32_t>(loop_passes * 10, eff_min_passes * 10 + 4)
                           : (loop_passes * 10);
   const int32_t ctrl_tenths =
       has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2) / 10) : 0;
   const int32_t loop_layer_weight = has_loop ? (eff_passes_tenths + ctrl_tenths) : 10;
-  const int32_t tail_extra =
-      has_dflash2 ? (adaptive_early_exit ? 50 : 20) : (has_loop ? 5 : 0);
+  const int32_t tail_extra = has_loop ? (has_dflash2 ? 40 : 30) : (has_dflash2 ? 20 : 0);
 
   // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
@@ -812,6 +813,56 @@ struct MusePpDFlash2CohortPlan {
   out.per_stream_nodes = layout.per_stream_nodes;
   out.max_cohort_rows = max_c * layout.per_stream_nodes;
   return out;
+}
+
+// Adaptive DFlash-2 tree-speculation vs batched-AR crossover policy.
+// At high concurrency where per-stream tree width collapses (e.g. V_b <= 3 on single-GPU
+// or V_b <= 4 / C > 24 on PP=3), speculative verification + DFlash-2 draft + KV compact
+// yield <1 token per trunk GEMM row while pure batched AR yields 1.0 token/row with zero
+// draft/compact overhead. Defined once here and composed by serve + tests.
+struct SpecCrossoverPolicy {
+  int32_t spec_min_verify_nodes = 0;  // 0 = auto (4 single-GPU, 5 PP); >=2 explicit floor
+  int32_t pp_spec_max_conc = -1;      // -1 = auto (24 on PP); 0 = uncapped; >0 explicit cap
+};
+
+struct SpecCrossoverDecision {
+  bool allow_tree_spec = false;
+  int32_t effective_min_verify_nodes = 2;
+  int32_t effective_pp_max_conc = 0;  // 0 = uncapped / N/A
+};
+
+[[nodiscard]] inline constexpr SpecCrossoverDecision evaluate_dflash2_spec_crossover(
+    int32_t active_streams,
+    int32_t per_stream_nodes,
+    bool pp_active,
+    const SpecCrossoverPolicy& policy) noexcept {
+  SpecCrossoverDecision d{};
+  d.effective_min_verify_nodes = (policy.spec_min_verify_nodes > 0)
+      ? ((policy.spec_min_verify_nodes < 2) ? 2 : policy.spec_min_verify_nodes)
+      : (pp_active ? 5 : 4);
+  if (pp_active) {
+    d.effective_pp_max_conc = (policy.pp_spec_max_conc < 0) ? 24 : policy.pp_spec_max_conc;
+  }
+  const bool conc_ok =
+      !pp_active || (d.effective_pp_max_conc == 0) || (active_streams <= d.effective_pp_max_conc);
+  d.allow_tree_spec =
+      (active_streams >= 2) && conc_ok && (per_stream_nodes >= d.effective_min_verify_nodes);
+  return d;
+}
+
+// On the PP DFlash-2 tail stage, prefer drafting while the pipeline is still priming
+// (in_flight < n_stages) so Stages 0..N-2 never starve, and prefer verifying once the
+// pipeline is full (in_flight >= n_stages) or the inbound edge queue is full (>= 2) so
+// Stage N-2 never stalls on backpressure behind a DFlash-2 draft pass.
+[[nodiscard]] inline constexpr bool should_pp_tail_verify_first(
+    size_t inbound_verify_q_size,
+    int32_t in_flight,
+    int32_t n_stages,
+    bool draft_q_empty,
+    bool drain_req) noexcept {
+  if (inbound_verify_q_size == 0u) return false;
+  if (drain_req || draft_q_empty) return true;
+  return (inbound_verify_q_size >= 2u) || (in_flight >= n_stages);
 }
 
 }  // namespace kps::keel::muse_pp

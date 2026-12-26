@@ -113,6 +113,7 @@ inline constexpr uint32_t kPrepopulatedTreeMeta = 1u << 8;
 inline constexpr uint32_t kPriorHasTaps = 1u << 9;
 inline constexpr uint32_t kHasBatchRowPos = 1u << 10;
 inline constexpr uint32_t kSaveCohortMeta = 1u << 11;
+inline constexpr uint32_t kPiggybackReadEmbed = 1u << 12;
 }  // namespace pp_flag
 
 inline constexpr int32_t kMaxPpTreeStreams = 32;
