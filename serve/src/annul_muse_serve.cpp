@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
@@ -172,6 +173,10 @@ struct CliOptions {
   bool bench_prefill_only{false};
   bool serve{false};
   bool self_test{false};
+  std::string export_prompt_request;
+  std::string export_prompt_model_dir;
+  std::string export_prompt_out;
+  int32_t export_prompt_day{-1};
   bool show_help{false};
 };
 
@@ -295,6 +300,11 @@ void print_usage(const char* argv0) {
       << "  --bench-prefill-only    Implies --bench; run only cold pp128/pp512/pp2048/pp32k + clone\n"
       << "  --serve                Start OpenAI-compatible HTTP server\n"
       << "  --self-test            Run lightweight offline unit self-checks (no model required)\n"
+      << "  --export-prompt <file>    Offline CPU-only native prompt export: render one chat request with the real\n"
+      << "                         parser/tokenizer and write prompt pieces/IDs JSON (no engine or model load)\n"
+      << "  --export-model <dir>     Model dir with config.json and tokenizer.json for --export-prompt\n"
+      << "  --export-out <path>      Output JSON path for --export-prompt\n"
+      << "  --export-day <YYYYMMDD>  Day for a dated frame export (default: today)\n"
       << "  --host <ip>            Server listen IP (default: 127.0.0.1)\n"
       << "  --port <port>          Server listen port (default: 8146)\n"
       << "  --alias <name>         Served model id (default: muse-glimmer-1.5)\n"
@@ -811,6 +821,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--bench-prefill-only") { opts.bench_prefill_only = true; opts.bench = true; }
     else if (arg == "--serve") opts.serve = true;
     else if (arg == "--self-test") opts.self_test = true;
+    else if (arg == "--export-prompt") opts.export_prompt_request = std::string(need_val(arg));
+    else if (arg == "--export-model") opts.export_prompt_model_dir = std::string(need_val(arg));
+    else if (arg == "--export-out") opts.export_prompt_out = std::string(need_val(arg));
+    else if (arg == "--export-day") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 10000101 || n > 99991231) { err = "invalid --export-day (expected YYYYMMDD)"; return false; }
+      opts.export_prompt_day = static_cast<int32_t>(n);
+    }
     else { err = "unknown argument: " + std::string(arg); return false; }
     if (!err.empty()) return false;
   }
@@ -841,7 +858,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   if (opts.bench && !opts.slots_set && opts.slots < 32) {
     opts.slots = 32;
   }
-  if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
+  if (!opts.export_prompt_request.empty() && (opts.export_prompt_model_dir.empty() || opts.export_prompt_out.empty())) { err = "--export-prompt requires --export-model and --export-out"; return false; }
+  if (opts.model_dir.empty() && !opts.self_test && opts.export_prompt_request.empty()) { err = "--model is required"; return false; }
   return true;
 }
 
@@ -3775,6 +3793,88 @@ std::vector<MuseDayPage> muse_day_pages(const kps::keel::TokenizerTable& tok, co
 
 MuseDayPage encode_muse_page(const kps::keel::TokenizerTable& tok, const ParsedChatRequest& req, int32_t day) {
   return muse_day_pages(tok, req, day, {}).front();
+}
+
+// Offline native prompt export for card222 intake: the SAME parse, render and RenderedPrompt
+// segmentation the serve uses, encoded once. Single user turn, no tools, strength 222 only.
+std::string native_prompt_export_json(const std::string& request_json,
+                                      const kps::keel::TokenizerTable& tok,
+                                      int32_t day,
+                                      const std::string& tokenizer_path,
+                                      const std::string& tokenizer_sha256) {
+  if (!tok.loaded || !tok.encode_ready) throw std::runtime_error("export requires a loaded, encode-ready tokenizer");
+  CliOptions opts{};
+  const ParsedChatRequest req = parse_openai_chat_request(request_json, opts, /*allow_images=*/false);
+  const auto strength = effort_to_strength(req.effort);
+  if (!strength || *strength != 222) throw std::runtime_error("native prompt export requires reasoning strength 222");
+  if (req.sampling.temperature != 1.0 || req.sampling.top_p != 0.95 || req.sampling.top_k != 64 || req.sampling.min_p != 0.0)
+    throw std::runtime_error("native prompt export requires sampling 1.0/0.95/64");
+  if (!req.images.empty() || !req.offered_tool_names.empty()) throw std::runtime_error("native prompt export is single-user, no-tools only");
+  const auto root = kps::serve::native_json_wire::object(request_json);
+  const auto mit = root.find("messages");
+  if (mit == root.end()) throw std::runtime_error("missing messages field");
+  if (const auto tools = root.find("tools"); tools != root.end() && tools->second != "null" && !kps::serve::native_json_wire::array(tools->second).empty())
+    throw std::runtime_error("native prompt export rejects tools");
+  size_t users = 0;
+  for (const auto mview : kps::serve::native_json_wire::array(mit->second)) {
+    const auto mobj = kps::serve::native_json_wire::object(mview);
+    const std::string role = mobj.count("role") ? kps::serve::native_json_wire::string(mobj.at("role")) : "";
+    if (role == "user") ++users;
+    else if (role == "assistant" || role == "tool") throw std::runtime_error("native prompt export is a single user turn only");
+    else if (role != "system" && role != "developer") throw std::runtime_error("unsupported message role: " + role);
+    if (const auto tc = mobj.find("tool_calls"); tc != mobj.end() && tc->second != "null")
+      throw std::runtime_error("native prompt export rejects tool_calls");
+    if (const auto cit = mobj.find("content"); cit != mobj.end() && !cit->second.empty() && cit->second.front() == '[') {
+      for (const auto part_v : kps::serve::native_json_wire::array(cit->second)) {
+        const auto pobj = kps::serve::native_json_wire::object(part_v);
+        if (pobj.count("type") && pobj.at("type") != "null") {
+          const std::string ptype = kps::serve::native_json_wire::string(pobj.at("type"));
+          if (ptype == "image_url" || ptype == "input_image" || ptype == "image")
+            throw std::runtime_error("native prompt export rejects images");
+        }
+      }
+    }
+  }
+  if (users != 1) throw std::runtime_error("native prompt export requires exactly one user message");
+  if (req.page.dated && day <= 0) throw std::runtime_error("native prompt export requires a day for a dated frame");
+  const auto encode_piece = [&](const kps::serve::RenderedPrompt& piece) {
+    std::vector<int32_t> ids;
+    for (const auto id : piece.encode(tok, /*add_special=*/false)) ids.push_back(static_cast<int32_t>(id));
+    return ids;
+  };
+  kps::serve::RenderedPrompt system = req.page.to_day;
+  if (req.page.dated) system.tmpl(muse_day_words(req.frame, day)).append(req.page.from_day);
+  const std::vector<int32_t> system_ids = encode_piece(system);
+  const std::vector<int32_t> opening_ids = encode_piece(req.page.opening);
+  const std::vector<int32_t> rest_ids = encode_piece(req.page.rest);
+  const MuseDayPage page = encode_muse_page(tok, req, req.page.dated ? day : 0);
+  std::vector<int32_t> ids = system_ids;
+  ids.insert(ids.end(), opening_ids.begin(), opening_ids.end());
+  ids.insert(ids.end(), rest_ids.begin(), rest_ids.end());
+  if (ids != page.toks) throw std::runtime_error("native prompt export pieces do not concatenate to the encoded page");
+  kps::serve::RenderedPrompt full;
+  full.append(system).append(req.page.opening).append(req.page.rest);
+  const std::string prompt_text = full.str();
+  const auto ids_json = [](const std::vector<int32_t>& v) {
+    std::string out = "[";
+    for (size_t i = 0; i < v.size(); ++i) { if (i) out += ","; out += std::to_string(v[i]); }
+    return out + "]";
+  };
+  std::ostringstream out;
+  out << "{\"format\":\"annul-native-prompt-export/1\",\"frame\":\"" << kps::serve::muse_frame_name(req.frame)
+      << "\",\"dated\":" << (req.page.dated ? "true" : "false") << ",\"day\":" << (req.page.dated ? std::to_string(day) : "null")
+      << ",\"strength\":222,\"sampling\":{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"min_p\":0.0,\"reasoning_strength\":222}"
+      << ",\"prompt_text\":\"" << json_escape(prompt_text) << "\",\"ids\":" << ids_json(ids)
+      << ",\"opening_end\":" << page.opening_end << ",\"pieces\":[{\"name\":\"system\",\"text\":\"" << json_escape(system.str())
+      << "\",\"ids\":" << ids_json(system_ids) << "},{\"name\":\"opening\",\"text\":\"" << json_escape(req.page.opening.str())
+      << "\",\"ids\":" << ids_json(opening_ids) << "},{\"name\":\"rest\",\"text\":\"" << json_escape(req.page.rest.str())
+      << "\",\"ids\":" << ids_json(rest_ids) << "}],\"source\":{\"exporter\":\"annul_muse_serve --export-prompt\",\"request_sha256\":\""
+      << kps::keel::gemma4::sha256_hex(request_json.data(), request_json.size()) << "\",\"prompt_text_sha256\":\""
+      << kps::keel::gemma4::sha256_hex(prompt_text.data(), prompt_text.size())
+      << "\"},\"tokenizer\":{\"path\":\"" << json_escape(tokenizer_path) << "\",\"sha256\":\"" << json_escape(tokenizer_sha256)
+      << "\",\"model\":\"" << json_escape(tok.model) << "\",\"pre\":\"" << json_escape(tok.pre)
+      << "\",\"loaded\":" << (tok.loaded ? "true" : "false") << ",\"encode_ready\":" << (tok.encode_ready ? "true" : "false") << "}}";
+  return out.str();
 }
 
 bool check_stop_hit(std::string& text, const std::vector<std::string>& stop_seqs) {
@@ -9747,6 +9847,53 @@ int run_self_test() {
 
 }  // namespace
 
+// CPU-only export door: reads the request and the real tokenizer, renders once, writes JSON.
+// Runs before any engine/model init in main().
+int run_export_prompt(const CliOptions& opts) {
+  const auto read_file = [](const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return !out.empty() || in.eof();
+  };
+  std::string request_json;
+  if (!read_file(opts.export_prompt_request, request_json)) {
+    std::cerr << "[annul_muse] export: cannot read request file: " << opts.export_prompt_request << "\n";
+    return 1;
+  }
+  const std::filesystem::path model_dir(opts.export_prompt_model_dir);
+  kps::keel::MuseGlimmerArchConfig arch;
+  if (std::filesystem::is_regular_file(model_dir / "config.json")) {
+    std::string config_json, terr;
+    if (!read_file(model_dir / "config.json", config_json) || !kps::keel::parse_muse_glimmer_config_json(config_json, arch, terr)) {
+      std::cerr << "[annul_muse] export: config.json failed: " << terr << "\n";
+      return 1;
+    }
+  }
+  const std::filesystem::path tok_path = model_dir / "tokenizer.json";
+  kps::keel::TokenizerTable tok;
+  std::string terr;
+  if (!kps::keel::load_muse_tokenizer_json(tok_path.string(), arch, tok, terr)) {
+    std::cerr << "[annul_muse] export: tokenizer load failed: " << terr << "\n";
+    return 1;
+  }
+  std::string tok_bytes;
+  const std::string tok_sha = read_file(tok_path, tok_bytes) ? kps::keel::gemma4::sha256_hex(tok_bytes.data(), tok_bytes.size()) : "unknown";
+  const int32_t day = opts.export_prompt_day >= 0 ? opts.export_prompt_day : muse_day_number(std::time(nullptr));
+  std::string exported;
+  try {
+    exported = native_prompt_export_json(request_json, tok, day, tok_path.string(), tok_sha);
+  } catch (const std::exception& e) {
+    std::cerr << "[annul_muse] export failed: " << e.what() << "\n";
+    return 1;
+  }
+  std::ofstream out(opts.export_prompt_out, std::ios::binary);
+  if (!out) { std::cerr << "[annul_muse] export: cannot write output: " << opts.export_prompt_out << "\n"; return 1; }
+  out << exported << '\n';
+  if (!out) { std::cerr << "[annul_muse] export: write failed: " << opts.export_prompt_out << "\n"; return 1; }
+  std::cerr << "[annul_muse] exported native prompt (CPU-only, no engine) -> " << opts.export_prompt_out << "\n";
+  return 0;
+}
 int main(int argc, char** argv) {
   CliOptions opts{};
   std::string err;
@@ -9757,6 +9904,7 @@ int main(int argc, char** argv) {
   }
   if (opts.show_help) { print_usage(argv[0]); return 0; }
   if (opts.self_test) { return run_self_test(); }
+  if (!opts.export_prompt_request.empty()) { return run_export_prompt(opts); }
 
   if (!opts.pack_had128s4_dir.empty()) {
     const auto t0 = std::chrono::steady_clock::now();
