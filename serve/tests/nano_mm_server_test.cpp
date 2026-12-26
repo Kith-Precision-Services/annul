@@ -3345,6 +3345,152 @@ void test_shared_prefix_batch_parity_and_caching() {
   std::filesystem::remove_all(tmp_dir);
   std::printf("[PASS] test_shared_prefix_batch_parity_and_caching\n");
 }
+void test_system15_short_thought_and_chat_generation() {
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_nano_system15_test";
+  const auto cfg = make_synth_mm_arch();
+  write_synth_mm_bundle(tmp_dir, cfg);
+  NanoMmServerConfig scfg;
+  scfg.model_path = tmp_dir.string();
+  scfg.model_alias = "kith-nano-v3-synth";
+  scfg.device = RequestedDevice::Cpu;
+  scfg.max_slots = 2;
+  scfg.max_ctx = 512;
+  scfg.default_loop_passes = 1;
+  NanoMmServer server(scfg);
+  std::string err;
+  assert(server.init(err));
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto decide = [&](const std::string& body) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body;
+    return server.handle_decide_request(std::move(req));
+  };
+  auto advise = [&](const std::string& body) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/advise";
+    req.body = body;
+    return server.handle_advise_request(std::move(req));
+  };
+
+  // (a) /v1/chat/completions generates >0 tokens (compute_logits=true prefill).
+  {
+    HttpRequest chat;
+    chat.method = "POST";
+    chat.target = "/v1/chat/completions";
+    chat.body = R"({"messages":[{"role":"user","content":"Hello world"}],"max_tokens":8})";
+    const auto r = server.handle_chat_request(std::move(chat));
+    assert(r.http_status == 200);
+    const auto j = parse_or_die(r.body);
+    const auto* usage = j.get("usage");
+    assert(usage && usage->get_i64("completion_tokens").value_or(0) > 0);
+    const auto* choices = j.get("choices")->as_array();
+    assert(choices && !choices->empty());
+    assert(!choices->at(0).get("message")->get_str("content").value_or("").empty());
+  }
+  {
+    HttpRequest chat;
+    chat.method = "POST";
+    chat.target = "/v1/chat/completions";
+    chat.body =
+        R"({"messages":[{"role":"user","content":"Hello world"}],"max_tokens":8,"return_logits":true})";
+    const auto r = server.handle_chat_request(std::move(chat));
+    assert(r.http_status == 200);
+    const auto j = parse_or_die(r.body);
+    assert(j.get("usage") && j.get("usage")->get_i64("completion_tokens").value_or(0) > 0);
+    assert(r.body.find("\"top_logits\":[") != std::string::npos);
+  }
+
+  // (c) think_tokens / think_margin validation -> 400.
+  const std::string base_q =
+      "{\"state\":\"Inspect\",\"questions\":{\"q\":{\"type\":\"choice\","
+      "\"criteria\":[\"a\",\"b\"]}}}";
+  auto with_think = [&](const std::string& suffix) {
+    // Insert think fields before the closing brace of the root object.
+    std::string body = base_q.substr(0, base_q.size() - 1);
+    body += suffix;
+    body += "}";
+    return body;
+  };
+  assert(decide(with_think(",\"think_tokens\":-1")).http_status == 400);
+  assert(decide(with_think(",\"think_tokens\":129")).http_status == 400);
+  assert(decide(with_think(",\"think_tokens\":2.5")).http_status == 400);
+  assert(decide(with_think(",\"think_margin\":1.5")).http_status == 400);
+  assert(decide(with_think(",\"think_margin\":-0.1")).http_status == 400);
+  assert(advise(with_think(",\"think_tokens\":-1")).http_status == 400);
+  {
+    HttpRequest sys1;
+    sys1.method = "POST";
+    sys1.target = "/v1/systemone";
+    sys1.body = R"({"state":"Pick.","think_tokens":129,"questions":{"q1":{"type":"choice","instructions":"Which?","criteria":{"alpha":"first","beta":"second"}}}})";
+    assert(server.handle_systemone_request(std::move(sys1)).http_status == 400);
+  }
+
+  // (b) think_tokens=0 parity: default and explicit 0 give identical probabilities.
+  {
+    const auto r_default = decide(base_q);
+    assert(r_default.http_status == 200);
+    const auto j_def = parse_or_die(r_default.body);
+    assert(j_def.get("usage") && j_def.get("usage")->get_i64("thought_tokens").value_or(-1) == 0);
+    const auto r_zero = decide(with_think(",\"think_tokens\":0,\"think_margin\":0.0"));
+    assert(r_zero.http_status == 200);
+    const auto j_zero = parse_or_die(r_zero.body);
+    assert(j_zero.get("usage") && j_zero.get("usage")->get_i64("thought_tokens").value_or(-1) == 0);
+    const auto* pa = j_def.get("answers")->get("q")->get("probabilities")->as_object();
+    const auto* pb = j_zero.get("answers")->get("q")->get("probabilities")->as_object();
+    assert(pa && pb);
+    for (const char* key : {"a", "b"}) {
+      assert(pa->count(key) && pb->count(key));
+      assert(pa->at(key).as_number() && pb->at(key).as_number());
+      assert(*pa->at(key).as_number() == *pb->at(key).as_number());
+    }
+  }
+
+  // (d) think_tokens>0 on a choice question: single-KV thought, then the 101
+  // choice_lm readout (margin 1.0 can never skip: softmax gap is always < 1).
+  {
+    const auto r = advise(
+        R"({"state":"Think first","questions":{"q":{"type":"choice","criteria":["a","b"]}},"think_tokens":4,"think_margin":1.0})" );
+    if (r.http_status != 200) std::fprintf(stderr, "think advise failed (%d): %s\n", r.http_status, r.body.c_str());
+    assert(r.http_status == 200);
+    const auto j = parse_or_die(r.body);
+    const auto* usage = j.get("usage");
+    assert(usage && usage->get_i64("thought_tokens").value_or(-1) >= 0);
+    assert(usage->get_i64("thought_tokens").value_or(0) <= 4);
+    const auto* q = j.get("answers")->get("q");
+    assert(q && q->get("thought") != nullptr);
+    assert(q->get_str("choice").value_or("") == "a" || q->get_str("choice").value_or("") == "b");
+    double sum = 0.0;
+    for (const auto& [k, pv] : *q->get("probabilities")->as_object()) {
+      assert(k == "a" || k == "b");
+      sum += pv.as_number() ? *pv.as_number() : 0.0;
+    }
+    assert(std::abs(sum - 1.0) < 0.01);
+  }
+  // Adaptive margin skip: a single option has a T=1 gap of exactly 1.0, so a
+  // margin of 0.5 must skip thinking entirely (0 thought tokens, no thought).
+  {
+    const auto r = advise(
+        R"({"state":"Only one","questions":{"q":{"type":"choice","criteria":["only"]}},"think_tokens":4,"think_margin":0.5})" );
+    assert(r.http_status == 200);
+    const auto j = parse_or_die(r.body);
+    assert(j.get("usage") && j.get("usage")->get_i64("thought_tokens").value_or(-1) == 0);
+    const auto* q = j.get("answers")->get("q");
+    assert(q && q->get("thought") == nullptr);
+    assert(q->get_str("choice").value_or("") == "only");
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+  std::printf("[PASS] test_system15_short_thought_and_chat_generation\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3368,6 +3514,7 @@ int main(int argc, char** argv) {
   run("wave2a_audio_event_sidecar", test_wave2a_audio_event_sidecar);
   run("systemone_and_decisions", test_systemone_and_decisions);
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
+  run("system15_short_thought_and_chat_generation", test_system15_short_thought_and_chat_generation);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

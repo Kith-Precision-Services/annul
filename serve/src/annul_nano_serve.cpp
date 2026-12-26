@@ -95,6 +95,8 @@ void print_usage(const char* argv0) {
       << "  --triggers <path>              Path to triggers.json substrate (outage/calm/journal)\n"
       << "  --score-trim-tilt <f64>        Optional score rubric tilt (default: bundle config)\n"
       << "  --abstain-threshold <f64>      Optional choice abstain threshold in [0.0, 1.0]\n"
+      << "  --think-tokens <N>             System-1.5 short-thought budget 0..128 (default: 0, fast path only)\n"
+      << "  --think-margin <f64>           Skip thinking when top1-top2 >= margin, in [0.0, 1.0] (default: 0.0)\n"
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
@@ -333,6 +335,24 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.srv.cubin_path = std::string(v);
+    } else if (arg == "--think-tokens") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 128) {
+        err = "invalid --think-tokens (expected 0..128): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_tokens = static_cast<int32_t>(n);
+    } else if (arg == "--think-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --think-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_margin = d;
     } else if (arg == "--require-auth-scope") {
       opts.srv.require_authenticated_scope = true;
     } else if (arg == "--scope-hmac-key") {
