@@ -6480,7 +6480,7 @@ class MuseScheduler {
               {opts_.spec_min_verify_nodes, opts_.pp_spec_max_conc},
               engine_.pp_stage_count());
           const bool df_crossover_allows = try_ss_tree_batch || spec_crossover.allow_tree_spec;
-          if (try_df_tree_batch && !df_crossover_allows) {
+          if ((try_df_tree_batch || try_ssar_tree_batch) && !df_crossover_allows) {
             spec_ar_crossover_steps_.fetch_add(1, std::memory_order_relaxed);
           }
           const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
@@ -6488,13 +6488,16 @@ class MuseScheduler {
           const int32_t fit_span = df_crossover_allows ? need_span : 1;
           // Keep the original per-stream row budget even when the cohort shrinks:
           // removing a peer must not silently widen verification or overrun context.
-          // When adaptive crossover routes a DFlash-2 wave to batched AR, still observe
-          // `fallback` under --dflash-resume-sampled so sampled waves keep DFlash-2 KV
-          // locked to `s.pos` and resume tree drafting immediately when concurrency drops.
+          // When adaptive crossover routes a DFlash-2 or SoloSpec-AR wave to batched AR,
+          // still observe `fallback` (under --dflash-resume-sampled for DFlash-2, or
+          // unconditionally for SoloSpec-AR) so sampled waves keep drafter KV locked to
+          // `s.pos` and resume tree drafting immediately when concurrency drops.
+          const bool observe_fallback =
+              (try_df_tree_batch && opts_.dflash_resume_sampled) || try_ssar_tree_batch;
           std::array<const SamplingConfig*, MuseTreeWave::kMaxWaveSlots> eligible{};
           const bool run_elig_scan =
               (df_crossover_allows && per_stream_nodes >= min_per_stream) ||
-              (try_df_tree_batch && opts_.dflash_resume_sampled);
+              observe_fallback;
           for (size_t b = 0; run_elig_scan && b < B; ++b) {
             const int32_t sid = active_sids[b];
             const auto& job = *slots_[static_cast<size_t>(sid)].job;
@@ -6509,7 +6512,7 @@ class MuseScheduler {
                 fits && job.constraint.may_draft()) {
               eligible[b] = &job.req.sampling;
             }
-            if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
+            if (observe_fallback) fallback.observe(job, fits);
           }
           const auto wave = plan_muse_tree_wave(active_sids,
               std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);

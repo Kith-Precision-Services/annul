@@ -353,7 +353,7 @@ struct MuseInitOptions {
   std::string solospec_ar_gguf_path;      // Optional SoloSpec-AR v2 (solospec_ar_v1) GGUF sidecar
   int32_t solospec_ar_depth = solospec_ar::kDefaultDraftDepth;      // 1..7 (default 7)
   float solospec_ar_early_stop = solospec_ar::kDefaultEarlyStop;    // GPU confidence early-stop cum prob (default 0.04, 0=off)
-  int32_t solospec_ar_deep_vocab = -1;    // 2-tier draft_head rows at d>=2 (-1=auto 8192 when V_d>=16384, 0=full V_d)
+  int32_t solospec_ar_deep_vocab = -1;    // 2-tier draft_head rows at d>=2 (-1=auto 8192 when V_d>=16384 && (!fitq2 || C>2), 0=full V_d)
   bool profile_phases = false;
   size_t kv_pool_bytes = 0;        // >0: explicit shared resident KV byte cap across all slots
   int64_t kv_pool_tokens = 0;      // >0: explicit shared Full-KV token budget across all slots
@@ -3030,8 +3030,8 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: capture_solospec_teacher_row is unsupported in PP mode";
       return false;
     }
-    if (opts_.kv_quant != tq_kv::VellumKvQuantMode::FP16) {
-      err = "MuseGlimmerEngine: teacher cache capture requires kv_quant=FP16";
+    if (!spec.draft_layers.empty() && opts_.kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+      err = "MuseGlimmerEngine: teacher cache capture with draft_layers requires kv_quant=FP16";
       return false;
     }
     if (slots_.empty()) {
@@ -3054,16 +3054,30 @@ class MuseGlimmerEngine {
     const int32_t n_draft = static_cast<int32_t>(spec.draft_layers.size());
     const int32_t k_keep = std::max(1, std::min(spec.top_k, V));
 
-    for (int32_t l : spec.tap_layers) {
+    for (int32_t i = 0; i < n_taps; ++i) {
+      const int32_t l = spec.tap_layers[static_cast<size_t>(i)];
       if (l < 0 || l >= arch_.n_layers) {
         err = "MuseGlimmerEngine: tap_layer out of [0, n_layers - 1]";
         return false;
       }
+      for (int32_t j = 0; j < i; ++j) {
+        if (spec.tap_layers[static_cast<size_t>(j)] == l) {
+          err = "MuseGlimmerEngine: duplicate tap_layer in MuseTeacherCaptureSpec";
+          return false;
+        }
+      }
     }
-    for (int32_t l : spec.draft_layers) {
+    for (int32_t i = 0; i < n_draft; ++i) {
+      const int32_t l = spec.draft_layers[static_cast<size_t>(i)];
       if (l < 0 || l >= arch_.n_layers) {
         err = "MuseGlimmerEngine: draft_layer out of [0, n_layers - 1]";
         return false;
+      }
+      for (int32_t j = 0; j < i; ++j) {
+        if (spec.draft_layers[static_cast<size_t>(j)] == l) {
+          err = "MuseGlimmerEngine: duplicate draft_layer in MuseTeacherCaptureSpec";
+          return false;
+        }
       }
     }
 
@@ -3072,7 +3086,10 @@ class MuseGlimmerEngine {
                           static_cast<size_t>(D) * sizeof(float);
       if (tc_tap_buf_.size < need) {
         gpu_free(tc_tap_buf_);
-        if (!gpu_alloc_device(align_up(need, 4096u), 2ull << 20, tc_tap_buf_, err)) return false;
+        if (!gpu_alloc_device(align_up(need, 4096u), 2ull << 20, tc_tap_buf_, err) ||
+            !gpu_zero(tc_tap_buf_, err)) {
+          return false;
+        }
       }
     }
 
@@ -3267,6 +3284,22 @@ class MuseGlimmerEngine {
       pos += chunk;
     }
     return true;
+  }
+#else
+  bool capture_solospec_teacher_row(
+      std::span<const int32_t> tokens,
+      int32_t p0,
+      int32_t n_pos,
+      const MuseTeacherCaptureSpec& spec,
+      MuseTeacherRowCapture& out,
+      std::string& err) {
+    (void)tokens;
+    (void)p0;
+    (void)n_pos;
+    (void)spec;
+    out = MuseTeacherRowCapture{};
+    err = "MuseGlimmerEngine: capture_solospec_teacher_row requires a GPU backend";
+    return false;
   }
 #endif
 
@@ -29527,7 +29560,7 @@ class MuseGlimmerEngine {
                       return kp.push_ptr(io_scratch_buf_.va + sc_.tok_off, err) &&
                              kp.push<int32_t>(total_M, err) &&
                              kp.push<int32_t>(V, err) &&
-                             kp.push<int32_t>(kLmHeadMaxForceIds, err) &&
+                             kp.push<int32_t>(static_cast<int32_t>(sl_max_force_ids_), err) &&
                              kp.push_ptr(sl_io_scratch_buf_.va + sl_force_ids_off_, err) &&
                              kp.push_ptr(sl_io_scratch_buf_.va + sl_force_cnt_off_, err);
                     }, err) ||
@@ -31385,8 +31418,9 @@ class MuseGlimmerEngine {
       return false;
     }
     for (int32_t d = 0; d < sched.n_depths; ++d) {
-      if (sched.input_width[d] < 1 || C * sched.input_width[d] > static_cast<int32_t>(kSsarMaxM)) {
-        err = "MuseGlimmerEngine: SoloSpec-AR schedule exceeds M <= 128 scratch budget";
+      if (sched.input_width[d] < 1 || C * sched.input_width[d] > static_cast<int32_t>(kSsarMaxM) ||
+          (C > 1 && sched.input_width[d] > 8)) {
+        err = "MuseGlimmerEngine: SoloSpec-AR schedule exceeds M <= 128 or batched gqa16 wg_stride <= 8 budget";
         return false;
       }
     }
@@ -31427,7 +31461,7 @@ class MuseGlimmerEngine {
     int32_t deep_vocab = 0;
     if (Vd > 0) {
       if (opts_.solospec_ar_deep_vocab < 0) {
-        if (Vd >= 16384) deep_vocab = solospec_ar::kDefaultDeepVocab;
+        if (Vd >= 16384 && (!ssar_has_fitq2_ || C > 2)) deep_vocab = solospec_ar::kDefaultDeepVocab;
       } else if (opts_.solospec_ar_deep_vocab > 0 && opts_.solospec_ar_deep_vocab < Vd) {
         deep_vocab = opts_.solospec_ar_deep_vocab;
       }
@@ -31814,7 +31848,7 @@ class MuseGlimmerEngine {
                           return kp.push_ptr(io_scratch_buf_.va + sc_.tok_off, err) &&
                                  kp.push<int32_t>(verify_M, err) &&
                                  kp.push<int32_t>(V, err) &&
-                                 kp.push<int32_t>(kLmHeadMaxForceIds, err) &&
+                                 kp.push<int32_t>(static_cast<int32_t>(sl_max_force_ids_), err) &&
                                  kp.push_ptr(sl_io_scratch_buf_.va + sl_force_ids_off_, err) &&
                                  kp.push_ptr(sl_io_scratch_buf_.va + sl_force_cnt_off_, err);
                         }, err);

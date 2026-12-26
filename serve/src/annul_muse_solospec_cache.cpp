@@ -2,11 +2,13 @@
 // Copyright 2026 KPS Authors
 //
 // Fast Had128S4 / Mix-A (FITQ2) teacher-cache dumper for Muse Glimmer 1.5 SoloSpec training.
-// Streams rows through MuseGlimmerEngine (exact served weights, FP16 KV,
-// exact softcapped full-vocab lm_head) and writes solospec_cache.safetensors + meta.json.
+// Streams rows through MuseGlimmerEngine (exact served weights, configurable KV quant/blendq,
+// prefill mode & loop compaction, and exact softcapped full-vocab lm_head) and writes
+// solospec_cache.safetensors + meta.json.
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -130,8 +132,11 @@ void write_int_vec_json(std::ostream& os, const std::vector<int32_t>& v) {
 void print_usage(std::ostream& os) {
   os << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL --out-dir DIR "
         "[--weight-format had128s4|mxfp4|mixa|fitq2] [--mixa-gguf FILE] "
+        "[--kv-quant fp16|tq4] [--kv-blendq SPEC] "
+        "[--prefill-mode exact|iu8|iu4] [--[no-]prefill-iu4] [--prefill-iu4-clip F] [--[no-]prefill-iu4-q8-oproj] "
         "[--loop-sidecar FILE] [--loop-passes N] [--loop-min-passes N] [--loop-exit-eps F] "
-        "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--unnormalized-topk] "
+        "[--[no-]loop-prefill-compact] "
+        "[--draft-layers 48-51|none] [--tap-layers 9,19,29,39,47] [--top-k 64] [--unnormalized-topk] "
         "[--tap-pre-window 0] [--max-ctx 8192] [--max-batch 512] [--max-logit-rows 128] "
         "[--max-rows 0] [--max-turn-tokens 0]\n";
 }
@@ -144,9 +149,17 @@ int main(int argc, char** argv) {
   std::string tap_spec = "9,19,29,39,47";
   std::string weight_fmt = "had128s4";
   bool weight_fmt_explicit = false;
+  std::string kv_quant_str = "fp16";
+  kps::keel::tq_kv::VellumKvQuantMode kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+  std::string kv_blendq = "off";
+  kps::keel::MusePrefillQuantMode prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
+  std::string prefill_mode_str = "exact";
+  float prefill_iu4_clip = 0.90f;
+  bool prefill_iu4_q8_oproj = false;
   int32_t loop_passes = 0;
   int32_t loop_min_passes = 2;
   float loop_exit_eps = 0.0f;
+  bool loop_prefill_compact = true;
   int32_t top_k = 64;
   bool unnormalized_topk = false;
   int32_t tap_pre_window = 0;
@@ -180,6 +193,53 @@ int main(int argc, char** argv) {
       weight_fmt_explicit = true;
     } else if (a == "--mixa-gguf" || a == "--fitq2-gguf" || a == "--gguf") {
       mixa_gguf_path = need(a == "--fitq2-gguf" ? "--fitq2-gguf" : (a == "--gguf" ? "--gguf" : "--mixa-gguf"));
+    } else if (a == "--kv-quant") {
+      kv_quant_str = need("--kv-quant");
+      if (kv_quant_str == "fp16") kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+      else if (kv_quant_str == "tq4") kv_quant = kps::keel::tq_kv::VellumKvQuantMode::TQ4;
+      else if (kv_quant_str == "tq8") {
+        std::cerr << "invalid --kv-quant: tq8 (expected fp16 or tq4; use --kv-quant tq4 --kv-blendq full-k=tq8 for TQ8 full keys)\n";
+        return 2;
+      } else {
+        std::cerr << "invalid --kv-quant: " << kv_quant_str << " (expected fp16 or tq4)\n";
+        return 2;
+      }
+    } else if (a == "--kv-blendq") {
+      kv_blendq = need("--kv-blendq");
+      bool dummy_swa = false;
+      std::vector<uint8_t> dummy_hi;
+      std::string berr;
+      if (!kps::keel::MuseGlimmerEngine::parse_kv_blendq_spec(kv_blendq, -1, dummy_swa, dummy_hi, berr)) {
+        std::cerr << berr << "\n";
+        return 2;
+      }
+    } else if (a == "--prefill-mode") {
+      prefill_mode_str = need("--prefill-mode");
+      if (prefill_mode_str == "exact") prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
+      else if (prefill_mode_str == "iu8" || prefill_mode_str == "iu8_g256") {
+        prefill_mode = kps::keel::MusePrefillQuantMode::Had128Iu8G256;
+      } else if (prefill_mode_str == "iu4") {
+        prefill_mode = kps::keel::MusePrefillQuantMode::Had128Iu4G128;
+      } else {
+        std::cerr << "invalid --prefill-mode: " << prefill_mode_str << " (expected exact, iu8, or iu4)\n";
+        return 2;
+      }
+    } else if (a == "--prefill-iu4") {
+      prefill_mode = kps::keel::MusePrefillQuantMode::Had128Iu4G128;
+      prefill_mode_str = "iu4";
+    } else if (a == "--no-prefill-iu4") {
+      prefill_mode = kps::keel::MusePrefillQuantMode::Exact;
+      prefill_mode_str = "exact";
+    } else if (a == "--prefill-iu4-clip") {
+      prefill_iu4_clip = std::stof(need("--prefill-iu4-clip"));
+      if (!std::isfinite(prefill_iu4_clip) || prefill_iu4_clip < 0.1f || prefill_iu4_clip > 1.0f) {
+        std::cerr << "invalid --prefill-iu4-clip (expected 0.1..1.0)\n";
+        return 2;
+      }
+    } else if (a == "--prefill-iu4-q8-oproj") {
+      prefill_iu4_q8_oproj = true;
+    } else if (a == "--no-prefill-iu4-q8-oproj") {
+      prefill_iu4_q8_oproj = false;
     } else if (a == "--loop-sidecar") {
       loop_sidecar_path = need("--loop-sidecar");
     } else if (a == "--loop-passes") {
@@ -188,6 +248,10 @@ int main(int argc, char** argv) {
       loop_min_passes = std::stoi(need("--loop-min-passes"));
     } else if (a == "--loop-exit-eps") {
       loop_exit_eps = std::stof(need("--loop-exit-eps"));
+    } else if (a == "--loop-prefill-compact") {
+      loop_prefill_compact = true;
+    } else if (a == "--no-loop-prefill-compact") {
+      loop_prefill_compact = false;
     }
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
     else if (a == "--unnormalized-topk") unnormalized_topk = true;
@@ -261,9 +325,15 @@ int main(int argc, char** argv) {
   }
   std::vector<int32_t> draft_layers =
       (draft_spec == "none" || draft_spec == "off") ? std::vector<int32_t>{} : parse_layer_spec(draft_spec);
-  std::vector<int32_t> tap_layers = parse_layer_spec(tap_spec);
+  std::vector<int32_t> tap_layers =
+      (tap_spec == "none" || tap_spec == "off") ? std::vector<int32_t>{} : parse_layer_spec(tap_spec);
   if (draft_layers.empty() && tap_layers.empty()) {
     std::cerr << "empty --draft-layers and --tap-layers\n";
+    return 2;
+  }
+  if (!draft_layers.empty() && kv_quant != kps::keel::tq_kv::VellumKvQuantMode::FP16) {
+    std::cerr << "--kv-quant " << kv_quant_str
+              << " requires --draft-layers none (raw FP16 draft-layer KV capture requires fp16)\n";
     return 2;
   }
 
@@ -321,7 +391,12 @@ int main(int argc, char** argv) {
   opts.max_slots = 1;
   opts.elastic_kv = false;
   opts.use_graphs = false;
-  opts.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+  opts.kv_quant = kv_quant;
+  opts.kv_blendq = kv_blendq;
+  opts.prefill_mode = prefill_mode;
+  opts.prefill_iu4 = (prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
+  opts.prefill_iu4_clip = prefill_iu4_clip;
+  opts.prefill_iu4_q8_oproj = prefill_iu4_q8_oproj;
   opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Off;
   opts.hsaco_path = hsaco_path;
   opts.weight_mode = weight_mode;
@@ -330,6 +405,7 @@ int main(int argc, char** argv) {
   opts.loop_passes = loop_passes;
   opts.loop_min_passes = loop_min_passes;
   opts.loop_exit_eps = loop_exit_eps;
+  opts.loop_prefill_compact = loop_prefill_compact;
 
   kps::keel::MuseGlimmerEngine engine;
   std::string err;
@@ -348,6 +424,10 @@ int main(int argc, char** argv) {
   std::cerr << " in " << load_s << "s; rows=" << rows.size()
             << " taps=" << tap_layers.size() << " draft=" << draft_layers.size()
             << " top_k=" << top_k
+            << " kv_quant=" << kv_quant_str
+            << " kv_blendq=" << kv_blendq
+            << " prefill=" << prefill_mode_str
+            << " loop_compact=" << (loop_prefill_compact ? "true" : "false")
             << " max_logit_rows=" << max_logit_rows
             << " unnormalized_topk=" << (unnormalized_topk ? "true" : "false") << "\n";
 

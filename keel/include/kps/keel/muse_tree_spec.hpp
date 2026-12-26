@@ -368,6 +368,8 @@ struct SoloSpecArDepthSchedule {
 //   C=1, V=64, D=7 -> input_width={1,8,8,8,8,8,8}, expand_count={8,8,8,8,8,8,15} (49 KV nodes, M<=8)
 //   C=1, V=64, D=6 -> input_width={1,8,8,10,10,10}, expand_count={8,8,10,10,10,17} (47 KV nodes, M<=10)
 //   C=1, V=64, D=5 -> input_width={1,6,12,16,16},   expand_count={6,12,16,16,13} (= 64)
+//   C=1, V=32, D=7 -> input_width={1,6,8,6,4,3,2},  expand_count={6,8,6,4,3,2,2} (= 32)
+//   C=1, V=32, D=6 -> input_width={1,6,8,8,4,3},    expand_count={6,8,8,4,3,2}   (= 32)
 //   C=1, V=32, D=5 -> input_width={1,4,8,8,6},      expand_count={4,8,8,6,5}     (= 32)
 //   C=2, V=32, D=7 -> input_width={1,4,6,6,6,4,3},  expand_count={4,6,6,6,4,3,2} (= 32/stream, M<=12)
 //   C=2, V=16, D=5 -> input_width={1,3,4,4,3},      expand_count={3,4,4,3,1}     (= 16/stream, M<=8)
@@ -414,6 +416,16 @@ MUSE_TREE_HD SoloSpecArDepthSchedule plan_ar_tree_schedule(
   if (n_streams == 1 && V == 64 && D == 5) {
     const int32_t e[5] = {6, 12, 16, 16, 13};
     assign(5, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 32 && D == 7) {
+    const int32_t e[7] = {6, 8, 6, 4, 3, 2, 2};
+    assign(7, e);
+    return s;
+  }
+  if (n_streams == 1 && V == 32 && D == 6) {
+    const int32_t e[6] = {6, 8, 8, 4, 3, 2};
+    assign(6, e);
     return s;
   }
   if (n_streams == 1 && V == 32 && D == 5) {

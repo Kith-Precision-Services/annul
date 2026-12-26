@@ -2156,6 +2156,136 @@ void test_non_post_prune_large_expand_and_small_bucket_cohorts() {
   std::printf("[SoloSpecAR] PASS: D=1/D=2/D=6 large final n_expand (>16) bounds safety & bucket=16 cohort ceiling\n");
 }
 
+void test_wide_front_v32_schedules_and_batched_invariants() {
+  // 1. Explicit wide-front (C=1, V=32, D=6) schedule: expand={6,8,8,4,3,2}, input={1,6,8,8,4,3}, total=32.
+  const auto s32_d6 = plan_ar_tree_schedule(1, 32, 6);
+  assert(s32_d6.n_depths == 6 && s32_d6.per_stream_nodes == 32);
+  const int32_t exp_in6[6] = {1, 6, 8, 8, 4, 3};
+  const int32_t exp_ex6[6] = {6, 8, 8, 4, 3, 2};
+  int32_t sum6 = 0;
+  for (int32_t d = 0; d < 6; ++d) {
+    assert(s32_d6.input_width[d] == exp_in6[d]);
+    assert(s32_d6.expand_count[d] == exp_ex6[d]);
+    assert(s32_d6.expand_count[d] <= kMuseArMaxWidthPerStream);
+    assert(s32_d6.input_width[d] <= kMuseArMaxDraftBatch);
+    sum6 += s32_d6.expand_count[d];
+  }
+  assert(1 + sum6 == 32);
+
+  // 2. Explicit wide-front (C=1, V=32, D=7) schedule: expand={6,8,6,4,3,2,2}, input={1,6,8,6,4,3,2}, total=32.
+  const auto s32_d7 = plan_ar_tree_schedule(1, 32, 7);
+  assert(s32_d7.n_depths == 7 && s32_d7.per_stream_nodes == 32);
+  const int32_t exp_in7[7] = {1, 6, 8, 6, 4, 3, 2};
+  const int32_t exp_ex7[7] = {6, 8, 6, 4, 3, 2, 2};
+  int32_t sum7 = 0;
+  for (int32_t d = 0; d < 7; ++d) {
+    assert(s32_d7.input_width[d] == exp_in7[d]);
+    assert(s32_d7.expand_count[d] == exp_ex7[d]);
+    assert(s32_d7.expand_count[d] <= kMuseArMaxWidthPerStream);
+    assert(s32_d7.input_width[d] <= kMuseArMaxDraftBatch);
+    sum7 += s32_d7.expand_count[d];
+  }
+  assert(1 + sum7 == 32);
+
+  // 3. End-to-end host tree expand verification for both wide-front V=32 D=6 and D=7 schedules.
+  for (int32_t req_d : {6, 7}) {
+    const auto sched = plan_ar_tree_schedule(1, 32, req_d);
+    constexpr int32_t Dm = 8;
+    constexpr int32_t K = 16;
+    constexpr int32_t V = 64;
+    MuseArTreeStateDev st{};
+    MuseTreeVerifyPlanDev vp{};
+    int32_t es_flag = 0;
+    int32_t alive_flag = 1;
+    std::vector<int32_t> tok_out(32, 0), rope_out(32, 0), kv_out(32, 0), tail_pos(32, 0);
+    std::vector<uint64_t> mask_out(32, 0ull);
+    for (int32_t d = 0; d < sched.n_depths; ++d) {
+      const int32_t m_in = sched.input_width[d];
+      const bool is_last = (d + 1 == sched.n_depths);
+      std::vector<float> h_draft(static_cast<size_t>(m_in * Dm), 0.25f);
+      std::vector<float> lq(static_cast<size_t>(m_in * K));
+      std::vector<int32_t> ids(static_cast<size_t>(m_in * K));
+      for (int32_t p = 0; p < m_in; ++p) {
+        for (int32_t k = 0; k < K; ++k) {
+          lq[static_cast<size_t>(p * K + k)] = -0.12f * static_cast<float>(k + 1) - 0.04f * static_cast<float>(p);
+          ids[static_cast<size_t>(p * K + k)] = (d * 13 + p * 5 + k + 1) % V;
+        }
+      }
+      const int32_t next_cap = is_last ? 1 : sched.expand_count[d];
+      std::vector<float> next_h(static_cast<size_t>(next_cap * Dm), 0.0f);
+      std::vector<int32_t> nt(static_cast<size_t>(next_cap), 0), nr(static_cast<size_t>(next_cap), 0), nk(static_cast<size_t>(next_cap), 0);
+      std::vector<uint64_t> nm(static_cast<size_t>(next_cap), 0ull);
+
+      MuseArTreeExpandArgs a{};
+      a.anchor_tok = 3;
+      a.base_pos = 16;
+      a.kv_pos_bias = -1;
+      a.depth = d;
+      a.m_in = m_in;
+      a.k_top = K;
+      a.n_expand = sched.expand_count[d];
+      a.max_nodes = 32;
+      a.slot_rows = 32;
+      a.hidden_dim = Dm;
+      a.vocab_size = V;
+      a.greedy = 1;
+      a.coupled_gumbel = 0;
+      a.early_stop_depth = -1;
+      a.write_verify_meta = kArExpandPostPrune | (is_last ? kArExpandWriteVerifySlots : 0);
+      a.post_prune_keep = std::max<int32_t>(a.n_expand, 31);
+      a.temperature = 1.0f;
+      a.edge_sigma = 1.0f;
+      a.top_p = 1.0f;
+      a.min_p = 0.0f;
+      a.gumbel_seed = 777ull + static_cast<uint64_t>(req_d);
+
+      ssar_ar_expand_step_host(
+          a, &st, lq.data(), ids.data(),
+          is_last ? nullptr : h_draft.data(),
+          is_last ? nullptr : next_h.data(),
+          is_last ? nullptr : nt.data(),
+          is_last ? nullptr : nr.data(),
+          is_last ? nullptr : nk.data(),
+          is_last ? nullptr : nm.data(),
+          tok_out.data(), rope_out.data(), kv_out.data(), mask_out.data(),
+          &vp, &es_flag, tail_pos.data(), &alive_flag);
+    }
+    assert(st.n_nodes == 32 && vp.n_nodes == 32);
+    MuseTreePlan plan{};
+    plan.n_nodes = vp.n_nodes;
+    plan.base_pos = 16;
+    for (int32_t u = 0; u < plan.n_nodes; ++u) {
+      plan.token_ids[u] = vp.token_ids[u];
+      plan.parent_idx[u] = vp.parent[u];
+    }
+    assert(plan.rebuild_metadata() && plan.validate());
+  }
+
+  // 4. Exhaustive C=1..64, V in {2,4,8,16,32,64}, D=1..7 invariants including C>1 input_width<=8.
+  for (int32_t C = 1; C <= kMuseMaxTreeStreams; ++C) {
+    for (int32_t V : {2, 4, 8, 16, 32, 64}) {
+      if (C > 1 && C * V > kMuseMaxVerifyRows) continue;
+      for (int32_t D = 1; D <= kMuseArMaxDepth; ++D) {
+        const auto sc = plan_ar_tree_schedule(C, V, D);
+        assert(sc.n_depths >= 1 && sc.n_depths <= D);
+        int32_t total = 1;
+        for (int32_t d = 0; d < sc.n_depths; ++d) {
+          assert(sc.input_width[d] >= 1);
+          assert(sc.input_width[d] <= kMuseArMaxWidthPerStream);
+          assert(C * sc.input_width[d] <= kMuseArMaxDraftBatch);
+          if (C > 1) assert(sc.input_width[d] <= 8);
+          if (d == 0) assert(sc.input_width[d] == 1);
+          else assert(sc.input_width[d] == sc.expand_count[d - 1]);
+          assert(sc.expand_count[d] >= 1);
+          total += sc.expand_count[d];
+        }
+        assert(total == sc.per_stream_nodes && total <= V);
+      }
+    }
+  }
+  std::printf("[SoloSpecAR] PASS: wide-front (C=1,V=32,D=6/7) schedules & exhaustive C>1 input_width<=8 invariants\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2172,6 +2302,7 @@ int main() {
   test_two_tier_draft_head_slice_parity();
   test_tail_pos_swa_window_and_fp16_kv_sizing();
   test_non_post_prune_large_expand_and_small_bucket_cohorts();
+  test_wide_front_v32_schedules_and_batched_invariants();
   std::printf("[SoloSpecAR] ALL TESTS PASSED\n");
   return 0;
 }
