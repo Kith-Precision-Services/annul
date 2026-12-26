@@ -541,10 +541,37 @@ void test_fair_chunked_prefill_policy() {
       assert(parse_cli(4, const_cast<char**>(good_args), o, cli_err) && o.dflash_draft_block == 6);
       const char* zero_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "0"};
       assert(parse_cli(4, const_cast<char**>(zero_args), o, cli_err) && o.dflash_draft_block == 0);
+      CliOptions tiles_def, tiles_off;
+      const char* def_args[] = {"annul_muse_serve", "--model", "m"};
+      const char* off_args[] = {"annul_muse_serve", "--model", "m", "--no-q8-tiles"};
+      assert(parse_cli(3, const_cast<char**>(def_args), tiles_def, cli_err) && tiles_def.q8_tiles);
+      assert(parse_cli(4, const_cast<char**>(off_args), tiles_off, cli_err) && !tiles_off.q8_tiles);
       const char* bad_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "1"};
       assert(!parse_cli(4, const_cast<char**>(bad_args), o, cli_err));
       const char* bad_hi[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "17"};
       assert(!parse_cli(4, const_cast<char**>(bad_hi), o, cli_err));
+    }
+
+    // --bench measures the loop the way it is served: a loaded loop sidecar
+    // defaults loop_exit_eps to 0.05. An explicit --loop-exit-eps (even 0)
+    // wins, and serving (no --bench) keeps the 0.0 default.
+    {
+      CliOptions o{};
+      std::string cli_err;
+      const char* bench_args[] = {"annul_muse_serve", "--self-test", "--bench", "--loop-sidecar", "loop.safetensors"};
+      assert(parse_cli(5, const_cast<char**>(bench_args), o, cli_err) && o.bench &&
+             o.loop_exit_eps == 0.05);
+      const char* bench_zero[] = {"annul_muse_serve", "--self-test", "--bench", "--loop-sidecar",
+                                  "loop.safetensors", "--loop-exit-eps", "0"};
+      assert(parse_cli(7, const_cast<char**>(bench_zero), o, cli_err) && o.loop_exit_eps == 0.0);
+      CliOptions serve_o{};
+      const char* serve_args[] = {"annul_muse_serve", "--self-test", "--loop-sidecar", "loop.safetensors"};
+      assert(parse_cli(4, const_cast<char**>(serve_args), serve_o, cli_err) && !serve_o.bench &&
+             serve_o.loop_exit_eps == 0.0);
+      CliOptions no_sidecar_o{};
+      const char* bench_no_sidecar[] = {"annul_muse_serve", "--self-test", "--bench"};
+      assert(parse_cli(3, const_cast<char**>(bench_no_sidecar), no_sidecar_o, cli_err) &&
+             no_sidecar_o.bench && no_sidecar_o.loop_exit_eps == 0.0);
     }
 
     // Solo warm with no active decode still runs 4-step fast path; active decode ALWAYS caps at 1 step.

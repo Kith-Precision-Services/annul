@@ -133,6 +133,7 @@ struct CliOptions {
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
   double loop_exit_eps{0.0};
+  bool loop_exit_eps_set{false};
   int32_t loop_min_passes{2};
   bool loop_tree_root_only{true};
   bool loop_prefill_compact{true};
@@ -154,6 +155,7 @@ struct CliOptions {
   kps::keel::MuseEmbedOffloadMode embed_offload{kps::keel::MuseEmbedOffloadMode::Auto};
   double prefill_iu4_clip{0.90};
   bool prefill_iu4_q8_oproj{false};
+  bool q8_tiles{true};
   int32_t prefix_snapshots{0};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
@@ -206,7 +208,7 @@ void print_usage(const char* argv0) {
       << "  --dflash-draft <N>     DFlash-2 draft tokens per step (1..15, default: 15)\n"
       << "  --dflash-tree-nodes <N> DFlash-2 GPU tree verify budget 0..64 (0=linear legacy, default: 64)\n"
       << "  --dflash-swa-window <W> DFlash-2 SWA context window (alias: --dflash-swa-cap; 0=cfg default)\n"
-      << "  --dflash-draft-block <N> Compact DFlash-2 draft block for C>=2 (0=full block_size, 2..16)\n"
+      << "  --dflash-draft-block <N> Compact DFlash-2 draft block for C>=2 with V_b<16 (0=full block_size, 2..16; wide buckets ignore it)\n"
       << "  --dflash-kv-quant <m>  DFlash-2 context KV format: fp16|tq4 (default: fp16)\n"
       << "  --assistant-fitq2-gguf <p> Optional companion FTQ2 GGUF overlay for DFlash-2 weights\n"
       << "  --solospec-tree-nodes <N> SoloSpec GPU tree verify budget 0..64 (0=legacy V<=16, default: 64)\n"
@@ -242,6 +244,7 @@ void print_usage(const char* argv0) {
       << "  --keep-bf16-o-proj <s> Keep target o_proj in BF16 for layer spec (e.g. 48-51)\n"
       << "  --lora <path>[:scale]  Runtime FP32 LoRA overlay (repeatable; adapter dir or safetensors, default scale 1.0)\n"
       << "  --kv-quant <tq4|fp16>  KV cache quantization mode (default: tq4, House TurboQuant FWHT-128)\n"
+      << "  --no-q8-tiles          AMD: keep Q8 layer weights row-major and k/v unsplit (default: tiled when kernels and shapes allow)\n"
       << "  --kv-blendq <spec>     Selective KV promotion: off|swa-f16|global-early|balanced|full-k=tq8|full:<list> (default: off)\n"
       << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
@@ -574,6 +577,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.loop_exit_eps = f;
+      opts.loop_exit_eps_set = true;
     } else if (arg == "--loop-min-passes") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 1 || n > 16) {
@@ -698,6 +702,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_iu4_clip = f;
+    } else if (arg == "--q8-tiles") {
+      opts.q8_tiles = true;
+    } else if (arg == "--no-q8-tiles") {
+      opts.q8_tiles = false;
     } else if (arg == "--prefill-iu4-q8-oproj") {
       opts.prefill_iu4_q8_oproj = true;
     } else if (arg == "--no-prefill-iu4-q8-oproj") {
@@ -794,6 +802,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   if (opts.bench && !opts.slots_set && opts.slots < 32) {
     opts.slots = 32;
+  }
+  if (opts.bench && !opts.loop_exit_eps_set && !opts.loop_sidecar_path.empty()) {
+    // Bench must measure the loop the way it is served: live units pass 0.05.
+    // An explicit --loop-exit-eps (even 0) still wins, and serving is unchanged.
+    opts.loop_exit_eps = 0.05;
   }
   if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
   return true;
@@ -7334,6 +7347,12 @@ int run_benchmark(
             << " solospec_refine=" << engine.solospec_refine_passes()
             << "(K=" << engine.solospec_refine_carry_k() << ")"
             << "\n\n";
+  std::cout << "loop: exit_eps=" << opts.loop_exit_eps
+            << " min_passes=" << opts.loop_min_passes
+            << " max_passes=" << opts.loop_passes
+            << " dflash_tree_nodes=" << opts.dflash_tree_nodes
+            << " verify_bucket="
+            << kps::keel::muse_tree::verify_bucket_for_nodes(opts.dflash_tree_nodes) << "\n\n";
 
   // 1. Prefill benchmarks: pp128, pp512, pp2048, pp32k
   for (int32_t pp : {128, 512, 2048, 32768}) {
@@ -7355,6 +7374,7 @@ int run_benchmark(
               << tps << " tok/s  (" << ms << " ms, next_tok=" << first_tok
               << ", kv_res=" << ((ms_mem.kv_full_resident_bytes + ms_mem.kv_swa_resident_bytes) / (1024.0 * 1024.0))
               << " MiB)\n";
+    engine.kprof_dump("pp" + pp_lbl);
     if (opts.bench_profile) {
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
@@ -7395,6 +7415,7 @@ int run_benchmark(
               << b1_tps << " agg tok/s  (" << b1_tps << " tok/s/slot, "
               << ms << " ms, " << (ms / n_gen) << " ms/tok)  ["
               << (meets_floor ? "OK" : "BELOW_FLOOR") << "]\n";
+    engine.kprof_dump("tg64");
     if (opts.bench_profile) {
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
@@ -7430,6 +7451,7 @@ int run_benchmark(
       std::cerr << "verify M=16 warmup failed: " << err << "\n";
       return 1;
     }
+    engine.kprof_reset();
     const int32_t v_iters = 8;
     const auto tv0 = std::chrono::steady_clock::now();
     for (int32_t it = 0; it < v_iters; ++it) {
@@ -7443,6 +7465,7 @@ int run_benchmark(
     std::cout << "  verify M=16 : " << std::fixed << std::setprecision(2)
               << per_step << " ms/step  (ceiling=" << (1000.0 * 16.0 / std::max(1e-3, per_step))
               << " tok/s @ 16/step)\n";
+    engine.kprof_dump("verify M=16 x" + std::to_string(v_iters));
     if (opts.bench_profile) {
       const auto pt = engine.last_phase_timings();
       std::cout << "    phases    : attn=" << pt.attn_ms << "ms mlp=" << pt.mlp_ms
@@ -7541,6 +7564,7 @@ int run_benchmark(
             for (int32_t t : outs[0].committed_tokens) stream_first_seq.push_back(t);
           }
         }
+        engine.kprof_reset();
         int32_t steps = 0, total_toks = 0, total_acc = 0, total_prop = 0;
         double d_sum = 0.0, v_sum = 0.0;
         const auto tb0 = std::chrono::steady_clock::now();
@@ -7576,6 +7600,7 @@ int run_benchmark(
                   << (ms / std::max(1, steps)) << " ms/step, mean_tok/step=" << mean_acc
                   << ", acc=" << (100.0 * total_acc / std::max(1, total_prop)) << "%"
                   << ", d=" << (d_sum / std::max(1, steps)) << "ms, v=" << (v_sum / std::max(1, steps)) << "ms)\n";
+        engine.kprof_dump(std::string(arm.name) + " C=" + std::to_string(C) + " steps=" + std::to_string(steps));
         if (C == 1 && arm.temp <= 1e-6 && !base_greedy_seq.empty()) {
           size_t n_cmp = std::min(base_greedy_seq.size(), stream_first_seq.size());
           size_t matched = 0;
@@ -7937,7 +7962,7 @@ int run_benchmark(
   // 3. Multi-slot batched decode (B=2, 4, 8, 16, 28, 32, 48, 64, 96 up to opts.slots)
   for (int32_t B : {2, 4, 8, 16, 28, 32, 48, 64, 96}) {
     if (B > opts.slots) continue;
-    engine.ze_kprof_reset();
+    engine.kprof_reset();
     engine.reset_all_slots();
     std::vector<int32_t> sids(static_cast<size_t>(B));
     std::vector<int32_t> toks(static_cast<size_t>(B));
@@ -7972,7 +7997,7 @@ int run_benchmark(
       toks = out_am;
     }
     if (B == 16 || B == 32 || B == 48 || B == 64) {
-      engine.ze_kprof_dump("tg32 B=" + std::to_string(B));
+      engine.kprof_dump("tg32 B=" + std::to_string(B));
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const double agg = (ms > 0.0) ? (1000.0 * (steps * B) / ms) : 0.0;
@@ -9726,6 +9751,7 @@ int main(int argc, char** argv) {
   init_opts.prefill_iu4 = (opts.prefill_mode == kps::keel::MusePrefillQuantMode::Had128Iu4G128);
   init_opts.prefill_iu4_clip = static_cast<float>(opts.prefill_iu4_clip);
   init_opts.prefill_iu4_q8_oproj = opts.prefill_iu4_q8_oproj;
+  init_opts.q8_tiles = opts.q8_tiles && opts.runtime_loras.empty() && opts.solospec_adapter_path.empty();
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
@@ -9877,6 +9903,7 @@ int main(int argc, char** argv) {
             << " layers=" << engine.arch().n_layers << " weights=" << (ms.weight_bytes / (1024.0 * 1024.0 * 1024.0))
             << "GiB slots=" << opts.slots << " ctx=" << opts.ctx
             << " elastic_kv=" << (opts.elastic_kv ? "on" : "off")
+            << " q8_tiles=" << (engine.q8_tiles_active() ? "on" : "off")
             << " kv_reserved=" << (ms.kv_reserved_bytes / (1024.0 * 1024.0)) << "MiB"
             << " kv_resident=" << ((ms.kv_full_resident_bytes + ms.kv_swa_resident_bytes) / (1024.0 * 1024.0)) << "MiB"
             << " kv_pool_limit=" << (ms.kv_pool_limit_bytes / (1024.0 * 1024.0)) << "MiB"

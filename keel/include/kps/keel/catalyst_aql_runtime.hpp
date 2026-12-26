@@ -26,10 +26,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -505,6 +508,7 @@ struct KfdRuntimeConfig {
   uint32_t queue_priority = 7;
   uint32_t queue_percentage = kfd::kMaxQueuePercentage;
   bool enable_profiling = false;
+  bool kprof = false;
   bool probe_ext_coherent = true;
   bool prefer_ext_coherent = false;
   bool doorbell_write_index_minus_one = true;
@@ -787,6 +791,39 @@ class KfdRuntime {
   [[nodiscard]] uint64_t last_dispatch_duration_ticks() const noexcept {
     if (!batch_signal_ || batch_signal_->end_ts < batch_signal_->start_ts) return 0;
     return batch_signal_->end_ts - batch_signal_->start_ts;
+  }
+  // Per-kernel host-timed profile (ANNUL_AQL_KPROF=1). Each dispatch is submitted and waited on
+  // alone, so every call carries one submit+wait round trip; the smallest row shows that floor.
+  [[nodiscard]] bool kprof_enabled() const noexcept { return cfg_.kprof; }
+  void kprof_record(const std::string& name, double us) {
+    auto& st = kprof_stats_[name];
+    ++st.calls;
+    st.us += us;
+  }
+  void kprof_reset() noexcept { kprof_stats_.clear(); }
+  void kprof_dump_and_reset(std::string_view label) {
+    if (kprof_stats_.empty()) return;
+    std::vector<std::pair<std::string, KprofStat>> rows(kprof_stats_.begin(), kprof_stats_.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+    double total = 0.0, floor_us = std::numeric_limits<double>::infinity();
+    uint64_t calls = 0;
+    for (const auto& r : rows) {
+      total += r.second.us;
+      calls += r.second.calls;
+      floor_us = std::min(floor_us, r.second.us / static_cast<double>(r.second.calls));
+    }
+    std::fprintf(stderr, "\n[catalyst-aql kprof] %.*s (sum=%.3f ms, dispatches=%llu, floor=%.1f us/call)\n",
+                 static_cast<int>(label.size()), label.data(), 1e-3 * total,
+                 static_cast<unsigned long long>(calls), floor_us);
+    for (size_t i = 0; i < std::min<size_t>(rows.size(), 40u); ++i) {
+      const auto& [name, st] = rows[i];
+      std::fprintf(stderr, "  %5.1f%%  %9.3f ms  %6llu x  avg=%8.2f us  %s\n",
+                   100.0 * st.us / std::max(1e-9, total), 1e-3 * st.us,
+                   static_cast<unsigned long long>(st.calls), st.us / static_cast<double>(st.calls), name.c_str());
+    }
+    std::fflush(stderr);
+    kprof_reset();
   }
   [[nodiscard]] const KfdBuffer& cwsr_buffer() const noexcept { return cwsr_buf_; }
   [[nodiscard]] const KfdBuffer& ring_buffer() const noexcept { return ring_buf_; }
@@ -1917,6 +1954,11 @@ class KfdRuntime {
     }
   }
 
+  struct KprofStat {
+    uint64_t calls = 0;
+    double us = 0.0;
+  };
+  std::map<std::string, KprofStat> kprof_stats_;
   KfdRuntimeConfig cfg_{};
   KfdSyscallOps ops_{};
 

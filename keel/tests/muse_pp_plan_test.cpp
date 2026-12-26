@@ -2,7 +2,9 @@
 // Copyright (c) 2026 KPS / Annul Contributors
 
 #include "kps/keel/muse_pp_ipc.hpp"
+#include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
+#include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 
 #include <atomic>
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -826,6 +829,71 @@ int main() {
     static_assert((pp_flag::kAsyncPpPrefillOut & pp_flag::kAsyncPpPrefillIn) == 0u);
   }
 
+    // DFlash-2 effective draft block: the compact clamp only bites for C>=2
+    // with a narrow verify bucket (V_b < 16). C==1 always takes the full
+    // block; wide buckets ignore the option exactly as option==0; V_b<16
+    // keeps the pack / non-pack defaults when the option is 0.
+    using kps::keel::muse_tree::dflash2_effective_draft_block;
+    constexpr int32_t kFull = 16;
+    for (bool pack : {false, true}) {
+      for (int32_t opt : {0, 6, 16}) {
+        assert(dflash2_effective_draft_block(1, 8, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(1, 64, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 16, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 32, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 64, kFull, opt, pack) == kFull);
+      }
+      // V_b=8: max_eff_blk=8.
+      assert(dflash2_effective_draft_block(2, 8, kFull, 0, pack) == (pack ? 8 : kFull));
+      assert(dflash2_effective_draft_block(2, 8, kFull, 6, pack) == 6);
+      assert(dflash2_effective_draft_block(2, 8, kFull, 16, pack) == 8);
+      // V_b=15: max_eff_blk=15.
+      assert(dflash2_effective_draft_block(2, 15, kFull, 0, pack) == (pack ? 15 : kFull));
+      assert(dflash2_effective_draft_block(2, 15, kFull, 6, pack) == 6);
+      assert(dflash2_effective_draft_block(2, 15, kFull, 16, pack) == 15);
+    }
+
+  // Kernel lookup: a missing kernel is missing. It never resolves to a relative with a longer name.
+  {
+    using kps::keel::kernel_name_is;
+    assert(kernel_name_is("k_muse_q8_0_wmma32", "k_muse_q8_0_wmma32"));
+    assert(kernel_name_is("k_muse_q8_0_wmma32.kd", "k_muse_q8_0_wmma32"));
+    assert(kernel_name_is("_ZN3kps4keel14hearth_kernels19k_hearth_argmax_f32EPKfPiii", "k_hearth_argmax_f32"));
+    assert(kernel_name_is("_ZN3kps4keel14hearth_kernels20k_hearth_q8_0_wmma64EPKhPKtiPKfS5_Pfiiii", "k_hearth_q8_0_wmma64"));
+    assert(!kernel_name_is("k_muse_q8_0_wmma32_int8", "k_muse_q8_0_wmma32"));
+    assert(!kernel_name_is("k_muse_lm_head_2b_score_batch_m64_ks8", "k_muse_lm_head_2b_score_batch_m64"));
+    assert(!kernel_name_is("xk_muse_q8_0_wmma32", "k_muse_q8_0_wmma32"));
+    assert(!kernel_name_is("_ZN3kps4keel25k_hearth_argmax_f32_wideEPKf", "k_hearth_argmax_f32"));
+    assert(!kernel_name_is("_ZN3kps4keel119k_hearth_argmax_f32E", "k_hearth_argmax_f32"));
+    assert(!kernel_name_is("", "k") && !kernel_name_is("k", "") && !kernel_name_is("_Z", "k"));
+  }
+  // Q8 tiles: the loader and the kernels share one address rule. Every weight byte must land in its own
+  // place, and a workgroup's 64 rows must be one contiguous run per 128-byte step.
+  {
+    namespace q8 = kps::keel::muse_q8;
+    for (const auto& [rows, cols] : {std::pair<int32_t, int32_t>{6656, 4096}, {512, 6656}, {256, 6656}, {64, 128}, {192, 640}}) {
+      assert(q8::fits_tiles(rows, cols));
+      std::vector<uint8_t> seen(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0u);
+      for (int32_t r = 0; r < rows; ++r) {
+        for (int32_t c = 0; c < cols; ++c) {
+          const size_t at = q8::tile_row_offset(r, cols) + q8::tile_col_offset(c);
+          assert(at < seen.size() && seen[at] == 0u);
+          seen[at] = 1u;
+        }
+      }
+    }
+    for (int32_t r = 1; r < 64; ++r) {
+      assert(q8::tile_row_offset(r, 4096) - q8::tile_row_offset(r - 1, 4096) == 128u);
+    }
+    // A fused k/v matrix is also read as two halves: the second half must start where a slice expects it.
+    assert(q8::tile_row_offset(256, 6656) == size_t{256} * 6656u);
+    assert(!q8::fits_tiles(6656, 4000) && !q8::fits_tiles(100, 4096) && !q8::fits_tiles(32, 6656) && !q8::fits_tiles(0, 128));
+    // Splits: enough workgroups, even slices, never past the cap.
+    assert(q8::k_splits(6656, 8, 96, 13) == 13);   // 52 steps -> 13 slices of 4
+    assert(q8::k_splits(6656, 32, 96, 13) == 4);   // 3 would be uneven
+    assert(q8::k_splits(6656, 8, 96, 5) == 5);     // scratch allows only 5
+    assert(q8::k_splits(6656, 96, 96, 13) == 1 && q8::k_splits(6656, 8, 96, 0) == 1);
+  }
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;
