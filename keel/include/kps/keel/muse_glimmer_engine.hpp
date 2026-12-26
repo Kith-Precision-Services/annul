@@ -8032,7 +8032,7 @@ class MuseGlimmerEngine {
     const size_t qkvg_dim = 2u * qdim + 2u * kvdim;
     const size_t max_act = std::max({D, H, qdim});
     const size_t flash_heads =
-        static_cast<size_t>(std::max<int32_t>(kFlashSplitSlots, 64 * kMuseVerifyKvSplits)) *
+        static_cast<size_t>(kFlashVerifySplitSlots) *
         static_cast<size_t>(arch.n_heads);
     size_t scratch_b =
         M * (sizeof(int32_t) + 3u * D * sizeof(float) + 2u * max_act * sizeof(uint16_t) +
@@ -12923,10 +12923,10 @@ class MuseGlimmerEngine {
     sc_.soft_prob_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, probabilities);
     sc_.soft_cnt_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, counts);
     carve_io(M * sizeof(int32_t), sc_.argmax_off);
-    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashSplitSlots (512);
-    // full-tree verify partials need 64 * kMuseVerifyKvSplits slots.
+    // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashVerifySplitSlots
+    // (covers M<=64 at kMuseVerifyKvSplits, M<=128 up to 16 splits, and M<=256 up to 8 splits).
     const size_t flash_heads =
-        static_cast<size_t>(std::max<int32_t>(kFlashSplitSlots, 64 * kMuseVerifyKvSplits)) *
+        static_cast<size_t>(kFlashVerifySplitSlots) *
         static_cast<size_t>(arch_.n_heads);
     carve(flash_heads * static_cast<size_t>(arch_.head_dim) * sizeof(float), sc_.flash_o_off);
     carve(flash_heads * sizeof(float), sc_.flash_m_off);
@@ -20659,19 +20659,26 @@ class MuseGlimmerEngine {
       while (p2 < runtime_n_splits && p2 * 2 <= cap_splits) p2 *= 2;
       n_splits_launch = std::min(cap_splits, std::max(p2, runtime_n_splits));
     }
-    int32_t full_tree_n_splits = n_splits_launch;
-    if (kMuseVerifyKvSplits > 4 && use_shared_tree64 && M <= 64 && max_possible_seq >= 8192) {
-      if (M <= 32) {
-        // M<=32 launches <=8 WGs/split (gx=2, gy<=4); 8..16 splits fill all 40 CUs
-        // while keeping split-K partial traffic small (~0.5..1 ms across 13 full layers).
-        const int32_t want = (max_possible_seq >= 32768) ? 16 : 8;
-        full_tree_n_splits = std::min<int32_t>(kMuseVerifyKvSplits, want);
-      } else if (max_possible_seq >= 16384) {
-        // M=64 launches 16-32 WGs/split; 8 splits saturate 24-40 CUs across 16k..64k+ while
-        // keeping split-K partial traffic small (~0.5 ms across full layers).
-        full_tree_n_splits = std::min<int32_t>(kMuseVerifyKvSplits, 8);
-      }
-    }
+    const int32_t full_tree_stream_rows =
+        (is_batched && prepopulated_gpu_tree && fused_verify != nullptr &&
+         fused_verify->per_stream_rows > 0)
+            ? fused_verify->per_stream_rows
+            : M;
+    const int32_t full_tree_n_splits =
+        use_shared_tree64
+            ? muse_tree::compute_full_tree_verify_n_splits(muse_tree::FullTreeSplitParams{
+                  .M = M,
+                  .stream_rows = full_tree_stream_rows,
+                  .wg_stride = tree_wg_stride,
+                  .n_kv_heads = arch_.n_kv_heads,
+                  .max_possible_seq = max_possible_seq,
+                  .base_splits = n_splits_launch,
+                  .verify_kv_splits = kMuseVerifyKvSplits,
+                  .workspace_slots = kFlashVerifySplitSlots,
+                  .compute_units = gpu_compute_units(),
+                  .wgs_per_cu = tree_shared_wgs_per_cu(base_tq4, blendq_full_k_tq8_),
+              })
+            : n_splits_launch;
 
     // Populate graph_meta_buf_ whenever unified tree/meta kernels are active.
     // When prepopulated_gpu_tree is true, n_splits was uploaded prior to Stage 1
@@ -29751,13 +29758,45 @@ class MuseGlimmerEngine {
         (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
         (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE) || \
         (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
-    static constexpr int32_t kMuseVerifyKvSplits = 16;
+    static constexpr int32_t kMuseVerifyKvSplits = 64;
   #else
     static constexpr int32_t kMuseVerifyKvSplits = 4;
   #endif
     static_assert(kMuseVerifyKvSplits == 4 || kMuseVerifyKvSplits == 8 || kMuseVerifyKvSplits == 16 ||
                       kMuseVerifyKvSplits == 32 || kMuseVerifyKvSplits == 64,
                   "ANNUL_MUSE_VERIFY_KV_SPLITS must be 4, 8, 16, 32 or 64");
+  static constexpr int32_t kFlashVerifySplitSlots =
+      muse_tree::flash_verify_split_slots(kFlashSplitSlots, kMuseVerifyKvSplits);
+
+  [[nodiscard]] int32_t gpu_compute_units() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return kfd_ ? static_cast<int32_t>(kfd_->node().compute_units()) : 0;
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    return cuda_ ? static_cast<int32_t>(cuda_->sm_count()) : 0;
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    if (!ze_) return 0;
+    const auto& di = ze_->device_info();
+    return static_cast<int32_t>(di.num_slices * di.num_subslices_per_slice);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return metal_ ? metal_->compute_units() : 0;
+#else
+    return 0;
+#endif
+  }
+
+  [[nodiscard]] int32_t tree_shared_wgs_per_cu(bool tq4, bool k_tq8) const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const GpuKernelInfo* sh_k =
+        tq4 ? (k_tq8 ? k_.gqa16_tree_shared_tq8k : k_.gqa16_tree_shared_tq4)
+            : k_.gqa16_tree_shared;
+    // RDNA3/4 256-thread WGs fit 2 resident WGs/CU at <=192 VGPRs, 1 WG/CU above.
+    return (sh_k != nullptr && sh_k->vgpr_count > 0u && sh_k->vgpr_count <= 192u) ? 2 : 1;
+#else
+    (void)tq4;
+    (void)k_tq8;
+    return 1;
+#endif
+  }
 
   struct ScratchOffsets {
     size_t tok_off = 0, h_off = 0, norm_f32_off = 0;

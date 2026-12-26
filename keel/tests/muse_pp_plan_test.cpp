@@ -824,6 +824,81 @@ int main() {
     static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kPrepopulatedTreeMeta) == 0u);
     static_assert((pp_flag::kAsyncPpPrefillIn & pp_flag::kPiggybackReadEmbed) == 0u);
     static_assert((pp_flag::kAsyncPpPrefillOut & pp_flag::kAsyncPpPrefillIn) == 0u);
+
+    // Topology-aware full-tree Split-K planner & workspace sizing (M=1..256, zero workspace OOB).
+    {
+      using namespace kps::keel::muse_tree;
+      static_assert(flash_verify_split_slots(512, 4) == 512);
+      static_assert(flash_verify_split_slots(512, 8) == 1024);
+      static_assert(flash_verify_split_slots(512, 16) == 2048);
+      static_assert(flash_verify_split_slots(512, 32) == 2048);
+      static_assert(flash_verify_split_slots(512, 64) == 2048);
+
+      constexpr int32_t kWs64 = flash_verify_split_slots(512, 64);
+      auto plan_s = [&](int32_t m, int32_t s_rows, int32_t stride, int32_t seq,
+                        int32_t base, int32_t cus, int32_t occ) {
+        return compute_full_tree_verify_n_splits(FullTreeSplitParams{
+            .M = m, .stream_rows = s_rows, .wg_stride = stride, .n_kv_heads = 2,
+            .max_possible_seq = seq, .base_splits = base, .verify_kv_splits = 64,
+            .workspace_slots = kWs64, .compute_units = cus, .wgs_per_cu = occ});
+      };
+
+      // 40-CU Strix @ 2 WGs/CU (<=192 VGPRs), solo M=16: matches measured optima (32k->16, 100k->40).
+      assert(plan_s(16, 16, 8, 4096, 4, 40, 2) == 4);
+      assert(plan_s(16, 16, 8, 8192, 4, 40, 2) == 8);
+      assert(plan_s(16, 16, 8, 32768, 4, 40, 2) == 16);
+      assert(plan_s(16, 16, 8, 65536, 4, 40, 2) == 32);
+      assert(plan_s(16, 16, 8, 100000, 4, 40, 2) == 40);
+      // 40-CU Strix @ 1 WG/CU (>192 VGPRs): caps at 20 splits instead of over-splitting.
+      assert(plan_s(16, 16, 8, 32768, 4, 40, 1) == 16);
+      assert(plan_s(16, 16, 8, 100000, 4, 40, 1) == 20);
+
+      // 64-CU R9700 @ 2 WGs/CU: solo M=16 climbs to 64 splits at 128k+.
+      assert(plan_s(16, 16, 8, 32768, 4, 64, 2) == 16);
+      assert(plan_s(16, 16, 8, 65536, 4, 64, 2) == 32);
+      assert(plan_s(16, 16, 8, 131072, 4, 64, 2) == 64);
+
+      // Wide verify buckets on 64-CU R9700 (batched straggler of unlike depth):
+      // M=96 (C=6, V_b=16): stays 4 below 49k (zero reduce tax), lifts to 8 at 64k and 16 at 128k..225k.
+      assert(plan_s(96, 16, 8, 32768, 4, 64, 2) == 4);
+      assert(plan_s(96, 16, 8, 65536, 4, 64, 2) == 8);
+      assert(plan_s(96, 16, 8, 225000, 4, 64, 2) == 16);
+      // M=128 (C=16, V_b=8): stays 4 at 32k uniform, lifts to 8 at 64k and 16 at 128k..225k.
+      assert(plan_s(128, 8, 8, 32768, 4, 64, 2) == 4);
+      assert(plan_s(128, 8, 8, 65536, 4, 64, 2) == 8);
+      assert(plan_s(128, 8, 8, 131072, 4, 64, 2) == 16);
+      // M=256 (C=64, V_b=4): lifts from 2-split floor -> 4 at 64k and 8 at 128k..225k.
+      assert(plan_s(256, 4, 4, 32768, 2, 64, 2) == 2);
+      assert(plan_s(256, 4, 4, 65536, 2, 64, 2) == 4);
+      assert(plan_s(256, 4, 4, 131072, 2, 64, 2) == 8);
+
+      // 20-Xe-core B70 @ 1 WG/CU: never drops below legacy M<=64 floor (8/16).
+      assert(plan_s(16, 16, 8, 8192, 4, 20, 1) == 8);
+      assert(plan_s(16, 16, 8, 32768, 4, 20, 1) == 16);
+      assert(plan_s(64, 64, 8, 32768, 4, 20, 1) == 8);
+
+      // Exhaustive workspace safety invariant across all verify_kv_splits, CUs, and M=1..256.
+      for (int32_t kv_s : {4, 8, 16, 32, 64}) {
+        const int32_t ws = flash_verify_split_slots(512, kv_s);
+        for (int32_t cus : {20, 38, 40, 64, 80}) {
+          for (int32_t occ : {1, 2}) {
+            for (int32_t m : {1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256}) {
+              const int32_t base = std::max<int32_t>(1, std::min<int32_t>(4, 512 / m));
+              const int32_t s_rows = (m > 16) ? 16 : m;
+              for (int32_t seq : {64, 4096, 8192, 16384, 32768, 65536, 100000, 225000, 500000}) {
+                const int32_t ns = compute_full_tree_verify_n_splits(FullTreeSplitParams{
+                    .M = m, .stream_rows = s_rows, .wg_stride = 8, .n_kv_heads = 2,
+                    .max_possible_seq = seq, .base_splits = base, .verify_kv_splits = kv_s,
+                    .workspace_slots = ws, .compute_units = cus, .wgs_per_cu = occ});
+                assert(ns >= base);
+                assert(ns <= kv_s);
+                assert(ns * m <= ws);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
