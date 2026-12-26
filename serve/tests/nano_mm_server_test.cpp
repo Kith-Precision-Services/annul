@@ -6209,10 +6209,11 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     assert(a1->get_i64("fewshot_ttt_support_n").value_or(0) == 3);
     assert(a1->get_bool("fewshot_ttt_ridge_applied").value_or(false));
     check_probs_sum_one(a1->get("probabilities"));
-    assert(srv.support_cache_size() == 3u);
-    assert(srv.support_cache_misses() == 3u && srv.support_cache_hits() == 0u);
+    // Default fewshot_ttt_sym=true caches both forward and reversed option orders (3 * 2 = 6).
+    assert(srv.support_cache_size() == 6u);
+    assert(srv.support_cache_misses() == 6u && srv.support_cache_hits() == 0u);
 
-    // /v1/decide call 2 (different target, same 3 examples -> 3 cache hits, 0 new misses).
+    // /v1/decide call 2 (different target, same 3 examples -> 6 cache hits, 0 new misses).
     HttpRequest r2;
     r2.method = "POST";
     r2.target = "/v1/decide";
@@ -6222,10 +6223,10 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     assert(resp2.http_status == 200);
     const auto j2 = parse_or_die(resp2.body);
     check_probs_sum_one(j2.get("answers")->get("q1")->get("probabilities"));
-    assert(srv.support_cache_size() == 3u);
-    assert(srv.support_cache_misses() == 3u && srv.support_cache_hits() == 3u);
+    assert(srv.support_cache_size() == 6u);
+    assert(srv.support_cache_misses() == 6u && srv.support_cache_hits() == 6u);
 
-    // /v1/decide with choice_perms=2 also hits the same 3 cached support entries.
+    // /v1/decide with choice_perms=2 also hits the same 6 cached support entries.
     HttpRequest r_perm;
     r_perm.method = "POST";
     r_perm.target = "/v1/decide";
@@ -6237,7 +6238,7 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     const auto jp = parse_or_die(resp_perm.body);
     assert(jp.get("answers")->get("q1")->get_bool("fewshot_zs_fuse_applied").value_or(false));
     check_probs_sum_one(jp.get("answers")->get("q1")->get("probabilities"));
-    assert(srv.support_cache_size() == 3u && srv.support_cache_hits() == 6u);
+    assert(srv.support_cache_size() == 6u && srv.support_cache_hits() == 12u);
 
     // /v1/decisions and /v1/systemone share the exact same TTT-Support pipeline & cache.
     HttpRequest r_dec;
@@ -6252,8 +6253,8 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     const auto jd = parse_or_die(resp_dec.body);
     check_probs_arr_sum_one((*jd.get("answers")->as_array())[0].get("probabilities"));
     // Empty option descriptions produce distinct cache keys from array-style criteria.
-    assert(srv.support_cache_size() == 6u && srv.support_cache_misses() == 6u &&
-           srv.support_cache_hits() == 6u);
+    assert(srv.support_cache_size() == 12u && srv.support_cache_misses() == 12u &&
+           srv.support_cache_hits() == 12u);
 
     HttpRequest r_sys;
     r_sys.method = "POST";
@@ -6266,8 +6267,8 @@ void test_fewshot_ttt_support_and_kernel_ridge() {
     const auto js = parse_or_die(resp_sys.body);
     check_probs_sum_one(js.get("answers")->get("q1")->get("probabilities"));
     // /v1/systemone shares the exact same empty-description cache entries populated by /v1/decisions.
-    assert(srv.support_cache_size() == 6u && srv.support_cache_misses() == 6u &&
-           srv.support_cache_hits() == 9u);
+    assert(srv.support_cache_size() == 12u && srv.support_cache_misses() == 12u &&
+           srv.support_cache_hits() == 18u);
 
     // Invalid overrides fail closed with 400 across endpoints.
     HttpRequest bad_d;
@@ -6898,7 +6899,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
                    ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
       const auto resp_off = srv.handle_decide_request(std::move(r_off));
       assert(resp_off.http_status == 200);
-      assert(srv.support_cache_size() == 3u);
+      assert(srv.support_cache_size() == 6u);
 
       // Explicit false is bit-for-bit identical.
       HttpRequest r_off2;
@@ -6928,7 +6929,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
       assert(resp_l14.http_status == 200);
       const auto j_l14 = parse_or_die(resp_l14.body);
       assert(j_l14.get("answers")->get("q1")->get_bool("fewshot_ttt_ridge_applied").value_or(false));
-      assert(srv.support_cache_size() == 3u);
+      assert(srv.support_cache_size() == 6u);
       const uint64_t hits_before = srv.support_cache_hits();
 
       HttpRequest r_l14_2;
@@ -6939,7 +6940,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
           ex_block + R"(","criteria":["alpha","beta","gamma"]}}})";
       const auto resp_l14_2 = srv.handle_decide_request(std::move(r_l14_2));
       assert(resp_l14_2.http_status == 200);
-      assert(srv.support_cache_hits() == hits_before + 3u);
+      assert(srv.support_cache_hits() == hits_before + 6u);
 
       // Fail closed with 400 on non-boolean override across endpoints.
       HttpRequest bad_b;
@@ -6982,7 +6983,7 @@ void test_rung2_choice_span_xopt_and_l14_ridge() {
           ex_block +
           R"(","choices":[{"value":"alpha"},{"value":"beta"},{"value":"gamma"}]}]})";
       assert(srv.handle_decisions_request(std::move(r_dec)).http_status == 200);
-      assert(srv.support_cache_size() == 3u && srv.support_cache_hits() == 3u);
+      assert(srv.support_cache_size() == 6u && srv.support_cache_hits() == 6u);
     }
 
     std::filesystem::remove_all(d_causal);
@@ -7676,8 +7677,21 @@ void test_rung4_multichain_s15_and_symmetric_top2_duel() {
   const auto d_bidir = std::filesystem::temp_directory_path() / "annul_r4_bidir";
   std::filesystem::remove_all(d_causal);
   std::filesystem::remove_all(d_bidir);
-  write_synth_mm_bundle(d_causal, cfg);
-  write_synth_mm_bundle(d_bidir, cfg);
+  // Craft paired choice_lm.e_letters rows so top-2 probability mass >= 0.80 with narrow top1-top2
+  // margin (verifying the v18 p1+p2>=0.80 duel gate fires cleanly when top-2 dominates).
+  std::vector<float> paired_e_letters(26u * static_cast<size_t>(cfg.hidden_size), 0.0f);
+  for (int32_t d = 0; d < cfg.hidden_size; ++d) {
+    const float u = (d % 2 == 0) ? 1.5f : -1.5f;
+    paired_e_letters[0u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = u;
+    paired_e_letters[1u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = 0.96f * u;
+    paired_e_letters[2u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -u;
+    paired_e_letters[3u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -0.96f * u;
+  }
+  const std::vector<SynthTensor> r4_extra = {
+      {"choice_lm.e_letters", {26u, static_cast<uint64_t>(cfg.hidden_size)}, true, paired_e_letters},
+  };
+  write_synth_mm_bundle(d_causal, cfg, r4_extra);
+  write_synth_mm_bundle(d_bidir, cfg, r4_extra);
   enable_bidir(d_bidir);
 
   for (const auto& bundle_dir : {d_causal, d_bidir}) {
@@ -8464,6 +8478,433 @@ void test_carbon4_choice_span_v3_kv_unshare_and_compare_tail() {
   std::filesystem::remove_all(d_causal_active);
   std::printf("[PASS] test_carbon4_choice_span_v3_kv_unshare_and_compare_tail\n");
 }
+
+void test_v18_carbon_move134_upgrades() {
+  using kps::keel::gemma4::Gemma4LayerType;
+  using kps::keel::gemma4::extract_compare_facts;
+  using kps::keel::gemma4::kCompareFactsMax;
+
+  auto parse_or_die = [](const std::string& body) {
+    kps::keel::gemma4::JsonValue j;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(body, j, jerr));
+    return j;
+  };
+  auto extract_probs_map = [](const kps::keel::gemma4::JsonValue& pobj,
+                              const std::vector<std::string>& keys) {
+    std::vector<double> p(keys.size(), 0.0);
+    for (size_t i = 0u; i < keys.size(); ++i) {
+      const auto* v = pobj.get(keys[i]);
+      assert(v && v->as_number());
+      p[i] = *v->as_number();
+    }
+    return p;
+  };
+
+  // 1. Prose + Fraction + Civil-Date + UTC-Clock [COMPARE]/[DELTA] extraction.
+  {
+    // (1a) Prose baseline vs canary measurement + delta.
+    const std::string f_prose = extract_compare_facts(
+        "Baseline error rate is 0.38% and canary error rate is 0.41%",
+        "Decide rollout", {});
+    assert(f_prose ==
+           "[DELTA] error_rate: canary 0.41% vs baseline 0.38% (delta +0.03pp, +7.9%)");
+
+    const std::string f_prose_cmp = extract_compare_facts(
+        "Baseline error rate is 0.38% and canary error rate is 0.41%",
+        "Rollback if canary error rate > 0.40% or error rate increase > 0.02%", {});
+    assert(f_prose_cmp ==
+           "[COMPARE] canary_error_rate: 0.41% vs > 0.4% => GREATER (+0.01%; PASS)\n"
+           "[COMPARE] error_rate_delta: +0.03% vs > 0.02% => GREATER (+0.01%; PASS)\n"
+           "[DELTA] error_rate: canary 0.41% vs baseline 0.38% (delta +0.03pp, +7.9%)");
+
+    // (1b) Prose before/after & prior/current pairs.
+    const std::string f_ba = extract_compare_facts(
+        "Before latency was 120ms and after latency reached 150ms. "
+        "Prior cost stands at $1,000 and current cost is $1,200.",
+        "Evaluate change", {});
+    assert(f_ba ==
+           "[DELTA] cost: current 1200USD vs prior 1000USD (delta +200USD, +20.0%)\n"
+           "[DELTA] latency: after 150ms vs before 120ms (delta +30ms, +25.0%)");
+
+    // (1c) Prose ratio / error rate with commas + threshold compare.
+    const std::string f_ratio = extract_compare_facts(
+        "Observed 34 errors out of 8,500 requests in the last window.",
+        "Allow if error rate <= 0.5%", {});
+    assert(f_ratio ==
+           "[COMPARE] computed_error_rate_pct: 0.4% vs <= 0.5% => LESS (-0.1%; PASS)\n"
+           "[DELTA] computed_rate: 34/8500 = 0.4000%");
+
+    // (1d) Civil date diff (YYYY-MM-DD) + return window threshold compare.
+    const std::string f_date = extract_compare_facts(
+        "Order placed on 2025-01-10 and return requested on 2025-01-25.",
+        "Decide refund", {{"approve", "Allow if return window <= 30 days"}});
+    assert(f_date ==
+           "[COMPARE] elapsed_days: 15d vs <= 30d => LESS (-15d; PASS)\n"
+           "[DELTA] elapsed_days: 2025-01-25 - 2025-01-10 = 15 days");
+
+    // (1e) UTC clock diff (HH:MM) + SLA threshold compare.
+    const std::string f_time = extract_compare_facts(
+        "Incident started at 14:10 UTC and resolved at 14:55 UTC.",
+        "Check sla <= 60 min", {});
+    assert(f_time ==
+           "[COMPARE] elapsed_minutes: 45min vs <= 60min => LESS (-15min; PASS)\n"
+           "[DELTA] elapsed_time: 14:55 - 14:10 = 45 min");
+
+    // (1f) Cap prose [DELTA] lines at 4 even when 6 prose pairs exist.
+    const std::string st_6pairs =
+        "Baseline alpha load is 10% and canary alpha load is 20%.\n"
+        "Baseline beta load is 10% and canary beta load is 20%.\n"
+        "Baseline gamma load is 10% and canary gamma load is 20%.\n"
+        "Baseline delta load is 10% and canary delta load is 20%.\n"
+        "Baseline eps load is 10% and canary eps load is 20%.\n"
+        "Baseline zeta load is 10% and canary zeta load is 20%.";
+    const std::string f_cap4 = extract_compare_facts(st_6pairs, "Assess", {});
+    size_t delta_cnt = 0u;
+    size_t pos = 0u;
+    while ((pos = f_cap4.find("[DELTA] ", pos)) != std::string::npos) {
+      ++delta_cnt;
+      pos += 8u;
+    }
+    assert(delta_cnt == 4u);
+  }
+
+  // 2. 1-hop letter-bound & cyclic-aligned few-shot hoisting + extract_fewshot_context round-trip.
+  {
+    const std::string hdr =
+        "Solved examples of this decision (the inputs below are not the input to decide):";
+    const std::string raw_ask =
+        "Decide action.\n\n" + hdr +
+        "\n\nExample 1.\nInput: bad deploy\nAnswer: rollback"
+        "\n\nExample 2.\nInput: tiny blip\nAnswer: hold"
+        "\n\nExample 3.\nInput: clean soak\nAnswer: promote"
+        "\n\nExample 4.\nInput: weird case\nAnswer: unknown_opt";
+    const std::vector<std::pair<std::string, std::string>> opts_abc = {
+        {"promote", "ship it"},
+        {"hold", "wait"},
+        {"rollback", "revert"},
+    };
+    std::string st0 = "LIVE_CASE";
+    std::string ask0 = raw_ask;
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st0, ask0, &opts_abc));
+    assert(ask0 == "Decide action.");
+    const size_t p_a = st0.find("Answer: A) promote");
+    const size_t p_b = st0.find("Answer: B) hold");
+    const size_t p_c = st0.find("Answer: C) rollback");
+    const size_t p_u = st0.find("Answer: unknown_opt");
+    assert(p_a != std::string::npos && p_b != std::string::npos &&
+           p_c != std::string::npos && p_u != std::string::npos);
+    assert(p_a < p_b && p_b < p_c && p_c < p_u);
+
+    // Cyclic rotation by 2: options become [rollback, promote, hold] -> A) rollback, B) promote, C) hold!
+    const std::vector<std::pair<std::string, std::string>> opts_rot = {
+        {"rollback", "revert"},
+        {"promote", "ship it"},
+        {"hold", "wait"},
+    };
+    std::string st_rot = "LIVE_CASE";
+    std::string ask_rot = raw_ask;
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_rot, ask_rot, &opts_rot));
+    const size_t r_a = st_rot.find("Answer: A) rollback");
+    const size_t r_b = st_rot.find("Answer: B) promote");
+    const size_t r_c = st_rot.find("Answer: C) hold");
+    const size_t r_u = st_rot.find("Answer: unknown_opt");
+    assert(r_a != std::string::npos && r_b != std::string::npos &&
+           r_c != std::string::npos && r_u != std::string::npos);
+    assert(r_a < r_b && r_b < r_c && r_c < r_u);
+
+    // Round-trip via extract_fewshot_context strips leading "<Letter>) " cleanly!
+    const auto rt = NanoMmServer::extract_fewshot_context(st0, ask0);
+    assert(rt.found && rt.bare_ask == "Decide action." && rt.target_state == "LIVE_CASE");
+    assert(rt.examples.size() == 4u);
+    assert(rt.examples[0].label == "promote");
+    assert(rt.examples[1].label == "hold");
+    assert(rt.examples[2].label == "rollback");
+    assert(rt.examples[3].label == "unknown_opt");
+
+    // Re-binding an already-hoisted state to rotated options cleanly re-binds letters!
+    std::string st_rebind = st0;
+    std::string ask_rebind = ask0;
+    assert(NanoMmServer::hoist_fewshot_examples_to_prefix(st_rebind, ask_rebind, &opts_rot));
+    assert(st_rebind == st_rot && ask_rebind == ask_rot);
+
+    // Zero-shot remains untouched.
+    std::string zs_st = "plain state";
+    std::string zs_ask = "plain ask";
+    assert(!NanoMmServer::hoist_fewshot_examples_to_prefix(zs_st, zs_ask, &opts_abc));
+    assert(zs_st == "plain state" && zs_ask == "plain ask");
+  }
+
+  // 3. 2-perm symmetric TTT-Support invariance to option reversal + ChoiceDirectPerms S1.5 + duel_top2 gate.
+  auto cfg = make_synth_mm_arch();
+  cfg.layer_types = {
+      Gemma4LayerType::FullAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::SlidingAttention,
+      Gemma4LayerType::FullAttention,
+  };
+  cfg.recompute_kv_producer_and_head_dims();
+  const auto d_v18 = std::filesystem::temp_directory_path() / "annul_v18_move134";
+  const auto d_v18_top2 = std::filesystem::temp_directory_path() / "annul_v18_top2";
+  std::filesystem::remove_all(d_v18);
+  std::filesystem::remove_all(d_v18_top2);
+  write_synth_mm_bundle(d_v18, cfg, {{"bidirectional_full_on", {1u}, true, {1.0f}}});
+  {
+    std::vector<float> paired_e(26u * static_cast<size_t>(cfg.hidden_size), 0.0f);
+    for (int32_t d = 0; d < cfg.hidden_size; ++d) {
+      const float u = (d % 2 == 0) ? 1.5f : -1.5f;
+      paired_e[0u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = u;
+      paired_e[1u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = 0.96f * u;
+      paired_e[2u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -u;
+      paired_e[3u * static_cast<size_t>(cfg.hidden_size) + static_cast<size_t>(d)] = -0.96f * u;
+    }
+    write_synth_mm_bundle(
+        d_v18_top2, cfg,
+        {
+            {"bidirectional_full_on", {1u}, true, {1.0f}},
+            {"choice_lm.e_letters", {26u, static_cast<uint64_t>(cfg.hidden_size)}, true, paired_e},
+        });
+  }
+
+  // (3a) Symmetric 2-perm TTT-Support exact reversal invariance (L14+L34 ridge + b* + z_zs).
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = d_v18.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    scfg.fewshot_zs_fuse = 1.0;
+    scfg.fewshot_ttt_lam = 0.15;
+    scfg.fewshot_ttt_ridge = 1.5;
+    scfg.fewshot_ttt_ridge_l14 = true;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+    assert(parse_or_die(srv.health_json()).get_bool("fewshot_ttt_sym").value_or(false) == true);
+
+    const std::string ex_ask =
+        R"(Classify alert.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: minor typo in css\nAnswer: alpha\n\nExample 2.\nInput: payments returning 500\nAnswer: beta\n\nExample 3.\nInput: slow search query\nAnswer: gamma)";
+    auto post = [&](const std::string& body) {
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/decide";
+      req.body = body;
+      return srv.handle_decide_request(std::move(req));
+    };
+
+    const auto r_fwd = post(
+        R"({"state":"checkout db stall","questions":{"q1":{"type":"choice","ask":")" + ex_ask +
+        R"(","criteria":{"alpha":"low","beta":"critical","gamma":"medium"}}}})");
+    const auto r_rev = post(
+        R"({"state":"checkout db stall","questions":{"q1":{"type":"choice","ask":")" + ex_ask +
+        R"(","criteria":{"gamma":"medium","beta":"critical","alpha":"low"}}}})");
+    assert(r_fwd.http_status == 200 && r_rev.http_status == 200);
+    const std::vector<std::string> keys3 = {"alpha", "beta", "gamma"};
+    const auto p_fwd = extract_probs_map(
+        *parse_or_die(r_fwd.body).get("answers")->get("q1")->get("probabilities"), keys3);
+    const auto p_rev = extract_probs_map(
+        *parse_or_die(r_rev.body).get("answers")->get("q1")->get("probabilities"), keys3);
+    double max_rev_diff = 0.0;
+    for (size_t i = 0u; i < keys3.size(); ++i) {
+      max_rev_diff = std::max(max_rev_diff, std::abs(p_fwd[i] - p_rev[i]));
+    }
+    assert(max_rev_diff < 1e-6);
+
+    // Non-boolean fewshot_ttt_sym fails closed with 400.
+    assert(post(R"({"state":"x","fewshot_ttt_sym":"yes","questions":{"q1":{"type":"choice","criteria":["a","b"]}}})")
+               .http_status == 400);
+
+    // fewshot_ttt_sym=false caches only 3 entries (single shift=0 pass).
+    NanoMmServerConfig scfg_asym = scfg;
+    scfg_asym.fewshot_ttt_sym = false;
+    NanoMmServer srv_asym(scfg_asym);
+    assert(srv_asym.init(err));
+    assert(parse_or_die(srv_asym.health_json()).get_bool("fewshot_ttt_sym").value_or(true) == false);
+    HttpRequest r_asym;
+    r_asym.method = "POST";
+    r_asym.target = "/v1/decide";
+    r_asym.body = R"({"state":"checkout db stall","questions":{"q1":{"type":"choice","ask":")" +
+                  ex_ask + R"(","criteria":{"alpha":"low","beta":"critical","gamma":"medium"}}}})";
+    assert(srv_asym.handle_decide_request(std::move(r_asym)).http_status == 200);
+    assert(srv_asym.support_cache_size() == 3u);
+  }
+
+  // (4) ChoiceDirectPerms + Selective S1.5 Log-Pooling trigger & skip + exact formula check.
+  {
+    NanoMmServerConfig scfg;
+    scfg.model_path = d_v18.string();
+    scfg.device = RequestedDevice::Cpu;
+    scfg.max_slots = 2;
+    scfg.max_ctx = 512;
+    NanoMmServer srv(scfg);
+    std::string err;
+    assert(srv.init(err));
+
+    auto decide = [&](const std::string& body) {
+      HttpRequest req;
+      req.method = "POST";
+      req.target = "/v1/decide";
+      req.body = body;
+      return srv.handle_decide_request(std::move(req));
+    };
+    const std::vector<std::string> keys3 = {"alpha", "beta", "gamma"};
+    const std::string base_q =
+        R"("state":"Check policy threshold carefully.","questions":{"q1":{"type":"choice","ask":"Pick best.","criteria":{"alpha":"opt a","beta":"opt b","gamma":"opt c"}}})";
+
+    // Pure 4-perm (here K=3 -> 3 cyclic perms) baseline with think_tokens=0.
+    const auto r_4p = decide("{" + base_q + R"(,"choice_perms":0,"think_tokens":0})");
+    assert(r_4p.http_status == 200);
+    const auto j_4p = parse_or_die(r_4p.body);
+    assert(j_4p.get("answers")->get("q1")->get_i64("choice_perms").value_or(0) == 3);
+    assert(j_4p.get("usage")->get_i64("thought_tokens").value_or(-1) == 0);
+    const auto p_4p = extract_probs_map(
+        *j_4p.get("answers")->get("q1")->get("probabilities"), keys3);
+
+    // Pure canonical S1.5 readout (choice_perms=1, think_tokens=4, think_logpool_w=0.0).
+    const auto r_s15 = decide("{" + base_q + R"(,"choice_perms":1,"think_tokens":4,"think_margin":0.0,"think_logpool_w":0.0})");
+    assert(r_s15.http_status == 200);
+    const auto j_s15 = parse_or_die(r_s15.body);
+    const auto p_s15 = extract_probs_map(
+        *j_s15.get("answers")->get("q1")->get("probabilities"), keys3);
+    assert(j_s15.get("usage")->get_i64("thought_tokens").value_or(0) > 0);
+
+    auto expected_lp = [](const std::vector<double>& a, const std::vector<double>& b, double w) {
+      auto clog = [](const std::vector<double>& p) {
+        std::vector<double> z(p.size(), 0.0);
+        double m = 0.0;
+        for (size_t i = 0u; i < p.size(); ++i) {
+          z[i] = std::log(std::max(p[i], 1e-12));
+          m += z[i];
+        }
+        m /= static_cast<double>(p.size());
+        for (double& v : z) v -= m;
+        return z;
+      };
+      const auto za = clog(a);
+      const auto zb = clog(b);
+      std::vector<double> c(a.size(), 0.0);
+      double mx = -1e300;
+      for (size_t i = 0u; i < a.size(); ++i) {
+        c[i] = (1.0 - w) * za[i] + w * zb[i];
+        mx = std::max(mx, c[i]);
+      }
+      double s = 0.0;
+      for (double& v : c) { v = std::exp(v - mx); s += v; }
+      for (double& v : c) v /= s;
+      return c;
+    };
+
+    // Trigger with default logpool_w=0.0 -> uses 0.40 fusion weight!
+    const auto r_trig_def = decide("{" + base_q + R"(,"choice_perms":0,"think_tokens":4,"think_margin":1.0,"think_logpool_w":0.0})");
+    assert(r_trig_def.http_status == 200);
+    const auto j_trig_def = parse_or_die(r_trig_def.body);
+    assert(j_trig_def.get("answers")->get("q1")->get_bool("think_logpool_applied").value_or(false));
+    assert(j_trig_def.get("usage")->get_i64("thought_tokens").value_or(0) > 0);
+    const auto p_trig_def = extract_probs_map(
+        *j_trig_def.get("answers")->get("q1")->get("probabilities"), keys3);
+    const auto exp_040 = expected_lp(p_4p, p_s15, 0.40);
+    for (size_t i = 0u; i < keys3.size(); ++i) {
+      assert(std::abs(p_trig_def[i] - exp_040[i]) < 1e-5);
+    }
+
+    // Trigger with explicit think_logpool_w=0.70 -> honors 0.70!
+    const auto r_trig_70 = decide("{" + base_q + R"(,"choice_perms":0,"think_tokens":4,"think_margin":0.0,"think_logpool_w":0.70})");
+    assert(r_trig_70.http_status == 200);
+    const auto j_trig_70 = parse_or_die(r_trig_70.body);
+    assert(j_trig_70.get("answers")->get("q1")->get_bool("think_logpool_applied").value_or(false));
+    const auto p_trig_70 = extract_probs_map(
+        *j_trig_70.get("answers")->get("q1")->get("probabilities"), keys3);
+    const auto exp_070 = expected_lp(p_4p, p_s15, 0.70);
+    for (size_t i = 0u; i < keys3.size(); ++i) {
+      assert(std::abs(p_trig_70[i] - exp_070[i]) < 1e-5);
+    }
+
+    // Skip when post-fusion top1 - top2 >= think_margin!
+    std::vector<double> sorted_p = p_4p;
+    std::sort(sorted_p.begin(), sorted_p.end(), std::greater<double>());
+    const double gap = sorted_p[0] - sorted_p[1];
+    if (gap > 1e-6) {
+      char mbuf[64];
+      std::snprintf(mbuf, sizeof(mbuf), "%.8f", gap * 0.5);
+      const auto r_skip = decide(
+          "{" + base_q + R"(,"choice_perms":0,"think_tokens":4,"think_margin":)" + mbuf + "}");
+      assert(r_skip.http_status == 200);
+      const auto j_skip = parse_or_die(r_skip.body);
+      assert(j_skip.get("usage")->get_i64("thought_tokens").value_or(-1) == 0);
+      assert(j_skip.get("answers")->get("q1")->get("think_logpool_applied") == nullptr);
+      const auto p_skip = extract_probs_map(
+          *j_skip.get("answers")->get("q1")->get("probabilities"), keys3);
+      for (size_t i = 0u; i < keys3.size(); ++i) assert(p_skip[i] == p_4p[i]);
+    }
+  }
+
+  // (5) duel_top2 p1 + p2 >= 0.80 gate: SKIP when p1 + p2 < 0.80, FIRE when p1 + p2 >= 0.80!
+  {
+    const std::vector<std::string> keys4 = {"alpha", "beta", "gamma", "delta"};
+    const std::string body_base =
+        R"({"state":"packet loss on edge router","questions":{"q1":{"type":"choice","ask":"Pick.","criteria":["alpha","beta","gamma","delta"]}}})";
+    const std::string body_duel =
+        R"({"state":"packet loss on edge router","duel_top2_margin":0.99,"questions":{"q1":{"type":"choice","ask":"Pick.","criteria":["alpha","beta","gamma","delta"]}}})";
+
+    // Case A: uniform-ish bundle (p1 + p2 < 0.80) -> duel MUST NOT fire!
+    NanoMmServerConfig scfg_low;
+    scfg_low.model_path = d_v18.string();
+    scfg_low.device = RequestedDevice::Cpu;
+    scfg_low.max_slots = 2;
+    scfg_low.max_ctx = 512;
+    NanoMmServer srv_low(scfg_low);
+    std::string err;
+    assert(srv_low.init(err));
+    auto post_low = [&](const std::string& b) {
+      HttpRequest r; r.method = "POST"; r.target = "/v1/decide"; r.body = b;
+      return srv_low.handle_decide_request(std::move(r));
+    };
+    const std::string body_base_low =
+        R"({"state":"packet loss on edge router","temps":{"choice":10.0},"questions":{"q1":{"type":"choice","ask":"Pick.","criteria":["alpha","beta","gamma","delta"]}}})";
+    const std::string body_duel_low =
+        R"({"state":"packet loss on edge router","temps":{"choice":10.0},"duel_top2_margin":0.99,"questions":{"q1":{"type":"choice","ask":"Pick.","criteria":["alpha","beta","gamma","delta"]}}})";
+    const auto r_l0 = post_low(body_base_low);
+    const auto r_ld = post_low(body_duel_low);
+    assert(r_l0.http_status == 200 && r_ld.http_status == 200);
+    const auto j_l0 = parse_or_die(r_l0.body);
+    const auto j_ld = parse_or_die(r_ld.body);
+    const auto p_l0 = extract_probs_map(*j_l0.get("answers")->get("q1")->get("probabilities"), keys4);
+    const auto p_ld = extract_probs_map(*j_ld.get("answers")->get("q1")->get("probabilities"), keys4);
+    std::vector<double> sp_l0 = p_l0;
+    std::sort(sp_l0.begin(), sp_l0.end(), std::greater<double>());
+    assert(sp_l0[0] + sp_l0[1] < 0.80);
+    assert(j_ld.get("answers")->get("q1")->get("duel_top2_applied") == nullptr);
+    for (size_t i = 0u; i < keys4.size(); ++i) assert(p_l0[i] == p_ld[i]);
+
+    // Case B: top-2 concentrated bundle (p1 + p2 >= 0.80) -> duel FIRES cleanly!
+    NanoMmServerConfig scfg_hi = scfg_low;
+    scfg_hi.model_path = d_v18_top2.string();
+    NanoMmServer srv_hi(scfg_hi);
+    assert(srv_hi.init(err));
+    auto post_hi = [&](const std::string& b) {
+      HttpRequest r; r.method = "POST"; r.target = "/v1/decide"; r.body = b;
+      return srv_hi.handle_decide_request(std::move(r));
+    };
+    const auto r_h0 = post_hi(body_base);
+    const auto r_hd = post_hi(body_duel);
+    assert(r_h0.http_status == 200 && r_hd.http_status == 200);
+    const auto j_h0 = parse_or_die(r_h0.body);
+    const auto j_hd = parse_or_die(r_hd.body);
+    const auto p_h0 = extract_probs_map(*j_h0.get("answers")->get("q1")->get("probabilities"), keys4);
+    const auto p_hd = extract_probs_map(*j_hd.get("answers")->get("q1")->get("probabilities"), keys4);
+    std::vector<double> sp_h0 = p_h0;
+    std::sort(sp_h0.begin(), sp_h0.end(), std::greater<double>());
+    assert(sp_h0[0] + sp_h0[1] >= 0.80);
+    assert(j_hd.get("answers")->get("q1")->get_bool("duel_top2_applied").value_or(false));
+    double sum_hd = 0.0;
+    for (double v : p_hd) sum_hd += v;
+    assert(std::abs(sum_hd - 1.0) < 1e-5);
+  }
+
+  std::filesystem::remove_all(d_v18);
+  std::filesystem::remove_all(d_v18_top2);
+  std::printf("[PASS] test_v18_carbon_move134_upgrades\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -8517,6 +8958,7 @@ int main(int argc, char** argv) {
       test_rung4_multichain_s15_and_symmetric_top2_duel);
   run("carbon4_choice_span_v3_kv_unshare_and_compare_tail",
       test_carbon4_choice_span_v3_kv_unshare_and_compare_tail);
+  run("v18_carbon_move134_upgrades", test_v18_carbon_move134_upgrades);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

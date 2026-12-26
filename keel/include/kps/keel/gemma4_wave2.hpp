@@ -104,6 +104,66 @@ inline double sign_f64(double x) noexcept {
   return 0.0;
 }
 
+// Howard Hinnant's exact civil-to-days algorithm with strict Gregorian calendar validation.
+inline std::optional<int64_t> days_from_civil(int64_t y, uint32_t m, uint32_t d) noexcept {
+  if (y < 1 || y > 9999 || m < 1u || m > 12u) return std::nullopt;
+  const bool is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+  uint32_t max_d = 31u;
+  if (m == 4u || m == 6u || m == 9u || m == 11u) {
+    max_d = 30u;
+  } else if (m == 2u) {
+    max_d = is_leap ? 29u : 28u;
+  }
+  if (d < 1u || d > max_d) return std::nullopt;
+  const int64_t y_adj = y - (m <= 2u ? 1 : 0);
+  const int64_t era = (y_adj >= 0 ? y_adj : y_adj - 399) / 400;
+  const uint64_t yoe = static_cast<uint64_t>(y_adj - era * 400);
+  const uint64_t m_adj = static_cast<uint64_t>(m > 2u ? m - 3u : m + 9u);
+  const uint64_t doy = (153u * m_adj + 2u) / 5u + static_cast<uint64_t>(d) - 1u;
+  const uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+inline std::optional<uint32_t> parse_u32_digits(std::string_view s, size_t pos,
+                                                size_t count) noexcept {
+  if (pos + count > s.size()) return std::nullopt;
+  uint32_t val = 0u;
+  for (size_t i = 0u; i < count; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[pos + i]);
+    if (c < '0' || c > '9') return std::nullopt;
+    val = val * 10u + static_cast<uint32_t>(c - '0');
+  }
+  return val;
+}
+
+inline bool looks_like_date_prefix(std::string_view s, size_t pos) noexcept {
+  if (pos + 10u > s.size()) return false;
+  auto is_d = [&](size_t idx) noexcept {
+    const unsigned char c = static_cast<unsigned char>(s[idx]);
+    return c >= '0' && c <= '9';
+  };
+  return is_d(pos) && is_d(pos + 1u) && is_d(pos + 2u) && is_d(pos + 3u) &&
+         s[pos + 4u] == '-' && is_d(pos + 5u) && is_d(pos + 6u) && s[pos + 7u] == '-' &&
+         is_d(pos + 8u) && is_d(pos + 9u) && (pos + 10u == s.size() || !is_d(pos + 10u));
+}
+
+inline std::optional<int64_t> parse_hhmm(std::string_view s, size_t& p) noexcept {
+  const size_t h0 = p;
+  while (p < s.size() && is_ascii_digit(static_cast<unsigned char>(s[p]))) ++p;
+  const size_t hlen = p - h0;
+  if (hlen < 1u || hlen > 2u || p >= s.size() || s[p] != ':') return std::nullopt;
+  const auto hh = parse_u32_digits(s, h0, hlen);
+  ++p;
+  const auto mm = parse_u32_digits(s, p, 2u);
+  if (!hh || !mm) return std::nullopt;
+  p += 2u;
+  if (p < s.size() && is_ascii_digit(static_cast<unsigned char>(s[p]))) {
+    return std::nullopt;
+  }
+  if (*hh > 23u || *mm > 59u) return std::nullopt;
+  return static_cast<int64_t>(*hh) * 60 + static_cast<int64_t>(*mm);
+}
+
 }  // namespace wave2_detail
 
 // Normalize leading GPT-2 `Ġ` or SentencePiece `▁` to ASCII space (matches Rust `wave2.rs`).
@@ -895,6 +955,7 @@ inline void apply_xval_num_host(
 // ---------------------------------------------------------------------------
 
 inline constexpr size_t kCompareFactsMax = 12u;
+inline constexpr size_t kProseDeltaFactsMax = 4u;
 
 namespace compare_detail {
 
@@ -932,6 +993,7 @@ struct Measurement {
   bool has_pre_arrow{false};
   double pre_value{0.0};
   Unit pre_unit{};
+  bool from_prose{false};
 };
 
 struct DeltaCandidate {
@@ -1405,13 +1467,13 @@ inline bool is_unlabeled_calendar_year(const std::vector<std::string>& tokens, d
 inline void push_measurement(std::vector<Measurement>& out, std::string norm_key,
                              std::vector<std::string> tokens, double value, Unit unit,
                              bool has_pre_arrow = false, double pre_value = 0.0,
-                             Unit pre_unit = {}) {
+                             Unit pre_unit = {}, bool from_prose = false) {
   if (out.size() >= 64u || norm_key.empty() || tokens.empty() ||
       is_unlabeled_calendar_year(tokens, value, unit)) {
     return;
   }
   out.push_back({std::move(norm_key), std::move(tokens), value, unit, has_pre_arrow,
-                 pre_value, pre_unit});
+                 pre_value, pre_unit, from_prose});
 }
 
 inline std::vector<std::string_view> split_lines(std::string_view s) {
@@ -1428,7 +1490,395 @@ inline std::vector<std::string_view> split_lines(std::string_view s) {
   return lines;
 }
 
-inline std::vector<Measurement> extract_state_measurements(std::string_view state) {
+inline bool is_prose_ratio_num_noun(std::string_view w) noexcept {
+  return w == "error" || w == "errors" || w == "failure" || w == "failures" ||
+         w == "timeout" || w == "timeouts" || w == "drop" || w == "drops" ||
+         w == "fault" || w == "faults" || w == "reject" || w == "rejects" ||
+         w == "incident" || w == "incidents";
+}
+
+inline bool is_prose_ratio_den_noun(std::string_view w) noexcept {
+  return w == "request" || w == "requests" || w == "transaction" || w == "transactions" ||
+         w == "sample" || w == "samples" || w == "call" || w == "calls" ||
+         w == "event" || w == "events" || w == "order" || w == "orders" ||
+         w == "ticket" || w == "tickets";
+}
+
+inline bool is_prose_leading_article(std::string_view w, bool strip_current) noexcept {
+  if (w == "the" || w == "a" || w == "an" || w == "observed" || w == "measured" ||
+      w == "reported") {
+    return true;
+  }
+  return strip_current && (w == "current");
+}
+
+inline bool is_prose_key_stop_word(std::string_view w) noexcept {
+  return w == "and" || w == "or" || w == "but" || w == "while" || w == "whereas" ||
+         w == "vs" || w == "versus" || w == "if" || w == "when" || w == "where" ||
+         w == "with" || w == "for" || w == "in" || w == "on" || w == "to" ||
+         w == "from" || w == "by" || w == "as" || w == "than" || w == "that" ||
+         w == "which" || w == "who" || w == "into" || w == "onto" || w == "is" ||
+         w == "was" || w == "are" || w == "were" || w == "be" || w == "been" ||
+         w == "being" || w == "has" || w == "have" || w == "had" || w == "at" ||
+         w == "of" || w == "stands" || w == "reached" || w == "hit" ||
+         w == "averaging" || w == "total" || w == "totals" || w == "there" ||
+         w == "it" || w == "its" || w == "this" || w == "these" || w == "those" ||
+         w == "now" || w == "then" || w == "also" || w == "yet" || w == "still" ||
+         w == "so" || w == "because" || w == "since" || w == "until" || w == "unless" ||
+         w == "out" || w == "over" || w == "under" || w == "above" || w == "below";
+}
+
+inline bool match_prose_verb(std::string_view low, size_t pos, size_t& out_len) noexcept {
+  if (pos > 0u && is_word(static_cast<unsigned char>(low[pos - 1u]))) return false;
+  const size_t n = low.size();
+  // Multi-word verb: "stands at" (allowing 1+ spaces/tabs between words).
+  if (pos + 6u <= n && low.substr(pos, 6u) == "stands" &&
+      (pos + 6u < n && (low[pos + 6u] == ' ' || low[pos + 6u] == '\t'))) {
+    size_t q = pos + 6u;
+    while (q < n && (low[q] == ' ' || low[q] == '\t')) ++q;
+    if (q + 2u <= n && low.substr(q, 2u) == "at" &&
+        (q + 2u >= n || !is_word(static_cast<unsigned char>(low[q + 2u])))) {
+      out_len = (q + 2u) - pos;
+      return true;
+    }
+  }
+  static constexpr std::string_view kVerbs[] = {
+      "averaging", "reached", "totals", "total", "were",
+      "was",       "are",     "hit",    "is",    "at",   "of",
+  };
+  for (const auto v : kVerbs) {
+    const size_t vlen = v.size();
+    if (pos + vlen <= n && low.substr(pos, vlen) == v &&
+        (pos + vlen >= n || !is_word(static_cast<unsigned char>(low[pos + vlen])))) {
+      if (v == "of") {
+        // Reject "out of" so ratio clauses aren't misread as prose measurements.
+        size_t b = pos;
+        while (b > 0u && (low[b - 1u] == ' ' || low[b - 1u] == '\t')) --b;
+        if (b >= 3u && low.substr(b - 3u, 3u) == "out" &&
+            (b == 3u || !is_word(static_cast<unsigned char>(low[b - 4u])))) {
+          return false;
+        }
+      }
+      out_len = vlen;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool parse_unsigned_prose_num(std::string_view s, size_t start, double& out_v,
+                                     size_t& out_end) {
+  const size_t n = s.size();
+  if (start >= n || !wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[start]))) {
+    return false;
+  }
+  if (start > 0u) {
+    const unsigned char prev = static_cast<unsigned char>(s[start - 1u]);
+    if (is_word(prev) || prev == '.' || prev == '-' || prev == ':') return false;
+  }
+  auto [j, has_comma] = scan_digits_with_commas(s, start);
+  if (j < n && s[j] == '.' && j + 1u < n &&
+      wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j + 1u]))) {
+    ++j;
+    while (j < n && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[j]))) ++j;
+  }
+  if (j == start || (j - start) > 64u) return false;
+  if (j < n && (is_word(static_cast<unsigned char>(s[j])) || s[j] == '.' || s[j] == ':')) {
+    return false;
+  }
+  double v = 0.0;
+  if (!parse_f64_strip_commas(s.substr(start, j - start), has_comma, v) || v < 0.0 || v >= 1e15) {
+    return false;
+  }
+  out_v = v;
+  out_end = j;
+  return true;
+}
+
+inline bool scan_ascii_word(std::string_view s, size_t start, std::string& out_low,
+                            size_t& out_end) {
+  const size_t n = s.size();
+  size_t i = start;
+  while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+  if (i == start || i >= n) return false;
+  const size_t ws = i;
+  while (i < n &&
+         ((static_cast<unsigned char>(s[i]) >= 'A' && static_cast<unsigned char>(s[i]) <= 'Z') ||
+          (static_cast<unsigned char>(s[i]) >= 'a' && static_cast<unsigned char>(s[i]) <= 'z'))) {
+    ++i;
+  }
+  if (i == ws || (i < n && is_word(static_cast<unsigned char>(s[i])))) return false;
+  out_low = ascii_lower(s.substr(ws, i - ws));
+  out_end = i;
+  return true;
+}
+
+inline bool text_has_prior_role(std::string_view s) {
+  const std::string low = ascii_lower(s);
+  const size_t n = low.size();
+  for (const std::string_view w : {"prior", "previous"}) {
+    size_t pos = 0u;
+    while ((pos = low.find(w, pos)) != std::string::npos) {
+      const bool ok_l = (pos == 0u || !is_word(static_cast<unsigned char>(low[pos - 1u])));
+      const bool ok_r =
+          (pos + w.size() >= n || !is_word(static_cast<unsigned char>(low[pos + w.size()])));
+      if (ok_l && ok_r) return true;
+      pos += w.size();
+    }
+  }
+  return false;
+}
+
+inline std::string format_num(double v) {
+  const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.6f", val);
+  std::string s(buf);
+  if (s.find('.') != std::string::npos) {
+    while (!s.empty() && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+  }
+  return (s == "-0") ? std::string("0") : s;
+}
+
+inline std::string format_fixed(double v, int dp) {
+  const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.*f", dp, val);
+  std::string s(buf);
+  if (!s.empty() && s[0] == '-') {
+    bool all_zero = true;
+    for (size_t i = 1u; i < s.size(); ++i) {
+      if (s[i] != '0' && s[i] != '.') {
+        all_zero = false;
+        break;
+      }
+    }
+    if (all_zero) return s.substr(1u);
+  }
+  return s;
+}
+
+inline void extract_prose_ratio_and_date_time(
+    std::string_view state,
+    std::vector<Measurement>& out_meas,
+    std::set<std::string>& out_prose_deltas,
+    std::vector<std::pair<size_t, size_t>>& out_ratio_spans) {
+  const size_t n = state.size();
+
+  // Rule 4B — Natural Prose Ratios / Error Rates:
+  //   `<num> (?:errors?|failures?|timeouts?|drops?|faults?|rejects?|incidents?)
+  //    (?:out of|in|across|over|per) <den> (?:requests?|transactions?|samples?|calls?|events?|orders?|tickets?)`
+  for (size_t i = 0u; i < n; ++i) {
+    if (!wave2_detail::is_ascii_digit(static_cast<unsigned char>(state[i]))) continue;
+    double num = 0.0;
+    size_t p = 0u;
+    if (!parse_unsigned_prose_num(state, i, num, p)) continue;
+    std::string w1;
+    size_t p1 = 0u;
+    if (!scan_ascii_word(state, p, w1, p1) || !is_prose_ratio_num_noun(w1)) continue;
+    std::string prep;
+    size_t p2 = 0u;
+    if (!scan_ascii_word(state, p1, prep, p2)) continue;
+    size_t after_prep = p2;
+    if (prep == "out") {
+      std::string of_w;
+      size_t p_of = 0u;
+      if (!scan_ascii_word(state, p2, of_w, p_of) || of_w != "of") continue;
+      after_prep = p_of;
+    } else if (prep != "in" && prep != "across" && prep != "over" && prep != "per") {
+      continue;
+    }
+    size_t den_start = after_prep;
+    while (den_start < n && (state[den_start] == ' ' || state[den_start] == '\t')) ++den_start;
+    if (den_start == after_prep) continue;
+    double den = 0.0;
+    size_t p3 = 0u;
+    if (!parse_unsigned_prose_num(state, den_start, den, p3) || den <= 0.0) continue;
+    std::string w2;
+    size_t p4 = 0u;
+    if (!scan_ascii_word(state, p3, w2, p4) || !is_prose_ratio_den_noun(w2)) continue;
+
+    out_ratio_spans.emplace_back(i, p4);
+    const double pct = (100.0 * num) / den;
+    const Unit pct_u{UnitFamily::Pct, 0.01, "%"};
+    push_measurement(out_meas, "computed_error_rate_pct", {"computed", "error", "rate", "pct"},
+                     pct, pct_u, false, 0.0, {}, /*from_prose=*/true);
+    out_prose_deltas.insert("[DELTA] computed_rate: " + format_num(num) + "/" + format_num(den) +
+                            " = " + format_fixed(pct, 4) + "%");
+    i = (p4 > 0u) ? (p4 - 1u) : p4;
+  }
+
+  // Rule 5A — Civil Date (`YYYY-MM-DD`) diffs via shared `days_from_civil`.
+  std::map<int64_t, std::string> dates;
+  for (size_t i = 0u; i + 10u <= n; ++i) {
+    if (i > 0u) {
+      const unsigned char prev = static_cast<unsigned char>(state[i - 1u]);
+      if (wave2_detail::is_ascii_digit(prev) || prev == '-') continue;
+    }
+    if (!wave2_detail::looks_like_date_prefix(state, i)) continue;
+    if (i + 10u < n && state[i + 10u] == '-') continue;
+    const auto y = wave2_detail::parse_u32_digits(state, i, 4u);
+    const auto m = wave2_detail::parse_u32_digits(state, i + 5u, 2u);
+    const auto d = wave2_detail::parse_u32_digits(state, i + 8u, 2u);
+    if (!y || !m || !d) continue;
+    const auto days = wave2_detail::days_from_civil(static_cast<int64_t>(*y), *m, *d);
+    if (!days) continue;
+    dates.emplace(*days, std::string(state.substr(i, 10u)));
+    i += 9u;
+  }
+  if (dates.size() >= 2u) {
+    const auto& [min_d, min_s] = *dates.begin();
+    const auto& [max_d, max_s] = *std::prev(dates.end());
+    const int64_t diff_days = max_d - min_d;
+    const Unit day_u{UnitFamily::Time, 86400.0, "d"};
+    push_measurement(out_meas, "elapsed_days",
+                     {"elapsed", "days", "window", "within", "soak", "sla", "age", "return"},
+                     static_cast<double>(diff_days), day_u, false, 0.0, {}, /*from_prose=*/true);
+    out_prose_deltas.insert("[DELTA] elapsed_days: " + max_s + " - " + min_s + " = " +
+                            std::to_string(diff_days) + " days");
+  }
+
+  // Rule 5B — UTC Clock (`HH:MM`) diffs via shared `parse_hhmm`.
+  std::map<int64_t, std::string> times;
+  for (size_t i = 0u; i < n; ++i) {
+    if (!wave2_detail::is_ascii_digit(static_cast<unsigned char>(state[i]))) continue;
+    if (i > 0u) {
+      const unsigned char prev = static_cast<unsigned char>(state[i - 1u]);
+      if (prev != 'T' && prev != 't' && (is_word(prev) || prev == ':')) continue;
+    }
+    size_t p = i;
+    const auto mins = wave2_detail::parse_hhmm(state, p);
+    if (!mins) continue;
+    if (p < n) {
+      const unsigned char nxt = static_cast<unsigned char>(state[p]);
+      if (nxt != 'Z' && nxt != 'z' && nxt != ':' && is_word(nxt)) continue;
+    }
+    times.emplace(*mins, std::string(state.substr(i, p - i)));
+    // Skip optional `:SS` suffix so `14:10:30` does not re-match `10:30`.
+    if (p + 3u <= n && state[p] == ':' &&
+        wave2_detail::is_ascii_digit(static_cast<unsigned char>(state[p + 1u])) &&
+        wave2_detail::is_ascii_digit(static_cast<unsigned char>(state[p + 2u]))) {
+      p += 3u;
+    }
+    i = (p > 0u) ? (p - 1u) : p;
+  }
+  if (times.size() >= 2u) {
+    const auto& [min_m, min_s] = *times.begin();
+    const auto& [max_m, max_s] = *std::prev(times.end());
+    const int64_t diff_min = max_m - min_m;
+    const Unit min_u{UnitFamily::Time, 60.0, "min"};
+    push_measurement(out_meas, "elapsed_minutes",
+                     {"elapsed", "minutes", "time", "duration", "window", "within", "soak", "sla"},
+                     static_cast<double>(diff_min), min_u, false, 0.0, {}, /*from_prose=*/true);
+    out_prose_deltas.insert("[DELTA] elapsed_time: " + max_s + " - " + min_s + " = " +
+                            std::to_string(diff_min) + " min");
+  }
+}
+
+inline void extract_prose_measurements(
+    std::string_view state,
+    const std::vector<std::pair<size_t, size_t>>& skip_spans,
+    std::vector<Measurement>& out_meas) {
+  const bool strip_current = !text_has_prior_role(state);
+  const auto inside_skip = [&](size_t abs_pos) noexcept {
+    for (const auto& [s, e] : skip_spans) {
+      if (abs_pos >= s && abs_pos < e) return true;
+    }
+    return false;
+  };
+
+  size_t line_base = 0u;
+  while (line_base <= state.size()) {
+    const size_t nl = state.find('\n', line_base);
+    std::string_view line =
+        (nl == std::string_view::npos) ? state.substr(line_base) : state.substr(line_base, nl - line_base);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1u);
+    const std::string low = ascii_lower(line);
+    const size_t ln = low.size();
+    size_t p = 0u;
+    while (p < ln) {
+      size_t vlen = 0u;
+      if (!match_prose_verb(low, p, vlen)) {
+        ++p;
+        continue;
+      }
+      size_t after = p + vlen;
+      if (after >= ln || (line[after] != ' ' && line[after] != '\t')) {
+        p += vlen;
+        continue;
+      }
+      while (after < ln && (line[after] == ' ' || line[after] == '\t')) ++after;
+      if (after >= ln || inside_skip(line_base + after)) {
+        p += vlen;
+        continue;
+      }
+      double v = 0.0;
+      Unit u{};
+      size_t vend = 0u;
+      if (!parse_num_and_unit(line, after, /*allow_leading_dollar=*/true, v, u, vend)) {
+        p += vlen;
+        continue;
+      }
+      if (vend < ln && (is_word(static_cast<unsigned char>(line[vend])) ||
+                        (line[vend] == '-' && vend + 1u < ln &&
+                         wave2_detail::is_ascii_digit(static_cast<unsigned char>(line[vend + 1u]))))) {
+        p = vend;
+        continue;
+      }
+      // Scan backwards from verb start for 1..4 lowercase alpha/underscore words.
+      size_t b = p;
+      while (b > 0u && (line[b - 1u] == ' ' || line[b - 1u] == '\t')) --b;
+      std::vector<std::string> rev_words;
+      while (b > 0u && rev_words.size() < 8u) {
+        if (line[b - 1u] == ' ' || line[b - 1u] == '\t' || line[b - 1u] == '-') {
+          --b;
+          continue;
+        }
+        if (!is_word(static_cast<unsigned char>(line[b - 1u]))) break;
+        const size_t we = b;
+        while (b > 0u && is_word(static_cast<unsigned char>(line[b - 1u]))) --b;
+        const std::string w = ascii_lower(line.substr(b, we - b));
+        bool has_alpha = false;
+        for (unsigned char ch : w) {
+          if (ch >= 'a' && ch <= 'z') {
+            has_alpha = true;
+            break;
+          }
+        }
+        if (!has_alpha || is_prose_key_stop_word(w)) break;
+        rev_words.push_back(w);
+      }
+      if (!rev_words.empty()) {
+        std::vector<std::string> words(rev_words.rbegin(), rev_words.rend());
+        size_t first = 0u;
+        while (first < words.size() && is_prose_leading_article(words[first], strip_current)) {
+          ++first;
+        }
+        if (first < words.size()) {
+          const size_t avail = words.size() - first;
+          const size_t take_from = (avail > 4u) ? (words.size() - 4u) : first;
+          std::string phrase;
+          for (size_t wi = take_from; wi < words.size(); ++wi) {
+            if (!phrase.empty()) phrase.push_back('_');
+            phrase.append(words[wi]);
+          }
+          std::string norm_key = normalize_display_key(phrase);
+          auto tokens = key_tokens(norm_key, false);
+          push_measurement(out_meas, std::move(norm_key), std::move(tokens), v, u,
+                           false, 0.0, {}, /*from_prose=*/true);
+        }
+      }
+      p = vend;
+    }
+    if (nl == std::string_view::npos) break;
+    line_base = nl + 1u;
+  }
+}
+
+inline std::vector<Measurement> extract_state_measurements(
+    std::string_view state,
+    std::set<std::string>* out_prose_deltas = nullptr) {
   std::vector<Measurement> out;
   const size_t n = state.size();
 
@@ -1574,6 +2024,16 @@ inline std::vector<Measurement> extract_state_measurements(std::string_view stat
       ++p;
     }
   }
+
+  // 4B & 5. Natural prose ratios + civil-date (`YYYY-MM-DD`) & UTC-clock (`HH:MM`) diffs.
+  std::set<std::string> local_prose_deltas;
+  auto& prose_deltas = out_prose_deltas ? *out_prose_deltas : local_prose_deltas;
+  std::vector<std::pair<size_t, size_t>> ratio_spans;
+  extract_prose_ratio_and_date_time(state, out, prose_deltas, ratio_spans);
+
+  // 4A. Natural prose measurements (`<1..4 words> <verb> <number>[unit]`).
+  extract_prose_measurements(state, ratio_spans, out);
+
   return out;
 }
 
@@ -1763,18 +2223,6 @@ inline bool convert_delta_to_thresh_unit(const DeltaCandidate& d, const Threshol
     return true;
   }
   return false;
-}
-
-inline std::string format_num(double v) {
-  const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "%.6f", val);
-  std::string s(buf);
-  if (s.find('.') != std::string::npos) {
-    while (!s.empty() && s.back() == '0') s.pop_back();
-    if (!s.empty() && s.back() == '.') s.pop_back();
-  }
-  return (s == "-0") ? std::string("0") : s;
 }
 
 inline std::string format_signed(double v) {
@@ -1978,24 +2426,6 @@ inline std::string strip_option_examples(std::string_view desc) {
   return out;
 }
 
-inline std::string format_fixed(double v, int dp) {
-  const double val = (std::fabs(v) < 1e-12) ? 0.0 : v;
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "%.*f", dp, val);
-  std::string s(buf);
-  if (!s.empty() && s[0] == '-') {
-    bool all_zero = true;
-    for (size_t i = 1u; i < s.size(); ++i) {
-      if (s[i] != '0' && s[i] != '.') {
-        all_zero = false;
-        break;
-      }
-    }
-    if (all_zero) return s.substr(1u);
-  }
-  return s;
-}
-
 inline std::string format_signed_1dp_pct(double v) {
   if (std::fabs(v) < 0.05) return "0.0%";
   const std::string s = format_fixed(std::fabs(v), 1);
@@ -2016,11 +2446,13 @@ inline std::string format_signed_trim_dp(double v, int dp) {
 enum class CohortSide : uint8_t { Base = 0, Cand = 1 };
 
 inline bool role_side(std::string_view tok, CohortSide& out) noexcept {
-  if (tok == "baseline" || tok == "control" || tok == "prior" || tok == "previous") {
+  if (tok == "baseline" || tok == "control" || tok == "prior" || tok == "previous" ||
+      tok == "before") {
     out = CohortSide::Base;
     return true;
   }
-  if (tok == "canary" || tok == "current" || tok == "treatment" || tok == "new") {
+  if (tok == "canary" || tok == "current" || tok == "treatment" || tok == "new" ||
+      tok == "after") {
     out = CohortSide::Cand;
     return true;
   }
@@ -2106,7 +2538,8 @@ inline bool is_count_rate_disqualifier(std::string_view t) noexcept {
 
 inline void extract_delta_facts(const std::vector<Measurement>& measurements,
                                 std::set<std::string>& facts,
-                                std::vector<DeltaCandidate>& out_deltas) {
+                                std::vector<DeltaCandidate>& out_deltas,
+                                std::set<std::string>* prose_deltas = nullptr) {
   struct PairedEntry {
     bool has_base = false;
     std::string base_role;
@@ -2215,7 +2648,9 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
     double cand_v = 0.0;
     Unit eff_u{};
     if (!convert_pair_units(*e.base_m, *e.cand_m, base_v, cand_v, eff_u)) continue;
-    emit_pair_delta(metric_key, e.base_role, base_v, e.cand_role, cand_v, eff_u, false, facts);
+    const bool is_prose_pair = (e.base_m->from_prose || e.cand_m->from_prose);
+    emit_pair_delta(metric_key, e.base_role, base_v, e.cand_role, cand_v, eff_u, false,
+                    (is_prose_pair && prose_deltas) ? *prose_deltas : facts);
     out_deltas.push_back({metric_key, key_tokens(metric_key, false), base_v, cand_v,
                           cand_v - base_v, eff_u});
   }
@@ -2263,12 +2698,18 @@ inline void extract_delta_facts(const std::vector<Measurement>& measurements,
     std::string_view ask,
     const std::vector<std::pair<std::string, std::string>>& options) {
   const std::string_view target_state = compare_detail::isolate_target_state(state);
-  const auto measurements = compare_detail::extract_state_measurements(target_state);
-  if (measurements.empty()) return {};
+  std::set<std::string> prose_deltas;
+  const auto measurements = compare_detail::extract_state_measurements(target_state, &prose_deltas);
+  if (measurements.empty() && prose_deltas.empty()) return {};
 
   std::set<std::string> facts;
   std::vector<compare_detail::DeltaCandidate> deltas;
-  compare_detail::extract_delta_facts(measurements, facts, deltas);
+  compare_detail::extract_delta_facts(measurements, facts, deltas, &prose_deltas);
+  size_t prose_delta_added = 0u;
+  for (const auto& pd : prose_deltas) {
+    if (prose_delta_added >= kProseDeltaFactsMax) break;
+    if (facts.insert(pd).second) ++prose_delta_added;
+  }
 
   std::vector<compare_detail::Threshold> thresholds;
   const std::string_view clean_ask = compare_detail::strip_ask_examples(ask);
@@ -2492,48 +2933,10 @@ inline std::string_view trim_ws(std::string_view s) noexcept {
   return s;
 }
 
-// Howard Hinnant's exact civil-to-days algorithm with strict Gregorian calendar validation.
-inline std::optional<int64_t> days_from_civil(int64_t y, uint32_t m, uint32_t d) noexcept {
-  if (y < 1 || y > 9999 || m < 1u || m > 12u) return std::nullopt;
-  const bool is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
-  uint32_t max_d = 31u;
-  if (m == 4u || m == 6u || m == 9u || m == 11u) {
-    max_d = 30u;
-  } else if (m == 2u) {
-    max_d = is_leap ? 29u : 28u;
-  }
-  if (d < 1u || d > max_d) return std::nullopt;
-  const int64_t y_adj = y - (m <= 2u ? 1 : 0);
-  const int64_t era = (y_adj >= 0 ? y_adj : y_adj - 399) / 400;
-  const uint64_t yoe = static_cast<uint64_t>(y_adj - era * 400);
-  const uint64_t m_adj = static_cast<uint64_t>(m > 2u ? m - 3u : m + 9u);
-  const uint64_t doy = (153u * m_adj + 2u) / 5u + static_cast<uint64_t>(d) - 1u;
-  const uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-  return era * 146097 + static_cast<int64_t>(doe) - 719468;
-}
-
-inline std::optional<uint32_t> parse_u32_digits(std::string_view s, size_t pos,
-                                                size_t count) noexcept {
-  if (pos + count > s.size()) return std::nullopt;
-  uint32_t val = 0u;
-  for (size_t i = 0u; i < count; ++i) {
-    const unsigned char c = static_cast<unsigned char>(s[pos + i]);
-    if (c < '0' || c > '9') return std::nullopt;
-    val = val * 10u + static_cast<uint32_t>(c - '0');
-  }
-  return val;
-}
-
-inline bool looks_like_date_prefix(std::string_view s, size_t pos) noexcept {
-  if (pos + 10u > s.size()) return false;
-  auto is_d = [&](size_t idx) noexcept {
-    const unsigned char c = static_cast<unsigned char>(s[idx]);
-    return c >= '0' && c <= '9';
-  };
-  return is_d(pos) && is_d(pos + 1u) && is_d(pos + 2u) && is_d(pos + 3u) &&
-         s[pos + 4u] == '-' && is_d(pos + 5u) && is_d(pos + 6u) && s[pos + 7u] == '-' &&
-         is_d(pos + 8u) && is_d(pos + 9u) && (pos + 10u == s.size() || !is_d(pos + 10u));
-}
+using wave2_detail::days_from_civil;
+using wave2_detail::looks_like_date_prefix;
+using wave2_detail::parse_hhmm;
+using wave2_detail::parse_u32_digits;
 
 inline std::optional<std::string> eval_date_diff(std::string_view s) {
   if (!looks_like_date_prefix(s, 0u)) return std::nullopt;
@@ -2559,23 +2962,6 @@ inline std::optional<std::string> eval_date_diff(std::string_view s) {
   while (p < s.size() && is_ws(s[p])) ++p;
   if (p != s.size()) return std::nullopt;
   return "=" + std::to_string(*days1 - *days2) + "d";
-}
-
-inline std::optional<int64_t> parse_hhmm(std::string_view s, size_t& p) noexcept {
-  const size_t h0 = p;
-  while (p < s.size() && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[p]))) ++p;
-  const size_t hlen = p - h0;
-  if (hlen < 1u || hlen > 2u || p >= s.size() || s[p] != ':') return std::nullopt;
-  const auto hh = parse_u32_digits(s, h0, hlen);
-  ++p;
-  const auto mm = parse_u32_digits(s, p, 2u);
-  if (!hh || !mm) return std::nullopt;
-  p += 2u;
-  if (p < s.size() && wave2_detail::is_ascii_digit(static_cast<unsigned char>(s[p]))) {
-    return std::nullopt;
-  }
-  if (*hh > 23u || *mm > 59u) return std::nullopt;
-  return static_cast<int64_t>(*hh) * 60 + static_cast<int64_t>(*mm);
 }
 
 inline std::optional<std::string> eval_time_diff(std::string_view s) {
