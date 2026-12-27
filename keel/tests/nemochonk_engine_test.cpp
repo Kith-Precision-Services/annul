@@ -1938,8 +1938,9 @@ int main() {
         uint64_t fm2e_blob, X_rot, X_sum, topk_ids, act_out;
         int32_t M, top_k, max_N, K;
         float clamp_scale;
+        int32_t raw_out;
       } a1{b_w1.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_ids.gpu_addr, b_act.gpu_addr,
-           M, TOPK, MAX_H, K_LAT, 16.0f};
+           M, TOPK, MAX_H, K_LAT, 16.0f, 0};
       struct W2Args {
         uint64_t fm2e_blob, X_rot, X_sum, topk_ids, topk_weights, lat_partial;
         int32_t M, top_k, N, max_K;
@@ -1953,10 +1954,11 @@ int main() {
         uint64_t fm2e_blob, X_rot, X_sum, g_off, g_m, g_slot, g_w, act_out, lat_partial;
         int32_t top_k, N_stride, K_stride;
         float clamp_scale;
+        int32_t raw_out;
       } ag1{b_w1.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_goff.gpu_addr, b_gm.gpu_addr, b_gslot.gpu_addr, b_gw.gpu_addr,
-            b_act.gpu_addr, 0u, TOPK, MAX_H, K_LAT, 16.0f},
+            b_act.gpu_addr, 0u, TOPK, MAX_H, K_LAT, 16.0f, 0},
         ag2{b_w2.gpu_addr, b_rot.gpu_addr, b_sum.gpu_addr, b_goff.gpu_addr, b_gm.gpu_addr, b_gslot.gpu_addr, b_gw.gpu_addr,
-            0u, b_out_grp.gpu_addr, TOPK, K_LAT, MAX_H, 0.0f};
+            0u, b_out_grp.gpu_addr, TOPK, K_LAT, MAX_H, 0.0f, 0};
 
       catalyst_metal::MetalBurstBuilder burst(dev);
       assert(burst.begin(merr));
