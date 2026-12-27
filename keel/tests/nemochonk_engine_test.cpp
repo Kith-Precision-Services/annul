@@ -1833,6 +1833,46 @@ void test_idx_k_write_slots_separate_lds_slots() {
   std::printf("[PASS] idx_k_write_slots uses separate mean/var LDS slots (AMD/CUDA + Metal)\n");
 }
 
+// Words read many at a time: every pass gives the same hidden state for every place, and the one that reading word by
+// word gives. The attention kernel for reading takes four words in one group; without a wait between them their
+// scores ran into each other, differently in every pass.
+void test_reading_many_words_repeats_itself(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    NemoChonkAqlEngine eng;
+    if (!eng.init(make_test_init_opts(256, 128, 1, q, hsaco_env), err) || !eng.load_model_from_memory(shards, err)) {
+      std::fprintf(stderr, "engine did not open: %s\n", err.c_str());
+      std::abort();
+    }
+    const size_t D = static_cast<size_t>(eng.arch().dim);
+    float farthest = 0.0f;
+    for (const int32_t n : {8, 10, 33, 64, 128}) {
+      std::vector<int32_t> words, am;
+      for (int32_t i = 0; i < n; ++i) words.push_back((i * 29 + 7) % 64);
+      std::vector<float> one_by_one, first;
+      eng.reset_state();
+      for (int32_t w : words) {
+        std::vector<float> h;
+        const int32_t one[1] = {w};
+        assert(eng.forward_trunk_impl(one, 1, am, nullptr, &h, err));
+        one_by_one.insert(one_by_one.end(), h.begin(), h.end());
+      }
+      for (int32_t pass = 0; pass < 12; ++pass) {
+        std::vector<float> h;
+        eng.reset_state();
+        assert(eng.forward_trunk_impl(words, 1, am, nullptr, &h, err));
+        assert(h.size() == static_cast<size_t>(n) * D);
+        if (pass == 0) first = h;
+        assert(h == first);
+      }
+      farthest = std::max(farthest, max_abs_diff_vec(first, one_by_one));
+    }
+    assert(farthest < 0.4f);
+    std::printf("[PASS] reading many words at once repeats itself and agrees with word by word (max_diff=%.2e)\n", farthest);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1862,6 +1902,9 @@ int main() {
     return 0;
   }
 #endif
+  for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
+    test_reading_many_words_repeats_itself(shards, q, hsaco_env);
+  }
   for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
     test_prompt_reaches_the_drafter(shards, q, hsaco_env);
     test_accepted_words_leave_no_hole(shards, q, hsaco_env);
