@@ -343,6 +343,80 @@ void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
   std::printf("[PASS] a full seat gives its oldest page\n");
 }
 
+// A page nobody has asked about for a second leaves the card, and its caller still finds it warm: the next turn, a
+// turn after midnight, and one that comes when every slot has since been taken.
+void test_an_idle_page_waits_in_standby(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, int slots) {
+  const auto wait_for = [&](uint64_t moves) {  // since the seat opened: a copy that was taken back stays, so it cannot tell
+    for (int i = 0; i < 400 && engine.standby_stats().moved < moves; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    assert(engine.standby_stats().moved >= moves);
+  };
+  const std::string mine = words(1100, 1), answer = words(40, 2);
+  const Asked cold = ask(sched, body("S", {mine}));
+  assert(cold.warm == 0);
+  // The gateway knows a conversation by the pos its slot shows. Parked, the same count stands in /health.
+  int32_t shown = 0;
+  std::string slots_now = sched.slots_json();
+  for (int i = 0; i < 80 && slots_now.find("\"is_processing\":true") != std::string::npos; ++i) {  // until her last word is in
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    slots_now = sched.slots_json();
+  }
+  for (size_t at = 0; (at = slots_now.find("\"pos\":", at)) != std::string::npos; at += 6) {
+    shown = std::max(shown, static_cast<int32_t>(std::atoi(slots_now.c_str() + at + 6)));
+  }
+  assert(shown >= cold.prompt - 1);
+  wait_for(1);
+  assert(engine.kv_resident_bytes() == 0 && engine.standby_stats().bytes > 0);
+  assert(engine.standby_positions() == std::vector<int32_t>{shown});
+  const std::string listed = "\"pos\":[" + std::to_string(shown) + "]";
+  for (int i = 0; i < 200 && sched.health_json().find(listed) == std::string::npos; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  assert(sched.health_json().find(listed) != std::string::npos);
+  const Asked back = ask(sched, body("S", {mine, answer, "And then?"}));
+  assert(back.warm >= cold.prompt - 1 && engine.standby_stats().restored == 1);
+
+  // Every slot taken by others while it is away.
+  wait_for(2);
+  for (int i = 0; i < slots; ++i) assert(ask(sched, body("S", {words(300, 60 + i)})).warm < 300);
+  assert(ask(sched, body("S", {mine, answer, "And then?"})).warm == back.prompt - 1);
+  // And before it has idled at all: it steps aside for whoever takes its lane.
+  const std::string hasty = words(900, 3);
+  const Asked just_now = ask(sched, body("S", {hasty}));
+  for (int i = 0; i < slots; ++i) assert(ask(sched, body("S", {words(300, 80 + i)})).warm < 300);
+  assert(ask(sched, body("S", {hasty, answer, "And then?"})).warm >= just_now.prompt - 1);
+  std::printf("[PASS] an idle page waits in standby and its caller finds it warm\n");
+
+  // Opened on day 100, asked again on day 101: written for the new day alone it would share only the opening.
+  const auto ask_on = [&](const std::string& json, int32_t today) {
+    static uint64_t seq = 9000;
+    CliOptions welcome{};
+    welcome.frame = kps::serve::MuseFrame::Welcome;
+    auto req = parse_openai_chat_request(json, welcome);
+    assert(req.page.dated);
+    auto days = muse_day_pages(tokenizer(), req, today, sched.earlier_days(today));
+    auto toks = days.front().toks;
+    auto job = std::make_shared<MuseJob>("d", ++seq, std::move(toks), std::move(req), MuseToolConstraint{});
+    job->first_message_end = days.front().opening_end;
+    job->day = days.front().day;
+    job->days = std::move(days);
+    sched.enqueue(job);
+    std::unique_lock<std::mutex> lk(job->mu);
+    job->cv.wait(lk, [&] { return job->finished; });
+    assert(!job->failed);
+    return std::pair{job->cached_toks, job->day};
+  };
+  const std::string evening = words(700, 5), said = words(30, 6);
+  assert(ask_on(body("S", {evening}), 100).second == 100);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  while (engine.kv_resident_bytes() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  for (int i = 0; i < slots; ++i) ask_on(body("S", {words(300, 80 + i)}), 101);  // no slot remembers day 100
+  const auto [warm, day] = ask_on(body("S", {evening, said, "Still here?"}), 101);
+  assert(day == 100 && warm >= 700);
+  std::printf("[PASS] a page in standby is found again after midnight\n");
+}
+
 void test_the_first_message_ends_where_the_tokenizer_says() {
   const auto start = static_cast<int32_t>(tokenizer().piece_to_id.at("<|start|>"));
   const auto check = [&](const std::string& json) {
@@ -422,9 +496,11 @@ void test_one_oom_slot_does_not_fail_its_wave(const std::vector<uint8_t>& blob,
       return s;
     };
     auto j0 = make_job(make_sized_prompt(edge_toks, 'a'), 6);
-    auto j1 = make_job(make_sized_prompt(peer_toks, 'b'), 12);
-    auto j2 = make_job(make_sized_prompt(peer_toks, 'c'), 12);
-    assert(j1->ptoks.size() + 12u <= kBandToks && j2->ptoks.size() + 12u <= kBandToks);
+    // The peers must still be writing when j0 crosses: a finished one's page moves to standby and makes j0 the room.
+    constexpr int kPeerWrites = 400;
+    auto j1 = make_job(make_sized_prompt(peer_toks, 'b'), kPeerWrites);
+    auto j2 = make_job(make_sized_prompt(peer_toks, 'c'), kPeerWrites);
+    assert(j1->ptoks.size() + kPeerWrites <= kBandToks && j2->ptoks.size() + kPeerWrites <= kBandToks);
 
     sched.enqueue(j0);
     sched.enqueue(j1);
@@ -473,6 +549,16 @@ void test_fair_chunked_prefill_policy() {
     assert(p_mix.sid == 2 && p_mix.rem == 1500 && p_mix.is_warm_or_short && p_mix.n_warm == 1 && p_mix.n_bound == 2);
   }
 
+  // 1b. By arrival, whoever came first is read to the end wherever the turns stood, up to 8,192 new words; a longer read waits.
+  {
+    std::vector<PrefillCandidate> c = {{0, 1500, 900, 7}, {1, 1500, 1500, 5}, {2, 30000, 30000, 1}, {3, 600, 600, 9}};
+    assert(pick_next_prefill_slot(c, 1).sid == 3 && pick_next_prefill_slot(c, 1, true).sid == 1);
+    assert(pick_next_prefill_slot(c, 1, true).is_warm_or_short && pick_next_prefill_slot(c, 1, true).n_warm == 3);
+    c.push_back({4, 2300, 2300, 4});  // just past the short line: last by turns, first by arrival
+    assert(pick_next_prefill_slot(c, 1).sid == 3 && pick_next_prefill_slot(c, 1, true).sid == 4);
+    assert(!pick_next_prefill_slot(c, 1, true).is_warm_or_short);
+    assert(pick_next_prefill_slot({{2, 30000, 30000, 1}}, -1, true).sid == 2);
+  }
   // 2. Co-arriving warm round-robin when !has_active_decode + max_steps_here=1 when has_active_decode.
   {
     const std::vector<PrefillCandidate> four_warm{
@@ -541,10 +627,57 @@ void test_fair_chunked_prefill_policy() {
       assert(parse_cli(4, const_cast<char**>(good_args), o, cli_err) && o.dflash_draft_block == 6);
       const char* zero_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "0"};
       assert(parse_cli(4, const_cast<char**>(zero_args), o, cli_err) && o.dflash_draft_block == 0);
+      CliOptions tiles_def, tiles_off;
+      const char* def_args[] = {"annul_muse_serve", "--model", "m"};
+      const char* off_args[] = {"annul_muse_serve", "--model", "m", "--no-q8-tiles"};
+      assert(parse_cli(3, const_cast<char**>(def_args), tiles_def, cli_err) && tiles_def.q8_tiles);
+      assert(parse_cli(4, const_cast<char**>(off_args), tiles_off, cli_err) && !tiles_off.q8_tiles);
+      CliOptions wide_off;
+      const char* wide_args[] = {"annul_muse_serve", "--model", "m", "--wide-lookback"};
+      assert(!tiles_def.wide_lookback && parse_cli(4, const_cast<char**>(wide_args), wide_off, cli_err) && wide_off.wide_lookback);
       const char* bad_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "1"};
       assert(!parse_cli(4, const_cast<char**>(bad_args), o, cli_err));
       const char* bad_hi[] = {"annul_muse_serve", "--self-test", "--dflash-draft-block", "17"};
       assert(!parse_cli(4, const_cast<char**>(bad_hi), o, cli_err));
+    }
+
+    // --bench measures the loop the way it is served: a loaded loop sidecar
+    // defaults loop_exit_eps to 0.05. An explicit --loop-exit-eps (even 0)
+    // wins, and serving (no --bench) keeps the 0.0 default.
+    {
+      CliOptions o{};
+      std::string cli_err;
+      const char* bench_args[] = {"annul_muse_serve", "--self-test", "--bench", "--loop-sidecar", "loop.safetensors"};
+      assert(parse_cli(5, const_cast<char**>(bench_args), o, cli_err) && o.bench &&
+             o.loop_exit_eps == 0.05);
+      const char* bench_zero[] = {"annul_muse_serve", "--self-test", "--bench", "--loop-sidecar",
+                                  "loop.safetensors", "--loop-exit-eps", "0"};
+      assert(parse_cli(7, const_cast<char**>(bench_zero), o, cli_err) && o.loop_exit_eps == 0.0);
+      CliOptions serve_o{};
+      const char* serve_args[] = {"annul_muse_serve", "--self-test", "--loop-sidecar", "loop.safetensors"};
+      assert(parse_cli(4, const_cast<char**>(serve_args), serve_o, cli_err) && !serve_o.bench &&
+             serve_o.loop_exit_eps == 0.0);
+      CliOptions no_sidecar_o{};
+      const char* bench_no_sidecar[] = {"annul_muse_serve", "--self-test", "--bench"};
+      assert(parse_cli(3, const_cast<char**>(bench_no_sidecar), no_sidecar_o, cli_err) &&
+             no_sidecar_o.bench && no_sidecar_o.loop_exit_eps == 0.0);
+    }
+
+    // --kv-standby-idle-s / --kv-standby-ram-mib CLI validation.
+    {
+      const auto parse = [](const char* flag, const char* value, CliOptions& o) {
+        std::string cli_err;
+        const char* args[] = {"annul_muse_serve", "--self-test", flag, value};
+        return parse_cli(4, const_cast<char**>(args), o, cli_err);
+      };
+      CliOptions o{};
+      assert(o.kv_standby_idle_s == -1 && o.kv_standby_ram_mib == 0);
+      assert(parse("--kv-standby-idle-s", "300", o) && o.kv_standby_idle_s == 300);
+      assert(parse("--kv-standby-idle-s", "auto", o) && o.kv_standby_idle_s == -1);
+      assert(parse("--kv-standby-idle-s", "0", o) && o.kv_standby_idle_s == 0);
+      assert(parse("--kv-standby-ram-mib", "8192", o) && o.kv_standby_ram_mib == 8192);
+      assert(!parse("--kv-standby-idle-s", "-5", o) && !parse("--kv-standby-idle-s", "soon", o));
+      assert(!parse("--kv-standby-ram-mib", "-1", o));
     }
 
     // Solo warm with no active decode still runs 4-step fast path; active decode ALWAYS caps at 1 step.
@@ -783,7 +916,8 @@ int main() {
       FakeSlot& operator*() const noexcept { return *p; }
     };
 
-    const auto now = std::chrono::steady_clock::now();
+    // This clock starts with the box, and one just started has no 400 s behind it.
+    const auto now = std::chrono::steady_clock::now() + std::chrono::hours(1);
     // Discrete VRAM: host MemAvailable (64 MiB) < 256 MiB keeps fresh slots and only TTL-evicts expired slot 0.
     {
       std::vector<FakeSlot> slots{
@@ -854,6 +988,7 @@ int main() {
   init.max_ctx = 2048;
   init.max_batch = 320;
   init.max_slots = 4;
+  init.kv_standby_idle_s = 0;  // standby has a seat of its own below
   if (hsaco) init.hsaco_path = hsaco;
   CliOptions opts{};
   opts.ctx = init.max_ctx;
@@ -874,6 +1009,23 @@ int main() {
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
+  kps::keel::muse_test::run_isolated([&] {
+    auto idle = init;
+    idle.kv_standby_idle_s = 1;
+    idle.min_free_ram_mib = 64;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(idle, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+    if (engine.standby_idle_s() == 0) {
+      std::printf("[SKIP] no card for an idle page to leave\n");
+      return;
+    }
+    MuseScheduler sched(engine, tokenizer(), opts);
+    test_an_idle_page_waits_in_standby(engine, sched, idle.max_slots);
+  });
   test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
   test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco);
   test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);

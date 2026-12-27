@@ -486,7 +486,12 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_post_res_pre_norm_had12
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
 
-  __shared__ float s_wave[8];
+  // Separate slots for post-norm and pre-norm avoid an intra-WG LDS WAR race
+  // between reading inv1 and wave 0 writing ss2 with no barrier in between.
+  __shared__ float s_wave1[8];
+  __shared__ float s_inv1;
+  __shared__ float s_wave2[8];
+  __shared__ float s_inv2;
   float* rm = res + static_cast<size_t>(m) * D;
   const float* dm = delta + static_cast<size_t>(m) * D;
   float4* r4 = reinterpret_cast<float4*>(rm);
@@ -502,14 +507,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_post_res_pre_norm_had12
     ss1 = fmaf(d.z, d.z, ss1);
     ss1 = fmaf(d.w, d.w, ss1);
   }
-  ss1 = muse_wave_sum(ss1);
-  if (lane == 0) s_wave[wave] = ss1;
-  __syncthreads();
-  float t1 = (tid < 8) ? s_wave[tid] : 0.0f;
-  t1 = muse_wave_sum(t1);
-  if (tid == 0) s_wave[0] = rsqrtf(t1 / static_cast<float>(D) + post_eps);
-  __syncthreads();
-  const float inv1 = s_wave[0];
+  const float inv1 = muse_wg256_inv_rms(ss1, s_wave1, &s_inv1, tid, wave, lane, D, post_eps);
 
   float* tapm = tap_dst ? (tap_dst + static_cast<size_t>(m) * tap_stride) : nullptr;
   uint16_t* tap16m = tap_f16_dst ? (tap_f16_dst + static_cast<size_t>(m) * tap_stride) : nullptr;
@@ -539,14 +537,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_post_res_pre_norm_had12
   }
   if (!pre_w) return;
 
-  ss2 = muse_wave_sum(ss2);
-  if (lane == 0) s_wave[wave] = ss2;
-  __syncthreads();
-  float t2 = (tid < 8) ? s_wave[tid] : 0.0f;
-  t2 = muse_wave_sum(t2);
-  if (tid == 0) s_wave[0] = rsqrtf(t2 / static_cast<float>(D) + pre_eps);
-  __syncthreads();
-  const float inv2 = s_wave[0];
+  const float inv2 = muse_wg256_inv_rms(ss2, s_wave2, &s_inv2, tid, wave, lane, D, pre_eps);
 
   const int32_t n_grp = D >> 7;
   const size_t q_stride = use_iu4 ? static_cast<size_t>(D >> 1) : static_cast<size_t>(D);

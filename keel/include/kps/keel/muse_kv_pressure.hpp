@@ -52,14 +52,133 @@ struct Hold {
   }
 };
 
-template<class Pool>
-[[nodiscard]] size_t snapshot_victim(const Pool& pool, const int32_t* pinned) noexcept {
+// The copy used longest ago among those `may_go` allows, or pool.size().
+template<class Pool, class MayGo>
+[[nodiscard]] size_t snapshot_victim(const Pool& pool, const int32_t* pinned, MayGo may_go) noexcept {
   size_t victim = pool.size();
   for (size_t i = 0; i < pool.size(); ++i) {
-    if (pinned && static_cast<int32_t>(i) == *pinned) continue;
+    if ((pinned && static_cast<int32_t>(i) == *pinned) || !may_go(pool[i])) continue;
     if (victim == pool.size() || pool[i].last_used_seq < pool[victim].last_used_seq) victim = i;
   }
   return victim;
+}
+
+// Standby: an idle lane's page waits in host memory instead of on the card, and is put back when its caller returns.
+
+// A copy its caller has taken back whole stays a while, since others may start from the same text: ten minutes from
+// the last who did.
+inline constexpr int32_t kTakenCopyS = 600;
+
+// The standby copy to give up first, or pool.size(): one taken back by the only caller it had, then the one whose
+// caller has been away longest. With `than`, of the latter only one away since before that: a newer page never goes for
+// an older one.
+template<class Pool, class Time>
+[[nodiscard]] size_t oldest_standby(const Pool& pool, const int32_t* pinned, const Time* than) noexcept {
+  size_t oldest = pool.size();
+  for (size_t i = 0; i < pool.size(); ++i) {
+    const auto& c = pool[i];
+    if (!c.standby || (pinned && static_cast<int32_t>(i) == *pinned)) continue;
+    if (than && c.taken != 1 && !(c.lane_last_used < *than)) continue;
+    const bool first = oldest == pool.size() ||
+        ((c.taken == 1) != (pool[oldest].taken == 1) ? c.taken == 1 : c.lane_last_used < pool[oldest].lane_last_used);
+    if (first) oldest = i;
+  }
+  return oldest;
+}
+
+// Two minutes: a pause between turns usually ends sooner and then costs nothing, while a lane left longer would hold
+// card memory for hours. Putting a page back takes a fraction of a second, reading it again takes minutes.
+inline constexpr int32_t kStandbyIdleS = 120;
+
+// Seconds a lane idles before it moves, 0 for never. Asked for nothing (-1), it is on only where the card has memory
+// of its own: in shared memory a copy frees nothing.
+[[nodiscard]] constexpr int32_t standby_idle_s(int32_t asked, bool card_has_own_memory) noexcept {
+  return asked >= 0 ? asked : (card_has_own_memory ? kStandbyIdleS : 0);
+}
+
+// The most bytes standby pages may take: what was asked for, else three eighths of the host's memory. The AMD driver
+// pins no more than half of it, for everything together. A host that cannot say how much it has (0) is held by its
+// free-memory floor alone.
+[[nodiscard]] constexpr size_t standby_budget(int32_t asked_mib, size_t host_total_bytes) noexcept {
+  if (asked_mib > 0) return static_cast<size_t>(asked_mib) << 20;
+  return host_total_bytes > 0u ? host_total_bytes / 8u * 3u : std::numeric_limits<size_t>::max();
+}
+
+// What standby must leave free on the host, for everything else that lives there: an eighth of it, or more if asked.
+[[nodiscard]] constexpr size_t standby_host_floor(int32_t min_free_mib, size_t host_total_bytes) noexcept {
+  return std::max(min_free_mib > 0 ? static_cast<size_t>(min_free_mib) << 20 : size_t{0}, host_total_bytes / 8u);
+}
+
+struct RingRows {
+  int32_t start = 0;
+  int32_t count = 0;
+};
+
+// The rows before `to` that a ring of `cap` still holds, for a page written as far as `written` whose history began at
+// `from`. The oldest is only ever read when nothing was overwritten yet: then it is row 0, inside a short page's window.
+[[nodiscard]] constexpr RingRows ring_rows_held(int32_t from, int32_t to, int32_t written, int32_t cap) noexcept {
+  const int32_t start = std::min(to, std::max({0, from, written - cap}));
+  return {start, to - start};
+}
+
+struct StandbyRoom {
+  size_t held = 0;        // bytes the copies take now
+  size_t budget = 0;      // the most they may take
+  size_t host_free = 0;   // what the host has left, 0 when it cannot say
+  size_t host_floor = 0;  // what must stay free
+
+  [[nodiscard]] constexpr bool host_is_short() const noexcept { return host_free > 0u && host_free < host_floor; }
+  [[nodiscard]] constexpr bool fits(size_t bytes) const noexcept {
+    return bytes <= budget && held <= budget - bytes && host_free >= host_floor && bytes <= host_free - host_floor;
+  }
+  // Whether it would fit once the copies that may go for it, `older` bytes of them, had gone. Otherwise none should.
+  [[nodiscard]] constexpr bool could_fit(size_t bytes, size_t older) const noexcept {
+    return StandbyRoom{held - std::min(held, older), budget, host_free + older, host_floor}.fits(bytes);
+  }
+};
+
+struct IdleLane {
+  int32_t slot = -1;
+  bool can_move = false;
+  double idle_s = 0.0;
+};
+
+// The lane idle longest, once it has idled `after_s`; -1 for none.
+[[nodiscard]] inline int32_t lane_for_standby(std::span<const IdleLane> lanes, double after_s) noexcept {
+  const IdleLane* pick = nullptr;
+  for (const auto& l : lanes) {
+    if (l.can_move && l.idle_s >= after_s && (!pick || l.idle_s > pick->idle_s)) pick = &l;
+  }
+  return pick ? pick->slot : -1;
+}
+
+// Whether a caller who shares `rows` of a copy is the one who left it: she asks again with all she had asked, and only
+// what she was answered may be written otherwise now, or the few tokens that open an answer. Callers who share long
+// instructions share most of a copy too, and are not her.
+[[nodiscard]] constexpr bool is_her_own_copy(size_t rows, int32_t asked_rows) noexcept {
+  return asked_rows > 0 && rows + 16u >= static_cast<size_t>(asked_rows);
+}
+
+// Whole pages that rows [0, rows) touch.
+[[nodiscard]] constexpr size_t pages_for_rows(size_t rows, size_t row_bytes, size_t page_bytes) noexcept {
+  return page_bytes ? (rows * row_bytes + page_bytes - 1u) / page_bytes : 0u;
+}
+
+// What a lane still backs past the rows it has. Nothing reads those pages again: a lane that was rewound for a
+// shorter page kept them, and if it grows it writes them anew.
+struct DeadPages {
+  int32_t slot = -1;
+  bool idle = false;  // no request, clone or batch is using the lane
+  size_t bytes = 0;
+};
+
+// The lane to take dead pages from: the idle one holding the most, or -1 when none holds any.
+[[nodiscard]] inline int32_t most_dead_pages(std::span<const DeadPages> lanes) noexcept {
+  const DeadPages* most = nullptr;
+  for (const auto& l : lanes) {
+    if (l.idle && l.bytes > 0u && (!most || l.bytes > most->bytes)) most = &l;
+  }
+  return most ? most->slot : -1;
 }
 
 template<class Resident, class Reclaim>
