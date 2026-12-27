@@ -38,25 +38,45 @@ inline std::vector<std::string> split_list(const std::string& s) {
   return out;
 }
 
-// Processes with the GPU's compute device open, other than this one and the PIDs in `agreed`.
+// Processes with the GPU's compute device open, other than this one and the PIDs in `agreed`. The driver lists them for
+// everyone. Without its list each process is asked what it has open, and those that will not say may hold the card.
 inline std::vector<std::string> gpu_holders(const std::vector<std::string>& agreed) {
   namespace fs = std::filesystem;
   std::vector<std::string> out;
   std::error_code ec;
+  const auto other = [&](const std::string& pid) {
+    return !pid.empty() && pid.find_first_not_of("0123456789") == std::string::npos && pid != std::to_string(getpid()) &&
+           std::ranges::find(agreed, pid) == agreed.end();
+  };
+  const auto name = [](const std::string& pid) {
+    std::string comm;
+    std::getline(std::ifstream("/proc/" + pid + "/comm"), comm);
+    return comm + " (" + pid + ")";
+  };
+  if (fs::directory_iterator listed("/sys/class/kfd/kfd/proc", ec); !ec) {
+    for (const auto& p : listed) {
+      if (const std::string pid = p.path().filename(); other(pid)) out.push_back(name(pid));
+    }
+    return out;
+  }
+  size_t silent = 0;
   for (const auto& p : fs::directory_iterator("/proc", ec)) {
     const std::string pid = p.path().filename();
-    if (pid.find_first_not_of("0123456789") != std::string::npos || pid == std::to_string(getpid()) ||
-        std::ranges::find(agreed, pid) != agreed.end()) continue;
+    if (!other(pid)) continue;
     std::error_code e2;
-    for (const auto& f : fs::directory_iterator(p.path() / "fd", e2)) {
+    const fs::directory_iterator open(p.path() / "fd", e2);
+    if (e2) {
+      silent += fs::exists(p.path(), e2);
+      continue;
+    }
+    for (const auto& f : open) {
       std::error_code e3;
       if (fs::read_symlink(f.path(), e3) != "/dev/kfd") continue;
-      std::string comm;
-      std::getline(std::ifstream(p.path() / "comm"), comm);
-      out.push_back(comm + " (" + pid + ")");
+      out.push_back(name(pid));
       break;
     }
   }
+  if (silent > 0) out.push_back("perhaps one of " + std::to_string(silent) + " processes of other users that do not say (run as root to ask them)");
   return out;
 }
 

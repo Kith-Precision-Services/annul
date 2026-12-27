@@ -527,7 +527,7 @@ void test_standby_keeps_to_its_room() {
   const int32_t pinned = 3;
   assert(muse_kv::snapshot_victim(pool, nullptr, on_card) == 3 && muse_kv::snapshot_victim(pool, &pinned, on_card) == 1);
   assert(muse_kv::snapshot_victim(pool, nullptr, [](const Copy& c) { return c.standby; }) == 2);
-  struct Away { bool standby; int lane_last_used; int taken = 0; };
+  struct Away { bool standby; int lane_last_used; int taken = 0; uint64_t copy_id = 0; };
   const std::vector<Away> away{{true, 50}, {false, 1}, {true, 20}, {true, 30}};
   const int32_t held = 2;
   const int before = 20, after = 21;
@@ -537,6 +537,7 @@ void test_standby_keeps_to_its_room() {
   // One its only caller has back goes before any other, however new. One that several started from waits its turn.
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 1}, {true, 95, 1}}, nullptr, &before) == 1);
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 2}}, nullptr, any) == 0);
+  assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20, 0, 7}, {true, 90, 1, 8}}, nullptr, any, 8) == 0);  // kept until its page is out
   std::printf("[PASS] standby keeps to its budget and the host's floor, and card pressure never picks its copies\n");
 }
 
@@ -756,6 +757,88 @@ void test_standby_copies_come_and_go(Seat& s) {
   assert(s.engine.run_standby(0.0) && !s.engine.run_standby(0.0));
   assert(s.engine.slot_pos(0) == 1900 && s.engine.slot_pos(1) == 0 && stats().copies == 1);
   std::printf("[PASS] standby copies serve a stranger, replace themselves, and take the page the card has no room for\n");
+}
+
+// Lanes whose rings never wrap here, so a stranger's prompt can keep the opening of another's page in place.
+constexpr Shape kLongRings{.target_window = 8, .assistant_window = 8, .ring = 1024, .standby = true};
+
+// A copy is replaced only by the page its own caller went on to, never by that of someone who was given her lane.
+void test_a_strangers_page_never_replaces_her_copy(Seat& s) {
+  const auto stats = [&] { return s.engine.standby_stats(); };
+  const Toks text = page(400, 1), hers = join(text, page(20, 5));
+  const Toks stranger = join(Toks(text.begin(), text.begin() + 300), page(40, 9));
+  s.read(0, text);
+  assert(s.engine.run_standby(0.0) && stats().copies == 1);
+  assert(s.read(0, hers).warm == 400 && stats().copies == 1);  // she is back in the lane, and her copy stays a while
+  assert(s.read(0, stranger).warm == 300);                     // her lane goes to a stranger, over her page
+  assert(s.engine.run_standby(0.0));
+  assert(stats().copies == 2 && s.engine.standby_prefix_len(hers) == 400);
+  assert(s.read(1, hers).warm == 400);
+  std::printf("[PASS] a stranger's page never replaces the copy of the one whose lane it got\n");
+}
+
+// A lane is taken over in place only by who goes on from all its caller had asked. A shared opening, however long, is not that.
+void test_a_shared_opening_does_not_cost_her_page(Seat& s) {
+  const Toks opening = page(300, 7), hers = join(opening, page(100, 8)), his = join(opening, page(60, 9));
+  const int32_t next = s.read(0, hers).next;
+  s.write_alone(0, next, 30);
+  assert(s.engine.reusable_prefix_len(0, his) == 300);
+  assert(!s.engine.put_page_aside(0, join(hers, page(10, 4)), true));  // her own next turn, without what she was answered
+  assert(!s.engine.put_page_aside(0, hers, true));                     // or the same again
+  assert(s.engine.slot_pos(0) == 430);
+  assert(s.engine.put_page_aside(0, his, true) && s.engine.slot_pos(0) == 0);
+  assert(s.read(0, his).warm == 300);
+  assert(s.engine.standby_prefix_len(hers) == 399 && s.read(1, hers).warm == 399);
+  std::printf("[PASS] a page that shares only an opening with the next caller waits in host memory, whole\n");
+}
+
+// Marks and copies share one budget: what is there is never more, and marks alone never keep every page from moving.
+void test_marks_and_copies_share_one_budget(Seat& s) {
+  const auto stats = [&] { return s.engine.standby_stats(); };
+  const auto within = [&] { return stats().bytes + stats().mark_bytes <= stats().budget; };
+  s.read(0, page(300, 1));
+  const size_t mark = stats().mark_bytes;
+  assert(stats().marks == 1 && mark * 2 < stats().budget && mark * 3 > stats().budget);  // two fit, three do not
+  s.read(1, page(300, 2));
+  s.read(2, page(300, 3));
+  assert(within() && stats().marks == 2);  // the third lane's mark took the place of the first's, longest not active
+  s.engine.reset_all_slots();
+  for (int i = 0; i < 12; ++i) {
+    s.read(i % 2, page(300, 10 + i));
+    assert(within());
+    assert(s.engine.evict_lru_slot(1 - i % 2) && within());
+    assert(s.engine.standby_prefix_len(page(300, 10 + i)) == 299);  // each page moves out, the oldest makes way
+  }
+  assert(stats().dropped > 0);
+  std::printf("[PASS] turn marks and standby copies keep to one budget, and the longest not active makes way\n");
+}
+
+// Where idle pages stay on the card, marks still take host memory, and still give it back when the host runs short.
+void test_marks_go_when_the_host_is_short_without_standby(Seat& s) {
+  const auto stats = [&] { return s.engine.standby_stats(); };
+  s.read(0, page(300, 1)), s.read(1, page(300, 2));
+  assert(stats().idle_s == 0 && stats().marks == 2);
+  s.engine.pretend_host_for_test(1);
+  assert(!s.engine.run_standby(0.0) && stats().marks == 0 && stats().mark_bytes == 0);
+  assert(s.engine.slot_pos(0) == 300 && s.engine.slot_pos(1) == 300);
+  s.engine.pretend_host_for_test(0);
+  std::printf("[PASS] with standby off, a short host still gets the turn marks back\n");
+}
+
+// The copy a page came from goes once the page itself is safely out, and not before: an older walk is better than none.
+void test_an_older_copy_outlives_a_move_that_fails(Seat& s) {
+  const auto stats = [&] { return s.engine.standby_stats(); };
+  const Toks text = page(300, 1), longer = join(text, page(80, 5));
+  s.read(0, text);
+  assert(s.engine.run_standby(0.0));
+  assert(s.read(0, longer).warm == 300 && stats().copies == 1);
+  s.engine.pretend_host_for_test(0, /*driver_refuses=*/true);
+  assert(s.engine.evict_lru_slot() && s.engine.slot_pos(0) == 0);  // the card is short, and the driver takes no more
+  assert(stats().copies == 1 && s.engine.standby_prefix_len(longer) == 300);
+  s.engine.pretend_host_for_test(0);
+  assert(s.read(0, longer).warm == 300);
+  assert(s.engine.run_standby(0.0) && s.engine.standby_prefix_len(longer) == 379);
+  std::printf("[PASS] a move that fails leaves the older copy where it was\n");
 }
 
 // The budget holds the pages used last, and no copy outlives the idle limit its slot would have had.
@@ -1196,6 +1279,11 @@ int main(int argc, char** argv) {
   test_a_short_pool_moves_pages_out_before_it_loses_any();
   on_a_fresh_seat(test_standby_copies_come_and_go, Shape{.standby = true, .standby_mib = 1});
   on_a_fresh_seat(test_standby_copies_age_out, Shape{.standby = true, .standby_mib = 1, .idle_ttl_s = 2});
+  on_a_fresh_seat(test_a_strangers_page_never_replaces_her_copy, kLongRings);
+  on_a_fresh_seat(test_a_shared_opening_does_not_cost_her_page, kLongRings);
+  on_a_fresh_seat(test_marks_and_copies_share_one_budget, Shape{.target_window = 96, .assistant_window = 96, .ring = 160, .standby = true, .standby_mib = 1});
+  on_a_fresh_seat(test_marks_go_when_the_host_is_short_without_standby);
+  on_a_fresh_seat(test_an_older_copy_outlives_a_move_that_fails, Shape{.standby = true});
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
   for (const bool live_tail : {false, true}) {
     on_a_fresh_seat(test_an_opening_is_kept_for_the_next_caller,

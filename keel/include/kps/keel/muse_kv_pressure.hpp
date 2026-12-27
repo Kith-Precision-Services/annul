@@ -72,12 +72,13 @@ inline constexpr int32_t kTakenCopyS = 600;
 // The standby copy to give up first, or pool.size(): one taken back by the only caller it had, then the one whose
 // caller has been away longest. With `than`, of the latter only one away since before that: a newer page never goes for
 // an older one.
+// `keep`: the copy_id of one that stays whatever its age, 0 for none.
 template<class Pool, class Time>
-[[nodiscard]] size_t oldest_standby(const Pool& pool, const int32_t* pinned, const Time* than) noexcept {
+[[nodiscard]] size_t oldest_standby(const Pool& pool, const int32_t* pinned, const Time* than, uint64_t keep = 0u) noexcept {
   size_t oldest = pool.size();
   for (size_t i = 0; i < pool.size(); ++i) {
     const auto& c = pool[i];
-    if (!c.standby || (pinned && static_cast<int32_t>(i) == *pinned)) continue;
+    if (!c.standby || (pinned && static_cast<int32_t>(i) == *pinned) || (keep != 0u && c.copy_id == keep)) continue;
     if (than && c.taken != 1 && !(c.lane_last_used < *than)) continue;
     const bool first = oldest == pool.size() ||
         ((c.taken == 1) != (pool[oldest].taken == 1) ? c.taken == 1 : c.lane_last_used < pool[oldest].lane_last_used);
