@@ -17,6 +17,7 @@
 #undef NDEBUG
 #include <cassert>
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_harmony.hpp"
@@ -1222,6 +1223,7 @@ void test_live_http_edge_sse_tools_cancel_and_evict(const TokenizerTable& tok) {
   // 7a. GET /health, GET /props (full Hearth health JSON), GET /v1/models, GET /slots
   {
     const std::string health = http_roundtrip(port, make_http_get("/health"));
+    assert(health.find("\"commit\":\"" + std::string(kps::keel::annul_commit()) + "\"") != std::string::npos);
     assert(health.find("200 OK") != std::string::npos);
     assert(health.find("hearth:hearth-v6:ngram-map-k") != std::string::npos);
 

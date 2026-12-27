@@ -11,6 +11,7 @@
 //   6. Concurrent multi-lane C=4 & C=8 batching with anti-starvation short-prompt scheduling
 //   7. /health, /props, /slots, /v1/models, /tokenize, /apply-template, /cache/reclaim
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/serve/vellum_server.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -769,6 +770,7 @@ void test_dspark_chat_and_sse_and_cache() {
 
   // 4. Utility routes: /health, /props, /slots, /v1/models, /tokenize, /apply-template.
   const std::string r_health = http_request_loopback(port, "GET", "/health");
+  assert(r_health.find("\"commit\":\"" + std::string(kps::keel::annul_commit()) + "\"") != std::string::npos);
   assert(r_health.find("200 OK") != std::string::npos);
   const std::string r_props = http_request_loopback(port, "GET", "/props");
   assert(r_props.find("\"total_slots\":4") != std::string::npos);

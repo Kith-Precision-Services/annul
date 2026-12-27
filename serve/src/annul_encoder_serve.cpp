@@ -6,6 +6,7 @@
 // and Jina/TEI-compatible /v1/rerank (/rerank) over HttpEdge using
 // Catalyst-AQL (gfx1151) or exact FP32 CPU reference.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/encoder_engine.hpp"
 #include "kps/keel/encoder_http_wire.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -57,6 +58,7 @@ void print_usage(const char* argv0) {
       << "  --pooling <auto|cls|mean|splade|rank>\n"
       << "  --normalize <auto|on|off>     L2-normalize dense embeddings\n"
       << "  --gelu <erf|tanh>             Override GELU approximation\n"
+      << "  --version                     Say which commit this is, and stop\n"
       << "  -h, --help                    Show help\n";
 }
 
@@ -131,6 +133,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_encoder_serve")) return 0;
   CliOptions opts;
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {

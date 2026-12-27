@@ -6,6 +6,7 @@
 // /v1/models, /tokenize, and /cache/reclaim over HttpEdge across Apple Metal,
 // AMD RDNA4 Vulkan, NVIDIA CUDA, and Intel/arm64 CPU.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/nano_mm_server.hpp"
 
@@ -98,6 +99,7 @@ void print_usage(const char* argv0) {
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
+      << "  --version                      Say which commit this is, and stop\n"
       << "  -h, --help                     Show this help message\n";
 }
 
@@ -352,6 +354,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_nano_serve")) return 0;
   CliOptions opts;
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {
