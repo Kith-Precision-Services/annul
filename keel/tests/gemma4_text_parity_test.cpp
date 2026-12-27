@@ -836,6 +836,8 @@ void test_vulkan_packed_fitq2_projection(const std::filesystem::path& tmp,
   for (size_t c = 0; c < 26u; ++c) {
     choices = std::max(choices, std::abs(packed_out.choice_logits[c] - ref_out.choice_logits[c]));
   }
+  std::printf("  packed against plain: hidden %.6f logits %.6f choices %.6f\n", h, logits, choices);
+  std::fflush(stdout);
   assert(h < 0.005f && logits < 0.014f && choices < 0.014f);
   assert(argmax_vec(packed_out.logits) == argmax_vec(ref_out.logits));
   std::printf("[PASS] packed FTQ2 Safetensors -> Gemma4 Vulkan MLP hidden=%.6f logits=%.6f choice=%.6f\n",
