@@ -153,6 +153,12 @@ class MetalDevice {
 
   [[nodiscard]] bool alloc_shared(size_t bytes, MetalUmaAlloc& out, std::string& err);
   void free_shared(MetalUmaAlloc& alloc) noexcept;
+
+  // Asks that this allocation stay in memory for the GPU until it is freed. What has only been
+  // written by the CPU is ordinary memory to macOS, which compresses it as soon as free pages run
+  // out: weights near the size of the machine never finish loading. Ask before filling them.
+  // Nothing to do before macOS 15.
+  [[nodiscard]] bool hold_resident(const MetalUmaAlloc& alloc, std::string& err);
   [[nodiscard]] size_t active_slab_count() const noexcept;
 
   [[nodiscard]] bool synchronize(std::string& err);

@@ -66,7 +66,7 @@ void test_codes_match_the_reference_reader() {
 // ----- a tiny FITQ 2.0 folder -----
 
 struct TinyFolder {
-  static constexpr int D = 256, kHeads = 2, kGdpHeads = 4, kIdxHeads = 4, kLatent = 128, kHidden = 256;
+  static constexpr int D = 256, kHeads = 20, kGdpHeads = 4, kIdxHeads = 4, kLatent = 128, kHidden = 256;
   static constexpr int kExperts = 24, kTopK = 4, kFfn = 512, kVocab = 512, kShared = 384;
 
   std::mt19937 rng{20261227u};
@@ -284,7 +284,7 @@ struct TinyFolder {
     std::ofstream(dir / "config.json")
         << "{\"model_type\":\"mistral_large5\",\"hidden_size\":" << D << ",\"max_position_embeddings\":4096"
         << ",\"num_attention_heads\":" << kHeads << ",\"num_key_value_heads\":1,\"head_dim\":256,\"rms_norm_eps\":1e-5"
-        << ",\"indexer_norm_eps\":1e-6,\"index_n_heads\":" << kIdxHeads << ",\"index_head_dim\":128,\"index_topk\":48"
+        << ",\"indexer_norm_eps\":1e-6,\"index_n_heads\":" << kIdxHeads << ",\"index_head_dim\":128,\"index_topk\":300"
         << ",\"num_residual_streams\":3,\"linear_num_key_heads\":" << kGdpHeads
         << ",\"linear_num_value_heads\":" << kGdpHeads
         << ",\"linear_key_head_dim\":128,\"linear_value_head_dim\":64,\"linear_conv_kernel_dim\":4"
@@ -323,7 +323,7 @@ double worst_gap(const std::vector<float>& got, const std::vector<float>& want) 
 
 std::vector<WalkStep> backend_walk(const std::string& folder) {
   NemoChonkInitOptions opts{};
-  opts.max_ctx = 256;
+  opts.max_ctx = 512;
   opts.max_batch = 128;
   opts.max_slots = 3;
   opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;

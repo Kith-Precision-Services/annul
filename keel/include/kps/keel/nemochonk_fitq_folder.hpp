@@ -34,9 +34,43 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace kps::keel {
 
 namespace nemochonk_fitq {
+
+// A shard opened past the file cache. The weights are nearly as large as the machine's memory: read
+// through a mapping, their file pages would be held beside the copy that is served.
+class UncachedFile {
+ public:
+  explicit UncachedFile(const std::filesystem::path& path) : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
+#if defined(__APPLE__)
+    if (fd_ >= 0) (void)::fcntl(fd_, F_NOCACHE, 1);
+#endif
+  }
+  ~UncachedFile() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+  UncachedFile(const UncachedFile&) = delete;
+  UncachedFile& operator=(const UncachedFile&) = delete;
+
+  [[nodiscard]] bool read(void* dst, size_t n, uint64_t offset) const noexcept {
+    auto* p = static_cast<uint8_t*>(dst);
+    while (n > 0u) {
+      const ssize_t got = ::pread(fd_, p, std::min<size_t>(n, 64u << 20u), static_cast<off_t>(offset));
+      if (got <= 0) return false;
+      p += got;
+      n -= static_cast<size_t>(got);
+      offset += static_cast<uint64_t>(got);
+    }
+    return true;
+  }
+
+ private:
+  int fd_ = -1;
+};
 
 template <class Fn>
 void parallel_for(size_t n, Fn&& fn) {
@@ -58,7 +92,9 @@ void parallel_for(size_t n, Fn&& fn) {
 
 // One `packed` record and where its parts lie.
 struct PackedMatrix {
-  const uint32_t* streams = nullptr;    // [cols/16][rows/16][tile_words], input-major
+  const uint32_t* streams = nullptr;    // [cols/16][rows/16][tile_words], input-major (the mapping)
+  const UncachedFile* file = nullptr;   // the same streams, read past the file cache
+  uint64_t file_offset = 0;
   const float* s_row = nullptr;         // [rows]
   const uint32_t* out_signs = nullptr;  // [rows/32], null when the output side is not rotated
   const uint32_t* in_signs = nullptr;   // [cols/32]
@@ -69,9 +105,12 @@ struct PackedMatrix {
     std::memcpy(dst, &hdr, sizeof(hdr));
     const size_t tr = hdr.rows >> 4u, tc = hdr.cols >> 4u, tw = hdr.tile_words;
     auto* tiles = reinterpret_cast<uint32_t*>(dst + lay.tiles_off);
+    std::vector<uint32_t> read(lay.tiles_bytes / sizeof(uint32_t));
+    const uint32_t* src =
+        (file && file->read(read.data(), lay.tiles_bytes, file_offset)) ? read.data() : streams;
     for (size_t rt = 0; rt < tr; ++rt) {
       for (size_t ct = 0; ct < tc; ++ct) {
-        std::memcpy(tiles + (rt * tc + ct) * tw, streams + (ct * tr + rt) * tw, tw * sizeof(uint32_t));
+        std::memcpy(tiles + (rt * tc + ct) * tw, src + (ct * tr + rt) * tw, tw * sizeof(uint32_t));
       }
     }
     std::memset(dst + lay.tiles_off + lay.tiles_bytes, 0, lay.scales_off - lay.tiles_off - lay.tiles_bytes);
@@ -234,11 +273,18 @@ class NemoChonkFitqFolder {
     return std::string(*v);
   }
 
-  const StTensor& part(const std::string& name) const {
+  struct Part {
+    const StTensor* tensor = nullptr;
+    const nemochonk_fitq::UncachedFile* file = nullptr;
+    uint64_t file_offset = 0;
+  };
+
+  const Part& located(const std::string& name) const {
     const auto it = parts_.find(name);
     if (it == parts_.end()) fail("missing tensor '" + name + "'");
-    return *it->second;
+    return it->second;
   }
+  const StTensor& part(const std::string& name) const { return *located(name).tensor; }
 
   static std::vector<float> floats(const StTensor& t) {
     std::vector<float> out;
@@ -350,7 +396,10 @@ class NemoChonkFitqFolder {
       if (t.n_bytes() != want) fail("tensor '" + name + "' has an unexpected size");
       return t.data;
     };
-    m.streams = reinterpret_cast<const uint32_t*>(bytes_of(str(parts, "streams"), m.lay.tiles_bytes));
+    const std::string streams = str(parts, "streams");
+    m.streams = reinterpret_cast<const uint32_t*>(bytes_of(streams, m.lay.tiles_bytes));
+    m.file = located(streams).file;
+    m.file_offset = located(streams).file_offset;
     m.s_row = reinterpret_cast<const float*>(bytes_of(str(parts, "s_row"), m.lay.scales_bytes));
     if (rot_out == 128u) {
       m.out_signs = reinterpret_cast<const uint32_t*>(bytes_of(str(parts, "out_signs"), m.lay.svh_bytes));
@@ -620,9 +669,13 @@ class NemoChonkFitqFolder {
       }
       std::string err;
       if (!solospec::SafetensorsView::open(path.string(), shards_[i], err)) fail(err);
+      files_.push_back(std::make_unique<nemochonk_fitq::UncachedFile>(path));
       for (const auto& t : shards_[i].tensors()) {
         if (t.name.rfind("__fitq_", 0) == 0) continue;
-        if (!parts_.emplace(t.name, &t).second) fail("tensor '" + t.name + "' is in two shards");
+        const uint64_t at = 8u + shards_[i].header_bytes() + t.data_offset_begin;
+        if (!parts_.emplace(t.name, Part{&t, files_.back().get(), at}).second) {
+          fail("tensor '" + t.name + "' is in two shards");
+        }
       }
     }
 
@@ -685,7 +738,8 @@ class NemoChonkFitqFolder {
   std::unordered_map<std::string, double> numbers_;
   std::unordered_map<std::string, GgufTensorView> tensors_;
   std::vector<solospec::SafetensorsView> shards_;
-  std::unordered_map<std::string, const StTensor*> parts_;
+  std::vector<std::unique_ptr<nemochonk_fitq::UncachedFile>> files_;
+  std::unordered_map<std::string, Part> parts_;
   std::deque<std::vector<float>> owned_;
   std::deque<std::vector<uint8_t>> blobs_;
   std::vector<std::unique_ptr<DeferredTensorBytes>> deferred_;

@@ -51,7 +51,7 @@ std::vector<WalkStep> walk(const std::string& folder, Options opts, std::string&
   }
   // The same tokens again from another slot, long enough that the indexer has to choose.
   if (!eng.select_slot(1)) return {};
-  if (!run("slot 1 prefill 57", toks(57, 21)) || !run("slot 1 decode past top-k", toks(1, 2)) ||
+  if (!run("slot 1 prefill 330", toks(330, 21)) || !run("slot 1 decode past top-k", toks(1, 2)) ||
       !run("slot 1 chunk 9 past top-k", toks(9, 8))) {
     return {};
   }

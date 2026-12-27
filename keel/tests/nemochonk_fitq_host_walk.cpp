@@ -14,7 +14,7 @@ namespace kps::keel::nemochonk_test {
 
 std::vector<WalkStep> host_walk(const std::string& folder, std::string& err) {
   NemoChonkInitOptions opts{};
-  opts.max_ctx = 256;
+  opts.max_ctx = 512;
   opts.max_batch = 128;
   opts.max_slots = 3;
   opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;

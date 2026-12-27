@@ -10939,6 +10939,8 @@ class NemoChonkAqlEngine {
       }
       catalyst_metal::MetalUmaAlloc slab{};
       if (!metal_dev_.alloc_shared(std::max<size_t>(4096u, slab_sz), slab, err)) return false;
+      m_weight_slabs_.push_back(slab);
+      if (!metal_dev_.hold_resident(slab, err)) return false;
 
       std::vector<size_t> offs(end - idx);
       size_t off = 0;
@@ -11038,7 +11040,6 @@ class NemoChonkAqlEngine {
         }
         for (auto& th : workers) th.join();
       }
-      m_weight_slabs_.push_back(slab);
       idx = end;
     }
     std::atomic_thread_fence(std::memory_order_release);
@@ -11046,6 +11047,11 @@ class NemoChonkAqlEngine {
   }
 
   static constexpr size_t kMetalMaxIdxScoresBytes = 64ull << 20;
+
+  // The attention kernels hold 16 heads a threadgroup (ncm_head_band in metal_nemochonk.metal).
+  [[nodiscard]] uint32_t mqa_head_bands() const noexcept {
+    return static_cast<uint32_t>((arch_.n_heads + 15) / 16);
+  }
   static constexpr int32_t kMetalMaxTopkTileRows = 128;
 
   struct MetalSlotState {
@@ -11271,14 +11277,20 @@ class NemoChonkAqlEngine {
     carve(M * D * sizeof(int8_t), sc_.x2_qs_off);
     carve(M * (D / 32u) * sizeof(float), sc_.x2_qd_off);
 
-    carve(M * 4096u * sizeof(float), sc_.q_off);
-    carve(M * 4096u * sizeof(float), sc_.q_rot_off);
-    carve(M * 9216u * sizeof(float), sc_.k_off);
-    carve(M * 4608u * sizeof(float), sc_.v_off);
+    // Projection widths: the wider of the sparse-attention and the linear-attention layers.
+    const size_t dsa_q = static_cast<size_t>(arch_.n_heads) * arch_.head_dim;
+    const size_t gdp_q = static_cast<size_t>(arch_.gdp_n_qk_heads) * arch_.gdp_qk_head_dim;
+    const size_t gdp_out = static_cast<size_t>(arch_.gdp_n_v_heads) * arch_.gdp_v_head_dim;
+    const size_t gdp_groups = static_cast<size_t>(arch_.gdp_num_householder);
+    const size_t q_width = std::max(dsa_q, gdp_q);
+    carve(M * q_width * sizeof(float), sc_.q_off);
+    carve(M * q_width * sizeof(float), sc_.q_rot_off);
+    carve(M * std::max<size_t>(gdp_groups * gdp_q, arch_.head_dim) * sizeof(float), sc_.k_off);
+    carve(M * std::max<size_t>(gdp_groups * gdp_out, arch_.head_dim) * sizeof(float), sc_.v_off);
     carve(M * 256u * sizeof(float), sc_.decay_off);
     carve(M * 256u * sizeof(float), sc_.beta_off);
-    carve(M * 1536u * sizeof(float), sc_.gate_off);
-    carve(M * 4096u * sizeof(float), sc_.attn_out_off);
+    carve(M * gdp_out * sizeof(float), sc_.gate_off);
+    carve(M * std::max(dsa_q, gdp_out) * sizeof(float), sc_.attn_out_off);
     carve(M * D * sizeof(float), sc_.upd1_off);
     carve(M * D * sizeof(float), sc_.upd2_off);
 
@@ -12377,7 +12389,7 @@ class NemoChonkAqlEngine {
           if (use_split) {
             const int32_t n_splits = std::clamp<int32_t>((max_attend + 255) / 256, 2, static_cast<int32_t>(kMetalMaxFlashSplits));
             const auto* sp_ki = tq4 ? mk_.mqa_flash_split_slots_tq4 : mk_.mqa_flash_split_slots;
-            if (!burst.push_args(*sp_ki, static_cast<uint32_t>(n_splits), static_cast<uint32_t>(M), 1u,
+            if (!burst.push_args(*sp_ki, static_cast<uint32_t>(n_splits), static_cast<uint32_t>(M), mqa_head_bands(),
                                  128u, 1u, 1u, true, err,
                                  q_attn_va, layer_c_ptrs_va, sc_va(sc_.slot_pos_arr_off),
                                  topk_va, sc_va(sc_.slot_topk_row_arr_off), 0ull,
@@ -12392,7 +12404,7 @@ class NemoChonkAqlEngine {
             }
           } else {
             const auto* sa_ki = tq4 ? mk_.mqa_slots_attn_tq4 : mk_.mqa_slots_attn;
-            if (!burst.push_args(*sa_ki, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u, true, err,
+            if (!burst.push_args(*sa_ki, static_cast<uint32_t>(M), 1u, mqa_head_bands(), 128u, 1u, 1u, true, err,
                                  q_attn_va, layer_c_ptrs_va, sc_va(sc_.slot_pos_arr_off),
                                  topk_va, sc_va(sc_.slot_topk_row_arr_off), sc_va(sc_.attn_out_off),
                                  0ull, 0ull, 0ull,
@@ -12420,7 +12432,7 @@ class NemoChonkAqlEngine {
           } else if (use_split) {
             const int32_t n_splits = std::clamp<int32_t>((max_attend + 255) / 256, 2, static_cast<int32_t>(kMetalMaxFlashSplits));
             const auto* sp_ki = tq4 ? mk_.mqa_flash_split_tq4 : mk_.mqa_flash_split;
-            if (!burst.push_args(*sp_ki, static_cast<uint32_t>(n_splits), static_cast<uint32_t>(M), 1u,
+            if (!burst.push_args(*sp_ki, static_cast<uint32_t>(n_splits), static_cast<uint32_t>(M), mqa_head_bands(),
                                  128u, 1u, 1u, true, err,
                                  q_attn_va, layer_c_ptrs_va, topk_va, 0ull, am_va,
                                  sc_va(sc_.flash_part_m_off), sc_va(sc_.flash_part_l_off), sc_va(sc_.flash_part_o_off),
@@ -12435,7 +12447,7 @@ class NemoChonkAqlEngine {
             }
           } else {
             const auto* att_ki = tq4 ? mk_.mqa_attn_tq4 : mk_.mqa_attn;
-            if (!burst.push_args(*att_ki, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u, true, err,
+            if (!burst.push_args(*att_ki, static_cast<uint32_t>(M), 1u, mqa_head_bands(), 128u, 1u, 1u, true, err,
                                  q_attn_va, layer_c_ptrs_va, topk_va, sc_va(sc_.attn_out_off), am_va,
                                  0ull, 0ull, 0ull,
                                  pool_idx, layer_stride, kv_half_bytes,
@@ -12751,7 +12763,7 @@ class NemoChonkAqlEngine {
     if (n_attend >= 256) {
       const int32_t n_splits = std::clamp<int32_t>((n_attend + 255) / 256, 2, static_cast<int32_t>(kMetalMaxFlashSplits));
       const auto* sp_ki = tq4 ? mk_.mqa_flash_split_tq4 : mk_.mqa_flash_split;
-      if (!burst.push_args(*sp_ki, static_cast<uint32_t>(n_splits), 1u, 1u, 128u, 1u, 1u, true, err,
+      if (!burst.push_args(*sp_ki, static_cast<uint32_t>(n_splits), 1u, mqa_head_bands(), 128u, 1u, 1u, true, err,
                            q_attn_va, mtp_c_ptrs_va, 0ull, 0ull, 0ull,
                            sc_va(sc_.flash_part_m_off), sc_va(sc_.flash_part_l_off), sc_va(sc_.flash_part_o_off),
                            mtp_pool_idx, mtp_layer_stride, mtp_half_bytes,
@@ -12765,7 +12777,7 @@ class NemoChonkAqlEngine {
       }
     } else {
       const auto* att_ki = tq4 ? mk_.mqa_attn_tq4 : mk_.mqa_attn;
-      if (!burst.push_args(*att_ki, 1u, 1u, 1u, 128u, 1u, 1u, true, err,
+      if (!burst.push_args(*att_ki, 1u, 1u, mqa_head_bands(), 128u, 1u, 1u, true, err,
                            q_attn_va, mtp_c_ptrs_va, 0ull, sc_va(sc_.attn_out_off), 0ull,
                            0ull, 0ull, 0ull,
                            mtp_pool_idx, mtp_layer_stride, mtp_half_bytes,

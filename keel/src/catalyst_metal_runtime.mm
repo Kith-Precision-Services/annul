@@ -115,6 +115,9 @@ struct MetalDevice::Impl {
   mutable std::mutex slabs_mu;
   std::vector<void*> active_slabs;  // non-owning pointers to live MetalUmaAlloc handles
   std::vector<__unsafe_unretained id<MTLResource>> cached_resources;
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+  id<MTLResidencySet> resident API_AVAILABLE(macos(15.0)) = nil;  // see hold_resident()
+#endif
 
   std::string device_name;
   std::string arch_name = "apple-metal3.1";
@@ -200,6 +203,12 @@ void MetalDevice::shutdown() noexcept {
       std::lock_guard<std::mutex> lock(impl_->slabs_mu);
       impl_->active_slabs.clear();
       impl_->cached_resources.clear();
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+      if (@available(macOS 15.0, *)) {
+        [impl_->resident endResidency];
+        impl_->resident = nil;
+      }
+#endif
     }
     impl_->queue = nil;
     impl_->device = nil;
@@ -262,6 +271,35 @@ bool MetalDevice::alloc_shared(size_t bytes, MetalUmaAlloc& out, std::string& er
   }
 }
 
+bool MetalDevice::hold_resident(const MetalUmaAlloc& alloc, std::string& err) {
+  if (alloc.handle == nullptr) {
+    err = "Catalyst-Metal: hold_resident on an empty allocation";
+    return false;
+  }
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+  if (@available(macOS 15.0, *)) {
+    @autoreleasepool {
+      std::lock_guard<std::mutex> lock(impl_->slabs_mu);
+      if (impl_->resident == nil) {
+        NSError* ns_err = nil;
+        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+        impl_->resident = [impl_->device newResidencySetWithDescriptor:desc error:&ns_err];
+        if (impl_->resident == nil) {
+          err = "Catalyst-Metal: newResidencySetWithDescriptor failed";
+          if (ns_err != nil) err += std::string(": ") + [[ns_err localizedDescription] UTF8String];
+          return false;
+        }
+        [impl_->queue addResidencySet:impl_->resident];
+      }
+      [impl_->resident addAllocation:(__bridge id<MTLBuffer>)alloc.handle];
+      [impl_->resident commit];
+      [impl_->resident requestResidency];
+    }
+  }
+#endif
+  return true;
+}
+
 void MetalDevice::free_shared(MetalUmaAlloc& alloc) noexcept {
   if (alloc.handle == nullptr) {
     alloc = {};
@@ -278,6 +316,15 @@ void MetalDevice::free_shared(MetalUmaAlloc& alloc) noexcept {
         impl_->cached_resources[idx] = impl_->cached_resources.back();
         impl_->cached_resources.pop_back();
       }
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+      if (@available(macOS 15.0, *)) {
+        id<MTLBuffer> held = (__bridge id<MTLBuffer>)alloc.handle;
+        if (impl_->resident != nil && [impl_->resident containsAllocation:held]) {
+          [impl_->resident removeAllocation:held];
+          [impl_->resident commit];
+        }
+      }
+#endif
     }
     id<MTLBuffer> buf = (__bridge_transfer id<MTLBuffer>)alloc.handle;
     alloc = {};

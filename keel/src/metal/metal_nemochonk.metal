@@ -3552,12 +3552,22 @@ struct NcmMqaAttnSmem {
   int   sT[16];
 };
 
+// The attention body holds 16 heads in threadgroup memory: a model with more runs one threadgroup per
+// band of 16 (grid z = ceil(n_heads / 16)). `base` is the band's first head, `n` how many it holds.
+struct NcmHeadBand { int base; int n; };
+inline NcmHeadBand ncm_head_band(uint z, int n_heads) {
+  const int base = int(z) * 16;
+  return NcmHeadBand{base, clamp(n_heads - base, 0, 16)};
+}
+
 template <bool kTq4>
 inline void ncm_mqa256_attn_single_entry(
     constant NcmMqaAttnArgs& a, threadgroup NcmMqaAttnSmem& smem,
     uint3 tgid, uint tid, uint lane, uint sg) {
   const int m = int(tgid.x);
   if (m >= a.M) return;
+  const NcmHeadBand band = ncm_head_band(tgid.z, a.n_heads);
+  if (band.n == 0) return;
   const int seq_len = a.pos_start + m + 1;
   const int avail = max(0, seq_len - a.win_start);
   const bool use_sparse = (a.topk_idx != nullptr && avail > a.topk);
@@ -3565,12 +3575,12 @@ inline void ncm_mqa256_attn_single_entry(
   device const int* idx_row = use_sparse ? (a.topk_idx + ulong(m) * ulong(a.topk)) : nullptr;
 
   ncm_mqa256_attn_body<kTq4, true>(
-      a.Q_in + ulong(m) * ulong(a.n_heads) * 256ul,
+      a.Q_in + (ulong(m) * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       a.chunk_ptrs, a.dsa_idx, a.layer_stride, a.kv_half_bytes,
       a.chunk_shift, a.chunk_mask,
-      idx_row, seq_len, a.win_start, 0, n_attend, a.n_heads,
+      idx_row, seq_len, a.win_start, 0, n_attend, band.n,
       use_sparse, m, a.ancestry_mask, a.tree_base_pos,
-      a.out + ulong(m) * ulong(a.n_heads) * 256ul,
+      a.out + (ulong(m) * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       nullptr, nullptr, nullptr,
       tid, lane, sg, smem.sKV_raw, smem.sO_raw, smem.sS_raw, smem.sP_raw,
       smem.sMax, smem.sSum, smem.sAlpha, smem.sT);
@@ -3602,6 +3612,8 @@ inline void ncm_mqa256_slots_attn_entry(
     uint3 tgid, uint tid, uint lane, uint sg) {
   const int m = int(tgid.x);
   if (m >= a.B) return;
+  const NcmHeadBand band = ncm_head_band(tgid.z, a.n_heads);
+  if (band.n == 0) return;
   device const ulong* c_ptrs = (device const ulong*)a.slot_chunk_ptrs[m];
   const int seq_len = a.pos_arr[m] + 1;
   const int trow = (a.topk_idx && a.topk_row_arr) ? a.topk_row_arr[m] : -1;
@@ -3610,12 +3622,12 @@ inline void ncm_mqa256_slots_attn_entry(
   device const int* idx_row = use_sparse ? (a.topk_idx + ulong(trow) * ulong(a.topk)) : nullptr;
 
   ncm_mqa256_attn_body<kTq4, true>(
-      a.Q_in + ulong(m) * ulong(a.n_heads) * 256ul,
+      a.Q_in + (ulong(m) * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       c_ptrs, a.dsa_idx, a.layer_stride, a.kv_half_bytes,
       a.chunk_shift, a.chunk_mask,
-      idx_row, seq_len, 0, 0, n_attend, a.n_heads,
+      idx_row, seq_len, 0, 0, n_attend, band.n,
       use_sparse, m, nullptr, 0,
-      a.out + ulong(m) * ulong(a.n_heads) * 256ul,
+      a.out + (ulong(m) * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       nullptr, nullptr, nullptr,
       tid, lane, sg, smem.sKV_raw, smem.sO_raw, smem.sS_raw, smem.sP_raw,
       smem.sMax, smem.sSum, smem.sAlpha, smem.sT);
@@ -3641,7 +3653,7 @@ kernel void k_ncm_mqa256_slots_attn_tq4(
   ncm_mqa256_slots_attn_entry<true>(a, smem, tgid, tid, lane, sg);
 }
 
-// FlashDecoding Split-K partials. Grid: (n_splits, M, 1), Block: 128.
+// FlashDecoding Split-K partials. Grid: (n_splits, M, head bands), Block: 128.
 template <bool kTq4>
 inline void ncm_mqa256_flash_split_entry(
     constant NcmMqaAttnArgs& a, threadgroup NcmMqaAttnSmem& smem,
@@ -3649,6 +3661,8 @@ inline void ncm_mqa256_flash_split_entry(
   const int sp = int(tgid.x);
   const int m = int(tgid.y);
   if (sp >= a.n_splits || m >= a.M) return;
+  const NcmHeadBand band = ncm_head_band(tgid.z, a.n_heads);
+  if (band.n == 0) return;
 
   const int seq_len = a.pos_start + m + 1;
   const int avail = max(0, seq_len - a.win_start);
@@ -3662,15 +3676,15 @@ inline void ncm_mqa256_flash_split_entry(
   const ulong split_base = ulong(m) * ulong(a.n_splits) + ulong(sp);
 
   ncm_mqa256_attn_body<kTq4, false>(
-      a.Q_in + ulong(m) * ulong(a.n_heads) * 256ul,
+      a.Q_in + (ulong(m) * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       a.chunk_ptrs, a.dsa_idx, a.layer_stride, a.kv_half_bytes,
       a.chunk_shift, a.chunk_mask,
-      idx_row, seq_len, a.win_start, t_begin, t_end, a.n_heads,
+      idx_row, seq_len, a.win_start, t_begin, t_end, band.n,
       use_sparse, m, a.ancestry_mask, a.tree_base_pos,
       nullptr,
-      a.part_m + split_base * ulong(a.n_heads),
-      a.part_l + split_base * ulong(a.n_heads),
-      a.part_o + split_base * ulong(a.n_heads) * 256ul,
+      a.part_m + split_base * ulong(a.n_heads) + ulong(band.base),
+      a.part_l + split_base * ulong(a.n_heads) + ulong(band.base),
+      a.part_o + (split_base * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       tid, lane, sg, smem.sKV_raw, smem.sO_raw, smem.sS_raw, smem.sP_raw,
       smem.sMax, smem.sSum, smem.sAlpha, smem.sT);
 }
@@ -3702,6 +3716,8 @@ inline void ncm_mqa256_flash_split_slots_entry(
   const int sp = int(tgid.x);
   const int m = int(tgid.y);
   if (sp >= a.n_splits || m >= a.B) return;
+  const NcmHeadBand band = ncm_head_band(tgid.z, a.n_heads);
+  if (band.n == 0) return;
 
   device const ulong* c_ptrs = (device const ulong*)a.slot_chunk_ptrs[m];
   const int seq_len = a.pos_arr[m] + 1;
@@ -3716,15 +3732,15 @@ inline void ncm_mqa256_flash_split_slots_entry(
   const ulong split_base = ulong(m) * ulong(a.n_splits) + ulong(sp);
 
   ncm_mqa256_attn_body<kTq4, false>(
-      a.Q_in + ulong(m) * ulong(a.n_heads) * 256ul,
+      a.Q_in + (ulong(m) * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       c_ptrs, a.dsa_idx, a.layer_stride, a.kv_half_bytes,
       a.chunk_shift, a.chunk_mask,
-      idx_row, seq_len, 0, t_begin, t_end, a.n_heads,
+      idx_row, seq_len, 0, t_begin, t_end, band.n,
       use_sparse, m, nullptr, 0,
       nullptr,
-      a.part_m + split_base * ulong(a.n_heads),
-      a.part_l + split_base * ulong(a.n_heads),
-      a.part_o + split_base * ulong(a.n_heads) * 256ul,
+      a.part_m + split_base * ulong(a.n_heads) + ulong(band.base),
+      a.part_l + split_base * ulong(a.n_heads) + ulong(band.base),
+      a.part_o + (split_base * ulong(a.n_heads) + ulong(band.base)) * 256ul,
       tid, lane, sg, smem.sKV_raw, smem.sO_raw, smem.sS_raw, smem.sP_raw,
       smem.sMax, smem.sSum, smem.sAlpha, smem.sT);
 }
