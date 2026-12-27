@@ -6401,7 +6401,7 @@ std::vector<uint8_t> make_test_ftq2_t3_blob(
   h.rows = static_cast<uint32_t>(rows);
   h.cols = static_cast<uint32_t>(cols);
   h.tile_words = 24u;
-  h.reserved = 0u;
+  h.out_remap = 0u;
   h.unit_f32 = kUnitT3;
   h.centre_f32 = kSyAvCentre;
 
