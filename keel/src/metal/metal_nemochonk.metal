@@ -5476,14 +5476,14 @@ struct NcmFm2eEntry {
 
 inline uint ncm_fitq2_expected_tw(uint code_id) {
   return (code_id == 0u) ? 16u : ((code_id == 1u) ? 20u : ((code_id == 2u) ? 24u :
-         ((code_id == 5u) ? 40u : ((code_id == 6u) ? 48u : 28u))));
+         ((code_id == 5u) ? 40u : ((code_id == 6u) ? 48u : ((code_id >= 7u) ? 64u : 28u)))));
 }
 
 // What the signed bytes of ncm_fitq2_decode_* still lack of (q - centre).
 inline float ncm_fitq2_bias(uint code_id) {
   return (code_id == 3u) ? 0.0f
-       : (code_id == 5u) ? (128.0f - 114.5f)
-       : (code_id == 6u) ? (128.0f - 120.0f)
+       : (code_id == 5u || code_id == 7u) ? (128.0f - 114.5f)
+       : (code_id == 6u || code_id == 8u) ? (128.0f - 120.0f)
                          : (128.0f - 32347.0f / 256.0f);
 }
 
@@ -5696,7 +5696,11 @@ inline void ncm_fitq2_decode_row_fq6(
 inline void ncm_fitq2_decode_row(
     device const uint* twp, uint r, uint code_id,
     thread char4& w0, thread char4& w1, thread char4& w2, thread char4& w3) {
-  if (code_id == 5u) {
+  if (code_id >= 7u) {
+    const uint4 q = *((device const uint4*)(twp + 4u * r)) ^ 0x80808080u;
+    w0 = as_type<char4>(q.x); w1 = as_type<char4>(q.y);
+    w2 = as_type<char4>(q.z); w3 = as_type<char4>(q.w);
+  } else if (code_id == 5u) {
     ncm_fitq2_decode_row_fq5(twp, r, w0, w1, w2, w3);
   } else if (code_id == 6u) {
     ncm_fitq2_decode_row_fq6(twp, r, w0, w1, w2, w3);
@@ -5811,8 +5815,9 @@ kernel void k_ncm_fitq2_prep_act(
       if (bits & 8u) v.w = -v.w;
       ncm_fitq2_had128_sg(v, lane);
     }
-    *((device half4*)(dst + c0)) = half4(v);
-    sg_sum += simd_sum((v.x + v.y) + (v.z + v.w));
+    const half4 hv = half4(v);  // the sum is of what is multiplied: a code's bias is scaled by it
+    *((device half4*)(dst + c0)) = hv;
+    sg_sum += simd_sum((float(hv.x) + float(hv.y)) + (float(hv.z) + float(hv.w)));
   }
 
   threadgroup float s_sums[8];
@@ -6355,8 +6360,9 @@ kernel void k_ncm_fitq2_moe_mid(
                ncm_clamped_relu2(v.z, a.clamp_scale, inv_c), ncm_clamped_relu2(v.w, a.clamp_scale, inv_c));
     v = ncm_fitq2_flip4(v, in_signs, c0);
     ncm_fitq2_had128_sg(v, lane);
-    *((device half4*)(dst + c0)) = half4(v);
-    sg_sum += simd_sum((v.x + v.y) + (v.z + v.w));
+    const half4 hv = half4(v);  // the sum is of what is multiplied: a code's bias is scaled by it
+    *((device half4*)(dst + c0)) = hv;
+    sg_sum += simd_sum((float(hv.x) + float(hv.y)) + (float(hv.z) + float(hv.w)));
   }
 
   threadgroup float s_sums[8];
@@ -6949,8 +6955,9 @@ kernel void k_ncm_fitq2_dense_prep_x(
       if (bits & 8u) v.w = -v.w;
       ncm_fitq2_had128_sg(v, lane);
     }
-    *((device half4*)(dst + c0)) = half4(v);
-    sg_sum += simd_sum((v.x + v.y) + (v.z + v.w));
+    const half4 hv = half4(v);  // the sum is of what is multiplied: a code's bias is scaled by it
+    *((device half4*)(dst + c0)) = hv;
+    sg_sum += simd_sum((float(hv.x) + float(hv.y)) + (float(hv.z) + float(hv.w)));
   }
 
   threadgroup float s_sums[8];
@@ -7175,4 +7182,375 @@ kernel void k_ncm_fitq2_dense_gemm_m64(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Whole-tile FITQ2 products: one decode of a tile for every caller that wants it.
+//     A lane takes all (or a half, or a quarter) of a 16x16 tile's rows and keeps the tile's 16
+//     inputs of each caller in registers, so a tile is read once, by one core, in order, and no
+//     input is loaded again for the next row. A simdgroup covers one row of tiles.
+//     A value q becomes the half 1024 + q by its bit pattern (0x6400 | q), two to a word; the
+//     constant leaves with the code's centre, times the sum of the inputs.
+// ---------------------------------------------------------------------------
+
+constant float kNcmHalfBase = 1024.0f;
+
+inline float ncm_tile_centre(uint code_id) {
+  return kNcmHalfBase + ((code_id == 3u) ? 21.0f : (code_id == 5u || code_id == 7u) ? 114.5f : 120.0f);
+}
+
+// Values of one row (4 steps of 4) as packed bytes. `prev` carries the coarse bits of the row above.
+template <uint kCode>
+struct NcmTileRow;
+
+template <>
+struct NcmTileRow<3u> {
+  // 24 coarse bits a row, 6 a step; 16 fine words, one a row.
+  static inline uint group(device const uint* t, uint r) {
+    device const uint* w = t + 3u * (r >> 2u);
+    switch (r & 3u) {
+      case 0u: return w[0] >> 8u;
+      case 1u: return ((w[0] << 16u) | (w[1] >> 16u)) & 0xFFFFFFu;
+      case 2u: return ((w[1] << 8u) | (w[2] >> 24u)) & 0xFFFFFFu;
+      default: return w[2] & 0xFFFFFFu;
+    }
+  }
+  static inline uint4 values(device const uint* t, uint r, thread uint& prev) {
+    const uint g = group(t, r);
+    const uint4 st = uint4((prev << 6u) | (g >> 18u), (prev << 12u) | (g >> 12u), (prev << 18u) | (g >> 6u), g) & 0xFFFFFFu;
+    prev = g;
+    const uint4 A = st * uint4(0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+    const uint f = t[12u + r];
+    return ncm_fitq2_nibble_sum(A) + (uint4(f << 2u, f, f >> 2u, f >> 4u) & 0x0C0C0C0Cu);
+  }
+};
+
+template <>
+struct NcmTileRow<5u> {
+  static inline uint group(device const uint* t, uint r) { return t[r]; }
+  static inline uint4 values(device const uint* t, uint r, thread uint& prev) {
+    const uint g = t[r];
+    const uint4 st = uint4((prev << 8u) | (g >> 24u), (prev << 16u) | (g >> 16u), (prev << 24u) | (g >> 8u), g);
+    prev = g;
+    const uint4 A = st * uint4(0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+    const uint4 B = st * uint4(0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+    const uint4 c = ncm_fitq2_nibble_sum(A) + (B & 0x0F0F0F0Fu);
+    device const uint* u = t + 16u + 3u * (r >> 1u);
+    uint4 f;
+    if ((r & 1u) == 0u) {
+      f = uint4(u[0], u[0] >> 3u, u[1], u[1] >> 3u) & 0x07070707u;
+    } else {
+      f = uint4(u[2] & 0x07070707u, (u[2] >> 3u) & 0x07070707u,
+                ((u[0] >> 6u) & 0x03030303u) | ((u[1] >> 4u) & 0x04040404u),
+                ((u[1] >> 7u) & 0x01010101u) | ((u[2] >> 5u) & 0x06060606u));
+    }
+    return (c << 2u) + (f << 3u) - f;
+  }
+};
+
+template <>
+struct NcmTileRow<6u> {
+  static inline uint group(device const uint* t, uint r) { return t[r]; }
+  static inline uint4 values(device const uint* t, uint r, thread uint& prev) {
+    const uint g = t[r];
+    const uint4 st = uint4((prev << 8u) | (g >> 24u), (prev << 16u) | (g >> 16u), (prev << 24u) | (g >> 8u), g);
+    prev = g;
+    const uint4 A = st * uint4(0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+    const uint4 B = st * uint4(0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+    const uint4 c = ncm_fitq2_nibble_sum(A) + ncm_fitq2_nibble_sum(B);
+    const uint2 f = uint2(t[16u + 2u * r], t[17u + 2u * r]);
+    return c * 3u + ((uint4(f.x, f.x >> 4u, f.y, f.y >> 4u) & 0x0F0F0F0Fu) << 2u);
+  }
+};
+
+// fq5 (7) and fq6 (8) values opened to bytes at load: 16 bytes a row, nothing to decode.
+template <>
+struct NcmTileRow<7u> {
+  static inline uint group(device const uint*, uint) { return 0u; }
+  static inline uint4 values(device const uint* t, uint r, thread uint&) {
+    return *((device const uint4*)(t + 4u * r));
+  }
+};
+
+// Four packed bytes as four halves, less `base` (1024 + what the value is counted from).
+inline half4 ncm_bytes_to_half4(uint q, half base) {
+  const half2 e = as_type<half2>((q & 0x00FF00FFu) | 0x64006400u);
+  const half2 o = as_type<half2>(((q >> 8u) & 0x00FF00FFu) | 0x64006400u);
+  return half4(e.x, o.x, e.y, o.y) - base;
+}
+
+// One simdgroup: row of tiles `tiles` (tc of them) times R inputs. xs[i] points at input i; on
+// return out[i][k] holds, on every lane, the plain sum for row k of the kRows this lane's share holds
+// (share = lane % (16 / kRows)), before centre and scale.
+template <uint kCode, int R, int kRows>
+inline void ncm_tile_row_product(
+    device const uint* tiles, uint tc, uint tw, device const half* const thread* xs, uint lane,
+    thread float (&out)[R][kRows]) {
+  constexpr uint kShares = 16u / uint(kRows);
+  constexpr uint kStep = 32u / kShares;
+  const uint r0 = (lane % kShares) * uint(kRows);
+  for (int i = 0; i < R; ++i) {
+    for (int k = 0; k < kRows; ++k) out[i][k] = 0.0f;
+  }
+  for (uint ct = lane / kShares; ct < tc; ct += kStep) {
+    device const uint* t = tiles + ulong(ct) * ulong(tw);
+    half4 xe[R][2], xo[R][2];  // inputs of the even and of the odd columns, as the words hold them
+    for (int i = 0; i < R; ++i) {
+      device const half4* x = (device const half4*)(xs[i] + ct * 16u);
+      const half4 x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3];
+      xe[i][0] = half4(x0.xz, x1.xz); xo[i][0] = half4(x0.yw, x1.yw);
+      xe[i][1] = half4(x2.xz, x3.xz); xo[i][1] = half4(x2.yw, x3.yw);
+    }
+    uint prev = NcmTileRow<kCode>::group(t, (r0 + 15u) & 15u);
+    for (int k = 0; k < kRows; ++k) {
+      const uint4 q = NcmTileRow<kCode>::values(t, r0 + uint(k), prev);
+      const uint4 e = (q & 0x00FF00FFu) | 0x64006400u;
+      const uint4 o = ((q >> 8u) & 0x00FF00FFu) | 0x64006400u;
+      const half4 e0 = as_type<half4>(e.xy), e1 = as_type<half4>(e.zw);
+      const half4 o0 = as_type<half4>(o.xy), o1 = as_type<half4>(o.zw);
+      for (int i = 0; i < R; ++i) {
+        out[i][k] += dot(float4(e0), float4(xe[i][0])) + dot(float4(e1), float4(xe[i][1])) +
+                     dot(float4(o0), float4(xo[i][0])) + dot(float4(o1), float4(xo[i][1]));
+      }
+    }
+  }
+  for (int i = 0; i < R; ++i) {
+    for (int k = 0; k < kRows; ++k) {
+      float v = out[i][k];
+      for (uint d = kShares; d < 32u; d <<= 1u) v += simd_shuffle_xor(v, ushort(d));
+      out[i][k] = v;
+    }
+  }
+}
+
+template <uint kCode, int R, int kRows>
+inline void ncm_tile_dense(
+    constant NcmFitq2DenseGemmArgs& a, uint row_tile, uint tw, int m0, uint lane) {
+  const uint tc = uint(a.K >> 4);
+  device const half* xs[R];
+  for (int i = 0; i < R; ++i) xs[i] = a.X_rot + ulong(min(m0 + i, a.M - 1)) * ulong(a.K);
+  float out[R][kRows];
+  ncm_tile_row_product<kCode, R, kRows>(
+      a.tiles + ulong(row_tile) * ulong(tc) * ulong(tw), tc, tw, xs, lane, out);
+  constexpr uint kShares = 16u / uint(kRows);
+  if (lane >= kShares) return;
+  const float centre = ncm_tile_centre(uint(a.code_id));
+  const uint n0 = row_tile * 16u + lane * uint(kRows);
+  for (int i = 0; i < R && m0 + i < a.M; ++i) {
+    device float* y = a.Y + ulong(m0 + i) * ulong(a.N) + ulong(n0);
+    const float fix = centre * a.X_sum[m0 + i];
+    for (int k = 0; k < kRows; ++k) {
+      const float v = (out[i][k] - fix) * a.s_eff[n0 + uint(k)];
+      y[k] = (a.add_residual != 0) ? (y[k] + v) : v;
+    }
+  }
+}
+
+template <uint kCode>
+inline void ncm_tile_dense_rows(constant NcmFitq2DenseGemmArgs& a, uint row_tile, uint tw, uint lane) {
+  for (int m0 = 0; m0 < a.M; m0 += 8) {
+    const int left = a.M - m0;
+    if (left == 1) ncm_tile_dense<kCode, 1, 16>(a, row_tile, tw, m0, lane);
+    else if (left == 2) ncm_tile_dense<kCode, 2, 16>(a, row_tile, tw, m0, lane);
+    else if (left <= 4) ncm_tile_dense<kCode, 4, 8>(a, row_tile, tw, m0, lane);
+    else ncm_tile_dense<kCode, 8, 4>(a, row_tile, tw, m0, lane);
+  }
+}
+
+// Dense fq3p5 / fq5 / fq6, any M (best up to 16). Grid: (ceil(N / 64), 1, 1), Block: 128
+// (4 simdgroups, one row of tiles each).
+kernel void k_ncm_fitq2_dense_tile(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const uint row_tile = tgid.x * 4u + sg;
+  if (row_tile * 16u >= uint(a.N)) return;
+  const uint tw = ncm_fitq2_expected_tw(uint(a.code_id));
+  if (a.code_id >= 7) ncm_tile_dense_rows<7u>(a, row_tile, tw, lane);
+  else if (a.code_id == 5) ncm_tile_dense_rows<5u>(a, row_tile, tw, lane);
+  else if (a.code_id == 6) ncm_tile_dense_rows<6u>(a, row_tile, tw, lane);
+  else ncm_tile_dense_rows<3u>(a, row_tile, tw, lane);
+}
+
+struct NcmFitq2MoeTileArgs {
+  device const uchar* fm2e_blob;
+  device const half*  X_rot;        // [M, top_k, K_stride]
+  device const float* X_sum;        // [M, top_k]
+  device const int*   topk_ids;     // [M, top_k]
+  device const float* topk_weights; // [M, top_k]
+  device const int*   g_off;        // [E + 1]    k_ncm_moe_group_sort's groups; null: every pair alone
+  device const int*   g_m;          // [M * top_k]
+  device const int*   g_slot;       // [M * top_k]
+  device half*        act_out;      // W1: [M, top_k, N_stride], else null
+  device float*       lat_partial;  // W2: [M, top_k, N_stride], else null
+  int                 n_pairs;      // M * top_k
+  int                 top_k;
+  int                 N_stride;
+  int                 K_stride;
+  float               clamp_scale;  // W1
+  int                 raw_out;      // W1: see NcmFitq2MoeW1Args
+};
+
+template <int R, int kRows>
+inline void ncm_tile_expert(
+    constant NcmFitq2MoeTileArgs& a, NcmFm2eEntry ent, thread const int* pairs, int n, uint row_tile, uint lane) {
+  const uint tc = ent.cols >> 4u;
+  device const uchar* ftq = a.fm2e_blob + ent.byte_offset;
+  const ulong tiles_bytes = ulong(ent.rows >> 4u) * ulong(tc) * 112ul;
+  device const float* s_eff = (device const float*)(ftq + ((32ul + tiles_bytes + 31ul) & ~31ul));
+  device const half* xs[R];
+  for (int i = 0; i < R; ++i) xs[i] = a.X_rot + ulong(pairs[min(i, n - 1)]) * ulong(a.K_stride);
+  float out[R][kRows];
+  ncm_tile_row_product<3u, R, kRows>(
+      (device const uint*)(ftq + 32u) + ulong(row_tile) * ulong(tc) * 28ul, tc, 28u, xs, lane, out);
+  constexpr uint kShares = 16u / uint(kRows);
+  if (lane >= kShares) return;
+  const float centre = ncm_tile_centre(3u);
+  const uint n0 = row_tile * 16u + lane * uint(kRows);
+  const float inv_c = (a.act_out != nullptr) ? (1.0f / a.clamp_scale) : 0.0f;
+  for (int i = 0; i < n; ++i) {
+    const float fix = centre * a.X_sum[pairs[i]];
+    const ulong at = ulong(pairs[i]) * ulong(a.N_stride) + ulong(n0);
+    const float w = (a.act_out != nullptr) ? 1.0f : a.topk_weights[pairs[i]];
+    for (int k = 0; k < kRows; ++k) {
+      const float y = (out[i][k] - fix) * s_eff[n0 + uint(k)];
+      if (a.act_out == nullptr) a.lat_partial[at + ulong(k)] = y * w;
+      else a.act_out[at + ulong(k)] = (n0 + uint(k) < ent.live_dim)
+          ? ncm_fitq2_w1_out(y, a.raw_out, a.clamp_scale, inv_c) : 0.0h;
+    }
+  }
+}
+
+// Routed fq3p5 experts, W1 or W2. Pairs (caller, slot) that chose the same expert stand together in
+// the sorted order: the first of each four reads the expert for all four, the others leave at once.
+// Grid: (ceil(N_stride / 64), n_pairs, 1), Block: 128 (4 simdgroups, one row of tiles each).
+kernel void k_ncm_fitq2_moe_tile(
+    constant NcmFitq2MoeTileArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int p = int(tgid.y);
+  if (p >= a.n_pairs) return;
+  int pairs[4] = {p, p, p, p};
+  int n = 1;
+  int eid = 0;
+  if (a.g_off == nullptr) {
+    eid = a.topk_ids[p];
+  } else {
+    pairs[0] = a.g_m[p] * a.top_k + a.g_slot[p];
+    eid = a.topk_ids[pairs[0]];
+    if (((p - a.g_off[eid]) & 3) != 0) return;
+    n = min(4, a.g_off[eid + 1] - p);
+    for (int i = 1; i < n; ++i) pairs[i] = a.g_m[p + i] * a.top_k + a.g_slot[p + i];
+  }
+  const NcmFm2eEntry ent = ((device const NcmFm2eEntry*)(a.fm2e_blob + 16u))[eid];
+  const uint row_tile = tgid.x * 4u + sg;
+  if (row_tile * 16u >= ent.rows) {
+    // Rows this expert does not have: W1's readers find zeros there.
+    if (a.act_out != nullptr) {
+      for (uint r = row_tile * 16u + lane; lane < 16u && r < uint(a.N_stride); r = uint(a.N_stride)) {
+        for (int i = 0; i < n; ++i) a.act_out[ulong(pairs[i]) * ulong(a.N_stride) + ulong(r)] = 0.0h;
+      }
+    }
+    return;
+  }
+  if (n == 1) ncm_tile_expert<1, 16>(a, ent, pairs, n, row_tile, lane);
+  else if (n == 2) ncm_tile_expert<2, 16>(a, ent, pairs, n, row_tile, lane);
+  else ncm_tile_expert<4, 8>(a, ent, pairs, n, row_tile, lane);
+}
+
+template <uint kCode>
+inline uint4 ncm_tile_row_at(device const uint* t, uint r) {
+  uint prev = NcmTileRow<kCode>::group(t, (r + 15u) & 15u);
+  return NcmTileRow<kCode>::values(t, r, prev);
+}
+
+// 3 to 16 callers on one read of the weights, by matrix product. The threadgroup covers 64 output
+// rows: each of its 8 simdgroups opens 8 rows of weights into a slice of its own, and all of them read
+// one staged copy of the callers' inputs. Inputs are staged in two turns, so one barrier a block is
+// enough: when a turn is written again, every simdgroup is past its use. What a core can hold of these
+// threadgroups is set by their memory, so the block is short.
+constant int kNcmSliceK = 64;
+
+template <uint kCode, int kBands>
+inline void ncm_dense_slice(
+    constant NcmFitq2DenseGemmArgs& a, threadgroup half* w, threadgroup half* x, uint n0, int m0,
+    uint tw, uint tid, uint lane) {
+  const uint tc = uint(a.K >> 4);
+  device const uint* tiles = a.tiles + ulong(n0 >> 4u) * ulong(tc) * ulong(tw);
+  constexpr uint kTiles = uint(kNcmSliceK) / 16u;
+  const uint row = lane >> 2u;  // 8 rows, 4 lanes each
+  const uint lr = (n0 & 15u) + row;
+  const half base = half(kNcmHalfBase + 114.0f);  // the rest of the centre leaves with the sum of inputs
+  simdgroup_float8x8 acc[kBands];
+  for (int b = 0; b < kBands; ++b) acc[b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint rows4 = uint(min(kBands * 8, a.M - m0)) * uint(kNcmSliceK / 4);  // staged half4s
+
+  uint turn = 0u;
+  for (uint ct = 0u; ct < tc; ct += kTiles, turn ^= 1u) {
+    threadgroup half* xt = x + turn * uint(kBands * 8 * kNcmSliceK);
+    for (uint i = tid; i < rows4; i += 256u) {
+      const uint m = i / uint(kNcmSliceK / 4), k4 = i % uint(kNcmSliceK / 4);
+      *((threadgroup half4*)(xt + i * 4u)) =
+          *((device const half4*)(a.X_rot + ulong(uint(m0) + m) * ulong(a.K) + ulong(ct * 16u + k4 * 4u)));
+    }
+    const uint c_in = lane & 3u;  // 8 rows by 4 tiles: one row of one tile a lane
+    const uint4 q = ncm_tile_row_at<kCode>(tiles + ulong(ct + c_in) * ulong(tw), lr);
+    threadgroup half4* wr = (threadgroup half4*)(w + row * uint(kNcmSliceK) + c_in * 16u);
+    for (int j = 0; j < 4; ++j) wr[j] = ncm_bytes_to_half4(q[j], base);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 0; k < kNcmSliceK; k += 8) {
+      simdgroup_half8x8 fw;
+      simdgroup_load(fw, w + k, kNcmSliceK, ulong2(0, 0), true);
+      for (int b = 0; b < kBands; ++b) {
+        simdgroup_half8x8 fx;
+        simdgroup_load(fx, xt + b * 8 * kNcmSliceK + k, kNcmSliceK, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(acc[b], fx, fw, acc[b]);
+      }
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* c = (threadgroup float*)w;
+  const float rest = ncm_tile_centre(uint(a.code_id)) - (kNcmHalfBase + 114.0f);
+  for (int b = 0; b < kBands; ++b) simdgroup_store(acc[b], c + b * 64, 8, ulong2(0, 0), false);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = lane; i < uint(kBands * 64); i += 32u) {
+    const int m = m0 + int(i >> 3u);
+    const uint n = n0 + (i & 7u);
+    if (m < a.M) {
+      device float* y = a.Y + ulong(m) * ulong(a.N) + ulong(n);
+      const float v = (c[i] - rest * a.X_sum[m]) * a.s_eff[n];
+      *y = (a.add_residual != 0) ? (*y + v) : v;
+    }
+  }
+}
+
+template <uint kCode>
+inline void ncm_dense_slice_rows(
+    constant NcmFitq2DenseGemmArgs& a, threadgroup half* w, threadgroup half* x, uint n0, uint tw, uint tid, uint lane) {
+  for (int m0 = 0; m0 < a.M; m0 += 16) {
+    if (a.M - m0 > 8) ncm_dense_slice<kCode, 2>(a, w, x, n0, m0, tw, tid, lane);
+    else ncm_dense_slice<kCode, 1>(a, w, x, n0, m0, tw, tid, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Grid: (ceil(N / 64), 1, 1), Block: 256 (8 simdgroups). N and K are multiples of 128.
+kernel void k_ncm_fitq2_dense_slice(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const uint n0 = tgid.x * 64u + sg * 8u;
+  threadgroup half4 w4[8 * 8 * kNcmSliceK / 4];
+  threadgroup half4 x4[2 * 16 * kNcmSliceK / 4];
+  threadgroup half* w = (threadgroup half*)w4 + sg * uint(8 * kNcmSliceK);
+  threadgroup half* x = (threadgroup half*)x4;
+  const uint tw = ncm_fitq2_expected_tw(uint(a.code_id));
+  if (a.code_id >= 7) ncm_dense_slice_rows<7u>(a, w, x, n0, tw, tid, lane);
+  else if (a.code_id == 5) ncm_dense_slice_rows<5u>(a, w, x, n0, tw, tid, lane);
+  else if (a.code_id == 6) ncm_dense_slice_rows<6u>(a, w, x, n0, tw, tid, lane);
+  else ncm_dense_slice_rows<3u>(a, w, x, n0, tw, tid, lane);
 }

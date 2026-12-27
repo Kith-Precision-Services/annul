@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <cstdio>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -99,6 +101,48 @@ bool use_serial_compute_encoder() noexcept {
   }();
   return serial;
 }
+
+// ANNUL_METAL_PROF=1: every dispatch runs in a command buffer of its own and its GPU time is summed
+// by kernel and grid; the table goes to stderr when the device shuts down. The sums leave out what
+// the command buffers cost, so they say where the time goes, not how fast a step is.
+class KernelClock {
+ public:
+  static KernelClock* get() {
+    static KernelClock clock;
+    static const bool on = [] {
+      const char* v = std::getenv("ANNUL_METAL_PROF");
+      return v != nullptr && v[0] == '1';
+    }();
+    return on ? &clock : nullptr;
+  }
+  void add(const std::string& name, uint32_t gx, uint32_t gy, uint32_t gz, double seconds) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& row = rows_[name + " " + std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz)];
+    row.first += seconds;
+    row.second += 1u;
+  }
+  void print() {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::pair<double, std::string>> by_time;
+    double total = 0.0;
+    for (const auto& [name, row] : rows_) {
+      total += row.first;
+      by_time.emplace_back(row.first, name);
+    }
+    std::sort(by_time.rbegin(), by_time.rend());
+    std::fprintf(stderr, "[metal-prof] %.2f ms of GPU time\n", total * 1e3);
+    for (const auto& [t, name] : by_time) {
+      const uint64_t n = rows_[name].second;
+      std::fprintf(stderr, "[metal-prof] %5.1f%% %9.2f ms %7llu x %8.1f us  %s\n", 100.0 * t / total, t * 1e3,
+                   static_cast<unsigned long long>(n), t * 1e6 / static_cast<double>(n), name.c_str());
+    }
+    rows_.clear();
+  }
+
+ private:
+  std::mutex mu_;
+  std::map<std::string, std::pair<double, uint64_t>> rows_;
+};
 
 }  // namespace
 
@@ -191,6 +235,7 @@ bool MetalDevice::init(int device_ordinal, std::string& err) {
 
 void MetalDevice::shutdown() noexcept {
   if (!impl_) return;
+  if (auto* clock = KernelClock::get(); clock && impl_->initialized) clock->print();
   @autoreleasepool {
     {
       std::lock_guard<std::mutex> lock(impl_->inflight_mu);
@@ -859,6 +904,12 @@ bool MetalBurstBuilder::push(
   [impl_->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
              threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
   ++impl_->dispatches;
+  if (auto* clock = KernelClock::get()) {
+    id<MTLCommandBuffer> cb = impl_->cb;
+    if (!submit_and_wait(err)) return false;
+    clock->add(k.name, gx, gy, gz, cb.GPUEndTime - cb.GPUStartTime);
+    return begin(err);
+  }
   return true;
 }
 

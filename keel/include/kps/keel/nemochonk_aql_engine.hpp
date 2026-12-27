@@ -2690,6 +2690,7 @@ class NemoChonkAqlEngine {
   struct DevMxfp4Exps {
     bool is_fitq2 = false;
     bool two_sided = false;  // FM2E version 2: each expert also has an output rotation
+    bool all_t3p5 = false;   // every expert is in t3p5 / fq3p5
     uint8_t uniform_code_id = 0xFFu;
     uint64_t fm2e_va = 0;
     uint64_t qs_va = 0;
@@ -10500,6 +10501,9 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m8 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m64 = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_dense_tile = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_dense_slice = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_tile = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_unrot = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_mid = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_unrot = nullptr;
@@ -10654,6 +10658,9 @@ class NemoChonkAqlEngine {
     mk_.fitq2_dense_gemm = metal_mod_.find("k_ncm_fitq2_dense_gemm");
     mk_.fitq2_dense_gemm_m8 = metal_mod_.find("k_ncm_fitq2_dense_gemm_m8");
     mk_.fitq2_dense_gemm_m64 = metal_mod_.find("k_ncm_fitq2_dense_gemm_m64");
+    mk_.fitq2_dense_tile = metal_mod_.find("k_ncm_fitq2_dense_tile");
+    mk_.fitq2_dense_slice = metal_mod_.find("k_ncm_fitq2_dense_slice");
+    mk_.fitq2_moe_tile = metal_mod_.find("k_ncm_fitq2_moe_tile");
     mk_.fitq2_dense_unrot = metal_mod_.find("k_ncm_fitq2_dense_unrot");
     mk_.fitq2_moe_mid = metal_mod_.find("k_ncm_fitq2_moe_mid");
     mk_.fitq2_moe_unrot = metal_mod_.find("k_ncm_fitq2_moe_unrot");
@@ -10805,9 +10812,11 @@ class NemoChonkAqlEngine {
       if (!tv.data) return;
       if (is_fm2e_tensor(tv)) {
         uint32_t ne = 0, mr = 0, mc = 0;
-        if (!parse_fm2e_dims(tv, ne, mr, mc, is_w1, nullptr, &de.two_sided)) {
+        uint8_t code = 0xFFu;
+        if (!parse_fm2e_dims(tv, ne, mr, mc, is_w1, &code, &de.two_sided)) {
           throw std::runtime_error("Invalid FM2E FITQ2 MoE blob during Metal upload");
         }
+        de.all_t3p5 = code == static_cast<uint8_t>(muse_fitq2::Fitq2CodeId::T3P5);
         de.is_fitq2 = true;
         de.rows = static_cast<int32_t>(mr);
         de.cols = static_cast<int32_t>(mc);
@@ -11685,6 +11694,29 @@ class NemoChonkAqlEngine {
                            M, eff_topk, L, 1)) {
         return false;
       }
+      if (db.ffn_up_exps.all_t3p5 && db.ffn_down_exps.all_t3p5 && mk_.fitq2_moe_tile) {
+        // One read of an expert for up to four pairs that chose it; alone, a caller needs no sorting.
+        const int32_t n_pairs = M * eff_topk;
+        const uint64_t groups_va = (M > 1) ? sc_va(sc_.moe_goff_off) : 0ull;
+        auto emit_half = [&](const DevMxfp4Exps& exps, int32_t n_stride, int32_t k_stride, bool is_w1) -> bool {
+          return burst.push_args(*mk_.fitq2_moe_tile, static_cast<uint32_t>((exps.rows + 63) / 64),
+                                 static_cast<uint32_t>(n_pairs), 1u, 128u, 1u, 1u, true, err,
+                                 exps.fm2e_va, sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                                 sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                                 groups_va, sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                                 is_w1 ? sc_va(sc_.moe_act_off) : 0ull,
+                                 is_w1 ? 0ull : sc_va(sc_.moe_lat_part_off),
+                                 n_pairs, eff_topk, n_stride, k_stride, arch_.clamp_scale, is_w1 ? raw_out : 0);
+        };
+        return (M == 1 ||
+                burst.push_args(*mk_.moe_group_sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                                sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                                sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gm_off),
+                                sc_va(sc_.moe_gslot_off), sc_va(sc_.moe_gw_off),
+                                M, arch_.n_experts, eff_topk)) &&
+               emit_half(db.ffn_up_exps, H_exp, L, true) && emit_between() &&
+               emit_half(db.ffn_down_exps, L, H_exp, false) && emit_after();
+      }
       if (M >= 8) {
         return burst.push_args(*mk_.moe_group_sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
                                sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
@@ -11785,7 +11817,8 @@ class NemoChonkAqlEngine {
     const int32_t N = mat.rows;
     const int32_t K = mat.cols;
     if (!mk_.fitq2_dense_prep_x || !mk_.fitq2_dense_gemm || !mk_.fitq2_dense_gemm_m8 ||
-        !mk_.fitq2_dense_gemm_m64 || !mk_.fitq2_dense_unrot) {
+        !mk_.fitq2_dense_gemm_m64 || !mk_.fitq2_dense_tile || !mk_.fitq2_dense_slice ||
+        !mk_.fitq2_dense_unrot) {
       err = "NemoChonk Metal library missing dense FITQ2 kernels (k_ncm_fitq2_dense_*)";
       return false;
     }
@@ -11803,11 +11836,18 @@ class NemoChonkAqlEngine {
     const bool two_sided = mat.svh_va != 0ull;
     const uint64_t z_va = two_sided ? m_scratch_buf_.gpu_addr + sc_.fitq2_dense_out_off : y_va;
     const int32_t z_add = two_sided ? 0 : add_res;
-    const auto* ki = (m_rows == 1) ? mk_.fitq2_dense_gemm
-                   : (m_rows <= 8) ? mk_.fitq2_dense_gemm_m8 : mk_.fitq2_dense_gemm_m64;
-    const bool wide = (ki == mk_.fitq2_dense_gemm_m64);
-    if (!burst.push_args(*ki, static_cast<uint32_t>(wide ? (N + 63) / 64 : (N + 3) / 4),
-                         static_cast<uint32_t>(wide ? (m_rows + 63) / 64 : 1), 1u, wide ? 256u : 128u, 1u, 1u,
+    // By how many rows share one read of the weights (measured on Apple9): whole tiles to a lane up to
+    // 4, slices for a matrix product up to 32, a 64-row product above. The oldest codes have no whole-tile
+    // decoder and keep the row kernels.
+    const bool tiles = mat.fitq2_code_id == 3u || mat.fitq2_code_id >= 5u;
+    const bool wide = m_rows > (tiles ? 32 : 8);
+    const auto* ki = wide ? mk_.fitq2_dense_gemm_m64
+                   : tiles ? (m_rows <= 4 ? mk_.fitq2_dense_tile : mk_.fitq2_dense_slice)
+                           : (m_rows == 1 ? mk_.fitq2_dense_gemm : mk_.fitq2_dense_gemm_m8);
+    const bool by_four = ki == mk_.fitq2_dense_gemm || ki == mk_.fitq2_dense_gemm_m8;  // 4 rows a group, not 64
+    const uint32_t threads = (wide || ki == mk_.fitq2_dense_slice) ? 256u : 128u;
+    if (!burst.push_args(*ki, static_cast<uint32_t>(by_four ? (N + 3) / 4 : (N + 63) / 64),
+                         static_cast<uint32_t>(wide ? (m_rows + 63) / 64 : 1), 1u, threads, 1u, 1u,
                          true, err, mat.va, mat.sc_va, rot_va, sum_va, z_va, m_rows, N, K,
                          static_cast<int32_t>(mat.fitq2_code_id), z_add)) {
       return false;
