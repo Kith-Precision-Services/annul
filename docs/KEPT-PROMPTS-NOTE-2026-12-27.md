@@ -20,9 +20,9 @@ have already built does not show its commit: if you cannot tell when it was buil
 
 ## What to do until you have updated
 
-Start the server with `--slot-idle-ttl-s 0`. It then keeps no prompt after an answer. The cost is that every turn is read
-from its first token: on a Strix Halo machine with gpt-oss-120b, about 3 seconds for 2,000 tokens and 60 to 72 seconds
-for 32,000. For a single request, `"cache_prompt": false` does the same.
+For `annul_hearth_serve` and `annul_vellum_serve`, start the server with `--slot-idle-ttl-s 0`. It then keeps no prompt
+after an answer. The cost is that every turn is read from its first token: on a Strix Halo machine with gpt-oss-120b,
+about 3 seconds for 2,000 tokens and 60 to 72 seconds for 32,000. For a single request, `"cache_prompt": false` does the same.
 The executor has no such switch: start it without a cache mode.
 
 If you serve several people, also give each person their own value in the owner field, now and after updating: `user` for
@@ -31,6 +31,8 @@ example in your proxy, and overwrite whatever a client sends: a caller who can c
 else's. Before this fix the header `X-Annul-Cache-Namespace` could override that field, so let your proxy drop it from
 what clients send. If your own proxy told people apart by that header alone, move to the owner field: these two servers
 cannot check the header, and after the fix a request that carries it and names no owner keeps nothing.
+
+For `annul_nano_serve`, see "Tetractys Nano" below.
 
 ## What was wrong
 
