@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// One workgroup reuses each decoded 16x128 weight block across four activations.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 32, local_size_y = 4) in;
+#include "gemma4_fitq2_decode.glsl"
+
+shared vec4 decoded[16][32];
+shared float rotation[4][128];
+shared float partial[4][16][32];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint local_row = gl_LocalInvocationID.y;
+    uint m = gl_WorkGroupID.y * 4u + local_row;
+    uint row0 = gl_WorkGroupID.x * 16u;
+    uint offset = lane * 4u;
+    float sums[16];
+    for (uint row = 0u; row < 16u; ++row) sums[row] = 0.0;
+
+    for (uint block = 0u; block < pc.cols; block += 128u) {
+        uint col = block + offset;
+        uint tile = 8u + (gl_WorkGroupID.x * (pc.cols / 16u) + col / 16u) * pc.tile_words;
+        uint phase = lane & 3u;
+        for (uint row = local_row; row < 16u; row += 4u) {
+            decoded[row][lane] = col < pc.cols ? decode4(tile, row, phase) : vec4(0.0);
+        }
+
+        vec4 act = vec4(0.0);
+        if (m < pc.batch && col < pc.cols) {
+            uint i = m * pc.cols + col;
+            act = vec4(x[i], x[i+1u], x[i+2u], x[i+3u]);
+        }
+        if (pc.has_suh != 0u) {
+            for (uint c = 0u; c < 4u; ++c) {
+                uint j = col + c;
+                uint sign_bit = (packed[pc.suh_word + (j >> 5u)] >> (j & 31u)) & 1u;
+                rotation[local_row][offset+c] = sign_bit != 0u ? -act[c] : act[c];
+            }
+            barrier();
+            for (uint span = 1u; span < 128u; span <<= 1u) {
+                vec4 rotated;
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint i = offset + c;
+                    float a = rotation[local_row][i];
+                    float b = rotation[local_row][i ^ span];
+                    rotated[c] = (i & span) == 0u ? a+b : b-a;
+                }
+                barrier();
+                for (uint c = 0u; c < 4u; ++c) rotation[local_row][offset+c] = rotated[c];
+                barrier();
+            }
+            act = vec4(rotation[local_row][offset], rotation[local_row][offset+1u],
+                       rotation[local_row][offset+2u], rotation[local_row][offset+3u])
+                  * 0.08838834764831845;
+        } else {
+            barrier();
+        }
+
+        for (uint row = 0u; row < 16u; ++row) sums[row] += dot(decoded[row][lane], act);
+        barrier();
+    }
+
+    for (uint row = 0u; row < 16u; ++row) partial[local_row][row][lane] = sums[row];
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            for (uint row = 0u; row < 16u; ++row) {
+                partial[local_row][row][lane] += partial[local_row][row][lane+stride];
+            }
+        }
+        barrier();
+    }
+    if (m < pc.batch && lane < 16u) {
+        uint row = row0 + lane;
+        float value = partial[local_row][lane][0] * uintBitsToFloat(packed[pc.scales_word + row]);
+        y[m * pc.out_stride + row] = value + (pc.has_bias != 0u ? bias[row] : 0.0);
+    }
+}

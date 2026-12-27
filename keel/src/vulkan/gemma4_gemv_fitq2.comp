@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// One workgroup decodes a 16-row FTQ2 tile band directly from packed words.
+// All 16 rows share the block's activation transform. Row weights stay packed.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 32) in;
+
+#include "gemma4_fitq2_decode.glsl"
+
+shared float rotation[128];
+shared float partial[16][32];
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * 16u;
+    uint m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint offset = lane * 4u;
+    float sums[16];
+    for (uint row = 0u; row < 16u; ++row) sums[row] = 0.0;
+
+    for (uint block = 0u; block < pc.cols; block += 128u) {
+        uint col = block + offset;
+        vec4 act = vec4(0.0);
+        if (col < pc.cols) {
+            uint i = m * pc.cols + col;
+            act = vec4(x[i], x[i+1u], x[i+2u], x[i+3u]);
+        }
+        if (pc.has_suh != 0u) {
+            for (uint c = 0u; c < 4u; ++c) {
+                uint j = col + c;
+                uint sign_bit = (packed[pc.suh_word + (j >> 5u)] >> (j & 31u)) & 1u;
+                rotation[offset+c] = sign_bit != 0u ? -act[c] : act[c];
+            }
+            barrier();
+            for (uint span = 1u; span < 128u; span <<= 1u) {
+                vec4 rotated;
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint i = offset + c;
+                    float a = rotation[i];
+                    float b = rotation[i ^ span];
+                    rotated[c] = (i & span) == 0u ? a+b : b-a;
+                }
+                barrier();
+                for (uint c = 0u; c < 4u; ++c) rotation[offset+c] = rotated[c];
+                barrier();
+            }
+            act = vec4(rotation[offset], rotation[offset+1u], rotation[offset+2u], rotation[offset+3u])
+                  * 0.08838834764831845;
+            barrier();
+        }
+
+        if (col < pc.cols) {
+            uint tile = 8u + (gl_WorkGroupID.x * (pc.cols / 16u) + col / 16u) * pc.tile_words;
+            uint phase = lane & 3u;
+            for (uint row = 0u; row < 16u; ++row) sums[row] += dot(decode4(tile, row, phase), act);
+        }
+    }
+
+    for (uint row = 0u; row < 16u; ++row) partial[row][lane] = sums[row];
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            for (uint row = 0u; row < 16u; ++row) partial[row][lane] += partial[row][lane+stride];
+        }
+        barrier();
+    }
+    if (lane < 16u) {
+        uint row = row0 + lane;
+        float value = partial[lane][0] * uintBitsToFloat(packed[pc.scales_word + row]);
+        y[m * pc.out_stride + row] = value + (pc.has_bias != 0u ? bias[row] : 0.0);
+    }
+}

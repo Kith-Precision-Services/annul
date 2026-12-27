@@ -11,6 +11,7 @@
 #include "kps/keel/turboquant_kv.hpp"
 
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -341,7 +342,9 @@ std::vector<SynthTensor> build_synth_tensors(const Gemma4ArchConfig& cfg) {
 void write_synth_safetensors_dir(
     const std::filesystem::path& dir,
     const Gemma4ArchConfig& cfg,
-    const std::vector<SynthTensor>& ts) {
+    const std::vector<SynthTensor>& ts,
+    std::string_view packed_name = {},
+    const std::vector<uint8_t>& packed = {}) {
   std::filesystem::create_directories(dir);
   // config.json
   {
@@ -376,17 +379,25 @@ void write_synth_safetensors_dir(
   std::vector<uint8_t> payload;
   for (size_t idx = 0; idx < ts.size(); ++idx) {
     const auto& t = ts[idx];
+    const bool use_packed = t.name == packed_name;
     const size_t elem_b = t.is_f32 ? 4u : 2u;
-    const uint64_t n_bytes = static_cast<uint64_t>(t.data.size()) * elem_b;
+    const uint64_t n_bytes = use_packed ? packed.size() : static_cast<uint64_t>(t.data.size()) * elem_b;
     if (idx > 0) hdr += ",";
-    hdr += "\"" + t.name + "\":{\"dtype\":\"" + (t.is_f32 ? "F32" : "BF16") + "\",\"shape\":[";
-    for (size_t s = 0; s < t.shape.size(); ++s) {
-      if (s > 0) hdr += ",";
-      hdr += std::to_string(t.shape[s]);
+    hdr += "\"" + t.name + "\":{\"dtype\":\"" +
+           (use_packed ? "U8" : (t.is_f32 ? "F32" : "BF16")) + "\",\"shape\":[";
+    if (use_packed) {
+      hdr += std::to_string(packed.size());
+    } else {
+      for (size_t s = 0; s < t.shape.size(); ++s) {
+        if (s > 0) hdr += ",";
+        hdr += std::to_string(t.shape[s]);
+      }
     }
     hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + n_bytes) + "]}";
     offset += n_bytes;
-    if (t.is_f32) {
+    if (use_packed) {
+      payload.insert(payload.end(), packed.begin(), packed.end());
+    } else if (t.is_f32) {
       const auto* p = reinterpret_cast<const uint8_t*>(t.data.data());
       payload.insert(payload.end(), p, p + n_bytes);
     } else {
@@ -501,6 +512,337 @@ void write_synth_gguf(
   ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
 }
 
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+struct Fitq2Fixture {
+  std::vector<uint8_t> blob;
+  std::vector<float> weights;
+  Gemma4Fitq2Linear packed;
+};
+
+Fitq2Fixture make_fitq2_fixture(uint32_t rows, uint32_t cols, uint8_t code, bool had128) {
+  using namespace muse_fitq2;
+  Fitq2TensorHeader h{};
+  std::memcpy(h.magic, "FTQ2", 4);
+  h.rows = rows;
+  h.cols = cols;
+  h.code_id = code;
+  h.kS = expected_ks(code);
+  h.L = expected_L(code);
+  h.tile_words = expected_tile_words(code);
+  h.flags = had128 ? kFitq2FlagHasSuhHad128 : 0u;
+  constexpr float units[] = {1.12f / 55.50307062459885f, kUnitT2P5, kUnitT3, kUnitT3P5};
+  h.unit_f32 = units[code];
+  h.centre_f32 = code == 3 ? kSplitT3P5Centre : kSyAvCentre;
+
+  const size_t tile_bytes = size_t{rows / 16u} * (cols / 16u) * h.tile_words * 4;
+  Fitq2Fixture result;
+  auto& blob = result.blob;
+  blob.resize(sizeof(h) + tile_bytes + size_t{rows} * 4u + (had128 ? cols / 8u : 0u));
+  std::memcpy(blob.data(), &h, sizeof(h));
+  const Gemma4TensorView view{
+      "synthetic.weight", Gemma4TensorDtype::U8, {blob.size()}, blob.data(), blob.size()};
+  std::string err;
+  assert(view.read_fitq2_linear(result.packed, err));
+  const auto& layout = result.packed.layout;
+  std::mt19937 gen(20331109u + code);
+  for (size_t i = layout.tiles_off; i < layout.scales_off; i += 4u) {
+    const uint32_t word = static_cast<uint32_t>(gen());
+    std::memcpy(blob.data() + i, &word, sizeof(word));
+  }
+  std::vector<float> scale(rows);
+  for (uint32_t row = 0; row < rows; ++row) {
+    scale[row] = 0.00009f * (1.0f + static_cast<float>(row % 11u) / 12.0f);
+  }
+  std::memcpy(blob.data() + layout.scales_off, scale.data(), layout.scales_bytes);
+  for (size_t i = layout.suh_off; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>(gen());
+
+  result.weights.resize(size_t{rows} * cols);
+  for (uint32_t r = 0; r < rows; r += 16u) {
+    for (uint32_t c = 0; c < cols; c += 16u) {
+      const size_t tile = size_t{r / 16u} * (cols / 16u) + c / 16u;
+      std::array<uint32_t, 28> words{};
+      const size_t bytes = size_t{h.tile_words} * 4u;
+      std::memcpy(words.data(), blob.data() + layout.tiles_off + tile * bytes, bytes);
+      float decoded[256];
+      decode_tile_f32_host(h, words.data(), scale.data() + r, decoded);
+      for (uint32_t n = 0; n < 16u; ++n) {
+        std::copy_n(decoded + n * 16u, 16u, result.weights.data() + size_t{r+n} * cols + c);
+      }
+    }
+  }
+
+  // Move the existing decoder's rotated coefficient matrix back into the input basis.
+  if (had128) {
+    constexpr float inv_sqrt_128 = 0.08838834764831844f;
+    for (uint32_t r = 0; r < rows; ++r) {
+      float* w = result.weights.data() + size_t{r} * cols;
+      for (uint32_t block = 0; block < cols; block += 128u) {
+        for (uint32_t span = 1; span < 128u; span <<= 1u) {
+          for (uint32_t k = 0; k < 128u; k += 2u * span) {
+            for (uint32_t j = 0; j < span; ++j) {
+              const float a = w[block+k+j], b = w[block+k+j+span];
+              w[block+k+j] = a + b;
+              w[block+k+j+span] = a - b;
+            }
+          }
+        }
+      }
+      for (uint32_t c = 0; c < cols; ++c) {
+        w[c] *= ((blob[layout.suh_off+c/8u] >> (c%8u)) & 1u) ? -inv_sqrt_128 : inv_sqrt_128;
+      }
+    }
+  }
+  return result;
+}
+
+void test_vulkan_packed_fitq2_linear() {
+  using namespace kps::keel::gemma4_vulkan;
+  std::string err;
+  Gemma4VulkanRuntime vk;
+  if (!vk.init(0, err)) {
+    std::printf("[SKIP] packed FITQ2 linear (no Vulkan device: %s)\n", err.c_str());
+    return;
+  }
+  auto run = [&](uint32_t rows, uint32_t cols, uint32_t batch, uint8_t code, bool had128) {
+    const auto fit = make_fitq2_fixture(rows, cols, code, had128);
+    const uint32_t stride = rows + 4u;
+    std::vector<float> x(size_t{batch} * cols), y(size_t{batch} * stride), bias(rows);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(static_cast<int>(i % 79) - 39) / 73.0f;
+    for (size_t i = 0; i < bias.size(); ++i) bias[i] = static_cast<float>(i % 7) / 83.0f;
+    VulkanBuffer w, vx, vy, vbias;
+    assert(vk.alloc_buffer(fit.blob.size(), true, w, err));
+    assert(vk.alloc_buffer(x.size()*sizeof(float), true, vx, err));
+    assert(vk.alloc_buffer(y.size()*sizeof(float), true, vy, err));
+    assert(vk.alloc_buffer(bias.size()*sizeof(float), true, vbias, err));
+    assert(vk.upload(w, fit.blob.data(), fit.blob.size(), 0, err));
+    assert(vk.upload(vx, x.data(), x.size()*sizeof(float), 0, err));
+    assert(vk.upload(vbias, bias.data(), bias.size()*sizeof(float), 0, err));
+    assert(vk.dispatch_gemv_fitq2(w, fit.packed.format, fit.packed.layout, vx, &vbias, vy,
+                                 batch, stride, err));
+    assert(vk.download(y.data(), vy, y.size()*sizeof(float), 0, err));
+    double max_error = 0.0;
+    for (uint32_t m = 0; m < batch; ++m) {
+      for (uint32_t n = 0; n < rows; ++n) {
+        double ref = bias[n];
+        for (uint32_t k = 0; k < cols; ++k) ref += double(x[size_t{m}*cols+k]) * fit.weights[size_t{n}*cols+k];
+        max_error = std::max(max_error, std::abs(double(y[size_t{m}*stride+n])-ref));
+      }
+    }
+    std::printf("  [FTQ2 Vulkan] code=%u had128=%d N=%u K=%u M=%u packed=%zu max_abs=%.7f\n",
+                code, had128, rows, cols, batch, fit.blob.size(), max_error);
+    assert(max_error < 0.00008);
+    if (rows == 12288u && std::getenv("ANNUL_FITQ2_TIMING_SMOKE")) {
+      std::vector<uint16_t> dense(fit.weights.size());
+      const bool f16 = vk.supports_fp16_wmma();
+      const auto dtype = f16 ? GemmDtype::F16 : GemmDtype::BF16;
+      std::transform(fit.weights.begin(), fit.weights.end(), dense.begin(),
+                     f16 ? quant::f32_to_f16 : quant::f32_to_bf16);
+      VulkanBuffer bf;
+      assert(vk.alloc_buffer(dense.size() * sizeof(uint16_t), false, bf, err));
+      assert(vk.upload(bf, dense.data(), dense.size() * sizeof(uint16_t), 0, err));
+      auto native_packed = [&] {
+        return vk.dispatch_gemv_fitq2(w, fit.packed.format, fit.packed.layout, vx, &vbias, vy,
+                                    batch, stride, err);
+      };
+      auto native_dense = [&] {
+        return vk.dispatch_gemm(bf, vx, &vbias, vy, rows, cols, batch, dtype, stride, err);
+      };
+      auto submitted = [&](auto call) {
+        assert(vk.begin_batch(err));
+        assert(call());
+        assert(vk.end_and_submit(err));
+      };
+      auto timed = [&](auto call) {
+        const auto begin = std::chrono::steady_clock::now();
+        submitted(call);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+      };
+      for (int warm = 0; warm < 3; ++warm) {
+        submitted(native_packed);
+        submitted(native_dense);
+      }
+      std::array<double, 33> packed_ms{}, dense_ms{};
+      for (size_t i = 0; i < packed_ms.size(); ++i) {
+        if ((i & 1u) == 0u) {
+          packed_ms[i] = timed(native_packed);
+          dense_ms[i] = timed(native_dense);
+        } else {
+          dense_ms[i] = timed(native_dense);
+          packed_ms[i] = timed(native_packed);
+        }
+      }
+      std::sort(packed_ms.begin(), packed_ms.end());
+      std::sort(dense_ms.begin(), dense_ms.end());
+      std::printf("  [FTQ2 Vulkan isolated timing] M=%u interleaved=33 %s median=%.3f ms p95=%.3f ms max=%.3f ms; "
+                  "%s median=%.3f ms p95=%.3f ms max=%.3f ms; packed=%zu dense=%zu\n",
+                  batch, f16 && batch >= 16 ? "FTQ2 WMMA" : "FTQ2 scalar",
+                  packed_ms[16], packed_ms[31], packed_ms.back(),
+                  f16 ? "native F16 (WMMA when batched)" : "native BF16",
+                  dense_ms[16], dense_ms[31], dense_ms.back(), fit.blob.size(), dense.size()*sizeof(uint16_t));
+      vk.free_buffer(bf);
+    }
+    vk.free_buffer(w);
+    vk.free_buffer(vx);
+    vk.free_buffer(vy);
+    vk.free_buffer(vbias);
+  };
+  for (uint8_t code = 0; code < 4u; ++code) {
+    run(32, 144, 3, code, false);
+    run(32, 256, 2, code, true);
+    run(64, 128, 17, code, true);
+  }
+  run(32, 144, 9, 3, false);
+  run(32, 256, 10, 0, true);
+  // Exact width of an upper shared r800 Gemma4 gate/up projection.
+  run(12288, 1536, 1, 3, true);
+  if (std::getenv("ANNUL_FITQ2_TIMING_SMOKE")) {
+    run(12288, 1536, 16, 3, true);
+    run(12288, 1536, 32, 3, true);
+  }
+  std::printf("[PASS] packed FITQ2 direct Vulkan linear\n");
+}
+
+void test_vulkan_packed_fitq2_projection(const std::filesystem::path& tmp,
+                                        const Gemma4ArchConfig& cfg,
+                                        const std::vector<SynthTensor>& ts) {
+  const std::string name = "model.language_model.layers.2.mlp.gate_proj.weight";
+  const auto fit = make_fitq2_fixture(cfg.mlp_dim_for_layer(2), cfg.hidden_size, 3, true);
+  auto ref = ts;
+  const auto t = std::find_if(ref.begin(), ref.end(), [&](const auto& value) { return value.name == name; });
+  assert(t != ref.end());
+  t->data = fit.weights;
+  t->is_f32 = true;
+  const auto packed_dir = tmp / "fitq2";
+  const auto ref_dir = tmp / "fitq2_ref";
+  write_synth_safetensors_dir(ref_dir, cfg, ref);
+  write_synth_safetensors_dir(packed_dir, cfg, ref, name, fit.blob);
+
+  Gemma4ModelArchive arc, plain;
+  std::string err;
+  assert(arc.open(packed_dir.string(), err));
+  assert(plain.open(ref_dir.string(), err));
+  Gemma4Fitq2Linear found;
+  assert(arc.require_tensor(name, err)->read_fitq2_linear(found, err));
+  assert(found.layout.total_bytes == fit.blob.size());
+  assert(found.format.rows == static_cast<uint32_t>(cfg.mlp_dim_for_layer(2)));
+  assert(found.format.cols == static_cast<uint32_t>(cfg.hidden_size));
+
+  Gemma4EngineOptions opt;
+  opt.backend = Gemma4BackendKind::Vulkan;
+  opt.max_full_ctx = 1024;
+  Gemma4Engine engine, plain_engine;
+  assert(engine.init(arc, opt, err));
+  assert(plain_engine.init(plain, opt, err));
+  const std::vector<uint32_t> ids = {2, 5, 19, 41, 88, 120};
+  Gemma4ForwardResult packed_out{}, ref_out{};
+  assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, packed_out, err));
+  assert(plain_engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, ref_out, err));
+  const float h = max_abs_diff(packed_out.last_hidden, ref_out.last_hidden);
+  const float logits = max_abs_diff(packed_out.logits, ref_out.logits);
+  float choices = 0.0f;
+  for (size_t c = 0; c < 26u; ++c) {
+    choices = std::max(choices, std::abs(packed_out.choice_logits[c] - ref_out.choice_logits[c]));
+  }
+  assert(h < 0.005f && logits < 0.014f && choices < 0.014f);
+  assert(argmax_vec(packed_out.logits) == argmax_vec(ref_out.logits));
+  std::printf("[PASS] packed FTQ2 Safetensors -> Gemma4 Vulkan MLP hidden=%.6f logits=%.6f choice=%.6f\n",
+              h, logits, choices);
+
+  const auto capture_dir = tmp / "mlp_calibration";
+  engine.shutdown();
+  opt.mlp_capture = {capture_dir, 0, 3u};
+  assert(engine.init(arc, opt, err));
+  Gemma4ForwardResult captured_out{};
+  assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, captured_out, err));
+  assert(max_abs_diff(captured_out.last_hidden, packed_out.last_hidden) < 1e-6f);
+  assert(max_abs_diff(captured_out.logits, packed_out.logits) < 1e-6f);
+  engine.reset_slot(0);
+  assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, captured_out, err));
+  assert(std::filesystem::file_size(capture_dir / "gate_up.f32") == 3u * cfg.hidden_size * sizeof(float));
+  assert(std::filesystem::file_size(capture_dir / "down.f32") == 3u * cfg.mlp_dim_for_layer(0) * sizeof(float));
+  std::ifstream manifest(capture_dir / "manifest.json");
+  const std::string detail{std::istreambuf_iterator<char>(manifest), std::istreambuf_iterator<char>()};
+  assert(detail.find("\"rows\": 3") != std::string::npos &&
+         detail.find(arc.weights_sha256_hex()) != std::string::npos);
+  std::printf("[PASS] native paired MLP activation capture preserves output and stops at three rows\n");
+}
+
+bool capture_broad_mlp(int argc, char** argv) {
+  if (argc != 7) {
+    std::fprintf(stderr, "usage: --capture-broad-mlp BUNDLE LAYER ROWS NEW_OUTPUT_DIRECTORY TEXT_SOURCE\n");
+    return false;
+  }
+  int32_t layer = -1;
+  uint32_t rows = 0;
+  auto parse = [](std::string_view arg, auto& value) {
+    const auto result = std::from_chars(arg.data(), arg.data() + arg.size(), value);
+    return result.ec == std::errc{} && result.ptr == arg.data() + arg.size();
+  };
+  std::error_code ec;
+  const auto bytes = std::filesystem::file_size(argv[6], ec);
+  if (!parse(argv[3], layer) || !parse(argv[4], rows) || layer < 0 ||
+      rows == 0 || rows > Gemma4MlpCapture::kMaxRows || ec || bytes == 0 || bytes > 262144u) {
+    std::fprintf(stderr, "invalid layer, row budget, or broad calibration source size\n");
+    return false;
+  }
+  std::ifstream source(argv[6], std::ios::binary);
+  std::string input(static_cast<size_t>(bytes), '\0');
+  if (!source.read(input.data(), static_cast<std::streamsize>(input.size()))) return false;
+  Gemma4ModelArchive archive;
+  std::string err;
+  if (!archive.open(argv[2], err) || !archive.has_tokenizer()) {
+    std::fprintf(stderr, "cannot open the native Gemma4 archive or tokenizer: %s\n", err.c_str());
+    return false;
+  }
+  const auto ids64 = encode_text(archive.tokenizer(), input);
+  const size_t window = 128u;
+  const size_t n_tokens = std::min(window, ids64.size());
+  const size_t windows = std::min<size_t>(rows, ids64.size() / std::max<size_t>(n_tokens, 1u));
+  if (n_tokens == 0 || windows == 0) {
+    std::fprintf(stderr, "broad calibration input did not yield native tokens\n");
+    return false;
+  }
+  std::vector<uint32_t> ids(n_tokens);
+
+  Gemma4Engine engine;
+  Gemma4EngineOptions options;
+  options.backend = Gemma4BackendKind::Vulkan;
+  options.max_slots = 1;
+  options.max_full_ctx = std::max<int32_t>(64, static_cast<int32_t>(n_tokens));
+  options.prefill_chunk_size = 512;
+  options.mlp_capture = {argv[5], layer, rows};
+  if (!engine.init(archive, options, err)) {
+    std::fprintf(stderr, "Gemma4 calibration initialization failed: %s\n", err.c_str());
+    return false;
+  }
+  const std::filesystem::path output = argv[5];
+  const auto expected_gate = uint64_t{rows} * archive.arch().hidden_size * sizeof(float);
+  const auto expected_down = uint64_t{rows} * archive.arch().mlp_dim_for_layer(layer) * sizeof(float);
+  size_t walked = 0u;
+  for (size_t w = 0; w < windows; ++w) {
+    const size_t begin = windows > 1u ? w * (ids64.size() - n_tokens) / (windows - 1u) : 0u;
+    for (size_t i = 0; i < n_tokens; ++i) ids[i] = static_cast<uint32_t>(ids64[begin+i]);
+    engine.reset_slot(0);
+    Gemma4ForwardResult unused;
+    if (!engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, false, false, unused, err)) {
+      std::fprintf(stderr, "Gemma4 calibration capture failed: %s\n", err.c_str());
+      return false;
+    }
+    ++walked;
+    if (std::filesystem::file_size(output / "gate_up.f32", ec) == expected_gate && !ec) break;
+  }
+  const auto gate_len = std::filesystem::file_size(output / "gate_up.f32", ec);
+  if (ec || gate_len != expected_gate) {
+    std::fprintf(stderr, "Gemma4 calibration did not fill the requested row budget\n");
+    return false;
+  }
+  const auto down_len = std::filesystem::file_size(output / "down.f32", ec);
+  if (ec || down_len != expected_down) return false;
+  std::printf("captured %u paired broad-text F32 rows at Gemma4 decoder layer %d across %zu native windows\n",
+              rows, layer, walked);
+  return true;
+}
+#endif
 void test_synthetic_dual_loader_and_engine() {
   const auto unique_tag =
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
@@ -741,6 +1083,7 @@ void test_synthetic_dual_loader_and_engine() {
                   verr.c_str());
     } else {
       assert(vk_eng.active_backend() == Gemma4BackendKind::Vulkan);
+      test_vulkan_packed_fitq2_projection(tmp_root, cfg, ts);
       cpu_ref.reset_slot(0);
       vk_eng.reset_slot(0);
       for (int len : {1, 2, 16, 511, 512, 513, 577}) {
@@ -1490,6 +1833,11 @@ bool test_live_model_if_configured() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (argc > 1 && std::string_view(argv[1]) == "--capture-broad-mlp") {
+      return capture_broad_mlp(argc, argv) ? 0 : 1;
+    }
+  #endif
   if (argc > 1 && std::string_view(argv[1]) == "--live-only") {
     if (!test_live_model_if_configured()) {
       return 77;  // CTest SKIP_RETURN_CODE
@@ -1501,6 +1849,9 @@ int main(int argc, char** argv) {
   test_arch_validation();
   test_proportional_rope_split_half();
   test_multiblock_turboquant_kv();
+  #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    test_vulkan_packed_fitq2_linear();
+  #endif
   test_synthetic_dual_loader_and_engine();
   test_tiled_product();
   test_packed_passes();

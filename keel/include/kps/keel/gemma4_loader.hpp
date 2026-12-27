@@ -17,6 +17,7 @@
 
 #include "kps/keel/e8_lattice_quant.hpp"
 #include "kps/keel/gemma4_arch.hpp"
+#include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_gguf_loader.hpp"
 
@@ -670,6 +671,10 @@ enum class Gemma4TensorDtype : uint8_t {
   }
 }
 
+struct Gemma4Fitq2Linear {
+  muse_fitq2::Fitq2TensorHeader format{};
+  muse_fitq2::Fitq2BlobLayout layout{};
+};
 struct Gemma4TensorView {
   std::string name;
   Gemma4TensorDtype dtype = Gemma4TensorDtype::BF16;
@@ -678,6 +683,32 @@ struct Gemma4TensorView {
   size_t n_bytes = 0u;
 
   [[nodiscard]] bool valid() const noexcept { return data != nullptr; }
+
+  // Safetensors stores the existing FTQ2 payload as a one-dimensional byte tensor.
+  [[nodiscard]] bool has_fitq2_storage() const noexcept {
+    return (dtype == Gemma4TensorDtype::U8 || dtype == Gemma4TensorDtype::I8) &&
+           shape.size() == 1u && valid() && n_bytes >= 4u && std::memcmp(data, "FTQ2", 4u) == 0;
+  }
+
+  [[nodiscard]] bool read_fitq2_linear(Gemma4Fitq2Linear& out, std::string& err) const {
+    if (!has_fitq2_storage() || shape.front() != n_bytes || n_bytes < sizeof(out.format)) {
+      err = "expected a complete FTQ2 byte tensor on " + name;
+      return false;
+    }
+    std::memcpy(&out.format, data, sizeof(out.format));
+    // Bound dimensions before the shared FTQ2 layout arithmetic; one dense matrix only.
+    if (out.format.rows > 32768u || out.format.cols > 32768u ||
+        (out.format.flags & ~muse_fitq2::kFitq2FlagHasSuhHad128) != 0u ||
+        out.format.reserved != 0u || !std::isfinite(out.format.centre_f32) ||
+        !std::isfinite(out.format.unit_f32) || out.format.unit_f32 <= 0.0f ||
+        (out.format.code_id == 3u && out.format.centre_f32 != muse_fitq2::kSplitT3P5Centre) ||
+        !muse_fitq2::parse_fitq2_header(data, n_bytes, out.format, out.layout) ||
+        out.layout.total_bytes != n_bytes) {
+      err = "invalid FTQ2 header, dimensions, or extent on " + name;
+      return false;
+    }
+    return true;
+  }
 
   [[nodiscard]] uint64_t num_elements() const noexcept {
     uint64_t prod = 1u;

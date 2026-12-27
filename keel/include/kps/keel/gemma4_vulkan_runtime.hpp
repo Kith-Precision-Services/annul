@@ -12,6 +12,10 @@
 #include <memory>
 #include <string>
 
+namespace kps::keel::muse_fitq2 {
+struct Fitq2TensorHeader;
+struct Fitq2BlobLayout;
+}
 namespace kps::keel::gemma4_vulkan {
 
 struct VulkanBuffer {
@@ -155,6 +159,16 @@ class Gemma4VulkanRuntime {
                                       uint32_t batch,
                                       uint32_t out_stride,
                                       std::string& err);
+
+  [[nodiscard]] bool dispatch_gemv_fitq2(const VulkanBuffer& packed,
+                                         const muse_fitq2::Fitq2TensorHeader& format,
+                                         const muse_fitq2::Fitq2BlobLayout& layout,
+                                         const VulkanBuffer& x_f32,
+                                         const VulkanBuffer* bias_f32,
+                                         const VulkanBuffer& y_f32,
+                                         uint32_t batch,
+                                         uint32_t out_stride,
+                                         std::string& err);
 
   [[nodiscard]] bool dispatch_gemm(const VulkanBuffer& w_buf,
                                    const VulkanBuffer& x_f32,

@@ -20,6 +20,7 @@
 #include "kps/keel/gemma4_arch.hpp"
 #include "kps/keel/engram_hash.hpp"
 #include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/gemma4_mlp_capture.hpp"
 #include "kps/keel/gemma4_packed_pass.hpp"
 #include "kps/keel/gemma4_wave2.hpp"
 #include "kps/keel/ring_rows.hpp"
@@ -87,6 +88,7 @@ struct Gemma4EngineOptions {
   int32_t cpu_threads = 0;           // 0 = auto
   bool run_all_upper_tokens = false; // false = T=1 slice on final subchunk; true = full seq upper
   std::string metal_shader_dir;
+  Gemma4MlpCaptureOptions mlp_capture;
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
   kps::keel::gemma4_vulkan::Gemma4VulkanRuntime* vulkan_rt = nullptr;
 #endif
@@ -329,6 +331,7 @@ class Gemma4Engine {
   Gemma4Engine& operator=(const Gemma4Engine&) = delete;
 
   void shutdown() noexcept {
+    mlp_capture_.reset();
     // Dynamic full-attention buffers belong to slots, not the weight arena.
     slots_.clear();
     full_resident_ = 0;
@@ -845,9 +848,13 @@ class Gemma4Engine {
         if (!load_norm_bf16(pfx + "self_attn.k_norm.weight", lw.k_norm, err)) return false;
       }
 
-      if (!load_linear(pfx + "mlp.gate_proj.weight", q8_mlp, lw.gate_proj, err)) return false;
-      if (!load_linear(pfx + "mlp.up_proj.weight", q8_mlp, lw.up_proj, err)) return false;
-      if (!load_linear(pfx + "mlp.down_proj.weight", q8_mlp, lw.down_proj, err)) return false;
+      const int32_t ffn_width = arch_.mlp_dim_for_layer(i);
+      if (!load_linear(pfx + "mlp.gate_proj.weight", q8_mlp, lw.gate_proj, err,
+                       ffn_width, arch_.hidden_size)) return false;
+      if (!load_linear(pfx + "mlp.up_proj.weight", q8_mlp, lw.up_proj, err,
+                       ffn_width, arch_.hidden_size)) return false;
+      if (!load_linear(pfx + "mlp.down_proj.weight", q8_mlp, lw.down_proj, err,
+                       arch_.hidden_size, ffn_width)) return false;
 
       if (arch_.ple_dim > 0) {
         if (!load_linear(pfx + "per_layer_input_gate.weight", q8_attn, lw.ple_gate, err)) return false;
@@ -1436,6 +1443,19 @@ class Gemma4Engine {
     }
 #endif
 
+    if (opts_.mlp_capture.layer != -1 || opts_.mlp_capture.max_rows != 0 ||
+        !opts_.mlp_capture.new_directory.empty()) {
+      const int32_t layer = opts_.mlp_capture.layer;
+      if (active_backend_ != Gemma4BackendKind::Vulkan || layer < 0 || layer >= arch_.num_hidden_layers) {
+        err = "Gemma4 MLP capture requires Vulkan and one valid decoder layer";
+        return false;
+      }
+      auto capture = std::make_unique<Gemma4MlpCapture>();
+      if (!capture->open(opts_.mlp_capture, static_cast<uint32_t>(arch_.hidden_size),
+                         static_cast<uint32_t>(arch_.mlp_dim_for_layer(layer)),
+                         archive.weights_sha256_hex(), err)) return false;
+      mlp_capture_ = std::move(capture);
+    }
     initialized_ = true;
     return true;
   }
@@ -2225,6 +2245,7 @@ class Gemma4Engine {
     bool is_q8 = false;
     bool is_f16 = false;
     bool is_tiled = false;  // FP16 in 16x16 tiles
+    std::optional<Gemma4Fitq2Linear> fitq2;
   };
 
   struct EngramSiteWeights {
@@ -2619,9 +2640,35 @@ class Gemma4Engine {
     return load_weight_16bit(name, false, out, err);
   }
 
-  bool load_linear(std::string_view name, bool use_q8, WeightMat& out, std::string& err) {
+  bool load_linear(std::string_view name, bool use_q8, WeightMat& out, std::string& err,
+                   int32_t fitq2_rows = 0, int32_t fitq2_cols = 0) {
     const auto* tv = archive_->require_tensor(name, err);
     if (!tv) return false;
+    if (tv->has_fitq2_storage()) {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (gpu_rt_.is_vulkan() && fitq2_rows > 0 && fitq2_cols > 0) {
+        Gemma4Fitq2Linear packed;
+        if (!tv->read_fitq2_linear(packed, err)) return false;
+        if (packed.format.rows != static_cast<uint32_t>(fitq2_rows) ||
+            packed.format.cols != static_cast<uint32_t>(fitq2_cols)) {
+          err = "FTQ2 dimensions do not match the Gemma4 MLP on " + std::string(name);
+          return false;
+        }
+        if (!alloc_raw_buffer(tv->n_bytes, out.buf, err) ||
+            !gpu_rt_->upload(out.buf.vk_buf, tv->data, tv->n_bytes, 0u, err)) return false;
+        out.out_dim = fitq2_rows;
+        out.in_dim = fitq2_cols;
+        out.fitq2 = packed;
+        vram_.device_text_bytes += tv->n_bytes;
+        return true;
+      }
+#else
+      (void)fitq2_rows;
+      (void)fitq2_cols;
+#endif
+      err = "packed FTQ2 currently requires a Gemma4 MLP projection on Vulkan: " + std::string(name);
+      return false;
+    }
     if (tv->shape.size() != 2u) {
       err = "expected 2D linear tensor for " + std::string(name);
       return false;
@@ -4569,6 +4616,13 @@ class Gemma4Engine {
       int32_t M,
       std::string& err,
       bool same_input = false) const {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+    if (w.fitq2) {
+      return gpu_rt_.vk->dispatch_gemv_fitq2(
+          w.buf.vk_buf, w.fitq2->format, w.fitq2->layout, x, nullptr, y,
+          static_cast<uint32_t>(M), static_cast<uint32_t>(w.out_dim), err);
+    }
+#endif
     if (w.is_q8) {
       return gpu_rt_->dispatch_gemv_q8(
           w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
@@ -4871,6 +4925,26 @@ class Gemma4Engine {
     }
   };
 
+  bool vk_capture_mlp(int32_t layer, uint32_t available,
+                      const gemma4_vulkan::VulkanBuffer& norm,
+                      const gemma4_vulkan::VulkanBuffer& gate_act,
+                      bool& in_batch, uint32_t& batch_ops, std::string& err) const {
+    if (!mlp_capture_) return true;
+    const uint32_t rows = mlp_capture_->take(layer, available);
+    if (rows == 0) return true;
+    if (in_batch) {
+      in_batch = false;
+      batch_ops = 0u;
+      if (!gpu_rt_->end_and_submit(err)) return false;
+    }
+    std::vector<float> gate_up(static_cast<size_t>(rows) * arch_.hidden_size);
+    std::vector<float> down(static_cast<size_t>(rows) * arch_.mlp_dim_for_layer(layer));
+    if (!gpu_rt_->download(gate_up.data(), norm, gate_up.size() * sizeof(float), 0, err) ||
+        !gpu_rt_->download(down.data(), gate_act, down.size() * sizeof(float), 0, err) ||
+        !mlp_capture_->append(gate_up, down, rows, err)) return false;
+    return vk_ensure_batch(in_batch, batch_ops, 30u, err);
+  }
+
   bool vk_run_layer(
       SlotState& sl,
       int32_t layer_idx,
@@ -5082,6 +5156,8 @@ class Gemma4Engine {
                                           sl.sc.gate_act.vk_buf,
                                           static_cast<uint32_t>(M * ffn), ElementwiseMode::GeGLU,
                                           0.0f, 0.0f, err) ||
+        !vk_capture_mlp(layer_idx, um, sl.sc.norm.vk_buf, sl.sc.gate_act.vk_buf,
+                        in_batch, batch_ops, err) ||
         !vk_linear(sl.sc.gate_act.vk_buf, lw.down_proj, sl.sc.proj.vk_buf, M, err) ||
         !gpu_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ffn_ln.vk_buf,
                                       sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
@@ -7653,6 +7729,7 @@ class Gemma4Engine {
         !gpu_rt_->dispatch_elementwise(ws.gate, &ws.up, ws.gate_act,
                                        static_cast<uint32_t>(M * ffn), ElementwiseMode::GeGLU,
                                        0.0f, 0.0f, err) ||
+        !vk_capture_mlp(layer_idx, um, ws.norm, ws.gate_act, in_batch, batch_ops, err) ||
         !vk_linear(ws.gate_act, lw.down_proj, ws.proj, M, err) ||
         !gpu_rt_->dispatch_rmsnorm(ws.proj, &lw.post_ffn_ln.vk_buf, ws.proj_norm, um,
                                    static_cast<uint32_t>(h), RmsNormMode::ScaledBF16, eps, err) ||
@@ -8508,6 +8585,7 @@ class Gemma4Engine {
   Gemma4EngineOptions opts_{};
   Gemma4BackendKind active_backend_ = Gemma4BackendKind::Cpu;
   Gemma4VramUsage vram_{};
+  std::unique_ptr<Gemma4MlpCapture> mlp_capture_;
   std::atomic<uint64_t> full_resident_{0};
   std::atomic<uint64_t> slide_resident_{0};  // sliding pages that slots took on demand
 
