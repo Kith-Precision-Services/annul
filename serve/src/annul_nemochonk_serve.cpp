@@ -1680,7 +1680,7 @@ struct NanoRequest {
   size_t generated_tokens{0};
   size_t generated_reasoning_tokens{0};
   double prompt_ms{0.0};
-  double predicted_ms{0.0};  // from its first word to its latest, others' turns included
+  double predicted_ms{0.0};  // from its first word to its latest or its end, others' turns included
   std::chrono::steady_clock::time_point first_word_at{};
   uint64_t draft_proposed{0};
   uint64_t draft_accepted{0};
@@ -1692,9 +1692,12 @@ struct NanoRequest {
   std::vector<ParsedToolCall> final_tool_calls;
 
   void count_word() {
-    const auto now = std::chrono::steady_clock::now();
-    if (generated_tokens++ == 0) first_word_at = now;
-    predicted_ms = std::chrono::duration<double, std::milli>(now - first_word_at).count();
+    if (generated_tokens++ == 0) first_word_at = std::chrono::steady_clock::now();
+    wrote_until_now();
+  }
+  void wrote_until_now() {
+    if (generated_tokens == 0) return;
+    predicted_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - first_word_at).count();
   }
   void push_sse(std::string evt) {
     std::lock_guard<std::mutex> lk(mu);
@@ -2989,6 +2992,7 @@ class NanoScheduler {
     done_out = false;
     auto& s = slots_[static_cast<size_t>(sid)];
     if (kps::keel::is_eog(tok_, static_cast<uint64_t>(tid))) {
+      s.req->wrote_until_now();  // the step that ended the answer was hers too
       finish_slot(sid, "stop");
       done_out = true;
       return true;
