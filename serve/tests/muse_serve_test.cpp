@@ -213,6 +213,50 @@ void test_a_step_that_fails_empties_its_lane(kps::keel::MuseGlimmerEngine& engin
   std::printf("[PASS] a step that fails empties its lane\n");
 }
 
+// One caller alone, whose answer outgrows the pool: 507, but what she had been read is sound, and she may ask for less.
+void test_memory_that_runs_out_costs_no_page(const std::vector<uint8_t>& blob, const kps::keel::MuseGlimmerArchConfig& arch, const char* hsaco) {
+  kps::keel::muse_test::run_isolated([&] {
+    kps::keel::MuseInitOptions init{};
+    init.max_ctx = 8192;
+    init.max_batch = 512;
+    init.max_slots = 2;
+    init.elastic_kv = true;
+    init.kv_pool_tokens = 4096 + 256;
+    init.kv_standby_idle_s = 0;
+    if (hsaco) init.hsaco_path = hsaco;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "tiny elastic model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.min_free_ram_mib = 0;
+    MuseScheduler sched(engine, tokenizer(), opts);
+    const auto say = [&](int max_tokens) {
+      static uint64_t seq = 7000;
+      auto req = parse_openai_chat_request(body("S", {words(4000, 90)}, max_tokens), CliOptions{});
+      auto enc = encode_prompt(tokenizer(), req);
+      auto job = std::make_shared<MuseJob>("m", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+      job->first_message_end = enc.first_message_end;
+      sched.enqueue(job);
+      std::unique_lock<std::mutex> lk(job->mu);
+      job->cv.wait(lk, [&] { return job->finished; });
+      return job;
+    };
+    const auto first = say(3000);
+    if (!first->failed) {
+      std::printf("[SKIP] this card's pool did not run out\n");
+      return;
+    }
+    assert(first->http_status == 507 && first->n_gen > 0);
+    const auto again = say(4);
+    assert(!again->failed && again->cached_toks == static_cast<int32_t>(first->ptoks.size()) - 1);
+    std::printf("[PASS] memory that runs out in an answer costs its caller no page\n");
+  });
+}
+
 void test_a_warm_page_meets_strangers(MuseScheduler& sched) {
   const auto mine = body("S", {words(1100, 1)});
   const Asked cold = ask(sched, mine);
@@ -1173,6 +1217,7 @@ int main() {
   test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
   test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco);
   test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);
+  test_memory_that_runs_out_costs_no_page(blob, arch, hsaco);
   {
     using E = kps::keel::MuseGlimmerEngine;
     // Batched graphs (single_slot_id=-1, kv_generation=0) and live-gen / peer-slot graphs stay intact.

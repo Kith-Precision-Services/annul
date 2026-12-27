@@ -2907,6 +2907,14 @@ class MuseGlimmerEngine {
     if (slot_id >= 0 && slot_id < static_cast<int32_t>(slots_.size())) own(slots_[static_cast<size_t>(slot_id)], call);
   }
 
+  // A step ran out of memory, and a part of it may have been written before that: up to the 64 rows a decode step has. The
+  // page stands; how far it can be stepped back is then counted from past them.
+  void rows_may_be_written(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.pos > 0) s.max_written_pos = std::max(s.max_written_pos, s.pos + 64);
+  }
+
   // Empties every idle lane whose call asked that nothing of it stay. Returns true if there was one.
   bool drop_pages_not_kept() {
     bool any = false;
@@ -18882,7 +18890,7 @@ class MuseGlimmerEngine {
       c->flags = from_snap ? 1u : 0u;
     }
     if (!pp_ipc_call_parallel_and_sync(all_stages, muse_pp::PpIpcOpcode::CloneSlot, err)) {
-      pp_ipc_reset_slot(dst_slot);
+      reset_slot(dst_slot);  // here as well as on the stages: its rows are gone
       return false;
     }
     const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
@@ -33946,22 +33954,26 @@ class MuseGlimmerEngine {
 #endif
       }
       vis_scatter_n_ = 0;
+      const auto give_up = [&] {  // earlier chunks may be read already
+        reset_slot(slot_id);
+        return false;
+      };
       if (!chunk_rows.empty()) {
         const size_t cn = chunk_rows.size();
         const size_t eb = cn * static_cast<size_t>(D) * sizeof(float);
         const size_t rb = cn * sizeof(int32_t);
         if (vis_scatter_buf_.size < eb) {
           gpu_free(vis_scatter_buf_);
-          if (!gpu_alloc_device(eb, 256u, vis_scatter_buf_, err)) return false;
+          if (!gpu_alloc_device(eb, 256u, vis_scatter_buf_, err)) return give_up();
         }
         if (vis_scatter_rows_buf_.size < rb) {
           gpu_free(vis_scatter_rows_buf_);
-          if (!gpu_alloc_device(rb, 256u, vis_scatter_rows_buf_, err)) return false;
+          if (!gpu_alloc_device(rb, 256u, vis_scatter_rows_buf_, err)) return give_up();
         }
         if (!gpu_h2d(vis_scatter_buf_, 0u,
                      vision_embeds_f32.data() + vis_cursor * static_cast<size_t>(D), eb, err) ||
             !gpu_h2d(vis_scatter_rows_buf_, 0u, chunk_rows.data(), rb, err)) {
-          return false;
+          return give_up();
         }
         vis_cursor += cn;
         vis_scatter_n_ = static_cast<int32_t>(cn);

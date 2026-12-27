@@ -5002,8 +5002,8 @@ class MuseScheduler {
   }
 
   // A step that fails may have written rows it did not report, so the lane is emptied. Not where memory ran out (507):
-  // that is found out before a step writes, and its caller may come back with less. Stages of several cards may differ
-  // by then, so there the lane is emptied all the same. `untouched`: the page was not worked on at all.
+  // its page is sound, and its caller may come back with less. Stages of several cards may differ by then, so there the
+  // lane is emptied all the same. `untouched`: the page was not worked on at all.
   void fail_slot_job(int32_t sid, int status, const std::string& msg, bool untouched = false) {
     if (status >= 500) {
       std::fprintf(stderr, "[annul_muse] HTTP %d slot=%d: %s\n", status, sid, msg.c_str());
@@ -5018,7 +5018,9 @@ class MuseScheduler {
       std::fflush(nullptr);
       ::_exit(1);
     }
-    if (!untouched && (status != 507 || engine_.pp_active())) engine_.reset_slot(sid);
+    if (untouched) return;
+    if (status == 507 && !engine_.pp_active()) engine_.rows_may_be_written(sid);
+    else engine_.reset_slot(sid);
   }
 
   // The rows on the page and its words no longer agree, whether its call has already had its answer or not.
@@ -5502,6 +5504,7 @@ class MuseScheduler {
         std::vector<float> vis_embeds;
         double vis_ms = 0.0;
         bool ok = engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
+        const bool encoded = ok;  // until then the lane has not been touched
         if (ok) {
           size_t total_vis_toks = 0;
           for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
@@ -5521,7 +5524,7 @@ class MuseScheduler {
         out_prefill_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_p0).count();
         if (ok) engine_.set_page_owner(sid, job->as_call());
-        if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);
+        if (encoded && !ok && !is_oom_error(gerr)) engine_.reset_slot(sid);
         if (cancel_slot_job_if_requested(sid)) {
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
@@ -5542,7 +5545,7 @@ class MuseScheduler {
             maybe_refresh_snapshots(q_left, /*force=*/true);
             break;
           }
-          fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr);
+          fail_slot_job(sid, is_oom_error(gerr) ? 507 : 503, gerr, /*untouched=*/!encoded);
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
         }

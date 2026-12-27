@@ -1352,7 +1352,9 @@ void test_a_call_that_keeps_nothing(Seat& s) {
   assert(stats() == with_hers);
   // Words of its own this time: not the page, and not the opening it was told others share, is there for the next caller.
   const Toks alone = page(400, 9), opening(alone.begin(), alone.begin() + 280), next = join(opening, page(60, 11));
+  const size_t on_card = s.engine.prefix_pool_bytes();
   assert(s.read(lane, Call(alone, "her", false), true, /*keep_at=*/280).warm == 0);
+  assert(s.engine.prefix_pool_bytes() == on_card);       // no opening was kept, not even one that nobody could find
   assert(s.read(2, Call(next, "her", true)).warm == 0);  // while the call is still there
   s.engine.reset_slot(2);
   assert(s.engine.drop_pages_not_kept() && s.read(2, Call(next, "her", true)).warm == 0);
