@@ -84,6 +84,7 @@ struct CliOptions {
   int32_t max_batch{512};
   bool max_batch_set{false};
   int32_t prefill_chunk{512};
+  int32_t prefill_chunk_shared{0};  // the same while others write; 0: no other
   int32_t slots{8};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
@@ -135,6 +136,7 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
+      << "  --prefill-chunk-shared <N>  The same while others write, who wait for each piece (default: --prefill-chunk)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
       << kps::keel::kDefaultSlotIdleTtlS << "; 0=immediate)\n"
@@ -262,6 +264,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 16 || n > 8192) { err = "invalid --prefill-chunk"; return false; }
       opts.prefill_chunk = static_cast<int32_t>(n);
+    } else if (arg == "--prefill-chunk-shared") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 16 || n > 8192) { err = "invalid --prefill-chunk-shared"; return false; }
+      opts.prefill_chunk_shared = static_cast<int32_t>(n);
     } else if (arg == "--slots") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
@@ -1652,6 +1658,7 @@ inline void classify_reasoning_token(
 struct NanoRequest {
   std::string id;
   int64_t created{0};
+  uint64_t arrival{0};  // its place among all requests; long prompts are read in this order
   std::vector<int32_t> prompt_tokens;
   std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
   std::vector<float> vision_embeds;
@@ -2451,6 +2458,7 @@ class NanoScheduler {
     req->transport_cancelled = std::move(transport_cancelled);
     {
       std::lock_guard<std::mutex> lk(mu_);
+      req->arrival = ++arrivals_;
       queue_.push_back(req);
     }
     cv_.notify_one();
@@ -2534,6 +2542,7 @@ class NanoScheduler {
         << ",\"slots_idle\":" << snap_.slots_idle
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
         << ",\"prefill_chunk\":" << opts_.prefill_chunk
+        << ",\"prefill_chunk_shared\":" << piece_rows(true)
         << ",\"kv_reserved_bytes\":" << snap_.kv_reserved
         << ",\"kv_resident_bytes\":" << snap_.kv_resident
         << ",\"gdp_resident_bytes\":" << snap_.gdp_resident
@@ -2756,6 +2765,12 @@ class NanoScheduler {
     }
     std::lock_guard<std::mutex> lk(stats_mu_);
     snap_ = std::move(sn);
+  }
+
+  // Rows of the next piece of a prompt. Those who write wait for the whole piece.
+  [[nodiscard]] int32_t piece_rows(bool others_write) const noexcept {
+    return (others_write && opts_.prefill_chunk_shared > 0) ? std::min(opts_.prefill_chunk_shared, opts_.prefill_chunk)
+                                                            : opts_.prefill_chunk;
   }
 
   static bool is_req_cancelled(const std::shared_ptr<NanoRequest>& r) {
@@ -3478,7 +3493,9 @@ class NanoScheduler {
                             (decode_sids.empty() || ++steps_since_read_ >= opts_.write_steps_per_read);
       if (read_now) {
         steps_since_read_ = 0;
-        const int32_t sid = prefill_sids[0];
+        const int32_t sid = *std::min_element(prefill_sids.begin(), prefill_sids.end(), [&](int32_t a, int32_t b) {
+          return slots_[static_cast<size_t>(a)].req->arrival < slots_[static_cast<size_t>(b)].req->arrival;
+        });
         auto& s = slots_[static_cast<size_t>(sid)];
         if (is_req_cancelled(s.req)) {
           finish_slot(sid, "stop");
@@ -3519,7 +3536,7 @@ class NanoScheduler {
         }
         if (vis_prep_ok) {
         const size_t rem = s.req->prompt_tokens.size() - s.prefill_off;
-        const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(opts_.prefill_chunk));
+        const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(piece_rows(!decode_sids.empty())));
         const bool is_last = (s.prefill_off + chunk == s.req->prompt_tokens.size());
         engine_.expect_prompt_end(sid, static_cast<int32_t>(s.req->prompt_tokens.size()), opts_.warm_mtp);
         std::span<const int32_t> cspan(s.req->prompt_tokens.data() + s.prefill_off, chunk);
@@ -4171,6 +4188,7 @@ class NanoScheduler {
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
   int32_t steps_since_read_{0};
+  uint64_t arrivals_{0};
   NanoSpecialTokens special_{};
   std::vector<SlotRuntime> slots_;
   mutable std::mutex mu_;

@@ -132,10 +132,14 @@ void test_reading_leaves_room_to_write(
   opts.mtp_depth = 0;  // one word a step, so that words count steps
   opts.ink_prompt_reuse = false;
   opts.prefill_chunk = 8;
+  // The last round reads alone in pieces of 40, and in pieces of 8 because somebody writes.
   constexpr int32_t kPieces = 5;
-  for (const int32_t share : {1, 4}) {
+  for (const int32_t round : {0, 1, 2}) {
+    const int32_t share = round == 0 ? 1 : 4;
     for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i);
     opts.write_steps_per_read = share;
+    opts.prefill_chunk = round == 2 ? 8 * kPieces : 8;
+    opts.prefill_chunk_shared = round == 2 ? 8 : 0;
     NanoScheduler sched(engine, tok, opts);
     SamplingParams writer_sp = sp, reader_sp = sp;
     writer_sp.max_tokens = 100;
@@ -158,6 +162,42 @@ void test_reading_leaves_room_to_write(
     if (share == 1) assert(during < 4 * (kPieces - 1));  // so that the wish for 4 can fail
   }
   std::printf("[PASS] a caller who writes gets his share of steps while a prompt is read\n");
+}
+
+// Two long prompts are read at once (no speed is promised, so both are let in): the one that came first
+// goes first, though the later one got the lower slot.
+void test_prompts_are_read_in_the_order_they_came(
+    kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts, const SamplingParams& sp) {
+  opts.mtp_depth = 0;
+  opts.ink_prompt_reuse = false;
+  opts.prefill_chunk = 8;
+  opts.min_slot_tps = 0.0;
+  assert(engine.max_slots() >= 2);
+  for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i);
+  NanoScheduler sched(engine, tok, opts);
+  auto ask = [&](int32_t words, int32_t seed, int32_t answer) {
+    std::vector<int32_t> t;
+    for (int32_t i = 0; i < words; ++i) t.push_back((i * 13 + seed) % 60);
+    SamplingParams p = sp;
+    p.max_tokens = answer;
+    return sched.submit(t, p, {});
+  };
+  auto wait = [](const std::shared_ptr<NanoRequest>& r) {
+    std::unique_lock<std::mutex> lk(r->mu);
+    r->cv.wait(lk, [&] { return r->done || r->failed; });
+    assert(!r->failed);
+  };
+  // Every slot is taken; the first falls free while the earlier prompt is read in the last one.
+  const auto brief = ask(8, 3, 1);
+  std::vector<std::shared_ptr<NanoRequest>> writers;
+  for (int32_t i = 2; i < engine.max_slots(); ++i) writers.push_back(ask(3, 20 + i, 100));
+  const auto earlier = ask(96, 5, 1);
+  wait(brief);
+  const auto later = ask(96, 7, 1);
+  wait(later);
+  assert(earlier->done);
+  for (const auto& w : writers) w->cancelled.store(true);
+  std::printf("[PASS] prompts are read in the order they came\n");
 }
 
 // Word counts at each place of many sampled answers to one prompt.
@@ -266,6 +306,7 @@ int main() {
     test_whole_answers_keep_the_lookback(sched, engine, seeded, 61);
   }
   test_reading_leaves_room_to_write(engine, tok, opts, seeded);
+  test_prompts_are_read_in_the_order_they_came(engine, tok, opts, seeded);
   test_drafts_keep_the_models_spread(engine, tok, opts, seeded, 1500);
   return 0;
 }
