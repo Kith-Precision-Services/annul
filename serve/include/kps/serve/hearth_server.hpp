@@ -189,10 +189,11 @@ class HearthNgramMapDrafter {
   }
 
   // Index the transition history[pos - n .. pos - 1] -> history[pos] for all
-  // n in [min_n, min(max_n, pos)] in O(max_n) = O(1) time.
+  // n in [min_n, min(max_n, pos)] in O(max_n) = O(1) time. With `share` off only the slot's own map learns.
   void index_position(HearthNgramTable& slot_table,
                       std::span<const int32_t> history,
-                      std::size_t pos) noexcept {
+                      std::size_t pos,
+                      bool share = true) noexcept {
     if (!enabled() || pos < static_cast<std::size_t>(cfg_.min_n) || pos >= history.size()) {
       return;
     }
@@ -204,7 +205,7 @@ class HearthNgramMapDrafter {
       h = hash_step(h, history[pos - static_cast<std::size_t>(k)], k);
       if (k >= cfg_.min_n) {
         slot_table.put(h, static_cast<uint8_t>(k), next_tok);
-        if (cfg_.use_shared_map) {
+        if (cfg_.use_shared_map && share) {
           shared_table_.put(h, static_cast<uint8_t>(k), next_tok);
         }
       }
@@ -214,11 +215,12 @@ class HearthNgramMapDrafter {
   // Index an entire token span [start_pos, history.size()).
   void index_range(HearthNgramTable& slot_table,
                    std::span<const int32_t> history,
-                   std::size_t start_pos = 0) noexcept {
+                   std::size_t start_pos = 0,
+                   bool share = true) noexcept {
     if (!enabled()) return;
     const std::size_t begin = std::max<std::size_t>(start_pos, static_cast<std::size_t>(cfg_.min_n));
     for (std::size_t pos = begin; pos < history.size(); ++pos) {
-      index_position(slot_table, history, pos);
+      index_position(slot_table, history, pos, share);
     }
   }
 
@@ -1480,13 +1482,9 @@ class HearthServer {
     s.sampler = make_sampler(
         s.task->req, s.use_fallback_reasoning_budget, s.tool_constraint.get());
     s.parser = HearthHarmonyStreamParser("call_" + std::to_string(s.task->request_id) + "_");
-    if (prefix_match == 0) {
-      s.local_ngram.clear();
-      drafter_.index_range(s.local_ngram, s.history, 0);
-    } else {
-      // Preserve prior turn n-grams on warm same-scope return; only index new prompt suffix.
-      drafter_.index_range(s.local_ngram, s.history, static_cast<std::size_t>(prefix_match));
-    }
+    // Preserve prior turn n-grams on warm same-scope return; only index new prompt suffix.
+    if (prefix_match == 0) s.local_ngram.clear();
+    drafter_.index_range(s.local_ngram, s.history, static_cast<std::size_t>(prefix_match), s.task->req.cache_prompt);
     s.draft_proposed = 0;
     s.draft_accepted = 0;
     s.draft_hit_streak = 0;
@@ -1542,7 +1540,7 @@ class HearthServer {
     // Index generated tokens into n-gram tables only outside Harmony analysis so
     // transient reasoning paraphrases never trigger false-positive drafts in final.
     if (!s.parser.in_analysis()) {
-      drafter_.index_position(s.local_ngram, s.history, new_pos);
+      drafter_.index_position(s.local_ngram, s.history, new_pos, s.task->req.cache_prompt);
     }
     if (!was_final && s.parser.in_final()) {
       // Entering final channel after cold analysis: immediately unlock speculative drafting.

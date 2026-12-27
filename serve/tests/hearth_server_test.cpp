@@ -1165,6 +1165,41 @@ void test_a_page_remembers_how_long_it_was(const TokenizerTable& tok) {
   std::cout << "[PASS] test_a_page_remembers_how_long_it_was\n";
 }
 
+// A caller who asks that nothing be kept teaches the shared map nothing either: the next caller, who happens to think
+// the same words, is offered no more drafts than on a server nobody used before.
+void test_a_call_that_keeps_nothing_teaches_nothing(const TokenizerTable& tok) {
+  const std::string phrase = "The quick brown fox jumps over a lazy dog, 0123456789 times.";
+  const auto drafted_for_the_next_caller = [&](int32_t callers_before, const std::string& cache_prompt) {
+    MockHearthAqlBackend backend(tok, [&](const std::string&) {
+      return encode_harmony_script(tok, "<|channel|>analysis<|message|>" + phrase +
+                                            "<|end|><|start|>assistant<|channel|>final<|message|>Yes.<|return|>");
+    });
+    HearthServerConfig cfg;
+    cfg.max_slots = 1;
+    cfg.max_ctx_per_slot = 4096;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+    const auto ask = [&](const std::string& words, const std::string& extra, const std::string& owner) {
+      const auto r = server.handle_chat_json(R"({"model":"hearth-v6","temperature":0,"messages":[{"role":"user","content":")" +
+                                                 words + "\"}]" + extra + "}", owner);
+      assert(r.http_status == 200 && r.body.find(phrase) != std::string::npos);
+      const std::string key = "\"draft_proposed\":";
+      const auto at = r.body.find(key);
+      assert(at != std::string::npos);
+      return std::atoi(r.body.c_str() + at + key.size());
+    };
+    for (int i = 0; i < callers_before; ++i) ask(phrase, ",\"cache_prompt\":" + cache_prompt, "one");
+    const int drafted = ask("Hello.", "", "another");
+    server.stop();
+    return drafted;
+  };
+  const int unused = drafted_for_the_next_caller(0, "true");
+  assert(drafted_for_the_next_caller(3, "true") > unused);
+  assert(drafted_for_the_next_caller(3, "false") == unused);
+  std::cout << "[PASS] test_a_call_that_keeps_nothing_teaches_nothing\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1784,6 +1819,7 @@ int main() {
   test_prefix_cache_and_scope_fencing(tok);
   test_a_warm_page_meets_strangers(tok);
   test_a_page_remembers_how_long_it_was(tok);
+  test_a_call_that_keeps_nothing_teaches_nothing(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
