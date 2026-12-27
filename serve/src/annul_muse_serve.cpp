@@ -6,6 +6,7 @@
 // Catalyst-Metal (Apple Silicon MSL 3.1), DFlash-2 speculative decoding, real incremental
 // SSE streaming, tool calling, elastic demand-backed 1M-context KV bands, and SWA-safe prefix reuse.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
@@ -322,6 +323,7 @@ void print_usage(const char* argv0) {
       << "  --host <ip>            Server listen IP (default: 127.0.0.1)\n"
       << "  --port <port>          Server listen port (default: 8146)\n"
       << "  --alias <name>         Served model id (default: muse-glimmer-1.5)\n"
+      << "  --version              Say which commit this is, and stop\n"
       << "  -h, --help             Show this message\n";
 }
 
@@ -1692,6 +1694,8 @@ struct ParsedChatRequest {
   std::vector<std::string> stop_seqs;
   std::vector<kps::keel::muse_vision::PreprocessedMuseImage> images;
   uint64_t vision_sig = 0u;
+  std::string scope_key;     // whose call it is; what is kept of it meets only calls of the same owner. Empty: the shared one
+  bool cache_prompt = true;  // false: nothing kept is read for it, and nothing of it is kept
 
   bool tool_constraint_active() const noexcept {
     return tool_choice != ToolChoiceMode::Auto || !offered_tool_names.empty();
@@ -3314,6 +3318,7 @@ InkwellStepStatus execute_linear_verify_tokens(
   on_settle(out_accepted, proposed, generated_count(), max_w);
   if (!engine.commit_linear_verify(slot_id, base_pos, L, accepted_tokens, out_err)) {
     if (!out_finished) return InkwellStepStatus::Failed;
+    engine.reset_slot(slot_id);  // answered already, but the page's rows and its words no longer agree
   }
   return InkwellStepStatus::Ok;
 }
@@ -3525,6 +3530,13 @@ ParsedChatRequest parse_openai_chat_request(
   };
   if (auto it = root.find("stream"); it != root.end() && it->second != "null") {
     req.stream = parse_json_bool(it->second, "stream");
+  }
+  if (auto it = root.find("cache_prompt"); it != root.end() && it->second != "null") {
+    req.cache_prompt = parse_json_bool(it->second, "cache_prompt");
+  }
+  if (auto it = root.find("scope_key"); it != root.end() && it->second != "null") {
+    if (!it->second.starts_with('"')) throw std::runtime_error("scope_key must be a string");
+    req.scope_key = kps::serve::native_json_wire::string(it->second);
   }
   if (auto it = root.find("parallel_tool_calls"); it != root.end() && it->second != "null") {
     req.parallel_tool_calls = parse_json_bool(it->second, "parallel_tool_calls");
@@ -3915,6 +3927,7 @@ struct MuseJob {
         need_logits(need_sample || tool_constraint.active()),
         constraint(std::move(tool_constraint)) {
     history = ptoks;
+    ngram_state.owner = kps::serve::NgramMapPool::owner_key(req.scope_key);
     entropy_gate.enabled = solospec_entropy_gate;
     prompt_index_used = ink_prompt_reuse;
     if (ink_prompt_reuse) {
@@ -3932,6 +3945,12 @@ struct MuseJob {
     system_end = pages.front().system_end;
     if (pages.size() > 1) days = std::move(pages);
   }
+
+  // `words` as this caller asks for them: whose pages they may meet, and whether anything of them may stay.
+  [[nodiscard]] kps::keel::MuseGlimmerEngine::Call as_call(std::span<const int32_t> words) const noexcept {
+    return {words, req.scope_key, req.cache_prompt};
+  }
+  [[nodiscard]] kps::keel::MuseGlimmerEngine::Call as_call() const noexcept { return as_call(ptoks); }
 
   // Before the page is read: the day it is read on.
   void turn_to(const MuseDayPage& page) {
@@ -4616,6 +4635,7 @@ class MuseScheduler {
          << ",\"ngram_map_k\":" << (ngram_pool_ != nullptr ? "true" : "false")
          << ",\"ngram_hits\":" << total_ngram_hits_.load(std::memory_order_relaxed)
          << ",\"ngram_pool_bytes\":" << (ngram_pool_ != nullptr ? ngram_pool_->memory_bytes() : 0u)
+         << ",\"ngram_words_kept\":" << (ngram_pool_ != nullptr ? ngram_pool_->ingested_tokens() : 0u)
          << ",\"entropy_gate\":" << (opts_.solospec_entropy_gate ? "true" : "false")
          << ",\"entropy_gate_downshifts\":" << total_entropy_gate_downshifts_.load(std::memory_order_relaxed)
          << ",\"carry_enabled\":" << (solospec_carry_active(opts_, engine_) ? "true" : "false")
@@ -4870,14 +4890,14 @@ class MuseScheduler {
 
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
   // Protect long multi-turn trajectories (>2048 tokens) from eviction by short one-shot prompts.
-  int32_t pick_idle_slot(std::span<const int32_t> toks, int32_t first_message_end, bool has_vision = false) const {
+  int32_t pick_idle_slot(const kps::keel::MuseGlimmerEngine::Call& call, int32_t first_message_end, bool has_vision = false) const {
     const auto snaps = engine_.slot_snapshots();
     kps::serve::SlotChoice choice(first_message_end, /*short_page=*/2048);
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) continue;
       if (engine_.slot_in_use(s)) continue;
       // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
-      const int32_t shared = has_vision ? 0 : engine_.reusable_prefix_len(s, toks, /*may_draft=*/false);
+      const int32_t shared = has_vision ? 0 : engine_.reusable_prefix_len(s, call, /*may_draft=*/false);
       choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
                     shared,
                     snaps[static_cast<size_t>(s)].last_used_seq});
@@ -4889,26 +4909,26 @@ class MuseScheduler {
   // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
   int32_t pick_page(MuseJob& job) const {
     const bool has_vision = !job.req.images.empty();
-    if (job.days.empty()) return pick_idle_slot(job.ptoks, job.first_message_end, has_vision);
-    int32_t sid = pick_idle_slot(job.days.front().toks, job.days.front().opening_end, has_vision);
+    if (job.days.empty()) return pick_idle_slot(job.as_call(), job.first_message_end, has_vision);
+    int32_t sid = pick_idle_slot(job.as_call(job.days.front().toks), job.days.front().opening_end, has_vision);
     const MuseDayPage* page = &job.days.front();
-    int32_t held = (sid < 0 || has_vision) ? 0 : engine_.reusable_prefix_len(sid, page->toks, /*may_draft=*/false);
+    int32_t held = (sid < 0 || has_vision) ? 0 : engine_.reusable_prefix_len(sid, job.as_call(page->toks), /*may_draft=*/false);
     for (size_t d = 1; d < job.days.size() && sid >= 0 && !has_vision; ++d) {
       const auto& earlier = job.days[d];
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         const auto& slot = slots_[static_cast<size_t>(s)];
         if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
-        const int32_t r = engine_.reusable_prefix_len(s, earlier.toks, /*may_draft=*/false);
+        const int32_t r = engine_.reusable_prefix_len(s, job.as_call(earlier.toks), /*may_draft=*/false);
         if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
         held = r;
         sid = s;
         page = &earlier;
       }
       // Its page may be in standby, with no slot to say which day it was opened on. Its words say it.
-      const int32_t r = engine_.standby_prefix_len(earlier.toks);
-      if (r >= earlier.opening_end && r > std::max(held, engine_.standby_prefix_len(page->toks))) {
+      const int32_t r = engine_.standby_prefix_len(job.as_call(earlier.toks));
+      if (r >= earlier.opening_end && r > std::max(held, engine_.standby_prefix_len(job.as_call(page->toks)))) {
         held = r;
-        sid = pick_idle_slot(earlier.toks, earlier.opening_end, has_vision);
+        sid = pick_idle_slot(job.as_call(earlier.toks), earlier.opening_end, has_vision);
         page = &earlier;
       }
     }
@@ -4934,11 +4954,11 @@ class MuseScheduler {
     release_slot(sid);
     snap_dirty_.store(true, std::memory_order_release);
     if (!job) return;
-    if (ngram_pool_ && job->history.size() > job->ptoks.size()) {
+    if (ngram_pool_ && job->req.cache_prompt && job->history.size() > job->ptoks.size()) {
       const auto resp_toks = std::span<const int32_t>(job->history).subspan(job->ptoks.size());
       if (resp_toks.size() >= static_cast<size_t>(
               kps::serve::NgramMapPool::kMinMatch + kps::serve::NgramMapPool::kMinSuffix)) {
-        ngram_pool_->ingest(resp_toks);
+        ngram_pool_->ingest(resp_toks, job->ngram_state.owner);
       }
     }
     if (job->async_emit) {
@@ -4981,7 +5001,10 @@ class MuseScheduler {
     events.push_back(oss.str());
   }
 
-  void fail_slot_job(int32_t sid, int status, const std::string& msg) {
+  // A step that fails may have written rows it did not report, so the lane is emptied. Not where memory ran out (507):
+  // that is found out before a step writes, and its caller may come back with less. Stages of several cards may differ
+  // by then, so there the lane is emptied all the same. `untouched`: the page was not worked on at all.
+  void fail_slot_job(int32_t sid, int status, const std::string& msg, bool untouched = false) {
     if (status >= 500) {
       std::fprintf(stderr, "[annul_muse] HTTP %d slot=%d: %s\n", status, sid, msg.c_str());
       std::fflush(stderr);
@@ -4995,7 +5018,15 @@ class MuseScheduler {
       std::fflush(nullptr);
       ::_exit(1);
     }
+    if (!untouched && (status != 507 || engine_.pp_active())) engine_.reset_slot(sid);
   }
+
+  // The rows on the page and its words no longer agree, whether its call has already had its answer or not.
+  void page_is_out_of_step(int32_t sid, bool finished, const std::string& why) {
+    if (finished) engine_.reset_slot(sid);
+    else fail_slot_job(sid, 503, why);
+  }
+  static constexpr const char* kDraftOutOfStep = "a draft left the page out of step with its words";
 
   // Emits one newly generated token for `sid`. Returns true if the job finished and released its slot.
   bool accept_generated_token(int32_t sid, int32_t tid) {
@@ -5113,9 +5144,8 @@ class MuseScheduler {
     if (rewind_n != 0) {
       if (deferred_rewinds != nullptr) {
         deferred_rewinds->push_back(DeferredDraftRewind{sid, rewind_n, finished});
-      } else if (!engine_.rewind_slot(sid, rewind_n) && !finished) {
-        engine_.reset_slot(sid);
-        fail_slot_job(sid, 503, "a draft left the page out of step with its words");
+      } else if (!engine_.rewind_slot(sid, rewind_n)) {
+        page_is_out_of_step(sid, finished, kDraftOutOfStep);
       }
     }
     return taken;
@@ -5234,18 +5264,18 @@ class MuseScheduler {
     if (!job.req.images.empty()) return plen;
     int32_t best_shared = 0;
     if (job.days.empty()) {
-      best_shared = engine_.standby_prefix_len(job.ptoks);
+      best_shared = engine_.standby_prefix_len(job.as_call());
     } else {
-      for (const auto& dp : job.days) best_shared = std::max(best_shared, engine_.standby_prefix_len(dp.toks));
+      for (const auto& dp : job.days) best_shared = std::max(best_shared, engine_.standby_prefix_len(job.as_call(dp.toks)));
     }
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr || engine_.slot_in_use(s)) continue;
       if (job.days.empty()) {
-        best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, job.ptoks, /*may_draft=*/false));
+        best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, job.as_call(), /*may_draft=*/false));
       } else {
         for (const auto& dp : job.days) {
           if (dp.day != job.days.front().day && slots_[static_cast<size_t>(s)].day != dp.day) continue;
-          best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, dp.toks, /*may_draft=*/false));
+          best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, job.as_call(dp.toks), /*may_draft=*/false));
         }
       }
     }
@@ -5257,6 +5287,7 @@ class MuseScheduler {
   }
 
   void reclaim_idle_slots() {
+    if (engine_.drop_pages_not_kept()) snap_dirty_.store(true, std::memory_order_release);
     const int32_t host_ram_reclaim_mib =
         kps::keel::MuseGlimmerEngine::effective_host_ram_reclaim_mib(
             opts_.min_free_ram_mib, engine_.kv_backed_by_host_ram());
@@ -5355,8 +5386,8 @@ class MuseScheduler {
     }
     engine_.callers_wait_since(since);
     for (const auto& job : back) {
-      if (job->days.empty()) engine_.freshen_page(job->ptoks);
-      for (const auto& page : job->days) engine_.freshen_page(page.toks);
+      if (job->days.empty()) engine_.freshen_page(job->as_call());
+      for (const auto& page : job->days) engine_.freshen_page(job->as_call(page.toks));
     }
   }
 
@@ -5412,7 +5443,7 @@ class MuseScheduler {
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
       const bool has_vision_req = !job->req.images.empty();
       if (pool_limit > 0u) {
-        const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->ptoks, may_draft_now);
+        const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->as_call(), may_draft_now);
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
         if (opts_.elastic_kv && engine_.slot_exceeds_kv_pool_limit(required)) {
           fail_job_detached(*job, 507, "Muse request exceeds the elastic KV pool (out of memory)");
@@ -5444,7 +5475,7 @@ class MuseScheduler {
         }
       }
 
-      (void)engine_.put_page_aside(sid, has_vision_req ? std::span<const int32_t>{} : std::span<const int32_t>(job->ptoks), may_draft_now);
+      (void)engine_.put_page_aside(sid, has_vision_req ? kps::keel::MuseGlimmerEngine::Call{} : job->as_call(), may_draft_now);
 
       // Claim slot exclusively BEFORE prefill/clone so no concurrent/eviction path can touch it.
       slots_[static_cast<size_t>(sid)].job = job;
@@ -5461,7 +5492,7 @@ class MuseScheduler {
       if (has_vision_req) {
         did_gpu_work = true;
         if (!engine_.has_vision()) {
-          fail_slot_job(sid, 400, "vision model is not loaded on this server");
+          fail_slot_job(sid, 400, "vision model is not loaded on this server", /*untouched=*/true);
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
         }
@@ -5489,6 +5520,7 @@ class MuseScheduler {
         }
         out_prefill_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_p0).count();
+        if (ok) engine_.set_page_owner(sid, job->as_call());
         if (!ok && !is_oom_error(gerr)) engine_.reset_slot(sid);
         if (cancel_slot_job_if_requested(sid)) {
           maybe_refresh_snapshots(q_left, /*force=*/true);
@@ -5525,10 +5557,10 @@ class MuseScheduler {
       }
 
       // Text prompt: match/clone/rewind prefix immediately; trunk chunks run interleaved below.
-      bool ok = engine_.begin_prefill_with_reuse(sid, job->ptoks, may_draft_now, job->prefill_st, gerr, job->system_end);
+      bool ok = engine_.begin_prefill_with_reuse(sid, job->as_call(), may_draft_now, job->prefill_st, gerr, job->system_end);
       while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
         gerr.clear();
-        ok = engine_.begin_prefill_with_reuse(sid, job->ptoks, may_draft_now, job->prefill_st, gerr, job->system_end);
+        ok = engine_.begin_prefill_with_reuse(sid, job->as_call(), may_draft_now, job->prefill_st, gerr, job->system_end);
       }
       out_prefill_ms += std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_p0).count();
@@ -5632,10 +5664,10 @@ class MuseScheduler {
       // Callers who come together open with the same words, and the first of them has read those by now. The rest take
       // them from there, and are picked again by what is left.
       if (const bool md = may_draft_at_admission(*job, active_job_count());
-          engine_.another_has_read_more(job->prefill_st, job->ptoks, md)) {
+          engine_.another_has_read_more(job->prefill_st, job->as_call(), md)) {
         const auto begin = [&] {
           gerr.clear();
-          return engine_.begin_prefill_with_reuse(best_sid, job->ptoks, md, job->prefill_st, gerr, job->system_end);
+          return engine_.begin_prefill_with_reuse(best_sid, job->as_call(), md, job->prefill_st, gerr, job->system_end);
         };
         ok = begin();
         while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) ok = begin();
@@ -5705,7 +5737,7 @@ class MuseScheduler {
           gerr.clear();
           if (!job->prefill_st.prepared) {
             const bool md = may_draft_at_admission(*job, active_job_count());
-            if (!engine_.begin_prefill_with_reuse(best_sid, job->ptoks, md, job->prefill_st, gerr, job->system_end)) {
+            if (!engine_.begin_prefill_with_reuse(best_sid, job->as_call(), md, job->prefill_st, gerr, job->system_end)) {
               continue;
             }
           }
@@ -5909,7 +5941,7 @@ class MuseScheduler {
         }
 
         // 1b. Tier-0 cross-session ngram-map-k suffix pool (runs when prompt-local Inkwell misses).
-        if (!handled_step && ngram_pool_ && reuse_batch_ok) {
+        if (!handled_step && ngram_pool_ && reuse_batch_ok && job.req.cache_prompt) {
           kps::keel::MuseGlimmerEngine::ScopedExactLmHead ngram_exact_guard(
               engine_, job_needs_exact_lm_head(job));
           const int32_t rem_ctx = opts_.ctx - engine_.slot_pos(sid) - 1;
@@ -6253,7 +6285,7 @@ class MuseScheduler {
                           sid, plan,
                           std::span<const int32_t>(accepted_path.data(), static_cast<size_t>(keep_count)),
                           gerr)) {
-                    if (!finished) fail_slot_job(sid, 503, gerr);
+                    page_is_out_of_step(sid, finished, gerr);
                   }
                 }
                 handled_step = true;
@@ -6406,7 +6438,7 @@ class MuseScheduler {
             if (!ok) {
               const bool oom = is_oom_error(rerr);
               fail_slot_job(sid, oom ? 507 : 503, rerr);
-              if (oom) engine_.reset_slot(sid);
+              if (oom) engine_.reset_slot(sid);  // its pages are what its peers are short of
               live.erase(live.begin() + static_cast<ptrdiff_t>(i));
             } else {
               ++i;
@@ -6508,7 +6540,7 @@ class MuseScheduler {
               total_draft_accepted_.fetch_add(static_cast<uint64_t>(n_acc_drafts), std::memory_order_relaxed);
               total_toks_acc += static_cast<int32_t>(acc_toks.size());
               if (!engine_.commit_linear_verify(sid, base_pos_b[b], L, acc_toks, gerr)) {
-                if (!finished) fail_slot_job(sid, 503, gerr);
+                page_is_out_of_step(sid, finished, gerr);
               }
               (void)cancel_slot_job_if_requested(sid);
             }
@@ -6812,10 +6844,7 @@ class MuseScheduler {
               // all non-tail KvTreeCompact64 RPCs have completed so stage positions stay coherent.
               if (ok) {
                 for (const auto& dr : deferred_rewinds) {
-                  if (!engine_.rewind_slot(dr.sid, dr.n) && !dr.finished) {
-                    engine_.reset_slot(dr.sid);
-                    fail_slot_job(dr.sid, 503, "a draft left the page out of step with its words");
-                  }
+                  if (!engine_.rewind_slot(dr.sid, dr.n)) page_is_out_of_step(dr.sid, dr.finished, kDraftOutOfStep);
                 }
               }
               if (ok && ring_toks > 0 && n_prefill_df > 0) {
@@ -6857,10 +6886,7 @@ class MuseScheduler {
             }
             const int status = ok ? 0 : (is_oom_error(gerr) ? 507 : 503);
             if (!ok) {
-              for (int32_t sid : tree_sids) {
-                if (use_pp_df_cohorts) engine_.reset_slot(sid);
-                fail_slot_job(sid, status, gerr);
-              }
+              for (int32_t sid : tree_sids) fail_slot_job(sid, status, gerr);
             }
             std::vector<int32_t> remain;
             remain.reserve(wave.n_plain);
@@ -7163,10 +7189,7 @@ class MuseScheduler {
                     active_sids, batch_toks, ring_max_rounds, any_logits, ring_want_sparse,
                     fallback.can_resume(), ring_cb, ring_toks, gerr)) {
               const int status = is_oom_error(gerr) ? 507 : 503;
-              for (int32_t sid : active_sids) {
-                engine_.reset_slot(sid);
-                fail_slot_job(sid, status, gerr);
-              }
+              for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
             } else if (ring_toks > 0) {
               if (!plain_ring_recorded_gov) {
                 step_b = static_cast<int32_t>(B);
@@ -7237,7 +7260,7 @@ class MuseScheduler {
     // Drain any remaining queued or active jobs cleanly on shutdown.
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr) {
-        fail_slot_job(s, 503, "server shutting down");
+        fail_slot_job(s, 503, "server shutting down", /*untouched=*/true);
       }
     }
     std::deque<std::shared_ptr<MuseJob>> leftover;
@@ -10015,6 +10038,7 @@ int run_self_test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_muse_serve")) return 0;
   CliOptions opts{};
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {

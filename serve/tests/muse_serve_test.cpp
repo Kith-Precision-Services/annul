@@ -90,6 +90,129 @@ Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> h
   return {job->cached_toks, static_cast<int32_t>(job->ptoks.size()), job->first_message_end};
 }
 
+// `json` as somebody else posts it, or as a call of which nothing may be kept.
+std::string with(const std::string& json, const std::string& fields) { return "{" + fields + "," + json.substr(1); }
+
+void test_the_fields_are_read_from_the_body() {
+  const auto said = [](const std::string& fields) { return parse_openai_chat_request(with(body("S", {"hi"}), fields), CliOptions{}); };
+  const auto plain = parse_openai_chat_request(body("S", {"hi"}), CliOptions{});
+  assert(plain.scope_key.empty() && plain.cache_prompt);
+  assert(said(R"("scope_key":null,"cache_prompt":null)").scope_key.empty() && said(R"("scope_key":"","cache_prompt":null)").cache_prompt);
+  assert(said(R"("scope_key":"a\u0062")").scope_key == "ab" && !said(R"("cache_prompt":false)").cache_prompt);
+  for (const char* wrong : {R"("scope_key":7)", R"("scope_key":["a"])", R"("cache_prompt":"false")", R"("cache_prompt":0)"}) {
+    bool refused = false;
+    try {
+      (void)said(wrong);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    assert(refused);  // rather than kept against the caller's word
+  }
+  std::printf("[PASS] scope_key and cache_prompt are read from the body, and refused when they are neither\n");
+}
+
+void test_the_word_map_keeps_owners_apart() {
+  using kps::serve::NgramMapPool;
+  const auto hers = NgramMapPool::owner_key("her"), his = NgramMapPool::owner_key("him");
+  assert(NgramMapPool::owner_key("") == 0u && hers != 0u && his != 0u && hers != his);
+  NgramMapPool pool;
+  std::vector<int32_t> said;
+  for (int32_t i = 0; i < 64; ++i) said.push_back(1000 + i);
+  pool.ingest(said, hers);
+  const auto offered = [&](uint64_t owner) {
+    kps::serve::NgramSessionState st{.owner = owner};
+    st.reset();
+    std::vector<int32_t> out;
+    return pool.propose_linear(std::span<const int32_t>(said).first(20), 20, 40, st, out);
+  };
+  assert(offered(hers) > 0 && offered(his) == 0 && offered(0u) == 0);
+  pool.ingest(said);
+  assert(offered(0u) > 0 && offered(his) == 0);
+  std::printf("[PASS] the word map offers an owner only what that owner was told\n");
+}
+
+void test_a_page_meets_only_its_owner_here(MuseScheduler& sched) {
+  const auto mine = body("S", {words(600, 40)});
+  const auto as = [&](const std::string& fields) { return ask(sched, with(mine, fields)).warm; };
+  const int32_t all = ask(sched, with(mine, R"("scope_key":"a")")).prompt - 1;
+  assert(as(R"("scope_key":"a")") == all);
+  assert(as(R"("scope_key":"b")") == 0 && as(R"("scope_key":"b")") == all);
+  assert(ask(sched, mine).warm == 0 && as(R"("scope_key":"")") == all && as(R"("scope_key":null)") == all);
+  assert(as(R"("scope_key":"a")") == all);  // still hers
+  std::printf("[PASS] the same words find a page only under the same owner\n");
+}
+
+// Whatever a call that keeps nothing meets, and however it ends, the next caller of the same owner finds none of it.
+void test_a_call_that_keeps_nothing_here(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched) {
+  const std::string never = R"("scope_key":"a","cache_prompt":false)", hers = R"("scope_key":"a")";
+  const auto kept = [&] {  // once the lane of the last call has been seen to
+    const auto lanes = [&] {
+      int32_t busy = 0;
+      for (const auto& s : engine.slot_snapshots()) busy += s.pos > 0;
+      return busy;
+    };
+    int32_t n = lanes();
+    for (int i = 0; i < 40; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      n = lanes();
+    }
+    const auto st = engine.standby_stats();
+    const std::string health = sched.health_json();
+    const size_t at = health.find("\"ngram_words_kept\":");
+    assert(at != std::string::npos);
+    return std::tuple(n, st.copies, st.marks, st.bytes, st.mark_bytes, health.substr(at, health.find(',', at) - at));
+  };
+  const auto page = body("S", {words(600, 50)}, /*max_tokens=*/24);
+  const int32_t all = ask(sched, with(page, hers)).prompt - 1;
+  const auto before = kept();
+  assert(ask(sched, with(page, never)).warm == 0);            // it is read nothing, though her page is there
+  assert(kept() == before);
+  assert(ask(sched, with(page, hers)).warm == all);           // and her page is still there
+  const auto other = body("S", {words(600, 51)}, /*max_tokens=*/24);
+  const auto with_page = kept();
+  assert(ask(sched, with(other, never)).warm == 0 && ask(sched, with(other, never)).warm == 0);
+  assert(kept() == with_page);
+  for (const int gone_after : {2, 12}) {                      // hung up while it was read, and while it was answered
+    int seen = 0;
+    (void)ask(sched, with(body("S", {words(1100, 52)}, /*max_tokens=*/400), never), [&] { return ++seen > gone_after; });
+    assert(seen > gone_after && kept() == with_page);
+  }
+  assert(ask(sched, with(other, hers)).warm < 40 && ask(sched, with(body("S", {words(1100, 52)}), hers)).warm < 40);  // only the template
+  std::printf("[PASS] nothing of a call that keeps nothing is found afterwards, whether it was answered or hung up\n");
+}
+
+// A step that fails for any other reason than memory may have written rows nobody counted. What the failure is made of
+// here: between two steps the lane is filled to its last word, so the next step has no room and says so.
+void test_a_step_that_fails_empties_its_lane(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, int32_t ctx) {
+  const auto page = body("S", {words(600, 70)}, /*max_tokens=*/64);
+  int asked = 0;
+  bool filled = false;
+  auto req = parse_openai_chat_request(page, CliOptions{});
+  auto enc = encode_prompt(tokenizer(), req);
+  auto job = std::make_shared<MuseJob>("f", 9001, enc.toks, std::move(req), MuseToolConstraint{});
+  job->first_message_end = enc.first_message_end;
+  job->transport_cancelled = [&] {  // the scheduler asks this between its steps, on its own thread
+    if (++asked < 12 || filled) return false;
+    for (int32_t s = 0; s < 4; ++s) {
+      if (engine.slot_pos(s) < static_cast<int32_t>(enc.toks.size())) continue;
+      const std::vector<int32_t> rest(static_cast<size_t>(ctx - engine.slot_pos(s)), 9);
+      int32_t next = 0;
+      std::string err;
+      assert(engine.prefill_slot(s, rest, next, nullptr, err) && engine.slot_pos(s) == ctx);
+      filled = true;
+    }
+    return false;
+  };
+  sched.enqueue(job);
+  {
+    std::unique_lock<std::mutex> lk(job->mu);
+    job->cv.wait(lk, [&] { return job->finished; });
+  }
+  assert(filled && job->failed && job->http_status == 503);
+  assert(ask(sched, page).warm < 40);  // only the template: nothing of that lane is gone on from
+  std::printf("[PASS] a step that fails empties its lane\n");
+}
+
 void test_a_warm_page_meets_strangers(MuseScheduler& sched) {
   const auto mine = body("S", {words(1100, 1)});
   const Asked cold = ask(sched, mine);
@@ -887,6 +1010,8 @@ void test_dynamic_concurrency_crossover_e2e(
 }  // namespace
 
 int main() {
+  test_the_fields_are_read_from_the_body();
+  test_the_word_map_keeps_owners_apart();
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
   test_fair_chunked_prefill_policy();
@@ -1007,6 +1132,7 @@ int main() {
   };
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
+  fresh_seat(test_a_page_meets_only_its_owner_here);
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
   kps::keel::muse_test::run_isolated([&] {
@@ -1026,6 +1152,24 @@ int main() {
     MuseScheduler sched(engine, tokenizer(), opts);
     test_an_idle_page_waits_in_standby(engine, sched, idle.max_slots);
   });
+  for (const int32_t idle_s : {0, 3600}) {
+    kps::keel::muse_test::run_isolated([&] {
+      auto seat = init;
+      seat.kv_standby_idle_s = idle_s;
+      seat.min_free_ram_mib = 64;
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(seat, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      auto learns = opts;
+      learns.ngram_map_k_mode = 1;
+      MuseScheduler sched(engine, tokenizer(), learns);
+      test_a_call_that_keeps_nothing_here(engine, sched);
+      test_a_step_that_fails_empties_its_lane(engine, sched, seat.max_ctx);
+    });
+  }
   test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
   test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco);
   test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);

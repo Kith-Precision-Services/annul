@@ -12,6 +12,7 @@
 //      SWA-ring-safe rollback
 //   6. Full-vocab vs choice-only Profile A vs Profile B parity (< 0.05) + live loopback HTTP
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/nano_mm_server.hpp"
 
@@ -789,6 +790,48 @@ void test_server_organs_mm_cache_cancel_and_http() {
                     "]}],\"max_tokens\":1}";
     const auto rca = server.handle_chat_request(std::move(chat_aud));
     assert(rca.http_status == 200);
+
+    // "cache_prompt": false: nothing kept is read for the call and nothing of it is kept, neither its page nor its pictures.
+    const auto kept = [&] {
+      const auto field = [](const std::string& j, std::string_view name) {
+        const size_t at = j.find(name);
+        assert(at != std::string::npos);
+        return j.substr(at, j.find_first_of(",}", at) - at);
+      };
+      return field(server.health_json(), "\"media_cache_bytes\":") + field(server.props_json(), "\"prefix_cache_entries\":");
+    };
+    const auto once = [&](std::string_view target, const std::string& rest) {
+      HttpRequest r;
+      r.method = "POST";
+      r.target = std::string(target);
+      r.body = "{\"cache_prompt\":false," + rest;
+      return target == "/v1/decide" ? server.handle_decide_request(std::move(r)) : server.handle_chat_request(std::move(r));
+    };
+    const std::string b64_png_c = encode_base64(build_test_png_rgb(48, 48, 55));
+    const std::string seen = "\"state\":\"Describe <|image|> once\",\"media\":[{\"type\":\"image\",\"format\":\"png\",\"data\":\"" + b64_png_c +
+                             "\"}],\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[\"ok\",\"err\"]}}}";
+    const std::string told = "\"messages\":[{\"role\":\"user\",\"content\":\"Said once and not kept anywhere\"}],\"max_tokens\":2}";
+    // The first may take a lane somebody's page is on, as any stranger may. The lane it leaves is empty, and the next take that.
+    assert(once("/v1/chat/completions", told).http_status == 200);
+    const auto before = kept();
+    for (int again = 0; again < 2; ++again) {
+      const auto d = once("/v1/decide", seen), c = once("/v1/chat/completions", told);
+      assert(d.http_status == 200 && d.body.find("\"cached_tokens\":0") != std::string::npos);
+      assert(c.http_status == 200 && c.body.find("\"cached_tokens\":0") != std::string::npos);
+    }
+    assert(kept() == before);
+    HttpRequest later;
+    later.method = "POST";
+    later.target = "/v1/chat/completions";
+    later.body = "{" + told;
+    const auto r_later = server.handle_chat_request(std::move(later));
+    assert(r_later.http_status == 200 && r_later.body.find("\"cached_tokens\":0") != std::string::npos && kept() != before);
+    HttpRequest wrong;
+    wrong.method = "POST";
+    wrong.target = "/v1/decide";
+    wrong.body = "{\"cache_prompt\":\"false\"," + seen;
+    assert(server.handle_decide_request(std::move(wrong)).http_status == 400);  // rather than kept against the caller's word
+    std::printf("  [PASS] a call that keeps nothing finds nothing and leaves nothing\n");
   }
 
   // Cancel mid-prefill via transport_cancelled() -> returns 499 and rolls back cleanly!
@@ -827,6 +870,7 @@ void test_server_organs_mm_cache_cancel_and_http() {
 
     const std::string h_resp = http_roundtrip(
         port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(h_resp.find("\"commit\":\"" + std::string(kps::keel::annul_commit()) + "\"") != std::string::npos);
     assert(h_resp.find("200 OK") != std::string::npos);
     assert(h_resp.find("bf16_weights_fp16_kv_tolerance") != std::string::npos);
     assert(h_resp.find("device_peak_high_water_bytes") != std::string::npos);
@@ -2958,6 +3002,16 @@ void test_systemone_and_decisions() {
     bad2.target = "/v1/decisions";
     bad2.body = R"({"input":"x","questions":[{"type":"choice","name":"q","choices":[]}]})";
     assert(server.handle_decisions_request(std::move(bad2)).http_status == 400);
+    // What is said about keeping goes on to the request made out of this one.
+    for (const bool systemone : {true, false}) {
+      HttpRequest odd;
+      odd.method = "POST";
+      odd.body = systemone ? R"({"cache_prompt":"no","state":"x","questions":{"q":{"type":"choice","criteria":{"options":["one","two"]}}}})"
+                           : R"({"cache_prompt":"no","input":"x","questions":[{"name":"q","type":"noul","instructions":"y"}]})";
+      const auto r = systemone ? server.handle_systemone_request(std::move(odd)) : server.handle_decisions_request(std::move(odd));
+      if (r.body.find("cache_prompt") == std::string::npos) std::fprintf(stderr, "%s\n", r.body.c_str());
+      assert(r.http_status == 400 && r.body.find("cache_prompt") != std::string::npos);
+    }
   }
   // Few-shot prefix hoist: zero-shot untouched, DecideBench ask hoisted + canonically sorted.
   {

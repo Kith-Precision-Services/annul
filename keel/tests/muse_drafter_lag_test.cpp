@@ -95,13 +95,13 @@ struct Seat {
     std::vector<float> logits;
     float rounding{kRounding};
   };
-  Read read(int32_t slot, const Toks& prompt, bool may_draft = true, int32_t keep_at = 0) {
+  Read read(int32_t slot, const MuseGlimmerEngine::Call& prompt, bool may_draft = true, int32_t keep_at = 0) {
     Read r{.rounding = rounding};
     bool ok = engine.prefill_with_reuse(slot, prompt, r.next, r.warm, &r.logits, err, may_draft, keep_at);
     while (!ok && muse_kv::is_oom_error(err) && engine.evict_lru_slot(slot)) {  // as the server does
       ok = engine.prefill_with_reuse(slot, prompt, r.next, r.warm, &r.logits, err, may_draft, keep_at);
     }
-    if (!ok) std::fprintf(stderr, "[NOTE] slot %d could not read %zu tokens: %s\n", slot, prompt.size(), err.c_str());
+    if (!ok) std::fprintf(stderr, "[NOTE] slot %d could not read %zu tokens: %s\n", slot, prompt.words.size(), err.c_str());
     assert(ok);
     return r;
   }
@@ -1292,6 +1292,73 @@ void test_alone_nothing_changes(Seat& s) {
 
 }  // namespace
 
+// Everything that is kept of a call, on the card or beside it, is found by its own owner and by nobody else.
+void test_a_page_meets_only_its_owner(Seat& s) {
+  using Call = MuseGlimmerEngine::Call;
+  const Toks words = page(300, 7), on = join(words, page(40, 8));
+  const auto found = [&](const Call& call) { return std::max(s.engine.reusable_prefix_len(0, call), s.engine.standby_prefix_len(call)); };
+  const auto only_hers = [&](int32_t rows) {
+    assert(found(Call(on, "her", true)) == rows);
+    assert(found(Call(on, "him", true)) == 0 && found(on) == 0 && found(Call(on, "her", false)) == 0);
+  };
+  assert(s.read(0, Call(words, "her", true)).warm == 0);
+  only_hers(300);
+  assert(s.read(1, Call(on, "him", true)).warm == 0);                    // nor from her lane or its copies into another
+  assert(s.engine.reusable_prefix_len(1, Call(on, "her", true)) == 0);
+  s.engine.reset_slot(1);
+  if (s.engine.standby_idle_s() > 0) {
+    assert(s.engine.run_standby(0.0));
+    only_hers(300);
+    assert(s.read(1, Call(on, "him", true)).warm == 0);
+    s.engine.reset_slot(1);
+    assert(s.read(1, Call(on, "her", true)).warm == 300);
+  }
+  // Who names nobody shares with everybody else who names nobody, as ever.
+  s.engine.reset_all_slots();
+  assert(s.read(0, words).warm == 0 && found(on) == 300 && found(Call(on, "", true)) == 300 && found(Call(on, "her", true)) == 0);
+  std::printf("[PASS] a page, its mark and its copies meet only their own owner\n");
+}
+
+// A call that asks for it is read nothing that is kept, takes nobody's page away, and leaves nothing behind.
+void test_a_call_that_keeps_nothing(Seat& s) {
+  using Call = MuseGlimmerEngine::Call;
+  const Toks hers = page(300, 3), once = join(hers, page(60, 4));
+  const auto stats = [&] {
+    const auto st = s.engine.standby_stats();
+    return std::tuple(st.copies, st.marks, st.bytes, st.mark_bytes);
+  };
+  assert(s.read(0, Call(hers, "her", true)).warm == 0);
+  const bool parks = s.engine.standby_idle_s() > 0;
+  if (parks) {  // the lane it is given holds her page, which waits in host memory as it does for any stranger
+    assert(s.engine.put_page_aside(0, Call(once, "her", false), true) && s.engine.slot_pos(0) == 0);
+    assert(s.engine.standby_prefix_len(Call(once, "her", true)) == 300);
+  }
+  const int32_t lane = parks ? 0 : 1;
+  const auto before = stats();
+  const auto r = s.read(lane, Call(once, "her", false), true, /*keep_at=*/280);
+  assert(r.warm == 0);
+  assert_same_mind(r, s.afresh(once));
+  s.engine.reset_slot(2);
+  assert(stats() == before);                                                   // no mark
+  assert(s.engine.reusable_prefix_len(lane, Call(once, "her", true)) == 0);    // its page is read to nobody, not even now
+  assert(s.read(2, Call(once, "her", true)).warm <= 300);                      // nor cloned, nor found as a copy or an opening
+  s.engine.reset_slot(2);
+  const auto with_hers = stats();
+  if (parks) assert(!s.engine.run_standby(0.0) && s.engine.slot_pos(lane) > 0);  // nor parked
+  s.engine.set_slot_in_use(lane, true);
+  assert(!s.engine.drop_pages_not_kept() && s.engine.slot_pos(lane) > 0);  // not under its caller
+  s.engine.set_slot_in_use(lane, false);
+  assert(s.engine.drop_pages_not_kept() && s.engine.slot_pos(lane) == 0 && !s.engine.drop_pages_not_kept());
+  assert(stats() == with_hers);
+  // Words of its own this time: not the page, and not the opening it was told others share, is there for the next caller.
+  const Toks alone = page(400, 9), opening(alone.begin(), alone.begin() + 280), next = join(opening, page(60, 11));
+  assert(s.read(lane, Call(alone, "her", false), true, /*keep_at=*/280).warm == 0);
+  assert(s.read(2, Call(next, "her", true)).warm == 0);  // while the call is still there
+  s.engine.reset_slot(2);
+  assert(s.engine.drop_pages_not_kept() && s.read(2, Call(next, "her", true)).warm == 0);
+  std::printf("[PASS] a call that keeps nothing finds nothing, takes nobody's page and leaves none\n");
+}
+
 int main(int argc, char** argv) {
   test_dead_pages_are_taken_from_the_idle_lane_with_the_most();
   test_standby_keeps_to_its_room();
@@ -1318,6 +1385,10 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_a_page_steps_back_no_further_than_a_window);
   on_a_fresh_seat(test_an_older_window_is_kept_while_it_can_be_reached);
   on_a_fresh_seat(test_a_stranger_is_not_held_back);
+  for (const bool standby : {false, true}) {
+    on_a_fresh_seat(test_a_page_meets_only_its_owner, {.ring = 64, .standby = standby, .copies = 4});
+    on_a_fresh_seat(test_a_call_that_keeps_nothing, {.ring = 64, .standby = standby, .copies = 4});
+  }
   on_a_fresh_seat(test_who_cannot_draft_keeps_every_token);
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page, kTight);
   on_a_fresh_seat(test_a_resuming_batch_brings_the_assistant_back, kServed);

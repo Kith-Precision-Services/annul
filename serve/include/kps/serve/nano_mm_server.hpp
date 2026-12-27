@@ -199,6 +199,7 @@ struct ParsedMediaRequest {
   std::vector<uint32_t> target_soft_tokens;
   std::string extracted_text;  // sanitized PDF text (via sanitize_untrusted_mm_delimiters)
   std::string prompt_markers;  // concatenated <|image|>/<|audio|> markers in exact payload order
+  bool keeps{true};            // false: its pictures and sounds are read anew, and nothing of them is kept
 };
 
 [[nodiscard]] inline bool parse_one_media_object(
@@ -1078,7 +1079,7 @@ class NanoMmServer {
       if (!crit_json.empty()) body += ",\"criteria\":" + crit_json;
       body.push_back('}');
     }
-    body += "}}";
+    body += "}" + said_about_keeping(root) + "}";
     HttpRequest sub;
     sub.method = "POST";
     sub.target = "/v1/decide";
@@ -1234,7 +1235,7 @@ class NanoMmServer {
       }
       body.push_back('}');
     }
-    body += "}}";
+    body += "}" + said_about_keeping(root) + "}";
     HttpRequest sub;
     sub.method = "POST";
     sub.target = "/v1/decide";
@@ -1432,6 +1433,11 @@ class NanoMmServer {
                             auth_err)) {
       return error_result(auth_status, auth_err, "scope_auth_failed");
     }
+    bool keeps = true;
+    if (std::string keeps_err; !parse_cache_prompt(root, keeps, keeps_err)) {
+      return error_result(400, keeps_err, "invalid_request_error");
+    }
+    allow_shared_cache = allow_shared_cache && keeps;
 
     // Validate loop_passes / upper_loop_depth.
     int32_t loop_passes = cfg_.default_loop_passes;
@@ -1447,7 +1453,7 @@ class NanoMmServer {
     if (!parse_audio_event_sidecar(root, req_audio_event_sidecar, ae_status, ae_err)) {
       return error_result(ae_status, ae_err, "invalid_request_error");
     }
-    const AudioEventHook audio_event_hook = make_audio_event_hook(req_audio_event_sidecar);
+    const AudioEventHook audio_event_hook = make_audio_event_hook(req_audio_event_sidecar, keeps);
 
     int32_t max_tokens = 128;
     if (const auto mt = root.get_i64("max_tokens")) {
@@ -1473,6 +1479,7 @@ class NanoMmServer {
 
     std::string prompt_text;
     ParsedMediaRequest parsed_media;
+    parsed_media.keeps = keeps;
     const size_t max_media_bytes =
         std::min<size_t>(cfg_.max_body_bytes, kps::keel::gemma4::kMaxHttpMediaBytes);
     size_t total_media_items = 0u;
@@ -2347,15 +2354,39 @@ class NanoMmServer {
     return true;
   }
 
-  [[nodiscard]] AudioEventHook make_audio_event_hook(bool enabled) {
+  // "cache_prompt": false asks that nothing kept is read for this one call, and that nothing of it is kept.
+  [[nodiscard]] static bool parse_cache_prompt(const kps::keel::gemma4::JsonValue& root, bool& out_keeps, std::string& out_err) {
+    const auto* v = root.get("cache_prompt");
+    if (!v || v->is_null()) return true;
+    const auto* b = v->as_bool();
+    if (!b) {
+      out_err = "cache_prompt must be a boolean";
+      return false;
+    }
+    out_keeps = *b;
+    return true;
+  }
+
+  // What a request says about whose it is and what may be kept, for the request made out of it.
+  [[nodiscard]] static std::string said_about_keeping(const kps::keel::gemma4::JsonValue& root) {
+    std::string out;
+    if (const auto owner = root.get_str("scope_key")) out += ",\"scope_key\":" + json_quote(*owner);
+    if (const auto* v = root.get("cache_prompt"); v && !v->is_null()) {
+      out += std::string(",\"cache_prompt\":") + (v->as_bool() ? (*v->as_bool() ? "true" : "false") : "\"\"");
+    }
+    return out;
+  }
+
+  [[nodiscard]] AudioEventHook make_audio_event_hook(bool enabled, bool keeps) {
     if (!enabled) return {};
-    return [this](const kps::keel::gemma4::MediaInputPayload& mp,
+    return [this, keeps](const kps::keel::gemma4::MediaInputPayload& mp,
                   std::string& out_text, int& out_status, std::string& out_err) -> bool {
-      return tag_audio_event_cached(mp, out_text, out_status, out_err);
+      return tag_audio_event_cached(mp, keeps, out_text, out_status, out_err);
     };
   }
 
   [[nodiscard]] bool tag_audio_event_cached(const kps::keel::gemma4::MediaInputPayload& mp,
+                                            bool keeps,
                                             std::string& out_text,
                                             int& out_status,
                                             std::string& out_err) {
@@ -2372,7 +2403,7 @@ class NanoMmServer {
       return false;
     }
     const std::string key = kps::keel::gemma4::sha256_to_hex(sha256);
-    {
+    if (keeps) {
       std::lock_guard<std::mutex> lk(audio_event_cache_mu_);
       if (auto it = audio_event_lru_map_.find(key); it != audio_event_lru_map_.end()) {
         out_text = it->second->second;
@@ -2391,7 +2422,7 @@ class NanoMmServer {
                    ? std::string{}
                    : kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(
                          tag_res.formatted);
-    {
+    if (keeps) {
       std::lock_guard<std::mutex> lk(audio_event_cache_mu_);
       if (auto it = audio_event_lru_map_.find(key); it != audio_event_lru_map_.end()) {
         it->second->second = out_text;
@@ -2445,8 +2476,8 @@ class NanoMmServer {
         item.content_sha256 = pimg.content_sha256;
         item.preproc_params_sha256 = pimg.preproc_params_sha256;
         item.preproc_params_hash = pimg.preproc_params_hash;
-        if (!media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
-                            item.embeddings, item.num_soft_tokens)) {
+        if (!media.keeps || !media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                                            item.embeddings, item.num_soft_tokens)) {
           const uint64_t est_vis_scratch =
               static_cast<uint64_t>(pimg.patch_pixels.size()) * sizeof(float) +
               static_cast<uint64_t>(pimg.num_soft_tokens) *
@@ -2471,8 +2502,10 @@ class NanoMmServer {
             return false;
           }
           item.num_soft_tokens = pimg.num_soft_tokens;
-          media_lru_.put(mp.kind, item.content_sha256, item.preproc_params_sha256,
-                         item.num_soft_tokens, item.embeddings);
+          if (media.keeps) {
+            media_lru_.put(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                           item.num_soft_tokens, item.embeddings);
+          }
         }
       } else {
         if (!audio_ready_) {
@@ -2487,8 +2520,8 @@ class NanoMmServer {
         item.content_sha256 = paud.content_sha256;
         item.preproc_params_sha256 = paud.preproc_params_sha256;
         item.preproc_params_hash = paud.preproc_params_hash;
-        if (!media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
-                            item.embeddings, item.num_soft_tokens)) {
+        if (!media.keeps || !media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                                            item.embeddings, item.num_soft_tokens)) {
           const uint64_t est_aud_scratch =
               static_cast<uint64_t>(paud.mel_features.size()) * sizeof(float) +
               static_cast<uint64_t>(paud.num_tokens) *
@@ -2511,8 +2544,10 @@ class NanoMmServer {
             return false;
           }
           item.num_soft_tokens = paud.num_tokens;
-          media_lru_.put(mp.kind, item.content_sha256, item.preproc_params_sha256,
-                         item.num_soft_tokens, item.embeddings);
+          if (media.keeps) {
+            media_lru_.put(mp.kind, item.content_sha256, item.preproc_params_sha256,
+                           item.num_soft_tokens, item.embeddings);
+          }
         }
       }
       out_items.push_back(std::move(item));
@@ -2616,7 +2651,9 @@ class NanoMmServer {
     const int32_t rolled_len = engine_.slot_seq_len(slot);
     {
       std::lock_guard<std::mutex> lk(slot_mu_);
-      slot_states_[static_cast<size_t>(slot)].seq_len = rolled_len;
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.seq_len = rolled_len;
+      if (rolled_len == 0) sb.has_checkpoint = false;  // it holds nothing, so it is the first to be taken
     }
     return true;
   }
@@ -2710,11 +2747,11 @@ class NanoMmServer {
           chosen = static_cast<int32_t>(lcp_res.slot_id);
         }
       }
-      // Priority 2: Completely unused free slot (preserves existing cached prefixes on other slots).
+      // Priority 2: a free slot that holds nothing, so that nobody's cached prefix makes way.
       if (chosen < 0) {
         for (size_t i = 0; i < slot_states_.size(); ++i) {
           const auto& cand = slot_states_[i];
-          if (!cand.in_use && cand.last_used_seq == 0 && !cand.has_checkpoint) {
+          if (!cand.in_use && !cand.has_checkpoint) {
             chosen = cand.slot_id;
             break;
           }
@@ -3822,6 +3859,11 @@ class NanoMmServer {
                             auth_err)) {
       return error_result(auth_status, auth_err, "scope_auth_failed");
     }
+    bool keeps = true;
+    if (std::string keeps_err; !parse_cache_prompt(root, keeps, keeps_err)) {
+      return error_result(400, keeps_err, "invalid_request_error");
+    }
+    allow_shared_cache = allow_shared_cache && keeps;
 
     // 7th substrate: loop_passes / upper_loop_depth.
     int32_t loop_passes = cfg_.default_loop_passes;
@@ -3852,7 +3894,7 @@ class NanoMmServer {
     if (!parse_audio_event_sidecar(root, req_audio_event_sidecar, ae_status, ae_err)) {
       return error_result(ae_status, ae_err, "invalid_request_error");
     }
-    const AudioEventHook audio_event_hook = make_audio_event_hook(req_audio_event_sidecar);
+    const AudioEventHook audio_event_hook = make_audio_event_hook(req_audio_event_sidecar, keeps);
 
     // Optional per-request substrate overrides (validated fail-closed).
     std::string req_route_path = cfg_.route_path;
@@ -3917,6 +3959,7 @@ class NanoMmServer {
                                 audio_event_hook ? &audio_event_hook : nullptr)) {
       return error_result(mstatus, merr, "invalid_request_error");
     }
+    parsed_media.keeps = keeps;
     if (!parsed_media.extracted_text.empty()) {
       state_raw += "\n" + parsed_media.extracted_text;
     }
