@@ -2988,6 +2988,59 @@ class NemoChonkAqlEngine {
     model_loaded_ = true;
     return true;
   }
+  // GPU-path arch limits: every fixed threadgroup array in the Metal/AQL kernels is
+  // refused here, at load, naming the size and the limit, instead of silently
+  // overflowing it or computing a smaller head count than the model has.
+  bool validate_arch_for_gpu(std::string& err) const {
+    if (arch_.n_heads > 16) {
+      err = "NemoChonk: n_heads " + std::to_string(arch_.n_heads) +
+            " exceeds the 16-head ceiling (k_ncm_mqa256_attn, _slots_attn, _flash_split, "
+            "_flash_combine and draft_bidir compute at most 16 heads)";
+      return false;
+    }
+    if (arch_.head_dim != 256) {
+      err = "NemoChonk: head_dim " + std::to_string(arch_.head_dim) +
+            " unsupported; the MQA-256 kernels require head_dim 256";
+      return false;
+    }
+    if (arch_.dsa_n_heads <= 0 || arch_.dsa_n_heads > 8) {
+      err = "NemoChonk: dsa_n_heads " + std::to_string(arch_.dsa_n_heads) +
+            " exceeds the 8-head limit of the DSA indexer score kernels (4 or 8 heads)";
+      return false;
+    }
+    if (arch_.dsa_head_dim != 128) {
+      err = "NemoChonk: dsa_head_dim " + std::to_string(arch_.dsa_head_dim) +
+            " unsupported; the DSA indexer kernels require dsa_head_dim 128";
+      return false;
+    }
+    if (arch_.gdp_qk_head_dim != 128 || arch_.gdp_v_head_dim != 64) {
+      err = "NemoChonk: GDP head dims (qk=" + std::to_string(arch_.gdp_qk_head_dim) +
+            ", v=" + std::to_string(arch_.gdp_v_head_dim) +
+            ") unsupported; the GDP kernels require qk=128, v=64";
+      return false;
+    }
+    if (arch_.gdp_num_householder > 4) {
+      err = "NemoChonk: gdp_num_householder " + std::to_string(arch_.gdp_num_householder) +
+            " exceeds the 4-householder limit of the GDP kernels";
+      return false;
+    }
+    if (arch_.n_experts > 512) {
+      err = "NemoChonk: n_experts " + std::to_string(arch_.n_experts) +
+            " exceeds the 512-expert limit of the router and moe_group_sort kernels";
+      return false;
+    }
+    if (arch_.top_k > 16) {
+      err = "NemoChonk: top_k " + std::to_string(arch_.top_k) +
+            " exceeds the 16-pick limit of the router kernel";
+      return false;
+    }
+    if (arch_.moe_latent_dim > 2048) {
+      err = "NemoChonk: moe_latent_dim " + std::to_string(arch_.moe_latent_dim) +
+            " exceeds the 2048 limit of the FITQ2/MXFP4 MoE W1 kernels";
+      return false;
+    }
+    return true;
+  }
 
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   struct KernelTable {
@@ -4761,6 +4814,7 @@ class NemoChonkAqlEngine {
   }
 
   bool alloc_runtime_state_aql(std::string& err) {
+    if (!validate_arch_for_gpu(err)) return false;
     const size_t gdp_ssm_layer = static_cast<size_t>(arch_.gdp_n_v_heads) *
                                  arch_.gdp_v_head_dim * arch_.gdp_qk_head_dim * sizeof(float);
     const size_t conv_dim = static_cast<size_t>(arch_.gdp_n_qk_heads) * arch_.gdp_qk_head_dim *
@@ -4864,7 +4918,24 @@ class NemoChonkAqlEngine {
             : solospec::kMaxTreeNodes);
     const size_t M = std::max({static_cast<size_t>(opts_.max_batch), static_cast<size_t>(n_slots), min_m});
     const size_t D = static_cast<size_t>(arch_.dim);
-    const size_t max_k = static_cast<size_t>(std::max({arch_.dense_ffn_dim, arch_.expert_hidden_dim, 2 * arch_.dim, 9216}));
+    const int32_t gdp_qk_heads = std::max(arch_.gdp_n_v_heads, arch_.gdp_n_qk_heads);
+    const int32_t gdp_q_dim = gdp_qk_heads * arch_.gdp_qk_head_dim;
+    const int32_t gdp_k_dim = arch_.gdp_num_householder * gdp_qk_heads * arch_.gdp_qk_head_dim;
+    const int32_t gdp_v_dim = arch_.gdp_num_householder * arch_.gdp_n_v_heads * arch_.gdp_v_head_dim;
+    const int32_t gdp_gate_dim = arch_.gdp_n_v_heads * arch_.gdp_v_head_dim;
+    const int32_t dsa_q_dim = arch_.n_heads * arch_.head_dim;
+    const int32_t dsa_kv_dim = arch_.n_kv_heads * arch_.head_dim;
+    const size_t q_cap = static_cast<size_t>(std::max({gdp_q_dim, dsa_q_dim, 4096}));
+    const size_t k_cap = static_cast<size_t>(std::max({gdp_k_dim, dsa_kv_dim, 9216}));
+    const size_t v_cap = static_cast<size_t>(std::max({gdp_v_dim, dsa_kv_dim, 4608}));
+    const size_t decay_cap = static_cast<size_t>(std::max<int32_t>(arch_.gdp_n_v_heads, 256));
+    const size_t beta_cap =
+        static_cast<size_t>(std::max<int32_t>(arch_.gdp_num_householder * arch_.gdp_n_v_heads, 256));
+    const size_t gate_cap = static_cast<size_t>(std::max<int32_t>(gdp_gate_dim, 1536));
+    const size_t attn_out_cap = static_cast<size_t>(std::max({gdp_gate_dim, dsa_q_dim, 4096}));
+    const size_t max_k =
+        static_cast<size_t>(std::max({arch_.dense_ffn_dim, arch_.expert_hidden_dim, 2 * arch_.dim, 9216,
+                                       gdp_k_dim, gdp_q_dim, dsa_q_dim}));
     const size_t max_moe_k = static_cast<size_t>(std::max<int32_t>(arch_.top_k, 64));
     size_t off = 0;
     auto carve = [&](size_t bytes, size_t& out_off) {
@@ -4883,14 +4954,14 @@ class NemoChonkAqlEngine {
     carve(M * (D / 32u) * sizeof(float), sc_.x2_qd_off);
     carve(M * D * sizeof(uint16_t), sc_.x2_bf16_off);
 
-    carve(M * 4096u * sizeof(float), sc_.q_off);
-    carve(M * 4096u * sizeof(float), sc_.q_rot_off);
-    carve(M * 9216u * sizeof(float), sc_.k_off);
-    carve(M * 4608u * sizeof(float), sc_.v_off);
-    carve(M * 256u * sizeof(float), sc_.decay_off);
-    carve(M * 256u * sizeof(float), sc_.beta_off);
-    carve(M * 1536u * sizeof(float), sc_.gate_off);
-    carve(M * 4096u * sizeof(float), sc_.attn_out_off);
+    carve(M * q_cap * sizeof(float), sc_.q_off);
+    carve(M * q_cap * sizeof(float), sc_.q_rot_off);
+    carve(M * k_cap * sizeof(float), sc_.k_off);
+    carve(M * v_cap * sizeof(float), sc_.v_off);
+    carve(M * decay_cap * sizeof(float), sc_.decay_off);
+    carve(M * beta_cap * sizeof(float), sc_.beta_off);
+    carve(M * gate_cap * sizeof(float), sc_.gate_off);
+    carve(M * attn_out_cap * sizeof(float), sc_.attn_out_off);
     carve(M * D * sizeof(float), sc_.upd1_off);
     carve(M * D * sizeof(float), sc_.upd2_off);
 
@@ -4940,9 +5011,13 @@ class NemoChonkAqlEngine {
 
     // FlashDecoding Split-K scratch (up to 16 splits x max(16, max_slots * kMaxVerifyW))
     const size_t flash_rows = std::max<size_t>(16u, multi_slots_ptr_cap_);
-    carve(flash_rows * 16u * 16u * sizeof(float), sc_.flash_part_m_off);
-    carve(flash_rows * 16u * 16u * sizeof(float), sc_.flash_part_l_off);
-    carve(flash_rows * 16u * static_cast<size_t>(std::max(16, arch_.n_heads)) * 256u * sizeof(float),
+    carve(flash_rows * 16u * static_cast<size_t>(std::max(16, arch_.n_heads)) * sizeof(float),
+          sc_.flash_part_m_off);
+    carve(flash_rows * 16u * static_cast<size_t>(std::max(16, arch_.n_heads)) * sizeof(float),
+          sc_.flash_part_l_off);
+    carve(flash_rows * 16u * static_cast<size_t>(std::max(16, arch_.n_heads)) *
+              static_cast<size_t>(std::max<int32_t>(256, arch_.head_dim)) *
+              sizeof(float),
           sc_.flash_part_o_off);
 
     // Tree verify & SoloSpec block draft scratch
@@ -6055,9 +6130,9 @@ class NemoChonkAqlEngine {
         const size_t ns_ptrs = multi_slots_ptr_cap_;
         const uint64_t ssm_va = sl.gdp_ssm_buf.va + static_cast<size_t>(db.gdp_idx) * gdp_ssm_layer_bytes_;
         const uint64_t conv_va = sl.gdp_conv_buf.va + static_cast<size_t>(db.gdp_idx) * gdp_conv_layer_bytes_;
-        const int32_t q_dim_gdp = arch_.gdp_n_v_heads * 128;
-        const int32_t k_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * 128;
-        const int32_t v_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * 64;
+        const int32_t q_dim_gdp = arch_.gdp_n_v_heads * arch_.gdp_qk_head_dim;
+        const int32_t k_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * arch_.gdp_qk_head_dim;
+        const int32_t v_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * arch_.gdp_v_head_dim;
         const size_t total_conv_bytes =
             static_cast<size_t>(M) * static_cast<size_t>(q_dim_gdp + k_dim_gdp + v_dim_gdp) * sizeof(uint16_t);
         const bool use_parallel_gdp =
@@ -6509,7 +6584,7 @@ class NemoChonkAqlEngine {
                                  kp.push_ptr(idx_scores_buf_.va, err) &&
                                  kp.push<int32_t>(n_sparse_slots, err) &&
                                  kp.push<int32_t>(max_sparse_seq, err) &&
-                                 kp.push<float>(w_scale, err);
+                                 kp.push<float>(w_scale, err) && kp.push<int32_t>(arch_.dsa_n_heads, err);
                         }) ||
                   !emit_gpu_topk(sc_va(sc_.slot_sparse_seq_lens_off), n_sparse_slots, max_sparse_seq) ||
                   !emit(k_.dsa_topk_emit, 1u, static_cast<uint32_t>(n_sparse_slots), 1, 256, 1, 1,
@@ -6538,15 +6613,17 @@ class NemoChonkAqlEngine {
                     recording_baked
                         ? 256u
                         : std::min<uint32_t>(1024u, static_cast<uint32_t>((tile_kv + 7) / 8));
-                const uint64_t q_tile_va = idx_q_for_scores + static_cast<size_t>(toff) * 512u * sizeof(float);
-                const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * 4u * sizeof(float);
+                const uint64_t q_tile_va = idx_q_for_scores + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float);
+                const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float);
                 const uint64_t sl_tile_va = sc_va(sc_.dsa_topk_seq_lens_off) + static_cast<size_t>(toff) * sizeof(int32_t);
                 const uint64_t tk_out_va = sc_va(sc_.idx_topk_off) +
                                            static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t);
                 const uint64_t tile_anc_va =
                     ancestry_va ? (ancestry_va + static_cast<size_t>(toff) * sizeof(uint32_t)) : 0ull;
+                const int32_t idx_rows_per_tile =
+                    std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * (idx_tq4 ? 64 : arch_.dsa_head_dim)));
                 const uint32_t dsa_tile_gy =
-                    static_cast<uint32_t>(idx_tq4 ? ((nt + 15) / 16) : ((nt + 7) / 8));
+                    static_cast<uint32_t>((nt + idx_rows_per_tile - 1) / idx_rows_per_tile);
                 if (!emit(sc_tile_ki, t_groups, dsa_tile_gy, 1, 256, 1, 1,
                           [&](catalyst::KernargPacker& kp) {
                             return kp.push_ptr(q_tile_va, err) &&
@@ -6558,7 +6635,7 @@ class NemoChonkAqlEngine {
                                    kp.push<int32_t>(tile_kv, err) &&
                                    kp.push<float>(w_scale, err) &&
                                    kp.push_ptr(tile_anc_va, err) &&
-                                   kp.push<int32_t>(tree_base, err);
+                                   kp.push<int32_t>(tree_base, err) && kp.push<int32_t>(arch_.dsa_n_heads, err);
                           })) {
                   return false;
                 }
@@ -9342,13 +9419,15 @@ class NemoChonkAqlEngine {
             const int32_t nt = std::min(tile_rows, B - toff);
             if (toff > 0 && !flush_burst()) return false;
             const uint32_t t_groups = std::min<uint32_t>(1024u, static_cast<uint32_t>((base_pos + 7) / 8));
-            const uint64_t q_tile_va = idx_q_for_scores + static_cast<size_t>(toff) * 512u * sizeof(float);
-            const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * 4u * sizeof(float);
+            const uint64_t q_tile_va = idx_q_for_scores + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float);
+            const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float);
             const uint64_t sl_tile_va = sc_va(sc_.dsa_topk_seq_lens_off) + static_cast<size_t>(toff) * sizeof(int32_t);
             const uint64_t tk_out_va = sc_va(sc_.idx_topk_off) +
                                        static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t);
+            const int32_t idx_rows_per_tile =
+                std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * (idx_tq4 ? 64 : arch_.dsa_head_dim)));
             const uint32_t draft_tile_gy =
-                static_cast<uint32_t>(idx_tq4 ? ((nt + 15) / 16) : ((nt + 7) / 8));
+                static_cast<uint32_t>((nt + idx_rows_per_tile - 1) / idx_rows_per_tile);
             if (!emit(sc_tile_ki, t_groups, draft_tile_gy, 1, 256, 1, 1,
                       [&](catalyst::KernargPacker& kp) {
                         return kp.push_ptr(q_tile_va, err) &&
@@ -9360,7 +9439,7 @@ class NemoChonkAqlEngine {
                                kp.push<int32_t>(base_pos, err) &&
                                kp.push<float>(w_scale, err) &&
                                kp.push_ptr(0ull, err) &&
-                               kp.push<int32_t>(base_pos, err);
+                               kp.push<int32_t>(base_pos, err) && kp.push<int32_t>(arch_.dsa_n_heads, err);
                       }) ||
                 !emit_gpu_topk(sl_tile_va, nt, base_pos) ||
                 !emit(k_.dsa_topk_emit, 1u, static_cast<uint32_t>(nt), 1, 256, 1, 1,
@@ -11149,6 +11228,7 @@ class NemoChonkAqlEngine {
   }
 
   bool alloc_runtime_state_metal(std::string& err) {
+    if (!validate_arch_for_gpu(err)) return false;
     const size_t gdp_ssm_layer = static_cast<size_t>(arch_.gdp_n_v_heads) *
                                  arch_.gdp_v_head_dim * arch_.gdp_qk_head_dim * sizeof(float);
     const size_t conv_dim = static_cast<size_t>(arch_.gdp_n_qk_heads) * arch_.gdp_qk_head_dim *
@@ -11198,7 +11278,24 @@ class NemoChonkAqlEngine {
 
     const size_t M = static_cast<size_t>(std::max({opts_.max_batch, n_slots, solospec::kMaxTreeNodes}));
     const size_t D = static_cast<size_t>(arch_.dim);
-    const size_t max_k = static_cast<size_t>(std::max({arch_.dense_ffn_dim, arch_.expert_hidden_dim, 2 * arch_.dim, 9216}));
+    const int32_t gdp_qk_heads = std::max(arch_.gdp_n_v_heads, arch_.gdp_n_qk_heads);
+    const int32_t gdp_q_dim = gdp_qk_heads * arch_.gdp_qk_head_dim;
+    const int32_t gdp_k_dim = arch_.gdp_num_householder * gdp_qk_heads * arch_.gdp_qk_head_dim;
+    const int32_t gdp_v_dim = arch_.gdp_num_householder * arch_.gdp_n_v_heads * arch_.gdp_v_head_dim;
+    const int32_t gdp_gate_dim = arch_.gdp_n_v_heads * arch_.gdp_v_head_dim;
+    const int32_t dsa_q_dim = arch_.n_heads * arch_.head_dim;
+    const int32_t dsa_kv_dim = arch_.n_kv_heads * arch_.head_dim;
+    const size_t q_cap = static_cast<size_t>(std::max({gdp_q_dim, dsa_q_dim, 4096}));
+    const size_t k_cap = static_cast<size_t>(std::max({gdp_k_dim, dsa_kv_dim, 9216}));
+    const size_t v_cap = static_cast<size_t>(std::max({gdp_v_dim, dsa_kv_dim, 4608}));
+    const size_t decay_cap = static_cast<size_t>(std::max<int32_t>(arch_.gdp_n_v_heads, 256));
+    const size_t beta_cap =
+        static_cast<size_t>(std::max<int32_t>(arch_.gdp_num_householder * arch_.gdp_n_v_heads, 256));
+    const size_t gate_cap = static_cast<size_t>(std::max<int32_t>(gdp_gate_dim, 1536));
+    const size_t attn_out_cap = static_cast<size_t>(std::max({gdp_gate_dim, dsa_q_dim, 4096}));
+    const size_t max_k =
+        static_cast<size_t>(std::max({arch_.dense_ffn_dim, arch_.expert_hidden_dim, 2 * arch_.dim, 9216,
+                                       gdp_k_dim, gdp_q_dim, dsa_q_dim}));
     const size_t max_moe_k = static_cast<size_t>(std::max<int32_t>(arch_.top_k, 64));
     const size_t moe_pairs_cap =
         std::max<size_t>(M * static_cast<size_t>(arch_.top_k),
@@ -11218,14 +11315,14 @@ class NemoChonkAqlEngine {
     carve(M * D * sizeof(int8_t), sc_.x2_qs_off);
     carve(M * (D / 32u) * sizeof(float), sc_.x2_qd_off);
 
-    carve(M * 4096u * sizeof(float), sc_.q_off);
-    carve(M * 4096u * sizeof(float), sc_.q_rot_off);
-    carve(M * 9216u * sizeof(float), sc_.k_off);
-    carve(M * 4608u * sizeof(float), sc_.v_off);
-    carve(M * 256u * sizeof(float), sc_.decay_off);
-    carve(M * 256u * sizeof(float), sc_.beta_off);
-    carve(M * 1536u * sizeof(float), sc_.gate_off);
-    carve(M * 4096u * sizeof(float), sc_.attn_out_off);
+    carve(M * q_cap * sizeof(float), sc_.q_off);
+    carve(M * q_cap * sizeof(float), sc_.q_rot_off);
+    carve(M * k_cap * sizeof(float), sc_.k_off);
+    carve(M * v_cap * sizeof(float), sc_.v_off);
+    carve(M * decay_cap * sizeof(float), sc_.decay_off);
+    carve(M * beta_cap * sizeof(float), sc_.beta_off);
+    carve(M * gate_cap * sizeof(float), sc_.gate_off);
+    carve(M * attn_out_cap * sizeof(float), sc_.attn_out_off);
     carve(M * D * sizeof(float), sc_.upd1_off);
     carve(M * D * sizeof(float), sc_.upd2_off);
 
@@ -11242,7 +11339,10 @@ class NemoChonkAqlEngine {
     carve(moe_pairs_cap * sizeof(float), sc_.topk_w_off);
     carve(M * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.lat_in_off);
     moe_act_bytes_ = moe_pairs_cap * static_cast<size_t>(arch_.expert_hidden_dim) * sizeof(uint16_t);
-    carve(std::max<size_t>(moe_act_bytes_, M * 16384u * sizeof(uint16_t)), sc_.moe_act_off);
+    carve(std::max<size_t>(moe_act_bytes_,
+                           M * static_cast<size_t>(std::max<int32_t>(16384, gdp_q_dim + gdp_k_dim + gdp_v_dim)) *
+                               sizeof(uint16_t)),
+          sc_.moe_act_off);
     carve(moe_pairs_cap * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.moe_lat_part_off);
     carve(M * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.lat_out_off);
     carve((static_cast<size_t>(arch_.n_experts) + 1u) * sizeof(int32_t), sc_.moe_goff_off);
@@ -11609,8 +11709,9 @@ class NemoChonkAqlEngine {
                                uint64_t{0}, sc_va(sc_.moe_lat_part_off),
                                eff_topk, L, H_exp, 0.0f);
       }
-      if (L > 1024) {
-        err = "k_ncm_fitq2_moe_w1_crelu2 supports moe_latent_dim <= 1024";
+      if (L > 2048) {
+        err = "k_ncm_fitq2_moe_w1_crelu2 supports moe_latent_dim " + std::to_string(L) +
+              " <= 2048";
         return false;
       }
       return burst.push_args(*mk_.fitq2_moe_w1, static_cast<uint32_t>((H_exp + 31) / 32),
@@ -12011,9 +12112,9 @@ class NemoChonkAqlEngine {
         const size_t ns_ptrs = static_cast<size_t>(max_slots());
         const uint64_t ssm_va = sl.gdp_ssm_buf.gpu_addr + static_cast<size_t>(db.gdp_idx) * gdp_ssm_layer_bytes_;
         const uint64_t conv_va = sl.gdp_conv_buf.gpu_addr + static_cast<size_t>(db.gdp_idx) * gdp_conv_layer_bytes_;
-        const int32_t q_dim_gdp = arch_.gdp_n_v_heads * 128;
-        const int32_t k_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * 128;
-        const int32_t v_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * 64;
+        const int32_t q_dim_gdp = arch_.gdp_n_v_heads * arch_.gdp_qk_head_dim;
+        const int32_t k_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * arch_.gdp_qk_head_dim;
+        const int32_t v_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * arch_.gdp_v_head_dim;
         const size_t total_conv_bytes =
             static_cast<size_t>(M) * static_cast<size_t>(q_dim_gdp + k_dim_gdp + v_dim_gdp) * sizeof(uint16_t);
         const bool use_parallel_gdp =
@@ -12198,7 +12299,7 @@ class NemoChonkAqlEngine {
                                    sc_va(sc_.slot_pos_arr_off), sc_va(sc_.slot_sparse_ids_off), m_idx_scores_buf_.gpu_addr,
                                    db.dsa_idx_k_idx, m_idx_base_off_, m_idx_half_bytes_,
                                    m_kv_chunk_shift_, m_kv_chunk_mask_,
-                                   n_sparse_slots, max_sparse_seq, w_scale, static_cast<int32_t>(t_groups)) ||
+                                   n_sparse_slots, max_sparse_seq, w_scale, static_cast<int32_t>(t_groups), arch_.dsa_n_heads) ||
                   !emit_metal_gpu_topk(burst, sc_va(sc_.slot_sparse_seq_lens_off), n_sparse_slots, max_sparse_seq, err) ||
                   !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(n_sparse_slots), 1u, 256u, 1u, 1u, true, err,
                                    m_idx_scores_buf_.gpu_addr, sc_va(sc_.slot_sparse_seq_lens_off),
@@ -12218,17 +12319,17 @@ class NemoChonkAqlEngine {
                 const int32_t nt = std::min(tile_rows, M - toff);
                 const int32_t tile_kv = pos0 + toff + nt;
                 const uint32_t t_groups = std::min<uint32_t>(1024u, static_cast<uint32_t>((tile_kv + 7) / 8));
-                const uint64_t q_tile_va = idx_q_va + static_cast<size_t>(toff) * 512u * sizeof(float);
-                const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * 4u * sizeof(float);
+                const uint64_t q_tile_va = idx_q_va + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float);
+                const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float);
                 const uint64_t sl_tile_va = sc_va(sc_.dsa_topk_seq_lens_off) + static_cast<size_t>(toff) * sizeof(int32_t);
                 const uint64_t am_tile_va = am_va ? (am_va + static_cast<size_t>(toff) * sizeof(uint32_t)) : 0ull;
                 const uint64_t tk_out_va = sc_va(sc_.idx_topk_off) +
                                            static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t);
-                if (!burst.push_args(*sc_tile_ki, t_groups, static_cast<uint32_t>((nt + 7) / 8), 1u, 256u, 1u, 1u, true, err,
+                if (!burst.push_args(*sc_tile_ki, t_groups, static_cast<uint32_t>((nt + std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim)) - 1) / std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim))), 1u, 256u, 1u, 1u, true, err,
                                      q_tile_va, w_tile_va, sl.chunk_ptrs_buf.gpu_addr, m_idx_scores_buf_.gpu_addr,
                                      am_tile_va, db.dsa_idx_k_idx, m_idx_base_off_, m_idx_half_bytes_,
                                      m_kv_chunk_shift_, m_kv_chunk_mask_,
-                                     nt, pos0 + toff, pos0, tile_kv, w_scale, static_cast<int32_t>(t_groups)) ||
+                                     nt, pos0 + toff, pos0, tile_kv, w_scale, static_cast<int32_t>(t_groups), arch_.dsa_n_heads) ||
                     !emit_metal_gpu_topk(burst, sl_tile_va, nt, tile_kv, err) ||
                     !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(nt), 1u, 256u, 1u, 1u, true, err,
                                      m_idx_scores_buf_.gpu_addr, sl_tile_va, sc_va(sc_.dsa_topk_state_off),
@@ -12993,16 +13094,16 @@ class NemoChonkAqlEngine {
           for (int32_t toff = 0; toff < B; toff += tile_rows) {
             const int32_t nt = std::min(tile_rows, B - toff);
             const uint32_t t_groups = std::min<uint32_t>(1024u, static_cast<uint32_t>((base_pos + 7) / 8));
-            const uint64_t q_tile_va = idx_q_va + static_cast<size_t>(toff) * 512u * sizeof(float);
-            const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * 4u * sizeof(float);
+            const uint64_t q_tile_va = idx_q_va + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float);
+            const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float);
             const uint64_t sl_tile_va = sc_va(sc_.dsa_topk_seq_lens_off) + static_cast<size_t>(toff) * sizeof(int32_t);
             const uint64_t tk_out_va = sc_va(sc_.idx_topk_off) +
                                        static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t);
-            if (!burst.push_args(*sc_tile_ki, t_groups, static_cast<uint32_t>((nt + 7) / 8), 1u, 256u, 1u, 1u, true, err,
+            if (!burst.push_args(*sc_tile_ki, t_groups, static_cast<uint32_t>((nt + std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim)) - 1) / std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim))), 1u, 256u, 1u, 1u, true, err,
                                  q_tile_va, w_tile_va, sl.chunk_ptrs_buf.gpu_addr, m_idx_scores_buf_.gpu_addr,
                                  0ull, db.dsa_idx_k_idx, m_idx_base_off_, m_idx_half_bytes_,
                                  m_kv_chunk_shift_, m_kv_chunk_mask_,
-                                 nt, base_pos - 1, base_pos, base_pos, w_scale, static_cast<int32_t>(t_groups)) ||
+                                 nt, base_pos - 1, base_pos, base_pos, w_scale, static_cast<int32_t>(t_groups), arch_.dsa_n_heads) ||
                 !emit_metal_gpu_topk(burst, sl_tile_va, nt, base_pos, err) ||
                 !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(nt), 1u, 256u, 1u, 1u, true, err,
                                  m_idx_scores_buf_.gpu_addr, sl_tile_va, sc_va(sc_.dsa_topk_state_off),

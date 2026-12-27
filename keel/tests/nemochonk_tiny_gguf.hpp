@@ -316,16 +316,19 @@ inline std::vector<uint8_t> build_sparse_dsa_nemochonk_gguf(
     uint32_t idx_topk = 8u,
     uint8_t mxfp4_up_exp = 123u,
     uint8_t mxfp4_down_exp = 123u,
-    uint32_t n_exp = 8u) {
+    uint32_t n_exp = 8u,
+    uint32_t idx_heads = 4u,
+    uint32_t nh = 4u,
+    uint32_t gdp_h = 2u) {
   constexpr uint32_t D = 128;
   constexpr uint32_t S = 3;
   constexpr uint32_t V = 64;
-  constexpr uint32_t NH = 4;
+  const uint32_t NH = nh;
   constexpr uint32_t HD = 256;
-  constexpr uint32_t IDX_H = 4;
+  const uint32_t IDX_H = idx_heads;
   constexpr uint32_t IDX_HD = 128;
   const uint32_t IDX_TOPK = idx_topk;
-  constexpr uint32_t GDP_H = 2;
+  const uint32_t GDP_H = gdp_h;
   constexpr uint32_t GDP_DK = 128;
   constexpr uint32_t GDP_DV = 64;
   constexpr uint32_t GDP_HH = 3;
@@ -364,8 +367,14 @@ inline std::vector<uint8_t> build_sparse_dsa_nemochonk_gguf(
     ts.push_back(make_q8_0_tensor(p + "attn_v.weight", D, vd, rng, 0.15f));
     ts.push_back(make_q8_0_tensor(p + "ssm_out.weight", GDP_H * GDP_DV, D, rng, 0.15f));
     ts.push_back(make_f32_tensor(p + "ssm_conv1d.weight", {4, qd + kd + vd}, rng, 0.2f));
-    ts.push_back(make_f32_const(p + "ssm_a", {GDP_H}, {-0.5f, -0.8f}));
-    ts.push_back(make_f32_const(p + "ssm_dt.bias", {GDP_H}, {0.1f, -0.1f}));
+    std::vector<float> ssm_a_vals;
+    std::vector<float> dt_bias_vals;
+    for (uint32_t i = 0; i < GDP_H; ++i) {
+      ssm_a_vals.push_back(-0.5f - 0.3f * static_cast<float>(i % 4));
+      dt_bias_vals.push_back((i % 2 == 0) ? 0.1f : -0.1f);
+    }
+    ts.push_back(make_f32_const(p + "ssm_a", {GDP_H}, ssm_a_vals));
+    ts.push_back(make_f32_const(p + "ssm_dt.bias", {GDP_H}, dt_bias_vals));
     ts.push_back(make_f32_tensor(p + "ssm_alpha.weight", {D, GDP_H}, rng, 0.1f));
     ts.push_back(make_f32_tensor(p + "ssm_beta.weight", {D, GDP_HH * GDP_H}, rng, 0.1f));
     ts.push_back(make_q8_0_tensor(p + "attn_gate.weight", D, GDP_H * GDP_DV, rng, 0.15f));

@@ -1148,7 +1148,8 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores(
     int32_t kv_stride,
     float w_scale,
     const uint32_t* __restrict__ ancestry_mask,
-    int32_t tree_base_pos) {
+    int32_t tree_base_pos,
+    int32_t n_heads) {
   const int32_t m = static_cast<int32_t>(blockIdx.y);
   if (m >= M) return;
   const int32_t max_t = pos_start + m + 1;
@@ -1156,11 +1157,12 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores(
   const int32_t wave = tid >> 5;  // 0..7
   const int32_t lane = tid & 31;  // 0..31 -> 4 elems of 128
 
-  __shared__ float sq[4][128];
-  __shared__ float sw[4];
-  if (tid < 4) sw[tid] = W_idx[m * 4 + tid] * w_scale;
-  for (int32_t i = tid; i < 512; i += 256) {
-    sq[i >> 7][i & 127] = Q_idx[static_cast<size_t>(m) * 512 + i];
+  __shared__ float sq[1024];  // 8 heads x 128
+  __shared__ float sw[8];
+  if (n_heads <= 0 || n_heads > 8) return;
+  if (tid < n_heads) sw[tid] = W_idx[m * n_heads + tid] * w_scale;
+  for (int32_t i = tid; i < n_heads * 128; i += 256) {
+    sq[i] = Q_idx[static_cast<size_t>(m) * static_cast<size_t>(n_heads * 128) + i];
   }
   __syncthreads();
 
@@ -1179,12 +1181,13 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores(
     const float k3 = dev_f16_to_f32(kt[3]);
     float total = 0.0f;
 #pragma unroll
-    for (int32_t h = 0; h < 4; ++h) {
-      float d = fmaf(sq[h][lane * 4 + 0], k0,
-                fmaf(sq[h][lane * 4 + 1], k1,
-                fmaf(sq[h][lane * 4 + 2], k2, sq[h][lane * 4 + 3] * k3)));
+    for (int32_t h = 0; h < n_heads; ++h) {
+      float d = fmaf(sq[h * 128 + lane * 4 + 0], k0,
+                fmaf(sq[h * 128 + lane * 4 + 1], k1,
+                fmaf(sq[h * 128 + lane * 4 + 2], k2, sq[h * 128 + lane * 4 + 3] * k3)));
       d = nc_wave_sum(d);
       total = fmaf(sw[h], fmaxf(0.0f, d), total);
+    }
     }
     if (lane == 0) scores_out[static_cast<size_t>(m) * kv_stride + t] = total;
   }
@@ -1399,8 +1402,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_mxfp4_moe_w1_crelu2(
   const int32_t slot_k = static_cast<int32_t>(blockIdx.y);
   const int32_t m = static_cast<int32_t>(blockIdx.z);
   if (m >= M || slot_k >= top_k) return;
-
-  __shared__ fp16_vec2_t sX[512];  // supports K <= 1024 (768 -> 384 pairs = 1.5 KiB)
+  if (K > 2048) return;
+  __shared__ fp16_vec2_t sX[1024];  // supports K <= 2048 (2048 -> 1024 pairs = 4 KiB)
   const int32_t nblk = K >> 5;
   const float* xm = X_lat + static_cast<size_t>(m) * K;
   const int32_t total_pairs = K >> 1;
@@ -4459,26 +4462,29 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_tile(
     int32_t kv_stride,
     float w_scale,
     const uint32_t* __restrict__ ancestry_mask,
-    int32_t tree_base_pos) {
-  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 8;
-  const int32_t bm = min(8, M - m0);
+    int32_t tree_base_pos,
+    int32_t n_heads) {
+  if (n_heads <= 0 || n_heads > 8) return;
+  const int32_t rows_per_tile = max(1, 4096 / (n_heads * 128));
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * rows_per_tile;
+  const int32_t bm = min(rows_per_tile, M - m0);
   if (bm <= 0) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;  // 0..7
   const int32_t lane = tid & 31;  // 0..31 -> 4 elems of 128
 
-  __shared__ float sq[8][4][128];  // 16 KiB LDS
-  __shared__ float sw[8][4];
-  if (tid < bm * 4) {
-    const int32_t lr = tid >> 2;
-    const int32_t h = tid & 3;
-    sw[lr][h] = W_idx[(m0 + lr) * 4 + h] * w_scale;
+  __shared__ float sq[4096];  // 16 KiB LDS: 8 rows x 4 heads, or 4 rows x 8 heads
+  __shared__ float sw[64];
+  if (tid < bm * n_heads) {
+    const int32_t lr = tid / n_heads;
+    const int32_t h = tid % n_heads;
+    sw[lr * n_heads + h] = W_idx[(m0 + lr) * n_heads + h] * w_scale;
   }
-  const int32_t total_q = bm * 512;
+  const int32_t total_q = bm * n_heads * 128;
   for (int32_t i = tid; i < total_q; i += 256) {
-    const int32_t lr = i >> 9;
-    const int32_t rem = i & 511;
-    sq[lr][rem >> 7][rem & 127] = Q_idx[static_cast<size_t>(m0 + lr) * 512u + rem];
+    const int32_t lr = i / (n_heads * 128);
+    const int32_t rem = i % (n_heads * 128);
+    sq[lr * n_heads * 128 + rem] = Q_idx[static_cast<size_t>(m0 + lr) * static_cast<size_t>(n_heads * 128) + rem];
   }
   __syncthreads();
 
@@ -4498,12 +4504,13 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_tile(
       }
       float total = 0.0f;
 #pragma unroll
-      for (int32_t h = 0; h < 4; ++h) {
-        float d = fmaf(sq[lr][h][lane * 4 + 0], k0,
-                  fmaf(sq[lr][h][lane * 4 + 1], k1,
-                  fmaf(sq[lr][h][lane * 4 + 2], k2, sq[lr][h][lane * 4 + 3] * k3)));
+      for (int32_t h = 0; h < n_heads; ++h) {
+        float d = fmaf(sq[lr * n_heads * 128 + h * 128 + lane * 4 + 0], k0,
+                  fmaf(sq[lr * n_heads * 128 + h * 128 + lane * 4 + 1], k1,
+                  fmaf(sq[lr * n_heads * 128 + h * 128 + lane * 4 + 2], k2, sq[lr * n_heads * 128 + h * 128 + lane * 4 + 3] * k3)));
         d = nc_wave_sum(d);
-        total = fmaf(sw[lr][h], fmaxf(0.0f, d), total);
+        total = fmaf(sw[lr * n_heads + h], fmaxf(0.0f, d), total);
+      }
       }
       if (lane == 0) scores_out[static_cast<size_t>(m0 + lr) * kv_stride + t] = total;
     }
@@ -4521,9 +4528,11 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_slots(
     float* __restrict__ scores_out,            // [n_sparse, kv_stride]
     int32_t n_sparse,
     int32_t kv_stride,
-    float w_scale) {
+    float w_scale,
+    int32_t n_heads) {
   const int32_t sr = static_cast<int32_t>(blockIdx.y);
   if (sr >= n_sparse) return;
+  if (n_heads <= 0 || n_heads > 8) return;
   const int32_t b = sparse_slots[sr];
   const int32_t seq_len = pos_arr[b] + 1;
   const uint16_t* K_cache = reinterpret_cast<const uint16_t*>(idx_k_ptrs[b]);
@@ -4531,11 +4540,11 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_slots(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
 
-  __shared__ float sq[4][128];
-  __shared__ float sw[4];
-  if (tid < 4) sw[tid] = W_idx[b * 4 + tid] * w_scale;
-  for (int32_t i = tid; i < 512; i += 256) {
-    sq[i >> 7][i & 127] = Q_idx[static_cast<size_t>(b) * 512u + i];
+  __shared__ float sq[1024];  // 8 heads x 128
+  __shared__ float sw[8];
+  if (tid < n_heads) sw[tid] = W_idx[b * n_heads + tid] * w_scale;
+  for (int32_t i = tid; i < n_heads * 128; i += 256) {
+    sq[i] = Q_idx[static_cast<size_t>(b) * static_cast<size_t>(n_heads * 128) + i];
   }
   __syncthreads();
 
@@ -4549,12 +4558,13 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_slots(
     const float k3 = dev_f16_to_f32(static_cast<uint16_t>(pk.y >> 16u));
     float total = 0.0f;
 #pragma unroll
-    for (int32_t h = 0; h < 4; ++h) {
-      float d = fmaf(sq[h][lane * 4 + 0], k0,
-                fmaf(sq[h][lane * 4 + 1], k1,
-                fmaf(sq[h][lane * 4 + 2], k2, sq[h][lane * 4 + 3] * k3)));
+    for (int32_t h = 0; h < n_heads; ++h) {
+      float d = fmaf(sq[h * 128 + lane * 4 + 0], k0,
+                fmaf(sq[h * 128 + lane * 4 + 1], k1,
+                fmaf(sq[h * 128 + lane * 4 + 2], k2, sq[h * 128 + lane * 4 + 3] * k3)));
       d = nc_wave_sum(d);
       total = fmaf(sw[h], fmaxf(0.0f, d), total);
+    }
     }
     if (lane == 0) out_row[t] = total;
   }
@@ -4966,20 +4976,22 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_tq4(
     int32_t kv_stride,
     float w_scale,
     const uint32_t* __restrict__ ancestry_mask,
-    int32_t tree_base_pos) {
+    int32_t tree_base_pos,
+    int32_t n_heads) {
   const int32_t m = static_cast<int32_t>(blockIdx.y);
   if (m >= M) return;
+  if (n_heads <= 0 || n_heads > 8) return;
   const int32_t max_t = pos_start + m + 1;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const float lut_reg = kps::keel::tq_kv::dev_tq4_lut_init(lane);
 
-  __shared__ float sq[4][128];
-  __shared__ float sw[4];
-  if (tid < 4) sw[tid] = W_idx[m * 4 + tid] * w_scale;
-  for (int32_t i = tid; i < 512; i += 256) {
-    sq[i >> 7][i & 127] = Q_idx_rot[static_cast<size_t>(m) * 512u + i];
+  __shared__ float sq[1024];  // 8 heads x 128
+  __shared__ float sw[8];
+  if (tid < n_heads) sw[tid] = W_idx[m * n_heads + tid] * w_scale;
+  for (int32_t i = tid; i < n_heads * 128; i += 256) {
+    sq[i] = Q_idx_rot[static_cast<size_t>(m) * static_cast<size_t>(n_heads * 128) + i];
   }
   __syncthreads();
 
@@ -4997,10 +5009,10 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_tq4(
     const float4 kv = kps::keel::tq_kv::dev_tq4_unpack4_lut_f32(nib4, lut_reg, alpha);
     float total = 0.0f;
 #pragma unroll
-    for (int32_t h = 0; h < 4; ++h) {
-      float d = fmaf(sq[h][lane * 4 + 0], kv.x,
-                fmaf(sq[h][lane * 4 + 1], kv.y,
-                fmaf(sq[h][lane * 4 + 2], kv.z, sq[h][lane * 4 + 3] * kv.w)));
+    for (int32_t h = 0; h < n_heads; ++h) {
+      float d = fmaf(sq[h * 128 + lane * 4 + 0], kv.x,
+                fmaf(sq[h * 128 + lane * 4 + 1], kv.y,
+                fmaf(sq[h * 128 + lane * 4 + 2], kv.z, sq[h * 128 + lane * 4 + 3] * kv.w)));
       d = nc_wave_sum(d);
       total = fmaf(sw[h], fmaxf(0.0f, d), total);
     }
@@ -5019,32 +5031,36 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_tile_t
     int32_t kv_stride,
     float w_scale,
     const uint32_t* __restrict__ ancestry_mask,
-    int32_t tree_base_pos) {
+    int32_t tree_base_pos,
+    int32_t n_heads) {
   using kps::keel::gpu_compat::fp16_t;
   using kps::keel::gpu_compat::fp16_vec2_t;
 
-  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * 16;
-  const int32_t bm = min(16, M - m0);
+  if (n_heads <= 0 || n_heads > 8) return;
+  // 4096 fp16_vec2_t = 16 KiB: 16 rows x 4 heads, or 8 rows x 8 heads.
+  const int32_t rows_per_tile = max(1, 4096 / (n_heads * 64));
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * rows_per_tile;
+  const int32_t bm = min(rows_per_tile, M - m0);
   if (bm <= 0) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const float lut_reg = kps::keel::tq_kv::dev_tq4_lut_init(lane);
 
-  __shared__ fp16_vec2_t sq[16][4][64];  // 16 KiB LDS
-  __shared__ float sw[16][4];
-  if (tid < bm * 4) {
-    const int32_t lr = tid >> 2;
-    const int32_t h = tid & 3;
-    sw[lr][h] = W_idx[(m0 + lr) * 4 + h] * w_scale;
+  __shared__ fp16_vec2_t sq[4096];  // 16 KiB LDS
+  __shared__ float sw[128];
+  if (tid < bm * n_heads) {
+    const int32_t lr = tid / n_heads;
+    const int32_t h = tid % n_heads;
+    sw[lr * n_heads + h] = W_idx[(m0 + lr) * n_heads + h] * w_scale;
   }
-  const int32_t total_pairs = bm * 256;
+  const int32_t total_pairs = bm * n_heads * 64;
   for (int32_t i = tid; i < total_pairs; i += 256) {
-    const int32_t lr = i >> 8;
-    const int32_t rem2 = i & 255;
+    const int32_t lr = i / (n_heads * 64);
+    const int32_t rem2 = i % (n_heads * 64);
     const float2 q2 = *reinterpret_cast<const float2*>(
-        Q_idx_rot + static_cast<size_t>(m0 + lr) * 512u + rem2 * 2);
-    sq[lr][rem2 >> 6][rem2 & 63] =
+        Q_idx_rot + static_cast<size_t>(m0 + lr) * static_cast<size_t>(n_heads * 128) + rem2 * 2);
+    sq[lr * n_heads * 64 + rem2] =
         fp16_vec2_t{static_cast<fp16_t>(q2.x), static_cast<fp16_t>(q2.y)};
   }
   __syncthreads();
@@ -5066,13 +5082,14 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_tile_t
       }
       float total = 0.0f;
 #pragma unroll
-      for (int32_t h = 0; h < 4; ++h) {
-        const fp16_vec2_t qv0 = sq[lr][h][lane * 2 + 0];
-        const fp16_vec2_t qv1 = sq[lr][h][lane * 2 + 1];
+      for (int32_t h = 0; h < n_heads; ++h) {
+        const fp16_vec2_t qv0 = sq[lr * n_heads * 64 + h * 64 + lane * 2 + 0];
+        const fp16_vec2_t qv1 = sq[lr * n_heads * 64 + h * 64 + lane * 2 + 1];
         float d = __builtin_amdgcn_fdot2(qv0, kv0, 0.0f, false);
         d = __builtin_amdgcn_fdot2(qv1, kv1, d, false);
         d = nc_wave_sum(d);
-        total = fmaf(sw[lr][h], fmaxf(0.0f, d), total);
+        total = fmaf(sw[lr * n_heads + h], fmaxf(0.0f, d), total);
+      }
       }
       if (lane == 0) scores_out[static_cast<size_t>(m0 + lr) * kv_stride + t] = total;
     }
@@ -5089,9 +5106,11 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_slots_
     float* __restrict__ scores_out,            // [n_sparse, kv_stride]
     int32_t n_sparse,
     int32_t kv_stride,
-    float w_scale) {
+    float w_scale,
+    int32_t n_heads) {
   const int32_t sr = static_cast<int32_t>(blockIdx.y);
   if (sr >= n_sparse) return;
+  if (n_heads <= 0 || n_heads > 8) return;
   const int32_t b = sparse_slots[sr];
   const int32_t seq_len = pos_arr[b] + 1;
   const uint8_t* K_cache = reinterpret_cast<const uint8_t*>(idx_k_ptrs[b]);
@@ -5100,11 +5119,11 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_slots_
   const int32_t lane = tid & 31;
   const float lut_reg = kps::keel::tq_kv::dev_tq4_lut_init(lane);
 
-  __shared__ float sq[4][128];
-  __shared__ float sw[4];
-  if (tid < 4) sw[tid] = W_idx[b * 4 + tid] * w_scale;
-  for (int32_t i = tid; i < 512; i += 256) {
-    sq[i >> 7][i & 127] = Q_idx_rot[static_cast<size_t>(b) * 512u + i];
+  __shared__ float sq[1024];  // 8 heads x 128
+  __shared__ float sw[8];
+  if (tid < n_heads) sw[tid] = W_idx[b * n_heads + tid] * w_scale;
+  for (int32_t i = tid; i < n_heads * 128; i += 256) {
+    sq[i] = Q_idx_rot[static_cast<size_t>(b) * static_cast<size_t>(n_heads * 128) + i];
   }
   __syncthreads();
 
@@ -5117,10 +5136,10 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_indexer_scores_slots_
     const float4 kv = kps::keel::tq_kv::dev_tq4_unpack4_lut_f32(nib4, lut_reg, alpha);
     float total = 0.0f;
 #pragma unroll
-    for (int32_t h = 0; h < 4; ++h) {
-      float d = fmaf(sq[h][lane * 4 + 0], kv.x,
-                fmaf(sq[h][lane * 4 + 1], kv.y,
-                fmaf(sq[h][lane * 4 + 2], kv.z, sq[h][lane * 4 + 3] * kv.w)));
+    for (int32_t h = 0; h < n_heads; ++h) {
+      float d = fmaf(sq[h * 128 + lane * 4 + 0], kv.x,
+                fmaf(sq[h * 128 + lane * 4 + 1], kv.y,
+                fmaf(sq[h * 128 + lane * 4 + 2], kv.z, sq[h * 128 + lane * 4 + 3] * kv.w)));
       d = nc_wave_sum(d);
       total = fmaf(sw[h], fmaxf(0.0f, d), total);
     }
