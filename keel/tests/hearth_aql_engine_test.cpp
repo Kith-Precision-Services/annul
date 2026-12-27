@@ -357,12 +357,13 @@ int main() {
     assert(eng.load_model_from_memory({s0, s1}, err));
     assert(eng.alloc_slot(0, 4096, 4001, err));
 
-    const auto& arch = eng.arch();
-    assert(arch.swa_ring_intact_for_rollback(2304, 64));
-    assert(!arch.swa_ring_intact_for_rollback(2305, 64));
-    assert(arch.swa_ring_intact_for_rollback(2588, 2500));
-    assert(!arch.swa_ring_intact_for_rollback(2588, 64));
-    assert(arch.swa_ring_intact_for_rollback(2588, 0));
+    const auto whole = [](int32_t written, int32_t keep) {
+      RingRows r{};
+      r.wrote(written, kHearthDefaultSwaRingTokens);
+      return r.whole_at(keep, 128);
+    };
+    assert(whole(2304, 64) && !whole(2305, 64));
+    assert(whole(2588, 2500) && !whole(2588, 64) && whole(2588, 0));
 
     // Simulate a wrapped slot past swa_ring (2304) and confirm rollback to 64 is refused,
     // while rollback near the tip (2500) and full wipe (0) succeed cleanly.
@@ -375,6 +376,89 @@ int main() {
     assert(eng.slot_state(0).seq_len == 2500);
     assert(eng.rollback_slot(0, 0, err));
     assert(eng.slot_state(0).seq_len == 0);
+  }
+
+  // A page that once wrapped its ring, was cut back and ended short is still a wrapped page. Whatever the guard
+  // lets through must read like a page nobody wrote before, bit for bit; and what is whole must not be refused.
+  {
+    constexpr int32_t kRing = 192, kWindow = 128, kChunk = 64;
+    std::string err;
+    HearthForwardOutput out{};
+    const auto text = [](int32_t n, int32_t salt) {
+      std::vector<int32_t> t(static_cast<size_t>(n));
+      for (int32_t i = 0; i < n; ++i) t[static_cast<size_t>(i)] = (i * 7 + i / 5 * salt + salt) % 32;
+      return t;
+    };
+    const auto open_engine = [&](HearthAqlEngine& eng) {
+      HearthInitOptions opts{};
+      opts.max_slots = 1;
+      opts.max_ctx_per_slot = 512;
+      opts.total_global_kv_tokens = 1024;
+      opts.global_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+      opts.swa_ring_tokens = kRing;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({s0, s1}, err));
+      assert(eng.arch().swa_ring == kRing && eng.arch().sliding_window == kWindow);
+      assert(eng.alloc_slot(0, 512, 6001, err));
+    };
+    const auto read = [&](HearthAqlEngine& eng, int32_t from, std::span<const int32_t> toks) {
+      const int32_t n = static_cast<int32_t>(toks.size());
+      for (int32_t at = 0; at < n; at += kChunk) {
+        const int32_t rows = std::min(kChunk, n - at);
+        HearthMixedFrame pf{};
+        pf.prefill_owners = 1;
+        pf.prefill[0] = {0, from + at, rows, toks.subspan(static_cast<size_t>(at), static_cast<size_t>(rows)),
+                         at + rows == n};
+        assert(eng.forward_mixed_frame(pf, out, err));
+        assert(eng.commit_slot(0, from + at + rows, err));
+      }
+      return std::vector<float>(out.logits.begin(), out.logits.end());
+    };
+    // Grows the page to `grown`, by reading or by a draft the model then rejects, cuts it to `cut`, ends at `ended`.
+    const auto use_page = [&](HearthAqlEngine& eng, int32_t grown, int32_t cut, int32_t ended, bool by_draft) {
+      const auto first = text(grown, 3), second = text(ended, 11);
+      if (by_draft) {
+        read(eng, 0, std::span(first).first(static_cast<size_t>(cut)));
+        HearthMixedFrame df{};
+        df.decode_owners = 1;
+        df.decode[0] = {0, cut, grown - cut, std::span(first).subspan(static_cast<size_t>(cut)), true};
+        assert(eng.forward_mixed_frame(df, out, err));
+      } else {
+        read(eng, 0, first);
+      }
+      assert(eng.rollback_slot(0, cut, err));
+      if (ended > cut) read(eng, cut, std::span(second).subspan(static_cast<size_t>(cut)));
+    };
+    struct Page { int32_t grown, cut, ended, keep; bool by_draft, whole; };
+    const Page pages[] = {
+        {250, 188, 190, 20, false, false},   // wrapped by a long text; the kept header is gone
+        {250, 188, 190, 185, false, false},  // one row of its window is gone
+        {250, 188, 190, 186, false, true},   // its window starts right after the last lost row
+        {204, 180, 181, 20, true, false},    // wrapped only by draft rows that were thrown away
+        {192, 150, 160, 20, false, true},    // filled to the brim, nothing lost
+        {250, 188, 0, 0, false, true},       // emptied: nothing old is read again
+    };
+    const auto tail = text(24, 5);
+    for (const auto& pg : pages) {
+      HearthAqlEngine eng, clean;
+      open_engine(eng);
+      open_engine(clean);
+      use_page(eng, pg.grown, pg.cut, pg.ended, pg.by_draft);
+      const bool kept = eng.rollback_slot(0, pg.keep, err);
+      if (kept) {
+        auto whole = text(std::max(pg.grown, 1), 3);
+        const auto second = text(std::max(pg.ended, 1), 11);
+        for (int32_t i = pg.cut; i < pg.ended; ++i) whole[static_cast<size_t>(i)] = second[static_cast<size_t>(i)];
+        if (pg.keep > 0) read(clean, 0, std::span(whole).first(static_cast<size_t>(pg.keep)));
+        const float off = max_diff(read(clean, pg.keep, tail), read(eng, pg.keep, tail));
+        if (off != 0.0f) {
+          std::fprintf(stderr, "page grown to %d, cut to %d, ended at %d, kept %d: reads %g away from a clean one\n",
+                       pg.grown, pg.cut, pg.ended, pg.keep, static_cast<double>(off));
+        }
+        assert(off == 0.0f);
+      }
+      assert(kept == pg.whole);
+    }
   }
 
   // Verify Hearth v9 / Airy v3 gated loop-sidecar:

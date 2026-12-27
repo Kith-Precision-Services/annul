@@ -10,6 +10,9 @@ and **Apple Silicon (`arm64`, direct `Metal.framework` Catalyst-Metal with zero 
 **Tetractys Nano / Gemma 4 E2B:** [Build and run `annul_nano_serve`](docs/design/gemma4-multimodal/SPEC.md)
 for text, image and audio inputs, decision scoring and multimodal chat.
 
+> **If you run a build from before 27 December 2026, please read this:**
+> [kept prompts could be misread, and could carry traces of another conversation](docs/KEPT-PROMPTS-NOTE-2026-12-27.md).
+
 ## Supported Model Families
 
 - **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_serve`, `annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):

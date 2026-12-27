@@ -20,6 +20,7 @@
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
+#include "kps/serve/page_owner.hpp"
 #include "kps/serve/slot_choice.hpp"
 #include "kps/serve/slot_eviction.hpp"
 
@@ -189,10 +190,11 @@ class HearthNgramMapDrafter {
   }
 
   // Index the transition history[pos - n .. pos - 1] -> history[pos] for all
-  // n in [min_n, min(max_n, pos)] in O(max_n) = O(1) time.
+  // n in [min_n, min(max_n, pos)] in O(max_n) = O(1) time. With `share` off only the slot's own map learns.
   void index_position(HearthNgramTable& slot_table,
                       std::span<const int32_t> history,
-                      std::size_t pos) noexcept {
+                      std::size_t pos,
+                      bool share = true) noexcept {
     if (!enabled() || pos < static_cast<std::size_t>(cfg_.min_n) || pos >= history.size()) {
       return;
     }
@@ -204,7 +206,7 @@ class HearthNgramMapDrafter {
       h = hash_step(h, history[pos - static_cast<std::size_t>(k)], k);
       if (k >= cfg_.min_n) {
         slot_table.put(h, static_cast<uint8_t>(k), next_tok);
-        if (cfg_.use_shared_map) {
+        if (cfg_.use_shared_map && share) {
           shared_table_.put(h, static_cast<uint8_t>(k), next_tok);
         }
       }
@@ -214,11 +216,12 @@ class HearthNgramMapDrafter {
   // Index an entire token span [start_pos, history.size()).
   void index_range(HearthNgramTable& slot_table,
                    std::span<const int32_t> history,
-                   std::size_t start_pos = 0) noexcept {
+                   std::size_t start_pos = 0,
+                   bool share = true) noexcept {
     if (!enabled()) return;
     const std::size_t begin = std::max<std::size_t>(start_pos, static_cast<std::size_t>(cfg_.min_n));
     for (std::size_t pos = begin; pos < history.size(); ++pos) {
-      index_position(slot_table, history, pos);
+      index_position(slot_table, history, pos, share);
     }
   }
 
@@ -472,6 +475,7 @@ struct HearthServerConfig {
   bool shared_ngram_map{true};
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   std::string current_date{"2026-01-01"};
+  std::shared_ptr<VellumHopVerifier> hop_verifier;  // used when built with ANNUL_WIDE_SIGNED_SCOPE=1
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
   std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
 };
@@ -588,8 +592,9 @@ class HearthServer {
                          hearth_speculative_mode_name(cfg_.speculative_mode));
   }
 
-  // Handle POST /v1/chat/completions (streaming SSE or non-streaming JSON).
-  ChatPathResult handle_chat_request(HttpRequest&& http_req) {
+  // Handle POST /v1/chat/completions (streaming SSE or non-streaming JSON). An `owner` given by the program that
+  // embeds this server stands before the one the body names.
+  ChatPathResult handle_chat_request(HttpRequest&& http_req, std::string_view owner = {}) {
     if (!running_.load(std::memory_order_acquire)) {
       return error_result(503, "HearthServer is not running", "service_unavailable");
     }
@@ -598,6 +603,7 @@ class HearthServer {
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
+    if (!owner.empty()) parsed.scope_key = owner;
     if (parsed.id_slot >= cfg_.max_slots) {
       return error_result(400, "id_slot exceeds configured max_slots", "invalid_request_error");
     }
@@ -641,10 +647,9 @@ class HearthServer {
     task->created_epoch = unix_now_seconds();
     task->completion_id = "chatcmpl-hearth-" + std::to_string(task->request_id);
     task->model_name = parsed.model.empty() ? cfg_.model_alias : parsed.model;
-    // Gateway-signed hop envelope overrides caller scope_key to enforce strict isolation.
-    task->scope_key = !http_req.vellum_hop_envelope.empty()
-                          ? http_req.vellum_hop_envelope
-                          : parsed.scope_key;
+    const auto owner_key = page_owner(http_req, cfg_.hop_verifier, parsed.scope_key, unix_now_seconds());
+    if (!owner_key) parsed.cache_prompt = false;
+    task->scope_key = owner_key.value_or(std::string{});
     task->adapter_id = resolved_adapter_id;
     if (!cfg_.dynamic_loras.empty() || resolved_adapter_id != 0) {
       task->scope_key += "|lora=" + std::to_string(resolved_adapter_id);
@@ -696,7 +701,7 @@ class HearthServer {
 
   // Convenience overload for direct in-process testing without constructing HttpRequest.
   ChatPathResult handle_chat_json(std::string_view json_body,
-                                  std::string scope_key = {},
+                                  std::string_view owner = {},
                                   std::function<bool()> transport_cancelled = {},
                                   std::string adapter_header = {}) {
     HttpRequest req;
@@ -704,11 +709,10 @@ class HearthServer {
     req.target = "/v1/chat/completions";
     req.body.assign(json_body.data(), json_body.size());
     req.request_id = next_local_req_id_.fetch_add(1);
-    req.vellum_hop_envelope = std::move(scope_key);
     req.adapter_header = std::move(adapter_header);
     req.transport_cancelled = std::move(transport_cancelled);
     req.ok = true;
-    return handle_chat_request(std::move(req));
+    return handle_chat_request(std::move(req), owner);
   }
 
   // GET /health JSON payload.
@@ -1333,9 +1337,7 @@ class HearthServer {
           common_prefix_len(s.cached_tokens, task.prompt_tokens),
           static_cast<int32_t>(task.prompt_tokens.size()) - 1);
       if (lcp <= 0) return 0;
-      if (!arch.swa_ring_intact_for_rollback(static_cast<int32_t>(s.cached_tokens.size()), lcp)) {
-        return 0;
-      }
+      if (!backend_.slot_state(s.id).swa.whole_at(lcp, arch.sliding_window)) return 0;
       return lcp;
     };
     if (task.req.id_slot >= 0) {
@@ -1482,13 +1484,9 @@ class HearthServer {
     s.sampler = make_sampler(
         s.task->req, s.use_fallback_reasoning_budget, s.tool_constraint.get());
     s.parser = HearthHarmonyStreamParser("call_" + std::to_string(s.task->request_id) + "_");
-    if (prefix_match == 0) {
-      s.local_ngram.clear();
-      drafter_.index_range(s.local_ngram, s.history, 0);
-    } else {
-      // Preserve prior turn n-grams on warm same-scope return; only index new prompt suffix.
-      drafter_.index_range(s.local_ngram, s.history, static_cast<std::size_t>(prefix_match));
-    }
+    // Preserve prior turn n-grams on warm same-scope return; only index new prompt suffix.
+    if (prefix_match == 0) s.local_ngram.clear();
+    drafter_.index_range(s.local_ngram, s.history, static_cast<std::size_t>(prefix_match), s.task->req.cache_prompt);
     s.draft_proposed = 0;
     s.draft_accepted = 0;
     s.draft_hit_streak = 0;
@@ -1544,7 +1542,7 @@ class HearthServer {
     // Index generated tokens into n-gram tables only outside Harmony analysis so
     // transient reasoning paraphrases never trigger false-positive drafts in final.
     if (!s.parser.in_analysis()) {
-      drafter_.index_position(s.local_ngram, s.history, new_pos);
+      drafter_.index_position(s.local_ngram, s.history, new_pos, s.task->req.cache_prompt);
     }
     if (!was_final && s.parser.in_final()) {
       // Entering final channel after cold analysis: immediately unlock speculative drafting.
