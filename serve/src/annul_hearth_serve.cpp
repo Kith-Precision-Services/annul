@@ -4,6 +4,7 @@
 // Clean-room Apache-2.0 Catalyst-AQL Hearth (gpt-oss-120b) Serving Binary.
 // Zero llama.cpp, zero ggml, zero Vulkan, zero ROCm/HIP host linkage.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/hearth_server.hpp"
@@ -99,6 +100,7 @@ void print_usage(const char* argv0) {
       << "  --no-aql-rings                 Disable Catalyst AQL replay rings\n"
       << "  --no-tool-grammar              Disable grammar-enforced tool calling (lab probe; default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
+      << "  --version                      Say which commit this is, and stop\n"
       << "  -h, --help                     Show this message\n";
 }
 
@@ -345,6 +347,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_hearth_serve")) return 0;
   CliOptions opts;
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {

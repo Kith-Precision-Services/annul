@@ -66,9 +66,61 @@ void test_a_dropped_page_is_cold(NanoScheduler& sched, const SamplingParams& sp,
   std::printf("[PASS] a full pool drops the oldest page, and the slot starts clean\n");
 }
 
+void test_a_page_meets_only_its_owner(NanoScheduler& sched, SamplingParams sp) {
+  const std::vector<int32_t> prompt{9, 33, 12, 47, 5, 21};
+  auto hers = sp, his = sp;
+  hers.scope_key = "her";
+  his.scope_key = "him";
+  const Answer first = ask(sched, prompt, hers);
+  assert(first.cached == 0 && ask(sched, prompt, hers).cached == prompt.size());
+  const Answer other = ask(sched, prompt, his);
+  assert(other.cached == 0 && other.text == first.text && ask(sched, prompt, sp).cached == 0);  // nor who names nobody
+  assert(ask(sched, prompt, hers).cached == prompt.size() && ask(sched, prompt, his).cached == prompt.size());
+  std::printf("[PASS] the same words find a page only under the same owner\n");
+}
+
+void test_a_call_that_keeps_nothing(NanoScheduler& sched, SamplingParams sp) {
+  const std::vector<int32_t> prompt{10, 34, 13, 48, 6, 22}, once{12, 35, 14, 49, 7, 23};
+  sp.scope_key = "her";
+  auto never = sp;
+  never.cache_prompt = false;
+  assert(ask(sched, prompt, sp).cached == 0);
+  assert(ask(sched, prompt, never).cached == 0);            // it is read nothing, though her page is there
+  assert(ask(sched, prompt, sp).cached == prompt.size());   // which stays
+  const Answer a = ask(sched, once, never), b = ask(sched, once, never), after = ask(sched, once, sp);
+  assert(a.cached == 0 && b.cached == 0 && after.cached == 0 && a.text == after.text);  // and nothing of it is left
+  bool gone = false;
+  auto hung_up = never;
+  hung_up.max_tokens = 100;
+  const std::vector<int32_t> cut{15, 36, 15, 50, 8, 24};
+  const auto req = sched.submit(cut, hung_up, [&] { return std::exchange(gone, true); });
+  {
+    std::unique_lock<std::mutex> lk(req->mu);
+    req->cv.wait(lk, [&] { return req->done || req->failed; });
+  }
+  assert(req->generated_tokens < 100 && ask(sched, cut, sp).cached == 0);
+  std::printf("[PASS] a call that keeps nothing finds nothing and leaves nothing, answered or hung up\n");
+}
+
+void test_the_fields_are_read_from_the_body() {
+  const auto said = [](const std::string& fields, SamplingParams& sp) {
+    kps::serve::RenderedPrompt prompt;
+    std::string err;
+    const std::string json = R"({"messages":[{"role":"user","content":"hi"}])" + fields + "}";
+    return render_mistral5_request(json, 16, prompt, sp, err);
+  };
+  SamplingParams sp;
+  assert(said("", sp) && sp.scope_key.empty() && sp.cache_prompt);
+  assert(said(R"(,"scope_key":null,"cache_prompt":null)", sp) && sp.scope_key.empty() && sp.cache_prompt);
+  assert(said(R"(,"scope_key":"ab","cache_prompt":false)", sp) && sp.scope_key == "ab" && !sp.cache_prompt);
+  assert(!said(R"(,"scope_key":7)", sp) && !said(R"(,"cache_prompt":"false")", sp));
+  std::printf("[PASS] scope_key and cache_prompt are read from the body, and refused when they are neither\n");
+}
+
 }  // namespace
 
 int main() {
+  test_the_fields_are_read_from_the_body();
   const char* hsaco = std::getenv("ANNUL_NEMOCHONK_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {
@@ -103,6 +155,8 @@ int main() {
   seeded.seed = 7;
   test_same_request_again(sched, greedy, 3, "greedy");
   test_same_request_again(sched, seeded, 4, "sampled, one seed");
+  test_a_page_meets_only_its_owner(sched, greedy);
+  test_a_call_that_keeps_nothing(sched, greedy);
   test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
   return 0;
 }

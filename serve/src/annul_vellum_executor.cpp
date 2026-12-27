@@ -9,6 +9,7 @@
 // cache custody with monotonic 64-bit scope fencing and LRU eviction.
 // Zero donor runtime, zero llama.cpp, zero ggml, zero Strata dependencies.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
 #if __has_include("kps/keel/vellum_hip_engine.hpp")
 #include "kps/keel/vellum_hip_engine.hpp"
@@ -2387,6 +2388,7 @@ inline ExecutorCliParsed parse_executor_cli(int argc, char** argv) {
 
 #ifndef ANNUL_VELLUM_EXECUTOR_NO_MAIN
 int main(int argc, char** argv) try {
+  if (kps::keel::said_version(argc, argv, "annul_vellum_executor")) return 0;
   using namespace kps::serve::vellum_exec;
 
   const auto parsed = parse_executor_cli(argc, argv);
