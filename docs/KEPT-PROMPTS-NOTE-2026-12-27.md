@@ -21,7 +21,7 @@ have already built does not show its commit: if you cannot tell when it was buil
 ## What to do until you have updated
 
 Start the server with `--slot-idle-ttl-s 0`. It then keeps no prompt after an answer. The cost is that every turn is read
-from its first token: on a Strix Halo machine with gpt-oss-120b, about 4 seconds for 2,000 tokens and about 72 seconds
+from its first token: on a Strix Halo machine with gpt-oss-120b, about 3 seconds for 2,000 tokens and 60 to 72 seconds
 for 32,000. For a single request, `"cache_prompt": false` does the same.
 The executor has no such switch: start it without a cache mode.
 
@@ -29,7 +29,8 @@ If you serve several people, also give each person their own value in the owner 
 `annul_hearth_serve`, `scope_key` for `annul_vellum_serve`, at the top level of the request. Set it on your side, for
 example in your proxy, and overwrite whatever a client sends: a caller who can choose the value can also choose someone
 else's. Before this fix the header `X-Annul-Cache-Namespace` could override that field, so let your proxy drop it from
-what clients send.
+what clients send. If your own proxy told people apart by that header alone, move to the owner field: these two servers
+cannot check the header, and after the fix a request that carries it and names no owner keeps nothing.
 
 ## What was wrong
 
@@ -73,10 +74,13 @@ v3.1.0 weights or on CUDA.
 
 ## How to check your own server
 
-`tools/kept_page_walk.py --url http://127.0.0.1:8080` holds many invented conversations at once, lets some outgrow the ring
-and cuts them back, and looks for any word that crossed or any answer that was misread. It sends only invented text. With
-the fix, gpt-oss-120b on a Strix Halo machine gave 520 answers with one shared owner and none was misread or held another
-conversation's password.
+`tools/kept_page_walk.py --url http://127.0.0.1:8080` holds invented conversations on a few slots, lets some outgrow the
+ring and cuts them back, and looks for any password that crossed or any answer that was misread. It sends only invented
+text. Run it while nobody else uses the server. It says "NOT TESTED" if the server reused nothing, as with
+`--slot-idle-ttl-s 0`.
+
+On the same Strix Halo machine with gpt-oss-120b, before the fix: 10 of 32 sums right, 33 of 96 passwords given back.
+After it: 32 of 32, and 96 of 96. No password crossed in either run.
 
 ## Questions
 
