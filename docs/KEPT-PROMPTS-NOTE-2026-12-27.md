@@ -13,16 +13,21 @@ Found and fixed on 2026-12-27.
 - `annul_nano_serve` with Tetractys Nano v3.1.0, started on 127.0.0.1 without a key, built from `fa10881` (2026-12-23) or
   later. See "Tetractys Nano" below.
 
-For the first three: every build of `main` from `ace447d` (2026-12-20) up to the fix.
+For the first three: every build from before the fix, back to 9 December 2026 for `annul_hearth_serve` and 12 December for
+`annul_vellum_serve`. That includes builds from `b4e42ab` and `dd5985f`, the commits our model pages named. (The history of
+`main` began anew on 20 December, so a fresh checkout does not list them.)
 
 The fix is pull request #254. In a checkout, `git log --oneline | grep '#254'` prints a line if you have it. A program you
 have already built does not show its commit: if you cannot tell when it was built, treat it as affected.
 
 ## What to do until you have updated
 
-For `annul_hearth_serve` and `annul_vellum_serve`, start the server with `--slot-idle-ttl-s 0`. It then keeps no prompt
-after an answer. The cost is that every turn is read from its first token: on a Strix Halo machine with gpt-oss-120b,
-about 3 seconds for 2,000 tokens and 60 to 72 seconds for 32,000. For a single request, `"cache_prompt": false` does the same.
+For `annul_hearth_serve` and `annul_vellum_serve`, start the server with `--slot-idle-ttl-s 0`. If it stops with "unknown
+argument", your build is from before 20 December (`b4e42ab` and `dd5985f` are): update, or send `"cache_prompt": false` with
+every request.
+
+Either way no prompt is kept after an answer. The cost is that every turn is read from its first token: on a Strix Halo
+machine with gpt-oss-120b, about 3 seconds for 2,000 tokens and 60 to 72 seconds for 32,000.
 The executor has no such switch: start it without a cache mode.
 
 If you serve several people, also give each person their own value in the owner field, now and after updating: `user` for
