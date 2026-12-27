@@ -127,7 +127,7 @@ void print_usage(const char* argv0) {
   std::cerr
       << "Usage: " << argv0 << " --model <gguf-path> [options]\n"
       << "Options:\n"
-      << "  --model <path>            Path to NemoChonk MXFP4+MTP GGUF\n"
+      << "  --model <path>            NemoChonk GGUF, or a FITQ 2.0 folder (Metal)\n"
       << "  --vision-model <path>     Optional Pixtral BF16 vision safetensors (or dir)\n"
       << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --hsaco <path>            Path to Catalyst-AQL nemochonk_gfx1151.hsaco\n"
@@ -5346,7 +5346,7 @@ int main(int argc, char** argv) {
   }
 
   const auto t_load0 = std::chrono::steady_clock::now();
-  kps::keel::TokenizerTable tok = kps::keel::load_tokenizer_from_gguf(opts.model_path);
+  kps::keel::TokenizerTable tok = kps::keel::load_tokenizer(opts.model_path);
   if (!tok.loaded) {
     std::cerr << "[annul_nemochonk] note: tokenizer not loaded (" << tok.note
               << "); raw --tokens / --bench modes still work.\n";
