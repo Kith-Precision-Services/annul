@@ -233,11 +233,13 @@ struct TinyFolder {
     packed(l + "shared_experts.w1.weight", "fq5", kShared, D, "S." + l + "s1");
     packed(l + "shared_experts.w2.weight", "fq5", D, kShared, "S." + l + "s2");
     signs("S." + l + "gu", kLatent);
+    // Dead neurons leave a layer at a time: here the first layer's experts keep half their hidden width.
+    const int kept = (l == "layers.3.") ? kHidden / 2 : kHidden;
     for (int e = 0; e < kExperts; ++e) {
       const std::string x = l + "experts." + std::to_string(e);
-      signs("S." + x, kHidden);
-      packed(x + ".gate_up", "fq3p5", kHidden, kLatent, "S." + l + "gu");
-      packed(x + ".down", "fq3p5", kLatent, kHidden, "S." + x);
+      signs("S." + x, kept);
+      packed(x + ".gate_up", "fq3p5", kept, kLatent, "S." + l + "gu");
+      packed(x + ".down", "fq3p5", kLatent, kept, "S." + x);
     }
   }
 

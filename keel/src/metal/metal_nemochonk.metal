@@ -7704,3 +7704,280 @@ kernel void k_ncm_fitq2_dense_mid(
     a.X_sum_out[m] = total;
   }
 }
+
+// ---------------------------------------------------------------------------
+// 17. FITQ2 products for many rows, all in registers: no threadgroup memory and no barrier.
+//     Each simdgroup is alone. It opens one row of tiles (16 output rows) and multiplies it with up
+//     to 64 input rows as 8x8 matrices whose elements every lane fills itself. The inputs are laid out
+//     beforehand in the order the lanes want them: two rows side by side, and in every 32 columns
+//     the columns c, c + 8, c + 16, c + 24 together, so one load of 16 bytes serves a lane for two tiles.
+//     The paired layout follows oMLX's M3 Ultra prefill kernels (Apache-2.0, jundot/omlx #7120).
+// ---------------------------------------------------------------------------
+
+struct NcmFitq2PackArgs {
+  device const half*  X;       // [rows, K]
+  device uint4*       out;     // a pair of rows is K / 4 of these
+  device const int*   g_off;   // experts: [E + 1], and rows are g_m * top_k + g_slot; null: rows in order
+  device const int*   g_m;
+  device const int*   g_slot;
+  int                 top_k;
+  int                 M;       // rows when g_off is null
+  int                 K;
+};
+
+// An expert's rows start on a row of their own: expert e at row g_off[e] + e, so an odd last row
+// is its own partner. Grid: (ceil(K / 1024), ceil(M / 2) or E, 1), Block: 256.
+kernel void k_ncm_fitq2_pack_pairs(
+    constant NcmFitq2PackArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const uint part = tgid.x * 256u + tid;
+  if (part >= uint(a.K) >> 2u) return;
+  const uint col = (part >> 3u) * 32u + (part & 7u);
+  const bool routed = a.g_off != nullptr;
+  const int first = routed ? a.g_off[tgid.y] : int(tgid.y) * 2;
+  const int last = (routed ? a.g_off[tgid.y + 1u] : min(first + 2, a.M)) - 1;
+  const ulong base = ulong(first + (routed ? int(tgid.y) : 0)) * ulong(a.K >> 3);
+  for (int r = first; r <= last; r += 2) {
+    const int r1 = min(r + 1, last);
+    device const half* x0 = a.X + ulong(routed ? a.g_m[r] * a.top_k + a.g_slot[r] : r) * ulong(a.K) + ulong(col);
+    device const half* x1 = a.X + ulong(routed ? a.g_m[r1] * a.top_k + a.g_slot[r1] : r1) * ulong(a.K) + ulong(col);
+    uint4 v;
+    for (uint u = 0u; u < 4u; ++u) v[u] = as_type<uint>(half2(x0[u * 8u], x1[u * 8u]));
+    a.out[base + ulong(r - first) * ulong(a.K >> 3) + ulong(part)] = v;
+  }
+}
+
+constant uint kNcmTrellisA[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+constant uint kNcmTrellisB[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+
+// Steps p and p + 2 (p is 0 or 1) of row r of a tile, four values each, as packed bytes.
+template <uint kCode>
+struct NcmTileSteps;
+
+template <>
+struct NcmTileSteps<3u> {
+  static inline uint2 at(device const uint* t, uint r, uint p) {
+    const uint g = NcmTileRow<3u>::group(t, r), prev = NcmTileRow<3u>::group(t, (r + 15u) & 15u);
+    const uint2 pp = uint2(p, p + 2u);
+    const uint2 st = ((uint2(prev) << (6u * pp + 6u)) | (uint2(g) >> (18u - 6u * pp))) & 0xFFFFFFu;
+    const uint2 A = st * uint2(kNcmTrellisA[pp.x], kNcmTrellisA[pp.y]);
+    const uint2 low = A & 0x0F0F0F0Fu, high = (A >> 4u) & 0x0F0F0F0Fu;
+    return low + high + (rotate(uint2(t[12u + r]), (2u - 2u * pp) & 31u) & 0x0C0C0C0Cu);
+  }
+};
+
+template <>
+struct NcmTileSteps<5u> {
+  static inline uint2 at(device const uint* t, uint r, uint p) {
+    const uint2 pp = uint2(p, p + 2u);
+    const uint2 st = ((uint2(t[(r + 15u) & 15u]) << (8u * pp)) << 8u) | (uint2(t[r]) >> (24u - 8u * pp));
+    const uint2 A = st * uint2(kNcmTrellisA[pp.x], kNcmTrellisA[pp.y]);
+    const uint2 B = st * uint2(kNcmTrellisB[pp.x], kNcmTrellisB[pp.y]);
+    const uint2 c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+    device const uint* u = t + 16u + 3u * (r >> 1u);
+    uint2 f;
+    if ((r & 1u) == 0u) {
+      f = (uint2(u[0], u[1]) >> (3u * p)) & 0x07070707u;
+    } else {
+      f.x = (u[2] >> (3u * p)) & 0x07070707u;
+      f.y = (p == 0u) ? (((u[0] >> 6u) & 0x03030303u) | ((u[1] >> 4u) & 0x04040404u))
+                      : (((u[1] >> 7u) & 0x01010101u) | ((u[2] >> 5u) & 0x06060606u));
+    }
+    return (c << 2u) + (f << 3u) - f;
+  }
+};
+
+template <>
+struct NcmTileSteps<6u> {
+  static inline uint2 at(device const uint* t, uint r, uint p) {
+    const uint2 pp = uint2(p, p + 2u);
+    const uint2 st = ((uint2(t[(r + 15u) & 15u]) << (8u * pp)) << 8u) | (uint2(t[r]) >> (24u - 8u * pp));
+    const uint2 A = st * uint2(kNcmTrellisA[pp.x], kNcmTrellisA[pp.y]);
+    const uint2 B = st * uint2(kNcmTrellisB[pp.x], kNcmTrellisB[pp.y]);
+    const uint2 c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu) + ((B >> 4u) & 0x0F0F0F0Fu);
+    const uint2 f = (uint2(t[16u + 2u * r], t[17u + 2u * r]) >> (4u * p)) & 0x0F0F0F0Fu;
+    return c * 3u + (f << 2u);
+  }
+};
+
+template <>
+struct NcmTileSteps<7u> {
+  static inline uint2 at(device const uint* t, uint r, uint p) {
+    return uint2(t[4u * r + p], t[4u * r + p + 2u]);
+  }
+};
+
+// Where lane `lane` stands in an 8x8 simdgroup matrix: it holds (row.x, row.y) and (row.x, row.y + 1).
+inline uint2 ncm_mat_seat(uint lane) {
+  const uint quad = lane >> 2u;
+  return uint2((quad & 4u) + ((lane >> 1u) & 3u), (quad & 2u) * 2u + (lane & 1u) * 2u);
+}
+
+// One row of tiles by 8 * MR packed input rows. acc[i][j] is the matrix of output rows 8 * j.. by
+// input rows 8 * i.., before centre and scale. `pairs` input pairs exist; the last stands in for more.
+// An input row is x_stride wide, which may be more than the 16 * tc columns this matrix has.
+template <uint kCode, int MR>
+inline void ncm_pairs_product(
+    device const uint* tiles, uint tc, uint tw, device const uint4* xp, uint x_stride, uint pairs, uint lane,
+    thread simdgroup_float8x8 (&acc)[MR][2]) {
+  const uint2 seat = ncm_mat_seat(lane);
+  const uint odd = lane & 1u;
+  const uint r = seat.x + 8u * odd;  // this lane opens row r, its neighbour the other half of the tile
+  const uint p = seat.y >> 2u;
+  const uint far = (lane >> 3u) & 1u;  // and of the two tiles, which
+  const half base = half(ncm_tile_centre(kCode) - ((kCode == 5u || kCode == 7u) ? 0.5f : 0.0f));
+  device const uint4* x[MR];
+  for (int i = 0; i < MR; ++i) {
+    x[i] = xp + ulong(min(uint(i) * 4u + (seat.y >> 1u), pairs - 1u)) * ulong(x_stride >> 2u) + ulong(seat.x);
+    for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+  for (uint ct = 0u; ct < tc; ct += 2u) {
+    uint4 xv[MR];
+    for (int i = 0; i < MR; ++i) xv[i] = x[i][ct * 4u];
+    // Four lanes share output rows seat.x and seat.x + 8 of two tiles: each opens one whole row of one
+    // tile, then they trade. A lane needs steps p and p + 2 of all four rows.
+    device const uint* t = tiles + ulong(ct + far) * ulong(tw);
+    uint prev = NcmTileRow<kCode>::group(t, (r + 15u) & 15u);
+    const uint4 q = NcmTileRow<kCode>::values(t, r, prev);
+    const uint2 same = (p == 0u) ? q.xz : q.yw, cross = (p == 0u) ? q.yw : q.xz;
+    const uint2 by1 = simd_shuffle_xor(same, ushort(1));
+    const uint2 by8 = simd_shuffle_xor(cross, ushort(8));
+    const uint2 by9 = simd_shuffle_xor(cross, ushort(9));
+    const uint4 mine = (far == 0u) ? uint4(same, by8) : uint4(by8, same);
+    const uint4 other = (far == 0u) ? uint4(by1, by9) : uint4(by9, by1);
+    const uint4 top = ((odd == 0u) ? mine : other) >> (16u * odd);
+    const uint4 bottom = ((odd == 0u) ? other : mine) >> (16u * odd);
+    const uint4 h0 = (top & 0xFFu) | ((top & 0xFF00u) << 8u) | 0x64006400u;
+    const uint4 h1 = (bottom & 0xFFu) | ((bottom & 0xFF00u) << 8u) | 0x64006400u;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      simdgroup_half8x8 b0, b1;
+      const half2 v0 = as_type<half2>(h0[u]) - base, v1 = as_type<half2>(h1[u]) - base;
+      b0.thread_elements()[0] = v0.x; b0.thread_elements()[1] = v0.y;
+      b1.thread_elements()[0] = v1.x; b1.thread_elements()[1] = v1.y;
+#pragma unroll
+      for (int i = 0; i < MR; ++i) {
+        simdgroup_half8x8 ax;
+        const half2 q = as_type<half2>(xv[i][u]);
+        ax.thread_elements()[0] = q.x; ax.thread_elements()[1] = q.y;
+        simdgroup_multiply_accumulate(acc[i][0], b0, ax, acc[i][0]);
+        simdgroup_multiply_accumulate(acc[i][1], b1, ax, acc[i][1]);
+      }
+    }
+  }
+}
+
+template <uint kCode, int MR>
+inline void ncm_pairs_dense(constant NcmFitq2DenseGemmArgs& a, uint row_tile, int m0, uint lane) {
+  const uint tc = uint(a.K >> 4), tw = ncm_fitq2_expected_tw(uint(a.code_id));
+  const int cnt = min(MR * 8, a.M - m0);
+  simdgroup_float8x8 acc[MR][2];
+  ncm_pairs_product<kCode, MR>(
+      a.tiles + ulong(row_tile) * ulong(tc) * ulong(tw), tc, tw,
+      (device const uint4*)(a.X_rot + ulong(m0) * ulong(a.K)), uint(a.K), uint(cnt + 1) >> 1u, lane, acc);
+  const uint2 seat = ncm_mat_seat(lane);
+  // Code 8's bytes have another centre than code 7's; what the product did not take leaves here.
+  const float rest = ncm_tile_centre(uint(a.code_id)) - (ncm_tile_centre(kCode) - ((kCode == 5u || kCode == 7u) ? 0.5f : 0.0f));
+  for (int i = 0; i < MR; ++i) {
+    for (int e = 0; e < 2; ++e) {
+      const int m = i * 8 + int(seat.y) + e;
+      if (m >= cnt) continue;
+      device float* y = a.Y + ulong(m0 + m) * ulong(a.N) + ulong(row_tile * 16u + seat.x);
+      for (int j = 0; j < 2; ++j) {
+        const float v = (acc[i][j].thread_elements()[e] - rest * a.X_sum[m0 + m]) * a.s_eff[row_tile * 16u + uint(j) * 8u + seat.x];
+        y[j * 8] = (a.add_residual != 0) ? (y[j * 8] + v) : v;
+      }
+    }
+  }
+}
+
+template <uint kCode>
+inline void ncm_pairs_dense_rows(constant NcmFitq2DenseGemmArgs& a, uint row_tile, int m0, uint lane) {
+  const int left = a.M - m0;
+  if (left > 32) ncm_pairs_dense<kCode, 8>(a, row_tile, m0, lane);
+  else if (left > 16) ncm_pairs_dense<kCode, 4>(a, row_tile, m0, lane);
+  else if (left > 8) ncm_pairs_dense<kCode, 2>(a, row_tile, m0, lane);
+  else ncm_pairs_dense<kCode, 1>(a, row_tile, m0, lane);
+}
+
+// X_rot packed by k_ncm_fitq2_pack_pairs. Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 128 (4 simdgroups).
+kernel void k_ncm_fitq2_dense_pairs(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const uint row_tile = tgid.x * 4u + sg;
+  const int m0 = int(tgid.y) * 64;
+  if (row_tile * 16u >= uint(a.N) || m0 >= a.M) return;
+  if (a.code_id >= 7) ncm_pairs_dense_rows<7u>(a, row_tile, m0, lane);
+  else if (a.code_id == 5) ncm_pairs_dense_rows<5u>(a, row_tile, m0, lane);
+  else if (a.code_id == 6) ncm_pairs_dense_rows<6u>(a, row_tile, m0, lane);
+  else ncm_pairs_dense_rows<3u>(a, row_tile, m0, lane);
+}
+
+template <int MR>
+inline void ncm_pairs_expert(
+    constant NcmFitq2MoeGroupedArgs& a, NcmFm2eEntry ent, int eid, int t0, int cnt, uint row_tile, uint lane) {
+  const uint tc = ent.cols >> 4u;
+  device const uchar* ftq = a.fm2e_blob + ent.byte_offset;
+  const ulong tiles_bytes = ulong(ent.rows >> 4u) * ulong(tc) * 112ul;
+  device const float* s_eff = (device const float*)(ftq + ((32ul + tiles_bytes + 31ul) & ~31ul));
+  simdgroup_float8x8 acc[MR][2];
+  ncm_pairs_product<3u, MR>(
+      (device const uint*)(ftq + 32u) + ulong(row_tile) * ulong(tc) * 28ul, tc, 28u,
+      (device const uint4*)(a.X_rot + ulong(t0 + eid) * ulong(a.K_stride)), uint(a.K_stride), uint(cnt + 1) >> 1u, lane, acc);
+  const uint2 seat = ncm_mat_seat(lane);
+  const bool is_w1 = a.clamp_scale > 0.0f;
+  const float inv_c = is_w1 ? (1.0f / a.clamp_scale) : 0.0f;
+  for (int i = 0; i < MR; ++i) {
+    for (int e = 0; e < 2; ++e) {
+      const int m = i * 8 + int(seat.y) + e;
+      if (m >= cnt) continue;
+      const ulong at = (ulong(a.g_m[t0 + m]) * ulong(a.top_k) + ulong(a.g_slot[t0 + m])) * ulong(a.N_stride);
+      for (uint j = 0u; j < 2u; ++j) {
+        const uint n = row_tile * 16u + j * 8u + seat.x;
+        const float y = acc[i][j].thread_elements()[e] * s_eff[n];
+        if (is_w1) a.act_out[at + ulong(n)] = (n < ent.live_dim) ? ncm_fitq2_w1_out(y, a.raw_out, a.clamp_scale, inv_c) : 0.0h;
+        else a.lat_partial[at + ulong(n)] = y * a.g_w[t0 + m];
+      }
+    }
+  }
+}
+
+// Routed fq3p5 experts, W1 or W2, for many pairs. X_rot packed by k_ncm_fitq2_pack_pairs.
+// Grid: (ceil(N_stride / 64), E, 1), Block: 128 (4 simdgroups, one row of tiles each).
+kernel void k_ncm_fitq2_moe_pairs(
+    constant NcmFitq2MoeGroupedArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int eid = int(tgid.y);
+  const int t0 = a.g_off[eid], t1 = a.g_off[eid + 1];
+  if (t0 >= t1) return;
+  const NcmFm2eEntry ent = ((device const NcmFm2eEntry*)(a.fm2e_blob + 16u))[eid];
+  const uint row_tile = tgid.x * 4u + sg;
+  if (row_tile * 16u >= ent.rows) {
+    // Rows this expert does not have: W1's readers find zeros there.
+    const uint n = row_tile * 16u + lane;
+    if (a.clamp_scale > 0.0f && lane < 16u && n < uint(a.N_stride)) {
+      for (int t = t0; t < t1; ++t) {
+        a.act_out[(ulong(a.g_m[t]) * ulong(a.top_k) + ulong(a.g_slot[t])) * ulong(a.N_stride) + ulong(n)] = 0.0h;
+      }
+    }
+    return;
+  }
+  for (int t = t0; t < t1; t += 64) {
+    const int cnt = min(64, t1 - t);
+    switch ((cnt + 7) >> 3) {
+      case 1: ncm_pairs_expert<1>(a, ent, eid, t, cnt, row_tile, lane); break;
+      case 2: ncm_pairs_expert<2>(a, ent, eid, t, cnt, row_tile, lane); break;
+      case 3: ncm_pairs_expert<3>(a, ent, eid, t, cnt, row_tile, lane); break;
+      case 4: ncm_pairs_expert<4>(a, ent, eid, t, cnt, row_tile, lane); break;
+      case 5: ncm_pairs_expert<5>(a, ent, eid, t, cnt, row_tile, lane); break;
+      case 6: ncm_pairs_expert<6>(a, ent, eid, t, cnt, row_tile, lane); break;
+      case 7: ncm_pairs_expert<7>(a, ent, eid, t, cnt, row_tile, lane); break;
+      default: ncm_pairs_expert<8>(a, ent, eid, t, cnt, row_tile, lane); break;
+    }
+  }
+}
