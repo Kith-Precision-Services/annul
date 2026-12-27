@@ -7435,6 +7435,8 @@ __device__ __forceinline__ void nc_mqa256_prefill_fa2_impl(
           sAlpha[q][h] = 1.0f;
         }
       }
+      // The next query's scores go into the same sS: not before this one's are summed.
+      __syncthreads();
     }
     __syncthreads();
 
