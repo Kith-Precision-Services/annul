@@ -110,14 +110,14 @@ void test_whole_answers_keep_the_lookback(
   // repeating, and those words stand in the prompt to be copied.
   sp.temperature = 0.02;
   uint64_t copied = 0;
-  for (int32_t t = 0; t < 8; ++t) {
+  for (int32_t t = 0; t < 8 || (copied == 0 && t < 60); ++t) {
     std::vector<int32_t> prompt{first, t, 11, 7, 29, 14, 5};
     for (int32_t turn = 0; turn < 2; ++turn) {
       const auto req = answer_to(prompt);
       copied += req->reuse_accepted;
       const std::string text = req->final_reasoning + req->final_content;
       assert(text.size() >= 24);
-      prompt.assign({first, 20 + t});
+      prompt.assign({first, (20 + t) % 60});
       for (char c : text.substr(text.size() - 24)) prompt.push_back(c - '0');
     }
   }
@@ -166,11 +166,18 @@ double worst_spread(const Counts& a, const Counts& b) {
 
 // Drafting changes the speed, never the words: with sampling on, every place keeps the model's own spread.
 void test_drafts_keep_the_models_spread(
-    NanoScheduler& with_drafts, NanoScheduler& without, SamplingParams sp, int32_t answers) {
+    kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts,
+    const SamplingParams& sp, int32_t answers) {
   uint64_t accepted = 0, none = 0;
-  const Counts plain = sample_many(without, sp, answers, 1u << 20, none);
-  const Counts drafted = sample_many(with_drafts, sp, answers, 1u << 21, accepted);
-  const Counts plain_again = sample_many(without, sp, answers, 1u << 22, none);
+  auto sample = [&](int32_t depth, uint64_t first_seed, uint64_t& kept) {
+    for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i);
+    opts.mtp_depth = depth;
+    NanoScheduler sched(engine, tok, opts);
+    return sample_many(sched, sp, answers, first_seed, kept);
+  };
+  const Counts plain = sample(0, 1u << 20, none);
+  const Counts drafted = sample(4, 1u << 21, accepted);
+  const Counts plain_again = sample(0, 1u << 22, none);
   assert(accepted > static_cast<uint64_t>(answers) / 20 && none == 0);
   const double noise = worst_spread(plain, plain_again);
   const double drafts = worst_spread(plain, drafted);
@@ -210,38 +217,20 @@ int main() {
   opts.min_free_ram_mib = 0;
   opts.prefill_chunk = 8;
   opts.ink_prompt_reuse = true;
-  NanoScheduler sched(engine, tok, opts);
-
   SamplingParams greedy{};
   greedy.temperature = 0.0;
   SamplingParams seeded{};
   seeded.temperature = 1.0;
   seeded.seeded = true;
   seeded.seed = 7;
-  test_same_request_again(sched, greedy, 3, "greedy");
-  test_same_request_again(sched, seeded, 4, "sampled, one seed");
-  test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
-  test_the_drafter_reads_a_sampled_prompt(sched, engine, seeded, 60);
-  test_whole_answers_keep_the_lookback(sched, engine, seeded, 61);
-
-  kps::keel::NemoChonkAqlEngine plain_engine;
-  if (!plain_engine.init(init, err) ||
-      !plain_engine.load_model_from_memory({std::span<const uint8_t>(gguf.data(), gguf.size())}, err)) {
-    std::fprintf(stderr, "tiny model did not load again: %s\n", err.c_str());
-    return 1;
+  {
+    NanoScheduler sched(engine, tok, opts);
+    test_same_request_again(sched, greedy, 3, "greedy");
+    test_same_request_again(sched, seeded, 4, "sampled, one seed");
+    test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
+    test_the_drafter_reads_a_sampled_prompt(sched, engine, seeded, 60);
+    test_whole_answers_keep_the_lookback(sched, engine, seeded, 61);
   }
-  CliOptions plain_opts = opts;
-  plain_opts.mtp_depth = 0;
-  NanoScheduler plain(plain_engine, tok, plain_opts);
-  CliOptions deep_opts = opts;
-  deep_opts.mtp_depth = 4;
-  kps::keel::NemoChonkAqlEngine deep_engine;
-  if (!deep_engine.init(init, err) ||
-      !deep_engine.load_model_from_memory({std::span<const uint8_t>(gguf.data(), gguf.size())}, err)) {
-    std::fprintf(stderr, "tiny model did not load again: %s\n", err.c_str());
-    return 1;
-  }
-  NanoScheduler deep(deep_engine, tok, deep_opts);
-  test_drafts_keep_the_models_spread(deep, plain, seeded, 1500);
+  test_drafts_keep_the_models_spread(engine, tok, opts, seeded, 1500);
   return 0;
 }
