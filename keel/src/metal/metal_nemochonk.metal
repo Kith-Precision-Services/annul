@@ -8123,3 +8123,145 @@ kernel void k_ncm_fitq2_moe_pairs(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// 18. The sparse attention's search as a matrix product: every new row's query heads against the keys
+//     of the whole text. A simdgroup opens 16 keys once and multiplies them with 64 head rows (8 rows of
+//     8 heads, or 16 of 4), all in registers, in 32 bits. It chooses what k_ncm_dsa_indexer_scores_tile
+//     chooses; only the order of the sums differs.
+// ---------------------------------------------------------------------------
+
+struct NcmDsaPackArgs {
+  device const float* Q;    // [M, n_heads, 128]
+  device float4*      out;  // a pair of heads is 64 of these
+  int                 M;
+  int                 n_heads;
+};
+
+// Two heads side by side, and in every 32 columns c, c + 8, c + 16, c + 24 together: the order in which
+// k_ncm_dsa_scores_mat's lanes read. Grid: (M, 1, 1), Block: 256.
+kernel void k_ncm_dsa_pack_q(
+    constant NcmDsaPackArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  if (int(tgid.x) >= a.M || int(tid >> 5u) * 2 >= a.n_heads) return;
+  const uint pair = tid >> 5u, part = tid & 31u;
+  const uint col = (part >> 3u) * 32u + (part & 7u);
+  device const float* q = a.Q + (ulong(tgid.x) * ulong(a.n_heads) + ulong(2u * pair)) * 128ul + ulong(col);
+  device float4* out = a.out + (ulong(tgid.x) * ulong(a.n_heads / 2) + ulong(pair)) * 64ul + ulong(part * 2u);
+  out[0] = float4(q[0], q[128], q[8], q[136]);
+  out[1] = float4(q[16], q[144], q[24], q[152]);
+}
+
+// kFrags: how many times 8 head rows at once.
+template <bool kTq4, int kHeads, int kFrags>
+inline void ncm_dsa_scores_mat(constant NcmDsaScoresTileArgs& a, uint3 tgid, uint lane, uint sg) {
+  constexpr int kRowsPerFrag = 8 / kHeads;       // new rows in one of them
+  const int m0 = int(tgid.y) * kFrags * kRowsPerFrag;
+  if (m0 >= a.M) return;
+  const uint2 seat = ncm_mat_seat(lane);         // (key, first of two head rows)
+  const int in_frag = (kHeads == 8) ? 0 : int(seat.y >> 2u);  // which of a frag's rows this lane holds
+  const int head = int(seat.y) & (kHeads - 1);
+  device const float4* q[kFrags];
+  float2 w[kFrags];
+  for (int i = 0; i < kFrags; ++i) {
+    const int m = min(m0 + i * kRowsPerFrag + in_frag, a.M - 1);
+    device const float4* packed = (device const float4*)a.Q_idx;
+    q[i] = packed + (ulong(m) * ulong(kHeads / 2) + ulong(head >> 1)) * 64ul + ulong(seat.x * 2u);
+    w[i] = float2(a.W_idx[m * kHeads + head], a.W_idx[m * kHeads + head + 1]) * a.w_scale;
+  }
+  const int max_kv = min(a.kv_stride, a.pos_start + min(m0 + kFrags * kRowsPerFrag, a.M));
+  const int step = a.n_groups * 4 * 16;
+  for (int t0 = (int(tgid.x) * 4 + int(sg)) * 16; t0 < max_kv; t0 += step) {
+    // A chunk of pages holds a multiple of 16 rows, so these 16 keys lie together.
+    device const uchar* keys = kTq4
+        ? (device const uchar*)ncm_paged_idx_k_ptr_tq4(
+              a.chunk_ptrs, a.dsa_idx_k_idx, a.idx_base_off, a.idx_half_bytes, a.chunk_shift, a.chunk_mask, t0)
+        : (device const uchar*)ncm_paged_idx_k_ptr_ex(
+              a.chunk_ptrs, a.dsa_idx_k_idx, a.idx_base_off, a.idx_half_bytes, a.chunk_shift, a.chunk_mask, t0);
+    const uint row_bytes = kTq4 ? uint(kNcmTq4IdxKRowBytes) : 256u;
+    device const uchar* k0 = keys + seat.x * row_bytes;
+    device const uchar* k1 = k0 + 8u * row_bytes;
+    simdgroup_float8x8 acc[kFrags][2];
+    for (int i = 0; i < kFrags; ++i) {
+      for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (uint g = 0u; g < 4u; ++g) {  // 32 columns each
+      float4 qv[kFrags][2];
+      for (int i = 0; i < kFrags; ++i) {
+        qv[i][0] = q[i][g * 16u];
+        qv[i][1] = q[i][g * 16u + 1u];
+      }
+#pragma unroll
+      for (uint u = 0u; u < 4u; ++u) {
+        simdgroup_float8x8 b0, b1;
+        const uint c = g * 32u + u * 8u + seat.y;
+        float2 v0, v1;
+        if (kTq4) {
+          const uint n0 = uint(k0[c >> 1u]), n1 = uint(k1[c >> 1u]);
+          v0 = float2(tq_tq4_centroid(n0 & 15u), tq_tq4_centroid(n0 >> 4u));
+          v1 = float2(tq_tq4_centroid(n1 & 15u), tq_tq4_centroid(n1 >> 4u));
+        } else {
+          v0 = float2(((device const half2*)k0)[c >> 1u]);
+          v1 = float2(((device const half2*)k1)[c >> 1u]);
+        }
+        b0.thread_elements()[0] = v0.x; b0.thread_elements()[1] = v0.y;
+        b1.thread_elements()[0] = v1.x; b1.thread_elements()[1] = v1.y;
+#pragma unroll
+        for (int i = 0; i < kFrags; ++i) {
+          simdgroup_float8x8 x;
+          const float2 e = (u & 1u) ? qv[i][u >> 1u].zw : qv[i][u >> 1u].xy;
+          x.thread_elements()[0] = e.x; x.thread_elements()[1] = e.y;
+          simdgroup_multiply_accumulate(acc[i][0], b0, x, acc[i][0]);
+          simdgroup_multiply_accumulate(acc[i][1], b1, x, acc[i][1]);
+        }
+      }
+    }
+    const float alpha0 = kTq4 ? f16_to_f32(*(device const ushort*)(k0 + 64)) : 1.0f;
+    const float alpha1 = kTq4 ? f16_to_f32(*(device const ushort*)(k1 + 64)) : 1.0f;
+    for (int i = 0; i < kFrags; ++i) {
+      const float2 d0 = float2(acc[i][0].thread_elements()[0], acc[i][0].thread_elements()[1]) * alpha0;
+      const float2 d1 = float2(acc[i][1].thread_elements()[0], acc[i][1].thread_elements()[1]) * alpha1;
+      float2 total = float2(dot(max(d0, 0.0f), w[i]), dot(max(d1, 0.0f), w[i]));
+      total += simd_shuffle_xor(total, ushort(1));
+      if (kHeads == 8) total += simd_shuffle_xor(total, ushort(8));
+      const int m = m0 + i * kRowsPerFrag + in_frag;
+      if (head != 0 || m >= a.M) continue;
+      device float* row = a.scores_out + ulong(m) * ulong(a.kv_stride);
+      for (int j = 0; j < 2; ++j) {
+        const int t = t0 + j * 8 + int(seat.x);
+        if (t >= a.kv_stride) continue;
+        row[t] = ncm_tree_allowed(t, a.pos_start + m + 1, m, a.ancestry_mask, a.tree_base_pos) ? total[j] : -1e30f;
+      }
+    }
+  }
+}
+
+template <bool kTq4, int kHeads>
+inline void ncm_dsa_scores_mat_rows(constant NcmDsaScoresTileArgs& a, uint3 tgid, uint lane, uint sg) {
+  const int head_rows = a.M * kHeads;
+  if (head_rows <= 8) ncm_dsa_scores_mat<kTq4, kHeads, 1>(a, tgid, lane, sg);
+  else if (head_rows <= 16) ncm_dsa_scores_mat<kTq4, kHeads, 2>(a, tgid, lane, sg);
+  else if (head_rows <= 32) ncm_dsa_scores_mat<kTq4, kHeads, 4>(a, tgid, lane, sg);
+  else ncm_dsa_scores_mat<kTq4, kHeads, 8>(a, tgid, lane, sg);
+}
+
+// Q_idx packed by k_ncm_dsa_pack_q, 4 or 8 heads. Grid: (n_groups, ceil(M * n_heads / 64), 1),
+// Block: 128 (4 simdgroups).
+kernel void k_ncm_dsa_scores_mat(
+    constant NcmDsaScoresTileArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  if (a.n_heads == 8) ncm_dsa_scores_mat_rows<false, 8>(a, tgid, lane, sg);
+  else if (a.n_heads == 4) ncm_dsa_scores_mat_rows<false, 4>(a, tgid, lane, sg);
+}
+
+kernel void k_ncm_dsa_scores_mat_tq4(
+    constant NcmDsaScoresTileArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  if (a.n_heads == 8) ncm_dsa_scores_mat_rows<true, 8>(a, tgid, lane, sg);
+  else if (a.n_heads == 4) ncm_dsa_scores_mat_rows<true, 4>(a, tgid, lane, sg);
+}

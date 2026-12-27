@@ -10870,6 +10870,9 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m8 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m64 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_tile = nullptr;
+    const catalyst_metal::MetalKernelInfo* dsa_pack_q = nullptr;
+    const catalyst_metal::MetalKernelInfo* dsa_scores_mat = nullptr;
+    const catalyst_metal::MetalKernelInfo* dsa_scores_mat_tq4 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_split = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_split2 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_split4 = nullptr;
@@ -11038,6 +11041,9 @@ class NemoChonkAqlEngine {
     mk_.fitq2_dense_tile = metal_mod_.find("k_ncm_fitq2_dense_tile");
     mk_.fitq2_dense_slice = metal_mod_.find("k_ncm_fitq2_dense_slice");
     mk_.fitq2_moe_tile = metal_mod_.find("k_ncm_fitq2_moe_tile");
+    mk_.dsa_pack_q = metal_mod_.find("k_ncm_dsa_pack_q");
+    mk_.dsa_scores_mat = metal_mod_.find("k_ncm_dsa_scores_mat");
+    mk_.dsa_scores_mat_tq4 = metal_mod_.find("k_ncm_dsa_scores_mat_tq4");
     mk_.fitq2_moe_split = metal_mod_.find("k_ncm_fitq2_moe_split");
     mk_.fitq2_dense_split2 = metal_mod_.find("k_ncm_fitq2_dense_split2");
     mk_.fitq2_dense_split4 = metal_mod_.find("k_ncm_fitq2_dense_split4");
@@ -11441,7 +11447,7 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  static constexpr size_t kMetalMaxIdxScoresBytes = 64ull << 20;
+  static constexpr size_t kMetalMaxIdxScoresBytes = 512ull << 20;  // 128 rows of a 1M text
 
   // The attention kernels hold 16 heads a threadgroup (ncm_head_band in metal_nemochonk.metal).
   [[nodiscard]] uint32_t mqa_head_bands() const noexcept {
@@ -11757,6 +11763,7 @@ class NemoChonkAqlEngine {
     carve(M * D * sizeof(float), sc_.idx_qnorm_off);
     carve(M * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float), sc_.idx_q_off);
     carve(M * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float), sc_.idx_q_rot_off);
+    carve(M * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float), sc_.idx_q_pack_off);
     carve(M * static_cast<size_t>(arch_.dsa_head_dim) * sizeof(float), sc_.idx_k_off);
     carve(M * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float), sc_.idx_w_off);
     carve(M * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t), sc_.idx_topk_off);
@@ -12552,6 +12559,63 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  // How many rows the search scores at once over a text of kv_len tokens.
+  [[nodiscard]] static int32_t dsa_band_rows(int32_t rows, int32_t kv_len) noexcept {
+    const size_t row_bytes = static_cast<size_t>(kv_len) * sizeof(float);
+    return std::max<int32_t>(1, std::min({rows, int32_t{kMetalMaxTopkTileRows},
+                                          static_cast<int32_t>(kMetalMaxIdxScoresBytes / row_bytes)}));
+  }
+
+  // For each of `rows` query rows, the dsa_topk places of the text its search heads score highest, in
+  // sc_.idx_topk_off. Row 0 sees `first_len` tokens, each further row one more if `growing`.
+  bool emit_metal_dsa_places(catalyst_metal::MetalBurstBuilder& burst, const MetalSlotState& sl, const DevBlock& db,
+                             int32_t rows, int32_t first_len, bool growing, uint64_t tree_va, int32_t tree_base,
+                             std::string& err) {
+    auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+    const bool tq4 = idx_k_is_tq4();
+    const int32_t heads = arch_.dsa_n_heads;
+    const size_t q_row = static_cast<size_t>(heads) * static_cast<size_t>(arch_.dsa_head_dim) * sizeof(float);
+    const float w_scale = 1.0f / std::sqrt(static_cast<float>(arch_.dsa_head_dim * heads));
+    const auto* mat = tq4 ? mk_.dsa_scores_mat_tq4 : mk_.dsa_scores_mat;
+    const bool by_mat = mat && mk_.dsa_pack_q && arch_.dsa_head_dim == 128 && (heads == 4 || heads == 8);
+    uint64_t q_va = sc_va(tq4 ? sc_.idx_q_rot_off : sc_.idx_q_off);
+    if (by_mat) {
+      if (!burst.push_args(*mk_.dsa_pack_q, static_cast<uint32_t>(rows), 1u, 1u, 256u, 1u, 1u, true, err,
+                           q_va, sc_va(sc_.idx_q_pack_off), rows, heads)) {
+        return false;
+      }
+      q_va = sc_va(sc_.idx_q_pack_off);
+    }
+    const auto* scores = by_mat ? mat : (tq4 ? mk_.dsa_scores_tile_tq4 : mk_.dsa_scores_tile);
+    // Of the text a group takes 64 tokens in turn, or 8; of the rows as many as make 64 heads, or 32.
+    const int32_t group_keys = by_mat ? 64 : 8;
+    const int32_t group_rows = std::max<int32_t>(1, (by_mat ? 64 : 32) / heads);
+    const int32_t band = dsa_band_rows(rows, first_len + (growing ? rows - 1 : 0));
+    for (int32_t at = 0; at < rows; at += band) {
+      const int32_t n = std::min(band, rows - at);
+      const int32_t see = first_len + (growing ? at : 0);  // tokens the band's first row sees
+      const int32_t kv = growing ? see + n - 1 : see;      // and its last
+      const uint32_t groups = std::min<uint32_t>(1024u, static_cast<uint32_t>((kv + group_keys - 1) / group_keys));
+      const size_t o = static_cast<size_t>(at);
+      const uint64_t lens_va = sc_va(sc_.dsa_topk_seq_lens_off) + o * sizeof(int32_t);
+      if (!burst.push_args(*scores, groups, static_cast<uint32_t>((n + group_rows - 1) / group_rows), 1u,
+                           by_mat ? 128u : 256u, 1u, 1u, true, err, q_va + o * q_row,
+                           sc_va(sc_.idx_w_off) + o * static_cast<size_t>(heads) * sizeof(float),
+                           sl.chunk_ptrs_buf.gpu_addr, m_idx_scores_buf_.gpu_addr,
+                           tree_va ? tree_va + o * sizeof(uint32_t) : uint64_t{0}, db.dsa_idx_k_idx, m_idx_base_off_,
+                           m_idx_half_bytes_, m_kv_chunk_shift_, m_kv_chunk_mask_, n, see - 1, tree_base, kv, w_scale,
+                           static_cast<int32_t>(groups), heads) ||
+          !emit_metal_gpu_topk(burst, lens_va, n, kv, err) ||
+          !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(n), 1u, 256u, 1u, 1u, true, err,
+                           m_idx_scores_buf_.gpu_addr, lens_va, sc_va(sc_.dsa_topk_state_off),
+                           sc_va(sc_.idx_topk_off) + o * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t),
+                           kv, arch_.dsa_topk)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool forward_trunk_chunk_metal_impl(
       std::span<const int32_t> tokens,
       int32_t n_logit_rows,
@@ -12630,10 +12694,7 @@ class NemoChonkAqlEngine {
       if (pos0 + M > arch_.dsa_topk) {
         const int32_t kv_stride = pos0 + M;
         const size_t row_bytes = static_cast<size_t>(kv_stride) * sizeof(float);
-        const int32_t tile_rows = std::max<int32_t>(
-            1, std::min<int32_t>(M, std::min<int32_t>(kMetalMaxTopkTileRows,
-                                                      static_cast<int32_t>(kMetalMaxIdxScoresBytes / row_bytes))));
-        if (!ensure_idx_scores_backed_metal(static_cast<size_t>(tile_rows) * row_bytes, err)) return false;
+        if (!ensure_idx_scores_backed_metal(static_cast<size_t>(dsa_band_rows(M, kv_stride)) * row_bytes, err)) return false;
         auto* seq_lens = reinterpret_cast<int32_t*>(m_scratch_buf_.host_bytes() + sc_.dsa_topk_seq_lens_off);
         for (int32_t m = 0; m < M; ++m) seq_lens[m] = pos0 + m + 1;
       }
@@ -12991,34 +13052,9 @@ class NemoChonkAqlEngine {
                 return false;
               }
             } else {
-              const auto* sc_tile_ki = idx_tq4 ? mk_.dsa_scores_tile_tq4 : mk_.dsa_scores_tile;
-              const uint64_t am_va = tree_mode ? sc_va(sc_.tree_ancestry_off) : 0ull;
-              const int32_t kv_stride = pos0 + M;
-              const size_t row_bytes = static_cast<size_t>(kv_stride) * sizeof(float);
-              const int32_t tile_rows = std::max<int32_t>(
-                  1, std::min<int32_t>(M, std::min<int32_t>(kMetalMaxTopkTileRows,
-                                                            static_cast<int32_t>(kMetalMaxIdxScoresBytes / row_bytes))));
-              for (int32_t toff = 0; toff < M; toff += tile_rows) {
-                const int32_t nt = std::min(tile_rows, M - toff);
-                const int32_t tile_kv = pos0 + toff + nt;
-                const uint32_t t_groups = std::min<uint32_t>(1024u, static_cast<uint32_t>((tile_kv + 7) / 8));
-                const uint64_t q_tile_va = idx_q_va + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float);
-                const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float);
-                const uint64_t sl_tile_va = sc_va(sc_.dsa_topk_seq_lens_off) + static_cast<size_t>(toff) * sizeof(int32_t);
-                const uint64_t am_tile_va = am_va ? (am_va + static_cast<size_t>(toff) * sizeof(uint32_t)) : 0ull;
-                const uint64_t tk_out_va = sc_va(sc_.idx_topk_off) +
-                                           static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t);
-                if (!burst.push_args(*sc_tile_ki, t_groups, static_cast<uint32_t>((nt + std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim)) - 1) / std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim))), 1u, 256u, 1u, 1u, true, err,
-                                     q_tile_va, w_tile_va, sl.chunk_ptrs_buf.gpu_addr, m_idx_scores_buf_.gpu_addr,
-                                     am_tile_va, db.dsa_idx_k_idx, m_idx_base_off_, m_idx_half_bytes_,
-                                     m_kv_chunk_shift_, m_kv_chunk_mask_,
-                                     nt, pos0 + toff, pos0, tile_kv, w_scale, static_cast<int32_t>(t_groups), arch_.dsa_n_heads) ||
-                    !emit_metal_gpu_topk(burst, sl_tile_va, nt, tile_kv, err) ||
-                    !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(nt), 1u, 256u, 1u, 1u, true, err,
-                                     m_idx_scores_buf_.gpu_addr, sl_tile_va, sc_va(sc_.dsa_topk_state_off),
-                                     tk_out_va, tile_kv, arch_.dsa_topk)) {
-                  return false;
-                }
+              if (!emit_metal_dsa_places(burst, sl, db, M, pos0 + 1, /*growing=*/true,
+                                         tree_mode ? sc_va(sc_.tree_ancestry_off) : 0ull, pos0, err)) {
+                return false;
               }
             }
             topk_va = sc_va(sc_.idx_topk_off);
@@ -13670,10 +13706,7 @@ class NemoChonkAqlEngine {
     }
     if (base_pos > arch_.dsa_topk) {
       const size_t row_bytes = static_cast<size_t>(base_pos) * sizeof(float);
-      const int32_t tile_rows = std::max<int32_t>(
-          1, std::min<int32_t>(B, std::min<int32_t>(kMetalMaxTopkTileRows,
-                                                    static_cast<int32_t>(kMetalMaxIdxScoresBytes / row_bytes))));
-      if (!ensure_idx_scores_backed_metal(static_cast<size_t>(tile_rows) * row_bytes, err)) return false;
+      if (!ensure_idx_scores_backed_metal(static_cast<size_t>(dsa_band_rows(B, base_pos)) * row_bytes, err)) return false;
       auto* seq_lens = reinterpret_cast<int32_t*>(m_scratch_buf_.host_bytes() + sc_.dsa_topk_seq_lens_off);
       for (int32_t m = 0; m < B; ++m) seq_lens[m] = base_pos;
     }
@@ -13788,31 +13821,7 @@ class NemoChonkAqlEngine {
             }
           }
           const uint64_t idx_q_va = idx_tq4 ? sc_va(sc_.idx_q_rot_off) : sc_va(sc_.idx_q_off);
-          const auto* sc_tile_ki = idx_tq4 ? mk_.dsa_scores_tile_tq4 : mk_.dsa_scores_tile;
-          const size_t row_bytes = static_cast<size_t>(base_pos) * sizeof(float);
-          const int32_t tile_rows = std::max<int32_t>(
-              1, std::min<int32_t>(B, std::min<int32_t>(kMetalMaxTopkTileRows,
-                                                        static_cast<int32_t>(kMetalMaxIdxScoresBytes / row_bytes))));
-          for (int32_t toff = 0; toff < B; toff += tile_rows) {
-            const int32_t nt = std::min(tile_rows, B - toff);
-            const uint32_t t_groups = std::min<uint32_t>(1024u, static_cast<uint32_t>((base_pos + 7) / 8));
-            const uint64_t q_tile_va = idx_q_va + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads * arch_.dsa_head_dim) * sizeof(float);
-            const uint64_t w_tile_va = sc_va(sc_.idx_w_off) + static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float);
-            const uint64_t sl_tile_va = sc_va(sc_.dsa_topk_seq_lens_off) + static_cast<size_t>(toff) * sizeof(int32_t);
-            const uint64_t tk_out_va = sc_va(sc_.idx_topk_off) +
-                                       static_cast<size_t>(toff) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t);
-            if (!burst.push_args(*sc_tile_ki, t_groups, static_cast<uint32_t>((nt + std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim)) - 1) / std::max<int32_t>(1, 4096 / (arch_.dsa_n_heads * arch_.dsa_head_dim))), 1u, 256u, 1u, 1u, true, err,
-                                 q_tile_va, w_tile_va, sl.chunk_ptrs_buf.gpu_addr, m_idx_scores_buf_.gpu_addr,
-                                 0ull, db.dsa_idx_k_idx, m_idx_base_off_, m_idx_half_bytes_,
-                                 m_kv_chunk_shift_, m_kv_chunk_mask_,
-                                 nt, base_pos - 1, base_pos, base_pos, w_scale, static_cast<int32_t>(t_groups), arch_.dsa_n_heads) ||
-                !emit_metal_gpu_topk(burst, sl_tile_va, nt, base_pos, err) ||
-                !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(nt), 1u, 256u, 1u, 1u, true, err,
-                                 m_idx_scores_buf_.gpu_addr, sl_tile_va, sc_va(sc_.dsa_topk_state_off),
-                                 tk_out_va, base_pos, arch_.dsa_topk)) {
-              return false;
-            }
-          }
+          if (!emit_metal_dsa_places(burst, sl, db, B, base_pos, /*growing=*/false, 0ull, base_pos, err)) return false;
           topk_va = sc_va(sc_.idx_topk_off);
         }
 
@@ -13976,7 +13985,7 @@ class NemoChonkAqlEngine {
     size_t lat_in_off = 0, moe_act_off = 0, moe_lat_part_off = 0, lat_out_off = 0;
     size_t fitq2_rot_off = 0, fitq2_sum_off = 0;
     size_t fitq2_dense_rot_off = 0, fitq2_dense_sum_off = 0, fitq2_dense_out_off = 0, wide_squares_off = 0;
-    size_t fitq2_pack_off = 0, fitq2_dense_pack_off = 0;
+    size_t fitq2_pack_off = 0, fitq2_dense_pack_off = 0, idx_q_pack_off = 0;
     size_t moe_goff_off = 0, moe_gactive_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
     size_t idx_qnorm_off = 0, idx_q_off = 0, idx_q_rot_off = 0, idx_k_off = 0, idx_w_off = 0;
     size_t idx_topk_off = 0;
