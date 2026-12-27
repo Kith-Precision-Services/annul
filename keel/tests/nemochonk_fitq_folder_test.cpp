@@ -422,6 +422,79 @@ void test_refusals() {
   std::printf("  ok  what cannot be served truthfully is refused by name\n");
 }
 
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+// Which pairs of an expert are read together decides how they round, so the sort must keep the order of
+// the text. The threads that place the pairs race; only many pairs over many turns show it.
+void test_pairs_stand_in_the_order_of_the_text() {
+  constexpr int32_t kRows = 256, kPick = 10, kE = 512, kPairs = kRows * kPick;
+  catalyst_metal::MetalDevice dev;
+  catalyst_metal::MetalModule mod;
+  std::string err;
+  assert(dev.init(0, err) && mod.load_default_directory(dev, err));
+  const auto* sort = mod.find("k_ncm_moe_group_sort");
+  assert(sort != nullptr);
+  catalyst_metal::MetalUmaAlloc ids, w, off, row, slot, gw;
+  for (auto* b : {&ids, &w, &row, &slot, &gw}) assert(dev.alloc_shared(kPairs * 4u, *b, err));
+  assert(dev.alloc_shared((kE + 1) * 4u, off, err));
+  auto* id = static_cast<int32_t*>(ids.host_ptr);
+  auto* wt = static_cast<float*>(w.host_ptr);
+  std::mt19937 rng(5u);
+  for (int turn = 0; turn < 64; ++turn) {
+    for (int32_t m = 0; m < kRows; ++m) {
+      const int32_t from = static_cast<int32_t>(rng() % 24u);  // few experts, much shared
+      for (int32_t k = 0; k < kPick; ++k) {
+        id[m * kPick + k] = (from + 7 * k) % 97;
+        wt[m * kPick + k] = static_cast<float>(m * kPick + k);
+      }
+    }
+    catalyst_metal::MetalBurstBuilder burst(dev);
+    assert(burst.begin(err) &&
+           burst.push_args(*sort, 1u, 1u, 1u, 256u, 1u, 1u, true, err, ids.gpu_addr, w.gpu_addr, off.gpu_addr,
+                           row.gpu_addr, slot.gpu_addr, gw.gpu_addr, kRows, kE, kPick) &&
+           burst.submit_and_wait(err));
+    const auto* o = static_cast<const int32_t*>(off.host_ptr);
+    assert(o[0] == 0 && o[kE] == kPairs);
+    for (int32_t e = 0; e < kE; ++e) {
+      for (int32_t i = o[e], before = -1; i < o[e + 1]; ++i) {
+        const int32_t at = static_cast<const int32_t*>(row.host_ptr)[i] * kPick + static_cast<const int32_t*>(slot.host_ptr)[i];
+        assert(id[at] == e && at > before);
+        assert(static_cast<const float*>(gw.host_ptr)[i] == wt[at]);
+        before = at;
+      }
+    }
+  }
+  std::printf("  ok  an expert's pairs stand in the order of the text\n");
+}
+#endif
+
+// One text gives one answer: the same pieces, again and again, to the last bit. The widths fall on each
+// side of every kernel choice, and are wide enough that several pairs share an expert.
+void test_the_same_text_gives_the_same_bits() {
+  TempDir dir;
+  TinyFolder().write(dir.path / "true");
+  NemoChonkInitOptions opts{};
+  opts.max_ctx = 512;
+  opts.max_batch = 128;
+  std::string err;
+  NemoChonkAqlEngine eng;
+  assert(eng.init(opts, err) && eng.load_model((dir.path / "true").string(), err));
+  for (const int32_t width : {1, 4, 7, 16, 28, 60, 128}) {
+    std::vector<std::vector<float>> first;
+    for (int again = 0; again < 8; ++again) {
+      eng.reset_state();
+      for (int32_t at = 0, piece = 0; at + width <= 4 * std::max(width, 32); at += width, ++piece) {
+        std::vector<int32_t> toks(static_cast<size_t>(width)), am;
+        for (int32_t i = 0; i < width; ++i) toks[static_cast<size_t>(i)] = ((at + i) * 37 + (at + i) * (at + i)) % TinyFolder::kVocab;
+        std::vector<float> lg;
+        assert(eng.forward_trunk(toks, 1, am, &lg, err));
+        if (again == 0) first.push_back(lg);
+        else assert(std::memcmp(lg.data(), first[static_cast<size_t>(piece)].data(), lg.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+  std::printf("  ok  the same text gives the same bits, in every width\n");
+}
+
 }  // namespace
 
 int main() {
@@ -429,6 +502,10 @@ int main() {
   test_codes_match_the_reference_reader();
   test_refusals();
   test_backend_walks_as_the_reference_does();
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  test_pairs_stand_in_the_order_of_the_text();
+#endif
+  test_the_same_text_gives_the_same_bits();
   std::printf("PASS\n");
   return 0;
 }

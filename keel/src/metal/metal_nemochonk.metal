@@ -4969,10 +4969,26 @@ kernel void k_ncm_moe_group_sort(
   for (int idx = int(tid); idx < total; idx += 256) {
     const int eid = a.topk_ids[idx];
     if (eid >= 0 && eid < a.E) {
-      const int pos = atomic_fetch_add_explicit(&s_pos[eid], 1, memory_order_relaxed);
-      a.g_m[pos] = idx / a.top_k;
-      a.g_slot[pos] = idx % a.top_k;
-      a.g_w[pos] = a.topk_w[idx];
+      a.g_m[atomic_fetch_add_explicit(&s_pos[eid], 1, memory_order_relaxed)] = idx;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  // Threads arrive in any order, and the order decides which pairs are read together and so how they
+  // round. Put each expert's pairs in the order of the text; they arrive nearly so.
+  for (int e = int(tid); e < a.E; e += 256) {
+    const int end = atomic_load_explicit(&s_pos[e], memory_order_relaxed);
+    const int begin = end - atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
+    for (int i = begin + 1; i < end; ++i) {
+      const int idx = a.g_m[i];
+      int j = i;
+      for (; j > begin && a.g_m[j - 1] > idx; --j) a.g_m[j] = a.g_m[j - 1];
+      a.g_m[j] = idx;
+    }
+    for (int i = begin; i < end; ++i) {
+      const int idx = a.g_m[i];
+      a.g_m[i] = idx / a.top_k;
+      a.g_slot[i] = idx % a.top_k;
+      a.g_w[i] = a.topk_w[idx];
     }
   }
 }
