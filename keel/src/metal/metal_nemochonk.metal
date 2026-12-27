@@ -7564,3 +7564,143 @@ kernel void k_ncm_fitq2_dense_slice(
   else if (a.code_id == 6) ncm_dense_slice_rows<6u>(a, w, x, n0, tw, tid, lane);
   else ncm_dense_slice_rows<3u>(a, w, x, n0, tw, tid, lane);
 }
+
+// ---------------------------------------------------------------------------
+// 16. The small steps of a two-sided FITQ2 trunk, spread over the device.
+// ---------------------------------------------------------------------------
+
+struct NcmWideStepArgs {
+  device float*       streams;   // [M, S, D]
+  device const float* upd1;      // [M, D]; null: only read
+  device const float* upd2;      // [M, D], optional
+  device const float* write_w;
+  device const float* mix_mat;
+  device const float* read_w1;
+  device const float* read_w2;   // optional second read
+  device float*       out1;      // [M, D] read, not yet normalized
+  device float*       out2;
+  device float*       squares;   // [M, groups, 2] sums of squares of out1 and out2, a group each
+  int                 M;
+  int                 D;
+  int                 num_streams;
+};
+
+// Residual write and next read. Grid: (ceil(D / 256), M, 1), Block: 256.
+kernel void k_ncm_wide_step(
+    constant NcmWideStepArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.y);
+  const int c = int(tgid.x) * 256 + int(tid);
+  if (m >= a.M) return;
+  float v1 = 0.0f, v2 = 0.0f;
+  if (c < a.D) {
+    const ulong at = ulong(m) * ulong(a.D) + ulong(c);
+    float u = 0.0f;
+    if (a.upd1) u = a.upd1[at] + (a.upd2 ? a.upd2[at] : 0.0f);
+    device float* base = a.streams + ulong(m) * ulong(a.num_streams) * ulong(a.D) + ulong(c);
+    for (int s = 0; s < a.num_streams; ++s) {
+      device float* p = base + ulong(s) * ulong(a.D);
+      float xs = *p;
+      if (a.upd1) {
+        xs = fma(a.write_w[s], u, xs * a.mix_mat[s * a.num_streams + s]);
+        *p = xs;
+      }
+      v1 = fma(a.read_w1[s], xs, v1);
+      if (a.read_w2) v2 = fma(a.read_w2[s], xs, v2);
+    }
+    a.out1[at] = v1;
+    if (a.read_w2) a.out2[at] = v2;
+  }
+  threadgroup float2 part[8];
+  const float2 mine = float2(simd_sum(v1 * v1), simd_sum(v2 * v2));
+  if (lane == 0u) part[sg] = mine;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float2 total = float2(0.0f);
+    for (int i = 0; i < 8; ++i) total += part[i];
+    device float* q = a.squares + (ulong(m) * ulong(grid.x) + ulong(tgid.x)) * 2ul;
+    q[0] = total.x;
+    q[1] = total.y;
+  }
+}
+
+struct NcmWideNormArgs {
+  device const float* squares;
+  device const float* rms_w1;
+  device const float* rms_w2;    // optional
+  device float*       out1;
+  device float*       out2;
+  int                 M;
+  int                 D;
+  float               eps;
+};
+
+// The RMS norm of what k_ncm_wide_step read, on the same grid.
+kernel void k_ncm_wide_norm(
+    constant NcmWideNormArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int m = int(tgid.y);
+  const int c = int(tgid.x) * 256 + int(tid);
+  if (m >= a.M || c >= a.D) return;
+  float2 total = float2(0.0f);
+  device const float* q = a.squares + ulong(m) * ulong(grid.x) * 2ul;
+  for (uint g = 0u; g < grid.x; ++g) total += float2(q[2u * g], q[2u * g + 1u]);
+  const float2 inv = rsqrt(total / float(a.D) + a.eps);
+  const ulong at = ulong(m) * ulong(a.D) + ulong(c);
+  a.out1[at] *= inv.x * a.rms_w1[c];
+  if (a.rms_w2) a.out2[at] *= inv.y * a.rms_w2[c];
+}
+
+struct NcmFitq2DenseMidArgs {
+  device const float* Z;          // [M, K] rotated output of the matrix before
+  device const uchar* out_signs;  // that matrix's output signs
+  device const uchar* in_signs;   // the next matrix's input signs
+  device half*        X_rot_out;  // [M, K]
+  device float*       X_sum_out;  // [M]
+  int                 M;
+  int                 K;
+  float               clamp_scale;
+};
+
+// Between a feed-forward's two matrices: undo the first one's output rotation, activate, and rotate
+// into the second one's input basis (k_ncm_fitq2_moe_mid for dense). Grid: (M, 1, 1), Block: 256.
+kernel void k_ncm_fitq2_dense_mid(
+    constant NcmFitq2DenseMidArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+  device const float* z = a.Z + ulong(m) * ulong(a.K);
+  device half* dst = a.X_rot_out + ulong(m) * ulong(a.K);
+  const float inv_c = 1.0f / a.clamp_scale;
+  float sg_sum = 0.0f;
+  for (uint sb = sg; sb < uint(a.K >> 7); sb += 8u) {
+    const uint c0 = sb * 128u + lane * 4u;
+    float4 v = *((device const float4*)(z + c0));
+    ncm_fitq2_had128_sg(v, lane);
+    v = ncm_fitq2_flip4(v, a.out_signs, c0);
+    v = float4(ncm_clamped_relu2(v.x, a.clamp_scale, inv_c), ncm_clamped_relu2(v.y, a.clamp_scale, inv_c),
+               ncm_clamped_relu2(v.z, a.clamp_scale, inv_c), ncm_clamped_relu2(v.w, a.clamp_scale, inv_c));
+    v = ncm_fitq2_flip4(v, a.in_signs, c0);
+    ncm_fitq2_had128_sg(v, lane);
+    const half4 hv = half4(v);
+    *((device half4*)(dst + c0)) = hv;
+    sg_sum += simd_sum((float(hv.x) + float(hv.y)) + (float(hv.z) + float(hv.w)));
+  }
+  threadgroup float s_sums[8];
+  if (lane == 0u) s_sums[sg] = sg_sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float total = 0.0f;
+    for (int i = 0; i < 8; ++i) total += s_sums[i];
+    a.X_sum_out[m] = total;
+  }
+}

@@ -807,16 +807,18 @@ void MetalModule::unload() noexcept {
 // ---------------------------------------------------------------------------
 
 struct MetalBurstBuilder::Impl {
-  explicit Impl(MetalDevice& d) : dev(d) {}
+  Impl(MetalDevice& d, bool side_by_side) : dev(d), overlap(side_by_side || !use_serial_compute_encoder()) {}
 
   MetalDevice& dev;
+  const bool overlap;
   id<MTLCommandBuffer> cb = nil;
   id<MTLComputeCommandEncoder> enc = nil;
   const void* last_pso = nullptr;
   size_t dispatches = 0u;
 };
 
-MetalBurstBuilder::MetalBurstBuilder(MetalDevice& dev) : impl_(std::make_unique<Impl>(dev)) {}
+MetalBurstBuilder::MetalBurstBuilder(MetalDevice& dev, bool side_by_side)
+    : impl_(std::make_unique<Impl>(dev, side_by_side)) {}
 MetalBurstBuilder::~MetalBurstBuilder() { reset(); }
 
 bool MetalBurstBuilder::begin(std::string& err) {
@@ -832,7 +834,7 @@ bool MetalBurstBuilder::begin(std::string& err) {
       err = "Catalyst-Metal: commandBuffer creation failed";
       return false;
     }
-    const bool serial_enc = use_serial_compute_encoder();
+    const bool serial_enc = !impl_->overlap;
     id<MTLComputeCommandEncoder> enc =
         [cb computeCommandEncoderWithDispatchType:(serial_enc ? MTLDispatchTypeSerial
                                                               : MTLDispatchTypeConcurrent)];
@@ -890,7 +892,7 @@ bool MetalBurstBuilder::push(
     return false;
   }
 
-  if (!use_serial_compute_encoder() && barrier && impl_->dispatches > 0u) {
+  if (impl_->overlap && barrier && impl_->dispatches > 0u) {
     [impl_->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
   }
   if (k.pso != impl_->last_pso) {

@@ -228,7 +228,9 @@ class MetalModule {
 
 class MetalBurstBuilder {
  public:
-  explicit MetalBurstBuilder(MetalDevice& dev);
+  // side_by_side: dispatches may overlap, and only one pushed with barrier = true waits for all those
+  // before it. Otherwise each waits for the last, whatever its flag says.
+  explicit MetalBurstBuilder(MetalDevice& dev, bool side_by_side = false);
   ~MetalBurstBuilder();
 
   MetalBurstBuilder(const MetalBurstBuilder&) = delete;
