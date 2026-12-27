@@ -25,6 +25,9 @@ namespace kps::keel::gemma4_cuda {
 class Gemma4CudaRuntime {
  public:
   using Buffer = kps::keel::gemma4_vulkan::VulkanBuffer;
+  using HostPiece = kps::keel::gemma4_vulkan::HostPiece;
+  using CopyPiece = kps::keel::gemma4_vulkan::CopyPiece;
+  using ReadPiece = kps::keel::gemma4_vulkan::ReadPiece;
   using DeviceInfo = kps::keel::gemma4_vulkan::VulkanDeviceInfo;
   using GemmDtype = kps::keel::gemma4_vulkan::GemmDtype;
   using RmsNormMode = kps::keel::gemma4_vulkan::RmsNormMode;
@@ -86,6 +89,8 @@ class Gemma4CudaRuntime {
     k_attn_warp_ = opt("gemma4_attn_fp16_warp_f32");
     k_attn_tc_d256_ = opt("gemma4_attn_fp16_tc_d256_f32");
     k_attn_tc_d512_ = opt("gemma4_attn_fp16_tc_d512_f32");
+    k_attn_rows_d256_ = opt("gemma4_attn_rows_tc_d256_f32");
+    k_attn_rows_d512_ = opt("gemma4_attn_rows_tc_d512_f32");
     k_layout_ops_ = opt("gemma4_layout_ops_f32");
     k_engram_gate_ = opt("gemma4_engram_gate_f32");
     k_engram_v3_gate_ = opt("gemma4_engram_v3_gate_sconv_f32");
@@ -118,6 +123,8 @@ class Gemma4CudaRuntime {
     k_attn_warp_ = nullptr;
     k_attn_tc_d256_ = nullptr;
     k_attn_tc_d512_ = nullptr;
+    k_attn_rows_d256_ = nullptr;
+    k_attn_rows_d512_ = nullptr;
     k_layout_ops_ = nullptr;
     k_engram_gate_ = nullptr;
     k_engram_v3_gate_ = nullptr;
@@ -130,6 +137,9 @@ class Gemma4CudaRuntime {
 
   [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
   [[nodiscard]] bool has_layout_ops() const noexcept { return k_layout_ops_ != nullptr; }
+  [[nodiscard]] bool has_attn_rows() const noexcept {
+    return k_attn_rows_d256_ != nullptr && k_attn_rows_d512_ != nullptr;
+  }
   [[nodiscard]] bool has_engram_gate() const noexcept { return k_engram_gate_ != nullptr; }
   [[nodiscard]] bool has_engram_v3_gate() const noexcept { return k_engram_v3_gate_ != nullptr; }
   [[nodiscard]] bool has_softcap() const noexcept { return k_softcap_ != nullptr; }
@@ -215,6 +225,81 @@ class Gemma4CudaRuntime {
   [[nodiscard]] bool end_and_submit(std::string& err) {
     return initialized_ ? rt_->synchronize(err) : false;
   }
+
+  [[nodiscard]] bool batch_upload(const Buffer& dst, const HostPiece* pieces, size_t n, std::string& err) {
+    // Neighbours in the target go as one transfer; the host bytes are free when this returns.
+    for (size_t i = 0u; i < n;) {
+      batch_host_.clear();
+      const uint64_t start = pieces[i].dst_offset;
+      uint64_t end = start;
+      for (; i < n && pieces[i].dst_offset == end; ++i) {
+        if (!pieces[i].src || dst.offset + end + pieces[i].bytes > dst.size) {
+          err = "Gemma4CudaRuntime: invalid batch upload range";
+          return false;
+        }
+        const auto* src = static_cast<const uint8_t*>(pieces[i].src);
+        batch_host_.insert(batch_host_.end(), src, src + pieces[i].bytes);
+        end += pieces[i].bytes;
+      }
+      if (!upload(dst, batch_host_.data(), end - start, start, err)) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool batch_copy(const Buffer& src, const Buffer& dst, const CopyPiece* pieces, size_t n,
+                                std::string& err) {
+    for (size_t i = 0u; i < n; ++i) {
+      const auto& p = pieces[i];
+      if (src.offset + p.src_offset + p.bytes > src.size || dst.offset + p.dst_offset + p.bytes > dst.size) {
+        err = "Gemma4CudaRuntime: invalid batch copy range";
+        return false;
+      }
+      if (p.bytes > 0u &&
+          !rt_->copy_d2d(reinterpret_cast<void*>(dptr(dst) + p.dst_offset),
+                         reinterpret_cast<const void*>(dptr(src) + p.src_offset), p.bytes, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // One stream runs everything in order, so the read simply takes its turn.
+  [[nodiscard]] bool batch_read(const Buffer& src, const ReadPiece* pieces, size_t n, std::string& err) {
+    for (size_t i = 0u; i < n; ++i) {
+      if (src.offset + pieces[i].src_offset + pieces[i].bytes > src.size) {
+        err = "Gemma4CudaRuntime: invalid batch read range";
+        return false;
+      }
+      if (!rt_->copy_d2h(pieces[i].dst, reinterpret_cast<const void*>(dptr(src) + pieces[i].src_offset),
+                         pieces[i].bytes, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool dispatch_attn_rows(const Buffer& q_f32,
+                                        const Buffer& k_fp16,
+                                        const Buffer& v_fp16,
+                                        const Buffer& kv_span_u32x2,
+                                        const Buffer& out_f32,
+                                        uint32_t n_q_heads,
+                                        uint32_t n_kv_heads,
+                                        uint32_t head_dim,
+                                        uint32_t kv_len,
+                                        uint32_t q_rows,
+                                        float scale,
+                                        std::string& err) {
+    const auto* kernel = head_dim == 256u ? k_attn_rows_d256_ : head_dim == 512u ? k_attn_rows_d512_ : nullptr;
+    if (!kernel) {
+      err = "Gemma4CudaRuntime: no packed attention kernel for this head size in the cubin";
+      return false;
+    }
+    uint64_t p_q = dptr(q_f32), p_k = dptr(k_fp16), p_v = dptr(v_fp16), p_s = dptr(kv_span_u32x2),
+             p_o = dptr(out_f32);
+    void* args[] = {&p_q, &p_k, &p_v, &p_s, &p_o, &n_q_heads, &n_kv_heads, &kv_len, &q_rows, &scale};
+    return rt_->launch_raw(*kernel, n_q_heads, (q_rows + 31u) / 32u, 1u, 256u, 1u, 1u, args, err);
+  }
   [[nodiscard]] bool synchronize(std::string& err) {
     return initialized_ ? rt_->synchronize(err) : false;
   }
@@ -242,7 +327,8 @@ class Gemma4CudaRuntime {
                                    uint32_t batch,
                                    GemmDtype dtype,
                                    uint32_t out_stride,
-                                   std::string& err) {
+                                   std::string& err,
+                                   bool /*same_input*/ = false) {
     uint64_t p_w = dptr(w_buf), p_x = dptr(x_f32), p_b = dptr_opt(bias_f32), p_y = dptr(y_f32);
     if (dtype == GemmDtype::BF16) {
       if (batch == 1u && k_gemv_bf16_vec_ != nullptr) {
@@ -888,6 +974,8 @@ class Gemma4CudaRuntime {
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_warp_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_tc_d256_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_tc_d512_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_rows_d256_ = nullptr;
+  const kps::keel::catalyst_cuda::CudaKernelInfo* k_attn_rows_d512_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_layout_ops_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_engram_gate_ = nullptr;
   const kps::keel::catalyst_cuda::CudaKernelInfo* k_engram_v3_gate_ = nullptr;
@@ -904,6 +992,7 @@ class Gemma4CudaRuntime {
   Buffer mm_pos_{}, mm_gate_{}, mm_up_{}, mm_clamp_{}, mm_ln_h_{}, mm_ln_hd_{};
   DeviceInfo info_{};
   bool initialized_ = false;
+  std::vector<uint8_t> batch_host_;  // host bytes of one batch_upload, gathered
 };
 
 }  // namespace kps::keel::gemma4_cuda

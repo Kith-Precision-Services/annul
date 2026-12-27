@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// F32 rows [batch, cols] -> FP16 in 16x16 tiles, the last tile row filled up with zeros.
+// Tile (r, c) lies at (r * cols / 16 + c) * 256, its 16 rows one after the other: one cooperative
+// matrix load then reads one unbroken run of memory. One workgroup writes one tile.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputAct {
+    float x[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer TileBuf {
+    float16_t tiles[];
+};
+
+layout(push_constant) uniform Push {
+    uint cols;   // multiple of 16
+    uint batch;
+} pc;
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * 16u + (i >> 4u);
+    uint col = gl_WorkGroupID.x * 16u + (i & 15u);
+    float v = (row < pc.batch) ? x[row * pc.cols + col] : 0.0;
+    uint tile = gl_WorkGroupID.y * (pc.cols >> 4u) + gl_WorkGroupID.x;
+    tiles[tile * 256u + i] = float16_t(clamp(v, -65504.0, 65504.0));
+}

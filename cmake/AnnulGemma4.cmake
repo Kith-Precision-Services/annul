@@ -29,6 +29,8 @@ if(NOT TARGET annul_keel_gemma4)
     list(APPEND _annul_gemma4_srcs "${ANNUL_REPO_ROOT}/keel/src/vulkan/gemma4_vulkan.cpp")
     file(GLOB _gemma4_comp_shaders CONFIGURE_DEPENDS
          "${ANNUL_REPO_ROOT}/keel/src/vulkan/*.comp")
+    file(GLOB _gemma4_comp_includes CONFIGURE_DEPENDS
+         "${ANNUL_REPO_ROOT}/keel/src/vulkan/*.glsl")
     if(_gemma4_comp_shaders)
       find_program(ANNUL_GLSLANG_VALIDATOR glslangValidator REQUIRED)
       find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -44,7 +46,7 @@ if(NOT TARGET annul_keel_gemma4)
           COMMAND "${Python3_EXECUTABLE}" -c
                   "import pathlib, struct, sys; data = pathlib.Path(sys.argv[1]).read_bytes(); words = struct.unpack(f'<{len(data)//4}I', data); lines = ['// SPDX-License-Identifier: Apache-2.0', f'static const uint32_t kGemma4Spv_{sys.argv[3]}[] = {{'] + [', '.join(f'0x{w:08x}u' for w in words[i:i+8]) + ',' for i in range(0, len(words), 8)] + ['};']; pathlib.Path(sys.argv[2]).write_text('\\n'.join(lines) + '\\n'); pathlib.Path(sys.argv[1]).unlink(missing_ok=True)"
                   "${_spv_tmp}" "${_inc_out}" "${_cname}"
-          DEPENDS "${_comp}"
+          DEPENDS "${_comp}" ${_gemma4_comp_includes}
           COMMENT "Compiling Gemma-4 Vulkan compute shader ${_cname}.comp -> ${_cname}.inc"
           VERBATIM)
         list(APPEND _gemma4_generated_incs "${_inc_out}")
@@ -166,6 +168,10 @@ if(ANNUL_BUILD_TESTS)
              COMMAND annul_gemma4_text_parity_test --live-only)
     set_tests_properties(annul_gemma4_live_model_parity_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
+
+  # Prompts of waiting callers in one pass: bounds and gathering
+  annul_add_gemma4_test(annul_gemma4_packed_pass_test
+    "keel/tests/gemma4_packed_pass_test.cpp")
 
   # M3: Clean-room Vision & Audio encoders + preprocessor tests
   annul_add_gemma4_test(annul_gemma4_mm_encoder_test

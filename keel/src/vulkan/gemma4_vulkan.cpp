@@ -26,9 +26,12 @@ namespace {
 #include "gemma4_gemm_f16_wmma_m32.inc"
 #include "gemma4_gemm_f16_wmma_n32.inc"
 #include "gemma4_gemm_f16_wmma_m32n16.inc"
+#include "gemma4_gemm_f16_tiles.inc"
+#include "gemma4_tile_f16.inc"
 #include "gemma4_rmsnorm.inc"
 #include "gemma4_rope.inc"
 #include "gemma4_attn.inc"
+#include "gemma4_attn_rows.inc"
 #include "gemma4_attn_tail.inc"
 #include "gemma4_geglu_clip.inc"
 #include "gemma4_vision_attn.inc"
@@ -49,12 +52,13 @@ T vk_struct(VkStructureType st) noexcept {
 
 uint32_t find_memory_type(VkPhysicalDevice phys,
                           uint32_t type_bits,
-                          VkMemoryPropertyFlags required) {
+                          VkMemoryPropertyFlags required,
+                          VkMemoryPropertyFlags unwanted = 0) {
   VkPhysicalDeviceMemoryProperties props{};
   vkGetPhysicalDeviceMemoryProperties(phys, &props);
   for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
     if ((type_bits & (1u << i)) != 0u &&
-        (props.memoryTypes[i].propertyFlags & required) == required) {
+        (props.memoryTypes[i].propertyFlags & (required | unwanted)) == required) {
       return i;
     }
   }
@@ -158,6 +162,8 @@ bool create_compute_pipeline(VkDevice dev,
 
 struct Gemma4VulkanRuntime::Impl {
   std::mutex mu;
+  // Buffers come and go while a batch runs: `mu` is held until its fence signals, this is not.
+  std::mutex alloc_mu;
   bool initialized{false};
   VulkanDeviceInfo info{};
   uint64_t max_vram_budget{kDefaultMaxVramBudget};
@@ -179,6 +185,20 @@ struct Gemma4VulkanRuntime::Impl {
   VulkanBuffer dummy_zero{};
   // Reusable staging buffer for device-local H2D / D2H transfers
   VulkanBuffer staging{};
+  // Host side of the copies recorded inside a batch. A buffer that grew is kept until the batch ends.
+  struct BatchHost {
+    VulkanBuffer buf{};
+    uint64_t used{0};
+  };
+  struct PendingRead {
+    void* dst{nullptr};
+    const uint8_t* src{nullptr};
+    uint64_t bytes{0};
+  };
+  BatchHost batch_up{};
+  BatchHost batch_down{};
+  std::vector<VulkanBuffer> batch_retired;
+  std::vector<PendingRead> batch_reads;
 
   PipelineBundle gemv_q8{};
   PipelineBundle gemm_bf16{};
@@ -188,9 +208,21 @@ struct Gemma4VulkanRuntime::Impl {
   PipelineBundle gemm_f16_wmma_n32{};
   PipelineBundle gemm_f16_wmma_m32n16{};
   bool has_coop_mat{false};
+  PipelineBundle tile_f16{};
+  PipelineBundle gemm_f16_tiles{};
+  bool has_f16_tiles{false};
+  // The tiles of the last product's input, and whose they are within the open batch.
+  VulkanBuffer x_tiles{};
+  struct TiledInput {
+    void* handle{nullptr};
+    uint64_t offset{0};
+    uint32_t cols{0}, batch{0};
+    bool operator==(const TiledInput&) const = default;
+  } x_tiled{};
   PipelineBundle rmsnorm{};
   PipelineBundle rope{};
   PipelineBundle attn{};
+  PipelineBundle attn_rows{};
   PipelineBundle attn_tail{};
   PipelineBundle elementwise{};
   PipelineBundle vision_attn{};
@@ -205,10 +237,15 @@ struct Gemma4VulkanRuntime::Impl {
     return alloc_buffer_locked(std::max<uint64_t>(need, 4096u), true, staging, err);
   }
 
+  // What the host does with memory it sees. `Upload` is plain host memory: on a card without a
+  // resizable BAR the part of its own memory that the host can reach is small. `Read` is cached.
+  enum class HostUse { Any, Upload, Read };
   bool alloc_buffer_locked(uint64_t bytes,
                            bool host_visible,
                            VulkanBuffer& out,
-                           std::string& err) {
+                           std::string& err,
+                           HostUse use = HostUse::Any) {
+    std::lock_guard<std::mutex> alloc_lock(alloc_mu);
     out = {};
     if (bytes == 0) {
       err = "Gemma4VulkanRuntime: zero-byte buffer allocation refused";
@@ -244,11 +281,21 @@ struct Gemma4VulkanRuntime::Impl {
     if (host_visible) {
       const VkMemoryPropertyFlags host_req =
           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-      mem_idx = find_memory_type(physical, req.memoryTypeBits,
-                                 host_req | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      if (use == HostUse::Read) {
+        mem_idx = find_memory_type(physical, req.memoryTypeBits,
+                                   host_req | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+      } else if (use == HostUse::Upload) {
+        mem_idx = find_memory_type(physical, req.memoryTypeBits, host_req,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      }
+      const bool special = mem_idx != std::numeric_limits<uint32_t>::max();
+      if (!special) {
+        mem_idx = find_memory_type(physical, req.memoryTypeBits,
+                                   host_req | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      }
       if (mem_idx != std::numeric_limits<uint32_t>::max()) {
         is_host_vis = true;
-        is_dev_local = true;
+        is_dev_local = !special;
       } else {
         mem_idx = find_memory_type(physical, req.memoryTypeBits, host_req);
         if (mem_idx != std::numeric_limits<uint32_t>::max()) {
@@ -314,6 +361,7 @@ struct Gemma4VulkanRuntime::Impl {
   }
 
   void free_buffer_locked(VulkanBuffer& buf) noexcept {
+    std::lock_guard<std::mutex> alloc_lock(alloc_mu);
     if (!device) {
       buf = {};
       return;
@@ -374,6 +422,102 @@ struct Gemma4VulkanRuntime::Impl {
       return false;
     }
     return true;
+  }
+
+  // Room for `bytes` more in a batch's host buffer; `at` is where they go.
+  bool batch_host_room(BatchHost& host, uint64_t bytes, HostUse use, uint64_t& at, std::string& err) {
+    const uint64_t start = (host.used + 63ull) & ~63ull;
+    if (!host.buf.valid() || start + bytes > host.buf.size) {
+      VulkanBuffer grown{};
+      const uint64_t want = std::max<uint64_t>({bytes, 2u * host.buf.size, 1ull << 20u});
+      if (!alloc_buffer_locked(want, true, grown, err, use)) return false;
+      if (host.buf.valid()) batch_retired.push_back(host.buf);
+      host.buf = grown;
+      host.used = bytes;
+      at = 0u;
+      return true;
+    }
+    at = start;
+    host.used = start + bytes;
+    return true;
+  }
+
+  // y = x * w^T over 16x16 tiles. The tiles of x live in one buffer of the runtime, so they are
+  // made anew for each input, and always fully written before the product reads them.
+  bool gemm_tiles(const VulkanBuffer& w, const VulkanBuffer& x, const VulkanBuffer& y, uint32_t rows,
+                  uint32_t cols, uint32_t batch, uint32_t out_stride, bool same_input, std::string& err) {
+    if (!has_f16_tiles || rows % 16u != 0u || cols % 16u != 0u) {
+      err = "Gemma4VulkanRuntime: no tiled product for these sizes on this device";
+      return false;
+    }
+    const TiledInput key{x.handle, x.offset, cols, batch};
+    if (!in_batch || !same_input || !(x_tiled == key)) {
+      const uint64_t need = static_cast<uint64_t>((batch + 15u) / 16u * 16u) * cols * sizeof(uint16_t);
+      if (!x_tiles.valid() || x_tiles.size < need) {
+        VulkanBuffer grown{};
+        if (!alloc_buffer_locked(need, false, grown, err)) return false;
+        if (x_tiles.valid()) {
+          if (in_batch) batch_retired.push_back(x_tiles);
+          else free_buffer_locked(x_tiles);
+        }
+        x_tiles = grown;
+      }
+      struct Push { uint32_t cols, batch; } pc{cols, batch};
+      // A product recorded without a barrier behind it may still read the old tiles.
+      if (in_batch && !auto_barrier) compute_barrier();
+      const bool barrier_before = auto_barrier;
+      auto_barrier = true;
+      const bool ok = record_and_maybe_submit(tile_f16, {&x, &x_tiles}, &pc, sizeof(pc), cols / 16u,
+                                              (batch + 15u) / 16u, 1u, err);
+      auto_barrier = barrier_before;
+      if (!ok) return false;
+      x_tiled = key;
+    }
+    struct Push { uint32_t rows, cols, batch, out_stride; } pc{rows, cols, batch, out_stride};
+    return record_and_maybe_submit(gemm_f16_tiles, {&w, &x_tiles, &y}, &pc, sizeof(pc),
+                                   (batch + 31u) / 32u, (rows + 31u) / 32u, 1u, err);
+  }
+
+  // Record a copy, ordered against the dispatches and copies around it.
+  void record_copy(VkBuffer src, VkBuffer dst, const std::vector<VkBufferCopy>& regions,
+                   bool to_host) {
+    constexpr VkPipelineStageFlags kWork =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    auto before = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd_buf, kWork, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr,
+                         0, nullptr);
+    vkCmdCopyBuffer(cmd_buf, src, dst, static_cast<uint32_t>(regions.size()), regions.data());
+    // What follows waits for a read-back too: the next dispatch may overwrite what it copies from.
+    auto after = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                          (to_host ? VK_ACCESS_HOST_READ_BIT : 0u);
+    vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         to_host ? (kWork | VK_PIPELINE_STAGE_HOST_BIT) : kWork, 0, 1, &after, 0,
+                         nullptr, 0, nullptr);
+  }
+
+  void finish_batch_copies(bool ok) {
+    if (ok) {
+      for (const auto& r : batch_reads) std::memcpy(r.dst, r.src, r.bytes);
+    }
+    batch_reads.clear();
+    for (auto& old : batch_retired) free_buffer_locked(old);
+    batch_retired.clear();
+    batch_up.used = 0u;
+    batch_down.used = 0u;
+  }
+
+  // Everything dispatched so far is finished and visible to what follows.
+  void compute_barrier() const {
+    auto mb = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   }
 
   bool record_and_maybe_submit(const PipelineBundle& pipe,
@@ -440,15 +584,7 @@ struct Gemma4VulkanRuntime::Impl {
     vkCmdDispatch(cmd_buf, gx, gy, gz);
 
     if (in_batch) {
-      if (auto_barrier) {
-        auto mb = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd_buf,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
-      }
+      if (auto_barrier) compute_barrier();
       return true;
     }
 
@@ -475,6 +611,9 @@ struct Gemma4VulkanRuntime::Impl {
     if (device != VK_NULL_HANDLE) {
       vkDeviceWaitIdle(device);
       free_buffer_locked(staging);
+      finish_batch_copies(false);
+      free_buffer_locked(batch_up.buf);
+      free_buffer_locked(batch_down.buf);
       free_buffer_locked(dummy_zero);
       destroy_pipeline(device, gemv_q8);
       destroy_pipeline(device, gemm_bf16);
@@ -484,9 +623,15 @@ struct Gemma4VulkanRuntime::Impl {
       destroy_pipeline(device, gemm_f16_wmma_n32);
       destroy_pipeline(device, gemm_f16_wmma_m32n16);
       has_coop_mat = false;
+      destroy_pipeline(device, tile_f16);
+      destroy_pipeline(device, gemm_f16_tiles);
+      has_f16_tiles = false;
+      free_buffer_locked(x_tiles);
+      x_tiled = {};
       destroy_pipeline(device, rmsnorm);
       destroy_pipeline(device, rope);
       destroy_pipeline(device, attn);
+      destroy_pipeline(device, attn_rows);
       destroy_pipeline(device, attn_tail);
       destroy_pipeline(device, elementwise);
       destroy_pipeline(device, vision_attn);
@@ -807,6 +952,8 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
                                impl_->rope, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_attn, sizeof(kGemma4Spv_gemma4_attn), 4, 32,
                                impl_->attn, err) ||
+      !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_attn_rows, sizeof(kGemma4Spv_gemma4_attn_rows), 5, 32,
+                               impl_->attn_rows, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_attn_tail, sizeof(kGemma4Spv_gemma4_attn_tail), 7, 24,
                                impl_->attn_tail, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_geglu_clip, sizeof(kGemma4Spv_gemma4_geglu_clip), 3,
@@ -841,6 +988,13 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
                                 sizeof(kGemma4Spv_gemma4_gemm_f16_wmma_m32n16), 4, 24,
                                 impl_->gemm_f16_wmma_m32n16, cm_err, wmma_req_sg_size)) {
       impl_->has_coop_mat = true;
+      std::string tile_err;
+      impl_->has_f16_tiles =
+          create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_tile_f16,
+                                  sizeof(kGemma4Spv_gemma4_tile_f16), 2, 8, impl_->tile_f16, tile_err) &&
+          create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_f16_tiles,
+                                  sizeof(kGemma4Spv_gemma4_gemm_f16_tiles), 3, 16,
+                                  impl_->gemm_f16_tiles, tile_err, wmma_req_sg_size);
     } else {
       destroy_pipeline(impl_->device, impl_->gemm_bf16_wmma);
       destroy_pipeline(impl_->device, impl_->gemm_f16_wmma_m32);
@@ -860,6 +1014,7 @@ void Gemma4VulkanRuntime::shutdown() noexcept {
 
 bool Gemma4VulkanRuntime::is_initialized() const noexcept { return impl_->initialized; }
 bool Gemma4VulkanRuntime::supports_fp16_wmma() const noexcept { return impl_->has_coop_mat; }
+bool Gemma4VulkanRuntime::supports_f16_tiles() const noexcept { return impl_->has_f16_tiles; }
 const VulkanDeviceInfo& Gemma4VulkanRuntime::device_info() const noexcept { return impl_->info; }
 uint64_t Gemma4VulkanRuntime::max_vram_budget_bytes() const noexcept { return impl_->max_vram_budget; }
 void Gemma4VulkanRuntime::set_max_vram_budget_bytes(uint64_t bytes) noexcept {
@@ -870,12 +1025,10 @@ bool Gemma4VulkanRuntime::alloc_buffer(uint64_t bytes,
                                        bool host_visible,
                                        VulkanBuffer& out,
                                        std::string& err) {
-  std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->alloc_buffer_locked(bytes, host_visible, out, err);
 }
 
 void Gemma4VulkanRuntime::free_buffer(VulkanBuffer& buf) noexcept {
-  std::lock_guard<std::mutex> lock(impl_->mu);
   impl_->free_buffer_locked(buf);
 }
 
@@ -947,6 +1100,7 @@ bool Gemma4VulkanRuntime::begin_batch(std::string& err) {
   }
   impl_->in_batch = true;
   impl_->auto_barrier = true;
+  impl_->x_tiled = {};
   return true;
 }
 
@@ -958,13 +1112,7 @@ void Gemma4VulkanRuntime::set_auto_barrier(bool enable) noexcept {
 void Gemma4VulkanRuntime::emit_barrier() noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu);
   if (!impl_->in_batch) return;
-  auto mb = vk_struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  vkCmdPipelineBarrier(impl_->cmd_buf,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       0, 1, &mb, 0, nullptr, 0, nullptr);
+  impl_->compute_barrier();
 }
 
 bool Gemma4VulkanRuntime::end_and_submit(std::string& err) {
@@ -974,22 +1122,144 @@ bool Gemma4VulkanRuntime::end_and_submit(std::string& err) {
     return false;
   }
   impl_->in_batch = false;
-  if (vkEndCommandBuffer(impl_->cmd_buf) != VK_SUCCESS) {
-    err = "Gemma4VulkanRuntime: vkEndCommandBuffer failed";
+  const bool ok = [&] {
+    if (vkEndCommandBuffer(impl_->cmd_buf) != VK_SUCCESS) {
+      err = "Gemma4VulkanRuntime: vkEndCommandBuffer failed";
+      return false;
+    }
+    vkResetFences(impl_->device, 1, &impl_->fence);
+    auto si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &impl_->cmd_buf;
+    if (vkQueueSubmit(impl_->queue, 1, &si, impl_->fence) != VK_SUCCESS) {
+      err = "Gemma4VulkanRuntime: vkQueueSubmit failed";
+      return false;
+    }
+    if (vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+      err = "Gemma4VulkanRuntime: vkWaitForFences failed";
+      return false;
+    }
+    return true;
+  }();
+  impl_->finish_batch_copies(ok);
+  return ok;
+}
+
+void Gemma4VulkanRuntime::abandon_batch() noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->in_batch) return;
+  impl_->in_batch = false;
+  impl_->auto_barrier = true;
+  (void)vkEndCommandBuffer(impl_->cmd_buf);
+  impl_->finish_batch_copies(false);
+}
+
+bool Gemma4VulkanRuntime::reserve_batch_host(uint64_t up_bytes, uint64_t down_bytes, std::string& err) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (impl_->in_batch) {
+    err = "Gemma4VulkanRuntime: reserve_batch_host called inside a batch";
     return false;
   }
-  vkResetFences(impl_->device, 1, &impl_->fence);
-  auto si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &impl_->cmd_buf;
-  if (vkQueueSubmit(impl_->queue, 1, &si, impl_->fence) != VK_SUCCESS) {
-    err = "Gemma4VulkanRuntime: vkQueueSubmit failed";
+  auto fit = [&](Impl::BatchHost& host, uint64_t bytes, Impl::HostUse use) {
+    if (host.buf.valid() && host.buf.size >= bytes) return true;
+    impl_->free_buffer_locked(host.buf);
+    return impl_->alloc_buffer_locked(bytes, true, host.buf, err, use);
+  };
+  return fit(impl_->batch_up, up_bytes, Impl::HostUse::Upload) &&
+         fit(impl_->batch_down, down_bytes, Impl::HostUse::Read);
+}
+
+bool Gemma4VulkanRuntime::batch_upload(const VulkanBuffer& dst, const HostPiece* pieces, size_t n,
+                                       std::string& err) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->in_batch || !dst.valid()) {
+    err = "Gemma4VulkanRuntime: batch_upload needs an open batch and a buffer";
     return false;
   }
-  if (vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-    err = "Gemma4VulkanRuntime: vkWaitForFences failed";
+  uint64_t total = 0u;
+  for (size_t i = 0u; i < n; ++i) {
+    if (!pieces[i].src || dst.offset + pieces[i].dst_offset + pieces[i].bytes > dst.size) {
+      err = "Gemma4VulkanRuntime: invalid batch upload range";
+      return false;
+    }
+    total += pieces[i].bytes;
+  }
+  if (total == 0u) return true;
+  uint64_t at = 0u;
+  if (!impl_->batch_host_room(impl_->batch_up, total, Impl::HostUse::Upload, at, err)) return false;
+  auto* host = static_cast<uint8_t*>(impl_->batch_up.buf.mapped);
+  std::vector<VkBufferCopy> regions;
+  for (size_t i = 0u; i < n; ++i) {
+    const auto& p = pieces[i];
+    if (p.bytes == 0u) continue;
+    std::memcpy(host + at, p.src, p.bytes);
+    const uint64_t to = dst.offset + p.dst_offset;
+    if (!regions.empty() && regions.back().dstOffset + regions.back().size == to) {
+      regions.back().size += p.bytes;
+    } else {
+      regions.push_back({at, to, p.bytes});
+    }
+    at += p.bytes;
+  }
+  impl_->record_copy(reinterpret_cast<VkBuffer>(impl_->batch_up.buf.handle),
+                     reinterpret_cast<VkBuffer>(dst.handle), regions, false);
+  return true;
+}
+
+bool Gemma4VulkanRuntime::batch_copy(const VulkanBuffer& src, const VulkanBuffer& dst,
+                                     const CopyPiece* pieces, size_t n, std::string& err) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->in_batch || !src.valid() || !dst.valid() || src.handle == dst.handle) {
+    err = "Gemma4VulkanRuntime: batch_copy needs an open batch and two buffers";
     return false;
   }
+  std::vector<VkBufferCopy> regions;
+  for (size_t i = 0u; i < n; ++i) {
+    const auto& p = pieces[i];
+    if (src.offset + p.src_offset + p.bytes > src.size ||
+        dst.offset + p.dst_offset + p.bytes > dst.size) {
+      err = "Gemma4VulkanRuntime: invalid batch copy range";
+      return false;
+    }
+    if (p.bytes > 0u) {
+      regions.push_back({src.offset + p.src_offset, dst.offset + p.dst_offset, p.bytes});
+    }
+  }
+  if (regions.empty()) return true;
+  impl_->record_copy(reinterpret_cast<VkBuffer>(src.handle), reinterpret_cast<VkBuffer>(dst.handle),
+                     regions, false);
+  return true;
+}
+
+bool Gemma4VulkanRuntime::batch_read(const VulkanBuffer& src, const ReadPiece* pieces, size_t n,
+                                     std::string& err) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->in_batch || !src.valid()) {
+    err = "Gemma4VulkanRuntime: batch_read needs an open batch and a buffer";
+    return false;
+  }
+  uint64_t total = 0u;
+  for (size_t i = 0u; i < n; ++i) {
+    if (!pieces[i].dst || src.offset + pieces[i].src_offset + pieces[i].bytes > src.size) {
+      err = "Gemma4VulkanRuntime: invalid batch read range";
+      return false;
+    }
+    total += pieces[i].bytes;
+  }
+  if (total == 0u) return true;
+  uint64_t at = 0u;
+  if (!impl_->batch_host_room(impl_->batch_down, total, Impl::HostUse::Read, at, err)) return false;
+  const auto* host = static_cast<const uint8_t*>(impl_->batch_down.buf.mapped);
+  std::vector<VkBufferCopy> regions;
+  for (size_t i = 0u; i < n; ++i) {
+    const auto& p = pieces[i];
+    if (p.bytes == 0u) continue;
+    regions.push_back({src.offset + p.src_offset, at, p.bytes});
+    impl_->batch_reads.push_back({p.dst, host + at, p.bytes});
+    at += p.bytes;
+  }
+  impl_->record_copy(reinterpret_cast<VkBuffer>(src.handle),
+                     reinterpret_cast<VkBuffer>(impl_->batch_down.buf.handle), regions, true);
   return true;
 }
 
@@ -1035,8 +1305,9 @@ bool Gemma4VulkanRuntime::dispatch_gemm(const VulkanBuffer& w_buf,
                                         uint32_t batch,
                                         GemmDtype dtype,
                                         uint32_t out_stride,
-                                        std::string& err) {
-  if (rows == 0 || cols == 0 || batch == 0) {
+                                        std::string& err,
+                                        bool same_input) {
+  if (rows == 0 || cols == 0 || batch == 0 || (dtype == GemmDtype::F16Tiles && bias_f32)) {
     err = "Gemma4VulkanRuntime: invalid GEMM dimensions";
     return false;
   }
@@ -1044,6 +1315,9 @@ bool Gemma4VulkanRuntime::dispatch_gemm(const VulkanBuffer& w_buf,
       rows, cols, batch, static_cast<uint32_t>(dtype), bias_f32 ? 1u : 0u,
       out_stride ? out_stride : rows};
   std::lock_guard<std::mutex> lock(impl_->mu);
+  if (dtype == GemmDtype::F16Tiles) {
+    return impl_->gemm_tiles(w_buf, x_f32, y_f32, rows, cols, batch, pc.out_stride, same_input, err);
+  }
   if (dtype == GemmDtype::F16 && impl_->has_coop_mat && batch >= 8u) {
     if (rows >= 4096u && (rows % 64u) == 0u && (cols % 64u) == 0u) {
       const uint32_t gx = (rows + 63u) / 64u;
@@ -1154,6 +1428,35 @@ bool Gemma4VulkanRuntime::dispatch_attn(const VulkanBuffer& q_f32,
   return impl_->record_and_maybe_submit(
       impl_->attn, {&q_f32, &k_fp16, &v_fp16, &out_f32}, &pc, sizeof(pc), gx, q_rows, 1u,
       err);
+}
+
+bool Gemma4VulkanRuntime::dispatch_attn_rows(const VulkanBuffer& q_f32,
+                                             const VulkanBuffer& k_fp16,
+                                             const VulkanBuffer& v_fp16,
+                                             const VulkanBuffer& kv_span_u32x2,
+                                             const VulkanBuffer& out_f32,
+                                             uint32_t n_q_heads,
+                                             uint32_t n_kv_heads,
+                                             uint32_t head_dim,
+                                             uint32_t kv_len,
+                                             uint32_t q_rows,
+                                             float scale,
+                                             std::string& err) {
+  if (n_q_heads == 0 || n_kv_heads == 0 || (n_q_heads % n_kv_heads) != 0u ||
+      (head_dim != 256u && head_dim != 512u) || q_rows == 0 || kv_len == 0) {
+    err = "Gemma4VulkanRuntime: invalid packed attention dimensions";
+    return false;
+  }
+  struct Push {
+    uint32_t n_q_heads, n_kv_heads, head_dim, kv_len, q_pos, sliding_win, ring_cap;
+    float scale;
+  } pc{n_q_heads, n_kv_heads, head_dim, kv_len, 0u, 0u, 0u, scale};
+  const uint32_t heads_per_kv = n_q_heads / n_kv_heads;
+  const uint32_t gx = n_kv_heads * ((heads_per_kv + 3u) / 4u);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->record_and_maybe_submit(
+      impl_->attn_rows, {&q_f32, &k_fp16, &v_fp16, &out_f32, &kv_span_u32x2}, &pc, sizeof(pc), gx,
+      q_rows, 1u, err);
 }
 
 bool Gemma4VulkanRuntime::dispatch_attn_shared_prefix(const VulkanBuffer& q_f32,
@@ -1339,6 +1642,7 @@ bool Gemma4VulkanRuntime::init(int, std::string& err) {
 void Gemma4VulkanRuntime::shutdown() noexcept {}
 bool Gemma4VulkanRuntime::is_initialized() const noexcept { return false; }
 bool Gemma4VulkanRuntime::supports_fp16_wmma() const noexcept { return false; }
+bool Gemma4VulkanRuntime::supports_f16_tiles() const noexcept { return false; }
 const VulkanDeviceInfo& Gemma4VulkanRuntime::device_info() const noexcept { return impl_->info; }
 uint64_t Gemma4VulkanRuntime::max_vram_budget_bytes() const noexcept {
   return impl_->max_vram_budget;
@@ -1369,6 +1673,11 @@ bool Gemma4VulkanRuntime::end_and_submit(std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }
+void Gemma4VulkanRuntime::abandon_batch() noexcept {}
+bool Gemma4VulkanRuntime::reserve_batch_host(uint64_t, uint64_t, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
 void Gemma4VulkanRuntime::set_auto_barrier(bool) noexcept {}
 void Gemma4VulkanRuntime::emit_barrier() noexcept {}
 bool Gemma4VulkanRuntime::synchronize(std::string& err) {
@@ -1383,7 +1692,8 @@ bool Gemma4VulkanRuntime::dispatch_gemv_q8(const VulkanBuffer&, const VulkanBuff
 }
 bool Gemma4VulkanRuntime::dispatch_gemm(const VulkanBuffer&, const VulkanBuffer&,
                                         const VulkanBuffer*, const VulkanBuffer&, uint32_t,
-                                        uint32_t, uint32_t, GemmDtype, uint32_t, std::string& err) {
+                                        uint32_t, uint32_t, GemmDtype, uint32_t, std::string& err,
+                                        bool) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }
@@ -1403,6 +1713,28 @@ bool Gemma4VulkanRuntime::dispatch_attn(const VulkanBuffer&, const VulkanBuffer&
                                         const VulkanBuffer&, const VulkanBuffer&, uint32_t,
                                         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                         uint32_t, float, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::batch_upload(const VulkanBuffer&, const HostPiece*, size_t,
+                                       std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::batch_copy(const VulkanBuffer&, const VulkanBuffer&, const CopyPiece*,
+                                     size_t, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::batch_read(const VulkanBuffer&, const ReadPiece*, size_t,
+                                     std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::dispatch_attn_rows(const VulkanBuffer&, const VulkanBuffer&,
+                                             const VulkanBuffer&, const VulkanBuffer&,
+                                             const VulkanBuffer&, uint32_t, uint32_t, uint32_t,
+                                             uint32_t, uint32_t, float, std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }

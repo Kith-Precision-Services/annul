@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Attention of several prompts packed one behind the other in one KV plane.
+// Every query carries its own bounds, so no prompt reads another.
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#define GEMMA4_ATTN_ROWS 1
+#include "gemma4_attn_body.glsl"

@@ -100,7 +100,9 @@ __device__ __forceinline__ uint16_t f32_to_fp16_rne(float x) {
 // Exact FP16 K/V, FP32 S/softmax/O accumulation, zero bank conflicts, static SMEM < 41 KiB:
 //   HEAD_DIM=256 -> 24.4 KiB SMEM, 32 acc floats/thread (8 m16n8 tiles)
 //   HEAD_DIM=512 -> 40.8 KiB SMEM, 64 acc floats/thread (16 m16n8 tiles)
-template <uint32_t HEAD_DIM>
+// ROWS: a packed pass. `spans[q_row]` = first and last+1 KV position that query may read, so no
+// prompt reads another. Both ends never fall along the pass, as `plan_pack` lays rows out.
+template <uint32_t HEAD_DIM, bool ROWS = false>
 __device__ __forceinline__ void gemma4_attn_fp16_tc_impl(
     const float* __restrict__ q,
     const uint16_t* __restrict__ k_fp16,
@@ -113,7 +115,8 @@ __device__ __forceinline__ void gemma4_attn_fp16_tc_impl(
     uint32_t q_rows,
     uint32_t sliding_win,
     uint32_t ring_cap,
-    float scale) {
+    float scale,
+    const uint2* __restrict__ spans = nullptr) {
   static_assert(HEAD_DIM == 256u || HEAD_DIM == 512u, "HEAD_DIM must be 256 or 512");
   constexpr uint32_t kDChunks = HEAD_DIM / 64u;
   constexpr uint32_t kOTiles = kDChunks * 2u;
@@ -208,8 +211,15 @@ __device__ __forceinline__ void gemma4_attn_fp16_tc_impl(
   if (!bidir && sliding_win > 0u && q_first_abs + 1u > sliding_win) {
     k_min = q_first_abs + 1u - sliding_win;
   }
-  const uint32_t k_max = bidir ? kv_len
-                               : ((kv_len < q_last_abs + 1u) ? kv_len : (q_last_abs + 1u));
+  uint32_t k_max = bidir ? kv_len
+                         : ((kv_len < q_last_abs + 1u) ? kv_len : (q_last_abs + 1u));
+  uint2 span0 = make_uint2(0u, 0u), span1 = make_uint2(0u, 0u);  // of the two queries this thread scores
+  if (ROWS) {
+    k_min = spans[q_base].x;
+    k_max = min(spans[q_last_row].y, kv_len);
+    if (q_base + wm + gid < q_rows) span0 = spans[q_base + wm + gid];
+    if (q_base + wm + gid + 8u < q_rows) span1 = spans[q_base + wm + gid + 8u];
+  }
 
   for (uint32_t k0 = k_min; k0 < k_max; k0 += 32u) {
     // Phase A: S[32, 32] = Q[32, HEAD_DIM] @ K[32, HEAD_DIM]^T
@@ -270,7 +280,10 @@ __device__ __forceinline__ void gemma4_attn_fp16_tc_impl(
       const uint32_t qr = q_base + r_loc;
       const uint32_t kt = k0 + c_loc;
       bool valid = (qr < q_rows) && (kt < k_max);
-      if (valid && !bidir) {
+      if (ROWS) {
+        const uint2 span = (r_loc >= wm + 8u) ? span1 : span0;
+        valid = valid && kt >= span.x && kt < span.y;
+      } else if (valid && !bidir) {
         const uint32_t abs_q = q_pos + qr;
         if (kt > abs_q) valid = false;
         if (sliding_win > 0u && kt + sliding_win <= abs_q) valid = false;
@@ -1110,6 +1123,37 @@ __global__ void __launch_bounds__(256) gemma4_attn_fp16_tc_d512_f32(
   gemma4_attn_fp16_tc_impl<512u>(
       q, k_fp16, v_fp16, out, n_q_heads, n_kv_heads,
       kv_len, q_pos, q_rows, sliding_win, ring_cap, scale);
+}
+
+// The same tiles for a packed pass: bounds per query instead of a position and a window.
+__global__ void __launch_bounds__(256, 2) gemma4_attn_rows_tc_d256_f32(
+    const float* __restrict__ q,
+    const uint16_t* __restrict__ k_fp16,
+    const uint16_t* __restrict__ v_fp16,
+    const uint2* __restrict__ spans,
+    float* __restrict__ out,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t kv_len,
+    uint32_t q_rows,
+    float scale) {
+  gemma4_attn_fp16_tc_impl<256u, true>(
+      q, k_fp16, v_fp16, out, n_q_heads, n_kv_heads, kv_len, 0u, q_rows, 0u, 0u, scale, spans);
+}
+
+__global__ void __launch_bounds__(256) gemma4_attn_rows_tc_d512_f32(
+    const float* __restrict__ q,
+    const uint16_t* __restrict__ k_fp16,
+    const uint16_t* __restrict__ v_fp16,
+    const uint2* __restrict__ spans,
+    float* __restrict__ out,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t kv_len,
+    uint32_t q_rows,
+    float scale) {
+  gemma4_attn_fp16_tc_impl<512u, true>(
+      q, k_fp16, v_fp16, out, n_q_heads, n_kv_heads, kv_len, 0u, q_rows, 0u, 0u, scale, spans);
 }
 
 // On-GPU layout & gather helpers (exact mirror of gemma4_layout_ops.comp):

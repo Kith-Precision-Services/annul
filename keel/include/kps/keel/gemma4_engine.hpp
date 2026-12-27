@@ -20,6 +20,7 @@
 #include "kps/keel/gemma4_arch.hpp"
 #include "kps/keel/engram_hash.hpp"
 #include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/gemma4_packed_pass.hpp"
 #include "kps/keel/gemma4_wave2.hpp"
 #include "kps/keel/ring_rows.hpp"
 #include "kps/keel/turboquant_kv.hpp"
@@ -53,6 +54,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -78,6 +80,8 @@ struct Gemma4EngineOptions {
   int32_t max_full_ctx = 4096;
   bool elastic_global_kv = true;
   int32_t prefill_chunk_size = 64;   // clamped to <= 64 to keep 576-slot SWA ring collision-free
+  // Most words one packed pass carries (0 = every prompt runs alone). Two-way models on a GPU.
+  int32_t packed_pass_words = 0;
   int32_t lm_head_tile_rows = 8192;
   int32_t default_loop_passes = 1;
   int32_t cpu_threads = 0;           // 0 = auto
@@ -113,6 +117,29 @@ struct Gemma4ForwardResult {
   float choice_tau = 1.0f;
   int32_t argmax_token = -1;
   int32_t loop_passes_used = 1;
+};
+
+// One whole prompt for `Gemma4Engine::eval_rows`: scored, then gone. It takes no slot.
+struct Gemma4RowRequest {
+  const uint32_t* token_ids = nullptr;
+  size_t n_tokens = 0u;
+  const Gemma4MediaSpan* media_spans = nullptr;
+  size_t n_media_spans = 0u;
+  const Gemma4ChoiceSpan* choice_spans = nullptr;
+  size_t n_choice_spans = 0u;
+  bool compute_logits = false;
+  bool compute_choice = true;
+  bool capture_l14_mean = false;
+  size_t l14_pool_start = 0u;
+  size_t l14_pool_end = 0u;
+  Gemma4ForwardResult* out = nullptr;
+};
+
+struct Gemma4PackedPassStats {
+  uint64_t passes = 0u;
+  uint64_t rows = 0u;
+  uint64_t words = 0u;
+  uint64_t most_rows = 0u;
 };
 
 struct Gemma4SlotCheckpoint {
@@ -305,6 +332,7 @@ class Gemma4Engine {
     // Dynamic full-attention buffers belong to slots, not the weight arena.
     slots_.clear();
     full_resident_ = 0;
+    slide_resident_ = 0;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (metal_dev_) {
       for (auto& buf : metal_allocs_) {
@@ -323,6 +351,7 @@ class Gemma4Engine {
       free_cuda_lm_buffers_locked();
 #endif
       free_vk_tail_ws_locked();
+      free_pass_buffers();
       for (auto& vbuf : vk_allocs_) {
         if (vbuf.valid()) gpu_rt_.free_buffer(vbuf);
       }
@@ -521,8 +550,14 @@ class Gemma4Engine {
 #else
           false;
 #endif
+      const auto* proj_tv =
+          archive.require_tensor("model.language_model.per_layer_model_projection.weight", err);
+      if (!proj_tv) return false;
+      // Upper layers read their own rows of it alone, so those rows must begin at a tile.
+      ple_model_proj_is_tiled_ = use_f16_ple && proj_tv->shape.size() == 2u && arch_.ple_dim % 16 == 0 &&
+                                 tiles_fit(proj_tv->shape[0], proj_tv->shape[1]);
       if (!load_weight_16bit("model.language_model.per_layer_model_projection.weight",
-                             use_f16_ple, ple_model_proj_, err)) {
+                             use_f16_ple, ple_model_proj_, err, ple_model_proj_is_tiled_)) {
         return false;
       }
       ple_model_proj_is_f16_ = use_f16_ple;
@@ -1023,8 +1058,12 @@ class Gemma4Engine {
       if (is_gpu_rt()) {
         lw.engram.gpu_site_idx = num_engram_sites_++;
         max_engram_slice_dim_ = std::max(max_engram_slice_dim_, lw.engram.slice_dim);
-        if (!alloc_and_upload_f32(lw.engram.w_k, lw.engram.vk_w_k, err) ||
-            !alloc_and_upload_f32(lw.engram.w_v, lw.engram.vk_w_v, err) ||
+        lw.engram.is_tiled = lw.engram.version != 3 && tiles_fit(arch_.hidden_size, kEngramDim);
+        auto put = [&](const std::vector<float>& w, Buffer& to) {
+          return lw.engram.is_tiled ? upload_f16_tiles(w, arch_.hidden_size, kEngramDim, to, err)
+                                    : alloc_and_upload_f32(w, to, err);
+        };
+        if (!put(lw.engram.w_k, lw.engram.vk_w_k) || !put(lw.engram.w_v, lw.engram.vk_w_v) ||
             !alloc_and_upload_f32(lw.engram.q_norm, lw.engram.vk_q_norm, err) ||
             !alloc_and_upload_f32(lw.engram.k_norm, lw.engram.vk_k_norm, err)) {
           return false;
@@ -1183,6 +1222,9 @@ class Gemma4Engine {
             : 0u;
 
     slots_.clear();
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    const bool slide_on_demand = packable_words() > 0;
+#endif
     for (int32_t s = 0; s < opts_.max_slots; ++s) {
       slots_.emplace_back();
       auto& sl = slots_.back();
@@ -1201,7 +1243,7 @@ class Gemma4Engine {
         sl.vk_slide_v.resize(sliding_producers_.size());
         sl.vk_full_k.resize(full_producers_.size());
         sl.vk_full_v.resize(full_producers_.size());
-        for (size_t i = 0; i < sliding_producers_.size(); ++i) {
+        for (size_t i = 0; !slide_on_demand && i < sliding_producers_.size(); ++i) {
           if (!alloc_zero_bytes(vk_slide_half_bytes, sl.vk_slide_k[i], err) ||
               !alloc_zero_bytes(vk_slide_half_bytes, sl.vk_slide_v[i], err)) {
             return false;
@@ -1340,6 +1382,13 @@ class Gemma4Engine {
                                    : 0u;
       const size_t zero_elems = std::max(static_cast<size_t>(max_m) * h, ple_elems);
       if (!alloc_scratch_f32(zero_elems, scratch_zero_, err)) return false;
+      pack_words_ = packable_words();
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (pack_words_ > 0 && gpu_rt_.vk) {
+        // The ceiling was set for one prompt at a time; a pass brings its own buffers on top.
+        gpu_rt_.vk->set_max_vram_budget_bytes(gpu_rt_.vk->max_vram_budget_bytes() + pass_bytes_at_most());
+      }
+#endif
     }
 #endif
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -1396,7 +1445,7 @@ class Gemma4Engine {
   [[nodiscard]] uint64_t elastic_full_bytes() const noexcept { return full_resident_.load(); }
   [[nodiscard]] Gemma4VramUsage vram_usage() const noexcept {
     auto usage = vram_;
-    const auto bytes = elastic_full_bytes();
+    const auto bytes = elastic_full_bytes() + slide_resident_.load();
     if (active_backend_ == Gemma4BackendKind::Cpu) {
       usage.host_resident_bytes += bytes;
     } else {
@@ -1517,7 +1566,7 @@ class Gemma4Engine {
     if (sl.seq_len > 0) {
 #if ANNUL_HAS_GEMMA4_GPU_RT
       if (is_gpu_rt() && gpu_rt_) {
-        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        DeviceTurn turn(*this);
         cp.swa_ring_backups.resize(sl.vk_slide_k.size());
         std::string derr;
         for (size_t i = 0; i < sl.vk_slide_k.size(); ++i) {
@@ -1566,7 +1615,7 @@ class Gemma4Engine {
           err = "Gemma4Engine::rollback_slot: Vulkan SWA backup size mismatch";
           return false;
         }
-        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        DeviceTurn turn(*this);
         for (size_t i = 0; i < sl.vk_slide_k.size(); ++i) {
           const size_t half = sl.vk_slide_k[i].n_bytes;
           if (cp.swa_ring_backups[i].size() != 2u * half) {
@@ -1694,6 +1743,58 @@ class Gemma4Engine {
     return true;
   }
 
+  // True when `eval_rows` takes a prompt of this length: a two-way model, whole on the GPU.
+  [[nodiscard]] bool can_pack(size_t n_tokens, int32_t loop_passes = 1) const noexcept {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    const int32_t passes = (loop_passes > 0) ? loop_passes : opts_.default_loop_passes;
+    return pack_words_ > 0 && passes == 1 && n_tokens > 1u &&
+           n_tokens <= static_cast<size_t>(pack_words_);
+#else
+    (void)n_tokens;
+    (void)loop_passes;
+    return false;
+#endif
+  }
+
+  [[nodiscard]] Gemma4PackedPassStats packed_pass_stats() const noexcept {
+    return {pack_passes_.load(std::memory_order_relaxed), pack_rows_.load(std::memory_order_relaxed),
+            pack_words_run_.load(std::memory_order_relaxed),
+            pack_most_rows_.load(std::memory_order_relaxed)};
+  }
+
+  // Score several whole prompts. They share passes with each other and with every other caller
+  // that waits at the same time; none of them can read another, and none leaves KV behind.
+  // Each prompt must satisfy `can_pack`.
+  bool eval_rows(std::span<const Gemma4RowRequest> rows, std::string& err,
+                 const bool* cancel_flag = nullptr, const std::function<bool()>& cancel_cb = {}) {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (rows.empty()) return true;
+    std::deque<PackTicket> tickets;
+    std::vector<PackTicket*> mine;
+    for (const auto& rq : rows) {
+      if (!initialized_ || rq.out == nullptr || rq.token_ids == nullptr || !can_pack(rq.n_tokens)) {
+        err = "Gemma4Engine::eval_rows: a prompt that no packed pass can take";
+        return false;
+      }
+      PromptPlan plan;
+      if (!plan_prompt(0u, rq.token_ids, rq.n_tokens, rq.media_spans, rq.n_media_spans,
+                       rq.compute_choice, rq.choice_spans, rq.n_choice_spans, rq.capture_l14_mean,
+                       rq.l14_pool_start, rq.l14_pool_end, plan, err)) {
+        return false;
+      }
+      mine.push_back(&tickets.emplace_back(rq, std::move(plan), nullptr, cancel_flag, &cancel_cb));
+    }
+    return run_tickets(mine, err);
+#else
+    (void)rows;
+    (void)cancel_flag;
+    (void)cancel_cb;
+    err = "Gemma4Engine::eval_rows: no packed pass on this backend";
+    return false;
+#endif
+  }
+
+  // `keep_kv` = false: nothing will continue this prompt, so a packed pass leaves the slot empty.
   bool prefill_and_eval(
       int32_t slot,
       const uint32_t* token_ids,
@@ -1711,7 +1812,8 @@ class Gemma4Engine {
       size_t n_choice_spans = 0u,
       bool capture_l14_mean = false,
       size_t l14_pool_start = 0u,
-      size_t l14_pool_end = 0u) {
+      size_t l14_pool_end = 0u,
+      bool keep_kv = true) {
     out.l14_mean_hidden.clear();
     out.choice_span_h_opts.clear();
     if (!initialized_) {
@@ -1744,72 +1846,39 @@ class Gemma4Engine {
       return false;
     }
 
-    // Build media lookup mask for [0..n_tokens) with overflow-safe bounds check.
-    std::vector<const float*> mm_ptr(n_tokens, nullptr);
-    for (size_t s = 0; s < n_media_spans; ++s) {
-      const auto& sp = media_spans[s];
-      if (sp.length > n_tokens || sp.start_pos > n_tokens - sp.length ||
-          (sp.length > 0u && sp.embeddings == nullptr)) {
-        err = "Gemma4Engine: invalid media span bounds";
-        return false;
-      }
-      for (size_t k = 0; k < sp.length; ++k) {
-        mm_ptr[sp.start_pos + k] =
-            sp.embeddings + k * static_cast<size_t>(arch_.hidden_size);
-      }
+    PromptPlan plan;
+    if (!plan_prompt(static_cast<size_t>(sl.seq_len), token_ids, n_tokens, media_spans, n_media_spans,
+                     compute_choice, choice_spans, n_choice_spans, capture_l14_mean, l14_pool_start,
+                     l14_pool_end, plan, err)) {
+      return false;
     }
-
-    // Validate optional `choice_span.v1` option spans and compute `options_start`.
-    const bool use_span =
-        (choice_span_.active && compute_choice && choice_spans != nullptr && n_choice_spans > 0u);
-    const size_t base_pos = static_cast<size_t>(sl.seq_len);
-    const size_t total_seq = base_pos + n_tokens;
-    size_t options_start = total_seq;
-    if (use_span) {
-      if (n_choice_spans > kMaxChoiceOptions) {
-        err = "Gemma4Engine: choice_spans count exceeds " + std::to_string(kMaxChoiceOptions);
-        return false;
-      }
-      for (size_t k = 0u; k < n_choice_spans; ++k) {
-        if (choice_spans[k].start < base_pos ||
-            choice_spans[k].end <= choice_spans[k].start ||
-            choice_spans[k].end > total_seq) {
-          err = "Gemma4Engine: invalid choice_span bounds";
-          return false;
-        }
-        options_start = std::min<size_t>(options_start, choice_spans[k].start);
-      }
-      const size_t tail_k = total_seq - options_start;
-      const int32_t max_ring_tail = slot_ring_tokens_ - arch_.sliding_window + 1;
-      if (max_ring_tail <= 0 || tail_k > static_cast<size_t>(max_ring_tail)) {
-        err = "Gemma4Engine: choice_span tail_k exceeds sliding-window ring retention";
-        return false;
-      }
-    }
-
-    // Precompute full-prompt `xval_num.v1` features once on initial prompt prefill (`sl.seq_len == 0`)
-    // so rank/median stay chunk-invariant and continuation `decode_step`s (`sl.seq_len > 0`) inject
-    // exact 0.0 (zero future-thought numeric leakage, bit-for-bit parity with Rust training).
-    std::vector<float> xval_feats;
-    if (xval_num_.active && sl.seq_len == 0 && archive_ && archive_->has_tokenizer()) {
-      xval_feats = extract_xval_num_features_from_tokenizer(
-          archive_->tokenizer(), token_ids, n_tokens, mm_ptr.data());
-    }
-    const float* xval_ptr = xval_feats.empty() ? nullptr : xval_feats.data();
-
-    size_t eff_l14_start = 0u;
-    size_t eff_l14_end = n_tokens;
-    if (capture_l14_mean && l14_pool_end > l14_pool_start) {
-      if (l14_pool_end > n_tokens) {
-        err = "Gemma4Engine: l14_pool_end exceeds n_tokens";
-        return false;
-      }
-      eff_l14_start = l14_pool_start;
-      eff_l14_end = l14_pool_end;
-    }
+    const std::vector<const float*>& mm_ptr = plan.mm_ptr;
+    const bool use_span = plan.use_span;
+    const size_t total_seq = static_cast<size_t>(sl.seq_len) + n_tokens;
+    const size_t options_start = plan.options_start;
+    const float* xval_ptr = plan.xval_ptr();
+    const size_t eff_l14_start = plan.l14_start;
+    const size_t eff_l14_end = plan.l14_end;
 
     const size_t chunk_max = static_cast<size_t>(opts_.prefill_chunk_size);
     std::vector<float> h_span_tail;
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (sl.seq_len == 0 && can_pack(n_tokens, eff_passes)) {
+      Gemma4RowRequest rq{token_ids,      n_tokens,       media_spans,  n_media_spans,
+                          choice_spans,   n_choice_spans, compute_logits, compute_choice,
+                          capture_l14_mean, l14_pool_start, l14_pool_end, &out};
+      PackTicket t(rq, std::move(plan), keep_kv ? &sl : nullptr, cancel_flag, &cancel_cb);
+      PackTicket* one = &t;
+      if (keep_kv) sl.swa.wrote(static_cast<int32_t>(n_tokens), slot_ring_tokens_);
+      if (!run_tickets(std::span<PackTicket* const>(&one, 1u), err)) return false;
+      if (keep_kv) {
+        sl.token_history.assign(token_ids, token_ids + n_tokens);
+        sl.seq_len = static_cast<int32_t>(n_tokens);
+      }
+      return true;
+    }
+    if (!ensure_slide_pages(sl, err)) return false;
+#endif
     if (arch_.bidirectional_full && sl.seq_len == 0 && n_tokens > 1u) {
       if (opts_.elastic_global_kv && !grow_full(sl, n_tokens, err)) return false;
       sl.swa.wrote(static_cast<int32_t>(n_tokens), slot_ring_tokens_);  // before: a pass that fails wrote too
@@ -1825,23 +1894,8 @@ class Gemma4Engine {
       }
       sl.seq_len = static_cast<int32_t>(n_tokens);
       out.loop_passes_used = eff_passes;
-      if (compute_choice) {
-        const size_t tk = use_span ? (n_tokens - options_start) : 0u;
-        if (!score_choice_letters(out.last_hidden.data(), out.choice_logits, out.choice_tau, err,
-                                  use_span ? h_span_tail.data() : nullptr, tk,
-                                  use_span ? choice_spans : nullptr,
-                                  use_span ? n_choice_spans : 0u,
-                                  use_span ? options_start : 0u,
-                                  use_span ? &out.choice_span_h_opts : nullptr)) {
-          return false;
-        }
-      }
-      if (compute_logits) {
-        if (!compute_tiled_lm_head(out.last_hidden.data(), out.logits, out.argmax_token, err)) {
-          return false;
-        }
-      }
-      return true;
+      return score_whole_prompt(h_span_tail, n_tokens, use_span, options_start, choice_spans,
+                                n_choice_spans, compute_logits, compute_choice, out, err);
     }
 
     // Causal path: when `use_span` is active on CPU, capture lower hidden states + PLE over
@@ -2017,6 +2071,9 @@ class Gemma4Engine {
     auto& sl = slots_[static_cast<size_t>(slot)];
     {
       std::lock_guard<std::mutex> slot_lk(sl.mu);
+#if ANNUL_HAS_GEMMA4_GPU_RT
+      if (!ensure_slide_pages(sl, err)) return false;
+#endif
       for (size_t q = 0; q < n_tails; ++q) {
         if (tails[q].n_tokens == 0u || tails[q].token_ids == nullptr) {
           err = "Gemma4Engine: tail item has empty token_ids";
@@ -2167,6 +2224,7 @@ class Gemma4Engine {
     int32_t in_dim = 0;
     bool is_q8 = false;
     bool is_f16 = false;
+    bool is_tiled = false;  // FP16 in 16x16 tiles
   };
 
   struct EngramSiteWeights {
@@ -2183,6 +2241,7 @@ class Gemma4Engine {
     std::array<float, kEngramV3LoopGammaLen> loop_gamma{};
 #if ANNUL_HAS_GEMMA4_GPU_RT
     int32_t gpu_site_idx = -1;
+    bool is_tiled = false;  // vk_w_k and vk_w_v are FP16 tiles
     Buffer vk_w_k;
     Buffer vk_w_v;
     Buffer vk_q_norm;
@@ -2295,8 +2354,13 @@ class Gemma4Engine {
   }
 
   void reset_full(SlotState& sl) {
+    // An empty slot is reset without the device: a caller must not wait out a pass for it.
+    if (sl.full_bytes == 0u) {
+      ++sl.generation;
+      return;
+    }
 #if ANNUL_HAS_GEMMA4_GPU_RT
-    std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+    DeviceTurn turn(*this);
     sl.vk_full_k.clear();
     sl.vk_full_v.clear();
 #endif
@@ -2306,9 +2370,47 @@ class Gemma4Engine {
     ++sl.generation;
   }
 
+#if ANNUL_HAS_GEMMA4_GPU_RT
+  // Where prompts ride in packed passes most of them never touch a slot, so a slot's sliding pages
+  // come with the first prompt that leaves something in it, and stay.
+  bool ensure_slide_pages(SlotState& sl, std::string& err, bool device_held = false) {
+    if (!is_gpu_rt() || sl.vk_slide_k.empty() || sl.vk_slide_k[0].vk_buf.valid()) return true;
+    std::unique_lock<std::mutex> vk_lk(vulkan_exec_mu_, std::defer_lock);
+    if (!device_held) vk_lk.lock();
+    const size_t half = static_cast<size_t>(slot_ring_tokens_) *
+                        static_cast<size_t>(arch_.num_key_value_heads) *
+                        static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
+    const std::vector<uint8_t> zeros(half, 0u);
+    std::vector<Buffer> k(sl.vk_slide_k.size()), v(sl.vk_slide_v.size());
+    for (auto* planes : {&k, &v}) {
+      for (Buffer& b : *planes) {
+        if (!alloc_own_buffer(half, b, err) || !gpu_rt_->upload(b.vk_buf, zeros.data(), half, 0u, err)) {
+          return false;
+        }
+      }
+    }
+    sl.vk_slide_k.swap(k);
+    sl.vk_slide_v.swap(v);
+    slide_resident_ += 2u * half * sl.vk_slide_k.size();
+    return true;
+  }
+
+  // Device memory that lives as long as `out` and its copies, not as long as the engine.
+  bool alloc_own_buffer(size_t bytes, Buffer& out, std::string& err) {
+    auto buf = std::shared_ptr<gemma4_vulkan::VulkanBuffer>(new gemma4_vulkan::VulkanBuffer{},
+        [rt = gpu_rt_](auto* b) { if (b->valid()) rt.free_buffer(*b); delete b; });
+    if (!gpu_rt_->alloc_buffer(bytes, false, *buf, err)) return false;
+    out.local_owner = buf;
+    out.vk_buf = *buf;
+    out.on_vulkan = true;
+    out.n_bytes = bytes;
+    return true;
+  }
+#endif
+
   // Grow the three physical producers only. All upper readers share their
   // producers, and the independent SWA ring remains intact across growth.
-  bool grow_full(SlotState& sl, size_t need, std::string& err) {
+  bool grow_full(SlotState& sl, size_t need, std::string& err, bool device_held = false) {
     if (need <= sl.full_capacity) return true;
     const size_t rows = std::min<size_t>(opts_.max_full_ctx,
         std::max<size_t>({kGemma4KvPageTokens, need, sl.full_capacity * 2}));
@@ -2317,21 +2419,16 @@ class Gemma4Engine {
     try {
 #if ANNUL_HAS_GEMMA4_GPU_RT
       if (is_gpu_rt()) {
-        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        std::unique_lock<std::mutex> vk_lk(vulkan_exec_mu_, std::defer_lock);
+        if (!device_held) vk_lk.lock();
         const size_t plane = rows * arch_.full_kv_heads() * arch_.global_head_dim * sizeof(uint16_t);
         std::vector<Buffer> k(producers), v(producers);
         auto make = [&](Buffer& dst, const std::vector<Buffer>& old, size_t i) {
-          auto buf = std::shared_ptr<gemma4_vulkan::VulkanBuffer>(new gemma4_vulkan::VulkanBuffer{},
-              [rt = gpu_rt_](auto* b) { if (b->valid()) rt.free_buffer(*b); delete b; });
-          if (!gpu_rt_->alloc_buffer(plane, false, *buf, err)) return false;
-          dst.local_owner = buf;
-          dst.vk_buf = *buf;
-          dst.on_vulkan = true;
-          dst.n_bytes = plane;
+          if (!alloc_own_buffer(plane, dst, err)) return false;
           if (!sl.full_capacity) return true;
           std::vector<uint8_t> tmp(old[i].n_bytes);
           return gpu_rt_->download(tmp.data(), old[i].vk_buf, tmp.size(), 0, err) &&
-                 gpu_rt_->upload(*buf, tmp.data(), tmp.size(), 0, err);
+                 gpu_rt_->upload(dst.vk_buf, tmp.data(), tmp.size(), 0, err);
         };
         for (size_t i = 0; i < producers; ++i)
           if (!make(k[i], sl.vk_full_k, i) || !make(v[i], sl.vk_full_v, i)) return false;
@@ -2459,6 +2556,18 @@ class Gemma4Engine {
     return true;
   }
 
+#if ANNUL_HAS_GEMMA4_GPU_RT
+  bool upload_f16_tiles(const std::vector<float>& src, int32_t rows, int32_t cols, Buffer& out,
+                        std::string& err) {
+    std::vector<uint16_t> half(src.size()), tiles(src.size());
+    for (size_t i = 0u; i < src.size(); ++i) half[i] = quant::f32_to_f16(std::clamp(src[i], -65504.0f, 65504.0f));
+    gemma4_vulkan::f16_rows_to_tiles(half.data(), static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
+                                     tiles.data());
+    return alloc_raw_buffer(tiles.size() * sizeof(uint16_t), out, err) &&
+           gpu_rt_->upload(out.vk_buf, tiles.data(), tiles.size() * sizeof(uint16_t), 0u, err);
+  }
+#endif
+
   static void convert_bf16_to_f16_inplace(std::vector<uint16_t>& vals) noexcept {
     for (uint16_t& v : vals) {
       const float f = std::clamp(quant::bf16_to_f32(v), -65504.0f, 65504.0f);
@@ -2466,12 +2575,32 @@ class Gemma4Engine {
     }
   }
 
-  bool load_weight_16bit(std::string_view name, bool as_f16, Buffer& out, std::string& err) {
+  // True when a matrix of this shape is kept in FP16 tiles: the device has the product for it.
+  [[nodiscard]] bool tiles_fit(uint64_t rows, uint64_t cols) const noexcept {
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    return is_gpu_rt() && gpu_rt_.supports_f16_tiles() && rows % 16u == 0u && cols % 16u == 0u;
+#else
+    (void)rows;
+    (void)cols;
+    return false;
+#endif
+  }
+
+  bool load_weight_16bit(std::string_view name, bool as_f16, Buffer& out, std::string& err,
+                         [[maybe_unused]] bool tiled = false) {
     const auto* tv = archive_->require_tensor(name, err);
     if (!tv) return false;
     std::vector<uint16_t> vals;
     if (!tv->read_bf16(vals, err)) return false;
     if (as_f16) convert_bf16_to_f16_inplace(vals);
+#if ANNUL_HAS_GEMMA4_GPU_RT
+    if (tiled) {
+      std::vector<uint16_t> tiles(vals.size());
+      gemma4_vulkan::f16_rows_to_tiles(vals.data(), static_cast<uint32_t>(tv->shape[0]),
+                                       static_cast<uint32_t>(tv->shape[1]), tiles.data());
+      vals.swap(tiles);
+    }
+#endif
     const size_t bytes = vals.size() * sizeof(uint16_t);
     if (!alloc_raw_buffer(bytes, out, err)) return false;
 #if ANNUL_HAS_GEMMA4_GPU_RT
@@ -2522,10 +2651,126 @@ class Gemma4Engine {
 #else
         false;
 #endif
-    if (!load_weight_16bit(name, use_f16, out.buf, err)) return false;
+    out.is_tiled = use_f16 && tiles_fit(tv->shape[0], tv->shape[1]);
+    if (!load_weight_16bit(name, use_f16, out.buf, err, out.is_tiled)) return false;
     out.is_q8 = false;
     out.is_f16 = use_f16;
     return true;
+  }
+
+  // What a prompt asks of a pass, checked and worked out before any of it runs.
+  struct PromptPlan {
+    std::vector<const float*> mm_ptr;
+    std::vector<float> xval_feats;
+    bool use_span = false;
+    size_t options_start = 0u;  // absolute; the sequence end when no option spans are read
+    size_t l14_start = 0u;
+    size_t l14_end = 0u;
+    [[nodiscard]] const float* xval_ptr() const noexcept {
+      return xval_feats.empty() ? nullptr : xval_feats.data();
+    }
+  };
+
+  bool plan_prompt(size_t base_pos,
+                   const uint32_t* token_ids,
+                   size_t n_tokens,
+                   const Gemma4MediaSpan* media_spans,
+                   size_t n_media_spans,
+                   bool compute_choice,
+                   const Gemma4ChoiceSpan* choice_spans,
+                   size_t n_choice_spans,
+                   bool capture_l14_mean,
+                   size_t l14_pool_start,
+                   size_t l14_pool_end,
+                   PromptPlan& out,
+                   std::string& err) const {
+    out.mm_ptr.assign(n_tokens, nullptr);
+    for (size_t s = 0; s < n_media_spans; ++s) {
+      const auto& sp = media_spans[s];
+      if (sp.length > n_tokens || sp.start_pos > n_tokens - sp.length ||
+          (sp.length > 0u && sp.embeddings == nullptr)) {
+        err = "Gemma4Engine: invalid media span bounds";
+        return false;
+      }
+      for (size_t k = 0; k < sp.length; ++k) {
+        out.mm_ptr[sp.start_pos + k] =
+            sp.embeddings + k * static_cast<size_t>(arch_.hidden_size);
+      }
+    }
+
+    // Validate optional `choice_span.v1` option spans and compute `options_start`.
+    out.use_span =
+        (choice_span_.active && compute_choice && choice_spans != nullptr && n_choice_spans > 0u);
+    const size_t total_seq = base_pos + n_tokens;
+    out.options_start = total_seq;
+    if (out.use_span) {
+      if (n_choice_spans > kMaxChoiceOptions) {
+        err = "Gemma4Engine: choice_spans count exceeds " + std::to_string(kMaxChoiceOptions);
+        return false;
+      }
+      for (size_t k = 0u; k < n_choice_spans; ++k) {
+        if (choice_spans[k].start < base_pos ||
+            choice_spans[k].end <= choice_spans[k].start ||
+            choice_spans[k].end > total_seq) {
+          err = "Gemma4Engine: invalid choice_span bounds";
+          return false;
+        }
+        out.options_start = std::min<size_t>(out.options_start, choice_spans[k].start);
+      }
+      const size_t tail_k = total_seq - out.options_start;
+      const int32_t max_ring_tail = slot_ring_tokens_ - arch_.sliding_window + 1;
+      if (max_ring_tail <= 0 || tail_k > static_cast<size_t>(max_ring_tail)) {
+        err = "Gemma4Engine: choice_span tail_k exceeds sliding-window ring retention";
+        return false;
+      }
+    }
+
+    // Full-prompt `xval_num.v1` features exist only for an initial prompt (`base_pos == 0`), so
+    // rank/median stay chunk-invariant and a continuation injects exact 0.0 (zero future-thought
+    // numeric leakage, bit-for-bit parity with training).
+    out.xval_feats.clear();
+    if (xval_num_.active && base_pos == 0u && archive_ && archive_->has_tokenizer()) {
+      out.xval_feats = extract_xval_num_features_from_tokenizer(
+          archive_->tokenizer(), token_ids, n_tokens, out.mm_ptr.data());
+    }
+
+    out.l14_start = 0u;
+    out.l14_end = n_tokens;
+    if (capture_l14_mean && l14_pool_end > l14_pool_start) {
+      if (l14_pool_end > n_tokens) {
+        err = "Gemma4Engine: l14_pool_end exceeds n_tokens";
+        return false;
+      }
+      out.l14_start = l14_pool_start;
+      out.l14_end = l14_pool_end;
+    }
+    return true;
+  }
+
+  // Read one whole prompt's scores from its final hidden states.
+  bool score_whole_prompt(const std::vector<float>& h_span_tail,
+                          size_t n_tokens,
+                          bool use_span,
+                          size_t options_start,
+                          const Gemma4ChoiceSpan* choice_spans,
+                          size_t n_choice_spans,
+                          bool compute_logits,
+                          bool compute_choice,
+                          Gemma4ForwardResult& out,
+                          std::string& err) {
+    if (compute_choice) {
+      const size_t tk = use_span ? (n_tokens - options_start) : 0u;
+      if (!score_choice_letters(out.last_hidden.data(), out.choice_logits, out.choice_tau, err,
+                                use_span ? h_span_tail.data() : nullptr, tk,
+                                use_span ? choice_spans : nullptr,
+                                use_span ? n_choice_spans : 0u,
+                                use_span ? options_start : 0u,
+                                use_span ? &out.choice_span_h_opts : nullptr)) {
+        return false;
+      }
+    }
+    return !compute_logits ||
+           compute_tiled_lm_head(out.last_hidden.data(), out.logits, out.argmax_token, err);
   }
 
   bool gather_chunk_inputs(
@@ -2535,14 +2780,32 @@ class Gemma4Engine {
       int32_t M,
       std::string& err,
       const float* xval_feats = nullptr,
-      size_t xval_offset = 0u) {
-    const int32_t h = arch_.hidden_size;
-    const float emb_scale = arch_.embed_scale();
+      size_t xval_offset = 0u) const {
     float* h_dst =
 #if ANNUL_HAS_GEMMA4_GPU_RT
         (is_gpu_rt()) ? sl.sc.vk_host_h.data() :
 #endif
         sl.sc.h.f32_mut();
+    float* ple_dst =
+#if ANNUL_HAS_GEMMA4_GPU_RT
+        (is_gpu_rt()) ? sl.sc.vk_host_ple_tok.data() :
+#endif
+        (arch_.ple_dim > 0 ? sl.sc.ple_tok.f32_mut() : nullptr);
+    return gather_inputs(token_ids, mm_embeds, M, xval_feats, xval_offset, h_dst, ple_dst, err);
+  }
+
+  // Embed `M` words: hidden states into `h_dst`, per-layer embeddings `[M, n_l, ple_d]` into `ple_dst`.
+  bool gather_inputs(
+      const uint32_t* token_ids,
+      const float* const* mm_embeds,
+      int32_t M,
+      const float* xval_feats,
+      size_t xval_offset,
+      float* h_dst,
+      float* ple_dst,
+      std::string& err) const {
+    const int32_t h = arch_.hidden_size;
+    const float emb_scale = arch_.embed_scale();
 
     for (int32_t m = 0; m < M; ++m) {
       if (mm_embeds && mm_embeds[m] != nullptr) {
@@ -2576,11 +2839,6 @@ class Gemma4Engine {
         }
         ple_ids[static_cast<size_t>(m)] = tid;
       }
-      float* ple_dst =
-#if ANNUL_HAS_GEMMA4_GPU_RT
-          (is_gpu_rt()) ? sl.sc.vk_host_ple_tok.data() :
-#endif
-          sl.sc.ple_tok.f32_mut();
       if (!embed_ple_tv_->gather_rows_f32(
               ple_ids.data(),
               static_cast<size_t>(M),
@@ -4309,7 +4567,8 @@ class Gemma4Engine {
       const WeightMat& w,
       const kps::keel::gemma4_vulkan::VulkanBuffer& y,
       int32_t M,
-      std::string& err) const {
+      std::string& err,
+      bool same_input = false) const {
     if (w.is_q8) {
       return gpu_rt_->dispatch_gemv_q8(
           w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
@@ -4319,9 +4578,17 @@ class Gemma4Engine {
     return gpu_rt_->dispatch_gemm(
         w.buf.vk_buf, x, nullptr, y, static_cast<uint32_t>(w.out_dim),
         static_cast<uint32_t>(w.in_dim), static_cast<uint32_t>(M),
-        w.is_f16 ? kps::keel::gemma4_vulkan::GemmDtype::F16
-                 : kps::keel::gemma4_vulkan::GemmDtype::BF16,
-        static_cast<uint32_t>(w.out_dim), err);
+        w.is_tiled ? kps::keel::gemma4_vulkan::GemmDtype::F16Tiles
+        : w.is_f16 ? kps::keel::gemma4_vulkan::GemmDtype::F16
+                   : kps::keel::gemma4_vulkan::GemmDtype::BF16,
+        static_cast<uint32_t>(w.out_dim), err, same_input);
+  }
+
+  [[nodiscard]] kps::keel::gemma4_vulkan::GemmDtype ple_model_proj_dtype() const noexcept {
+    using kps::keel::gemma4_vulkan::GemmDtype;
+    return ple_model_proj_is_tiled_ ? GemmDtype::F16Tiles
+           : ple_model_proj_is_f16_ ? GemmDtype::F16
+                                    : GemmDtype::BF16;
   }
 
   bool vk_ensure_batch(bool& in_batch, uint32_t& batch_ops, uint32_t needed, std::string& err) const {
@@ -4422,7 +4689,8 @@ class Gemma4Engine {
       const kps::keel::gemma4_vulkan::VulkanBuffer& e_buf,
       bool& in_batch,
       uint32_t& batch_ops,
-      std::string& err) const {
+      std::string& err,
+      const kps::keel::gemma4_vulkan::VulkanBuffer* h_io = nullptr) const {
     using kps::keel::gemma4_vulkan::GemmDtype;
     if (!eg.active || M <= 0) return true;
     if (!vk_ensure_batch(in_batch, batch_ops, 4u, err)) return false;
@@ -4431,17 +4699,18 @@ class Gemma4Engine {
     const uint32_t um = static_cast<uint32_t>(M);
     const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(arch_.hidden_size));
 
+    const GemmDtype dtype = eg.is_tiled ? GemmDtype::F16Tiles : GemmDtype::F32;
     gpu_rt_->set_auto_barrier(false);
     const bool kv_ok =
         gpu_rt_->dispatch_gemm(eg.vk_w_k.vk_buf, e_buf, nullptr, sl.sc.norm.vk_buf,
-                               uh, ud, um, GemmDtype::F32, uh, err) &&
+                               uh, ud, um, dtype, uh, err) &&
         gpu_rt_->dispatch_gemm(eg.vk_w_v.vk_buf, e_buf, nullptr, sl.sc.proj.vk_buf,
-                               uh, ud, um, GemmDtype::F32, uh, err);
+                               uh, ud, um, dtype, uh, err, /*same_input=*/true);
     gpu_rt_->set_auto_barrier(true);
     gpu_rt_->emit_barrier();
     if (!kv_ok) return false;
     return gpu_rt_->dispatch_engram_gate(
-        sl.sc.h.vk_buf, sl.sc.norm.vk_buf, sl.sc.proj.vk_buf,
+        h_io ? *h_io : sl.sc.h.vk_buf, sl.sc.norm.vk_buf, sl.sc.proj.vk_buf,
         eg.vk_q_norm.vk_buf, eg.vk_k_norm.vk_buf,
         um, uh, arch_.rms_norm_eps, inv_sqrt_h, err);
   }
@@ -4589,6 +4858,19 @@ class Gemma4Engine {
     return gpu_rt_->upload(sl.sc.h.vk_buf, sl.sc.vk_host_h.data(), mh_bytes, 0u, err);
   }
 
+  // One stretch of a packed pass, as a layer sees it.
+  struct PassView {
+    kps::keel::gemma4_vulkan::VulkanBuffer h;      // this stretch's hidden states, read and written
+    kps::keel::gemma4_vulkan::VulkanBuffer spans;  // KvSpan per query of this stretch
+    const std::array<std::vector<kps::keel::gemma4_vulkan::VulkanBuffer>, 4>* planes = nullptr;
+    uint32_t kv_words = 0u;
+    int32_t ple_first_layer = 0;
+    [[nodiscard]] const kps::keel::gemma4_vulkan::VulkanBuffer& kv(bool full, bool value,
+                                                                   int32_t idx) const {
+      return (*planes)[(full ? 2u : 0u) + (value ? 1u : 0u)][static_cast<size_t>(idx)];
+    }
+  };
+
   bool vk_run_layer(
       SlotState& sl,
       int32_t layer_idx,
@@ -4603,7 +4885,8 @@ class Gemma4Engine {
       bool skip_kv_write = false,
       uint32_t bidir_kv_len = 0u,
       bool skip_engram = false,
-      int32_t loop_step = 0) const {
+      int32_t loop_step = 0,
+      const PassView* pass = nullptr) const {
     using kps::keel::gemma4_vulkan::ElementwiseMode;
     using kps::keel::gemma4_vulkan::RmsNormMode;
     using kps::keel::gemma4_vulkan::RopeMode;
@@ -4619,7 +4902,10 @@ class Gemma4Engine {
     const float eps = arch_.rms_norm_eps;
     const uint32_t um = static_cast<uint32_t>(M);
     const uint32_t mh = static_cast<uint32_t>(M * h);
-    const uint32_t ring = lw.is_full ? 0u : static_cast<uint32_t>(slot_ring_tokens_);
+    // One prompt keeps its hidden states in the scratch and its KV in its slot; a packed pass
+    // brings its own of both, linear, and names what each query may read.
+    const auto& h_io = pass ? pass->h : sl.sc.h.vk_buf;
+    const uint32_t ring = (pass || lw.is_full) ? 0u : static_cast<uint32_t>(slot_ring_tokens_);
     const uint32_t swa = lw.is_full ? 0u : static_cast<uint32_t>(arch_.sliding_window);
     const RopeMode rope_mode = lw.is_full ? RopeMode::Proportional : RopeMode::DefaultFull;
     const float theta = lw.is_full ? arch_.full_rope.theta : arch_.sliding_rope.theta;
@@ -4697,7 +4983,7 @@ class Gemma4Engine {
     }
 
     // 1. Attention
-    if (!gpu_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &lw.input_ln.vk_buf,
+    if (!gpu_rt_->dispatch_rmsnorm(h_io, &lw.input_ln.vk_buf,
                                       sl.sc.norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
         !vk_linear(sl.sc.norm.vk_buf, lw.q_proj, sl.sc.q.vk_buf, M, err) ||
@@ -4714,13 +5000,16 @@ class Gemma4Engine {
     const int32_t prod_layer =
         (lw.is_kv_shared && !lw.has_kv_unshare) ? lw.producer_layer : layer_idx;
     const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(prod_layer)];
-    const auto& kv_k = lw.is_full ? sl.vk_full_k[static_cast<size_t>(kv_idx)].vk_buf
-                                  : sl.vk_slide_k[static_cast<size_t>(kv_idx)].vk_buf;
-    const auto& kv_v = lw.is_full ? sl.vk_full_v[static_cast<size_t>(kv_idx)].vk_buf
-                                  : sl.vk_slide_v[static_cast<size_t>(kv_idx)].vk_buf;
+    const auto& kv_k = pass         ? pass->kv(lw.is_full, false, kv_idx)
+                       : lw.is_full ? sl.vk_full_k[static_cast<size_t>(kv_idx)].vk_buf
+                                    : sl.vk_slide_k[static_cast<size_t>(kv_idx)].vk_buf;
+    const auto& kv_v = pass         ? pass->kv(lw.is_full, true, kv_idx)
+                       : lw.is_full ? sl.vk_full_v[static_cast<size_t>(kv_idx)].vk_buf
+                                    : sl.vk_slide_v[static_cast<size_t>(kv_idx)].vk_buf;
 
     if (!lw.is_kv_shared && !skip_kv_write) {
-      if (!vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, M, err) ||
+      // Q, K and V read the same normed words.
+      if (!vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, M, err, /*same_input=*/true) ||
           !gpu_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf,
                                         sl.sc.k_norm.vk_buf,
                                         um * static_cast<uint32_t>(n_kv),
@@ -4729,7 +5018,8 @@ class Gemma4Engine {
           !gpu_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, pos_buf, um,
                                      static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd),
                                      rot_dim, rope_mode, theta, err) ||
-          !vk_linear(sl.sc.norm.vk_buf, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v.vk_buf, M, err) ||
+          !vk_linear(sl.sc.norm.vk_buf, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v.vk_buf, M, err,
+                     /*same_input=*/true) ||
           !gpu_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
                                         um * static_cast<uint32_t>(n_kv),
                                         static_cast<uint32_t>(hd), RmsNormMode::Unscaled, eps,
@@ -4755,16 +5045,21 @@ class Gemma4Engine {
 
     const uint32_t attn_kv_len = (bidir_kv_len > 0u) ? bidir_kv_len : static_cast<uint32_t>(pos_start + M);
     const uint32_t attn_swa = (bidir_kv_len > 0u) ? 0xFFFFFFFFu : swa;
-    if (!gpu_rt_->dispatch_attn(sl.sc.q_norm.vk_buf, kv_k, kv_v, sl.sc.attn.vk_buf,
-                                   static_cast<uint32_t>(n_q), static_cast<uint32_t>(n_kv),
-                                   static_cast<uint32_t>(hd),
-                                   attn_kv_len,
-                                   static_cast<uint32_t>(pos_start), um, attn_swa, ring, 1.0f, err) ||
+    const bool attn_ok =
+        pass ? gpu_rt_->dispatch_attn_rows(
+                   sl.sc.q_norm.vk_buf, kv_k, kv_v, pass->spans, sl.sc.attn.vk_buf,
+                   static_cast<uint32_t>(n_q), static_cast<uint32_t>(n_kv),
+                   static_cast<uint32_t>(hd), pass->kv_words, um, 1.0f, err)
+             : gpu_rt_->dispatch_attn(
+                   sl.sc.q_norm.vk_buf, kv_k, kv_v, sl.sc.attn.vk_buf, static_cast<uint32_t>(n_q),
+                   static_cast<uint32_t>(n_kv), static_cast<uint32_t>(hd), attn_kv_len,
+                   static_cast<uint32_t>(pos_start), um, attn_swa, ring, 1.0f, err);
+    if (!attn_ok ||
         !vk_linear(sl.sc.attn.vk_buf, lw.o_proj, sl.sc.proj.vk_buf, M, err) ||
         !gpu_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_attn_ln.vk_buf,
                                       sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
-        !gpu_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
+        !gpu_rt_->dispatch_elementwise(h_io, &sl.sc.proj_norm.vk_buf,
                                           sl.sc.h2.vk_buf, mh,
                                           ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
       return false;
@@ -4779,7 +5074,7 @@ class Gemma4Engine {
     gpu_rt_->set_auto_barrier(false);
     const bool mlp_gu_ok =
         vk_linear(sl.sc.norm.vk_buf, lw.gate_proj, sl.sc.gate.vk_buf, M, err) &&
-        vk_linear(sl.sc.norm.vk_buf, lw.up_proj, sl.sc.up.vk_buf, M, err);
+        vk_linear(sl.sc.norm.vk_buf, lw.up_proj, sl.sc.up.vk_buf, M, err, /*same_input=*/true);
     gpu_rt_->set_auto_barrier(true);
     gpu_rt_->emit_barrier();
     if (!mlp_gu_ok ||
@@ -4792,7 +5087,7 @@ class Gemma4Engine {
                                       sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
                                       RmsNormMode::ScaledBF16, eps, err) ||
         !gpu_rt_->dispatch_elementwise(sl.sc.h2.vk_buf, &sl.sc.proj_norm.vk_buf,
-                                          sl.sc.h.vk_buf, mh,
+                                          h_io, mh,
                                           ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
       return false;
     }
@@ -4802,9 +5097,10 @@ class Gemma4Engine {
       const int32_t ple_d = arch_.ple_dim;
       auto ple_slice = ple_layer_buf;
       ple_slice.offset +=
-          static_cast<uint64_t>(layer_idx) * static_cast<uint64_t>(ple_layer_stride_f32) *
+          static_cast<uint64_t>(layer_idx - (pass ? pass->ple_first_layer : 0)) *
+          static_cast<uint64_t>(ple_layer_stride_f32) *
           sizeof(float);
-      if (!vk_linear(sl.sc.h.vk_buf, lw.ple_gate, sl.sc.ple_gate.vk_buf, M, err) ||
+      if (!vk_linear(h_io, lw.ple_gate, sl.sc.ple_gate.vk_buf, M, err) ||
           !gpu_rt_->dispatch_elementwise(sl.sc.ple_gate.vk_buf, &ple_slice,
                                             sl.sc.ple_gate_act.vk_buf,
                                             static_cast<uint32_t>(M * ple_d),
@@ -4813,22 +5109,22 @@ class Gemma4Engine {
           !gpu_rt_->dispatch_rmsnorm(sl.sc.proj.vk_buf, &lw.post_ple_ln.vk_buf,
                                         sl.sc.proj_norm.vk_buf, um, static_cast<uint32_t>(h),
                                         RmsNormMode::ScaledBF16, eps, err) ||
-          !gpu_rt_->dispatch_elementwise(sl.sc.h.vk_buf, &sl.sc.proj_norm.vk_buf,
+          !gpu_rt_->dispatch_elementwise(h_io, &sl.sc.proj_norm.vk_buf,
                                             sl.sc.h2.vk_buf, mh,
                                             ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err) ||
           !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
-                                            sl.sc.h.vk_buf, mh,
+                                            h_io, mh,
                                             ElementwiseMode::ScaledResidualAdd, lw.layer_scalar,
                                             0.0f, err)) {
         return false;
       }
     } else if (lw.layer_scalar != 1.0f) {
-      if (!gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h.vk_buf,
+      if (!gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &h_io,
                                             sl.sc.h2.vk_buf, mh,
                                             ElementwiseMode::ScaledResidualAdd, lw.layer_scalar,
                                             0.0f, err) ||
           !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.h2.vk_buf,
-                                            sl.sc.h.vk_buf, mh,
+                                            h_io, mh,
                                             ElementwiseMode::ScaledResidualAdd, 1.0f, 0.0f, err)) {
         return false;
       }
@@ -4985,6 +5281,621 @@ class Gemma4Engine {
     return gpu_rt_->download(out.last_hidden.data(), sl.sc.norm.vk_buf, tail_h_bytes, 0u, err);
   }
 
+  // K and V of `M` words of a full-attention layer, from hidden states on the GPU. A two-way layer
+  // needs them of every word it may read before its first query runs.
+  bool vk_write_full_kv(
+      SlotState& sl,
+      const LayerWeights& lw,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& h_in,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& pos_buf,
+      int32_t M,
+      uint32_t kv_start,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& kv_k,
+      const kps::keel::gemma4_vulkan::VulkanBuffer& kv_v,
+      bool& in_b,
+      uint32_t& b_ops,
+      std::string& err) const {
+    using kps::keel::gemma4_vulkan::RmsNormMode;
+    using kps::keel::gemma4_vulkan::RopeMode;
+    const uint32_t um = static_cast<uint32_t>(M);
+    const uint32_t h = static_cast<uint32_t>(arch_.hidden_size);
+    const uint32_t hd = static_cast<uint32_t>(lw.head_dim);
+    const uint32_t n_kv = static_cast<uint32_t>(arch_.full_kv_heads());
+    const float eps = arch_.rms_norm_eps;
+    const uint32_t rot_dim = static_cast<uint32_t>(std::max(
+        2, static_cast<int32_t>(std::lround(lw.head_dim * arch_.full_rope.partial_rotary_factor))));
+    return vk_ensure_batch(in_b, b_ops, 16u, err) &&
+           gpu_rt_->dispatch_rmsnorm(h_in, &lw.input_ln.vk_buf, sl.sc.norm.vk_buf, um, h,
+                                     RmsNormMode::ScaledBF16, eps, err) &&
+           vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, M, err) &&
+           gpu_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf, sl.sc.k_norm.vk_buf,
+                                     um * n_kv, hd, RmsNormMode::ScaledBF16, eps, err) &&
+           gpu_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, pos_buf, um, n_kv, hd, rot_dim,
+                                  RopeMode::Proportional, arch_.full_rope.theta, err) &&
+           vk_linear(sl.sc.norm.vk_buf, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v.vk_buf, M, err,
+                     /*same_input=*/true) &&
+           gpu_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf, um * n_kv, hd,
+                                     RmsNormMode::Unscaled, eps, err) &&
+           gpu_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf, kv_k, kv_v, um,
+                                           n_kv, hd, kv_start, 0u, err);
+  }
+
+  // -------------------------------------------------------------------------
+  // Packed passes: every waiting prompt of a two-way model in one forward pass
+  // -------------------------------------------------------------------------
+  using GpuBuf = kps::keel::gemma4_vulkan::VulkanBuffer;
+
+  // The host side of one row, filled by its own caller before the pass. Reused, never cleared:
+  // a row writes and uploads exactly its own words.
+  struct PackHost {
+    std::vector<float> h;
+    std::vector<float> ple_tok;
+    std::vector<float> engram;
+    [[nodiscard]] size_t bytes() const noexcept {
+      return (h.capacity() + ple_tok.capacity() + engram.capacity()) * sizeof(float);
+    }
+  };
+
+  // One prompt that waits for a pass.
+  struct PackTicket {
+    PackTicket(const Gemma4RowRequest& request, PromptPlan&& p, SlotState* slot,
+               const bool* flag, const std::function<bool()>* cb)
+        : rq(request), plan(std::move(p)), keep(slot), cancel_flag(flag), cancel_cb(cb),
+          words(static_cast<int32_t>(request.n_tokens)) {}
+    [[nodiscard]] bool cancelled() const {
+      return (cancel_flag && *cancel_flag) || (cancel_cb && *cancel_cb && (*cancel_cb)());
+    }
+    [[nodiscard]] int32_t tail_start() const noexcept {
+      return plan.use_span ? static_cast<int32_t>(plan.options_start) : words - 1;
+    }
+
+    const Gemma4RowRequest rq;
+    PromptPlan plan;
+    SlotState* keep = nullptr;  // this row's KV is left in the slot, so that it can be continued
+    const bool* cancel_flag = nullptr;
+    const std::function<bool()>* cancel_cb = nullptr;
+    int32_t words = 0;
+    bool done = false;
+
+    std::unique_ptr<PackHost> host;
+    std::vector<float> tail_h;    // final hidden states of the tail
+    std::vector<float> l14_rows;  // hidden states the L14 mean is taken over
+    bool ok = false;
+    std::string err;
+  };
+
+  // Device buffers of the running pass and of no one else. Working space inside a layer is slot 0's
+  // scratch; both are used only while `vulkan_exec_mu_` is held.
+  struct PassBuffers {
+    GpuBuf h, tail_h, ple, tail_ple, pos, spans;
+    std::array<std::vector<GpuBuf>, 4> planes;  // sliding K, V; full K, V
+  };
+
+  static constexpr size_t kPackMaxRows = 64u;
+  static constexpr int32_t kPackAlign = 64;  // words: keeps every per-word view 256-byte aligned
+
+  // Words of one stretch: the scratch holds this many at a time.
+  [[nodiscard]] int32_t pack_stretch() const noexcept {
+    return (opts_.prefill_chunk_size / kPackAlign) * kPackAlign;
+  }
+
+  // The word budget this model and device run packed passes with; 0 when a feature needs a prompt
+  // to itself (context across words on the host, unshared upper KV, an older kernel module).
+  [[nodiscard]] int32_t packable_words() const noexcept {
+    bool ok = opts_.packed_pass_words > 0 && is_gpu_rt() && arch_.bidirectional_full &&
+              !kv_unshare_active_ && pack_stretch() > 0 && gpu_rt_.has_attn_rows() &&
+              gpu_rt_.has_layout_ops();
+    const int32_t first_shared = arch_.first_kv_shared_layer();
+    for (int32_t i = 0; ok && i < arch_.num_hidden_layers; ++i) {
+      const auto& eg = layers_[static_cast<size_t>(i)].engram;
+      if (eg.active) {
+        ok = i < first_shared && eg.version != 3 && eg.gpu_site_idx >= 0 && gpu_rt_.has_engram_gate();
+      }
+    }
+    return ok ? std::min(opts_.packed_pass_words, opts_.max_full_ctx * 64) : 0;
+  }
+
+  void free_pass_buffers() noexcept {
+    for (GpuBuf* b : {&pass_.h, &pass_.tail_h, &pass_.ple, &pass_.tail_ple, &pass_.pos, &pass_.spans}) {
+      if (b->valid()) gpu_rt_.free_buffer(*b);
+    }
+    for (auto& set : pass_.planes) {
+      for (auto& b : set) {
+        if (b.valid()) gpu_rt_.free_buffer(b);
+      }
+      set.clear();
+    }
+    pack_words_ = 0;
+    pack_hosts_.clear();
+    pack_hosts_bytes_ = 0u;
+  }
+
+  // What the buffers of a full pass and its host copies can add up to.
+  [[nodiscard]] uint64_t pass_bytes_at_most() const noexcept {
+    const uint64_t h = static_cast<uint64_t>(arch_.hidden_size) * sizeof(float);
+    const uint64_t ple = static_cast<uint64_t>(arch_.ple_dim) * sizeof(float);
+    const uint64_t layers = static_cast<uint64_t>(arch_.num_hidden_layers);
+    const uint64_t kv = 2u * sizeof(uint16_t) *
+                        (sliding_producers_.size() * static_cast<uint64_t>(arch_.num_key_value_heads) *
+                             static_cast<uint64_t>(arch_.head_dim) +
+                         full_producers_.size() * static_cast<uint64_t>(arch_.full_kv_heads()) *
+                             static_cast<uint64_t>(arch_.global_head_dim));
+    const uint64_t engram = static_cast<uint64_t>(num_engram_sites_) * kEngramDim * sizeof(float);
+    // On the device: hidden states twice, per-layer rows twice, KV. On the host side of a batch: all
+    // inputs once and what is read back, each in a buffer that may have doubled.
+    const uint64_t per_word = 2u * h + 2u * layers * ple + kv + 64u + 2u * (3u * h + 2u * layers * ple + engram);
+    return (static_cast<uint64_t>(pack_words_) + 8u * kPackAlign) * per_word;
+  }
+
+  // Grows in quarters of the budget, so a quiet server holds little and a busy one settles at once.
+  bool ensure_pass_buffer(GpuBuf& b, size_t bytes_per_word, int32_t words, std::string& err) {
+    const size_t step = static_cast<size_t>(std::max(kPackAlign, pack_words_ / 4));
+    const size_t rows = (static_cast<size_t>(words) + step - 1u) / step * step;
+    if (b.valid() && b.size >= rows * bytes_per_word) return true;
+    if (b.valid()) gpu_rt_.free_buffer(b);
+    return gpu_rt_.alloc_buffer(rows * bytes_per_word, false, b, err);
+  }
+
+  std::unique_ptr<PackHost> take_pack_host() {
+    std::lock_guard<std::mutex> lk(pack_host_mu_);
+    if (pack_hosts_.empty()) return std::make_unique<PackHost>();
+    auto host = std::move(pack_hosts_.back());
+    pack_hosts_.pop_back();
+    pack_hosts_bytes_ -= host->bytes();
+    return host;
+  }
+
+  // Kept for the next row, up to what one full pass needs; more than that goes back to the system.
+  void return_pack_host(std::unique_ptr<PackHost> host) {
+    if (!host) return;
+    const size_t word = (static_cast<size_t>(arch_.hidden_size) +
+                         static_cast<size_t>(arch_.num_hidden_layers) * static_cast<size_t>(arch_.ple_dim) +
+                         static_cast<size_t>(num_engram_sites_) * kEngramDim) * sizeof(float);
+    std::lock_guard<std::mutex> lk(pack_host_mu_);
+    if (pack_hosts_bytes_ + host->bytes() > static_cast<size_t>(pack_words_) * word) return;
+    pack_hosts_bytes_ += host->bytes();
+    pack_hosts_.push_back(std::move(host));
+  }
+
+  // Everything the host does for a row, on its caller's thread and without the device.
+  bool prepare_ticket(PackTicket& t, std::string& err) {
+    const size_t n = t.rq.n_tokens;
+    auto room = [](std::vector<float>& v, size_t need) {
+      if (v.size() < need) v.resize(need);
+      return v.data();
+    };
+    t.host = take_pack_host();
+    float* h = room(t.host->h, n * static_cast<size_t>(arch_.hidden_size));
+    float* ple = arch_.ple_dim > 0
+                     ? room(t.host->ple_tok, n * static_cast<size_t>(arch_.num_hidden_layers) *
+                                                 static_cast<size_t>(arch_.ple_dim))
+                     : nullptr;
+    if (!gather_inputs(t.rq.token_ids, t.plan.mm_ptr.data(), t.words, t.plan.xval_ptr(), 0u, h, ple,
+                       err)) {
+      return false;
+    }
+    if (num_engram_sites_ == 0) return true;
+    const std::vector<uint32_t> history(t.rq.token_ids, t.rq.token_ids + n);
+    std::vector<EngramTriple> triples;
+    build_slot_engram_triples(history, 0, t.words, triples);
+    float* e = room(t.host->engram, static_cast<size_t>(num_engram_sites_) * n * kEngramDim);
+    for (int32_t i = 0; i < arch_.first_kv_shared_layer(); ++i) {
+      const auto& eg = layers_[static_cast<size_t>(i)].engram;
+      if (eg.active &&
+          !gather_engram_embeddings_host(triples.data(), t.words, eg,
+                                         e + static_cast<size_t>(eg.gpu_site_idx) * n * kEngramDim,
+                                         err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool finish_ticket(PackTicket& t, std::string& err) {
+    auto& out = *t.rq.out;
+    const size_t h = static_cast<size_t>(arch_.hidden_size);
+    out.last_hidden.assign(t.tail_h.end() - static_cast<ptrdiff_t>(h), t.tail_h.end());
+    out.l14_mean_hidden.clear();
+    out.choice_span_h_opts.clear();
+    if (t.rq.capture_l14_mean) {
+      const size_t rows = t.l14_rows.size() / h;
+      compute_l14_mean_from_seq(t.l14_rows.data(), static_cast<int32_t>(rows), arch_.hidden_size, 0u,
+                                rows, out.l14_mean_hidden);
+    }
+    out.loop_passes_used = 1;
+    return score_whole_prompt(t.tail_h, t.rq.n_tokens, t.plan.use_span, t.plan.options_start,
+                              t.rq.choice_spans, t.rq.n_choice_spans, t.rq.compute_logits,
+                              t.rq.compute_choice, out, err);
+  }
+
+  // A call may bring more prompts than one pass carries. They are prepared and run a passful at a
+  // time, and all callers together never hold more than a few passes' worth of prepared words.
+  bool run_tickets(std::span<PackTicket* const> mine, std::string& err) {
+    const uint64_t place = pack_room_.place();
+    for (size_t from = 0u; from < mine.size();) {
+      size_t n = 1u;
+      int32_t words = mine[from]->words;
+      while (from + n < mine.size() && n < kPackMaxRows && mine[from + n]->words <= pack_words_ - words) {
+        words += mine[from + n]->words;
+        ++n;
+      }
+      if (!run_ticket_group(mine.subspan(from, n), place, words, err)) return false;
+      from += n;
+    }
+    return true;
+  }
+
+  bool run_ticket_group(std::span<PackTicket* const> group, uint64_t place, int32_t words,
+                        std::string& err) {
+    {
+      const WordBudget::Share room(pack_room_, place, words, 3 * pack_words_);
+      for (PackTicket* t : group) {
+        if (!prepare_ticket(*t, err)) return false;
+      }
+      gatherer_.submit(group, vulkan_exec_mu_, pack_words_, kPackMaxRows,
+                       [this](std::vector<PackTicket*>& batch) noexcept { run_batch(batch); });
+      for (PackTicket* t : group) return_pack_host(std::move(t->host));
+    }
+    for (const PackTicket* t : group) {
+      if (!t->ok) {
+        err = t->err;
+        return false;
+      }
+    }
+    for (PackTicket* t : group) {
+      if (!finish_ticket(*t, err)) return false;
+    }
+    return true;
+  }
+
+  // The leader's turn: the device is held, and every ticket of `batch` leaves with `ok` or `err`.
+  void run_batch(std::vector<PackTicket*>& batch) noexcept {
+    std::vector<PackTicket*> rows;
+    std::string err;
+    bool ok = false;
+    try {
+      for (PackTicket* t : batch) {
+        if (t->cancelled()) {
+          t->err = "Gemma4Engine: cancelled before its pass";
+        } else if (t->keep &&
+                   (!ensure_slide_pages(*t->keep, t->err, /*device_held=*/true) ||
+                    (opts_.elastic_global_kv &&
+                     !grow_full(*t->keep, t->rq.n_tokens, t->err, /*device_held=*/true)))) {
+          continue;
+        } else {
+          rows.push_back(t);
+        }
+      }
+      ok = rows.empty() || run_pass(rows, err);
+    } catch (const std::exception& e) {
+      err = std::string("Gemma4Engine: packed pass failed: ") + e.what();
+      ok = false;
+    }
+    if (!ok) gpu_rt_.abandon_batch();
+    for (PackTicket* t : rows) {
+      t->ok = ok;
+      if (!ok) t->err = err;
+    }
+  }
+
+  bool run_pass(const std::vector<PackTicket*>& rows, std::string& err) {
+    using kps::keel::gemma4_vulkan::CopyPiece;
+    using kps::keel::gemma4_vulkan::HostPiece;
+    using kps::keel::gemma4_vulkan::ReadPiece;
+    using kps::keel::gemma4_vulkan::RmsNormMode;
+
+    bool in_b = false;
+    uint32_t b_ops = 0u;
+    std::vector<PackRowShape> shapes;
+    for (const PackTicket* t : rows) shapes.push_back({t->words, t->tail_start()});
+    const PackPlan plan = plan_pack(shapes, arch_.sliding_window);
+
+    const int32_t W = plan.words;
+    const int32_t T = plan.tail_words;
+    const int32_t n_l = arch_.num_hidden_layers;
+    const int32_t first_shared = arch_.first_kv_shared_layer();
+    const size_t h_bytes = static_cast<size_t>(arch_.hidden_size) * sizeof(float);
+    const size_t ple_bytes = static_cast<size_t>(arch_.ple_dim) * sizeof(float);
+    auto aligned = [](int32_t words) { return (words + kPackAlign - 1) / kPackAlign * kPackAlign; };
+    auto at = [](const GpuBuf& b, size_t bytes) {
+      GpuBuf v = b;
+      v.offset += bytes;
+      return v;
+    };
+    auto stretches = [&](int32_t words, auto&& fn) {
+      const int32_t step = pack_stretch();
+      for (int32_t m0 = 0; m0 < words; m0 += step) {
+        if (!fn(m0, std::min(step, words - m0))) return false;
+      }
+      return true;
+    };
+    // The part of each row that lies in [m0, m0 + m): fn(row, first word in the row, words, first word in the stretch).
+    auto rows_in = [&](const std::vector<int32_t>& base, bool tails, int32_t m0, int32_t m, auto&& fn) {
+      for (size_t r = 0u; r < rows.size(); ++r) {
+        const int32_t len = tails ? rows[r]->words - rows[r]->tail_start() : rows[r]->words;
+        const int32_t lo = std::max(m0, base[r]);
+        const int32_t hi = std::min(m0 + m, base[r] + len);
+        if (lo < hi) fn(*rows[r], lo - base[r], hi - lo, lo - m0);
+      }
+    };
+
+    // Buffers of the pass.
+    const int32_t WA = aligned(W);
+    const int32_t TA = aligned(T);
+    const size_t slide_word = static_cast<size_t>(arch_.num_key_value_heads) *
+                              static_cast<size_t>(arch_.head_dim) * sizeof(uint16_t);
+    const size_t full_word = static_cast<size_t>(arch_.full_kv_heads()) *
+                             static_cast<size_t>(arch_.global_head_dim) * sizeof(uint16_t);
+    for (size_t k = 0u; k < 4u; ++k) {
+      pass_.planes[k].resize(k < 2u ? sliding_producers_.size() : full_producers_.size());
+      for (auto& b : pass_.planes[k]) {
+        if (!ensure_pass_buffer(b, k < 2u ? slide_word : full_word, WA, err)) return false;
+      }
+    }
+    const int32_t ple_w = aligned(W) + kPackAlign;  // per-layer stride, in words
+    const int32_t ple_t = aligned(T) + kPackAlign;
+    if (!ensure_pass_buffer(pass_.h, h_bytes, WA, err) ||
+        !ensure_pass_buffer(pass_.tail_h, h_bytes, TA, err) ||
+        !ensure_pass_buffer(pass_.pos, sizeof(int32_t), WA + TA, err) ||
+        !ensure_pass_buffer(pass_.spans, 2u * sizeof(KvSpan), WA + TA, err)) {
+      return false;
+    }
+    if (arch_.ple_dim > 0 &&
+        (!ensure_pass_buffer(pass_.ple, static_cast<size_t>(first_shared) * ple_bytes, ple_w, err) ||
+         !ensure_pass_buffer(pass_.tail_ple, static_cast<size_t>(n_l) * ple_bytes, ple_t, err))) {
+      return false;
+    }
+
+    const uint64_t up_bytes =
+        static_cast<uint64_t>(W) * (h_bytes + static_cast<uint64_t>(first_shared) * ple_bytes +
+                                    static_cast<uint64_t>(num_engram_sites_) * kEngramDim * sizeof(float) + 64u) +
+        static_cast<uint64_t>(T) * (static_cast<uint64_t>(n_l) * ple_bytes + 64u) + (1u << 16u);
+    uint64_t down_bytes = static_cast<uint64_t>(T) * h_bytes + (1u << 16u);
+    for (const PackTicket* t : rows) {
+      if (t->rq.capture_l14_mean) down_bytes += (t->plan.l14_end - t->plan.l14_start) * h_bytes;
+    }
+    if (!gpu_rt_.reserve_batch_host(up_bytes, down_bytes, err)) return false;
+
+    // Inputs: hidden states, places, and what each query may read.
+    const size_t spans_w = static_cast<size_t>(WA) * sizeof(KvSpan);
+    const size_t spans_t = static_cast<size_t>(TA) * sizeof(KvSpan);
+    const GpuBuf both_ways = pass_.spans;
+    const GpuBuf window = at(pass_.spans, spans_w);
+    const GpuBuf tail_full = at(pass_.spans, 2u * spans_w);
+    const GpuBuf tail_window = at(pass_.spans, 2u * spans_w + spans_t);
+    const GpuBuf tail_pos = at(pass_.pos, static_cast<size_t>(WA) * sizeof(int32_t));
+    std::vector<HostPiece> h_in;
+    std::vector<CopyPiece> tails;
+    for (size_t r = 0u; r < rows.size(); ++r) {
+      const size_t base = static_cast<size_t>(plan.base[r]);
+      const size_t skip = static_cast<size_t>(rows[r]->tail_start());
+      h_in.push_back({rows[r]->host->h.data(), base * h_bytes, rows[r]->rq.n_tokens * h_bytes});
+      tails.push_back({(base + skip) * h_bytes, static_cast<size_t>(plan.tail_base[r]) * h_bytes,
+                       (rows[r]->rq.n_tokens - skip) * h_bytes});
+    }
+    auto put = [&](const GpuBuf& dst, const void* src, size_t bytes) {
+      const HostPiece p{src, 0u, bytes};
+      return gpu_rt_.batch_upload(dst, &p, 1u, err);
+    };
+    if (!vk_ensure_batch(in_b, b_ops, 8u, err) ||
+        !gpu_rt_.batch_upload(pass_.h, h_in.data(), h_in.size(), err) ||
+        !put(pass_.pos, plan.pos.data(), plan.pos.size() * sizeof(int32_t)) ||
+        !put(tail_pos, plan.tail_pos.data(), plan.tail_pos.size() * sizeof(int32_t)) ||
+        !put(both_ways, plan.both_ways.data(), plan.both_ways.size() * sizeof(KvSpan)) ||
+        !put(window, plan.window.data(), plan.window.size() * sizeof(KvSpan)) ||
+        !put(tail_full, plan.tail_full.data(), plan.tail_full.size() * sizeof(KvSpan)) ||
+        !put(tail_window, plan.tail_window.data(), plan.tail_window.size() * sizeof(KvSpan))) {
+      return false;
+    }
+
+    // Per-layer embeddings: the lower layers' for every word, the upper layers' for the tails only.
+    auto ple_part = [&](const GpuBuf& h_src, const std::vector<int32_t>& base, bool is_tail,
+                        int32_t words, int32_t lo, int32_t hi, const GpuBuf& dst, int32_t stride) {
+      return stretches(words, [&](int32_t m0, int32_t m) {
+        std::vector<HostPiece> tok;
+        const size_t part = static_cast<size_t>(hi - lo) * ple_bytes;
+        rows_in(base, is_tail, m0, m, [&](PackTicket& t, int32_t from, int32_t n, int32_t to) {
+          const int32_t first = from + (is_tail ? t.tail_start() : 0);
+          for (int32_t w = 0; w < n; ++w) {
+            tok.push_back({t.host->ple_tok.data() +
+                               (static_cast<size_t>(first + w) * static_cast<size_t>(n_l) +
+                                static_cast<size_t>(lo)) *
+                                   static_cast<size_t>(arch_.ple_dim),
+                           static_cast<size_t>(to + w) * part, part});
+          }
+        });
+        return vk_ensure_batch(in_b, b_ops, 8u, err) &&
+               gpu_rt_.batch_upload(slots_[0].sc.ple_tok.vk_buf, tok.data(), tok.size(), err) &&
+               vk_mix_ple(at(h_src, static_cast<size_t>(m0) * h_bytes), m, lo, hi,
+                          at(dst, static_cast<size_t>(m0) * ple_bytes), stride * arch_.ple_dim, err);
+      });
+    };
+    // The upper layers' slice of the projection is bound at an offset where the device allows it.
+    const size_t upper_off = static_cast<size_t>(first_shared) * ple_bytes / sizeof(float) *
+                             static_cast<size_t>(arch_.hidden_size) * sizeof(uint16_t);
+    const int32_t tail_ple_lo = (upper_off % 256u) == 0u ? first_shared : 0;
+    if (arch_.ple_dim > 0 &&
+        (!gpu_rt_.batch_copy(pass_.h, pass_.tail_h, tails.data(), tails.size(), err) ||
+         !ple_part(pass_.h, plan.base, false, W, 0, first_shared, pass_.ple, ple_w) ||
+         !ple_part(pass_.tail_h, plan.tail_base, true, T, tail_ple_lo, n_l, pass_.tail_ple, ple_t))) {
+      return false;
+    }
+
+    // Lower layers, every word.
+    SlotState& work = slots_[0];
+    PassView view;
+    view.planes = &pass_.planes;
+    view.kv_words = static_cast<uint32_t>(W);
+    for (int32_t i = 0; i < first_shared; ++i) {
+      const auto& lw = layers_[static_cast<size_t>(i)];
+      const size_t kv_idx = static_cast<size_t>(layer_to_kv_idx_[static_cast<size_t>(i)]);
+      const bool lower_ok =
+          (!lw.engram.active || stretches(W, [&](int32_t m0, int32_t m) {
+             std::vector<HostPiece> e;
+             rows_in(plan.base, false, m0, m, [&](PackTicket& t, int32_t from, int32_t n, int32_t to) {
+               const size_t row = static_cast<size_t>(lw.engram.gpu_site_idx) * t.rq.n_tokens +
+                                  static_cast<size_t>(from);
+               e.push_back({t.host->engram.data() + row * kEngramDim,
+                            static_cast<size_t>(to) * kEngramDim * sizeof(float),
+                            static_cast<size_t>(n) * kEngramDim * sizeof(float)});
+             });
+             const GpuBuf h_io = at(pass_.h, static_cast<size_t>(m0) * h_bytes);
+             return vk_ensure_batch(in_b, b_ops, 1u, err) &&
+                    gpu_rt_.batch_upload(work.sc.engram_e.vk_buf, e.data(), e.size(), err) &&
+                    vk_apply_engram_gpu(work, lw.engram, m, work.sc.engram_e.vk_buf, in_b, b_ops, err,
+                                        &h_io);
+           })) &&
+          (!lw.is_full || stretches(W, [&](int32_t m0, int32_t m) {
+             return vk_write_full_kv(work, lw, at(pass_.h, static_cast<size_t>(m0) * h_bytes),
+                                     at(pass_.pos, static_cast<size_t>(m0) * sizeof(int32_t)), m,
+                                     static_cast<uint32_t>(m0), pass_.planes[2][kv_idx],
+                                     pass_.planes[3][kv_idx], in_b, b_ops, err);
+           })) &&
+          stretches(W, [&](int32_t m0, int32_t m) {
+            view.h = at(pass_.h, static_cast<size_t>(m0) * h_bytes);
+            view.spans = at(lw.is_full ? both_ways : window, static_cast<size_t>(m0) * sizeof(KvSpan));
+            view.ple_first_layer = 0;
+            return vk_run_layer(work, i, m, m0, at(pass_.pos, static_cast<size_t>(m0) * sizeof(int32_t)),
+                                at(pass_.ple, static_cast<size_t>(m0) * ple_bytes),
+                                static_cast<size_t>(ple_w) * static_cast<size_t>(arch_.ple_dim), in_b,
+                                b_ops, err, /*skip_kv_write=*/lw.is_full, /*bidir_kv_len=*/0u,
+                                /*skip_engram=*/true, /*loop_step=*/0, &view);
+          });
+      if (!lower_ok) return false;
+    }
+
+    // What is read between the halves, then the tails move up.
+    std::vector<ReadPiece> mids;
+    for (size_t r = 0u; r < rows.size(); ++r) {
+      if (!rows[r]->rq.capture_l14_mean) continue;
+      const size_t lo = rows[r]->plan.l14_start;
+      const size_t bytes = (rows[r]->plan.l14_end - lo) * h_bytes;
+      rows[r]->l14_rows.resize(bytes / sizeof(float));
+      mids.push_back({rows[r]->l14_rows.data(), (static_cast<size_t>(plan.base[r]) + lo) * h_bytes, bytes});
+    }
+    if (!vk_ensure_batch(in_b, b_ops, 2u, err) ||
+        (!mids.empty() && !gpu_rt_.batch_read(pass_.h, mids.data(), mids.size(), err)) ||
+        !gpu_rt_.batch_copy(pass_.h, pass_.tail_h, tails.data(), tails.size(), err)) {
+      return false;
+    }
+
+    // Upper layers and the final norm, tails only.
+    for (int32_t i = first_shared; i < n_l; ++i) {
+      const bool full = layers_[static_cast<size_t>(i)].is_full;
+      if (!stretches(T, [&](int32_t m0, int32_t m) {
+            view.h = at(pass_.tail_h, static_cast<size_t>(m0) * h_bytes);
+            view.spans = at(full ? tail_full : tail_window, static_cast<size_t>(m0) * sizeof(KvSpan));
+            view.ple_first_layer = tail_ple_lo;
+            return vk_run_layer(work, i, m, m0, at(tail_pos, static_cast<size_t>(m0) * sizeof(int32_t)),
+                                at(pass_.tail_ple, static_cast<size_t>(m0) * ple_bytes),
+                                static_cast<size_t>(ple_t) * static_cast<size_t>(arch_.ple_dim), in_b,
+                                b_ops, err, /*skip_kv_write=*/true, /*bidir_kv_len=*/0u,
+                                /*skip_engram=*/true, /*loop_step=*/0, &view);
+          })) {
+        return false;
+      }
+    }
+    for (PackTicket* t : rows) {
+      t->tail_h.resize(static_cast<size_t>(t->words - t->tail_start()) *
+                       static_cast<size_t>(arch_.hidden_size));
+    }
+    if (!stretches(T, [&](int32_t m0, int32_t m) {
+          std::vector<ReadPiece> out;
+          rows_in(plan.tail_base, true, m0, m, [&](PackTicket& t, int32_t from, int32_t n, int32_t to) {
+            out.push_back({t.tail_h.data() + static_cast<size_t>(from) * static_cast<size_t>(arch_.hidden_size),
+                           static_cast<size_t>(to) * h_bytes, static_cast<size_t>(n) * h_bytes});
+          });
+          return vk_ensure_batch(in_b, b_ops, 2u, err) &&
+                 gpu_rt_->dispatch_rmsnorm(at(pass_.tail_h, static_cast<size_t>(m0) * h_bytes),
+                                           &final_norm_.vk_buf, work.sc.norm.vk_buf,
+                                           static_cast<uint32_t>(m),
+                                           static_cast<uint32_t>(arch_.hidden_size),
+                                           RmsNormMode::ScaledBF16, arch_.rms_norm_eps, err) &&
+                 gpu_rt_.batch_read(work.sc.norm.vk_buf, out.data(), out.size(), err);
+        })) {
+      return false;
+    }
+
+    // Rows that will be continued leave their KV in their slot, in the slot's own ring order.
+    for (size_t r = 0u; r < rows.size(); ++r) {
+      if (rows[r]->keep && !copy_row_kv(*rows[r]->keep, plan.base[r], rows[r]->words, slide_word,
+                                        full_word, in_b, b_ops, err)) {
+        return false;
+      }
+    }
+    in_b = false;
+    b_ops = 0u;
+    if (!gpu_rt_.end_and_submit(err)) return false;
+
+    pack_passes_.fetch_add(1u, std::memory_order_relaxed);
+    pack_rows_.fetch_add(rows.size(), std::memory_order_relaxed);
+    pack_words_run_.fetch_add(static_cast<uint64_t>(W), std::memory_order_relaxed);
+    if (rows.size() > pack_most_rows_.load(std::memory_order_relaxed)) {
+      pack_most_rows_.store(rows.size(), std::memory_order_relaxed);
+    }
+    return true;
+  }
+
+  bool copy_row_kv(SlotState& to, int32_t base, int32_t n, size_t slide_word, size_t full_word,
+                   bool& in_b, uint32_t& b_ops, std::string& err) const {
+    using kps::keel::gemma4_vulkan::CopyPiece;
+    const int32_t ring = slot_ring_tokens_;
+    std::vector<CopyPiece> slide;
+    for (int32_t p = std::max(0, n - ring); p < n;) {
+      const int32_t run = std::min(n - p, ring - p % ring);
+      slide.push_back({static_cast<size_t>(base + p) * slide_word, static_cast<size_t>(p % ring) * slide_word,
+                       static_cast<size_t>(run) * slide_word});
+      p += run;
+    }
+    const CopyPiece full{static_cast<size_t>(base) * full_word, 0u, static_cast<size_t>(n) * full_word};
+    const std::array<const std::vector<Buffer>*, 4> dst{&to.vk_slide_k, &to.vk_slide_v, &to.vk_full_k,
+                                                        &to.vk_full_v};
+    for (size_t k = 0u; k < 4u; ++k) {
+      for (size_t i = 0u; i < pass_.planes[k].size(); ++i) {
+        const bool ok = vk_ensure_batch(in_b, b_ops, 1u, err) &&
+                        (k < 2u ? gpu_rt_.batch_copy(pass_.planes[k][i], (*dst[k])[i].vk_buf, slide.data(),
+                                                     slide.size(), err)
+                                : gpu_rt_.batch_copy(pass_.planes[k][i], (*dst[k])[i].vk_buf, &full, 1u, err));
+        if (!ok) return false;
+      }
+    }
+    return true;
+  }
+
+  // Per-layer embeddings of layers [lo, hi) for `M` words: the projected hidden states and the
+  // token rows waiting in the scratch, mixed and laid out by layer.
+  bool vk_mix_ple(const GpuBuf& h_in, int32_t M, int32_t lo, int32_t hi, const GpuBuf& dst,
+                  int32_t stride_f32, std::string& err) const {
+    using kps::keel::gemma4_vulkan::ElementwiseMode;
+    using kps::keel::gemma4_vulkan::GemmDtype;
+    using kps::keel::gemma4_vulkan::RmsNormMode;
+    const auto& sc = slots_[0].sc;
+    const uint32_t um = static_cast<uint32_t>(M);
+    const uint32_t n_part = static_cast<uint32_t>(hi - lo);
+    const uint32_t ple_d = static_cast<uint32_t>(arch_.ple_dim);
+    const uint32_t h = static_cast<uint32_t>(arch_.hidden_size);
+    const uint32_t count = um * n_part * ple_d;
+    GpuBuf proj = ple_model_proj_.vk_buf;
+    proj.offset += static_cast<uint64_t>(lo) * ple_d * h * sizeof(uint16_t);
+    const auto scaled_add = [&](const GpuBuf& a, const GpuBuf& b, const GpuBuf& to, float scale) {
+      return gpu_rt_->dispatch_elementwise(a, &b, to, count, ElementwiseMode::ScaledResidualAdd, scale,
+                                           0.0f, err);
+    };
+    return gpu_rt_->dispatch_gemm(proj, h_in, nullptr, sc.ple_ctx.vk_buf, n_part * ple_d, h, um,
+                                  ple_model_proj_dtype(),
+                                  n_part * ple_d, err) &&
+           scaled_add(scratch_zero_.vk_buf, sc.ple_ctx.vk_buf, sc.ple_tmp.vk_buf,
+                      1.0f / std::sqrt(static_cast<float>(h))) &&
+           gpu_rt_->dispatch_rmsnorm(sc.ple_tmp.vk_buf, &ple_proj_norm_.vk_buf, sc.ple_ctx.vk_buf,
+                                     um * n_part, ple_d, RmsNormMode::ScaledBF16, arch_.rms_norm_eps,
+                                     err) &&
+           scaled_add(sc.ple_ctx.vk_buf, sc.ple_tok.vk_buf, sc.ple_tmp.vk_buf, 1.0f) &&
+           scaled_add(scratch_zero_.vk_buf, sc.ple_tmp.vk_buf, sc.ple_ctx.vk_buf,
+                      1.0f / std::sqrt(2.0f)) &&
+           gpu_rt_->dispatch_layout_ops(sc.ple_ctx.vk_buf, nullptr, dst, 0u, um, n_part, ple_d,
+                                        static_cast<uint32_t>(stride_f32), 0u, count, err);
+  }
+
   // 100% GPU-resident fast path for `bidirectional_full` when the entire sequence fits in one
   // prefill chunk (`n_tokens <= chunk_max`): uploads h/pos/engram_e/ple_tok ONCE before layer 0,
   // keeps hidden states GPU-resident across all 35 layers (0 host touches across layers 0..34
@@ -5008,7 +5919,6 @@ class Gemma4Engine {
     using kps::keel::gemma4_vulkan::ElementwiseMode;
     using kps::keel::gemma4_vulkan::GemmDtype;
     using kps::keel::gemma4_vulkan::RmsNormMode;
-    using kps::keel::gemma4_vulkan::RopeMode;
 
     if ((cancel_flag && *cancel_flag) || (cancel_cb && cancel_cb())) {
       err = "Gemma4Engine: cancelled during bidir embed";
@@ -5022,12 +5932,11 @@ class Gemma4Engine {
     const int32_t n_l = arch_.num_hidden_layers;
     const int32_t first_shared = arch_.first_kv_shared_layer();
     const int32_t ple_d = arch_.ple_dim;
-    const int32_t n_kv_full = arch_.full_kv_heads();
     const float eps = arch_.rms_norm_eps;
     const uint32_t un = static_cast<uint32_t>(n_tokens);
     const size_t h_seq_bytes = static_cast<size_t>(n_tokens) * static_cast<size_t>(h) * sizeof(float);
 
-    std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+    DeviceTurn turn(*this);
 
     std::vector<int32_t> pos_arr(static_cast<size_t>(n_tokens));
     for (int32_t m = 0; m < n_tokens; ++m) pos_arr[static_cast<size_t>(m)] = m;
@@ -5126,7 +6035,7 @@ class Gemma4Engine {
           !gpu_rt_->dispatch_gemm(ple_model_proj_.vk_buf, sl.sc.h.vk_buf, nullptr,
                                   sl.sc.ple_ctx.vk_buf, static_cast<uint32_t>(n_l * ple_d),
                                   static_cast<uint32_t>(h), un,
-                                  ple_model_proj_is_f16_ ? GemmDtype::F16 : GemmDtype::BF16,
+                                  ple_model_proj_dtype(),
                                   static_cast<uint32_t>(n_l * ple_d), err) ||
           !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_ctx.vk_buf,
                                          sl.sc.ple_tmp.vk_buf, static_cast<uint32_t>(ple_count),
@@ -5231,36 +6140,11 @@ class Gemma4Engine {
         }
       }
       if (lw.is_full) {
-        const int32_t hd = lw.head_dim;
-        const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(i)];
-        const auto& kv_k = sl.vk_full_k[static_cast<size_t>(kv_idx)].vk_buf;
-        const auto& kv_v = sl.vk_full_v[static_cast<size_t>(kv_idx)].vk_buf;
-        const float theta = arch_.full_rope.theta;
-        const float p_rot = arch_.full_rope.partial_rotary_factor;
-        const uint32_t rot_dim =
-            static_cast<uint32_t>(std::max(2, static_cast<int32_t>(std::lround(hd * p_rot))));
         // Pass 1: write K & V (+ optional kv_unshare_upper) directly from GPU-resident h & pos.
-        if (!vk_ensure_batch(in_b, b_ops, 16u, err) ||
-            !gpu_rt_->dispatch_rmsnorm(sl.sc.h.vk_buf, &lw.input_ln.vk_buf, sl.sc.norm.vk_buf, un,
-                                       static_cast<uint32_t>(h), RmsNormMode::ScaledBF16, eps,
-                                       err) ||
-            !vk_linear(sl.sc.norm.vk_buf, lw.k_proj, sl.sc.k.vk_buf, n_tokens, err) ||
-            !gpu_rt_->dispatch_rmsnorm(sl.sc.k.vk_buf, &lw.k_norm.vk_buf, sl.sc.k_norm.vk_buf,
-                                       un * static_cast<uint32_t>(n_kv_full),
-                                       static_cast<uint32_t>(hd), RmsNormMode::ScaledBF16, eps,
-                                       err) ||
-            !gpu_rt_->dispatch_rope(sl.sc.k_norm.vk_buf, sl.sc.vk_pos_buf.vk_buf, un,
-                                    static_cast<uint32_t>(n_kv_full), static_cast<uint32_t>(hd),
-                                    rot_dim, RopeMode::Proportional, theta, err) ||
-            !vk_linear(sl.sc.norm.vk_buf, lw.k_eq_v ? lw.k_proj : lw.v_proj, sl.sc.v.vk_buf,
-                       n_tokens, err) ||
-            !gpu_rt_->dispatch_rmsnorm(sl.sc.v.vk_buf, nullptr, sl.sc.v_norm.vk_buf,
-                                       un * static_cast<uint32_t>(n_kv_full),
-                                       static_cast<uint32_t>(hd), RmsNormMode::Unscaled, eps,
-                                       err) ||
-            !gpu_rt_->dispatch_kv_write_fp16(sl.sc.k_norm.vk_buf, sl.sc.v_norm.vk_buf, kv_k, kv_v,
-                                             un, static_cast<uint32_t>(n_kv_full),
-                                             static_cast<uint32_t>(hd), 0u, 0u, err)) {
+        const int32_t kv_idx = layer_to_kv_idx_[static_cast<size_t>(i)];
+        if (!vk_write_full_kv(sl, lw, sl.sc.h.vk_buf, sl.sc.vk_pos_buf.vk_buf, n_tokens, 0u,
+                              sl.vk_full_k[static_cast<size_t>(kv_idx)].vk_buf,
+                              sl.vk_full_v[static_cast<size_t>(kv_idx)].vk_buf, in_b, b_ops, err)) {
           (void)flush_batch();
           return false;
         }
@@ -5489,7 +6373,7 @@ class Gemma4Engine {
           using kps::keel::gemma4_vulkan::ElementwiseMode;
           using kps::keel::gemma4_vulkan::GemmDtype;
           using kps::keel::gemma4_vulkan::RmsNormMode;
-          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          DeviceTurn turn(*this);
           const size_t ple_count = static_cast<size_t>(cur_m) * n_l * ple_d;
           bool in_b = false;
           uint32_t b_ops = 0u;
@@ -5501,7 +6385,7 @@ class Gemma4Engine {
               !gpu_rt_->dispatch_gemm(ple_model_proj_.vk_buf, sl.sc.h.vk_buf, nullptr,
                                       sl.sc.ple_ctx.vk_buf, static_cast<uint32_t>(n_l * ple_d),
                                       static_cast<uint32_t>(h), static_cast<uint32_t>(cur_m),
-                                      ple_model_proj_is_f16_ ? GemmDtype::F16 : GemmDtype::BF16,
+                                      ple_model_proj_dtype(),
                                       static_cast<uint32_t>(n_l * ple_d), err) ||
               !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_ctx.vk_buf,
                                              sl.sc.ple_tmp.vk_buf, static_cast<uint32_t>(ple_count),
@@ -5551,7 +6435,7 @@ class Gemma4Engine {
       using kps::keel::gemma4_vulkan::ElementwiseMode;
       using kps::keel::gemma4_vulkan::RmsNormMode;
       using kps::keel::gemma4_vulkan::RopeMode;
-      std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+      DeviceTurn turn(*this);
 
       for (int32_t i = 0; i < first_shared; ++i) {
         if ((cancel_flag && *cancel_flag) || (cancel_cb && cancel_cb())) {
@@ -6040,7 +6924,7 @@ class Gemma4Engine {
     using kps::keel::gemma4_vulkan::GemmDtype;
     using kps::keel::gemma4_vulkan::RmsNormMode;
 
-    std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+    DeviceTurn turn(*this);
 
     const int32_t h = arch_.hidden_size;
     const int32_t n_l = arch_.num_hidden_layers;
@@ -6099,7 +6983,7 @@ class Gemma4Engine {
                                      sl.sc.ple_ctx.vk_buf,
                                      static_cast<uint32_t>(n_l * ple_d),
                                      static_cast<uint32_t>(h), static_cast<uint32_t>(M),
-                                     ple_model_proj_is_f16_ ? GemmDtype::F16 : GemmDtype::BF16,
+                                     ple_model_proj_dtype(),
                                      static_cast<uint32_t>(n_l * ple_d), err) ||
           !gpu_rt_->dispatch_elementwise(scratch_zero_.vk_buf, &sl.sc.ple_ctx.vk_buf,
                                             sl.sc.ple_tmp.vk_buf,
@@ -6762,7 +7646,7 @@ class Gemma4Engine {
     gpu_rt_->set_auto_barrier(false);
     const bool mlp_gu_ok =
         vk_linear(ws.norm, lw.gate_proj, ws.gate, M, err) &&
-        vk_linear(ws.norm, lw.up_proj, ws.up, M, err);
+        vk_linear(ws.norm, lw.up_proj, ws.up, M, err, /*same_input=*/true);
     gpu_rt_->set_auto_barrier(true);
     gpu_rt_->emit_barrier();
     if (!mlp_gu_ok ||
@@ -6836,7 +7720,7 @@ class Gemma4Engine {
     int32_t chunk_max = 256;
     int32_t upper_max = 64;
     {
-      std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+      DeviceTurn turn(*this);
       std::string ws_err;
       if (ensure_vk_tail_ws_locked(ws_err)) {
         ws_ready = true;
@@ -6942,7 +7826,7 @@ class Gemma4Engine {
       std::vector<float> up_hidden_host(q_cnt * static_cast<size_t>(h));
       {
         std::lock_guard<std::mutex> slot_lk(sl.mu);
-        std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+        DeviceTurn turn(*this);
         const int32_t prefix_len = sl.seq_len;
         auto& ws = vk_tail_ws_;
         const size_t up_ple_stride_f32 =
@@ -7047,7 +7931,7 @@ class Gemma4Engine {
             if (!gpu_rt_->dispatch_gemm(ple_model_proj_.vk_buf, ws.h, nullptr, ws.ple_ctx,
                                         static_cast<uint32_t>(n_l * ple_d),
                                         static_cast<uint32_t>(h), static_cast<uint32_t>(M),
-                                        ple_model_proj_is_f16_ ? GemmDtype::F16 : GemmDtype::BF16,
+                                        ple_model_proj_dtype(),
                                         static_cast<uint32_t>(n_l * ple_d), err) ||
                 !gpu_rt_->dispatch_elementwise(ws.zero_buf, &ws.ple_ctx, ws.ple_tmp,
                                                static_cast<uint32_t>(ple_count),
@@ -7459,7 +8343,7 @@ class Gemma4Engine {
             embed_bytes + hidden_bytes + static_cast<uint64_t>(vocab) * sizeof(float);
         std::string lerr;
         if (!force_tiled && free_vram >= resident_need + headroom_bytes) {
-          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          DeviceTurn turn(*this);
           if (gpu_rt_->alloc_buffer(embed_bytes, false, cuda_lm_embed_, lerr) &&
               gpu_rt_->alloc_buffer(hidden_bytes, false, cuda_lm_hidden_, lerr) &&
               gpu_rt_->alloc_buffer(static_cast<uint64_t>(vocab) * sizeof(float), false,
@@ -7475,7 +8359,7 @@ class Gemma4Engine {
           const uint64_t tile_bytes_cu =
               static_cast<uint64_t>(tile_rows) * static_cast<uint64_t>(h) * sizeof(uint16_t);
           const uint64_t tile_logits_bytes = static_cast<uint64_t>(tile_rows) * sizeof(float);
-          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          DeviceTurn turn(*this);
           if (!gpu_rt_->alloc_buffer(tile_bytes_cu, false, cuda_lm_tile_, lerr) ||
               !gpu_rt_->alloc_buffer(hidden_bytes, false, cuda_lm_hidden_, lerr) ||
               !gpu_rt_->alloc_buffer(tile_logits_bytes, false, cuda_lm_logits_, lerr)) {
@@ -7489,7 +8373,7 @@ class Gemma4Engine {
       if (cuda_lm_resident_) {
         bool gpu_softcapped = false;
         {
-          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          DeviceTurn turn(*this);
           if (!gpu_rt_->upload(cuda_lm_hidden_, hidden_f32,
                                static_cast<uint64_t>(h) * sizeof(float), 0u, err) ||
               !gpu_rt_->dispatch_gemm(cuda_lm_embed_, cuda_lm_hidden_, nullptr, cuda_lm_logits_,
@@ -7525,7 +8409,7 @@ class Gemma4Engine {
       if (cuda_lm_tile_.valid() && cuda_lm_hidden_.valid() && cuda_lm_logits_.valid()) {
         bool gpu_softcapped = false;
         {
-          std::lock_guard<std::mutex> vk_lk(vulkan_exec_mu_);
+          DeviceTurn turn(*this);
           if (!gpu_rt_->upload(cuda_lm_hidden_, hidden_f32,
                                static_cast<uint64_t>(h) * sizeof(float), 0u, err)) {
             return false;
@@ -7625,6 +8509,7 @@ class Gemma4Engine {
   Gemma4BackendKind active_backend_ = Gemma4BackendKind::Cpu;
   Gemma4VramUsage vram_{};
   std::atomic<uint64_t> full_resident_{0};
+  std::atomic<uint64_t> slide_resident_{0};  // sliding pages that slots took on demand
 
   const Gemma4TensorView* embed_tokens_tv_ = nullptr;
   const Gemma4TensorView* embed_ple_tv_ = nullptr;
@@ -7632,6 +8517,7 @@ class Gemma4Engine {
   Buffer final_norm_;
   Buffer ple_model_proj_;
   bool ple_model_proj_is_f16_ = false;
+  bool ple_model_proj_is_tiled_ = false;
   Buffer ple_proj_norm_;
   int32_t slot_ring_tokens_ = kGemma4SlidingRingTokens;
   Buffer upper_loop_g_res_;
@@ -7766,6 +8652,13 @@ class Gemma4Engine {
       return false;
 #endif
     }
+    [[nodiscard]] bool supports_f16_tiles() const noexcept {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      return vk != nullptr && vk->supports_f16_tiles();
+#else
+      return false;
+#endif
+    }
     GpuRuntimeProxy* operator->() noexcept { return this; }
     const GpuRuntimeProxy* operator->() const noexcept { return this; }
     const kps::keel::gemma4_vulkan::VulkanDeviceInfo& device_info() const noexcept {
@@ -7831,6 +8724,21 @@ class Gemma4Engine {
 #endif
       return false;
     }
+    void abandon_batch() const noexcept {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) vk->abandon_batch();
+#endif
+    }
+    // Host room for all that a batch will upload and read back, taken before it begins.
+    bool reserve_batch_host(uint64_t up, uint64_t down, std::string& e) const {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->reserve_batch_host(up, down, e);
+#endif
+      (void)up;
+      (void)down;
+      (void)e;
+      return true;
+    }
     void set_auto_barrier(bool enable) const noexcept {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
       if (vk) vk->set_auto_barrier(enable);
@@ -7890,6 +8798,56 @@ class Gemma4Engine {
 #endif
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
       if (vk) return vk->dispatch_attn(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool dispatch_attn_rows(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->dispatch_attn_rows(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_attn_rows(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool batch_upload(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->batch_upload(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->batch_upload(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool batch_copy(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->batch_copy(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->batch_copy(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    template <typename... Args>
+    bool batch_read(Args&&... a) const {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->batch_read(std::forward<Args>(a)...);
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->batch_read(std::forward<Args>(a)...);
+#endif
+      return false;
+    }
+    // Packed attention: always on Vulkan, on CUDA when its module carries the kernel.
+    [[nodiscard]] bool has_attn_rows() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (cu) return cu->has_attn_rows();
+#endif
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return true;
 #endif
       return false;
     }
@@ -7991,11 +8949,35 @@ class Gemma4Engine {
 #endif
   std::vector<kps::keel::gemma4_vulkan::VulkanBuffer> vk_allocs_;
   mutable std::mutex vulkan_exec_mu_;
+  // The device for one caller. What a failed step left recorded is dropped on the way out, so the
+  // next caller never meets an open batch.
+  class DeviceTurn {
+   public:
+    explicit DeviceTurn(const Gemma4Engine& engine) : hold_(engine.vulkan_exec_mu_), rt_(engine.gpu_rt_) {}
+    ~DeviceTurn() { rt_.abandon_batch(); }
+    DeviceTurn(const DeviceTurn&) = delete;
+    DeviceTurn& operator=(const DeviceTurn&) = delete;
+
+   private:
+    std::lock_guard<std::mutex> hold_;
+    const GpuRuntimeProxy& rt_;
+  };
   Buffer scratch_zero_;
+  int32_t pack_words_ = 0;  // word budget of one packed pass; 0 = this model or device runs none
+  PassGatherer<PackTicket> gatherer_;
+  PassBuffers pass_;
+  std::mutex pack_host_mu_;
+  std::vector<std::unique_ptr<PackHost>> pack_hosts_;
+  size_t pack_hosts_bytes_ = 0u;
+  WordBudget pack_room_;
   VkTailBatchWorkspace vk_tail_ws_;
   std::vector<uint16_t> final_norm_host_;
   std::vector<float> upper_loop_g_res_host_;
 #endif
+  std::atomic<uint64_t> pack_passes_{0u};
+  std::atomic<uint64_t> pack_rows_{0u};
+  std::atomic<uint64_t> pack_words_run_{0u};
+  std::atomic<uint64_t> pack_most_rows_{0u};
   // The compute runtime path (Vulkan or Catalyst-CUDA). Asked in every build, CPU and Metal alike.
   [[nodiscard]] bool is_gpu_rt() const noexcept {
     return active_backend_ == Gemma4BackendKind::Vulkan ||

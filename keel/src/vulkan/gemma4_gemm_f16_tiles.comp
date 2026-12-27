@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Matrix product y[batch, rows] = x[batch, cols] * w[rows, cols]^T with both sides as FP16 in 16x16
+// tiles (gemma4_tile_f16.comp for x; w is laid out the same way when it is loaded).
+// Every cooperative matrix load reads 512 unbroken bytes, so nothing is staged in shared memory and
+// no barrier stands in the loop. One subgroup works 32 x 32 outputs with four accumulators; the
+// workgroups that share weights lie next to each other in the dispatch.
+
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WeightTiles {
+    float16_t w[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputTiles {
+    float16_t x[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutputBuf {
+    float y[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;        // multiple of 16
+    uint cols;        // multiple of 16
+    uint batch;
+    uint out_stride;  // between batch rows in y
+} pc;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAT_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+shared float edge[256];
+
+void store_tile(ACC tile, uint m0, uint n0) {
+    if (m0 >= pc.batch || n0 >= pc.rows) return;
+    if (m0 + 16u <= pc.batch) {
+        coopMatStore(tile, y, m0 * pc.out_stride + n0, pc.out_stride, gl_CooperativeMatrixLayoutRowMajor);
+        return;
+    }
+    coopMatStore(tile, edge, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < 256u; i += 32u) {
+        uint m = m0 + (i >> 4u);
+        if (m < pc.batch) y[m * pc.out_stride + n0 + (i & 15u)] = edge[i];
+    }
+    barrier();
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 32u;
+    uint n0 = gl_WorkGroupID.y * 32u;
+    uint k_tiles = pc.cols >> 4u;
+    uint xa = (m0 >> 4u) * k_tiles * 256u;
+    uint wa = (n0 >> 4u) * k_tiles * 256u;
+    uint row = k_tiles * 256u;
+    bool two_m = m0 + 16u < pc.batch;
+    bool two_n = n0 + 16u < pc.rows;
+
+    ACC c00 = ACC(0.0), c01 = ACC(0.0), c10 = ACC(0.0), c11 = ACC(0.0);
+    for (uint k = 0u; k < row; k += 256u) {
+        MAT_A a0, a1;
+        MAT_B b0, b1;
+        coopMatLoad(a0, x, xa + k, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, w, wa + k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        c00 = coopMatMulAdd(a0, b0, c00);
+        if (two_m) {
+            coopMatLoad(a1, x, xa + row + k, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            c10 = coopMatMulAdd(a1, b0, c10);
+        }
+        if (two_n) {
+            coopMatLoad(b1, w, wa + row + k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            c01 = coopMatMulAdd(a0, b1, c01);
+            if (two_m) c11 = coopMatMulAdd(a1, b1, c11);
+        }
+    }
+    store_tile(c00, m0, n0);
+    store_tile(c01, m0, n0 + 16u);
+    store_tile(c10, m0 + 16u, n0);
+    store_tile(c11, m0 + 16u, n0 + 16u);
+}

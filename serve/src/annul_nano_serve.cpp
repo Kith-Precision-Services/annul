@@ -84,7 +84,10 @@ void print_usage(const char* argv0) {
       << "  --elastic-global-kv            Grow full-attention KV per occupied slot (default: on)\n"
       << "  --no-elastic-global-kv         Eagerly allocate full-attention KV for all slots up front\n"
       << "  --prefill-chunk <N>            Prefill subchunk rows 1..4096 (default: 1024 on CUDA, 512 on Vulkan, 64 otherwise)\n"
+      << "  --pass-words <N>               Most words one GPU pass carries for callers that wait together,\n"
+      << "                                 on two-way models; 0 = one prompt per pass (default: 4096)\n"
       << "  --alias <name>                 Served model ID alias (default: kith-nano-v3)\n"
+      << "  --model-version <text>         Version of the served bundle, shown in /health (default: none)\n"
       << "  --serve-id <id>                Serve instance ID (default: annul-nano-serve)\n"
       << "  --assets-dir <dir>             Optional directory for triggers.json/route_profile.json\n"
       << "  --route-profile <path>         Path to route_profile.json substrate\n"
@@ -296,6 +299,19 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
       opts.srv.prefill_chunk = static_cast<int32_t>(n);
       opts.srv.prefill_chunk_explicit = true;
+    } else if (arg == "--model-version") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      opts.srv.model_version = std::string(v);
+    } else if (arg == "--pass-words") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 65536) {
+        err = "invalid --pass-words (expected 0..65536): " + std::string(v);
+        return false;
+      }
+      opts.srv.pass_words = static_cast<int32_t>(n);
     } else if (arg == "--alias") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

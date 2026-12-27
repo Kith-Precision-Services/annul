@@ -9374,6 +9374,128 @@ void test_a_page_that_was_longer_once_is_read_right() {
   std::printf("[PASS] test_a_page_that_was_longer_once_is_read_right\n");
 }
 
+// Many callers of a two-way model share GPU passes. Every answer must be the one its caller gets
+// when it asks alone: single questions, several questions in one call, option orders, few-shot.
+void test_many_callers_share_passes() {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  auto cfg = make_synth_mm_arch();
+  const auto dir = std::filesystem::temp_directory_path() / "annul_many_callers";
+  write_synth_mm_bundle(dir, cfg);
+  {
+    std::ifstream ifs(dir / "config.json");
+    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string at = "\"use_double_wide_mlp\": true,";
+    assert(txt.find(at) != std::string::npos);
+    txt.replace(txt.find(at), at.size(), at + "\n    \"bidirectional_full\": true,");
+    std::ofstream(dir / "config.json") << txt;
+  }
+  auto start = [&](NanoMmServer& srv) {
+    std::string err;
+    const bool ok = srv.init(err);
+    if (!ok) std::printf("[SKIP] test_many_callers_share_passes (%s)\n", err.c_str());
+    return ok;
+  };
+  NanoMmServerConfig scfg;
+  scfg.model_path = dir.string();
+  scfg.device = RequestedDevice::Vulkan;
+  scfg.max_slots = 12;
+  scfg.max_ctx = 512;
+  scfg.choice_rev_margin = 0.25;
+  scfg.fewshot_zs_fuse = 0.5;
+  scfg.fewshot_ttt_lam = 0.15;
+  scfg.fewshot_ttt_ridge = 2.0;
+  scfg.fewshot_ttt_ridge_l14 = true;
+  scfg.pass_words = 0;
+  NanoMmServer alone(scfg);
+  scfg.pass_words = 2048;
+  NanoMmServer packed(scfg);
+  if (!start(alone) || !start(packed)) return;
+
+  const std::string few =
+      R"(Classify ticket.\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: minor typo in footer\nAnswer: alpha\n\nExample 2.\nInput: checkout failing for everyone\nAnswer: beta\n\nExample 3.\nInput: intermittent latency spike\nAnswer: gamma)";
+  auto body = [&](int caller) {
+    const std::string state = "case " + std::to_string(caller * 7919) +
+                              std::string(static_cast<size_t>(caller % 5) * 40u, 'x') + " on node " +
+                              std::to_string(caller);
+    const std::string choice = R"({"type":"choice","ask":"what now","criteria":["hold","promote","rollback"]})";
+    switch (caller % 4) {
+      case 0:
+        return R"({"state":")" + state + R"(","questions":{"a":)" + choice + "}}";
+      case 1:
+        return R"({"state":")" + state + R"(","questions":{"a":)" + choice +
+               R"(,"b":{"type":"noul","ask":"is it settled"},"c":{"type":"score","ask":"how urgent","criteria":["low","mid","high"]}}})";
+      case 2:
+        return R"({"state":")" + state + R"(","choice_perms":3,"questions":{"a":)" + choice + "}}";
+      default:
+        return R"({"state":")" + state + R"(","questions":{"a":{"type":"choice","ask":")" + few +
+               R"(","criteria":["alpha","beta","gamma"]}}})";
+    }
+  };
+  auto ask = [&](NanoMmServer& srv, int caller) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/decide";
+    req.body = body(caller);
+    const auto resp = srv.handle_decide_request(std::move(req));
+    JsonValue j;
+    std::string jerr;
+    assert(resp.http_status == 200 && parse_json(resp.body, j, jerr));
+    std::vector<double> numbers;
+    for (const char* q : {"a", "b", "c"}) {
+      const auto* ans = j.get("answers")->get(q);
+      if (!ans) continue;
+      if (const auto noul = ans->get_f64("noul")) numbers.push_back(*noul);
+      if (const auto* p = ans->get("probabilities"); p && p->as_object()) {
+        for (const auto& [k, v] : *p->as_object()) numbers.push_back(*v.as_number());
+      }
+    }
+    assert(!numbers.empty());
+    return numbers;
+  };
+
+  constexpr int kCallers = 12;
+  std::vector<std::vector<double>> expected;
+  for (int c = 0; c < kCallers; ++c) expected.push_back(ask(alone, c));
+  assert(expected[0] != expected[4] && expected[1] != expected[5]);
+  std::vector<double> worst(kCallers, 0.0);
+  std::vector<std::thread> callers;
+  for (int c = 0; c < kCallers; ++c) {
+    callers.emplace_back([&, c] {
+      for (int round = 0; round < 3; ++round) {
+        const auto got = ask(packed, c);
+        assert(got.size() == expected[static_cast<size_t>(c)].size());
+        for (size_t i = 0u; i < got.size(); ++i) {
+          worst[static_cast<size_t>(c)] = std::max(
+              worst[static_cast<size_t>(c)], std::abs(got[i] - expected[static_cast<size_t>(c)][i]));
+        }
+      }
+    });
+  }
+  for (auto& t : callers) t.join();
+  const double off = *std::max_element(worst.begin(), worst.end());
+  JsonValue health;
+  std::string jerr;
+  assert(parse_json(packed.health_json(), health, jerr));
+  const auto* pass = health.get("packed_pass");
+  const int64_t passes = pass->get_i64("passes").value_or(0);
+  const int64_t prompts = pass->get_i64("prompts").value_or(0);
+  assert(pass->get_bool("on").value_or(false) && passes > 0 && prompts > passes);
+  assert(pass->get_i64("most_prompts").value_or(0) >= 3);
+  std::printf("  %d callers: %lld prompts in %lld passes, largest probability difference %.6f\n", kCallers,
+              static_cast<long long>(prompts), static_cast<long long>(passes), off);
+  assert(off < 1e-3);
+
+  // The questions of one call go in together even when nobody else asks.
+  const int64_t before = passes;
+  (void)ask(packed, 1);
+  assert(parse_json(packed.health_json(), health, jerr));
+  const int64_t calls = health.get("packed_pass")->get_i64("passes").value_or(0) - before;
+  assert(calls >= 1 && calls <= 2);  // the second pass is the option reversal of a close call
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_many_callers_share_passes\n");
+#endif
+}
+
 int main(int argc, char** argv) {
   const std::string_view filter =
       (argc >= 3 && std::string_view(argv[1]) == "--filter") ? std::string_view(argv[2])
@@ -9428,6 +9550,7 @@ int main(int argc, char** argv) {
       test_carbon4_choice_span_v3_kv_unshare_and_compare_tail);
   run("v18_carbon_move134_upgrades", test_v18_carbon_move134_upgrades);
   run("v19_breakthrough_pack12", test_v19_breakthrough_pack12);
+  run("many_callers_share_passes", test_many_callers_share_passes);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

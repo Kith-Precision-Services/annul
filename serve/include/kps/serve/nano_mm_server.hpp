@@ -486,6 +486,7 @@ struct NanoMmServerConfig {
   std::string model_alias{"kith-nano-v3"};
   std::string model_path;
   std::string serve_id{"annul-nano-serve"};
+  std::string model_version;  // shown in /health when given; the model name stays the alias
   std::string bind_host{"127.0.0.1"};
   std::string assets_dir;
   std::string route_profile_path;
@@ -506,6 +507,8 @@ struct NanoMmServerConfig {
   bool elastic_global_kv{true};
   int32_t prefill_chunk{64};
   bool prefill_chunk_explicit{false};
+  // Most words one GPU pass carries when several callers wait (two-way models; 0 = one by one).
+  int32_t pass_words{4096};
   int32_t lm_head_tile_rows{8192};
   int32_t default_loop_passes{1};
   bool loop_passes_explicit{false};
@@ -787,6 +790,7 @@ class NanoMmServer {
             ? (cuda_backend ? 1024 : (vk_backend ? 512 : cfg_.prefill_chunk))
             : cfg_.prefill_chunk;
     eng_opts.prefill_chunk_size = std::clamp(default_chunk, 1, gpu_rt_backend ? 4096 : 64);
+    eng_opts.packed_pass_words = std::max(0, cfg_.pass_words);
     eng_opts.lm_head_tile_rows = std::max(256, cfg_.lm_head_tile_rows);
     eng_opts.default_loop_passes = cfg_.default_loop_passes;
 
@@ -939,6 +943,7 @@ class NanoMmServer {
     out += "{\"status\":\"ok\"";
     out += ",\"form\":\"nano-mm\"";
     out += ",\"model\":" + json_quote(cfg_.model_alias);
+    if (!cfg_.model_version.empty()) out += ",\"model_version\":" + json_quote(cfg_.model_version);
     out += ",\"serve_id\":" + json_quote(cfg_.serve_id);
     out += ",\"bind_host\":" + json_quote(cfg_.bind_host);
     out += ",\"loopback_default_scope\":" +
@@ -953,6 +958,13 @@ class NanoMmServer {
     out += ",\"upper_loop_passes\":" + std::to_string(cfg_.default_loop_passes);
     out += ",\"loop_max_passes\":" + std::to_string(arch.upper_loop.max_passes);
     out += ",\"max_seq\":" + std::to_string(cfg_.max_ctx);
+    const auto passes = engine_.packed_pass_stats();
+    out += ",\"packed_pass\":{\"on\":" + std::string(engine_.can_pack(2u) ? "true" : "false") +
+           ",\"max_words\":" + std::to_string(cfg_.pass_words) +
+           ",\"passes\":" + std::to_string(passes.passes) +
+           ",\"prompts\":" + std::to_string(passes.rows) +
+           ",\"words\":" + std::to_string(passes.words) +
+           ",\"most_prompts\":" + std::to_string(passes.most_rows) + "}";
     out += ",\"elastic_kv\":" + std::string(cfg_.elastic_global_kv ? "true" : "false");
     if (cfg_.elastic_global_kv) {
       const uint64_t full_b = engine_.elastic_full_bytes();
@@ -4059,6 +4071,38 @@ class NanoMmServer {
     return true;
   }
 
+  // A whole prompt as the engine's packed pass takes it. `media` must outlive the row.
+  [[nodiscard]] static kps::keel::gemma4::Gemma4RowRequest whole_prompt_row(
+      const kps::keel::gemma4::MultimodalSequence& seq,
+      const std::vector<kps::keel::gemma4::MediaInsertionItem>& items,
+      std::vector<kps::keel::gemma4::Gemma4MediaSpan>& media,
+      kps::keel::gemma4::Gemma4ForwardResult& out) {
+    media.resize(seq.media_spans.size());
+    for (size_t i = 0u; i < media.size(); ++i) {
+      media[i] = {seq.media_spans[i].soft_start, seq.media_spans[i].soft_len, items[i].embeddings.data()};
+    }
+    kps::keel::gemma4::Gemma4RowRequest row;
+    row.token_ids = seq.token_ids.data();
+    row.n_tokens = seq.token_ids.size();
+    row.media_spans = media.data();
+    row.n_media_spans = media.size();
+    row.out = &out;
+    return row;
+  }
+
+  // Score whole prompts that nobody continues and whose pages nobody may share. They need no slot
+  // and ride in the engine's next pass with whoever else waits.
+  [[nodiscard]] bool score_rows(std::span<const kps::keel::gemma4::Gemma4RowRequest> rows,
+                                const std::function<bool()>& transport_cancelled,
+                                int& out_status,
+                                std::string& out_err) {
+    const bool ok = engine_.eval_rows(rows, out_err, nullptr, transport_cancelled);
+    out_status = ok ? 200 : (out_err.find("cancelled") != std::string::npos ? 499 : 500);
+    record_device_high_water(current_device_alloc_bytes() +
+                             live_media_scratch_bytes_.load(std::memory_order_acquire));
+    return ok;
+  }
+
   [[nodiscard]] bool run_cached_prefill_auto_slot(
       const kps::keel::gemma4::ScopeAuthContext& scope,
       std::string_view scope_ns,
@@ -4079,7 +4123,9 @@ class NanoMmServer {
       size_t n_choice_spans = 0u,
       bool capture_l14_mean = false,
       size_t l14_pool_start = 0u,
-      size_t l14_pool_end = 0u) {
+      size_t l14_pool_end = 0u,
+      bool continued = true) {
+    // `continued`: someone reads on from this slot. A pure score leaves no KV behind.
     out_cached_tokens = 0u;
     out_slot = -1;
     out_lease.reset();
@@ -4087,6 +4133,18 @@ class NanoMmServer {
       out_status = 499;
       out_err = "request cancelled before prefill";
       return false;
+    }
+    if (!allow_shared_cache && !continued && engine_.can_pack(seq.token_ids.size(), loop_passes)) {
+      std::vector<kps::keel::gemma4::Gemma4MediaSpan> media;
+      auto row = whole_prompt_row(seq, items, media, out_fwd);
+      row.choice_spans = choice_spans;
+      row.n_choice_spans = n_choice_spans;
+      row.compute_logits = compute_logits;
+      row.compute_choice = compute_choice;
+      row.capture_l14_mean = capture_l14_mean;
+      row.l14_pool_start = l14_pool_start;
+      row.l14_pool_end = l14_pool_end;
+      return score_rows({&row, 1u}, transport_cancelled, out_status, out_err);
     }
 
     kps::keel::gemma4::MmCacheKeyInput key_in;
@@ -4337,7 +4395,8 @@ class NanoMmServer {
             n_choice_spans,
             capture_l14_mean,
             l14_pool_start,
-            l14_pool_end)) {
+            l14_pool_end,
+            /*keep_kv=*/allow_shared_cache || continued)) {
       const bool cancelled =
           (transport_cancelled && transport_cancelled()) ||
           (out_err.find("cancelled") != std::string::npos);
@@ -4692,70 +4751,46 @@ class NanoMmServer {
     return hash_cache_key(raw);
   }
 
-  [[nodiscard]] bool get_or_eval_support_entry(
-      const kps::keel::gemma4::ScopeAuthContext& scope,
-      std::string_view scope_ns,
-      bool allow_shared_cache,
-      std::string_view ex_state,
-      std::string_view bare_ask,
-      const std::vector<std::pair<std::string, std::string>>& options,
-      int32_t loop_passes,
-      bool sandwich_ask,
-      const std::function<bool()>& transport_cancelled,
-      SupportCacheEntry& out_entry,
-      uint32_t& out_cached_tokens,
-      int& out_status,
-      std::string& out_err,
-      bool capture_l14_mean = false) {
-    out_cached_tokens = 0u;
-    // Key by tenant namespace when authenticated/strict so private scopes stay isolated, while
-    // always caching pure stateless (logits, hidden) entries even on bidir/xval architectures.
+  // Scores of worked examples, kept by tenant namespace when authenticated/strict so private scopes
+  // stay isolated; pure stateless entries are kept even on two-way models.
+  std::string support_key(const kps::keel::gemma4::ScopeAuthContext& scope,
+                          std::string_view scope_ns,
+                          std::string_view ex_state,
+                          std::string_view bare_ask,
+                          const std::vector<std::pair<std::string, std::string>>& options,
+                          int32_t loop_passes,
+                          bool sandwich_ask) const {
     const std::string_view tenant_ns =
         (scope.authenticated || cfg_.require_authenticated_scope) ? scope_ns : std::string_view{};
-    const std::string key =
-        make_support_cache_key(tenant_ns, ex_state, bare_ask, options, loop_passes, sandwich_ask);
-    {
-      std::lock_guard<std::mutex> lk(support_cache_mu_);
-      if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
-        if (!capture_l14_mean || !it->second->second.l14_mean_hidden.empty()) {
-          support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
-          out_entry = it->second->second;
-          support_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
-          out_status = 200;
-          return true;
-        }
-      }
-    }
-    ChoiceLmRawOut s_out;
-    ParsedMediaRequest empty_media;
-    if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, ex_state, bare_ask, options,
-                            empty_media, loop_passes, transport_cancelled, s_out, out_status,
-                            out_err, sandwich_ask, /*think_tokens=*/0, /*think_margin=*/0.0,
-                            capture_l14_mean)) {
+    return make_support_cache_key(tenant_ns, ex_state, bare_ask, options, loop_passes, sandwich_ask);
+  }
+
+  [[nodiscard]] bool find_support(const std::string& key, bool need_l14, SupportCacheEntry& out) {
+    std::lock_guard<std::mutex> lk(support_cache_mu_);
+    const auto it = support_lru_map_.find(key);
+    if (it == support_lru_map_.end() || (need_l14 && it->second->second.l14_mean_hidden.empty())) {
       return false;
     }
-    out_cached_tokens = s_out.cached_tokens;
-    out_entry.raw_logits = std::move(s_out.raw_logits);
-    out_entry.seat_tau = s_out.seat_tau;
-    out_entry.last_hidden = std::move(s_out.last_hidden);
-    out_entry.l14_mean_hidden = std::move(s_out.l14_mean_hidden);
-    support_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
-    {
-      std::lock_guard<std::mutex> lk(support_cache_mu_);
-      if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
-        it->second->second = out_entry;
-        support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
-      } else {
-        while (support_lru_list_.size() >= kSupportCacheMaxEntries) {
-          support_lru_map_.erase(support_lru_list_.back().first);
-          support_lru_list_.pop_back();
-        }
-        support_lru_list_.emplace_front(key, out_entry);
-        support_lru_map_.emplace(key, support_lru_list_.begin());
-      }
-    }
-    out_status = 200;
+    support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+    out = it->second->second;
+    support_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
     return true;
+  }
+
+  void keep_support(const std::string& key, const SupportCacheEntry& entry) {
+    support_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(support_cache_mu_);
+    if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
+      it->second->second = entry;
+      support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+      return;
+    }
+    while (support_lru_list_.size() >= kSupportCacheMaxEntries) {
+      support_lru_map_.erase(support_lru_list_.back().first);
+      support_lru_list_.pop_back();
+    }
+    support_lru_list_.emplace_front(key, entry);
+    support_lru_map_.emplace(key, support_lru_list_.begin());
   }
 
   [[nodiscard]] bool eval_fewshot_ttt_branch(
@@ -4810,25 +4845,49 @@ class NanoMmServer {
       return out;
     };
 
-    ChoiceLmRawOut zs_out;
-    if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, fs_ctx.target_state,
-                            fs_ctx.bare_ask, options, media, loop_passes, transport_cancelled,
-                            zs_out, out_status, out_err, sandwich_ask, /*think_tokens=*/0,
-                            /*think_margin=*/0.0, want_l14)) {
+    // The bare question and every worked example not yet known, each in one or two option orders.
+    // None needs another's answer, so they are asked together.
+    const bool ask_support = use_support && matched.size() >= 2u;
+    const size_t orders = use_sym ? 2u : 1u;
+    const std::array<const std::vector<std::pair<std::string, std::string>>*, 2> order{&options, &rev_opts};
+    const ParsedMediaRequest no_media;
+    std::array<ChoiceLmRawOut, 2> zs_outs;
+    std::vector<SupportCacheEntry> support(ask_support ? matched.size() * orders : 0u);
+    std::vector<ChoiceAsk> asks;
+    std::vector<ChoiceLmRawOut> unknown_outs(support.size());
+    std::vector<std::pair<size_t, std::string>> unknown;  // support entry and its key, in ask order
+    for (size_t o = 0u; o < orders; ++o) {
+      asks.push_back({fs_ctx.target_state, fs_ctx.bare_ask, order[o], &media, sandwich_ask, want_l14,
+                      &zs_outs[o]});
+    }
+    for (size_t e = 0u; e < support.size(); ++e) {
+      const std::string& ex_state = matched[e / orders].first->state;
+      std::string key = support_key(scope, scope_ns, ex_state, fs_ctx.bare_ask, *order[e % orders],
+                                    loop_passes, sandwich_ask);
+      if (find_support(key, want_l14, support[e])) continue;
+      asks.push_back({ex_state, fs_ctx.bare_ask, order[e % orders], &no_media, sandwich_ask, want_l14,
+                      &unknown_outs[unknown.size()]});
+      unknown.emplace_back(e, std::move(key));
+    }
+    if (!eval_choice_asks(scope, scope_ns, allow_shared_cache, asks, loop_passes, transport_cancelled,
+                          out_status, out_err)) {
       return false;
     }
+    for (size_t u = 0u; u < unknown.size(); ++u) {
+      auto& got = unknown_outs[u];
+      io_cached_tokens += got.cached_tokens;
+      auto& entry = support[unknown[u].first];
+      entry = {std::move(got.raw_logits), got.seat_tau, std::move(got.last_hidden),
+               std::move(got.l14_mean_hidden)};
+      keep_support(unknown[u].second, entry);
+    }
+    ChoiceLmRawOut& zs_out = zs_outs[0];
     io_cached_tokens += zs_out.cached_tokens;
     std::vector<double> z_zs = centered_log_softmax_scaled(zs_out.raw_logits, t_eff);
     std::vector<float> zs_last_hidden = std::move(zs_out.last_hidden);
     std::vector<float> zs_l14_hidden = std::move(zs_out.l14_mean_hidden);
     if (use_sym) {
-      ChoiceLmRawOut zs_rev;
-      if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, fs_ctx.target_state,
-                              fs_ctx.bare_ask, rev_opts, media, loop_passes, transport_cancelled,
-                              zs_rev, out_status, out_err, sandwich_ask, /*think_tokens=*/0,
-                              /*think_margin=*/0.0, want_l14)) {
-        return false;
-      }
+      const ChoiceLmRawOut& zs_rev = zs_outs[1];
       io_cached_tokens += zs_rev.cached_tokens;
       const auto z_zs_rev = centered_log_softmax_scaled(zs_rev.raw_logits, t_eff);
       const size_t k = options.size();
@@ -4861,29 +4920,14 @@ class NanoMmServer {
         bool l14_dims_ok = (want_ridge && want_l14 && !zs_l14_hidden.empty());
         const size_t h_dim = zs_last_hidden.size();
         const size_t l14_dim = zs_l14_hidden.size();
-        for (const auto& [ex_ptr, y_idx] : matched) {
-          SupportCacheEntry entry;
-          uint32_t s_cached = 0u;
-          if (!get_or_eval_support_entry(scope, scope_ns, allow_shared_cache, ex_ptr->state,
-                                         fs_ctx.bare_ask, options, loop_passes, sandwich_ask,
-                                         transport_cancelled, entry, s_cached, out_status,
-                                         out_err, want_l14)) {
-            return false;
-          }
-          io_cached_tokens += s_cached;
+        for (size_t m = 0u; m < matched.size(); ++m) {
+          const size_t y_idx = matched[m].second;
+          SupportCacheEntry& entry = support[m * orders];
           auto z_m = centered_log_softmax_scaled(entry.raw_logits, t_eff);
           std::vector<float> h_m = std::move(entry.last_hidden);
           std::vector<float> l14_m = std::move(entry.l14_mean_hidden);
           if (use_sym) {
-            SupportCacheEntry entry_rev;
-            uint32_t s_cached_rev = 0u;
-            if (!get_or_eval_support_entry(scope, scope_ns, allow_shared_cache, ex_ptr->state,
-                                           fs_ctx.bare_ask, rev_opts, loop_passes, sandwich_ask,
-                                           transport_cancelled, entry_rev, s_cached_rev,
-                                           out_status, out_err, want_l14)) {
-              return false;
-            }
-            io_cached_tokens += s_cached_rev;
+            const SupportCacheEntry& entry_rev = support[m * orders + 1u];
             const auto z_m_rev = centered_log_softmax_scaled(entry_rev.raw_logits, t_eff);
             const size_t k = options.size();
             for (size_t i = 0u; i < k && i < z_m.size() && i < z_m_rev.size(); ++i) {
@@ -5780,25 +5824,28 @@ class NanoMmServer {
     return true;
   }
 
-  [[nodiscard]] bool eval_choice_lm_raw(
-      const kps::keel::gemma4::ScopeAuthContext& scope,
-      std::string_view scope_ns,
-      bool allow_shared_cache,
+  // One choice question as a whole prompt: its words, media, option spans and state span.
+  struct ChoicePrompt {
+    std::string text;
+    kps::keel::gemma4::MultimodalSequence seq;
+    std::vector<kps::keel::gemma4::MediaInsertionItem> items;
+    std::vector<kps::keel::gemma4::Gemma4ChoiceSpan> spans;
+    size_t l14_pool_start{0u};
+    size_t l14_pool_end{0u};
+  };
+
+  [[nodiscard]] bool prepare_choice_prompt(
       std::string_view state,
       std::string_view ask,
       const std::vector<std::pair<std::string, std::string>>& options,
       const ParsedMediaRequest& media,
-      int32_t loop_passes,
-      const std::function<bool()>& transport_cancelled,
-      ChoiceLmRawOut& out,
+      bool sandwich_ask,
+      bool capture_l14_mean,
+      ChoicePrompt& out,
       int& out_status,
-      std::string& out_err,
-      bool sandwich_ask = false, int32_t think_tokens = 0, double think_margin = 0.0,
-      bool capture_l14_mean = false, bool think_calc = false,
-      int32_t think_chains = 1, double think_temp = 0.55,
-      std::optional<double> force_sample_temp = std::nullopt,
-      uint64_t force_sample_seed = 0u) {
+      std::string& out_err) {
     out = {};
+    auto& [prompt, qseq, qitems, span_vec, l14_pool_start, l14_pool_end] = out;
     if (options.empty()) {
       out_status = 400;
       out_err = "choice_lm requires at least 1 option";
@@ -5841,20 +5888,16 @@ class NanoMmServer {
     std::string tail_compare;
     resolve_compare_facts_placement(state, ask, *opts_ptr, eff_state, tail_compare);
     std::pair<size_t, size_t> state_byte_range{0u, 0u};
-    const std::string prompt = build_lm_choice_prompt_text(
+    prompt = build_lm_choice_prompt_text(
         prompt_style_, eff_state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
         !media.payloads.empty(), tok_len, sandwich_ask, &state_byte_range, tail_compare);
 
-    kps::keel::gemma4::MultimodalSequence qseq;
-    std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
     if (!prepare_sequence(prompt, media, qseq, qitems, out_status, out_err)) {
       return false;
     }
 
     // Compute exact State-only token span `[state_tok_start, state_tok_end)` from exact UTF-8
     // byte offsets whenever L14 mean capture is requested (`fewshot_ttt_ridge_l14`).
-    size_t l14_pool_start = 0u;
-    size_t l14_pool_end = 0u;
     if (capture_l14_mean && state_byte_range.second > state_byte_range.first &&
         state_byte_range.second <= prompt.size() && !qseq.token_ids.empty()) {
       const size_t n_tok = qseq.token_ids.size();
@@ -5901,9 +5944,7 @@ class NanoMmServer {
       }
     }
 
-    kps::keel::gemma4::Gemma4ForwardResult fwd;
     const bool use_choice_lm = engine_.has_choice_lm();
-    std::vector<kps::keel::gemma4::Gemma4ChoiceSpan> span_vec;
     if (engine_.has_choice_span() && archive_.has_tokenizer()) {
       std::vector<const float*> mm_mask(qseq.token_ids.size(), nullptr);
       float dummy_mm = 0.0f;
@@ -5926,6 +5967,106 @@ class NanoMmServer {
                 ") without active choice_span fallback";
       return false;
     }
+    return true;
+  }
+
+  // One of several independent questions of a call.
+  struct ChoiceAsk {
+    std::string_view state;
+    std::string_view ask;
+    const std::vector<std::pair<std::string, std::string>>* options{nullptr};
+    const ParsedMediaRequest* media{nullptr};
+    bool sandwich_ask{false};
+    bool capture_l14_mean{false};
+    ChoiceLmRawOut* out{nullptr};
+  };
+
+  // Answer questions that do not need each other's answers. Where the engine packs and no page may
+  // be shared they go in together and share its passes; elsewhere one follows the other.
+  [[nodiscard]] bool eval_choice_asks(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::span<const ChoiceAsk> asks,
+      int32_t loop_passes,
+      const std::function<bool()>& transport_cancelled,
+      int& out_status,
+      std::string& out_err) {
+    out_status = 200;
+    std::vector<ChoicePrompt> prompts(asks.size());
+    bool together = asks.size() > 1u && !allow_shared_cache && engine_.can_pack(2u, loop_passes);
+    for (size_t i = 0u; i < asks.size() && together; ++i) {
+      const auto& q = asks[i];
+      if (!prepare_choice_prompt(q.state, q.ask, *q.options, *q.media, q.sandwich_ask,
+                                 q.capture_l14_mean, prompts[i], out_status, out_err)) {
+        return false;
+      }
+      together = engine_.can_pack(prompts[i].seq.token_ids.size(), loop_passes);
+    }
+    if (!together) {
+      for (const auto& q : asks) {
+        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, q.state, q.ask, *q.options, *q.media,
+                                loop_passes, transport_cancelled, *q.out, out_status, out_err,
+                                q.sandwich_ask, /*think_tokens=*/0, /*think_margin=*/0.0,
+                                q.capture_l14_mean)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const bool use_choice_lm = engine_.has_choice_lm();
+    std::vector<kps::keel::gemma4::Gemma4ForwardResult> fwds(asks.size());
+    std::vector<std::vector<kps::keel::gemma4::Gemma4MediaSpan>> media(asks.size());
+    std::vector<kps::keel::gemma4::Gemma4RowRequest> rows;
+    for (size_t i = 0u; i < asks.size(); ++i) {
+      auto row = whole_prompt_row(prompts[i].seq, prompts[i].items, media[i], fwds[i]);
+      row.choice_spans = prompts[i].spans.empty() ? nullptr : prompts[i].spans.data();
+      row.n_choice_spans = prompts[i].spans.size();
+      row.compute_logits = !use_choice_lm;
+      row.compute_choice = use_choice_lm;
+      row.capture_l14_mean = asks[i].capture_l14_mean;
+      row.l14_pool_start = prompts[i].l14_pool_start;
+      row.l14_pool_end = prompts[i].l14_pool_end;
+      rows.push_back(row);
+    }
+    if (!score_rows(rows, transport_cancelled, out_status, out_err)) return false;
+    for (size_t i = 0u; i < asks.size(); ++i) {
+      *asks[i].out = {};
+      if (!extract_choice_lm_out(asks[i].options->size(), use_choice_lm, fwds[i], *asks[i].out,
+                                 out_status, out_err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool eval_choice_lm_raw(
+      const kps::keel::gemma4::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const ParsedMediaRequest& media,
+      int32_t loop_passes,
+      const std::function<bool()>& transport_cancelled,
+      ChoiceLmRawOut& out,
+      int& out_status,
+      std::string& out_err,
+      bool sandwich_ask = false, int32_t think_tokens = 0, double think_margin = 0.0,
+      bool capture_l14_mean = false, bool think_calc = false,
+      int32_t think_chains = 1, double think_temp = 0.55,
+      std::optional<double> force_sample_temp = std::nullopt,
+      uint64_t force_sample_seed = 0u) {
+    out = {};
+    ChoicePrompt whole;
+    if (!prepare_choice_prompt(state, ask, options, media, sandwich_ask, capture_l14_mean, whole,
+                               out_status, out_err)) {
+      return false;
+    }
+    auto& [prompt, qseq, qitems, span_vec, l14_pool_start, l14_pool_end] = whole;
+    kps::keel::gemma4::Gemma4ForwardResult fwd;
+    const bool use_choice_lm = engine_.has_choice_lm();
     int32_t q_slot = -1;
     std::optional<SlotLease> q_lease;
     const bool think_active = (think_tokens > 0 && use_choice_lm);
@@ -6045,7 +6186,8 @@ class NanoMmServer {
                                         fwd, out.cached_tokens, out_status, out_err,
                                         span_vec.empty() ? nullptr : span_vec.data(),
                                         span_vec.size(), capture_l14_mean,
-                                        l14_pool_start, l14_pool_end)) {
+                                        l14_pool_start, l14_pool_end,
+                                        /*continued=*/think_active)) {
         return false;
       }
       if (think_active) {
@@ -6211,19 +6353,18 @@ class NanoMmServer {
     // Degenerate zero-prefix fallback: score each rotation independently.
     if (shared_len == 0u || engine_.arch().bidirectional_full ||
         engine_.has_choice_span() || engine_.has_xval_num()) {
-      out_perms.reserve(shifts.size());
+      out_perms.resize(shifts.size());
+      std::vector<std::vector<std::pair<std::string, std::string>>> orders;
+      std::vector<ChoiceAsk> asks;
+      for (const size_t shift : shifts) orders.push_back(rotate_options_cyclic(options, shift));
       for (size_t p = 0; p < shifts.size(); ++p) {
-        const auto rot_opts = rotate_options_cyclic(options, shifts[p]);
-        ChoiceLmRawOut one;
-        if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, state, ask, rot_opts,
-                                media, loop_passes, transport_cancelled, one, out_status,
-                                out_err, sandwich_ask)) {
-          return false;
-        }
-        if (p == 0u) out_prefix_cached_tokens = one.cached_tokens;
-        out_perms.push_back(std::move(one));
+        asks.push_back({state, ask, &orders[p], &media, sandwich_ask, false, &out_perms[p]});
       }
-      out_status = 200;
+      if (!eval_choice_asks(scope, scope_ns, allow_shared_cache, asks, loop_passes, transport_cancelled,
+                            out_status, out_err)) {
+        return false;
+      }
+      if (!out_perms.empty()) out_prefix_cached_tokens = out_perms[0].cached_tokens;
       return true;
     }
 
@@ -6507,16 +6648,23 @@ class NanoMmServer {
     out_results.resize(items.size());
     const bool use_choice_lm = engine_.has_choice_lm();
 
+    auto whole_ask = [&](size_t idx) {
+      return ChoiceAsk{items[idx].state, items[idx].ask,          &items[idx].options, &media,
+                       items[idx].sandwich_ask, false, &out_results[idx]};
+    };
+    if (engine_.arch().bidirectional_full || engine_.has_choice_span() || engine_.has_xval_num()) {
+      std::vector<ChoiceAsk> asks;
+      for (size_t idx = 0u; idx < items.size(); ++idx) asks.push_back(whole_ask(idx));
+      return eval_choice_asks(scope, scope_ns, allow_shared_cache, asks, loop_passes,
+                              transport_cancelled, out_status, out_err);
+    }
+
     for (const auto& grp : groups) {
-      if (grp.size() == 1u || engine_.arch().bidirectional_full ||
-          engine_.has_choice_span() || engine_.has_xval_num()) {
-        for (size_t idx : grp) {
-          if (!eval_choice_lm_raw(scope, scope_ns, allow_shared_cache, items[idx].state,
-                                  items[idx].ask, items[idx].options, media, loop_passes,
-                                  transport_cancelled, out_results[idx], out_status, out_err,
-                                  items[idx].sandwich_ask)) {
-            return false;
-          }
+      if (grp.size() == 1u) {
+        const ChoiceAsk one = whole_ask(grp[0]);
+        if (!eval_choice_asks(scope, scope_ns, allow_shared_cache, {&one, 1u}, loop_passes,
+                              transport_cancelled, out_status, out_err)) {
+          return false;
         }
         continue;
       }

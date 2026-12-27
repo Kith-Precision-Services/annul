@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -25,6 +26,23 @@ struct VulkanBuffer {
   [[nodiscard]] bool valid() const noexcept { return handle != nullptr && size > 0; }
 };
 
+// Pieces of a copy that a compute batch records into its own command stream.
+struct HostPiece {
+  const void* src{nullptr};
+  uint64_t dst_offset{0};
+  uint64_t bytes{0};
+};
+struct CopyPiece {
+  uint64_t src_offset{0};
+  uint64_t dst_offset{0};
+  uint64_t bytes{0};
+};
+struct ReadPiece {
+  void* dst{nullptr};
+  uint64_t src_offset{0};
+  uint64_t bytes{0};
+};
+
 struct VulkanDeviceInfo {
   std::string device_name;
   uint32_t vendor_id{0};
@@ -38,7 +56,17 @@ enum class GemmDtype : uint32_t {
   BF16 = 0,
   F32 = 1,
   F16 = 2,
+  F16Tiles = 3,  // FP16 in 16x16 tiles, laid out by `f16_rows_to_tiles`
 };
+
+// FP16 rows [rows, cols] in the order the tiled product reads them; both sizes multiples of 16.
+inline void f16_rows_to_tiles(const uint16_t* src, uint32_t rows, uint32_t cols, uint16_t* dst) noexcept {
+  for (size_t r = 0u; r < rows; r += 16u) {
+    for (size_t c = 0u; c < cols; c += 16u) {
+      for (size_t i = 0u; i < 256u; ++i) *dst++ = src[(r + i / 16u) * cols + c + i % 16u];
+    }
+  }
+}
 
 enum class RmsNormMode : uint32_t {
   ScaledF32 = 0,
@@ -72,6 +100,8 @@ class Gemma4VulkanRuntime {
 
   [[nodiscard]] bool is_initialized() const noexcept;
   [[nodiscard]] bool supports_fp16_wmma() const noexcept;
+  // The matrix product over 16x16 tiles (`GemmDtype::F16Tiles`): no bias, sizes multiples of 16.
+  [[nodiscard]] bool supports_f16_tiles() const noexcept;
   [[nodiscard]] const VulkanDeviceInfo& device_info() const noexcept;
   [[nodiscard]] uint64_t max_vram_budget_bytes() const noexcept;
   void set_max_vram_budget_bytes(uint64_t bytes) noexcept;
@@ -97,9 +127,24 @@ class Gemma4VulkanRuntime {
   // Vulkan command submission with memory barriers between dependent ops.
   [[nodiscard]] bool begin_batch(std::string& err);
   [[nodiscard]] bool end_and_submit(std::string& err);
+  // Drop an open batch without running it; nothing happens when none is open.
+  void abandon_batch() noexcept;
+  // Room for all that the next batch will upload and read back, so that its host buffers need not
+  // grow while the outgrown ones are still held. Outside a batch.
+  [[nodiscard]] bool reserve_batch_host(uint64_t up_bytes, uint64_t down_bytes, std::string& err);
   void set_auto_barrier(bool enable) noexcept;
   void emit_barrier() noexcept;
   [[nodiscard]] bool synchronize(std::string& err);
+
+  // Copies inside a batch, in order with its dispatches: no submission and no wait of their own.
+  // `batch_upload` takes the host bytes at once; `batch_read` fills its targets when
+  // `end_and_submit` returns true, and they must live until then.
+  [[nodiscard]] bool batch_upload(const VulkanBuffer& dst, const HostPiece* pieces, size_t n,
+                                  std::string& err);
+  [[nodiscard]] bool batch_copy(const VulkanBuffer& src, const VulkanBuffer& dst,
+                                const CopyPiece* pieces, size_t n, std::string& err);
+  [[nodiscard]] bool batch_read(const VulkanBuffer& src, const ReadPiece* pieces, size_t n,
+                                std::string& err);
 
   [[nodiscard]] bool dispatch_gemv_q8(const VulkanBuffer& w_q8,
                                       const VulkanBuffer& x_f32,
@@ -120,7 +165,10 @@ class Gemma4VulkanRuntime {
                                    uint32_t batch,
                                    GemmDtype dtype,
                                    uint32_t out_stride,
-                                   std::string& err);
+                                   std::string& err,
+                                   bool same_input = false);
+  // `same_input`: x is what the product before this one read, unchanged since. Tiled products then
+  // use its tiles again; the others take no notice.
 
   [[nodiscard]] bool dispatch_rmsnorm(const VulkanBuffer& x_f32,
                                       const VulkanBuffer* w_buf,
@@ -155,6 +203,21 @@ class Gemma4VulkanRuntime {
                                    uint32_t ring_cap,
                                    float scale,
                                    std::string& err);
+
+  // Attention for several prompts in one KV plane. `kv_span_u32x2` holds, for each of the
+  // `q_rows` queries, the first and the last+1 KV position it may read; `kv_len` bounds them all.
+  [[nodiscard]] bool dispatch_attn_rows(const VulkanBuffer& q_f32,
+                                        const VulkanBuffer& k_fp16,
+                                        const VulkanBuffer& v_fp16,
+                                        const VulkanBuffer& kv_span_u32x2,
+                                        const VulkanBuffer& out_f32,
+                                        uint32_t n_q_heads,
+                                        uint32_t n_kv_heads,
+                                        uint32_t head_dim,
+                                        uint32_t kv_len,
+                                        uint32_t q_rows,
+                                        float scale,
+                                        std::string& err);
 
   [[nodiscard]] bool dispatch_attn_shared_prefix(const VulkanBuffer& q_f32,
                                                  const VulkanBuffer& prefix_k_fp16,

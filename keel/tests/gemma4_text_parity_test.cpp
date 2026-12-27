@@ -360,6 +360,7 @@ void write_synth_safetensors_dir(
         << "    \"sliding_window\": " << cfg.sliding_window << ",\n"
         << "    \"num_kv_shared_layers\": " << cfg.num_kv_shared_layers << ",\n"
         << "    \"use_double_wide_mlp\": true,\n"
+        << "    \"bidirectional_full\": " << (cfg.bidirectional_full ? "true" : "false") << ",\n"
         << "    \"final_logit_softcapping\": " << cfg.final_logit_softcapping << ",\n"
         << "    \"layer_types\": [";
     for (size_t i = 0; i < cfg.layer_types.size(); ++i) {
@@ -998,6 +999,341 @@ void test_synthetic_dual_loader_and_engine() {
 }
 
 // ---------------------------------------------------------------------------
+// Packed passes: several prompts of a two-way model in one GPU pass
+// ---------------------------------------------------------------------------
+// The tiled matrix product against the host, on sizes around every edge of its tiles.
+void test_tiled_product() {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  using namespace kps::keel::gemma4_vulkan;
+  Gemma4VulkanRuntime rt;
+  std::string err;
+  if (!rt.init(0, err) || !rt.supports_f16_tiles()) {
+    std::printf("[SKIP] test_tiled_product (no FP16 cooperative matrices on this device)\n");
+    return;
+  }
+  std::mt19937 rng(11u);
+  std::normal_distribution<float> dist(0.0f, 0.5f);
+  auto put = [&](const void* src, size_t bytes, VulkanBuffer& b) {
+    assert(rt.alloc_buffer(bytes, false, b, err) && rt.upload(b, src, bytes, 0u, err));
+  };
+  float worst = 0.0f;
+  for (const auto& [rows, cols] : {std::pair{16u, 16u}, {48u, 256u}, {256u, 48u}, {1536u, 256u}}) {
+    std::vector<uint16_t> w(rows * cols), w_other(rows * cols), tiles(rows * cols);
+    for (auto& v : w) v = quant::f32_to_f16(dist(rng));
+    for (auto& v : w_other) v = quant::f32_to_f16(dist(rng));
+    VulkanBuffer bw, bw_other;
+    f16_rows_to_tiles(w.data(), rows, cols, tiles.data());
+    put(tiles.data(), tiles.size() * 2u, bw);
+    f16_rows_to_tiles(w_other.data(), rows, cols, tiles.data());
+    put(tiles.data(), tiles.size() * 2u, bw_other);
+    for (const uint32_t batch : {1u, 15u, 16u, 17u, 32u, 33u, 100u}) {
+      const uint32_t stride = rows + 5u;
+      const float untouched = -7.0f;
+      std::vector<float> x(batch * cols), x2 = x, y(batch * stride, untouched), y_other = y, y2 = y;
+      for (auto& v : x) v = quant::f16_to_f32(quant::f32_to_f16(dist(rng)));
+      for (auto& v : x2) v = quant::f16_to_f32(quant::f32_to_f16(dist(rng)));
+      VulkanBuffer bx, bx2, by, by_other, by2;
+      put(x.data(), x.size() * 4u, bx);
+      put(x2.data(), x2.size() * 4u, bx2);
+      put(y.data(), y.size() * 4u, by2);
+      put(y.data(), y.size() * 4u, by);
+      put(y.data(), y.size() * 4u, by_other);
+      // Two products of one input side by side, as gate and up run, and a third of another input: its
+      // tiles take the place of the first ones, which must have been read by then.
+      assert(rt.begin_batch(err));
+      rt.set_auto_barrier(false);
+      assert(rt.dispatch_gemm(bw, bx, nullptr, by, rows, cols, batch, GemmDtype::F16Tiles, stride, err));
+      assert(rt.dispatch_gemm(bw_other, bx, nullptr, by_other, rows, cols, batch, GemmDtype::F16Tiles,
+                              stride, err, /*same_input=*/true));
+      assert(rt.dispatch_gemm(bw, bx2, nullptr, by2, rows, cols, batch, GemmDtype::F16Tiles, stride, err));
+      rt.set_auto_barrier(true);
+      rt.emit_barrier();
+      assert(rt.end_and_submit(err));
+      assert(rt.download(y.data(), by, y.size() * 4u, 0u, err));
+      assert(rt.download(y_other.data(), by_other, y_other.size() * 4u, 0u, err));
+      assert(rt.download(y2.data(), by2, y2.size() * 4u, 0u, err));
+      for (uint32_t m = 0u; m < batch; ++m) {
+        for (uint32_t n = 0u; n < stride; ++n) {
+          if (n >= rows) {  // the gap between rows stays as it was
+            assert(y[m * stride + n] == untouched && y_other[m * stride + n] == untouched);
+            continue;
+          }
+          double a = 0.0, b = 0.0, c = 0.0;
+          for (uint32_t k = 0u; k < cols; ++k) {
+            a += static_cast<double>(x[m * cols + k]) * quant::f16_to_f32(w[n * cols + k]);
+            b += static_cast<double>(x[m * cols + k]) * quant::f16_to_f32(w_other[n * cols + k]);
+            c += static_cast<double>(x2[m * cols + k]) * quant::f16_to_f32(w[n * cols + k]);
+          }
+          worst = std::max(worst, std::fabs(static_cast<float>(a) - y[m * stride + n]));
+          worst = std::max(worst, std::fabs(static_cast<float>(b) - y_other[m * stride + n]));
+          worst = std::max(worst, std::fabs(static_cast<float>(c) - y2[m * stride + n]));
+        }
+      }
+      for (auto* b : {&bx, &bx2, &by, &by_other, &by2}) rt.free_buffer(*b);
+    }
+    rt.free_buffer(bw);
+    rt.free_buffer(bw_other);
+  }
+  std::printf("[PASS] test_tiled_product (largest difference %.2e)\n", worst);
+  assert(worst < 1e-4f);
+#endif
+}
+
+std::vector<uint32_t> synth_prompt(size_t n, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<uint32_t> ids(n);
+  for (auto& id : ids) id = rng() % 256u;
+  ids[0] = 2u;
+  return ids;
+}
+
+void test_packed_passes() {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  auto cfg = make_synth_arch(4);
+  cfg.bidirectional_full = true;
+  const uint64_t h = static_cast<uint64_t>(cfg.hidden_size);
+  auto ts = build_synth_tensors(cfg);
+  std::mt19937 rng(7u);
+  auto noise = [&](uint64_t n, float scale) {
+    std::normal_distribution<float> d(0.0f, scale);
+    std::vector<float> v(n);
+    for (auto& x : v) x = d(rng);
+    return v;
+  };
+  // Context across words (engram) below, option spans on top: what her live bundle carries.
+  const uint64_t buckets = 64u;
+  ts.push_back({"engram.l0.table", {buckets * 4u, 64u}, false, noise(buckets * 4u * 64u, 0.5f)});
+  ts.push_back({"engram.l0.w_k", {h, 256u}, true, noise(h * 256u, 0.1f)});
+  ts.push_back({"engram.l0.w_v", {h, 256u}, true, noise(h * 256u, 0.1f)});
+  ts.push_back({"engram.l0.q_norm", {h}, true, std::vector<float>(h, 1.0f)});
+  ts.push_back({"engram.l0.k_norm", {h}, true, std::vector<float>(h, 1.0f)});
+  const uint64_t r = static_cast<uint64_t>(kChoiceSpanRank);
+  ts.push_back({"choice_span_on", {1u}, true, {1.0f}});
+  ts.push_back({"choice_span.w_u", {r, h}, true, noise(r * h, 0.1f)});
+  ts.push_back({"choice_span.w_v", {r, h}, true, noise(r * h, 0.1f)});
+  ts.push_back({"choice_span.w_unary", {1u, h}, true, noise(h, 0.08f)});
+  ts.push_back({"choice_span.g_span", {1u}, true, {0.75f}});
+  const auto dir = std::filesystem::temp_directory_path() / "annul_packed_pass_model";
+  write_synth_safetensors_dir(dir, cfg, ts);
+  Gemma4ModelArchive arc;
+  std::string err;
+  assert(arc.open(dir.string(), err));
+
+  Gemma4EngineOptions opt;
+  opt.backend = Gemma4BackendKind::Vulkan;
+  opt.max_slots = 2;
+  opt.max_full_ctx = 1024;
+  opt.prefill_chunk_size = 128;  // rows cross the stretches a pass is worked off in
+  Gemma4Engine alone;
+  if (!alone.init(arc, opt, err)) {
+    std::printf("[SKIP] test_packed_passes (no Vulkan compute device: %s)\n", err.c_str());
+    return;
+  }
+  opt.packed_pass_words = 1024;
+  kps::keel::gemma4_vulkan::Gemma4VulkanRuntime packed_rt;
+  assert(packed_rt.init(0, err));
+  opt.vulkan_rt = &packed_rt;
+  Gemma4Engine packed;
+  assert(packed.init(arc, opt, err));
+  assert(!alone.can_pack(8u) && packed.can_pack(2u) && packed.can_pack(1024u));
+  assert(!packed.can_pack(1u) && !packed.can_pack(1025u) && !packed.can_pack(8u, 2));
+
+  struct Ask {
+    std::vector<uint32_t> ids;
+    std::vector<Gemma4ChoiceSpan> spans;
+    Gemma4ForwardResult out;
+    [[nodiscard]] Gemma4RowRequest row() {
+      const size_t n = ids.size();
+      Gemma4RowRequest q;
+      q.token_ids = ids.data();
+      q.n_tokens = n;
+      q.choice_spans = spans.data();
+      q.n_choice_spans = spans.size();
+      q.compute_logits = true;
+      q.capture_l14_mean = n > 4u;
+      q.l14_pool_start = n > 4u ? 1u : 0u;
+      q.l14_pool_end = n > 4u ? n - 2u : 0u;
+      q.out = &out;
+      return q;
+    }
+  };
+  auto make = [&](size_t n, uint32_t seed, bool with_spans) {
+    Ask a;
+    a.ids = synth_prompt(n, seed);
+    if (with_spans) {
+      const uint32_t at = static_cast<uint32_t>(n - n / 3u);
+      a.spans = {{at, at + 2u}, {at + 2u, at + 3u}, {at + 3u, static_cast<uint32_t>(n) - 1u}};
+    }
+    return a;
+  };
+  auto run_alone = [&](Ask& a) {
+    const auto q = a.row();
+    alone.reset_slot(0);
+    assert(alone.prefill_and_eval(0, q.token_ids, q.n_tokens, nullptr, 0, 1, q.compute_logits, true,
+                                  a.out, err, nullptr, {}, q.choice_spans, q.n_choice_spans,
+                                  q.capture_l14_mean, q.l14_pool_start, q.l14_pool_end));
+  };
+  auto run_together = [&](std::vector<Ask>& asks) {
+    std::vector<Gemma4RowRequest> rows;
+    for (auto& a : asks) rows.push_back(a.row());
+    assert(packed.eval_rows(rows, err));
+  };
+  auto same_bits = [](const Gemma4ForwardResult& a, const Gemma4ForwardResult& b) {
+    return a.last_hidden == b.last_hidden && a.l14_mean_hidden == b.l14_mean_hidden &&
+           a.choice_logits == b.choice_logits && a.logits == b.logits;
+  };
+  auto distance = [](const Gemma4ForwardResult& a, const Gemma4ForwardResult& b) {
+    float d = std::max(max_abs_diff(a.last_hidden, b.last_hidden), max_abs_diff(a.logits, b.logits));
+    if (!a.l14_mean_hidden.empty() || !b.l14_mean_hidden.empty()) {
+      d = std::max(d, max_abs_diff(a.l14_mean_hidden, b.l14_mean_hidden));
+    }
+    for (size_t c = 0u; c < 26u; ++c) d = std::max(d, std::fabs(a.choice_logits[c] - b.choice_logits[c]));
+    return d;
+  };
+
+  // 1. The same scores as alone, for lengths on and around every edge.
+  {
+    std::vector<Ask> together, solo;
+    for (const size_t n : {2u, 3u, 16u, 63u, 64u, 65u, 127u, 128u, 129u, 200u}) {
+      together.push_back(make(n, static_cast<uint32_t>(n), n >= 16u));
+      solo.push_back(make(n, static_cast<uint32_t>(n), n >= 16u));
+      run_alone(solo.back());
+    }
+    run_together(together);
+    assert(packed.packed_pass_stats().passes == 1u && packed.packed_pass_stats().most_rows == 10u);
+    // Beyond one stretch the engine that runs prompts alone does part of the work on the host, so
+    // only there may the scores differ by more than the products' own rounding.
+    float within = 0.0f, beyond = 0.0f;
+    for (size_t i = 0u; i < solo.size(); ++i) {
+      float& worst = solo[i].ids.size() <= 128u ? within : beyond;
+      worst = std::max(worst, distance(solo[i].out, together[i].out));
+    }
+    std::printf("  packed against alone: largest difference %.6f within one stretch, %.6f beyond\n",
+                within, beyond);
+    assert(within < 5e-3f && beyond < 2e-2f);
+    // Tiled products do not depend on how many words are read at once: not a bit may change.
+    if (packed_rt.supports_f16_tiles()) assert(within == 0.0f);
+  }
+
+  // 2. No row reads another: the middle row keeps every bit whatever its neighbours say.
+  for (const size_t n : {40u, 64u, 150u}) {
+    auto among = [&](uint32_t neighbours) {
+      std::vector<Ask> asks;
+      asks.push_back(make(90u, neighbours, true));
+      asks.push_back(make(n, 5u, true));
+      asks.push_back(make(77u, neighbours + 1u, true));
+      run_together(asks);
+      return asks;
+    };
+    const auto a = among(1000u);
+    const auto b = among(2000u);
+    assert(!same_bits(a[0].out, b[0].out) && !same_bits(a[2].out, b[2].out));
+    assert(same_bits(a[1].out, b[1].out));
+  }
+
+  // 3. Many callers at once, several rounds: everyone gets the answer to their own prompt.
+  {
+    constexpr size_t kCallers = 12u;
+    std::vector<Ask> solo;
+    for (size_t i = 0u; i < kCallers; ++i) {
+      solo.push_back(make(20u + 23u * i, static_cast<uint32_t>(300u + i), true));
+      run_alone(solo.back());
+    }
+    const auto before = packed.packed_pass_stats();
+    std::vector<std::thread> callers;
+    std::atomic<int> wrong{0};
+    for (size_t i = 0u; i < kCallers; ++i) {
+      callers.emplace_back([&, i] {
+        for (int round = 0; round < 6; ++round) {
+          Ask mine = make(20u + 23u * i, static_cast<uint32_t>(300u + i), true);
+          const auto q = mine.row();
+          std::string e;
+          if (!packed.eval_rows(std::span<const Gemma4RowRequest>(&q, 1u), e) ||
+              distance(solo[i].out, mine.out) > 2e-2f) {
+            wrong.fetch_add(1);
+          }
+        }
+      });
+    }
+    for (auto& c : callers) c.join();
+    const auto after = packed.packed_pass_stats();
+    assert(wrong.load() == 0);
+    assert(after.rows - before.rows == kCallers * 6u);
+    assert(after.passes - before.passes < kCallers * 6u);
+  }
+
+  // 4. A row that is continued leaves its KV in its slot; a row that is not leaves nothing.
+  {
+    const auto ids = synth_prompt(150u, 77u);
+    Gemma4ForwardResult a{}, b{}, tmp{};
+    alone.reset_slot(0);
+    packed.reset_slot(0);
+    assert(alone.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, tmp, err));
+    assert(packed.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, tmp, err));
+    assert(packed.slot_seq_len(0) == 150);
+    for (const uint32_t next : {9u, 40u, 200u}) {
+      assert(alone.decode_step(0, next, 1, true, true, a, err));
+      assert(packed.decode_step(0, next, 1, true, true, b, err));
+      assert(distance(a, b) < 2e-2f);
+    }
+    packed.reset_slot(1);
+    assert(packed.prefill_and_eval(1, ids.data(), ids.size(), nullptr, 0, 1, true, true, tmp, err, nullptr,
+                                   {}, nullptr, 0u, false, 0u, 0u, /*keep_kv=*/false));
+    assert(packed.slot_seq_len(1) == 0);
+    // Only slot 0 was ever left with something to continue, so only it holds sliding pages.
+    const uint64_t one_slot = alone.vram_usage().device_kv_bytes - alone.elastic_full_bytes();
+    assert(packed.vram_usage().device_kv_bytes - packed.elastic_full_bytes() == one_slot / 2u);
+  }
+
+  // 5. A caller that gave up before its pass is told so, and harms no one.
+  {
+    auto a = make(30u, 1u, true);
+    const auto q = a.row();
+    const bool gone = true;
+    assert(!packed.eval_rows(std::span<const Gemma4RowRequest>(&q, 1u), err, &gone));
+    assert(err.find("cancelled") != std::string::npos);
+    assert(packed.eval_rows(std::span<const Gemma4RowRequest>(&q, 1u), err));
+  }
+
+  // 6. When memory runs short a caller is refused, nothing is left half done, and the next one is served.
+  {
+    const auto ids = synth_prompt(150u, 78u);
+    Gemma4ForwardResult want{}, got{};
+    alone.reset_slot(0);
+    assert(alone.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, want, err));
+    Gemma4Engine fresh;
+    assert(fresh.init(arc, opt, err));
+    const uint64_t room = packed_rt.max_vram_budget_bytes();
+    const uint64_t start = packed_rt.device_info().active_allocated_bytes;
+    uint64_t full = 0u;
+    for (const uint64_t extra : {uint64_t{0}, uint64_t{1} << 20u, uint64_t{4} << 20u, uint64_t{9} << 20u, room}) {
+      packed_rt.set_max_vram_budget_bytes(std::min(room, start + extra));
+      const bool ok = fresh.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, got, err);
+      assert(ok == (extra == room) || (ok && distance(want, got) < 2e-2f));
+      if (!ok) assert(err.find("budget") != std::string::npos);
+      fresh.reset_slot(0);
+      full = packed_rt.device_info().active_allocated_bytes;
+    }
+    packed_rt.set_max_vram_budget_bytes(room);
+    assert(distance(want, got) < 2e-2f);
+    // The refused calls left nothing behind: a second engine that was never refused holds as much.
+    Gemma4Engine calm;
+    assert(calm.init(arc, opt, err));
+    const uint64_t before = packed_rt.device_info().active_allocated_bytes;
+    assert(calm.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, got, err));
+    calm.reset_slot(0);
+    assert(packed_rt.device_info().active_allocated_bytes - before <= full - start);
+    // An open batch that nobody finished does not outlive the caller who opened it.
+    assert(packed_rt.begin_batch(err));
+    packed_rt.abandon_batch();
+    assert(packed_rt.begin_batch(err) && packed_rt.end_and_submit(err));
+  }
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_packed_passes (same scores, no row reads another, many callers, kept KV)\n");
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // 5. Optional Live Gemma-4 E2B Parity & VRAM Check (via ANNUL_GEMMA4_MODEL_DIR)
 // ---------------------------------------------------------------------------
 bool test_live_model_if_configured() {
@@ -1161,10 +1497,13 @@ int main(int argc, char** argv) {
     std::printf("GEMMA4_LIVE_MODEL_PARITY_TEST_PASS\n");
     return 0;
   }
+  if (argc > 1 && std::string_view(argv[1]) == "--packed-only") { test_tiled_product(); test_packed_passes(); return 0; }
   test_arch_validation();
   test_proportional_rope_split_half();
   test_multiblock_turboquant_kv();
   test_synthetic_dual_loader_and_engine();
+  test_tiled_product();
+  test_packed_passes();
   (void)test_live_model_if_configured();
   std::printf("GEMMA4_TEXT_PARITY_TEST_PASS\n");
   return 0;
