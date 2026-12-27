@@ -2756,14 +2756,18 @@ kernel void k_ncm_idx_k_write_slots(
   const int row = int(tgid.x);
   if (row >= a.B) return;
   device const float* xr = a.X + ulong(row) * ulong(a.K);
-  threadgroup float sw[8];
+  // Separate mean and variance simdgroup scratch avoids an intra-TG WAR race
+  // when simdgroups with tid >= K skip the variance loop and overwrite sw[sg]
+  // before active simdgroups finish summing mean.
+  threadgroup float sw_mean[8];
+  threadgroup float sw_var[8];
   float sum = 0.0f;
   for (int i = int(tid); i < a.K; i += 256) sum += xr[i];
   sum = simd_sum(sum);
-  if (lane == 0u) sw[sg] = sum;
+  if (lane == 0u) sw_mean[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tot = 0.0f;
-  for (int ww = 0; ww < 8; ++ww) tot += sw[ww];
+  for (int ww = 0; ww < 8; ++ww) tot += sw_mean[ww];
   const float mean = tot / float(a.K);
   float var = 0.0f;
   for (int i = int(tid); i < a.K; i += 256) {
@@ -2771,10 +2775,10 @@ kernel void k_ncm_idx_k_write_slots(
     var = fma(d, d, var);
   }
   var = simd_sum(var);
-  if (lane == 0u) sw[sg] = var;
+  if (lane == 0u) sw_var[sg] = var;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   tot = 0.0f;
-  for (int ww = 0; ww < 8; ++ww) tot += sw[ww];
+  for (int ww = 0; ww < 8; ++ww) tot += sw_var[ww];
   const float inv = rsqrt(tot / float(a.K) + a.eps);
 
   device const ulong* c_ptrs = (device const ulong*)a.slot_chunk_ptrs[row];

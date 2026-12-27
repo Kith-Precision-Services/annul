@@ -1492,9 +1492,391 @@ void test_gate2_regressions(const char* hsaco_env) {
   std::printf("[PASS] Gate 2 regressions: extreme MXFP4 exponents, block-shared router (Ke=4,6,10), compact_kv_rows, sparse DSA SoloSpec draft, load_model() file lifetime\n");
 }
 
+// ---- What the drafter looks back on ----
+// The guesses after `seq` when the drafter holds a row for every place of it: what any other road must give.
+struct DrafterGuess {
+  std::vector<int32_t> toks;
+  std::vector<std::vector<float>> logits;
+};
+
+DrafterGuess guess_next(NemoChonkAqlEngine& eng, int32_t tok) {
+  DrafterGuess g;
+  std::string err;
+  assert(eng.draft_mtp_logits(tok, eng.active_pos(), 3, g.toks, g.logits, err));
+  assert(g.logits.size() == 3u);
+  return g;
+}
+
+// A lane of its own, read word by word: each word brings the row before it, so none is missing. One engine for all,
+// since a process can open an AMD card only once.
+constexpr int32_t kReferenceLane = 3;
+
+DrafterGuess guess_with_all_rows(NemoChonkAqlEngine& eng, const std::vector<int32_t>& seq, int32_t tok) {
+  std::string err;
+  const int32_t back_to = eng.active_slot();
+  eng.reset_slot(kReferenceLane);
+  eng.select_slot(kReferenceLane);
+  for (int32_t t : seq) {
+    std::vector<int32_t> am;
+    const int32_t one[1] = {t};
+    assert(eng.forward_trunk(one, 1, am, nullptr, err));
+  }
+  assert(eng.mtp_lookback_rows(kReferenceLane) == static_cast<int32_t>(seq.size()) - 1);
+  const DrafterGuess g = guess_next(eng, tok);
+  eng.reset_slot(kReferenceLane);
+  eng.select_slot(back_to);
+  return g;
+}
+
+float worst_diff(const DrafterGuess& a, const DrafterGuess& b) {
+  float w = 0.0f;
+  // Each guess is made after the one before it: past the first that differs there is nothing to compare.
+  for (size_t d = 0; d < a.logits.size() && (d == 0 || a.toks[d - 1] == b.toks[d - 1]); ++d) {
+    w = std::max(w, max_abs_diff_vec(a.logits[d], b.logits[d]));
+  }
+  return w;
+}
+
+NemoChonkInitOptions lookback_opts(int32_t warm, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  auto o = make_test_init_opts(128, 32, 4, q, hsaco_env);
+  o.warm_mtp_max_tokens = warm;
+  return o;
+}
+
+void open_engine(NemoChonkAqlEngine& eng, const NemoChonkInitOptions& o,
+                 const std::vector<std::span<const uint8_t>>& shards) {
+  std::string err;
+  if (!eng.init(o, err) || !eng.load_model_from_memory(shards, err)) {
+    std::fprintf(stderr, "engine did not open: %s\n", err.c_str());
+    std::abort();
+  }
+}
+
+// The trunk's kernels for one word and for many round differently, and on AMD the recurrent state is rounded to
+// 16 bits when words are taken back. A missing or foreign row moves the guesses far more.
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+constexpr float kSameGuess = 0.9f;
+#else
+constexpr float kSameGuess = 0.15f;
+#endif
+
+void test_prompt_reaches_the_drafter(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  std::vector<int32_t> prompt;
+  for (int32_t i = 0; i < 30; ++i) prompt.push_back((i * 13 + 5) % 64);
+  const int32_t N = static_cast<int32_t>(prompt.size());
+  // As a server reads: in pieces, the last one through prefill.
+  auto read_in_pieces = [&](NemoChonkAqlEngine& eng, int32_t piece) {
+    std::string err;
+    eng.reset_slot(0);
+    eng.select_slot(0);
+    eng.expect_prompt_end(0, N, /*warm=*/true);
+    const std::span<const int32_t> all(prompt);
+    std::vector<int32_t> am;
+    int32_t off = 0, unused = 0;
+    for (; off + piece < N; off += piece) {
+      assert(eng.forward_trunk(all.subspan(static_cast<size_t>(off), static_cast<size_t>(piece)), 0, am, nullptr, err));
+    }
+    assert(eng.prefill(all.subspan(static_cast<size_t>(off)), unused, nullptr, /*warm_mtp=*/true, err));
+  };
+
+  run_isolated([&]() {
+    NemoChonkAqlEngine eng;
+    open_engine(eng, lookback_opts(128, q, hsaco_env), shards);
+    const DrafterGuess want = guess_with_all_rows(eng, prompt, 17);
+    float same = 0.0f;
+    for (int32_t piece : {N, 8, 7}) {
+      read_in_pieces(eng, piece);
+      assert(eng.mtp_lookback_rows(0) == N - 1);
+      same = std::max(same, worst_diff(guess_next(eng, 17), want));
+    }
+    assert(same < kSameGuess);
+    std::printf("[PASS] the drafter gets the prompt's rows, read whole or in pieces (diff %.1e)\n", same);
+
+    // The same rows written all at once, from the hidden states of single words, are the same rows.
+    {
+      std::string err;
+      eng.reset_slot(0);
+      eng.select_slot(0);
+      std::vector<float> h;
+      for (int32_t t : prompt) {
+        std::vector<int32_t> am;
+        const int32_t one[1] = {t};
+        assert(eng.forward_trunk_impl(one, 1, am, nullptr, nullptr, err));
+        const auto& last = eng.slot_state(0)->trunk_last_h;
+        h.insert(h.end(), last.begin(), last.end());
+      }
+      NemoChonkAqlEngine::MtpRowFeed feed;
+      eng.gather_mtp_rows(feed, 0, 0, prompt, h.data(), nullptr);
+      assert(feed.pos.size() == static_cast<size_t>(N - 1) && eng.write_mtp_rows(feed, err));
+      const float at_once = worst_diff(guess_next(eng, 17), want);
+      assert(at_once < 0.1f);
+      std::printf("[PASS] %d rows written at once equal rows written one by one (diff %.1e)\n", N - 1, at_once);
+    }
+
+    // A saved place comes back with its rows, whatever was written after it.
+    std::string err;
+    read_in_pieces(eng, 8);
+    assert(eng.save_slot_checkpoint(0));
+    for (int32_t t : {9, 33, 2, 50, 7}) {
+      std::vector<int32_t> am;
+      const int32_t one[1] = {t};
+      assert(eng.forward_trunk(one, 1, am, nullptr, err));
+    }
+    assert(eng.mtp_lookback_rows(0) == N + 5 - 1);
+    int32_t back = 0;
+    assert(eng.restore_slot_checkpoint(0, back) && back == N);
+    assert(eng.mtp_lookback_rows(0) == N - 1);
+    const float kept = worst_diff(guess_next(eng, 17), want);
+    assert(kept < kSameGuess);
+    std::printf("[PASS] a saved place comes back with the drafter's rows (diff %.1e)\n", kept);
+  });
+  for (int32_t warm : {8, 0}) {
+    run_isolated([&]() {
+      NemoChonkAqlEngine eng;
+      open_engine(eng, lookback_opts(warm, q, hsaco_env), shards);
+      read_in_pieces(eng, 7);
+      assert(eng.mtp_lookback_rows(0) == warm);
+      const float other = worst_diff(guess_next(eng, 17), guess_with_all_rows(eng, prompt, 17));
+      assert(other > 2.0f * kSameGuess);  // the rows matter, so the comparisons above can fail
+      std::printf("[PASS] asked for %d rows of the prompt, the drafter gets %d (diff to all rows %.1e)\n", warm, warm, other);
+    });
+  }
+}
+
+// Every kept word leaves its row behind, also when a step kept everything it drafted.
+void test_accepted_words_leave_no_hole(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    NemoChonkAqlEngine eng;
+    open_engine(eng, lookback_opts(128, q, hsaco_env), shards);
+    const std::vector<int32_t> prompt = {3, 11, 7, 29, 14, 5, 42, 19, 8, 61};
+    auto read_word_by_word = [&](const std::vector<int32_t>& words) {
+      for (int32_t t : words) {
+        std::vector<int32_t> am;
+        const int32_t one[1] = {t};
+        assert(eng.forward_trunk(one, 1, am, nullptr, err));
+      }
+    };
+    auto same_as_whole = [&](const std::vector<int32_t>& seq, float limit) {
+      assert(eng.active_pos() == static_cast<int32_t>(seq.size()));
+      assert(eng.mtp_lookback_rows(eng.active_slot()) == eng.active_pos() - 1);
+      const float diff = worst_diff(guess_next(eng, 17), guess_with_all_rows(eng, seq, 17));
+      assert(diff < limit);
+      return diff;
+    };
+
+    // One caller, depth 4: a real draft, a check of five words, `keep` of them kept. Then the same again, where
+    // on AMD the state has been rounded once and only the number of rows is compared.
+    float worst = 0.0f;
+    for (int32_t keep = 1; keep <= 5; ++keep) {
+      eng.reset_state();
+      read_word_by_word(prompt);
+      std::vector<int32_t> seq = prompt;
+      for (const std::vector<int32_t>& step : {std::vector<int32_t>{21, 13, 37, 50, 12}, {9, 44, 18, 2, 55}}) {
+        const int32_t base = eng.active_pos();
+        std::vector<int32_t> toks, am;
+        std::vector<std::vector<float>> lg;
+        assert(eng.draft_mtp_logits(step[0], base, 4, toks, lg, err));
+        assert(eng.verify_mtp_chain(step, am, nullptr, err));
+        assert(eng.rollback_mtp_chain(base, keep, step, err));
+        seq.insert(seq.end(), step.begin(), step.begin() + keep);
+        assert(eng.mtp_lookback_rows(eng.active_slot()) == eng.active_pos() - 1);
+        if (base == static_cast<int32_t>(prompt.size())) worst = std::max(worst, same_as_whole(seq, 0.15f));
+      }
+    }
+    std::printf("[PASS] one caller, depth 4: 1 to 5 kept words leave no hole (diff %.1e)\n", worst);
+
+    // Several callers without drafts, one word each.
+    eng.reset_state();
+    const std::vector<int32_t> ids = {0, 1, 2};
+    std::vector<std::vector<int32_t>> seqs;
+    auto open_slots = [&]() {
+      seqs.clear();
+      for (int32_t sid : ids) {
+        eng.reset_slot(sid);
+        eng.select_slot(sid);
+        std::vector<int32_t> p(prompt.begin(), prompt.begin() + 6 + sid);
+        read_word_by_word(p);
+        seqs.push_back(std::move(p));
+      }
+    };
+    open_slots();
+    for (int32_t s = 0; s < 3; ++s) {
+      std::vector<int32_t> toks, am;
+      for (int32_t sid : ids) toks.push_back((sid * 19 + s * 7 + 4) % 64);
+      assert(eng.forward_decode_slots(ids, toks, am, nullptr, err));
+      for (int32_t sid : ids) seqs[static_cast<size_t>(sid)].push_back(toks[static_cast<size_t>(sid)]);
+    }
+    worst = 0.0f;
+    for (int32_t sid : ids) {
+      eng.select_slot(sid);
+      worst = std::max(worst, same_as_whole(seqs[static_cast<size_t>(sid)], kSameGuess));
+    }
+    std::printf("[PASS] several callers without drafts leave no hole (diff %.1e)\n", worst);
+
+    // Several callers at depth 1, each keeping its own number of words.
+    if (!eng.supports_batched_mtp()) {
+      std::printf("[SKIP] several callers at depth 1: this backend drafts for one caller only\n");
+      return;
+    }
+    open_slots();
+    for (int32_t s = 0; s < 4; ++s) {
+      std::vector<int32_t> base, first, m_pos, flat, am, keep;
+      for (int32_t sid : ids) {
+        base.push_back(eng.slot_pos(sid));
+        m_pos.push_back(base.back() - 1);
+        first.push_back((sid * 19 + s * 7 + 4) % 64);
+        flat.push_back(first.back());
+        flat.push_back((sid * 5 + s * 11 + 1) % 64);
+        keep.push_back((s == 0 || sid == 0) ? 2 : 1 + (s + sid) % 2);
+      }
+      assert(eng.forward_mtp_slots(ids, first, m_pos, /*from_trunk_h=*/true, am, nullptr, err));
+      assert(eng.forward_verify_slots(ids, flat, 2, am, nullptr, err));
+      assert(eng.rollback_verify_slots(ids, base, 2, keep, flat, err));
+      for (int32_t sid : ids) {
+        const size_t i = static_cast<size_t>(sid);
+        seqs[i].insert(seqs[i].end(), flat.begin() + 2 * sid, flat.begin() + 2 * sid + keep[i]);
+      }
+    }
+    worst = 0.0f;
+    for (int32_t sid : ids) {
+      eng.select_slot(sid);
+      worst = std::max(worst, same_as_whole(seqs[static_cast<size_t>(sid)], kSameGuess));
+    }
+    std::printf("[PASS] several callers at depth 1 leave no hole (diff %.1e)\n", worst);
+  });
+}
+
+// Words copied from the prompt go in through a tree step: the look-back goes on over them.
+void test_a_copy_keeps_the_lookback(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    NemoChonkAqlEngine eng;
+    open_engine(eng, lookback_opts(128, q, hsaco_env), shards);
+    std::vector<int32_t> seq = {3, 11, 7, 29, 14, 5, 42, 19, 8, 61};
+    int32_t unused = 0;
+    assert(eng.prefill(seq, unused, nullptr, true, err));
+    // One chain of five nodes and one side branch; the step keeps 0, 1, 2 and then the branch node 5.
+    const std::vector<int32_t> toks = {21, 13, 37, 50, 12, 9};
+    const std::vector<int32_t> parent = {-1, 0, 1, 2, 3, 2};
+    const std::vector<uint32_t> sees = {0x01, 0x03, 0x07, 0x0f, 0x1f, 0x27};
+    const std::vector<int32_t> kept = {0, 1, 2, 5};
+    for (int32_t round = 0; round < 2; ++round) {
+      std::vector<int32_t> am;
+      std::vector<std::vector<float>> lg;
+      std::vector<float> h;
+      const int32_t base = eng.active_pos();
+      assert(eng.forward_trunk_tree(toks, parent, sees, am, lg, &h, err));
+      assert(eng.commit_tree_path(base, kept, toks, h, err));
+      for (int32_t u : kept) seq.push_back(toks[static_cast<size_t>(u)]);
+      assert(eng.active_pos() == static_cast<int32_t>(seq.size()));
+      assert(eng.mtp_lookback_rows(0) == eng.active_pos() - 1);
+    }
+    const float diff = worst_diff(guess_next(eng, 17), guess_with_all_rows(eng, seq, 17));
+    assert(diff < kSameGuess);
+    std::printf("[PASS] words copied from the prompt keep the drafter's look-back (diff %.1e)\n", diff);
+  });
+}
+
+void test_idx_k_write_slots_separate_lds_slots() {
+  // Multi-slot indexer K write runs two sequential reductions (mean, variance)
+  // with no barrier between reading mean scratch and writing variance scratch;
+  // reusing one array lets waves with tid >= K clobber mean scratch mid-read.
+  const auto keel_dir = std::filesystem::path(__FILE__).parent_path().parent_path();
+  struct Target {
+    const char* rel_path;
+    const char* fn;
+    const char* old_write;
+  };
+  const Target targets[] = {
+      {"include/kps/keel/nemochonk_aql_kernels.hpp", "k_nc_idx_k_write_slots(", "sw[wave]"},
+      {"src/metal/metal_nemochonk.metal", "k_ncm_idx_k_write_slots(", "sw[sg]"},
+  };
+  size_t checked = 0u;
+  for (const auto& t : targets) {
+    std::ifstream in(keel_dir / t.rel_path);
+    assert(in.is_open());
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(std::move(line));
+    size_t start = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find(t.fn) != std::string::npos) {
+        start = i;
+        break;
+      }
+    }
+    assert(start < lines.size());
+    int depth = 0;
+    bool in_body = false;
+    bool saw_mean = false;
+    bool saw_var = false;
+    for (size_t i = start; i < lines.size(); ++i) {
+      const size_t cm = lines[i].find("//");
+      const std::string code = (cm == std::string::npos) ? lines[i] : lines[i].substr(0u, cm);
+      for (char c : code) {
+        if (c == '{') { ++depth; in_body = true; }
+        else if (c == '}') { --depth; }
+      }
+      assert(code.find(t.old_write) == std::string::npos);
+      if (code.find("sw_mean[") != std::string::npos) saw_mean = true;
+      if (code.find("sw_var[") != std::string::npos) saw_var = true;
+      if (in_body && depth == 0) break;
+    }
+    assert(in_body && depth == 0 && saw_mean && saw_var);
+    ++checked;
+  }
+  assert(checked == 2u);
+  std::printf("[PASS] idx_k_write_slots uses separate mean/var LDS slots (AMD/CUDA + Metal)\n");
+}
+
+// Words read many at a time: every pass gives the same hidden state for every place, and the one that reading word by
+// word gives. The attention kernel for reading takes four words in one group; without a wait between them their
+// scores ran into each other, differently in every pass.
+void test_reading_many_words_repeats_itself(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    NemoChonkAqlEngine eng;
+    if (!eng.init(make_test_init_opts(256, 128, 1, q, hsaco_env), err) || !eng.load_model_from_memory(shards, err)) {
+      std::fprintf(stderr, "engine did not open: %s\n", err.c_str());
+      std::abort();
+    }
+    const size_t D = static_cast<size_t>(eng.arch().dim);
+    float farthest = 0.0f;
+    for (const int32_t n : {8, 10, 33, 64, 128}) {
+      std::vector<int32_t> words, am;
+      for (int32_t i = 0; i < n; ++i) words.push_back((i * 29 + 7) % 64);
+      std::vector<float> one_by_one, first;
+      eng.reset_state();
+      for (int32_t w : words) {
+        std::vector<float> h;
+        const int32_t one[1] = {w};
+        assert(eng.forward_trunk_impl(one, 1, am, nullptr, &h, err));
+        one_by_one.insert(one_by_one.end(), h.begin(), h.end());
+      }
+      for (int32_t pass = 0; pass < 12; ++pass) {
+        std::vector<float> h;
+        eng.reset_state();
+        assert(eng.forward_trunk_impl(words, 1, am, nullptr, &h, err));
+        assert(h.size() == static_cast<size_t>(n) * D);
+        if (pass == 0) first = h;
+        assert(h == first);
+      }
+      farthest = std::max(farthest, max_abs_diff_vec(first, one_by_one));
+    }
+    assert(farthest < 0.4f);
+    std::printf("[PASS] reading many words at once repeats itself and agrees with word by word (max_diff=%.2e)\n", farthest);
+  });
+}
+
 }  // namespace
 
 int main() {
+  test_idx_k_write_slots_separate_lds_slots();
   const auto gguf = build_synthetic_nemochonk_gguf();
   std::vector<std::span<const uint8_t>> shards = {
       std::span<const uint8_t>(gguf.data(), gguf.size())};
@@ -1520,6 +1902,14 @@ int main() {
     return 0;
   }
 #endif
+  for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
+    test_reading_many_words_repeats_itself(shards, q, hsaco_env);
+  }
+  for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
+    test_prompt_reaches_the_drafter(shards, q, hsaco_env);
+    test_accepted_words_leave_no_hole(shards, q, hsaco_env);
+    test_a_copy_keeps_the_lookback(shards, q, hsaco_env);
+  }
   std::string err;
   run_isolated([&]() {
     NemoChonkAqlEngine engine;
@@ -3874,7 +4264,7 @@ int main() {
         const int32_t base_pos = eng_bat.pos();
         // Verify M=5 (records 4-token BF16 solo GDP trace on AQL; exercises cnt<=4 sdot4 + _c2/_c3 + shortlist!)
         assert(eng_bat.verify_mtp_chain(verify5, am_v, nullptr, err));
-        assert(eng_bat.rollback_mtp_chain(base_pos, n_keep, 5, err));
+        assert(eng_bat.rollback_mtp_chain(base_pos, n_keep, verify5, err));
         assert(eng_bat.pos() == base_pos + n_keep);
 
         // Reference sequential decode of only the n_keep kept tokens

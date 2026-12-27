@@ -4245,14 +4245,18 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_idx_k_write_slots(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const float* xr = X + static_cast<size_t>(row) * K;
-  __shared__ float sw[8];
+  // Separate mean and variance wave scratch avoids an intra-WG LDS WAR race
+  // when waves with tid >= K skip the variance loop and overwrite sw[wave]
+  // before active waves finish summing mean.
+  __shared__ float sw_mean[8];
+  __shared__ float sw_var[8];
   float sum = 0.0f;
   for (int32_t i = tid; i < K; i += 256) sum += xr[i];
   sum = nc_wave_sum(sum);
-  if (lane == 0) sw[wave] = sum;
+  if (lane == 0) sw_mean[wave] = sum;
   __syncthreads();
   float tot = 0.0f;
-  for (int32_t ww = 0; ww < 8; ++ww) tot += sw[ww];
+  for (int32_t ww = 0; ww < 8; ++ww) tot += sw_mean[ww];
   const float mean = tot / static_cast<float>(K);
   float var = 0.0f;
   for (int32_t i = tid; i < K; i += 256) {
@@ -4260,10 +4264,10 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_idx_k_write_slots(
     var = fmaf(d, d, var);
   }
   var = nc_wave_sum(var);
-  if (lane == 0) sw[wave] = var;
+  if (lane == 0) sw_var[wave] = var;
   __syncthreads();
   tot = 0.0f;
-  for (int32_t ww = 0; ww < 8; ++ww) tot += sw[ww];
+  for (int32_t ww = 0; ww < 8; ++ww) tot += sw_var[ww];
   const float inv = rsqrtf(tot / static_cast<float>(K) + eps);
   uint16_t* dst = reinterpret_cast<uint16_t*>(idx_k_ptrs[row]) + static_cast<size_t>(pos_arr[row]) * K;
   for (int32_t i = tid; i < K; i += 256) {
@@ -7450,6 +7454,8 @@ __device__ __forceinline__ void nc_mqa256_prefill_fa2_impl(
           sAlpha[q][h] = 1.0f;
         }
       }
+      // The next query's scores go into the same sS: not before this one's are summed.
+      __syncthreads();
     }
     __syncthreads();
 

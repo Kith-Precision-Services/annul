@@ -91,7 +91,8 @@ struct CliOptions {
   int32_t mtp_depth{3};
   int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
   double mtp_conf_stop{0.0};    // 0 = off; >0 = stop solo MTP rollout after d>=1 if max_q < threshold
-  int32_t warm_mtp_max_tokens{32};
+  int32_t warm_mtp_max_tokens{2048};
+  int32_t write_steps_per_read{1};  // writing steps between two pieces of a prompt while others write
   bool warm_mtp{true};
   bool elastic_kv{true};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -149,8 +150,9 @@ void print_usage(const char* argv0) {
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
       << "  --lm-head-shortlist <auto|1b2b|2b|off>  2-bit split bit-plane lm_head shortlist mode (default: auto)\n"
       << "  --lm-head-shortlist-k <N> Shortlist stage-2 exact-gather candidate count (default: 1024)\n"
-      << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
+      << "  --warm-mtp-tokens <N>     Last words of the prompt the MTP drafter gets (default: 2048, all it reads; about 10 ms)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
+      << "  --write-steps-per-read <1..64>  Writing steps between two pieces of a new prompt while others write (default: 1)\n"
       << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
       << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors (alias: --mtp-litetree)\n"
       << "  --solospec-block <2..16>       SoloSpec draft block width (default: 0 = adapter config)\n"
@@ -316,6 +318,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 4096) { err = "invalid --warm-mtp-tokens"; return false; }
       opts.warm_mtp_max_tokens = static_cast<int32_t>(n);
+    } else if (arg == "--write-steps-per-read") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --write-steps-per-read (1..64)"; return false; }
+      opts.write_steps_per_read = static_cast<int32_t>(n);
     } else if (arg == "--no-warm-mtp") {
       opts.warm_mtp = false;
     } else if (arg == "--mtp-override") {
@@ -2499,6 +2505,8 @@ class NanoScheduler {
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
+        << ",\"mtp_warm_tokens\":" << (opts_.warm_mtp ? opts_.warm_mtp_max_tokens : 0)
+        << ",\"write_steps_per_read\":" << opts_.write_steps_per_read
         << ",\"mtp_conf_stop\":" << opts_.mtp_conf_stop
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
@@ -2561,6 +2569,7 @@ class NanoScheduler {
           << ",\"gdp_resident_bytes\":" << s.gdp_resident
           << ",\"checkpoint_bytes\":" << s.checkpoint_bytes
           << ",\"ckpt_pos\":" << s.ckpt_pos
+          << ",\"drafter_rows\":" << s.drafter_rows
           << ",\"idle_s\":" << std::fixed << std::setprecision(1) << s.idle_s
           << ",\"cache_hits\":" << s.cache_hits
           << ",\"total_requests\":" << s.total_requests << "}";
@@ -2601,6 +2610,8 @@ class NanoScheduler {
         << ",\"mtp_lora\":" << (engine_.has_mtp_lora() ? "true" : "false")
         << ",\"mtp_batched\":" << (engine_.supports_batched_mtp() ? "true" : "false")
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
+        << ",\"mtp_warm_tokens\":" << (opts_.warm_mtp ? opts_.warm_mtp_max_tokens : 0)
+        << ",\"write_steps_per_read\":" << opts_.write_steps_per_read
         << ",\"mtp_conf_stop\":" << opts_.mtp_conf_stop
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
@@ -2671,6 +2682,7 @@ class NanoScheduler {
     size_t gdp_resident{0};
     size_t checkpoint_bytes{0};
     size_t ckpt_pos{0};
+    int32_t drafter_rows{0};  // look-back rows the next draft of this slot can read
     double idle_s{0.0};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -2731,6 +2743,7 @@ class NanoScheduler {
       ss.gdp_resident = engine_.slot_gdp_resident_bytes(ss.id);
       ss.checkpoint_bytes = engine_.slot_checkpoint_bytes(ss.id);
       ss.ckpt_pos = s.ckpt_tokens.size();
+      ss.drafter_rows = engine_.mtp_lookback_rows(ss.id);
       ss.idle_s = ss.busy ? 0.0 : std::chrono::duration<double>(now - s.last_active).count();
       ss.cache_hits = s.cache_hits;
       ss.total_requests = s.total_requests;
@@ -3220,22 +3233,12 @@ class NanoScheduler {
     const int32_t eff_path_len = eff_accepted_drafts + 1;
     const int32_t last_node = vres.accepted_path[static_cast<size_t>(eff_path_len - 1)];
 
-    const int32_t D = engine_.arch().dim;
-    std::span<const float> last_h_span{};
-    if (static_cast<int32_t>(all_h.size()) >= N * D) {
-      last_h_span = std::span<const float>(
-          all_h.data() + static_cast<size_t>(last_node) * static_cast<size_t>(D),
-          static_cast<size_t>(D));
-    }
     if (!engine_.commit_tree_path(
             base_pos,
             std::span<const int32_t>(vres.accepted_path.data(), static_cast<size_t>(eff_path_len)),
-            last_h_span,
-            err)) {
+            tree_tokens, all_h, err)) {
       return false;
     }
-    engine_.set_active_mtp_valid_start(std::max(0, engine_.active_pos() - 1));
-    engine_.set_active_mtp_pos(std::max(0, engine_.active_pos() - 1));
 
     for (int32_t j = 0; j < eff_path_len; ++j) {
       s.cached_tokens.push_back(plan.token_ids[static_cast<size_t>(vres.accepted_path[static_cast<size_t>(j)])]);
@@ -3469,8 +3472,12 @@ class NanoScheduler {
         continue;
       }
 
-      // 4. Advance ONE interleaved prefill chunk (never starves active decodes!)
-      if (!prefill_sids.empty()) {
+      // 4. Read one piece of the next prompt: at once while nobody writes, else after every
+      // write_steps_per_read writing steps, so that a long prompt does not stop those who write.
+      const bool read_now = !prefill_sids.empty() &&
+                            (decode_sids.empty() || ++steps_since_read_ >= opts_.write_steps_per_read);
+      if (read_now) {
+        steps_since_read_ = 0;
         const int32_t sid = prefill_sids[0];
         auto& s = slots_[static_cast<size_t>(sid)];
         if (is_req_cancelled(s.req)) {
@@ -3514,6 +3521,7 @@ class NanoScheduler {
         const size_t rem = s.req->prompt_tokens.size() - s.prefill_off;
         const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(opts_.prefill_chunk));
         const bool is_last = (s.prefill_off + chunk == s.req->prompt_tokens.size());
+        engine_.expect_prompt_end(sid, static_cast<int32_t>(s.req->prompt_tokens.size()), opts_.warm_mtp);
         std::span<const int32_t> cspan(s.req->prompt_tokens.data() + s.prefill_off, chunk);
         std::vector<int32_t> c_vrows;
         std::vector<float> c_vembeds;
@@ -3534,7 +3542,6 @@ class NanoScheduler {
           const bool whole_page = (chunk == 0);
           std::vector<float> logits;
           int32_t first_tok = 0;
-          const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
           const auto t_pp0 = std::chrono::steady_clock::now();
           bool ok = true;
           if (whole_page) {
@@ -3542,13 +3549,13 @@ class NanoScheduler {
             first_tok = s.ckpt_first_tok;
           } else {
             ok = (c_vview.n_rows > 0)
-                     ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
-                     : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+                     ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, opts_.warm_mtp, gerr)
+                     : engine_.prefill(cspan, first_tok, &logits, opts_.warm_mtp, gerr);
             if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
               gerr.clear();
               ok = (c_vview.n_rows > 0)
-                       ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
-                       : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+                       ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, opts_.warm_mtp, gerr)
+                       : engine_.prefill(cspan, first_tok, &logits, opts_.warm_mtp, gerr);
             }
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
@@ -3950,7 +3957,7 @@ class NanoScheduler {
       emitted.push_back(sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng));
     }
     const int32_t n_keep = 1 + n_acc;
-    if (!engine_.rollback_mtp_chain(base_pos, n_keep, eff_draft + 1, err)) return false;
+    if (!engine_.rollback_mtp_chain(base_pos, n_keep, draft_toks, err)) return false;
     stats.mtp_accepted = n_acc;
     stats.tokens_emitted = static_cast<int32_t>(emitted.size());
     return true;
@@ -4114,7 +4121,7 @@ class NanoScheduler {
       total_emitted += emitted[static_cast<size_t>(b)].size();
     }
 
-    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, err)) return false;
+    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, flat_verify, err)) return false;
 
     const double bat_ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t_bat0)
@@ -4163,6 +4170,7 @@ class NanoScheduler {
   kps::keel::NemoChonkAqlEngine& engine_;
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
+  int32_t steps_since_read_{0};
   NanoSpecialTokens special_{};
   std::vector<SlotRuntime> slots_;
   mutable std::mutex mu_;
@@ -5359,6 +5367,7 @@ int main(int argc, char** argv) {
   init_opts.max_batch = opts.max_batch;
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
+  init_opts.mtp_lookback = opts.mtp_depth > 0;
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.kv_blendq = opts.kv_blendq;
