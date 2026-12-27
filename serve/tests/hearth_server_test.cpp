@@ -1230,6 +1230,11 @@ void test_a_header_nobody_checked_names_no_owner(const TokenizerTable& tok) {
   assert(cached("", "mine") > 0);
   assert(cached("forged-1", "yours") == 0);  // the same header, another owner: it is not yours
   assert(cached("mine", "theirs") == 0);     // nor does an owner's name in the header help
+  assert(cached("tenant-1", "") == 0);       // told apart by the header alone: nothing is kept
+  assert(cached("tenant-1", "") == 0);
+  assert(cached("", "") == 0);               // nor left behind for those who name nobody
+  assert(cached("", "") > 0);                // who do share, as before
+  assert(cached("tenant-2", "") == 0);       // and lend nothing to one the header set apart
   server.stop();
   std::cout << "[PASS] test_a_header_nobody_checked_names_no_owner\n";
 }

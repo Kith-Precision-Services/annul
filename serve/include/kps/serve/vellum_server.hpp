@@ -1429,7 +1429,9 @@ class VellumServer {
     task->completion_id = (parsed.raw_completion ? "cmpl-vellum-" : "chatcmpl-vellum-") +
                           std::to_string(task->request_id);
     task->model_name = parsed.model.empty() ? cfg_.model_alias : parsed.model;
-    task->scope_key = page_owner(http_req, cfg_.hop_verifier, parsed.scope_key, unix_now_seconds());
+    const auto owner_key = page_owner(http_req, cfg_.hop_verifier, parsed.scope_key, unix_now_seconds());
+    if (!owner_key) parsed.cache_prompt = false;
+    task->scope_key = owner_key.value_or(std::string{});
     task->req = std::move(parsed);
     task->prompt_tokens = std::move(prompt_tokens);
     task->transport_cancelled = std::move(http_req.transport_cancelled);
