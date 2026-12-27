@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,9 +54,9 @@ struct PixtralScratchLayout {
   size_t mlp_bf16_off = 0;      // [S, 6144] bf16
   size_t merged_bf16_off = 0;   // [N, 8192] bf16
   size_t proj_bf16_off = 0;     // [N, 2048] bf16
-  size_t ad1_f32_off = 0;       // [N, 3072] f32
-  size_t ad1_bf16_off = 0;      // [N, 3072] bf16
-  size_t out_f32_off = 0;       // [N, 3072] f32
+  size_t ad1_f32_off = 0;       // [N, text_hidden_size] f32
+  size_t ad1_bf16_off = 0;      // [N, text_hidden_size] bf16
+  size_t out_f32_off = 0;       // [N, text_hidden_size] f32
   size_t merge_src_idx_off = 0; // [N * 4] int32
   size_t rope_cos_off = 0;      // [S * 128] f32
   size_t rope_sin_off = 0;      // [S * 128] f32
@@ -101,15 +102,35 @@ struct PixtralScratchLayout {
   }
 };
 
-[[nodiscard]] inline std::filesystem::path resolve_pixtral_safetensors_path(
+// The files that hold the vision tower: a safetensors file, a folder's compact one, or those shards
+// of a whole checkpoint whose index places a vision tensor in them.
+[[nodiscard]] inline std::set<std::filesystem::path> resolve_pixtral_safetensors_paths(
     const std::filesystem::path& path) {
   namespace fs = std::filesystem;
-  if (fs::is_regular_file(path)) return path;
-  if (fs::is_directory(path)) {
-    const fs::path compact = path / "nemochonk_vision.safetensors";
-    if (fs::is_regular_file(compact)) return compact;
+  if (fs::is_regular_file(path)) return {path};
+  const fs::path compact = path / "nemochonk_vision.safetensors";
+  if (fs::is_regular_file(compact)) return {compact};
+  std::set<fs::path> shards;
+  gemma4::Gemma4MappedFile index;
+  std::string err;
+  gemma4::JsonValue root;
+  const fs::path index_path = path / "model.safetensors.index.json";
+  if (!fs::is_regular_file(index_path) || !index.open(index_path.string(), err) ||
+      !gemma4::parse_json({reinterpret_cast<const char*>(index.data()), index.size()}, root, err)) {
+    return {};
   }
-  return {};
+  const gemma4::JsonValue* map = root.get("weight_map");
+  const auto* entries = map ? map->as_object() : nullptr;
+  if (!entries) return {};
+  for (const auto& [name, file] : *entries) {
+    const auto* f = file.as_string();
+    if (f && f->find('/') == std::string::npos &&
+        (name.rfind("vision_", 0) == 0 || name.rfind("patch_merger.", 0) == 0 ||
+         name.rfind("pre_mm_projector_norm.", 0) == 0)) {
+      shards.insert(path / *f);
+    }
+  }
+  return shards;
 }
 
 template <typename AllocFn, typename H2dFn>
@@ -119,13 +140,15 @@ template <typename AllocFn, typename H2dFn>
     AllocFn&& alloc_slab,
     H2dFn&& h2d_slab,
     std::string& err) {
-  const std::filesystem::path resolved = resolve_pixtral_safetensors_path(path);
-  if (resolved.empty()) {
-    err = "PixtralVision: no nemochonk_vision.safetensors at " + path.string();
+  const auto files = resolve_pixtral_safetensors_paths(path);
+  if (files.empty()) {
+    err = "PixtralVision: no nemochonk_vision.safetensors and no indexed vision tensors at " + path.string();
     return false;
   }
   MuseSafetensorsArchive arch;
-  if (!arch.add_file(resolved, err)) return false;
+  for (const auto& f : files) {
+    if (!arch.add_file(f, err)) return false;
+  }
 
   struct CopyEntry {
     const MuseTensorView* tv = nullptr;
@@ -138,6 +161,9 @@ template <typename AllocFn, typename H2dFn>
   auto align256 = [](size_t v) noexcept { return (v + 255u) & ~size_t{255u}; };
 
   out = PixtralWeightsLayout{};
+  if (const MuseTensorView* w_in = arch.find("vision_language_adapter.w_in.weight"); w_in && !w_in->shape.empty()) {
+    out.cfg.text_hidden_size = static_cast<int32_t>(w_in->shape[0]);  // the caller checks it against its model
+  }
   auto req = [&](std::string_view name, uint64_t* dst_va,
                  std::initializer_list<int64_t> expect_shape) -> bool {
     const MuseTensorView* tv = arch.find(name);
