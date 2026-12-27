@@ -8,6 +8,7 @@
 // Serve's HttpEdge, VellumHopVerifier, and multi-lane binary IPC tape.
 // Zero llama.cpp, zero ggml, zero Vulkan, zero Jinja dependencies.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/native_inkling_tool.hpp"
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/keel/native_tool_grammar.hpp"
@@ -1546,6 +1547,7 @@ inline std::shared_ptr<kps::serve::VellumHopVerifier> load_hop_verifier_from_fd(
 
 #ifndef ANNUL_VELLUM_PEER_NO_MAIN
 int main(int argc, char** argv) try {
+  if (kps::keel::said_version(argc, argv, "annul_vellum_peer")) return 0;
   using namespace kps::serve::vellum_peer;
 
   const bool multi = argc == 6 && std::string_view(argv[3]) == "--http-two";

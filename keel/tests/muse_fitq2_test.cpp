@@ -1000,6 +1000,89 @@ void test_cuda_cp_async_wait_warp_barrier() {
   assert(checked == 17u);
 }
 
+void test_post_res_pre_norm_separate_lds_slots() {
+  // All three fused post-res + pre-norm kernels perform two sequential WG-wide
+  // reductions with no barrier between reading inv1 and writing ss2; reusing a
+  // single shared reduction array creates an intra-WG LDS WAR race on contended GPUs.
+  const auto inc_dir =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "include/kps/keel";
+  struct Target {
+    const char* file;
+    const char* fn;
+  };
+  const Target targets[] = {
+      {"muse_aql_kernels.hpp", "k_muse_post_res_pre_norm("},
+      {"muse_fitq2_kernels.hpp", "muse_post_res_pre_norm_fitq2_entry("},
+      {"muse_hads4_kernels.hpp", "k_muse_post_res_pre_norm_had128("},
+  };
+  size_t checked = 0u;
+  for (const auto& t : targets) {
+    std::ifstream in(inc_dir / t.file);
+    assert(in.is_open());
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(std::move(line));
+
+    size_t start = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find(t.fn) != std::string::npos) {
+        start = i;
+        break;
+      }
+    }
+    assert(start < lines.size());
+
+    // Walk to the matching closing brace of the function body.
+    int depth = 0;
+    bool in_body = false;
+    std::vector<std::string> body;
+    for (size_t i = start; i < lines.size(); ++i) {
+      for (char c : lines[i]) {
+        if (c == '{') { ++depth; in_body = true; }
+        else if (c == '}') { --depth; }
+      }
+      body.push_back(lines[i]);
+      if (in_body && depth == 0) break;
+    }
+    assert(in_body && depth == 0);
+
+    // Every call to muse_wg256_inv_rms in the body must pass distinct (s_wave, s_inv)
+    // scratch slots, and no single s_wave[wave] slot may be written twice without a
+    // dedicated barrier after reading s_wave[0].
+    std::vector<std::pair<std::string, std::string>> call_slots;
+    for (const std::string& raw : body) {
+      const size_t pos = raw.find("muse_wg256_inv_rms(");
+      if (pos != std::string::npos) {
+        const size_t lpar = pos + std::strlen("muse_wg256_inv_rms(");
+        const size_t rpar = raw.find(')', lpar);
+        assert(rpar != std::string::npos);
+        std::string args = raw.substr(lpar, rpar - lpar);
+        // Extract 2nd (s_wave) and 3rd (s_inv) comma-separated arguments.
+        std::vector<std::string> parts;
+        size_t p = 0;
+        while (p <= args.size()) {
+          const size_t c = args.find(',', p);
+          std::string tok = (c == std::string::npos) ? args.substr(p) : args.substr(p, c - p);
+          const size_t b = tok.find_first_not_of(" \t");
+          const size_t e = tok.find_last_not_of(" \t");
+          parts.push_back((b == std::string::npos) ? std::string{} : tok.substr(b, e - b + 1u));
+          if (c == std::string::npos) break;
+          p = c + 1u;
+        }
+        assert(parts.size() >= 3u);
+        call_slots.emplace_back(parts[1], parts[2]);
+      }
+      assert(raw.find("s_wave[wave]") == std::string::npos);
+      assert(raw.find("s_wave[0]") == std::string::npos);
+    }
+    assert(call_slots.size() == 2u);
+    assert(call_slots[0].first != call_slots[1].first);
+    assert(call_slots[0].second != call_slots[1].second);
+    ++checked;
+  }
+  assert(checked == 3u);
+}
+
 void test_q4_0_mouth_dequant_and_mixa_gguf() {
   using namespace kps::keel::muse_exl3;
 
@@ -1119,6 +1202,7 @@ int main() {
   test_iu4_zero_upscale_math_and_packing();
   test_swizzle_grid_bijective();
   test_cuda_cp_async_wait_warp_barrier();
+  test_post_res_pre_norm_separate_lds_slots();
   test_q4_0_mouth_dequant_and_mixa_gguf();
   return 0;
 }

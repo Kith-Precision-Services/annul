@@ -12,6 +12,7 @@
 //      SWA-ring-safe rollback
 //   6. Full-vocab vs choice-only Profile A vs Profile B parity (< 0.05) + live loopback HTTP
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/nano_mm_server.hpp"
 
@@ -789,6 +790,48 @@ void test_server_organs_mm_cache_cancel_and_http() {
                     "]}],\"max_tokens\":1}";
     const auto rca = server.handle_chat_request(std::move(chat_aud));
     assert(rca.http_status == 200);
+
+    // "cache_prompt": false: nothing kept is read for the call and nothing of it is kept, neither its page nor its pictures.
+    const auto kept = [&] {
+      const auto field = [](const std::string& j, std::string_view name) {
+        const size_t at = j.find(name);
+        assert(at != std::string::npos);
+        return j.substr(at, j.find_first_of(",}", at) - at);
+      };
+      return field(server.health_json(), "\"media_cache_bytes\":") + field(server.props_json(), "\"prefix_cache_entries\":");
+    };
+    const auto once = [&](std::string_view target, const std::string& rest) {
+      HttpRequest r;
+      r.method = "POST";
+      r.target = std::string(target);
+      r.body = "{\"cache_prompt\":false," + rest;
+      return target == "/v1/decide" ? server.handle_decide_request(std::move(r)) : server.handle_chat_request(std::move(r));
+    };
+    const std::string b64_png_c = encode_base64(build_test_png_rgb(48, 48, 55));
+    const std::string seen = "\"state\":\"Describe <|image|> once\",\"media\":[{\"type\":\"image\",\"format\":\"png\",\"data\":\"" + b64_png_c +
+                             "\"}],\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[\"ok\",\"err\"]}}}";
+    const std::string told = "\"messages\":[{\"role\":\"user\",\"content\":\"Said once and not kept anywhere\"}],\"max_tokens\":2}";
+    // The first may take a lane somebody's page is on, as any stranger may. The lane it leaves is empty, and the next take that.
+    assert(once("/v1/chat/completions", told).http_status == 200);
+    const auto before = kept();
+    for (int again = 0; again < 2; ++again) {
+      const auto d = once("/v1/decide", seen), c = once("/v1/chat/completions", told);
+      assert(d.http_status == 200 && d.body.find("\"cached_tokens\":0") != std::string::npos);
+      assert(c.http_status == 200 && c.body.find("\"cached_tokens\":0") != std::string::npos);
+    }
+    assert(kept() == before);
+    HttpRequest later;
+    later.method = "POST";
+    later.target = "/v1/chat/completions";
+    later.body = "{" + told;
+    const auto r_later = server.handle_chat_request(std::move(later));
+    assert(r_later.http_status == 200 && r_later.body.find("\"cached_tokens\":0") != std::string::npos && kept() != before);
+    HttpRequest wrong;
+    wrong.method = "POST";
+    wrong.target = "/v1/decide";
+    wrong.body = "{\"cache_prompt\":\"false\"," + seen;
+    assert(server.handle_decide_request(std::move(wrong)).http_status == 400);  // rather than kept against the caller's word
+    std::printf("  [PASS] a call that keeps nothing finds nothing and leaves nothing\n");
   }
 
   // Cancel mid-prefill via transport_cancelled() -> returns 499 and rolls back cleanly!
@@ -827,6 +870,7 @@ void test_server_organs_mm_cache_cancel_and_http() {
 
     const std::string h_resp = http_roundtrip(
         port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(h_resp.find("\"commit\":\"" + std::string(kps::keel::annul_commit()) + "\"") != std::string::npos);
     assert(h_resp.find("200 OK") != std::string::npos);
     assert(h_resp.find("bf16_weights_fp16_kv_tolerance") != std::string::npos);
     assert(h_resp.find("device_peak_high_water_bytes") != std::string::npos);
@@ -2958,6 +3002,16 @@ void test_systemone_and_decisions() {
     bad2.target = "/v1/decisions";
     bad2.body = R"({"input":"x","questions":[{"type":"choice","name":"q","choices":[]}]})";
     assert(server.handle_decisions_request(std::move(bad2)).http_status == 400);
+    // What is said about keeping goes on to the request made out of this one.
+    for (const bool systemone : {true, false}) {
+      HttpRequest odd;
+      odd.method = "POST";
+      odd.body = systemone ? R"({"cache_prompt":"no","state":"x","questions":{"q":{"type":"choice","criteria":{"options":["one","two"]}}}})"
+                           : R"({"cache_prompt":"no","input":"x","questions":[{"name":"q","type":"noul","instructions":"y"}]})";
+      const auto r = systemone ? server.handle_systemone_request(std::move(odd)) : server.handle_decisions_request(std::move(odd));
+      if (r.body.find("cache_prompt") == std::string::npos) std::fprintf(stderr, "%s\n", r.body.c_str());
+      assert(r.http_status == 400 && r.body.find("cache_prompt") != std::string::npos);
+    }
   }
   // Few-shot prefix hoist: zero-shot untouched, DecideBench ask hoisted + canonically sorted.
   {
@@ -3347,7 +3401,74 @@ void test_shared_prefix_batch_parity_and_caching() {
 }
 }  // namespace
 
+// One long text whose end is cut back and written again, a little at a time. What the lane kept must read each version as
+// a lane that kept nothing does. The second server is the first with a scope key, and its calls are not signed: it must
+// keep nothing at all.
+void test_a_page_that_was_longer_once_is_read_right() {
+  const auto dir = std::filesystem::temp_directory_path() / "annul_nano_ring_rows_test";
+  write_synth_mm_bundle(dir, make_synth_mm_arch());
+  NanoMmServerConfig cfg;
+  cfg.model_path = dir.string();
+  cfg.device = RequestedDevice::Cpu;
+  cfg.max_slots = 1;
+  cfg.max_ctx = 4096;
+  auto unsigned_calls = cfg;
+  unsigned_calls.scope_hmac_key = {1, 2, 3, 4};
+  NanoMmServer keeps(cfg), keeps_nothing(unsigned_calls);
+  std::string err;
+  assert(keeps.init(err) && keeps_nothing.init(err));
+
+  struct Said {
+    int64_t read = 0, cached = 0;
+    std::vector<double> logits;
+  };
+  const auto ask = [](NanoMmServer& srv, const std::string& text) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + text + "\"}],\"max_tokens\":1,\"return_logits\":true,\"probe_token_ids\":[65,66,67,68,97,98,99,100]}";
+    const auto r = srv.handle_chat_request(std::move(req));
+    assert(r.http_status == 200);
+    JsonValue j;
+    std::string jerr;
+    assert(parse_json(r.body, j, jerr));
+    Said s{j.get("usage")->get_i64("prompt_tokens").value_or(0), j.get("usage")->get_i64("cached_tokens").value_or(-1), {}};
+    for (const char* id : {"65", "66", "67", "68", "97", "98", "99", "100"}) s.logits.push_back(*j.get("probe_logits")->get_f64(id));
+    return s;
+  };
+
+  std::mt19937 rng(20261227);
+  const auto letters = [&](size_t n) {
+    std::string t;
+    while (t.size() < n) t += static_cast<char>('a' + rng() % 26u);
+    return t;
+  };
+  constexpr int kEdits = 12;
+  double worst = 0.0;
+  int warm = 0, turned_away = 0;
+  std::string text;
+  for (int turn = 0; turn < 5 * kEdits; ++turn) {
+    const bool fresh = turn % kEdits == 0;
+    text = fresh ? letters(600u + rng() % 300u) : text.substr(0, text.size() - (1u + rng() % 30u)) + letters(rng() % 10u);
+    const auto a = ask(keeps, text), b = ask(keeps_nothing, text);
+    assert(b.cached == 0 && a.read == b.read);
+    for (size_t i = 0; i < b.logits.size(); ++i) worst = std::max(worst, std::abs(a.logits[i] - b.logits[i]));
+    warm += a.cached > 0;
+    turned_away += !fresh && a.cached == 0;
+  }
+  std::printf("  %d versions, %d read on from a kept page, %d edits read anew: at most %.2e from a fresh lane\n", 5 * kEdits, warm,
+              turned_away, worst);
+  assert(warm > kEdits && turned_away > 0);  // pages are still kept, and given up where the ring has lost the window
+  assert(worst < 1e-3);
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_a_page_that_was_longer_once_is_read_right\n");
+}
+
 int main(int argc, char** argv) {
+  // Every run has a folder of its own: two at once would take each other's bundles away.
+  const auto scratch = std::filesystem::temp_directory_path() / ("annul_nano_mm_server_test_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(scratch);
+  ::setenv("TMPDIR", scratch.c_str(), 1);
   const std::string_view filter =
       (argc >= 3 && std::string_view(argv[1]) == "--filter") ? std::string_view(argv[2])
                                                              : std::string_view{};
@@ -3368,6 +3489,8 @@ int main(int argc, char** argv) {
   run("wave2a_audio_event_sidecar", test_wave2a_audio_event_sidecar);
   run("systemone_and_decisions", test_systemone_and_decisions);
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
+  run("a_page_that_was_longer_once_is_read_right", test_a_page_that_was_longer_once_is_read_right);
+  std::filesystem::remove_all(scratch);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

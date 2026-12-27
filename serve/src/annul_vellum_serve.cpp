@@ -6,6 +6,7 @@
 // Catalyst-CUDA (RTX 3090 libcuda.so.1), Catalyst-Metal, and HIP.
 // Zero llama.cpp, zero ggml, zero two-process IPC, zero /dev/shm logit copies.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -152,6 +153,7 @@ void print_usage(const char* argv0) {
       << "  --ink-house                    Default temperature 0.85 and min_p 0.05 when omitted\n"
       << "  --no-tool-grammar              Disable Inkling tool-call grammar enforcement (default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
+      << "  --version                      Say which commit this is, and stop\n"
       << "  -h, --help                     Show this message\n";
 }
 
@@ -414,6 +416,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_vellum_serve")) return 0;
   CliOptions opts;
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {

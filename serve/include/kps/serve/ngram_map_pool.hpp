@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace kps::serve {
@@ -22,6 +23,7 @@ struct NgramSessionState {
   static constexpr int kStrongJumpAccept = 12;
   static constexpr std::array<int, 3> kTileLadder = {16, 32, 64};
 
+  uint64_t owner{0};  // whose words it may be offered, see NgramMapPool::owner_key
   int level{0};
   int strong_streak{0};
   int width{kTileLadder[0]};
@@ -102,6 +104,20 @@ class NgramMapPool {
     table_.assign(table_cap_, Entry{});
   }
 
+  // One map serves every owner: the owner is the start of each key, so nobody finds what another said. It costs no
+  // memory, and an owner's words only make way for others' as they always did. The empty name is the shared owner's.
+  [[nodiscard]] static uint64_t owner_key(std::string_view name) noexcept {
+    if (name.empty()) return 0u;
+    uint64_t h = kFnvOffset;
+    for (const char c : name) h = hash_step(h, static_cast<unsigned char>(c));
+    return finalize_sig(h, static_cast<uint32_t>(name.size()));
+  }
+
+  // How many words must match before the pool speaks ahead of the drafter. A match of a few words lands fewer than the
+  // drafter does; from about 16 it lands more.
+  void set_min_words(int n) noexcept { min_words_ = std::clamp(n, kMinMatch, 256); }
+  [[nodiscard]] int min_words() const noexcept { return min_words_; }
+
   [[nodiscard]] size_t memory_bytes() const noexcept {
     return ring_.capacity() * sizeof(int32_t) + table_.capacity() * sizeof(Entry);
   }
@@ -128,7 +144,7 @@ class NgramMapPool {
 
   // Appends one committed response into the ring and indexes k=3..8 endings.
   // A kSessionBreak sentinel is placed after the response so suffixes never cross sessions.
-  void ingest(std::span<const int32_t> tokens) {
+  void ingest(std::span<const int32_t> tokens, uint64_t owner = 0u) {
     if (tokens.size() < static_cast<size_t>(kMinMatch + kMinSuffix)) return;
     // Skip leading excess if a single response exceeds the ring.
     if (tokens.size() >= ring_cap_) {
@@ -151,7 +167,7 @@ class NgramMapPool {
         const uint64_t max_end = p - static_cast<uint64_t>(kMinSuffix);
         for (uint64_t e = seg_start + static_cast<uint64_t>(kMinMatch); e <= max_end; ++e) {
           const int max_k = static_cast<int>(std::min<uint64_t>(kMaxMatch, e - seg_start));
-          uint64_t h = kFnvOffset;
+          uint64_t h = kFnvOffset ^ owner;
           for (int k = 1; k <= max_k; ++k) {
             const uint32_t id = static_cast<uint32_t>(ring_[(e - static_cast<uint64_t>(k)) & ring_mask_]);
             h = hash_step(h, id);
@@ -194,7 +210,7 @@ class NgramMapPool {
 
     const int max_k = static_cast<int>(std::min<size_t>(kMaxMatch, history.size()));
     std::array<uint64_t, kMaxMatch + 1> sigs{};
-    uint64_t h = kFnvOffset;
+    uint64_t h = kFnvOffset ^ state.owner;
     for (int k = 1; k <= max_k; ++k) {
       const int32_t tok = history[history.size() - static_cast<size_t>(k)];
       if (tok < 0) break;
@@ -209,11 +225,14 @@ class NgramMapPool {
       if (sig == 0u) continue;
       const size_t base = static_cast<size_t>(sig) & table_mask_;
       uint64_t best_end = 0u;
+      int best_words = 0;
       for (size_t p = 0; p < kProbeSlots; ++p) {
         const Entry& ent = table_[(base + p) & table_mask_];
         if (ent.end_abs == 0u || ent.sig != sig) continue;
         if (!is_valid_match_locked(history, k, ent.end_abs)) continue;
-        if (ent.end_abs > best_end) best_end = ent.end_abs;
+        const int words = (min_words_ > k) ? matched_words_locked(history, k, ent.end_abs) : k;
+        if (words < min_words_) continue;
+        if (words > best_words || (words == best_words && ent.end_abs > best_end)) best_end = ent.end_abs, best_words = words;
       }
       if (best_end == 0u) continue;
 
@@ -284,6 +303,18 @@ class NgramMapPool {
     return true;
   }
 
+  // How far back a match of `k` words really goes, up to min_words_.
+  int matched_words_locked(std::span<const int32_t> history, int k, uint64_t end_abs) const noexcept {
+    int n = k;
+    while (n < min_words_ && static_cast<size_t>(n) < history.size() && end_abs > static_cast<uint64_t>(n) + 1u &&
+           write_cursor_ - end_abs + static_cast<uint64_t>(n) + 1u < ring_cap_) {
+      const int32_t rtok = ring_[(end_abs - static_cast<uint64_t>(n) - 1u) & ring_mask_];
+      if (rtok == kSessionBreak || rtok != history[history.size() - static_cast<size_t>(n) - 1u]) break;
+      ++n;
+    }
+    return n;
+  }
+
   int available_suffix_len_locked(uint64_t end_abs, int max_draft) const noexcept {
     const uint64_t avail_ring = write_cursor_ - end_abs;
     const int limit = static_cast<int>(std::min<uint64_t>(avail_ring, static_cast<uint64_t>(max_draft)));
@@ -294,6 +325,7 @@ class NgramMapPool {
     return count;
   }
 
+  int min_words_{kMinMatch};
   size_t ring_cap_{0u};
   size_t ring_mask_{0u};
   size_t table_cap_{0u};

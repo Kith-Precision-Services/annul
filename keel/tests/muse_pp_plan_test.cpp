@@ -2,7 +2,9 @@
 // Copyright (c) 2026 KPS / Annul Contributors
 
 #include "kps/keel/muse_pp_ipc.hpp"
+#include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
+#include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 
 #include <atomic>
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -824,8 +827,207 @@ int main() {
     static_assert((pp_flag::kPiggybackReadEmbed & pp_flag::kPrepopulatedTreeMeta) == 0u);
     static_assert((pp_flag::kAsyncPpPrefillIn & pp_flag::kPiggybackReadEmbed) == 0u);
     static_assert((pp_flag::kAsyncPpPrefillOut & pp_flag::kAsyncPpPrefillIn) == 0u);
+
+    // Topology-aware full-tree Split-K planner & workspace sizing (M=1..256, zero workspace OOB).
+    {
+      using namespace kps::keel::muse_tree;
+      static_assert(flash_verify_split_slots(512, 4) == 512);
+      static_assert(flash_verify_split_slots(512, 8) == 1024);
+      static_assert(flash_verify_split_slots(512, 16) == 2048);
+      static_assert(flash_verify_split_slots(512, 32) == 2048);
+      static_assert(flash_verify_split_slots(512, 64) == 2048);
+
+      constexpr int32_t kWs64 = flash_verify_split_slots(512, 64);
+      auto plan_s = [&](int32_t m, int32_t s_rows, int32_t stride, int32_t seq,
+                        int32_t base, int32_t cus, int32_t occ) {
+        return compute_full_tree_verify_n_splits(FullTreeSplitParams{
+            .M = m, .stream_rows = s_rows, .wg_stride = stride, .n_kv_heads = 2,
+            .max_possible_seq = seq, .base_splits = base, .verify_kv_splits = 64,
+            .workspace_slots = kWs64, .compute_units = cus, .wgs_per_cu = occ});
+      };
+
+      // 40-CU Strix @ 2 WGs/CU (<=192 VGPRs), solo M=16: matches measured optima (32k->16, 100k->40).
+      assert(plan_s(16, 16, 8, 4096, 4, 40, 2) == 4);
+      assert(plan_s(16, 16, 8, 8192, 4, 40, 2) == 8);
+      assert(plan_s(16, 16, 8, 32768, 4, 40, 2) == 16);
+      assert(plan_s(16, 16, 8, 65536, 4, 40, 2) == 32);
+      assert(plan_s(16, 16, 8, 100000, 4, 40, 2) == 40);
+      // 40-CU Strix @ 1 WG/CU (>192 VGPRs): caps at 20 splits instead of over-splitting.
+      assert(plan_s(16, 16, 8, 32768, 4, 40, 1) == 16);
+      assert(plan_s(16, 16, 8, 100000, 4, 40, 1) == 20);
+
+      // 64-CU R9700 @ 2 WGs/CU: solo M=16 climbs to 64 splits at 128k+.
+      assert(plan_s(16, 16, 8, 32768, 4, 64, 2) == 16);
+      assert(plan_s(16, 16, 8, 65536, 4, 64, 2) == 32);
+      assert(plan_s(16, 16, 8, 131072, 4, 64, 2) == 64);
+
+      // Wide verify buckets on 64-CU R9700 (batched straggler of unlike depth):
+      // M=96 (C=6, V_b=16): stays 4 below 49k (zero reduce tax), lifts to 8 at 64k and 16 at 128k..225k.
+      assert(plan_s(96, 16, 8, 32768, 4, 64, 2) == 4);
+      assert(plan_s(96, 16, 8, 65536, 4, 64, 2) == 8);
+      assert(plan_s(96, 16, 8, 225000, 4, 64, 2) == 16);
+      // M=128 (C=16, V_b=8): stays 4 at 32k uniform, lifts to 8 at 64k and 16 at 128k..225k.
+      assert(plan_s(128, 8, 8, 32768, 4, 64, 2) == 4);
+      assert(plan_s(128, 8, 8, 65536, 4, 64, 2) == 8);
+      assert(plan_s(128, 8, 8, 131072, 4, 64, 2) == 16);
+      // M=256 (C=64, V_b=4): lifts from 2-split floor -> 4 at 64k and 8 at 128k..225k.
+      assert(plan_s(256, 4, 4, 32768, 2, 64, 2) == 2);
+      assert(plan_s(256, 4, 4, 65536, 2, 64, 2) == 4);
+      assert(plan_s(256, 4, 4, 131072, 2, 64, 2) == 8);
+
+      // 20-Xe-core B70 @ 1 WG/CU: never drops below legacy M<=64 floor (8/16).
+      assert(plan_s(16, 16, 8, 8192, 4, 20, 1) == 8);
+      assert(plan_s(16, 16, 8, 32768, 4, 20, 1) == 16);
+      assert(plan_s(64, 64, 8, 32768, 4, 20, 1) == 8);
+
+      // Every compute unit alike, at 32 and 64 rows. The short look-back asks for one group a unit and at least five pieces,
+      // the long one for all a unit holds and at least eight.
+      static_assert(splits_that_fill(40, 1, 2, 4, 5) == 5 && splits_that_fill(64, 1, 2, 4, 5) == 8);
+      static_assert(splits_that_fill(40, 1, 2, 8, 5) == 5 && splits_that_fill(64, 1, 2, 8, 5) == 8);
+      static_assert(splits_that_fill(40, 2, 2, 4, 8) == 10 && splits_that_fill(64, 2, 2, 4, 8) == 16);
+      static_assert(splits_that_fill(40, 2, 2, 8, 8) == 10 && splits_that_fill(64, 2, 2, 8, 8) == 8);
+      static_assert(splits_that_fill(0, 1, 2, 4, 5) == 0 && splits_that_fill(38, 1, 2, 4, 5) == 19 && splits_that_fill(32, 1, 2, 4, 5) == 8);
+      const auto even = [&](int32_t m, int32_t s_rows, int32_t seq, int32_t base, int32_t cus) {
+        return compute_full_tree_verify_n_splits(FullTreeSplitParams{
+            .M = m, .stream_rows = s_rows, .wg_stride = 8, .n_kv_heads = 2, .max_possible_seq = seq, .base_splits = base,
+            .verify_kv_splits = 64, .workspace_slots = kWs64, .compute_units = cus, .wgs_per_cu = 2, .even_fill = true});
+      };
+      assert(even(32, 32, 32000, 5, 40) == 10 && even(32, 32, 40000, 5, 40) == 10 && even(32, 32, 41000, 5, 40) == 20);
+      assert(even(64, 16, 32000, 5, 40) == 10 && even(64, 8, 32000, 5, 40) == 10);
+      assert(even(32, 32, 12000, 8, 64) == 8 && even(32, 32, 16384, 8, 64) == 16 && even(32, 32, 32000, 8, 64) == 16);  // an R9700's, proven
+      assert(even(32, 32, 65536, 8, 64) == 32 && even(64, 8, 32000, 8, 64) == 8);
+      assert(even(16, 16, 32768, 4, 40) == 16 && even(96, 16, 65536, 4, 64) == 8);  // other row counts keep the old rule
+
+      // Exhaustive workspace safety invariant across all verify_kv_splits, CUs, and M=1..256.
+      for (int32_t kv_s : {4, 8, 16, 32, 64}) {
+        const int32_t ws = flash_verify_split_slots(512, kv_s);
+        for (int32_t cus : {20, 38, 40, 64, 80}) {
+          for (int32_t occ : {1, 2}) {
+            for (int32_t m : {1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256}) {
+              const int32_t base = std::max<int32_t>(1, std::min<int32_t>(4, 512 / m));
+              const int32_t s_rows = (m > 16) ? 16 : m;
+              for (int32_t seq : {64, 4096, 8192, 16384, 32768, 65536, 100000, 225000, 500000}) {
+                const int32_t ns = compute_full_tree_verify_n_splits(FullTreeSplitParams{
+                    .M = m, .stream_rows = s_rows, .wg_stride = 8, .n_kv_heads = 2,
+                    .max_possible_seq = seq, .base_splits = base, .verify_kv_splits = kv_s,
+                    .workspace_slots = ws, .compute_units = cus, .wgs_per_cu = occ});
+                assert(ns >= base);
+                assert(ns <= kv_s);
+                assert(ns * m <= ws);
+                const int32_t filled = compute_full_tree_verify_n_splits(FullTreeSplitParams{
+                    .M = m, .stream_rows = s_rows, .wg_stride = 8, .n_kv_heads = 2,
+                    .max_possible_seq = seq, .base_splits = base, .verify_kv_splits = kv_s,
+                    .workspace_slots = ws, .compute_units = cus, .wgs_per_cu = occ, .even_fill = true});
+                assert(filled >= base && filled <= kv_s && filled * m <= ws);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
+    // DFlash-2 effective draft block: the compact clamp only bites for C>=2
+    // with a narrow verify bucket (V_b < 16). C==1 always takes the full
+    // block; wide buckets ignore the option exactly as option==0; V_b<16
+    // keeps the pack / non-pack defaults when the option is 0.
+    using kps::keel::muse_tree::dflash2_effective_draft_block;
+    constexpr int32_t kFull = 16;
+    for (bool pack : {false, true}) {
+      for (int32_t opt : {0, 6, 16}) {
+        assert(dflash2_effective_draft_block(1, 8, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(1, 64, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 16, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 32, kFull, opt, pack) == kFull);
+        assert(dflash2_effective_draft_block(2, 64, kFull, opt, pack) == kFull);
+      }
+      // V_b=8: max_eff_blk=8.
+      assert(dflash2_effective_draft_block(2, 8, kFull, 0, pack) == (pack ? 8 : kFull));
+      assert(dflash2_effective_draft_block(2, 8, kFull, 6, pack) == 6);
+      assert(dflash2_effective_draft_block(2, 8, kFull, 16, pack) == 8);
+      // V_b=15: max_eff_blk=15.
+      assert(dflash2_effective_draft_block(2, 15, kFull, 0, pack) == (pack ? 15 : kFull));
+      assert(dflash2_effective_draft_block(2, 15, kFull, 6, pack) == 6);
+      assert(dflash2_effective_draft_block(2, 15, kFull, 16, pack) == 15);
+    }
+
+  // Kernel lookup: a missing kernel is missing. It never resolves to a relative with a longer name.
+  {
+    using kps::keel::kernel_name_is;
+    assert(kernel_name_is("k_muse_q8_0_wmma32", "k_muse_q8_0_wmma32"));
+    assert(kernel_name_is("k_muse_q8_0_wmma32.kd", "k_muse_q8_0_wmma32"));
+    assert(kernel_name_is("_ZN3kps4keel14hearth_kernels19k_hearth_argmax_f32EPKfPiii", "k_hearth_argmax_f32"));
+    assert(kernel_name_is("_ZN3kps4keel14hearth_kernels20k_hearth_q8_0_wmma64EPKhPKtiPKfS5_Pfiiii", "k_hearth_q8_0_wmma64"));
+    assert(!kernel_name_is("k_muse_q8_0_wmma32_int8", "k_muse_q8_0_wmma32"));
+    assert(!kernel_name_is("k_muse_lm_head_2b_score_batch_m64_ks8", "k_muse_lm_head_2b_score_batch_m64"));
+    assert(!kernel_name_is("xk_muse_q8_0_wmma32", "k_muse_q8_0_wmma32"));
+    assert(!kernel_name_is("_ZN3kps4keel25k_hearth_argmax_f32_wideEPKf", "k_hearth_argmax_f32"));
+    assert(!kernel_name_is("_ZN3kps4keel119k_hearth_argmax_f32E", "k_hearth_argmax_f32"));
+    assert(!kernel_name_is("", "k") && !kernel_name_is("k", "") && !kernel_name_is("_Z", "k"));
+  }
+  // Q8 tiles: the loader and the kernels share one address rule. Every weight byte must land in its own
+  // place, and a workgroup's 64 rows must be one contiguous run per 128-byte step.
+  {
+    namespace q8 = kps::keel::muse_q8;
+    for (const auto& [rows, cols] : {std::pair<int32_t, int32_t>{6656, 4096}, {512, 6656}, {256, 6656}, {64, 128}, {192, 640}}) {
+      assert(q8::fits_tiles(rows, cols));
+      std::vector<uint8_t> seen(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0u);
+      for (int32_t r = 0; r < rows; ++r) {
+        for (int32_t c = 0; c < cols; ++c) {
+          const size_t at = q8::tile_row_offset(r, cols) + q8::tile_col_offset(c);
+          assert(at < seen.size() && seen[at] == 0u);
+          seen[at] = 1u;
+        }
+      }
+    }
+    for (int32_t r = 1; r < 64; ++r) {
+      assert(q8::tile_row_offset(r, 4096) - q8::tile_row_offset(r - 1, 4096) == 128u);
+    }
+    // A fused k/v matrix is also read as two halves: the second half must start where a slice expects it.
+    assert(q8::tile_row_offset(256, 6656) == size_t{256} * 6656u);
+    assert(!q8::fits_tiles(6656, 4000) && !q8::fits_tiles(100, 4096) && !q8::fits_tiles(32, 6656) && !q8::fits_tiles(0, 128));
+    // Splits: enough workgroups, even slices, never past the cap.
+    assert(q8::k_splits(6656, 8, 96, 13) == 13);   // 52 steps -> 13 slices of 4
+    assert(q8::k_splits(6656, 32, 96, 13) == 4);   // 3 would be uneven
+    assert(q8::k_splits(6656, 8, 96, 5) == 5);     // scratch allows only 5
+    assert(q8::k_splits(6656, 96, 96, 13) == 1 && q8::k_splits(6656, 8, 96, 0) == 1);
+    // Level Zero: a 16-row workgroup never crosses a tile, so its 128-byte step is one 2 KiB run; and the fixed
+    // 26-way k/v split gives every subgroup the same two steps.
+    for (int32_t r = 0; r < 6656; r += 16) {
+      assert(q8::tile_row_offset(r + 15, 4096) - q8::tile_row_offset(r, 4096) == size_t{15} * 128u);
+    }
+    assert((6656 / q8::kTileBytes) % 26 == 0 && (6656 / q8::kTileBytes) / 26 == 2);
+  }
+  // Look-back pieces: fill the card once, never spill a thin extra round, and stop there.
+  {
+    using kps::keel::muse_tree::lookback_pieces;
+    assert(lookback_pieces(4, 64, 16) == 16);   // 16 rows, 8 per workgroup: 64 workgroups
+    assert(lookback_pieces(8, 64, 16) == 8);    // 32 rows
+    assert(lookback_pieces(16, 64, 16) == 4);   // 64 rows
+    assert(lookback_pieces(32, 64, 16) == 2);   // 128 rows
+    assert(lookback_pieces(64, 64, 16) == 1);   // 256 rows
+    assert(lookback_pieces(6, 64, 16) == 10);   // 24 rows: 60 workgroups, not 66
+    assert(lookback_pieces(6, 64, 64) == 10);   // a 6% better fill is not worth 32 partials
+    assert(lookback_pieces(14, 64, 64) == 9);   // 56 rows: two rounds of 63 beat one of 56
+    assert(lookback_pieces(2, 32, 16) == 16);   // 16 rows, 16 per workgroup
+    assert(lookback_pieces(4, 40, 16) == 10);   // a 20-core card
+    assert(lookback_pieces(0, 64, 16) == 1 && lookback_pieces(4, 0, 16) == 1);
+    // Unlike depths, four walks of 8 rows (2 workgroups each): equal walks take 8 pieces, one long walk 32.
+    using kps::keel::muse_tree::lookback_walk_groups;
+    assert(lookback_walk_groups(2, 4, 400000, 100000) == 8);
+    assert(lookback_walk_groups(2, 4, 370000, 100000) == 8);   // near enough to equal
+    assert(lookback_walk_groups(2, 4, 196000, 100000) == 4);   // 100k beside three of 32k
+    assert(lookback_walk_groups(2, 4, 210000, 180000) == 2);   // 180k beside three of 10k
+    assert(lookback_walk_groups(4, 1, 0, 0) == 4);             // one walk
+    assert(lookback_pieces(lookback_walk_groups(2, 4, 210000, 180000), 64, 64) == 32);
+    // The slowest piece never runs past the card's even share by more than the step allows.
+    for (int64_t deep : {40000, 100000, 180000}) for (int64_t shallow : {1000, 10000, 32000}) for (int32_t n : {2, 3, 4, 8}) {
+      const int64_t sum = deep + (n - 1) * shallow;
+      const int32_t p = lookback_pieces(lookback_walk_groups(2, n, sum, deep), 64, 64);
+      const double slowest = static_cast<double>(deep) / p, even = 2.0 * static_cast<double>(sum) / 64.0;
+      assert(p >= 1 && p <= 64 && slowest <= even * 1.35);
+    }
+  }
   std::printf("[PASS] muse_pp_plan_test (bottleneck=%lld tok)\n",
               static_cast<long long>(bottleneck));
   return 0;

@@ -423,4 +423,159 @@ __kernel void k_muse_dflash_bidir_attn_tiled_tq4(
   }
 }
 
+// The drafter's look-back, shared: one group a KV head and caller holds every guess of the block, where the kernel above walks
+// the whole window again for each guess, a token at a time. Four query heads x HALVES sets of eight guesses x four stretches of
+// the walk: a stretch loads and unpacks 16 tokens at a time as the multiplier's operands, a step ahead, and the block's own
+// tokens are the last tile. The softmax is the target's (ze_tree_shared_dpas_blk); the four stretches are joined at the end.
+// Same arguments as above. Needs head_dim 128, four query heads a KV head and B_blk <= 8 HALVES. Grid: (n_kv, callers), local 256 HALVES.
+typedef struct { uint k[4], v[4]; half ks[4], vs[4]; } ZeDfRaw;  // up to four tokens of one KV head, packed
+inline ZeDfRaw ze_df_fetch(__global const uchar* ck, __global const uchar* cv, int t0, int n, int have, int ring, int row_b, int n_kv, int kvh) {
+  ZeDfRaw r;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    r.k[i] = 0u; r.v[i] = 0u; r.ks[i] = 0.0h; r.vs[i] = 0.0h;
+    if (i < n && i < have) {
+      int st = t0 + i;
+      if (ring > 0) st %= ring;
+      __global const uchar* kr = ck + (uint)(st * row_b);
+      __global const uchar* vr = cv + (uint)(st * row_b);
+      r.k[i] = intel_sub_group_block_read((__global const uint*)(kr + (uint)(kvh * 64)));
+      r.v[i] = intel_sub_group_block_read((__global const uint*)(vr + (uint)(kvh * 64)));
+      r.ks[i] = as_half(*((__global const ushort*)(kr + (uint)(n_kv * 64 + kvh * 2))));
+      r.vs[i] = as_half(*((__global const ushort*)(vr + (uint)(n_kv * 64 + kvh * 2))));
+    }
+  }
+  return r;
+}
+// Tokens come in pairs, so a value's two tokens are one word of the operand.
+inline void ze_df_place(const ZeDfRaw* r, int tok, int n, int u, half lut, __local uint* bk) {
+  __local uint* bv = bk + 1024;
+  #pragma unroll
+  for (int i = 0; i < 4; i += 2) {
+    if (i < n) {
+      ushort k0 = as_ushort(lut * r->ks[i]), k1 = as_ushort(lut * r->ks[i + 1]), v0 = as_ushort(lut * r->vs[i]), v1 = as_ushort(lut * r->vs[i + 1]);
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        uint sh = (uint)(e << 2);
+        int c = (u << 3) + e;
+        bv[(((c >> 4) << 3) + ((tok + i) >> 1)) * 16 + (c & 15)] = (uint)intel_sub_group_shuffle(v0, (r->v[i] >> sh) & 15u) |
+                                                                   ((uint)intel_sub_group_shuffle(v1, (r->v[i + 1] >> sh) & 15u) << 16u);
+      }
+      #pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        uint sh = (uint)(e << 2);
+        int c = ((u << 3) + e) >> 1;
+        bk[fa3_k_at(tok + i, c)] = (uint)intel_sub_group_shuffle(k0, (r->k[i] >> sh) & 15u) | ((uint)intel_sub_group_shuffle(k0, (r->k[i] >> (sh + 4u)) & 15u) << 16u);
+        bk[fa3_k_at(tok + i + 1, c)] = (uint)intel_sub_group_shuffle(k1, (r->k[i + 1] >> sh) & 15u) | ((uint)intel_sub_group_shuffle(k1, (r->k[i + 1] >> (sh + 4u)) & 15u) << 16u);
+      }
+    }
+  }
+}
+
+#define DEFINE_ZE_DF_SHARED(KNAME, HALVES)                                                    \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__attribute__((reqd_work_group_size(256 * (HALVES), 1, 1)))                                   \
+__kernel void KNAME(                                                                          \
+    __global const float* q, __global const ulong* ctx_k_ptrs, __global const ulong* ctx_v_ptrs, __global const int* ctx_lens, \
+    __global const ushort* blk_k, __global const ushort* blk_v, __global float* out_f32, __global ushort* out_f16, \
+    int B_blk, int n_heads, int n_kv, int head_dim, int swa_window, int swa_ring_cap, int tq4_row_bytes) { \
+  const int kSgs = 4 * (HALVES), kToks = 4 / (HALVES);  /* subgroups a stretch, tokens each brings */ \
+  int kvh = (int)get_group_id(0), b = (int)get_group_id(1);                                   \
+  if (kvh >= n_kv || head_dim != 128 || n_heads != 4 * n_kv || B_blk > 8 * (HALVES)) return;  \
+  int sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id();                     \
+  int part = sg / kSgs, loc = sg % kSgs, qh = kvh * 4 + (loc & 3), row0 = (loc >> 2) * 8, tok = loc * kToks; \
+  int qdim = n_heads * 128, kvdim = n_kv * 128, ctx_len = ctx_lens[b];                        \
+  __global const uchar* ck = (__global const uchar*)ctx_k_ptrs[b];                            \
+  __global const uchar* cv = (__global const uchar*)ctx_v_ptrs[b];                            \
+  int first = (swa_window > 0) ? min(ctx_len, max(0, ctx_len + 1 - swa_window)) : 0;          \
+  int n_ctx = (ctx_len - first + 15) >> 4, steps = (n_ctx + 4) >> 2, ti = part * steps;       \
+  /* 64 KB with one half, so two groups fit a core */                                        \
+  __local union { uint tile[4][2][ZE_TREE_BLK_WORDS]; struct { float o[3][4 * (HALVES)][8][128], m[4][4 * (HALVES)][8], l[4][4 * (HALVES)][8]; } e; } __attribute__((aligned(64))) sm; \
+  float scale = rsqrt(128.0f) * ZE_LOG2E;                                                     \
+  half lut = as_half(ze_f32_to_f16(ze_tq4_centroid((uint)lane)));                             \
+  short8 q_reg[8];                                                                            \
+  _Pragma("unroll")                                                                           \
+  for (int ks = 0; ks < 8; ++ks) {                                                            \
+    ushort qv[8];                                                                             \
+    _Pragma("unroll")                                                                         \
+    for (int r = 0; r < 8; ++r)                                                               \
+      qv[r] = (row0 + r < B_blk) ? ze_f32_to_f16(as_float(intel_sub_group_block_read((__global const uint*)q +   \
+          (uint)((b * B_blk + row0 + r) * qdim + qh * 128 + (ks << 4)))) * scale) : (ushort)0;  \
+    q_reg[ks] = as_short8((ushort8)(qv[0], qv[1], qv[2], qv[3], qv[4], qv[5], qv[6], qv[7])); \
+  }                                                                                           \
+  int8 row = (int8)(0, 1, 2, 3, 4, 5, 6, 7) + row0;                                           \
+  float8 rm = (float8)(-1e30f), rl = (float8)(0.0f), o[8];                                    \
+  _Pragma("unroll")                                                                           \
+  for (int c = 0; c < 8; ++c) o[c] = (float8)(0.0f);                                          \
+  ZeDfRaw nx = ze_df_fetch(ck, cv, first + (ti << 4) + tok, kToks, (ti < n_ctx) ? (ctx_len - first - (ti << 4) - tok) : 0, swa_ring_cap, tq4_row_bytes, n_kv, kvh); \
+  __attribute__((opencl_unroll_hint(1)))                                                      \
+  for (int i = 0; i < steps; ++i, ++ti) {                                                     \
+    __local uint* bk = sm.tile[part][i & 1];                                                  \
+    if (ti < n_ctx) {                                                                         \
+      ze_df_place(&nx, tok, kToks, lane, lut, bk);                                            \
+    } else if (ti == n_ctx) {                                                                 \
+      __attribute__((opencl_unroll_hint(1)))                                                  \
+      for (int j = 0; j < kToks; ++j) {                                                       \
+        ZeTreeRow br = ze_tree_fetch_row((__global const uchar*)blk_k, (__global const uchar*)blk_v, 0, b * B_blk + tok + j, tok + j < B_blk, kvdim * 2, kvdim * 2, n_kv, kvh); \
+        ze_tree_place_row(0, tok + j, lane, 0, &br, bk);                                      \
+      }                                                                                       \
+    }                                                                                         \
+    intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);                                     \
+    if (i + 1 < steps && ti + 1 < n_ctx)                                                      \
+      nx = ze_df_fetch(ck, cv, first + ((ti + 1) << 4) + tok, kToks, ctx_len - first - ((ti + 1) << 4) - tok, swa_ring_cap, tq4_row_bytes, n_kv, kvh); \
+    intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);                                       \
+    if (ti <= n_ctx && row0 < B_blk) {                                                        \
+      int t = first + (ti << 4) + lane;                                                       \
+      int8 ok = (ti == n_ctx) ? (int8)(-(lane < B_blk)) :                                     \
+          (((int8)(t) < ctx_len) & ((int8)(-(swa_window <= 0)) | ((int8)(t) >= ctx_len + row + 1 - swa_window))); \
+      int whole = (ti == n_ctx) ? (B_blk == 16) : (ti > 0 && first + (ti << 4) + 16 <= ctx_len); \
+      ze_tree_shared_dpas_blk(q_reg, bk, whole, ok, &rm, &rl, o);                             \
+    }                                                                                         \
+  }                                                                                           \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  if (lane == 0) { vstore8(rm, 0, sm.e.m[part][loc]); vstore8(rl, 0, sm.e.l[part][loc]); }        \
+  if (part > 0) {                                                                             \
+    _Pragma("unroll")                                                                         \
+    for (int c = 0; c < 8; ++c) {                                                             \
+      float8 a = o[c];                                                                        \
+      float av[8] = {a.s0, a.s1, a.s2, a.s3, a.s4, a.s5, a.s6, a.s7};                         \
+      _Pragma("unroll")                                                                       \
+      for (int r = 0; r < 8; ++r) intel_sub_group_block_write((__local uint*)&sm.e.o[part - 1][loc][r][c << 4], as_uint(av[r])); \
+    }                                                                                         \
+  }                                                                                           \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  if (part > 0) return;                                                                       \
+  __attribute__((opencl_unroll_hint(1)))                                                      \
+  for (int r = 0; r < 8; ++r) {                                                               \
+    if (row0 + r >= B_blk) break;                                                             \
+    float nm = -1e30f, den = 0.0f, w[4];                                                      \
+    _Pragma("unroll")                                                                         \
+    for (int s = 0; s < 4; ++s) nm = fmax(nm, sm.e.m[s][loc][r]);                               \
+    _Pragma("unroll")                                                                         \
+    for (int s = 0; s < 4; ++s) { float l = sm.e.l[s][loc][r]; w[s] = (l > 0.0f) ? native_exp2(sm.e.m[s][loc][r] - nm) : 0.0f; den += l * w[s]; } \
+    float inv = (den > 0.0f) ? (1.0f / den) : 0.0f, v[8];                                     \
+    __local float* o1 = sm.e.o[0][loc][r];                                                      \
+    __local const float* o2 = sm.e.o[1][loc][r];                                                \
+    __local const float* o3 = sm.e.o[2][loc][r];                                                \
+    _Pragma("unroll")                                                                         \
+    for (int c = 0; c < 8; ++c) {                                                             \
+      float8 a = o[c];                                                                        \
+      float mine = (r == 0) ? a.s0 : (r == 1) ? a.s1 : (r == 2) ? a.s2 : (r == 3) ? a.s3 : (r == 4) ? a.s4 : (r == 5) ? a.s5 : (r == 6) ? a.s6 : a.s7; \
+      int at = (c << 4) + lane;                                                               \
+      o1[at] = (mine * w[0] + o1[at] * w[1] + o2[at] * w[2] + o3[at] * w[3]) * inv;           \
+    }                                                                                         \
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                   \
+    vstore8(vload8(lane, o1), 0, v);                                                          \
+    ze_tq4_inv_fwht128_sg16(v, lane);                                                         \
+    size_t oi = (size_t)(b * B_blk + row0 + r) * (size_t)qdim + (size_t)qh * 128u + (size_t)(lane << 3); \
+    _Pragma("unroll")                                                                         \
+    for (int i = 0; i < 8; ++i) {                                                             \
+      out_f32[oi + i] = v[i];                                                                 \
+      if (out_f16) out_f16[oi + i] = ze_f32_to_f16(v[i]);                                     \
+    }                                                                                         \
+  }                                                                                           \
+}
+DEFINE_ZE_DF_SHARED(k_muse_dflash_bidir_attn_shared_tq4, 2)
+DEFINE_ZE_DF_SHARED(k_muse_dflash_bidir_attn_shared8_tq4, 1)
+
 #endif

@@ -92,6 +92,16 @@ __device__ __forceinline__ void wait_lds() noexcept {
 #endif
 }
 
+// The group's barrier for what it shares: it waits for shared memory only. __syncthreads() also waits for every read from
+// the card's memory, and so for what was fetched ahead.
+__device__ __forceinline__ __attribute__((convergent)) void lds_barrier() noexcept {
+#if ANNUL_AMD_GFX12
+  asm volatile("s_wait_dscnt 0\n\ts_barrier_signal -1\n\ts_barrier_wait 0xffff" ::: "memory");
+#else
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ f32_vec8_t wmma_f32_16x16x16_f16(
     fp16_vec16_t a, fp16_vec16_t b, f32_vec8_t c) noexcept {
 #if ANNUL_AMD_GFX12

@@ -209,6 +209,34 @@ inline constexpr int32_t clamp_verify_bucket_to_batch(
   return (raw < max_batch) ? raw : max_batch;
 }
 
+// Workgroups per piece that stay busy for a whole piece when `streams` walks of unlike depth share a batch, each
+// launching `groups_per_stream`. Equal walks keep them all busy; one long walk among short ones keeps only its own.
+// Steps by halves so few distinct piece counts, and cached command lists, result.
+[[nodiscard]] inline constexpr int32_t lookback_walk_groups(
+    int32_t groups_per_stream, int32_t streams, int64_t sum_depth, int64_t longest_depth) noexcept {
+  int32_t g = groups_per_stream * (streams > 1 ? streams : 1);
+  if (streams <= 1 || longest_depth <= 0) return g;
+  while (g > groups_per_stream && 10 * g * longest_depth > 11 * groups_per_stream * sum_depth) {
+    g = ((g + 1) / 2 > groups_per_stream) ? (g + 1) / 2 : groups_per_stream;
+  }
+  return g;
+}
+
+// Pieces to cut a long look-back into, when each piece launches `wgs_per_piece` workgroups on a card that holds
+// `card_wgs` at once: as many as fit in one round, or more rounds only when the fill improves by a tenth. Every
+// piece is one more partial for the reduce to read.
+[[nodiscard]] inline constexpr int32_t lookback_pieces(
+    int32_t wgs_per_piece, int32_t card_wgs, int32_t max_pieces) noexcept {
+  if (wgs_per_piece <= 0 || card_wgs <= 0 || max_pieces <= 1) return 1;
+  const auto rounds = [&](int32_t p) { return (wgs_per_piece * p + card_wgs - 1) / card_wgs; };
+  int32_t best = card_wgs / wgs_per_piece;
+  best = (best < 1) ? 1 : (best > max_pieces ? max_pieces : best);
+  for (int32_t p = best + 1; p <= max_pieces; ++p) {
+    if (10 * rounds(p) * best <= 9 * rounds(best) * p) best = p;
+  }
+  return best;
+}
+
 struct BatchedTreeLayout {
   int32_t per_stream_nodes = 0;  // V_b per stream (multiple of 8 when >=8, 4 when 4..7, or 2..3)
   int32_t total_rows = 0;        // M = C * per_stream_nodes (<= target_bucket <= kMuseMaxVerifyRows)
@@ -246,6 +274,125 @@ inline constexpr BatchedTreeLayout plan_batched_tree_layout(
   out.total_rows = n_streams * v;
   out.bucket = verify_bucket_for_nodes(out.total_rows);
   return out;
+}
+
+// Resolves the DFlash-2 draft block for one tree-decode step. The compact
+// --dflash-draft-block clamp only applies to narrow verify buckets (V_b < 16):
+// a wide bucket already pays for full tree depth, so the option is ignored
+// there and B_blk is exactly what it would be with the option at 0. C == 1
+// never compacts. The use_pack_lm branch keeps its own option == 0 default.
+inline constexpr int32_t dflash2_effective_draft_block(
+    int32_t n_streams, int32_t per_stream_nodes, int32_t block_size_full,
+    int32_t draft_block, bool use_pack_lm) noexcept {
+  if (n_streams <= 1) return block_size_full;
+  const int32_t max_eff_blk =
+      std::clamp<int32_t>(std::min(block_size_full, per_stream_nodes), 2, block_size_full);
+  if (draft_block <= 0 || per_stream_nodes >= 16) return use_pack_lm ? max_eff_blk : block_size_full;
+  return use_pack_lm ? std::clamp<int32_t>(std::min(draft_block, max_eff_blk), 2, block_size_full)
+                     : std::clamp<int32_t>(draft_block, 2, max_eff_blk);
+}
+
+// Total FlashDecoding Split-K partial workspace slots (`M * n_splits <= slots`).
+// Capped at 2048 slots on GPU builds (32.5 MiB for 32 heads x 128 dim): covers M<=32 up to
+// 64 splits, M=64 up to 32 splits, M=128 up to 16 splits, and M=256 up to 8 splits without
+// bloating VRAM when verify_kv_splits == 64.
+inline constexpr int32_t flash_verify_split_slots(
+    int32_t base_split_slots,
+    int32_t verify_kv_splits) noexcept {
+  if (verify_kv_splits <= 4) return base_split_slots;
+  const int32_t cap = (verify_kv_splits < 16) ? (128 * verify_kv_splits) : 2048;
+  return (base_split_slots > cap) ? base_split_slots : cap;
+}
+
+// How many pieces to cut a look-back into so that every compute unit gets the same number of workgroups. One piece is
+// `n_kv_heads * row_groups` groups. Uneven, the whole card waits for its fullest units: gfx1151's 40 at eight pieces had 64
+// groups, two on 24 units and one on 16, and the long look-back took 866 us; at ten pieces, two everywhere, 709.
+// `groups_a_unit` is how many each unit should get, or a multiple of it. 0 when no count of at least `at_least` divides evenly.
+inline constexpr int32_t splits_that_fill(
+    int32_t compute_units, int32_t groups_a_unit, int32_t n_kv_heads, int32_t row_groups, int32_t at_least) noexcept {
+  const int32_t a_piece = n_kv_heads * row_groups;
+  if (compute_units <= 0 || groups_a_unit <= 0 || a_piece <= 0) return 0;
+  for (int32_t each = groups_a_unit; each <= 4 * groups_a_unit; each += groups_a_unit) {
+    const int32_t groups = compute_units * each;
+    if (groups % a_piece == 0 && groups / a_piece >= at_least) return groups / a_piece;
+  }
+  return 0;
+}
+
+struct FullTreeSplitParams {
+  int32_t M = 1;                  // total rows in this verify/tree batch
+  int32_t stream_rows = 1;        // rows belonging to the longest walk (== M solo, per_stream_rows batched)
+  int32_t wg_stride = 8;          // query rows per workgroup (<= 8)
+  int32_t n_kv_heads = 2;         // KV heads (gridDim.x)
+  int32_t max_possible_seq = 0;   // longest walk's KV length
+  int32_t base_splits = 1;        // n_splits_launch floor (never drop below this)
+  int32_t verify_kv_splits = 64;  // hard split ceiling (<= 64, matching s_m[64] in reduce_gate_meta)
+  int32_t workspace_slots = 2048; // flash_verify_split_slots (guarantees M * result <= workspace_slots)
+  int32_t compute_units = 0;      // GPU CUs/SMs/Xe-cores from driver topology (0 => fallback 40)
+  int32_t wgs_per_cu = 1;         // resident WGs/CU (2 on AQL when kernel VGPR <= 192, else 1)
+  bool even_fill = false;         // 32 to 64 rows: only counts that load every unit alike (measured on AQL alone)
+};
+
+// Full-attention shared-tree Split-K count (`swa_win == 0`) for every M=1..kMuseMaxVerifyRows.
+// Sizes splits from driver topology (2 full waves of the longest walk across resident CU slots)
+// balanced against k_muse_gqa16_flash_reduce_gate_meta partial traffic (min_toks = max(2048, M*64)),
+// quantized to powers of 2 plus exact cu_cap to keep graph cache buckets compact.
+// Guarantees `result >= legacy floor` and `result * M <= workspace_slots`.
+inline constexpr int32_t compute_full_tree_verify_n_splits(
+    const FullTreeSplitParams& p) noexcept {
+  if (p.M <= 0 || p.M > kMuseMaxVerifyRows || p.verify_kv_splits <= 4 || p.max_possible_seq < 8192) {
+    return p.base_splits;
+  }
+  const int32_t ws_cap = (p.workspace_slots > 0) ? (p.workspace_slots / p.M) : 1;
+  int32_t max_safe = (p.verify_kv_splits < ws_cap) ? p.verify_kv_splits : ws_cap;
+  if (max_safe < 1) max_safe = 1;
+
+  // Never drop below legacy M<=64 split counts.
+  int32_t floor_splits = p.base_splits;
+  if (p.M <= 32) {
+    const int32_t legacy = (p.max_possible_seq >= 32768) ? 16 : 8;
+    if (legacy > floor_splits) floor_splits = legacy;
+  } else if (p.M <= 64 && p.max_possible_seq >= 16384) {
+    if (8 > floor_splits) floor_splits = 8;
+  }
+  if (floor_splits > max_safe) floor_splits = max_safe;
+
+  // Resident WG slots from driver topology and kernel occupancy; longest walk sets straggler WGs.
+  const int32_t cus = (p.compute_units > 0) ? p.compute_units : 40;
+  const int32_t occ = (p.wgs_per_cu > 0) ? p.wgs_per_cu : 1;
+  const int32_t resident_slots = cus * occ;
+  const int32_t stride = (p.wg_stride > 0) ? p.wg_stride : 8;
+  const int32_t s_rows = (p.stream_rows > 0 && p.stream_rows <= p.M) ? p.stream_rows : p.M;
+  const int32_t stream_gy = (s_rows + stride - 1) / stride;
+  const int32_t n_kv = (p.n_kv_heads > 0) ? p.n_kv_heads : 2;
+  const int32_t stream_groups = n_kv * stream_gy;
+  int32_t cu_cap = (2 * resident_slots) / stream_groups;
+  if (cu_cap < 1) cu_cap = 1;
+  if (cu_cap > p.verify_kv_splits) cu_cap = p.verify_kv_splits;
+
+  // Balance split-K parallelism against reduce_gate_meta partial bytes (proportional to M * splits):
+  // 2048 tokens/split at M<=32 (32k->16, 100k->40 on 40-CU 2-WG/CU Strix); M*64 for M>32 keeps
+  // reduce traffic <=8 MiB below 32k, <=16 MiB at 64k, and <=32 MiB at 128k+ stragglers.
+  const int32_t min_toks_per_split = (p.M * 64 > 2048) ? (p.M * 64) : 2048;
+  const int32_t by_len = p.max_possible_seq / min_toks_per_split;
+  const int32_t raw = (by_len < cu_cap) ? by_len : cu_cap;
+
+  // Quantize to powers of 2 (plus exact cu_cap when <= max_safe) so graph cache buckets stay compact.
+  int32_t want = 1;
+  if (cu_cap <= max_safe && raw >= cu_cap) {
+    want = cu_cap;
+  } else if (raw >= 2) {
+    want = 2;
+    while (want * 2 <= raw && want * 2 <= max_safe) want *= 2;
+  }
+  if (want > max_safe) want = max_safe;
+  if (p.even_fill && p.M >= 32 && p.M <= 64) {
+    // From 16k words a unit is given all the groups it can hold, before that one. A longer walk doubles the count.
+    int32_t even = splits_that_fill(cus, (p.max_possible_seq >= 16384) ? occ : 1, n_kv, (p.M + stride - 1) / stride, 8);
+    while (even > 0 && even * 2 <= raw && even * 2 <= max_safe) even *= 2;
+    if (even >= p.base_splits && even > 0 && even <= max_safe) return even;
+  }
+  return (want > floor_splits) ? want : floor_splits;
 }
 
 // ---------------------------------------------------------------------------
