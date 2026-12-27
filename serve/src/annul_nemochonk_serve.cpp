@@ -2561,6 +2561,7 @@ class NanoScheduler {
           << ",\"gdp_resident_bytes\":" << s.gdp_resident
           << ",\"checkpoint_bytes\":" << s.checkpoint_bytes
           << ",\"ckpt_pos\":" << s.ckpt_pos
+          << ",\"drafter_rows\":" << s.drafter_rows
           << ",\"idle_s\":" << std::fixed << std::setprecision(1) << s.idle_s
           << ",\"cache_hits\":" << s.cache_hits
           << ",\"total_requests\":" << s.total_requests << "}";
@@ -2671,6 +2672,7 @@ class NanoScheduler {
     size_t gdp_resident{0};
     size_t checkpoint_bytes{0};
     size_t ckpt_pos{0};
+    int32_t drafter_rows{0};  // look-back rows the next draft of this slot can read
     double idle_s{0.0};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -2731,6 +2733,7 @@ class NanoScheduler {
       ss.gdp_resident = engine_.slot_gdp_resident_bytes(ss.id);
       ss.checkpoint_bytes = engine_.slot_checkpoint_bytes(ss.id);
       ss.ckpt_pos = s.ckpt_tokens.size();
+      ss.drafter_rows = engine_.mtp_lookback_rows(ss.id);
       ss.idle_s = ss.busy ? 0.0 : std::chrono::duration<double>(now - s.last_active).count();
       ss.cache_hits = s.cache_hits;
       ss.total_requests = s.total_requests;
@@ -3514,6 +3517,7 @@ class NanoScheduler {
         const size_t rem = s.req->prompt_tokens.size() - s.prefill_off;
         const size_t chunk = std::min<size_t>(rem, static_cast<size_t>(opts_.prefill_chunk));
         const bool is_last = (s.prefill_off + chunk == s.req->prompt_tokens.size());
+        engine_.expect_prompt_end(sid, static_cast<int32_t>(s.req->prompt_tokens.size()), opts_.warm_mtp);
         std::span<const int32_t> cspan(s.req->prompt_tokens.data() + s.prefill_off, chunk);
         std::vector<int32_t> c_vrows;
         std::vector<float> c_vembeds;
@@ -3534,7 +3538,6 @@ class NanoScheduler {
           const bool whole_page = (chunk == 0);
           std::vector<float> logits;
           int32_t first_tok = 0;
-          const bool want_warm_mtp = engine_.has_mtp() && opts_.mtp_depth > 0 && opts_.warm_mtp && !need_logits;
           const auto t_pp0 = std::chrono::steady_clock::now();
           bool ok = true;
           if (whole_page) {
@@ -3542,13 +3545,13 @@ class NanoScheduler {
             first_tok = s.ckpt_first_tok;
           } else {
             ok = (c_vview.n_rows > 0)
-                     ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
-                     : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+                     ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, opts_.warm_mtp, gerr)
+                     : engine_.prefill(cspan, first_tok, &logits, opts_.warm_mtp, gerr);
             if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
               gerr.clear();
               ok = (c_vview.n_rows > 0)
-                       ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, want_warm_mtp, gerr)
-                       : engine_.prefill(cspan, first_tok, &logits, want_warm_mtp, gerr);
+                       ? engine_.prefill_multimodal(cspan, c_vview, first_tok, &logits, opts_.warm_mtp, gerr)
+                       : engine_.prefill(cspan, first_tok, &logits, opts_.warm_mtp, gerr);
             }
           }
           const double pp_ms = std::chrono::duration<double, std::milli>(
@@ -5359,6 +5362,7 @@ int main(int argc, char** argv) {
   init_opts.max_batch = opts.max_batch;
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
+  init_opts.mtp_lookback = opts.mtp_depth > 0;
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.kv_blendq = opts.kv_blendq;

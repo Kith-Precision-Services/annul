@@ -66,6 +66,26 @@ void test_a_dropped_page_is_cold(NanoScheduler& sched, const SamplingParams& sp,
   std::printf("[PASS] a full pool drops the oldest page, and the slot starts clean\n");
 }
 
+// With sampling on, as every caller asks, the drafter still gets the prompt it drafts after.
+void test_the_drafter_reads_a_sampled_prompt(
+    NanoScheduler& sched, kps::keel::NemoChonkAqlEngine& engine, SamplingParams sp, int32_t first) {
+  std::vector<int32_t> prompt{first};
+  for (int32_t i = 1; i < 21; ++i) prompt.push_back((i * 13 + 5) % 60);
+  sp.max_tokens = 1;
+  const auto req = sched.submit(prompt, sp, {});
+  {
+    std::unique_lock<std::mutex> lk(req->mu);
+    req->cv.wait(lk, [&] { return req->done || req->failed; });
+  }
+  assert(!req->failed);
+  int32_t rows = -1;
+  for (int32_t i = 0; i < engine.max_slots(); ++i) {
+    if (engine.slot_pos(i) == static_cast<int32_t>(prompt.size())) rows = engine.mtp_lookback_rows(i);
+  }
+  assert(rows == static_cast<int32_t>(prompt.size()) - 1);
+  std::printf("[PASS] a sampled request gives the drafter its prompt (%d rows, read in pieces)\n", rows);
+}
+
 }  // namespace
 
 int main() {
@@ -93,6 +113,7 @@ int main() {
   CliOptions opts{};
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
+  opts.prefill_chunk = 8;
   NanoScheduler sched(engine, tok, opts);
 
   SamplingParams greedy{};
@@ -104,5 +125,6 @@ int main() {
   test_same_request_again(sched, greedy, 3, "greedy");
   test_same_request_again(sched, seeded, 4, "sampled, one seed");
   test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
+  test_the_drafter_reads_a_sampled_prompt(sched, engine, seeded, 60);
   return 0;
 }

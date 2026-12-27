@@ -294,7 +294,8 @@ struct NemoChonkInitOptions {
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_slots = 1;
-  int32_t warm_mtp_max_tokens = 32;
+  int32_t warm_mtp_max_tokens = 32;  // Prompt places whose look-back rows the MTP drafter gets (window: dsa_topk)
+  bool mtp_lookback = true;          // Keep the drafter's look-back filled; false when MTP never drafts
   bool elastic_kv = true;
   tq_kv::VellumKvQuantMode kv_quant{tq_kv::VellumKvQuantMode::TQ4};
   std::string kv_blendq = "off";  // Mixed-precision KV: off|idx-f16|edges|early|balanced|attn:<list>
@@ -322,8 +323,43 @@ struct VisionScatterView {
   int32_t n_rows = 0;
 };
 
+// The look-back rows of the MTP drafter that were written from the conversation in the slot: one unbroken
+// range [start, end). A draft step reads back only while the range reaches its own place, so a row that
+// nobody wrote, or that belongs to words taken back, is never read.
+struct MtpLookback {
+  int32_t start = 0;
+  int32_t end = 0;
+
+  [[nodiscard]] bool holds(int32_t pos) const noexcept { return pos >= start && pos < end; }
+  // A row not joined to the range starts it again; a row inside it ends it there, what followed is void.
+  void wrote(int32_t pos) noexcept {
+    if (pos < start || pos > end) start = pos;
+    end = pos + 1;
+  }
+  void cut(int32_t pos) noexcept {
+    end = std::min(end, std::max(0, pos));
+    start = std::min(start, end);
+  }
+  // First row a step at m_pos reads: at most `window` rows, its own included.
+  [[nodiscard]] int32_t first(int32_t m_pos, int32_t window) const noexcept {
+    return std::max(holds(m_pos) ? start : m_pos, m_pos + 1 - window);
+  }
+};
+
 class NemoChonkAqlEngine {
  public:
+  // The state of one slot in whichever backend is built; null when there is no such slot.
+  [[nodiscard]] auto* slot_state(int32_t slot) noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    auto& all = slots_;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    auto& all = mslots_;
+#else
+    auto& all = host_slots_;
+#endif
+    return (slot >= 0 && static_cast<size_t>(slot) < all.size()) ? &all[static_cast<size_t>(slot)] : nullptr;
+  }
+
   NemoChonkAqlEngine() = default;
   ~NemoChonkAqlEngine() { shutdown(); }
 
@@ -503,20 +539,23 @@ class NemoChonkAqlEngine {
     }
 #endif
   }
+  // Forgets the drafter's look-back; rows count again from place p.
   void set_active_mtp_valid_start(int32_t p) noexcept {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (!slots_.empty() && active_slot_ >= 0 && static_cast<size_t>(active_slot_) < slots_.size()) {
-      slots_[static_cast<size_t>(active_slot_)].mtp_valid_start = p;
+    if (auto* sl = slot_state(active_slot_)) sl->mtp_rows = MtpLookback{p, p};
+  }
+  // How many rows the next draft step of this slot can read besides its own.
+  [[nodiscard]] int32_t mtp_lookback_rows(int32_t slot) noexcept {
+    const auto* sl = slot_state(slot);
+    return (sl && sl->mtp_rows.end == sl->cur_pos - 1)
+               ? std::min(sl->mtp_rows.end - sl->mtp_rows.start, arch_.dsa_topk - 1)
+               : 0;
+  }
+  // The prompt of this slot will end at `prompt_end`. Its last warm_mtp_max_tokens places get look-back rows,
+  // in whatever chunks it is read; the places before them are skipped. warm=false: no row for the prompt.
+  void expect_prompt_end(int32_t slot, int32_t prompt_end, bool warm) noexcept {
+    if (auto* sl = slot_state(slot)) {
+      sl->mtp_feed_from = std::max(0, prompt_end - 1 - (warm ? std::max(0, opts_.warm_mtp_max_tokens) : 0));
     }
-#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    if (!mslots_.empty() && active_slot_ >= 0 && static_cast<size_t>(active_slot_) < mslots_.size()) {
-      mslots_[static_cast<size_t>(active_slot_)].mtp_valid_start = p;
-    }
-#else
-    if (!host_slots_.empty() && active_slot_ >= 0 && static_cast<size_t>(active_slot_) < host_slots_.size()) {
-      host_slots_[static_cast<size_t>(active_slot_)].mtp_valid_start = p;
-    }
-#endif
   }
   [[nodiscard]] int32_t active_mtp_pos_public() const noexcept { return active_mtp_pos(); }
   void set_active_mtp_pos_public(int32_t p) noexcept { set_active_mtp_pos(p); }
@@ -650,6 +689,7 @@ class NemoChonkAqlEngine {
     std::memcpy(s.ckpt_conv.data(), s.gdp_conv_buf.cpu_ptr, s.gdp_conv_buf.size);
     s.ckpt_trunk_h = s.trunk_last_h;
     s.ckpt_pos = s.cur_pos;
+    s.ckpt_mtp_rows = s.mtp_rows;
     s.ckpt_valid = true;
     return true;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -663,6 +703,7 @@ class NemoChonkAqlEngine {
     std::memcpy(s.ckpt_conv.data(), s.gdp_conv_buf.host_ptr, s.gdp_conv_buf.size);
     s.ckpt_trunk_h = s.trunk_last_h;
     s.ckpt_pos = s.cur_pos;
+    s.ckpt_mtp_rows = s.mtp_rows;
     s.ckpt_valid = true;
     return true;
 #else
@@ -673,6 +714,7 @@ class NemoChonkAqlEngine {
     s.ckpt_conv = s.gdp_conv;
     s.ckpt_trunk_h = s.trunk_last_h;
     s.ckpt_pos = s.cur_pos;
+    s.ckpt_mtp_rows = s.mtp_rows;
     s.ckpt_valid = true;
     return true;
 #endif
@@ -693,7 +735,7 @@ class NemoChonkAqlEngine {
     s.trunk_last_h = s.ckpt_trunk_h;
     s.cur_pos = s.ckpt_pos;
     s.mtp_pos = std::max(0, s.ckpt_pos - 1);
-    s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    s.mtp_rows = s.ckpt_mtp_rows;  // later words only wrote rows from the saved place on
     out_pos = s.ckpt_pos;
     return true;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -709,7 +751,7 @@ class NemoChonkAqlEngine {
     s.trunk_last_h = s.ckpt_trunk_h;
     s.cur_pos = s.ckpt_pos;
     s.mtp_pos = std::max(0, s.ckpt_pos - 1);
-    s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    s.mtp_rows = s.ckpt_mtp_rows;  // later words only wrote rows from the saved place on
     out_pos = s.ckpt_pos;
     return true;
 #else
@@ -721,7 +763,7 @@ class NemoChonkAqlEngine {
     s.trunk_last_h = s.ckpt_trunk_h;
     s.cur_pos = s.ckpt_pos;
     s.mtp_pos = std::max(0, s.ckpt_pos - 1);
-    s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    s.mtp_rows = s.ckpt_mtp_rows;  // later words only wrote rows from the saved place on
     out_pos = s.ckpt_pos;
     return true;
 #endif
@@ -899,7 +941,8 @@ class NemoChonkAqlEngine {
     auto& s = slots_[static_cast<size_t>(slot)];
     s.cur_pos = 0;
     s.mtp_pos = 0;
-    s.mtp_valid_start = 0;
+    s.mtp_rows = {};
+    s.mtp_feed_from = 0;
     clear_slot_checkpoint(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
     std::fill(s.mtp_last_h.begin(), s.mtp_last_h.end(), 0.0f);
@@ -941,7 +984,8 @@ class NemoChonkAqlEngine {
     auto& s = mslots_[static_cast<size_t>(slot)];
     s.cur_pos = 0;
     s.mtp_pos = 0;
-    s.mtp_valid_start = 0;
+    s.mtp_rows = {};
+    s.mtp_feed_from = 0;
     clear_slot_checkpoint(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
     std::fill(s.mtp_last_h.begin(), s.mtp_last_h.end(), 0.0f);
@@ -968,7 +1012,8 @@ class NemoChonkAqlEngine {
     auto& s = host_slots_[static_cast<size_t>(slot)];
     s.cur_pos = 0;
     s.mtp_pos = 0;
-    s.mtp_valid_start = 0;
+    s.mtp_rows = {};
+    s.mtp_feed_from = 0;
     clear_slot_checkpoint(slot);
     for (auto& v : s.gdp_ssm) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : s.gdp_conv) std::fill(v.begin(), v.end(), 0.0f);
@@ -1102,8 +1147,8 @@ class NemoChonkAqlEngine {
   }
 
   // Convenience prefill: runs all prompt tokens through trunk, returns next greedy token
-  // (and optional full logits). If warm_mtp && has_mtp(), also populates blk.40's KV cache
-  // for up to the last `opts_.warm_mtp_max_tokens` prompt positions (fast TTFT at long ctx!).
+  // (and optional full logits). With warm_mtp the drafter gets look-back rows for the last
+  // `opts_.warm_mtp_max_tokens` places of the prompt that ends with these tokens.
   bool prefill(
       std::span<const int32_t> tokens,
       int32_t& out_next_tok,
@@ -1134,37 +1179,85 @@ class NemoChonkAqlEngine {
       err = "NemoChonk prefill requires at least 1 token";
       return false;
     }
-    const int32_t N = static_cast<int32_t>(tokens.size());
-    const int32_t base_m = active_mtp_pos();
-    std::vector<float> all_h;
+    expect_prompt_end(active_slot_, active_pos() + static_cast<int32_t>(tokens.size()), warm_mtp);
     std::vector<int32_t> argmax;
-    const bool need_h = (warm_mtp && has_mtp() && N > 1 && opts_.warm_mtp_max_tokens > 0);
-    if (!forward_trunk_impl(tokens, 1, argmax, out_last_logits, need_h ? &all_h : nullptr, err,
-                            nullptr, vis)) {
+    if (!forward_trunk_fed(tokens, vis, 1, argmax, out_last_logits, err)) return false;
+    out_next_tok = argmax[0];
+    return true;
+  }
+
+  // Look-back rows still to be written. Row m of blk.N is made from the token of place m+1 and the trunk's
+  // hidden state of place m, the same pair the drafter was trained on.
+  struct MtpRowFeed {
+    std::vector<int32_t> slot, pos, tok;
+    std::vector<float> h;  // [rows, dim]
+  };
+
+  // `toks` stand for good at places base.. of the slot; h[i] is the trunk's hidden state of place base+i and
+  // h_before that of place base-1. Gathers every row they complete that the look-back does not hold yet.
+  void gather_mtp_rows(MtpRowFeed& feed, int32_t slot, int32_t base, std::span<const int32_t> toks,
+                       const float* h, const float* h_before) {
+    const auto* sl = slot_state(slot);
+    if (!sl || !has_mtp() || !opts_.mtp_lookback) return;
+    const size_t D = static_cast<size_t>(arch_.dim);
+    for (size_t i = 0; i < toks.size(); ++i) {
+      const int32_t m = base - 1 + static_cast<int32_t>(i);
+      const float* src = (i == 0) ? h_before : h + (i - 1) * D;
+      if (m < sl->mtp_feed_from || sl->mtp_rows.holds(m) || !src) continue;
+      feed.slot.push_back(slot);
+      feed.pos.push_back(m);
+      feed.tok.push_back(toks[i]);
+      feed.h.insert(feed.h.end(), src, src + D);
+    }
+  }
+
+  bool write_mtp_rows(const MtpRowFeed& feed, std::string& err) {
+    if (feed.pos.empty()) return true;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (!write_mtp_rows_aql(feed, err)) return false;
+#else
+    const int32_t prev = active_slot_;
+    bool ok = true;
+    for (size_t i = 0; ok && i < feed.pos.size(); ++i) {
+      int32_t unused = 0;
+      select_slot(feed.slot[i]);
+      ok = forward_mtp_one_ext(feed.tok[i], feed.pos[i],
+                               feed.h.data() + i * static_cast<size_t>(arch_.dim),
+                               /*compute_logits=*/false, unused, err);
+    }
+    select_slot(prev);
+    if (!ok) return false;
+#endif
+    for (size_t i = 0; i < feed.pos.size(); ++i) slot_state(feed.slot[i])->mtp_rows.wrote(feed.pos[i]);
+    return true;
+  }
+
+  // One trunk pass over tokens that stand for good, with the look-back rows they complete.
+  bool forward_trunk_fed(
+      std::span<const int32_t> tokens,
+      const VisionScatterView* vis,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::string& err) {
+    auto* sl = slot_state(active_slot_);
+    const int32_t base = active_pos();
+    const int32_t N = static_cast<int32_t>(tokens.size());
+    const bool feed_on = sl && has_mtp() && opts_.mtp_lookback && base + N - 2 >= sl->mtp_feed_from;
+    std::vector<float> h_before, all_h;
+    if (feed_on) {
+      sl->mtp_rows.cut(base - 1);
+      if (base > 0) h_before = sl->trunk_last_h;
+    }
+    if (!forward_trunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits,
+                            (feed_on && N > 1) ? &all_h : nullptr, err, nullptr, vis)) {
       return false;
     }
-    out_next_tok = argmax[0];
-    if (need_h) {
-      const int32_t n_warm = std::min<int32_t>(N - 1, opts_.warm_mtp_max_tokens);
-      const int32_t start_p = (N - 1) - n_warm;
-      if (start_p > 0 || active_pos() == N) {
-        set_active_mtp_valid_start(base_m + start_p);
-      }
-      const int32_t D = arch_.dim;
-      for (int32_t p = start_p; p + 1 < N; ++p) {
-        int32_t dummy_tok = 0;
-        if (!forward_mtp_one_ext(tokens[static_cast<size_t>(p + 1)], base_m + p,
-                                 all_h.data() + static_cast<size_t>(p) * D,
-                                 /*compute_logits=*/false, dummy_tok, err)) {
-          return false;
-        }
-      }
-      set_active_mtp_pos(active_pos() - 1);
-    } else {
-      set_active_mtp_valid_start(std::max(0, active_pos() - 1));
-      set_active_mtp_pos(std::max(0, active_pos() - 1));
-    }
-    return true;
+    set_active_mtp_pos(std::max(0, active_pos() - 1));
+    if (!feed_on) return true;
+    MtpRowFeed feed;
+    gather_mtp_rows(feed, active_slot_, base, tokens, all_h.data(), h_before.empty() ? nullptr : h_before.data());
+    return write_mtp_rows(feed, err);
   }
 
   // Run M tokens through the 40-block trunk starting at cur_pos_, updating KV & GDP state.
@@ -1176,8 +1269,7 @@ class NemoChonkAqlEngine {
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_last_logits,
       std::string& err) {
-    return forward_trunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, nullptr, err,
-                              nullptr, nullptr);
+    return forward_trunk_fed(tokens, nullptr, n_logit_rows, out_argmax, out_last_logits, err);
   }
 
   bool forward_trunk_multimodal(
@@ -1187,8 +1279,7 @@ class NemoChonkAqlEngine {
       std::vector<int32_t>& out_argmax,
       std::vector<float>* out_last_logits,
       std::string& err) {
-    return forward_trunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, nullptr, err,
-                              nullptr, &vis);
+    return forward_trunk_fed(tokens, &vis, n_logit_rows, out_argmax, out_last_logits, err);
   }
 
   static void slice_vision_scatter(
@@ -3928,6 +4019,7 @@ class NemoChonkAqlEngine {
 
   static constexpr size_t kMaxIdxScoresBytes = 64ull << 20;  // cap lazy indexer scores at 64 MiB even at 1M ctx
   static constexpr int32_t kMaxTopkTileRows = 128;
+  static constexpr size_t kMtpFeedRows = 256;  // Look-back rows written in one burst, at most
 
   struct BakedTrunkPlan {
     bool valid = false;
@@ -3968,7 +4060,8 @@ class NemoChonkAqlEngine {
   struct SlotState {
     int32_t cur_pos = 0;
     int32_t mtp_pos = 0;
-    int32_t mtp_valid_start = 0;
+    MtpLookback mtp_rows{};
+    int32_t mtp_feed_from = 0;  // Places before this one get no look-back row
     std::vector<float> trunk_last_h;
     std::vector<float> mtp_last_h;
     catalyst::KfdBuffer gdp_ssm_buf{};
@@ -3984,6 +4077,7 @@ class NemoChonkAqlEngine {
     size_t dsa_backed_pages = 0;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
+    MtpLookback ckpt_mtp_rows{};
     std::vector<uint8_t> ckpt_ssm;
     std::vector<uint8_t> ckpt_conv;
     std::vector<float> ckpt_trunk_h;
@@ -4965,11 +5059,12 @@ class NemoChonkAqlEngine {
     carve(multi_slots_ptr_cap_ * sizeof(int32_t), sc_.slot_sparse_seq_lens_off);
 
     // Last hidden state (for single & batched MTP) + MTP scratch + argmax IDs
-    carve(ns * D * sizeof(float), sc_.trunk_last_h_off);
+    mtp_feed_rows_cap_ = std::max<size_t>(ns, std::min<size_t>(M, kMtpFeedRows));
+    carve(mtp_feed_rows_cap_ * D * sizeof(float), sc_.trunk_last_h_off);
     carve(ns * D * sizeof(float), sc_.mtp_last_h_off);
     carve(D * sizeof(float), sc_.mtp_saved_h_off);
-    carve(ns * 2u * D * sizeof(float), sc_.mtp_cat_off);
-    carve(ns * D * sizeof(float), sc_.mtp_res_off);
+    carve(mtp_feed_rows_cap_ * 2u * D * sizeof(float), sc_.mtp_cat_off);
+    carve(mtp_feed_rows_cap_ * D * sizeof(float), sc_.mtp_res_off);
     carve(std::max<size_t>(M, multi_slots_ptr_cap_) * sizeof(int32_t), sc_.argmax_off);
     carve(static_cast<size_t>(kMaxVerifyW) * sizeof(int32_t), sc_.mtp_chain_toks_off);
     carve(sizeof(float), sc_.mtp_conf_stop_off);
@@ -7514,7 +7609,7 @@ class NemoChonkAqlEngine {
     uint64_t k_cache_va = 0, v_cache_va = 0;
     layer_kv_va(sl, db.dsa_idx, k_cache_va, v_cache_va);
     const size_t kv_rb = layer_kv_row_bytes(db.dsa_idx);
-    const int32_t win_start = std::max<int32_t>(sl.mtp_valid_start, m_pos + 1 - arch_.dsa_topk);
+    const int32_t win_start = sl.mtp_rows.first(m_pos, arch_.dsa_topk);
     const int32_t rel_mpos = m_pos - win_start;
     const uint64_t k_win_va = k_cache_va + static_cast<size_t>(win_start) * kv_rb;
     const uint64_t v_win_va = v_cache_va + static_cast<size_t>(win_start) * kv_rb;
@@ -7546,7 +7641,7 @@ class NemoChonkAqlEngine {
     const int32_t L = arch_.moe_latent_dim;
     const int32_t H_exp = arch_.expert_hidden_dim;
     const int32_t H_sh = db.ffn_up_shexp.rows;
-    const int32_t win_start = std::max<int32_t>(sl.mtp_valid_start, m_pos + 1 - arch_.dsa_topk);
+    const int32_t win_start = sl.mtp_rows.first(m_pos, arch_.dsa_topk);
     const int32_t rel_mpos = m_pos - win_start;
     const int32_t mtp_flash = (rel_mpos + 1 >= 256 && arch_.head_dim == 256 && arch_.n_heads <= 16) ? 1 : 0;
 
@@ -8130,6 +8225,7 @@ class NemoChonkAqlEngine {
     auto& sl = slots_[static_cast<size_t>(active_slot_)];
     if (!ensure_slot_gdp_backed(sl, err)) return false;
     if (!ensure_dsa_kv_backed(sl, m_pos + 1, err)) return false;
+    sl.mtp_rows.wrote(m_pos);
     const int32_t D = arch_.dim;
 
     const DevMatrix& head_w = (dev_output_w_q8_.kind == MatKind::Q8Soa ||
@@ -8139,7 +8235,7 @@ class NemoChonkAqlEngine {
     const bool use_d2t = (&head_w == &dev_output_w_q8_ && mtp_draft_vocab_active());
     const int32_t head_v = use_d2t ? head_w.rows : arch_.vocab_size;
 
-    const int32_t win_start = std::max<int32_t>(sl.mtp_valid_start, m_pos + 1 - arch_.dsa_topk);
+    const int32_t win_start = sl.mtp_rows.first(m_pos, arch_.dsa_topk);
     const int32_t rel_mpos = m_pos - win_start;
     const int32_t mtp_slot = from_trunk_h ? 1 : 0;
     const int32_t mtp_flash = (rel_mpos + 1 >= 256 && arch_.head_dim == 256 && arch_.n_heads <= 16) ? 1 : 0;
@@ -8236,6 +8332,7 @@ class NemoChonkAqlEngine {
     auto& sl = slots_[static_cast<size_t>(active_slot_)];
     if (!ensure_slot_gdp_backed(sl, err)) return false;
     if (!ensure_dsa_kv_backed(sl, m_pos0 + D_draft, err)) return false;
+    for (int32_t d = 0; d < D_draft; ++d) sl.mtp_rows.wrote(m_pos0 + d);
     const int32_t D = arch_.dim;
 
     const DevMatrix& head_w = (dev_output_w_q8_.kind == MatKind::Q8Soa ||
@@ -8252,7 +8349,7 @@ class NemoChonkAqlEngine {
     int32_t chain_flash = -1;
     for (int32_t d = 0; d < D_draft; ++d) {
       const int32_t mp = m_pos0 + d;
-      const int32_t ws = std::max<int32_t>(sl.mtp_valid_start, mp + 1 - arch_.dsa_topk);
+      const int32_t ws = sl.mtp_rows.first(mp, arch_.dsa_topk);
       const int32_t rmp = mp - ws;
       const int32_t mf = (rmp + 1 >= 256 && arch_.head_dim == 256 && arch_.n_heads <= 16) ? 1 : 0;
       if (chain_flash < 0) chain_flash = mf;
@@ -8369,6 +8466,123 @@ class NemoChonkAqlEngine {
   }
 
   // Batched multi-slot native MTP (blk.40) draft step: zero new kernels, reuses Q8_0 draft head + compacted FITQ2!
+  // Token and previous hidden state -> blk.N residual (mtp_res) and attention input (norm1), for B rows.
+  template <typename EmitImplFn>
+  bool emit_mtp_inputs_aql(EmitImplFn&& emit_impl, const DevBlock& db, int32_t B, uint64_t h_in_va,
+                           std::string& err) const {
+    const int32_t D = arch_.dim;
+    auto sc_va = [&](size_t off) -> uint64_t { return scratch_buf_.va + off; };
+    auto emit = [&](const catalyst::AqlKernelInfo* ki, uint32_t gx, uint32_t gy, uint32_t gz,
+                    uint16_t bx, uint16_t by, uint16_t bz, auto&& pack_fn) -> bool {
+      return emit_impl(ki, gx, gy, gz, bx, by, bz, true, pack_fn);
+    };
+    auto emit_lin = [&](const DevMatrix& mat, uint64_t xf, uint64_t xq, uint64_t xd, uint64_t xb, uint64_t y) -> bool {
+      return emit_linear_aql(emit_impl, mat, xf, xq, xd, xb, y, B, 0, true, err);
+    };
+    if (!emit(k_.embed_streams, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(dev_token_embd_, err) && kp.push_ptr(sc_va(sc_.tok_off), err) &&
+                 kp.push_ptr(sc_va(sc_.upd1_off), err) && kp.push<int32_t>(B, err) &&
+                 kp.push<int32_t>(D, err) && kp.push<int32_t>(1, err) && kp.push<int32_t>(embed_fmt_, err);
+        }) ||
+        !emit(k_.mtp_concat_norm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(sc_va(sc_.upd1_off), err) && kp.push_ptr(h_in_va, err) &&
+                 kp.push_ptr(db.nextn_enorm, err) && kp.push_ptr(db.nextn_hnorm, err) &&
+                 kp.push_ptr(sc_va(sc_.mtp_cat_off), err) && kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                 kp.push_ptr(sc_va(sc_.x_qd_off), err) && kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
+                 kp.push<int32_t>(B, err) && kp.push<int32_t>(D, err) && kp.push<float>(arch_.norm_eps, err);
+        }) ||
+        !emit_lin(db.nextn_eh_proj, sc_va(sc_.mtp_cat_off), sc_va(sc_.x_qs_off),
+                  sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.mtp_res_off)) ||
+        !emit(k_.rms_norm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(sc_va(sc_.mtp_res_off), err) && kp.push_ptr(0ull, err) &&
+                 kp.push_ptr(0ull, err) && kp.push_ptr(db.attn_norm, err) &&
+                 kp.push_ptr(sc_va(sc_.norm1_f32_off), err) && kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                 kp.push_ptr(sc_va(sc_.x_qd_off), err) && kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
+                 kp.push<int32_t>(B, err) && kp.push<int32_t>(D, err) && kp.push<float>(arch_.norm_eps, err);
+        })) {
+      return false;
+    }
+    return true;
+  }
+
+  // Writes the K/V rows of blk.N for many (slot, place) pairs in few bursts: no attention, MoE or head runs.
+  bool write_mtp_rows_aql(const MtpRowFeed& feed, std::string& err) {
+    const auto& db = dev_blocks_[static_cast<size_t>(arch_.n_blocks)];
+    const size_t D = static_cast<size_t>(arch_.dim);
+    const bool tq4 = layer_kv_is_tq4(db.dsa_idx);
+    const auto* kw_ki = tq4 ? k_.mqa_kv_write_slots_tq4 : k_.mqa_kv_write_slots;
+    const size_t total = feed.pos.size();
+    const size_t cap = std::min(mtp_feed_rows_cap_, multi_slots_ptr_cap_);
+    const auto hctx = kfd_->hidden_kernarg_context();
+    auto sc_va = [&](size_t off) -> uint64_t { return scratch_buf_.va + off; };
+    auto* tok_dst = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.tok_off);
+    auto* k_ptrs = reinterpret_cast<uint64_t*>(scratch_buf_.cpu_bytes() + sc_.slot_k_ptrs_off);
+    auto* v_ptrs = reinterpret_cast<uint64_t*>(scratch_buf_.cpu_bytes() + sc_.slot_v_ptrs_off);
+    auto* pos_dst = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.slot_pos_arr_off);
+    for (size_t off = 0; off < total; off += cap) {
+      const size_t n = std::min(cap, total - off);
+      const int32_t B = static_cast<int32_t>(n);
+      for (size_t i = 0; i < n; ++i) {
+        auto& ms = slots_[static_cast<size_t>(feed.slot[off + i])];
+        if (!ensure_dsa_kv_backed(ms, feed.pos[off + i] + 1, err)) return false;
+        tok_dst[i] = feed.tok[off + i];
+        pos_dst[i] = feed.pos[off + i];
+        layer_kv_va(ms, db.dsa_idx, k_ptrs[i], v_ptrs[i]);
+      }
+      std::memcpy(scratch_buf_.cpu_bytes() + sc_.trunk_last_h_off, feed.h.data() + off * D, n * D * sizeof(float));
+      std::atomic_thread_fence(std::memory_order_release);
+
+      size_t ka_off = 0;
+      std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+      pkts.reserve(16);
+      auto emit_impl = [&](const catalyst::AqlKernelInfo* ki, uint32_t gx, uint32_t gy, uint32_t gz,
+                           uint16_t bx, uint16_t by, uint16_t bz, bool barrier, auto&& pack_fn) -> bool {
+        ka_off = align_up(ka_off, std::max<size_t>(16u, ki->kernarg_segment_align));
+        catalyst::KernargPacker kp(
+            *ki, std::span<uint8_t>(kernarg_buf_.cpu_bytes() + ka_off, ki->kernarg_segment_size));
+        if (!pack_fn(kp) || !kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
+        catalyst::AqlKernelDispatchPacket pkt{};
+        if (!kfd_->make_dispatch_packet(hsaco_, *ki, kernarg_buf_.va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
+          return false;
+        }
+        if (!barrier) {
+          pkt.header = catalyst::make_aql_header(
+              catalyst::kAqlPacketTypeKernelDispatch, false,
+              catalyst::kAqlFenceScopeAgent, catalyst::kAqlFenceScopeAgent);
+        }
+        pkts.push_back(pkt);
+        ka_off += ki->kernarg_segment_size;
+        return true;
+      };
+      auto emit_kv = [&](const DevMatrix& mat, uint64_t y_va, bool barrier) -> bool {
+        return emit_linear_aql(emit_impl, mat, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
+                               sc_va(sc_.x_bf16_off), y_va, B, 0, barrier, err);
+      };
+      auto emit_lora = [&](solospec::LoraTargetProj proj, uint64_t y_va, int32_t tmp_slot) -> bool {
+        return !mtp_lora_loaded_ ||
+               emit_lora_site_aql(mtp_lora_layer_.projs[static_cast<size_t>(proj)], sc_va(sc_.norm1_f32_off), y_va,
+                                  B, tmp_slot, true, emit_impl, sc_va, err);
+      };
+      if (!emit_mtp_inputs_aql(emit_impl, db, B, sc_va(sc_.trunk_last_h_off), err) ||
+          !emit_kv(db.attn_k, sc_va(sc_.k_off), true) ||
+          !emit_kv(db.attn_v, sc_va(sc_.v_off), false) ||
+          !emit_lora(solospec::LoraTargetProj::K, sc_va(sc_.k_off), 1) ||
+          !emit_lora(solospec::LoraTargetProj::V, sc_va(sc_.v_off), 2) ||
+          !emit_impl(kw_ki, static_cast<uint32_t>(B), 1, 1, tq4 ? 128u : 256u, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(sc_va(sc_.k_off), err) && kp.push_ptr(sc_va(sc_.v_off), err) &&
+                              kp.push_ptr(sc_va(sc_.slot_k_ptrs_off), err) &&
+                              kp.push_ptr(sc_va(sc_.slot_v_ptrs_off), err) &&
+                              kp.push_ptr(sc_va(sc_.slot_pos_arr_off), err) && kp.push<int32_t>(B, err);
+                     }) ||
+          !kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) {
+        return false;
+      }
+      std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    return true;
+  }
+
   bool forward_mtp_slots_aql(
       std::span<const int32_t> slot_ids,
       std::span<const int32_t> tokens,
@@ -8423,7 +8637,8 @@ class NemoChonkAqlEngine {
         return false;
       }
       if (!ensure_dsa_kv_backed(ms, mp + 1, err)) return false;
-      const int32_t win_start = std::max<int32_t>(ms.mtp_valid_start, mp + 1 - arch_.dsa_topk);
+      ms.mtp_rows.wrote(mp);
+      const int32_t win_start = ms.mtp_rows.first(mp, arch_.dsa_topk);
       const int32_t rp = mp - win_start;
       tok_dst[i] = tokens[static_cast<size_t>(i)];
       rel_pos[i] = rp;
@@ -8489,29 +8704,7 @@ class NemoChonkAqlEngine {
     };
 
     const uint64_t h_in_va = from_trunk_h ? sc_va(sc_.trunk_last_h_off) : sc_va(sc_.mtp_last_h_off);
-    if (!emit(k_.embed_streams, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
-          return kp.push_ptr(dev_token_embd_, err) && kp.push_ptr(sc_va(sc_.tok_off), err) &&
-                 kp.push_ptr(sc_va(sc_.upd1_off), err) && kp.push<int32_t>(B, err) &&
-                 kp.push<int32_t>(D, err) && kp.push<int32_t>(1, err) && kp.push<int32_t>(embed_fmt_, err);
-        }) ||
-        !emit(k_.mtp_concat_norm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
-          return kp.push_ptr(sc_va(sc_.upd1_off), err) && kp.push_ptr(h_in_va, err) &&
-                 kp.push_ptr(db.nextn_enorm, err) && kp.push_ptr(db.nextn_hnorm, err) &&
-                 kp.push_ptr(sc_va(sc_.mtp_cat_off), err) && kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
-                 kp.push_ptr(sc_va(sc_.x_qd_off), err) && kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
-                 kp.push<int32_t>(B, err) && kp.push<int32_t>(D, err) && kp.push<float>(arch_.norm_eps, err);
-        }) ||
-        !emit_lin(db.nextn_eh_proj, sc_va(sc_.mtp_cat_off), sc_va(sc_.x_qs_off),
-                  sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), sc_va(sc_.mtp_res_off)) ||
-        !emit(k_.rms_norm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
-          return kp.push_ptr(sc_va(sc_.mtp_res_off), err) && kp.push_ptr(0ull, err) &&
-                 kp.push_ptr(0ull, err) && kp.push_ptr(db.attn_norm, err) &&
-                 kp.push_ptr(sc_va(sc_.norm1_f32_off), err) && kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
-                 kp.push_ptr(sc_va(sc_.x_qd_off), err) && kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
-                 kp.push<int32_t>(B, err) && kp.push<int32_t>(D, err) && kp.push<float>(arch_.norm_eps, err);
-        })) {
-      return false;
-    }
+    if (!emit_mtp_inputs_aql(emit_impl, db, B, h_in_va, err)) return false;
     if (db.has_shortcut_moe) {
       if (!emit(k_.rms_norm, static_cast<uint32_t>(B), 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
             return kp.push_ptr(sc_va(sc_.mtp_res_off), err) && kp.push_ptr(0ull, err) &&
@@ -8964,7 +9157,7 @@ class NemoChonkAqlEngine {
     }
     sl.cur_pos = base_pos + n_keep;
     sl.mtp_pos = std::max(0, sl.cur_pos - 1);
-    sl.mtp_valid_start = std::max(0, sl.cur_pos - 1);
+    sl.mtp_rows = {};
     return true;
   }
 
@@ -10145,6 +10338,7 @@ class NemoChonkAqlEngine {
 
   size_t moe_act_bytes_ = 0;
   size_t multi_slots_ptr_cap_ = 0;
+  size_t mtp_feed_rows_cap_ = 0;
   int32_t slots_trace_cap_b_ = 0;
   int32_t slots_trace_cap_wm1_ = 0;
 
@@ -10998,7 +11192,8 @@ class NemoChonkAqlEngine {
   struct MetalSlotState {
     int32_t cur_pos = 0;
     int32_t mtp_pos = 0;
-    int32_t mtp_valid_start = 0;
+    MtpLookback mtp_rows{};
+    int32_t mtp_feed_from = 0;  // Places before this one get no look-back row
     std::vector<float> trunk_last_h;
     std::vector<float> mtp_last_h;
     catalyst_metal::MetalUmaAlloc gdp_ssm_buf{};
@@ -11008,6 +11203,7 @@ class NemoChonkAqlEngine {
     std::vector<catalyst_metal::MetalUmaAlloc> kv_chunks;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
+    MtpLookback ckpt_mtp_rows{};
     std::vector<uint8_t> ckpt_ssm;
     std::vector<uint8_t> ckpt_conv;
     std::vector<float> ckpt_trunk_h;
@@ -12535,6 +12731,7 @@ class NemoChonkAqlEngine {
     auto& sl = mslots_[static_cast<size_t>(active_slot_)];
     if (!ensure_slot_gdp_backed_metal(sl, err)) return false;
     if (!ensure_dsa_kv_backed_metal(sl, m_pos + 1, err)) return false;
+    sl.mtp_rows.wrote(m_pos);
     const auto& db = dev_blocks_[static_cast<size_t>(arch_.n_blocks)];
     const int32_t D = arch_.dim;
     const int32_t L = arch_.moe_latent_dim;
@@ -12557,7 +12754,7 @@ class NemoChonkAqlEngine {
     }
     std::atomic_thread_fence(std::memory_order_release);
 
-    const int32_t win_start = std::max<int32_t>(sl.mtp_valid_start, m_pos + 1 - arch_.dsa_topk);
+    const int32_t win_start = sl.mtp_rows.first(m_pos, arch_.dsa_topk);
     const uint64_t h_in_va = from_trunk_h ? (m_scratch_buf_.gpu_addr + sc_.trunk_last_h_off)
                                           : (m_scratch_buf_.gpu_addr + sc_.mtp_last_h_off);
     auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
@@ -12823,7 +13020,7 @@ class NemoChonkAqlEngine {
     }
     sl.cur_pos = base_pos + n_keep;
     sl.mtp_pos = std::max(0, sl.cur_pos - 1);
-    sl.mtp_valid_start = std::max(0, sl.cur_pos - 1);
+    sl.mtp_rows = {};
     return true;
   }
 
@@ -13229,7 +13426,8 @@ class NemoChonkAqlEngine {
   struct HostSlotState {
     int32_t cur_pos = 0;
     int32_t mtp_pos = 0;
-    int32_t mtp_valid_start = 0;
+    MtpLookback mtp_rows{};
+    int32_t mtp_feed_from = 0;  // Places before this one get no look-back row
     std::vector<std::vector<float>> gdp_ssm, gdp_conv;
     std::vector<std::vector<float>> gdp_ssm_snap, gdp_conv_snap;
     std::vector<std::vector<std::vector<float>>> gdp_ssm_trace, gdp_conv_trace;
@@ -13237,6 +13435,7 @@ class NemoChonkAqlEngine {
     std::vector<float> trunk_last_h, mtp_last_h, tree_h_trace;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
+    MtpLookback ckpt_mtp_rows{};
     std::vector<std::vector<float>> ckpt_ssm, ckpt_conv;
     std::vector<float> ckpt_trunk_h;
   };
@@ -13252,7 +13451,7 @@ class NemoChonkAqlEngine {
     for (auto& sl : host_slots_) {
       sl.cur_pos = 0;
       sl.mtp_pos = 0;
-      sl.mtp_valid_start = 0;
+      sl.mtp_rows = {};
       sl.gdp_ssm.assign(static_cast<size_t>(n_gdp_layers_), std::vector<float>(ssm_elems, 0.0f));
       sl.gdp_conv.assign(static_cast<size_t>(n_gdp_layers_),
                          std::vector<float>(static_cast<size_t>(arch_.gdp_conv_k - 1) * conv_dim, 0.0f));
@@ -14033,7 +14232,7 @@ class NemoChonkAqlEngine {
     }
     sl.cur_pos = base_pos + n_keep;
     sl.mtp_pos = std::max(0, sl.cur_pos - 1);
-    sl.mtp_valid_start = std::max(0, sl.cur_pos - 1);
+    sl.mtp_rows = {};
     return true;
   }
 
@@ -14427,14 +14626,16 @@ class NemoChonkAqlEngine {
 
     std::vector<float> aout(static_cast<size_t>(nh) * hd, 0.0f);
     const float sc = 1.0f / std::sqrt(static_cast<float>(hd));
-    const int32_t slen = m_pos + 1;
+    sl.mtp_rows.wrote(m_pos);
+    const int32_t t0 = sl.mtp_rows.first(m_pos, arch_.dsa_topk);
+    const int32_t slen = m_pos + 1 - t0;
     for (int32_t h = 0; h < nh; ++h) {
       const float* qh = Q.data() + static_cast<size_t>(h) * hd;
       std::vector<float> scs(static_cast<size_t>(slen));
       float mx = -1e30f;
       for (int32_t t = 0; t < slen; ++t) {
         float d = 0.0f;
-        const float* kt = kc.data() + static_cast<size_t>(t) * hd;
+        const float* kt = kc.data() + static_cast<size_t>(t0 + t) * hd;
         for (int32_t i = 0; i < hd; ++i) d += qh[i] * kt[i];
         scs[t] = d * sc;
         mx = std::max(mx, scs[t]);
@@ -14444,7 +14645,7 @@ class NemoChonkAqlEngine {
       float* oh = aout.data() + static_cast<size_t>(h) * hd;
       for (int32_t t = 0; t < slen; ++t) {
         const float p = scs[t] / sm;
-        const float* vt = vc.data() + static_cast<size_t>(t) * hd;
+        const float* vt = vc.data() + static_cast<size_t>(t0 + t) * hd;
         for (int32_t i = 0; i < hd; ++i) oh[i] += p * vt[i];
       }
     }

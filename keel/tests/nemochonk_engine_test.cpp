@@ -1492,6 +1492,105 @@ void test_gate2_regressions(const char* hsaco_env) {
   std::printf("[PASS] Gate 2 regressions: extreme MXFP4 exponents, block-shared router (Ke=4,6,10), compact_kv_rows, sparse DSA SoloSpec draft, load_model() file lifetime\n");
 }
 
+// ---- What the drafter looks back on ----
+// The guesses after `seq` when the drafter holds a row for every place of it: what any other road must give.
+struct DrafterGuess {
+  std::vector<int32_t> toks;
+  std::vector<std::vector<float>> logits;
+};
+
+DrafterGuess guess_next(NemoChonkAqlEngine& eng, int32_t tok) {
+  DrafterGuess g;
+  std::string err;
+  assert(eng.draft_mtp_logits(tok, eng.active_pos(), 3, g.toks, g.logits, err));
+  assert(g.logits.size() == 3u);
+  return g;
+}
+
+DrafterGuess guess_with_all_rows(NemoChonkAqlEngine& eng, const std::vector<int32_t>& seq, int32_t tok) {
+  std::string err;
+  eng.reset_state();
+  int32_t unused = 0;
+  assert(eng.prefill(seq, unused, nullptr, /*warm_mtp=*/true, err));
+  assert(eng.mtp_lookback_rows(eng.active_slot()) == static_cast<int32_t>(seq.size()) - 1);
+  return guess_next(eng, tok);
+}
+
+float worst_diff(const DrafterGuess& a, const DrafterGuess& b) {
+  float w = 0.0f;
+  for (size_t d = 0; d < a.logits.size(); ++d) w = std::max(w, max_abs_diff_vec(a.logits[d], b.logits[d]));
+  return w;
+}
+
+NemoChonkInitOptions lookback_opts(int32_t max_batch, int32_t warm, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  auto o = make_test_init_opts(128, max_batch, 4, q, hsaco_env);
+  o.warm_mtp_max_tokens = warm;
+  return o;
+}
+
+// Row-by-row and batched kernels round differently; a missing or foreign row moves the guesses far more.
+constexpr float kSameGuess = 0.15f;
+
+void test_prompt_reaches_the_drafter(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    std::vector<int32_t> prompt;
+    for (int32_t i = 0; i < 30; ++i) prompt.push_back((i * 13 + 5) % 64);
+    const int32_t N = static_cast<int32_t>(prompt.size());
+    NemoChonkAqlEngine whole, parts, last8, blind;
+    assert(whole.init(lookback_opts(32, 128, q, hsaco_env), err) && whole.load_model_from_memory(shards, err));
+    assert(parts.init(lookback_opts(8, 128, q, hsaco_env), err) && parts.load_model_from_memory(shards, err));
+    assert(last8.init(lookback_opts(8, 8, q, hsaco_env), err) && last8.load_model_from_memory(shards, err));
+    assert(blind.init(lookback_opts(32, 0, q, hsaco_env), err) && blind.load_model_from_memory(shards, err));
+    const DrafterGuess want = guess_with_all_rows(whole, prompt, 17);
+
+    // Read in pieces, as a server reads: the pieces before the last bring their rows too.
+    auto read_in_pieces = [&](NemoChonkAqlEngine& eng) {
+      eng.expect_prompt_end(0, N, /*warm=*/true);
+      std::vector<int32_t> am;
+      int32_t off = 0;
+      for (; off + 8 < N; off += 8) {
+        assert(eng.forward_trunk(std::span<const int32_t>(prompt).subspan(static_cast<size_t>(off), 8), 0, am, nullptr, err));
+      }
+      int32_t unused = 0;
+      assert(eng.prefill(std::span<const int32_t>(prompt).subspan(static_cast<size_t>(off)), unused, nullptr, true, err));
+    };
+    read_in_pieces(parts);
+    assert(parts.mtp_lookback_rows(0) == N - 1);
+    const float same = worst_diff(guess_next(parts, 17), want);
+    assert(same < kSameGuess);
+    read_in_pieces(last8);
+    assert(last8.mtp_lookback_rows(0) == 8);
+
+    int32_t unused = 0;
+    assert(blind.prefill(prompt, unused, nullptr, true, err));
+    assert(blind.mtp_lookback_rows(0) == 0);
+    const float other = worst_diff(guess_next(blind, 17), want);
+    assert(other > 2.0f * kSameGuess);  // the rows matter, so the comparison above can fail
+    std::printf("[PASS] the drafter gets the prompt's rows, read whole or in pieces (diff %.1e; without them %.1e)\n",
+                same, other);
+
+    // A saved place comes back with its rows, whatever was written after it.
+    NemoChonkAqlEngine& eng = parts;
+    eng.reset_state();
+    read_in_pieces(eng);
+    assert(eng.save_slot_checkpoint(0));
+    for (int32_t t : {9, 33, 2, 50, 7}) {
+      std::vector<int32_t> am;
+      const int32_t one[1] = {t};
+      assert(eng.forward_trunk(one, 1, am, nullptr, err));
+    }
+    assert(eng.mtp_lookback_rows(0) == N + 5 - 1);
+    int32_t back = 0;
+    assert(eng.restore_slot_checkpoint(0, back) && back == N);
+    assert(eng.mtp_lookback_rows(0) == N - 1);
+    const float kept = worst_diff(guess_next(eng, 17), want);
+    assert(kept < kSameGuess);
+    std::printf("[PASS] a saved place comes back with the drafter's rows (diff %.1e)\n", kept);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1520,6 +1619,9 @@ int main() {
     return 0;
   }
 #endif
+  for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
+    test_prompt_reaches_the_drafter(shards, q, hsaco_env);
+  }
   std::string err;
   run_isolated([&]() {
     NemoChonkAqlEngine engine;
