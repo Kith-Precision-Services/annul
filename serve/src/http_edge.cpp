@@ -11,6 +11,7 @@
 // THE REFUSALS ARE THE DOCUMENTATION. Every unsupported feature is named in
 // the response. Chunked request framing is decoded under the same body bound
 // as Content-Length; ambiguous TE/CL, unknown codings and pipelining refuse.
+#include "kps/keel/annul_commit.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/vellum_hop_identity.hpp"
 #include "kps/serve/http_edge_diagnostics.hpp"
@@ -1329,8 +1330,12 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     }
     if (health_) {
       try {
-        const std::string custom = health_();
+        std::string custom = health_();
         if (!custom.empty()) {
+          if (const size_t end = custom.find_last_not_of(" \r\n\t"); end != std::string::npos && custom[end] == '}') {
+            const bool bare = custom.find_first_not_of(" \r\n\t", custom.find('{') + 1) == end;
+            custom.insert(end, std::string(bare ? "" : ",") + "\"commit\":\"" + std::string(keel::annul_commit()) + "\"");
+          }
           send_reply(200, custom);
           return;
         }
@@ -1345,7 +1350,7 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
       // The edge reports the note; it does not invent one. An absent note is reported as absent.
       body += ",\"note\":\"" + json_escape(health_note_) + "\"";
     }
-    body += "}";
+    body += ",\"commit\":\"" + std::string(keel::annul_commit()) + "\"}";
     send_reply(200, body);
     return;
   }
