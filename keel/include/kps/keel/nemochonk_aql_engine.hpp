@@ -369,6 +369,7 @@ class NemoChonkAqlEngine {
   [[nodiscard]] const NemoChonkArchConfig& arch() const noexcept { return arch_; }
   [[nodiscard]] int32_t max_slots() const noexcept { return std::max<int32_t>(1, opts_.max_slots); }
   [[nodiscard]] int32_t active_slot() const noexcept { return active_slot_; }
+  [[nodiscard]] int32_t max_batch() const noexcept { return opts_.max_batch; }
   [[nodiscard]] int32_t pos() const noexcept { return slot_pos(active_slot_); }
   [[nodiscard]] tq_kv::VellumKvQuantMode kv_quant_mode() const noexcept { return opts_.kv_quant; }
   [[nodiscard]] bool use_tq4_kv() const noexcept {
