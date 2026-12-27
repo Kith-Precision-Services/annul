@@ -856,7 +856,11 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
     std::printf("[PASS] BlendQ batched M=2/4/8 worst max_diff: balanced=%.6f vs fp16=%.6f\n",
                 bal_bat_md, fp16_bat_md);
 
-    // 3d. SoloSpec draft across mixed FP16 (blk.1) and TQ4 (blk.2) layers at base_pos > dsa_topk
+    std::printf("[PASS] BlendQ balanced: chunked-prefill, tree-compact, batched M=2/4/8 slots (FP16+TQ4)!\n");
+  });
+
+  // 3d. SoloSpec draft across mixed FP16 (blk.1) and TQ4 (blk.2) layers at base_pos > dsa_topk
+  run_isolated([&]() {
     NemoChonkAqlEngine eng_ss;
     load_eng(eng_ss, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 64, 2, /*enable_solospec=*/true);
     int32_t nxt_ss = -1;
@@ -885,8 +889,7 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
     assert(eng_ss.total_kv_resident_bytes() == 0);
     assert(eng_ss.total_gdp_resident_bytes() == 0);
     assert(eng_ss.idx_scores_bytes() == 0);
-
-    std::printf("[PASS] BlendQ balanced: chunked-prefill, tree-compact, batched M=2/4/8 slots, SoloSpec draft (FP16+TQ4), 0-byte leak!\n");
+    std::printf("[PASS] BlendQ balanced: SoloSpec draft, and no residue after it\n");
   });
 #endif
 }
@@ -3199,16 +3202,10 @@ int main() {
     std::fflush(stdout);
   });
 
-  // PR #201 lifts: 128/256 d2t hot-vocab Q4Soa draft head (raw + safetensors), linear mtp=4,
-  // confidence early-stop, and blk_mtp_override_v1 BF16->Q8Soa repack verification.
-  run_isolated_two_engines("draft vocabulary and linear drafts", [&]() {
-    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
-    std::vector<std::span<const uint8_t>> v256_shards = {
-        std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
+  // The draft vocabulary is read alike from .bin and from .safetensors, and by an engine that is given the file.
+  run_isolated([&]() {
     std::vector<int32_t> d2t(128);
-    for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = i * 2 + 1;  // odd IDs only -> even IDs are OOV!
-
-    // Round-trip both raw binary and .safetensors d2t LUT loaders
+    for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = i * 2 + 1;
     std::string terr;
 #if defined(_WIN32)
     const std::string pid_tag = std::to_string(static_cast<unsigned long long>(_getpid()));
@@ -3233,14 +3230,33 @@ int main() {
     assert(load_mtp_draft_vocab_lut(bin_path, 256, loaded_bin, terr) && loaded_bin == d2t);
     assert(load_mtp_draft_vocab_lut(st_path, 256, loaded_st, terr) && loaded_st == d2t);
     std::remove(bin_path.c_str());
+    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
+    auto opts = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    opts.mtp_draft_vocab_path = st_path;
+    NemoChonkAqlEngine eng;
+    assert(eng.init(opts, terr));
+    assert(eng.load_model_from_memory({std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())}, terr));
+    std::remove(st_path.c_str());
+    assert(eng.mtp_draft_vocab_active() && eng.mtp_draft_vocab_ids() == d2t);
+    std::printf("[PASS] a draft vocabulary is read alike from .bin and .safetensors, and by the engine\n");
+  });
 
+  // PR #201 lifts: 128/256 d2t hot-vocab Q4Soa draft head (raw + safetensors), linear mtp=4,
+  // confidence early-stop, and blk_mtp_override_v1 BF16->Q8Soa repack verification.
+  run_isolated_two_engines("draft vocabulary and linear drafts", [&]() {
+    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
+    std::vector<std::span<const uint8_t>> v256_shards = {
+        std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
+    std::vector<int32_t> d2t(128);
+    for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = i * 2 + 1;  // odd IDs only -> even IDs are OOV!
+
+    std::string terr;
     NemoChonkAqlEngine eng_full, eng_sub;
     auto opts_full = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
     auto opts_sub = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
-    opts_sub.mtp_draft_vocab_path = st_path;
+    opts_sub.mtp_draft_vocab_ids = d2t;
     assert(eng_full.init(opts_full, terr) && eng_full.load_model_from_memory(v256_shards, terr));
     assert(eng_sub.init(opts_sub, terr) && eng_sub.load_model_from_memory(v256_shards, terr));
-    std::remove(st_path.c_str());
 
     assert(eng_sub.mtp_draft_vocab_active() && eng_sub.mtp_draft_vocab_size() == 128);
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -3304,7 +3320,7 @@ int main() {
       assert(!em.empty() && em[0] == seq_plain[1]);
     }
 
-    std::printf("[PASS] PR #201 lifts: d2t 128/256 (bin+safetensors) exact mtp=4 greedy 12/12 parity, and conf_stop early halt!\n");
+    std::printf("[PASS] PR #201 lifts: d2t 128/256 exact mtp=4 greedy 12/12 parity, and conf_stop early halt!\n");
     std::fflush(stdout);
   });
 
@@ -3514,21 +3530,6 @@ int main() {
     assert(eng_d2t.mtp_draft_vocab_active() && eng_d2t.mtp_draft_vocab_size() == 128);
     assert(eng_d2t.mtp_draft_vocab_ids() == d2t);
 
-    // Regression guard: >=64 KiB heap d2t LUT must survive upload_weights_aql without Linux MADV_DONTNEED zeroing!
-    {
-      const auto v20k_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/20480u);
-      std::vector<std::span<const uint8_t>> v20k_shards = {
-          std::span<const uint8_t>(v20k_gguf.data(), v20k_gguf.size())};
-      std::vector<int32_t> big_d2t(16384);  // 65,536 B == madvise threshold, 16384 % 128 == 0!
-      for (int32_t i = 0; i < 16384; ++i) big_d2t[static_cast<size_t>(i)] = 20479 - i;
-      NemoChonkAqlEngine eng_big;
-      auto opts_big = make_test_init_opts(64, 32, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
-      opts_big.mtp_draft_vocab_ids = big_d2t;
-      assert(eng_big.init(opts_big, werr) && eng_big.load_model_from_memory(v20k_shards, werr));
-      assert(eng_big.mtp_draft_vocab_ids() == big_d2t);
-      assert(eng_big.remap_mtp_draft_token(4096) == 20479 - 4096);
-    }
-
     // 1. Test non-identity d2t on step 1 (record), step 2 (baked replay), step 3 (baked replay),
     //    AND second from_trunk_h=true call (baked mtp_slot=1 replay)!
     const std::vector<int32_t> prompt_long = {
@@ -3658,6 +3659,23 @@ int main() {
     std::fflush(stdout);
   });
 
+  // A draft vocabulary of 64 KiB and more survives upload_weights_aql: Linux MADV_DONTNEED must not zero it.
+  run_isolated([&]() {
+    std::string werr;
+    const auto v20k_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/20480u);
+    std::vector<std::span<const uint8_t>> v20k_shards = {
+        std::span<const uint8_t>(v20k_gguf.data(), v20k_gguf.size())};
+    std::vector<int32_t> big_d2t(16384);  // 65,536 B == madvise threshold, 16384 % 128 == 0!
+    for (int32_t i = 0; i < 16384; ++i) big_d2t[static_cast<size_t>(i)] = 20479 - i;
+    NemoChonkAqlEngine eng_big;
+    auto opts_big = make_test_init_opts(64, 32, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+    opts_big.mtp_draft_vocab_ids = big_d2t;
+    assert(eng_big.init(opts_big, werr) && eng_big.load_model_from_memory(v20k_shards, werr));
+    assert(eng_big.mtp_draft_vocab_ids() == big_d2t);
+    assert(eng_big.remap_mtp_draft_token(4096) == 20479 - 4096);
+    std::printf("[PASS] a draft vocabulary of 64 KiB survives the upload\n");
+  });
+
   // =========================================================================
   // Wave 6 (PR #207):
   //   1. Rank 4: 2-bit lm_head shortlist bit-plane packing, top-K recall, forced
@@ -3667,248 +3685,6 @@ int main() {
   //      1-launch rollback across keep=1..4 & full-accept keep=5.
   // =========================================================================
   run_isolated_two_engines("word-choice shortlist and taking back", [&]() {
-    // 6A. Rank 4: 2-bit split bit-plane lm_head shortlist + forced draft-ID union + fallback
-    {
-      constexpr int32_t V = 2048;
-      constexpr int32_t D = 256;
-      constexpr int32_t nblk = D / 32;
-      constexpr int32_t d_stride = 16;  // aligned to 16 as in NemoChonk Q8Soa
-      std::mt19937 rng(20261225u);
-      std::normal_distribution<float> nd(0.0f, 1.0f);
-
-      std::vector<int8_t> w_qs(static_cast<size_t>(V) * D);
-      std::vector<uint16_t> w_d(static_cast<size_t>(V) * d_stride, 0u);
-      std::vector<uint16_t> w_bf16(static_cast<size_t>(V) * D, 0u);
-      std::vector<float> w_f32(static_cast<size_t>(V) * D);
-      for (int32_t r = 0; r < V; ++r) {
-        const float row_gain = 0.5f + 0.0005f * static_cast<float>(r);
-        for (int32_t b = 0; b < nblk; ++b) {
-          float amax = 0.0f;
-          float blk[32];
-          for (int32_t i = 0; i < 32; ++i) {
-            blk[i] = nd(rng) * row_gain;
-            amax = std::max(amax, std::fabs(blk[i]));
-            w_f32[static_cast<size_t>(r) * D + b * 32 + i] = blk[i];
-            uint32_t bits = 0u;
-            std::memcpy(&bits, &blk[i], 4);
-            w_bf16[static_cast<size_t>(r) * D + b * 32 + i] = static_cast<uint16_t>(bits >> 16u);
-          }
-          const float d = amax * (1.0f / 127.0f);
-          const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-          w_d[static_cast<size_t>(r) * d_stride + b] = lm_head_sl::f32_to_f16(d);
-          for (int32_t i = 0; i < 32; ++i) {
-            w_qs[static_cast<size_t>(r) * D + b * 32 + i] =
-                static_cast<int8_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lrint(blk[i] * id)), -127, 127));
-          }
-        }
-      }
-
-      const auto layout = lm_head_sl::compute_bitplane_layout(V, D);
-      const size_t q8_bytes = static_cast<size_t>(V) * (static_cast<size_t>(D) + static_cast<size_t>(d_stride) * 2u);
-      assert(layout.total_bytes * 4u <= q8_bytes);  // >4x smaller than Q8Soa (2-bit + FP16 row scale)
-      std::vector<uint8_t> bp_q8(layout.total_bytes, 0u);
-      std::vector<uint8_t> bp_bf16(layout.total_bytes, 0u);
-      lm_head_sl::pack_bitplanes_from_q8_soa(w_qs.data(), w_d.data(), V, D, d_stride, bp_q8.data(), 2u);
-      lm_head_sl::pack_bitplanes_from_bf16(w_bf16.data(), V, D, bp_bf16.data(), 2u);
-
-      // Construct M=5 peaked hidden states aligned to known target rows + adversarial low-scoring forced draft IDs.
-      constexpr int32_t M = 5;
-      const int32_t targets[M] = {17, 513, 1024, 1599, 2001};
-      const int32_t adv_draft = 42;
-      std::vector<float> x(static_cast<size_t>(M) * D, 0.0f);
-      for (int32_t m = 0; m < M; ++m) {
-        for (int32_t c = 0; c < D; ++c) {
-          // Strongly align with targets[m] and anti-align with adv_draft so adv_draft is outside top-K2!
-          x[static_cast<size_t>(m) * D + c] =
-              2.5f * w_f32[static_cast<size_t>(targets[m]) * D + c] -
-              1.5f * w_f32[static_cast<size_t>(adv_draft) * D + c] + 0.05f * nd(rng);
-        }
-      }
-
-      // Reference full-vocab exact Q8_0 logits
-      std::vector<float> full_logits(static_cast<size_t>(M) * V, 0.0f);
-      const auto ref_res = lm_head_sl::run_host_shortlist_q8(
-          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
-          MuseLmHeadShortlistMode::Off, 512, 128, 0.0f, 1.0f, 0.0f, nullptr, 0, full_logits.data());
-      assert(ref_res.fell_back_full);
-
-      // Deduplicated forced IDs including adversarial low-scoring draft token & duplicates
-      const int32_t raw_force[6] = {adv_draft, adv_draft, 7, 7, targets[0], 1999};
-      int32_t uniq_force[kLmHeadMaxForceIds]{};
-      const int32_t n_uniq = lm_head_sl::dedup_force_ids(raw_force, 6, V, uniq_force);
-      assert(n_uniq == 4);
-
-      // M=1 1b2b shortlist (Plane 0 -> K1=512 -> Plane 0+1 -> K2=128 + forced -> exact Q8_0)
-      std::vector<float> sl1_logits(static_cast<size_t>(V), 0.0f);
-      const auto sl1 = lm_head_sl::run_host_shortlist_q8(
-          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
-          MuseLmHeadShortlistMode::OneTwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl1_logits.data());
-      assert(!sl1.fell_back_full);
-      assert(sl1.argmax[0] == ref_res.argmax[0]);
-      assert(std::fabs(sl1_logits[static_cast<size_t>(adv_draft)] -
-                       full_logits[static_cast<size_t>(adv_draft)]) < 1e-6f);
-      assert(std::fabs(sl1_logits[static_cast<size_t>(sl1.argmax[0])] -
-                       full_logits[static_cast<size_t>(ref_res.argmax[0])]) < 1e-6f);
-
-      // M=5 2b shortlist with forced draft IDs
-      std::vector<float> sl5_logits(static_cast<size_t>(M) * V, 0.0f);
-      const auto sl5 = lm_head_sl::run_host_shortlist_q8(
-          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
-          MuseLmHeadShortlistMode::TwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl5_logits.data());
-      assert(!sl5.fell_back_full);
-      for (int32_t m = 0; m < M; ++m) {
-        assert(sl5.argmax[static_cast<size_t>(m)] == ref_res.argmax[static_cast<size_t>(m)]);
-        // Every forced draft ID MUST receive bit-exact full-precision Q8_0 logit even when anti-aligned!
-        for (int32_t fi = 0; fi < n_uniq; ++fi) {
-          const int32_t fid = uniq_force[fi];
-          assert(std::fabs(sl5_logits[static_cast<size_t>(m) * V + fid] -
-                           full_logits[static_cast<size_t>(m) * V + fid]) < 1e-6f);
-        }
-      }
-
-      // Lossless fallback check: flat/high-margin_min forces exact full-vocab fallback
-      std::vector<float> fb_logits(static_cast<size_t>(M) * V, 0.0f);
-      const auto fb = lm_head_sl::run_host_shortlist_q8(
-          bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
-          MuseLmHeadShortlistMode::TwoBit, 512, 128, /*margin_min=*/1e6f, 1.0f, 0.0f,
-          raw_force, 6, fb_logits.data());
-      assert(fb.fell_back_full);
-      assert(max_abs_diff_vec(fb_logits, full_logits) < 1e-6f);
-
-      // P2-3 regression: negative Q8 block scale d < 0 must flip sign plane & use |d| for mag threshold
-      {
-        constexpr int32_t n_cols = 32;
-        int8_t neg_qs[n_cols];
-        for (int32_t i = 0; i < n_cols; ++i) neg_qs[i] = static_cast<int8_t>((i & 1) ? 100 : -100);
-        const uint16_t d_pos = lm_head_sl::f32_to_f16(0.25f);
-        const uint16_t d_neg = lm_head_sl::f32_to_f16(-0.25f);
-        const auto lay1 = lm_head_sl::compute_bitplane_layout(1, n_cols);
-        std::vector<uint8_t> bp_pos(lay1.total_bytes, 0u), bp_neg(lay1.total_bytes, 0u);
-        int8_t pos_qs[n_cols];
-        for (int32_t i = 0; i < n_cols; ++i) pos_qs[i] = static_cast<int8_t>(-neg_qs[i]);
-        lm_head_sl::pack_bitplanes_from_q8_soa(pos_qs, &d_pos, 1, n_cols, 1, bp_pos.data(), 1u);
-        lm_head_sl::pack_bitplanes_from_q8_soa(neg_qs, &d_neg, 1, n_cols, 1, bp_neg.data(), 1u);
-        // Same physical weights (pos_qs * +0.25 == neg_qs * -0.25) must produce identical bitplanes!
-        assert(bp_pos == bp_neg);
-      }
-
-      // P1-1 regression: exact 3-pass 32-bit ordered-uint32 radix select (11+11+10 bits) on
-      // float32 counterexample (N_in=8192, K=100) + NaN/-Inf/+Inf/ties -> exact wr==100, 0 duplicates!
-      {
-        auto run_exact_radix_select = [](const std::vector<float>& scores, int32_t K,
-                                         const std::vector<int32_t>& force, int32_t id_stride) {
-          const int32_t N_in = static_cast<int32_t>(scores.size());
-          const uint32_t target_k = static_cast<uint32_t>(std::min({K, N_in, id_stride}));
-          uint32_t rem = target_k;
-          uint32_t hist[2048]{};
-          uint32_t gmax_key = 0u;
-          // Pass 0: top 11 bits
-          for (float v : scores) {
-            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
-            gmax_key = std::max(gmax_key, k);
-            hist[k >> 21u]++;
-          }
-          uint32_t cum = 0u, pick0 = 0u;
-          for (int32_t b = 2047; b >= 0; --b) {
-            if (cum + hist[b] >= rem) { pick0 = static_cast<uint32_t>(b); break; }
-            cum += hist[b];
-          }
-          rem -= cum;
-          // Pass 1: middle 11 bits
-          std::memset(hist, 0, sizeof(hist));
-          for (float v : scores) {
-            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
-            if ((k >> 21u) == pick0) hist[(k >> 10u) & 2047u]++;
-          }
-          cum = 0u;
-          uint32_t pick1 = 0u;
-          for (int32_t b = 2047; b >= 0; --b) {
-            if (cum + hist[b] >= rem) { pick1 = static_cast<uint32_t>(b); break; }
-            cum += hist[b];
-          }
-          rem -= cum;
-          const uint32_t p1 = (pick0 << 11u) | pick1;
-          // Pass 2: low 10 bits
-          std::memset(hist, 0, 1024u * sizeof(uint32_t));
-          for (float v : scores) {
-            const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
-            if ((k >> 10u) == p1) hist[k & 1023u]++;
-          }
-          cum = 0u;
-          uint32_t pick2 = 0u;
-          for (int32_t b = 1023; b >= 0; --b) {
-            if (cum + hist[b] >= rem) { pick2 = static_cast<uint32_t>(b); break; }
-            cum += hist[b];
-          }
-          const uint32_t thr_key = (p1 << 10u) | pick2;
-          std::vector<int32_t> out;
-          out.reserve(static_cast<size_t>(id_stride));
-          for (int32_t i = 0; i < N_in; ++i) {
-            if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) > thr_key) {
-              out.push_back(i);
-            }
-          }
-          assert(out.size() < target_k);
-          for (int32_t i = 0; i < N_in && out.size() < target_k; ++i) {
-            if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) == thr_key) {
-              out.push_back(i);
-            }
-          }
-          assert(out.size() == target_k);
-          int32_t uniq_f[kLmHeadMaxForceIds]{};
-          const int32_t nf = lm_head_sl::dedup_force_ids(
-              force.data(), static_cast<int32_t>(force.size()), N_in, uniq_f);
-          for (int32_t j = 0; j < nf && static_cast<int32_t>(out.size()) < id_stride; ++j) {
-            if (std::find(out.begin(), out.end(), uniq_f[j]) == out.end()) out.push_back(uniq_f[j]);
-          }
-          return std::pair<std::vector<int32_t>, float>{
-              out,
-              (gmax_key != 0u && thr_key != 0u)
-                  ? (lm_head_sl::ordered_u32_to_float(gmax_key) - lm_head_sl::ordered_u32_to_float(thr_key))
-                  : 0.0f};
-        };
-
-        // Case 1: Exact float32 counterexample (1x 1023.0f, 89x 501.0001f, 200x 500.5f, 7901x 100.0f, 1x 0.0f)
-        std::vector<float> ce;
-        ce.reserve(8192);
-        ce.push_back(1023.0f);
-        for (int i = 0; i < 89; ++i) ce.push_back(501.0001f);
-        for (int i = 0; i < 200; ++i) ce.push_back(500.5f);
-        for (int i = 0; i < 7901; ++i) ce.push_back(100.0f);
-        ce.push_back(0.0f);
-        assert(ce.size() == 8192u);
-        const auto [sel1, margin1] = run_exact_radix_select(ce, 100, {}, 132);
-        assert(sel1.size() == 100u);
-        assert(std::fabs(margin1 - (1023.0f - 500.5f)) < 1e-4f);
-        {
-          std::vector<int32_t> sorted = sel1;
-          std::sort(sorted.begin(), sorted.end());
-          assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
-          int32_t n_top90 = 0, n_tie = 0;
-          for (int32_t id : sel1) {
-            if (ce[static_cast<size_t>(id)] > 500.5f) ++n_top90;
-            else if (ce[static_cast<size_t>(id)] == 500.5f) ++n_tie;
-            else assert(false && "selected item below threshold");
-          }
-          assert(n_top90 == 90 && n_tie == 10);
-        }
-
-        // Case 2: NaN, -Inf, +Inf, -0.0f, +0.0f, and all-ties + duplicated forced IDs
-        std::vector<float> edge(256, std::numeric_limits<float>::quiet_NaN());
-        for (int i = 0; i < 50; ++i) edge[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
-        for (int i = 50; i < 80; ++i) edge[static_cast<size_t>(i)] = -0.0f;
-        for (int i = 80; i < 120; ++i) edge[static_cast<size_t>(i)] = +0.0f;
-        for (int i = 120; i < 130; ++i) edge[static_cast<size_t>(i)] = 1.5f;
-        const auto [sel2, margin2] = run_exact_radix_select(edge, 64, {0, 0, 255, 120}, 96);
-        assert(sel2.size() == 66u);  // 64 top + 2 unseen forced (0 and 255; 120 already in top-64)
-        assert(std::fabs(margin2 - 1.5f) < 1e-6f);
-        {
-          std::vector<int32_t> sorted = sel2;
-          std::sort(sorted.begin(), sorted.end());
-          assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
-        }
-      }
-    }
 
     // 6B. Rank 5 & 6: Uniform code_id==2 (_c2) FM2E + cnt<=4 sdot4 + M=48 wmma48 + 4-token BF16 solo GDP rollback
     for (uint8_t ucode : {uint8_t{2u}, uint8_t{3u}}) {
@@ -4021,68 +3797,313 @@ int main() {
       std::filesystem::remove(path);
     }
 
-    // 6C. Host tile-math verification of MTILE=48 (IM=3, JN=1) Q8 IU8 WMMA & cnt=1..4 sdot4 parity
-    {
-      constexpr int32_t M = 48, N = 128, K = 128;
-      constexpr int32_t nblk = K / 32;
-      std::mt19937 rng(20261226u);
-      std::uniform_int_distribution<int> qd(-127, 127);
-      std::uniform_real_distribution<float> sd(0.01f, 0.25f);
-      std::vector<int8_t> Wq(static_cast<size_t>(N) * K), Xq(static_cast<size_t>(M) * K);
-      std::vector<uint16_t> Wd(static_cast<size_t>(N) * nblk);
-      std::vector<float> Xd(static_cast<size_t>(M) * nblk);
-      for (auto& v : Wq) v = static_cast<int8_t>(qd(rng));
-      for (auto& v : Xq) v = static_cast<int8_t>(qd(rng));
-      for (auto& v : Wd) v = lm_head_sl::f32_to_f16(sd(rng));
-      for (auto& v : Xd) v = sd(rng);
+    std::printf("[PASS] Wave 6 (PR #207): FM2E _c2/_c3 + cnt<=4 sdot4, Q8 wmma48 (M=48) <1e-3 parity, and 4-token BF16 solo GDP rollback (keep=1..5)!\n");
+    std::fflush(stdout);
+  });
 
-      std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
-      std::vector<float> y_t48(static_cast<size_t>(M) * N, 0.0f);
-      for (int32_t m = 0; m < M; ++m) {
-        for (int32_t n = 0; n < N; ++n) {
-          double acc = 0.0;
-          for (int32_t b = 0; b < nblk; ++b) {
-            int32_t isum = 0;
-            for (int32_t k = 0; k < 32; ++k) {
-              isum += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + k]) *
-                      static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + k]);
-            }
-            acc += static_cast<double>(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b])) *
-                   static_cast<double>(Xd[static_cast<size_t>(m) * nblk + b]) * static_cast<double>(isum);
-          }
-          y_ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+  // 2-bit split bit-plane lm_head shortlist, forced draft-ID union and fallback, on the host.
+  run_isolated([&]() {
+    constexpr int32_t V = 2048;
+    constexpr int32_t D = 256;
+    constexpr int32_t nblk = D / 32;
+    constexpr int32_t d_stride = 16;  // aligned to 16 as in NemoChonk Q8Soa
+    std::mt19937 rng(20261225u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<int8_t> w_qs(static_cast<size_t>(V) * D);
+    std::vector<uint16_t> w_d(static_cast<size_t>(V) * d_stride, 0u);
+    std::vector<uint16_t> w_bf16(static_cast<size_t>(V) * D, 0u);
+    std::vector<float> w_f32(static_cast<size_t>(V) * D);
+    for (int32_t r = 0; r < V; ++r) {
+      const float row_gain = 0.5f + 0.0005f * static_cast<float>(r);
+      for (int32_t b = 0; b < nblk; ++b) {
+        float amax = 0.0f;
+        float blk[32];
+        for (int32_t i = 0; i < 32; ++i) {
+          blk[i] = nd(rng) * row_gain;
+          amax = std::max(amax, std::fabs(blk[i]));
+          w_f32[static_cast<size_t>(r) * D + b * 32 + i] = blk[i];
+          uint32_t bits = 0u;
+          std::memcpy(&bits, &blk[i], 4);
+          w_bf16[static_cast<size_t>(r) * D + b * 32 + i] = static_cast<uint16_t>(bits >> 16u);
+        }
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        w_d[static_cast<size_t>(r) * d_stride + b] = lm_head_sl::f32_to_f16(d);
+        for (int32_t i = 0; i < 32; ++i) {
+          w_qs[static_cast<size_t>(r) * D + b * 32 + i] =
+              static_cast<int8_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lrint(blk[i] * id)), -127, 127));
         }
       }
-      // Simulate MTILE=48 (IM=3, JN=1, 8 waves x 16 N-cols)
-      for (int32_t wave = 0; wave < 8; ++wave) {
-        for (int32_t i = 0; i < 3; ++i) {
-          for (int32_t l16 = 0; l16 < 16; ++l16) {
-            const int32_t n = wave * 16 + l16;
-            for (int32_t lhi = 0; lhi < 2; ++lhi) {
-              for (int32_t k = 0; k < 8; ++k) {
-                const int32_t m = i * 16 + k * 2 + lhi;
-                float acc = 0.0f;
-                for (int32_t b = 0; b < nblk; ++b) {
-                  int32_t z = 0;
-                  for (int32_t c = 0; c < 32; ++c) {
-                    z += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + c]) *
-                         static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + c]);
-                  }
-                  acc = std::fma(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b]) *
-                                     Xd[static_cast<size_t>(m) * nblk + b],
-                                 static_cast<float>(z), acc);
-                }
-                y_t48[static_cast<size_t>(m) * N + n] = acc;
-              }
-            }
-          }
-        }
-      }
-      assert(max_abs_diff_vec(y_t48, y_ref) < 1e-3f);
     }
 
-    std::printf("[PASS] Wave 6 (PR #207): 2-bit lm_head shortlist + forced draft-ID union + dedup + lossless fallback, FM2E _c2/_c3 + cnt<=4 sdot4, Q8 wmma48 (M=48) <1e-3 parity, and 4-token BF16 solo GDP rollback (keep=1..5)!\n");
-    std::fflush(stdout);
+    const auto layout = lm_head_sl::compute_bitplane_layout(V, D);
+    const size_t q8_bytes = static_cast<size_t>(V) * (static_cast<size_t>(D) + static_cast<size_t>(d_stride) * 2u);
+    assert(layout.total_bytes * 4u <= q8_bytes);  // >4x smaller than Q8Soa (2-bit + FP16 row scale)
+    std::vector<uint8_t> bp_q8(layout.total_bytes, 0u);
+    std::vector<uint8_t> bp_bf16(layout.total_bytes, 0u);
+    lm_head_sl::pack_bitplanes_from_q8_soa(w_qs.data(), w_d.data(), V, D, d_stride, bp_q8.data(), 2u);
+    lm_head_sl::pack_bitplanes_from_bf16(w_bf16.data(), V, D, bp_bf16.data(), 2u);
+
+    // Construct M=5 peaked hidden states aligned to known target rows + adversarial low-scoring forced draft IDs.
+    constexpr int32_t M = 5;
+    const int32_t targets[M] = {17, 513, 1024, 1599, 2001};
+    const int32_t adv_draft = 42;
+    std::vector<float> x(static_cast<size_t>(M) * D, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t c = 0; c < D; ++c) {
+        // Strongly align with targets[m] and anti-align with adv_draft so adv_draft is outside top-K2!
+        x[static_cast<size_t>(m) * D + c] =
+            2.5f * w_f32[static_cast<size_t>(targets[m]) * D + c] -
+            1.5f * w_f32[static_cast<size_t>(adv_draft) * D + c] + 0.05f * nd(rng);
+      }
+    }
+
+    // Reference full-vocab exact Q8_0 logits
+    std::vector<float> full_logits(static_cast<size_t>(M) * V, 0.0f);
+    const auto ref_res = lm_head_sl::run_host_shortlist_q8(
+        bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+        MuseLmHeadShortlistMode::Off, 512, 128, 0.0f, 1.0f, 0.0f, nullptr, 0, full_logits.data());
+    assert(ref_res.fell_back_full);
+
+    // Deduplicated forced IDs including adversarial low-scoring draft token & duplicates
+    const int32_t raw_force[6] = {adv_draft, adv_draft, 7, 7, targets[0], 1999};
+    int32_t uniq_force[kLmHeadMaxForceIds]{};
+    const int32_t n_uniq = lm_head_sl::dedup_force_ids(raw_force, 6, V, uniq_force);
+    assert(n_uniq == 4);
+
+    // M=1 1b2b shortlist (Plane 0 -> K1=512 -> Plane 0+1 -> K2=128 + forced -> exact Q8_0)
+    std::vector<float> sl1_logits(static_cast<size_t>(V), 0.0f);
+    const auto sl1 = lm_head_sl::run_host_shortlist_q8(
+        bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), 1, V, D,
+        MuseLmHeadShortlistMode::OneTwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl1_logits.data());
+    assert(!sl1.fell_back_full);
+    assert(sl1.argmax[0] == ref_res.argmax[0]);
+    assert(std::fabs(sl1_logits[static_cast<size_t>(adv_draft)] -
+                     full_logits[static_cast<size_t>(adv_draft)]) < 1e-6f);
+    assert(std::fabs(sl1_logits[static_cast<size_t>(sl1.argmax[0])] -
+                     full_logits[static_cast<size_t>(ref_res.argmax[0])]) < 1e-6f);
+
+    // M=5 2b shortlist with forced draft IDs
+    std::vector<float> sl5_logits(static_cast<size_t>(M) * V, 0.0f);
+    const auto sl5 = lm_head_sl::run_host_shortlist_q8(
+        bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+        MuseLmHeadShortlistMode::TwoBit, 512, 128, 0.0f, 1.0f, 0.0f, raw_force, 6, sl5_logits.data());
+    assert(!sl5.fell_back_full);
+    for (int32_t m = 0; m < M; ++m) {
+      assert(sl5.argmax[static_cast<size_t>(m)] == ref_res.argmax[static_cast<size_t>(m)]);
+      // Every forced draft ID MUST receive bit-exact full-precision Q8_0 logit even when anti-aligned!
+      for (int32_t fi = 0; fi < n_uniq; ++fi) {
+        const int32_t fid = uniq_force[fi];
+        assert(std::fabs(sl5_logits[static_cast<size_t>(m) * V + fid] -
+                         full_logits[static_cast<size_t>(m) * V + fid]) < 1e-6f);
+      }
+    }
+
+    // Lossless fallback check: flat/high-margin_min forces exact full-vocab fallback
+    std::vector<float> fb_logits(static_cast<size_t>(M) * V, 0.0f);
+    const auto fb = lm_head_sl::run_host_shortlist_q8(
+        bp_q8.data(), w_qs.data(), w_d.data(), d_stride, x.data(), M, V, D,
+        MuseLmHeadShortlistMode::TwoBit, 512, 128, /*margin_min=*/1e6f, 1.0f, 0.0f,
+        raw_force, 6, fb_logits.data());
+    assert(fb.fell_back_full);
+    assert(max_abs_diff_vec(fb_logits, full_logits) < 1e-6f);
+
+    // P2-3 regression: negative Q8 block scale d < 0 must flip sign plane & use |d| for mag threshold
+    {
+      constexpr int32_t n_cols = 32;
+      int8_t neg_qs[n_cols];
+      for (int32_t i = 0; i < n_cols; ++i) neg_qs[i] = static_cast<int8_t>((i & 1) ? 100 : -100);
+      const uint16_t d_pos = lm_head_sl::f32_to_f16(0.25f);
+      const uint16_t d_neg = lm_head_sl::f32_to_f16(-0.25f);
+      const auto lay1 = lm_head_sl::compute_bitplane_layout(1, n_cols);
+      std::vector<uint8_t> bp_pos(lay1.total_bytes, 0u), bp_neg(lay1.total_bytes, 0u);
+      int8_t pos_qs[n_cols];
+      for (int32_t i = 0; i < n_cols; ++i) pos_qs[i] = static_cast<int8_t>(-neg_qs[i]);
+      lm_head_sl::pack_bitplanes_from_q8_soa(pos_qs, &d_pos, 1, n_cols, 1, bp_pos.data(), 1u);
+      lm_head_sl::pack_bitplanes_from_q8_soa(neg_qs, &d_neg, 1, n_cols, 1, bp_neg.data(), 1u);
+      // Same physical weights (pos_qs * +0.25 == neg_qs * -0.25) must produce identical bitplanes!
+      assert(bp_pos == bp_neg);
+    }
+
+    // P1-1 regression: exact 3-pass 32-bit ordered-uint32 radix select (11+11+10 bits) on
+    // float32 counterexample (N_in=8192, K=100) + NaN/-Inf/+Inf/ties -> exact wr==100, 0 duplicates!
+    {
+      auto run_exact_radix_select = [](const std::vector<float>& scores, int32_t K,
+                                       const std::vector<int32_t>& force, int32_t id_stride) {
+        const int32_t N_in = static_cast<int32_t>(scores.size());
+        const uint32_t target_k = static_cast<uint32_t>(std::min({K, N_in, id_stride}));
+        uint32_t rem = target_k;
+        uint32_t hist[2048]{};
+        uint32_t gmax_key = 0u;
+        // Pass 0: top 11 bits
+        for (float v : scores) {
+          const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+          gmax_key = std::max(gmax_key, k);
+          hist[k >> 21u]++;
+        }
+        uint32_t cum = 0u, pick0 = 0u;
+        for (int32_t b = 2047; b >= 0; --b) {
+          if (cum + hist[b] >= rem) { pick0 = static_cast<uint32_t>(b); break; }
+          cum += hist[b];
+        }
+        rem -= cum;
+        // Pass 1: middle 11 bits
+        std::memset(hist, 0, sizeof(hist));
+        for (float v : scores) {
+          const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+          if ((k >> 21u) == pick0) hist[(k >> 10u) & 2047u]++;
+        }
+        cum = 0u;
+        uint32_t pick1 = 0u;
+        for (int32_t b = 2047; b >= 0; --b) {
+          if (cum + hist[b] >= rem) { pick1 = static_cast<uint32_t>(b); break; }
+          cum += hist[b];
+        }
+        rem -= cum;
+        const uint32_t p1 = (pick0 << 11u) | pick1;
+        // Pass 2: low 10 bits
+        std::memset(hist, 0, 1024u * sizeof(uint32_t));
+        for (float v : scores) {
+          const uint32_t k = lm_head_sl::float_to_ordered_u32(v);
+          if ((k >> 10u) == p1) hist[k & 1023u]++;
+        }
+        cum = 0u;
+        uint32_t pick2 = 0u;
+        for (int32_t b = 1023; b >= 0; --b) {
+          if (cum + hist[b] >= rem) { pick2 = static_cast<uint32_t>(b); break; }
+          cum += hist[b];
+        }
+        const uint32_t thr_key = (p1 << 10u) | pick2;
+        std::vector<int32_t> out;
+        out.reserve(static_cast<size_t>(id_stride));
+        for (int32_t i = 0; i < N_in; ++i) {
+          if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) > thr_key) {
+            out.push_back(i);
+          }
+        }
+        assert(out.size() < target_k);
+        for (int32_t i = 0; i < N_in && out.size() < target_k; ++i) {
+          if (lm_head_sl::float_to_ordered_u32(scores[static_cast<size_t>(i)]) == thr_key) {
+            out.push_back(i);
+          }
+        }
+        assert(out.size() == target_k);
+        int32_t uniq_f[kLmHeadMaxForceIds]{};
+        const int32_t nf = lm_head_sl::dedup_force_ids(
+            force.data(), static_cast<int32_t>(force.size()), N_in, uniq_f);
+        for (int32_t j = 0; j < nf && static_cast<int32_t>(out.size()) < id_stride; ++j) {
+          if (std::find(out.begin(), out.end(), uniq_f[j]) == out.end()) out.push_back(uniq_f[j]);
+        }
+        return std::pair<std::vector<int32_t>, float>{
+            out,
+            (gmax_key != 0u && thr_key != 0u)
+                ? (lm_head_sl::ordered_u32_to_float(gmax_key) - lm_head_sl::ordered_u32_to_float(thr_key))
+                : 0.0f};
+      };
+
+      // Case 1: Exact float32 counterexample (1x 1023.0f, 89x 501.0001f, 200x 500.5f, 7901x 100.0f, 1x 0.0f)
+      std::vector<float> ce;
+      ce.reserve(8192);
+      ce.push_back(1023.0f);
+      for (int i = 0; i < 89; ++i) ce.push_back(501.0001f);
+      for (int i = 0; i < 200; ++i) ce.push_back(500.5f);
+      for (int i = 0; i < 7901; ++i) ce.push_back(100.0f);
+      ce.push_back(0.0f);
+      assert(ce.size() == 8192u);
+      const auto [sel1, margin1] = run_exact_radix_select(ce, 100, {}, 132);
+      assert(sel1.size() == 100u);
+      assert(std::fabs(margin1 - (1023.0f - 500.5f)) < 1e-4f);
+      {
+        std::vector<int32_t> sorted = sel1;
+        std::sort(sorted.begin(), sorted.end());
+        assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+        int32_t n_top90 = 0, n_tie = 0;
+        for (int32_t id : sel1) {
+          if (ce[static_cast<size_t>(id)] > 500.5f) ++n_top90;
+          else if (ce[static_cast<size_t>(id)] == 500.5f) ++n_tie;
+          else assert(false && "selected item below threshold");
+        }
+        assert(n_top90 == 90 && n_tie == 10);
+      }
+
+      // Case 2: NaN, -Inf, +Inf, -0.0f, +0.0f, and all-ties + duplicated forced IDs
+      std::vector<float> edge(256, std::numeric_limits<float>::quiet_NaN());
+      for (int i = 0; i < 50; ++i) edge[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
+      for (int i = 50; i < 80; ++i) edge[static_cast<size_t>(i)] = -0.0f;
+      for (int i = 80; i < 120; ++i) edge[static_cast<size_t>(i)] = +0.0f;
+      for (int i = 120; i < 130; ++i) edge[static_cast<size_t>(i)] = 1.5f;
+      const auto [sel2, margin2] = run_exact_radix_select(edge, 64, {0, 0, 255, 120}, 96);
+      assert(sel2.size() == 66u);  // 64 top + 2 unseen forced (0 and 255; 120 already in top-64)
+      assert(std::fabs(margin2 - 1.5f) < 1e-6f);
+      {
+        std::vector<int32_t> sorted = sel2;
+        std::sort(sorted.begin(), sorted.end());
+        assert(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+      }
+    }
+    std::printf("[PASS] 2-bit lm_head shortlist, forced draft-ID union and fallback\n");
+  });
+
+  // Tile math of MTILE=48 (IM=3, JN=1) and of cnt=1..4 sdot4, on the host.
+  run_isolated([&]() {
+    constexpr int32_t M = 48, N = 128, K = 128;
+    constexpr int32_t nblk = K / 32;
+    std::mt19937 rng(20261226u);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::uniform_real_distribution<float> sd(0.01f, 0.25f);
+    std::vector<int8_t> Wq(static_cast<size_t>(N) * K), Xq(static_cast<size_t>(M) * K);
+    std::vector<uint16_t> Wd(static_cast<size_t>(N) * nblk);
+    std::vector<float> Xd(static_cast<size_t>(M) * nblk);
+    for (auto& v : Wq) v = static_cast<int8_t>(qd(rng));
+    for (auto& v : Xq) v = static_cast<int8_t>(qd(rng));
+    for (auto& v : Wd) v = lm_head_sl::f32_to_f16(sd(rng));
+    for (auto& v : Xd) v = sd(rng);
+
+    std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_t48(static_cast<size_t>(M) * N, 0.0f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (int32_t b = 0; b < nblk; ++b) {
+          int32_t isum = 0;
+          for (int32_t k = 0; k < 32; ++k) {
+            isum += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + k]) *
+                    static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + k]);
+          }
+          acc += static_cast<double>(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b])) *
+                 static_cast<double>(Xd[static_cast<size_t>(m) * nblk + b]) * static_cast<double>(isum);
+        }
+        y_ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+      }
+    }
+    // Simulate MTILE=48 (IM=3, JN=1, 8 waves x 16 N-cols)
+    for (int32_t wave = 0; wave < 8; ++wave) {
+      for (int32_t i = 0; i < 3; ++i) {
+        for (int32_t l16 = 0; l16 < 16; ++l16) {
+          const int32_t n = wave * 16 + l16;
+          for (int32_t lhi = 0; lhi < 2; ++lhi) {
+            for (int32_t k = 0; k < 8; ++k) {
+              const int32_t m = i * 16 + k * 2 + lhi;
+              float acc = 0.0f;
+              for (int32_t b = 0; b < nblk; ++b) {
+                int32_t z = 0;
+                for (int32_t c = 0; c < 32; ++c) {
+                  z += static_cast<int32_t>(Xq[static_cast<size_t>(m) * K + b * 32 + c]) *
+                       static_cast<int32_t>(Wq[static_cast<size_t>(n) * K + b * 32 + c]);
+                }
+                acc = std::fma(lm_head_sl::f16_to_f32(Wd[static_cast<size_t>(n) * nblk + b]) *
+                                   Xd[static_cast<size_t>(m) * nblk + b],
+                               static_cast<float>(z), acc);
+              }
+              y_t48[static_cast<size_t>(m) * N + n] = acc;
+            }
+          }
+        }
+      }
+    }
+    assert(max_abs_diff_vec(y_t48, y_ref) < 1e-3f);
+    std::printf("[PASS] tile math of MTILE=48 and of cnt=1..4 sdot4\n");
   });
 
   // Wave 7 (PR #209) unit tests:
@@ -4354,154 +4375,156 @@ int main() {
       std::filesystem::remove(path);
     }
 
-    // 7A-2: Negative loader check: reject unsupported token_embd.weight format (Q4_0 / FTQ2) cleanly!
-    {
-      std::mt19937 rng_bad(20261229u);
-      for (int bad_kind = 0; bad_kind < 2; ++bad_kind) {
-        std::vector<TensorBlob> ts_bad;
-        if (bad_kind == 0) {
-          ts_bad.push_back(make_q4_0_tensor("token_embd.weight", 128, 64, rng_bad, 0.2f));
-        } else {
-          ts_bad.push_back(make_ftq2_dense_tensor("token_embd.weight", 128, 64, 3u, rng_bad, 0.12f, true));
-        }
-        ts_bad.push_back(make_f32_const("output_norm.weight", {128}, std::vector<float>(128, 1.0f)));
-        GgufWriter bw;
-        bw.out.insert(bw.out.end(), {'G', 'G', 'U', 'F'});
-        bw.u32(3);
-        bw.u64(ts_bad.size());
-        bw.u64(3);
-        bw.kv_str("general.architecture", "nemochonk");
-        bw.kv_u32("nemochonk.embedding_length", 128);
-        bw.kv_u32("nemochonk.block_count", 0);
-        uint64_t rel = 0;
-        for (const auto& t : ts_bad) {
-          bw.str(t.name);
-          bw.u32(static_cast<uint32_t>(t.ne.size()));
-          for (uint64_t d : t.ne) bw.u64(d);
-          bw.u32(t.raw_type);
-          bw.u64(rel);
-          rel += ((t.bytes.size() + 31u) / 32u) * 32u;
-        }
-        bw.align32();
-        for (const auto& t : ts_bad) {
-          bw.out.insert(bw.out.end(), t.bytes.begin(), t.bytes.end());
-          bw.align32();
-        }
-        const auto bad_path = std::filesystem::temp_directory_path() /
-            ("annul_nemochonk_wave7_bad_emb_" + std::to_string(bad_kind) + "_" + std::to_string(getpid()) + ".gguf");
-        {
-          std::ofstream ofs(bad_path, std::ios::binary);
-          ofs.write(reinterpret_cast<const char*>(bw.out.data()),
-                    static_cast<std::streamsize>(bw.out.size()));
-        }
-        std::string bad_err;
-        auto bad_opts = make_test_init_opts(128, 16, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
-        NemoChonkAqlEngine eng_bad;
-        assert(eng_bad.init(bad_opts, bad_err));
-        const bool loaded = eng_bad.load_model(bad_path.string(), bad_err);
-        std::filesystem::remove(bad_path);
-        assert(!loaded);
-        assert(bad_err.find("Unsupported token_embd.weight format") != std::string::npos);
-      }
-    }
-
-    // 7B-2: Exact GPU conf_stop state-machine parity across ALL n_valid_drafts == 0, 1, 2, 3, 4!
-    {
-      constexpr int32_t D_draft = 4;
-      constexpr int32_t V_head = 64;
-      const std::vector<int32_t> d2t = [&]() {
-        std::vector<int32_t> lut(V_head);
-        for (int32_t i = 0; i < V_head; ++i) lut[static_cast<size_t>(i)] = (i * 17 + 5) % 256;
-        return lut;
-      }();
-      // Construct 4-step logit vectors with controlled p_top1 = {0.80, 0.55, 0.30, 0.10}
-      auto make_logits_with_ptop1 = [](int32_t V, int32_t peak_idx, float target_p) {
-        std::vector<float> lg(static_cast<size_t>(V), 0.0f);
-        // 1 / (1 + (V - 1) * exp(-delta)) = target_p  =>  delta = log((V - 1) * target_p / (1 - target_p))
-        const float delta = std::log(static_cast<float>(V - 1) * target_p / (1.0f - target_p));
-        lg[static_cast<size_t>(peak_idx)] = delta;
-        return lg;
-      };
-      const int32_t raw_peaks[D_draft] = {7, 19, 31, 45};
-      const float step_probs[D_draft] = {0.80f, 0.55f, 0.30f, 0.10f};
-      std::vector<std::vector<float>> step_lg(D_draft);
-      for (int32_t d = 0; d < D_draft; ++d) {
-        step_lg[static_cast<size_t>(d)] = make_logits_with_ptop1(V_head, raw_peaks[d], step_probs[d]);
-      }
-
-      // Case 1: min_drafts == 0 -> exercises n_valid_drafts == 0, 1, 2, 3, 4!
-      const std::pair<float, int32_t> cases_m0[5] = {
-          {0.90f, 0},
-          {0.70f, 1},
-          {0.40f, 2},
-          {0.20f, 3},
-          {0.05f, 4},
-      };
-      for (const auto& [thr, want_n] : cases_m0) {
-        int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
-        int32_t chain_out[D_draft] = {-1, -1, -1, -1};
-        int32_t kv_writes = 0;
-        for (int32_t d = 0; d < D_draft; ++d) {
-          if (stop_flag == 0) kv_writes++;
-          NemoChonkAqlEngine::mtp_chain_advance_step_host(
-              raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
-              thr, d, D_draft, /*min_drafts=*/0, stop_flag, valid_cnt, tok_out, chain_out);
-        }
-        // Step-by-step CPU reference (stop-before-emit)
-        std::vector<int32_t> cpu_toks;
-        for (int32_t d = 0; d < D_draft; ++d) {
-          if (step_probs[d] < thr) break;
-          cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
-        }
-        assert(valid_cnt == want_n);
-        assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
-        for (int32_t i = 0; i < valid_cnt; ++i) {
-          assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
-        }
-        for (int32_t i = valid_cnt; i < D_draft; ++i) {
-          assert(chain_out[i] == -1);
-        }
-        // Stopped steps beyond the halting step never write KV!
-        assert(kv_writes == std::min(D_draft, want_n + 1));
-      }
-
-      // Case 2: min_drafts == 1 (default decode_greedy_step semantics) -> exercises n_valid_drafts == 1, 2, 3, 4!
-      const std::pair<float, int32_t> cases_m1[4] = {
-          {0.90f, 1},
-          {0.70f, 2},
-          {0.40f, 3},
-          {0.20f, 4},
-      };
-      for (const auto& [thr, want_n] : cases_m1) {
-        int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
-        int32_t chain_out[D_draft] = {-1, -1, -1, -1};
-        int32_t kv_writes = 0;
-        for (int32_t d = 0; d < D_draft; ++d) {
-          if (stop_flag == 0) kv_writes++;
-          NemoChonkAqlEngine::mtp_chain_advance_step_host(
-              raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
-              thr, d, D_draft, /*min_drafts=*/1, stop_flag, valid_cnt, tok_out, chain_out);
-        }
-        // Exact CPU decode_greedy_step reference
-        std::vector<int32_t> cpu_toks;
-        for (int32_t d = 0; d < D_draft; ++d) {
-          cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
-          if (thr > 0.0f && d + 1 < D_draft && step_probs[d] < thr) break;
-        }
-        assert(valid_cnt == want_n);
-        assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
-        assert(kv_writes == want_n);
-        for (int32_t i = 0; i < valid_cnt; ++i) {
-          assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
-        }
-        for (int32_t i = valid_cnt; i < D_draft; ++i) {
-          assert(chain_out[i] == -1);
-        }
-      }
-    }
-
-    std::printf("[PASS] Wave 7 (PR #209): Mixed FTQ2 (t3/t3p5 H_128) + Q4_0 dense trunk (GDP/dense_ffn/shared_exp/blk.40) across M=1/5/16/48 + on-GPU conf_stop 1-burst early-stop parity (n_valid_drafts=0..4)!\n");
+    std::printf("[PASS] Wave 7 (PR #209): Mixed FTQ2 (t3/t3p5 H_128) + Q4_0 dense trunk (GDP/dense_ffn/shared_exp/blk.40) across M=1/5/16/48!\n");
     std::fflush(stdout);
+  });
+
+  // A token_embd.weight format she cannot read is refused by the loader.
+  for (int bad_kind = 0; bad_kind < 2; ++bad_kind) {
+    run_isolated([&]() {
+      std::mt19937 rng_bad(20261229u);
+      std::vector<TensorBlob> ts_bad;
+      if (bad_kind == 0) {
+        ts_bad.push_back(make_q4_0_tensor("token_embd.weight", 128, 64, rng_bad, 0.2f));
+      } else {
+        ts_bad.push_back(make_ftq2_dense_tensor("token_embd.weight", 128, 64, 3u, rng_bad, 0.12f, true));
+      }
+      ts_bad.push_back(make_f32_const("output_norm.weight", {128}, std::vector<float>(128, 1.0f)));
+      GgufWriter bw;
+      bw.out.insert(bw.out.end(), {'G', 'G', 'U', 'F'});
+      bw.u32(3);
+      bw.u64(ts_bad.size());
+      bw.u64(3);
+      bw.kv_str("general.architecture", "nemochonk");
+      bw.kv_u32("nemochonk.embedding_length", 128);
+      bw.kv_u32("nemochonk.block_count", 0);
+      uint64_t rel = 0;
+      for (const auto& t : ts_bad) {
+        bw.str(t.name);
+        bw.u32(static_cast<uint32_t>(t.ne.size()));
+        for (uint64_t d : t.ne) bw.u64(d);
+        bw.u32(t.raw_type);
+        bw.u64(rel);
+        rel += ((t.bytes.size() + 31u) / 32u) * 32u;
+      }
+      bw.align32();
+      for (const auto& t : ts_bad) {
+        bw.out.insert(bw.out.end(), t.bytes.begin(), t.bytes.end());
+        bw.align32();
+      }
+      const auto bad_path = std::filesystem::temp_directory_path() /
+          ("annul_nemochonk_wave7_bad_emb_" + std::to_string(bad_kind) + "_" + std::to_string(getpid()) + ".gguf");
+      {
+        std::ofstream ofs(bad_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(bw.out.data()),
+                  static_cast<std::streamsize>(bw.out.size()));
+      }
+      std::string bad_err;
+      auto bad_opts = make_test_init_opts(128, 16, 1, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
+      NemoChonkAqlEngine eng_bad;
+      assert(eng_bad.init(bad_opts, bad_err));
+      const bool loaded = eng_bad.load_model(bad_path.string(), bad_err);
+      std::filesystem::remove(bad_path);
+      assert(!loaded);
+      assert(bad_err.find("Unsupported token_embd.weight format") != std::string::npos);
+    });
+  }
+  std::printf("[PASS] an unsupported token_embd.weight format is refused\n");
+
+  // On-GPU conf_stop against the CPU state machine, for 0 to 4 valid drafts.
+  run_isolated([&]() {
+    constexpr int32_t D_draft = 4;
+    constexpr int32_t V_head = 64;
+    const std::vector<int32_t> d2t = [&]() {
+      std::vector<int32_t> lut(V_head);
+      for (int32_t i = 0; i < V_head; ++i) lut[static_cast<size_t>(i)] = (i * 17 + 5) % 256;
+      return lut;
+    }();
+    // Construct 4-step logit vectors with controlled p_top1 = {0.80, 0.55, 0.30, 0.10}
+    auto make_logits_with_ptop1 = [](int32_t V, int32_t peak_idx, float target_p) {
+      std::vector<float> lg(static_cast<size_t>(V), 0.0f);
+      // 1 / (1 + (V - 1) * exp(-delta)) = target_p  =>  delta = log((V - 1) * target_p / (1 - target_p))
+      const float delta = std::log(static_cast<float>(V - 1) * target_p / (1.0f - target_p));
+      lg[static_cast<size_t>(peak_idx)] = delta;
+      return lg;
+    };
+    const int32_t raw_peaks[D_draft] = {7, 19, 31, 45};
+    const float step_probs[D_draft] = {0.80f, 0.55f, 0.30f, 0.10f};
+    std::vector<std::vector<float>> step_lg(D_draft);
+    for (int32_t d = 0; d < D_draft; ++d) {
+      step_lg[static_cast<size_t>(d)] = make_logits_with_ptop1(V_head, raw_peaks[d], step_probs[d]);
+    }
+
+    // Case 1: min_drafts == 0 -> exercises n_valid_drafts == 0, 1, 2, 3, 4!
+    const std::pair<float, int32_t> cases_m0[5] = {
+        {0.90f, 0},
+        {0.70f, 1},
+        {0.40f, 2},
+        {0.20f, 3},
+        {0.05f, 4},
+    };
+    for (const auto& [thr, want_n] : cases_m0) {
+      int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
+      int32_t chain_out[D_draft] = {-1, -1, -1, -1};
+      int32_t kv_writes = 0;
+      for (int32_t d = 0; d < D_draft; ++d) {
+        if (stop_flag == 0) kv_writes++;
+        NemoChonkAqlEngine::mtp_chain_advance_step_host(
+            raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
+            thr, d, D_draft, /*min_drafts=*/0, stop_flag, valid_cnt, tok_out, chain_out);
+      }
+      // Step-by-step CPU reference (stop-before-emit)
+      std::vector<int32_t> cpu_toks;
+      for (int32_t d = 0; d < D_draft; ++d) {
+        if (step_probs[d] < thr) break;
+        cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
+      }
+      assert(valid_cnt == want_n);
+      assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
+      for (int32_t i = 0; i < valid_cnt; ++i) {
+        assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
+      }
+      for (int32_t i = valid_cnt; i < D_draft; ++i) {
+        assert(chain_out[i] == -1);
+      }
+      // Stopped steps beyond the halting step never write KV!
+      assert(kv_writes == std::min(D_draft, want_n + 1));
+    }
+
+    // Case 2: min_drafts == 1 (default decode_greedy_step semantics) -> exercises n_valid_drafts == 1, 2, 3, 4!
+    const std::pair<float, int32_t> cases_m1[4] = {
+        {0.90f, 1},
+        {0.70f, 2},
+        {0.40f, 3},
+        {0.20f, 4},
+    };
+    for (const auto& [thr, want_n] : cases_m1) {
+      int32_t stop_flag = 0, valid_cnt = 0, tok_out = -1;
+      int32_t chain_out[D_draft] = {-1, -1, -1, -1};
+      int32_t kv_writes = 0;
+      for (int32_t d = 0; d < D_draft; ++d) {
+        if (stop_flag == 0) kv_writes++;
+        NemoChonkAqlEngine::mtp_chain_advance_step_host(
+            raw_peaks[d], &d2t, step_lg[static_cast<size_t>(d)].data(), V_head,
+            thr, d, D_draft, /*min_drafts=*/1, stop_flag, valid_cnt, tok_out, chain_out);
+      }
+      // Exact CPU decode_greedy_step reference
+      std::vector<int32_t> cpu_toks;
+      for (int32_t d = 0; d < D_draft; ++d) {
+        cpu_toks.push_back(d2t[static_cast<size_t>(raw_peaks[d])]);
+        if (thr > 0.0f && d + 1 < D_draft && step_probs[d] < thr) break;
+      }
+      assert(valid_cnt == want_n);
+      assert(valid_cnt == static_cast<int32_t>(cpu_toks.size()));
+      assert(kv_writes == want_n);
+      for (int32_t i = 0; i < valid_cnt; ++i) {
+        assert(chain_out[i] == cpu_toks[static_cast<size_t>(i)]);
+      }
+      for (int32_t i = valid_cnt; i < D_draft; ++i) {
+        assert(chain_out[i] == -1);
+      }
+    }
+    std::printf("[PASS] conf_stop on the card stops where the CPU state machine does (0 to 4 valid drafts)\n");
   });
   return 0;
 }
