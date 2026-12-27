@@ -92,6 +92,7 @@ struct CliOptions {
   int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
   double mtp_conf_stop{0.0};    // 0 = off; >0 = stop solo MTP rollout after d>=1 if max_q < threshold
   int32_t warm_mtp_max_tokens{32};
+  int32_t write_steps_per_read{1};  // writing steps between two pieces of a prompt while others write
   bool warm_mtp{true};
   bool elastic_kv{true};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -151,6 +152,7 @@ void print_usage(const char* argv0) {
       << "  --lm-head-shortlist-k <N> Shortlist stage-2 exact-gather candidate count (default: 1024)\n"
       << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
+      << "  --write-steps-per-read <1..64>  Writing steps between two pieces of a new prompt while others write (default: 1)\n"
       << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
       << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors (alias: --mtp-litetree)\n"
       << "  --solospec-block <2..16>       SoloSpec draft block width (default: 0 = adapter config)\n"
@@ -316,6 +318,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 4096) { err = "invalid --warm-mtp-tokens"; return false; }
       opts.warm_mtp_max_tokens = static_cast<int32_t>(n);
+    } else if (arg == "--write-steps-per-read") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --write-steps-per-read (1..64)"; return false; }
+      opts.write_steps_per_read = static_cast<int32_t>(n);
     } else if (arg == "--no-warm-mtp") {
       opts.warm_mtp = false;
     } else if (arg == "--mtp-override") {
@@ -2499,6 +2505,8 @@ class NanoScheduler {
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_depth\":" << (engine_.has_mtp() ? opts_.mtp_depth : 0)
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
+        << ",\"mtp_warm_tokens\":" << (opts_.warm_mtp ? opts_.warm_mtp_max_tokens : 0)
+        << ",\"write_steps_per_read\":" << opts_.write_steps_per_read
         << ",\"mtp_conf_stop\":" << opts_.mtp_conf_stop
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
@@ -2602,6 +2610,8 @@ class NanoScheduler {
         << ",\"mtp_lora\":" << (engine_.has_mtp_lora() ? "true" : "false")
         << ",\"mtp_batched\":" << (engine_.supports_batched_mtp() ? "true" : "false")
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
+        << ",\"mtp_warm_tokens\":" << (opts_.warm_mtp ? opts_.warm_mtp_max_tokens : 0)
+        << ",\"write_steps_per_read\":" << opts_.write_steps_per_read
         << ",\"mtp_conf_stop\":" << opts_.mtp_conf_stop
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
@@ -3462,8 +3472,12 @@ class NanoScheduler {
         continue;
       }
 
-      // 4. Advance ONE interleaved prefill chunk (never starves active decodes!)
-      if (!prefill_sids.empty()) {
+      // 4. Read one piece of the next prompt: at once while nobody writes, else after every
+      // write_steps_per_read writing steps, so that a long prompt does not stop those who write.
+      const bool read_now = !prefill_sids.empty() &&
+                            (decode_sids.empty() || ++steps_since_read_ >= opts_.write_steps_per_read);
+      if (read_now) {
+        steps_since_read_ = 0;
         const int32_t sid = prefill_sids[0];
         auto& s = slots_[static_cast<size_t>(sid)];
         if (is_req_cancelled(s.req)) {
@@ -4156,6 +4170,7 @@ class NanoScheduler {
   kps::keel::NemoChonkAqlEngine& engine_;
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
+  int32_t steps_since_read_{0};
   NanoSpecialTokens special_{};
   std::vector<SlotRuntime> slots_;
   mutable std::mutex mu_;

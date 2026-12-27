@@ -126,6 +126,40 @@ void test_whole_answers_keep_the_lookback(
               static_cast<unsigned long long>(copied));
 }
 
+// While a long prompt is read in pieces, a caller who writes gets his share of steps for each piece.
+void test_reading_leaves_room_to_write(
+    kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts, const SamplingParams& sp) {
+  opts.mtp_depth = 0;  // one word a step, so that words count steps
+  opts.ink_prompt_reuse = false;
+  opts.prefill_chunk = 8;
+  constexpr int32_t kPieces = 5;
+  for (const int32_t share : {1, 4}) {
+    for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i);
+    opts.write_steps_per_read = share;
+    NanoScheduler sched(engine, tok, opts);
+    SamplingParams writer_sp = sp, reader_sp = sp;
+    writer_sp.max_tokens = 100;
+    reader_sp.max_tokens = 1;
+    const auto writer = sched.submit({5, 11, 7}, writer_sp, {});
+    auto words = [&] { std::lock_guard<std::mutex> lk(writer->mu); return static_cast<int32_t>(writer->generated_tokens); };
+    while (words() < 3) std::this_thread::yield();
+    std::vector<int32_t> prompt;
+    for (int32_t i = 0; i < 8 * kPieces; ++i) prompt.push_back((i * 13 + 5) % 60);
+    const int32_t before = words();
+    const auto reader = sched.submit(prompt, reader_sp, {});
+    {
+      std::unique_lock<std::mutex> lk(reader->mu);
+      reader->cv.wait(lk, [&] { return reader->done || reader->failed; });
+    }
+    const int32_t during = words() - before;
+    assert(!reader->failed && !writer->failed);
+    std::printf("[INFO] %d steps a piece: %d words written while %d pieces were read\n", share, during, kPieces);
+    assert(during >= share * (kPieces - 1));
+    if (share == 1) assert(during < 4 * (kPieces - 1));  // so that the wish for 4 can fail
+  }
+  std::printf("[PASS] a caller who writes gets his share of steps while a prompt is read\n");
+}
+
 // Word counts at each place of many sampled answers to one prompt.
 constexpr int32_t kPlaces = 5;
 using Counts = std::array<std::array<double, 64>, kPlaces>;
@@ -231,6 +265,7 @@ int main() {
     test_the_drafter_reads_a_sampled_prompt(sched, engine, seeded, 60);
     test_whole_answers_keep_the_lookback(sched, engine, seeded, 61);
   }
+  test_reading_leaves_room_to_write(engine, tok, opts, seeded);
   test_drafts_keep_the_models_spread(engine, tok, opts, seeded, 1500);
   return 0;
 }
