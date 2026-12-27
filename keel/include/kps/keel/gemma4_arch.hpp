@@ -134,12 +134,14 @@ struct Gemma4ArchConfig {
   int32_t num_key_value_heads = 1;
   int32_t head_dim = 256;
   int32_t global_head_dim = 512;
+  int32_t num_global_key_value_heads = 0;  // 0 => same as num_key_value_heads (e.g., 4 on Gemma-4-31B)
   int32_t intermediate_size = 6144;
   int32_t ple_dim = 256;
   int32_t sliding_window = kGemma4DefaultSlidingWindow;
   int32_t num_kv_shared_layers = kGemma4E2BNumKvSharedLayers;
   int32_t max_position_embeddings = 131072;
   bool use_double_wide_mlp = true;
+  bool bidirectional_full = false;
   bool tie_word_embeddings = true;
   bool attention_bias = false;
   bool attention_k_eq_v = false;
@@ -161,6 +163,10 @@ struct Gemma4ArchConfig {
   Gemma4UpperLoopConfig upper_loop{};
   Gemma4SpecialTokens tokens{};
 
+  int32_t engram_version = 0;
+  int32_t engram_slice_dim = 0;
+  std::vector<int32_t> engram_layers;
+
   [[nodiscard]] int32_t first_kv_shared_layer() const noexcept {
     return num_hidden_layers - num_kv_shared_layers;
   }
@@ -172,6 +178,14 @@ struct Gemma4ArchConfig {
   [[nodiscard]] bool is_full_layer(int32_t layer) const noexcept {
     if (layer < 0 || static_cast<size_t>(layer) >= layer_types.size()) return false;
     return layer_types[static_cast<size_t>(layer)] == Gemma4LayerType::FullAttention;
+  }
+
+  [[nodiscard]] int32_t full_kv_heads() const noexcept {
+    return (num_global_key_value_heads > 0) ? num_global_key_value_heads : num_key_value_heads;
+  }
+
+  [[nodiscard]] int32_t kv_heads_for_layer(int32_t layer) const noexcept {
+    return is_full_layer(layer) ? full_kv_heads() : num_key_value_heads;
   }
 
   [[nodiscard]] int32_t head_dim_for_layer(int32_t layer) const noexcept {
@@ -209,6 +223,23 @@ struct Gemma4ArchConfig {
     std::vector<int32_t> out;
     const int32_t first_shared = first_kv_shared_layer();
     for (int32_t i = 0; i < first_shared; ++i) {
+      if (is_full_layer(i)) out.push_back(i);
+    }
+    return out;
+  }
+
+  [[nodiscard]] int32_t last_full_producer_layer() const noexcept {
+    const int32_t first_shared = first_kv_shared_layer();
+    for (int32_t i = first_shared - 1; i >= 0; --i) {
+      if (is_full_layer(i)) return i;
+    }
+    return -1;
+  }
+
+  [[nodiscard]] std::vector<int32_t> upper_full_layers() const {
+    std::vector<int32_t> out;
+    const int32_t first_shared = first_kv_shared_layer();
+    for (int32_t i = first_shared; i < num_hidden_layers; ++i) {
       if (is_full_layer(i)) out.push_back(i);
     }
     return out;
@@ -266,7 +297,7 @@ struct Gemma4ArchConfig {
     return cfg;
   }
 
-  [[nodiscard]] bool validate(std::string& err) const {
+  [[nodiscard]] bool validate(std::string& err, bool check_upper_loop_damping = true) const {
     if (vocab_size == 0u || hidden_size <= 0 || num_hidden_layers <= 0 ||
         num_attention_heads <= 0 || num_key_value_heads <= 0 ||
         (num_attention_heads % num_key_value_heads) != 0) {
@@ -341,17 +372,19 @@ struct Gemma4ArchConfig {
       err = "Gemma4ArchConfig: invalid RoPE configuration";
       return false;
     }
-    if (upper_loop.start_layer < first_shared ||
-        upper_loop.end_layer > num_hidden_layers ||
-        upper_loop.start_layer >= upper_loop.end_layer) {
-      err = "Gemma4ArchConfig: upper_loop layer bounds must lie within KV-shared layers";
-      return false;
-    }
     if (upper_loop.default_passes <= 0 || upper_loop.max_passes < upper_loop.default_passes) {
       err = "Gemma4ArchConfig: invalid upper_loop passes";
       return false;
     }
-    if (upper_loop.max_passes > 1 && !upper_loop.has_trained_g_res &&
+    if (num_kv_shared_layers > 0 || upper_loop.max_passes > 1) {
+      if (upper_loop.start_layer < first_shared ||
+          upper_loop.end_layer > num_hidden_layers ||
+          upper_loop.start_layer >= upper_loop.end_layer) {
+        err = "Gemma4ArchConfig: upper_loop layer bounds must lie within KV-shared layers";
+        return false;
+      }
+    }
+    if (check_upper_loop_damping && upper_loop.max_passes > 1 && !upper_loop.has_trained_g_res &&
         (!std::isfinite(upper_loop.damping_alpha) ||
          upper_loop.damping_alpha <= 0.0f ||
          upper_loop.damping_alpha > 1.0f)) {

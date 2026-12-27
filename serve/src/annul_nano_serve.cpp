@@ -79,11 +79,11 @@ void print_usage(const char* argv0) {
       << "  --audio-event-sidecar <off|on> Optional AST audio-event tagger sidecar (default: off)\n"
       << "  --audio-event-model <dir>      AST safetensors model directory (required when sidecar is on)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
-      << "  --slots <N>                    Concurrent KV slots 1..16 (default: 4)\n"
+      << "  --slots <N>                    Concurrent KV slots 1..64 (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
       << "  --elastic-global-kv            Grow full-attention KV per occupied slot (default: on)\n"
       << "  --no-elastic-global-kv         Eagerly allocate full-attention KV for all slots up front\n"
-      << "  --prefill-chunk <N>            Prefill subchunk rows 1..512 (default: 512 on Vulkan, 64 otherwise)\n"
+      << "  --prefill-chunk <N>            Prefill subchunk rows 1..4096 (default: 1024 on CUDA, 512 on Vulkan, 64 otherwise)\n"
       << "  --alias <name>                 Served model ID alias (default: kith-nano-v3)\n"
       << "  --serve-id <id>                Serve instance ID (default: annul-nano-serve)\n"
       << "  --assets-dir <dir>             Optional directory for triggers.json/route_profile.json\n"
@@ -95,6 +95,30 @@ void print_usage(const char* argv0) {
       << "  --triggers <path>              Path to triggers.json substrate (outage/calm/journal)\n"
       << "  --score-trim-tilt <f64>        Optional score rubric tilt (default: bundle config)\n"
       << "  --abstain-threshold <f64>      Optional choice abstain threshold in [0.0, 1.0]\n"
+      << "  --think-tokens <N>             System-1.5 short-thought budget 0..128 (default: 0, fast path only)\n"
+      << "  --think-margin <f64>           Skip thinking when top1-top2 >= margin, in [0.0, 1.0] (default: 0.0)\n"
+      << "  --think-logpool-w <f64>        Log-pool weight in [0.0, 1.0] on S1.5 readout vs T=1/TTT (default: 0.0, off)\n"
+      << "  --think-calc                   Enable deterministic S1.5 [[expr]] micro-evaluator injection (default: off)\n"
+      << "  --think-chains <N>             KV-forked S1.5 self-consistency chains 1..8 (default: 1, bit-exact v11)\n"
+      << "  --think-temp <f64>             Sampling temperature in [0.0, 2.0] for stochastic S1.5 chains (default: 0.55)\n"
+      << "  --compare-facts                Append deterministic [COMPARE] numeric-comparison facts to state\n"
+      << "  --compare-facts-tail           Append deterministic [COMPARE] facts after Options: / before Answer:\n"
+      << "  --choice-rev-margin <f64>      Run reversed-option T=1 pass & average logits when top1-top2 < margin (default: 0.0)\n"
+      << "  --duel-top2-margin <f64>       Symmetric AB+BA pruned top-2 duel when K>=3 and top1-top2 < margin, in [0.0, 1.0] (default: 0.0)\n"
+      << "  --fewshot-debias-gamma <f64>   Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
+      << "  --fewshot-zs-fuse <f64>        Blend weight in [0.0, 1.0] on de-diluted zero-shot TTT branch (default: 0.0)\n"
+      << "  --fewshot-ttt-lam <f64>        Convex support bias L2 regularization >= 0.0 (default: 0.0, off)\n"
+      << "  --fewshot-ttt-ridge <f64>      Weight >= 0.0 on Kernel Ridge Prototype s_ridge (default: 0.0)\n"
+      << "  --fewshot-ttt-alpha <f64>      Scale >= 0.0 on convex support bias b* (default: 1.0)\n"
+      << "  --fewshot-ttt-ridge-l14        Concatenate pre-collapse L14 mean hidden state with L34 in Kernel Ridge\n"
+      << "  --fewshot-ttt-sym              Symmetric 2-perm (fwd+rev) TTT-Support evaluation (default: off)\n"
+      << "  --no-fewshot-ttt-sym           Disable symmetric 2-perm TTT-Support evaluation (single shift=0 pass)\n"
+      << "  --fewshot-ttt-loocv            Closed-form Golub-Heath-Wahba LOOCV TTT gating + L34_perp + adaptive beta_fuse (default: off)\n"
+      << "  --no-fewshot-ttt-loocv         Disable LOOCV TTT gating (annul_v18b parity)\n"
+      << "  --rubric-verify-w <f64>        Blend weight in [0.0, 1.0] on State-Last K-tail binary rubric verifier (default: 0.0, off)\n"
+      << "  --rubric-verify-margin <f64>   Run rubric verifier when top1-top2 < margin, in [0.0, 1.0] (default: 1.0)\n"
+      << "  --hoist-letters                Bind letter prefixes (A) <key>) & option-order sort on hoisted few-shot examples (default: off)\n"
+      << "  --no-hoist-letters             Keep canonical unlettered hoisted few-shot examples (annul_v17 parity)\n"
       << "  --cubin <path>                 Catalyst-CUDA .cubin module path (required with --device cuda)\n"
       << "  --require-auth-scope           Enforce HMAC scope auth before prefix-cache lookup\n"
       << "  --scope-hmac-key <hex_or_env>  HMAC key (hex, env:VAR, or env var name; fallback ANNUL_SCOPE_HMAC_KEY)\n"
@@ -244,8 +268,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       int64_t n = 0;
-      if (!parse_i64(v, n) || n < 1 || n > 16) {
-        err = "invalid --slots (expected 1..16): " + std::string(v);
+      if (!parse_i64(v, n) || n < 1 || n > 64) {
+        err = "invalid --slots (expected 1..64): " + std::string(v);
         return false;
       }
       opts.srv.max_slots = static_cast<int32_t>(n);
@@ -266,8 +290,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       int64_t n = 0;
-      if (!parse_i64(v, n) || n < 1 || n > 512) {
-        err = "invalid --prefill-chunk (expected 1..512): " + std::string(v);
+      if (!parse_i64(v, n) || n < 1 || n > 4096) {
+        err = "invalid --prefill-chunk (expected 1..4096): " + std::string(v);
         return false;
       }
       opts.srv.prefill_chunk = static_cast<int32_t>(n);
@@ -333,6 +357,152 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
       opts.srv.cubin_path = std::string(v);
+    } else if (arg == "--think-tokens") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > 128) {
+        err = "invalid --think-tokens (expected 0..128): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_tokens = static_cast<int32_t>(n);
+    } else if (arg == "--think-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --think-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_margin = d;
+    } else if (arg == "--think-logpool-w") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --think-logpool-w (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_logpool_w = d;
+    } else if (arg == "--think-calc") {
+      opts.srv.default_think_calc = true;
+    } else if (arg == "--think-chains") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > 8) {
+        err = "invalid --think-chains (expected 1..8): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_chains = static_cast<int32_t>(n);
+    } else if (arg == "--think-temp") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 2.0) {
+        err = "invalid --think-temp (expected float in [0.0, 2.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.default_think_temp = d;
+    } else if (arg == "--compare-facts") {
+      opts.srv.compare_facts = true;
+    } else if (arg == "--compare-facts-tail") {
+      opts.srv.compare_facts_tail = true;
+    } else if (arg == "--choice-rev-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --choice-rev-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.choice_rev_margin = d;
+    } else if (arg == "--duel-top2-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --duel-top2-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.duel_top2_margin = d;
+    } else if (arg == "--fewshot-debias-gamma") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 2.0) {
+        err = "invalid --fewshot-debias-gamma (expected float in [0.0, 2.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_debias_gamma = d;
+    } else if (arg == "--fewshot-zs-fuse") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --fewshot-zs-fuse (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_zs_fuse = d;
+    } else if (arg == "--fewshot-ttt-lam") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-lam (expected finite float >= 0.0): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_ttt_lam = d;
+    } else if (arg == "--fewshot-ttt-ridge") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-ridge (expected finite float >= 0.0): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_ttt_ridge = d;
+    } else if (arg == "--fewshot-ttt-alpha") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-alpha (expected finite float >= 0.0): " + std::string(v);
+        return false;
+      }
+      opts.srv.fewshot_ttt_alpha = d;
+    } else if (arg == "--fewshot-ttt-ridge-l14") {
+      opts.srv.fewshot_ttt_ridge_l14 = true;
+    } else if (arg == "--fewshot-ttt-sym") {
+      opts.srv.fewshot_ttt_sym = true;
+    } else if (arg == "--no-fewshot-ttt-sym") {
+      opts.srv.fewshot_ttt_sym = false;
+    } else if (arg == "--fewshot-ttt-loocv") {
+      opts.srv.fewshot_ttt_loocv = true;
+    } else if (arg == "--no-fewshot-ttt-loocv") {
+      opts.srv.fewshot_ttt_loocv = false;
+    } else if (arg == "--rubric-verify-w") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --rubric-verify-w (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.rubric_verify_w = d;
+    } else if (arg == "--rubric-verify-margin") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      double d = 0.0;
+      if (!parse_f64(v, d) || d < 0.0 || d > 1.0) {
+        err = "invalid --rubric-verify-margin (expected float in [0.0, 1.0]): " + std::string(v);
+        return false;
+      }
+      opts.srv.rubric_verify_margin = d;
+    } else if (arg == "--hoist-letters") {
+      opts.srv.hoist_letters = true;
+    } else if (arg == "--no-hoist-letters") {
+      opts.srv.hoist_letters = false;
     } else if (arg == "--require-auth-scope") {
       opts.srv.require_authenticated_scope = true;
     } else if (arg == "--scope-hmac-key") {

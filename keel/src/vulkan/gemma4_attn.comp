@@ -85,10 +85,13 @@ void main() {
     }
 
     uint k_start = 0u;
-    if (pc.sliding_win > 0u && abs_q_pos + 1u > pc.sliding_win) {
+    uint k_end = min(pc.kv_len, abs_q_pos + 1u);
+    if (pc.sliding_win == 0xFFFFFFFFu) {
+        k_start = 0u;
+        k_end = pc.kv_len;
+    } else if (pc.sliding_win > 0u && abs_q_pos + 1u > pc.sliding_win) {
         k_start = abs_q_pos + 1u - pc.sliding_win;
     }
-    uint k_end = min(pc.kv_len, abs_q_pos + 1u);
 
     uint sg_id = gl_SubgroupID;
     uint sg_lane = gl_SubgroupInvocationID;

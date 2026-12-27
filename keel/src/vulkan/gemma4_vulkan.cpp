@@ -34,6 +34,8 @@ namespace {
 #include "gemma4_vision_attn.inc"
 #include "gemma4_kv_write.inc"
 #include "gemma4_layout_ops.inc"
+#include "gemma4_engram_gate.inc"
+#include "gemma4_engram_v3_gate_sconv.inc"
 
 constexpr uint64_t kDefaultMaxVramBudget = 4500000000ULL;  // < 4.50 GB strict ceiling
 constexpr uint32_t kMaxDescriptorSetsPerBatch = 4096u;
@@ -194,6 +196,8 @@ struct Gemma4VulkanRuntime::Impl {
   PipelineBundle vision_attn{};
   PipelineBundle kv_write{};
   PipelineBundle layout_ops{};
+  PipelineBundle engram_gate{};
+  PipelineBundle engram_v3_gate{};
 
   bool ensure_staging(uint64_t need, std::string& err) {
     if (staging.valid() && staging.size >= need) return true;
@@ -488,6 +492,8 @@ struct Gemma4VulkanRuntime::Impl {
       destroy_pipeline(device, vision_attn);
       destroy_pipeline(device, kv_write);
       destroy_pipeline(device, layout_ops);
+      destroy_pipeline(device, engram_gate);
+      destroy_pipeline(device, engram_v3_gate);
       if (desc_pool != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(device, desc_pool, nullptr);
         desc_pool = VK_NULL_HANDLE;
@@ -810,7 +816,12 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_kv_write, sizeof(kGemma4Spv_gemma4_kv_write), 4,
                                20, impl_->kv_write, err) ||
       !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_layout_ops, sizeof(kGemma4Spv_gemma4_layout_ops), 3,
-                               24, impl_->layout_ops, err)) {
+                               24, impl_->layout_ops, err) ||
+      !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_engram_gate, sizeof(kGemma4Spv_gemma4_engram_gate), 5,
+                               16, impl_->engram_gate, err) ||
+      !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_engram_v3_gate_sconv,
+                               sizeof(kGemma4Spv_gemma4_engram_v3_gate_sconv), 7, 28,
+                               impl_->engram_v3_gate, err)) {
     impl_->shutdown_locked();
     return false;
   }
@@ -1197,6 +1208,51 @@ bool Gemma4VulkanRuntime::dispatch_layout_ops(const VulkanBuffer& src_f32,
       impl_->layout_ops, {&src_f32, idx_u32, &dst_f32}, &pc, sizeof(pc), gx, 1u, 1u, err);
 }
 
+bool Gemma4VulkanRuntime::dispatch_engram_gate(const VulkanBuffer& h_io_f32,
+                                               const VulkanBuffer& k_raw_f32,
+                                               const VulkanBuffer& v_raw_f32,
+                                               const VulkanBuffer& q_norm_f32,
+                                               const VulkanBuffer& k_norm_f32,
+                                               uint32_t rows,
+                                               uint32_t cols,
+                                               float eps,
+                                               float inv_sqrt_h,
+                                               std::string& err) {
+  if (rows == 0u || cols == 0u) return true;
+  struct Push { uint32_t rows, cols; float eps, inv_sqrt_h; } pc{rows, cols, eps, inv_sqrt_h};
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->record_and_maybe_submit(
+      impl_->engram_gate, {&h_io_f32, &k_raw_f32, &v_raw_f32, &q_norm_f32, &k_norm_f32},
+      &pc, sizeof(pc), rows, 1u, 1u, err);
+}
+
+bool Gemma4VulkanRuntime::dispatch_engram_v3_gate(const VulkanBuffer& h_io_f32,
+                                                  const VulkanBuffer& k_raw_f32,
+                                                  const VulkanBuffer& u_ctx_f32,
+                                                  const VulkanBuffer& q_norm_f32,
+                                                  const VulkanBuffer& k_norm_f32,
+                                                  const VulkanBuffer& sconv_dw_f32,
+                                                  const VulkanBuffer& loop_gamma_f32,
+                                                  uint32_t rows,
+                                                  uint32_t cols,
+                                                  uint32_t lead,
+                                                  uint32_t k_lead,
+                                                  uint32_t loop_step,
+                                                  float eps,
+                                                  float inv_sqrt_h,
+                                                  std::string& err) {
+  if (rows == 0u || cols == 0u) return true;
+  struct Push {
+    uint32_t rows, cols, lead, k_lead, loop_step;
+    float eps, inv_sqrt_h;
+  } pc{rows, cols, lead, k_lead, loop_step, eps, inv_sqrt_h};
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->record_and_maybe_submit(
+      impl_->engram_v3_gate,
+      {&h_io_f32, &k_raw_f32, &u_ctx_f32, &q_norm_f32, &k_norm_f32, &sconv_dw_f32, &loop_gamma_f32},
+      &pc, sizeof(pc), rows, 1u, 1u, err);
+}
+
 bool Gemma4VulkanRuntime::dispatch_elementwise(const VulkanBuffer& a_f32,
                                                const VulkanBuffer* b_f32,
                                                const VulkanBuffer& out_f32,
@@ -1361,6 +1417,22 @@ bool Gemma4VulkanRuntime::dispatch_layout_ops(const VulkanBuffer&, const VulkanB
                                               const VulkanBuffer&, uint32_t, uint32_t, uint32_t,
                                               uint32_t, uint32_t, uint32_t, uint32_t,
                                               std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::dispatch_engram_gate(const VulkanBuffer&, const VulkanBuffer&,
+                                               const VulkanBuffer&, const VulkanBuffer&,
+                                               const VulkanBuffer&, uint32_t, uint32_t, float,
+                                               float, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::dispatch_engram_v3_gate(const VulkanBuffer&, const VulkanBuffer&,
+                                                  const VulkanBuffer&, const VulkanBuffer&,
+                                                  const VulkanBuffer&, const VulkanBuffer&,
+                                                  const VulkanBuffer&, uint32_t, uint32_t,
+                                                  uint32_t, uint32_t, uint32_t, float, float,
+                                                  std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }

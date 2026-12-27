@@ -771,6 +771,27 @@ struct Gemma4TensorView {
     }
   }
 
+  [[nodiscard]] bool read_i32(std::vector<int32_t>& out, std::string& err) const {
+    if (!valid()) {
+      err = "Gemma4TensorView::read_i32 on invalid tensor " + name;
+      return false;
+    }
+    if (dtype != Gemma4TensorDtype::I32) {
+      err = "expected I32 dtype on " + name;
+      return false;
+    }
+    const uint64_t n = num_elements();
+    if (n_bytes != static_cast<size_t>(n) * 4u) {
+      err = "I32 byte size mismatch on " + name;
+      return false;
+    }
+    out.resize(static_cast<size_t>(n));
+    if (n_bytes > 0u) {
+      std::memcpy(out.data(), data, n_bytes);
+    }
+    return true;
+  }
+
   [[nodiscard]] bool read_bf16(std::vector<uint16_t>& out, std::string& err) const {
     if (!valid()) {
       err = "Gemma4TensorView::read_bf16 on invalid tensor " + name;
@@ -862,6 +883,82 @@ struct Gemma4TensorView {
         }
         default:
           err = "gather_rows_f32 unsupported dtype on " + name;
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // Gather only the leading `prefix_cols` (`<= shape[1]`) of each row, emitting zeros for any
+  // `row_ids[r] == zero_sentinel` (`engram.v3` Matryoshka prefix slice + zero-masked heads).
+  [[nodiscard]] bool gather_rows_prefix_f32(
+      const uint32_t* row_ids,
+      size_t n_rows,
+      size_t prefix_cols,
+      uint32_t zero_sentinel,
+      float scale,
+      float* dst,
+      std::string& err) const {
+    if (!valid() || shape.size() != 2u || prefix_cols == 0u || prefix_cols > shape[1]) {
+      err = "gather_rows_prefix_f32 shape mismatch on " + name;
+      return false;
+    }
+    const uint64_t total_rows = shape[0];
+    const uint64_t full_cols = shape[1];
+    const size_t rb = row_bytes(full_cols);
+    if (rb == 0u) {
+      err = "gather_rows_prefix_f32 unsupported dtype on " + name;
+      return false;
+    }
+    if (dtype == Gemma4TensorDtype::Q8_0 &&
+        (prefix_cols % quant::kQ8_0BlockElems) != 0u) {
+      err = "gather_rows_prefix_f32 Q8_0 prefix_cols must be a multiple of 32 on " + name;
+      return false;
+    }
+    for (size_t r = 0u; r < n_rows; ++r) {
+      float* out_row = dst + r * prefix_cols;
+      const uint32_t idx = row_ids[r];
+      if (idx == zero_sentinel) {
+        std::fill(out_row, out_row + prefix_cols, 0.0f);
+        continue;
+      }
+      if (idx >= total_rows) {
+        err = "gather_rows_prefix_f32 row index out of range on " + name;
+        return false;
+      }
+      const uint8_t* src = data + static_cast<size_t>(idx) * rb;
+      switch (dtype) {
+        case Gemma4TensorDtype::BF16:
+          for (size_t c = 0u; c < prefix_cols; ++c) {
+            out_row[c] = quant::bf16_to_f32(quant::load_le16(src + c * 2u)) * scale;
+          }
+          break;
+        case Gemma4TensorDtype::F16:
+          for (size_t c = 0u; c < prefix_cols; ++c) {
+            out_row[c] = quant::f16_to_f32(quant::load_le16(src + c * 2u)) * scale;
+          }
+          break;
+        case Gemma4TensorDtype::F32:
+          for (size_t c = 0u; c < prefix_cols; ++c) {
+            float v = 0.0f;
+            std::memcpy(&v, src + c * 4u, 4u);
+            out_row[c] = v * scale;
+          }
+          break;
+        case Gemma4TensorDtype::Q8_0: {
+          const size_t nb = prefix_cols / quant::kQ8_0BlockElems;
+          for (size_t b = 0u; b < nb; ++b) {
+            const uint8_t* blk = src + b * quant::kQ8_0BlockBytes;
+            const float sc = quant::f16_to_f32(quant::load_le16(blk)) * scale;
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            for (size_t k = 0u; k < quant::kQ8_0BlockElems; ++k) {
+              out_row[b * quant::kQ8_0BlockElems + k] = sc * static_cast<float>(qs[k]);
+            }
+          }
+          break;
+        }
+        default:
+          err = "gather_rows_prefix_f32 unsupported dtype on " + name;
           return false;
       }
     }
@@ -1427,6 +1524,23 @@ class Gemma4ModelArchive {
     if (const auto v = root.get_i64("eoi_token_id")) arch_.tokens.eoi_token_id = static_cast<uint32_t>(*v);
     if (const auto v = root.get_i64("eoa_token_id")) arch_.tokens.eoa_token_id = static_cast<uint32_t>(*v);
     if (const auto v = root.get_i64("video_token_id")) arch_.tokens.video_token_id = static_cast<uint32_t>(*v);
+    if (arch_.engram_version == 0) {
+      if (const auto v = root.get_i64("engram_version")) arch_.engram_version = static_cast<int32_t>(*v);
+    }
+    if (arch_.engram_slice_dim == 0) {
+      if (const auto v = root.get_i64("engram_slice_dim")) arch_.engram_slice_dim = static_cast<int32_t>(*v);
+    }
+    if (arch_.engram_layers.empty()) {
+      if (const auto* el_jv = root.get("engram_layers")) {
+        if (const auto* arr = el_jv->as_array()) {
+          for (const auto& elem : *arr) {
+            if (const auto* num = elem.as_number()) {
+              arch_.engram_layers.push_back(static_cast<int32_t>(std::llround(*num)));
+            }
+          }
+        }
+      }
+    }
 
     if (!has_explicit_kv_prods || !has_explicit_head_dims) {
       const auto saved_kv = arch_.kv_producer_layer;
@@ -1435,7 +1549,7 @@ class Gemma4ModelArchive {
       if (has_explicit_kv_prods) arch_.kv_producer_layer = saved_kv;
       if (has_explicit_head_dims) arch_.head_dim_per_layer = saved_hd;
     }
-    return arch_.validate(err);
+    return arch_.validate(err, /*check_upper_loop_damping=*/false);
   }
 
   bool parse_text_config(
@@ -1451,6 +1565,9 @@ class Gemma4ModelArchive {
     if (const auto v = tc.get_i64("num_hidden_layers")) arch_.num_hidden_layers = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("num_attention_heads")) arch_.num_attention_heads = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("num_key_value_heads")) arch_.num_key_value_heads = static_cast<int32_t>(*v);
+    if (const auto v = tc.get_i64("num_global_key_value_heads")) {
+      arch_.num_global_key_value_heads = static_cast<int32_t>(*v);
+    }
     if (const auto v = tc.get_i64("head_dim")) arch_.head_dim = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("global_head_dim")) arch_.global_head_dim = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("intermediate_size")) arch_.intermediate_size = static_cast<int32_t>(*v);
@@ -1461,6 +1578,7 @@ class Gemma4ModelArchive {
     if (const auto v = tc.get_i64("max_position_embeddings")) arch_.max_position_embeddings = static_cast<int32_t>(*v);
     if (const auto v = tc.get_i64("max_seq")) arch_.max_position_embeddings = static_cast<int32_t>(*v);
     if (const auto v = tc.get_bool("use_double_wide_mlp")) arch_.use_double_wide_mlp = *v;
+    if (const auto v = tc.get_bool("bidirectional_full")) arch_.bidirectional_full = *v;
     if (const auto v = tc.get_bool("tie_word_embeddings")) arch_.tie_word_embeddings = *v;
     if (const auto v = tc.get_bool("attention_bias")) arch_.attention_bias = *v;
     if (const auto v = tc.get_bool("attention_k_eq_v")) arch_.attention_k_eq_v = *v;
@@ -1472,9 +1590,29 @@ class Gemma4ModelArchive {
     if (const auto v = tc.get_i64("pad_token_id")) arch_.tokens.pad_token_id = static_cast<uint32_t>(*v);
     if (const auto v = tc.get_i64("eos_token_id")) arch_.tokens.eos_token_id = static_cast<uint32_t>(*v);
     if (const auto v = tc.get_i64("bos_token_id")) arch_.tokens.bos_token_id = static_cast<uint32_t>(*v);
+    if (const auto v = tc.get_i64("unk_token_id")) arch_.tokens.unk_token_id = static_cast<uint32_t>(*v);
     if (const auto v = tc.get_f64("sliding_rope_theta")) arch_.sliding_rope.theta = *v;
     if (const auto v = tc.get_f64("full_rope_theta")) arch_.full_rope.theta = *v;
     if (const auto v = tc.get_f64("full_partial_rotary_factor")) arch_.full_rope.partial_rotary_factor = *v;
+    if (const auto v = tc.get_i64("engram_version")) arch_.engram_version = static_cast<int32_t>(*v);
+    if (const auto v = tc.get_i64("engram_slice_dim")) arch_.engram_slice_dim = static_cast<int32_t>(*v);
+    if (const auto* el_jv = tc.get("engram_layers")) {
+      const auto* arr = el_jv->as_array();
+      if (!arr) {
+        err = "config.json engram_layers must be an array";
+        return false;
+      }
+      arch_.engram_layers.clear();
+      arch_.engram_layers.reserve(arr->size());
+      for (const auto& elem : *arr) {
+        const auto* num = elem.as_number();
+        if (!num) {
+          err = "config.json engram_layers entries must be integers";
+          return false;
+        }
+        arch_.engram_layers.push_back(static_cast<int32_t>(std::llround(*num)));
+      }
+    }
 
     if (const auto* rp = tc.get("rope_parameters")) {
       if (const auto* sl = rp->get("sliding_attention")) {
@@ -1572,6 +1710,10 @@ class Gemma4ModelArchive {
     } else {
       arch_.upper_loop.start_layer = arch_.first_kv_shared_layer();
       arch_.upper_loop.end_layer = arch_.num_hidden_layers;
+      if (arch_.num_kv_shared_layers == 0) {
+        arch_.upper_loop.default_passes = 1;
+        arch_.upper_loop.max_passes = 1;
+      }
     }
     return true;
   }
@@ -1743,8 +1885,9 @@ class Gemma4ModelArchive {
       tensor_map_.emplace(tname, idx);
     }
 
-    // Update trained upper_loop.g_res presence flag.
+    // Update trained upper_loop.g_res presence flag and complete damping validation.
     arch_.upper_loop.has_trained_g_res = (find_tensor("upper_loop.g_res") != nullptr);
+    if (!arch_.validate(err, /*check_upper_loop_damping=*/true)) return false;
     is_gguf_ = false;
     source_path_ = st_path.string();
 
@@ -1801,6 +1944,9 @@ class Gemma4ModelArchive {
     }
     if (const auto v = gguf_doc_->kv_bool("gemma4.use_double_wide_mlp")) {
       arch_.use_double_wide_mlp = *v;
+    }
+    if (const auto v = gguf_doc_->kv_bool("gemma4.bidirectional_full")) {
+      arch_.bidirectional_full = *v;
     }
 
     // Explicit per-layer arrays in GGUF metadata (fail closed if malformed).
@@ -1859,7 +2005,7 @@ class Gemma4ModelArchive {
       }
     }
 
-    if (!arch_.validate(err)) return false;
+    if (!arch_.validate(err, /*check_upper_loop_damping=*/false)) return false;
 
     const auto& g_tensors = gguf_doc_->tensors();
     tensors_.reserve(g_tensors.size());
@@ -1882,6 +2028,7 @@ class Gemma4ModelArchive {
     }
 
     arch_.upper_loop.has_trained_g_res = (find_tensor("upper_loop.g_res") != nullptr);
+    if (!arch_.validate(err, /*check_upper_loop_damping=*/true)) return false;
     is_gguf_ = true;
     source_path_ = gguf_path;
 

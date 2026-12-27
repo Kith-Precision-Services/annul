@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Clean-room Vulkan compute shader: Fused Engram context-aware gated residual.
+//   inv_rms_h = rsqrt(mean(h^2) + eps)
+//   inv_rms_k = rsqrt(mean(k_raw^2) + eps)
+//   dot       = sum_d ((h[d] * inv_rms_h * q_norm[d]) * (k_raw[d] * inv_rms_k * k_norm[d]))
+//   gate      = sigmoid(dot * inv_sqrt_h)
+//   h[d]     += gate * v_raw[d]
+// Grid: (rows, 1, 1), Local: (256, 1, 1).
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer HBuf {
+    float h_io[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer KBuf {
+    float k_raw[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer VBuf {
+    float v_raw[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer QNormBuf {
+    float q_norm[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer KNormBuf {
+    float k_norm[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    float eps;
+    float inv_sqrt_h;
+} pc;
+
+shared float s_h2[256];
+shared float s_k2[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.rows) return;
+
+    uint base = row * pc.cols;
+    float h2 = 0.0;
+    float k2 = 0.0;
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        float hv = h_io[base + j];
+        float kv = k_raw[base + j];
+        h2 += hv * hv;
+        k2 += kv * kv;
+    }
+    s_h2[tid] = h2;
+    s_k2[tid] = k2;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_h2[tid] += s_h2[tid + stride];
+            s_k2[tid] += s_k2[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_rms_h = inversesqrt(s_h2[0] / float(pc.cols) + pc.eps);
+    float inv_rms_k = inversesqrt(s_k2[0] / float(pc.cols) + pc.eps);
+    barrier();
+
+    float dot = 0.0;
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        float qh = h_io[base + j] * inv_rms_h * q_norm[j];
+        float ke = k_raw[base + j] * inv_rms_k * k_norm[j];
+        dot += qh * ke;
+    }
+    s_h2[tid] = dot;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_h2[tid] += s_h2[tid + stride];
+        }
+        barrier();
+    }
+
+    float arg = clamp(-s_h2[0] * pc.inv_sqrt_h, -80.0, 80.0);
+    float gate = 1.0 / (1.0 + exp(arg));
+    for (uint j = tid; j < pc.cols; j += 256u) {
+        h_io[base + j] += gate * v_raw[base + j];
+    }
+}
