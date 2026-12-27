@@ -449,6 +449,8 @@ if(ANNUL_BUILD_TESTS)
   # Wave 1B: Keel BPE v2 (Inkling2) + Inkling Tool FSM + Clean-Room Apache-2.0 Sampler
   annul_add_vellum_test(annul_tokenizer_inkling2_test
     "keel/tests/tokenizer_inkling2_test.cpp")
+  annul_add_vellum_test(annul_tokenizer_tekken_test
+    "keel/tests/tokenizer_tekken_test.cpp")
   annul_add_vellum_test(annul_native_vellum_sampler_test
     "keel/tests/native_vellum_sampler_test.cpp")
   annul_add_vellum_test(annul_native_tool_grammar_test

@@ -4,6 +4,7 @@
 #include "tokenizer_regex.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cstring>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <filesystem>
 
 namespace kps::keel {
 namespace {
@@ -536,6 +538,400 @@ bool match_special_trie(const std::vector<SpecialTokenTrieNode>& trie,
   return false;
 }
 
+// --- Tekken (tekken.json) support -------------------------------------------------
+// tekken.json is a JSON object: config (version, default_num_special_tokens),
+// vocab (byte-level entries by rank, token_bytes base64), special_tokens (by
+// rank). Specials occupy the first default_num_special_tokens ids; the regular
+// vocabulary follows by rank. There is no merges list: merges are derived from
+// ranks once at load, exactly as a GGUF converter derives them.
+struct TekkenJson {
+  std::uint64_t default_num_special_tokens{0};
+  bool has_num_special{false};
+  std::string version;
+  struct VocabEntry {
+    std::uint64_t rank{0};
+    std::string token_bytes_b64;
+  };
+  struct SpecialEntry {
+    std::uint64_t rank{0};
+    std::string token_str;
+  };
+  std::vector<VocabEntry> vocab;
+  std::vector<SpecialEntry> specials;
+};
+
+// Minimal cursor JSON reader for the tekken.json schema. Reads only the fields
+// the loader needs; every other value is skipped structurally. Any malformed
+// input fails the whole parse instead of guessing.
+class TekkenJsonParser {
+ public:
+  const std::string& error() const { return err_; }
+  explicit TekkenJsonParser(std::string text) : s_(std::move(text)) {}
+
+  bool parse(TekkenJson* out) {
+    if (!take('{')) return fail("expected '{'");
+    skip_ws();
+    if (take('}')) return true;
+    while (true) {
+      skip_ws();
+      std::string key;
+      if (!parse_string(&key)) return false;
+      if (!take(':')) return fail("expected ':'");
+      skip_ws();
+      if (key == "config") {
+        if (!parse_config(out)) return false;
+      } else if (key == "vocab") {
+        if (!parse_vocab(out)) return false;
+      } else if (key == "special_tokens") {
+        if (!parse_specials(out)) return false;
+      } else if (!skip_value()) {
+        return false;
+      }
+      skip_ws();
+      if (take('}')) return true;
+      if (!take(',')) return fail("expected ',' or '}'");
+    }
+  }
+
+ private:
+  bool fail(const std::string& msg) {
+    err_ = msg + " at byte " + std::to_string(pos_);
+    return false;
+  }
+  bool at_end() const { return pos_ >= s_.size(); }
+  char peek() const { return at_end() ? '\0' : s_[pos_]; }
+  bool take(char c) {
+    if (peek() != c) return false;
+    ++pos_;
+    return true;
+  }
+  void skip_ws() {
+    while (!at_end() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' ||
+                         s_[pos_] == '\r'))
+      ++pos_;
+  }
+  bool literal(const char* word) {
+    const std::size_t n = std::strlen(word);
+    if (s_.compare(pos_, n, word) != 0) return fail("bad literal");
+    pos_ += n;
+    return true;
+  }
+  static void append_utf8(std::string* out, std::uint32_t cp) {
+    if (cp < 0x80) {
+      out->push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+      out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+  bool hex4(std::uint32_t* out) {
+    if (pos_ + 4 > s_.size()) return fail("short \\u escape");
+    std::uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+      const char c = s_[pos_++];
+      v <<= 4;
+      if (c >= '0' && c <= '9')
+        v |= static_cast<std::uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f')
+        v |= static_cast<std::uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F')
+        v |= static_cast<std::uint32_t>(c - 'A' + 10);
+      else
+        return fail("bad hex digit in \\u escape");
+    }
+    *out = v;
+    return true;
+  }
+  bool parse_string(std::string* out) {
+    if (!take('"')) return fail("expected string");
+    out->clear();
+    while (true) {
+      if (at_end()) return fail("unterminated string");
+      const char c = s_[pos_++];
+      if (c == '"') return true;
+      if (c == '\\') {
+        if (at_end()) return fail("unterminated escape");
+        const char e = s_[pos_++];
+        switch (e) {
+          case '"': out->push_back('"'); break;
+          case '\\': out->push_back('\\'); break;
+          case '/': out->push_back('/'); break;
+          case 'b': out->push_back('\b'); break;
+          case 'f': out->push_back('\f'); break;
+          case 'n': out->push_back('\n'); break;
+          case 'r': out->push_back('\r'); break;
+          case 't': out->push_back('\t'); break;
+          case 'u': {
+            std::uint32_t cp = 0;
+            if (!hex4(&cp)) return false;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+              // High surrogate: a \\uXXXX low surrogate must follow.
+              if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u')
+                return fail("lone high surrogate");
+              pos_ += 2;
+              std::uint32_t lo = 0;
+              if (!hex4(&lo)) return false;
+              if (lo < 0xDC00 || lo > 0xDFFF) return fail("bad low surrogate");
+              cp = 0x10000 + ((cp - 0xD800) << 12) + (lo - 0xDC00);
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+              return fail("lone low surrogate");
+            }
+            append_utf8(out, cp);
+            break;
+          }
+          default: return fail("bad escape");
+        }
+      } else if (static_cast<unsigned char>(c) < 0x20) {
+        return fail("raw control char in string");
+      } else {
+        out->push_back(c);
+      }
+    }
+  }
+  bool parse_uint(std::uint64_t* out) {
+    skip_ws();
+    if (peek() < '0' || peek() > '9') return fail("expected unsigned integer");
+    std::uint64_t v = 0;
+    while (peek() >= '0' && peek() <= '9') {
+      v = v * 10 + static_cast<std::uint64_t>(peek() - '0');
+      ++pos_;
+    }
+    *out = v;
+    return true;
+  }
+  bool parse_bool(bool* out) {
+    if (peek() == 't') {
+      if (!literal("true")) return false;
+      *out = true;
+      return true;
+    }
+    if (peek() == 'f') {
+      if (!literal("false")) return false;
+      *out = false;
+      return true;
+    }
+    return fail("expected boolean");
+  }
+  bool skip_value() {
+    skip_ws();
+    const char c = peek();
+    if (c == '"') {
+      std::string tmp;
+      return parse_string(&tmp);
+    }
+    if (c == '{') {
+      if (!take('{')) return false;
+      skip_ws();
+      if (take('}')) return true;
+      while (true) {
+        skip_ws();
+        std::string key;
+        if (!parse_string(&key)) return false;
+        if (!take(':')) return fail("expected ':'");
+        skip_ws();
+        if (!skip_value()) return false;
+        skip_ws();
+        if (take('}')) return true;
+        if (!take(',')) return fail("expected ',' or '}'");
+      }
+    }
+    if (c == '[') {
+      if (!take('[')) return false;
+      skip_ws();
+      if (take(']')) return true;
+      while (true) {
+        if (!skip_value()) return false;
+        skip_ws();
+        if (take(']')) return true;
+        if (!take(',')) return fail("expected ',' or ']'");
+      }
+    }
+    if (c == 't') return literal("true");
+    if (c == 'f') return literal("false");
+    if (c == 'n') return literal("null");
+    if (c == '-' || (c >= '0' && c <= '9')) {
+      while (peek() == '-' || peek() == '+' || peek() == '.' || peek() == 'e' ||
+             peek() == 'E' || (peek() >= '0' && peek() <= '9'))
+        ++pos_;
+      return true;
+    }
+    return fail("unexpected value");
+  }
+  bool parse_config(TekkenJson* out) {
+    if (!take('{')) return fail("expected config object");
+    skip_ws();
+    if (take('}')) return true;
+    while (true) {
+      skip_ws();
+      std::string key;
+      if (!parse_string(&key)) return false;
+      if (!take(':')) return fail("expected ':'");
+      skip_ws();
+      if (key == "default_num_special_tokens") {
+        if (!parse_uint(&out->default_num_special_tokens)) return false;
+        out->has_num_special = true;
+      } else if (key == "version") {
+        if (!parse_string(&out->version)) return false;
+      } else if (!skip_value()) {
+        return false;
+      }
+      skip_ws();
+      if (take('}')) return true;
+      if (!take(',')) return fail("expected ',' or '}'");
+    }
+  }
+  bool parse_vocab(TekkenJson* out) {
+    if (!take('[')) return fail("expected vocab array");
+    skip_ws();
+    if (take(']')) return true;
+    while (true) {
+      if (!take('{')) return fail("expected vocab object");
+      TekkenJson::VocabEntry entry;
+      bool have_rank = false, have_bytes = false;
+      skip_ws();
+      if (!take('}')) {
+        while (true) {
+          skip_ws();
+          std::string key;
+          if (!parse_string(&key)) return false;
+          if (!take(':')) return fail("expected ':'");
+          skip_ws();
+          if (key == "rank") {
+            if (!parse_uint(&entry.rank)) return false;
+            have_rank = true;
+          } else if (key == "token_bytes") {
+            if (!parse_string(&entry.token_bytes_b64)) return false;
+            have_bytes = true;
+          } else if (!skip_value()) {
+            return false;
+          }
+          skip_ws();
+          if (take('}')) break;
+          if (!take(',')) return fail("expected ',' or '}'");
+        }
+      }
+      if (!have_rank || !have_bytes) return fail("vocab entry missing rank/token_bytes");
+      out->vocab.push_back(std::move(entry));
+      skip_ws();
+      if (take(']')) return true;
+      if (!take(',')) return fail("expected ',' or ']'");
+      skip_ws();
+    }
+  }
+  bool parse_specials(TekkenJson* out) {
+    if (!take('[')) return fail("expected special_tokens array");
+    skip_ws();
+    if (take(']')) return true;
+    while (true) {
+      if (!take('{')) return fail("expected special object");
+      TekkenJson::SpecialEntry entry;
+      bool have_rank = false, have_str = false;
+      skip_ws();
+      if (!take('}')) {
+        while (true) {
+          skip_ws();
+          std::string key;
+          if (!parse_string(&key)) return false;
+          if (!take(':')) return fail("expected ':'");
+          skip_ws();
+          if (key == "rank") {
+            if (!parse_uint(&entry.rank)) return false;
+            have_rank = true;
+          } else if (key == "token_str") {
+            if (!parse_string(&entry.token_str)) return false;
+            have_str = true;
+          } else if (!skip_value()) {
+            return false;
+          }
+          skip_ws();
+          if (take('}')) break;
+          if (!take(',')) return fail("expected ',' or '}'");
+        }
+      }
+      if (!have_rank || !have_str) return fail("special entry missing rank/token_str");
+      out->specials.push_back(std::move(entry));
+      skip_ws();
+      if (take(']')) return true;
+      if (!take(',')) return fail("expected ',' or ']'");
+      skip_ws();
+    }
+  }
+
+  std::string s_;
+  std::size_t pos_{0};
+  std::string err_;
+};
+
+// Standard base64 decode (RFC 4648, '=' padding). Refuses any other shape.
+bool base64_decode(const std::string& in, std::string* out) {
+  out->clear();
+  out->reserve((in.size() / 4) * 3 + 3);
+  std::uint32_t acc = 0;
+  int bits = 0;
+  for (const char ch : in) {
+    std::uint32_t v = 0;
+    if (ch >= 'A' && ch <= 'Z') v = static_cast<std::uint32_t>(ch - 'A');
+    else if (ch >= 'a' && ch <= 'z') v = static_cast<std::uint32_t>(ch - 'a' + 26);
+    else if (ch >= '0' && ch <= '9') v = static_cast<std::uint32_t>(ch - '0' + 52);
+    else if (ch == '+') v = 62;
+    else if (ch == '/') v = 63;
+    else if (ch == '=') {
+      if (bits == 0) return false;  // padding only after a partial group
+      break;
+    } else return false;
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(static_cast<char>((acc >> bits) & 0xFF));
+    }
+  }
+  return true;
+}
+
+// Derive BPE merges from a rank-ordered byte-level vocabulary, exactly as a
+// GGUF converter derives them: for each token in rank order, every split whose
+// two halves are themselves tokens is a merge, emitted in left-part rank
+// order. The merge rank is the emission index, matching the merges file order
+// the GGUF loader reads.
+void derive_tekken_merges(const std::vector<std::string>& regular_tokens,
+                          TokenizerTable* t) {
+  std::unordered_map<std::string, std::uint64_t> rank_of;
+  rank_of.reserve(regular_tokens.size() * 2);
+  for (std::uint64_t i = 0; i < regular_tokens.size(); ++i)
+    rank_of.emplace(regular_tokens[static_cast<std::size_t>(i)], i);
+  std::vector<std::pair<std::uint64_t, std::string>> splits;
+  int rank = 0;
+  std::string left, right;
+  for (const std::string& token : regular_tokens) {
+    splits.clear();
+    for (std::size_t cut = 0; cut < token.size();) {
+      const std::size_t n = utf8_char_len(token, cut);
+      cut += n;
+      if (cut >= token.size()) break;  // no code point left for the right half
+      left.assign(token, 0, cut);
+      right.assign(token, cut, std::string::npos);
+      const auto li = rank_of.find(left);
+      if (li == rank_of.end()) continue;
+      const auto ri = rank_of.find(right);
+      if (ri == rank_of.end()) continue;
+      splits.emplace_back(li->second, left + " " + right);
+    }
+    std::sort(splits.begin(), splits.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& s : splits) t->bpe_ranks.emplace(s.second, rank++);
+  }
+  t->n_merges = static_cast<std::uint64_t>(rank);
+}
 }  // namespace
 
 void finalize_tokenizer_table(TokenizerTable* t) {
@@ -840,6 +1236,156 @@ TokenizerTable load_tokenizer_from_gguf(const std::string& path) {
   return t;
 }
 
+TokenizerTable load_tokenizer_from_tekken(const std::string& path) {
+  TokenizerTable t;
+  t.path = path;
+  if (path.empty()) {
+    t.note = "empty path";
+    return t;
+  }
+  std::filesystem::path file_path(path);
+  std::error_code ec;
+  if (std::filesystem::is_directory(file_path, ec)) {
+    file_path /= "tekken.json";
+    t.path = file_path.string();
+  }
+  std::ifstream in(file_path, std::ios::binary);
+  if (!in) {
+    t.note = "unreadable:" + t.path;
+    return t;
+  }
+  std::ostringstream content;
+  content << in.rdbuf();
+  TekkenJson parsed;
+  TekkenJsonParser parser(content.str());
+  if (!parser.parse(&parsed)) {
+    t.note = "bad tekken.json: " + parser.error();
+    return t;
+  }
+  if (parsed.version.empty()) {
+    t.note = "tekken.json: missing config.version";
+    return t;
+  }
+  const std::uint64_t n_special = parsed.has_num_special
+                                      ? parsed.default_num_special_tokens
+                                      : static_cast<std::uint64_t>(parsed.specials.size());
+  if (parsed.specials.size() != n_special) {
+    t.note = "tekken.json: special_tokens count " +
+             std::to_string(parsed.specials.size()) + " != default_num_special_tokens " +
+             std::to_string(n_special);
+    return t;
+  }
+  std::sort(parsed.specials.begin(), parsed.specials.end(),
+            [](const auto& a, const auto& b) { return a.rank < b.rank; });
+  for (std::uint64_t i = 0; i < parsed.specials.size(); ++i) {
+    if (parsed.specials[static_cast<std::size_t>(i)].rank != i) {
+      t.note = "tekken.json: special ranks not contiguous at " + std::to_string(i);
+      return t;
+    }
+  }
+  std::sort(parsed.vocab.begin(), parsed.vocab.end(),
+            [](const auto& a, const auto& b) { return a.rank < b.rank; });
+  for (std::uint64_t i = 0; i < parsed.vocab.size(); ++i) {
+    if (parsed.vocab[static_cast<std::size_t>(i)].rank != i) {
+      t.note = "tekken.json: vocab ranks not contiguous at " + std::to_string(i);
+      return t;
+    }
+  }
+  const auto& byte_table = gpt2_byte_table();
+  std::vector<std::string> regular_pieces;
+  regular_pieces.reserve(parsed.vocab.size());
+  for (const auto& entry : parsed.vocab) {
+    std::string raw;
+    if (!base64_decode(entry.token_bytes_b64, &raw)) {
+      t.note = "tekken.json: bad base64 token_bytes at rank " + std::to_string(entry.rank);
+      return t;
+    }
+    std::string piece;
+    piece.reserve(raw.size() * 2);
+    for (const unsigned char b : raw) piece += byte_table[b];
+    regular_pieces.push_back(std::move(piece));
+  }
+  t.tokens.reserve(n_special + regular_pieces.size());
+  for (const auto& entry : parsed.specials) t.tokens.push_back(entry.token_str);
+  for (const std::string& piece : regular_pieces) t.tokens.push_back(piece);
+  t.token_types.assign(t.tokens.size(), static_cast<std::uint8_t>(TokenType::Normal));
+  for (std::uint64_t i = 0; i < n_special; ++i)
+    t.token_types[static_cast<std::size_t>(i)] =
+        static_cast<std::uint8_t>(TokenType::Control);
+  t.model = "gpt2";
+  t.pre = "tekken-" + parsed.version;
+  // Special ids by the literal strings the GGUF of this family carries.
+  for (std::uint64_t i = 0; i < t.tokens.size(); ++i) {
+    const std::string& p = t.tokens[static_cast<std::size_t>(i)];
+    if (p == "<unk>") {
+      t.unk_id = i;
+      t.unk_known = true;
+    } else if (p == "<s>") {
+      t.bos_id = i;
+      t.bos_known = true;
+    } else if (p == "</s>") {
+      t.eos_id = i;
+      t.eos_known = true;
+    } else if (p == "<pad>") {
+      t.pad_id = i;
+      t.pad_known = true;
+    }
+  }
+  t.add_bos = true;
+  t.add_eos = false;
+  derive_tekken_merges(regular_pieces, &t);
+  finalize_tokenizer_table(&t);
+  return t;
+}
+
+namespace {
+std::string lower_ext(const std::filesystem::path& p) {
+  std::string ext = p.extension().string();
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext;
+}
+bool has_gguf_magic(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  char magic[4];
+  return static_cast<bool>(in) && read_exact(in, magic, 4) &&
+         std::memcmp(magic, "GGUF", 4) == 0;
+}
+}  // namespace
+
+TokenizerTable load_tokenizer(const std::string& path) {
+  TokenizerTable t;
+  t.path = path;
+  if (path.empty()) {
+    t.note = "empty path";
+    return t;
+  }
+  std::error_code ec;
+  const std::filesystem::path p(path);
+  if (std::filesystem::is_directory(p, ec)) {
+    const std::filesystem::path tekken = p / "tekken.json";
+    if (std::filesystem::is_regular_file(tekken, ec))
+      return load_tokenizer_from_tekken(tekken.string());
+    std::vector<std::filesystem::path> ggufs;
+    for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
+      if (entry.is_regular_file(ec) && lower_ext(entry.path()) == ".gguf")
+        ggufs.push_back(entry.path());
+    }
+    if (ggufs.size() == 1) return load_tokenizer_from_gguf(ggufs.front().string());
+    t.note = ggufs.empty() ? "no tekken.json or .gguf in folder: " + path
+                           : "ambiguous: " + std::to_string(ggufs.size()) +
+                                 " .gguf files in folder: " + path;
+    return t;
+  }
+  if (std::filesystem::is_regular_file(p, ec)) {
+    if (lower_ext(p) == ".gguf") return load_tokenizer_from_gguf(path);
+    if (lower_ext(p) == ".json") return load_tokenizer_from_tekken(path);
+    if (has_gguf_magic(p)) return load_tokenizer_from_gguf(path);
+    t.note = "unsupported tokenizer file (want .gguf or tekken.json): " + path;
+    return t;
+  }
+  t.note = "not found: " + path;
+  return t;
+}
 bool is_control_token(const TokenizerTable& t, std::uint64_t id) {
   if (!t.loaded || id >= t.tokens.size()) return false;
   return token_type_of(t, id) == TokenType::Control;

@@ -84,6 +84,18 @@ void finalize_tokenizer_table(TokenizerTable* t);
 // Walk GGUF metadata; load tokens + merges + token_type + special IDs.
 TokenizerTable load_tokenizer_from_gguf(const std::string& path);
 
+// Load a Mistral Tekken tokenizer from a tekken.json file (v15 family): special
+// tokens occupy the first default_num_special_tokens ids, the byte-level
+// vocabulary follows by rank, and merges are derived from ranks exactly as a
+// GGUF converter derives them. Returns the same TokenizerTable shape as
+// load_tokenizer_from_gguf (pre = "tekken-v15" for a v15 file). A folder is
+// accepted and resolved to its tekken.json.
+TokenizerTable load_tokenizer_from_tekken(const std::string& path);
+
+// Dispatch on what is there: a folder (tekken.json inside, else a lone .gguf),
+// a .gguf file, or a tekken.json file. Refuses anything else with a note.
+TokenizerTable load_tokenizer(const std::string& path);
+
 // Returns true iff id is a control token (TokenType::Control).
 bool is_control_token(const TokenizerTable& t, std::uint64_t id);
 
