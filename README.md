@@ -86,6 +86,9 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 
 ### 1. Build Core, `annul_hearth_serve` & Full CTest Suite (CPU / Host, Linux or macOS)
 
+The build needs CMake, a C++20 compiler and the PCRE2 headers (`pcre2-devel` on Fedora, `libpcre2-dev` on Debian and
+Ubuntu, `pcre2` in Homebrew).
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
 cmake --build build -j
@@ -135,11 +138,12 @@ cmake --build build-aql --target annul_vellum_serve annul_vellum_executor annul_
   --slots 28 --ctx 1048576 --prefill-chunk 1024 \
   --host 127.0.0.1 --port 8080
 
-# 3. Serve Inkling 2 Small Lean v2 (4x1M unified TQ4 pool, 106.7 GiB peak UMA)
-ANNUL_KV_QUANT=tq4 ANNUL_CATALYST_HSACO=./vellum_gfx1151.hsaco \
-  ANNUL_WIDE_DRAFT_LIMIT=2 ANNUL_WIDE_MULTI_DRAFT_LIMIT=0 \
-  ./build-aql/annul_vellum_executor --model /path/to/Inkling-2-Small-Lean-v2.gguf \
-  --dspark /path/to/dspark-Inkling-2-Small-Lean-r1.gguf --lanes 4 --ctx 1048576 --kv-pool-tokens 1048576
+# 3. Serve Inkling 2 Small Lean v2 (4x1M lanes, 1M TQ4 pool)
+./build-aql/annul_vellum_serve \
+  --model /path/to/Inkling-2-Small-Lean-v2-IQ2_XXS-IQ2_S.gguf \
+  --hsaco ./vellum_gfx1151.hsaco \
+  --kv-quant tq4 --kv-pool-tokens 1048576 --slots 4 --ctx 1048576 \
+  --host 127.0.0.1 --port 8080
 ```
 
 ### 4. NVIDIA Ampere RTX 3090 (Clean-Room Catalyst-CUDA `sm_86`, Zero `libcudart`/`libcublas`)
@@ -191,6 +195,9 @@ python3 catalyst/mlx/annul_vellum_mlx_serve.py \
   --model-dir /path/to/mlx-model-dir \
   --port 8080
 ```
+
+This does not run from the public source yet: part of the HTTP code of `annul_vellum_peer` has not been published. To
+serve Inkling 2 Mini on a Mac, use `annul_vellum_serve` from section 5 with the GGUF.
 
 ## Licensing, CI Hygiene & Sponsorship
 
