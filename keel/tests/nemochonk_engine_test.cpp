@@ -52,7 +52,8 @@ float max_abs_diff_vec(const std::vector<float>& a, const std::vector<float>& b)
   assert(a.size() == b.size());
   float md = 0.0f;
   for (size_t i = 0; i < a.size(); ++i) {
-    md = std::max(md, std::fabs(a[i] - b[i]));
+    const float d = std::fabs(a[i] - b[i]);
+    if (!(d <= md)) md = std::isnan(d) ? std::numeric_limits<float>::infinity() : d;
   }
   return md;
 }
@@ -91,9 +92,24 @@ void run_isolated(Fn&& fn) {
 #endif
 }
 
-// `word` is the best of `scores`, or so near to it that scores off by `slack` / 2 each could have put it first.
-bool best_within(const std::vector<float>& scores, int32_t word, float slack) {
-  return *std::max_element(scores.begin(), scores.end()) - scores[static_cast<size_t>(word)] <= slack;
+int32_t best_word(const std::vector<float>& scores) {
+  return static_cast<int32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+}
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+constexpr bool kOnAmd = true;
+#else
+constexpr bool kOnAmd = false;
+#endif
+
+// AMD reads one word, several words and several callers by different kernels, some of them in half precision. Where a test
+// compares two such roads, `amd` is the distance measured there and `exact` the one asked everywhere else.
+constexpr float limit(float exact, float amd) { return kOnAmd ? amd : exact; }
+
+// The two roads name the same best word. On AMD the words may differ where their scores stand within `slack`.
+bool same_best_word(const std::vector<float>& scores, int32_t best, int32_t other, float slack) {
+  if (best == other) return true;
+  return kOnAmd && scores[static_cast<size_t>(best)] - scores[static_cast<size_t>(other)] <= slack;
 }
 
 // For a test that holds two engines at once. A process opens an AMD card only once, so there it is left out, and said.
@@ -943,7 +959,8 @@ void test_r2_solospec_tree_and_draft(
         const float md = max_abs_diff_vec(tree_logits[static_cast<size_t>(u)], seq_lg);
         worst_diff = std::max(worst_diff, md);
         assert(md < 5e-2f);
-        assert(best_within(seq_lg, tree_am[static_cast<size_t>(u)], 2.0f * 5e-2f));
+        assert(tree_am[static_cast<size_t>(u)] == best_word(tree_logits[static_cast<size_t>(u)]));
+        assert(same_best_word(seq_lg, seq_am[0], tree_am[static_cast<size_t>(u)], 2.0f * 5e-2f));
       }
 
       // Commit non-contiguous path {0, 2, 6, 11, 15} on slot 0 (needs_compact == true!)
@@ -1705,37 +1722,49 @@ bool same_words_or_a_tie(
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
 // On AMD a guess that is taken back brings the recurrent state back from a 16-bit copy, so the scores after it move a
 // little and a word may change where it was close, or where an expert was. So the scores are compared, on given words:
-// each word read with three guesses beside it that are taken back, against the same words read one at a time.
+// `keep` words checked together with wrong guesses that are taken back, against the same words read one at a time.
 void check_scores_after_taking_back(
     NemoChonkAqlEngine& eng, const std::vector<int32_t>& prompt, const std::vector<int32_t>& words) {
   std::string err;
   std::vector<int32_t> am;
-  for (int32_t slot : {0, 1}) {
-    eng.reset_slot(slot);
-    eng.select_slot(slot);
-    for (int32_t w : prompt) {
-      const int32_t one[1] = {w};
-      assert(eng.forward_trunk(one, 1, am, nullptr, err));
+  for (int32_t keep = 1; keep < NemoChonkAqlEngine::kMaxVerifyW; ++keep) {
+    for (int32_t slot : {0, 1}) {
+      eng.reset_slot(slot);
+      eng.select_slot(slot);
+      for (int32_t w : prompt) {
+        const int32_t one[1] = {w};
+        assert(eng.forward_trunk(one, 1, am, nullptr, err));
+      }
     }
+    size_t near = 0, all = 0;
+    float farthest = 0.0f;
+    for (size_t at = 0; at + static_cast<size_t>(keep) <= words.size(); at += static_cast<size_t>(keep)) {
+      std::vector<int32_t> step(words.begin() + static_cast<std::ptrdiff_t>(at),
+                                words.begin() + static_cast<std::ptrdiff_t>(at) + keep);
+      while (static_cast<int32_t>(step.size()) < NemoChonkAqlEngine::kMaxVerifyW) step.push_back((step.back() + 17) % 64);
+      std::vector<std::vector<float>> checked;
+      eng.select_slot(0);
+      const int32_t base = eng.active_pos(), n = static_cast<int32_t>(step.size());
+      assert(eng.forward_trunk_impl(step, n, am, nullptr, nullptr, err, &checked) && checked.size() == step.size());
+      assert(eng.rollback_mtp_chain(base, keep, n, err) && eng.active_pos() == base + keep);
+      eng.select_slot(1);
+      for (int32_t k = 0; k < keep; ++k, ++all) {
+        std::vector<float> plain;
+        const int32_t one[1] = {step[static_cast<size_t>(k)]};
+        assert(eng.forward_trunk(one, 1, am, &plain, err));
+        const float d = max_abs_diff_vec(checked[static_cast<size_t>(k)], plain);
+        near += d < 0.15f ? 1u : 0u;
+        farthest = std::max(farthest, d);
+        if (d >= 0.15f) std::printf("[INFO] %d kept: word %zu is %.2f off\n", keep, all, d);
+      }
+    }
+    std::printf("[INFO] %d kept, the rest taken back: %zu of %zu words within 0.15 of plain writing, farthest %.2f\n",
+                keep, near, all, farthest);
+    assert(near * 4 >= all * 3 && farthest < 2.0f);
   }
-  size_t near = 0;
-  for (int32_t w : words) {
-    std::vector<std::vector<float>> checked;
-    std::vector<float> plain;
-    eng.select_slot(0);
-    const int32_t base = eng.active_pos();
-    const std::vector<int32_t> step = {w, (w + 17) % 64, (w + 31) % 64, (w + 45) % 64};
-    assert(eng.forward_trunk_impl(step, 4, am, nullptr, nullptr, err, &checked) && checked.size() == 4u);
-    assert(eng.rollback_mtp_chain(base, 1, 4, err));
-    eng.select_slot(1);
-    const int32_t one[1] = {w};
-    assert(eng.forward_trunk(one, 1, am, &plain, err));
-    near += max_abs_diff_vec(checked[0], plain) < 0.15f ? 1u : 0u;
-  }
-  assert(near * 4 >= words.size() * 3);
-  std::printf("[PASS] guesses taken back leave the scores of plain writing (%zu of %zu words within 0.15)\n", near, words.size());
   for (int32_t slot : {1, 0}) eng.reset_slot(slot);
   eng.select_slot(0);
+  std::printf("[PASS] guesses taken back leave the scores of plain writing\n");
 }
 #endif
 
@@ -3146,15 +3175,9 @@ int main() {
       const float md = max_abs_diff_vec(l_bat, l_seq);
       worst_md = std::max(worst_md, md);
       const float cs = cosine_similarity_vec(l_bat, l_seq);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      // From 8 words on, AMD attends in half precision; up to 4 the words are read by the kernels for one.
-      assert(cs > 0.999f && t_bat == t_seq);
-      if (m_len <= 4) assert(md < 1e-3f);
-      continue;
-#endif
-      assert(cs > 0.9999f);
+      assert(cs > limit(0.9999f, 0.999f));
 #if !defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL
-      assert(md < 1e-3f && t_bat == t_seq);
+      assert(md < (m_len <= 4 ? 1e-3f : limit(1e-3f, 0.15f)) && t_bat == t_seq);
 #else
       // Metal AMX switch at M>=5 can nudge a near-tied MoE router on synthetic weights; keep tight cos + check M<=4 exact.
       if (m_len <= 4) {
@@ -3178,7 +3201,7 @@ int main() {
 
   // PR #201 lifts: 128/256 d2t hot-vocab Q4Soa draft head (raw + safetensors), linear mtp=4,
   // confidence early-stop, and blk_mtp_override_v1 BF16->Q8Soa repack verification.
-  run_isolated_two_engines("draft vocabulary, linear drafts and overrides", [&]() {
+  run_isolated_two_engines("draft vocabulary and linear drafts", [&]() {
     const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
     std::vector<std::span<const uint8_t>> v256_shards = {
         std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
@@ -3281,8 +3304,19 @@ int main() {
       assert(!em.empty() && em[0] == seq_plain[1]);
     }
 
+    std::printf("[PASS] PR #201 lifts: d2t 128/256 (bin+safetensors) exact mtp=4 greedy 12/12 parity, and conf_stop early halt!\n");
+    std::fflush(stdout);
+  });
+
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    // Verify blk_mtp_override_v1 BF16 override repacks into Q8Soa (never left raw BF16!)
+  // A blk_mtp_override_v1 file in BF16 is packed into Q8Soa, never left raw.
+  run_isolated([&]() {
+    const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
+    std::string terr;
+    NemoChonkAqlEngine eng_full;
+    assert(eng_full.init(make_test_init_opts(128, 32, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env), terr));
+    assert(eng_full.load_model_from_memory({std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())}, terr));
+    const std::string pid_tag = std::to_string(static_cast<long long>(::getpid()));
     {
       const std::string ov_path = "/tmp/annul_test_mtp_override_" + pid_tag + ".safetensors";
       const int32_t D = eng_full.arch().dim;
@@ -3317,16 +3351,151 @@ int main() {
       std::remove(ov_path.c_str());
       assert(eng_full.mtp_override_is_q8());
     }
+    std::printf("[PASS] a BF16 override of the drafter is packed into Q8Soa\n");
+  });
 #endif
-    std::printf("[PASS] PR #201 lifts: d2t 128/256 (bin+safetensors) exact mtp=4 greedy 12/12 parity, conf_stop early halt, and Q8Soa override check!\n");
-    std::fflush(stdout);
+
+  // bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) against an FP64 reference (<1e-3), alone in its process.
+  run_isolated([&]() {
+    auto f32_to_bf16_rn = [](float x) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &x, 4);
+      u += 0x7fffu + ((u >> 16) & 1u);
+      return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+      uint32_t u = static_cast<uint32_t>(b) << 16;
+      float f = 0.0f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    constexpr int32_t K = 256;
+    const int32_t ns[3] = {24, 72, 512};
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<uint16_t> w0(static_cast<size_t>(ns[0]) * K);
+    std::vector<uint16_t> w1(static_cast<size_t>(ns[1]) * K);
+    std::vector<uint16_t> w2(static_cast<size_t>(ns[2]) * K);
+    for (auto& v : w0) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : w1) v = f32_to_bf16_rn(dist(rng));
+    for (auto& v : w2) v = f32_to_bf16_rn(dist(rng));
+    std::vector<float> x_all(8u * K);
+    for (auto& v : x_all) v = dist(rng);
+
+    auto ref_fp64 = [&](const std::vector<uint16_t>& w, int32_t N, int32_t M) {
+      std::vector<float> y(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t n = 0; n < N; ++n) {
+          double acc = 0.0;
+          for (int32_t k = 0; k < K; ++k) {
+            acc += static_cast<double>(bf16_to_f32(w[static_cast<size_t>(n) * K + k])) *
+                   static_cast<double>(x_all[static_cast<size_t>(m) * K + k]);
+          }
+          y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+        }
+      }
+      return y;
+    };
+
+    // Host FMA simulation of k_nc_bf16_multi_proj_m8 (always verified on CPU/Metal/AQL!)
+    for (int32_t M = 1; M <= 8; ++M) {
+      const std::vector<uint16_t>* ws[3] = {&w0, &w1, &w2};
+      for (int p = 0; p < 3; ++p) {
+        const int32_t N = ns[p];
+        const auto y_ref = ref_fp64(*ws[p], N, M);
+        std::vector<float> y_sim(static_cast<size_t>(M) * N, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < N; ++n) {
+            float lane_acc[32] = {};
+            for (int32_t lane = 0; lane < 32; ++lane) {
+              for (int32_t s = 0; s + lane * 8 < K; s += 256) {
+                const int32_t col = s + lane * 8;
+                float d = 0.0f;
+                for (int32_t j = 0; j < 8; ++j) {
+                  d = std::fma(bf16_to_f32((*ws[p])[static_cast<size_t>(n) * K + col + j]),
+                               x_all[static_cast<size_t>(m) * K + col + j], d);
+                }
+                lane_acc[lane] += d;
+              }
+            }
+            float tot = 0.0f;
+            for (int32_t lane = 0; lane < 32; ++lane) tot += lane_acc[lane];
+            y_sim[static_cast<size_t>(m) * N + n] = tot;
+          }
+        }
+        assert(max_abs_diff_vec(y_sim, y_ref) < 1e-3f);
+      }
+    }
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    {
+      catalyst::KfdRuntime kfd;
+      catalyst::HsacoModule mod{};
+      std::string kerr;
+      assert(kfd.init(kerr));
+      const std::string hp = hsaco_env ? std::string(hsaco_env) : std::string("nemochonk_gfx1151.hsaco");
+      assert(kfd.load_hsaco_file(hp, mod, kerr));
+      const catalyst::AqlKernelInfo* km8 = nullptr;
+      for (const auto& ki : mod.parsed.kernels) {
+        if (ki.name == "k_nc_bf16_multi_proj_m8" ||
+            (ki.name.size() > 23u && ki.name.compare(0, 23u, "k_nc_bf16_multi_proj_m8") == 0 && ki.name[23] == '.')) {
+          km8 = &ki;
+          break;
+        }
+      }
+      assert(km8 != nullptr && "missing k_nc_bf16_multi_proj_m8 in HSACO");
+      catalyst::KfdBuffer bw0{}, bw1{}, bw2{}, bx{}, by0{}, by1{}, by2{}, bka{};
+      auto au = [&](size_t bytes, catalyst::KfdBuffer& b) {
+        assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, b, kerr));
+      };
+      au(w0.size() * 2u, bw0); au(w1.size() * 2u, bw1); au(w2.size() * 2u, bw2);
+      au(x_all.size() * 4u, bx);
+      au(8u * ns[0] * 4u, by0); au(8u * ns[1] * 4u, by1); au(8u * ns[2] * 4u, by2);
+      au(4096u, bka);
+      std::memcpy(bw0.cpu_ptr, w0.data(), w0.size() * 2u);
+      std::memcpy(bw1.cpu_ptr, w1.data(), w1.size() * 2u);
+      std::memcpy(bw2.cpu_ptr, w2.data(), w2.size() * 2u);
+      std::memcpy(bx.cpu_ptr, x_all.data(), x_all.size() * 4u);
+      const auto hctx = kfd.hidden_kernarg_context();
+      for (int32_t M = 1; M <= 8; ++M) {
+        const uint32_t gx = static_cast<uint32_t>((ns[0] + ns[1] + ns[2] + 3) / 4);
+        catalyst::KernargPacker kp(*km8, std::span<uint8_t>(bka.cpu_bytes(), km8->kernarg_segment_size));
+        assert(kp.push_ptr(bw0.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(ns[0], kerr) &&
+               kp.push_ptr(bw1.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(ns[1], kerr) &&
+               kp.push_ptr(bw2.va, kerr) && kp.push_ptr(by2.va, kerr) && kp.push<int32_t>(ns[2], kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(bx.va, kerr) && kp.push<int32_t>(M, kerr) && kp.push<int32_t>(K, kerr) &&
+               kp.finalize(gx, 1, 1, 128, 1, 1, kerr, hctx));
+        catalyst::AqlKernelDispatchPacket pkt{};
+        assert(kfd.make_dispatch_packet(mod, *km8, bka.va, gx, 1, 1, 128, 1, 1, pkt, kerr));
+        std::atomic_thread_fence(std::memory_order_release);
+        assert(kfd.submit_raw_burst(std::span<catalyst::AqlKernelDispatchPacket>(&pkt, 1), true, kerr));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        auto chk = [&](const catalyst::KfdBuffer& by, const std::vector<uint16_t>& w, int32_t N) {
+          std::vector<float> got(static_cast<size_t>(M) * N);
+          std::memcpy(got.data(), by.cpu_ptr, got.size() * 4u);
+          const auto ref = ref_fp64(w, N, M);
+          assert(max_abs_diff_vec(got, ref) < 1e-3f);
+        };
+        chk(by0, w0, ns[0]); chk(by1, w1, ns[1]); chk(by2, w2, ns[2]);
+      }
+      kfd.free_buffer(bw0); kfd.free_buffer(bw1); kfd.free_buffer(bw2);
+      kfd.free_buffer(bx); kfd.free_buffer(by0); kfd.free_buffer(by1); kfd.free_buffer(by2);
+      kfd.free_buffer(bka);
+      kfd.unload_hsaco(mod);
+      kfd.shutdown();
+    }
+#endif
+    std::printf("[PASS] bf16_multi_proj_m8 (N=24,72,512; M=1..8) <1e-3 parity!\n");
   });
 
   // Wave 5 (PR #206) unit tests:
   //   1. Non-identity d2t remap in forward_mtp_step_one on step 1 (record) AND baked step 2+ (replay) + 1-burst chain.
   //   2. pos >= dsa_topk sparse DSA baked verify + blk.40 sliding-window + minp_extract parity.
   //   3. bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) parity vs FP64 reference (<1e-3).
-  run_isolated_two_engines("baked drafts and verify, bf16 multi projection", [&]() {
+  run_isolated_two_engines("baked drafts and verify", [&]() {
     const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
     std::vector<std::span<const uint8_t>> v256_shards = {
         std::span<const uint8_t>(v256_gguf.data(), v256_gguf.size())};
@@ -3485,142 +3654,7 @@ int main() {
       }
     }
 
-    // 3. bf16_multi_proj_m8 (N=24, 72, 512; M=1..8) parity vs FP64 reference (<1e-3)
-    {
-      auto f32_to_bf16_rn = [](float x) -> uint16_t {
-        uint32_t u = 0;
-        std::memcpy(&u, &x, 4);
-        u += 0x7fffu + ((u >> 16) & 1u);
-        return static_cast<uint16_t>(u >> 16);
-      };
-      auto bf16_to_f32 = [](uint16_t b) -> float {
-        uint32_t u = static_cast<uint32_t>(b) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, 4);
-        return f;
-      };
-      constexpr int32_t K = 256;
-      const int32_t ns[3] = {24, 72, 512};
-      std::mt19937 rng(20261225u);
-      std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
-      std::vector<uint16_t> w0(static_cast<size_t>(ns[0]) * K);
-      std::vector<uint16_t> w1(static_cast<size_t>(ns[1]) * K);
-      std::vector<uint16_t> w2(static_cast<size_t>(ns[2]) * K);
-      for (auto& v : w0) v = f32_to_bf16_rn(dist(rng));
-      for (auto& v : w1) v = f32_to_bf16_rn(dist(rng));
-      for (auto& v : w2) v = f32_to_bf16_rn(dist(rng));
-      std::vector<float> x_all(8u * K);
-      for (auto& v : x_all) v = dist(rng);
-
-      auto ref_fp64 = [&](const std::vector<uint16_t>& w, int32_t N, int32_t M) {
-        std::vector<float> y(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
-        for (int32_t m = 0; m < M; ++m) {
-          for (int32_t n = 0; n < N; ++n) {
-            double acc = 0.0;
-            for (int32_t k = 0; k < K; ++k) {
-              acc += static_cast<double>(bf16_to_f32(w[static_cast<size_t>(n) * K + k])) *
-                     static_cast<double>(x_all[static_cast<size_t>(m) * K + k]);
-            }
-            y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
-          }
-        }
-        return y;
-      };
-
-      // Host FMA simulation of k_nc_bf16_multi_proj_m8 (always verified on CPU/Metal/AQL!)
-      for (int32_t M = 1; M <= 8; ++M) {
-        const std::vector<uint16_t>* ws[3] = {&w0, &w1, &w2};
-        for (int p = 0; p < 3; ++p) {
-          const int32_t N = ns[p];
-          const auto y_ref = ref_fp64(*ws[p], N, M);
-          std::vector<float> y_sim(static_cast<size_t>(M) * N, 0.0f);
-          for (int32_t m = 0; m < M; ++m) {
-            for (int32_t n = 0; n < N; ++n) {
-              float lane_acc[32] = {};
-              for (int32_t lane = 0; lane < 32; ++lane) {
-                for (int32_t s = 0; s + lane * 8 < K; s += 256) {
-                  const int32_t col = s + lane * 8;
-                  float d = 0.0f;
-                  for (int32_t j = 0; j < 8; ++j) {
-                    d = std::fma(bf16_to_f32((*ws[p])[static_cast<size_t>(n) * K + col + j]),
-                                 x_all[static_cast<size_t>(m) * K + col + j], d);
-                  }
-                  lane_acc[lane] += d;
-                }
-              }
-              float tot = 0.0f;
-              for (int32_t lane = 0; lane < 32; ++lane) tot += lane_acc[lane];
-              y_sim[static_cast<size_t>(m) * N + n] = tot;
-            }
-          }
-          assert(max_abs_diff_vec(y_sim, y_ref) < 1e-3f);
-        }
-      }
-
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      {
-        catalyst::KfdRuntime kfd;
-        catalyst::HsacoModule mod{};
-        std::string kerr;
-        assert(kfd.init(kerr));
-        const std::string hp = hsaco_env ? std::string(hsaco_env) : std::string("nemochonk_gfx1151.hsaco");
-        assert(kfd.load_hsaco_file(hp, mod, kerr));
-        const catalyst::AqlKernelInfo* km8 = nullptr;
-        for (const auto& ki : mod.parsed.kernels) {
-          if (ki.name == "k_nc_bf16_multi_proj_m8" ||
-              (ki.name.size() > 23u && ki.name.compare(0, 23u, "k_nc_bf16_multi_proj_m8") == 0 && ki.name[23] == '.')) {
-            km8 = &ki;
-            break;
-          }
-        }
-        assert(km8 != nullptr && "missing k_nc_bf16_multi_proj_m8 in HSACO");
-        catalyst::KfdBuffer bw0{}, bw1{}, bw2{}, bx{}, by0{}, by1{}, by2{}, bka{};
-        auto au = [&](size_t bytes, catalyst::KfdBuffer& b) {
-          assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, b, kerr));
-        };
-        au(w0.size() * 2u, bw0); au(w1.size() * 2u, bw1); au(w2.size() * 2u, bw2);
-        au(x_all.size() * 4u, bx);
-        au(8u * ns[0] * 4u, by0); au(8u * ns[1] * 4u, by1); au(8u * ns[2] * 4u, by2);
-        au(4096u, bka);
-        std::memcpy(bw0.cpu_ptr, w0.data(), w0.size() * 2u);
-        std::memcpy(bw1.cpu_ptr, w1.data(), w1.size() * 2u);
-        std::memcpy(bw2.cpu_ptr, w2.data(), w2.size() * 2u);
-        std::memcpy(bx.cpu_ptr, x_all.data(), x_all.size() * 4u);
-        const auto hctx = kfd.hidden_kernarg_context();
-        for (int32_t M = 1; M <= 8; ++M) {
-          const uint32_t gx = static_cast<uint32_t>((ns[0] + ns[1] + ns[2] + 3) / 4);
-          catalyst::KernargPacker kp(*km8, std::span<uint8_t>(bka.cpu_bytes(), km8->kernarg_segment_size));
-          assert(kp.push_ptr(bw0.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(ns[0], kerr) &&
-                 kp.push_ptr(bw1.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(ns[1], kerr) &&
-                 kp.push_ptr(bw2.va, kerr) && kp.push_ptr(by2.va, kerr) && kp.push<int32_t>(ns[2], kerr) &&
-                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
-                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
-                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
-                 kp.push_ptr(bx.va, kerr) && kp.push<int32_t>(M, kerr) && kp.push<int32_t>(K, kerr) &&
-                 kp.finalize(gx, 1, 1, 128, 1, 1, kerr, hctx));
-          catalyst::AqlKernelDispatchPacket pkt{};
-          assert(kfd.make_dispatch_packet(mod, *km8, bka.va, gx, 1, 1, 128, 1, 1, pkt, kerr));
-          std::atomic_thread_fence(std::memory_order_release);
-          assert(kfd.submit_raw_burst(std::span<catalyst::AqlKernelDispatchPacket>(&pkt, 1), true, kerr));
-          std::atomic_thread_fence(std::memory_order_acquire);
-          auto chk = [&](const catalyst::KfdBuffer& by, const std::vector<uint16_t>& w, int32_t N) {
-            std::vector<float> got(static_cast<size_t>(M) * N);
-            std::memcpy(got.data(), by.cpu_ptr, got.size() * 4u);
-            const auto ref = ref_fp64(w, N, M);
-            assert(max_abs_diff_vec(got, ref) < 1e-3f);
-          };
-          chk(by0, w0, ns[0]); chk(by1, w1, ns[1]); chk(by2, w2, ns[2]);
-        }
-        kfd.free_buffer(bw0); kfd.free_buffer(bw1); kfd.free_buffer(bw2);
-        kfd.free_buffer(bx); kfd.free_buffer(by0); kfd.free_buffer(by1); kfd.free_buffer(by2);
-        kfd.free_buffer(bka);
-        kfd.unload_hsaco(mod);
-        kfd.shutdown();
-      }
-#endif
-    }
-
-    std::printf("[PASS] Wave 5 (PR #206): non-identity d2t baked step1/step2+ remap, pos>=dsa_topk sparse baked + 1-burst chain + minp_extract, and bf16_multi_proj_m8 (N=24,72,512; M=1..8) <1e-3 parity!\n");
+    std::printf("[PASS] Wave 5 (PR #206): non-identity d2t baked step1/step2+ remap, pos>=dsa_topk sparse baked + 1-burst chain + minp_extract parity!\n");
     std::fflush(stdout);
   });
 
