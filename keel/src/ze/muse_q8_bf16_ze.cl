@@ -12,8 +12,16 @@
 #define ANNUL_MUSE_Q8_BF16_ZE_CL
 
 #include "muse_core_ze.cl"
+#include "../../include/kps/keel/muse_q8_tiles.hpp"
 
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+// Q8 layer weights come row-major (scale stride > 0) or in muse_q8_tiles.hpp tiles (scale stride < 0).
+// Byte offset of row `r`, column `c`; tiled weights run contiguously only inside 128 bytes.
+inline size_t ze_q8_at(int r, int c, int K, int tiled) {
+  return tiled ? (MUSE_Q8_TILE_ROW_OFFSET(r, K) + MUSE_Q8_TILE_COL_OFFSET(c))
+               : ((size_t)r * (size_t)K + (size_t)c);
+}
 
 // ---------------------------------------------------------------------------
 // 1. Q8_0 SOA x Q8_1 GEMV M=1 — K-Coalesced uint4 Bursts (0 SLM, 0 Barriers!)
@@ -41,10 +49,9 @@ __kernel void k_hearth_q8_0_gemv_m1(
   if (!has0) return;
   int r1 = r0 + 1;
   int has1 = (r1 < N);
-  int nblk = K >> 5;
   int n16 = K >> 4;
-  __global const uint4* w0_4 = (__global const uint4*)(W_qs + (size_t)r0 * (size_t)K);
-  __global const uint4* w1_4 = has1 ? (__global const uint4*)(W_qs + (size_t)r1 * (size_t)K) : 0;
+  int tiled = (d_row_stride < 0);
+  d_row_stride = abs(d_row_stride);
   __global const ushort* d0 = W_d + (size_t)r0 * (size_t)d_row_stride;
   __global const ushort* d1 = has1 ? (W_d + (size_t)r1 * (size_t)d_row_stride) : 0;
   __global const uint4* x4 = (__global const uint4*)X_qs;
@@ -55,10 +62,10 @@ __kernel void k_hearth_q8_0_gemv_m1(
     int b = i >> 1;
     uint4 xv = x4[i];
     float xd = X_d[b];
-    int dp0 = ze_sdot16(w0_4[i], xv);
+    int dp0 = ze_sdot16(*(__global const uint4*)(W_qs + ze_q8_at(r0, i << 4, K, tiled)), xv);
     acc0 = fma(ze_f16_to_f32(d0[b]) * xd, (float)dp0, acc0);
     if (has1) {
-      int dp1 = ze_sdot16(w1_4[i], xv);
+      int dp1 = ze_sdot16(*(__global const uint4*)(W_qs + ze_q8_at(r1, i << 4, K, tiled)), xv);
       acc1 = fma(ze_f16_to_f32(d1[b]) * xd, (float)dp1, acc1);
     }
   }
@@ -224,7 +231,8 @@ inline void ze_q8_0_dpas16_int8_impl(
   int m_rem = max(0, min(8, M - m_base));
   int m_tile_rem = min(16, M - m_tile);
   int nblk = K >> 5;
-  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
+  int tiled = (d_stride < 0);
+  d_stride = abs(d_stride);
   __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
@@ -242,9 +250,8 @@ inline void ze_q8_0_dpas16_int8_impl(
         ? X_d[(size_t)(m_tile + tid) * (size_t)nblk + (size_t)b] : 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      uint4 lo = wq4[(b << 1) + 0];
-      uint4 hi = wq4[(b << 1) + 1];
-      int8 wv = as_int8((uint8)(lo, hi));
+      __global const uint4* wq4 = (__global const uint4*)(W_qs + ze_q8_at(gn, b << 5, K, tiled));
+      int8 wv = as_int8((uint8)(wq4[0], wq4[1]));
       int mb = m_grp * 8;
       short8 a0 = (short8)(sX[mb+0][lane], sX[mb+1][lane], sX[mb+2][lane], sX[mb+3][lane],
                            sX[mb+4][lane], sX[mb+5][lane], sX[mb+6][lane], sX[mb+7][lane]);
@@ -315,7 +322,8 @@ inline void ze_q8_0_dpas32_int8_impl(
   int m_rem = max(0, min(8, M - m_base));
   int m_tile_rem = min(32, M - m_tile);
   int nblk = K >> 5;
-  __global const uint4* wq4 = active ? (__global const uint4*)(W_qs + (size_t)gn * (size_t)K) : 0;
+  int tiled = (d_stride < 0);
+  d_stride = abs(d_stride);
   __global const ushort* wd = active ? (W_d + (size_t)gn * (size_t)d_stride) : 0;
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
@@ -333,9 +341,8 @@ inline void ze_q8_0_dpas32_int8_impl(
         ? X_d[(size_t)(m_tile + tid) * (size_t)nblk + (size_t)b] : 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (active && m_rem > 0) {
-      uint4 lo = wq4[(b << 1) + 0];
-      uint4 hi = wq4[(b << 1) + 1];
-      int8 wv = as_int8((uint8)(lo, hi));
+      __global const uint4* wq4 = (__global const uint4*)(W_qs + ze_q8_at(gn, b << 5, K, tiled));
+      int8 wv = as_int8((uint8)(wq4[0], wq4[1]));
       int mb = m_grp * 8;
       short8 a0 = (short8)(sX[mb+0][lane], sX[mb+1][lane], sX[mb+2][lane], sX[mb+3][lane],
                            sX[mb+4][lane], sX[mb+5][lane], sX[mb+6][lane], sX[mb+7][lane]);
@@ -412,6 +419,8 @@ inline void ze_q8_0_dpas64_int8_impl(
   int m_rem = max(0, min(32, M - m_base));
   int m_tile_rem = min(64, M - m_tile);
   int nblk = K >> 5;
+  int tiled = (d_stride < 0);
+  d_stride = abs(d_stride);
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
@@ -430,7 +439,7 @@ inline void ze_q8_0_dpas64_int8_impl(
       int u0 = (u4 & 1) << 2;
       int rn = wg_n + rw;
       uint4 v = (rn < N && (kb == 0 || has_b1))
-          ? ((__global const uint4*)(W_qs + (size_t)rn * (size_t)K + (size_t)((b0 + kb) << 5)))[u4 & 1]
+          ? ((__global const uint4*)(W_qs + ze_q8_at(rn, (b0 + kb) << 5, K, tiled)))[u4 & 1]
           : (uint4)(0u);
       sW[kb][u0 + 0][rw] = v.x;
       sW[kb][u0 + 1][rw] = v.y;
@@ -573,6 +582,8 @@ inline void ze_q8_0_dpas128_int8_impl(
   int m_rem = max(0, min(32, M - m_base));
   int m_tile_rem = min(128, M - m_tile);
   int nblk = K >> 5;
+  int tiled = (d_stride < 0);
+  d_stride = abs(d_stride);
   __global const uint* x_u32 = (__global const uint*)X_qs;
   int row_u32 = K >> 2;
 
@@ -589,7 +600,7 @@ inline void ze_q8_0_dpas128_int8_impl(
       int u0 = (u4 & 1) << 2;
       int rn = wg_n + rw;
       uint4 v = (rn < N && (kb == 0 || has_b1))
-          ? ((__global const uint4*)(W_qs + (size_t)rn * (size_t)K + (size_t)((b0 + kb) << 5)))[u4 & 1]
+          ? ((__global const uint4*)(W_qs + ze_q8_at(rn, (b0 + kb) << 5, K, tiled)))[u4 & 1]
           : (uint4)(0u);
       sW[kb][u0 + 0][rw] = v.x;
       sW[kb][u0 + 1][rw] = v.y;
@@ -702,7 +713,7 @@ __kernel void k_muse_q8_0_dpas128_int8_strided(
 // Legacy FP16 / BF16 Q8_0 fallback entrypoints (kept for module parity).
 // High-occupancy K-split Q8_0 SOA x Q8_1 XMX DPAS.8x8 for wide matrices (e.g. DFlash-2!).
 // Grid: (ceil(N/16), ceil(M/(M_TILES*8)), 1), Local: 128 (8 simd16 K-splits, 0 WG barriers in K!).
-// Loads 4 Q8_0 blocks (128 B = 2 full 64 B cachelines) per row via 100% coalesced uint2 bursts
+// Loads 4 Q8_0 blocks (128 B = 2 full 64 B cachelines) per row via 100% coalesced uint2 bursts, one step ahead,
 // into subgroup-private bank-conflict-free s_w[8][16][33] (16.5 KiB), reuses s_w as s_red.
 // Exact arg contract matches k_muse_q8_0_dpas{16,32}_int8 (requires (K & 127) == 0).
 #define ZE_Q8_KS_LOAD_A_ROW8(BASE_ROW, B_IDX)                                                 \
@@ -750,6 +761,16 @@ __kernel void k_muse_q8_0_dpas128_int8_strided(
     barrier(CLK_LOCAL_MEM_FENCE);                                                             \
   } while (0)
 
+// Starts loading 16 rows x 128 B of step BK into registers. A 16-row workgroup never crosses a 64-row tile,
+// so tiled weights are one contiguous 2 KiB run and row-major weights step by K.
+#define ZE_Q8_KS_FETCH(BK)                                                                          \
+  do {                                                                                              \
+    __global const uchar* _w = W_qs + ze_q8_at(wg_n, (BK) << 7, K, tiled) + (size_t)(lane << 3);    \
+    _Pragma("unroll")                                                                               \
+    for (int _r = 0; _r < 16; ++_r)                                                                 \
+      w_next[_r] = (wg_n + _r < N) ? *((__global const uint2*)(_w + (size_t)_r * w_row_b)) : (uint2)(0u);\
+  } while (0)
+
 #define DEFINE_ZE_Q8_DPAS_KS_INT8_BODY(M_TILES, K_SPLITS, DST_COL_OFF, DST_STRIDE)            \
   const int kMRows = (M_TILES) * 8;                                                           \
   int wg_n = (int)get_group_id(0) * 16;                                                       \
@@ -764,6 +785,9 @@ __kernel void k_muse_q8_0_dpas128_int8_strided(
   int active = (gn < N);                                                                      \
   int nblk = K >> 5;                                                                          \
   int n_k4 = K >> 7;                                                                          \
+  int tiled = (d_stride < 0);                                                                 \
+  int wd_stride = abs(d_stride);                                                              \
+  size_t w_row_b = tiled ? (size_t)MUSE_Q8_TILE_BYTES : (size_t)K;                            \
   size_t row_u16 = (size_t)(K >> 1);                                                          \
   __global const ushort* x_u16 = (__global const ushort*)X_qs;                                \
                                                                                               \
@@ -774,21 +798,19 @@ __kernel void k_muse_q8_0_dpas128_int8_strided(
   float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);                                        \
   float8 acc4 = (float8)(0.0f), acc5 = (float8)(0.0f);                                        \
                                                                                               \
+  uint2 w_next[16];                                                                           \
+  if (sg < n_k4) ZE_Q8_KS_FETCH(sg);                                                          \
   __attribute__((opencl_unroll_hint(1)))                                                      \
   for (int bk = sg; bk < n_k4; bk += (K_SPLITS)) {                                            \
     int b0 = bk << 2;                                                                         \
-    size_t k_byte_off = (size_t)(bk << 7) + (size_t)(lane << 3);                              \
     _Pragma("unroll")                                                                         \
     for (int r = 0; r < 16; ++r) {                                                            \
-      int rn = wg_n + r;                                                                      \
-      uint2 v = (rn < N)                                                                      \
-          ? *((__global const uint2*)(W_qs + (size_t)rn * (size_t)K + k_byte_off))            \
-          : (uint2)(0u);                                                                      \
-      s_w[sg][r][(lane << 1) + 0] = v.x;                                                      \
-      s_w[sg][r][(lane << 1) + 1] = v.y;                                                      \
+      s_w[sg][r][(lane << 1) + 0] = w_next[r].x;                                              \
+      s_w[sg][r][(lane << 1) + 1] = w_next[r].y;                                              \
     }                                                                                         \
+    if (bk + (K_SPLITS) < n_k4) ZE_Q8_KS_FETCH(bk + (K_SPLITS));                              \
     if (active) {                                                                             \
-      __global const ushort* wd_row = W_d + (size_t)gn * (size_t)d_stride + (size_t)b0;       \
+      __global const ushort* wd_row = W_d + (size_t)gn * (size_t)wd_stride + (size_t)b0;      \
       _Pragma("unroll")                                                                       \
       for (int j = 0; j < 4; ++j) s_wd[sg][lane][j] = ze_f16_to_f32(wd_row[j]);               \
     } else {                                                                                  \
@@ -874,6 +896,9 @@ DEFINE_ZE_Q8_DPAS_KS_INT8(k_muse_q8_0_dpas48_ks16_int8, 6, 16)
 DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas16_ks16_int8_strided, 2, 16)
 DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas32_ks16_int8_strided, 4, 16)
 DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas48_ks16_int8_strided, 6, 16)
+// K/V is 512 rows x 6656: 32 workgroups x 26 splits, two even 128-byte steps each.
+DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas16_ks26_int8_strided, 2, 26)
+DEFINE_ZE_Q8_DPAS_KS_INT8_STRIDED(k_muse_q8_0_dpas32_ks26_int8_strided, 4, 26)
 
 // Coalesced zero-K-barrier K-split Q8_0 SOA x FP16 XMX DPAS.f16 (replaces scalar wmma16).
 // Grid: (ceil(N/16), 1, 1), Local: 128 (8 simd16 K-splits/N-tile, 8 KiB epilogue SLM).
@@ -1967,5 +1992,145 @@ __kernel void k_muse_q8_0_gemv_gather(
     if (out_compact_logits != 0) out_compact_logits[(size_t)m * (size_t)id_stride + (size_t)ci] = v;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Q8_0 matrix for 64 rows and up: the group lays its 64 rows out once a step as the multiplier's own operands (8 rows x 32 columns a
+// block), a step ahead, and each of its 16 subgroups takes 16 output columns. Same sums in the same order as the dpas64/dpas128 int8
+// kernels, so the same bits. Grid: (ceil(N / 256), ceil(M / 64)), local 256. Needs K % 128 == 0.
+// ---------------------------------------------------------------------------
+#pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
+#pragma OPENCL EXTENSION cl_intel_subgroup_local_block_io : enable
+typedef struct { uint8 b[4]; ushort4 d; } Q8xW;      // 128 columns of 16 rows, one row a lane, and their four scales
+typedef struct { ushort4 r[4]; float d; } Q8xA;      // 128 columns of this subgroup's four rows, and one of their 16 scales a lane
+inline Q8xW q8x_fetch_w(__global const uchar* W, __global const ushort* Wd, int n, int N, int ks, int K, int tiled, int sd) {
+  Q8xW w; __global const uint8* p = (__global const uint8*)(W + ze_q8_at(min(n, N - 1), ks << 7, K, tiled));
+  w.b[0] = vload8(0, (__global const uint*)p); w.b[1] = vload8(1, (__global const uint*)p); w.b[2] = vload8(2, (__global const uint*)p); w.b[3] = vload8(3, (__global const uint*)p);
+  w.d = vload4(0, Wd + (size_t)min(n, N - 1) * (size_t)sd + (size_t)(ks << 2)); return w;
+}
+inline Q8xA q8x_fetch_a(__global const char* X, __global const float* Xd, int row0, int m_max, int ks, int K, int lane) {
+  Q8xA a;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) a.r[i] = intel_sub_group_block_read_us4((__global const ushort*)(X + (size_t)min(row0 + i, m_max) * (size_t)K + (size_t)(ks << 7)));
+  a.d = Xd[(size_t)min(row0 + (lane >> 2), m_max) * (size_t)(K >> 5) + (size_t)((ks << 2) + (lane & 3))]; return a;
+}
+inline void q8x_place(Q8xA a, int sg, int lane, __local ushort* s_a, __local float* s_d) {
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int r = (sg << 2) + i, o = ((r >> 3) << 9) + ((r & 7) << 4);
+    intel_sub_group_block_write_us(s_a + o, a.r[i].s0); intel_sub_group_block_write_us(s_a + o + 128, a.r[i].s1);
+    intel_sub_group_block_write_us(s_a + o + 256, a.r[i].s2); intel_sub_group_block_write_us(s_a + o + 384, a.r[i].s3);
+  }
+  s_d[((lane & 3) << 6) + (sg << 2) + (lane >> 2)] = a.d;
+}
+#define Q8X_A(R8, C) as_short8(intel_sub_group_block_read_us8((__local const ushort*)(sa + ((R8) << 9) + ((C) << 7))))
+#define Q8X_R(R) sub_group_broadcast(((R) < 16) ? dx.s0 : ((R) < 32) ? dx.s1 : ((R) < 48) ? dx.s2 : dx.s3, (R) & 15)
+#define Q8X_R8(R) (float8)(Q8X_R(R), Q8X_R((R) + 1), Q8X_R((R) + 2), Q8X_R((R) + 3), Q8X_R((R) + 4), Q8X_R((R) + 5), Q8X_R((R) + 6), Q8X_R((R) + 7))
+#define Q8X_MUL(R8, P) { int8 _is = intel_sub_group_i8_i8_matrix_mad_k32(P, bw, (int8)(0)); acc[R8] = fma(Q8X_R8((R8) * 8) * dw, convert_float8(_is), acc[R8]); }
+inline void q8x_body(
+    __global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y,
+    int M, int N, int K, int dst_col_off, int dst_stride, int add_res, __local ushort s_a[2][4096], __local float s_d[2][256]) {
+  int n0 = (int)get_group_id(0) * 256, m_base = (int)get_group_id(1) * 64; if (n0 >= N || m_base >= M) return;
+  int sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id(), n = n0 + (sg << 4) + lane, m_max = M - 1, n_k4 = K >> 7, tiled = d_stride < 0, sd = abs(d_stride);
+  int mine = (n0 + (sg << 4)) < N; float8 acc[8];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = (float8)(0.0f);
+  Q8xW wn = q8x_fetch_w(W_qs, W_d, n, N, 0, K, tiled, sd); Q8xA an = q8x_fetch_a(X_qs, X_d, m_base + (sg << 2), m_max, 0, K, lane); int w = 0;
+  __attribute__((opencl_unroll_hint(1)))
+  for (int ks = 0; ks < n_k4; ++ks, w ^= 1) {
+    q8x_place(an, sg, lane, s_a[w], s_d[w]); intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE); Q8xW wc = wn;
+    if (ks + 1 < n_k4) { an = q8x_fetch_a(X_qs, X_d, m_base + (sg << 2), m_max, ks + 1, K, lane); wn = q8x_fetch_w(W_qs, W_d, n, N, ks + 1, K, tiled, sd); }
+    float4 dws = (float4)(ze_f16_to_f32(wc.d.s0), ze_f16_to_f32(wc.d.s1), ze_f16_to_f32(wc.d.s2), ze_f16_to_f32(wc.d.s3));
+    intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE); __local const ushort* sa = s_a[w];
+    if (mine) {
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        int8 bw = as_int8(wc.b[c]); float dw = dws[c]; float4 dx = as_float4(intel_sub_group_block_read4((__local const uint*)(s_d[w] + (c << 6))));
+        short8 p = Q8X_A(0, c), q = Q8X_A(1, c), r = Q8X_A(2, c), t = Q8X_A(3, c);
+        Q8X_MUL(0, p) p = Q8X_A(4, c); Q8X_MUL(1, q) q = Q8X_A(5, c); Q8X_MUL(2, r) r = Q8X_A(6, c); Q8X_MUL(3, t) t = Q8X_A(7, c);
+        Q8X_MUL(4, p) Q8X_MUL(5, q) Q8X_MUL(6, r) Q8X_MUL(7, t)
+      }
+    }
+  }
+  if (n >= N) return;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float v[8] = {acc[i].s0, acc[i].s1, acc[i].s2, acc[i].s3, acc[i].s4, acc[i].s5, acc[i].s6, acc[i].s7};
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) if (m_base + i * 8 + r < M) { size_t o = (size_t)(m_base + i * 8 + r) * (size_t)dst_stride + (size_t)(dst_col_off + n); Y[o] = add_res ? (Y[o] + v[r]) : v[r]; }
+  }
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void k_muse_q8_0_x8_int8(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y, int M, int N, int K, int add_res) {
+  __local ushort __attribute__((aligned(64))) s_a[2][4096]; __local float __attribute__((aligned(64))) s_d[2][256];
+  q8x_body(W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, 0, N, add_res, s_a, s_d);
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void k_muse_q8_0_x8_int8_strided(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y, int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
+  __local ushort __attribute__((aligned(64))) s_a[2][4096]; __local float __attribute__((aligned(64))) s_d[2][256];
+  q8x_body(W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, dst_col_off, dst_stride, add_res, s_a, s_d);
+}
+
+// ---------------------------------------------------------------------------
+// Q8_0 matrix for up to 32 rows, K split over the group: the k_muse_q8_0_dpas{16,32}_ks{,16}_int8 kernels with the same splits, the
+// same order of sums and the same bits. Each lane loads its own output row, which is already the multiplier's operand, a step ahead;
+// a row of activations comes 128 columns at a time and all their scales in one load, in place of 144 loads of 4 to 32 bytes.
+// ---------------------------------------------------------------------------
+#define Q8K_A(T, S) as_short8((ushort8)(a[(T) * 8 + 0].S, a[(T) * 8 + 1].S, a[(T) * 8 + 2].S, a[(T) * 8 + 3].S, a[(T) * 8 + 4].S, a[(T) * 8 + 5].S, a[(T) * 8 + 6].S, a[(T) * 8 + 7].S))
+#define Q8K_R(T, S, R) sub_group_broadcast(dx[(T) >> 1].S, (((T) & 1) << 3) + (R))
+#define Q8K_D(T, S) (float8)(Q8K_R(T, S, 0), Q8K_R(T, S, 1), Q8K_R(T, S, 2), Q8K_R(T, S, 3), Q8K_R(T, S, 4), Q8K_R(T, S, 5), Q8K_R(T, S, 6), Q8K_R(T, S, 7))
+#define Q8K_MUL(T, S) { int8 _is = intel_sub_group_i8_i8_matrix_mad_k32(Q8K_A(T, S), bw, (int8)(0)); acc[T] = fma(Q8K_D(T, S) * dw, convert_float8(_is), acc[T]); }
+#define Q8K_COLS(C, S, TILES) { int8 bw = as_int8(wc.b[C]); float dw = ze_f16_to_f32(wc.d.S); Q8K_MUL(0, S) if (m_rem > 8) Q8K_MUL(1, S) \
+    if ((TILES) > 2) { if (m_rem > 16) Q8K_MUL(2, S) if (m_rem > 24) Q8K_MUL(3, S) } }
+#define DEFINE_ZE_Q8K(KNAME, TILES, KS, EXTRA_ARGS, DST_COL_OFF, DST_STRIDE)                  \
+__attribute__((intel_reqd_sub_group_size(16)))                                                \
+__attribute__((reqd_work_group_size((KS) * 16, 1, 1)))                                        \
+__kernel void KNAME(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, \
+                    __global float* Y, int M, int N, int K EXTRA_ARGS, int add_res) {         \
+  const int rows = (TILES) * 8;                                                               \
+  int wg_n = (int)get_group_id(0) * 16, m_base = (int)get_group_id(1) * rows;                 \
+  if (wg_n >= N || m_base >= M) return;                                                       \
+  int sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id(), n = wg_n + lane;    \
+  int m_rem = min(rows, M - m_base), m_max = M - 1, n_k4 = K >> 7, tiled = d_stride < 0, sd = abs(d_stride); \
+  __local float __attribute__((aligned(64))) s_red[KS][(TILES) * 8][16];                      \
+  float8 acc[TILES];                                                                          \
+  _Pragma("unroll")                                                                           \
+  for (int i = 0; i < (TILES); ++i) acc[i] = (float8)(0.0f);                                  \
+  Q8xW wn;                                                                                    \
+  if (sg < n_k4) wn = q8x_fetch_w(W_qs, W_d, n, N, sg, K, tiled, sd);                         \
+  __attribute__((opencl_unroll_hint(1)))                                                      \
+  for (int ks = sg; ks < n_k4; ks += (KS)) {                                                  \
+    ushort4 a[(TILES) * 8]; float4 dx[((TILES) + 1) >> 1];                                    \
+    _Pragma("unroll")                                                                         \
+    for (int i = 0; i < (TILES) * 8; ++i)                                                     \
+      a[i] = intel_sub_group_block_read_us4((__global const ushort*)(X_qs + (uint)(min(m_base + i, m_max) * K + (ks << 7)))); \
+    _Pragma("unroll")                                                                         \
+    for (int i = 0; i < (((TILES) + 1) >> 1); ++i)                                            \
+      dx[i] = vload4(0, X_d + (uint)(min(m_base + (i << 4) + lane, m_max) * (K >> 5) + (ks << 2))); \
+    Q8xW wc = wn;                                                                             \
+    if (ks + (KS) < n_k4) wn = q8x_fetch_w(W_qs, W_d, n, N, ks + (KS), K, tiled, sd);         \
+    Q8K_COLS(0, s0, TILES) Q8K_COLS(1, s1, TILES) Q8K_COLS(2, s2, TILES) Q8K_COLS(3, s3, TILES) \
+  }                                                                                           \
+  _Pragma("unroll")                                                                           \
+  for (int i = 0; i < (TILES); ++i)                                                           \
+    intel_sub_group_block_write8((__local uint*)&s_red[sg][i * 8][0], as_uint8(acc[i]));      \
+  barrier(CLK_LOCAL_MEM_FENCE);                                                               \
+  _Pragma("unroll")                                                                           \
+  for (int r = (sg & 7); r < (((KS) == 8 || sg < 8) ? rows : 0); r += 8) {                    \
+    if (r < m_rem && n < N) {                                                                 \
+      float v = 0.0f;                                                                         \
+      _Pragma("unroll")                                                                       \
+      for (int k = 0; k < (KS); ++k) v += s_red[k][r][lane];                                  \
+      size_t o = (size_t)(m_base + r) * (size_t)(DST_STRIDE) + (size_t)((DST_COL_OFF) + n);   \
+      Y[o] = add_res ? (Y[o] + v) : v;                                                        \
+    }                                                                                         \
+  }                                                                                           \
+}
+#define Q8K_COMMA ,
+DEFINE_ZE_Q8K(k_muse_q8_0_own16_ks_int8, 2, 8, , 0, N)
+DEFINE_ZE_Q8K(k_muse_q8_0_own32_ks_int8, 4, 8, , 0, N)
+DEFINE_ZE_Q8K(k_muse_q8_0_own16_ks16_int8_strided, 2, 16, Q8K_COMMA int dst_col_off Q8K_COMMA int dst_stride, dst_col_off, dst_stride)
+DEFINE_ZE_Q8K(k_muse_q8_0_own32_ks16_int8_strided, 4, 16, Q8K_COMMA int dst_col_off Q8K_COMMA int dst_stride, dst_col_off, dst_stride)
 
 #endif  // ANNUL_MUSE_Q8_BF16_ZE_CL

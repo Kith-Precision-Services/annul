@@ -76,6 +76,7 @@ enum class PpIpcOpcode : uint32_t {
   LoadVision = 19,
   EncodeVision = 20,
   SetVisScatter = 21,
+  KernelProfile = 22,  // int_arg0: 0 = forget what was timed, 1 = print it under path_arg
 };
 
 inline constexpr uint32_t kPpVisionMagic = 0x414E5653u;  // "ANVS"
@@ -316,7 +317,8 @@ struct PpWorkerMeta {
   int32_t vis_loaded = 0;
   int32_t vis_max_image_tokens = 0;
   int32_t vis_offload_host = 0;
-  int32_t vis_pad = 0;
+  int32_t q8_tiled = 0;  // this stage holds its Q8 layer weights in tiles
+  int32_t wide_lookback = 0;  // this stage scans the full-attention walk with the wide kernels
   uint64_t vis_weights_bytes = 0;
   uint64_t vis_host_weights_bytes = 0;
   uint64_t device_vram_bytes = 0;

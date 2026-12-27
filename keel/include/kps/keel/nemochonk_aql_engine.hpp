@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
 #include "kps/keel/nemochonk_aql_kernels.hpp"
@@ -3150,15 +3151,7 @@ class NemoChonkAqlEngine {
   bool resolve_kernels(std::string& err) {
     auto find_sub = [&](std::string_view needle, const catalyst::AqlKernelInfo*& dst) -> bool {
       for (const auto& ki : hsaco_.parsed.kernels) {
-        if (ki.name == needle ||
-            (ki.name.size() > needle.size() && ki.name.compare(0, needle.size(), needle) == 0 &&
-             ki.name[needle.size()] == '.')) {
-          dst = &ki;
-          return true;
-        }
-      }
-      for (const auto& ki : hsaco_.parsed.kernels) {
-        if (ki.name.find(needle) != std::string::npos) {
+        if (kernel_name_is(ki.name, needle)) {
           dst = &ki;
           return true;
         }

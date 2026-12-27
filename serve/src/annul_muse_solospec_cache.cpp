@@ -130,7 +130,7 @@ void write_int_vec_json(std::ostream& os, const std::vector<int32_t>& v) {
 void print_usage(std::ostream& os) {
   os << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL --out-dir DIR "
         "[--weight-format had128s4|mxfp4|mixa|fitq2] [--mixa-gguf FILE] "
-        "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--top-k 64] [--tap-pre-window 0] [--max-ctx 8192] "
+        "[--draft-layers 48-51] [--tap-layers 9,19,29,39,47] [--prefill-iu4] [--top-k 64] [--tap-pre-window 0] [--max-ctx 8192] "
         "[--max-batch 512] [--max-logit-rows 128] [--max-rows 0] [--max-turn-tokens 0]\n";
 }
 
@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
   int32_t max_turn_tokens = 0;
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
+  bool prefill_iu4 = false;
   int32_t max_logit_rows = 128;
 
   for (int i = 1; i < argc; ++i) {
@@ -174,6 +175,7 @@ int main(int argc, char** argv) {
     } else if (a == "--mixa-gguf" || a == "--fitq2-gguf" || a == "--gguf") {
       mixa_gguf_path = need(a == "--fitq2-gguf" ? "--fitq2-gguf" : (a == "--gguf" ? "--gguf" : "--mixa-gguf"));
     }
+    else if (a == "--prefill-iu4") prefill_iu4 = true;
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
     else if (a == "--tap-pre-window") tap_pre_window = std::stoi(need("--tap-pre-window"));
     else if (a == "--max-rows") max_rows = std::stoi(need("--max-rows"));
@@ -285,6 +287,7 @@ int main(int argc, char** argv) {
   kps::keel::MuseInitOptions opts{};
   opts.max_ctx = max_ctx;
   opts.max_batch = max_batch;
+  opts.prefill_iu4 = prefill_iu4;
   opts.max_logit_rows = max_logit_rows;
   opts.max_slots = 1;
   opts.elastic_kv = false;
