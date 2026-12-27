@@ -1492,9 +1492,62 @@ void test_gate2_regressions(const char* hsaco_env) {
   std::printf("[PASS] Gate 2 regressions: extreme MXFP4 exponents, block-shared router (Ke=4,6,10), compact_kv_rows, sparse DSA SoloSpec draft, load_model() file lifetime\n");
 }
 
+void test_idx_k_write_slots_separate_lds_slots() {
+  // Multi-slot indexer K write runs two sequential reductions (mean, variance)
+  // with no barrier between reading mean scratch and writing variance scratch;
+  // reusing one array lets waves with tid >= K clobber mean scratch mid-read.
+  const auto keel_dir = std::filesystem::path(__FILE__).parent_path().parent_path();
+  struct Target {
+    const char* rel_path;
+    const char* fn;
+    const char* old_write;
+  };
+  const Target targets[] = {
+      {"include/kps/keel/nemochonk_aql_kernels.hpp", "k_nc_idx_k_write_slots(", "sw[wave]"},
+      {"src/metal/metal_nemochonk.metal", "k_ncm_idx_k_write_slots(", "sw[sg]"},
+  };
+  size_t checked = 0u;
+  for (const auto& t : targets) {
+    std::ifstream in(keel_dir / t.rel_path);
+    assert(in.is_open());
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(std::move(line));
+    size_t start = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find(t.fn) != std::string::npos) {
+        start = i;
+        break;
+      }
+    }
+    assert(start < lines.size());
+    int depth = 0;
+    bool in_body = false;
+    bool saw_mean = false;
+    bool saw_var = false;
+    for (size_t i = start; i < lines.size(); ++i) {
+      const size_t cm = lines[i].find("//");
+      const std::string code = (cm == std::string::npos) ? lines[i] : lines[i].substr(0u, cm);
+      for (char c : code) {
+        if (c == '{') { ++depth; in_body = true; }
+        else if (c == '}') { --depth; }
+      }
+      assert(code.find(t.old_write) == std::string::npos);
+      if (code.find("sw_mean[") != std::string::npos) saw_mean = true;
+      if (code.find("sw_var[") != std::string::npos) saw_var = true;
+      if (in_body && depth == 0) break;
+    }
+    assert(in_body && depth == 0 && saw_mean && saw_var);
+    ++checked;
+  }
+  assert(checked == 2u);
+  std::printf("[PASS] idx_k_write_slots uses separate mean/var LDS slots (AMD/CUDA + Metal)\n");
+}
+
 }  // namespace
 
 int main() {
+  test_idx_k_write_slots_separate_lds_slots();
   const auto gguf = build_synthetic_nemochonk_gguf();
   std::vector<std::span<const uint8_t>> shards = {
       std::span<const uint8_t>(gguf.data(), gguf.size())};
