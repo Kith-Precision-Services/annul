@@ -10,6 +10,7 @@
 #include "../../keel/tests/nemochonk_tiny_gguf.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -117,6 +118,25 @@ void test_the_fields_are_read_from_the_body() {
   std::printf("[PASS] scope_key and cache_prompt are read from the body, and refused when they are neither\n");
 }
 
+// Three callers write at once, so each one's writing takes nearly as long as all of them together. A shared step whose
+// time was divided among them would add up to no more than the clock shows.
+void test_writing_time_is_the_callers_own_wait(NanoScheduler& sched, SamplingParams sp) {
+  sp.max_tokens = 100;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<decltype(sched.submit({}, sp, {}))> calls;
+  for (int32_t i = 0; i < 3; ++i) calls.push_back(sched.submit({20 + i, 11, 7, 29}, sp, {}));
+  double together = 0.0;
+  for (const auto& c : calls) {
+    std::unique_lock<std::mutex> lk(c->mu);
+    c->cv.wait(lk, [&] { return c->done || c->failed; });
+    assert(!c->failed && c->generated_tokens == 100);
+    together += c->predicted_ms;
+  }
+  const double clock_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  assert(together > 1.5 * clock_ms && together < 3.0 * clock_ms);
+  std::printf("[PASS] three callers at once: %.1f ms of writing each on average, %.1f ms by the clock\n", together / 3.0, clock_ms);
+}
+
 }  // namespace
 
 int main() {
@@ -158,5 +178,7 @@ int main() {
   test_a_page_meets_only_its_owner(sched, greedy);
   test_a_call_that_keeps_nothing(sched, greedy);
   test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
+  test_writing_time_is_the_callers_own_wait(sched, greedy);
+  test_writing_time_is_the_callers_own_wait(sched, seeded);
   return 0;
 }
