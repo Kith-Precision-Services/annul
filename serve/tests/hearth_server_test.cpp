@@ -1257,6 +1257,9 @@ void test_slot_choice() {
   const IdleSlot morning{3, 90000, 15, 1}, noon{4, 50000, 15, 2};  // long pages, older than any other
   assert(pick(32, {morning, page, noon, older}) == P(2, 0));       // a small caller takes the oldest short one
   assert(pick(32, {noon, morning}) == P(3, 0));                    // only long ones left: the oldest
+  const IdleSlot brief{5, 80000, 15, 2, true}, still_long{6, 700, 15, 8, true};     // given less time than the others
+  assert(pick(32, {morning, older, still_long, brief}) == P(5, 0));  // whose time runs out first goes first, though long
+  assert(pick(32, {morning, older, still_long}) == P(2, 0));         // and not one that has more left
   assert(pick(10, {}) == P(-1, 0));
   std::cout << "[PASS] test_slot_choice\n";
 }

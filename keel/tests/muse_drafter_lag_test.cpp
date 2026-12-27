@@ -527,7 +527,7 @@ void test_standby_keeps_to_its_room() {
   const int32_t pinned = 3;
   assert(muse_kv::snapshot_victim(pool, nullptr, on_card) == 3 && muse_kv::snapshot_victim(pool, &pinned, on_card) == 1);
   assert(muse_kv::snapshot_victim(pool, nullptr, [](const Copy& c) { return c.standby; }) == 2);
-  struct Away { bool standby; int lane_last_used; int taken = 0; uint64_t copy_id = 0; bool alone = false; };
+  struct Away { bool standby; int idle_since; int taken = 0; uint64_t copy_id = 0; bool alone = false; int lane_last_used = 0; };
   const std::vector<Away> away{{true, 50}, {false, 1}, {true, 20}, {true, 30}};
   const int32_t held = 2;
   const int before = 20, after = 21;
@@ -539,6 +539,19 @@ void test_standby_keeps_to_its_room() {
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 2}}, nullptr, any) == 0);
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20, 0, 7}, {true, 90, 1, 8}}, nullptr, any, 8) == 0);  // kept until its page is out
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 1, 8, true}}, nullptr, any) == 0);  // all she has
+  // One whose caller has come back since 80 and waits for it stays, though its time runs out first.
+  const int asked = 80;
+  assert(muse_kv::oldest_standby(std::vector<Away>{{true, 5, 0, 1, false, 90}, {true, 9, 0, 2, false, 40}}, nullptr, &before, 0, &asked) == 1);
+  // A copy on the card, newer but with less time left, goes before one with more. Alike in that, the one longest not used.
+  struct Timed { uint64_t last_used_seq; int idle_since; };
+  assert(muse_kv::snapshot_victim(std::vector<Timed>{{1, 50}, {2, 20}, {3, 50}}, nullptr, [](const Timed&) { return true; }) == 1);
+  assert(muse_kv::snapshot_victim(std::vector<Timed>{{2, 50}, {1, 50}}, nullptr, [](const Timed&) { return true; }) == 1);
+  // Less time than the limit counts as idle for longer. More, or none given, changes nothing.
+  using namespace std::chrono_literals;
+  constexpr auto t = std::chrono::steady_clock::time_point{} + 9000s;
+  static_assert(idle_since(t, 1800, 104400) == t - 102600s);
+  static_assert(idle_since(t, 0, 104400) == t && idle_since(t, 200000, 104400) == t);
+  static_assert(idle_since(std::chrono::steady_clock::time_point{}, 1800, 104400) == std::chrono::steady_clock::time_point{});
   std::printf("[PASS] standby keeps to its budget and the host's floor, and card pressure never picks its copies\n");
 }
 
@@ -1361,6 +1374,167 @@ void test_a_call_that_keeps_nothing(Seat& s) {
   std::printf("[PASS] a call that keeps nothing finds nothing, takes nobody's page and leaves none\n");
 }
 
+// A caller may give a page less time than the seat does. It goes when that is up, wherever it waits, and before any page
+// with more time left, however newly it was used. The next call of the same conversation sets the time again.
+void test_a_page_given_less_time(Seat& s) {
+  using Call = MuseGlimmerEngine::Call;
+  const Toks his = page(300, 3), hers = page(300, 5);
+  const auto there = [&](const Toks& words) {
+    int32_t held = s.engine.standby_prefix_len(words);
+    for (int32_t i = 0; i < 3; ++i) held = std::max(held, s.engine.reusable_prefix_len(i, words));
+    return held > 0;
+  };
+  const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1200)); };
+  s.read(0, his);
+  s.read(1, Call(hers, "", true, 1800));  // newer, but its time runs out first
+  assert(s.engine.slot_snapshots()[1].idle_since < s.engine.slot_snapshots()[0].idle_since);
+  if (s.engine.standby_idle_s() > 0) {
+    assert(s.engine.run_standby(0.0) && s.engine.standby_stats().copies == 1 && s.engine.slot_pos(0) == 0);  // moving out loses nothing: longest idle first
+    s.engine.reset_all_slots();
+    s.read(0, his), s.read(1, Call(hers, "", true, 1800));
+  }
+  // One lane has to go. Copies of prompts on the card, where there are any, go before every lane.
+  const auto give_up_a_lane = [&] {
+    const auto held = [&] { return (s.engine.slot_pos(0) > 0) + (s.engine.slot_pos(1) > 0) + (s.engine.slot_pos(2) > 0); };
+    for (const int before = held(); held() == before;) assert(s.engine.evict_lru_slot());
+  };
+  give_up_a_lane();
+  assert(there(his) && s.engine.slot_pos(0) == 300 && s.engine.slot_pos(1) == 0);
+
+  // Nor is his page any older or newer for having been copied from.
+  s.engine.reset_all_slots();
+  s.read(0, his), s.read(1, Call(hers, "", true, 1800));
+  while (s.engine.prefix_pool_bytes() > 0) assert(s.engine.evict_lru_slot());  // from his lane, then, and no copy of his prompt
+  const auto as_it_was = s.engine.slot_snapshots()[0].idle_since;
+  const auto start = s.read(2, Call(join(Toks(his.begin(), his.begin() + 280), page(60, 6)), "", true, 1800));
+  assert(s.engine.slot_snapshots()[0].idle_since == as_it_was && s.engine.slot_pos(0) == 300);
+  give_up_a_lane();
+  give_up_a_lane();
+  assert(there(his) && s.engine.slot_pos(0) == 300 && s.engine.slot_pos(1) == 0 && s.engine.slot_pos(2) == 0);
+  std::printf("  another call %s his page\n", start.warm > 0 ? "began with a copy of" : "could not copy, and left alone,");
+
+  // Of two copies of prompts on the card, the one with less time left goes first.
+  for (const int32_t their_time : {1800, 0}) {
+    s.engine.reset_all_slots();
+    s.read(0, his), s.read(1, Call(hers, "", true, their_time));
+    s.engine.reset_slot(0), s.engine.reset_slot(1);
+    if (s.engine.prefix_pool_bytes() == 0) break;  // this build keeps none
+    const size_t both = s.engine.prefix_pool_bytes();
+    assert(s.engine.evict_lru_slot() && s.engine.prefix_pool_bytes() < both && s.engine.prefix_pool_bytes() > 0);
+    // Asked for by a prompt that goes on: a copy has no row to spare for the very same one.
+    const bool his_stayed = s.read(0, join(his, page(20, 4))).warm == 300;
+    assert(his_stayed == (their_time > 0) && (s.read(1, join(hers, page(20, 4))).warm == 300) == (their_time == 0));
+    if (their_time == 0) std::printf("  copies of prompts go in the same order\n");
+  }
+
+  s.engine.reset_all_slots();
+  s.read(0, his), s.read(1, Call(hers, "", true, 1));
+  assert(s.engine.evict_idle_slots() == 0);
+  wait();
+  assert(s.engine.evict_idle_slots() == 1 && there(his) && !there(hers));
+  s.read(1, Call(hers, "", true, 1));
+  s.read(1, hers);  // and this one asks for no less than the seat gives
+  wait();
+  assert(s.engine.evict_idle_slots() == 0 && there(hers));
+  s.read(1, Call(hers, "", true, 1));
+  if (s.engine.standby_idle_s() > 0) {
+    while (s.engine.run_standby(0.0)) {}
+    assert(s.engine.standby_stats().copies == 2 && there(hers));
+    wait();
+    (void)s.engine.run_standby(0.0);
+    assert(s.engine.standby_stats().copies == 1 && there(his) && !there(hers));
+  } else {
+    wait();
+    assert(s.engine.evict_idle_slots() == 1);
+    (void)s.engine.run_standby(0.0);  // a copy of its prompt on the card goes as well
+    assert(!there(hers) && s.read(1, hers).warm == 0 && there(his));
+  }
+  std::printf("[PASS] a page given less time goes when it is up, and before those with more\n");
+}
+
+// Copies of prompts on the card, where their callers gave them a time: it counts from the end of the answer, does not run
+// out while the caller waits, and a new copy never takes the room of one with more time left.
+void test_copies_of_prompts_keep_to_their_time(Seat& s) {
+  using Call = MuseGlimmerEngine::Call;
+  const Toks hers = page(300, 5);
+  s.read(1, Call(hers, "", true, 60));
+  if (s.engine.prefix_pool_bytes() == 0) {
+    std::printf("[SKIP] this build keeps no copies of prompts\n");
+    return;
+  }
+  const auto kept_after = [&](int32_t seconds) {
+    s.engine.put_clock_forward_for_test(seconds);
+    (void)s.engine.run_standby(0.0);
+    return s.engine.prefix_pool_bytes() > 0;
+  };
+  s.engine.set_slot_in_use(1, true);
+  assert(kept_after(100));  // the answer is still being written
+  s.engine.set_slot_in_use(1, false);
+  assert(kept_after(50));   // and has ended 50 seconds ago
+  s.engine.reset_slot(1);
+  s.engine.callers_wait_since(s.engine.clock_now());
+  s.engine.freshen_page(Call(hers, "", true, 60));
+  assert(kept_after(100));  // she waits for a lane
+  s.engine.callers_wait_since(std::chrono::steady_clock::time_point::max());
+  assert(!kept_after(0));
+
+  for (const int32_t their_time : {1800, 0}) {
+    s.engine.reset_all_slots();
+    for (int32_t i = 0; i < 4; ++i) s.read(0, page(300, 30 + i));  // as many as there is room for
+    for (int32_t i = 0; i < 6; ++i) s.read(1, Call(page(300, 40 + i), "", true, their_time));
+    for (int32_t i = 0; i < 3; ++i) s.engine.reset_slot(i);
+    assert((s.read(0, join(page(300, 33), page(20, 4))).warm == 300) == (their_time > 0));
+  }
+  std::printf("[PASS] copies of prompts keep to their time\n");
+}
+
+// The card runs short while a page is read: of two idle lanes the one with less time left gives way, though it is newer.
+void test_a_short_card_takes_the_page_with_less_time() {
+  using Call = MuseGlimmerEngine::Call;
+  const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
+  const auto note = std::filesystem::temp_directory_path() / ("muse-tiny-time-" + std::to_string(::getpid()));
+  run_isolated([&] {
+    Seat s(Shape{}, hsaco);
+    s.read(0, page(60, 1));
+    std::ofstream(note) << s.engine.slot_snapshots()[0].kv_resident_bytes;
+  });
+  size_t one = 0;
+  std::ifstream(note) >> one;
+  std::filesystem::remove(note);
+  assert(one > 0);
+  for (const int32_t their_time : {60, 0}) {
+    run_isolated([&] {
+      Seat s(Shape{.pool = 2 * one + one / 2, .idle_ttl_s = 104400}, hsaco);
+      s.read(0, page(60, 1));
+      s.read(1, Call(page(60, 2), "", true, their_time));
+      s.read(2, page(60, 3));
+      assert((s.engine.slot_pos(0) == 60) == (their_time > 0) && (s.engine.slot_pos(1) == 60) == (their_time == 0));
+    });
+  }
+  std::printf("[PASS] a short card takes the page with less time left\n");
+}
+
+// However many come who asked for less time, and however new their pages are, the page of one who did not stays.
+void test_a_crowd_with_less_time_pushes_nobody_out(Seat& s) {
+  using Call = MuseGlimmerEngine::Call;
+  if (s.engine.standby_idle_s() == 0) return;
+  const Toks his = page(300, 3), on = join(his, page(20, 4));
+  for (const int32_t their_time : {1800, 0}) {
+    s.engine.reset_all_slots();
+    s.read(0, his);
+    while (s.engine.run_standby(0.0)) {}
+    assert(s.engine.standby_prefix_len(on) == 300);
+    const auto dropped = s.engine.standby_stats().dropped;
+    for (int32_t i = 0; i < 40; ++i) {
+      s.read(i % 3, Call(page(300, 20 + i), "", true, their_time));
+      while (s.engine.run_standby(0.0)) {}
+    }
+    assert(s.engine.standby_stats().dropped > dropped);  // the room did run out
+    assert((s.engine.standby_prefix_len(on) == 300) == (their_time > 0));
+  }
+  std::printf("[PASS] a crowd that asked for less time pushes nobody else out\n");
+}
+
 int main(int argc, char** argv) {
   test_dead_pages_are_taken_from_the_idle_lane_with_the_most();
   test_standby_keeps_to_its_room();
@@ -1377,19 +1551,20 @@ int main(int argc, char** argv) {
   return (hsaco && hsaco[0]) ? 1 : 0;
 #endif
   const auto on_a_fresh_seat = [&](void (*test)(Seat&), const Shape& shape = {}) {
-    run_isolated([&] {
+    on_its_own([&] {
       const auto s = std::make_unique<Seat>(shape, hsaco);
       test(*s);
     });
   };
   on_a_fresh_seat(test_alone_nothing_changes);
-  if (argc > 1 && std::string_view(argv[1]) == "--alone") return 0;
+  if (argc > 1 && std::string_view(argv[1]) == "--alone") return all_tests_ran();
   on_a_fresh_seat(test_a_page_steps_back_no_further_than_a_window);
   on_a_fresh_seat(test_an_older_window_is_kept_while_it_can_be_reached);
   on_a_fresh_seat(test_a_stranger_is_not_held_back);
   for (const bool standby : {false, true}) {
     on_a_fresh_seat(test_a_page_meets_only_its_owner, {.ring = 64, .standby = standby, .copies = 4});
     on_a_fresh_seat(test_a_call_that_keeps_nothing, {.ring = 64, .standby = standby, .copies = 4});
+    on_a_fresh_seat(test_a_page_given_less_time, {.ring = 64, .standby = standby, .idle_ttl_s = 3600, .copies = 4});
   }
   on_a_fresh_seat(test_who_cannot_draft_keeps_every_token);
   on_a_fresh_seat(test_a_long_answer_in_company_keeps_the_page, kTight);
@@ -1399,8 +1574,10 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_a_branch_waits_for_its_own_window, kTight);
   on_a_fresh_seat(test_a_clone_claims_only_what_was_copied);
   on_a_fresh_seat(test_a_partial_window_clone_keeps_df_from, kTight);
-  test_a_read_cut_short_goes_on_from_there();
-  test_a_rewound_lane_gives_its_pages_before_a_peer_loses_its_own();
+  on_its_own(test_a_read_cut_short_goes_on_from_there);
+  on_its_own(test_a_rewound_lane_gives_its_pages_before_a_peer_loses_its_own);
+  on_its_own(test_a_short_card_takes_the_page_with_less_time);
+  on_a_fresh_seat(test_copies_of_prompts_keep_to_their_time, {.ring = 64, .idle_ttl_s = 104400, .copies = 4});
   on_a_fresh_seat(test_a_page_back_from_standby_is_the_page_that_left, Shape{.standby = true});
   on_a_fresh_seat(test_a_page_back_from_standby_is_the_page_that_left, Shape{.trees = true, .standby = true});
   on_a_fresh_seat(test_a_page_back_from_standby_is_the_page_that_left, Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .standby = true});
@@ -1413,8 +1590,9 @@ int main(int argc, char** argv) {
                             Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .trees = true, .standby = true, .blendq = "swa-f16,full-k=tq8", .live_tail = true}}) {
     on_a_fresh_seat(test_a_turn_steps_back_to_where_its_prompt_ended, shape);
   }
-  test_a_short_pool_moves_pages_out_before_it_loses_any();
+  on_its_own(test_a_short_pool_moves_pages_out_before_it_loses_any);
   on_a_fresh_seat(test_standby_copies_come_and_go, Shape{.standby = true, .standby_mib = 1});
+  on_a_fresh_seat(test_a_crowd_with_less_time_pushes_nobody_out, Shape{.standby = true, .standby_mib = 1, .idle_ttl_s = 104400});
   on_a_fresh_seat(test_standby_copies_age_out, Shape{.standby = true, .standby_mib = 1, .idle_ttl_s = 2});
   on_a_fresh_seat(test_a_strangers_page_never_replaces_her_copy, kLongRings);
   on_a_fresh_seat(test_a_copy_that_is_all_she_has_waits_its_turn, Shape{.standby = true, .standby_mib = 1});
@@ -1431,5 +1609,5 @@ int main(int argc, char** argv) {
     on_a_fresh_seat(test_an_opening_is_kept_for_the_next_caller,
                     Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .trees = true, .standby = true, .copies = 4, .live_tail = live_tail});
   }
-  return 0;
+  return all_tests_ran();
 }

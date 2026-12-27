@@ -301,6 +301,9 @@ void print_usage(const char* argv0) {
       << "  --slots <N>            Concurrent elastic KV slots (1..128, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
       << kps::keel::kDefaultSlotIdleTtlS << ")\n"
+      << "                         A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. Pages it only\n"
+      << "                         starts from keep their time. But where no page can move to host memory (several cards,\n"
+      << "                         or standby off) and memory cannot hold both, the page it goes on from makes way.\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
@@ -1696,6 +1699,7 @@ struct ParsedChatRequest {
   uint64_t vision_sig = 0u;
   std::string scope_key;     // whose call it is; what is kept of it meets only calls of the same owner. Empty: the shared one
   bool cache_prompt = true;  // false: nothing kept is read for it, and nothing of it is kept
+  int32_t cache_ttl_s = 0;   // how long what is kept of it may stay idle; 0: as long as the serve allows
 
   bool tool_constraint_active() const noexcept {
     return tool_choice != ToolChoiceMode::Auto || !offered_tool_names.empty();
@@ -3534,6 +3538,11 @@ ParsedChatRequest parse_openai_chat_request(
   if (auto it = root.find("cache_prompt"); it != root.end() && it->second != "null") {
     req.cache_prompt = parse_json_bool(it->second, "cache_prompt");
   }
+  if (auto it = root.find("cache_ttl_s"); it != root.end() && it->second != "null") {
+    int64_t seconds = 0;
+    if (!parse_i64(it->second, seconds) || seconds < 1) throw std::runtime_error("cache_ttl_s must be a whole number of seconds, 1 or more");
+    req.cache_ttl_s = static_cast<int32_t>(std::min<int64_t>(seconds, kps::keel::muse_kv::kNoIdleLimitS));
+  }
   if (auto it = root.find("scope_key"); it != root.end() && it->second != "null") {
     if (!it->second.starts_with('"')) throw std::runtime_error("scope_key must be a string");
     req.scope_key = kps::serve::native_json_wire::string(it->second);
@@ -3948,7 +3957,7 @@ struct MuseJob {
 
   // `words` as this caller asks for them: whose pages they may meet, and whether anything of them may stay.
   [[nodiscard]] kps::keel::MuseGlimmerEngine::Call as_call(std::span<const int32_t> words) const noexcept {
-    return {words, req.scope_key, req.cache_prompt};
+    return {words, req.scope_key, req.cache_prompt, req.cache_ttl_s};
   }
   [[nodiscard]] kps::keel::MuseGlimmerEngine::Call as_call() const noexcept { return as_call(ptoks); }
 
@@ -4888,6 +4897,12 @@ class MuseScheduler {
     refresh_snapshots(queue_depth);
   }
 
+  // A time as a number that only grows, for the choosers that compare one. A page given less time may lie before the clock's 0.
+  static uint64_t in_order(std::chrono::steady_clock::time_point t) noexcept {
+    if (t == std::chrono::steady_clock::time_point{}) return 0u;  // never used
+    return static_cast<uint64_t>(t.time_since_epoch().count()) + (1ull << 63);
+  }
+
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
   // Protect long multi-turn trajectories (>2048 tokens) from eviction by short one-shot prompts.
   int32_t pick_idle_slot(const kps::keel::MuseGlimmerEngine::Call& call, int32_t first_message_end, bool has_vision = false) const {
@@ -4898,9 +4913,9 @@ class MuseScheduler {
       if (engine_.slot_in_use(s)) continue;
       // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
       const int32_t shared = has_vision ? 0 : engine_.reusable_prefix_len(s, call, /*may_draft=*/false);
-      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()),
-                    shared,
-                    snaps[static_cast<size_t>(s)].last_used_seq});
+      const auto& page = snaps[static_cast<size_t>(s)];
+      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()), shared, in_order(page.idle_since),
+                    /*less_time=*/page.idle_since != page.last_used});
     }
     return choice.slot();
   }
@@ -4918,10 +4933,11 @@ class MuseScheduler {
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
         const auto& slot = slots_[static_cast<size_t>(s)];
         if (slot.day != earlier.day || slot.job != nullptr || engine_.slot_in_use(s)) continue;
-        const int32_t r = engine_.reusable_prefix_len(s, job.as_call(earlier.toks), /*may_draft=*/false);
+        const auto call = job.as_call(earlier.toks);
+        const int32_t r = engine_.readable_prefix_len(s, call, /*may_draft=*/false);
         if (r < earlier.opening_end || r <= held) continue;  // another conversation that opened with the same words
         held = r;
-        sid = s;
+        sid = engine_.may_take(call, s) ? s : pick_idle_slot(call, earlier.opening_end, has_vision);
         page = &earlier;
       }
       // Its page may be in standby, with no slot to say which day it was opened on. Its words say it.
@@ -5273,11 +5289,11 @@ class MuseScheduler {
     for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
       if (slots_[static_cast<size_t>(s)].job != nullptr || engine_.slot_in_use(s)) continue;
       if (job.days.empty()) {
-        best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, job.as_call(), /*may_draft=*/false));
+        best_shared = std::max(best_shared, engine_.readable_prefix_len(s, job.as_call(), /*may_draft=*/false));
       } else {
         for (const auto& dp : job.days) {
           if (dp.day != job.days.front().day && slots_[static_cast<size_t>(s)].day != dp.day) continue;
-          best_shared = std::max(best_shared, engine_.reusable_prefix_len(s, job.as_call(dp.toks), /*may_draft=*/false));
+          best_shared = std::max(best_shared, engine_.readable_prefix_len(s, job.as_call(dp.toks), /*may_draft=*/false));
         }
       }
     }
@@ -5293,7 +5309,6 @@ class MuseScheduler {
     const int32_t host_ram_reclaim_mib =
         kps::keel::MuseGlimmerEngine::effective_host_ram_reclaim_mib(
             opts_.min_free_ram_mib, engine_.kv_backed_by_host_ram());
-    if (opts_.slot_idle_ttl_s <= 0 && host_ram_reclaim_mib <= 0) return;
     struct SnapshotPtr {
       using element_type = kps::keel::MuseGlimmerEngine::SlotSnapshot;
       element_type* p{nullptr};
@@ -5306,12 +5321,12 @@ class MuseScheduler {
     using Snap = kps::keel::MuseGlimmerEngine::SlotSnapshot;
     (void)kps::serve::run_idle_reclaim(
         ptrs,
-        opts_.slot_idle_ttl_s,
+        engine_.idle_limit_s(),
         host_ram_reclaim_mib,
-        std::chrono::steady_clock::now(),
+        engine_.clock_now(),
         [](const Snap& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
-        [](const Snap& s) { return s.last_used; },
-        [](const Snap& s) { return s.last_used_seq; },
+        [](const Snap& s) { return s.asked_for ? s.last_used : s.idle_since; },
+        [](const Snap& s) { return in_order(s.idle_since); },
         [this](Snap& s) {
           engine_.reset_slot(s.id);
           s.touched = false;
@@ -5373,7 +5388,7 @@ class MuseScheduler {
   // Whoever has come back since the last look, before any page is moved, dropped or written over.
   void freshen_pages_asked_for() {
     std::vector<std::shared_ptr<MuseJob>> back;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = engine_.clock_now();
     auto since = std::chrono::steady_clock::time_point::max();
     {
       std::lock_guard<std::mutex> lk(q_mu_);

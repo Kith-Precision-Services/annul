@@ -99,7 +99,8 @@ void test_the_fields_are_read_from_the_body() {
   assert(plain.scope_key.empty() && plain.cache_prompt);
   assert(said(R"("scope_key":null,"cache_prompt":null)").scope_key.empty() && said(R"("scope_key":"","cache_prompt":null)").cache_prompt);
   assert(said(R"("scope_key":"a\u0062")").scope_key == "ab" && !said(R"("cache_prompt":false)").cache_prompt);
-  for (const char* wrong : {R"("scope_key":7)", R"("scope_key":["a"])", R"("cache_prompt":"false")", R"("cache_prompt":0)"}) {
+  assert(plain.cache_ttl_s == 0 && said(R"("cache_ttl_s":null)").cache_ttl_s == 0 && said(R"("cache_ttl_s":1800)").cache_ttl_s == 1800);
+  for (const char* wrong : {R"("cache_ttl_s":0)", R"("cache_ttl_s":-5)", R"("cache_ttl_s":"1800")", R"("cache_ttl_s":1.5)", R"("cache_ttl_s":true)", R"("scope_key":7)", R"("scope_key":["a"])", R"("cache_prompt":"false")", R"("cache_prompt":0)"}) {
     bool refused = false;
     try {
       (void)said(wrong);
@@ -108,7 +109,7 @@ void test_the_fields_are_read_from_the_body() {
     }
     assert(refused);  // rather than kept against the caller's word
   }
-  std::printf("[PASS] scope_key and cache_prompt are read from the body, and refused when they are neither\n");
+  std::printf("[PASS] scope_key, cache_prompt and cache_ttl_s are read from the body, and refused when they are neither\n");
 }
 
 void test_the_word_map_keeps_owners_apart() {
@@ -140,6 +141,91 @@ void test_a_page_meets_only_its_owner_here(MuseScheduler& sched) {
   assert(ask(sched, mine).warm == 0 && as(R"("scope_key":"")") == all && as(R"("scope_key":null)") == all);
   assert(as(R"("scope_key":"a")") == all);  // still hers
   std::printf("[PASS] the same words find a page only under the same owner\n");
+}
+
+void test_a_page_goes_when_its_own_time_is_up(MuseScheduler& sched) {
+  const auto hers = body("S", {words(600, 60)}), his = body("S", {words(600, 61)});
+  const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(2600)); };
+  const int32_t all = ask(sched, with(hers, R"("cache_ttl_s":1)")).prompt - 1;
+  assert(ask(sched, his).warm < 40 && ask(sched, with(hers, R"("cache_ttl_s":1)")).warm == all);
+  wait();
+  assert(ask(sched, with(hers, R"("cache_ttl_s":1)")).warm < 40 && ask(sched, his).warm == all);
+  assert(ask(sched, hers).warm == all);  // the last call asked for no less than everybody has
+  wait();
+  assert(ask(sched, hers).warm == all);
+  std::printf("[PASS] a page goes when its own time is up, and the next call sets it again\n");
+}
+
+// One owner, one opening, two kinds of time. His talk was kept with none given; others start from it and go on from the
+// whole of it with half an hour. They neither take his page, nor shorten it, nor lengthen theirs by it. `parked`: it waits
+// in host memory by then.
+void test_his_talk_outlives_those_who_start_from_it(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, bool parked, const char* where) {
+  const auto later = [&](int32_t seconds) {
+    engine.put_clock_forward_for_test(seconds);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+  };
+  const auto kept_of = [&](const std::string& json) {  // the most any page holds of these words, whoever may take it
+    const auto req = parse_openai_chat_request(json, CliOptions{});
+    const auto toks = encode_prompt(tokenizer(), req).toks;
+    int32_t most = engine.standby_prefix_len(toks);
+    for (const auto& s : engine.slot_snapshots()) most = std::max(most, engine.reusable_prefix_len(s.id, toks, /*may_draft=*/false));
+    return most;
+  };
+  const std::string brief = R"("cache_ttl_s":1800)", said = words(700, 80), more = words(300, 81);
+  const auto his = body("S", {said}), his_next = body("S", {said, "abc", "and then"});
+  const auto same_opening = body("S", {said.substr(0, 400) + words(300, 82)}), all_and_more = body("S", {said, "xyz", more});
+  const int32_t all = ask(sched, his).prompt - 1;
+  if (parked) later(121);
+  assert(engine.standby_stats().copies == (parked ? 1 : 0));
+  (void)ask(sched, with(same_opening, brief));
+  const int32_t hers = ask(sched, with(all_and_more, brief)).prompt - 1;
+  assert(kept_of(his) == all && kept_of(all_and_more) == hers && kept_of(same_opening) > 400);
+  later(31 * 60);
+  assert(kept_of(his) == all);                                                    // whole
+  assert(kept_of(all_and_more) < hers - 200 && kept_of(same_opening) < 460);      // of hers only what he has said himself
+  later(28 * 3600);
+  assert(kept_of(his) == all && ask(sched, his_next).warm > all - 60);            // and with all its time
+  later(29 * 3600 + 60);
+  assert(kept_of(his) < 40);
+  // The other way round: who gives no time may go on in a page that had half an hour, and then it has the long time.
+  (void)ask(sched, with(his, brief));
+  assert(ask(sched, his_next).warm > all - 60);
+  later(2 * 3600);
+  assert(kept_of(his_next) > all - 60);
+  std::printf("[PASS] a talk outlives those who start from it with less time (%s)\n", where);
+}
+
+// Her page is parked and has a minute. She is back within it, but the only lane is at work for longer than that.
+void test_no_page_runs_out_while_its_caller_waits(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched) {
+  const auto post = [&](const std::string& json) {
+    static uint64_t seq = 900000;
+    auto req = parse_openai_chat_request(json, CliOptions{});
+    auto enc = encode_prompt(tokenizer(), req);
+    auto job = std::make_shared<MuseJob>("waits", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+    job->first_message_end = enc.first_message_end;
+    sched.enqueue(job);
+    return job;
+  };
+  const auto done = [](const std::shared_ptr<MuseJob>& job) {
+    std::unique_lock<std::mutex> lk(job->mu);
+    job->cv.wait(lk, [&] { return job->finished; });
+  };
+  const auto pause = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+  const auto hers = with(body("S", {words(700, 60)}), R"("cache_ttl_s":60)");
+  const int32_t all = ask(sched, hers).prompt;
+  for (int i = 0; i < 400 && engine.standby_stats().copies == 0; ++i) pause(20);
+  assert(engine.standby_stats().copies == 1);
+  const auto busy = post(body("Other", {words(300, 9)}, 15000));  // longer than the test looks on, on any card
+  while (busy->n_gen < 20) pause(2);
+  const auto next = post(hers);
+  pause(100);
+  engine.put_clock_forward_for_test(100);
+  pause(600);
+  const bool waited = !busy->finished && next->n_gen == 0;
+  busy->cancelled = true;
+  done(busy), done(next);
+  assert(waited && next->cached_toks == all - 1);
+  std::printf("[PASS] no page runs out while its caller waits\n");
 }
 
 // Whatever a call that keeps nothing meets, and however it ends, the next caller of the same owner finds none of it.
@@ -1163,7 +1249,7 @@ int main() {
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
   const auto fresh_seat = [&](auto&& test) {
-    kps::keel::muse_test::run_isolated([&] {
+    kps::keel::muse_test::on_its_own([&] {
       std::string err;
       kps::keel::MuseGlimmerEngine engine;
       if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
@@ -1177,9 +1263,10 @@ int main() {
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_page_meets_only_its_owner_here);
+  fresh_seat(test_a_page_goes_when_its_own_time_is_up);
   fresh_seat(test_a_stopped_call_keeps_the_page);
   fresh_seat([&](MuseScheduler& s) { test_a_full_seat_gives_its_oldest_page(s, init.max_slots); });
-  kps::keel::muse_test::run_isolated([&] {
+  kps::keel::muse_test::on_its_own([&] {
     auto idle = init;
     idle.kv_standby_idle_s = 1;
     idle.min_free_ram_mib = 64;
@@ -1196,8 +1283,55 @@ int main() {
     MuseScheduler sched(engine, tokenizer(), opts);
     test_an_idle_page_waits_in_standby(engine, sched, idle.max_slots);
   });
+  struct { const char* where; int32_t idle_s, lanes; bool parked; } const homes[] = {
+      {"in its lane, no standby", 0, 4, false}, {"in its lane", 3600, 4, false}, {"parked", 120, 4, true}, {"only its lane is free", 3600, 1, false}};
+  for (const auto& home : homes) {
+    kps::keel::muse_test::on_its_own([&] {
+      auto seat = init;
+      seat.kv_standby_idle_s = home.idle_s;
+      seat.max_slots = home.lanes;
+      seat.slot_idle_ttl_s = 104400;
+      seat.min_free_ram_mib = 64;
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(seat, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      if (home.idle_s > 0 && engine.standby_idle_s() == 0) {
+        std::printf("[SKIP] no card for an idle page to leave\n");
+        return;
+      }
+      auto long_time = opts;
+      long_time.slot_idle_ttl_s = 104400;
+      MuseScheduler sched(engine, tokenizer(), long_time);
+      test_his_talk_outlives_those_who_start_from_it(engine, sched, home.parked, home.where);
+    });
+  }
+  kps::keel::muse_test::on_its_own([&] {
+    auto seat = init;
+    seat.kv_standby_idle_s = seat.max_slots = 1;
+    seat.max_ctx = 16384;
+    seat.slot_idle_ttl_s = 104400;
+    seat.min_free_ram_mib = 64;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(seat, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+    if (engine.standby_idle_s() == 0) {
+      std::printf("[SKIP] no card for an idle page to leave\n");
+      return;
+    }
+    auto long_time = opts;
+    long_time.slot_idle_ttl_s = 104400;
+    long_time.ctx = seat.max_ctx;
+    MuseScheduler sched(engine, tokenizer(), long_time);
+    test_no_page_runs_out_while_its_caller_waits(engine, sched);
+  });
   for (const int32_t idle_s : {0, 3600}) {
-    kps::keel::muse_test::run_isolated([&] {
+    kps::keel::muse_test::on_its_own([&] {
       auto seat = init;
       seat.kv_standby_idle_s = idle_s;
       seat.min_free_ram_mib = 64;
@@ -1214,10 +1348,10 @@ int main() {
       test_a_step_that_fails_empties_its_lane(engine, sched, seat.max_ctx);
     });
   }
-  test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco);
-  test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco);
-  test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco);
-  test_memory_that_runs_out_costs_no_page(blob, arch, hsaco);
+  kps::keel::muse_test::on_its_own([&] { test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco); });
+  kps::keel::muse_test::on_its_own([&] { test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco); });
+  kps::keel::muse_test::on_its_own([&] { test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco); });
+  kps::keel::muse_test::on_its_own([&] { test_memory_that_runs_out_costs_no_page(blob, arch, hsaco); });
   {
     using E = kps::keel::MuseGlimmerEngine;
     // Batched graphs (single_slot_id=-1, kv_generation=0) and live-gen / peer-slot graphs stay intact.
@@ -1237,5 +1371,5 @@ int main() {
     assert(E::compute_cuda_graph_cache_cap(true, 128ull << 30) == 256u);
     std::printf("[PASS] stale single-slot graph purge predicate and <=16 GiB CUDA graph cache cap\n");
   }
-  return 0;
+  return kps::keel::muse_test::all_tests_ran();
 }
