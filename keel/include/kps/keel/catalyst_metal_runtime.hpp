@@ -152,6 +152,8 @@ class MetalDevice {
   [[nodiscard]] int32_t compute_units() const noexcept;
 
   [[nodiscard]] bool alloc_shared(size_t bytes, MetalUmaAlloc& out, std::string& err);
+  // Whole pages of somebody else's memory as a buffer, without a copy. They must outlive it.
+  [[nodiscard]] bool adopt_shared(void* pages, size_t bytes, MetalUmaAlloc& out, std::string& err);
   void free_shared(MetalUmaAlloc& alloc) noexcept;
 
   // Asks that this allocation stay in memory for the GPU until it is freed. What has only been
@@ -226,6 +228,26 @@ class MetalModule {
   std::unique_ptr<Impl> impl_;
 };
 
+// A count that the GPU and the CPU both raise and wait for.
+class MetalSharedEvent {
+ public:
+  MetalSharedEvent();
+  ~MetalSharedEvent();
+  MetalSharedEvent(const MetalSharedEvent&) = delete;
+  MetalSharedEvent& operator=(const MetalSharedEvent&) = delete;
+
+  [[nodiscard]] bool init(MetalDevice& dev, std::string& err);
+  [[nodiscard]] uint64_t value() const noexcept;
+  void raise_to(uint64_t value) noexcept;
+  // False if the count has not come that far within the time.
+  [[nodiscard]] bool wait_for(uint64_t value, uint32_t timeout_ms) const noexcept;
+  [[nodiscard]] void* raw() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 class MetalBurstBuilder {
  public:
   // side_by_side: dispatches may overlap, and only one pushed with barrier = true waits for all those
@@ -266,6 +288,11 @@ class MetalBurstBuilder {
     return push(k, gx, gy, gz, bx, by, bz, packer_.data(), packer_.size(), barrier, err);
   }
 
+  // Raise `event` once everything pushed so far is done; hold everything pushed after until it has come
+  // to `value`. Both work inside the burst: the GPU goes on by itself.
+  [[nodiscard]] bool raise_event(const MetalSharedEvent& event, uint64_t value, std::string& err);
+  [[nodiscard]] bool wait_event(const MetalSharedEvent& event, uint64_t value, std::string& err);
+
   [[nodiscard]] bool submit_and_wait(std::string& err);
   [[nodiscard]] bool submit_async(std::string& err);
   void reset() noexcept;
@@ -273,6 +300,9 @@ class MetalBurstBuilder {
   [[nodiscard]] size_t dispatch_count() const noexcept;
 
  private:
+  bool open_encoder(std::string& err);
+  bool close_encoder(std::string& err);
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
   MetalArgPacker packer_{};

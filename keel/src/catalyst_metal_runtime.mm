@@ -172,6 +172,26 @@ struct MetalDevice::Impl {
   uint32_t simd_width = kDefaultSimdWidth;
   int32_t compute_units = 0;
   bool initialized = false;
+
+  // A new buffer becomes one of ours: kept, and bound to every encoder.
+  bool take(id<MTLBuffer> buf, MetalUmaAlloc& out, std::string& err) {
+    if (buf == nil || [buf contents] == nullptr || [buf gpuAddress] == 0u) {
+      err = "Catalyst-Metal: no shared MTLBuffer of the size asked for";
+      return false;
+    }
+    void* const retained = (__bridge_retained void*)buf;
+    {
+      std::lock_guard<std::mutex> lock(slabs_mu);
+      active_slabs.push_back(retained);
+      cached_resources.push_back((__bridge id<MTLResource>)retained);
+    }
+    out.handle = retained;
+    out.host_ptr = [buf contents];
+    out.gpu_addr = static_cast<uint64_t>([buf gpuAddress]);
+    out.dev_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(out.gpu_addr));
+    out.size = static_cast<size_t>([buf length]);
+    return true;
+  }
 };
 
 MetalDevice::MetalDevice() : impl_(std::make_unique<Impl>()) {}
@@ -290,29 +310,22 @@ bool MetalDevice::alloc_shared(size_t bytes, MetalUmaAlloc& out, std::string& er
   @autoreleasepool {
     id<MTLBuffer> buf = [impl_->device newBufferWithLength:alloc_sz
                                                    options:MTLResourceStorageModeShared];
-    if (buf == nil) {
-      err = "Catalyst-Metal: newBufferWithLength(" + std::to_string(alloc_sz) +
-            " B, MTLResourceStorageModeShared) returned nil";
-      return false;
-    }
-    void* const host_p = [buf contents];
-    const uint64_t gpu_va = static_cast<uint64_t>([buf gpuAddress]);
-    if (host_p == nullptr || gpu_va == 0u) {
-      err = "Catalyst-Metal: allocated MTLBuffer returned null contents or zero gpuAddress";
-      return false;
-    }
-    void* const retained = (__bridge_retained void*)buf;
-    {
-      std::lock_guard<std::mutex> lock(impl_->slabs_mu);
-      impl_->active_slabs.push_back(retained);
-      impl_->cached_resources.push_back((__bridge id<MTLResource>)retained);
-    }
-    out.handle = retained;
-    out.host_ptr = host_p;
-    out.gpu_addr = gpu_va;
-    out.dev_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(gpu_va));
-    out.size = static_cast<size_t>([buf length]);
-    return true;
+    return impl_->take(buf, out, err);
+  }
+}
+
+bool MetalDevice::adopt_shared(void* pages, size_t bytes, MetalUmaAlloc& out, std::string& err) {
+  out = {};
+  if (!impl_->initialized || impl_->device == nil) {
+    err = "Catalyst-Metal: device not initialized";
+    return false;
+  }
+  @autoreleasepool {
+    id<MTLBuffer> buf = [impl_->device newBufferWithBytesNoCopy:pages
+                                                         length:bytes
+                                                        options:MTLResourceStorageModeShared
+                                                    deallocator:nil];
+    return impl_->take(buf, out, err);
   }
 }
 
@@ -803,6 +816,28 @@ void MetalModule::unload() noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// MetalSharedEvent
+// ---------------------------------------------------------------------------
+
+struct MetalSharedEvent::Impl {
+  id<MTLSharedEvent> event = nil;
+};
+MetalSharedEvent::MetalSharedEvent() : impl_(std::make_unique<Impl>()) {}
+MetalSharedEvent::~MetalSharedEvent() = default;
+
+bool MetalSharedEvent::init(MetalDevice& dev, std::string& err) {
+  impl_->event = [(__bridge id<MTLDevice>)dev.raw_device() newSharedEvent];
+  if (impl_->event == nil) err = "Catalyst-Metal: newSharedEvent failed";
+  return impl_->event != nil;
+}
+uint64_t MetalSharedEvent::value() const noexcept { return impl_->event.signaledValue; }
+void MetalSharedEvent::raise_to(uint64_t value) noexcept { impl_->event.signaledValue = value; }
+bool MetalSharedEvent::wait_for(uint64_t value, uint32_t timeout_ms) const noexcept {
+  return [impl_->event waitUntilSignaledValue:value timeoutMS:timeout_ms];
+}
+void* MetalSharedEvent::raw() const noexcept { return (__bridge void*)impl_->event; }
+
+// ---------------------------------------------------------------------------
 // MetalBurstBuilder
 // ---------------------------------------------------------------------------
 
@@ -834,20 +869,46 @@ bool MetalBurstBuilder::begin(std::string& err) {
       err = "Catalyst-Metal: commandBuffer creation failed";
       return false;
     }
-    const bool serial_enc = !impl_->overlap;
-    id<MTLComputeCommandEncoder> enc =
-        [cb computeCommandEncoderWithDispatchType:(serial_enc ? MTLDispatchTypeSerial
-                                                              : MTLDispatchTypeConcurrent)];
-    if (enc == nil) {
-      err = "Catalyst-Metal: computeCommandEncoder creation failed";
-      return false;
-    }
-    impl_->dev.bind_active_slabs_to_encoder((__bridge void*)enc);
     impl_->cb = cb;
-    impl_->enc = enc;
-    impl_->last_pso = nullptr;
-    impl_->dispatches = 0u;
-    return true;
+    return open_encoder(err);
+  }
+}
+
+bool MetalBurstBuilder::open_encoder(std::string& err) {
+  id<MTLComputeCommandEncoder> enc =
+      [impl_->cb computeCommandEncoderWithDispatchType:(impl_->overlap ? MTLDispatchTypeConcurrent
+                                                                       : MTLDispatchTypeSerial)];
+  if (enc == nil) {
+    err = "Catalyst-Metal: computeCommandEncoder creation failed";
+    return false;
+  }
+  impl_->dev.bind_active_slabs_to_encoder((__bridge void*)enc);
+  impl_->enc = enc;
+  impl_->last_pso = nullptr;
+  impl_->dispatches = 0u;
+  return true;
+}
+
+bool MetalBurstBuilder::close_encoder(std::string& err) {
+  if (impl_->enc == nil && !begin(err)) return false;
+  [impl_->enc endEncoding];
+  impl_->enc = nil;
+  return true;
+}
+
+bool MetalBurstBuilder::raise_event(const MetalSharedEvent& event, uint64_t value, std::string& err) {
+  @autoreleasepool {
+    if (!close_encoder(err)) return false;
+    [impl_->cb encodeSignalEvent:(__bridge id<MTLSharedEvent>)event.raw() value:value];
+    return open_encoder(err);
+  }
+}
+
+bool MetalBurstBuilder::wait_event(const MetalSharedEvent& event, uint64_t value, std::string& err) {
+  @autoreleasepool {
+    if (!close_encoder(err)) return false;
+    [impl_->cb encodeWaitForEvent:(__bridge id<MTLSharedEvent>)event.raw() value:value];
+    return open_encoder(err);
   }
 }
 

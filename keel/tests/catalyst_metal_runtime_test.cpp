@@ -18,6 +18,8 @@
 #include "kps/keel/vellum_hip_engine.hpp"
 #include "kps/keel/vellum_hip_gemm_moe.hpp"
 
+#include <unistd.h>
+#include <thread>
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -259,6 +261,40 @@ void test_device_arena_burst_and_simdgroup() {
   assert(mod.resolve("k_test_simdgroup_half8x8", k_h8x8, err));
   assert(mod.resolve("k_test_simdgroup_bfloat8x8", k_bf8x8, err));
   assert(k_scale->thread_execution_width == 32u);
+
+  // 1b. In one burst: the GPU doubles x, a CPU thread adds one to what it finds, and only then the GPU
+  // triples that. The memory between them is not Metal's own.
+  {
+    const size_t page = static_cast<size_t>(getpagesize());
+    void* mine = nullptr;
+    assert(posix_memalign(&mine, page, page) == 0);
+    MetalUmaAlloc x, mid, y;
+    assert(dev.alloc_shared(64 * sizeof(float), x, err) && dev.alloc_shared(64 * sizeof(float), y, err));
+    assert(dev.adopt_shared(mine, page, mid, err) && mid.host_ptr == mine);
+    auto* xs = static_cast<float*>(x.host_ptr);
+    auto* ms = static_cast<float*>(mine);
+    auto* ys = static_cast<float*>(y.host_ptr);
+    for (int i = 0; i < 64; ++i) { xs[i] = static_cast<float>(i); ms[i] = -1.0f; ys[i] = -1.0f; }
+    MetalSharedEvent ready, done;
+    assert(ready.init(dev, err) && done.init(dev, err) && !ready.wait_for(1u, 1u));
+    std::thread cpu([&] {
+      assert(ready.wait_for(1u, 10000u));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the GPU has to wait
+      for (int i = 0; i < 64; ++i) ms[i] += 1.0f;
+      done.raise_to(1u);
+    });
+    MetalBurstBuilder burst(dev, /*side_by_side=*/true);
+    assert(burst.push_args(*k_scale, 1u, 1u, 1u, 64u, 1u, 1u, true, err, x.gpu_addr, mid.gpu_addr, 64, 2.0f) &&
+           burst.raise_event(ready, 1u, err) && burst.wait_event(done, 1u, err) &&
+           burst.push_args(*k_scale, 1u, 1u, 1u, 64u, 1u, 1u, true, err, mid.gpu_addr, y.gpu_addr, 64, 3.0f) &&
+           burst.submit_and_wait(err));
+    cpu.join();
+    for (int i = 0; i < 64; ++i) assert(ys[i] == 3.0f * (2.0f * static_cast<float>(i) + 1.0f));
+    dev.free_shared(x);
+    dev.free_shared(y);
+    dev.free_shared(mid);
+    std::free(mine);
+  }
 
   // 2. Allocate slabs through UmaSlabArena + make_metal_uma_ops.
   {

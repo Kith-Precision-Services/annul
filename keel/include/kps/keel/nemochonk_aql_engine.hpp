@@ -29,6 +29,8 @@
 #include <sys/mman.h>
 #endif
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#include "kps/keel/metal_helpers.hpp"
+#include "kps/keel/neural_engine.hpp"
 #include "kps/keel/catalyst_metal_runtime.hpp"
 #endif
 
@@ -297,6 +299,12 @@ struct NemoChonkInitOptions {
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_slots = 1;
+  // Metal, two-sided FITQ2 trunks: read pieces of about this many tokens (a multiple of 16) with the CPU's
+  // matrix units and the Neural Engine beside the GPU. 0: the GPU alone. The Neural Engine's compiled
+  // products are kept in reading_helper_dir.
+  int32_t reading_helper_tokens = 0;
+  std::string reading_helper_dir;
+  int32_t reading_helper_fail_after = -1;  // tests: the CPU's part fails from this job on
   int32_t warm_mtp_max_tokens = 2048;  // Prompt places whose look-back rows the MTP drafter gets (window: dsa_topk)
   int32_t mtp_window = 0;            // Rows a draft step may read, its own included; 0: the model's dsa_topk
   bool mtp_lookback = true;          // Keep the drafter's look-back filled; false when MTP never drafts
@@ -1107,6 +1115,7 @@ class NemoChonkAqlEngine {
       kfd_.reset();
     }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    release_reading_helpers();
     for (auto& s : m_weight_slabs_) metal_dev_.free_shared(s);
     m_weight_slabs_.clear();
     for (auto& sl : mslots_) {
@@ -3189,7 +3198,7 @@ class NemoChonkAqlEngine {
     if (!alloc_runtime_state_aql(err)) return false;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (!upload_weights_metal(weights, err)) return false;
-    if (!alloc_runtime_state_metal(err)) return false;
+    if (!alloc_runtime_state_metal(err) || !prepare_reading_helpers(err)) return false;
 #else
     host_bundle_ = std::move(bundle);
     host_weights_ = std::move(weights);
@@ -10870,6 +10879,9 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m8 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m64 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_tile = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_plane_in = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_plane_sum = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_plane_out = nullptr;
     const catalyst_metal::MetalKernelInfo* dsa_pack_q = nullptr;
     const catalyst_metal::MetalKernelInfo* dsa_scores_mat = nullptr;
     const catalyst_metal::MetalKernelInfo* dsa_scores_mat_tq4 = nullptr;
@@ -11041,6 +11053,9 @@ class NemoChonkAqlEngine {
     mk_.fitq2_dense_tile = metal_mod_.find("k_ncm_fitq2_dense_tile");
     mk_.fitq2_dense_slice = metal_mod_.find("k_ncm_fitq2_dense_slice");
     mk_.fitq2_moe_tile = metal_mod_.find("k_ncm_fitq2_moe_tile");
+    mk_.fitq2_plane_in = metal_mod_.find("k_ncm_fitq2_plane_in");
+    mk_.fitq2_plane_sum = metal_mod_.find("k_ncm_fitq2_plane_sum");
+    mk_.fitq2_plane_out = metal_mod_.find("k_ncm_fitq2_plane_out");
     mk_.dsa_pack_q = metal_mod_.find("k_ncm_dsa_pack_q");
     mk_.dsa_scores_mat = metal_mod_.find("k_ncm_dsa_scores_mat");
     mk_.dsa_scores_mat_tq4 = metal_mod_.find("k_ncm_dsa_scores_mat_tq4");
@@ -12559,6 +12574,268 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  // What the CPU's matrix units and the Neural Engine multiply of a linear-attention block while the GPU
+  // walks its routed experts, which read the residual from before the attention.
+  struct ReadingHelp {
+    struct Part {
+      const DevMatrix* mat = nullptr;
+      size_t row = 0;      // where its rows start in the helper's output
+      float rest = 0.0f;   // what of the code's centre the whole numbers leave out
+    };
+    std::vector<Part> ne_parts, cpu_parts;
+    std::unique_ptr<neural_engine::Product> ne;
+    catalyst_metal::MetalUmaAlloc cpu_w{};  // halves, [cpu_rows][cols]
+    int32_t cpu_rows = 0;
+  };
+
+  [[nodiscard]] const uint8_t* weights_on_host(uint64_t va) const noexcept {
+    for (const auto& w : m_weight_slabs_) {
+      if (va >= w.gpu_addr && va < w.gpu_addr + w.size) return static_cast<const uint8_t*>(w.host_ptr) + (va - w.gpu_addr);
+    }
+    return nullptr;
+  }
+
+  // The codes of a dense FITQ2 matrix as whole numbers in [-128, 127], [rows][cols] with a row every
+  // `stride`. Returns what has to be taken from each once more to be the centred code.
+  template <class T>
+  float fitq2_whole_numbers(const DevMatrix& mat, T* out, size_t stride) const {
+    const uint8_t code = mat.fitq2_code_id;
+    const float bias = (code == 3u) ? 0.0f : 128.0f - ((code == 5u) ? 114.5f : 120.0f);
+    const int shift = static_cast<int>(std::ceil(bias));
+    const auto* tiles = reinterpret_cast<const uint32_t*>(weights_on_host(mat.va));
+    const size_t tc = static_cast<size_t>(mat.cols) / 16u, words = muse_fitq2::expected_tile_words(code);
+    const int32_t row_tiles = mat.rows / 16;
+    std::atomic<int32_t> next{0};
+    auto work = [&] {
+      int8_t q[256];
+      for (int32_t rt; (rt = next.fetch_add(1)) < row_tiles;) {
+        for (size_t ct = 0; ct < tc; ++ct) {
+          muse_fitq2::decode_tile_i8_host(code, tiles + (static_cast<size_t>(rt) * tc + ct) * words, q);
+          for (size_t r = 0; r < 16u; ++r) {
+            T* dst = out + (static_cast<size_t>(rt) * 16u + r) * stride + ct * 16u;
+            for (size_t c = 0; c < 16u; ++c) dst[c] = static_cast<T>(static_cast<int>(q[r * 16u + c]) + shift);
+          }
+        }
+      }
+    };
+    std::vector<std::thread> crew;
+    for (int i = 0; i < 12; ++i) crew.emplace_back(work);
+    for (auto& t : crew) t.join();
+    return static_cast<float>(shift) - bias;
+  }
+
+  void release_reading_helpers() noexcept {
+    m_help_ne_.stop();
+    m_help_cpu_.stop();
+    for (auto& h : m_help_) metal_dev_.free_shared(h.cpu_w);
+    m_help_.clear();
+    metal_dev_.free_shared(m_help_x_buf_);
+    metal_dev_.free_shared(m_help_z_buf_);
+    metal_dev_.free_shared(m_help_cpu_z_buf_);
+    m_help_x_.reset();
+    m_help_z_.reset();
+  }
+
+  bool prepare_reading_helpers(std::string& err) {
+    release_reading_helpers();
+    const int32_t T = opts_.reading_helper_tokens;
+    if (T <= 0) return true;
+    if (T % 16 != 0 || T > opts_.max_batch) {
+      err = "reading_helper_tokens must be a multiple of 16 and at most max_batch";
+      return false;
+    }
+    if (!fitq2_trunk_ || !mk_.fitq2_plane_in || !mk_.fitq2_plane_sum || !mk_.fitq2_plane_out || !neural_engine::available()) {
+      err = "reading helpers need a two-sided FITQ2 trunk and a Neural Engine";
+      return false;
+    }
+    std::vector<ReadingHelp> help(dev_blocks_.size());
+    int32_t cols = 0, ne_rows = 0, cpu_rows = 0;
+    for (size_t b = 0; b < dev_blocks_.size(); ++b) {
+      const auto& db = dev_blocks_[b];
+      // Only where the experts keep the GPU busy meanwhile; elsewhere it is the faster one.
+      if (db.is_mtp || !db.is_gdp || !db.has_moe || !db.has_shortcut_moe || db.hc_moe_read == 0 ||
+          !fitq2_can_share({&db.attn_q, &db.attn_k, &db.attn_v, &db.attn_gate})) {
+        continue;
+      }
+      auto& h = help[b];
+      // By their speeds on an M3 Ultra (4.0 and 3.0 trillion products a second) and the experts' time.
+      const int32_t K = db.attn_k.cols, n_ne = db.attn_k.rows + db.attn_gate.rows;
+      h.cpu_rows = db.attn_q.rows + db.attn_v.rows;
+      const size_t k = static_cast<size_t>(K);
+      std::vector<int8_t> q(static_cast<size_t>(n_ne) * k);
+      size_t row = 0;
+      for (const auto* m : {&db.attn_k, &db.attn_gate}) {
+        h.ne_parts.push_back({m, row, fitq2_whole_numbers(*m, q.data() + row * k, k)});
+        row += static_cast<size_t>(m->rows);
+      }
+      uint64_t hash = 1469598103934665603ull;
+      for (size_t i = 0; i + 8u <= q.size(); i += 8u) {
+        uint64_t w;
+        std::memcpy(&w, q.data() + i, 8u);
+        hash = (hash ^ w) * 1099511628211ull;
+        hash ^= hash >> 29u;
+      }
+      char key[96];
+      std::snprintf(key, sizeof(key), "%016llx_%dx%d_t%d", static_cast<unsigned long long>(hash), n_ne, K, T);
+      h.ne = neural_engine::Product::make({.rows = n_ne, .cols = K, .tokens = T, .scale = kReadingHelperScale, .parts = 4},
+                                          q.data(), opts_.reading_helper_dir, key, err);
+      if (!h.ne || !metal_dev_.alloc_shared(static_cast<size_t>(h.cpu_rows) * k * sizeof(__fp16), h.cpu_w, err) ||
+          !metal_dev_.hold_resident(h.cpu_w, err)) {
+        return false;
+      }
+      row = 0;
+      for (const auto* m : {&db.attn_q, &db.attn_v}) {
+        h.cpu_parts.push_back({m, row, fitq2_whole_numbers(*m, static_cast<__fp16*>(h.cpu_w.host_ptr) + row * k, k)});
+        row += static_cast<size_t>(m->rows);
+      }
+      if (cols != 0 && cols != K) {
+        err = "reading helpers need one input width in all blocks";
+        return false;
+      }
+      cols = K;
+      ne_rows = std::max(ne_rows, n_ne);
+      cpu_rows = std::max(cpu_rows, h.cpu_rows);
+      if (ne_rows != n_ne) {
+        err = "reading helpers need one shape in all blocks";
+        return false;
+      }
+    }
+    if (cols == 0) {
+      err = "no block of this model gains from reading helpers";
+      return false;
+    }
+    m_help_x_ = neural_engine::Plane::make(cols, T, err);
+    m_help_z_ = m_help_x_ ? neural_engine::Plane::make(ne_rows, T, err) : nullptr;
+    if (!m_help_z_ || !metal_dev_.adopt_shared(m_help_x_->data(), m_help_x_->size(), m_help_x_buf_, err) ||
+        !metal_dev_.adopt_shared(m_help_z_->data(), m_help_z_->size(), m_help_z_buf_, err) ||
+        !metal_dev_.alloc_shared(static_cast<size_t>(cpu_rows) * static_cast<size_t>(T) * sizeof(float), m_help_cpu_z_buf_, err) ||
+        !m_help_ready_.init(metal_dev_, err) || !m_help_ne_.start(metal_dev_, err) || !m_help_cpu_.start(metal_dev_, err)) {
+      return false;
+    }
+    m_help_count_ = 0;
+    m_help_ = std::move(help);
+    return true;
+  }
+
+  // A piece of M tokens is worth handing out: the Neural Engine always multiplies all its tokens.
+  [[nodiscard]] bool reading_helped(int32_t M) const noexcept {
+    const int32_t T = opts_.reading_helper_tokens;
+    return !m_help_.empty() && M <= T && M * 5 >= T * 3;
+  }
+
+  // The helpers' part in one piece of the prompt. Given before the burst that wakes them; however the walk
+  // ends, they are let go.
+  class ReadingRound {
+   public:
+    explicit ReadingRound(NemoChonkAqlEngine& e) : e_(e) {}
+    ReadingRound(const ReadingRound&) = delete;
+    ReadingRound& operator=(const ReadingRound&) = delete;
+    ~ReadingRound() {
+      if (!given_) return;
+      e_.m_help_ne_.cancel();
+      e_.m_help_cpu_.cancel();
+      e_.m_help_ready_.raise_to(last_);
+      e_.m_help_count_ = last_;
+      std::string ignored;
+      (void)finish(ignored);
+    }
+    void give(int32_t M) {
+      auto& e = e_;
+      std::vector<MetalHelper::Job> ne, cpu;
+      for (auto& h : e.m_help_) {
+        if (!h.ne) continue;
+        ne.push_back([&e, &h](std::string& why) { return h.ne->run(*e.m_help_x_, *e.m_help_z_, why); });
+        cpu.push_back([&e, &h, M](std::string& why) {
+          if (e.opts_.reading_helper_fail_after >= 0 && e.m_help_jobs_done_++ >= e.opts_.reading_helper_fail_after) {
+            why = "a helper failed, as the test asked";
+            return false;
+          }
+          return cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, e.m_help_x_->rows(),
+                                    e.m_help_x_->data(), e.m_help_x_->stride(), M,
+                                    static_cast<float*>(e.m_help_cpu_z_buf_.host_ptr),
+                                    static_cast<size_t>(e.m_help_x_->tokens()), kReadingHelperThreads, why);
+        });
+      }
+      const uint64_t first = e.m_help_count_ + 1u;
+      last_ = e.m_help_count_ + ne.size();
+      given_ = true;
+      e.m_help_ne_.give(e.m_help_ready_, first, std::move(ne));
+      e.m_help_cpu_.give(e.m_help_ready_, first, std::move(cpu));
+    }
+    // After the burst: false, and why, if a helper failed.
+    bool finish(std::string& err) {
+      given_ = false;
+      const bool a = e_.m_help_ne_.finish(err);
+      return e_.m_help_cpu_.finish(err) && a;
+    }
+
+   private:
+    NemoChonkAqlEngine& e_;
+    uint64_t last_ = 0;
+    bool given_ = false;
+  };
+
+  // The products of one block's query, key, value and gate with x, done by the helpers while the GPU
+  // does `meanwhile`. ys: where q, k, v and gate go.
+  template <class Meanwhile>
+  bool emit_helped_projections(catalyst_metal::MetalBurstBuilder& burst, const ReadingHelp& h, const DevBlock& db,
+                               uint64_t x_f32_va, int32_t M, std::string& err, Meanwhile&& meanwhile) {
+    const int32_t K = db.attn_q.cols, in_stride = static_cast<int32_t>(m_help_x_->stride());
+    const uint32_t bands = static_cast<uint32_t>((M + 15) / 16);
+    const uint64_t sum_va = fitq2_input_sum_va(0), count = ++m_help_count_;
+    if (!burst.push_args(*mk_.fitq2_plane_in, static_cast<uint32_t>(K / 128), bands, 1u, 512u, 1u, 1u, true, err,
+                         x_f32_va, db.attn_q.suh_va, m_help_x_buf_.gpu_addr, sum_va, M, K, in_stride) ||
+        !burst.push_args(*mk_.fitq2_plane_sum, static_cast<uint32_t>(M), 1u, 1u, 32u, 1u, 1u, false, err,
+                         x_f32_va, db.attn_q.suh_va, m_help_x_buf_.gpu_addr, sum_va, M, K, in_stride) ||
+        !burst.raise_event(m_help_ready_, count, err) || !meanwhile() ||
+        !burst.wait_event(m_help_ne_.done(), count, err) || !burst.wait_event(m_help_cpu_.done(), count, err)) {
+      return false;
+    }
+    // The experts may have used the slot of sums meanwhile.
+    if (!burst.push_args(*mk_.fitq2_plane_sum, static_cast<uint32_t>(M), 1u, 1u, 32u, 1u, 1u, true, err,
+                         x_f32_va, db.attn_q.suh_va, m_help_x_buf_.gpu_addr, sum_va, M, K, in_stride)) {
+      return false;
+    }
+    bool wait = true;
+    auto take = [&](const ReadingHelp::Part& p, bool from_ne) {
+      const uint64_t y = m_scratch_buf_.gpu_addr + (p.mat == &db.attn_q ? sc_.q_off : p.mat == &db.attn_k ? sc_.k_off
+                                                    : p.mat == &db.attn_v ? sc_.v_off : sc_.gate_off);
+      const size_t stride = from_ne ? m_help_z_->stride() : static_cast<size_t>(m_help_x_->tokens());
+      const uint64_t z_ne = from_ne ? m_help_z_buf_.gpu_addr + p.row * stride * sizeof(uint16_t) : 0ull;
+      const uint64_t z_cpu = from_ne ? 0ull : m_help_cpu_z_buf_.gpu_addr + p.row * stride * sizeof(float);
+      const bool ok = burst.push_args(*mk_.fitq2_plane_out, static_cast<uint32_t>(p.mat->rows / 128), bands, 1u, 512u, 1u, 1u,
+                                      wait, err, z_ne, z_cpu, p.mat->sc_va, p.mat->svh_va, sum_va, y, M, p.mat->rows,
+                                      static_cast<int32_t>(stride), p.mat->fitq2_out_remap,
+                                      from_ne ? 1.0f / kReadingHelperScale : 1.0f, p.rest);
+      wait = false;
+      return ok;
+    };
+    for (const auto& p : h.ne_parts) if (!take(p, true)) return false;
+    for (const auto& p : h.cpu_parts) if (!take(p, false)) return false;
+    return true;
+  }
+
+  // A block's routed experts by themselves: from the residual's second read to sc_.upd2_off.
+  bool emit_routed_experts(catalyst_metal::MetalBurstBuilder& burst, const DevBlock& db, int32_t M, std::string& err) {
+    auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+    const uint64_t x = sc_va(sc_.norm2_f32_off), z = fitq2_out_va(0, M);
+    const int32_t L = arch_.moe_latent_dim;
+    return emit_fitq2_rotate_in(burst, db.ffn_latent_down, x, 1, M, true, err) &&
+           emit_fitq2_pack(burst, db.ffn_latent_down, 1, M, true, err) &&
+           emit_fitq2_multiply(burst, db.ffn_latent_down, 1, z, M, 0, true, err) &&
+           emit_metal_small_linear(burst, db.ffn_gate_inp, x, sc_va(sc_.router_logits_off), M, false, err) &&
+           emit_fitq2_rotate_out(burst, db.ffn_latent_down, z, sc_va(sc_.lat_in_off), M, 0, true, err) &&
+           burst.push_args(*mk_.router_topk, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, false, err,
+                           sc_va(sc_.router_logits_off), db.ffn_exp_probs_b, sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                           M, arch_.n_experts, arch_.top_k, arch_.routed_scale, arch_.router_bias_in_score_space ? 1 : 0) &&
+           emit_metal_moe_exps(burst, db, M, arch_.top_k, arch_.expert_hidden_dim, L, err) &&
+           burst.push_args(*mk_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
+                           sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
+                           sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), M, arch_.top_k, L, arch_.norm_eps) &&
+           emit_metal_linear(burst, db.ffn_latent_up, sc_va(sc_.lat_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
+                             sc_va(sc_.upd2_off), M, 0, err);
+  }
+
   // How many rows the search scores at once over a text of kv_len tokens.
   [[nodiscard]] static int32_t dsa_band_rows(int32_t rows, int32_t kv_len) noexcept {
     const size_t row_bytes = static_cast<size_t>(kv_len) * sizeof(float);
@@ -12743,6 +13020,9 @@ class NemoChonkAqlEngine {
     auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
     catalyst_metal::MetalBurstBuilder burst(metal_dev_, /*side_by_side=*/fitq2_trunk_);
     if (!burst.begin(err)) return false;
+    const bool helped = reading_helped(M) && !is_multi && !tree_mode && !record_gdp_trace;
+    ReadingRound round(*this);
+    if (helped) round.give(M);
 
     auto emit_quant = [&](uint64_t x_va, uint64_t qs_va, uint64_t qd_va, int32_t m_rows, int32_t K) -> bool {
       return burst.push_args(*mk_.quant_x, static_cast<uint32_t>(m_rows), 1u, 1u, 256u, 1u, 1u, true, err,
@@ -12806,13 +13086,25 @@ class NemoChonkAqlEngine {
       }
       next_attn_preloaded = false;
 
+      bool routed_done = false;  // the experts have already walked, beside the attention's products
       if (db.is_gdp) {
         bool gdp_fused = false;
+        if (helped && m_help_[static_cast<size_t>(b)].ne) {
+          const uint64_t x = sc_va(sc_.norm1_f32_off);
+          if (!emit_helped_projections(burst, m_help_[static_cast<size_t>(b)], db, x, M, err, [&] {
+                return emit_routed_experts(burst, db, M, err) &&
+                       emit_metal_small_linear(burst, db.ssm_alpha, x, sc_va(sc_.decay_off), M, false, err) &&
+                       emit_metal_small_linear(burst, db.ssm_beta, x, sc_va(sc_.beta_off), M, false, err);
+              })) {
+            return false;
+          }
+          gdp_fused = routed_done = true;
+        }
         const DevMatrix* gdp_mats[6] = {&db.attn_q, &db.attn_k, &db.attn_v,
                                         &db.ssm_alpha, &db.ssm_beta, &db.attn_gate};
         const uint64_t gdp_ys[6] = {sc_va(sc_.q_off), sc_va(sc_.k_off), sc_va(sc_.v_off),
                                     sc_va(sc_.decay_off), sc_va(sc_.beta_off), sc_va(sc_.gate_off)};
-        if (!try_emit_metal_q8_multi(burst, gdp_mats, gdp_ys, 6,
+        if (!gdp_fused && !try_emit_metal_q8_multi(burst, gdp_mats, gdp_ys, 6,
                                      sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), M, gdp_fused, err)) {
           return false;
         }
@@ -13227,7 +13519,19 @@ class NemoChonkAqlEngine {
                                  M, arch_.n_experts, arch_.top_k, arch_.routed_scale,
                                  arch_.router_bias_in_score_space ? 1 : 0);
         };
-        if (side_by_side) {
+        if (routed_done) {
+          // Only the shared expert is left.
+          const uint64_t z = fitq2_out_va(0, M);
+          if (!emit_fitq2_rotate_in(burst, db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), 0, M, true, err) ||
+              !emit_fitq2_pack(burst, db.ffn_up_shexp, 0, M, true, err) ||
+              !emit_fitq2_multiply(burst, db.ffn_up_shexp, 0, z, M, 0, true, err) ||
+              !emit_fitq2_activate(burst, db.ffn_up_shexp, z, db.ffn_down_shexp, 0, M, true, err) ||
+              !emit_fitq2_pack(burst, db.ffn_down_shexp, 0, M, true, err) ||
+              !emit_fitq2_multiply(burst, db.ffn_down_shexp, 0, z, M, 0, true, err) ||
+              !emit_fitq2_rotate_out(burst, db.ffn_down_shexp, z, sc_va(sc_.upd1_off), M, 0, true, err)) {
+            return false;
+          }
+        } else if (side_by_side) {
           // The shared expert walks beneath the routed ones: its up projection beside the latent one and
           // the router, its down projection beside the experts' W1, its last rotation beside their W2.
           const uint64_t z_sh = fitq2_out_va(0, M), z_lat = fitq2_out_va(static_cast<size_t>(H_sh), M);
@@ -13259,15 +13563,16 @@ class NemoChonkAqlEngine {
                                sc_va(sc_.upd1_off), M, 0, err)) {
           return false;
         }
-        if (!side_by_side && !emit_metal_moe_exps(burst, db, M, arch_.top_k, H_exp, L, err)) {
+        if (!routed_done && !side_by_side && !emit_metal_moe_exps(burst, db, M, arch_.top_k, H_exp, L, err)) {
           return false;
         }
-        if (!burst.push_args(*mk_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                             sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
-                             sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                             M, arch_.top_k, L, arch_.norm_eps) ||
-            !emit_metal_linear(burst, db.ffn_latent_up, sc_va(sc_.lat_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                               sc_va(sc_.upd2_off), M, 0, err) ||
+        if ((!routed_done &&
+             (!burst.push_args(*mk_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
+                               sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
+                               sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
+                               M, arch_.top_k, L, arch_.norm_eps) ||
+              !emit_metal_linear(burst, db.ffn_latent_up, sc_va(sc_.lat_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
+                                 sc_va(sc_.upd2_off), M, 0, err))) ||
             !emit_ffn_write_and_next(sc_va(sc_.upd2_off))) {
           return false;
         }
@@ -13295,7 +13600,7 @@ class NemoChonkAqlEngine {
       }
     }
 
-    if (!burst.submit_and_wait(err)) return false;
+    if (!burst.submit_and_wait(err) || (helped && !round.finish(err))) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
 
     const float* final_h_ptr = reinterpret_cast<const float*>(m_scratch_buf_.host_bytes() + sc_.norm1_f32_off);
@@ -13802,7 +14107,6 @@ class NemoChonkAqlEngine {
         }
         uint64_t topk_va = 0ull;
         if (db.has_dsa_indexer && db.dsa_idx_k_idx >= 0 && base_pos > arch_.dsa_topk) {
-          const float w_scale = 1.0f / std::sqrt(static_cast<float>(arch_.dsa_head_dim * arch_.dsa_n_heads));
           if (!burst.push_args(*mk_.layernorm, static_cast<uint32_t>(B), 1u, 1u, 256u, 1u, 1u, true, err,
                                sc_va(sc_.norm1_f32_off), db.idx_q_norm_w, db.idx_q_norm_b, sc_va(sc_.idx_qnorm_off),
                                0ull, -1, size_t{0}, size_t{0}, 0, 0, 0, B, D, arch_.dsa_norm_eps) ||
@@ -13820,7 +14124,6 @@ class NemoChonkAqlEngine {
               return false;
             }
           }
-          const uint64_t idx_q_va = idx_tq4 ? sc_va(sc_.idx_q_rot_off) : sc_va(sc_.idx_q_off);
           if (!emit_metal_dsa_places(burst, sl, db, B, base_pos, /*growing=*/false, 0ull, base_pos, err)) return false;
           topk_va = sc_va(sc_.idx_topk_off);
         }
@@ -14003,6 +14306,15 @@ class NemoChonkAqlEngine {
 
   size_t moe_act_bytes_ = 0;
   size_t fitq2_input_stride_ = 0, fitq2_sum_stride_ = 0;
+  static constexpr float kReadingHelperScale = 1.0f / 256.0f;  // keeps the Neural Engine's halves in range
+  static constexpr int32_t kReadingHelperThreads = 8;
+  std::vector<ReadingHelp> m_help_;  // by block; empty: the GPU reads alone
+  std::unique_ptr<neural_engine::Plane> m_help_x_, m_help_z_;
+  catalyst_metal::MetalUmaAlloc m_help_x_buf_{}, m_help_z_buf_{}, m_help_cpu_z_buf_{};
+  catalyst_metal::MetalSharedEvent m_help_ready_;
+  MetalHelper m_help_ne_, m_help_cpu_;
+  uint64_t m_help_count_ = 0;
+  int32_t m_help_jobs_done_ = 0;
   bool fitq2_trunk_ = false;  // every trunk block's projections are two-sided FITQ2: no Q8 inputs are read
   int32_t m_flash_split_rows_cap_ = 16;
   catalyst_metal::MetalDevice metal_dev_{};

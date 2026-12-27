@@ -84,6 +84,7 @@ struct CliOptions {
   int32_t max_batch{512};
   bool max_batch_set{false};
   int32_t prefill_chunk{512};
+  std::string reading_helpers_dir;   // where the Neural Engine's compiled products are kept; empty: no helpers
   int32_t prefill_chunk_shared{0};  // the same while others write; 0: no other
   int32_t slots{8};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
@@ -136,6 +137,8 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
+      << "  --reading-helpers <dir>   Metal, FITQ 2.0: read whole pieces of --prefill-chunk with the CPU's matrix units and\n"
+      << "                            the Neural Engine beside the GPU; <dir> keeps what is compiled for them (4 GB for 422B)\n"
       << "  --prefill-chunk-shared <N>  The same while others write, who wait for each piece (default: --prefill-chunk)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
@@ -264,6 +267,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 16 || n > 8192) { err = "invalid --prefill-chunk"; return false; }
       opts.prefill_chunk = static_cast<int32_t>(n);
+    } else if (arg == "--reading-helpers") {
+      opts.reading_helpers_dir = std::string(need_val(arg));
+      if (opts.reading_helpers_dir.empty()) { err = "--reading-helpers needs a folder"; return false; }
     } else if (arg == "--prefill-chunk-shared") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 16 || n > 8192) { err = "invalid --prefill-chunk-shared"; return false; }
@@ -2543,6 +2549,7 @@ class NanoScheduler {
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
         << ",\"prefill_chunk\":" << opts_.prefill_chunk
         << ",\"prefill_chunk_shared\":" << piece_rows(true)
+        << ",\"reading_helpers\":" << (opts_.reading_helpers_dir.empty() ? "false" : "true")
         << ",\"kv_reserved_bytes\":" << snap_.kv_reserved
         << ",\"kv_resident_bytes\":" << snap_.kv_resident
         << ",\"gdp_resident_bytes\":" << snap_.gdp_resident
@@ -5383,6 +5390,8 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
+  init_opts.reading_helper_tokens = opts.reading_helpers_dir.empty() ? 0 : opts.prefill_chunk / 16 * 16;
+  init_opts.reading_helper_dir = opts.reading_helpers_dir;
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
   init_opts.mtp_lookback = opts.mtp_depth > 0;

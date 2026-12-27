@@ -7049,6 +7049,14 @@ kernel void k_ncm_fitq2_dense_gemm(
   }
 }
 
+// Where four rows that start at c0 belong: see muse_fitq2::fitq2_remap_row. 0 keeps the order.
+inline uint ncm_fitq2_remap4(uint c0, uint rows, uint out_remap) {
+  const uint groups = out_remap >> 16u, inner = out_remap & 0xFFFFu;
+  if (groups <= 1u) return c0;
+  const uint heads = rows / (groups * inner), unit = c0 / inner;
+  return ((unit % groups) * heads + unit / groups) * inner + c0 % inner;
+}
+
 struct NcmFitq2DenseUnrotArgs {
   device const float* Z;          // [M, N] rotated output
   device const uchar* svh_bits;
@@ -7072,15 +7080,7 @@ kernel void k_ncm_fitq2_dense_unrot(
   float4 v = *((device const float4*)(a.Z + ulong(m) * ulong(a.N) + ulong(c0)));
   ncm_fitq2_had128_sg(v, lane);
   v = ncm_fitq2_flip4(v, a.svh_bits, c0);
-  uint row = c0;
-  const uint groups = a.out_remap >> 16u;
-  const uint inner = a.out_remap & 0xFFFFu;
-  if (groups > 1u) {
-    const uint heads = uint(a.N) / (groups * inner);
-    const uint unit = c0 / inner;
-    row = ((unit % groups) * heads + unit / groups) * inner + c0 % inner;
-  }
-  device float4* dst = (device float4*)(a.Y + ulong(m) * ulong(a.N) + ulong(row));
+  device float4* dst = (device float4*)(a.Y + ulong(m) * ulong(a.N) + ulong(ncm_fitq2_remap4(c0, uint(a.N), a.out_remap)));
   *dst = (a.add_residual != 0) ? (*dst + v) : v;
 }
 
@@ -8264,4 +8264,101 @@ kernel void k_ncm_dsa_scores_mat_tq4(
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   if (a.n_heads == 8) ncm_dsa_scores_mat_rows<true, 8>(a, tgid, lane, sg);
   else if (a.n_heads == 4) ncm_dsa_scores_mat_rows<true, 4>(a, tgid, lane, sg);
+}
+
+// ---------------------------------------------------------------------------
+// 19. Handing a two-sided FITQ2 product to the CPU's matrix units or the Neural Engine, which want one
+//     input column of all tokens after another, and taking it back. They multiply the codes, less a whole
+//     number, with the rotated inputs; signs, scales and the rest of the centre stay here.
+// ---------------------------------------------------------------------------
+
+struct NcmPlaneInArgs {
+  device const float* X_f32;     // [M, K]
+  device const uchar* suh_bits;
+  device half*        plane;     // [K, stride]
+  device float*       X_sum;     // [M]
+  int                 M;
+  int                 K;
+  int                 stride;    // halves from one input column to the next, a multiple of 16
+};
+
+// 16 tokens by 128 inputs a threadgroup. Grid: (K / 128, ceil(M / 16), 1), Block: 512 (16 simdgroups).
+kernel void k_ncm_fitq2_plane_in(
+    constant NcmPlaneInArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half tile[16][128];
+  const uint k0 = tgid.x * 128u, t0 = tgid.y * 16u;
+  const int m = int(t0 + sg);
+  float4 v = float4(0.0f);
+  if (m < a.M) {
+    v = *((device const float4*)(a.X_f32 + ulong(m) * ulong(a.K) + ulong(k0 + lane * 4u)));
+    v = ncm_fitq2_flip4(v, a.suh_bits, k0 + lane * 4u);
+    ncm_fitq2_had128_sg(v, lane);
+  }
+  *((threadgroup half4*)&tile[sg][lane * 4u]) = half4(v);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint k = tid >> 2u, q = (tid & 3u) * 4u;
+  *((device half4*)(a.plane + ulong(k0 + k) * ulong(a.stride) + ulong(t0 + q))) =
+      half4(tile[q][k], tile[q + 1u][k], tile[q + 2u][k], tile[q + 3u][k]);
+}
+
+// The sum of each token's rotated inputs: of every block of 128 it is sqrt(128) times the first input
+// before the rotation, sign and all. Grid: (M, 1, 1), Block: 32.
+kernel void k_ncm_fitq2_plane_sum(
+    constant NcmPlaneInArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M) return;
+  float sum = 0.0f;
+  for (int k = int(lane) * 128; k < a.K; k += 32 * 128) {
+    const float v = a.X_f32[ulong(m) * ulong(a.K) + ulong(k)];
+    sum += ((a.suh_bits[k >> 3] & 1u) != 0u) ? -v : v;
+  }
+  sum = simd_sum(sum) * 11.313708498984761f;
+  if (lane == 0u) a.X_sum[m] = sum;
+}
+
+struct NcmPlaneOutArgs {
+  device const half*  Z_half;    // [N, stride], from the Neural Engine; else null
+  device const float* Z_float;   // [N, stride], from the CPU; else null
+  device const float* s_eff;     // [N]
+  device const uchar* svh_bits;
+  device const float* X_sum;     // [M]
+  device float*       Y;         // [M, N]
+  int                 M;
+  int                 N;
+  int                 stride;
+  uint                out_remap; // see k_ncm_fitq2_dense_unrot
+  float               unscale;   // what the helper's product was made smaller by
+  float               rest;      // what of the code's centre it left out
+};
+
+// Grid: (N / 128, ceil(M / 16), 1), Block: 512.
+kernel void k_ncm_fitq2_plane_out(
+    constant NcmPlaneOutArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tile[16][128];
+  const uint n0 = tgid.x * 128u, t0 = tgid.y * 16u;
+  {
+    const uint n = tid >> 2u, q = (tid & 3u) * 4u;
+    const ulong at = ulong(n0 + n) * ulong(a.stride) + ulong(t0 + q);
+    const float4 z = a.Z_half ? float4(*((device const half4*)(a.Z_half + at))) : *((device const float4*)(a.Z_float + at));
+    tile[q][n] = z.x; tile[q + 1u][n] = z.y; tile[q + 2u][n] = z.z; tile[q + 3u][n] = z.w;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int m = int(t0 + sg);
+  if (m >= a.M) return;
+  const uint c0 = n0 + lane * 4u;
+  float4 v = *((threadgroup const float4*)&tile[sg][lane * 4u]);
+  v = (v * a.unscale - a.rest * a.X_sum[m]) * *((device const float4*)(a.s_eff + c0));
+  ncm_fitq2_had128_sg(v, lane);
+  v = ncm_fitq2_flip4(v, a.svh_bits, c0);
+  *((device float4*)(a.Y + ulong(m) * ulong(a.N) + ulong(ncm_fitq2_remap4(c0, uint(a.N), a.out_remap)))) = v;
 }

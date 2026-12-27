@@ -87,6 +87,11 @@ if(ANNUL_BACKEND_CATALYST_METAL)
   set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
   find_library(ANNUL_METAL_FRAMEWORK Metal REQUIRED)
   find_library(ANNUL_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+  # The CPU's matrix units and the Neural Engine, which read long prompts beside the GPU.
+  find_library(ANNUL_ACCELERATE_FRAMEWORK Accelerate REQUIRED)
+  find_library(ANNUL_COREML_FRAMEWORK CoreML REQUIRED)
+  find_library(ANNUL_COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
+  find_library(ANNUL_IOSURFACE_FRAMEWORK IOSurface REQUIRED)
 endif()
 
 function(annul_apply_common_flags target_name)
@@ -106,10 +111,12 @@ endfunction()
 if(NOT TARGET annul_keel_vellum)
   set(_annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/tokenizer.cpp")
   if(ANNUL_BACKEND_CATALYST_METAL)
-    list(APPEND _annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/catalyst_metal_runtime.mm")
-    set_source_files_properties(
+    set(_annul_metal_srcs
       "${ANNUL_REPO_ROOT}/keel/src/catalyst_metal_runtime.mm"
-      PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+      "${ANNUL_REPO_ROOT}/keel/src/neural_engine.mm")
+    list(APPEND _annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/metal_helpers.cpp")
+    list(APPEND _annul_keel_srcs ${_annul_metal_srcs})
+    set_source_files_properties(${_annul_metal_srcs} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   endif()
   add_library(annul_keel_vellum STATIC ${_annul_keel_srcs})
   target_include_directories(annul_keel_vellum
@@ -127,7 +134,11 @@ if(NOT TARGET annul_keel_vellum)
     target_link_libraries(annul_keel_vellum
       PUBLIC
         "${ANNUL_METAL_FRAMEWORK}"
-        "${ANNUL_FOUNDATION_FRAMEWORK}")
+        "${ANNUL_FOUNDATION_FRAMEWORK}"
+        "${ANNUL_ACCELERATE_FRAMEWORK}"
+        "${ANNUL_COREML_FRAMEWORK}"
+        "${ANNUL_COREVIDEO_FRAMEWORK}"
+        "${ANNUL_IOSURFACE_FRAMEWORK}")
   endif()
   annul_apply_common_flags(annul_keel_vellum)
 endif()
@@ -517,6 +528,8 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL)
     annul_add_vellum_test(annul_catalyst_metal_runtime_test
       "keel/tests/catalyst_metal_runtime_test.cpp")
+    annul_add_vellum_test(annul_neural_engine_test
+      "keel/tests/neural_engine_test.cpp")
   endif()
 
   # Wave 4B: Concrete VellumHipEngine end-to-end test (auto-enabled when present)

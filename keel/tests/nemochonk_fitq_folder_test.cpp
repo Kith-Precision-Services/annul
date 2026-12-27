@@ -323,8 +323,7 @@ double worst_gap(const std::vector<float>& got, const std::vector<float>& want) 
   return gap / peak;
 }
 
-std::vector<WalkStep> backend_walk(const std::string& folder) {
-  NemoChonkInitOptions opts{};
+std::vector<WalkStep> backend_walk(const std::string& folder, NemoChonkInitOptions opts = {}) {
   opts.max_ctx = 512;
   opts.max_batch = 128;
   opts.max_slots = 3;
@@ -370,6 +369,55 @@ void test_backend_walks_as_the_reference_does() {
   }
   std::printf("  ok  a two-sided folder walks as the CPU reference does\n");
 }
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+// With the CPU's matrix units and the Neural Engine beside the GPU the model is the same model: the
+// first step reads 40 tokens, which with pieces of 64 are handed out. And it gives the same bits again,
+// also from the products that were kept.
+void test_helpers_read_the_same_model() {
+  if (!neural_engine::available()) {
+    std::printf("  --  no Neural Engine here: reading helpers not tested\n");
+    return;
+  }
+  TempDir dir;
+  TinyFolder().write(dir.path / "true");
+  const std::string folder = (dir.path / "true").string();
+  NemoChonkInitOptions opts{};
+  opts.reading_helper_tokens = 64;
+  opts.reading_helper_dir = (dir.path / "kept").string();
+  std::string err;
+  const auto want = host_walk(folder, err);
+  const auto got = backend_walk(folder, opts), again = backend_walk(folder, opts);
+  const auto alone = backend_walk(folder);
+  assert(!want.empty() && got.size() == want.size() && again.size() == want.size());
+  double worst = 0.0, gpu = 0.0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    worst = std::max(worst, worst_gap(got[i].logits, want[i].logits));
+    gpu = std::max(gpu, worst_gap(alone[i].logits, want[i].logits));
+    assert(std::memcmp(got[i].logits.data(), again[i].logits.data(), got[i].logits.size() * sizeof(float)) == 0);
+  }
+  std::printf("      worst gap %.2e of the peak with helpers, %.2e without\n", worst, gpu);
+  assert(worst < 1.3 * gpu);
+  // They did take part: other sums, so not the bits of the GPU alone.
+  assert(std::memcmp(got[0].logits.data(), alone[0].logits.data(), got[0].logits.size() * sizeof(float)) != 0);
+  std::printf("  ok  the helpers read the same model, and the same bits twice\n");
+
+  // A helper that fails is an error of that piece, not a hang, and not of the next.
+  opts.reading_helper_fail_after = 1;
+  opts.max_ctx = 512;
+  opts.max_batch = 128;
+  NemoChonkAqlEngine eng;
+  assert(eng.init(opts, err) && eng.load_model(folder, err));
+  std::vector<int32_t> toks(64), am;
+  for (int32_t i = 0; i < 64; ++i) toks[static_cast<size_t>(i)] = (i * 37 + 5) % TinyFolder::kVocab;
+  std::vector<float> good, bad, few;
+  assert(eng.forward_trunk(toks, 1, am, &good, err));
+  assert(!eng.forward_trunk(toks, 1, am, &bad, err) && err.find("as the test asked") != std::string::npos);
+  eng.reset_state();
+  assert(eng.forward_trunk(std::span<const int32_t>(toks.data(), 8), 1, am, &few, err));
+  std::printf("  ok  a helper that fails is reported, and the engine goes on\n");
+}
+#endif
 
 void test_refusals() {
   TempDir dir;
@@ -504,6 +552,7 @@ int main() {
   test_backend_walks_as_the_reference_does();
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   test_pairs_stand_in_the_order_of_the_text();
+  test_helpers_read_the_same_model();
 #endif
   test_the_same_text_gives_the_same_bits();
   std::printf("PASS\n");
