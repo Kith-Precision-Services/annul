@@ -1255,7 +1255,48 @@ void test_a_page_remembers_what_its_ring_lost() {
   server.stop();
 }
 
+// Anyone can send the cache-namespace header, so one this server did not check neither joins two owners nor parts one.
+void test_a_header_nobody_checked_names_no_owner() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()), static_cast<int32_t>(tok.eos_id));
+  backend.set_dspark_enabled(false);
+  VellumHipInitOptions opts{};
+  opts.max_slots = 4;
+  opts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(opts, err));
+  backend.set_script({find_piece_id(tok, "<|content_text|>"), find_piece_id(tok, "Hello"),
+                      find_piece_id(tok, "<|end_message|>"), find_piece_id(tok, "<|content_model_end_sampling|>")});
+  VellumServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+  const auto cached = [&](const std::string& header, const std::string& owner) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = R"({"messages":[{"role":"user","content":"Tell me about the river."}],"temperature":0,"max_tokens":8,"scope_key":")" + owner + "\"}";
+    req.vellum_hop_envelope = header;
+    req.ok = true;
+    const auto r = server.handle_chat_request(std::move(req));
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    const auto at = r.body.find(key);
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + key.size());
+  };
+  assert(cached("forged-1", "mine") == 0);
+  assert(cached("forged-2", "mine") > 0);    // another header, the same owner: the page is still mine
+  assert(cached("", "mine") > 0);
+  assert(cached("forged-1", "yours") == 0);  // the same header, another owner: it is not yours
+  assert(cached("mine", "theirs") == 0);     // nor does an owner's name in the header help
+  server.stop();
+}
+
 int main() {
+  test_a_header_nobody_checked_names_no_owner();
   test_a_page_remembers_what_its_ring_lost();
   test_ink_prompt_reuse();
   test_request_parsing();

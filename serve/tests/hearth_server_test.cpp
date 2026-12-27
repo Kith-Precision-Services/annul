@@ -1200,6 +1200,40 @@ void test_a_call_that_keeps_nothing_teaches_nothing(const TokenizerTable& tok) {
   std::cout << "[PASS] test_a_call_that_keeps_nothing_teaches_nothing\n";
 }
 
+// Anyone can send the cache-namespace header, so one this server did not check neither joins two owners nor parts one.
+void test_a_header_nobody_checked_names_no_owner(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Kept.<|return|>");
+  });
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const auto cached = [&](const std::string& header, const std::string& owner) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = R"({"messages":[{"role":"user","content":"Tell me about the river."}],"temperature":0,"max_tokens":8,"user":")" + owner + "\"}";
+    req.vellum_hop_envelope = header;
+    req.ok = true;
+    const auto r = server.handle_chat_request(std::move(req));
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    const auto at = r.body.find(key);
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + key.size());
+  };
+  assert(cached("forged-1", "mine") == 0);
+  assert(cached("forged-2", "mine") > 0);    // another header, the same owner: the page is still mine
+  assert(cached("", "mine") > 0);
+  assert(cached("forged-1", "yours") == 0);  // the same header, another owner: it is not yours
+  assert(cached("mine", "theirs") == 0);     // nor does an owner's name in the header help
+  server.stop();
+  std::cout << "[PASS] test_a_header_nobody_checked_names_no_owner\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1820,6 +1854,7 @@ int main() {
   test_a_warm_page_meets_strangers(tok);
   test_a_page_remembers_how_long_it_was(tok);
   test_a_call_that_keeps_nothing_teaches_nothing(tok);
+  test_a_header_nobody_checked_names_no_owner(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);

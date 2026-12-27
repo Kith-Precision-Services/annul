@@ -31,6 +31,7 @@
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/inkwell_prompt_index.hpp"
+#include "kps/serve/page_owner.hpp"
 #include "kps/serve/slot_eviction.hpp"
 #include "kps/serve/vellum_parser.hpp"
 #include "kps/serve/vellum_prompt.hpp"
@@ -569,6 +570,7 @@ struct VellumServerConfig {
   int32_t min_free_ram_mib{8192};
   int32_t draft_max{2};
   bool enable_dspark{true};
+  std::shared_ptr<VellumHopVerifier> hop_verifier;  // used when built with ANNUL_WIDE_SIGNED_SCOPE=1
   bool enable_solospec{false};
   int32_t solospec_block{16};
   int32_t solospec_verify_nodes{12};
@@ -715,7 +717,8 @@ class VellumServer {
     edge.set_health_note("vellum:" + cfg_.model_alias + ":" + spec_mode);
   }
 
-  ChatPathResult handle_chat_request(HttpRequest&& http_req) {
+  // An `owner` given by the program that embeds this server stands before the one the body names.
+  ChatPathResult handle_chat_request(HttpRequest&& http_req, std::string_view owner = {}) {
     if (!running_.load(std::memory_order_acquire) || fatal_fault_.load(std::memory_order_acquire)) {
       return error_result(503, "VellumServer is unavailable", "service_unavailable");
     }
@@ -724,6 +727,7 @@ class VellumServer {
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }
+    if (!owner.empty()) parsed.scope_key = owner;
     if (parsed.id_slot >= cfg_.max_slots) {
       return error_result(400, "id_slot exceeds configured max_slots", "invalid_request_error");
     }
@@ -758,17 +762,16 @@ class VellumServer {
   }
 
   ChatPathResult handle_chat_json(std::string_view json_body,
-                                  std::string scope_key = {},
+                                  std::string_view owner = {},
                                   std::function<bool()> transport_cancelled = {}) {
     HttpRequest req;
     req.method = "POST";
     req.target = "/v1/chat/completions";
     req.body.assign(json_body.data(), json_body.size());
     req.request_id = next_local_req_id_.fetch_add(1);
-    req.vellum_hop_envelope = std::move(scope_key);
     req.transport_cancelled = std::move(transport_cancelled);
     req.ok = true;
-    return handle_chat_request(std::move(req));
+    return handle_chat_request(std::move(req), owner);
   }
 
   [[nodiscard]] std::string health_json() const {
@@ -1426,9 +1429,7 @@ class VellumServer {
     task->completion_id = (parsed.raw_completion ? "cmpl-vellum-" : "chatcmpl-vellum-") +
                           std::to_string(task->request_id);
     task->model_name = parsed.model.empty() ? cfg_.model_alias : parsed.model;
-    task->scope_key = !http_req.vellum_hop_envelope.empty()
-                          ? http_req.vellum_hop_envelope
-                          : parsed.scope_key;
+    task->scope_key = page_owner(http_req, cfg_.hop_verifier, parsed.scope_key, unix_now_seconds());
     task->req = std::move(parsed);
     task->prompt_tokens = std::move(prompt_tokens);
     task->transport_cancelled = std::move(http_req.transport_cancelled);
