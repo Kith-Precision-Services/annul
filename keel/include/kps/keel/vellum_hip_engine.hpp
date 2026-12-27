@@ -6239,7 +6239,10 @@ __global__ void __launch_bounds__(256) k_engine_solospec_topk_f32(
   const int32_t keff = (K < kVellumMaxSoloSpecTopK) ? K : kVellumMaxSoloSpecTopK;
   const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(vocab_stride);
 
+  // Separate s_val (max) and s_sum (exp-sum) avoid an intra-WG LDS WAR race
+  // between reading row_max = s_val[0] and thread 0 overwriting s_val[0].
   __shared__ float s_val[256];
+  __shared__ float s_sum[256];
   __shared__ int32_t s_idx[256];
   __shared__ float s_cv[1024];
   __shared__ int32_t s_ci[1024];
@@ -6287,13 +6290,13 @@ __global__ void __launch_bounds__(256) k_engine_solospec_topk_f32(
     __syncthreads();
   }
   const float row_max = s_val[0];
-  s_val[tid] = (tsum > 0.0f) ? (tsum * __expf(tmax - row_max)) : 0.0f;
+  s_sum[tid] = (tsum > 0.0f) ? (tsum * __expf(tmax - row_max)) : 0.0f;
   __syncthreads();
   for (int32_t off = 128; off > 0; off >>= 1) {
-    if (tid < off) s_val[tid] += s_val[tid + off];
+    if (tid < off) s_sum[tid] += s_sum[tid + off];
     __syncthreads();
   }
-  if (tid == 0) s_lse = row_max + logf(fmaxf(s_val[0], 1e-30f));
+  if (tid == 0) s_lse = row_max + logf(fmaxf(s_sum[0], 1e-30f));
 
   // Publish 4 local candidates per thread (1024 total) into shared memory.
   s_cv[tid * 4 + 0] = lv0; s_ci[tid * 4 + 0] = li0;
