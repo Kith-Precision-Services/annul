@@ -66,7 +66,7 @@ void test_codes_match_the_reference_reader() {
 // ----- a tiny FITQ 2.0 folder -----
 
 struct TinyFolder {
-  static constexpr int D = 256, kHeads = 20, kGdpHeads = 4, kIdxHeads = 4, kLatent = 128, kHidden = 256;
+  static constexpr int D = 256, kHeads = 20, kGdpHeads = 4, kIdxHeads = 8, kLatent = 128, kHidden = 256;
   static constexpr int kExperts = 24, kTopK = 4, kFfn = 512, kVocab = 512, kShared = 384;
 
   std::mt19937 rng{20261227u};

@@ -1813,6 +1813,193 @@ int main() {
     assert(sp_eng.idx_scores_bytes() == 0);
     std::printf("[PASS] Sparse DSA Lightning Indexer + GPU 3-pass radix top-K + mixed dense/sparse multi-slot exact parity & 0-byte reclaim!\n");
   });
+  // 6b. 8-head Lightning Indexer: walks past top-k in single-slot (tile) and multi-slot (slots) paths.
+  //     The indexer score kernels must use the arch head count, not the Nano 4-head stride.
+  run_isolated([&]() {
+    const auto g8 = build_sparse_dsa_nemochonk_gguf(8u, 123u, 123u, 8u, 8u);
+    std::vector<std::span<const uint8_t>> g8_shards = {
+        std::span<const uint8_t>(g8.data(), g8.size())};
+    {
+      auto bundle = HearthGgufBundle::from_memory_shards(g8_shards);
+      auto w = NemoChonkGgufLoader::bind(bundle);
+      assert(w.arch.dsa_n_heads == 8);
+      assert(w.arch.dsa_topk == 8);
+      assert(w.arch.dsa_head_dim == 128);
+    }
+    NemoChonkAqlEngine eng;
+    NemoChonkInitOptions opts{};
+    opts.max_ctx = 64;
+    opts.max_batch = 32;
+    opts.max_slots = 4;
+    opts.elastic_kv = true;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    if (!eng.init(opts, err)) {
+      std::fprintf(stderr, "8-head indexer init failed: %s\n", err.c_str());
+      std::exit(1);
+    }
+    assert(eng.load_model_from_memory(g8_shards, err));
+    const std::vector<std::vector<int32_t>> prompts = {
+        {3, 11, 7, 29},
+        {5, 42, 19, 8, 61, 22, 1, 37, 50, 12, 9, 44, 18, 2},
+        {60, 58, 54, 43, 12, 9, 44, 18, 2, 55, 4, 17, 33, 6, 21, 13, 7, 29, 14, 5, 42, 19,
+         8, 61, 22, 1, 37, 50, 12, 9, 44, 18, 2, 55}};
+    std::vector<std::vector<int32_t>> seq_ref(prompts.size());
+    for (size_t s = 0; s < prompts.size(); ++s) {
+      eng.reset_slot(0);
+      eng.select_slot(0);
+      int32_t cur = 0;
+      if (!eng.prefill(prompts[s], cur, nullptr, false, err)) {
+        std::fprintf(stderr, "8-head indexer prefill failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      seq_ref[s].push_back(cur);
+      for (int32_t step = 0; step < 6; ++step) {
+        std::vector<int32_t> am1;
+        const int32_t one[1] = {cur};
+        if (!eng.forward_trunk(one, 1, am1, nullptr, err)) {
+          std::fprintf(stderr, "8-head indexer decode failed: %s\n", err.c_str());
+          std::exit(1);
+        }
+        cur = am1[0];
+        seq_ref[s].push_back(cur);
+      }
+    }
+    std::vector<int32_t> sids = {0, 1, 2};
+    std::vector<int32_t> toks(3, 0);
+    std::vector<std::vector<int32_t>> multi_out(3);
+    for (size_t s = 0; s < prompts.size(); ++s) {
+      eng.reset_slot(static_cast<int32_t>(s));
+      eng.select_slot(static_cast<int32_t>(s));
+      if (!eng.prefill(prompts[s], toks[s], nullptr, false, err)) {
+        std::fprintf(stderr, "8-head indexer multi prefill failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      multi_out[s].push_back(toks[s]);
+    }
+    for (int32_t step = 0; step < 6; ++step) {
+      std::vector<int32_t> am_b;
+      if (!eng.forward_decode_slots(sids, toks, am_b, nullptr, err)) {
+        std::fprintf(stderr, "8-head indexer multi decode failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      for (size_t s = 0; s < prompts.size(); ++s) {
+        toks[s] = am_b[s];
+        multi_out[s].push_back(toks[s]);
+      }
+    }
+    for (size_t s = 0; s < prompts.size(); ++s) assert(multi_out[s] == seq_ref[s]);
+    for (size_t s = 0; s < prompts.size(); ++s) eng.reset_slot(static_cast<int32_t>(s));
+    std::printf("[PASS] 8-head Lightning Indexer single/multi prefill+decode parity past top-k!\n");
+  });
+  // 6c. Wide heads: 30 GDP heads and 16 attention heads (past Nano 24/16 GDP, at the 16-head
+  //     attention ceiling). Scratch carves must be derived from arch_, not the Nano fixed
+  //     4096/9216/4608/1536 caps.
+  run_isolated([&]() {
+    const auto gw = build_sparse_dsa_nemochonk_gguf(8u, 123u, 123u, 8u, 4u, 16u, 30u);
+    std::vector<std::span<const uint8_t>> gw_shards = {
+        std::span<const uint8_t>(gw.data(), gw.size())};
+    {
+      auto bundle = HearthGgufBundle::from_memory_shards(gw_shards);
+      auto w = NemoChonkGgufLoader::bind(bundle);
+      assert(w.arch.n_heads == 16);
+      assert(w.arch.head_dim == 256);
+      assert(w.arch.gdp_n_v_heads == 30);
+      assert(w.arch.gdp_n_qk_heads == 30);
+      assert(w.arch.dsa_n_heads == 4);
+    }
+    NemoChonkAqlEngine eng;
+    NemoChonkInitOptions opts{};
+    opts.max_ctx = 64;
+    opts.max_batch = 32;
+    opts.max_slots = 4;
+    opts.elastic_kv = true;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    if (!eng.init(opts, err)) {
+      std::fprintf(stderr, "wide-head init failed: %s\n", err.c_str());
+      std::exit(1);
+    }
+    assert(eng.load_model_from_memory(gw_shards, err));
+    const std::vector<std::vector<int32_t>> prompts = {
+        {3, 11, 7, 29},
+        {5, 42, 19, 8, 61, 22, 1, 37, 50, 12, 9, 44, 18, 2},
+        {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}};
+    std::vector<std::vector<int32_t>> seq_ref(prompts.size());
+    for (size_t s = 0; s < prompts.size(); ++s) {
+      eng.reset_slot(0);
+      eng.select_slot(0);
+      int32_t cur = 0;
+      if (!eng.prefill(prompts[s], cur, nullptr, false, err)) {
+        std::fprintf(stderr, "wide-head prefill failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      seq_ref[s].push_back(cur);
+      for (int32_t step = 0; step < 6; ++step) {
+        std::vector<int32_t> am1;
+        const int32_t one[1] = {cur};
+        if (!eng.forward_trunk(one, 1, am1, nullptr, err)) {
+          std::fprintf(stderr, "wide-head decode failed: %s\n", err.c_str());
+          std::exit(1);
+        }
+        cur = am1[0];
+        seq_ref[s].push_back(cur);
+      }
+    }
+    std::vector<int32_t> sids = {0, 1, 2};
+    std::vector<int32_t> toks(3, 0);
+    std::vector<std::vector<int32_t>> multi_out(3);
+    for (size_t s = 0; s < prompts.size(); ++s) {
+      eng.reset_slot(static_cast<int32_t>(s));
+      eng.select_slot(static_cast<int32_t>(s));
+      if (!eng.prefill(prompts[s], toks[s], nullptr, false, err)) {
+        std::fprintf(stderr, "wide-head multi prefill failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      multi_out[s].push_back(toks[s]);
+    }
+    for (int32_t step = 0; step < 6; ++step) {
+      std::vector<int32_t> am_b;
+      if (!eng.forward_decode_slots(sids, toks, am_b, nullptr, err)) {
+        std::fprintf(stderr, "wide-head multi decode failed: %s\n", err.c_str());
+        std::exit(1);
+      }
+      for (size_t s = 0; s < prompts.size(); ++s) {
+        toks[s] = am_b[s];
+        multi_out[s].push_back(toks[s]);
+      }
+    }
+    for (size_t s = 0; s < prompts.size(); ++s) assert(multi_out[s] == seq_ref[s]);
+    for (size_t s = 0; s < prompts.size(); ++s) eng.reset_slot(static_cast<int32_t>(s));
+    std::printf("[PASS] Wide 30 GDP / 16 attention heads single/multi prefill+decode parity!\n");
+  });
+  // 6d. More than 16 attention heads must be refused, naming the size and the limit, wherever only 16
+  //     are computed: at load on AQL, at the SoloSpec adapter's door on Metal (its trunk attends in
+  //     bands of 16; nemochonk_fitq_folder_test walks one with 20).
+  run_isolated([&]() {
+    const auto g20 = build_sparse_dsa_nemochonk_gguf(8u, 123u, 123u, 8u, 4u, 20u, 2u);
+    std::vector<std::span<const uint8_t>> g20_shards = {
+        std::span<const uint8_t>(g20.data(), g20.size())};
+    NemoChonkAqlEngine eng;
+    NemoChonkInitOptions opts{};
+    opts.max_ctx = 64;
+    opts.max_batch = 32;
+    opts.max_slots = 4;
+    opts.elastic_kv = true;
+    if (hsaco_env) opts.hsaco_path = hsaco_env;
+    assert(eng.init(opts, err));
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    assert(eng.load_model_from_memory(g20_shards, err));
+    solospec::SoloSpecAdapter adapter{};
+    adapter.config.draft_layer_ids = {0};
+    assert(adapter.config.valid());
+    assert(!eng.load_solospec_adapter(adapter, err));
+#else
+    assert(!eng.load_model_from_memory(g20_shards, err));
+#endif
+    assert(err.find("n_heads") != std::string::npos);
+    assert(err.find("20") != std::string::npos);
+    assert(err.find("16") != std::string::npos);
+    std::printf("[PASS] 20 attention heads refused where only 16 are computed: %s\n", err.c_str());
+  });
 
   // 7. 8 x 1M elastic capacity test (0 MiB idle -> 1 chunk active on slot 0 -> 0 MiB on reset)
   run_isolated([&]() {

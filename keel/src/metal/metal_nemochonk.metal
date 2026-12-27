@@ -2837,33 +2837,39 @@ struct NcmDsaScoresTileArgs {
   int                 kv_stride;
   float               w_scale;
   int                 n_groups;
+  int                 n_heads;
 };
 
 struct NcmDsaTileSmem {
-  float sq[8][4][128];
-  float sw[8][4];
+  // Flat staging: 4096 floats = 16 KiB. Holds 8 rows x 4 heads x 128, or
+  // 4 rows x 8 heads x 128 (rows_per_tile shrinks as head count grows, so
+  // the sum never exceeds the 32 KiB threadgroup ceiling).
+  float sq[4096];
+  float sw[64];
 };
 
 template <bool kTq4>
 inline void ncm_dsa_scores_tile_body(
     constant NcmDsaScoresTileArgs& a, threadgroup NcmDsaTileSmem& smem,
     uint3 tgid, uint tid, uint lane, uint sg) {
-  const int m0 = int(tgid.y) * 8;
-  const int bm = min(8, a.M - m0);
+  if (a.n_heads <= 0 || a.n_heads > 8) return;
+  const int rows_per_tile = max(1, 4096 / (a.n_heads * 128));
+  const int m0 = int(tgid.y) * rows_per_tile;
+  const int bm = min(rows_per_tile, a.M - m0);
   if (bm <= 0) return;
 
-  threadgroup float (&sq)[8][4][128] = smem.sq;  // 16 KiB
-  threadgroup float (&sw)[8][4] = smem.sw;
-  if (int(tid) < bm * 4) {
-    const int lr = int(tid) >> 2;
-    const int h = int(tid) & 3;
-    sw[lr][h] = a.W_idx[(m0 + lr) * 4 + h] * a.w_scale;
+  threadgroup float (&sq)[4096] = smem.sq;  // 16 KiB
+  threadgroup float (&sw)[64] = smem.sw;
+  if (int(tid) < bm * a.n_heads) {
+    const int lr = int(tid) / a.n_heads;
+    const int h = int(tid) % a.n_heads;
+    sw[lr * a.n_heads + h] = a.W_idx[(m0 + lr) * a.n_heads + h] * a.w_scale;
   }
-  const int total_q = bm * 512;
+  const int total_q = bm * a.n_heads * 128;
   for (int i = int(tid); i < total_q; i += 256) {
-    const int lr = i >> 9;
-    const int rem = i & 511;
-    sq[lr][rem >> 7][rem & 127] = a.Q_idx[ulong(m0 + lr) * 512ul + ulong(rem)];
+    const int lr = i / (a.n_heads * 128);
+    const int rem = i % (a.n_heads * 128);
+    sq[lr * a.n_heads * 128 + rem] = a.Q_idx[ulong(m0 + lr) * ulong(a.n_heads * 128) + ulong(rem)];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2895,12 +2901,12 @@ inline void ncm_dsa_scores_tile_body(
         continue;
       }
       float total = 0.0f;
-      for (int h = 0; h < 4; ++h) {
-        float d = fma(sq[lr][h][lane * 4u + 0u], k0,
-                  fma(sq[lr][h][lane * 4u + 1u], k1,
-                  fma(sq[lr][h][lane * 4u + 2u], k2, sq[lr][h][lane * 4u + 3u] * k3)));
+      for (int h = 0; h < a.n_heads; ++h) {
+        float d = fma(sq[lr * a.n_heads * 128 + h * 128 + lane * 4u + 0u], k0,
+                      fma(sq[lr * a.n_heads * 128 + h * 128 + lane * 4u + 1u], k1,
+                      fma(sq[lr * a.n_heads * 128 + h * 128 + lane * 4u + 2u], k2, sq[lr * a.n_heads * 128 + h * 128 + lane * 4u + 3u] * k3)));
         d = simd_sum(d) * alpha;
-        total = fma(sw[lr][h], max(0.0f, d), total);
+        total = fma(sw[lr * a.n_heads + h], max(0.0f, d), total);
       }
       if (lane == 0u) a.scores_out[ulong(m0 + lr) * ulong(a.kv_stride) + ulong(t)] = total;
     }
@@ -2943,11 +2949,13 @@ struct NcmDsaScoresSlotsArgs {
   int                 kv_stride;
   float               w_scale;
   int                 n_groups;
+  int                 n_heads;
 };
 
 struct NcmDsaSlotsSmem {
-  float sq[4][128];
-  float sw[4];
+  // Flat staging: 1024 floats = 4 KiB, holds 8 heads x 128.
+  float sq[1024];
+  float sw[8];
 };
 
 template <bool kTq4>
@@ -2956,15 +2964,16 @@ inline void ncm_dsa_scores_slots_body(
     uint3 tgid, uint tid, uint lane, uint sg) {
   const int sr = int(tgid.y);
   if (sr >= a.n_sparse) return;
+  if (a.n_heads <= 0 || a.n_heads > 8) return;
   const int b = a.sparse_slots[sr];
   const int seq_len = a.pos_arr[b] + 1;
   device const ulong* c_ptrs = (device const ulong*)a.slot_chunk_ptrs[b];
 
-  threadgroup float (&sq)[4][128] = smem.sq;
-  threadgroup float (&sw)[4] = smem.sw;
-  if (int(tid) < 4) sw[tid] = a.W_idx[b * 4 + int(tid)] * a.w_scale;
-  for (int i = int(tid); i < 512; i += 256) {
-    sq[i >> 7][i & 127] = a.Q_idx[ulong(b) * 512ul + ulong(i)];
+  threadgroup float (&sq)[1024] = smem.sq;
+  threadgroup float (&sw)[8] = smem.sw;
+  if (int(tid) < a.n_heads) sw[tid] = a.W_idx[b * a.n_heads + int(tid)] * a.w_scale;
+  for (int i = int(tid); i < a.n_heads * 128; i += 256) {
+    sq[i] = a.Q_idx[ulong(b) * ulong(a.n_heads * 128) + ulong(i)];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2990,10 +2999,10 @@ inline void ncm_dsa_scores_slots_body(
       k0 = float(kp[0]); k1 = float(kp[1]); k2 = float(kp[2]); k3 = float(kp[3]);
     }
     float total = 0.0f;
-    for (int h = 0; h < 4; ++h) {
-      float d = fma(sq[h][lane * 4u + 0u], k0,
-                fma(sq[h][lane * 4u + 1u], k1,
-                fma(sq[h][lane * 4u + 2u], k2, sq[h][lane * 4u + 3u] * k3)));
+    for (int h = 0; h < a.n_heads; ++h) {
+      float d = fma(sq[h * 128 + lane * 4u + 0u], k0,
+                    fma(sq[h * 128 + lane * 4u + 1u], k1,
+                    fma(sq[h * 128 + lane * 4u + 2u], k2, sq[h * 128 + lane * 4u + 3u] * k3)));
       d = simd_sum(d) * alpha;
       total = fma(sw[h], max(0.0f, d), total);
     }
@@ -4629,7 +4638,8 @@ kernel void k_ncm_mxfp4_moe_w1_crelu2(
   const int m = int(tgid.z);
   if (m >= a.M || slot_k >= a.top_k) return;
 
-  threadgroup half sX[1024];  // 2 KiB
+  if (a.K > 2048) return;
+  threadgroup half sX[2048];  // 4 KiB
   device const float* xm = a.X_lat + ulong(m) * ulong(a.K);
   for (int i = int(tid); i < a.K; i += 128) sX[i] = half(xm[i]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5885,9 +5895,9 @@ kernel void k_ncm_fitq2_moe_w1_crelu2(
   device const float* s_eff = (device const float*)(ftq + scales_off);
   const float bias_i8 = ncm_fitq2_bias(code_id);
 
-  if (a.K > 1024) return;
-  // Cache pre-rotated X_rot [K] in SRAM (1.5 KiB for K=768) once per TG -> 1 single barrier.
-  threadgroup half sX[1024];
+  if (a.K > 2048) return;
+  // Cache pre-rotated X_rot [K] in SRAM (4 KiB for K=2048) once per TG -> 1 single barrier.
+  threadgroup half sX[2048];
   device const half* xr = a.X_rot + pair_idx * ulong(a.K);
   for (uint idx4 = tid; idx4 < uint(a.K >> 2); idx4 += 128u) {
     *((threadgroup half4*)(sX + idx4 * 4u)) = *((device const half4*)(xr + idx4 * 4u));
