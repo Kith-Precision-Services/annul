@@ -19,6 +19,7 @@
 #include "kps/keel/e8_lattice_quant.hpp"
 #include "kps/keel/gemma4_arch.hpp"
 #include "kps/keel/gemma4_loader.hpp"
+#include "kps/keel/ring_rows.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -111,6 +112,7 @@ struct Gemma4ForwardResult {
 };
 
 struct Gemma4SlotCheckpoint {
+  RingRows swa{};  // what the ring held when it was copied
   uint64_t generation = 0;
   int32_t slot = -1;
   int32_t seq_len = 0;
@@ -849,26 +851,21 @@ class Gemma4Engine {
     auto& sl = slots_[static_cast<size_t>(slot)];
     std::lock_guard<std::mutex> lk(sl.mu);
     sl.seq_len = 0;
+    sl.swa = {};
     if (opts_.elastic_global_kv) reset_full(sl);
   }
 
-  // O(1) prefix truncation when all sliding-window KV entries in
-  // [max(0, new_seq_len - sliding_window), new_seq_len) remain un-overwritten in the ring.
-  [[nodiscard]] bool can_truncate_slot_seq_len(int32_t cur_seq_len,
-                                               int32_t new_seq_len) const noexcept {
-    if (new_seq_len < 0 || new_seq_len > cur_seq_len) return false;
-    if (new_seq_len == cur_seq_len || new_seq_len == 0) return true;
-    const int32_t safe_margin =
-        std::max(0, slot_ring_tokens_ - arch_.sliding_window);
-    return (cur_seq_len <= slot_ring_tokens_) ||
-           ((cur_seq_len - new_seq_len) <= safe_margin);
+  // Whether a page as `cp` left it can be cut to its first `new_seq_len` tokens: only while its ring holds the whole
+  // window before them. How long the page is does not say so: it may have been longer once.
+  [[nodiscard]] bool can_truncate_checkpoint(const Gemma4SlotCheckpoint& cp, int32_t new_seq_len) const noexcept {
+    return can_cut(cp.swa, cp.seq_len, new_seq_len);
   }
 
   [[nodiscard]] bool truncate_slot_seq_len(int32_t slot, int32_t new_seq_len) noexcept {
     if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return false;
     auto& sl = slots_[static_cast<size_t>(slot)];
     std::lock_guard<std::mutex> lk(sl.mu);
-    if (!can_truncate_slot_seq_len(sl.seq_len, new_seq_len)) return false;
+    if (!can_cut(sl.swa, sl.seq_len, new_seq_len)) return false;
     sl.seq_len = new_seq_len;
     return true;
   }
@@ -881,6 +878,7 @@ class Gemma4Engine {
     cp.slot = slot;
     cp.generation = sl.generation;
     cp.seq_len = sl.seq_len;
+    cp.swa = sl.swa;
     cp.scope_id = scope_id;
     if (sl.seq_len > 0) {
 #if ANNUL_HAS_GEMMA4_GPU_RT
@@ -925,6 +923,7 @@ class Gemma4Engine {
       return false;
     }
     sl.seq_len = cp.seq_len;
+    sl.swa = cp.swa;
     if (cp.seq_len > 0) {
 #if ANNUL_HAS_GEMMA4_GPU_RT
       if (is_gpu_rt() && gpu_rt_) {
@@ -1062,6 +1061,7 @@ class Gemma4Engine {
       const int32_t pos_start = sl.seq_len;
       if (opts_.elastic_global_kv && !grow_full(sl, size_t(pos_start) + cur_m, err))
         return false;
+      sl.swa.wrote(pos_start + static_cast<int32_t>(cur_m), slot_ring_tokens_);  // before: a chunk that fails wrote too
 
       if (!run_subchunk(
               sl,
@@ -1344,6 +1344,7 @@ class Gemma4Engine {
     size_t full_capacity = 0;
     size_t full_bytes = 0;
     int32_t seq_len = 0;
+    RingRows swa{};
     std::vector<Buffer> slide_pools;
     std::vector<Buffer> full_pools;
 #if ANNUL_HAS_GEMMA4_GPU_RT
@@ -1354,6 +1355,10 @@ class Gemma4Engine {
 #endif
     SlotScratch sc;
   };
+
+  [[nodiscard]] bool can_cut(const RingRows& swa, int32_t seq_len, int32_t keep) const noexcept {
+    return keep >= 0 && keep <= seq_len && (keep == seq_len || swa.whole_at(keep, arch_.sliding_window));
+  }
 
   void reset_full(SlotState& sl) {
 #if ANNUL_HAS_GEMMA4_GPU_RT
