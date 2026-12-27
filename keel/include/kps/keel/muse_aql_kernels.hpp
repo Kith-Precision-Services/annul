@@ -610,6 +610,29 @@ __device__ __forceinline__ void muse_cuda_pdl_wait() noexcept {}
 #endif
 #endif
 
+// Block-wide 256-thread (8-wave) RMS reciprocal using caller-supplied 8-float
+// wave reduction scratch and a dedicated scalar broadcast slot. Sequential
+// reductions in one kernel must pass distinct (s_wave, s_inv) slots so wave 0
+// cannot overwrite the prior broadcast before slower waves read it.
+__device__ __forceinline__ float muse_wg256_inv_rms(
+    float wave_ss,
+    float* s_wave,
+    float* s_inv,
+    int32_t tid,
+    int32_t wave,
+    int32_t lane,
+    int32_t D,
+    float eps) noexcept {
+  wave_ss = muse_wave_sum(wave_ss);
+  if (lane == 0) s_wave[wave] = wave_ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_wave[tid] : 0.0f;
+  tot = muse_wave_sum(tot);
+  if (tid == 0) *s_inv = rsqrtf(tot / static_cast<float>(D) + eps);
+  __syncthreads();
+  return *s_inv;
+}
+
 // ---------------------------------------------------------------------------
 // 1. Token Embedding Lookup + Weightless RMSNorm (MuseGlimmerTextNormedEmbedding)
 // fmt: 0 = Q8_0 SOA (qs + f16 scales), 1 = BF16, 2 = F32.
@@ -849,7 +872,12 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_post_res_pre_norm(
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
 
-  __shared__ float s_wave[8];
+  // Separate slots for post-norm and pre-norm avoid an intra-WG LDS WAR race
+  // between reading inv1 and wave 0 writing ss2 with no barrier in between.
+  __shared__ float s_wave1[8];
+  __shared__ float s_inv1;
+  __shared__ float s_wave2[8];
+  __shared__ float s_inv2;
   float* rm = res + static_cast<size_t>(m) * D;
   const float* dm = delta + static_cast<size_t>(m) * D;
 
@@ -858,14 +886,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_post_res_pre_norm(
     const float d = dm[c];
     ss1 = fmaf(d, d, ss1);
   }
-  ss1 = muse_wave_sum(ss1);
-  if (lane == 0) s_wave[wave] = ss1;
-  __syncthreads();
-  float t1 = (tid < 8) ? s_wave[tid] : 0.0f;
-  t1 = muse_wave_sum(t1);
-  if (tid == 0) s_wave[0] = rsqrtf(t1 / static_cast<float>(D) + post_eps);
-  __syncthreads();
-  const float inv1 = s_wave[0];
+  const float inv1 = muse_wg256_inv_rms(ss1, s_wave1, &s_inv1, tid, wave, lane, D, post_eps);
 
   float* tapm = tap_dst ? (tap_dst + static_cast<size_t>(m) * tap_stride) : nullptr;
   uint16_t* tap16m = tap_f16_dst ? (tap_f16_dst + static_cast<size_t>(m) * tap_stride) : nullptr;
@@ -879,14 +900,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_post_res_pre_norm(
   }
   if (!pre_w) return;
 
-  ss2 = muse_wave_sum(ss2);
-  if (lane == 0) s_wave[wave] = ss2;
-  __syncthreads();
-  float t2 = (tid < 8) ? s_wave[tid] : 0.0f;
-  t2 = muse_wave_sum(t2);
-  if (tid == 0) s_wave[0] = rsqrtf(t2 / static_cast<float>(D) + pre_eps);
-  __syncthreads();
-  const float inv2 = s_wave[0];
+  const float inv2 = muse_wg256_inv_rms(ss2, s_wave2, &s_inv2, tid, wave, lane, D, pre_eps);
 
   float* ym = out_f32 ? (out_f32 + static_cast<size_t>(m) * D) : nullptr;
   uint16_t* yf = out_f16 ? (out_f16 + static_cast<size_t>(m) * D) : nullptr;
