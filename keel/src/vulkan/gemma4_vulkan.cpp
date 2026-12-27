@@ -23,8 +23,8 @@ namespace {
 #include "gemma4_gemv_q8.inc"
 #include "gemma4_gemv_fitq2.inc"
 #include "gemma4_fitq2_grouped.inc"
-#include "gemma4_fitq2_prepare_f16.inc"
-#include "gemma4_fitq2_wmma.inc"
+#include "gemma4_gemm_fitq2_tiles.inc"
+#include "gemma4_tile_fitq2_input.inc"
 #include "gemma4_gemm_bf16.inc"
 #include "gemma4_gemm_bf16_tiled.inc"
 #include "gemma4_gemm_bf16_wmma.inc"
@@ -204,13 +204,12 @@ struct Gemma4VulkanRuntime::Impl {
   BatchHost batch_down{};
   std::vector<VulkanBuffer> batch_retired;
   std::vector<PendingRead> batch_reads;
-  VulkanBuffer fitq2_rotated_input{};
 
   PipelineBundle gemv_q8{};
   PipelineBundle gemv_fitq2{};
   PipelineBundle fitq2_grouped{};
-  PipelineBundle fitq2_prepare_f16{};
-  PipelineBundle fitq2_wmma{};
+  PipelineBundle tile_fitq2_input{};
+  PipelineBundle gemm_fitq2_tiles{};
   uint32_t wmma_subgroup_size{0};
   PipelineBundle gemm_bf16{};
   PipelineBundle gemm_bf16_tiled{};
@@ -228,6 +227,7 @@ struct Gemma4VulkanRuntime::Impl {
     void* handle{nullptr};
     uint64_t offset{0};
     uint32_t cols{0}, batch{0};
+    uint64_t rotation{0};
     bool operator==(const TiledInput&) const = default;
   } x_tiled{};
   PipelineBundle rmsnorm{};
@@ -453,37 +453,50 @@ struct Gemma4VulkanRuntime::Impl {
     return true;
   }
 
-  // y = x * w^T over 16x16 tiles. The tiles of x live in one buffer of the runtime, so they are
-  // made anew for each input, and always fully written before the product reads them.
+  // The input of a tiled product, in FP16 tiles in `x_tiles`. They live in one buffer of the runtime,
+  // so they are made anew for each input, and always fully written before the product reads them.
+  // Packed weights rotate their input: `packed` holds the signs from `suh_word` on.
+  bool tile_input(const VulkanBuffer& x, uint32_t cols, uint32_t batch, bool same_input, std::string& err,
+                  uint64_t rotation = 0u, const VulkanBuffer* packed = nullptr, uint32_t suh_word = 0u) {
+    const TiledInput key{x.handle, x.offset, cols, batch, rotation};
+    if (in_batch && same_input && x_tiled == key) return true;
+    const uint32_t padded = (batch + 15u) / 16u * 16u;
+    const uint64_t need = static_cast<uint64_t>(padded) * cols * sizeof(uint16_t);
+    if (!x_tiles.valid() || x_tiles.size < need) {
+      VulkanBuffer grown{};
+      if (!alloc_buffer_locked(need, false, grown, err)) return false;
+      if (x_tiles.valid()) {
+        if (in_batch) batch_retired.push_back(x_tiles);
+        else free_buffer_locked(x_tiles);
+      }
+      x_tiles = grown;
+    }
+    // A product recorded without a barrier behind it may still read the old tiles.
+    if (in_batch && !auto_barrier) compute_barrier();
+    const bool barrier_before = auto_barrier;
+    auto_barrier = true;
+    bool ok = false;
+    if (rotation != 0u) {
+      struct Push { uint32_t cols, batch, suh_word; } pc{cols, batch, suh_word};
+      ok = record_and_maybe_submit(tile_fitq2_input, {packed, &x, &x_tiles}, &pc, sizeof(pc), cols / 128u,
+                                   padded, 1u, err);
+    } else {
+      struct Push { uint32_t cols, batch; } pc{cols, batch};
+      ok = record_and_maybe_submit(tile_f16, {&x, &x_tiles}, &pc, sizeof(pc), cols / 16u, padded / 16u, 1u, err);
+    }
+    auto_barrier = barrier_before;
+    x_tiled = ok ? key : TiledInput{};
+    return ok;
+  }
+
+  // y = x * w^T over 16x16 tiles.
   bool gemm_tiles(const VulkanBuffer& w, const VulkanBuffer& x, const VulkanBuffer& y, uint32_t rows,
                   uint32_t cols, uint32_t batch, uint32_t out_stride, bool same_input, std::string& err) {
     if (!has_f16_tiles || rows % 16u != 0u || cols % 16u != 0u) {
       err = "Gemma4VulkanRuntime: no tiled product for these sizes on this device";
       return false;
     }
-    const TiledInput key{x.handle, x.offset, cols, batch};
-    if (!in_batch || !same_input || !(x_tiled == key)) {
-      const uint64_t need = static_cast<uint64_t>((batch + 15u) / 16u * 16u) * cols * sizeof(uint16_t);
-      if (!x_tiles.valid() || x_tiles.size < need) {
-        VulkanBuffer grown{};
-        if (!alloc_buffer_locked(need, false, grown, err)) return false;
-        if (x_tiles.valid()) {
-          if (in_batch) batch_retired.push_back(x_tiles);
-          else free_buffer_locked(x_tiles);
-        }
-        x_tiles = grown;
-      }
-      struct Push { uint32_t cols, batch; } pc{cols, batch};
-      // A product recorded without a barrier behind it may still read the old tiles.
-      if (in_batch && !auto_barrier) compute_barrier();
-      const bool barrier_before = auto_barrier;
-      auto_barrier = true;
-      const bool ok = record_and_maybe_submit(tile_f16, {&x, &x_tiles}, &pc, sizeof(pc), cols / 16u,
-                                              (batch + 15u) / 16u, 1u, err);
-      auto_barrier = barrier_before;
-      if (!ok) return false;
-      x_tiled = key;
-    }
+    if (!tile_input(x, cols, batch, same_input, err)) return false;
     struct Push { uint32_t rows, cols, batch, out_stride; } pc{rows, cols, batch, out_stride};
     return record_and_maybe_submit(gemm_f16_tiles, {&w, &x_tiles, &y}, &pc, sizeof(pc),
                                    (batch + 31u) / 32u, (rows + 31u) / 32u, 1u, err);
@@ -626,12 +639,11 @@ struct Gemma4VulkanRuntime::Impl {
       free_buffer_locked(batch_up.buf);
       free_buffer_locked(batch_down.buf);
       free_buffer_locked(dummy_zero);
-      free_buffer_locked(fitq2_rotated_input);
       destroy_pipeline(device, gemv_q8);
       destroy_pipeline(device, gemv_fitq2);
       destroy_pipeline(device, fitq2_grouped);
-      destroy_pipeline(device, fitq2_prepare_f16);
-      destroy_pipeline(device, fitq2_wmma);
+      destroy_pipeline(device, tile_fitq2_input);
+      destroy_pipeline(device, gemm_fitq2_tiles);
       destroy_pipeline(device, gemm_bf16);
       destroy_pipeline(device, gemm_bf16_tiled);
       destroy_pipeline(device, gemm_bf16_wmma);
@@ -1317,13 +1329,13 @@ bool Gemma4VulkanRuntime::dispatch_gemv_fitq2(
     const VulkanBuffer& packed, const muse_fitq2::Fitq2TensorHeader& format,
     const muse_fitq2::Fitq2BlobLayout& layout, const VulkanBuffer& x_f32,
     const VulkanBuffer* bias_f32, const VulkanBuffer& y_f32, uint32_t batch,
-    uint32_t out_stride, std::string& err) {
+    uint32_t out_stride, std::string& err, uint64_t rotation, bool same_input) {
   const uint32_t rows = format.rows, cols = format.cols;
   const uint32_t stride = out_stride ? out_stride : rows;
   const uint32_t has_suh = (format.flags & muse_fitq2::kFitq2FlagHasSuhHad128) != 0;
   if (rows == 0 || (rows % 16u) != 0u || cols == 0 || (cols % 16u) != 0u ||
       (has_suh && (cols % 128u) != 0u) || batch == 0 || batch > 65535u ||
-      rows / 16u > 65535u || stride < rows || format.code_id > 3u ||
+      rows / 16u > 65535u || stride < rows || format.code_id > 4u ||
       !packed.valid() || layout.total_bytes > packed.size || layout.total_bytes > UINT32_MAX ||
       layout.tiles_off != sizeof(format) || (layout.scales_off % 4u) != 0u ||
       (layout.suh_off % 4u) != 0u ||
@@ -1346,43 +1358,23 @@ bool Gemma4VulkanRuntime::dispatch_gemv_fitq2(
     err = "Gemma4VulkanRuntime: runtime not initialized";
     return false;
   }
-  const uint32_t padded_batch = (batch + 31u) & ~31u;
-  const uint64_t prep_bytes = uint64_t{padded_batch} * cols * sizeof(uint16_t);
-  if (impl_->has_coop_mat && batch >= 16u && rows % 64u == 0u && cols % 128u == 0u &&
-      padded_batch <= 65535u && prep_bytes <= (128u << 20u)) {
-    if (!impl_->fitq2_prepare_f16.pipeline &&
-        !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_fitq2_prepare_f16,
-                                 sizeof(kGemma4Spv_gemma4_fitq2_prepare_f16), 3, 16,
-                                 impl_->fitq2_prepare_f16, err)) return false;
-    if (!impl_->fitq2_wmma.pipeline &&
-        !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_fitq2_wmma,
-                                 sizeof(kGemma4Spv_gemma4_fitq2_wmma), 4, sizeof(Push),
-                                 impl_->fitq2_wmma, err, impl_->wmma_subgroup_size)) return false;
-    auto& rotated = impl_->fitq2_rotated_input;
-    if (rotated.size < prep_bytes) {
-      VulkanBuffer fresh;
-      if (!impl_->alloc_buffer_locked(prep_bytes, false, fresh, err)) return false;
-      if (rotated.valid()) {
-        // Older descriptors can still refer to this activation buffer until the batch retires.
-        if (impl_->in_batch) impl_->batch_retired.push_back(rotated);
-        else impl_->free_buffer_locked(rotated);
-      }
-      rotated = fresh;
-    }
-    struct PrepPush { uint32_t cols, batch, suh_word, has_suh; } prep{
-        cols, batch, pc.suh_word, pc.has_suh};
-    // These two ops have a dependency even when two independent MLP projections
-    // normally run with automatic barriers disabled.
-    const bool prior_barrier = impl_->auto_barrier;
-    impl_->auto_barrier = true;
-    const bool ok = impl_->record_and_maybe_submit(
-        impl_->fitq2_prepare_f16, {&packed, &x_f32, &rotated}, &prep, sizeof(prep),
-        cols / 128u, padded_batch, 1u, err) &&
-        impl_->record_and_maybe_submit(
-            impl_->fitq2_wmma, {&packed, &rotated, bias_f32, &y_f32}, &pc, sizeof(pc),
-            rows / 64u, padded_batch / 32u, 1u, err);
-    impl_->auto_barrier = prior_barrier;
-    return ok;
+  if (impl_->has_f16_tiles && !bias_f32 && (has_suh == 0u || rotation != 0u)) {
+    if (!impl_->tile_fitq2_input.pipeline &&
+        !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_tile_fitq2_input,
+                                 sizeof(kGemma4Spv_gemma4_tile_fitq2_input), 3, 12,
+                                 impl_->tile_fitq2_input, err)) return false;
+    struct TilePush {
+      uint32_t rows, cols, batch, stride, code, tile_words, tiles_word, scales_word;
+      float centre;
+    } tp{rows, cols, batch, stride, format.code_id, format.tile_words,
+         static_cast<uint32_t>(layout.tiles_off / 4u), pc.scales_word, format.centre_f32};
+    if (!impl_->gemm_fitq2_tiles.pipeline &&
+        !create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_fitq2_tiles,
+                                 sizeof(kGemma4Spv_gemma4_gemm_fitq2_tiles), 3, sizeof(tp),
+                                 impl_->gemm_fitq2_tiles, err, impl_->wmma_subgroup_size)) return false;
+    return impl_->tile_input(x_f32, cols, batch, same_input, err, has_suh ? rotation : 0u, &packed, pc.suh_word) &&
+           impl_->record_and_maybe_submit(impl_->gemm_fitq2_tiles, {&packed, &impl_->x_tiles, &y_f32}, &tp,
+                                          sizeof(tp), (batch + 127u) / 128u, rows / 16u, 1u, err);
   }
   const bool grouped = batch >= 8u;
   auto& pipeline = grouped ? impl_->fitq2_grouped : impl_->gemv_fitq2;
@@ -1794,7 +1786,7 @@ bool Gemma4VulkanRuntime::dispatch_gemv_q8(const VulkanBuffer&, const VulkanBuff
 bool Gemma4VulkanRuntime::dispatch_gemv_fitq2(const VulkanBuffer&,
     const muse_fitq2::Fitq2TensorHeader&, const muse_fitq2::Fitq2BlobLayout&,
     const VulkanBuffer&, const VulkanBuffer*, const VulkanBuffer&, uint32_t,
-    uint32_t, std::string& err) {
+    uint32_t, std::string& err, uint64_t, bool) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }

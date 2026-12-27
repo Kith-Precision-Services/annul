@@ -160,6 +160,8 @@ class Gemma4VulkanRuntime {
                                       uint32_t out_stride,
                                       std::string& err);
 
+  // y = x * w^T with w packed as FITQ2. `rotation` names the signs that turn x (0: none), and
+  // `same_input` says that x is what the product before this one read, unchanged since.
   [[nodiscard]] bool dispatch_gemv_fitq2(const VulkanBuffer& packed,
                                          const muse_fitq2::Fitq2TensorHeader& format,
                                          const muse_fitq2::Fitq2BlobLayout& layout,
@@ -168,7 +170,9 @@ class Gemma4VulkanRuntime {
                                          const VulkanBuffer& y_f32,
                                          uint32_t batch,
                                          uint32_t out_stride,
-                                         std::string& err);
+                                         std::string& err,
+                                         uint64_t rotation = 0u,
+                                         bool same_input = false);
 
   [[nodiscard]] bool dispatch_gemm(const VulkanBuffer& w_buf,
                                    const VulkanBuffer& x_f32,

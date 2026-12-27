@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// The input side of a FITQ2 product: F32 rows [batch, cols] -> rotated by the matrix' own signs and
+// a 128-point Hadamard transform -> FP16 in the 16x16 tiles of gemma4_tile_f16.comp.
+// One workgroup writes 128 columns of one row; rows past `batch` fill the last tile with zeros.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PackedWeights {
+    uint packed[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputAct {
+    float x[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer TileBuf {
+    float16_t tiles[];
+};
+
+layout(push_constant) uniform Push {
+    uint cols;      // multiple of 128
+    uint batch;
+    uint suh_word;  // where the sign bits begin in `packed`
+} pc;
+
+shared float point[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 128u + lane;
+    uint row = gl_WorkGroupID.y;
+    float v = 0.0;
+    if (row < pc.batch) {
+        uint sign_bit = (packed[pc.suh_word + (col >> 5u)] >> (col & 31u)) & 1u;
+        v = x[row * pc.cols + col];
+        point[lane] = sign_bit != 0u ? -v : v;
+        barrier();
+        for (uint span = 1u; span < 128u; span <<= 1u) {
+            float a = point[lane];
+            float b = point[lane ^ span];
+            barrier();
+            point[lane] = (lane & span) == 0u ? a + b : b - a;
+            barrier();
+        }
+        v = point[lane] * 0.08838834764831845;  // 1 / sqrt(128)
+    }
+    uint tile = (row >> 4u) * (pc.cols >> 4u) + (col >> 4u);
+    tiles[tile * 256u + (row & 15u) * 16u + (col & 15u)] = float16_t(clamp(v, -65504.0, 65504.0));
+}

@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Matrix product y[batch, rows] = xr[batch, cols] * w[rows, cols]^T with w packed as FITQ2 and xr
+// from gemma4_tile_fitq2_input.comp (or gemma4_tile_f16.comp when the matrix has no rotation).
+// One subgroup works ROW_TILES x COL_TILES output tiles: each weight tile is unpacked once, into
+// shared memory, and then serves all the rows, so the more rows a pass brings the less unpacking
+// weighs, and few rows read a fraction of the bytes that FP16 weights would cost.
+// Which code the weights are in, and where each part of the file lies, comes from its header.
+
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef ROW_TILES
+#define ROW_TILES 8
+#endif
+#ifndef COL_TILES
+#define COL_TILES 1
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PackedWeights {
+    uint packed[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputTiles {
+    float16_t x[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutputBuf {
+    float y[];
+};
+
+layout(push_constant) uniform Push {
+    uint rows;         // multiple of 16
+    uint cols;         // multiple of 16
+    uint batch;
+    uint out_stride;   // between batch rows in y
+    uint code;         // 0 t2, 1 t2p5, 2 t3, 3 t3p5, 4 t1p5
+    uint tile_words;
+    uint tiles_word;   // where the tiles begin in `packed`
+    uint scales_word;  // where the output row scales begin
+    float centre;
+} pc;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAT_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+shared float16_t plain[2][COL_TILES * 256];
+shared float edge[256];
+
+const uint kSyAv[4] = uint[4](0x229c08b7u, 0x1721c301u, 0x1cbe79b1u, 0xef93fdedu);
+const uint kSplit[4] = uint[4](0xa4b0a0d3u, 0x56a38bfbu, 0x67bc822du, 0xed744423u);
+
+uint ring(uint tile, uint words, uint offset) {
+    uint i = offset >> 5u;
+    uint bit = offset & 31u;
+    uint left = packed[tile + i];
+    if (bit == 0u) return left;
+    uint next = i + 1u == words ? 0u : i + 1u;
+    return (left << bit) | (packed[tile + next] >> (32u - bit));
+}
+
+// Four weights of one tile row, a byte each, before the centre is taken off.
+uint codes4(uint tile, uint row, uint phase) {
+    uint step = row * 4u + phase;
+    if (pc.code >= 3u) {
+        uint state = ring(tile, 12u, (step * 6u + 366u) % 384u) >> 8u;
+        uint mixed = state * kSplit[phase];
+        uint coarse = (mixed & 0x0f0f0f0fu) + ((mixed >> 4u) & 0x0f0f0f0fu);
+        if (pc.code == 4u) return coarse;
+        return coarse + (((packed[tile + 12u + row] >> (2u * phase)) & 0x03030303u) << 2u);
+    }
+    uint width = 8u + 2u * pc.code;
+    uint total = width * 64u;
+    uint mixed = ring(tile, pc.tile_words, ((step + 1u) * width + total - 32u) % total) * kSyAv[phase];
+    return (mixed & 0x87878787u) * 0x11u + mixed;
+}
+
+void store_tile(ACC tile, uint m0, uint n0) {
+    coopMatStore(tile, edge, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < 256u; i += 32u) {
+        uint m = m0 + (i >> 4u);
+        uint n = n0 + (i & 15u);
+        if (m < pc.batch) y[m * pc.out_stride + n] = edge[i] * uintBitsToFloat(packed[pc.scales_word + n]);
+    }
+    barrier();
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint m_tile = gl_WorkGroupID.x * ROW_TILES;
+    uint n_tile = gl_WorkGroupID.y * COL_TILES;
+    uint k_tiles = pc.cols >> 4u;
+    uint m_tiles = min(uint(ROW_TILES), ((pc.batch + 15u) >> 4u) - m_tile);
+    uint n_tiles = min(uint(COL_TILES), (pc.rows >> 4u) - n_tile);
+
+    ACC acc[ROW_TILES * COL_TILES];
+    [[unroll]] for (uint i = 0u; i < ROW_TILES * COL_TILES; ++i) acc[i] = ACC(0.0);
+    for (uint k = 0u; k < k_tiles; ++k) {
+        uint side = k & 1u;
+        // 64 groups of four weights a tile, two for each lane.
+        [[unroll]] for (uint i = 0u; i < 2u * COL_TILES; ++i) {
+            uint group = i * 32u + lane;
+            uint j = group >> 6u;
+            if (j >= n_tiles) break;
+            group &= 63u;
+            uint tile = pc.tiles_word + ((n_tile + j) * k_tiles + k) * pc.tile_words;
+            uint c = codes4(tile, group >> 2u, group & 3u);
+            uint at = j * 256u + group * 4u;
+            plain[side][at] = float16_t(float(c & 255u) - pc.centre);
+            plain[side][at + 1u] = float16_t(float((c >> 8u) & 255u) - pc.centre);
+            plain[side][at + 2u] = float16_t(float((c >> 16u) & 255u) - pc.centre);
+            plain[side][at + 3u] = float16_t(float(c >> 24u) - pc.centre);
+        }
+        barrier();
+        MAT_B b[COL_TILES];
+        [[unroll]] for (uint j = 0u; j < COL_TILES; ++j) {
+            coopMatLoad(b[j], plain[side], j * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for (uint i = 0u; i < ROW_TILES; ++i) {
+            if (i < m_tiles) {
+                MAT_A a;
+                coopMatLoad(a, x, ((m_tile + i) * k_tiles + k) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < COL_TILES; ++j) {
+                    acc[i * COL_TILES + j] = coopMatMulAdd(a, b[j], acc[i * COL_TILES + j]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < ROW_TILES; ++i) {
+        [[unroll]] for (uint j = 0u; j < COL_TILES; ++j) {
+            if (i < m_tiles && j < n_tiles) store_tile(acc[i * COL_TILES + j], (m_tile + i) * 16u, (n_tile + j) * 16u);
+        }
+    }
+}

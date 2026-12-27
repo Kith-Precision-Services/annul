@@ -34,10 +34,11 @@ vec4 unpack_codes(uint bits) {
 
 vec4 decode4(uint tile, uint row, uint phase) {
     uint step = row * 4u + phase;
-    if (pc.code == 3u) {
+    if (pc.code >= 3u) {
         uint coarse = ring_word(tile, 12u, ((step + 1u) * 6u + 360u) % 384u) >> 8u;
         uint mix = coarse * split_k[phase];
         uint coarse_codes = (mix & 0x0f0f0f0fu) + ((mix >> 4u) & 0x0f0f0f0fu);
+        if (pc.code == 4u) return unpack_codes(coarse_codes);
         uint fine = (packed[tile + 12u + row] >> (2u * phase)) & 0x03030303u;
         return unpack_codes(coarse_codes + (fine << 2u));
     }

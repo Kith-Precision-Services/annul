@@ -674,6 +674,9 @@ enum class Gemma4TensorDtype : uint8_t {
 struct Gemma4Fitq2Linear {
   muse_fitq2::Fitq2TensorHeader format{};
   muse_fitq2::Fitq2BlobLayout layout{};
+  // Names the signs that rotate the input: equal for matrices that can share one rotated input,
+  // 0 when the input is not rotated.
+  uint64_t rotation = 0u;
 };
 struct Gemma4TensorView {
   std::string name;
@@ -706,6 +709,12 @@ struct Gemma4TensorView {
         out.layout.total_bytes != n_bytes) {
       err = "invalid FTQ2 header, dimensions, or extent on " + name;
       return false;
+    }
+    out.rotation = 0u;
+    if ((out.format.flags & muse_fitq2::kFitq2FlagHasSuhHad128) != 0u) {
+      uint64_t h = 14695981039346656037ull;
+      for (size_t i = 0u; i < out.layout.suh_bytes; ++i) h = (h ^ data[out.layout.suh_off + i]) * 1099511628211ull;
+      out.rotation = h | 1u;
     }
     return true;
   }

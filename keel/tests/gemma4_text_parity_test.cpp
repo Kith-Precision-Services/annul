@@ -530,9 +530,9 @@ Fitq2Fixture make_fitq2_fixture(uint32_t rows, uint32_t cols, uint8_t code, bool
   h.L = expected_L(code);
   h.tile_words = expected_tile_words(code);
   h.flags = had128 ? kFitq2FlagHasSuhHad128 : 0u;
-  constexpr float units[] = {1.12f / 55.50307062459885f, kUnitT2P5, kUnitT3, kUnitT3P5};
+  constexpr float units[] = {1.12f / 55.50307062459885f, kUnitT2P5, kUnitT3, kUnitT3P5, kUnitT1P5};
   h.unit_f32 = units[code];
-  h.centre_f32 = code == 3 ? kSplitT3P5Centre : kSyAvCentre;
+  h.centre_f32 = code == 3 ? kSplitT3P5Centre : code == 4 ? kSplitT1P5Centre : kSyAvCentre;
 
   const size_t tile_bytes = size_t{rows / 16u} * (cols / 16u) * h.tile_words * 4;
   Fitq2Fixture result;
@@ -595,6 +595,8 @@ Fitq2Fixture make_fitq2_fixture(uint32_t rows, uint32_t cols, uint8_t code, bool
   return result;
 }
 
+// Packed products against the host decoder's weights: with a bias (the small kernels), without
+// (16x16 tiles, where the device has them), and a pair that reads one rotated input twice.
 void test_vulkan_packed_fitq2_linear() {
   using namespace kps::keel::gemma4_vulkan;
   std::string err;
@@ -605,100 +607,70 @@ void test_vulkan_packed_fitq2_linear() {
   }
   auto run = [&](uint32_t rows, uint32_t cols, uint32_t batch, uint8_t code, bool had128) {
     const auto fit = make_fitq2_fixture(rows, cols, code, had128);
+    auto turned = fit;  // same weights, other signs: must never read the first one's input
+    if (had128) {
+      for (size_t i = fit.packed.layout.suh_off; i < turned.blob.size(); ++i) turned.blob[i] ^= 0xffu;
+      for (float& v : turned.weights) v = -v;
+      const Gemma4TensorView view{"turned", Gemma4TensorDtype::U8, {turned.blob.size()}, turned.blob.data(), turned.blob.size()};
+      assert(view.read_fitq2_linear(turned.packed, err) && turned.packed.rotation != fit.packed.rotation);
+    }
     const uint32_t stride = rows + 4u;
     std::vector<float> x(size_t{batch} * cols), y(size_t{batch} * stride), bias(rows);
     for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(static_cast<int>(i % 79) - 39) / 73.0f;
     for (size_t i = 0; i < bias.size(); ++i) bias[i] = static_cast<float>(i % 7) / 83.0f;
-    VulkanBuffer w, vx, vy, vbias;
-    assert(vk.alloc_buffer(fit.blob.size(), true, w, err));
-    assert(vk.alloc_buffer(x.size()*sizeof(float), true, vx, err));
-    assert(vk.alloc_buffer(y.size()*sizeof(float), true, vy, err));
-    assert(vk.alloc_buffer(bias.size()*sizeof(float), true, vbias, err));
-    assert(vk.upload(w, fit.blob.data(), fit.blob.size(), 0, err));
-    assert(vk.upload(vx, x.data(), x.size()*sizeof(float), 0, err));
-    assert(vk.upload(vbias, bias.data(), bias.size()*sizeof(float), 0, err));
-    assert(vk.dispatch_gemv_fitq2(w, fit.packed.format, fit.packed.layout, vx, &vbias, vy,
-                                 batch, stride, err));
-    assert(vk.download(y.data(), vy, y.size()*sizeof(float), 0, err));
-    double max_error = 0.0;
-    for (uint32_t m = 0; m < batch; ++m) {
-      for (uint32_t n = 0; n < rows; ++n) {
-        double ref = bias[n];
-        for (uint32_t k = 0; k < cols; ++k) ref += double(x[size_t{m}*cols+k]) * fit.weights[size_t{n}*cols+k];
-        max_error = std::max(max_error, std::abs(double(y[size_t{m}*stride+n])-ref));
-      }
-    }
-    std::printf("  [FTQ2 Vulkan] code=%u had128=%d N=%u K=%u M=%u packed=%zu max_abs=%.7f\n",
-                code, had128, rows, cols, batch, fit.blob.size(), max_error);
-    assert(max_error < 0.00008);
-    if (rows == 12288u && std::getenv("ANNUL_FITQ2_TIMING_SMOKE")) {
-      std::vector<uint16_t> dense(fit.weights.size());
-      const bool f16 = vk.supports_fp16_wmma();
-      const auto dtype = f16 ? GemmDtype::F16 : GemmDtype::BF16;
-      std::transform(fit.weights.begin(), fit.weights.end(), dense.begin(),
-                     f16 ? quant::f32_to_f16 : quant::f32_to_bf16);
-      VulkanBuffer bf;
-      assert(vk.alloc_buffer(dense.size() * sizeof(uint16_t), false, bf, err));
-      assert(vk.upload(bf, dense.data(), dense.size() * sizeof(uint16_t), 0, err));
-      auto native_packed = [&] {
-        return vk.dispatch_gemv_fitq2(w, fit.packed.format, fit.packed.layout, vx, &vbias, vy,
-                                    batch, stride, err);
-      };
-      auto native_dense = [&] {
-        return vk.dispatch_gemm(bf, vx, &vbias, vy, rows, cols, batch, dtype, stride, err);
-      };
-      auto submitted = [&](auto call) {
-        assert(vk.begin_batch(err));
-        assert(call());
-        assert(vk.end_and_submit(err));
-      };
-      auto timed = [&](auto call) {
-        const auto begin = std::chrono::steady_clock::now();
-        submitted(call);
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-      };
-      for (int warm = 0; warm < 3; ++warm) {
-        submitted(native_packed);
-        submitted(native_dense);
-      }
-      std::array<double, 33> packed_ms{}, dense_ms{};
-      for (size_t i = 0; i < packed_ms.size(); ++i) {
-        if ((i & 1u) == 0u) {
-          packed_ms[i] = timed(native_packed);
-          dense_ms[i] = timed(native_dense);
-        } else {
-          dense_ms[i] = timed(native_dense);
-          packed_ms[i] = timed(native_packed);
+    VulkanBuffer w, w2, vx, vy, vy2, vbias;
+    auto put = [&](VulkanBuffer& b, const void* data, size_t bytes) {
+      assert(vk.alloc_buffer(bytes, true, b, err) && vk.upload(b, data, bytes, 0, err));
+    };
+    put(w, fit.blob.data(), fit.blob.size());
+    put(w2, turned.blob.data(), turned.blob.size());
+    put(vx, x.data(), x.size() * sizeof(float));
+    put(vy, y.data(), y.size() * sizeof(float));
+    put(vy2, y.data(), y.size() * sizeof(float));
+    put(vbias, bias.data(), bias.size() * sizeof(float));
+    auto error_of = [&](const VulkanBuffer& got, const std::vector<float>& weights, bool with_bias) {
+      assert(vk.download(y.data(), got, y.size() * sizeof(float), 0, err));
+      double worst = 0.0, largest = 0.0;
+      for (uint32_t m = 0; m < batch; ++m) {
+        for (uint32_t n = 0; n < rows; n += rows > 4096u ? 61u : 1u) {
+          double ref = with_bias ? bias[n] : 0.0;
+          for (uint32_t k = 0; k < cols; ++k) ref += double(x[size_t{m}*cols+k]) * weights[size_t{n}*cols+k];
+          const double got_v = y[size_t{m}*stride+n];
+          assert(std::isfinite(got_v));
+          worst = std::max(worst, std::abs(got_v - ref));
+          largest = std::max(largest, std::abs(ref));
         }
       }
-      std::sort(packed_ms.begin(), packed_ms.end());
-      std::sort(dense_ms.begin(), dense_ms.end());
-      std::printf("  [FTQ2 Vulkan isolated timing] M=%u interleaved=33 %s median=%.3f ms p95=%.3f ms max=%.3f ms; "
-                  "%s median=%.3f ms p95=%.3f ms max=%.3f ms; packed=%zu dense=%zu\n",
-                  batch, f16 && batch >= 16 ? "FTQ2 WMMA" : "FTQ2 scalar",
-                  packed_ms[16], packed_ms[31], packed_ms.back(),
-                  f16 ? "native F16 (WMMA when batched)" : "native BF16",
-                  dense_ms[16], dense_ms[31], dense_ms.back(), fit.blob.size(), dense.size()*sizeof(uint16_t));
-      vk.free_buffer(bf);
-    }
-    vk.free_buffer(w);
-    vk.free_buffer(vx);
-    vk.free_buffer(vy);
-    vk.free_buffer(vbias);
+      return worst / largest;  // against the largest value, so small numbers cannot hide an error
+    };
+    auto product = [&](const VulkanBuffer& weights, const Gemma4Fitq2Linear& p, const VulkanBuffer* b,
+                       const VulkanBuffer& out, bool same) {
+      return vk.dispatch_gemv_fitq2(weights, p.format, p.layout, vx, b, out, batch, stride, err, p.rotation, same);
+    };
+    assert(product(w, fit.packed, &vbias, vy, false));
+    const double small = error_of(vy, fit.weights, true);
+    assert(vk.begin_batch(err) && product(w, fit.packed, nullptr, vy2, false) &&
+           product(w2, turned.packed, nullptr, vy, true) && vk.end_and_submit(err));
+    const double first = error_of(vy2, fit.weights, false), other_signs = error_of(vy, turned.weights, false);
+    assert(vk.begin_batch(err) && product(w, fit.packed, nullptr, vy2, false) &&
+           product(w, fit.packed, nullptr, vy, true) && vk.end_and_submit(err));
+    const double again = error_of(vy, fit.weights, false);
+    std::printf("  [FTQ2 Vulkan] code=%u had128=%d N=%u K=%u M=%u error=%.2e, without bias %.2e %.2e %.2e\n",
+                code, had128, rows, cols, batch, small, first, other_signs, again);
+    assert(std::max({small, first, other_signs, again}) < 5e-4);
+    for (VulkanBuffer* b : {&w, &w2, &vx, &vy, &vy2, &vbias}) vk.free_buffer(*b);
   };
-  for (uint8_t code = 0; code < 4u; ++code) {
+  for (uint8_t code = 0; code <= 4u; ++code) {
     run(32, 144, 3, code, false);
     run(32, 256, 2, code, true);
     run(64, 128, 17, code, true);
+    run(48, 256, 129, code, true);
   }
   run(32, 144, 9, 3, false);
   run(32, 256, 10, 0, true);
-  // Exact width of an upper shared r800 Gemma4 gate/up projection.
+  // The shapes of the r800 model's upper layers.
   run(12288, 1536, 1, 3, true);
-  if (std::getenv("ANNUL_FITQ2_TIMING_SMOKE")) {
-    run(12288, 1536, 16, 3, true);
-    run(12288, 1536, 32, 3, true);
-  }
+  run(1536, 12288, 33, 3, true);
   std::printf("[PASS] packed FITQ2 direct Vulkan linear\n");
 }
 

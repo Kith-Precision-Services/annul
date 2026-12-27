@@ -4625,7 +4625,7 @@ class Gemma4Engine {
     if (w.fitq2) {
       return gpu_rt_.vk->dispatch_gemv_fitq2(
           w.buf.vk_buf, w.fitq2->format, w.fitq2->layout, x, nullptr, y,
-          static_cast<uint32_t>(M), static_cast<uint32_t>(w.out_dim), err);
+          static_cast<uint32_t>(M), static_cast<uint32_t>(w.out_dim), err, w.fitq2->rotation, same_input);
     }
 #endif
     if (w.is_q8) {
