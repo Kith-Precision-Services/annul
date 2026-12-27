@@ -1930,6 +1930,43 @@ class NemoChonkAqlEngine {
 #endif
   }
 
+  // Keeps the accepted nodes of the tree that the last pass ran at base_pos. With the tree's tokens and hidden
+  // states the drafter's look-back goes on over the accepted path; without them it starts again after it.
+  bool commit_tree_path(
+      int32_t base_pos,
+      std::span<const int32_t> accept_nodes,
+      std::span<const int32_t> tree_tokens,
+      std::span<const float> tree_h,
+      std::string& err) {
+    const size_t D = static_cast<size_t>(arch_.dim);
+    std::vector<int32_t> path_toks;
+    std::vector<float> path_h;
+    for (int32_t node : accept_nodes) {
+      const size_t u = static_cast<size_t>(node);
+      if (node < 0 || u >= tree_tokens.size() || (u + 1) * D > tree_h.size()) {
+        err = "commit_tree_path needs a token and a hidden state for every accepted node";
+        return false;
+      }
+      path_toks.push_back(tree_tokens[u]);
+      path_h.insert(path_h.end(), tree_h.begin() + static_cast<ptrdiff_t>(u * D),
+                    tree_h.begin() + static_cast<ptrdiff_t>((u + 1) * D));
+    }
+    auto* sl = slot_state(active_slot_);
+    MtpLookback rows = sl ? sl->mtp_rows : MtpLookback{};
+    const std::vector<float> h_before = (sl && base_pos > 0) ? sl->trunk_last_h : std::vector<float>{};
+    if (!commit_tree_path(base_pos, accept_nodes,
+                          std::span<const float>(path_h).last(accept_nodes.empty() ? 0u : D), err)) {
+      return false;
+    }
+    set_active_mtp_pos(std::max(0, active_pos() - 1));
+    rows.cut(base_pos - 1);
+    sl->mtp_rows = rows;
+    MtpRowFeed feed;
+    gather_mtp_rows(feed, active_slot_, base_pos, path_toks, path_h.data(),
+                    h_before.empty() ? nullptr : h_before.data());
+    return write_mtp_rows(feed, err);
+  }
+
   bool commit_tree_path(
       int32_t base_pos,
       std::span<const int32_t> accept_nodes,

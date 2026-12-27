@@ -3223,22 +3223,12 @@ class NanoScheduler {
     const int32_t eff_path_len = eff_accepted_drafts + 1;
     const int32_t last_node = vres.accepted_path[static_cast<size_t>(eff_path_len - 1)];
 
-    const int32_t D = engine_.arch().dim;
-    std::span<const float> last_h_span{};
-    if (static_cast<int32_t>(all_h.size()) >= N * D) {
-      last_h_span = std::span<const float>(
-          all_h.data() + static_cast<size_t>(last_node) * static_cast<size_t>(D),
-          static_cast<size_t>(D));
-    }
     if (!engine_.commit_tree_path(
             base_pos,
             std::span<const int32_t>(vres.accepted_path.data(), static_cast<size_t>(eff_path_len)),
-            last_h_span,
-            err)) {
+            tree_tokens, all_h, err)) {
       return false;
     }
-    engine_.set_active_mtp_valid_start(std::max(0, engine_.active_pos() - 1));
-    engine_.set_active_mtp_pos(std::max(0, engine_.active_pos() - 1));
 
     for (int32_t j = 0; j < eff_path_len; ++j) {
       s.cached_tokens.push_back(plan.token_ids[static_cast<size_t>(vres.accepted_path[static_cast<size_t>(j)])]);

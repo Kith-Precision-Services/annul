@@ -86,6 +86,43 @@ void test_the_drafter_reads_a_sampled_prompt(
   std::printf("[PASS] a sampled request gives the drafter its prompt (%d rows, read in pieces)\n", rows);
 }
 
+// Answers with drafts and with words copied from the prompt: at their end the drafter still sees back to the start.
+void test_whole_answers_keep_the_lookback(
+    NanoScheduler& sched, kps::keel::NemoChonkAqlEngine& engine, SamplingParams sp, int32_t first) {
+  auto answer_to = [&](const std::vector<int32_t>& prompt) {
+    sp.max_tokens = 40;
+    const auto req = sched.submit(prompt, sp, {});
+    std::unique_lock<std::mutex> lk(req->mu);
+    req->cv.wait(lk, [&] { return req->done || req->failed; });
+    assert(!req->failed);
+    int32_t longest = 0;
+    for (int32_t i = 0; i < engine.max_slots(); ++i) {
+      if (engine.slot_pos(i) > engine.slot_pos(longest)) longest = i;
+    }
+    assert(engine.slot_pos(longest) > static_cast<int32_t>(prompt.size()));
+    assert(engine.mtp_lookback_rows(longest) == engine.slot_pos(longest) - 1);
+    return req;
+  };
+  // Cold sampling makes so small a model repeat itself. Asked with the end of its own answer, it goes on
+  // repeating, and those words stand in the prompt to be copied.
+  sp.temperature = 0.02;
+  uint64_t copied = 0;
+  for (int32_t t = 0; t < 8; ++t) {
+    std::vector<int32_t> prompt{first, t, 11, 7, 29, 14, 5};
+    for (int32_t turn = 0; turn < 2; ++turn) {
+      const auto req = answer_to(prompt);
+      copied += req->reuse_accepted;
+      const std::string text = req->final_reasoning + req->final_content;
+      assert(text.size() >= 24);
+      prompt.assign({first, 20 + t});
+      for (char c : text.substr(text.size() - 24)) prompt.push_back(c - '0');
+    }
+  }
+  assert(copied > 0);
+  std::printf("[PASS] whole sampled answers keep the drafter's look-back (%llu words copied from prompts)\n",
+              static_cast<unsigned long long>(copied));
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +140,7 @@ int main() {
   init.max_ctx = 128;
   init.max_batch = 32;
   init.max_slots = 4;
+  init.warm_mtp_max_tokens = init.max_ctx;
   if (hsaco) init.hsaco_path = hsaco;
   if (!engine.init(init, err) ||
       !engine.load_model_from_memory({std::span<const uint8_t>(gguf.data(), gguf.size())}, err)) {
@@ -114,6 +152,7 @@ int main() {
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
   opts.prefill_chunk = 8;
+  opts.ink_prompt_reuse = true;
   NanoScheduler sched(engine, tok, opts);
 
   SamplingParams greedy{};
@@ -126,5 +165,6 @@ int main() {
   test_same_request_again(sched, seeded, 4, "sampled, one seed");
   test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
   test_the_drafter_reads_a_sampled_prompt(sched, engine, seeded, 60);
+  test_whole_answers_keep_the_lookback(sched, engine, seeded, 61);
   return 0;
 }

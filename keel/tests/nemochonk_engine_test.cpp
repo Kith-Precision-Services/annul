@@ -1690,6 +1690,39 @@ void test_accepted_words_leave_no_hole(
   });
 }
 
+// Words copied from the prompt go in through a tree step: the look-back goes on over them.
+void test_a_copy_keeps_the_lookback(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    NemoChonkAqlEngine eng, ref;
+    assert(eng.init(lookback_opts(32, 128, q, hsaco_env), err) && eng.load_model_from_memory(shards, err));
+    assert(ref.init(lookback_opts(32, 128, q, hsaco_env), err) && ref.load_model_from_memory(shards, err));
+    std::vector<int32_t> seq = {3, 11, 7, 29, 14, 5, 42, 19, 8, 61};
+    int32_t unused = 0;
+    assert(eng.prefill(seq, unused, nullptr, true, err));
+    // One chain of five nodes and one side branch; the step keeps 0, 1, 2 and then the branch node 5.
+    const std::vector<int32_t> toks = {21, 13, 37, 50, 12, 9};
+    const std::vector<int32_t> parent = {-1, 0, 1, 2, 3, 2};
+    const std::vector<uint32_t> sees = {0x01, 0x03, 0x07, 0x0f, 0x1f, 0x27};
+    const std::vector<int32_t> kept = {0, 1, 2, 5};
+    for (int32_t round = 0; round < 2; ++round) {
+      std::vector<int32_t> am;
+      std::vector<std::vector<float>> lg;
+      std::vector<float> h;
+      const int32_t base = eng.active_pos();
+      assert(eng.forward_trunk_tree(toks, parent, sees, am, lg, &h, err));
+      assert(eng.commit_tree_path(base, kept, toks, h, err));
+      for (int32_t u : kept) seq.push_back(toks[static_cast<size_t>(u)]);
+      assert(eng.active_pos() == static_cast<int32_t>(seq.size()));
+      assert(eng.mtp_lookback_rows(0) == eng.active_pos() - 1);
+    }
+    const float diff = worst_diff(guess_next(eng, 17), guess_with_all_rows(ref, seq, 17));
+    assert(diff < kSameGuess);
+    std::printf("[PASS] words copied from the prompt keep the drafter's look-back (diff %.1e)\n", diff);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1721,6 +1754,7 @@ int main() {
   for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
     test_prompt_reaches_the_drafter(shards, q, hsaco_env);
     test_accepted_words_leave_no_hole(shards, q, hsaco_env);
+    test_a_copy_keeps_the_lookback(shards, q, hsaco_env);
   }
   std::string err;
   run_isolated([&]() {
