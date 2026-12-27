@@ -3465,6 +3465,10 @@ void test_a_page_that_was_longer_once_is_read_right() {
 }
 
 int main(int argc, char** argv) {
+  // Every run has a folder of its own: two at once would take each other's bundles away.
+  const auto scratch = std::filesystem::temp_directory_path() / ("annul_nano_mm_server_test_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(scratch);
+  ::setenv("TMPDIR", scratch.c_str(), 1);
   const std::string_view filter =
       (argc >= 3 && std::string_view(argv[1]) == "--filter") ? std::string_view(argv[2])
                                                              : std::string_view{};
@@ -3486,6 +3490,7 @@ int main(int argc, char** argv) {
   run("systemone_and_decisions", test_systemone_and_decisions);
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   run("a_page_that_was_longer_once_is_read_right", test_a_page_that_was_longer_once_is_read_right);
+  std::filesystem::remove_all(scratch);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
