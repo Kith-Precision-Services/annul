@@ -466,6 +466,8 @@ struct HearthServerConfig {
   int32_t max_ctx_per_slot{131072};
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{2048};
+  // Prompt tokens read in a step in which somebody writes: a writer waits for all of them. 0: as many as when nobody does.
+  int32_t prefill_beside_writers{0};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
   HearthSpeculativeMode speculative_mode{HearthSpeculativeMode::NgramMapK};
@@ -777,6 +779,8 @@ class HearthServer {
     out += "},\"speculative_mode\":";
     out += hearth_json::quote(hearth_speculative_mode_name(cfg_.speculative_mode));
     out += ",\"draft_max\":" + std::to_string(cfg_.draft_max);
+    out += ",\"prefill_chunk\":" + std::to_string(cfg_.prefill_chunk_size);
+    out += ",\"prefill_beside_writers\":" + std::to_string(cfg_.prefill_beside_writers);
     out += ",\"draft_proposed\":" + std::to_string(ds.proposed);
     out += ",\"draft_accepted\":" + std::to_string(ds.accepted);
     out += ",\"draft_accept_rate\":";
@@ -1956,8 +1960,9 @@ class HearthServer {
       }
 
       const int32_t prefill_budget_cap =
-          (frame.decode_owners > 0) ? kps::keel::kHearthMaxMixedPrefillRows
-                                    : kps::keel::kHearthMaxPurePrefillRows;
+          (frame.decode_owners == 0)        ? kps::keel::kHearthMaxPurePrefillRows
+          : cfg_.prefill_beside_writers > 0 ? std::min(cfg_.prefill_beside_writers, kps::keel::kHearthMaxMixedPrefillRows)
+                                            : kps::keel::kHearthMaxMixedPrefillRows;
       int32_t prefill_budget_rem = prefill_budget_cap;
       const int32_t n_slots = static_cast<int32_t>(slots_.size());
 

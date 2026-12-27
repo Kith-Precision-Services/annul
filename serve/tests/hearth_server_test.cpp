@@ -137,6 +137,8 @@ std::vector<int32_t> encode_harmony_script(const TokenizerTable& tok, std::strin
 
 class MockHearthAqlBackend final : public HearthAqlBackend {
  public:
+  std::atomic<int32_t> most_read_beside_a_writer{0}, most_read_alone{0};  // prompt tokens in one frame
+
   using ScriptResolver = std::function<std::vector<int32_t>(const std::string& prompt_text)>;
 
   explicit MockHearthAqlBackend(const TokenizerTable& tok, ScriptResolver resolver,
@@ -309,6 +311,8 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
 
     ++total_frames_;
     if (frame.decode_owners > 0 && frame.prefill_owners > 0) ++mixed_frames_;
+    auto& most_read = frame.decode_owners > 0 ? most_read_beside_a_writer : most_read_alone;
+    most_read = std::max<int32_t>(most_read, frame.total_prefill_rows());
     if (frame.decode_owners > max_decode_owners_) max_decode_owners_ = frame.decode_owners;
     if (frame.decode_owners + frame.prefill_owners > max_frame_owners_) {
       max_frame_owners_ = frame.decode_owners + frame.prefill_owners;
@@ -1240,6 +1244,41 @@ void test_a_header_nobody_checked_names_no_owner(const TokenizerTable& tok) {
   std::cout << "[PASS] test_a_header_nobody_checked_names_no_owner\n";
 }
 
+// Whoever writes waits for every prompt token read in the same frame. The serve can be told to read fewer then, and
+// only then.
+void test_reads_narrow_beside_a_writer(const TokenizerTable& tok) {
+  for (const int32_t beside : {0, 64}) {
+    std::string words = "<|channel|>final<|message|>";
+    for (int i = 0; i < 400; ++i) words += "Hello ";
+    MockHearthAqlBackend backend(tok, [&](const std::string&) { return encode_harmony_script(tok, words + "<|return|>"); },
+                                 /*step_delay_us=*/500);
+    HearthServerConfig cfg;
+    cfg.max_slots = 3;
+    cfg.max_ctx_per_slot = 8192;
+    cfg.speculative_mode = HearthSpeculativeMode::None;
+    cfg.prefill_beside_writers = beside;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+    const auto ask = [&](const std::string& text, int words_back) {
+      return server.handle_chat_json(R"({"messages":[{"role":"user","content":")" + text + R"("}],"max_tokens":)" +
+                                     std::to_string(words_back) + "}", text).http_status;
+    };
+    const std::string long_text(3000, 'x');
+    assert(ask(long_text, 1) == 200);  // nobody writes: as wide as this engine reads
+    assert(backend.most_read_alone == 384 && backend.most_read_beside_a_writer == 0);
+    std::thread writer([&] { assert(ask("a", 400) == 200); });
+    std::vector<std::thread> readers;
+    for (const char* who : {"b", "c"}) readers.emplace_back([&, who] { assert(ask(who + long_text, 1) == 200); });
+    writer.join();
+    for (auto& r : readers) r.join();
+    assert(beside ? backend.most_read_beside_a_writer == beside : backend.most_read_beside_a_writer >= 384);
+    assert(server.props_json().find("\"prefill_beside_writers\":" + std::to_string(beside)) != std::string::npos);
+    server.stop();
+  }
+  std::cout << "[PASS] test_reads_narrow_beside_a_writer\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1865,6 +1904,7 @@ int main() {
   test_a_page_remembers_how_long_it_was(tok);
   test_a_call_that_keeps_nothing_teaches_nothing(tok);
   test_a_header_nobody_checked_names_no_owner(tok);
+  test_reads_narrow_beside_a_writer(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);

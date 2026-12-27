@@ -62,6 +62,7 @@ struct CliOptions {
   kps::serve::HearthSpeculativeMode speculative{kps::serve::HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
   int32_t prefill_chunk{2048};
+  int32_t prefill_beside_writers{0};
   bool enable_aql_rings{true};
   bool enable_tool_grammar{kps::keel::tool_grammar_env_enabled()};
   int32_t device_ordinal{0};
@@ -97,6 +98,8 @@ void print_usage(const char* argv0) {
       << "  --speculative <ngram-map-k|none> Speculative decoding mode (default: ngram-map-k)\n"
       << "  --draft-max <N>                Max draft tokens per lane (default: 8)\n"
       << "  --prefill-chunk <N>            Max prefill chunk rows per frame (default: 2048)\n"
+      << "  --prefill-beside-writers <N>   Prompt tokens read per frame while another lane writes; fewer let it write\n"
+      << "                                 faster and the prompt take longer (default: 0 = as --prefill-chunk)\n"
       << "  --no-aql-rings                 Disable Catalyst AQL replay rings\n"
       << "  --no-tool-grammar              Disable grammar-enforced tool calling (lab probe; default: on)\n"
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
@@ -323,6 +326,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.prefill_chunk = static_cast<int32_t>(n);
+    } else if (arg == "--prefill-beside-writers") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 0 || n > kps::keel::kHearthMaxMixedPrefillRows) {
+        err = "invalid --prefill-beside-writers (expected 0..2048): " + std::string(v);
+        return false;
+      }
+      opts.prefill_beside_writers = static_cast<int32_t>(n);
     } else if (arg == "--no-aql-rings") {
       opts.enable_aql_rings = false;
     } else if (arg == "--no-tool-grammar") {
@@ -413,6 +425,7 @@ int main(int argc, char** argv) {
   srv_cfg.max_slots = opts.slots;
   srv_cfg.max_ctx_per_slot = opts.ctx;
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
+  srv_cfg.prefill_beside_writers = opts.prefill_beside_writers;
   srv_cfg.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   srv_cfg.min_free_ram_mib = opts.min_free_ram_mib;
   srv_cfg.speculative_mode = opts.speculative;
