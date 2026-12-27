@@ -1446,13 +1446,18 @@ class Gemma4Engine {
     if (opts_.mlp_capture.layer != -1 || opts_.mlp_capture.max_rows != 0 ||
         !opts_.mlp_capture.new_directory.empty()) {
       const int32_t layer = opts_.mlp_capture.layer;
-      if (active_backend_ != Gemma4BackendKind::Vulkan || layer < 0 || layer >= arch_.num_hidden_layers) {
-        err = "Gemma4 MLP capture requires Vulkan and one valid decoder layer";
+      if (active_backend_ != Gemma4BackendKind::Vulkan || layer < -1 ||
+          layer >= arch_.num_hidden_layers) {
+        err = "Gemma4 MLP capture requires Vulkan and a valid decoder layer or all layers";
         return false;
       }
+      std::vector<uint32_t> ffn_per_layer;
+      ffn_per_layer.reserve(static_cast<size_t>(arch_.num_hidden_layers));
+      for (int32_t i = 0; i < arch_.num_hidden_layers; ++i)
+        ffn_per_layer.push_back(static_cast<uint32_t>(arch_.mlp_dim_for_layer(i)));
       auto capture = std::make_unique<Gemma4MlpCapture>();
-      if (!capture->open(opts_.mlp_capture, static_cast<uint32_t>(arch_.hidden_size),
-                         static_cast<uint32_t>(arch_.mlp_dim_for_layer(layer)),
+      if (!capture->open(opts_.mlp_capture, static_cast<uint32_t>(arch_.num_hidden_layers),
+                         static_cast<uint32_t>(arch_.hidden_size), ffn_per_layer,
                          archive.weights_sha256_hex(), err)) return false;
       mlp_capture_ = std::move(capture);
     }
@@ -4930,18 +4935,36 @@ class Gemma4Engine {
                       const gemma4_vulkan::VulkanBuffer& gate_act,
                       bool& in_batch, uint32_t& batch_ops, std::string& err) const {
     if (!mlp_capture_) return true;
-    const uint32_t rows = mlp_capture_->take(layer, available);
-    if (rows == 0) return true;
+    std::vector<uint32_t> picks;
+    mlp_capture_->pick(layer, available, picks);
+    if (picks.empty()) return true;
     if (in_batch) {
       in_batch = false;
       batch_ops = 0u;
       if (!gpu_rt_->end_and_submit(err)) return false;
     }
-    std::vector<float> gate_up(static_cast<size_t>(rows) * arch_.hidden_size);
-    std::vector<float> down(static_cast<size_t>(rows) * arch_.mlp_dim_for_layer(layer));
+    const int32_t h = arch_.hidden_size;
+    const int32_t ffn = arch_.mlp_dim_for_layer(layer);
+    // Kept rows as a prefix download only what is kept; scattered picks take the whole stretch once.
+    const bool prefix = picks.back() + 1u == picks.size();
+    const uint32_t dl_rows = prefix ? picks.size() : available;
+    std::vector<float> gate_up(static_cast<size_t>(dl_rows) * static_cast<size_t>(h));
+    std::vector<float> down(static_cast<size_t>(dl_rows) * static_cast<size_t>(ffn));
     if (!gpu_rt_->download(gate_up.data(), norm, gate_up.size() * sizeof(float), 0, err) ||
-        !gpu_rt_->download(down.data(), gate_act, down.size() * sizeof(float), 0, err) ||
-        !mlp_capture_->append(gate_up, down, rows, err)) return false;
+        !gpu_rt_->download(down.data(), gate_act, down.size() * sizeof(float), 0, err)) return false;
+    if (!prefix) {
+      std::vector<float> gate_sel(picks.size() * static_cast<size_t>(h));
+      std::vector<float> down_sel(picks.size() * static_cast<size_t>(ffn));
+      for (size_t j = 0; j < picks.size(); ++j) {
+        std::copy_n(gate_up.data() + static_cast<size_t>(picks[j]) * static_cast<size_t>(h), h,
+                    gate_sel.data() + j * static_cast<size_t>(h));
+        std::copy_n(down.data() + static_cast<size_t>(picks[j]) * static_cast<size_t>(ffn), ffn,
+                    down_sel.data() + j * static_cast<size_t>(ffn));
+      }
+      if (!mlp_capture_->append(layer, gate_sel, down_sel, picks.size(), err)) return false;
+    } else if (!mlp_capture_->append(layer, gate_up, down, picks.size(), err)) {
+      return false;
+    }
     return vk_ensure_batch(in_batch, batch_ops, 30u, err);
   }
 

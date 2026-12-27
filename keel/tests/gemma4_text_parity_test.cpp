@@ -702,6 +702,127 @@ void test_vulkan_packed_fitq2_linear() {
   std::printf("[PASS] packed FITQ2 direct Vulkan linear\n");
 }
 
+void test_vulkan_mlp_capture_broad(const std::filesystem::path& tmp, const Gemma4ArchConfig& cfg,
+                                   const Gemma4ModelArchive& arc) {
+  std::string err;
+  const std::vector<uint32_t> ids = {2, 5, 19, 41, 88, 120};
+  auto layer_dir = [](const std::filesystem::path& base, int32_t i) {
+    const std::string num = std::to_string(i);
+    return base / ("layer_" + (num.size() < 2 ? "0" + num : num));
+  };
+  auto read_floats = [](const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    assert(in);
+    std::vector<float> data((std::filesystem::file_size(path) + sizeof(float) - 1u) / sizeof(float));
+    in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size() * sizeof(float)));
+    assert(in);
+    return data;
+  };
+
+  // All layers fill from one run; repeated calls top up the upper layers' tail.
+  const auto all_dir = tmp / "mlp_capture_all";
+  {
+    Gemma4Engine engine;
+    Gemma4EngineOptions opt;
+    opt.backend = Gemma4BackendKind::Vulkan;
+    opt.max_full_ctx = 1024;
+    opt.mlp_capture = {all_dir, -1, 3u, 64u};
+    assert(engine.init(arc, opt, err));
+    bool filled = false;
+    for (int call = 0; call < 8 && !filled; ++call) {
+      Gemma4ForwardResult out{};
+      assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, out, err));
+      engine.reset_slot(0);
+      filled = true;
+      for (int32_t i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (std::filesystem::file_size(layer_dir(all_dir, i) / "gate_up.f32") !=
+            3u * static_cast<uint32_t>(cfg.hidden_size) * sizeof(float)) {
+          filled = false;
+          break;
+        }
+      }
+    }
+    assert(filled);
+    engine.shutdown();
+    for (int32_t i = 0; i < cfg.num_hidden_layers; ++i) {
+      const auto dir = layer_dir(all_dir, i);
+      assert(std::filesystem::file_size(dir / "down.f32") ==
+             3u * static_cast<uint32_t>(cfg.mlp_dim_for_layer(i)) * sizeof(float));
+      std::ifstream manifest(dir / "manifest.json");
+      const std::string detail{std::istreambuf_iterator<char>(manifest), std::istreambuf_iterator<char>()};
+      assert(detail.find("\"rows\": 3") != std::string::npos);
+      assert(detail.find("\"layer\": " + std::to_string(i)) != std::string::npos);
+    }
+  }
+  std::printf("[PASS] native paired MLP capture fills every decoder layer\n");
+
+  // A stretch keeps evenly spaced rows: keep every row in one run, a third in another.
+  auto run_layer0 = [&](const std::filesystem::path& dir, uint32_t rows, uint32_t rows_per_stretch) {
+    Gemma4Engine engine;
+    Gemma4EngineOptions opt;
+    opt.backend = Gemma4BackendKind::Vulkan;
+    opt.max_full_ctx = 1024;
+    opt.mlp_capture = {dir, 0, rows, rows_per_stretch};
+    assert(engine.init(arc, opt, err));
+    Gemma4ForwardResult out{};
+    assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, out, err));
+    engine.shutdown();
+  };
+  const auto every_dir = tmp / "mlp_capture_every";
+  const auto third_dir = tmp / "mlp_capture_third";
+  run_layer0(every_dir, 6u, 64u);
+  run_layer0(third_dir, 3u, 3u);
+  const uint32_t h = static_cast<uint32_t>(cfg.hidden_size);
+  const uint32_t ffn = static_cast<uint32_t>(cfg.mlp_dim_for_layer(0));
+  const auto every_gate = read_floats(every_dir / "layer_00" / "gate_up.f32");
+  const auto third_gate = read_floats(third_dir / "layer_00" / "gate_up.f32");
+  const auto every_down = read_floats(every_dir / "layer_00" / "down.f32");
+  const auto third_down = read_floats(third_dir / "layer_00" / "down.f32");
+  assert(every_gate.size() == 6u * h && third_gate.size() == 3u * h);
+  assert(every_down.size() == 6u * ffn && third_down.size() == 3u * ffn);
+  for (uint32_t j = 0; j < 3; ++j) {
+    const uint32_t src = (j * 6u) / 3u;  // 0, 2, 4
+    assert(std::memcmp(every_gate.data() + src * h, third_gate.data() + j * h, h * sizeof(float)) == 0);
+    assert(std::memcmp(every_down.data() + src * ffn, third_down.data() + j * ffn, ffn * sizeof(float)) == 0);
+  }
+  std::printf("[PASS] native MLP capture keeps the evenly spaced rows of a stretch\n");
+
+  // Capture does not change any score.
+  Gemma4ForwardResult plain_out{}, captured_out{};
+  {
+    Gemma4Engine engine;
+    Gemma4EngineOptions opt;
+    opt.backend = Gemma4BackendKind::Vulkan;
+    opt.max_full_ctx = 1024;
+    assert(engine.init(arc, opt, err));
+    assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, plain_out, err));
+  }
+  {
+    Gemma4Engine engine;
+    Gemma4EngineOptions opt;
+    opt.backend = Gemma4BackendKind::Vulkan;
+    opt.max_full_ctx = 1024;
+    opt.mlp_capture = {tmp / "mlp_capture_scores", -1, 3u, 64u};
+    assert(engine.init(arc, opt, err));
+    assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, captured_out, err));
+  }
+  assert(max_abs_diff(plain_out.last_hidden, captured_out.last_hidden) == 0.0f);
+  assert(max_abs_diff(plain_out.logits, captured_out.logits) == 0.0f);
+  std::printf("[PASS] native MLP capture leaves scores bit for bit\n");
+
+  // A second run into the same directory is refused.
+  {
+    Gemma4Engine engine;
+    Gemma4EngineOptions opt;
+    opt.backend = Gemma4BackendKind::Vulkan;
+    opt.max_full_ctx = 1024;
+    opt.mlp_capture = {tmp / "mlp_capture_twice", -1, 3u, 64u};
+    assert(engine.init(arc, opt, err));
+    engine.shutdown();
+    assert(!engine.init(arc, opt, err));
+  }
+  std::printf("[PASS] native MLP capture refuses a used output directory\n");
+}
 void test_vulkan_packed_fitq2_projection(const std::filesystem::path& tmp,
                                         const Gemma4ArchConfig& cfg,
                                         const std::vector<SynthTensor>& ts) {
@@ -758,13 +879,16 @@ void test_vulkan_packed_fitq2_projection(const std::filesystem::path& tmp,
   assert(max_abs_diff(captured_out.logits, packed_out.logits) < 1e-6f);
   engine.reset_slot(0);
   assert(engine.prefill_and_eval(0, ids.data(), ids.size(), nullptr, 0, 1, true, true, captured_out, err));
-  assert(std::filesystem::file_size(capture_dir / "gate_up.f32") == 3u * cfg.hidden_size * sizeof(float));
-  assert(std::filesystem::file_size(capture_dir / "down.f32") == 3u * cfg.mlp_dim_for_layer(0) * sizeof(float));
-  std::ifstream manifest(capture_dir / "manifest.json");
+  assert(std::filesystem::file_size(capture_dir / "layer_00" / "gate_up.f32") ==
+         3u * cfg.hidden_size * sizeof(float));
+  assert(std::filesystem::file_size(capture_dir / "layer_00" / "down.f32") ==
+         3u * cfg.mlp_dim_for_layer(0) * sizeof(float));
+  std::ifstream manifest(capture_dir / "layer_00" / "manifest.json");
   const std::string detail{std::istreambuf_iterator<char>(manifest), std::istreambuf_iterator<char>()};
   assert(detail.find("\"rows\": 3") != std::string::npos &&
          detail.find(arc.weights_sha256_hex()) != std::string::npos);
   std::printf("[PASS] native paired MLP activation capture preserves output and stops at three rows\n");
+  test_vulkan_mlp_capture_broad(tmp, cfg, arc);
 }
 
 bool capture_broad_mlp(int argc, char** argv) {

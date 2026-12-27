@@ -126,6 +126,30 @@ if(ANNUL_BUILD_GEMMA4_SERVE
     annul_apply_common_flags(annul_nano_serve)
   endif()
 endif()
+# Offline MLP calibration capture tool (EXISTS-guarded, not installed)
+if(ANNUL_BUILD_GEMMA4_SERVE
+   AND NOT TARGET annul_nano_mlp_capture
+   AND TARGET annul_serve_vellum_http
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_nano_mlp_capture.cpp")
+  add_executable(annul_nano_mlp_capture
+    "${ANNUL_REPO_ROOT}/serve/src/annul_nano_mlp_capture.cpp")
+  target_include_directories(annul_nano_mlp_capture
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_nano_mlp_capture
+    PRIVATE
+      annul_serve_vellum_http
+      annul_keel_gemma4
+      annul_keel_vellum
+      Threads::Threads)
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_nano_mlp_capture PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_nano_mlp_capture)
+  endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # 3. Gemma-4 CTest Targets (M2, M3, M4 EXISTS-guarded)

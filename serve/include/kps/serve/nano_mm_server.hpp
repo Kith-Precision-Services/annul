@@ -543,6 +543,7 @@ struct NanoMmServerConfig {
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
   std::shared_ptr<VellumHopVerifier> hop_verifier;  // active when ANNUL_WIDE_SIGNED_SCOPE=1
+  kps::keel::gemma4::Gemma4MlpCaptureOptions mlp_capture;  // calibration capture; empty = off
 };
 
 class NanoMmServer {
@@ -793,6 +794,7 @@ class NanoMmServer {
     eng_opts.packed_pass_words = std::max(0, cfg_.pass_words);
     eng_opts.lm_head_tile_rows = std::max(256, cfg_.lm_head_tile_rows);
     eng_opts.default_loop_passes = cfg_.default_loop_passes;
+    eng_opts.mlp_capture = cfg_.mlp_capture;
 
     if (!engine_.init(archive_, eng_opts, err)) return false;
 
