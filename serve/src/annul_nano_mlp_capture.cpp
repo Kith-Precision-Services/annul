@@ -100,7 +100,7 @@ int run_text(const kps::keel::gemma4::Gemma4ModelArchive& archive, const std::fi
   }
   kps::keel::gemma4::Gemma4EngineOptions opts;
   opts.backend = kps::keel::gemma4::Gemma4BackendKind::Vulkan;
-  opts.max_slots = 1;
+  opts.max_slots = 8;
   opts.max_full_ctx = 4096;
   opts.prefill_chunk_size = 512;
   opts.packed_pass_words = 4096;
@@ -191,6 +191,7 @@ int main(int argc, char** argv) {
     kps::serve::nano_mm::NanoMmServerConfig cfg;
     cfg.model_path = bundle.string();
     cfg.device = kps::serve::nano_mm::RequestedDevice::Vulkan;
+    cfg.max_slots = 8;
     cfg.mlp_capture = {out_dir, -1, rows, rows_per_stretch};
     std::string content;
     if (!read_file(requests_file, content)) {
