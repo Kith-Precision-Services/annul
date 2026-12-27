@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "kps/keel/ring_rows.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 
 #include <algorithm>
@@ -328,6 +329,7 @@ struct VellumSlotState {
   int32_t dspark_ctx_len = 0;
   uint64_t kv_generation = 0;
   uint32_t kv_pages_resident = 0;
+  RingRows swa{};
 };
 
 // One decode or speculative-verify owner span inside a mixed GPU frame.

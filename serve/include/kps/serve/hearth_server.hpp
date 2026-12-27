@@ -1333,9 +1333,7 @@ class HearthServer {
           common_prefix_len(s.cached_tokens, task.prompt_tokens),
           static_cast<int32_t>(task.prompt_tokens.size()) - 1);
       if (lcp <= 0) return 0;
-      if (!arch.swa_ring_intact_for_rollback(static_cast<int32_t>(s.cached_tokens.size()), lcp)) {
-        return 0;
-      }
+      if (!backend_.slot_state(s.id).swa.whole_at(lcp, arch.sliding_window)) return 0;
       return lcp;
     };
     if (task.req.id_slot >= 0) {

@@ -1526,15 +1526,16 @@ class VellumServer {
     if (lcp == cached_len) return lcp;
 
     // 2. The recurrent seal needs either the original ring or its exact saved window.
-    const int32_t guard = swa_guard_tokens();
+    const kps::keel::RingRows swa = backend_.slot_state(s.id).swa;
+    const int32_t window = backend_.arch().swa_window;
     if (s.cached_sealed_len > 0 && lcp >= s.cached_sealed_len &&
-        (cached_len - s.cached_sealed_len <= guard ||
+        (swa.whole_at(s.cached_sealed_len, window) ||
          backend_.has_sealed_window(s.id, s.cached_sealed_len))) {
       return s.cached_sealed_len;
     }
 
-    // 3. Non-looped Inkwell tail-ring rollback within SWA guard.
-    if (!backend_.arch().is_looped && cached_len - lcp <= guard) {
+    // 3. Non-looped Inkwell tail-ring rollback while the ring holds the window before it.
+    if (!backend_.arch().is_looped && swa.whole_at(lcp, window)) {
       return lcp;
     }
     return 0;

@@ -169,6 +169,10 @@ class ScriptedVellumBackend final : public VellumHipBackend {
 
   void set_dspark_enabled(bool on) { dspark_loaded_ = on; }
   void set_looped(bool on) { arch_.is_looped = on; }
+  void set_swa(int32_t window, int32_t ring) {
+    arch_.swa_window = window;
+    arch_.swa_ring = ring;
+  }
   void set_solospec_enabled(bool on) { solospec_loaded_ = on; }
   void set_solospec_decoy_branch(bool on) { solospec_decoy_branch_ = on; }
   void set_solospec_weak_draft(bool on) { solospec_weak_draft_ = on; }
@@ -324,7 +328,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
       s.state.has_snapshot = false;
       return true;
     }
-    if (target_seq_len != s.sealed_len) {
+    if (arch_.is_looped && target_seq_len != s.sealed_len) {
       err = "rollback target does not match sealed_len";
       return false;
     }
@@ -378,6 +382,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
         err = "decode first_pos mismatch";
         return false;
       }
+      turn_ring(s, d.first_pos, d.n_rows);
       const int32_t base_step = s.gen_step_at_pos(d.first_pos);
       for (int32_t r = 0; r < d.n_rows; ++r) {
         const int32_t logical_off = d.is_tree ? (d.tree_pos[static_cast<std::size_t>(r)] - d.first_pos) : r;
@@ -405,6 +410,7 @@ class ScriptedVellumBackend final : public VellumHipBackend {
         err = "prefill first_pos mismatch";
         return false;
       }
+      turn_ring(s, p.first_pos, p.n_rows);
       s.state.seq_len += p.n_rows;
       s.state.kv_pages_resident = static_cast<uint32_t>((s.state.seq_len + 63) / 64);
       if (p.emit_last_logit) {
@@ -535,11 +541,22 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     int32_t sealed_len{0};
     int32_t prompt_end_pos{0};
     int32_t gen_step{0};
+    std::vector<int32_t> ring;  // which position each sliding-window cell holds
     [[nodiscard]] int32_t gen_step_at_pos(int32_t pos) const noexcept {
       // Position prompt_end_pos corresponds to feeding gen_tok[0], so output predicts gen_tok[1].
       return (pos - prompt_end_pos) + 1;
     }
   };
+
+  // A model that is not looped keeps no copy of its window: the rows a span starts from must still be in the ring.
+  void turn_ring(SlotData& s, int32_t first_pos, int32_t n_rows) const {
+    s.ring.resize(static_cast<std::size_t>(arch_.swa_ring), -1);
+    for (int32_t p = std::max(0, first_pos - arch_.swa_window + 1); !arch_.is_looped && p < first_pos; ++p) {
+      assert(s.ring[static_cast<std::size_t>(p % arch_.swa_ring)] == p && "a kept row was written over");
+    }
+    for (int32_t p = first_pos; p < first_pos + n_rows; ++p) s.ring[static_cast<std::size_t>(p % arch_.swa_ring)] = p;
+    s.state.swa.wrote(first_pos + n_rows, arch_.swa_ring);
+  }
 
   int32_t script_token(int32_t idx) const {
     if (target_seq_.empty()) return arch_.eos_token_id;
@@ -1188,7 +1205,58 @@ void test_solospec_adaptive_b4_skip_verify() {
 
 }  // namespace
 
+// A conversation outgrows the ring, is edited back, and ends short. Its next branch keeps rows the long turn wrote
+// over: it must be read again from the first token. Only a model that is not looped can be cut back anywhere.
+void test_a_page_remembers_what_its_ring_lost() {
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()), static_cast<int32_t>(tok.eos_id));
+  backend.set_dspark_enabled(false);
+  backend.set_looped(false);
+  constexpr int32_t kWindow = 64, kRing = 192;
+  backend.set_swa(kWindow, kRing);
+  VellumHipInitOptions opts{};
+  opts.max_slots = 1;
+  opts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(opts, err));
+  backend.set_script({find_piece_id(tok, "<|content_text|>"), find_piece_id(tok, "Hello"),
+                      find_piece_id(tok, "<|end_message|>"), find_piece_id(tok, "<|content_model_end_sampling|>")});
+  VellumServerConfig cfg;
+  cfg.max_slots = 1;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+
+  struct Read { int32_t prompt, cached; };
+  const auto ask = [&](const std::string& prompt) {
+    const auto r = server.handle_chat_json(
+        R"({"messages":[{"role":"user","content":")" + prompt + R"("}],"temperature":0,"max_tokens":8})", "family");
+    assert(r.http_status == 200);
+    const auto number = [&](const std::string& key) {
+      const auto at = r.body.find(key);
+      assert(at != std::string::npos);
+      return std::atoi(r.body.c_str() + at + key.size());
+    };
+    return Read{number("\"prompt_tokens\":"), number("\"cached_tokens\":")};
+  };
+  const auto a = [](int32_t n) { return std::string(static_cast<std::size_t>(n), 'a'); };
+  const int32_t bare = ask("a").prompt - 1;  // one letter, one token
+  assert(ask(a(20)).prompt == bare + 20);
+
+  const Read grown = ask(a(300 - bare) + "z");
+  const Read cut = ask(a(180 - bare) + "y");
+  assert(grown.prompt > 180 + kRing - kWindow - 16 && cut.cached >= 180 - 1 && cut.prompt < kRing);
+  // The opening is 80 tokens back at most, well inside what the length now would allow.
+  const Read branch = ask(a(110 - bare) + "x");
+  assert(cut.prompt + 8 - 110 <= kRing - kWindow);
+  assert(branch.cached == 0);
+  assert(ask(a(110 - bare) + "w").cached >= 110 - 1);  // read again, it is whole
+  server.stop();
+}
+
 int main() {
+  test_a_page_remembers_what_its_ring_lost();
   test_ink_prompt_reuse();
   test_request_parsing();
   test_dspark_chat_and_sse_and_cache();

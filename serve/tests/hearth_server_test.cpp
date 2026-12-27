@@ -208,6 +208,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
     s.state.scope_id = scope_id;
     s.state.max_ctx = max_ctx;
     s.state.seq_len = 0;
+    s.state.swa = {};
     s.state.kv_generation = 1;
     s.state.kv_pages_resident = 0;
     s.kv_tokens.clear();
@@ -227,6 +228,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
     assert(new_scope_id != s.state.scope_id);
     s.state.scope_id = new_scope_id;
     s.state.seq_len = 0;
+    s.state.swa = {};
     ++s.state.kv_generation;
     s.state.kv_pages_resident = 0;
     s.kv_tokens.clear();
@@ -323,6 +325,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       auto& s = slots_[static_cast<std::size_t>(d.slot)];
       assert(s.state.allocated);
       assert(d.first_pos == s.state.seq_len);
+      turn_ring(s, d.first_pos, d.n_rows);
       if (d.n_rows > 1) ++ragged_verify_spans_;
       seen_adapter_ids_.push_back(d.adapter_id);
 
@@ -349,6 +352,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       auto& s = slots_[static_cast<std::size_t>(p.slot)];
       assert(s.state.allocated);
       assert(p.first_pos == s.state.seq_len);
+      turn_ring(s, p.first_pos, p.n_rows);
       if (p.first_pos > 0 && !s.in_prefill) {
         // First chunk of a new turn reusing a warm cached prefix!
         ++prefix_reuse_calls_;
@@ -401,10 +405,21 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
   struct MockSlot {
     HearthSlotState state{};
     std::vector<int32_t> kv_tokens;
+    std::vector<int32_t> ring;  // which position each sliding-window cell holds
     int32_t prompt_len{0};
     bool in_prefill{false};
     std::vector<int32_t> script;
   };
+
+  // The rows a span starts from must still be in the ring; then its own rows are written there.
+  void turn_ring(MockSlot& s, int32_t first_pos, int32_t n_rows) const {
+    s.ring.resize(static_cast<std::size_t>(arch_.swa_ring), -1);
+    for (int32_t p = std::max(0, first_pos - arch_.sliding_window + 1); p < first_pos; ++p) {
+      assert(s.ring[static_cast<std::size_t>(p % arch_.swa_ring)] == p && "a kept row was written over");
+    }
+    for (int32_t p = first_pos; p < first_pos + n_rows; ++p) s.ring[static_cast<std::size_t>(p % arch_.swa_ring)] = p;
+    s.state.swa.wrote(first_pos + n_rows, arch_.swa_ring);
+  }
 
   int32_t predict_next_token(const MockSlot& s, int32_t abs_pos) const {
     // Optional hook for reasoning-budget test: right after a forced transition
@@ -1105,6 +1120,51 @@ void test_a_warm_page_meets_strangers(const TokenizerTable& tok) {
   std::cout << "[PASS] test_a_warm_page_meets_strangers\n";
 }
 
+// A conversation outgrows the ring, is edited back, and ends short. Its next branch keeps only the first message,
+// whose rows the long turn wrote over: it must be read again from the first token.
+void test_a_page_remembers_how_long_it_was(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string&) -> std::vector<int32_t> {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Kept.<|return|>");
+  };
+  MockHearthAqlBackend backend(tok, resolver, 0);
+  HearthServerConfig cfg;
+  cfg.max_slots = 1;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  struct Read { int32_t prompt, cached; };
+  const auto ask = [&](const std::string& second) {
+    const auto r = server.handle_chat_json(
+        R"({"model":"hearth-v6","messages":[{"role":"user","content":"Hello."},{"role":"assistant","content":"Kept."},)"
+        R"({"role":"user","content":")" + second + "\"}]}", "family");
+    assert(r.http_status == 200);
+    const auto number = [&](const std::string& key) {
+      const auto at = r.body.find(key);
+      assert(at != std::string::npos);
+      return std::atoi(r.body.c_str() + at + key.size());
+    };
+    return Read{number("\"prompt_tokens\":"), number("\"cached_tokens\":")};
+  };
+  const int32_t ring = backend.arch().swa_ring, window = backend.arch().sliding_window;
+  const int32_t bare = ask("").prompt;  // what every branch shares, near enough
+  const auto letters = [](int32_t n) { return std::string(static_cast<std::size_t>(n), 'a'); };
+  const int32_t per_100 = ask(letters(200)).prompt - ask(letters(100)).prompt;
+  const auto of_tokens = [&](int32_t n) { return letters((n - bare) * 100 / per_100); };
+
+  const std::string middle = of_tokens(ring - 40);
+  const Read grown = ask(middle + of_tokens(bare + 250) + "z");
+  assert(grown.prompt - ring > bare - window);  // rows of the window before the opening's end are gone
+  const Read cut = ask(middle + "y");
+  assert(cut.cached > 0 && cut.prompt + 16 < ring);           // still whole where it was cut, and short again
+  assert(ask("What is the hour?").cached == 0);              // its opening is not
+  assert(ask("What is the hour now?").cached > 0);           // read again, it is
+  server.stop();
+  std::cout << "[PASS] test_a_page_remembers_how_long_it_was\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1723,6 +1783,7 @@ int main() {
   test_28_concurrent_mixed_batch_and_speculative(tok);
   test_prefix_cache_and_scope_fencing(tok);
   test_a_warm_page_meets_strangers(tok);
+  test_a_page_remembers_how_long_it_was(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
