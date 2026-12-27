@@ -9,7 +9,7 @@
 // With --answer N each row is a prompt only. The engine reads it once, answers by the serve's sampling rule
 // (temperature 1, min_p) and writes one file per row, so that any drafter can be replayed on it afterwards:
 //   walk_<row>.safetensors: ids I32 [L]; h BF16 [H, D], the trunk's hidden states of places h0..h0+H;
-//   topk_ids U32 / topk_probs F32 [A, K], the next-word odds after places p0..p0+A; metadata p0, h0, prompt_id
+//   topk_ids I32 / topk_probs F32 [A, K], the next-word odds after places p0..p0+A; metadata p0, h0, prompt_id
 
 #include <algorithm>
 #include <chrono>
@@ -231,7 +231,7 @@ bool answer_and_record(kps::keel::NemoChonkAqlEngine& engine, const kps::keel::T
   };
   add("ids", "I32", {static_cast<int64_t>(ids.size())}, to_bytes(ids));
   add("h", "BF16", {static_cast<int64_t>(h.size() / D), static_cast<int64_t>(D)}, to_bytes(h));
-  add("topk_ids", "U32", {A, top_k}, to_bytes(top_ids));
+  add("topk_ids", "I32", {A, top_k}, to_bytes(top_ids));
   add("topk_probs", "F32", {A, top_k}, to_bytes(top_probs));
   std::ostringstream meta;
   meta << "{\"format\":\"nemochonk_walk_v1\",\"p0\":\"" << p0 << "\",\"h0\":\"" << h0 << "\",\"prompt_id\":";
