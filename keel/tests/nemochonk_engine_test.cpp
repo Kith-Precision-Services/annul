@@ -52,8 +52,8 @@ float max_abs_diff_vec(const std::vector<float>& a, const std::vector<float>& b)
   assert(a.size() == b.size());
   float md = 0.0f;
   for (size_t i = 0; i < a.size(); ++i) {
-    const float d = std::fabs(a[i] - b[i]);
-    if (!(d <= md)) md = std::isnan(d) ? std::numeric_limits<float>::infinity() : d;
+    assert(std::isfinite(a[i]) && std::isfinite(b[i]));  // or NaN would count as near, and as far
+    md = std::max(md, std::fabs(a[i] - b[i]));
   }
   return md;
 }
@@ -108,6 +108,7 @@ constexpr float limit(float exact, float amd) { return kOnAmd ? amd : exact; }
 
 // The two roads name the same best word. On AMD the words may differ where their scores stand within `slack`.
 bool same_best_word(const std::vector<float>& scores, int32_t best, int32_t other, float slack) {
+  assert(best == best_word(scores));
   if (best == other) return true;
   return kOnAmd && scores[static_cast<size_t>(best)] - scores[static_cast<size_t>(other)] <= slack;
 }
@@ -1697,22 +1698,24 @@ void test_reading_many_words_repeats_itself(
 // last digits differ: there the words may part where the two best scores stand within `tie`, and are not compared after.
 bool same_words_or_a_tie(
     NemoChonkAqlEngine& eng, int32_t slot, const std::vector<int32_t>& prompt,
-    const std::vector<int32_t>& alone, const std::vector<int32_t>& together, float tie = 0.05f) {
+    const std::vector<int32_t>& alone, const std::vector<int32_t>& together, float tie = 0.02f) {
   assert(alone.size() == together.size());
   size_t at = 0;
   while (at < alone.size() && alone[at] == together[at]) ++at;
   if (at == alone.size()) return true;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   std::string err;
-  std::vector<int32_t> am, words = prompt;
+  std::vector<int32_t> am;
   std::vector<float> scores;
-  words.insert(words.end(), alone.begin(), alone.begin() + static_cast<std::ptrdiff_t>(at));
+  int32_t first = 0;
   eng.reset_slot(slot);
   eng.select_slot(slot);
-  for (int32_t w : words) {
-    const int32_t one[1] = {w};
+  assert(eng.prefill(prompt, first, &scores, /*warm_mtp=*/false, err));
+  for (size_t i = 0; i < at; ++i) {
+    const int32_t one[1] = {alone[i]};
     assert(eng.forward_trunk(one, 1, am, &scores, err));
   }
+  assert(alone[at] == best_word(scores));
   const float gap = scores[static_cast<size_t>(alone[at])] - scores[static_cast<size_t>(together[at])];
   std::printf("[INFO] caller %d parts at word %zu, where the two scores are %.4f apart\n", slot, at, gap);
   return std::fabs(gap) < tie;
