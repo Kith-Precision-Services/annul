@@ -15,7 +15,7 @@ Found and fixed on 2026-12-27.
 
 For the first three: every build of `main` from `ace447d` (2026-12-20) up to the fix.
 
-The fix is pull request #NNN. In a checkout, `git log --oneline | grep '#NNN'` prints a line if you have it. A program you
+The fix is pull request #254. In a checkout, `git log --oneline | grep '#254'` prints a line if you have it. A program you
 have already built does not show its commit: if you cannot tell when it was built, treat it as affected.
 
 ## What to do until you have updated
