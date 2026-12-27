@@ -26,34 +26,40 @@ enum class Fitq2CodeId : uint8_t {
   T2 = 0,
   T2P5 = 1,
   T3 = 2,
-  T3P5 = 3,
+  T3P5 = 3,  // also FITQ 2.0 fq3p5: the same formula, centre and unit
   T1P5 = 4,
+  Fq5 = 5,   // FITQ 2.0 fq5: Q3 + 3 fine bits
+  Fq6 = 6,   // FITQ 2.0 fq6: Q4 + 4 fine bits
 };
 
 struct Fitq2TensorHeader {
   char magic[4];         // "FTQ2"
-  uint8_t code_id;       // 0=t2, 1=t2p5, 2=t3, 3=t3p5, 4=t1p5
+  uint8_t code_id;       // 0=t2, 1=t2p5, 2=t3, 3=t3p5 (= fq3p5), 4=t1p5, 5=fq5, 6=fq6
   uint8_t kS;            // 8, 10, 12, 14, 6
   uint8_t L;             // 32, 32, 32, 24, 24
-  uint8_t flags;         // bit 0: has_suh_had128
+  uint8_t flags;         // bit 0: has_suh_had128 (input side), bit 1: has_svh_had128 (output side)
   uint32_t rows;         // output dim N (multiple of 16)
   uint32_t cols;         // input dim K (multiple of 16; multiple of 128 when has_suh_had128)
   uint32_t tile_words;   // uint32 words per 16x16 tile: 16 (t2), 20 (t2p5), 24 (t3), 28 (t3p5), 12 (t1p5)
-  uint32_t reserved;     // 0
+  uint32_t out_remap;    // 0, or (groups << 16 | inner): see fitq2_remap_row
   float unit_f32;        // canonical FITQ unit
   float centre_f32;      // canonical FITQ centre (32347/256 for SyAv, 21.0 for t3p5, 15.0 for t1p5)
 };
 static_assert(sizeof(Fitq2TensorHeader) == 32u, "Fitq2TensorHeader must be 32 bytes");
 
 constexpr uint8_t kFitq2FlagHasSuhHad128 = 1u;
+constexpr uint8_t kFitq2FlagHasSvhHad128 = 2u;
 
 // Canonical FITQ 1.0 constants (SyAv K_T2 for t2/t2p5/t3; Q2 split-trellis K0 for t3p5/t1p5).
 constexpr uint32_t kSyAvK[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
 constexpr uint32_t kSplitK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+constexpr uint32_t kSplitK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 constexpr float kSyAvCentre = 32347.0f / 256.0f;           // 126.35546875f
 constexpr float kSyAvBiasI8 = 128.0f - kSyAvCentre;        // +1.64453125f
 constexpr float kSplitT3P5Centre = 21.0f;
 constexpr float kSplitT1P5Centre = 15.0f;
+constexpr float kFq5Centre = 114.5f;
+constexpr float kFq6Centre = 120.0f;
 constexpr float kUnitT2P5 = 0.020539404824376106f;         // 0x3CA84241
 constexpr float kUnitT3 = 0.02089974470436573f;            // 0x3CAB35F1
 constexpr float kUnitT3P5 = 0.14546477794647217f;          // 0x3E14F4B8
@@ -66,6 +72,8 @@ inline constexpr uint32_t expected_tile_words(uint8_t code_id) noexcept {
     case 2: return 24u;  // t3:   64 * 12 / 32
     case 3: return 28u;  // t3p5: 12 coarse + 16 fine
     case 4: return 12u;  // t1p5: 12 coarse + 0 fine
+    case 5: return 40u;  // fq5:  16 coarse + 24 fine
+    case 6: return 48u;  // fq6:  16 coarse + 32 fine
     default: return 0u;
   }
 }
@@ -77,6 +85,8 @@ inline constexpr uint8_t expected_ks(uint8_t code_id) noexcept {
     case 2: return 12u;
     case 3: return 14u;
     case 4: return 6u;
+    case 5: return 20u;
+    case 6: return 24u;
     default: return 0u;
   }
 }
@@ -92,10 +102,26 @@ struct Fitq2BlobLayout {
   size_t scales_bytes = 0u;
   size_t suh_off = 0u;
   size_t suh_bytes = 0u;
+  size_t svh_off = 0u;
+  size_t svh_bytes = 0u;
   size_t total_bytes = 0u;
 };
 
-inline bool parse_fitq2_header(
+// Row order of a projection whose rows are stored [heads][groups][inner] and wanted as
+// [groups][heads][inner]. It has to follow the un-rotation: a Hadamard block of 128 rows spans
+// more than one group when inner < 128.
+inline constexpr uint32_t fitq2_remap_row(uint32_t row, uint32_t rows, uint32_t out_remap) noexcept {
+  const uint32_t groups = out_remap >> 16u;
+  const uint32_t inner = out_remap & 0xFFFFu;
+  if (groups <= 1u || inner == 0u) return row;
+  const uint32_t heads = rows / (groups * inner);
+  const uint32_t unit = row / inner;
+  return ((unit % groups) * heads + unit / groups) * inner + row % inner;
+}
+
+// Reads every form, the two-sided FITQ 2.0 one included. A caller that does not apply the output
+// rotation must use parse_fitq2_header, which refuses it.
+inline bool parse_fitq2_header_any(
     const uint8_t* data,
     size_t nbytes,
     Fitq2TensorHeader& hdr,
@@ -105,13 +131,22 @@ inline bool parse_fitq2_header(
   if (hdr.magic[0] != 'F' || hdr.magic[1] != 'T' || hdr.magic[2] != 'Q' || hdr.magic[3] != '2') {
     return false;
   }
-  if (hdr.code_id > 4u) return false;
+  if (hdr.code_id > 6u) return false;
+  if ((hdr.flags & ~(kFitq2FlagHasSuhHad128 | kFitq2FlagHasSvhHad128)) != 0u) return false;
   if (hdr.kS != expected_ks(hdr.code_id) || hdr.L != expected_L(hdr.code_id)) return false;
   if (hdr.tile_words != expected_tile_words(hdr.code_id)) return false;
   if (hdr.rows == 0u || hdr.cols == 0u || (hdr.rows & 15u) != 0u || (hdr.cols & 15u) != 0u) {
     return false;
   }
   if ((hdr.flags & kFitq2FlagHasSuhHad128) != 0u && (hdr.cols & 127u) != 0u) return false;
+  if ((hdr.flags & kFitq2FlagHasSvhHad128) != 0u && (hdr.rows & 127u) != 0u) return false;
+  if (hdr.out_remap != 0u) {
+    const uint32_t groups = hdr.out_remap >> 16u;
+    const uint32_t inner = hdr.out_remap & 0xFFFFu;
+    if (groups == 0u || inner < 4u || (inner & 3u) != 0u || (hdr.rows % (groups * inner)) != 0u) {
+      return false;
+    }
+  }
 
   const size_t tr = static_cast<size_t>(hdr.rows >> 4);
   const size_t tc = static_cast<size_t>(hdr.cols >> 4);
@@ -121,8 +156,20 @@ inline bool parse_fitq2_header(
   lay.scales_bytes = static_cast<size_t>(hdr.rows) * sizeof(float);
   lay.suh_off = lay.scales_off + lay.scales_bytes;
   lay.suh_bytes = ((hdr.flags & kFitq2FlagHasSuhHad128) != 0u) ? (static_cast<size_t>(hdr.cols) >> 3) : 0u;
-  lay.total_bytes = lay.suh_off + lay.suh_bytes;
+  lay.svh_off = lay.suh_off + lay.suh_bytes;
+  lay.svh_bytes = ((hdr.flags & kFitq2FlagHasSvhHad128) != 0u) ? (static_cast<size_t>(hdr.rows) >> 3) : 0u;
+  lay.total_bytes = lay.svh_off + lay.svh_bytes;
   return nbytes >= lay.total_bytes;
+}
+
+// One-sided codes only: what every reader without an output rotation can serve truthfully.
+inline bool parse_fitq2_header(
+    const uint8_t* data,
+    size_t nbytes,
+    Fitq2TensorHeader& hdr,
+    Fitq2BlobLayout& lay) noexcept {
+  return parse_fitq2_header_any(data, nbytes, hdr, lay) && hdr.code_id <= 4u && hdr.out_remap == 0u &&
+         (hdr.flags & kFitq2FlagHasSvhHad128) == 0u;
 }
 
 // Pure-CPU bit-exact reference decoders (exact mirror of fitq/format/header.py & pmvit.py).
@@ -155,12 +202,59 @@ inline uint32_t decode_t3p5_word_host(uint32_t x_c24, uint32_t fine_w, uint32_t 
   return c + (f << 2u);
 }
 
+// FITQ 2.0 fq5 / fq6: 8 coarse bits a step, so the 32-bit window ends on a byte.
+inline uint32_t fq56_state_host(const uint32_t* tile_words, uint32_t r, uint32_t p) noexcept {
+  const uint32_t hi = tile_words[(r + 15u) & 15u];
+  const uint32_t lo = tile_words[r];
+  return (p == 3u) ? lo : ((hi << (8u * (p + 1u))) | (lo >> (24u - 8u * p)));
+}
+
+inline uint32_t decode_fq5_word_host(const uint32_t* tile_words, uint32_t r, uint32_t p) noexcept {
+  const uint32_t s = fq56_state_host(tile_words, r, p);
+  const uint32_t A = s * kSplitK0[p];
+  const uint32_t B = s * kSplitK1[p];
+  const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+  const uint32_t* u = tile_words + 16u + 3u * (r >> 1u);
+  uint32_t f = 0u;
+  switch (((r & 1u) << 2u) | p) {
+    case 0u: f = u[0] & 0x07070707u; break;
+    case 1u: f = (u[0] >> 3u) & 0x07070707u; break;
+    case 2u: f = u[1] & 0x07070707u; break;
+    case 3u: f = (u[1] >> 3u) & 0x07070707u; break;
+    case 4u: f = u[2] & 0x07070707u; break;
+    case 5u: f = (u[2] >> 3u) & 0x07070707u; break;
+    case 6u: f = ((u[0] >> 6u) & 0x03030303u) | ((u[1] >> 4u) & 0x04040404u); break;
+    default: f = ((u[1] >> 7u) & 0x01010101u) | ((u[2] >> 5u) & 0x06060606u); break;
+  }
+  return (c << 2u) + f * 7u;
+}
+
+inline uint32_t decode_fq6_word_host(const uint32_t* tile_words, uint32_t r, uint32_t p) noexcept {
+  const uint32_t s = fq56_state_host(tile_words, r, p);
+  const uint32_t A = s * kSplitK0[p];
+  const uint32_t B = s * kSplitK1[p];
+  const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu) +
+                     (B & 0x0F0F0F0Fu) + ((B >> 4u) & 0x0F0F0F0Fu);
+  const uint32_t f = (tile_words[16u + 2u * r + (p >> 1u)] >> (4u * (p & 1u))) & 0x0F0F0F0Fu;
+  return c * 3u + (f << 2u);
+}
+
 // Decode a single 16x16 FITQ2 tile into row-major signed int8_t[16][16]
-// (q_u8 - 128 for SyAv; q_u8 - 21 for t3p5; q_u8 - 15 for t1p5).
+// (q_u8 - 128 for SyAv, fq5 and fq6; q_u8 - 21 for t3p5; q_u8 - 15 for t1p5).
 inline void decode_tile_i8_host(
     uint8_t code_id,
     const uint32_t* tile_words,
     int8_t out_16x16[256]) noexcept {
+  if (code_id >= 5u) {
+    for (uint32_t r = 0u; r < 16u; ++r) {
+      for (uint32_t p = 0u; p < 4u; ++p) {
+        const uint32_t i8x4 = ((code_id == 5u) ? decode_fq5_word_host(tile_words, r, p)
+                                               : decode_fq6_word_host(tile_words, r, p)) ^ 0x80808080u;
+        std::memcpy(&out_16x16[r * 16u + p * 4u], &i8x4, 4u);
+      }
+    }
+    return;
+  }
   if (code_id == 3u || code_id == 4u) {
     const uint32_t* wc = tile_words;
     const uint32_t* wf = (code_id == 3u) ? (tile_words + 12u) : nullptr;

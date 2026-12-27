@@ -632,7 +632,7 @@ inline std::vector<uint8_t> make_ftq2_blob(
   hdr.tile_words = tw;
   hdr.unit_f32 = unit;
   hdr.centre_f32 = centre;
-  hdr.reserved = 0u;
+  hdr.out_remap = 0u;
 
   const size_t tiles_bytes = static_cast<size_t>(tr) * tc * tw * 4u;
   const size_t scales_off = (sizeof(hdr) + tiles_bytes + 31u) & ~size_t{31u};

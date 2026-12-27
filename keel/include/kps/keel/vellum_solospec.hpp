@@ -871,6 +871,7 @@ enum class SafetensorsDtype : uint8_t {
   I64 = 7,
   F64 = 8,
   Q8_0 = 9,
+  U32 = 10,
   Unknown = 255,
 };
 
@@ -882,6 +883,7 @@ enum class SafetensorsDtype : uint8_t {
   if (s == "U8") return SafetensorsDtype::U8;
   if (s == "I16") return SafetensorsDtype::I16;
   if (s == "I32") return SafetensorsDtype::I32;
+  if (s == "U32") return SafetensorsDtype::U32;
   if (s == "I64") return SafetensorsDtype::I64;
   if (s == "F64") return SafetensorsDtype::F64;
   if (s == "Q8_0") return SafetensorsDtype::Q8_0;
@@ -899,6 +901,7 @@ enum class SafetensorsDtype : uint8_t {
       return 2;
     case SafetensorsDtype::F32:
     case SafetensorsDtype::I32:
+    case SafetensorsDtype::U32:
       return 4;
     case SafetensorsDtype::I64:
     case SafetensorsDtype::F64:

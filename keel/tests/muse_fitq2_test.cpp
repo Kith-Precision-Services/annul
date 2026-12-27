@@ -64,7 +64,7 @@ void test_header_parse_and_reject() {
   h.rows = 32u;
   h.cols = 128u;
   h.tile_words = 24u;
-  h.reserved = 0u;
+  h.out_remap = 0u;
   h.unit_f32 = kUnitT3;
   h.centre_f32 = kSyAvCentre;
 
@@ -105,7 +105,7 @@ void test_header_parse_and_reject() {
   h4.rows = 32u;
   h4.cols = 128u;
   h4.tile_words = 12u;
-  h4.reserved = 0u;
+  h4.out_remap = 0u;
   h4.unit_f32 = kUnitT1P5;
   h4.centre_f32 = kSplitT1P5Centre;
   const size_t tiles4_b = 2u * 8u * 12u * 4u;  // 768 (32B aligned)

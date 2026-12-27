@@ -529,6 +529,17 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_engine_test)
     target_compile_definitions(annul_nemochonk_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
+
+  # FITQ 2.0 folders (two-sided fq3p5 / fq5 / fq6), beside the CPU reference engine
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    annul_add_vellum_test(annul_nemochonk_fitq_folder_test
+      "keel/tests/nemochonk_fitq_folder_test.cpp")
+    if(TARGET annul_nemochonk_fitq_folder_test)
+      target_sources(annul_nemochonk_fitq_folder_test PRIVATE
+        "${ANNUL_REPO_ROOT}/keel/tests/nemochonk_fitq_host_walk.cpp")
+      target_compile_definitions(annul_nemochonk_fitq_folder_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
+  endif()
   # Muse Glimmer 1.5 clean-room SWA+Full GQA-16 + MXFP4 + Elastic Multi-Slot test
   annul_add_vellum_test(annul_muse_engine_test
     "keel/tests/muse_engine_test.cpp")

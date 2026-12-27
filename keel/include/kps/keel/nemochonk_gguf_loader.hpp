@@ -55,7 +55,7 @@ inline bool parse_ftq2_dims(
   if (!is_ftq2_tensor(tv)) return false;
   muse_fitq2::Fitq2TensorHeader hdr{};
   muse_fitq2::Fitq2BlobLayout lay{};
-  if (!muse_fitq2::parse_fitq2_header(tv.data, tv.n_bytes, hdr, lay)) return false;
+  if (!muse_fitq2::parse_fitq2_header_any(tv.data, tv.n_bytes, hdr, lay)) return false;
   out_rows = hdr.rows;
   out_cols = hdr.cols;
   if (out_code_id) *out_code_id = hdr.code_id;
@@ -75,19 +75,24 @@ inline int32_t matrix_cols_ne0(const GgufTensorView& tv) noexcept {
   return static_cast<int32_t>(tv.ne[0]);
 }
 
+// FM2E version 1 rotates the input side only; version 2 rotates both sides (each expert's blob ends
+// with its output signs). A caller that cannot apply the output rotation leaves out_two_sided null,
+// and version 2 is refused.
 inline bool parse_fm2e_dims(
     const GgufTensorView& tv,
     uint32_t& n_experts,
     uint32_t& max_rows,
     uint32_t& max_cols,
     bool is_w1,
-    uint8_t* out_uniform_code_id = nullptr) noexcept {
+    uint8_t* out_uniform_code_id = nullptr,
+    bool* out_two_sided = nullptr) noexcept {
   if (out_uniform_code_id) *out_uniform_code_id = 0xFFu;
   if (!is_fm2e_tensor(tv)) return false;
   uint32_t ver = 0;
   std::memcpy(&ver, tv.data + 4, 4);
   std::memcpy(&n_experts, tv.data + 8, 4);
-  if (ver != 1u || n_experts == 0u ||
+  if (out_two_sided) *out_two_sided = (ver == 2u);
+  if ((ver != 1u && !(ver == 2u && out_two_sided)) || n_experts == 0u ||
       static_cast<uint64_t>(n_experts) > (tv.n_bytes - 16u) / 32u) {
     return false;
   }
@@ -109,7 +114,9 @@ inline bool parse_fm2e_dims(
     const uint64_t tiles_bytes =
         static_cast<uint64_t>(ent.rows >> 4u) * static_cast<uint64_t>(ent.cols >> 4u) * tw * 4u;
     const uint64_t scales_off = (32u + tiles_bytes + 31u) & ~static_cast<uint64_t>(31u);
-    const uint64_t min_len = scales_off + static_cast<uint64_t>(ent.rows) * 4u;
+    const uint64_t signs_len = (ver == 2u) ? ((static_cast<uint64_t>(ent.cols) + ent.rows) >> 3u) : 0u;
+    if (ver == 2u && (ent.rows & 127u) != 0u) return false;
+    const uint64_t min_len = scales_off + static_cast<uint64_t>(ent.rows) * 4u + signs_len;
     if (scales_off < 32u || min_len < scales_off || static_cast<uint64_t>(ent.byte_len) < min_len) {
       return false;
     }
@@ -172,6 +179,7 @@ struct NemoChonkBlockWeights {
   bool has_dense_ffn = false;
   bool has_moe = false;
   bool is_fitq2_moe = false;
+  bool fitq2_two_sided = false;  // experts rotated on both sides (FM2E version 2)
   bool has_wide_residual = false;
   bool has_shortcut_moe = false;
 
@@ -248,7 +256,10 @@ struct NemoChonkModelWeights {
 
 class NemoChonkGgufLoader {
  public:
-  static NemoChonkModelWeights bind(const HearthGgufBundle& bundle) {
+  // Bundle: HearthGgufBundle, or anything that answers primary(), shard_count() and find_tensor()
+  // the same way (NemoChonkFitqFolder).
+  template <class Bundle>
+  static NemoChonkModelWeights bind(const Bundle& bundle) {
     const auto& doc = bundle.primary();
     const std::string arch_name(doc.kv_string("general.architecture").value_or("nemochonk"));
     if (arch_name != "nemochonk") {
@@ -444,10 +455,13 @@ class NemoChonkGgufLoader {
           blk.is_fitq2_moe = true;
           uint32_t ne_up = 0, mr_up = 0, mc_up = 0;
           uint32_t ne_dn = 0, mr_dn = 0, mc_dn = 0;
-          if (!parse_fm2e_dims(blk.ffn_up_exps, ne_up, mr_up, mc_up, /*is_w1=*/true) ||
-              !parse_fm2e_dims(blk.ffn_down_exps, ne_dn, mr_dn, mc_dn, /*is_w1=*/false)) {
+          bool two_up = false, two_dn = false;
+          if (!parse_fm2e_dims(blk.ffn_up_exps, ne_up, mr_up, mc_up, /*is_w1=*/true, nullptr, &two_up) ||
+              !parse_fm2e_dims(blk.ffn_down_exps, ne_dn, mr_dn, mc_dn, /*is_w1=*/false, nullptr, &two_dn) ||
+              two_up != two_dn) {
             throw std::runtime_error("Invalid FM2E FITQ2 MoE header at block " + std::to_string(b));
           }
+          blk.fitq2_two_sided = two_up;
           if (ne_up != ne_dn || static_cast<int32_t>(ne_up) != a.n_experts || mc_up != mr_dn) {
             throw std::runtime_error("FM2E FITQ2 MoE shape/expert mismatch at block " + std::to_string(b));
           }

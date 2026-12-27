@@ -5459,7 +5459,16 @@ struct NcmFm2eEntry {
 };
 
 inline uint ncm_fitq2_expected_tw(uint code_id) {
-  return (code_id == 0u) ? 16u : ((code_id == 1u) ? 20u : ((code_id == 2u) ? 24u : 28u));
+  return (code_id == 0u) ? 16u : ((code_id == 1u) ? 20u : ((code_id == 2u) ? 24u :
+         ((code_id == 5u) ? 40u : ((code_id == 6u) ? 48u : 28u))));
+}
+
+// What the signed bytes of ncm_fitq2_decode_* still lack of (q - centre).
+inline float ncm_fitq2_bias(uint code_id) {
+  return (code_id == 3u) ? 0.0f
+       : (code_id == 5u) ? (128.0f - 114.5f)
+       : (code_id == 6u) ? (128.0f - 120.0f)
+                         : (128.0f - 32347.0f / 256.0f);
 }
 
 inline uint ncm_fitq2_ring_u32(device const uint* words, uint W, uint start_bit) {
@@ -5471,6 +5480,7 @@ inline uint ncm_fitq2_ring_u32(device const uint* words, uint W, uint start_bit)
 }
 
 constant uint kNcmFitq2K0[4]   = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+constant uint kNcmFitq2K1[4]   = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 constant uint kNcmFitq2SyAv[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
 
 inline char4 ncm_fitq2_t3p5_step_i8x4(uint x_c, uint fw, uint p) {
@@ -5618,6 +5628,80 @@ inline void ncm_fitq2_decode_row_t3(
   w3 = ncm_fitq2_syav_step_i8x4(st3, 3u);
 }
 
+// FITQ 2.0 fq5 / fq6 rows: 8 coarse bits a step, so each 32-bit window ends on a byte of word r.
+inline uint4 ncm_fitq2_fq56_states(device const uint* twp, uint r) {
+  const uint hi = twp[(r + 15u) & 15u];
+  const uint lo = twp[r];
+  return uint4((hi << 8u) | (lo >> 24u), (hi << 16u) | (lo >> 16u), (hi << 24u) | (lo >> 8u), lo);
+}
+
+inline uint4 ncm_fitq2_nibble_sum(uint4 v) {
+  return (v & 0x0F0F0F0Fu) + ((v >> 4u) & 0x0F0F0F0Fu);
+}
+
+inline void ncm_fitq2_decode_row_fq5(
+    device const uint* twp, uint r,
+    thread char4& w0, thread char4& w1, thread char4& w2, thread char4& w3) {
+  const uint4 st = ncm_fitq2_fq56_states(twp, r);
+  const uint4 A = st * uint4(kNcmFitq2K0[0], kNcmFitq2K0[1], kNcmFitq2K0[2], kNcmFitq2K0[3]);
+  const uint4 B = st * uint4(kNcmFitq2K1[0], kNcmFitq2K1[1], kNcmFitq2K1[2], kNcmFitq2K1[3]);
+  const uint4 c = ncm_fitq2_nibble_sum(A) + (B & 0x0F0F0F0Fu);
+  device const uint* u = twp + 16u + 3u * (r >> 1u);
+  uint4 f;
+  if ((r & 1u) == 0u) {
+    const uint u0 = u[0], u1 = u[1];
+    f = uint4(u0, u0 >> 3u, u1, u1 >> 3u) & 0x07070707u;
+  } else {
+    const uint u0 = u[0], u1 = u[1], u2 = u[2];
+    f = uint4(u2 & 0x07070707u, (u2 >> 3u) & 0x07070707u,
+              ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u),
+              ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u));
+  }
+  const uint4 q = ((c << 2u) + (f << 3u) - f) ^ 0x80808080u;
+  w0 = as_type<char4>(q.x); w1 = as_type<char4>(q.y);
+  w2 = as_type<char4>(q.z); w3 = as_type<char4>(q.w);
+}
+
+inline void ncm_fitq2_decode_row_fq6(
+    device const uint* twp, uint r,
+    thread char4& w0, thread char4& w1, thread char4& w2, thread char4& w3) {
+  const uint4 st = ncm_fitq2_fq56_states(twp, r);
+  const uint4 A = st * uint4(kNcmFitq2K0[0], kNcmFitq2K0[1], kNcmFitq2K0[2], kNcmFitq2K0[3]);
+  const uint4 B = st * uint4(kNcmFitq2K1[0], kNcmFitq2K1[1], kNcmFitq2K1[2], kNcmFitq2K1[3]);
+  const uint4 c = ncm_fitq2_nibble_sum(A) + ncm_fitq2_nibble_sum(B);
+  const uint f0 = twp[16u + 2u * r], f1 = twp[17u + 2u * r];
+  const uint4 f = uint4(f0, f0 >> 4u, f1, f1 >> 4u) & 0x0F0F0F0Fu;
+  const uint4 q = (c * 3u + (f << 2u)) ^ 0x80808080u;
+  w0 = as_type<char4>(q.x); w1 = as_type<char4>(q.y);
+  w2 = as_type<char4>(q.z); w3 = as_type<char4>(q.w);
+}
+
+// One row of 16 weights in any code, as signed bytes (see ncm_fitq2_bias).
+inline void ncm_fitq2_decode_row(
+    device const uint* twp, uint r, uint code_id,
+    thread char4& w0, thread char4& w1, thread char4& w2, thread char4& w3) {
+  if (code_id == 5u) {
+    ncm_fitq2_decode_row_fq5(twp, r, w0, w1, w2, w3);
+  } else if (code_id == 6u) {
+    ncm_fitq2_decode_row_fq6(twp, r, w0, w1, w2, w3);
+  } else if (code_id == 3u) {
+    ncm_fitq2_decode_row_t3p5(twp, r, w0, w1, w2, w3);
+  } else if (code_id == 2u) {
+    ncm_fitq2_decode_row_t3(twp, r, w0, w1, w2, w3);
+  } else {
+    w0 = ncm_fitq2_decode_step_i8x4(twp, r, 0u, code_id);
+    w1 = ncm_fitq2_decode_step_i8x4(twp, r, 1u, code_id);
+    w2 = ncm_fitq2_decode_step_i8x4(twp, r, 2u, code_id);
+    w3 = ncm_fitq2_decode_step_i8x4(twp, r, 3u, code_id);
+  }
+}
+
+// Flips each of 4 values whose sign bit (LSB first from element c0) is set.
+inline float4 ncm_fitq2_flip4(float4 v, device const uchar* bits, uint c0) {
+  const uint b = (uint(bits[c0 >> 3u]) >> (c0 & 7u)) & 0xFu;
+  return select(v, -v, bool4((b & 1u) != 0u, (b & 2u) != 0u, (b & 4u) != 0u, (b & 8u) != 0u));
+}
+
 inline float ncm_fitq2_dot16_h4(
     char4 w0, char4 w1, char4 w2, char4 w3,
     half4 x0, half4 x1, half4 x2, half4 x3) {
@@ -5736,7 +5820,13 @@ struct NcmFitq2MoeW1Args {
   int                 max_N;
   int                 K;           // 768 (multiple of 128)
   float               clamp_scale;
+  int                 raw_out;     // 1 = leave the rotated output for k_ncm_fitq2_moe_mid
 };
+
+// W1's value at one row: activated, or as it is when an output rotation still has to be undone.
+inline half ncm_fitq2_w1_out(float y, int raw_out, float clamp_scale, float inv_c) {
+  return raw_out ? half(y) : half(ncm_clamped_relu2(y, clamp_scale, inv_c));
+}
 
 // Decode Zero-LDS FITQ2 MoE W1 + CReLU2 + dead-neuron skip (2 row-tiles = 32 rows/TG, 100% lane util).
 // Grid: (ceil(max_N / 32), top_k, M), Block: 128 (4 simdgroups).
@@ -5772,7 +5862,7 @@ kernel void k_ncm_fitq2_moe_w1_crelu2(
   const ulong scales_off  = (32ul + tiles_bytes + 31ul) & ~31ul;
   device const uint*  tiles = (device const uint*)(ftq + 32u);
   device const float* s_eff = (device const float*)(ftq + scales_off);
-  const float bias_i8 = (code_id == 3u) ? 0.0f : (128.0f - 32347.0f / 256.0f);
+  const float bias_i8 = ncm_fitq2_bias(code_id);
 
   if (a.K > 1024) return;
   // Cache pre-rotated X_rot [K] in SRAM (1.5 KiB for K=768) once per TG -> 1 single barrier.
@@ -5862,7 +5952,7 @@ kernel void k_ncm_fitq2_moe_w1_crelu2(
     const uint row0 = uint(r0) + lr;
     if (row0 < uint(a.max_N)) {
       if (row0 < ent.live_dim) {
-        dst[row0] = half(ncm_clamped_relu2((acc0 + xsum_b) * s_eff[row0], a.clamp_scale, inv_c));
+        dst[row0] = ncm_fitq2_w1_out((acc0 + xsum_b) * s_eff[row0], a.raw_out, a.clamp_scale, inv_c);
       } else {
         dst[row0] = 0.0h;
       }
@@ -5870,7 +5960,7 @@ kernel void k_ncm_fitq2_moe_w1_crelu2(
     const uint row1 = uint(r0 + 16) + lr;
     if (row1 < uint(a.max_N)) {
       if (has_rt1 && row1 < ent.live_dim) {
-        dst[row1] = half(ncm_clamped_relu2((acc1 + xsum_b) * s_eff[row1], a.clamp_scale, inv_c));
+        dst[row1] = ncm_fitq2_w1_out((acc1 + xsum_b) * s_eff[row1], a.raw_out, a.clamp_scale, inv_c);
       } else {
         dst[row1] = 0.0h;
       }
@@ -5918,7 +6008,7 @@ kernel void k_ncm_fitq2_moe_w2_accum(
   const ulong scales_off  = (32ul + tiles_bytes + 31ul) & ~31ul;
   device const uint*  tiles = (device const uint*)(ftq + 32u);
   device const float* s_eff = (device const float*)(ftq + scales_off);
-  const float bias_i8 = (code_id == 3u) ? 0.0f : (128.0f - 32347.0f / 256.0f);
+  const float bias_i8 = ncm_fitq2_bias(code_id);
 
   device const half* xk = a.X_rot + pair_idx * ulong(a.max_K);
   device const uint* row_base = tiles + ulong(r_tile) * ulong(tc) * ulong(tw);
@@ -5994,6 +6084,7 @@ struct NcmFitq2MoeGroupedArgs {
   int                 N_stride;
   int                 K_stride;
   float               clamp_scale; // > 0 => W1 + CReLU2 + live_dim mask; <= 0 => W2 * g_w
+  int                 raw_out;     // W1 only: see NcmFitq2MoeW1Args
 };
 
 // Persistent-register AMX `simdgroup_half8x8` Grouped MoE for BOTH W1 and W2!
@@ -6038,7 +6129,7 @@ kernel void k_ncm_fitq2_moe_grouped(
   const ulong scales_off  = (32ul + tiles_bytes + 31ul) & ~31ul;
   device const uint*  tiles = (device const uint*)(ftq + 32u);
   device const float* s_eff = (device const float*)(ftq + scales_off);
-  const float bias_i8 = (code_id == 3u) ? 0.0f : (128.0f - 32347.0f / 256.0f);
+  const float bias_i8 = ncm_fitq2_bias(code_id);
   const float inv_c = is_w1 ? (1.0f / a.clamp_scale) : 0.0f;
 
   // 9,216 B aliased SRAM: during K-loop holds sX[64*36] + sW[64*36]; in epilogue holds sC[8*256].
@@ -6181,7 +6272,7 @@ kernel void k_ncm_fitq2_moe_grouped(
             const float y = (sC_sg[lr * 32 + int(lane)] + s_xs[r]) * se;
             if (is_w1) {
               a.act_out[pidx * ulong(a.N_stride) + ulong(gn_o)] =
-                  (gn_o < ent.live_dim) ? half(ncm_clamped_relu2(y, a.clamp_scale, inv_c)) : 0.0h;
+                  (gn_o < ent.live_dim) ? ncm_fitq2_w1_out(y, a.raw_out, a.clamp_scale, inv_c) : 0.0h;
             } else {
               a.lat_partial[pidx * ulong(a.N_stride) + ulong(gn_o)] = y * s_w[r];
             }
@@ -6191,6 +6282,105 @@ kernel void k_ncm_fitq2_moe_grouped(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Where an FM2E expert's sign vectors lie: input signs after the row scales, output signs after them.
+inline device const uchar* ncm_fm2e_in_signs(device const uchar* blob, NcmFm2eEntry ent) {
+  const ulong tiles_bytes =
+      ulong(ent.rows >> 4u) * ulong(ent.cols >> 4u) * ulong(ncm_fitq2_expected_tw(uint(ent.code_id))) * 4ul;
+  return blob + ent.byte_offset + ((32ul + tiles_bytes + 31ul) & ~31ul) + ulong(ent.rows) * 4ul;
+}
+inline device const uchar* ncm_fm2e_out_signs(device const uchar* blob, NcmFm2eEntry ent) {
+  return ncm_fm2e_in_signs(blob, ent) + (ent.cols >> 3u);
+}
+
+struct NcmFitq2MoeMidArgs {
+  device const uchar* w1_blob;
+  device const uchar* w2_blob;
+  device const half*  Z;          // [M, top_k, stride] W1's rotated output
+  device const int*   topk_ids;   // [M, top_k]
+  device half*        X_rot_out;  // [M, top_k, stride] W2's rotated input
+  device float*       X_sum_out;  // [M, top_k]
+  int                 M;
+  int                 top_k;
+  int                 stride;
+  float               clamp_scale;
+};
+
+// Between the two halves of a two-sided expert: undo W1's output rotation, activate, and rotate
+// into W2's input basis. Grid: (top_k, M, 1), Block: 256 (8 simdgroups).
+kernel void k_ncm_fitq2_moe_mid(
+    constant NcmFitq2MoeMidArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int slot_k = int(tgid.x);
+  const int m = int(tgid.y);
+  if (m >= a.M || slot_k >= a.top_k) return;
+  const ulong pair_idx = ulong(m) * ulong(a.top_k) + ulong(slot_k);
+  const int eid = a.topk_ids[pair_idx];
+  const NcmFm2eEntry e1 = ((device const NcmFm2eEntry*)(a.w1_blob + 16u))[eid];
+  const NcmFm2eEntry e2 = ((device const NcmFm2eEntry*)(a.w2_blob + 16u))[eid];
+  device const uchar* out_signs = ncm_fm2e_out_signs(a.w1_blob, e1);
+  device const uchar* in_signs = ncm_fm2e_in_signs(a.w2_blob, e2);
+  device const half* z = a.Z + pair_idx * ulong(a.stride);
+  device half* dst = a.X_rot_out + pair_idx * ulong(a.stride);
+  const float inv_c = 1.0f / a.clamp_scale;
+
+  float sg_sum = 0.0f;
+  for (uint sb = sg; sb < (e1.rows >> 7u); sb += 8u) {
+    const uint c0 = sb * 128u + lane * 4u;
+    float4 v = float4(*((device const half4*)(z + c0)));
+    ncm_fitq2_had128_sg(v, lane);
+    v = ncm_fitq2_flip4(v, out_signs, c0);
+    v = float4(ncm_clamped_relu2(v.x, a.clamp_scale, inv_c), ncm_clamped_relu2(v.y, a.clamp_scale, inv_c),
+               ncm_clamped_relu2(v.z, a.clamp_scale, inv_c), ncm_clamped_relu2(v.w, a.clamp_scale, inv_c));
+    v = ncm_fitq2_flip4(v, in_signs, c0);
+    ncm_fitq2_had128_sg(v, lane);
+    *((device half4*)(dst + c0)) = half4(v);
+    sg_sum += simd_sum((v.x + v.y) + (v.z + v.w));
+  }
+
+  threadgroup float s_sums[8];
+  if (lane == 0u) s_sums[sg] = sg_sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float total = 0.0f;
+    for (int i = 0; i < 8; ++i) total += s_sums[i];
+    a.X_sum_out[pair_idx] = total;
+  }
+}
+
+struct NcmFitq2MoeUnrotArgs {
+  device const uchar* w2_blob;
+  device const int*   topk_ids;     // [M, top_k]
+  device float*       lat_partial;  // [M, top_k, N], in place
+  int                 M;
+  int                 top_k;
+  int                 N;
+};
+
+// Undo each routed expert's own output rotation before the experts are summed.
+// Grid: (top_k, M, 1), Block: 256 (8 simdgroups).
+kernel void k_ncm_fitq2_moe_unrot(
+    constant NcmFitq2MoeUnrotArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int slot_k = int(tgid.x);
+  const int m = int(tgid.y);
+  if (m >= a.M || slot_k >= a.top_k) return;
+  const ulong pair_idx = ulong(m) * ulong(a.top_k) + ulong(slot_k);
+  const NcmFm2eEntry ent = ((device const NcmFm2eEntry*)(a.w2_blob + 16u))[a.topk_ids[pair_idx]];
+  device const uchar* out_signs = ncm_fm2e_out_signs(a.w2_blob, ent);
+  device float* y = a.lat_partial + pair_idx * ulong(a.N);
+  for (uint sb = sg; sb < (ent.rows >> 7u); sb += 8u) {
+    const uint c0 = sb * 128u + lane * 4u;
+    float4 v = *((device const float4*)(y + c0));
+    ncm_fitq2_had128_sg(v, lane);
+    *((device float4*)(y + c0)) = ncm_fitq2_flip4(v, out_signs, c0);
   }
 }
 
@@ -6792,26 +6982,181 @@ kernel void k_ncm_fitq2_dense_gemm(
   for (uint ct = lane; ct < tc; ct += 32u) {
     device const uint* twp = row_tiles + ulong(ct) * ulong(tw);
     char4 w0, w1, w2, w3;
-    if (cid == 3u) {
-      ncm_fitq2_decode_row_t3p5(twp, lr, w0, w1, w2, w3);
-    } else if (cid == 2u) {
-      ncm_fitq2_decode_row_t3(twp, lr, w0, w1, w2, w3);
-    } else {
-      w0 = ncm_fitq2_decode_step_i8x4(twp, lr, 0u, cid);
-      w1 = ncm_fitq2_decode_step_i8x4(twp, lr, 1u, cid);
-      w2 = ncm_fitq2_decode_step_i8x4(twp, lr, 2u, cid);
-      w3 = ncm_fitq2_decode_step_i8x4(twp, lr, 3u, cid);
-    }
+    ncm_fitq2_decode_row(twp, lr, cid, w0, w1, w2, w3);
     device const half4* xp = (device const half4*)(xr + ulong(ct) * 16ul);
     acc += ncm_fitq2_dot16_h4(w0, w1, w2, w3, xp[0], xp[1], xp[2], xp[3]);
   }
   float sum = simd_sum(acc);
   if (lane == 0u) {
-    if (cid != 3u) {
-      sum = fma(128.0f - (32347.0f / 256.0f), a.X_sum[m], sum);
-    }
+    const float bias = ncm_fitq2_bias(cid);
+    if (bias != 0.0f) sum = fma(bias, a.X_sum[m], sum);
     const float v = sum * a.s_eff[n];
     const ulong idx = ulong(m) * ulong(a.N) + ulong(n);
     a.Y[idx] = (a.add_residual != 0) ? (a.Y[idx] + v) : v;
+  }
+}
+
+struct NcmFitq2DenseUnrotArgs {
+  device const float* Z;          // [M, N] rotated output
+  device const uchar* svh_bits;
+  device float*       Y;          // [M, N]
+  int                 M;
+  int                 N;
+  uint                out_remap;  // see muse_fitq2::fitq2_remap_row; 0 keeps the order
+  int                 add_residual;
+};
+
+// Undo a dense matrix's output rotation, and put its rows in the order the caller reads.
+// Grid: (ceil(N / 1024), M, 1), Block: 256 (8 simdgroups, one block of 128 rows each).
+kernel void k_ncm_fitq2_dense_unrot(
+    constant NcmFitq2DenseUnrotArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.y);
+  const uint c0 = (tgid.x * 8u + sg) * 128u + lane * 4u;
+  if (m >= a.M || c0 >= uint(a.N)) return;
+  float4 v = *((device const float4*)(a.Z + ulong(m) * ulong(a.N) + ulong(c0)));
+  ncm_fitq2_had128_sg(v, lane);
+  v = ncm_fitq2_flip4(v, a.svh_bits, c0);
+  uint row = c0;
+  const uint groups = a.out_remap >> 16u;
+  const uint inner = a.out_remap & 0xFFFFu;
+  if (groups > 1u) {
+    const uint heads = uint(a.N) / (groups * inner);
+    const uint unit = c0 / inner;
+    row = ((unit % groups) * heads + unit / groups) * inner + c0 % inner;
+  }
+  device float4* dst = (device float4*)(a.Y + ulong(m) * ulong(a.N) + ulong(row));
+  *dst = (a.add_residual != 0) ? (*dst + v) : v;
+}
+
+// Up to 8 callers on one read of the weights: each row is decoded once and used by all of them.
+// Grid: (ceil(N / 4), 1, 1), Block: 128 (4 simdgroups = 4 output rows/TG).
+kernel void k_ncm_fitq2_dense_gemm_m8(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int n = int(tgid.x) * 4 + int(sg);
+  if (n >= a.N) return;
+  const int M = min(a.M, 8);
+  const uint cid = uint(a.code_id);
+  const uint tw = ncm_fitq2_expected_tw(cid);
+  const uint tc = uint(a.K >> 4);
+  const uint lr = uint(n & 15);
+  device const uint* row_tiles = a.tiles + ulong(n >> 4) * ulong(tc) * ulong(tw);
+
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint ct = lane; ct < tc; ct += 32u) {
+    char4 w0, w1, w2, w3;
+    ncm_fitq2_decode_row(row_tiles + ulong(ct) * ulong(tw), lr, cid, w0, w1, w2, w3);
+    device const half4* xp = (device const half4*)(a.X_rot + ulong(ct) * 16ul);
+    for (int m = 0; m < M; ++m, xp += a.K >> 2) {
+      acc[m] += ncm_fitq2_dot16_h4(w0, w1, w2, w3, xp[0], xp[1], xp[2], xp[3]);
+    }
+  }
+  const float bias = ncm_fitq2_bias(cid);
+  const float se = a.s_eff[n];
+  for (int m = 0; m < M; ++m) {
+    const float sum = simd_sum(acc[m]);
+    if (lane == 0u) {
+      const float v = fma(bias, a.X_sum[m], sum) * se;
+      device float* y = a.Y + ulong(m) * ulong(a.N) + ulong(n);
+      *y = (a.add_residual != 0) ? (*y + v) : v;
+    }
+  }
+}
+
+// Many rows of X on one read of the weights: 64 output rows by 64 input rows a threadgroup, the
+// weights decoded once into threadgroup memory. Same shape as k_ncm_fitq2_moe_grouped.
+// Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 256 (8 simdgroups).
+kernel void k_ncm_fitq2_dense_gemm_m64(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int tile_n = int(tgid.x) * 64;
+  const int tile_m = int(tgid.y) * 64;
+  if (tile_n >= a.N || tile_m >= a.M) return;
+  const int cnt = min(64, a.M - tile_m);
+  const uint cid = uint(a.code_id);
+  const uint tw = ncm_fitq2_expected_tw(cid);
+  const uint tc = uint(a.K >> 4);
+  const uint n_cpair = tc >> 1u;
+
+  threadgroup uint smem[2304];  // sX[64*36] + sW[64*36] in the K loop, sC[8*256] after it
+  threadgroup half* sX = (threadgroup half*)smem;
+  threadgroup half* sW = (threadgroup half*)(smem + 1152);
+  threadgroup float* sC_sg = ((threadgroup float*)smem) + int(sg) * 256;
+  const int wm = int(sg >> 1u) * 16;
+  const int wn = int(sg & 1u) * 32;
+
+  simdgroup_float8x8 acc[2][4];
+  for (int im = 0; im < 2; ++im) {
+    for (int in = 0; in < 4; ++in) acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+  for (uint idx4 = tid; idx4 < 64u * 8u; idx4 += 256u) {
+    const uint r = idx4 >> 3u;
+    if (int(r) >= cnt) *((threadgroup half4*)(sX + r * 36u + ((idx4 & 7u) << 2u))) = half4(0.0h);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint cp = 0u; cp < n_cpair; ++cp) {
+    if (tid < 128u) {
+      const uint wr = tid >> 1u;
+      const uint ct_loc = tid & 1u;
+      const uint gn = uint(tile_n) + wr;
+      threadgroup half4* dstw = (threadgroup half4*)(sW + wr * 36u + ct_loc * 16u);
+      if (gn < uint(a.N)) {
+        device const uint* twp =
+            a.tiles + (ulong(gn >> 4u) * ulong(tc) + ulong((cp << 1u) + ct_loc)) * ulong(tw);
+        char4 w0, w1, w2, w3;
+        ncm_fitq2_decode_row(twp, gn & 15u, cid, w0, w1, w2, w3);
+        dstw[0] = half4(w0); dstw[1] = half4(w1); dstw[2] = half4(w2); dstw[3] = half4(w3);
+      } else {
+        dstw[0] = half4(0.0h); dstw[1] = half4(0.0h); dstw[2] = half4(0.0h); dstw[3] = half4(0.0h);
+      }
+    } else {
+      for (uint idx4 = tid - 128u; idx4 < uint(cnt) * 8u; idx4 += 128u) {
+        const uint r = idx4 >> 3u;
+        const uint c4 = (idx4 & 7u) << 2u;
+        *((threadgroup half4*)(sX + r * 36u + c4)) =
+            *((device const half4*)(a.X_rot + ulong(tile_m + int(r)) * ulong(a.K) + ulong((cp << 5u) + c4)));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wm < cnt) {
+      for (int ks = 0; ks < 32; ks += 8) {
+        simdgroup_half8x8 fa0, fa1;
+        simdgroup_load(fa0, sX + wm * 36 + ks, 36, ulong2(0, 0), false);
+        simdgroup_load(fa1, sX + (wm + 8) * 36 + ks, 36, ulong2(0, 0), false);
+        for (int in = 0; in < 4; ++in) {
+          simdgroup_half8x8 fb;
+          simdgroup_load(fb, sW + (wn + in * 8) * 36 + ks, 36, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
+          simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const float bias = ncm_fitq2_bias(cid);
+  const int gn_o = tile_n + wn + int(lane);
+  const float se = (gn_o < a.N) ? a.s_eff[gn_o] : 0.0f;
+  for (int im = 0; im < 2; ++im) {
+    for (int in = 0; in < 4; ++in) simdgroup_store(acc[im][in], sC_sg + in * 8, 32, ulong2(0, 0), false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int lr = 0; lr < 8; ++lr) {
+      const int r = wm + im * 8 + lr;
+      if (r < cnt && gn_o < a.N) {
+        const float v = fma(bias, a.X_sum[tile_m + r], sC_sg[lr * 32 + int(lane)]) * se;
+        device float* y = a.Y + ulong(tile_m + r) * ulong(a.N) + ulong(gn_o);
+        *y = (a.add_residual != 0) ? (*y + v) : v;
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

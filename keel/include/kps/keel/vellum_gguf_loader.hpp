@@ -95,6 +95,14 @@ struct GgufMetadataValue {
   }
 };
 
+// Bytes that exist only once they are written where they will live (a tensor gathered from several
+// parts of another container). The view's `data` then holds the blob's headers alone, enough to
+// read its shape; `n_bytes` is the whole blob, which write() fills.
+struct DeferredTensorBytes {
+  virtual ~DeferredTensorBytes() = default;
+  virtual void write(uint8_t* dst) const = 0;
+};
+
 struct GgufTensorView {
   std::string name;
   VellumQuantFormat format{VellumQuantFormat::F32};
@@ -105,6 +113,7 @@ struct GgufTensorView {
   uint64_t abs_offset{0};
   size_t n_bytes{0};
   const uint8_t* data{nullptr};
+  const DeferredTensorBytes* deferred{nullptr};
 
   [[nodiscard]] bool valid() const noexcept { return data != nullptr && n_bytes > 0; }
 
