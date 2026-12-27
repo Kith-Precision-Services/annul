@@ -37,7 +37,8 @@ struct Walk {
   int32_t p0 = 0, h0 = 0;         // first answer place, first place with a hidden state
   int32_t answers = 0;            // odds rows: after places p0..p0+answers
   int32_t K = 0;
-  std::vector<float> h;           // [places h0.., D]
+  std::vector<uint16_t> h16;      // BF16 states of the prompt places h0..p0-1, [places, D]
+  std::vector<float> h;           // states of the places p0-1.., [places, D]
   std::vector<uint32_t> top_ids;  // [answers, K]
   std::vector<float> top_p;
 };
@@ -74,8 +75,10 @@ bool read_walk(const fs::path& path, int32_t keep_prompt, size_t D, Walk& w, std
   std::memcpy(w.top_p.data(), tp->data, w.top_p.size() * 4);
   w.h0 = std::max(h_file0, w.p0 - 1 - keep_prompt);
   const auto* src = reinterpret_cast<const uint16_t*>(h->data) + static_cast<size_t>(w.h0 - h_file0) * D;
-  w.h.resize((static_cast<size_t>(h->shape[0]) - static_cast<size_t>(w.h0 - h_file0)) * D);
-  for (size_t i = 0; i < w.h.size(); ++i) w.h[i] = from_bf16(src[i]);
+  const size_t n_prompt = static_cast<size_t>(w.p0 - 1 - w.h0) * D;
+  w.h16.assign(src, src + n_prompt);
+  w.h.resize((static_cast<size_t>(h->shape[0]) - static_cast<size_t>(w.h0 - h_file0)) * D - n_prompt);
+  for (size_t i = 0; i < w.h.size(); ++i) w.h[i] = from_bf16(src[n_prompt + i]);
   return true;
 }
 
@@ -156,7 +159,7 @@ class Replay {
  private:
   // Places are counted from the first one kept, so that a lane holds no memory for the prompt before it.
   int32_t local(const Walk& w, int32_t place) const { return place - w.h0; }
-  const float* h_of(const Walk& w, int32_t place) const { return w.h.data() + static_cast<size_t>(local(w, place)) * D_; }
+  const float* h_of(const Walk& w, int32_t place) const { return w.h.data() + static_cast<size_t>(place - (w.p0 - 1)) * D_; }
 
   bool open_lane(int32_t l, Lane& lane, const Setting& set, std::string& err) {
     const Walk& w = walks_[static_cast<size_t>(lane.walk)];
@@ -167,14 +170,27 @@ class Replay {
     sl->cur_pos = local(w, lane.base);
     sl->mtp_feed_from = std::max(0, sl->cur_pos - 1 - set.feed.prompt);
     std::memcpy(sl->trunk_last_h.data(), h_of(w, lane.base - 1), D_ * sizeof(float));
-    NemoChonkAqlEngine::MtpRowFeed feed;
-    engine_.gather_mtp_rows(feed, l, 1, std::span<const int32_t>(w.ids).subspan(static_cast<size_t>(w.h0 + 1), static_cast<size_t>(sl->cur_pos - 1)),
-                            h_of(w, w.h0 + 1), h_of(w, w.h0));
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = engine_.write_mtp_rows(feed, err);
-    open_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // Row m of the prompt: the word after place m and the state of place m, a piece at a time as a server reads.
+    constexpr int32_t kPiece = 512;
+    double ms = 0.0;
+    for (int32_t at = sl->mtp_feed_from; at < sl->cur_pos - 1; at += kPiece) {
+      const int32_t n = std::min(kPiece, sl->cur_pos - 1 - at);
+      NemoChonkAqlEngine::MtpRowFeed feed;
+      for (int32_t i = 0; i < n; ++i) {
+        feed.slot.push_back(l);
+        feed.pos.push_back(at + i);
+        feed.tok.push_back(w.ids[static_cast<size_t>(w.h0 + at + i + 1)]);
+      }
+      feed.h.resize(static_cast<size_t>(n) * D_);
+      const uint16_t* src = w.h16.data() + static_cast<size_t>(at) * D_;
+      for (size_t i = 0; i < feed.h.size(); ++i) feed.h[i] = from_bf16(src[i]);
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!engine_.write_mtp_rows(feed, err)) return false;
+      ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    open_ms_ += ms;
     ++opened_;
-    return ok;
+    return true;
   }
 
   bool step(std::vector<int32_t> live, std::vector<Lane>& lanes, const Setting& set, std::vector<Tally>& out, std::string& err) {
@@ -303,12 +319,12 @@ void print_tally(const char* tag, const std::string& drafter, const Setting& s, 
 int main(int argc, char** argv) {
   std::map<std::string, std::string> a{{"--lanes", "32"}, {"--seeds", "4"}, {"--depths", "1,4"}, {"--stops", "0.18"},
                                        {"--feeds", "before,0,32,256,1024,2048"}, {"--min-p", "0.005"}, {"--kv-quant", "tq4"},
-                                       {"--kv-blendq", "balanced,mtp-f16"}, {"--draft-vocab", ""}, {"--drafters", "model"}};
+                                       {"--kv-blendq", "balanced,mtp-f16"}, {"--draft-vocab", ""}, {"--drafters", "model"}, {"--window", "0"}};
   for (int i = 1; i + 1 < argc; i += 2) a[argv[i]] = argv[i + 1];
   if (!a.count("--model") || !a.count("--hsaco") || !a.count("--walks")) {
     std::cerr << "usage: annul_nemochonk_draft_replay --model GGUF --hsaco FILE --walks DIR[,DIR]\n"
                  "  [--drafters model,name=override.safetensors] [--draft-vocab FILE] [--feeds before,0,32,2048]\n"
-                 "  [--depths 1,4] [--stops 0,0.18] [--seeds 4] [--lanes 32] [--kv-quant tq4] [--kv-blendq SPEC]\n";
+                 "  [--window ROWS] [--depths 1,4] [--stops 0,0.18] [--seeds 4] [--lanes 32] [--kv-quant tq4] [--kv-blendq SPEC]\n";
     return 2;
   }
   std::string err;
@@ -324,6 +340,7 @@ int main(int argc, char** argv) {
   NemoChonkAqlEngine engine;
   kps::keel::NemoChonkInitOptions o{};
   o.max_slots = std::stoi(a["--lanes"]);
+  o.mtp_window = std::stoi(a["--window"]);
   o.max_ctx = keep_prompt + 4096;
   o.max_batch = std::max(256, o.max_slots * NemoChonkAqlEngine::kMaxVerifyW);
   o.hsaco_path = a["--hsaco"];

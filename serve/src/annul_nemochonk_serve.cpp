@@ -91,7 +91,7 @@ struct CliOptions {
   int32_t mtp_depth{3};
   int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
   double mtp_conf_stop{0.0};    // 0 = off; >0 = stop solo MTP rollout after d>=1 if max_q < threshold
-  int32_t warm_mtp_max_tokens{32};
+  int32_t warm_mtp_max_tokens{2048};
   int32_t write_steps_per_read{1};  // writing steps between two pieces of a prompt while others write
   bool warm_mtp{true};
   bool elastic_kv{true};
@@ -150,7 +150,7 @@ void print_usage(const char* argv0) {
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
       << "  --lm-head-shortlist <auto|1b2b|2b|off>  2-bit split bit-plane lm_head shortlist mode (default: auto)\n"
       << "  --lm-head-shortlist-k <N> Shortlist stage-2 exact-gather candidate count (default: 1024)\n"
-      << "  --warm-mtp-tokens <N>     Max trailing prompt tokens warmed into MTP KV (default: 32)\n"
+      << "  --warm-mtp-tokens <N>     Last words of the prompt the MTP drafter gets (default: 2048, all it reads; about 10 ms)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
       << "  --write-steps-per-read <1..64>  Writing steps between two pieces of a new prompt while others write (default: 1)\n"
       << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
