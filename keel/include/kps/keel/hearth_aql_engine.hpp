@@ -394,6 +394,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     release_slot_pages(slot, 0);
     sb.state.scope_id = new_scope_id;
     sb.state.seq_len = 0;
+    sb.state.swa = {};
     sb.state.kv_generation = ++kv_gen_counter_;
     sb.state.kv_pages_resident = 0;
     return true;
@@ -428,6 +429,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return rollback_slot(slot, new_seq_len, err);
     }
     sb.state.seq_len = new_seq_len;
+    sb.state.swa.wrote(new_seq_len, arch_.swa_ring);
     return true;
   }
 
@@ -445,7 +447,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       err = "rollback_slot target_seq_len out of range";
       return false;
     }
-    if (!arch_.swa_ring_intact_for_rollback(sb.state.seq_len, target_seq_len)) {
+    if (!sb.state.swa.whole_at(target_seq_len, arch_.sliding_window)) {
       err = "rollback_slot: SWA ring overwritten past target_seq_len";
       return false;
     }
@@ -455,6 +457,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
             : 0u;
     release_slot_pages(slot, keep_pages);
     sb.state.seq_len = target_seq_len;
+    if (target_seq_len == 0) sb.state.swa = {};
     sb.state.kv_pages_resident = static_cast<uint32_t>(sb.pages.size());
     return true;
   }
@@ -501,7 +504,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
     auto prepare = [&](const auto& span) {
       const auto& pages = slots_[static_cast<size_t>(span.slot)].pages;
       marks[marked++] = {span.slot, pages.size()};
-      if (ensure_slot_pages(span.slot, span.first_pos + span.n_rows, err)) return true;
+      if (ensure_slot_pages(span.slot, span.first_pos + span.n_rows, err)) {
+        slots_[static_cast<size_t>(span.slot)].state.swa.wrote(span.first_pos + span.n_rows, arch_.swa_ring);
+        return true;
+      }
       while (marked) {
         const auto [slot, count] = marks[--marked];
         release_slot_pages(slot, count);

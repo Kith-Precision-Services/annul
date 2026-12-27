@@ -2734,8 +2734,7 @@ class NanoMmServer {
         // partially reuse across differing media spans.
         if (matched < 16u || !seq.media_spans.empty()) return false;
         return cand.checkpoint.seq_len > static_cast<int32_t>(matched) &&
-               engine_.can_truncate_slot_seq_len(cand.checkpoint.seq_len,
-                                                 static_cast<int32_t>(matched));
+               engine_.can_truncate_checkpoint(cand.checkpoint, static_cast<int32_t>(matched));
       };
 
       int32_t chosen = -1;
@@ -2795,8 +2794,7 @@ class NanoMmServer {
             exact_full_hit = true;
             out_fwd = sb.last_fwd;
           } else if (reuse_len > 1u &&
-                     engine_.can_truncate_slot_seq_len(sb.checkpoint.seq_len,
-                                                       static_cast<int32_t>(reuse_len - 1u))) {
+                     engine_.can_truncate_checkpoint(sb.checkpoint, static_cast<int32_t>(reuse_len - 1u))) {
             // Evaluate only the final token to obtain logits/choice without recomputing the prefix.
             reuse_len = reuse_len - 1u;
           } else {
@@ -2814,15 +2812,11 @@ class NanoMmServer {
       bool rollback_ok = true;
       const int32_t target_len = static_cast<int32_t>(reuse_len);
       const int32_t cur_slot_len = engine_.slot_seq_len(slot);
-      if (cur_slot_len != target_len) {
-        if (engine_.can_truncate_slot_seq_len(cur_slot_len, target_len)) {
-          rollback_ok = engine_.truncate_slot_seq_len(slot, target_len);
-        } else {
-          std::string rerr;
-          rollback_ok = engine_.rollback_slot(snap_cp, rerr) &&
-                        (snap_cp.seq_len == target_len ||
-                         engine_.truncate_slot_seq_len(slot, target_len));
-        }
+      if (cur_slot_len != target_len && !engine_.truncate_slot_seq_len(slot, target_len)) {
+        std::string rerr;
+        rollback_ok = engine_.rollback_slot(snap_cp, rerr) &&
+                      (snap_cp.seq_len == target_len ||
+                       engine_.truncate_slot_seq_len(slot, target_len));
       }
       if (rollback_ok) {
         const int32_t cur_len = engine_.slot_seq_len(slot);
@@ -2851,10 +2845,7 @@ class NanoMmServer {
       out_cached_tokens = reuse_len;
       const int32_t target_len = static_cast<int32_t>(reuse_len);
       const int32_t cur_slot_len = engine_.slot_seq_len(slot);
-      bool restored = (cur_slot_len == target_len);
-      if (!restored && engine_.can_truncate_slot_seq_len(cur_slot_len, target_len)) {
-        restored = engine_.truncate_slot_seq_len(slot, target_len);
-      }
+      bool restored = (cur_slot_len == target_len) || engine_.truncate_slot_seq_len(slot, target_len);
       if (!restored) {
         std::string rerr;
         restored = engine_.rollback_slot(snap_cp, rerr) &&

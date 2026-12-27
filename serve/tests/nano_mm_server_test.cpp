@@ -3401,6 +3401,69 @@ void test_shared_prefix_batch_parity_and_caching() {
 }
 }  // namespace
 
+// One long text whose end is cut back and written again, a little at a time. What the lane kept must read each version as
+// a lane that kept nothing does. The second server is the first with a scope key, and its calls are not signed: it must
+// keep nothing at all.
+void test_a_page_that_was_longer_once_is_read_right() {
+  const auto dir = std::filesystem::temp_directory_path() / "annul_nano_ring_rows_test";
+  write_synth_mm_bundle(dir, make_synth_mm_arch());
+  NanoMmServerConfig cfg;
+  cfg.model_path = dir.string();
+  cfg.device = RequestedDevice::Cpu;
+  cfg.max_slots = 1;
+  cfg.max_ctx = 4096;
+  auto unsigned_calls = cfg;
+  unsigned_calls.scope_hmac_key = {1, 2, 3, 4};
+  NanoMmServer keeps(cfg), keeps_nothing(unsigned_calls);
+  std::string err;
+  assert(keeps.init(err) && keeps_nothing.init(err));
+
+  struct Said {
+    int64_t read = 0, cached = 0;
+    std::vector<double> logits;
+  };
+  const auto ask = [](NanoMmServer& srv, const std::string& text) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + text + "\"}],\"max_tokens\":1,\"return_logits\":true,\"probe_token_ids\":[65,66,67,68,97,98,99,100]}";
+    const auto r = srv.handle_chat_request(std::move(req));
+    assert(r.http_status == 200);
+    JsonValue j;
+    std::string jerr;
+    assert(parse_json(r.body, j, jerr));
+    Said s{j.get("usage")->get_i64("prompt_tokens").value_or(0), j.get("usage")->get_i64("cached_tokens").value_or(-1), {}};
+    for (const char* id : {"65", "66", "67", "68", "97", "98", "99", "100"}) s.logits.push_back(*j.get("probe_logits")->get_f64(id));
+    return s;
+  };
+
+  std::mt19937 rng(20261227);
+  const auto letters = [&](size_t n) {
+    std::string t;
+    while (t.size() < n) t += static_cast<char>('a' + rng() % 26u);
+    return t;
+  };
+  constexpr int kEdits = 12;
+  double worst = 0.0;
+  int warm = 0, turned_away = 0;
+  std::string text;
+  for (int turn = 0; turn < 5 * kEdits; ++turn) {
+    const bool fresh = turn % kEdits == 0;
+    text = fresh ? letters(600u + rng() % 300u) : text.substr(0, text.size() - (1u + rng() % 30u)) + letters(rng() % 10u);
+    const auto a = ask(keeps, text), b = ask(keeps_nothing, text);
+    assert(b.cached == 0 && a.read == b.read);
+    for (size_t i = 0; i < b.logits.size(); ++i) worst = std::max(worst, std::abs(a.logits[i] - b.logits[i]));
+    warm += a.cached > 0;
+    turned_away += !fresh && a.cached == 0;
+  }
+  std::printf("  %d versions, %d read on from a kept page, %d edits read anew: at most %.2e from a fresh lane\n", 5 * kEdits, warm,
+              turned_away, worst);
+  assert(warm > kEdits && turned_away > 0);  // pages are still kept, and given up where the ring has lost the window
+  assert(worst < 1e-3);
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_a_page_that_was_longer_once_is_read_right\n");
+}
+
 int main(int argc, char** argv) {
   const std::string_view filter =
       (argc >= 3 && std::string_view(argv[1]) == "--filter") ? std::string_view(argv[2])
@@ -3422,6 +3485,7 @@ int main(int argc, char** argv) {
   run("wave2a_audio_event_sidecar", test_wave2a_audio_event_sidecar);
   run("systemone_and_decisions", test_systemone_and_decisions);
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
+  run("a_page_that_was_longer_once_is_read_right", test_a_page_that_was_longer_once_is_read_right);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }

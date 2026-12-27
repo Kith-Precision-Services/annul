@@ -14702,16 +14702,15 @@ class VellumHipEngine final : public VellumHipBackend {
         }
 #endif
         const int32_t sealed_len = dev_kv_.sealed_seq_len[static_cast<size_t>(slot)];
-        const int32_t delta = pre.seq_len - target_seq_len;
-        const int32_t swa_guard = arch_.swa_ring - arch_.swa_window;
+        const bool ring_whole = pre.swa.whole_at(target_seq_len, arch_.swa_window);
         const bool saved = has_sealed_window(slot, target_seq_len);
         const bool exact_seal_hit =
-            (target_seq_len == sealed_len && dev_kv_.sconv_k_sealed.valid && (delta <= swa_guard || saved));
+            (target_seq_len == sealed_len && dev_kv_.sconv_k_sealed.valid && (ring_whole || saved));
         const int32_t t_flr = dev_kv_.sconv_tail_floor_pos[static_cast<size_t>(slot)];
         const int32_t t_end = dev_kv_.sconv_tail_end_pos[static_cast<size_t>(slot)];
         const bool tail_ring_hit =
             (!exact_seal_hit && !arch_.is_looped && dev_kv_.sconv_k_tail.valid &&
-             delta <= swa_guard && target_seq_len >= 0 && target_seq_len <= t_end &&
+             ring_whole && target_seq_len >= 0 && target_seq_len <= t_end &&
              (target_seq_len == 0 || std::max(0, target_seq_len - 3) >= t_flr));
         if (!exact_seal_hit && !tail_ring_hit) {
           err = "VellumHipEngine::rollback_slot: target_seq_len does not match seal checkpoint or exceeds SWA/ShortConv guard";
@@ -14726,7 +14725,10 @@ class VellumHipEngine final : public VellumHipBackend {
         const size_t off_kv = static_cast<size_t>(slot) * slot_kv_bytes;
         const size_t off_d = static_cast<size_t>(slot) * slot_d_bytes;
 #if ANNUL_HAS_CATALYST_BACKEND
-        if (saved && exact_seal_hit && !transfer_sealed_window(slot, sealed_len, true, err)) return false;
+        if (saved && exact_seal_hit) {
+          if (!transfer_sealed_window(slot, sealed_len, true, err)) return false;
+          kv_mgr_->swa_put_back(slot, sealed_len, arch_.swa_window);
+        }
         auto cb = make_catalyst_burst();
         active_burst_ = &cb;
 #endif

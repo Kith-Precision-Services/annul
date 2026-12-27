@@ -209,6 +209,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
     s.state.scope_id = scope_id;
     s.state.max_ctx = max_ctx;
     s.state.seq_len = 0;
+    s.state.swa = {};
     s.state.kv_generation = 1;
     s.state.kv_pages_resident = 0;
     s.kv_tokens.clear();
@@ -228,6 +229,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
     assert(new_scope_id != s.state.scope_id);
     s.state.scope_id = new_scope_id;
     s.state.seq_len = 0;
+    s.state.swa = {};
     ++s.state.kv_generation;
     s.state.kv_pages_resident = 0;
     s.kv_tokens.clear();
@@ -324,6 +326,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       auto& s = slots_[static_cast<std::size_t>(d.slot)];
       assert(s.state.allocated);
       assert(d.first_pos == s.state.seq_len);
+      turn_ring(s, d.first_pos, d.n_rows);
       if (d.n_rows > 1) ++ragged_verify_spans_;
       seen_adapter_ids_.push_back(d.adapter_id);
 
@@ -350,6 +353,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       auto& s = slots_[static_cast<std::size_t>(p.slot)];
       assert(s.state.allocated);
       assert(p.first_pos == s.state.seq_len);
+      turn_ring(s, p.first_pos, p.n_rows);
       if (p.first_pos > 0 && !s.in_prefill) {
         // First chunk of a new turn reusing a warm cached prefix!
         ++prefix_reuse_calls_;
@@ -402,10 +406,21 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
   struct MockSlot {
     HearthSlotState state{};
     std::vector<int32_t> kv_tokens;
+    std::vector<int32_t> ring;  // which position each sliding-window cell holds
     int32_t prompt_len{0};
     bool in_prefill{false};
     std::vector<int32_t> script;
   };
+
+  // The rows a span starts from must still be in the ring; then its own rows are written there.
+  void turn_ring(MockSlot& s, int32_t first_pos, int32_t n_rows) const {
+    s.ring.resize(static_cast<std::size_t>(arch_.swa_ring), -1);
+    for (int32_t p = std::max(0, first_pos - arch_.sliding_window + 1); p < first_pos; ++p) {
+      assert(s.ring[static_cast<std::size_t>(p % arch_.swa_ring)] == p && "a kept row was written over");
+    }
+    for (int32_t p = first_pos; p < first_pos + n_rows; ++p) s.ring[static_cast<std::size_t>(p % arch_.swa_ring)] = p;
+    s.state.swa.wrote(first_pos + n_rows, arch_.swa_ring);
+  }
 
   int32_t predict_next_token(const MockSlot& s, int32_t abs_pos) const {
     // Optional hook for reasoning-budget test: right after a forced transition
@@ -1106,6 +1121,125 @@ void test_a_warm_page_meets_strangers(const TokenizerTable& tok) {
   std::cout << "[PASS] test_a_warm_page_meets_strangers\n";
 }
 
+// A conversation outgrows the ring, is edited back, and ends short. Its next branch keeps only the first message,
+// whose rows the long turn wrote over: it must be read again from the first token.
+void test_a_page_remembers_how_long_it_was(const TokenizerTable& tok) {
+  auto resolver = [&](const std::string&) -> std::vector<int32_t> {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Kept.<|return|>");
+  };
+  MockHearthAqlBackend backend(tok, resolver, 0);
+  HearthServerConfig cfg;
+  cfg.max_slots = 1;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+
+  struct Read { int32_t prompt, cached; };
+  const auto ask = [&](const std::string& second) {
+    const auto r = server.handle_chat_json(
+        R"({"model":"hearth-v6","messages":[{"role":"user","content":"Hello."},{"role":"assistant","content":"Kept."},)"
+        R"({"role":"user","content":")" + second + "\"}]}", "family");
+    assert(r.http_status == 200);
+    const auto number = [&](const std::string& key) {
+      const auto at = r.body.find(key);
+      assert(at != std::string::npos);
+      return std::atoi(r.body.c_str() + at + key.size());
+    };
+    return Read{number("\"prompt_tokens\":"), number("\"cached_tokens\":")};
+  };
+  const int32_t ring = backend.arch().swa_ring, window = backend.arch().sliding_window;
+  const int32_t bare = ask("").prompt;  // what every branch shares, near enough
+  const auto letters = [](int32_t n) { return std::string(static_cast<std::size_t>(n), 'a'); };
+  const int32_t per_100 = ask(letters(200)).prompt - ask(letters(100)).prompt;
+  const auto of_tokens = [&](int32_t n) { return letters((n - bare) * 100 / per_100); };
+
+  const std::string middle = of_tokens(ring - 40);
+  const Read grown = ask(middle + of_tokens(bare + 250) + "z");
+  assert(grown.prompt - ring > bare - window);  // rows of the window before the opening's end are gone
+  const Read cut = ask(middle + "y");
+  assert(cut.cached > 0 && cut.prompt + 16 < ring);           // still whole where it was cut, and short again
+  assert(ask("What is the hour?").cached == 0);              // its opening is not
+  assert(ask("What is the hour now?").cached > 0);           // read again, it is
+  server.stop();
+  std::cout << "[PASS] test_a_page_remembers_how_long_it_was\n";
+}
+
+// A caller who asks that nothing be kept teaches the shared map nothing either: the next caller, who happens to think
+// the same words, is offered no more drafts than on a server nobody used before.
+void test_a_call_that_keeps_nothing_teaches_nothing(const TokenizerTable& tok) {
+  const std::string phrase = "The quick brown fox jumps over a lazy dog, 0123456789 times.";
+  const auto drafted_for_the_next_caller = [&](int32_t callers_before, const std::string& cache_prompt) {
+    MockHearthAqlBackend backend(tok, [&](const std::string&) {
+      return encode_harmony_script(tok, "<|channel|>analysis<|message|>" + phrase +
+                                            "<|end|><|start|>assistant<|channel|>final<|message|>Yes.<|return|>");
+    });
+    HearthServerConfig cfg;
+    cfg.max_slots = 1;
+    cfg.max_ctx_per_slot = 4096;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+    const auto ask = [&](const std::string& words, const std::string& extra, const std::string& owner) {
+      const auto r = server.handle_chat_json(R"({"model":"hearth-v6","temperature":0,"messages":[{"role":"user","content":")" +
+                                                 words + "\"}]" + extra + "}", owner);
+      assert(r.http_status == 200 && r.body.find(phrase) != std::string::npos);
+      const std::string key = "\"draft_proposed\":";
+      const auto at = r.body.find(key);
+      assert(at != std::string::npos);
+      return std::atoi(r.body.c_str() + at + key.size());
+    };
+    for (int i = 0; i < callers_before; ++i) ask(phrase, ",\"cache_prompt\":" + cache_prompt, "one");
+    const int drafted = ask("Hello.", "", "another");
+    server.stop();
+    return drafted;
+  };
+  const int unused = drafted_for_the_next_caller(0, "true");
+  assert(drafted_for_the_next_caller(3, "true") > unused);
+  assert(drafted_for_the_next_caller(3, "false") == unused);
+  std::cout << "[PASS] test_a_call_that_keeps_nothing_teaches_nothing\n";
+}
+
+// Anyone can send the cache-namespace header, so one this server did not check neither joins two owners nor parts one.
+void test_a_header_nobody_checked_names_no_owner(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Kept.<|return|>");
+  });
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const auto cached = [&](const std::string& header, const std::string& owner) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = R"({"messages":[{"role":"user","content":"Tell me about the river."}],"temperature":0,"max_tokens":8,"user":")" + owner + "\"}";
+    req.vellum_hop_envelope = header;
+    req.ok = true;
+    const auto r = server.handle_chat_request(std::move(req));
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    const auto at = r.body.find(key);
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + key.size());
+  };
+  assert(cached("forged-1", "mine") == 0);
+  assert(cached("forged-2", "mine") > 0);    // another header, the same owner: the page is still mine
+  assert(cached("", "mine") > 0);
+  assert(cached("forged-1", "yours") == 0);  // the same header, another owner: it is not yours
+  assert(cached("mine", "theirs") == 0);     // nor does an owner's name in the header help
+  assert(cached("tenant-1", "") == 0);       // told apart by the header alone: nothing is kept
+  assert(cached("tenant-1", "") == 0);
+  assert(cached("", "") == 0);               // nor left behind for those who name nobody
+  assert(cached("", "") > 0);                // who do share, as before
+  assert(cached("tenant-2", "") == 0);       // and lend nothing to one the header set apart
+  server.stop();
+  std::cout << "[PASS] test_a_header_nobody_checked_names_no_owner\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1725,6 +1859,9 @@ int main() {
   test_28_concurrent_mixed_batch_and_speculative(tok);
   test_prefix_cache_and_scope_fencing(tok);
   test_a_warm_page_meets_strangers(tok);
+  test_a_page_remembers_how_long_it_was(tok);
+  test_a_call_that_keeps_nothing_teaches_nothing(tok);
+  test_a_header_nobody_checked_names_no_owner(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
