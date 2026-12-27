@@ -29,6 +29,11 @@ class InkwellPromptIndex {
   static constexpr int kMaxLinearWidth = 128;
   static constexpr std::array<int, 4> kTileLadder = {16, 32, 64, 128};
 
+  // How many of the words just written must stand in the prompt before the index goes ahead of the drafter. A short match
+  // lands fewer words than the drafter does; from about 32 it lands several times as many.
+  void set_min_words(int n) noexcept { min_words_ = std::clamp(n, kMinMatch, 256); }
+  [[nodiscard]] int min_words() const noexcept { return min_words_; }
+
   [[nodiscard]] int lookup_level() const noexcept { return level_; }
   [[nodiscard]] int tile_width() const noexcept { return width_; }
 
@@ -198,6 +203,12 @@ class InkwellPromptIndex {
     }
 
     if (end <= 0) return 0;
+    if (min_words_ > kShortMatch) {
+      const int most = static_cast<int>(std::min<size_t>({static_cast<size_t>(min_words_), generated, static_cast<size_t>(end)}));
+      int words = 0;
+      while (words < most && history[history.size() - static_cast<size_t>(words) - 1u] == prompt[static_cast<size_t>(end - words - 1)]) ++words;
+      if (words < min_words_) return 0;
+    }
     const int cap_width = std::clamp(max_width, 1, cap_limit);
     const int eff_width = std::min(width_, cap_width);
     const int count = std::min({eff_width - 1, remaining, static_cast<int>(prompt.size()) - end});
@@ -219,6 +230,7 @@ class InkwellPromptIndex {
   int cursor_{0};
   int anchor_end_{0};
   mutable int last_end_{0};
+  int min_words_{kMinMatch};
 };
 
 }  // namespace kps::serve
