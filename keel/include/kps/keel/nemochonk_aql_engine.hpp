@@ -10870,6 +10870,9 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m8 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_gemm_m64 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_tile = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_split = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_dense_split2 = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_dense_split4 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_pack_pairs = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_dense_pairs = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_pairs = nullptr;
@@ -11035,6 +11038,9 @@ class NemoChonkAqlEngine {
     mk_.fitq2_dense_tile = metal_mod_.find("k_ncm_fitq2_dense_tile");
     mk_.fitq2_dense_slice = metal_mod_.find("k_ncm_fitq2_dense_slice");
     mk_.fitq2_moe_tile = metal_mod_.find("k_ncm_fitq2_moe_tile");
+    mk_.fitq2_moe_split = metal_mod_.find("k_ncm_fitq2_moe_split");
+    mk_.fitq2_dense_split2 = metal_mod_.find("k_ncm_fitq2_dense_split2");
+    mk_.fitq2_dense_split4 = metal_mod_.find("k_ncm_fitq2_dense_split4");
     mk_.fitq2_pack_pairs = metal_mod_.find("k_ncm_fitq2_pack_pairs");
     mk_.fitq2_dense_pairs = metal_mod_.find("k_ncm_fitq2_dense_pairs");
     mk_.fitq2_moe_pairs = metal_mod_.find("k_ncm_fitq2_moe_pairs");
@@ -12127,7 +12133,11 @@ class NemoChonkAqlEngine {
                                    is_w1 ? 0ull : sc_va(sc_.moe_lat_part_off),
                                    eff_topk, n_stride, k_stride, is_w1 ? arch_.clamp_scale : 0.0f, is_w1 ? raw_out : 0);
           }
-          return burst.push_args(*mk_.fitq2_moe_tile, static_cast<uint32_t>((exps.rows + 63) / 64),
+          // W1 has many rows and a short walk along its inputs, W2 the reverse.
+          const bool split = !is_w1 && mk_.fitq2_moe_split;
+          const int32_t group_rows = split ? 16 : 64;
+          return burst.push_args(split ? *mk_.fitq2_moe_split : *mk_.fitq2_moe_tile,
+                                 static_cast<uint32_t>((exps.rows + group_rows - 1) / group_rows),
                                  static_cast<uint32_t>(n_pairs), 1u, 128u, 1u, 1u, true, err,
                                  exps.fm2e_va, sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
                                  sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
@@ -12294,20 +12304,24 @@ class NemoChonkAqlEngine {
                              fitq2_packed_va(slot), fitq2_input_sum_va(slot), z_va, m_rows, mat.rows, mat.cols,
                              static_cast<int32_t>(mat.fitq2_code_id), add_res);
     }
-    // By how many rows share one read of the weights (measured on Apple9): whole tiles to a lane up to
-    // 4, slices for a matrix product up to 16, pairs of rows above. The oldest codes have no whole-tile
-    // decoder and keep the row kernels and the 64-row product.
+    // Measured on Apple9 at a 422B model's shapes. What a small matrix costs is the walk along its inputs,
+    // so for few rows that walk is split. From 5 rows a matrix product over slices reads faster, but its
+    // walk is long, so the small ones stay split up to 8. Pairs of rows above 16. The oldest codes have no
+    // whole-tile decoder and keep the row kernels and the 64-row product.
+    struct Choice {
+      const catalyst_metal::MetalKernelInfo* kernel;
+      int32_t rows, threads;  // output rows and threads to a group
+    };
     const int32_t N = mat.rows;
-    const bool tiles = fitq2_has_tiles(mat);
-    const bool wide = m_rows > (tiles ? 32 : 8);
-    const auto* ki = wide ? mk_.fitq2_dense_gemm_m64
-                   : tiles ? (m_rows <= 4 ? mk_.fitq2_dense_tile : mk_.fitq2_dense_slice)
-                           : (m_rows == 1 ? mk_.fitq2_dense_gemm : mk_.fitq2_dense_gemm_m8);
-    const bool by_four = ki == mk_.fitq2_dense_gemm || ki == mk_.fitq2_dense_gemm_m8;  // 4 rows a group, not 64
-    const uint32_t threads = (wide || ki == mk_.fitq2_dense_slice) ? 256u : 128u;
-    return burst.push_args(*ki, static_cast<uint32_t>(by_four ? (N + 3) / 4 : (N + 63) / 64),
-                           static_cast<uint32_t>(wide ? (m_rows + 63) / 64 : 1), 1u, threads, 1u, 1u,
-                           wait, err, mat.va, mat.sc_va, fitq2_input_va(slot), fitq2_input_sum_va(slot), z_va,
+    const bool wide = m_rows > 16 || (!fitq2_has_tiles(mat) && m_rows > 8);
+    const Choice c = wide                    ? Choice{mk_.fitq2_dense_gemm_m64, 64, 256}
+                     : !fitq2_has_tiles(mat) ? Choice{m_rows == 1 ? mk_.fitq2_dense_gemm : mk_.fitq2_dense_gemm_m8, 4, 128}
+                     : m_rows <= (N <= 2560 ? 8 : 4)
+                         ? (N <= 5120 ? Choice{mk_.fitq2_dense_split4, 16, 128} : Choice{mk_.fitq2_dense_split2, 16, 64})
+                         : Choice{mk_.fitq2_dense_slice, 64, 256};
+    return burst.push_args(*c.kernel, static_cast<uint32_t>((N + c.rows - 1) / c.rows),
+                           static_cast<uint32_t>(wide ? (m_rows + 63) / 64 : 1), 1u, static_cast<uint32_t>(c.threads),
+                           1u, 1u, wait, err, mat.va, mat.sc_va, fitq2_input_va(slot), fitq2_input_sum_va(slot), z_va,
                            m_rows, N, mat.cols, static_cast<int32_t>(mat.fitq2_code_id), add_res);
   }
 
@@ -12331,7 +12345,7 @@ class NemoChonkAqlEngine {
       int32_t m_rows, int32_t add_res, Fitq2DensePrep* prep, std::string& err) {
     if (!mk_.fitq2_dense_prep_x || !mk_.fitq2_dense_gemm || !mk_.fitq2_dense_gemm_m8 ||
         !mk_.fitq2_dense_gemm_m64 || !mk_.fitq2_dense_tile || !mk_.fitq2_dense_slice ||
-        !mk_.fitq2_dense_unrot) {
+        !mk_.fitq2_dense_split2 || !mk_.fitq2_dense_split4 || !mk_.fitq2_dense_unrot) {
       err = "NemoChonk Metal library missing dense FITQ2 kernels (k_ncm_fitq2_dense_*)";
       return false;
     }
@@ -12356,7 +12370,7 @@ class NemoChonkAqlEngine {
   }
 
   // Matrices that read one vector: rotated once if they agree on its signs, multiplied side by side.
-  // `beside`, if given, is pushed with the first step and must not depend on it.
+  // `beside`, if given, is pushed with the products, which are long enough to hide it.
   struct Fitq2Job {
     const DevMatrix* mat;
     uint64_t y_va;
@@ -12365,7 +12379,7 @@ class NemoChonkAqlEngine {
   bool emit_fitq2_together(catalyst_metal::MetalBurstBuilder& burst, std::initializer_list<Fitq2Job> jobs,
                            uint64_t x_f32_va, int32_t m_rows, std::string& err, Beside&& beside) {
     const DevMatrix& first = *jobs.begin()->mat;
-    if (!emit_fitq2_rotate_in(burst, first, x_f32_va, 0, m_rows, true, err) || !beside()) return false;
+    if (!emit_fitq2_rotate_in(burst, first, x_f32_va, 0, m_rows, true, err)) return false;
     for (const auto& j : jobs) {
       if (!fitq2_by_pairs(*j.mat, m_rows)) continue;
       if (!emit_fitq2_pack(burst, *j.mat, 0, m_rows, true, err)) return false;
@@ -12378,6 +12392,7 @@ class NemoChonkAqlEngine {
       before += static_cast<size_t>(j.mat->rows);
       wait = false;
     }
+    if (!beside()) return false;
     before = 0;
     wait = true;
     for (const auto& j : jobs) {
@@ -13182,11 +13197,11 @@ class NemoChonkAqlEngine {
           const uint64_t z_sh = fitq2_out_va(0, M), z_lat = fitq2_out_va(static_cast<size_t>(H_sh), M);
           if (!emit_fitq2_rotate_in(burst, db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), 0, M, true, err) ||
               !emit_fitq2_rotate_in(burst, db.ffn_latent_down, r_f32, 1, M, false, err) ||
-              !emit_metal_small_linear(burst, db.ffn_gate_inp, r_f32, sc_va(sc_.router_logits_off), M, false, err) ||
               !emit_fitq2_pack(burst, db.ffn_up_shexp, 0, M, true, err) ||
               !emit_fitq2_pack(burst, db.ffn_latent_down, 1, M, false, err) ||
               !emit_fitq2_multiply(burst, db.ffn_up_shexp, 0, z_sh, M, 0, true, err) ||
               !emit_fitq2_multiply(burst, db.ffn_latent_down, 1, z_lat, M, 0, false, err) ||
+              !emit_metal_small_linear(burst, db.ffn_gate_inp, r_f32, sc_va(sc_.router_logits_off), M, false, err) ||
               !emit_fitq2_activate(burst, db.ffn_up_shexp, z_sh, db.ffn_down_shexp, 0, M, true, err) ||
               !emit_fitq2_rotate_out(burst, db.ffn_latent_down, z_lat, sc_va(sc_.lat_in_off), M, 0, false, err) ||
               !emit_router_pick(false) || !emit_fitq2_pack(burst, db.ffn_down_shexp, 0, M, true, err) ||

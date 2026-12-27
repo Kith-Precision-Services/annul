@@ -7309,6 +7309,8 @@ inline half4 ncm_bytes_to_half4(uint q, half base) {
   return half4(e.x, o.x, e.y, o.y) - base;
 }
 
+// R * kRows running sums a lane: 16 stay in registers on Apple9, with 32 the same product takes half as
+// long again.
 // One simdgroup: row of tiles `tiles` (tc of them) times R inputs. xs[i] points at input i; on
 // return out[i][k] holds, on every lane, the plain sum for row k of the kRows this lane's share holds
 // (share = lane % (16 / kRows)), before centre and scale.
@@ -7381,9 +7383,9 @@ inline void ncm_tile_dense_rows(constant NcmFitq2DenseGemmArgs& a, uint row_tile
   for (int m0 = 0; m0 < a.M; m0 += 8) {
     const int left = a.M - m0;
     if (left == 1) ncm_tile_dense<kCode, 1, 16>(a, row_tile, tw, m0, lane);
-    else if (left == 2) ncm_tile_dense<kCode, 2, 16>(a, row_tile, tw, m0, lane);
-    else if (left <= 4) ncm_tile_dense<kCode, 4, 8>(a, row_tile, tw, m0, lane);
-    else ncm_tile_dense<kCode, 8, 4>(a, row_tile, tw, m0, lane);
+    else if (left == 2) ncm_tile_dense<kCode, 2, 8>(a, row_tile, tw, m0, lane);
+    else if (left <= 4) ncm_tile_dense<kCode, 4, 4>(a, row_tile, tw, m0, lane);
+    else ncm_tile_dense<kCode, 8, 2>(a, row_tile, tw, m0, lane);
   }
 }
 
@@ -7402,6 +7404,68 @@ kernel void k_ncm_fitq2_dense_tile(
   else if (a.code_id == 6) ncm_tile_dense_rows<6u>(a, row_tile, tw, lane);
   else ncm_tile_dense_rows<3u>(a, row_tile, tw, lane);
 }
+
+// One row of tiles to a threadgroup, its inputs split over kSplit simdgroups: a short walk along K for
+// each, so that a matrix with few rows does not wait for one long one.
+template <uint kSplit, uint kCode, int R, int kRows>
+inline void ncm_split_dense(
+    constant NcmFitq2DenseGemmArgs& a, uint row_tile, int m0, uint lane, uint sg, threadgroup float* part) {
+  const uint tc = uint(a.K >> 4), tw = ncm_fitq2_expected_tw(uint(a.code_id));
+  const uint from = sg * tc / kSplit, to = (sg + 1u) * tc / kSplit;
+  device const half* xs[R];
+  for (int i = 0; i < R; ++i) xs[i] = a.X_rot + ulong(min(m0 + i, a.M - 1)) * ulong(a.K) + ulong(from * 16u);
+  float out[R][kRows];
+  ncm_tile_row_product<kCode, R, kRows>(
+      a.tiles + (ulong(row_tile) * ulong(tc) + ulong(from)) * ulong(tw), to - from, tw, xs, lane, out);
+  constexpr uint kShares = 16u / uint(kRows);
+  if (lane < kShares) {
+    for (int i = 0; i < R; ++i) {
+      for (int k = 0; k < kRows; ++k) part[(sg * uint(R) + uint(i)) * 16u + lane * uint(kRows) + uint(k)] = out[i][k];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0u || lane >= 16u) return;
+  const float centre = ncm_tile_centre(uint(a.code_id));
+  const uint n = row_tile * 16u + lane;
+  for (int i = 0; i < R && m0 + i < a.M; ++i) {
+    float v = -centre * a.X_sum[m0 + i];
+    for (uint q = 0u; q < kSplit; ++q) v += part[(q * uint(R) + uint(i)) * 16u + lane];
+    device float* y = a.Y + ulong(m0 + i) * ulong(a.N) + ulong(n);
+    *y = (a.add_residual != 0) ? (*y + v * a.s_eff[n]) : v * a.s_eff[n];
+  }
+}
+
+template <uint kSplit, uint kCode>
+inline void ncm_split_dense_rows(
+    constant NcmFitq2DenseGemmArgs& a, uint row_tile, uint lane, uint sg, threadgroup float* part) {
+  for (int m0 = 0; m0 < a.M; m0 += 4) {
+    if (m0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int left = a.M - m0;
+    if (left == 1) ncm_split_dense<kSplit, kCode, 1, 16>(a, row_tile, m0, lane, sg, part);
+    else if (left == 2) ncm_split_dense<kSplit, kCode, 2, 8>(a, row_tile, m0, lane, sg, part);
+    else ncm_split_dense<kSplit, kCode, 4, 4>(a, row_tile, m0, lane, sg, part);
+  }
+}
+
+// Grid: (ceil(N / 16), 1, 1), Block: 32 * kSplit.
+template <uint kSplit>
+[[kernel]] void k_ncm_fitq2_dense_split_t(
+    constant NcmFitq2DenseGemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float part[kSplit * 4u * 16u];
+  if (tgid.x * 16u >= uint(a.N)) return;
+  if (a.code_id >= 7) ncm_split_dense_rows<kSplit, 7u>(a, tgid.x, lane, sg, part);
+  else if (a.code_id == 5) ncm_split_dense_rows<kSplit, 5u>(a, tgid.x, lane, sg, part);
+  else if (a.code_id == 6) ncm_split_dense_rows<kSplit, 6u>(a, tgid.x, lane, sg, part);
+  else ncm_split_dense_rows<kSplit, 3u>(a, tgid.x, lane, sg, part);
+}
+
+template [[host_name("k_ncm_fitq2_dense_split2")]] [[kernel]] void k_ncm_fitq2_dense_split_t<2u>(
+    constant NcmFitq2DenseGemmArgs&, uint3, uint, uint);
+template [[host_name("k_ncm_fitq2_dense_split4")]] [[kernel]] void k_ncm_fitq2_dense_split_t<4u>(
+    constant NcmFitq2DenseGemmArgs&, uint3, uint, uint);
 
 struct NcmFitq2MoeTileArgs {
   device const uchar* fm2e_blob;
@@ -7452,6 +7516,22 @@ inline void ncm_tile_expert(
   }
 }
 
+// The pairs of an expert that the threadgroup at sorted position p reads for: the first of each four
+// takes them all, the others none. Returns how many.
+inline int ncm_tile_pairs(constant NcmFitq2MoeTileArgs& a, int p, thread int (&pairs)[4], thread int& eid) {
+  for (int i = 0; i < 4; ++i) pairs[i] = p;
+  if (a.g_off == nullptr) {
+    eid = a.topk_ids[p];
+    return 1;
+  }
+  pairs[0] = a.g_m[p] * a.top_k + a.g_slot[p];
+  eid = a.topk_ids[pairs[0]];
+  if (((p - a.g_off[eid]) & 3) != 0) return 0;
+  const int n = min(4, a.g_off[eid + 1] - p);
+  for (int i = 1; i < n; ++i) pairs[i] = a.g_m[p + i] * a.top_k + a.g_slot[p + i];
+  return n;
+}
+
 // Routed fq3p5 experts, W1 or W2. Pairs (caller, slot) that chose the same expert stand together in
 // the sorted order: the first of each four reads the expert for all four, the others leave at once.
 // Grid: (ceil(N_stride / 64), n_pairs, 1), Block: 128 (4 simdgroups, one row of tiles each).
@@ -7462,18 +7542,9 @@ kernel void k_ncm_fitq2_moe_tile(
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int p = int(tgid.y);
   if (p >= a.n_pairs) return;
-  int pairs[4] = {p, p, p, p};
-  int n = 1;
-  int eid = 0;
-  if (a.g_off == nullptr) {
-    eid = a.topk_ids[p];
-  } else {
-    pairs[0] = a.g_m[p] * a.top_k + a.g_slot[p];
-    eid = a.topk_ids[pairs[0]];
-    if (((p - a.g_off[eid]) & 3) != 0) return;
-    n = min(4, a.g_off[eid + 1] - p);
-    for (int i = 1; i < n; ++i) pairs[i] = a.g_m[p + i] * a.top_k + a.g_slot[p + i];
-  }
+  int pairs[4], eid = 0;
+  const int n = ncm_tile_pairs(a, p, pairs, eid);
+  if (n == 0) return;
   const NcmFm2eEntry ent = ((device const NcmFm2eEntry*)(a.fm2e_blob + 16u))[eid];
   const uint row_tile = tgid.x * 4u + sg;
   if (row_tile * 16u >= ent.rows) {
@@ -7486,8 +7557,59 @@ kernel void k_ncm_fitq2_moe_tile(
     return;
   }
   if (n == 1) ncm_tile_expert<1, 16>(a, ent, pairs, n, row_tile, lane);
-  else if (n == 2) ncm_tile_expert<2, 16>(a, ent, pairs, n, row_tile, lane);
-  else ncm_tile_expert<4, 8>(a, ent, pairs, n, row_tile, lane);
+  else if (n == 2) ncm_tile_expert<2, 8>(a, ent, pairs, n, row_tile, lane);
+  else ncm_tile_expert<4, 4>(a, ent, pairs, n, row_tile, lane);
+}
+
+// k_ncm_fitq2_moe_tile for experts with few rows and many inputs (W2): one row of tiles to a
+// threadgroup, the walk along its inputs split over 4 simdgroups.
+template <int R, int kRows>
+inline void ncm_split_expert(
+    constant NcmFitq2MoeTileArgs& a, NcmFm2eEntry ent, thread const int* pairs, int n, uint row_tile, uint lane, uint sg,
+    threadgroup float* part) {
+  const uint tc = ent.cols >> 4u;
+  device const uchar* ftq = a.fm2e_blob + ent.byte_offset;
+  const ulong tiles_bytes = ulong(ent.rows >> 4u) * ulong(tc) * 112ul;
+  device const float* s_eff = (device const float*)(ftq + ((32ul + tiles_bytes + 31ul) & ~31ul));
+  const uint from = sg * tc / 4u, to = (sg + 1u) * tc / 4u;
+  device const half* xs[R];
+  for (int i = 0; i < R; ++i) xs[i] = a.X_rot + ulong(pairs[min(i, n - 1)]) * ulong(a.K_stride) + ulong(from * 16u);
+  float out[R][kRows];
+  ncm_tile_row_product<3u, R, kRows>(
+      (device const uint*)(ftq + 32u) + (ulong(row_tile) * ulong(tc) + ulong(from)) * 28ul, to - from, 28u, xs, lane, out);
+  constexpr uint kShares = 16u / uint(kRows);
+  if (lane < kShares) {
+    for (int i = 0; i < R; ++i) {
+      for (int k = 0; k < kRows; ++k) part[(sg * uint(R) + uint(i)) * 16u + lane * uint(kRows) + uint(k)] = out[i][k];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0u || lane >= 16u) return;
+  const float centre = ncm_tile_centre(3u);
+  const uint row = row_tile * 16u + lane;
+  for (int i = 0; i < n; ++i) {
+    float y = -centre * a.X_sum[pairs[i]];
+    for (uint q = 0u; q < 4u; ++q) y += part[(q * uint(R) + uint(i)) * 16u + lane];
+    a.lat_partial[ulong(pairs[i]) * ulong(a.N_stride) + ulong(row)] = y * s_eff[row] * a.topk_weights[pairs[i]];
+  }
+}
+
+// Grid: (ceil(N_stride / 16), n_pairs, 1), Block: 128.
+kernel void k_ncm_fitq2_moe_split(
+    constant NcmFitq2MoeTileArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float part[4u * 4u * 16u];
+  if (int(tgid.y) >= a.n_pairs) return;
+  int pairs[4], eid = 0;
+  const int n = ncm_tile_pairs(a, int(tgid.y), pairs, eid);
+  if (n == 0) return;
+  const NcmFm2eEntry ent = ((device const NcmFm2eEntry*)(a.fm2e_blob + 16u))[eid];
+  if (tgid.x * 16u >= ent.rows) return;
+  if (n == 1) ncm_split_expert<1, 16>(a, ent, pairs, n, tgid.x, lane, sg, part);
+  else if (n == 2) ncm_split_expert<2, 8>(a, ent, pairs, n, tgid.x, lane, sg, part);
+  else ncm_split_expert<4, 4>(a, ent, pairs, n, tgid.x, lane, sg, part);
 }
 
 template <uint kCode>
