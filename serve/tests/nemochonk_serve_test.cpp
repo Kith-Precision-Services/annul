@@ -10,6 +10,7 @@
 #include "../../keel/tests/nemochonk_tiny_gguf.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -117,6 +118,51 @@ void test_the_fields_are_read_from_the_body() {
   std::printf("[PASS] scope_key and cache_prompt are read from the body, and refused when they are neither\n");
 }
 
+// Three callers write at once, so each one's writing takes nearly as long as all of them together. A shared step whose
+// time was divided among them would add up to no more than the clock shows.
+void test_writing_time_is_the_callers_own_wait(NanoScheduler& sched, SamplingParams sp) {
+  sp.max_tokens = 100;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<decltype(sched.submit({}, sp, {}))> calls;
+  for (int32_t i = 0; i < 3; ++i) calls.push_back(sched.submit({20 + i, 11, 7, 29}, sp, {}));
+  double together = 0.0;
+  for (const auto& c : calls) {
+    std::unique_lock<std::mutex> lk(c->mu);
+    c->cv.wait(lk, [&] { return c->done || c->failed; });
+    assert(!c->failed && c->generated_tokens == 100);
+    together += c->predicted_ms;
+  }
+  const double clock_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  assert(together > 1.5 * clock_ms && together < 3.0 * clock_ms);
+  std::printf("[PASS] three callers at once: %.1f ms of writing each on average, %.1f ms by the clock\n", together / 3.0, clock_ms);
+}
+
+// An answer of one word that ends by itself: the step that ended it is counted.
+void test_the_last_step_counts(
+    kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, const CliOptions& opts, const SamplingParams& sp) {
+  auto start_clean = [&] { for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i); };
+  std::vector<int32_t> prompt{0, 11, 7, 29, 14, 5};
+  auto ends = tok;
+  {
+    start_clean();
+    NanoScheduler sched(engine, tok, opts);
+    std::string words;
+    do {
+      ++prompt[0];
+      words = ask(sched, prompt, sp).text;
+    } while (words[1] == words[0]);  // its second word is made the end token, so the first must be another
+    ends.eog_ids.insert(static_cast<uint64_t>(words[1] - '0'));
+  }
+  start_clean();
+  NanoScheduler sched(engine, ends, opts);
+  const auto req = sched.submit(prompt, sp, {});
+  std::unique_lock<std::mutex> lk(req->mu);
+  req->cv.wait(lk, [&] { return req->done || req->failed; });
+  assert(!req->failed && req->finish_reason == "stop" && req->generated_tokens == 1);
+  assert(req->predicted_ms > 0.01);  // a whole step, not the moment between two readings of the clock
+  std::printf("[PASS] an answer of one word that ends by itself took %.3f ms\n", req->predicted_ms);
+}
+
 }  // namespace
 
 int main() {
@@ -145,10 +191,11 @@ int main() {
   CliOptions opts{};
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
-  NanoScheduler sched(engine, tok, opts);
-
   SamplingParams greedy{};
   greedy.temperature = 0.0;
+  test_the_last_step_counts(engine, tok, opts, greedy);
+  for (int32_t i = 0; i < init.max_slots; ++i) engine.reset_slot(i);
+  NanoScheduler sched(engine, tok, opts);
   SamplingParams seeded{};
   seeded.temperature = 1.0;
   seeded.seeded = true;
@@ -158,5 +205,7 @@ int main() {
   test_a_page_meets_only_its_owner(sched, greedy);
   test_a_call_that_keeps_nothing(sched, greedy);
   test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
+  test_writing_time_is_the_callers_own_wait(sched, greedy);
+  test_writing_time_is_the_callers_own_wait(sched, seeded);
   return 0;
 }
