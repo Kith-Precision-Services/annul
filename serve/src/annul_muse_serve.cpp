@@ -3847,7 +3847,7 @@ struct MuseJob {
   int32_t day = 0;
   int32_t first_message_end = 0;
   int32_t system_end = 0;
-  bool page_freshened = false;
+  std::chrono::steady_clock::time_point page_freshened{};  // when its caller's page was marked as in use again, once
   ParsedChatRequest req;
   // One root per request, including explicit seed zero, independent of slot reuse.
   const uint64_t sampling_seed;
@@ -5340,12 +5340,20 @@ class MuseScheduler {
   // Whoever has come back since the last look, before any page is moved, dropped or written over.
   void freshen_pages_asked_for() {
     std::vector<std::shared_ptr<MuseJob>> back;
+    const auto now = std::chrono::steady_clock::now();
+    auto since = std::chrono::steady_clock::time_point::max();
     {
       std::lock_guard<std::mutex> lk(q_mu_);
       for (const auto& job : pending_) {
-        if (job && !std::exchange(job->page_freshened, true) && job->req.images.empty()) back.push_back(job);
+        if (!job || !job->req.images.empty()) continue;
+        if (job->page_freshened == std::chrono::steady_clock::time_point{}) {
+          job->page_freshened = now;
+          back.push_back(job);
+        }
+        since = std::min(since, job->page_freshened);
       }
     }
+    engine_.callers_wait_since(since);
     for (const auto& job : back) {
       if (job->days.empty()) engine_.freshen_page(job->ptoks);
       for (const auto& page : job->days) engine_.freshen_page(page.toks);

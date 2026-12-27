@@ -69,9 +69,13 @@ template<class Pool, class MayGo>
 // the last who did.
 inline constexpr int32_t kTakenCopyS = 600;
 
-// The standby copy to give up first, or pool.size(): one taken back by the only caller it had, then the one whose
-// caller has been away longest. With `than`, of the latter only one away since before that: a newer page never goes for
-// an older one.
+// Whether a standby copy is spare: taken back by the only caller it had, whose page still stands in a lane. Giving it up
+// costs nobody a walk. A copy whose caller has lost that page since is `alone`, all she has.
+template<class Copy>
+[[nodiscard]] constexpr bool is_spare(const Copy& c) noexcept { return c.taken == 1 && !c.alone; }
+
+// The standby copy to give up first, or pool.size(): a spare one, then the one whose caller has been away longest. With
+// `than`, of the latter only one away since before that: a newer page never goes for an older one.
 // `keep`: the copy_id of one that stays whatever its age, 0 for none.
 template<class Pool, class Time>
 [[nodiscard]] size_t oldest_standby(const Pool& pool, const int32_t* pinned, const Time* than, uint64_t keep = 0u) noexcept {
@@ -79,9 +83,9 @@ template<class Pool, class Time>
   for (size_t i = 0; i < pool.size(); ++i) {
     const auto& c = pool[i];
     if (!c.standby || (pinned && static_cast<int32_t>(i) == *pinned) || (keep != 0u && c.copy_id == keep)) continue;
-    if (than && c.taken != 1 && !(c.lane_last_used < *than)) continue;
+    if (than && !is_spare(c) && !(c.lane_last_used < *than)) continue;
     const bool first = oldest == pool.size() ||
-        ((c.taken == 1) != (pool[oldest].taken == 1) ? c.taken == 1 : c.lane_last_used < pool[oldest].lane_last_used);
+        (is_spare(c) != is_spare(pool[oldest]) ? is_spare(c) : c.lane_last_used < pool[oldest].lane_last_used);
     if (first) oldest = i;
   }
   return oldest;
@@ -158,6 +162,15 @@ struct IdleLane {
 // instructions share most of a copy too, and are not her.
 [[nodiscard]] constexpr bool is_her_own_copy(size_t rows, int32_t asked_rows) noexcept {
   return asked_rows > 0 && rows + 16u >= static_cast<size_t>(asked_rows);
+}
+
+// Whether a caller who shares `shared` rows of a page of `rows` goes on from it: she has all that was asked there, and at
+// least half of it. One who opens with the same long instructions and asks something else as short has nearly all that was
+// asked too, and a long answer would be lost for him. Where her own answer was longer than all before it she is not told
+// from him: her page then steps aside and comes back to her, and nothing is lost.
+[[nodiscard]] constexpr bool goes_on_from(int32_t shared, int32_t asked_rows, int32_t rows) noexcept {
+  const int32_t asked = asked_rows > 0 && asked_rows < rows ? asked_rows : rows;
+  return shared >= rows / 2 && is_her_own_copy(static_cast<size_t>(shared > 0 ? shared : 0), asked);
 }
 
 // Whole pages that rows [0, rows) touch.

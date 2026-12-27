@@ -527,7 +527,7 @@ void test_standby_keeps_to_its_room() {
   const int32_t pinned = 3;
   assert(muse_kv::snapshot_victim(pool, nullptr, on_card) == 3 && muse_kv::snapshot_victim(pool, &pinned, on_card) == 1);
   assert(muse_kv::snapshot_victim(pool, nullptr, [](const Copy& c) { return c.standby; }) == 2);
-  struct Away { bool standby; int lane_last_used; int taken = 0; uint64_t copy_id = 0; };
+  struct Away { bool standby; int lane_last_used; int taken = 0; uint64_t copy_id = 0; bool alone = false; };
   const std::vector<Away> away{{true, 50}, {false, 1}, {true, 20}, {true, 30}};
   const int32_t held = 2;
   const int before = 20, after = 21;
@@ -538,6 +538,7 @@ void test_standby_keeps_to_its_room() {
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 1}, {true, 95, 1}}, nullptr, &before) == 1);
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 2}}, nullptr, any) == 0);
   assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20, 0, 7}, {true, 90, 1, 8}}, nullptr, any, 8) == 0);  // kept until its page is out
+  assert(muse_kv::oldest_standby(std::vector<Away>{{true, 20}, {true, 90, 1, 8, true}}, nullptr, any) == 0);  // all she has
   std::printf("[PASS] standby keeps to its budget and the host's floor, and card pressure never picks its copies\n");
 }
 
@@ -777,6 +778,61 @@ void test_a_strangers_page_never_replaces_her_copy(Seat& s) {
   std::printf("[PASS] a stranger's page never replaces the copy of the one whose lane it got\n");
 }
 
+// A copy taken back is spare only while its caller's page stands in a lane. Once that page is lost it is all she has, and
+// makes way by its age like any other.
+void test_a_copy_that_is_all_she_has_waits_its_turn(Seat& s) {
+  const Toks older = page(200, 50), hers = page(200, 51);
+  for (const Toks& p : {older, hers}) {
+    s.read(0, p);
+    assert(s.engine.evict_lru_slot());
+  }
+  assert(s.read(0, join(hers, page(4, 5))).warm >= 199);
+  s.engine.reset_slot(0);  // the page she went on to is lost
+  const auto dropped = s.engine.standby_stats().dropped;
+  for (int i = 60; s.engine.standby_stats().dropped == dropped; ++i) {
+    s.read(1, page(200, i));
+    assert(s.engine.evict_lru_slot());
+  }
+  assert(s.engine.standby_prefix_len(older) == 0 && s.engine.standby_prefix_len(hers) == 199);
+  std::printf("[PASS] a copy that is all its caller has left makes way by its age, not first\n");
+}
+
+// A new mark takes the place of a page left long ago, never of one whose caller is back and waits for a lane.
+void test_a_mark_does_not_cost_the_page_of_one_who_waits(Seat& s) {
+  const Toks waiting = page(300, 1);
+  for (const bool is_back : {false, true}) {
+    s.engine.reset_all_slots();
+    s.read(0, waiting);
+    assert(s.engine.evict_lru_slot() && s.engine.standby_stats().copies == 1);
+    s.engine.callers_wait_since(is_back ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point::max());
+    if (is_back) s.engine.freshen_page(join(waiting, page(4, 5)));
+    s.read(1, page(300, 9));
+    assert(s.engine.standby_stats().copies == (is_back ? 1 : 0));
+    s.engine.reset_slot(1);
+  }
+  s.engine.callers_wait_since(std::chrono::steady_clock::time_point::max());
+  assert(s.read(0, join(waiting, page(4, 5))).warm == 300);
+  std::printf("[PASS] a turn mark never costs the page of a caller who is back and waits\n");
+}
+
+// For a new mark a spare copy goes first, though it is the newest: its caller's page stands in a lane, and the other
+// copies are all their callers have.
+void test_a_mark_takes_a_spare_copy_first(Seat& s) {
+  const auto stats = [&] { return s.engine.standby_stats(); };
+  const Toks away = page(380, 1), hers = page(380, 2);
+  for (const Toks& p : {away, hers}) {
+    s.read(0, p);
+    assert(s.engine.evict_lru_slot());
+  }
+  s.read(1, page(300, 3)), s.read(2, page(300, 4));
+  const auto before = stats();
+  assert(before.copies == 2 && before.marks == 4 && before.dropped == 0);
+  assert(before.bytes + before.mark_bytes / 4 * 5 > before.budget);  // one mark more has no room beside all that
+  assert(s.read(0, join(hers, page(4, 5))).warm == 380);
+  assert(stats().dropped == 1 && s.engine.standby_prefix_len(away) == 379 && s.engine.standby_prefix_len(hers) == 0);
+  std::printf("[PASS] a turn mark takes a spare copy before a page that is all its caller has\n");
+}
+
 // A lane is taken over in place only by who goes on from all its caller had asked. A shared opening, however long, is not that.
 void test_a_shared_opening_does_not_cost_her_page(Seat& s) {
   const Toks opening = page(300, 7), hers = join(opening, page(100, 8)), his = join(opening, page(60, 9));
@@ -789,6 +845,14 @@ void test_a_shared_opening_does_not_cost_her_page(Seat& s) {
   assert(s.engine.put_page_aside(0, his, true) && s.engine.slot_pos(0) == 0);
   assert(s.read(0, his).warm == 300);
   assert(s.engine.standby_prefix_len(hers) == 399 && s.read(1, hers).warm == 399);
+  // Nor is one who opens the same and asks something else as short as what she asked: her long answer would be lost.
+  s.engine.reset_all_slots();
+  const Toks brief = join(opening, page(10, 8));
+  s.write_alone(0, s.read(0, brief).next, 330);
+  const Toks other = join(opening, page(10, 9));
+  assert(s.engine.put_page_aside(0, other, true) && s.engine.slot_pos(0) == 0);
+  assert(s.read(0, other).warm == 300);  // he opens from her copy, and his page does not replace it when it moves out
+  assert(s.engine.run_standby(0.0) && s.engine.standby_stats().copies == 2);
   std::printf("[PASS] a page that shares only an opening with the next caller waits in host memory, whole\n");
 }
 
@@ -1280,6 +1344,9 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_standby_copies_come_and_go, Shape{.standby = true, .standby_mib = 1});
   on_a_fresh_seat(test_standby_copies_age_out, Shape{.standby = true, .standby_mib = 1, .idle_ttl_s = 2});
   on_a_fresh_seat(test_a_strangers_page_never_replaces_her_copy, kLongRings);
+  on_a_fresh_seat(test_a_copy_that_is_all_she_has_waits_its_turn, Shape{.standby = true, .standby_mib = 1});
+  on_a_fresh_seat(test_a_mark_does_not_cost_the_page_of_one_who_waits, Shape{.target_window = 96, .assistant_window = 96, .ring = 160, .standby = true, .standby_mib = 1});
+  on_a_fresh_seat(test_a_mark_takes_a_spare_copy_first, Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .standby = true, .standby_mib = 2});
   on_a_fresh_seat(test_a_shared_opening_does_not_cost_her_page, kLongRings);
   on_a_fresh_seat(test_marks_and_copies_share_one_budget, Shape{.target_window = 96, .assistant_window = 96, .ring = 160, .standby = true, .standby_mib = 1});
   on_a_fresh_seat(test_marks_go_when_the_host_is_short_without_standby);

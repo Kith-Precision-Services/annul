@@ -2358,7 +2358,7 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     s.asked_rows = 0;
     drop_mark(s.turn_mark);
-    s.came_from = 0u;
+    let_go_of_copy(s);
     s.has_vision = false;
     s.vision_sig = 0u;
     s.ss_tree_carry.clear();
@@ -2596,7 +2596,7 @@ class MuseGlimmerEngine {
       if (prefix_pool_[i].standby && idle(prefix_pool_[i].lane_last_used) >= opts_.slot_idle_ttl_s) drop_prefix_snapshot(i);
     }
     for (size_t i = prefix_pool_.size(); i-- > 0u;) {
-      if (prefix_pool_[i].taken > 0 && idle(prefix_pool_[i].lane_last_used) >= muse_kv::kTakenCopyS) drop_prefix_snapshot(i);
+      if (prefix_pool_[i].taken > 0 && !prefix_pool_[i].alone && idle(prefix_pool_[i].lane_last_used) >= muse_kv::kTakenCopyS) drop_prefix_snapshot(i);
     }
     while (standby_copies_.load() > 0 && standby_room().host_is_short() && drop_oldest_standby()) {}
     while (marks_.load() > 0 && standby_room().host_is_short() && drop_oldest_mark()) {}  // then the lanes' marks
@@ -2645,14 +2645,22 @@ class MuseGlimmerEngine {
   }
 
 #if ANNUL_MUSE_HAS_GPU
-  // Whether `prompt` goes on from a lane's page: it has all that was asked there. One who only opens with the same long
-  // instructions does not, however much that is. How far the assistant must step back is not asked: that loses no page.
+  // Whether `prompt` goes on from a lane's page. How far the assistant must step back is not asked: that loses no page.
   [[nodiscard]] bool goes_on_from(int32_t slot_id, std::span<const int32_t> prompt) const noexcept {
     const auto& s = slots_[static_cast<size_t>(slot_id)];
-    const int32_t asked = s.asked_rows > 0 ? std::min(s.asked_rows, s.pos) : s.pos;
-    return muse_kv::is_her_own_copy(static_cast<size_t>(page_reuse(slot_id, prompt, /*may_draft=*/false).tokens), asked);
+    return muse_kv::goes_on_from(page_reuse(slot_id, prompt, /*may_draft=*/false).tokens, s.asked_rows, s.pos);
   }
 #endif
+
+  // Since when the caller waiting longest for a lane has waited, or max() when none does. A page asked for since then does
+  // not make way for a turn mark, unless it is spare.
+  void callers_wait_since(std::chrono::steady_clock::time_point since) noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    callers_wait_since_ = since;
+#else
+    (void)since;
+#endif
+  }
 
   // Before an idle lane goes to a caller who does not go on from its page: the page waits in host memory from now on,
   // since its own caller may be back before any idle limit. Returns true if it moved.
@@ -3704,7 +3712,7 @@ class MuseGlimmerEngine {
     PageReuse kept = page_reuse(slot_id, full_prompt_tokens, may_draft);
 #if ANNUL_MUSE_HAS_GPU
     // Someone else has the lane now: the copy its last caller came from stays hers, and this page does not replace it.
-    if (!goes_on_from(slot_id, full_prompt_tokens)) slots_[static_cast<size_t>(slot_id)].came_from = 0u;
+    if (!goes_on_from(slot_id, full_prompt_tokens)) let_go_of_copy(slots_[static_cast<size_t>(slot_id)]);
     bool from_elsewhere = false;
     if (pp_active() || (can_copy_pages() && (kClonesSlots || !prefix_pool_.empty()))) {
       int32_t donor_slot = -1;
@@ -12368,6 +12376,7 @@ class MuseGlimmerEngine {
     int32_t asked_rows = 0;
     uint64_t copy_id = 0u;
     int32_t taken = 0;  // how many callers have taken it back whole
+    bool alone = false;      // the page its caller went on to is lost, and this is all she has
     bool is_mark = false;     // ring rows only, kept for one page: counted apart from the copies
     uint64_t words_hash = 0;  // of a mark: the page's words up to it, so a page read over since is not mistaken for it
     std::unique_ptr<PrefixSnapshot> turn_mark{};  // of a standby copy: the mark its lane had
@@ -12402,6 +12411,7 @@ class MuseGlimmerEngine {
   std::atomic<uint64_t> marks_used_{0};
   std::atomic<int32_t> standby_copies_{0};
   uint64_t next_copy_id_ = 0u;
+  std::chrono::steady_clock::time_point callers_wait_since_ = std::chrono::steady_clock::time_point::max();
   size_t host_free_for_test_ = 0u;
   bool driver_refuses_for_test_ = false;
   std::atomic<uint64_t> standby_moved_{0};
@@ -12433,6 +12443,16 @@ class MuseGlimmerEngine {
     }
     if (oldest) drop_mark(oldest->turn_mark);
     return oldest != nullptr;
+  }
+
+  // A lane's page is lost or someone else's now: the copy it went on from is all its caller has, unless another lane still
+  // holds a page that went on from it.
+  void let_go_of_copy(MuseSlotState& s) noexcept {
+    const uint64_t copy = std::exchange(s.came_from, 0u);
+    if (copy == 0u || std::ranges::any_of(slots_, [&](const auto& o) { return o.came_from == copy; })) return;
+    for (auto& ps : prefix_pool_) {
+      if (ps.copy_id == copy) ps.alone = true;
+    }
   }
 
   void drop_mark(std::unique_ptr<PrefixSnapshot>& mark) noexcept {
@@ -12813,14 +12833,15 @@ class MuseGlimmerEngine {
     return true;
   }
 
-  // What host memory gets back if every copy and every other lane's mark not active since `than` went for lane `s`.
+  // What host memory gets back if every spare copy, and every copy and other lane's mark not active since `than`, went
+  // for lane `s`.
   [[nodiscard]] size_t standby_older_bytes(const MuseSlotState& s, std::chrono::steady_clock::time_point than,
                                            const int32_t* pinned, uint64_t keep) const noexcept {
     size_t older = 0;
     for (size_t i = 0; i < prefix_pool_.size(); ++i) {
       const auto& ps = prefix_pool_[i];
       if (!ps.standby || (pinned && static_cast<size_t>(*pinned) == i) || (keep != 0u && ps.copy_id == keep)) continue;
-      if (ps.taken == 1 || ps.lane_last_used < than) older += ps.bytes + (ps.turn_mark ? ps.turn_mark->bytes : 0u);
+      if (muse_kv::is_spare(ps) || ps.lane_last_used < than) older += ps.bytes + (ps.turn_mark ? ps.turn_mark->bytes : 0u);
     }
     for (const auto& o : slots_) {
       if (&o != &s && o.turn_mark && !o.in_use && o.last_used < than) older += o.turn_mark->bytes;
@@ -12854,7 +12875,7 @@ class MuseGlimmerEngine {
   }
 
   // Called where a prompt has just been read, before its first answer word is written into the rings. Marks and standby
-  // copies share one budget: for a new mark the longest not active make way, copies first, then other lanes' marks.
+  // copies share one budget: for a new mark spare copies make way, then those longest not active, then other lanes' marks.
   void save_turn_mark(int32_t slot_id) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t n = s.pos;
@@ -12876,7 +12897,7 @@ class MuseGlimmerEngine {
       m = std::make_unique<PrefixSnapshot>();
       m->is_mark = true;
       const size_t bytes = copy_span_bytes(span);
-      const auto than = s.last_used;
+      const auto than = std::min(s.last_used, callers_wait_since_);  // a page asked for since then has its caller waiting
       if (!standby_room().could_fit(bytes, standby_older_bytes(s, than, nullptr, 0u))) return drop_mark(m);
       while (!standby_room().fits(bytes)) {
         if (!drop_oldest_standby(nullptr, &than) && !drop_oldest_mark(&than, &s)) return drop_mark(m);
@@ -12981,6 +13002,7 @@ class MuseGlimmerEngine {
     const size_t held = ps.bytes;
     const double idle_s = ms_between(ps.lane_last_used, t0) / 1000.0;
     prefix_pool_.push_back(std::move(ps));
+    s.came_from = 0u;  // her page is safe, so what it went on from is not all she has
     reset_slot(slot_id);
     ++standby_moved_;
     const auto freed = Clock::now();
@@ -13040,9 +13062,11 @@ class MuseGlimmerEngine {
     touch_slot_state(dst);
     ps.last_used_seq = ++prefix_pool_seq_;
     ps.lane_last_used = dst.last_used;
-    if (muse_kv::is_her_own_copy(prefix_tokens.size(), ps.asked_rows)) {
+    if (muse_kv::goes_on_from(n_tok, ps.asked_rows, static_cast<int32_t>(ps.tokens.size()))) {
       ++ps.taken;  // and stays a while, for others who start from the same text
+      if (dst.came_from != ps.copy_id) let_go_of_copy(dst);
       dst.came_from = ps.copy_id;
+      ps.alone = false;
     }
     while (standby_room().held > standby_room().budget && drop_oldest_standby()) {}  // hers first, now that she has it back
     ++standby_restored_;
