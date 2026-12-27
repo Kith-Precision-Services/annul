@@ -1232,6 +1232,25 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  // The first tokens of a verify pass at base_pos stand. The rows the drafter wrote while guessing past base_pos
+  // came from its own hidden states: they are void, and each kept token gets its row from the trunk's.
+  void gather_kept_rows(MtpRowFeed& feed, int32_t slot, int32_t base_pos, std::span<const int32_t> kept,
+                        const float* verify_h) {
+    if (auto* sl = slot_state(slot)) sl->mtp_rows.cut(base_pos);
+    gather_mtp_rows(feed, slot, base_pos, kept, verify_h, nullptr);
+  }
+
+  // Hidden states of the last trunk pass, row by row, as the drafter takes them.
+  [[nodiscard]] const float* last_pass_h() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return reinterpret_cast<const float*>(scratch_buf_.cpu_bytes() + sc_.norm1_f32_off);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return reinterpret_cast<const float*>(m_scratch_buf_.host_bytes() + sc_.norm1_f32_off);
+#else
+    return host_slots_[static_cast<size_t>(active_slot_)].tree_h_trace.data();
+#endif
+  }
+
   // One trunk pass over tokens that stand for good, with the look-back rows they complete.
   bool forward_trunk_fed(
       std::span<const int32_t> tokens,
@@ -2114,6 +2133,10 @@ class NemoChonkAqlEngine {
 #endif
     }
     set_active_mtp_pos(std::max(0, active_pos() - 1));
+    MtpRowFeed feed;
+    gather_kept_rows(feed, active_slot_, base_pos,
+                     std::span<const int32_t>(draft_tokens).first(static_cast<size_t>(n_keep)), last_pass_h());
+    if (!write_mtp_rows(feed, err)) return false;
     stats.mtp_accepted = n_acc;
     stats.tokens_emitted = static_cast<int32_t>(emitted.size());
     stats.wall_ms = std::chrono::duration<double, std::milli>(
@@ -2323,7 +2346,9 @@ class NemoChonkAqlEngine {
 #endif
   }
 
-  bool rollback_mtp_chain(int32_t base_pos, int32_t n_keep, int32_t total_verify, std::string& err) {
+  // Keeps the first n_keep of the `verified` tokens that the last verify pass ran at base_pos.
+  bool rollback_mtp_chain(int32_t base_pos, int32_t n_keep, std::span<const int32_t> verified, std::string& err) {
+    const int32_t total_verify = static_cast<int32_t>(verified.size());
     if (n_keep < 1 || n_keep > total_verify) {
       err = "rollback_mtp_chain invalid n_keep";
       return false;
@@ -2373,7 +2398,9 @@ class NemoChonkAqlEngine {
 #endif
     }
     set_active_mtp_pos(std::max(0, active_pos() - 1));
-    return true;
+    MtpRowFeed feed;
+    gather_kept_rows(feed, active_slot_, base_pos, verified.first(static_cast<size_t>(n_keep)), last_pass_h());
+    return write_mtp_rows(feed, err);
   }
 
   // Batched multi-slot native MTP (blk.40) draft step across B slots simultaneously.
@@ -2452,11 +2479,24 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> base_pos,
       int32_t W,
       std::span<const int32_t> keep_arr,
+      std::span<const int32_t> flat_tokens,
       std::string& err) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    return rollback_verify_slots_aql(slot_ids, base_pos, W, keep_arr, err);
+    if (flat_tokens.size() != slot_ids.size() * static_cast<size_t>(std::max(W, 0))) {
+      err = "rollback_verify_slots needs the verified tokens";
+      return false;
+    }
+    if (!rollback_verify_slots_aql(slot_ids, base_pos, W, keep_arr, err)) return false;
+    MtpRowFeed feed;
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      const size_t row0 = i * static_cast<size_t>(W);
+      gather_kept_rows(feed, slot_ids[i], base_pos[i],
+                       flat_tokens.subspan(row0, static_cast<size_t>(keep_arr[i])),
+                       last_pass_h() + row0 * static_cast<size_t>(arch_.dim));
+    }
+    return write_mtp_rows(feed, err);
 #else
-    (void)slot_ids; (void)base_pos; (void)W; (void)keep_arr;
+    (void)slot_ids; (void)base_pos; (void)W; (void)keep_arr; (void)flat_tokens;
     err = "rollback_verify_slots requires Catalyst-AQL backend";
     return false;
 #endif
@@ -2494,6 +2534,16 @@ class NemoChonkAqlEngine {
         return false;
       }
     }
+    // No draft step wrote the row before these tokens.
+    MtpRowFeed feed;
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      auto* sl = slot_state(slot_ids[i]);
+      sl->mtp_rows.cut(sl->cur_pos - 1);
+      if (sl->cur_pos > 0) {
+        gather_mtp_rows(feed, slot_ids[i], sl->cur_pos, tokens.subspan(i, 1), nullptr, sl->trunk_last_h.data());
+      }
+    }
+    if (!write_mtp_rows(feed, err)) return false;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return forward_slots_aql(slot_ids, tokens, out_argmax, out_logits, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL

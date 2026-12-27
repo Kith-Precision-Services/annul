@@ -1591,6 +1591,105 @@ void test_prompt_reaches_the_drafter(
   });
 }
 
+// Every kept word leaves its row behind, also when a step kept everything it drafted.
+void test_accepted_words_leave_no_hole(
+    const std::vector<std::span<const uint8_t>>& shards, tq_kv::VellumKvQuantMode q, const char* hsaco_env) {
+  run_isolated([&]() {
+    std::string err;
+    NemoChonkAqlEngine eng, ref;
+    assert(eng.init(lookback_opts(32, 128, q, hsaco_env), err) && eng.load_model_from_memory(shards, err));
+    assert(ref.init(lookback_opts(32, 128, q, hsaco_env), err) && ref.load_model_from_memory(shards, err));
+    const std::vector<int32_t> prompt = {3, 11, 7, 29, 14, 5, 42, 19, 8, 61};
+    auto same_as_whole = [&](const std::vector<int32_t>& seq) {
+      assert(eng.active_pos() == static_cast<int32_t>(seq.size()));
+      assert(eng.mtp_lookback_rows(eng.active_slot()) == eng.active_pos() - 1);
+      const float diff = worst_diff(guess_next(eng, 17), guess_with_all_rows(ref, seq, 17));
+      assert(diff < kSameGuess);
+      return diff;
+    };
+
+    // One caller, depth 4: two steps that keep `keep` of five, each after a real draft.
+    float worst = 0.0f;
+    for (int32_t keep = 1; keep <= 5; ++keep) {
+      eng.reset_state();
+      int32_t unused = 0;
+      assert(eng.prefill(prompt, unused, nullptr, true, err));
+      std::vector<int32_t> seq = prompt;
+      for (const std::vector<int32_t>& step : {std::vector<int32_t>{21, 13, 37, 50, 12}, {9, 44, 18, 2, 55}}) {
+        const int32_t base = eng.active_pos();
+        std::vector<int32_t> toks, am;
+        std::vector<std::vector<float>> lg;
+        assert(eng.draft_mtp_logits(step[0], base, 4, toks, lg, err));
+        assert(eng.verify_mtp_chain(step, am, nullptr, err));
+        assert(eng.rollback_mtp_chain(base, keep, step, err));
+        seq.insert(seq.end(), step.begin(), step.begin() + keep);
+      }
+      worst = std::max(worst, same_as_whole(seq));
+    }
+    std::printf("[PASS] one caller, depth 4: 1 to 5 kept words leave no hole (diff %.1e)\n", worst);
+
+    // Several callers without drafts, one word each.
+    eng.reset_state();
+    const std::vector<int32_t> ids = {0, 1, 2};
+    std::vector<std::vector<int32_t>> seqs;
+    auto open_slots = [&]() {
+      seqs.clear();
+      for (int32_t sid : ids) {
+        eng.reset_slot(sid);
+        eng.select_slot(sid);
+        std::vector<int32_t> p(prompt.begin(), prompt.begin() + 6 + sid);
+        int32_t unused = 0;
+        assert(eng.prefill(p, unused, nullptr, true, err));
+        seqs.push_back(std::move(p));
+      }
+    };
+    open_slots();
+    for (int32_t s = 0; s < 3; ++s) {
+      std::vector<int32_t> toks, am;
+      for (int32_t sid : ids) toks.push_back((sid * 19 + s * 7 + 4) % 64);
+      assert(eng.forward_decode_slots(ids, toks, am, nullptr, err));
+      for (int32_t sid : ids) seqs[static_cast<size_t>(sid)].push_back(toks[static_cast<size_t>(sid)]);
+    }
+    worst = 0.0f;
+    for (int32_t sid : ids) {
+      eng.select_slot(sid);
+      worst = std::max(worst, same_as_whole(seqs[static_cast<size_t>(sid)]));
+    }
+    std::printf("[PASS] several callers without drafts leave no hole (diff %.1e)\n", worst);
+
+    // Several callers at depth 1, each keeping its own number of words.
+    if (!eng.supports_batched_mtp()) {
+      std::printf("[SKIP] several callers at depth 1: this backend drafts for one caller only\n");
+      return;
+    }
+    open_slots();
+    for (int32_t s = 0; s < 4; ++s) {
+      std::vector<int32_t> base, first, m_pos, flat, am, keep;
+      for (int32_t sid : ids) {
+        base.push_back(eng.slot_pos(sid));
+        m_pos.push_back(base.back() - 1);
+        first.push_back((sid * 19 + s * 7 + 4) % 64);
+        flat.push_back(first.back());
+        flat.push_back((sid * 5 + s * 11 + 1) % 64);
+        keep.push_back((s == 0 || sid == 0) ? 2 : 1 + (s + sid) % 2);
+      }
+      assert(eng.forward_mtp_slots(ids, first, m_pos, /*from_trunk_h=*/true, am, nullptr, err));
+      assert(eng.forward_verify_slots(ids, flat, 2, am, nullptr, err));
+      assert(eng.rollback_verify_slots(ids, base, 2, keep, flat, err));
+      for (int32_t sid : ids) {
+        const size_t i = static_cast<size_t>(sid);
+        seqs[i].insert(seqs[i].end(), flat.begin() + 2 * sid, flat.begin() + 2 * sid + keep[i]);
+      }
+    }
+    worst = 0.0f;
+    for (int32_t sid : ids) {
+      eng.select_slot(sid);
+      worst = std::max(worst, same_as_whole(seqs[static_cast<size_t>(sid)]));
+    }
+    std::printf("[PASS] several callers at depth 1 leave no hole (diff %.1e)\n", worst);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1621,6 +1720,7 @@ int main() {
 #endif
   for (const auto q : {tq_kv::VellumKvQuantMode::FP16, tq_kv::VellumKvQuantMode::TQ4}) {
     test_prompt_reaches_the_drafter(shards, q, hsaco_env);
+    test_accepted_words_leave_no_hole(shards, q, hsaco_env);
   }
   std::string err;
   run_isolated([&]() {
@@ -3787,7 +3887,7 @@ int main() {
         const int32_t base_pos = eng_bat.pos();
         // Verify M=5 (records 4-token BF16 solo GDP trace on AQL; exercises cnt<=4 sdot4 + _c2/_c3 + shortlist!)
         assert(eng_bat.verify_mtp_chain(verify5, am_v, nullptr, err));
-        assert(eng_bat.rollback_mtp_chain(base_pos, n_keep, 5, err));
+        assert(eng_bat.rollback_mtp_chain(base_pos, n_keep, verify5, err));
         assert(eng_bat.pos() == base_pos + n_keep);
 
         // Reference sequential decode of only the n_keep kept tokens

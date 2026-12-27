@@ -3953,7 +3953,7 @@ class NanoScheduler {
       emitted.push_back(sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng));
     }
     const int32_t n_keep = 1 + n_acc;
-    if (!engine_.rollback_mtp_chain(base_pos, n_keep, eff_draft + 1, err)) return false;
+    if (!engine_.rollback_mtp_chain(base_pos, n_keep, draft_toks, err)) return false;
     stats.mtp_accepted = n_acc;
     stats.tokens_emitted = static_cast<int32_t>(emitted.size());
     return true;
@@ -4117,7 +4117,7 @@ class NanoScheduler {
       total_emitted += emitted[static_cast<size_t>(b)].size();
     }
 
-    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, err)) return false;
+    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, flat_verify, err)) return false;
 
     const double bat_ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t_bat0)
