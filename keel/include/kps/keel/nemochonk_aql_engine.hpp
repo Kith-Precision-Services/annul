@@ -1241,6 +1241,13 @@ class NemoChonkAqlEngine {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (!write_mtp_rows_aql(feed, err)) return false;
 #else
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (!mtp_lora_loaded_) {
+      if (!write_mtp_rows_metal(feed, err)) return false;
+      for (size_t i = 0; i < feed.pos.size(); ++i) slot_state(feed.slot[i])->mtp_rows.wrote(feed.pos[i]);
+      return true;
+    }
+#endif
     const int32_t prev = active_slot_;
     bool ok = true;
     for (size_t i = 0; ok && i < feed.pos.size(); ++i) {
@@ -11762,6 +11769,11 @@ class NemoChonkAqlEngine {
     carve(static_cast<size_t>(kFitq2InputSlots) * fitq2_input_stride_, sc_.fitq2_dense_pack_off);
     carve(static_cast<size_t>(kFitq2InputSlots) * fitq2_sum_stride_, sc_.fitq2_dense_sum_off);
     carve(fitq2_sum_stride_, sc_.help_sum_off);
+    mtp_feed_rows_cap_ = std::min<size_t>(M, 512u);
+    if (has_mtp()) {
+      carve(mtp_feed_rows_cap_ * static_cast<size_t>(arch_.dim) * sizeof(float), sc_.mtp_feed_h_off);
+      carve(mtp_feed_rows_cap_ * 2u * static_cast<size_t>(arch_.dim) * sizeof(float), sc_.mtp_feed_cat_off);
+    }
     // Rotated outputs that wait side by side: q, k, v and gate, or an up projection and the latent one.
     size_t fitq2_out_rows = 0;
     fitq2_trunk_ = !dev_blocks_.empty();
@@ -13799,6 +13811,65 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  // Look-back rows need only a key and a value each, from the token and the trunk's hidden state: many at
+  // once, without the draft block's attention and experts.
+  bool write_mtp_rows_metal(const MtpRowFeed& feed, std::string& err) {
+    const auto& db = dev_blocks_[static_cast<size_t>(arch_.n_blocks)];
+    const int32_t D = arch_.dim, kd = db.attn_k.rows, vd = db.attn_v.rows;
+    const size_t total = feed.pos.size(), d = static_cast<size_t>(D);
+    auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+    for (size_t off = 0; off < total; off += mtp_feed_rows_cap_) {
+      const size_t n = std::min(mtp_feed_rows_cap_, total - off);
+      const int32_t B = static_cast<int32_t>(n);
+      const uint32_t b = static_cast<uint32_t>(B);
+      for (size_t i = 0; i < n; ++i) {
+        auto& sl = mslots_[static_cast<size_t>(feed.slot[off + i])];
+        if (!ensure_slot_gdp_backed_metal(sl, err) || !ensure_dsa_kv_backed_metal(sl, feed.pos[off + i] + 1, err)) return false;
+      }
+      std::memcpy(m_scratch_buf_.host_bytes() + sc_.tok_off, feed.tok.data() + off, n * sizeof(int32_t));
+      std::memcpy(m_scratch_buf_.host_bytes() + sc_.mtp_feed_h_off, feed.h.data() + off * d, n * d * sizeof(float));
+      std::atomic_thread_fence(std::memory_order_release);
+      const uint64_t x = sc_va(sc_.norm1_f32_off), qs = sc_va(sc_.x_qs_off), qd = sc_va(sc_.x_qd_off);
+      catalyst_metal::MetalBurstBuilder burst(metal_dev_);
+      if (!burst.begin(err) ||
+          !burst.push_args(*mk_.embed_streams, b, 1u, 1u, 256u, 1u, 1u, true, err,
+                           dev_token_embd_, sc_va(sc_.tok_off), sc_va(sc_.upd1_off), B, D, 1, embed_fmt_) ||
+          !burst.push_args(*mk_.mtp_concat_norm, b, 1u, 1u, 256u, 1u, 1u, true, err,
+                           sc_va(sc_.upd1_off), sc_va(sc_.mtp_feed_h_off), db.nextn_enorm, db.nextn_hnorm,
+                           sc_va(sc_.mtp_feed_cat_off), qs, qd, B, D, arch_.norm_eps) ||
+          !emit_metal_linear(burst, db.nextn_eh_proj, sc_va(sc_.mtp_feed_cat_off), qs, qd, sc_va(sc_.upd1_off), B, 0, err) ||
+          !burst.push_args(*mk_.rms_norm, b, 1u, 1u, 256u, 1u, 1u, true, err,
+                           sc_va(sc_.upd1_off), 0ull, 0ull, db.attn_norm, x, qs, qd, B, D, arch_.norm_eps) ||
+          !emit_metal_linear(burst, db.attn_k, x, qs, qd, sc_va(sc_.k_off), B, 0, err) ||
+          !emit_metal_linear(burst, db.attn_v, x, qs, qd, sc_va(sc_.v_off), B, 0, err)) {
+        return false;
+      }
+      // Neighbouring places of one caller are written together.
+      for (size_t i = 0; i < n;) {
+        size_t j = i + 1;
+        while (j < n && feed.slot[off + j] == feed.slot[off + i] && feed.pos[off + j] == feed.pos[off + j - 1] + 1) ++j;
+        uint64_t ptrs_va = 0ull;
+        int32_t pool_idx = 0;
+        size_t layer_stride = 0, half_bytes = 0;
+        bool tq4 = false;
+        metal_layer_kv_layout(mslots_[static_cast<size_t>(feed.slot[off + i])], db.dsa_idx, /*is_multi=*/false, ptrs_va,
+                              pool_idx, layer_stride, half_bytes, tq4);
+        const int32_t rows = static_cast<int32_t>(j - i);
+        if (!burst.push_args(tq4 ? *mk_.mqa_kv_write_tq4 : *mk_.mqa_kv_write, static_cast<uint32_t>(rows), 1u, 1u,
+                             tq4 ? 128u : 256u, 1u, 1u, true, err,
+                             sc_va(sc_.k_off) + i * static_cast<size_t>(kd) * sizeof(float),
+                             sc_va(sc_.v_off) + i * static_cast<size_t>(vd) * sizeof(float), ptrs_va,
+                             pool_idx, layer_stride, half_bytes, m_kv_chunk_shift_, m_kv_chunk_mask_, feed.pos[off + i], rows)) {
+          return false;
+        }
+        i = j;
+      }
+      if (!burst.submit_and_wait(err)) return false;
+      std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    return true;
+  }
+
   bool forward_mtp_one(
       int32_t tok_id, int32_t m_pos, bool from_trunk_h, int32_t& out_tok, std::string& err,
       std::vector<float>* out_logits = nullptr) {
@@ -14428,6 +14499,7 @@ class NemoChonkAqlEngine {
     size_t fitq2_rot_off = 0, fitq2_sum_off = 0;
     size_t fitq2_dense_rot_off = 0, fitq2_dense_sum_off = 0, fitq2_dense_out_off = 0, wide_squares_off = 0;
     size_t fitq2_pack_off = 0, fitq2_dense_pack_off = 0, idx_q_pack_off = 0, help_sum_off = 0;
+    size_t mtp_feed_h_off = 0, mtp_feed_cat_off = 0;
     size_t moe_goff_off = 0, moe_gactive_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
     size_t idx_qnorm_off = 0, idx_q_off = 0, idx_q_rot_off = 0, idx_k_off = 0, idx_w_off = 0;
     size_t idx_topk_off = 0;
@@ -14447,6 +14519,7 @@ class NemoChonkAqlEngine {
   size_t fitq2_input_stride_ = 0, fitq2_sum_stride_ = 0;
   static constexpr float kReadingHelperScale = 1.0f / 256.0f;  // keeps the Neural Engine's halves in range
   static constexpr int32_t kReadingHelperThreads = 8;
+  size_t mtp_feed_rows_cap_ = 0;  // look-back rows written in one burst
   std::deque<Handout> m_help_;  // in the order of the walk; empty: the GPU reads alone
   size_t m_help_next_ = 0;
   bool m_help_on_ = false;

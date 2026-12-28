@@ -23,17 +23,24 @@ BNNSNDArrayDescriptor matrix(const void* p, int32_t rows, int32_t cols, size_t s
 
 bool cpu_matrix_product(const uint16_t* w, int32_t rows, int32_t cols, const uint16_t* x, size_t x_stride,
                         int32_t tokens, float* z, size_t z_stride, int32_t threads, std::string& err) {
-  const auto a = matrix(w, rows, cols, static_cast<size_t>(cols), BNNSDataTypeFloat16);
-  const auto b = matrix(x, cols, tokens, x_stride, BNNSDataTypeFloat16);
-  const auto c = matrix(z, rows, tokens, z_stride, BNNSDataTypeFloat32);
+  // On an M3 Ultra the library does 3.0 trillion products a second up to some 3,000 rows and 1.1 from 4,096
+  // on, where it leaves most of the matrix units idle. So a tall matrix goes in slices.
+  constexpr int32_t kMostRows = 1664;
+  const int32_t slices = (rows + kMostRows - 1) / kMostRows;
+  static thread_local std::vector<char> work;
   BNNSFilterParameters how{};
   how.n_threads = static_cast<size_t>(threads);
-  static thread_local std::vector<char> work;
-  const ssize_t need = BNNSMatMulWorkspaceSize(false, false, 1.0f, &a, &b, &c, &how);
-  if (need > static_cast<ssize_t>(work.size())) work.resize(static_cast<size_t>(need));
-  if (need < 0 || BNNSMatMul(false, false, 1.0f, &a, &b, &c, work.data(), &how) != 0) {
-    err = "the CPU's matrix units refused a product of " + std::to_string(rows) + " x " + std::to_string(cols);
-    return false;
+  const auto b = matrix(x, cols, tokens, x_stride, BNNSDataTypeFloat16);
+  for (int32_t i = 0; i < slices; ++i) {
+    const int32_t from = rows * i / slices, n = rows * (i + 1) / slices - from;
+    const auto a = matrix(w + static_cast<size_t>(from) * static_cast<size_t>(cols), n, cols, static_cast<size_t>(cols), BNNSDataTypeFloat16);
+    const auto c = matrix(z + static_cast<size_t>(from) * z_stride, n, tokens, z_stride, BNNSDataTypeFloat32);
+    const ssize_t need = BNNSMatMulWorkspaceSize(false, false, 1.0f, &a, &b, &c, &how);
+    if (need > static_cast<ssize_t>(work.size())) work.resize(static_cast<size_t>(need));
+    if (need < 0 || BNNSMatMul(false, false, 1.0f, &a, &b, &c, work.data(), &how) != 0) {
+      err = "the CPU's matrix units refused a product of " + std::to_string(rows) + " x " + std::to_string(cols);
+      return false;
+    }
   }
   return true;
 }

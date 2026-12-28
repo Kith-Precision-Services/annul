@@ -7,8 +7,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -76,6 +79,7 @@ class MetalHelper {
 
  private:
   void loop() {
+    const bool log = std::getenv("ANNUL_HELPER_LOG") != nullptr;
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
       cv_.wait(lk, [&] { return stop_ || busy_; });
@@ -87,8 +91,17 @@ class MetalHelper {
       std::string err;
       for (size_t i = 0; i < jobs.size(); ++i) {
         std::string e;
-        if (!ready->wait_for(first + i, 60000u)) e = "a helper waited a minute for its inputs";
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool came = ready->wait_for(first + i, 60000u);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!came) e = "a helper waited a minute for its inputs";
         else if (!cancelled_.load() && err.empty()) jobs[i](e);
+        if (log) {
+          const auto t2 = std::chrono::steady_clock::now();
+          std::fprintf(stderr, "[helper %p] job %zu waited %.2f ms worked %.2f ms\n", static_cast<void*>(this), i,
+                       std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                       std::chrono::duration<double, std::milli>(t2 - t1).count());
+        }
         if (err.empty()) err = e;
         done_.raise_to(first + i);
       }
