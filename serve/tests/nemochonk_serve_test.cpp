@@ -10,6 +10,7 @@
 #include "../../keel/tests/nemochonk_tiny_gguf.hpp"
 #include "../../keel/tests/on_its_own.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -235,6 +236,87 @@ void test_the_last_step_counts(
   std::printf("[PASS] an answer of one word that ends by itself took %.3f ms\n", req->predicted_ms);
 }
 
+// However an answer ends, its page stays, and the next question reads only what is new.
+void test_an_answer_that_ends_keeps_its_page(
+    kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts) {
+  enum End { kEndToken, kStopText, kToolCall, kLength, kHangUp };
+  const char* const names[] = {"end token", "stop text", "tool call", "length", "caller hangs up"};
+  std::vector<int> times(64);  // the word this model says most ends its answers, so that many do end
+  {
+    NanoScheduler sched(engine, tok, opts);
+    SamplingParams sp{};
+    sp.temperature = 1.0;
+    sp.seeded = true;
+    for (int32_t i = 0; i < 12; ++i) for (const char ch : ask(sched, {1 + i, 20, 11, 7, 29, 14}, sp).text) ++times[static_cast<size_t>(ch - '0')];
+  }
+  const auto last_word = static_cast<int32_t>(std::max_element(times.begin(), times.end()) - times.begin());
+  auto ends = tok;
+  ends.eog_ids.insert(static_cast<uint64_t>(last_word));
+  auto tools = tok;
+  for (uint64_t t = 2; t < 64; t += 5) tools.eog_ids.insert(t);
+  for (size_t t = 4; t < 64; t += 5) tools.tokens[t] = "[TOOL_CALLS]f[ARGS]{}";
+  for (const End end : {kEndToken, kStopText, kToolCall, kLength, kHangUp}) {
+    int answers = 0, kept = 0, whole = 0;
+    uint64_t guessed = 0;
+    for (const int callers : {1, 3}) {
+      for (const double temperature : {0.0, 1.0}) {
+        for (const bool reuse : {false, true}) {
+          for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i);
+          opts.ink_prompt_reuse = reuse;
+          const auto& words = end == kEndToken ? ends : end == kToolCall ? tools : tok;
+          NanoScheduler sched(engine, words, opts);
+          const auto wait = [](const auto& req) {
+            std::unique_lock<std::mutex> lk(req->mu);
+            req->cv.wait(lk, [&] { return req->done || req->failed; });
+            assert(!req->failed);
+          };
+          for (int32_t round = 0; round < 5; ++round) {
+            std::vector<std::vector<int32_t>> prompts;
+            std::vector<decltype(sched.submit({}, SamplingParams{}, {}))> calls;
+            for (int32_t c = 0; c < callers; ++c) {
+              SamplingParams sp{};
+              sp.temperature = temperature;
+              sp.seeded = true;
+              sp.seed = static_cast<uint64_t>(100 * round + c + 1);
+              sp.max_tokens = end == kLength ? 9 + round : 60;
+              if (end == kStopText) sp.stop = {"3", "8", "=", "B", "G", "L", "Q", "V", "[", "`", "e", "j"};
+              prompts.push_back({1 + round, 20 + c, 11, 7, 29, 14, 7, 29, 14, 7});
+              std::function<bool()> gone;
+              if (end == kHangUp) gone = [looks = std::make_shared<std::atomic<int>>(0), round] { return ++*looks > 4 + round; };
+              calls.push_back(sched.submit(prompts.back(), sp, gone));
+            }
+            for (const auto& call : calls) wait(call);
+            for (size_t c = 0; c < calls.size(); ++c) {
+              const auto& call = calls[c];
+              const char* const wanted = end == kToolCall ? "tool_calls" : end == kLength ? "length" : "stop";
+              if (call->finish_reason != wanted) continue;
+              ++answers;
+              guessed += call->draft_accepted;
+              auto next = prompts[c];
+              for (const char ch : call->final_content) next.push_back(ch - '0');
+              const size_t said = next.size();
+              if (end == kEndToken) next.push_back(last_word);  // as a chat template writes it
+              next.insert(next.end(), {8, 61});
+              SamplingParams one{};
+              one.temperature = 0.0;
+              one.max_tokens = 1;
+              const auto again = sched.submit(next, one, {});
+              wait(again);
+              kept += again->cached_tokens >= prompts[c].size();
+              whole += again->cached_tokens + 1 >= said;  // the last word may not have been read yet
+              assert(end != kEndToken || temperature == 0.0 || again->cached_tokens >= said);
+            }
+          }
+        }
+      }
+    }
+    std::printf("%-16s %3d answers, %3d found their page again, %3d of them with the whole answer; %llu guesses accepted\n", names[end],
+                answers, kept, whole, static_cast<unsigned long long>(guessed));
+    assert(answers > 40 && guessed > 0 && kept == answers);
+  }
+  std::printf("[PASS] an answer keeps its page, however it ends\n");
+}
+
 }  // namespace
 
 int main() {
@@ -297,6 +379,14 @@ int main() {
     test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
     test_writing_time_is_the_callers_own_wait(sched, greedy);
     test_writing_time_is_the_callers_own_wait(sched, seeded);
+  });
+  kps::keel::muse_test::on_its_own([&] {
+    kps::keel::NemoChonkAqlEngine engine;
+    load(engine, init);
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.min_free_ram_mib = 0;
+    test_an_answer_that_ends_keeps_its_page(engine, tok, opts);
   });
   return kps::keel::muse_test::all_tests_ran();
 }
