@@ -3,6 +3,8 @@
 #pragma once
 
 #include "mini_wide_draft_geometry.hpp"
+#include "kps/serve/slot_choice.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -15,6 +17,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -576,25 +580,22 @@ struct WideCachePlacement {
     bool operator==(const WideCachePlacement&) const = default;
 };
 
-using WideNamespaceKey = std::array<uint8_t, 32>;
+using WideNamespaceKey = std::string;
 
-// Compact deterministic prefix fingerprint for prefix-aware slot placement.
-// Hashes 64-byte chunks (up to 256 KiB) with FNV-1a plus an exact 64-byte head
-// so sequential unrelated short calls within a shared namespace never displace
-// an idle long-prefix conversation when another lane is available.
+// What a lane's page was read from, as text: tools, then messages.
 struct WidePrefixFingerprint {
-    static constexpr std::size_t kChunkBytes = 64;
-    static constexpr std::size_t kMaxChunks = 4096;  // 256 KiB prefix window
-    static constexpr std::size_t kLongPrefixBytes = 4096;
+    static constexpr int32_t kLongPrefixBytes = 4096;
 
-    std::size_t total_bytes{0};
-    std::vector<uint64_t> chunk_hashes;
-    std::string head;
+    std::string text;
+    // Where the talk's first message past the system opening ends in it; not given = only a whole page is gone on in.
+    int32_t first_message_end{std::numeric_limits<int32_t>::max()};
 
-    [[nodiscard]] bool empty() const noexcept { return total_bytes == 0; }
+    [[nodiscard]] bool empty() const noexcept { return text.empty(); }
+    [[nodiscard]] int32_t bytes() const noexcept {
+        return static_cast<int32_t>(std::min<std::size_t>(text.size(), std::numeric_limits<int32_t>::max()));
+    }
 
     static WidePrefixFingerprint from_parts(std::string_view part1, std::string_view part2 = {}) {
-        WidePrefixFingerprint fp{};
         while (!part2.empty() && (part2.back() == ' ' || part2.back() == '\n' ||
                                   part2.back() == '\r' || part2.back() == '\t')) {
             part2.remove_suffix(1);
@@ -602,57 +603,23 @@ struct WidePrefixFingerprint {
         // Strip trailing ']' on JSON message arrays so Turn 1 `[...,{m1}]`
         // shares a byte-exact prefix with Turn 2 `[...,{m1},{m2}]`.
         if (!part2.empty() && part2.back() == ']') part2.remove_suffix(1);
-
-        std::string combined;
-        combined.reserve(part1.size() + (part1.empty() ? 0u : 1u) + part2.size());
-        if (!part1.empty()) {
-            combined.append(part1);
-            combined.push_back('\x1f');
-        }
-        combined.append(part2);
-        fp.total_bytes = combined.size();
-        fp.head = combined.substr(0, std::min(combined.size(), kChunkBytes));
-
-        const std::size_t full_chunks = std::min(combined.size() / kChunkBytes, kMaxChunks);
-        fp.chunk_hashes.reserve(full_chunks);
-        uint64_t h = 14695981039346656037ull;
-        for (std::size_t c = 0; c < full_chunks; ++c) {
-            const char* p = combined.data() + c * kChunkBytes;
-            for (std::size_t i = 0; i < kChunkBytes; ++i) {
-                h ^= static_cast<uint8_t>(p[i]);
-                h *= 1099511628211ull;
-            }
-            fp.chunk_hashes.push_back(h);
-        }
+        WidePrefixFingerprint fp;
+        fp.text.reserve(part1.size() + 1 + part2.size());
+        if (!part1.empty()) fp.text.append(part1).push_back('\x1f');
+        fp.text.append(part2);
         return fp;
     }
 
-    static std::size_t shared_prefix_bytes(const WidePrefixFingerprint& a,
-                                           const WidePrefixFingerprint& b) noexcept {
-        if (a.empty() || b.empty()) return 0;
-        const std::size_t n_chunks = std::min(a.chunk_hashes.size(), b.chunk_hashes.size());
-        std::size_t matched_chunks = 0;
-        while (matched_chunks < n_chunks &&
-               a.chunk_hashes[matched_chunks] == b.chunk_hashes[matched_chunks]) {
-            ++matched_chunks;
-        }
-        if (matched_chunks > 0) return matched_chunks * kChunkBytes;
-        const std::size_t lim = std::min(a.head.size(), b.head.size());
-        std::size_t m = 0;
-        while (m < lim && a.head[m] == b.head[m]) ++m;
-        return m;
+    static int32_t shared_prefix_bytes(const WidePrefixFingerprint& a, const WidePrefixFingerprint& b) noexcept {
+        const auto n = static_cast<std::size_t>(std::min(a.bytes(), b.bytes()));
+        return static_cast<int32_t>(std::mismatch(a.text.begin(), a.text.begin() + static_cast<std::ptrdiff_t>(n), b.text.begin()).first - a.text.begin());
     }
 
-    static bool is_warm_continuation(const WidePrefixFingerprint& parked,
-                                     const WidePrefixFingerprint& req) noexcept {
-        if (parked.empty() || req.empty()) return true;
-        const std::size_t compared_bytes =
-            std::min<std::size_t>(parked.total_bytes, kMaxChunks * kChunkBytes);
-        const std::size_t shared = shared_prefix_bytes(parked, req);
-        const std::size_t min_bytes = std::min<std::size_t>(kChunkBytes, compared_bytes);
-        if (shared < min_bytes) return false;
-        const std::size_t effective_shared = std::min(compared_bytes, shared + (kChunkBytes - 1));
-        return effective_shared * 4u >= compared_bytes * 3u;
+    // Is `req` the talk `page` was read from: its next turn, the same again, an edited last message or a branch?
+    static bool is_warm_continuation(const WidePrefixFingerprint& page, const WidePrefixFingerprint& req) noexcept {
+        if (page.empty() || req.empty()) return true;
+        const int32_t shared = shared_prefix_bytes(page, req);
+        return shared >= page.bytes() || shared >= req.first_message_end;
     }
 };
 
@@ -697,86 +664,41 @@ public:
         if (!request_id) return Result::full;
         std::lock_guard lock(mu_);
 
-        bool any_active_ns = false;
-        bool active_same_prefix = false;
-        unsigned best_idle_warm = capacity_;
-        std::size_t best_warm_shared = 0;
-        uint64_t best_warm_lru = 0;
-
-        if (ns) {
-            for (unsigned i = 0; i < capacity_; ++i) {
-                if (!slots_[i].ns || *slots_[i].ns != *ns) continue;
-                if (slots_[i].active_request_id != 0) {
-                    any_active_ns = true;
-                    const auto& active_fp =
-                        !slots_[i].pending_prefix.empty() ? slots_[i].pending_prefix : slots_[i].prefix;
-                    if (WidePrefixFingerprint::is_warm_continuation(active_fp, prefix)) {
-                        active_same_prefix = true;
-                    }
-                    continue;
-                }
-                if (!WidePrefixFingerprint::is_warm_continuation(slots_[i].prefix, prefix)) {
-                    continue;
-                }
-                const std::size_t shared =
-                    prefix.empty() ? 1u : WidePrefixFingerprint::shared_prefix_bytes(slots_[i].prefix, prefix);
-                if (best_idle_warm == capacity_ || shared > best_warm_shared ||
-                    (shared == best_warm_shared && slots_[i].last_used_seq > best_warm_lru)) {
-                    best_idle_warm = i;
-                    best_warm_shared = shared;
-                    best_warm_lru = slots_[i].last_used_seq;
-                }
-            }
-            if (best_idle_warm < capacity_) {
-                if (limit_ && issued_ == limit_) return Result::exhausted;
-                auto& s = slots_[best_idle_warm];
-                s.active_request_id = request_id;
-                s.last_used_seq = ++lru_clock_;
-                s.pending_prefix = prefix;
-                ++active_;
-                if (limit_) ++issued_;
-                out.slot_index = best_idle_warm;
-                out.placement = WideCachePlacement{best_idle_warm + 1u, s.scope, true};
-                out.evicted = false;
-                out.cold_sibling = false;
-                return Result::admitted;
-            }
-        }
-
         if (active_ == capacity_) return Result::full;
         if (limit_ && issued_ == limit_) return Result::exhausted;
         if (next_scope_ == std::numeric_limits<uint64_t>::max()) return Result::exhausted;
 
-        // Prefix-aware 3-tier victim selection among idle lanes:
-        //   Tier 0: empty idle lane (!ns)
-        //   Tier 1: short-prefix idle lane (< kLongPrefixBytes), oldest LRU first
-        //   Tier 2: long-prefix idle lane (>= kLongPrefixBytes), oldest LRU first
-        unsigned victim = capacity_;
-        unsigned victim_tier = 3;
+        bool others_run = false, this_talk_runs = false;
+        SlotChoice choice(prefix.first_message_end, WidePrefixFingerprint::kLongPrefixBytes - 1);
         for (unsigned i = 0; i < capacity_; ++i) {
-            if (slots_[i].active_request_id != 0) continue;
-            unsigned tier = 0;
-            if (slots_[i].ns) {
-                tier = (slots_[i].prefix.total_bytes >= WidePrefixFingerprint::kLongPrefixBytes) ? 2u : 1u;
+            const auto& s = slots_[i];
+            const bool same_owner = ns && s.ns == ns;
+            if (s.active_request_id != 0) {
+                others_run = others_run || same_owner;
+                this_talk_runs = this_talk_runs || (same_owner && WidePrefixFingerprint::is_warm_continuation(s.pending_prefix, prefix));
+                continue;
             }
-            if (victim == capacity_ || tier < victim_tier ||
-                (tier == victim_tier && slots_[i].last_used_seq < slots_[victim].last_used_seq)) {
-                victim = i;
-                victim_tier = tier;
-                if (tier == 0) break;
-            }
+            const int32_t held = s.ns ? std::max(1, s.prefix.bytes()) : 0;
+            const int32_t shared = !same_owner ? 0 : prefix.empty() ? held : WidePrefixFingerprint::shared_prefix_bytes(s.prefix, prefix);
+            choice.offer({static_cast<int32_t>(i), held, shared, s.last_used_seq});
         }
-        if (victim == capacity_) return Result::full;
+        const auto victim = static_cast<unsigned>(choice.slot());
+        if (choice.shared() > 0) {
+            auto& s = slots_[victim];
+            s.active_request_id = request_id;
+            s.last_used_seq = ++lru_clock_;
+            s.pending_prefix = prefix;
+            ++active_;
+            if (limit_) ++issued_;
+            out.slot_index = victim;
+            out.placement = WideCachePlacement{victim + 1u, s.scope, true};
+            return Result::admitted;
+        }
 
-        const bool is_long_req = (prefix.total_bytes >= WidePrefixFingerprint::kLongPrefixBytes);
-        // Concurrent same-namespace request with a distinct long prefix landing on a
-        // free (Tier 0) or short-prefix (Tier 1) lane publishes warm on its own lane
-        // and monotonic scope so two concurrent long sessions of one house both stay warm.
-        // Short concurrent bursts, duplicate-prefix concurrent retries, and Tier-2
-        // spillovers remain cold non-publishing siblings (park=false).
-        const bool is_cold_sibling =
-            ns.has_value() && any_active_ns &&
-            (!is_long_req || active_same_prefix || victim_tier >= 2u);
+        // A talk that starts while others of its owner run is kept on its lane, whatever lay there before: that page is
+        // gone either way. A short call, or one more of a talk that is running, reads by itself and leaves nothing.
+        const bool is_long_req = prefix.bytes() >= WidePrefixFingerprint::kLongPrefixBytes;
+        const bool is_cold_sibling = others_run && (!is_long_req || this_talk_runs);
         const bool was_evicted = slots_[victim].ns.has_value();
         const uint64_t fresh_scope = ++next_scope_;
         slots_[victim].active_request_id = request_id;
@@ -880,7 +802,7 @@ public:
         rows.reserve(capacity_);
         for (unsigned i = 0; i < capacity_; ++i) {
             rows.push_back({i, slots_[i].active_request_id, slots_[i].ns.has_value(),
-                            slots_[i].scope, slots_[i].prefix.total_bytes});
+                            slots_[i].scope, static_cast<std::size_t>(slots_[i].prefix.bytes())});
         }
         return rows;
     }
