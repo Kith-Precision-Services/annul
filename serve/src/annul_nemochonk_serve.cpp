@@ -19,6 +19,7 @@
 #include "kps/serve/page_match.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 #include "kps/serve/kept_walks.hpp"
+#include "kps/serve/page_owner.hpp"
 #include "kps/serve/rendered_prompt.hpp"
 
 #include <charconv>
@@ -972,10 +973,6 @@ bool render_mistral5_request(
         out_sp.include_usage = parse_json_bool(u->second, "include_usage");
       }
     }
-    if (auto it = root.find("user"); it != root.end() && it->second != "null" && !it->second.empty() &&
-        it->second.front() == '"') {
-      out_sp.user = jw::string(it->second);
-    }
     if (auto it = root.find("stop"); it != root.end() && it->second != "null") {
       if (it->second.front() == '"') {
         std::string s = jw::string(it->second);
@@ -1712,7 +1709,7 @@ struct NanoRequest {
   std::vector<int32_t> vision_rows;
   bool vision_encoded{false};
   SamplingParams sp;
-  std::string owner;  // who the caller is, from the request's `user` field
+  std::string disk_owner;  // the resolved owner for disk pages only; empty: a stranger, no disk
   std::function<bool()> transport_cancelled;
 
   [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
@@ -2521,19 +2518,21 @@ class NanoScheduler {
   struct KeptWalkJob {
     int32_t sid{0};
     uint64_t gen{0};
-    std::string owner;
+    std::string owner;  // the resolved disk owner
+    int32_t call_ttl_s{0};  // how long this call lets the page stay idle
     std::vector<int32_t> tokens;
     std::vector<float> logits;
     int32_t first_tok{0};
   };
 
-  void enqueue_kept_walk(int32_t sid, const std::string& owner, const std::vector<int32_t>& tokens,
-                         const std::vector<float>& logits, int32_t first_tok) {
-    if (!store_.enabled() || !kept_identity_set_ || tokens.empty()) return;
+  void enqueue_kept_walk(int32_t sid, const std::string& owner, int32_t call_ttl_s,
+                         const std::vector<int32_t>& tokens, const std::vector<float>& logits,
+                         int32_t first_tok) {
+    if (!store_.enabled() || !kept_identity_set_ || owner.empty() || tokens.empty()) return;
     {
       std::lock_guard<std::mutex> lk(wmu_);
-      jobs_.push_back(KeptWalkJob{sid, slot_gen_[static_cast<size_t>(sid)].load(std::memory_order_relaxed), owner, tokens, logits,
-                                  first_tok});
+      jobs_.push_back(KeptWalkJob{sid, slot_gen_[static_cast<size_t>(sid)].load(std::memory_order_relaxed),
+                                  owner, call_ttl_s, tokens, logits, first_tok});
     }
     writer_cv_.notify_one();
   }
@@ -2560,21 +2559,23 @@ class NanoScheduler {
       if (job.gen != slot_gen_[static_cast<size_t>(job.sid)].load(std::memory_order_relaxed)) continue;
       kps::serve::KeptWalkIdentity id{kept_model_sha256_, engine_.page_settings_fingerprint(),
                                       job.owner};
-      store_.save(id, page, job.tokens, job.logits, job.first_tok, /*keep=*/true, err);
+      store_.save(id, page, job.tokens, job.logits, job.first_tok, job.call_ttl_s, /*keep=*/true, err);
     }
   }
 
   // A returning caller whose page is on disk: put it back into a slot, whole. Returns false
   // when no page fits, and the caller is read cold instead.
-  bool try_disk_restore(int32_t sid, const std::string& owner, const std::vector<int32_t>& prompt,
-                        size_t& lcp_out) {
-    if (!store_.enabled() || !kept_identity_set_ || prompt.empty()) return false;
-    kps::serve::KeptWalkIdentity id{kept_model_sha256_, engine_.page_settings_fingerprint(), owner};
+  bool try_disk_restore(int32_t sid, const NanoRequest& req, size_t& lcp_out) {
+    if (!store_.enabled() || !kept_identity_set_ || !req.sp.cache_prompt || req.disk_owner.empty() ||
+        req.prompt_tokens.empty()) {
+      return false;
+    }
+    kps::serve::KeptWalkIdentity id{kept_model_sha256_, engine_.page_settings_fingerprint(), req.disk_owner};
     kps::serve::KeptWalkLoaded loaded;
     std::string err;
-    if (!store_.find(id, prompt, loaded, err)) return false;
+    if (!store_.find(id, req.prompt_tokens, req.sp.cache_ttl_s, loaded, err)) return false;
     // A prompt that ends exactly at the kept end needs the kept scores to sample without a read.
-    if (prompt.size() == loaded.tokens.size() && loaded.logits.empty()) return false;
+    if (req.prompt_tokens.size() == loaded.tokens.size() && loaded.logits.empty()) return false;
     forget_page(sid);
     if (!engine_.restore_slot_page(sid, loaded.page, err)) return false;
     auto& s = slots_[static_cast<size_t>(sid)];
@@ -2604,7 +2605,7 @@ class NanoScheduler {
     req->prompt_tokens = std::move(prompt_tokens);
     req->images = std::move(images);
     req->sp = std::move(sp);
-    req->owner = req->sp.user;
+    req->disk_owner = req->sp.scope_key.empty() ? std::string() : "named:" + req->sp.scope_key;
     req->transport_cancelled = std::move(transport_cancelled);
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -2989,7 +2990,8 @@ class NanoScheduler {
 
   void finish_slot(int32_t sid, const std::string& finish_reason) {
     auto& s = slots_[static_cast<size_t>(sid)];
-    const std::string owner = s.req ? s.req->owner : std::string();
+    const std::string disk_owner = s.req ? s.req->disk_owner : std::string();
+    const int32_t call_ttl_s = s.req ? s.req->sp.cache_ttl_s : 0;
     const bool has_vision = s.has_vision;
     const bool keeps = !s.req || s.req->sp.cache_prompt;
     if (s.req && s.parser) {
@@ -3035,7 +3037,9 @@ class NanoScheduler {
     } else if (!s.cached_tokens.empty() &&
                s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
       s.phase = SlotPhase::Cached;
-      if (!has_vision) enqueue_kept_walk(sid, owner, s.cached_tokens, s.last_logits, s.last_first_tok);
+      if (!has_vision && keeps) {
+        enqueue_kept_walk(sid, disk_owner, call_ttl_s, s.cached_tokens, s.last_logits, s.last_first_tok);
+      }
     } else {
       forget_page(sid);
     }
@@ -3611,8 +3615,7 @@ class NanoScheduler {
         // The slot's page moves on here: a kept write in flight is void, and its copy waits.
         std::lock_guard<std::recursive_mutex> page_lk(slot_page_mu_);
         slot_gen_[static_cast<size_t>(sid)].fetch_add(1, std::memory_order_relaxed);
-        if (lcp == 0 && !req->has_vision() &&
-             try_disk_restore(sid, req->owner, req->prompt_tokens, lcp)) {
+        if (lcp == 0 && !req->has_vision() && try_disk_restore(sid, *req, lcp)) {
             s.cache_hits++;
           } else if (lcp == 0) {
             enforce_memory_pressure(sid);
@@ -5799,8 +5802,13 @@ int main(int argc, char** argv) {
       ptoks.reserve(u64_toks.size());
       for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
 
+      // Whose page this may continue: a signed seal when one is checked, else the named scope_key.
+      // A header that cannot be checked names nobody, and nothing of the call is kept.
+      const auto owner_key = kps::serve::page_owner(http_req, nullptr, sp.scope_key, unix_now_s());
+      if (!owner_key) sp.cache_prompt = false;
       auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled),
                                std::move(images));
+      if (owner_key && owner_key->starts_with("sealed:")) nreq->disk_owner = *owner_key;
       if (nreq->sp.stream) {
         res.http_status = 200;
         res.stream = std::make_shared<NanoSseStream>(nreq, [&sched]() { sched.wake(); });

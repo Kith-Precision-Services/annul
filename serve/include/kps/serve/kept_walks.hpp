@@ -20,6 +20,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <ctime>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -171,6 +172,8 @@ struct Tail {
   int32_t first_tok = 0;
   std::string owner;
   std::vector<int32_t> tokens;
+  int64_t write_epoch = 0;  // when the call that left this page ended
+  int32_t ttl_s = 0;        // how long it may stay idle from then; 0: no end of life
 };
 
 inline std::vector<uint8_t> tail_bytes(const Tail& t) {
@@ -198,6 +201,8 @@ inline std::vector<uint8_t> tail_bytes(const Tail& t) {
   put_bytes(out, reinterpret_cast<const uint8_t*>(t.owner.data()), t.owner.size());
   put_u64(out, t.tokens.size());
   for (const int32_t v : t.tokens) put_i32(out, v);
+  put_u64(out, static_cast<uint64_t>(t.write_epoch));
+  put_i32(out, t.ttl_s);
   return out;
 }
 
@@ -220,6 +225,8 @@ inline bool parse_tail(std::span<const uint8_t> bytes, Tail& out) {
   const auto owner = r.bytes(r.u32());
   out.owner.assign(reinterpret_cast<const char*>(owner.data()), owner.size());
   out.tokens = r.i32s(static_cast<size_t>(r.u64()));
+  out.write_epoch = static_cast<int64_t>(r.u64());
+  out.ttl_s = r.i32();
   return r.ok;
 }
 
@@ -477,7 +484,7 @@ class KeptWalkStore {
   // only its tail; anything else is written fresh.
   bool save(const KeptWalkIdentity& identity, const kps::keel::NemoChonkAqlEngine::SlotPage& page,
             const std::vector<int32_t>& tokens, const std::vector<float>& logits, int32_t first_tok,
-            bool keep, std::string& err) {
+            int32_t call_ttl_s, bool keep, std::string& err) {
     if (!enabled() || !keep) return false;
     if (tokens.empty() || page.cur_pos != static_cast<int32_t>(tokens.size())) {
       err = "kept walks: page does not match its tokens";
@@ -490,6 +497,10 @@ class KeptWalkStore {
       return false;
     }
     kept_walks_detail::Tail tail;
+    // The page's own end of life: what the call gave it, never more than the serve allows.
+    tail.write_epoch = static_cast<int64_t>(std::time(nullptr));
+    tail.ttl_s = (call_ttl_s > 0 && (cfg_.ttl_s <= 0 || call_ttl_s < cfg_.ttl_s)) ? call_ttl_s
+                                                                                  : static_cast<int32_t>(cfg_.ttl_s);
     tail.chunk_tokens = page.chunk_tokens;
     tail.chunk_total_bytes = static_cast<uint64_t>(page.chunk_total_bytes);
     tail.kv_len = page.kv_bytes.size();
@@ -642,8 +653,8 @@ class KeptWalkStore {
 
   // The longest page whose kept tokens lead the prompt, with every check passed. A page that
   // fails any check is as if it did not exist.
-  bool find(const KeptWalkIdentity& identity, std::span<const int32_t> prompt, KeptWalkLoaded& out,
-            std::string& err) {
+  bool find(const KeptWalkIdentity& identity, std::span<const int32_t> prompt, int32_t call_ttl_s,
+            KeptWalkLoaded& out, std::string& err) {
     if (!enabled()) return false;
     enforce();
     struct Candidate {
@@ -666,6 +677,16 @@ class KeptWalkStore {
           !std::equal(tail.tokens.begin(), tail.tokens.end(), prompt.begin())) {
         continue;
       }
+      const int64_t now = static_cast<int64_t>(std::time(nullptr));
+      if (tail.ttl_s > 0 && now >= tail.write_epoch + tail.ttl_s) {
+        ::unlink(entry.c_str());  // its own end of life has passed
+        continue;
+      }
+      // The page is taken over in place only by a call that leaves it at least the time it still has.
+      const int32_t given = (call_ttl_s > 0 && (cfg_.ttl_s <= 0 || call_ttl_s < cfg_.ttl_s))
+                                ? call_ttl_s
+                                : static_cast<int32_t>(cfg_.ttl_s);
+      if (tail.ttl_s > 0 && given > 0 && given < tail.write_epoch + tail.ttl_s - now) continue;
       candidates.push_back(Candidate{entry, f, std::move(tail)});
     }
     std::sort(candidates.begin(), candidates.end(),
