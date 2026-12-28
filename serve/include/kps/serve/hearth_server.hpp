@@ -472,6 +472,7 @@ struct HearthServerConfig {
   // only write follow until they have had it. 0: every step reads.
   double writers_share{0.0};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  std::function<std::chrono::steady_clock::time_point()> now{std::chrono::steady_clock::now};  // of kept pages
   int32_t min_free_ram_mib{8192};
   HearthSpeculativeMode speculative_mode{HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
@@ -663,6 +664,7 @@ class HearthServer {
     task->prompt_tokens = std::move(prompt_tokens);
     task->first_message_end = first_message_end;
     task->transport_cancelled = std::move(http_req.transport_cancelled);
+    task->arrived_at = cfg_.now();
 
     {
       std::lock_guard<std::mutex> lock(queue_mu_);
@@ -988,6 +990,7 @@ class HearthServer {
  private:
   struct LaneTask {
     uint64_t request_id{0};
+    std::chrono::steady_clock::time_point arrived_at{};
     int32_t task_id{0};
     uint64_t created_epoch{0};
     std::string completion_id;
@@ -1123,7 +1126,7 @@ class HearthServer {
     // Scope-fenced LRU prefix cache state (valid when phase == Idle).
     std::string cached_scope_key;
     std::vector<int32_t> cached_tokens;
-    uint64_t last_used_seq{0};
+    int32_t ttl_s{0};  // how long its caller lets it stay idle, 0 for as long as the serve allows
 
     // Active execution state.
     std::shared_ptr<LaneTask> task;
@@ -1332,37 +1335,64 @@ class HearthServer {
     return static_cast<int32_t>(n);
   }
 
+  [[nodiscard]] std::chrono::steady_clock::time_point idle_since(const SlotRuntime& s) const noexcept {
+    return kps::keel::idle_since(s.last_used_at, s.ttl_s, cfg_.slot_idle_ttl_s);
+  }
+
+  // How many tokens of an idle slot's page a call can go on from. A page with more time than the call gives is not its
+  // own to shorten; but where the page `goes_anyway`, because the call takes this slot, it may as well go on from it.
+  int32_t reusable_prefix(const SlotRuntime& s, const LaneTask& task, bool goes_anyway = false) const {
+    if (!task.req.cache_prompt || s.cached_scope_key != task.scope_key ||
+        s.cached_tokens.empty() ||
+        !(goes_anyway || kps::keel::may_take_over(task.req.cache_ttl_s, s.ttl_s, cfg_.slot_idle_ttl_s))) {
+      return 0;
+    }
+    const int32_t lcp = std::min<int32_t>(
+        common_prefix_len(s.cached_tokens, task.prompt_tokens),
+        static_cast<int32_t>(task.prompt_tokens.size()) - 1);
+    if (lcp <= 0) return 0;
+    if (!backend_.slot_state(s.id).swa.whole_at(lcp, backend_.arch().sliding_window)) return 0;
+    return lcp;
+  }
+
+  // Since when a page counts as idle where its time could run out: not at all where its caller came back in time and
+  // waits for his turn.
+  std::chrono::steady_clock::time_point idle_since_unasked(const SlotRuntime& s, std::chrono::steady_clock::time_point now) {
+    const auto since = idle_since(s);
+    if (now - since < std::chrono::seconds(cfg_.slot_idle_ttl_s)) return since;
+    std::lock_guard<std::mutex> lock(queue_mu_);
+    const bool asked_for = std::any_of(pending_queue_.begin(), pending_queue_.end(), [&](const auto& task) {
+      return !task->is_cancelled() && task->arrived_at - since < std::chrono::seconds(cfg_.slot_idle_ttl_s) &&
+             (task->req.id_slot < 0 || task->req.id_slot == s.id) && reusable_prefix(s, *task) > 0;
+    });
+    return asked_for ? now : since;
+  }
+
   // Choose an idle slot: pinned id_slot, else by SlotChoice over the pages of this scope.
   int32_t pick_idle_slot(const LaneTask& task, int32_t& out_prefix_match) const {
     out_prefix_match = 0;
-    const auto& arch = backend_.arch();
-    auto reusable_prefix = [&](const SlotRuntime& s) -> int32_t {
-      if (!task.req.cache_prompt || s.cached_scope_key != task.scope_key ||
-          s.cached_tokens.empty()) {
-        return 0;
-      }
-      const int32_t lcp = std::min<int32_t>(
-          common_prefix_len(s.cached_tokens, task.prompt_tokens),
-          static_cast<int32_t>(task.prompt_tokens.size()) - 1);
-      if (lcp <= 0) return 0;
-      if (!backend_.slot_state(s.id).swa.whole_at(lcp, arch.sliding_window)) return 0;
-      return lcp;
-    };
     if (task.req.id_slot >= 0) {
       const auto& s = *slots_[static_cast<std::size_t>(task.req.id_slot)];
       if (s.phase != SlotPhase::Idle) return -1;
-      out_prefix_match = reusable_prefix(s);
+      out_prefix_match = reusable_prefix(s, task, /*goes_anyway=*/true);
       return s.id;
     }
 
-    SlotChoice choice(task.first_message_end, arch.swa_ring);
+    SlotChoice choice(task.first_message_end, backend_.arch().swa_ring);
     for (const auto& sp : slots_) {
       const auto& s = *sp;
       if (s.phase != SlotPhase::Idle) continue;
-      choice.offer({s.id, static_cast<int32_t>(s.cached_tokens.size()), reusable_prefix(s), s.last_used_seq});
+      choice.offer({s.id, static_cast<int32_t>(s.cached_tokens.size()), reusable_prefix(s, task), in_order(idle_since(s)),
+                    /*less_time=*/idle_since(s) != s.last_used_at});
     }
     out_prefix_match = choice.shared();
-    return choice.slot();
+    const int32_t id = choice.slot();
+    if (id >= 0 && out_prefix_match == 0) {
+      const auto& s = *slots_[static_cast<std::size_t>(id)];
+      const int32_t shared = reusable_prefix(s, task, /*goes_anyway=*/true);
+      if (choice.continues(shared, static_cast<int32_t>(s.cached_tokens.size()))) out_prefix_match = shared;
+    }
+    return id;
   }
 
   std::unique_ptr<kps::keel::NativeToolGrammarOwner> make_tool_constraint(
@@ -1644,8 +1674,8 @@ class HearthServer {
         s.kv_len <= static_cast<int32_t>(s.history.size())) {
       s.cached_scope_key = task->scope_key;
       s.cached_tokens.assign(s.history.begin(), s.history.begin() + s.kv_len);
-      s.last_used_seq = ++lru_clock_;
-      s.last_used_at = std::chrono::steady_clock::now();
+      s.ttl_s = task->req.cache_ttl_s;
+      s.last_used_at = cfg_.now();
     } else {
       std::string err;
       const uint64_t new_scope = alloc_scope_id();
@@ -1653,7 +1683,6 @@ class HearthServer {
       s.scope_id = new_scope;
       s.cached_scope_key.clear();
       s.cached_tokens.clear();
-      s.last_used_seq = 0;
       s.last_used_at = {};
     }
 
@@ -1699,7 +1728,6 @@ class HearthServer {
     s.scope_id = new_scope;
     s.cached_scope_key.clear();
     s.cached_tokens.clear();
-    s.last_used_seq = 0;
     s.last_used_at = {};
     s.phase = SlotPhase::Idle;
     s.sampler.reset();
@@ -1751,14 +1779,15 @@ class HearthServer {
         }
         drafter_.clear_shared();
       } else if (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0) {
+        const auto now = cfg_.now();
         const auto rr = run_idle_reclaim(
             slots_,
             cfg_.slot_idle_ttl_s,
             cfg_.min_free_ram_mib,
-            std::chrono::steady_clock::now(),
+            now,
             [](const SlotRuntime& s) { return s.phase == SlotPhase::Idle && !s.cached_tokens.empty(); },
-            [](const SlotRuntime& s) { return s.last_used_at; },
-            [](const SlotRuntime& s) { return s.last_used_seq; },
+            [&](const SlotRuntime& s) { return idle_since_unasked(s, now); },
+            [this](const SlotRuntime& s) { return in_order(idle_since(s)); },
             [this](SlotRuntime& s) {
               reset_cached_slot(s);
               return true;
@@ -2195,7 +2224,6 @@ class HearthServer {
     s.scope_id = new_scope;
     s.cached_tokens.clear();
     s.cached_scope_key.clear();
-    s.last_used_seq = 0;
     s.last_used_at = {};
     s.kv_len = 0;
   }
@@ -2214,7 +2242,6 @@ class HearthServer {
 
   int32_t prefill_rr_cursor_{0};
   double writers_owed_ms_{0.0};
-  uint64_t lru_clock_{0};
   std::atomic<uint64_t> next_scope_id_{1};
   std::atomic<uint64_t> next_lease_gen_{1};
   std::atomic<uint64_t> next_local_req_id_{1};

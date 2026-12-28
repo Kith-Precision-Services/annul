@@ -166,6 +166,7 @@ struct VellumChatRequest {
   std::vector<std::string> stop;
   bool ignore_eos{false};
   bool cache_prompt{true};
+  int32_t cache_ttl_s{0};  // how long what is kept of it may stay idle; 0: as long as the serve allows
   int32_t id_slot{-1};
   std::string scope_key;
   bool parallel_tool_calls{false};
@@ -213,6 +214,16 @@ inline void parse_vellum_dry(const Fields& fields, kps::keel::VellumDry& d) {
       if (s.empty() || bytes > 1024) throw std::invalid_argument("invalid DRY breaker size");
       d.breakers.push_back(std::move(s));
     }
+  }
+}
+
+// "cache_ttl_s": how long what is kept of the call may stay idle.
+template <class Fields, class Request>
+void read_cache_ttl(const Fields& fields, Request& req) {
+  if (fields.count("cache_ttl_s") && fields.at("cache_ttl_s") != "null") {
+    const int64_t v = vellum_json::parse_int64(fields.at("cache_ttl_s"), "cache_ttl_s");
+    if (v < 1) throw std::invalid_argument("cache_ttl_s must be a whole number of seconds, 1 or more");
+    req.cache_ttl_s = static_cast<int32_t>(std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
   }
 }
 
@@ -424,6 +435,7 @@ inline VellumChatRequest parse_vellum_chat_request(std::string_view json_body,
     if (fields.count("cache_prompt") && fields.at("cache_prompt") != "null") {
       req.cache_prompt = vellum_json::parse_bool(fields.at("cache_prompt"), "cache_prompt");
     }
+    read_cache_ttl(fields, req);
     if (fields.count("id_slot") && fields.at("id_slot") != "null") {
       const int64_t v = vellum_json::parse_int64(fields.at("id_slot"), "id_slot");
       if (v < -1 || v >= kps::keel::kVellumMaxSlots) {
@@ -522,6 +534,7 @@ inline VellumChatRequest parse_vellum_completion_request(std::string_view json_b
     if (fields.count("cache_prompt") && fields.at("cache_prompt") != "null") {
       req.cache_prompt = vellum_json::parse_bool(fields.at("cache_prompt"), "cache_prompt");
     }
+    read_cache_ttl(fields, req);
     if (fields.count("id_slot") && fields.at("id_slot") != "null") {
       const int64_t v = vellum_json::parse_int64(fields.at("id_slot"), "id_slot");
       if (v < -1 || v >= kps::keel::kVellumMaxSlots) {
@@ -567,6 +580,7 @@ struct VellumServerConfig {
   int32_t prefill_chunk_size{1024};
   int32_t mixed_prefill_budget{1024};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  std::function<std::chrono::steady_clock::time_point()> now{std::chrono::steady_clock::now};  // of kept pages
   int32_t min_free_ram_mib{8192};
   int32_t draft_max{2};
   bool enable_dspark{true};
@@ -1021,6 +1035,7 @@ class VellumServer {
 
   struct LaneTask {
     uint64_t request_id{0};
+    std::chrono::steady_clock::time_point arrived_at{};
     int32_t task_id{0};
     uint64_t created_epoch{0};
     std::string completion_id;
@@ -1158,7 +1173,7 @@ class VellumServer {
     std::string cached_scope_key;
     std::vector<int32_t> cached_tokens;
     int32_t cached_sealed_len{0};
-    uint64_t last_used_seq{0};
+    int32_t ttl_s{0};  // how long its caller lets it stay idle, 0 for as long as the serve allows
     std::chrono::steady_clock::time_point last_used_at{};
 
     // Active execution state.
@@ -1435,6 +1450,7 @@ class VellumServer {
     task->req = std::move(parsed);
     task->prompt_tokens = std::move(prompt_tokens);
     task->transport_cancelled = std::move(http_req.transport_cancelled);
+    task->arrived_at = cfg_.now();
 
     {
       std::lock_guard<std::mutex> lock(queue_mu_);
@@ -1515,8 +1531,11 @@ class VellumServer {
   }
 
   // Estimate reusable prefix length on an idle slot without mutating backend state.
-  [[nodiscard]] int32_t reusable_prefix_for(const SlotRuntime& s, const LaneTask& task) const noexcept {
-    if (!task.req.cache_prompt || s.cached_scope_key != task.scope_key || s.cached_tokens.empty()) {
+  // How many tokens of an idle slot's page a call can go on from. A page with more time than the call gives is not its
+  // own to shorten; but where the page `goes_anyway`, because the call takes this slot, it may as well go on from it.
+  [[nodiscard]] int32_t reusable_prefix_for(const SlotRuntime& s, const LaneTask& task, bool goes_anyway = false) const noexcept {
+    if (!task.req.cache_prompt || s.cached_scope_key != task.scope_key || s.cached_tokens.empty() ||
+        !(goes_anyway || kps::keel::may_take_over(task.req.cache_ttl_s, s.ttl_s, cfg_.slot_idle_ttl_s))) {
       return 0;
     }
     const int32_t cached_len = static_cast<int32_t>(s.cached_tokens.size());
@@ -1544,38 +1563,55 @@ class VellumServer {
     return 0;
   }
 
+  [[nodiscard]] std::chrono::steady_clock::time_point idle_since(const SlotRuntime& s) const noexcept {
+    return kps::keel::idle_since(s.last_used_at, s.ttl_s, cfg_.slot_idle_ttl_s);
+  }
+
+  // Since when a page counts as idle where its time could run out: not at all where its caller came back in time and
+  // waits for his turn.
+  std::chrono::steady_clock::time_point idle_since_unasked(const SlotRuntime& s, std::chrono::steady_clock::time_point now) {
+    const auto since = idle_since(s);
+    if (now - since < std::chrono::seconds(cfg_.slot_idle_ttl_s)) return since;
+    std::lock_guard<std::mutex> lock(queue_mu_);
+    const bool asked_for = std::any_of(pending_queue_.begin(), pending_queue_.end(), [&](const auto& task) {
+      return !task->is_cancelled() && task->arrived_at - since < std::chrono::seconds(cfg_.slot_idle_ttl_s) &&
+             (task->req.id_slot < 0 || task->req.id_slot == s.id) && reusable_prefix_for(s, *task) > 0;
+    });
+    return asked_for ? now : since;
+  }
+
   int32_t pick_idle_slot(const LaneTask& task, int32_t& out_prefix_match) const {
     out_prefix_match = 0;
     if (task.req.id_slot >= 0) {
       const auto& s = *slots_[static_cast<std::size_t>(task.req.id_slot)];
       if (s.phase != SlotPhase::Idle) return -1;
-      out_prefix_match = reusable_prefix_for(s, task);
+      out_prefix_match = reusable_prefix_for(s, task, /*goes_anyway=*/true);
       return s.id;
     }
 
     int32_t best_prefix_slot = -1;
     int32_t best_prefix = 0;
-    uint64_t best_prefix_lru = 0;
+    uint64_t best_prefix_age = 0;
 
     int32_t empty_slot = -1;
     int32_t lru_slot = -1;
-    uint64_t oldest_lru = std::numeric_limits<uint64_t>::max();
+    uint64_t oldest = std::numeric_limits<uint64_t>::max();
 
     for (const auto& sp : slots_) {
       const auto& s = *sp;
       if (s.phase != SlotPhase::Idle) continue;
       const int32_t lcp = reusable_prefix_for(s, task);
-      if (lcp > best_prefix ||
-          (lcp > 0 && lcp == best_prefix && s.last_used_seq > best_prefix_lru)) {
+      const uint64_t age = in_order(idle_since(s));
+      if (lcp > best_prefix || (lcp > 0 && lcp == best_prefix && age > best_prefix_age)) {
         best_prefix = lcp;
         best_prefix_slot = s.id;
-        best_prefix_lru = s.last_used_seq;
+        best_prefix_age = age;
       }
       if (s.cached_tokens.empty() && empty_slot < 0) {
         empty_slot = s.id;
       }
-      if (s.last_used_seq < oldest_lru) {
-        oldest_lru = s.last_used_seq;
+      if (age < oldest) {
+        oldest = age;
         lru_slot = s.id;
       }
     }
@@ -1585,6 +1621,9 @@ class VellumServer {
       return best_prefix_slot;
     }
     if (empty_slot >= 0) return empty_slot;
+    if (lru_slot >= 0) {
+      out_prefix_match = reusable_prefix_for(*slots_[static_cast<std::size_t>(lru_slot)], task, /*goes_anyway=*/true);
+    }
     return lru_slot;
   }
 
@@ -1597,7 +1636,7 @@ class VellumServer {
       // Do NOT treat fixed pre-allocated SWA pages (kv_pages_resident) on a zero-length
       // empty slot as evictable, or a non-OOM forward error could spin forever.
       if (s.cached_tokens.empty() && st.seq_len == 0) continue;
-      if (!victim || s.last_used_seq < victim->last_used_seq) {
+      if (!victim || in_order(idle_since(s)) < in_order(idle_since(*victim))) {
         victim = &s;
       }
     }
@@ -1611,7 +1650,6 @@ class VellumServer {
     s.cached_scope_key.clear();
     s.cached_tokens.clear();
     s.cached_sealed_len = 0;
-    s.last_used_seq = 0;
     s.last_used_at = {};
     s.kv_len = 0;
     return true;
@@ -2039,8 +2077,8 @@ class VellumServer {
       s.cached_scope_key = task->scope_key;
       s.cached_tokens.assign(s.history.begin(), s.history.begin() + s.kv_len);
       s.cached_sealed_len = s.sealed ? s.sealed_len : 0;
-      s.last_used_seq = ++lru_clock_;
-      s.last_used_at = std::chrono::steady_clock::now();
+      s.ttl_s = task->req.cache_ttl_s;
+      s.last_used_at = cfg_.now();
     } else {
       std::string err;
       (void)reset_idle_slot_with_fence(s, err);
@@ -2212,14 +2250,15 @@ class VellumServer {
           }
         }
       } else if (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0) {
+        const auto now = cfg_.now();
         const auto rr = run_idle_reclaim(
             slots_,
             cfg_.slot_idle_ttl_s,
             cfg_.min_free_ram_mib,
-            std::chrono::steady_clock::now(),
+            now,
             [](const SlotRuntime& s) { return s.phase == SlotPhase::Idle && !s.cached_tokens.empty(); },
-            [](const SlotRuntime& s) { return s.last_used_at; },
-            [](const SlotRuntime& s) { return s.last_used_seq; },
+            [&](const SlotRuntime& s) { return idle_since_unasked(s, now); },
+            [this](const SlotRuntime& s) { return in_order(idle_since(s)); },
             [this](SlotRuntime& s) {
               std::string err;
               return reset_idle_slot_with_fence(s, err);
@@ -3440,7 +3479,6 @@ class VellumServer {
 
   int32_t prefill_rr_cursor_{0};
   int32_t decode_steps_since_pure_prefill_{0};
-  uint64_t lru_clock_{0};
   std::atomic<uint64_t> next_scope_id_{1};
   std::atomic<uint64_t> next_lease_gen_{1};
   std::atomic<uint64_t> next_local_req_id_{1};

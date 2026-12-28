@@ -237,6 +237,7 @@ struct HearthChatCompletionRequest {
   int32_t reasoning_budget_tokens{-1};     // < 0 disables ceiling
 
   bool cache_prompt{true};
+  int32_t cache_ttl_s{0};  // how long what is kept of it may stay idle; 0: as long as the serve allows
   int32_t id_slot{-1};     // -1 => automatic slot selection
   bool ignore_eos{false};
   std::string scope_key;   // optional owner scope key for prefix fencing
@@ -719,6 +720,11 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
 
     if (fields.count("cache_prompt") && trim_ws(fields.at("cache_prompt")) != "null") {
       req.cache_prompt = parse_bool(fields.at("cache_prompt"), "cache_prompt");
+    }
+    if (fields.count("cache_ttl_s") && trim_ws(fields.at("cache_ttl_s")) != "null") {
+      const int64_t v = parse_int64(fields.at("cache_ttl_s"), "cache_ttl_s");
+      if (v < 1) throw std::invalid_argument("cache_ttl_s must be a whole number of seconds, 1 or more");
+      req.cache_ttl_s = static_cast<int32_t>(std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
     }
     if (fields.count("id_slot") && trim_ws(fields.at("id_slot")) != "null") {
       const int64_t v = parse_int64(fields.at("id_slot"), "id_slot");
