@@ -17,6 +17,9 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -558,6 +561,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__)
+  // Freed blocks of 1 MB and more go back to the system. Left alone, glibc raises that limit to the
+  // largest block it has seen freed, and keeps gigabytes of old prompts' inputs in its arenas.
+  mallopt(M_MMAP_THRESHOLD, 1 << 20);
+#endif
   if (!kps::keel::host_simd_supported()) {
     std::cerr << "annul_nano_serve: built for " << kps::keel::kHostSimd
               << ", which this processor does not have; build it on this machine\n";
