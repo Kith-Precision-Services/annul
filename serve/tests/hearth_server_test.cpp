@@ -138,6 +138,8 @@ std::vector<int32_t> encode_harmony_script(const TokenizerTable& tok, std::strin
 class MockHearthAqlBackend final : public HearthAqlBackend {
  public:
   std::atomic<int32_t> most_read_beside_a_writer{0}, most_read_alone{0};  // prompt tokens in one frame
+  std::atomic<int32_t> us_per_prompt_token{0};
+  std::vector<std::pair<bool, double>> steps_with_writers;  // did it read as well, and how long it took, in ms
 
   using ScriptResolver = std::function<std::vector<int32_t>(const std::string& prompt_text)>;
 
@@ -298,11 +300,15 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
   bool forward_mixed_frame(const HearthMixedFrame& frame,
                            HearthForwardOutput& out,
                            std::string& err) override {
-    if (step_delay_us_ > 0) {
-      std::this_thread::sleep_for(std::chrono::microseconds(step_delay_us_));
+    const auto began = std::chrono::steady_clock::now();
+    if (const int32_t us = step_delay_us_ + us_per_prompt_token * frame.total_prefill_rows(); us > 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(us));
     }
 
     std::lock_guard<std::mutex> lock(mu_);
+    if (frame.decode_owners > 0) {
+      steps_with_writers.emplace_back(frame.prefill_owners > 0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+    }
     const int32_t max_slots = static_cast<int32_t>(slots_.size());
     if (!frame.validate(max_slots, arch_.swa_ring, arch_.sliding_window)) {
       err = "HearthMixedFrame::validate() failed";
@@ -1279,6 +1285,52 @@ void test_reads_narrow_beside_a_writer(const TokenizerTable& tok) {
   std::cout << "[PASS] test_reads_narrow_beside_a_writer\n";
 }
 
+// While one lane reads, the others get their part of the time, whatever a step costs on this machine.
+void test_writers_get_their_share(const TokenizerTable& tok) {
+  for (const double share : {0.0, 0.5}) {
+    std::string words = "<|channel|>final<|message|>";
+    for (int i = 0; i < 600; ++i) words += "Hello ";
+    MockHearthAqlBackend backend(tok, [&](const std::string&) { return encode_harmony_script(tok, words + "<|return|>"); },
+                                 /*step_delay_us=*/500);
+    backend.us_per_prompt_token = 60;
+    HearthServerConfig cfg;
+    cfg.max_slots = 2;
+    cfg.max_ctx_per_slot = 8192;
+    cfg.speculative_mode = HearthSpeculativeMode::None;
+    cfg.prefill_beside_writers = 128;
+    cfg.writers_share = share;
+    HearthServer server(backend, tok, cfg);
+    std::string err;
+    assert(server.start(err));
+    const auto ask = [&](const std::string& text, int words_back) {
+      return server.handle_chat_json(R"({"messages":[{"role":"user","content":")" + text + R"("}],"max_tokens":)" +
+                                     std::to_string(words_back) + "}", text).http_status;
+    };
+    std::thread writer([&] { assert(ask("a", 600) == 200); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    assert(ask("b" + std::string(1200, 'x'), 1) == 200);
+    writer.join();
+    server.stop();
+
+    const auto& steps = backend.steps_with_writers;
+    const auto reads = [](const auto& s) { return s.first; };
+    const auto first = std::find_if(steps.begin(), steps.end(), reads);
+    const auto last = std::find_if(steps.rbegin(), steps.rend(), reads).base();
+    double reading = 0, writing = 0;
+    int pieces = 0;
+    for (auto s = first; s != last; ++s) {
+      (s->first ? reading : writing) += s->second;
+      pieces += s->first;
+    }
+    assert(pieces >= 8);
+    const double got = writing / (writing + reading);
+    if (share == 0.0) assert(writing == 0.0);
+    else assert(got > 0.40 && got < 0.60);
+    assert(server.props_json().find("\"writers_share\":" + std::to_string(share)) != std::string::npos);
+  }
+  std::cout << "[PASS] test_writers_get_their_share\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1905,6 +1957,7 @@ int main() {
   test_a_call_that_keeps_nothing_teaches_nothing(tok);
   test_a_header_nobody_checked_names_no_owner(tok);
   test_reads_narrow_beside_a_writer(tok);
+  test_writers_get_their_share(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);
