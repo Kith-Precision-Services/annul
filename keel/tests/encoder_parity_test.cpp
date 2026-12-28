@@ -924,6 +924,7 @@ void run_gpu_free_suite() {
   }
   std::cout << "[ok] upload piece arithmetic and whole-page drops\n";
 }
+
 void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin_path,
                          uint32_t device_ordinal) {
   run_gpu_free_suite();
@@ -938,7 +939,8 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
     EncoderEngineOptions opts;
     opts.device = EncoderDeviceMode::Cpu;
     std::string err;
-    assert(eng.load_model_from_memory(b.build(), opts, err));
+    const std::vector<uint8_t> blob = b.build();  // the engine reads the weights from here
+    assert(eng.load_model_from_memory(blob, opts, err));
     std::vector<float> hidden, normal;
     assert(eng.forward_hidden(ids_short, eng.config().n_layers + 1, hidden, err));
     assert(eng.forward_ids_cpu(ids_short, normal, err));
