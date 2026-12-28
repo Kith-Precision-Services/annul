@@ -1474,6 +1474,7 @@ class MuseGlimmerEngine {
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
     rcfg.queue_ring_packets = 4096u;
     rcfg.max_wait_total_ms = 180000u;
+    rcfg.first_answer_ms = catalyst::kFirstAnswerMs;
     kfd_ = std::make_unique<catalyst::KfdRuntime>(rcfg);
     if (!kfd_->init(err)) {
       kfd_.reset();

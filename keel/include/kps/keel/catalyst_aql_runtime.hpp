@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -69,6 +70,7 @@ struct KfdTopologyNode {
   uint32_t gpu_id = 0;
   uint32_t drm_render_minor = 0;
   uint32_t gfx_target_version = 0;
+  uint32_t fw_version = 0;  // of the compute firmware
   uint32_t simd_count = 0;
   uint32_t wave_front_size = 32;
   uint32_t lds_size_in_kb = 0;
@@ -190,6 +192,7 @@ namespace detail {
     while (prop_ifs >> key >> val) {
       if (key == "drm_render_minor") node.drm_render_minor = static_cast<uint32_t>(val);
       else if (key == "gfx_target_version") node.gfx_target_version = static_cast<uint32_t>(val);
+      else if (key == "fw_version") node.fw_version = static_cast<uint32_t>(val);
       else if (key == "simd_count") node.simd_count = static_cast<uint32_t>(val);
       else if (key == "wave_front_size") node.wave_front_size = static_cast<uint32_t>(val);
       else if (key == "lds_size_in_kb") node.lds_size_in_kb = static_cast<uint32_t>(val);
@@ -507,6 +510,9 @@ struct PrebakedAqlSequence {
 // Direct /dev/kfd User-Mode AQL Runtime
 // ---------------------------------------------------------------------------
 
+// What a server grants a new queue for its first answer. A good one takes under 2 ms.
+inline constexpr uint32_t kFirstAnswerMs = 2000u;
+
 struct KfdRuntimeConfig {
   uint32_t device_ordinal = 0;
   size_t queue_ring_packets = 4096;  // Power of 2; 4096 * 64 = 256 KiB
@@ -520,6 +526,7 @@ struct KfdRuntimeConfig {
   bool use_kfd_events = false;
   uint32_t wait_timeout_ms = 2;
   uint32_t max_wait_total_ms = 30000;
+  uint32_t first_answer_ms = 0;  // init() fails when a new queue gives no answer in this time; 0: it is not asked
   uint32_t spin_timeout_us = 50;
   uint64_t host_reserve_bytes = 0;
 };
@@ -690,7 +697,26 @@ class KfdRuntime {
     }
 
     initialized_ = true;
-    return true;
+    return queue_answers(err);
+  }
+
+  // Seldom, about once in a thousand starts beside other processes, the card finds no memory behind a new queue and
+  // never runs it (kernel log: "page fault", client CPF). Without asking, that shows only when the first real work runs
+  // out of its minutes. The process cannot open the card a second time; whoever started it has to start it again.
+  [[nodiscard]] bool queue_answers(std::string& err) {
+    if (cfg_.first_answer_ms == 0) return true;
+    const uint32_t patience_ms = std::exchange(cfg_.max_wait_total_ms, cfg_.first_answer_ms);
+    std::string silent;
+    const bool ok = synchronize(silent, /*force_barrier=*/true);
+    cfg_.max_wait_total_ms = patience_ms;
+    if (ok) return true;
+    utsname os{};
+    (void)::uname(&os);
+    shutdown();
+    err = "the card did not answer its new queue within " + std::to_string(cfg_.first_answer_ms) +
+          " ms: start this process again (" + silent + "; kernel log: \"page fault\"; " + os.sysname + " " + os.release +
+          ", compute firmware " + std::to_string(node_.fw_version) + ")";
+    return false;
   }
 
   void shutdown() {

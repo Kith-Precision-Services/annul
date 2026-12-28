@@ -1774,6 +1774,48 @@ void test_vis_vram_scratch_budget_and_fallback() {
   }
 }
 
+// A new queue is asked for one answer. The card that gives it is taken; one that stays silent is given up soon, with a
+// line that says what to do, and not after the minutes that real work is granted.
+void test_a_silent_new_queue_is_given_up_soon() {
+  KfdRuntimeConfig cfg{};
+  cfg.queue_ring_packets = 16;
+  cfg.max_wait_total_ms = 60000;
+  cfg.first_answer_ms = 50;
+  const auto queue_is_up = [](MockKfdState& mock) {
+    std::lock_guard<std::mutex> lk(mock.mu);
+    return mock.queue_created && mock.ctrl != nullptr && mock.ring != nullptr;
+  };
+  {
+    MockKfdState mock;
+    KfdRuntime rt(cfg, mock.make_ops());
+    std::thread card([&] {
+      while (!queue_is_up(mock)) std::this_thread::yield();
+      while (__atomic_load_n(&mock.ctrl->write_dispatch_id, __ATOMIC_ACQUIRE) == 0) std::this_thread::yield();
+      while (aql_header_type(__atomic_load_n(&mock.ring[0].header, __ATOMIC_ACQUIRE)) != kAqlPacketTypeBarrierAnd) std::this_thread::yield();
+      auto* done = reinterpret_cast<AqlSignal*>(mock.ring[0].completion_signal);
+      __atomic_store_n(&mock.ctrl->read_dispatch_id, uint64_t{1}, __ATOMIC_RELEASE);
+      __atomic_store_n(&done->value, int64_t{0}, __ATOMIC_RELEASE);
+    });
+    std::string err;
+    const bool up = rt.init(err);
+    card.join();
+    assert(up && rt.is_initialized() && err.empty());
+    rt.shutdown();
+  }
+  {
+    MockKfdState mock;
+    KfdRuntime rt(cfg, mock.make_ops());
+    std::string err;
+    const auto from = std::chrono::steady_clock::now();
+    assert(!rt.init(err) && !rt.is_initialized());
+    assert(std::chrono::steady_clock::now() - from < std::chrono::seconds(10));
+    assert(err.find("did not answer its new queue within 50 ms: start this process again") != std::string::npos);
+    assert(err.find("compute firmware") != std::string::npos);
+    assert(!mock.queue_created && !mock.kfd_open && !mock.drm_open);  // nothing is left behind
+  }
+  std::printf("[PASS] a new queue that stays silent is given up soon, with a line that says what to do\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1788,5 +1830,6 @@ int main() {
   test_catalyst_gov_telemetry();
   test_discrete_vram_private_flags_and_chained_agent_fences();
   test_vis_vram_scratch_budget_and_fallback();
+  test_a_silent_new_queue_is_given_up_soon();
   return 0;
 }

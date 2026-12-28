@@ -16976,6 +16976,7 @@ class VellumHipEngine final : public VellumHipBackend {
       kfd_rt_->unload_hsaco(hsaco_mod_);
       kfd_rt_->shutdown();
     }
+    kcfg.first_answer_ms = catalyst::kFirstAnswerMs;
     kfd_rt_ = std::make_unique<catalyst::KfdRuntime>(kcfg);
     // Check a real queue completion before the first model allocation.
     if (!kfd_rt_->init(err) ||

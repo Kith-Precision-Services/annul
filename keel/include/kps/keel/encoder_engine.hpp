@@ -1209,6 +1209,7 @@ class EncoderEngine {
     catalyst::KfdRuntimeConfig rcfg{};
     rcfg.device_ordinal = opts_.device_ordinal;
     rcfg.queue_ring_packets = 4096;
+    rcfg.first_answer_ms = catalyst::kFirstAnswerMs;
     kfd_ = std::make_unique<catalyst::KfdRuntime>(rcfg);
     if (!kfd_->init(err)) {
       kfd_.reset();
