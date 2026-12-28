@@ -5538,7 +5538,7 @@ class Gemma4Engine {
     }
     for (const PackTicket* t : group) {
       if (!t->ok) {
-        err = t->err;
+        err = t->err.empty() ? "Gemma4Engine: out of memory in a packed pass" : t->err;
         return false;
       }
     }
@@ -5549,32 +5549,51 @@ class Gemma4Engine {
   }
 
   // The leader's turn: the device is held, and every ticket of `batch` leaves with `ok` or `err`.
+  // Memory may run out at any point here, also while a failure is written down.
   void run_batch(std::vector<PackTicket*>& batch) noexcept {
     std::vector<PackTicket*> rows;
+    try {
+      rows.reserve(batch.size());
+      for (PackTicket* t : batch) {
+        if (ready_for_pass(*t)) rows.push_back(t);
+      }
+    } catch (const std::exception&) {  // room for the list of rows
+    }
+    if (rows.empty()) return;
     std::string err;
     bool ok = false;
     try {
-      for (PackTicket* t : batch) {
-        if (t->cancelled()) {
-          t->err = "Gemma4Engine: cancelled before its pass";
-        } else if (t->keep &&
-                   (!ensure_slide_pages(*t->keep, t->err, /*device_held=*/true) ||
-                    (opts_.elastic_global_kv &&
-                     !grow_full(*t->keep, t->rq.n_tokens, t->err, /*device_held=*/true)))) {
-          continue;
-        } else {
-          rows.push_back(t);
-        }
-      }
-      ok = rows.empty() || run_pass(rows, err);
+      ok = run_pass(rows, err);
     } catch (const std::exception& e) {
-      err = std::string("Gemma4Engine: packed pass failed: ") + e.what();
-      ok = false;
+      note(err, "Gemma4Engine: packed pass failed: ", e.what());
     }
     if (!ok) gpu_rt_.abandon_batch();
     for (PackTicket* t : rows) {
       t->ok = ok;
-      if (!ok) t->err = err;
+      if (!ok) note(t->err, "", err.c_str());
+    }
+  }
+
+  // Whether this ticket rides. If not, it says why, and the others ride without it.
+  bool ready_for_pass(PackTicket& t) noexcept {
+    try {
+      if (t.cancelled()) {
+        t.err = "Gemma4Engine: cancelled before its pass";
+        return false;
+      }
+      return !t.keep || (ensure_slide_pages(*t.keep, t.err, /*device_held=*/true) &&
+                         (!opts_.elastic_global_kv || grow_full(*t.keep, t.rq.n_tokens, t.err, /*device_held=*/true)));
+    } catch (const std::exception& e) {
+      note(t.err, "Gemma4Engine: no room for a row's pages: ", e.what());
+      return false;
+    }
+  }
+
+  static void note(std::string& to, const char* what, const char* why) noexcept {
+    try {
+      to = what;
+      to += why;
+    } catch (const std::exception&) {  // it stays without words; `ok` says enough
     }
   }
 

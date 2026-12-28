@@ -1276,31 +1276,33 @@ class Gemma4VisionEncoder {
             hooks->ctx, S.q_buf.data(), S.k_buf.data(), S.v_buf.data(),
             vmask.data(), S.attn_out.data(), n_patches, nh, hd, 1.0f);
       }
-      const mm_ops::HostThreads::Share share(
-          !gpu_attn_done && n_patches >= 128u ? std::min<size_t>(nh, 16u) : 1u);
-      const uint32_t attn_threads = static_cast<uint32_t>(share.threads());
-      if (gpu_attn_done) {
-        // Executed on GPU via gemma4_vision_attn_tiled_f32.
-      } else if (attn_threads <= 1u) {
-        run_attn_head_range(0u, nh, S.score_tile, S.row_m, S.row_l, S.row_acc);
-      } else {
-        std::vector<std::thread> attn_pool;
-        attn_pool.reserve(attn_threads - 1u);
-        const uint32_t h_chunk = (nh + attn_threads - 1u) / attn_threads;
-        for (uint32_t tid = 1u; tid < attn_threads; ++tid) {
-          const uint32_t hb = tid * h_chunk;
-          if (hb >= nh) break;
-          const uint32_t he = std::min(nh, hb + h_chunk);
-          attn_pool.emplace_back([&, hb, he]() noexcept {
-            std::array<float, VisionScratchArena::kTileQ * VisionScratchArena::kTileK> t_score{};
-            std::array<float, VisionScratchArena::kTileQ> t_m{};
-            std::array<float, VisionScratchArena::kTileQ> t_l{};
-            std::vector<float> t_acc;
-            run_attn_head_range(hb, he, t_score, t_m, t_l, t_acc);
-          });
+      {  // the threads go back before the products below ask for theirs
+        const mm_ops::HostThreads::Share share(
+            !gpu_attn_done && n_patches >= 128u ? std::min<size_t>(nh, 16u) : 1u);
+        const uint32_t attn_threads = static_cast<uint32_t>(share.threads());
+        if (gpu_attn_done) {
+          // Executed on GPU via gemma4_vision_attn_tiled_f32.
+        } else if (attn_threads <= 1u) {
+          run_attn_head_range(0u, nh, S.score_tile, S.row_m, S.row_l, S.row_acc);
+        } else {
+          std::vector<std::thread> attn_pool;
+          attn_pool.reserve(attn_threads - 1u);
+          const uint32_t h_chunk = (nh + attn_threads - 1u) / attn_threads;
+          for (uint32_t tid = 1u; tid < attn_threads; ++tid) {
+            const uint32_t hb = tid * h_chunk;
+            if (hb >= nh) break;
+            const uint32_t he = std::min(nh, hb + h_chunk);
+            attn_pool.emplace_back([&, hb, he]() noexcept {
+              std::array<float, VisionScratchArena::kTileQ * VisionScratchArena::kTileK> t_score{};
+              std::array<float, VisionScratchArena::kTileQ> t_m{};
+              std::array<float, VisionScratchArena::kTileQ> t_l{};
+              std::vector<float> t_acc;
+              run_attn_head_range(hb, he, t_score, t_m, t_l, t_acc);
+            });
+          }
+          run_attn_head_range(0u, std::min(nh, h_chunk), S.score_tile, S.row_m, S.row_l, S.row_acc);
+          for (auto& th : attn_pool) th.join();
         }
-        run_attn_head_range(0u, std::min(nh, h_chunk), S.score_tile, S.row_m, S.row_l, S.row_acc);
-        for (auto& th : attn_pool) th.join();
       }
 
       L.o_proj.forward(S.attn_out.data(), n_patches, h, h, S.norm_buf.data(), S.clamp_buf, cfg.use_clipped_linears);
