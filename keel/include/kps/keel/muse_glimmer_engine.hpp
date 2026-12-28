@@ -29,6 +29,7 @@
 #include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
 #include "kps/keel/muse_vision_engine.hpp"
+#include "kps/keel/prefill_width.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_solospec.hpp"
@@ -339,8 +340,8 @@ struct MuseInitOptions {
   std::string ze_pci_bdf;
   std::string cuda_device_spec;    // Optional Catalyst-CUDA device selector: ordinal ("0") or PCIe BDF ("01:00.0")
   int32_t max_ctx = 131072;
-  int32_t max_batch = 512;
-  bool auto_max_batch_uma = false; // Auto-promote max_batch -> 2048 ONLY on large UMA AQL hosts (>=40 GiB RAM), never discrete VRAM
+  int32_t max_batch = kDefaultMaxBatch;
+  bool auto_max_batch_uma = false; // Auto-promote max_batch -> kAutoUmaMaxBatch ONLY on large UMA AQL hosts, never discrete VRAM (prefill_width.hpp)
   int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
   int32_t slot_idle_ttl_s = kDefaultSlotIdleTtlS;
@@ -764,16 +765,6 @@ class MuseGlimmerEngine {
     return pp_active() ? (pp_worker_meta_.empty() ? 0 : pp_worker_meta_.back().sl_k2) : sl_k2_;
   }
   [[nodiscard]] int32_t max_batch() const noexcept { return opts_.max_batch; }
-  [[nodiscard]] static int32_t resolve_auto_max_batch(
-      int32_t requested_max_batch,
-      bool auto_uma,
-      bool is_discrete_gpu,
-      size_t host_avail_ram_bytes) noexcept {
-    if (auto_uma && !is_discrete_gpu && host_avail_ram_bytes >= (40ull << 30)) {
-      return std::max<int32_t>(requested_max_batch, 2048);
-    }
-    return requested_max_batch;
-  }
   [[nodiscard]] int32_t max_logit_rows() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     return pp_active() ? (pp_worker_meta_.empty() ? opts_.max_batch : pp_worker_meta_.back().logit_cap)

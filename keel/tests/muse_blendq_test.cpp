@@ -286,10 +286,22 @@ void test_kv_pool_accounting() {
 
     // 5. Auto max_batch UMA guard: UMA >=40 GiB promotes 512 -> 2048,
     //    while discrete 32 GiB VRAM GPU inside a 256 GiB host MUST stay 512!
-    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, true, /*is_discrete=*/false, 96u * kGiB) == 2048);
-    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, true, /*is_discrete=*/true, 230u * kGiB) == 512);
-    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, false, /*is_discrete=*/false, 96u * kGiB) == 512);
-    assert(MuseGlimmerEngine::resolve_auto_max_batch(512, true, /*is_discrete=*/false, 32u * kGiB) == 512);
+    //    One rule for every serve, so it is asserted where it is defined: prefill_width.hpp.
+    assert(resolve_auto_max_batch(512, true, /*is_discrete=*/false, 96u * kGiB) == 2048);
+    assert(resolve_auto_max_batch(512, true, /*is_discrete=*/true, 230u * kGiB) == 512);
+    assert(resolve_auto_max_batch(512, false, /*is_discrete=*/false, 96u * kGiB) == 512);
+    assert(resolve_auto_max_batch(512, true, /*is_discrete=*/false, 32u * kGiB) == 512);
+    // An explicit --max-batch always stands, above the auto width or below it.
+    assert(resolve_auto_max_batch(4096, true, /*is_discrete=*/false, 96u * kGiB) == 4096);
+
+    // 5b. The second width a serve carries. Nano hands the engine opts_.prefill_chunk, so the
+    //     engine's raised bite only reads wider if this one follows it. A width nobody asked for
+    //     follows; a width a caller asked for stands; neither ever exceeds the engine's bite.
+    assert(resolve_prefill_chunk(512, /*chunk_set=*/false, 2048) == 2048);  // the rule reaches the serve
+    assert(resolve_prefill_chunk(512, /*chunk_set=*/false, 512) == 512);    // no rule, no change
+    assert(resolve_prefill_chunk(1024, /*chunk_set=*/true, 2048) == 1024);  // a caller's narrower width stands
+    assert(resolve_prefill_chunk(4096, /*chunk_set=*/true, 2048) == 2048);  // and is held to the engine's bite
+    assert(resolve_prefill_chunk(4096, /*chunk_set=*/true, 4096) == 4096);  // both named together, both honoured
 
     // 6. Transient boot-dip recovery on discrete 32 GiB R9700:
     //    If another process momentarily holds ~10 GiB at boot (7.5 GiB free -> 5.5 GiB limit),

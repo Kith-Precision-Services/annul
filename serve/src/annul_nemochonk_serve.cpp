@@ -10,6 +10,7 @@
 #include "kps/keel/annul_commit.hpp"
 #include "kps/keel/nemochonk_aql_engine.hpp"
 #include "kps/keel/pixtral_vision_config.hpp"
+#include "kps/keel/prefill_width.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
@@ -84,9 +85,10 @@ struct CliOptions {
   uint16_t port{8145};
   std::string alias{"mistral5-nano"};
   int32_t ctx{8192};
-  int32_t max_batch{512};
+  int32_t max_batch{kps::keel::kDefaultMaxBatch};
   bool max_batch_set{false};
-  int32_t prefill_chunk{512};
+  int32_t prefill_chunk{kps::keel::kDefaultMaxBatch};
+  bool prefill_chunk_set{false};
   int32_t slots{8};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t slot_idle_default_s{0};  // the time of a call that names none, 0: all of slot_idle_ttl_s
@@ -136,8 +138,8 @@ void print_usage(const char* argv0) {
       << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --hsaco <path>            Path to Catalyst-AQL nemochonk_gfx1151.hsaco\n"
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
-      << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
-      << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
+      << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512, auto 2048 on >=40 GiB AQL)\n"
+      << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: follows --max-batch)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
       << kps::keel::kDefaultSlotIdleTtlS << "; 0=keep nothing, never=no limit)\n"
@@ -270,6 +272,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 16 || n > 8192) { err = "invalid --prefill-chunk"; return false; }
       opts.prefill_chunk = static_cast<int32_t>(n);
+      opts.prefill_chunk_set = true;
     } else if (arg == "--slots") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
@@ -466,7 +469,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     err = "--model is required";
     return false;
   }
-  opts.prefill_chunk = std::min(opts.prefill_chunk, opts.max_batch);
+  // The prefill width is settled against the engine's own bite after init(), by the one rule in
+  // prefill_width.hpp -- not here, where max_batch has not yet been read on this host.
   return true;
 }
 
@@ -5422,6 +5426,12 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  // Large UMA hosts (>=40 GiB MemAvailable): promote default max_batch -> 2048 inside engine.init()
+  // ONLY after verifying !kfd_->is_discrete_vram(), so discrete 32 GiB VRAM GPUs keep max_batch=512
+  // and preserve their GDDR6 for elastic KV. The same rule Muse has carried: prefill_width.hpp.
+  init_opts.auto_max_batch_uma = !opts.max_batch_set;
+#endif
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
   init_opts.elastic_kv = opts.elastic_kv;
@@ -5435,6 +5445,17 @@ int main(int argc, char** argv) {
   if (!engine.init(init_opts, err)) {
     std::cerr << "[annul_nemochonk] init failed: " << err << "\n";
     return 1;
+  }
+  // The width the scheduler hands the engine follows the bite the engine settled on, unless a caller
+  // named one. Read after init(), because that is where the prefill-width rule is applied.
+  {
+    const int32_t asked = opts.prefill_chunk;
+    opts.prefill_chunk = kps::keel::resolve_prefill_chunk(
+        opts.prefill_chunk, opts.prefill_chunk_set, engine.max_batch());
+    if (opts.prefill_chunk != asked) {
+      std::cerr << "[annul_nemochonk] prefill width " << asked << " -> " << opts.prefill_chunk
+                << " rows (engine bite " << engine.max_batch() << ")\n";
+    }
   }
   if (!engine.load_model(opts.model_path, err)) {
     std::cerr << "[annul_nemochonk] load_model failed: " << err << "\n";
