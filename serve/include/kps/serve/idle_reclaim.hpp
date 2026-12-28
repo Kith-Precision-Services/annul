@@ -95,7 +95,7 @@ inline IdleReclaimResult run_idle_reclaim(
       auto& s = *sp;
       if (!is_evictable(s)) continue;
       const auto t = last_used_at(s);
-      if (t.time_since_epoch().count() <= 0) continue;
+      if (t == std::chrono::steady_clock::time_point{}) continue;  // never used. A page given less time may lie before 0
       const double idle_s =
           std::chrono::duration<double>(now - t).count();
       if (idle_s >= ttl_s) {

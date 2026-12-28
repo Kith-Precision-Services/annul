@@ -23,9 +23,7 @@ using kps::serve::borrowed::WideNamespaceLruAdmission;
 using kps::serve::borrowed::WidePrefixFingerprint;
 
 WideNamespaceKey make_ns(uint8_t tag) {
-  WideNamespaceKey k{};
-  k.fill(tag);
-  return k;
+  return WideNamespaceKey(32, static_cast<char>(tag));
 }
 
 std::string make_chat_prompt(const std::string& sys, const std::string& body) {
@@ -208,6 +206,56 @@ int main() {
     const auto fp_h2 = WidePrefixFingerprint::from_parts("[]", huge2);
     assert(WidePrefixFingerprint::is_warm_continuation(fp_h1, fp_h2));
     std::printf("[PASS] interleaved+concurrent long house sessions + >256 KiB warm continuation\n");
+  }
+
+  // 5. All lanes hold long talks and one of them is running: a new long talk takes the oldest page's lane and is kept
+  //    itself, so its second turn goes on from its first.
+  {
+    WideNamespaceLruAdmission adm(2, 0);
+    const auto talk = [](char c) { return R"([{"role":"user","content":")" + std::string(20000, c) + R"("}])"; };
+    const auto fp = [](const std::string& text) { return WidePrefixFingerprint::from_parts("[]", text); };
+    WideNamespaceLruAdmission::Lease a{}, b{}, c{}, again{};
+    assert(adm.admit_signed(house, 1, a, fp(talk('A'))) == WideNamespaceLruAdmission::Result::admitted);
+    assert(adm.admit_signed(house, 2, b, fp(talk('B'))) == WideNamespaceLruAdmission::Result::admitted);
+    assert(!adm.release(true, a));  // B runs on
+    assert(adm.admit_signed(house, 3, c, fp(talk('C'))) == WideNamespaceLruAdmission::Result::admitted);
+    assert(c.evicted && c.placement.lane == a.placement.lane && c.placement.park && !c.cold_sibling);
+    assert(!adm.release(true, c));
+    const std::string next = talk('C').substr(0, talk('C').size() - 1) + R"(,{"role":"user","content":"next"}])";
+    assert(adm.admit_signed(house, 4, again, fp(next)) == WideNamespaceLruAdmission::Result::admitted);
+    assert(again.placement == c.placement && !again.evicted);
+    assert(!adm.release(true, again) && !adm.release(true, b));
+    std::printf("[PASS] a new long talk in a full house is kept\n");
+  }
+
+  // 6. Two agents with the same tools and the same long instructions are two talks. An edited last message is one.
+  {
+    WideNamespaceLruAdmission adm(3, 0);
+    const std::string system = R"([{"role":"system","content":")" + std::string(60000, 'S') + R"("},)";
+    const auto fp = [&](const std::string& first, const std::string& more = {}) {
+      const std::string opening = system + R"({"role":"user","content":")" + first + R"("})";
+      auto f = WidePrefixFingerprint::from_parts("[]", opening + more + "]");
+      f.first_message_end = static_cast<int32_t>(3 + opening.size());
+      return f;
+    };
+    WideNamespaceLruAdmission::Lease a{}, b{}, b2{}, a2{}, edited{}, retry{};
+    assert(adm.admit_signed(house, 1, a, fp("the river")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(adm.admit_signed(house, 2, b, fp("the lamp")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(b.placement.lane != a.placement.lane && b.placement.park && !b.cold_sibling);  // kept, though A runs
+    assert(adm.admit_signed(house, 3, retry, fp("the lamp")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(retry.cold_sibling && !retry.placement.park);  // the same once more while it runs
+    assert(!adm.release(true, retry) && !adm.release(true, b) && !adm.release(true, a));
+    assert(adm.admit_signed(house, 4, b2, fp("the lamp", R"(,{"role":"user","content":"go on"})")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(b2.placement == b.placement && !adm.release(true, b2));
+    assert(adm.admit_signed(house, 5, edited, fp("the lamp", R"(,{"role":"user","content":"or not"})")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(edited.placement == b.placement && !adm.release(true, edited));
+    // One by one, too: a third agent takes the empty lane, not a page that only shares the instructions.
+    WideNamespaceLruAdmission::Lease c{};
+    assert(adm.admit_signed(house, 6, c, fp("the gate")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(!c.evicted && c.placement.lane == retry.placement.lane && !adm.release(true, c));
+    assert(adm.admit_signed(house, 7, a2, fp("the river", R"(,{"role":"user","content":"go on"})")) == WideNamespaceLruAdmission::Result::admitted);
+    assert(a2.placement == a.placement && !adm.release(true, a2));
+    std::printf("[PASS] the same instructions do not make one talk\n");
   }
 
   return 0;

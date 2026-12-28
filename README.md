@@ -190,14 +190,20 @@ for the full `8 × 1M` (`4M` unified `TQ4` pool) Inkwell v2 serving guide and li
 ```sh
 cmake -S . -B build-mlx -DCMAKE_BUILD_TYPE=Release -DANNUL_BACKEND_MLX=ON
 cmake --build build-mlx --target annul_vellum_peer -j
+# In a Python environment, 3.11 or later. inkling2_loop comes with this pull request of mlx-lm:
+pip install -U "mlx>=0.32.2" "git+https://github.com/ml-explore/mlx-lm.git@refs/pull/2086/head"
 python3 catalyst/mlx/annul_vellum_mlx_serve.py \
   --peer-bin build-mlx/annul_vellum_peer \
   --model-dir /path/to/mlx-model-dir \
   --port 8080
 ```
 
-This does not run from the public source yet: part of the HTTP code of `annul_vellum_peer` has not been published. To
-serve Inkling 2 Mini on a Mac, use `annul_vellum_serve` from section 5 with the GGUF.
+It serves `/v1/chat/completions` (streaming, tools), `/completion`, `/v1/models`, `/props`, `/slots`, `/tokenize` and
+`/health` on two lanes; `--lanes` takes up to eight. There is no queue: a call that finds all lanes busy gets a 503.
+Prompts may hold 32,768 tokens and answers 4,096 (`--prompt-budget`, `--draw-budget`).
+
+A conversation is kept on its lane and its next turn goes on from there. Several people or agents on one server each send
+their own name in `"scope_key"`, so that nobody continues another's; `"cache_prompt": false` keeps nothing of a call.
 
 ## Licensing, CI Hygiene & Sponsorship
 

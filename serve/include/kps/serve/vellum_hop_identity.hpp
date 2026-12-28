@@ -33,6 +33,11 @@ struct VellumHopKey {
     std::vector<unsigned char> secret;
 };
 
+// Checks the X-Annul-Cache-Namespace header: payload "." mac, both base64url without padding.
+//   payload  {"v":1,"kid":key name,"aud":this server's name,"ns":64 hex digits,"body_sha256":64 hex digits of the exact
+//            request body,"iat":Unix seconds,"exp":at most 60 s later,"nonce":16 random bytes in base64url}
+//   mac      HMAC-SHA256 with that key over "annul-cache-namespace-v1." + payload as it is sent
+// It holds once, for POST /v1/chat/completions, and says only whose kept pages the call may continue.
 // Cache authority only; an empty result must not alter access or generation.
 class VellumHopVerifier {
 public:

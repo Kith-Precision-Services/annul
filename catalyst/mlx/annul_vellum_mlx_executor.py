@@ -323,6 +323,7 @@ class MockMlxBackend(BaseModelBackend):
 
     def prefill_chunk(self, cache: Any, tokens: list[int]) -> None:
         cache["tokens"].extend(tokens)
+        cache["gen_step"] = 0  # a new prompt, a new answer
         if self._tool_detect_token is not None and self._tool_detect_token in tokens:
             cache["use_tool"] = True
 
