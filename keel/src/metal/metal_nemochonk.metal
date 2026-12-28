@@ -3196,10 +3196,45 @@ struct NcmTopkEmitArgs {
   device const int*   seq_lens;
   device const uint*  state;
   device int*         topk_out;
+  device uint2*       counts;      // [rows, n_parts]: places above the threshold, and on it, in each part
   int                 kv_stride;
   int                 topk;
+  int                 n_parts;     // of kNcmTopkPart tokens each
 };
+constant int kNcmTopkPart = 4096;
 
+// How many places each part of the text will give. Grid: (n_parts, rows, 1), Block: 256.
+kernel void k_ncm_dsa_topk_count(
+    constant NcmTopkEmitArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.y);
+  const int seq_len = a.seq_lens[r];
+  if (seq_len <= a.topk) return;
+  const uint thresh = a.state[ulong(r) * 8ul + 5ul];
+  device const float* row = a.scores + ulong(r) * ulong(a.kv_stride);
+  const int from = int(tgid.x) * kNcmTopkPart, to = min(from + kNcmTopkPart, seq_len);
+  uint2 n = uint2(0u);
+  for (int t = from + int(tid); t < to; t += 256) {
+    const uint u = ncm_f32_to_ordered(row[t]);
+    n += uint2(u > thresh ? 1u : 0u, u == thresh ? 1u : 0u);
+  }
+  threadgroup uint2 part[8];
+  n = simd_sum(n);
+  if (lane == 0u) part[sg] = n;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint2 all = uint2(0u);
+    for (int i = 0; i < 8; ++i) all += part[i];
+    a.counts[ulong(r) * ulong(a.n_parts) + ulong(tgid.x)] = all;
+  }
+}
+
+// The chosen places in the order of the text, those above the threshold first, then as many of those on
+// it as are missing. Each part knows from the counts before it where to write.
+// Grid: (n_parts, rows, 1), Block: 256.
 kernel void k_ncm_dsa_topk_emit(
     constant NcmTopkEmitArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -3210,46 +3245,43 @@ kernel void k_ncm_dsa_topk_emit(
   const int seq_len = a.seq_lens[r];
   if (seq_len <= a.topk) return;
   device const uint* st = a.state + ulong(r) * 8ul;
-  const uint thresh = st[5];
-  const uint cnt_gt = st[1];
+  const uint thresh = st[5], cnt_gt = st[1];
   device const float* row = a.scores + ulong(r) * ulong(a.kv_stride);
   device int* out_row = a.topk_out + ulong(r) * ulong(a.topk);
+  device const uint2* counts = a.counts + ulong(r) * ulong(a.n_parts);
+  if (all(counts[tgid.x] == 0u)) return;
 
-  threadgroup uint s_gt[8];
-  threadgroup uint s_eq[8];
-  uint out_gt = 0u, out_eq = 0u;
+  uint2 before = uint2(0u);
+  for (uint p = tid; p < tgid.x; p += 256u) before += counts[p];
+  before = simd_sum(before);
+  threadgroup uint2 part[8];
+  if (lane == 0u) part[sg] = before;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  before = uint2(0u);
+  for (int i = 0; i < 8; ++i) before += part[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (int base = 0; base < seq_len; base += 256) {
+  const int from = int(tgid.x) * kNcmTopkPart, to = min(from + kNcmTopkPart, seq_len);
+  for (int base = from; base < to; base += 256) {
     const int t = base + int(tid);
-    const bool valid = (t < seq_len);
-    const uint u = valid ? ncm_f32_to_ordered(row[t]) : 0u;
-    const uint is_gt = (valid && (u > thresh)) ? 1u : 0u;
-    const uint is_eq = (valid && (u == thresh)) ? 1u : 0u;
-    const uint ex_gt = simd_prefix_exclusive_sum(is_gt);
-    const uint tot_gt_sg = simd_sum(is_gt);
-    const uint ex_eq = simd_prefix_exclusive_sum(is_eq);
-    const uint tot_eq_sg = simd_sum(is_eq);
-    if (lane == 0u) {
-      s_gt[sg] = tot_gt_sg;
-      s_eq[sg] = tot_eq_sg;
-    }
+    const uint u = (t < to) ? ncm_f32_to_ordered(row[t]) : 0u;
+    const uint2 is = uint2(t < to && u > thresh ? 1u : 0u, t < to && u == thresh ? 1u : 0u);
+    const uint2 ex = simd_prefix_exclusive_sum(is);
+    const uint2 mine = simd_sum(is);
+    if (lane == 0u) part[sg] = mine;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint gt_excl = 0u, gt_tot = 0u, eq_excl = 0u, eq_tot = 0u;
+    uint2 lower = uint2(0u), total = uint2(0u);
     for (int w = 0; w < 8; ++w) {
-      if (w < int(sg)) { gt_excl += s_gt[w]; eq_excl += s_eq[w]; }
-      gt_tot += s_gt[w];
-      eq_tot += s_eq[w];
+      if (w < int(sg)) lower += part[w];
+      total += part[w];
     }
-    if (is_gt != 0u) {
-      const uint p = out_gt + gt_excl + ex_gt;
-      if (p < uint(a.topk)) out_row[p] = t;
-    } else if (is_eq != 0u) {
-      const uint ep = out_eq + eq_excl + ex_eq;
-      if (cnt_gt + ep < uint(a.topk)) out_row[cnt_gt + ep] = t;
+    const uint2 at = before + lower + ex;
+    if (is.x != 0u) {
+      if (at.x < uint(a.topk)) out_row[at.x] = t;
+    } else if (is.y != 0u && cnt_gt + at.y < uint(a.topk)) {
+      out_row[cnt_gt + at.y] = t;
     }
-    out_gt += gt_tot;
-    out_eq += eq_tot;
-    if (out_gt >= cnt_gt && (cnt_gt + out_eq) >= uint(a.topk)) break;
+    before += total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

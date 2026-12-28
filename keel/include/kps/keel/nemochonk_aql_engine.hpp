@@ -10927,6 +10927,7 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* dsa_topk_clear = nullptr;
     const catalyst_metal::MetalKernelInfo* dsa_topk_hist = nullptr;
     const catalyst_metal::MetalKernelInfo* dsa_topk_pick = nullptr;
+    const catalyst_metal::MetalKernelInfo* dsa_topk_count = nullptr;
     const catalyst_metal::MetalKernelInfo* dsa_topk_emit = nullptr;
     const catalyst_metal::MetalKernelInfo* mqa_attn = nullptr;
     const catalyst_metal::MetalKernelInfo* mqa_attn_tq4 = nullptr;
@@ -11013,6 +11014,7 @@ class NemoChonkAqlEngine {
            metal_mod_.resolve("k_ncm_dsa_topk_clear", mk_.dsa_topk_clear, err) &&
            metal_mod_.resolve("k_ncm_dsa_topk_hist", mk_.dsa_topk_hist, err) &&
            metal_mod_.resolve("k_ncm_dsa_topk_pick", mk_.dsa_topk_pick, err) &&
+           metal_mod_.resolve("k_ncm_dsa_topk_count", mk_.dsa_topk_count, err) &&
            metal_mod_.resolve("k_ncm_dsa_topk_emit", mk_.dsa_topk_emit, err) &&
            metal_mod_.resolve("k_ncm_mqa256_attn", mk_.mqa_attn, err) &&
            metal_mod_.resolve("k_ncm_mqa256_attn_tq4", mk_.mqa_attn_tq4, err) &&
@@ -11471,6 +11473,7 @@ class NemoChonkAqlEngine {
     return static_cast<uint32_t>((arch_.n_heads + 15) / 16);
   }
   static constexpr int32_t kMetalMaxTopkTileRows = 128;
+  static constexpr int32_t kTopkPartTokens = 4096;  // kNcmTopkPart
 
   struct MetalSlotState {
     int32_t cur_pos = 0;
@@ -11789,6 +11792,7 @@ class NemoChonkAqlEngine {
     carve(M * sizeof(int32_t), sc_.dsa_topk_seq_lens_off);
     carve(tk_rows * 8u * sizeof(uint32_t), sc_.dsa_topk_state_off);
     carve(tk_rows * 2048u * sizeof(uint32_t), sc_.dsa_topk_hist_off);
+    carve(tk_rows * (static_cast<size_t>(opts_.max_ctx) / kTopkPartTokens + 2u) * 2u * sizeof(uint32_t), sc_.dsa_topk_counts_off);
 
     const size_t ns = static_cast<size_t>(n_slots);
     const size_t ng = static_cast<size_t>(std::max(1, n_gdp_layers_));
@@ -12567,7 +12571,7 @@ class NemoChonkAqlEngine {
 
   bool emit_metal_gpu_topk(
       catalyst_metal::MetalBurstBuilder& burst,
-      uint64_t seq_lens_va, int32_t n_rows, int32_t kv_stride, std::string& err) {
+      uint64_t seq_lens_va, int32_t n_rows, int32_t kv_stride, uint64_t places_va, std::string& err) {
     const uint32_t n_splits = std::clamp<uint32_t>(
         static_cast<uint32_t>((kv_stride + 4095) / 4096), 1u, 64u);
     const uint64_t hist_va = m_scratch_buf_.gpu_addr + sc_.dsa_topk_hist_off;
@@ -12582,6 +12586,16 @@ class NemoChonkAqlEngine {
                            kv_stride, arch_.dsa_topk, pass, static_cast<int32_t>(n_splits)) ||
           !burst.push_args(*mk_.dsa_topk_pick, static_cast<uint32_t>(n_rows), 1u, 1u, 256u, 1u, 1u, true, err,
                            hist_va, seq_lens_va, state_va, arch_.dsa_topk, pass)) {
+        return false;
+      }
+    }
+    // The chosen places, each part of the text by a group of its own.
+    const uint32_t parts = static_cast<uint32_t>((kv_stride + kTopkPartTokens - 1) / kTopkPartTokens);
+    const uint64_t counts_va = m_scratch_buf_.gpu_addr + sc_.dsa_topk_counts_off;
+    for (const auto* k : {mk_.dsa_topk_count, mk_.dsa_topk_emit}) {
+      if (!burst.push_args(*k, parts, static_cast<uint32_t>(n_rows), 1u, 256u, 1u, 1u, true, err,
+                           m_idx_scores_buf_.gpu_addr, seq_lens_va, state_va, places_va, counts_va,
+                           kv_stride, arch_.dsa_topk, static_cast<int32_t>(parts))) {
         return false;
       }
     }
@@ -12981,11 +12995,8 @@ class NemoChonkAqlEngine {
                            tree_va ? tree_va + o * sizeof(uint32_t) : uint64_t{0}, db.dsa_idx_k_idx, m_idx_base_off_,
                            m_idx_half_bytes_, m_kv_chunk_shift_, m_kv_chunk_mask_, n, see - 1, tree_base, kv, w_scale,
                            static_cast<int32_t>(groups), heads) ||
-          !emit_metal_gpu_topk(burst, lens_va, n, kv, err) ||
-          !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(n), 1u, 256u, 1u, 1u, true, err,
-                           m_idx_scores_buf_.gpu_addr, lens_va, sc_va(sc_.dsa_topk_state_off),
-                           sc_va(sc_.idx_topk_off) + o * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t),
-                           kv, arch_.dsa_topk)) {
+          !emit_metal_gpu_topk(burst, lens_va, n, kv,
+                               sc_va(sc_.idx_topk_off) + o * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t), err)) {
         return false;
       }
     }
@@ -13457,11 +13468,8 @@ class NemoChonkAqlEngine {
                                    db.dsa_idx_k_idx, m_idx_base_off_, m_idx_half_bytes_,
                                    m_kv_chunk_shift_, m_kv_chunk_mask_,
                                    n_sparse_slots, max_sparse_seq, w_scale, static_cast<int32_t>(t_groups), arch_.dsa_n_heads) ||
-                  !emit_metal_gpu_topk(burst, sc_va(sc_.slot_sparse_seq_lens_off), n_sparse_slots, max_sparse_seq, err) ||
-                  !burst.push_args(*mk_.dsa_topk_emit, 1u, static_cast<uint32_t>(n_sparse_slots), 1u, 256u, 1u, 1u, true, err,
-                                   m_idx_scores_buf_.gpu_addr, sc_va(sc_.slot_sparse_seq_lens_off),
-                                   sc_va(sc_.dsa_topk_state_off), sc_va(sc_.idx_topk_off),
-                                   max_sparse_seq, arch_.dsa_topk)) {
+                  !emit_metal_gpu_topk(burst, sc_va(sc_.slot_sparse_seq_lens_off), n_sparse_slots, max_sparse_seq,
+                                       sc_va(sc_.idx_topk_off), err)) {
                 return false;
               }
             } else {
@@ -14423,7 +14431,7 @@ class NemoChonkAqlEngine {
     size_t moe_goff_off = 0, moe_gactive_off = 0, moe_gm_off = 0, moe_gslot_off = 0, moe_gw_off = 0;
     size_t idx_qnorm_off = 0, idx_q_off = 0, idx_q_rot_off = 0, idx_k_off = 0, idx_w_off = 0;
     size_t idx_topk_off = 0;
-    size_t dsa_topk_seq_lens_off = 0, dsa_topk_state_off = 0, dsa_topk_hist_off = 0;
+    size_t dsa_topk_seq_lens_off = 0, dsa_topk_state_off = 0, dsa_topk_hist_off = 0, dsa_topk_counts_off = 0;
     size_t slot_conv_ptrs_off = 0, slot_ssm_ptrs_off = 0, slot_k_ptrs_off = 0, slot_v_ptrs_off = 0;
     size_t slot_pos_arr_off = 0, slot_topk_row_arr_off = 0;
     size_t slot_sparse_ids_off = 0, slot_sparse_seq_lens_off = 0;
