@@ -100,6 +100,7 @@ struct CliOptions {
   int32_t ngram_map_k_mode{-1};  // -1 = auto (on when --ink-prompt-reuse), 0 = off, 1 = on
   int32_t ngram_min_words{kLeastMatchWords};
   int32_t ink_min_words{kLeastMatchWords};
+  int32_t stream_alive_s{0};          // a comment line in a stream that has said nothing for so long, 0: none
   bool warm_reads_by_arrival{false};  // callers with little to read take turns, a pass each, unless this is set
   bool solospec_entropy_gate{false};
   bool solospec_adaptive_b4{false};
@@ -313,6 +314,8 @@ void print_usage(const char* argv0) {
       << "  --slot-idle-default-s <S>\n"
       << "                         The time of a request that names none (default: all of --slot-idle-ttl-s). When memory\n"
       << "                         is short, the page whose time ends first goes first\n"
+      << "  --stream-alive-s <S>   In a stream that has said nothing for S seconds, a comment line with how much of the\n"
+      << "                         prompt is read (\": reading 3072 of 15021 tokens\"); clients pass over it (default: 0, off)\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
@@ -765,6 +768,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.q8_tiles = true;
     } else if (arg == "--no-q8-tiles") {
       opts.q8_tiles = false;
+    } else if (arg == "--stream-alive-s") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 3600) { err = "invalid --stream-alive-s (seconds, 0 = off)"; return false; }
+      opts.stream_alive_s = static_cast<int32_t>(n);
     } else if (arg == "--warm-reads") {
       const auto v = need_val(arg);
       if (v != "turns" && v != "arrival") { err = "invalid --warm-reads (turns|arrival)"; return false; }
@@ -1844,7 +1850,12 @@ class MuseToolConstraint {
     }
 
     if (mode_ == ToolChoiceMode::Required) {
+      // She may say a word to the person before she calls, as she likes to on her maker's page. Kept from it she took a
+      // name at random. What she may not do before a call is end her turn or speak to "user", which ends it.
       add_recipient_forms(init_trie_, "self", kTagSelf, false);
+      add_recipient_forms(init_trie_, "commentary", kTagCommentary, false);
+      add_recipient_forms(after_eom_trie_, "commentary", kTagCommentary, true);
+      size_t callable = 0;
       for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
         const auto& name = req.offered_tool_names[i];
         if (is_builtin(name)) continue;
@@ -1853,8 +1864,9 @@ class MuseToolConstraint {
           err = "failed to tokenize required tool name: " + name;
           return false;
         }
+        ++callable;
       }
-      if (after_eom_trie_.empty()) {
+      if (callable == 0) {
         err = "tool_choice 'required' produced empty allowed tool trie";
         return false;
       }
@@ -1952,6 +1964,9 @@ class MuseToolConstraint {
       return has_name_trie() && atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, id) < 0;
     }
     if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn(id);
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagCommentary && !had_tool_call_) {
+      return ends_turn(id) || (body_tokens_ == 0 && id == special_.eom_id);  // nor one empty word after another
+    }
     if (current_tag_ < 0) return false;
     if (body_tokens_ == 0) return ends_turn(id) || id == special_.eom_id;
     return !parallel_tool_calls_ && id == special_.eom_id;
@@ -2007,6 +2022,8 @@ class MuseToolConstraint {
           trie_node_ = 0;
         }
       }
+    } else if (!ends_turn(tid)) {
+      ++body_tokens_;
     }
   }
 
@@ -3711,6 +3728,10 @@ ParsedChatRequest parse_openai_chat_request(
 
   auto mit = root.find("messages");
   if (mit == root.end()) throw std::runtime_error("missing messages field");
+  if (kps::serve::native_json_wire::array(mit->second).empty()) throw std::runtime_error("messages is empty");
+  if (auto it = root.find("n"); it != root.end() && it->second != "null" && parse_signed_i64(it->second, "n") != 1) {
+    throw std::runtime_error("n must be 1: this server writes one answer to a request");
+  }
   if (req.frame != kps::serve::MuseFrame::Today) {
     const auto tools = root.find("tools");
     const auto format = root.find("response_format");
@@ -3917,6 +3938,12 @@ struct MuseJob {
   bool async_emit = false;
   bool prefilling = false;
   kps::keel::MuseGlimmerEngine::ChunkedPrefillState prefill_st{};
+  std::atomic<int32_t> read_toks{0}, page_toks{0};  // read, of how many: for the stream, which may not look at ptoks
+  void note_read() noexcept {
+    const auto all = static_cast<int32_t>(ptoks.size());
+    page_toks.store(all, std::memory_order_relaxed);
+    read_toks.store(all - (prefill_st.total_new - prefill_st.off), std::memory_order_relaxed);
+  }
 
   // Shared completion / streaming synchronization between scheduler thread and HTTP worker.
   std::mutex mu;
@@ -3952,6 +3979,7 @@ struct MuseJob {
         need_logits(need_sample || tool_constraint.active()),
         constraint(std::move(tool_constraint)) {
     history = ptoks;
+    page_toks.store(static_cast<int32_t>(ptoks.size()), std::memory_order_relaxed);
     ngram_state.owner = kps::serve::NgramMapPool::owner_key(req.scope_key);
     entropy_gate.enabled = solospec_entropy_gate;
     prompt_index_used = ink_prompt_reuse;
@@ -4156,8 +4184,8 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
  public:
   explicit MuseJobSseStream(
       std::shared_ptr<MuseJob> job,
-      std::function<void()> wake_fn = {})
-      : job_(std::move(job)), wake_fn_(std::move(wake_fn)) {}
+      std::function<void()> wake_fn = {}, int32_t alive_s = 0)
+      : job_(std::move(job)), wake_fn_(std::move(wake_fn)), alive_(alive_s) {}
 
   ~MuseJobSseStream() override { cancel(); }
 
@@ -4174,6 +4202,12 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
     std::unique_lock<std::mutex> lk(job_->mu);
     while (job_->sse_queue.empty() && !job_->finished && !job_->is_cancelled()) {
       job_->cv.wait_for(lk, std::chrono::milliseconds(50));
+      if (alive_.count() > 0 && job_->sse_queue.empty() && !job_->finished && std::chrono::steady_clock::now() - said_ >= alive_) {
+        const int32_t all = job_->page_toks.load(std::memory_order_relaxed), read = std::clamp(job_->read_toks.load(std::memory_order_relaxed), 0, all);
+        *sse_event = read < all ? ": reading " + std::to_string(read) + " of " + std::to_string(all) + " tokens\n\n" : ": writing\n\n";
+        said_ = std::chrono::steady_clock::now();
+        return !job_->is_cancelled();
+      }
     }
     if (job_->is_cancelled()) {
       lk.unlock();
@@ -4183,6 +4217,7 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
     if (!job_->sse_queue.empty()) {
       *sse_event = std::move(job_->sse_queue.front());
       job_->sse_queue.pop_front();
+      said_ = std::chrono::steady_clock::now();
       return true;
     }
     return false;
@@ -4191,6 +4226,8 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
  private:
   std::shared_ptr<MuseJob> job_;
   std::function<void()> wake_fn_;
+  std::chrono::seconds alive_;  // the longest silence, 0: any
+  std::chrono::steady_clock::time_point said_ = std::chrono::steady_clock::now();
 };
 
 [[nodiscard]] bool wait_for_muse_job(
@@ -5619,6 +5656,7 @@ class MuseScheduler {
         continue;
       }
       job->cached_toks = job->prefill_st.cached_tokens;
+      job->note_read();
       job->prefilling = true;
       did_gpu_work = true;
     }
@@ -5704,6 +5742,7 @@ class MuseScheduler {
         while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) ok = begin();
         if (ok) {
           job->cached_toks = job->prefill_st.cached_tokens;
+          job->note_read();
           out_prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
           return true;
         }
@@ -5790,6 +5829,7 @@ class MuseScheduler {
         std::lock_guard<std::mutex> lk(q_mu_);
         q_left = pending_.size();
       }
+      if (ok) job->note_read();
       if (!ok && !is_oom_error(gerr)) engine_.reset_slot(best_sid);
       if (cancel_slot_job_if_requested(best_sid)) {
         maybe_refresh_snapshots(q_left, /*force=*/true);
@@ -10783,7 +10823,8 @@ int main(int argc, char** argv) {
       if (static_cast<int32_t>(ptoks.size()) >= opts.ctx) {
         res.http_status = 400;
         res.is_error = true;
-        res.body = "{\"error\":{\"message\":\"prompt exceeds max_ctx\"}}";
+        res.body = "{\"error\":{\"message\":\"the prompt has " + std::to_string(ptoks.size()) + " tokens, and this server's window holds " +
+                   std::to_string(opts.ctx) + "\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}";
         return res;
       }
 
@@ -10812,7 +10853,7 @@ int main(int argc, char** argv) {
       if (want_stream) {
         res.http_status = 200;
         res.stream = std::make_shared<MuseJobSseStream>(
-            std::move(job), [&sched]() { sched.notify(); });
+            std::move(job), [&sched]() { sched.notify(); }, opts.stream_alive_s);
         return res;
       }
 

@@ -121,6 +121,19 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     assert(r.draft(" to=self<|message|>") && r.draft(word));
     assert(!r.draft(eot) && r.sample(eot) != eot && r.draft(eom));  // thinking may not end the turn
   }
+  for (const bool thinks : {true, false}) {  // a word to the person first, thought about or not, and then the call
+    Rule r(R"("tool_choice":"required",)");
+    const std::string next = thinks ? "<|start|>assistant to=" : " to=";
+    if (thinks) assert(r.draft(" to=self<|message|>") && r.draft(word) && r.draft(eom));
+    assert(r.draft(next + "commentary<|message|>") && !r.draft(eom) && r.sample(eom) != eom);  // an empty word is none
+    assert(r.draft(word));
+    assert(!r.draft(eot) && r.sample(eot) != eot && r.draft(eom));  // which may not end the turn either
+    assert(!r.draft(eot) && r.draft("<|start|>assistant to=read_file<|message|>") && r.draft(word) && r.draft(eot));
+  }
+  {
+    Rule r(R"("tool_choice":"required",)");  // and "user" ends it: not before a call
+    assert(r.draft(" to=commentary<|message|>") && r.draft(word) && r.draft(eom) && !r.draft("<|start|>assistant to=user<|message|>"));
+  }
   std::printf("[PASS] a drafted word is judged as the mask would, in a header, a name and a body\n");
 }
 
