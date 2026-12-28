@@ -1782,6 +1782,28 @@ DEFINE_ZE_LM2B_SCORE_BATCH_KS8(k_muse_lm_head_2b_score_batch_m32_ks8, 32, 4)
 DEFINE_ZE_LM2B_SCORE_BATCH_KS8(k_muse_lm_head_2b_score_batch_m48_ks8, 48, 6)
 DEFINE_ZE_LM2B_SCORE_BATCH_KS8(k_muse_lm_head_2b_score_batch_m64_ks8, 64, 8)
 
+// Goes over this lane's scores: the kept ones, or the whole row in blocks of 64 a thread. VAL and IDX are free in BODY.
+#define ZE_SL_WALK(BODY)                                                                      \
+  for (int _b = sg << 6; _b < N_in; _b += 1024) {                                             \
+    float4 _v;                                                                                \
+    if (_b + 64 <= N_in) _v = as_float4(intel_sub_group_block_read4((__global const uint*)(row + _b)));         \
+    else { int _i = _b + lane; _v = (float4)(_i < N_in ? row[_i] : 0.0f, _i + 16 < N_in ? row[_i + 16] : 0.0f,   \
+                                             _i + 32 < N_in ? row[_i + 32] : 0.0f, _i + 48 < N_in ? row[_i + 48] : 0.0f); } \
+    { float VAL = _v.x; int IDX = _b + lane; if (IDX < N_in) { BODY } }                       \
+    { float VAL = _v.y; int IDX = _b + 16 + lane; if (IDX < N_in) { BODY } }                  \
+    { float VAL = _v.z; int IDX = _b + 32 + lane; if (IDX < N_in) { BODY } }                  \
+    { float VAL = _v.w; int IDX = _b + 48 + lane; if (IDX < N_in) { BODY } }                  \
+  }
+#define ZE_SL_EACH(BODY)                                                                      \
+  do {                                                                                        \
+    if (!whole) { for (int _q = 0; _q < n_kept; ++_q) { float VAL = s_kept[tid][_q]; int IDX = ((int)s_kept_at[tid][_q] >> 2 << 10) + (sg << 6) + (((int)s_kept_at[tid][_q] & 3) << 4) + lane; BODY } } \
+    else { ZE_SL_WALK(BODY) }                                                                 \
+  } while (0)
+#define ZE_SL_KEPT 32
+
+// The short list: the K highest scores of a row. Two walks over the row, then only over the scores each lane kept: those not below
+// the lowest of the 256 lanes' second best, about one in 100. Where a lane finds more than it can keep, or the list ends below that mark, the row
+// is walked whole. A lane counts first and starts where those before it end, so one row gives one list.
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_muse_lm_head_topk_radix(
     __global const float* scores,
@@ -1795,27 +1817,25 @@ __kernel void k_muse_lm_head_topk_radix(
     int M, int N_in, int K, int id_stride, int vocab_size) {
   int m = (int)get_group_id(0);
   if (m >= M) return;
-  int tid = (int)get_local_id(0);
-  int sg = tid >> 4;
-  int lane = tid & 15;
-
+  int tid = (int)get_local_id(0), sg = tid >> 4, lane = tid & 15;
   __local uint s_hist[1024];
-  __local float s_min[16];
-  __local float s_max[16];
+  __local float s_kept[256][ZE_SL_KEPT];
+  __local ushort s_kept_at[256][ZE_SL_KEPT];  // the how manieth of its lane
+  __local float s_min[16], s_max[16], s_low[16];
+  __local uint s_above[256], s_edge[256];
   __local int s_force[256];
   __local uint s_seen_force[256];
-  __local float s_lo, s_hi, s_gmax;
+  __local float s_lo, s_hi, s_gmax, s_mark;
   __local uint s_rem, s_gt, s_eq;
-  __local int s_done, s_n_force;
-
+  __local int s_done, s_n_force, s_whole;
   __global const float* row = scores + (size_t)m * (size_t)N_in;
   __global int* out_row = out_ids + (size_t)m * (size_t)id_stride;
 
   if (tid == 0) {
-    int nf = (force_ids != 0) ? ((dev_n_force != 0) ? (*dev_n_force) : n_force_scalar) : 0;
-    s_n_force = max(0, min(256, nf));
+    int nf0 = (force_ids != 0) ? ((dev_n_force != 0) ? (*dev_n_force) : n_force_scalar) : 0;
+    s_n_force = max(0, min(256, nf0));
     s_rem = (uint)max(0, min(K, N_in));
-    s_gt = 0u; s_eq = 0u; s_done = 0;
+    s_gt = 0u; s_eq = 0u; s_done = 0; s_whole = 0;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   int nf = s_n_force;
@@ -1843,88 +1863,86 @@ __kernel void k_muse_lm_head_topk_radix(
     return;
   }
 
-  float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f;
-  int lhas = 0;
-  for (int i = tid; i < N_in; i += 256) {
-    float val = row[i];
-    if (ze_sl_is_finite_f32(val)) {
-      lmin = lhas ? fmin(lmin, val) : val;
-      lmax = lhas ? fmax(lmax, val) : val;
-      lhas = 1;
-    }
-  }
-  float wmin = sub_group_reduce_min(lhas ? lmin : 3.402823466e+38f);
-  float wmax = sub_group_reduce_max(lhas ? lmax : -3.402823466e+38f);
-  if (lane == 0) { s_min[sg] = wmin; s_max[sg] = wmax; }
+  float lmin = 3.402823466e+38f, lmax = -3.402823466e+38f, lnext = -3.402823466e+38f;
+  int odd = 0, n_kept = 0, whole = 1;
+  ZE_SL_WALK(if (ze_sl_is_finite_f32(VAL)) { lmin = fmin(lmin, VAL); lnext = fmax(lnext, fmin(lmax, VAL)); lmax = fmax(lmax, VAL); } else odd = 1;)
+  float wmin = sub_group_reduce_min(lmin), wmax = sub_group_reduce_max(lmax), wlow = sub_group_reduce_min(lnext);
+  if (lane == 0) { s_min[sg] = wmin; s_max[sg] = wmax; s_low[sg] = wlow; }
   barrier(CLK_LOCAL_MEM_FENCE);
   if (tid == 0) {
-    float gmn = s_min[0], gmx = s_max[0];
-    for (int s = 1; s < 16; ++s) { gmn = fmin(gmn, s_min[s]); gmx = fmax(gmx, s_max[s]); }
-    s_lo = gmn; s_hi = gmx; s_gmax = gmx;
+    float gmn = s_min[0], gmx = s_max[0], low = s_low[0];
+    for (int s = 1; s < 16; ++s) { gmn = fmin(gmn, s_min[s]); gmx = fmax(gmx, s_max[s]); low = fmin(low, s_low[s]); }
+    s_lo = gmn; s_hi = gmx; s_gmax = gmx; s_mark = low;
     if (!(gmx > gmn)) s_done = 1;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
+  if (s_done == 0) {
+    float mark = s_mark;
+    ZE_SL_WALK(if (!(VAL < mark)) { if (n_kept < ZE_SL_KEPT) { s_kept[tid][n_kept] = VAL; s_kept_at[tid][n_kept] = (ushort)((IDX >> 10 << 2) | ((IDX >> 4) & 3)); } ++n_kept; })
+    if (n_kept > ZE_SL_KEPT || odd) s_whole = 1;  // a score that is no number counts as wanted wherever it lies
+    barrier(CLK_LOCAL_MEM_FENCE);
+    whole = s_whole;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
 
   for (int pass = 0; pass < 3 && s_done == 0; ++pass) {
     for (int h = tid; h < 1024; h += 256) s_hist[h] = 0u;
     barrier(CLK_LOCAL_MEM_FENCE);
     float lo = s_lo, hi = s_hi, span = hi - lo;
     float inv = (span > 0.0f) ? (1023.0f / span) : 0.0f;
-    for (int i = tid; i < N_in; i += 256) {
-      float val = row[i];
-      if (ze_sl_is_finite_f32(val) && val >= lo && val <= hi) {
-        int bin = clamp((int)((val - lo) * inv), 0, 1023);
-        atomic_add(&s_hist[bin], 1u);
-      }
-    }
+    ZE_SL_EACH(if (ze_sl_is_finite_f32(VAL) && VAL >= lo && VAL <= hi) atomic_inc(&s_hist[clamp((int)((VAL - lo) * inv), 0, 1023)]););
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid == 0) {
-      uint rem = s_rem, cum = 0u; int pick = 0; uint pcnt = 0u;
+      uint rem = s_rem, cum = 0u, pcnt = 0u;
+      int pick = -1;
       for (int b = 1023; b >= 0; --b) {
         uint cnt = s_hist[b];
         if (cum + cnt >= rem) { pick = b; pcnt = cnt; break; }
         cum += cnt;
       }
+      int found = pick >= 0;
+      pick = max(pick, 0);
       float step = span / 1023.0f;
       float eps = 1e-6f * fmax(1.0f, fmax(fabs(lo), fabs(hi)));
       float nlo = fmax(lo, lo + (float)pick * step - eps);
       float nhi = fmin(hi, lo + (float)(pick + 1) * step + eps);
-      s_rem = rem - cum; s_lo = nlo; s_hi = nhi;
-      if (pcnt <= 64u || (nhi - nlo) <= eps * 2.0f) s_done = 1;
+      if (!whole && !(found && nlo >= s_mark)) {
+        s_whole = 1;  // the edge lies below what was kept: this round again, over the whole row
+      } else {
+        s_rem = rem - cum; s_lo = nlo; s_hi = nhi;
+        if (pcnt <= 64u || (nhi - nlo) <= eps * 2.0f) s_done = 1;
+      }
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!whole && s_whole != 0) { whole = 1; --pass; }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 
   float thr_lo = s_lo, thr_hi = s_hi;
-  uint target_k = (uint)min(K, id_stride);
-  for (int i = tid; i < N_in; i += 256) {
-    float val = row[i];
-    if (ze_sl_is_finite_f32(val) && val > thr_hi) {
-      uint pos = atomic_add(&s_gt, 1u);
-      if (pos < target_k) {
-        int tok = (in_ids != 0) ? in_ids[i] : i;
-        out_row[pos] = tok;
-        for (int j = 0; j < nf; ++j) if (s_force[j] == tok) s_seen_force[j] = 1u;
-      }
-    }
+  uint target_k = (uint)min(K, id_stride), n_above = 0u, n_edge = 0u;
+#define ZE_SL_SORT(UP, EDGE)                                                                  \
+  if (ze_sl_is_finite_f32(VAL) && VAL > thr_hi) { UP; } else if (!ze_sl_is_finite_f32(VAL) || VAL >= thr_lo) { EDGE; }
+  ZE_SL_EACH(ZE_SL_SORT(++n_above, ++n_edge));
+  s_above[tid] = n_above; s_edge[tid] = n_edge;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid == 0) {
+    uint a = 0u, e = 0u;
+    for (int t = 0; t < 256; ++t) { uint na = s_above[t], ne = s_edge[t]; s_above[t] = a; s_edge[t] = e; a += na; e += ne; }
+    s_gt = a; s_eq = e;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  uint n_gt = min(s_gt, target_k);
-  if (n_gt < target_k) {
-    for (int i = tid; i < N_in; i += 256) {
-      float val = row[i];
-      if (!ze_sl_is_finite_f32(val) || (val >= thr_lo && val <= thr_hi)) {
-        uint p = atomic_add(&s_eq, 1u);
-        uint pos = n_gt + p;
-        if (pos < target_k) {
-          int tok = (in_ids != 0) ? in_ids[i] : i;
-          out_row[pos] = tok;
-          for (int j = 0; j < nf; ++j) if (s_force[j] == tok) s_seen_force[j] = 1u;
-        }
-      }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
+  uint n_gt = min(s_gt, target_k), at_above = s_above[tid], at_edge = n_gt + s_edge[tid];
+#define ZE_SL_PUT(POS)                                                                        \
+  do {                                                                                        \
+    uint _p = (POS);                                                                          \
+    if (_p < target_k) {                                                                      \
+      int tok = (in_ids != 0) ? in_ids[IDX] : IDX;                                            \
+      out_row[_p] = tok;                                                                      \
+      for (int j = 0; j < nf; ++j) if (s_force[j] == tok) s_seen_force[j] = 1u;               \
+    }                                                                                         \
+  } while (0)
+  ZE_SL_EACH(ZE_SL_SORT(ZE_SL_PUT(at_above++), ZE_SL_PUT(at_edge++)));
+  barrier(CLK_LOCAL_MEM_FENCE);
   if (tid == 0) {
     int wr = (int)min(n_gt + s_eq, target_k);
     for (int j = 0; j < nf && wr < id_stride; ++j) {

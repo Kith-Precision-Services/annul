@@ -7594,7 +7594,11 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_gqa16_tree_shared_tq8k", k_.gqa16_tree_shared_tq8k);
     (void)try_find_sub("k_muse_gqa16_flash_reduce_gate_meta", k_.gqa16_flash_reduce_gate_meta);
     (void)try_find_sub("k_muse_gqa16_flash_reduce_gate_meta_q8", k_.gqa16_flash_reduce_gate_meta_q8);
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    (void)try_find_sub("k_muse_tree_coupled_verify_wave", k_.tree_coupled_verify);  // a group a plan
+#else
     (void)try_find_sub("k_muse_tree_coupled_verify", k_.tree_coupled_verify);
+#endif
     (void)try_find_sub("k_muse_dflash2_build_tree", k_.dflash2_build_tree);
     (void)try_find_sub("k_muse_dflash2_pack_lm_rows", k_.dflash2_pack_lm_rows);
     (void)try_find_sub("k_muse_dflash2_compact_taps", k_.dflash2_compact_taps);
@@ -18431,11 +18435,26 @@ class MuseGlimmerEngine {
     return gpu_h2d(graph_meta_buf_, off, &args, sizeof(args), err);
   }
 
-  bool emit_tree_coupled_verify(GpuBurst& burst, int32_t plan_slot, std::string& err) {
+  // Checks the drafts of `plans` callers, whose plans stand side by side from plan_slot on. Each is one workgroup over its own rows,
+  // about half a millisecond, and shares nothing it writes: Arc launches them as one, AMD beside each other.
+  bool emit_tree_coupled_verify_all(GpuBurst& burst, int32_t plan_slot, int32_t plans, std::string& err) {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return emit_tree_coupled_verify(burst, plan_slot, err, plans);
+#else
+    for (int32_t b = 0; b < plans; ++b) {
+      burst.beside = b > 0;
+      if (!emit_tree_coupled_verify(burst, plan_slot + b, err)) return false;
+    }
+    burst.beside = false;
+    return true;
+#endif
+  }
+
+  bool emit_tree_coupled_verify(GpuBurst& burst, int32_t plan_slot, std::string& err, int32_t groups = 1) {
     const uint64_t dev_args = graph_meta_buf_.va + verify_plan64_args_off_ +
                               static_cast<size_t>(plan_slot) * sizeof(muse_tree::MuseTreeVerifyPlanDev);
     return burst.emit(
-        k_.tree_coupled_verify, 1, 1, 1, 256, 1, 1,
+        k_.tree_coupled_verify, static_cast<uint32_t>(groups), 1, 1, 256, 1, 1,
         [&](GpuArgPacker& kp) { return kp.push_ptr(dev_args, err); },
         err);
   }
@@ -27570,11 +27589,7 @@ class MuseGlimmerEngine {
       const int32_t tap_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
       GpuBurst tail(this, static_cast<size_t>(C) * 6u, /*is_tail=*/true);
       const uint64_t dev_caps = graph_meta_buf_.va + compact_ring_caps_off_;
-      for (int32_t b = 0; b < C; ++b) {  // each is one workgroup over its own caller's rows, about half a millisecond
-        tail.beside = b > 0;
-        if (!emit_tree_coupled_verify(tail, b, err)) return false;
-      }
-      tail.beside = false;
+      if (!emit_tree_coupled_verify_all(tail, 0, C, err)) return false;
       for (int32_t b = 0; b < C; ++b) {
         const uint64_t dev_kp = graph_meta_buf_.va + offsetof(GraphMetaHost, batch_keep) +
                                 static_cast<size_t>(b) * sizeof(int32_t);
