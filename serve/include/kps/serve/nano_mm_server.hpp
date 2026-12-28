@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "kps/keel/host_simd.hpp"
 #include "kps/keel/ast_audio_tagger.hpp"
 #include "kps/keel/catalyst_cuda_runtime.hpp"
 #include "kps/keel/gemma4_arch.hpp"
@@ -952,6 +953,8 @@ class NanoMmServer {
     out += ",\"backend\":" + json_quote(active_backend_label());
     out += ",\"weight_dtype\":" + json_quote(weight_dtype);
     out += ",\"staged_encoders\":true";
+    out += ",\"host_simd\":" + json_quote(kps::keel::kHostSimd);
+    out += ",\"keel_host_simd\":" + json_quote(kps::keel::keel_host_simd());
     {
       std::lock_guard<std::mutex> lk(slot_mu_);
       out += ",\"requests_in_hand\":" + std::to_string(active_requests_);

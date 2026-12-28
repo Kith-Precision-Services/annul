@@ -548,6 +548,11 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!kps::keel::host_simd_supported()) {
+    std::cerr << "annul_nano_serve: built for " << kps::keel::kHostSimd
+              << ", which this processor does not have; build it on this machine\n";
+    return 1;
+  }
   CliOptions opts;
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {

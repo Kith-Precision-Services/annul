@@ -104,7 +104,9 @@ endfunction()
 # 1. Core Clean-Room Keel Vellum Library (Tokenizer + Headers)
 # ---------------------------------------------------------------------------
 if(NOT TARGET annul_keel_vellum)
-  set(_annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/tokenizer.cpp")
+  set(_annul_keel_srcs
+    "${ANNUL_REPO_ROOT}/keel/src/tokenizer.cpp"
+    "${ANNUL_REPO_ROOT}/keel/src/host_simd.cpp")
   if(ANNUL_BACKEND_CATALYST_METAL)
     list(APPEND _annul_keel_srcs "${ANNUL_REPO_ROOT}/keel/src/catalyst_metal_runtime.mm")
     set_source_files_properties(
