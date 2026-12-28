@@ -12626,11 +12626,12 @@ class NemoChonkAqlEngine {
     std::vector<const DevMatrix*> mats;
     std::vector<Part> gpu, ne, cpu;
     std::unique_ptr<neural_engine::Product> product;
-    struct Result {
+    struct Shared {
       std::unique_ptr<neural_engine::Plane> plane;
       catalyst_metal::MetalUmaAlloc buf{};
     };
-    Result* ne_z = nullptr;                 // where the Neural Engine writes: one for each height
+    Shared* ne_x = nullptr;                 // what the helpers read, if the Neural Engine is one of them
+    Shared* ne_z = nullptr;                 // where it writes
     catalyst_metal::MetalUmaAlloc cpu_w{};  // halves, [cpu_rows][cols]
     int32_t cols = 0, cpu_rows = 0;
   };
@@ -12676,10 +12677,9 @@ class NemoChonkAqlEngine {
     m_help_cpu_.stop();
     for (auto& h : m_help_) metal_dev_.free_shared(h.cpu_w);
     m_help_.clear();
-    for (auto& [rows, z] : m_help_z_) metal_dev_.free_shared(z.buf);
-    m_help_z_.clear();
-    for (auto* b : {&m_help_x_buf_, &m_help_any_x_buf_, &m_help_cpu_z_buf_}) metal_dev_.free_shared(*b);
-    m_help_x_.reset();
+    for (auto& [rows, plane] : m_help_planes_) metal_dev_.free_shared(plane.buf);
+    m_help_planes_.clear();
+    for (auto* b : {&m_help_any_x_buf_, &m_help_cpu_z_buf_}) metal_dev_.free_shared(*b);
   }
 
   // Divide the rows of `mats`, one after another, by the speeds given, in blocks of 128.
@@ -12717,8 +12717,8 @@ class NemoChonkAqlEngine {
         hash ^= hash >> 29u;
       }
       char key[96];
-      std::snprintf(key, sizeof(key), "%016llx_%dx%d_t%d", static_cast<unsigned long long>(hash), n_ne, h.cols,
-                    opts_.reading_helper_tokens);
+      std::snprintf(key, sizeof(key), "%016llx_%dx%d_t%d_s%d", static_cast<unsigned long long>(hash), n_ne, h.cols,
+                    opts_.reading_helper_tokens, static_cast<int>(1.0f / kReadingHelperScale));
       h.product = neural_engine::Product::make(
           {.rows = n_ne, .cols = h.cols, .tokens = opts_.reading_helper_tokens, .scale = kReadingHelperScale, .parts = 4},
           q.data(), opts_.reading_helper_dir, key, err);
@@ -12757,31 +12757,49 @@ class NemoChonkAqlEngine {
       err = "this machine has no Neural Engine to help with reading";
       return false;
     }
-    // Trillions of products a second on an M3 Ultra with 60 GPU cores.
-    constexpr float kGpu = 8.5f, kCpu = 3.0f;
-    const float kNe = opts_.reading_helper_neural ? 4.0f : 0.0f;
-    int32_t ne_cols = 0, any_cols = 0, cpu_rows = 0;
+    // Trillions of products a second on an M3 Ultra with 60 GPU cores, all three at work.
+    constexpr float kGpu = 8.5f, kCpu = 2.0f;
+    const float kNe = opts_.reading_helper_neural ? 6.5f : 0.0f;
+    constexpr int32_t kMostNeuralInputs = 16384;  // channels the Neural Engine takes
+    int32_t any_cols = 0, cpu_rows = 0;
+    // Planes of the same height are one: a handout's input is read before the next one's is written, and
+    // inputs and results are kept apart.
+    auto plane = [&](int32_t rows, bool result) -> Handout::Shared* {
+      auto& p = m_help_planes_[{rows, result}];
+      if (!p.plane) {
+        p.plane = neural_engine::Plane::make(rows, T, err);
+        if (!p.plane || !metal_dev_.adopt_shared(p.plane->data(), p.plane->size(), p.buf, err)) return nullptr;
+      }
+      return &p;
+    };
     auto add = [&](std::vector<const DevMatrix*> mats, float gpu, float ne) {
       for (const auto* m : mats) {
         if (!fitq2_two_sided(*m) || m->rows % 128 != 0) return true;  // stays with the GPU
       }
-      // One width of input for the Neural Engine: its planes are shared.
-      if (ne > 0.0f && ne_cols != 0 && mats[0]->cols != ne_cols) ne = 0.0f;
       auto& h = m_help_.emplace_back();
       if (!make_handout(std::move(mats), gpu, ne, kCpu, h, err)) return false;
       if (h.product) {
-        ne_cols = h.cols;
-        auto& z = m_help_z_[h.product->spec().rows];
-        if (!z.plane) {
-          z.plane = neural_engine::Plane::make(h.product->spec().rows, T, err);
-          if (!z.plane || !metal_dev_.adopt_shared(z.plane->data(), z.plane->size(), z.buf, err)) return false;
-        }
-        h.ne_z = &z;
+        h.ne_x = plane(h.cols, false);
+        h.ne_z = plane(h.product->spec().rows, true);
+        if (!h.ne_x || !h.ne_z) return false;
       } else {
         any_cols = std::max(any_cols, h.cols);
       }
       cpu_rows = std::max(cpu_rows, h.cpu_rows);
       return true;
+    };
+    // The Neural Engine keeps 127 programs of one process; one more runs elsewhere, at a third of the
+    // speed. The attention's products come first, then as many lone matrices as are left. Those of a
+    // short piece are done before the Neural Engine would be under way.
+    int32_t lone = 0;
+    if (T >= 512) {
+      lone = 120;
+      for (const auto& db : dev_blocks_) lone -= db.is_mtp ? 0 : 1;
+    }
+    auto add_lone = [&](const DevMatrix* mat) {
+      const bool neural = kNe > 0.0f && lone > 0 && mat->cols >= 4096 && mat->cols <= kMostNeuralInputs;
+      if (neural) --lone;
+      return add({mat}, kGpu, neural ? kNe : 0.0f);
     };
     for (const auto& db : dev_blocks_) {
       if (db.is_mtp) continue;
@@ -12791,9 +12809,9 @@ class NemoChonkAqlEngine {
                                           add({&db.attn_k, &db.attn_gate, &db.attn_q, &db.attn_v}, gpu, kNe))
                                        : (!fitq2_can_share({&db.attn_q, &db.attn_k, &db.attn_v}) ||
                                           add({&db.attn_q, &db.attn_k, &db.attn_v}, gpu, kNe));
-      if (!attention || !add({&db.attn_out}, kGpu, 0.0f)) return false;
-      if (db.has_dense_ffn && (!add({&db.ffn_up}, kGpu, 0.0f) || !add({&db.ffn_down}, kGpu, 0.0f))) return false;
-      if (db.has_moe && (!add({&db.ffn_up_shexp}, kGpu, 0.0f) || !add({&db.ffn_down_shexp}, kGpu, 0.0f))) return false;
+      if (!attention || !add_lone(&db.attn_out)) return false;
+      if (db.has_dense_ffn && (!add_lone(&db.ffn_up) || !add_lone(&db.ffn_down))) return false;
+      if (db.has_moe && (!add_lone(&db.ffn_up_shexp) || !add_lone(&db.ffn_down_shexp))) return false;
     }
     if (m_help_.empty()) {
       err = "no block of this model gains from reading helpers";
@@ -12801,10 +12819,6 @@ class NemoChonkAqlEngine {
     }
     const size_t t = static_cast<size_t>(T);
     m_help_count_ = 0;
-    if (ne_cols > 0) {
-      m_help_x_ = neural_engine::Plane::make(ne_cols, T, err);
-      if (!m_help_x_ || !metal_dev_.adopt_shared(m_help_x_->data(), m_help_x_->size(), m_help_x_buf_, err)) return false;
-    }
     return metal_dev_.alloc_shared(static_cast<size_t>(any_cols) * t * sizeof(uint16_t), m_help_any_x_buf_, err) &&
            metal_dev_.alloc_shared(static_cast<size_t>(cpu_rows) * t * sizeof(float), m_help_cpu_z_buf_, err) &&
            m_help_ready_.init(metal_dev_, err) && m_help_ne_.start(metal_dev_, err) && m_help_cpu_.start(metal_dev_, err);
@@ -12843,7 +12857,7 @@ class NemoChonkAqlEngine {
       std::vector<MetalHelper::Job> ne, cpu;
       const bool fail = e.opts_.reading_helper_fail_after >= 0 && e.m_help_pieces_++ >= e.opts_.reading_helper_fail_after;
       for (auto& h : e.m_help_) {
-        ne.push_back([&e, &h](std::string& why) { return !h.product || h.product->run(*e.m_help_x_, *h.ne_z->plane, why); });
+        ne.push_back([&e, &h](std::string& why) { return !h.product || h.product->run(*h.ne_x->plane, *h.ne_z->plane, why); });
         cpu.push_back([&e, &h, M, fail](std::string& why) {
           if (h.cpu_rows == 0) return true;
           if (fail) {
@@ -12851,9 +12865,9 @@ class NemoChonkAqlEngine {
             return false;
           }
           const size_t t = static_cast<size_t>(e.opts_.reading_helper_tokens);
-          const auto* x = h.product ? e.m_help_x_->data() : static_cast<const uint16_t*>(e.m_help_any_x_buf_.host_ptr);
+          const auto* x = h.product ? h.ne_x->plane->data() : static_cast<const uint16_t*>(e.m_help_any_x_buf_.host_ptr);
           return cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, h.cols, x,
-                                    h.product ? e.m_help_x_->stride() : t, M,
+                                    h.product ? h.ne_x->plane->stride() : t, M,
                                     static_cast<float*>(e.m_help_cpu_z_buf_.host_ptr), t, kReadingHelperThreads, why);
         });
       }
@@ -12892,9 +12906,9 @@ class NemoChonkAqlEngine {
                        std::string& err, YOf&& y_of, Meanwhile&& meanwhile) {
     const DevMatrix& first = *h.mats[0];
     const int32_t K = h.cols, T = opts_.reading_helper_tokens;
-    const int32_t in_stride = h.product ? static_cast<int32_t>(m_help_x_->stride()) : T;
+    const int32_t in_stride = h.product ? static_cast<int32_t>(h.ne_x->plane->stride()) : T;
     const uint32_t bands = static_cast<uint32_t>((M + 15) / 16);
-    const uint64_t x_plane = h.product ? m_help_x_buf_.gpu_addr : m_help_any_x_buf_.gpu_addr;
+    const uint64_t x_plane = h.product ? h.ne_x->buf.gpu_addr : m_help_any_x_buf_.gpu_addr;
     const uint64_t sum_va = m_scratch_buf_.gpu_addr + sc_.help_sum_off, count = ++m_help_count_;
     ++m_help_next_;
     if (!burst.push_args(*mk_.fitq2_plane_in, static_cast<uint32_t>(K / 128), bands, 1u, 512u, 1u, 1u, true, err,
@@ -14517,15 +14531,16 @@ class NemoChonkAqlEngine {
 
   size_t moe_act_bytes_ = 0;
   size_t fitq2_input_stride_ = 0, fitq2_sum_stride_ = 0;
-  static constexpr float kReadingHelperScale = 1.0f / 256.0f;  // keeps the Neural Engine's halves in range
+  // Keeps the Neural Engine's halves in range. Behind the activation an input can be 256, and a rotation
+  // gathers up to eleven of them into one; the codes and their products stay above the smallest half.
+  static constexpr float kReadingHelperScale = 1.0f / 4096.0f;
   static constexpr int32_t kReadingHelperThreads = 8;
   size_t mtp_feed_rows_cap_ = 0;  // look-back rows written in one burst
   std::deque<Handout> m_help_;  // in the order of the walk; empty: the GPU reads alone
   size_t m_help_next_ = 0;
   bool m_help_on_ = false;
-  std::unique_ptr<neural_engine::Plane> m_help_x_;
-  std::map<int32_t, Handout::Result> m_help_z_;  // by height
-  catalyst_metal::MetalUmaAlloc m_help_x_buf_{}, m_help_any_x_buf_{}, m_help_cpu_z_buf_{};
+  std::map<std::pair<int32_t, bool>, Handout::Shared> m_help_planes_;  // by height, inputs and results
+  catalyst_metal::MetalUmaAlloc m_help_any_x_buf_{}, m_help_cpu_z_buf_{};
   catalyst_metal::MetalSharedEvent m_help_ready_;
   MetalHelper m_help_ne_, m_help_cpu_;
   uint64_t m_help_count_ = 0;

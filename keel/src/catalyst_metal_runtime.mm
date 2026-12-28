@@ -848,8 +848,23 @@ struct MetalBurstBuilder::Impl {
   const bool overlap;
   id<MTLCommandBuffer> cb = nil;
   id<MTLComputeCommandEncoder> enc = nil;
+  NSMutableArray<id<MTLCommandBuffer>>* sent = [NSMutableArray array];  // earlier parts of this burst
   const void* last_pso = nullptr;
   size_t dispatches = 0u;
+
+  // Waits for the parts already sent. False, and why, if one of them failed.
+  bool settle(std::string* err) {
+    bool ok = true;
+    for (id<MTLCommandBuffer> part in sent) {
+      [part waitUntilCompleted];
+      if (part.status != MTLCommandBufferStatusCompleted || part.error != nil) {
+        if (ok && err) *err = "Catalyst-Metal: command buffer failed: " + ns_error_to_string(part.error);
+        ok = false;
+      }
+    }
+    [sent removeAllObjects];
+    return ok;
+  }
 };
 
 MetalBurstBuilder::MetalBurstBuilder(MetalDevice& dev, bool side_by_side)
@@ -900,7 +915,12 @@ bool MetalBurstBuilder::raise_event(const MetalSharedEvent& event, uint64_t valu
   @autoreleasepool {
     if (!close_encoder(err)) return false;
     [impl_->cb encodeSignalEvent:(__bridge id<MTLSharedEvent>)event.raw() value:value];
-    return open_encoder(err);
+    // What follows in the same command buffer would hold the signal back until it is done itself, and
+    // whoever waits for it would work after the GPU instead of beside it. So this part goes now.
+    [impl_->cb commit];
+    [impl_->sent addObject:impl_->cb];
+    impl_->cb = nil;
+    return begin(err);
   }
 }
 
@@ -991,6 +1011,7 @@ bool MetalBurstBuilder::submit_and_wait(std::string& err) {
     [cb commit];
     [cb waitUntilCompleted];
     impl_->dev.set_last_inflight_cb(nullptr);
+    if (!impl_->settle(&err)) return false;
     if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
       err = "Catalyst-Metal: command buffer failed: " + ns_error_to_string(cb.error);
       return false;
@@ -1026,6 +1047,7 @@ void MetalBurstBuilder::reset() noexcept {
       impl_->enc = nil;
     }
     impl_->cb = nil;
+    impl_->settle(nullptr);
     impl_->last_pso = nullptr;
     impl_->dispatches = 0u;
   }

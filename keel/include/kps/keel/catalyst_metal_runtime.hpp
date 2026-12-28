@@ -289,7 +289,8 @@ class MetalBurstBuilder {
   }
 
   // Raise `event` once everything pushed so far is done; hold everything pushed after until it has come
-  // to `value`. Both work inside the burst: the GPU goes on by itself.
+  // to `value`. The GPU goes on by itself. Raising sends what has been pushed: the burst then runs in
+  // parts, and one that is given up half way has already done its first ones.
   [[nodiscard]] bool raise_event(const MetalSharedEvent& event, uint64_t value, std::string& err);
   [[nodiscard]] bool wait_event(const MetalSharedEvent& event, uint64_t value, std::string& err);
 

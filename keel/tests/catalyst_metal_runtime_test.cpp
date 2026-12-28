@@ -290,6 +290,29 @@ void test_device_arena_burst_and_simdgroup() {
            burst.submit_and_wait(err));
     cpu.join();
     for (int i = 0; i < 64; ++i) assert(ys[i] == 3.0f * (2.0f * static_cast<float>(i) + 1.0f));
+
+    // The CPU hears of it at once, not when the GPU is through with what comes after.
+    MetalSharedEvent started, ended;
+    assert(started.init(dev, err) && ended.init(dev, err));
+    bool in_time = false;
+    std::thread listener([&] {
+      assert(started.wait_for(1u, 10000u));
+      in_time = ended.value() == 0u;
+    });
+    MetalUmaAlloc big;
+    constexpr int kBig = 16 << 20;
+    assert(dev.alloc_shared(static_cast<size_t>(kBig) * sizeof(float), big, err));
+    MetalBurstBuilder parts(dev, /*side_by_side=*/true);
+    assert(parts.push_args(*k_scale, 1u, 1u, 1u, 64u, 1u, 1u, true, err, x.gpu_addr, y.gpu_addr, 64, 1.0f) &&
+           parts.raise_event(started, 1u, err));
+    for (int i = 0; i < 200; ++i) {
+      assert(parts.push_args(*k_scale, static_cast<uint32_t>(kBig / 64), 1u, 1u, 64u, 1u, 1u, true, err, big.gpu_addr,
+                             big.gpu_addr, kBig, 1.0f));
+    }
+    assert(parts.raise_event(ended, 1u, err) && parts.submit_and_wait(err));
+    listener.join();
+    assert(in_time);
+    dev.free_shared(big);
     dev.free_shared(x);
     dev.free_shared(y);
     dev.free_shared(mid);

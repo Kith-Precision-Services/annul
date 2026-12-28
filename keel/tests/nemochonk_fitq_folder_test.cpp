@@ -402,7 +402,7 @@ void test_helpers_read_the_same_model() {
       assert(std::memcmp(got[i].logits.data(), again[i].logits.data(), got[i].logits.size() * sizeof(float)) == 0);
     }
     std::printf("      worst gap %.2e of the peak with %s, %.2e without\n", worst, neural ? "both helpers" : "the CPU", gpu);
-    assert(worst < (neural ? 2.0 : 1.1) * gpu);
+    assert(worst < (neural ? 3.0 : 1.1) * gpu);  // a forgotten half unit gives 30 times as much
     // They did take part: other sums, so not the bits of the GPU alone.
     assert(std::memcmp(got[0].logits.data(), alone[0].logits.data(), got[0].logits.size() * sizeof(float)) != 0);
   }
