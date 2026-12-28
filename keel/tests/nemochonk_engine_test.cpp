@@ -1772,6 +1772,31 @@ void check_scores_after_taking_back(
   eng.select_slot(0);
   std::printf("[PASS] guesses taken back leave the scores of plain writing\n");
 }
+
+// Words written by decode_greedy_step with guesses, on the road the server takes: each is the best word of plain writing
+// after the words before it, or all but level with it. One may be further off, where an expert stood on the edge.
+void check_words_against_plain_scores(
+    NemoChonkAqlEngine& eng, const std::vector<int32_t>& prompt, const std::vector<int32_t>& words) {
+  std::string err;
+  std::vector<int32_t> am;
+  std::vector<float> scores;
+  int32_t first = 0;
+  eng.reset_state();
+  assert(eng.prefill(prompt, first, &scores, /*warm_mtp=*/false, err));
+  size_t level = 0;
+  float farthest = 0.0f;
+  for (int32_t w : words) {
+    const float gap = scores[static_cast<size_t>(best_word(scores))] - scores[static_cast<size_t>(w)];
+    level += gap < 0.15f ? 1u : 0u;
+    farthest = std::max(farthest, gap);
+    const int32_t one[1] = {w};
+    assert(eng.forward_trunk(one, 1, am, &scores, err));
+  }
+  std::printf("[INFO] written with guesses: %zu of %zu words are plain writing's best, or level with it; farthest %.2f\n",
+              level, words.size(), farthest);
+  assert(level + 1 >= words.size() && farthest < 2.0f);
+  std::printf("[PASS] words written with guesses are the words of plain writing\n");
+}
 #endif
 
 }  // namespace
@@ -1902,7 +1927,9 @@ int main() {
   std::printf("[INFO] seq_plain:");
   for (int32_t t : seq_plain) std::printf(" %d", t);
   std::printf("\n");
-#if !(defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  check_words_against_plain_scores(engine, prompt, seq_mtp3);
+#else
   assert(seq_plain == seq_mtp3);
   std::printf("[PASS] Built-in MTP (depth=3) greedy parity 12/12 tokens identical to plain decode!\n");
 #endif
