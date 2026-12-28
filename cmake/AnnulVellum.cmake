@@ -101,6 +101,22 @@ function(annul_apply_common_flags target_name)
 endfunction()
 
 # ---------------------------------------------------------------------------
+# 0. Which commit this build is, asked anew at every build
+# ---------------------------------------------------------------------------
+if(NOT TARGET annul_commit)
+  set(_annul_commit_cpp "${CMAKE_BINARY_DIR}/generated/annul_commit.cpp")
+  add_custom_target(annul_commit_now
+    COMMAND "${CMAKE_COMMAND}" "-DSRC=${ANNUL_REPO_ROOT}" "-DOUT=${_annul_commit_cpp}"
+            -P "${ANNUL_REPO_ROOT}/cmake/AnnulCommit.cmake"
+    BYPRODUCTS "${_annul_commit_cpp}"
+    VERBATIM)
+  add_library(annul_commit STATIC "${_annul_commit_cpp}")
+  add_dependencies(annul_commit annul_commit_now)
+  target_compile_features(annul_commit PUBLIC cxx_std_20)
+  target_include_directories(annul_commit PUBLIC "${ANNUL_REPO_ROOT}/keel/include")
+endif()
+
+# ---------------------------------------------------------------------------
 # 1. Core Clean-Room Keel Vellum Library (Tokenizer + Headers)
 # ---------------------------------------------------------------------------
 if(NOT TARGET annul_keel_vellum)
@@ -116,7 +132,7 @@ if(NOT TARGET annul_keel_vellum)
     PUBLIC  "${ANNUL_REPO_ROOT}/keel/include"
     PRIVATE "${ANNUL_REPO_ROOT}/keel/src")
   target_link_libraries(annul_keel_vellum
-    PUBLIC  Threads::Threads
+    PUBLIC  annul_commit Threads::Threads
     PRIVATE PCRE2::8BIT)
   if(ANNUL_BACKEND_CATALYST_METAL)
     target_compile_definitions(annul_keel_vellum
@@ -446,6 +462,9 @@ if(ANNUL_BUILD_TESTS)
   enable_testing()
 
   # Wave 1A: Deterministic Serve Vellum prompt renderer & O(N) streaming parser
+  add_test(NAME annul_commit_test
+    COMMAND "${CMAKE_COMMAND}" "-DDIR=${CMAKE_BINARY_DIR}/annul_commit_test" -P "${ANNUL_REPO_ROOT}/cmake/AnnulCommitTest.cmake")
+
   annul_add_vellum_test(annul_vellum_prompt_parser_test
     "serve/tests/vellum_prompt_parser_test.cpp")
 

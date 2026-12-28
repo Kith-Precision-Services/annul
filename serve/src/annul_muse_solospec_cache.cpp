@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
 #include "kps/serve/native_json_wire.hpp"
 
@@ -137,6 +138,7 @@ void print_usage(std::ostream& os) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_muse_solospec_cache")) return 0;
   std::string model_dir, hsaco_path, rows_path, out_dir, mixa_gguf_path;
   std::string draft_spec = "48-51";
   std::string tap_spec = "9,19,29,39,47";

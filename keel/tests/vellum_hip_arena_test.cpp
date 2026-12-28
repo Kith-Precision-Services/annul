@@ -5,6 +5,7 @@
 
 #include "kps/keel/vellum_hip_arena.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cerrno>
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -1083,9 +1085,100 @@ void test_banded_visit_lifecycle() {
   assert(kv.reset_slot_for_scope(1, 102, err) && resident() == 0);
 }
 
+// Random lives of one slot, on the real page book. Every ring cell remembers which row was last written there, so
+// what the book says of a cut is held against what the ring holds: never whole when a row is gone, never gone when whole.
+void test_a_page_knows_which_ring_rows_it_still_holds() {
+  constexpr int32_t kRing = 128, kWindow = 64;
+  PagedKvConfig cfg{};
+  cfg.max_slots = 1;
+  cfg.n_swa_visits = 1;
+  cfg.n_global_visits = 1;
+  cfg.swa_ring_tokens = kRing;
+  cfg.page_tokens = 64;
+  cfg.n_kv_heads = 1;
+  cfg.head_dim = 1;
+  cfg.max_global_ctx = 1024;
+  cfg.swa_pool_pages = 2;
+  cfg.global_pool_pages = 16;
+  cfg.allocate_data_backing = true;
+  VellumPagedKvManager kv(cfg);
+  std::string err;
+  uint64_t scope = 1;
+  assert(kv.alloc_slot(0, 1024, scope, err));
+
+  std::mt19937 rng(20261227u);
+  const auto below = [&](int32_t n) { return static_cast<int32_t>(rng() % static_cast<uint32_t>(std::max(1, n))); };
+  std::vector<uint32_t> page;  // the row this page wrote at each position
+  uint32_t serial = 0;
+  const auto cell = [&](int32_t pos) {
+    return static_cast<uint32_t>(*kv.swa_token_ptr(0, 0, pos, false)) |
+           static_cast<uint32_t>(*kv.swa_token_ptr(0, 0, pos, true)) << 16;
+  };
+  const auto write = [&](int32_t pos, uint32_t row) {
+    *kv.swa_token_ptr(0, 0, pos, false) = static_cast<uint16_t>(row & 0xffffu);
+    *kv.swa_token_ptr(0, 0, pos, true) = static_cast<uint16_t>(row >> 16);
+  };
+  const auto holds = [&](int32_t keep) {
+    for (int32_t p = std::max(0, keep - kWindow); p < keep; ++p) {
+      if (cell(p) != page[static_cast<size_t>(p)]) return false;
+    }
+    return true;
+  };
+  int32_t cuts = 0, gone = 0, gone_unseen_by_length = 0, restored = 0;
+  std::vector<uint32_t> sealed;
+  int32_t seal = 0;
+  for (int32_t step = 0; step < 200000; ++step) {
+    const int32_t len = static_cast<int32_t>(page.size());
+    const int32_t what = below(100);
+    if (what < 55 && len < 900) {  // rows are read, or drafted and partly thrown away
+      const int32_t rows = 1 + below(what < 30 ? kRing - kWindow : 8), kept = what < 45 ? rows : below(rows + 1);
+      assert(kv.advance_tokens(0, len + rows, err));
+      for (int32_t i = 0; i < rows; ++i) {
+        write(len + i, ++serial);
+        if (i < kept) page.push_back(serial);
+      }
+      if (kept < rows) assert(kv.rollback_slot(0, len + kept, err));
+    } else if (what < 60) {  // the window before here is set aside
+      if (len > 0 && holds(len)) {
+        seal = len;
+        sealed.assign(page.end() - std::min(len, kWindow), page.end());
+      }
+    } else if (what < 65) {  // and put back
+      if (seal > 0 && seal <= len && std::equal(sealed.begin(), sealed.end(),
+                                                page.begin() + seal - static_cast<int32_t>(sealed.size()))) {
+        assert(kv.rollback_slot(0, seal, err));
+        page.resize(static_cast<size_t>(seal));
+        const int32_t first = seal - static_cast<int32_t>(sealed.size());
+        for (int32_t i = 0; i < static_cast<int32_t>(sealed.size()); ++i) write(first + i, sealed[static_cast<size_t>(i)]);
+        kv.swa_put_back(0, seal, kWindow);
+        ++restored;
+      }
+    } else if (what < 67) {
+      assert(kv.reset_slot_for_scope(0, ++scope, err));
+      page.clear();
+      seal = 0;
+    } else {  // a later request keeps only a part
+      const int32_t keep = below(len + 1);
+      const bool whole = kv.slot_state(0).swa.whole_at(keep, kWindow);
+      assert(whole == holds(keep));
+      ++cuts;
+      gone += !whole;
+      gone_unseen_by_length += !whole && len - keep <= kRing - kWindow;
+      if (!whole) continue;
+      assert(kv.rollback_slot(0, keep, err));
+      page.resize(static_cast<size_t>(keep));
+      if (keep == 0) seal = 0;
+    }
+  }
+  assert(cuts > 10000 && gone > 1000 && gone_unseen_by_length > 100 && restored > 100);
+  std::printf("ring rows: %d cuts asked, %d refused, %d of them the page's length alone would have let through, %d windows put back\n",
+              cuts, gone, gone_unseen_by_length, restored);
+}
+
 }  // namespace
 
 int main() {
+  test_a_page_knows_which_ring_rows_it_still_holds();
   test_banded_visit_lifecycle();
   test_uma_slab_arena_budget_exhaustion_and_reuse();
   test_paged_kv_4slot_and_8slot_1m_and_swa_wraparound();

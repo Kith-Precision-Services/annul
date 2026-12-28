@@ -28,6 +28,7 @@
 #include <string_view>
 #include <vector>
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/nemochonk_aql_engine.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/native_json_wire.hpp"
@@ -253,6 +254,7 @@ void print_usage(std::ostream& os) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_nemochonk_mtp_cache")) return 0;
   std::string model_path, hsaco_path, rows_path, out_dir;
   int32_t top_k = 64;
   int32_t kv_pre_window = 512;

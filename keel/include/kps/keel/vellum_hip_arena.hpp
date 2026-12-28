@@ -735,6 +735,7 @@ class VellumPagedKvManager {
     st.swa_rollback_v.clear();
     st.scope_id = new_scope_id;
     st.seq_len = 0;
+    st.swa = {};
     st.has_snapshot = false;
     st.snap_seq_len = 0;
     st.dspark_ctx_len = 0;
@@ -897,7 +898,7 @@ class VellumPagedKvManager {
     return true;
   }
 
-  // Ensure global KV page tables cover positions [0, target_len).
+  // Ensure global KV page tables cover positions [0, target_len), whose rows are about to be written.
   // When `evict_parked` is true and the free pool is insufficient, pre-verifies that
   // evicting LRU parked slots can satisfy the deficit before evicting any slot;
   // otherwise leaves parked slots intact and returns false cleanly.
@@ -925,7 +926,10 @@ class VellumPagedKvManager {
             ? 0u
             : static_cast<size_t>((target_len + cfg_.page_tokens - 1) / cfg_.page_tokens);
     const size_t current_pages = st.global_pt.empty() ? 0u : st.global_pt[0].size();
-    if (pages_needed <= current_pages) return true;
+    if (pages_needed <= current_pages) {
+      st.swa.wrote(target_len, cfg_.swa_ring_tokens);
+      return true;
+    }
 
     const size_t delta_per_visit = pages_needed - current_pages;
     const size_t total_need = delta_per_visit * static_cast<size_t>(cfg_.n_global_visits);
@@ -969,9 +973,15 @@ class VellumPagedKvManager {
         pt.push_back(phys);
       }
     }
+    st.swa.wrote(target_len, cfg_.swa_ring_tokens);
     st.kv_generation = ++global_gen_;
     ++ptr_gen_;
     return true;
+  }
+
+  // The window before `keep` was copied back into the slot's ring.
+  void swa_put_back(int32_t slot, int32_t keep, int32_t window) noexcept {
+    if (valid_slot_idx(slot)) slots_[static_cast<size_t>(slot)].swa.put_back(keep, window);
   }
 
   // Advance slot seq_len after writing [old_len, new_len) tokens (allocating global pages).
@@ -1105,6 +1115,7 @@ class VellumPagedKvManager {
     }
     trim_global_pages_to(st, target_seq_len);
     st.seq_len = target_seq_len;
+    if (target_seq_len == 0) st.swa = {};
     st.dspark_ctx_len = std::min(st.dspark_ctx_len, target_seq_len);
     st.has_snapshot = false;
     return true;
@@ -1171,6 +1182,7 @@ class VellumPagedKvManager {
     out.snap_seq_len = st.snap_seq_len;
     out.dspark_ctx_len = st.dspark_ctx_len;
     out.kv_generation = st.kv_generation;
+    out.swa = st.swa;
     uint32_t pages = 0;
     for (const auto& vp : st.swa_pt) pages += static_cast<uint32_t>(vp.size());
     for (const auto& vp : st.global_pt) pages += static_cast<uint32_t>(vp.size());
@@ -1270,6 +1282,7 @@ class VellumPagedKvManager {
     int32_t snap_dspark_ctx_len = 0;
     int32_t snap_spec_rows = 0;
     int32_t dspark_ctx_len = 0;
+    RingRows swa{};
     uint64_t kv_generation = 0;
     bool parked = false;
     uint64_t last_used_seq = 0;
