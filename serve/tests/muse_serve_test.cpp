@@ -290,6 +290,22 @@ void test_what_cannot_be_answered_is_refused() {
   std::printf("[PASS] no messages, or more than one answer, is refused and not passed over\n");
 }
 
+// Six talks idle for longer than their lanes' second. With room on the card all stay where they are and host memory holds
+// none; where the room is nearly full, or by the clock alone, they move out. Every one is there when its caller is back.
+void test_talks_stay_on_a_card_with_room(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, bool stay) {
+  const auto page = [](int i) { return body("S", {words(900, 100 + i)}); };
+  std::vector<int32_t> all;
+  for (int i = 0; i < 6; ++i) all.push_back(ask(sched, page(i)).prompt - 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(4500));  // a second idle, and one lane a quarter of a second
+  const auto st = engine.standby_stats();
+  std::printf("       room %zu KB, in use %zu KB, %llu moved out\n", engine.kv_pool_limit_bytes() >> 10, engine.kv_resident_bytes() >> 10,
+              static_cast<unsigned long long>(st.moved));
+  std::fflush(stdout);
+  assert((st.moved == 0) == stay && (engine.kv_resident_bytes() > 0 || !stay));
+  for (int i = 0; i < 6; ++i) assert(ask(sched, page(i)).warm == all[static_cast<size_t>(i)]);
+  std::printf("[PASS] %s\n", stay ? "idle talks stay on a card that has room" : "idle talks move out where the card is short of room, or by the clock alone");
+}
+
 void test_the_idle_switch_means_one_thing() {
   int32_t s = -7;
   using kps::keel::parse_slot_idle_ttl;
@@ -732,22 +748,6 @@ void test_a_full_seat_gives_its_oldest_page(MuseScheduler& sched, int slots) {
 
 // A page nobody has asked about for a second leaves the card, and its caller still finds it warm: the next turn, a
 // turn after midnight, and one that comes when every slot has since been taken.
-// Six talks idle for longer than their lanes' second. With room on the card all stay where they are and host memory holds
-// none; where the room is nearly full, or by the clock alone, they move out. Every one is there when its caller is back.
-void test_talks_stay_on_a_card_with_room(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, bool stay) {
-  const auto page = [](int i) { return body("S", {words(900, 100 + i)}); };
-  std::vector<int32_t> all;
-  for (int i = 0; i < 6; ++i) all.push_back(ask(sched, page(i)).prompt - 1);
-  std::this_thread::sleep_for(std::chrono::milliseconds(4500));  // a second idle, and one lane a quarter of a second
-  const auto st = engine.standby_stats();
-  std::printf("       room %zu KB, in use %zu KB, %llu moved out\n", engine.kv_pool_limit_bytes() >> 10, engine.kv_resident_bytes() >> 10,
-              static_cast<unsigned long long>(st.moved));
-  std::fflush(stdout);
-  assert((st.moved == 0) == stay && (engine.kv_resident_bytes() > 0 || !stay));
-  for (int i = 0; i < 6; ++i) assert(ask(sched, page(i)).warm == all[static_cast<size_t>(i)]);
-  std::printf("[PASS] %s\n", stay ? "idle talks stay on a card that has room" : "idle talks move out where the card is short of room, or by the clock alone");
-}
-
 void test_an_idle_page_waits_in_standby(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, int slots) {
   const auto wait_for = [&](uint64_t moves) {  // since the seat opened: a copy that was taken back stays, so it cannot tell
     for (int i = 0; i < 400 && engine.standby_stats().moved < moves; ++i) {
