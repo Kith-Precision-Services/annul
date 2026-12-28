@@ -2051,7 +2051,7 @@ void check_scores_after_taking_back(
       eng.select_slot(0);
       const int32_t base = eng.active_pos(), n = static_cast<int32_t>(step.size());
       assert(eng.forward_trunk_impl(step, n, am, nullptr, nullptr, err, &checked) && checked.size() == step.size());
-      assert(eng.rollback_mtp_chain(base, keep, n, err) && eng.active_pos() == base + keep);
+      assert(eng.rollback_mtp_chain(base, keep, step, err) && eng.active_pos() == base + keep);
       eng.select_slot(1);
       for (int32_t k = 0; k < keep; ++k, ++all) {
         std::vector<float> plain;
