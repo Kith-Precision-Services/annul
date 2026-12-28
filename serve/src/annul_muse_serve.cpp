@@ -203,6 +203,10 @@ struct CliOptions {
   int32_t kv_standby_idle_s{-1};
   int32_t kv_standby_from_pct{kps::keel::muse_kv::kStandbyFromPct};
   int32_t kv_standby_ram_mib{0};
+  std::string ferry_vault_endpoint;
+  std::string ferry_tenant_salt{"annul-ferry-v1"};
+  int32_t ferry_split_kv_min_tok{0};
+  int32_t ferry_split_kv_tail_tok{2048};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
   bool dflash_resume_sampled{false};
@@ -335,6 +339,10 @@ void print_usage(const char* argv0) {
       << "                         0 = by the clock alone)\n"
       << "  --kv-standby-ram-mib <N> Most host memory for those pages; the oldest make way (default: 0 = three eighths).\n"
       << "                         An eighth of the host, or --min-free-ram-mib if more, always stays free\n"
+      << "  --ferry-vault <ep>     Connect to Annul Ferry USB4/TCP Hub (host:port or [ipv6%iface]:port) for L2 BlendQ KV Vault\n"
+      << "  --ferry-tenant-salt <s> HMAC-SHA256 tenant isolation salt for Annul Ferry (default: annul-ferry-v1)\n"
+      << "  --ferry-split-kv-min-tok <N> Mount frozen [0, T_cut) of 13 NoPE full layers on Ferry Hub once pos >= N (0=off)\n"
+      << "  --ferry-split-kv-tail-tok <N> Local full-KV tail tokens retained on spoke under Ferry Split-KV (default: 2048)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
@@ -919,6 +927,24 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.kv_standby_ram_mib = static_cast<int32_t>(n);
+    } else if (arg == "--ferry-vault") {
+      opts.ferry_vault_endpoint = std::string(need_val(arg));
+    } else if (arg == "--ferry-tenant-salt") {
+      opts.ferry_tenant_salt = std::string(need_val(arg));
+    } else if (arg == "--ferry-split-kv-min-tok") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) {
+        err = "invalid --ferry-split-kv-min-tok";
+        return false;
+      }
+      opts.ferry_split_kv_min_tok = static_cast<int32_t>(n);
+    } else if (arg == "--ferry-split-kv-tail-tok") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 64 || n > 1048576) {
+        err = "invalid --ferry-split-kv-tail-tok (expected >= 64)";
+        return false;
+      }
+      opts.ferry_split_kv_tail_tok = static_cast<int32_t>(n);
     } else if (arg == "--prefill-sparse-pages") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 140) {
@@ -4925,6 +4951,24 @@ class MuseScheduler {
     return soss.str();
   }
 
+  std::string build_ferry_json() const {
+    const auto ft = engine_.ferry_telemetry();
+    std::ostringstream oss;
+    oss << "{\"configured\":" << (ft.configured ? "true" : "false")
+        << ",\"connected\":" << (ft.connected ? "true" : "false")
+        << ",\"endpoint\":\"" << json_escape(ft.endpoint) << "\""
+        << ",\"puts\":" << ft.puts << ",\"gets\":" << ft.gets
+        << ",\"match_hits\":" << ft.match_hits << ",\"match_misses\":" << ft.match_misses
+        << ",\"split_mounts\":" << ft.split_mounts << ",\"split_evals\":" << ft.split_evals
+        << ",\"fallbacks\":" << ft.fallbacks
+        << ",\"bytes_tx\":" << ft.bytes_tx << ",\"bytes_rx\":" << ft.bytes_rx
+        << std::fixed << std::setprecision(2)
+        << ",\"last_put_ms\":" << ft.last_put_ms
+        << ",\"last_get_ms\":" << ft.last_get_ms
+        << ",\"last_split_step_ms\":" << ft.last_split_step_ms << "}";
+    return oss.str();
+  }
+
   std::string build_standby_json() const {
     const auto sb = engine_.standby_stats();
     std::ostringstream oss;
@@ -5126,6 +5170,7 @@ class MuseScheduler {
          << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
          << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
          << ",\"kv_standby\":" << build_standby_json()
+         << ",\"ferry\":" << build_ferry_json()
          << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
@@ -5142,6 +5187,7 @@ class MuseScheduler {
            << ",\"pos\":" << s.pos
            << ",\"n_ctx\":" << opts_.ctx
            << ",\"kv_resident_bytes\":" << s.kv_resident_bytes
+           << ",\"ferry_split_tokens\":" << engine_.slot_ferry_split_tokens(s.id)
            << ",\"idle_s\":" << s.idle_s
            << ",\"is_processing\":" << (s.in_use ? "true" : "false")
            << ",\"touched\":" << (s.touched ? "true" : "false") << "}";
@@ -10905,6 +10951,10 @@ int main(int argc, char** argv) {
   init_opts.kv_standby_idle_s = opts.kv_standby_idle_s;
   init_opts.kv_standby_from_pct = opts.kv_standby_from_pct;
   init_opts.kv_standby_ram_mib = opts.kv_standby_ram_mib;
+  init_opts.ferry_vault_endpoint = opts.ferry_vault_endpoint;
+  init_opts.ferry_tenant_salt = opts.ferry_tenant_salt;
+  init_opts.ferry_split_kv_min_tok = opts.ferry_split_kv_min_tok;
+  init_opts.ferry_split_kv_tail_tok = opts.ferry_split_kv_tail_tok;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
   init_opts.dflash_swa_window = opts.dflash_swa_window;

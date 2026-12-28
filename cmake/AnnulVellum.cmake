@@ -415,6 +415,21 @@ if(ANNUL_BUILD_MUSE_SERVE
   annul_apply_common_flags(annul_muse_solospec_cache)
 endif()
 
+if(ANNUL_BUILD_MUSE_SERVE
+   AND NOT TARGET annul_ferry_hub
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_ferry_hub.cpp")
+  add_executable(annul_ferry_hub
+    "${ANNUL_REPO_ROOT}/serve/src/annul_ferry_hub.cpp")
+  target_include_directories(annul_ferry_hub
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_ferry_hub
+    PRIVATE
+      Threads::Threads)
+  annul_apply_common_flags(annul_ferry_hub)
+endif()
+
 # ---------------------------------------------------------------------------
 # 5. Clean-Room Wave 1..4 CTest Unit & Integration Suites
 # ---------------------------------------------------------------------------
@@ -580,6 +595,8 @@ if(ANNUL_BUILD_TESTS)
     "tools/kernel_bench/plan_test.cpp")
   annul_add_vellum_test(annul_muse_pp_ipc_test
     "keel/tests/muse_pp_ipc_test.cpp")
+  annul_add_vellum_test(annul_muse_ferry_test
+    "keel/tests/muse_ferry_test.cpp")
   annul_add_vellum_test(annul_muse_drafter_lag_test
     "keel/tests/muse_drafter_lag_test.cpp")
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_drafter_lag_test)

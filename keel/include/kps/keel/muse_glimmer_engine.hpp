@@ -22,6 +22,7 @@
 #include "kps/keel/muse_exl3_kernels.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
+#include "kps/keel/muse_ferry.hpp"
 #include "kps/keel/muse_kv_pressure.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
 #include "kps/keel/muse_page_audit.hpp"
@@ -393,6 +394,10 @@ struct MuseInitOptions {
   int32_t kv_standby_idle_s = -1;    // idle seconds before a slot's page moves to host memory (0 = never, -1 = auto)
   int32_t kv_standby_from_pct = muse_kv::kStandbyFromPct;  // and only once this much of the card's room for pages is in use
   int32_t kv_standby_ram_mib = 0;    // most host memory standby pages may take (0 = three eighths of the host's)
+  std::string ferry_vault_endpoint;  // Optional ANFY/1 USB4/TCP Ferry Hub endpoint for remote BlendQ KV Vault & Split-KV
+  std::string ferry_tenant_salt = "annul-ferry-v1";  // Salted HMAC-SHA256 namespace key for multi-tenant Ferry isolation
+  int32_t ferry_split_kv_min_tok = 0;    // >0: mount frozen [0, T_cut) of 13 NoPE full layers on Ferry Hub when pos >= N
+  int32_t ferry_split_kv_tail_tok = 2048; // Recent full-KV tokens kept locally on spoke when Ferry Split-KV is active
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
   std::string hsaco_path;
   std::string mixa_gguf_path;
@@ -2424,6 +2429,7 @@ class MuseGlimmerEngine {
     s.last_lv_tap_row_off = -1;
 #if ANNUL_MUSE_HAS_GPU
     s.asked_rows = 0;
+    ferry_drop_slot_split_session(s);
     drop_mark(s.turn_mark);
     let_go_of_copy(s);
     s.has_vision = false;
@@ -2590,10 +2596,43 @@ class MuseGlimmerEngine {
 
   // Idle seconds after which a lane's page moves to host memory, 0 when it never does. Pipeline stages hold one page
   // between them and would have to move it in step, so there it is off.
+  [[nodiscard]] bool ferry_vault_active() const noexcept {
+#if ANNUL_MUSE_HAS_GPU && ANNUL_FERRY_HAS_POSIX_SOCKETS
+    return ferry_client_ != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  [[nodiscard]] muse_ferry::FerryClientTelemetry ferry_telemetry() const noexcept {
+#if ANNUL_MUSE_HAS_GPU && ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (ferry_client_) return ferry_client_->telemetry();
+#endif
+    return {};
+  }
+
+  [[nodiscard]] int32_t slot_ferry_split_tokens(int32_t slot_id) const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    if (slot_id >= 0 && slot_id < static_cast<int32_t>(slots_.size())) {
+      return slots_[static_cast<size_t>(slot_id)].ferry_split_tokens;
+    }
+#else
+    (void)slot_id;
+#endif
+    return 0;
+  }
+
+#if ANNUL_MUSE_HAS_GPU && ANNUL_FERRY_HAS_POSIX_SOCKETS
+  void attach_ferry_client(std::unique_ptr<muse_ferry::MuseFerryClient> cli) noexcept {
+    ferry_client_ = std::move(cli);
+  }
+#endif
+
   [[nodiscard]] int32_t standby_idle_s() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
     if (pp_active() || pp_worker_mode_ || !model_loaded_ || !can_copy_pages()) return 0;
-    return muse_kv::standby_idle_s(opts_.kv_standby_idle_s, /*card_has_own_memory=*/!kv_backed_by_host_ram());
+    return muse_kv::standby_idle_s(opts_.kv_standby_idle_s,
+                                   /*card_has_own_memory=*/(!kv_backed_by_host_ram() || ferry_vault_active()));
 #else
     return 0;
 #endif
@@ -2646,7 +2685,7 @@ class MuseGlimmerEngine {
     std::vector<int32_t> out;
 #if ANNUL_MUSE_HAS_GPU
     for (const auto& ps : prefix_pool_) {
-      if (ps.standby && ps.bytes > 0u) out.push_back(static_cast<int32_t>(ps.tokens.size()));
+      if (ps.standby && (ps.bytes > 0u || ps.ferry_remote_bytes > 0u)) out.push_back(static_cast<int32_t>(ps.tokens.size()));
     }
 #endif
     return out;
@@ -3080,6 +3119,10 @@ class MuseGlimmerEngine {
     if (gpu_ready()) {
       clear_graph_cache();
       clear_prefix_pool();
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+      for (auto& s : slots_) ferry_drop_slot_split_session(s);
+      if (ferry_client_) ferry_client_->disconnect();
+#endif
       for (auto& s : slots_) {
         slot_shutdown_full_pool(s.full_lo);
         slot_shutdown_full_pool(s.full_hi);
@@ -3413,6 +3456,9 @@ class MuseGlimmerEngine {
       out_next_tok = argmax[0];
       out_done = true;
       st.prepared = false;
+#if ANNUL_MUSE_HAS_GPU
+      maybe_mount_ferry_split_kv(st.slot_id);
+#endif
     }
     return true;
   }
@@ -3871,7 +3917,10 @@ class MuseGlimmerEngine {
     // Someone else has the lane now: the copy its last caller came from stays hers, and this page does not replace it.
     if (!goes_on_from(slot_id, call)) let_go_of_copy(slots_[static_cast<size_t>(slot_id)]);
     bool from_elsewhere = false;
-    if (pp_active() || (can_copy_pages() && (kClonesSlots || !prefix_pool_.empty()))) {
+    if (pp_active() || (can_copy_pages() && (kClonesSlots || !prefix_pool_.empty() || ferry_vault_active()))) {
+      if (!pp_active() && ferry_vault_active()) {
+        ferry_import_best_remote_stub(slot_id, call);
+      }
       int32_t donor_slot = -1;
       int32_t snap_idx = -1;
       PageReuse found = find_best_external_prefix(
@@ -5094,6 +5143,14 @@ class MuseGlimmerEngine {
 #if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
       return dflash2_tree_decode_batch_pp(reqs, sampling, outs, err);
+    }
+    if (reqs.size() > 1u && std::ranges::any_of(reqs, [&](const auto& r) { return slot_ferry_split_tokens(r.slot_id) > 0; })) {
+      for (size_t i = 0; i < reqs.size(); ++i) {
+        std::vector<DFlash2TreeStepResult> one;
+        if (!run_dflash2_tree_batch_aql(reqs.subspan(i, 1u), sampling, one, err)) return false;
+        outs[i] = std::move(one[0]);
+      }
+      return true;
     }
     return run_dflash2_tree_batch_aql(reqs, sampling, outs, err);
 #else
@@ -12728,6 +12785,9 @@ class MuseGlimmerEngine {
     solospec::SoloSpecCarryState ss_tree_carry{};
     int32_t ss_tree_carry_pos = -1;
     int32_t ss_tree_carry_acc = 0;
+    uint64_t ferry_split_uid = 0;
+    int32_t ferry_split_tokens = 0;
+    bool ferry_split_unmapped = false;
   };
 
   struct PrefixSnapshot {
@@ -12769,6 +12829,8 @@ class MuseGlimmerEngine {
     GpuBuf swa_v{};
     GpuBuf df_k{};
     GpuBuf df_v{};
+    uint64_t ferry_uid = 0;
+    size_t ferry_remote_bytes = 0;
   };
 
   struct PpPrefixSnapshotMeta {
@@ -12861,6 +12923,14 @@ class MuseGlimmerEngine {
   }
 
   void free_prefix_snapshot(PrefixSnapshot& ps) noexcept {
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (ps.ferry_uid != 0u && ps.standby && ferry_client_ != nullptr) {
+      const auto ns = muse_ferry::make_namespace_tag(ferry_client_->tenant_salt(), ferry_arch_geom_sig(), ps.page_mark);
+      (void)ferry_client_->drop_snapshot(ns, ps.ferry_uid);
+    }
+#endif
+    ps.ferry_uid = 0u;
+    ps.ferry_remote_bytes = 0u;
     gpu_free(ps.full_k);
     gpu_free(ps.full_v);
     gpu_free(ps.full_hi_k);
@@ -13271,7 +13341,8 @@ class MuseGlimmerEngine {
     return s.touched && !s.in_use && s.owner.keeps && slot_state_is_rows(s) && slot_total_kv_resident_bytes(s) > 0u;
   }
   [[nodiscard]] bool slot_state_is_rows(const MuseSlotState& s) const noexcept {
-    return !s.has_vision && s.pos > 0 && static_cast<size_t>(s.pos) == s.cached_tokens.size() &&
+    return !s.has_vision && s.ferry_split_tokens == 0 && s.pos > 0 &&
+           static_cast<size_t>(s.pos) == s.cached_tokens.size() &&
            s.ss_last_tap.size == 0u && s.ss_tap_kv_ring.size == 0u && s.full_k_centroids_buf.size == 0u;
   }
 
@@ -13726,7 +13797,13 @@ class MuseGlimmerEngine {
     used_now(ps, s.last_used);
     ps.tokens = std::move(s.cached_tokens);
     ps.turn_mark = std::move(s.turn_mark);
+    ps.has_df = (ps.df_count > 0);
     const size_t held = ps.bytes;
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (ferry_vault_active()) {
+      (void)ferry_upload_snapshot(ps, /*is_standby=*/true, /*release_local=*/true);
+    }
+#endif
     const double idle_s = ms_between(ps.lane_last_used, t0) / 1000.0;
     prefix_pool_.push_back(std::move(ps));
     s.came_from = 0u;  // her page is safe, so what it went on from is not all she has
@@ -13766,9 +13843,21 @@ class MuseGlimmerEngine {
                                     : CopySpan{n_tok, ps.swa_start, ps.swa_count, ps.df_start, ps.df_count};
     const size_t bytes = copy_span_bytes(rows);
     const size_t whole = ps.tokens.size();
-    if (!copy_page_rows(dst, ps, rows, /*to_copy=*/false, err)) {
-      reset_slot(dst_slot);  // some of its rows may be the copy's by now
+    if (ps.ferry_uid != 0u && ps.bytes == 0u) {
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+      if (!ferry_restore_remote_into_slot(dst_slot, ps, rows, from_mark, n_tok, err)) {
+        reset_slot(dst_slot);
+        return false;
+      }
+#else
+      err = "Ferry Vault requires POSIX sockets";
       return false;
+#endif
+    } else {
+      if (!copy_page_rows(dst, ps, rows, /*to_copy=*/false, err)) {
+        reset_slot(dst_slot);  // some of its rows may be the copy's by now
+        return false;
+      }
     }
     const auto copied = Clock::now();
     dst.pos = n_tok;
@@ -13776,7 +13865,7 @@ class MuseGlimmerEngine {
     dst.swa_from = ps.swa_from;
     dst.df_ctx_pos = ps.df_ctx_pos;
     dst.df_from = ps.df_from;
-    if (from_mark && !put_back_mark(dst_slot, *ps.turn_mark, n_tok, err)) {
+    if (from_mark && !(ps.ferry_uid != 0u && ps.bytes == 0u) && !put_back_mark(dst_slot, *ps.turn_mark, n_tok, err)) {
       reset_slot(dst_slot);
       return false;
     }
@@ -13984,6 +14073,16 @@ class MuseGlimmerEngine {
     ps.has_df = has_df;
     ps.opening = opening;
     used_now(ps, clock_now());
+    ps.page_mark = src.page_mark;
+    ps.max_written_pos = std::max(src.max_written_pos, n_tok);
+    ps.swa_from = span.swa_start;
+    ps.df_ctx_pos = has_df ? n_tok : 0;
+    ps.df_from = span.df_start;
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (ferry_vault_active()) {
+      (void)ferry_upload_snapshot(ps, /*is_standby=*/false, /*release_local=*/false);
+    }
+#endif
     prefix_pool_.push_back(std::move(ps));
     return true;
 #else
@@ -14729,6 +14828,7 @@ class MuseGlimmerEngine {
     sc_.soft_prob_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, probabilities);
     sc_.soft_cnt_off = sc_.soft_tok_off + offsetof(MuseSoftDraftScratch, counts);
     carve_io(M * sizeof(int32_t), sc_.argmax_off);
+    carve_io(16u, sc_.ferry_meta_off);
     // FlashDecoding Split-K partial workspace: M * n_splits <= kFlashVerifySplitSlots
     // (covers M<=64 at kMuseVerifyKvSplits, M<=128 up to 16 splits, and M<=256 up to 8 splits).
     const size_t flash_heads =
@@ -14740,6 +14840,7 @@ class MuseGlimmerEngine {
 
     if (!gpu_alloc_device(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
     if (!gpu_alloc_host(align_up(io_off, 4096u), 4096u, io_scratch_buf_, err)) return false;
+    init_ferry_client_if_configured();
     if (opts_.pp_has_lm_head) {
       logit_cap_ = compute_logit_cap();
       if (!gpu_alloc_device(logit_cap_ * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
@@ -22824,8 +22925,12 @@ class MuseGlimmerEngine {
                                       loop_passes_, loop_min_passes_, opts_.loop_exit_eps,
                                       mode == ForwardMode::Standard, M, is_batched,
                                       prefill_compact_capable);
+    const bool ferry_split_kv_active =
+        !is_batched && single_slot_id >= 0 &&
+        slots_[static_cast<size_t>(single_slot_id)].ferry_split_tokens > 0 &&
+        ferry_vault_active() && !is_prefill_fa2;
     const bool base_graph_shape_ok =
-        opts_.use_graphs && !opts_.profile_phases && !has_margin_guard &&
+        opts_.use_graphs && !opts_.profile_phases && !has_margin_guard && !ferry_split_kv_active &&
         (vis_scatter_n_ == 0) &&
         !(opts_.prefill_sparse_pages > 0 && !is_batched && ((pos0 >> 6) != ((pos0 + M) >> 6))) &&
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
@@ -25241,7 +25346,277 @@ class MuseGlimmerEngine {
         (void)omit_attn_fp16;
 #endif
         if (use_wmma_attn) {
-          if (is_prefill_fa2) {
+          bool ferry_layer_handled = false;
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+          if (ferry_split_kv_active && swa_win == 0 && arch_.head_dim == 128 &&
+              k_.gqa16_flash_reduce_gate_meta != nullptr) {
+            auto& fs = slots_[static_cast<size_t>(single_slot_id)];
+            const int32_t T_cut = fs.ferry_split_tokens;
+            const auto t_sp0 = std::chrono::steady_clock::now();
+            if (!burst.flush(err)) return false;
+
+            int32_t eff_base_pos = pos0;
+            if (use_graph_meta && dev_base_va != 0ull) {
+              std::string derr;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+              (void)gpu_d2h_va(&eff_base_pos, dev_base_va, sizeof(int32_t), derr);
+#endif
+              if (eff_base_pos < T_cut) eff_base_pos = fs.pos;
+            }
+            const int32_t local_pos0 = std::max(0, eff_base_pos - T_cut);
+
+            const int32_t qkvg_stride = 2 * qdim + 2 * kvdim;
+            std::vector<float> qkvg_host(static_cast<size_t>(M) * static_cast<size_t>(qkvg_stride));
+            if (!gpu_d2h(qkvg_host.data(), scratch_buf_, sc_.qkvg_off, qkvg_host.size() * sizeof(float), err)) {
+              return false;
+            }
+            std::vector<uint16_t> q_rot_h(static_cast<size_t>(M) * static_cast<size_t>(qdim));
+            for (int32_t m_r = 0; m_r < M; ++m_r) {
+              const float* qrow = qkvg_host.data() + static_cast<size_t>(m_r) * static_cast<size_t>(qkvg_stride);
+              uint16_t* dst_h = q_rot_h.data() + static_cast<size_t>(m_r) * static_cast<size_t>(qdim);
+              for (int32_t d_i = 0; d_i < qdim; ++d_i) {
+                dst_h[d_i] = muse_ferry::ferry_f32_to_f16(qrow[d_i]);
+              }
+            }
+
+            const auto ns = muse_ferry::make_namespace_tag(
+                ferry_client_->tenant_salt(), ferry_arch_geom_sig(), fs.page_mark);
+            const int32_t full_pool_slot = vspec.is_hi ? 0 : vspec.full_pool_slot;
+            std::string ferr;
+            bool rem_ok = ferry_client_->begin_eval_split_kv_nope(
+                ns, fs.ferry_split_uid, full_pool_slot, T_cut, M, arch_.n_heads, q_rot_h, ferr);
+            if (!rem_ok) {
+              if (!fs.ferry_split_unmapped) {
+                std::fprintf(stderr, "[annul_ferry] Split-KV link degraded (%s) -> transparent local fallback\n", ferr.c_str());
+                fs.ferry_split_uid = 0u;
+                fs.ferry_split_tokens = 0;
+              } else {
+                err = "Ferry Split-KV remote link lost with unmapped prefix bands: " + ferr;
+                return false;
+              }
+            } else {
+              // Compute shifted local [T_cut .. eff_base_pos + M) KV pointers concurrently while Hub runs [0 .. T_cut)!
+              uint64_t kc_loc = kc_single;
+              uint64_t vc_loc = vc_single;
+              int32_t loc_page_toks = full_page_toks;
+              const size_t k_rb = k_tq8 ? tq8_kv_row_bytes_ : (tq4 ? tq4_kv_row_bytes_ : f16_kv_row_bytes_);
+              const size_t v_rb = tq4 ? tq4_kv_row_bytes_ : f16_kv_row_bytes_;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+              if (full_page_toks > 0 && (T_cut % full_page_toks) == 0) {
+                const uint64_t page_skip = static_cast<uint64_t>(T_cut / full_page_toks) * sizeof(uint64_t);
+                kc_loc = kc_single + page_skip;
+                vc_loc = vc_single + page_skip;
+                loc_page_toks = full_page_toks;
+              } else if (full_page_toks > 0 && !fs.full_lo.k_pages.empty()) {
+                kc_loc = fs.full_lo.k_pages[0].va +
+                         static_cast<uint64_t>(full_pool_slot) * full_lo_geom_.page_layer_bytes +
+                         static_cast<uint64_t>(T_cut) * k_rb;
+                vc_loc = fs.full_lo.v_pages[0].va +
+                         static_cast<uint64_t>(full_pool_slot) * full_lo_geom_.v_page_layer_bytes +
+                         static_cast<uint64_t>(T_cut) * v_rb;
+                loc_page_toks = 0;
+              }
+#else
+              kc_loc = kc_single + static_cast<uint64_t>(T_cut) * k_rb;
+              vc_loc = vc_single + static_cast<uint64_t>(T_cut) * v_rb;
+#endif
+              const int32_t local_splits = std::clamp((local_pos0 + M + 255) / 256, 1, 7);
+              const int32_t total_splits = local_splits + 1;
+              if (!gpu_h2d(io_scratch_buf_, sc_.ferry_meta_off, &local_splits, sizeof(int32_t), err)) {
+                return false;
+              }
+              const uint64_t loc_nsplits_va = io_sc_va(sc_.ferry_meta_off);
+
+              bool loc_emit_ok = false;
+              if (use_graph_meta && use_shared_tree64) {
+                const GpuKernelInfo* sh_k =
+                    tq4 ? (k_tq8 ? k_.gqa16_tree_shared_tq8k : k_.gqa16_tree_shared_tq4)
+                        : k_.gqa16_tree_shared;
+                uint32_t sh_gy = static_cast<uint32_t>((M + tree_wg_stride - 1) / tree_wg_stride);
+                uint16_t sh_bx = 256u;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                const GpuKernelInfo* sh_mpp_k =
+                    tq4 ? (k_tq8 ? k_.gqa16_tree_shared_mpp_tq8k : k_.gqa16_tree_shared_mpp_tq4)
+                        : k_.gqa16_tree_shared_mpp;
+                if (sh_mpp_k != nullptr && (arch_.n_heads / arch_.n_kv_heads) == 16) {
+                  const int32_t mpp_stride = (tree_wg_stride < 4) ? tree_wg_stride : 4;
+                  sh_k = sh_mpp_k;
+                  sh_gy = static_cast<uint32_t>((M + mpp_stride - 1) / mpp_stride);
+                  sh_bx = 128u;
+                }
+#endif
+                loc_emit_ok = emit(
+                    sh_k,
+                    static_cast<uint32_t>(arch_.n_kv_heads),
+                    sh_gy,
+                    static_cast<uint32_t>(local_splits),
+                    sh_bx, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      bool ok = kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                kp.push_ptr(kc_loc, err) && kp.push_ptr(vc_loc, err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(dev_mask64_va, err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(dev_rto_va, err) &&
+                                kp.push_ptr(dev_rtl_va, err) && kp.push_ptr(loc_nsplits_va, err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                kp.push<int32_t>(local_pos0, err) && kp.push<int32_t>(M, err) &&
+                                kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(0, err) &&
+                                kp.push<int32_t>(0, err);
+                      if (tq4) ok = ok && kp.push<int32_t>(tq4_row_b, err);
+                      ok = ok && kp.push<int32_t>(total_splits, err) && kp.push<int32_t>(is_bidir, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                           && kp.push<int32_t>(loc_page_toks, err)
+#endif
+                          ;
+                      if (tq4) ok = ok && kp.push<int32_t>(salt_layer, err);
+                      return ok;
+                    });
+              } else {
+                const uint64_t mask32_va = use_graph_meta ? dev_mask_va : 0ull;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                loc_emit_ok =
+                    tq4 ? emit(k_tq8 ? k_.gqa16_flash_split_tree_tq8k : k_.gqa16_flash_split_tree_tq4,
+                               static_cast<uint32_t>(arch_.n_kv_heads),
+                               static_cast<uint32_t>(M), static_cast<uint32_t>(local_splits), 128, 1, 1,
+                               [&](GpuArgPacker& kp) {
+                                 return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                        kp.push_ptr(kc_loc, err) && kp.push_ptr(vc_loc, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(mask32_va, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(loc_nsplits_va, err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                        kp.push<int32_t>(local_pos0, err) && kp.push<int32_t>(M, err) &&
+                                        kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                        kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(0, err) &&
+                                        kp.push<int32_t>(0, err) && kp.push<int32_t>(tq4_row_b, err) &&
+                                        kp.push<int32_t>(total_splits, err) &&
+                                        kp.push<int32_t>(loc_page_toks, err) && kp.push<int32_t>(is_bidir, err) &&
+                                        kp.push<int32_t>(salt_layer, err);
+                               })
+                        : emit(k_.gqa16_flash_split_tree,
+                               static_cast<uint32_t>(arch_.n_kv_heads),
+                               static_cast<uint32_t>(M), static_cast<uint32_t>(local_splits), 128, 1, 1,
+                               [&](GpuArgPacker& kp) {
+                                 return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                        kp.push_ptr(kc_loc, err) && kp.push_ptr(vc_loc, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(mask32_va, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(loc_nsplits_va, err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                        kp.push<int32_t>(local_pos0, err) && kp.push<int32_t>(M, err) &&
+                                        kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                        kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(0, err) &&
+                                        kp.push<int32_t>(0, err) && kp.push<int32_t>(total_splits, err) &&
+                                        kp.push<int32_t>(loc_page_toks, err) && kp.push<int32_t>(is_bidir, err);
+                               });
+#else
+                loc_emit_ok =
+                    tq4 ? emit(k_tq8 ? k_.gqa16_flash_split_tree_tq8k : k_.gqa16_flash_split_tree_tq4,
+                               static_cast<uint32_t>(arch_.n_kv_heads),
+                               static_cast<uint32_t>(M), static_cast<uint32_t>(local_splits), 128, 1, 1,
+                               [&](GpuArgPacker& kp) {
+                                 return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                        kp.push_ptr(kc_loc, err) && kp.push_ptr(vc_loc, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                        kp.push_ptr(mask32_va, err) && kp.push_ptr(loc_nsplits_va, err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                        kp.push<int32_t>(local_pos0, err) && kp.push<int32_t>(M, err) &&
+                                        kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                        kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(0, err) &&
+                                        kp.push<int32_t>(0, err) && kp.push<int32_t>(tq4_row_b, err) &&
+                                        kp.push<int32_t>(total_splits, err) && kp.push<int32_t>(is_bidir, err);
+                               })
+                        : emit(k_.gqa16_flash_split_tree,
+                               static_cast<uint32_t>(arch_.n_kv_heads),
+                               static_cast<uint32_t>(M), static_cast<uint32_t>(local_splits), 128, 1, 1,
+                               [&](GpuArgPacker& kp) {
+                                 return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                        kp.push_ptr(kc_loc, err) && kp.push_ptr(vc_loc, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                        kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                        kp.push_ptr(mask32_va, err) && kp.push_ptr(loc_nsplits_va, err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                        kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                        kp.push<int32_t>(local_pos0, err) && kp.push<int32_t>(M, err) &&
+                                        kp.push<int32_t>(arch_.n_heads, err) && kp.push<int32_t>(arch_.n_kv_heads, err) &&
+                                        kp.push<int32_t>(arch_.head_dim, err) && kp.push<int32_t>(0, err) &&
+                                        kp.push<int32_t>(0, err) && kp.push<int32_t>(total_splits, err) &&
+                                        kp.push<int32_t>(is_bidir, err);
+                               });
+#endif
+              }
+              if (!loc_emit_ok || !burst.flush(err)) return false;
+
+              const size_t qh_tot = static_cast<size_t>(M) * static_cast<size_t>(arch_.n_heads);
+              std::vector<float> o_rem(qh_tot * 128u), m_rem(qh_tot), l_rem(qh_tot);
+              if (!ferry_client_->finish_eval_split_kv_nope(
+                      M, arch_.n_heads, o_rem.data(), m_rem.data(), l_rem.data(), ferr)) {
+                if (!fs.ferry_split_unmapped) {
+                  std::fprintf(stderr, "[annul_ferry] Split-KV recv degraded (%s) -> transparent local fallback\n", ferr.c_str());
+                  fs.ferry_split_uid = 0u;
+                  fs.ferry_split_tokens = 0;
+                } else {
+                  err = "Ferry Split-KV remote response lost with unmapped prefix bands: " + ferr;
+                  return false;
+                }
+              } else {
+                // Scatter remote split into slot `local_splits` of (flash_o, flash_m, flash_l)
+                for (size_t qh_i = 0; qh_i < qh_tot; ++qh_i) {
+                  const size_t ml_idx = qh_i * static_cast<size_t>(total_splits) + static_cast<size_t>(local_splits);
+                  if (!gpu_h2d(scratch_buf_, sc_.flash_m_off + ml_idx * sizeof(float), &m_rem[qh_i], sizeof(float), err) ||
+                      !gpu_h2d(scratch_buf_, sc_.flash_l_off + ml_idx * sizeof(float), &l_rem[qh_i], sizeof(float), err) ||
+                      !gpu_h2d(scratch_buf_, sc_.flash_o_off + ml_idx * 128u * sizeof(float),
+                               o_rem.data() + qh_i * 128u, 128u * sizeof(float), err)) {
+                    return false;
+                  }
+                }
+                attn_q8_preq = arch_.head_dim == 128 && k_.gqa16_flash_reduce_gate_meta_q8 != nullptr &&
+                               dl.o_proj.kind == DevMatKind::Q8Soa &&
+                               !can_iu4(l, dl.o_proj, layer_has_lora, /*allow_q8=*/opts_.prefill_iu4_q8_oproj);
+                if (!emit(attn_q8_preq ? k_.gqa16_flash_reduce_gate_meta_q8 : k_.gqa16_flash_reduce_gate_meta,
+                          static_cast<uint32_t>(arch_.n_heads), static_cast<uint32_t>(M), 1, 128, 1, 1,
+                          [&](GpuArgPacker& kp) {
+                            return kp.push_ptr(sc_va(sc_.qkvg_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.flash_o_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.flash_m_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.flash_l_off), err) &&
+                                   kp.push_ptr(0ull, err) &&
+                                   kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.act_f16_off), err) &&
+                                   kp.push_ptr(sc_va(sc_.act_bf16_off), err) &&
+                                   (!attn_q8_preq || (kp.push_ptr(sc_va(sc_.act_q8_qs_off), err) &&
+                                                      kp.push_ptr(sc_va(sc_.act_q8_d_off), err))) &&
+                                   kp.push<int32_t>(M, err) && kp.push<int32_t>(arch_.n_heads, err) &&
+                                   kp.push<int32_t>(arch_.n_kv_heads, err) && kp.push<int32_t>(arch_.head_dim, err) &&
+                                   kp.push<int32_t>(total_splits, err) &&
+                                   kp.push<int32_t>(tq4 ? 1 : 0, err) &&
+                                   kp.push<int32_t>(salt_layer, err);
+                          })) {
+                  return false;
+                }
+                ferry_client_->record_split_step_ms(
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sp0).count());
+                ferry_layer_handled = true;
+              }
+            }
+          }
+#endif
+          if (ferry_layer_handled) {
+            // Merged remote [0..T_cut) + local [T_cut..pos) online softmax complete!
+          } else if (is_prefill_fa2) {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
             const int32_t G = arch_.n_heads / arch_.n_kv_heads;
             const GpuKernelInfo* fa2_mpp =
@@ -32775,6 +33150,513 @@ class MuseGlimmerEngine {
 #endif
   }
 
+#if ANNUL_MUSE_HAS_GPU
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+  std::unique_ptr<muse_ferry::MuseFerryClient> ferry_client_;
+#endif
+
+  void init_ferry_client_if_configured() {
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (!ferry_client_ && !opts_.ferry_vault_endpoint.empty()) {
+      ferry_client_ = std::make_unique<muse_ferry::MuseFerryClient>(
+          opts_.ferry_vault_endpoint, opts_.ferry_tenant_salt);
+      std::string ferr;
+      double rtt_us = 0.0;
+      if (ferry_client_->ping(rtt_us, ferr)) {
+        std::fprintf(stderr, "[annul_ferry] connected to Ferry Hub %s (P0 RTT %.1f us, split_kv_min_tok=%d, tail=%d)\n",
+                     opts_.ferry_vault_endpoint.c_str(), rtt_us,
+                     opts_.ferry_split_kv_min_tok, opts_.ferry_split_kv_tail_tok);
+      } else {
+        std::fprintf(stderr, "[annul_ferry] Ferry Hub %s offline at startup (%s); auto-reconnect armed\n",
+                     opts_.ferry_vault_endpoint.c_str(), ferr.c_str());
+      }
+    }
+#endif
+  }
+
+  void ferry_drop_slot_split_session(MuseSlotState& s) noexcept {
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (s.ferry_split_uid != 0u && ferry_client_ != nullptr) {
+      const auto ns = muse_ferry::make_namespace_tag(
+          ferry_client_->tenant_salt(), ferry_arch_geom_sig(), s.page_mark);
+      (void)ferry_client_->drop_split_kv(ns, s.ferry_split_uid);
+    }
+#endif
+    s.ferry_split_uid = 0u;
+    s.ferry_split_tokens = 0;
+    s.ferry_split_unmapped = false;
+  }
+
+  [[nodiscard]] uint64_t ferry_arch_geom_sig() const noexcept {
+    const uint64_t fields[16] = {
+        static_cast<uint64_t>(arch_.n_layers),
+        static_cast<uint64_t>(arch_.n_heads),
+        static_cast<uint64_t>(arch_.n_kv_heads),
+        static_cast<uint64_t>(arch_.head_dim),
+        static_cast<uint64_t>(arch_.sliding_window),
+        static_cast<uint64_t>(full_lo_geom_.n_layers),
+        static_cast<uint64_t>(full_lo_geom_.row_bytes),
+        static_cast<uint64_t>(full_lo_geom_.v_row_bytes),
+        static_cast<uint64_t>(full_hi_geom_.n_layers),
+        static_cast<uint64_t>(full_hi_geom_.row_bytes),
+        static_cast<uint64_t>(n_swa_layers_),
+        static_cast<uint64_t>(swa_kv_row_bytes_),
+        static_cast<uint64_t>(dflash2_loaded_ ? df_cfg_.n_layers : 0),
+        static_cast<uint64_t>(dflash2_loaded_ ? df_kv_row_bytes_ : 0u),
+        static_cast<uint64_t>(opts_.kv_fwht_salt ? 1u : 0u),
+        static_cast<uint64_t>(blendq_full_k_tq8_ ? 2u : (use_tq4_kv() ? 1u : 0u)),
+    };
+    return muse_ferry::ferry_xxh64(fields, sizeof(fields));
+  }
+
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+  bool ferry_read_buf_host(const GpuBuf& buf, std::vector<uint8_t>& stage, muse_ferry::FerryConstSpan& out_sp) {
+    if (buf.size == 0u) {
+      out_sp = {nullptr, 0u};
+      return true;
+    }
+    if (buf.cpu_bytes() != nullptr) {
+      out_sp = {buf.cpu_bytes(), buf.size};
+      return true;
+    }
+    stage.resize(buf.size);
+    std::string err;
+    if (!gpu_d2h(stage.data(), buf, 0u, buf.size, err)) return false;
+    out_sp = {stage.data(), stage.size()};
+    return true;
+  }
+
+  bool ferry_upload_snapshot(PrefixSnapshot& ps, bool is_standby, bool release_local) {
+    if (!ferry_client_ || !ps.owner.keeps || ps.tokens.empty()) return false;
+    const std::string eff_salt = ps.owner.name.empty()
+        ? ferry_client_->tenant_salt()
+        : (ferry_client_->tenant_salt() + ":" + ps.owner.name);
+    muse_ferry::FerrySnapshotWireMeta m{};
+    m.ns_tag = muse_ferry::make_namespace_tag(
+        eff_salt, ferry_arch_geom_sig(), ps.page_mark);
+    m.head_hash = ps.head_hash;
+    m.arch_geom_sig = ferry_arch_geom_sig();
+    m.n_tokens = static_cast<int32_t>(ps.tokens.size());
+    m.full_tokens = ps.full_tokens;
+    m.swa_start = ps.swa_start;
+    m.swa_count = ps.swa_count;
+    m.df_start = ps.df_start;
+    m.df_count = ps.df_count;
+    m.max_written_pos = ps.max_written_pos;
+    m.swa_from = ps.swa_from;
+    m.df_ctx_pos = ps.df_ctx_pos;
+    m.df_from = ps.df_from;
+    m.page_mark = ps.page_mark;
+    m.asked_rows = ps.asked_rows;
+    m.has_df = (ps.df_count > 0) ? 1u : 0u;
+    m.is_standby = is_standby ? 1u : 0u;
+    m.full_lo_k_mode = static_cast<uint8_t>(
+        blendq_full_k_tq8_ ? muse_ferry::FerryKvMode::Tq8
+                           : (use_tq4_kv() ? muse_ferry::FerryKvMode::Tq4 : muse_ferry::FerryKvMode::Fp16));
+    m.full_lo_v_mode = static_cast<uint8_t>(
+        use_tq4_kv() ? muse_ferry::FerryKvMode::Tq4 : muse_ferry::FerryKvMode::Fp16);
+    m.n_heads = arch_.n_heads;
+    m.n_kv_heads = arch_.n_kv_heads;
+    m.head_dim = arch_.head_dim;
+    m.swa_window = arch_.sliding_window;
+    m.df_swa_window = df_eff_swa_window_;
+    m.full_lo_layers = full_lo_geom_.n_layers;
+    m.full_hi_layers = full_hi_geom_.n_layers;
+    m.swa_layers = n_swa_layers_;
+    m.df_layers = dflash2_loaded_ ? df_cfg_.n_layers : 0;
+    m.full_lo_k_rb = static_cast<uint32_t>(full_lo_geom_.row_bytes);
+    m.full_lo_v_rb = static_cast<uint32_t>(full_lo_geom_.v_row_bytes);
+    m.full_hi_k_rb = static_cast<uint32_t>(full_hi_geom_.row_bytes);
+    m.full_hi_v_rb = static_cast<uint32_t>(full_hi_geom_.v_row_bytes);
+    m.swa_rb = static_cast<uint32_t>(swa_kv_row_bytes_);
+    m.df_rb = static_cast<uint32_t>(df_kv_row_bytes_);
+
+    const auto exact_b = [](int32_t nl, int32_t nr, size_t rb, const GpuBuf& b) -> uint64_t {
+      const uint64_t need = static_cast<uint64_t>(std::max(0, nl)) * static_cast<uint64_t>(std::max(0, nr)) * rb;
+      return (b.size >= need) ? need : 0ull;
+    };
+    m.full_k_bytes = exact_b(m.full_lo_layers, ps.full_tokens, full_lo_geom_.row_bytes, ps.full_k);
+    m.full_v_bytes = exact_b(m.full_lo_layers, ps.full_tokens, full_lo_geom_.v_row_bytes, ps.full_v);
+    m.full_hi_k_bytes = exact_b(m.full_hi_layers, ps.full_tokens, full_hi_geom_.row_bytes, ps.full_hi_k);
+    m.full_hi_v_bytes = exact_b(m.full_hi_layers, ps.full_tokens, full_hi_geom_.v_row_bytes, ps.full_hi_v);
+    m.swa_k_bytes = exact_b(m.swa_layers, ps.swa_count, swa_kv_row_bytes_, ps.swa_k);
+    m.swa_v_bytes = exact_b(m.swa_layers, ps.swa_count, swa_kv_row_bytes_, ps.swa_v);
+    m.df_k_bytes = exact_b(m.df_layers, ps.df_count, df_kv_row_bytes_, ps.df_k);
+    m.df_v_bytes = exact_b(m.df_layers, ps.df_count, df_kv_row_bytes_, ps.df_v);
+
+    if (ps.turn_mark && ps.turn_mark->asked_rows > 0) {
+      m.has_turn_mark = 1u;
+      m.mark_asked_rows = ps.turn_mark->asked_rows;
+      m.mark_words_hash = ps.turn_mark->words_hash;
+      m.mark_swa_start = ps.turn_mark->swa_start;
+      m.mark_swa_count = ps.turn_mark->swa_count;
+      m.mark_df_start = ps.turn_mark->df_start;
+      m.mark_df_count = ps.turn_mark->df_count;
+      m.mark_swa_k_bytes = exact_b(m.swa_layers, ps.turn_mark->swa_count, swa_kv_row_bytes_, ps.turn_mark->swa_k);
+      m.mark_swa_v_bytes = exact_b(m.swa_layers, ps.turn_mark->swa_count, swa_kv_row_bytes_, ps.turn_mark->swa_v);
+      m.mark_df_k_bytes = exact_b(m.df_layers, ps.turn_mark->df_count, df_kv_row_bytes_, ps.turn_mark->df_k);
+      m.mark_df_v_bytes = exact_b(m.df_layers, ps.turn_mark->df_count, df_kv_row_bytes_, ps.turn_mark->df_v);
+    }
+
+    std::array<std::vector<uint8_t>, 12> host_stages;
+    std::array<muse_ferry::FerryConstSpan, 12> slabs{};
+    auto bind_one = [&](size_t idx, const GpuBuf& b, uint64_t exact_len) -> bool {
+      if (exact_len == 0u) {
+        slabs[idx] = {nullptr, 0u};
+        return true;
+      }
+      if (!ferry_read_buf_host(b, host_stages[idx], slabs[idx])) return false;
+      slabs[idx].len = static_cast<size_t>(exact_len);
+      return true;
+    };
+    if (!bind_one(0, ps.full_k, m.full_k_bytes) ||
+        !bind_one(1, ps.full_v, m.full_v_bytes) ||
+        !bind_one(2, ps.full_hi_k, m.full_hi_k_bytes) ||
+        !bind_one(3, ps.full_hi_v, m.full_hi_v_bytes) ||
+        !bind_one(4, ps.swa_k, m.swa_k_bytes) ||
+        !bind_one(5, ps.swa_v, m.swa_v_bytes) ||
+        !bind_one(6, ps.df_k, m.df_k_bytes) ||
+        !bind_one(7, ps.df_v, m.df_v_bytes)) {
+      return false;
+    }
+    if (m.has_turn_mark != 0u) {
+      if (!bind_one(8, ps.turn_mark->swa_k, m.mark_swa_k_bytes) ||
+          !bind_one(9, ps.turn_mark->swa_v, m.mark_swa_v_bytes) ||
+          !bind_one(10, ps.turn_mark->df_k, m.mark_df_k_bytes) ||
+          !bind_one(11, ps.turn_mark->df_v, m.mark_df_v_bytes)) {
+        return false;
+      }
+    }
+
+    uint64_t uid = 0;
+    std::string ferr;
+    if (!ferry_client_->put_snapshot(m, ps.tokens, slabs, uid, ferr)) {
+      std::fprintf(stderr, "[annul_ferry] put_snapshot degraded (%s); keeping local copy\n", ferr.c_str());
+      return false;
+    }
+    ps.ferry_uid = uid;
+    if (release_local && ps.standby) {
+      const size_t freed = ps.bytes;
+      gpu_free(ps.full_k);
+      gpu_free(ps.full_v);
+      gpu_free(ps.full_hi_k);
+      gpu_free(ps.full_hi_v);
+      gpu_free(ps.swa_k);
+      gpu_free(ps.swa_v);
+      gpu_free(ps.df_k);
+      gpu_free(ps.df_v);
+      if (ps.turn_mark) {
+        const size_t mfreed = ps.turn_mark->bytes;
+        gpu_free(ps.turn_mark->swa_k);
+        gpu_free(ps.turn_mark->swa_v);
+        gpu_free(ps.turn_mark->df_k);
+        gpu_free(ps.turn_mark->df_v);
+        if (ps.turn_mark->is_mark && mfreed > 0u) {
+          mark_bytes_ -= mfreed;
+        }
+        ps.turn_mark->bytes = 0u;
+      }
+      standby_bytes_ -= freed;
+      ps.bytes = 0u;
+      ps.ferry_remote_bytes = freed;
+      std::fprintf(stderr, "[annul_ferry] vaulted uid=%llu (%zu tokens, %.1f MB freed from local UMA in %.1f ms)\n",
+                   static_cast<unsigned long long>(uid), ps.tokens.size(),
+                   static_cast<double>(freed) / 1e6, ferry_client_->telemetry().last_put_ms);
+    }
+    return true;
+  }
+
+  void ferry_import_best_remote_stub(int32_t dst_slot, const Call& call) {
+    const auto full_prompt_tokens = call.words;
+    if (!ferry_client_ || !call.keeps || full_prompt_tokens.size() < 32u) return;
+    const int32_t pmark = slots_[static_cast<size_t>(dst_slot)].page_mark;
+    const std::string eff_salt = call.owner.empty()
+        ? ferry_client_->tenant_salt()
+        : (ferry_client_->tenant_salt() + ":" + std::string(call.owner));
+    const auto ns = muse_ferry::make_namespace_tag(
+        eff_salt, ferry_arch_geom_sig(), pmark);
+    const uint64_t hh = hash_prefix_head(full_prompt_tokens);
+
+    muse_ferry::FerryMatchRespHdr match{};
+    std::vector<int32_t> rtoks;
+    std::string ferr;
+    if (!ferry_client_->match_prefix(ns, hh, ferry_arch_geom_sig(), full_prompt_tokens, /*allow_standby=*/true, match, ferr, &rtoks)) {
+      return;
+    }
+    if (match.snap_uid == 0u || rtoks.empty()) return;
+    for (const auto& ex : prefix_pool_) {
+      if (ex.ferry_uid == match.snap_uid) return;
+    }
+
+    PrefixSnapshot stub{};
+    stub.ferry_uid = match.snap_uid;
+    stub.tokens = std::move(rtoks);
+    stub.head_hash = hh;
+    stub.last_used_seq = ++prefix_pool_seq_;
+    stub.full_tokens = static_cast<int32_t>(stub.tokens.size());
+    stub.swa_start = match.swa_start;
+    stub.swa_count = match.swa_count;
+    stub.df_start = match.df_start;
+    stub.df_count = match.df_count;
+    stub.has_df = (match.has_df != 0u);
+    stub.standby = true;  // Restores via restore_standby_to_slot across both AQL and Metal!
+    stub.max_written_pos = match.max_written_pos;
+    stub.swa_from = match.swa_from;
+    stub.df_ctx_pos = match.df_ctx_pos;
+    stub.df_from = match.df_from;
+    stub.page_mark = match.page_mark;
+    stub.asked_rows = match.asked_rows;
+    stub.owner = PageOwner{std::string(call.owner), call.keeps, call.ttl_s};
+    stub.copy_id = ++next_copy_id_;
+    used_now(stub, clock_now());
+    stub.ferry_remote_bytes = copy_span_bytes(
+        {stub.full_tokens, stub.swa_start, stub.swa_count, stub.df_start, stub.df_count});
+    if (match.has_turn_mark != 0u && match.mark_asked_rows > 0) {
+      stub.turn_mark = std::make_unique<PrefixSnapshot>();
+      stub.turn_mark->is_mark = true;
+      stub.turn_mark->asked_rows = match.mark_asked_rows;
+      stub.turn_mark->words_hash = match.mark_words_hash;
+      stub.turn_mark->swa_start = match.mark_swa_start;
+      stub.turn_mark->swa_count = match.mark_swa_count;
+      stub.turn_mark->df_start = match.mark_df_start;
+      stub.turn_mark->df_count = match.mark_df_count;
+    }
+    ++standby_copies_;
+    prefix_pool_.push_back(std::move(stub));
+  }
+
+  bool ferry_restore_remote_into_slot(
+      int32_t dst_slot,
+      PrefixSnapshot& ps,
+      const CopySpan& rows,
+      bool from_mark,
+      int32_t n_tok,
+      std::string& err) {
+    if (!ferry_client_ || ps.ferry_uid == 0u) {
+      err = "missing Ferry client or remote UID";
+      return false;
+    }
+    muse_ferry::FerryGetReqHdr req{};
+    req.ns_tag = muse_ferry::make_namespace_tag(
+        ferry_client_->tenant_salt(), ferry_arch_geom_sig(), ps.page_mark);
+    req.snap_uid = ps.ferry_uid;
+    req.want_full_tokens = rows.full_tokens;
+    req.want_rings = from_mark ? 0u : 1u;
+    req.want_df = (!from_mark && rows.df_count > 0 && dflash2_loaded_) ? 1u : 0u;
+    req.want_turn_mark = from_mark ? 1u : 0u;
+
+    muse_ferry::FerrySnapshotWireMeta got_m{};
+    std::vector<int32_t> got_toks;
+    std::array<std::vector<uint8_t>, 12> host_slabs;
+
+    if (!ferry_client_->get_snapshot_into(
+            req, got_m, got_toks,
+            [&](const muse_ferry::FerrySnapshotWireMeta& m,
+                std::vector<muse_ferry::FerryMutSpan>& spans,
+                std::string&) -> bool {
+              const uint64_t lens[12] = {
+                  m.full_k_bytes, m.full_v_bytes, m.full_hi_k_bytes, m.full_hi_v_bytes,
+                  m.swa_k_bytes, m.swa_v_bytes, m.df_k_bytes, m.df_v_bytes,
+                  m.mark_swa_k_bytes, m.mark_swa_v_bytes, m.mark_df_k_bytes, m.mark_df_v_bytes};
+              for (size_t i = 0; i < 12u; ++i) {
+                if (lens[i] > 0u) {
+                  host_slabs[i].resize(static_cast<size_t>(lens[i]));
+                  spans.push_back({host_slabs[i].data(), host_slabs[i].size()});
+                }
+              }
+              return true;
+            },
+            err)) {
+      return false;
+    }
+
+    auto& dst = slots_[static_cast<size_t>(dst_slot)];
+    if ((rows.df_count > 0 || (from_mark && got_m.mark_df_count > 0)) && dflash2_loaded_) {
+      if (!ensure_dflash2_slot_backed(dst_slot, err)) return false;
+    }
+
+    PrefixSnapshot tmp{};
+    struct TmpGuard {
+      MuseGlimmerEngine* e;
+      PrefixSnapshot* p;
+      ~TmpGuard() {
+        e->gpu_free(p->full_k); e->gpu_free(p->full_v);
+        e->gpu_free(p->full_hi_k); e->gpu_free(p->full_hi_v);
+        e->gpu_free(p->swa_k); e->gpu_free(p->swa_v);
+        e->gpu_free(p->df_k); e->gpu_free(p->df_v);
+      }
+    } guard{this, &tmp};
+
+    tmp.full_tokens = got_m.full_tokens;
+    tmp.swa_start = got_m.swa_start;
+    tmp.swa_count = got_m.swa_count;
+    tmp.df_start = got_m.df_start;
+    tmp.df_count = got_m.df_count;
+
+    auto stage_h2d = [&](const std::vector<uint8_t>& src_v, GpuBuf& out_b) -> bool {
+      if (src_v.empty()) return true;
+      if (!gpu_alloc_standby(align_up(src_v.size(), 4096u), out_b, err)) return false;
+      return gpu_h2d(out_b, 0u, src_v.data(), src_v.size(), err);
+    };
+    if (!stage_h2d(host_slabs[0], tmp.full_k) ||
+        !stage_h2d(host_slabs[1], tmp.full_v) ||
+        !stage_h2d(host_slabs[2], tmp.full_hi_k) ||
+        !stage_h2d(host_slabs[3], tmp.full_hi_v) ||
+        !stage_h2d(host_slabs[4], tmp.swa_k) ||
+        !stage_h2d(host_slabs[5], tmp.swa_v) ||
+        !stage_h2d(host_slabs[6], tmp.df_k) ||
+        !stage_h2d(host_slabs[7], tmp.df_v)) {
+      return false;
+    }
+    CopySpan eff_rows = rows;
+    auto clamp_ring_tail = [](int32_t& st, int32_t& cnt, int32_t hi_lim, int32_t cap) noexcept {
+      if (cnt <= 0 || cap <= 0) return;
+      const int32_t hi = std::min(st + cnt, hi_lim);
+      const int32_t lo = std::max(st, hi - cap);
+      st = lo;
+      cnt = std::max(0, hi - lo);
+    };
+    clamp_ring_tail(eff_rows.swa_start, eff_rows.swa_count, n_tok, swa_ring_cap_);
+    clamp_ring_tail(eff_rows.df_start, eff_rows.df_count, std::min(n_tok, ps.df_ctx_pos), df_swa_ring_cap_);
+    if (!copy_page_rows(dst, tmp, eff_rows, /*to_copy=*/false, err)) return false;
+    if (!from_mark) {
+      ps.swa_from = std::max(ps.swa_from, eff_rows.swa_start);
+      ps.df_from = std::max(ps.df_from, eff_rows.df_start);
+      ps.max_written_pos = n_tok;
+    }
+
+    if (from_mark && got_m.has_turn_mark != 0u) {
+      PrefixSnapshot mtmp{};
+      struct MarkGuard {
+        MuseGlimmerEngine* e;
+        PrefixSnapshot* p;
+        ~MarkGuard() {
+          e->gpu_free(p->swa_k); e->gpu_free(p->swa_v);
+          e->gpu_free(p->df_k); e->gpu_free(p->df_v);
+        }
+      } mguard{this, &mtmp};
+      mtmp.swa_start = got_m.mark_swa_start;
+      mtmp.swa_count = got_m.mark_swa_count;
+      mtmp.df_start = got_m.mark_df_start;
+      mtmp.df_count = dflash2_loaded_ ? got_m.mark_df_count : 0;
+      if (!stage_h2d(host_slabs[8], mtmp.swa_k) ||
+          !stage_h2d(host_slabs[9], mtmp.swa_v) ||
+          (mtmp.df_count > 0 && (!stage_h2d(host_slabs[10], mtmp.df_k) ||
+                                 !stage_h2d(host_slabs[11], mtmp.df_v)))) {
+        return false;
+      }
+      if (!put_back_mark(dst_slot, mtmp, n_tok, err)) return false;
+    }
+    std::fprintf(stderr, "[annul_ferry] restored uid=%llu -> slot %d (%d tokens in %.1f ms)\n",
+                 static_cast<unsigned long long>(ps.ferry_uid), dst_slot, n_tok,
+                 ferry_client_->telemetry().last_get_ms);
+    return true;
+  }
+#endif
+
+  void maybe_mount_ferry_split_kv(int32_t slot_id) {
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (!ferry_vault_active() || opts_.ferry_split_kv_min_tok <= 0 || pp_active() ||
+        n_full_hi_layers_ > 0 || full_lo_geom_.n_layers <= 0 ||
+        arch_.head_dim != 128 || arch_.n_kv_heads <= 0 || (arch_.n_heads / arch_.n_kv_heads) != 16) {
+      return;
+    }
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (s.ferry_split_tokens > 0 || s.pos < opts_.ferry_split_kv_min_tok) return;
+
+    const int32_t keep_tail = std::clamp(opts_.ferry_split_kv_tail_tok, 64, std::max(64, s.pos - 64));
+    const int32_t raw_cut = s.pos - keep_tail;
+    if (raw_cut < 64) return;
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    const int32_t band_toks = static_cast<int32_t>(std::max<size_t>(64u, full_lo_geom_.page_tokens));
+#else
+    const int32_t band_toks = static_cast<int32_t>(
+        std::max<size_t>(64u, full_lo_geom_.page_tokens * std::max<size_t>(1u, full_lo_geom_.band_pages)));
+#endif
+    const bool can_unmap_bands = opts_.elastic_kv && (raw_cut >= band_toks);
+    const int32_t T_cut = can_unmap_bands ? ((raw_cut / band_toks) * band_toks)
+                                          : ((raw_cut / 64) * 64);
+    if (T_cut < 64) return;
+
+    std::string err;
+    if (!gpu_wait_idle(err)) return;
+
+    // Linearize [0, T_cut) of s.full_lo via copy_page_rows into temporary staging buffers
+    PrefixSnapshot tmp{};
+    struct TmpGuard {
+      MuseGlimmerEngine* e;
+      PrefixSnapshot* p;
+      ~TmpGuard() { e->gpu_free(p->full_k); e->gpu_free(p->full_v); }
+    } guard{this, &tmp};
+
+    const CopySpan cspan{T_cut, 0, 0, 0, 0};
+    tmp.full_tokens = T_cut;
+    const size_t k_bytes = static_cast<size_t>(full_lo_geom_.n_layers) * static_cast<size_t>(T_cut) * full_lo_geom_.row_bytes;
+    const size_t v_bytes = static_cast<size_t>(full_lo_geom_.n_layers) * static_cast<size_t>(T_cut) * full_lo_geom_.v_row_bytes;
+    if (!gpu_alloc_standby(align_up(k_bytes, 4096u), tmp.full_k, err) ||
+        !gpu_alloc_standby(align_up(v_bytes, 4096u), tmp.full_v, err) ||
+        !copy_page_rows(s, tmp, cspan, /*to_copy=*/true, err)) {
+      return;
+    }
+
+    std::vector<uint8_t> k_stage, v_stage;
+    muse_ferry::FerryConstSpan k_sp{}, v_sp{};
+    if (!ferry_read_buf_host(tmp.full_k, k_stage, k_sp) ||
+        !ferry_read_buf_host(tmp.full_v, v_stage, v_sp)) {
+      return;
+    }
+
+    muse_ferry::FerryMountSplitKvHdr mhdr{};
+    mhdr.ns_tag = muse_ferry::make_namespace_tag(
+        ferry_client_->tenant_salt(), ferry_arch_geom_sig(), s.page_mark);
+    mhdr.n_layers = full_lo_geom_.n_layers;
+    mhdr.n_tokens = T_cut;
+    mhdr.n_heads = arch_.n_heads;
+    mhdr.n_kv_heads = arch_.n_kv_heads;
+    mhdr.head_dim = arch_.head_dim;
+    mhdr.k_mode = static_cast<uint8_t>(
+        blendq_full_k_tq8_ ? muse_ferry::FerryKvMode::Tq8
+                           : (use_tq4_kv() ? muse_ferry::FerryKvMode::Tq4 : muse_ferry::FerryKvMode::Fp16));
+    mhdr.v_mode = static_cast<uint8_t>(
+        use_tq4_kv() ? muse_ferry::FerryKvMode::Tq4 : muse_ferry::FerryKvMode::Fp16);
+    mhdr.k_row_bytes = static_cast<uint32_t>(full_lo_geom_.row_bytes);
+    mhdr.v_row_bytes = static_cast<uint32_t>(full_lo_geom_.v_row_bytes);
+    mhdr.k_slab_bytes = k_bytes;
+    mhdr.v_slab_bytes = v_bytes;
+
+    uint64_t suid = 0;
+    if (!ferry_client_->mount_split_kv(mhdr, k_sp.ptr, v_sp.ptr, suid, err)) {
+      std::fprintf(stderr, "[annul_ferry] mount_split_kv degraded (%s); staying local\n", err.c_str());
+      return;
+    }
+
+    size_t freed_local_bytes = 0u;
+    if (can_unmap_bands) {
+      const size_t before_res = slot_full_resident_bytes(s);
+      const size_t release_pages = static_cast<size_t>(T_cut) / full_lo_geom_.page_tokens;
+      for (size_t p = 0; p < release_pages; ++p) {
+        slot_release_full_pool_page(s.full_lo, full_lo_geom_, p);
+      }
+      const size_t after_res = slot_full_resident_bytes(s);
+      freed_local_bytes = (before_res > after_res) ? (before_res - after_res) : 0u;
+      s.ferry_split_unmapped = (freed_local_bytes > 0u);
+    }
+    s.ferry_split_uid = suid;
+    s.ferry_split_tokens = T_cut;
+    ++s.kv_generation;
+    (void)purge_stale_slot_graphs(slot_id, s.kv_generation);
+    std::fprintf(stderr,
+                 "[annul_ferry] mounted 13-layer NoPE Split-KV session=%llu on slot %d: remote=[0..%d), local=[%d..%d), freed=%.1f MB local Full-KV\n",
+                 static_cast<unsigned long long>(suid), slot_id, T_cut, T_cut, s.pos,
+                 static_cast<double>(freed_local_bytes) / 1e6);
+#else
+    (void)slot_id;
+#endif
+  }
+#endif
+
   struct ScratchOffsets {
     size_t tok_off = 0, h_off = 0, norm_f32_off = 0;
     size_t act_f16_off = 0, had_x_f16_off = 0, act_bf16_off = 0, x_qs_off = 0, x_qd_off = 0;
@@ -32784,6 +33666,7 @@ class MuseGlimmerEngine {
     size_t lora_z_off = 0, soft_tok_off = 0, soft_prob_off = 0, soft_cnt_off = 0;
     size_t argmax_off = 0;
     size_t flash_o_off = 0, flash_m_off = 0, flash_l_off = 0;
+    size_t ferry_meta_off = 0;
   };
 
   struct DFlash2ScratchOffsets {
