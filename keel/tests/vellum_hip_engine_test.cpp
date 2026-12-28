@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
@@ -1023,9 +1024,56 @@ int check_tree_parity(const char* model, const char* hsaco, const char* ids, int
 }
 #endif
 
+void test_solospec_topk_separate_lds_slots() {
+  // k_engine_solospec_topk_f32 reads row_max = s_val[0] and immediately writes
+  // the exp-sum reduction with no intervening barrier; separate s_sum[256]
+  // prevents thread 0 from clobbering s_val[0] before other waves read it.
+  const auto hdr =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "include/kps/keel/vellum_hip_engine.hpp";
+  std::ifstream in(hdr);
+  assert(in.is_open());
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(in, line)) lines.push_back(std::move(line));
+  size_t start = lines.size();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (lines[i].find("k_engine_solospec_topk_f32(") != std::string::npos) {
+      start = i;
+      break;
+    }
+  }
+  assert(start < lines.size());
+  int depth = 0;
+  bool in_body = false;
+  bool saw_row_max = false;
+  bool saw_s_sum_write = false;
+  for (size_t i = start; i < lines.size(); ++i) {
+    const size_t cm = lines[i].find("//");
+    const std::string code = (cm == std::string::npos) ? lines[i] : lines[i].substr(0u, cm);
+    for (char c : code) {
+      if (c == '{') { ++depth; in_body = true; }
+      else if (c == '}') { --depth; }
+    }
+    if (code.find("const float row_max = s_val[0];") != std::string::npos) {
+      saw_row_max = true;
+    } else if (saw_row_max && !saw_s_sum_write) {
+      if (code.find("__syncthreads") != std::string::npos) {
+        saw_s_sum_write = true;
+      } else if (code.find("s_val[tid]") != std::string::npos) {
+        assert(false && "s_val[tid] overwritten immediately after reading s_val[0] without barrier");
+      } else if (code.find("s_sum[tid]") != std::string::npos) {
+        saw_s_sum_write = true;
+      }
+    }
+    if (in_body && depth == 0) break;
+  }
+  assert(in_body && depth == 0 && saw_row_max && saw_s_sum_write);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  test_solospec_topk_separate_lds_slots();
 #if defined(ANNUL_HAS_CATALYST_AQL)
   const bool commit = argc == 6 && std::string_view(argv[1]) == "--commit-history";
   if (commit || (argc == 5 && (std::string_view(argv[1]) == "--tree-parity" ||
