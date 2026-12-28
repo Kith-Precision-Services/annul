@@ -1844,7 +1844,12 @@ class MuseToolConstraint {
     }
 
     if (mode_ == ToolChoiceMode::Required) {
+      // She may say a word to the person before she calls, as she likes to on her maker's page. Kept from it she took a
+      // name at random. What she may not do before a call is end her turn or speak to "user", which ends it.
       add_recipient_forms(init_trie_, "self", kTagSelf, false);
+      add_recipient_forms(init_trie_, "commentary", kTagCommentary, false);
+      add_recipient_forms(after_eom_trie_, "commentary", kTagCommentary, true);
+      size_t callable = 0;
       for (size_t i = 0; i < req.offered_tool_names.size(); ++i) {
         const auto& name = req.offered_tool_names[i];
         if (is_builtin(name)) continue;
@@ -1853,8 +1858,9 @@ class MuseToolConstraint {
           err = "failed to tokenize required tool name: " + name;
           return false;
         }
+        ++callable;
       }
-      if (after_eom_trie_.empty()) {
+      if (callable == 0) {
         err = "tool_choice 'required' produced empty allowed tool trie";
         return false;
       }
@@ -1951,7 +1957,7 @@ class MuseToolConstraint {
     if (state_ == State::InAtemName) {
       return has_name_trie() && atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, id) < 0;
     }
-    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn(id);
+    if (mode_ == ToolChoiceMode::Required && (current_tag_ == kTagSelf || (current_tag_ == kTagCommentary && !had_tool_call_))) return ends_turn(id);
     if (current_tag_ < 0) return false;
     if (body_tokens_ == 0) return ends_turn(id) || id == special_.eom_id;
     return !parallel_tool_calls_ && id == special_.eom_id;
