@@ -80,6 +80,7 @@ void print_usage(const char* argv0) {
       << "  --audio-event-model <dir>      AST safetensors model directory (required when sidecar is on)\n"
       << "  --max-body-bytes <N>           Max HTTP body size in bytes (default: 33554432)\n"
       << "  --slots <N>                    Concurrent KV slots 1..64 (default: 4)\n"
+      << "  --media-threads <N>            Host threads all pictures and sounds share (default: up to 16)\n"
       << "  --media-lanes <N>              Callers whose picture or sound is read at once (default: 4)\n"
       << "  --ctx <N>                      Max context tokens per slot (default: 4096)\n"
       << "  --elastic-global-kv            Grow full-attention KV per occupied slot (default: on)\n"
@@ -277,6 +278,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.max_slots = static_cast<int32_t>(n);
+    } else if (arg == "--media-threads") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      int64_t n = 0;
+      if (!parse_i64(v, n) || n < 1 || n > 256) {
+        err = "invalid --media-threads (expected 1..256): " + std::string(v);
+        return false;
+      }
+      opts.srv.media_threads = static_cast<int32_t>(n);
     } else if (arg == "--media-lanes") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

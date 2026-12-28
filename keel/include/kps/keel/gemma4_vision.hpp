@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -315,6 +316,43 @@ struct ScopedMmGpuHooks {
   ScopedMmGpuHooks& operator=(const ScopedMmGpuHooks&) = delete;
 };
 
+// The processor's threads that all encoders together may use, so that several pictures at once do
+// not multiply them and other work on the host keeps its cores. Every caller brings his own thread;
+// what a picture adds up to does not depend on how many it gets.
+class HostThreads {
+ public:
+  static void set_most(int n) noexcept { most().store(std::max(1, n), std::memory_order_relaxed); }
+
+  class Share {
+   public:
+    explicit Share(size_t want) noexcept {
+      const int extra = static_cast<int>(std::max<size_t>(1u, want)) - 1;
+      int now = busy().load(std::memory_order_relaxed), next = 0;
+      do {
+        n_ = 1 + std::clamp(most().load(std::memory_order_relaxed) - now - 1, 0, extra);
+        next = now + n_;
+      } while (!busy().compare_exchange_weak(now, next, std::memory_order_relaxed));
+    }
+    ~Share() { busy().fetch_sub(n_, std::memory_order_relaxed); }
+    Share(const Share&) = delete;
+    Share& operator=(const Share&) = delete;
+    [[nodiscard]] size_t threads() const noexcept { return static_cast<size_t>(n_); }
+
+   private:
+    int n_ = 1;
+  };
+
+ private:
+  static std::atomic<int>& most() noexcept {
+    static std::atomic<int> v{static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 16u))};
+    return v;
+  }
+  static std::atomic<int>& busy() noexcept {
+    static std::atomic<int> v{0};
+    return v;
+  }
+};
+
 inline void linear_f32(const MmTensorView& w,
                        const float* x,
                        size_t n_tokens,
@@ -474,8 +512,8 @@ inline void linear_f32(const MmTensorView& w,
   };
 
   const uint64_t ops = static_cast<uint64_t>(n_tokens) * in_dim * out_dim;
-  const size_t hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
-  const size_t n_threads = (ops >= 2000000ull && out_dim >= 32u) ? std::min<size_t>(16u, hw) : 1u;
+  const HostThreads::Share share((ops >= 2000000ull && out_dim >= 32u) ? 16u : 1u);
+  const size_t n_threads = share.threads();
   if (n_threads <= 1u) {
     run_rows(0u, out_dim);
     return;
@@ -1238,10 +1276,9 @@ class Gemma4VisionEncoder {
             hooks->ctx, S.q_buf.data(), S.k_buf.data(), S.v_buf.data(),
             vmask.data(), S.attn_out.data(), n_patches, nh, hd, 1.0f);
       }
-      const size_t attn_hw = std::max<size_t>(1u, std::thread::hardware_concurrency());
-      const uint32_t attn_threads = (n_patches >= 128u && nh >= 2u)
-                                        ? static_cast<uint32_t>(std::min<size_t>(nh, std::min<size_t>(16u, attn_hw)))
-                                        : 1u;
+      const mm_ops::HostThreads::Share share(
+          !gpu_attn_done && n_patches >= 128u ? std::min<size_t>(nh, 16u) : 1u);
+      const uint32_t attn_threads = static_cast<uint32_t>(share.threads());
       if (gpu_attn_done) {
         // Executed on GPU via gemma4_vision_attn_tiled_f32.
       } else if (attn_threads <= 1u) {

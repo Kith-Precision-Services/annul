@@ -642,7 +642,28 @@ void test_optional_live_archive_bind() {
 
 }  // namespace
 
+// All encoders together keep to the number of threads they were given, and nobody waits for one.
+void test_host_threads_are_shared() {
+  using mm_ops::HostThreads;
+  HostThreads::set_most(4);
+  {
+    const HostThreads::Share a(16u);
+    assert(a.threads() == 4u);
+    const HostThreads::Share b(16u);
+    assert(b.threads() == 1u);  // his own
+  }
+  {
+    const HostThreads::Share a(3u), b(16u);
+    assert(a.threads() == 3u && b.threads() == 1u);
+  }
+  const HostThreads::Share c(16u);
+  assert(c.threads() == 4u);  // all came back
+  HostThreads::set_most(16);
+  std::printf("[PASS] test_host_threads_are_shared\n");
+}
+
 int main() {
+  test_host_threads_are_shared();
   test_sha256_and_base64_and_codecs();
   test_png_and_vision_preproc();
   test_vision_encoder_and_padding_invariance();

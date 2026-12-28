@@ -505,6 +505,7 @@ struct NanoMmServerConfig {
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   int32_t max_slots{4};
   int32_t media_lanes{4};  // callers whose picture or sound is read at once, never more than slots
+  int32_t media_threads{0};  // host threads that all of them share; 0: what the encoders take by default
   int32_t max_ctx{4096};
   bool elastic_global_kv{true};
   int32_t prefill_chunk{64};
@@ -861,6 +862,7 @@ class NanoMmServer {
 
     device_peak_high_water_bytes_.store(0u, std::memory_order_release);
     live_media_scratch_bytes_.store(0u, std::memory_order_release);
+    if (cfg_.media_threads > 0) kps::keel::gemma4::mm_ops::HostThreads::set_most(cfg_.media_threads);
     record_device_high_water(current_device_alloc_bytes());
 
     initialized_ = true;
