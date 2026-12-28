@@ -7394,6 +7394,10 @@ class MuseGlimmerEngine {
     std::array<const GpuKernelInfo*, 3> fitq2_t3p5_mlp_x8{};   // 16, 32, 64 rows
     std::array<const GpuKernelInfo*, 3> fitq2_t3p5_x8_ks{};    // the same for one matrix
     std::array<const GpuKernelInfo*, 3> fitq2_qg_x8{};         // attention Q (t3p5) with its gate (t2)
+    // 128 rows for one fetch and one unpacking of the weights, for reading. Rows run fastest: grid (rows / 128, columns / 128).
+    const GpuKernelInfo* fitq2_t3p5_mlp_x8_m128 = nullptr;
+    const GpuKernelInfo* fitq2_t3p5_x8_m128 = nullptr;
+    const GpuKernelInfo* fitq2_qg_x8_m128 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m16 = nullptr;
     const GpuKernelInfo* fitq2_t3p5_mlp_gu_swiglu_prep_x_m16 = nullptr;
     const GpuKernelInfo* fitq2_t3_mlp_gu_swiglu_prep_x_m32 = nullptr;
@@ -7853,6 +7857,11 @@ class MuseGlimmerEngine {
               try_find_sub(kQg[w], k_.fitq2_qg_x8[w]);
       }
       if (!all) k_.fitq2_prep_x8 = nullptr;
+      if (const char* wide = std::getenv("ANNUL_FITQ2_X8_M128"); all && !(wide && *wide == '0')) {
+        (void)try_find_sub("k_muse_fitq2_t3p5_mlp_x8_m128", k_.fitq2_t3p5_mlp_x8_m128);
+        (void)try_find_sub("k_muse_fitq2_t3p5_x8_m128", k_.fitq2_t3p5_x8_m128);
+        (void)try_find_sub("k_muse_fitq2_t3p5_t2_x8_m128_pair", k_.fitq2_qg_x8_m128);
+      }
     }
     (void)try_find_sub("k_muse_kv_clone_2d", k_.kv_clone_2d);
     (void)try_find_sub("k_muse_kv_clone_ring", k_.kv_clone_ring);
@@ -7875,8 +7884,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_q8_0_dpas64_int8_strided", k_.q8_wmma64_int8_strided);
     (void)try_find_sub("k_muse_q8_0_dpas128_int8_strided", k_.q8_wmma128x64_int8_strided);
     if (const char* e = std::getenv("ANNUL_Q8_X8"); !(e && *e == '0')) {
-      (void)try_find_sub("k_muse_q8_0_x8_int8", k_.q8_x8_int8);
-      (void)try_find_sub("k_muse_q8_0_x8_int8_strided", k_.q8_x8_int8_strided);
+      (void)try_find_sub("k_muse_q8_0_x8r_int8", k_.q8_x8_int8);
+      (void)try_find_sub("k_muse_q8_0_x8r_int8_strided", k_.q8_x8_int8_strided);
     }
     (void)try_find_sub("k_muse_q8_0_dpas16_ks_int8", k_.q8_wmma16_ks_int8);
     (void)try_find_sub("k_muse_q8_0_dpas32_ks_int8", k_.q8_wmma32_ks_int8);
@@ -11883,6 +11892,11 @@ class MuseGlimmerEngine {
     exl3_min_xd_bytes_ = xd_bytes;
     exl3_min_split_bytes_ = split_bytes;
     return true;
+  }
+
+  // Whether a pass of M rows is read 128 rows at a time: the last group reads its full 128, which the scratch must hold.
+  [[nodiscard]] bool reads_128_rows(int32_t M) const noexcept {
+    return M > 64 && (M + 127) / 128 * 128 <= exl3_max_m_;
   }
 
   // Resolve a DFlash-2 FTQ2 tensor by trying canonical HF name first, then GGUF blk.<i> name.
@@ -16163,14 +16177,17 @@ class MuseGlimmerEngine {
         // kept as a second plane behind the scales.
         const size_t w = (M <= 16) ? 0u : ((M <= 32) ? 1u : 2u);
         const uint32_t gy = (w < 2u) ? 1u : static_cast<uint32_t>((M + 63) / 64);
-        const uint64_t x_yt = x_ds + align_up(static_cast<size_t>(M), 64u) * static_cast<size_t>(K_pad >> 7) * sizeof(float);
+        const bool wide = k_.fitq2_qg_x8_m128 != nullptr && reads_128_rows(M);
+        const uint64_t x_yt = x_ds + align_up(static_cast<size_t>(M), wide ? 128u : 64u) * static_cast<size_t>(K_pad >> 7) * sizeof(float);
         return burst.emit(k_.fitq2_prep_x8, prep_gx, static_cast<uint32_t>(M), 1, kFitq2PairPrepBx, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(x_f32_va, err) && kp.push_ptr(mat0.suh_va, err) && kp.push_ptr(x_q8, err) &&
                                    kp.push_ptr(x_ds, err) && kp.push_ptr(x_yt, err) && kp.push<int32_t>(M, err) &&
                                    kp.push<int32_t>(logical_K, err) && kp.push<int32_t>(K_pad, err);
                           }, err) &&
-               burst.emit(k_.fitq2_qg_x8[w], static_cast<uint32_t>((N0 + 15) / 16 + (N1 + 15) / 16), gy, 1, 128, 1, 1,
+               burst.emit(wide ? k_.fitq2_qg_x8_m128 : k_.fitq2_qg_x8[w],
+                          static_cast<uint32_t>(wide ? (M + 127) / 128 : (N0 + 15) / 16 + (N1 + 15) / 16),
+                          wide ? static_cast<uint32_t>((N0 + 127) / 128 + (N1 + 127) / 128) : gy, 1, wide ? 256 : 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat0.va, err) && kp.push_ptr(mat0.sc_va, err) && kp.push_ptr(mat1.va, err) &&
                                    kp.push_ptr(mat1.sc_va, err) && kp.push_ptr(x_q8, err) && kp.push_ptr(x_ds, err) &&
@@ -17240,8 +17257,8 @@ class MuseGlimmerEngine {
 #endif
         // Below 128 rows the narrow matrices keep their K-split form, which is quicker there.
         if (k_.q8_x8_int8 != nullptr && (K & 127) == 0 && (M >= 128 || (M > 32 && N > 1024))) {
-          return emit_one(k_.q8_x8_int8, static_cast<uint32_t>((N + 255) / 256),
-                          static_cast<uint32_t>((M + 63) / 64), 1, 256, 1, 1,
+          return emit_one(k_.q8_x8_int8, static_cast<uint32_t>((M + 63) / 64),
+                          static_cast<uint32_t>((N + 255) / 256), 1, 256, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                    kp.push<int32_t>(mat.q8_stride(), err) &&
@@ -17501,8 +17518,8 @@ class MuseGlimmerEngine {
       }
     }
     if (M >= 128 && (K & 127) == 0 && k_.q8_x8_int8_strided != nullptr) {
-      return emit_q8_strided(k_.q8_x8_int8_strided, static_cast<uint32_t>((N + 255) / 256),
-                             static_cast<uint32_t>((M + 63) / 64), 256u);
+      return emit_q8_strided(k_.q8_x8_int8_strided, static_cast<uint32_t>((M + 63) / 64),
+                             static_cast<uint32_t>((N + 255) / 256), 256u);
     }
 #endif
     const GpuKernelInfo* k = select_q8_strided_k(M, N);
@@ -26212,6 +26229,7 @@ class MuseGlimmerEngine {
             const int32_t D_out = (dl.mlp_down.logical_rows > 0) ? dl.mlp_down.logical_rows : dl.mlp_down.rows;
             const size_t w = (M <= 16) ? 0u : ((M <= 32) ? 1u : 2u);  // 16 and 32 rows serve one group; past that, 64 each
             const uint32_t gy = (w < 2u) ? 1u : static_cast<uint32_t>((M + 63) / 64);
+            const bool wide = k_.fitq2_t3p5_mlp_x8_m128 != nullptr && k_.fitq2_t3p5_x8_m128 != nullptr && reads_128_rows(M);
             const uint64_t x8 = exl3_scratch_buf_.va + exl3i8_x_q8_off_;
             const uint64_t x_dt = exl3_scratch_buf_.va + exl3i8_x_d_off_;
             const uint64_t x8_dn = sc_va(sc_.mlp_gu_off);
@@ -26222,7 +26240,9 @@ class MuseGlimmerEngine {
                                kp.push_ptr(x8, err) && kp.push_ptr(x_dt, err) && kp.push_ptr(0ull, err) && kp.push<int32_t>(M, err) &&
                                kp.push<int32_t>(logical_K, err) && kp.push<int32_t>(K_pad, err);
                       }) ||
-                !emit(k_.fitq2_t3p5_mlp_x8[w], static_cast<uint32_t>(mlp_H_pad / 128), gy, 1, 256, 1, 1,
+                !emit(wide ? k_.fitq2_t3p5_mlp_x8_m128 : k_.fitq2_t3p5_mlp_x8[w],
+                      static_cast<uint32_t>(wide ? (M + 127) / 128 : mlp_H_pad / 128), wide ? static_cast<uint32_t>(mlp_H_pad / 128) : gy, 1,
+                      wide ? 512 : 256, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dl.mixa_ffn_gate.va, err) && kp.push_ptr(dl.mixa_ffn_gate.sc_va, err) &&
                                kp.push_ptr(dl.mixa_ffn_up.va, err) && kp.push_ptr(dl.mixa_ffn_up.sc_va, err) &&
@@ -26230,7 +26250,9 @@ class MuseGlimmerEngine {
                                kp.push_ptr(x8_dn, err) && kp.push_ptr(x_dt_dn, err) && kp.push<int32_t>(M, err) &&
                                kp.push<int32_t>(mlp_H_pad, err) && kp.push<int32_t>(K_pad, err);
                       }) ||
-                !emit(k_.fitq2_t3p5_x8_ks[w], static_cast<uint32_t>((D_out + 15) / 16), gy, 1, 128, 1, 1,
+                !emit(wide ? k_.fitq2_t3p5_x8_m128 : k_.fitq2_t3p5_x8_ks[w],
+                      static_cast<uint32_t>(wide ? (M + 127) / 128 : (D_out + 15) / 16), wide ? static_cast<uint32_t>((D_out + 127) / 128) : gy, 1,
+                      wide ? 256 : 128, 1, 1,
                       [&](GpuArgPacker& kp) {
                         return kp.push_ptr(dl.mlp_down.va, err) && kp.push_ptr(dl.mlp_down.sc_va, err) &&
                                kp.push_ptr(x8_dn, err) && kp.push_ptr(x_dt_dn, err) && kp.push_ptr(sc_va(sc_.delta_off), err) &&
