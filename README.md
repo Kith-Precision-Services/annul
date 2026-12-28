@@ -206,6 +206,48 @@ A conversation is kept on its lane and its next turn goes on from there. Several
 their own name in `"scope_key"`, so that nobody continues another's; `"cache_prompt": false` keeps nothing of a call, and
 `"cache_ttl_s": 1800` lets what it leaves behind be gone on from for half an hour after its answer instead of 29 hours.
 
+### 7. `Mistral 5 Nano` (`NemoChonk` 95B-A7B MoE + Vision + Built-In MTP) on AMD Strix Halo (Catalyst-AQL `gfx1151`)
+
+```sh
+# 1. Compile the zero-spill gfx1151 HSACO offline (Clang AMDGPU LLVM backend)
+clang++ -x hip --cuda-device-only --offload-arch=gfx1151 --no-gpu-bundle-output \
+  -O3 -std=c++20 --rocm-path=/opt/rocm -I keel/include \
+  keel/src/catalyst_nemochonk_kernels.hip -o nemochonk_gfx1151.hsaco
+
+# 2. Build annul_nemochonk_serve and unit tests (zero ROCm/HIP/HSA host linkage)
+cmake -S . -B build-aql -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_AQL=ON -DANNUL_BUILD_TESTS=ON
+cmake --build build-aql --target annul_nemochonk_serve annul_nemochonk_engine_test annul_turboquant_kv_test annul_vellum_solospec_test -j
+
+# 3. Verify the GPU unit suite and the server self-test
+ANNUL_NEMOCHONK_TEST_HSACO=./nemochonk_gfx1151.hsaco ./build-aql/annul_nemochonk_engine_test
+./build-aql/annul_nemochonk_serve --self-test
+
+# 4. Serve the OpenAI-compatible HTTP API with TQ4 elastic KV and the built-in MTP drafter
+./build-aql/annul_nemochonk_serve \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview.gguf \
+  --hsaco ./nemochonk_gfx1151.hsaco \
+  --slots 32 --ctx 1048576 --elastic-kv --kv-quant tq4 \
+  --ink-prompt-reuse --min-slot-tps 10.0 \
+  --serve --port 8145 --mtp-depth 3
+```
+
+Add `--vision-model /path/to/nemochonk_vision.safetensors` to accept images, and
+`--mtp-override /path/to/blk40_mtp_override.safetensors` with
+`--mtp-draft-vocab /path/to/nemochonk_d2t.safetensors` to serve a further-trained `blk.40`
+multi-token-prediction block and its draft-vocabulary map.
+
+`ldd build-aql/annul_nemochonk_serve` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`
+and `libc` — no ROCm, HIP, HSA or Vulkan runtime. Building the HSACO offline still needs a
+ROCm Clang.
+
+For Apple Silicon, build with `-DANNUL_BACKEND_CATALYST_METAL=ON` instead and set
+`ANNUL_CATALYST_METAL_DIR=/path/to/keel/src/metal` when serving.
+
+See [`docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md`](docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md)
+for the full witness: kernel architecture, measured `gfx1151` and `M3 Ultra` benchmarks, and the
+complete build and run commands these lines are copied from.
+
 ## Licensing, CI Hygiene & Sponsorship
 
 Annul is licensed under the **Apache License, Version 2.0** (see `LICENSE` and `NOTICE`).
