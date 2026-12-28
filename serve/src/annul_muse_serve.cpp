@@ -57,6 +57,10 @@ namespace {
 
 using kps::keel::muse_kv::is_oom_error;
 
+[[nodiscard]] inline auto lanes_before(const kps::keel::MuseGlimmerEngine& engine, std::vector<int32_t> lanes) {
+  return kps::keel::muse_kv::LanesBefore([&engine](int32_t lane) { return engine.slot_pos(lane); }, std::move(lanes));
+}
+
 std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
 std::atomic<bool> g_stop_requested{false};
 std::atomic<uint64_t> g_completion_seq{1};
@@ -300,7 +304,8 @@ void print_usage(const char* argv0) {
       << "  --max-batch <N>        Max prefill chunk rows (default: 512, auto 2048 on >=40 GiB AQL)\n"
       << "  --slots <N>            Concurrent elastic KV slots (1..128, default: 4, bench: >=32)\n"
       << "  --slot-idle-ttl-s <S>  Idle slot reclaim TTL in seconds (default: "
-      << kps::keel::kDefaultSlotIdleTtlS << ")\n"
+      << kps::keel::kDefaultSlotIdleTtlS << ";\n"
+      << "                         0 = keep nothing once an answer has ended; never = no page goes for its age)\n"
       << "                         A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. Pages it only\n"
       << "                         starts from keep their time. But where no page can move to host memory (several cards,\n"
       << "                         or standby off) and memory cannot hold both, the page it goes on from makes way.\n"
@@ -818,8 +823,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.slots = static_cast<int32_t>(n);
       opts.slots_set = true;
     } else if (arg == "--slot-idle-ttl-s") {
-      int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) { err = "invalid --slot-idle-ttl-s"; return false; }
-      opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+      if (!kps::keel::parse_slot_idle_ttl(need_val(arg), opts.slot_idle_ttl_s)) { err = "invalid --slot-idle-ttl-s (seconds, 0 or never)"; return false; }
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --min-free-ram-mib"; return false; }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
@@ -2968,9 +2972,10 @@ struct SoloSpecCarryGroupMap {
               want_hidden ? &draft_hidden : nullptr, err);
   };
   const auto td0 = std::chrono::steady_clock::now();
+  const auto before = lanes_before(engine, {slot_id});
   bool dok = run_draft();
   if (allow_evict) {
-    while (!dok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
+    while (!dok && is_oom_error(err) && before.unmoved() && engine.evict_lru_slot(slot_id)) {
       dok = run_draft();
     }
   }
@@ -3028,9 +3033,10 @@ struct SoloSpecCarryGroupMap {
         ? engine.forward_tree_verify_with_carry(slot_id, plan, scratch_carry, out_logits, err)
         : engine.forward_tree_verify(slot_id, plan, out_logits, err);
   };
+  const auto before = lanes_before(engine, {slot_id});
   bool ok = run_once();
   if (allow_evict) {
-    while (!ok && is_oom_error(err) && engine.evict_lru_slot(slot_id)) {
+    while (!ok && is_oom_error(err) && before.unmoved() && engine.evict_lru_slot(slot_id)) {
       ok = run_once();
     }
   }
@@ -3276,8 +3282,9 @@ InkwellStepStatus execute_linear_verify_tokens(
     }
     return engine.forward_linear_verify(slot_id, proposed_tokens, &dense_logits, nullptr, out_err);
   };
+  const auto before = lanes_before(engine, {slot_id});
   bool ok = run_ver();
-  while (!ok && allow_evict && is_oom_error(out_err) && engine.evict_lru_slot(slot_id)) {
+  while (!ok && allow_evict && is_oom_error(out_err) && before.unmoved() && engine.evict_lru_slot(slot_id)) {
     ok = run_ver();
   }
   out_verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
@@ -3538,10 +3545,11 @@ ParsedChatRequest parse_openai_chat_request(
   if (auto it = root.find("cache_prompt"); it != root.end() && it->second != "null") {
     req.cache_prompt = parse_json_bool(it->second, "cache_prompt");
   }
+  if (opts.slot_idle_ttl_s == 0) req.cache_prompt = false;  // this serve keeps nothing
   if (auto it = root.find("cache_ttl_s"); it != root.end() && it->second != "null") {
     int64_t seconds = 0;
     if (!parse_i64(it->second, seconds) || seconds < 1) throw std::runtime_error("cache_ttl_s must be a whole number of seconds, 1 or more");
-    req.cache_ttl_s = static_cast<int32_t>(std::min<int64_t>(seconds, kps::keel::muse_kv::kNoIdleLimitS));
+    req.cache_ttl_s = static_cast<int32_t>(std::min<int64_t>(seconds, kps::keel::kNeverIdleS));
   }
   if (auto it = root.find("scope_key"); it != root.end() && it->second != "null") {
     if (!it->second.starts_with('"')) throw std::runtime_error("scope_key must be a string");
@@ -3868,6 +3876,7 @@ struct MuseJob {
   int32_t day = 0;
   int32_t first_message_end = 0;
   int32_t system_end = 0;
+  std::chrono::steady_clock::time_point came_at{};  // on the clock pages age by
   std::chrono::steady_clock::time_point page_freshened{};  // when its caller's page was marked as in use again, once
   ParsedChatRequest req;
   // One root per request, including explicit seed zero, independent of slot reuse.
@@ -4569,6 +4578,7 @@ class MuseScheduler {
       job->async_emit = job->req.stream &&
                         job->req.stop_seqs.empty() &&
                         job->req.offered_tool_names.empty();
+      job->came_at = engine_.clock_now();
       pending_.push_back(std::move(job));
       snap_dirty_.store(true, std::memory_order_release);
     }
@@ -5397,8 +5407,8 @@ class MuseScheduler {
     }
     engine_.callers_wait_since(since);
     for (const auto& job : back) {
-      if (job->days.empty()) engine_.freshen_page(job->as_call());
-      for (const auto& page : job->days) engine_.freshen_page(job->as_call(page.toks));
+      if (job->days.empty()) engine_.freshen_page(job->as_call(), job->came_at);
+      for (const auto& page : job->days) engine_.freshen_page(job->as_call(page.toks), job->came_at);
     }
   }
 
@@ -6028,10 +6038,11 @@ class MuseScheduler {
               sv.coupled_gumbel = true;
               sv.gumbel_seed = sr_req.gumbel_seed;
               std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+              const auto before = lanes_before(engine_, {sid});
               bool ok = engine_.solospec_tree_decode_batch(
                   std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&sr_req, 1),
                   sv, outs, gerr);
-              while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+              while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
                 ok = engine_.solospec_tree_decode_batch(
                     std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&sr_req, 1),
                     sv, outs, gerr);
@@ -6077,8 +6088,9 @@ class MuseScheduler {
                          ? engine_.prefill_slot_sparse(sid, one, next_tok, sparse_logits, &all_logits, used_sparse, gerr)
                          : engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
             };
+            const auto before = lanes_before(engine_, {sid});
             bool ok = run_one();
-            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+            while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
               ok = run_one();
             }
             const double v_ms = std::chrono::duration<double, std::milli>(
@@ -6176,8 +6188,9 @@ class MuseScheduler {
                   sv64.coupled_gumbel = true;
                   sv64.gumbel_seed = job.sampling_seed;
                   kps::keel::muse_tree::MuseTreeVerifySummary sum64{};
+                  const auto before = lanes_before(engine_, {sid});
                   vok = engine_.forward_tree_verify64_and_compact_coupled(sid, plan64, sv64, sum64, gerr);
-                  while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                  while (!vok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
                     vok = engine_.forward_tree_verify64_and_compact_coupled(sid, plan64, sv64, sum64, gerr);
                   }
                   if (vok) {
@@ -6206,8 +6219,9 @@ class MuseScheduler {
                     }
                   }
                   kps::keel::MuseGlimmerEngine::SparseVerifySummary sum{};
+                  const auto before = lanes_before(engine_, {sid});
                   vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
-                  while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+                  while (!vok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
                     vok = engine_.forward_tree_verify_and_compact_sparse(sid, plan, svs, sum, gerr);
                   }
                   if (vok) {
@@ -6348,10 +6362,11 @@ class MuseScheduler {
                 }
               }
               std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+              const auto before = lanes_before(engine_, {sid});
               bool ok = engine_.dflash2_tree_decode_batch(
                   std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
                   sv, outs, gerr);
-              while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+              while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
                 ok = engine_.dflash2_tree_decode_batch(
                     std::span<const kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq>(&dr, 1),
                     sv, outs, gerr);
@@ -6372,8 +6387,9 @@ class MuseScheduler {
           }
           if (!handled_step && !job.need_logits && job.req.sampling.temperature <= 1e-6) {
             kps::keel::MuseGlimmerEngine::DFlash2StepResult sr{};
+            const auto before = lanes_before(engine_, {sid});
             bool ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
-            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+            while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
               ok = engine_.dflash2_decode_step(sid, job.cur_tok, opts_.dflash_draft, sr, gerr);
             }
             if (!ok) {
@@ -6400,8 +6416,9 @@ class MuseScheduler {
                        ? engine_.prefill_slot_sparse(sid, one, next_tok, sparse_logits, &all_logits, used_sparse, gerr)
                        : engine_.prefill_slot(sid, one, next_tok, job.need_logits ? &all_logits : nullptr, gerr);
           };
+          const auto before = lanes_before(engine_, {sid});
           bool ok = run_one();
-          while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(sid)) {
+          while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(sid)) {
             ok = run_one();
           }
           if (!ok) {
@@ -6492,8 +6509,9 @@ class MuseScheduler {
                 ver_reqs, &all_logits, want_sp_ver ? &sparse_logits : nullptr,
                 ver_sparse, nullptr, gerr);
           };
+          const auto before = lanes_before(engine_, active_sids);
           bool vok = run_ver();
-          while (!vok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+          while (!vok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(-1)) {
             vok = run_ver();
           }
           if (!vok) {
@@ -6869,8 +6887,9 @@ class MuseScheduler {
                     ? engine_.solospec_tree_decode_batch(tree_reqs, sv, tree_outs, gerr)
                     : engine_.dflash2_tree_decode_batch(tree_reqs, sv, tree_outs, gerr);
               };
+              const auto before = lanes_before(engine_, tree_sids);
               ok = run_tree_b();
-              while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+              while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(-1)) {
                 ok = run_tree_b();
               }
               if (ok && tree_outs.size() != tree_sids.size()) {
@@ -6997,8 +7016,9 @@ class MuseScheduler {
                       draft_reqs, &draft_logits, want_dr_sparse ? &draft_sparse : nullptr,
                       dr_sparse, nullptr, gerr);
                 };
+                const auto before = lanes_before(engine_, active_sids);
                 draft_ok = run_dr();
-                while (!draft_ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+                while (!draft_ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(-1)) {
                   draft_ok = run_dr();
                 }
                 if (draft_ok) {
@@ -7222,8 +7242,9 @@ class MuseScheduler {
                                active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
                                fallback.can_resume());
             };
+            const auto before = lanes_before(engine_, active_sids);
             bool ok = run_batch();
-            while (!ok && is_oom_error(gerr) && engine_.evict_lru_slot(-1)) {
+            while (!ok && is_oom_error(gerr) && before.unmoved() && engine_.evict_lru_slot(-1)) {
               ok = run_batch();
             }
             if (!ok) {

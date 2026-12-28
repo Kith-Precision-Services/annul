@@ -79,6 +79,15 @@ server.
 After the fix, the same rewriting gave 0 wrong answers of 240, and pages were still reused. We have not run it with the
 v3.1.0 weights or on CUDA.
 
+## Muse Glimmer over several cards
+
+`annul_muse_serve` with one model split over several cards, every build up to `0e65351`: if the memory for pages was full
+just when a caller's page had to grow in the middle of an answer, the answer could go on as if nothing had been said before.
+There was no error. No text of another caller was shown. We found this by reading the code and have not seen it happen.
+One model on one card is not affected.
+
+Until you have updated, leave the memory room: fewer `--slots`, or a shorter `--slot-idle-ttl-s`, such as 900.
+
 ## How to check your own server
 
 `tools/kept_page_walk.py --url http://127.0.0.1:8080` holds invented conversations on a few slots, lets some outgrow the

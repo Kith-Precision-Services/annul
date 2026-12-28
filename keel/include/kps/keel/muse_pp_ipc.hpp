@@ -729,6 +729,7 @@ class PpIpcCoordinator {
       dst->slice_bytes = src.slice_bytes;
     }
     pids_.assign(static_cast<size_t>(n_stages), -1);
+    ended_.assign(static_cast<size_t>(n_stages), {});
     last_cmd_seq_.assign(static_cast<size_t>(n_stages), 0u);
     n_stages_ = n_stages;
     return true;
@@ -1042,6 +1043,8 @@ class PpIpcCoordinator {
   }
 
   bool check_dead(int32_t si, std::string& err) {
+    // Once ended, always ended: whoever asks later must not wait for it.
+    if (!ended_[static_cast<size_t>(si)].empty()) return err = ended_[static_cast<size_t>(si)], true;
     const pid_t pid = pids_[static_cast<size_t>(si)];
     if (pid <= 0) return false;
     int st = 0;
@@ -1052,6 +1055,7 @@ class PpIpcCoordinator {
       err = "PP worker stage " + std::to_string(si) + " (" + c->pci_bdf +
             ") exited unexpectedly (" + pp_describe_wait_status(st) + ")";
       if (c->err_msg[0] != '\0') err += ": " + std::string(c->err_msg);
+      ended_[static_cast<size_t>(si)] = err;
       return true;
     }
     return false;
@@ -1060,6 +1064,7 @@ class PpIpcCoordinator {
   PpShmRegion shm_;
   PpShmRegion tap_shm_;
   std::vector<pid_t> pids_;
+  std::vector<std::string> ended_;  // how a stage's process ended, empty while it runs
   std::vector<uint32_t> last_cmd_seq_;
   std::array<std::mutex, 32> stage_mu_;
   int32_t n_stages_ = 0;

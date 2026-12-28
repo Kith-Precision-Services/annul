@@ -230,6 +230,41 @@ void test_no_page_runs_out_while_its_caller_waits(kps::keel::MuseGlimmerEngine& 
   std::printf("[PASS] no page runs out while its caller waits\n");
 }
 
+void test_the_idle_switch_means_one_thing() {
+  int32_t s = -7;
+  using kps::keel::parse_slot_idle_ttl;
+  assert(parse_slot_idle_ttl("0", s) && s == 0 && parse_slot_idle_ttl("1800", s) && s == 1800);
+  assert(parse_slot_idle_ttl("never", s) && s == kps::keel::kNeverIdleS);
+  for (const char* wrong : {"", "-1", "12h", "Never", "1e3", " 5", "2592001", "99999999999"}) assert(!parse_slot_idle_ttl(wrong, s));
+  assert(s == kps::keel::kNeverIdleS);
+  std::printf("[PASS] the idle switch takes seconds, 0 or never, and nothing else\n");
+}
+
+// 0 keeps nothing once an answer has ended. With "never" a page is there after years.
+void test_nothing_kept_or_never_given_up(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, const CliOptions& how) {
+  const auto json = body("S", {words(700, 60)});
+  const auto again = [&] {
+    auto req = parse_openai_chat_request(json, how);
+    auto enc = encode_prompt(tokenizer(), req);
+    auto job = std::make_shared<MuseJob>("idle", 1, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+    job->first_message_end = enc.first_message_end;
+    sched.enqueue(job);
+    std::unique_lock<std::mutex> lk(job->mu);
+    job->cv.wait(lk, [&] { return job->finished; });
+    return job->cached_toks;
+  };
+  const bool nothing = how.slot_idle_ttl_s == 0;
+  assert(again() == 0);
+  engine.put_clock_forward_for_test(nothing ? 0 : 5 * 365 * 86400);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+  if (nothing) {
+    for (const auto& s : engine.slot_snapshots()) assert(s.kv_resident_bytes == 0 && engine.slot_pos(s.id) == 0);
+    assert(engine.standby_stats().copies == 0);
+  }
+  assert((again() > 600) == !nothing);
+  std::printf("[PASS] %s\n", nothing ? "0 keeps nothing once an answer has ended" : "with never, a page is there after years");
+}
+
 // Whatever a call that keeps nothing meets, and however it ends, the next caller of the same owner finds none of it.
 void test_a_call_that_keeps_nothing_here(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched) {
   const std::string never = R"("scope_key":"a","cache_prompt":false)", hers = R"("scope_key":"a")";
@@ -602,10 +637,15 @@ void test_only_an_allocator_means_memory() {
                              "AQL allocation would consume host reserve or available memory is unknown",
                              "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed (errno=12: Cannot allocate memory)",
                              "Catalyst-CUDA: cuMemAlloc(4096 B) failed rc=2 (free=0)",
-                             "Catalyst-CUDA OOM: cuMemCreate failed rc=2"}) assert(is_oom_error(memory));
+                             "Catalyst-CUDA OOM: cuMemCreate failed rc=2",
+                             "Catalyst-ZE: zePhysicalMemCreate(2097152 B) failed: ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY (0x70000003)",
+                             "Catalyst-ZE: zeMemAllocDevice(65536 B) failed: ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY (0x70000003)"}) assert(is_oom_error(memory));
   for (const char* device : {"AMDKFD_IOC_CREATE_QUEUE failed (errno=12: Cannot allocate memory)",
                              "Catalyst-CUDA: cuLaunchKernel(k) failed rc=2",
                              "MuseGlimmerEngine: batched tail-fusion slot tap buffer is not allocated",
+                             "Catalyst-ZE: zeMemAllocDevice(65536 B) failed: ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY (0x70000002)",
+                             "Catalyst-ZE: zeFenceHostSynchronize failed: ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY (0x70000003)",
+                             "Catalyst-ZE: zePhysicalMemCreate(2097152 B) failed: ZE_RESULT_ERROR_DEVICE_LOST (0x70000001)",
                              "Catalyst-Metal: replay command buffer failed: Insufficient Memory"}) assert(!is_oom_error(device));
   std::printf("[PASS] only an allocator's own words mean memory ran out\n");
 }
@@ -1165,6 +1205,7 @@ void test_dynamic_concurrency_crossover_e2e(
 int main() {
   test_the_fields_are_read_from_the_body();
   test_the_word_map_keeps_owners_apart();
+  test_the_idle_switch_means_one_thing();
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
   test_fair_chunked_prefill_policy();
@@ -1353,6 +1394,21 @@ int main() {
     MuseScheduler sched(engine, tokenizer(), long_time);
     test_no_page_runs_out_while_its_caller_waits(engine, sched);
   });
+  for (const int32_t limit : {0, kps::keel::kNeverIdleS}) {
+    kps::keel::muse_test::on_its_own([&] {
+      auto seat = init;
+      auto how = opts;
+      seat.slot_idle_ttl_s = how.slot_idle_ttl_s = limit;
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(seat, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      MuseScheduler sched(engine, tokenizer(), how);
+      test_nothing_kept_or_never_given_up(engine, sched, how);
+    });
+  }
   for (const int32_t idle_s : {0, 3600}) {
     kps::keel::muse_test::on_its_own([&] {
       auto seat = init;

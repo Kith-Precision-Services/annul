@@ -4,13 +4,26 @@
 // How long an idle page is kept: every Annul serve's one default, and the time a caller may give its own page.
 #pragma once
 
+#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <string_view>
 
 namespace kps::keel {
 
 inline constexpr int32_t kDefaultSlotIdleTtlS = 29 * 3600;
 inline constexpr int32_t kMaxSlotIdleTtlS = 30 * 86400;
+inline constexpr int32_t kNeverIdleS = 315'360'000;  // what "never" stands for: ten years
+
+// --slot-idle-ttl-s, the same for every serve: seconds; 0, and nothing is kept once an answer has ended; or "never", and
+// no page goes for its age. False for anything else.
+[[nodiscard]] inline bool parse_slot_idle_ttl(std::string_view v, int32_t& out) noexcept {
+  if (v == "never") return out = kNeverIdleS, true;
+  int32_t n = -1;
+  const auto [end, wrong] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (wrong != std::errc{} || end != v.data() + v.size() || n < 0 || n > kMaxSlotIdleTtlS) return false;
+  return out = n, true;
+}
 
 // Seconds a page may stay idle: what its caller gave it (0: nothing said), never more than the serve allows.
 [[nodiscard]] constexpr int32_t page_time_s(int32_t own_s, int32_t limit_s) noexcept {
