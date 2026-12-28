@@ -10,7 +10,9 @@
 
 #include "kps/keel/catalyst_ze_runtime.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
+#include "kps/keel/muse_tree_spec.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -489,6 +492,18 @@ void had128_cpu(float* x, int K) {
   }
 }
 
+// A buffer on the card with these values; the test ends if the card refuses.
+template <typename T>
+ZeDeviceBuffer put_on_card(ZeRuntime& rt, const std::vector<T>& v) {
+  std::string err;
+  ZeDeviceBuffer b{};
+  if (!rt.alloc_device_private(v.size() * sizeof(T), b, err) || !rt.copy_sync(b.ptr, v.data(), v.size() * sizeof(T), err)) {
+    std::cerr << "[LIVE-FAIL] " << err << "\n";
+    std::exit(1);
+  }
+  return b;
+}
+
 // The kernels that read 128 rows for one unpacking against the ones that read 64: the same weights and activations, also with a last
 // group that is only partly filled. Gate and up must give the same bits. The other two add up in another order: equal to a millionth.
 // What stands behind the last row must stay as it was.
@@ -497,14 +512,6 @@ void check_128_row_kernels(ZeRuntime& rt, ZeModule& mod) {
   constexpr int N = 256, K = 512, kRows = 384;  // 384 rows of scratch, as the engine rounds up
   uint64_t rng = 0x9E3779B97F4A7C15ull;
   auto next = [&] { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return static_cast<uint32_t>(rng >> 32); };
-  auto on_card = [&](const auto& v) {
-    ZeDeviceBuffer b{};
-    if (!rt.alloc_device_private(v.size() * sizeof(v[0]), b, err) || !rt.copy_sync(b.ptr, v.data(), v.size() * sizeof(v[0]), err)) {
-      std::cerr << "[LIVE-FAIL] 128 rows: " << err << "\n";
-      std::exit(1);
-    }
-    return b;
-  };
   std::vector<uint32_t> w0(static_cast<size_t>(N / 16) * (K / 16) * 28u), w1(w0.size());
   for (auto& w : w0) w = next();
   for (auto& w : w1) w = next();
@@ -517,15 +524,15 @@ void check_128_row_kernels(ZeRuntime& rt, ZeModule& mod) {
   for (auto& v : x8) v = static_cast<int8_t>(static_cast<int>(next() % 255u) - 127);
   std::vector<uint8_t> suh(N / 8);
   for (auto& v : suh) v = static_cast<uint8_t>(next());
-  ZeDeviceBuffer b_w0 = on_card(w0), b_w1 = on_card(w1), b_s0 = on_card(s0), b_s1 = on_card(s1), b_dt = on_card(dt), b_yt = on_card(yt),
-                 b_x8 = on_card(x8), b_suh = on_card(suh);
+  ZeDeviceBuffer b_w0 = put_on_card(rt, w0), b_w1 = put_on_card(rt, w1), b_s0 = put_on_card(rt, s0), b_s1 = put_on_card(rt, s1), b_dt = put_on_card(rt, dt), b_yt = put_on_card(rt, yt),
+                 b_x8 = put_on_card(rt, x8), b_suh = put_on_card(rt, suh);
 
   // Runs one kernel over a fresh output full of a mark and gives the output back.
   auto run = [&](const char* name, uint32_t gx, uint32_t gy, uint16_t local, auto&& args) {
     const ZeKernelInfo* k = mod.find_kernel(name);
     if (k == nullptr) { std::cerr << "[LIVE-FAIL] no kernel " << name << "\n"; std::exit(1); }
     std::vector<uint32_t> out(static_cast<size_t>(kRows) * N * 2, 0x7FC0ABCDu);
-    ZeDeviceBuffer y = on_card(out);
+    ZeDeviceBuffer y = put_on_card(rt, out);
     ZeCommandList cl{};
     if (!rt.create_command_list(cl, err) || !rt.append_kernel(cl, k, gx, gy, 1u, local, 1u, 1u, [&](ZeArgPacker& p) { return args(p, y.ptr); }, err) ||
         !rt.execute_sync(cl, err) || !rt.copy_sync(out.data(), y.ptr, out.size() * 4u, err)) {
@@ -582,6 +589,139 @@ void check_128_row_kernels(ZeRuntime& rt, ZeModule& mod) {
          run("k_muse_fitq2_t3p5_t2_x8_m128_pair", g128, N / 128 + N / 256, 256u, pair), false);
   }
   for (ZeDeviceBuffer* b : {&b_w0, &b_w1, &b_s0, &b_s1, &b_dt, &b_yt, &b_x8, &b_suh}) rt.free_buffer(*b);
+}
+
+template <typename PackFn>
+void launch_once(ZeRuntime& rt, ZeModule& mod, const char* name, uint32_t groups, PackFn&& args) {
+  std::string err;
+  const ZeKernelInfo* k = mod.find_kernel(name);
+  ZeCommandList cl{};
+  if (k == nullptr || !rt.create_command_list(cl, err) || !rt.append_kernel(cl, k, groups, 1u, 1u, 256u, 1u, 1u, args, err) || !rt.execute_sync(cl, err)) {
+    std::cerr << "[LIVE-FAIL] " << name << ": " << (k == nullptr ? "not there" : err) << "\n";
+    std::exit(1);
+  }
+  rt.destroy_command_list(cl);
+}
+
+// The short list: the best K of a row, bar the last few places, where scores share a bin and the first lanes go first. One row gives
+// one list, wherever it stands and whoever stands beside it. The forced tokens are in it, none twice.
+void check_short_list(ZeRuntime& rt, ZeModule& mod) {
+  std::string err;
+  constexpr int kRows = 40, V = 50000, K = 1024, kForced = 40, kStride = K + 256;
+  std::mt19937 g(3);
+  std::normal_distribution<float> noise;
+  std::vector<float> scores(static_cast<size_t>(kRows) * V);
+  for (int m = 0; m < kRows; ++m) {
+    for (int i = 0; i < V; ++i) {
+      const float x = noise(g);
+      scores[static_cast<size_t>(m) * V + i] = (m % 3 == 1) ? x * std::fabs(x) : x;
+    }
+  }
+  std::copy_n(scores.begin(), V, scores.begin() + 39 * V);  // the first row once more
+  for (int i = 0; i < V; ++i) scores[static_cast<size_t>(7) * V + i] = static_cast<float>(i % 50);                            // a thousand at every height
+  for (int i = 0; i < V; ++i) scores[static_cast<size_t>(8) * V + i] = (i % 256 == 9) ? 50.0f + noise(g) : noise(g);          // all the best with one lane
+  scores[static_cast<size_t>(9) * V + 4321] = std::nanf("");
+  std::vector<int32_t> forced(256, -1), n_forced{kForced};
+  for (int i = 0; i < kForced; ++i) forced[static_cast<size_t>(i)] = i * 1000 + 7;
+  std::vector<int32_t> ids(static_cast<size_t>(kRows) * kStride, -1), counts(kRows, 0);
+  std::vector<float> margins(kRows, 0.0f);
+  ZeDeviceBuffer b_s = put_on_card(rt, scores), b_f = put_on_card(rt, forced), b_n = put_on_card(rt, n_forced), b_i = put_on_card(rt, ids),
+                 b_c = put_on_card(rt, counts), b_m = put_on_card(rt, margins);
+  launch_once(rt, mod, "k_muse_lm_head_topk_radix", kRows, [&](ZeArgPacker& p) {
+    return p.push_ptr(b_s.ptr, err) && p.push_ptr(uint64_t{0}, err) && p.push_ptr(b_f.ptr, err) && p.push_ptr(b_n.ptr, err) &&
+           p.push<int32_t>(0, err) && p.push_ptr(b_i.ptr, err) && p.push_ptr(b_c.ptr, err) && p.push_ptr(b_m.ptr, err) &&
+           p.push<int32_t>(kRows, err) && p.push<int32_t>(V, err) && p.push<int32_t>(K, err) && p.push<int32_t>(kStride, err) && p.push<int32_t>(V, err);
+  });
+  assert(rt.copy_sync(ids.data(), b_i.ptr, ids.size() * 4u, err) && rt.copy_sync(counts.data(), b_c.ptr, counts.size() * 4u, err));
+  for (int m = 0; m < kRows; ++m) {
+    const float* row = scores.data() + static_cast<size_t>(m) * V;
+    const int32_t* list = ids.data() + static_cast<size_t>(m) * kStride;
+    std::vector<int32_t> have(list, list + counts[static_cast<size_t>(m)]), order(V);
+    std::sort(have.begin(), have.end());
+    for (int i = 0; i < V; ++i) order[static_cast<size_t>(i)] = i;
+    std::erase_if(order, [&](int32_t i) { return !std::isfinite(row[i]); });
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return row[a] > row[b]; });
+    const auto in = [&](int32_t t) { return std::binary_search(have.begin(), have.end(), t); };
+    const float edge = row[order[K - 1]];
+    bool ok = static_cast<int>(have.size()) >= K && static_cast<int>(have.size()) <= K + kForced && std::adjacent_find(have.begin(), have.end()) == have.end();
+    for (int i = 0; i < kForced; ++i) ok = ok && in(forced[static_cast<size_t>(i)]);
+    for (int i = 0; i < K - 64; ++i) ok = ok && (in(order[static_cast<size_t>(i)]) || row[order[static_cast<size_t>(i)]] == edge);
+    if (!ok) { std::cerr << "[LIVE-FAIL] short list, row " << m << ", " << have.size() << " tokens\n"; std::exit(1); }
+  }
+  assert(std::equal(ids.begin(), ids.begin() + kStride, ids.begin() + 39 * kStride));
+  for (ZeDeviceBuffer* b : {&b_s, &b_f, &b_n, &b_i, &b_c, &b_m}) rt.free_buffer(*b);
+  std::printf("[LIVE-ZE] the short list holds the best of %d rows, and one row gives one list\n", kRows);
+}
+
+// The final check of the drafts, several callers in one launch: each group reads its own plan. Against the same draw worked out here:
+// the best 64 by score, equal ones by the smaller token, none 20 below the best, cut at top_p, then the draw by the caller's own number.
+void check_drafts_of_a_wave(ZeRuntime& rt, ZeModule& mod) {
+  namespace tree = kps::keel::muse_tree;
+  std::string err;
+  constexpr int kCallers = 11, kNodes = 8, kStride = 1280;
+  std::mt19937 g(5);
+  std::normal_distribution<float> noise;
+  std::vector<int32_t> ids(static_cast<size_t>(kCallers) * kNodes * kStride), counts(static_cast<size_t>(kCallers) * kNodes);
+  std::vector<float> logits(ids.size());
+  for (size_t r = 0; r < counts.size(); ++r) {
+    counts[r] = (r % 9 == 4) ? 1 + static_cast<int32_t>(g() % 30) : 1024 + static_cast<int32_t>(g() % 257);
+    for (int i = 0; i < kStride; ++i) {
+      ids[r * kStride + i] = static_cast<int32_t>((static_cast<uint32_t>(i) * 7919u + static_cast<uint32_t>(r)) % 199999u);
+      const float x = noise(g) * static_cast<float>(1 + r % 6);
+      logits[r * kStride + i] = (r % 4 == 1) ? std::round(x) : x;  // many equal ones
+    }
+  }
+  std::vector<int32_t> out(static_cast<size_t>(kCallers) * 256, -7);
+  std::vector<tree::MuseTreeVerifyPlanDev> plans(kCallers);
+  const auto draw = [&](const tree::MuseTreeVerifyPlanDev& p, int row, float u) {
+    const float* lg = logits.data() + static_cast<size_t>(row) * kStride;
+    const int32_t* id = ids.data() + static_cast<size_t>(row) * kStride;
+    std::vector<int> o(static_cast<size_t>(counts[static_cast<size_t>(row)]));
+    for (size_t i = 0; i < o.size(); ++i) o[i] = static_cast<int>(i);
+    std::sort(o.begin(), o.end(), [&](int a, int b) { return lg[a] != lg[b] ? lg[a] > lg[b] : id[a] < id[b]; });
+    if (o.size() > static_cast<size_t>(p.top_k)) o.resize(static_cast<size_t>(p.top_k));
+    std::vector<double> w;
+    double sum = 0.0, cum = 0.0, kept = 0.0;
+    for (int i : o) if (lg[i] - lg[o[0]] > -20.0f) { w.push_back(std::exp(static_cast<double>(lg[i] - lg[o[0]]))); sum += w.back(); }
+    size_t keep = 0;
+    while (keep < w.size() && cum / sum < p.top_p) { cum += w[keep]; kept += w[keep]; ++keep; }
+    double left = u * kept;
+    for (size_t i = 0; i < keep; ++i) if ((left -= w[i]) <= 0.0) return id[o[i]];
+    return id[o[keep - 1]];
+  };
+  std::vector<std::vector<int32_t>> want(kCallers);
+  for (int b = 0; b < kCallers; ++b) {
+    auto& p = plans[static_cast<size_t>(b)];
+    p = {};
+    p.id_stride = kStride; p.n_nodes = kNodes; p.eos_id = p.eot_id = -5; p.max_accept = kNodes; p.temperature = 1.0f; p.top_p = 0.95f; p.top_k = 64;
+    p.row_offset = b * kNodes;
+    for (int i = 0; i < tree::kMuseMaxTreeNodes; ++i) { p.parent[i] = p.token_ids[i] = -1; p.pre_u[i] = 0.02f + 0.96f * static_cast<float>(g() % 1000) / 1000.0f; }
+    // A chain that is right for b % 8 tokens and wrong after that.
+    for (int i = 0; i < kNodes; ++i) {
+      want[static_cast<size_t>(b)].push_back(draw(p, b * kNodes + i, p.pre_u[i]));
+      if (i + 1 < kNodes) { p.parent[i + 1] = i; p.token_ids[i + 1] = want[static_cast<size_t>(b)].back() + (i >= b % 8 ? 1 : 0); }
+      if (i >= b % 8) break;
+    }
+  }
+  ZeDeviceBuffer b_i = put_on_card(rt, ids), b_l = put_on_card(rt, logits), b_c = put_on_card(rt, counts), b_o = put_on_card(rt, out);
+  const auto at = [](const ZeDeviceBuffer& b, size_t bytes) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b.ptr)) + bytes; };
+  for (int b = 0; b < kCallers; ++b) {
+    auto& p = plans[static_cast<size_t>(b)];
+    p.ids = at(b_i, 0); p.logits = at(b_l, 0); p.counts = at(b_c, 0); p.out_summary = at(b_o, static_cast<size_t>(b) * 1024u);
+  }
+  ZeDeviceBuffer b_p = put_on_card(rt, plans);
+  launch_once(rt, mod, "k_muse_tree_coupled_verify_wave", kCallers, [&](ZeArgPacker& p) { return p.push_ptr(b_p.ptr, err); });
+  assert(rt.copy_sync(out.data(), b_o.ptr, out.size() * 4u, err));
+  for (int b = 0; b < kCallers; ++b) {
+    const int32_t* o = out.data() + static_cast<size_t>(b) * 256;
+    const auto& w = want[static_cast<size_t>(b)];
+    if (o[3] != static_cast<int32_t>(w.size()) || o[0] != static_cast<int32_t>(std::min<size_t>(w.size(), kNodes)) || !std::equal(w.begin(), w.end(), o + 70)) {
+      std::cerr << "[LIVE-FAIL] drafts of caller " << b << ": kept " << o[0] << ", drew " << o[3] << ", expected " << w.size() << "\n";
+      std::exit(1);
+    }
+  }
+  for (ZeDeviceBuffer* b : {&b_i, &b_l, &b_c, &b_o, &b_p}) rt.free_buffer(*b);
+  std::printf("[LIVE-ZE] the drafts of %d callers are checked in one launch, each by its own plan\n", kCallers);
 }
 
 void run_live_hardware_test(const char* zebin_path, const char* pci_bdf) {
@@ -771,6 +911,8 @@ void run_live_hardware_test(const char* zebin_path, const char* pci_bdf) {
   }
 
   check_128_row_kernels(rt, mod);
+  check_short_list(rt, mod);
+  check_drafts_of_a_wave(rt, mod);
 
   // Bandwidth & XMX DPAS throughput micro-benchmark on real Muse FFN shape (N=19968, K=6656)
   constexpr int BN = 19968;

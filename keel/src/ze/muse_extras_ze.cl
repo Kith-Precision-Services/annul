@@ -1575,12 +1575,64 @@ inline uint ze_tree_nucleus_keep_mask(
   return mask;
 }
 
-// Grid: (1, 1, 1), Block: 256.
+// The k best of a row's cnt scores, best first, equal ones by the smaller id, without those 20 or more below the best (cut) when scaled
+// by inv_t. Every lane counts how many stand before each of its own, in place of k rounds that each look for the next best.
+// Returns how many there are. All 256 lanes must call it; cnt <= 2048.
+inline int ze_sv_top_by_count(
+    __global const float* lg, __global const int* ids, int cnt, int k, float inv_t, float cut,
+    __local float* top_v, __local int* top_id, __local float* s_rv, __local int* s_n,
+    __local float* c_v, __local int* c_id, __local int* c_at, int tid, int lane, int sg) {
+  float pv[8]; int pid[8];
+  float mx = -INFINITY;
+  #pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    int i = tid + (q << 8);
+    pv[q] = (i < cnt) ? lg[i] : NAN;
+    pid[q] = (i < cnt) ? ids[i] : 0;
+    if (isfinite(pv[q])) mx = fmax(mx, pv[q]);
+    c_v[i] = -INFINITY;
+  }
+  mx = sub_group_reduce_max(mx);
+  if (lane == 0) s_rv[sg] = mx;
+  if (tid == 0) *s_n = 0;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  mx = sub_group_reduce_max(s_rv[lane]);
+  if (!isfinite(mx)) return 0;
+  int mine = 0;
+  uint has = 0u;
+  #pragma unroll
+  for (int q = 0; q < 8; ++q) if (isfinite(pv[q]) && !((pv[q] - mx) * inv_t <= cut)) { has |= 1u << q; ++mine; }
+  int at = sub_group_scan_exclusive_add(mine), all = sub_group_reduce_add(mine);
+  int base = (lane == 0) ? atomic_add(s_n, all) : 0;
+  at += sub_group_broadcast(base, 0);
+  #pragma unroll
+  for (int q = 0; q < 8; ++q) if ((has >> q) & 1u) { c_v[at] = pv[q]; c_id[at] = pid[q]; c_at[at] = tid + (q << 8); ++at; }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  int n = *s_n;
+  for (int i0 = 0; i0 < n; i0 += 256) {
+    int i = i0 + tid, here = i < n;
+    float v = here ? c_v[i] : NAN;
+    int id = here ? c_id[i] : 0, ix = here ? c_at[i] : 0, before = 0;
+    for (int j = 0; j < n; j += 16) {
+      float16 ov = vload16(0, c_v + j);
+      int16 oi = vload16(0, c_id + j), ox = vload16(0, c_at + j);
+      int16 m = (ov > (float16)(v)) | ((ov == (float16)(v)) & ((oi < (int16)(id)) | ((oi == (int16)(id)) & (ox < (int16)(ix)))));
+      int8 m8 = m.lo + m.hi; int4 m4 = m8.lo + m8.hi; before -= m4.x + m4.y + m4.z + m4.w;
+    }
+    if (here && before < k) { top_v[before] = v; top_id[before] = id; }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return min(n, k);
+}
+
+// Grid: (writers, 1, 1), Block: 256. args: one plan a writer, side by side; each group checks its own.
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void k_muse_tree_coupled_verify(
+__kernel void k_muse_tree_coupled_verify_wave(
     __global const ZeMuseTreeVerifyPlanDev* args) {
-  __local float    s_v[2048];
-  __local int      s_id[2048];
+  __local float    s_v[2048 + 16];
+  __local int      s_id[2048 + 16];
+  __local int      s_at[2048 + 16];
+  __local int      s_cand;
   __local float    s_top_v[256];
   __local ze_f64_t s_gumbel_z[256];
   __local int      s_top_id[256];
@@ -1589,7 +1641,7 @@ __kernel void k_muse_tree_coupled_verify(
   __local int      s_rx[16];
   __local int      s_rh[16];
   __local int      s_cur_node, s_keep, s_n_acc, s_last_node, s_n_samp, s_fin_eos;
-  __local int      s_done, s_stop_sel, s_n_top;
+  __local int      s_done, s_n_top;
   __local float    s_max_l;
   __local int      s_path[ZE_MAX_TREE_NODES];
   __local int      s_emit[ZE_MAX_TREE_NODES];
@@ -1597,7 +1649,7 @@ __kernel void k_muse_tree_coupled_verify(
   int tid = (int)get_local_id(0);
   int lane = tid & 15;
   int sg = tid >> 4;
-  __global const ZeMuseTreeVerifyPlanDev* a = args;
+  __global const ZeMuseTreeVerifyPlanDev* a = args + get_group_id(0);
   __global const int* ids = (__global const int*)a->ids;
   __global const float* logits = (__global const float*)a->logits;
   __global const int* counts = (__global const int*)a->counts;
@@ -1640,37 +1692,11 @@ __kernel void k_muse_tree_coupled_verify(
       ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
       if (tid == 0) sampled_tok = (s_rh[0] != 0) ? s_ri[0] : 0;
     } else {
-      for (int i = tid; i < cnt; i += 256) { s_v[i] = r_lg[i]; s_id[i] = r_ids[i]; }
-      if (tid == 0) { s_stop_sel = 0; s_n_top = 0; s_max_l = -INFINITY; }
-      barrier(CLK_LOCAL_MEM_FENCE);
-
       int tk_raw = (a->top_k > 0) ? a->top_k : 256;
-      int k_lim = clamp(tk_raw, 1, min(cnt, 256));
-      for (int rank = 0; rank < k_lim; ++rank) {
-        float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
-        for (int i = tid; i < cnt; i += 256) {
-          float v = s_v[i]; int id = s_id[i];
-          if (isfinite(v) && (bhave == 0 || ze_sv_better(v, id, bv, bi))) {
-            bv = v; bi = id; bidx = i; bhave = 1;
-          }
-        }
-        ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
-        if (tid == 0) {
-          if (s_rh[0] == 0) {
-            s_stop_sel = 1;
-          } else if (rank == 0) {
-            s_max_l = s_rv[0]; s_top_v[0] = s_rv[0]; s_top_id[0] = s_ri[0];
-            s_v[s_rx[0]] = NAN; s_n_top = 1;
-          } else if (((s_rv[0] - s_max_l) * inv_t) <= -20.0f) {
-            s_stop_sel = 1;
-          } else {
-            s_top_v[rank] = s_rv[0]; s_top_id[rank] = s_ri[0];
-            s_v[s_rx[0]] = NAN; s_n_top = rank + 1;
-          }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (s_stop_sel != 0) break;
-      }
+      int n_best = ze_sv_top_by_count(r_lg, r_ids, cnt, clamp(tk_raw, 1, min(cnt, 256)), inv_t, -20.0f, s_top_v, s_top_id,
+                                      s_rv, &s_cand, s_v, s_id, s_at, tid, lane, sg);
+      if (tid == 0) { s_n_top = n_best; s_max_l = (n_best > 0) ? s_top_v[0] : -INFINITY; }
+      barrier(CLK_LOCAL_MEM_FENCE);
 
       if (a->coupled_gumbel != 0 && tid < s_n_top) {
         int next_pos = a->logical_pos[cur] + 1;
@@ -1767,26 +1793,9 @@ __kernel void k_muse_tree_coupled_verify(
     int abs_ln = a->row_offset + s_last_node;
     int cnt = clamp(counts[abs_ln], 0, id_stride);
     size_t row_off = (size_t)abs_ln * (size_t)id_stride;
-    for (int i = tid; i < cnt; i += 256) { s_v[i] = logits[row_off + i]; s_id[i] = ids[row_off + i]; }
-    if (tid == 0) s_stop_sel = 0;
-    barrier(CLK_LOCAL_MEM_FENCE);
     int ck = min(min(a->carry_top_k, ZE_TREE_CARRY_TOPK), cnt);
-    for (int rank = 0; rank < ck; ++rank) {
-      float bv = -INFINITY; int bi = 0; int bidx = 0; int bhave = 0;
-      for (int i = tid; i < cnt; i += 256) {
-        float v = s_v[i]; int id = s_id[i];
-        if (isfinite(v) && (bhave == 0 || ze_sv_better(v, id, bv, bi))) {
-          bv = v; bi = id; bidx = i; bhave = 1;
-        }
-      }
-      ze_sv_pick_best(bv, bi, bidx, bhave, s_rv, s_ri, s_rx, s_rh, tid, lane, sg);
-      if (tid == 0) {
-        if (s_rh[0] == 0) s_stop_sel = 1;
-        else { s_top_v[rank] = s_rv[0]; s_top_id[rank] = s_ri[0]; s_v[s_rx[0]] = NAN; carry_cnt = rank + 1; }
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      if (s_stop_sel != 0) break;
-    }
+    if (ck > 0) carry_cnt = ze_sv_top_by_count(logits + row_off, ids + row_off, cnt, ck, 1.0f, -INFINITY, s_top_v, s_top_id,
+                                               s_rv, &s_cand, s_v, s_id, s_at, tid, lane, sg);
   }
 
   if (tid == 0) {
