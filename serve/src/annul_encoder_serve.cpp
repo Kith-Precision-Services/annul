@@ -18,6 +18,7 @@
 #include <atomic>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -155,12 +156,19 @@ int main(int argc, char** argv) {
   }
   for (auto& t : threads) t.join();
 
+  // A CUDA forward failed: end with exit code 3 so a supervisor restarts.
+  // Nothing is given back first: driver calls to a card that is gone may
+  // never return, and the process's end frees the rest.
+  if (g_device_lost.load(std::memory_order_acquire)) {
+    std::cerr << "annul_encoder_serve: the card is lost, ending with exit code 3\n";
+    std::_Exit(3);
+  }
+
   g_active_edges.clear();
   for (auto& svc : services) svc->engine.shutdown();
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
   if (have_shared_cubin) shared_rt->unload_module(shared_cubin);
   if (shared_rt) shared_rt->shutdown();
 #endif
-  // A CUDA forward failed: end with exit code 3 so a supervisor restarts.
-  return g_device_lost.load(std::memory_order_acquire) ? 3 : 0;
+  return 0;
 }
