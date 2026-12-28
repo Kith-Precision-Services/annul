@@ -387,19 +387,25 @@ void test_helpers_read_the_same_model() {
   opts.reading_helper_dir = (dir.path / "kept").string();
   std::string err;
   const auto want = host_walk(folder, err);
-  const auto got = backend_walk(folder, opts), again = backend_walk(folder, opts);
   const auto alone = backend_walk(folder);
-  assert(!want.empty() && got.size() == want.size() && again.size() == want.size());
-  double worst = 0.0, gpu = 0.0;
-  for (size_t i = 0; i < want.size(); ++i) {
-    worst = std::max(worst, worst_gap(got[i].logits, want[i].logits));
-    gpu = std::max(gpu, worst_gap(alone[i].logits, want[i].logits));
-    assert(std::memcmp(got[i].logits.data(), again[i].logits.data(), got[i].logits.size() * sizeof(float)) == 0);
+  double gpu = 0.0;
+  for (size_t i = 0; i < want.size(); ++i) gpu = std::max(gpu, worst_gap(alone[i].logits, want[i].logits));
+  // The CPU's part is exact. The Neural Engine adds in halves, which for matrices as small as these is
+  // ten times coarser than at a real model's size.
+  for (const bool neural : {false, true}) {
+    opts.reading_helper_neural = neural;
+    const auto got = backend_walk(folder, opts), again = backend_walk(folder, opts);
+    assert(!want.empty() && got.size() == want.size() && again.size() == want.size());
+    double worst = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      worst = std::max(worst, worst_gap(got[i].logits, want[i].logits));
+      assert(std::memcmp(got[i].logits.data(), again[i].logits.data(), got[i].logits.size() * sizeof(float)) == 0);
+    }
+    std::printf("      worst gap %.2e of the peak with %s, %.2e without\n", worst, neural ? "both helpers" : "the CPU", gpu);
+    assert(worst < (neural ? 2.0 : 1.1) * gpu);
+    // They did take part: other sums, so not the bits of the GPU alone.
+    assert(std::memcmp(got[0].logits.data(), alone[0].logits.data(), got[0].logits.size() * sizeof(float)) != 0);
   }
-  std::printf("      worst gap %.2e of the peak with helpers, %.2e without\n", worst, gpu);
-  assert(worst < 1.3 * gpu);
-  // They did take part: other sums, so not the bits of the GPU alone.
-  assert(std::memcmp(got[0].logits.data(), alone[0].logits.data(), got[0].logits.size() * sizeof(float)) != 0);
   std::printf("  ok  the helpers read the same model, and the same bits twice\n");
 
   // A helper that fails is an error of that piece, not a hang, and not of the next.

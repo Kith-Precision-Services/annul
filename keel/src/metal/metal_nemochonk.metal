@@ -7065,19 +7065,21 @@ struct NcmFitq2DenseUnrotArgs {
   int                 N;
   uint                out_remap;  // see muse_fitq2::fitq2_remap_row; 0 keeps the order
   int                 add_residual;
+  int                 first;      // Z holds `rows` of the N rows from this one on, multiples of 128
+  int                 rows;
 };
 
 // Undo a dense matrix's output rotation, and put its rows in the order the caller reads.
-// Grid: (ceil(N / 1024), M, 1), Block: 256 (8 simdgroups, one block of 128 rows each).
+// Grid: (ceil(rows / 1024), M, 1), Block: 256 (8 simdgroups, one block of 128 rows each).
 kernel void k_ncm_fitq2_dense_unrot(
     constant NcmFitq2DenseUnrotArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int m = int(tgid.y);
-  const uint c0 = (tgid.x * 8u + sg) * 128u + lane * 4u;
-  if (m >= a.M || c0 >= uint(a.N)) return;
-  float4 v = *((device const float4*)(a.Z + ulong(m) * ulong(a.N) + ulong(c0)));
+  const uint z0 = (tgid.x * 8u + sg) * 128u + lane * 4u, c0 = uint(a.first) + z0;
+  if (m >= a.M || z0 >= uint(a.rows)) return;
+  float4 v = *((device const float4*)(a.Z + ulong(m) * ulong(a.rows) + ulong(z0)));
   ncm_fitq2_had128_sg(v, lane);
   v = ncm_fitq2_flip4(v, a.svh_bits, c0);
   device float4* dst = (device float4*)(a.Y + ulong(m) * ulong(a.N) + ulong(ncm_fitq2_remap4(c0, uint(a.N), a.out_remap)));
@@ -8335,9 +8337,10 @@ struct NcmPlaneOutArgs {
   uint                out_remap; // see k_ncm_fitq2_dense_unrot
   float               unscale;   // what the helper's product was made smaller by
   float               rest;      // what of the code's centre it left out
+  int                 first;     // the matrix's row that Z starts with, a multiple of 128
 };
 
-// Grid: (N / 128, ceil(M / 16), 1), Block: 512.
+// Grid: (rows / 128, ceil(M / 16), 1), Block: 512.
 kernel void k_ncm_fitq2_plane_out(
     constant NcmPlaneOutArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -8355,7 +8358,7 @@ kernel void k_ncm_fitq2_plane_out(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const int m = int(t0 + sg);
   if (m >= a.M) return;
-  const uint c0 = n0 + lane * 4u;
+  const uint c0 = uint(a.first) + n0 + lane * 4u;
   float4 v = *((threadgroup const float4*)&tile[sg][lane * 4u]);
   v = (v * a.unscale - a.rest * a.X_sum[m]) * *((device const float4*)(a.s_eff + c0));
   ncm_fitq2_had128_sg(v, lane);
