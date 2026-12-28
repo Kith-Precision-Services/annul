@@ -3736,7 +3736,8 @@ class NanoScheduler {
                   total_draft_accepted_.fetch_add(static_cast<uint64_t>(st.mtp_accepted), std::memory_order_relaxed);
                   s.cached_tokens.push_back(feed_tok);
                   const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
-                  for (size_t k = 0; k + 1 < emitted.size() && s.cached_tokens.size() < target_pos; ++k) {
+                  // The last word is not in the page yet, unless the draft guessed the end token and it was accepted.
+                  for (size_t k = 0; k < emitted.size() && s.cached_tokens.size() < target_pos; ++k) {
                     s.cached_tokens.push_back(emitted[k]);
                   }
                   bool done_tok = false;
