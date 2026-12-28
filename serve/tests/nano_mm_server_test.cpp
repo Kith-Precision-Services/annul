@@ -3519,6 +3519,64 @@ void test_a_chat_answer_is_not_empty() {
   std::filesystem::remove_all(dir);
   std::printf("[PASS] test_a_chat_answer_is_not_empty\n");
 }
+
+// A caller can name the vision soft-token tier for a media item, and a tier the
+// engine does not keep is refused at the door rather than silently ignored.
+void test_a_caller_can_name_the_vision_tier() {
+  const auto dir = std::filesystem::temp_directory_path() / "annul_nano_soft_tokens_test";
+  write_synth_mm_bundle(dir, make_synth_mm_arch());
+  NanoMmServerConfig cfg;
+  cfg.model_path = dir.string();
+  cfg.device = RequestedDevice::Cpu;
+  cfg.max_slots = 1;
+  cfg.max_ctx = 4096;
+  NanoMmServer srv(cfg);
+  std::string err;
+  assert(srv.init(err));
+
+  const std::string png = encode_base64(build_test_png_rgb(32, 32, 11));
+  const auto ask = [&](const std::string& soft_field) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Describe <|image|>\"}],\"max_tokens\":1,"
+               "\"media\":[{\"type\":\"image\",\"format\":\"png\"," + soft_field +
+               "\"data\":\"" + png + "\"}]}";
+    return srv.handle_chat_request(std::move(req));
+  };
+  const auto parsed = [&](const std::string& soft_field) {
+    const std::string body =
+        "{\"media\":[{\"type\":\"image\",\"format\":\"png\"," + soft_field + "\"data\":\"" + png + "\"}]}";
+    JsonValue j;
+    std::string jerr;
+    assert(parse_json(body, j, jerr));
+    ParsedMediaRequest out;
+    int status = 200;
+    std::string perr;
+    assert(parse_media_array_json(j.get("media"), out, status, perr));
+    assert(out.target_soft_tokens.size() == 1u);
+    return out.target_soft_tokens[0];
+  };
+
+  // A tier that is not one of {70,140,280,560,1120} is refused, whichever name
+  // the caller uses for it, and a fraction is not a tier either.
+  assert(ask("\"soft_tokens\":999,").http_status == 400);
+  assert(ask("\"target_soft_tokens\":999,").http_status == 400);
+  assert(ask("\"soft_tokens\":2.5,").http_status == 400);
+  assert(ask("\"soft_tokens\":-70,").http_status == 400);
+
+  // A kept tier reaches the field the engine reads, and naming none still means
+  // the archive's own default (0). The synth arch keeps 4 soft tokens of its
+  // own, so the seat clamps both down; what is checked here is the carry.
+  assert(parsed("\"soft_tokens\":560,") == 560u);
+  assert(parsed("\"target_soft_tokens\":70,") == 70u);
+  assert(parsed("") == 0u);
+  assert(ask("\"soft_tokens\":560,").http_status == 200);
+  assert(ask("").http_status == 200);
+
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_a_caller_can_name_the_vision_tier\n");
+}
 int main(int argc, char** argv) {
   // Every run has a folder of its own: two at once would take each other's bundles away.
   const auto scratch = std::filesystem::temp_directory_path() / ("annul_nano_mm_server_test_" + std::to_string(::getpid()));
@@ -3546,6 +3604,7 @@ int main(int argc, char** argv) {
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   run("a_page_that_was_longer_once_is_read_right", test_a_page_that_was_longer_once_is_read_right);
   run("a_chat_answer_is_not_empty", test_a_chat_answer_is_not_empty);
+  run("a_caller_can_name_the_vision_tier", test_a_caller_can_name_the_vision_tier);
   std::filesystem::remove_all(scratch);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
