@@ -8,6 +8,9 @@
 
 #define ANNUL_VELLUM_PEER_NO_MAIN 1
 #include "../src/annul_vellum_peer.cpp"
+#ifdef ANNUL_WIDE_SIGNED_SCOPE
+#include "cache_seal.hpp"
+#endif
 
 #include <cassert>
 #include <csignal>
@@ -20,11 +23,9 @@
 #include <unistd.h>
 #include <vector>
 
-#if defined(ANNUL_WIDE_HTTP_LAB) && defined(ANNUL_WIDE_SIGNED_SCOPE)
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#endif
 
 namespace {
 
@@ -163,13 +164,16 @@ void fake_executor_consume_scoped_prefill(FILE* exec_in, FILE* exec_out, uint64_
 
 void test_required_tool_constrained_end_to_end(
     const kps::keel::TokenizerTable& tok,
-    const std::shared_ptr<const kps::keel::NativeInklingVocabulary>& ink_vocab) {
+    const std::shared_ptr<const kps::keel::NativeInklingVocabulary>& ink_vocab,
+    bool cut_short) {
   const std::size_t V = tok.tokens.size();
   const std::string target_output =
       "<|message_model|>read_file<|content_invoke_tool_json|>"
       "{\"name\":\"read_file\",\"args\":{\"path\":\"example.txt\"}}<|end_message|>";
   const auto target_ids = kps::keel::tokenize(tok, target_output, false, true);
   assert(!target_ids.empty());
+
+  const std::size_t steps = target_ids.size() - (cut_short ? 3 : 0);
 
   PipePair pipes;
   constexpr uint64_t req_id = 101;
@@ -183,7 +187,7 @@ void test_required_tool_constrained_end_to_end(
     const auto ctrl_ids = kps::keel::tokenize(tok, std::string(1, '\x01'), false, false);
     assert(ctrl_ids.size() == 1);
     const auto id_ctrl_byte = static_cast<std::uint32_t>(ctrl_ids[0]);
-    for (std::size_t step = 0; step < target_ids.size(); ++step) {
+    for (std::size_t step = 0; step < steps; ++step) {
       const auto want = static_cast<std::uint32_t>(target_ids[step]);
       const std::uint32_t decoy_tok =
           (step <= 10) ? ink_vocab->content_text_id : id_ctrl_byte;
@@ -193,7 +197,7 @@ void test_required_tool_constrained_end_to_end(
       write(pipes.exec_out, Kind::logits, row.data(), row.size(), req_id);
 
       const auto h = read_header_from(pipes.exec_in, req_id);
-      if (step + 1 < target_ids.size()) {
+      if (step + 1 < steps) {
         const auto sent = read_frame_from<int32_t>(pipes.exec_in, h, Kind::token, 1);
         assert(sent.size() == 1 && static_cast<std::uint64_t>(sent[0]) == target_ids[step]);
       } else {
@@ -217,7 +221,7 @@ void test_required_tool_constrained_end_to_end(
   req.tool_choice = MiniWideToolChoice::required;
   req.temperature = 0.0f;  // exact greedy
   req.reasoning_effort = "none";
-  req.draw_limit = 256;
+  req.draw_limit = cut_short ? static_cast<int>(steps) : 256;
   req.accepts_arguments = [](const std::string& name, const std::string& args) {
     return name == "read_file" && args == R"({"path":"example.txt"})";
   };
@@ -227,6 +231,10 @@ void test_required_tool_constrained_end_to_end(
   fake_exec.join();
 
   assert(parked_ok);
+  if (cut_short) {  // max_tokens came before the call was whole: that is no error, and what was read is kept
+    assert(res.finish_reason == "length" && res.tool_name.empty() && res.sampled_tokens == static_cast<int>(steps));
+    return;
+  }
   assert(res.tool_name == "read_file");
   assert(res.arguments == R"({"path":"example.txt"})");
   assert(res.finish_reason == "tool_calls");
@@ -405,7 +413,7 @@ void test_auto_mode_narration_then_lazy_tool(
   fake_exec.join();
 
   // Narration streamed cleanly and "read_file" name echo never leaked to visible text!
-  assert(streamed == "Checking.");
+  assert(streamed == "Checking." && res.text == "Checking.");
   assert(res.tool_name == "read_file");
   assert(res.arguments == R"({"path":"a.txt"})");
   assert(res.finish_reason == "tool_calls");
@@ -525,15 +533,12 @@ void test_ignore_eos_and_tape_error_propagation(
       assert(false && "expected 503 tape error exception");
     } catch (const kps::serve::borrowed::WideHttpStatusError& e) {
       caught_status = e.http_status;
-    } catch (const WideTapeError& e) {
-      caught_status = e.http_status;
     }
     fake_exec.join();
     assert(caught_status == 503);
   }
 }
 
-#if defined(ANNUL_WIDE_HTTP_LAB) && defined(ANNUL_WIDE_SIGNED_SCOPE)
 uint16_t pick_free_loopback_port() {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   assert(fd >= 0);
@@ -549,8 +554,8 @@ uint16_t pick_free_loopback_port() {
   return port;
 }
 
-std::pair<int, std::string> http_roundtrip(uint16_t port, std::string_view method,
-                                           std::string_view target, std::string_view body = {}) {
+int http_send(uint16_t port, std::string_view method, std::string_view target, std::string_view body = {},
+              std::string_view headers = {}) {
   int fd = -1;
   for (int attempt = 0; attempt < 50; ++attempt) {
     fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -566,10 +571,9 @@ std::pair<int, std::string> http_roundtrip(uint16_t port, std::string_view metho
   }
   assert(fd >= 0);
   std::string req = std::string(method) + " " + std::string(target) +
-                    " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+                    " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" + std::string(headers);
   if (!body.empty()) {
-    req += "Content-Type: application/json\r\nContent-Length: " +
-           std::to_string(body.size()) + "\r\n";
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
   }
   req += "\r\n";
   req.append(body.data(), body.size());
@@ -579,6 +583,12 @@ std::pair<int, std::string> http_roundtrip(uint16_t port, std::string_view metho
     assert(n > 0);
     off += static_cast<size_t>(n);
   }
+  return fd;
+}
+
+std::pair<int, std::string> http_roundtrip(uint16_t port, std::string_view method, std::string_view target,
+                                           std::string_view body = {}, std::string_view headers = {}) {
+  const int fd = http_send(port, method, target, body, headers);
   std::string raw;
   char buf[4096];
   while (true) {
@@ -595,139 +605,267 @@ std::pair<int, std::string> http_roundtrip(uint16_t port, std::string_view metho
   return {status, raw.substr(sep + 4)};
 }
 
-void test_http_edge_routes_and_aliases() {
-  std::vector<uint8_t> secret(32, 0x42);
-  auto verifier = std::make_shared<kps::serve::VellumHopVerifier>(
-      "inkwell-test-aud",
-      std::vector<kps::serve::VellumHopKey>{{"kid0", std::move(secret)}});
-
-  kps::serve::borrowed::WideSeatProps seat_props;
-  seat_props.n_ctx = 499968;
-  seat_props.n_vocab = 200058;
-  seat_props.model_path = "synthetic-recut-t2d.gguf";
-  seat_props.chat_template = "{# synthetic jinja #}";
-  seat_props.chat_template_sha256 =
-      "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc";
-  seat_props.speculative = true;
-  kps::serve::borrowed::set_wide_seat_props(std::move(seat_props));
-
-  std::atomic<bool> force_503{false};
-  std::atomic<bool> force_over_ctx_400{false};
-  std::atomic<bool> emit_reasoning_flag{false};
-  auto run_once = [&](MiniWideToolInput input, uint64_t, WideCachePlacement,
-                      const std::function<bool()>&,
-                      const std::function<bool()>&) -> MiniWideToolResult {
-    if (force_503.load()) {
-      throw kps::serve::borrowed::WideHttpStatusError(503, "active pool exhausted");
-    }
-    if (force_over_ctx_400.load()) {
-      throw kps::serve::borrowed::WideHttpStatusError(
-          400, "rendered tool prompt exceeds the admitted wide context after decode reserve");
-    }
-    const auto& ext = kps::serve::borrowed::current_wide_turn_extras();
-    std::string rc;
-    if (emit_reasoning_flag.load()) {
-      rc = "Think step.";
-      if (input.stream && ext.emit_reasoning) {
-        assert(ext.emit_reasoning("Think step."));
-      }
-      if (input.stream && input.emit_text) {
-        assert(input.emit_text("ok"));
-      }
-    }
-    kps::serve::borrowed::record_wide_turn_timings(/*draft_n=*/4u, /*draft_n_accepted=*/3u,
-                                                   /*decode_seconds=*/0.1, rc);
-    std::string reply = ext.raw_completion ? ("raw:" + ext.raw_prompt)
-                                           : (ext.ignore_eos ? "noeos" : "ok");
-    return {{}, 16u, 5u, 0.02, 0.12, 0u, {}, std::move(reply),
-            ext.ignore_eos ? "length" : "stop"};
-  };
-
-  for (unsigned lanes : {1u, 4u}) {
-    const uint16_t port = pick_free_loopback_port();
-    std::thread server([&] {
-      const int rc = kps::serve::borrowed::serve_mini_wide_tool_lab(
-          port, lanes, /*request_limit=*/0, run_once, "", verifier,
-          "inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0", /*draw_budget=*/256,
-          "127.0.0.1");
+// The HTTP side with `run` in the executor's place.
+struct HttpSide {
+  uint16_t port{pick_free_loopback_port()};
+  std::thread server;
+  HttpSide(unsigned lanes, kps::serve::borrowed::MiniWideToolRun run,
+           std::shared_ptr<kps::serve::VellumHopVerifier> seals = {}) {
+    kps::serve::borrowed::WideSeatProps props;
+    props.n_ctx = 36864;
+    props.model_path = "synthetic.gguf";
+    props.chat_template_sha256 = "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc";
+    props.speculative = true;
+    props.tokenize = [](std::string_view text, bool) { return std::vector<int32_t>(text.size(), 7); };
+    server = std::thread([this, lanes, run = std::move(run), props, seals] {
+      const int rc = kps::serve::borrowed::serve_mini_wide_http(port, lanes, run, seals, "test-model",
+                                                               /*draw_budget=*/256, props);
       assert(rc == 0);
     });
-
-    const auto [hs, hb] = http_roundtrip(port, "GET", "/health");
-    assert(hs == 200 && hb.find("\"status\":\"listening\"") != std::string::npos);
-
-    const auto [ps, pb] = http_roundtrip(port, "GET", "/props");
-    assert(ps == 200);
-    assert(pb.find("\"total_slots\":" + std::to_string(lanes)) != std::string::npos);
-    assert(pb.find("\"n_ctx\":499968") != std::string::npos);
-    assert(pb.find("53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc") !=
-           std::string::npos);
-
-    const auto [ss, sb] = http_roundtrip(port, "GET", "/slots");
-    assert(ss == 200 && sb.find("\"n_ctx\":499968") != std::string::npos);
-
-    const auto [ms, mb] = http_roundtrip(port, "GET", "/v1/models");
-    assert(ms == 200 &&
-           mb.find("inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0") != std::string::npos &&
-           mb.find("inkwell-small2-mixa-bearer01-serve-annul-v6-node0") != std::string::npos);
-
-    if (lanes == 1u) {
-      // Legacy wire alias, recut-t2d alias, omitted model, ignore_eos, timings, /completion, 503:
-      const auto [c1s, c1b] = http_roundtrip(
-          port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-bearer01-serve-annul-v6-node0","messages":[{"role":"user","content":"hi"}]})");
-      assert(c1s == 200 && c1b.find("\"predicted_n\":5") != std::string::npos &&
-             c1b.find("\"draft_n\":4") != std::string::npos &&
-             c1b.find("\"draft_n_accepted\":3") != std::string::npos &&
-             c1b.find("\"predicted_per_second\":50.0") != std::string::npos &&
-             c1b.find("\"prompt_per_second\":800.0") != std::string::npos);
-
-      const auto [c2s, c2b] = http_roundtrip(
-          port, "POST", "/v1/chat/completions",
-          R"({"ignore_eos":true,"messages":[{"role":"user","content":"omitted model"}]})");
-      assert(c2s == 200 && c2b.find("\"noeos\"") != std::string::npos &&
-             c2b.find("\"length\"") != std::string::npos);
-
-      const auto [r1s, r1b] = http_roundtrip(
-          port, "POST", "/completion",
-          R"({"prompt":"1+1=","n_predict":8,"temperature":0.0})");
-      assert(r1s == 200 && r1b.find("\"raw:1+1=\"") != std::string::npos &&
-             r1b.find("\"draft_n\":4") != std::string::npos);
-
-      emit_reasoning_flag.store(true);
-      const auto [rc1s, rc1b] = http_roundtrip(
-          port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","messages":[{"role":"user","content":"think"}]})");
-      assert(rc1s == 200 && rc1b.find("\"reasoning_content\":\"Think step.\"") != std::string::npos &&
-             rc1b.find("\"content\":\"ok\"") != std::string::npos);
-
-      const auto [rcs, rcb] = http_roundtrip(
-          port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","stream":true,"messages":[{"role":"user","content":"stream think"}]})");
-      assert(rcs == 200 && rcb.find("\"reasoning_content\":\"Think step.\"") != std::string::npos &&
-             rcb.find("\"content\":\"ok\"") != std::string::npos);
-      emit_reasoning_flag.store(false);
-
-      force_503.store(true);
-      const auto [es, eb] = http_roundtrip(
-          port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","messages":[{"role":"user","content":"busy"}]})");
-      assert(es == 503 && eb.find("active pool exhausted") != std::string::npos);
-      force_503.store(false);
-
-      force_over_ctx_400.store(true);
-      const auto [ocs, ocb] = http_roundtrip(
-          port, "POST", "/v1/chat/completions",
-          R"({"model":"inkwell-small2-mixa-recut-t2d-serve-annul-v6-node0","messages":[{"role":"user","content":"too long"}]})");
-      assert(ocs == 400 && ocb.find("admitted wide context") != std::string::npos);
-      force_over_ctx_400.store(false);
-    }
-
+    assert(get("/health").first == 200);
+  }
+  ~HttpSide() {
     std::raise(SIGTERM);
     server.join();
   }
+  std::pair<int, std::string> get(std::string_view target) const { return http_roundtrip(port, "GET", target); }
+  std::pair<int, std::string> chat(const std::string& fields, std::string_view headers = {}) const {
+    return http_roundtrip(port, "POST", "/v1/chat/completions",
+                          R"({"messages":[{"role":"user","content":"hi"}])" + fields + "}", headers);
+  }
+};
+
+bool has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
+
+template <class Ready>
+void until(Ready ready) {
+  for (int i = 0; i < 500 && !ready(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  assert(ready());
+}
+
+constexpr const char* kReadFile =
+    R"(,"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])";
+
+void test_http_routes_and_answers() {
+  namespace wide = kps::serve::borrowed;
+  MiniWideToolInput seen;
+  std::string before_call;
+  std::function<void(const MiniWideToolInput&)> act;
+  const HttpSide http(1, [&](MiniWideToolInput in, uint64_t, WideCachePlacement, const std::function<bool()>&,
+                             const std::function<bool()>&) -> MiniWideToolResult {
+    const auto& extras = wide::wide_turn_extras();
+    wide::record_wide_turn_timings(4, 3, /*decode_seconds=*/0.1);
+    if (act) act(in);
+    seen = in;
+    if (in.tool_choice == MiniWideToolChoice::required) {
+      assert(in.accepts_arguments("read_file", R"({"path":"a"})") && !in.accepts_arguments("read_file", "{}") &&
+             !in.accepts_arguments("other", R"({"path":"a"})"));
+      return {R"({"path":"a"})", 16, 5, 0.02, 0.12, 0, "read_file", before_call};
+    }
+    return {{}, 16, 5, 0.02, 0.12, 0, {}, extras.raw_completion ? "raw:" + extras.raw_prompt : "ok",
+            extras.ignore_eos ? "length" : "stop"};
+  });
+
+  const auto [ps, pb] = http.get("/props");
+  assert(ps == 200 && has(pb, "\"total_slots\":1") && has(pb, "\"n_ctx\":36864") &&
+         has(pb, "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"));
+  assert(has(http.get("/slots").second, "\"n_ctx\":36864") && has(http.get("/v1/models").second, "\"test-model\""));
+  const auto [ts, tb] = http_roundtrip(http.port, "POST", "/tokenize", R"({"content":"abc"})");
+  assert(ts == 200 && has(tb, "\"tokens\":[7,7,7]"));
+  assert(http_roundtrip(http.port, "POST", "/tokenize", R"({"text":"abc"})").first == 400);
+
+  // An answer in one piece, and what is taken over from the request.
+  const auto [cs, cb] = http.chat(R"(,"seed":5,"top_k":9,"max_tokens":8,"reasoning_effort":0.5)");
+  assert(cs == 200 && has(cb, "\"content\":\"ok\"") && has(cb, "\"predicted_n\":5") && has(cb, "\"draft_n\":4") &&
+         has(cb, "\"draft_n_accepted\":3") && has(cb, "\"predicted_per_second\":50.0") &&
+         has(cb, "\"prompt_per_second\":800.0") && has(cb, "\"total_tokens\":21"));
+  assert(seen.seed == 5 && seen.top_k == 9 && seen.draw_limit == 8 && seen.numeric_reasoning_effort == 0.5 &&
+         seen.temperature == 0.85f && seen.min_p == 0.05f && seen.tool_choice == MiniWideToolChoice::none);
+  assert(http.chat(R"(,"max_tokens":100000)").first == 200 && seen.draw_limit == 256);
+  assert(http.chat(R"(,"reasoning_effort":0)").first == 200 && seen.reasoning_effort == "none");
+  assert(has(http.chat(R"(,"ignore_eos":true)").second, "\"finish_reason\":\"length\""));
+  assert(http.chat(kReadFile).first == 200 && seen.tool_choice == MiniWideToolChoice::automatic);
+  const auto required = std::string(kReadFile) + R"(,"tool_choice":"required")";
+  const auto [ks, kb] = http.chat(required);
+  assert(ks == 200 && has(kb, "\"content\":null") && has(kb, R"("name":"read_file","arguments":"{\"path\":\"a\"}")") &&
+         has(kb, "\"finish_reason\":\"tool_calls\""));
+  before_call = "I look.";
+  assert(has(http.chat(required).second, "\"content\":\"I look.\"") && has(http.chat(required + R"(,"stream":true)").second, "\"content\":\"I look.\""));
+  before_call.clear();
+  const auto [rs, rb] = http_roundtrip(http.port, "POST", "/completion", R"({"prompt":"1+1=","n_predict":8})");
+  assert(rs == 200 && has(rb, "\"text\":\"raw:1+1=\"") && has(rb, "\"object\":\"text_completion\""));
+
+  // The same as events: thoughts, words, the call, the end; a character is never cut in two.
+  act = [&](const MiniWideToolInput& in) {
+    wide::record_wide_turn_timings(0, 0, 0.1, "Think step.");
+    if (!wide::wide_turn_extras().emit_reasoning) return;
+    if (in.tool_choice == MiniWideToolChoice::required) return;
+    assert(wide::wide_turn_extras().emit_reasoning("Think step."));
+    assert(in.emit_text("o\xF0\x9F") && in.emit_text("\x98\x80k"));
+  };
+  assert(has(http.chat("").second, "\"reasoning_content\":\"Think step.\""));
+  const auto [es, eb] = http.chat(R"(,"stream":true)");
+  assert(es == 200 && has(eb, R"("delta":{"role":"assistant","reasoning_content":"Think step."})") &&
+         has(eb, R"("delta":{"content":"o"})") && has(eb, "\"delta\":{\"content\":\"\xF0\x9F\x98\x80k\"}") &&
+         has(eb, "\"cached_tokens\":0") && has(eb, "data: [DONE]\n\n"));
+  const auto [fs, fb] = http.chat(required + R"(,"stream":true)");
+  assert(fs == 200 && has(fb, R"("delta":{"role":"assistant","reasoning_content":"Think step."})") &&
+         has(fb, R"("tool_calls":[{"index":0,"id":"call_)") && has(fb, "\"finish_reason\":\"tool_calls\""));
+
+  act = [](const MiniWideToolInput&) { wide::record_wide_turn_timings(0, 0, 0.1, "Think \xF0\x9F"); };  // cut off inside a character
+  assert(has(http.chat("").second, "\"reasoning_content\":\"Think \"") && has(http.chat(R"(,"stream":true)").second, "\"reasoning_content\":\"Think \""));
+
+  // A turn that fails says so with its status. What another error said stays here.
+  act = [](const MiniWideToolInput&) { throw wide::WideHttpStatusError(400, "prompt exceeds the context"); };
+  const auto [os, ob] = http.chat("");
+  assert(os == 400 && has(ob, "prompt exceeds the context"));
+  assert(has(http.chat(R"(,"stream":true)").second, "prompt exceeds the context"));
+  act = [](const MiniWideToolInput&) { throw std::runtime_error("words of the caller"); };
+  const auto [xs, xb] = http.chat("");
+  assert(xs == 500 && !has(xb, "words of the caller"));
+  const auto [ys, yb] = http.chat(R"(,"stream":true)");
+  assert(ys == 200 && has(yb, "\"error\"") && !has(yb, "words of the caller") && !has(yb, "[DONE]"));
+
+  // What it cannot do, it names.
+  for (const auto& [field, name] : std::vector<std::pair<std::string, std::string>>{
+           {R"(,"stop":"x")", "stop"}, {R"(,"id_slot":0)", "id_slot"}, {R"(,"dry_multiplier":0.5)", "dry_multiplier"},
+           {R"(,"temperature":"hot")", "temperature"},
+           {R"(,"reasoning_effort":1.0)", "reasoning_effort"}, {R"(,"reasoning_effort":"banana")", "banana"},
+           {R"(,"tool_choice":"required")", "tool_choice"}}) {
+    const auto [status, body] = http.chat(field);
+    assert(status == 400 && has(body, name));
+  }
+  const auto [is, ib] = http_roundtrip(http.port, "POST", "/v1/chat/completions",
+      R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}},{"type":"text","text":"?"}]}]})");
+  assert(is == 400 && has(ib, "image"));
+}
+
+// Which call may go on in which lane's page: the scope says it, and `park` whether anything is kept at all.
+void test_http_keeps_a_page_for_its_owner_only() {
+  WideCachePlacement at;
+  bool fail = false;
+  const HttpSide http(6, [&](MiniWideToolInput, uint64_t, WideCachePlacement placement, const std::function<bool()>&,
+                             const std::function<bool()>&) -> MiniWideToolResult {
+    at = placement;
+    if (fail) throw std::runtime_error("no");
+    return {{}, 16, 5, 0.02, 0.12, 0, {}, "ok", "stop"};
+  });
+  const auto placed = [&](const std::string& fields, std::string_view headers = {}) {
+    assert(http.chat(fields, headers).first == 200);
+    return at;
+  };
+  const auto hers = placed(R"(,"scope_key":"her")");
+  assert(hers.park && placed(R"(,"scope_key":"her")") == hers);
+  const auto his = placed(R"(,"scope_key":"his")");
+  assert(his.park && his.scope != hers.scope && his.lane != hers.lane);
+  const auto nobodys = placed("");
+  assert(nobodys.park && nobodys.scope != hers.scope && nobodys.scope != his.scope && placed("") == nobodys);
+
+  assert(http.chat(R"(,"scope_key":"her","reasoning_effort":"banana")").first == 400);  // a wrong request costs no page
+  assert(placed(R"(,"scope_key":"her")") == hers);
+
+  const char* header = "X-Annul-Cache-Namespace: her\r\n";  // anyone can send it, and nobody checked it
+  assert(!placed("", header).park);
+  assert(placed(R"(,"scope_key":"her")", header) == hers);
+  assert(!placed(R"(,"scope_key":"her","cache_prompt":false)").park);
+  assert(placed(R"(,"scope_key":"her")") == hers);
+
+  // One owner, two agents with the same instructions: two pages. The same talk with its last message edited: one.
+  const auto agent = [&](const std::string& first, const std::string& last) {
+    const std::string body = R"({"scope_key":"agents","messages":[{"role":"system","content":")" + std::string(6000, 'S') +
+        R"("},{"role":"user","content":")" + first + R"("},{"role":"assistant","content":"Yes."},{"role":"user","content":")" + last + R"("}]})";
+    assert(http_roundtrip(http.port, "POST", "/v1/chat/completions", body).first == 200);
+    return at;
+  };
+  const auto river = agent("river", "one"), lamp = agent("lamp", "one");
+  assert(river.park && lamp.park && river.lane != lamp.lane);
+  assert(agent("river", "two") == river && agent("lamp", "two") == lamp);
+  assert(placed(R"(,"scope_key":"her")").park);
+  const auto hers_again = at;
+
+  fail = true;
+  assert(http.chat(R"(,"scope_key":"her")").first == 500 && at == hers_again);
+  fail = false;
+  assert(placed(R"(,"scope_key":"her")").scope != hers_again.scope);  // what a broken turn left is nobody's
+}
+
+#ifdef ANNUL_WIDE_SIGNED_SCOPE
+// A seal holds once. A call refused because all lanes are busy has not used it up.
+void test_http_a_seal_outlives_a_refusal() {
+  WideCachePlacement at;
+  std::atomic<bool> hold{false}, running{false};
+  const HttpSide http(1, [&](MiniWideToolInput, uint64_t, WideCachePlacement placement, const std::function<bool()>&,
+                             const std::function<bool()>&) -> MiniWideToolResult {
+    at = placement;
+    running = true;
+    while (hold) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return {{}, 16, 5, 0.02, 0.12, 0, {}, "ok", "stop"};
+  }, cache_seal::checker());
+  const std::string body = R"({"messages":[{"role":"user","content":"hi"}]})";
+  const auto sealed = [&](char nonce) {
+    return "X-Annul-Cache-Namespace: " + cache_seal::seal(cache_seal::fields(body, nonce, 'a', static_cast<uint64_t>(std::time(nullptr)))) + "\r\n";
+  };
+  const auto first = sealed('1');
+  assert(http.chat("", first).first == 200 && at.park);
+  const auto kept = at;
+  assert(http.chat("", first).first == 200 && !at.park);  // sent once more: it says nothing now
+  assert(http.chat("", sealed('2')).first == 200 && at.park && at.scope != kept.scope);
+
+  hold = true, running = false;
+  const auto scope = at.scope;
+  std::thread other([&] { assert(http.chat("", sealed('3')).first == 200); });
+  until([&] { return running.load(); });
+  const auto waits = sealed('4');
+  assert(http.chat("", waits).first == 503);
+  hold = false;
+  other.join();
+  assert(http.chat("", waits).first == 200 && at.park && at.scope == scope);
 }
 #endif
+
+void test_http_lanes_are_given_back() {
+  std::atomic<int> running{0}, ended{0};
+  std::atomic<bool> hold{true};
+  const HttpSide http(2, [&](MiniWideToolInput in, uint64_t, WideCachePlacement, const std::function<bool()>& gone,
+                             const std::function<bool()>&) -> MiniWideToolResult {
+    ++running;
+    struct End { std::atomic<int>& n; ~End() { ++n; } } end{ended};
+    if (in.draw_limit == 7) {  // a long answer to a reader who does not read
+      for (int i = 0; i < 4000; ++i) assert(in.emit_text(std::string(1000, 'x')));
+    } else {
+      while (hold && !(gone && gone())) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      if (gone && gone()) throw std::runtime_error("the caller left");
+    }
+    return {{}, 16, 5, 0.02, 0.12, 0, {}, "ok", "stop"};
+  });
+  const auto ask = [&](const char* fields) {
+    return http_send(http.port, "POST", "/v1/chat/completions",
+                     R"({"messages":[{"role":"user","content":"hi"}],"stream":true)" + std::string(fields) + "}");
+  };
+  const int asleep = ask(R"(,"max_tokens":7)");
+  until([&] { return ended == 1; });  // the turn is through though nobody has read a word
+  const int left = ask(""), stays = ask("");
+  until([&] { return running == 3; });
+  assert(has(http.get("/slots").second, "\"is_processing\":true"));
+  const auto [bs, bb] = http.chat("");
+  assert(bs == 503 && has(bb, "all 2 lanes are busy"));
+  ::close(left);
+  until([&] { return ended == 2; });
+  hold = false;
+  until([&] { return ended == 3; });
+  until([&] { return !has(http.get("/slots").second, "\"is_processing\":true"); });
+  assert(http.chat("").first == 200);
+  std::vector<int> sleepers;
+  for (int i = 0; i < 10; ++i) {  // more of them than lanes: she still answers everybody else
+    const int done = ended;
+    sleepers.push_back(ask(R"(,"max_tokens":7)"));
+    until([&] { return ended == done + 1; });
+  }
+  assert(http.get("/health").first == 200 && http.chat("").first == 200);
+  for (const int fd : sleepers) ::close(fd);
+  ::close(stays);
+  ::close(asleep);
+}
 
 void test_reasoning_content_and_dynamic_500k_budget(
     const kps::keel::TokenizerTable& tok,
@@ -824,8 +962,6 @@ void test_reasoning_content_and_dynamic_500k_budget(
       (void)generate_turn(ctx, std::move(req), false, 407, {}, [] { return true; });
     } catch (const kps::serve::borrowed::WideHttpStatusError& e) {
       caught_status = e.http_status;
-    } catch (const WideTapeError& e) {
-      caught_status = e.http_status;
     }
     assert(caught_status == 400);
   }
@@ -912,17 +1048,19 @@ int main() {
   const auto ink_vocab = std::make_shared<const kps::keel::NativeInklingVocabulary>(
       kps::keel::build_inkling_constraint_vocabulary(tok));
 
-  test_required_tool_constrained_end_to_end(tok, ink_vocab);
+  test_required_tool_constrained_end_to_end(tok, ink_vocab, /*cut_short=*/false);
+  test_required_tool_constrained_end_to_end(tok, ink_vocab, /*cut_short=*/true);
   test_streaming_text_speculative_and_zero_reasoning_budget(tok, ink_vocab);
   test_auto_mode_narration_then_lazy_tool(tok, ink_vocab);
   test_ignore_eos_and_tape_error_propagation(tok, ink_vocab);
   test_reasoning_content_and_dynamic_500k_budget(tok, ink_vocab);
   test_c2_cohort_breaks_ping_pong_and_fast_exit();
-#if defined(ANNUL_WIDE_HTTP_LAB) && defined(ANNUL_WIDE_SIGNED_SCOPE)
-  test_http_edge_routes_and_aliases();
-  std::cout << "ANNUL_VELLUM_PEER_SMOKE_PASS all=7\n";
-#else
-  std::cout << "ANNUL_VELLUM_PEER_SMOKE_PASS all=6\n";
+  test_http_routes_and_answers();
+  test_http_keeps_a_page_for_its_owner_only();
+  test_http_lanes_are_given_back();
+#ifdef ANNUL_WIDE_SIGNED_SCOPE
+  test_http_a_seal_outlives_a_refusal();
 #endif
+  std::cout << "ANNUL_VELLUM_PEER_SMOKE_PASS all=9\n";
   return 0;
 }

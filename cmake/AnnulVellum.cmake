@@ -158,7 +158,7 @@ if(NOT TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/h
       list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/${_extra_src}")
     endif()
   endforeach()
-  if(ANNUL_ENABLE_CACHE_AUTH AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
+  if(ANNUL_ENABLE_CACHE_AUTH)
     list(APPEND _annul_http_srcs "${ANNUL_REPO_ROOT}/serve/src/vellum_hop_identity.cpp")
   endif()
   add_library(annul_serve_vellum_http STATIC ${_annul_http_srcs})
@@ -182,28 +182,19 @@ if(ANNUL_BUILD_VELLUM_PEER
    AND NOT TARGET annul_vellum_peer
    AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp"
    AND EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.hpp")
-  set(_annul_peer_srcs "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp")
-  if(EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
-    list(APPEND _annul_peer_srcs "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
-  endif()
-  add_executable(annul_vellum_peer ${_annul_peer_srcs})
+  add_executable(annul_vellum_peer
+    "${ANNUL_REPO_ROOT}/serve/src/annul_vellum_peer.cpp"
+    "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
   target_include_directories(annul_vellum_peer
     PRIVATE
       "${ANNUL_REPO_ROOT}/serve/include"
       "${ANNUL_WIDE_HEADERS_DIR}")
   target_link_libraries(annul_vellum_peer
     PRIVATE
+      annul_serve_vellum_http
       annul_keel_vellum
       Threads::Threads
       PCRE2::8BIT)
-  if(TARGET annul_serve_vellum_http AND EXISTS "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
-    target_link_libraries(annul_vellum_peer PRIVATE annul_serve_vellum_http)
-    target_compile_definitions(annul_vellum_peer PRIVATE ANNUL_WIDE_HTTP_LAB=1)
-  endif()
-  if(ANNUL_ENABLE_CACHE_AUTH)
-    target_link_libraries(annul_vellum_peer PRIVATE OpenSSL::Crypto)
-    target_compile_definitions(annul_vellum_peer PRIVATE ANNUL_WIDE_SIGNED_SCOPE=1)
-  endif()
   annul_apply_common_flags(annul_vellum_peer)
 endif()
 
@@ -611,6 +602,11 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_wide_admission_test
       "serve/tests/wide_admission_test.cpp"
       annul_serve_vellum_http)
+    if(ANNUL_ENABLE_CACHE_AUTH)
+      annul_add_vellum_test(annul_vellum_hop_identity_test
+        "serve/tests/vellum_hop_identity_test.cpp"
+        annul_serve_vellum_http)
+    endif()
     annul_add_vellum_test(annul_peer_reset_watch_test
       "serve/tests/peer_reset_watch_test.cpp"
       annul_serve_vellum_http)
@@ -651,13 +647,14 @@ if(ANNUL_BUILD_TESTS)
     if(EXISTS "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp"
        AND NOT TARGET annul_vellum_peer_smoke_test)
       add_executable(annul_vellum_peer_smoke_test
-        "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp")
+        "${ANNUL_REPO_ROOT}/serve/tests/annul_vellum_peer_smoke_test.cpp"
+        "${ANNUL_WIDE_HEADERS_DIR}/mini_wide_http_once.cpp")
       target_include_directories(annul_vellum_peer_smoke_test
         PRIVATE
           "${ANNUL_REPO_ROOT}/serve/include"
           "${ANNUL_WIDE_HEADERS_DIR}")
       target_link_libraries(annul_vellum_peer_smoke_test
-        PRIVATE annul_keel_vellum Threads::Threads)
+        PRIVATE annul_serve_vellum_http annul_keel_vellum Threads::Threads)
       annul_apply_common_flags(annul_vellum_peer_smoke_test)
       if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(annul_vellum_peer_smoke_test PRIVATE -UNDEBUG)

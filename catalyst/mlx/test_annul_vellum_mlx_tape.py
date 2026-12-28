@@ -375,7 +375,7 @@ def test_live_2process_peer_integration(tmp_dir: Path, peer_bin: Path) -> None:
     tool_seq = [ids["message_model"], ids["read_file"], ids["invoke_tool_json"], ids["tool_json"], ids["end_message"], ids["end_sampling"]]
 
     serve_script = THIS_DIR / "annul_vellum_mlx_serve.py"
-    proc = subprocess.Popen(
+    start = lambda: subprocess.Popen(  # noqa: E731
         [
             sys.executable,
             str(serve_script),
@@ -394,25 +394,22 @@ def test_live_2process_peer_integration(tmp_dir: Path, peer_bin: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+    base = f"http://127.0.0.1:{port}"
 
-    try:
-        base = f"http://127.0.0.1:{port}"
+    def wait_healthy() -> None:
         deadline = time.monotonic() + 15.0
-        healthy = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
+        while time.monotonic() < deadline and proc.poll() is None:
             try:
                 status, payload = _http_json(f"{base}/health")
-                if status == 200 and (
-                    payload.get("ok") is True
-                    or payload.get("status") in ("ok", "listening")
-                ):
-                    healthy = True
-                    break
+                if status == 200 and (payload.get("ok") is True or payload.get("status") in ("ok", "listening")):
+                    return
             except Exception:
                 time.sleep(0.1)
-        require(healthy, "supervisor failed to reach HTTP 200 /health")
+        require(False, "supervisor failed to reach HTTP 200 /health")
+
+    proc = start()
+    try:
+        wait_healthy()
 
         # 1. GET /v1/models and GET /slots
         st, models = _http_json(f"{base}/v1/models")
@@ -491,12 +488,38 @@ def test_live_2process_peer_integration(tmp_dir: Path, peer_bin: Path) -> None:
         require(json.loads(tc["function"]["arguments"]) == {"path": "README.md"},
                 f"unexpected tool args: {tc}")
 
-        # 5. Clean SIGTERM drain
+        # 5. A second turn goes on from the kept first one, for its owner only
+        def cached(owner: str, more: list[dict[str, str]]) -> int:
+            st, r = _http_json(
+                f"{base}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Tell me about the river. " * 8}, *more],
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "scope_key": owner,
+                },
+            )
+            require(st == 200, f"turn status={st}")
+            return int(r["usage"]["prompt_tokens_details"]["cached_tokens"])
+
+        more = [{"role": "assistant", "content": "Hello MLX!"}, {"role": "user", "content": "And the lamp?"}]
+        require(cached("his", []) == 0, "a first turn cannot have been kept")
+        require(cached("hers", more) == 0, "she was given his page")
+        require(cached("his", more) > 0, "his first turn was not kept")
+
+        # 6. Clean SIGTERM drain
         proc.send_signal(signal.SIGTERM)
         _out, err = proc.communicate(timeout=15.0)
         require(proc.returncode == 0, f"supervisor exited rc={proc.returncode}\n{err}")
         require("ANNUL_MLX_SUPERVISOR_DRAINED status=[0, 0]" in err, f"missing clean drain:\n{err}")
-        print("PASS live_2process_peer_integration (/health, /v1/models, buffered+SSE text, required tool, SIGTERM drain)")
+
+        # 7. Without its model the whole server ends, instead of answering with errors
+        proc = start()
+        wait_healthy()
+        subprocess.run(["pkill", "-KILL", "-P", str(proc.pid), "-f", "annul_vellum_mlx_executor"], check=True)
+        _out, err = proc.communicate(timeout=15.0)
+        require(proc.returncode != 0 and "ANNUL_MLX_EXECUTOR_GONE" in err, f"outlived its model:\n{err}")
+        print("PASS live_2process_peer_integration (health, models, text, SSE, required tool, kept turn, drain, dead model)")
     finally:
         if proc.poll() is None:
             proc.terminate()

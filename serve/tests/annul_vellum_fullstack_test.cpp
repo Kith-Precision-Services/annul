@@ -1795,12 +1795,8 @@ void test_inkwell_multi_prefill_503_sibling_isolation() {
     try {
       fn();
       return 200;
-    } catch (const peer::WideTapeError& e) {
-      return e.http_status;
-#ifdef ANNUL_WIDE_HTTP_LAB
     } catch (const kps::serve::borrowed::WideHttpStatusError& e) {
       return e.http_status;
-#endif
     } catch (...) {
       return -1;
     }
