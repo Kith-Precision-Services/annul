@@ -1963,7 +1963,10 @@ class MuseToolConstraint {
     if (state_ == State::InAtemName) {
       return has_name_trie() && atem_tries_[static_cast<size_t>(current_tag_)].step(trie_node_, id) < 0;
     }
-    if (mode_ == ToolChoiceMode::Required && (current_tag_ == kTagSelf || (current_tag_ == kTagCommentary && !had_tool_call_))) return ends_turn(id);
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagSelf) return ends_turn(id);
+    if (mode_ == ToolChoiceMode::Required && current_tag_ == kTagCommentary && !had_tool_call_) {
+      return ends_turn(id) || (body_tokens_ == 0 && id == special_.eom_id);  // nor one empty word after another
+    }
     if (current_tag_ < 0) return false;
     if (body_tokens_ == 0) return ends_turn(id) || id == special_.eom_id;
     return !parallel_tool_calls_ && id == special_.eom_id;
@@ -2019,6 +2022,8 @@ class MuseToolConstraint {
           trie_node_ = 0;
         }
       }
+    } else if (!ends_turn(tid)) {
+      ++body_tokens_;
     }
   }
 
@@ -3933,8 +3938,12 @@ struct MuseJob {
   bool async_emit = false;
   bool prefilling = false;
   kps::keel::MuseGlimmerEngine::ChunkedPrefillState prefill_st{};
-  std::atomic<int32_t> read_toks{0};  // of the prompt, for the stream to say
-  void note_read() noexcept { read_toks.store(static_cast<int32_t>(ptoks.size()) - (prefill_st.total_new - prefill_st.off), std::memory_order_relaxed); }
+  std::atomic<int32_t> read_toks{0}, page_toks{0};  // read, of how many: for the stream, which may not look at ptoks
+  void note_read() noexcept {
+    const auto all = static_cast<int32_t>(ptoks.size());
+    page_toks.store(all, std::memory_order_relaxed);
+    read_toks.store(all - (prefill_st.total_new - prefill_st.off), std::memory_order_relaxed);
+  }
 
   // Shared completion / streaming synchronization between scheduler thread and HTTP worker.
   std::mutex mu;
@@ -3970,6 +3979,7 @@ struct MuseJob {
         need_logits(need_sample || tool_constraint.active()),
         constraint(std::move(tool_constraint)) {
     history = ptoks;
+    page_toks.store(static_cast<int32_t>(ptoks.size()), std::memory_order_relaxed);
     ngram_state.owner = kps::serve::NgramMapPool::owner_key(req.scope_key);
     entropy_gate.enabled = solospec_entropy_gate;
     prompt_index_used = ink_prompt_reuse;
@@ -4193,7 +4203,7 @@ class MuseJobSseStream final : public kps::serve::ChatPathResult::Stream {
     while (job_->sse_queue.empty() && !job_->finished && !job_->is_cancelled()) {
       job_->cv.wait_for(lk, std::chrono::milliseconds(50));
       if (alive_.count() > 0 && job_->sse_queue.empty() && !job_->finished && std::chrono::steady_clock::now() - said_ >= alive_) {
-        const auto all = job_->ptoks.size(), read = std::min<size_t>(all, static_cast<size_t>(std::max(0, job_->read_toks.load(std::memory_order_relaxed))));
+        const int32_t all = job_->page_toks.load(std::memory_order_relaxed), read = std::clamp(job_->read_toks.load(std::memory_order_relaxed), 0, all);
         *sse_event = read < all ? ": reading " + std::to_string(read) + " of " + std::to_string(all) + " tokens\n\n" : ": writing\n\n";
         said_ = std::chrono::steady_clock::now();
         return !job_->is_cancelled();

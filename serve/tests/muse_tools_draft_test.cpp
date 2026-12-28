@@ -125,7 +125,8 @@ void test_a_drafted_word_is_judged_as_the_mask_would() {
     Rule r(R"("tool_choice":"required",)");
     const std::string next = thinks ? "<|start|>assistant to=" : " to=";
     if (thinks) assert(r.draft(" to=self<|message|>") && r.draft(word) && r.draft(eom));
-    assert(r.draft(next + "commentary<|message|>") && r.draft(word));
+    assert(r.draft(next + "commentary<|message|>") && !r.draft(eom) && r.sample(eom) != eom);  // an empty word is none
+    assert(r.draft(word));
     assert(!r.draft(eot) && r.sample(eot) != eot && r.draft(eom));  // which may not end the turn either
     assert(!r.draft(eot) && r.draft("<|start|>assistant to=read_file<|message|>") && r.draft(word) && r.draft(eot));
   }
