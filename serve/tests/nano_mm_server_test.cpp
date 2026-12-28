@@ -3464,6 +3464,61 @@ void test_a_page_that_was_longer_once_is_read_right() {
   std::printf("[PASS] test_a_page_that_was_longer_once_is_read_right\n");
 }
 
+// A chat caller gets words back, with or without the logits readout: prefill
+// always computes logits, so fwd.argmax_token is a real token and generation
+// never silently returns an empty answer with completion_tokens 0.
+void test_a_chat_answer_is_not_empty() {
+  const auto dir = std::filesystem::temp_directory_path() / "annul_nano_chat_answers_test";
+  write_synth_mm_bundle(dir, make_synth_mm_arch());
+  NanoMmServerConfig cfg;
+  cfg.model_path = dir.string();
+  cfg.model_alias = "kith-nano-v3-synth";
+  cfg.device = RequestedDevice::Cpu;
+  cfg.max_slots = 2;
+  cfg.max_ctx = 512;
+  cfg.default_loop_passes = 1;
+  NanoMmServer srv(cfg);
+  std::string err;
+  assert(srv.init(err));
+
+  const auto ask = [&](const std::string& body) {
+    HttpRequest req;
+    req.method = "POST";
+    req.target = "/v1/chat/completions";
+    req.body = body;
+    const auto r = srv.handle_chat_request(std::move(req));
+    assert(r.http_status == 200);
+    return r;
+  };
+  const auto said = [](const std::string& body) {
+    JsonValue j;
+    std::string jerr;
+    assert(parse_json(body, j, jerr));
+    return j;
+  };
+
+  {
+    const auto r = ask(R"({"messages":[{"role":"user","content":"Hello world"}],"max_tokens":8})");
+    const auto j = said(r.body);
+    const auto* usage = j.get("usage");
+    assert(usage && usage->get_i64("completion_tokens").value_or(0) > 0);
+    const auto* choices = j.get("choices")->as_array();
+    assert(choices && !choices->empty());
+    assert(!choices->at(0).get("message")->get_str("content").value_or("").empty());
+  }
+  {
+    // The logits readout is an addition, never a silence.
+    const auto r = ask(
+        R"({"messages":[{"role":"user","content":"Hello world"}],"max_tokens":8,"return_logits":true})");
+    const auto j = said(r.body);
+    const auto* usage = j.get("usage");
+    assert(usage && usage->get_i64("completion_tokens").value_or(0) > 0);
+    assert(r.body.find("\"top_logits\":[") != std::string::npos);
+  }
+
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_a_chat_answer_is_not_empty\n");
+}
 int main(int argc, char** argv) {
   // Every run has a folder of its own: two at once would take each other's bundles away.
   const auto scratch = std::filesystem::temp_directory_path() / ("annul_nano_mm_server_test_" + std::to_string(::getpid()));
@@ -3490,6 +3545,7 @@ int main(int argc, char** argv) {
   run("systemone_and_decisions", test_systemone_and_decisions);
   run("shared_prefix_batch_parity_and_caching", test_shared_prefix_batch_parity_and_caching);
   run("a_page_that_was_longer_once_is_read_right", test_a_page_that_was_longer_once_is_read_right);
+  run("a_chat_answer_is_not_empty", test_a_chat_answer_is_not_empty);
   std::filesystem::remove_all(scratch);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;

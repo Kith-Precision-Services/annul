@@ -1677,7 +1677,7 @@ class NanoMmServer {
     int32_t slot = -1;
     std::optional<SlotLease> lease;
     if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, mm_seq, media_items,
-                                      loop_passes, return_logits, false,
+                                      loop_passes, /*compute_logits=*/true, false,
                                       http_req.transport_cancelled, slot, lease, fwd,
                                       cached_tokens, exec_status, exec_err)) {
       if (exec_status == 503) return busy_result();
@@ -1686,7 +1686,10 @@ class NanoMmServer {
     }
 
     std::vector<uint32_t> generated;
-    if (!return_logits) {
+    {
+      // Prefill always computes logits above, so generation always decodes from
+      // fwd.argmax_token; return_logits only adds the top-logits readout below,
+      // it never suppresses the answer.
       int32_t next_tok = fwd.argmax_token;
       for (int32_t step = 0; step < max_tokens && next_tok >= 0; ++step) {
         if (http_req.transport_cancelled && http_req.transport_cancelled()) {
