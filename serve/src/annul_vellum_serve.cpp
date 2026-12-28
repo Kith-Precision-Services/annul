@@ -141,7 +141,7 @@ void print_usage(const char* argv0) {
       << "  --elastic-global-kv            AQL, Metal or CUDA VMM: demand-backed global KV (default: on)\n"
       << "  --no-elastic-global-kv         Eagerly allocate full global KV pool up front\n"
       << "  --slot-idle-ttl-s <N>          Idle cached-slot TTL in seconds (default: "
-      << kps::keel::kDefaultSlotIdleTtlS << "; 0 = immediate reclaim)\n"
+      << kps::keel::kDefaultSlotIdleTtlS << "; 0 = keep nothing, never = no limit)\n"
       << "                                 A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. A page\n"
       << "                                 with more time is never cut for it: it is read anew in another slot, and only\n"
       << "                                 when none is free does the page nearest its end make way.\n"
@@ -298,12 +298,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--slot-idle-ttl-s") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
-      int64_t n = 0;
-      if (!parse_i64(v, n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) {
-        err = "invalid --slot-idle-ttl-s: " + std::string(v);
+      if (!kps::keel::parse_slot_idle_ttl(v, opts.slot_idle_ttl_s)) {
+        err = "invalid --slot-idle-ttl-s: " + std::string(v) + " (seconds, 0 or never)";
         return false;
       }
-      opts.slot_idle_ttl_s = static_cast<int32_t>(n);
     } else if (arg == "--min-free-ram-mib") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;

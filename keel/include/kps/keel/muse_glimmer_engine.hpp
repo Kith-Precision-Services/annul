@@ -2318,7 +2318,9 @@ class MuseGlimmerEngine {
       touch_slot_state(s, /*set_touched=*/false);
     }
 #if ANNUL_MUSE_HAS_GPU
-    if (!in_use) prompts_used_now(call_of(s), s.owner.ttl_s);  // their time, too, counts from the end of the answer
+    if (!in_use) {  // their time, too, counts from the end of the answer
+      prompts_used_now(call_of(s), [](auto) { return true; }, s.owner.ttl_s);
+    }
 #endif
   }
 
@@ -2382,7 +2384,7 @@ class MuseGlimmerEngine {
     s.cached_tokens.clear();
     s.owner = {};
     s.touched = false;
-    s.last_used = {};
+    s.last_used = s.came_back_at = {};
     s.last_used_seq = 0;
     s.last_lv_tap_row_off = -1;
 #if ANNUL_MUSE_HAS_GPU
@@ -2483,7 +2485,7 @@ class MuseGlimmerEngine {
 
   // Seconds a page may stay idle, whoever's it is.
   [[nodiscard]] int32_t idle_limit_s() const noexcept {
-    return opts_.slot_idle_ttl_s > 0 ? opts_.slot_idle_ttl_s : muse_kv::kNoIdleLimitS;
+    return std::max(0, opts_.slot_idle_ttl_s);
   }
 
   // The clock pages age by. For tests: how far it is put forward.
@@ -2680,28 +2682,43 @@ class MuseGlimmerEngine {
 
   // A caller is back and asks for `prompt`: her page counts as active from now, on the card or in host memory, though she
   // may have to wait for a lane. The oldest page is the one longest not active.
-  // A page she may read but not take is somebody else's, and keeps its time.
-  void freshen_page(const Call& prompt) noexcept {
+  // A page she may read but not take is somebody else's, and keeps its time. One of hers whose time had run out when she
+  // came (`came_at`) goes now, if nobody has looked since, unless another who came in time still waits for it.
+  void freshen_page(const Call& prompt, std::chrono::steady_clock::time_point came_at) noexcept {
 #if ANNUL_MUSE_HAS_GPU
-    int32_t rows = 0;
-    MuseSlotState* lane = nullptr;
-    PrefixSnapshot* copy = nullptr;
+    int32_t rows = 0, lane = -1, copy = -1;
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
       const int32_t r = reusable_prefix_len(i, prompt, /*may_draft=*/false);
-      if (r > rows) rows = r, lane = &slots_[static_cast<size_t>(i)];
+      if (r > rows) rows = r, lane = i;
     }
-    for (auto& ps : prefix_pool_) {
+    for (int32_t i = 0; i < static_cast<int32_t>(prefix_pool_.size()); ++i) {
+      const auto& ps = prefix_pool_[static_cast<size_t>(i)];
       const int32_t r = ps.standby && may_take(prompt, ps.owner) ? standby_reuse(ps, prompt, /*may_draft=*/false).tokens : 0;
-      if (r > rows) rows = r, copy = &ps;
+      if (r > rows) rows = r, copy = i;
     }
-    if (copy && muse_kv::is_her_own_copy(static_cast<size_t>(rows), copy->asked_rows)) {
-      used_now(*copy, clock_now());
-    } else if (!copy && lane && !lane->in_use && muse_kv::is_her_own_copy(static_cast<size_t>(rows), lane->asked_rows)) {
-      touch_slot_state(*lane);
+    const auto in_time = [&](std::chrono::steady_clock::time_point since) { return came_at - since < std::chrono::seconds(idle_limit_s()); };
+    if (copy >= 0) {
+      auto& ps = prefix_pool_[static_cast<size_t>(copy)];
+      if (!muse_kv::is_her_own_copy(static_cast<size_t>(rows), ps.asked_rows)) {
+      } else if (in_time(ps.idle_since)) {
+        used_now(ps, clock_now());
+        ps.came_back_at = clock_now();
+      } else if (!is_asked_for(ps.came_back_at)) {
+        drop_prefix_snapshot(static_cast<size_t>(copy));
+      }
+    } else if (lane >= 0) {
+      auto& s = slots_[static_cast<size_t>(lane)];
+      if (s.in_use || !muse_kv::is_her_own_copy(static_cast<size_t>(rows), s.asked_rows)) {
+      } else if (in_time(idle_since(s))) {
+        touch_slot_state(s);
+        s.came_back_at = clock_now();
+      } else if (!is_asked_for(s.came_back_at)) {
+        reset_slot(lane);
+      }
     }
-    prompts_used_now(prompt);
+    prompts_used_now(prompt, in_time);
 #else
-    (void)prompt;
+    (void)prompt, (void)came_at;
 #endif
   }
 
@@ -2777,7 +2794,6 @@ class MuseGlimmerEngine {
   // Reclaim slots idle longer than their time, or than `ttl_override_s` where that is less (returns number evicted).
   int32_t evict_idle_slots(int32_t ttl_override_s = -1) {
     const int32_t most = (ttl_override_s >= 0) ? ttl_override_s : idle_limit_s();
-    if (most <= 0) return 0;
     const auto now = clock_now();
     int32_t evicted = 0;
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
@@ -5979,6 +5995,7 @@ class MuseGlimmerEngine {
       job.out_argmax = &am;
       job.out_logits = out_logits;
       job.out_sparse = out_sparse;
+      if (opts_.elastic_kv && !pp_ipc_reserve_slot_kv(slot_id, static_cast<int32_t>(tokens.size()), {}, err)) return false;
       if (!run_pp_single_job(job, err)) return false;
       slots_[static_cast<size_t>(slot_id)].last_lv_tap_row_off = 0;
       return true;
@@ -12421,6 +12438,7 @@ class MuseGlimmerEngine {
     std::unique_ptr<PrefixSnapshot> turn_mark{};  // what the rings held where that prompt ended, see save_turn_mark
     uint64_t came_from = 0u;  // the standby copy its caller took back to go on from, 0 for none
     std::chrono::steady_clock::time_point last_used{};
+    std::chrono::steady_clock::time_point came_back_at{};  // when a caller last came back for it in time
     uint64_t last_used_seq = 0;
     std::vector<int32_t> cached_tokens;
     PageOwner owner{};
@@ -12481,6 +12499,7 @@ class MuseGlimmerEngine {
     uint64_t words_hash = 0;  // of a mark: the page's words up to it, so a page read over since is not mistaken for it
     std::unique_ptr<PrefixSnapshot> turn_mark{};  // of a standby copy: the mark its lane had
     std::chrono::steady_clock::time_point lane_last_used{};
+    std::chrono::steady_clock::time_point came_back_at{};  // when a caller last came back for it in time
     std::chrono::steady_clock::time_point idle_since{};  // the same, by the time its caller gave it
     GpuBuf full_k{};
     GpuBuf full_v{};
@@ -13017,10 +13036,12 @@ class MuseGlimmerEngine {
            std::equal(ps.tokens.begin(), ps.tokens.end(), call.words.begin());
   }
 
-  // Counts the time of such copies from now on: of all it may go on from, or of those that have just `own_s`.
-  void prompts_used_now(const Call& call, int32_t own_s = -1) noexcept {
+  // Counts the time of such copies from now on: of all it may go on from and that are `in_time`, or of those that have
+  // just `own_s`.
+  template <class InTime>
+  void prompts_used_now(const Call& call, InTime in_time, int32_t own_s = -1) noexcept {
     const auto each = [&](auto& ps) {
-      if ((own_s < 0 || ps.owner.ttl_s == own_s) && is_prompt_of(ps, call)) used_now(ps, clock_now());
+      if ((own_s < 0 || ps.owner.ttl_s == own_s) && in_time(ps.idle_since) && is_prompt_of(ps, call)) used_now(ps, clock_now());
     };
     for (auto& ps : prefix_pool_) {
       if (!ps.standby) each(ps);
@@ -13183,6 +13204,7 @@ class MuseGlimmerEngine {
     ps.asked_rows = s.asked_rows;
     ps.copy_id = ++next_copy_id_;
     ps.owner = s.owner;
+    ps.came_back_at = s.came_back_at;
     used_now(ps, s.last_used);
     ps.tokens = std::move(s.cached_tokens);
     ps.turn_mark = std::move(s.turn_mark);
@@ -19653,7 +19675,22 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  void empty_lanes_of(std::span<const int32_t> rows) {  // the lane of each row, neighbours of one lane once
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (i == 0 || rows[i] != rows[i - 1]) reset_slot(rows[i]);
+    }
+  }
+
+  // Where a stage fails, those before it have moved on and those after it have not, so no lane of the job can go on.
+  // Whoever may run out of memory asks for it on all stages first: then nothing has run, and the step can be run again.
   bool run_pp_single_job(PpPipelineJob& job, std::string& err) {
+    if (run_pp_single_job_stages(job, err)) return true;
+    if (job.single_slot_id >= 0) reset_slot(job.single_slot_id);
+    empty_lanes_of(job.batch_slots);
+    return false;
+  }
+
+  bool run_pp_single_job_stages(PpPipelineJob& job, std::string& err) {
     const size_t n_stages = static_cast<size_t>(pp_ipc_->n_stages());
     if (!opts_.profile_phases) {
       for (size_t si = 0u; si < n_stages; ++si) {
@@ -20109,11 +20146,7 @@ class MuseGlimmerEngine {
     // Pre-reserve elastic KV VMM pages across all PP stages in parallel before the wave starts
     // so no stage stalls mid-pipeline on cuMemCreate/cuMemMap every 4096 tokens.
     if (opts_.elastic_kv && budget > 0) {
-      if (!pp_ipc_reserve_slot_kv(st.slot_id, budget, {}, err)) {
-        reset_slot(st.slot_id);
-        st.prepared = false;
-        return false;
-      }
+      if (!pp_ipc_reserve_slot_kv(st.slot_id, budget, {}, err)) return false;  // no stage has run: the lane stands as it did
     }
     const int32_t tap_mb = std::min<int32_t>(eff_mb, effective_pp_tap_max_rows());
     const int32_t end_off = st.off + budget;
@@ -20238,7 +20271,10 @@ class MuseGlimmerEngine {
       jb.discard_taps = !want;
       jb.taps_mode = want ? DFlashTaps::ResumeSampled : DFlashTaps::DiscardOverwritten;
     }
-    if (!run_pp_pipeline_jobs(jobs, err)) return false;
+    if (!run_pp_pipeline_jobs(jobs, err)) {
+      empty_lanes_of(slot_ids);
+      return false;
+    }
 
     out_argmax.clear();
     out_argmax.reserve(static_cast<size_t>(B));
@@ -20312,6 +20348,7 @@ class MuseGlimmerEngine {
     const int32_t B_blk = n_draft + 1;
     const int32_t D = arch_.dim;
     auto& s = slots_[static_cast<size_t>(slot_id)];
+    if (opts_.elastic_kv && s.pos + B_blk <= opts_.max_ctx && !pp_ipc_reserve_slot_kv(slot_id, B_blk, {}, err)) return false;
     if (s.pos + B_blk > opts_.max_ctx) {
       int32_t nt = 0;
       const int32_t one[1] = {anchor_tok};
@@ -28055,6 +28092,7 @@ class MuseGlimmerEngine {
       job.out_argmax = &argmax_dummy;
       job.out_logits = out_logits;
       job.out_sparse = out_sparse;
+      if (opts_.elastic_kv && !pp_ipc_reserve_slot_kv(slot_id, static_cast<int32_t>(toks.size()), {}, err)) return false;
       return run_pp_single_job(job, err);
     }
     return run_forward_aql(toks, slot_id, {}, M, argmax_dummy, out_logits, err,
@@ -31707,6 +31745,7 @@ class MuseGlimmerEngine {
     bool has_vision = false;
     uint64_t vision_sig = 0u;
     std::chrono::steady_clock::time_point last_used{};
+    std::chrono::steady_clock::time_point came_back_at{};
     uint64_t last_used_seq = 0;
     std::vector<int32_t> cached_tokens;
     PageOwner owner{};

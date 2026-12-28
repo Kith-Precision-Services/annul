@@ -164,8 +164,12 @@ void test_no_page_runs_out_while_its_caller_waits(NanoScheduler& sched, const Sa
   };
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   const bool waited = !busy->done && next->generated_tokens == 0;
+  // One who comes only now, after the time of her page: it is gone, though nobody may have looked since.
   done(next), done(busy);
   assert(waited && next->cached_tokens == hers.size());
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // by now the scheduler sleeps, and her call is what wakes it
+  sched.put_clock_forward_for_test(61);
+  assert(ask(sched, hers, brief).cached == 0);
   std::printf("[PASS] no page runs out while its caller waits\n");
 }
 

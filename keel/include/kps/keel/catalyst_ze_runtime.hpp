@@ -32,6 +32,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <string>
@@ -747,13 +748,11 @@ class ZeRuntime {
     pending_fence_ = false;
     device_faulted_ = false;
     initialized_ = true;
-    // Optional reusable pinned host staging USM for zero-pin small H2D/D2H transfers.
-    // Must run after initialized_=true so alloc_host_staging() succeeds; failure stays non-fatal.
-    {
-      std::string stage_err;
-      if (!alloc_host_staging(kHostStagingBytes, host_staging_, stage_err)) {
-        host_staging_ = ZeDeviceBuffer{};
-      }
+    // Pinned memory every copy goes through that does not name pinned memory itself. Without it no copy would be safe.
+    // After initialized_ = true, which alloc_host_staging() asks for.
+    if (!alloc_host_staging(kHostStagingBytes, host_staging_, err)) {
+      initialized_ = false;
+      return false;
     }
     if (kprof_enabled_ && api_.zeCommandListAppendWriteGlobalTimestamp) {
       std::string kprof_err;
@@ -802,6 +801,10 @@ class ZeRuntime {
       }
     }
     pending_fence_ = false;
+    {
+      std::lock_guard<std::mutex> lk(pinned_mu_);
+      pinned_.clear();
+    }
     host_staging_ = ZeDeviceBuffer{};
     kprof_ts_buf_ = ZeDeviceBuffer{};
     kprof_pending_.clear();
@@ -953,10 +956,16 @@ class ZeRuntime {
     out.ptr = ptr;
     out.size = bytes;
     out.is_host_staging = true;
+    std::lock_guard<std::mutex> lk(pinned_mu_);
+    pinned_[reinterpret_cast<uintptr_t>(ptr)] = bytes;
     return true;
   }
 
   void free_buffer(ZeDeviceBuffer& buf) noexcept {
+    if (buf.is_host_staging) {
+      std::lock_guard<std::mutex> lk(pinned_mu_);
+      pinned_.erase(reinterpret_cast<uintptr_t>(buf.ptr));
+    }
     if (!device_faulted_ && buf.ptr && context_ && api_.zeMemFree) {
       (void)api_.zeMemFree(context_, buf.ptr);
     }
@@ -1369,25 +1378,38 @@ class ZeRuntime {
     return execute_sync(sync_cl_, err);
   }
 
+  // Whether the card may read and write this host memory itself: only what alloc_host_staging() gave. Other pages of the
+  // process the kernel may move at any moment, and a card that reads them just then faults, which ends the process.
+  bool is_pinned(const void* host, size_t bytes) const {
+    std::lock_guard<std::mutex> lk(pinned_mu_);
+    const auto at = reinterpret_cast<uintptr_t>(host);
+    auto it = pinned_.upper_bound(at);
+    return it != pinned_.begin() && at + bytes <= (--it)->first + it->second;
+  }
+
+  // Large ones go through the staging memory piece by piece, unless they are pinned themselves.
   bool copy_h2d(void* dst_dev, const void* src_host, size_t bytes, std::string& err) {
     if (bytes == 0) return true;
     if (!wait_pending_fence(err)) return false;
-    if (host_staging_.valid() && bytes <= host_staging_.size) {
-      std::memcpy(host_staging_.ptr, src_host, bytes);
-      return copy_sync(dst_dev, host_staging_.ptr, bytes, err);
+    if (!host_staging_.valid() || (bytes > host_staging_.size && is_pinned(src_host, bytes))) return copy_sync(dst_dev, src_host, bytes, err);
+    for (size_t at = 0; at < bytes; at += host_staging_.size) {
+      const size_t n = std::min(bytes - at, host_staging_.size);
+      std::memcpy(host_staging_.ptr, static_cast<const uint8_t*>(src_host) + at, n);
+      if (!copy_sync(static_cast<uint8_t*>(dst_dev) + at, host_staging_.ptr, n, err)) return false;
     }
-    return copy_sync(dst_dev, src_host, bytes, err);
+    return true;
   }
 
   bool copy_d2h(void* dst_host, const void* src_dev, size_t bytes, std::string& err) {
     if (bytes == 0) return true;
     if (!wait_pending_fence(err)) return false;
-    if (host_staging_.valid() && bytes <= host_staging_.size) {
-      if (!copy_sync(host_staging_.ptr, src_dev, bytes, err)) return false;
-      std::memcpy(dst_host, host_staging_.ptr, bytes);
-      return true;
+    if (!host_staging_.valid() || (bytes > host_staging_.size && is_pinned(dst_host, bytes))) return copy_sync(dst_host, src_dev, bytes, err);
+    for (size_t at = 0; at < bytes; at += host_staging_.size) {
+      const size_t n = std::min(bytes - at, host_staging_.size);
+      if (!copy_sync(host_staging_.ptr, static_cast<const uint8_t*>(src_dev) + at, n, err)) return false;
+      std::memcpy(static_cast<uint8_t*>(dst_host) + at, host_staging_.ptr, n);
     }
-    return copy_sync(dst_host, src_dev, bytes, err);
+    return true;
   }
 
   struct CopyOp {
@@ -1425,12 +1447,8 @@ class ZeRuntime {
         std::memcpy(st_ptr, op.src, op.bytes);
         if (!append_memcpy(sync_cl_, op.dst, st_ptr, op.bytes, err)) return false;
         st_off += std::min(aligned, cap - st_off);
-      } else {
-        if (!cl_open) {
-          if (!reset_command_list(sync_cl_, err)) return false;
-          cl_open = true;
-        }
-        if (!append_memcpy(sync_cl_, op.dst, op.src, op.bytes, err)) return false;
+      } else if (!flush_cl() || !copy_h2d(op.dst, op.src, op.bytes, err)) {
+        return false;
       }
     }
     return flush_cl();
@@ -1477,12 +1495,8 @@ class ZeRuntime {
         if (!append_memcpy(sync_cl_, st_ptr, op.src, op.bytes, err)) return false;
         outs.push_back(PendingCopyOut{op.dst, st_off, op.bytes});
         st_off += std::min(aligned, cap - st_off);
-      } else {
-        if (!cl_open) {
-          if (!reset_command_list(sync_cl_, err)) return false;
-          cl_open = true;
-        }
-        if (!append_memcpy(sync_cl_, op.dst, op.src, op.bytes, err)) return false;
+      } else if (!flush_cl() || !copy_d2h(op.dst, op.src, op.bytes, err)) {
+        return false;
       }
     }
     return flush_cl();
@@ -1490,15 +1504,19 @@ class ZeRuntime {
 
   // Zero-CPU-copy transfer between device VRAM and caller-owned pinned host USM
   // using the dedicated copy queue when available (falls back to compute queue).
+  // Memory that is not pinned takes the staging memory and the compute queue, which belong to one thread: such a caller
+  // must not pass sync_compute = false from another.
   bool copy_h2d_copyq(
       void* dst_dev, const void* src_host_pinned, size_t bytes, std::string& err,
       bool sync_compute = true) {
+    if (!is_pinned(src_host_pinned, bytes)) return copy_h2d(dst_dev, src_host_pinned, bytes, err);
     return copy_via_copyq(dst_dev, src_host_pinned, bytes, err, sync_compute);
   }
 
   bool copy_d2h_copyq(
       void* dst_host_pinned, const void* src_dev, size_t bytes, std::string& err,
       bool sync_compute = true) {
+    if (!is_pinned(dst_host_pinned, bytes)) return copy_d2h(dst_host_pinned, src_dev, bytes, err);
     return copy_via_copyq(dst_host_pinned, src_dev, bytes, err, sync_compute);
   }
 
@@ -1844,6 +1862,8 @@ class ZeRuntime {
   ze_fence_handle_t copy_fence_ = nullptr;
   ZeCommandList copy_cl_{};
   ZeDeviceBuffer host_staging_{};
+  mutable std::mutex pinned_mu_;
+  std::map<uintptr_t, size_t> pinned_;  // host memory the card may reach: where it begins, and how long it is
   ZeDeviceBuffer kprof_ts_buf_{};
   size_t kprof_slot_used_ = 0u;
   uint64_t kprof_dropped_ = 0u;

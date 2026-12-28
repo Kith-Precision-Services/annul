@@ -477,6 +477,23 @@ void test_a_read_cut_short_goes_on_from_there() {
   std::printf("[PASS] a read cut short goes on from there\n");
 }
 
+// A step that ran out of memory runs again when room was made, but not where it left a lane elsewhere than it stood.
+void test_a_step_runs_again_only_where_its_lanes_stand() {
+  for (const bool empties : {false, true}) {
+    std::vector<int32_t> pos{300, 40};
+    const muse_kv::LanesBefore before([&](int32_t lane) { return pos[static_cast<size_t>(lane)]; }, {0, 1});
+    int tries = 0, room = 0;
+    const auto step = [&] {
+      if (++tries == 1) return empties ? (pos[1] = 0, false) : false;
+      return ++pos[0], ++pos[1], true;
+    };
+    bool ok = step();
+    while (!ok && before.unmoved() && room++ < 3) ok = step();
+    assert(ok == !empties && tries == (empties ? 1 : 2) && pos[1] == (empties ? 0 : 41));
+  }
+  std::printf("[PASS] a step runs again only where its lanes stand\n");
+}
+
 // Which lane gives pages back first. Pure rules, so every build checks them.
 void test_dead_pages_are_taken_from_the_idle_lane_with_the_most() {
   static_assert(muse_kv::pages_for_rows(0, 128, 4096) == 0);
@@ -818,7 +835,7 @@ void test_a_mark_does_not_cost_the_page_of_one_who_waits(Seat& s) {
     s.read(0, waiting);
     assert(s.engine.evict_lru_slot() && s.engine.standby_stats().copies == 1);
     s.engine.callers_wait_since(is_back ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point::max());
-    if (is_back) s.engine.freshen_page(join(waiting, page(4, 5)));
+    if (is_back) s.engine.freshen_page(join(waiting, page(4, 5)), s.engine.clock_now());
     s.read(1, page(300, 9));
     assert(s.engine.standby_stats().copies == (is_back ? 1 : 0));
     s.engine.reset_slot(1);
@@ -974,8 +991,8 @@ void test_standby_copies_age_out(Seat& s) {
     assert(leave());
   }
   const Toks older = page(200, 101);
-  s.engine.freshen_page(join(page(200, 100), page(3, 5)));
-  s.engine.freshen_page(join(Toks(older.begin(), older.begin() + 120), page(9, 7)));
+  s.engine.freshen_page(join(page(200, 100), page(3, 5)), s.engine.clock_now());
+  s.engine.freshen_page(join(Toks(older.begin(), older.begin() + 120), page(9, 7)), s.engine.clock_now());
   fill_until_one_goes(102);
   assert(s.engine.standby_prefix_len(page(200, 100)) > 0 && s.engine.standby_prefix_len(page(200, 101)) == 0);
   // A caller who comes back while the budget is full finds her page, though it is the oldest and a page must make way for
@@ -1473,7 +1490,7 @@ void test_copies_of_prompts_keep_to_their_time(Seat& s) {
   assert(kept_after(50));   // and has ended 50 seconds ago
   s.engine.reset_slot(1);
   s.engine.callers_wait_since(s.engine.clock_now());
-  s.engine.freshen_page(Call(hers, "", true, 60));
+  s.engine.freshen_page(Call(hers, "", true, 60), s.engine.clock_now());
   assert(kept_after(100));  // she waits for a lane
   s.engine.callers_wait_since(std::chrono::steady_clock::time_point::max());
   assert(!kept_after(0));
@@ -1486,6 +1503,50 @@ void test_copies_of_prompts_keep_to_their_time(Seat& s) {
     assert((s.read(0, join(page(300, 30), page(20, 4))).warm == 300) == (their_time > 0));  // the oldest of the four
   }
   std::printf("[PASS] copies of prompts keep to their time\n");
+}
+
+// Nobody looks at every moment. Who came while her page still had time finds it, though it is looked at only later. Who
+// came after that does not, though the page still lies there.
+void test_a_page_is_kept_for_who_came_in_time(Seat& s) {
+  using Call = MuseGlimmerEngine::Call;
+  const Toks words = page(300, 5);
+  const Call hers(words, "", true, 60);
+  for (const bool parked : {false, true}) {
+    if (parked && s.engine.standby_idle_s() == 0) continue;
+    for (const int32_t came_after : {55, 65}) {
+      s.engine.reset_all_slots();
+      s.read(1, hers);
+      while (parked && s.engine.run_standby(0.0)) {}
+      assert(s.engine.standby_stats().copies == (parked ? 1 : 0));
+      const auto came_at = s.engine.clock_now() + std::chrono::seconds(came_after);
+      s.engine.callers_wait_since(s.engine.clock_now());  // somebody else has been waiting all the while
+      s.engine.put_clock_forward_for_test(70);
+      s.engine.freshen_page(hers, came_at);
+      (void)s.engine.run_standby(), (void)s.engine.evict_idle_slots();
+      const bool there = parked ? s.engine.standby_stats().copies == 1 : s.engine.slot_pos(1) == 300;
+      s.engine.callers_wait_since(std::chrono::steady_clock::time_point::max());
+      assert(there == (came_after < 60));
+    }
+  }
+  // One who came in time still waits. Another with the same words comes long after: the page is not taken from the first.
+  enum { kInItsLane, kParked, kParkedWhileSheWaits };
+  for (const int where : {kInItsLane, kParked, kParkedWhileSheWaits}) {
+    const bool parked = where != kInItsLane;
+    if (parked && s.engine.standby_idle_s() == 0) continue;
+    s.engine.reset_all_slots();
+    s.read(1, hers);
+    while (where == kParked && s.engine.run_standby(0.0)) {}
+    s.engine.put_clock_forward_for_test(30);
+    s.engine.callers_wait_since(s.engine.clock_now());
+    s.engine.freshen_page(hers, s.engine.clock_now());
+    while (where == kParkedWhileSheWaits && s.engine.run_standby(0.0)) {}
+    s.engine.put_clock_forward_for_test(100);
+    s.engine.freshen_page(hers, s.engine.clock_now());
+    (void)s.engine.run_standby(), (void)s.engine.evict_idle_slots();
+    assert(parked ? s.engine.standby_stats().copies == 1 : s.engine.slot_pos(1) == 300);
+    s.engine.callers_wait_since(std::chrono::steady_clock::time_point::max());
+  }
+  std::printf("[PASS] a page is kept for who came in time, not for who came too late\n");
 }
 
 // The card runs short while a page is read: of two idle lanes the one with less time left gives way, though it is newer.
@@ -1536,6 +1597,7 @@ void test_a_crowd_with_less_time_pushes_nobody_out(Seat& s) {
 }
 
 int main(int argc, char** argv) {
+  test_a_step_runs_again_only_where_its_lanes_stand();
   test_dead_pages_are_taken_from_the_idle_lane_with_the_most();
   test_standby_keeps_to_its_room();
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
@@ -1577,6 +1639,7 @@ int main(int argc, char** argv) {
   on_its_own(test_a_read_cut_short_goes_on_from_there);
   on_its_own(test_a_rewound_lane_gives_its_pages_before_a_peer_loses_its_own);
   on_its_own(test_a_short_card_takes_the_page_with_less_time);
+  for (const bool standby : {false, true}) on_a_fresh_seat(test_a_page_is_kept_for_who_came_in_time, {.ring = 64, .standby = standby, .idle_ttl_s = 3600});
   on_a_fresh_seat(test_copies_of_prompts_keep_to_their_time, {.ring = 64, .idle_ttl_s = 104400, .copies = 4});
   on_a_fresh_seat(test_a_page_back_from_standby_is_the_page_that_left, Shape{.standby = true});
   on_a_fresh_seat(test_a_page_back_from_standby_is_the_page_that_left, Shape{.trees = true, .standby = true});

@@ -139,7 +139,7 @@ void print_usage(const char* argv0) {
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
-      << kps::keel::kDefaultSlotIdleTtlS << "; 0=immediate)\n"
+      << kps::keel::kDefaultSlotIdleTtlS << "; 0=keep nothing, never=no limit)\n"
       << "                            A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. A page with\n"
       << "                            more time is never cut for it: it is read anew in another slot, and only when none\n"
       << "                            is free does the page nearest its end make way.\n"
@@ -272,9 +272,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --slots (1..64)"; return false; }
       opts.slots = static_cast<int32_t>(n);
     } else if (arg == "--slot-idle-ttl-s") {
-      int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 0 || n > kps::keel::kMaxSlotIdleTtlS) { err = "invalid --slot-idle-ttl-s"; return false; }
-      opts.slot_idle_ttl_s = static_cast<int32_t>(n);
+      if (!kps::keel::parse_slot_idle_ttl(need_val(arg), opts.slot_idle_ttl_s)) { err = "invalid --slot-idle-ttl-s (seconds, 0 or never)"; return false; }
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) { err = "invalid --min-free-ram-mib"; return false; }
@@ -1673,6 +1671,7 @@ struct NanoRequest {
   std::string id;
   int64_t created{0};
   std::vector<int32_t> prompt_tokens;
+  std::chrono::steady_clock::time_point came_at{};  // on the clock pages age by
   std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
   std::vector<float> vision_embeds;
   std::vector<int32_t> vision_rows;
@@ -2465,8 +2464,9 @@ class NanoScheduler {
 
   void wake() { cv_.notify_all(); }
 
-  // For tests: every page kept is as old as if this much more time had passed.
-  void put_clock_forward_for_test(int32_t seconds) { later_s_.fetch_add(seconds); }
+  // The clock pages age by. For tests: how far it is put forward.
+  std::chrono::steady_clock::time_point clock_now() const noexcept { return std::chrono::steady_clock::now() + std::chrono::seconds(ahead_s_.load()); }
+  void put_clock_forward_for_test(int32_t seconds) noexcept { ahead_s_.fetch_add(seconds); }
 
   std::shared_ptr<NanoRequest> submit(
       std::vector<int32_t> prompt_tokens,
@@ -2481,6 +2481,7 @@ class NanoScheduler {
     req->images = std::move(images);
     req->sp = std::move(sp);
     req->transport_cancelled = std::move(transport_cancelled);
+    req->came_at = clock_now();
     {
       std::lock_guard<std::mutex> lk(mu_);
       queue_.push_back(req);
@@ -2739,7 +2740,7 @@ class NanoScheduler {
   };
 
   void refresh_snapshot() {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = clock_now();
     Snapshot sn{};
     sn.max_slots = engine_.max_slots();
     sn.idx_scores = engine_.idx_scores_bytes();
@@ -2883,7 +2884,7 @@ class NanoScheduler {
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
     s.tc_trie_node = 0;
-    s.last_active = std::chrono::steady_clock::now();
+    s.last_active = clock_now();
     if (opts_.slot_idle_ttl_s == 0 || !keeps) {
       forget_page(sid);
     } else if (!s.cached_tokens.empty() &&
@@ -2914,7 +2915,7 @@ class NanoScheduler {
     s.tc_trie.clear();
     s.tc_trie_node = 0;
     forget_page(sid);
-    s.last_active = std::chrono::steady_clock::now();
+    s.last_active = clock_now();
   }
 
   bool try_evict_lru_cached(int32_t exclude_sid = -1) {
@@ -3344,9 +3345,14 @@ class NanoScheduler {
 
   // Match full cached_tokens first; otherwise fall back to saved prompt-end GDP checkpoint
   // so stripped assistant thinking on Turn N+1 still reuses the entire prior prompt KV+GDP!
-  // How a request goes on in a slot's page: nothing where the page is not its own to take.
-  kps::serve::PageMatch goes_on_in(size_t i, const std::vector<int32_t>& prompt, const SamplingParams& sp, bool has_vision) const {
+  // How a request goes on in a slot's page: nothing where the page is not its own to take, or its time had run out when
+  // the request came, though nobody has looked since.
+  kps::serve::PageMatch goes_on_in(size_t i, const NanoRequest& r) const {
     const auto& s = slots_[i];
+    const auto& prompt = r.prompt_tokens;
+    const auto& sp = r.sp;
+    const bool has_vision = r.has_vision();
+    if (r.came_at - idle_since(s) >= std::chrono::seconds(opts_.slot_idle_ttl_s)) return {};
     if (has_vision || s.has_vision || !sp.cache_prompt || s.owner != sp.scope_key) return {};
     if (!kps::keel::may_take_over(sp.cache_ttl_s, s.ttl_s, opts_.slot_idle_ttl_s)) return {};
     const bool has_ckpt = engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0;
@@ -3355,15 +3361,15 @@ class NanoScheduler {
                                   !s.ckpt_logits.empty());
   }
 
-  // Whether a page's caller is back and waits for her turn: its time does not run out meanwhile.
+  // Whether a page's caller came back in time and waits for her turn: its time does not run out meanwhile.
   bool is_asked_for(size_t i) {
     std::lock_guard<std::mutex> lk(mu_);
     return std::any_of(queue_.begin(), queue_.end(), [&](const auto& r) {
-      return !is_req_cancelled(r) && goes_on_in(i, r->prompt_tokens, r->sp, r->has_vision()).len > 0;
+      return !is_req_cancelled(r) && goes_on_in(i, *r).len > 0;
     });
   }
 
-  int32_t pick_slot_for(const std::vector<int32_t>& prompt, const SamplingParams& sp, bool has_vision, size_t& out_lcp, bool& out_use_ckpt) {
+  int32_t pick_slot_for(const NanoRequest& r, size_t& out_lcp, bool& out_use_ckpt) {
     out_lcp = 0;
     out_use_ckpt = false;
     int32_t best_prefix_sid = -1;
@@ -3381,7 +3387,7 @@ class NanoScheduler {
           lru_time = idle_since(s);
           lru_cached = static_cast<int32_t>(i);
         }
-        const auto m = goes_on_in(i, prompt, sp, has_vision);
+        const auto m = goes_on_in(i, r);
         if (m.len > best_prefix_len) {
           best_prefix_len = m.len;
           best_prefix_sid = static_cast<int32_t>(i);
@@ -3403,10 +3409,7 @@ class NanoScheduler {
     refresh_snapshot();
     while (true) {
       // 1. Reclaim expired idle slots back to 0.0 MiB (GDP + elastic 4K KV bands + idx_scores)
-      const auto now = std::chrono::steady_clock::now();
-      if (const int32_t later = later_s_.exchange(0); later != 0) {
-        for (auto& s : slots_) s.last_active -= std::chrono::seconds(later);
-      }
+      const auto now = clock_now();
       bool any_live = false;
       bool any_active = false;
       for (size_t i = 0; i < slots_.size(); ++i) {
@@ -3466,7 +3469,7 @@ class NanoScheduler {
           }
           size_t lcp = 0;
           bool use_ckpt = false;
-          const int32_t sid = pick_slot_for(front->prompt_tokens, front->sp, front->has_vision(), lcp, use_ckpt);
+          const int32_t sid = pick_slot_for(*front, lcp, use_ckpt);
           if (sid < 0) break;
           auto req = std::move(front);
           queue_.pop_front();
@@ -3505,7 +3508,7 @@ class NanoScheduler {
           s.role_sent = false;
           init_tool_choice_state(s);
           s.phase = SlotPhase::Prefill;
-          s.last_active = std::chrono::steady_clock::now();
+          s.last_active = clock_now();
           ++active_now;
           ++prefill_now;
         }
@@ -3667,7 +3670,7 @@ class NanoScheduler {
         }
         }
         }
-        s.last_active = std::chrono::steady_clock::now();
+        s.last_active = clock_now();
       }
 
       // 5. Run ONE decode step across ALL active decode slots!
@@ -3777,7 +3780,7 @@ class NanoScheduler {
               }
             }
           }
-          s.last_active = std::chrono::steady_clock::now();
+          s.last_active = clock_now();
         } else {
           // Multi-slot continuous batching: NEVER serialize slots through single-slot SoloSpec
           // when K > 1; batch all active decode slots together into ONE forward_decode_slots call!
@@ -3871,7 +3874,7 @@ class NanoScheduler {
                   bool done_tok = false;
                   handle_emitted_token(sid, tok_out, done_tok);
                   if (!done_tok) s.next_tok = tok_out;
-                  s.last_active = std::chrono::steady_clock::now();
+                  s.last_active = clock_now();
                 }
               }
             }
@@ -4207,7 +4210,7 @@ class NanoScheduler {
       if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
         forget_page(sid);
       }
-      s.last_active = std::chrono::steady_clock::now();
+      s.last_active = clock_now();
     }
     return true;
   }
@@ -4220,7 +4223,7 @@ class NanoScheduler {
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<NanoRequest>> queue_;
-  std::atomic<int32_t> later_s_{0};
+  std::atomic<int32_t> ahead_s_{0};
   bool stop_{false};
   std::thread worker_;
   std::atomic<uint64_t> next_req_id_{1};

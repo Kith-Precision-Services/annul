@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace kps::keel::muse_kv {
 
@@ -23,6 +24,13 @@ inline bool is_oom_error(std::string_view message) noexcept {
       return (value == "2" || value.starts_with("2 ")) &&
              (message.find("cuMemAlloc(") != std::string_view::npos ||
               message.find("cuMemCreate ") != std::string_view::npos);
+    }
+  }
+  // Level Zero names the call and its answer. Other calls of it may answer with the same words, and those are failures.
+  // Host memory is another matter: no page given up on the card brings any back.
+  if (message.find("ERROR_OUT_OF_DEVICE_MEMORY") != std::string_view::npos) {
+    for (const std::string_view call : {"zeMemAllocDevice(", "zePhysicalMemCreate(", "zeVirtualMemReserve(", "zeVirtualMemMap("}) {
+      if (message.find(call) != std::string_view::npos) return true;
     }
   }
   // Elsewhere only what an allocator of ours says. A device failure may speak of memory too, and its rows are lost.
@@ -39,6 +47,28 @@ inline bool is_oom_error(std::string_view message) noexcept {
   }
   return false;
 }
+
+// Where the lanes of a step stand before it. A step that ran out of memory is run again once an older page has made room,
+// but only while they stand there still: a step may fail in the middle and leave a lane empty, and run again it would
+// succeed there, and the answer go on as if nothing had ever been said.
+template <class PosOf>
+class LanesBefore {
+ public:
+  LanesBefore(PosOf pos_of, std::vector<int32_t> lanes) : pos_of_(std::move(pos_of)), lanes_(std::move(lanes)) {
+    for (const int32_t lane : lanes_) at_.push_back(pos_of_(lane));
+  }
+  [[nodiscard]] bool unmoved() const {
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+      if (pos_of_(lanes_[i]) != at_[i]) return false;
+    }
+    return true;
+  }
+
+ private:
+  PosOf pos_of_;
+  std::vector<int32_t> lanes_;
+  std::vector<int32_t> at_;
+};
 
 // Valid only while the engine thread is backing one operation. A clone
 // source is still live even when no request is currently decoding on it.
@@ -82,9 +112,6 @@ inline constexpr int32_t kTakenCopyS = 600;
 // costs nobody a walk. A copy whose caller has lost that page since is `alone`, all she has.
 template<class Copy>
 [[nodiscard]] constexpr bool is_spare(const Copy& c) noexcept { return c.taken == 1 && !c.alone; }
-
-// The longest a page may ever wait when a serve sets no limit: ten years.
-inline constexpr int32_t kNoIdleLimitS = 315'360'000;
 
 // The standby copy to give up first, or pool.size(): a spare one, then the one whose time runs out first. With `than`,
 // of the latter only one idle since before that: a newer page never goes for an older one. With `asked_since`, none whose

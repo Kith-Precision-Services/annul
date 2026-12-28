@@ -31,6 +31,8 @@ using namespace kps::keel::catalyst_ze;
 
 struct MockZeState {
   int init_calls = 0;
+  std::vector<std::pair<uintptr_t, size_t>> given;  // memory the driver gave, on the card or pinned
+  int copies_of_plain_memory = 0;
   int ctx_create_calls = 0;
   int ctx_destroy_calls = 0;
   int dev_alloc_calls = 0;
@@ -183,6 +185,13 @@ ze_result_t mock_zeCommandListAppendMemoryCopy(
     ze_command_list_handle_t, void* dst, const void* src, size_t sz, ze_event_handle_t, uint32_t,
     ze_event_handle_t*) {
   ++g_mock->memcpy_calls;
+  for (const void* p : {static_cast<const void*>(dst), src}) {
+    const auto at = reinterpret_cast<uintptr_t>(p);
+    const bool ours = std::any_of(g_mock->given.begin(), g_mock->given.end(), [&](const auto& g) {
+      return at >= g.first && at + sz <= g.first + g.second;
+    });
+    g_mock->copies_of_plain_memory += !ours;
+  }
   std::memcpy(dst, src, sz);
   return ZE_RESULT_SUCCESS;
 }
@@ -212,6 +221,7 @@ ze_result_t mock_zeMemAllocDevice(
   }
   ++g_mock->dev_alloc_calls;
   *out = std::malloc(sz);
+  g_mock->given.emplace_back(reinterpret_cast<uintptr_t>(*out), sz);
   g_mock->live_allocs.push_back(*out);
   return ZE_RESULT_SUCCESS;
 }
@@ -219,11 +229,13 @@ ze_result_t mock_zeMemAllocHost(
     ze_context_handle_t, const ze_host_mem_alloc_desc_t*, size_t sz, size_t, void** out) {
   ++g_mock->host_alloc_calls;
   *out = std::malloc(sz);
+  g_mock->given.emplace_back(reinterpret_cast<uintptr_t>(*out), sz);
   g_mock->live_allocs.push_back(*out);
   return ZE_RESULT_SUCCESS;
 }
 ze_result_t mock_zeMemFree(ze_context_handle_t, void* ptr) {
   ++g_mock->free_calls;
+  std::erase_if(g_mock->given, [&](const auto& g) { return g.first == reinterpret_cast<uintptr_t>(ptr); });
   std::free(ptr);
   return ZE_RESULT_SUCCESS;
 }
@@ -1621,7 +1633,48 @@ void test_ze_pr233_math_parity() {
   }
 }
 
+// A card must not read or write pages of the process that the kernel may move: whatever the size, and either way, a copy
+// names only memory the driver gave.
+void test_copies_name_only_memory_the_driver_gave() {
+  MockZeState st{};
+  g_mock = &st;
+  const ZeApiTable api = make_mock_api();
+  ZeRuntime rt;
+  rt.set_api_table(api);
+  std::string err;
+  assert(rt.init(ZeRuntimeOptions{}, err));
+  constexpr size_t kMiB = 1u << 20;
+  for (const size_t bytes : {size_t{100}, 2 * kMiB, 2 * kMiB + 1, 5 * kMiB + 77}) {
+    std::vector<uint8_t> out(bytes), back(bytes), small_out(300), small_back(300);
+    for (size_t i = 0; i < bytes; ++i) out[i] = static_cast<uint8_t>(i * 31 + i / 4096);
+    for (size_t i = 0; i < small_out.size(); ++i) small_out[i] = static_cast<uint8_t>(7 * i);
+    ZeDeviceBuffer card{}, more{}, pinned{};
+    assert(rt.alloc_device_private(bytes, card, err) && rt.alloc_device_private(300, more, err) && rt.alloc_host_staging(bytes, pinned, err));
+    assert(rt.copy_h2d(card.ptr, out.data(), bytes, err) && rt.copy_d2h(back.data(), card.ptr, bytes, err) && back == out);
+    std::fill(back.begin(), back.end(), uint8_t{0});
+    const ZeRuntime::CopyOp to[] = {{more.ptr, small_out.data(), 300}, {card.ptr, out.data(), bytes}, {more.ptr, small_out.data(), 300}};
+    const ZeRuntime::CopyOp from[] = {{small_back.data(), more.ptr, 300}, {back.data(), card.ptr, bytes}, {small_back.data(), more.ptr, 300}};
+    assert(rt.copy_h2d_batch(to, err) && rt.copy_d2h_batch(from, err) && back == out && small_back == small_out);
+    std::fill(back.begin(), back.end(), uint8_t{0});
+    assert(rt.copy_h2d_copyq(card.ptr, out.data(), bytes, err) && rt.copy_d2h_copyq(back.data(), card.ptr, bytes, err) && back == out);
+    // In the order they were given: a large one over a small one, and a small one over that.
+    std::vector<uint8_t> want = out;
+    std::copy_n(small_out.begin(), std::min<size_t>(300, bytes), want.begin());
+    const ZeRuntime::CopyOp over[] = {{card.ptr, small_out.data(), std::min<size_t>(300, bytes)}, {card.ptr, out.data(), bytes}, {card.ptr, small_out.data(), std::min<size_t>(300, bytes)}};
+    assert(rt.copy_h2d_batch(over, err) && rt.copy_d2h(back.data(), card.ptr, bytes, err) && back == want);
+    assert(rt.copy_h2d(card.ptr, out.data(), bytes, err));
+    // Pinned memory of ours goes in one piece.
+    assert(rt.is_pinned(pinned.ptr, bytes) && !rt.is_pinned(static_cast<uint8_t*>(pinned.ptr) + 1, bytes) && !rt.is_pinned(out.data(), bytes));
+    const int before = st.memcpy_calls;
+    assert(rt.copy_d2h(pinned.ptr, card.ptr, bytes, err) && st.memcpy_calls == before + 1 && std::memcmp(pinned.ptr, out.data(), bytes) == 0);
+    rt.free_buffer(pinned), rt.free_buffer(card), rt.free_buffer(more);
+  }
+  assert(st.copies_of_plain_memory == 0);
+  std::printf("[PASS] copies name only memory the driver gave, whatever their size\n");
+}
+
 int main() {
+  test_copies_name_only_memory_the_driver_gave();
   test_mock_pci_bdf_and_lifecycle();
   test_flight_recorder_and_watchdog();
   test_shared_context_and_copy_queue();
