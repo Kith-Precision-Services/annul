@@ -388,6 +388,7 @@ struct MuseInitOptions {
   bool prefill_iu4_q8_oproj = false;  // Opt-in runtime Had128+g128 INT4 prefill shadow for interior Q8_0 o_proj
   int32_t prefix_snapshots = 0;      // >0: copies of read prompts kept beside the slots, at most this many
   int32_t kv_standby_idle_s = -1;    // idle seconds before a slot's page moves to host memory (0 = never, -1 = auto)
+  int32_t kv_standby_from_pct = muse_kv::kStandbyFromPct;  // and only once this much of the card's room for pages is in use
   int32_t kv_standby_ram_mib = 0;    // most host memory standby pages may take (0 = three eighths of the host's)
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
   std::string hsaco_path;
@@ -2642,7 +2643,8 @@ class MuseGlimmerEngine {
 
   // Keeps idle pages off the card, between steps: copies past the idle limit go, the oldest go while the host is short
   // of memory, and the lane idle longest moves out once it has idled `idle_after_s`, if host memory has room for it as it
-  // is: the card is not short here, so nobody's walk is given up for it. One lane at a time, so a caller at
+  // is: the card is not short here, so nobody's walk is given up for it. By the clock alone (-1) none moves while the card
+  // has room. One lane at a time, so a caller at
   // work waits for one copy at most. Returns true if a lane moved.
   bool run_standby(double idle_after_s = -1.0) {
 #if ANNUL_MUSE_HAS_GPU
@@ -2661,6 +2663,7 @@ class MuseGlimmerEngine {
     }
     while (standby_copies_.load() > 0 && standby_room().host_is_short() && drop_oldest_standby()) {}
     while (marks_.load() > 0 && standby_room().host_is_short() && drop_oldest_mark()) {}  // then the lanes' marks
+    if (idle_after_s < 0.0 && muse_kv::card_has_room(kv_resident_bytes(), kv_pool_limit_bytes_, opts_.kv_standby_from_pct)) return false;
     std::vector<muse_kv::IdleLane> lanes;
     lanes.reserve(slots_.size());
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {

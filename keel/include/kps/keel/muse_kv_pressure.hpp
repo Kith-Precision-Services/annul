@@ -142,6 +142,15 @@ inline constexpr int32_t kStandbyIdleS = 120;
   return asked >= 0 ? asked : (card_has_own_memory ? kStandbyIdleS : 0);
 }
 
+// Of 100 parts of the pages' room on the card, how many may be in use before the clock moves an idle lane out. Below
+// that nobody needs the room, while host memory fills up with pages that then push each other out.
+inline constexpr int32_t kStandbyFromPct = 75;
+
+// Whether idle pages may stay on the card for now. Not where nobody said how much room there is (0).
+[[nodiscard]] constexpr bool card_has_room(size_t used_bytes, size_t limit_bytes, int32_t from_pct) noexcept {
+  return limit_bytes > 0u && used_bytes < limit_bytes / 100u * static_cast<size_t>(std::clamp(from_pct, 0, 100));
+}
+
 // The most bytes standby pages may take: what was asked for, else three eighths of the host's memory. The AMD driver
 // pins no more than half of it, for everything together. A host that cannot say how much it has (0) is held by its
 // free-memory floor alone.
