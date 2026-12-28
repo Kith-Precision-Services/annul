@@ -78,9 +78,9 @@ struct Asked {
 };
 
 // `hangs_up`: asked by the scheduler whether the caller has gone, as the HTTP edge answers it.
-Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> hangs_up = {}) {
+Asked ask(MuseScheduler& sched, const std::string& json, std::function<bool()> hangs_up = {}, const CliOptions& how = {}) {
   static uint64_t seq = 0;
-  auto req = parse_openai_chat_request(json, CliOptions{});
+  auto req = parse_openai_chat_request(json, how);
   auto enc = encode_prompt(tokenizer(), req);
   auto job = std::make_shared<MuseJob>("t", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
   job->first_message_end = enc.first_message_end;
@@ -230,6 +230,21 @@ void test_no_page_runs_out_while_its_caller_waits(kps::keel::MuseGlimmerEngine& 
   std::printf("[PASS] no page runs out while its caller waits\n");
 }
 
+// Where every lane is taken, the page whose time ends first makes way. Hers was used a moment ago and has half an hour,
+// the others are older and named no time: with all the serve allows they outlast her, with its default they do not.
+void test_who_names_no_time_gets_the_default(MuseScheduler& sched, const CliOptions& how, int32_t lanes) {
+  const auto page = [](int seed) { return body("S", {words(700, seed)}); };
+  const auto asks = [&](const std::string& json) { return ask(sched, json, {}, how); };
+  const auto hers = with(page(70), R"("cache_ttl_s":1800)");
+  for (int32_t i = 1; i < lanes; ++i) (void)asks(page(70 + i));
+  const int32_t all = asks(hers).prompt - 1;
+  (void)asks(page(70 + lanes));
+  const bool kept = asks(hers).warm == all;
+  assert(kept == (how.slot_idle_default_s > 0));
+  std::printf("[PASS] %s\n", kept ? "with a default, a page in use stays and an old one that named no time goes"
+                                  : "without one, who names no time outlasts a page in use");
+}
+
 void test_the_idle_switch_means_one_thing() {
   int32_t s = -7;
   using kps::keel::parse_slot_idle_ttl;
@@ -238,6 +253,17 @@ void test_the_idle_switch_means_one_thing() {
   for (const char* wrong : {"", "-1", "12h", "Never", "1e3", " 5", "2592001", "99999999999"}) assert(!parse_slot_idle_ttl(wrong, s));
   assert(s == kps::keel::kNeverIdleS);
   std::printf("[PASS] the idle switch takes seconds, 0 or never, and nothing else\n");
+  const auto started = [](const char* v, CliOptions& how) {
+    const char* argv[] = {"annul_muse_serve", "--serve", "--slot-idle-default-s", v};
+    std::string err;
+    return parse_cli(4, const_cast<char**>(argv), how, err) || err.find("--slot-idle-default-s") == std::string::npos;
+  };
+  CliOptions how;
+  assert(how.slot_idle_default_s == 0 && started("1800", how) && how.slot_idle_default_s == 1800);
+  for (const char* wrong : {"0", "never", "-1", "", "30m", "2592001"}) assert(!started(wrong, how));
+  const auto time_of = [&](const std::string& fields) { return parse_openai_chat_request(with(body("S", {"hi"}), fields), how).cache_ttl_s; };
+  assert(time_of(R"("cache_ttl_s":null)") == 1800 && time_of(R"("cache_ttl_s":60)") == 60 && time_of(R"("cache_ttl_s":104400)") == 104400);
+  std::printf("[PASS] a call that names no time gets the serve's default, and one that does its own\n");
 }
 
 // 0 keeps nothing once an answer has ended. With "never" a page is there after years.
@@ -1394,6 +1420,25 @@ int main() {
     MuseScheduler sched(engine, tokenizer(), long_time);
     test_no_page_runs_out_while_its_caller_waits(engine, sched);
   });
+  for (const int32_t unnamed : {0, 1800}) {
+    kps::keel::muse_test::on_its_own([&] {
+      auto seat = init;
+      auto how = opts;
+      seat.kv_standby_idle_s = 0;
+      seat.max_slots = 4;
+      seat.slot_idle_ttl_s = how.slot_idle_ttl_s = 104400;
+      seat.min_free_ram_mib = 64;
+      how.slot_idle_default_s = unnamed;
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(seat, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      MuseScheduler sched(engine, tokenizer(), how);
+      test_who_names_no_time_gets_the_default(sched, how, seat.max_slots);
+    });
+  }
   for (const int32_t limit : {0, kps::keel::kNeverIdleS}) {
     kps::keel::muse_test::on_its_own([&] {
       auto seat = init;

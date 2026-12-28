@@ -129,6 +129,7 @@ struct CliOptions {
   int32_t slots{4};
   bool slots_set{false};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  int32_t slot_idle_default_s{0};  // the time of a call that names none, 0: all of slot_idle_ttl_s
   int32_t swa_ring_cap{0};
   int64_t kv_pool_tokens{0};
   bool kv_pool_tokens_set{false};
@@ -309,6 +310,9 @@ void print_usage(const char* argv0) {
       << "                         A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. Pages it only\n"
       << "                         starts from keep their time. But where no page can move to host memory (several cards,\n"
       << "                         or standby off) and memory cannot hold both, the page it goes on from makes way.\n"
+      << "  --slot-idle-default-s <S>\n"
+      << "                         The time of a request that names none (default: all of --slot-idle-ttl-s). When memory\n"
+      << "                         is short, the page whose time ends first goes first\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
@@ -824,6 +828,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.slots_set = true;
     } else if (arg == "--slot-idle-ttl-s") {
       if (!kps::keel::parse_slot_idle_ttl(need_val(arg), opts.slot_idle_ttl_s)) { err = "invalid --slot-idle-ttl-s (seconds, 0 or never)"; return false; }
+    } else if (arg == "--slot-idle-default-s") {
+      if (!kps::keel::parse_slot_idle_default(need_val(arg), opts.slot_idle_default_s)) { err = "invalid --slot-idle-default-s (seconds, 1 or more)"; return false; }
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --min-free-ram-mib"; return false; }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
@@ -3551,6 +3557,7 @@ ParsedChatRequest parse_openai_chat_request(
     if (!parse_i64(it->second, seconds) || seconds < 1) throw std::runtime_error("cache_ttl_s must be a whole number of seconds, 1 or more");
     req.cache_ttl_s = static_cast<int32_t>(std::min<int64_t>(seconds, kps::keel::kNeverIdleS));
   }
+  req.cache_ttl_s = kps::keel::named_or_default_s(req.cache_ttl_s, opts.slot_idle_default_s);
   if (auto it = root.find("scope_key"); it != root.end() && it->second != "null") {
     if (!it->second.starts_with('"')) throw std::runtime_error("scope_key must be a string");
     req.scope_key = kps::serve::native_json_wire::string(it->second);
@@ -4769,6 +4776,7 @@ class MuseScheduler {
         << ",\"solospec\":" << build_solospec_json(proposed, accepted, ink_hits, carry_hits)
         << ",\"lora\":" << build_runtime_lora_json()
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
+        << ",\"slot_idle_default_s\":" << kps::keel::page_time_s(opts_.slot_idle_default_s, opts_.slot_idle_ttl_s)
         << ",\"honoured_params\":[\"temperature\",\"top_p\",\"min_p\",\"top_k\",\"seed\","
            "\"max_tokens\",\"max_completion_tokens\",\"stream\",\"stream_options\",\"stop\","
            "\"reasoning_effort\",\"chat_template_kwargs\",\"tools\",\"tool_choice\",\"parallel_tool_calls\"]}";
@@ -4860,6 +4868,7 @@ class MuseScheduler {
          << ",\"last_slot_tps\":" << tps_buf
          << ",\"max_ctx\":" << opts_.ctx
          << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
+        << ",\"slot_idle_default_s\":" << kps::keel::page_time_s(opts_.slot_idle_default_s, opts_.slot_idle_ttl_s)
          << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
          << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
          << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes

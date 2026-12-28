@@ -89,6 +89,7 @@ struct CliOptions {
   int32_t prefill_chunk{512};
   int32_t slots{8};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  int32_t slot_idle_default_s{0};  // the time of a call that names none, 0: all of slot_idle_ttl_s
   int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
@@ -143,6 +144,8 @@ void print_usage(const char* argv0) {
       << "                            A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. A page with\n"
       << "                            more time is never cut for it: it is read anew in another slot, and only when none\n"
       << "                            is free does the page nearest its end make way.\n"
+      << "  --slot-idle-default-s <N> The time of a request that names none (default: all of --slot-idle-ttl-s). When memory\n"
+      << "                            is short, the page whose time ends first goes first\n"
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
@@ -273,6 +276,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.slots = static_cast<int32_t>(n);
     } else if (arg == "--slot-idle-ttl-s") {
       if (!kps::keel::parse_slot_idle_ttl(need_val(arg), opts.slot_idle_ttl_s)) { err = "invalid --slot-idle-ttl-s (seconds, 0 or never)"; return false; }
+    } else if (arg == "--slot-idle-default-s") {
+      if (!kps::keel::parse_slot_idle_default(need_val(arg), opts.slot_idle_default_s)) { err = "invalid --slot-idle-default-s (seconds, 1 or more)"; return false; }
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) { err = "invalid --min-free-ram-mib"; return false; }
@@ -2480,6 +2485,7 @@ class NanoScheduler {
     req->prompt_tokens = std::move(prompt_tokens);
     req->images = std::move(images);
     req->sp = std::move(sp);
+    req->sp.cache_ttl_s = kps::keel::named_or_default_s(req->sp.cache_ttl_s, opts_.slot_idle_default_s);
     req->transport_cancelled = std::move(transport_cancelled);
     req->came_at = clock_now();
     {
@@ -2564,6 +2570,7 @@ class NanoScheduler {
         << ",\"slots_cached\":" << snap_.slots_cached
         << ",\"slots_idle\":" << snap_.slots_idle
         << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
+        << ",\"slot_idle_default_s\":" << kps::keel::page_time_s(opts_.slot_idle_default_s, opts_.slot_idle_ttl_s)
         << ",\"prefill_chunk\":" << opts_.prefill_chunk
         << ",\"kv_reserved_bytes\":" << snap_.kv_reserved
         << ",\"kv_resident_bytes\":" << snap_.kv_resident

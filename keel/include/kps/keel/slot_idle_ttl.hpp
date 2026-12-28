@@ -25,6 +25,20 @@ inline constexpr int32_t kNeverIdleS = 315'360'000;  // what "never" stands for:
   return out = n, true;
 }
 
+// --slot-idle-default-s, the same for every serve: the time of a call that names none, in seconds, 1 or more. False for
+// anything else, "0" too: a serve that keeps nothing is asked for with --slot-idle-ttl-s 0.
+[[nodiscard]] inline bool parse_slot_idle_default(std::string_view v, int32_t& out) noexcept {
+  int32_t n = 0;
+  if (v == "never" || !parse_slot_idle_ttl(v, n) || n < 1) return false;
+  return out = n, true;
+}
+
+// The time a call gives its page: what it names itself, else what the serve gives a call that names none (0: nothing
+// said, and it is all the serve allows). Without the second, one who names nothing outlasts everyone who names a time.
+[[nodiscard]] constexpr int32_t named_or_default_s(int32_t named_s, int32_t default_s) noexcept {
+  return named_s > 0 ? named_s : default_s;
+}
+
 // Seconds a page may stay idle: what its caller gave it (0: nothing said), never more than the serve allows.
 [[nodiscard]] constexpr int32_t page_time_s(int32_t own_s, int32_t limit_s) noexcept {
   return own_s > 0 && own_s < limit_s ? own_s : limit_s;

@@ -580,6 +580,7 @@ struct VellumServerConfig {
   int32_t prefill_chunk_size{1024};
   int32_t mixed_prefill_budget{1024};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  int32_t slot_idle_default_s{0};  // the time of a call that names none, 0: all of slot_idle_ttl_s
   std::function<std::chrono::steady_clock::time_point()> now{std::chrono::steady_clock::now};  // of kept pages
   int32_t min_free_ram_mib{8192};
   int32_t draft_max{2};
@@ -839,6 +840,7 @@ class VellumServer {
     out += ",\"slots_active\":" + std::to_string(active);
     out += ",\"slots_queued\":" + std::to_string(queued);
     out += ",\"slot_idle_ttl_s\":" + std::to_string(cfg_.slot_idle_ttl_s);
+    out += ",\"slot_idle_default_s\":" + std::to_string(kps::keel::page_time_s(cfg_.slot_idle_default_s, cfg_.slot_idle_ttl_s));
     out += ",\"min_free_ram_mib\":" + std::to_string(cfg_.min_free_ram_mib);
     out += ",\"kv_pages_resident\":" + std::to_string(resident_pages);
     out += ",\"global_kv_quant\":";
@@ -1427,6 +1429,7 @@ class VellumServer {
     if (static_cast<int32_t>(raw_ids.size()) >= cfg_.max_ctx_per_slot) {
       return error_result(400, "prompt length exceeds max_ctx_per_slot", "context_length_exceeded");
     }
+    parsed.cache_ttl_s = kps::keel::named_or_default_s(parsed.cache_ttl_s, cfg_.slot_idle_default_s);
     std::vector<int32_t> prompt_tokens;
     prompt_tokens.reserve(raw_ids.size());
     for (const auto id : raw_ids) {

@@ -94,6 +94,7 @@ struct CliOptions {
   bool elastic_global_kv{false};
 #endif
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  int32_t slot_idle_default_s{0};
   int32_t min_free_ram_mib{8192};
   bool kv_pool_set{false};
   int32_t draft_max{2};
@@ -145,6 +146,8 @@ void print_usage(const char* argv0) {
       << "                                 A request may ask for less for its own page: \"cache_ttl_s\": <seconds>. A page\n"
       << "                                 with more time is never cut for it: it is read anew in another slot, and only\n"
       << "                                 when none is free does the page nearest its end make way.\n"
+      << "  --slot-idle-default-s <N>      The time of a request that names none (default: all of --slot-idle-ttl-s). When\n"
+      << "                                 memory is short, the page whose time ends first goes first\n"
       << "  --min-free-ram-mib <N>         Evict oldest idle cached slot below this MemAvailable MiB (default: 8192; 0 = off)\n"
       << "  --kv-pool-tokens <N>           Shared Global KV pool capacity (default: 0 = auto)\n"
       << "  --draft-max <N>                Max DSpark draft tokens per lane 0..3 (default: 2)\n"
@@ -300,6 +303,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!err.empty()) return false;
       if (!kps::keel::parse_slot_idle_ttl(v, opts.slot_idle_ttl_s)) {
         err = "invalid --slot-idle-ttl-s: " + std::string(v) + " (seconds, 0 or never)";
+        return false;
+      }
+    } else if (arg == "--slot-idle-default-s") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (!kps::keel::parse_slot_idle_default(v, opts.slot_idle_default_s)) {
+        err = "invalid --slot-idle-default-s: " + std::string(v) + " (seconds, 1 or more)";
         return false;
       }
     } else if (arg == "--min-free-ram-mib") {
@@ -523,6 +533,7 @@ int main(int argc, char** argv) {
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
   srv_cfg.mixed_prefill_budget = opts.mixed_prefill_budget;
   srv_cfg.slot_idle_ttl_s = opts.slot_idle_ttl_s;
+  srv_cfg.slot_idle_default_s = opts.slot_idle_default_s;
   srv_cfg.min_free_ram_mib = opts.min_free_ram_mib;
   srv_cfg.draft_max = use_dspark ? opts.draft_max : 0;
   srv_cfg.enable_dspark = use_dspark;
