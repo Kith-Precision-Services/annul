@@ -60,8 +60,11 @@ if(NOT TARGET PCRE2::8BIT)
     find_path(ANNUL_PCRE2_INCLUDE_DIR NAMES pcre2.h)
     find_library(ANNUL_PCRE2_LIBRARY NAMES pcre2-8)
     if(NOT ANNUL_PCRE2_INCLUDE_DIR OR NOT ANNUL_PCRE2_LIBRARY)
-      message(FATAL_ERROR "AnnulVellum requires PCRE2 (pcre2.h and libpcre2-8). "
-                          "Provide CMAKE_PREFIX_PATH or install libpcre2-8.")
+      message(FATAL_ERROR "AnnulVellum requires the PCRE2 headers (pcre2.h and libpcre2-8). "
+                          "Install them with: pcre2-devel on Fedora, libpcre2-dev on Debian and "
+                          "Ubuntu, pcre2 in Homebrew. If PCRE2 lives somewhere else, point "
+                          "CMAKE_PREFIX_PATH at it, or set ANNUL_PCRE2_INCLUDE_DIR and "
+                          "ANNUL_PCRE2_LIBRARY directly.")
     endif()
     add_library(PCRE2::8BIT UNKNOWN IMPORTED)
     set_target_properties(PCRE2::8BIT PROPERTIES
