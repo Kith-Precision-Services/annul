@@ -489,6 +489,101 @@ void had128_cpu(float* x, int K) {
   }
 }
 
+// The kernels that read 128 rows for one unpacking against the ones that read 64: the same weights and activations, also with a last
+// group that is only partly filled. Gate and up must give the same bits. The other two add up in another order: equal to a millionth.
+// What stands behind the last row must stay as it was.
+void check_128_row_kernels(ZeRuntime& rt, ZeModule& mod) {
+  std::string err;
+  constexpr int N = 256, K = 512, kRows = 384;  // 384 rows of scratch, as the engine rounds up
+  uint64_t rng = 0x9E3779B97F4A7C15ull;
+  auto next = [&] { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return static_cast<uint32_t>(rng >> 32); };
+  auto on_card = [&](const auto& v) {
+    ZeDeviceBuffer b{};
+    if (!rt.alloc_device_private(v.size() * sizeof(v[0]), b, err) || !rt.copy_sync(b.ptr, v.data(), v.size() * sizeof(v[0]), err)) {
+      std::cerr << "[LIVE-FAIL] 128 rows: " << err << "\n";
+      std::exit(1);
+    }
+    return b;
+  };
+  std::vector<uint32_t> w0(static_cast<size_t>(N / 16) * (K / 16) * 28u), w1(w0.size());
+  for (auto& w : w0) w = next();
+  for (auto& w : w1) w = next();
+  std::vector<float> s0(N), s1(N), dt(static_cast<size_t>(kRows) * (K / 128)), yt(dt.size());
+  for (auto& v : s0) v = 0.002f * (1.0f + static_cast<float>(next() % 19) * 0.01f);
+  for (auto& v : s1) v = 0.002f * (1.0f + static_cast<float>(next() % 23) * 0.01f);
+  for (auto& v : dt) v = 0.001f * static_cast<float>(1u + next() % 50u);
+  for (auto& v : yt) v = 0.01f * static_cast<float>(static_cast<int>(next() % 201u) - 100);
+  std::vector<int8_t> x8(static_cast<size_t>(kRows) * K);
+  for (auto& v : x8) v = static_cast<int8_t>(static_cast<int>(next() % 255u) - 127);
+  std::vector<uint8_t> suh(N / 8);
+  for (auto& v : suh) v = static_cast<uint8_t>(next());
+  ZeDeviceBuffer b_w0 = on_card(w0), b_w1 = on_card(w1), b_s0 = on_card(s0), b_s1 = on_card(s1), b_dt = on_card(dt), b_yt = on_card(yt),
+                 b_x8 = on_card(x8), b_suh = on_card(suh);
+
+  // Runs one kernel over a fresh output full of a mark and gives the output back.
+  auto run = [&](const char* name, uint32_t gx, uint32_t gy, uint16_t local, auto&& args) {
+    const ZeKernelInfo* k = mod.find_kernel(name);
+    if (k == nullptr) { std::cerr << "[LIVE-FAIL] no kernel " << name << "\n"; std::exit(1); }
+    std::vector<uint32_t> out(static_cast<size_t>(kRows) * N * 2, 0x7FC0ABCDu);
+    ZeDeviceBuffer y = on_card(out);
+    ZeCommandList cl{};
+    if (!rt.create_command_list(cl, err) || !rt.append_kernel(cl, k, gx, gy, 1u, local, 1u, 1u, [&](ZeArgPacker& p) { return args(p, y.ptr); }, err) ||
+        !rt.execute_sync(cl, err) || !rt.copy_sync(out.data(), y.ptr, out.size() * 4u, err)) {
+      std::cerr << "[LIVE-FAIL] " << name << ": " << err << "\n";
+      std::exit(1);
+    }
+    rt.destroy_command_list(cl);
+    rt.free_buffer(y);
+    return out;
+  };
+  // bits: every word equal. Otherwise words that are marks in one must be marks in the other, and values differ by a millionth of the largest.
+  auto same = [&](const char* what, int M, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, bool bits) {
+    float top = 0.0f, off = 0.0f;
+    size_t wrong = 0, written = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      written += a[i] != 0x7FC0ABCDu;
+      if (bits || a[i] == 0x7FC0ABCDu || b[i] == 0x7FC0ABCDu) { wrong += a[i] != b[i]; continue; }
+      float x, y;
+      std::memcpy(&x, &a[i], 4);
+      std::memcpy(&y, &b[i], 4);
+      top = std::max(top, std::fabs(x));
+      off = std::max(off, std::fabs(x - y));
+    }
+    std::printf("[LIVE-ZE] 128 rows, %s, M=%3d: %zu written, %zu wrong, off by %.2e of the largest\n", what, M, written, wrong,
+                top > 0.0f ? off / top : 0.0f);
+    if (written == 0 || wrong != 0 || !(off <= 1e-6f * top)) { std::cerr << "[LIVE-FAIL] 128 rows, " << what << "\n"; std::exit(1); }
+  };
+
+  for (int M : {65, 100, 128, 200, 300, 384}) {
+    const uint32_t g64 = static_cast<uint32_t>((M + 63) / 64), g128 = static_cast<uint32_t>((M + 127) / 128);
+    const size_t dt_dn = static_cast<size_t>(kRows) * N;  // behind the block activations of the next matrix, in the same buffer
+    auto mlp = [&](ZeArgPacker& p, void* y) {
+      return p.push_ptr(b_w0.ptr, err) && p.push_ptr(b_s0.ptr, err) && p.push_ptr(b_w1.ptr, err) && p.push_ptr(b_s1.ptr, err) &&
+             p.push_ptr(b_x8.ptr, err) && p.push_ptr(b_dt.ptr, err) && p.push_ptr(b_suh.ptr, err) && p.push_ptr(y, err) &&
+             p.push_ptr(static_cast<uint8_t*>(y) + dt_dn, err) && p.push<int32_t>(M, err) && p.push<int32_t>(N, err) &&
+             p.push<int32_t>(K, err);
+    };
+    same("gate and up", M, run("k_muse_fitq2_t3p5_mlp_x8_m64", N / 128, g64, 256u, mlp),
+         run("k_muse_fitq2_t3p5_mlp_x8_m128", g128, N / 128, 512u, mlp), true);
+    auto down = [&](ZeArgPacker& p, void* y) {
+      return p.push_ptr(b_w0.ptr, err) && p.push_ptr(b_s0.ptr, err) && p.push_ptr(b_x8.ptr, err) && p.push_ptr(b_dt.ptr, err) &&
+             p.push_ptr(y, err) && p.push<int32_t>(M, err) && p.push<int32_t>(N, err) && p.push<int32_t>(K, err) &&
+             p.push<int32_t>(0, err) && p.push<int32_t>(N, err) && p.push<int32_t>(3, err) && p.push<int32_t>(0, err);
+    };
+    same("down", M, run("k_muse_fitq2_t3p5_x8_m64_ks", N / 16, g64, 128u, down),
+         run("k_muse_fitq2_t3p5_x8_m128", g128, N / 128, 256u, down), false);
+    auto pair = [&](ZeArgPacker& p, void* y) {
+      return p.push_ptr(b_w0.ptr, err) && p.push_ptr(b_s0.ptr, err) && p.push_ptr(b_w1.ptr, err) && p.push_ptr(b_s1.ptr, err) &&
+             p.push_ptr(b_x8.ptr, err) && p.push_ptr(b_dt.ptr, err) && p.push_ptr(b_yt.ptr, err) && p.push_ptr(y, err) &&
+             p.push<int32_t>(M, err) && p.push<int32_t>(N, err) && p.push<int32_t>(N / 2, err) && p.push<int32_t>(K, err) &&
+             p.push<int32_t>(0, err) && p.push<int32_t>(N, err) && p.push<int32_t>(2 * N, err);
+    };
+    same("Q with its gate", M, run("k_muse_fitq2_t3p5_t2_x8_m64_pair", N / 16 + N / 32, g64, 128u, pair),
+         run("k_muse_fitq2_t3p5_t2_x8_m128_pair", g128, N / 128 + N / 256, 256u, pair), false);
+  }
+  for (ZeDeviceBuffer* b : {&b_w0, &b_w1, &b_s0, &b_s1, &b_dt, &b_yt, &b_x8, &b_suh}) rt.free_buffer(*b);
+}
+
 void run_live_hardware_test(const char* zebin_path, const char* pci_bdf) {
   std::string err;
   ZeRuntime rt;
@@ -674,6 +769,8 @@ void run_live_hardware_test(const char* zebin_path, const char* pci_bdf) {
     rt.free_buffer(d_seff);
     rt.free_buffer(d_suh);
   }
+
+  check_128_row_kernels(rt, mod);
 
   // Bandwidth & XMX DPAS throughput micro-benchmark on real Muse FFN shape (N=19968, K=6656)
   constexpr int BN = 19968;
