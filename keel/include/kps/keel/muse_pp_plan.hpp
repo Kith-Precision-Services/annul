@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -600,7 +601,8 @@ enum class PpLoopOwnership : uint8_t {
     bool has_dflash2 = false,
     int32_t loop_min_passes = 0,
     float loop_exit_eps = 0.0f,
-    int32_t stage0_max_layers = 0) {
+    int32_t stage0_max_layers = 0,
+    int32_t tail_tenths = -1) {  // what the last stage does besides its layers, where it was measured
   out_layers.clear();
   if (total_layers <= 0) {
     err = "PP auto-split: total_layers must be > 0";
@@ -642,10 +644,15 @@ enum class PpLoopOwnership : uint8_t {
   const int32_t ctrl_tenths =
       has_loop ? std::max<int32_t>(0, ((eff_passes_tenths - 10) * 2 + 5) / 10) : 0;
   const int32_t loop_layer_weight = has_loop ? (eff_passes_tenths + ctrl_tenths) : 10;
+  // - Without a loop the last stage drafts and scores as much as with one. Measured on six RTX 3060 Ti with eight callers
+  //   who read and write: a layer takes 7.0 of 100 parts of a card's time, drafting and scoring 69 to 75, so ten layers.
+  //   With 20 tenths the last of six stages got 7 layers and was busy 93% of the time while the others waited for half of
+  //   theirs: first tokens after 8.8 s, with 1 or 2 layers after 2.0.
   const int32_t tail_extra =
-      has_loop
+      (tail_tenths >= 0) ? tail_tenths
+      : has_loop
           ? (has_dflash2 ? (adaptive_early_exit ? ((n_stages >= 4) ? 170 : 95) : 40) : 30)
-          : (has_dflash2 ? 20 : 0);
+          : (has_dflash2 ? ((n_stages >= 4) ? 100 : 20) : 0);
 
   // Prefix sum of weighted layer cost[0..L).
   std::vector<int32_t> pref(static_cast<size_t>(total_layers) + 1u, 0);
@@ -712,6 +719,70 @@ enum class PpLoopOwnership : uint8_t {
   return true;
 }
 
+// Whose piece card 1 takes next. `left` holds how many pieces each reader still has to send, in the order they came; -1 when
+// nobody has any. By arrival (0) one reader is read to his end before the next begins, so everybody behind a prompt of
+// 25,000 tokens waits ten seconds for it. With two lanes (1) every other piece is the first comer's, and the ones between go
+// to whoever has least left: he keeps at least half of the reading, and short prompts pass him.
+enum class PpReadOrder : int32_t { kArrival = 0, kTwoLanes = 1 };
+[[nodiscard]] inline int32_t pp_next_reader(std::span<const int32_t> left, PpReadOrder order, int64_t pieces_sent) noexcept {
+  int32_t first = -1, shortest = -1;
+  for (int32_t i = 0; i < static_cast<int32_t>(left.size()); ++i) {
+    if (left[static_cast<size_t>(i)] <= 0) continue;
+    if (first < 0) first = i;
+    if (shortest < 0 || left[static_cast<size_t>(i)] < left[static_cast<size_t>(shortest)]) shortest = i;
+  }
+  return (order == PpReadOrder::kTwoLanes && (pieces_sent & 1) != 0) ? shortest : first;
+}
+
+// The split the cards themselves ask for. `busy_ms` is how long each stage worked, all kinds of work together, over the same
+// stretch. A layer's price comes from the middle one of the stages before the last; what the last one worked beyond its
+// layers is its drafting and scoring. Returns the split with that price, or nothing where a stage has not worked.
+struct PpAskedSplit {
+  std::vector<int32_t> layers;
+  int32_t tail_tenths = 0;
+  double busiest_now = 0.0, busiest_then = 0.0;  // the busiest stage's share of the time the busiest stage takes now
+};
+[[nodiscard]] inline std::optional<PpAskedSplit> pp_split_by_work(
+    std::span<const int32_t> layers, std::span<const double> busy_ms,
+    int32_t loop_start = 0, int32_t loop_end = 0, int32_t loop_layer_tenths = 10,
+    int32_t loop_passes = 1, int32_t loop_min_passes = 0, float loop_exit_eps = 0.0f) {
+  const size_t n = layers.size();
+  if (n < 2 || busy_ms.size() != n) return std::nullopt;
+  std::vector<double> tenths(n, 0.0);
+  int32_t at = 0;
+  for (size_t s = 0; s < n; ++s) {
+    for (int32_t l = at; l < at + layers[s]; ++l) tenths[s] += (l >= loop_start && l < loop_end) ? loop_layer_tenths : 10;
+    at += layers[s];
+    if (!(busy_ms[s] > 0.0) || !(tenths[s] > 0.0)) return std::nullopt;
+  }
+  std::vector<double> price;
+  for (size_t s = 0; s + 1 < n; ++s) price.push_back(busy_ms[s] / tenths[s]);
+  std::nth_element(price.begin(), price.begin() + static_cast<ptrdiff_t>(price.size() / 2), price.end());
+  const double tenth_ms = price[price.size() / 2];
+  PpAskedSplit out;
+  out.tail_tenths = static_cast<int32_t>(std::max(0.0, busy_ms[n - 1] / tenth_ms - tenths[n - 1]) + 0.5);
+  std::string err;
+  if (!compute_visit_weighted_pp_layers(at, static_cast<int32_t>(n), loop_start, loop_end, loop_passes, out.layers, err,
+                                        /*has_dflash2=*/true, loop_min_passes, loop_exit_eps, 0, out.tail_tenths)) {
+    return std::nullopt;
+  }
+  const auto busiest = [&](std::span<const int32_t> split) {
+    double most = 0.0;
+    int32_t from = 0;
+    for (size_t s = 0; s < n; ++s) {
+      double t = (s + 1 == n) ? out.tail_tenths : 0.0;
+      for (int32_t l = from; l < from + split[s]; ++l) t += (l >= loop_start && l < loop_end) ? loop_layer_tenths : 10;
+      from += split[s];
+      most = std::max(most, t);
+    }
+    return most;
+  };
+  const double now = busiest(layers);
+  out.busiest_now = 1.0;
+  out.busiest_then = busiest(out.layers) / now;
+  return out;
+}
+
 // Resolves how a target-model prefill chunk ending at `slot_pos` (length `chunk_n`,
 // with `skipped` discarded leading rows under --dflash-live-tail) should update
 // DFlash-2's context cursor and commit taps. Shared by single-GPU and PP tail stage.
@@ -773,7 +844,7 @@ struct DFlashPrefillCommitPlan {
 // reported a non-empty root-cause error over peer stages aborted by cascade.
 [[nodiscard]] inline std::string format_pp_stage_failure(
     std::string_view prefix,
-    const std::vector<bool>& stage_ok,
+    const std::vector<uint8_t>& stage_ok,  // one byte per stage: stages write their own from their own thread
     const std::vector<std::string>& stage_errs) {
   const size_t n = std::min(stage_ok.size(), stage_errs.size());
   for (size_t si = 0u; si < n; ++si) {
@@ -933,6 +1004,28 @@ struct SpecCrossoverDecision {
   return d;
 }
 
+// Reads in the decode ring. A read piece goes ahead of a waiting tree, but only so many
+// times in a row. The limit is a count and not the number of pieces in flight: the pipeline backs up behind its
+// slowest stage before it is full, and a tree waiting for it to fill would wait until every read is over.
+inline constexpr int32_t kPpRingReadsPerTree = 16;
+// How many read pieces may pass the writer who waits. fixed > 0: so many. 0: one for each reader in line. -N: as many as
+// bring the oldest read through within N of the writers' rounds, so it is never held longer and never takes them all.
+[[nodiscard]] inline constexpr int32_t pp_ring_reads_per_tree(int32_t fixed, size_t readers_waiting, size_t oldest_pieces) noexcept {
+  if (fixed > 0) return fixed;
+  const size_t want = fixed == 0 ? readers_waiting : (oldest_pieces + static_cast<size_t>(-fixed) - 1u) / static_cast<size_t>(-fixed);
+  return static_cast<int32_t>(std::clamp<size_t>(want, 1u, 16u));
+}
+[[nodiscard]] inline constexpr bool pp_ring_tree_goes_first(int32_t pieces_since_tree, int32_t reads_per_tree) noexcept {
+  return pieces_since_tree >= reads_per_tree;
+}
+
+// Rows per read piece. A stage should finish a piece about as fast as a tree, or everything behind it waits
+// at every stage; below 32 rows a stage's fixed cost is spread too thin. Below 64 rows a piece also keeps
+// the exact INT8 activations.
+[[nodiscard]] inline constexpr int32_t pp_ring_read_rows(int32_t max_cohort_rows) noexcept {
+  return std::clamp<int32_t>(max_cohort_rows, 32, 48);
+}
+
 // On the PP DFlash-2 tail stage, prefer drafting while the pipeline is still priming
 // (in_flight < n_stages) so Stages 0..N-2 never starve, and prefer verifying once the
 // pipeline is full (in_flight >= n_stages) or the inbound edge queue is full (>= 2) so
@@ -1008,6 +1101,51 @@ struct SpecCrossoverDecision {
   if (n_streams <= base_cohorts * max_c_target) return n_stages;
   const int32_t needed = (n_streams + max_c_target - 1) / max_c_target;
   return std::clamp<int32_t>(needed - 1, n_stages, kMaxPpTreeCohorts);
+}
+
+// Rows a caller may write in `rounds` rounds of a ring: at most one tree a round, never past its own last word by more
+// than the tree that lands it, never past the context.
+[[nodiscard]] inline constexpr int32_t ring_rows_to_hold(
+    int32_t rounds, int32_t tree_rows, int32_t words_left, int32_t context_left) noexcept {
+  const int64_t rows = static_cast<int64_t>(std::max(1, rounds)) * std::max(1, tree_rows);
+  const int64_t to_end = static_cast<int64_t>(std::max(0, words_left)) + std::max(1, tree_rows);
+  return static_cast<int32_t>(std::max<int64_t>(1, std::min({rows, to_end, static_cast<int64_t>(context_left)})));
+}
+
+// How a ring seats its callers: how many groups travel, and how wide each caller's tree is.
+// groups > 0 fixes the number of groups; 0 follows the stage count (N + 1). When the last card does more work per
+// group than the others (it drafts, checks and scores), fewer and larger groups spread its fixed cost over more callers.
+// Four to eight cards: one of them, mostly the last, which checks and drafts for every group, sets the pace. A round takes
+// about as many of its visits as there are cards, up to six, and each group past that only stands in line. Callers share
+// groups instead: the smallest size of 1, 2, 4 or 8, the row counts the kernels are cut for, that keeps the ring short.
+// Two more groups are worth their wait where a larger group would cut each caller's tree from 16 nodes to 8.
+inline constexpr int32_t kPpRingGroupsFit = -1;
+[[nodiscard]] inline constexpr int32_t pp_ring_groups_that_fit(int32_t n_streams, int32_t n_stages) noexcept {
+  const int32_t alone = std::min<int32_t>(n_stages, 6), shared = std::min<int32_t>(n_stages + 2, 8);
+  int32_t size = 1;
+  while (size < 8 && (n_streams + size - 1) / size > (size == 1 ? alone : shared)) size *= 2;
+  return std::max<int32_t>(1, (n_streams + size - 1) / size);
+}
+
+// Nodes of each caller's tree in a group of `callers`, so that a visit carries about 32 rows. A card pays 10 to 12 ms for
+// any visit (it reads its share of the weights once), next to nothing more up to 32 rows, and 0.3 ms a row past them.
+[[nodiscard]] inline constexpr int32_t pp_ring_tree_nodes(int32_t callers) noexcept { return callers <= 2 ? 16 : callers <= 4 ? 8 : 4; }
+
+// groups > 0 asks for that many, kPpRingGroupsFit for the rule above, 0 for one group a stage and one more.
+[[nodiscard]] inline MusePpDFlash2CohortPlan plan_pp_dflash2_ring(
+    int32_t n_streams, int32_t n_stages, int32_t max_nodes_per_stream, int32_t verify_bucket,
+    int32_t draft_block, int32_t groups, int32_t max_cohort_streams) noexcept {
+  if (groups == kPpRingGroupsFit) groups = (n_stages >= 4 && n_stages <= 8) ? pp_ring_groups_that_fit(n_streams, n_stages) : 0;
+  const int32_t bucket = effective_pp_dflash2_verify_bucket(n_streams, n_stages, verify_bucket, draft_block);
+  if (groups <= 0 || n_streams < 2) {
+    return plan_pp_dflash2_cohorts(n_streams, target_pp_dflash2_ring_cohorts(n_streams, n_stages, bucket),
+                                   max_nodes_per_stream, bucket, max_cohort_streams);
+  }
+  const int32_t k = std::clamp<int32_t>(groups, 1, std::min<int32_t>(n_streams, kMaxPpTreeCohorts));
+  const int32_t per_group = (n_streams + k - 1) / k;
+  const int32_t rows = std::max<int32_t>(bucket, muse_tree::verify_bucket_for_nodes(std::min<int32_t>(per_group * 8, 256)));
+  // plan_pp_dflash2_cohorts seats one group more than the stage count it is given, once there are three or more.
+  return plan_pp_dflash2_cohorts(n_streams, (k >= 3) ? k - 1 : k, max_nodes_per_stream, rows, max_cohort_streams);
 }
 
 }  // namespace kps::keel::muse_pp

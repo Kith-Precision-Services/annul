@@ -24,6 +24,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -83,6 +84,7 @@ inline constexpr unsigned int kCuEventDisableTiming = 0x02u;
 inline constexpr int kCuStreamCaptureModeGlobal = 0;
 inline constexpr int kCuStreamCaptureModeRelaxed = 2;
 inline constexpr int kCuDevAttrWarpSize = 10;
+inline constexpr int kCuDevAttrClockRate = 13;
 inline constexpr int kCuDevAttrMultiprocessorCount = 16;
 inline constexpr int kCuDevAttrIntegrated = 18;
 inline constexpr int kCuDevAttrComputeCapabilityMajor = 75;
@@ -1033,11 +1035,13 @@ class CudaRuntime {
     opt_sym(cuDeviceGetByPCIBusId_, "cuDeviceGetByPCIBusId");
     opt_sym(cuDeviceGetPCIBusId_, "cuDeviceGetPCIBusId");
     opt_sym(cuLaunchKernelEx_, "cuLaunchKernelEx");
+    opt_sym(cuEventElapsedTime_, "cuEventElapsedTime");
     opt_sym(cuMemGetAllocationGranularity_, "cuMemGetAllocationGranularity");
     opt_sym(cuMemAddressReserve_, "cuMemAddressReserve");
     opt_sym(cuMemAddressFree_, "cuMemAddressFree");
     opt_sym(cuMemCreate_, "cuMemCreate");
     opt_sym(cuMemRelease_, "cuMemRelease");
+    opt_sym(cuCtxSetFlags_, "cuCtxSetFlags");
     opt_sym(cuMemMap_, "cuMemMap");
     opt_sym(cuMemUnmap_, "cuMemUnmap");
     opt_sym(cuMemSetAccess_, "cuMemSetAccess");
@@ -1087,8 +1091,16 @@ class CudaRuntime {
     (void)cuDeviceGetAttribute_(&cc_major_, kCuDevAttrComputeCapabilityMajor, dev_);
     (void)cuDeviceGetAttribute_(&cc_minor_, kCuDevAttrComputeCapabilityMinor, dev_);
     (void)cuDeviceGetAttribute_(&max_optin_smem_, kCuDevAttrMaxSharedMemPerBlockOptin, dev_);
+    (void)cuDeviceGetAttribute_(&max_clock_khz_, kCuDevAttrClockRate, dev_);
 
-    if (const CUresult rc = cuCtxCreate_(&ctx_, 0u, dev_); rc != kCudaSuccess) {
+    unsigned int ctx_flags = 0u;
+    if (const char* sched = std::getenv("ANNUL_CUDA_CTX_SCHED"); sched != nullptr) {
+      const std::string_view sv(sched);
+      if (sv == "yield" || sv == "1") ctx_flags = 0x02u;
+      else if (sv == "sleep" || sv == "blocking" || sv == "2") ctx_flags = 0x04u;
+      else if (sv == "spin" || sv == "0") ctx_flags = 0x01u;
+    }
+    if (const CUresult rc = cuCtxCreate_(&ctx_, ctx_flags, dev_); rc != kCudaSuccess) {
       err = "Catalyst-CUDA: cuCtxCreate_v2 failed rc=" + std::to_string(rc);
       shutdown();
       return false;
@@ -1124,6 +1136,9 @@ class CudaRuntime {
     pdl_disabled_ = (std::getenv("ANNUL_DISABLE_PDL") != nullptr &&
                      std::string(std::getenv("ANNUL_DISABLE_PDL")) == "1");
     initialized_ = true;
+    if (cc_major_ >= 8 && std::getenv("ANNUL_SKIP_MMA_PROBE") == nullptr) {
+      probe_fp16_fp32_mma_tflops();
+    }
     return true;
   }
 
@@ -1131,6 +1146,10 @@ class CudaRuntime {
     if (capture_stream_ && cuStreamDestroy_) {
       (void)cuStreamDestroy_(capture_stream_);
       capture_stream_ = nullptr;
+    }
+    if (initialized_) kprof_dump_and_reset("shutdown");
+    for (auto& ev : kprof_ev_) {
+      if (ev != nullptr) destroy_event(ev);
     }
     if (stream_ && cuStreamDestroy_) {
       (void)cuStreamDestroy_(stream_);
@@ -1149,6 +1168,9 @@ class CudaRuntime {
     device_ordinal_ = 0;
     vmm_available_ = false;
     vmm_granularity_ = 0;
+    fp16_fp32_mma_tflops_ = 0.0;
+    fp16_fp32_mma_unlocked_ = false;
+    max_clock_khz_ = 0;
     initialized_ = false;
   }
 
@@ -1178,6 +1200,137 @@ class CudaRuntime {
   [[nodiscard]] int device_ordinal() const noexcept { return device_ordinal_; }
   [[nodiscard]] bool vmm_available() const noexcept { return vmm_available_; }
   [[nodiscard]] size_t vmm_granularity() const noexcept { return vmm_granularity_; }
+  [[nodiscard]] double fp16_fp32_mma_tflops() const noexcept { return fp16_fp32_mma_tflops_; }
+  [[nodiscard]] bool fp16_fp32_mma_unlocked() const noexcept { return fp16_fp32_mma_unlocked_; }
+
+  // Clean-room Apache-2.0 startup Tensor Core m16n8k16.f32.f16.f16.f32 throughput probe.
+  // Measures actual per-GPU FP16->FP32 accumulation TFLOPS via a tiny JIT PTX kernel (~1 ms)
+  // to verify whether GeForce Ampere/Ada half-rate speed-selector throttling is unlocked.
+  void probe_fp16_fp32_mma_tflops() noexcept {
+    fp16_fp32_mma_tflops_ = 0.0;
+    fp16_fp32_mma_unlocked_ = false;
+    if (!initialized_ || cc_major_ < 8 || sm_count_ <= 0 || !cuModuleLoadData_ ||
+        !cuModuleGetFunction_ || !cuModuleUnload_ || !cuLaunchKernel_ ||
+        !cuEventCreate_ || !cuEventRecord_ || !cuEventSynchronize_ ||
+        !cuEventElapsedTime_ || !cuEventDestroy_ || !cuMemAlloc_ || !cuMemFree_) {
+      return;
+    }
+    static constexpr const char* kProbePtx = R"PTX(
+.version 7.5
+.target sm_80
+.address_size 64
+
+.visible .entry k_annul_probe_fp16_fp32_mma(
+    .param .u32 p_iters,
+    .param .u64 p_out
+)
+{
+    .reg .u32 %r<8>;
+    .reg .b32 %rb<2>;
+    .reg .u64 %rd<3>;
+    .reg .f32 %f<18>;
+    .reg .pred %p<3>;
+
+    ld.param.u32 %r1, [p_iters];
+    ld.param.u64 %rd1, [p_out];
+    mov.b32 %rb1, 0x3c003c00;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f00000000;
+    mov.f32 %f5, 0f00000000;
+    mov.f32 %f6, 0f00000000;
+    mov.f32 %f7, 0f00000000;
+    mov.f32 %f8, 0f00000000;
+    mov.f32 %f9, 0f00000000;
+    mov.f32 %f10, 0f00000000;
+    mov.f32 %f11, 0f00000000;
+    mov.f32 %f12, 0f00000000;
+    mov.f32 %f13, 0f00000000;
+    mov.f32 %f14, 0f00000000;
+    mov.f32 %f15, 0f00000000;
+    mov.f32 %f16, 0f00000000;
+    mov.u32 %r3, 0;
+
+L_loop:
+    setp.ge.u32 %p1, %r3, %r1;
+    @%p1 bra L_done;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f1,%f2,%f3,%f4}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f1,%f2,%f3,%f4};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f5,%f6,%f7,%f8}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f5,%f6,%f7,%f8};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f9,%f10,%f11,%f12}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f9,%f10,%f11,%f12};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f13,%f14,%f15,%f16}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f13,%f14,%f15,%f16};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f1,%f2,%f3,%f4}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f1,%f2,%f3,%f4};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f5,%f6,%f7,%f8}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f5,%f6,%f7,%f8};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f9,%f10,%f11,%f12}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f9,%f10,%f11,%f12};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f13,%f14,%f15,%f16}, {%rb1,%rb1,%rb1,%rb1}, {%rb1,%rb1}, {%f13,%f14,%f15,%f16};
+    add.u32 %r3, %r3, 1;
+    bra L_loop;
+
+L_done:
+    mov.u32 %r4, %tid.x;
+    mov.u32 %r5, %ctaid.x;
+    or.b32 %r6, %r4, %r5;
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 bra L_exit;
+    add.f32 %f17, %f1, %f5;
+    add.f32 %f17, %f17, %f9;
+    add.f32 %f17, %f17, %f13;
+    st.global.f32 [%rd1], %f17;
+L_exit:
+    ret;
+}
+)PTX";
+    (void)ensure_context();
+    CUmodule mod = nullptr;
+    if (cuModuleLoadData_(&mod, kProbePtx) != kCudaSuccess || mod == nullptr) return;
+    CUfunction fn = nullptr;
+    if (cuModuleGetFunction_(&fn, mod, "k_annul_probe_fp16_fp32_mma") != kCudaSuccess || fn == nullptr) {
+      (void)cuModuleUnload_(mod);
+      return;
+    }
+    CUdeviceptr d_out = 0;
+    if (cuMemAlloc_(&d_out, sizeof(float)) != kCudaSuccess) {
+      (void)cuModuleUnload_(mod);
+      return;
+    }
+    const unsigned int grid_x = static_cast<unsigned int>(sm_count_ * 4);
+    const unsigned int block_x = 256u;  // 8 warps/block
+    uint32_t warm_iters = 2048u;
+    uint32_t bench_iters = 2048u;
+    void* warm_args[] = {&warm_iters, &d_out};
+    void* bench_args[] = {&bench_iters, &d_out};
+    (void)cuLaunchKernel_(fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, stream_, warm_args, nullptr);
+    if (cuStreamSynchronize_) (void)cuStreamSynchronize_(stream_);
+    CUevent ev0 = nullptr, ev1 = nullptr;
+    if (cuEventCreate_(&ev0, 0u) == kCudaSuccess && cuEventCreate_(&ev1, 0u) == kCudaSuccess) {
+      (void)cuEventRecord_(ev0, stream_);
+      (void)cuLaunchKernel_(fn, grid_x, 1u, 1u, block_x, 1u, 1u, 0u, stream_, bench_args, nullptr);
+      (void)cuEventRecord_(ev1, stream_);
+      if (cuEventSynchronize_(ev1) == kCudaSuccess) {
+        float ms = 0.0f;
+        if (cuEventElapsedTime_(&ms, ev0, ev1) == kCudaSuccess && ms > 0.01f) {
+          // 8 m16n8k16 MMAs per loop iteration * 4096 FLOPs per m16n8k16 = 32768 FLOPs/warp/iter.
+          const double warps = static_cast<double>(grid_x) * (static_cast<double>(block_x) / 32.0);
+          const double flops = warps * static_cast<double>(bench_iters) * 8.0 * 4096.0;
+          fp16_fp32_mma_tflops_ = (flops / (static_cast<double>(ms) * 1.0e-3)) * 1.0e-12;
+          // Locked GeForce sm_86/sm_89 caps FP16->FP32 MMA at 512 FLOP/clk/SM (~34.1 TFLOPS on
+          // 38-SM RTX 3060 Ti @ 1755 MHz, ~27 TFLOPS on 28-SM RTX 3060). Full GA10x/AD10x rate is
+          // 1024 FLOP/clk/SM (~68.2 TFLOPS on 3060 Ti @ 1755 MHz). Compare against max boost or
+          // conservative 1.35 GHz floor so 125 W power-capped cards classify reliably.
+          const double ref_ghz = (max_clock_khz_ > 500000)
+                                     ? std::min(1.755, static_cast<double>(max_clock_khz_) * 1.0e-6)
+                                     : 1.70;
+          const double locked_ceil_tflops = static_cast<double>(sm_count_) * 512.0 * ref_ghz * 1.0e-3;
+          fp16_fp32_mma_unlocked_ = (cc_major_ > 8) || (cc_major_ == 8 && cc_minor_ == 0) ||
+                                    (fp16_fp32_mma_tflops_ > 1.30 * locked_ceil_tflops);
+        }
+      }
+    }
+    if (ev0) (void)cuEventDestroy_(ev0);
+    if (ev1) (void)cuEventDestroy_(ev1);
+    (void)cuMemFree_(d_out);
+    (void)cuModuleUnload_(mod);
+  }
 
   [[nodiscard]] bool vmm_reserve(size_t bytes, size_t align, CUdeviceptr& out_va, std::string& err) {
     out_va = 0;
@@ -1632,7 +1785,87 @@ class CudaRuntime {
     return true;
   }
 
+  // Per-kernel GPU time from CUDA events around each eager launch (ANNUL_CUDA_KPROF=1; graph replays
+  // bypass launch_raw, so profile with --no-graphs). Launches are serialized while it is on.
+  // Reports itself every kKprofReportLaunches, so each pipeline stage's worker process prints its own.
+  [[nodiscard]] static bool kprof_enabled() noexcept {
+    static const bool on = []() {
+      const char* v = std::getenv("ANNUL_CUDA_KPROF");
+      return v && *v && *v != '0';
+    }();
+    return on;
+  }
+
+  // Pauses the timing on a running server, so one load gives both honest speeds and a kernel table.
+  void set_kprof_paused(bool paused) noexcept { kprof_paused_ = paused; }
+
+  // How a host thread waits for the card: 0 = the driver's choice (it spins), 1 = yield, 2 = sleep until the card signals.
+  // Eight workers spin on four cores there, so the choice can matter once every card is busy.
+  bool set_host_wait(int mode) noexcept {
+    const unsigned int flags = (mode == 2) ? 0x04u : (mode == 1) ? 0x02u : 0x00u;
+    return cuCtxSetFlags_ != nullptr && cuCtxSetFlags_(flags) == kCudaSuccess;
+  }
+
+  void kprof_reset() noexcept {
+    kprof_stats_.clear();
+    kprof_launches_ = 0u;
+  }
+
+  void kprof_dump_and_reset(std::string_view label) {
+    if (kprof_stats_.empty()) return;
+    std::vector<std::pair<std::string, KprofStat>> rows(kprof_stats_.begin(), kprof_stats_.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double total = 0.0;
+    for (const auto& r : rows) total += r.second.ms;
+    std::fprintf(stderr, "\n[catalyst-cuda kprof] card=%s %.*s (gpu=%.3f ms, launches=%llu)\n", pci_bdf_.c_str(),
+                 static_cast<int>(label.size()), label.data(), total,
+                 static_cast<unsigned long long>(kprof_launches_));
+    for (size_t i = 0; i < std::min<size_t>(rows.size(), 60u); ++i) {
+      const auto& [name, st] = rows[i];
+      std::fprintf(stderr, "  %5.1f%%  %9.3f ms  %6llu x  avg=%8.2f us  %s\n",
+                   100.0 * st.ms / std::max(1e-9, total), st.ms, static_cast<unsigned long long>(st.calls),
+                   1000.0 * st.ms / static_cast<double>(st.calls), name.c_str());
+    }
+    std::fflush(stderr);
+    kprof_reset();
+  }
+
   [[nodiscard]] bool launch_raw(
+      const CudaKernelInfo& k,
+      uint32_t gx,
+      uint32_t gy,
+      uint32_t gz,
+      uint16_t bx,
+      uint16_t by,
+      uint16_t bz,
+      void** arg_ptrs,
+      std::string& err,
+      CUstream target_stream = nullptr) {
+    if (!kprof_enabled() || kprof_paused_ || cuEventElapsedTime_ == nullptr) {
+      return launch_on_stream(k, gx, gy, gz, bx, by, bz, arg_ptrs, err, target_stream);
+    }
+    const CUstream s = target_stream ? target_stream : stream_;
+    for (auto& ev : kprof_ev_) {
+      if (ev == nullptr && !create_event(ev, err, /*flags=*/0u)) return false;
+    }
+    float ms = 0.0f;
+    if (cuEventRecord_(kprof_ev_[0], s) != kCudaSuccess ||
+        !launch_on_stream(k, gx, gy, gz, bx, by, bz, arg_ptrs, err, target_stream) ||
+        cuEventRecord_(kprof_ev_[1], s) != kCudaSuccess ||
+        cuEventSynchronize_(kprof_ev_[1]) != kCudaSuccess ||
+        cuEventElapsedTime_(&ms, kprof_ev_[0], kprof_ev_[1]) != kCudaSuccess) {
+      if (err.empty()) err = "Catalyst-CUDA: kprof event timing failed for " + k.name;
+      return false;
+    }
+    // Keyed by grid too: a kernel's cost depends on how many workgroups it launches and into how many splits.
+    auto& st = kprof_stats_[k.name + " [" + std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz) + "]"];
+    ++st.calls;
+    st.ms += static_cast<double>(ms);
+    if (++kprof_launches_ >= kKprofReportLaunches) kprof_dump_and_reset("periodic");
+    return true;
+  }
+
+  [[nodiscard]] bool launch_on_stream(
       const CudaKernelInfo& k,
       uint32_t gx,
       uint32_t gy,
@@ -1687,7 +1920,7 @@ class CudaRuntime {
       for (uint32_t i = 0; i < d.arg_count; ++i) {
         ptrs[i] = seq.arg_blob.data() + seq.arg_offsets[d.arg_offsets_begin + i];
       }
-      if (!launch_raw(*d.kernel, d.gx, d.gy, d.gz, d.bx, d.by, d.bz, ptrs.data(), err, cap_s)) {
+      if (!launch_on_stream(*d.kernel, d.gx, d.gy, d.gz, d.bx, d.by, d.bz, ptrs.data(), err, cap_s)) {
         CUgraph dummy = nullptr;
         (void)cuStreamEndCapture_(cap_s, &dummy);
         if (dummy) (void)cuGraphDestroy_(dummy);
@@ -1769,6 +2002,7 @@ class CudaRuntime {
   CUresult (*cuDeviceGetName_)(char*, int, CUdevice) = nullptr;
   CUresult (*cuDeviceGetAttribute_)(int*, int, CUdevice) = nullptr;
   CUresult (*cuCtxCreate_)(CUcontext*, unsigned int, CUdevice) = nullptr;
+  CUresult (*cuCtxSetFlags_)(unsigned int) = nullptr;
   CUresult (*cuCtxDestroy_)(CUcontext) = nullptr;
   CUresult (*cuCtxSetCurrent_)(CUcontext) = nullptr;
   CUresult (*cuMemGetInfo_)(size_t*, size_t*) = nullptr;
@@ -1783,9 +2017,19 @@ class CudaRuntime {
   CUresult (*cuStreamCreate_)(CUstream*, unsigned int) = nullptr;
   CUresult (*cuStreamDestroy_)(CUstream) = nullptr;
   CUresult (*cuStreamSynchronize_)(CUstream) = nullptr;
+  struct KprofStat {
+    uint64_t calls = 0;
+    double ms = 0.0;
+  };
+  static constexpr uint64_t kKprofReportLaunches = 20000u;
+  std::map<std::string, KprofStat> kprof_stats_;
+  uint64_t kprof_launches_ = 0u;
+  bool kprof_paused_ = false;
+  std::array<CUevent, 2> kprof_ev_{};
   CUresult (*cuEventCreate_)(CUevent*, unsigned int) = nullptr;
   CUresult (*cuEventDestroy_)(CUevent) = nullptr;
   CUresult (*cuEventRecord_)(CUevent, CUstream) = nullptr;
+  CUresult (*cuEventElapsedTime_)(float*, CUevent, CUevent) = nullptr;
   CUresult (*cuEventSynchronize_)(CUevent) = nullptr;
   CUresult (*cuStreamWaitEvent_)(CUstream, CUevent, unsigned int) = nullptr;
   CUresult (*cuModuleLoadData_)(CUmodule*, const void*) = nullptr;
@@ -1812,6 +2056,9 @@ class CudaRuntime {
   CUresult (*cuMemMap_)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
   CUresult (*cuMemUnmap_)(CUdeviceptr, size_t) = nullptr;
   CUresult (*cuMemSetAccess_)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+  int max_clock_khz_ = 0;
+  double fp16_fp32_mma_tflops_ = 0.0;
+  bool fp16_fp32_mma_unlocked_ = false;
 };
 
 // Demand-backed elastic KV band pair (K + V across N full-attention layers) built on CUDA VMM.

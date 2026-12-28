@@ -3,6 +3,7 @@
 
 #include "kps/keel/muse_pp_ipc.hpp"
 #include "kps/keel/kernel_name.hpp"
+#include "kps/keel/muse_kv_pressure.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
 #include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
@@ -191,7 +192,7 @@ int main() {
 
   // 10. PP stage failure attribution prefers real root-cause error over peer abort cascade.
   {
-    const std::vector<bool> ok3 = {true, false, false};
+    const std::vector<uint8_t> ok3 = {true, false, false};
     const std::vector<std::string> errs3 = {"", "", "DFlash prefix changed during PP prefill"};
     const std::string msg = format_pp_stage_failure("PP stage", ok3, errs3);
     assert(msg == "PP stage 2: DFlash prefix changed during PP prefill");
@@ -321,6 +322,30 @@ int main() {
     // 52 layers, 3 stages, no loop + DFlash-2 on Stage 2 -> {18, 18, 16} (180 / 180 / 180).
     assert(compute_visit_weighted_pp_layers(52, 3, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
     assert((auto_layers == std::vector<int32_t>{18, 18, 16}));
+
+    // Whose piece goes next: by arrival the first who has any; with two lanes the shortest gets every other one.
+    {
+      const std::vector<int32_t> left{0, 40, 7, 3, 3};
+      assert(pp_next_reader(left, PpReadOrder::kArrival, 0) == 1 && pp_next_reader(left, PpReadOrder::kArrival, 1) == 1);
+      assert(pp_next_reader(left, PpReadOrder::kTwoLanes, 0) == 1 && pp_next_reader(left, PpReadOrder::kTwoLanes, 1) == 3);
+      assert(pp_next_reader(std::vector<int32_t>{0, 0}, PpReadOrder::kTwoLanes, 1) == -1 && pp_next_reader({}, PpReadOrder::kArrival, 0) == -1);
+    }
+
+    // 52 layers, 6 stages, no loop + DFlash-2: drafting and scoring weigh as much as ten layers, so the last stage keeps one.
+    assert(compute_visit_weighted_pp_layers(52, 6, 0, 0, 1, auto_layers, aerr, /*has_dflash2=*/true));
+    assert(auto_layers.back() == 1 && *std::max_element(auto_layers.begin(), auto_layers.end()) == 11);
+
+    // The cards' own times say the same. Measured: 9,9,9,9,9,7 layers, eight callers who read and write.
+    {
+      const std::vector<int32_t> was{9, 9, 9, 9, 9, 7};
+      const std::vector<double> busy{44, 55, 55, 50, 47, 93};
+      const auto asked = pp_split_by_work(was, busy);
+      assert(asked.has_value() && asked->tail_tenths > 80 && asked->tail_tenths < 120);
+      assert(asked->layers.back() <= 2 && asked->busiest_then < 0.75);
+      const auto settled = pp_split_by_work(asked->layers, std::vector<double>{71, 72, 72, 70, 69, 80});
+      assert(settled.has_value() && settled->busiest_then > 0.9);  // and are content with it
+      assert(!pp_split_by_work(was, std::vector<double>{44, 55, 55, 50, 47, 0}).has_value());
+    }
 
     // 52 layers, 4 stages, loop [24,28) passes=4 + DFlash-2 + adaptive early-exit (min=2, eps=0.05):
     // PP>=4 uses tail_extra=170 so Stage 3 (LM head + 5L DFlash-2) balances Stages 0..2 -> {19, 12, 19, 2}.
@@ -790,10 +815,71 @@ int main() {
       assert(effective_pp_dflash2_verify_bucket(1, 3, 64, 8) == 64);
       assert(effective_pp_dflash2_verify_bucket(8, 3, 64, 8) == 64);
 
+      // Reads ride in the ring: a few pieces may go ahead of a waiting tree, then the tree goes. Pieces stay
+      // below the 64-row INT4 threshold.
+      assert(!pp_ring_tree_goes_first(0, kPpRingReadsPerTree) && pp_ring_tree_goes_first(kPpRingReadsPerTree, kPpRingReadsPerTree));
+      assert(!pp_ring_tree_goes_first(0, 1) && pp_ring_tree_goes_first(1, 1));
+      assert(pp_ring_read_rows(16) == 32 && pp_ring_read_rows(32) == 32 && pp_ring_read_rows(64) == 48);
+
       // PP=8 keeps B=2..64 speculative by default (effective_pp_max_conc == 0) with
       // M<=32 verify tile at B=1..32 (draft_block=8) and M=48..64 at B=48..64.
       assert(effective_pp_dflash2_verify_bucket(1, 8, 64, 8) == 32);
       assert(effective_pp_dflash2_verify_bucket(48, 8, 64, 8) == 64);
+      // Room held before a ring covers every round it may run, but no more than the caller has left to write.
+      static_assert(ring_rows_to_hold(256, 8, 100000, 900000) == 2048);
+      static_assert(ring_rows_to_hold(256, 8, 300, 900000) == 308);
+      static_assert(ring_rows_to_hold(256, 16, 100000, 1000) == 1000);
+      static_assert(ring_rows_to_hold(1, 8, 100000, 900000) == 8);
+      // A short card: idle walks leave first, and only then the newest caller, never an older one and never all of them.
+      {
+        namespace muse_kv = kps::keel::muse_kv;
+        int32_t pages = 5, idle = 2;
+        std::vector<int32_t> held, failed, callers = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19};  // oldest first
+        const auto reserve = [&](int32_t c) {
+          if (std::find(held.begin(), held.end(), c) != held.end()) return muse_kv::Room::Held;
+          if (pages == 0) return muse_kv::Room::Short;
+          --pages; held.push_back(c);
+          return muse_kv::Room::Held;
+        };
+        const auto evict_idle = [&]() { if (idle == 0) return false; --idle; ++pages; return true; };
+        muse_kv::hold_room_or_newest_pays(callers, reserve, evict_idle, [&](int32_t c, muse_kv::Room) {
+          failed.push_back(c); if (std::erase(held, c)) ++pages; });
+        assert(idle == 0 && (callers == std::vector<int32_t>{10, 11, 12, 13, 14, 15, 16}) && (failed == std::vector<int32_t>{19, 18, 17}));
+        held.clear(); pages = 3; idle = 1; const std::vector<int32_t> four = {1, 2, 3, 4};
+        assert(!muse_kv::try_hold_room(four, false, reserve, evict_idle) && idle == 1);  // no idle walk is spent
+        assert(muse_kv::try_hold_room(four, true, reserve, evict_idle) && idle == 0);
+      }
+      // One ring planner for the serve, the ring and its reads. groups = 0 keeps the stage-count rule exactly.
+      for (int32_t c = 1; c <= 64; ++c) {
+        const int32_t bk = effective_pp_dflash2_verify_bucket(c, 8, 64, 6);
+        const auto rule = plan_pp_dflash2_cohorts(c, target_pp_dflash2_ring_cohorts(c, 8, bk), 16, bk, 32);
+        const auto ring = plan_pp_dflash2_ring(c, 8, 16, 64, 6, 0, 32);
+        assert(ring.cohorts.size() == rule.cohorts.size() && ring.max_cohort_rows == rule.max_cohort_rows &&
+               ring.per_stream_nodes == rule.per_stream_nodes);
+        for (int32_t g = 3; g <= 9; ++g) {
+          const auto p = plan_pp_dflash2_ring(c, 8, 16, 64, 6, g, 32);
+          if (c < 2) continue;
+          assert(static_cast<int32_t>(p.cohorts.size()) == std::min(c, g) && p.per_stream_nodes >= 8);
+        }
+      }
+      // The rule for eight cards: callers share groups once a seventh group would only wait for the last card.
+      for (const auto [c, want] : {std::pair{1, 1}, {6, 6}, {7, 4}, {8, 4}, {12, 6}, {16, 8}, {17, 5}, {32, 8}, {33, 5}, {64, 8}}) {
+        assert(pp_ring_groups_that_fit(c, 8) == want);
+      }
+      for (const auto [c, want] : {std::pair{4, 4}, {5, 3}, {8, 4}, {12, 6}, {16, 4}, {24, 6}, {32, 4}}) assert(pp_ring_groups_that_fit(c, 4) == want);
+      for (int32_t c = 2; c <= 64; ++c) {
+        const auto p = plan_pp_dflash2_ring(c, 8, 16, 64, 6, kPpRingGroupsFit, 32);
+        int32_t seated = 0;
+        for (const auto& mb : p.cohorts) { assert(mb.offset == seated && mb.count > 0); seated += mb.count; }
+        assert(seated == c && p.cohorts.size() <= 8u && p.per_stream_nodes == (c <= 16 ? 16 : 8) && p.max_cohort_rows <= 64);
+        assert(plan_pp_dflash2_ring(c, 4, 16, 64, 6, kPpRingGroupsFit, 32).cohorts.size() <= (c <= 48 ? 6u : 8u));
+        assert(plan_pp_dflash2_ring(c, 7, 16, 64, 6, kPpRingGroupsFit, 32).cohorts.size() == p.cohorts.size());
+        const auto three = plan_pp_dflash2_ring(c, 3, 16, 64, 6, kPpRingGroupsFit, 32), as_was = plan_pp_dflash2_ring(c, 3, 16, 64, 6, 0, 32);
+        assert(three.cohorts.size() == as_was.cohorts.size() && three.max_cohort_rows == as_was.max_cohort_rows);
+      }
+      static_assert(pp_ring_reads_per_tree(16, 1u, 9u) == 16 && pp_ring_reads_per_tree(0, 0u, 9u) == 1 && pp_ring_reads_per_tree(0, 3u, 9u) == 3 &&
+                    pp_ring_reads_per_tree(0, 40u, 9u) == 16 && pp_ring_reads_per_tree(-8, 5u, 44u) == 6 && pp_ring_reads_per_tree(-8, 5u, 3u) == 1 &&
+                    pp_ring_reads_per_tree(-8, 1u, 256u) == 16);
       assert(effective_pp_dflash2_verify_bucket(64, 8, 64, 8) == 64);
       for (int32_t c : {2, 8, 16, 24, 32, 48, 64}) {
         const int32_t eff_vb = effective_pp_dflash2_verify_bucket(c, 8, 64, 8);
