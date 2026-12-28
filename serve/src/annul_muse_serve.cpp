@@ -101,6 +101,8 @@ struct CliOptions {
   int32_t ngram_min_words{kLeastMatchWords};
   int32_t ink_min_words{kLeastMatchWords};
   int32_t stream_alive_s{0};          // a comment line in a stream that has said nothing for so long, 0: none
+  bool reads_shortest_first{false};   // whoever has the least left to read goes first, whatever came before
+  int32_t read_every_steps{0};        // at most so many writing steps between two bites; 0 = the built-in rule
   bool warm_reads_by_arrival{false};  // callers with little to read take turns, a pass each, unless this is set
   bool solospec_entropy_gate{false};
   bool solospec_adaptive_b4{false};
@@ -773,8 +775,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.stream_alive_s = static_cast<int32_t>(n);
     } else if (arg == "--warm-reads") {
       const auto v = need_val(arg);
-      if (v != "turns" && v != "arrival") { err = "invalid --warm-reads (turns|arrival)"; return false; }
+      if (v != "turns" && v != "arrival" && v != "shortest") { err = "invalid --warm-reads (turns|arrival|shortest)"; return false; }
+      opts.reads_shortest_first = (v == "shortest");
       opts.warm_reads_by_arrival = (v == "arrival");
+    } else if (arg == "--read-every-steps") {
+      const auto v = need_val(arg);
+      if (v.size() != 1 || v[0] < '0' || v[0] > '9') { err = "invalid --read-every-steps (0..9)"; return false; }
+      opts.read_every_steps = v[0] - '0';
     } else if (arg == "--wide-lookback") {
       opts.wide_lookback = true;
     } else if (arg == "--no-wide-lookback") {
@@ -4488,7 +4495,8 @@ inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
 [[nodiscard]] inline PrefillPick pick_next_prefill_slot(
     const std::vector<PrefillCandidate>& cands,
     int32_t last_warm_sid,
-    bool by_arrival = false) noexcept {
+    bool by_arrival = false,
+    bool shortest = false) noexcept {
   PrefillPick out{};
   out.n_bound = static_cast<int32_t>(cands.size());
   if (cands.empty()) return out;
@@ -4497,6 +4505,16 @@ inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
     if (is_warm_or_short_prefill(c.total_new)) ++out.n_warm;
   }
 
+  if (shortest) {
+    const PrefillCandidate* least = &cands.front();
+    for (const auto& c : cands) {
+      if (c.rem < least->rem || (c.rem == least->rem && c.req_seq < least->req_seq)) least = &c;
+    }
+    out.sid = least->sid;
+    out.rem = least->rem;
+    out.is_warm_or_short = is_warm_or_short_prefill(least->total_new);
+    return out;
+  }
   if (by_arrival) {
     const PrefillCandidate* first = nullptr;
     for (const auto& c : cands) {
@@ -5673,7 +5691,7 @@ class MuseScheduler {
 
     std::vector<PrefillCandidate> cands;
     collect_cands(cands);
-    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.warm_reads_by_arrival);
+    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.warm_reads_by_arrival, opts_.reads_shortest_first);
     if (pick.sid < 0) {
       decode_steps_since_prefill_ = 0;
       last_warm_prefill_sid_ = -1;
@@ -5692,8 +5710,8 @@ class MuseScheduler {
 
     const bool is_warm_or_short = pick.is_warm_or_short;
     const int32_t n_waiting_prefill = pick.n_bound + pending_prefill_count();
-    const int32_t eff_stride =
-        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
+    const int32_t rule = compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
+    const int32_t eff_stride = opts_.read_every_steps > 0 ? std::min(rule, opts_.read_every_steps) : rule;
     if (has_active_decode && decode_steps_since_prefill_ < eff_stride) {
       return false;
     }
