@@ -128,38 +128,40 @@ void test_whole_answers_keep_the_lookback(
               static_cast<unsigned long long>(copied));
 }
 
-// While a long prompt is read in pieces, a caller who writes gets his share of steps for each piece.
+// While a long prompt is read in pieces, a caller who writes gets his part of the time.
 void test_reading_leaves_room_to_write(
     kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts, const SamplingParams& sp) {
-  opts.mtp_depth = 0;  // one word a step, so that words count steps
+  opts.mtp_depth = 0;
   opts.ink_prompt_reuse = false;
   opts.prefill_chunk = 8;
-  constexpr int32_t kPieces = 5;
-  for (const int32_t share : {1, 4}) {
+  double part[2] = {};
+  for (const int32_t share : {0, 75}) {
     for (int32_t i = 0; i < engine.max_slots(); ++i) engine.reset_slot(i);
-    opts.write_steps_per_read = share;
+    opts.writers_share_percent = share;
     NanoScheduler sched(engine, tok, opts);
     SamplingParams writer_sp = sp, reader_sp = sp;
     writer_sp.max_tokens = 100;
     reader_sp.max_tokens = 1;
     const auto writer = sched.submit({5, 11, 7}, writer_sp, {});
-    auto words = [&] { std::lock_guard<std::mutex> lk(writer->mu); return static_cast<int32_t>(writer->generated_tokens); };
-    while (words() < 3) std::this_thread::yield();
+    auto written = [&] { std::lock_guard<std::mutex> lk(writer->mu); return static_cast<int32_t>(writer->generated_tokens); };
+    while (written() < 3) std::this_thread::yield();
     std::vector<int32_t> prompt;
-    for (int32_t i = 0; i < 8 * kPieces; ++i) prompt.push_back((i * 13 + 5) % 60);
-    const int32_t before = words();
+    for (int32_t i = 0; i < 40; ++i) prompt.push_back((i * 13 + 5) % 60);
+    const int32_t before = written();
+    const auto from = std::chrono::steady_clock::now();
     const auto reader = sched.submit(prompt, reader_sp, {});
     {
       std::unique_lock<std::mutex> lk(reader->mu);
       reader->cv.wait(lk, [&] { return reader->done || reader->failed; });
     }
-    const int32_t during = words() - before;
-    assert(!reader->failed && !writer->failed);
-    std::printf("[INFO] %d steps a piece: %d words written while %d pieces were read\n", share, during, kPieces);
-    assert(during >= share * (kPieces - 1));
-    if (share == 1) assert(during < 4 * (kPieces - 1));  // so that the wish for 4 can fail
+    const double all_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+    const int32_t during = written() - before;
+    assert(!reader->failed && !writer->failed && during >= 4);  // a step after each piece but the last, at the least
+    part[share > 0] = 1.0 - reader->prompt_ms / all_ms;
+    std::printf("[INFO] share %d%%: %d tokens written while 5 pieces were read, %.0f%% of the time\n", share, during, 100.0 * part[share > 0]);
   }
-  std::printf("[PASS] a caller who writes gets his share of steps while a prompt is read\n");
+  assert(part[1] > 0.55 && part[1] > part[0] + 0.1);  // four of the five pieces are followed by writing: 71% at most
+  std::printf("[PASS] a caller who writes gets his part of the time while a prompt is read\n");
 }
 
 // Word counts at each place of many sampled answers to one prompt.

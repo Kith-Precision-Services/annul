@@ -96,7 +96,7 @@ struct CliOptions {
   double mtp_conf_stop{0.0};    // 0 = off; >0 = stop solo MTP rollout after d>=1 if max_q < threshold
   int32_t mtp_window{0};            // rows the drafter looks back on; 0 = the model's 2,048
   int32_t warm_mtp_max_tokens{-1};  // tokens of the prompt it gets; -1 = its whole window
-  int32_t write_steps_per_read{1};  // writing steps between two pieces of a prompt while others write
+  int32_t writers_share_percent{0};  // part of the time for those who write while others read; 0 = one step a piece
   bool warm_mtp{true};
   bool elastic_kv{true};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::TQ4};
@@ -160,7 +160,8 @@ void print_usage(const char* argv0) {
       << "  --mtp-window <N>          Tokens the MTP drafter looks back on (default: the model's 2048)\n"
       << "  --warm-mtp-tokens <N>     Last tokens of the prompt the MTP drafter gets (default: its whole window)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
-      << "  --write-steps-per-read <1..64>  Writing steps between two pieces of a new prompt while others write (default: 1)\n"
+      << "  --writers-share <percent>  Part of the time that belongs to callers who write while others read a prompt\n"
+      << "                            (0..90; default: 0, one writing step after each piece)\n"
       << "  --solospec-adapter <path|off>  Path to SoloSpec LoRA adapter dir or GGUF sidecar\n"
       << "  --solospec-litetree <path>     Optional path to SoloSpec LiteTree head safetensors (alias: --mtp-litetree)\n"
       << "  --solospec-block <2..16>       SoloSpec draft block width (default: 0 = adapter config)\n"
@@ -331,10 +332,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > (1 << 20)) { err = "invalid --warm-mtp-tokens (0..1048576)"; return false; }
       opts.warm_mtp_max_tokens = static_cast<int32_t>(n);
-    } else if (arg == "--write-steps-per-read") {
+    } else if (arg == "--writers-share") {
       int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) { err = "invalid --write-steps-per-read (1..64)"; return false; }
-      opts.write_steps_per_read = static_cast<int32_t>(n);
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 90) { err = "invalid --writers-share (0..90)"; return false; }
+      opts.writers_share_percent = static_cast<int32_t>(n);
     } else if (arg == "--no-warm-mtp") {
       opts.warm_mtp = false;
     } else if (arg == "--mtp-override") {
@@ -2551,7 +2552,7 @@ class NanoScheduler {
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
         << ",\"mtp_warm_tokens\":" << (opts_.warm_mtp ? engine_.warm_mtp_tokens() : 0)
         << ",\"mtp_window\":" << engine_.mtp_window()
-        << ",\"write_steps_per_read\":" << opts_.write_steps_per_read
+        << ",\"writers_share\":" << opts_.writers_share_percent / 100.0
         << ",\"mtp_conf_stop\":" << opts_.mtp_conf_stop
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
@@ -2657,7 +2658,7 @@ class NanoScheduler {
         << ",\"mtp_batch_depth\":" << opts_.mtp_batch_depth
         << ",\"mtp_warm_tokens\":" << (opts_.warm_mtp ? engine_.warm_mtp_tokens() : 0)
         << ",\"mtp_window\":" << engine_.mtp_window()
-        << ",\"write_steps_per_read\":" << opts_.write_steps_per_read
+        << ",\"writers_share\":" << opts_.writers_share_percent / 100.0
         << ",\"mtp_conf_stop\":" << opts_.mtp_conf_stop
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
@@ -3542,12 +3543,11 @@ class NanoScheduler {
         continue;
       }
 
-      // 4. Read one piece of the next prompt: at once while nobody writes, else after every
-      // write_steps_per_read writing steps, so that a long prompt does not stop those who write.
-      const bool read_now = !prefill_sids.empty() &&
-                            (decode_sids.empty() || ++steps_since_read_ >= opts_.write_steps_per_read);
+      // 4. Read one piece of the next prompt: at once while nobody writes. Else the writers have a step after each
+      // piece, and more of them until they have had their share of the time.
+      const bool read_now = !prefill_sids.empty() && (decode_sids.empty() || writers_owed_ms_ <= 0.0);
+      const auto read_from = std::chrono::steady_clock::now();
       if (read_now) {
-        steps_since_read_ = 0;
         const int32_t sid = prefill_sids[0];
         auto& s = slots_[static_cast<size_t>(sid)];
         if (is_req_cancelled(s.req)) {
@@ -3684,6 +3684,15 @@ class NanoScheduler {
         }
         s.last_active = std::chrono::steady_clock::now();
       }
+      const auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+      };
+      const auto wrote_from = std::chrono::steady_clock::now();
+      if (read_now) {
+        const double share = opts_.writers_share_percent / 100.0;
+        writers_owed_ms_ += ms_since(read_from) * share / (1.0 - share);
+      }
+      if (prefill_sids.empty() || decode_sids.empty()) writers_owed_ms_ = 0.0;
 
       // 5. Run ONE decode step across ALL active decode slots!
       if (!decode_sids.empty()) {
@@ -3892,6 +3901,7 @@ class NanoScheduler {
             }
           }
         }
+        writers_owed_ms_ -= ms_since(wrote_from);
       }
 
       refresh_snapshot();
@@ -4230,7 +4240,7 @@ class NanoScheduler {
   kps::keel::NemoChonkAqlEngine& engine_;
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
-  int32_t steps_since_read_{0};
+  double writers_owed_ms_{0.0};  // time the writers still have before the next piece is read
   NanoSpecialTokens special_{};
   std::vector<SlotRuntime> slots_;
   mutable std::mutex mu_;
