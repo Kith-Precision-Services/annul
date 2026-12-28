@@ -121,6 +121,20 @@ void test_a_page_given_less_time(NanoScheduler& sched, const SamplingParams& sp,
   std::printf("[PASS] a page given less time goes when it is up, and before those with more\n");
 }
 
+// Where every lane is taken, the page whose time ends first makes way. Hers was used a moment ago and has half an hour,
+// the others are older and named no time: with all the serve allows they outlast her, with its default they do not.
+void test_who_names_no_time_gets_the_default(NanoScheduler& sched, const SamplingParams& sp, int32_t slots, bool has_default) {
+  const std::vector<int32_t> hers{17, 38, 17, 52};
+  auto brief = sp;
+  brief.cache_ttl_s = 1800;
+  for (int32_t i = 1; i < slots; ++i) (void)ask(sched, {18 + i, 1, 1, 1}, sp);
+  assert(ask(sched, hers, brief).cached == 0);
+  (void)ask(sched, {31, 1, 1, 1}, sp);
+  assert((ask(sched, hers, brief).cached == hers.size()) == has_default);
+  std::printf("[PASS] %s\n", has_default ? "with a default, a page in use stays and an old one that named no time goes"
+                                         : "without one, who names no time outlasts a page in use");
+}
+
 // One owner, one opening, two kinds of time. His talk was kept with none given; others start from it and go on from the
 // whole of it with half an hour. They neither take his page, nor shorten it, nor lengthen theirs by it.
 void test_his_talk_outlives_those_who_start_from_it(NanoScheduler& sched, const SamplingParams& sp) {
@@ -270,7 +284,7 @@ void test_an_answer_that_ends_keeps_its_page(
             req->cv.wait(lk, [&] { return req->done || req->failed; });
             assert(!req->failed);
           };
-          for (int32_t round = 0; round < 5; ++round) {
+          for (int32_t round = 0; round < 8; ++round) {  // each kind of card ends other answers, and all need enough of them
             std::vector<std::vector<int32_t>> prompts;
             std::vector<decltype(sched.submit({}, SamplingParams{}, {}))> calls;
             for (int32_t c = 0; c < callers; ++c) {
@@ -312,6 +326,7 @@ void test_an_answer_that_ends_keeps_its_page(
     }
     std::printf("%-16s %3d answers, %3d found their page again, %3d of them with the whole answer; %llu guesses accepted\n", names[end],
                 answers, kept, whole, static_cast<unsigned long long>(guessed));
+    std::fflush(stdout);
     assert(answers > 40 && guessed > 0 && kept == answers);
   }
   std::printf("[PASS] an answer keeps its page, however it ends\n");
@@ -388,5 +403,19 @@ int main() {
     opts.min_free_ram_mib = 0;
     test_an_answer_that_ends_keeps_its_page(engine, tok, opts);
   });
+  for (const int32_t unnamed : {0, 1800}) {
+    kps::keel::muse_test::on_its_own([&] {
+      kps::keel::NemoChonkAqlEngine engine;
+      load(engine, init);
+      CliOptions opts{};
+      opts.ctx = init.max_ctx;
+      opts.min_free_ram_mib = 0;
+      opts.slot_idle_default_s = unnamed;
+      NanoScheduler sched(engine, tok, opts);
+      SamplingParams greedy{};
+      greedy.temperature = 0.0;
+      test_who_names_no_time_gets_the_default(sched, greedy, init.max_slots, unnamed > 0);
+    });
+  }
   return kps::keel::muse_test::all_tests_ran();
 }

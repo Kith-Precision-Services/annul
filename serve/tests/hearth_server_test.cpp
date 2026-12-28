@@ -1372,13 +1372,14 @@ void test_a_page_waits_for_its_caller(const TokenizerTable& tok) {
 }
 
 // Short pages go first where room is needed, they are soon read again. But not before a long one whose time is nearer.
-void test_less_time_goes_before_short(const TokenizerTable& tok) {
+void test_less_time_goes_before_short(const TokenizerTable& tok, int32_t unnamed_s) {
   MockHearthAqlBackend backend(tok, [&](const std::string&) {
     return encode_harmony_script(tok, "<|channel|>final<|message|>Hello<|return|>");
   });
   HearthServerConfig cfg;
   cfg.max_slots = 4;
   cfg.max_ctx_per_slot = 4096;
+  cfg.slot_idle_default_s = unnamed_s;
 
   HearthServer server(backend, tok, cfg);
   std::string err;
@@ -1392,9 +1393,16 @@ void test_less_time_goes_before_short(const TokenizerTable& tok) {
   for (const char* who : {"A.", "B.", "C."}) assert(cached(who) == 0);
   assert(cached("D" + std::string(1500, 'x'), R"(,"cache_ttl_s":1800)") == 0);  // the newest and the longest
   assert(cached("E.") == 0);
-  for (const char* who : {"A.", "B.", "C.", "E."}) assert(cached(who) > 0);
+  // Where who names no time has all the serve allows, hers goes. With a default the oldest of them does.
+  if (unnamed_s == 0) {
+    for (const char* who : {"A.", "B.", "C.", "E."}) assert(cached(who) > 0);
+  } else {
+    assert(cached("D" + std::string(1500, 'x'), R"(,"cache_ttl_s":1800)") > 0);
+    for (const char* who : {"B.", "C.", "E."}) assert(cached(who) > 0);
+    assert(cached("A.") == 0);
+  }
   server.stop();
-  std::cout << "[PASS] test_less_time_goes_before_short\n";
+  std::cout << "[PASS] test_less_time_goes_before_short, default " << unnamed_s << "\n";
 }
 
 // A page with more time is not shortened. But where the call gets its slot anyway, she need not read it all again.
@@ -2050,7 +2058,7 @@ int main() {
   test_a_header_nobody_checked_names_no_owner(tok);
   test_a_page_given_less_time(tok);
   test_a_page_waits_for_its_caller(tok);
-  test_less_time_goes_before_short(tok);
+  for (const int32_t unnamed_s : {0, 1800}) test_less_time_goes_before_short(tok, unnamed_s);
   test_a_page_that_goes_anyway_is_gone_on_from(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
