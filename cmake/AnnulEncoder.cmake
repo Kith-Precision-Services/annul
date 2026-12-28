@@ -32,6 +32,10 @@ if(ANNUL_BUILD_ENCODER_SERVE
   if(ANNUL_BACKEND_CATALYST_AQL)
     target_compile_definitions(annul_encoder_serve PRIVATE ANNUL_HAS_CATALYST_AQL=1)
   endif()
+  if(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_encoder_serve PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_encoder_serve PRIVATE ${CMAKE_DL_LIBS})
+  endif()
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_encoder_serve)
   endif()
@@ -43,11 +47,15 @@ if(ANNUL_BUILD_TESTS
   add_executable(annul_encoder_parity_test
     "${ANNUL_REPO_ROOT}/keel/tests/encoder_parity_test.cpp")
   target_include_directories(annul_encoder_parity_test
-    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include" "${ANNUL_REPO_ROOT}/serve/include")
   target_link_libraries(annul_encoder_parity_test
-    PRIVATE annul_keel_vellum Threads::Threads PCRE2::8BIT)
+    PRIVATE annul_keel_vellum annul_serve_vellum_http Threads::Threads PCRE2::8BIT)
   if(ANNUL_BACKEND_CATALYST_AQL)
     target_compile_definitions(annul_encoder_parity_test PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  endif()
+  if(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_encoder_parity_test PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_encoder_parity_test PRIVATE ${CMAKE_DL_LIBS})
   endif()
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_encoder_parity_test)

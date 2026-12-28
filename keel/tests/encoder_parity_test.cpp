@@ -2,21 +2,32 @@
 // Copyright (c) 2026 KPS / Annul Contributors
 //
 // Synthetic unit tests for BERT-CLS, DistilBERT-SPLADE, and ModernBERT-Rank
-// (validates GGUF binding + CPU reference + optional Catalyst-AQL gfx1151 parity),
-// plus optional live-model CLI mode:
-//   annul_encoder_parity_test --model <gguf> [--hsaco <hsaco>] [--text <s>]
-//                             [--query <q> --doc <d>] [--gelu erf|tanh]
+// (validates GGUF binding + CPU reference + optional Catalyst-AQL gfx1151 /
+// Catalyst-CUDA sm_86 parity), plus optional live-model CLI mode:
+//   annul_encoder_parity_test --model <gguf> [--hsaco <hsaco>] [--cubin <cubin>]
+//                             [--text <s>] [--query <q> --doc <d>] [--gelu erf|tanh]
+//                             [--write-ref <file>] [--read-ref <file>]
 
+#include "kps/keel/encoder_cli.hpp"
 #include "kps/keel/encoder_engine.hpp"
 #include "kps/keel/encoder_http_wire.hpp"
+#include "kps/serve/encoder_service.hpp"
 
+#include <arpa/inet.h>
 #include <cassert>
+#include <filesystem>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -697,8 +708,250 @@ void run_wire_contract_suite() {
   std::cout << "[ok] wire contract /v1/rerank documents/texts, top_n, sort, raw logits\n";
 }
 
-void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal) {
+// Two services on CPU over real sockets: each must answer with its own model
+// id and pooling. The handlers capture the Service pointer, never loop locals,
+// so a second service must not see the first one's identity.
+std::string http_request(uint16_t port, const std::string& method,
+                         const std::string& path, const std::string& body) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(fd >= 0);
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    "Content-Length: " + std::to_string(body.size()) +
+                    "\r\nConnection: close\r\n\r\n" + body;
+  assert(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+  std::string resp;
+  char buf[4096];
+  ssize_t n = 0;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) resp.append(buf, static_cast<size_t>(n));
+  ::close(fd);
+  return resp;
+}
+
+void run_serve_two_services_suite() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "annul_encoder_serve_test";
+  fs::create_directories(dir);
+  auto write_blob = [&](const std::string& name, const std::vector<uint8_t>& blob) {
+    const fs::path p = dir / name;
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    assert(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    assert(ofs.good());
+    return p.string();
+  };
+  std::string err;
+  {
+    TinyGgufBuilder b;
+    build_tiny_bert(b, false);
+    add_bert_tokenizer(b, false);
+    write_blob("dense.gguf", b.build());
+  }
+  {
+    TinyGgufBuilder b;
+    build_tiny_bert(b, true);
+    add_bert_tokenizer(b, false);
+    write_blob("splade.gguf", b.build());
+  }
+
+  EncoderCli cli;
+  cli.host = "127.0.0.1";
+  cli.device = EncoderDeviceMode::Cpu;
+  EncoderServiceCli a;
+  a.model_path = (dir / "dense.gguf").string();
+  a.alias = "dense-alias";
+  a.port = 0;  // kernel picks a free port
+  EncoderServiceCli b;
+  b.model_path = (dir / "splade.gguf").string();
+  b.alias = "splade-alias";
+  b.port = 0;
+  kps::serve::EncoderService svc_a, svc_b;
+  assert(kps::serve::build_encoder_service(a, cli, svc_a, err));
+  assert(kps::serve::build_encoder_service(b, cli, svc_b, err));
+  std::thread ta([&svc_a]() { svc_a.edge->serve_forever(); });
+  std::thread tb([&svc_b]() { svc_b.edge->serve_forever(); });
+  const uint16_t pa = svc_a.edge->bound_port();
+  const uint16_t pb = svc_b.edge->bound_port();
+  assert(pa != 0 && pb != 0 && pa != pb);
+
+  // /v1/models: each service answers with its own model id.
+  assert(http_request(pa, "GET", "/v1/models", "").find("\"id\":\"dense-alias\"") != std::string::npos);
+  assert(http_request(pb, "GET", "/v1/models", "").find("\"id\":\"splade-alias\"") != std::string::npos);
+  // /health: each service answers with its own pooling.
+  const std::string ha = http_request(pa, "GET", "/health", "");
+  const std::string hb = http_request(pb, "GET", "/health", "");
+  assert(ha.find("\"pooling\":\"cls\"") != std::string::npos);
+  assert(hb.find("\"pooling\":\"splade\"") != std::string::npos);
+  // /v1/embeddings: each service answers with its own model id.
+  const std::string ea = http_request(pa, "POST", "/v1/embeddings", R"({"input":["hello world"]})");
+  const std::string eb = http_request(pb, "POST", "/v1/embeddings", R"({"input":["hello world"]})");
+  assert(ea.find("\"model\":\"dense-alias\"") != std::string::npos);
+  assert(eb.find("\"model\":\"splade-alias\"") != std::string::npos);
+  assert(ea.find("\"data\":[") != std::string::npos);
+  assert(eb.find("\"data\":[") != std::string::npos);
+
+  svc_a.edge->stop();
+  svc_b.edge->stop();
+  ta.join();
+  tb.join();
+  svc_a.engine.shutdown();
+  svc_b.engine.shutdown();
+  fs::remove_all(dir);
+  std::cout << "[ok] two CPU services answer with their own ids and pooling\n";
+}
+// GPU-free checks: CLI parsing of several services, the argument packer and
+// the upload piece arithmetic. These run in every build, no GPU needed.
+void run_gpu_free_suite() {
+  // --- CLI parsing: several services, per-service flags, doubled port -------
+  {
+    const char* argv[] = {"serve", "--model", "a.gguf", "--port", "9001", "--alias", "a",
+                          "--model", "b.gguf", "--port", "9002", "--pooling", "splade",
+                          "--device", "cuda", "--cuda-device", "01:00.0", "--cubin", "x.cubin"};
+    EncoderCli cli;
+    std::string err;
+    assert(parse_encoder_cli(19, const_cast<char**>(argv), cli, err));
+    assert(cli.services.size() == 2);
+    assert(cli.services[0].model_path == "a.gguf");
+    assert(cli.services[0].port == 9001);
+    assert(cli.services[0].alias == "a");
+    assert(cli.services[1].model_path == "b.gguf");
+    assert(cli.services[1].port == 9002);
+    assert(cli.services[1].pooling_override == 2);
+    assert(cli.device == EncoderDeviceMode::Cuda);
+    assert(cli.cuda_device_spec == "01:00.0");
+    assert(cli.cubin_path == "x.cubin");
+  }
+  // Doubled port refuses at parse time.
+  {
+    const char* argv[] = {"serve", "--model", "a.gguf", "--port", "9001",
+                          "--model", "b.gguf", "--port", "9001"};
+    EncoderCli cli;
+    std::string err;
+    assert(!parse_encoder_cli(9, const_cast<char**>(argv), cli, err));
+    assert(err.find("duplicate --port") != std::string::npos);
+  }
+  // Two services on the default port refuse too.
+  {
+    const char* argv[] = {"serve", "--model", "a.gguf", "--model", "b.gguf"};
+    EncoderCli cli;
+    std::string err;
+    assert(!parse_encoder_cli(5, const_cast<char**>(argv), cli, err));  // 5 entries: serve + 2x(--model,path)
+  }
+  // One --model behaves the same whatever the order of its flags.
+  {
+    const char* argv1[] = {"serve", "--port", "9100", "--alias", "m", "--model", "m.gguf",
+                           "--device", "cpu", "--pooling", "mean"};
+    const char* argv2[] = {"serve", "--device", "cpu", "--model", "m.gguf", "--pooling", "mean",
+                           "--alias", "m", "--port", "9100"};
+    EncoderCli c1, c2;
+    std::string err;
+    assert(parse_encoder_cli(11, const_cast<char**>(argv1), c1, err));
+    assert(parse_encoder_cli(11, const_cast<char**>(argv2), c2, err));
+    assert(c1.services.size() == 1 && c2.services.size() == 1);
+    assert(c1.services[0].model_path == c2.services[0].model_path);
+    assert(c1.services[0].port == c2.services[0].port);
+    assert(c1.services[0].alias == c2.services[0].alias);
+    assert(c1.services[0].pooling_override == c2.services[0].pooling_override);
+    assert(c1.device == c2.device);
+  }
+  std::cout << "[ok] CLI multi-service, doubled port, single-model flag order\n";
+
+  // --- Argument packer: offsets and values as launch_raw will read them -----
+  {
+    CudaArgPacker p;
+    std::string err;
+    assert(p.push_ptr(0x1000ull, err));
+    assert(p.template push<int32_t>(42, err));
+    assert(p.template push<float>(1.5f, err));
+    assert(p.push_ptr(0x2000ull, err));
+    const auto ptrs = p.arg_ptrs();
+    assert(ptrs.size() == 4);
+    assert(*static_cast<const uint64_t*>(ptrs[0]) == 0x1000ull);
+    assert(*static_cast<const int32_t*>(ptrs[1]) == 42);
+    assert(*static_cast<const float*>(ptrs[2]) == 1.5f);
+    assert(*static_cast<const uint64_t*>(ptrs[3]) == 0x2000ull);
+    // Every argument is 8-byte aligned and offsets are strictly increasing.
+    for (size_t i = 0; i < ptrs.size(); ++i) {
+      assert(reinterpret_cast<uintptr_t>(ptrs[i]) % 8 == 0);
+      if (i > 0) assert(ptrs[i] > ptrs[i - 1]);
+    }
+    // A second push after alignment padding keeps the earlier slots intact.
+    assert(p.template push<int32_t>(-7, err));
+    const auto ptrs2 = p.arg_ptrs();
+    assert(ptrs2.size() == 5);
+    assert(*static_cast<const uint64_t*>(ptrs2[0]) == 0x1000ull);
+    assert(*static_cast<const int32_t*>(ptrs2[1]) == 42);
+    assert(*static_cast<const int32_t*>(ptrs2[4]) == -7);
+  }
+  std::cout << "[ok] CudaArgPacker offsets and values\n";
+
+  // --- Upload piece arithmetic: every byte once, sizes not a multiple ------
+  {
+    const size_t piece = EncoderEngine::kUploadPieceBytes;
+    auto check = [&](size_t n) {
+      size_t covered = 0;
+      for (const auto& [off, len] : EncoderEngine::upload_pieces(n, piece)) {
+        assert(off == covered);  // contiguous, no overlap, no gap
+        assert(len > 0 && len <= piece);
+        covered += len;
+      }
+      assert(covered == n);
+    };
+    check(0);
+    check(1);
+    check(piece);
+    check(piece + 1);
+    check(3 * piece + 17);
+    check(100ull * 1024 * 1024 + 12345);
+    // A page is only given back when fully inside the piece.
+    const size_t page = 4096;
+    // Piece starting mid-page: first whole page starts at the next boundary.
+    auto [first, count] = EncoderEngine::whole_pages_inside(100, 3 * page, page);
+    assert(first == page && count == 2);
+    // Piece ending mid-page: the straddling last page is kept.
+    std::tie(first, count) = EncoderEngine::whole_pages_inside(0, 2 * page + 100, page);
+    assert(first == 0 && count == 2);
+    // Piece shorter than one page: nothing given back.
+    std::tie(first, count) = EncoderEngine::whole_pages_inside(100, 100, page);
+    assert(count == 0);
+    // Exact page-aligned piece gives back every page.
+    std::tie(first, count) = EncoderEngine::whole_pages_inside(0, 4 * page, page);
+    assert(first == 0 && count == 4);
+  }
+  std::cout << "[ok] upload piece arithmetic and whole-page drops\n";
+}
+void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin_path,
+                         uint32_t device_ordinal) {
+  run_gpu_free_suite();
+  run_serve_two_services_suite();
   const std::vector<int32_t> ids_short = {0, 3, 5, 7, 2};
+  // CPU-only stop-stage check: the last stage pooled by hand (CLS token,
+  // L2-normalized) equals the normal forward output, bit for bit.
+  {
+    TinyGgufBuilder b;
+    build_tiny_bert(b, false);
+    EncoderEngine eng;
+    EncoderEngineOptions opts;
+    opts.device = EncoderDeviceMode::Cpu;
+    std::string err;
+    assert(eng.load_model_from_memory(b.build(), opts, err));
+    std::vector<float> hidden, normal;
+    assert(eng.forward_hidden(ids_short, eng.config().n_layers + 1, hidden, err));
+    assert(eng.forward_ids_cpu(ids_short, normal, err));
+    assert(hidden.size() == ids_short.size() * static_cast<size_t>(eng.config().hidden));
+    // CLS pooling: first token, then L2-normalize.
+    std::vector<float> pooled(hidden.begin(), hidden.begin() + eng.config().hidden);
+    double sq = 0.0;
+    for (float v : pooled) sq += static_cast<double>(v) * static_cast<double>(v);
+    const float inv = (sq > 0.0) ? static_cast<float>(1.0 / std::sqrt(sq)) : 1.0f;
+    for (float& v : pooled) v *= inv;
+    assert(pooled == normal);
+    std::cout << "[ok] CPU stop stage n_layers+1 pooled by hand == forward\n";
+  }
   std::vector<int32_t> ids_wmma24(24u);
   for (size_t i = 0; i < ids_wmma24.size(); ++i) ids_wmma24[i] = static_cast<int32_t>((i * 7u + 1u) % 32u);
   std::vector<int32_t> ids_wmma68(68u);
@@ -760,6 +1013,35 @@ void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal)
     (void)hsaco_path;
     (void)device_ordinal;
     (void)tol;
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (!cubin_path.empty()) {
+      run_isolated(name, [&]() {
+        EncoderEngine gpu;
+        EncoderEngineOptions gopts;
+        gopts.device = EncoderDeviceMode::Cuda;
+        gopts.device_ordinal = device_ordinal;
+        gopts.cubin_path = cubin_path;
+        std::string gerr;
+        if (!gpu.load_model_from_memory(blob, gopts, gerr)) {
+          std::cerr << "[fail] CUDA load " << name << ": " << gerr << "\n";
+          _exit(1);
+        }
+        std::vector<float> gpu_out;
+        if (!gpu.forward_ids_cuda(ids, gpu_out, gerr)) {
+          std::cerr << "[fail] CUDA forward " << name << ": " << gerr << "\n";
+          _exit(2);
+        }
+        // CUDA picks kernels by head_dim / n only, so even the short cases
+        // run through FP16 WMMA inputs, not the FP32 plain kernel. Hence the
+        // WMMA tolerance (3e-3) for every CUDA case; AMD keeps its 2e-4 for
+        // short cases because its rows-and-columns rule still takes the FP32
+        // plain kernel there.
+        compare_vecs(name, cpu_out, gpu_out, 3e-3f);
+      });
+    }
+#else
+    (void)cubin_path;
 #endif
   };
 
@@ -843,6 +1125,64 @@ void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal)
       });
     }
 #endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (!cubin_path.empty()) {
+        run_isolated(name, [&]() {
+          EncoderEngine gpu;
+          EncoderEngineOptions gopts;
+          gopts.device = EncoderDeviceMode::Cuda;
+          gopts.device_ordinal = device_ordinal;
+          gopts.cubin_path = cubin_path;
+          std::string gerr;
+          if (!gpu.load_model_from_memory(blob, gopts, gerr)) {
+            std::cerr << "[fail] CUDA load " << name << ": " << gerr << "\n";
+            _exit(1);
+          }
+          std::vector<std::vector<float>> gpu_bat;
+          if (!gpu.forward_batch_ids_cuda(seqs, gpu_bat, gerr)) {
+            std::cerr << "[fail] CUDA varlen batch " << name << ": " << gerr << "\n";
+            _exit(2);
+          }
+          assert(gpu_bat.size() == seqs.size());
+          double max_vs_cpu = 0.0;
+          for (size_t i = 0; i < seqs.size(); ++i) {
+            assert(gpu_bat[i].size() == cpu_seq[i].size());
+            for (size_t j = 0; j < gpu_bat[i].size(); ++j) {
+              max_vs_cpu = std::max(max_vs_cpu,
+                                    std::fabs(static_cast<double>(gpu_bat[i][j]) -
+                                              static_cast<double>(cpu_seq[i][j])));
+            }
+          }
+          std::cout << "[parity] CUDA varlen " << name << " B=" << seqs.size()
+                    << " max_abs_vs_cpu=" << max_vs_cpu << "\n";
+          assert(max_vs_cpu <= 3e-3);
+          // CUDA picks kernels by head_dim / n only, so the same text alone
+          // and in a batch takes the same route: the results must be bit for
+          // bit equal, and a repeat must be bit for bit equal too.
+          std::vector<std::vector<float>> gpu_bat2;
+          if (!gpu.forward_batch_ids_cuda(seqs, gpu_bat2, gerr)) {
+            std::cerr << "[fail] CUDA varlen repeat " << name << ": " << gerr << "\n";
+            _exit(3);
+          }
+          for (size_t i = 0; i < seqs.size(); ++i) {
+            assert(gpu_bat[i] == gpu_bat2[i]);
+            std::vector<float> alone;
+            if (!gpu.forward_ids_cuda(seqs[i], alone, gerr)) {
+              std::cerr << "[fail] CUDA alone " << name << " seq " << i << ": " << gerr << "\n";
+              _exit(4);
+            }
+            if (alone != gpu_bat[i]) {
+              std::cerr << "[fail] CUDA alone-vs-batched differs for " << name
+                        << " seq " << i << "\n";
+              _exit(5);
+            }
+          }
+          std::cout << "[parity] CUDA varlen " << name << " alone==batched, repeat==repeat\n";
+        });
+      }
+#else
+      (void)cubin_path;
+#endif
   };
 
   { TinyGgufBuilder b; build_tiny_bert(b, false, 64, 128, 32, 64, 2);
@@ -862,22 +1202,291 @@ void run_synthetic_suite(const std::string& hsaco_path, uint32_t device_ordinal)
   run_wire_contract_suite();
 }
 
+// Reference file for real-model mode: carries the model identity (arch,
+// pooling, output_dim), the token ids and the expected vector. Written once
+// from the CPU reference (very slow at 8192 tokens) and read back so a GPU
+// parity run can compare without recomputing the reference.
+bool write_ref_file(const std::string& path, const EncoderArchConfig& cfg,
+                    const std::vector<int32_t>& ids, const std::vector<float>& vec,
+                    std::string& err) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  if (!ofs) { err = "cannot open ref file for write: " + path; return false; }
+  ofs << "annul-encoder-ref 1\n";
+  ofs << "model " << cfg.arch_name << "\n";
+  ofs << "pooling " << EncoderEngine::pooling_name(cfg.pooling) << "\n";
+  ofs << "output_dim " << cfg.output_dim() << "\n";
+  ofs << "ids";
+  for (int32_t id : ids) ofs << ' ' << id;
+  ofs << "\nvec";
+  ofs.precision(9);
+  for (float v : vec) ofs << ' ' << std::scientific << v << std::defaultfloat;
+  ofs << "\n";
+  if (!ofs) { err = "failed writing ref file: " + path; return false; }
+  return true;
+}
+
+bool read_ref_file(const std::string& path, const EncoderArchConfig& cfg,
+                   const std::vector<int32_t>& ids, std::vector<float>& vec_out,
+                   std::string& err) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) { err = "cannot open ref file: " + path; return false; }
+  std::string line;
+  std::string ref_model, ref_pooling;
+  int64_t ref_dim = -1;
+  std::vector<int32_t> ref_ids;
+  bool have_ids = false;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("annul-encoder-ref ", 0) == 0) {
+      if (line != "annul-encoder-ref 1") { err = "unsupported ref format: " + line; return false; }
+      continue;
+    }
+    std::istringstream ss(line);
+    std::string key;
+    if (!(ss >> key)) continue;
+    if (key == "model") {
+      ss >> ref_model;
+    } else if (key == "pooling") {
+      ss >> ref_pooling;
+    } else if (key == "output_dim") {
+      ss >> ref_dim;
+    } else if (key == "ids") {
+      int32_t v;
+      while (ss >> v) ref_ids.push_back(v);
+      have_ids = true;
+    } else if (key == "vec") {
+      double v;
+      while (ss >> v) vec_out.push_back(static_cast<float>(v));
+    } else {
+      err = "unknown ref key: " + key;
+      return false;
+    }
+  }
+  if (ref_model != cfg.arch_name) {
+    err = "ref model identity mismatch: ref='" + ref_model + "' model='" + cfg.arch_name + "'";
+    return false;
+  }
+  if (ref_pooling != EncoderEngine::pooling_name(cfg.pooling)) {
+    err = "ref pooling mismatch: ref='" + ref_pooling + "' model='" +
+          EncoderEngine::pooling_name(cfg.pooling) + "'";
+    return false;
+  }
+  if (ref_dim != cfg.output_dim()) {
+    err = "ref output_dim mismatch: ref=" + std::to_string(ref_dim) +
+          " model=" + std::to_string(cfg.output_dim());
+    return false;
+  }
+  if (!have_ids || ref_ids != ids) {
+    err = "ref token ids do not match the encoded ids for this input";
+    return false;
+  }
+  if (vec_out.size() != static_cast<size_t>(cfg.output_dim())) {
+    err = "ref vector size " + std::to_string(vec_out.size()) +
+          " != output_dim " + std::to_string(cfg.output_dim());
+    return false;
+  }
+  for (float v : vec_out) {
+    if (!std::isfinite(v)) { err = "ref vector contains a non-finite value"; return false; }
+  }
+  return true;
+}
+// --read-ref with no text given: take the token ids from the file, range-
+// checked against the vocabulary and max_seq, instead of encoding.
+bool read_ref_file_from_ids(const std::string& path, const EncoderArchConfig& cfg,
+                            int32_t max_seq, std::vector<int32_t>& ids_out,
+                            std::vector<float>& vec_out, std::string& err) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) { err = "cannot open ref file: " + path; return false; }
+  std::string line;
+  std::string ref_model, ref_pooling;
+  int64_t ref_dim = -1;
+  bool have_ids = false;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("annul-encoder-ref ", 0) == 0) {
+      if (line != "annul-encoder-ref 1") { err = "unsupported ref format: " + line; return false; }
+      continue;
+    }
+    std::istringstream ss(line);
+    std::string key;
+    if (!(ss >> key)) continue;
+    if (key == "model") {
+      ss >> ref_model;
+    } else if (key == "pooling") {
+      ss >> ref_pooling;
+    } else if (key == "output_dim") {
+      ss >> ref_dim;
+    } else if (key == "ids") {
+      int32_t v;
+      while (ss >> v) ids_out.push_back(v);
+      have_ids = true;
+    } else if (key == "vec") {
+      double v;
+      while (ss >> v) vec_out.push_back(static_cast<float>(v));
+    } else {
+      err = "unknown ref key: " + key;
+      return false;
+    }
+  }
+  if (ref_model != cfg.arch_name) {
+    err = "ref model identity mismatch: ref='" + ref_model + "' model='" + cfg.arch_name + "'";
+    return false;
+  }
+  if (ref_pooling != EncoderEngine::pooling_name(cfg.pooling)) {
+    err = "ref pooling mismatch: ref='" + ref_pooling + "' model='" +
+          EncoderEngine::pooling_name(cfg.pooling) + "'";
+    return false;
+  }
+  if (ref_dim != cfg.output_dim()) {
+    err = "ref output_dim mismatch: ref=" + std::to_string(ref_dim) +
+          " model=" + std::to_string(cfg.output_dim());
+    return false;
+  }
+  if (!have_ids || ids_out.empty()) {
+    err = "ref file carries no token ids";
+    return false;
+  }
+  if (static_cast<int32_t>(ids_out.size()) > max_seq) {
+    err = "ref token count " + std::to_string(ids_out.size()) +
+          " exceeds max_seq " + std::to_string(max_seq);
+    return false;
+  }
+  for (int32_t id : ids_out) {
+    if (id < 0 || id >= cfg.vocab_size) {
+      err = "ref token id " + std::to_string(id) + " out of vocabulary " +
+            std::to_string(cfg.vocab_size);
+      return false;
+    }
+  }
+  if (vec_out.size() != static_cast<size_t>(cfg.output_dim())) {
+    err = "ref vector size " + std::to_string(vec_out.size()) +
+          " != output_dim " + std::to_string(cfg.output_dim());
+    return false;
+  }
+  for (float v : vec_out) {
+    if (!std::isfinite(v)) { err = "ref vector contains a non-finite value"; return false; }
+  }
+  return true;
+}
 }  // namespace
 
+// Layer probe: one line per stage, the largest gap and the relative gap
+// (L2 of the difference over L2 of the reference), CPU against the GPU in use.
+int run_layer_probe(EncoderEngine& cpu, EncoderEngine* gpu,
+                    const std::vector<int32_t>& ids, const EncoderArchConfig& cfg,
+                    const std::string& dump_path, const std::string& compare_path,
+                    std::string& err) {
+  const int32_t n_stages = cfg.n_layers + 2;
+  std::vector<std::vector<float>> gpu_stages;
+  for (int32_t stage = 0; stage < n_stages; ++stage) {
+    std::vector<float> ref, got;
+    if (!cpu.forward_hidden(ids, stage, ref, err)) {
+      std::cerr << "CPU probe stage " << stage << " failed: " << err << "\n";
+      return 1;
+    }
+    if (gpu) {
+      if (!gpu->forward_hidden(ids, stage, got, err)) {
+        std::cerr << "GPU probe stage " << stage << " failed: " << err << "\n";
+        return 1;
+      }
+      double max_abs = 0.0, diff_sq = 0.0, ref_sq = 0.0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        max_abs = std::max(max_abs, std::fabs(d));
+        diff_sq += d * d;
+        ref_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+      }
+      const double rel = (ref_sq > 0.0) ? std::sqrt(diff_sq) / std::sqrt(ref_sq) : 0.0;
+      std::cout << "stage=" << stage << " max_abs=" << max_abs << " rel=" << rel << "\n";
+      gpu_stages.push_back(std::move(got));
+    }
+  }
+  if (!dump_path.empty() && gpu) {
+    std::ofstream ofs(dump_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      std::cerr << "dump-layers: cannot open " << dump_path << "\n";
+      return 1;
+    }
+    ofs << "annul-encoder-layers 1\n";
+    ofs << "model " << cfg.arch_name << "\n";
+    ofs << "hidden " << cfg.hidden << "\n";
+    ofs << "ids";
+    for (int32_t id : ids) ofs << ' ' << id;
+    ofs << "\n";
+    ofs.precision(9);
+    for (size_t s = 0; s < gpu_stages.size(); ++s) {
+      ofs << "stage " << s << " " << gpu_stages[s].size() << "\n";
+      for (float v : gpu_stages[s]) ofs << std::scientific << v << std::defaultfloat << ' ';
+      ofs << "\n";
+    }
+    std::cout << "[probe] dumped " << dump_path << "\n";
+  }
+  if (!compare_path.empty()) {
+    std::ifstream ifs(compare_path, std::ios::binary);
+    if (!ifs) {
+      std::cerr << "compare-layers: cannot open " << compare_path << "\n";
+      return 1;
+    }
+    std::string line;
+    bool first = true;
+    while (std::getline(ifs, line)) {
+      std::istringstream ss(line);
+      std::string key;
+      if (!(ss >> key)) continue;
+      if (key == "stage") {
+        int32_t stage = -1;
+        size_t n = 0;
+        ss >> stage >> n;
+        std::vector<float> other;
+        other.reserve(n);
+        double v;
+        while (ss >> v) other.push_back(static_cast<float>(v));
+        if (static_cast<size_t>(stage) < gpu_stages.size() &&
+            gpu_stages[static_cast<size_t>(stage)].size() == other.size()) {
+          double max_abs = 0.0, diff_sq = 0.0, ref_sq = 0.0;
+          for (size_t i = 0; i < other.size(); ++i) {
+            const double d = static_cast<double>(gpu_stages[static_cast<size_t>(stage)][i]) -
+                             static_cast<double>(other[i]);
+            max_abs = std::max(max_abs, std::fabs(d));
+            diff_sq += d * d;
+            ref_sq += static_cast<double>(other[i]) * static_cast<double>(other[i]);
+          }
+          const double rel = (ref_sq > 0.0) ? std::sqrt(diff_sq) / std::sqrt(ref_sq) : 0.0;
+          std::cout << "[compare] stage=" << stage << " max_abs=" << max_abs << " rel=" << rel << "\n";
+        } else {
+          std::cerr << "[compare] stage " << stage << " size mismatch\n";
+          return 1;
+        }
+      }
+      first = false;
+    }
+    (void)first;
+  }
+  return 0;
+}
 int main(int argc, char** argv) {
   std::string model_path;
   std::string hsaco_path;
+  std::string cubin_path;
+  std::string cuda_device_spec;
+  std::string write_ref_path;
+  std::string read_ref_path;
   std::string text = "hello world";
   std::string query;
   std::string doc;
   int32_t gelu_override = -1;
   uint32_t device_ordinal = 0;
   bool dump_json = false;
+  bool probe_layers = false;
+  std::string dump_layers_path;
+  std::string compare_layers_path;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view a(argv[i]);
     if (a == "--model" && i + 1 < argc) model_path = argv[++i];
     else if (a == "--hsaco" && i + 1 < argc) hsaco_path = argv[++i];
+    else if (a == "--cubin" && i + 1 < argc) cubin_path = argv[++i];
+    else if (a == "--cuda-device" && i + 1 < argc) cuda_device_spec = argv[++i];
+    else if (a == "--write-ref" && i + 1 < argc) write_ref_path = argv[++i];
+    else if (a == "--read-ref" && i + 1 < argc) read_ref_path = argv[++i];
     else if (a == "--text" && i + 1 < argc) text = argv[++i];
     else if (a == "--query" && i + 1 < argc) query = argv[++i];
     else if (a == "--doc" && i + 1 < argc) doc = argv[++i];
@@ -888,11 +1497,17 @@ int main(int argc, char** argv) {
       gelu_override = (g == "tanh") ? 1 : 0;
     } else if (a == "--dump-json") {
       dump_json = true;
+    } else if (a == "--probe-layers") {
+      probe_layers = true;
+    } else if (a == "--dump-layers" && i + 1 < argc) {
+      dump_layers_path = argv[++i];
+    } else if (a == "--compare-layers" && i + 1 < argc) {
+      compare_layers_path = argv[++i];
     }
   }
 
   if (model_path.empty()) {
-    run_synthetic_suite(hsaco_path, device_ordinal);
+    run_synthetic_suite(hsaco_path, cubin_path, device_ordinal);
     std::cout << "ALL_SYNTHETIC_ENCODER_TESTS_PASS\n";
     return 0;
   }
@@ -901,6 +1516,7 @@ int main(int argc, char** argv) {
   EncoderEngineOptions opts;
   opts.device = EncoderDeviceMode::Cpu;
   opts.device_ordinal = device_ordinal;
+  opts.cuda_device_spec = cuda_device_spec;
   opts.gelu_tanh_override = gelu_override;
   std::string err;
   if (!cpu.load(model_path, opts, err)) {
@@ -909,45 +1525,98 @@ int main(int argc, char** argv) {
   }
 
   const auto& cfg = cpu.config();
-  std::vector<int32_t> ids = (!query.empty() || !doc.empty())
-                                 ? cpu.tokenizer().encode_pair(query, doc, cpu.max_seq())
-                                 : cpu.tokenizer().encode_single(text, cpu.max_seq());
-  std::vector<float> cpu_out;
-  if (!cpu.forward_ids_cpu(ids, cpu_out, err)) {
-    std::cerr << "CPU forward failed: " << err << "\n";
-    return 1;
+  std::vector<int32_t> ids;
+  std::vector<float> expected;
+  // With no text given, --read-ref takes the token ids from the file
+  // (range-checked); with a text given, the ids are encoded and a mismatch
+  // against the file fails loudly.
+  const bool no_input = query.empty() && doc.empty() && text.empty();
+  if (!read_ref_path.empty() && no_input) {
+    if (!read_ref_file_from_ids(read_ref_path, cfg, cpu.max_seq(), ids, expected, err)) {
+      std::cerr << "read-ref failed: " << err << "\n";
+      return 1;
+    }
+  } else {
+    ids = (!query.empty() || !doc.empty())
+              ? cpu.tokenizer().encode_pair(query, doc, cpu.max_seq())
+              : cpu.tokenizer().encode_single(text, cpu.max_seq());
+    if (!read_ref_path.empty()) {
+      // Skip the (very slow) CPU forward: validate the stored reference
+      // against this model and input, then compare the GPU runs to it.
+      if (!read_ref_file(read_ref_path, cfg, ids, expected, err)) {
+        std::cerr << "read-ref failed: " << err << "\n";
+        return 1;
+      }
+    } else {
+      if (!cpu.forward_ids_cpu(ids, expected, err)) {
+        std::cerr << "CPU forward failed: " << err << "\n";
+        return 1;
+      }
+      if (!write_ref_path.empty()) {
+        if (!write_ref_file(write_ref_path, cfg, ids, expected, err)) {
+          std::cerr << "write-ref failed: " << err << "\n";
+          return 1;
+        }
+        std::cout << "[ref] wrote " << write_ref_path << " dim=" << expected.size() << "\n";
+      }
+    }
   }
 
+  std::vector<float> shown = expected;
+  EncoderEngine gpu;
+  bool have_gpu = false;
   if (!hsaco_path.empty()) {
-    EncoderEngine gpu;
     opts.device = EncoderDeviceMode::Aql;
     opts.hsaco_path = hsaco_path;
     if (!gpu.load(model_path, opts, err)) {
       std::cerr << "AQL load failed: " << err << "\n";
       return 1;
     }
+    have_gpu = true;
     std::vector<float> gpu_out;
     if (!gpu.forward_ids_aql(ids, gpu_out, err)) {
       std::cerr << "AQL forward failed: " << err << "\n";
       return 1;
     }
-    compare_vecs(cfg.arch_name.c_str(), cpu_out, gpu_out, 5e-3f);
-    cpu_out = std::move(gpu_out);
+    compare_vecs(cfg.arch_name.c_str(), expected, gpu_out, 5e-3f);
+    shown = std::move(gpu_out);
+  }
+  if (!cubin_path.empty()) {
+    opts.device = EncoderDeviceMode::Cuda;
+    opts.cubin_path = cubin_path;
+    if (!gpu.load(model_path, opts, err)) {
+      std::cerr << "CUDA load failed: " << err << "\n";
+      return 1;
+    }
+    have_gpu = true;
+    std::vector<float> gpu_out;
+    if (!gpu.forward_ids_cuda(ids, gpu_out, err)) {
+      std::cerr << "CUDA forward failed: " << err << "\n";
+      return 1;
+    }
+    compare_vecs(cfg.arch_name.c_str(), expected, gpu_out, 5e-3f);
+    shown = std::move(gpu_out);
+  }
+  if (probe_layers || !dump_layers_path.empty() || !compare_layers_path.empty()) {
+    if (run_layer_probe(cpu, have_gpu ? &gpu : nullptr, ids, cfg, dump_layers_path,
+                        compare_layers_path, err) != 0) {
+      return 1;
+    }
   }
 
   std::cout << "arch=" << cfg.arch_name
             << " pooling=" << EncoderEngine::pooling_name(cfg.pooling)
-            << " n_tok=" << ids.size() << " dim=" << cpu_out.size() << "\n";
+            << " n_tok=" << ids.size() << " dim=" << shown.size() << "\n";
   if (dump_json) {
     std::cout << "IDS=[";
     for (size_t i = 0; i < ids.size(); ++i) std::cout << (i ? "," : "") << ids[i];
     std::cout << "]\nVEC=[";
-    for (size_t i = 0; i < cpu_out.size(); ++i) std::cout << (i ? "," : "") << cpu_out[i];
+    for (size_t i = 0; i < shown.size(); ++i) std::cout << (i ? "," : "") << shown[i];
     std::cout << "]\n";
   } else {
     std::cout << "HEAD=[";
-    for (size_t i = 0; i < std::min<size_t>(6u, cpu_out.size()); ++i) {
-      std::cout << (i ? "," : "") << cpu_out[i];
+    for (size_t i = 0; i < std::min<size_t>(6u, shown.size()); ++i) {
+      std::cout << (i ? "," : "") << shown[i];
     }
     std::cout << "]\n";
   }

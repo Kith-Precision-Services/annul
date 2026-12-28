@@ -21,20 +21,34 @@
 
 namespace kps::keel::encoder_kernels {
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
+using fp16_t = kps::keel::gpu_compat::fp16_t;
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 __device__ __forceinline__ float enc_f16_to_f32(uint16_t bits) noexcept {
-  const _Float16 h = __builtin_bit_cast(_Float16, bits);
+  const fp16_t h = __builtin_bit_cast(fp16_t, bits);
   return static_cast<float>(h);
 }
 
-__device__ __forceinline__ _Float16 enc_f32_to_f16(float v) noexcept {
+__device__ __forceinline__ fp16_t enc_f32_to_f16(float v) noexcept {
   const float clamped = fmaxf(-65504.0f, fminf(65504.0f, v));
-  return static_cast<_Float16>(clamped);
+  return static_cast<fp16_t>(clamped);
+}
+#elif defined(__CUDACC__)
+__device__ __forceinline__ float enc_f16_to_f32(uint16_t bits) noexcept {
+  return __half2float(__ushort_as_half(bits));
 }
 
+__device__ __forceinline__ fp16_t enc_f32_to_f16(
+    float v) noexcept {
+  const float clamped = fmaxf(-65504.0f, fminf(65504.0f, v));
+  return __float2half(clamped);
+}
+#endif
+
 struct alignas(8) enc_f16x4_t {
-  _Float16 v[4];
+  fp16_t v[4];
 };
 
 __device__ __forceinline__ float enc_wave_sum(float v) noexcept {
@@ -328,8 +342,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma(
     int32_t n,
     int32_t w_is_f32,
     int32_t b_is_f16) {
-  __shared__ _Float16 sX[64][72];
-  __shared__ _Float16 sW[64][72];
+  __shared__ alignas(16) fp16_t sX[64][72];
+  __shared__ alignas(16) fp16_t sW[64][72];
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
@@ -361,8 +375,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma(
     for (int32_t p = 0; p < 4; ++p) {
       const int32_t r = x_r_base + p * 16;
       const int32_t gr = row0 + r;
-      enc_f16x4_t packed = {{static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
-                             static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)}};
+      enc_f16x4_t packed = {{static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f),
+                             static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f)}};
       if (gr < m) {
         const float* xr = x + static_cast<int64_t>(gr) * k + x_gk;
         if (k_aligned4 && x_gk + 4 <= k) {
@@ -407,8 +421,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma(
       for (int32_t p = 0; p < 4; ++p) {
         const int32_t r = x_r_base + p * 16;
         const int32_t gn = col0 + r;
-        enc_f16x4_t packed = {{static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
-                               static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)}};
+        enc_f16x4_t packed = {{static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f),
+                               static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f)}};
         if (gn < n) {
           const float* wr = w_f32 + static_cast<int64_t>(gn) * k + w_gk;
           if (k_aligned4 && w_gk + 4 <= k) {
@@ -510,8 +524,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma_64x12
     int32_t n,
     int32_t w_is_f32,
     int32_t b_is_f16) {
-  __shared__ _Float16 sX[64][40];
-  __shared__ _Float16 sW[128][40];
+  __shared__ alignas(16) fp16_t sX[64][40];
+  __shared__ alignas(16) fp16_t sW[128][40];
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
@@ -545,8 +559,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma_64x12
     for (int32_t p = 0; p < 2; ++p) {
       const int32_t r = x_r_base + p * 32;
       const int32_t gr = row0 + r;
-      enc_f16x4_t packed = {{static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
-                             static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)}};
+      enc_f16x4_t packed = {{static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f),
+                             static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f)}};
       if (gr < m) {
         const float* xr = x + static_cast<int64_t>(gr) * k + x_gk;
         if (k_aligned4 && x_gk + 4 <= k) {
@@ -591,8 +605,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma_64x12
       for (int32_t p = 0; p < 4; ++p) {
         const int32_t r = x_r_base + p * 32;
         const int32_t gn = col0 + r;
-        enc_f16x4_t packed = {{static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
-                               static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)}};
+        enc_f16x4_t packed = {{static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f),
+                               static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f)}};
         if (gn < n) {
           const float* wr = w_f32 + static_cast<int64_t>(gn) * k + w_gk;
           if (k_aligned4 && w_gk + 4 <= k) {
@@ -688,6 +702,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma_64x12
 //    Supports packed varlen batches via optional pos_ids[t] (nullptr => pos=t).
 //    Grid: (total_tokens, n_heads, 1), Block: (64, 1, 1) (supports head_dim <= 128)
 // ---------------------------------------------------------------------------
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+// AMD keeps this expression exactly (its machine code must stay identical).
+__device__ __forceinline__ float enc_rope_freq(float rope_theta, int32_t p, int32_t head_dim) noexcept {
+  return powf(rope_theta, -2.0f * static_cast<float>(p) / static_cast<float>(head_dim));
+}
+#elif defined(__CUDACC__)
+// Same value, correctly rounded: the exponent is formed in float as today,
+// then the power is taken in double and rounded back to float. The multiply
+// by the position and the cos/sin stay in float on both platforms.
+__device__ __forceinline__ float enc_rope_freq(float rope_theta, int32_t p, int32_t head_dim) noexcept {
+  const float exponent = -2.0f * static_cast<float>(p) / static_cast<float>(head_dim);
+  return static_cast<float>(pow(static_cast<double>(rope_theta), static_cast<double>(exponent)));
+}
+#endif
 extern "C" __global__ void enc_rope_neox_qkv_f32(
     float* __restrict__ qkv,
     const int32_t* __restrict__ pos_ids,
@@ -703,8 +731,7 @@ extern "C" __global__ void enc_rope_neox_qkv_f32(
 
   const int32_t pos = (pos_ids != nullptr) ? pos_ids[t] : t;
   const int32_t hidden = n_heads * head_dim;
-  const float freq = static_cast<float>(pos) *
-                     powf(rope_theta, -2.0f * static_cast<float>(p) / static_cast<float>(head_dim));
+  const float freq = static_cast<float>(pos) * enc_rope_freq(rope_theta, p, head_dim);
   const float c = cosf(freq);
   const float s = sinf(freq);
   const int64_t base = static_cast<int64_t>(t) * (3 * hidden) + static_cast<int64_t>(h) * head_dim;
@@ -916,10 +943,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
     int32_t head_dim,
     int32_t qkv_stride,
     int32_t swa_half_window) {
-  __shared__ _Float16 sQ[64][72];
-  __shared__ _Float16 sK[32][72];
-  __shared__ _Float16 sVT[64][40];
-  __shared__ _Float16 sP[64][40];
+  __shared__ alignas(16) fp16_t sQ[64][72];
+  __shared__ alignas(16) fp16_t sK[32][72];
+  __shared__ alignas(16) fp16_t sVT[64][40];
+  __shared__ alignas(16) fp16_t sP[64][40];
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;   // 0..3
@@ -951,8 +978,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
   for (int32_t p = 0; p < 8; ++p) {
     const int32_t r = ld_r_base + p * 8;
     const int32_t qr = qi_local_lo + r;
-    enc_f16x4_t qpk = {{static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
-                        static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)}};
+    enc_f16x4_t qpk = {{static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f),
+                        static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f)}};
     if (qr < seq_len_local) {
       const float4 qf = *reinterpret_cast<const float4*>(
           q_ptr + static_cast<int64_t>(seq_start + qr) * qkv_stride + h_off + ld_c);
@@ -1004,13 +1031,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
         sVT[ld_c + 2][r] = enc_f32_to_f16(vf.z);
         sVT[ld_c + 3][r] = enc_f32_to_f16(vf.w);
       } else {
-        enc_f16x4_t zpk = {{static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
-                            static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)}};
+        enc_f16x4_t zpk = {{static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f),
+                            static_cast<fp16_t>(0.0f), static_cast<fp16_t>(0.0f)}};
         *reinterpret_cast<enc_f16x4_t*>(&sK[r][ld_c]) = zpk;
-        sVT[ld_c + 0][r] = static_cast<_Float16>(0.0f);
-        sVT[ld_c + 1][r] = static_cast<_Float16>(0.0f);
-        sVT[ld_c + 2][r] = static_cast<_Float16>(0.0f);
-        sVT[ld_c + 3][r] = static_cast<_Float16>(0.0f);
+        sVT[ld_c + 0][r] = static_cast<fp16_t>(0.0f);
+        sVT[ld_c + 1][r] = static_cast<fp16_t>(0.0f);
+        sVT[ld_c + 2][r] = static_cast<fp16_t>(0.0f);
+        sVT[ld_c + 3][r] = static_cast<fp16_t>(0.0f);
       }
     }
     __syncthreads();
@@ -1083,8 +1110,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
       o2[i] *= alpha;
       o3[i] *= alpha;
 
-      sP[srow][l16] = static_cast<_Float16>(p0);
-      sP[srow][16 + l16] = static_cast<_Float16>(p1);
+      sP[srow][l16] = static_cast<fp16_t>(p0);
+      sP[srow][16 + l16] = static_cast<fp16_t>(p1);
     }
     __syncthreads();
 
@@ -1270,6 +1297,6 @@ extern "C" __global__ void enc_splade_pool_f32(
   if (lane == 0) out[static_cast<int64_t>(b) * vocab_size + v] = best;
 }
 
-#endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#endif  // defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
 
 }  // namespace kps::keel::encoder_kernels
