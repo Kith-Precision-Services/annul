@@ -30,14 +30,18 @@ class SlotChoice {
   SlotChoice(int32_t first_message_end, int32_t short_page) noexcept
       : first_message_end_(first_message_end), short_page_(short_page) {}
 
+  // Whether a request that can keep `shared` of a page's `held` tokens is the page's own conversation.
+  [[nodiscard]] bool continues(int32_t shared, int32_t held) const noexcept {
+    return shared > 0 && (shared >= first_message_end_ || shared >= held);
+  }
+
   void offer(const IdleSlot& s) noexcept {
     if (s.held <= 0) {
       if (empty_ < 0) empty_ = s.id;
       return;
     }
-    const bool continues = s.shared > 0 && (s.shared >= first_message_end_ || s.shared >= s.held);
-    if (continues && (s.shared > warm_.shared ||
-                      (s.shared == warm_.shared && s.last_used > warm_.last_used))) {
+    if (continues(s.shared, s.held) &&
+        (s.shared > warm_.shared || (s.shared == warm_.shared && s.last_used > warm_.last_used))) {
       warm_ = s;
     }
     IdleSlot& oldest = s.less_time ? oldest_less_time_ : s.held <= short_page_ ? oldest_short_ : oldest_long_;

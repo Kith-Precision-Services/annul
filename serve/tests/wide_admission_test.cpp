@@ -258,5 +258,38 @@ int main() {
     std::printf("[PASS] the same instructions do not make one talk\n");
   }
 
+  // 7. A page given less time: gone on from until it runs out, never taken over by a call that gives it less, and first
+  //    to go where room is needed, short or long.
+  {
+    int64_t passed = 0;
+    WideNamespaceLruAdmission adm(3, 0, [&] { return std::chrono::steady_clock::now() + std::chrono::seconds(passed); });
+    const auto talk = [](char c, int n) { return WidePrefixFingerprint::from_parts("[]", R"([{"role":"user","content":")" + std::string(n, c) + R"("}])"); };
+    const auto turn = [&](const WidePrefixFingerprint& fp, int32_t ttl_s) {
+      WideNamespaceLruAdmission::Lease l{};
+      assert(adm.admit_signed(house, 1, l, fp, ttl_s) == WideNamespaceLruAdmission::Result::admitted && !adm.release(true, l));
+      return l;
+    };
+    const auto his = turn(talk('A', 5000), 0), hers = turn(talk('B', 5000), 1800);
+    assert(turn(talk('B', 5000), 1800).placement == hers.placement);
+    const auto beside = turn(talk('A', 5000), 1800);
+    assert(beside.placement.lane != his.placement.lane && beside.placement.lane != hers.placement.lane);  // not his page
+    passed += 29 * 60;
+    assert(turn(talk('B', 5000), 1800).placement == hers.placement);  // her half hour begins anew with each answer
+    passed += 2 * 60;
+    assert(turn(talk('A', 5000), 0).placement == his.placement);      // his own, the full one
+    const auto small = turn(talk('c', 10), 0);
+    assert(small.placement.lane == beside.placement.lane);            // that one has run out: its lane is empty
+    assert(turn(talk('d', 10), 0).placement.lane == hers.placement.lane);  // hers is long, but nearest its end
+    assert(turn(talk('c', 10), 0).placement == small.placement);
+    WideNamespaceLruAdmission one(1, 0);
+    WideNamespaceLruAdmission::Lease a{}, b{};
+    assert(one.admit_signed(house, 1, a, talk('A', 5000), 0) == WideNamespaceLruAdmission::Result::admitted && !one.release(true, a));
+    assert(one.admit_signed(house, 2, b, talk('A', 5000), 1800) == WideNamespaceLruAdmission::Result::admitted);
+    assert(b.placement == a.placement && !one.release(true, b));      // no other lane: his page goes anyway
+    passed += 30 * 3600;
+    assert(turn(talk('A', 5000), 0).placement.scope != his.placement.scope);  // nobody stays longer than a day and some
+    std::printf("[PASS] a page given less time\n");
+  }
+
   return 0;
 }

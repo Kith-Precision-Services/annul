@@ -313,7 +313,7 @@ int serve_mini_wide_http(unsigned port, unsigned lanes, MiniWideToolRun run,
         std::optional<WideNamespaceKey> owner;
         if (req.cache_prompt) owner = page_owner(http, signed_scope, req.scope_key, now_seconds());
         WideNamespaceLruAdmission::Lease lease;
-        if (book.admit_signed(owner, http.request_id, lease, prompt) != WideNamespaceLruAdmission::Result::admitted) {
+        if (book.admit_signed(owner, http.request_id, lease, prompt, req.cache_ttl_s) != WideNamespaceLruAdmission::Result::admitted) {
             return busy();
         }
         const auto lane = std::shared_ptr<Lane>(new Lane{book, lease});

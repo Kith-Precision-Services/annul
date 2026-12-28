@@ -137,6 +137,8 @@ std::vector<int32_t> encode_harmony_script(const TokenizerTable& tok, std::strin
 
 class MockHearthAqlBackend final : public HearthAqlBackend {
  public:
+  std::function<void()> while_writing;
+
   using ScriptResolver = std::function<std::vector<int32_t>(const std::string& prompt_text)>;
 
   explicit MockHearthAqlBackend(const TokenizerTable& tok, ScriptResolver resolver,
@@ -307,6 +309,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       return false;
     }
 
+    if (while_writing && frame.decode_owners > 0) while_writing();
     ++total_frames_;
     if (frame.decode_owners > 0 && frame.prefill_owners > 0) ++mixed_frames_;
     if (frame.decode_owners > max_decode_owners_) max_decode_owners_ = frame.decode_owners;
@@ -1240,6 +1243,186 @@ void test_a_header_nobody_checked_names_no_owner(const TokenizerTable& tok) {
   std::cout << "[PASS] test_a_header_nobody_checked_names_no_owner\n";
 }
 
+// He is kept as long as the serve allows; his twins ask for half an hour. Neither a twin with the same opening nor one that
+// goes on from all he said takes his page or its time, and when room is short, whose time runs out first goes first.
+void test_a_page_given_less_time(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Hello<|return|>");
+  });
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  std::atomic<int64_t> passed{0};
+  cfg.now = [&] { return std::chrono::steady_clock::now() + std::chrono::seconds(passed.load()); };
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const std::string twin = R"(,"cache_ttl_s":1800)", soul = "One long opening the whole family shares.";
+  const auto cached = [&](const std::vector<std::string>& turns, const std::string& time = {}) {
+    std::string body = R"({"max_tokens":16,"temperature":0,"messages":[{"role":"system","content":")" + soul + "\"}";
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+      body += std::string(R"(,{"role":")") + (i % 2 == 0 ? "user" : "assistant") + R"(","content":")" + turns[i] + "\"}";
+    }
+    const auto r = server.handle_chat_json(body + "]" + time + "}", "family");
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    const auto at = r.body.find(key);
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + key.size());
+  };
+  const auto later = [&](std::chrono::seconds s) { passed += s.count(); };
+  const std::vector<std::string> his{"Tell me about the river."}, hers{"Tell me about the lamp."}, forked{his[0], "Hello", "And the ladder?"};
+
+  assert(cached(his) == 0);
+  assert(cached(hers, twin) == 0);    // the same opening is not his page
+  assert(cached(forked, twin) == 0);  // nor may she go on in it: it has more time than she leaves it
+  assert(cached(hers, twin) > 0 && cached(forked, twin) > 0);
+  later(std::chrono::minutes(31));
+  assert(cached(his) > 0);                                       // his is still there
+  assert(cached(hers, twin) == 0 && cached(forked, twin) == 0);  // hers are gone
+  later(std::chrono::minutes(29));
+  assert(cached(hers, twin) > 0);  // each answer starts her half hour anew
+  later(std::chrono::minutes(29));
+  assert(cached(hers) > 0);        // asked for by one who leaves it more time, it is kept that long
+  later(std::chrono::hours(2));
+  assert(cached(hers) > 0 && cached(his) > 0);
+
+  assert(cached({"A."}) == 0 && cached({"B."}, twin) == 0);  // four lanes, all full; hers is the newest page
+  assert(cached({"C."}) == 0);
+  assert(cached(his) > 0 && cached(hers) > 0 && cached({"A."}) > 0);  // and hers is the one that went
+  assert(cached({"B."}, twin) == 0);
+  later(std::chrono::hours(30));
+  assert(cached(his) == 0);  // the serve's own limit
+  for (const char* wrong : {R"(,"cache_ttl_s":0)", R"(,"cache_ttl_s":-5)", R"(,"cache_ttl_s":"1800")", R"(,"cache_ttl_s":1.5)", R"(,"cache_ttl_s":true)"}) {
+    assert(server.handle_chat_json(R"({"messages":[{"role":"user","content":"Hi"}])" + std::string(wrong) + "}").http_status == 400);
+  }
+  assert(server.handle_chat_json(R"({"messages":[{"role":"user","content":"Hi"}],"cache_ttl_s":null})").http_status == 200);
+  server.stop();
+  std::cout << "[PASS] test_a_page_given_less_time\n";
+}
+
+// Her half hour runs out while she is already back and waits for the server to look: her page is still hers. One who comes
+// after it has run out finds nothing, however late the server looks.
+void test_a_page_waits_for_its_caller(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Hello<|return|>");
+  });
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+  std::atomic<int64_t> passed{0};
+  std::atomic<int> hold{0};  // 1: the next to ask for the time waits; 2: it does
+  cfg.now = [&] {
+    if (int one = 1; hold.compare_exchange_strong(one, 2)) {
+      while (hold == 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return std::chrono::steady_clock::now() + std::chrono::seconds(passed.load());
+  };
+
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const auto cached = [&] {
+    const auto r = server.handle_chat_json(R"({"max_tokens":16,"temperature":0,"cache_ttl_s":1800,"messages":[{"role":"user","content":"Tell me about the river."}]})", "her");
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    return std::atoi(r.body.c_str() + r.body.find(key) + key.size());
+  };
+  const auto queued = [&] { return server.health_json().find("\"slots_queued\":1") != std::string::npos; };
+  const auto comes_back = [&](std::chrono::minutes before, std::chrono::minutes after) {
+    hold = 1;  // the server looks at its pages once a second; there it stops
+    while (hold != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    passed += std::chrono::seconds(before).count();
+    int got = -1;
+    std::thread caller([&] { got = cached(); });
+    while (!queued()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    passed += std::chrono::seconds(after).count();
+    hold = 0;
+    caller.join();
+    return got;
+  };
+  assert(cached() == 0);
+  assert(comes_back(std::chrono::minutes(29), std::chrono::minutes(2)) > 0);
+  assert(comes_back(std::chrono::minutes(31), std::chrono::minutes(0)) == 0);
+  backend.while_writing = [&] { passed += 2400; };  // an answer of more than her half hour: her time begins at its end
+  assert(cached() > 0);
+  backend.while_writing = {};
+  assert(cached() > 0);
+
+  // A call that would go on from it, but wants a slot where somebody writes, does not hold it up.
+  const auto pinned = [&](const char* text, const char* who, int slot) {
+    const auto r = server.handle_chat_json(R"({"max_tokens":16,"temperature":0,"id_slot":)" + std::to_string(slot) + R"(,"messages":[{"role":"user","content":")" + text + "\"}]}", who);
+    assert(r.http_status == 200);
+  };
+  std::atomic<int> steps{0};
+  backend.while_writing = [&] { ++steps; std::this_thread::sleep_for(std::chrono::milliseconds(400)); };
+  std::thread writer([&] { pinned("A long answer, please.", "his", 3); });
+  while (steps < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  std::thread waits([&] { pinned("Tell me about the river.", "her", 3); });
+  while (!queued()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  passed += 31 * 60;
+  const int then = steps;
+  while (steps < then + 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(cached() == 0);
+  writer.join();
+  waits.join();
+  backend.while_writing = {};
+  server.stop();
+  std::cout << "[PASS] test_a_page_waits_for_its_caller\n";
+}
+
+// Short pages go first where room is needed, they are soon read again. But not before a long one whose time is nearer.
+void test_less_time_goes_before_short(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Hello<|return|>");
+  });
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 4096;
+
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const auto cached = [&](const std::string& text, const std::string& time = {}) {
+    const auto r = server.handle_chat_json(R"({"max_tokens":16,"temperature":0,"messages":[{"role":"user","content":")" + text + "\"}]" + time + "}", text.substr(0, 1));
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    return std::atoi(r.body.c_str() + r.body.find(key) + key.size());
+  };
+  for (const char* who : {"A.", "B.", "C."}) assert(cached(who) == 0);
+  assert(cached("D" + std::string(1500, 'x'), R"(,"cache_ttl_s":1800)") == 0);  // the newest and the longest
+  assert(cached("E.") == 0);
+  for (const char* who : {"A.", "B.", "C.", "E."}) assert(cached(who) > 0);
+  server.stop();
+  std::cout << "[PASS] test_less_time_goes_before_short\n";
+}
+
+// A page with more time is not shortened. But where the call gets its slot anyway, she need not read it all again.
+void test_a_page_that_goes_anyway_is_gone_on_from(const TokenizerTable& tok) {
+  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+    return encode_harmony_script(tok, "<|channel|>final<|message|>Hello<|return|>");
+  });
+  HearthServerConfig cfg;
+  cfg.max_slots = 1;
+  cfg.max_ctx_per_slot = 4096;
+
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const auto cached = [&](const std::string& text, const std::string& time = {}) {
+    const auto r = server.handle_chat_json(R"({"max_tokens":16,"temperature":0,"messages":[{"role":"user","content":")" + text + "\"}]" + time + "}", text.substr(0, 1));
+    assert(r.http_status == 200);
+    const std::string key = "\"cached_tokens\":";
+    return std::atoi(r.body.c_str() + r.body.find(key) + key.size());
+  };
+  assert(cached("A.") == 0);
+  assert(cached("A.", R"(,"cache_ttl_s":1800)") > 0);         // his page has more time, but there is no other slot
+  assert(cached("A.") > 0 && cached("A.", R"(,"cache_ttl_s":1800,"id_slot":0)") > 0);  // nor where she asks for this one
+  assert(cached("B.", R"(,"cache_ttl_s":1800)") == 0);        // a stranger's it is not
+  server.stop();
+  std::cout << "[PASS] test_a_page_that_goes_anyway_is_gone_on_from\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1865,6 +2048,10 @@ int main() {
   test_a_page_remembers_how_long_it_was(tok);
   test_a_call_that_keeps_nothing_teaches_nothing(tok);
   test_a_header_nobody_checked_names_no_owner(tok);
+  test_a_page_given_less_time(tok);
+  test_a_page_waits_for_its_caller(tok);
+  test_less_time_goes_before_short(tok);
+  test_a_page_that_goes_anyway_is_gone_on_from(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);

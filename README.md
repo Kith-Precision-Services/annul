@@ -203,7 +203,8 @@ It serves `/v1/chat/completions` (streaming, tools), `/completion`, `/v1/models`
 Prompts may hold 32,768 tokens and answers 4,096 (`--prompt-budget`, `--draw-budget`).
 
 A conversation is kept on its lane and its next turn goes on from there. Several people or agents on one server each send
-their own name in `"scope_key"`, so that nobody continues another's; `"cache_prompt": false` keeps nothing of a call.
+their own name in `"scope_key"`, so that nobody continues another's; `"cache_prompt": false` keeps nothing of a call, and
+`"cache_ttl_s": 1800` lets what it leaves behind be gone on from for half an hour after its answer instead of 29 hours.
 
 ## Licensing, CI Hygiene & Sponsorship
 
