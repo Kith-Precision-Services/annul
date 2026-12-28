@@ -664,9 +664,232 @@ void test_kept_walks_store_rules() {
     const char* bad[] = {"annul", "--keep-walks-gib", "-1"};
     assert(!parse_cli(3, const_cast<char**>(bad), o, e) && !e.empty());
   }
+  // A page written under another model or build is as if it did not exist.
+  {
+    kps::serve::KeptWalkStore store(kps::serve::KeptWalkConfig{dir.string()});
+    assert(store.save(id, page, tokens, {}, 0, 0, /*keep=*/true, err));
+    kps::serve::KeptWalkLoaded loaded;
+    kps::serve::KeptWalkIdentity wrong_model = id;
+    wrong_model.model_sha256[0] ^= 0x5a;
+    assert(!store.find(wrong_model, tokens, 0, loaded, err));
+    kps::serve::KeptWalkIdentity wrong_build = id;
+    wrong_build.settings = "another build";
+    assert(!store.find(wrong_build, tokens, 0, loaded, err));
+    assert(store.find(id, tokens, 0, loaded, err));
+    assert(loaded.tokens == tokens);
+  }
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
   std::printf("[PASS] kept walks: keep-nothing, free space, age and budget rules\n");
+}
+
+// Scope, keep-nothing, the file's own end of life, and what a cut file is worth.
+void test_kept_walks_scope_ttl_and_truncation(
+    kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts,
+    const SamplingParams& greedy) {
+  opts.mtp_depth = 0;
+  opts.ink_prompt_reuse = false;
+  opts.slot_idle_ttl_s = 300;
+  const std::filesystem::path dir = kept_walks_dir("scope");
+  opts.keep_walks_dir = dir.string();
+  std::vector<int32_t> prompt;
+  for (int32_t i = 0; i < 21; ++i) prompt.push_back((i * 13 + 5) % 60);
+  auto ask_scoped = [&](NanoScheduler& sched, const std::vector<int32_t>& p, const std::string& scope,
+                        bool cache_prompt, int32_t ttl_s) {
+    SamplingParams sp = greedy;
+    sp.max_tokens = 1;
+    sp.scope_key = scope;
+    sp.cache_prompt = cache_prompt;
+    sp.cache_ttl_s = ttl_s;
+    const auto req = sched.submit(p, sp, {});
+    std::unique_lock<std::mutex> lk(req->mu);
+    req->cv.wait(lk, [&] { return req->done || req->failed; });
+    assert(!req->failed);
+    assert(req->generated_tokens == 1);
+    return Answer{req->cached_tokens, req->final_reasoning + req->final_content};
+  };
+  {
+    NanoScheduler sched(engine, tok, opts);
+    sched.set_kept_walk_identity(test_model_sha256());
+    // Another scope_key reads cold, and so does a caller who names none.
+    const Answer first = ask_scoped(sched, prompt, "her", true, 0);
+    assert(first.cached == 0);
+    assert(wait_for_kept_len(dir, prompt.size(), 10000));
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "him", true, 0).cached == 0);
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "", true, 0).cached == 0);
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "her", true, 0).cached == prompt.size());
+    // cache_prompt false leaves no page and no file.
+    const size_t before = ncwk_files(dir).size();
+    assert(ask_scoped(sched, prompt, "her", false, 0).cached == 0);
+    assert(ncwk_files(dir).size() == before);
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "her", true, 0).cached == prompt.size());
+    // A file past its own end of life is not read, and is deleted.
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "short", true, 1).cached == 0);
+    assert(wait_for_kept_len(dir, prompt.size(), 10000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "short", true, 1).cached == 0);
+    assert(!ncwk_files(dir).empty());  // her file is still there; the short one is gone
+    for (const auto& f : ncwk_files(dir)) {
+      kps::serve::kept_walks_detail::Footer footer;
+      kps::serve::kept_walks_detail::Tail tail;
+      assert(kps::serve::kept_walks_detail::read_footer_at(f, footer));
+      assert(kps::serve::kept_walks_detail::read_tail_at(f, footer, tail));
+      assert(tail.owner != "named:short");
+    }
+    // A call that gives less time than the page still has reads anew; one that gives as much takes it over.
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "long", true, 60).cached == 0);
+    assert(wait_for_kept_len(dir, prompt.size(), 10000));
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "long", true, 1).cached == 0);
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "long", true, 60).cached == prompt.size());
+    // A file cut short at any quarter is never believed.
+    std::filesystem::path file;
+    for (const auto& f : ncwk_files(dir)) {
+      kps::serve::kept_walks_detail::Footer footer;
+      kps::serve::kept_walks_detail::Tail tail;
+      if (kps::serve::kept_walks_detail::read_footer_at(f, footer) &&
+          kps::serve::kept_walks_detail::read_tail_at(f, footer, tail) && tail.owner == "named:long") {
+        file = f;
+      }
+    }
+    assert(!file.empty());
+    std::vector<uint8_t> whole;
+    {
+      std::ifstream in(file, std::ios::binary);
+      whole.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    for (const size_t quarter : {1u, 2u, 3u}) {
+      assert(::truncate(file.c_str(), static_cast<off_t>(whole.size() * quarter / 4)) == 0);
+      drop_pages(sched, engine);
+      assert(ask_scoped(sched, prompt, "long", true, 60).cached == 0);
+      // The cold answer writes a fresh file; let it land before cutting again.
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    {
+      std::ofstream out(file, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(whole.data()), static_cast<std::streamsize>(whole.size()));
+    }
+    drop_pages(sched, engine);
+    assert(ask_scoped(sched, prompt, "long", true, 60).cached == prompt.size());
+  }
+  // A folder that cannot be made writes nothing, and the answer still comes.
+  {
+    const std::filesystem::path blocker = kept_walks_dir("blocker") / "blocker";
+    {
+      std::ofstream out(blocker);
+      out << "not a folder";
+    }
+    CliOptions broken = opts;
+    broken.keep_walks_dir = (blocker / "walks").string();
+    NanoScheduler sched(engine, tok, broken);
+    sched.set_kept_walk_identity(test_model_sha256());
+    SamplingParams sp = greedy;
+    sp.max_tokens = 1;
+    sp.scope_key = "her";
+    const auto req = sched.submit(prompt, sp, {});
+    std::unique_lock<std::mutex> lk(req->mu);
+    req->cv.wait(lk, [&] { return req->done || req->failed; });
+    assert(!req->failed && req->generated_tokens == 1);
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::printf("[PASS] kept walks: another scope reads cold, cache_prompt false keeps nothing, expiry and cut files\n");
+}
+
+// Two callers who finish at the same moment each keep their own file and answer back.
+void test_kept_walks_two_callers_at_once(kps::keel::NemoChonkAqlEngine& engine,
+                                         const kps::keel::TokenizerTable& tok, CliOptions opts,
+                                         const SamplingParams& greedy) {
+  opts.mtp_depth = 0;
+  opts.ink_prompt_reuse = false;
+  opts.slot_idle_ttl_s = 300;
+  const std::filesystem::path dir = kept_walks_dir("two");
+  opts.keep_walks_dir = dir.string();
+  {
+    NanoScheduler sched(engine, tok, opts);
+    sched.set_kept_walk_identity(test_model_sha256());
+    auto ask = [&](const std::vector<int32_t>& prompt, const char* scope) {
+      SamplingParams sp = greedy;
+      sp.max_tokens = 1;
+      sp.scope_key = scope;
+      const auto req = sched.submit(prompt, sp, {});
+      std::unique_lock<std::mutex> lk(req->mu);
+      req->cv.wait(lk, [&] { return req->done || req->failed; });
+      assert(!req->failed);
+      return Answer{req->cached_tokens, req->final_reasoning + req->final_content};
+    };
+    std::vector<int32_t> p1, p2;
+    for (int32_t i = 0; i < 21; ++i) {
+      p1.push_back((i * 13 + 5) % 60);
+      p2.push_back((i * 17 + 11) % 60);
+    }
+    Answer first1, first2;
+    std::thread t1([&] { first1 = ask(p1, "one"); });
+    std::thread t2([&] { first2 = ask(p2, "two"); });
+    t1.join();
+    t2.join();
+    assert(first1.cached == 0 && first2.cached == 0);
+    // Wait until both callers' files have landed before dropping the pages.
+    {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      for (;;) {
+        int landed = 0;
+        for (const auto& f : ncwk_files(dir)) {
+          kps::serve::kept_walks_detail::Footer footer;
+          if (kps::serve::kept_walks_detail::read_footer_at(f, footer) && footer.kept_len == 21) ++landed;
+        }
+        if (landed >= 2) break;
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    }
+    // Each gets its own file, and its own answer back.
+    drop_pages(sched, engine);
+    const Answer again1 = ask(p1, "one");
+    drop_pages(sched, engine);
+    const Answer again2 = ask(p2, "two");
+    assert(again1.cached == 21 && again1.text == first1.text);
+    assert(again2.cached == 21 && again2.text == first2.text);
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::printf("[PASS] two callers finishing together each keep their own walk\n");
+}
+
+// A page of many chunks is copied a batch at a time: no batch holds the slot's lock long.
+void test_capture_batches_hold_no_one_up(kps::keel::NemoChonkAqlEngine& engine) {
+  std::string err;
+  std::vector<int32_t> prompt;
+  for (int32_t i = 0; i < 100; ++i) prompt.push_back((i * 13 + 5) % 60);  // seven chunks of 16
+  int32_t first_tok = 0;
+  engine.reset_slot(0);
+  engine.select_slot(0);
+  assert(engine.prefill(prompt, first_tok, nullptr, false, err));
+  kps::keel::NemoChonkAqlEngine::SlotPage whole;
+  size_t next_unit = 0;
+  bool done = false;
+  assert(engine.capture_slot_page(0, whole, 0, SIZE_MAX, next_unit, done, err) && done);
+  kps::keel::NemoChonkAqlEngine::SlotPage batched;
+  size_t unit = 0;
+  bool whole_done = false;
+  while (!whole_done) {
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(engine.capture_slot_page(0, batched, unit, whole.chunk_total_bytes, unit, whole_done, err));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    assert(ms < 50.0);
+  }
+  assert(batched.kv_bytes.size() == whole.kv_bytes.size());
+  assert(std::memcmp(batched.kv_bytes.data(), whole.kv_bytes.data(), whole.kv_bytes.size()) == 0);
+  assert(batched.cur_pos == whole.cur_pos && batched.gdp_ssm == whole.gdp_ssm);
+  std::printf("[PASS] a page of many chunks is copied a batch at a time\n");
 }
 
 }  // namespace
@@ -741,5 +964,8 @@ int main() {
   test_kept_walks_round(engine, tok, opts, greedy, "draft", 3);
   test_kept_walks_round(engine, tok, opts, greedy, "nodraft", 0);
   test_kept_walks_store_rules();
+  test_kept_walks_scope_ttl_and_truncation(engine, tok, opts, greedy);
+  test_kept_walks_two_callers_at_once(engine, tok, opts, greedy);
+  test_capture_batches_hold_no_one_up(engine);
   return 0;
 }
