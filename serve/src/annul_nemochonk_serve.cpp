@@ -7,6 +7,7 @@
 // chunked prefill interleaving, exact full-prefix multi-turn KV/GDP reuse, idle TTL reclaim to
 // 0.0 MiB, native Mistral 5 thinking/tool-call template & SSE streaming, and exact sampling.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/nemochonk_aql_engine.hpp"
 #include "kps/keel/pixtral_vision_config.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
@@ -175,6 +176,7 @@ void print_usage(const char* argv0) {
       << "  --host <ip>               Server listen IP (default: 127.0.0.1)\n"
       << "  --port <port>             Server listen port (default: 8145)\n"
       << "  --alias <name>            Served model alias (default: mistral5-nano)\n"
+      << "  --version                 Say which commit this is, and stop\n"
       << "  -h, --help                Show this message\n";
 }
 
@@ -535,6 +537,8 @@ struct SamplingParams {
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
   std::vector<std::string> stop;
+  std::string scope_key;    // whose call it is; what is kept of it meets only calls of the same owner. Empty: the shared one
+  bool cache_prompt{true};  // false: nothing kept is read for it, and nothing of it is kept
 
   bool tool_name_trie_active() const noexcept {
     return tool_choice != ToolChoiceMode::None && !offered_tool_names.empty();
@@ -910,6 +914,13 @@ bool render_mistral5_request(
     }
     if (auto it = root.find("stream"); it != root.end() && it->second != "null") {
       out_sp.stream = parse_json_bool(it->second, "stream");
+    }
+    if (auto it = root.find("cache_prompt"); it != root.end() && it->second != "null") {
+      out_sp.cache_prompt = parse_json_bool(it->second, "cache_prompt");
+    }
+    if (auto it = root.find("scope_key"); it != root.end() && it->second != "null") {
+      if (!it->second.starts_with('"')) throw std::runtime_error("scope_key must be a string");
+      out_sp.scope_key = jw::string(it->second);
     }
     if (auto it = root.find("stream_options"); it != root.end() && it->second != "null") {
       auto so = jw::object(it->second);
@@ -1669,7 +1680,8 @@ struct NanoRequest {
   size_t generated_tokens{0};
   size_t generated_reasoning_tokens{0};
   double prompt_ms{0.0};
-  double predicted_ms{0.0};
+  double predicted_ms{0.0};  // from its first word to its latest or its end, others' turns included
+  std::chrono::steady_clock::time_point first_word_at{};
   uint64_t draft_proposed{0};
   uint64_t draft_accepted{0};
   uint64_t reuse_proposed{0};
@@ -1679,6 +1691,14 @@ struct NanoRequest {
   std::string final_reasoning;
   std::vector<ParsedToolCall> final_tool_calls;
 
+  void count_word() {
+    if (generated_tokens++ == 0) first_word_at = std::chrono::steady_clock::now();
+    wrote_until_now();
+  }
+  void wrote_until_now() {
+    if (generated_tokens == 0) return;
+    predicted_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - first_word_at).count();
+  }
   void push_sse(std::string evt) {
     std::lock_guard<std::mutex> lk(mu);
     sse_queue.push_back(std::move(evt));
@@ -2632,6 +2652,7 @@ class NanoScheduler {
   struct SlotRuntime {
     SlotPhase phase{SlotPhase::Idle};
     bool has_vision{false};
+    std::string owner;  // the scope_key of the call whose page this is
     std::vector<int32_t> cached_tokens;
     std::vector<int32_t> ckpt_tokens;
     std::vector<float> ckpt_logits;
@@ -2794,11 +2815,13 @@ class NanoScheduler {
     s.ckpt_tokens.clear();
     s.ckpt_logits.clear();
     s.has_vision = false;
+    s.owner.clear();
     s.phase = SlotPhase::Idle;
   }
 
   void finish_slot(int32_t sid, const std::string& finish_reason) {
     auto& s = slots_[static_cast<size_t>(sid)];
+    const bool keeps = !s.req || s.req->sp.cache_prompt;
     if (s.req && s.parser) {
       const ParseDelta tail = s.parser->finish();
       emit_delta_sse(s, tail);
@@ -2837,7 +2860,7 @@ class NanoScheduler {
     s.tc_trie.clear();
     s.tc_trie_node = 0;
     s.last_active = std::chrono::steady_clock::now();
-    if (opts_.slot_idle_ttl_s == 0) {
+    if (opts_.slot_idle_ttl_s == 0 || !keeps) {
       forget_page(sid);
     } else if (!s.cached_tokens.empty() &&
                s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
@@ -2969,11 +2992,12 @@ class NanoScheduler {
     done_out = false;
     auto& s = slots_[static_cast<size_t>(sid)];
     if (kps::keel::is_eog(tok_, static_cast<uint64_t>(tid))) {
+      s.req->wrote_until_now();  // the step that ended the answer was hers too
       finish_slot(sid, "stop");
       done_out = true;
       return true;
     }
-    ++s.req->generated_tokens;
+    s.req->count_word();
     s.history.push_back(tid);
     const bool was_in_think = s.in_think;
     const std::string piece = kps::keel::token_to_piece(tok_, static_cast<uint64_t>(tid), /*special=*/true);
@@ -3008,7 +3032,6 @@ class NanoScheduler {
     done_out = false;
     need_fallback_plain = false;
     out_b4_draft_ms = 0.0;
-    const auto t_step0 = std::chrono::steady_clock::now();
     auto& s = slots_[static_cast<size_t>(sid)];
     engine_.select_slot(sid);
     const int32_t base_pos = engine_.slot_pos(sid);
@@ -3259,10 +3282,6 @@ class NanoScheduler {
     if (used_solospec && use_b4) {
       s.b4_costs.settle_split(N, eff_path_len, out_b4_draft_ms, std::max(0.001, verify_ms));
     }
-    const double step_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - t_step0)
-                               .count();
-    s.req->predicted_ms += step_ms;
 
     const int32_t emit_limit = (eog_idx >= 0) ? (eog_idx + 1) : vres.n_committed;
     for (int32_t k = 0; k < emit_limit; ++k) {
@@ -3301,7 +3320,7 @@ class NanoScheduler {
 
   // Match full cached_tokens first; otherwise fall back to saved prompt-end GDP checkpoint
   // so stripped assistant thinking on Turn N+1 still reuses the entire prior prompt KV+GDP!
-  int32_t pick_slot_for(const std::vector<int32_t>& prompt, bool has_vision, size_t& out_lcp, bool& out_use_ckpt) {
+  int32_t pick_slot_for(const std::vector<int32_t>& prompt, const SamplingParams& sp, bool has_vision, size_t& out_lcp, bool& out_use_ckpt) {
     out_lcp = 0;
     out_use_ckpt = false;
     int32_t best_prefix_sid = -1;
@@ -3319,7 +3338,7 @@ class NanoScheduler {
           lru_time = s.last_active;
           lru_cached = static_cast<int32_t>(i);
         }
-        if (has_vision || s.has_vision) continue;
+        if (has_vision || s.has_vision || !sp.cache_prompt || s.owner != sp.scope_key) continue;
         const bool has_ckpt = engine_.slot_checkpoint_bytes(static_cast<int32_t>(i)) > 0;
         const auto m = kps::serve::match_page(
             prompt, s.cached_tokens,
@@ -3406,7 +3425,7 @@ class NanoScheduler {
           }
           size_t lcp = 0;
           bool use_ckpt = false;
-          const int32_t sid = pick_slot_for(front->prompt_tokens, front->has_vision(), lcp, use_ckpt);
+          const int32_t sid = pick_slot_for(front->prompt_tokens, front->sp, front->has_vision(), lcp, use_ckpt);
           if (sid < 0) break;
           auto req = std::move(front);
           queue_.pop_front();
@@ -3431,6 +3450,7 @@ class NanoScheduler {
           s.total_requests++;
           s.req = std::move(req);
           s.has_vision = s.req->has_vision();
+          s.owner = s.req->sp.scope_key;
           s.req->cached_tokens = lcp;
           s.req->speculative_active =
               engine_.has_solospec_adapter() || opts_.ink_prompt_reuse ||
@@ -3647,7 +3667,6 @@ class NanoScheduler {
                 std::vector<int32_t> emitted;
                 kps::keel::NemoChonkStepStats st{};
                 const int32_t feed_tok = s.next_tok;
-                const auto t_mtp0 = std::chrono::steady_clock::now();
                 bool ok = true;
                 if (s.req->sp.temperature <= 0.0) {
                   const float conf_stop = static_cast<float>(opts_.mtp_conf_stop);
@@ -3666,10 +3685,6 @@ class NanoScheduler {
                 if (!ok) {
                   fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
                 } else {
-                  const double mtp_ms = std::chrono::duration<double, std::milli>(
-                                            std::chrono::steady_clock::now() - t_mtp0)
-                                            .count();
-                  s.req->predicted_ms += mtp_ms;
                   s.req->draft_proposed += static_cast<uint64_t>(st.mtp_proposed);
                   s.req->draft_accepted += static_cast<uint64_t>(st.mtp_accepted);
                   total_draft_proposed_.fetch_add(static_cast<uint64_t>(st.mtp_proposed), std::memory_order_relaxed);
@@ -3707,7 +3722,6 @@ class NanoScheduler {
                   const double pl_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - t_pl0)
                                            .count();
-                  s.req->predicted_ms += b4_draft_ms + pl_ms;
                   if (wait_b4_plain) {
                     s.b4_costs.settle_split(1, 1, b4_draft_ms, std::max(0.001, pl_ms));
                   }
@@ -3806,11 +3820,9 @@ class NanoScheduler {
                     ema_batched_k_ = 0.3 * static_cast<double>(run_sids.size()) + 0.7 * ema_batched_k_;
                   }
                 }
-                const double per_slot_ms = bat_ms / static_cast<double>(run_sids.size());
                 for (size_t i = 0; i < run_sids.size(); ++i) {
                   const int32_t sid = run_sids[i];
                   auto& s = slots_[static_cast<size_t>(sid)];
-                  s.req->predicted_ms += per_slot_ms;
                   s.cached_tokens.push_back(run_toks[i]);
                   const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
                   const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
@@ -4130,11 +4142,9 @@ class NanoScheduler {
         ema_batched_k_ = 0.3 * static_cast<double>(B) + 0.7 * ema_batched_k_;
       }
     }
-    const double per_slot_ms = bat_ms / static_cast<double>(B);
     for (int32_t b = 0; b < B; ++b) {
       const int32_t sid = run_sids[static_cast<size_t>(b)];
       auto& s = slots_[static_cast<size_t>(sid)];
-      s.req->predicted_ms += per_slot_ms;
       s.req->draft_proposed += static_cast<uint64_t>(D_draft);
       s.req->draft_accepted += static_cast<uint64_t>(n_acc[static_cast<size_t>(b)]);
       total_draft_proposed_.fetch_add(static_cast<uint64_t>(D_draft), std::memory_order_relaxed);
@@ -5330,6 +5340,7 @@ int run_self_test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_nemochonk_serve")) return 0;
   CliOptions opts{};
   std::string err;
   if (!parse_cli(argc, argv, opts, err)) {

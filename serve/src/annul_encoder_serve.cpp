@@ -8,6 +8,7 @@
 // One --model begins a new service; each service gets its own HttpEdge on its
 // own thread. On CUDA all services share one CudaRuntime and one loaded cubin.
 
+#include "kps/keel/annul_commit.hpp"
 #include "kps/keel/encoder_cli.hpp"
 #include "kps/keel/encoder_engine.hpp"
 #include "kps/keel/encoder_http_wire.hpp"
@@ -50,12 +51,14 @@ void print_usage(const char* argv0) {
       << "  --pooling <auto|cls|mean|splade|rank>\n"
       << "  --normalize <auto|on|off>     L2-normalize dense embeddings\n"
       << "  --gelu <erf|tanh>             Override GELU approximation\n"
+      << "  --version                     Say which commit this is, and stop\n"
       << "  -h, --help                    Show help\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kps::keel::said_version(argc, argv, "annul_encoder_serve")) return 0;
   kps::keel::encoder::EncoderCli cli;
   std::string err;
   if (!kps::keel::encoder::parse_encoder_cli(argc, argv, cli, err)) {
