@@ -8,6 +8,7 @@
 
 #include "kps/keel/annul_commit.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
+#include "kps/serve/box_memory_flags.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/muse_frame.hpp"
@@ -133,6 +134,8 @@ struct CliOptions {
   int64_t kv_pool_tokens{0};
   bool kv_pool_tokens_set{false};
   int32_t min_free_ram_mib{8192};
+  bool min_free_ram_mib_set{false};
+  kps::keel::BoxMemory::Options box_memory;
   int32_t max_active_decode{0};
   int32_t min_active_decode{1};
   double min_slot_tps{10.0};
@@ -295,7 +298,7 @@ void print_usage(const char* argv0) {
       << "                         caller returns; 0 = off (default: auto = " << kps::keel::muse_kv::kStandbyIdleS
       << " where the card has memory of its own)\n"
       << "  --kv-standby-ram-mib <N> Most host memory for those pages; the oldest make way (default: 0 = three eighths).\n"
-      << "                         An eighth of the host, or --min-free-ram-mib if more, always stays free\n"
+      << "                         What must stay free is the box's floor, see --box-memory\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
       << "  --dflash-live-tail     Skip overwritten DFlash-2 prefill chunks only (opt-in)\n"
       << "  --dflash-resume-sampled Keep DFlash-2 synced through sampled batch fallback (opt-in)\n"
@@ -310,6 +313,7 @@ void print_usage(const char* argv0) {
       << "                         starts from keep their time. But where no page can move to host memory (several cards,\n"
       << "                         or standby off) and memory cannot hold both, the page it goes on from makes way.\n"
       << "  --min-free-ram-mib <N> Host free RAM floor MiB for auto pool & reclaim (default: 8192, 0=off)\n"
+      << kps::serve::kBoxMemoryHelp
       << "  --kv-pool-tokens <N>   Shared Full-KV token budget across slots (default: 0 = auto)\n"
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
       << "  --min-active-decode <K> Hard floor for governor active decode callers 1..64 (default: 1)\n"
@@ -827,6 +831,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--min-free-ram-mib") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --min-free-ram-mib"; return false; }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
+      opts.min_free_ram_mib_set = true;
+    } else if (kps::serve::is_box_memory_flag(arg)) {
+      kps::serve::take_box_memory_flag(arg, std::string(need_val(arg)), opts.box_memory);
     } else if (arg == "--kv-pool-tokens") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --kv-pool-tokens"; return false; }
       opts.kv_pool_tokens = n;
@@ -4740,6 +4747,7 @@ class MuseScheduler {
         << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
         << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
         << ",\"kv_standby\":" << build_standby_json()
+        << ",\"box_memory\":" << engine_.box_memory_json()
         << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
         << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
         << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -5308,11 +5316,10 @@ class MuseScheduler {
     return gov_.effective_cap();
   }
 
+  // Pages whose time has run out. What goes because the box is short of memory is run_standby()'s to say.
   void reclaim_idle_slots() {
     if (engine_.drop_pages_not_kept()) snap_dirty_.store(true, std::memory_order_release);
-    const int32_t host_ram_reclaim_mib =
-        kps::keel::MuseGlimmerEngine::effective_host_ram_reclaim_mib(
-            opts_.min_free_ram_mib, engine_.kv_backed_by_host_ram());
+    if (opts_.slot_idle_ttl_s <= 0) return;
     struct SnapshotPtr {
       using element_type = kps::keel::MuseGlimmerEngine::SlotSnapshot;
       element_type* p{nullptr};
@@ -5326,7 +5333,7 @@ class MuseScheduler {
     (void)kps::serve::run_idle_reclaim(
         ptrs,
         engine_.idle_limit_s(),
-        host_ram_reclaim_mib,
+        /*min_free_ram_mib=*/0,
         engine_.clock_now(),
         [](const Snap& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
         [](const Snap& s) { return s.asked_for ? s.last_used : s.idle_since; },
@@ -10156,6 +10163,9 @@ int main(int argc, char** argv) {
   init_opts.profile_phases = opts.bench_profile;
   init_opts.kv_pool_tokens = opts.kv_pool_tokens;
   init_opts.min_free_ram_mib = opts.min_free_ram_mib;
+  opts.box_memory.name = opts.alias;
+  opts.box_memory.floor_bytes = opts.min_free_ram_mib_set ? static_cast<uint64_t>(opts.min_free_ram_mib) << 20 : 0u;
+  init_opts.box = std::make_shared<kps::keel::BoxMemory>(opts.box_memory);
   init_opts.keep_bf16_o_proj = opts.keep_bf16_o_proj;
   init_opts.runtime_loras = opts.runtime_loras;
   init_opts.weight_mode = opts.weight_mode;
@@ -10217,6 +10227,13 @@ int main(int argc, char** argv) {
     return 1;
   }
   opts.max_batch = engine.max_batch();
+  if (opts.serve && engine.kv_backed_by_host_ram()) {  // the weights come out of the memory every serve on the box shares
+    constexpr uint64_t kWorking = 11ull << 29;  // what a seat takes besides its files, measured on Strix Halo: 5.1 to 5.4 GiB
+    const uint64_t takes = kWorking + kps::serve::file_bytes({opts.mixa_gguf_path, opts.loop_sidecar_path, opts.assistant_fitq2_gguf_path, opts.vision_model_path});
+    if (!init_opts.box->wait_to_start(takes, std::chrono::seconds(20))) {
+      std::cerr << "[annul_muse] the box has not made room for the " << (takes >> 20) << " MiB this start takes; loading all the same\n";
+    }
+  }
   if (!engine.load_model_dir(opts.model_dir, err)) {
     std::cerr << "[annul_muse] load_model_dir failed: " << err << "\n";
     return 1;
@@ -10273,6 +10290,8 @@ int main(int argc, char** argv) {
                 << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
     }
   }
+  std::cerr << "[annul_muse] box memory: floor " << (init_opts.box->floor() >> 20) << " MiB, "
+            << (init_opts.box->has_board() ? "shared with other serves" : "alone: " + (init_opts.box->why_alone().empty() ? std::string("off") : init_opts.box->why_alone())) << "\n";
   if (const auto sb = engine.standby_stats(); sb.idle_s > 0) {
     std::cerr << "[annul_muse] idle pages move to host memory after " << sb.idle_s << " s\n";
   } else if (opts.kv_standby_idle_s > 0) {

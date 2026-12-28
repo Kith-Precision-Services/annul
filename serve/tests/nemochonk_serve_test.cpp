@@ -7,6 +7,7 @@
 #include "../src/annul_nemochonk_serve.cpp"
 #undef main
 
+#include "../../keel/tests/box_memory_notes.hpp"
 #include "../../keel/tests/nemochonk_tiny_gguf.hpp"
 #include "../../keel/tests/on_its_own.hpp"
 
@@ -172,6 +173,57 @@ void test_no_page_runs_out_while_its_caller_waits(NanoScheduler& sched, const Sa
   sched.put_clock_forward_for_test(61);
   assert(ask(sched, hers, brief).cached == 0);
   std::printf("[PASS] no page runs out while its caller waits\n");
+}
+
+// Another serve on the box, which holds a page for one more hour. Hers for half an hour goes first, then the other's, and
+// hers for 29 hours last. While it is the other's turn she gives nothing, however short the box is.
+void test_she_gives_in_her_turn(kps::keel::NemoChonkAqlEngine& engine, const kps::keel::TokenizerTable& tok, CliOptions opts, const SamplingParams& sp) {
+  using namespace std::chrono_literals;
+  constexpr uint64_t kTotal = 1ull << 30, kFloor = 64ull << 20, kPage = 1ull << 20;
+  const std::string board = (std::filesystem::temp_directory_path() / ("nano-box." + std::to_string(::getpid()))).string();
+  std::filesystem::remove_all(board);
+  std::atomic<uint64_t> others{0};
+  const auto left = [&] { return kTotal - others - kps::keel::box_test::idle_bytes(board); };
+  const auto box = [&](const char* name) {
+    return std::make_shared<kps::keel::BoxMemory>(kps::keel::BoxMemory::Options{
+        .name = name, .floor_bytes = kFloor, .board = board, .read_memory = [&] { return kps::keel::HostMemory{kTotal, left()}; }});
+  };
+  const auto other = box("other");
+  std::vector<kps::keel::BoxMemory::Walk> his{{std::chrono::steady_clock::now() + 1h, kPage}};
+  int other_gave = 0;
+  const auto live = [&](std::chrono::milliseconds t) {  // the other serve's turns
+    for (const auto end = std::chrono::steady_clock::now() + t; std::chrono::steady_clock::now() < end; std::this_thread::sleep_for(5ms)) {
+      if (other->must_give(his) >= 0) his.clear(), ++other_gave;
+    }
+  };
+  {
+    NanoScheduler sched(engine, tok, opts, box("nano"));
+    const std::vector<int32_t> brief{33, 11, 7, 29, 14, 5, 42, 19}, kept{34, 12, 8, 30, 15, 6, 43, 20};
+    auto half_an_hour = sp;
+    half_an_hour.cache_ttl_s = 1800;
+    assert(ask(sched, kept, sp).cached == 0 && ask(sched, brief, half_an_hour).cached == 0);
+    live(1200ms);
+    assert(kps::keel::box_test::idle_bytes(board) > kPage && other_gave == 0);  // all three are on the board, and nobody gives
+    const auto short_by_a_little = [&] { others = 0; others = left() - kFloor + 1; };
+    short_by_a_little();
+    live(1500ms);
+    assert(other_gave == 0 && left() >= kFloor);  // hers for half an hour went
+    short_by_a_little();
+    for (int i = 0; i < 20 && other_gave == 0; ++i) {
+      std::this_thread::sleep_for(100ms);         // her turns alone, two seconds long: it is not hers to give
+      if (i == 18) live(100ms);
+    }
+    assert(other_gave == 1 && left() >= kFloor);
+    others = 0;
+    assert(ask(sched, kept, sp).cached == kept.size() && ask(sched, brief, half_an_hour).cached == 0);
+    live(700ms);
+    others = kTotal - kps::keel::box_test::idle_bytes(board) - kPage;  // nothing older is left on the box
+    live(1500ms);
+    others = 0;
+    assert(ask(sched, kept, sp).cached == 0);
+  }
+  std::filesystem::remove_all(board);
+  std::printf("[PASS] what runs out first goes, whether she holds it or another serve on the box\n");
 }
 
 void test_the_fields_are_read_from_the_body() {
@@ -387,6 +439,9 @@ int main() {
     opts.ctx = init.max_ctx;
     opts.min_free_ram_mib = 0;
     test_an_answer_that_ends_keeps_its_page(engine, tok, opts);
+    SamplingParams greedy{};
+    greedy.temperature = 0.0;
+    test_she_gives_in_her_turn(engine, tok, opts, greedy);
   });
   return kps::keel::muse_test::all_tests_ran();
 }

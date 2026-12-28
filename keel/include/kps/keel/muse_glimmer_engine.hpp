@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "kps/keel/box_memory.hpp"
 #include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_aql_kernels.hpp"
 #include "kps/keel/muse_exl3_kernels.hpp"
@@ -356,6 +357,7 @@ struct MuseInitOptions {
   size_t kv_pool_bytes = 0;        // >0: explicit shared resident KV byte cap across all slots
   int64_t kv_pool_tokens = 0;      // >0: explicit shared Full-KV token budget across all slots
   int32_t min_free_ram_mib = 8192; // Auto pool headroom MiB when elastic_kv && kv_pool_* == 0 (0 = off)
+  std::shared_ptr<BoxMemory> box;  // the memory rule this serve shares with others on the box; none: it keeps the same rule alone
   std::string keep_bf16_o_proj;    // Optional layer spec (e.g. "48-51") whose o_proj stays BF16 under Mxfp4
   float mlp_sparse_keep = 1.0f;    // Opt-in B=1 exact-gate sparse MLP fraction (0, 1]; 1.0 = off
   float solospec_sparse_draft = 1.0f;  // Opt-in block-shared sparse MLP for SoloSpecDraft only (0, 1]; 1.0 = off
@@ -1399,6 +1401,18 @@ class MuseGlimmerEngine {
     if (opts_.max_slots < 1) opts_.max_slots = 1;
     if (opts_.max_batch < 1) opts_.max_batch = 1;
     if (opts_.max_ctx < 64) opts_.max_ctx = 64;
+#if ANNUL_MUSE_HAS_GPU
+    box_ = opts_.box;
+    if (!box_) {
+      BoxMemory::Options alone{.name = "annul_muse", .floor_bytes = static_cast<uint64_t>(std::max(0, opts_.min_free_ram_mib)) << 20, .board = "off"};
+      alone.read_memory = [this] {
+        HostMemory m = read_host_memory();
+        if (host_free_for_test_ > 0u) m = {.total = m.total, .available = host_free_for_test_};
+        return m;
+      };
+      box_ = std::make_shared<BoxMemory>(std::move(alone));
+    }
+#endif
     if (!opts_.pp_devices.empty() && opts_.pp_worker_shm.empty()) {
       if (opts_.pp_devices.size() < 2u ||
           (!opts_.pp_layers.empty() && opts_.pp_devices.size() != opts_.pp_layers.size())) {
@@ -2564,6 +2578,14 @@ class MuseGlimmerEngine {
 #endif
   }
 
+  // The box's one memory rule as this serve sees it, for /health.
+  [[nodiscard]] std::string box_memory_json() const {
+#if ANNUL_MUSE_HAS_GPU
+    if (box_) return box_->json();
+#endif
+    return "{}";
+  }
+
   [[nodiscard]] StandbyStats standby_stats() const noexcept {
     StandbyStats st{};
 #if ANNUL_MUSE_HAS_GPU
@@ -2572,8 +2594,8 @@ class MuseGlimmerEngine {
     st.bytes = standby_bytes_.load();
     const auto room = standby_room();
     st.budget = room.budget;
-    st.host_free = room.host_free;
-    st.host_floor = room.host_floor;
+    st.host_free = query_host_avail_ram_bytes();
+    st.host_floor = box_ ? box_->floor() : 0u;
     st.moved = standby_moved_.load();
     st.restored = standby_restored_.load();
     st.dropped = standby_dropped_.load();
@@ -2640,10 +2662,10 @@ class MuseGlimmerEngine {
     return best;
   }
 
-  // Keeps idle pages off the card, between steps: copies past the idle limit go, the oldest go while the host is short
-  // of memory, and the lane idle longest moves out once it has idled `idle_after_s`, if host memory has room for it as it
-  // is: the card is not short here, so nobody's walk is given up for it. One lane at a time, so a caller at
-  // work waits for one copy at most. Returns true if a lane moved.
+  // Between steps: copies past the idle limit go; while the box is short of memory, whatever here runs out before all else
+  // on it goes (box_memory.hpp); and the lane idle longest moves off the card once it has idled `idle_after_s`, if host
+  // memory has room for it as it is: the card is not short here, so nobody's walk is given up for it. One lane at a time,
+  // so a caller at work waits for one copy at most. Returns true if a page moved or went.
   bool run_standby(double idle_after_s = -1.0) {
 #if ANNUL_MUSE_HAS_GPU
     const auto now = clock_now();
@@ -2652,15 +2674,11 @@ class MuseGlimmerEngine {
     standby_next_ = now + std::chrono::milliseconds(250);
     const auto idle = [&](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
     drop_copies_past_their_time(now);
-    if (after <= 0) {  // no page moves, but the lanes' marks are in host memory all the same
-      while (marks_.load() > 0 && standby_room().host_is_short() && drop_oldest_mark()) {}
-      return false;
-    }
+    if (after <= 0) return give_way();  // no page moves, but the lanes' marks are in host memory all the same
     for (size_t i = prefix_pool_.size(); i-- > 0u;) {
       if (prefix_pool_[i].taken > 0 && !prefix_pool_[i].alone && idle(prefix_pool_[i].lane_last_used) >= muse_kv::kTakenCopyS) drop_prefix_snapshot(i);
     }
-    while (standby_copies_.load() > 0 && standby_room().host_is_short() && drop_oldest_standby()) {}
-    while (marks_.load() > 0 && standby_room().host_is_short() && drop_oldest_mark()) {}  // then the lanes' marks
+    const bool gave = give_way();
     std::vector<muse_kv::IdleLane> lanes;
     lanes.reserve(slots_.size());
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
@@ -2668,16 +2686,18 @@ class MuseGlimmerEngine {
       lanes.push_back({i, slot_can_stand_by(s), idle(s.last_used)});
     }
     const double wait_s = idle_after_s >= 0.0 ? idle_after_s : static_cast<double>(after);
+    if (idle_after_s < 0.0 && now < standby_lane_next_) return gave;
     for (int32_t sid = 0; (sid = muse_kv::lane_for_standby(lanes, wait_s)) >= 0;) {
       std::string why;
       if (move_slot_to_standby(sid, "idle", why, nullptr, /*others_may_go=*/false)) return true;
-      lanes[static_cast<size_t>(sid)].can_move = false;           // too long a page, or the host refused: it stays,
-      standby_next_ = now + std::chrono::seconds(10);             // a shorter one may still go, and it is asked again
+      lanes[static_cast<size_t>(sid)].can_move = false;           // too long a page, or the host refused: it stays, a
+      standby_lane_next_ = now + std::chrono::seconds(10);        // shorter one may still go, and it is asked again
     }
+    return gave;
 #else
     (void)idle_after_s;
-#endif
     return false;
+#endif
   }
 
   // A caller is back and asks for `prompt`: her page counts as active from now, on the card or in host memory, though she
@@ -12535,7 +12555,9 @@ class MuseGlimmerEngine {
   std::atomic<int32_t> standby_copies_{0};
   uint64_t next_copy_id_ = 0u;
   std::chrono::steady_clock::time_point callers_wait_since_ = std::chrono::steady_clock::time_point::max();
-  size_t host_free_for_test_ = 0u;
+  std::atomic<size_t> host_free_for_test_{0u};
+  std::shared_ptr<BoxMemory> box_;
+  std::chrono::steady_clock::time_point standby_lane_next_{};
   bool driver_refuses_for_test_ = false;
   std::atomic<uint64_t> standby_moved_{0};
   std::atomic<uint64_t> standby_restored_{0};
@@ -12944,9 +12966,51 @@ class MuseGlimmerEngine {
     const size_t host = query_host_total_ram_bytes();
     const PrefixSnapshot* const back = in_hand && *in_hand >= 0 ? &prefix_pool_[static_cast<size_t>(*in_hand)] : nullptr;
     return {.held = standby_bytes_.load() + mark_bytes_.load() - (back && back->standby ? back->bytes : 0u),  // marks live there too
-            .budget = muse_kv::standby_budget(opts_.kv_standby_ram_mib, host),
-            .host_free = host_free_for_test_ ? host_free_for_test_ : query_host_avail_ram_bytes(),
-            .host_floor = muse_kv::standby_host_floor(opts_.min_free_ram_mib, host)};
+            .budget = muse_kv::standby_budget(opts_.kv_standby_ram_mib, host)};
+  }
+
+  // When the time of a page idle since then runs out: idle_since() already counts what its caller gave it.
+  [[nodiscard]] BoxMemory::Time runs_out(std::chrono::steady_clock::time_point idle_since) const noexcept {
+    return idle_since + std::chrono::seconds(idle_limit_s());
+  }
+
+  // Gives up what runs out before everything else on the box, one after another, while the box is short of memory: a copy
+  // with its mark, an idle lane's page where lanes live in host memory, or a lane's mark, which waits for all else.
+  bool give_way() {
+    struct Idle { int32_t copy = -1, lane = -1; };
+    std::vector<Idle> what;
+    std::vector<BoxMemory::Walk> walks;
+    const bool lanes_in_host = opts_.elastic_kv && !pp_active() && kv_backed_by_host_ram();  // a fixed page gives nothing back
+    bool gave = false;
+    for (;;) {
+      what.clear(), walks.clear();
+      for (size_t i = 0; i < prefix_pool_.size(); ++i) {
+        const auto& ps = prefix_pool_[i];
+        if (!ps.standby) continue;
+        what.push_back({.copy = static_cast<int32_t>(i)});
+        walks.push_back({muse_kv::is_spare(ps) ? BoxMemory::Time{} : runs_out(ps.idle_since), ps.bytes + (ps.turn_mark ? ps.turn_mark->bytes : 0u)});
+      }
+      for (size_t i = 0; i < slots_.size(); ++i) {
+        const auto& s = slots_[i];
+        const size_t mark = s.turn_mark ? s.turn_mark->bytes : 0u, page = lanes_in_host && s.touched ? slot_total_kv_resident_bytes(s) : 0u;
+        if (s.in_use || mark + page == 0u) continue;
+        what.push_back({.lane = static_cast<int32_t>(i)});
+        walks.push_back({runs_out(idle_since(s)) + (page > 0u ? std::chrono::hours(0) : BoxMemory::kMarkLast), mark + page});
+      }
+      const int k = box_->must_give(walks);
+      if (k < 0) return gave;
+      const auto [copy, lane] = what[static_cast<size_t>(k)];
+      if (copy >= 0) {
+        rotate_out(static_cast<size_t>(copy));
+      } else {
+        auto& s = slots_[static_cast<size_t>(lane)];
+        std::fprintf(stderr, "[annul_muse] box short: the %s of slot %d goes, %.1f MB, idle %.0f s\n", walks[static_cast<size_t>(k)].runs_out > runs_out(idle_since(s)) ? "mark" : "page",
+                     lane, static_cast<double>(walks[static_cast<size_t>(k)].bytes) / 1e6, ms_between(s.last_used, std::chrono::steady_clock::now()) / 1000.0);
+        if (lanes_in_host && s.touched) reset_slot(lane);
+        else drop_mark(s.turn_mark);
+      }
+      gave = true;
+    }
   }
 
   // Rotates out the copy whose caller has been away longest; with `than`, only one away since before that.
@@ -12955,12 +13019,15 @@ class MuseGlimmerEngine {
                            const std::chrono::steady_clock::time_point* asked_since = nullptr) noexcept {
     const size_t victim = muse_kv::oldest_standby(prefix_pool_, pinned, than, keep, asked_since);
     if (victim >= prefix_pool_.size()) return false;
+    rotate_out(victim, pinned);
+    return true;
+  }
+  void rotate_out(size_t victim, int32_t* pinned = nullptr) noexcept {
     const auto& ps = prefix_pool_[victim];
     std::fprintf(stderr, "[annul_muse] standby rotated: the oldest copy, %zu tokens, %.1f MB, idle %.0f s\n", ps.tokens.size(),
                  static_cast<double>(ps.bytes) / 1e6, ms_between(ps.lane_last_used, clock_now()) / 1000.0);
     drop_prefix_snapshot(victim, pinned);
     ++standby_dropped_;
-    return true;
   }
 
   // What host memory gets back if every spare copy, and every copy and other lane's mark not active since `than`, went
@@ -13081,6 +13148,7 @@ class MuseGlimmerEngine {
 
   // Called where a prompt has just been read, before its first answer word is written into the rings. Marks and standby
   // copies share one budget: for a new mark spare copies make way, then those longest not active, then other lanes' marks.
+  // Its caller is at work, so for the box's memory it comes before everything idle on it.
   void save_turn_mark(int32_t slot_id) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t n = s.pos;
@@ -13106,7 +13174,7 @@ class MuseGlimmerEngine {
       const size_t bytes = copy_span_bytes(span);
       const auto than = idle_since(s), asked = callers_wait_since_;  // a page asked for since then has its caller waiting
       if (!standby_room().could_fit(bytes, standby_older_bytes(s, than, nullptr, 0u, asked))) return drop_mark(m);
-      while (!standby_room().fits(bytes)) {
+      while (!standby_room().fits(bytes) || !box_->may_take(bytes, BoxMemory::kWaiting)) {
         if (!drop_oldest_standby(nullptr, &than, 0u, &asked) && !drop_oldest_mark(&than, &s, &asked)) return drop_mark(m);
       }
       if (!alloc_copy(*m, span, /*standby=*/true, err)) return drop_mark(m);
@@ -13162,7 +13230,7 @@ class MuseGlimmerEngine {
     const size_t before = replaced();
     const uint64_t keep = before < prefix_pool_.size() ? s.came_from : 0u;
     const size_t leaves = keep ? prefix_pool_[before].bytes + (prefix_pool_[before].turn_mark ? prefix_pool_[before].turn_mark->bytes : 0u) : 0u;
-    const auto room = [&] {  // the budget is asked about what stays, the host about what stands there meanwhile
+    const auto room = [&] {  // the budget is asked about what stays, the box about what stands there meanwhile
       auto r = standby_room(pinned);
       r.held -= std::min(r.held, leaves);
       return r;
@@ -13170,7 +13238,8 @@ class MuseGlimmerEngine {
     const auto make_way = [&] { return drop_oldest_standby(pinned, &than, keep) || drop_oldest_mark(&than, &s); };
     if (!room().could_fit(bytes, standby_older_bytes(s, than, pinned, keep))) return no_room();
     const uint64_t head = hash_prefix_head(s.cached_tokens);
-    while (!room().fits(bytes)) {
+    const auto rank = others_may_go ? runs_out(idle_since(s)) : BoxMemory::Time::min();  // whose time runs out before may go for it
+    while (!room().fits(bytes) || !box_->may_take(bytes, rank)) {
       if (!make_way()) return no_room();
     }
     using Clock = std::chrono::steady_clock;
@@ -13694,30 +13763,7 @@ class MuseGlimmerEngine {
     return (tot > 0u && tot <= (8ull << 30));
   }
 
-  static size_t query_host_avail_ram_bytes() noexcept {
-#if defined(__linux__)
-    std::ifstream ifs("/proc/meminfo");
-    std::string key, unit;
-    uint64_t kb = 0;
-    while (ifs >> key >> kb >> unit) {
-      if (key == "MemAvailable:" && unit == "kB") return static_cast<size_t>(kb * 1024ull);
-    }
-#elif defined(__APPLE__)
-    const mach_port_t host = mach_host_self();
-    vm_size_t page_size = 0;
-    vm_statistics64_data_t vm_stat{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    const bool ok =
-        host_page_size(host, &page_size) == KERN_SUCCESS &&
-        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS;
-    mach_port_deallocate(mach_task_self(), host);
-    if (ok) {
-      return (static_cast<size_t>(vm_stat.free_count) + static_cast<size_t>(vm_stat.inactive_count)) *
-             static_cast<size_t>(page_size);
-    }
-#endif
-    return 0;
-  }
+  static size_t query_host_avail_ram_bytes() noexcept { return static_cast<size_t>(read_host_memory().available); }
 
   bool slot_acquire_full_pool_page(FullKvPoolState& p, const FullKvPoolGeom& g, size_t page_idx, std::string& err) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
