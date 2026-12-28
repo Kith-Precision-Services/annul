@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// FP16 rows [words, cols], packed in pairs, -> 16x16 tiles, as gemma4_tile_f16.comp lays them out.
+// One workgroup writes one tile; rows past `words` are zeros.
+
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rows { uint rows[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer TileBuf { uint tiles[]; };
+
+layout(push_constant) uniform Push {
+    uint cols;   // multiple of 16
+    uint words;
+} pc;
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * 16u + (i >> 3u);
+    uint pair = gl_WorkGroupID.x * 8u + (i & 7u);
+    uint tile = gl_WorkGroupID.y * (pc.cols >> 4u) + gl_WorkGroupID.x;
+    tiles[tile * 128u + i] = row < pc.words ? rows[row * (pc.cols >> 1u) + pair] : 0u;
+}

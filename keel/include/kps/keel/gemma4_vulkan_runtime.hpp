@@ -206,6 +206,17 @@ class Gemma4VulkanRuntime {
 
   // Attention for several prompts in one KV plane. `kv_span_u32x2` holds, for each of the
   // `q_rows` queries, the first and the last+1 KV position it may read; `kv_len` bounds them all.
+  // `dispatch_attn_rows` through matrix instructions, for one kv head and keys and values in tiles.
+  // `dispatch_tile_kv` lays FP16 rows [from, from + words) of a kv plane in 16x16 tiles; `from` is a
+  // multiple of 16. `width` is the most tiles that any 16 / n_q_heads neighbouring queries read.
+  [[nodiscard]] bool supports_attn_tiles(uint32_t n_q_heads, uint32_t n_kv_heads, uint32_t head_dim) const noexcept;
+  [[nodiscard]] bool dispatch_tile_kv(const VulkanBuffer& rows_fp16, const VulkanBuffer& tiles, uint32_t head_dim,
+                                      uint32_t from, uint32_t words, std::string& err);
+  [[nodiscard]] bool dispatch_attn_tiles(const VulkanBuffer& q_f32, const VulkanBuffer& k_tiles,
+                                         const VulkanBuffer& v_tiles, const VulkanBuffer& kv_span_u32x2,
+                                         const VulkanBuffer& out_f32, uint32_t n_q_heads, uint32_t head_dim,
+                                         uint32_t kv_words, uint32_t q_rows, uint32_t width, float scale,
+                                         std::string& err);
   [[nodiscard]] bool dispatch_attn_rows(const VulkanBuffer& q_f32,
                                         const VulkanBuffer& k_fp16,
                                         const VulkanBuffer& v_fp16,

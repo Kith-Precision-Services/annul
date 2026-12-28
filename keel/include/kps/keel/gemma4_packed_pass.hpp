@@ -74,6 +74,21 @@ struct PackPlan {
   return p;
 }
 
+// Attention in tiles works on groups of `per` neighbouring queries. The most 16-word tiles that any
+// group of these queries reads, from the tile of its first word to that of its last.
+[[nodiscard]] inline uint32_t widest_group(std::span<const KvSpan> spans, uint32_t per) {
+  uint32_t widest = 0u;
+  for (size_t g = 0u; g < spans.size(); g += per) {
+    uint32_t first = UINT32_MAX, end = 0u;
+    for (size_t i = g; i < std::min(spans.size(), g + per); ++i) {
+      first = std::min(first, spans[i].first);
+      end = std::max(end, spans[i].end);
+    }
+    if (first < end) widest = std::max(widest, (end + 15u) / 16u - first / 16u);
+  }
+  return widest;
+}
+
 // Words that callers may hold prepared at one time, given to the oldest call first. A call that
 // needs several shares, one after the other, keeps its place for all of them, so later calls do not
 // overtake it. A share larger than the whole budget is given when nobody else holds one.

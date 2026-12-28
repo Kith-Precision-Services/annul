@@ -27,6 +27,10 @@ namespace {
 #include "gemma4_gemm_f16_wmma_n32.inc"
 #include "gemma4_gemm_f16_wmma_m32n16.inc"
 #include "gemma4_gemm_f16_tiles.inc"
+#include "gemma4_attn_apply.inc"
+#include "gemma4_attn_score.inc"
+#include "gemma4_attn_softmax.inc"
+#include "gemma4_tile_kv.inc"
 #include "gemma4_tile_f16.inc"
 #include "gemma4_rmsnorm.inc"
 #include "gemma4_rope.inc"
@@ -223,6 +227,9 @@ struct Gemma4VulkanRuntime::Impl {
   PipelineBundle rope{};
   PipelineBundle attn{};
   PipelineBundle attn_rows{};
+  PipelineBundle attn_score{}, attn_softmax{}, attn_apply{}, tile_kv{};
+  bool has_attn_tiles{false};
+  VulkanBuffer attn_scores{}, attn_weights{};  // of the stretch that runs
   PipelineBundle attn_tail{};
   PipelineBundle elementwise{};
   PipelineBundle vision_attn{};
@@ -442,37 +449,46 @@ struct Gemma4VulkanRuntime::Impl {
     return true;
   }
 
-  // y = x * w^T over 16x16 tiles. The tiles of x live in one buffer of the runtime, so they are
-  // made anew for each input, and always fully written before the product reads them.
+  // Device memory that dispatches of one batch hand to each other. Outgrown buffers live until the
+  // batch that may still use them is done.
+  bool batch_scratch(VulkanBuffer& buf, uint64_t bytes, std::string& err) {
+    if (buf.valid() && buf.size >= bytes) return true;
+    VulkanBuffer grown{};
+    if (!alloc_buffer_locked(bytes, false, grown, err)) return false;
+    if (buf.valid()) {
+      if (in_batch) batch_retired.push_back(buf);
+      else free_buffer_locked(buf);
+    }
+    buf = grown;
+    return true;
+  }
+
+  // The input of a tiled product, in FP16 tiles in `x_tiles`. They live in one buffer of the runtime,
+  // so they are made anew for each input, and always fully written before the product reads them.
+  bool tile_input(const VulkanBuffer& x, uint32_t cols, uint32_t batch, bool same_input, std::string& err) {
+    const TiledInput key{x.handle, x.offset, cols, batch};
+    if (in_batch && same_input && x_tiled == key) return true;
+    const uint32_t padded = (batch + 15u) / 16u * 16u;
+    if (!batch_scratch(x_tiles, static_cast<uint64_t>(padded) * cols * sizeof(uint16_t), err)) return false;
+    // A product recorded without a barrier behind it may still read the old tiles.
+    if (in_batch && !auto_barrier) compute_barrier();
+    const bool barrier_before = auto_barrier;
+    auto_barrier = true;
+    struct Push { uint32_t cols, batch; } pc{cols, batch};
+    const bool ok = record_and_maybe_submit(tile_f16, {&x, &x_tiles}, &pc, sizeof(pc), cols / 16u, padded / 16u, 1u, err);
+    auto_barrier = barrier_before;
+    x_tiled = ok ? key : TiledInput{};
+    return ok;
+  }
+
+  // y = x * w^T over 16x16 tiles.
   bool gemm_tiles(const VulkanBuffer& w, const VulkanBuffer& x, const VulkanBuffer& y, uint32_t rows,
                   uint32_t cols, uint32_t batch, uint32_t out_stride, bool same_input, std::string& err) {
     if (!has_f16_tiles || rows % 16u != 0u || cols % 16u != 0u) {
       err = "Gemma4VulkanRuntime: no tiled product for these sizes on this device";
       return false;
     }
-    const TiledInput key{x.handle, x.offset, cols, batch};
-    if (!in_batch || !same_input || !(x_tiled == key)) {
-      const uint64_t need = static_cast<uint64_t>((batch + 15u) / 16u * 16u) * cols * sizeof(uint16_t);
-      if (!x_tiles.valid() || x_tiles.size < need) {
-        VulkanBuffer grown{};
-        if (!alloc_buffer_locked(need, false, grown, err)) return false;
-        if (x_tiles.valid()) {
-          if (in_batch) batch_retired.push_back(x_tiles);
-          else free_buffer_locked(x_tiles);
-        }
-        x_tiles = grown;
-      }
-      struct Push { uint32_t cols, batch; } pc{cols, batch};
-      // A product recorded without a barrier behind it may still read the old tiles.
-      if (in_batch && !auto_barrier) compute_barrier();
-      const bool barrier_before = auto_barrier;
-      auto_barrier = true;
-      const bool ok = record_and_maybe_submit(tile_f16, {&x, &x_tiles}, &pc, sizeof(pc), cols / 16u,
-                                              (batch + 15u) / 16u, 1u, err);
-      auto_barrier = barrier_before;
-      if (!ok) return false;
-      x_tiled = key;
-    }
+    if (!tile_input(x, cols, batch, same_input, err)) return false;
     struct Push { uint32_t rows, cols, batch, out_stride; } pc{rows, cols, batch, out_stride};
     return record_and_maybe_submit(gemm_f16_tiles, {&w, &x_tiles, &y}, &pc, sizeof(pc),
                                    (batch + 31u) / 32u, (rows + 31u) / 32u, 1u, err);
@@ -627,6 +643,9 @@ struct Gemma4VulkanRuntime::Impl {
       destroy_pipeline(device, gemm_f16_tiles);
       has_f16_tiles = false;
       free_buffer_locked(x_tiles);
+      for (auto* b : {&attn_scores, &attn_weights}) free_buffer_locked(*b);
+      for (auto* p : {&attn_score, &attn_softmax, &attn_apply, &tile_kv}) destroy_pipeline(device, *p);
+      has_attn_tiles = false;
       x_tiled = {};
       destroy_pipeline(device, rmsnorm);
       destroy_pipeline(device, rope);
@@ -995,6 +1014,14 @@ bool Gemma4VulkanRuntime::init(int device_ordinal, std::string& err) {
           create_compute_pipeline(impl_->device, kGemma4Spv_gemma4_gemm_f16_tiles,
                                   sizeof(kGemma4Spv_gemma4_gemm_f16_tiles), 3, 16,
                                   impl_->gemm_f16_tiles, tile_err, wmma_req_sg_size);
+      auto make = [&](const auto& spv, uint32_t buffers, uint32_t push, PipelineBundle& to, uint32_t sg) {
+        return create_compute_pipeline(impl_->device, spv, sizeof(spv), buffers, push, to, tile_err, sg);
+      };
+      impl_->has_attn_tiles = impl_->has_f16_tiles &&
+                              make(kGemma4Spv_gemma4_tile_kv, 2, 8, impl_->tile_kv, 0u) &&
+                              make(kGemma4Spv_gemma4_attn_score, 4, 24, impl_->attn_score, wmma_req_sg_size) &&
+                              make(kGemma4Spv_gemma4_attn_softmax, 3, 24, impl_->attn_softmax, 0u) &&
+                              make(kGemma4Spv_gemma4_attn_apply, 4, 24, impl_->attn_apply, wmma_req_sg_size);
     } else {
       destroy_pipeline(impl_->device, impl_->gemm_bf16_wmma);
       destroy_pipeline(impl_->device, impl_->gemm_f16_wmma_m32);
@@ -1459,6 +1486,56 @@ bool Gemma4VulkanRuntime::dispatch_attn_rows(const VulkanBuffer& q_f32,
       q_rows, 1u, err);
 }
 
+bool Gemma4VulkanRuntime::supports_attn_tiles(uint32_t n_q_heads, uint32_t n_kv_heads,
+                                              uint32_t head_dim) const noexcept {
+  return impl_->has_attn_tiles && n_kv_heads == 1u && n_q_heads > 0u && 16u % n_q_heads == 0u && head_dim % 16u == 0u;
+}
+
+bool Gemma4VulkanRuntime::dispatch_tile_kv(const VulkanBuffer& rows_fp16, const VulkanBuffer& tiles,
+                                           uint32_t head_dim, uint32_t from, uint32_t words, std::string& err) {
+  if (from % 16u != 0u || head_dim % 16u != 0u || words == 0u) {
+    err = "Gemma4VulkanRuntime: keys and values are tiled from a multiple of 16 on";
+    return false;
+  }
+  const uint64_t skip = static_cast<uint64_t>(from) * head_dim * sizeof(uint16_t);
+  VulkanBuffer src = rows_fp16, dst = tiles;
+  src.offset += skip;
+  src.size -= skip;
+  dst.offset += skip;
+  dst.size -= skip;
+  struct Push { uint32_t cols, words; } pc{head_dim, words};
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->record_and_maybe_submit(impl_->tile_kv, {&src, &dst}, &pc, sizeof(pc), head_dim / 16u,
+                                        (words + 15u) / 16u, 1u, err);
+}
+
+bool Gemma4VulkanRuntime::dispatch_attn_tiles(const VulkanBuffer& q_f32, const VulkanBuffer& k_tiles,
+                                              const VulkanBuffer& v_tiles, const VulkanBuffer& kv_span_u32x2,
+                                              const VulkanBuffer& out_f32, uint32_t n_q_heads, uint32_t head_dim,
+                                              uint32_t kv_words, uint32_t q_rows, uint32_t width, float scale,
+                                              std::string& err) {
+  if (!supports_attn_tiles(n_q_heads, 1u, head_dim) || q_rows == 0u || width == 0u) {
+    err = "Gemma4VulkanRuntime: no attention in tiles for these sizes on this device";
+    return false;
+  }
+  const uint32_t groups = (q_rows * n_q_heads + 15u) / 16u;
+  struct Push {
+    uint32_t heads, head_dim, words, kv_words, width;
+    float scale;
+  } pc{n_q_heads, head_dim, q_rows, kv_words, width, scale};
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  const uint64_t cells = static_cast<uint64_t>(groups) * width * 256u;
+  return impl_->batch_scratch(impl_->attn_scores, cells * sizeof(float), err) &&
+         impl_->batch_scratch(impl_->attn_weights, cells * sizeof(uint16_t), err) &&
+         impl_->tile_input(q_f32, head_dim, q_rows * n_q_heads, /*same_input=*/false, err) &&
+         impl_->record_and_maybe_submit(impl_->attn_score, {&kv_span_u32x2, &impl_->x_tiles, &k_tiles, &impl_->attn_scores},
+                                        &pc, sizeof(pc), (width + 3u) / 4u, groups, 1u, err) &&
+         impl_->record_and_maybe_submit(impl_->attn_softmax, {&kv_span_u32x2, &impl_->attn_scores, &impl_->attn_weights},
+                                        &pc, sizeof(pc), 16u, groups, 1u, err) &&
+         impl_->record_and_maybe_submit(impl_->attn_apply, {&kv_span_u32x2, &impl_->attn_weights, &v_tiles, &out_f32},
+                                        &pc, sizeof(pc), (head_dim / 16u + 3u) / 4u, groups, 1u, err);
+}
+
 bool Gemma4VulkanRuntime::dispatch_attn_shared_prefix(const VulkanBuffer& q_f32,
                                                       const VulkanBuffer& prefix_k_fp16,
                                                       const VulkanBuffer& prefix_v_fp16,
@@ -1735,6 +1812,18 @@ bool Gemma4VulkanRuntime::dispatch_attn_rows(const VulkanBuffer&, const VulkanBu
                                              const VulkanBuffer&, const VulkanBuffer&,
                                              const VulkanBuffer&, uint32_t, uint32_t, uint32_t,
                                              uint32_t, uint32_t, float, std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::supports_attn_tiles(uint32_t, uint32_t, uint32_t) const noexcept { return false; }
+bool Gemma4VulkanRuntime::dispatch_tile_kv(const VulkanBuffer&, const VulkanBuffer&, uint32_t, uint32_t, uint32_t,
+                                           std::string& err) {
+  err = "Gemma4VulkanRuntime: Vulkan unavailable";
+  return false;
+}
+bool Gemma4VulkanRuntime::dispatch_attn_tiles(const VulkanBuffer&, const VulkanBuffer&, const VulkanBuffer&,
+                                              const VulkanBuffer&, const VulkanBuffer&, uint32_t, uint32_t,
+                                              uint32_t, uint32_t, uint32_t, float, std::string& err) {
   err = "Gemma4VulkanRuntime: Vulkan unavailable";
   return false;
 }

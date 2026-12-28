@@ -1002,6 +1002,99 @@ void test_synthetic_dual_loader_and_engine() {
 // Packed passes: several prompts of a two-way model in one GPU pass
 // ---------------------------------------------------------------------------
 // The tiled matrix product against the host, on sizes around every edge of its tiles.
+// Attention in tiles against plain arithmetic: spans of any length, starting anywhere, queries of
+// several prompts side by side, and a last group that is not full.
+void test_attention_in_tiles() {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+  using namespace kps::keel::gemma4_vulkan;
+  Gemma4VulkanRuntime rt;
+  std::string err;
+  if (!rt.init(0, err) || !rt.supports_attn_tiles(8u, 1u, 256u)) {
+    std::printf("[SKIP] test_attention_in_tiles (no FP16 cooperative matrices on this device)\n");
+    return;
+  }
+  assert(!rt.supports_attn_tiles(8u, 2u, 256u) && !rt.supports_attn_tiles(3u, 1u, 256u));
+  std::mt19937 rng(5u);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  float worst = 0.0f, worst_rows = 0.0f;
+  for (const uint32_t hd : {256u, 512u}) {
+    for (const auto& [words, kv] : {std::pair{1u, 1u}, {7u, 40u}, {33u, 129u}, {64u, 700u}}) {
+      const uint32_t heads = 8u;
+      std::vector<float> q(words * heads * hd), y(q.size(), -7.0f), kf(kv * hd), vf(kv * hd);
+      // Queries near one key each, so that some weights are large and most are tiny.
+      for (auto& v : kf) v = quant::f16_to_f32(quant::f32_to_f16(dist(rng) / 16.0f));
+      for (auto& v : vf) v = quant::f16_to_f32(quant::f32_to_f16(dist(rng)));
+      std::vector<std::array<uint32_t, 2>> span(words);
+      uint32_t width = 1u;
+      for (uint32_t w = 0u; w < words; ++w) {
+        const uint32_t first = static_cast<uint32_t>(rng()) % kv;
+        span[w] = {first, first + 1u + static_cast<uint32_t>(rng()) % (kv - first)};
+        for (uint32_t h = 0u; h < heads; ++h) {
+          const uint32_t like = static_cast<uint32_t>(rng()) % kv;
+          for (uint32_t d = 0u; d < hd; ++d) q[(w * heads + h) * hd + d] = 6.0f * kf[like * hd + d] + 0.05f * dist(rng);
+        }
+      }
+      for (uint32_t w = 0u; w < words; w += 2u) {
+        const auto& a = span[w];
+        const auto& b = span[std::min(w + 1u, words - 1u)];
+        width = std::max(width, (std::max(a[1], b[1]) + 15u) / 16u - std::min(a[0], b[0]) / 16u);
+      }
+      std::vector<uint16_t> k16(kf.size()), v16(vf.size());
+      std::transform(kf.begin(), kf.end(), k16.begin(), quant::f32_to_f16);
+      std::transform(vf.begin(), vf.end(), v16.begin(), quant::f32_to_f16);
+      VulkanBuffer bq, bk, bv, bs, by, by_rows, tk, tv;
+      auto put = [&](const void* src, size_t bytes, VulkanBuffer& b) {
+        assert(rt.alloc_buffer(bytes, false, b, err) && rt.upload(b, src, bytes, 0u, err));
+      };
+      put(q.data(), q.size() * 4u, bq);
+      put(k16.data(), k16.size() * 2u, bk);
+      put(v16.data(), v16.size() * 2u, bv);
+      put(span.data(), span.size() * 8u, bs);
+      put(y.data(), y.size() * 4u, by);
+      put(y.data(), y.size() * 4u, by_rows);
+      const uint64_t tile_bytes = static_cast<uint64_t>((kv + 15u) / 16u * 16u) * hd * 2u;
+      assert(rt.alloc_buffer(tile_bytes, false, tk, err) && rt.alloc_buffer(tile_bytes, false, tv, err));
+      assert(rt.begin_batch(err));
+      const uint32_t part = std::min(kv, 32u);  // tiled in two parts, as stretches arrive
+      for (const auto& [rows, tiles] : {std::pair{&bk, &tk}, {&bv, &tv}}) {
+        assert(rt.dispatch_tile_kv(*rows, *tiles, hd, 0u, part, err));
+        assert(part == kv || rt.dispatch_tile_kv(*rows, *tiles, hd, part, kv - part, err));
+      }
+      assert(rt.dispatch_attn_tiles(bq, tk, tv, bs, by, heads, hd, kv, words, width, 1.0f, err));
+      assert(rt.dispatch_attn_rows(bq, bk, bv, bs, by_rows, heads, 1u, hd, kv, words, 1.0f, err));
+      assert(rt.end_and_submit(err));
+      std::vector<float> rows_y(y.size());
+      assert(rt.download(y.data(), by, y.size() * 4u, 0u, err));
+      assert(rt.download(rows_y.data(), by_rows, y.size() * 4u, 0u, err));
+      std::vector<double> score(kv);
+      for (uint32_t w = 0u; w < words; ++w) {
+        for (uint32_t h = 0u; h < heads; ++h) {
+          const float* qv = q.data() + (w * heads + h) * hd;
+          double top = -1e300, sum = 0.0;
+          for (uint32_t t = span[w][0]; t < span[w][1]; ++t) {
+            score[t] = 0.0;
+            for (uint32_t d = 0u; d < hd; ++d) score[t] += double(qv[d]) * kf[t * hd + d];
+            top = std::max(top, score[t]);
+          }
+          for (uint32_t t = span[w][0]; t < span[w][1]; ++t) sum += std::exp(score[t] - top);
+          for (uint32_t d = 0u; d < hd; ++d) {
+            double want = 0.0;
+            for (uint32_t t = span[w][0]; t < span[w][1]; ++t) want += std::exp(score[t] - top) / sum * vf[t * hd + d];
+            const size_t at = (w * heads + h) * hd + d;
+            assert(std::isfinite(y[at]));
+            worst = std::max(worst, std::fabs(static_cast<float>(want) - y[at]));
+            worst_rows = std::max(worst_rows, std::fabs(static_cast<float>(want) - rows_y[at]));
+          }
+        }
+      }
+      for (auto* b : {&bq, &bk, &bv, &bs, &by, &by_rows, &tk, &tv}) rt.free_buffer(*b);
+    }
+  }
+  std::printf("[PASS] test_attention_in_tiles (largest difference %.2e, by rows %.2e)\n", worst, worst_rows);
+  assert(worst < 1e-2f);
+#endif
+}
+
 void test_tiled_product() {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
   using namespace kps::keel::gemma4_vulkan;
@@ -1503,6 +1596,7 @@ int main(int argc, char** argv) {
   test_multiblock_turboquant_kv();
   test_synthetic_dual_loader_and_engine();
   test_tiled_product();
+  test_attention_in_tiles();
   test_packed_passes();
   (void)test_live_model_if_configured();
   std::printf("GEMMA4_TEXT_PARITY_TEST_PASS\n");

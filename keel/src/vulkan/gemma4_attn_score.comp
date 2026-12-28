@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Step 1 of attention in tiles: scores = queries * keys^T, two kv tiles a subgroup.
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+#include "gemma4_attn_tiles.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer QueryTiles { float16_t q[]; };
+layout(std430, set = 0, binding = 2) readonly buffer KeyTiles { float16_t k[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer ScoreTiles { float s[]; };
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAT_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+const uint kTiles = 4u;
+
+void main() {
+    uint group = gl_WorkGroupID.y;
+    uint at = gl_WorkGroupID.x * kTiles;
+    uvec2 tiles = group_tiles(group);
+    if (tiles.x + at >= tiles.y) return;
+    uint n = min(kTiles, tiles.y - tiles.x - at);
+    uint dims = pc.head_dim >> 4u;
+    uint qa = group * dims * 256u;
+    uint ka = (tiles.x + at) * dims * 256u;
+
+    ACC acc[kTiles];
+    [[unroll]] for (uint i = 0u; i < kTiles; ++i) acc[i] = ACC(0.0);
+    for (uint d = 0u; d < dims; ++d) {
+        MAT_A a;
+        coopMatLoad(a, q, qa + d * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint i = 0u; i < kTiles; ++i) {
+            if (i < n) {
+                MAT_B b;
+                coopMatLoad(b, k, ka + (i * dims + d) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[i] = coopMatMulAdd(a, b, acc[i]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < kTiles; ++i) {
+        if (i < n) coopMatStore(acc[i], s, (group * pc.width + at + i) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

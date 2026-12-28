@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Step 2 of attention in tiles: the softmax of one query vector over its own span. What lies in the
+// first and last tile but outside the span gets no weight.
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#include "gemma4_attn_tiles.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer ScoreTiles { float s[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer WeightTiles { float16_t w[]; };
+
+shared float part[64];
+
+float over_all(float mine, bool largest) {
+    float sub = largest ? subgroupMax(mine) : subgroupAdd(mine);
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = sub;
+    barrier();
+    float all = part[0];
+    for (uint i = 1u; i < gl_NumSubgroups; ++i) all = largest ? max(all, part[i]) : all + part[i];
+    barrier();
+    return all;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;  // 0..15 within the group
+    uint group = gl_WorkGroupID.y;
+    uint word = group * (16u / pc.heads) + row / pc.heads;
+    uvec2 tiles = group_tiles(group);
+    uint count = (tiles.y - tiles.x) * 16u;
+    uvec2 span = word < pc.words ? uvec2(kv_span[word].x, min(kv_span[word].y, pc.kv_words)) : uvec2(0u);
+    uint base = group * pc.width * 256u + row * 16u;
+
+    float top = -1.0e30;
+    for (uint c = gl_LocalInvocationID.x; c < count; c += 64u) {
+        uint at = tiles.x * 16u + c;
+        if (at >= span.x && at < span.y) top = max(top, s[base + (c >> 4u) * 256u + (c & 15u)] * pc.scale);
+    }
+    top = over_all(top, true);
+    float sum = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < count; c += 64u) {
+        uint at = tiles.x * 16u + c;
+        if (at >= span.x && at < span.y) sum += exp(s[base + (c >> 4u) * 256u + (c & 15u)] * pc.scale - top);
+    }
+    sum = over_all(sum, false);
+    float inv = sum > 0.0 ? 1.0 / sum : 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < count; c += 64u) {
+        uint at = tiles.x * 16u + c;
+        uint i = base + (c >> 4u) * 256u + (c & 15u);
+        w[i] = at >= span.x && at < span.y ? float16_t(exp(s[i] * pc.scale - top) * inv) : float16_t(0.0);
+    }
+}

@@ -4865,11 +4865,27 @@ class Gemma4Engine {
     const std::array<std::vector<kps::keel::gemma4_vulkan::VulkanBuffer>, 4>* planes = nullptr;
     uint32_t kv_words = 0u;
     int32_t ple_first_layer = 0;
+    // Keys and values of the last layer of each kind that wrote them, in 16x16 tiles: sliding K, V;
+    // full K, V. The upper layers read what the last lower ones left. Null: attention goes by rows.
+    const std::array<kps::keel::gemma4_vulkan::VulkanBuffer, 4>* tiles = nullptr;
+    uint32_t width = 0u;  // tiles that a group of this stretch's queries reads at most
     [[nodiscard]] const kps::keel::gemma4_vulkan::VulkanBuffer& kv(bool full, bool value,
                                                                    int32_t idx) const {
       return (*planes)[(full ? 2u : 0u) + (value ? 1u : 0u)][static_cast<size_t>(idx)];
     }
   };
+
+  // Words [from, from + n) of one layer's keys and values, laid in tiles behind their writing.
+  bool vk_tile_kv(const PassView& pass, bool full, int32_t kv_idx, int32_t head_dim, int32_t from, int32_t n,
+                  std::string& err) const {
+    for (const bool value : {false, true}) {
+      if (!gpu_rt_.vk_tile_kv(pass.kv(full, value, kv_idx), (*pass.tiles)[(full ? 2u : 0u) + (value ? 1u : 0u)],
+                              static_cast<uint32_t>(head_dim), static_cast<uint32_t>(from), static_cast<uint32_t>(n), err)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   bool vk_run_layer(
       SlotState& sl,
@@ -5030,6 +5046,7 @@ class Gemma4Engine {
                                               static_cast<uint32_t>(pos_start), ring, err)) {
         return false;
       }
+      if (pass && pass->tiles && !vk_tile_kv(*pass, lw.is_full, kv_idx, hd, pos_start, M, err)) return false;
       if (kv_unshare_active_ && layer_idx == last_full_src_) {
         if (!vk_write_kv_unshare_upper(
                 sl.sc.norm.vk_buf, sl.sc.k.vk_buf, sl.sc.v.vk_buf,
@@ -5046,7 +5063,12 @@ class Gemma4Engine {
     const uint32_t attn_kv_len = (bidir_kv_len > 0u) ? bidir_kv_len : static_cast<uint32_t>(pos_start + M);
     const uint32_t attn_swa = (bidir_kv_len > 0u) ? 0xFFFFFFFFu : swa;
     const bool attn_ok =
-        pass ? gpu_rt_->dispatch_attn_rows(
+        pass && pass->tiles
+            ? gpu_rt_.vk_attn_tiles(sl.sc.q_norm.vk_buf, (*pass->tiles)[lw.is_full ? 2u : 0u],
+                                    (*pass->tiles)[lw.is_full ? 3u : 1u], pass->spans, sl.sc.attn.vk_buf,
+                                    static_cast<uint32_t>(n_q), static_cast<uint32_t>(hd), pass->kv_words, um,
+                                    pass->width, err)
+        : pass ? gpu_rt_->dispatch_attn_rows(
                    sl.sc.q_norm.vk_buf, kv_k, kv_v, pass->spans, sl.sc.attn.vk_buf,
                    static_cast<uint32_t>(n_q), static_cast<uint32_t>(n_kv),
                    static_cast<uint32_t>(hd), pass->kv_words, um, 1.0f, err)
@@ -5369,6 +5391,7 @@ class Gemma4Engine {
   struct PassBuffers {
     GpuBuf h, tail_h, ple, tail_ple, pos, spans;
     std::array<std::vector<GpuBuf>, 4> planes;  // sliding K, V; full K, V
+    std::array<GpuBuf, 4> tiles;                // the same of one layer each, for attention in tiles
   };
 
   static constexpr size_t kPackMaxRows = 64u;
@@ -5399,6 +5422,10 @@ class Gemma4Engine {
     for (GpuBuf* b : {&pass_.h, &pass_.tail_h, &pass_.ple, &pass_.tail_ple, &pass_.pos, &pass_.spans}) {
       if (b->valid()) gpu_rt_.free_buffer(*b);
     }
+    for (GpuBuf& b : pass_.tiles) {
+      if (b.valid()) gpu_rt_.free_buffer(b);
+      b = {};
+    }
     for (auto& set : pass_.planes) {
       for (auto& b : set) {
         if (b.valid()) gpu_rt_.free_buffer(b);
@@ -5421,9 +5448,14 @@ class Gemma4Engine {
                          full_producers_.size() * static_cast<uint64_t>(arch_.full_kv_heads()) *
                              static_cast<uint64_t>(arch_.global_head_dim));
     const uint64_t engram = static_cast<uint64_t>(num_engram_sites_) * kEngramDim * sizeof(float);
+    // Tiles of keys and values, and the scores and weights of one stretch that reads the whole pass.
+    const uint64_t tiles = attention_in_tiles()
+                               ? 4u * sizeof(uint16_t) * static_cast<uint64_t>(arch_.head_dim + arch_.global_head_dim) +
+                                     static_cast<uint64_t>(pack_stretch()) * static_cast<uint64_t>(arch_.num_attention_heads) * 6u
+                               : 0u;
     // On the device: hidden states twice, per-layer rows twice, KV. On the host side of a batch: all
     // inputs once and what is read back, each in a buffer that may have doubled.
-    const uint64_t per_word = 2u * h + 2u * layers * ple + kv + 64u + 2u * (3u * h + 2u * layers * ple + engram);
+    const uint64_t per_word = tiles + 2u * h + 2u * layers * ple + kv + 64u + 2u * (3u * h + 2u * layers * ple + engram);
     return (static_cast<uint64_t>(pack_words_) + 8u * kPackAlign) * per_word;
   }
 
@@ -5434,6 +5466,22 @@ class Gemma4Engine {
     if (b.valid() && b.size >= rows * bytes_per_word) return true;
     if (b.valid()) gpu_rt_.free_buffer(b);
     return gpu_rt_.alloc_buffer(rows * bytes_per_word, false, b, err);
+  }
+
+  [[nodiscard]] bool attention_in_tiles() const noexcept {
+    const auto q = static_cast<uint32_t>(arch_.num_attention_heads);
+    return !kv_unshare_active_ &&
+           gpu_rt_.supports_attn_tiles(q, static_cast<uint32_t>(arch_.num_key_value_heads), static_cast<uint32_t>(arch_.head_dim)) &&
+           gpu_rt_.supports_attn_tiles(q, static_cast<uint32_t>(arch_.full_kv_heads()), static_cast<uint32_t>(arch_.global_head_dim));
+  }
+
+  bool ensure_tiles(int32_t words, std::string& err) {
+    if (!attention_in_tiles()) return true;
+    for (size_t k = 0u; k < pass_.tiles.size(); ++k) {
+      const auto hd = static_cast<size_t>(k < 2u ? arch_.head_dim : arch_.global_head_dim);
+      if (!ensure_pass_buffer(pass_.tiles[k], hd * sizeof(uint16_t), words, err)) return false;
+    }
+    return true;
   }
 
   std::unique_ptr<PackHost> take_pack_host() {
@@ -5637,7 +5685,7 @@ class Gemma4Engine {
     if (!ensure_pass_buffer(pass_.h, h_bytes, WA, err) ||
         !ensure_pass_buffer(pass_.tail_h, h_bytes, TA, err) ||
         !ensure_pass_buffer(pass_.pos, sizeof(int32_t), WA + TA, err) ||
-        !ensure_pass_buffer(pass_.spans, 2u * sizeof(KvSpan), WA + TA, err)) {
+        !ensure_pass_buffer(pass_.spans, 2u * sizeof(KvSpan), WA + TA, err) || !ensure_tiles(WA, err)) {
       return false;
     }
     if (arch_.ple_dim > 0 &&
@@ -5725,6 +5773,13 @@ class Gemma4Engine {
     SlotState& work = slots_[0];
     PassView view;
     view.planes = &pass_.planes;
+    const bool in_tiles = attention_in_tiles();
+    if (in_tiles) view.tiles = &pass_.tiles;
+    auto width_of = [&](const std::vector<KvSpan>& spans, int32_t m0, int32_t m) {
+      return in_tiles ? widest_group(std::span<const KvSpan>(spans).subspan(static_cast<size_t>(m0), static_cast<size_t>(m)),
+                                     16u / static_cast<uint32_t>(arch_.num_attention_heads))
+                      : 0u;
+    };
     view.kv_words = static_cast<uint32_t>(W);
     for (int32_t i = 0; i < first_shared; ++i) {
       const auto& lw = layers_[static_cast<size_t>(i)];
@@ -5749,11 +5804,13 @@ class Gemma4Engine {
              return vk_write_full_kv(work, lw, at(pass_.h, static_cast<size_t>(m0) * h_bytes),
                                      at(pass_.pos, static_cast<size_t>(m0) * sizeof(int32_t)), m,
                                      static_cast<uint32_t>(m0), pass_.planes[2][kv_idx],
-                                     pass_.planes[3][kv_idx], in_b, b_ops, err);
+                                     pass_.planes[3][kv_idx], in_b, b_ops, err) &&
+                    (!in_tiles || vk_tile_kv(view, true, static_cast<int32_t>(kv_idx), arch_.global_head_dim, m0, m, err));
            })) &&
           stretches(W, [&](int32_t m0, int32_t m) {
             view.h = at(pass_.h, static_cast<size_t>(m0) * h_bytes);
             view.spans = at(lw.is_full ? both_ways : window, static_cast<size_t>(m0) * sizeof(KvSpan));
+            view.width = width_of(lw.is_full ? plan.both_ways : plan.window, m0, m);
             view.ple_first_layer = 0;
             return vk_run_layer(work, i, m, m0, at(pass_.pos, static_cast<size_t>(m0) * sizeof(int32_t)),
                                 at(pass_.ple, static_cast<size_t>(m0) * ple_bytes),
@@ -5785,6 +5842,7 @@ class Gemma4Engine {
       if (!stretches(T, [&](int32_t m0, int32_t m) {
             view.h = at(pass_.tail_h, static_cast<size_t>(m0) * h_bytes);
             view.spans = at(full ? tail_full : tail_window, static_cast<size_t>(m0) * sizeof(KvSpan));
+            view.width = width_of(full ? plan.tail_full : plan.tail_window, m0, m);
             view.ple_first_layer = tail_ple_lo;
             return vk_run_layer(work, i, m, m0, at(tail_pos, static_cast<size_t>(m0) * sizeof(int32_t)),
                                 at(pass_.tail_ple, static_cast<size_t>(m0) * ple_bytes),
@@ -8722,6 +8780,35 @@ class Gemma4Engine {
 #if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
       if (vk) return vk->end_and_submit(e);
 #endif
+      return false;
+    }
+    [[nodiscard]] bool supports_attn_tiles(uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim) const noexcept {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->supports_attn_tiles(q_heads, kv_heads, head_dim);
+#endif
+      (void)q_heads;
+      (void)kv_heads;
+      (void)head_dim;
+      return false;
+    }
+    bool vk_tile_kv(const kps::keel::gemma4_vulkan::VulkanBuffer& rows, const kps::keel::gemma4_vulkan::VulkanBuffer& tiles,
+                    uint32_t head_dim, uint32_t from, uint32_t words, std::string& e) const {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_tile_kv(rows, tiles, head_dim, from, words, e);
+#endif
+      (void)rows; (void)tiles; (void)head_dim; (void)from; (void)words;
+      e = "Gemma4Engine: no attention in tiles on this backend";
+      return false;
+    }
+    bool vk_attn_tiles(const kps::keel::gemma4_vulkan::VulkanBuffer& q, const kps::keel::gemma4_vulkan::VulkanBuffer& k,
+                       const kps::keel::gemma4_vulkan::VulkanBuffer& v, const kps::keel::gemma4_vulkan::VulkanBuffer& spans,
+                       const kps::keel::gemma4_vulkan::VulkanBuffer& out, uint32_t q_heads, uint32_t head_dim,
+                       uint32_t kv_words, uint32_t rows, uint32_t width, std::string& e) const {
+#if defined(ANNUL_HAS_GEMMA4_VULKAN) && ANNUL_HAS_GEMMA4_VULKAN
+      if (vk) return vk->dispatch_attn_tiles(q, k, v, spans, out, q_heads, head_dim, kv_words, rows, width, 1.0f, e);
+#endif
+      (void)q; (void)k; (void)v; (void)spans; (void)out; (void)q_heads; (void)head_dim; (void)kv_words; (void)rows; (void)width;
+      e = "Gemma4Engine: no attention in tiles on this backend";
       return false;
     }
     void abandon_batch() const noexcept {

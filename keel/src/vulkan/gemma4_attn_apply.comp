@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Step 3 of attention in tiles: out = weights * values, for four value tiles a subgroup.
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+#include "gemma4_attn_tiles.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightTiles { float16_t w[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ValueTiles { float16_t v[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf { float y[]; };  // [word][head][head_dim]
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAT_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+const uint kTiles = 4u;
+
+shared float edge[256];
+
+void main() {
+    uint group = gl_WorkGroupID.y;
+    uint dims = pc.head_dim >> 4u;
+    uint d0 = gl_WorkGroupID.x * kTiles;
+    uint n = min(kTiles, dims - d0);
+    uvec2 tiles = group_tiles(group);
+
+    ACC acc[kTiles];
+    [[unroll]] for (uint i = 0u; i < kTiles; ++i) acc[i] = ACC(0.0);
+    uint wa = group * pc.width * 256u;
+    for (uint t = tiles.x; t < tiles.y; ++t) {
+        MAT_A a;
+        coopMatLoad(a, w, wa + (t - tiles.x) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint i = 0u; i < kTiles; ++i) {
+            if (i < n) {
+                MAT_B b;
+                coopMatLoad(b, v, (t * dims + d0 + i) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                acc[i] = coopMatMulAdd(a, b, acc[i]);
+            }
+        }
+    }
+    uint vectors = pc.words * pc.heads;
+    [[unroll]] for (uint i = 0u; i < kTiles; ++i) {
+        if (i < n) {
+            uint out0 = group * 16u * pc.head_dim + (d0 + i) * 16u;
+            if ((group + 1u) * 16u <= vectors) {
+                coopMatStore(acc[i], y, out0, pc.head_dim, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
+                coopMatStore(acc[i], edge, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                barrier();
+                for (uint e = gl_LocalInvocationID.x; e < 256u; e += 32u) {
+                    uint r = e >> 4u;
+                    if (group * 16u + r < vectors) y[out0 + r * pc.head_dim + (e & 15u)] = edge[e];
+                }
+                barrier();
+            }
+        }
+    }
+}
