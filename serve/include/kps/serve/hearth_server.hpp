@@ -466,6 +466,11 @@ struct HearthServerConfig {
   int32_t max_ctx_per_slot{131072};
   int32_t default_max_tokens{4096};
   int32_t prefill_chunk_size{2048};
+  // Prompt tokens read in a step in which somebody writes: a writer waits for all of them. 0: as many as when nobody does.
+  int32_t prefill_beside_writers{0};
+  // The part of the time that belongs to the writers while others read, 0 to 0.9. After a step that read, steps that
+  // only write follow until they have had it. 0: every step reads.
+  double writers_share{0.0};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t slot_idle_default_s{0};  // the time of a call that names none, 0: all of slot_idle_ttl_s
   std::function<std::chrono::steady_clock::time_point()> now{std::chrono::steady_clock::now};  // of kept pages
@@ -782,6 +787,9 @@ class HearthServer {
     out += "},\"speculative_mode\":";
     out += hearth_json::quote(hearth_speculative_mode_name(cfg_.speculative_mode));
     out += ",\"draft_max\":" + std::to_string(cfg_.draft_max);
+    out += ",\"prefill_chunk\":" + std::to_string(cfg_.prefill_chunk_size);
+    out += ",\"prefill_beside_writers\":" + std::to_string(cfg_.prefill_beside_writers);
+    out += ",\"writers_share\":" + std::to_string(cfg_.writers_share);
     out += ",\"draft_proposed\":" + std::to_string(ds.proposed);
     out += ",\"draft_accepted\":" + std::to_string(ds.accepted);
     out += ",\"draft_accept_rate\":";
@@ -1988,9 +1996,11 @@ class HearthServer {
       }
 
       const int32_t prefill_budget_cap =
-          (frame.decode_owners > 0) ? kps::keel::kHearthMaxMixedPrefillRows
-                                    : kps::keel::kHearthMaxPurePrefillRows;
-      int32_t prefill_budget_rem = prefill_budget_cap;
+          (frame.decode_owners == 0)        ? kps::keel::kHearthMaxPurePrefillRows
+          : cfg_.prefill_beside_writers > 0 ? std::min(cfg_.prefill_beside_writers, kps::keel::kHearthMaxMixedPrefillRows)
+                                            : kps::keel::kHearthMaxMixedPrefillRows;
+      const bool writers_turn = frame.decode_owners > 0 && writers_owed_ms_ > 0.0;
+      int32_t prefill_budget_rem = writers_turn ? 0 : prefill_budget_cap;
       const int32_t n_slots = static_cast<int32_t>(slots_.size());
 
       for (int32_t offset = 0; offset < n_slots && prefill_budget_rem > 0; ++offset) {
@@ -2016,7 +2026,7 @@ class HearthServer {
         ++frame.prefill_owners;
         prefill_budget_rem -= chunk;
       }
-      if (n_slots > 0) {
+      if (n_slots > 0 && !writers_turn) {  // a step that may not read is no reader's turn, or one could be passed over for ever
         prefill_rr_cursor_ = (prefill_rr_cursor_ + 1) % n_slots;
       }
 
@@ -2036,7 +2046,16 @@ class HearthServer {
       }
       kps::keel::HearthForwardOutput out{};
       std::string err;
+      const auto step_began = std::chrono::steady_clock::now();
       const bool fwd_ok = backend_.forward_mixed_frame(frame, out, err);
+      const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_began).count();
+      if (writers_turn) {
+        writers_owed_ms_ -= step_ms;
+      } else if (frame.decode_owners > 0 && frame.prefill_owners > 0) {
+        writers_owed_ms_ += step_ms * cfg_.writers_share / (1.0 - cfg_.writers_share);
+      } else {
+        writers_owed_ms_ = 0.0;
+      }
       const std::size_t expected_floats =
           static_cast<std::size_t>(frame.total_logit_rows()) * static_cast<std::size_t>(vocab_size);
       if (!fwd_ok || out.logits.size() < expected_floats) {
@@ -2225,6 +2244,7 @@ class HearthServer {
   std::vector<SlotSnapshot> snapshots_;
 
   int32_t prefill_rr_cursor_{0};
+  double writers_owed_ms_{0.0};
   std::atomic<uint64_t> next_scope_id_{1};
   std::atomic<uint64_t> next_lease_gen_{1};
   std::atomic<uint64_t> next_local_req_id_{1};
