@@ -410,7 +410,24 @@ inline void append_sanitized_audio_event_text(std::string& dst, std::string_view
   }
   out.kinds_order.push_back(k);
   out.payloads.push_back(std::move(payload));
-  out.target_soft_tokens.push_back(0u);
+  // A caller may name the vision soft-token tier for this item; 0 keeps the
+  // archive's own default. The tiers and their check are the engine's, not a
+  // second list: kGemma4VisualSoftTokenTiers.
+  uint32_t req_soft_tokens = 0u;
+  const kps::keel::gemma4::JsonValue* soft_val = item.get("soft_tokens");
+  if (soft_val == nullptr) soft_val = item.get("target_soft_tokens");
+  if (soft_val != nullptr) {
+    const auto* asked = soft_val->as_number();
+    const double whole = (asked != nullptr) ? std::nearbyint(*asked) : -1.0;
+    if (asked == nullptr || whole != *asked || whole < 0.0 ||
+        !kps::keel::gemma4::is_valid_visual_soft_tokens(static_cast<uint32_t>(whole))) {
+      http_status = 400;
+      err = "media[" + std::to_string(idx) + "] soft_tokens must be in {70,140,280,560,1120}";
+      return false;
+    }
+    req_soft_tokens = static_cast<uint32_t>(whole);
+  }
+  out.target_soft_tokens.push_back(req_soft_tokens);
   out.prompt_markers += (k == kps::keel::gemma4::MediaKind::Audio) ? "<|audio|>" : "<|image|>";
   return true;
 }
@@ -1677,7 +1694,7 @@ class NanoMmServer {
     int32_t slot = -1;
     std::optional<SlotLease> lease;
     if (!run_cached_prefill_auto_slot(scope, scope_ns, allow_shared_cache, mm_seq, media_items,
-                                      loop_passes, return_logits, false,
+                                      loop_passes, /*compute_logits=*/true, false,
                                       http_req.transport_cancelled, slot, lease, fwd,
                                       cached_tokens, exec_status, exec_err)) {
       if (exec_status == 503) return busy_result();
@@ -1686,7 +1703,10 @@ class NanoMmServer {
     }
 
     std::vector<uint32_t> generated;
-    if (!return_logits) {
+    {
+      // Prefill always computes logits above, so generation always decodes from
+      // fwd.argmax_token; return_logits only adds the top-logits readout below,
+      // it never suppresses the answer.
       int32_t next_tok = fwd.argmax_token;
       for (int32_t step = 0; step < max_tokens && next_tok >= 0; ++step) {
         if (http_req.transport_cancelled && http_req.transport_cancelled()) {

@@ -3784,7 +3784,10 @@ kernel void k_metal_solospec_topk_f32(
   const int keff = min(a.K, kMetalMaxSoloSpecTopK);
   device const float* row = a.logits + ulong(m) * ulong(a.vocab_stride);
 
+  // Separate s_val (max) and s_sum (exp-sum) avoid an intra-threadgroup WAR
+  // race between reading row_max = s_val[0] and thread 0 overwriting s_val[0].
   threadgroup float s_val[256];
+  threadgroup float s_sum[256];
   threadgroup int   s_idx[256];
   threadgroup float s_cv[1024];
   threadgroup int   s_ci[1024];
@@ -3832,13 +3835,13 @@ kernel void k_metal_solospec_topk_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const float row_max = s_val[0];
-  s_val[itid] = (tsum > 0.0f) ? (tsum * exp(tmax - row_max)) : 0.0f;
+  s_sum[itid] = (tsum > 0.0f) ? (tsum * exp(tmax - row_max)) : 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int off = 128; off > 0; off >>= 1) {
-    if (itid < off) s_val[itid] += s_val[itid + off];
+    if (itid < off) s_sum[itid] += s_sum[itid + off];
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  if (itid == 0) s_lse = row_max + log(max(s_val[0], 1e-30f));
+  if (itid == 0) s_lse = row_max + log(max(s_sum[0], 1e-30f));
 
   // Publish 4 local candidates per thread (1024 total) into threadgroup memory.
   s_cv[itid * 4 + 0] = lv0; s_ci[itid * 4 + 0] = li0;
