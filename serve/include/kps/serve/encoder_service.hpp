@@ -11,14 +11,17 @@
 #include "kps/keel/encoder_http_wire.hpp"
 #include "kps/serve/http_edge.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace kps::serve {
 
@@ -135,6 +138,30 @@ inline bool build_encoder_service(
         return result;
       });
   return true;
+}
+
+// Serve every service on its own thread until all have ended. `asked` is set by
+// whoever wants the end (a signal, a lost card) before the edges are stopped. A
+// listener that ends unasked stops the others, is named, and makes this return 1:
+// the process must not live on half dead, nor pass for one that was told to stop.
+inline int serve_all(std::vector<std::unique_ptr<EncoderService>>& services, const std::atomic<bool>& asked) {
+  std::atomic<bool> stopping{false};
+  std::atomic<int> code{0};
+  std::vector<std::thread> threads;
+  threads.reserve(services.size());
+  for (auto& svc : services) {
+    threads.emplace_back([&, self = svc.get()]() {
+      self->edge->serve_forever();
+      if (!asked.load() && !stopping.exchange(true)) {
+        std::cerr << "annul_encoder_serve: the listener on port " << self->edge->bound_port() << " for model '"
+                  << self->cli.model_path << "' ended by itself, stopping\n";
+        code = 1;
+      }
+      for (auto& other : services) other->edge->stop();
+    });
+  }
+  for (auto& t : threads) t.join();
+  return code;
 }
 
 }  // namespace kps::serve

@@ -797,16 +797,8 @@ class EncoderEngine {
       err = "Catalyst-AQL runtime not initialized";
       return false;
     }
-    if (ids.empty()) {
-      err = "empty token sequence";
-      return false;
-    }
+    if (!check_ids(ids, err)) return false;
     const int32_t seq = static_cast<int32_t>(ids.size());
-    if (seq > max_seq_) {
-      err = "sequence length " + std::to_string(seq) +
-            " exceeds allocated max_seq " + std::to_string(max_seq_);
-      return false;
-    }
     std::lock_guard<std::mutex> lock(aql_mutex_);
     std::memcpy(buf_ids_.cpu_ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
     AqlLauncher launcher(*this);
@@ -840,16 +832,8 @@ class EncoderEngine {
       err = "Catalyst-AQL runtime not initialized";
       return false;
     }
-    if (ids.empty()) {
-      err = "empty token sequence";
-      return false;
-    }
+    if (!check_ids(ids, err)) return false;
     const int32_t seq = static_cast<int32_t>(ids.size());
-    if (seq > max_seq_) {
-      err = "sequence length " + std::to_string(seq) +
-            " exceeds allocated max_seq " + std::to_string(max_seq_);
-      return false;
-    }
     std::lock_guard<std::mutex> lock(aql_mutex_);
     std::memcpy(buf_ids_.cpu_ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
     AqlLauncher launcher(*this);
@@ -900,13 +884,8 @@ class EncoderEngine {
       return true;
     }
     for (size_t i = 0; i < seqs.size(); ++i) {
-      if (seqs[i].empty()) {
-        err = "empty token sequence at batch index " + std::to_string(i);
-        return false;
-      }
-      if (static_cast<int32_t>(seqs[i].size()) > max_seq_) {
-        err = "sequence length " + std::to_string(seqs[i].size()) +
-              " exceeds allocated max_seq " + std::to_string(max_seq_);
+      if (!check_ids(seqs[i], err)) {
+        err += " at batch index " + std::to_string(i);
         return false;
       }
     }
@@ -964,16 +943,8 @@ class EncoderEngine {
       err = "Catalyst-CUDA runtime not initialized";
       return false;
     }
-    if (ids.empty()) {
-      err = "empty token sequence";
-      return false;
-    }
+    if (!check_ids(ids, err)) return false;
     const int32_t seq = static_cast<int32_t>(ids.size());
-    if (seq > max_seq_) {
-      err = "sequence length " + std::to_string(seq) +
-            " exceeds allocated max_seq " + std::to_string(max_seq_);
-      return false;
-    }
     std::lock_guard<std::mutex> lock(cuda_mutex_);
     if (card_is_lost(err)) return false;
     std::memcpy(buf_ids_host_.ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
@@ -1019,16 +990,8 @@ class EncoderEngine {
       err = "Catalyst-CUDA runtime not initialized";
       return false;
     }
-    if (ids.empty()) {
-      err = "empty token sequence";
-      return false;
-    }
+    if (!check_ids(ids, err)) return false;
     const int32_t seq = static_cast<int32_t>(ids.size());
-    if (seq > max_seq_) {
-      err = "sequence length " + std::to_string(seq) +
-            " exceeds allocated max_seq " + std::to_string(max_seq_);
-      return false;
-    }
     std::lock_guard<std::mutex> lock(cuda_mutex_);
     if (card_is_lost(err)) return false;
     std::memcpy(buf_ids_host_.ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
@@ -1085,13 +1048,8 @@ class EncoderEngine {
       return true;
     }
     for (size_t i = 0; i < seqs.size(); ++i) {
-      if (seqs[i].empty()) {
-        err = "empty token sequence at batch index " + std::to_string(i);
-        return false;
-      }
-      if (static_cast<int32_t>(seqs[i].size()) > max_seq_) {
-        err = "sequence length " + std::to_string(seqs[i].size()) +
-              " exceeds allocated max_seq " + std::to_string(max_seq_);
+      if (!check_ids(seqs[i], err)) {
+        err += " at batch index " + std::to_string(i);
         return false;
       }
     }
@@ -1169,6 +1127,27 @@ class EncoderEngine {
   }
 
  private:
+  // What a GPU forward takes: a text that is not empty, fits the buffers, and
+  // names only rows the embedding table has. A card does not check the last.
+  [[nodiscard]] bool check_ids(std::span<const int32_t> ids, std::string& err) const {
+    if (ids.empty()) {
+      err = "empty token sequence";
+      return false;
+    }
+    if (ids.size() > static_cast<size_t>(max_seq_)) {
+      err = "sequence length " + std::to_string(ids.size()) +
+            " exceeds allocated max_seq " + std::to_string(max_seq_);
+      return false;
+    }
+    for (const int32_t id : ids) {
+      if (id < 0 || id >= model_.cfg.vocab_size) {
+        err = "token id out of range: " + std::to_string(id);
+        return false;
+      }
+    }
+    return true;
+  }
+
   // A card that failed once is not asked again: a driver call to a card that
   // is gone may never return.
   [[nodiscard]] bool card_is_lost(std::string& err) const {

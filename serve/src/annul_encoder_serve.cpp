@@ -23,15 +23,16 @@
 #include <iostream>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
 
 std::vector<kps::serve::HttpEdge*> g_active_edges;
+std::atomic<bool> g_asked_to_stop{false};
 std::atomic<bool> g_device_lost{false};
 
 void stop_all_edges() noexcept {
+  g_asked_to_stop.store(true);
   for (auto* edge : g_active_edges) edge->stop();
 }
 
@@ -95,20 +96,23 @@ int main(int argc, char** argv) {
   kps::keel::encoder::SharedCuda shared;
   if (use_cuda) {
     shared_rt = std::make_shared<kps::keel::catalyst_cuda::CudaRuntime>();
-    if (!shared_rt->init(cli.device_ordinal, err,
-                         kps::keel::encoder::EncoderEngine::cuda_selector(
-                             cli.device_ordinal, cli.cuda_device_spec))) {
-      std::cerr << "annul_encoder_serve: CUDA runtime init failed: " << err << "\n";
-      return 1;
-    }
-    if (!shared_rt->load_cubin_file(cli.cubin_path, shared_cubin, err)) {
-      std::cerr << "annul_encoder_serve: CUDA cubin load failed: " << err << "\n";
+    if (shared_rt->init(cli.device_ordinal, err,
+                        kps::keel::encoder::EncoderEngine::cuda_selector(
+                            cli.device_ordinal, cli.cuda_device_spec)) &&
+        shared_rt->load_cubin_file(cli.cubin_path, shared_cubin, err)) {
+      shared.rt = shared_rt;
+      shared.cubin = &shared_cubin;
+      have_shared_cubin = true;
+    } else {
       shared_rt->shutdown();
-      return 1;
+      shared_rt.reset();
+      std::cerr << "annul_encoder_serve: CUDA start failed: " << err << "\n";
+      if (cli.device == kps::keel::encoder::EncoderDeviceMode::Cuda) return 1;
+      // Not asked for by name: go on without a card, as with an --hsaco.
+      std::cerr << "annul_encoder_serve: going on with the CPU reference\n";
+      cli.cubin_path.clear();
+      err.clear();
     }
-    shared.rt = shared_rt;
-    shared.cubin = &shared_cubin;
-    have_shared_cubin = true;
   }
 #else
   kps::keel::encoder::SharedCuda shared;
@@ -147,18 +151,7 @@ int main(int argc, char** argv) {
               << " max_seq=" << svc->engine.max_seq() << "\n";
   }
 
-  // Each service serves on its own thread. If one serve_forever returns by
-  // itself, the process must not live on half dead: the first to return
-  // stops all the others.
-  std::vector<std::thread> threads;
-  threads.reserve(services.size());
-  for (auto& svc : services) {
-    threads.emplace_back([&svc]() {
-      svc->edge->serve_forever();
-      stop_all_edges();
-    });
-  }
-  for (auto& t : threads) t.join();
+  const int code = kps::serve::serve_all(services, g_asked_to_stop);
 
   // A CUDA forward failed: end with exit code 3 so a supervisor restarts.
   // Nothing is given back first: driver calls to a card that is gone may
@@ -174,5 +167,5 @@ int main(int argc, char** argv) {
   if (have_shared_cubin) shared_rt->unload_module(shared_cubin);
   if (shared_rt) shared_rt->shutdown();
 #endif
-  return 0;
+  return code;
 }

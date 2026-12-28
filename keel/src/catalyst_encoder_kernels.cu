@@ -8,7 +8,7 @@
 // and NVIDIA sm_86+ (.cubin).
 //
 // Build offline:
-//   nvcc -cubin -arch=sm_86 -O3 -std=c++20 -Ikeel/include \
+//   nvcc -cubin -arch=sm_86 -O3 -std=c++20 --expt-relaxed-constexpr -Ikeel/include \
 //     keel/src/catalyst_encoder_kernels.cu -o encoder_sm86.cubin
 
 #include "kps/keel/encoder_aql_kernels.hpp"

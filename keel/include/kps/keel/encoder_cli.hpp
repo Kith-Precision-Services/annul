@@ -132,6 +132,14 @@ inline bool parse_encoder_cli(int argc, char** argv, EncoderCli& cli, std::strin
       return false;
     }
   }
+  // The AMD driver gives a card to a process once, so each engine there needs
+  // a program of its own.
+  if (cli.services.size() > 1 &&
+      (cli.device == EncoderDeviceMode::Aql ||
+       (cli.device == EncoderDeviceMode::Auto && !cli.hsaco_path.empty()))) {
+    err = "several --model in one program need --device cuda or cpu; on AMD start one program for each model";
+    return false;
+  }
   for (size_t i = 0; i < cli.services.size(); ++i) {
     for (size_t j = i + 1; j < cli.services.size(); ++j) {
       if (cli.services[i].port == cli.services[j].port) {

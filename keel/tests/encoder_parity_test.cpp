@@ -14,6 +14,7 @@
 #include "kps/serve/encoder_service.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <netinet/in.h>
@@ -855,6 +856,18 @@ void run_gpu_free_suite() {
     assert(c1.services[0].pooling_override == c2.services[0].pooling_override);
     assert(c1.device == c2.device);
   }
+  // Several models in one program are for CUDA and CPU only.
+  for (const char* dev : {"aql", "auto"}) {
+    const char* argv[] = {"serve", "--device", dev, "--hsaco", "x.hsaco", "--model", "a.gguf", "--port", "9001",
+                          "--model", "b.gguf", "--port", "9002"};
+    EncoderCli cli;
+    std::string err;
+    assert(!parse_encoder_cli(13, const_cast<char**>(argv), cli, err));
+    assert(err.find("one program for each model") != std::string::npos);
+    EncoderCli single;
+    err.clear();
+    assert(parse_encoder_cli(9, const_cast<char**>(argv), single, err));
+  }
   std::cout << "[ok] CLI multi-service, doubled port, single-model flag order\n";
 
   // --- Argument packer: offsets and values as launch_raw will read them -----
@@ -969,6 +982,43 @@ bool read_layers_file(const std::string& path, const EncoderArchConfig& cfg, con
   return true;
 }
 
+// A listener that ends unasked ends the others too, and the program says so.
+void run_listener_end_suite() {
+  for (const bool asked_first : {false, true}) {
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("annul_encoder_listener." + std::to_string(::getpid()) + ".gguf")).string();
+    {
+      TinyGgufBuilder b;
+      build_tiny_bert(b, false);
+      add_bert_tokenizer(b, false);
+      const auto blob = b.build();
+      std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(blob.data()),
+                                                  static_cast<std::streamsize>(blob.size()));
+    }
+    EncoderCli cli;
+    cli.device = EncoderDeviceMode::Cpu;
+    std::vector<std::unique_ptr<kps::serve::EncoderService>> services;
+    std::string err;
+    for (int i = 0; i < 2; ++i) {
+      EncoderServiceCli one;
+      one.model_path = path;
+      one.port = 0;
+      services.push_back(std::make_unique<kps::serve::EncoderService>());
+      assert(kps::serve::build_encoder_service(one, cli, *services.back(), err));
+    }
+    std::atomic<bool> asked{asked_first};
+    std::thread ender([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      services[1]->edge->stop();
+    });
+    const int code = kps::serve::serve_all(services, asked);
+    ender.join();
+    assert(code == (asked_first ? 0 : 1));
+    std::filesystem::remove(path);
+  }
+  std::cout << "[ok] a listener that ends by itself ends the program with 1\n";
+}
+
 // What the review of the first version found, as far as no GPU is needed.
 void run_refusal_suite() {
   std::string err;
@@ -1040,6 +1090,7 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
   run_gpu_free_suite();
   run_serve_two_services_suite();
   run_refusal_suite();
+  run_listener_end_suite();
   const std::vector<int32_t> ids_short = {0, 3, 5, 7, 2};
   // CPU-only stop-stage check: the last stage pooled by hand (CLS token,
   // L2-normalized) equals the normal forward output, bit for bit.
@@ -1133,6 +1184,15 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
         }
         check_probe(name, eng, gpu, ids);
         std::vector<float> gpu_out;
+        auto beyond = ids;
+        beyond.back() = eng.config().vocab_size;
+        std::vector<std::vector<float>> none;
+        if (gpu.forward_ids_aql(beyond, gpu_out, gerr) ||
+            gpu.forward_batch_ids_aql(std::vector<std::vector<int32_t>>{ids, beyond}, none, gerr) ||
+            gerr.find("out of range") == std::string::npos || gpu.device_failed()) {
+          std::cerr << "[fail] an id beyond the table was taken: " << name << "\n";
+          _exit(7);
+        }
         if (!gpu.forward_ids_aql(ids, gpu_out, gerr)) {
           std::cerr << "[fail] AQL forward " << name << ": " << gerr << "\n";
           _exit(2);
@@ -1161,6 +1221,15 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
         }
         check_probe(name, eng, gpu, ids);
         std::vector<float> gpu_out;
+        auto beyond = ids;
+        beyond.back() = eng.config().vocab_size;
+        std::vector<std::vector<float>> none;
+        if (gpu.forward_ids_cuda(beyond, gpu_out, gerr) ||
+            gpu.forward_batch_ids_cuda(std::vector<std::vector<int32_t>>{ids, beyond}, none, gerr) ||
+            gerr.find("out of range") == std::string::npos || gpu.device_failed()) {
+          std::cerr << "[fail] an id beyond the table was taken: " << name << "\n";
+          _exit(7);
+        }
         if (!gpu.forward_ids_cuda(ids, gpu_out, gerr)) {
           std::cerr << "[fail] CUDA forward " << name << ": " << gerr << "\n";
           _exit(2);
