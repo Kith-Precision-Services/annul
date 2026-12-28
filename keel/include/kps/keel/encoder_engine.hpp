@@ -29,6 +29,7 @@ defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -293,6 +294,12 @@ class EncoderEngine {
     return {first, (end - first) / page_size};
   }
 
+  // The CUDA card asked for: the selector, else the ordinal as one, so that a
+  // number that does not exist is refused like an unknown address.
+  [[nodiscard]] static std::string cuda_selector(uint32_t ordinal, const std::string& spec) {
+    return spec.empty() ? std::to_string(ordinal) : spec;
+  }
+
   static constexpr size_t kUploadPieceBytes = 32ull * 1024ull * 1024ull;
   [[nodiscard]] bool load(
       const std::string& gguf_path,
@@ -331,6 +338,7 @@ class EncoderEngine {
     if (!tokenizer_.load_from_gguf(gguf_path, err)) return false;
 
     apply_option_overrides();
+    if (!check_head_tensors(err)) return false;
     max_seq_ = (opts_.max_seq > 0)
                    ? std::min(opts_.max_seq, model_.cfg.n_ctx)
                    : std::min(model_.cfg.n_ctx, 8192);
@@ -354,6 +362,7 @@ class EncoderEngine {
       if (!tokenizer_.load_from_memory(bytes, err)) return false;
     }
     apply_option_overrides();
+    if (!check_head_tensors(err)) return false;
     max_seq_ = (opts_.max_seq > 0)
                    ? std::min(opts_.max_seq, model_.cfg.n_ctx)
                    : model_.cfg.n_ctx;
@@ -383,12 +392,19 @@ class EncoderEngine {
       owned_cuda_host_.clear();
       if (!cuda_shared_cubin_) cuda_rt_->unload_module(cubin_);
       if (!cuda_shared_rt_) cuda_rt_->shutdown();
-      cuda_rt_.reset();
       cuda_ready_ = false;
-      cuda_shared_rt_ = false;
-      cuda_shared_cubin_ = false;
     }
+    cuda_rt_.reset();
+    cubin_ = {};
+    cuda_shared_rt_ = false;
+    cuda_shared_cubin_ = false;
+    cuda_addrs_ = {};
 #endif
+    // Nothing of one load survives into the next: a tensor the next model does
+    // not have must read as address 0.
+    aql_addrs_ = {};
+    dev_layers_.clear();
+    device_failed_ = false;
     using_aql_ = false;
     using_cuda_ = false;
     loaded_ = false;
@@ -959,12 +975,12 @@ class EncoderEngine {
       return false;
     }
     std::lock_guard<std::mutex> lock(cuda_mutex_);
+    if (card_is_lost(err)) return false;
     std::memcpy(buf_ids_host_.ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
     // Async staging on the runtime stream; the burst's submit waits once.
     if (!cuda_rt_->copy_h2d_async(buf_ids_.dev_void_ptr(), buf_ids_host_.ptr,
                                   static_cast<size_t>(seq) * sizeof(int32_t), err)) {
       device_failed_ = true;
-      (void)cuda_rt_->synchronize(err);
       return false;
     }
     CudaLauncher launcher(*this);
@@ -1014,11 +1030,11 @@ class EncoderEngine {
       return false;
     }
     std::lock_guard<std::mutex> lock(cuda_mutex_);
+    if (card_is_lost(err)) return false;
     std::memcpy(buf_ids_host_.ptr, ids.data(), static_cast<size_t>(seq) * sizeof(int32_t));
     if (!cuda_rt_->copy_h2d_async(buf_ids_.dev_void_ptr(), buf_ids_host_.ptr,
                                   static_cast<size_t>(seq) * sizeof(int32_t), err)) {
       device_failed_ = true;
-      (void)cuda_rt_->synchronize(err);
       return false;
     }
     CudaLauncher launcher(*this);
@@ -1085,6 +1101,7 @@ class EncoderEngine {
       return forward_ids_cuda(seqs[0], outs[0], err);
     }
     std::lock_guard<std::mutex> lock(cuda_mutex_);
+    if (card_is_lost(err)) return false;
     CudaLauncher launcher(*this);
     GpuBatchOps ops;
     ops.ids = static_cast<int32_t*>(buf_ids_host_.ptr);
@@ -1099,8 +1116,8 @@ class EncoderEngine {
                                       bool use_wmma_attn, std::string& e) {
       // ids, positions, offsets and block tables go up from pinned host
       // memory on the runtime stream (async, order kept); the burst's submit
-      // waits once. On any error after a staged copy, synchronize first so
-      // the pinned buffers are not rewritten under a running copy.
+      // waits once. After a failed copy nothing touches the pinned buffers
+      // again: the engine refuses every later forward.
       const bool staged = cuda_rt_->copy_h2d_async(buf_ids_.dev_void_ptr(), buf_ids_host_.ptr,
                                                    static_cast<size_t>(total_tokens) * sizeof(int32_t), e);
       if (staged && batch_b > 1) {
@@ -1114,12 +1131,10 @@ class EncoderEngine {
                                                  static_cast<size_t>(n_attn_blocks) * sizeof(int32_t), e);
         if (!ok) {
           device_failed_ = true;
-          (void)cuda_rt_->synchronize(e);
           return false;
         }
       } else if (!staged) {
         device_failed_ = true;
-        (void)cuda_rt_->synchronize(e);
         return false;
       }
       if (!submit_packed_cuda_burst_locked(launcher, batch_b, total_tokens, n_attn_blocks,
@@ -1154,6 +1169,29 @@ class EncoderEngine {
   }
 
  private:
+  // A card that failed once is not asked again: a driver call to a card that
+  // is gone may never return.
+  [[nodiscard]] bool card_is_lost(std::string& err) const {
+    if (!device_failed_) return false;
+    err = "Catalyst-CUDA: the card is lost";
+    return true;
+  }
+
+  // The head the chosen pooling needs must be in the model: on a GPU a missing
+  // tensor would be read at address 0.
+  [[nodiscard]] bool check_head_tensors(std::string& err) const {
+    if (model_.cfg.pooling == EncoderPoolingKind::SpladeMlm &&
+        (!model_.cls_w || !model_.cls_norm_w)) {
+      err = "SPLADE MLM head tensors missing";
+      return false;
+    }
+    if (model_.cfg.pooling == EncoderPoolingKind::RankMeanGelu && !model_.cls_out_w) {
+      err = "rerank cls.output.weight missing";
+      return false;
+    }
+    return true;
+  }
+
   // Backend bring-up, written once: AQL when asked (or auto with an hsaco),
   // CUDA when asked (or auto with a cubin). A refused backend is an error;
   // a failed init is an error only when the caller asked for it.
@@ -1388,7 +1426,7 @@ class EncoderEngine {
                        })) return false;
     if (stop_stage == 0) {
       if (probe_va) *probe_va = addrs.h;
-      return true;
+      return launcher.submit(err);
     }
 
     // 2. Encoder layers.
@@ -1557,7 +1595,7 @@ class EncoderEngine {
       }
       if (stop_stage == l + 1) {
         if (probe_va) *probe_va = addrs.h;
-        return true;
+        return launcher.submit(err);
       }
     }
 
@@ -1580,7 +1618,7 @@ class EncoderEngine {
     }
     if (stop_stage == cfg.n_layers + 1) {
       if (probe_va) *probe_va = final_h_va;
-      return true;
+      return launcher.submit(err);
     }
 
     // 3. Pooling / MLM / Rank head — 100% inside the same AQL burst.
@@ -1706,9 +1744,14 @@ class EncoderEngine {
     const catalyst::AqlKernelInfo* k_pool = nullptr;
     const catalyst::AqlKernelInfo* k_splade = nullptr;
 
-    explicit AqlLauncher(EncoderEngine& e) : eng(e) {
+    // One launcher serves every burst of a request: each burst starts with an
+    // empty packet list and the first argument slot.
+    void begin_burst() {
       eng.pkts_scratch_.clear();
       ka_slot = 0;
+    }
+
+    explicit AqlLauncher(EncoderEngine& e) : eng(e) {
       k_embed = eng.k_embed_;
       k_ln = eng.k_ln_;
       k_add = eng.k_add_;
@@ -1775,6 +1818,7 @@ class EncoderEngine {
       AqlLauncher& launcher, int32_t batch_b, int32_t total_tokens,
       uint32_t n_attn_blocks, bool packed, bool use_wmma_attn, std::string& err,
       int32_t stop_stage = -1, uint64_t* probe_va = nullptr) {
+    launcher.begin_burst();
     ForwardAddrs a = aql_addrs_;
     a.ids = buf_ids_.va;
     a.pos = buf_pos_.va;
@@ -2142,8 +2186,6 @@ class EncoderEngine {
     });
 
     compute_batch_caps();
-    const size_t d = static_cast<size_t>(model_.cfg.hidden);
-    const size_t ff = static_cast<size_t>(model_.cfg.ffn_dim);
     const int32_t out_dim = model_.cfg.output_dim();
     const bool is_bert = (model_.cfg.arch == EncoderArchKind::Bert);
     max_kernarg_slots_ = static_cast<size_t>(model_.cfg.n_layers) * 12u + 48u;
@@ -2208,7 +2250,8 @@ class EncoderEngine {
       }
     } else {
       cuda_rt_ = std::make_shared<catalyst_cuda::CudaRuntime>();
-      if (!cuda_rt_->init(opts_.device_ordinal, err, opts_.cuda_device_spec)) {
+      if (!cuda_rt_->init(opts_.device_ordinal, err,
+                          cuda_selector(opts_.device_ordinal, opts_.cuda_device_spec))) {
         cuda_rt_.reset();
         return false;
       }
@@ -2426,7 +2469,7 @@ class EncoderEngine {
   bool loaded_ = false;
   bool using_aql_ = false;
   bool using_cuda_ = false;
-  bool device_failed_ = false;
+  std::atomic<bool> device_failed_{false};
   bool model_from_file_ = false;
   std::string model_path_;
 };

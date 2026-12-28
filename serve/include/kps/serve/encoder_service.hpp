@@ -11,9 +11,13 @@
 #include "kps/keel/encoder_http_wire.hpp"
 #include "kps/serve/http_edge.hpp"
 
+#include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace kps::serve {
@@ -31,6 +35,20 @@ inline kps::serve::ChatPathResult encoder_service_to_chat(
   r.http_status = wr.http_status;
   r.body = std::move(wr.body);
   return r;
+}
+
+// The card is lost: end the process with `code` after `grace`, whatever its
+// other threads wait for. One of them may sit in a driver call that never
+// returns, or on a client that is slow to send.
+inline void end_process_after(std::chrono::milliseconds grace, int code) {
+  try {
+    std::thread([grace, code]() {
+      std::this_thread::sleep_for(grace);
+      std::_Exit(code);
+    }).detach();
+  } catch (const std::system_error&) {
+    std::_Exit(code);
+  }
 }
 
 // Build one service: load the engine (sharing the owner's CUDA runtime and

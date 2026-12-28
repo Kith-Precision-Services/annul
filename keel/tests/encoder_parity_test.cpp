@@ -925,10 +925,124 @@ void run_gpu_free_suite() {
   std::cout << "[ok] upload piece arithmetic and whole-page drops\n";
 }
 
+// Hidden states of every stage, to compare two machines: model and ids, then for
+// each stage a header line and a line of values.
+bool write_layers_file(const std::string& path, const EncoderArchConfig& cfg, const std::vector<int32_t>& ids,
+                       const std::vector<std::vector<float>>& stages, std::string& err) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  ofs << "annul-encoder-layers 1\nmodel " << cfg.arch_name << "\nhidden " << cfg.hidden << "\nids";
+  for (int32_t id : ids) ofs << ' ' << id;
+  ofs << "\n";
+  ofs.precision(9);
+  for (size_t st = 0; st < stages.size(); ++st) {
+    ofs << "stage " << st << ' ' << stages[st].size() << "\n";
+    for (float v : stages[st]) ofs << v << ' ';
+    ofs << "\n";
+  }
+  ofs.flush();
+  if (!ofs) { err = "cannot write " + path; return false; }
+  return true;
+}
+
+bool read_layers_file(const std::string& path, const EncoderArchConfig& cfg, const std::vector<int32_t>& ids,
+                      std::vector<std::vector<float>>& stages, std::string& err) {
+  std::ifstream ifs(path, std::ios::binary);
+  std::string line, key, model;
+  if (!ifs || !std::getline(ifs, line) || line != "annul-encoder-layers 1") { err = "not a layers file: " + path; return false; }
+  std::vector<int32_t> file_ids;
+  stages.clear();
+  while (std::getline(ifs, line)) {
+    std::istringstream ss(line);
+    if (!(ss >> key)) continue;
+    if (key == "model") {
+      ss >> model;
+    } else if (key == "ids") {
+      for (int32_t v; ss >> v;) file_ids.push_back(v);
+    } else if (key == "stage") {
+      size_t st = 0, n = 0;
+      if (!(ss >> st >> n) || st != stages.size() || !std::getline(ifs, line)) { err = "broken stage in " + path; return false; }
+      std::istringstream vs(line);
+      std::vector<float> values;
+      for (float v; vs >> v;) values.push_back(v);
+      if (values.size() != n) { err = "stage " + std::to_string(st) + " is cut short in " + path; return false; }
+      stages.push_back(std::move(values));
+    }
+  }
+  if (model != cfg.arch_name || file_ids != ids) { err = "the file is of another model or text: " + path; return false; }
+  return true;
+}
+
+// What the review of the first version found, as far as no GPU is needed.
+void run_refusal_suite() {
+  std::string err;
+  // A pooling whose head the model does not have is refused at load.
+  {
+    TinyGgufBuilder b;
+    build_tiny_bert(b, false);
+    const auto blob = b.build();
+    for (const auto pool : {EncoderPoolingKind::SpladeMlm, EncoderPoolingKind::RankMeanGelu}) {
+      EncoderEngine eng;
+      EncoderEngineOptions opts;
+      opts.device = EncoderDeviceMode::Cpu;
+      opts.pooling_override = static_cast<int32_t>(pool);
+      assert(!eng.load_model_from_memory(blob, opts, err));
+      assert(err.find("missing") != std::string::npos);
+    }
+    // What --dump-layers writes, --compare-layers reads.
+    EncoderEngine eng;
+    EncoderEngineOptions opts;
+    opts.device = EncoderDeviceMode::Cpu;
+    assert(eng.load_model_from_memory(blob, opts, err));
+    const std::vector<int32_t> ids = {0, 3, 5, 7, 2};
+    std::vector<std::vector<float>> stages(static_cast<size_t>(eng.config().n_layers) + 2u), back;
+    for (size_t st = 0; st < stages.size(); ++st) assert(eng.forward_hidden(ids, static_cast<int32_t>(st), stages[st], err));
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("annul_encoder_layers." + std::to_string(::getpid()))).string();
+    assert(write_layers_file(path, eng.config(), ids, stages, err));
+    assert(read_layers_file(path, eng.config(), ids, back, err));
+    assert(back == stages);
+    assert(!read_layers_file(path, eng.config(), {0, 3}, back, err));
+    std::filesystem::remove(path);
+  }
+  // A card number is a selector like an address: one that is not there is refused.
+  assert(EncoderEngine::cuda_selector(2, "") == "2");
+  assert(EncoderEngine::cuda_selector(2, "0000:03:00.0") == "0000:03:00.0");
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  {
+    int dev = -1, ordinal = -1;
+    std::string bdf;
+    auto pick = [&](const std::string& spec) {
+      return kps::keel::catalyst_cuda::detail::select_cuda_device_by_spec(
+          2, 0, spec, [](const std::string&, int&) { return false; },
+          [](int i, int& out) { out = i; return true; },
+          [](int i, std::string& out) { out = "0000:0" + std::to_string(i + 1) + ":00.0"; return true; },
+          dev, ordinal, bdf, err);
+    };
+    assert(pick(EncoderEngine::cuda_selector(1, "")) && ordinal == 1);
+    assert(!pick(EncoderEngine::cuda_selector(2, "")));
+  }
+#endif
+  // A lost card ends the process even while a thread waits for ever.
+  {
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      kps::serve::end_process_after(std::chrono::milliseconds(100), 3);
+      for (;;) ::pause();
+    }
+    int status = 0;
+    assert(::waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+  }
+  std::cout << "[ok] missing head, unknown card, layer files, forced end\n";
+}
+
 void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin_path,
-                         uint32_t device_ordinal) {
+                         uint32_t device_ordinal, const std::string& cuda_device_spec) {
+  (void)cuda_device_spec;
   run_gpu_free_suite();
   run_serve_two_services_suite();
+  run_refusal_suite();
   const std::vector<int32_t> ids_short = {0, 3, 5, 7, 2};
   // CPU-only stop-stage check: the last stage pooled by hand (CLS token,
   // L2-normalized) equals the normal forward output, bit for bit.
@@ -958,6 +1072,23 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
   for (size_t i = 0; i < ids_wmma24.size(); ++i) ids_wmma24[i] = static_cast<int32_t>((i * 7u + 1u) % 32u);
   std::vector<int32_t> ids_wmma68(68u);
   for (size_t i = 0; i < ids_wmma68.size(); ++i) ids_wmma68[i] = static_cast<int32_t>((i * 5u + 3u) % 32u);
+
+  // The layer probe on a GPU against the CPU, before the first full forward:
+  // what an earlier forward left in the buffers must not pass for an answer.
+  auto check_probe = [&](const char* name, EncoderEngine& cpu, EncoderEngine& gpu,
+                         const std::vector<int32_t>& ids) {
+    const int32_t last = cpu.config().n_layers + 1;
+    for (const int32_t stage : {0, 1, last}) {
+      std::vector<float> want, got;
+      std::string perr;
+      if (!cpu.forward_hidden(ids, stage, want, perr) || !gpu.forward_hidden(ids, stage, got, perr)) {
+        std::cerr << "[fail] probe " << name << " stage " << stage << ": " << perr << "\n";
+        _exit(6);
+      }
+      compare_vecs((std::string(name) + " probe stage " + std::to_string(stage)).c_str(), want, got, 5e-3f);
+    }
+  };
+  (void)check_probe;
 
   auto check_case = [&](const char* name, const std::vector<uint8_t>& blob,
                         const std::vector<int32_t>& ids,
@@ -1003,6 +1134,7 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
           std::cerr << "[fail] AQL load " << name << ": " << gerr << "\n";
           _exit(1);
         }
+        check_probe(name, eng, gpu, ids);
         std::vector<float> gpu_out;
         if (!gpu.forward_ids_aql(ids, gpu_out, gerr)) {
           std::cerr << "[fail] AQL forward " << name << ": " << gerr << "\n";
@@ -1024,11 +1156,13 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
         gopts.device = EncoderDeviceMode::Cuda;
         gopts.device_ordinal = device_ordinal;
         gopts.cubin_path = cubin_path;
+        gopts.cuda_device_spec = cuda_device_spec;
         std::string gerr;
         if (!gpu.load_model_from_memory(blob, gopts, gerr)) {
           std::cerr << "[fail] CUDA load " << name << ": " << gerr << "\n";
           _exit(1);
         }
+        check_probe(name, eng, gpu, ids);
         std::vector<float> gpu_out;
         if (!gpu.forward_ids_cuda(ids, gpu_out, gerr)) {
           std::cerr << "[fail] CUDA forward " << name << ": " << gerr << "\n";
@@ -1135,6 +1269,7 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
           gopts.device = EncoderDeviceMode::Cuda;
           gopts.device_ordinal = device_ordinal;
           gopts.cubin_path = cubin_path;
+          gopts.cuda_device_spec = cuda_device_spec;
           std::string gerr;
           if (!gpu.load_model_from_memory(blob, gopts, gerr)) {
             std::cerr << "[fail] CUDA load " << name << ": " << gerr << "\n";
@@ -1199,6 +1334,42 @@ void run_synthetic_suite(const std::string& hsaco_path, const std::string& cubin
     check_varlen_batch("varlen_bert_fa_b6", b.build(), {5, 130, 64, 71, 19, 145}); }
   { TinyGgufBuilder b; build_tiny_modernbert(b, 256, 384, 32, 256, 3, 4, 64u);
     check_varlen_batch("varlen_modernbert_fa_b6", b.build(), {5, 130, 64, 71, 19, 145}); }
+
+  // Requests that need several GPU batches: over the token cap (40 x 60 > 2048)
+  // and over the SPLADE output cap (40 > 32).
+  { TinyGgufBuilder b; build_tiny_modernbert(b, 64, 96, 32, 64, 6, 2, 16u);
+    check_varlen_batch("varlen_two_batches_tokens", b.build(), std::vector<int32_t>(40, 60)); }
+  { TinyGgufBuilder b; build_tiny_bert(b, true, 64, 128, 32, 64, 8);
+    check_varlen_batch("varlen_two_batches_splade", b.build(), std::vector<int32_t>(40, 9)); }
+
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  if (!cubin_path.empty()) {
+    // One engine, two models: the second has no position or type table, and
+    // must not see the first one's.
+    TinyGgufBuilder b1, b2;
+    build_tiny_bert(b1, false);
+    build_tiny_modernbert(b2);
+    const auto first = b1.build(), second = b2.build();
+    run_isolated("reload", [&]() {
+      EncoderEngine cpu, gpu;
+      EncoderEngineOptions copts, gopts;
+      copts.device = EncoderDeviceMode::Cpu;
+      gopts.device = EncoderDeviceMode::Cuda;
+      gopts.device_ordinal = device_ordinal;
+      gopts.cubin_path = cubin_path;
+      gopts.cuda_device_spec = cuda_device_spec;
+      std::string e;
+      std::vector<float> want, got;
+      if (!cpu.load_model_from_memory(second, copts, e) || !cpu.forward_ids_cpu(ids_short, want, e) ||
+          !gpu.load_model_from_memory(first, gopts, e) || !gpu.forward_ids_cuda(ids_short, got, e) ||
+          !gpu.load_model_from_memory(second, gopts, e) || !gpu.forward_ids_cuda(ids_short, got, e)) {
+        std::cerr << "[fail] CUDA reload: " << e << "\n";
+        _exit(1);
+      }
+      compare_vecs("reload", want, got, 3e-3f);
+    });
+  }
+#endif
 
   run_tokenizer_edge_case_suite();
   run_wire_contract_suite();
@@ -1368,7 +1539,19 @@ bool read_ref_file_from_ids(const std::string& path, const EncoderArchConfig& cf
   }
   return true;
 }
-}  // namespace
+
+// One line per stage: the largest gap, and the gap's length over the reference's.
+void print_stage_gap(const char* tag, int32_t stage, const std::vector<float>& ref, const std::vector<float>& got) {
+  double max_abs = 0.0, diff_sq = 0.0, ref_sq = 0.0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+    max_abs = std::max(max_abs, std::fabs(d));
+    diff_sq += d * d;
+    ref_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+  }
+  const double rel = (ref_sq > 0.0) ? std::sqrt(diff_sq) / std::sqrt(ref_sq) : 0.0;
+  std::cout << tag << "stage=" << stage << " max_abs=" << max_abs << " rel=" << rel << "\n";
+}
 
 // Layer probe: one line per stage, the largest gap and the relative gap
 // (L2 of the difference over L2 of the reference), CPU against the GPU in use.
@@ -1389,81 +1572,40 @@ int run_layer_probe(EncoderEngine& cpu, EncoderEngine* gpu,
         std::cerr << "GPU probe stage " << stage << " failed: " << err << "\n";
         return 1;
       }
-      double max_abs = 0.0, diff_sq = 0.0, ref_sq = 0.0;
-      for (size_t i = 0; i < ref.size(); ++i) {
-        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
-        max_abs = std::max(max_abs, std::fabs(d));
-        diff_sq += d * d;
-        ref_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
-      }
-      const double rel = (ref_sq > 0.0) ? std::sqrt(diff_sq) / std::sqrt(ref_sq) : 0.0;
-      std::cout << "stage=" << stage << " max_abs=" << max_abs << " rel=" << rel << "\n";
+      print_stage_gap("", stage, ref, got);
       gpu_stages.push_back(std::move(got));
     }
   }
   if (!dump_path.empty() && gpu) {
-    std::ofstream ofs(dump_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-      std::cerr << "dump-layers: cannot open " << dump_path << "\n";
+    if (!write_layers_file(dump_path, cfg, ids, gpu_stages, err)) {
+      std::cerr << "dump-layers failed: " << err << "\n";
       return 1;
-    }
-    ofs << "annul-encoder-layers 1\n";
-    ofs << "model " << cfg.arch_name << "\n";
-    ofs << "hidden " << cfg.hidden << "\n";
-    ofs << "ids";
-    for (int32_t id : ids) ofs << ' ' << id;
-    ofs << "\n";
-    ofs.precision(9);
-    for (size_t s = 0; s < gpu_stages.size(); ++s) {
-      ofs << "stage " << s << " " << gpu_stages[s].size() << "\n";
-      for (float v : gpu_stages[s]) ofs << std::scientific << v << std::defaultfloat << ' ';
-      ofs << "\n";
     }
     std::cout << "[probe] dumped " << dump_path << "\n";
   }
   if (!compare_path.empty()) {
-    std::ifstream ifs(compare_path, std::ios::binary);
-    if (!ifs) {
-      std::cerr << "compare-layers: cannot open " << compare_path << "\n";
+    std::vector<std::vector<float>> other;
+    if (!read_layers_file(compare_path, cfg, ids, other, err)) {
+      std::cerr << "compare-layers failed: " << err << "\n";
       return 1;
     }
-    std::string line;
-    bool first = true;
-    while (std::getline(ifs, line)) {
-      std::istringstream ss(line);
-      std::string key;
-      if (!(ss >> key)) continue;
-      if (key == "stage") {
-        int32_t stage = -1;
-        size_t n = 0;
-        ss >> stage >> n;
-        std::vector<float> other;
-        other.reserve(n);
-        double v;
-        while (ss >> v) other.push_back(static_cast<float>(v));
-        if (static_cast<size_t>(stage) < gpu_stages.size() &&
-            gpu_stages[static_cast<size_t>(stage)].size() == other.size()) {
-          double max_abs = 0.0, diff_sq = 0.0, ref_sq = 0.0;
-          for (size_t i = 0; i < other.size(); ++i) {
-            const double d = static_cast<double>(gpu_stages[static_cast<size_t>(stage)][i]) -
-                             static_cast<double>(other[i]);
-            max_abs = std::max(max_abs, std::fabs(d));
-            diff_sq += d * d;
-            ref_sq += static_cast<double>(other[i]) * static_cast<double>(other[i]);
-          }
-          const double rel = (ref_sq > 0.0) ? std::sqrt(diff_sq) / std::sqrt(ref_sq) : 0.0;
-          std::cout << "[compare] stage=" << stage << " max_abs=" << max_abs << " rel=" << rel << "\n";
-        } else {
-          std::cerr << "[compare] stage " << stage << " size mismatch\n";
-          return 1;
-        }
-      }
-      first = false;
+    if (other.size() != gpu_stages.size()) {
+      std::cerr << "compare-layers: " << other.size() << " stages in the file, " << gpu_stages.size() << " here\n";
+      return 1;
     }
-    (void)first;
+    for (size_t st = 0; st < other.size(); ++st) {
+      if (other[st].size() != gpu_stages[st].size()) {
+        std::cerr << "[compare] stage " << st << " size mismatch\n";
+        return 1;
+      }
+      print_stage_gap("[compare] ", static_cast<int32_t>(st), other[st], gpu_stages[st]);
+    }
   }
   return 0;
 }
+
+}  // namespace
+
 int main(int argc, char** argv) {
   std::string model_path;
   std::string hsaco_path;
@@ -1509,7 +1651,7 @@ int main(int argc, char** argv) {
   }
 
   if (model_path.empty()) {
-    run_synthetic_suite(hsaco_path, cubin_path, device_ordinal);
+    run_synthetic_suite(hsaco_path, cubin_path, device_ordinal, cuda_device_spec);
     std::cout << "ALL_SYNTHETIC_ENCODER_TESTS_PASS\n";
     return 0;
   }

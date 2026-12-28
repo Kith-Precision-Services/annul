@@ -16,6 +16,7 @@
 #include "kps/serve/http_edge.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -94,7 +95,9 @@ int main(int argc, char** argv) {
   kps::keel::encoder::SharedCuda shared;
   if (use_cuda) {
     shared_rt = std::make_shared<kps::keel::catalyst_cuda::CudaRuntime>();
-    if (!shared_rt->init(cli.device_ordinal, err, cli.cuda_device_spec)) {
+    if (!shared_rt->init(cli.device_ordinal, err,
+                         kps::keel::encoder::EncoderEngine::cuda_selector(
+                             cli.device_ordinal, cli.cuda_device_spec))) {
       std::cerr << "annul_encoder_serve: CUDA runtime init failed: " << err << "\n";
       return 1;
     }
@@ -120,7 +123,8 @@ int main(int argc, char** argv) {
     auto svc = std::make_unique<kps::serve::EncoderService>();
     if (!kps::serve::build_encoder_service(
             svc_cli, cli, *svc, err, shared, []() {
-              g_device_lost.store(true, std::memory_order_release);
+              if (g_device_lost.exchange(true, std::memory_order_acq_rel)) return;
+              kps::serve::end_process_after(std::chrono::seconds(3), 3);
               stop_all_edges();
             })) {
       std::cerr << "annul_encoder_serve: load/bind failed for model '" << svc_cli.model_path
