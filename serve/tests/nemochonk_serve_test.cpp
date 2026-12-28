@@ -439,6 +439,13 @@ int main() {
     opts.ctx = init.max_ctx;
     opts.min_free_ram_mib = 0;
     test_an_answer_that_ends_keeps_its_page(engine, tok, opts);
+  });
+  kps::keel::muse_test::on_its_own([&] {
+    kps::keel::NemoChonkAqlEngine engine;
+    load(engine, init);
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.min_free_ram_mib = 0;
     SamplingParams greedy{};
     greedy.temperature = 0.0;
     test_she_gives_in_her_turn(engine, tok, opts, greedy);

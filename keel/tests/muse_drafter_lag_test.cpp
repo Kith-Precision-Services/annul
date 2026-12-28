@@ -966,12 +966,13 @@ void test_another_serve_shares_the_box(const char* hsaco) {
   assert(they() == 0 && muse() && !stays(0) && stays(1) && stays(2) && left() >= kFloor);  // theirs to look first, his to give
   short_by(one / 2);
   assert(!muse() && stays(1) && they() == 1 && left() >= kFloor);                           // now it is theirs
-  s.engine.freshen_page(page(300, 1));  // asked for again, so it is as fresh as any: page 2 runs out before it, and theirs last
+  s.engine.freshen_page(page(300, 1), s.engine.clock_now());  // asked for again, so it is as fresh as any: page 2 runs out before it, and theirs last
   short_by(one / 2);
   (void)they();
   assert(theirs.size() == 2 || !stays(2));
   // No room to spare, and a prompt has just been read in a lane: its page and its mark find room, and what runs out first
   // makes up for them.
+  rest = 0;  // room enough while theirs change
   while (theirs.size() > 1) theirs.pop_back();
   theirs[0].runs_out = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   theirs[0].bytes = 24 * kMiB;  // more than a lane takes on any card
@@ -980,7 +981,7 @@ void test_another_serve_shares_the_box(const char* hsaco) {
   short_by(0);
   s.read(1, page(300, 7));
   assert(s.engine.standby_stats().marks > marks);
-  (void)muse();
+  assert(!muse());  // short by them, and it is not his turn to give
   if (left() < kFloor) assert(they() == 1 && theirs.empty());
   assert(s.engine.slot_pos(1) == 300 && stays(1) && left() >= kFloor);
   // A caller at work keeps her page and her mark whatever happens; everything idle has gone before the box gives up.

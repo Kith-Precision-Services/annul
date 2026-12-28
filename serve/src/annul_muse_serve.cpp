@@ -4874,6 +4874,7 @@ class MuseScheduler {
          << ",\"kv_dflash_resident_bytes\":" << st.kv_dflash_resident_bytes
          << ",\"kv_snapshot_resident_bytes\":" << st.kv_snapshot_resident_bytes
          << ",\"kv_standby\":" << build_standby_json()
+         << ",\"box_memory\":" << engine_.box_memory_json()
          << ",\"kv_pool_limit_bytes\":" << st.kv_pool_limit_bytes
          << ",\"kv_reserved_bytes\":" << st.kv_reserved_bytes
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
