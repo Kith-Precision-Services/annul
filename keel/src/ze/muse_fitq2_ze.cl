@@ -4111,3 +4111,219 @@ __kernel void KNAME(                                                            
 DEFINE_FITQ2_QG_X8(k_muse_fitq2_t3p5_t2_x8_m16_pair, 2)
 DEFINE_FITQ2_QG_X8(k_muse_fitq2_t3p5_t2_x8_m32_pair, 4)
 DEFINE_FITQ2_QG_X8(k_muse_fitq2_t3p5_t2_x8_m64_pair, 8)
+
+// ---------------------------------------------------------------------------
+// 128 rows for one fetch and one unpacking of the weights. Two threads stand on the same 16 columns, 64 rows each. Each fetches and
+// unpacks half of every 128-column step and hands it to the other through local memory. Same integers, same order of sums.
+// Local 512, the 32 threads of a whole core. Groups that read the same weights stand next to each other: rows run fastest.
+// ---------------------------------------------------------------------------
+typedef struct { uint4 a; uint2 b; uint c; } X8Half;  // four trellis tiles of 28 words
+inline X8Half x8_load_half(__global const uint* p) {
+  X8Half r;
+  r.a = intel_sub_group_block_read4(p);
+  r.b = intel_sub_group_block_read2(p + 64);
+  r.c = intel_sub_group_block_read(p + 96);
+  return r;
+}
+inline void x8_store_half(__local uint* s, X8Half r) {
+  intel_sub_group_block_write4(s, r.a);
+  intel_sub_group_block_write2(s + 64, r.b);
+  intel_sub_group_block_write(s + 96, r.c);
+}
+#define X8D_SRC(KS) ((__global const uint*)(x8 + (((size_t)(r8_base + (sg >> 1)) * k32_row + (size_t)((KS) * 4 + (sg & 1) * 2)) << 8)))
+#define X8D_DT(KS) intel_sub_group_block_read4((__global const uint*)x_dt + ((size_t)((m_base >> 6) + rg) * n_ksup + (KS)) * 64)
+#define X8D_LDS(P, R8)                                                                        \
+  do {                                                                                        \
+    __local const ushort* _s = (__local const ushort*)(s_a[ks & 1] + ((rg << 3) + (R8)) * 512); \
+    P##0 = as_short8(intel_sub_group_block_read_us8(_s)); P##1 = as_short8(intel_sub_group_block_read_us8(_s + 128)); \
+    P##2 = as_short8(intel_sub_group_block_read_us8(_s + 256)); P##3 = as_short8(intel_sub_group_block_read_us8(_s + 384)); \
+  } while (0)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__kernel void k_muse_fitq2_t3p5_mlp_x8_m128(
+    __global const uint* tiles_g, __global const float* s_eff_g,
+    __global const uint* tiles_u, __global const float* s_eff_u,
+    __global const uchar* x8, __global const float* x_dt,
+    __global const uchar* suh_bits_dn, __global uchar* x8_dn, __global float* x_dt_dn,
+    int M, int H, int K_pad) {
+  int blk = (int)get_group_id(1), m_base = (int)get_group_id(0) * 128;
+  if (m_base >= M || (blk << 7) >= H) return;
+  int lid = (int)get_local_id(0), sg = lid >> 4, lane = lid & 15, rg = sg >> 4, n_grp = sg & 7, gu_grp = (sg >> 3) & 1;
+  int n_ksup = K_pad >> 7, r8_base = m_base >> 3;
+  size_t k32_row = (size_t)(K_pad >> 5);
+  __global const uint* t_mine = (gu_grp == 0 ? tiles_g : tiles_u) + (size_t)((blk << 3) + n_grp) * (size_t)(K_pad >> 4) * 28u + (size_t)(rg * 112);
+  __local uint __attribute__((aligned(64))) s_raw[32][112];
+  __local ushort __attribute__((aligned(64))) s_a[2][8192];
+  __local union { uint dec[2][32][256]; struct { float sG[2][16][128]; float sU[2][16][128]; } epi; } __attribute__((aligned(64))) sm;
+  __local uint* sw = s_raw[sg];
+  X8Win wp = x8_win((uint)lane);
+  X8_ACCS;
+  {
+    X8Half _n0 = x8_load_half(t_mine), _n1;
+    if (1 < n_ksup) _n1 = x8_load_half(t_mine + 224);
+    uint8 _an = intel_sub_group_block_read8(X8D_SRC(0));
+    uint4 _dn = X8D_DT(0);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int ks = 0; ks < n_ksup; ++ks) {
+      intel_sub_group_block_write8((__local uint*)(s_a[ks & 1] + sg * 256), _an);
+      x8_store_half(sw, _n0);
+      uint4 _dv = _dn, _yv = (uint4)(0u);
+      _n0 = _n1;
+      if (ks + 1 < n_ksup) { _an = intel_sub_group_block_read8(X8D_SRC(ks + 1)); _dn = X8D_DT(ks + 1); }
+      if (ks + 2 < n_ksup) _n1 = x8_load_half(t_mine + (size_t)(ks + 2) * 224);
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+      int8 _h0, _h1;
+      x8_dec4_t3p5(sw, wp, (uint)lane, &_h0, &_h1);
+      __local uint* s_mine = sm.dec[ks & 1][sg];
+      intel_sub_group_block_write8(s_mine, as_uint8(_h0));
+      intel_sub_group_block_write8(s_mine + 128, as_uint8(_h1));
+      intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
+      intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
+      __local const uint* s_his = sm.dec[ks & 1][sg ^ 16];
+      int8 _o0 = as_int8(intel_sub_group_block_read8(s_his)), _o1 = as_int8(intel_sub_group_block_read8(s_his + 128));
+      int8 _b0 = rg ? _o0 : _h0, _b1 = rg ? _o1 : _h1, _b2 = rg ? _h0 : _o0, _b3 = rg ? _h1 : _o1;
+      short8 _p0, _p1, _p2, _p3, _q0, _q1, _q2, _q3;
+      X8D_LDS(_p, 0); X8D_LDS(_q, 1);
+      X8_ROWS(8, X8D_LDS, 0);
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  int out_c = (blk << 7) + (n_grp << 4) + lane, loc_c = (n_grp << 4) + lane;
+  float my_sc = (gu_grp == 0) ? s_eff_g[out_c] : (s_eff_u[out_c] * ((suh_bits_dn != 0) ? fitq2_sign_at(suh_bits_dn, out_c) : 1.0f));
+  __attribute__((opencl_unroll_hint(1)))
+  for (int pass = 0; pass < 4; ++pass) {
+    float8 a0 = (pass == 0) ? acc0 : ((pass == 1) ? acc2 : ((pass == 2) ? acc4 : acc6));
+    float8 a1 = (pass == 0) ? acc1 : ((pass == 1) ? acc3 : ((pass == 2) ? acc5 : acc7));
+    float av[16] = {a0.s0, a0.s1, a0.s2, a0.s3, a0.s4, a0.s5, a0.s6, a0.s7, a1.s0, a1.s1, a1.s2, a1.s3, a1.s4, a1.s5, a1.s6, a1.s7};
+    __local float (*s_dst)[128] = (gu_grp == 0) ? sm.epi.sG[rg] : sm.epi.sU[rg];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      float v = av[r] * my_sc;
+      if (gu_grp == 0) v = v / (1.0f + native_exp(-v));
+      s_dst[r][loc_c] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int row = sg & 15, gm = m_base + (rg << 6) + (pass << 4) + row;
+    if (gm < M) {
+      float v[8];
+      int c0 = lane << 3;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = sm.epi.sG[rg][row][c0 + i] * sm.epi.sU[rg][row][c0 + i];
+      x8_fwht128_quant_store(v, suh_bits_dn != 0, x8_dn, x_dt_dn, 0, gm, blk, H, lane);
+    }
+    if (pass < 3) barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
+
+// One matrix, 128 output columns by 128 rows a group: its 16 threads share the rows as gate and up do, instead of each reading rows of
+// its own for a part of K. One running sum a column, so the last bit may differ from the kernels that split K.
+typedef struct { uint4 a; } X8Half_t2;
+typedef X8Half X8Half_t3p5;
+inline X8Half_t3p5 x8_load_half_t3p5(__global const uint* p) { return x8_load_half(p); }
+inline X8Half_t2 x8_load_half_t2(__global const uint* p) { X8Half_t2 r; r.a = intel_sub_group_block_read4(p); return r; }
+inline void x8_store_half_t3p5(__local uint* s, X8Half_t3p5 r) { x8_store_half(s, r); }
+inline void x8_store_half_t2(__local uint* s, X8Half_t2 r) { intel_sub_group_block_write4(s, r.a); }
+#define X8E_DEC_t3p5 x8_dec4_t3p5(s_mine, wp, (uint)lane, &_h0, &_h1)
+#define X8E_DEC_t2                                                                            \
+  _h0 = as_int8((uint8)(fitq2_dec16_t2_slm(s_mine, (uint)lane), fitq2_dec16_t2_slm(s_mine + 16, (uint)lane))); \
+  _h1 = as_int8((uint8)(fitq2_dec16_t2_slm(s_mine + 32, (uint)lane), fitq2_dec16_t2_slm(s_mine + 48, (uint)lane)))
+#define X8E_SRC(KS) ((__global const uint*)(x8 + (((size_t)(r8_base + sg) * k32_row + (size_t)((KS) * 4)) << 8)))
+#define X8E_DT(P, KS) intel_sub_group_block_read4((__global const uint*)(P) + ((size_t)((m_base >> 6) + rg) * n_ksup + (KS)) * 64)
+#define X8E_KLOOP(F, WORDS, HALF, BIAS, BASE)                                                 \
+  do {                                                                                        \
+    __global const uint* _w = (BASE) + rg * (HALF);                                           \
+    X8Half_##F _n0 = x8_load_half_##F(_w), _n1;                                               \
+    if (1 < n_ksup) _n1 = x8_load_half_##F(_w + (WORDS));                                     \
+    uint8 _an = intel_sub_group_block_read8(X8E_SRC(0)), _am = intel_sub_group_block_read8(X8E_SRC(0) + 128); \
+    uint4 _dn = X8E_DT(x_dt, 0), _yn = (uint4)(0u);                                           \
+    if (BIAS) _yn = X8E_DT(x_yt, 0);                                                          \
+    __attribute__((opencl_unroll_hint(1)))                                                    \
+    for (int ks = 0; ks < n_ksup; ++ks) {                                                     \
+      __local uint* s_mine = s_dec[ks & 1][sg];                                               \
+      intel_sub_group_block_write8((__local uint*)(s_a[ks & 1] + sg * 512), _an);             \
+      intel_sub_group_block_write8((__local uint*)(s_a[ks & 1] + sg * 512 + 256), _am);       \
+      x8_store_half_##F(s_mine, _n0);                                                         \
+      uint4 _dv = _dn, _yv = _yn;                                                             \
+      _n0 = _n1;                                                                              \
+      if (ks + 1 < n_ksup) {                                                                  \
+        _an = intel_sub_group_block_read8(X8E_SRC(ks + 1)); _am = intel_sub_group_block_read8(X8E_SRC(ks + 1) + 128); \
+        _dn = X8E_DT(x_dt, ks + 1); if (BIAS) _yn = X8E_DT(x_yt, ks + 1);                     \
+      }                                                                                       \
+      if (ks + 2 < n_ksup) _n1 = x8_load_half_##F(_w + (size_t)(ks + 2) * (WORDS));           \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      int8 _h0, _h1;                                                                          \
+      X8E_DEC_##F;                                                                            \
+      sub_group_barrier(CLK_LOCAL_MEM_FENCE);                                                 \
+      intel_sub_group_block_write8(s_mine, as_uint8(_h0));                                    \
+      intel_sub_group_block_write8(s_mine + 128, as_uint8(_h1));                              \
+      intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);                                   \
+      intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);                                     \
+      __local const uint* s_his = s_dec[ks & 1][sg ^ 8];                                      \
+      int8 _o0 = as_int8(intel_sub_group_block_read8(s_his)), _o1 = as_int8(intel_sub_group_block_read8(s_his + 128)); \
+      int8 _b0 = rg ? _o0 : _h0, _b1 = rg ? _o1 : _h1, _b2 = rg ? _h0 : _o0, _b3 = rg ? _h1 : _o1; \
+      short8 _p0, _p1, _p2, _p3, _q0, _q1, _q2, _q3;                                          \
+      X8D_LDS(_p, 0); X8D_LDS(_q, 1);                                                         \
+      X8_ROWS(8, X8D_LDS, BIAS);                                                              \
+    }                                                                                         \
+  } while (0)
+#define X8E_LOCALS                                                                            \
+  __local ushort __attribute__((aligned(64))) s_a[2][8192];                                   \
+  __local uint __attribute__((aligned(64))) s_dec[2][16][256]
+#define X8E_THREAD                                                                            \
+  int lid = (int)get_local_id(0), sg = lid >> 4, lane = lid & 15, rg = sg >> 3, cg = sg & 7;  \
+  int n_ksup = K_pad >> 7, r8_base = m_base >> 3;                                             \
+  size_t k32_row = (size_t)(K_pad >> 5);                                                      \
+  X8Win wp = x8_win((uint)lane);                                                              \
+  X8_ACCS
+#define X8E_OUT8(ACC, R8, ADD)                                                                \
+  do {                                                                                        \
+    float8 _v = (ACC) * sc;                                                                   \
+    float _f[8] = {_v.s0, _v.s1, _v.s2, _v.s3, _v.s4, _v.s5, _v.s6, _v.s7};                   \
+    _Pragma("unroll")                                                                         \
+    for (int _r = 0; _r < 8; ++_r) {                                                          \
+      int _m = m_base + (rg << 6) + (R8) * 8 + _r;                                            \
+      if (_m < M && out_n < N) {                                                              \
+        size_t _i = (size_t)_m * (size_t)dst_stride + (size_t)(dst_off + out_n);              \
+        if (ADD) y_out[_i] += _f[_r]; else y_out[_i] = _f[_r];                                \
+      }                                                                                       \
+    }                                                                                         \
+  } while (0)
+#define X8E_OUT(ADD) do { X8E_OUT8(acc0, 0, ADD); X8E_OUT8(acc1, 1, ADD); X8E_OUT8(acc2, 2, ADD); X8E_OUT8(acc3, 3, ADD); \
+                          X8E_OUT8(acc4, 4, ADD); X8E_OUT8(acc5, 5, ADD); X8E_OUT8(acc6, 6, ADD); X8E_OUT8(acc7, 7, ADD); } while (0)
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void k_muse_fitq2_t3p5_x8_m128(
+    __global const uint* tiles, __global const float* s_eff,
+    __global const uchar* x8, __global const float* x_dt, __global float* y_out,
+    int M, int N, int K_pad, int dst_col_off, int dst_stride, int code_id, int add_mode) {
+  int blk = (int)get_group_id(1), m_base = (int)get_group_id(0) * 128, dst_off = dst_col_off;
+  if ((blk << 7) >= N || m_base >= M) return;
+  X8E_LOCALS;
+  X8E_THREAD;
+  X8_NO_YT
+  X8E_KLOOP(t3p5, 224, 112, 0, tiles + (size_t)((blk << 3) + cg) * (size_t)(K_pad >> 4) * 28u);
+  int out_n = (blk << 7) + (cg << 4) + lane;
+  float sc = (out_n < N) ? s_eff[out_n] : 0.0f;
+  X8E_OUT(add_mode);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void k_muse_fitq2_t3p5_t2_x8_m128_pair(
+    __global const uint* tiles0, __global const float* s_eff0,
+    __global const uint* tiles1, __global const float* s_eff1,
+    __global const uchar* x8, __global const float* x_dt, __global const float* x_yt, __global float* y_out,
+    int M, int N0, int N1, int K_pad, int dst_col_off0, int dst_col_off1, int dst_stride) {
+  int wg = (int)get_group_id(1), m_base = (int)get_group_id(0) * 128, n0 = (N0 + 127) >> 7;
+  int is_q = (wg < n0), blk = is_q ? wg : wg - n0, N = is_q ? N0 : N1, dst_off = is_q ? dst_col_off0 : dst_col_off1;
+  if ((blk << 7) >= N || m_base >= M) return;
+  X8E_LOCALS;
+  X8E_THREAD;
+  size_t t = (size_t)((blk << 3) + cg) * (size_t)(K_pad >> 4);
+  if (is_q) X8E_KLOOP(t3p5, 224, 112, 0, tiles0 + t * 28u);
+  else X8E_KLOOP(t2, 128, 64, 1, tiles1 + t * 16u);
+  int out_n = (blk << 7) + (cg << 4) + lane;
+  float sc = (out_n < N) ? (is_q ? s_eff0 : s_eff1)[out_n] : 0.0f;
+  X8E_OUT(0);
+}

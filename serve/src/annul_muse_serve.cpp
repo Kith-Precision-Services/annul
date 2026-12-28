@@ -80,6 +80,16 @@ inline constexpr int32_t kLeastMatchWords = 32;
 inline constexpr int32_t kLeastMatchWords = 3;
 #endif
 
+// The most writing steps that ever stand between two passes of reading.
+static constexpr int32_t kColdPrefillDecodeStride = 16;
+
+// Who is read next (--warm-reads).
+enum class ReadOrder {
+  turns,     // callers with little to read take turns, a pass each, before anyone with more
+  arrival,   // whoever came first is read to the end, up to kArrivalPrefillTokens
+  shortest,  // whoever has the least left to read; among equals whoever came first
+};
+
 struct CliOptions {
   std::string model_dir;
   std::string assistant_dir;
@@ -101,7 +111,8 @@ struct CliOptions {
   int32_t ngram_min_words{kLeastMatchWords};
   int32_t ink_min_words{kLeastMatchWords};
   int32_t stream_alive_s{0};          // a comment line in a stream that has said nothing for so long, 0: none
-  bool warm_reads_by_arrival{false};  // callers with little to read take turns, a pass each, unless this is set
+  ReadOrder read_order{ReadOrder::turns};
+  int32_t steps_between_reads{0};     // at most so many writing steps between two passes of reading, 0: as the crowd allows
   bool solospec_entropy_gate{false};
   bool solospec_adaptive_b4{false};
   bool use_graphs{true};
@@ -227,7 +238,8 @@ void print_usage(const char* argv0) {
       << "  --no-ngram-map-k       Disable Tier-0 cross-session ngram suffix pool\n"
       << "  --ngram-min-words <N>  Words that must match before the n-gram map goes ahead of the drafter, 3..256 (default 32 on AMD, 3 elsewhere)\n"
       << "  --ink-min-words <N>    The same for words copied from the prompt (default 32 on AMD, 3 elsewhere)\n"
-      << "  --warm-reads <turns|arrival> Who is read next: callers with up to 2,048 new words take turns, a pass each, before anyone with more; or whoever came first is read to the end, up to 8,192 (default turns)\n"
+      << "  --warm-reads <turns|arrival|shortest> Who is read next: callers with up to 2,048 new words take turns, a pass each, before anyone with more; or whoever came first is read to the end, up to 8,192; or whoever has the least left to read, which lets a long prompt wait while shorter ones keep coming (default turns)\n"
+      << "  --steps-between-reads <N> While others write: at most N writing steps between two passes of reading, 1..16. Less waiting for the first token, slower writers (default 0: 1 to 4 on one card, 1 to 16 on several, fewer the more prompts wait)\n"
       << "  --solospec-entropy-gate Enable per-step draft confidence/entropy verify width gating\n"
       << "  --no-solospec-entropy-gate Disable per-step draft confidence/entropy gating (default)\n"
       << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
@@ -777,8 +789,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.stream_alive_s = static_cast<int32_t>(n);
     } else if (arg == "--warm-reads") {
       const auto v = need_val(arg);
-      if (v != "turns" && v != "arrival") { err = "invalid --warm-reads (turns|arrival)"; return false; }
-      opts.warm_reads_by_arrival = (v == "arrival");
+      if (v == "turns") opts.read_order = ReadOrder::turns;
+      else if (v == "arrival") opts.read_order = ReadOrder::arrival;
+      else if (v == "shortest") opts.read_order = ReadOrder::shortest;
+      else { err = "invalid --warm-reads (turns|arrival|shortest)"; return false; }
+    } else if (arg == "--steps-between-reads") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > kColdPrefillDecodeStride) { err = "invalid --steps-between-reads (1..16, 0 = as the crowd allows)"; return false; }
+      opts.steps_between_reads = static_cast<int32_t>(n);
     } else if (arg == "--wide-lookback") {
       opts.wide_lookback = true;
     } else if (arg == "--no-wide-lookback") {
@@ -4402,7 +4420,6 @@ struct DecodeConcurrencyGovernor {
 }
 
 static constexpr int32_t kWarmShortPrefillTokens = 2048;
-static constexpr int32_t kColdPrefillDecodeStride = 16;
 // By arrival, a caller with up to this many new words keeps his place; a longer read, seconds of it, still waits for the rest.
 static constexpr int32_t kArrivalPrefillTokens = 8192;
 
@@ -4418,10 +4435,16 @@ static constexpr int32_t kArrivalPrefillTokens = 8192;
 //  - Warm/short: 2 steps (single-GPU) / 4 steps (PP) so active decoders never freeze.
 //  - Cold: scales inversely with waiting prefill demand (16->2 on PP, 4->1 single-GPU)
 //    so C=12 cold crowds drain rapidly without starving behind active decoders.
+//  - at_most > 0 (--steps-between-reads): never more than that.
 [[nodiscard]] inline constexpr int32_t compute_prefill_decode_stride(
     bool is_warm_or_short,
     bool pp_active,
-    int32_t n_waiting_prefill) noexcept {
+    int32_t n_waiting_prefill,
+    int32_t at_most = 0) noexcept {
+  if (at_most > 0) {
+    const int32_t rule = compute_prefill_decode_stride(is_warm_or_short, pp_active, n_waiting_prefill);
+    return (rule < at_most) ? rule : at_most;
+  }
   if (is_warm_or_short) {
     if (pp_active && n_waiting_prefill >= 4) return 1;
     return pp_active ? 4 : 2;
@@ -4503,10 +4526,11 @@ inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
 //  - Warm/short slots (initial total_new <= 2048) strictly preempt cold slots and
 //    round-robin fairly starting strictly after `last_warm_sid` (wrapping around).
 //  - Cold slots use SJF by remaining tokens (ties broken by oldest req_seq).
+//  - ReadOrder::arrival and ReadOrder::shortest: see there.
 [[nodiscard]] inline PrefillPick pick_next_prefill_slot(
     const std::vector<PrefillCandidate>& cands,
     int32_t last_warm_sid,
-    bool by_arrival = false) noexcept {
+    ReadOrder order = ReadOrder::turns) noexcept {
   PrefillPick out{};
   out.n_bound = static_cast<int32_t>(cands.size());
   if (cands.empty()) return out;
@@ -4515,10 +4539,11 @@ inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
     if (is_warm_or_short_prefill(c.total_new)) ++out.n_warm;
   }
 
-  if (by_arrival) {
+  if (order != ReadOrder::turns) {
     const PrefillCandidate* first = nullptr;
     for (const auto& c : cands) {
-      if (c.total_new <= kArrivalPrefillTokens && (!first || c.req_seq < first->req_seq)) first = &c;
+      const bool sooner = !first || (order == ReadOrder::shortest && c.rem != first->rem ? c.rem < first->rem : c.req_seq < first->req_seq);
+      if ((order == ReadOrder::shortest || c.total_new <= kArrivalPrefillTokens) && sooner) first = &c;
     }
     if (first) {
       out.sid = first->sid;
@@ -5691,7 +5716,7 @@ class MuseScheduler {
 
     std::vector<PrefillCandidate> cands;
     collect_cands(cands);
-    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.warm_reads_by_arrival);
+    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.read_order);
     if (pick.sid < 0) {
       decode_steps_since_prefill_ = 0;
       last_warm_prefill_sid_ = -1;
@@ -5711,7 +5736,7 @@ class MuseScheduler {
     const bool is_warm_or_short = pick.is_warm_or_short;
     const int32_t n_waiting_prefill = pick.n_bound + pending_prefill_count();
     const int32_t eff_stride =
-        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
+        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill, opts_.steps_between_reads);
     if (has_active_decode && decode_steps_since_prefill_ < eff_stride) {
       return false;
     }
@@ -6829,7 +6854,8 @@ class MuseScheduler {
                                    compute_prefill_decode_stride(
                                        /*is_warm_or_short=*/false,
                                        /*pp_active=*/true,
-                                       n_prefill_df + pending_prefill_count()) /
+                                       n_prefill_df + pending_prefill_count(),
+                                       opts_.steps_between_reads) /
                                        4))
                       : std::max<int32_t>(64, 32 * engine_.pp_stage_count());
               int64_t ring_toks = 0;
@@ -7184,7 +7210,8 @@ class MuseScheduler {
             ring_max_rounds = compute_prefill_decode_stride(
                 has_warm_prefilling_job(),
                 /*pp_active=*/true,
-                n_prefill_ring + pending_prefill_count());
+                n_prefill_ring + pending_prefill_count(),
+                opts_.steps_between_reads);
           }
           if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
             for (int32_t sid : active_sids) {
