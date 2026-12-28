@@ -1996,7 +1996,8 @@ __kernel void k_muse_q8_0_gemv_gather(
 // ---------------------------------------------------------------------------
 // Q8_0 matrix for 64 rows and up: the group lays its 64 rows out once a step as the multiplier's own operands (8 rows x 32 columns a
 // block), a step ahead, and each of its 16 subgroups takes 16 output columns. Same sums in the same order as the dpas64/dpas128 int8
-// kernels, so the same bits. Grid: (ceil(N / 256), ceil(M / 64)), local 256. Needs K % 128 == 0.
+// kernels, so the same bits. Grid: (ceil(M / 64), ceil(N / 256)), local 256: groups on the same weights stand next to each other, and
+// all but the first find them in the card's cache. Needs K % 128 == 0.
 // ---------------------------------------------------------------------------
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
 #pragma OPENCL EXTENSION cl_intel_subgroup_local_block_io : enable
@@ -2029,7 +2030,7 @@ inline void q8x_place(Q8xA a, int sg, int lane, __local ushort* s_a, __local flo
 inline void q8x_body(
     __global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y,
     int M, int N, int K, int dst_col_off, int dst_stride, int add_res, __local ushort s_a[2][4096], __local float s_d[2][256]) {
-  int n0 = (int)get_group_id(0) * 256, m_base = (int)get_group_id(1) * 64; if (n0 >= N || m_base >= M) return;
+  int n0 = (int)get_group_id(1) * 256, m_base = (int)get_group_id(0) * 64; if (n0 >= N || m_base >= M) return;
   int sg = (int)get_sub_group_id(), lane = (int)get_sub_group_local_id(), n = n0 + (sg << 4) + lane, m_max = M - 1, n_k4 = K >> 7, tiled = d_stride < 0, sd = abs(d_stride);
   int mine = (n0 + (sg << 4)) < N; float8 acc[8];
   #pragma unroll
@@ -2061,13 +2062,13 @@ inline void q8x_body(
 }
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void k_muse_q8_0_x8_int8(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y, int M, int N, int K, int add_res) {
+__kernel void k_muse_q8_0_x8r_int8(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y, int M, int N, int K, int add_res) {
   __local ushort __attribute__((aligned(64))) s_a[2][4096]; __local float __attribute__((aligned(64))) s_d[2][256];
   q8x_body(W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, 0, N, add_res, s_a, s_d);
 }
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void k_muse_q8_0_x8_int8_strided(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y, int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
+__kernel void k_muse_q8_0_x8r_int8_strided(__global const uchar* W_qs, __global const ushort* W_d, int d_stride, __global const char* X_qs, __global const float* X_d, __global float* Y, int M, int N, int K, int dst_col_off, int dst_stride, int add_res) {
   __local ushort __attribute__((aligned(64))) s_a[2][4096]; __local float __attribute__((aligned(64))) s_d[2][256];
   q8x_body(W_qs, W_d, d_stride, X_qs, X_d, Y, M, N, K, dst_col_off, dst_stride, add_res, s_a, s_d);
 }
