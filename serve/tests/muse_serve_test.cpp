@@ -931,6 +931,141 @@ void test_one_oom_slot_does_not_fail_its_wave(const std::vector<uint8_t>& blob,
 #endif
 }
 
+// The scheduler's two rules by themselves, as it applies them while somebody writes: who has how many writing steps ahead of him when
+// his last word is read. Callers come in the order given, all before the first pass.
+std::vector<int32_t> steps_until_read(ReadOrder order, int32_t at_most, const std::vector<int32_t>& prompts) {
+  std::vector<PrefillCandidate> waiting;
+  for (size_t i = 0; i < prompts.size(); ++i) waiting.push_back({static_cast<int32_t>(i), prompts[i], prompts[i], i + 1});
+  std::vector<int32_t> out(prompts.size(), -1);
+  int32_t last = -1, steps = 0;
+  while (!waiting.empty()) {
+    const auto pick = pick_next_prefill_slot(waiting, last, order);
+    steps += compute_prefill_decode_stride(pick.is_warm_or_short, false, pick.n_bound, at_most);
+    last = pick.sid;
+    for (auto& c : waiting) if (c.sid == pick.sid && (c.rem -= 512) <= 0) out[static_cast<size_t>(c.sid)] = steps;
+    std::erase_if(waiting, [](const PrefillCandidate& c) { return c.rem <= 0; });
+  }
+  return out;
+}
+
+void test_who_is_read_next_and_how_often() {
+  // Shortest first looks at what is left, not at what was asked, and takes everybody in, however long.
+  const std::vector<PrefillCandidate> c{{0, 25000, 900, 1}, {1, 3000, 3000, 2}, {2, 1000, 1000, 3}, {3, 1000, 1000, 4}};
+  assert(pick_next_prefill_slot(c, -1, ReadOrder::shortest).sid == 0 && !pick_next_prefill_slot(c, -1, ReadOrder::shortest).is_warm_or_short);
+  assert(pick_next_prefill_slot({c[1], c[3], c[2]}, -1, ReadOrder::shortest).sid == 2);  // equals: who came first, wherever he stands
+  assert(pick_next_prefill_slot(c, -1, ReadOrder::arrival).sid == 1 && pick_next_prefill_slot(c, -1).sid == 2);
+  assert(pick_next_prefill_slot({}, -1, ReadOrder::shortest).sid == -1);
+
+  // At most N steps: never more than the rule itself would give, and 0 leaves the rule alone, on one card and on several.
+  for (const bool warm : {false, true}) {
+    for (const bool several : {false, true}) {
+      for (const int32_t waiting : {0, 1, 2, 3, 4, 11}) {
+        const int32_t rule = compute_prefill_decode_stride(warm, several, waiting);
+        assert(compute_prefill_decode_stride(warm, several, waiting, 0) == rule);
+        for (const int32_t n : {1, 2, 3, 16}) assert(compute_prefill_decode_stride(warm, several, waiting, n) == std::min(rule, n));
+      }
+    }
+  }
+
+  // The two apart and together: 25,000, 3,000 and 1,000 new words, in that order of coming.
+  const std::vector<int32_t> prompts{25000, 3000, 1000};
+  const auto today = steps_until_read(ReadOrder::arrival, 0, prompts), often = steps_until_read(ReadOrder::arrival, 1, prompts);
+  const auto shortest = steps_until_read(ReadOrder::shortest, 0, prompts), both = steps_until_read(ReadOrder::shortest, 1, prompts);
+  assert((often == std::vector<int32_t>{57, 6, 8} && both == std::vector<int32_t>{57, 8, 2}));  // a step a pass
+  assert(shortest[2] < today[2] && shortest[1] > today[1]);
+  for (size_t i = 0; i < prompts.size(); ++i) assert(often[i] <= today[i] && both[i] <= shortest[i]);
+
+  const auto parse = [](std::vector<const char*> args, CliOptions& o) {
+    args.insert(args.begin(), {"annul_muse_serve", "--self-test"});
+    std::string err;
+    return parse_cli(static_cast<int>(args.size()), const_cast<char**>(args.data()), o, err);
+  };
+  CliOptions o{};
+  assert(o.read_order == ReadOrder::turns && o.steps_between_reads == 0);
+  assert(parse({"--warm-reads", "shortest", "--steps-between-reads", "1"}, o) && o.read_order == ReadOrder::shortest && o.steps_between_reads == 1);
+  assert(parse({"--warm-reads", "arrival"}, o) && o.read_order == ReadOrder::arrival && o.steps_between_reads == 1);
+  assert(parse({"--steps-between-reads", "0", "--warm-reads", "turns"}, o) && o.read_order == ReadOrder::turns && o.steps_between_reads == 0);
+  for (const char* wrong : {"-1", "17", "one", ""}) assert(!parse({"--steps-between-reads", wrong}, o));
+  assert(!parse({"--warm-reads", "longest"}, o));
+  std::printf("[PASS] who is read next, and how many writing steps stand between two passes of reading\n");
+}
+
+// One writes, then a long prompt comes and right after it a short one. The switches decide who is answered first, and nothing else:
+// every answer is the same whichever way the seat reads, and the same as with nobody else there. The two want a single token, which
+// their reading gives: had they written beside him, his steps would have been wider for a while, and a wider step rounds differently.
+void test_the_order_of_reading_changes_no_answer(const std::vector<uint8_t>& blob, const kps::keel::MuseGlimmerArchConfig& arch, const char* hsaco) {
+  kps::keel::MuseInitOptions init{};
+  init.max_ctx = 8192;
+  init.max_batch = 128;
+  init.max_slots = 3;
+  init.kv_standby_idle_s = 0;
+  if (hsaco) init.hsaco_path = hsaco;
+  std::string err;
+  kps::keel::MuseGlimmerEngine engine;
+  if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+    std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+    std::exit(1);
+  }
+  std::vector<std::vector<uint64_t>> first;
+  struct { const char* name; ReadOrder order; int32_t steps; bool short_one_first, one_by_one; } const ways[] = {
+      {"one by one", ReadOrder::arrival, 0, false, true}, {"by arrival", ReadOrder::arrival, 0, false}, {"a step a pass", ReadOrder::arrival, 1, false},
+      {"shortest first", ReadOrder::shortest, 0, true}, {"both", ReadOrder::shortest, 1, true}};
+  for (const auto& way : ways) {
+    CliOptions opts{};
+    opts.ctx = init.max_ctx;
+    opts.min_free_ram_mib = 0;
+    opts.read_order = way.order;
+    opts.steps_between_reads = way.steps;
+    MuseScheduler sched(engine, tokenizer(), opts);
+    static uint64_t seq = 5000;
+    const auto post = [&](const std::string& json) {
+      auto req = parse_openai_chat_request(with(json, R"("cache_prompt":false)"), opts);
+      auto enc = encode_prompt(tokenizer(), req);
+      auto job = std::make_shared<MuseJob>("order", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+      job->first_message_end = enc.first_message_end;
+      sched.enqueue(job);
+      return job;
+    };
+    const auto wait = [](const std::shared_ptr<MuseJob>& job) {
+      std::unique_lock<std::mutex> lk(job->mu);
+      job->cv.wait(lk, [&] { return job->finished; });
+      assert(!job->failed);
+      return std::chrono::steady_clock::now();
+    };
+    auto writer = post(body("S", {words(40, 1)}, 1500));
+    if (way.one_by_one) (void)wait(writer);
+    while (writer->read_toks.load() < static_cast<int32_t>(writer->ptoks.size())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto long_one = post(body("S", {words(6000, 2)}, 1)), short_one = post(body("S", {words(700, 3)}, 1));
+    std::chrono::steady_clock::time_point long_at, short_at;
+    bool still_writing = false;
+    std::thread other([&] {
+      long_at = wait(long_one);
+      const std::lock_guard<std::mutex> lk(writer->mu);
+      still_writing = !writer->finished;
+    });
+    short_at = wait(short_one);
+    other.join();
+    (void)wait(writer);
+    if (still_writing == way.one_by_one) {
+      std::fprintf(stderr, "%s: the first caller was %s when the long prompt was read\n", way.name, still_writing ? "still writing" : "through");
+      std::exit(1);
+    }
+    if ((short_at < long_at) != way.short_one_first) {
+      std::fprintf(stderr, "%s: the short prompt was answered %s the long one\n", way.name, short_at < long_at ? "before" : "after");
+      std::exit(1);
+    }
+    const std::vector<std::vector<uint64_t>> said{writer->gen_ids, long_one->gen_ids, short_one->gen_ids};
+    if (first.empty()) first = said;
+    for (size_t i = 0; i < said.size(); ++i) {
+      if (said[i].empty() || said[i] != first[i]) {
+        std::fprintf(stderr, "%s: caller %zu got another answer (%zu tokens)\n", way.name, i, said[i].size());
+        std::exit(1);
+      }
+    }
+  }
+  std::printf("[PASS] the order of reading and the steps between change who is answered first, and no answer\n");
+}
+
 void test_fair_chunked_prefill_policy() {
   // 1. Warm/short classification strictly uses initial `total_new <= 2048`, NEVER remaining `rem`.
   assert(is_warm_or_short_prefill(1));
@@ -955,12 +1090,12 @@ void test_fair_chunked_prefill_policy() {
   // 1b. By arrival, whoever came first is read to the end wherever the turns stood, up to 8,192 new words; a longer read waits.
   {
     std::vector<PrefillCandidate> c = {{0, 1500, 900, 7}, {1, 1500, 1500, 5}, {2, 30000, 30000, 1}, {3, 600, 600, 9}};
-    assert(pick_next_prefill_slot(c, 1).sid == 3 && pick_next_prefill_slot(c, 1, true).sid == 1);
-    assert(pick_next_prefill_slot(c, 1, true).is_warm_or_short && pick_next_prefill_slot(c, 1, true).n_warm == 3);
+    assert(pick_next_prefill_slot(c, 1).sid == 3 && pick_next_prefill_slot(c, 1, ReadOrder::arrival).sid == 1);
+    assert(pick_next_prefill_slot(c, 1, ReadOrder::arrival).is_warm_or_short && pick_next_prefill_slot(c, 1, ReadOrder::arrival).n_warm == 3);
     c.push_back({4, 2300, 2300, 4});  // just past the short line: last by turns, first by arrival
-    assert(pick_next_prefill_slot(c, 1).sid == 3 && pick_next_prefill_slot(c, 1, true).sid == 4);
-    assert(!pick_next_prefill_slot(c, 1, true).is_warm_or_short);
-    assert(pick_next_prefill_slot({{2, 30000, 30000, 1}}, -1, true).sid == 2);
+    assert(pick_next_prefill_slot(c, 1).sid == 3 && pick_next_prefill_slot(c, 1, ReadOrder::arrival).sid == 4);
+    assert(!pick_next_prefill_slot(c, 1, ReadOrder::arrival).is_warm_or_short);
+    assert(pick_next_prefill_slot({{2, 30000, 30000, 1}}, -1, ReadOrder::arrival).sid == 2);
   }
   // 2. Co-arriving warm round-robin when !has_active_decode + max_steps_here=1 when has_active_decode.
   {
@@ -1300,6 +1435,7 @@ int main() {
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
   test_fair_chunked_prefill_policy();
+  test_who_is_read_next_and_how_often();
   test_adaptive_spec_crossover_regime_switching();
   assert(test_pp_ring_pending_admission_guard());
   std::printf("[PASS] PP cohort ring pending admission guard keeps full waves unbroken\n");
@@ -1567,6 +1703,7 @@ int main() {
     });
   }
   kps::keel::muse_test::on_its_own([&] { test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco); });
+  kps::keel::muse_test::on_its_own([&] { test_the_order_of_reading_changes_no_answer(blob, arch, hsaco); });
   kps::keel::muse_test::on_its_own([&] { test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco); });
   kps::keel::muse_test::on_its_own([&] { test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco); });
   kps::keel::muse_test::on_its_own([&] { test_memory_that_runs_out_costs_no_page(blob, arch, hsaco); });
