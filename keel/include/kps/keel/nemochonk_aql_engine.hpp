@@ -819,15 +819,24 @@ class NemoChonkAqlEngine {
     size_t chunk_total_bytes = 0;  // Metal chunk geometry; 0 on other forms
   };
 
-  // Copy the slot's page out of the engine. The slot must be idle: a step that writes the
-  // slot while the copy runs makes the page torn, and the caller checks a generation.
-  bool capture_slot_page(int32_t slot, SlotPage& out, std::string& err) {
+  // Copy the slot's page out of the engine, a batch of attention memory at a time: the caller
+  // holds the slot's lock only for one batch, so another caller's steps are never held up for
+  // more than about fifty milliseconds. The first batch (first_unit == 0) fills the scalars and
+  // the recurrent state; later batches only append attention memory. `done` says the copy is
+  // whole. The slot must be idle: a step that writes it while the copy runs makes the page
+  // torn, and the caller checks a generation.
+  bool capture_slot_page(int32_t slot, SlotPage& out, size_t first_unit, size_t max_bytes,
+                         size_t& next_unit, bool& done, std::string& err) {
+    next_unit = first_unit;
+    done = false;
     if (slot < 0 || slot >= max_slots()) {
       err = "capture_slot_page: slot out of range";
       return false;
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     (void)out;
+    (void)first_unit;
+    (void)max_bytes;
     err = "slot pages on disk are not implemented for the Catalyst-AQL form";
     return false;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -856,33 +865,39 @@ class NemoChonkAqlEngine {
     const size_t conv_size = s.gdp_conv_buf.size;
     const size_t need_chunks =
         (static_cast<size_t>(cur_pos) + m_kv_chunk_tokens_ - 1u) / m_kv_chunk_tokens_;
-    if (need_chunks > s.kv_chunks.size()) {
-      err = "capture_slot_page: slot is short of its chunks";
+    if (first_unit > need_chunks) {
+      err = "capture_slot_page: batch starts past the page";
       return false;
     }
-    std::vector<std::pair<const uint8_t*, size_t>> chunks;
-    chunks.reserve(need_chunks);
-    for (size_t ci = 0; ci < need_chunks; ++ci) {
-      if (!s.kv_chunks[ci].host_ptr || s.kv_chunks[ci].size != m_chunk_total_bytes_) {
+    if (first_unit == 0) {
+      out = SlotPage{};
+      out.cur_pos = cur_pos;
+      out.mtp_pos = mtp_pos;
+      out.mtp_feed_from = mtp_feed_from;
+      out.mtp_rows = mtp_rows;
+      out.trunk_last_h = trunk_last_h;
+      out.mtp_last_h = mtp_last_h;
+      out.gdp_ssm.assign(ssm_ptr, ssm_ptr + ssm_size);
+      out.gdp_conv.assign(conv_ptr, conv_ptr + conv_size);
+      out.chunk_tokens = static_cast<int32_t>(m_kv_chunk_tokens_);
+      out.chunk_total_bytes = m_chunk_total_bytes_;
+    }
+    size_t done_unit = first_unit;
+    size_t copied = 0;
+    for (size_t ci = first_unit; ci < need_chunks; ++ci) {
+      if (ci > first_unit && copied >= max_bytes) break;
+      if (ci >= s.kv_chunks.size() || !s.kv_chunks[ci].host_ptr ||
+          s.kv_chunks[ci].size != m_chunk_total_bytes_) {
         err = "capture_slot_page: chunk holds no bytes";
         return false;
       }
-      chunks.emplace_back(static_cast<const uint8_t*>(s.kv_chunks[ci].host_ptr),
-                          s.kv_chunks[ci].size);
+      const auto* p = static_cast<const uint8_t*>(s.kv_chunks[ci].host_ptr);
+      out.kv_bytes.insert(out.kv_bytes.end(), p, p + s.kv_chunks[ci].size);
+      copied += s.kv_chunks[ci].size;
+      done_unit = ci + 1;
     }
-    out = SlotPage{};
-    out.cur_pos = cur_pos;
-    out.mtp_pos = mtp_pos;
-    out.mtp_feed_from = mtp_feed_from;
-    out.mtp_rows = mtp_rows;
-    out.trunk_last_h = trunk_last_h;
-    out.mtp_last_h = mtp_last_h;
-    out.gdp_ssm.assign(ssm_ptr, ssm_ptr + ssm_size);
-    out.gdp_conv.assign(conv_ptr, conv_ptr + conv_size);
-    out.kv_bytes.reserve(need_chunks * m_chunk_total_bytes_);
-    for (const auto& ch : chunks) out.kv_bytes.insert(out.kv_bytes.end(), ch.first, ch.first + ch.second);
-    out.chunk_tokens = static_cast<int32_t>(m_kv_chunk_tokens_);
-    out.chunk_total_bytes = m_chunk_total_bytes_;
+    next_unit = done_unit;
+    done = done_unit >= need_chunks;
     return true;
 #else
     if (static_cast<size_t>(slot) >= host_slots_.size()) {
@@ -894,31 +909,49 @@ class NemoChonkAqlEngine {
       err = "capture_slot_page: slot holds no page";
       return false;
     }
-    out = SlotPage{};
-    out.cur_pos = s.cur_pos;
-    out.mtp_pos = s.mtp_pos;
-    out.mtp_feed_from = s.mtp_feed_from;
-    out.mtp_rows = s.mtp_rows;
-    out.trunk_last_h = s.trunk_last_h;
-    out.mtp_last_h = s.mtp_last_h;
-    auto flatten = [](const std::vector<std::vector<float>>& layers, std::vector<uint8_t>& dst) {
-      for (const auto& v : layers) {
-        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
-        dst.insert(dst.end(), p, p + v.size() * sizeof(float));
-      }
+    if (first_unit == 0) {
+      out = SlotPage{};
+      out.cur_pos = s.cur_pos;
+      out.mtp_pos = s.mtp_pos;
+      out.mtp_feed_from = s.mtp_feed_from;
+      out.mtp_rows = s.mtp_rows;
+      out.trunk_last_h = s.trunk_last_h;
+      out.mtp_last_h = s.mtp_last_h;
+      auto flatten = [](const std::vector<std::vector<float>>& layers, std::vector<uint8_t>& dst) {
+        for (const auto& v : layers) {
+          const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+          dst.insert(dst.end(), p, p + v.size() * sizeof(float));
+        }
+      };
+      flatten(s.gdp_ssm, out.gdp_ssm);
+      flatten(s.gdp_conv, out.gdp_conv);
+    }
+    // Units are layer blocks: the k layers, then the v layers, then the indexer layers.
+    struct Block {
+      const std::vector<float>* v;
+      int32_t dim;
     };
-    flatten(s.gdp_ssm, out.gdp_ssm);
-    flatten(s.gdp_conv, out.gdp_conv);
-    const int32_t rows = s.cur_pos;
-    auto append_rows = [&](const std::vector<std::vector<float>>& layers, int32_t dim) {
-      for (const auto& v : layers) {
-        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
-        out.kv_bytes.insert(out.kv_bytes.end(), p, p + static_cast<size_t>(rows) * dim * sizeof(float));
-      }
-    };
-    append_rows(s.dsa_k, arch_.head_dim);
-    append_rows(s.dsa_v, arch_.head_dim);
-    append_rows(s.dsa_idx_k, arch_.dsa_head_dim);
+    std::vector<Block> blocks;
+    blocks.reserve(3 * static_cast<size_t>(n_dsa_layers_));
+    for (const auto& v : s.dsa_k) blocks.push_back(Block{&v, arch_.head_dim});
+    for (const auto& v : s.dsa_v) blocks.push_back(Block{&v, arch_.head_dim});
+    for (const auto& v : s.dsa_idx_k) blocks.push_back(Block{&v, arch_.dsa_head_dim});
+    if (first_unit > blocks.size()) {
+      err = "capture_slot_page: batch starts past the page";
+      return false;
+    }
+    size_t done_unit = first_unit;
+    size_t copied = 0;
+    for (size_t bi = first_unit; bi < blocks.size(); ++bi) {
+      const size_t block_bytes = static_cast<size_t>(s.cur_pos) * static_cast<size_t>(blocks[bi].dim) * sizeof(float);
+      if (bi > first_unit && copied >= max_bytes) break;
+      const auto* p = reinterpret_cast<const uint8_t*>(blocks[bi].v->data());
+      out.kv_bytes.insert(out.kv_bytes.end(), p, p + block_bytes);
+      copied += block_bytes;
+      done_unit = bi + 1;
+    }
+    next_unit = done_unit;
+    done = done_unit >= blocks.size();
     return true;
 #endif
   }

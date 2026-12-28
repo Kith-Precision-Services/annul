@@ -2551,12 +2551,26 @@ class NanoScheduler {
         job = std::move(jobs_.front());
         jobs_.pop_front();
       }
-      std::lock_guard<std::recursive_mutex> page_lk(slot_page_mu_);
-      if (job.gen != slot_gen_[static_cast<size_t>(job.sid)].load(std::memory_order_relaxed)) continue;
+      // Copy a batch at a time, letting go of the slot's lock between batches: a page of many
+      // chunks holds no other caller's steps for more than about fifty milliseconds.
       kps::keel::NemoChonkAqlEngine::SlotPage page;
       std::string err;
-      if (!engine_.capture_slot_page(job.sid, page, err)) continue;
-      if (job.gen != slot_gen_[static_cast<size_t>(job.sid)].load(std::memory_order_relaxed)) continue;
+      size_t next_unit = 0;
+      bool whole = false;
+      for (;;) {
+        bool stale = false;
+        {
+          std::lock_guard<std::recursive_mutex> page_lk(slot_page_mu_);
+          if (job.gen != slot_gen_[static_cast<size_t>(job.sid)].load(std::memory_order_relaxed)) {
+            stale = true;
+          } else if (!engine_.capture_slot_page(job.sid, page, next_unit, 128ull << 20, next_unit,
+                                                whole, err)) {
+            stale = true;
+          }
+        }
+        if (stale || whole) break;
+      }
+      if (!whole) continue;  // the slot moved on, or the copy failed: throw the page away
       kps::serve::KeptWalkIdentity id{kept_model_sha256_, engine_.page_settings_fingerprint(),
                                       job.owner};
       store_.save(id, page, job.tokens, job.logits, job.first_tok, job.call_ttl_s, /*keep=*/true, err);

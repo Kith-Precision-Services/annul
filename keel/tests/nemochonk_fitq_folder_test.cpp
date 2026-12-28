@@ -521,7 +521,8 @@ void test_slot_page_roundtrip_is_bit_exact() {
     eng.reset_state();
     feed(prompt, want);
     NemoChonkAqlEngine::SlotPage page;
-    assert(eng.capture_slot_page(0, page, err));
+    size_t next_unit = 0; bool done = false;
+    assert(eng.capture_slot_page(0, page, 0, SIZE_MAX, next_unit, done, err) && done);
     feed({next_tok}, want);  // the uninterrupted continuation
     std::vector<float> got;
     eng.reset_state();
@@ -533,7 +534,7 @@ void test_slot_page_roundtrip_is_bit_exact() {
     // A page taken from a slot that holds nothing is refused, and a page written for another
     // chunk geometry is refused by name.
     eng.reset_state();
-    assert(!eng.capture_slot_page(0, page, err));
+    assert(!eng.capture_slot_page(0, page, 0, SIZE_MAX, next_unit, done, err));
     NemoChonkAqlEngine::SlotPage wrong = page;
     wrong.chunk_total_bytes += 1;
     assert(!eng.restore_slot_page(0, wrong, err));
