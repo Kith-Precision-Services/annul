@@ -1963,7 +1963,7 @@ class MuseGlimmerEngine {
            ((M_next * 4 <= M_full * 3) && (pos0 + M_full <= 4096 || M_next <= 64));
   }
 
-  // Determines the early-exit row stride for check_loop_early_exit_deltas:
+  // Determines the early-exit row stride for look_who_settled:
   // - In TreeVerify with tree_root_only=true, each stream occupies V_b contiguous rows
   //   with row m % V_b == 0 being the verified root anchor (parent=-1, depth=0). Checking
   //   only root-anchor rows (stride=V_b in batched mode, or stride=M for single-stream
@@ -14249,7 +14249,7 @@ class MuseGlimmerEngine {
       carve_l(lm * D * sizeof(float), loop_ctrl_x_off_);
       if (!gpu_alloc_device(align_up(loff, 4096u), 2ull << 20, loop_scratch_buf_, err)) return false;
       // Keep tiny per-row early-exit deltas (4*M B) in CPU-cached coherent host memory so
-      // check_loop_early_exit_deltas() never triggers a synchronous k_muse_memcpy_bytes
+      // look_who_settled() never triggers a synchronous k_muse_memcpy_bytes
       // dispatch and uses zero BAR aperture on discrete GPUs.
       if (!gpu_alloc_host(align_up(lm * sizeof(float), 4096u), 4096u, loop_deltas_buf_, err)) {
         return false;
@@ -23891,17 +23891,82 @@ class MuseGlimmerEngine {
                        static_cast<size_t>(M) * sizeof(float), err);
       };
 
-      auto check_loop_early_exit_deltas = [&](bool& out_converged) -> bool {
-        out_converged = false;
-        std::vector<float> host_deltas;
-        if (!read_loop_deltas(host_deltas)) return false;
-        out_converged = evaluate_loop_early_exit_deltas(
-            host_deltas, opts_.loop_exit_eps, loop_early_exit_row_stride);
+      // Each caller stands in rows of its own, and no row attends to another caller's. So each leaves the loop when its own
+      // state has settled, as it would alone. Where some have and others go on, those who have are set apart: the group runs
+      // on as a whole, and before the layers after the loop each of them gets back its state and its page's rows of the pass
+      // it settled in.
+      struct LoopCaller {
+        int32_t row{0}, n{0};
+        int32_t settled_in{0};  // the pass, or 0 while it goes on
+        bool saved{false};
+      };
+      std::vector<LoopCaller> loop_callers;
+      if (is_batched_full && !can_loop_prefill_compact && dev_kv_va != 0ull && k_.loop_copy_kv_rows != nullptr &&
+          k_.loop_scatter_rows != nullptr && k_.loop_copy_rms != nullptr && loop_compact_idx_buf_.va != 0ull &&
+          static_cast<size_t>(M_full) * sizeof(int32_t) <= loop_compact_idx_stride_) {
+        for (int32_t m = 0; m < M_full; ++m) {
+          if (m > 0 && batch_slots[static_cast<size_t>(m)] == batch_slots[static_cast<size_t>(m - 1)]) ++loop_callers.back().n;
+          else loop_callers.push_back({m, 1});
+        }
+      } else {
+        loop_callers.push_back({0, M_full});
+      }
+      bool loop_set_apart = false;
+      const auto row_va = [&](uint64_t base, int32_t row, size_t row_bytes) { return base + static_cast<size_t>(row) * row_bytes; };
+      const size_t h_row_bytes = static_cast<size_t>(D) * sizeof(float);
+      // Neighbours alike in `what` go together.
+      const auto each_run = [&](auto&& what, auto&& go) -> bool {
+        for (size_t i = 0; i < loop_callers.size();) {
+          const auto w = what(loop_callers[i]);
+          int32_t n = 0;
+          size_t j = i;
+          while (j < loop_callers.size() && what(loop_callers[j]) == w) n += loop_callers[j++].n;
+          if (!go(w, loop_callers[i].row, n)) return false;
+          i = j;
+        }
         return true;
       };
+      auto emit_loop_rows_copy = [&](uint64_t from, uint64_t to, int32_t row, int32_t n) -> bool {
+        return emit(k_.loop_copy_rms, static_cast<uint32_t>(n), 1, 1, 256, 1, 1,
+                    [&](GpuArgPacker& kp) {
+                      return kp.push_ptr(row_va(from, row, h_row_bytes), err) &&
+                             kp.push_ptr(row_va(to, row, h_row_bytes), err) &&
+                             kp.push_ptr(0ull, err) &&
+                             kp.push<int32_t>(0, err) &&
+                             kp.push<int32_t>(n, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<float>(kLoopCtrlEps, err);
+                    });
+      };
 
-      auto emit_loop_kv_copy_range = [&](int32_t src_pass, int32_t dst_pass_beg, int32_t dst_pass_end) -> bool {
-        // Always copy across all M_full rows from visit(il, src_pass) -> visit(il, dst_pass_beg..dst_pass_end).
+      // Who has settled in `pass`, just finished, among those still going on.
+      auto look_who_settled = [&](int32_t pass, bool& out_all) -> bool {
+        out_all = true;
+        std::vector<float> host_deltas;
+        if (!read_loop_deltas(host_deltas)) return false;
+        bool some = false;
+        for (auto& c : loop_callers) {
+          if (c.settled_in > 0) continue;
+          const auto its_own = std::span<const float>(host_deltas).subspan(static_cast<size_t>(c.row), static_cast<size_t>(c.n));
+          if (evaluate_loop_early_exit_deltas(its_own, opts_.loop_exit_eps, loop_early_exit_row_stride)) c.settled_in = pass, some = true;
+          else out_all = false;
+        }
+        if (out_all || !some) return true;
+        if (!loop_set_apart) {
+          std::vector<int32_t> rows(static_cast<size_t>(M_full));
+          std::iota(rows.begin(), rows.end(), 0);
+          if (!gpu_h2d(loop_compact_idx_buf_, 0u, rows.data(), rows.size() * sizeof(int32_t), err)) return false;
+          loop_set_apart = true;
+        }
+        const auto just_now = [&](const LoopCaller& c) { return c.settled_in == pass; };
+        for (auto& c : loop_callers) c.saved = c.saved || just_now(c);
+        return each_run(just_now, [&](bool now, int32_t row, int32_t n) {
+          return !now || emit_loop_rows_copy(sc_va(sc_.h_off), loop_h_saved_va, row, n);
+        });
+      };
+
+      auto emit_loop_kv_copy_range = [&](int32_t src_pass, int32_t dst_pass_beg, int32_t dst_pass_end, int32_t row = 0, int32_t n_rows = -1) -> bool {
+        // From visit(il, src_pass) -> visit(il, dst_pass_beg..dst_pass_end), across all M_full rows or some callers' of a batch.
+        const int32_t n = n_rows >= 0 ? n_rows : M_full;
         for (int32_t q = dst_pass_beg; q <= dst_pass_end; ++q) {
           for (int32_t il = loop_start_; il < loop_end_; ++il) {
             const int32_t src_vi = loop_visit_idx(il, src_pass);
@@ -23931,18 +23996,20 @@ class MuseGlimmerEngine {
               sv_p = slot_v_base_va_full + static_cast<size_t>(src_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
               dk_p = slot_k_base_va_full + static_cast<size_t>(dst_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
               dv_p = slot_v_base_va_full + static_cast<size_t>(dst_vi) * static_cast<size_t>(M_full) * sizeof(uint64_t);
+              for (uint64_t* p : {&sk_p, &sv_p, &dk_p, &dv_p}) *p = row_va(*p, row, sizeof(uint64_t));
             }
             auto emit_loop_copy = [&](uint64_t c_sk, uint64_t c_sv, uint64_t c_dk, uint64_t c_dv,
                                       uint64_t c_skp, uint64_t c_svp, uint64_t c_dkp, uint64_t c_dvp,
                                       int32_t rb) -> bool {
-              return emit(k_.loop_copy_kv_rows, static_cast<uint32_t>(M_full), 1, 1, 128, 1, 1,
+              return emit(k_.loop_copy_kv_rows, static_cast<uint32_t>(n), 1, 1, 128, 1, 1,
                           [&](GpuArgPacker& kp) {
                             return kp.push_ptr(c_sk, err) && kp.push_ptr(c_sv, err) &&
                                    kp.push_ptr(c_dk, err) && kp.push_ptr(c_dv, err) &&
                                    kp.push_ptr(c_skp, err) && kp.push_ptr(c_svp, err) &&
                                    kp.push_ptr(c_dkp, err) && kp.push_ptr(c_dvp, err) &&
-                                   kp.push_ptr(dev_kv_va, err) && kp.push_ptr(dev_base_va, err) &&
-                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(M_full, err) &&
+                                   kp.push_ptr(row > 0 ? row_va(dev_kv_va, row, sizeof(int32_t)) : dev_kv_va, err) &&
+                                   kp.push_ptr(dev_base_va, err) &&
+                                   kp.push<int32_t>(pos0, err) && kp.push<int32_t>(n, err) &&
                                    kp.push<int32_t>(rb, err) && kp.push<int32_t>(il_swa_cap, err)
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
                                    && kp.push<int32_t>(il_full_page_toks, err)
@@ -24015,6 +24082,22 @@ class MuseGlimmerEngine {
                emit_post_loop_input_norm();
       };
 
+      // The loop is over for all, and those set apart come back.
+      auto rejoin_set_apart = [&]() -> bool {
+        if (!each_run([](const LoopCaller& c) { return c.saved; }, [&](bool saved, int32_t row, int32_t n) {
+              return !saved || emit_loop_rows_copy(loop_h_saved_va, sc_va(sc_.h_off), row, n);
+            }) ||
+            !each_run([&](const LoopCaller& c) { return c.settled_in > 0 ? c.settled_in : loop_passes_; }, [&](int32_t pass, int32_t row, int32_t n) {
+              record_loop_exit(pass, n);
+              return pass >= loop_passes_ || emit_loop_kv_copy_range(pass, pass + 1, loop_passes_, row, n);
+            })) {
+          return false;
+        }
+        compact_recorded_exits = M_full;
+        loop_set_apart = false;
+        return emit_post_loop_input_norm();
+      };
+
       auto restore_from_loop_compaction = [&]() -> bool {
         if (!loop_compacted) return true;
         if (!emit(k_.loop_scatter_rows, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
@@ -24059,7 +24142,7 @@ class MuseGlimmerEngine {
       if (split_g != nullptr && split_g->pre.ready) {
         if (!replay_graph_seq(split_g->pre, /*wait_completion=*/true, err)) return false;
         bool converged = false;
-        if (!check_loop_early_exit_deltas(converged)) return false;
+        if (!look_who_settled(loop_check_min_p, converged)) return false;
         if ((loop_check_min_p & 1) != 0) std::swap(loop_prev_states_va, loop_cur_states_va);
         if (converged) {
           exited_pass = loop_check_min_p;
@@ -24082,7 +24165,7 @@ class MuseGlimmerEngine {
       }
       for (int32_t li = li_start; li < n_active; ++li) {
         const auto& vspec = (*active_visits)[static_cast<size_t>(li)];
-        if (split_g != nullptr && vspec.layer == loop_start_ && vspec.pass > loop_check_min_p) {
+        if (split_g != nullptr && !loop_set_apart && vspec.layer == loop_start_ && vspec.pass > loop_check_min_p) {
           const size_t pu = static_cast<size_t>(vspec.pass);
           if (vspec.pass == loop_passes_) {
             if (split_g->post[pu].ready) {
@@ -24096,7 +24179,7 @@ class MuseGlimmerEngine {
             if (split_g->pass[pu].ready) {
               if (!replay_graph_seq(split_g->pass[pu], /*wait_completion=*/true, err)) return false;
               bool converged = false;
-              if (!check_loop_early_exit_deltas(converged)) return false;
+              if (!look_who_settled(vspec.pass, converged)) return false;
               if (converged) {
                 exited_pass = vspec.pass;
                 if (split_g->post[pu].ready) {
@@ -26826,7 +26909,7 @@ class MuseGlimmerEngine {
         }
         uint64_t compact_tap_va = 0ull, compact_tap_f16_va = 0ull;
         int32_t compact_tap_stride = 0;
-        if (loop_compacted && (tap_va != 0ull || tap_f16_va != 0ull)) {
+        if ((loop_compacted || loop_set_apart) && (tap_va != 0ull || tap_f16_va != 0ull)) {
           compact_tap_va = tap_va;
           compact_tap_f16_va = tap_f16_va;
           compact_tap_stride = tap_stride;
@@ -27018,18 +27101,24 @@ class MuseGlimmerEngine {
           }
         }
         if (compact_tap_va != 0ull || compact_tap_f16_va != 0ull) {
-          if (!emit(k_.loop_scatter_rows, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
-                    [&](GpuArgPacker& kp) {
-                      return kp.push_ptr(sc_va(sc_.h_off), err) &&
-                             kp.push_ptr(compact_tap_va, err) &&
-                             kp.push_ptr(compact_tap_f16_va, err) &&
-                             kp.push_ptr(compact_orig_idx_va, err) &&
-                             kp.push<int32_t>(M, err) &&
-                             kp.push<int32_t>(D, err) &&
-                             kp.push<int32_t>(compact_tap_stride, err);
-                    })) {
-            return false;
-          }
+          const auto emit_taps = [&](int32_t row, int32_t n, uint64_t idx_va) -> bool {
+            return emit(k_.loop_scatter_rows, static_cast<uint32_t>(n), 1, 1, 256, 1, 1,
+                        [&](GpuArgPacker& kp) {
+                          return kp.push_ptr(row_va(sc_va(sc_.h_off), row, h_row_bytes), err) &&
+                                 kp.push_ptr(compact_tap_va, err) &&
+                                 kp.push_ptr(compact_tap_f16_va, err) &&
+                                 kp.push_ptr(row_va(idx_va, row, sizeof(int32_t)), err) &&
+                                 kp.push<int32_t>(n, err) &&
+                                 kp.push<int32_t>(D, err) &&
+                                 kp.push<int32_t>(compact_tap_stride, err);
+                        });
+          };
+          // Those set apart keep the taps of the pass they settled in.
+          const bool ok = loop_set_apart
+              ? each_run([](const LoopCaller& c) { return c.settled_in == 0; },
+                         [&](bool goes_on, int32_t row, int32_t n) { return !goes_on || emit_taps(row, n, loop_compact_idx_buf_.va); })
+              : emit_taps(0, M, compact_orig_idx_va);
+          if (!ok) return false;
         }
         if (vspec.record_state) {
           if (!emit(k_.loop_copy_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
@@ -27218,10 +27307,10 @@ class MuseGlimmerEngine {
             }
           } else {
             bool converged = false;
-            if (!check_loop_early_exit_deltas(converged)) return false;
+            if (!look_who_settled(vspec.pass, converged)) return false;
             if (converged) {
               exited_pass = vspec.pass;
-              if (split_g != nullptr) {
+              if (split_g != nullptr && !loop_set_apart) {
                 const size_t pu = static_cast<size_t>(exited_pass);
                 if (split_g->post[pu].ready) {
                   if (!replay_graph_seq(split_g->post[pu], wait_main, err)) return false;
@@ -27231,7 +27320,7 @@ class MuseGlimmerEngine {
                 if (!arm_burst_graph_seq(burst, split_g->post[pu], 1ull << 20, err)) return false;
                 active_rec_seq = &split_g->post[pu];
               }
-              if (!emit_early_exit_kv_copy_and_norm(exited_pass)) return false;
+              if (loop_set_apart ? !rejoin_set_apart() : !emit_early_exit_kv_copy_and_norm(exited_pass)) return false;
               if (opts_.profile_phases) {
                 if (!burst.flush(err)) return false;
                 prof_mlp += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
@@ -27241,6 +27330,7 @@ class MuseGlimmerEngine {
             }
           }
         }
+        if (loop_set_apart && vspec.layer == (loop_end_ - 1) && vspec.pass == loop_passes_ && !rejoin_set_apart()) return false;
         if (loop_compacted && vspec.layer == (loop_end_ - 1) && vspec.pass == loop_passes_) {
           if (!restore_from_loop_compaction() || !emit_post_loop_input_norm()) {
             return false;

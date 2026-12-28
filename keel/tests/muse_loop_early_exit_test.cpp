@@ -3163,6 +3163,76 @@ int test_q8_oproj_had128_iu4_math_and_boundary_guard() {
 
 }  // namespace
 
+// Two callers write in the same step, each a word or four at once. Her words change from walk to walk and his never do.
+// So must his scores be the same to the last bit, though she settles in another pass than he does.
+int test_each_caller_leaves_the_loop_for_itself(const std::filesystem::path& sidecar_path) {
+  using Toks = std::vector<int32_t>;
+  MuseGlimmerArchConfig arch{};
+  std::vector<uint8_t> blob;
+  muse_test::build_synthetic_muse(arch, blob, 128);
+  const size_t V = static_cast<size_t>(arch.vocab_size);
+  const auto words = [&](std::mt19937& g, int n) {
+    Toks t;
+    for (int i = 0; i < n; ++i) t.push_back(1 + static_cast<int32_t>(g() % (V - 2)));
+    return t;
+  };
+  std::string err;
+  for (const bool graphs : {true, false}) {
+    for (const int width : {1, 4}) {
+      int passes_met_apart = 0;
+      for (const float eps : {0.1f, 0.2f, 0.4f}) {
+        MuseInitOptions o{};
+        o.max_slots = 2;
+        o.max_batch = 64;
+        o.max_ctx = 256;
+        o.kv_quant = VellumKvQuantMode::TQ4;
+        o.loop_sidecar_path = sidecar_path.string();
+        o.loop_passes = 4;
+        o.loop_min_passes = 2;
+        o.loop_exit_eps = eps;
+        o.use_graphs = graphs;
+        apply_test_hsaco(o);
+        MuseGlimmerEngine eng;
+        CHECK(eng.init(o, err) && eng.load_from_memory(blob, arch, err));
+        std::vector<std::vector<float>> his_first;
+        for (uint32_t walk = 0; walk < 12; ++walk) {
+          std::mt19937 his(5), hers(1000 + walk);
+          eng.reset_all_slots();
+          int32_t t = 0;
+          CHECK(eng.prefill_slot(0, words(his, 20), t, nullptr, err) && eng.prefill_slot(1, words(hers, 20), t, nullptr, err));
+          for (size_t step = 0; step < 8; ++step) {
+            const Toks a = words(his, width), b = words(hers, width);
+            const auto before = eng.loop_stats().exit_counts;
+            std::vector<float> lg;
+            if (width == 1) {
+              Toks next;
+              CHECK(eng.decode_slots_batch(Toks{0, 1}, Toks{a[0], b[0]}, next, &lg, err));
+            } else {
+              std::vector<MuseGlimmerEngine::BatchedLinearVerifySlot> rows(2);
+              rows[0].slot_id = 0, rows[0].tokens = a;
+              rows[1].slot_id = 1, rows[1].tokens = b;
+              const int32_t at_a = eng.slot_pos(0), at_b = eng.slot_pos(1);
+              bool sparse = false;
+              CHECK(eng.forward_linear_verify_batch(rows, &lg, nullptr, sparse, nullptr, err));
+              CHECK(eng.commit_linear_verify(0, at_a, width, Toks(a.begin(), a.begin() + 2), err));
+              CHECK(eng.commit_linear_verify(1, at_b, width, Toks(b.begin(), b.begin() + 1 + static_cast<int>(hers() % 4)), err));
+            }
+            int passes = 0;
+            const auto after = eng.loop_stats().exit_counts;
+            for (size_t i = 0; i < after.size(); ++i) passes += after[i] != before[i];
+            passes_met_apart += passes == 2;
+            lg.resize(static_cast<size_t>(width) * V);
+            if (walk == 0) his_first.push_back(std::move(lg));
+            else CHECK(vec_bit_equal(lg, his_first[step]));
+          }
+        }
+      }
+      CHECK(passes_met_apart > 10);  // steps where one of them left earlier than the other
+    }
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   bool batched_only = false;
   for (int i = 1; i < argc; ++i) {
@@ -3174,7 +3244,8 @@ int main(int argc, char** argv) {
   std::filesystem::create_directories(tmp_dir);
   const auto mid_sidecar = write_synthetic_loop_gguf(tmp_dir / "loop_mid.gguf", 128, 1, 3, 4, 8, 0xC0FFEE1234ull);
   if (batched_only) {
-    const int rc = test_batched_split_graph_early_exit(mid_sidecar);
+    int rc = test_each_caller_leaves_the_loop_for_itself(mid_sidecar);
+    if (rc == 0) rc = test_batched_split_graph_early_exit(mid_sidecar);
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
@@ -3208,6 +3279,10 @@ int main(int argc, char** argv) {
     return rc;
   }
   if ((rc = test_split_graph_vs_eager_early_exit(mid_sidecar)) != 0) {
+    std::filesystem::remove_all(tmp_dir);
+    return rc;
+  }
+  if ((rc = test_each_caller_leaves_the_loop_for_itself(mid_sidecar)) != 0) {
     std::filesystem::remove_all(tmp_dir);
     return rc;
   }
