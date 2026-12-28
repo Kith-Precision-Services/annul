@@ -140,6 +140,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
   std::atomic<int32_t> most_read_beside_a_writer{0}, most_read_alone{0};  // prompt tokens in one frame
   std::atomic<int32_t> us_per_prompt_token{0};
   std::vector<std::pair<bool, double>> steps_with_writers;  // did it read as well, and how long it took, in ms
+  std::vector<int32_t> read_for;                            // the slot whose prompt each reading step read
 
   using ScriptResolver = std::function<std::vector<int32_t>(const std::string& prompt_text)>;
 
@@ -317,6 +318,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
 
     ++total_frames_;
     if (frame.decode_owners > 0 && frame.prefill_owners > 0) ++mixed_frames_;
+    if (frame.prefill_owners > 0) read_for.push_back(frame.prefill[0].slot);
     auto& most_read = frame.decode_owners > 0 ? most_read_beside_a_writer : most_read_alone;
     most_read = std::max<int32_t>(most_read, frame.total_prefill_rows());
     if (frame.decode_owners > max_decode_owners_) max_decode_owners_ = frame.decode_owners;
@@ -1331,6 +1333,47 @@ void test_writers_get_their_share(const TokenizerTable& tok) {
   std::cout << "[PASS] test_writers_get_their_share\n";
 }
 
+// Steps that only write come between those that read. Of two prompts the second still gets its turns, as without them.
+void test_the_writers_share_passes_no_reader_over(const TokenizerTable& tok) {
+  std::string words = "<|channel|>final<|message|>";
+  for (int i = 0; i < 600; ++i) words += "Hello ";
+  MockHearthAqlBackend backend(tok, [&](const std::string&) { return encode_harmony_script(tok, words + "<|return|>"); },
+                               /*step_delay_us=*/500);
+  HearthServerConfig cfg;
+  cfg.max_slots = 4;
+  cfg.max_ctx_per_slot = 8192;
+  cfg.speculative_mode = HearthSpeculativeMode::None;
+  cfg.prefill_beside_writers = 64;
+  cfg.writers_share = 0.2;
+  HearthServer server(backend, tok, cfg);
+  std::string err;
+  assert(server.start(err));
+  const auto ask = [&](const std::string& text, int slot, int words_back) {
+    return server.handle_chat_json(R"({"messages":[{"role":"user","content":")" + text + R"("}],"id_slot":)" + std::to_string(slot) +
+                                   R"(,"max_tokens":)" + std::to_string(words_back) + "}", text).http_status;
+  };
+  std::thread writer([&] { assert(ask("a", 0, 600) == 200); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  std::vector<std::thread> readers;
+  for (const int slot : {2, 3}) readers.emplace_back([&, slot] { assert(ask(std::to_string(slot) + std::string(3000, 'x'), slot, 1) == 200); });
+  writer.join();
+  for (auto& r : readers) r.join();
+  server.stop();
+
+  // while both had something to read
+  const auto& turns = backend.read_for;
+  const auto first_of = [&](int32_t slot) { return std::find(turns.begin(), turns.end(), slot); };
+  const auto end_of = [&](int32_t slot) { return std::find(turns.rbegin(), turns.rend(), slot).base(); };
+  const auto from = std::max(first_of(2), first_of(3)), to = std::min(end_of(2), end_of(3));
+  assert(to - from > 20);
+  int passed_over = 0;
+  for (auto turn = from; turn != to; ++turn) {
+    passed_over = *turn == 3 ? 0 : passed_over + 1;
+    assert(passed_over <= 3);  // slots 0, 1 and 2 pass their turn to slot 2, then it is slot 3's
+  }
+  std::cout << "[PASS] test_the_writers_share_passes_no_reader_over\n";
+}
+
 void test_slot_choice() {
   const auto pick = [](int32_t first_message_end, std::initializer_list<IdleSlot> slots) {
     SlotChoice c(first_message_end, 2048);
@@ -1958,6 +2001,7 @@ int main() {
   test_a_header_nobody_checked_names_no_owner(tok);
   test_reads_narrow_beside_a_writer(tok);
   test_writers_get_their_share(tok);
+  test_the_writers_share_passes_no_reader_over(tok);
   test_slot_choice();
   test_reasoning_budget_enforcement(tok);
   test_live_http_edge_sse_tools_cancel_and_evict(tok);

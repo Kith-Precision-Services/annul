@@ -1994,7 +1994,7 @@ class HearthServer {
         ++frame.prefill_owners;
         prefill_budget_rem -= chunk;
       }
-      if (n_slots > 0) {
+      if (n_slots > 0 && !writers_turn) {  // a step that may not read is no reader's turn, or one could be passed over for ever
         prefill_rr_cursor_ = (prefill_rr_cursor_ + 1) % n_slots;
       }
 
