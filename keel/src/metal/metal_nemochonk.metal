@@ -8306,14 +8306,17 @@ kernel void k_ncm_dsa_scores_mat_tq4(
 //     number, with the rotated inputs; signs, scales and the rest of the centre stay here.
 // ---------------------------------------------------------------------------
 
+constant int kNcmPlaneBlocks = 4;  // a piece of the prompt lies in up to so many planes
+
 struct NcmPlaneInArgs {
   device const float* X_f32;     // [M, K]
   device const uchar* suh_bits;
-  device half*        plane;     // [K, stride]
+  device half*        plane[kNcmPlaneBlocks];  // [K, stride] for `block` tokens each
   device float*       X_sum;     // [M]
   int                 M;
   int                 K;
   int                 stride;    // halves from one input column to the next, a multiple of 16
+  int                 block;     // tokens in a plane, a multiple of 16
 };
 
 // 16 tokens by 128 inputs a threadgroup. Grid: (K / 128, ceil(M / 16), 1), Block: 512 (16 simdgroups).
@@ -8334,8 +8337,8 @@ kernel void k_ncm_fitq2_plane_in(
   }
   *((threadgroup half4*)&tile[sg][lane * 4u]) = half4(v);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint k = tid >> 2u, q = (tid & 3u) * 4u;
-  *((device half4*)(a.plane + ulong(k0 + k) * ulong(a.stride) + ulong(t0 + q))) =
+  const uint k = tid >> 2u, q = (tid & 3u) * 4u, b = t0 / uint(a.block);
+  *((device half4*)(a.plane[b] + ulong(k0 + k) * ulong(a.stride) + ulong(t0 - b * uint(a.block) + q))) =
       half4(tile[q][k], tile[q + 1u][k], tile[q + 2u][k], tile[q + 3u][k]);
 }
 
@@ -8357,8 +8360,8 @@ kernel void k_ncm_fitq2_plane_sum(
 }
 
 struct NcmPlaneOutArgs {
-  device const half*  Z_half;    // [N, stride], from the Neural Engine; else null
-  device const float* Z_float;   // [N, stride], from the CPU; else null
+  device const half*  Z_half[kNcmPlaneBlocks];   // [rows, stride] each, from the Neural Engine; else null
+  device const float* Z_float[kNcmPlaneBlocks];  // the same from the CPU; else null
   device const float* s_eff;     // [N]
   device const uchar* svh_bits;
   device const float* X_sum;     // [M]
@@ -8370,6 +8373,7 @@ struct NcmPlaneOutArgs {
   float               unscale;   // what the helper's product was made smaller by
   float               rest;      // what of the code's centre it left out
   int                 first;     // the matrix's row that Z starts with, a multiple of 128
+  int                 block;     // tokens in a plane
 };
 
 // Grid: (rows / 128, ceil(M / 16), 1), Block: 512.
@@ -8382,9 +8386,9 @@ kernel void k_ncm_fitq2_plane_out(
   threadgroup float tile[16][128];
   const uint n0 = tgid.x * 128u, t0 = tgid.y * 16u;
   {
-    const uint n = tid >> 2u, q = (tid & 3u) * 4u;
-    const ulong at = ulong(n0 + n) * ulong(a.stride) + ulong(t0 + q);
-    const float4 z = a.Z_half ? float4(*((device const half4*)(a.Z_half + at))) : *((device const float4*)(a.Z_float + at));
+    const uint n = tid >> 2u, q = (tid & 3u) * 4u, b = t0 / uint(a.block);
+    const ulong at = ulong(n0 + n) * ulong(a.stride) + ulong(t0 - b * uint(a.block) + q);
+    const float4 z = a.Z_half[b] ? float4(*((device const half4*)(a.Z_half[b] + at))) : *((device const float4*)(a.Z_float[b] + at));
     tile[q][n] = z.x; tile[q + 1u][n] = z.y; tile[q + 2u][n] = z.z; tile[q + 3u][n] = z.w;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

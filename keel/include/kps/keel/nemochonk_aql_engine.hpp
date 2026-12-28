@@ -35,6 +35,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -300,9 +301,9 @@ struct NemoChonkInitOptions {
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_slots = 1;
-  // Metal, two-sided FITQ2 trunks: read pieces of about this many tokens (a multiple of 16) with the CPU's
-  // matrix units and the Neural Engine beside the GPU. 0: the GPU alone. The Neural Engine's compiled
-  // products are kept in reading_helper_dir.
+  // Metal, two-sided FITQ2 trunks: read with the CPU's matrix units and the Neural Engine beside the GPU,
+  // in one to four blocks of this many tokens (a multiple of 16) at a time. 0: the GPU alone. The Neural
+  // Engine's compiled products are kept in reading_helper_dir.
   int32_t reading_helper_tokens = 0;
   std::string reading_helper_dir;
   bool reading_helper_neural = true;       // false: the CPU's matrix units are the only helper
@@ -12627,8 +12628,8 @@ class NemoChonkAqlEngine {
     std::vector<Part> gpu, ne, cpu;
     std::unique_ptr<neural_engine::Product> product;
     struct Shared {
-      std::unique_ptr<neural_engine::Plane> plane;
-      catalyst_metal::MetalUmaAlloc buf{};
+      std::vector<std::unique_ptr<neural_engine::Plane>> plane;  // one for each block of tokens
+      std::vector<catalyst_metal::MetalUmaAlloc> buf;
     };
     Shared* ne_x = nullptr;                 // what the helpers read, if the Neural Engine is one of them
     Shared* ne_z = nullptr;                 // where it writes
@@ -12677,7 +12678,9 @@ class NemoChonkAqlEngine {
     m_help_cpu_.stop();
     for (auto& h : m_help_) metal_dev_.free_shared(h.cpu_w);
     m_help_.clear();
-    for (auto& [rows, plane] : m_help_planes_) metal_dev_.free_shared(plane.buf);
+    for (auto& [rows, plane] : m_help_planes_) {
+      for (auto& buf : plane.buf) metal_dev_.free_shared(buf);
+    }
     m_help_planes_.clear();
     for (auto* b : {&m_help_any_x_buf_, &m_help_cpu_z_buf_}) metal_dev_.free_shared(*b);
   }
@@ -12745,10 +12748,11 @@ class NemoChonkAqlEngine {
     release_reading_helpers();
     const int32_t T = opts_.reading_helper_tokens;
     if (T <= 0) return true;
-    if (T % 16 != 0 || T > opts_.max_batch) {
-      err = "reading_helper_tokens must be a multiple of 16 and at most max_batch";
+    if (T % 16 != 0 || T > opts_.max_batch || T * kReadingBlocks < opts_.max_batch) {
+      err = "reading_helper_tokens must be a multiple of 16, at most max_batch and at least a quarter of it";
       return false;
     }
+    m_help_blocks_ = (opts_.max_batch + T - 1) / T;
     if (!fitq2_trunk_ || !mk_.fitq2_plane_in || !mk_.fitq2_plane_sum || !mk_.fitq2_plane_out) {
       err = "reading helpers need a trunk of two-sided FITQ2 matrices";
       return false;
@@ -12766,9 +12770,12 @@ class NemoChonkAqlEngine {
     // inputs and results are kept apart.
     auto plane = [&](int32_t rows, bool result) -> Handout::Shared* {
       auto& p = m_help_planes_[{rows, result}];
-      if (!p.plane) {
-        p.plane = neural_engine::Plane::make(rows, T, err);
-        if (!p.plane || !metal_dev_.adopt_shared(p.plane->data(), p.plane->size(), p.buf, err)) return nullptr;
+      while (static_cast<int32_t>(p.plane.size()) < m_help_blocks_) {
+        auto one = neural_engine::Plane::make(rows, T, err);
+        catalyst_metal::MetalUmaAlloc buf{};
+        if (!one || !metal_dev_.adopt_shared(one->data(), one->size(), buf, err)) return nullptr;
+        p.plane.push_back(std::move(one));
+        p.buf.push_back(buf);
       }
       return &p;
     };
@@ -12790,9 +12797,9 @@ class NemoChonkAqlEngine {
     };
     // The Neural Engine keeps 127 programs of one process; one more runs elsewhere, at a third of the
     // speed. The attention's products come first, then as many lone matrices as are left. Those of a
-    // short piece are done before the Neural Engine would be under way.
+    // short block are done before the Neural Engine would be under way.
     int32_t lone = 0;
-    if (T >= 512) {
+    if (T >= 256) {
       lone = 120;
       for (const auto& db : dev_blocks_) lone -= db.is_mtp ? 0 : 1;
     }
@@ -12817,7 +12824,7 @@ class NemoChonkAqlEngine {
       err = "no block of this model gains from reading helpers";
       return false;
     }
-    const size_t t = static_cast<size_t>(T);
+    const size_t t = static_cast<size_t>(T) * static_cast<size_t>(m_help_blocks_);
     m_help_count_ = 0;
     return metal_dev_.alloc_shared(static_cast<size_t>(any_cols) * t * sizeof(uint16_t), m_help_any_x_buf_, err) &&
            metal_dev_.alloc_shared(static_cast<size_t>(cpu_rows) * t * sizeof(float), m_help_cpu_z_buf_, err) &&
@@ -12829,10 +12836,14 @@ class NemoChonkAqlEngine {
     return (m_help_on_ && m_help_next_ < m_help_.size() && m_help_[m_help_next_].mats[0] == &mat) ? &m_help_[m_help_next_] : nullptr;
   }
 
-  // A piece of M tokens is worth handing out: the Neural Engine always multiplies all its tokens.
+  // A piece of M tokens is worth handing out if it fills its blocks well: the Neural Engine always
+  // multiplies whole ones.
   [[nodiscard]] bool reading_helped(int32_t M) const noexcept {
     const int32_t T = opts_.reading_helper_tokens;
-    return !m_help_.empty() && M <= T && M * 5 >= T * 3;
+    return !m_help_.empty() && M * 5 >= T * 4 && M * 20 >= reading_blocks(M) * T * 11;
+  }
+  [[nodiscard]] int32_t reading_blocks(int32_t M) const noexcept {
+    return (M + opts_.reading_helper_tokens - 1) / opts_.reading_helper_tokens;
   }
 
   // The helpers' part in one piece of the prompt. Given before the burst that wakes them; however the walk
@@ -12855,20 +12866,33 @@ class NemoChonkAqlEngine {
     void give(int32_t M) {
       auto& e = e_;
       std::vector<MetalHelper::Job> ne, cpu;
+      const size_t blocks = static_cast<size_t>(e.reading_blocks(M));
       const bool fail = e.opts_.reading_helper_fail_after >= 0 && e.m_help_pieces_++ >= e.opts_.reading_helper_fail_after;
       for (auto& h : e.m_help_) {
-        ne.push_back([&e, &h](std::string& why) { return !h.product || h.product->run(*h.ne_x->plane, *h.ne_z->plane, why); });
+        ne.push_back([&h, blocks](std::string& why) {
+          bool ok = true;
+          for (size_t i = 0; h.product && ok && i < blocks; ++i) ok = h.product->run(*h.ne_x->plane[i], *h.ne_z->plane[i], why);
+          return ok;
+        });
         cpu.push_back([&e, &h, M, fail](std::string& why) {
           if (h.cpu_rows == 0) return true;
           if (fail) {
             why = "a helper failed, as the test asked";
             return false;
           }
-          const size_t t = static_cast<size_t>(e.opts_.reading_helper_tokens);
-          const auto* x = h.product ? h.ne_x->plane->data() : static_cast<const uint16_t*>(e.m_help_any_x_buf_.host_ptr);
-          return cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, h.cols, x,
-                                    h.product ? h.ne_x->plane->stride() : t, M,
-                                    static_cast<float*>(e.m_help_cpu_z_buf_.host_ptr), t, kReadingHelperThreads, why);
+          const int32_t t = e.opts_.reading_helper_tokens;
+          const size_t block = static_cast<size_t>(t);
+          bool ok = true;
+          for (int32_t i = 0; ok && i * t < M; ++i) {
+            const size_t n = static_cast<size_t>(i);
+            const uint16_t* x = h.product ? h.ne_x->plane[n]->data()
+                                          : static_cast<const uint16_t*>(e.m_help_any_x_buf_.host_ptr) + n * static_cast<size_t>(h.cols) * block;
+            ok = cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, h.cols, x,
+                                    h.product ? h.ne_x->plane[n]->stride() : block, std::min(t, M - i * t),
+                                    static_cast<float*>(e.m_help_cpu_z_buf_.host_ptr) + n * static_cast<size_t>(h.cpu_rows) * block,
+                                    block, kReadingHelperThreads, why);
+          }
+          return ok;
         });
       }
       const uint64_t first = e.m_help_count_ + 1u;
@@ -12906,15 +12930,19 @@ class NemoChonkAqlEngine {
                        std::string& err, YOf&& y_of, Meanwhile&& meanwhile) {
     const DevMatrix& first = *h.mats[0];
     const int32_t K = h.cols, T = opts_.reading_helper_tokens;
-    const int32_t in_stride = h.product ? static_cast<int32_t>(h.ne_x->plane->stride()) : T;
+    const int32_t in_stride = h.product ? static_cast<int32_t>(h.ne_x->plane[0]->stride()) : T;
     const uint32_t bands = static_cast<uint32_t>((M + 15) / 16);
-    const uint64_t x_plane = h.product ? h.ne_x->buf.gpu_addr : m_help_any_x_buf_.gpu_addr;
+    std::array<uint64_t, kReadingBlocks> x_planes{};
+    for (size_t i = 0; i < static_cast<size_t>(m_help_blocks_); ++i) {
+      x_planes[i] = h.product ? h.ne_x->buf[i].gpu_addr
+                              : m_help_any_x_buf_.gpu_addr + i * static_cast<size_t>(K) * static_cast<size_t>(T) * sizeof(uint16_t);
+    }
     const uint64_t sum_va = m_scratch_buf_.gpu_addr + sc_.help_sum_off, count = ++m_help_count_;
     ++m_help_next_;
     if (!burst.push_args(*mk_.fitq2_plane_in, static_cast<uint32_t>(K / 128), bands, 1u, 512u, 1u, 1u, true, err,
-                         x_f32_va, first.suh_va, x_plane, sum_va, M, K, in_stride) ||
+                         x_f32_va, first.suh_va, x_planes, sum_va, M, K, in_stride, T) ||
         !burst.push_args(*mk_.fitq2_plane_sum, static_cast<uint32_t>(M), 1u, 1u, 32u, 1u, 1u, false, err,
-                         x_f32_va, first.suh_va, x_plane, sum_va, M, K, in_stride) ||
+                         x_f32_va, first.suh_va, x_planes, sum_va, M, K, in_stride, T) ||
         (!h.gpu.empty() && !emit_fitq2_rotate_in(burst, first, x_f32_va, 0, M, false, err)) ||
         !burst.raise_event(m_help_ready_, count, err) || !meanwhile() ||
         (!h.gpu.empty() && !emit_fitq2_pack(burst, first, 0, M, true, err))) {
@@ -12939,13 +12967,16 @@ class NemoChonkAqlEngine {
       wait = false;
     }
     auto take = [&](const Handout::Part& p, bool ne) {
-      const size_t stride = ne ? h.ne_z->plane->stride() : static_cast<size_t>(T);
-      const uint64_t half_va = ne ? h.ne_z->buf.gpu_addr + p.row * stride * sizeof(uint16_t) : 0ull;
-      const uint64_t float_va = ne ? 0ull : m_help_cpu_z_buf_.gpu_addr + p.row * stride * sizeof(float);
+      const size_t stride = ne ? h.ne_z->plane[0]->stride() : static_cast<size_t>(T);
+      std::array<uint64_t, kReadingBlocks> halves{}, floats{};
+      for (size_t i = 0; i < static_cast<size_t>(m_help_blocks_); ++i) {
+        if (ne) halves[i] = h.ne_z->buf[i].gpu_addr + p.row * stride * sizeof(uint16_t);
+        else floats[i] = m_help_cpu_z_buf_.gpu_addr + (i * static_cast<size_t>(h.cpu_rows) + p.row) * stride * sizeof(float);
+      }
       const bool ok = burst.push_args(*mk_.fitq2_plane_out, static_cast<uint32_t>(p.rows / 128), bands, 1u, 512u, 1u, 1u,
-                                      wait, err, half_va, float_va, p.mat->sc_va, p.mat->svh_va, sum_va, y_of(*p.mat),
+                                      wait, err, halves, floats, p.mat->sc_va, p.mat->svh_va, sum_va, y_of(*p.mat),
                                       M, p.mat->rows, static_cast<int32_t>(stride), p.mat->fitq2_out_remap,
-                                      ne ? 1.0f / kReadingHelperScale : 1.0f, p.rest, p.first);
+                                      ne ? 1.0f / kReadingHelperScale : 1.0f, p.rest, p.first, T);
       wait = false;
       return ok;
     };
@@ -14535,6 +14566,8 @@ class NemoChonkAqlEngine {
   // gathers up to eleven of them into one; the codes and their products stay above the smallest half.
   static constexpr float kReadingHelperScale = 1.0f / 4096.0f;
   static constexpr int32_t kReadingHelperThreads = 8;
+  static constexpr int32_t kReadingBlocks = 4;  // kNcmPlaneBlocks
+  int32_t m_help_blocks_ = 1;
   size_t mtp_feed_rows_cap_ = 0;  // look-back rows written in one burst
   std::deque<Handout> m_help_;  // in the order of the walk; empty: the GPU reads alone
   size_t m_help_next_ = 0;

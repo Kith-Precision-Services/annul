@@ -372,7 +372,7 @@ void test_backend_walks_as_the_reference_does() {
 
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
 // With the CPU's matrix units and the Neural Engine beside the GPU the model is the same model: the
-// first step reads 40 tokens, which with pieces of 64 are handed out. And it gives the same bits again,
+// first step reads 40 tokens, which with blocks of 48 are handed out. And it gives the same bits again,
 // also from the products that were kept.
 void test_helpers_read_the_same_model() {
   if (!neural_engine::available()) {
@@ -383,7 +383,7 @@ void test_helpers_read_the_same_model() {
   TinyFolder().write(dir.path / "true");
   const std::string folder = (dir.path / "true").string();
   NemoChonkInitOptions opts{};
-  opts.reading_helper_tokens = 64;
+  opts.reading_helper_tokens = 48;
   opts.reading_helper_dir = (dir.path / "kept").string();
   std::string err;
   const auto want = host_walk(folder, err);
@@ -407,6 +407,23 @@ void test_helpers_read_the_same_model() {
     assert(std::memcmp(got[0].logits.data(), alone[0].logits.data(), got[0].logits.size() * sizeof(float)) != 0);
   }
   std::printf("  ok  the helpers read the same model, and the same bits twice\n");
+
+  // Three blocks at once, the last one not full, against the GPU alone.
+  {
+    NemoChonkInitOptions three = opts, plain{};
+    three.reading_helper_neural = false;
+    three.max_ctx = plain.max_ctx = 512;
+    three.max_batch = plain.max_batch = 128;
+    NemoChonkAqlEngine with, without;
+    assert(with.init(three, err) && with.load_model(folder, err) && without.init(plain, err) && without.load_model(folder, err));
+    std::vector<int32_t> toks(120), am;
+    for (int32_t i = 0; i < 120; ++i) toks[static_cast<size_t>(i)] = (i * 37 + 5) % TinyFolder::kVocab;
+    std::vector<float> a, b;
+    assert(with.forward_trunk(toks, 1, am, &a, err) && without.forward_trunk(toks, 1, am, &b, err));
+    const double g = worst_gap(a, b);
+    std::printf("      three blocks: %.2e of the peak from the GPU alone\n", g);
+    assert(g > 0.0 && g < 1.5 * gpu);
+  }
 
   // A helper that fails is an error of that piece, not a hang, and not of the next.
   opts.reading_helper_fail_after = 1;

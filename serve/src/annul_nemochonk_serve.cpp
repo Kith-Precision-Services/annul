@@ -137,7 +137,7 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: 512)\n"
-      << "  --reading-helpers <dir>   Metal, FITQ 2.0: read whole pieces of --prefill-chunk with the CPU's matrix units and\n"
+      << "  --reading-helpers <dir>   Metal, FITQ 2.0: read pieces of 400 tokens and more with the CPU's matrix units and\n"
       << "                            the Neural Engine beside the GPU; <dir> keeps what is compiled for them (4 GB for 422B)\n"
       << "  --prefill-chunk-shared <N>  The same while others write, who wait for each piece (default: --prefill-chunk)\n"
       << "  --slots <1..64>           Concurrent elastic family slots (default: 8)\n"
@@ -5390,7 +5390,8 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
-  init_opts.reading_helper_tokens = opts.reading_helpers_dir.empty() ? 0 : opts.prefill_chunk / 16 * 16;
+  // Blocks of 512 serve a turn of a few hundred tokens and a long read alike.
+  init_opts.reading_helper_tokens = opts.reading_helpers_dir.empty() ? 0 : std::max(std::min(512, opts.max_batch), (opts.max_batch + 63) / 64 * 16);
   init_opts.reading_helper_dir = opts.reading_helpers_dir;
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
