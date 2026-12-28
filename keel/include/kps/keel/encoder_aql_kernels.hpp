@@ -324,6 +324,25 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32(
   }
 }
 
+#if defined(__CUDACC__)
+// NVIDIA: one 16x16x16 step straight from two padded shared tiles, C += A * B^T,
+// with C in the card's own layout. enc_mma16_done brings C into the layout the
+// code after the K loop reads, once instead of at every step.
+template <int32_t kRowsA, int32_t kStrideA, int32_t kRowsB, int32_t kStrideB>
+__device__ __forceinline__ void enc_mma16_step(
+    const fp16_t (&a)[kRowsA][kStrideA], int32_t row_a,
+    const fp16_t (&b)[kRowsB][kStrideB], int32_t row_b,
+    int32_t ks, int32_t lane, kps::keel::gpu_compat::f32_vec8_t& c) noexcept {
+  kps::keel::gpu_compat::ampere_mma_16x16x16_acc<false>(
+      kps::keel::gpu_compat::ld_ampere_a_strided(&a[0][0], kStrideA, row_a, ks, lane),
+      kps::keel::gpu_compat::ld_ampere_b_strided(&b[0][0], kStrideB, row_b, ks, lane), c);
+}
+
+__device__ __forceinline__ void enc_mma16_done(kps::keel::gpu_compat::f32_vec8_t& c, int32_t lane) noexcept {
+  c = kps::keel::gpu_compat::ampere_c_to_rdna35(c, lane);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 4b. Wave32 Hardware FP16 WMMA Tiled GEMM (M >= 12):
 //     Y[M, N] = X[M, K] * W[N, K]^T + bias[N]
@@ -448,6 +467,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma(
     if (row0 + wm < m) {
 #pragma unroll
       for (int32_t ks = 0; ks < 64; ks += 16) {
+#if defined(__CUDACC__)
+        enc_mma16_step(sX, wm, sW, wn, ks, lane, acc0);
+        enc_mma16_step(sX, wm, sW, wn + 16, ks, lane, acc1);
+#else
         kps::keel::gpu_compat::fp16_vec16_t a_frag;
         kps::keel::gpu_compat::fp16_vec16_t b_frag;
         const uint4 alo = *reinterpret_cast<const uint4*>(&sX[wm + l16][ks]);
@@ -466,12 +489,18 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma(
         __builtin_memcpy(&b_frag, &b1lo, 16);
         __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &b1hi, 16);
         acc1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_frag, b_frag, acc1);
+#endif
         __builtin_amdgcn_sched_barrier(0);
       }
     }
 
     __syncthreads();
   }
+
+#if defined(__CUDACC__)
+  enc_mma16_done(acc0, lane);
+  enc_mma16_done(acc1, lane);
+#endif
 
   // 4. FP32 bias epilogue and bounds-checked store.
   const uint16_t* b16 = reinterpret_cast<const uint16_t*>(bias);
@@ -632,6 +661,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma_64x12
     if (row0 + wm < m) {
 #pragma unroll
       for (int32_t ks = 0; ks < 32; ks += 16) {
+#if defined(__CUDACC__)
+        enc_mma16_step(sX, wm, sW, wn, ks, lane, acc00);
+        enc_mma16_step(sX, wm + 16, sW, wn, ks, lane, acc10);
+        enc_mma16_step(sX, wm, sW, wn + 16, ks, lane, acc01);
+        enc_mma16_step(sX, wm + 16, sW, wn + 16, ks, lane, acc11);
+#else
         kps::keel::gpu_compat::fp16_vec16_t a0_frag, a1_frag, b_frag;
         const uint4 a0lo = *reinterpret_cast<const uint4*>(&sX[wm + l16][ks]);
         const uint4 a0hi = *reinterpret_cast<const uint4*>(&sX[wm + l16][ks + 8]);
@@ -656,11 +691,19 @@ extern "C" __global__ __launch_bounds__(256, 2) void enc_gemm_f16_f32_wmma_64x12
         __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &b1hi, 16);
         acc01 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a0_frag, b_frag, acc01);
         acc11 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a1_frag, b_frag, acc11);
+#endif
       }
     }
 
     __syncthreads();
   }
+
+#if defined(__CUDACC__)
+  enc_mma16_done(acc00, lane);
+  enc_mma16_done(acc01, lane);
+  enc_mma16_done(acc10, lane);
+  enc_mma16_done(acc11, lane);
+#endif
 
   // 4. FP32 bias epilogue and bounds-checked store.
   const uint16_t* b16 = reinterpret_cast<const uint16_t*>(bias);
@@ -1047,6 +1090,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
     kps::keel::gpu_compat::f32_vec8_t s1 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
     for (int32_t ks = 0; ks < 64; ks += 16) {
+#if defined(__CUDACC__)
+      enc_mma16_step(sQ, wq_off, sK, 0, ks, lane, s0);
+      enc_mma16_step(sQ, wq_off, sK, 16, ks, lane, s1);
+#else
       kps::keel::gpu_compat::fp16_vec16_t a_frag, b_frag;
       const uint4 alo = *reinterpret_cast<const uint4*>(&sQ[wq_off + l16][ks]);
       const uint4 ahi = *reinterpret_cast<const uint4*>(&sQ[wq_off + l16][ks + 8]);
@@ -1064,7 +1111,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
       __builtin_memcpy(&b_frag, &b1lo, 16);
       __builtin_memcpy(reinterpret_cast<char*>(&b_frag) + 16, &b1hi, 16);
       s1 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(a_frag, b_frag, s1);
+#endif
     }
+
+#if defined(__CUDACC__)
+    enc_mma16_done(s0, lane);
+    enc_mma16_done(s1, lane);
+#endif
 
     // 2b. Exact FP32 16-lane subgroup online softmax + mask -> sP[64][32].
     const int32_t k0 = kb + l16;
@@ -1116,6 +1169,27 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
     __syncthreads();
 
     // 2c. O[16, 64] += P[16, 32] @ V[32, 64] via 8 Wave32 FP16 WMMAs.
+#if defined(__CUDACC__)
+    kps::keel::gpu_compat::f32_vec8_t t0{}, t1{}, t2{}, t3{};
+#pragma unroll
+    for (int32_t ks = 0; ks < 32; ks += 16) {
+      enc_mma16_step(sP, wq_off, sVT, 0, ks, lane, t0);
+      enc_mma16_step(sP, wq_off, sVT, 16, ks, lane, t1);
+      enc_mma16_step(sP, wq_off, sVT, 32, ks, lane, t2);
+      enc_mma16_step(sP, wq_off, sVT, 48, ks, lane, t3);
+    }
+    enc_mma16_done(t0, lane);
+    enc_mma16_done(t1, lane);
+    enc_mma16_done(t2, lane);
+    enc_mma16_done(t3, lane);
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      o0[i] += t0[i];
+      o1[i] += t1[i];
+      o2[i] += t2[i];
+      o3[i] += t3[i];
+    }
+#else
 #pragma unroll
     for (int32_t ks = 0; ks < 32; ks += 16) {
       kps::keel::gpu_compat::fp16_vec16_t p_frag, v_frag;
@@ -1148,6 +1222,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void enc_bidir_attn_f32_wmma(
       __builtin_memcpy(reinterpret_cast<char*>(&v_frag) + 16, &v3hi, 16);
       o3 = kps::keel::gpu_compat::wmma_f32_16x16x16_f16(p_frag, v_frag, o3);
     }
+#endif
     __syncthreads();
   }
 
