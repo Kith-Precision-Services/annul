@@ -172,6 +172,8 @@ class BoxMemory {
   // Whether `bytes` more may be taken now for something that runs out at `rank`. Conversations that run out before it make
   // way, but only if all of them together are enough: otherwise none should. Half the floor may be lent for it, which they
   // pay back in their next turn. A step too large for that is announced on the board; ask again next turn.
+  // A small step for a caller at work (kWaiting, a sixteenth of the floor at most: a turn mark) is lent even if nothing
+  // older can make up for it. It is worth a whole conversation read again.
   [[nodiscard]] bool may_take(uint64_t bytes, Time rank) {
     const std::lock_guard lk(mu_);
     return grant(bytes, rank);
@@ -307,7 +309,8 @@ class BoxMemory {
     for (const auto& w : mine_) if (w.runs_out < rank) earlier += w.bytes;
     for (const auto& n : board_) for (const auto& w : n.walks) if (w.runs_out < rank) earlier += w.bytes;
     const uint64_t lowest = floor(), need = lowest + others + bytes;
-    const bool fits = available_ >= need, lent = !fits && available_ + earlier >= need && available_ >= lowest / 2u + others + bytes;
+    const bool small = rank == kWaiting && bytes <= lowest / 16u;
+    const bool fits = available_ >= need, lent = !fits && (small || available_ + earlier >= need) && available_ >= lowest / 2u + others + bytes;
     if (fits || lent) {
       taking_ = bytes;
       if (lent) lent_at_ = now;

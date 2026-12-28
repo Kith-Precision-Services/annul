@@ -957,7 +957,7 @@ void test_another_serve_shares_the_box(const char* hsaco) {
   // makes up for them.
   while (theirs.size() > 1) theirs.pop_back();
   theirs[0].runs_out = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-  theirs[0].bytes = 4 * one;
+  theirs[0].bytes = 24 * kMiB;  // more than a lane takes on any card
   (void)they(), (void)muse();
   const int32_t marks = s.engine.standby_stats().marks;
   short_by(0);

@@ -316,6 +316,23 @@ void test_a_page_takes_room_only_from_earlier_ones() {
   p.end();
 }
 
+// The box is below its floor and nothing older is left to give. A caller at work still finds room for her turn mark, down to
+// half the floor; a larger step, or one for a page at rest, does not.
+void test_a_caller_at_work_finds_room_for_her_mark() {
+  Play p;
+  constexpr uint64_t kMark = 115ull << 20;
+  Serve me(*p.box, 0, p.board);
+  p.box->take(kTotal - 7 * kGiB);
+  CHECK(me.mem.may_take(kMark, BoxMemory::kWaiting));
+  CHECK(!me.mem.may_take(kMark, std::chrono::steady_clock::now() + 29h));
+  CHECK(!me.mem.may_take(kGiB, BoxMemory::kWaiting));
+  p.box->take(3 * kGiB - kMark);  // half the floor and one mark
+  CHECK(me.mem.may_take(kMark, BoxMemory::kWaiting));
+  p.box->take(1);
+  CHECK(!me.mem.may_take(kMark, BoxMemory::kWaiting));
+  p.end();
+}
+
 // Clean leaving, notes that make no sense, a directory that disappears, strangers' directories, floors that differ.
 void test_the_board_itself() {
   Play p;
@@ -401,6 +418,7 @@ int main() {
   RUN(test_two_in_need_at_once);
   RUN(test_a_start_is_not_overrun);
   RUN(test_a_page_takes_room_only_from_earlier_ones);
+  RUN(test_a_caller_at_work_finds_room_for_her_mark);
   RUN(test_below_half_the_floor_each_frees_its_own);
   RUN(test_a_dead_and_a_frozen_serve_block_nobody);
   RUN(test_one_that_does_not_give);
