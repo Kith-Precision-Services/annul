@@ -12394,7 +12394,7 @@ class NemoChonkAqlEngine {
       err = "NemoChonk Metal library missing dense FITQ2 kernels (k_ncm_fitq2_dense_*)";
       return false;
     }
-    if (const Handout* h = next_handout(mat)) {
+    if (const Handout* h = handout_for(mat)) {
       if (add_res != 0) {
         err = "a product that is handed out cannot add to what stands";
         return false;
@@ -12743,7 +12743,7 @@ class NemoChonkAqlEngine {
     return db.has_moe && db.has_shortcut_moe && db.hc_moe_read != 0;
   }
 
-  // The handouts of one piece, in the order in which the walk comes to them.
+  // What the walk will hand out.
   bool prepare_reading_helpers(std::string& err) {
     release_reading_helpers();
     const int32_t T = opts_.reading_helper_tokens;
@@ -12831,9 +12831,13 @@ class NemoChonkAqlEngine {
            m_help_ready_.init(metal_dev_, err) && m_help_ne_.start(metal_dev_, err) && m_help_cpu_.start(metal_dev_, err);
   }
 
-  // The handout that starts with this matrix, if a round is on and it is its turn.
-  [[nodiscard]] const Handout* next_handout(const DevMatrix& mat) const noexcept {
-    return (m_help_on_ && m_help_next_ < m_help_.size() && m_help_[m_help_next_].mats[0] == &mat) ? &m_help_[m_help_next_] : nullptr;
+  // The handout that starts with this matrix, while a round is on.
+  [[nodiscard]] const Handout* handout_for(const DevMatrix& mat) const noexcept {
+    if (!m_help_on_) return nullptr;
+    for (const auto& h : m_help_) {
+      if (h.mats[0] == &mat) return &h;
+    }
+    return nullptr;
   }
 
   // A piece of M tokens is worth handing out if it fills its blocks well: the Neural Engine always
@@ -12846,82 +12850,68 @@ class NemoChonkAqlEngine {
     return (M + opts_.reading_helper_tokens - 1) / opts_.reading_helper_tokens;
   }
 
-  // The helpers' part in one piece of the prompt. Given before the burst that wakes them; however the walk
-  // ends, they are let go.
+  // While this stands, the walk hands products out. However the walk ends, the helpers are let go.
   class ReadingRound {
    public:
-    explicit ReadingRound(NemoChonkAqlEngine& e) : e_(e) {}
+    ReadingRound(NemoChonkAqlEngine& e, bool on) : e_(e), on_(on) {
+      if (!on) return;
+      e.m_help_on_ = true;
+      e.m_help_fail_ = e.opts_.reading_helper_fail_after >= 0 && e.m_help_pieces_++ >= e.opts_.reading_helper_fail_after;
+    }
     ReadingRound(const ReadingRound&) = delete;
     ReadingRound& operator=(const ReadingRound&) = delete;
     ~ReadingRound() {
-      if (!given_) return;
-      e_.m_help_on_ = false;
+      if (!on_) return;
       e_.m_help_ne_.cancel();
       e_.m_help_cpu_.cancel();
-      e_.m_help_ready_.raise_to(last_);
-      e_.m_help_count_ = last_;
+      e_.m_help_ready_.raise_to(e_.m_help_count_);
       std::string ignored;
       (void)finish(ignored);
     }
-    void give(int32_t M) {
-      auto& e = e_;
-      std::vector<MetalHelper::Job> ne, cpu;
-      const size_t blocks = static_cast<size_t>(e.reading_blocks(M));
-      const bool fail = e.opts_.reading_helper_fail_after >= 0 && e.m_help_pieces_++ >= e.opts_.reading_helper_fail_after;
-      for (auto& h : e.m_help_) {
-        ne.push_back([&h, blocks](std::string& why) {
-          bool ok = true;
-          for (size_t i = 0; h.product && ok && i < blocks; ++i) ok = h.product->run(*h.ne_x->plane[i], *h.ne_z->plane[i], why);
-          return ok;
-        });
-        cpu.push_back([&e, &h, M, fail](std::string& why) {
-          if (h.cpu_rows == 0) return true;
-          if (fail) {
-            why = "a helper failed, as the test asked";
-            return false;
-          }
-          const int32_t t = e.opts_.reading_helper_tokens;
-          const size_t block = static_cast<size_t>(t);
-          bool ok = true;
-          for (int32_t i = 0; ok && i * t < M; ++i) {
-            const size_t n = static_cast<size_t>(i);
-            const uint16_t* x = h.product ? h.ne_x->plane[n]->data()
-                                          : static_cast<const uint16_t*>(e.m_help_any_x_buf_.host_ptr) + n * static_cast<size_t>(h.cols) * block;
-            ok = cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, h.cols, x,
-                                    h.product ? h.ne_x->plane[n]->stride() : block, std::min(t, M - i * t),
-                                    static_cast<float*>(e.m_help_cpu_z_buf_.host_ptr) + n * static_cast<size_t>(h.cpu_rows) * block,
-                                    block, kReadingHelperThreads, why);
-          }
-          return ok;
-        });
-      }
-      const uint64_t first = e.m_help_count_ + 1u;
-      last_ = e.m_help_count_ + ne.size();
-      given_ = true;
-      e.m_help_next_ = 0;
-      e.m_help_on_ = true;
-      e.m_help_ne_.give(e.m_help_ready_, first, std::move(ne));
-      e.m_help_cpu_.give(e.m_help_ready_, first, std::move(cpu));
-    }
-    // Before the burst is sent: did the walk come to every handout?
-    [[nodiscard]] bool complete(std::string& err) const {
-      if (!given_ || e_.m_help_next_ == e_.m_help_.size()) return true;
-      err = "the walk came to " + std::to_string(e_.m_help_next_) + " of " + std::to_string(e_.m_help_.size()) + " products it hands out";
-      return false;
-    }
     // After the burst: false, and why, if a helper failed.
     bool finish(std::string& err) {
-      given_ = false;
-      e_.m_help_on_ = false;
+      if (!on_) return true;
+      on_ = e_.m_help_on_ = false;
       const bool a = e_.m_help_ne_.finish(err);
       return e_.m_help_cpu_.finish(err) && a;
     }
 
    private:
     NemoChonkAqlEngine& e_;
-    uint64_t last_ = 0;
-    bool given_ = false;
+    bool on_;
   };
+
+  // Both helpers' parts of a handout for M tokens, once the GPU has come to `count`.
+  void post_reading_jobs(const Handout& h, int32_t M, uint64_t count) {
+    const int32_t t = opts_.reading_helper_tokens;
+    if (h.product) {
+      m_help_ne_.post(m_help_ready_, count, [&h, blocks = static_cast<size_t>(reading_blocks(M))](std::string& why) {
+        bool ok = true;
+        for (size_t i = 0; ok && i < blocks; ++i) ok = h.product->run(*h.ne_x->plane[i], *h.ne_z->plane[i], why);
+        return ok;
+      });
+    }
+    if (h.cpu_rows > 0) {
+      m_help_cpu_.post(m_help_ready_, count, [this, &h, M, t, fail = m_help_fail_](std::string& why) {
+        if (fail) {
+          why = "a helper failed, as the test asked";
+          return false;
+        }
+        const size_t block = static_cast<size_t>(t);
+        bool ok = true;
+        for (int32_t i = 0; ok && i * t < M; ++i) {
+          const size_t n = static_cast<size_t>(i);
+          const uint16_t* x = h.product ? h.ne_x->plane[n]->data()
+                                        : static_cast<const uint16_t*>(m_help_any_x_buf_.host_ptr) + n * static_cast<size_t>(h.cols) * block;
+          ok = cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, h.cols, x,
+                                  h.product ? h.ne_x->plane[n]->stride() : block, std::min(t, M - i * t),
+                                  static_cast<float*>(m_help_cpu_z_buf_.host_ptr) + n * static_cast<size_t>(h.cpu_rows) * block,
+                                  block, kReadingHelperThreads, why);
+        }
+        return ok;
+      });
+    }
+  }
 
   // The products of a handout with x. The GPU does its own part and `meanwhile`; y_of(matrix) says where a
   // matrix's result goes.
@@ -12938,7 +12928,7 @@ class NemoChonkAqlEngine {
                               : m_help_any_x_buf_.gpu_addr + i * static_cast<size_t>(K) * static_cast<size_t>(T) * sizeof(uint16_t);
     }
     const uint64_t sum_va = m_scratch_buf_.gpu_addr + sc_.help_sum_off, count = ++m_help_count_;
-    ++m_help_next_;
+    post_reading_jobs(h, M, count);
     if (!burst.push_args(*mk_.fitq2_plane_in, static_cast<uint32_t>(K / 128), bands, 1u, 512u, 1u, 1u, true, err,
                          x_f32_va, first.suh_va, x_planes, sum_va, M, K, in_stride, T) ||
         !burst.push_args(*mk_.fitq2_plane_sum, static_cast<uint32_t>(M), 1u, 1u, 32u, 1u, 1u, false, err,
@@ -13188,8 +13178,7 @@ class NemoChonkAqlEngine {
     catalyst_metal::MetalBurstBuilder burst(metal_dev_, /*side_by_side=*/fitq2_trunk_);
     if (!burst.begin(err)) return false;
     const bool helped = reading_helped(M) && !is_multi && !tree_mode && !record_gdp_trace;
-    ReadingRound round(*this);
-    if (helped) round.give(M);
+    ReadingRound round(*this, helped);
 
     auto emit_quant = [&](uint64_t x_va, uint64_t qs_va, uint64_t qd_va, int32_t m_rows, int32_t K) -> bool {
       return burst.push_args(*mk_.quant_x, static_cast<uint32_t>(m_rows), 1u, 1u, 256u, 1u, 1u, true, err,
@@ -13256,7 +13245,7 @@ class NemoChonkAqlEngine {
       bool routed_done = false;  // the experts have already walked, beside the attention's products
       if (db.is_gdp) {
         bool gdp_fused = false;
-        if (const Handout* h = next_handout(db.attn_k)) {
+        if (const Handout* h = handout_for(db.attn_k)) {
           const uint64_t x = sc_va(sc_.norm1_f32_off);
           routed_done = experts_beside_attention(db);
           if (!emit_handed_out(burst, *h, x, M, err,
@@ -13398,7 +13387,7 @@ class NemoChonkAqlEngine {
       } else {
         // DSA Sparse MQA-256 (FP16 or FWHT-128 TQ4, Split-K, FA2 Q-block, Tree Masks)
         bool dsa_fused = false;
-        if (const Handout* h = next_handout(db.attn_q)) {
+        if (const Handout* h = handout_for(db.attn_q)) {
           const uint64_t x = sc_va(sc_.norm1_f32_off);
           routed_done = experts_beside_attention(db);
           if (!emit_handed_out(burst, *h, x, M, err,
@@ -13667,7 +13656,7 @@ class NemoChonkAqlEngine {
 
       if (db.has_dense_ffn) {
         const int32_t H_ffn = db.ffn_up.rows;
-        if (!next_handout(db.ffn_up) && fitq2_trunk_ && fitq2_two_sided(db.ffn_up) && fitq2_two_sided(db.ffn_down)) {
+        if (!handout_for(db.ffn_up) && fitq2_trunk_ && fitq2_two_sided(db.ffn_up) && fitq2_two_sided(db.ffn_down)) {
           const uint64_t z = fitq2_out_va(0, M);
           if (!emit_fitq2_rotate_in(burst, db.ffn_up, sc_va(sc_.norm1_f32_off), 0, M, true, err) ||
               !emit_fitq2_pack(burst, db.ffn_up, 0, M, true, err) ||
@@ -13705,7 +13694,7 @@ class NemoChonkAqlEngine {
                                  M, arch_.n_experts, arch_.top_k, arch_.routed_scale,
                                  arch_.router_bias_in_score_space ? 1 : 0);
         };
-        if (routed_done && next_handout(db.ffn_up_shexp)) {
+        if (routed_done && handout_for(db.ffn_up_shexp)) {
           // Only the shared expert is left, and it is divided.
           if (!emit_metal_linear(burst, db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                                  sc_va(sc_.ffn_h_off), M, 0, err) ||
@@ -13796,7 +13785,7 @@ class NemoChonkAqlEngine {
       }
     }
 
-    if (!round.complete(err) || !burst.submit_and_wait(err) || (helped && !round.finish(err))) return false;
+    if (!burst.submit_and_wait(err) || !round.finish(err)) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
 
     const float* final_h_ptr = reinterpret_cast<const float*>(m_scratch_buf_.host_bytes() + sc_.norm1_f32_off);
@@ -14569,9 +14558,8 @@ class NemoChonkAqlEngine {
   static constexpr int32_t kReadingBlocks = 4;  // kNcmPlaneBlocks
   int32_t m_help_blocks_ = 1;
   size_t mtp_feed_rows_cap_ = 0;  // look-back rows written in one burst
-  std::deque<Handout> m_help_;  // in the order of the walk; empty: the GPU reads alone
-  size_t m_help_next_ = 0;
-  bool m_help_on_ = false;
+  std::deque<Handout> m_help_;  // empty: the GPU reads alone
+  bool m_help_on_ = false, m_help_fail_ = false;
   std::map<std::pair<int32_t, bool>, Handout::Shared> m_help_planes_;  // by height, inputs and results
   catalyst_metal::MetalUmaAlloc m_help_any_x_buf_{}, m_help_cpu_z_buf_{};
   catalyst_metal::MetalSharedEvent m_help_ready_;
