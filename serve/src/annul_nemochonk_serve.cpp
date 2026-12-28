@@ -95,7 +95,7 @@ struct CliOptions {
   int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
   double mtp_conf_stop{0.0};    // 0 = off; >0 = stop solo MTP rollout after d>=1 if max_q < threshold
   int32_t mtp_window{0};            // rows the drafter looks back on; 0 = the model's 2,048
-  int32_t warm_mtp_max_tokens{-1};  // tokens of the prompt it gets; -1 = its whole window
+  int32_t warm_mtp_max_tokens{-1};  // tokens of the prompt it gets; -1 = its whole window, on Metal 32
   int32_t writers_share_percent{0};  // part of the time for those who write while others read; 0 = one step a piece
   bool warm_mtp{true};
   bool elastic_kv{true};
@@ -158,7 +158,7 @@ void print_usage(const char* argv0) {
       << "  --lm-head-shortlist <auto|1b2b|2b|off>  2-bit split bit-plane lm_head shortlist mode (default: auto)\n"
       << "  --lm-head-shortlist-k <N> Shortlist stage-2 exact-gather candidate count (default: 1024)\n"
       << "  --mtp-window <N>          Tokens the MTP drafter looks back on (default: the model's 2048)\n"
-      << "  --warm-mtp-tokens <N>     Last tokens of the prompt the MTP drafter gets (default: its whole window)\n"
+      << "  --warm-mtp-tokens <N>     Last tokens of the prompt the MTP drafter gets (default: its whole window; on Metal 32)\n"
       << "  --no-warm-mtp             Skip warming MTP KV cache on prompt prefill\n"
       << "  --writers-share <percent>  Part of the time that belongs to callers who write while others read a prompt\n"
       << "                            (0..90; default: 0, one writing step after each piece)\n"
@@ -3901,7 +3901,9 @@ class NanoScheduler {
             }
           }
         }
-        writers_owed_ms_ -= ms_since(wrote_from);
+        // A step may cost more than was owed; no more than that one step is held against the writers.
+        const double step_ms = ms_since(wrote_from);
+        writers_owed_ms_ = std::max(-step_ms, writers_owed_ms_ - step_ms);
       }
 
       refresh_snapshot();

@@ -295,7 +295,7 @@ struct NemoChonkInitOptions {
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_slots = 1;
-  int32_t warm_mtp_max_tokens = -1;  // Prompt places whose look-back rows the MTP drafter gets; -1: its whole window
+  int32_t warm_mtp_max_tokens = -1;  // Prompt places whose look-back rows the MTP drafter gets; -1: see warm_mtp_tokens()
   int32_t mtp_window = 0;            // Rows a draft step may read, its own included; 0: the model's dsa_topk
   bool mtp_lookback = true;          // Keep the drafter's look-back filled; false when MTP never drafts
   bool elastic_kv = true;
@@ -547,8 +547,16 @@ class NemoChonkAqlEngine {
     if (auto* sl = slot_state(active_slot_)) sl->mtp_rows = MtpLookback{p, p};
   }
   // How many rows the next draft step of this slot can read besides its own.
+  // Whether many look-back rows are written in one pass. On Metal each still takes a pass of its own: there a prompt
+  // gives 32 of them unless more are asked for, and callers who write together, whom it never drafts for, none.
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  static constexpr bool kMtpRowsInOnePass = false;
+#else
+  static constexpr bool kMtpRowsInOnePass = true;
+#endif
   [[nodiscard]] int32_t warm_mtp_tokens() const noexcept {
-    return opts_.warm_mtp_max_tokens >= 0 ? opts_.warm_mtp_max_tokens : mtp_window();
+    if (opts_.warm_mtp_max_tokens >= 0) return opts_.warm_mtp_max_tokens;
+    return kMtpRowsInOnePass ? mtp_window() : std::min(32, mtp_window());
   }
   [[nodiscard]] int32_t mtp_window() const noexcept { return opts_.mtp_window > 0 ? opts_.mtp_window : arch_.dsa_topk; }
   [[nodiscard]] int32_t mtp_lookback_rows(int32_t slot) noexcept {
@@ -2583,7 +2591,7 @@ class NemoChonkAqlEngine {
     for (size_t i = 0; i < slot_ids.size(); ++i) {
       auto* sl = slot_state(slot_ids[i]);
       sl->mtp_rows.cut(sl->cur_pos - 1);
-      if (sl->cur_pos > 0) {
+      if (sl->cur_pos > 0 && (kMtpRowsInOnePass || B == 1)) {
         gather_mtp_rows(feed, slot_ids[i], sl->cur_pos, tokens.subspan(i, 1), nullptr, sl->trunk_last_h.data());
       }
     }

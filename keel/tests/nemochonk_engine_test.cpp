@@ -1829,12 +1829,17 @@ void test_accepted_words_leave_no_hole(
       assert(eng.forward_decode_slots(ids, toks, am, nullptr, err));
       for (int32_t sid : ids) seqs[static_cast<size_t>(sid)].push_back(toks[static_cast<size_t>(sid)]);
     }
-    worst = 0.0f;
-    for (int32_t sid : ids) {
-      eng.select_slot(sid);
-      worst = std::max(worst, same_as_whole(seqs[static_cast<size_t>(sid)], kSameGuess));
+    if constexpr (NemoChonkAqlEngine::kMtpRowsInOnePass) {
+      worst = 0.0f;
+      for (int32_t sid : ids) {
+        eng.select_slot(sid);
+        worst = std::max(worst, same_as_whole(seqs[static_cast<size_t>(sid)], kSameGuess));
+      }
+      std::printf("[PASS] several callers without drafts leave no hole (diff %.1e)\n", worst);
+    } else {  // nobody pays for rows no draft will read, and what is missing is not looked back on
+      for (int32_t sid : ids) assert(eng.mtp_lookback_rows(sid) == 0);
+      std::printf("[PASS] several callers without drafts write no rows, and the drafter knows it\n");
     }
-    std::printf("[PASS] several callers without drafts leave no hole (diff %.1e)\n", worst);
 
     // Several callers at depth 1, each keeping its own number of words.
     if (!eng.supports_batched_mtp()) {

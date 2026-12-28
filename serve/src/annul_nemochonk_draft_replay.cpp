@@ -50,7 +50,7 @@ float from_bf16(uint16_t b) {
   return f;
 }
 
-bool read_walk(const fs::path& path, int32_t keep_prompt, size_t D, Walk& w, std::string& err) {
+bool read_walk(const fs::path& path, int32_t keep_prompt, size_t& D, Walk& w, std::string& err) {
   kps::keel::solospec::SafetensorsView st{};
   if (!kps::keel::solospec::SafetensorsView::open(path.string(), st, err)) return false;
   const auto& meta = st.metadata();
@@ -58,10 +58,11 @@ bool read_walk(const fs::path& path, int32_t keep_prompt, size_t D, Walk& w, std
   const auto* h = st.find_tensor("h");
   const auto* ti = st.find_tensor("topk_ids");
   const auto* tp = st.find_tensor("topk_probs");
-  if (!meta.count("p0") || !ids || !h || !ti || !tp || static_cast<size_t>(h->shape[1]) != D) {
-    err = "not a recorded walk: " + path.string();
+  if (!meta.count("p0") || !ids || !h || !ti || !tp || (D != 0 && static_cast<size_t>(h->shape[1]) != D)) {
+    err = "not a recorded walk of one model with the others: " + path.string();
     return false;
   }
+  D = static_cast<size_t>(h->shape[1]);
   w.name = meta.at("prompt_id");
   w.p0 = std::stoi(meta.at("p0"));
   const int32_t h_file0 = std::stoi(meta.at("h0"));
@@ -73,7 +74,12 @@ bool read_walk(const fs::path& path, int32_t keep_prompt, size_t D, Walk& w, std
   w.top_p.resize(w.top_ids.size());
   std::memcpy(w.top_ids.data(), ti->data, w.top_ids.size() * 4);
   std::memcpy(w.top_p.data(), tp->data, w.top_p.size() * 4);
-  w.h0 = std::max(h_file0, w.p0 - 1 - keep_prompt);
+  w.h0 = std::max(0, w.p0 - 1 - keep_prompt);
+  if (h_file0 > w.h0) {
+    err = path.string() + " holds hidden states from token " + std::to_string(h_file0) + " on; these feeds need them from " +
+          std::to_string(w.h0) + " (record with a larger --h-window)";
+    return false;
+  }
   const auto* src = reinterpret_cast<const uint16_t*>(h->data) + static_cast<size_t>(w.h0 - h_file0) * D;
   const size_t n_prompt = static_cast<size_t>(w.p0 - 1 - w.h0) * D;
   w.h16.assign(src, src + n_prompt);
@@ -337,11 +343,28 @@ int main(int argc, char** argv) {
       for (const auto& c : split(a["--stops"])) settings.push_back({feed, std::clamp(std::stoi(d), 1, kMaxDepth), std::stod(c)});
     }
   }
+  std::vector<Walk> walks;
+  size_t D = 0;
+  int32_t longest = 0;
+  for (const auto& dir : split(a["--walks"])) {
+    std::vector<fs::path> files;
+    for (const auto& e : fs::directory_iterator(dir)) if (e.path().extension() == ".safetensors") files.push_back(e.path());
+    std::sort(files.begin(), files.end());
+    for (const auto& f : files) {
+      Walk w;
+      if (!read_walk(f, keep_prompt, D, w, err)) {
+        std::cerr << err << "\n";
+        return 1;
+      }
+      longest = std::max(longest, w.answers);
+      if (w.answers > 16) walks.push_back(std::move(w));
+    }
+  }
   NemoChonkAqlEngine engine;
   kps::keel::NemoChonkInitOptions o{};
   o.max_slots = std::stoi(a["--lanes"]);
   o.mtp_window = std::stoi(a["--window"]);
-  o.max_ctx = keep_prompt + 4096;
+  o.max_ctx = keep_prompt + longest + 16;
   o.max_batch = std::max(256, o.max_slots * NemoChonkAqlEngine::kMaxVerifyW);
   o.hsaco_path = a["--hsaco"];
   o.kv_quant = a["--kv-quant"] == "fp16" ? kps::keel::tq_kv::VellumKvQuantMode::FP16 : kps::keel::tq_kv::VellumKvQuantMode::TQ4;
@@ -351,22 +374,12 @@ int main(int argc, char** argv) {
     std::cerr << "engine did not open: " << err << "\n";
     return 1;
   }
-  std::vector<Walk> walks;
-  for (const auto& dir : split(a["--walks"])) {
-    std::vector<fs::path> files;
-    for (const auto& e : fs::directory_iterator(dir)) if (e.path().extension() == ".safetensors") files.push_back(e.path());
-    std::sort(files.begin(), files.end());
-    for (const auto& f : files) {
-      Walk w;
-      if (!read_walk(f, keep_prompt, static_cast<size_t>(engine.arch().dim), w, err)) {
-        std::cerr << err << "\n";
-        return 1;
-      }
-      if (w.answers > 16) walks.push_back(std::move(w));
-    }
+  if (!walks.empty() && static_cast<size_t>(engine.arch().dim) != D) {
+    std::cerr << "these walks were recorded with another model\n";
+    return 1;
   }
-  std::cerr << "[replay] " << walks.size() << " walks, draft words " << engine.mtp_draft_vocab_size() << "\n";
-  std::printf("what\tdrafter\tfeed\tdepth\tstop\twalk\twords_a_step\tdrafted_a_step\tsteps\twords\toutside");
+  std::cerr << "[replay] " << walks.size() << " walks, draft tokens " << engine.mtp_draft_vocab_size() << "\n";
+  std::printf("what\tdrafter\tfeed\tdepth\tstop\twalk\ttokens_a_step\tdrafted_a_step\tsteps\ttokens\toutside");
   for (int32_t d = 1; d <= kMaxDepth; ++d) std::printf("\td%d kept/overlap", d);
   std::printf("\n");
   Replay replay(engine, walks, std::stod(a["--min-p"]));
@@ -396,7 +409,7 @@ int main(int argc, char** argv) {
       std::snprintf(range, sizeof range, "low %.3f mid %.3f high %.3f", each.front(), each[each.size() / 2], each.back());
       print_tally("ALL", name, s, range, all);
       std::fflush(stdout);
-      std::fprintf(stderr, "[replay] %-8s feed %-7s depth %d stop %.2f: %.3f words a step (%s), %.2f drafted, prompt rows in %.1f ms\n",
+      std::fprintf(stderr, "[replay] %-8s feed %-7s depth %d stop %.2f: %.3f tokens a step (%s), %.2f drafted, prompt rows in %.1f ms\n",
                    name.c_str(), s.feed.name.c_str(), s.depth, s.stop, per(all.words, all.steps), range, per(all.drafted, all.steps), replay.open_ms());
     }
   }
