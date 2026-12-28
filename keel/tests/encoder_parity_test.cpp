@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <cmath>
@@ -31,10 +32,6 @@
 #include <string>
 #include <vector>
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
 
 using namespace kps::keel::encoder;
 
