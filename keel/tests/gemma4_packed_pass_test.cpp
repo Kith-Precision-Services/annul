@@ -23,7 +23,7 @@ void test_no_row_reaches_another() {
   const std::vector<PackRowShape> rows{{1, 0}, {5, 2}, {7, 6}, {3, 0}, {64, 63}, {2, 1}};
   for (const int32_t window : {1, 4, 512}) {
     const PackPlan p = plan_pack(rows, window);
-    assert(p.words == 82 && p.tail_words == 1 + 3 + 1 + 3 + 1 + 1);
+    assert(p.words == 5 * 16 + 64 && p.tail_words == 6 * 16);  // every row fills its last tile
     size_t w = 0u, t = 0u;
     uint32_t base = 0u;
     for (size_t r = 0u; r < rows.size(); ++r) {
@@ -42,7 +42,10 @@ void test_no_row_reaches_another() {
           ++t;
         }
       }
-      base = end;
+      // Up to the next tile lie words that read nothing.
+      for (; w % 16u != 0u; ++w) assert(p.both_ways[w].first == p.both_ways[w].end && p.window[w].first == p.window[w].end);
+      for (; t % 16u != 0u; ++t) assert(p.tail_full[t].first == p.tail_full[t].end && p.tail_window[t].first == p.tail_window[t].end);
+      base = static_cast<uint32_t>(w);
     }
     assert(w == p.pos.size() && w == p.both_ways.size() && w == p.window.size());
     assert(t == p.tail_pos.size() && t == p.tail_full.size() && t == p.tail_window.size());
@@ -195,6 +198,17 @@ void test_a_pass_that_throws_leaves_no_one_waiting() {
   std::printf("[PASS] test_a_pass_that_throws_leaves_no_one_waiting\n");
 }
 
+// The width that attention in tiles needs: by the tiles touched, not by the words read.
+void test_widest_group() {
+  const std::vector<KvSpan> spans = {{0u, 5u}, {3u, 16u}, {15u, 17u}, {15u, 17u}, {100u, 300u}, {40u, 41u}, {7u, 8u}};
+  assert(widest_group(std::span(spans).first(2u), 2u) == 1u);   // words 0..15
+  assert(widest_group(std::span(spans).first(4u), 2u) == 2u);   // words 15 and 16 lie in two tiles
+  assert(widest_group(spans, 2u) == 17u);                       // from word 40 (tile 2) to 299 (tile 18)
+  assert(widest_group(std::span(spans).last(1u), 2u) == 1u);    // a last group that is not full
+  assert(widest_group(std::span(spans).first(4u), 1u) == 2u && widest_group({}, 2u) == 0u);
+  std::printf("[PASS] test_widest_group\n");
+}
+
 // Prepared words of all callers together stay within the budget; a share larger than it goes alone.
 void test_prepared_words_are_bounded() {
   WordBudget budget;
@@ -293,6 +307,7 @@ int main() {
   test_waiting_callers_share_the_next_pass();
   test_callers_that_return_stay_together();
   test_the_oldest_always_rides();
+  test_widest_group();
   test_a_pass_that_throws_leaves_no_one_waiting();
   test_prepared_words_are_bounded();
   test_the_oldest_call_prepares_first();

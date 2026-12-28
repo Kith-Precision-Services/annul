@@ -5363,12 +5363,12 @@ class Gemma4Engine {
     PackTicket(const Gemma4RowRequest& request, PromptPlan&& p, SlotState* slot,
                const bool* flag, const std::function<bool()>* cb)
         : rq(request), plan(std::move(p)), keep(slot), cancel_flag(flag), cancel_cb(cb),
-          words(static_cast<int32_t>(request.n_tokens)) {}
+          n(static_cast<int32_t>(request.n_tokens)), words(whole_tiles(n)) {}
     [[nodiscard]] bool cancelled() const {
       return (cancel_flag && *cancel_flag) || (cancel_cb && *cancel_cb && (*cancel_cb)());
     }
     [[nodiscard]] int32_t tail_start() const noexcept {
-      return plan.use_span ? static_cast<int32_t>(plan.options_start) : words - 1;
+      return plan.use_span ? static_cast<int32_t>(plan.options_start) : n - 1;
     }
 
     const Gemma4RowRequest rq;
@@ -5376,7 +5376,8 @@ class Gemma4Engine {
     SlotState* keep = nullptr;  // this row's KV is left in the slot, so that it can be continued
     const bool* cancel_flag = nullptr;
     const std::function<bool()>* cancel_cb = nullptr;
-    int32_t words = 0;
+    int32_t n = 0;      // tokens
+    int32_t words = 0;  // room in a pass: tokens up to a whole tile, the rest is zeros that nobody reads
     bool done = false;
 
     std::unique_ptr<PackHost> host;
@@ -5415,7 +5416,7 @@ class Gemma4Engine {
         ok = i < first_shared && eg.version != 3 && eg.gpu_site_idx >= 0 && gpu_rt_.has_engram_gate();
       }
     }
-    return ok ? std::min(opts_.packed_pass_words, opts_.max_full_ctx * 64) : 0;
+    return ok ? whole_tiles(std::min(opts_.packed_pass_words, opts_.max_full_ctx * 64)) : 0;
   }
 
   void free_pass_buffers() noexcept {
@@ -5507,31 +5508,35 @@ class Gemma4Engine {
 
   // Everything the host does for a row, on its caller's thread and without the device.
   bool prepare_ticket(PackTicket& t, std::string& err) {
-    const size_t n = t.rq.n_tokens;
-    auto room = [](std::vector<float>& v, size_t need) {
-      if (v.size() < need) v.resize(need);
+    const auto n = static_cast<size_t>(t.n), words = static_cast<size_t>(t.words);
+    // `sets` times `words` rows of `width` numbers; those behind the prompt are zeros.
+    auto room = [&](std::vector<float>& v, size_t sets, size_t width) {
+      if (v.size() < sets * words * width) v.resize(sets * words * width);
+      for (size_t i = 0u; i < sets; ++i) {
+        std::fill_n(v.data() + (i * words + n) * width, (words - n) * width, 0.0f);
+      }
       return v.data();
     };
     t.host = take_pack_host();
-    float* h = room(t.host->h, n * static_cast<size_t>(arch_.hidden_size));
+    float* h = room(t.host->h, 1u, static_cast<size_t>(arch_.hidden_size));
     float* ple = arch_.ple_dim > 0
-                     ? room(t.host->ple_tok, n * static_cast<size_t>(arch_.num_hidden_layers) *
-                                                 static_cast<size_t>(arch_.ple_dim))
+                     ? room(t.host->ple_tok, 1u, static_cast<size_t>(arch_.num_hidden_layers) *
+                                                      static_cast<size_t>(arch_.ple_dim))
                      : nullptr;
-    if (!gather_inputs(t.rq.token_ids, t.plan.mm_ptr.data(), t.words, t.plan.xval_ptr(), 0u, h, ple,
+    if (!gather_inputs(t.rq.token_ids, t.plan.mm_ptr.data(), t.n, t.plan.xval_ptr(), 0u, h, ple,
                        err)) {
       return false;
     }
     if (num_engram_sites_ == 0) return true;
     const std::vector<uint32_t> history(t.rq.token_ids, t.rq.token_ids + n);
     std::vector<EngramTriple> triples;
-    build_slot_engram_triples(history, 0, t.words, triples);
-    float* e = room(t.host->engram, static_cast<size_t>(num_engram_sites_) * n * kEngramDim);
+    build_slot_engram_triples(history, 0, t.n, triples);
+    float* e = room(t.host->engram, static_cast<size_t>(num_engram_sites_), kEngramDim);
     for (int32_t i = 0; i < arch_.first_kv_shared_layer(); ++i) {
       const auto& eg = layers_[static_cast<size_t>(i)].engram;
       if (eg.active &&
-          !gather_engram_embeddings_host(triples.data(), t.words, eg,
-                                         e + static_cast<size_t>(eg.gpu_site_idx) * n * kEngramDim,
+          !gather_engram_embeddings_host(triples.data(), t.n, eg,
+                                         e + static_cast<size_t>(eg.gpu_site_idx) * words * kEngramDim,
                                          err)) {
         return false;
       }
@@ -5635,7 +5640,7 @@ class Gemma4Engine {
     bool in_b = false;
     uint32_t b_ops = 0u;
     std::vector<PackRowShape> shapes;
-    for (const PackTicket* t : rows) shapes.push_back({t->words, t->tail_start()});
+    for (const PackTicket* t : rows) shapes.push_back({t->n, t->tail_start()});
     const PackPlan plan = plan_pack(shapes, arch_.sliding_window);
 
     const int32_t W = plan.words;
@@ -5660,7 +5665,7 @@ class Gemma4Engine {
     // The part of each row that lies in [m0, m0 + m): fn(row, first word in the row, words, first word in the stretch).
     auto rows_in = [&](const std::vector<int32_t>& base, bool tails, int32_t m0, int32_t m, auto&& fn) {
       for (size_t r = 0u; r < rows.size(); ++r) {
-        const int32_t len = tails ? rows[r]->words - rows[r]->tail_start() : rows[r]->words;
+        const int32_t len = tails ? rows[r]->n - rows[r]->tail_start() : rows[r]->words;
         const int32_t lo = std::max(m0, base[r]);
         const int32_t hi = std::min(m0 + m, base[r] + len);
         if (lo < hi) fn(*rows[r], lo - base[r], hi - lo, lo - m0);
@@ -5788,7 +5793,7 @@ class Gemma4Engine {
           (!lw.engram.active || stretches(W, [&](int32_t m0, int32_t m) {
              std::vector<HostPiece> e;
              rows_in(plan.base, false, m0, m, [&](PackTicket& t, int32_t from, int32_t n, int32_t to) {
-               const size_t row = static_cast<size_t>(lw.engram.gpu_site_idx) * t.rq.n_tokens +
+               const size_t row = static_cast<size_t>(lw.engram.gpu_site_idx) * static_cast<size_t>(t.words) +
                                   static_cast<size_t>(from);
                e.push_back({t.host->engram.data() + row * kEngramDim,
                             static_cast<size_t>(to) * kEngramDim * sizeof(float),
@@ -5854,7 +5859,7 @@ class Gemma4Engine {
       }
     }
     for (PackTicket* t : rows) {
-      t->tail_h.resize(static_cast<size_t>(t->words - t->tail_start()) *
+      t->tail_h.resize(static_cast<size_t>(t->n - t->tail_start()) *
                        static_cast<size_t>(arch_.hidden_size));
     }
     if (!stretches(T, [&](int32_t m0, int32_t m) {
@@ -5876,7 +5881,7 @@ class Gemma4Engine {
 
     // Rows that will be continued leave their KV in their slot, in the slot's own ring order.
     for (size_t r = 0u; r < rows.size(); ++r) {
-      if (rows[r]->keep && !copy_row_kv(*rows[r]->keep, plan.base[r], rows[r]->words, slide_word,
+      if (rows[r]->keep && !copy_row_kv(*rows[r]->keep, plan.base[r], rows[r]->n, slide_word,
                                         full_word, in_b, b_ops, err)) {
         return false;
       }

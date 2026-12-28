@@ -29,6 +29,10 @@ struct KvSpan {
 };
 static_assert(sizeof(KvSpan) == 8u);
 
+// Every prompt starts on a tile of 16 words, so that attention cuts it into the same tiles, and adds
+// up in the same order, whoever else rides in the pass.
+[[nodiscard]] constexpr int32_t whole_tiles(int32_t words) noexcept { return (words + 15) / 16 * 16; }
+
 struct PackRowShape {
   int32_t n_tokens = 0;
   int32_t tail_start = 0;  // first word that runs through the upper layers
@@ -68,8 +72,13 @@ struct PackPlan {
         p.tail_window.push_back({near, own_end});
       }
     }
-    p.words += r.n_tokens;
-    p.tail_words += r.n_tokens - r.tail_start;
+    // Behind the prompt, up to its last tile: words that read nothing and that nobody reads.
+    p.words += whole_tiles(r.n_tokens);
+    p.tail_words += whole_tiles(r.n_tokens - r.tail_start);
+    p.pos.resize(static_cast<size_t>(p.words), 0);
+    p.tail_pos.resize(static_cast<size_t>(p.tail_words), 0);
+    for (auto* spans : {&p.both_ways, &p.window}) spans->resize(static_cast<size_t>(p.words));
+    for (auto* spans : {&p.tail_full, &p.tail_window}) spans->resize(static_cast<size_t>(p.tail_words));
   }
   return p;
 }
