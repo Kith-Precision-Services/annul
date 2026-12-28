@@ -27,50 +27,11 @@
 
 #ifdef ANNUL_WIDE_SIGNED_SCOPE
 #include "kps/serve/vellum_hop_identity.hpp"
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
-#include <poll.h>
-#endif
-
-#ifdef ANNUL_WIDE_HTTP_LAB
 #include <iomanip>
+#include <openssl/evp.h>
 #include <sstream>
-namespace kps::serve::borrowed {
-struct WideSeatProps {
-  int32_t n_ctx{0};
-  int32_t n_vocab{0};
-  std::string model_path;
-  std::string chat_template;
-  std::string chat_template_sha256;
-  bool speculative{false};
-  std::function<std::vector<int32_t>(std::string_view, bool)> tokenize;
-};
-void set_wide_seat_props(WideSeatProps props);
-struct WideTurnExtras {
-  bool ignore_eos{false};
-  bool raw_completion{false};
-  std::string raw_prompt;
-  std::string reasoning_content;
-  std::function<bool(std::string_view)> emit_reasoning{};
-  uint64_t draft_n{0};
-  uint64_t draft_n_accepted{0};
-  double decode_seconds{0.0};
-};
-const WideTurnExtras& current_wide_turn_extras() noexcept;
-void record_wide_turn_timings(uint64_t draft_n, uint64_t draft_n_accepted,
-                              double decode_seconds,
-                              std::string_view reasoning_content = {});
-}  // namespace kps::serve::borrowed
 #endif
-
-#include <stdexcept>
-namespace kps::serve::borrowed {
-struct WideHttpStatusError : std::runtime_error {
-  int http_status;
-  WideHttpStatusError(int status, const std::string& msg)
-      : std::runtime_error(msg), http_status(status) {}
-};
-}  // namespace kps::serve::borrowed
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -290,12 +251,6 @@ void read_frame_into(FILE* in, Header h, Kind expected, std::size_t limit, std::
 
 inline constexpr uint32_t kTapeErrorKind = 31u;
 
-struct WideTapeError : std::runtime_error {
-  int32_t http_status;
-  WideTapeError(int32_t status, const std::string& msg)
-      : std::runtime_error(msg), http_status(status) {}
-};
-
 inline std::pair<int32_t, std::string> read_tape_error_payload(FILE* in, Header h) {
   std::vector<uint8_t> raw(h.count);
   require(raw.empty() || std::fread(raw.data(), 1, raw.size(), in) == raw.size(),
@@ -313,11 +268,7 @@ inline std::pair<int32_t, std::string> read_tape_error_payload(FILE* in, Header 
 }
 
 [[noreturn]] inline void throw_wide_status_error(int32_t status, const std::string& msg) {
-#ifdef ANNUL_WIDE_HTTP_LAB
   throw kps::serve::borrowed::WideHttpStatusError(status, msg);
-#else
-  throw WideTapeError(status, msg);
-#endif
 }
 
 template <class T>
@@ -382,9 +333,8 @@ inline MiniWideToolResult generate_turn(
   require(ctx.ink_vocab && ctx.ink_vocab->base.pieces.size() == count,
           "Inkling constraint vocabulary mismatch");
 
-#ifdef ANNUL_WIDE_HTTP_LAB
   {
-    const auto& http_extras = kps::serve::borrowed::current_wide_turn_extras();
+    const auto& http_extras = kps::serve::borrowed::wide_turn_extras();
     if (!extras.ignore_eos && !extras.raw_completion) {
       extras.ignore_eos = http_extras.ignore_eos;
       extras.raw_completion = http_extras.raw_completion;
@@ -392,7 +342,6 @@ inline MiniWideToolResult generate_turn(
     }
     if (!extras.emit_reasoning) extras.emit_reasoning = http_extras.emit_reasoning;
   }
-#endif
 
   const bool raw_completion = extras.raw_completion;
   const bool ignore_eos = extras.ignore_eos;
@@ -411,6 +360,7 @@ inline MiniWideToolResult generate_turn(
     VellumPromptOptions prompt_opts;
     prompt_opts.model_identity = input.model_identity;
     prompt_opts.reasoning_effort = input.reasoning_effort;
+    prompt_opts.numeric_reasoning_effort = input.numeric_reasoning_effort;
     prompt =
         render_vellum_oaicompat_prompt(input.messages_json, input.tools_json, prompt_opts);
   }
@@ -1214,16 +1164,13 @@ inline MiniWideToolResult generate_turn(
         }
         if (stopping || step + 1 == input.draw_limit) {
           const auto elapsed = std::chrono::duration<double>(clock::now() - prompt_sent).count();
-#ifdef ANNUL_WIDE_HTTP_LAB
           const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
           kps::serve::borrowed::record_wide_turn_timings(
               proposed, acc_total, (elapsed > prefill_s) ? (elapsed - prefill_s) : 0.0);
-#endif
           release(scoped_request && park_cache);
           return {{}, ids.size(), step + 1, prefill_s, elapsed, cached, {},
                   raw_completion_text, stopping ? "stop" : "length"};
         }
-        require(step + 1 < input.draw_limit, "model did not complete within the draw limit");
         if (matched) {
           ++accepted;
           ++row_index;
@@ -1241,13 +1188,11 @@ inline MiniWideToolResult generate_turn(
             if (extras.reasoning_out) *extras.reasoning_out = parser.reasoning_content();
             const auto first_tool_s =
                 std::chrono::duration<double>(clock::now() - prompt_sent).count();
-#ifdef ANNUL_WIDE_HTTP_LAB
             const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
             kps::serve::borrowed::record_wide_turn_timings(
                 proposed, acc_total,
                 (first_tool_s > prefill_s) ? (first_tool_s - prefill_s) : 0.0,
                 parser.reasoning_content());
-#endif
             release(scoped_request && park_cache);
             std::cerr << "WIDE_REAL_TOOL_PASS name=" << call.name << " request_id=" << request_id
                       << " prompt_tokens=" << ids.size() << " sampled_tokens=" << step + 1
@@ -1260,43 +1205,42 @@ inline MiniWideToolResult generate_turn(
                         << " sample_ms=" << sample_time.total.count() << '\n';
             }
             return {call.arguments_json, ids.size(), step + 1, prefill_s, first_tool_s, cached,
-                    call.name};
+                    call.name, parser.content()};
           }
         }
 
-        if (!tool_required) {
-          if (stopping || step + 1 == input.draw_limit) {
-            require(parser.finish(!stopping), "Inkling stream parser failed at turn end");
-            if (parser.content().empty() && !input.reasoning_effort.empty()) {
-              std::cerr << "WIDE_NO_VISIBLE_END request_id=" << request_id
-                        << " sampled=" << step + 1
-                        << " reasoning_bytes=" << parser.reasoning_content().size()
-                        << " ended=" << stopping << '\n';
-            }
-            require(parser.tool_calls().empty() &&
-                        (!stopping || !parser.content().empty() ||
-                         !parser.reasoning_content().empty()),
-                    "model stopped without a visible text completion");
-            emit_reasoning_delta(parser.take_reasoning_delta());
-            emit_delta(parser.take_content_delta());
-            if (extras.reasoning_out) *extras.reasoning_out = parser.reasoning_content();
-            const auto elapsed = std::chrono::duration<double>(clock::now() - prompt_sent).count();
-#ifdef ANNUL_WIDE_HTTP_LAB
-            const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
-            kps::serve::borrowed::record_wide_turn_timings(
-                proposed, acc_total, (elapsed > prefill_s) ? (elapsed - prefill_s) : 0.0,
-                parser.reasoning_content());
-#endif
-            if (DecodeTime::enabled()) {
-              std::fprintf(stderr, "WIDE_TEXT_DRAFT request_id=%llu proposed=%zu accepted=%zu fold=%llu\n",
-                           static_cast<unsigned long long>(request_id), proposed,
-                           accepted + std::size_t(matched),
-                           static_cast<unsigned long long>(token_fold));
-            }
-            release(scoped_request && park_cache);
-            return {{}, ids.size(), step + 1, prefill_s, elapsed, cached, {},
-                    parser.content(), stopping ? "stop" : "length"};
+        if (tool_required) require(!eog, "model stopped before a valid tool call");
+        if (stopping || step + 1 == input.draw_limit) {
+          require(parser.finish(!stopping), "Inkling stream parser failed at turn end");
+          if (parser.content().empty() && !input.reasoning_effort.empty()) {
+            std::cerr << "WIDE_NO_VISIBLE_END request_id=" << request_id
+                      << " sampled=" << step + 1
+                      << " reasoning_bytes=" << parser.reasoning_content().size()
+                      << " ended=" << stopping << '\n';
           }
+          require(parser.tool_calls().empty() &&
+                      (!stopping || !parser.content().empty() ||
+                       !parser.reasoning_content().empty()),
+                  "model stopped without a visible text completion");
+          emit_reasoning_delta(parser.take_reasoning_delta());
+          emit_delta(parser.take_content_delta());
+          if (extras.reasoning_out) *extras.reasoning_out = parser.reasoning_content();
+          const auto elapsed = std::chrono::duration<double>(clock::now() - prompt_sent).count();
+          const uint64_t acc_total = accepted + static_cast<uint64_t>(matched ? 1u : 0u);
+          kps::serve::borrowed::record_wide_turn_timings(
+              proposed, acc_total, (elapsed > prefill_s) ? (elapsed - prefill_s) : 0.0,
+              parser.reasoning_content());
+          if (DecodeTime::enabled()) {
+            std::fprintf(stderr, "WIDE_TEXT_DRAFT request_id=%llu proposed=%zu accepted=%zu fold=%llu\n",
+                         static_cast<unsigned long long>(request_id), proposed,
+                         accepted + std::size_t(matched),
+                         static_cast<unsigned long long>(token_fold));
+          }
+          release(scoped_request && park_cache);
+          return {{}, ids.size(), step + 1, prefill_s, elapsed, cached, {},
+                  parser.content(), stopping ? "stop" : "length"};
+        }
+        if (!tool_required) {
           if (parser.tool_calls().empty()) {
             emit_reasoning_delta(parser.take_reasoning_delta());
           }
@@ -1306,8 +1250,6 @@ inline MiniWideToolResult generate_turn(
           }
         }
 
-        if (tool_required) require(!eog, "model stopped before a valid tool call");
-        require(step + 1 < input.draw_limit, "model did not complete within the draw limit");
         if (matched) {
           ++accepted;
           ++row_index;
@@ -1488,12 +1430,8 @@ inline MiniWideToolResult generate_turn(
       write(ctx.output, direct ? Kind::plain_token : Kind::token, &id, 1, request_id);
     }
     throw std::runtime_error("model did not produce a valid tool within the draw limit");
-  } catch (const WideTapeError&) {
-    throw;
-#ifdef ANNUL_WIDE_HTTP_LAB
   } catch (const kps::serve::borrowed::WideHttpStatusError&) {
     throw;
-#endif
   } catch (...) {
     if (reply_due) {
       release();
@@ -1506,43 +1444,6 @@ inline MiniWideToolResult generate_turn(
   }
 }
 
-#ifdef ANNUL_WIDE_SIGNED_SCOPE
-inline std::shared_ptr<kps::serve::VellumHopVerifier> load_hop_verifier_from_fd(
-    std::string audience, std::string kid, int fd) {
-  require(fd >= 3, "invalid inherited signed descriptor");
-  struct CredentialGuard {
-    int fd;
-    std::array<unsigned char, 129> bytes{};
-    ~CredentialGuard() {
-      OPENSSL_cleanse(bytes.data(), bytes.size());
-      ::close(fd);
-    }
-  } guard{fd};
-
-  std::size_t used = 0;
-  while (used < guard.bytes.size()) {
-    pollfd pending{guard.fd, POLLIN, 0};
-    if (::poll(&pending, 1, 1000) <= 0) break;
-    const auto n = ::read(guard.fd, guard.bytes.data() + used, guard.bytes.size() - used);
-    if (n == 0 && used >= 32 && used <= 128) {
-      std::vector<kps::serve::VellumHopKey> keys;
-      keys.reserve(1);
-      keys.push_back({std::move(kid), {guard.bytes.data(), guard.bytes.data() + used}});
-      try {
-        return std::make_shared<kps::serve::VellumHopVerifier>(std::move(audience),
-                                                               std::move(keys));
-      } catch (...) {
-        for (auto& key : keys) OPENSSL_cleanse(key.secret.data(), key.secret.size());
-        throw;
-      }
-    }
-    if (n <= 0) break;
-    used += static_cast<std::size_t>(n);
-  }
-  throw std::invalid_argument("signed credential descriptor must supply 32..128 bytes and close");
-}
-#endif
-
 }  // namespace kps::serve::vellum_peer
 
 #ifndef ANNUL_VELLUM_PEER_NO_MAIN
@@ -1550,45 +1451,22 @@ int main(int argc, char** argv) try {
   if (kps::keel::said_version(argc, argv, "annul_vellum_peer")) return 0;
   using namespace kps::serve::vellum_peer;
 
-  const bool multi = argc == 6 && std::string_view(argv[3]) == "--http-two";
-  const bool dual_cache = argc == 7 && std::string_view(argv[3]) == "--http-cache-two";
-  const bool shared_slot_cache =
-      argc == 7 && std::string_view(argv[3]) == "--http-cache-shared-slot";
-  const bool cache = dual_cache || shared_slot_cache ||
-                     (argc == 7 && std::string_view(argv[3]) == "--http-cache");
   const bool managed = (argc == 10 || argc == 11) && std::string_view(argv[3]) == "--http-managed";
+  require(argc == 3 || argc == 4 || managed,
+          "usage: annul_vellum_peer MODEL.gguf TEMPLATE.jinja "
+          "[FIXTURE.json | --http-managed PORT MODEL AUD KID FD LANES [BIND_HOST]]");
   MappedVerifyRows mapped(false);
   require(!mapped || managed, "mapped verify rows require managed mode");
-  const bool signed_cache =
-      managed || ((argc == 9 || argc == 10) && std::string_view(argv[3]) == "--http-signed-cache");
 
-  unsigned signed_lanes = 1;
-  if (signed_cache && argc >= 10) {
+  unsigned lanes = 1;
+  if (managed) {
     const std::string count_text = argv[9];
     std::size_t end = 0;
     const auto value = std::stoul(count_text, &end);
-    const std::string_view model_arg = (managed && argc >= 6) ? std::string_view(argv[5]) : std::string_view{};
-    const bool is_inkwell_model =
-        model_arg.starts_with("inkwell-");
-    const auto limit =
-        managed ? (is_inkwell_model ? managed_lane_ceiling : managed_lane_limit()) : 3u;
-    require(end == count_text.size() && value >= 1u && value <= limit,
-            "invalid signed wide lane count");
-    signed_lanes = static_cast<unsigned>(value);
+    const auto limit = std::string_view(argv[5]).starts_with("inkwell-") ? managed_lane_ceiling : managed_lane_limit();
+    require(end == count_text.size() && value >= 1u && value <= limit, "invalid wide lane count");
+    lanes = static_cast<unsigned>(value);
   }
-  const auto lanes = signed_cache ? signed_lanes : (multi || dual_cache ? 2u : 1u);
-#ifndef ANNUL_WIDE_SIGNED_SCOPE
-  require(!signed_cache, "signed wide mode was not built");
-#endif
-  const bool http =
-      signed_cache || cache || multi || (argc == 5 && std::string_view(argv[3]) == "--http-once");
-  require(argc == 3 || argc == 4 || http,
-          "usage: annul_vellum_peer MODEL.gguf TEMPLATE.jinja "
-          "[FIXTURE.json | --http-once PORT | --http-two PORT LIMIT | "
-          "--http-managed PORT MODEL AUD KID FD LANES [BIND_HOST]]");
-#ifndef ANNUL_WIDE_HTTP_LAB
-  require(!http, "HTTP mode was not built");
-#endif
 
   auto output = binary_output();
 
@@ -1637,85 +1515,56 @@ int main(int argc, char** argv) try {
   WidePrefixCohort multi_prefix_cohort;
   const char* pair_flag = std::getenv("ANNUL_WIDE_MIXA_PAIRED_GPU_PREFILL");
   const bool run_prefix_pair =
-      managed && signed_cache && lanes >= 2 && pair_flag && std::string_view(pair_flag) == "on";
+      managed && lanes >= 2 && pair_flag && std::string_view(pair_flag) == "on";
   MixedTurns turns;
   const bool ready_prefix = ready_prefix_requested();
   const bool mixed_gpu_frame = mixed_gpu_frame_requested();
   require(!(ready_prefix && mixed_gpu_frame),
           "ready prefix and mixed GPU frame are mutually exclusive");
-  require(!ready_prefix || (managed && signed_cache && lanes == 2),
-          "ready prefix requires signed managed two-lane mode");
-  require(!mixed_gpu_frame || (managed && signed_cache && lanes >= 1 && lanes <= managed_lane_ceiling),
-          "mixed GPU frame requires signed managed multi-lane mode");
+  require(!ready_prefix || (managed && lanes == 2), "ready prefix requires managed two-lane mode");
+  require(!mixed_gpu_frame || managed, "mixed GPU frame requires managed mode");
 
   std::size_t prompt_budget = 0;
   int draw_budget = tool_draw_limit;
-  if (signed_cache) {
-    const unsigned expected_words =
-        managed ? ((ready_prefix || mixed_gpu_frame) ? 4u : 3u) : (signed_lanes > 1 ? 2u : 1u);
+  if (managed) {
+    const unsigned expected_words = (ready_prefix || mixed_gpu_frame) ? 4u : 3u;
     const auto ready = read_frame_from<int32_t>(stdin, read_header_from(stdin), Kind::ready,
                                                 expected_words);
-    require(ready.size() == expected_words && ready.front() > 1 &&
-                (expected_words == 1 || ready[1] == static_cast<int32_t>(signed_lanes)),
+    require(ready.size() == expected_words && ready.front() > 1 && ready[1] == static_cast<int32_t>(lanes),
             "missing matching admitted wide prompt budget and lanes");
-    if (managed) {
-      require(ready[2] > 0 && ready[2] <= managed_draw_limit_max, "invalid executor draw budget");
-      require(!ready_prefix || ready[3] == ready_prefix_version,
-              "executor ready prefix capability mismatch");
-      require(!mixed_gpu_frame || ready[3] == mixed_gpu_frame_version,
-              "executor mixed GPU frame capability mismatch");
-      draw_budget = ready[2];
-    }
+    require(ready[2] > 0 && ready[2] <= managed_draw_limit_max, "invalid executor draw budget");
+    require(!ready_prefix || ready[3] == ready_prefix_version,
+            "executor ready prefix capability mismatch");
+    require(!mixed_gpu_frame || ready[3] == mixed_gpu_frame_version,
+            "executor mixed GPU frame capability mismatch");
+    draw_budget = ready[2];
     prompt_budget = static_cast<std::size_t>(ready.front());
     std::cerr << "WIDE_ADMITTED_PROMPT_BUDGET tokens=" << prompt_budget << '\n';
   } else {
     (void)read_frame_from<uint8_t>(stdin, read_header_from(stdin), Kind::ready, 0);
   }
 
-#ifdef ANNUL_WIDE_HTTP_LAB
-  if (http) {
+  if (managed) {
     const std::string port_text = argv[4];
     std::size_t end = 0;
     const auto port = std::stoul(port_text, &end);
-    require(end == port_text.size() && port > 0 && port <= 65535, "invalid loopback port");
-    unsigned limit = managed ? 0 : 1;
-    if (!managed && (multi || cache || signed_cache)) {
-      const std::string count_text = argv[5];
-      const auto value = std::stoul(count_text, &end);
-      require(end == count_text.size() && value >= 2 && value <= 8, "invalid request limit");
-      limit = static_cast<unsigned>(value);
-    }
-    std::string capability;
-    if (cache) {
-      std::ifstream file(argv[6], std::ios::binary);
-      std::array<char, 129> bytes{};
-      file.read(bytes.data(), bytes.size());
-      const auto size = (dual_cache || shared_slot_cache) ? 128 : 64;
-      require(file.eof() && file.gcount() == size, "invalid cache capability file");
-      capability.assign(bytes.data(), size);
-      require(size == 64 || std::string_view(capability).substr(0, 64) !=
-                                std::string_view(capability).substr(64),
-              "cache scopes must be distinct");
-      require(capability.find_first_not_of("0123456789abcdef") == std::string::npos,
-              "invalid cache capability encoding");
-    }
+    require(end == port_text.size() && port > 0 && port <= 65535, "invalid port");
+    const std::string fd_text = argv[8];
+    const auto fd = std::stoul(fd_text, &end);
+    require(end == fd_text.size() && fd >= 3 &&
+                fd <= static_cast<unsigned long>(std::numeric_limits<int>::max()),
+            "invalid inherited key descriptor");
     std::shared_ptr<kps::serve::VellumHopVerifier> signed_scope;
 #ifdef ANNUL_WIDE_SIGNED_SCOPE
-    if (signed_cache) {
-      const std::string fd_text = argv[8];
-      const auto fd = std::stoul(fd_text, &end);
-      require(end == fd_text.size() && fd >= 3 &&
-                  fd <= static_cast<unsigned long>(std::numeric_limits<int>::max()),
-              "invalid inherited signed descriptor");
-      signed_scope = load_hop_verifier_from_fd(argv[6], argv[7], static_cast<int>(fd));
-    }
+    signed_scope = kps::serve::VellumHopVerifier::from_key_fd(argv[6], argv[7], static_cast<int>(fd));
+#else
+    ::close(static_cast<int>(fd));  // this build checks no seals, so it does not read the key either
 #endif
     std::atomic_size_t seed_cut{};
     const auto* match_cut = std::getenv("ANNUL_WIDE_CACHE_MATCH_PREFILL_CUT");
-    const bool match_seed = signed_cache && match_cut && std::string_view(match_cut) == "seed";
+    const bool match_seed = match_cut && std::string_view(match_cut) == "seed";
 
-    const bool is_inkwell_seat =
-        managed && argc >= 6 && std::string_view(argv[5]).starts_with("inkwell-");
+    const bool is_inkwell_seat = std::string_view(argv[5]).starts_with("inkwell-");
     TurnContext turn_ctx{
         tokenizer,
         ink_vocab,
@@ -1735,7 +1584,7 @@ int main(int argc, char** argv) try {
         lanes,
         (mixed_gpu_frame && run_prefix_pair && lanes >= 2) ? &multi_prefix_cohort : nullptr,
         static_cast<int32_t>(draw_budget),
-        managed && (is_inkwell_seat || (prompt_budget + static_cast<std::size_t>(draw_budget) == 499968u)),
+        is_inkwell_seat || (prompt_budget + static_cast<std::size_t>(draw_budget) == 499968u),
         (mixed_gpu_frame && lanes >= 2) ? &prefill_last_cohort : nullptr,
         grammar_vocab,
         &grammar_cache,
@@ -1744,7 +1593,6 @@ int main(int argc, char** argv) try {
     const char* dspark_flag = std::getenv("ANNUL_WIDE_DSPARK_SAMPLED");
     kps::serve::borrowed::WideSeatProps seat_props{};
     seat_props.n_ctx = static_cast<int32_t>(prompt_budget + static_cast<std::size_t>(draw_budget));
-    seat_props.n_vocab = static_cast<int32_t>(tokenizer.tokens.size());
     seat_props.model_path = argv[1];
     seat_props.chat_template = template_text;
     seat_props.chat_template_sha256 = template_sha256;
@@ -1757,25 +1605,21 @@ int main(int argc, char** argv) try {
       for (const auto id : raw) out.push_back(static_cast<int32_t>(id));
       return out;
     };
-    kps::serve::borrowed::set_wide_seat_props(std::move(seat_props));
 
-    const auto result = kps::serve::borrowed::serve_mini_wide_tool_lab(
-        static_cast<unsigned>(port), lanes, limit,
+    const auto result = kps::serve::borrowed::serve_mini_wide_http(
+        static_cast<unsigned>(port), lanes,
         [&](MiniWideToolInput body, uint64_t id, WideCachePlacement placement,
             const std::function<bool()>& cancelled, const std::function<bool()>& solo) {
           const CacheAddress address{placement.lane, placement.scope};
           return generate_turn(turn_ctx, std::move(body), false, id, cancelled, solo, address,
                                placement.park);
         },
-        capability, std::move(signed_scope), managed ? argv[5] : "", draw_budget,
-        managed && argc == 11 ? argv[10] : "127.0.0.1");
-    if (multi || cache || signed_cache) {
-      empty(output.get(), Kind::shutdown);
-      (void)read_frame_from<uint8_t>(stdin, read_header_from(stdin), Kind::closed, 0);
-    }
+        std::move(signed_scope), argv[5], draw_budget, std::move(seat_props),
+        argc == 11 ? argv[10] : "127.0.0.1");
+    empty(output.get(), Kind::shutdown);
+    (void)read_frame_from<uint8_t>(stdin, read_header_from(stdin), Kind::closed, 0);
     return result;
   }
-#endif
 
   std::string content =
       "Use read_file to read example.txt. Set path to example.txt. Use the tool now.";
@@ -1824,7 +1668,8 @@ int main(int argc, char** argv) try {
       mapped,
       turns,
   };
-  (void)generate_turn(turn_ctx, std::move(fixture), argc == 4, request, {}, {});
+  const auto result = generate_turn(turn_ctx, std::move(fixture), argc == 4, request, {}, {});
+  require(!result.tool_name.empty(), "model did not produce a valid tool within the draw limit");
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "WIDE_REAL_TOOL_FAIL " << e.what() << '\n';

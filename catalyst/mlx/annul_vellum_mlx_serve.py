@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -305,7 +306,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         signal.signal(signal.SIGTERM, _handle_signal)
         signal.signal(signal.SIGINT, _handle_signal)
 
-        peer_rc = peer_proc.wait()
+        # Either one gone ends the other: without its model the HTTP side could only answer with errors.
+        while peer_proc.poll() is None and exec_proc.poll() is None:
+            time.sleep(0.2)
+        try:
+            peer_rc = peer_proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            sys.stderr.write(f"ANNUL_MLX_EXECUTOR_GONE rc={exec_proc.returncode}, stopping\n")
+            peer_proc.terminate()
+            peer_rc = peer_proc.wait()
         try:
             exec_rc = exec_proc.wait(timeout=15.0)
         except subprocess.TimeoutExpired:

@@ -536,6 +536,7 @@ class MuseGlimmerEngine {
   struct PageOwner {
     std::string name{};
     bool keeps = true;
+    int32_t ttl_s = 0;  // how long it may stay idle, 0 for as long as the serve allows; it can only shorten that
   };
 
   // The words of one call and whose they are. A page meets only calls of its own owner. A call that keeps nothing is
@@ -544,12 +545,14 @@ class MuseGlimmerEngine {
     std::span<const int32_t> words{};
     std::string_view owner{};
     bool keeps = true;
+    int32_t ttl_s = 0;
 
     Call() = default;
     template <class Words>
       requires std::convertible_to<const Words&, std::span<const int32_t>>
     Call(const Words& w) noexcept : words(w) {}
-    Call(std::span<const int32_t> w, std::string_view o, bool k) noexcept : words(w), owner(o), keeps(k) {}
+    Call(std::span<const int32_t> w, std::string_view o, bool k, int32_t ttl = 0) noexcept
+        : words(w), owner(o), keeps(k), ttl_s(ttl) {}
 
     [[nodiscard]] bool may_read(const PageOwner& page) const noexcept { return keeps && page.keeps && owner == page.name; }
   };
@@ -2314,6 +2317,9 @@ class MuseGlimmerEngine {
     if (in_use) {
       touch_slot_state(s, /*set_touched=*/false);
     }
+#if ANNUL_MUSE_HAS_GPU
+    if (!in_use) prompts_used_now(call_of(s), s.owner.ttl_s);  // their time, too, counts from the end of the answer
+#endif
   }
 
   [[nodiscard]] bool slot_in_use(int32_t slot_id) const noexcept {
@@ -2470,11 +2476,40 @@ class MuseGlimmerEngine {
     bool in_use = false;
     bool touched = false;
     std::chrono::steady_clock::time_point last_used{};
+    std::chrono::steady_clock::time_point idle_since{};  // the same, by the time its caller gave it: the oldest goes first
+    bool asked_for = false;  // its caller is back and waits for a lane: its time does not run out meanwhile
     uint64_t last_used_seq = 0;
   };
 
+  // Seconds a page may stay idle, whoever's it is.
+  [[nodiscard]] int32_t idle_limit_s() const noexcept {
+    return opts_.slot_idle_ttl_s > 0 ? opts_.slot_idle_ttl_s : muse_kv::kNoIdleLimitS;
+  }
+
+  // The clock pages age by. For tests: how far it is put forward.
+  [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const noexcept {
+    return std::chrono::steady_clock::now() + std::chrono::seconds(clock_ahead_s_);
+  }
+  [[nodiscard]] bool is_asked_for(std::chrono::steady_clock::time_point last_used) const noexcept {
+#if ANNUL_MUSE_HAS_GPU
+    return last_used >= callers_wait_since_;
+#else
+    return (void)last_used, false;
+#endif
+  }
+  void put_clock_forward_for_test(int32_t seconds) noexcept { clock_ahead_s_ += seconds; }
+
+  // Whether a call may go on in the very page, which then is its own and has its time: only when it gives that page no
+  // less time than it had. Any other call may read the page, and leaves it as it stands, with its own time.
+  [[nodiscard]] bool may_take(const Call& call, const PageOwner& page) const noexcept {
+    return call.may_read(page) && may_take_over(call.ttl_s, page.ttl_s, idle_limit_s());
+  }
+  [[nodiscard]] bool may_take(const Call& call, int32_t slot_id) const noexcept {
+    return slot_id >= 0 && slot_id < static_cast<int32_t>(slots_.size()) && may_take(call, slots_[static_cast<size_t>(slot_id)].owner);
+  }
+
   [[nodiscard]] std::vector<SlotSnapshot> slot_snapshots() const {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = clock_now();
     std::vector<SlotSnapshot> out;
     out.reserve(slots_.size());
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
@@ -2485,6 +2520,8 @@ class MuseGlimmerEngine {
       snap.in_use = s.in_use;
       snap.touched = s.touched;
       snap.last_used = s.last_used;
+      snap.idle_since = idle_since(s);
+      snap.asked_for = is_asked_for(s.last_used);
       snap.last_used_seq = s.last_used_seq;
       snap.idle_s = s.touched
           ? std::chrono::duration_cast<std::chrono::seconds>(now - s.last_used).count()
@@ -2607,17 +2644,15 @@ class MuseGlimmerEngine {
   // work waits for one copy at most. Returns true if a lane moved.
   bool run_standby(double idle_after_s = -1.0) {
 #if ANNUL_MUSE_HAS_GPU
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = clock_now();
     const int32_t after = standby_idle_s();
     if (idle_after_s < 0.0 && now < standby_next_) return false;
     standby_next_ = now + std::chrono::milliseconds(250);
+    const auto idle = [&](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
+    drop_copies_past_their_time(now);
     if (after <= 0) {  // no page moves, but the lanes' marks are in host memory all the same
       while (marks_.load() > 0 && standby_room().host_is_short() && drop_oldest_mark()) {}
       return false;
-    }
-    const auto idle = [&](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
-    for (size_t i = prefix_pool_.size(); i-- > 0u && opts_.slot_idle_ttl_s > 0;) {
-      if (prefix_pool_[i].standby && idle(prefix_pool_[i].lane_last_used) >= opts_.slot_idle_ttl_s) drop_prefix_snapshot(i);
     }
     for (size_t i = prefix_pool_.size(); i-- > 0u;) {
       if (prefix_pool_[i].taken > 0 && !prefix_pool_[i].alone && idle(prefix_pool_[i].lane_last_used) >= muse_kv::kTakenCopyS) drop_prefix_snapshot(i);
@@ -2645,24 +2680,26 @@ class MuseGlimmerEngine {
 
   // A caller is back and asks for `prompt`: her page counts as active from now, on the card or in host memory, though she
   // may have to wait for a lane. The oldest page is the one longest not active.
+  // A page she may read but not take is somebody else's, and keeps its time.
   void freshen_page(const Call& prompt) noexcept {
 #if ANNUL_MUSE_HAS_GPU
     int32_t rows = 0;
     MuseSlotState* lane = nullptr;
     PrefixSnapshot* copy = nullptr;
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
-      const int32_t r = page_reuse(i, prompt, /*may_draft=*/false).tokens;
+      const int32_t r = reusable_prefix_len(i, prompt, /*may_draft=*/false);
       if (r > rows) rows = r, lane = &slots_[static_cast<size_t>(i)];
     }
     for (auto& ps : prefix_pool_) {
-      const int32_t r = ps.standby ? standby_reuse(ps, prompt, /*may_draft=*/false).tokens : 0;
+      const int32_t r = ps.standby && may_take(prompt, ps.owner) ? standby_reuse(ps, prompt, /*may_draft=*/false).tokens : 0;
       if (r > rows) rows = r, copy = &ps;
     }
     if (copy && muse_kv::is_her_own_copy(static_cast<size_t>(rows), copy->asked_rows)) {
-      copy->lane_last_used = std::chrono::steady_clock::now();
+      used_now(*copy, clock_now());
     } else if (!copy && lane && !lane->in_use && muse_kv::is_her_own_copy(static_cast<size_t>(rows), lane->asked_rows)) {
       touch_slot_state(*lane);
     }
+    prompts_used_now(prompt);
 #else
     (void)prompt;
 #endif
@@ -2672,7 +2709,7 @@ class MuseGlimmerEngine {
   // Whether `prompt` goes on from a lane's page. How far the assistant must step back is not asked: that loses no page.
   [[nodiscard]] bool goes_on_from(int32_t slot_id, const Call& prompt) const noexcept {
     const auto& s = slots_[static_cast<size_t>(slot_id)];
-    return muse_kv::goes_on_from(page_reuse(slot_id, prompt, /*may_draft=*/false).tokens, s.asked_rows, s.pos);
+    return may_take(prompt, s.owner) && muse_kv::goes_on_from(page_reuse(slot_id, prompt, /*may_draft=*/false).tokens, s.asked_rows, s.pos);
   }
 #endif
 
@@ -2721,9 +2758,9 @@ class MuseGlimmerEngine {
       if (i == exclude_slot) continue;
       const auto& s = slots_[static_cast<size_t>(i)];
       if (s.in_use || !s.touched) continue;
-      if (victim < 0 || s.last_used < oldest) {
+      if (victim < 0 || idle_since(s) < oldest) {
         victim = i;
-        oldest = s.last_used;
+        oldest = idle_since(s);
       }
     }
     if (victim < 0) return false;
@@ -2737,16 +2774,17 @@ class MuseGlimmerEngine {
 
   bool evict_lru_idle_slot(int32_t exclude_slot = -1) { return evict_lru_slot(exclude_slot); }
 
-  // Reclaim slots idle longer than opts_.slot_idle_ttl_s (returns number evicted).
+  // Reclaim slots idle longer than their time, or than `ttl_override_s` where that is less (returns number evicted).
   int32_t evict_idle_slots(int32_t ttl_override_s = -1) {
-    const int32_t ttl = (ttl_override_s >= 0) ? ttl_override_s : opts_.slot_idle_ttl_s;
-    if (ttl <= 0) return 0;
-    const auto now = std::chrono::steady_clock::now();
+    const int32_t most = (ttl_override_s >= 0) ? ttl_override_s : idle_limit_s();
+    if (most <= 0) return 0;
+    const auto now = clock_now();
     int32_t evicted = 0;
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
       auto& s = slots_[static_cast<size_t>(i)];
       if (s.in_use || !s.touched) continue;
-      if (std::chrono::duration_cast<std::chrono::seconds>(now - s.last_used).count() >= ttl) {
+      const int32_t ttl = page_time_s(s.owner.ttl_s, most);
+      if (!is_asked_for(s.last_used) && std::chrono::duration_cast<std::chrono::seconds>(now - s.last_used).count() >= ttl) {
         reset_slot(i);
         ++evicted;
       }
@@ -2898,8 +2936,18 @@ class MuseGlimmerEngine {
     return {static_cast<int32_t>(common), Drafter::Starts};
   }
 
+  // Words of `call` it finds in a slot's page if it goes on right there: none in a page it may not take.
   [[nodiscard]] int32_t reusable_prefix_len(int32_t slot_id, const Call& call, bool may_draft = true) const noexcept {
-    return page_reuse(slot_id, call, may_draft).tokens;
+    return may_take(call, slot_id) ? page_reuse(slot_id, call, may_draft).tokens : 0;
+  }
+
+  // The same, or what it can have copied from there into another slot.
+  [[nodiscard]] int32_t readable_prefix_len(int32_t slot_id, const Call& call, bool may_draft = true) const noexcept {
+    if (may_take(call, slot_id)) return page_reuse(slot_id, call, may_draft).tokens;
+#if ANNUL_MUSE_HAS_GPU
+    if (kClonesSlots && (pp_active() || can_copy_pages())) return page_reuse(slot_id, call, may_draft, /*with_mark=*/false).tokens;
+#endif
+    return 0;
   }
 
   // Says whose the page in a slot is, for a page that was not read through begin_prefill_with_reuse.
@@ -3772,10 +3820,10 @@ class MuseGlimmerEngine {
         const bool standby = !pp_active() && snap_idx >= 0 && prefix_pool_[static_cast<size_t>(snap_idx)].standby;
         if (!standby && found.drafter == Drafter::Waits) found.drafter = Drafter::Starts;  // where it waits was not copied
         const auto pfx = full_prompt_tokens.first(static_cast<size_t>(found.tokens));
-        const bool cloned = standby ? restore_standby_to_slot(slot_id, snap_idx, pfx, found.from_mark, err)
+        const bool cloned = standby ? restore_standby_to_slot(slot_id, snap_idx, call, pfx, found.from_mark, err)
             : pp_active()
-            ? pp_ipc_clone_slot(slot_id, donor_slot, snap_idx, found.drafter == Drafter::Rides, pfx, err)
-            : clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, found.drafter == Drafter::Rides, pfx, err);
+            ? pp_ipc_clone_slot(slot_id, donor_slot, snap_idx, found.drafter == Drafter::Rides, call, pfx, err)
+            : clone_kv_prefix_to_slot(slot_id, donor_slot, snap_idx, found.drafter == Drafter::Rides, pfx, err, 0, &call);
         if (!cloned) return false;
         // The lane may have held a longer page. What lies past this prompt belongs to nobody now.
         if (!pp_active() && opts_.elastic_kv) (void)release_pages_past(slot_id, full_prompt_tokens.size());
@@ -12433,6 +12481,7 @@ class MuseGlimmerEngine {
     uint64_t words_hash = 0;  // of a mark: the page's words up to it, so a page read over since is not mistaken for it
     std::unique_ptr<PrefixSnapshot> turn_mark{};  // of a standby copy: the mark its lane had
     std::chrono::steady_clock::time_point lane_last_used{};
+    std::chrono::steady_clock::time_point idle_since{};  // the same, by the time its caller gave it
     GpuBuf full_k{};
     GpuBuf full_v{};
     GpuBuf full_hi_k{};
@@ -12449,6 +12498,8 @@ class MuseGlimmerEngine {
     PageOwner owner{};
     uint64_t head_hash = 0;
     uint64_t last_used_seq = 0;
+    std::chrono::steady_clock::time_point lane_last_used{};
+    std::chrono::steady_clock::time_point idle_since{};
     int32_t swa_start = 0;
     int32_t swa_count = 0;
     int32_t df_start = 0;
@@ -12486,13 +12537,16 @@ class MuseGlimmerEngine {
     return h;
   }
 
-  // The mark of the lane longest not active goes: its caller reads her walk again if she steps back past its rings.
-  // With `than`, only the mark of a lane not active since before that; `but` keeps its own.
-  bool drop_oldest_mark(const std::chrono::steady_clock::time_point* than = nullptr, const MuseSlotState* but = nullptr) noexcept {
+  // The mark of the lane whose time runs out first goes: its caller reads her walk again if she steps back past its rings.
+  // With `than`, only the mark of a lane idle since before that; `but` keeps its own. With `asked_since`, none whose
+  // caller has come back since then.
+  bool drop_oldest_mark(const std::chrono::steady_clock::time_point* than = nullptr, const MuseSlotState* but = nullptr,
+                        const std::chrono::steady_clock::time_point* asked_since = nullptr) noexcept {
     MuseSlotState* oldest = nullptr;
     for (auto& s : slots_) {
-      if (!s.turn_mark || s.in_use || &s == but || (than && !(s.last_used < *than))) continue;
-      if (!oldest || s.last_used < oldest->last_used) oldest = &s;
+      if (!s.turn_mark || s.in_use || &s == but || (than && !(idle_since(s) < *than))) continue;
+      if (asked_since && !(s.last_used < *asked_since)) continue;
+      if (!oldest || idle_since(s) < idle_since(*oldest)) oldest = &s;
     }
     if (oldest) drop_mark(oldest->turn_mark);
     return oldest != nullptr;
@@ -12542,12 +12596,13 @@ class MuseGlimmerEngine {
     prefix_pool_bytes_ = 0u;
   }
 
-  bool evict_one_prefix_snapshot(int32_t* pinned = nullptr, bool openings_too = true) noexcept {
+  // `fresh`: whose new copy needs the room, where it is one.
+  bool evict_one_prefix_snapshot(int32_t* pinned = nullptr, bool openings_too = true, const PageOwner* fresh = nullptr) noexcept {
     if (pp_worker_mode_) return false;  // Coordinator owns cross-stage snapshot eviction.
     // A standby copy holds nothing on the card, so dropping one would free nothing here.
-    size_t victim = muse_kv::snapshot_victim(prefix_pool_, pinned, [](const auto& ps) { return !ps.standby && !ps.opening; });
+    size_t victim = muse_kv::snapshot_victim(prefix_pool_, pinned, [&](const auto& ps) { return !ps.standby && !ps.opening && makes_way_for(ps, fresh); });
     if (victim >= prefix_pool_.size() && openings_too) {
-      victim = muse_kv::snapshot_victim(prefix_pool_, pinned, [](const auto& ps) { return ps.opening; });
+      victim = muse_kv::snapshot_victim(prefix_pool_, pinned, [&](const auto& ps) { return ps.opening && makes_way_for(ps, fresh); });
     }
     if (victim >= prefix_pool_.size()) return false;
     drop_prefix_snapshot(victim, pinned);
@@ -12877,12 +12932,13 @@ class MuseGlimmerEngine {
 
   // Rotates out the copy whose caller has been away longest; with `than`, only one away since before that.
   // `keep` is the copy_id of one that stays whatever its age.
-  bool drop_oldest_standby(int32_t* pinned = nullptr, const std::chrono::steady_clock::time_point* than = nullptr, uint64_t keep = 0u) noexcept {
-    const size_t victim = muse_kv::oldest_standby(prefix_pool_, pinned, than, keep);
+  bool drop_oldest_standby(int32_t* pinned = nullptr, const std::chrono::steady_clock::time_point* than = nullptr, uint64_t keep = 0u,
+                           const std::chrono::steady_clock::time_point* asked_since = nullptr) noexcept {
+    const size_t victim = muse_kv::oldest_standby(prefix_pool_, pinned, than, keep, asked_since);
     if (victim >= prefix_pool_.size()) return false;
     const auto& ps = prefix_pool_[victim];
     std::fprintf(stderr, "[annul_muse] standby rotated: the oldest copy, %zu tokens, %.1f MB, idle %.0f s\n", ps.tokens.size(),
-                 static_cast<double>(ps.bytes) / 1e6, ms_between(ps.lane_last_used, std::chrono::steady_clock::now()) / 1000.0);
+                 static_cast<double>(ps.bytes) / 1e6, ms_between(ps.lane_last_used, clock_now()) / 1000.0);
     drop_prefix_snapshot(victim, pinned);
     ++standby_dropped_;
     return true;
@@ -12891,15 +12947,16 @@ class MuseGlimmerEngine {
   // What host memory gets back if every spare copy, and every copy and other lane's mark not active since `than`, went
   // for lane `s`.
   [[nodiscard]] size_t standby_older_bytes(const MuseSlotState& s, std::chrono::steady_clock::time_point than,
-                                           const int32_t* pinned, uint64_t keep) const noexcept {
+                                           const int32_t* pinned, uint64_t keep,
+                                           std::chrono::steady_clock::time_point asked_since = std::chrono::steady_clock::time_point::max()) const noexcept {
     size_t older = 0;
     for (size_t i = 0; i < prefix_pool_.size(); ++i) {
       const auto& ps = prefix_pool_[i];
       if (!ps.standby || (pinned && static_cast<size_t>(*pinned) == i) || (keep != 0u && ps.copy_id == keep)) continue;
-      if (muse_kv::is_spare(ps) || ps.lane_last_used < than) older += ps.bytes + (ps.turn_mark ? ps.turn_mark->bytes : 0u);
+      if (muse_kv::is_spare(ps) || (ps.idle_since < than && ps.lane_last_used < asked_since)) older += ps.bytes + (ps.turn_mark ? ps.turn_mark->bytes : 0u);
     }
     for (const auto& o : slots_) {
-      if (&o != &s && o.turn_mark && !o.in_use && o.last_used < than) older += o.turn_mark->bytes;
+      if (&o != &s && o.turn_mark && !o.in_use && idle_since(o) < than && o.last_used < asked_since) older += o.turn_mark->bytes;
     }
     return older;
   }
@@ -12923,6 +12980,78 @@ class MuseGlimmerEngine {
       df = muse_kv::ring_rows_held(s.df_from, std::min(s.pos, s.df_ctx_pos), written, df_swa_ring_cap_);
     }
     return {s.pos, swa.start, swa.count, df.start, df.count};
+  }
+
+  template <class Copy>
+  void used_now(Copy& ps, std::chrono::steady_clock::time_point when) const noexcept {
+    ps.lane_last_used = when;
+    ps.idle_since = keel::idle_since(when, ps.owner.ttl_s, idle_limit_s());
+  }
+
+  // An opening many share is nobody's conversation. Its time stands, and counts from whoever used it last.
+  template <class Copy>
+  [[nodiscard]] static bool is_opening(const Copy& ps) noexcept {
+    if constexpr (requires { ps.opening; }) return ps.opening;
+    return false;
+  }
+
+  // A call has read from a copy. Where it goes on from it, the copy is of its own conversation: it is used now, and has the
+  // time this call gives. Where it only starts from it, the copy keeps its time, and among calls that give none the use
+  // counts, as it always did.
+  template <class Copy>
+  void read_from(Copy& ps, const Call& call, bool goes_on) const noexcept {
+    if (goes_on) ps.owner.ttl_s = call.ttl_s;
+    if (goes_on || is_opening(ps) || (ps.owner.ttl_s == 0 && call.ttl_s == 0)) used_now(ps, clock_now());
+  }
+
+  // Whether a call goes on from the copy of a prompt.
+  template <class Copy>
+  [[nodiscard]] bool goes_on_from_all(const Copy& ps, const Call& call, int32_t rows) const noexcept {
+    return !is_opening(ps) && static_cast<size_t>(rows) == ps.tokens.size() && may_take(call, ps.owner);
+  }
+
+  // Whether the copy of a prompt that was given a time is of a conversation that by now says `call`.
+  template <class Copy>
+  [[nodiscard]] bool is_prompt_of(const Copy& ps, const Call& call) const noexcept {
+    return ps.owner.ttl_s > 0 && ps.tokens.size() <= call.words.size() && goes_on_from_all(ps, call, static_cast<int32_t>(ps.tokens.size())) &&
+           std::equal(ps.tokens.begin(), ps.tokens.end(), call.words.begin());
+  }
+
+  // Counts the time of such copies from now on: of all it may go on from, or of those that have just `own_s`.
+  void prompts_used_now(const Call& call, int32_t own_s = -1) noexcept {
+    const auto each = [&](auto& ps) {
+      if ((own_s < 0 || ps.owner.ttl_s == own_s) && is_prompt_of(ps, call)) used_now(ps, clock_now());
+    };
+    for (auto& ps : prefix_pool_) {
+      if (!ps.standby) each(ps);
+    }
+    for (auto& ps : pp_prefix_snaps_) each(ps);
+  }
+
+  // Whether a copy with less than all the time may push this one out: never one that has more time left.
+  template <class Copy>
+  [[nodiscard]] bool makes_way_for(const Copy& ps, const PageOwner* fresh) const noexcept {
+    return !fresh || ps.idle_since <= keel::idle_since(clock_now(), fresh->ttl_s, idle_limit_s());
+  }
+
+  [[nodiscard]] static Call call_of(const MuseSlotState& s) noexcept {
+    return {s.cached_tokens, s.owner.name, s.owner.keeps, s.owner.ttl_s};
+  }
+
+  // Copies in host memory go when their time is up. So does a copy of a prompt on the card, where its caller set a time.
+  void drop_copies_past_their_time(std::chrono::steady_clock::time_point now) noexcept {
+    const auto past = [&](const auto& ps) {
+      return ps.idle_since != std::chrono::steady_clock::time_point{} && now - ps.idle_since >= std::chrono::seconds(idle_limit_s()) &&
+             !is_asked_for(ps.lane_last_used) &&
+             std::none_of(slots_.begin(), slots_.end(), [&](const auto& s) { return s.in_use && is_prompt_of(ps, call_of(s)); });
+    };
+    for (size_t i = prefix_pool_.size(); i-- > 0u;) {
+      const auto& ps = prefix_pool_[i];
+      if ((ps.standby || ps.owner.ttl_s > 0) && past(ps)) drop_prefix_snapshot(i);
+    }
+    for (size_t i = pp_prefix_snaps_.size(); pp_active() && i-- > 0u;) {
+      if (pp_prefix_snaps_[i].owner.ttl_s > 0 && past(pp_prefix_snaps_[i])) evict_pp_prefix_snapshot(i);
+    }
   }
 
   static double ms_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) noexcept {
@@ -12954,10 +13083,10 @@ class MuseGlimmerEngine {
       m = std::make_unique<PrefixSnapshot>();
       m->is_mark = true;
       const size_t bytes = copy_span_bytes(span);
-      const auto than = std::min(s.last_used, callers_wait_since_);  // a page asked for since then has its caller waiting
-      if (!standby_room().could_fit(bytes, standby_older_bytes(s, than, nullptr, 0u))) return drop_mark(m);
+      const auto than = idle_since(s), asked = callers_wait_since_;  // a page asked for since then has its caller waiting
+      if (!standby_room().could_fit(bytes, standby_older_bytes(s, than, nullptr, 0u, asked))) return drop_mark(m);
       while (!standby_room().fits(bytes)) {
-        if (!drop_oldest_standby(nullptr, &than) && !drop_oldest_mark(&than, &s)) return drop_mark(m);
+        if (!drop_oldest_standby(nullptr, &than, 0u, &asked) && !drop_oldest_mark(&than, &s, &asked)) return drop_mark(m);
       }
       if (!alloc_copy(*m, span, /*standby=*/true, err)) return drop_mark(m);
     }
@@ -13001,7 +13130,7 @@ class MuseGlimmerEngine {
       err = "it holds more than a copy carries";
       return false;
     }
-    const auto than = others_may_go ? s.last_used : std::chrono::steady_clock::time_point::min();
+    const auto than = others_may_go ? idle_since(s) : std::chrono::steady_clock::time_point::min();
     const auto replaced = [&]() -> size_t {  // the copy this page went on from, if hers alone
       for (size_t i = 0; s.came_from != 0u && i < prefix_pool_.size(); ++i) {
         const auto& ps = prefix_pool_[i];
@@ -13053,9 +13182,9 @@ class MuseGlimmerEngine {
     ps.page_mark = s.page_mark;
     ps.asked_rows = s.asked_rows;
     ps.copy_id = ++next_copy_id_;
-    ps.lane_last_used = s.last_used;
-    ps.tokens = std::move(s.cached_tokens);
     ps.owner = s.owner;
+    used_now(ps, s.last_used);
+    ps.tokens = std::move(s.cached_tokens);
     ps.turn_mark = std::move(s.turn_mark);
     const size_t held = ps.bytes;
     const double idle_s = ms_between(ps.lane_last_used, t0) / 1000.0;
@@ -13085,7 +13214,7 @@ class MuseGlimmerEngine {
 
   // Puts the first `n_tok` rows of a standby page into a slot, in the state its lane left them: what the caller can
   // keep and what its assistant does there are then decided as if the page had never moved.
-  bool restore_standby_to_slot(int32_t dst_slot, int32_t snap_idx, std::span<const int32_t> prefix_tokens, bool from_mark, std::string& err) {
+  bool restore_standby_to_slot(int32_t dst_slot, int32_t snap_idx, const Call& call, std::span<const int32_t> prefix_tokens, bool from_mark, std::string& err) {
     const int32_t n_tok = static_cast<int32_t>(prefix_tokens.size());
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
@@ -13119,8 +13248,9 @@ class MuseGlimmerEngine {
     (void)purge_stale_slot_graphs(dst_slot, dst.kv_generation);
     touch_slot_state(dst);
     ps.last_used_seq = ++prefix_pool_seq_;
-    ps.lane_last_used = dst.last_used;
-    if (muse_kv::goes_on_from(n_tok, ps.asked_rows, static_cast<int32_t>(ps.tokens.size()))) {
+    const bool goes_on = may_take(call, ps.owner) && muse_kv::goes_on_from(n_tok, ps.asked_rows, static_cast<int32_t>(ps.tokens.size()));
+    read_from(ps, call, goes_on);
+    if (goes_on) {
       ++ps.taken;  // and stays a while, for others who start from the same text
       if (dst.came_from != ps.copy_id) let_go_of_copy(dst);
       dst.came_from = ps.copy_id;
@@ -13144,7 +13274,8 @@ class MuseGlimmerEngine {
       bool need_df,
       std::span<const int32_t> prefix_tokens,
       std::string& err,
-      int32_t n_tok_override = 0) {
+      int32_t n_tok_override = 0,
+      const Call* call = nullptr) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
@@ -13170,6 +13301,7 @@ class MuseGlimmerEngine {
     if (from_snap) {
       auto& ps = prefix_pool_[static_cast<size_t>(snap_idx)];
       ps.last_used_seq = ++prefix_pool_seq_;
+      if (call) read_from(ps, *call, goes_on_from_all(ps, *call, n_tok));
       const CopySpan rows{n_tok, swa_start, swa_count, df_start, eff_need_df ? df_count : 0};
       if (!copy_page_rows(dst, ps, rows, /*to_copy=*/false, err)) return false;
     } else {
@@ -13240,7 +13372,7 @@ class MuseGlimmerEngine {
     last_prefix_clone_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 #else
-    (void)dst_slot; (void)donor_slot; (void)snap_idx; (void)need_df; (void)prefix_tokens; (void)n_tok_override; (void)err;
+    (void)dst_slot; (void)donor_slot; (void)snap_idx; (void)need_df; (void)prefix_tokens; (void)n_tok_override; (void)err; (void)call;
     return false;
 #endif
   }
@@ -13288,9 +13420,9 @@ class MuseGlimmerEngine {
         return prefix_pool_.size() - static_cast<size_t>(standby_copies_.load()) >= static_cast<size_t>(opts_.prefix_snapshots) ||
                prefix_pool_bytes_ + need_bytes > cap_bytes;
       };
-      while (full() && evict_one_prefix_snapshot(nullptr, /*openings_too=*/opening)) {}
+      while (full() && evict_one_prefix_snapshot(nullptr, /*openings_too=*/opening, &src.owner)) {}
       if (full()) {
-        err = "MuseGlimmerEngine: every kept copy is an opening";
+        err = "MuseGlimmerEngine: every kept copy is an opening or has more time left";
         return false;
       }
     }
@@ -13311,6 +13443,7 @@ class MuseGlimmerEngine {
     ps.last_used_seq = ++prefix_pool_seq_;
     ps.has_df = has_df;
     ps.opening = opening;
+    used_now(ps, clock_now());
     prefix_pool_.push_back(std::move(ps));
     return true;
 #else
@@ -13332,6 +13465,7 @@ class MuseGlimmerEngine {
       if (!ps.standby && ps.head_hash == hh && ps.owner.name == src.owner.name && ps.tokens == src.cached_tokens) {
         ps.last_used_seq = ++prefix_pool_seq_;
         ps.opening |= opening;
+        read_from(ps, call_of(src), may_take(call_of(src), ps.owner));  // the same words again: the longer time stands
         return;
       }
     }
@@ -14429,7 +14563,7 @@ class MuseGlimmerEngine {
     for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
       const auto& c = slots_[static_cast<size_t>(i)];
       if (i == slot_id || hold.keeps(i) || c.in_use || !slot_total_kv_resident_bytes(c)) continue;
-      if (c.last_used < oldest) { oldest = c.last_used; victim = i; }
+      if (idle_since(c) < oldest) { oldest = idle_since(c); victim = i; }
     }
     if (victim < 0) return false;
     put_slot_away(victim, hold.snapshot);
@@ -18845,17 +18979,21 @@ class MuseGlimmerEngine {
     return pp_ipc_call_parallel_and_sync(all_stages, muse_pp::PpIpcOpcode::EvictPrefixSnapshot, err);
   }
 
-  bool evict_one_pp_prefix_snapshot() noexcept {
+  bool evict_one_pp_prefix_snapshot(const PageOwner* fresh = nullptr) noexcept {
     if (!pp_active() || pp_prefix_snaps_.empty()) return false;
     size_t victim = 0u;
     for (size_t i = 1u; i < pp_prefix_snaps_.size(); ++i) {
-      if (pp_prefix_snaps_[i].last_used_seq < pp_prefix_snaps_[victim].last_used_seq) victim = i;
+      if (muse_kv::goes_before(pp_prefix_snaps_[i], pp_prefix_snaps_[victim])) victim = i;
     }
-    const uint64_t sid = pp_prefix_snaps_[victim].snap_id;
-    std::string err;
-    (void)pp_ipc_evict_prefix_snapshot_id(sid, err);
-    pp_prefix_snaps_.erase(pp_prefix_snaps_.begin() + static_cast<ptrdiff_t>(victim));
+    if (!makes_way_for(pp_prefix_snaps_[victim], fresh)) return false;
+    evict_pp_prefix_snapshot(victim);
     return true;
+  }
+
+  void evict_pp_prefix_snapshot(size_t idx) noexcept {
+    std::string err;
+    (void)pp_ipc_evict_prefix_snapshot_id(pp_prefix_snaps_[idx].snap_id, err);
+    pp_prefix_snaps_.erase(pp_prefix_snaps_.begin() + static_cast<ptrdiff_t>(idx));
   }
 
   bool pp_ipc_clone_slot(
@@ -18863,6 +19001,7 @@ class MuseGlimmerEngine {
       int32_t donor_slot,
       int32_t snap_idx,
       bool need_df,
+      const Call& call,
       std::span<const int32_t> prefix_tokens,
       std::string& err) {
     if (!pp_active()) return false;
@@ -18897,7 +19036,11 @@ class MuseGlimmerEngine {
     const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
     const int32_t df_w = (has_dflash2() && pp_df_cfg_.sliding_window > 0) ? pp_df_cfg_.sliding_window : 0;
     const int32_t df_start = (df_w > 0 && n_tok > df_w) ? (n_tok - df_w) : 0;
-    if (from_snap) pp_prefix_snaps_[static_cast<size_t>(snap_idx)].last_used_seq = ++prefix_pool_seq_;
+    if (from_snap) {
+      auto& ps = pp_prefix_snaps_[static_cast<size_t>(snap_idx)];
+      ps.last_used_seq = ++prefix_pool_seq_;
+      read_from(ps, call, goes_on_from_all(ps, call, n_tok));
+    }
     auto& dst = slots_[static_cast<size_t>(dst_slot)];
     dst.pos = n_tok;
     dst.max_written_pos = n_tok;
@@ -18935,11 +19078,12 @@ class MuseGlimmerEngine {
     for (auto& ps : pp_prefix_snaps_) {
       if (ps.head_hash == hh && ps.owner.name == src.owner.name && ps.tokens == src.cached_tokens) {
         ps.last_used_seq = ++prefix_pool_seq_;
+        read_from(ps, call_of(src), may_take(call_of(src), ps.owner));
         return;
       }
     }
     while (pp_prefix_snaps_.size() >= static_cast<size_t>(opts_.prefix_snapshots)) {
-      if (!evict_one_pp_prefix_snapshot()) return;
+      if (!evict_one_pp_prefix_snapshot(&src.owner)) return;
     }
     const int32_t n_stages = pp_ipc_->n_stages();
     std::vector<int32_t> all_stages(static_cast<size_t>(n_stages));
@@ -18968,7 +19112,7 @@ class MuseGlimmerEngine {
       }
       std::string rerr;
       (void)pp_ipc_evict_prefix_snapshot_id(snap_id, rerr);
-      if (attempt >= max_evicts || !is_retryable_snap_err(err) || !evict_one_pp_prefix_snapshot()) {
+      if (attempt >= max_evicts || !is_retryable_snap_err(err) || !evict_one_pp_prefix_snapshot(&src.owner)) {
         return;
       }
     }
@@ -18981,6 +19125,7 @@ class MuseGlimmerEngine {
     meta.snap_id = snap_id;
     meta.tokens = src.cached_tokens;
     meta.owner = src.owner;
+    used_now(meta, clock_now());
     meta.head_hash = hh;
     meta.last_used_seq = ++prefix_pool_seq_;
     meta.swa_start = swa_start;
@@ -33162,16 +33307,21 @@ class MuseGlimmerEngine {
     }
   }
 
+  [[nodiscard]] std::chrono::steady_clock::time_point idle_since(const MuseSlotState& s) const noexcept {
+    return keel::idle_since(s.last_used, s.owner.ttl_s, idle_limit_s());
+  }
+
   static void own(MuseSlotState& s, const Call& call) {
     s.owner.name.assign(call.owner);
     s.owner.keeps = call.keeps;
+    s.owner.ttl_s = call.ttl_s;
   }
 
   void touch_slot_state(
       MuseSlotState& s,
       bool set_touched = true,
       std::chrono::steady_clock::time_point now = {}) noexcept {
-    s.last_used = (now == std::chrono::steady_clock::time_point{}) ? std::chrono::steady_clock::now() : now;
+    s.last_used = (now == std::chrono::steady_clock::time_point{}) ? clock_now() : now + std::chrono::seconds(clock_ahead_s_);
     s.last_used_seq = ++slot_use_clock_;
     if (set_touched) s.touched = true;
   }
@@ -33333,6 +33483,7 @@ class MuseGlimmerEngine {
   bool blendq_swa_f16_ = false;
   bool blendq_full_k_tq8_ = false;
   size_t kv_pool_limit_bytes_ = 0;
+  std::atomic<int32_t> clock_ahead_s_{0};
   uint64_t slot_use_clock_ = 0;
   int32_t pp_ring_groups_ = 0;  // > 0: measured number of decode groups in the ring; 0 follows the stage count
   bool initialized_ = false;

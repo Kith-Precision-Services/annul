@@ -295,7 +295,7 @@ struct NemoChonkInitOptions {
   int32_t max_ctx = 8192;
   int32_t max_batch = 512;
   int32_t max_slots = 1;
-  int32_t warm_mtp_max_tokens = 2048;  // Prompt places whose look-back rows the MTP drafter gets (window: dsa_topk)
+  int32_t warm_mtp_max_tokens = -1;  // Prompt places whose look-back rows the MTP drafter gets; -1: its whole window
   int32_t mtp_window = 0;            // Rows a draft step may read, its own included; 0: the model's dsa_topk
   bool mtp_lookback = true;          // Keep the drafter's look-back filled; false when MTP never drafts
   bool elastic_kv = true;
@@ -547,6 +547,9 @@ class NemoChonkAqlEngine {
     if (auto* sl = slot_state(active_slot_)) sl->mtp_rows = MtpLookback{p, p};
   }
   // How many rows the next draft step of this slot can read besides its own.
+  [[nodiscard]] int32_t warm_mtp_tokens() const noexcept {
+    return opts_.warm_mtp_max_tokens >= 0 ? opts_.warm_mtp_max_tokens : mtp_window();
+  }
   [[nodiscard]] int32_t mtp_window() const noexcept { return opts_.mtp_window > 0 ? opts_.mtp_window : arch_.dsa_topk; }
   [[nodiscard]] int32_t mtp_lookback_rows(int32_t slot) noexcept {
     const auto* sl = slot_state(slot);
@@ -558,7 +561,7 @@ class NemoChonkAqlEngine {
   // in whatever chunks it is read; the places before them are skipped. warm=false: no row for the prompt.
   void expect_prompt_end(int32_t slot, int32_t prompt_end, bool warm) noexcept {
     if (auto* sl = slot_state(slot)) {
-      sl->mtp_feed_from = std::max(0, prompt_end - 1 - (warm ? std::max(0, opts_.warm_mtp_max_tokens) : 0));
+      sl->mtp_feed_from = std::max(0, prompt_end - 1 - (warm ? warm_mtp_tokens() : 0));
     }
   }
   [[nodiscard]] int32_t active_mtp_pos_public() const noexcept { return active_mtp_pos(); }
