@@ -245,6 +245,51 @@ void test_who_names_no_time_gets_the_default(MuseScheduler& sched, const CliOpti
                                   : "without one, who names no time outlasts a page in use");
 }
 
+// While she reads, a stream says how far she is, as a comment that clients pass over; an answer's own words go first.
+void test_a_silent_stream_says_it_is_alive() {
+  const auto a_job = [] { return std::make_shared<MuseJob>("alive", 1, std::vector<int32_t>(40, 7), ParsedChatRequest{}, MuseToolConstraint{}); };
+  std::string said;
+  const auto job = a_job();
+  MuseJobSseStream stream(job, {}, /*alive_s=*/1);
+  assert(stream.next(&said) && said == ": reading 0 of 40 tokens\n\n");
+  job->prefill_st.total_new = 30, job->prefill_st.off = 12;
+  job->note_read();
+  assert(stream.next(&said) && said == ": reading 22 of 40 tokens\n\n");
+  job->prefill_st.off = 30;
+  job->note_read();
+  assert(stream.next(&said) && said == ": writing\n\n");
+  {
+    std::lock_guard<std::mutex> lk(job->mu);
+    job->sse_queue.push_back("data: 1\n\n");
+    job->finished = true;
+  }
+  assert(stream.next(&said) && said == "data: 1\n\n" && !stream.next(&said));
+  const auto quiet = a_job();
+  MuseJobSseStream as_before(quiet);  // off: nothing but the answer, however long it takes
+  std::thread later([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    std::lock_guard<std::mutex> lk(quiet->mu);
+    quiet->sse_queue.push_back("data: 2\n\n");
+  });
+  assert(as_before.next(&said) && said == "data: 2\n\n");
+  later.join();
+  std::printf("[PASS] a silent stream says how far she has read, when it is asked to\n");
+}
+
+void test_what_cannot_be_answered_is_refused() {
+  const auto refused = [](const std::string& json, const char* why) {
+    try {
+      (void)parse_openai_chat_request(json, CliOptions{});
+    } catch (const std::exception& e) {
+      return std::string(e.what()).find(why) != std::string::npos;
+    }
+    return false;
+  };
+  assert(refused(R"({"messages":[]})", "messages is empty") && refused(with(body("S", {"hi"}), R"("n":2)"), "n must be 1"));
+  for (const char* n : {R"("n":1)", R"("n":null)"}) (void)parse_openai_chat_request(with(body("S", {"hi"}), n), CliOptions{});
+  std::printf("[PASS] no messages, or more than one answer, is refused and not passed over\n");
+}
+
 void test_the_idle_switch_means_one_thing() {
   int32_t s = -7;
   using kps::keel::parse_slot_idle_ttl;
@@ -1232,6 +1277,8 @@ int main() {
   test_the_fields_are_read_from_the_body();
   test_the_word_map_keeps_owners_apart();
   test_the_idle_switch_means_one_thing();
+  test_a_silent_stream_says_it_is_alive();
+  test_what_cannot_be_answered_is_refused();
   test_the_first_message_ends_where_the_tokenizer_says();
   test_only_an_allocator_means_memory();
   test_fair_chunked_prefill_policy();
