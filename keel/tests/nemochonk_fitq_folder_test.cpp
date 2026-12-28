@@ -425,6 +425,63 @@ void test_helpers_read_the_same_model() {
     assert(g > 0.0 && g < 1.5 * gpu);
   }
 
+  // Two pieces under way at once, half a block apart, and again behind them, where the sparse attention
+  // has to choose its places: what the GPU alone gives, reading one after the other.
+  {
+    NemoChonkInitOptions pairs = opts, plain{};
+    pairs.reading_helper_neural = false;
+    pairs.reading_helper_pairs = true;
+    pairs.max_ctx = plain.max_ctx = 1024;
+    pairs.max_batch = plain.max_batch = 128;
+    NemoChonkInitOptions single = pairs;  // the same helpers, one piece after the other
+    single.reading_helper_pairs = false;
+    NemoChonkAqlEngine with, without, one;
+    assert(with.init(pairs, err) && with.load_model(folder, err) && without.init(plain, err) && without.load_model(folder, err) &&
+           one.init(single, err) && one.load_model(folder, err));
+    auto text = [](int32_t from, int32_t n) {
+      std::vector<int32_t> t(static_cast<size_t>(n));
+      for (int32_t i = 0; i < n; ++i) t[static_cast<size_t>(i)] = ((from + i) * 37 + (from + i) * (from + i)) % TinyFolder::kVocab;
+      return t;
+    };
+    std::vector<int32_t> am;
+    std::vector<std::vector<float>> first;
+    for (int again = 0; again < 3; ++again) {
+      with.reset_state();
+      without.reset_state();
+      one.reset_state();
+      int32_t at = 0, step = 0;
+      double worst = 0.0, usual = 0.0;
+      for (const int32_t n : {256, 240, 1, 1, 200, 1}) {  // the second pair ends short; 200 is a pair too
+        std::vector<float> a, b;
+        const auto t = text(at, n);
+        if (!with.forward_trunk(t, 1, am, &a, err)) std::fprintf(stderr, "pair: %s\n", err.c_str());
+        assert(!a.empty() && without.forward_trunk(t, 1, am, &b, err));
+        assert(with.pos() == without.pos());
+        worst = std::max(worst, worst_gap(a, b));
+        std::vector<float> c;
+        assert(one.forward_trunk(t, 1, am, &c, err));
+        usual = std::max(usual, worst_gap(c, b));
+        if (again == 0) first.push_back(a);
+        else assert(std::memcmp(a.data(), first[static_cast<size_t>(step)].data(), a.size() * sizeof(float)) == 0);
+        at += n;
+        ++step;
+      }
+      if (again == 0) std::printf("      pairs: worst %.2e of the peak from the GPU alone, one by one %.2e\n", worst, usual);
+      assert(worst > 0.0 && worst < 2.0 * usual);
+    }
+    std::printf("  ok  two pieces read at once are the same text, and the same bits every time\n");
+
+    pairs.reading_helper_fail_after = 1;
+    NemoChonkAqlEngine failing;
+    assert(failing.init(pairs, err) && failing.load_model(folder, err));
+    std::vector<float> a;
+    assert(failing.forward_trunk(text(0, 256), 1, am, &a, err));
+    assert(!failing.forward_trunk(text(256, 256), 1, am, &a, err) && err.find("as the test asked") != std::string::npos);
+    failing.reset_state();
+    assert(failing.forward_trunk(text(0, 8), 1, am, &a, err));
+    std::printf("  ok  a helper that fails ends both pieces, and the engine goes on\n");
+  }
+
   // A helper that fails is an error of that piece, not a hang, and not of the next.
   opts.reading_helper_fail_after = 1;
   opts.max_ctx = 512;

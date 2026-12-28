@@ -47,6 +47,8 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <condition_variable>
+#include <mutex>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -306,6 +308,7 @@ struct NemoChonkInitOptions {
   // Engine's compiled products are kept in reading_helper_dir.
   int32_t reading_helper_tokens = 0;
   std::string reading_helper_dir;
+  bool reading_helper_pairs = false;       // read two pieces at once, half a block apart, each up to max_batch
   bool reading_helper_neural = true;       // false: the CPU's matrix units are the only helper
   int32_t reading_helper_fail_after = -1;  // tests: the CPU's part fails from this piece on
   int32_t warm_mtp_max_tokens = 2048;  // Prompt places whose look-back rows the MTP drafter gets (window: dsa_topk)
@@ -1397,6 +1400,19 @@ class NemoChonkAqlEngine {
       std::vector<float> chunk_vembeds;
       while (off < M) {
         const int32_t chunk = std::min(opts_.max_batch, M - off);
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        if (const int32_t next = std::min(opts_.max_batch, M - off - chunk);
+            next > 0 && !(vis_scatter && vis_scatter->n_rows > 0) && reading_paired(chunk, next)) {
+          const bool last = (off + chunk + next == M);
+          if (!forward_pair_metal(tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk + next)), chunk,
+                                  last ? std::min(n_logit_rows, next) : 0, out_argmax, last ? out_last_logits : nullptr,
+                                  out_all_h, last ? out_all_logits : nullptr, err)) {
+            return false;
+          }
+          off += chunk + next;
+          continue;
+        }
+#endif
         const bool is_last = (off + chunk == M);
         const int32_t lr = is_last ? std::min(n_logit_rows, chunk) : 0;
         VisionScatterView cview{};
@@ -12631,8 +12647,6 @@ class NemoChonkAqlEngine {
       std::vector<std::unique_ptr<neural_engine::Plane>> plane;  // one for each block of tokens
       std::vector<catalyst_metal::MetalUmaAlloc> buf;
     };
-    Shared* ne_x = nullptr;                 // what the helpers read, if the Neural Engine is one of them
-    Shared* ne_z = nullptr;                 // where it writes
     catalyst_metal::MetalUmaAlloc cpu_w{};  // halves, [cpu_rows][cols]
     int32_t cols = 0, cpu_rows = 0;
   };
@@ -12678,11 +12692,15 @@ class NemoChonkAqlEngine {
     m_help_cpu_.stop();
     for (auto& h : m_help_) metal_dev_.free_shared(h.cpu_w);
     m_help_.clear();
-    for (auto& [rows, plane] : m_help_planes_) {
-      for (auto& buf : plane.buf) metal_dev_.free_shared(buf);
+    for (auto* w : {&m_walk_, &m_other_walk_}) {
+      for (auto& [rows, plane] : w->planes) {
+        for (auto& buf : plane.buf) metal_dev_.free_shared(buf);
+      }
+      w->planes.clear();
+      metal_dev_.free_shared(w->any_x);
+      metal_dev_.free_shared(w->cpu_z);
     }
-    m_help_planes_.clear();
-    for (auto* b : {&m_help_any_x_buf_, &m_help_cpu_z_buf_}) metal_dev_.free_shared(*b);
+    metal_dev_.free_shared(m_other_scratch_);
   }
 
   // Divide the rows of `mats`, one after another, by the speeds given, in blocks of 128.
@@ -12761,6 +12779,8 @@ class NemoChonkAqlEngine {
       err = "this machine has no Neural Engine to help with reading";
       return false;
     }
+    // While the GPU walks one piece's experts the helpers can do another piece's shared expert, whole.
+    const bool pairs = opts_.reading_helper_pairs;
     // Trillions of products a second on an M3 Ultra with 60 GPU cores, all three at work.
     constexpr float kGpu = 8.5f, kCpu = 2.0f;
     const float kNe = opts_.reading_helper_neural ? 6.5f : 0.0f;
@@ -12768,16 +12788,16 @@ class NemoChonkAqlEngine {
     int32_t any_cols = 0, cpu_rows = 0;
     // Planes of the same height are one: a handout's input is read before the next one's is written, and
     // inputs and results are kept apart.
-    auto plane = [&](int32_t rows, bool result) -> Handout::Shared* {
-      auto& p = m_help_planes_[{rows, result}];
+    auto plane = [&](int32_t rows, bool result) {
+      auto& p = m_walk_.planes[{rows, result}];
       while (static_cast<int32_t>(p.plane.size()) < m_help_blocks_) {
         auto one = neural_engine::Plane::make(rows, T, err);
         catalyst_metal::MetalUmaAlloc buf{};
-        if (!one || !metal_dev_.adopt_shared(one->data(), one->size(), buf, err)) return nullptr;
+        if (!one || !metal_dev_.adopt_shared(one->data(), one->size(), buf, err)) return false;
         p.plane.push_back(std::move(one));
         p.buf.push_back(buf);
       }
-      return &p;
+      return true;
     };
     auto add = [&](std::vector<const DevMatrix*> mats, float gpu, float ne) {
       for (const auto* m : mats) {
@@ -12786,9 +12806,7 @@ class NemoChonkAqlEngine {
       auto& h = m_help_.emplace_back();
       if (!make_handout(std::move(mats), gpu, ne, kCpu, h, err)) return false;
       if (h.product) {
-        h.ne_x = plane(h.cols, false);
-        h.ne_z = plane(h.product->spec().rows, true);
-        if (!h.ne_x || !h.ne_z) return false;
+        if (!plane(h.cols, false) || !plane(h.product->spec().rows, true)) return false;
       } else {
         any_cols = std::max(any_cols, h.cols);
       }
@@ -12800,13 +12818,18 @@ class NemoChonkAqlEngine {
     // short block are done before the Neural Engine would be under way.
     int32_t lone = 0;
     if (T >= 256) {
-      lone = 120;
+      lone = 126;
       for (const auto& db : dev_blocks_) lone -= db.is_mtp ? 0 : 1;
     }
-    auto add_lone = [&](const DevMatrix* mat) {
-      const bool neural = kNe > 0.0f && lone > 0 && mat->cols >= 4096 && mat->cols <= kMostNeuralInputs;
+    int32_t shared_experts = 0;  // matrices of theirs still to come: they have the first claim
+    for (const auto& db : dev_blocks_) shared_experts += (!db.is_mtp && experts_beside_attention(db)) ? 2 : 0;
+    experts_beside_attention_anywhere_ = shared_experts > 0;
+    auto add_lone = [&](const DevMatrix* mat, bool of_shared_expert = false) {
+      const bool neural = kNe > 0.0f && mat->cols >= 4096 && mat->cols <= kMostNeuralInputs &&
+                          lone > (of_shared_expert ? 0 : shared_experts);
       if (neural) --lone;
-      return add({mat}, kGpu, neural ? kNe : 0.0f);
+      if (of_shared_expert) --shared_experts;
+      return add({mat}, of_shared_expert && pairs ? 0.0f : kGpu, neural ? kNe : 0.0f);
     };
     for (const auto& db : dev_blocks_) {
       if (db.is_mtp) continue;
@@ -12818,7 +12841,7 @@ class NemoChonkAqlEngine {
                                           add({&db.attn_q, &db.attn_k, &db.attn_v}, gpu, kNe));
       if (!attention || !add_lone(&db.attn_out)) return false;
       if (db.has_dense_ffn && (!add_lone(&db.ffn_up) || !add_lone(&db.ffn_down))) return false;
-      if (db.has_moe && (!add_lone(&db.ffn_up_shexp) || !add_lone(&db.ffn_down_shexp))) return false;
+      if (db.has_moe && (!add_lone(&db.ffn_up_shexp, experts_beside_attention(db)) || !add_lone(&db.ffn_down_shexp, experts_beside_attention(db)))) return false;
     }
     if (m_help_.empty()) {
       err = "no block of this model gains from reading helpers";
@@ -12826,9 +12849,30 @@ class NemoChonkAqlEngine {
     }
     const size_t t = static_cast<size_t>(T) * static_cast<size_t>(m_help_blocks_);
     m_help_count_ = 0;
-    return metal_dev_.alloc_shared(static_cast<size_t>(any_cols) * t * sizeof(uint16_t), m_help_any_x_buf_, err) &&
-           metal_dev_.alloc_shared(static_cast<size_t>(cpu_rows) * t * sizeof(float), m_help_cpu_z_buf_, err) &&
-           m_help_ready_.init(metal_dev_, err) && m_help_ne_.start(metal_dev_, err) && m_help_cpu_.start(metal_dev_, err);
+    auto memory = [&](WalkMemory& w) {
+      return metal_dev_.alloc_shared(static_cast<size_t>(any_cols) * t * sizeof(uint16_t), w.any_x, err) &&
+             metal_dev_.alloc_shared(static_cast<size_t>(cpu_rows) * t * sizeof(float), w.cpu_z, err);
+    };
+    if (!memory(m_walk_)) return false;
+    if (pairs) {
+      std::vector<std::pair<int32_t, bool>> heights;
+      for (const auto& [key, p] : m_walk_.planes) heights.push_back(key);
+      std::swap(m_walk_, m_other_walk_);
+      bool ok = metal_dev_.alloc_shared(m_scratch_buf_.size, m_other_scratch_, err) && memory(m_walk_);
+      for (const auto& [rows, result] : heights) ok = ok && plane(rows, result);
+      std::swap(m_walk_, m_other_walk_);
+      if (!ok) return false;
+    }
+    return m_help_ready_.init(metal_dev_, err) && m_help_ne_.start(metal_dev_, err) && m_help_cpu_.start(metal_dev_, err);
+  }
+
+  [[nodiscard]] const Handout::Shared* plane_of(const Handout& h, bool result) const {
+    return h.product ? &m_walk_.planes.at({result ? h.product->spec().rows : h.cols, result}) : nullptr;
+  }
+  void change_walks() noexcept {
+    std::swap(m_walk_, m_other_walk_);
+    std::swap(m_scratch_buf_, m_other_scratch_);
+    m_walks_changed_ = !m_walks_changed_;
   }
 
   // The handout that starts with this matrix, while a round is on.
@@ -12881,18 +12925,137 @@ class NemoChonkAqlEngine {
     bool on_;
   };
 
+  // Two neighbouring pieces of a prompt written into one burst by two walks that take turns. The second
+  // starts when the first has handed out its first shared expert, and stays half a block behind: then the
+  // helpers do one piece's shared expert, and its attention, while the GPU walks the other's experts. The
+  // first is always the one ahead, so each block's state and memory stand before the second needs them.
+  // Only the walk whose turn it is touches the engine; turning changes the scratch memory with it.
+  class ReadingPair {
+   public:
+    explicit ReadingPair(NemoChonkAqlEngine& e) : burst(e.metal_dev_, /*side_by_side=*/true), round(e, true), e_(e) {}
+
+    catalyst_metal::MetalBurstBuilder burst;
+    ReadingRound round;
+
+    // Let the other walk write on. `start`: also if it has not begun yet. False if the other one failed.
+    bool turn(int me, bool start = false) {
+      std::unique_lock<std::mutex> lk(mu_);
+      if (failed_) return false;
+      if (ended_[1 - me] || (me == 0 && !begun_ && !start)) return true;
+      begun_ = true;
+      hand_over(lk, me);
+      return !failed_;
+    }
+    // This walk has written all it has. The later one sends the burst and waits for it.
+    bool end(int me, std::string& err) {
+      std::unique_lock<std::mutex> lk(mu_);
+      ended_[me] = begun_ = true;
+      if (ended_[1 - me] && !failed_) {
+        std::string why;
+        if (!burst.submit_and_wait(why) || !round.finish(why)) fail(why);
+      }
+      hand_over(lk, me);
+      if (failed_) err = why_;
+      return !failed_;
+    }
+    // This walk's function has returned.
+    void leave(int me, bool ok, const std::string& err) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!ok) fail(err);
+      ended_[me] = begun_ = left_[me] = true;
+      if (!left_[1 - me]) e_.change_walks();
+      whose_ = 1 - me;
+      cv_.notify_all();
+    }
+    // Before the second walk's function is called: false if there is nothing to begin.
+    bool wait_to_begin() {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return whose_ == 1; });
+      return !failed_;
+    }
+
+   private:
+    void fail(const std::string& why) {
+      if (!failed_) why_ = why;
+      failed_ = true;
+    }
+    void hand_over(std::unique_lock<std::mutex>& lk, int me) {
+      if (left_[1 - me]) return;
+      e_.change_walks();
+      whose_ = 1 - me;
+      cv_.notify_all();
+      cv_.wait(lk, [&] { return whose_ == me; });
+    }
+
+    NemoChonkAqlEngine& e_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::string why_;
+    int whose_ = 0;
+    bool begun_ = false, failed_ = false, ended_[2] = {}, left_[2] = {};
+  };
+
+  // Whether the next two pieces, of M and M2 tokens, can be read as a pair.
+  [[nodiscard]] bool reading_paired(int32_t M, int32_t M2) const noexcept {
+    return m_other_scratch_.valid() && reading_helped(M) && reading_helped(M2) && experts_beside_attention_anywhere_;
+  }
+
+  bool forward_pair_metal(std::span<const int32_t> tokens, int32_t M, int32_t n_logit_rows, std::vector<int32_t>& out_argmax,
+                          std::vector<float>* out_last_logits, std::vector<float>* out_all_h,
+                          std::vector<std::vector<float>>* out_all_logits, std::string& err) {
+    auto& sl = mslots_[static_cast<size_t>(active_slot_)];
+    const int32_t N = static_cast<int32_t>(tokens.size()), end = sl.cur_pos + N;
+    // Nothing may move or grow once the first commands are on their way.
+    size_t scores = 0;
+    for (const int32_t kv : {sl.cur_pos + M, end}) {
+      if (kv > arch_.dsa_topk) {
+        const int32_t rows = std::max(M, N - M);
+        scores = std::max(scores, static_cast<size_t>(dsa_band_rows(rows, kv)) * static_cast<size_t>(kv) * sizeof(float));
+      }
+    }
+    if (!ensure_slot_gdp_backed_metal(sl, err) || !ensure_dsa_kv_backed_metal(sl, end, err) ||
+        (scores > 0 && !ensure_idx_scores_backed_metal(scores, err))) {
+      return false;
+    }
+    ReadingPair pair(*this);
+    if (!pair.burst.begin(err)) return false;
+    std::vector<float> second_h;
+    std::string second_err;
+    bool second_ok = false;
+    std::thread second([&] {
+      if (pair.wait_to_begin()) {
+        second_ok = forward_trunk_chunk_metal_impl(tokens.subspan(static_cast<size_t>(M)), n_logit_rows, out_argmax,
+                                                   out_last_logits, out_all_h ? &second_h : nullptr, {}, out_all_logits,
+                                                   false, second_err, nullptr, &pair, 1);
+      }
+      pair.leave(1, second_ok, second_err);
+    });
+    std::vector<int32_t> none;
+    const bool first_ok = forward_trunk_chunk_metal_impl(tokens.first(static_cast<size_t>(M)), 0, none, nullptr, out_all_h, {},
+                                                         nullptr, false, err, nullptr, &pair, 0);
+    pair.leave(0, first_ok, err);
+    second.join();
+    if (m_walks_changed_) change_walks();
+    if (first_ok && !second_ok) err = second_err;
+    if (first_ok && second_ok && out_all_h) out_all_h->insert(out_all_h->end(), second_h.begin(), second_h.end());
+    return first_ok && second_ok;
+  }
+
   // Both helpers' parts of a handout for M tokens, once the GPU has come to `count`.
   void post_reading_jobs(const Handout& h, int32_t M, uint64_t count) {
     const int32_t t = opts_.reading_helper_tokens;
     if (h.product) {
-      m_help_ne_.post(m_help_ready_, count, [&h, blocks = static_cast<size_t>(reading_blocks(M))](std::string& why) {
+      m_help_ne_.post(m_help_ready_, count, [&h, x = plane_of(h, false), z = plane_of(h, true),
+                                             blocks = static_cast<size_t>(reading_blocks(M))](std::string& why) {
         bool ok = true;
-        for (size_t i = 0; ok && i < blocks; ++i) ok = h.product->run(*h.ne_x->plane[i], *h.ne_z->plane[i], why);
+        for (size_t i = 0; ok && i < blocks; ++i) ok = h.product->run(*x->plane[i], *z->plane[i], why);
         return ok;
       });
     }
     if (h.cpu_rows > 0) {
-      m_help_cpu_.post(m_help_ready_, count, [this, &h, M, t, fail = m_help_fail_](std::string& why) {
+      m_help_cpu_.post(m_help_ready_, count, [&h, M, t, fail = m_help_fail_, planes = plane_of(h, false),
+                                              any_x = static_cast<const uint16_t*>(m_walk_.any_x.host_ptr),
+                                              z = static_cast<float*>(m_walk_.cpu_z.host_ptr)](std::string& why) {
         if (fail) {
           why = "a helper failed, as the test asked";
           return false;
@@ -12901,11 +13064,10 @@ class NemoChonkAqlEngine {
         bool ok = true;
         for (int32_t i = 0; ok && i * t < M; ++i) {
           const size_t n = static_cast<size_t>(i);
-          const uint16_t* x = h.product ? h.ne_x->plane[n]->data()
-                                        : static_cast<const uint16_t*>(m_help_any_x_buf_.host_ptr) + n * static_cast<size_t>(h.cols) * block;
+          const uint16_t* x = planes ? planes->plane[n]->data() : any_x + n * static_cast<size_t>(h.cols) * block;
           ok = cpu_matrix_product(static_cast<const uint16_t*>(h.cpu_w.host_ptr), h.cpu_rows, h.cols, x,
-                                  h.product ? h.ne_x->plane[n]->stride() : block, std::min(t, M - i * t),
-                                  static_cast<float*>(m_help_cpu_z_buf_.host_ptr) + n * static_cast<size_t>(h.cpu_rows) * block,
+                                  planes ? planes->plane[n]->stride() : block, std::min(t, M - i * t),
+                                  z + n * static_cast<size_t>(h.cpu_rows) * block,
                                   block, kReadingHelperThreads, why);
         }
         return ok;
@@ -12920,12 +13082,13 @@ class NemoChonkAqlEngine {
                        std::string& err, YOf&& y_of, Meanwhile&& meanwhile) {
     const DevMatrix& first = *h.mats[0];
     const int32_t K = h.cols, T = opts_.reading_helper_tokens;
-    const int32_t in_stride = h.product ? static_cast<int32_t>(h.ne_x->plane[0]->stride()) : T;
+    const Handout::Shared *ne_x = plane_of(h, false), *ne_z = plane_of(h, true);
+    const int32_t in_stride = h.product ? static_cast<int32_t>(ne_x->plane[0]->stride()) : T;
     const uint32_t bands = static_cast<uint32_t>((M + 15) / 16);
     std::array<uint64_t, kReadingBlocks> x_planes{};
     for (size_t i = 0; i < static_cast<size_t>(m_help_blocks_); ++i) {
-      x_planes[i] = h.product ? h.ne_x->buf[i].gpu_addr
-                              : m_help_any_x_buf_.gpu_addr + i * static_cast<size_t>(K) * static_cast<size_t>(T) * sizeof(uint16_t);
+      x_planes[i] = h.product ? ne_x->buf[i].gpu_addr
+                              : m_walk_.any_x.gpu_addr + i * static_cast<size_t>(K) * static_cast<size_t>(T) * sizeof(uint16_t);
     }
     const uint64_t sum_va = m_scratch_buf_.gpu_addr + sc_.help_sum_off, count = ++m_help_count_;
     post_reading_jobs(h, M, count);
@@ -12957,11 +13120,11 @@ class NemoChonkAqlEngine {
       wait = false;
     }
     auto take = [&](const Handout::Part& p, bool ne) {
-      const size_t stride = ne ? h.ne_z->plane[0]->stride() : static_cast<size_t>(T);
+      const size_t stride = ne ? ne_z->plane[0]->stride() : static_cast<size_t>(T);
       std::array<uint64_t, kReadingBlocks> halves{}, floats{};
       for (size_t i = 0; i < static_cast<size_t>(m_help_blocks_); ++i) {
-        if (ne) halves[i] = h.ne_z->buf[i].gpu_addr + p.row * stride * sizeof(uint16_t);
-        else floats[i] = m_help_cpu_z_buf_.gpu_addr + (i * static_cast<size_t>(h.cpu_rows) + p.row) * stride * sizeof(float);
+        if (ne) halves[i] = ne_z->buf[i].gpu_addr + p.row * stride * sizeof(uint16_t);
+        else floats[i] = m_walk_.cpu_z.gpu_addr + (i * static_cast<size_t>(h.cpu_rows) + p.row) * stride * sizeof(float);
       }
       const bool ok = burst.push_args(*mk_.fitq2_plane_out, static_cast<uint32_t>(p.rows / 128), bands, 1u, 512u, 1u, 1u,
                                       wait, err, halves, floats, p.mat->sc_va, p.mat->svh_va, sum_va, y_of(*p.mat),
@@ -12976,7 +13139,9 @@ class NemoChonkAqlEngine {
   }
 
   // A block's routed experts by themselves: from the residual's second read to sc_.upd2_off.
-  bool emit_routed_experts(catalyst_metal::MetalBurstBuilder& burst, const DevBlock& db, int32_t M, std::string& err) {
+  // `after_w1` is pushed between the experts' two products.
+  bool emit_routed_experts(catalyst_metal::MetalBurstBuilder& burst, const DevBlock& db, int32_t M, std::string& err,
+                           const std::function<bool()>& after_w1) {
     auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
     const uint64_t x = sc_va(sc_.norm2_f32_off), z = fitq2_out_va(0, M);
     const int32_t L = arch_.moe_latent_dim;
@@ -12988,7 +13153,7 @@ class NemoChonkAqlEngine {
            burst.push_args(*mk_.router_topk, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, false, err,
                            sc_va(sc_.router_logits_off), db.ffn_exp_probs_b, sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
                            M, arch_.n_experts, arch_.top_k, arch_.routed_scale, arch_.router_bias_in_score_space ? 1 : 0) &&
-           emit_metal_moe_exps(burst, db, M, arch_.top_k, arch_.expert_hidden_dim, L, err) &&
+           emit_metal_moe_exps(burst, db, M, arch_.top_k, arch_.expert_hidden_dim, L, err, after_w1) &&
            burst.push_args(*mk_.moe_reduce_rmsnorm, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
                            sc_va(sc_.moe_lat_part_off), db.ffn_routed_norm, sc_va(sc_.lat_out_off),
                            sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), M, arch_.top_k, L, arch_.norm_eps) &&
@@ -13060,7 +13225,8 @@ class NemoChonkAqlEngine {
       std::vector<std::vector<float>>* out_all_logits,
       bool tree_mode,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      ReadingPair* pair = nullptr, int me = 0) {
     const bool is_multi = !multi_slots.empty();
     const bool has_vis_scatter = (vis_scatter != nullptr && vis_scatter->n_rows > 0);
     if (has_vis_scatter && is_multi) {
@@ -13071,7 +13237,8 @@ class NemoChonkAqlEngine {
     const int32_t D = arch_.dim;
     const int32_t S = arch_.num_residuals;
     auto& sl = mslots_[static_cast<size_t>(active_slot_)];
-    const int32_t pos0 = is_multi ? 0 : sl.cur_pos;
+    // The second of a pair stands behind the first, which has not been counted yet when it begins.
+    const int32_t pos0 = is_multi ? 0 : sl.cur_pos + ((pair && me == 1) ? opts_.max_batch : 0);
     int32_t n_sparse_slots = 0;
     int32_t max_sparse_seq = 0;
     int32_t max_slot_seq = 0;
@@ -13175,10 +13342,12 @@ class NemoChonkAqlEngine {
 
     const bool idx_tq4 = idx_k_is_tq4();
     auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
-    catalyst_metal::MetalBurstBuilder burst(metal_dev_, /*side_by_side=*/fitq2_trunk_);
+    std::optional<catalyst_metal::MetalBurstBuilder> own_burst;
+    if (!pair) own_burst.emplace(metal_dev_, /*side_by_side=*/fitq2_trunk_);
+    auto& burst = pair ? pair->burst : *own_burst;
     if (!burst.begin(err)) return false;
     const bool helped = reading_helped(M) && !is_multi && !tree_mode && !record_gdp_trace;
-    ReadingRound round(*this, helped);
+    ReadingRound own_round(*this, helped && !pair);
 
     auto emit_quant = [&](uint64_t x_va, uint64_t qs_va, uint64_t qd_va, int32_t m_rows, int32_t K) -> bool {
       return burst.push_args(*mk_.quant_x, static_cast<uint32_t>(m_rows), 1u, 1u, 256u, 1u, 1u, true, err,
@@ -13254,7 +13423,7 @@ class NemoChonkAqlEngine {
                                               : &m == &db.attn_v ? sc_.v_off : sc_.gate_off);
                                },
                                [&] {
-                                 return (!routed_done || emit_routed_experts(burst, db, M, err)) &&
+                                 return (!routed_done || emit_routed_experts(burst, db, M, err, [&] { return !pair || pair->turn(me); })) &&
                                         emit_metal_small_linear(burst, db.ssm_alpha, x, sc_va(sc_.decay_off), M, false, err) &&
                                         emit_metal_small_linear(burst, db.ssm_beta, x, sc_va(sc_.beta_off), M, false, err);
                                })) {
@@ -13395,7 +13564,7 @@ class NemoChonkAqlEngine {
                                  return sc_va(&m == &db.attn_q ? sc_.q_off : &m == &db.attn_k ? sc_.k_off : sc_.v_off);
                                },
                                [&] {
-                                 return (!routed_done || emit_routed_experts(burst, db, M, err)) &&
+                                 return (!routed_done || emit_routed_experts(burst, db, M, err, [&] { return !pair || pair->turn(me); })) &&
                                         (!db.has_dsa_indexer ||
                                          emit_metal_small_linear(burst, db.idx_k, x, sc_va(sc_.idx_k_off), M, false, err));
                                })) {
@@ -13694,15 +13863,18 @@ class NemoChonkAqlEngine {
                                  M, arch_.n_experts, arch_.top_k, arch_.routed_scale,
                                  arch_.router_bias_in_score_space ? 1 : 0);
         };
-        if (routed_done && handout_for(db.ffn_up_shexp)) {
-          // Only the shared expert is left, and it is divided.
-          if (!emit_metal_linear(burst, db.ffn_up_shexp, sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                                 sc_va(sc_.ffn_h_off), M, 0, err) ||
+        if (routed_done && handout_for(db.ffn_up_shexp) && handout_for(db.ffn_down_shexp)) {
+          // Only the shared expert is left, and it is handed out. While the helpers do its two products the
+          // other walk of a pair writes on.
+          const Handout *up = handout_for(db.ffn_up_shexp), *down = handout_for(db.ffn_down_shexp);
+          if (!emit_handed_out(burst, *up, sc_va(sc_.norm1_f32_off), M, err,
+                               [&](const DevMatrix&) { return sc_va(sc_.ffn_h_off); },
+                               [&] { return !pair || pair->turn(me, /*start=*/true); }) ||
               !burst.push_args(*mk_.clamped_relu2, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
                                sc_va(sc_.ffn_h_off), sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                                M, H_sh, arch_.clamp_scale) ||
-              !emit_metal_linear(burst, db.ffn_down_shexp, sc_va(sc_.ffn_h_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                                 sc_va(sc_.upd1_off), M, 0, err)) {
+              !emit_handed_out(burst, *down, sc_va(sc_.ffn_h_off), M, err,
+                               [&](const DevMatrix&) { return sc_va(sc_.upd1_off); }, [&] { return !pair || pair->turn(me); })) {
             return false;
           }
         } else if (routed_done) {
@@ -13785,7 +13957,7 @@ class NemoChonkAqlEngine {
       }
     }
 
-    if (!burst.submit_and_wait(err) || !round.finish(err)) return false;
+    if (pair ? !pair->end(me, err) : (!burst.submit_and_wait(err) || !own_round.finish(err))) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
 
     const float* final_h_ptr = reinterpret_cast<const float*>(m_scratch_buf_.host_bytes() + sc_.norm1_f32_off);
@@ -14560,8 +14732,16 @@ class NemoChonkAqlEngine {
   size_t mtp_feed_rows_cap_ = 0;  // look-back rows written in one burst
   std::deque<Handout> m_help_;  // empty: the GPU reads alone
   bool m_help_on_ = false, m_help_fail_ = false;
-  std::map<std::pair<int32_t, bool>, Handout::Shared> m_help_planes_;  // by height, inputs and results
-  catalyst_metal::MetalUmaAlloc m_help_any_x_buf_{}, m_help_cpu_z_buf_{};
+  // What one walk hands over and takes back. Two pieces of a prompt can be under way, each with its own,
+  // and with a scratch memory of its own.
+  struct WalkMemory {
+    std::map<std::pair<int32_t, bool>, Handout::Shared> planes;  // by height, inputs and results
+    catalyst_metal::MetalUmaAlloc any_x{}, cpu_z{};
+  };
+  WalkMemory m_walk_, m_other_walk_;
+  catalyst_metal::MetalUmaAlloc m_other_scratch_{};
+  bool m_walks_changed_ = false;
+  bool experts_beside_attention_anywhere_ = false;
   catalyst_metal::MetalSharedEvent m_help_ready_;
   MetalHelper m_help_ne_, m_help_cpu_;
   uint64_t m_help_count_ = 0;

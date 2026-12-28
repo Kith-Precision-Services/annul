@@ -2774,10 +2774,11 @@ class NanoScheduler {
     snap_ = std::move(sn);
   }
 
-  // Rows of the next piece of a prompt. Those who write wait for the whole piece.
+  // Rows of the next piece of a prompt. Those who write wait for the whole piece. With reading helpers
+  // the engine reads two pieces at once.
   [[nodiscard]] int32_t piece_rows(bool others_write) const noexcept {
-    return (others_write && opts_.prefill_chunk_shared > 0) ? std::min(opts_.prefill_chunk_shared, opts_.prefill_chunk)
-                                                            : opts_.prefill_chunk;
+    if (others_write && opts_.prefill_chunk_shared > 0) return std::min(opts_.prefill_chunk_shared, opts_.prefill_chunk);
+    return opts_.reading_helpers_dir.empty() || others_write ? opts_.prefill_chunk : 2 * opts_.prefill_chunk;
   }
 
   static bool is_req_cancelled(const std::shared_ptr<NanoRequest>& r) {
@@ -5393,6 +5394,7 @@ int main(int argc, char** argv) {
   // Blocks of 512 serve a turn of a few hundred tokens and a long read alike.
   init_opts.reading_helper_tokens = opts.reading_helpers_dir.empty() ? 0 : std::max(std::min(512, opts.max_batch), (opts.max_batch + 63) / 64 * 16);
   init_opts.reading_helper_dir = opts.reading_helpers_dir;
+  init_opts.reading_helper_pairs = !opts.reading_helpers_dir.empty();
   init_opts.max_slots = opts.serve ? opts.slots : (opts.bench ? opts.slots : 1);
   init_opts.warm_mtp_max_tokens = opts.warm_mtp_max_tokens;
   init_opts.mtp_lookback = opts.mtp_depth > 0;
