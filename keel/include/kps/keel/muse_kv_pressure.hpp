@@ -52,13 +52,22 @@ struct Hold {
   }
 };
 
+// Which of two copies goes first: the one whose time runs out first, where they carry one, then the one longest not used.
+template<class Copy>
+[[nodiscard]] constexpr bool goes_before(const Copy& a, const Copy& b) noexcept {
+  if constexpr (requires { a.idle_since; }) {
+    if (a.idle_since != b.idle_since) return a.idle_since < b.idle_since;
+  }
+  return a.last_used_seq < b.last_used_seq;
+}
+
 // The copy used longest ago among those `may_go` allows, or pool.size().
 template<class Pool, class MayGo>
 [[nodiscard]] size_t snapshot_victim(const Pool& pool, const int32_t* pinned, MayGo may_go) noexcept {
   size_t victim = pool.size();
   for (size_t i = 0; i < pool.size(); ++i) {
     if ((pinned && static_cast<int32_t>(i) == *pinned) || !may_go(pool[i])) continue;
-    if (victim == pool.size() || pool[i].last_used_seq < pool[victim].last_used_seq) victim = i;
+    if (victim == pool.size() || goes_before(pool[i], pool[victim])) victim = i;
   }
   return victim;
 }
@@ -74,18 +83,23 @@ inline constexpr int32_t kTakenCopyS = 600;
 template<class Copy>
 [[nodiscard]] constexpr bool is_spare(const Copy& c) noexcept { return c.taken == 1 && !c.alone; }
 
-// The standby copy to give up first, or pool.size(): a spare one, then the one whose caller has been away longest. With
-// `than`, of the latter only one away since before that: a newer page never goes for an older one.
-// `keep`: the copy_id of one that stays whatever its age, 0 for none.
+// The longest a page may ever wait when a serve sets no limit: ten years.
+inline constexpr int32_t kNoIdleLimitS = 315'360'000;
+
+// The standby copy to give up first, or pool.size(): a spare one, then the one whose time runs out first. With `than`,
+// of the latter only one idle since before that: a newer page never goes for an older one. With `asked_since`, none whose
+// caller has come back since then and waits for it. `keep`: the copy_id of one that stays whatever its age, 0 for none.
 template<class Pool, class Time>
-[[nodiscard]] size_t oldest_standby(const Pool& pool, const int32_t* pinned, const Time* than, uint64_t keep = 0u) noexcept {
+[[nodiscard]] size_t oldest_standby(const Pool& pool, const int32_t* pinned, const Time* than, uint64_t keep = 0u,
+                                    const Time* asked_since = nullptr) noexcept {
   size_t oldest = pool.size();
   for (size_t i = 0; i < pool.size(); ++i) {
     const auto& c = pool[i];
     if (!c.standby || (pinned && static_cast<int32_t>(i) == *pinned) || (keep != 0u && c.copy_id == keep)) continue;
-    if (than && !is_spare(c) && !(c.lane_last_used < *than)) continue;
+    if (than && !is_spare(c) && !(c.idle_since < *than)) continue;
+    if (asked_since && !is_spare(c) && !(c.lane_last_used < *asked_since)) continue;
     const bool first = oldest == pool.size() ||
-        (is_spare(c) != is_spare(pool[oldest]) ? is_spare(c) : c.lane_last_used < pool[oldest].lane_last_used);
+        (is_spare(c) != is_spare(pool[oldest]) ? is_spare(c) : c.idle_since < pool[oldest].idle_since);
     if (first) oldest = i;
   }
   return oldest;

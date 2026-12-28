@@ -207,4 +207,33 @@ void run_isolated(Fn&& fn) {
 #endif
 }
 
+// The same for a whole test, where a red one does not keep the next from running: it is counted, and all_tests_ran() says so.
+inline int g_red_tests = 0;
+template <typename Fn>
+void on_its_own(Fn&& fn) {
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // what passed before a red line is still said
+    fn();
+    std::fflush(nullptr);
+    _exit(0);
+  }
+  int status = 0;
+  assert(::waitpid(pid, &status, 0) == pid);
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return;
+  ++g_red_tests;
+  std::printf("[RED] the test above did not end well (status %d)\n", status);
+#else
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  fn();
+#endif
+}
+[[nodiscard]] inline int all_tests_ran() {
+  if (g_red_tests > 0) std::printf("%d RED\n", g_red_tests);
+  return g_red_tests > 0 ? 1 : 0;
+}
+
 }  // namespace kps::keel::muse_test

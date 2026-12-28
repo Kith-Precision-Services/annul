@@ -108,6 +108,71 @@ void test_a_call_that_keeps_nothing(NanoScheduler& sched, SamplingParams sp) {
   std::printf("[PASS] a call that keeps nothing finds nothing and leaves nothing, answered or hung up\n");
 }
 
+// Less time than the serve allows: it goes when that is up, and before pages with more time left, however new it is.
+void test_a_page_given_less_time(NanoScheduler& sched, const SamplingParams& sp, int32_t slots) {
+  const std::vector<int32_t> his{16, 37, 16, 51}, hers{17, 38, 17, 52};
+  auto brief = sp, short_one = sp;
+  brief.cache_ttl_s = 1;
+  short_one.cache_ttl_s = 60;
+  for (int32_t i = 0; i < slots; ++i) (void)ask(sched, {18 + i, 1, 1, 1}, sp);  // no lane is empty
+  assert(ask(sched, his, sp).cached == 0 && ask(sched, hers, brief).cached == 0 && ask(sched, hers, brief).cached == hers.size());
+  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+  assert(ask(sched, hers, short_one).cached == 0 && ask(sched, his, sp).cached == his.size());
+  assert(ask(sched, hers, short_one).cached == hers.size());  // the newest page of all
+  (void)ask(sched, {31, 1, 1, 1}, sp);
+  assert(ask(sched, his, sp).cached == his.size() && ask(sched, hers, short_one).cached == 0);
+  std::printf("[PASS] a page given less time goes when it is up, and before those with more\n");
+}
+
+// One owner, one opening, two kinds of time. His talk was kept with none given; others start from it and go on from the
+// whole of it with half an hour. They neither take his page, nor shorten it, nor lengthen theirs by it.
+void test_his_talk_outlives_those_who_start_from_it(NanoScheduler& sched, const SamplingParams& sp) {
+  const auto later = [&](int32_t seconds) {
+    sched.put_clock_forward_for_test(seconds);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  };
+  const auto and_more = [](std::vector<int32_t> p, std::initializer_list<int32_t> more) { return p.insert(p.end(), more), p; };
+  const std::vector<int32_t> his{20, 39, 18, 53, 9, 25, 44, 12}, on = and_more(his, {41, 7}), hers = and_more(his, {3, 5, 8}), same_opening{20, 39, 18, 53, 1, 2};
+  auto brief = sp;
+  brief.cache_ttl_s = 1800;
+  assert(ask(sched, his, sp).cached == 0);
+  assert(ask(sched, same_opening, brief).cached == 0 && ask(sched, hers, brief).cached == 0);  // read anew: his page is not hers to go on in
+  assert(ask(sched, hers, brief).cached == hers.size());                                       // she has a page of her own
+  later(31 * 60);
+  later(28 * 3600);
+  assert(ask(sched, hers, brief).cached == 0);          // hers went after half an hour
+  assert(ask(sched, on, sp).cached == his.size());      // his is whole, 28 and a half hours on
+  // The other way round: who gives no time may go on in a page that had half an hour, and then it has the long time.
+  later(30 * 3600);
+  assert(ask(sched, hers, brief).cached == 0 && ask(sched, and_more(hers, {6}), sp).cached == hers.size());
+  later(2 * 3600);
+  assert(ask(sched, and_more(hers, {6}), sp).cached > 0);
+  std::printf("[PASS] a talk outlives those who start from it with less time\n");
+}
+
+// Her page has a minute, and she is back within it, but another is being answered for longer than that.
+void test_no_page_runs_out_while_its_caller_waits(NanoScheduler& sched, const SamplingParams& sp) {  // one at work at a time
+  const std::vector<int32_t> hers{50, 11, 7, 29};
+  auto brief = sp;
+  brief.cache_ttl_s = 60;
+  (void)ask(sched, hers, brief);
+  auto at_length = sp;
+  at_length.max_tokens = 1900;
+  const auto busy = sched.submit({30, 1, 2, 3}, at_length, {});
+  while (busy->generated_tokens == 0) std::this_thread::yield();
+  const auto next = sched.submit(hers, brief, {});
+  sched.put_clock_forward_for_test(61);
+  const auto done = [](const std::shared_ptr<NanoRequest>& r) {
+    std::unique_lock<std::mutex> lk(r->mu);
+    r->cv.wait(lk, [&] { return r->done || r->failed; });
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const bool waited = !busy->done && next->generated_tokens == 0;
+  done(next), done(busy);
+  assert(waited && next->cached_tokens == hers.size());
+  std::printf("[PASS] no page runs out while its caller waits\n");
+}
+
 void test_the_fields_are_read_from_the_body() {
   const auto said = [](const std::string& fields, SamplingParams& sp) {
     kps::serve::RenderedPrompt prompt;
@@ -119,8 +184,10 @@ void test_the_fields_are_read_from_the_body() {
   assert(said("", sp) && sp.scope_key.empty() && sp.cache_prompt);
   assert(said(R"(,"scope_key":null,"cache_prompt":null)", sp) && sp.scope_key.empty() && sp.cache_prompt);
   assert(said(R"(,"scope_key":"ab","cache_prompt":false)", sp) && sp.scope_key == "ab" && !sp.cache_prompt);
+  assert(said(R"(,"cache_ttl_s":1800)", sp) && sp.cache_ttl_s == 1800 && said("", sp) && sp.cache_ttl_s == 0);
+  for (const char* wrong : {R"(,"cache_ttl_s":0)", R"(,"cache_ttl_s":-5)", R"(,"cache_ttl_s":"1800")", R"(,"cache_ttl_s":1.5)"}) assert(!said(wrong, sp));
   assert(!said(R"(,"scope_key":7)", sp) && !said(R"(,"cache_prompt":"false")", sp));
-  std::printf("[PASS] scope_key and cache_prompt are read from the body, and refused when they are neither\n");
+  std::printf("[PASS] scope_key, cache_prompt and cache_ttl_s are read from the body, and refused when they are neither\n");
 }
 
 // Three callers write at once, so each one's writing takes nearly as long as all of them together. A shared step whose
@@ -421,19 +488,34 @@ int main() {
   }
 #endif
   const auto gguf = kps::keel::nemochonk_test::build_synthetic_nemochonk_gguf();
-  std::string err;
-  kps::keel::NemoChonkAqlEngine engine;
   kps::keel::NemoChonkInitOptions init{};
   init.max_ctx = 128;
   init.max_batch = 32;
   init.max_slots = 4;
   if (hsaco) init.hsaco_path = hsaco;
-  if (!engine.init(init, err) ||
-      !engine.load_model_from_memory({std::span<const uint8_t>(gguf.data(), gguf.size())}, err)) {
+  const auto load = [&](kps::keel::NemoChonkAqlEngine& engine, const kps::keel::NemoChonkInitOptions& how) {
+    std::string err;
+    if (engine.init(how, err) && engine.load_model_from_memory({std::span<const uint8_t>(gguf.data(), gguf.size())}, err)) return;
     std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
-    return 1;
-  }
+    std::exit(1);
+  };
   const auto tok = letters();
+  {
+    auto longer = init;
+    longer.max_ctx = 2048;
+    kps::keel::NemoChonkAqlEngine engine;
+    load(engine, longer);
+    CliOptions one_at_work{};
+    one_at_work.ctx = longer.max_ctx;
+    one_at_work.min_free_ram_mib = 0;
+    one_at_work.max_active_decode = 1;
+    NanoScheduler sched(engine, tok, one_at_work);
+    SamplingParams greedy{};
+    greedy.temperature = 0.0;
+    test_no_page_runs_out_while_its_caller_waits(sched, greedy);
+  }
+  kps::keel::NemoChonkAqlEngine engine;
+  load(engine, init);
   CliOptions opts{};
   opts.ctx = init.max_ctx;
   opts.min_free_ram_mib = 0;
@@ -450,6 +532,8 @@ int main() {
   test_same_request_again(sched, seeded, 4, "sampled, one seed");
   test_a_page_meets_only_its_owner(sched, greedy);
   test_a_call_that_keeps_nothing(sched, greedy);
+  test_a_page_given_less_time(sched, greedy, init.max_slots);
+  test_his_talk_outlives_those_who_start_from_it(sched, greedy);
   test_a_dropped_page_is_cold(sched, greedy, init.max_slots);
   test_writing_time_is_the_callers_own_wait(sched, greedy);
   test_writing_time_is_the_callers_own_wait(sched, seeded);
