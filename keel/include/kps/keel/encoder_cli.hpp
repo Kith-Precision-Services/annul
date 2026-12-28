@@ -134,9 +134,14 @@ inline bool parse_encoder_cli(int argc, char** argv, EncoderCli& cli, std::strin
   }
   // The AMD driver gives a card to a process once, so each engine there needs
   // a program of its own.
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  const bool auto_means_amd = !cli.hsaco_path.empty();
+#else
+  const bool auto_means_amd = false;  // this build does not read --hsaco
+#endif
   if (cli.services.size() > 1 &&
       (cli.device == EncoderDeviceMode::Aql ||
-       (cli.device == EncoderDeviceMode::Auto && !cli.hsaco_path.empty()))) {
+       (cli.device == EncoderDeviceMode::Auto && auto_means_amd))) {
     err = "several --model in one program need --device cuda or cpu; on AMD start one program for each model";
     return false;
   }

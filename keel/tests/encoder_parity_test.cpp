@@ -862,8 +862,13 @@ void run_gpu_free_suite() {
                           "--model", "b.gguf", "--port", "9002"};
     EncoderCli cli;
     std::string err;
-    assert(!parse_encoder_cli(13, const_cast<char**>(argv), cli, err));
-    assert(err.find("one program for each model") != std::string::npos);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const bool refused = true;
+#else
+    const bool refused = std::string_view(dev) == "aql";  // elsewhere --hsaco is not read
+#endif
+    assert(parse_encoder_cli(13, const_cast<char**>(argv), cli, err) != refused);
+    assert((err.find("one program for each model") != std::string::npos) == refused);
     EncoderCli single;
     err.clear();
     assert(parse_encoder_cli(9, const_cast<char**>(argv), single, err));
