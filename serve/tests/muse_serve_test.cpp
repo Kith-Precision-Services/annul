@@ -290,6 +290,22 @@ void test_what_cannot_be_answered_is_refused() {
   std::printf("[PASS] no messages, or more than one answer, is refused and not passed over\n");
 }
 
+// Six talks idle for longer than their lanes' second. With room on the card all stay where they are and host memory holds
+// none; where the room is nearly full, or by the clock alone, they move out. Every one is there when its caller is back.
+void test_talks_stay_on_a_card_with_room(kps::keel::MuseGlimmerEngine& engine, MuseScheduler& sched, bool stay) {
+  const auto page = [](int i) { return body("S", {words(900, 100 + i)}); };
+  std::vector<int32_t> all;
+  for (int i = 0; i < 6; ++i) all.push_back(ask(sched, page(i)).prompt - 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(4500));  // a second idle, and one lane a quarter of a second
+  const auto st = engine.standby_stats();
+  std::printf("       room %zu KB, in use %zu KB, %llu moved out\n", engine.kv_pool_limit_bytes() >> 10, engine.kv_resident_bytes() >> 10,
+              static_cast<unsigned long long>(st.moved));
+  std::fflush(stdout);
+  assert((st.moved == 0) == stay && (engine.kv_resident_bytes() > 0 || !stay));
+  for (int i = 0; i < 6; ++i) assert(ask(sched, page(i)).warm == all[static_cast<size_t>(i)]);
+  std::printf("[PASS] %s\n", stay ? "idle talks stay on a card that has room" : "idle talks move out where the card is short of room, or by the clock alone");
+}
+
 void test_the_idle_switch_means_one_thing() {
   int32_t s = -7;
   using kps::keel::parse_slot_idle_ttl;
@@ -1062,6 +1078,8 @@ void test_fair_chunked_prefill_policy() {
       assert(parse("--kv-standby-idle-s", "300", o) && o.kv_standby_idle_s == 300);
       assert(parse("--kv-standby-idle-s", "auto", o) && o.kv_standby_idle_s == -1);
       assert(parse("--kv-standby-idle-s", "0", o) && o.kv_standby_idle_s == 0);
+      assert(o.kv_standby_from_pct == 75 && parse("--kv-standby-from", "0", o) && o.kv_standby_from_pct == 0);
+      assert(!parse("--kv-standby-from", "101", o) && !parse("--kv-standby-from", "-1", o) && !parse("--kv-standby-from", "half", o));
       assert(parse("--kv-standby-ram-mib", "8192", o) && o.kv_standby_ram_mib == 8192);
       assert(!parse("--kv-standby-idle-s", "-5", o) && !parse("--kv-standby-idle-s", "soon", o));
       assert(!parse("--kv-standby-ram-mib", "-1", o));
@@ -1406,6 +1424,7 @@ int main() {
   kps::keel::muse_test::on_its_own([&] {
     auto idle = init;
     idle.kv_standby_idle_s = 1;
+    idle.kv_standby_from_pct = 0;  // by the clock alone
     idle.min_free_ram_mib = 64;
     std::string err;
     kps::keel::MuseGlimmerEngine engine;
@@ -1420,12 +1439,39 @@ int main() {
     MuseScheduler sched(engine, tokenizer(), opts);
     test_an_idle_page_waits_in_standby(engine, sched, idle.max_slots);
   });
+  struct { int32_t from_pct; size_t room; bool stay; } const rooms[] = {  // six talks take nearly 6 MB
+      {75, size_t{64} << 20, true}, {75, size_t{6} << 20, false}, {0, size_t{64} << 20, false}, {75, 0u, false}};  // 0: nobody said how much
+  for (const auto& room : rooms) {
+    kps::keel::muse_test::on_its_own([&] {
+      auto seat = init;
+      seat.kv_standby_idle_s = 1;
+      seat.kv_standby_from_pct = room.from_pct;
+      seat.kv_pool_bytes = room.room;
+      seat.max_slots = 8;
+      seat.min_free_ram_mib = 64;
+      std::string err;
+      kps::keel::MuseGlimmerEngine engine;
+      if (!engine.init(seat, err) || !engine.load_from_memory(blob, arch, err)) {
+        std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+        std::exit(1);
+      }
+      if (engine.standby_idle_s() == 0) {
+        std::printf("[SKIP] no card for an idle page to leave\n");
+        return;
+      }
+      auto how = opts;
+      how.ctx = seat.max_ctx;
+      MuseScheduler sched(engine, tokenizer(), how);
+      test_talks_stay_on_a_card_with_room(engine, sched, room.stay);
+    });
+  }
   struct { const char* where; int32_t idle_s, lanes; bool parked; } const homes[] = {
       {"in its lane, no standby", 0, 4, false}, {"in its lane", 3600, 4, false}, {"parked", 120, 4, true}, {"only its lane is free", 3600, 1, false}};
   for (const auto& home : homes) {
     kps::keel::muse_test::on_its_own([&] {
       auto seat = init;
       seat.kv_standby_idle_s = home.idle_s;
+      seat.kv_standby_from_pct = 0;
       seat.max_slots = home.lanes;
       seat.slot_idle_ttl_s = 104400;
       seat.min_free_ram_mib = 64;
@@ -1448,6 +1494,7 @@ int main() {
   kps::keel::muse_test::on_its_own([&] {
     auto seat = init;
     seat.kv_standby_idle_s = seat.max_slots = 1;
+    seat.kv_standby_from_pct = 0;
     seat.max_ctx = 16384;
     seat.slot_idle_ttl_s = 104400;
     seat.min_free_ram_mib = 64;

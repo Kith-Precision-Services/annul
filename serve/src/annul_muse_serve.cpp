@@ -182,6 +182,7 @@ struct CliOptions {
   bool wide_lookback{false};
   int32_t prefix_snapshots{0};
   int32_t kv_standby_idle_s{-1};
+  int32_t kv_standby_from_pct{kps::keel::muse_kv::kStandbyFromPct};
   int32_t kv_standby_ram_mib{0};
   int32_t prefill_sparse_pages{0};
   bool dflash_live_tail{false};
@@ -296,6 +297,9 @@ void print_usage(const char* argv0) {
       << "  --kv-standby-idle-s <S|auto> Move a slot's page to host memory once it has idled S seconds, and back when its\n"
       << "                         caller returns; 0 = off (default: auto = " << kps::keel::muse_kv::kStandbyIdleS
       << " where the card has memory of its own)\n"
+      << "  --kv-standby-from <P>  But only once P of 100 parts of the card's room for pages are in use (default: "
+      << kps::keel::muse_kv::kStandbyFromPct << ";\n"
+      << "                         0 = by the clock alone)\n"
       << "  --kv-standby-ram-mib <N> Most host memory for those pages; the oldest make way (default: 0 = three eighths).\n"
       << "                         An eighth of the host, or --min-free-ram-mib if more, always stays free\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
@@ -798,6 +802,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.kv_standby_idle_s = static_cast<int32_t>(n);
+    } else if (arg == "--kv-standby-from") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 100) { err = "invalid --kv-standby-from (0..100)"; return false; }
+      opts.kv_standby_from_pct = static_cast<int32_t>(n);
     } else if (arg == "--kv-standby-ram-mib") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > (int64_t{1} << 24)) {
@@ -10235,6 +10243,7 @@ int main(int argc, char** argv) {
   init_opts.wide_lookback = opts.wide_lookback;
   init_opts.prefix_snapshots = opts.prefix_snapshots;
   init_opts.kv_standby_idle_s = opts.kv_standby_idle_s;
+  init_opts.kv_standby_from_pct = opts.kv_standby_from_pct;
   init_opts.kv_standby_ram_mib = opts.kv_standby_ram_mib;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
   init_opts.dflash_live_tail = opts.dflash_live_tail;
