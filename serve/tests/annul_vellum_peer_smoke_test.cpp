@@ -744,7 +744,7 @@ void test_http_routes_and_answers() {
 void test_http_keeps_a_page_for_its_owner_only() {
   WideCachePlacement at;
   bool fail = false;
-  const HttpSide http(6, [&](MiniWideToolInput, uint64_t, WideCachePlacement placement, const std::function<bool()>&,
+  const HttpSide http(8, [&](MiniWideToolInput, uint64_t, WideCachePlacement placement, const std::function<bool()>&,
                              const std::function<bool()>&) -> MiniWideToolResult {
     at = placement;
     if (fail) throw std::runtime_error("no");
@@ -782,6 +782,11 @@ void test_http_keeps_a_page_for_its_owner_only() {
   assert(agent("river", "two") == river && agent("lamp", "two") == lamp);
   assert(placed(R"(,"scope_key":"her")").park);
   const auto hers_again = at;
+
+  const auto lasting = placed(R"(,"scope_key":"time")");
+  assert(placed(R"(,"scope_key":"time","cache_ttl_s":1800)").scope != lasting.scope);  // it would shorten that page
+  assert(placed(R"(,"scope_key":"time")") == lasting);
+  assert(placed(R"(,"scope_key":"her")") == hers_again);
 
   fail = true;
   assert(http.chat(R"(,"scope_key":"her")").first == 500 && at == hers_again);

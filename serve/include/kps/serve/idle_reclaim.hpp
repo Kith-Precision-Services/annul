@@ -66,6 +66,13 @@ inline uint64_t next_host_mem_reading() noexcept {
   return read_host_mem_available_bytes();
 }
 
+// A time as a number that only grows, for choosers that compare one; never used comes first. A page given less time may
+// lie before the clock's 0.
+[[nodiscard]] constexpr uint64_t in_order(std::chrono::steady_clock::time_point t) noexcept {
+  if (t == std::chrono::steady_clock::time_point{}) return 0;
+  return static_cast<uint64_t>(t.time_since_epoch().count()) + (1ull << 63);
+}
+
 struct IdleReclaimResult {
   uint64_t ttl_evictions{0};
   uint64_t pressure_evictions{0};

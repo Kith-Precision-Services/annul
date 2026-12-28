@@ -3,6 +3,8 @@
 #pragma once
 
 #include "mini_wide_draft_geometry.hpp"
+#include "kps/keel/slot_idle_ttl.hpp"
+#include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/slot_choice.hpp"
 
 #include <algorithm>
@@ -633,6 +635,7 @@ struct WidePrefixFingerprint {
 class WideNamespaceLruAdmission {
 public:
     static constexpr unsigned max_lanes = 64;
+    static constexpr int32_t kLimitS = kps::keel::kDefaultSlotIdleTtlS;  // no page stays longer, whoever left it
 
     enum class Result { admitted, full, exhausted };
 
@@ -652,14 +655,16 @@ public:
         std::size_t prefix_bytes{0};
     };
 
-    WideNamespaceLruAdmission(unsigned capacity, unsigned limit)
-        : capacity_(capacity), limit_(limit) {
+    using Clock = std::chrono::steady_clock;
+
+    WideNamespaceLruAdmission(unsigned capacity, unsigned limit, std::function<Clock::time_point()> now = Clock::now)
+        : capacity_(capacity), limit_(limit), now_(std::move(now)) {
         if (!capacity_ || capacity_ > max_lanes)
             throw std::invalid_argument("invalid wide admission lane capacity");
     }
 
     Result admit_signed(const std::optional<WideNamespaceKey>& ns, uint64_t request_id, Lease& out,
-                        const WidePrefixFingerprint& prefix = {}) {
+                        const WidePrefixFingerprint& prefix = {}, int32_t ttl_s = 0) {
         out = {};
         if (!request_id) return Result::full;
         std::lock_guard lock(mu_);
@@ -678,15 +683,23 @@ public:
                 this_talk_runs = this_talk_runs || (same_owner && WidePrefixFingerprint::is_warm_continuation(s.pending_prefix, prefix));
                 continue;
             }
-            const int32_t held = s.ns ? std::max(1, s.prefix.bytes()) : 0;
-            const int32_t shared = !same_owner ? 0 : prefix.empty() ? held : WidePrefixFingerprint::shared_prefix_bytes(s.prefix, prefix);
-            choice.offer({static_cast<int32_t>(i), held, shared, s.last_used_seq});
+            const auto since = kps::keel::idle_since(s.last_used_at, s.ttl_s, kLimitS);
+            // A page whose time has run out is no page any more; its memory is freed when the lane is next used.
+            const int32_t held = s.ns && !ran_out(s) ? std::max(1, s.prefix.bytes()) : 0;
+            const bool may_go_on = same_owner && held > 0 && kps::keel::may_take_over(ttl_s, s.ttl_s, kLimitS);
+            const int32_t shared = !may_go_on ? 0 : prefix.empty() ? held : WidePrefixFingerprint::shared_prefix_bytes(s.prefix, prefix);
+            choice.offer({static_cast<int32_t>(i), held, shared, in_order(since), /*less_time=*/since != s.last_used_at});
         }
         const auto victim = static_cast<unsigned>(choice.slot());
-        if (choice.shared() > 0) {
+        // A page with more time than the call gives is not its own to shorten. Where that page goes anyway, because no
+        // other lane is free, the call may as well go on from it.
+        const auto& there = slots_[victim];
+        const bool goes_anyway = ns && there.ns == ns && !prefix.empty() && !ran_out(there) &&
+                                 choice.continues(WidePrefixFingerprint::shared_prefix_bytes(there.prefix, prefix), there.prefix.bytes());
+        if (choice.shared() > 0 || goes_anyway) {
             auto& s = slots_[victim];
             s.active_request_id = request_id;
-            s.last_used_seq = ++lru_clock_;
+            s.ttl_s = ttl_s;
             s.pending_prefix = prefix;
             ++active_;
             if (limit_) ++issued_;
@@ -705,7 +718,7 @@ public:
         if (ns && !is_cold_sibling) {
             slots_[victim].ns = *ns;
             slots_[victim].scope = fresh_scope;
-            slots_[victim].last_used_seq = ++lru_clock_;
+            slots_[victim].ttl_s = ttl_s;
             slots_[victim].prefix = {};
             slots_[victim].pending_prefix = prefix;
             out.placement = WideCachePlacement{victim + 1u, fresh_scope, true};
@@ -715,7 +728,7 @@ public:
             // independent cold lane with fresh monotonic scope, non-publishing (park=false).
             slots_[victim].ns.reset();
             slots_[victim].scope = 0;
-            slots_[victim].last_used_seq = 0;
+            slots_[victim].last_used_at = {};
             slots_[victim].prefix = {};
             slots_[victim].pending_prefix = {};
             out.placement = WideCachePlacement{victim + 1u, fresh_scope, false};
@@ -774,7 +787,7 @@ public:
             legacy_marks_ &= ~(1ull << lease.legacy_principal);
         } else if (slot.ns) {
             if (succeeded && lease.placement.park) {
-                slot.last_used_seq = ++lru_clock_;
+                slot.last_used_at = now_();
                 if (!slot.pending_prefix.empty()) {
                     slot.prefix = std::move(slot.pending_prefix);
                 }
@@ -784,7 +797,7 @@ public:
                 // resident metadata so this now-empty idle slot is chosen first.
                 slot.ns.reset();
                 slot.scope = 0;
-                slot.last_used_seq = 0;
+                slot.last_used_at = {};
                 slot.prefix = {};
                 slot.pending_prefix = {};
             }
@@ -817,16 +830,22 @@ private:
         uint64_t active_request_id{0};
         std::optional<WideNamespaceKey> ns;
         uint64_t scope{0};
-        uint64_t last_used_seq{0};
+        Clock::time_point last_used_at{};  // the end of its last answer
+        int32_t ttl_s{0};                  // how long its caller lets it stay idle, 0 for as long as others
         WidePrefixFingerprint prefix{};
         WidePrefixFingerprint pending_prefix{};
     };
 
+    [[nodiscard]] bool ran_out(const Slot& s) const {
+        return now_() - kps::keel::idle_since(s.last_used_at, s.ttl_s, kLimitS) >= std::chrono::seconds(kLimitS);
+    }
+
     std::mutex mu_;
     const unsigned capacity_, limit_;
+    std::function<Clock::time_point()> now_;
+    uint64_t next_scope_{0};
     unsigned active_{}, issued_{}, succeeded_{};
     uint64_t legacy_marks_{};
-    uint64_t next_scope_{0}, lru_clock_{0};
     std::array<Slot, max_lanes> slots_{};
 };
 

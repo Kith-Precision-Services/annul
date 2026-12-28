@@ -4897,12 +4897,6 @@ class MuseScheduler {
     refresh_snapshots(queue_depth);
   }
 
-  // A time as a number that only grows, for the choosers that compare one. A page given less time may lie before the clock's 0.
-  static uint64_t in_order(std::chrono::steady_clock::time_point t) noexcept {
-    if (t == std::chrono::steady_clock::time_point{}) return 0u;  // never used
-    return static_cast<uint64_t>(t.time_since_epoch().count()) + (1ull << 63);
-  }
-
   // Strictly selects an IDLE slot (never an active/in-use slot). Returns -1 if all slots are busy.
   // Protect long multi-turn trajectories (>2048 tokens) from eviction by short one-shot prompts.
   int32_t pick_idle_slot(const kps::keel::MuseGlimmerEngine::Call& call, int32_t first_message_end, bool has_vision = false) const {
@@ -4914,7 +4908,7 @@ class MuseScheduler {
       // By all the page holds of the request: how far it steps back for its assistant is decided when it is read.
       const int32_t shared = has_vision ? 0 : engine_.reusable_prefix_len(s, call, /*may_draft=*/false);
       const auto& page = snaps[static_cast<size_t>(s)];
-      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()), shared, in_order(page.idle_since),
+      choice.offer({s, static_cast<int32_t>(engine_.slot_tokens(s).size()), shared, kps::serve::in_order(page.idle_since),
                     /*less_time=*/page.idle_since != page.last_used});
     }
     return choice.slot();
@@ -5326,7 +5320,7 @@ class MuseScheduler {
         engine_.clock_now(),
         [](const Snap& s) { return !s.in_use && (s.touched || s.kv_resident_bytes > 0); },
         [](const Snap& s) { return s.asked_for ? s.last_used : s.idle_since; },
-        [](const Snap& s) { return in_order(s.idle_since); },
+        [](const Snap& s) { return kps::serve::in_order(s.idle_since); },
         [this](Snap& s) {
           engine_.reset_slot(s.id);
           s.touched = false;
