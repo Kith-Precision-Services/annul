@@ -138,6 +138,9 @@ struct CliOptions {
   int32_t max_active_decode{0};
   int32_t min_active_decode{1};
   double min_slot_tps{10.0};
+  // Measuring only: run the old step-counted read brake so both arms can be walked on one
+  // binary in one sitting. Not a second path we keep — delete with the old brake.
+  bool ration_legacy_steps{false};
   std::string keep_bf16_o_proj;
   std::vector<kps::keel::MuseRuntimeLoraSpec> runtime_loras;
   int32_t device_ordinal{0};
@@ -325,6 +328,9 @@ void print_usage(const char* argv0) {
       << "  --max-active-decode <K> Max concurrent active decode callers 0..64 (default: 0 = auto)\n"
       << "  --min-active-decode <K> Hard floor for governor active decode callers 1..64 (default: 1)\n"
       << "  --min-slot-tps <F>     Min per-slot tok/s floor for active concurrency (default: 10.0, 0=off)\n"
+      << "  --ration-legacy-steps  MEASURING ONLY: the old step-counted read brake (4 decode steps on one\n"
+      << "                         card, 16 on a pipeline) instead of the promise-paid ledger. For walking\n"
+      << "                         both arms on one binary; it goes away with the old brake.\n"
       << "  --swa-ring-cap <N>     SWA KV ring capacity per slot (0 = auto 4096)\n"
       << "  --elastic-kv           Demand-backed reclaimable KV bands (default: on)\n"
       << "  --no-elastic-kv        Eagerly allocate full --ctx KV upfront\n"
@@ -857,6 +863,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--min-active-decode") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 1 || n > 128) { err = "invalid --min-active-decode (1..128)"; return false; }
       opts.min_active_decode = static_cast<int32_t>(n);
+    } else if (arg == "--ration-legacy-steps") {
+      opts.ration_legacy_steps = true;
+    } else if (arg == "--no-ration-legacy-steps") {
+      opts.ration_legacy_steps = false;
     } else if (arg == "--min-slot-tps") {
       double d = 0.0; if (!parse_f64(need_val(arg), d) || d < 0.0 || d > 100000.0) { err = "invalid --min-slot-tps"; return false; }
       opts.min_slot_tps = d;
@@ -4413,12 +4423,9 @@ static constexpr int32_t kArrivalPrefillTokens = 8192;
   return initial_total_new <= kWarmShortPrefillTokens;
 }
 
-// Backend- and crowd-aware decode steps required between prefill quanta when
-// active decoders are running:
-//  - Warm/short: 2 steps (single-GPU) / 4 steps (PP) so active decoders never freeze.
-//  - Cold: scales inversely with waiting prefill demand (16->2 on PP, 4->1 single-GPU)
-//    so C=12 cold crowds drain rapidly without starving behind active decoders.
-[[nodiscard]] inline constexpr int32_t compute_prefill_decode_stride(
+// The PP cohort ring's OWN share: how many ring rounds run before the ring breaks for a
+// waiting read. This is the pipeline ring's round count, separate from the read brake.
+[[nodiscard]] inline constexpr int32_t compute_pp_ring_rounds(
     bool is_warm_or_short,
     bool pp_active,
     int32_t n_waiting_prefill) noexcept {
@@ -4435,11 +4442,36 @@ static constexpr int32_t kArrivalPrefillTokens = 8192;
                                      : scaled;
 }
 
+// THE OLD READ BRAKE, counted in decode steps. Kept only so both arms can be measured on
+// one binary in one sitting behind --ration-legacy-steps, and then deleted. A step costs
+// 0.05 s with one writer and 0.10 with eight, so a step count silently halves reading's
+// real share as a crowd grows, and it cannot be the same brake on a Strix, an Arc and a
+// pipeline of eight. ReadShareLedger below replaces it.
+[[nodiscard]] inline constexpr int32_t compute_prefill_decode_stride(
+    bool is_warm_or_short,
+    bool pp_active,
+    int32_t n_waiting_prefill) noexcept {
+  return compute_pp_ring_rounds(is_warm_or_short, pp_active, n_waiting_prefill);
+}
+
 // Maximum prefill chunks per scheduler turn:
 //  - Always 1 when active decoders are running (zero multi-chunk decode freeze).
 //  - Always 1 when multiple warm prompts co-arrive without active decode (fair round-robin
 //    so co-arriving warm prompts enter decode together in lockstep).
 //  - Up to 4 when a single solo warm prompt prefills with no active decoders.
+// How many read chunks one turn may take once the ledger has let the read run at all.
+// The writers are protected by the ledger now, not by this, so the only reasons left to
+// stop at one are fairness between callers who arrived together, and keeping the ledger's
+// overshoot to a single chunk while writers are active.
+[[nodiscard]] inline constexpr int32_t compute_read_chunks_per_turn(
+    bool is_warm_or_short,
+    bool has_active_decode,
+    int32_t n_warm_prefilling) noexcept {
+  if (has_active_decode) return 1;
+  if (is_warm_or_short && n_warm_prefilling > 1) return 1;
+  return 4;
+}
+
 [[nodiscard]] inline constexpr int32_t compute_prefill_max_steps(
     bool is_warm_or_short,
     bool has_active_decode,
@@ -4447,6 +4479,78 @@ static constexpr int32_t kArrivalPrefillTokens = 8192;
   if (!is_warm_or_short || has_active_decode || n_warm_prefilling > 1) return 1;
   return 4;
 }
+
+// THE READ BRAKE, counted in the promise itself.
+//
+// A writer must keep `floor` tok/s. Whatever time that promise can spare belongs to
+// reading, and nothing else decides. So the brake needs no per-card constant: it is the
+// same brake on a Strix, an Arc Pro and a pipeline of eight, because the only thing it
+// reads is what the writers are actually getting on THIS card with THIS mind right now.
+//
+//   writers at 50 tok/s against a floor of 10 -> they can spare 80% of the wall to reading
+//   writers at 12 tok/s against a floor of 10 -> they can spare 17%
+//   writers at or under the promise           -> reading keeps only its guaranteed slice
+//
+// The guaranteed slice is never zero: one slow writer must not be able to freeze every
+// read on the box for ever, or a caller's first token has no bound at all.
+//
+// Credit is earned in measured milliseconds by decode waves and spent in measured
+// milliseconds by read chunks. A step count cannot do this: a decode step costs 0.05 s
+// with one writer and 0.10 s with eight, so counting steps silently halves reading's real
+// share exactly as a crowd grows (measured on a B70, 2026-12-28).
+struct ReadShareLedger {
+  static constexpr double kMinReadShare = 0.10;
+  static constexpr double kMaxReadShare = 0.90;
+  // Credit is a float, not a bank: about one read chunk's worth, so a long quiet spell
+  // cannot buy a read the right to starve the writers when they come back.
+  static constexpr double kCreditCapMs = 400.0;
+
+  double credit_ms{kCreditCapMs};  // starts able to read: a read must never wait on a
+                                   // number that only writing can produce
+  double write_tps{0.0};           // measured per-writer tok/s, EMA over decode waves
+
+  // The share of wall time reading may take while the writers hold their promise.
+  [[nodiscard]] static double share_for(double observed_write_tps, double floor_tps) noexcept {
+    if (!(floor_tps > 0.0)) return kMaxReadShare;        // no promise asked for
+    if (!(observed_write_tps > 0.0)) return kMaxReadShare;  // nothing measured yet
+    const double spare = 1.0 - (floor_tps / observed_write_tps);
+    return (spare < kMinReadShare) ? kMinReadShare
+         : (spare > kMaxReadShare) ? kMaxReadShare
+                                   : spare;
+  }
+
+  [[nodiscard]] double share(double floor_tps) const noexcept {
+    return share_for(write_tps, floor_tps);
+  }
+
+  // A decode wave ran for `step_ms` and each writer got `per_slot_tps`. It pays reading
+  // the time the promise can spare.
+  void on_decode_wave(double step_ms, double per_slot_tps, double floor_tps) noexcept {
+    if (!(step_ms > 0.0)) return;
+    if (per_slot_tps > 0.0) {
+      write_tps = (write_tps <= 0.0) ? per_slot_tps : (0.75 * write_tps + 0.25 * per_slot_tps);
+    }
+    const double s = share(floor_tps);
+    credit_ms += step_ms * (s / (1.0 - s));
+    if (credit_ms > kCreditCapMs) credit_ms = kCreditCapMs;
+  }
+
+  // A read chunk took `chunk_ms` of the wall. It spends what the writers paid.
+  void on_read_chunk(double chunk_ms) noexcept {
+    if (chunk_ms > 0.0) credit_ms -= chunk_ms;
+  }
+
+  // Reading runs while the writers have paid for it. With nobody writing there is no
+  // promise to keep and no brake at all.
+  [[nodiscard]] bool may_read(bool has_active_decode) const noexcept {
+    return !has_active_decode || credit_ms >= 0.0;
+  }
+
+  void idle() noexcept {
+    credit_ms = kCreditCapMs;
+    write_tps = 0.0;
+  }
+};
 
 struct PrefillCandidate {
   int32_t sid{-1};
@@ -5400,6 +5504,12 @@ class MuseScheduler {
       int32_t total_demand,
       bool is_speculative = false) {
     const bool changed = gov_.record_step(b, tokens_per_slot, step_ms, total_demand, is_speculative);
+    // The wave pays reading whatever the writers' promise can spare. One place, so all
+    // three decode paths (plain, DFlash-2 ring, plain ring) pay the same way.
+    if (b >= 1 && step_ms > 0.0) {
+      read_ledger_.on_decode_wave(step_ms, 1000.0 * tokens_per_slot / step_ms,
+                                  opts_.min_slot_tps);
+    }
     if (gov_.last_slot_tps > 0.0) {
       last_slot_tps_.store(gov_.last_slot_tps, std::memory_order_relaxed);
     }
@@ -5694,6 +5804,7 @@ class MuseScheduler {
     PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.warm_reads_by_arrival);
     if (pick.sid < 0) {
       decode_steps_since_prefill_ = 0;
+      read_ledger_.idle();
       last_warm_prefill_sid_ = -1;
       return false;
     }
@@ -5710,13 +5821,19 @@ class MuseScheduler {
 
     const bool is_warm_or_short = pick.is_warm_or_short;
     const int32_t n_waiting_prefill = pick.n_bound + pending_prefill_count();
-    const int32_t eff_stride =
-        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
-    if (has_active_decode && decode_steps_since_prefill_ < eff_stride) {
+    if (opts_.ration_legacy_steps) {
+      // The old arm, for measuring both on one binary in one sitting. Deleted after.
+      const int32_t eff_stride =
+          compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
+      if (has_active_decode && decode_steps_since_prefill_ < eff_stride) {
+        return false;
+      }
+      if (has_active_decode) {
+        decode_steps_since_prefill_ = 0;
+      }
+    } else if (!read_ledger_.may_read(has_active_decode)) {
+      // The writers have not paid for this read yet. They will, within one wave.
       return false;
-    }
-    if (has_active_decode) {
-      decode_steps_since_prefill_ = 0;
     }
 
     auto run_one_slot = [&](const PrefillPick& cur, bool& out_ok, bool& out_done) -> bool {
@@ -5797,7 +5914,9 @@ class MuseScheduler {
         return false;
       };
       const int32_t max_steps_here =
-          compute_prefill_max_steps(cur.is_warm_or_short, has_active_decode, cur.n_warm);
+          opts_.ration_legacy_steps
+              ? compute_prefill_max_steps(cur.is_warm_or_short, has_active_decode, cur.n_warm)
+              : compute_read_chunks_per_turn(cur.is_warm_or_short, has_active_decode, cur.n_warm);
       for (int32_t iter = 0; ok && iter < max_steps_here && !done; ++iter) {
         if (iter > 0 && cancel_slot_job_if_requested(best_sid)) {
           out_prefill_ms += std::chrono::duration<double, std::milli>(
@@ -5928,7 +6047,10 @@ class MuseScheduler {
       double admit_ms = 0.0;
       (void)bind_pending_jobs(admit_ms);
       const bool has_decoding_before_prefill = (decoding_job_count() > 0);
+      const double read_ms0 = admit_ms;
       (void)step_chunked_prefills(has_decoding_before_prefill, admit_ms);
+      // Reading spends the milliseconds the writers paid for.
+      read_ledger_.on_read_chunk(admit_ms - read_ms0);
 
       active_sids.clear();
       for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
@@ -6826,7 +6948,7 @@ class MuseScheduler {
                              ? 1
                              : std::max<int32_t>(
                                    1,
-                                   compute_prefill_decode_stride(
+                                   compute_pp_ring_rounds(
                                        /*is_warm_or_short=*/false,
                                        /*pp_active=*/true,
                                        n_prefill_df + pending_prefill_count()) /
@@ -7181,7 +7303,7 @@ class MuseScheduler {
           const int32_t n_prefill_ring = prefilling_job_count();
           int32_t ring_max_rounds = 64;
           if (n_prefill_ring > 0) {
-            ring_max_rounds = compute_prefill_decode_stride(
+            ring_max_rounds = compute_pp_ring_rounds(
                 has_warm_prefilling_job(),
                 /*pp_active=*/true,
                 n_prefill_ring + pending_prefill_count());
@@ -7392,6 +7514,7 @@ class MuseScheduler {
   DecodeConcurrencyGovernor gov_{};
   size_t overflow_rr_cursor_{0};
   int32_t decode_steps_since_prefill_{0};
+  ReadShareLedger read_ledger_{};
   int32_t last_warm_prefill_sid_{-1};
   bool kv_admission_blocked_{false};
   class BatchSamplerPool {
@@ -10042,8 +10165,17 @@ int run_self_test() {
     CliOptions o_def{}, o_gpu{}, o_host{}, o_bad{};
     std::string perr;
     if (!parse_args({"annul_muse_serve", "--self-test"}, o_def, perr) || o_def.vision_offload_host ||
-        !o_def.loop_prefill_compact || o_def.prefill_iu4_q8_oproj) {
+        !o_def.loop_prefill_compact || o_def.prefill_iu4_q8_oproj || o_def.ration_legacy_steps) {
       std::cerr << "[annul_muse] self-test failed: default vision_offload_host/loop_prefill_compact/prefill_iu4_q8_oproj\n";
+      return 1;
+    }
+    CliOptions o_rls_on{}, o_rls_off{};
+    if (!parse_args({"annul_muse_serve", "--self-test", "--ration-legacy-steps"}, o_rls_on, perr) ||
+        !o_rls_on.ration_legacy_steps ||
+        !parse_args({"annul_muse_serve", "--self-test", "--ration-legacy-steps",
+                     "--no-ration-legacy-steps"}, o_rls_off, perr) ||
+        o_rls_off.ration_legacy_steps) {
+      std::cerr << "[annul_muse] self-test failed: --[no-]ration-legacy-steps CLI parse\n";
       return 1;
     }
     CliOptions o_off{}, o_on{}, o_q8o_on{}, o_q8o_off{};
