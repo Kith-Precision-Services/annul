@@ -7,51 +7,15 @@
 
 #pragma once
 
+#include "kps/keel/box_memory.hpp"
+
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
+#include <vector>
 
 namespace kps::serve {
 
-inline uint64_t read_host_mem_available_bytes() noexcept {
-#if defined(__linux__)
-  FILE* fp = std::fopen("/proc/meminfo", "r");
-  if (!fp) return 0;
-  char line[256];
-  uint64_t avail_kib = 0;
-  while (std::fgets(line, sizeof(line), fp)) {
-    if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-      unsigned long long val = 0;
-      if (std::sscanf(line + 13, "%llu", &val) == 1) {
-        avail_kib = static_cast<uint64_t>(val);
-      }
-      break;
-    }
-  }
-  std::fclose(fp);
-  return avail_kib * 1024ull;
-#elif defined(__APPLE__)
-  static const mach_port_t host = mach_host_self();  // each call takes a new reference
-  vm_size_t page_size = 0;
-  vm_statistics64_data_t vm{};
-  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-  if (host_page_size(host, &page_size) != KERN_SUCCESS ||
-      host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) !=
-          KERN_SUCCESS) {
-    return 0;
-  }
-  // free_count already holds the speculative pages; purgeable ones sit on the queues counted here.
-  const uint64_t pages = static_cast<uint64_t>(vm.free_count) + vm.inactive_count;
-  return pages * static_cast<uint64_t>(page_size);
-#else
-  return 0;
-#endif
-}
+inline uint64_t read_host_mem_available_bytes() noexcept { return keel::read_host_memory().available; }
 
 // The reading a page is dropped on. macOS refreshes its counters once a second, so the reading that
 // dropped one page would drop them all: there each reading is given once, and 0 says no newer one yet.
@@ -126,6 +90,36 @@ inline IdleReclaimResult run_idle_reclaim(
     }
   }
 
+  return res;
+}
+
+// The same by the box's one memory rule: first what has outlived its time, then, while the box is short, what runs out
+// before everything else on it, whichever serve holds that. `runs_out(slot)` is when it was last active plus how long it
+// is kept; `bytes_of(slot)` what the box gets back: 0 for a page on a card with memory of its own, which is never offered.
+template <typename SlotsVec, typename IsEvictableFn, typename RunsOutFn, typename BytesFn, typename EvictFn>
+inline IdleReclaimResult run_idle_reclaim(SlotsVec& slots, keel::BoxMemory& box, IsEvictableFn&& is_evictable,
+                                          RunsOutFn&& runs_out, BytesFn&& bytes_of, EvictFn&& evict) {
+  IdleReclaimResult res{};
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<typename SlotsVec::value_type::element_type*> idle;
+  std::vector<keel::BoxMemory::Walk> walks;
+  for (auto& sp : slots) {
+    if (!is_evictable(*sp)) continue;
+    if (runs_out(*sp) <= now) {
+      if (evict(*sp)) ++res.ttl_evictions;
+      continue;
+    }
+    const uint64_t bytes = bytes_of(*sp);
+    if (bytes == 0u) continue;
+    idle.push_back(&*sp);
+    walks.push_back({runs_out(*sp), bytes});
+  }
+  for (int i; (i = box.must_give(walks)) >= 0;) {
+    if (!evict(*idle[static_cast<size_t>(i)])) break;
+    ++res.pressure_evictions;
+    idle.erase(idle.begin() + i);
+    walks.erase(walks.begin() + i);
+  }
   return res;
 }
 

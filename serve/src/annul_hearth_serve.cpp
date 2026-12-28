@@ -7,6 +7,7 @@
 #include "kps/keel/annul_commit.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/tokenizer.hpp"
+#include "kps/serve/box_memory_flags.hpp"
 #include "kps/serve/hearth_server.hpp"
 #include "kps/serve/http_edge.hpp"
 
@@ -58,6 +59,7 @@ struct CliOptions {
 #endif
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
+  kps::keel::BoxMemory::Options box_memory;
   std::string hsaco_path;
   kps::serve::HearthSpeculativeMode speculative{kps::serve::HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
@@ -283,6 +285,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
+      opts.box_memory.floor_bytes = static_cast<uint64_t>(n) << 20;
+    } else if (kps::serve::is_box_memory_flag(arg)) {
+      kps::serve::take_box_memory_flag(arg, std::string(need_val(arg)), opts.box_memory);
     } else if (arg == "--kv-pool-tokens") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -415,6 +420,8 @@ int main(int argc, char** argv) {
   srv_cfg.prefill_chunk_size = opts.prefill_chunk;
   srv_cfg.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   srv_cfg.min_free_ram_mib = opts.min_free_ram_mib;
+  opts.box_memory.name = opts.alias;
+  srv_cfg.box = std::make_shared<kps::keel::BoxMemory>(opts.box_memory);
   srv_cfg.speculative_mode = opts.speculative;
   srv_cfg.draft_max = opts.draft_max;
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;

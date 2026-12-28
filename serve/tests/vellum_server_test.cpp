@@ -175,6 +175,13 @@ class ScriptedVellumBackend final : public VellumHipBackend {
     arch_.swa_ring = ring;
   }
   void set_solospec_enabled(bool on) { solospec_loaded_ = on; }
+  void set_shared_memory(bool on) { dev_info_.is_uma = on; }  // with the host, or a card with memory of its own
+  uint64_t global_payload_backed_bytes() const noexcept override {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t pages = 0;
+    for (const auto& s : slots_) pages += s.state.kv_pages_resident;
+    return pages << 20;
+  }
   void set_solospec_decoy_branch(bool on) { solospec_decoy_branch_ = on; }
   void set_solospec_weak_draft(bool on) { solospec_weak_draft_ = on; }
   void set_gpu_argmax_mode(bool on) {
@@ -1302,7 +1309,54 @@ void test_a_header_nobody_checked_names_no_owner() {
   server.stop();
 }
 
+// The host runs short of memory. Where the card shares it, the page whose time runs out first goes, and no more than the
+// need. On a card with memory of its own a page would free the host nothing, so all stay, however long the host is short.
+void test_only_pages_in_the_hosts_memory_go_when_it_is_short(bool shared) {
+  using kps::keel::BoxMemory;
+  const auto tok = make_test_tokenizer();
+  ScriptedVellumBackend backend(static_cast<int32_t>(tok.tokens.size()), static_cast<int32_t>(tok.eos_id));
+  backend.set_dspark_enabled(false);
+  backend.set_looped(false);
+  backend.set_shared_memory(shared);
+  VellumHipInitOptions opts{};
+  opts.max_slots = 3;
+  opts.max_ctx_per_slot = 4096;
+  std::string err;
+  assert(backend.init(opts, err));
+  backend.set_script({find_piece_id(tok, "<|content_text|>"), find_piece_id(tok, "Hello"),
+                      find_piece_id(tok, "<|end_message|>"), find_piece_id(tok, "<|content_model_end_sampling|>")});
+  constexpr uint64_t kTotal = 1ull << 40, kFloor = 1ull << 30;
+  std::atomic<uint64_t> others{0};
+  const auto left = [&] { return kTotal - others - (shared ? backend.global_payload_backed_bytes() : 0u); };
+  VellumServerConfig cfg;
+  cfg.max_slots = 3;
+  cfg.max_ctx_per_slot = 4096;
+  cfg.enable_dspark = false;
+  cfg.box = std::make_shared<BoxMemory>(BoxMemory::Options{.name = "vellum", .floor_bytes = kFloor, .read_memory = [&] { return kps::keel::HostMemory{kTotal, left()}; }});
+  VellumServer server(backend, tok, cfg);
+  assert(server.start(err));
+  const auto cached = [&](const char* owner) {  // the same words for each, on a page of its own
+    const auto r = server.handle_chat_json(
+        R"({"messages":[{"role":"user","content":")" + std::string(300, 'a') + R"("}],"temperature":0,"max_tokens":8})", owner);
+    assert(r.http_status == 200);
+    const auto at = r.body.find("\"cached_tokens\":");
+    assert(at != std::string::npos);
+    return std::atoi(r.body.c_str() + at + 16);
+  };
+  for (const char* owner : {"first", "second", "third"}) assert(cached(owner) == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  others = left() - kFloor + 1;  // short by one byte
+  std::this_thread::sleep_for(std::chrono::milliseconds(3500));  // an idle server looks once a second
+  if (shared) assert(left() >= kFloor);
+  others = 0;
+  assert(cached("second") >= 300 && cached("third") >= 300);
+  assert((cached("first") >= 300) == !shared);
+  server.stop();
+  std::cout << "[PASS] a short host " << (shared ? "gets the first page to run out, from memory it shares" : "gets no page of a card with memory of its own") << "\n";
+}
+
 int main() {
+  for (const bool shared : {true, false}) test_only_pages_in_the_hosts_memory_go_when_it_is_short(shared);
   test_a_header_nobody_checked_names_no_owner();
   test_a_page_remembers_what_its_ring_lost();
   test_ink_prompt_reuse();

@@ -7,6 +7,7 @@
 #include "../src/annul_muse_serve.cpp"
 #undef main
 
+#include "../../keel/tests/box_memory_notes.hpp"
 #include "../../keel/tests/muse_tiny_model.hpp"
 
 #include <cassert>
@@ -15,6 +16,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 
 namespace {
 
@@ -1162,7 +1167,132 @@ void test_dynamic_concurrency_crossover_e2e(
 
 }  // namespace
 
-int main() {
+// The made-up box of the next test, in a file its processes share.
+constexpr uint64_t kBoxTotal = 1ull << 30, kBoxFloor = 64ull << 20;
+constexpr int kBoxServes = 3;
+struct SharedBox {
+  std::atomic<uint64_t> others{0};
+  std::atomic<int> page[kBoxServes], asked[kBoxServes], answered[kBoxServes], warm[kBoxServes], prompt[kBoxServes];
+  std::atomic<bool> up[kBoxServes], done{false};
+
+  static SharedBox* open(const std::string& file) {
+    const int fd = ::open(file.c_str(), O_RDWR | O_CREAT, 0600);
+    assert(fd >= 0 && ::ftruncate(fd, sizeof(SharedBox)) == 0);
+    void* const p = ::mmap(nullptr, sizeof(SharedBox), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    assert(p != MAP_FAILED);
+    ::close(fd);
+    return static_cast<SharedBox*>(p);  // a new file is all zeros, as these start
+  }
+};
+
+// One of its serves: this program again, started with these words.
+int box_serve(int w, const std::string& file, const std::string& board, const char* hsaco) {
+  SharedBox* const sh = SharedBox::open(file);
+  kps::keel::MuseGlimmerArchConfig arch;
+  std::vector<uint8_t> blob;
+  kps::keel::muse_test::build_synthetic_muse(arch, blob, 512);
+  kps::keel::MuseInitOptions init{};
+  init.max_ctx = 2048;
+  init.max_batch = 320;
+  init.max_slots = 3;
+  init.kv_standby_idle_s = 3600;
+  if (hsaco) init.hsaco_path = hsaco;
+  kps::keel::BoxMemory::Options o{.name = "serve-" + std::to_string(w), .floor_bytes = kBoxFloor, .board = board};
+  o.read_memory = [&] { return kps::keel::HostMemory{kBoxTotal, kBoxTotal - sh->others - kps::keel::box_test::idle_bytes(board)}; };
+  init.box = std::make_shared<kps::keel::BoxMemory>(o);
+  CliOptions opts{};
+  opts.ctx = init.max_ctx;
+  std::string err;
+  kps::keel::MuseGlimmerEngine engine;
+  if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+    std::fprintf(stderr, "tiny model did not load: %s\n", err.c_str());
+    return 2;
+  }
+  MuseScheduler sched(engine, tokenizer(), opts);
+  sh->up[w] = true;
+  for (int seen = 0; !sh->done;) {
+    if (sh->asked[w] == seen) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+    std::string call = body(words(900, 100 + sh->page[w]), {"hello"});
+    if (sh->page[w] != 0) call.insert(1, "\"cache_ttl_s\":1800,");  // page 0 is kept as long as the serve allows, 29 hours
+    const Asked a = ask(sched, call);
+    sh->warm[w] = a.warm, sh->prompt[w] = a.prompt;
+    sh->answered[w] = ++seen;
+  }
+  return 0;
+}
+
+// Three serves, each a process with its own scheduler, on one made-up box. It runs short: the pages whose time runs out
+// first are gone when their callers come back, whichever serve held them, and all others are still there. The page that
+// rested longest has the most time, so it outlives all the short-lived ones.
+void test_three_serves_share_one_box(const char* self) {
+  using namespace std::chrono_literals;
+  constexpr uint64_t kFloor = kBoxFloor;
+  constexpr int kServes = kBoxServes;
+  const std::string board = (std::filesystem::temp_directory_path() / ("muse-serve-box." + std::to_string(::getpid()))).string(), file = board + ".shared";
+  std::filesystem::remove_all(board);
+  std::filesystem::remove(file);
+  SharedBox* const sh = SharedBox::open(file);
+  const auto idle_bytes = [&] { return kps::keel::box_test::idle_bytes(board); };
+  const auto left = [&] { return kBoxTotal - sh->others - idle_bytes(); };
+  std::vector<pid_t> kids;
+  for (int w = 0; w < kServes; ++w) {
+    const pid_t k = ::fork();
+    assert(k >= 0);
+    if (k == 0) {
+      const std::string n = std::to_string(w);
+      ::execl(self, self, "--box-serve", n.c_str(), file.c_str(), board.c_str(), static_cast<char*>(nullptr));
+      ::_exit(3);
+    }
+    kids.push_back(k);
+  }
+  const auto wait_for = [&](const char* what, auto&& ok) {
+    for (int i = 0; !ok(); ++i) {
+      if (i > 15000) { std::fprintf(stderr, "waited in vain for %s\n", what); for (const pid_t k : kids) ::kill(k, SIGKILL); std::exit(1); }
+      std::this_thread::sleep_for(2ms);
+    }
+  };
+  const auto ask_for = [&](int w, int page) {  // the share of its prompt a caller finds
+    sh->page[w] = page;
+    const int n = ++sh->asked[w];
+    wait_for("an answer", [&] { return sh->answered[w] >= n; });
+    return static_cast<double>(sh->warm[w]) / sh->prompt[w];
+  };
+  wait_for("three serves", [&] { return sh->up[0] && sh->up[1] && sh->up[2]; });
+  for (int page = 0; page < 6; ++page) assert(ask_for(page % kServes, page) < 0.3);  // 0..5 dealt in turn, all read afresh
+  wait_for("their notes", [&] { return idle_bytes() > 0; });
+  std::this_thread::sleep_for(1200ms);  // an idle serve takes a turn a second
+  const uint64_t one = idle_bytes() / 6;
+  sh->others = kBoxTotal - idle_bytes() - kFloor + one + one / 2;  // short by a page and a half: two must go
+  wait_for("room", [&] { return left() >= kFloor; });
+  std::this_thread::sleep_for(2500ms);  // and no third
+  assert(left() >= kFloor && left() < kFloor + one);
+  sh->others = 0;
+  assert(ask_for(1, 1) < 0.3 && ask_for(2, 2) < 0.3);             // read again, and the freshest now
+  for (int page : {4, 3, 5}) assert(ask_for(page % kServes, page) > 0.9);
+  // Of the short-lived ones 1, 2 and then 4 run out first. Serve 0 needs room for a new page: it gets it, and serve 1's page
+  // goes for it, not its own page 0, which nobody has asked for since the start.
+  std::this_thread::sleep_for(1200ms);
+  sh->others = kBoxTotal - idle_bytes() - kFloor;
+  assert(ask_for(0, 6) < 0.3);
+  wait_for("the new page to be counted, and paid for", [&] { return left() >= kFloor; });
+  std::this_thread::sleep_for(2500ms);
+  sh->others = 0;
+  assert(ask_for(0, 6) > 0.9 && ask_for(0, 0) > 0.9 && ask_for(1, 1) < 0.3);
+  sh->done = true;
+  for (const pid_t k : kids) {
+    int st = 0;
+    ::waitpid(k, &st, 0);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  for (const auto& e : std::filesystem::directory_iterator(board)) assert(e.path().filename().string().front() == '.');  // each took its note away
+  std::filesystem::remove_all(board);
+  std::filesystem::remove(file);
+  ::munmap(sh, sizeof(SharedBox));
+  std::printf("[PASS] three serves share one box: whose time runs out first makes room, for whoever needs it\n");
+}
+
+int main(int argc, char** argv) {
+  if (argc == 5 && std::string_view(argv[1]) == "--box-serve") return box_serve(std::atoi(argv[2]), argv[3], argv[4], std::getenv("ANNUL_MUSE_TEST_HSACO"));
   test_the_fields_are_read_from_the_body();
   test_the_word_map_keeps_owners_apart();
   test_the_first_message_ends_where_the_tokenizer_says();
@@ -1249,6 +1379,22 @@ int main() {
       assert(rr.pressure_evictions == 1);
       assert(!slots[0].touched && slots[1].touched);
     }
+    // The same by the box's one rule: what outlived its time goes first, then what runs out first, by each slot's own time.
+    {
+      const auto t = std::chrono::steady_clock::now();
+      std::vector<FakeSlot> slots(4);
+      for (int k = 0; k < 4; ++k) slots[static_cast<size_t>(k)].id = k;
+      const std::chrono::steady_clock::time_point ends[] = {t + std::chrono::hours(29), t + std::chrono::minutes(5), t + std::chrono::minutes(20), t - std::chrono::seconds(1)};
+      std::vector<Ptr> ptrs{Ptr{&slots[0]}, Ptr{&slots[1]}, Ptr{&slots[2]}, Ptr{&slots[3]}};
+      uint64_t avail = 200ull << 20;
+      kps::keel::BoxMemory box({.name = "t", .floor_bytes = 256ull << 20, .board = "off", .read_memory = [&] { return kps::keel::HostMemory{4ull << 30, avail}; }});
+      const auto rr = kps::serve::run_idle_reclaim(
+          ptrs, box, [](const FakeSlot& s) { return s.touched; }, [&](const FakeSlot& s) { return ends[s.id]; },
+          [](const FakeSlot& s) { return s.kv_resident_bytes; },
+          [&](FakeSlot& s) { s.touched = false; avail += s.id == 3 ? 0u : s.kv_resident_bytes; return true; });
+      assert(rr.ttl_evictions == 1 && rr.pressure_evictions == 1);
+      assert(slots[0].touched && !slots[1].touched && slots[2].touched && !slots[3].touched);
+    }
     std::printf("[PASS] discrete-VRAM idle reclaim ignores host MemAvailable pressure\n");
   }
   const char* hsaco = std::getenv("ANNUL_MUSE_TEST_HSACO");
@@ -1283,6 +1429,7 @@ int main() {
       test(sched);
     });
   };
+  test_three_serves_share_one_box(argv[0]);
   fresh_seat(test_a_warm_page_meets_strangers);
   fresh_seat(test_what_continues_a_page);
   fresh_seat(test_a_page_meets_only_its_owner_here);

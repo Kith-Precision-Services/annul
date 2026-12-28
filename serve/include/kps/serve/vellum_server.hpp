@@ -568,6 +568,7 @@ struct VellumServerConfig {
   int32_t mixed_prefill_budget{1024};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
+  std::shared_ptr<kps::keel::BoxMemory> box;  // the memory rule shared with other serves on the box; none: kept alone
   int32_t draft_max{2};
   bool enable_dspark{true};
   std::shared_ptr<VellumHopVerifier> hop_verifier;  // used when built with ANNUL_WIDE_SIGNED_SCOPE=1
@@ -605,6 +606,7 @@ class VellumServer {
         tokenizer_(tokenizer),
         cfg_(normalize_server_config(std::move(cfg))),
         created_epoch_(unix_now_seconds()) {
+    if (!cfg_.box) cfg_.box = std::make_shared<kps::keel::BoxMemory>(kps::keel::BoxMemory::Options{.name = cfg_.model_alias, .floor_bytes = static_cast<uint64_t>(std::max(0, cfg_.min_free_ram_mib)) << 20, .board = "off"});
     const auto& arch = backend_.arch();
     backend_logit_vocab_ = std::max<int32_t>(1, arch.vocab_size);
     vocab_unpadded_ = (arch.vocab_unpadded > 0 && arch.vocab_unpadded <= backend_logit_vocab_)
@@ -837,6 +839,7 @@ class VellumServer {
       out += ",\"kv_resident_bytes\":" + std::to_string(payload_bk + scale_bk);
     }
     out += ",\"mem_available_bytes\":" + std::to_string(mem_avail);
+    out += ",\"box_memory\":" + cfg_.box->json();
     out += ",\"pressure_evictions\":" +
            std::to_string(pressure_evictions_.load(std::memory_order_relaxed));
     out += ",\"dspark_ready\":";
@@ -2214,12 +2217,15 @@ class VellumServer {
       } else if (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0) {
         const auto rr = run_idle_reclaim(
             slots_,
-            cfg_.slot_idle_ttl_s,
-            cfg_.min_free_ram_mib,
-            std::chrono::steady_clock::now(),
+            *cfg_.box,
             [](const SlotRuntime& s) { return s.phase == SlotPhase::Idle && !s.cached_tokens.empty(); },
-            [](const SlotRuntime& s) { return s.last_used_at; },
-            [](const SlotRuntime& s) { return s.last_used_seq; },
+            [this](const SlotRuntime& s) { return s.last_used_at + std::chrono::seconds(cfg_.slot_idle_ttl_s > 0 ? cfg_.slot_idle_ttl_s : kps::keel::kMaxSlotIdleTtlS); },
+            [&](const SlotRuntime& s) -> uint64_t {
+              if (!backend_.device_info().is_uma) return 0;  // on a card with memory of its own a page frees the host nothing
+              uint64_t pages = 0;
+              for (const auto& o : slots_) pages += backend_.slot_state(o->id).kv_pages_resident;
+              return (backend_.global_payload_backed_bytes() + backend_.global_scale_backed_bytes()) / std::max<uint64_t>(1, pages) * backend_.slot_state(s.id).kv_pages_resident;
+            },
             [this](SlotRuntime& s) {
               std::string err;
               return reset_idle_slot_with_fence(s, err);

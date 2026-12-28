@@ -55,7 +55,7 @@ struct Seat {
   const int32_t ctx;
   const float rounding;
 
-  Seat(const Shape& shape, const char* hsaco) : ctx(shape.ctx), rounding(shape.trees ? kRoundingTq4 : kRounding) {
+  Seat(const Shape& shape, const char* hsaco, std::shared_ptr<BoxMemory> box = nullptr) : ctx(shape.ctx), rounding(shape.trees ? kRoundingTq4 : kRounding) {
     MuseGlimmerArchConfig arch;
     std::vector<uint8_t> blob;
     build_synthetic_muse(arch, blob);
@@ -69,6 +69,7 @@ struct Seat {
     o.prefix_snapshots = shape.copies;
     o.dflash_live_tail = shape.live_tail;
     o.min_free_ram_mib = 64;
+    o.box = std::move(box);
     o.swa_ring_cap = shape.ring;
     o.max_batch = kBatch;
     o.max_slots = 3;
@@ -500,15 +501,9 @@ void test_standby_keeps_to_its_room() {
   static_assert(muse_kv::standby_idle_s(0, true) == 0 && muse_kv::standby_idle_s(45, false) == 45);
   static_assert(muse_kv::standby_budget(0, 1000) == 375 && muse_kv::standby_budget(0, 0) == SIZE_MAX);
   static_assert(muse_kv::standby_budget(2, 1000) == (2u << 20));
-  static_assert(muse_kv::standby_host_floor(1, 32u << 20) == (4u << 20) && muse_kv::standby_host_floor(9, 32u << 20) == (9u << 20));
-  static_assert(muse_kv::standby_host_floor(3, 0) == (3u << 20) && muse_kv::standby_host_floor(-1, 0) == 0);
-  constexpr Room room{.held = 30, .budget = 100, .host_free = 80, .host_floor = 20};
-  static_assert(room.fits(60) && !room.fits(61));                   // the host's floor binds
-  static_assert(Room{40, 100, 1000, 20}.fits(60) && !Room{40, 100, 1000, 20}.fits(61));  // the budget binds
-  static_assert(!Room{0, 100, 0, 20}.fits(1) && !Room{0, 100, 10, 20}.fits(1));          // unknown, or already short
-  static_assert(Room{0, 100, 10, 20}.host_is_short() && !Room{0, 100, 0, 20}.host_is_short() && !room.host_is_short());
-  static_assert(room.could_fit(90, 30) && !room.could_fit(91, 30) && !Room{500, 100, 80, 20}.could_fit(101, 500));
-  static_assert(Room{90, 100, 80, 20}.could_fit(40, 30) && !Room{90, 100, 80, 20}.could_fit(41, 30));  // newer ones stay
+  static_assert(Room{40, 100}.fits(60) && !Room{40, 100}.fits(61) && !Room{0, 100}.fits(101));
+  static_assert(Room{90, 100}.could_fit(40, 30) && !Room{90, 100}.could_fit(41, 30));  // newer ones stay
+  static_assert(Room{500, 100}.could_fit(100, 500) && !Room{500, 100}.could_fit(101, 500));
   static_assert(muse_kv::is_her_own_copy(38000, 38000) && muse_kv::is_her_own_copy(37990, 38000));
   static_assert(!muse_kv::is_her_own_copy(37000, 38000) && !muse_kv::is_her_own_copy(500, 0));
   constexpr auto rows = [](int32_t from, int32_t to, int32_t written, int32_t cap) {
@@ -896,10 +891,92 @@ void test_marks_go_when_the_host_is_short_without_standby(Seat& s) {
   s.read(0, page(300, 1)), s.read(1, page(300, 2));
   assert(stats().idle_s == 0 && stats().marks == 2);
   s.engine.pretend_host_for_test(1);
-  assert(!s.engine.run_standby(0.0) && stats().marks == 0 && stats().mark_bytes == 0);
-  assert(s.engine.slot_pos(0) == 300 && s.engine.slot_pos(1) == 300);
+  assert(s.engine.run_standby(0.0) && stats().marks == 0 && stats().mark_bytes == 0);
+  const int32_t stay = s.engine.kv_backed_by_host_ram() ? 0 : 300;  // in shared memory the pages are what the host is short of
+  assert(s.engine.slot_pos(0) == stay && s.engine.slot_pos(1) == stay);
   s.engine.pretend_host_for_test(0);
   std::printf("[PASS] with standby off, a short host still gets the turn marks back\n");
+}
+
+// Another serve on the box, with pages of its own. When the box runs short, the page whose time runs out first goes, whoever
+// holds it, one at a time; and a lane that is wanted finds room for its page, paid for by the other serve's older one.
+// (Three real serves do the same in muse_serve_test; an AMD driver gives one process one engine.)
+void test_another_serve_shares_the_box(const char* hsaco) {
+  constexpr size_t kMiB = size_t{1} << 20, kTotal = size_t{1} << 30, kFloor = 64 * kMiB;
+  const auto board = std::filesystem::temp_directory_path() / ("muse-box-test." + std::to_string(::getpid()));
+  std::filesystem::remove_all(board);
+  Seat* seat = nullptr;
+  std::vector<BoxMemory::Walk> theirs;
+  size_t rest = 0;  // what everything else on the made-up box takes
+  const auto held = [&] {
+    if (!seat) return size_t{0};
+    const auto st = seat->engine.standby_stats();
+    size_t b = st.bytes + st.mark_bytes;
+    if (seat->engine.kv_backed_by_host_ram()) for (const auto& l : seat->engine.slot_snapshots()) b += l.kv_resident_bytes;
+    return b;
+  };
+  const auto left = [&] {
+    size_t b = rest + held();
+    for (const auto& w : theirs) b += w.bytes;
+    return b < kTotal ? kTotal - b : size_t{1};
+  };
+  const auto box = [&](const char* name) {
+    return std::make_shared<BoxMemory>(BoxMemory::Options{.name = name, .floor_bytes = kFloor, .board = board.string(),
+                                                          .read_memory = [&] { return HostMemory{kTotal, left()}; }});
+  };
+  const auto other = box("other");
+  Seat s(Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .standby = true}, hsaco, box("muse"));
+  seat = &s;
+  const auto stays = [&](int id) { return s.engine.standby_prefix_len(page(300, id)) > 0; };
+  const auto muse = [&] { return s.engine.run_standby(0.0); };
+  const auto they = [&] {
+    int n = 0;
+    for (int k; (k = other->must_give(theirs)) >= 0; ++n) theirs.erase(theirs.begin() + k);
+    return n;
+  };
+  const auto end = [&] { return std::chrono::steady_clock::now() + std::chrono::seconds(s.engine.idle_limit_s()); };
+  // By the time they run out: page 0, theirs, page 1, theirs, page 2, theirs.
+  for (int i = 0; i < 3; ++i) {
+    s.read(0, page(300, i));
+    assert(muse() && stays(i));
+    theirs.push_back({end(), held() / static_cast<size_t>(i + 1)});
+  }
+  const size_t one = held() / 3;
+  const auto short_by = [&](size_t bytes) { rest = 0; rest = left() - kFloor + bytes; };
+  (void)they(), (void)muse();
+  assert(they() == 0 && stays(0) && stays(1) && stays(2) && theirs.size() == 3);  // room enough: all stay
+  short_by(one / 2);
+  assert(they() == 0 && muse() && !stays(0) && stays(1) && stays(2) && left() >= kFloor);  // theirs to look first, his to give
+  short_by(one / 2);
+  assert(!muse() && stays(1) && they() == 1 && left() >= kFloor);                           // now it is theirs
+  s.engine.freshen_page(page(300, 1));  // asked for again, so it is as fresh as any: page 2 runs out before it, and theirs last
+  short_by(one / 2);
+  (void)they();
+  assert(theirs.size() == 2 || !stays(2));
+  // No room to spare, and a prompt has just been read in a lane: its page and its mark find room, and what runs out first
+  // makes up for them.
+  while (theirs.size() > 1) theirs.pop_back();
+  theirs[0].runs_out = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  theirs[0].bytes = 4 * one;
+  (void)they(), (void)muse();
+  const int32_t marks = s.engine.standby_stats().marks;
+  short_by(0);
+  s.read(1, page(300, 7));
+  assert(s.engine.standby_stats().marks > marks);
+  (void)muse();
+  if (left() < kFloor) assert(they() == 1 && theirs.empty());
+  assert(s.engine.slot_pos(1) == 300 && stays(1) && left() >= kFloor);
+  // A caller at work keeps her page and her mark whatever happens; everything idle has gone before the box gives up.
+  s.read(0, page(300, 8));
+  s.engine.set_slot_in_use(0, true);
+  rest = 0, rest = left() - kMiB;
+  for (int i = 0; i < 4; ++i) (void)muse(), (void)they();
+  assert(s.engine.slot_pos(0) == 300 && !stays(1) && s.engine.standby_stats().copies == 0 && s.engine.standby_stats().marks == 1);
+  assert(s.engine.box_memory_json().find("\"name\":\"other\"") != std::string::npos);
+  s.engine.set_slot_in_use(0, false);
+  seat = nullptr;
+  std::filesystem::remove_all(board);
+  std::printf("[PASS] with another serve on the box: what runs out first goes, whoever holds it\n");
 }
 
 // The copy a page came from goes once the page itself is safely out, and not before: an older walk is better than none.
@@ -1601,6 +1678,7 @@ int main(int argc, char** argv) {
   on_a_fresh_seat(test_a_shared_opening_does_not_cost_her_page, kLongRings);
   on_a_fresh_seat(test_marks_and_copies_share_one_budget, Shape{.target_window = 96, .assistant_window = 96, .ring = 160, .standby = true, .standby_mib = 1});
   on_a_fresh_seat(test_marks_go_when_the_host_is_short_without_standby);
+  muse_test::run_isolated([&] { test_another_serve_shares_the_box(hsaco); });
   on_a_fresh_seat(test_an_older_copy_outlives_a_move_that_fails, Shape{.standby = true});
   on_a_fresh_seat(test_rows_the_assistant_lost_never_count, kLongAssistant);
   for (const bool live_tail : {false, true}) {

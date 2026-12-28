@@ -468,6 +468,7 @@ struct HearthServerConfig {
   int32_t prefill_chunk_size{2048};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
+  std::shared_ptr<kps::keel::BoxMemory> box;  // the memory rule shared with other serves on the box; none: kept alone
   HearthSpeculativeMode speculative_mode{HearthSpeculativeMode::NgramMapK};
   int32_t draft_max{8};
   int32_t ngram_min{4};
@@ -495,7 +496,8 @@ class HearthServer {
             cfg_.draft_max,
             cfg_.shared_ngram_map,
         }),
-        created_epoch_(unix_now_seconds()) {}
+        created_epoch_(unix_now_seconds()) {
+    if (!cfg_.box) cfg_.box = std::make_shared<kps::keel::BoxMemory>(kps::keel::BoxMemory::Options{.name = cfg_.model_alias, .floor_bytes = static_cast<uint64_t>(std::max(0, cfg_.min_free_ram_mib)) << 20, .board = "off"});}
 
   ~HearthServer() { stop(); }
 
@@ -760,6 +762,7 @@ class HearthServer {
     out += ",\"kv_reserved_bytes\":" + std::to_string(kv.global_kv_bytes);
     out += ",\"kv_resident_bytes\":" + std::to_string(kv.backed_global_kv_bytes);
     out += ",\"mem_available_bytes\":" + std::to_string(mem_avail);
+    out += ",\"box_memory\":" + cfg_.box->json();
     out += ",\"pressure_evictions\":" +
            std::to_string(pressure_evictions_.load(std::memory_order_relaxed));
     out += ",\"kv_pool\":{";
@@ -1745,12 +1748,12 @@ class HearthServer {
       } else if (cfg_.slot_idle_ttl_s > 0 || cfg_.min_free_ram_mib > 0) {
         const auto rr = run_idle_reclaim(
             slots_,
-            cfg_.slot_idle_ttl_s,
-            cfg_.min_free_ram_mib,
-            std::chrono::steady_clock::now(),
+            *cfg_.box,
             [](const SlotRuntime& s) { return s.phase == SlotPhase::Idle && !s.cached_tokens.empty(); },
-            [](const SlotRuntime& s) { return s.last_used_at; },
-            [](const SlotRuntime& s) { return s.last_used_seq; },
+            [this](const SlotRuntime& s) { return s.last_used_at + std::chrono::seconds(cfg_.slot_idle_ttl_s > 0 ? cfg_.slot_idle_ttl_s : kps::keel::kMaxSlotIdleTtlS); },
+            [&, kv = backend_.kv_pool_stats()](const SlotRuntime& s) {
+              return kv.backed_global_kv_bytes / std::max<uint64_t>(1, kv.active_pages) * backend_.slot_state(s.id).kv_pages_resident;
+            },
             [this](SlotRuntime& s) {
               reset_cached_slot(s);
               return true;

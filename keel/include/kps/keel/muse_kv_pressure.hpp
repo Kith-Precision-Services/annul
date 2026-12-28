@@ -117,15 +117,10 @@ inline constexpr int32_t kStandbyIdleS = 120;
 
 // The most bytes standby pages may take: what was asked for, else three eighths of the host's memory. The AMD driver
 // pins no more than half of it, for everything together. A host that cannot say how much it has (0) is held by its
-// free-memory floor alone.
+// free-memory floor alone. That floor is the box's, one for all serves on it: box_memory.hpp.
 [[nodiscard]] constexpr size_t standby_budget(int32_t asked_mib, size_t host_total_bytes) noexcept {
   if (asked_mib > 0) return static_cast<size_t>(asked_mib) << 20;
   return host_total_bytes > 0u ? host_total_bytes / 8u * 3u : std::numeric_limits<size_t>::max();
-}
-
-// What standby must leave free on the host, for everything else that lives there: an eighth of it, or more if asked.
-[[nodiscard]] constexpr size_t standby_host_floor(int32_t min_free_mib, size_t host_total_bytes) noexcept {
-  return std::max(min_free_mib > 0 ? static_cast<size_t>(min_free_mib) << 20 : size_t{0}, host_total_bytes / 8u);
 }
 
 struct RingRows {
@@ -141,18 +136,13 @@ struct RingRows {
 }
 
 struct StandbyRoom {
-  size_t held = 0;        // bytes the copies take now
-  size_t budget = 0;      // the most they may take
-  size_t host_free = 0;   // what the host has left, 0 when it cannot say
-  size_t host_floor = 0;  // what must stay free
+  size_t held = 0;    // bytes the copies take now
+  size_t budget = 0;  // the most they may take
 
-  [[nodiscard]] constexpr bool host_is_short() const noexcept { return host_free > 0u && host_free < host_floor; }
-  [[nodiscard]] constexpr bool fits(size_t bytes) const noexcept {
-    return bytes <= budget && held <= budget - bytes && host_free >= host_floor && bytes <= host_free - host_floor;
-  }
+  [[nodiscard]] constexpr bool fits(size_t bytes) const noexcept { return bytes <= budget && held <= budget - bytes; }
   // Whether it would fit once the copies that may go for it, `older` bytes of them, had gone. Otherwise none should.
   [[nodiscard]] constexpr bool could_fit(size_t bytes, size_t older) const noexcept {
-    return StandbyRoom{held - std::min(held, older), budget, host_free + older, host_floor}.fits(bytes);
+    return StandbyRoom{held - std::min(held, older), budget}.fits(bytes);
   }
 };
 

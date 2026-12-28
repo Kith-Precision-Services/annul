@@ -11,6 +11,7 @@
 #include "kps/keel/nemochonk_aql_engine.hpp"
 #include "kps/keel/pixtral_vision_config.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
+#include "kps/serve/box_memory_flags.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -90,6 +91,7 @@ struct CliOptions {
   int32_t slots{8};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
+  kps::keel::BoxMemory::Options box_memory;
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
   int32_t mtp_batch_depth{-1};  // -1 = auto (min(mtp_depth,1) for B>=2; 0..3 explicit override)
@@ -279,6 +281,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) { err = "invalid --min-free-ram-mib"; return false; }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
+      opts.box_memory.floor_bytes = static_cast<uint64_t>(n) << 20;
+    } else if (kps::serve::is_box_memory_flag(arg)) {
+      kps::serve::take_box_memory_flag(arg, std::string(need_val(arg)), opts.box_memory);
     } else if (arg == "--device") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --device"; return false; }
@@ -2429,8 +2434,9 @@ class NanoScheduler {
  public:
   NanoScheduler(kps::keel::NemoChonkAqlEngine& engine,
                 const kps::keel::TokenizerTable& tok,
-                const CliOptions& opts)
-      : engine_(engine), tok_(tok), opts_(opts) {
+                const CliOptions& opts,
+                std::shared_ptr<kps::keel::BoxMemory> box = nullptr)
+      : engine_(engine), tok_(tok), opts_(opts), box_owned_(box ? std::move(box) : std::make_shared<kps::keel::BoxMemory>(kps::keel::BoxMemory::Options{.name = opts.alias, .floor_bytes = opts.box_memory.floor_bytes, .board = "off"})), box_(*box_owned_) {
     special_.think_open = find_special_id(tok_, "[THINK]");
     special_.think_close = find_special_id(tok_, "[/THINK]");
     special_.tool_calls = find_special_id(tok_, "[TOOL_CALLS]");
@@ -2574,6 +2580,7 @@ class NanoScheduler {
         << ",\"cache_hits\":" << snap_.cache_hits
         << ",\"partial_cache_hits\":" << snap_.partial_cache_hits
         << ",\"pressure_evictions\":" << snap_.pressure_evictions
+        << ",\"box_memory\":" << box_.json()
         << std::fixed << std::setprecision(2)
         << ",\"min_slot_tps\":" << opts_.min_slot_tps
         << ",\"max_active_decode\":" << opts_.max_active_decode
@@ -2934,12 +2941,21 @@ class NanoScheduler {
     return true;
   }
 
+  // By the box's one memory rule: while it is short, what runs out before everything else on it goes, whoever holds that.
   void enforce_memory_pressure(int32_t exclude_sid = -1) {
-    if (opts_.min_free_ram_mib <= 0) return;
-    const size_t min_bytes = static_cast<size_t>(opts_.min_free_ram_mib) << 20;
     for (;;) {
-      const uint64_t avail = kps::serve::next_host_mem_reading();
-      if (avail == 0 || avail >= min_bytes || !try_evict_lru_cached(exclude_sid)) break;
+      std::vector<int32_t> sids;
+      std::vector<kps::keel::BoxMemory::Walk> walks;
+      for (int32_t i = 0; i < static_cast<int32_t>(slots_.size()); ++i) {
+        const auto& s = slots_[static_cast<size_t>(i)];
+        if (i == exclude_sid || s.phase != SlotPhase::Cached) continue;
+        sids.push_back(i);
+        walks.push_back({s.last_active + std::chrono::seconds(kps::keel::page_time_s(s.ttl_s, opts_.slot_idle_ttl_s)), engine_.slot_kv_resident_bytes(i)});
+      }
+      const int k = box_.must_give(walks);
+      if (k < 0) return;
+      forget_page(sids[static_cast<size_t>(k)]);
+      ++pressure_evictions_;
     }
   }
 
@@ -4230,6 +4246,8 @@ class NanoScheduler {
   std::atomic<uint64_t> total_reuse_accepted_{0};
   uint64_t partial_cache_hits_{0};
   uint64_t pressure_evictions_{0};
+  std::shared_ptr<kps::keel::BoxMemory> box_owned_;
+  kps::keel::BoxMemory& box_;
   double ema_batched_slot_tps_{0.0};
   double ema_batched_k_{0.0};
   std::vector<float> flat_verify_logits_;
@@ -5425,6 +5443,9 @@ int main(int argc, char** argv) {
     std::cerr << "[annul_nemochonk] init failed: " << err << "\n";
     return 1;
   }
+  opts.box_memory.name = opts.alias;
+  const auto box = std::make_shared<kps::keel::BoxMemory>(opts.box_memory);
+  if (opts.serve) box->wait_to_start((4ull << 30) + kps::serve::file_bytes({opts.model_path, opts.vision_model_path}), std::chrono::seconds(20));
   if (!engine.load_model(opts.model_path, err)) {
     std::cerr << "[annul_nemochonk] load_model failed: " << err << "\n";
     return 1;
@@ -5558,7 +5579,7 @@ int main(int argc, char** argv) {
   }
 
   if (opts.serve) {
-    NanoScheduler sched(engine, tok, opts);
+    NanoScheduler sched(engine, tok, opts, box);
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;

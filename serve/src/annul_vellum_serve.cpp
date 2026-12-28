@@ -9,6 +9,7 @@
 #include "kps/keel/annul_commit.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
+#include "kps/serve/box_memory_flags.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/vellum_server.hpp"
 
@@ -95,6 +96,7 @@ struct CliOptions {
 #endif
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
   int32_t min_free_ram_mib{8192};
+  kps::keel::BoxMemory::Options box_memory;
   bool kv_pool_set{false};
   int32_t draft_max{2};
   int32_t prefill_chunk{1024};
@@ -310,6 +312,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
+      opts.box_memory.floor_bytes = static_cast<uint64_t>(n) << 20;
+    } else if (kps::serve::is_box_memory_flag(arg)) {
+      kps::serve::take_box_memory_flag(arg, std::string(need_val(arg)), opts.box_memory);
     } else if (arg == "--kv-pool-tokens") {
       const auto v = need_val(arg);
       if (!err.empty()) return false;
@@ -523,6 +528,8 @@ int main(int argc, char** argv) {
   srv_cfg.mixed_prefill_budget = opts.mixed_prefill_budget;
   srv_cfg.slot_idle_ttl_s = opts.slot_idle_ttl_s;
   srv_cfg.min_free_ram_mib = opts.min_free_ram_mib;
+  opts.box_memory.name = opts.alias;
+  srv_cfg.box = std::make_shared<kps::keel::BoxMemory>(opts.box_memory);
   srv_cfg.draft_max = use_dspark ? opts.draft_max : 0;
   srv_cfg.enable_dspark = use_dspark;
   srv_cfg.enable_solospec = use_solospec;
