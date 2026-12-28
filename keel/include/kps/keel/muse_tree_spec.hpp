@@ -202,6 +202,13 @@ inline constexpr int32_t verify_bucket_for_nodes(int32_t n) noexcept {
   return 256;
 }
 
+// Parts to split the drafter's look-back into, so its groups fill the card once (four fit an SM) and no more. A split walk
+// joins in 16-row pieces, so a longer draft is not split.
+inline constexpr int32_t drafter_attention_splits(int32_t sm_count, int32_t groups, int32_t draft_rows) noexcept {
+  if (groups <= 0 || draft_rows > 16) return 1;
+  return std::clamp<int32_t>(sm_count * 4 / groups, 1, 4);
+}
+
 inline constexpr int32_t clamp_verify_bucket_to_batch(
     int32_t verify_bucket, int32_t max_batch) noexcept {
   const int32_t raw = (verify_bucket > 0) ? verify_bucket : kMuseMaxTreeNodes;

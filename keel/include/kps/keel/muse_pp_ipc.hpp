@@ -47,7 +47,7 @@
 namespace kps::keel::muse_pp {
 
 inline constexpr uint32_t kPpIpcMagic = 0x414E5050u;  // "ANPP"
-inline constexpr uint32_t kPpIpcVersion = 1u;
+inline constexpr uint32_t kPpIpcVersion = 2u;
 inline constexpr int32_t kMaxPpDFlashTaps = 16;
 inline constexpr int32_t kMaxPpSparseStride = 2048;
 inline constexpr uint32_t kPpDefaultRpcTimeoutMs = 180000u;
@@ -77,6 +77,11 @@ enum class PpIpcOpcode : uint32_t {
   EncodeVision = 20,
   SetVisScatter = 21,
   KernelProfile = 22,  // int_arg0: 0 = forget what was timed, 1 = print it under path_arg
+  SaveTurnMark = 23,     // slot_id, int_arg0 words read, int_arg1 / int_arg2 where the short windows' / the drafter's rows begin (-1: none), flags 1: in host memory
+  PutBackTurnMark = 24,  // slot_id, int_arg0 words to keep, int_arg1 the words the mark must be of
+  DropTurnMark = 25,
+  LayPagesBeside = 26,   // slot_id against int_arg0, both of the same words: how far their rows stand apart, in audit_*
+  HashPage = 27,         // slot_id: one number over every row its page shows, in audit_hash
 };
 
 inline constexpr uint32_t kPpVisionMagic = 0x414E5653u;  // "ANVS"
@@ -117,9 +122,14 @@ inline constexpr uint32_t kSaveCohortMeta = 1u << 11;
 inline constexpr uint32_t kPiggybackReadEmbed = 1u << 12;
 inline constexpr uint32_t kAsyncPpPrefillIn = 1u << 13;
 inline constexpr uint32_t kAsyncPpPrefillOut = 1u << 14;
+inline constexpr uint32_t kChainedStep = 1u << 15;  // tree step posted to every stage at once (see PpChain)
 }  // namespace pp_flag
 
+// Buffers between two cards: 0 and 1 for whatever goes in one fixed order, 2 and 3 for the read pieces that a ring lets
+// its trees overtake. Pages nobody writes to cost no memory.
+inline constexpr int32_t kPpEdgeBufs = 4;
 inline constexpr int32_t kMaxPpTreeStreams = 32;
+inline constexpr const char* kPpOwnCardEnv = "ANNUL_PP_OWN_CARD";  // set by the spawner in a worker that sees one card
 inline constexpr int32_t kMaxPpTreeNodes = muse_tree::kMuseMaxTreeNodes;
 // kMaxPpTreeCohorts (= 16) is defined canonically in muse_pp_plan.hpp.
 
@@ -338,6 +348,16 @@ struct PpWorkerMeta {
   double prof_d2h_ms = 0.0;
   double prof_sub0_ms = 0.0;
   double prof_sub1_ms = 0.0;
+  float audit_own = 0.0f, audit_stranger = 9.0f;
+  int32_t audit_layer = -1, audit_place = -1;
+  int64_t audit_rows = 0;
+  float audit_place_own = 0.0f, audit_place_stranger = 9.0f;
+  int32_t audit_place_at = -1;
+  uint64_t audit_hash = 0;
+  char audit_part[16] = {};
+  double prof_wait_ms = 0.0;  // chained step: time spent waiting for the previous stage's rows
+  double prof_tap_ms = 0.0;   // drafter taps out, after the next stage was released
+  double prof_op_ms = 0.0;    // whole command
   int32_t tree_n_streams = 0;
   int32_t tree_per_stream_rows = 0;
   int32_t tree_total_rows = 0;
@@ -377,7 +397,85 @@ struct alignas(64) PpShmHeader {
   size_t tap_edge_slot_stride = 0;
   std::atomic<uint32_t> edge_seq_gen{0};
   std::atomic<uint32_t> edge_cancel_from_seq{UINT32_MAX};
-  std::atomic<uint32_t> edge_ready_seq[32][2]{};
+  std::atomic<uint32_t> edge_ready_seq[32][kPpEdgeBufs]{};
+  std::atomic<uint32_t> edge_rows_ready[32][kPpEdgeBufs]{};  // rows of the current chained step present on the edge
+  std::atomic<uint32_t> tap_ready_seq[32][kPpEdgeBufs]{};    // last chained step whose taps stage s has delivered
+};
+
+// A chained tree step is posted to every stage at once. Stage s starts on rows from stage s-1 as they
+// land, instead of after a coordinator round trip, and drafter taps go straight to the last edge after
+// the next stage has been released. One step is in flight per edge buffer. Any failure cancels the
+// chain, so no stage is left waiting for rows that will never come.
+struct PpChain {
+  static void publish_rows(PpShmHeader& h, int32_t edge, int buf, uint32_t seq, uint32_t rows) noexcept {
+    // Rows first: a reader that sees `seq` must never see the previous step's row count.
+    h.edge_rows_ready[edge][buf].store(rows, std::memory_order_release);
+    if (h.edge_ready_seq[edge][buf].load(std::memory_order_relaxed) != seq) {
+      h.edge_ready_seq[edge][buf].store(seq, std::memory_order_release);
+      pp_futex_wake_all(&h.edge_ready_seq[edge][buf]);
+    } else {
+      pp_futex_wake_all(&h.edge_rows_ready[edge][buf]);
+    }
+  }
+
+  static void publish_taps(PpShmHeader& h, int32_t stage, int buf, uint32_t seq) noexcept {
+    h.tap_ready_seq[stage][buf].store(seq, std::memory_order_release);
+    pp_futex_wake_all(&h.tap_ready_seq[stage][buf]);
+  }
+
+  // Returns true once `need_rows` rows of step `seq` are on the edge, false if canceled or orphaned.
+  template <class AliveFn>
+  [[nodiscard]] static bool wait_rows(
+      PpShmHeader& h, int32_t edge, int buf, uint32_t seq, uint32_t need_rows, AliveFn&& alive) noexcept {
+    return wait_until(h, h.edge_ready_seq[edge][buf], seq, alive, [seq](uint32_t v) { return v == seq; }) &&
+           wait_until(h, h.edge_rows_ready[edge][buf], seq, alive,
+                      [need_rows](uint32_t v) { return v >= need_rows; });
+  }
+
+  // Waits for the taps of step `seq` from every stage in `stage_mask`.
+  template <class AliveFn>
+  [[nodiscard]] static bool wait_taps(
+      PpShmHeader& h, uint32_t stage_mask, int buf, uint32_t seq, AliveFn&& alive) noexcept {
+    for (int32_t s = 0; s < 32; ++s) {
+      if (((stage_mask >> static_cast<uint32_t>(s)) & 1u) != 0u &&
+          !wait_until(h, h.tap_ready_seq[s][buf], seq, alive, [seq](uint32_t v) { return v == seq; })) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static void cancel(PpShmHeader& h) noexcept {
+    h.edge_cancel_from_seq.store(0u, std::memory_order_release);
+    for (int32_t e = 0; e < h.n_stages && e < 32; ++e) {
+      for (int b = 0; b < kPpEdgeBufs; ++b) {
+        pp_futex_wake_all(&h.edge_ready_seq[e][b]);
+        pp_futex_wake_all(&h.edge_rows_ready[e][b]);
+        pp_futex_wake_all(&h.tap_ready_seq[e][b]);
+      }
+    }
+  }
+
+  [[nodiscard]] static uint32_t begin(PpShmHeader& h) noexcept {
+    h.edge_cancel_from_seq.store(UINT32_MAX, std::memory_order_release);
+    return h.edge_seq_gen.fetch_add(1u, std::memory_order_relaxed) + 1u;
+  }
+
+ private:
+  template <class AliveFn, class DoneFn>
+  [[nodiscard]] static bool wait_until(
+      PpShmHeader& h, std::atomic<uint32_t>& a, uint32_t seq, AliveFn&& alive, DoneFn&& done) noexcept {
+    for (int spin = 0; spin < 512; ++spin) {
+      if (done(a.load(std::memory_order_acquire))) return true;
+      pp_cpu_relax();
+    }
+    while (true) {
+      const uint32_t cur = a.load(std::memory_order_acquire);
+      if (done(cur)) return true;
+      if (h.edge_cancel_from_seq.load(std::memory_order_acquire) <= seq || !alive()) return false;
+      pp_futex_wait_ne(&a, cur, 20);
+    }
+  }
 };
 
 struct alignas(64) PpWorkerControl {
@@ -416,6 +514,9 @@ struct alignas(64) PpWorkerControl {
   uint32_t out_edge_seq = 0;
   uint32_t prefetch_in_edge_seq = 0;
   uint32_t prefetch_in_rows = 0;
+  uint32_t prefetch_in_buf = 0;
+  uint32_t hop_rows = 0;         // chained step: rows per hidden-state piece
+  uint32_t tap_stage_mask = 0;   // chained step: stages whose taps the last stage must wait for
   char path_arg[512]{};
   char err_msg[512]{};
   PpWorkerMeta meta{};
@@ -513,6 +614,12 @@ class PpShmRegion {
     return true;
   }
 
+  // Once everyone has it open the name is not needed: the memory then goes with its last user, however he ends.
+  void drop_name() noexcept {
+    if (owner_ && !name_.empty()) ::shm_unlink(name_.c_str());
+    owner_ = false;
+  }
+
   void close() noexcept {
     if (ptr_ && bytes_ > 0u) ::munmap(ptr_, bytes_);
     if (owner_ && !name_.empty()) ::shm_unlink(name_.c_str());
@@ -537,21 +644,21 @@ class PpShmRegion {
 [[nodiscard]] inline uint8_t* pp_edge_h_ptr(
     uint8_t* base, const PpShmHeader& hdr, int32_t edge_idx, int32_t buf_idx) noexcept {
   const size_t off = hdr.edge_base_off +
-                     static_cast<size_t>(edge_idx * 2 + buf_idx) * hdr.edge_slot_stride;
+                     static_cast<size_t>(edge_idx * kPpEdgeBufs + buf_idx) * hdr.edge_slot_stride;
   return base + off;
 }
 
 [[nodiscard]] inline uint8_t* pp_edge_tap16_ptr(
     uint8_t* tap_base, const PpShmHeader& hdr, int32_t edge_idx, int32_t buf_idx) noexcept {
   if (!tap_base || hdr.tap_f16_bytes == 0u) return nullptr;
-  const size_t off = static_cast<size_t>(edge_idx * 2 + buf_idx) * hdr.tap_edge_slot_stride;
+  const size_t off = static_cast<size_t>(edge_idx * kPpEdgeBufs + buf_idx) * hdr.tap_edge_slot_stride;
   return tap_base + off;
 }
 
 [[nodiscard]] inline uint8_t* pp_edge_tap32_ptr(
     uint8_t* tap_base, const PpShmHeader& hdr, int32_t edge_idx, int32_t buf_idx) noexcept {
   if (!tap_base || hdr.tap_f32_bytes == 0u) return nullptr;
-  const size_t off = static_cast<size_t>(edge_idx * 2 + buf_idx) * hdr.tap_edge_slot_stride +
+  const size_t off = static_cast<size_t>(edge_idx * kPpEdgeBufs + buf_idx) * hdr.tap_edge_slot_stride +
                      pp_align_up(hdr.tap_f16_bytes, 4096u);
   return tap_base + off;
 }
@@ -674,7 +781,7 @@ class PpIpcCoordinator {
 
     hdr.edge_base_off = cursor;
     hdr.edge_slot_stride = pp_align_up(hdr.h_edge_bytes, 4096u);
-    const size_t edge_total = static_cast<size_t>((n_stages - 1) * 2) * hdr.edge_slot_stride;
+    const size_t edge_total = static_cast<size_t>((n_stages - 1) * kPpEdgeBufs) * hdr.edge_slot_stride;
     hdr.total_bytes = cursor + edge_total;
 
     if (!shm_.create(shm_name, hdr.total_bytes, err)) return false;
@@ -789,6 +896,14 @@ class PpIpcCoordinator {
           ::setenv("ZE_AFFINITY_MASK", ord_str.c_str(), 1);
         } else {
           ::setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
+          // Opening CUDA attaches a process to every card it can see, and each attachment costs host RAM in the
+          // driver: eight workers times eight cards. With ANNUL_PP_SEE_OWN_CARD=1 each worker sees one.
+          const char* own = std::getenv("ANNUL_PP_SEE_OWN_CARD");
+          const std::string& card = specs[static_cast<size_t>(si)].pci_bdf;
+          if (own && own[0] == '1' && !std::getenv("CUDA_VISIBLE_DEVICES") && card.find(':') == std::string::npos) {
+            ::setenv("CUDA_VISIBLE_DEVICES", card.c_str(), 1);
+            ::setenv(kPpOwnCardEnv, "1", 1);
+          }
         }
         ::execv("/proc/self/exe", cargv.data());
         ::dprintf(STDERR_FILENO, "PP IPC: execv(/proc/self/exe) failed: %s\n", std::strerror(errno));
@@ -797,8 +912,12 @@ class PpIpcCoordinator {
       pids_[static_cast<size_t>(si)] = pid;
       ctrl(si)->worker_pid.store(static_cast<int32_t>(pid), std::memory_order_release);
     }
-    return wait_all_ready(kPpDefaultRpcTimeoutMs, err);
+    if (!wait_all_ready(kPpDefaultRpcTimeoutMs, err)) return false;
+    shm_.drop_name();
+    return true;
   }
+
+  void drop_tap_name() noexcept { tap_shm_.drop_name(); }
 
   // Registers an already-forked child PID (used by portable POSIX unit tests).
   void adopt_worker_pid(int32_t si, pid_t pid) noexcept {
@@ -854,7 +973,7 @@ class PpIpcCoordinator {
                          static_cast<size_t>(h->dim) * sizeof(uint16_t);
     const size_t f32_b = 0u;
     const size_t stride = pp_align_up(f16_b, 4096u);
-    const size_t total = static_cast<size_t>((n_stages_ - 1) * 2) * stride;
+    const size_t total = static_cast<size_t>((n_stages_ - 1) * kPpEdgeBufs) * stride;
     const std::string tname = shm_.name() + "_taps";
     if (!tap_shm_.create(tname, total, err)) return false;
     pp_copy_cstr(h->tap_shm_name, sizeof(h->tap_shm_name), tname);
@@ -884,7 +1003,8 @@ class PpIpcCoordinator {
       std::span<const int32_t> stages,
       PpIpcOpcode op,
       uint32_t timeout_ms,
-      std::string& err) {
+      std::string& err,
+      bool chained = false) {
     if (stages.empty()) return true;
     uint32_t seqs[32]{};
     bool submitted[32]{};
@@ -924,6 +1044,7 @@ class PpIpcCoordinator {
       } else if (all_ok) {
         all_ok = false;
         first_err = std::move(serr);
+        if (chained) PpChain::cancel(*header());
       }
     }
     for (size_t i = 0u; i < stages.size(); ++i) {
@@ -932,6 +1053,7 @@ class PpIpcCoordinator {
       if (!wait_stage_ack_locked(stages[i], seqs[i], timeout_ms, werr) && all_ok) {
         all_ok = false;
         first_err = std::move(werr);
+        if (chained) PpChain::cancel(*header());  // peers downstream are waiting for this stage's rows
       }
     }
     if (!all_ok) err = std::move(first_err);

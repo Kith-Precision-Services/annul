@@ -305,6 +305,21 @@ inline void decode_row16_from_3w_host(
   }
 }
 
+// A launch of equal groups, one to a processor, ends with a round for the few that are left over: 156 on 38 processors take
+// five rounds where 4.1 would do. The last blocks are then cut by rows into four groups each, so that round is a short one.
+// Engine and kernel read the cut out of the same grid width.
+inline constexpr int32_t kLeftoverParts = 4;
+constexpr uint32_t grid_with_leftovers(int32_t blocks, int32_t rows_y, int32_t processors) noexcept {
+  if (blocks <= 0 || rows_y <= 0 || processors <= 0) return static_cast<uint32_t>(blocks);
+  const int32_t over = (blocks * rows_y) % processors;
+  const int32_t cut = (over + rows_y - 1) / rows_y;  // blocks of each tile row
+  const bool pays = cut > 0 && cut < blocks && cut * rows_y * kLeftoverParts <= processors;
+  return static_cast<uint32_t>(pays ? blocks + cut * (kLeftoverParts - 1) : blocks);
+}
+constexpr int32_t whole_blocks(int32_t blocks, int32_t grid_x) noexcept {
+  return (grid_x > blocks) ? blocks - (grid_x - blocks) / (kLeftoverParts - 1) : blocks;
+}
+
 }  // namespace kps::keel::muse_fitq2
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__CUDACC__)
@@ -2009,6 +2024,18 @@ __device__ __forceinline__ void muse_fitq2_cp_async_16_z(
 #endif
 }
 
+__device__ __forceinline__ void muse_fitq2_cp_async_8_z(
+    void* smem_dst, const void* gmem_src, bool pred) noexcept {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+  const int32_t src_bytes = pred ? 8 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+               :: "r"(smem_addr), "l"(gmem_src), "r"(src_bytes) : "memory");
+#else
+  *reinterpret_cast<uint2*>(smem_dst) = pred ? *reinterpret_cast<const uint2*>(gmem_src) : make_uint2(0u, 0u);
+#endif
+}
+
 __device__ __forceinline__ void muse_fitq2_cp_async_commit() noexcept {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -2091,6 +2118,103 @@ __device__ __forceinline__ uint32_t muse_fitq2_decode_step_smem_cuda(
   }
 }
 
+// One slab of 128 columns through the tensor cores. What held this back was neither memory nor arithmetic but the number of
+// loads from shared memory: a processor takes 16 addresses a clock, and a thread fetched three words for every four weights
+// of its own, and one for every four activations.
+//
+// So the columns change places. A tensor core adds up products and does not mind which column sits in which of its places
+// as long as both sides agree. A thread used to take the same four columns of eight tiles. Now it takes all sixteen columns
+// of two tiles, one group of four a step: four neighbouring steps of the code lie in three words, their low bits in one
+// word, and their activations in two 16-byte pieces. The sums are whole numbers, so the result has the same bits.
+//
+// The weights stay without a sign, before their zero is taken away: what the zero adds is taken off the sums once a slab.
+template <int CODE_ID>
+struct Fitq2CodeCuda {
+  static constexpr int32_t kWords = (CODE_ID == 0) ? 16 : (CODE_ID == 1) ? 20 : (CODE_ID == 2) ? 24 : (CODE_ID == 3) ? 28 : 12;
+  static constexpr int32_t kRing = (CODE_ID == 3 || CODE_ID == 4) ? 12 : kWords;  // the words the code runs round in
+  static constexpr int32_t kStep = (CODE_ID == 0) ? 8 : (CODE_ID == 1) ? 10 : (CODE_ID == 2) ? 12 : 6;  // bits a step
+  static constexpr int32_t kField = (CODE_ID == 3 || CODE_ID == 4) ? 24 : 32;     // bits a step looks at
+  static constexpr int32_t kRead = (CODE_ID == 2) ? 4 : 3;                        // words that hold four neighbouring steps
+  static constexpr uint32_t kZero = (CODE_ID == 3) ? 21u : (CODE_ID == 4) ? 15u : 128u;
+  static constexpr uint32_t kMinusZero = (kZero == 128u) ? 0x80808080u : (256u - kZero) * 0x01010101u;  // as a signed byte
+};
+
+// The words tile row r (0..15) is written in, from shared memory or straight from the card's.
+template <int CODE_ID>
+struct Fitq2RowWordsCuda {
+  using Code = Fitq2CodeCuda<CODE_ID>;
+  uint32_t raw[Code::kRead];
+  uint32_t low;  // t3p5: two low bits of each weight, step c's at 2c of every byte
+
+  __device__ __forceinline__ static uint32_t begin(uint32_t r) noexcept {
+    constexpr uint32_t kBits = static_cast<uint32_t>(Code::kRing) * 32u;
+    return (static_cast<uint32_t>(4 * Code::kStep) * r + kBits + Code::kStep - Code::kField) % kBits;
+  }
+  __device__ __forceinline__ void load(const uint32_t* __restrict__ tile, uint32_t r) noexcept {
+    const uint32_t w = begin(r) >> 5;
+#pragma unroll
+    for (uint32_t q = 0; q < static_cast<uint32_t>(Code::kRead); ++q) {
+      const uint32_t at = w + q;
+      raw[q] = tile[(at >= static_cast<uint32_t>(Code::kRing)) ? (at - Code::kRing) : at];
+    }
+    if constexpr (CODE_ID == 3) low = tile[12u + r];
+  }
+};
+
+// The four steps of tile row r: sixteen weights as unsigned bytes.
+template <int CODE_ID>
+__device__ __forceinline__ void muse_fitq2_decode_words_cuda(
+    const Fitq2RowWordsCuda<CODE_ID>& words, uint32_t r, uint32_t (&out)[4]) noexcept {
+  using Code = Fitq2CodeCuda<CODE_ID>;
+  const uint32_t o = Fitq2RowWordsCuda<CODE_ID>::begin(r) & 31u;
+  const auto& raw = words.raw;
+  // The row's bits from the first on, in whole words.
+  const uint32_t l0 = __funnelshift_l(raw[1], raw[0], o), l1 = __funnelshift_l(raw[2], raw[1], o);
+  uint32_t l2 = 0u;
+  if constexpr (Code::kRead == 4) l2 = __funnelshift_l(raw[3], raw[2], o);
+#pragma unroll
+  for (int32_t c = 0; c < 4; ++c) {
+    const int32_t at = c * Code::kStep;
+    const uint32_t st = (at == 0) ? l0 : (at < 32) ? __funnelshift_l(l1, l0, at) : __funnelshift_l(l2, l1, at - 32);
+    const uint32_t kt = muse_fitq2_phase_k_cuda<CODE_ID>(static_cast<uint32_t>(c));
+    if constexpr (CODE_ID == 3 || CODE_ID == 4) {
+      const uint32_t A = (st >> 8u) * kt;
+      out[c] = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+    } else {
+      const uint32_t r1 = st * kt;
+      const uint32_t m = r1 & 0x87878787u;
+      out[c] = ((m << 4u) + m) + r1;
+    }
+  }
+  if constexpr (CODE_ID == 3) {
+    const uint32_t low = words.low;
+    out[0] += (low << 2) & 0x0C0C0C0Cu;
+    out[1] += low & 0x0C0C0C0Cu;
+    out[2] += (low >> 2) & 0x0C0C0C0Cu;
+    out[3] += (low >> 4) & 0x0C0C0C0Cu;
+  }
+}
+
+template <int CODE_ID>
+__device__ __forceinline__ void muse_fitq2_decode_row_cuda(
+    const uint32_t* __restrict__ tile, uint32_t r, uint32_t (&out)[4]) noexcept {
+  Fitq2RowWordsCuda<CODE_ID> words;
+  words.load(tile, r);
+  muse_fitq2_decode_words_cuda<CODE_ID>(words, r, out);
+}
+
+// Signed rows times unsigned weights, added to d.
+__device__ __forceinline__ void muse_fitq2_mma_m16n8k32_s8_u8(
+    int32_t d[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) noexcept {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 template <int CODE_ID>
 __device__ __forceinline__ void muse_fitq2_cp_async_w_ksup_cuda(
     uint32_t* __restrict__ dst_u32,
@@ -2111,90 +2235,62 @@ __device__ __forceinline__ void muse_fitq2_cp_async_w_ksup_cuda(
   }
 }
 
+// Sixteen-byte pieces a row of activations takes in shared memory. Eight are used: with the ninth the rows that are read
+// together lie in different banks.
+inline constexpr int32_t kFitq2XRowCuda = 9;
+
 template <int CODE_ID, int M_TILES>
 __device__ __forceinline__ void muse_fitq2_wmma_ksup_compute_cuda(
-    const uint4 (*sXq_cur)[8],
+    const uint4 (*sXq_cur)[kFitq2XRowCuda],
     const float2* __restrict__ sXds_cur,
     const uint32_t* __restrict__ w_raw,
     int32_t m_rem,
     int32_t gid,
     int32_t tid4,
-    const Fitq2StepParamCuda& p_lo,
-    const Fitq2StepParamCuda& p_hi,
-    uint32_t kt,
-    uint32_t fsh,
     kps::keel::gpu_compat::f32_vec8_t& acc0,
     kps::keel::gpu_compat::f32_vec8_t& acc1,
     kps::keel::gpu_compat::f32_vec8_t& acc2,
     kps::keel::gpu_compat::f32_vec8_t& acc3) noexcept {
-  constexpr uint32_t kTW = (CODE_ID == 0) ? 16u : (CODE_ID == 1) ? 20u : (CODE_ID == 2) ? 24u : (CODE_ID == 3) ? 28u : 12u;
-  int32_t ilo0[4] = {0, 0, 0, 0}, ihi0[4] = {0, 0, 0, 0};
-  int32_t ilo1[4] = {0, 0, 0, 0}, ihi1[4] = {0, 0, 0, 0};
-  int32_t ilo2[4] = {0, 0, 0, 0}, ihi2[4] = {0, 0, 0, 0};
-  int32_t ilo3[4] = {0, 0, 0, 0}, ihi3[4] = {0, 0, 0, 0};
-#pragma unroll 1
-  for (int32_t c = 0; c < 4; ++c) {
-    const uint32_t* ta = w_raw + static_cast<size_t>(2 * c) * kTW;
-    const uint32_t* tb = ta + kTW;
-    const uint32_t b0_lo = muse_fitq2_decode_step_smem_cuda<CODE_ID>(ta, static_cast<uint32_t>(gid), p_lo, kt, fsh);
-    const uint32_t b1_lo = muse_fitq2_decode_step_smem_cuda<CODE_ID>(tb, static_cast<uint32_t>(gid), p_lo, kt, fsh);
-    const uint32_t b0_hi = muse_fitq2_decode_step_smem_cuda<CODE_ID>(ta, static_cast<uint32_t>(gid + 8), p_hi, kt, fsh);
-    const uint32_t b1_hi = muse_fitq2_decode_step_smem_cuda<CODE_ID>(tb, static_cast<uint32_t>(gid + 8), p_hi, kt, fsh);
-    const int32_t cb0 = (2 * c) ^ gid;
-    const int32_t cb1 = (2 * c + 1) ^ gid;
-    {
-      const uint32_t a0 = reinterpret_cast<const uint32_t*>(&sXq_cur[gid][cb0])[tid4];
-      const uint32_t a1 = reinterpret_cast<const uint32_t*>(&sXq_cur[gid + 8][cb0])[tid4];
-      const uint32_t a2 = reinterpret_cast<const uint32_t*>(&sXq_cur[gid][cb1])[tid4];
-      const uint32_t a3 = reinterpret_cast<const uint32_t*>(&sXq_cur[gid + 8][cb1])[tid4];
-      muse_fitq2_mma_m16n8k32_s8(ilo0, a0, a1, a2, a3, b0_lo, b1_lo);
-      muse_fitq2_mma_m16n8k32_s8(ihi0, a0, a1, a2, a3, b0_hi, b1_hi);
-    }
-    if constexpr (M_TILES >= 2) {
-      if (m_rem > 16) {
-        const uint32_t a0 = reinterpret_cast<const uint32_t*>(&sXq_cur[16 + gid][cb0])[tid4];
-        const uint32_t a1 = reinterpret_cast<const uint32_t*>(&sXq_cur[24 + gid][cb0])[tid4];
-        const uint32_t a2 = reinterpret_cast<const uint32_t*>(&sXq_cur[16 + gid][cb1])[tid4];
-        const uint32_t a3 = reinterpret_cast<const uint32_t*>(&sXq_cur[24 + gid][cb1])[tid4];
-        muse_fitq2_mma_m16n8k32_s8(ilo1, a0, a1, a2, a3, b0_lo, b1_lo);
-        muse_fitq2_mma_m16n8k32_s8(ihi1, a0, a1, a2, a3, b0_hi, b1_hi);
-      }
-    }
-    if constexpr (M_TILES >= 4) {
-      if (m_rem > 32) {
-        const uint32_t a0 = reinterpret_cast<const uint32_t*>(&sXq_cur[32 + gid][cb0])[tid4];
-        const uint32_t a1 = reinterpret_cast<const uint32_t*>(&sXq_cur[40 + gid][cb0])[tid4];
-        const uint32_t a2 = reinterpret_cast<const uint32_t*>(&sXq_cur[32 + gid][cb1])[tid4];
-        const uint32_t a3 = reinterpret_cast<const uint32_t*>(&sXq_cur[40 + gid][cb1])[tid4];
-        muse_fitq2_mma_m16n8k32_s8(ilo2, a0, a1, a2, a3, b0_lo, b1_lo);
-        muse_fitq2_mma_m16n8k32_s8(ihi2, a0, a1, a2, a3, b0_hi, b1_hi);
-      }
-      if (m_rem > 48) {
-        const uint32_t a0 = reinterpret_cast<const uint32_t*>(&sXq_cur[48 + gid][cb0])[tid4];
-        const uint32_t a1 = reinterpret_cast<const uint32_t*>(&sXq_cur[56 + gid][cb0])[tid4];
-        const uint32_t a2 = reinterpret_cast<const uint32_t*>(&sXq_cur[48 + gid][cb1])[tid4];
-        const uint32_t a3 = reinterpret_cast<const uint32_t*>(&sXq_cur[56 + gid][cb1])[tid4];
-        muse_fitq2_mma_m16n8k32_s8(ilo3, a0, a1, a2, a3, b0_lo, b1_lo);
-        muse_fitq2_mma_m16n8k32_s8(ihi3, a0, a1, a2, a3, b0_hi, b1_hi);
-      }
-    }
+  using Code = Fitq2CodeCuda<CODE_ID>;
+  kps::keel::gpu_compat::f32_vec8_t* const acc[4] = {&acc0, &acc1, &acc2, &acc3};
+  uint32_t b[2][2][4];  // rows gid and gid + 8 of this thread's two tiles
+#pragma unroll
+  for (int32_t h = 0; h < 2; ++h) {
+    const uint32_t* tile = w_raw + (tid4 * 2 + h) * Code::kWords;
+    muse_fitq2_decode_row_cuda<CODE_ID>(tile, static_cast<uint32_t>(gid), b[0][h]);
+    muse_fitq2_decode_row_cuda<CODE_ID>(tile, static_cast<uint32_t>(gid + 8), b[1][h]);
   }
-  muse_fitq2_rescale_ksup_cuda<CODE_ID>(sXds_cur, 0, gid, ilo0, ihi0, acc0);
-  if constexpr (M_TILES >= 2) {
-    if (m_rem > 16) muse_fitq2_rescale_ksup_cuda<CODE_ID>(sXds_cur, 16, gid, ilo1, ihi1, acc1);
-  }
-  if constexpr (M_TILES >= 4) {
-    if (m_rem > 32) muse_fitq2_rescale_ksup_cuda<CODE_ID>(sXds_cur, 32, gid, ilo2, ihi2, acc2);
-    if (m_rem > 48) muse_fitq2_rescale_ksup_cuda<CODE_ID>(sXds_cur, 48, gid, ilo3, ihi3, acc3);
+#pragma unroll
+  for (int32_t t = 0; t < M_TILES; ++t) {
+    if (t > 0 && m_rem <= t * 16) break;
+    const uint4* x0 = &sXq_cur[t * 16 + gid][tid4 * 2];
+    const uint4* x1 = &sXq_cur[t * 16 + gid + 8][tid4 * 2];
+    const uint4 q0 = x0[0], q1 = x1[0], q2 = x0[1], q3 = x1[1];
+    const uint32_t a[4][4] = {{q0.x, q1.x, q2.x, q3.x}, {q0.y, q1.y, q2.y, q3.y}, {q0.z, q1.z, q2.z, q3.z}, {q0.w, q1.w, q2.w, q3.w}};
+    int32_t lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0}, z[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int32_t c = 0; c < 4; ++c) {
+      muse_fitq2_mma_m16n8k32_s8_u8(lo, a[c][0], a[c][1], a[c][2], a[c][3], b[0][0][c], b[0][1][c]);
+      muse_fitq2_mma_m16n8k32_s8_u8(hi, a[c][0], a[c][1], a[c][2], a[c][3], b[1][0][c], b[1][1][c]);
+      muse_fitq2_mma_m16n8k32_s8(z, a[c][0], a[c][1], a[c][2], a[c][3], Code::kMinusZero, Code::kMinusZero);
+    }
+#pragma unroll
+    for (int32_t k = 0; k < 4; ++k) { lo[k] += z[k]; hi[k] += z[k]; }
+    muse_fitq2_rescale_ksup_cuda<CODE_ID>(sXds_cur, t * 16, gid, lo, hi, *acc[t]);
   }
 }
+
+// Slabs of 128 columns in shared memory: the one that is multiplied and those on their way behind it. With 64 rows a third
+// one would cost a group its place on the processor.
+template <int M_TILES>
+inline constexpr int32_t kFitq2CudaStages = (M_TILES == 1) ? 3 : 2;
 
 template <int CODE_ID, int M_TILES, int WRAW_STRIDE>
 __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_cuda(
     const uint32_t* __restrict__ row_tiles,
     const int8_t* __restrict__ x_q8,
     const float2* __restrict__ x_ds,
-    uint4 (*sXq)[M_TILES * 16][8],
+    uint4 (*sXq)[M_TILES * 16][kFitq2XRowCuda],
     float2 (*sXds)[M_TILES * 16],
     uint32_t (*sW_raw)[4][WRAW_STRIDE],
     int32_t m_base,
@@ -2219,14 +2315,14 @@ __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_cuda(
   const int32_t gid = lane >> 2;
   const int32_t tid4 = lane & 3;
   const bool has_row = (row_tiles != nullptr);
-  const Fitq2StepParamCuda p_lo = muse_fitq2_step_params_cuda<CODE_ID>(static_cast<uint32_t>(gid), static_cast<uint32_t>(tid4));
-  const Fitq2StepParamCuda p_hi = muse_fitq2_step_params_cuda<CODE_ID>(static_cast<uint32_t>(gid + 8), static_cast<uint32_t>(tid4));
-  const uint32_t kt = muse_fitq2_phase_k_cuda<CODE_ID>(static_cast<uint32_t>(tid4));
-  const uint32_t fsh = static_cast<uint32_t>(tid4) << 1u;
+  constexpr int32_t kStages = kFitq2CudaStages<M_TILES>;
 
-  const uint32_t* __restrict__ tptr = has_row ? (row_tiles + static_cast<size_t>(ks_beg * 8) * kTW) : nullptr;
-
-  auto issue_stage = [&](int32_t stg, int32_t ks_idx, const uint32_t* __restrict__ wp) __attribute__((always_inline)) {
+  // One commit a call also past the end, so a wait for all but the newest always means the slab at hand.
+  auto issue_stage = [&](int32_t stg, int32_t ks_idx) __attribute__((always_inline)) {
+    if (ks_idx >= ks_end) {
+      muse_fitq2_cp_async_commit();
+      return;
+    }
     const int32_t gk = (ks_idx << 7) + (c8 << 4);
 #pragma unroll
     for (int32_t mi = 0; mi < kLoadIters; ++mi) {
@@ -2235,41 +2331,34 @@ __device__ __forceinline__ void muse_fitq2_wmma_ksup_body_cuda(
       const void* gptr = valid
           ? static_cast<const void*>(x_q8 + static_cast<size_t>(m_base + mr) * static_cast<size_t>(K_pad) + gk)
           : static_cast<const void*>(x_q8);
-      muse_fitq2_cp_async_16_z(&sXq[stg][mr][c8 ^ (mr & 7)], gptr, valid);
+      muse_fitq2_cp_async_16_z(&sXq[stg][mr][c8], gptr, valid);
     }
     if (has_row) {
-      muse_fitq2_cp_async_w_ksup_cuda<CODE_ID>(sW_raw[stg][wave], wp, lane);
+      muse_fitq2_cp_async_w_ksup_cuda<CODE_ID>(sW_raw[stg][wave], row_tiles + static_cast<size_t>(ks_idx * 8) * kTW, lane);
+    }
+    if (tid < kMRows) {
+      const bool valid = (tid < m_rem);
+      const float2* sptr = valid ? (x_ds + static_cast<size_t>(m_base + tid) * static_cast<size_t>(n_ksup) + ks_idx) : x_ds;
+      muse_fitq2_cp_async_8_z(&sXds[stg][tid], sptr, valid);
     }
     muse_fitq2_cp_async_commit();
-    if (tid < kMRows) {
-      sXds[stg][tid] = (tid < m_rem)
-          ? x_ds[static_cast<size_t>(m_base + tid) * static_cast<size_t>(n_ksup) + ks_idx]
-          : make_float2(0.0f, 0.0f);
-    }
   };
 
-  issue_stage(0, ks_beg, tptr);
-  muse_fitq2_cp_async_wait<0>();
-  __syncthreads();
+#pragma unroll
+  for (int32_t q = 0; q < kStages - 1; ++q) issue_stage(q, ks_beg + q);
 
+  int32_t cur = 0;
 #pragma unroll 1
   for (int32_t ks = ks_beg; ks < ks_end; ++ks) {
-    const int32_t cur = (ks - ks_beg) & 1;
-    const int32_t nxt = cur ^ 1;
-    const bool has_next = (ks + 1 < ks_end);
-    if (has_next) {
-      if (has_row) tptr += static_cast<size_t>(8) * kTW;
-      issue_stage(nxt, ks + 1, tptr);
-    }
+    muse_fitq2_cp_async_wait<kStages - 2>();
+    __syncthreads();  // this slab is in for all, and nobody still reads the one before it
+    issue_stage((cur == 0) ? (kStages - 1) : (cur - 1), ks + kStages - 1);
     if (has_row) {
       muse_fitq2_wmma_ksup_compute_cuda<CODE_ID, M_TILES>(
-          sXq[cur], sXds[cur], sW_raw[cur][wave], m_rem, gid, tid4, p_lo, p_hi, kt, fsh,
+          sXq[cur], sXds[cur], sW_raw[cur][wave], m_rem, gid, tid4,
           acc0, acc1, acc2, acc3);
     }
-    if (has_next) {
-      muse_fitq2_cp_async_wait<0>();
-      __syncthreads();
-    }
+    cur = (cur == kStages - 1) ? 0 : (cur + 1);
   }
 }
 
@@ -2279,7 +2368,7 @@ __device__ __forceinline__ void muse_fitq2_wmma_dispatch_cuda(
     const uint32_t* __restrict__ row_tiles,
     const int8_t* __restrict__ x_q8,
     const float2* __restrict__ x_ds,
-    uint4 (*sXq)[M_TILES * 16][8],
+    uint4 (*sXq)[M_TILES * 16][kFitq2XRowCuda],
     float2 (*sXds)[M_TILES * 16],
     uint32_t (*sW_raw)[4][WRAW_STRIDE],
     int32_t m_base,
@@ -2785,9 +2874,9 @@ __device__ __forceinline__ void muse_fitq2_wmma_entry(
 
 #if defined(__CUDACC__)
   constexpr int32_t kWRawStride = (FIXED_CODE == 2) ? 192 : 224;
-  alignas(16) __shared__ uint4 sXq[2][kMRows][8];
-  alignas(16) __shared__ float2 sXds[2][kMRows];
-  alignas(16) __shared__ uint32_t sW_raw[2][4][kWRawStride];
+  alignas(16) __shared__ uint4 sXq[kFitq2CudaStages<M_TILES>][kMRows][kFitq2XRowCuda];
+  alignas(16) __shared__ float2 sXds[kFitq2CudaStages<M_TILES>][kMRows];
+  alignas(16) __shared__ uint32_t sW_raw[kFitq2CudaStages<M_TILES>][4][kWRawStride];
 #else
   constexpr int32_t kStages = (M_TILES <= 2) ? 2 : 1;
   constexpr int32_t kWRawStride = (FIXED_CODE == 2) ? 192 : 224;
@@ -4233,11 +4322,14 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_gqa16_prefill_fa2_tq4_w
 
 // 4d. Fused RMSNorm / Post-Res-Pre-Norm + FITQ2 had128 prep_x (+ optional Q8_1 block-32 for mixa_kv).
 //     Shared Wave32 emitter composed by both q8 and s4 norm kernels.
-template <bool IS_S4 = false>
-__device__ __forceinline__ void muse_norm_emit_fitq2_wave32(
-    const float* __restrict__ src_row,
-    const float* __restrict__ pre_w,
-    const uint8_t* __restrict__ suh_bits,
+// One block of 128 columns: `xv` and `wv` are this lane's four values and weights, signs(k) the sign of the k-th.
+template <bool IS_S4, typename Signs>
+__device__ __forceinline__ void muse_norm_emit_fitq2_block(
+    const float4& xv,
+    const float4& wv,
+    int32_t g,
+    bool rotate,
+    Signs&& signs,
     float* __restrict__ out_f32,       // nullable base [M, D]
     int8_t* __restrict__ out_qs,       // nullable base [M, D]
     float* __restrict__ out_qd,        // nullable base [M, D/32]
@@ -4247,17 +4339,14 @@ __device__ __forceinline__ void muse_norm_emit_fitq2_wave32(
     int32_t D,
     float inv,
     int32_t pre_centered,
-    int32_t wave,
     int32_t lane,
-    float clip = 0.0f) noexcept {
+    float clip) noexcept {
   const int32_t n_grp = D >> 7;
   const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(D);
   const size_t qd_row_off = static_cast<size_t>(m) * static_cast<size_t>(D >> 5);
   const float b = pre_centered ? 1.0f : 0.0f;
-  for (int32_t g = wave; g < n_grp; g += 8) {
+  {
     const int32_t col = (g << 7) + (lane << 2);
-    const float4 xv = *reinterpret_cast<const float4*>(src_row + col);
-    const float4 wv = *reinterpret_cast<const float4*>(pre_w + col);
     const float4 y = make_float4(
         xv.x * inv * (b + wv.x),
         xv.y * inv * (b + wv.y),
@@ -4295,11 +4384,11 @@ __device__ __forceinline__ void muse_norm_emit_fitq2_wave32(
       }
     }
     float4 v = y;
-    if (suh_bits != nullptr) {
-      v.x *= muse_exl3_sign_at(suh_bits, col + 0);
-      v.y *= muse_exl3_sign_at(suh_bits, col + 1);
-      v.z *= muse_exl3_sign_at(suh_bits, col + 2);
-      v.w *= muse_exl3_sign_at(suh_bits, col + 3);
+    if (rotate) {
+      v.x *= signs(0);
+      v.y *= signs(1);
+      v.z *= signs(2);
+      v.w *= signs(3);
       muse_exl3_fwht128_wave32(v, lane);
     }
     if constexpr (IS_S4) {
@@ -4310,6 +4399,32 @@ __device__ __forceinline__ void muse_norm_emit_fitq2_wave32(
       muse_fitq2_quant_store_wave32(
           v, reinterpret_cast<int8_t*>(out_fq), out_fds, m, g, D, n_grp, lane);
     }
+  }
+}
+
+template <bool IS_S4 = false>
+__device__ __forceinline__ void muse_norm_emit_fitq2_wave32(
+    const float* __restrict__ src_row,
+    const float* __restrict__ pre_w,
+    const uint8_t* __restrict__ suh_bits,
+    float* __restrict__ out_f32,
+    int8_t* __restrict__ out_qs,
+    float* __restrict__ out_qd,
+    void* __restrict__ out_fq,
+    float2* __restrict__ out_fds,
+    int32_t m,
+    int32_t D,
+    float inv,
+    int32_t pre_centered,
+    int32_t wave,
+    int32_t lane,
+    float clip = 0.0f) noexcept {
+  for (int32_t g = wave; g < (D >> 7); g += 8) {
+    const int32_t col = (g << 7) + (lane << 2);
+    muse_norm_emit_fitq2_block<IS_S4>(
+        *reinterpret_cast<const float4*>(src_row + col), *reinterpret_cast<const float4*>(pre_w + col), g, suh_bits != nullptr,
+        [&](int32_t k) __attribute__((always_inline)) { return muse_exl3_sign_at(suh_bits, col + k); },
+        out_f32, out_qs, out_qd, out_fq, out_fds, m, D, inv, pre_centered, lane, clip);
   }
 }
 
@@ -4398,6 +4513,75 @@ __device__ __forceinline__ void muse_post_res_pre_norm_fitq2_entry(
   const float4* d4p = reinterpret_cast<const float4*>(dm);
   const float4* pw4 = reinterpret_cast<const float4*>(post_w);
   const int32_t d4 = D >> 2;
+
+#if defined(__CUDACC__)
+  // A thread has the same seven places in every pass over the row, and one place after the other waited for memory three
+  // times over. Here all of them are asked for at once and the row stays in registers until it is quantised.
+  constexpr int32_t kPlaces = 7;
+  if (pre_w != nullptr && d4 <= kPlaces * 256) {
+    const float4 none = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 d[kPlaces], h[kPlaces], pw[kPlaces], w[kPlaces];
+    uint32_t bits[kPlaces];
+#pragma unroll
+    for (int32_t k = 0; k < kPlaces; ++k) {
+      const int32_t i = tid + k * 256;
+      const bool in = i < d4;
+      d[k] = in ? d4p[i] : none;
+      h[k] = in ? r4[i] : none;
+      pw[k] = in ? pw4[i] : none;
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int32_t k = 0; k < kPlaces; ++k) {
+      if (tid + k * 256 >= d4) break;
+      ss = fmaf(d[k].x, d[k].x, ss);
+      ss = fmaf(d[k].y, d[k].y, ss);
+      ss = fmaf(d[k].z, d[k].z, ss);
+      ss = fmaf(d[k].w, d[k].w, ss);
+    }
+#pragma unroll
+    for (int32_t k = 0; k < kPlaces; ++k) {
+      const int32_t i = tid + k * 256;
+      const bool in = i < d4;
+      w[k] = in ? reinterpret_cast<const float4*>(pre_w)[i] : none;
+      bits[k] = (in && suh_bits != nullptr) ? static_cast<uint32_t>(suh_bits[i >> 1]) >> ((i & 1) * 4) : 0u;
+    }
+    const float inv_post = muse_wg256_inv_rms(ss, s_wave1, &s_inv1, tid, wave, lane, D, post_eps);
+    const size_t tap_at = static_cast<size_t>(m) * static_cast<size_t>(tap_stride);
+    ss = 0.0f;
+#pragma unroll
+    for (int32_t k = 0; k < kPlaces; ++k) {
+      const int32_t i = tid + k * 256;
+      if (i >= d4) break;
+      h[k].x = fmaf(d[k].x * inv_post, 1.0f + pw[k].x, h[k].x);
+      h[k].y = fmaf(d[k].y * inv_post, 1.0f + pw[k].y, h[k].y);
+      h[k].z = fmaf(d[k].z * inv_post, 1.0f + pw[k].z, h[k].z);
+      h[k].w = fmaf(d[k].w * inv_post, 1.0f + pw[k].w, h[k].w);
+      r4[i] = h[k];
+      if (tap_dst != nullptr) *reinterpret_cast<float4*>(tap_dst + tap_at + (i << 2)) = h[k];
+      if (tap_f16_dst != nullptr) {
+        *reinterpret_cast<uint2*>(tap_f16_dst + tap_at + static_cast<size_t>(i << 2)) = make_uint2(
+            static_cast<uint32_t>(dev_f32_to_f16(h[k].x)) | (static_cast<uint32_t>(dev_f32_to_f16(h[k].y)) << 16),
+            static_cast<uint32_t>(dev_f32_to_f16(h[k].z)) | (static_cast<uint32_t>(dev_f32_to_f16(h[k].w)) << 16));
+      }
+      ss = fmaf(h[k].x, h[k].x, ss);
+      ss = fmaf(h[k].y, h[k].y, ss);
+      ss = fmaf(h[k].z, h[k].z, ss);
+      ss = fmaf(h[k].w, h[k].w, ss);
+    }
+    const float inv_pre = muse_wg256_inv_rms(ss, s_wave2, &s_inv2, tid, wave, lane, D, pre_eps);
+#pragma unroll
+    for (int32_t k = 0; k < kPlaces; ++k) {
+      const int32_t g = wave + k * 8;
+      if (g >= (D >> 7)) break;
+      muse_norm_emit_fitq2_block<IS_S4>(
+          h[k], w[k], g, suh_bits != nullptr,
+          [&](int32_t q) __attribute__((always_inline)) { return ((bits[k] >> q) & 1u) ? -1.0f : 1.0f; },
+          out_f32, out_qs, out_qd, out_fq, out_fds, m, D, inv_pre, pre_centered, lane, clip);
+    }
+    return;
+  }
+#endif
 
   float ss1 = 0.0f;
   for (int32_t i = tid; i < d4; i += 256) {
@@ -5964,7 +6148,9 @@ __device__ __forceinline__ void muse_fitq2_swiglu_write_sH_cuda(
   emit_pair(c3, ag[5], au[5], ag[7], au[7]);
 }
 
-// m16 (M_TILES=1) and m32 (M_TILES=2): 8 warps = 8 N-tiles (128 cols), double-buffered cp.async.
+// m16 (M_TILES=1) and m32 (M_TILES=2): 8 warps = 8 N-tiles (128 cols).
+// Gate and up of 128 columns take turns, and while one is multiplied the two after it are on their way. With one ahead a
+// group had too little under way, and the last groups, alone on their processors, took as long as a full card.
 template <int M_TILES, int CODE_ID = 2>
 __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m16_32_cuda(
     const uint32_t* __restrict__ tiles_g,
@@ -5989,9 +6175,9 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m16_32_cuda(
 
   __shared__ union {
     struct {
-      alignas(16) uint4 sXq[2][kMRows][8];
+      alignas(16) uint4 sXq[2][kMRows][kFitq2XRowCuda];
       alignas(16) float2 sXds[2][kMRows];
-      alignas(16) uint32_t sW_raw[2][8][kWRawWords];
+      alignas(16) uint32_t sW_raw[3][8][kWRawWords];
     } gemm;
     alignas(16) float sH[16][128];
   } smem;
@@ -6010,37 +6196,26 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m16_32_cuda(
   const uint32_t* __restrict__ tp_g = tiles_g + static_cast<size_t>(tr) * row_stride_u32;
   const uint32_t* __restrict__ tp_u = tiles_u + static_cast<size_t>(tr) * row_stride_u32;
 
-  const Fitq2StepParamCuda p_lo =
-      muse_fitq2_step_params_cuda<CODE_ID>(static_cast<uint32_t>(gid), static_cast<uint32_t>(tid4));
-  const Fitq2StepParamCuda p_hi =
-      muse_fitq2_step_params_cuda<CODE_ID>(static_cast<uint32_t>(gid + 8), static_cast<uint32_t>(tid4));
-  const uint32_t kt = muse_fitq2_phase_k_cuda<CODE_ID>(static_cast<uint32_t>(tid4));
-  const uint32_t fsh = static_cast<uint32_t>(tid4) << 1u;
-
-  auto issue_x_and_w = [&](int32_t xstg, int32_t wstg, int32_t ks_idx, const uint32_t* __restrict__ wp) __attribute__((always_inline)) {
+  auto fetch_x = [&](int32_t ks_idx) __attribute__((always_inline)) {
+    const int32_t xstg = ks_idx & 1;
     const int32_t gk = (ks_idx << 7) + (c8 << 4);
-    if constexpr (M_TILES == 1) {
-      if (mr0 < 16) {
-        const bool valid = (mr0 < m_rem);
-        const void* gptr = valid
-            ? static_cast<const void*>(x_q8 + static_cast<size_t>(m_base + mr0) * static_cast<size_t>(K_pad) + gk)
-            : static_cast<const void*>(x_q8);
-        muse_fitq2_cp_async_16_z(&smem.gemm.sXq[xstg][mr0][c8 ^ (mr0 & 7)], gptr, valid);
-      }
-    } else {
+    if (mr0 < kMRows) {
       const bool valid = (mr0 < m_rem);
       const void* gptr = valid
           ? static_cast<const void*>(x_q8 + static_cast<size_t>(m_base + mr0) * static_cast<size_t>(K_pad) + gk)
           : static_cast<const void*>(x_q8);
-      muse_fitq2_cp_async_16_z(&smem.gemm.sXq[xstg][mr0][c8 ^ (mr0 & 7)], gptr, valid);
+      muse_fitq2_cp_async_16_z(&smem.gemm.sXq[xstg][mr0][c8], gptr, valid);
     }
-    muse_fitq2_cp_async_w_ksup_cuda<CODE_ID>(smem.gemm.sW_raw[wstg][wave], wp, lane);
-    muse_fitq2_cp_async_commit();
     if (tid < kMRows) {
-      smem.gemm.sXds[xstg][tid] = (tid < m_rem)
-          ? x_ds[static_cast<size_t>(m_base + tid) * static_cast<size_t>(n_ksup) + ks_idx]
-          : make_float2(0.0f, 0.0f);
+      const bool valid = (tid < m_rem);
+      const float2* sptr = valid ? (x_ds + static_cast<size_t>(m_base + tid) * static_cast<size_t>(n_ksup) + ks_idx) : x_ds;
+      muse_fitq2_cp_async_8_z(&smem.gemm.sXds[xstg][tid], sptr, valid);
     }
+  };
+  // One commit a step also where nothing follows, so a wait for all but the last always means the step at hand.
+  auto fetch_w = [&](int32_t buf, bool in, const uint32_t* __restrict__ wp) __attribute__((always_inline)) {
+    if (in) muse_fitq2_cp_async_w_ksup_cuda<CODE_ID>(smem.gemm.sW_raw[buf][wave], wp, lane);
+    muse_fitq2_cp_async_commit();
   };
 
   using kps::keel::gpu_compat::f32_vec8_t;
@@ -6051,40 +6226,38 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m16_32_cuda(
   f32_vec8_t dummy2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   f32_vec8_t dummy3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
+  constexpr size_t kKsupWords = static_cast<size_t>(8) * kTW;
   if (n_ksup > 0) {
-    issue_x_and_w(0, 0, 0, tp_g);
-    muse_fitq2_cp_async_wait<0>();
-    __syncthreads();
+    fetch_x(0);
+    fetch_w(0, true, tp_g);
+    fetch_w(1, true, tp_u);
   }
 
+  int32_t buf = 0;  // where the matrix at hand lies; the two after it in the next two
+  const auto after = [](int32_t b) __attribute__((always_inline)) { return (b == 2) ? 0 : (b + 1); };
 #pragma unroll 1
   for (int32_t ks = 0; ks < n_ksup; ++ks) {
     const int32_t xcur = ks & 1;
-    const int32_t xnxt = xcur ^ 1;
     const bool has_next = (ks + 1 < n_ksup);
+    tp_g += kKsupWords;
+    tp_u += kKsupWords;
 
-    // Issue up weights into sW_raw[1] while computing gate from sW_raw[0].
-    muse_fitq2_cp_async_w_ksup_cuda<CODE_ID>(smem.gemm.sW_raw[1][wave], tp_u, lane);
-    muse_fitq2_cp_async_commit();
+    muse_fitq2_cp_async_wait<1>();
+    __syncthreads();  // this step's rows are in for all, and nobody still reads those of the step before
+    if (has_next) fetch_x(ks + 1);
+    const int32_t bu = after(buf), bn = after(bu);
+    fetch_w(bn, has_next, tp_g);
     muse_fitq2_wmma_ksup_compute_cuda<CODE_ID, M_TILES>(
-        smem.gemm.sXq[xcur], smem.gemm.sXds[xcur], smem.gemm.sW_raw[0][wave],
-        m_rem, gid, tid4, p_lo, p_hi, kt, fsh, accG0, accG1, dummy2, dummy3);
+        smem.gemm.sXq[xcur], smem.gemm.sXds[xcur], smem.gemm.sW_raw[buf][wave],
+        m_rem, gid, tid4, accG0, accG1, dummy2, dummy3);
 
-    // Wait for up weights in sW_raw[1] (warp-private!), immediately prefetch ks+1 x + gate into [xnxt]/[0].
-    muse_fitq2_cp_async_wait<0>();
-    __syncwarp();
-    if (has_next) {
-      tp_g += static_cast<size_t>(8) * kTW;
-      tp_u += static_cast<size_t>(8) * kTW;
-      issue_x_and_w(xnxt, 0, ks + 1, tp_g);
-    }
+    muse_fitq2_cp_async_wait<1>();
+    __syncwarp();  // weights belong to one warp alone
+    fetch_w(buf, has_next, tp_u);
     muse_fitq2_wmma_ksup_compute_cuda<CODE_ID, M_TILES>(
-        smem.gemm.sXq[xcur], smem.gemm.sXds[xcur], smem.gemm.sW_raw[1][wave],
-        m_rem, gid, tid4, p_lo, p_hi, kt, fsh, accU0, accU1, dummy2, dummy3);
-    if (has_next) {
-      muse_fitq2_cp_async_wait<0>();
-      __syncthreads();
-    }
+        smem.gemm.sXq[xcur], smem.gemm.sXds[xcur], smem.gemm.sW_raw[bu][wave],
+        m_rem, gid, tid4, accU0, accU1, dummy2, dummy3);
+    buf = bn;
   }
 
   __syncthreads();
@@ -6531,31 +6704,21 @@ __device__ __forceinline__ void muse_fitq2_compute_m32_iu4_cuda(
     kps::keel::gpu_compat::f32_vec8_t& c1) noexcept {
   int32_t ilo0[4] = {0, 0, 0, 0}, ihi0[4] = {0, 0, 0, 0};
   int32_t ilo1[4] = {0, 0, 0, 0}, ihi1[4] = {0, 0, 0, 0};
-  const int32_t swz = gid >> 1;
-#pragma unroll 1
+  // One matrix load brings the four pieces a tensor step wants. Word by word it was three loads a step where a processor
+  // takes 16 addresses a clock, more than the multiplying itself.
+  const int32_t l = gid * 4 + tid4, r16 = l & 15, half = l >> 4;
+#pragma unroll
   for (int32_t c = 0; c < 2; ++c) {
-    const uint32_t b0_lo = sW_dec[2 * c][n_grp][gid][tid4];
-    const uint32_t b1_lo = sW_dec[2 * c + 1][n_grp][gid][tid4];
-    const uint32_t b0_hi = sW_dec[2 * c][n_grp][gid + 8][tid4];
-    const uint32_t b1_hi = sW_dec[2 * c + 1][n_grp][gid + 8][tid4];
-    const int32_t cb0 = (2 * c) ^ swz;
-    const int32_t cb1 = (2 * c + 1) ^ swz;
-    {
-      const uint32_t a0 = reinterpret_cast<const uint32_t*>(&sXq[m_off + gid][cb0])[tid4];
-      const uint32_t a1 = reinterpret_cast<const uint32_t*>(&sXq[m_off + 8 + gid][cb0])[tid4];
-      const uint32_t a2 = reinterpret_cast<const uint32_t*>(&sXq[m_off + gid][cb1])[tid4];
-      const uint32_t a3 = reinterpret_cast<const uint32_t*>(&sXq[m_off + 8 + gid][cb1])[tid4];
-      muse_fitq2_mma_m16n8k64_s4u4(ilo0, a0, a1, a2, a3, b0_lo, b1_lo);
-      muse_fitq2_mma_m16n8k64_s4u4(ihi0, a0, a1, a2, a3, b0_hi, b1_hi);
-    }
-    {
-      const uint32_t a0 = reinterpret_cast<const uint32_t*>(&sXq[m_off + 16 + gid][cb0])[tid4];
-      const uint32_t a1 = reinterpret_cast<const uint32_t*>(&sXq[m_off + 24 + gid][cb0])[tid4];
-      const uint32_t a2 = reinterpret_cast<const uint32_t*>(&sXq[m_off + 16 + gid][cb1])[tid4];
-      const uint32_t a3 = reinterpret_cast<const uint32_t*>(&sXq[m_off + 24 + gid][cb1])[tid4];
-      muse_fitq2_mma_m16n8k64_s4u4(ilo1, a0, a1, a2, a3, b0_lo, b1_lo);
-      muse_fitq2_mma_m16n8k64_s4u4(ihi1, a0, a1, a2, a3, b0_hi, b1_hi);
-    }
+    uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
+    muse_cuda_ldmatrix_x4_b16(b0_lo, b1_lo, b0_hi, b1_hi, &sW_dec[2 * c + ((l >> 3) & 1)][n_grp][(l & 7) + half * 8][0]);
+    const auto rows = [&](int32_t at, int32_t (&lo)[4], int32_t (&hi)[4]) __attribute__((always_inline)) {
+      uint32_t a0, a1, a2, a3;
+      muse_cuda_ldmatrix_x4_b16(a0, a1, a2, a3, &sXq[at + r16][(2 * c + half) ^ ((r16 >> 1) & 3)]);
+      muse_fitq2_mma_m16n8k64_s4u4(lo, a0, a1, a2, a3, b0_lo, b1_lo);
+      muse_fitq2_mma_m16n8k64_s4u4(hi, a0, a1, a2, a3, b0_hi, b1_hi);
+    };
+    rows(m_off, ilo0, ihi0);
+    rows(m_off + 16, ilo1, ihi1);
   }
   if constexpr (CODE_ID >= 0) {
     muse_fitq2_rescale_ksup_iu4_cuda<CODE_ID>(sXds, m_off, gid, ilo0, ihi0, c0);
@@ -7206,6 +7369,197 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_iu4_cuda(
   }
 }
 
+// Eight unsigned four-bit weights out of two steps of a row.
+template <int CODE_ID>
+__device__ __forceinline__ uint32_t muse_fitq2_pack_steps_u4_cuda(uint32_t first, uint32_t second) noexcept {
+  if constexpr (CODE_ID == 3) return muse_fitq2_pack_u4x8_t3p5_cuda(first, second);
+  else if constexpr (CODE_ID == 4) return muse_fitq2_pack_u4x8_t1p5_cuda(first, second);
+  else return muse_fitq2_pack_u4x8_syav_cuda(first, second);
+}
+
+// The kernel above for 128 rows, in half as many turns. There a group unpacked a quarter of 128 columns, waited, multiplied,
+// waited, eight times over, and one group fills a processor: alone on the card it took as long as with 37 beside it. Here
+// every warp owns 16 rows x 64 columns of both results; while the group multiplies one matrix it unpacks the next, and
+// words, rows and scales of what comes after are on their way. Two waits for 128 columns instead of eight; the tensor core,
+// the whole-number and the loading part of a processor work at the same time. Same sums in the same order: the same bits.
+template <int CID_G, int CID_U>
+__device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m128_turns_cuda(
+    const uint32_t* __restrict__ tiles_g,
+    const float* __restrict__ s_eff_g,
+    const uint32_t* __restrict__ tiles_u,
+    const float* __restrict__ s_eff_u,
+    const uint8_t* __restrict__ x_q4,
+    const float2* __restrict__ x_ds,
+    const uint8_t* __restrict__ suh_bits_dn,
+    uint8_t* __restrict__ x_q4_dn,
+    float2* __restrict__ x_ds_dn,
+    int32_t M,
+    int32_t H,
+    int32_t K_pad,
+    float clip) noexcept {
+  constexpr int32_t kRows = 128;
+  // The last blocks may be cut by rows (muse_fitq2::grid_with_leftovers): 32 rows a group, each warp 16 of the columns.
+  const int32_t n_whole = kps::keel::muse_fitq2::whole_blocks((H + 127) >> 7, static_cast<int32_t>(gridDim.x));
+  const int32_t past = static_cast<int32_t>(blockIdx.x) - n_whole;
+  const bool part = past >= 0;
+  const int32_t blk = part ? n_whole + past / kps::keel::muse_fitq2::kLeftoverParts : static_cast<int32_t>(blockIdx.x);
+  const int32_t rows = part ? kRows / kps::keel::muse_fitq2::kLeftoverParts : kRows;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kRows +
+                         (part ? (past % kps::keel::muse_fitq2::kLeftoverParts) * rows : 0);
+  if (m_base >= M || (blk << 7) >= H) return;
+
+  __shared__ union {
+    struct {
+      alignas(16) uint4 x[2][kRows][4];
+      alignas(16) uint4 w[2][128][4];  // a column of the result by 128 four-bit weights
+      alignas(16) float2 ds[2][kRows];
+    } gemm;
+    alignas(16) float sH[16][128];
+  } smem;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;
+  const int32_t mt = part ? (warp >> 3) : (warp >> 1);                // this warp's 16 rows
+  const int32_t n_first = part ? (warp & 7) : ((warp & 1) * 4);       // and the first of its 16-column tiles
+  const int32_t n_mine = part ? 1 : 4;
+  const int32_t m_rem = min(rows, M - m_base);
+  const int32_t n_ksup = K_pad >> 7;
+  const int32_t r16 = lane & 15, half = lane >> 4;
+  const auto quad = [](int32_t row, int32_t q) __attribute__((always_inline)) { return q ^ ((row >> 1) & 3); };
+
+  // Unpacking: a thread takes one row of two tiles out of the 64 a matrix has in 128 columns.
+  const uint32_t w_row = static_cast<uint32_t>(tid & 15);
+  const int32_t w_tile = tid >> 4;
+  const size_t row_tiles = static_cast<size_t>(K_pad >> 4);
+  const auto load_words = [&](auto& words, const uint32_t* tiles, int32_t ks, int32_t u) __attribute__((always_inline)) {
+    using Words = std::remove_reference_t<decltype(words)>;
+    if (ks >= n_ksup) return;
+    const int32_t t = w_tile + u * 32;
+    const size_t tile = static_cast<size_t>(blk * 8 + (t >> 3)) * row_tiles + static_cast<size_t>(ks * 8 + (t & 7));
+    words.load(tiles + tile * static_cast<size_t>(Words::Code::kWords), w_row);
+  };
+  const auto unpack = [&](const auto& words, int32_t buf, int32_t u, auto code) __attribute__((always_inline)) {
+    constexpr int kCode = decltype(code)::value;
+    uint32_t step[4];
+    muse_fitq2_decode_words_cuda<kCode>(words, w_row, step);
+    const int32_t t = w_tile + u * 32;
+    const int32_t n = (t >> 3) * 16 + static_cast<int32_t>(w_row), k = t & 7;
+    uint32_t* to = reinterpret_cast<uint32_t*>(&smem.gemm.w[buf][n][quad(n, k >> 1)]) + (k & 1) * 2;
+    *reinterpret_cast<uint2*>(to) = make_uint2(muse_fitq2_pack_steps_u4_cuda<kCode>(step[0], step[1]),
+                                               muse_fitq2_pack_steps_u4_cuda<kCode>(step[2], step[3]));
+  };
+  const auto fetch_rows = [&](int32_t ks) __attribute__((always_inline)) {
+    if (ks < n_ksup) {
+      const int32_t mr = tid >> 2, c4 = tid & 3;
+      const bool in = mr < m_rem;
+      muse_fitq2_cp_async_16_z(&smem.gemm.x[ks & 1][mr][quad(mr, c4)],
+                               x_q4 + (in ? static_cast<size_t>(m_base + mr) * static_cast<size_t>(K_pad >> 1) + (ks << 6) + (c4 << 4) : 0u), in);
+      if (tid < kRows) {
+        const bool ok = tid < m_rem;
+        muse_fitq2_cp_async_8_z(&smem.gemm.ds[ks & 1][tid], x_ds + (ok ? static_cast<size_t>(m_base + tid) * static_cast<size_t>(n_ksup) + ks : 0u), ok);
+      }
+    }
+    muse_fitq2_cp_async_commit();
+  };
+
+  using kps::keel::gpu_compat::f32_vec8_t;
+  f32_vec8_t acc_g[4] = {}, acc_u[4] = {};
+  // One matrix by this warp's rows. Between its four tiles the next matrix is unpacked: other parts of the processor do that.
+  const auto multiply = [&](f32_vec8_t (&acc)[4], int32_t buf, int32_t ks, auto code, auto&& meanwhile) __attribute__((always_inline)) {
+    uint32_t a[2][4];
+#pragma unroll
+    for (int32_t k = 0; k < 2; ++k) {
+      const int32_t row = mt * 16 + r16;
+      muse_cuda_ldmatrix_x4_b16(a[k][0], a[k][1], a[k][2], a[k][3], &smem.gemm.x[ks & 1][row][quad(row, 2 * k + half)]);
+    }
+#pragma unroll
+    for (int32_t j = 0; j < 4; ++j) {
+      if (j >= n_mine) {
+        meanwhile(j);
+        continue;
+      }
+      int32_t lo[4] = {0, 0, 0, 0}, hi[4] = {0, 0, 0, 0};
+      const int32_t n = (n_first + j) * 16 + (lane & 7) + half * 8;
+#pragma unroll
+      for (int32_t k = 0; k < 2; ++k) {
+        uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
+        muse_cuda_ldmatrix_x4_b16(b0_lo, b1_lo, b0_hi, b1_hi, &smem.gemm.w[buf][n][quad(n, 2 * k + ((lane >> 3) & 1))]);
+        muse_fitq2_mma_m16n8k64_s4u4(lo, a[k][0], a[k][1], a[k][2], a[k][3], b0_lo, b1_lo);
+        muse_fitq2_mma_m16n8k64_s4u4(hi, a[k][0], a[k][1], a[k][2], a[k][3], b0_hi, b1_hi);
+      }
+      meanwhile(j);
+      muse_fitq2_rescale_ksup_iu4_cuda<decltype(code)::value>(smem.gemm.ds[ks & 1], mt * 16, gid, lo, hi, acc[j]);
+    }
+  };
+
+  constexpr std::integral_constant<int, CID_G> kG{};
+  constexpr std::integral_constant<int, CID_U> kU{};
+  Fitq2RowWordsCuda<CID_G> g[2];
+  Fitq2RowWordsCuda<CID_U> u[2];
+#pragma unroll
+  for (int32_t q = 0; q < 2; ++q) {
+    load_words(g[q], tiles_g, 0, q);
+    load_words(u[q], tiles_u, 0, q);
+  }
+  fetch_rows(0);
+#pragma unroll
+  for (int32_t q = 0; q < 2; ++q) {
+    unpack(g[q], 0, q, kG);
+    load_words(g[q], tiles_g, 1, q);
+  }
+#pragma unroll 1
+  for (int32_t ks = 0; ks < n_ksup; ++ks) {
+    muse_fitq2_cp_async_wait<0>();
+    __syncthreads();  // gate and rows are in, and nobody still reads what comes next is written over
+    fetch_rows(ks + 1);
+    multiply(acc_g, 0, ks, kG, [&](int32_t j) __attribute__((always_inline)) {
+      if ((j & 1) == 0) return;
+      unpack(u[j >> 1], 1, j >> 1, kU);
+      load_words(u[j >> 1], tiles_u, ks + 1, j >> 1);
+    });
+    __syncthreads();
+    const bool more = ks + 1 < n_ksup;
+    multiply(acc_u, 1, ks, kU, [&](int32_t j) __attribute__((always_inline)) {
+      if ((j & 1) == 0 || !more) return;
+      unpack(g[j >> 1], 0, j >> 1, kG);
+      load_words(g[j >> 1], tiles_g, ks + 2, j >> 1);
+    });
+  }
+
+  __syncthreads();
+  const int32_t n_hblk = H >> 7;
+#pragma unroll 1
+  for (int32_t t = 0; t < rows / 16; ++t) {
+    if (m_base + t * 16 >= M) break;
+    if (mt == t) {
+#pragma unroll
+      for (int32_t j = 0; j < 4; ++j) {
+        if (j >= n_mine) break;
+        muse_fitq2_swiglu_write_sH_cuda(smem.sH, (n_first + j) << 4, (blk << 7) + ((n_first + j) << 4),
+                                        s_eff_g, s_eff_u, suh_bits_dn, gid, tid4, acc_g[j], acc_u[j]);
+      }
+    }
+    __syncthreads();
+    const int32_t gm = m_base + t * 16 + warp;
+    if (gm < M) {
+      float4 v = *reinterpret_cast<const float4*>(&smem.sH[warp][lane << 2]);
+      if (suh_bits_dn != nullptr) muse_exl3_fwht128_wave32(v, lane);
+      muse_fitq2_quant_store_s4_wave32(v, x_q4_dn, x_ds_dn, gm, blk, H, n_hblk, lane, clip);
+    }
+    __syncthreads();
+  }
+}
+
+template <int M_GROUPS, int CID_G, int CID_U>
+struct Fitq2MlpIu4Cuda {
+  template <typename... A>
+  __device__ __forceinline__ static void run(A... args) noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+    if constexpr (M_GROUPS == 4) return muse_fitq2_mlp_gu_swiglu_prep_x_m128_turns_cuda<CID_G, CID_U>(args...);
+#endif
+    muse_fitq2_mlp_gu_swiglu_prep_x_iu4_cuda<M_GROUPS, CID_G, CID_U>(args...);
+  }
+};
 #define ANNUL_DEFINE_FITQ2_MLP_GU_SWIGLU_PREP_X_IU4_CUDA(NAME, THREADS, MIN_BLOCKS, M_GROUPS, CID_G, CID_U) \
   extern "C" __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) NAME(                                   \
       const uint32_t* __restrict__ tiles_g, const float* __restrict__ s_eff_g,                              \
@@ -7214,7 +7568,7 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_iu4_cuda(
       const uint8_t* __restrict__ suh_bits_dn,                                                              \
       uint8_t* __restrict__ x_q4_dn, float2* __restrict__ x_ds_dn,                                          \
       int32_t M, int32_t H, int32_t K_pad, float clip) {                                                    \
-    muse_fitq2_mlp_gu_swiglu_prep_x_iu4_cuda<M_GROUPS, CID_G, CID_U>(                                       \
+    Fitq2MlpIu4Cuda<M_GROUPS, CID_G, CID_U>::run(                                                           \
         tiles_g, s_eff_g, tiles_u, s_eff_u, x_q4, x_ds, suh_bits_dn, x_q4_dn, x_ds_dn, M, H, K_pad, clip);  \
   }
 
@@ -7251,9 +7605,9 @@ __device__ __forceinline__ void muse_fitq2_wmma_pair_entry(
 
   constexpr int32_t kWRawStride = (CODE0 == 2 && CODE1 == 2) ? 192 : 224;
 #if defined(__CUDACC__)
-  alignas(16) __shared__ uint4 sXq[2][kMRows][8];
-  alignas(16) __shared__ float2 sXds[2][kMRows];
-  alignas(16) __shared__ uint32_t sW_raw[2][4][kWRawStride];
+  alignas(16) __shared__ uint4 sXq[kFitq2CudaStages<M_TILES>][kMRows][kFitq2XRowCuda];
+  alignas(16) __shared__ float2 sXds[kFitq2CudaStages<M_TILES>][kMRows];
+  alignas(16) __shared__ uint32_t sW_raw[kFitq2CudaStages<M_TILES>][4][kWRawStride];
 #else
   constexpr int32_t kStages = (M_TILES <= 2) ? 2 : 1;
   alignas(16) __shared__ uint4 sXq[kStages][kMRows][8];

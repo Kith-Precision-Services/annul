@@ -854,8 +854,11 @@ int main() {
   CHECK_OK(max_abs_diff(tq8_salt.logits, tq8_unsalt.logits) > 0.0f, "tq8 salt wired");
 
   // Memory strictly between pure TQ4 and pure FP16.
-  CHECK_OK(tq8_salt.kv_bytes_128 > tq4_off.kv_bytes_128 && tq8_salt.kv_bytes_128 < fp16_ref.kv_bytes_128, "tq8 bytes between tq4 and fp16");
-  CHECK_OK(balanced.kv_bytes_128 > tq4_off.kv_bytes_128 && balanced.kv_bytes_128 < fp16_ref.kv_bytes_128, "balanced bytes between tq4 and fp16");
+  // A word's bytes are; the room for 128 words comes in whole blocks, 2 MB on CUDA, where all of them can be the same.
+  for (const auto* r : {&tq8_salt, &balanced}) {
+    CHECK_OK(r->full_bpt > tq4_off.full_bpt && r->full_bpt < fp16_ref.full_bpt, "bytes a word between tq4 and fp16");
+    CHECK_OK(r->kv_bytes_128 >= tq4_off.kv_bytes_128 && r->kv_bytes_128 <= fp16_ref.kv_bytes_128, "room between tq4 and fp16");
+  }
 
   auto pr_e2e = [&](const char* label, const RunOut& r) {
     std::printf("[e2e-8L] %-18s sum=%-18s kv@128=%6zu full_bpt=%4zu mse=%.3e max=%.4f cos=%.6f tree_mse=%.3e\n",

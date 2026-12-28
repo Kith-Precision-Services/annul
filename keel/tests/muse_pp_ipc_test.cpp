@@ -3,6 +3,7 @@
 
 #include "kps/keel/muse_pp_ipc.hpp"
 
+#include <numeric>
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -57,6 +58,61 @@ void test_cuda_spawn_validation() {
   coord.shutdown();
 }
 
+// One stage of a chained step: adds 1 to every value as the rows pass through, piece by piece, then
+// delivers its own tap column. int_arg0 picks what goes wrong: 1 = this stage fails, 2 = it dies.
+void run_mock_chain_stage(PpIpcWorker& w, uint32_t seq, int32_t stage_idx) {
+  auto* c = w.ctrl();
+  auto* h = w.header();
+  std::string err;
+  const int32_t dim = h->dim, rows = static_cast<int32_t>(c->n_tokens), last = h->n_stages - 1;
+  const auto alive = [&]() noexcept { return w.coord_alive(); };
+  std::vector<float> x(static_cast<size_t>(rows * dim));
+  bool ok = w.ensure_tap_shm(err);
+  for (int32_t r0 = 0; r0 < rows && ok; r0 += static_cast<int32_t>(c->hop_rows)) {
+    const int32_t r1 = std::min<int32_t>(rows, r0 + static_cast<int32_t>(c->hop_rows));
+    if (stage_idx > 0) {
+      ok = PpChain::wait_rows(*h, stage_idx - 1, 0, c->in_edge_seq, static_cast<uint32_t>(r1), alive);
+      if (!ok) break;
+      const auto* src = reinterpret_cast<const float*>(w.edge_h(stage_idx - 1, 0));
+      std::copy(src + r0 * dim, src + r1 * dim, x.begin() + r0 * dim);
+    } else {
+      std::fill(x.begin() + r0 * dim, x.begin() + r1 * dim, static_cast<float>(c->int_arg1));
+    }
+    if (c->int_arg0 == 2 && r0 > 0) ::_exit(43);
+    if (c->int_arg0 == 1 && r0 > 0) { ok = false; err = "mock stage failure"; break; }
+    for (int32_t i = r0 * dim; i < r1 * dim; ++i) x[static_cast<size_t>(i)] += 1.0f;
+    if (stage_idx < last) {
+      std::copy(x.begin() + r0 * dim, x.begin() + r1 * dim,
+                reinterpret_cast<float*>(w.edge_h(stage_idx, 0)) + r0 * dim);
+      PpChain::publish_rows(*h, stage_idx, 0, c->out_edge_seq, static_cast<uint32_t>(r1));
+    }
+  }
+  auto* taps = reinterpret_cast<uint16_t*>(w.edge_tap16(last - 1, 0));
+  if (ok && stage_idx < last) {
+    std::this_thread::sleep_for(std::chrono::microseconds(200 * (last - stage_idx)));  // slowest taps come first
+    for (int32_t r = 0; r < rows; ++r) {
+      for (int32_t d = 0; d < dim; ++d) {
+        taps[(r * last + stage_idx) * dim + d] = static_cast<uint16_t>(c->int_arg1 * 8 + stage_idx);
+      }
+    }
+    PpChain::publish_taps(*h, stage_idx, 0, c->out_edge_seq);
+  } else if (ok) {
+    ok = PpChain::wait_taps(*h, c->tap_stage_mask, 0, c->in_edge_seq, alive);
+    for (int32_t i = 0; ok && i < rows * dim; ++i) {
+      ok = x[static_cast<size_t>(i)] == static_cast<float>(c->int_arg1 + h->n_stages);
+    }
+    for (int32_t r = 0; ok && r < rows; ++r) {
+      for (int32_t s = 0; ok && s < last; ++s) {
+        ok = taps[(r * last + s) * dim] == static_cast<uint16_t>(c->int_arg1 * 8 + s) &&
+             taps[(r * last + s) * dim + dim - 1] == static_cast<uint16_t>(c->int_arg1 * 8 + s);
+      }
+    }
+    if (!ok) err = "stale or missing rows/taps";
+  }
+  if (!ok) PpChain::cancel(*h);
+  w.finish_cmd(seq, ok, ok ? "" : (err.empty() ? "canceled" : err));
+}
+
 void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_on_fwd) {
   PpIpcWorker w;
   std::string err;
@@ -74,6 +130,10 @@ void run_mock_worker(const std::string& shm_name, int32_t stage_idx, bool crash_
     if (op == PpIpcOpcode::Shutdown) {
       w.finish_cmd(seq, true);
       ::_exit(0);
+    }
+    if (op == PpIpcOpcode::RunForward && (c->flags & pp_flag::kChainedStep) != 0u) {
+      run_mock_chain_stage(w, seq, stage_idx);
+      continue;
     }
     if (op == PpIpcOpcode::ConfigureTaps) {
       const bool ok = w.ensure_tap_shm(err);
@@ -585,13 +645,80 @@ void test_worker_crash_detection() {
   coord.shutdown();
 }
 
+void test_chained_step() {
+  constexpr int32_t kStages = 5, kDim = 16, kRows = 16;
+  std::vector<MusePpStageSpec> specs;
+  std::string err;
+  assert(build_pp_stage_specs({"01:00.0", "02:00.0", "03:00.0", "04:00.0", "05:00.0"},
+                              {11, 11, 11, 11, 8}, 52, {}, false, specs, err));
+  PpIpcCoordinator coord;
+  assert(coord.init_shm(specs, kDim, kRows, 4, 32, 2, 64, 4, err));
+  assert(coord.alloc_tap_shm(kStages - 1, /*need_f32=*/true, err, kRows));
+  const std::string shm_name = coord.shm_name();
+  for (int32_t si = 0; si < kStages; ++si) {
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) run_mock_worker(shm_name, si, false);
+    coord.adopt_worker_pid(si, pid);
+  }
+  assert(coord.wait_all_ready(5000u, err));
+  std::vector<int32_t> all(kStages);
+  std::iota(all.begin(), all.end(), 0);
+  // `bad_stage` misbehaves as `how` says; -1 runs a clean step.
+  const auto step = [&](int32_t value, int32_t rows, int32_t pieces, int32_t bad_stage, int32_t how) {
+    const uint32_t seq = PpChain::begin(*coord.header());
+    for (int32_t si = 0; si < kStages; ++si) {
+      auto* c = coord.ctrl(si);
+      c->flags = pp_flag::kChainedStep;
+      c->n_tokens = static_cast<uint32_t>(rows);
+      c->hop_rows = static_cast<uint32_t>((rows + pieces - 1) / pieces);
+      c->tap_stage_mask = (1u << (kStages - 1)) - 1u;
+      c->in_edge_seq = si > 0 ? seq : 0u;
+      c->out_edge_seq = si + 1 < kStages ? seq : 0u;
+      c->int_arg0 = si == bad_stage ? how : 0;
+      c->int_arg1 = value;
+    }
+    err.clear();
+    return coord.call_parallel(all, PpIpcOpcode::RunForward, 20000u, err, /*chained=*/true);
+  };
+  // Back-to-back steps with changing values, row counts and piece counts: nothing stale ever arrives.
+  for (int32_t i = 0; i < 300; ++i) {
+    if (!step(i, 1 + (i * 7) % kRows, 1 + i % 5, -1, 0)) {
+      std::fprintf(stderr, "chained step %d failed: %s\n", i, err.c_str());
+      assert(false);
+    }
+  }
+  // A stage that fails partway releases everyone at once, and the next step is clean again.
+  const auto t0 = std::chrono::steady_clock::now();
+  assert(!step(7, kRows, 4, /*bad_stage=*/2, /*how=*/1));
+  assert(err.find("mock stage failure") != std::string::npos || err.find("canceled") != std::string::npos);
+  assert(step(8, kRows, 4, -1, 0));
+  // A stage that dies partway does the same: no peer waits for the 20 s timeout.
+  assert(!step(9, kRows, 4, /*bad_stage=*/2, /*how=*/2));
+  assert(err.find("exit code 43") != std::string::npos);
+  assert(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+  coord.shutdown();
+}
+
 }  // namespace
 
+void test_region_outlives_its_name() {
+  const std::string name = "/annul_t_" + std::to_string(static_cast<long>(::getpid()));
+  std::string err;
+  PpShmRegion mine, theirs, late;
+  assert(mine.create(name, 4096u, err) && theirs.open_existing(name, err));
+  mine.drop_name();
+  mine.data()[7] = 42;
+  assert(theirs.data()[7] == 42 && mine.name() == name && !late.open_existing(name, err));
+}
+
 int main() {
+  test_region_outlives_its_name();
   test_bdf_parsing();
   test_cuda_spawn_validation();
   test_three_stage_shm_handoff();
   test_worker_crash_detection();
+  test_chained_step();
   std::puts("[PASS] muse_pp_ipc_test");
   return 0;
 }

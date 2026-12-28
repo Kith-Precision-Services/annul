@@ -24,6 +24,7 @@
 #include "kps/keel/muse_glimmer_loader.hpp"
 #include "kps/keel/muse_kv_pressure.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
+#include "kps/keel/muse_page_audit.hpp"
 #include "kps/keel/muse_pp_ipc.hpp"
 #include "kps/keel/muse_pp_plan.hpp"
 #include "kps/keel/muse_q8_tiles.hpp"
@@ -76,6 +77,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <numeric>
 #include <span>
 #include <string>
@@ -343,7 +345,7 @@ struct MuseInitOptions {
   bool auto_max_batch_uma = false; // Auto-promote max_batch -> 2048 ONLY on large UMA AQL hosts (>=40 GiB RAM), never discrete VRAM
   int32_t max_logit_rows = 0;      // 0 = auto (max(32, max_slots)); set >32 for linear verify >32
   int32_t max_slots = 4;
-  int32_t slot_idle_ttl_s = kDefaultSlotIdleTtlS;
+  int32_t slot_idle_ttl_s = kDefaultSlotIdleTtlS;  // 0: idle pages stay until their room is needed
   int32_t swa_ring_cap = 0;        // 0 = auto (max(sliding_window + max_batch, 4096))
   bool elastic_kv = true;
   bool use_graphs = true;
@@ -376,6 +378,7 @@ struct MuseInitOptions {
   MuseLmHeadShortlistMode lm_head_shortlist_mode = MuseLmHeadShortlistMode::Auto;
   int32_t lm_head_shortlist_k = kLmHeadDefaultShortlistK;
   int32_t lm_head_shortlist_k1 = kLmHeadDefaultShortlistK1;
+  int32_t dflash_draft_shortlist_k = 0;  // 0 = full lm_head shortlist; >0 = exact-rescore only this many ids per draft row
   int32_t lm_head_shortlist_min_vocab = kLmHeadDefaultMinVocab;
   float lm_head_shortlist_margin_min = 0.0f;
   bool prefill_iu4 = false;
@@ -406,6 +409,22 @@ struct MuseInitOptions {
   // Optional asymmetric pipeline-parallel (PP) stage settings (empty pp_devices = single-GPU).
   std::vector<std::string> pp_devices;  // Ordered PCI BDFs (ZE) or ordinals/PCI BDFs (CUDA) for stages [0 .. N-1]
   std::vector<int32_t> pp_layers;       // Layer counts per stage summing to arch.n_layers
+  bool pp_ride_reads = true;            // Warm reads travel in the decode ring instead of stopping it
+  int32_t pp_ring_read_words = 2048;    // Longer reads do not
+  bool pp_ring_overtake = false;        // A tree goes before the read pieces that wait at a card's door, whoever came first
+  int32_t pp_ring_read_order = 0;       // muse_pp::PpReadOrder: 0 by arrival, 1 two lanes, the first comer's and the shortest's
+  int32_t pp_ring_read_share = 0;       // Tokens of reading that may pass each writing visit; 0: count pieces instead
+  int32_t pp_ring_piece_rows = 0;       // Rows of a read that travel as one piece, 0 for as many as a tree has
+  bool pp_ring_travel = false;          // In the ring rows travel while the cards compute, instead of before and after
+  int32_t pp_ring_nodes = 0;            // Nodes of each caller's tree in the ring, 0 for the rule by the size of his group
+  int32_t pp_mark_spare_mib = 0;        // Host memory that turn marks leave to others, at least 1 GiB
+  bool pp_ring_guests = false;          // The ring rests for an arrival or a finished read instead of emptying
+  int32_t pp_ring_reads_per_tree = muse_pp::kPpRingReadsPerTree;  // read pieces that may pass a waiting tree
+  int32_t pp_ring_groups = 0;           // decode groups in the ring, as plan_pp_dflash2_ring takes it
+  int32_t pp_turn_marks = 0;            // keep the ring rows where each prompt ended: 0 no, 1 on the cards, 2 in host memory
+  int32_t pp_short_reads = -1;          // reads of 5 to 64 words take the tree's look-back: 0 no, 1 yes, -1 the backend's own way
+  bool pp_chain_step = true;            // Post a lone tree step to every stage at once (see muse_pp::PpChain)
+  int32_t pp_hop_pieces = 4;            // Chained step: pieces the hidden state is cut into between stages
   bool pp_expect_dflash2 = false;       // Hint for auto PP split when DFlash-2 assistant loads after init()
   bool pp_expect_gpu_vision = false;    // Hint for auto PP split when GPU-resident vision loads onto Stage 0 after init()
   int32_t pp_layer_start = 0;           // Internal stage slice start (inclusive)
@@ -748,6 +767,16 @@ class MuseGlimmerEngine {
       int32_t min_free_ram_mib, bool kv_in_host_ram) noexcept {
     return kv_in_host_ram ? min_free_ram_mib : 0;
   }
+  [[nodiscard]] int32_t pp_ring_groups() const noexcept { return opts_.pp_ring_groups; }
+  // Apple's tensor unit multiplies 16-bit halves, so there a tree's look-back rounds its questions and weights once
+  // more than the one-word path does.
+  [[nodiscard]] bool tree_looks_back_in_halves() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return k_.gqa16_tree_shared_mpp != nullptr;
+#else
+    return false;
+#endif
+  }
   static constexpr int32_t kMinKeptRows = 256;  // a kept page or copy holds at least these: fewer are read again as fast
   [[nodiscard]] int32_t pp_stage_count() const noexcept {
     return pp_active() ? pp_ipc_->n_stages() : 1;
@@ -833,6 +862,11 @@ class MuseGlimmerEngine {
     try {
       std::string err;
       auto d2h = [&](void* dst, uint64_t src_va, size_t n) -> bool {
+        const auto& t = embed_host_buf_;
+        if (t.cpu_ptr != nullptr && src_va >= t.va && src_va + n <= t.va + t.size) {
+          std::memcpy(dst, t.cpu_bytes() + (src_va - t.va), n);
+          return true;
+        }
         return const_cast<catalyst_cuda::CudaRuntime*>(cuda_.get())->copy_d2h(
             dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src_va)), n, err);
       };
@@ -1115,7 +1149,7 @@ class MuseGlimmerEngine {
       for (const auto& wm : pp_worker_meta_) tot += static_cast<size_t>(wm.kv_resident_bytes);
       return tot;
     }
-    size_t tot = prefix_pool_bytes_;
+    size_t tot = prefix_pool_bytes_ + card_mark_bytes_;
     for (const auto& s : slots_) tot += slot_total_kv_resident_bytes(s);
     return tot;
 #else
@@ -1759,7 +1793,7 @@ class MuseGlimmerEngine {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     const bool req = (opts_.prefill_mode == MusePrefillQuantMode::Had128Iu4G128) || opts_.prefill_iu4;
-    return req && fitq2_iu4_kernels_ready_ && has_any_fitq2_layer();
+    return req && !prefill_iu4_paused_ && fitq2_iu4_kernels_ready_ && has_any_fitq2_layer();
 #else
     return false;
 #endif
@@ -2763,11 +2797,12 @@ class MuseGlimmerEngine {
   }
 
   // Makes room: dead pages, then a prompt copy, then the oldest idle touched slot (excluding `exclude_slot`).
+  // Marks a split seat keeps on its cards: idle lanes' go before any page, writers' before a writer has to stop.
   // Returns true if anything was freed.
   bool evict_lru_slot(int32_t exclude_slot = -1) {
 #if ANNUL_MUSE_HAS_GPU
     if (pp_active()) {
-      if (evict_one_pp_prefix_snapshot()) return true;
+      if (evict_one_pp_prefix_snapshot() || (opts_.pp_turn_marks == 1 && drop_oldest_mark(nullptr, slot_or_none(exclude_slot)))) return true;
     } else if (release_dead_pages(exclude_slot) || evict_one_prefix_snapshot()) {
       return true;  // pages nobody reads go first, then a copy, then a slot's own page
     }
@@ -2783,7 +2818,12 @@ class MuseGlimmerEngine {
         oldest = idle_since(s);
       }
     }
-    if (victim < 0) return false;
+    if (victim < 0) {
+#if ANNUL_MUSE_HAS_GPU
+      if (pp_active()) return opts_.pp_turn_marks == 1 && drop_oldest_mark(nullptr, slot_or_none(exclude_slot), nullptr, /*writers_too=*/true);
+#endif
+      return false;
+    }
 #if ANNUL_MUSE_HAS_GPU
     put_slot_away(victim);
 #else
@@ -3142,6 +3182,7 @@ class MuseGlimmerEngine {
       pp_cohort_vram_layout_ = {};
       gpu_free(df_layer_kptrs_buf_);
       gpu_free(df_layer_vptrs_buf_);
+      gpu_free(df_attn_parts_buf_);
       gpu_free(df_scratch_buf_);
       gpu_free(df_io_scratch_buf_);
       gpu_free(df_sel_pred_dev_);
@@ -3899,6 +3940,8 @@ class MuseGlimmerEngine {
     }
 #if ANNUL_MUSE_HAS_GPU
     s.asked_rows = static_cast<int32_t>(full_prompt_tokens.size());
+    // Its room on every card first. A card that filled up halfway cost the page, and the read began again at its first word.
+    if (pp_active() && opts_.elastic_kv && total_new > 0 && !pp_ipc_reserve_slot_kv(slot_id, total_new, {}, err)) return false;
 #endif
     st.prepared = true;
     return true;
@@ -5041,6 +5084,133 @@ class MuseGlimmerEngine {
   // Zero-bubble pipelined per-cohort batched DFlash-2 ring across all PP stages.
   // Splits active slots into K = min(B, n_stages) disjoint cohorts (up to 32 slots/cohort)
   // so Stage N-1 drafts & verifies while Stages 0..N-2 verify & compact sibling cohorts.
+  // A warm read that travels in the decode ring: one slot's remaining prompt in ring-sized pieces. The
+  // pieces run in order through the stage time writers leave free, so nobody's writing stops for them.
+  struct PpRingRead {
+    struct Piece {
+      std::span<const int32_t> tokens;
+      bool discard_taps = false;  // too old for the drafter's window
+      int32_t skipped = 0;
+      bool last = false;          // ends the prompt, so it yields the slot's first token
+    };
+    int32_t slot_id = -1;
+    std::vector<Piece> pieces;
+    bool exact_lm_head = false;
+    std::vector<int32_t> last_argmax;
+    std::vector<float>* out_last_logits = nullptr;
+    size_t completed = 0u;         // pieces that ran on every stage, in order
+    size_t issued = 0u;            // pieces sent on their way; read it at a rest, when no card is at work
+    bool dropped = false;          // its caller was gone when its next piece came up
+    std::function<bool()> wanted;  // polled before each piece; false stops this read where it is
+    // Runs on the caller's thread once the last piece is through, so the slot's first token is not held up.
+    // The ring then ends: the prompt is snapshotted where it stops, and the next ring seats the new writer.
+    std::function<bool(std::string& err)> on_read;
+  };
+
+  // A ring that takes guests does not empty for an arrival or a finished read. It rests: every card ends the visit it is
+  // in and the tidying queued for it, and starts nothing else, while whatever is under way waits between two cards. At a
+  // rest every lane that left the ring is tidy on every card, so it may change hands, and card work is allowed for lanes
+  // that are not in the ring.
+  struct PpRingRest {
+    std::vector<PpRingRead*> reads;           // to be read from now on, after those before them; they must outlive the ring
+    std::vector<DFlash2TreeBatchReq> writers;  // lanes that write from now on, the room for their rounds held
+    bool empty_the_ring = false;               // something came that the ring cannot carry
+  };
+  struct PpRingGuests {
+    std::function<bool()> wants_rest;  // asked after each check and each finished read, on the ring's thread
+    std::function<bool(PpRingRest& out, std::string& err)> at_rest;
+  };
+
+  [[nodiscard]] static bool pp_ring_prof() noexcept {
+    static const bool on = []() -> bool {
+      const char* v = std::getenv("ANNUL_PP_RING_PROF");
+      if (v && *v && std::atoi(v) != 0) return true;
+      const char* e = std::getenv("ANNUL_PP_PROFILE_RING");
+      return (e && *e && std::atoi(e) != 0);
+    }();
+    return on;
+  }
+  [[nodiscard]] int32_t cold_read_steps() const noexcept { return cold_read_steps_; }
+  [[nodiscard]] bool pp_ride_reads() {
+#if ANNUL_MUSE_HAS_GPU
+    refresh_pp_switches();
+#endif
+    return pp_active() && opts_.pp_ride_reads;
+  }
+  // Counts up each time the switch file asks for the pages to be audited.
+  [[nodiscard]] int32_t page_audits_asked() {
+#if ANNUL_MUSE_HAS_GPU
+    refresh_pp_switches();
+#endif
+    return page_audits_asked_;
+  }
+  [[nodiscard]] int32_t pp_ring_read_words() const noexcept { return opts_.pp_ring_read_words; }
+  [[nodiscard]] bool pp_ring_takes_guests() { return pp_ride_reads() && opts_.pp_ring_guests; }
+
+  // Reserves the slot's KV on every stage and cuts what is left of its prompt into ring pieces.
+  bool prepare_ring_read(
+      ChunkedPrefillState& st, std::span<const int32_t> full_prompt_tokens, int32_t n_writers,
+      int32_t max_nodes, int32_t verify_bucket, PpRingRead& out, std::string& err) {
+#if ANNUL_MUSE_HAS_GPU
+    const auto suffix = full_prompt_tokens.subspan(static_cast<size_t>(st.cached_tokens));
+    const int32_t rem = st.total_new - st.off;
+    if (!pp_active() || rem <= 0) {
+      err = "MuseGlimmerEngine: nothing to read in the ring";
+      return false;
+    }
+    if (opts_.elastic_kv && !pp_ipc_reserve_slot_kv(st.slot_id, rem, {}, err)) return false;
+    const int32_t n_stages = pp_ipc_->n_stages();
+    const auto plan = muse_pp::plan_pp_dflash2_ring(
+        n_writers, n_stages, max_nodes, muse_tree::clamp_verify_bucket_to_batch(verify_bucket, opts_.max_batch),
+        opts_.dflash_draft_block, opts_.pp_ring_groups, muse_pp::kMaxPpTreeStreams);
+    std::vector<PpPipelineJob> jobs;
+    const int32_t rows = opts_.pp_ring_piece_rows > 0 ? std::clamp<int32_t>(opts_.pp_ring_piece_rows, 32, std::max(32, opts_.max_batch))
+                                                      : muse_pp::pp_ring_read_rows(plan.max_cohort_rows);
+    build_pp_prefill_jobs(st, suffix, rem, rows, &out.last_argmax,
+                          nullptr, nullptr, jobs);
+    out.slot_id = st.slot_id;
+    out.pieces.clear();
+    out.issued = out.completed = 0u;
+    out.dropped = false;
+    for (const auto& jb : jobs) {
+      out.pieces.push_back({jb.tokens, jb.discard_taps, jb.skipped, jb.n_logit_rows > 0});
+    }
+    return !out.pieces.empty();
+#else
+    (void)st; (void)full_prompt_tokens; (void)n_writers; (void)max_nodes; (void)verify_bucket; (void)out;
+    err = "MuseGlimmerEngine: ring reads require a pipeline backend";
+    return false;
+#endif
+  }
+
+  // Books the pieces that ran. `out_done` is true once the whole prompt has been read.
+  bool finish_ring_read(
+      ChunkedPrefillState& st, std::span<const int32_t> full_prompt_tokens, PpRingRead& rd,
+      int32_t& out_next_tok, bool& out_done, std::string& err) {
+    out_done = false;
+#if ANNUL_MUSE_HAS_GPU
+    int32_t done_toks = 0;
+    for (size_t i = 0u; i < rd.completed; ++i) done_toks += static_cast<int32_t>(rd.pieces[i].tokens.size());
+    rd.completed = 0u;
+    if (done_toks == 0) return true;
+    return finish_pp_prefill_jobs(st, full_prompt_tokens.subspan(static_cast<size_t>(st.cached_tokens)), done_toks,
+                                  rd.last_argmax, out_next_tok, out_done, err);
+#else
+    (void)st; (void)full_prompt_tokens; (void)rd; (void)out_next_tok;
+    err = "MuseGlimmerEngine: ring reads require a pipeline backend";
+    return false;
+#endif
+  }
+
+  void save_prefix_after_ring_read(int32_t slot_id) {
+#if ANNUL_MUSE_HAS_GPU
+    if (pp_active() && opts_.prefix_snapshots > 0) maybe_save_pp_prefix_snapshot(slot_id);
+    if (pp_active()) save_turn_mark(slot_id);
+#else
+    (void)slot_id;
+#endif
+  }
+
   bool run_pp_dflash2_cohort_ring(
       std::span<const DFlash2TreeBatchReq> all_reqs,
       const muse_tree::MuseTreeVerifySampling& sampling,
@@ -5048,7 +5218,9 @@ class MuseGlimmerEngine {
       int32_t verify_bucket,
       const PpDFlash2RingCompleteFn& complete_fn,
       int64_t& out_total_tokens,
-      std::string& err) {
+      std::string& err,
+      std::span<PpRingRead> reads = {},
+      const PpRingGuests* guests = nullptr) {
     out_total_tokens = 0;
 #if ANNUL_MUSE_HAS_GPU
     if (!pp_active()) {
@@ -5056,9 +5228,9 @@ class MuseGlimmerEngine {
       return false;
     }
     return run_pp_dflash2_cohort_ring_gpu(
-        all_reqs, sampling, max_rounds, verify_bucket, complete_fn, out_total_tokens, err);
+        all_reqs, sampling, max_rounds, verify_bucket, complete_fn, out_total_tokens, err, reads, guests);
 #else
-    (void)all_reqs; (void)sampling; (void)max_rounds; (void)verify_bucket; (void)complete_fn;
+    (void)all_reqs; (void)sampling; (void)max_rounds; (void)verify_bucket; (void)complete_fn; (void)reads; (void)guests;
     err = "MuseGlimmerEngine: run_pp_dflash2_cohort_ring requires Catalyst-ZE or Catalyst-CUDA backend";
     return false;
 #endif
@@ -6231,10 +6403,10 @@ class MuseGlimmerEngine {
   struct GpuBuf {
     catalyst_cuda::CudaDeviceBuffer dev{};
     catalyst_cuda::CudaHostBuffer host{};  // set instead of `dev` for page-locked host memory
-    void* cpu_ptr = nullptr;
+    void* cpu_ptr = nullptr;  // only the word table's, when it is kept in host memory
     uint64_t va = 0;
     size_t size = 0;
-    [[nodiscard]] uint8_t* cpu_bytes() const noexcept { return nullptr; }
+    [[nodiscard]] uint8_t* cpu_bytes() const noexcept { return static_cast<uint8_t*>(cpu_ptr); }
   };
   struct CudaArgPacker {
     static constexpr size_t kMaxArgs = 48;
@@ -6420,7 +6592,7 @@ class MuseGlimmerEngine {
   [[nodiscard]] bool should_offload_embed_to_host() const noexcept {
     if (opts_.embed_offload == MuseEmbedOffloadMode::Gpu) return false;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-    return false;
+    return opts_.embed_offload == MuseEmbedOffloadMode::Host && cuda_ != nullptr;  // only when asked: it takes 1.3 GB of the host
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (opts_.embed_offload == MuseEmbedOffloadMode::Host) return kfd_ != nullptr;
     return kfd_ != nullptr && kfd_->is_discrete_vram();
@@ -6441,6 +6613,11 @@ class MuseGlimmerEngine {
     out.cpu_ptr = out.dev.ptr;
     out.va = out.dev.va();
     out.size = out.dev.size;
+    return true;
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    (void)align;
+    if (!gpu_alloc_standby(bytes, out, err)) return false;
+    out.cpu_ptr = out.host.ptr;
     return true;
 #else
     return gpu_alloc_host(bytes, align, out, err);
@@ -6552,6 +6729,7 @@ class MuseGlimmerEngine {
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     if (cuda_ && buf.dev.valid()) cuda_->free_device(buf.dev);
     if (cuda_ && buf.host.valid()) cuda_->free_host_pinned(buf.host);
+    buf.cpu_ptr = nullptr;
     buf.va = 0;
     buf.size = 0;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
@@ -7073,6 +7251,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* q8_x8_int8 = nullptr;          // Xe2, 33 rows and up: operand blocks laid out once a step
     const GpuKernelInfo* q8_x8_int8_strided = nullptr;
     const GpuKernelInfo* q8_wmma16_int8_strided = nullptr;
+    const GpuKernelInfo* q8_columns_int8_strided = nullptr;  // CUDA, few columns: a warp for each eight
     const GpuKernelInfo* q8_reduce_splitk = nullptr;
     const GpuKernelInfo* q8_wmma32_int8_strided = nullptr;
     const GpuKernelInfo* q8_wmma64x32_int8_strided = nullptr;
@@ -7192,6 +7371,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* dflash_qk_norm_rope_tq4 = nullptr;
     const GpuKernelInfo* dflash_bidir_attn_tq4 = nullptr;
     const GpuKernelInfo* dflash_bidir_attn_tiled_tq4 = nullptr;
+    const GpuKernelInfo* dflash_bidir_attn_packed_tq4 = nullptr;  // CUDA overlay: four groups an SM, and it can split
     const GpuKernelInfo* dflash_bidir_attn_shared_tq4 = nullptr;   // every guess of a block on one walk of the window
     const GpuKernelInfo* dflash_bidir_attn_shared8_tq4 = nullptr;  // Xe2: the same for blocks of up to eight
     const GpuKernelInfo* dedup_force_ids = nullptr;
@@ -7212,8 +7392,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* lm_head_2b_score_gather = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_n256 = nullptr;
-    const GpuKernelInfo* lm_head_2b_score_regb = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_m64 = nullptr;
+    const GpuKernelInfo* lm_head_2b_score_regb = nullptr;  // up to 32 rows, 128 words a group: AMD's gfx11, and an overlay on CUDA
     const GpuKernelInfo* lm_head_2b_score_batch_1sg_m8 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_1sg_m16 = nullptr;
     const GpuKernelInfo* lm_head_2b_score_batch_m32 = nullptr;
@@ -7571,8 +7751,8 @@ class MuseGlimmerEngine {
         try_find_sub("k_muse_q8_0_gemv_gather", k_.q8_gemv_gather);
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     (void)try_find_sub("k_muse_lm_head_2b_score_batch_n256", k_.lm_head_2b_score_batch_n256);  // in gfx12 modules
-    (void)try_find_sub("k_muse_lm_head_2b_score_regb", k_.lm_head_2b_score_regb);              // in gfx11 modules
 #endif
+    (void)try_find_sub("k_muse_lm_head_2b_score_regb", k_.lm_head_2b_score_regb);  // AMD's gfx11, and NVIDIA's small module
     (void)try_find_sub("k_muse_solospec_sparse_verify", k_.solospec_sparse_verify);
     (void)try_find_sub("k_muse_kv_tree_compact64", k_.kv_tree_compact64);
     (void)try_find_sub("k_muse_kv_tree_compact64_tq4", k_.kv_tree_compact64_tq4);
@@ -7600,6 +7780,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_dflash_qk_norm_rope_tq4", k_.dflash_qk_norm_rope_tq4);
     (void)try_find_sub("k_muse_dflash_bidir_attn_tq4", k_.dflash_bidir_attn_tq4);
     (void)try_find_sub("k_muse_dflash_bidir_attn_tiled_tq4", k_.dflash_bidir_attn_tiled_tq4);
+    (void)try_find_sub("k_muse_dflash_bidir_attn_packed_tq4", k_.dflash_bidir_attn_packed_tq4);
     if (const char* sh = std::getenv("ANNUL_DF_SHARED"); !(sh && *sh == '0')) {
       (void)try_find_sub("k_muse_dflash_bidir_attn_shared_tq4", k_.dflash_bidir_attn_shared_tq4);
       (void)try_find_sub("k_muse_dflash_bidir_attn_shared8_tq4", k_.dflash_bidir_attn_shared8_tq4);
@@ -7993,6 +8174,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_q8_0_wmma64_int8", k_.q8_wmma64_int8);
     (void)try_find_sub("k_muse_q8_0_wmma128x64_int8", k_.q8_wmma128x64_int8);
     (void)try_find_sub("k_muse_q8_0_wmma16_int8_strided", k_.q8_wmma16_int8_strided);
+    (void)try_find_sub("k_muse_q8_0_mma16_columns_int8_strided", k_.q8_columns_int8_strided);
     (void)try_find_sub("k_muse_q8_0_reduce_splitk", k_.q8_reduce_splitk);
     (void)try_find_sub("k_muse_q8_0_wmma32_int8_strided", k_.q8_wmma32_int8_strided);
     (void)try_find_sub("k_muse_q8_0_wmma64x32_int8_strided", k_.q8_wmma64x32_int8_strided);
@@ -12331,6 +12513,19 @@ class MuseGlimmerEngine {
         !gpu_alloc_host(lptr_bytes, 4096u, df_layer_vptrs_buf_, err)) {
       return false;
     }
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    // Where the drafter's attention joins a split look-back: one count a head, then the groups' parts. Zeroed once;
+    // the last group of every launch sets its count back.
+    if (k_.dflash_bidir_attn_packed_tq4 != nullptr) {
+      const size_t heads = static_cast<size_t>(kDfDraftChunkStreams) * static_cast<size_t>(df_cfg_.n_heads);
+      df_attn_parts_off_ = align_up(heads * sizeof(uint32_t), 256u);
+      const size_t groups = static_cast<size_t>(cuda_->sm_count()) * 4u;
+      if (!gpu_alloc_device(align_up(df_attn_parts_off_ + groups * 16u * 130u * sizeof(float), 4096u), 4096u, df_attn_parts_buf_, err) ||
+          !gpu_zero(df_attn_parts_buf_, err)) {
+        return false;
+      }
+    }
+#endif
 
     // Draft & context-commit scratch buffers: keep tiny CPU-touched I/O slices in
     // coherent host/GTT memory (zero BAR pressure, zero staging memcpy dispatches)
@@ -12533,6 +12728,7 @@ class MuseGlimmerEngine {
   size_t prefix_pool_bytes_ = 0;  // on the card; standby copies are counted apart
   std::atomic<size_t> standby_bytes_{0};
   std::atomic<size_t> mark_bytes_{0};
+  size_t card_mark_bytes_ = 0;  // those of a split seat's stage that lie on its card
   std::atomic<int32_t> marks_{0};
   std::atomic<uint64_t> marks_used_{0};
   std::atomic<int32_t> standby_copies_{0};
@@ -12559,19 +12755,31 @@ class MuseGlimmerEngine {
     return h;
   }
 
+  [[nodiscard]] const MuseSlotState* slot_or_none(int32_t i) const noexcept {
+    return i >= 0 && static_cast<size_t>(i) < slots_.size() ? &slots_[static_cast<size_t>(i)] : nullptr;
+  }
+
   // The mark of the lane whose time runs out first goes: its caller reads her walk again if she steps back past its rings.
   // With `than`, only the mark of a lane idle since before that; `but` keeps its own. With `asked_since`, none whose
-  // caller has come back since then.
+  // caller has come back since then. Lanes at work keep theirs too, unless `writers_too`: a split seat's last way before
+  // a writer has to stop.
   bool drop_oldest_mark(const std::chrono::steady_clock::time_point* than = nullptr, const MuseSlotState* but = nullptr,
-                        const std::chrono::steady_clock::time_point* asked_since = nullptr) noexcept {
+                        const std::chrono::steady_clock::time_point* asked_since = nullptr,
+                        bool writers_too = false) noexcept {
     MuseSlotState* oldest = nullptr;
     for (auto& s : slots_) {
-      if (!s.turn_mark || s.in_use || &s == but || (than && !(idle_since(s) < *than))) continue;
+      if (!s.turn_mark || (s.in_use && !writers_too) || &s == but || (than && !(idle_since(s) < *than))) continue;
       if (asked_since && !(s.last_used < *asked_since)) continue;
       if (!oldest || idle_since(s) < idle_since(*oldest)) oldest = &s;
     }
-    if (oldest) drop_mark(oldest->turn_mark);
-    return oldest != nullptr;
+    if (!oldest) return false;
+    if (pp_active()) {
+      std::string err;
+      const auto at = std::ranges::find_if(slots_, [&](const auto& s) { return &s == oldest; }) - slots_.begin();
+      (void)pp_ipc_turn_mark(muse_pp::PpIpcOpcode::DropTurnMark, static_cast<int32_t>(at), 0, 0, 0, err);
+    }
+    drop_mark(oldest->turn_mark);
+    return true;
   }
 
   // A lane's page is lost or someone else's now: the copy it went on from is all its caller has, unless another lane still
@@ -12602,6 +12810,7 @@ class MuseGlimmerEngine {
     drop_mark(ps.turn_mark);
     if (ps.is_mark && ps.bytes > 0u) {
       mark_bytes_ -= ps.bytes;
+      if (!ps.standby && !pp_active()) card_mark_bytes_ -= ps.bytes;
       --marks_;
     } else if (ps.standby && ps.bytes > 0u) {
       standby_bytes_ -= ps.bytes;
@@ -12671,6 +12880,16 @@ class MuseGlimmerEngine {
   // differently.
   static constexpr int32_t kMarkSlack = 64;
 
+  // Where the ring rows of a copy of `n` words begin: a window before its end, and a few words more where the ring still
+  // holds them. The same prompt asked again keeps one word less, and needs the row before the window. What counts is the
+  // longest this page was ever written, not its length now: she may have stepped back over an answer whose rows stand
+  // where the oldest of these were.
+  [[nodiscard]] static constexpr int32_t copy_rows_from(int32_t n, int32_t window, int32_t cap, int32_t from, int32_t written) noexcept {
+    if (window <= 0 || n <= window) return 0;
+    const auto held = muse_kv::ring_rows_held(from, n, std::max(n, written), cap);
+    return std::min(n - window, std::max(held.start, n - window - kMarkSlack));
+  }
+
   static uint64_t hash_words(std::span<const int32_t> words) noexcept {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ words.size();
     for (const int32_t w : words) h = (h ^ static_cast<uint32_t>(w)) * 0x100000001B3ull, h ^= h >> 29;
@@ -12690,7 +12909,7 @@ class MuseGlimmerEngine {
     const auto whole = [&](int32_t start, int32_t window) { return start == 0 || keep - start >= window; };
     if (keep <= r.tokens || keep < m->swa_start || !whole(m->swa_start, arch_.sliding_window)) return r;
     if (hash_words(words) != m->words_hash) return r;
-    const bool rides = m->df_count > 0 && keep >= m->df_start && whole(m->df_start, df_eff_swa_window_);
+    const bool rides = m->df_count > 0 && keep >= m->df_start && whole(m->df_start, dflash_swa_window());
     return {keep, rides ? Drafter::Rides : Drafter::Starts, true};
   }
 
@@ -12848,6 +13067,7 @@ class MuseGlimmerEngine {
     ps.standby = standby;
     if (ps.is_mark) {
       mark_bytes_ += ps.bytes;
+      if (!standby) card_mark_bytes_ += ps.bytes;
       ++marks_;
     } else if (standby) {
       standby_bytes_ += ps.bytes;
@@ -13087,19 +13307,24 @@ class MuseGlimmerEngine {
   void save_turn_mark(int32_t slot_id) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const int32_t n = s.pos;
-    const int32_t swa_w = std::max(0, static_cast<int32_t>(arch_.sliding_window)), df_w = std::max(0, df_eff_swa_window_);
-    if (pp_active() || !can_copy_pages() || swa_w == 0 || n < kMinKeptRows || !s.owner.keeps || !slot_state_is_rows(s)) {
-      return drop_mark(s.turn_mark);
-    }
+    const int32_t swa_w = std::max(0, static_cast<int32_t>(arch_.sliding_window)), df_w = std::max(0, dflash_swa_window());
+    if (pp_active()) refresh_pp_switches();
+    const bool able = pp_active() ? opts_.pp_turn_marks > 0 : can_copy_pages();
+    if (!able || swa_w == 0 || n < kMinKeptRows || !s.owner.keeps || !slot_state_is_rows(s)) return drop_mark(s.turn_mark);
     const auto tail = [&](muse_kv::RingRows held, int32_t window) {
       const int32_t start = std::max(held.start, held.start + held.count - (window + kMarkSlack));
       return muse_kv::RingRows{start, held.start + held.count - start};
     };
-    const CopySpan page = whole_page_span(s);
+    CopySpan page = whole_page_span(s);
+    if (pp_active()) {  // the drafter's rows are on the last card, their numbers here
+      const auto held = muse_kv::ring_rows_held(s.df_from, n, std::max(n, s.max_written_pos), df_swa_ring_cap_);
+      page.df_start = held.start, page.df_count = held.count;
+    }
     const auto swa = tail({page.swa_start, page.swa_count}, swa_w);
     auto df = tail({page.df_start, page.df_count}, df_w);
     if (!slot_dflash2_synced(slot_id)) df = {};  // the drafter then starts over from what follows
     const CopySpan span{0, swa.start, swa.count, df.start, df.count};
+    if (pp_active()) return save_pp_turn_mark(slot_id, span);
     std::string err;
     auto& m = s.turn_mark;
     if (m && (m->swa_count != span.swa_count || m->df_count != span.df_count)) drop_mark(m);
@@ -13122,12 +13347,240 @@ class MuseGlimmerEngine {
     m->words_hash = hash_words(s.cached_tokens);
   }
 
+  // A split seat's mark: every stage keeps its share, on its own card or in host memory, this side the note of whose it is. Where a card has
+  // no room a whole copy goes for it, then the marks of lanes longest not active, never a page.
+  void save_pp_turn_mark(int32_t slot_id, const CopySpan& span) {
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    drop_mark(s.turn_mark);
+    const int32_t df_from = span.df_count > 0 ? span.df_start : -1;
+    std::string err;
+    while (!pp_ipc_turn_mark(muse_pp::PpIpcOpcode::SaveTurnMark, slot_id, s.pos, span.swa_start, df_from, err)) {
+      if (muse_kv::is_oom_error(err) && ((opts_.pp_turn_marks == 1 && evict_one_pp_prefix_snapshot()) || drop_oldest_mark(nullptr, &s))) continue;
+      (void)pp_ipc_turn_mark(muse_pp::PpIpcOpcode::DropTurnMark, slot_id, 0, 0, 0, err);
+      return;
+    }
+    auto m = std::make_unique<PrefixSnapshot>();
+    m->is_mark = true;
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) m->bytes += static_cast<size_t>(pp_ipc_->ctrl(si)->u64_arg0);
+    m->bytes = std::max<size_t>(m->bytes, 1u);
+    mark_bytes_ += m->bytes;
+    ++marks_;
+    m->swa_start = span.swa_start, m->swa_count = span.swa_count;
+    m->df_start = span.df_start, m->df_count = span.df_count;
+    m->asked_rows = s.pos;
+    m->words_hash = hash_words(s.cached_tokens);
+    s.turn_mark = std::move(m);
+  }
+
+  bool pp_ipc_turn_mark(muse_pp::PpIpcOpcode op, int32_t slot_id, int32_t a, int32_t b, int32_t c2, std::string& err) noexcept {
+    int32_t stages[32]{};
+    const int32_t n = pp_ipc_->n_stages();
+    for (int32_t si = 0; si < n; ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      stages[si] = si;
+      c->slot_id = slot_id;
+      c->int_arg0 = a, c->int_arg1 = b, c->int_arg2 = c2;
+      c->u64_arg0 = 0u;
+      c->flags = opts_.pp_turn_marks == 2 ? 1u : 0u;
+    }
+    err.clear();
+    return pp_ipc_call_parallel_and_sync(std::span<const int32_t>(stages, static_cast<size_t>(n)), op, err);
+  }
+
+ public:
+  using StoredRows = MuseStoredRows;
+  bool read_stored_rows(int32_t slot_id, StoredRows& out, std::string& err) {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || !can_copy_pages()) return false;
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    const int32_t n = s.pos, w = arch_.sliding_window, dw = slot_dflash2_synced(slot_id) ? df_eff_swa_window_ : 0;
+    const int32_t from = std::max(0, n - w), df_from = std::max(0, n - dw);
+    const CopySpan span{n, from, n - from, df_from, n - df_from};
+    PrefixSnapshot ps{};
+    bool ok = gpu_wait_idle(err) && alloc_copy(ps, span, /*standby=*/false, err) && copy_page_rows(s, ps, span, /*to_copy=*/true, err) &&
+              gpu_wait_idle(err);
+    out.parts.clear();
+    out.kv_heads = arch_.n_kv_heads;
+    out.drafter_kv_heads = df_cfg_.n_kv_heads;
+    const auto take = [&](const char* name, const GpuBuf& buf, int32_t layers, int32_t first, int32_t rows, size_t row_b) {
+      if (!ok || layers <= 0 || rows <= 0) return;
+      auto& p = out.parts.emplace_back(typename StoredRows::Part{name, layers, first, rows, row_b});
+      p.bytes.resize(static_cast<size_t>(layers) * static_cast<size_t>(rows) * row_b);
+      ok = gpu_d2h(p.bytes.data(), buf, 0u, p.bytes.size(), err);
+    };
+    take("whole-walk K", ps.full_k, full_lo_geom_.n_layers, 0, n, full_lo_geom_.row_bytes);
+    take("whole-walk V", ps.full_v, full_lo_geom_.n_layers, 0, n, full_lo_geom_.v_row_bytes);
+    take("window K", ps.swa_k, n_swa_layers_, from, n - from, swa_kv_row_bytes_);
+    take("window V", ps.swa_v, n_swa_layers_, from, n - from, swa_kv_row_bytes_);
+    take("drafter K", ps.df_k, df_cfg_.n_layers, df_from, dw > 0 ? n - df_from : 0, df_kv_row_bytes_);
+    take("drafter V", ps.df_v, df_cfg_.n_layers, df_from, dw > 0 ? n - df_from : 0, df_kv_row_bytes_);
+    free_prefix_snapshot(ps);
+    return ok;
+  }
+
+  // Lays the page of `slot_id` beside that of `other`, on every card. Both must hold the same words, and nothing may be
+  // under way for either. `other_words`: they are known to differ, and the audit is to show it.
+  bool audit_page(int32_t slot_id, int32_t other, MusePageAudit& out, std::string& err, bool other_words = false, bool by_layer = false) {
+    out = {};
+    const auto known = [&](int32_t s) { return s >= 0 && s < static_cast<int32_t>(slots_.size()); };
+    if (!known(slot_id) || !known(other) || slots_[static_cast<size_t>(slot_id)].pos != slots_[static_cast<size_t>(other)].pos ||
+        (!other_words && slots_[static_cast<size_t>(slot_id)].cached_tokens != slots_[static_cast<size_t>(other)].cached_tokens)) {
+      err = "MuseGlimmerEngine: an audit needs two pages of the same words";
+      return false;
+    }
+    if (!pp_active()) return lay_pages_beside(slot_id, other, slots_[static_cast<size_t>(slot_id)].cached_tokens, out, err);
+    // Which neighbours are the same word is all a card needs to know of them: one bit a word, as many as a batch has room for.
+    const auto& words = slots_[static_cast<size_t>(slot_id)].cached_tokens;
+    std::vector<int32_t> alike(std::min<size_t>((words.size() + 31u) / 32u, static_cast<size_t>(opts_.max_batch)), 0);
+    for (size_t i = 0; i + 1u < words.size() && i < alike.size() * 32u; ++i) {
+      if (words[i] == words[i + 1u]) alike[i / 32u] = static_cast<int32_t>(static_cast<uint32_t>(alike[i / 32u]) | (1u << (i % 32u)));
+    }
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      c->int_arg0 = other;
+      c->int_arg1 = by_layer ? 1 : 0;
+      c->n_tokens = static_cast<uint32_t>(alike.size());
+      std::memcpy(pp_ipc_->slice_base(si) + c->tokens_off, alike.data(), alike.size() * sizeof(int32_t));
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::LayPagesBeside, err)) return false;
+      const auto& m = c->meta;
+      out.rows += m.audit_rows;
+      out.stranger = std::min(out.stranger, m.audit_stranger);
+      out.place_stranger = std::min(out.place_stranger, m.audit_place_stranger);
+      if (m.audit_place_own > out.place_own) out.place_own = m.audit_place_own, out.place_at = m.audit_place_at;
+      if (m.audit_own > out.own) {
+        out.own = m.audit_own;
+        out.layer = m.audit_layer;
+        out.place = m.audit_place;
+        std::memcpy(out.part, m.audit_part, sizeof(out.part));
+      }
+    }
+    return true;
+  }
+
+  // For a walk that must come out the same twice, or a measure of one shape: a fixed number of groups and nodes, and a ring that does not end before the reads
+  // in it are through, however long they take.
+  void set_ring_for_a_test(int32_t groups, bool ends_with_its_reads, int32_t nodes = 0, int32_t piece_rows = 0) noexcept {
+    opts_.pp_ring_piece_rows = piece_rows;
+    opts_.pp_ring_groups = groups;
+    opts_.pp_ring_nodes = nodes;
+    ring_ends_with_its_reads_ = ends_with_its_reads;
+  }
+  // The fault a seat must never have, put in by hand: the page is taken for one of these words, whoever's rows it holds.
+  void keep_the_old_rows_for_a_test(int32_t slot_id, std::span<const int32_t> words) {
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    const int32_t n = std::min(s.pos, static_cast<int32_t>(words.size()) - 1);
+    if (n <= 0 || !rewind_slot(slot_id, s.pos - n)) return;
+    s.cached_tokens.assign(words.begin(), words.begin() + n);
+  }
+
+  // One number a card over every row the page of `slot_id` shows. Two walks that differ only in what somebody else said
+  // must give the same numbers.
+  // `at`, when asked: how many words each card thinks the page holds.
+  bool hash_page(int32_t slot_id, std::vector<uint64_t>& out, std::string& err, std::vector<int32_t>* at = nullptr) {
+    out.assign(1u, 0u);
+    if (at) at->assign(1u, slot_pos(slot_id));
+    if (!pp_active()) return hash_rows(slot_id, out[0], err);
+    out.assign(static_cast<size_t>(pp_ipc_->n_stages()), 0u);
+    if (at) at->assign(out.size(), 0);
+    for (int32_t si = 0; si < pp_ipc_->n_stages(); ++si) {
+      auto* c = pp_ipc_->ctrl(si);
+      c->slot_id = slot_id;
+      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::HashPage, err)) return false;
+      out[static_cast<size_t>(si)] = c->meta.audit_hash;
+      if (at) (*at)[static_cast<size_t>(si)] = c->meta.audit_place_at;
+    }
+    return true;
+  }
+
+ private:
+  bool hash_rows(int32_t slot_id, uint64_t& out, std::string& err) {
+    StoredRows rows;
+    if (slot_pos(slot_id) > 0 && !read_stored_rows(slot_id, rows, err)) return false;
+    out = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(slot_pos(slot_id));
+    for (const auto& p : rows.parts) {
+      for (size_t i = 0; i + 8u <= p.bytes.size(); i += 8u) {
+        uint64_t w = 0;
+        std::memcpy(&w, p.bytes.data() + i, 8);
+        out = (out ^ w) * 0x100000001B3ull, out ^= out >> 29;
+      }
+    }
+    return true;
+  }
+  bool lay_pages_beside(int32_t slot_id, int32_t other, std::span<const int32_t> words, MusePageAudit& out, std::string& err) {
+    StoredRows mine, twin;
+    if (!read_stored_rows(slot_id, mine, err) || !read_stored_rows(other, twin, err)) return false;
+    out = muse_lay_pages_beside(mine, twin, words, arch_.head_dim, df_cfg_.head_dim);
+    if (out.same_shape) return true;
+    err = "MuseGlimmerEngine: the two pages do not hold the same rows";
+    return false;
+  }
+
+ public:
+
+  // One stage's share: the ring rows of its own layers from `swa_start`, and the drafter's from `df_start` where it lives
+  // (-1: they are not whole). On the card and inside the page room, with kMarkSpareVram left for everything else, or in
+  // host memory with kMarkSpareHost left, or more where other services live there too.
+  static constexpr size_t kMarkSpareVram = 384ull << 20, kMarkSpareHost = 1024ull << 20;
+  bool save_stage_mark(int32_t slot_id, int32_t n, int32_t swa_start, int32_t df_start, bool on_host, std::string& err) {
+    if (!can_copy_pages() || slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || n <= 0 || swa_start < 0 || swa_start >= n ||
+        df_start >= n || slots_[static_cast<size_t>(slot_id)].pos != n) {
+      err = "MuseGlimmerEngine: this stage has no such page to mark";
+      return false;
+    }
+    auto& s = slots_[static_cast<size_t>(slot_id)];
+    const bool drafts = df_start >= 0 && dflash2_loaded_;
+    if (drafts && !slot_dflash2_synced(slot_id)) {
+      err = "MuseGlimmerEngine: the drafter's rows are behind the page";
+      return false;
+    }
+    const CopySpan span{0, swa_start, n - swa_start, drafts ? df_start : 0, drafts ? n - df_start : 0};
+    auto& m = s.turn_mark;
+    if (m && (m->standby != on_host || m->swa_count != span.swa_count || m->df_count != span.df_count)) drop_mark(m);
+    if (!m) {
+      const size_t need = copy_span_bytes(span);
+      bool room = kv_pool_limit_bytes_ == 0u || kv_resident_bytes() + need <= kv_pool_limit_bytes_;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      room = room && cuda_->query_free_vram_bytes() >= need + kMarkSpareVram;
+#endif
+      if (on_host) {
+        const size_t left = query_host_avail_ram_bytes();
+        room = left == 0u || left >= need + std::max(kMarkSpareHost, static_cast<size_t>(std::max(0, opts_.pp_mark_spare_mib)) << 20);
+      }
+      if (!room) {
+        err = "MuseGlimmerEngine: no room for a turn mark (out of memory)";
+        return false;
+      }
+      m = std::make_unique<PrefixSnapshot>();
+      m->is_mark = true;
+      if (!alloc_copy(*m, span, /*standby=*/on_host, err)) {
+        if (on_host) err = "MuseGlimmerEngine: no host memory for a turn mark (out of memory)";
+        drop_mark(m);
+        return false;
+      }
+    }
+    m->asked_rows = 0;
+    m->swa_start = span.swa_start;
+    m->df_start = span.df_start;
+    if (!gpu_wait_idle(err) || !copy_page_rows(s, *m, span, /*to_copy=*/true, err)) {
+      drop_mark(m);
+      return false;
+    }
+    m->asked_rows = n;
+    m->words_hash = hash_words(s.cached_tokens);
+    return true;
+  }
+
+ private:
   // Writes a mark's rows up to `keep` back into the rings of a lane whose other rows already are that page's.
   bool put_back_mark(int32_t slot_id, const PrefixSnapshot& m, int32_t keep, std::string& err) {
     auto& s = slots_[static_cast<size_t>(slot_id)];
     const CopySpan span{0, m.swa_start, keep - m.swa_start, m.df_start,
                         (m.df_count > 0 && keep > m.df_start) ? keep - m.df_start : 0};
-    if (!gpu_wait_idle(err) || !copy_page_rows(s, m, span, /*to_copy=*/false, err)) return false;
+    if (pp_active()) {
+      if (!pp_ipc_turn_mark(muse_pp::PpIpcOpcode::PutBackTurnMark, slot_id, keep, m.asked_rows, 0, err)) return false;
+    } else if (!gpu_wait_idle(err) || !copy_page_rows(s, m, span, /*to_copy=*/false, err)) {
+      return false;
+    }
     s.swa_from = m.swa_start;
     s.df_from = m.df_start;
     s.max_written_pos = keep;
@@ -13404,7 +13857,7 @@ class MuseGlimmerEngine {
 
   bool save_prefix_snapshot_impl(
       int32_t src_slot, int32_t n_tok, uint64_t snap_id, std::span<const int32_t> tokens,
-      uint64_t hh, bool enforce_budget, std::string& err, bool opening = false) {
+      uint64_t hh, bool enforce_budget, std::string& err, bool opening = false, int32_t swa_at = -1, int32_t df_at = -1) {
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
     (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE)
@@ -13425,11 +13878,11 @@ class MuseGlimmerEngine {
         ? std::min<size_t>(2ull << 30, kv_pool_limit_bytes_ / 4u)
         : (512ull << 20);
     const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
-    const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
+    const int32_t swa_start = swa_at >= 0 ? swa_at : copy_rows_from(n_tok, swa_w, swa_ring_cap_, src.swa_from, src.max_written_pos);
     const int32_t swa_count = n_tok - swa_start;
     const bool has_df = slot_dflash2_synced(src_slot);
     const int32_t df_w = (has_df && df_eff_swa_window_ > 0) ? df_eff_swa_window_ : 0;
-    const int32_t df_start = (df_w > 0 && n_tok > df_w) ? (n_tok - df_w) : 0;
+    const int32_t df_start = !has_df ? 0 : df_at >= 0 ? df_at : copy_rows_from(n_tok, df_w, df_swa_ring_cap_, src.df_from, src.max_written_pos);
     const CopySpan span{n_tok, swa_start, swa_count, df_start, has_df ? (n_tok - df_start) : 0};
     const size_t need_bytes = copy_span_bytes(span);
     if (need_bytes == 0u || need_bytes > cap_bytes) {
@@ -14734,6 +15187,7 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (k_.lm_head_2b_score_batch_m32 != nullptr) return 32;
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (k_.lm_head_2b_score_regb != nullptr && lm_head_regb_) return 32;  // twice 32 rows take less than half of the 64-row kernel's time
     if (k_.q8_wmma32_int8 != nullptr) return 64;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
     if (k_.lm_head_2b_score_batch_m64_ks8 != nullptr) return 64;
@@ -14743,6 +15197,13 @@ class MuseGlimmerEngine {
     if (k_.q8_wmma32_int8 != nullptr) return 32;
 #endif
     return kLmHeadBatchChunkRows;
+  }
+
+  // Draft rows only propose; the target verifies every token, so a narrower exact rescore cannot change
+  // output. A lone row takes the 1-bit prescreen path, which always emits the full K, so it keeps it.
+  [[nodiscard]] int32_t draft_shortlist_k(int32_t rows, int32_t top_k) const noexcept {
+    return (opts_.dflash_draft_shortlist_k > 0 && rows >= 2)
+        ? std::max(opts_.dflash_draft_shortlist_k, top_k) : 0;
   }
 
   bool emit_lm_head_shortlist_aql(
@@ -14848,6 +15309,13 @@ class MuseGlimmerEngine {
                 : k_.lm_head_2b_score_batch;
         uint32_t sl_gx = static_cast<uint32_t>((V + 63) / 64);
         uint16_t sl_bx = 128;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        if (mc <= 32 && lm_head_regb_ && k_.lm_head_2b_score_regb != nullptr && (wpr & 15) == 0 && wpr * 32 == D &&
+            ((p0_va | p1_va | xf_m) & 15u) == 0u) {
+          sl_2b_k = k_.lm_head_2b_score_regb;
+          sl_gx = static_cast<uint32_t>((V + 127) / 128);
+        }
+#endif
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
         if (mc <= 32 && (wpr & 15) == 0 && k_.lm_head_2b_score_batch_n256 != nullptr) {
           sl_2b_k = k_.lm_head_2b_score_batch_n256;
@@ -17505,6 +17973,10 @@ class MuseGlimmerEngine {
                              static_cast<uint32_t>((M + 63) / 64), 256u);
     }
 #endif
+    if (k_.q8_columns_int8_strided != nullptr && narrow_kernels_ && N <= 512 && (K & 127) == 0 && M <= (N <= 256 ? 64 : 32)) {
+      return emit_q8_strided(k_.q8_columns_int8_strided, static_cast<uint32_t>((N + 7) / 8),
+                             static_cast<uint32_t>((M + 15) / 16), 32u);
+    }
     const GpuKernelInfo* k = select_q8_strided_k(M, N);
     if (k == nullptr) return false;
     uint32_t gx = static_cast<uint32_t>((N + 63) / 64);
@@ -18850,6 +19322,7 @@ class MuseGlimmerEngine {
     int32_t skipped = 0;
     bool commit_df_taps = false;
     DFlashTaps taps_mode = DFlashTaps::Default;
+    bool exact_lm_head = false;
   };
 
   bool pp_copy_h2d(uint64_t dst_va, const void* src_pinned, size_t bytes, std::string& err) {
@@ -18982,8 +19455,8 @@ class MuseGlimmerEngine {
 #endif
 
   bool pp_ipc_call_parallel_and_sync(
-      std::span<const int32_t> stages, muse_pp::PpIpcOpcode op, std::string& err) {
-    const bool ok = pp_ipc_->call_parallel(stages, op, muse_pp::kPpDefaultRpcTimeoutMs, err);
+      std::span<const int32_t> stages, muse_pp::PpIpcOpcode op, std::string& err, bool chained = false) {
+    const bool ok = pp_ipc_->call_parallel(stages, op, muse_pp::kPpDefaultRpcTimeoutMs, err, chained);
     for (int32_t si : stages) {
       auto* c = pp_ipc_->ctrl(si);
       if (c && c->ack_seq.load(std::memory_order_acquire) == c->cmd_seq.load(std::memory_order_relaxed)) {
@@ -19118,6 +19591,8 @@ class MuseGlimmerEngine {
              e.find("kv pool limit") != std::string::npos ||
              muse_kv::is_oom_error(e);
     };
+    const int32_t swa_start = copy_rows_from(n_tok, arch_.sliding_window, swa_ring_cap_, src.swa_from, src.max_written_pos);
+    const int32_t df_start = has_df ? copy_rows_from(n_tok, pp_df_cfg_.sliding_window, df_swa_ring_cap_, src.df_from, src.max_written_pos) : 0;
     const size_t max_evicts = pp_prefix_snaps_.size();
     uint64_t snap_id = 0u;
     bool saved = false;
@@ -19128,6 +19603,8 @@ class MuseGlimmerEngine {
         auto* c = pp_ipc_->ctrl(si);
         c->slot_id = src_slot;
         c->int_arg0 = n_tok;
+        c->int_arg1 = swa_start;
+        c->int_arg2 = df_start;
         c->u64_arg0 = snap_id;
       }
       err.clear();
@@ -19142,10 +19619,6 @@ class MuseGlimmerEngine {
       }
     }
     if (!saved) return;
-    const int32_t swa_w = (arch_.sliding_window > 0) ? arch_.sliding_window : 0;
-    const int32_t swa_start = (swa_w > 0 && n_tok > swa_w) ? (n_tok - swa_w) : 0;
-    const int32_t df_w = (has_df && pp_df_cfg_.sliding_window > 0) ? pp_df_cfg_.sliding_window : 0;
-    const int32_t df_start = (df_w > 0 && n_tok > df_w) ? (n_tok - df_w) : 0;
     PpPrefixSnapshotMeta meta{};
     meta.snap_id = snap_id;
     meta.tokens = src.cached_tokens;
@@ -19272,6 +19745,7 @@ class MuseGlimmerEngine {
     std::vector<uint16_t> sc;
   };
   PpHostEmbed pp_host_embed_;
+  bool pp_host_embed_on_ = true;  // hostemb=0 in the switch file asks card 1 again, to compare both on one load
 
   void open_pp_host_embed() {
     pp_host_embed_ = PpHostEmbed{};
@@ -19296,7 +19770,7 @@ class MuseGlimmerEngine {
   // One thread at a time: the ring's tail thread, or the caller's before a ring starts.
   [[nodiscard]] bool read_pp_host_embeds(std::span<const int32_t> token_ids, float* dst) noexcept {
     auto& h = pp_host_embed_;
-    if (h.table == nullptr) return false;
+    if (h.table == nullptr || !pp_host_embed_on_) return false;
     const size_t D = static_cast<size_t>(arch_.dim), cols = static_cast<size_t>(h.table->ne[0]);
     const bool q8 = h.table->gguf_type == muse_exl3::kGgufTypeQ8_0;
     const size_t row_b = q8 ? (cols / 32u) * 34u : (cols / 256u) * 210u;
@@ -19534,6 +20008,7 @@ class MuseGlimmerEngine {
       }
       if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::ConfigureTaps, err)) return false;
     }
+    pp_ipc_->drop_tap_name();
     pp_mask_embed_f32_.clear();
     pp_mask_embed_id_ = -1;
     return true;
@@ -19569,7 +20044,8 @@ class MuseGlimmerEngine {
       uint32_t out_edge_seq = 0u,
       uint32_t prefetch_in_edge_seq = 0u,
       uint32_t prefetch_in_rows = 0u,
-      bool allow_async_edge = false) {
+      bool allow_async_edge = false,
+      int prefetch_in_buf = -1) {  // -1: the other of the first two
     const int32_t n_stages = pp_ipc_->n_stages();
     const int32_t stage_i = static_cast<int32_t>(si);
     auto* c = pp_ipc_->ctrl(stage_i);
@@ -19600,7 +20076,7 @@ class MuseGlimmerEngine {
     if (job.commit_df_taps && stage_i + 1 == n_stages) flags |= muse_pp::pp_flag::kCommitDfTaps;
     if (stage_i + 1 == n_stages && job.out_logits) flags |= muse_pp::pp_flag::kWantLogits;
     if (stage_i + 1 == n_stages && job.out_sparse) flags |= muse_pp::pp_flag::kWantSparse;
-    if (force_exact_lm_head_depth_ > 0) flags |= muse_pp::pp_flag::kExactLmHead;
+    if (force_exact_lm_head_depth_ > 0 || job.exact_lm_head) flags |= muse_pp::pp_flag::kExactLmHead;
     if (job.tree_plan) flags |= muse_pp::pp_flag::kHasTreePlan;
     if (!job.batch_row_pos.empty()) flags |= muse_pp::pp_flag::kHasBatchRowPos;
     if (want_taps) {
@@ -19621,6 +20097,7 @@ class MuseGlimmerEngine {
     c->out_edge_seq = out_edge_seq;
     c->prefetch_in_edge_seq = prefetch_in_edge_seq;
     c->prefetch_in_rows = prefetch_in_rows;
+    c->prefetch_in_buf = static_cast<uint32_t>(prefetch_in_buf >= 0 ? prefetch_in_buf : slot_idx ^ 1);
 
     if (!job.tokens.empty()) {
       std::memcpy(base + c->tokens_off, job.tokens.data(), job.tokens.size() * sizeof(int32_t));
@@ -19795,7 +20272,7 @@ class MuseGlimmerEngine {
     std::atomic<bool> drain_req{false};
     std::atomic<int64_t> total_toks{0};
     std::vector<std::string> stage_errs(n_stages);
-    std::vector<bool> stage_ok(n_stages, true);
+    std::vector<uint8_t> stage_ok(n_stages, 1u);
 
     auto notify_drain = [&]() {
       drain_req.store(true, std::memory_order_release);
@@ -20011,7 +20488,7 @@ class MuseGlimmerEngine {
     };
     std::vector<PpEdge> edges(n_stages - 1u);
     std::vector<std::string> stage_errs(n_stages);
-    std::vector<bool> stage_ok(n_stages, true);
+    std::vector<uint8_t> stage_ok(n_stages, 1u);
     std::atomic<size_t> stop_at{jobs.size()};
 
     muse_pp::PpShmHeader* shm_hdr = pp_ipc_->header();
@@ -20129,6 +20606,79 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  // Cuts `budget` prompt tokens from st.off into pipeline microbatches of at most `eff_mb` rows.
+  void build_pp_prefill_jobs(
+      const ChunkedPrefillState& st,
+      std::span<const int32_t> suffix,
+      int32_t budget,
+      int32_t eff_mb,
+      std::vector<int32_t>* out_last_argmax,
+      std::vector<float>* out_last_logits,
+      SparseLogitsBatch* sparse,
+      std::vector<PpPipelineJob>& jobs) const {
+    const int32_t tap_mb = std::min<int32_t>(eff_mb, effective_pp_tap_max_rows());
+    const int32_t end_off = st.off + budget;
+    for (int32_t cur_off = st.off; cur_off < end_off;) {
+      int32_t chunk = std::min<int32_t>(eff_mb, end_off - cur_off);
+      if (cur_off < st.discard) {
+        chunk = std::min<int32_t>(chunk, st.discard - cur_off);
+        // Emit one 128-token fast-fill lead-in chunk on multi-chunk waves so downstream
+        // bottleneck stages (e.g. PP8 Stage 3 loop-b) begin computing ~100ms earlier.
+        if (cur_off == st.off && (end_off - cur_off) >= 512 && eff_mb > 128) {
+          chunk = std::min<int32_t>(chunk, 128);
+        }
+      } else {
+        chunk = std::min<int32_t>(chunk, tap_mb);
+      }
+      const bool is_last = (cur_off + chunk == st.total_new);
+      PpPipelineJob jb{};
+      jb.tokens = suffix.subspan(static_cast<size_t>(cur_off), static_cast<size_t>(chunk));
+      jb.single_slot_id = st.slot_id;
+      jb.n_logit_rows = is_last ? 1 : 0;
+      jb.mode = ForwardMode::Standard;
+      jb.out_argmax = is_last ? out_last_argmax : nullptr;
+      jb.out_logits = is_last ? out_last_logits : nullptr;
+      jb.out_sparse = is_last ? sparse : nullptr;
+      jb.discard_taps = (cur_off < st.discard);
+      jb.skipped = (cur_off == st.discard) ? st.discard : 0;
+      jb.commit_df_taps = has_dflash2();
+      jb.taps_mode = jb.discard_taps ? DFlashTaps::DiscardOverwritten : DFlashTaps::Default;
+      jobs.push_back(jb);
+      cur_off += chunk;
+    }
+  }
+
+  // Advances the coordinator's view of the slot past the `done_toks` prompt tokens that were read.
+  bool finish_pp_prefill_jobs(
+      ChunkedPrefillState& st,
+      std::span<const int32_t> suffix,
+      int32_t done_toks,
+      const std::vector<int32_t>& last_argmax,
+      int32_t& out_next_tok,
+      bool& out_done,
+      std::string& err) {
+    const auto slice = suffix.subspan(static_cast<size_t>(st.off), static_cast<size_t>(done_toks));
+    const auto now = std::chrono::steady_clock::now();
+    auto& s = slots_[static_cast<size_t>(st.slot_id)];
+    s.pos += done_toks;
+    s.max_written_pos = std::max(s.max_written_pos, s.pos);
+    s.cached_tokens.insert(s.cached_tokens.end(), slice.begin(), slice.end());
+    touch_slot_state(s, /*set_touched=*/true, now);
+    st.off += done_toks;
+    if (st.off == st.total_new) {
+      if (last_argmax.empty()) {
+        err = "MuseGlimmerEngine: PP prefill returned empty argmax";
+        reset_slot(st.slot_id);
+        st.prepared = false;
+        return false;
+      }
+      out_next_tok = last_argmax[0];
+      out_done = true;
+      st.prepared = false;
+    }
+    return true;
+  }
+
   bool step_prefill_chunk_pp(
       ChunkedPrefillState& st,
       std::span<const int32_t> suffix,
@@ -20151,36 +20701,7 @@ class MuseGlimmerEngine {
     if (opts_.elastic_kv && budget > 0) {
       if (!pp_ipc_reserve_slot_kv(st.slot_id, budget, {}, err)) return false;  // no stage has run: the lane stands as it did
     }
-    const int32_t tap_mb = std::min<int32_t>(eff_mb, effective_pp_tap_max_rows());
-    const int32_t end_off = st.off + budget;
-    for (int32_t cur_off = st.off; cur_off < end_off;) {
-      int32_t chunk = std::min<int32_t>(eff_mb, end_off - cur_off);
-      if (cur_off < st.discard) {
-        chunk = std::min<int32_t>(chunk, st.discard - cur_off);
-        // Emit one 128-token fast-fill lead-in chunk on multi-chunk waves so downstream
-        // bottleneck stages (e.g. PP8 Stage 3 loop-b) begin computing ~100ms earlier.
-        if (cur_off == st.off && (end_off - cur_off) >= 512 && eff_mb > 128) {
-          chunk = std::min<int32_t>(chunk, 128);
-        }
-      } else {
-        chunk = std::min<int32_t>(chunk, tap_mb);
-      }
-      const bool is_last = (cur_off + chunk == st.total_new);
-      PpPipelineJob jb{};
-      jb.tokens = suffix.subspan(static_cast<size_t>(cur_off), static_cast<size_t>(chunk));
-      jb.single_slot_id = st.slot_id;
-      jb.n_logit_rows = is_last ? 1 : 0;
-      jb.mode = ForwardMode::Standard;
-      jb.out_argmax = is_last ? &last_argmax : nullptr;
-      jb.out_logits = is_last ? out_last_logits : nullptr;
-      jb.out_sparse = is_last ? sparse : nullptr;
-      jb.discard_taps = (cur_off < st.discard);
-      jb.skipped = (cur_off == st.discard) ? st.discard : 0;
-      jb.commit_df_taps = has_dflash2();
-      jb.taps_mode = jb.discard_taps ? DFlashTaps::DiscardOverwritten : DFlashTaps::Default;
-      jobs.push_back(jb);
-      cur_off += chunk;
-    }
+    build_pp_prefill_jobs(st, suffix, budget, eff_mb, &last_argmax, out_last_logits, sparse, jobs);
 
     size_t completed_jobs = 0u;
     if (!run_pp_pipeline_jobs(jobs, err, should_yield, &completed_jobs)) {
@@ -20192,26 +20713,7 @@ class MuseGlimmerEngine {
     for (size_t ji = 0u; ji < completed_jobs && ji < jobs.size(); ++ji) {
       done_toks += static_cast<int32_t>(jobs[ji].tokens.size());
     }
-    const auto slice = suffix.subspan(static_cast<size_t>(st.off), static_cast<size_t>(done_toks));
-    const auto now = std::chrono::steady_clock::now();
-    auto& s = slots_[static_cast<size_t>(st.slot_id)];
-    s.pos += done_toks;
-    s.max_written_pos = std::max(s.max_written_pos, s.pos);
-    s.cached_tokens.insert(s.cached_tokens.end(), slice.begin(), slice.end());
-    touch_slot_state(s, /*set_touched=*/true, now);
-    st.off += done_toks;
-    if (st.off == st.total_new) {
-      if (last_argmax.empty()) {
-        err = "MuseGlimmerEngine: PP prefill returned empty argmax";
-        reset_slot(st.slot_id);
-        st.prepared = false;
-        return false;
-      }
-      out_next_tok = last_argmax[0];
-      out_done = true;
-      st.prepared = false;
-    }
-    return true;
+    return finish_pp_prefill_jobs(st, suffix, done_toks, last_argmax, out_next_tok, out_done, err);
   }
 
   bool decode_slots_batch_pp(
@@ -20506,6 +21008,9 @@ class MuseGlimmerEngine {
     m.prof_d2h_ms = last_rf_d2h_ms_;
     m.prof_sub0_ms = last_st2_restore_ms_;
     m.prof_sub1_ms = last_st2_commit_ms_;
+    m.prof_wait_ms = last_rf_wait_ms_;
+    m.prof_tap_ms = last_rf_tap_ms_;
+    m.prof_op_ms = last_op_ms_;
     m.vis_loaded = vis_loaded_ ? 1 : 0;
     m.vis_max_image_tokens = vis_max_image_tokens_;
     m.vis_offload_host = (vis_loaded_ && vis_offload_host_) ? 1 : 0;
@@ -20589,7 +21094,8 @@ class MuseGlimmerEngine {
     wopts.ze_shared_context = nullptr;
     wopts.ze_use_dedicated_copy_queue = true;
 #elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-    wopts.cuda_device_spec = c->pci_bdf;
+    // A worker that was shown only its own card finds it at ordinal 0 (see spawn_exec_workers).
+    wopts.cuda_device_spec = std::getenv(muse_pp::kPpOwnCardEnv) ? std::string("0") : std::string(c->pci_bdf);
 #endif
     wopts.pp_layer_start = c->layer_start;
     wopts.pp_layer_end = c->layer_end;
@@ -20636,7 +21142,7 @@ class MuseGlimmerEngine {
       const char* e = std::getenv("ANNUL_PP_DIRECT_SHM");
       return (e != nullptr && e[0] == '1');
     }();
-    std::array<PpBounceSlot, 2> bounce{};
+    std::array<PpBounceSlot, muse_pp::kPpEdgeBufs> bounce{};
     muse_pp::PpShmHeader* shm_h = w.header();
     auto wait_in_edge_ready = [&](int slot, uint32_t want_seq) noexcept -> int {
       if (want_seq == 0u || stage_idx <= 0) return 1;
@@ -20667,17 +21173,17 @@ class MuseGlimmerEngine {
       bool ready = false;
       catalyst_cuda::CUstream h2d_stream = nullptr;
       catalyst_cuda::CUstream d2h_stream = nullptr;
-      std::array<GpuBuf, 2> rx_dev{};
-      std::array<GpuBuf, 2> tx_dev{};
-      std::array<GpuBuf, 2> tx_tap_dev{};
+      std::array<GpuBuf, muse_pp::kPpEdgeBufs> rx_dev{};
+      std::array<GpuBuf, muse_pp::kPpEdgeBufs> tx_dev{};
+      std::array<GpuBuf, muse_pp::kPpEdgeBufs> tx_tap_dev{};
       PpPinnedBuf tx_tap_host{};
       std::vector<uint16_t> tx_tap_bf16_tmp{};
-      std::array<catalyst_cuda::CUevent, 2> rx_ready_ev{nullptr, nullptr};
-      std::array<catalyst_cuda::CUevent, 2> rx_consumed_ev{nullptr, nullptr};
-      std::array<catalyst_cuda::CUevent, 2> tx_ready_ev{nullptr, nullptr};
-      std::array<catalyst_cuda::CUevent, 2> tx_done_ev{nullptr, nullptr};
-      std::array<bool, 2> rx_h2d_armed{false, false};
-      std::array<bool, 2> rx_d2d_armed{false, false};
+      std::array<catalyst_cuda::CUevent, muse_pp::kPpEdgeBufs> rx_ready_ev{};
+      std::array<catalyst_cuda::CUevent, muse_pp::kPpEdgeBufs> rx_consumed_ev{};
+      std::array<catalyst_cuda::CUevent, muse_pp::kPpEdgeBufs> tx_ready_ev{};
+      std::array<catalyst_cuda::CUevent, muse_pp::kPpEdgeBufs> tx_done_ev{};
+      std::array<bool, muse_pp::kPpEdgeBufs> rx_h2d_armed{};
+      std::array<bool, muse_pp::kPpEdgeBufs> rx_d2d_armed{};
 
       std::mutex h2d_mu;
       std::condition_variable h2d_cv;
@@ -20686,7 +21192,7 @@ class MuseGlimmerEngine {
       int h2d_req_slot = 0;
       uint32_t h2d_req_seq = 0u;
       size_t h2d_req_bytes = 0u;
-      std::array<uint32_t, 2> rx_done_seq{0u, 0u};
+      std::array<uint32_t, muse_pp::kPpEdgeBufs> rx_done_seq{};
       bool h2d_failed = false;
       std::string h2d_err;
       std::thread h2d_thread;
@@ -20701,7 +21207,7 @@ class MuseGlimmerEngine {
       std::condition_variable d2h_cv;
       bool d2h_stop = false;
       std::deque<D2hItem> d2h_q;
-      std::array<bool, 2> tx_busy{false, false};
+      std::array<bool, muse_pp::kPpEdgeBufs> tx_busy{};
       bool d2h_failed = false;
       std::string d2h_err;
       std::thread d2h_thread;
@@ -20722,7 +21228,7 @@ class MuseGlimmerEngine {
       if (cuda_pipe.d2h_thread.joinable()) {
         std::unique_lock<std::mutex> lk(cuda_pipe.d2h_mu);
         cuda_pipe.d2h_cv.wait(lk, [&]() {
-          return cuda_pipe.d2h_q.empty() && !cuda_pipe.tx_busy[0] && !cuda_pipe.tx_busy[1];
+          return cuda_pipe.d2h_q.empty() && std::none_of(cuda_pipe.tx_busy.begin(), cuda_pipe.tx_busy.end(), [](bool x) { return x; });
         });
         if (cuda_pipe.d2h_failed && ok_d) {
           ok_d = false;
@@ -20751,7 +21257,7 @@ class MuseGlimmerEngine {
         cuda_pipe.d2h_thread.join();
       }
       if (cuda_) {
-        for (int bi = 0; bi < 2; ++bi) {
+        for (int bi = 0; bi < muse_pp::kPpEdgeBufs; ++bi) {
           cuda_->destroy_event(cuda_pipe.rx_ready_ev[bi]);
           cuda_->destroy_event(cuda_pipe.rx_consumed_ev[bi]);
           cuda_->destroy_event(cuda_pipe.tx_ready_ev[bi]);
@@ -20774,7 +21280,7 @@ class MuseGlimmerEngine {
           catalyst_cuda::kCuEventBlockingSync | catalyst_cuda::kCuEventDisableTiming;
       if (stage_idx > 0) {
         if (!cuda_->create_stream(cuda_pipe.h2d_stream, ierr)) return false;
-        for (int bi = 0; bi < 2; ++bi) {
+        for (int bi = 0; bi < muse_pp::kPpEdgeBufs; ++bi) {
           if (!gpu_alloc_device(h_cap_bytes, 4096u, cuda_pipe.rx_dev[bi], ierr) ||
               !cuda_->create_event(cuda_pipe.rx_ready_ev[bi], ierr, ev_flags) ||
               !cuda_->create_event(cuda_pipe.rx_consumed_ev[bi], ierr, catalyst_cuda::kCuEventDisableTiming)) {
@@ -20788,7 +21294,7 @@ class MuseGlimmerEngine {
           shutdown_cuda_async_pp();
           return false;
         }
-        for (int bi = 0; bi < 2; ++bi) {
+        for (int bi = 0; bi < muse_pp::kPpEdgeBufs; ++bi) {
           if (!gpu_alloc_device(h_cap_bytes, 4096u, cuda_pipe.tx_dev[bi], ierr) ||
               !cuda_->create_event(cuda_pipe.tx_ready_ev[bi], ierr, ev_flags) ||
               !cuda_->create_event(cuda_pipe.tx_done_ev[bi], ierr, ev_flags)) {
@@ -20950,12 +21456,16 @@ class MuseGlimmerEngine {
     while (true) {
       uint32_t seq = 0u;
       if (!w.wait_cmd(seq)) break;
+      const auto t_op0 = std::chrono::steady_clock::now();
       const auto op = static_cast<muse_pp::PpIpcOpcode>(c->opcode);
       std::string op_err;
       bool ok = true;
       uint8_t* base = w.slice_base();
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-      if (op != muse_pp::PpIpcOpcode::RunForward && op != muse_pp::PpIpcOpcode::Shutdown) {
+      // Rows on their way are waited for only by what changes the buffers they travel in. Page work and drafting do not:
+      // if they waited, a card would stand still for the visit its neighbour is still in, and in a ring at rest for ever.
+      if (op == muse_pp::PpIpcOpcode::LoadModel || op == muse_pp::PpIpcOpcode::LoadDFlash2 || op == muse_pp::PpIpcOpcode::ConfigureTaps ||
+          op == muse_pp::PpIpcOpcode::LoadVision || op == muse_pp::PpIpcOpcode::EncodeVision || op == muse_pp::PpIpcOpcode::SetVisScatter) {
         ok = drain_cuda_async_pp(op_err);
       }
 #endif
@@ -21022,7 +21532,7 @@ class MuseGlimmerEngine {
         if (ok && !direct_shm) {
           const size_t h_bytes =
               static_cast<size_t>(opts_.max_batch) * static_cast<size_t>(arch_.dim) * sizeof(float);
-          for (int bi = 0; bi < 2 && ok; ++bi) {
+          for (int bi = 0; bi < muse_pp::kPpEdgeBufs && ok; ++bi) {
             if (stage_idx > 0) ok = pp_alloc_pinned_on(this, h_bytes, bounce[bi].rx_h, op_err);
             if (ok && stage_idx + 1 < n_stages) {
               ok = pp_alloc_pinned_on(this, h_bytes, bounce[bi].tx_h, op_err);
@@ -21068,7 +21578,7 @@ class MuseGlimmerEngine {
             if (ok && cuda_pipe.ready && !direct_shm) {
               const size_t loc_tap_b =
                   max_m * k_loc * static_cast<size_t>(D) * (pp_need_f32_taps_ ? sizeof(float) : sizeof(uint16_t));
-              for (int bi = 0; bi < 2 && ok; ++bi) {
+              for (int bi = 0; bi < muse_pp::kPpEdgeBufs && ok; ++bi) {
                 gpu_free(cuda_pipe.tx_tap_dev[bi]);
                 ok = gpu_alloc_device(loc_tap_b, 4096u, cuda_pipe.tx_tap_dev[bi], op_err);
               }
@@ -21095,7 +21605,7 @@ class MuseGlimmerEngine {
           }
         }
       } else if (op == muse_pp::PpIpcOpcode::RunForward) {
-        const int slot_idx = c->int_arg2 & 1;
+        const int slot_idx = std::clamp(c->int_arg2, 0, muse_pp::kPpEdgeBufs - 1);
         const bool want_taps = (c->flags & muse_pp::pp_flag::kWantTaps) != 0u;
         const bool prior_has_taps = (c->flags & muse_pp::pp_flag::kPriorHasTaps) != 0u;
         const bool want_logits = (c->flags & muse_pp::pp_flag::kWantLogits) != 0u;
@@ -21109,6 +21619,8 @@ class MuseGlimmerEngine {
         const uint32_t out_edge_seq = c->out_edge_seq;
         const uint32_t pref_edge_seq = c->prefetch_in_edge_seq;
         const uint32_t pref_rows = c->prefetch_in_rows;
+        const bool chained = (c->flags & muse_pp::pp_flag::kChainedStep) != 0u;
+        const auto coord_ok = [&]() noexcept { return w.coord_alive(); };
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
         const bool req_async_in =
             cuda_pipe.ready && !direct_shm && ((c->flags & muse_pp::pp_flag::kAsyncPpPrefillIn) != 0u);
@@ -21117,7 +21629,7 @@ class MuseGlimmerEngine {
         if (!use_async_out && stage_idx + 1 < n_stages && cuda_pipe.ready) {
           std::unique_lock<std::mutex> lk(cuda_pipe.d2h_mu);
           cuda_pipe.d2h_cv.wait(lk, [&]() {
-            return cuda_pipe.d2h_q.empty() && !cuda_pipe.tx_busy[0] && !cuda_pipe.tx_busy[1];
+            return cuda_pipe.d2h_q.empty() && std::none_of(cuda_pipe.tx_busy.begin(), cuda_pipe.tx_busy.end(), [](bool x) { return x; });
           });
           if (cuda_pipe.d2h_failed) {
             ok = false;
@@ -21140,6 +21652,9 @@ class MuseGlimmerEngine {
         if (ok && want_taps) ok = w.ensure_tap_shm(op_err);
 
         StageIo io{};
+        last_rf_wait_ms_ = 0.0;
+        last_rf_tap_ms_ = 0.0;
+        if (chained) io.hop_rows = std::max<int32_t>(1, static_cast<int32_t>(c->hop_rows));
         if (ok && stage_idx > 0) {
           bool used_prefetched_rx = false;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
@@ -21160,7 +21675,7 @@ class MuseGlimmerEngine {
           }
 #endif
           if (ok && !used_prefetched_rx) {
-            if (in_edge_seq != 0u && wait_in_edge_ready(slot_idx, in_edge_seq) != 1) {
+            if (!chained && in_edge_seq != 0u && wait_in_edge_ready(slot_idx, in_edge_seq) != 1) {
               ok = false;
               op_err = "MuseGlimmerEngine: PP input edge wait canceled or coordinator exited";
             }
@@ -21174,16 +21689,36 @@ class MuseGlimmerEngine {
               if (direct_shm) {
                 io.h_in_pinned = w.edge_h(stage_idx - 1, slot_idx);
               } else {
-                std::memcpy(bounce[slot_idx].rx_h.ptr, w.edge_h(stage_idx - 1, slot_idx), h_bytes);
+                if (!chained) std::memcpy(bounce[slot_idx].rx_h.ptr, w.edge_h(stage_idx - 1, slot_idx), h_bytes);
                 io.h_in_pinned = bounce[slot_idx].rx_h.ptr;
               }
+            }
+            if (ok && chained) {
+              io.pull_h_rows = [&](int32_t r0, int32_t r1, std::string& perr) -> bool {
+                const auto tw0 = std::chrono::steady_clock::now();
+                const bool got = muse_pp::PpChain::wait_rows(
+                    *shm_h, stage_idx - 1, slot_idx, in_edge_seq, static_cast<uint32_t>(r1), coord_ok);
+                last_rf_wait_ms_ += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tw0).count();
+                if (!got) {
+                  perr = "MuseGlimmerEngine: PP chained step canceled by another stage";
+                  return false;
+                }
+                if (!direct_shm) {
+                  const size_t row_b = static_cast<size_t>(arch_.dim) * sizeof(float);
+                  std::memcpy(static_cast<uint8_t*>(bounce[slot_idx].rx_h.ptr) + static_cast<size_t>(r0) * row_b,
+                              w.edge_h(stage_idx - 1, slot_idx) + static_cast<size_t>(r0) * row_b,
+                              static_cast<size_t>(r1 - r0) * row_b);
+                }
+                return true;
+              };
             }
           }
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           auto launch_next_h2d_prefetch = [&]() {
             if (ok && cuda_pipe.ready && !direct_shm && pref_edge_seq != 0u &&
                 pref_rows > 0u && pref_rows <= static_cast<uint32_t>(h->max_batch)) {
-              const int next_slot = slot_idx ^ 1;
+              const int next_slot = static_cast<int>(std::min<uint32_t>(c->prefetch_in_buf, muse_pp::kPpEdgeBufs - 1));
               {
                 std::lock_guard<std::mutex> lk(cuda_pipe.h2d_mu);
                 if (!cuda_pipe.h2d_busy && cuda_pipe.rx_done_seq[next_slot] != pref_edge_seq) {
@@ -21205,6 +21740,11 @@ class MuseGlimmerEngine {
 #endif
           if (want_taps && prior_has_taps && stage_idx + 1 == n_stages) {
             const int tap_bi = bounce[slot_idx].rx_tap_f32.ptr || bounce[slot_idx].rx_tap_f16.ptr ? slot_idx : 0;
+            const auto wait_prior_taps = [&](std::string& perr) -> bool {
+              if (muse_pp::PpChain::wait_taps(*shm_h, c->tap_stage_mask, slot_idx, in_edge_seq, coord_ok)) return true;
+              perr = "MuseGlimmerEngine: PP chained step canceled by another stage";
+              return false;
+            };
             if (prepop_tree && opts_.pp_tap_layers.empty()) {
               // Defer tap unpack + PCIe Gen3 x1 H2D until TreeVerify identifies the accepted path rows
               // (~25% of M), gathering accepted-only rows straight into df_tap_compact_buf_ (~4x less DMA).
@@ -21216,20 +21756,29 @@ class MuseGlimmerEngine {
                 io.deferred_ext_taps_f16 = shm_tap16;
                 io.deferred_rx_tap_scratch = direct_shm ? nullptr : bounce[tap_bi].rx_tap_f16.ptr;
               }
-            } else if (pp_need_f32_taps_) {
-              const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(w.edge_tap16(stage_idx - 1, slot_idx));
-              uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(bounce[tap_bi].rx_tap_f32.ptr);
-              const size_t n_el = rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim);
-              for (size_t i = 0u; i < n_el; ++i) {
-                dst_u32[i] = static_cast<uint32_t>(src_bf16[i]) << 16;
-              }
-              io.ext_taps_f16_pinned = nullptr;
-              io.ext_taps_f32_pinned = bounce[tap_bi].rx_tap_f32.ptr;
-            } else if (direct_shm) {
-              io.ext_taps_f16_pinned = w.edge_tap16(stage_idx - 1, slot_idx);
+              if (chained) io.load_ext_taps = wait_prior_taps;
             } else {
-              std::memcpy(bounce[tap_bi].rx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
-              io.ext_taps_f16_pinned = bounce[tap_bi].rx_tap_f16.ptr;
+              const auto stage_prior_taps = [&, wait_prior_taps, tap_bi](std::string& perr) -> bool {
+                if (chained && !wait_prior_taps(perr)) return false;
+                if (pp_need_f32_taps_) {
+                  const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(w.edge_tap16(stage_idx - 1, slot_idx));
+                  uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(bounce[tap_bi].rx_tap_f32.ptr);
+                  const size_t n_el = rows * static_cast<size_t>(pp_total_taps_) * static_cast<size_t>(arch_.dim);
+                  for (size_t i = 0u; i < n_el; ++i) {
+                    dst_u32[i] = static_cast<uint32_t>(src_bf16[i]) << 16;
+                  }
+                  io.ext_taps_f16_pinned = nullptr;
+                  io.ext_taps_f32_pinned = bounce[tap_bi].rx_tap_f32.ptr;
+                } else if (direct_shm) {
+                  io.ext_taps_f16_pinned = w.edge_tap16(stage_idx - 1, slot_idx);
+                } else {
+                  std::memcpy(bounce[tap_bi].rx_tap_f16.ptr, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
+                  io.ext_taps_f16_pinned = bounce[tap_bi].rx_tap_f16.ptr;
+                }
+                return true;
+              };
+              if (chained) io.load_ext_taps = stage_prior_taps;
+              else ok = stage_prior_taps(op_err);
             }
           }
         }
@@ -21253,10 +21802,25 @@ class MuseGlimmerEngine {
 #endif
           io.h_out_pinned = direct_shm ? static_cast<void*>(w.edge_h(stage_idx, slot_idx))
                                        : bounce[slot_idx].tx_h.ptr;
+          if (chained) {
+            io.push_h_rows = [&](int32_t r0, int32_t r1) {
+              if (!direct_shm) {
+                const size_t row_b = static_cast<size_t>(arch_.dim) * sizeof(float);
+                std::memcpy(w.edge_h(stage_idx, slot_idx) + static_cast<size_t>(r0) * row_b,
+                            static_cast<const uint8_t*>(bounce[slot_idx].tx_h.ptr) + static_cast<size_t>(r0) * row_b,
+                            static_cast<size_t>(r1 - r0) * row_b);
+              }
+              muse_pp::PpChain::publish_rows(*shm_h, stage_idx, slot_idx, out_edge_seq, static_cast<uint32_t>(r1));
+            };
+          }
           if (want_taps && !opts_.pp_tap_layers.empty()) {
             // Scatter stage-local taps straight into 2-byte edge tap SHM (FP16 or BF16).
-            void* dst16 = w.edge_tap16(stage_idx, slot_idx);
-            if (stage_idx > 0 && prior_has_taps) {
+            // A chained step writes each stage's own columns straight onto the last edge, so nothing is
+            // copied forward and nothing here waits for an earlier stage.
+            void* dst16 = w.edge_tap16(chained ? n_stages - 2 : stage_idx, slot_idx);
+            if (chained) {
+              // no forwarding
+            } else if (stage_idx > 0 && prior_has_taps) {
               std::memcpy(dst16, w.edge_tap16(stage_idx - 1, slot_idx), tap16_b);
             } else if (stage_idx > 0) {
               std::memset(dst16, 0, tap16_b);
@@ -21377,7 +21941,11 @@ class MuseGlimmerEngine {
               cuda_pipe.d2h_cv.notify_one();
             } else
 #endif
-            {
+            if (chained) {
+              if (want_taps && !opts_.pp_tap_layers.empty()) {
+                muse_pp::PpChain::publish_taps(*shm_h, stage_idx, slot_idx, out_edge_seq);
+              }
+            } else {
               if (!direct_shm) {
                 std::memcpy(w.edge_h(stage_idx, slot_idx), bounce[slot_idx].tx_h.ptr, h_bytes);
               }
@@ -21496,9 +22064,54 @@ class MuseGlimmerEngine {
         }
       } else if (op == muse_pp::PpIpcOpcode::SavePrefixSnapshot) {
         ok = save_prefix_snapshot_impl(
-            c->slot_id, c->int_arg0, c->u64_arg0, {}, 0u, /*enforce_budget=*/false, op_err);
+            c->slot_id, c->int_arg0, c->u64_arg0, {}, 0u, /*enforce_budget=*/false, op_err, /*opening=*/false, c->int_arg1, c->int_arg2);
       } else if (op == muse_pp::PpIpcOpcode::EvictPrefixSnapshot) {
         (void)evict_prefix_snapshot_by_id(c->u64_arg0);
+      } else if (op == muse_pp::PpIpcOpcode::SaveTurnMark) {
+        ok = save_stage_mark(c->slot_id, c->int_arg0, c->int_arg1, c->int_arg2, (c->flags & 1u) != 0u, op_err);
+        c->u64_arg0 = ok ? slots_[static_cast<size_t>(c->slot_id)].turn_mark->bytes : 0u;
+      } else if (op == muse_pp::PpIpcOpcode::PutBackTurnMark) {
+        const bool held = c->slot_id >= 0 && static_cast<size_t>(c->slot_id) < slots_.size();
+        const auto* m = held ? slots_[static_cast<size_t>(c->slot_id)].turn_mark.get() : nullptr;
+        if (m == nullptr || m->asked_rows != c->int_arg1 || c->int_arg0 <= m->swa_start || c->int_arg0 > m->asked_rows) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: this stage holds no such turn mark";
+        } else {
+          ok = put_back_mark(c->slot_id, *m, c->int_arg0, op_err);
+        }
+      } else if (op == muse_pp::PpIpcOpcode::HashPage) {
+        ok = c->slot_id >= 0 && static_cast<size_t>(c->slot_id) < slots_.size() && hash_rows(c->slot_id, c->meta.audit_hash, op_err);
+        if (ok) c->meta.audit_place_at = slots_[static_cast<size_t>(c->slot_id)].pos;
+      } else if (op == muse_pp::PpIpcOpcode::LayPagesBeside) {
+        const auto* alike = reinterpret_cast<const uint32_t*>(base + c->tokens_off);
+        const int32_t n = (c->slot_id >= 0 && static_cast<size_t>(c->slot_id) < slots_.size()) ? slots_[static_cast<size_t>(c->slot_id)].pos : 0;
+        std::vector<int32_t> words(static_cast<size_t>(n));  // not the words themselves, only alike where they are
+        for (size_t i = 1u; i < words.size(); ++i) {
+          const size_t at = i - 1u;
+          const bool same = at < c->n_tokens * 32u && (alike[at / 32u] >> (at % 32u) & 1u) != 0u;
+          words[i] = words[at] + (same ? 0 : 1);
+        }
+        MusePageAudit seen;
+        ok = lay_pages_beside(c->slot_id, c->int_arg0, words, seen, op_err);
+        if (c->int_arg1 != 0) {
+          for (const auto& l : seen.layers) {
+            std::fprintf(stderr, "[audit]     card %d, %s, layer %d: middle %.3f, most %.3f, %d of %d rows far off\n", stage_idx, l.part, l.layer,
+                         static_cast<double>(l.middle), static_cast<double>(l.most), l.far, l.rows);
+          }
+          std::fflush(stderr);
+        }
+        auto& m = c->meta;
+        m.audit_own = seen.own;
+        m.audit_stranger = seen.stranger;
+        m.audit_layer = seen.layer;
+        m.audit_place = seen.place;
+        m.audit_rows = seen.rows;
+        m.audit_place_own = seen.place_own;
+        m.audit_place_stranger = seen.place_stranger;
+        m.audit_place_at = seen.place_at;
+        std::memcpy(m.audit_part, seen.part, sizeof(m.audit_part));
+      } else if (op == muse_pp::PpIpcOpcode::DropTurnMark) {
+        if (c->slot_id >= 0 && static_cast<size_t>(c->slot_id) < slots_.size()) drop_mark(slots_[static_cast<size_t>(c->slot_id)].turn_mark);
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
       } else if (op == muse_pp::PpIpcOpcode::KernelProfile) {
         if (c->int_arg0 != 0) ze_->kprof_dump_and_reset(c->path_arg);
@@ -21796,6 +22409,10 @@ class MuseGlimmerEngine {
         op_err = "MuseGlimmerEngine: unknown PP IPC opcode";
       }
 
+      if (!ok && op == muse_pp::PpIpcOpcode::RunForward && (c->flags & muse_pp::pp_flag::kChainedStep) != 0u) {
+        muse_pp::PpChain::cancel(*shm_h);
+      }
+      last_op_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_op0).count();
       fill_pp_worker_meta(c->slot_id, c->meta);
       w.finish_cmd(seq, ok, op_err);
     }
@@ -21820,6 +22437,12 @@ class MuseGlimmerEngine {
     const uint16_t* deferred_ext_taps_f16 = nullptr;
     void* deferred_rx_tap_scratch = nullptr;
     bool copy_prev_taps = false;  // True for intermediate stages forwarding prior taps
+    // Chained step (hop_rows > 0): rows [r0, r1) are pulled into h_in_pinned as the peer sends them and
+    // pushed out of h_out_pinned as they arrive from the GPU; prior taps are awaited only where used.
+    int32_t hop_rows = 0;
+    std::function<bool(int32_t r0, int32_t r1, std::string& err)> pull_h_rows;
+    std::function<void(int32_t r0, int32_t r1)> push_h_rows;
+    std::function<bool(std::string& err)> load_ext_taps;
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     uint64_t cuda_async_h_in_dev_va = 0ull;
     catalyst_cuda::CUevent cuda_async_h_in_ready_ev = nullptr;
@@ -21918,8 +22541,11 @@ class MuseGlimmerEngine {
       }
     }
     const auto t_rf_h2d0 = std::chrono::steady_clock::now();
-    // Always ingest inter-stage PP activations/taps even when prepopulated_gpu_tree=true.
-    if (stage_io != nullptr) {
+    // Always ingest inter-stage PP activations/taps even when prepopulated_gpu_tree=true. A chained
+    // step ingests last, so this stage's own setup overlaps the time its peer is still computing.
+    const bool chained_step = stage_io != nullptr && stage_io->hop_rows > 0;
+    auto ingest_stage_input = [&]() -> bool {
+      if (stage_io == nullptr) return true;
       if (!opts_.pp_has_embed) {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
         if (stage_io->cuda_async_h_in_dev_va != 0ull) {
@@ -21945,9 +22571,17 @@ class MuseGlimmerEngine {
             err = "MuseGlimmerEngine: non-initial PP stage missing h_in_pinned";
             return false;
           }
-          if (!pp_copy_h2d(scratch_buf_.va + sc_.h_off, stage_io->h_in_pinned,
-                           static_cast<size_t>(M) * static_cast<size_t>(D) * sizeof(float), err)) {
-            return false;
+          const size_t row_b = static_cast<size_t>(D) * sizeof(float);
+          const int32_t piece = chained_step ? stage_io->hop_rows : M;
+          for (int32_t r0 = 0; r0 < M; r0 += piece) {
+            const int32_t r1 = std::min(M, r0 + piece);
+            if (chained_step && !stage_io->pull_h_rows(r0, r1, err)) return false;
+            const size_t off = static_cast<size_t>(r0) * row_b;
+            if (!pp_copy_h2d(scratch_buf_.va + sc_.h_off + off,
+                             static_cast<const uint8_t*>(stage_io->h_in_pinned) + off,
+                             static_cast<size_t>(r1 - r0) * row_b, err)) {
+              return false;
+            }
           }
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
           if (stage_io->on_sync_h2d_done) stage_io->on_sync_h2d_done();
@@ -21956,6 +22590,9 @@ class MuseGlimmerEngine {
       }
       if (capture_df) {
         const size_t total_taps = static_cast<size_t>(df_cfg_.target_layer_ids.size());
+        const bool taps_after_verify =
+            stage_io->deferred_ext_taps_bf16 != nullptr || stage_io->deferred_ext_taps_f16 != nullptr;
+        if (stage_io->load_ext_taps && !taps_after_verify && !stage_io->load_ext_taps(err)) return false;
         if (stage_io->ext_taps_f16_pinned != nullptr) {
           const size_t bytes16 = static_cast<size_t>(M) * total_taps * static_cast<size_t>(D) * sizeof(uint16_t);
           if (!pp_copy_h2d(df_tap_buf_.va + df_sc_.tap_f16_off, stage_io->ext_taps_f16_pinned, bytes16, err)) {
@@ -21969,7 +22606,9 @@ class MuseGlimmerEngine {
           }
         }
       }
-    }
+      return true;
+    };
+    if (!chained_step && !ingest_stage_input()) return false;
 
     uint64_t slot_k_base_va = 0, slot_v_base_va = 0, slot_pos_va = 0, slot_end_va = 0;
     int32_t max_batch_pos = pos0 + M - 1;
@@ -22034,16 +22673,18 @@ class MuseGlimmerEngine {
     // On Catalyst-ZE, short warm-prefix tails (M=5..64, pos0>=2048) severely under-fill
     // the 24 Xe2 cores on FA2-W8 (4 WGs) or re-read 32k KV M times on flash_split_tree;
     // routing them to Split-K shared-KV tree attention shares 1 KV read per 8 Q-rows
-    // across 8..16 KV splits (16..64 WGs).
-    const bool ze_short_warm_tail =
-#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
-        (!is_batched && is_linear && M >= 5 && M <= 64 && pos0 >= 2048 &&
+    // across 8..16 KV splits (16..64 WGs). A CUDA card with many SMs starves the same way: the 32-row pieces of a read
+    // that rides in the decode ring launch 8 groups on 38 SMs, 2.6 ms a full layer against 0.65 on the tree path. There it
+    // is off until measured (tail=1 in the switch file).
+    const bool short_warm_tail =
+#if (defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE) || (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
+        (short_reads_on_tree_path() && !is_batched && is_linear && M >= 5 && M <= 64 && pos0 >= 2048 &&
          use_wmma_attn && shared_tree_kernels_ok);
 #else
         false;
 #endif
     bool is_prefill_fa2 =
-        (!is_batched && is_linear && M > 16 && use_wmma_attn && !ze_short_warm_tail);
+        (!is_batched && is_linear && M > 16 && use_wmma_attn && !short_warm_tail);
     const bool has_tree64 = (tree_plan64 != nullptr) || prepopulated_gpu_tree;
     bool batched_bidir_shared_ok = false;
     if (is_batched_bidir && M >= 8 && M <= kMaxTreeGraphTokens) {
@@ -22063,7 +22704,7 @@ class MuseGlimmerEngine {
     }
     const bool use_shared_tree64 =
         shared_tree_kernels_ok &&
-        (mode == ForwardMode::TreeVerify || mode == ForwardMode::SoloSpecDraft || ze_short_warm_tail) &&
+        (mode == ForwardMode::TreeVerify || mode == ForwardMode::SoloSpecDraft || short_warm_tail) &&
         M >= 2 && M <= kMaxTreeGraphTokens &&
         use_wmma_attn && !is_prefill_fa2 &&
         (!is_batched ||
@@ -22087,7 +22728,7 @@ class MuseGlimmerEngine {
         is_batched && mode == ForwardMode::Standard && M <= kMaxTreeGraphTokens;
     const bool use_graph_meta =
         (M <= kMaxGraphTokens || has_tree64 || is_batched_bidir || batched_standard_64 ||
-         ze_short_warm_tail) &&
+         short_warm_tail) &&
         !is_prefill_fa2;
     const bool prefill_compact_capable =
         opts_.loop_prefill_compact && !is_batched &&
@@ -22173,8 +22814,11 @@ class MuseGlimmerEngine {
          fused_verify->per_stream_rows > 0)
             ? fused_verify->per_stream_rows
             : M;
+    refresh_pp_switches();
     int32_t full_tree_n_splits =
-        use_shared_tree64
+        (use_shared_tree64 && full_tree_splits_override_ > 0)
+            ? std::max(n_splits_launch, std::min(full_tree_splits_override_, kFlashVerifySplitSlots / M))
+        : use_shared_tree64
             ? muse_tree::compute_full_tree_verify_n_splits(muse_tree::FullTreeSplitParams{
                   .M = M,
                   .stream_rows = full_tree_stream_rows,
@@ -22264,7 +22908,7 @@ class MuseGlimmerEngine {
         for (int32_t m = 0; m < M; ++m) {
           gm.rope_pos[m] = pos0 + m;
           gm.kv_write_pos[m] = pos0 + m;
-          if (ze_short_warm_tail) {
+          if (short_warm_tail) {
             gm.ancestry_mask64[m] = (m < 63) ? ((1ull << (m + 1)) - 1ull) : ~0ull;
           }
         }
@@ -22327,7 +22971,7 @@ class MuseGlimmerEngine {
     const uint64_t dev_mask_va =
         (mode == ForwardMode::TreeVerify) ? gm_va(offsetof(GraphMetaHost, ancestry_mask)) : slot_end_va;
     const uint64_t dev_mask64_va =
-        (mode == ForwardMode::TreeVerify || ze_short_warm_tail)
+        (mode == ForwardMode::TreeVerify || short_warm_tail)
             ? gm_va(offsetof(GraphMetaHost, ancestry_mask64))
             : 0ull;
     const uint64_t dev_rbp_va =
@@ -22465,6 +23109,7 @@ class MuseGlimmerEngine {
       }
     }
 
+    if (chained_step && !ingest_stage_input()) return false;
     const auto t_rf_gpu0 = std::chrono::steady_clock::now();
     last_rf_h2d_ms_ = std::chrono::duration<double, std::milli>(t_rf_gpu0 - t_rf_h2d0).count();
     // Check Graph Cache hit when eligible
@@ -23020,7 +23665,7 @@ class MuseGlimmerEngine {
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
         return fitq2_native_iu4_ready() &&
                (mode == ForwardMode::Standard) &&
-               (M >= 64) && ((K_dim % 128) == 0) && !has_lora &&
+               (M >= fitq2_iu4_from_) && ((K_dim % 128) == 0) && !has_lora &&
                !is_loop_protected_iu4_layer(layer_idx);
 #elif defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
         return fitq2_native_iu4_ready() &&
@@ -23914,7 +24559,7 @@ class MuseGlimmerEngine {
       const uint64_t slot_v_base_va_full = slot_v_base_va;
       const bool can_loop_prefill_compact =
           use_loop_early_exit && prefill_compact_capable &&
-          split_g == nullptr && M_full >= 64;
+          split_g == nullptr && M_full >= loop_sort_from_;
       bool loop_compacted = false;
       int32_t compact_orig_slot = 0;
       uint64_t compact_orig_idx_va = loop_compact_idx_buf_.va;
@@ -26366,6 +27011,12 @@ class MuseGlimmerEngine {
             const uint16_t fused_prep_bx = 256u;
             const uint16_t fused_mlp_bx = f_bx;
 #endif
+            uint32_t fused_gx = static_cast<uint32_t>(mlp_H_pad / 128);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+            if (fk == k_iu4_m128 && fm_tile == 128) {
+              fused_gx = muse_fitq2::grid_with_leftovers(mlp_H_pad / 128, (M + 127) / 128, gpu_compute_units());
+            }
+#endif
             const bool mlp_preq_ok = fitq2_mlp_ready && (fitq2_mlp_is_s4 == use_mlp_iu4);
             if ((!mlp_preq_ok &&
                  !emit(use_mlp_iu4 ? k_.fitq2_prep_x_s4 : k_.fitq2_prep_x,
@@ -26381,7 +27032,7 @@ class MuseGlimmerEngine {
                          if (use_mlp_iu4) ok = ok && kp.push<float>(iu4_clip, err);
                          return ok;
                        })) ||
-                !emit(fk, static_cast<uint32_t>(mlp_H_pad / 128),
+                !emit(fk, fused_gx,
                       static_cast<uint32_t>((M + fm_tile - 1) / fm_tile), 1, fused_mlp_bx, 1, 1,
                       [&](GpuArgPacker& kp) {
                         bool ok = kp.push_ptr(dl.mixa_ffn_gate.va, err) &&
@@ -27469,6 +28120,7 @@ class MuseGlimmerEngine {
     }
 
   readback_outputs:
+    if (pp_step_prof_every() > 0 && !gpu_sync_stream(err)) return false;  // split GPU time from the hop
     const auto t_rf_d2h0 = std::chrono::steady_clock::now();
     last_rf_gpu_ms_ = std::chrono::duration<double, std::milli>(t_rf_d2h0 - t_rf_gpu0).count();
     if (!opts_.pp_has_lm_head) {
@@ -27508,10 +28160,18 @@ class MuseGlimmerEngine {
           err = "MuseGlimmerEngine: non-final PP stage missing h_out_pinned";
           return false;
         }
-        if (!pp_copy_d2h(stage_io->h_out_pinned, scratch_buf_.va + sc_.h_off,
-                         static_cast<size_t>(M) * static_cast<size_t>(D) * sizeof(float), err)) {
-          return false;
+        const size_t row_b = static_cast<size_t>(D) * sizeof(float);
+        const int32_t piece = chained_step ? stage_io->hop_rows : M;
+        for (int32_t r0 = 0; r0 < M; r0 += piece) {
+          const int32_t r1 = std::min(M, r0 + piece);
+          const size_t off = static_cast<size_t>(r0) * row_b;
+          if (!pp_copy_d2h(static_cast<uint8_t*>(stage_io->h_out_pinned) + off, scratch_buf_.va + sc_.h_off + off,
+                           static_cast<size_t>(r1 - r0) * row_b, err)) {
+            return false;
+          }
+          if (chained_step) stage_io->push_h_rows(r0, r1);
         }
+        const auto t_rf_tap0 = std::chrono::steady_clock::now();
         if (capture_pp_tap && stage_io->taps_f16_out_pinned != nullptr) {
           const int32_t k_local = static_cast<int32_t>(opts_.pp_tap_layers.size());
           const size_t local_elems = static_cast<size_t>(M) * static_cast<size_t>(k_local) * static_cast<size_t>(D);
@@ -27536,8 +28196,9 @@ class MuseGlimmerEngine {
               static_cast<uint16_t*>(stage_io->taps_f16_out_pinned),
               M, D, opts_.pp_total_taps, opts_.pp_tap_global_indices);
         }
-        last_rf_d2h_ms_ = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_rf_d2h0).count();
+        last_rf_d2h_ms_ = std::chrono::duration<double, std::milli>(t_rf_tap0 - t_rf_d2h0).count();
+        last_rf_tap_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_rf_tap0).count();
         out_argmax.clear();
       }
     } else if (fused_verify != nullptr && fused_verify->out_batch_summaries != nullptr &&
@@ -28863,6 +29524,169 @@ class MuseGlimmerEngine {
     return true;
   }
 
+  // ANNUL_PP_SWITCH_FILE holds words like "chain=0 ride=1 groups=5 ratio=0 wait=2 graphs=0 kprof=1 lmhead=0 iu4=0 dfattn=0 tree=-1,1.5,1,0.003" and is re-read at most every
+  // 50 ms, so one running server can alternate paths and both are measured on the same warm cache. Stage
+  // workers read it too, for `splits`, and close their kernel-timing report whenever the words change.
+  void refresh_pp_switches() {
+    static const char* path = std::getenv("ANNUL_PP_SWITCH_FILE");
+    if (path == nullptr || *path == '\0') return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - pp_switch_read_at_ <= std::chrono::milliseconds(50)) return;
+    pp_switch_read_at_ = now;
+    std::ifstream f(path);
+    std::string line;
+    if (!std::getline(f, line) || line == pp_switch_words_) return;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    if (cuda_) cuda_->kprof_dump_and_reset(pp_switch_words_.empty() ? "before the first switch" : pp_switch_words_);
+#endif
+    pp_switch_words_ = line;
+    std::istringstream words(line);
+    std::string word;
+    while (words >> word) {
+      const auto number = [&](size_t skip) { return std::atoi(word.c_str() + skip); };
+      if (word.starts_with("chain=")) opts_.pp_chain_step = number(6) != 0;
+      if (word.starts_with("ride=")) {  // 0 off, 1 on, more: the longest read that rides
+        opts_.pp_ride_reads = number(5) != 0;
+        if (number(5) > 1) opts_.pp_ring_read_words = number(5);
+      }
+      if (word.starts_with("rest=")) opts_.pp_ring_guests = number(5) != 0;
+      if (word.starts_with("audit=")) page_audits_asked_ = number(6);
+      if (word.starts_with("lsort=")) loop_sort_from_ = std::max(64, number(6));
+      if (word.starts_with("iu4from=")) fitq2_iu4_from_ = std::max(64, number(8));
+      if (word.starts_with("trace=")) pp_ring_trace_ms_ = number(6);
+      if (word.starts_with("travel=")) opts_.pp_ring_travel = number(7) != 0;
+      if (word.starts_with("narrow=")) narrow_kernels_ = number(7) != 0;
+      if (word.starts_with("hop=")) opts_.pp_hop_pieces = std::clamp(number(4), 1, 16);
+      if (word.starts_with("lone=")) pp_lone_nodes_ = std::clamp(number(5), 0, muse_tree::kMuseMaxTreeNodes);
+      if (word.starts_with("nodes=")) opts_.pp_ring_nodes = std::clamp(number(6), 0, muse_tree::kMuseMaxTreeNodes);
+      if (word.starts_with("pass=")) opts_.pp_ring_overtake = number(5) != 0;
+      if (word.starts_with("stride=")) cold_read_steps_ = std::clamp(number(7), 0, 64);
+      if (word.starts_with("order=")) opts_.pp_ring_read_order = std::clamp(number(6), 0, 1);
+      if (word.starts_with("share=")) opts_.pp_ring_read_share = std::clamp(number(6), 0, 4096);
+      if (word.starts_with("piece=")) opts_.pp_ring_piece_rows = std::clamp(number(6), 0, 512);
+      if (word.starts_with("tree=")) {  // spine depth, sigma, top_p, min_p of the draft tree, as their flags take them
+        int32_t spine = 0;
+        float sigma = 0.0f, top_p = 0.0f, min_p = 0.0f;
+        if (std::sscanf(word.c_str() + 5, "%d,%f,%f,%f", &spine, &sigma, &top_p, &min_p) == 4 && spine >= -1 &&
+            spine <= muse_tree::kMuseMaxDFlashDraftSteps && sigma >= 0.1f && sigma <= 10.0f && top_p <= 1.0f && top_p != 0.0f && min_p < 1.0f) {
+          opts_.tree_spine_depth = spine;
+          opts_.dflash_tree_sigma = sigma;
+          opts_.dflash_tree_top_p = top_p;
+          opts_.dflash_tree_min_p = min_p;
+        } else {
+          std::fprintf(stderr, "[annul_muse] switch file: %s is not a tree\n", word.c_str());
+        }
+      }
+      if (word.starts_with("marks=")) opts_.pp_turn_marks = std::clamp(number(6), 0, 2);
+      if (word.starts_with("hostemb=")) pp_host_embed_on_ = number(8) != 0;
+      if (word.starts_with("ratio=")) opts_.pp_ring_reads_per_tree = std::clamp(number(6), -64, 64);
+      if (word.starts_with("groups=")) opts_.pp_ring_groups = std::clamp(number(7), muse_pp::kPpRingGroupsFit, muse_pp::kMaxPpTreeCohorts);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      if (word.starts_with("graphs=")) opts_.use_graphs = number(7) != 0;
+      // Recorded steps hold the kernels they were recorded with, so a change of kernel drops them.
+      const auto change = [&](bool& now_on, bool want) {
+        if (!cuda_ || now_on == want) return;
+        now_on = want;
+        std::string werr;
+        if (gpu_wait_idle(werr)) clear_graph_cache();
+      };
+      if (word.starts_with("lmhead=")) change(lm_head_regb_, number(7) != 0);
+      if (word.starts_with("iu4=")) change(prefill_iu4_paused_, number(4) == 0);
+      if (word.starts_with("tail=")) { bool on = short_reads_on_tree_path(); change(on, number(5) != 0); opts_.pp_short_reads = on ? 1 : 0; }
+      if (word.starts_with("dfattn=")) change(df_attn_packed_, number(7) != 0);
+      if (word.starts_with("kprof=") && cuda_) cuda_->set_kprof_paused(number(6) == 0);
+      if (word.starts_with("wait=") && cuda_ && !cuda_->set_host_wait(number(5))) {
+        std::fprintf(stderr, "[annul_muse] this driver cannot change how a worker waits for its card\n");
+      }
+#endif
+      if (word.starts_with("splits=")) full_tree_splits_override_ = std::clamp(number(7), 0, kMuseVerifyKvSplits);
+    }
+  }
+
+  // ANNUL_PP_STEP_PROF=N prints the average budget of a lone pipeline step every N steps.
+  [[nodiscard]] static int32_t pp_step_prof_every() noexcept {
+    static const int32_t n = []() {
+      const char* v = std::getenv("ANNUL_PP_STEP_PROF");
+      return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+    }();
+    return n;
+  }
+
+  // Cards that wait for one another say so once: after two minutes of common work, if another split of the layers would take
+  // a tenth off the busiest card. Weights cannot move while a seat serves, so this is for its next start.
+  std::vector<double> pp_busy_ms_;
+  bool pp_balance_said_ = false;
+  template <typename StageProfs>
+  void note_pp_balance(const StageProfs& stages) {
+    if (pp_balance_said_ || opts_.pp_layers.size() != stages.size()) return;
+    pp_busy_ms_.resize(stages.size(), 0.0);
+    double all = 0.0;
+    for (size_t si = 0; si < stages.size(); ++si) {
+      const auto& p = stages[si];
+      all += pp_busy_ms_[si] += p.fwd_rpc_ms + p.compact_ms + p.embed_ms + p.draft_rpc_ms + p.read_ms;
+    }
+    if (all < 120000.0 * static_cast<double>(stages.size()) * 0.5) return;
+    if (!opts_.loop_sidecar_path.empty() && opts_.loop_sidecar_path != "off") return;  // its layers have a price of their own
+    pp_balance_said_ = true;
+    const auto asked = muse_pp::pp_split_by_work(opts_.pp_layers, pp_busy_ms_);
+    if (!asked || asked->busiest_then > 0.9) return;
+    std::string split;
+    for (const int32_t n : asked->layers) split += (split.empty() ? "" : ",") + std::to_string(n);
+    std::fprintf(stderr, "[annul_muse] the cards do not share the work evenly: --pp-layers %s would take %.0f%% off the busiest one\n",
+                 split.c_str(), 100.0 * (1.0 - asked->busiest_then));
+    std::fflush(stderr);
+  }
+
+
+  // How many tokens a step landed, counted by length: how deep drafts hold says what a longer or a second one could bring.
+  std::array<int32_t, 17> pp_step_keeps_{};
+  void note_pp_step_keep(int32_t keep) {
+    auto& p = pp_step_keeps_;
+    ++p[static_cast<size_t>(std::clamp<int32_t>(keep, 1, static_cast<int32_t>(p.size())) - 1)];
+    if (std::accumulate(p.begin(), p.end(), 0) < pp_step_prof_every()) return;
+    std::fprintf(stderr, "[pp_step_keeps]");
+    for (const int32_t n : p) std::fprintf(stderr, " %d", n);
+    std::fprintf(stderr, "\n");
+    p.fill(0);
+  }
+
+  void note_pp_step_prof(
+      bool chain, int32_t ctx_len,
+      std::chrono::steady_clock::time_point t_step0, std::chrono::steady_clock::time_point t_draft0,
+      std::chrono::steady_clock::time_point t_fwd0, std::chrono::steady_clock::time_point t_fwd1,
+      double draft_gpu_ms, const std::vector<muse_pp::PpWorkerMeta>& meta) {
+    auto& p = pp_step_prof_;
+    const size_t n_stages = meta.size();
+    if (p.n > 0 && (p.chain != chain || p.stage.size() != n_stages)) p = PpStepProf{};
+    p.chain = chain;
+    p.stage.resize(n_stages);
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    p.embed += ms(t_step0, t_draft0);
+    p.draft += ms(t_draft0, t_fwd0);
+    p.draft_gpu += draft_gpu_ms;
+    p.forward += ms(t_fwd0, t_fwd1);
+    p.compact += ms(t_fwd1, std::chrono::steady_clock::now());
+    for (size_t si = 0; si < n_stages; ++si) {
+      auto& d = p.stage[si];
+      const auto& m = meta[si];
+      d[0] += m.prof_op_ms; d[1] += m.prof_wait_ms; d[2] += m.prof_h2d_ms - m.prof_wait_ms;
+      d[3] += m.prof_gpu_ms; d[4] += m.prof_d2h_ms; d[5] += m.prof_tap_ms; d[6] += m.prof_sub1_ms;
+    }
+    if (++p.n < pp_step_prof_every()) return;
+    const double n = static_cast<double>(p.n);
+    std::fprintf(stderr,
+                 "[pp_step_prof] chain=%d ctx=%d steps=%d embed=%.2f draft=%.2f(gpu=%.2f) forward=%.2f compact=%.2f total=%.2f ms\n",
+                 chain ? 1 : 0, ctx_len, p.n, p.embed / n, p.draft / n, p.draft_gpu / n, p.forward / n, p.compact / n,
+                 (p.embed + p.draft + p.forward + p.compact) / n);
+    for (size_t si = 0; si < n_stages; ++si) {
+      const auto& d = p.stage[si];
+      std::fprintf(stderr, "  s%zu op=%.2f wait=%.2f in=%.2f gpu=%.2f out=%.2f taps=%.2f commit=%.2f\n", si,
+                   d[0] / n, d[1] / n, d[2] / n, d[3] / n, d[4] / n, d[5] / n, d[6] / n);
+    }
+    std::fflush(stderr);
+    p = PpStepProf{};
+  }
+
   bool dflash2_tree_decode_batch_pp(
       std::span<const DFlash2TreeBatchReq> reqs,
       const muse_tree::MuseTreeVerifySampling& sampling,
@@ -28871,6 +29695,7 @@ class MuseGlimmerEngine {
     static_assert(std::is_trivially_copyable_v<muse_tree::MuseTreeVerifySampling>);
     static_assert(std::is_trivially_copyable_v<muse_tree::MuseTreeVerifySummary>);
     static_assert(std::is_trivially_copyable_v<GraphMetaHost>);
+    const auto t_step0 = std::chrono::steady_clock::now();
     const int32_t C = static_cast<int32_t>(reqs.size());
     if (C <= 0 || C > muse_pp::kMaxPpTreeStreams) {
       err = "MuseGlimmerEngine: PP dflash2_tree_decode_batch requires 1 <= C <= " +
@@ -28902,7 +29727,7 @@ class MuseGlimmerEngine {
       if (!dflash2_may_draft(r.slot_id, err)) return false;
       batch_tids.push_back(r.anchor_tok);
       req_wire[b] = muse_pp::PpTreeBatchReqWire{
-          r.slot_id, r.anchor_tok, r.max_nodes, r.max_accept, r.gumbel_seed};
+          r.slot_id, r.anchor_tok, (C == 1 && pp_lone_nodes_ > 0) ? std::min(r.max_nodes, pp_lone_nodes_) : r.max_nodes, r.max_accept, r.gumbel_seed};
     }
     if (need_mask_emb) batch_tids.push_back(pp_df_cfg_.mask_token_id);
     // Batch all C anchor (+ optional mask) embedding lookups into a single Stage 0 RPC.
@@ -28922,6 +29747,7 @@ class MuseGlimmerEngine {
     tc->flags = 0u;
     tc->n_draft_emb_rows = static_cast<uint32_t>(C + 1);
     tc->slot_id = (C == 1) ? reqs[0].slot_id : -1;
+    const auto t_draft0 = std::chrono::steady_clock::now();
     if (!pp_ipc_call_and_sync(tail_si, muse_pp::PpIpcOpcode::DFlash2TreeDraft, err)) return false;
 
     const int32_t V_b = tc->meta.tree_per_stream_rows;
@@ -28941,7 +29767,17 @@ class MuseGlimmerEngine {
     const uint8_t* tail_meta_ptr = tbase + tc->tree_meta_off;
     const uint8_t* tail_toks_ptr = tbase + tc->tokens_off;
 
-    // Run TreeVerify sequentially across stages 0 -> 1 -> ... -> N-1 with shared tree metadata.
+    // TreeVerify runs stage 0 -> 1 -> ... -> N-1 with shared tree metadata. Chained: every stage gets the
+    // step now and waits only for its peer's rows. Otherwise: one coordinator round trip per stage.
+    const auto t_fwd0 = std::chrono::steady_clock::now();
+    refresh_pp_switches();
+    const bool chain = opts_.pp_chain_step;
+    const uint32_t chain_seq = chain ? muse_pp::PpChain::begin(*pp_ipc_->header()) : 0u;
+    const int32_t pieces = std::clamp<int32_t>(opts_.pp_hop_pieces, 1, std::max(1, total_M));
+    uint32_t tap_stage_mask = 0u;
+    for (int32_t p = 0; p + 1 < n_stages; ++p) {
+      if (!pp_specs_[static_cast<size_t>(p)].tap_layers.empty()) tap_stage_mask |= 1u << static_cast<uint32_t>(p);
+    }
     for (int32_t si = 0; si < n_stages; ++si) {
       auto* c = pp_ipc_->ctrl(si);
       uint8_t* sbase = pp_ipc_->slice_base(si);
@@ -28955,13 +29791,13 @@ class MuseGlimmerEngine {
       c->n_batch_slots = static_cast<uint32_t>(batch_slots.size());
       c->n_tree_reqs = static_cast<uint32_t>(C);
       c->tree_cohort_idx = 0;
-      c->flags = muse_pp::pp_flag::kWantTaps | muse_pp::pp_flag::kPrepopulatedTreeMeta;
-      for (int32_t p = 0; p < si; ++p) {
-        if (!pp_specs_[static_cast<size_t>(p)].tap_layers.empty()) {
-          c->flags |= muse_pp::pp_flag::kPriorHasTaps;
-          break;
-        }
-      }
+      c->flags = muse_pp::pp_flag::kWantTaps | muse_pp::pp_flag::kPrepopulatedTreeMeta |
+                 (chain ? muse_pp::pp_flag::kChainedStep : 0u);
+      if ((tap_stage_mask & ((1u << static_cast<uint32_t>(si)) - 1u)) != 0u) c->flags |= muse_pp::pp_flag::kPriorHasTaps;
+      c->in_edge_seq = (chain && si > 0) ? chain_seq : 0u;
+      c->out_edge_seq = (chain && si + 1 < n_stages) ? chain_seq : 0u;
+      c->hop_rows = static_cast<uint32_t>((total_M + pieces - 1) / pieces);
+      c->tap_stage_mask = tap_stage_mask;
       if (si + 1 < n_stages) {
         std::memcpy(sbase + c->tree_meta_off, tail_meta_ptr, sizeof(GraphMetaHost));
         std::memcpy(sbase + c->tokens_off, tail_toks_ptr,
@@ -28976,13 +29812,27 @@ class MuseGlimmerEngine {
         c->meta.tree_max_seq = max_seq;
         c->meta.tree_n_splits = n_splits;
       }
-      if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RunForward, err)) {
+      if (!chain && !pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RunForward, err)) {
         if (si > 0) {
           for (const auto& r : reqs) reset_slot(r.slot_id);
         }
         return false;
       }
     }
+    if (chain) {
+      std::vector<int32_t> all_stages(static_cast<size_t>(n_stages));
+      std::iota(all_stages.begin(), all_stages.end(), 0);
+      const bool ok = pp_ipc_call_parallel_and_sync(all_stages, muse_pp::PpIpcOpcode::RunForward, err, /*chained=*/true);
+      for (int32_t si = 0; si < n_stages; ++si) {
+        pp_ipc_->ctrl(si)->in_edge_seq = 0u;
+        pp_ipc_->ctrl(si)->out_edge_seq = 0u;
+      }
+      if (!ok) {
+        for (const auto& r : reqs) reset_slot(r.slot_id);
+        return false;
+      }
+    }
+    const auto t_fwd1 = std::chrono::steady_clock::now();
 
     // Read compact payload & summaries from Stage N-1 and broadcast KV compact to Stages 0..N-2.
     muse_pp::PpTreeCompactPayload cp{};
@@ -29003,12 +29853,16 @@ class MuseGlimmerEngine {
         c->flags = 0u;
         c->n_tokens = 0u;
       }
+      const std::vector<muse_pp::PpWorkerMeta> fwd_meta =
+          (pp_step_prof_every() > 0) ? pp_worker_meta_ : std::vector<muse_pp::PpWorkerMeta>{};
       if (!pp_ipc_call_parallel_and_sync(compact_stages, muse_pp::PpIpcOpcode::KvTreeCompact64, err)) {
         for (const auto& r : reqs) reset_slot(r.slot_id);
         return false;
       }
+      if (!fwd_meta.empty()) note_pp_step_prof(chain, max_seq, t_step0, t_draft0, t_fwd0, t_fwd1, d_ms, fwd_meta);
     }
 
+    outs.assign(static_cast<size_t>(C), {});
     const auto now = std::chrono::steady_clock::now();
     for (int32_t b = 0; b < C; ++b) {
       const auto& r = reqs[static_cast<size_t>(b)];
@@ -29035,8 +29889,32 @@ class MuseGlimmerEngine {
       const int32_t ns = std::clamp<int32_t>(sum.n_sampled, 1, V_b);
       o.committed_tokens.assign(sum.emitted_tokens, sum.emitted_tokens + ns);
       o.next_anchor = o.committed_tokens.back();
+      if (pp_step_prof_every() > 0) note_pp_step_keep(keep);
     }
     return true;
+  }
+
+  // One stage's share of one read piece, as an ordinary prefill microbatch.
+  // Which rows a visit takes in, which it hands on, and which are fetched meanwhile for the visit after it. All 0: one
+  // after the other.
+  struct PpEdgeSeqs {
+    uint32_t in = 0u, out = 0u, next = 0u, next_rows = 0u;
+    int next_buf = 0;
+  };
+  bool run_ring_read_piece(size_t si, int slot_idx, PpRingRead& rd, size_t piece, std::string& err, const PpEdgeSeqs& seqs) {
+    const auto& pc = rd.pieces[piece];
+    PpPipelineJob jb{};
+    jb.tokens = pc.tokens;
+    jb.single_slot_id = rd.slot_id;
+    jb.n_logit_rows = pc.last ? 1 : 0;
+    jb.out_argmax = pc.last ? &rd.last_argmax : nullptr;
+    jb.out_logits = pc.last ? rd.out_last_logits : nullptr;
+    jb.discard_taps = pc.discard_taps;
+    jb.skipped = pc.skipped;
+    jb.commit_df_taps = has_dflash2();
+    jb.taps_mode = pc.discard_taps ? DFlashTaps::DiscardOverwritten : DFlashTaps::Default;
+    jb.exact_lm_head = rd.exact_lm_head;
+    return run_pp_stage_step(si, slot_idx, jb, err, seqs.in, seqs.out, seqs.next, seqs.next_rows, seqs.in != 0u || seqs.out != 0u, seqs.next_buf);
   }
 
   bool run_pp_dflash2_cohort_ring_gpu(
@@ -29046,8 +29924,12 @@ class MuseGlimmerEngine {
       int32_t verify_bucket,
       const PpDFlash2RingCompleteFn& complete_fn,
       int64_t& out_total_tokens,
-      std::string& err) {
+      std::string& err,
+      std::span<PpRingRead> first_reads,
+      const PpRingGuests* guests) {
     out_total_tokens = 0;
+    std::vector<PpRingRead*> reads;  // grows only at a rest
+    for (auto& rd : first_reads) reads.push_back(&rd);
     const int32_t B = static_cast<int32_t>(all_reqs.size());
     if (B <= 0 || max_rounds <= 0 || !complete_fn) {
       err = "MuseGlimmerEngine: invalid run_pp_dflash2_cohort_ring arguments";
@@ -29065,18 +29947,15 @@ class MuseGlimmerEngine {
     const int32_t n_stages = pp_ipc_->n_stages();
     const int32_t raw_bucket =
         muse_tree::clamp_verify_bucket_to_batch(verify_bucket, opts_.max_batch);
-    const int32_t eff_verify_bucket = muse_pp::effective_pp_dflash2_verify_bucket(
-        B, n_stages, raw_bucket, opts_.dflash_draft_block);
-    const int32_t target_cohorts =
-        muse_pp::target_pp_dflash2_ring_cohorts(B, n_stages, eff_verify_bucket);
-    const auto plan = muse_pp::plan_pp_dflash2_cohorts(
-        B, target_cohorts, min_max_nodes, eff_verify_bucket, muse_pp::kMaxPpTreeStreams);
+    const auto plan = muse_pp::plan_pp_dflash2_ring(
+        B, n_stages, min_max_nodes, raw_bucket, opts_.dflash_draft_block, opts_.pp_ring_groups,
+        muse_pp::kMaxPpTreeStreams);
     if (plan.cohorts.empty() || plan.per_stream_nodes < 2) {
       err = "MuseGlimmerEngine: unable to plan PP DFlash-2 cohorts";
       return false;
     }
     const size_t K = plan.cohorts.size();
-    if (K == 1u || n_stages < 2) {
+    if ((K == 1u && reads.empty() && !guests) || n_stages < 2) {
       std::vector<DFlash2TreeBatchReq> cur(all_reqs.begin(), all_reqs.end());
       for (int32_t rd = 0; rd < max_rounds; ++rd) {
         std::vector<DFlash2TreeStepResult> outs;
@@ -29103,6 +29982,10 @@ class MuseGlimmerEngine {
     auto* tc_init = pp_ipc_->ctrl(tail_si);
     const size_t max_emb_bytes =
         static_cast<size_t>(plan.max_cohort_streams + 1) * static_cast<size_t>(D) * sizeof(float);
+    // Newcomers may fill a group up to this many callers.
+    const int32_t most_in_group = std::clamp<int32_t>(
+        static_cast<int32_t>(tc_init->draft_emb_cap_bytes / (static_cast<size_t>(D) * sizeof(float))) - 1, plan.max_cohort_streams,
+        std::max<int32_t>(8, plan.max_cohort_streams));
     if (max_emb_bytes > tc_init->draft_emb_cap_bytes) {
       err = "MuseGlimmerEngine: PP tree draft anchor embed buffer too small for cohort";
       return false;
@@ -29111,12 +29994,18 @@ class MuseGlimmerEngine {
     struct PpTreeTicket {
       size_t ci = 0u;
       int32_t round = 0;
-      int slot_idx = 0;
+      int32_t read = -1;  // >= 0: piece `piece` of reads[read], not a tree
+      int32_t piece = 0;
+      uint64_t order = 0u;  // its place among all
+      uint64_t visit = 0u;  // its place among its kind, in the order card 1 sent them; every card keeps that order
+      [[nodiscard]] size_t kind() const noexcept { return read >= 0 ? 1u : 0u; }
+      [[nodiscard]] int buf() const noexcept { return static_cast<int>(kind() * 2u + (visit & 1u)); }
     };
     struct PpTreeEdge {
       std::mutex mu;
       std::condition_variable cv;
-      std::deque<PpTreeTicket> q;
+      std::array<std::deque<PpTreeTicket>, 2> q;  // trees, and read pieces, which a tree may overtake at every card
+      [[nodiscard]] bool empty() const noexcept { return q[0].empty() && q[1].empty(); }
       bool done = false;
       bool abort = false;
     };
@@ -29137,9 +30026,54 @@ class MuseGlimmerEngine {
       int32_t n_splits = 1;
       double draft_ms = 0.0;
       int32_t round = 0;
+      bool live = true;        // someone writes in it
+      bool travelling = false;  // its tree is on the way; until the check its callers stay as they are
+      std::vector<DFlash2TreeBatchReq> joiners;  // seated here at a rest, with it from its next draft on
     };
 
-    std::vector<TreeCohortState> cohorts(K);
+    // Tickets keep one stage's rows in step with the next, so no stage may wait on a stale edge number.
+    for (int32_t si = 0; si < n_stages; ++si) {
+      pp_ipc_->ctrl(si)->in_edge_seq = 0u;
+      pp_ipc_->ctrl(si)->out_edge_seq = 0u;
+    }
+    // Card 1 writes down each visit as it sends it: its number for the rows that travel, and how many they are.
+    const bool travel = opts_.pp_ring_travel;
+    auto* shm = pp_ipc_->header();
+    struct Visit { uint32_t seq = 0u, rows = 0u; };
+    std::array<std::vector<Visit>, 2> visits{std::vector<Visit>(256u), std::vector<Visit>(256u)};  // far more than ever lie between the first card and the last
+    std::array<uint64_t, 2> visits_sent{};  // card 1's alone
+    const bool overtake = opts_.pp_ring_overtake;
+    const auto send_visit = [&](size_t kind, size_t rows) -> uint64_t {
+      const uint64_t n = visits_sent[kind]++;
+      visits[kind][n % 256u] = {travel ? shm->edge_seq_gen.fetch_add(1u, std::memory_order_relaxed) + 1u : 0u, static_cast<uint32_t>(rows)};
+      return n;
+    };
+    // `next`: what waits at this card's door behind it. Its rows are here or on their way, so they are fetched meanwhile.
+    const auto seqs_of = [&](const PpTreeTicket& tk, int32_t si, const std::optional<PpTreeTicket>& next) {
+      PpEdgeSeqs e;
+      if (!travel) return e;
+      const uint32_t seq = visits[tk.kind()][tk.visit % 256u].seq;
+      if (si > 0) e.in = seq;
+      if (si + 1 < n_stages) e.out = seq;
+      if (si > 0 && next) {
+        const Visit& v = visits[next->kind()][next->visit % 256u];
+        e.next = v.seq, e.next_rows = v.rows, e.next_buf = next->buf();
+      }
+      return e;
+    };
+    const auto put_seqs = [](auto* c, const PpEdgeSeqs& e) {
+      c->in_edge_seq = e.in;
+      c->out_edge_seq = e.out;
+      c->prefetch_in_edge_seq = e.next;
+      c->prefetch_in_rows = e.next_rows;
+      c->prefetch_in_buf = static_cast<uint32_t>(e.next_buf);
+      if (e.in != 0u) c->flags |= muse_pp::pp_flag::kAsyncPpPrefillIn;
+      if (e.out != 0u) c->flags |= muse_pp::pp_flag::kAsyncPpPrefillOut;
+    };
+    if (travel) shm->edge_cancel_from_seq.store(UINT32_MAX, std::memory_order_release);
+    std::vector<TreeCohortState> cohorts;
+    cohorts.reserve(static_cast<size_t>(muse_pp::kMaxPpTreeCohorts));  // stage threads keep references into it
+    cohorts.resize(K);
     // Prime initial anchor embeddings (+ mask embed if uncached) before starting stage threads.
     const bool need_mask_emb = (pp_mask_embed_id_ != pp_df_cfg_.mask_token_id ||
                                 static_cast<int32_t>(pp_mask_embed_f32_.size()) != D);
@@ -29185,12 +30119,7 @@ class MuseGlimmerEngine {
     std::deque<size_t> tail_draft_q;
     for (size_t c = 0u; c < K; ++c) tail_draft_q.push_back(c);
 
-    static const bool prof_ring = []() -> bool {
-      const char* v = std::getenv("ANNUL_PP_RING_PROF");
-      if (v && *v && std::atoi(v) != 0) return true;
-      const char* e = std::getenv("ANNUL_PP_PROFILE_RING");
-      return (e && *e && std::atoi(e) != 0);
-    }();
+    const bool prof_ring = pp_ring_prof();
     const auto t_ring_wall0 = std::chrono::steady_clock::now();
     struct StageProfAcc {
       double wait_ms = 0.0;
@@ -29208,16 +30137,44 @@ class MuseGlimmerEngine {
       int64_t n_fwd = 0;
       int64_t n_draft = 0;
       int64_t n_compact = 0;
+      double read_ms = 0.0;  // pieces of other callers' reads
+      int64_t n_read = 0;
     };
     std::vector<StageProfAcc> sprof(static_cast<size_t>(n_stages));
+    // One line a move, printed when the ring ends: card, what, how many rows, whose, from when to when.
+    struct Move { char what; int32_t rows, whose; float from, to; };
+    const int32_t trace_ms = std::exchange(pp_ring_trace_ms_, 0);
+    std::vector<std::vector<Move>> moves(trace_ms > 0 ? static_cast<size_t>(n_stages) : 0u);
+    const auto since = [t_ring_wall0](std::chrono::steady_clock::time_point t) { return std::chrono::duration<float, std::milli>(t - t_ring_wall0).count(); };
+    const auto note = [&](size_t si, char what, int32_t rows, int32_t whose, std::chrono::steady_clock::time_point from) {
+      if (moves.empty()) return;
+      const float t0 = since(from);
+      if (t0 <= static_cast<float>(trace_ms)) moves[si].push_back({what, rows, whose, t0, since(std::chrono::steady_clock::now())});
+    };
+    int64_t groups_at_checks = 0;  // groups still writing, summed over the checks: a caller who is done leaves his seat empty
+    const auto timed_read_piece = [&](size_t si, const PpTreeTicket& tk, const std::optional<PpTreeTicket>& next, std::string& rerr) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok = run_ring_read_piece(si, tk.buf(), *reads[static_cast<size_t>(tk.read)], static_cast<size_t>(tk.piece), rerr,
+                                         seqs_of(tk, static_cast<int32_t>(si), next));
+      note(si, 'r', static_cast<int32_t>(reads[static_cast<size_t>(tk.read)]->pieces[static_cast<size_t>(tk.piece)].tokens.size()), tk.read, t0);
+      sprof[si].read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++sprof[si].n_read;
+      return ok;
+    };
 
     std::atomic<bool> abort_flag{false};
     std::vector<std::string> stage_errs(static_cast<size_t>(n_stages));
-    std::vector<bool> stage_ok(static_cast<size_t>(n_stages), true);
+    std::vector<uint8_t> stage_ok(static_cast<size_t>(n_stages), 1u);
     int64_t total_toks = 0;
 
     auto abort_all = [&]() {
       abort_flag.store(true, std::memory_order_release);
+      if (travel) {  // nobody waits for rows that will not come
+        shm->edge_cancel_from_seq.store(0u, std::memory_order_release);
+        for (size_t e = 0u; e + 1u < static_cast<size_t>(n_stages); ++e) {
+          for (auto& ready : shm->edge_ready_seq[e]) muse_pp::pp_futex_wake_all(&ready);
+        }
+      }
       for (auto& e : edges) {
         std::lock_guard<std::mutex> lk(e.mu);
         e.abort = true;
@@ -29239,8 +30196,72 @@ class MuseGlimmerEngine {
       return 0u;
     };
 
+    // Reads: stage 0 feeds pieces, taking turns with the trees that wait there; the tail retires them.
+    // See PpRingRest. A card is counted at work from the moment it takes something until it is done with it.
+    std::atomic<bool> resting{false};
+    std::atomic<int32_t> cards_at_work{0};
+    std::mutex rest_mu;
+    std::condition_variable rest_cv;
+    int32_t n_rests = 0;
+    double rest_ms = 0.0;
+    const auto card_done = [&]() {
+      { std::lock_guard<std::mutex> lk(rest_mu); cards_at_work.fetch_sub(1, std::memory_order_acq_rel); }
+      rest_cv.notify_one();
+    };
+    // Room for one more visit's rows between card `si` and the next. Only `si` fills it, so what is seen here holds.
+    const auto next_has_room = [&](size_t si, size_t kind) {
+      std::lock_guard<std::mutex> lk(edges[si].mu);
+      return edges[si].q[kind].size() < 2u;
+    };
+    // What a card takes from its door, trees first if they may overtake, and what stands behind that. Call with the door's lock held.
+    const auto next_at_door = [&](PpTreeEdge& e, const std::optional<PpTreeTicket>& taken, bool tree_may = true, bool piece_may = true) -> std::optional<PpTreeTicket> {
+      std::optional<PpTreeTicket> first[2];
+      for (size_t kind = 0u; kind < 2u; ++kind) {
+        const size_t at = (taken && taken->kind() == kind) ? 1u : 0u;
+        if ((kind == 0u ? tree_may : piece_may) && e.q[kind].size() > at) first[kind] = e.q[kind][at];
+      }
+      if (first[0] && first[1]) return (overtake || first[0]->order < first[1]->order) ? first[0] : first[1];
+      return first[0] ? first[0] : first[1];
+    };
+    const auto wake_stage = [&](size_t si) {
+      { std::lock_guard<std::mutex> lk(stage_mu[si]); }
+      stage_cv[si].notify_one();
+    };
+
+    std::atomic<int32_t> reads_moving{0};
+    std::atomic<size_t> reads_dropped{0u};  // their callers were gone
+    std::atomic<bool> reads_stop{reads.empty()};
+    std::vector<int32_t> pieces_left;  // stage 0's own: what each reader still has to send
+    int64_t pieces_sent = 0;
+    const auto next_reader = [&]() {
+      pieces_left.clear();
+      for (const auto* rd : reads) pieces_left.push_back(rd->dropped ? 0 : static_cast<int32_t>(rd->pieces.size() - rd->issued));
+      return muse_pp::pp_next_reader(pieces_left, static_cast<muse_pp::PpReadOrder>(opts_.pp_ring_read_order), pieces_sent);
+    };
+    int32_t pieces_since_tree = 0;
+    int32_t may_read = 0;  // tokens of reading the writers have let past so far, with pp_ring_read_share
+    const auto tree_goes_first = [&]() {
+      const int32_t who = next_reader();
+      if (opts_.pp_ring_read_share > 0) {
+        if (who < 0) return true;
+        const auto& rd = *reads[static_cast<size_t>(who)];
+        return may_read < static_cast<int32_t>(rd.pieces[rd.issued].tokens.size());
+      }
+      const size_t waiting = static_cast<size_t>(std::count_if(pieces_left.begin(), pieces_left.end(), [](int32_t n) { return n > 0; }));
+      return muse_pp::pp_ring_tree_goes_first(pieces_since_tree, muse_pp::pp_ring_reads_per_tree(
+                                                                     opts_.pp_ring_reads_per_tree, waiting,
+                                                                     who >= 0 ? reads[static_cast<size_t>(who)]->pieces.size() : 0u));
+    };
+    const auto read_piece_ready = [&]() {
+      if (reads_stop.load(std::memory_order_acquire) || next_reader() < 0) return false;
+      return reads_moving.load(std::memory_order_acquire) < n_stages;
+    };
+    const auto wake_stage0 = [&]() {
+      { std::lock_guard<std::mutex> lk(stage_mu[0]); }
+      stage_cv[0].notify_one();
+    };
+
     auto run_non_tail_stage = [&](int32_t si) {
-      size_t s0_seq = 0u;
       const size_t u_si = static_cast<size_t>(si);
       while (true) {
         PpCompactWork cwork{};
@@ -29248,13 +30269,14 @@ class MuseGlimmerEngine {
         size_t s0_ci = 0u;
         bool do_s0_fwd = false;
         PpTreeTicket mid_tk{};
+        std::optional<PpTreeTicket> behind;
         bool do_mid_fwd = false;
         const auto t_w0 = prof_ring ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (si == 0) {
           std::unique_lock<std::mutex> lk(stage_mu[0]);
           stage_cv[0].wait(lk, [&]() {
-            return abort_flag.load(std::memory_order_acquire) ||
-                   !compact_qs[0].empty() || !stage0_in_q.empty() || s0_done;
+            if (abort_flag.load(std::memory_order_acquire) || !compact_qs[0].empty() || s0_done) return true;
+            return !resting.load(std::memory_order_acquire) && ((!stage0_in_q.empty() && next_has_room(0u, 0u)) || (read_piece_ready() && next_has_room(0u, 1u)));
           });
           if (abort_flag.load(std::memory_order_acquire)) {
             stage_ok[0] = false;
@@ -29264,20 +30286,49 @@ class MuseGlimmerEngine {
             cwork = std::move(compact_qs[0].front());
             compact_qs[0].pop_front();
             do_compact = true;
-          } else if (!stage0_in_q.empty()) {
+          } else if (!stage0_in_q.empty() && next_has_room(0u, 0u) &&
+                     (tree_goes_first() || !read_piece_ready() || !next_has_room(0u, 1u))) {
             s0_ci = stage0_in_q.front();
             stage0_in_q.pop_front();
             do_s0_fwd = true;
+            pieces_since_tree = 0;
+            may_read = std::min(may_read + opts_.pp_ring_read_share, 2 * std::max(opts_.pp_ring_read_share, opts_.max_batch));
+            mid_tk.order = visits_sent[0] + visits_sent[1];
+            mid_tk.visit = send_visit(0u, static_cast<size_t>(cohorts[s0_ci].total_M));
           } else if (s0_done) {
             break;
+          } else if (read_piece_ready() && next_has_room(0u, 1u)) {
+            const size_t read_i = static_cast<size_t>(next_reader());
+            auto& rd = *reads[read_i];
+            const size_t piece_i = rd.issued;
+            if (rd.wanted && !rd.wanted()) {
+              rd.dropped = true;
+              reads_dropped.fetch_add(1u, std::memory_order_acq_rel);
+              lk.unlock();
+              wake_stage(static_cast<size_t>(tail_si));
+              continue;  // not yet at work
+            }
+            mid_tk.read = static_cast<int32_t>(read_i);
+            mid_tk.piece = static_cast<int32_t>(piece_i);
+            mid_tk.order = visits_sent[0] + visits_sent[1];
+            mid_tk.visit = send_visit(1u, rd.pieces[piece_i].tokens.size());
+            rd.issued = piece_i + 1u;
+            ++pieces_sent;
+            ++pieces_since_tree;
+            may_read = std::max(0, may_read - static_cast<int32_t>(rd.pieces[piece_i].tokens.size()));
+            reads_moving.fetch_add(1, std::memory_order_acq_rel);
           }
+          cards_at_work.fetch_add(1, std::memory_order_acq_rel);
         } else {
           std::unique_lock<std::mutex> lk(stage_mu[u_si]);
           stage_cv[u_si].wait(lk, [&]() {
             if (abort_flag.load(std::memory_order_acquire)) return true;
             if (!compact_qs[u_si].empty()) return true;
-            std::lock_guard<std::mutex> elk(edges[u_si - 1u].mu);
-            return !edges[u_si - 1u].q.empty() || edges[u_si - 1u].done || edges[u_si - 1u].abort;
+            const bool may_start = !resting.load(std::memory_order_acquire);
+            const bool room[2] = {may_start && next_has_room(u_si, 0u), may_start && next_has_room(u_si, 1u)};
+            auto& door = edges[u_si - 1u];
+            std::lock_guard<std::mutex> elk(door.mu);
+            return (room[0] && !door.q[0].empty()) || (room[1] && !door.q[1].empty()) || (door.done && door.empty()) || door.abort;
           });
           if (abort_flag.load(std::memory_order_acquire)) {
             stage_ok[u_si] = false;
@@ -29288,19 +30339,24 @@ class MuseGlimmerEngine {
             compact_qs[u_si].pop_front();
             do_compact = true;
           } else {
-            std::lock_guard<std::mutex> elk(edges[u_si - 1u].mu);
-            if (edges[u_si - 1u].abort) {
+            const bool room[2] = {next_has_room(u_si, 0u), next_has_room(u_si, 1u)};
+            auto& door = edges[u_si - 1u];
+            std::lock_guard<std::mutex> elk(door.mu);
+            if (door.abort) {
               stage_ok[u_si] = false;
               return;
             }
-            if (!edges[u_si - 1u].q.empty()) {
-              mid_tk = edges[u_si - 1u].q.front();
+            if (!door.empty()) {
+              mid_tk = *next_at_door(door, std::nullopt, room[0], room[1]);
+              behind = next_at_door(door, mid_tk);
               do_mid_fwd = true;
-            } else if (edges[u_si - 1u].done) {
+            } else if (door.done) {
               break;
             }
           }
+          cards_at_work.fetch_add(1, std::memory_order_acq_rel);
         }
+        struct Done { const decltype(card_done)& f; ~Done() { f(); } } done_with_it{card_done};
 
         if (prof_ring && (do_compact || do_s0_fwd || do_mid_fwd)) {
           sprof[u_si].wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_w0).count();
@@ -29331,6 +30387,7 @@ class MuseGlimmerEngine {
             abort_all();
             return;
           }
+          note(u_si, 'k', cwork.cp.n_streams, static_cast<int32_t>(cwork.ci), t_c0);
           if (prof_ring) { sprof[u_si].compact_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count(); ++sprof[u_si].n_compact; }
           if (si == 0 && na > 0) {
             const auto t_e0 = prof_ring ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -29362,73 +30419,72 @@ class MuseGlimmerEngine {
           continue;
         }
 
-        if (do_s0_fwd || do_mid_fwd) {
+        const bool do_read = mid_tk.read >= 0;
+        if (do_s0_fwd || do_mid_fwd || do_read) {
           const size_t ci = do_s0_fwd ? s0_ci : mid_tk.ci;
-          const int slot_idx = do_s0_fwd ? static_cast<int>(s0_seq & 1u) : mid_tk.slot_idx;
           const auto& ch = cohorts[ci];
-          {
-            auto& out_e = edges[u_si];
-            std::unique_lock<std::mutex> olk(out_e.mu);
-            out_e.cv.wait(olk, [&]() { return out_e.q.size() < 2u || out_e.abort; });
-            if (out_e.abort) {
+          if (do_read) {
+            if (!timed_read_piece(u_si, mid_tk, behind, stage_errs[u_si])) {
               stage_ok[u_si] = false;
+              abort_all();
               return;
             }
+          } else {
+            auto* c = pp_ipc_->ctrl(si);
+            uint8_t* sbase = pp_ipc_->slice_base(si);
+            const int32_t C_c = static_cast<int32_t>(ch.cur_reqs.size());
+            c->slot_id = (C_c == 1) ? ch.cur_reqs[0].slot_id : -1;
+            c->int_arg0 = 0;
+            c->int_arg1 = ch.max_seq;
+            c->int_arg2 = mid_tk.buf();
+            c->mode = static_cast<uint32_t>(ForwardMode::TreeVerify);
+            c->taps_mode = static_cast<uint32_t>(DFlashTaps::Default);
+            c->n_tokens = static_cast<uint32_t>(ch.total_M);
+            c->n_batch_slots = static_cast<uint32_t>(ch.batch_slots.size());
+            c->n_tree_reqs = static_cast<uint32_t>(C_c);
+            c->tree_cohort_idx = static_cast<int32_t>(ci);
+            c->flags = muse_pp::pp_flag::kWantTaps | muse_pp::pp_flag::kPrepopulatedTreeMeta | prior_taps_flag(si);
+            put_seqs(c, seqs_of(mid_tk, si, behind));
+            std::memcpy(sbase + c->tree_meta_off, &ch.tree_meta, sizeof(GraphMetaHost));
+            std::memcpy(sbase + c->tokens_off, ch.tree_toks.data(),
+                        static_cast<size_t>(ch.total_M) * sizeof(int32_t));
+            if (!ch.batch_slots.empty()) {
+              std::memcpy(sbase + c->batch_slots_off, ch.batch_slots.data(),
+                          ch.batch_slots.size() * sizeof(int32_t));
+            }
+            c->meta.tree_n_streams = C_c;
+            c->meta.tree_per_stream_rows = ch.V_b;
+            c->meta.tree_total_rows = ch.total_M;
+            c->meta.tree_max_seq = ch.max_seq;
+            c->meta.tree_n_splits = ch.n_splits;
+            const auto t_f0 = prof_ring ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RunForward, stage_errs[u_si])) {
+              stage_ok[u_si] = false;
+              abort_all();
+              return;
+            }
+            note(u_si, 'w', ch.total_M, static_cast<int32_t>(ci), t_f0);
+            if (prof_ring) {
+              sprof[u_si].fwd_rpc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
+              sprof[u_si].h2d_ms += c->meta.prof_h2d_ms;
+              sprof[u_si].gpu_ms += c->meta.prof_gpu_ms;
+              sprof[u_si].d2h_ms += c->meta.prof_d2h_ms;
+              ++sprof[u_si].n_fwd;
+            }
           }
-          auto* c = pp_ipc_->ctrl(si);
-          uint8_t* sbase = pp_ipc_->slice_base(si);
-          const int32_t C_c = static_cast<int32_t>(ch.cur_reqs.size());
-          c->slot_id = (C_c == 1) ? ch.cur_reqs[0].slot_id : -1;
-          c->int_arg0 = 0;
-          c->int_arg1 = ch.max_seq;
-          c->int_arg2 = slot_idx;
-          c->mode = static_cast<uint32_t>(ForwardMode::TreeVerify);
-          c->taps_mode = static_cast<uint32_t>(DFlashTaps::Default);
-          c->n_tokens = static_cast<uint32_t>(ch.total_M);
-          c->n_batch_slots = static_cast<uint32_t>(ch.batch_slots.size());
-          c->n_tree_reqs = static_cast<uint32_t>(C_c);
-          c->tree_cohort_idx = static_cast<int32_t>(ci);
-          c->flags = muse_pp::pp_flag::kWantTaps | muse_pp::pp_flag::kPrepopulatedTreeMeta | prior_taps_flag(si);
-          std::memcpy(sbase + c->tree_meta_off, &ch.tree_meta, sizeof(GraphMetaHost));
-          std::memcpy(sbase + c->tokens_off, ch.tree_toks.data(),
-                      static_cast<size_t>(ch.total_M) * sizeof(int32_t));
-          if (!ch.batch_slots.empty()) {
-            std::memcpy(sbase + c->batch_slots_off, ch.batch_slots.data(),
-                        ch.batch_slots.size() * sizeof(int32_t));
-          }
-          c->meta.tree_n_streams = C_c;
-          c->meta.tree_per_stream_rows = ch.V_b;
-          c->meta.tree_total_rows = ch.total_M;
-          c->meta.tree_max_seq = ch.max_seq;
-          c->meta.tree_n_splits = ch.n_splits;
-          const auto t_f0 = prof_ring ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-          if (!pp_ipc_call_and_sync(si, muse_pp::PpIpcOpcode::RunForward, stage_errs[u_si])) {
-            stage_ok[u_si] = false;
-            abort_all();
-            return;
-          }
-          if (prof_ring) {
-            sprof[u_si].fwd_rpc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_f0).count();
-            sprof[u_si].h2d_ms += c->meta.prof_h2d_ms;
-            sprof[u_si].gpu_ms += c->meta.prof_gpu_ms;
-            sprof[u_si].d2h_ms += c->meta.prof_d2h_ms;
-            ++sprof[u_si].n_fwd;
-          }
-          if (do_mid_fwd) {
+          if (si > 0) {
             auto& in_e = edges[u_si - 1u];
             {
               std::lock_guard<std::mutex> ilk(in_e.mu);
-              in_e.q.pop_front();
+              in_e.q[mid_tk.kind()].pop_front();
             }
-            in_e.cv.notify_one();
-          } else {
-            ++s0_seq;
+            wake_stage(u_si - 1u);
           }
-          const PpTreeTicket out_tk{ci, ch.round, slot_idx};
+          const PpTreeTicket out_tk{ci, do_read ? 0 : ch.round, mid_tk.read, mid_tk.piece, mid_tk.order, mid_tk.visit};
           {
             auto& out_e = edges[u_si];
             std::lock_guard<std::mutex> olk(out_e.mu);
-            out_e.q.push_back(out_tk);
+            out_e.q[out_tk.kind()].push_back(out_tk);
           }
           {
             std::lock_guard<std::mutex> nlk(stage_mu[u_si + 1u]);
@@ -29456,14 +30512,118 @@ class MuseGlimmerEngine {
 
     // Tail stage (Stage N-1) runs strictly on the caller thread so complete_fn is single-threaded.
     bool drain_req = false;
+    size_t reads_done = 0u;
+    const auto reads_to_finish = [&]() { return ring_ends_with_its_reads_ && reads_done + reads_dropped.load(std::memory_order_acquire) < reads.size(); };
     int32_t in_flight = 0;
     int32_t pending_drafts = static_cast<int32_t>(K);
     const uint32_t tail_prior = prior_taps_flag(tail_si);
+    const auto groups_for = [&](int32_t writers) {
+      return static_cast<int32_t>(muse_pp::plan_pp_dflash2_ring(writers, n_stages, min_max_nodes, raw_bucket, opts_.dflash_draft_block,
+                                                               opts_.pp_ring_groups, muse_pp::kMaxPpTreeStreams).cohorts.size());
+    };
+    const auto callers_in = [&](const TreeCohortState& ch) { return ch.live ? static_cast<int32_t>(ch.cur_reqs.size() + ch.joiners.size()) : 0; };
+    const auto count_groups = [&](int32_t& writers) {
+      int32_t live = 0;
+      writers = 0;
+      for (const auto& ch : cohorts) live += ch.live ? 1 : 0, writers += callers_in(ch);
+      return live;
+    };
+    // Seats one more writer, at a rest: in a group of his own while one more does not stand in line, else in the smallest.
+    const auto seat_writer = [&](const DFlash2TreeBatchReq& w, std::string& serr) -> bool {
+      int32_t writers = 0;
+      const int32_t live = count_groups(writers);
+      TreeCohortState* least = nullptr;
+      size_t empty = cohorts.size();
+      for (size_t c = 0u; c < cohorts.size(); ++c) {
+        auto& ch = cohorts[c];
+        if (!ch.live) empty = std::min(empty, c);
+        else if (callers_in(ch) < most_in_group && (!least || callers_in(ch) < callers_in(*least))) least = &ch;
+      }
+      const bool may_open = empty < static_cast<size_t>(muse_pp::kMaxPpTreeCohorts);
+      if (least && (!may_open || live >= groups_for(writers + 1))) {
+        if (least->travelling) {
+          least->joiners.push_back(w);
+          return true;
+        }
+      } else if (!may_open) {
+        serr = "MuseGlimmerEngine: the ring has no seat for another writer";
+        return false;
+      } else {
+        least = nullptr;
+      }
+      std::vector<float> emb(static_cast<size_t>(D), 0.0f);
+      if (!read_pp_host_embeds(std::span<const int32_t>(&w.anchor_tok, 1), emb.data()) &&
+          !pp_ipc_read_embeds(std::span<const int32_t>(&w.anchor_tok, 1), emb.data(), serr)) {
+        return false;
+      }
+      if (least) {  // it waits for its draft: he goes along at once
+        least->cur_reqs.push_back(w);
+        least->next_anchor_embeds.insert(least->next_anchor_embeds.end(), emb.begin(), emb.end());
+        return true;
+      }
+      if (empty == cohorts.size()) cohorts.emplace_back();
+      auto& ch = cohorts[empty];
+      ch = TreeCohortState{};
+      ch.cur_reqs.push_back(w);
+      ch.next_anchor_embeds = std::move(emb);
+      ++pending_drafts;
+      std::lock_guard<std::mutex> lk(stage_mu[static_cast<size_t>(tail_si)]);
+      tail_draft_q.push_back(empty);
+      return true;
+    };
+    const auto take_a_rest = [&]() -> bool {
+      const auto t0 = std::chrono::steady_clock::now();
+      resting.store(true, std::memory_order_release);
+      for (int32_t si = 0; si < tail_si; ++si) wake_stage(static_cast<size_t>(si));  // whoever took something before this is counted
+      {
+        std::unique_lock<std::mutex> lk(rest_mu);
+        const auto quiet = [&]() {
+          if (abort_flag.load(std::memory_order_acquire)) return true;
+          if (cards_at_work.load(std::memory_order_acquire) != 0) return false;
+          for (int32_t si = 0; si < tail_si; ++si) {
+            std::lock_guard<std::mutex> slk(stage_mu[static_cast<size_t>(si)]);
+            if (!compact_qs[static_cast<size_t>(si)].empty()) return false;
+          }
+          return cards_at_work.load(std::memory_order_acquire) == 0;
+        };
+        while (!quiet()) rest_cv.wait_for(lk, std::chrono::milliseconds(2));
+      }
+      if (abort_flag.load(std::memory_order_acquire)) return false;
+      PpRingRest rest{};
+      std::string& rerr = stage_errs[static_cast<size_t>(tail_si)];
+      bool fine = guests->at_rest(rest, rerr);
+      for (auto* rd : rest.reads) reads.push_back(rd);
+      for (const auto& w : rest.writers) fine = fine && seat_writer(w, rerr);
+      if (rest.empty_the_ring) drain_req = true;
+      else if (!rest.reads.empty() || !rest.writers.empty()) reads_stop.store(false, std::memory_order_release);
+      resting.store(false, std::memory_order_release);
+      for (int32_t si = 0; si < tail_si; ++si) wake_stage(static_cast<size_t>(si));
+      ++n_rests;
+      note(static_cast<size_t>(tail_si), 'z', static_cast<int32_t>(rest.reads.size() + rest.writers.size()), n_rests, t0);
+      rest_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (!fine) {
+        stage_ok[static_cast<size_t>(tail_si)] = false;
+        abort_all();
+      }
+      return fine;
+    };
+    bool may_rest = false;  // since the last rest a check or a read came through
     while (!abort_flag.load(std::memory_order_acquire)) {
       size_t draft_ci = 0u;
       bool do_draft = false;
       PpTreeTicket ver_tk{};
+      std::optional<PpTreeTicket> behind;
       bool do_verify = false;
+      if (guests && may_rest && !drain_req && guests->wants_rest()) {
+        if (!take_a_rest()) break;
+      }
+      may_rest = false;
+      if (drain_req || (in_flight == 0 && pending_drafts == 0 && !reads_to_finish())) {
+        // Under card 1's lock: a piece it has just decided to send is counted by now, so the ring waits for it. Else that
+        // piece runs on every card but the last, nobody books it, and the page stands ahead of what the seat knows.
+        std::lock_guard<std::mutex> lk(stage_mu[0]);
+        reads_stop.store(true, std::memory_order_release);  // leave the rest to the full-speed read path
+      }
       const auto t_tw0 = prof_ring ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       {
         std::unique_lock<std::mutex> tlk(stage_mu[static_cast<size_t>(tail_si)]);
@@ -29472,30 +30632,60 @@ class MuseGlimmerEngine {
           if (!drain_req && !tail_draft_q.empty()) return true;
           {
             std::lock_guard<std::mutex> elk(edges[static_cast<size_t>(tail_si - 1)].mu);
-            if (!edges[static_cast<size_t>(tail_si - 1)].q.empty()) return true;
+            if (!edges[static_cast<size_t>(tail_si - 1)].empty()) return true;
           }
-          return (in_flight == 0 && (drain_req || pending_drafts == 0));
+          return (in_flight == 0 && reads_moving.load(std::memory_order_acquire) == 0 &&
+                  (drain_req || (pending_drafts == 0 && !reads_to_finish())));
         });
         if (abort_flag.load(std::memory_order_acquire)) break;
-        size_t inbound_q_sz = 0u;
-        {
-          std::lock_guard<std::mutex> elk(edges[static_cast<size_t>(tail_si - 1)].mu);
-          inbound_q_sz = edges[static_cast<size_t>(tail_si - 1)].q.size();
-          if (muse_pp::should_pp_tail_verify_first(
-                  inbound_q_sz, in_flight, n_stages, tail_draft_q.empty(), drain_req)) {
-            ver_tk = edges[static_cast<size_t>(tail_si - 1)].q.front();
-            do_verify = true;
-          }
-        }
-        if (!do_verify && !drain_req && !tail_draft_q.empty()) {
+        // Checks first, so that their callers' next trees can be drafted; then drafts; pieces of reads take what is left.
+        auto& door = edges[static_cast<size_t>(tail_si - 1)];
+        std::lock_guard<std::mutex> elk(door.mu);
+        const bool may_draft = !drain_req && !tail_draft_q.empty();
+        const size_t at_door = overtake ? door.q[0].size() : door.q[0].size() + door.q[1].size();
+        if (muse_pp::should_pp_tail_verify_first(at_door, in_flight, n_stages, tail_draft_q.empty(), drain_req) ||
+            (!may_draft && !door.empty())) {
+          ver_tk = *next_at_door(door, std::nullopt);
+          behind = next_at_door(door, ver_tk);
+          do_verify = true;
+        } else if (may_draft) {
           draft_ci = tail_draft_q.front();
           tail_draft_q.pop_front();
           --pending_drafts;
           do_draft = true;
         }
-        if (!do_draft && !do_verify && in_flight == 0 && (drain_req || pending_drafts == 0)) {
+        if (!do_draft && !do_verify && in_flight == 0 && reads_moving.load(std::memory_order_acquire) == 0 &&
+            (drain_req || (pending_drafts == 0 && !reads_to_finish()))) {
           break;
         }
+      }
+      if (do_verify && ver_tk.read >= 0) {
+        auto& rd = *reads[static_cast<size_t>(ver_tk.read)];
+        const bool ran = timed_read_piece(static_cast<size_t>(tail_si), ver_tk, behind, stage_errs[static_cast<size_t>(tail_si)]);
+        {
+          auto& in_e = edges[static_cast<size_t>(tail_si - 1)];
+          { std::lock_guard<std::mutex> elk(in_e.mu); in_e.q[1].pop_front(); }
+          wake_stage(static_cast<size_t>(tail_si - 1));
+        }
+        reads_moving.fetch_sub(1, std::memory_order_acq_rel);
+        bool ok_read = ran;
+        if (ran) {
+          rd.completed = static_cast<size_t>(ver_tk.piece) + 1u;
+          if (rd.completed == rd.pieces.size()) {
+            ++reads_done;
+            std::string why;
+            const bool booked = !rd.on_read || rd.on_read(guests ? why : stage_errs[static_cast<size_t>(tail_si)]);
+            if (!guests) drain_req = true, ok_read = booked;  // with guests a read that cannot be booked is its caller's alone
+          }
+        }
+        if (!ok_read) {
+          stage_ok[static_cast<size_t>(tail_si)] = false;
+          abort_all();
+          break;
+        }
+        may_rest = true;
+        wake_stage0();
+        continue;
       }
       if (prof_ring && (do_draft || do_verify)) {
         sprof[static_cast<size_t>(tail_si)].wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tw0).count();
@@ -29504,6 +30694,15 @@ class MuseGlimmerEngine {
         const auto t_dr0 = prof_ring ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto& ch = cohorts[draft_ci];
         if (ch.round >= max_rounds) continue;
+        if (guests) {  // groups grow and shrink here, and their trees with them
+          const int32_t n_in = static_cast<int32_t>(ch.cur_reqs.size());
+          const int32_t nodes = std::min<int32_t>({min_max_nodes, opts_.pp_ring_nodes > 0 ? opts_.pp_ring_nodes : muse_pp::pp_ring_tree_nodes(n_in),
+                                                   std::max(1, std::min(opts_.max_batch, muse_tree::kMuseMaxVerifyRows) / n_in)});
+          for (auto& rq : ch.cur_reqs) {
+            rq.max_nodes = nodes;
+            rq.max_accept = std::min<int32_t>(rq.max_accept, nodes);
+          }
+        }
         auto* tc = pp_ipc_->ctrl(tail_si);
         uint8_t* tbase = pp_ipc_->slice_base(tail_si);
         const int32_t C_c = static_cast<int32_t>(ch.cur_reqs.size());
@@ -29535,6 +30734,7 @@ class MuseGlimmerEngine {
         ch.max_seq = tc->meta.tree_max_seq;
         ch.n_splits = tc->meta.tree_n_splits;
         ch.draft_ms = tc->meta.tree_draft_ms;
+        note(static_cast<size_t>(tail_si), 'd', C_c, static_cast<int32_t>(draft_ci), t_dr0);
         if (prof_ring) {
           auto& tp = sprof[static_cast<size_t>(tail_si)];
           tp.draft_rpc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dr0).count();
@@ -29556,6 +30756,7 @@ class MuseGlimmerEngine {
           ch.batch_slots.clear();
         }
         ++in_flight;
+        ch.travelling = true;
         {
           std::lock_guard<std::mutex> slk(stage_mu[0]);
           stage0_in_q.push_back(draft_ci);
@@ -29570,7 +30771,7 @@ class MuseGlimmerEngine {
         tc->slot_id = (C_c == 1) ? ch.cur_reqs[0].slot_id : -1;
         tc->int_arg0 = ch.total_M;
         tc->int_arg1 = ch.max_seq;
-        tc->int_arg2 = ver_tk.slot_idx;
+        tc->int_arg2 = ver_tk.buf();
         tc->mode = static_cast<uint32_t>(ForwardMode::TreeVerify);
         tc->taps_mode = static_cast<uint32_t>(DFlashTaps::Default);
         tc->n_tokens = static_cast<uint32_t>(ch.total_M);
@@ -29578,6 +30779,7 @@ class MuseGlimmerEngine {
         tc->n_tree_reqs = static_cast<uint32_t>(C_c);
         tc->tree_cohort_idx = static_cast<int32_t>(ver_tk.ci);
         tc->flags = muse_pp::pp_flag::kWantTaps | muse_pp::pp_flag::kPrepopulatedTreeMeta | tail_prior;
+        put_seqs(tc, seqs_of(ver_tk, tail_si, behind));
         if (!pp_ipc_call_and_sync(tail_si, muse_pp::PpIpcOpcode::RunForward,
                                   stage_errs[static_cast<size_t>(tail_si)])) {
           stage_ok[static_cast<size_t>(tail_si)] = false;
@@ -29589,9 +30791,9 @@ class MuseGlimmerEngine {
           auto& in_e = edges[static_cast<size_t>(tail_si - 1)];
           {
             std::lock_guard<std::mutex> elk(in_e.mu);
-            in_e.q.pop_front();
+            in_e.q[0].pop_front();
           }
-          in_e.cv.notify_one();
+          wake_stage(static_cast<size_t>(tail_si - 1));
         }
 
         muse_pp::PpTreeCompactPayload cp{};
@@ -29600,6 +30802,7 @@ class MuseGlimmerEngine {
         std::memcpy(summaries.data(), tbase + tc->tree_summaries_off,
                     static_cast<size_t>(C_c) * sizeof(muse_tree::MuseTreeVerifySummary));
         const double v_ms = tc->meta.tree_verify_ms;
+        note(static_cast<size_t>(tail_si), 'c', ch.total_M, static_cast<int32_t>(ver_tk.ci), t_vr0);
         if (prof_ring) {
           auto& tp = sprof[static_cast<size_t>(tail_si)];
           tp.fwd_rpc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vr0).count();
@@ -29648,16 +30851,44 @@ class MuseGlimmerEngine {
           abort_all();
           break;
         }
+        groups_at_checks += in_flight + pending_drafts;
         ++ch.round;
         --in_flight;
         if (!keep_going) drain_req = true;
+        ch.travelling = false;
+        may_rest = true;
+        if (guests && !drain_req) {
+          next_reqs.insert(next_reqs.end(), ch.joiners.begin(), ch.joiners.end());
+          if (!next_reqs.empty() && ch.round >= max_rounds) drain_req = true;  // the room held for them is used up
+        }
+        ch.joiners.clear();
+        if (guests && !drain_req && !next_reqs.empty()) {
+          // Callers left and more groups than needed go round: this one joins another that is on its way.
+          int32_t writers = static_cast<int32_t>(next_reqs.size());
+          int32_t live = 1;
+          TreeCohortState* other = nullptr;
+          for (auto& o : cohorts) {
+            if (&o == &ch || !o.live) continue;
+            ++live, writers += callers_in(o);
+            if (o.travelling && (!other || callers_in(o) < callers_in(*other))) other = &o;
+          }
+          const int32_t want = groups_for(writers);
+          int32_t size = 1;
+          while (size * want < writers) size *= 2;
+          if (live > want && other && callers_in(*other) + static_cast<int32_t>(next_reqs.size()) <= std::min(size, most_in_group)) {
+            other->joiners.insert(other->joiners.end(), next_reqs.begin(), next_reqs.end());
+            other->round = std::max(other->round, ch.round);  // no one runs past the rounds his room was held for
+            next_reqs.clear();
+          }
+        }
+        ch.live = !next_reqs.empty();
         const bool schedule_next =
             !drain_req && ch.round < max_rounds && !next_reqs.empty() &&
-            next_reqs.size() <= ch.cur_reqs.size();
+            (guests ? next_reqs.size() <= static_cast<size_t>(most_in_group) : next_reqs.size() <= ch.cur_reqs.size());
         std::vector<int32_t> next_anchors;
         if (schedule_next) {
           for (auto& r : next_reqs) {
-            r.max_nodes = std::min<int32_t>(r.max_nodes, plan.per_stream_nodes);
+            if (!guests) r.max_nodes = std::min<int32_t>(r.max_nodes, plan.per_stream_nodes);
             r.max_accept = std::min<int32_t>(r.max_accept, r.max_nodes);
             next_anchors.push_back(r.anchor_tok);
           }
@@ -29703,21 +30934,34 @@ class MuseGlimmerEngine {
     stage_cv[0].notify_all();
     for (auto& w : workers) w.join();
 
+    // When one card fails, its neighbours' waits are called off: they only say so. The one with a reason of its own is named.
+    const auto called_off = [](const std::string& e) { return e.find("cancel") != std::string::npos; };
+    if (std::any_of(stage_errs.begin(), stage_errs.end(), [&](const std::string& e) { return !e.empty() && !called_off(e); })) {
+      for (size_t si = 0u; si < stage_errs.size(); ++si) {
+        if (!stage_ok[si] && (stage_errs[si].empty() || called_off(stage_errs[si]))) stage_ok[si] = 1u, stage_errs[si].clear();
+      }
+    }
     if (const std::string perr = muse_pp::format_pp_stage_failure("PP DFlash-2 ring stage", stage_ok, stage_errs);
         !perr.empty()) {
       for (const auto& r : all_reqs) reset_slot(r.slot_id);
+      for (const auto* rd : reads) reset_slot(rd->slot_id);
       err = perr;
       return false;
     }
     out_total_tokens = total_toks;
+    for (size_t si = 0u; si < moves.size(); ++si) {
+      for (const auto& m : moves[si]) std::fprintf(stderr, "[trace] %zu %c %d %d %.1f %.1f\n", si + 1u, m.what, m.rows, m.whose, static_cast<double>(m.from), static_cast<double>(m.to));
+    }
+    note_pp_balance(sprof);
     if (prof_ring && sprof[static_cast<size_t>(tail_si)].n_fwd >= 4) {
       const double wall_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_ring_wall0).count();
       std::fprintf(stderr,
-          "[pp_ring_prof] B=%d K=%zu V_b=%d M=%d wall=%.1fms toks=%lld (%.1f tok/s)\n",
+          "[pp_ring_prof] B=%d K=%zu V_b=%d M=%d wall=%.1fms toks=%lld (%.1f tok/s) writing=%.2f of the groups rests=%d/%.0fms\n",
           B, K, plan.per_stream_nodes, plan.max_cohort_rows, wall_ms,
           static_cast<long long>(total_toks),
-          wall_ms > 0.0 ? (1000.0 * static_cast<double>(total_toks) / wall_ms) : 0.0);
+          wall_ms > 0.0 ? (1000.0 * static_cast<double>(total_toks) / wall_ms) : 0.0,
+          static_cast<double>(groups_at_checks) / static_cast<double>(std::max<int64_t>(1, sprof[static_cast<size_t>(tail_si)].n_fwd)), n_rests, rest_ms);
       for (int32_t si = 0; si < n_stages; ++si) {
         const auto& sp = sprof[static_cast<size_t>(si)];
         const double nf = static_cast<double>(std::max<int64_t>(1, sp.n_fwd));
@@ -29725,18 +30969,18 @@ class MuseGlimmerEngine {
         const double nc = static_cast<double>(std::max<int64_t>(1, sp.n_compact));
         if (si + 1 < n_stages) {
           std::fprintf(stderr,
-              "  s%d: n=%lld fwd_rpc=%.2fms (h2d=%.2f gpu=%.2f d2h=%.2f) compact=%.2fms emb=%.2fms | tot_busy=%.1fms wait=%.1fms\n",
+              "  s%d: n=%lld fwd_rpc=%.2fms (h2d=%.2f gpu=%.2f d2h=%.2f) compact=%.2fms emb=%.2fms | tot_busy=%.1fms wait=%.1fms reads=%.1fms/%lld\n",
               si, static_cast<long long>(sp.n_fwd),
               sp.fwd_rpc_ms / nf, sp.h2d_ms / nf, sp.gpu_ms / nf, sp.d2h_ms / nf,
               sp.compact_ms / nc, sp.embed_ms / nc,
-              sp.fwd_rpc_ms + sp.compact_ms + sp.embed_ms, sp.wait_ms);
+              sp.fwd_rpc_ms + sp.compact_ms + sp.embed_ms, sp.wait_ms, sp.read_ms, static_cast<long long>(sp.n_read));
         } else {
           std::fprintf(stderr,
-              "  s%d(TAIL): n=%lld draft_rpc=%.2fms(gpu=%.2f) + verify_rpc=%.2fms(restore=%.2f h2d=%.2f gpu=%.2f d2h=%.2f commit+path=%.2f) | tot_busy=%.1fms wait=%.1fms\n",
+              "  s%d(TAIL): n=%lld draft_rpc=%.2fms(gpu=%.2f) + verify_rpc=%.2fms(restore=%.2f h2d=%.2f gpu=%.2f d2h=%.2f commit+path=%.2f) | tot_busy=%.1fms wait=%.1fms reads=%.1fms/%lld\n",
               si, static_cast<long long>(sp.n_fwd),
               sp.draft_rpc_ms / nd, sp.draft_gpu_ms / nd,
               sp.fwd_rpc_ms / nf, sp.st2_restore_ms / nf, sp.h2d_ms / nf, sp.gpu_ms / nf, sp.d2h_ms / nf, sp.st2_commit_ms / nf,
-              sp.draft_rpc_ms + sp.fwd_rpc_ms, sp.wait_ms);
+              sp.draft_rpc_ms + sp.fwd_rpc_ms, sp.wait_ms, sp.read_ms, static_cast<long long>(sp.n_read));
         }
       }
       std::fflush(stderr);
@@ -29956,6 +31200,7 @@ class MuseGlimmerEngine {
     bool precompacted_taps = false;
     if (dflash2_loaded_ && stage_io != nullptr &&
         (stage_io->deferred_ext_taps_bf16 != nullptr || stage_io->deferred_ext_taps_f16 != nullptr)) {
+      if (stage_io->load_ext_taps && !stage_io->load_ext_taps(err)) return false;
       const auto t_dtap0 = std::chrono::steady_clock::now();
       const size_t tap_dim = static_cast<size_t>(df_cfg_.target_layer_ids.size()) * static_cast<size_t>(df_cfg_.dim);
       int32_t sum_keep = 0;
@@ -30410,9 +31655,13 @@ class MuseGlimmerEngine {
               df_layer_kptrs_buf_.va + (static_cast<size_t>(l) * kLayerPtrStride + static_cast<size_t>(c0)) * sizeof(uint64_t);
           const uint64_t layer_vp_va =
               df_layer_vptrs_buf_.va + (static_cast<size_t>(l) * kLayerPtrStride + static_cast<size_t>(c0)) * sizeof(uint64_t);
-          const bool shared_fits = df_kv_tq4_ && B_blk <= 16 && df_cfg_.n_heads == 4 * df_cfg_.n_kv_heads && df_cfg_.head_dim == 128;
+          [[maybe_unused]] const bool shared_fits = df_kv_tq4_ && B_blk <= 16 && df_cfg_.n_heads == 4 * df_cfg_.n_kv_heads && df_cfg_.head_dim == 128;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+          const GpuKernelInfo* shared_ki = nullptr;  // that kernel's grid is not CUDA's, which launches a group a query head
+#else
           const GpuKernelInfo* shared_ki = shared_fits ? k_.dflash_bidir_attn_shared_tq4 : nullptr;
-          uint16_t attn_bx = 128u;
+#endif
+          [[maybe_unused]] uint16_t attn_bx = 128u;
 #if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
           if (shared_ki != nullptr) attn_bx = 512u;
           if (shared_fits && B_blk <= 8 && k_.dflash_bidir_attn_shared8_tq4 != nullptr) {
@@ -30423,9 +31672,29 @@ class MuseGlimmerEngine {
           const GpuKernelInfo* attn_ki = (shared_ki != nullptr) ? shared_ki
                                          : df_kv_tq4_           ? k_.dflash_bidir_attn_tiled_tq4
                                                                 : k_.dflash_bidir_attn_tiled;
-          const uint32_t attn_gy = static_cast<uint32_t>((shared_ki != nullptr) ? cc : M_df);
+          [[maybe_unused]] const uint32_t attn_gy = static_cast<uint32_t>((shared_ki != nullptr) ? cc : M_df);
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
-          if (!emit(attn_ki, static_cast<uint32_t>(df_cfg_.n_heads),
+          const bool packed = df_attn_packed_ && df_kv_tq4_ && k_.dflash_bidir_attn_packed_tq4 != nullptr &&
+                              df_cfg_.head_dim == 128 && df_eff_swa_window_ > 0 && df_eff_swa_window_ <= df_swa_ring_cap_;
+          if (packed) {
+            const int32_t splits = muse_tree::drafter_attention_splits(
+                static_cast<int32_t>(cuda_->sm_count()), df_cfg_.n_heads * cc, B_blk);
+            if (!emit(k_.dflash_bidir_attn_packed_tq4, static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(cc),
+                      static_cast<uint32_t>(splits), 128, 1, 1, [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(df_va(df_sc_.q_off), err) && kp.push_ptr(layer_kp_va, err) &&
+                               kp.push_ptr(layer_vp_va, err) && kp.push_ptr(df_cl_va, err) &&
+                               kp.push_ptr(df_va(df_sc_.blk_k_f16_off), err) && kp.push_ptr(df_va(df_sc_.blk_v_f16_off), err) &&
+                               kp.push_ptr(df_va(df_sc_.attn_out_off), err) && kp.push_ptr(df_va(df_sc_.act_f16_off), err) &&
+                               kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(df_cfg_.n_heads, err) &&
+                               kp.push<int32_t>(df_cfg_.n_kv_heads, err) && kp.push<int32_t>(df_eff_swa_window_, err) &&
+                               kp.push<int32_t>(df_swa_ring_cap_, err) &&
+                               kp.push<int32_t>(static_cast<int32_t>(df_kv_row_bytes_), err) &&
+                               kp.push_ptr(df_attn_parts_buf_.va + df_attn_parts_off_, err) &&
+                               kp.push_ptr(df_attn_parts_buf_.va, err) && kp.push<int32_t>(splits, err);
+                      })) {
+              return false;
+            }
+          } else if (!emit(attn_ki, static_cast<uint32_t>(df_cfg_.n_heads),
                     static_cast<uint32_t>(cc), 1, 128, 1, 1,
 #else
           if (!emit(attn_ki, static_cast<uint32_t>(df_cfg_.n_kv_heads), attn_gy, 1, attn_bx, 1, 1,
@@ -30580,7 +31849,8 @@ class MuseGlimmerEngine {
                   p_f16 + static_cast<size_t>(row0) * D * sizeof(uint16_t),
                   p_qs + static_cast<size_t>(row0) * D,
                   p_qd + static_cast<size_t>(row0) * (D / 32) * sizeof(float),
-                  mc, 0ull, 0ull, /*sparse_only=*/true, err, /*apply_softcap=*/false) ||
+                  mc, 0ull, 0ull, /*sparse_only=*/true, err, /*apply_softcap=*/false,
+                  draft_shortlist_k(mc, Ktop)) ||
               !emit(k_.topk_sparse_f32, static_cast<uint32_t>(mc), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(sl_scratch_buf_.va + sl_out_ids_off_, err) &&
@@ -30616,7 +31886,8 @@ class MuseGlimmerEngine {
                   df_va(df_sc_.act_f16_off) + static_cast<size_t>(row0) * D * sizeof(uint16_t),
                   df_va(df_sc_.x_qs_off) + static_cast<size_t>(row0) * D,
                   df_va(df_sc_.x_qd_off) + static_cast<size_t>(row0) * (D / 32) * sizeof(float),
-                  mc, 0ull, 0ull, /*sparse_only=*/true, err, /*apply_softcap=*/false) ||
+                  mc, 0ull, 0ull, /*sparse_only=*/true, err, /*apply_softcap=*/false,
+                  draft_shortlist_k(mc, Ktop)) ||
               !emit(k_.topk_sparse_f32, static_cast<uint32_t>(mc), 1, 1, 256, 1, 1,
                     [&](GpuArgPacker& kp) {
                       return kp.push_ptr(sl_scratch_buf_.va + sl_out_ids_off_, err) &&
@@ -31669,11 +32940,42 @@ class MuseGlimmerEngine {
   int32_t pp_total_taps_ = 0;
   bool pp_need_f32_taps_ = false;
   double last_rf_h2d_ms_ = 0.0;
+  double last_rf_wait_ms_ = 0.0;
+  double last_rf_tap_ms_ = 0.0;
+  double last_op_ms_ = 0.0;
+  struct PpStepProf {
+    bool chain = false;
+    int32_t n = 0;
+    double embed = 0.0, draft = 0.0, draft_gpu = 0.0, forward = 0.0, compact = 0.0;
+    std::vector<std::array<double, 7>> stage;
+  } pp_step_prof_;
+  std::chrono::steady_clock::time_point pp_switch_read_at_{};
+  std::string pp_switch_words_;
+  int32_t page_audits_asked_ = 0;
+  bool ring_ends_with_its_reads_ = false;
+  int32_t loop_sort_from_ = 64;   // rows from which a read sorts out those the Loop is done with after each pass
+  int32_t fitq2_iu4_from_ = 64;   // rows from which a read multiplies with 4-bit activations (NVIDIA)
+  bool narrow_kernels_ = true;    // the columns kernel for K and V; `narrow=0` brings back the one before
+  int32_t pp_lone_nodes_ = 0;     // nodes of a lone caller's tree, 0 for what the request asks
+  int32_t cold_read_steps_ = 0;   // the switch file's stride=N: steps a lone cold read waits between two pieces; 0 as built
+  int32_t pp_ring_trace_ms_ = 0;  // the switch file's trace=N: the next ring prints what each card did in its first N ms
+  bool prefill_iu4_paused_ = false;  // read with 8-bit activations although --prefill-iu4 is set, to compare both
+  bool df_attn_packed_ = false;      // the drafter's packed attention: off until a card shows it drafts as well (dfattn=1)
+  size_t df_attn_parts_off_ = 0u;
+  [[nodiscard]] bool short_reads_on_tree_path() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    return opts_.pp_short_reads != 0;
+#else
+    return opts_.pp_short_reads > 0;
+#endif
+  }
+  bool lm_head_regb_ = true;    // the faster word-scoring kernel, when its module is loaded
+  int32_t full_tree_splits_override_ = 0;  // > 0: measured split count for the whole-walk look-back
   double last_rf_gpu_ms_ = 0.0;
   double last_rf_d2h_ms_ = 0.0;
   double last_st2_restore_ms_ = 0.0;
   double last_st2_commit_ms_ = 0.0;
-  GpuBuf df_tap_buf_{}, df_tap_compact_buf_{}, df_layer_kptrs_buf_{}, df_layer_vptrs_buf_{}, df_scratch_buf_{}, df_io_scratch_buf_{};
+  GpuBuf df_tap_buf_{}, df_tap_compact_buf_{}, df_layer_kptrs_buf_{}, df_layer_vptrs_buf_{}, df_attn_parts_buf_{}, df_scratch_buf_{}, df_io_scratch_buf_{};
   DFlash2ScratchOffsets df_sc_{};
   int32_t df_eff_swa_window_ = 0;
   int32_t df_swa_ring_cap_ = 0;
@@ -33527,7 +34829,6 @@ class MuseGlimmerEngine {
   size_t kv_pool_limit_bytes_ = 0;
   std::atomic<int32_t> clock_ahead_s_{0};
   uint64_t slot_use_clock_ = 0;
-  int32_t pp_ring_groups_ = 0;  // > 0: measured number of decode groups in the ring; 0 follows the stage count
   bool initialized_ = false;
   bool model_loaded_ = false;
   bool dflash2_loaded_ = false;

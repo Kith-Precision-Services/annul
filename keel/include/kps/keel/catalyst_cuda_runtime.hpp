@@ -24,6 +24,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -1033,11 +1034,13 @@ class CudaRuntime {
     opt_sym(cuDeviceGetByPCIBusId_, "cuDeviceGetByPCIBusId");
     opt_sym(cuDeviceGetPCIBusId_, "cuDeviceGetPCIBusId");
     opt_sym(cuLaunchKernelEx_, "cuLaunchKernelEx");
+    opt_sym(cuEventElapsedTime_, "cuEventElapsedTime");
     opt_sym(cuMemGetAllocationGranularity_, "cuMemGetAllocationGranularity");
     opt_sym(cuMemAddressReserve_, "cuMemAddressReserve");
     opt_sym(cuMemAddressFree_, "cuMemAddressFree");
     opt_sym(cuMemCreate_, "cuMemCreate");
     opt_sym(cuMemRelease_, "cuMemRelease");
+    opt_sym(cuCtxSetFlags_, "cuCtxSetFlags");
     opt_sym(cuMemMap_, "cuMemMap");
     opt_sym(cuMemUnmap_, "cuMemUnmap");
     opt_sym(cuMemSetAccess_, "cuMemSetAccess");
@@ -1131,6 +1134,10 @@ class CudaRuntime {
     if (capture_stream_ && cuStreamDestroy_) {
       (void)cuStreamDestroy_(capture_stream_);
       capture_stream_ = nullptr;
+    }
+    if (initialized_) kprof_dump_and_reset("shutdown");
+    for (auto& ev : kprof_ev_) {
+      if (ev != nullptr) destroy_event(ev);
     }
     if (stream_ && cuStreamDestroy_) {
       (void)cuStreamDestroy_(stream_);
@@ -1632,7 +1639,87 @@ class CudaRuntime {
     return true;
   }
 
+  // Per-kernel GPU time from CUDA events around each eager launch (ANNUL_CUDA_KPROF=1; graph replays
+  // bypass launch_raw, so profile with --no-graphs). Launches are serialized while it is on.
+  // Reports itself every kKprofReportLaunches, so each pipeline stage's worker process prints its own.
+  [[nodiscard]] static bool kprof_enabled() noexcept {
+    static const bool on = []() {
+      const char* v = std::getenv("ANNUL_CUDA_KPROF");
+      return v && *v && *v != '0';
+    }();
+    return on;
+  }
+
+  // Pauses the timing on a running server, so one load gives both honest speeds and a kernel table.
+  void set_kprof_paused(bool paused) noexcept { kprof_paused_ = paused; }
+
+  // How a host thread waits for the card: 0 = the driver's choice (it spins), 1 = yield, 2 = sleep until the card signals.
+  // Eight workers spin on four cores there, so the choice can matter once every card is busy.
+  bool set_host_wait(int mode) noexcept {
+    const unsigned int flags = (mode == 2) ? 0x04u : (mode == 1) ? 0x02u : 0x00u;
+    return cuCtxSetFlags_ != nullptr && cuCtxSetFlags_(flags) == kCudaSuccess;
+  }
+
+  void kprof_reset() noexcept {
+    kprof_stats_.clear();
+    kprof_launches_ = 0u;
+  }
+
+  void kprof_dump_and_reset(std::string_view label) {
+    if (kprof_stats_.empty()) return;
+    std::vector<std::pair<std::string, KprofStat>> rows(kprof_stats_.begin(), kprof_stats_.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double total = 0.0;
+    for (const auto& r : rows) total += r.second.ms;
+    std::fprintf(stderr, "\n[catalyst-cuda kprof] card=%s %.*s (gpu=%.3f ms, launches=%llu)\n", pci_bdf_.c_str(),
+                 static_cast<int>(label.size()), label.data(), total,
+                 static_cast<unsigned long long>(kprof_launches_));
+    for (size_t i = 0; i < std::min<size_t>(rows.size(), 60u); ++i) {
+      const auto& [name, st] = rows[i];
+      std::fprintf(stderr, "  %5.1f%%  %9.3f ms  %6llu x  avg=%8.2f us  %s\n",
+                   100.0 * st.ms / std::max(1e-9, total), st.ms, static_cast<unsigned long long>(st.calls),
+                   1000.0 * st.ms / static_cast<double>(st.calls), name.c_str());
+    }
+    std::fflush(stderr);
+    kprof_reset();
+  }
+
   [[nodiscard]] bool launch_raw(
+      const CudaKernelInfo& k,
+      uint32_t gx,
+      uint32_t gy,
+      uint32_t gz,
+      uint16_t bx,
+      uint16_t by,
+      uint16_t bz,
+      void** arg_ptrs,
+      std::string& err,
+      CUstream target_stream = nullptr) {
+    if (!kprof_enabled() || kprof_paused_ || cuEventElapsedTime_ == nullptr) {
+      return launch_on_stream(k, gx, gy, gz, bx, by, bz, arg_ptrs, err, target_stream);
+    }
+    const CUstream s = target_stream ? target_stream : stream_;
+    for (auto& ev : kprof_ev_) {
+      if (ev == nullptr && !create_event(ev, err, /*flags=*/0u)) return false;
+    }
+    float ms = 0.0f;
+    if (cuEventRecord_(kprof_ev_[0], s) != kCudaSuccess ||
+        !launch_on_stream(k, gx, gy, gz, bx, by, bz, arg_ptrs, err, target_stream) ||
+        cuEventRecord_(kprof_ev_[1], s) != kCudaSuccess ||
+        cuEventSynchronize_(kprof_ev_[1]) != kCudaSuccess ||
+        cuEventElapsedTime_(&ms, kprof_ev_[0], kprof_ev_[1]) != kCudaSuccess) {
+      if (err.empty()) err = "Catalyst-CUDA: kprof event timing failed for " + k.name;
+      return false;
+    }
+    // Keyed by grid too: a kernel's cost depends on how many workgroups it launches and into how many splits.
+    auto& st = kprof_stats_[k.name + " [" + std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz) + "]"];
+    ++st.calls;
+    st.ms += static_cast<double>(ms);
+    if (++kprof_launches_ >= kKprofReportLaunches) kprof_dump_and_reset("periodic");
+    return true;
+  }
+
+  [[nodiscard]] bool launch_on_stream(
       const CudaKernelInfo& k,
       uint32_t gx,
       uint32_t gy,
@@ -1687,7 +1774,7 @@ class CudaRuntime {
       for (uint32_t i = 0; i < d.arg_count; ++i) {
         ptrs[i] = seq.arg_blob.data() + seq.arg_offsets[d.arg_offsets_begin + i];
       }
-      if (!launch_raw(*d.kernel, d.gx, d.gy, d.gz, d.bx, d.by, d.bz, ptrs.data(), err, cap_s)) {
+      if (!launch_on_stream(*d.kernel, d.gx, d.gy, d.gz, d.bx, d.by, d.bz, ptrs.data(), err, cap_s)) {
         CUgraph dummy = nullptr;
         (void)cuStreamEndCapture_(cap_s, &dummy);
         if (dummy) (void)cuGraphDestroy_(dummy);
@@ -1769,6 +1856,7 @@ class CudaRuntime {
   CUresult (*cuDeviceGetName_)(char*, int, CUdevice) = nullptr;
   CUresult (*cuDeviceGetAttribute_)(int*, int, CUdevice) = nullptr;
   CUresult (*cuCtxCreate_)(CUcontext*, unsigned int, CUdevice) = nullptr;
+  CUresult (*cuCtxSetFlags_)(unsigned int) = nullptr;
   CUresult (*cuCtxDestroy_)(CUcontext) = nullptr;
   CUresult (*cuCtxSetCurrent_)(CUcontext) = nullptr;
   CUresult (*cuMemGetInfo_)(size_t*, size_t*) = nullptr;
@@ -1783,9 +1871,19 @@ class CudaRuntime {
   CUresult (*cuStreamCreate_)(CUstream*, unsigned int) = nullptr;
   CUresult (*cuStreamDestroy_)(CUstream) = nullptr;
   CUresult (*cuStreamSynchronize_)(CUstream) = nullptr;
+  struct KprofStat {
+    uint64_t calls = 0;
+    double ms = 0.0;
+  };
+  static constexpr uint64_t kKprofReportLaunches = 20000u;
+  std::map<std::string, KprofStat> kprof_stats_;
+  uint64_t kprof_launches_ = 0u;
+  bool kprof_paused_ = false;
+  std::array<CUevent, 2> kprof_ev_{};
   CUresult (*cuEventCreate_)(CUevent*, unsigned int) = nullptr;
   CUresult (*cuEventDestroy_)(CUevent) = nullptr;
   CUresult (*cuEventRecord_)(CUevent, CUstream) = nullptr;
+  CUresult (*cuEventElapsedTime_)(float*, CUevent, CUevent) = nullptr;
   CUresult (*cuEventSynchronize_)(CUevent) = nullptr;
   CUresult (*cuStreamWaitEvent_)(CUstream, CUevent, unsigned int) = nullptr;
   CUresult (*cuModuleLoadData_)(CUmodule*, const void*) = nullptr;

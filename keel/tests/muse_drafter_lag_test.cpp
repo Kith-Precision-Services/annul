@@ -4,6 +4,7 @@
 // A warm Muse page whose assistant fell behind, as after a plain batch: the page is kept, no stale row drafts,
 // and drafting returns once a whole window is rebuilt. Over a tiny target and a tiny DFlash-2 assistant.
 
+#include "kps/serve/muse_word_check.hpp"
 #include "muse_tiny_model.hpp"
 
 #include <algorithm>
@@ -16,6 +17,8 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <thread>
@@ -687,11 +690,21 @@ void test_a_turn_steps_back_to_where_its_prompt_ended(Seat& s) {
   const Toks asked = page(kAsked, 3), further = page(20, 9);
   const auto first_words = [&](int32_t n) { return Toks(asked.begin(), asked.begin() + n); };
   uint64_t used = 0;
-  for (const bool parked : {false, true}) {
+  for (const int32_t kept : {0, 1, 2}) {  // in her lane, in host memory while she waits, on the card as a stage of a split seat keeps it
+    const bool parked = kept == 1, as_a_stage = kept == 2;
     for (const int32_t back : {0, 10}) {  // the next prompt may also end the asked words a little sooner
       s.engine.reset_all_slots();
-      const Toks asked = page(kAsked, 3 + 2 * parked + (back > 0));  // no copy of an earlier round fits
+      const Toks asked = page(kAsked, 3 + 2 * kept + (back > 0));  // no copy of an earlier round fits
       const Seat::Read first = s.read(0, asked);
+#if ANNUL_MUSE_HAS_GPU
+      if (std::string err; as_a_stage) {
+        const int32_t from = kAsked - s.engine.dflash_swa_ring_cap();  // both rings hold that many
+        assert(!s.engine.save_stage_mark(0, kAsked - 1, from, from, back > 0, err));  // not the page that stands there
+        assert(s.engine.save_stage_mark(0, kAsked, from, from, back > 0, err) && s.engine.standby_stats().marks == 1);
+      }
+#else
+      if (as_a_stage) continue;
+#endif
       s.write_alone(0, first.next, kSaid);
       assert(s.engine.slot_pos(0) == kAsked + kSaid && s.engine.standby_stats().marks == 1);
       const Toks turn = join(Toks(asked.begin(), asked.end() - back), further);
@@ -703,6 +716,20 @@ void test_a_turn_steps_back_to_where_its_prompt_ended(Seat& s) {
       assert_same_mind(again, s.afresh(turn));
       assert(!s.refuses_to_draft(0, again.next));
     }
+  }
+
+  // The start-up word check asks the same of the real model: every score after a long answer is the score without one.
+  if (s.engine.max_slots() >= 2) {
+    std::vector<kps::serve::muse_word_check::Row> quiet, said;
+    int32_t kept = 0;
+    std::string err;
+    s.engine.reset_all_slots();
+    const std::vector<Toks> texts = {page(kAsked + 80, 21), page(kAsked + 80, 22)};
+    assert(kps::serve::muse_word_check::score_step_back(s.engine, texts, kAsked, 8, 0, quiet, kept, err) && kept == kAsked - 2);
+    s.engine.reset_all_slots();
+    assert(kps::serve::muse_word_check::score_step_back(s.engine, texts, kAsked, 8, kSaid, said, kept, err) && kept == kAsked - 2);
+    assert(quiet.size() == 16 && quiet == said);
+    used = s.engine.standby_stats().marks_used;
   }
 
   // Further back than the mark reaches, everything is read again.
@@ -722,6 +749,122 @@ void test_a_turn_steps_back_to_where_its_prompt_ended(Seat& s) {
   s.engine.reset_all_slots();
   assert(s.engine.standby_stats().marks == 0 && s.engine.standby_stats().mark_bytes == 0);
   std::printf("[PASS] after a long answer a turn steps back to where its prompt ended, in its lane and from host memory\n");
+}
+
+// Lays every row `lane` holds of `prompt` beside the same row of the page in lane 2, which was read from nothing.
+struct RowsSeen {
+  double own = 0.0, strangers = 9.0;  // the farthest of his own rows, the nearest of somebody else's
+  int64_t rows = 0;
+  void lay_beside(Seat& s, int32_t lane, const Toks& prompt, const std::string& when) {
+#if ANNUL_MUSE_HAS_GPU
+    MusePageAudit seen;
+    assert(s.engine.slot_tokens(lane) == prompt && s.engine.audit_page(lane, 2, seen, s.err));
+    if (seen.own > 0.5f) {
+      std::fprintf(stderr, "[NOTE] %s of %zu words, lane %d: %s, layer %d, row %d stands %.2f off\n", when.c_str(), prompt.size(), lane, seen.part, seen.layer,
+                   seen.place, static_cast<double>(seen.own));
+    }
+    assert(seen.own <= 0.5f);
+    own = std::max(own, static_cast<double>(seen.own));
+    strangers = std::min(strangers, static_cast<double>(seen.stranger));
+    rows += seen.rows;
+#else
+    (void)s, (void)lane, (void)prompt, (void)when;
+#endif
+  }
+};
+
+// She answers in a few words, takes the answer back and asks something shorter. Her page is then shorter than it was, and
+// the oldest rows her rings could hold are the taken-back answer's. A copy made now must not count them: whoever opens
+// from it and parts a little earlier would look at them.
+void test_a_copy_leaves_out_what_a_longer_answer_wrote_over(Seat& s) {
+#if ANNUL_MUSE_HAS_GPU
+  RowsSeen seen;
+  int32_t from_copies = 0, n = 0;
+  for (const int32_t said : {6, 14, 22, 30}) {
+    for (const int32_t back : {2, 9, 16, 23, 30}) {
+      s.engine.reset_all_slots();
+      const Toks base = page(400, 40 + n), asked = join(base, page(4, 90 + n)), part = join(Toks(asked.begin(), asked.end() - back), page(12, 130 + n));
+      ++n;
+      const int32_t next = s.read(0, base).next;
+      for (int32_t i = 0; i < 4; ++i) {  // the copy of what she read first is whole: it must be gone
+        s.engine.reset_slot(1);
+        s.read(1, page(300, 500 + i));
+      }
+      s.engine.reset_slot(1);
+      s.write_alone(0, next, said);
+      const int32_t stepped_back_to = s.read(0, asked, true, static_cast<int32_t>(asked.size())).warm;
+      assert(stepped_back_to >= 400);
+      if (s.engine.memory_stats().kv_snapshot_resident_bytes == 0u) {
+        std::printf("[SKIP] this module cannot copy a page\n");
+        return;
+      }
+      s.engine.reset_slot(0);  // her lane is lost, the copy stays
+      const auto r = s.read(1, part);
+      if (r.warm == 0) continue;  // the copy cannot vouch for the rows she would look at
+      ++from_copies;
+      const auto f = s.afresh(part);
+      seen.lay_beside(s, 1, part, "after " + std::to_string(said) + " words taken back, parting " + std::to_string(back) + " early, kept " + std::to_string(r.warm));
+      assert_same_mind(r, f);
+    }
+  }
+  assert(from_copies > 0);
+  std::printf("[PASS] a copy leaves out what a longer answer wrote over: %d openings from one, the farthest row %.3f off\n", from_copies, seen.own);
+#else
+  (void)s;
+#endif
+}
+
+// Conversations of every kind take turns in two lanes: they go on, leave an answer out, ask the same again, stop sooner,
+// open with the same instructions as someone else, wait in host memory, lose their page. After every read that kept
+// something, each row the lane holds is laid beside the same row of a page read from nothing. A stranger's row, or her own
+// from an answer she took back, stands far off; the same words read in other steps differ by rounding.
+void test_no_page_ever_holds_a_row_that_is_not_its_own(Seat& s) {
+#if ANNUL_MUSE_HAS_GPU
+  constexpr int32_t kTalks = 6, kSteps = 260;
+  std::mt19937 dice(20261227u);
+  const auto roll = [&](int32_t lo, int32_t hi) { return lo + static_cast<int32_t>(dice() % static_cast<uint32_t>(hi - lo + 1)); };
+  const auto fresh_words = [&](int32_t n) { Toks w; while (static_cast<int32_t>(w.size()) < n) w.push_back(roll(6, 125)); return w; };
+  struct Talk { Toks words; int32_t asked = 0; };
+  std::vector<Talk> talks(kTalks);
+  const Toks opening = fresh_words(150);
+  RowsSeen seen;
+  int32_t kept_reads = 0, from_marks = 0, kinds[6] = {};
+  s.engine.reset_all_slots();
+  for (int32_t step = 0; step < kSteps; ++step) {
+    auto& t = talks[static_cast<size_t>(roll(0, kTalks - 1))];
+    Toks prompt;
+    const int32_t kind = t.words.empty() || t.words.size() > 1500u ? 5 : roll(0, 4);
+    if (kind == 5) prompt = roll(0, 1) ? join(opening, fresh_words(roll(5, 200))) : fresh_words(roll(60, 400));
+    if (kind == 0) prompt = join(t.words, fresh_words(roll(1, 90)));                                              // goes on
+    if (kind == 1 || kind == 4) prompt = join(Toks(t.words.begin(), t.words.begin() + t.asked), fresh_words(roll(1, 60)));  // leaves the answer out
+    if (kind == 2) prompt = Toks(t.words.begin(), t.words.begin() + t.asked);                                      // asks the same again
+    if (kind == 3) prompt = join(Toks(t.words.begin(), t.words.begin() + std::max(20, t.asked - roll(1, 70))), fresh_words(roll(1, 40)));  // stops sooner
+    ++kinds[kind];
+    // As a server would: the lane that keeps the most, and now and then the other one.
+    int32_t lane = s.engine.reusable_prefix_len(1, prompt) > s.engine.reusable_prefix_len(0, prompt) ? 1 : 0;
+    if (roll(0, 3) == 0) lane = 1 - lane;
+    const uint64_t used = s.engine.standby_stats().marks_used;
+    const auto r = s.read(lane, prompt, /*may_draft=*/true, kind == 5 ? 150 : 0);
+    from_marks += s.engine.standby_stats().marks_used > used;
+    if (r.warm > 0) {
+      ++kept_reads;
+      const auto f = s.afresh(prompt);
+      seen.lay_beside(s, lane, prompt, "step " + std::to_string(step) + ", kind " + std::to_string(kind) + ", kept " + std::to_string(r.warm));
+      assert_same_mind(r, f);
+    }
+    t.asked = static_cast<int32_t>(prompt.size());
+    static constexpr int32_t kAnswers[] = {0, 1, 7, 25, 33, 60, 130};
+    t.words = join(prompt, s.write_alone(lane, r.next, kAnswers[roll(0, 6)]));
+    if (roll(0, 5) == 0) (void)s.engine.run_standby(0.0);
+    if (roll(0, 11) == 0) (void)s.engine.evict_lru_slot(-1);
+    if (roll(0, 19) == 0) s.engine.reset_slot(roll(0, 1));
+  }
+  assert(kept_reads > kSteps / 3 && seen.strangers > 0.5);
+  std::printf("[PASS] no page ever holds a row that is not its own: %d reads that kept something, %d back to a mark, %lld rows; the farthest stood %.3f off, the nearest stranger %.2f\n",
+              kept_reads, from_marks, static_cast<long long>(seen.rows), seen.own, seen.strangers);
+#else
+  (void)s;
+#endif
 }
 
 void test_standby_copies_come_and_go(Seat& s) {
@@ -1618,6 +1761,21 @@ int main(int argc, char** argv) {
       test(*s);
     });
   };
+  const auto rows_of_every_kind = [&] {
+    for (const auto& shape : {Shape{.standby = true, .copies = 4}, Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .standby = true, .copies = 4},
+                              Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .trees = true, .standby = true, .blendq = "swa-f16,full-k=tq8", .copies = 4, .live_tail = true}}) {
+      on_a_fresh_seat(test_no_page_ever_holds_a_row_that_is_not_its_own, shape);
+    }
+    on_a_fresh_seat(test_a_copy_leaves_out_what_a_longer_answer_wrote_over, Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .copies = 4});
+  };
+  if (argc > 1 && std::string_view(argv[1]) == "--copies") {
+    on_a_fresh_seat(test_a_copy_leaves_out_what_a_longer_answer_wrote_over, Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .copies = 4});
+    return 0;
+  }
+  if (argc > 1 && std::string_view(argv[1]) == "--rows") {
+    rows_of_every_kind();
+    return 0;
+  }
   on_a_fresh_seat(test_alone_nothing_changes);
   if (argc > 1 && std::string_view(argv[1]) == "--alone") return all_tests_ran();
   on_a_fresh_seat(test_a_page_steps_back_no_further_than_a_window);
@@ -1653,6 +1811,7 @@ int main(int argc, char** argv) {
                             Shape{.target_window = 64, .assistant_window = 64, .ring = 96, .trees = true, .standby = true, .blendq = "swa-f16,full-k=tq8", .live_tail = true}}) {
     on_a_fresh_seat(test_a_turn_steps_back_to_where_its_prompt_ended, shape);
   }
+  rows_of_every_kind();
   on_its_own(test_a_short_pool_moves_pages_out_before_it_loses_any);
   on_a_fresh_seat(test_standby_copies_come_and_go, Shape{.standby = true, .standby_mib = 1});
   on_a_fresh_seat(test_a_crowd_with_less_time_pushes_nobody_out, Shape{.standby = true, .standby_mib = 1, .idle_ttl_s = 104400});

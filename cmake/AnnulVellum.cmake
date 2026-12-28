@@ -564,6 +564,14 @@ if(ANNUL_BUILD_TESTS)
   if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_loop_early_exit_test)
     target_compile_definitions(annul_muse_loop_early_exit_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
+  # The pipeline coordinator is compiled with any GPU backend; the rehearsal itself never opens a GPU.
+  if(ANNUL_BACKEND_CATALYST_METAL OR ANNUL_BACKEND_CATALYST_CUDA OR ANNUL_BACKEND_CATALYST_ZE)
+    annul_add_vellum_test(annul_muse_pp_ring_test
+      "keel/tests/muse_pp_ring_test.cpp")
+    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_pp_ring_test)
+      target_compile_definitions(annul_muse_pp_ring_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+    endif()
+  endif()
   annul_add_vellum_test(annul_muse_fitq2_test
     "keel/tests/muse_fitq2_test.cpp")
   annul_add_vellum_test(annul_muse_pp_plan_test
@@ -644,6 +652,16 @@ if(ANNUL_BUILD_TESTS)
     if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_muse_serve_test)
       target_compile_definitions(annul_muse_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
     endif()
+    # These need a loaded seat, so they are built and not run here: started like the serve, they walk instead of serving.
+    foreach(_seat_tool twin_walk visit_curve)
+      add_executable(annul_muse_${_seat_tool} "${ANNUL_REPO_ROOT}/serve/tests/muse_${_seat_tool}.cpp")
+      target_link_libraries(annul_muse_${_seat_tool} PRIVATE annul_serve_vellum_http PCRE2::8BIT)
+      foreach(_backend AQL CUDA ZE METAL)
+        if(ANNUL_BACKEND_CATALYST_${_backend})
+          target_compile_definitions(annul_muse_${_seat_tool} PRIVATE ANNUL_HAS_CATALYST_${_backend}=1)
+        endif()
+      endforeach()
+    endforeach()
   endif()
 
   # Wave 2A & 4C: Frontend peer smoke + full-stack loopback tests (when wide headers present)

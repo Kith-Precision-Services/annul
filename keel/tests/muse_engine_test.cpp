@@ -172,20 +172,12 @@ void run_mode_test(
     ext.push_back(77);
     assert(engine.reusable_prefix_len(0, ext) == static_cast<int32_t>(prompt.size()));
   }
-  // 2) Partial prefix reuse check:
-  // On GPU backends (ring cap = sliding_window + max_batch = 24 >= 14), all 10 prefix entries
-  // are intact in the ring (no wrap collision), so reusable == 10!
-  // On host ref (ring cap == sliding_window == 8 < 14), ring wrapped so reusable == 0.
+  // 2) A shorter prompt keeps the ten words it shares: the ring has room for a batch past the window (8 + 16 >= 14),
+  // on the host as on a card, so none of them was written over.
   {
     std::vector<int32_t> trunc(prompt.begin(), prompt.begin() + 10);
     trunc.push_back(99);
-#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
-    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
-    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     assert(engine.reusable_prefix_len(0, trunc) == 10);
-#else
-    assert(engine.reusable_prefix_len(0, trunc) == 0);
-#endif
   }
 
   // Sequential decode on slot 1 -> compare against prefill on slot 0!
@@ -5004,6 +4996,7 @@ void run_tail_fusion_solospec_test(
     return opts;
   };
 
+  bool halves = false;
   auto run_pass = [&](MuseWeightMode wm, bool use_graphs,
                       std::vector<float>& out_d0, std::vector<float>& out_d1,
                       std::vector<float>& out_d1_fresh, std::vector<float>& out_d_pos0,
@@ -5016,6 +5009,7 @@ void run_tail_fusion_solospec_test(
     assert(eng.load_from_memory(blob, arch, lerr));
     assert(eng.load_solospec_adapter(gguf_path, lerr));
     assert(eng.has_solospec_tail_fusion());
+    halves = eng.tree_looks_back_in_halves();
 
     // Draft at pos=0 (zero tap)
     assert(eng.forward_solospec_draft(0, bonus_tok, 0, nullptr, out_d_pos0, nullptr, lerr));
@@ -5102,8 +5096,10 @@ void run_tail_fusion_solospec_test(
   std::printf("[tail-fusion-bf16] d0(md=%.2e cos=%.6f) d1(md=%.2e cos=%.6f) tree_vs_fresh=%.2e b2_vs_fresh=%.2e lv128_k3_vs_fresh(md=%.2e cos=%.6f) graph=%.2e pos0_md=%.2e tap_sens=%.2e draft_ms(off=%.3f on=%.3f)\n",
               md_d0, cos_d0, md_d1, cos_d1, md_fresh, md_b2, md_lv, cos_lv, md_graph, md_ref_pos0, md_tap_sens, ms_off, ms_on);
   assert(md_graph <= 1e-5f);
-  assert(md_fresh <= 5e-4f);
-  assert(md_b2 <= 5e-4f);
+  // A draft after a tree against one after the same words one by one: bit for bit where both multiply alike, and on
+  // Apple's tensor unit within what rounding to 16-bit halves gives (8.0e-4 with that rounding alone, put in by hand).
+  assert(md_fresh <= (halves ? 1e-3f : 5e-4f));
+  assert(md_b2 <= (halves ? 1e-3f : 5e-4f));
   assert(md_tap_sens > 1e-2f);
 #if ANNUL_MUSE_HAS_GPU
   assert(md_lv < 1.5e-2f && cos_lv > 0.9999f);
@@ -6833,6 +6829,10 @@ void run_dflash2_fitq2_overlay_test(
     const MuseGlimmerArchConfig& arch,
     const std::vector<uint8_t>& blob,
     const char* hsaco_env) {
+#if !ANNUL_MUSE_HAS_GPU
+  std::printf("[DFlash2-FITQ2] SKIP: the drafter needs a card\n");
+  return;
+#endif
   for (int32_t df_layers : {3, 5}) {
     DetRng rng(20261224ull + static_cast<uint64_t>(df_layers));
     const auto asst_dir = write_tiny_assistant(/*window=*/64, arch.vocab_size, df_layers);

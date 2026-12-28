@@ -8,6 +8,7 @@
 
 #include "kps/keel/annul_commit.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
+#include "kps/serve/muse_word_check.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
 #include "kps/serve/muse_frame.hpp"
@@ -144,6 +145,19 @@ struct CliOptions {
   std::string ze_pci_bdf;
   std::vector<std::string> pp_devices;
   std::vector<int32_t> pp_layers;
+  bool pp_chain_step{true};
+  bool pp_ride_reads{true};
+  int32_t pp_ring_read_words{2048};
+  bool pp_ring_guests{false};
+  bool pp_ring_travel{false};
+  bool pp_ring_overtake{false};
+  int32_t pp_mark_spare_mib{0};
+  int32_t pp_ring_piece_rows{0};
+  int32_t pp_ring_read_share{0};
+  int32_t pp_ring_groups{0};
+  int32_t pp_ring_reads{kps::keel::muse_pp::kPpRingReadsPerTree};
+  int32_t pp_turn_marks{0};
+  int32_t pp_short_reads{-1};
   std::string pp_worker_shm;
   int32_t pp_worker_stage{-1};
   bool elastic_kv{true};
@@ -163,6 +177,7 @@ struct CliOptions {
   std::string kv_blendq{"off"};
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
+  int32_t dflash_draft_shortlist_k{0};
   double lm_head_shortlist_margin{0.0};
   double mlp_sparse_keep{1.0};
   double solospec_sparse_draft{1.0};
@@ -262,6 +277,19 @@ void print_usage(const char* argv0) {
       << "  --zebin <path>         Alias for --hsaco (Catalyst-ZE .zebin module)\n"
       << "  --ze-pci-bdf <bdf>     Select Catalyst-ZE Intel GPU by PCI BDF (e.g. 05:00.0 or 86:00.0)\n"
       << "  --pp-devices <a,b,c>   Asymmetric pipeline-parallel devices (PCI BDFs on ZE; ordinals or PCI BDFs on CUDA)\n"
+      << "  --pp-chain-step <on|off> Post a lone caller's step to every PP stage at once (default: on)\n"
+      << "  --pp-ride-reads <on|off> Short reads travel in the decode ring instead of stopping writers (default: on)\n"
+      << "  --pp-ring-read-words <N> The longest read that travels in the decode ring (default 2048)\n"
+      << "  --pp-ring-read-share <N> Tokens of reading that may pass each writing visit in the decode ring, 0 to count pieces (default 0)\n"
+      << "  --pp-ring-piece-rows <N> Words of a read that travel in the decode ring as one piece, 0 for as many as a tree has (default 0)\n"
+      << "  --pp-mark-spare-mib <N> Host memory that turn marks leave to other services (default 1024)\n"
+      << "  --pp-ring-overtake <on|off> In the decode ring a tree goes before the read pieces that wait at a card (default off)\n"
+      << "  --pp-ring-travel <on|off> In the decode ring rows travel between cards while these compute (NVIDIA; default off)\n"
+      << "  --pp-ring-guests <on|off> The decode ring takes in callers while it runs, and does not empty for them (default off)\n"
+      << "  --pp-ring-groups <stages|fit|N> Split serve: one decode group a card and one more, as many as do not stand in line, or N (default stages)\n"
+      << "  --pp-ring-reads <N>    Split serve: how many pieces of a read may pass each waiting group, 1..64 (default 16)\n"
+      << "  --pp-turn-marks <off|card|host> Split serve: keep the ring rows where each prompt ended, so a turn that leaves out her thinking finds its walk (default off)\n"
+      << "  --pp-short-reads <on|off> Split serve: reads of 5 to 64 words take the tree's look-back\n"
       << "  --pp-layers <n0,n1,..> Layer counts per PP stage or 'auto' (sum must equal n_layers)\n"
       << "  --weights <mxfp4|had128s4|mixa|bf16> Weight format (alias: --weight-format, default: mxfp4)\n"
       << "  --mixa-gguf <path>     Path to padded Mix-A GGUF (EXL3T16 + Q8_0/Q6_K + padkeep)\n"
@@ -282,6 +310,7 @@ void print_usage(const char* argv0) {
       << "  --kv-blendq <spec>     Selective KV promotion: off|swa-f16|global-early|balanced|full-k=tq8|full:<list> (default: off)\n"
       << "  --no-lm-head-shortlist Disable 2-bit split bit-plane lm_head shortlist\n"
       << "  --lm-head-shortlist-k <K> Shortlist candidate count K2 (default: 1024)\n"
+      << "  --dflash-draft-shortlist-k <K> Exact-rescore only K candidates per draft row (0=full shortlist; output is unaffected)\n"
       << "  --lm-head-shortlist-mode <m> auto|1b2b|2b|off (default: auto)\n"
       << "  --lm-head-shortlist-margin <F> Optional 2b margin fallback threshold (default: 0.0)\n"
       << "  --mlp-sparse-keep <F>  Opt-in exact-gate sparse MLP keep fraction for B=1 decode (0.1..1.0, default: 1.0 = off)\n"
@@ -575,6 +604,72 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (arg == "--ze-pci-bdf") opts.ze_pci_bdf = std::string(need_val(arg));
     else if (arg == "--pp-devices") {
       if (!kps::keel::muse_pp::parse_pp_devices(need_val(arg), opts.pp_devices, err)) return false;
+    } else if (arg == "--pp-chain-step") {
+      const auto v = need_val(arg);
+      if (v != "on" && v != "off") { err = "invalid --pp-chain-step (on|off)"; return false; }
+      opts.pp_chain_step = (v == "on");
+    } else if (arg == "--pp-ride-reads") {
+      const auto v = need_val(arg);
+      if (v != "on" && v != "off") { err = "invalid --pp-ride-reads (on|off)"; return false; }
+      opts.pp_ride_reads = (v == "on");
+    } else if (arg == "--pp-ring-overtake") {
+      const std::string v(need_val(arg));
+      if (v != "on" && v != "off") { err = "invalid --pp-ring-overtake (on|off)"; return false; }
+      opts.pp_ring_overtake = (v == "on");
+    } else if (arg == "--pp-ring-travel") {
+      const std::string v(need_val(arg));
+      if (v != "on" && v != "off") { err = "invalid --pp-ring-travel (on|off)"; return false; }
+      opts.pp_ring_travel = (v == "on");
+    } else if (arg == "--pp-mark-spare-mib") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > (1 << 20)) { err = "invalid --pp-mark-spare-mib"; return false; }
+      opts.pp_mark_spare_mib = static_cast<int32_t>(n);
+    } else if (arg == "--pp-ring-guests") {
+      const std::string v(need_val(arg));
+      if (v != "on" && v != "off") { err = "invalid --pp-ring-guests (on|off)"; return false; }
+      opts.pp_ring_guests = (v == "on");
+    } else if (arg == "--pp-ring-read-share") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 4096) { err = "invalid --pp-ring-read-share (expected 0..4096)"; return false; }
+      opts.pp_ring_read_share = static_cast<int32_t>(n);
+    } else if (arg == "--pp-ring-piece-rows") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 512) { err = "invalid --pp-ring-piece-rows (expected 0..512)"; return false; }
+      opts.pp_ring_piece_rows = static_cast<int32_t>(n);
+    } else if (arg == "--pp-ring-read-words") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > (1 << 30)) { err = "invalid --pp-ring-read-words (expected 1 or more)"; return false; }
+      opts.pp_ring_read_words = static_cast<int32_t>(n);
+    } else if (arg == "--pp-ring-groups") {
+      const std::string v(need_val(arg));
+      int64_t n = 0;
+      if (v == "fit") n = kps::keel::muse_pp::kPpRingGroupsFit;
+      else if (v != "stages" && (!parse_i64(v, n) || n < 1 || n > kps::keel::muse_pp::kMaxPpTreeCohorts)) {
+        err = "invalid --pp-ring-groups (expected stages, fit or a number)";
+        return false;
+      }
+      opts.pp_ring_groups = static_cast<int32_t>(n);
+    } else if (arg == "--pp-ring-reads") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 1 || n > 64) {
+        err = "invalid --pp-ring-reads (expected 1..64)";
+        return false;
+      }
+      opts.pp_ring_reads = static_cast<int32_t>(n);
+    } else if (arg == "--pp-turn-marks") {
+      const std::string v(need_val(arg));
+      if (v != "off" && v != "card" && v != "host") {
+        err = "invalid --pp-turn-marks (expected off, card or host)";
+        return false;
+      }
+      opts.pp_turn_marks = v == "card" ? 1 : v == "host" ? 2 : 0;
+    } else if (arg == "--pp-short-reads") {
+      const std::string v(need_val(arg));
+      if (v != "on" && v != "off") {
+        err = "invalid --pp-short-reads (expected on or off)";
+        return false;
+      }
+      opts.pp_short_reads = v == "on" ? 1 : 0;
     } else if (arg == "--pp-layers") {
       const auto v = need_val(arg);
       if (v == "auto") {
@@ -711,6 +806,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.lm_head_shortlist_k = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-draft-shortlist-k") {
+      int64_t n = 0; if (!parse_i64(need_val(arg), n) || (n != 0 && (n < 64 || n > 16384))) { err = "invalid --dflash-draft-shortlist-k (0 or 64..16384)"; return false; }
+      opts.dflash_draft_shortlist_k = static_cast<int32_t>(n);
     } else if (arg == "--lm-head-shortlist-mode") {
       auto v = need_val(arg);
       if (v == "auto") opts.lm_head_shortlist_mode = kps::keel::MuseLmHeadShortlistMode::Auto;
@@ -4418,16 +4516,18 @@ static constexpr int32_t kArrivalPrefillTokens = 8192;
 //  - Warm/short: 2 steps (single-GPU) / 4 steps (PP) so active decoders never freeze.
 //  - Cold: scales inversely with waiting prefill demand (16->2 on PP, 4->1 single-GPU)
 //    so C=12 cold crowds drain rapidly without starving behind active decoders.
+//    `cold_steps` > 0 puts another number in place of the 16 or 4 a lone cold read waits.
 [[nodiscard]] inline constexpr int32_t compute_prefill_decode_stride(
     bool is_warm_or_short,
     bool pp_active,
-    int32_t n_waiting_prefill) noexcept {
+    int32_t n_waiting_prefill,
+    int32_t cold_steps = 0) noexcept {
   if (is_warm_or_short) {
     if (pp_active && n_waiting_prefill >= 4) return 1;
     return pp_active ? 4 : 2;
   }
-  const int32_t base_cold_stride = pp_active ? 16 : 4;
-  const int32_t min_cold_stride = pp_active ? 2 : 1;
+  const int32_t base_cold_stride = (cold_steps > 0) ? cold_steps : (pp_active ? 16 : 4);
+  const int32_t min_cold_stride = std::min(pp_active ? 2 : 1, base_cold_stride);
   const int32_t waiting = (n_waiting_prefill > 1) ? n_waiting_prefill : 1;
   const int32_t scaled = base_cold_stride / waiting;
   return (scaled < min_cold_stride) ? min_cold_stride
@@ -5303,6 +5403,8 @@ class MuseScheduler {
     return true;
   }
 
+  int32_t pp_ring_max_rounds() const noexcept { return std::max<int32_t>(64, 32 * engine_.pp_stage_count()); }
+
   bool has_idle_slot() const {
     for (const auto& sl : slots_) {
       if (sl.job == nullptr) return true;
@@ -5429,10 +5531,15 @@ class MuseScheduler {
     return n;
   }
 
-  bool has_warm_prefilling_job() const noexcept {
+  std::chrono::steady_clock::time_point last_ring_end_ = std::chrono::steady_clock::now();  // for the ring profile
+
+  // Whether a read of this many words travels in the decode ring while others write.
+  bool rides_in_ring(int32_t total_new) const noexcept { return total_new <= engine_.pp_ring_read_words(); }
+
+  bool has_read_for_the_ring() const noexcept {
     for (const auto& sl : slots_) {
       if (sl.job != nullptr && sl.job->prefilling && !sl.job->is_cancelled()) {
-        if (is_warm_or_short_prefill(sl.job->prefill_st.total_new)) {
+        if (rides_in_ring(sl.job->prefill_st.total_new)) {
           return true;
         }
       }
@@ -5466,8 +5573,11 @@ class MuseScheduler {
     }
   }
 
-  bool bind_pending_jobs(double& out_prefill_ms) {
+  // `ring_rests`: the cards hold other callers' rows between two of them, so nothing may be computed here. A request that
+  // needs it, one with pictures, stays in line and `ring_must_empty_` says so.
+  bool bind_pending_jobs(double& out_prefill_ms, bool ring_rests = false) {
     bool did_gpu_work = false;
+    ring_must_empty_ = false;
     kv_admission_blocked_ = false;
     while (active_job_count() < effective_max_active_decode() && has_idle_slot()) {
       std::shared_ptr<MuseJob> job;
@@ -5493,6 +5603,10 @@ class MuseScheduler {
               break;
             }
           }
+        }
+        if (ring_rests && pending_[pick_idx] && !pending_[pick_idx]->req.images.empty()) {
+          ring_must_empty_ = true;
+          break;
         }
         job = std::move(pending_[pick_idx]);
         pending_.erase(pending_.begin() + static_cast<ptrdiff_t>(pick_idx));
@@ -5671,6 +5785,71 @@ class MuseScheduler {
     return did_gpu_work;
   }
 
+  // A short read handed to the decode ring, with what is needed to book it afterwards.
+  struct RingRead {
+    int32_t sid{-1};
+    std::shared_ptr<MuseJob> job;
+    std::vector<float> logits;
+    kps::keel::MuseGlimmerEngine::PpRingRead ride;
+    bool done{false};
+    bool settled{false};  // at a rest his page was booked and he writes, or he is gone
+    std::string fault;
+  };
+
+  // Cuts one waiting read into ring pieces. False without room for its page: it goes to the ordinary read path next, which
+  // knows how to free some.
+  bool board_ring_read(int32_t sid, int32_t n_writers, int32_t nodes, int32_t verify_bucket, RingRead& rr) {
+    rr.sid = sid;
+    rr.job = slots_[static_cast<size_t>(sid)].job;
+    std::string err;
+    if (!engine_.prepare_ring_read(rr.job->prefill_st, rr.job->ptoks, n_writers, nodes, verify_bucket, rr.ride, err)) return false;
+    rr.ride.exact_lm_head = job_needs_exact_lm_head(*rr.job);
+    rr.ride.wanted = [job = rr.job]() { return !job->is_cancelled(); };
+    return true;
+  }
+
+  // Hands every short read that is waiting to the next ring. False when one could not be seated.
+  bool collect_ring_reads(int32_t n_writers, int32_t nodes, int32_t verify_bucket, std::vector<RingRead>& out) {
+    std::vector<int32_t> sids;
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      const auto& job = slots_[static_cast<size_t>(s)].job;
+      if (!job || !job->prefilling || !rides_in_ring(job->prefill_st.total_new)) continue;
+      if (!cancel_slot_job_if_requested(s)) sids.push_back(s);
+    }
+    // Arrival order: with shortest first, newcomers could pass a long read for as long as they keep coming.
+    std::sort(sids.begin(), sids.end(), [&](int32_t a, int32_t b) {
+      return slots_[static_cast<size_t>(a)].job->req_seq < slots_[static_cast<size_t>(b)].job->req_seq;
+    });
+    bool all_seated = true;
+    out.clear();
+    out.reserve(sids.size());
+    for (const int32_t sid : sids) {
+      RingRead rr{};
+      if (board_ring_read(sid, n_writers, nodes, verify_bucket, rr)) out.push_back(std::move(rr));
+      else all_seated = false;
+    }
+    for (auto& rr : out) {
+      if (rr.job->need_logits) rr.ride.out_last_logits = &rr.logits;  // `out` no longer grows
+    }
+    return all_seated;
+  }
+
+  // Books what the ring read for one slot and, once the prompt is through, gives it its first token.
+  bool settle_ring_read(RingRead& rr, kps::keel::MuseGlimmerEngine::PpRingRead& ride, std::string& err) {
+    auto& job = *rr.job;
+    int32_t first_tok = 0;
+    if (!engine_.finish_ring_read(job.prefill_st, job.ptoks, ride, first_tok, rr.done, err)) return false;
+    if (!rr.done) return true;
+    job.prefilling = false;
+    if (job.constraint.active()) {
+      first_tok = job.constraint.sample_next(rr.logits, job.req.sampling, job.rng, tok_);
+    } else if (job.need_sample) {
+      first_tok = sample_logits_span(rr.logits, job.req.sampling, job.rng);
+    }
+    (void)accept_generated_token(rr.sid, first_tok);
+    return true;
+  }
+
   // Advances chunked prefills with Warm/Short SJF priority, fair co-arriving warm round-robin,
   // active-decode interleaving, and per-chunk cancellation checks.
   bool step_chunked_prefills(bool has_active_decode, double& out_prefill_ms) {
@@ -5709,9 +5888,14 @@ class MuseScheduler {
     }
 
     const bool is_warm_or_short = pick.is_warm_or_short;
+    // Writers are active and this read is short: it rides in the decode ring that runs next. If the last
+    // decode turn could not carry it, read it here the old way so it is never stranded.
+    if (has_active_decode && rides_in_ring(slots_[static_cast<size_t>(pick.sid)].job->prefill_st.total_new) && !ring_missed_read_ &&
+        engine_.pp_ride_reads()) return false;
+    ring_missed_read_ = false;
     const int32_t n_waiting_prefill = pick.n_bound + pending_prefill_count();
     const int32_t eff_stride =
-        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill);
+        compute_prefill_decode_stride(is_warm_or_short, engine_.pp_active(), n_waiting_prefill, engine_.cold_read_steps());
     if (has_active_decode && decode_steps_since_prefill_ < eff_stride) {
       return false;
     }
@@ -5901,6 +6085,64 @@ class MuseScheduler {
     return true;
   }
 
+  // Reads every page that is kept once more, from nothing and into a spare lane, and lays the two side by side on every
+  // card. One page is then read with a single word changed: the audit must see that too, or it proves nothing.
+  void audit_kept_pages() {
+    std::vector<int32_t> lanes;
+    int32_t spare = -1;
+    for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+      if (slots_[static_cast<size_t>(s)].job) return;
+      if (engine_.slot_pos(s) >= 64) lanes.push_back(s);
+      else spare = s;
+    }
+    if (lanes.empty()) return;
+    if (spare < 0) spare = lanes.back(), lanes.pop_back();
+    std::string err;
+    int64_t rows = 0;
+    float own = 0.0f, stranger = 9.0f;
+    int32_t seen = 0;
+    const auto lay = [&](int32_t lane, std::vector<int32_t> words, bool changed, kps::keel::MusePageAudit& a) {
+      int32_t next = 0;
+      engine_.reset_slot(spare);
+      bool ok = engine_.prefill_slot(spare, words, next, nullptr, err);
+      while (!ok && is_oom_error(err) && engine_.evict_lru_slot(lane)) {
+        engine_.reset_slot(spare);
+        ok = engine_.prefill_slot(spare, words, next, nullptr, err);
+      }
+      return ok && engine_.audit_page(lane, spare, a, err, changed, /*by_layer=*/seen <= 1);
+    };
+    for (const int32_t lane : lanes) {
+      const std::vector<int32_t> words = engine_.slot_tokens(lane);
+      if (words.empty()) continue;  // it made room for another's audit
+      {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        if (stop_ || !pending_.empty()) break;  // whoever calls comes first
+      }
+      kps::keel::MusePageAudit a;
+      if (!lay(lane, words, false, a)) {
+        std::fprintf(stderr, "[audit] lane %d could not be read again: %s\n", lane, err.c_str());
+        continue;
+      }
+      std::fprintf(stderr, "[audit] lane %d, %zu words, %lld rows: word %d stands %.3f off, the nearest stranger %.2f (one layer alone: %.3f, %s, layer %d of its card, word %d)\n",
+                   lane, words.size(), static_cast<long long>(a.rows), a.place_at, static_cast<double>(a.place_own), static_cast<double>(a.place_stranger),
+                   static_cast<double>(a.own), a.part, a.layer, a.place);
+      rows += a.rows, own = std::max(own, a.place_own), stranger = std::min(stranger, a.place_stranger);
+      if (++seen == 1) {
+        auto other = words;
+        const size_t at = other.size() - other.size() / 8u;
+        other[at] = other[at] == 1000 ? 1001 : 1000;
+        kps::keel::MusePageAudit b;
+        if (lay(lane, other, true, b)) {
+          std::fprintf(stderr, "[audit]   the same page against one with word %zu changed: word %d stands %.3f off\n", at, b.place_at, static_cast<double>(b.place_own));
+        }
+      }
+    }
+    engine_.reset_slot(spare);
+    std::fprintf(stderr, "[audit] %d pages, %lld rows: the farthest of their own %.3f, the nearest stranger %.2f\n", seen, static_cast<long long>(rows),
+                 static_cast<double>(own), static_cast<double>(stranger));
+    std::fflush(stderr);
+  }
+
   void worker_loop() {
     std::vector<int32_t> active_sids;
     std::vector<int32_t> batch_toks;
@@ -5955,6 +6197,12 @@ class MuseScheduler {
         lk.unlock();
         maybe_refresh_snapshots(qd, /*force=*/false);
         lk.lock();
+        if (pending_.empty() && !stop_ && engine_.page_audits_asked() != page_audits_done_) {
+          lk.unlock();
+          page_audits_done_ = engine_.page_audits_asked();
+          audit_kept_pages();
+          continue;
+        }
         if (pending_.empty() && !stop_) {
           q_cv_.wait_for(lk, std::chrono::seconds(1), [&]() { return stop_ || !pending_.empty(); });
         }
@@ -5976,7 +6224,19 @@ class MuseScheduler {
       double step_toks_per_slot = 0.0;
       bool step_is_speculative = false;
       std::string gerr;
-      if (active_sids.size() == 1u) {
+      bool reads_waiting = engine_.pp_ride_reads() && !ring_missed_read_ && has_read_for_the_ring();
+      if (reads_waiting && active_sids.size() == 1u) {
+        // A lone writer moves to the ring only if he can draft there; otherwise he keeps his own path.
+        const int32_t sid = active_sids[0];
+        const auto& job = *slots_[static_cast<size_t>(sid)].job;
+        reads_waiting = opts_.coupled_gumbel && opts_.dflash_tree_nodes > 0 && engine_.has_dflash2_gpu_tree() &&
+                        engine_.slot_dflash2_synced(sid) && tools_may_draft(job) &&
+                        tree_job_eligible(job, sampling_needs_exact_head(job)) &&
+                        opts_.ctx - engine_.slot_pos(sid) > opts_.dflash_tree_nodes;
+        ring_missed_read_ = !reads_waiting;
+      }
+      if (reads_waiting) ring_missed_read_ = true;  // cleared by the ring that takes them
+      if (active_sids.size() == 1u && !reads_waiting) {
         const int32_t sid = active_sids[0];
         auto job_ptr = slots_[static_cast<size_t>(sid)].job;
         auto& job = *job_ptr;
@@ -6509,28 +6769,31 @@ class MuseScheduler {
         bool mixed_tree = false;
         bool handled_batch = false;
         DFlashFallback fallback;
-        // Isolate per-slot elastic KV pool OOM before launching a batched step so one caller
-        // growing past the pool limit fails alone with 507 and releases its pages for its peers.
+        // Room is held before a step runs: idle walks leave first, longest idle first, and only when none is left does the
+        // newest caller get a 507, so the others keep their pages and their words.
+        const auto oldest_first = [&](std::vector<int32_t> sids) {
+          std::stable_sort(sids.begin(), sids.end(), [&](int32_t a, int32_t b) {
+            return slots_[static_cast<size_t>(a)].job->req_seq < slots_[static_cast<size_t>(b)].job->req_seq;
+          });
+          return sids;
+        };
+        const auto evict_idle = [&]() { return engine_.evict_lru_slot(-1); };
+        std::string room_err;
+        const auto reserve_rows = [&](int32_t sid, int32_t rows, std::span<const int32_t> peers) {
+          room_err.clear();
+          if (engine_.reserve_slot_kv_for_step(sid, rows, peers, room_err)) return kps::keel::muse_kv::Room::Held;
+          return is_oom_error(room_err) ? kps::keel::muse_kv::Room::Short : kps::keel::muse_kv::Room::Broken;
+        };
         auto prune_wave_oom_slots = [&](std::vector<int32_t>& sids, int32_t extra_tokens) {
-          std::vector<int32_t> live = sids;
-          for (size_t i = 0; i < live.size(); ) {
-            const int32_t sid = live[i];
-            std::string rerr;
-            bool ok = engine_.reserve_slot_kv_for_step(sid, extra_tokens, live, rerr);
-            while (!ok && is_oom_error(rerr) && engine_.evict_lru_slot(sid)) {
-              rerr.clear();
-              ok = engine_.reserve_slot_kv_for_step(sid, extra_tokens, live, rerr);
-            }
-            if (!ok) {
-              const bool oom = is_oom_error(rerr);
-              fail_slot_job(sid, oom ? 507 : 503, rerr);
-              if (oom) engine_.reset_slot(sid);  // its pages are what its peers are short of
-              live.erase(live.begin() + static_cast<ptrdiff_t>(i));
-            } else {
-              ++i;
-            }
-          }
-          sids.swap(live);
+          std::vector<int32_t> live = oldest_first(sids);
+          kps::keel::muse_kv::hold_room_or_newest_pays(
+              live, [&](int32_t sid) { return reserve_rows(sid, extra_tokens, live); }, evict_idle,
+              [&](int32_t sid, kps::keel::muse_kv::Room why) {
+                const bool oom = why == kps::keel::muse_kv::Room::Short;
+                fail_slot_job(sid, oom ? 507 : 503, room_err);
+                if (oom) engine_.reset_slot(sid);
+              });
+          std::erase_if(sids, [&](int32_t sid) { return std::find(live.begin(), live.end(), sid) == live.end(); });
         };
         auto run_batched_linear_verify = [&](
             const std::vector<std::vector<int32_t>>& prop_toks,
@@ -6703,20 +6966,16 @@ class MuseScheduler {
             : static_cast<size_t>(kps::keel::muse_tree::kMuseMaxTreeStreams);
         const bool try_df_tree_batch =
             !handled_batch && !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_nodes > 0 &&
-            B >= 2 && B <= df_max_wave && opts_.coupled_gumbel;
+            (B >= 2 || reads_waiting) && B <= df_max_wave && opts_.coupled_gumbel;
         if (try_ss_tree_batch || try_df_tree_batch) {
           const int32_t tree_cap = try_ss_tree_batch ? opts_.solospec_tree_nodes : opts_.dflash_tree_nodes;
           const int32_t tgt_bucket = effective_verify_bucket();
           const bool use_pp_df_cohorts = try_df_tree_batch && engine_.pp_active();
           int32_t per_stream_nodes = 0;
           if (use_pp_df_cohorts) {
-            const int32_t eff_pp_bucket = kps::keel::muse_pp::effective_pp_dflash2_verify_bucket(
-                static_cast<int32_t>(B), engine_.pp_stage_count(), tgt_bucket, opts_.dflash_draft_block);
-            const int32_t ring_k = kps::keel::muse_pp::target_pp_dflash2_ring_cohorts(
-                static_cast<int32_t>(B), engine_.pp_stage_count(), eff_pp_bucket);
-            const auto pp_plan = kps::keel::muse_pp::plan_pp_dflash2_cohorts(
-                static_cast<int32_t>(B), ring_k, tree_cap, eff_pp_bucket,
-                kps::keel::muse_pp::kMaxPpTreeStreams);
+            const auto pp_plan = kps::keel::muse_pp::plan_pp_dflash2_ring(
+                static_cast<int32_t>(B), engine_.pp_stage_count(), tree_cap, tgt_bucket, opts_.dflash_draft_block,
+                engine_.pp_ring_groups(), kps::keel::muse_pp::kMaxPpTreeStreams);
             per_stream_nodes = pp_plan.per_stream_nodes;
           } else {
             const auto layout = kps::keel::muse_tree::plan_batched_tree_layout(
@@ -6763,6 +7022,26 @@ class MuseScheduler {
                   streams * draft_width, streams * per_stream_nodes,
                   opts_.max_batch, engine_.lm_head_shortlist_max_sparse_rows()))) {
             std::vector<int32_t> tree_sids(wave.tree.begin(), wave.tree.begin() + static_cast<ptrdiff_t>(wave.n_tree));
+            // A ring runs many rounds before it comes back here, and nothing inside it can make room: a card that ran
+            // short there failed every caller in it while idle walks stayed. So the room for its rounds is held first,
+            // and it runs no further than it holds. A full run of rounds costs no idle walk; a shorter one may.
+            int32_t ring_rounds_held = 1;
+            // Guests change how many share a group, and with it how wide a caller's tree is.
+            const bool guests_may_come = use_pp_df_cohorts && wave.n_plain == 0 && engine_.pp_ring_takes_guests();
+            const int32_t ring_span = guests_may_come ? std::max(need_span, tree_cap) : need_span;
+            if (use_pp_df_cohorts) {
+              const std::vector<int32_t> callers = oldest_first(tree_sids);
+              const auto hold_rounds = [&](int32_t rounds, bool may_evict) {
+                return kps::keel::muse_kv::try_hold_room(callers, may_evict, [&](int32_t sid) {
+                  const auto& job = *slots_[static_cast<size_t>(sid)].job;
+                  return reserve_rows(sid, kps::keel::muse_pp::ring_rows_to_hold(
+                      rounds, ring_span, job.req.max_tokens - job.n_gen, opts_.ctx - engine_.slot_pos(sid)), active_sids);
+                }, evict_idle);
+              };
+              if (hold_rounds(pp_ring_max_rounds(), false)) ring_rounds_held = pp_ring_max_rounds();
+              else if (hold_rounds(32, true)) ring_rounds_held = 32;
+              else if (hold_rounds(4, true)) ring_rounds_held = 4;
+            }
             prune_wave_oom_slots(tree_sids, need_span);
             if (tree_sids.size() != wave.n_tree) {
               std::vector<int32_t> rebuilt;
@@ -6777,7 +7056,8 @@ class MuseScheduler {
               }
             }
             if (!tree_sids.empty()) {
-            const auto& s0 = slots_[static_cast<size_t>(tree_sids[0])].job->req.sampling;
+            const int32_t ring_nodes = guests_may_come ? ring_span : per_stream_nodes;
+            const SamplingConfig s0 = slots_[static_cast<size_t>(tree_sids[0])].job->req.sampling;
             std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq> tree_reqs(tree_sids.size());
             int32_t max_acc_all = 0;
             for (size_t b = 0; b < tree_sids.size(); ++b) {
@@ -6788,15 +7068,15 @@ class MuseScheduler {
               const int32_t rem_gen = job.req.max_tokens - job.n_gen;
               tree_reqs[b].slot_id = sid;
               tree_reqs[b].anchor_tok = job.cur_tok;
-              tree_reqs[b].max_nodes = per_stream_nodes;
-              tree_reqs[b].max_accept = std::min<int32_t>(rem_gen, per_stream_nodes);
+              tree_reqs[b].max_nodes = ring_nodes;
+              tree_reqs[b].max_accept = std::min<int32_t>(rem_gen, ring_nodes);
               tree_reqs[b].gumbel_seed = job.sampling_seed;
               max_acc_all = std::max(max_acc_all, tree_reqs[b].max_accept);
             }
             kps::keel::muse_tree::MuseTreeVerifySampling sv{};
             sv.eos_token_id = engine_.arch().eos_token_id;
             sv.eot_token_id = engine_.arch().eot_token_id;
-            sv.max_accept = max_acc_all;
+            sv.max_accept = guests_may_come ? ring_nodes : max_acc_all;
             sv.temperature = static_cast<float>(s0.temperature);
             sv.top_p = static_cast<float>(s0.top_p);
             sv.min_p = static_cast<float>(s0.min_p);
@@ -6806,7 +7086,12 @@ class MuseScheduler {
             bool ok = false;
             int32_t total_toks_acc = 0;
             bool ring_recorded_gov = false;
-            if (use_pp_df_cohorts && tree_sids.size() >= 2u) {
+            std::vector<RingRead> ring_reads;
+            if (reads_waiting && use_pp_df_cohorts) {
+              ring_missed_read_ = !collect_ring_reads(
+                  static_cast<int32_t>(tree_sids.size()), per_stream_nodes, tgt_bucket, ring_reads);
+            }
+            if (use_pp_df_cohorts && (tree_sids.size() >= 2u || !ring_reads.empty())) {
               const auto has_admittable_pending_req = [&]() {
                 bool stop_now = false;
                 bool has_pending = false;
@@ -6820,18 +7105,22 @@ class MuseScheduler {
                     has_idle_slot(), !kv_admission_blocked_);
               };
               const int32_t n_prefill_df = prefilling_job_count();
-              const int32_t df_ring_rounds =
-                  (n_prefill_df > 0)
-                      ? (has_warm_prefilling_job()
+              const int32_t n_reads_left = n_prefill_df - static_cast<int32_t>(ring_reads.size());
+              const bool with_guests = guests_may_come && n_reads_left <= 0;
+              const int32_t df_ring_rounds = with_guests ? ring_rounds_held : std::min(ring_rounds_held,
+                  (n_reads_left > 0)
+                      ? (ring_reads.empty() && has_read_for_the_ring()
                              ? 1
                              : std::max<int32_t>(
                                    1,
                                    compute_prefill_decode_stride(
                                        /*is_warm_or_short=*/false,
                                        /*pp_active=*/true,
-                                       n_prefill_df + pending_prefill_count()) /
+                                       n_prefill_df + pending_prefill_count(), engine_.cold_read_steps()) /
                                        4))
-                      : std::max<int32_t>(64, 32 * engine_.pp_stage_count());
+                      : (!ring_reads.empty() && wave.n_plain > 0)
+                            ? 4  // callers outside the ring wait for it, so keep it short
+                            : pp_ring_max_rounds());
               int64_t ring_toks = 0;
               int64_t ring_round_toks = 0;
               int32_t ring_c0_hits = 0;
@@ -6853,7 +7142,7 @@ class MuseScheduler {
                       std::lock_guard<std::mutex> lk(q_mu_);
                       q_waiting = static_cast<int32_t>(pending_.size());
                     }
-                    const int32_t ring_b = static_cast<int32_t>(tree_sids.size());
+                    const int32_t ring_b = with_guests ? std::max(1, decoding_job_count()) : static_cast<int32_t>(tree_sids.size());
                     const int32_t demand_now =
                         (prefilling_job_count() > 0) ? ring_b : (active_job_count() + q_waiting);
                     record_decode_step_tps(
@@ -6888,14 +7177,18 @@ class MuseScheduler {
                     // idle KV cursor will be rewound once the ring drains or admits new work.
                     if (!deferred_rewinds.back().finished) {
                       cohort_alive = false;
+                    } else {
+                      kv_admission_blocked_ = false;
                     }
                     continue;
                   }
                   if (cancel_slot_job_if_requested(sid)) {
+                    kv_admission_blocked_ = false;
                     continue;
                   }
                   auto& sl = slots_[static_cast<size_t>(sid)];
                   if (!sl.job) {
+                    kv_admission_blocked_ = false;  // his page is free: whoever waits for room may try again
                     continue;
                   }
                   const auto& job = *sl.job;
@@ -6906,7 +7199,7 @@ class MuseScheduler {
                   const bool still_ok =
                       engine_.slot_dflash2_synced(sid) &&
                       tools_may_draft(job) && tree_job_eligible(job, sampling_needs_exact_head(job)) &&
-                      (opts_.ctx - engine_.slot_pos(sid) >= per_stream_nodes);
+                      (opts_.ctx - engine_.slot_pos(sid) >= ring_nodes);
                   if (!still_ok) {
                     // Active unfinished job transitioned out of tree eligibility (e.g. tool schema):
                     // drain ring so it is not starved behind continuing tree cohorts.
@@ -6916,17 +7209,176 @@ class MuseScheduler {
                   kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq nr{};
                   nr.slot_id = sid;
                   nr.anchor_tok = job.cur_tok;
-                  nr.max_nodes = per_stream_nodes;
-                  nr.max_accept = std::min<int32_t>(rem_gen, per_stream_nodes);
+                  nr.max_nodes = ring_nodes;
+                  nr.max_accept = std::min<int32_t>(rem_gen, ring_nodes);
                   nr.gumbel_seed = job.sampling_seed;
                   out_next.push_back(nr);
                 }
-                keep_going = cohort_alive && !has_admittable_pending_req();
+                keep_going = cohort_alive && (with_guests || !has_admittable_pending_req());
                 if (!keep_going) out_next.clear();
                 return true;
               };
+              std::vector<kps::keel::MuseGlimmerEngine::PpRingRead> riders;
+              riders.reserve(ring_reads.size());  // callbacks keep pointers into it
+              // Everyone who reads or read in this ring, in the order they came. The engine keeps pointers to the rides.
+              struct Aboard {
+                RingRead* rr;
+                kps::keel::MuseGlimmerEngine::PpRingRead* ride;
+              };
+              std::deque<RingRead> boarded;
+              std::vector<Aboard> aboard;
+              bool read_landed = false;
+              const auto book_when_read = [&](RingRead* rr, kps::keel::MuseGlimmerEngine::PpRingRead* ride) {
+                if (rr->job->need_logits) ride->out_last_logits = &rr->logits;
+                ride->on_read = [this, rr, ride, &read_landed](std::string& rerr) {
+                  read_landed = true;
+                  if (settle_ring_read(*rr, *ride, rerr)) return true;
+                  rr->fault = rerr.empty() ? "a read could not be booked" : rerr;
+                  return false;
+                };
+                aboard.push_back({rr, ride});
+              };
+              for (auto& rr : ring_reads) {
+                riders.push_back(std::move(rr.ride));
+                book_when_read(&rr, &riders.back());
+              }
+              const auto writes_here = [&](int32_t sid) {
+                const auto& job = *slots_[static_cast<size_t>(sid)].job;
+                return engine_.slot_dflash2_synced(sid) && tools_may_draft(job) &&
+                       tree_job_eligible(job, sampling_needs_exact_head(job)) && tree_sampling_compatible(job.req.sampling, s0) &&
+                       opts_.ctx - engine_.slot_pos(sid) >= ring_nodes;
+              };
+              const auto hold_his_rounds = [&](int32_t sid) {
+                std::vector<int32_t> peers;
+                for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+                  if (slots_[static_cast<size_t>(s)].job) peers.push_back(s);
+                }
+                return kps::keel::muse_kv::try_hold_room(std::vector<int32_t>{sid}, true, [&](int32_t w) {
+                  const auto& job = *slots_[static_cast<size_t>(w)].job;
+                  return reserve_rows(w, kps::keel::muse_pp::ring_rows_to_hold(
+                      df_ring_rounds, ring_span, job.req.max_tokens - job.n_gen, opts_.ctx - engine_.slot_pos(w)), peers);
+                }, evict_idle);
+              };
+              // The ring rests: every card is still and every page whose caller left is tidy. In this order: those who left
+              // give their last rows back, those who have read start to write, those who waited are seated and read.
+              std::string emptied_for = "its rounds";  // why this ring came to its end, for the profile
+              const auto at_rest = [&](kps::keel::MuseGlimmerEngine::PpRingRest& out, std::string&) -> bool {
+                read_landed = false;
+                {
+                  std::lock_guard<std::mutex> lk(q_mu_);
+                  if (stop_) out.empty_the_ring = true, emptied_for = "stop";
+                }
+                std::erase_if(deferred_rewinds, [&](const DeferredDraftRewind& dr) {
+                  if (dr.finished) (void)engine_.rewind_slot(dr.sid, dr.n);
+                  return dr.finished;
+                });
+                for (auto& [rr, ride] : aboard) {
+                  if (rr->settled) continue;
+                  auto& sl = slots_[static_cast<size_t>(rr->sid)];
+                  if (!rr->fault.empty()) {  // his alone: the others go on
+                    rr->settled = true;
+                    engine_.reset_slot(rr->sid);
+                    if (sl.job == rr->job) fail_slot_job(rr->sid, 503, rr->fault);
+                  } else if (rr->done) {
+                    rr->settled = true;
+                    engine_.save_prefix_after_ring_read(rr->sid);
+                    if (sl.job != rr->job || cancel_slot_job_if_requested(rr->sid)) continue;
+                    const bool may_write = writes_here(rr->sid);
+                    if (!may_write || !hold_his_rounds(rr->sid)) {
+                      out.empty_the_ring = true;
+                      emptied_for = may_write ? "no room for a new writer's rounds" : "a new writer who cannot draft here";
+                      continue;
+                    }
+                    auto& job = *rr->job;
+                    job.carry_state.clear();
+                    job.verify_carry.clear();
+                    kps::keel::MuseGlimmerEngine::DFlash2TreeBatchReq w{};
+                    w.slot_id = rr->sid;
+                    w.anchor_tok = job.cur_tok;
+                    w.max_nodes = ring_nodes;
+                    w.max_accept = std::min<int32_t>(job.req.max_tokens - job.n_gen, ring_nodes);
+                    w.gumbel_seed = job.sampling_seed;
+                    out.writers.push_back(w);
+                  } else if (rr->job->is_cancelled() && ride->issued == ride->completed) {  // none of his pieces is on its way
+                    rr->settled = true;
+                    std::string why;
+                    if (!settle_ring_read(*rr, *ride, why)) engine_.reset_slot(rr->sid);
+                    if (sl.job == rr->job) (void)cancel_slot_job_if_requested(rr->sid);
+                  }
+                }
+                if (out.empty_the_ring) return true;
+                if (has_admittable_pending_req()) {
+                  double seat_ms = 0.0;
+                  (void)bind_pending_jobs(seat_ms, /*ring_rests=*/true);
+                  if (ring_must_empty_) out.empty_the_ring = true, emptied_for = "a seat that needs all cards";
+                }
+                std::vector<int32_t> fresh;
+                for (int32_t s = 0; s < static_cast<int32_t>(slots_.size()); ++s) {
+                  const auto& job = slots_[static_cast<size_t>(s)].job;
+                  if (job && job->prefilling &&
+                      std::none_of(aboard.begin(), aboard.end(), [&](const Aboard& a) { return a.rr->job == job; })) {
+                    fresh.push_back(s);
+                  }
+                }
+                std::sort(fresh.begin(), fresh.end(), [&](int32_t a, int32_t b) {
+                  return slots_[static_cast<size_t>(a)].job->req_seq < slots_[static_cast<size_t>(b)].job->req_seq;
+                });
+                for (const int32_t sid : fresh) {
+                  if (rides_in_ring(slots_[static_cast<size_t>(sid)].job->prefill_st.total_new)) {
+                    auto& rr = boarded.emplace_back();
+                    if (board_ring_read(sid, std::max(1, decoding_job_count()), per_stream_nodes, tgt_bucket, rr)) {
+                      book_when_read(&rr, &rr.ride);
+                      out.reads.push_back(&rr.ride);
+                      continue;
+                    }
+                    boarded.pop_back();
+                    emptied_for = "a read that could not board";
+                  } else {
+                    emptied_for = "a read too long to ride: " + std::to_string(slots_[static_cast<size_t>(sid)].job->prefill_st.total_new) + " tokens";
+                  }
+                  out.empty_the_ring = true;
+                }
+                return true;
+              };
+              const kps::keel::MuseGlimmerEngine::PpRingGuests guests{
+                  [&]() { return read_landed || has_admittable_pending_req(); }, at_rest};
+              const auto ring_from = std::chrono::steady_clock::now();
               ok = engine_.run_pp_dflash2_cohort_ring(
-                  tree_reqs, sv, df_ring_rounds, tgt_bucket, df_ring_cb, ring_toks, gerr);
+                  tree_reqs, sv, df_ring_rounds, tgt_bucket, df_ring_cb, ring_toks, gerr, riders, with_guests ? &guests : nullptr);
+              if (kps::keel::MuseGlimmerEngine::pp_ring_prof()) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                // Every read by its length: those that rode, and those that wait outside.
+                std::string rode, waits;
+                for (const auto& [rr, ride] : aboard) rode += " " + std::to_string(rr->job->prefill_st.total_new);
+                for (const auto& sl : slots_) {
+                  if (!sl.job || !sl.job->prefilling ||
+                      std::any_of(aboard.begin(), aboard.end(), [&](const Aboard& a) { return a.rr->job == sl.job; })) {
+                    continue;
+                  }
+                  waits += " " + std::to_string(sl.job->prefill_st.total_new) + "(" + std::to_string(sl.job->prefill_st.off) + " read)";
+                }
+                std::fprintf(stderr, "[ring] %.0f ms after the last one, ran %.0f ms with %zu writers, %zu reads aboard and %d not, guests %s, %d rounds; ended for %s | rode:%s | outside:%s\n",
+                             ms(last_ring_end_, ring_from), ms(ring_from, now), tree_reqs.size(), aboard.size(), n_reads_left,
+                             with_guests ? "welcome" : "shut out", df_ring_rounds,
+                             decoding_job_count() == 0 ? "want of writers" : emptied_for.c_str(), rode.c_str(), waits.c_str());
+                last_ring_end_ = now;
+              }
+              for (auto& [prr, ride] : aboard) {
+                auto& rr = *prr;
+                auto& sl = slots_[static_cast<size_t>(rr.sid)];
+                if (!ok) {  // the engine cleared every slot of a ring that failed, read through or not
+                  if (sl.job == rr.job) fail_slot_job(rr.sid, 503, gerr);
+                  continue;
+                }
+                if (rr.settled) continue;
+                std::string rerr = rr.fault;
+                if (!rr.fault.empty() || (!rr.done && !settle_ring_read(rr, *ride, rerr))) {
+                  if (sl.job == rr.job) fail_slot_job(rr.sid, 503, rerr);
+                } else if (rr.done) {
+                  engine_.save_prefix_after_ring_read(rr.sid);
+                }
+              }
               // Replay any non-zero draft rewinds ONLY after all PP worker threads have joined and
               // all non-tail KvTreeCompact64 RPCs have completed so stage positions stay coherent.
               if (ok) {
@@ -7182,9 +7634,9 @@ class MuseScheduler {
           int32_t ring_max_rounds = 64;
           if (n_prefill_ring > 0) {
             ring_max_rounds = compute_prefill_decode_stride(
-                has_warm_prefilling_job(),
+                has_read_for_the_ring(),
                 /*pp_active=*/true,
-                n_prefill_ring + pending_prefill_count());
+                n_prefill_ring + pending_prefill_count(), engine_.cold_read_steps());
           }
           if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
             for (int32_t sid : active_sids) {
@@ -7393,6 +7845,9 @@ class MuseScheduler {
   size_t overflow_rr_cursor_{0};
   int32_t decode_steps_since_prefill_{0};
   int32_t last_warm_prefill_sid_{-1};
+  bool ring_missed_read_{false};  // the last decode turn could not carry a waiting read
+  bool ring_must_empty_{false};
+  int32_t page_audits_done_{0};
   bool kv_admission_blocked_{false};
   class BatchSamplerPool {
    public:
@@ -7650,6 +8105,58 @@ int run_benchmark(
             << " dflash_tree_nodes=" << opts.dflash_tree_nodes
             << " verify_bucket="
             << kps::keel::muse_tree::verify_bucket_for_nodes(opts.dflash_tree_nodes) << "\n\n";
+
+  // 0a. Does reading with 4-bit activations change what follows (ANNUL_BENCH_AGREE=<text file>, with --prefill-iu4 and
+  // ANNUL_PP_SWITCH_FILE)? Four real texts are read to 32000 tokens with 8-bit, 4-bit and 8-bit activations again, and after
+  // each read the text's own next 256 words are scored. The second 8-bit pass is the noise floor.
+  if (const char* agree_path = std::getenv("ANNUL_BENCH_AGREE")) {
+    const char* sw = std::getenv("ANNUL_PP_SWITCH_FILE");
+    namespace wc = kps::serve::muse_word_check;
+    std::vector<std::vector<int32_t>> ids;
+    if (sw == nullptr || !tok.loaded || !tok.encode_ready || opts.slots < wc::kTexts ||
+        !wc::load_texts(agree_path, [&](const std::string& t) { return kps::keel::tokenize(tok, t, false, true); }, ids, err)) {
+      std::cerr << "agree bench: needs ANNUL_PP_SWITCH_FILE, a tokenizer and 4 slots. " << err << "\n";
+      return 1;
+    }
+    using Row = wc::Row;
+    std::vector<std::vector<Row>> pass;
+    for (const char* words : {"iu4=0", "iu4=1", "iu4=0"}) {
+      { std::ofstream(sw) << words << "\n"; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      double tok_s = 0.0;
+      if (!wc::score_texts(engine, ids, pass.emplace_back(), tok_s, err)) { std::cerr << "agree: " << err << "\n"; return 1; }
+      std::cout << "AGREE " << words << " : read " << wc::kTexts << " x " << wc::kDepth << " tok at " << std::fixed
+                << std::setprecision(0) << tok_s << " tok/s" << std::endl;
+    }
+    const auto top = [](const Row& r) { return std::max_element(r.begin(), r.end(), [](auto& a, auto& b) { return a.second < b.second; }); };
+    for (size_t p = 1; p < pass.size(); ++p) {
+      int32_t same = 0;
+      double kl_sum = 0.0, kl_max = 0.0;
+      for (size_t i = 0; i < pass[0].size(); ++i) {
+        const Row &a = pass[0][i], &b = pass[p][i];
+        same += top(a)->first == top(b)->first;
+        const double am = top(a)->second, bm = top(b)->second;
+        double za = 0.0, zb = 0.0, kl = 0.0;
+        float b_low = b.front().second;
+        for (const auto& [w, l] : b) { zb += std::exp(l - bm); b_low = std::min(b_low, l); }
+        for (const auto& [w, l] : a) za += std::exp(l - am);
+        size_t j = 0;
+        for (const auto& [w, l] : a) {
+          while (j < b.size() && b[j].first < w) ++j;
+          const double lb = (j < b.size() && b[j].first == w) ? b[j].second : b_low;
+          const double la = l - am - std::log(za);
+          kl += std::exp(la) * (la - (lb - bm - std::log(zb)));
+        }
+        kl_sum += kl;
+        kl_max = std::max(kl_max, kl);
+      }
+      const double n = static_cast<double>(pass[0].size());
+      std::cout << "AGREE " << (p == 1 ? "4-bit read" : "8-bit read again") << " against 8-bit read, " << pass[0].size()
+                << " next words at 32k: same top word " << std::setprecision(2) << 100.0 * same / n << "%, mean KL "
+                << std::setprecision(5) << kl_sum / n << ", worst " << std::setprecision(3) << kl_max << std::endl;
+    }
+    return 0;
+  }
 
   // 0. The shape people use her in (ANNUL_BENCH_WALK=<text file>): real text read to ANNUL_BENCH_WALK_DEPTH (32000) tokens per
   // walk, then the served DFlash-2 step at 1.0/0.95/64, effort 222, for each caller count in ANNUL_BENCH_WALK_C ("1").
@@ -10173,6 +10680,19 @@ int main(int argc, char** argv) {
   init_opts.ze_pci_bdf = opts.ze_pci_bdf;
   init_opts.pp_devices = opts.pp_devices;
   init_opts.pp_layers = opts.pp_layers;
+  init_opts.pp_chain_step = opts.pp_chain_step;
+  init_opts.pp_ride_reads = opts.pp_ride_reads;
+  init_opts.pp_ring_read_words = opts.pp_ring_read_words;
+  init_opts.pp_ring_guests = opts.pp_ring_guests;
+  init_opts.pp_ring_travel = opts.pp_ring_travel;
+  init_opts.pp_ring_overtake = opts.pp_ring_overtake;
+  init_opts.pp_mark_spare_mib = opts.pp_mark_spare_mib;
+  init_opts.pp_ring_piece_rows = opts.pp_ring_piece_rows;
+  init_opts.pp_ring_read_share = opts.pp_ring_read_share;
+  init_opts.pp_ring_groups = opts.pp_ring_groups;
+  init_opts.pp_ring_reads_per_tree = opts.pp_ring_reads;
+  init_opts.pp_turn_marks = opts.pp_turn_marks;
+  init_opts.pp_short_reads = opts.pp_short_reads;
   init_opts.pp_expect_dflash2 = !opts.assistant_dir.empty();
   init_opts.pp_expect_gpu_vision = !opts.vision_model_path.empty() && !opts.vision_offload_host;
   init_opts.pp_worker_shm = opts.pp_worker_shm;
@@ -10222,6 +10742,7 @@ int main(int argc, char** argv) {
   init_opts.kv_blendq = opts.kv_blendq;
   init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
   init_opts.lm_head_shortlist_k = opts.lm_head_shortlist_k;
+  init_opts.dflash_draft_shortlist_k = opts.dflash_draft_shortlist_k;
   init_opts.lm_head_shortlist_margin_min = static_cast<float>(opts.lm_head_shortlist_margin);
   init_opts.mlp_sparse_keep = static_cast<float>(opts.mlp_sparse_keep);
   init_opts.solospec_sparse_draft = static_cast<float>(opts.solospec_sparse_draft);
@@ -10428,6 +10949,50 @@ int main(int argc, char** argv) {
     std::cerr << "\n";
   }
 
+  // Known words' scores for another build to be laid beside (muse_word_check.hpp); a server then goes on to serve.
+  if (const char* words_path = std::getenv("ANNUL_BENCH_WORDS")) {
+    namespace wc = kps::serve::muse_word_check;
+    const char* words_out = std::getenv("ANNUL_BENCH_WORDS_OUT");
+    std::vector<std::vector<int32_t>> ids;
+    const char* pair = std::getenv("ANNUL_BENCH_WORDS_PAIR");
+    const char* sw = std::getenv("ANNUL_PP_SWITCH_FILE");
+    const char* tail = std::getenv("ANNUL_BENCH_WORDS_TAIL");
+    std::vector<std::string> settings;
+    { std::stringstream ss(pair && sw ? pair : ""); std::string one; while (std::getline(ss, one, '|')) settings.push_back(one); }
+    if (settings.empty()) settings.emplace_back();
+    std::string werr = "ANNUL_BENCH_WORDS_OUT is not set";
+    bool fine = words_out != nullptr &&
+        wc::load_texts(words_path, [&](const std::string& t) { return kps::keel::tokenize(tok, t, false, true); }, ids, werr);
+    for (size_t k = 0; fine && k < settings.size(); ++k) {
+      if (!settings[k].empty()) {
+        { std::ofstream(sw) << settings[k] << "\n"; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      }
+      std::vector<wc::Row> rows;
+      double tok_s = 0.0;
+      fine = wc::score_texts(engine, ids, rows, tok_s, werr, tail ? std::atoi(tail) : 0);
+      if (!fine) break;
+      wc::write_rows((settings.size() > 1 ? std::string(words_out) + "." + std::to_string(k) : std::string(words_out)).c_str(), rows);
+      std::cerr << "WORDS " << rows.size() << " written " << settings[k] << ", read at " << static_cast<int>(tok_s) << " tok/s" << std::endl;
+    }
+    if (const char* back = std::getenv("ANNUL_BENCH_WORDS_BACK"); fine && back) {
+      const std::vector<std::vector<int32_t>> two(ids.begin(), ids.begin() + 2);  // equal to the last bit or not: two texts tell
+      for (const int32_t said : {0, std::max(1, std::atoi(back))}) {
+        std::vector<wc::Row> rows;
+        int32_t kept = 0;
+        fine = wc::score_step_back(engine, two, wc::kDepth, wc::kNext, said, rows, kept, werr);
+        if (!fine) break;
+        wc::write_rows((std::string(words_out) + (said > 0 ? ".said" : ".quiet")).c_str(), rows);
+        std::cerr << "WORDS " << rows.size() << " written after stepping back over " << said << ", every page kept " << kept << " of "
+                  << wc::kDepth << std::endl;
+      }
+    }
+    if (!fine) {
+      std::cerr << "word check failed: " << werr << "\n";
+      return 1;
+    }
+    if (opts.bench) return 0;
+  }
   if (opts.bench) return run_benchmark(engine, tok, opts, litetree_ptr);
 
   if (!opts.prompt.empty() && !opts.serve) {
@@ -10781,6 +11346,10 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+#if defined(ANNUL_MUSE_INSTEAD_OF_SERVING)
+  // A test drives the seat just as it was loaded, cards and all.
+  if (opts.serve) return ANNUL_MUSE_INSTEAD_OF_SERVING(engine);
+#endif
   if (opts.serve) {
     MuseScheduler sched(engine, tok, opts, litetree_ptr);
     kps::serve::HttpEdgeConfig cfg{};

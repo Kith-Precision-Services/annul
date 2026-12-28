@@ -299,4 +299,37 @@ bool back_pair(size_t bytes, size_t limit, Buffer& k, Buffer& v,
   return true;
 }
 
+
+enum class Room { Held, Short, Broken };  // Short: a card has no pages left. Broken: something else went wrong.
+
+// Holds room for every caller of a step before it runs, `callers` oldest first. When a card is short the longest-idle walk
+// leaves (`evict_idle`, false once nothing is idle). Only then does a caller pay, and it is the newest, one at a time.
+template <class Reserve, class EvictIdle, class Fail>
+void hold_room_or_newest_pays(std::vector<int32_t>& callers, Reserve&& reserve, EvictIdle&& evict_idle, Fail&& fail) {
+  for (size_t i = 0; i < callers.size();) {
+    const Room r = reserve(callers[i]);
+    if (r == Room::Held) {
+      ++i;
+      continue;
+    }
+    if (r == Room::Short && evict_idle()) continue;
+    const size_t pays = (r == Room::Short) ? callers.size() - 1u : i;
+    fail(callers[pays], r);
+    callers.erase(callers.begin() + static_cast<std::ptrdiff_t>(pays));
+  }
+}
+
+// The same, but nobody pays: false when the room cannot be had from idle walks alone (or without them, `may_evict` false).
+template <class Reserve, class EvictIdle>
+[[nodiscard]] bool try_hold_room(std::span<const int32_t> callers, bool may_evict, Reserve&& reserve, EvictIdle&& evict_idle) {
+  for (const int32_t c : callers) {
+    for (;;) {
+      const Room r = reserve(c);
+      if (r == Room::Held) break;
+      if (r != Room::Short || !may_evict || !evict_idle()) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace kps::keel::muse_kv

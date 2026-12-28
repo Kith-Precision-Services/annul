@@ -1022,6 +1022,30 @@ void test_fair_chunked_prefill_policy() {
       assert(mixed_tail.sid == 1 && mixed_tail.rem == 32 && mixed_tail.is_warm_or_short);
     }
 
+    // Pipeline switches: on by default, on|off only.
+    for (const char* flag : {"--pp-chain-step", "--pp-ride-reads"}) {
+      CliOptions o{};
+      std::string cli_err;
+      assert(o.pp_chain_step && o.pp_ride_reads);
+      const char* off[] = {"annul_muse_serve", "--self-test", flag, "off"};
+      assert(parse_cli(4, const_cast<char**>(off), o, cli_err) && (o.pp_chain_step != o.pp_ride_reads));
+      const char* on[] = {"annul_muse_serve", "--self-test", flag, "on"};
+      assert(parse_cli(4, const_cast<char**>(on), o, cli_err) && o.pp_chain_step && o.pp_ride_reads);
+      const char* bad[] = {"annul_muse_serve", "--self-test", flag, "maybe"};
+      assert(!parse_cli(4, const_cast<char**>(bad), o, cli_err));
+    }
+
+    // --dflash-draft-shortlist-k CLI validation (0 = full shortlist, or 64..16384).
+    {
+      CliOptions o{};
+      std::string cli_err;
+      assert(o.dflash_draft_shortlist_k == 0);
+      const char* good_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-shortlist-k", "256"};
+      assert(parse_cli(4, const_cast<char**>(good_args), o, cli_err) && o.dflash_draft_shortlist_k == 256);
+      const char* bad_args[] = {"annul_muse_serve", "--self-test", "--dflash-draft-shortlist-k", "63"};
+      assert(!parse_cli(4, const_cast<char**>(bad_args), o, cli_err));
+    }
+
     // --dflash-draft-block CLI validation (0 or 2..16).
     {
       CliOptions o{};
@@ -1122,6 +1146,10 @@ void test_fair_chunked_prefill_policy() {
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 4) == 4);
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 8) == 2);
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 11) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 1, /*cold_steps=*/4) == 4);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 11, /*cold_steps=*/4) == 2);
+  assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 1, /*cold_steps=*/1) == 1);
+  assert(compute_prefill_decode_stride(/*warm=*/true, /*pp=*/true, 1, /*cold_steps=*/1) == 4);
 
   std::printf("[PASS] fair chunked prefill policy (total_new warm gate + warm RR + crowd/backend stride)\n");
 }
