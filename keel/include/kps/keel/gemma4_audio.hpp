@@ -323,10 +323,11 @@ class Gemma4AudioEncoder {
                                           std::vector<float>& out_embeds,
                                           std::string& err,
                                           size_t* out_peak_weight_bytes = nullptr,
-                                          AudioScratchArena* ext_scratch = nullptr) {
+                                          AudioScratchArena* ext_scratch = nullptr,
+                                          const std::function<bool()>& cancelled = {}) {
     return encode_staged(make_archive_lookup(archive), archive.arch().audio,
                          archive.arch().hidden_size, audio, out_embeds, err,
-                         out_peak_weight_bytes, ext_scratch);
+                         out_peak_weight_bytes, ext_scratch, cancelled);
   }
 
   [[nodiscard]] static bool encode_staged(const TensorLookupFn& lookup,
@@ -336,7 +337,8 @@ class Gemma4AudioEncoder {
                                           std::vector<float>& out_embeds,
                                           std::string& err,
                                           size_t* out_peak_weight_bytes = nullptr,
-                                          AudioScratchArena* ext_scratch = nullptr) {
+                                          AudioScratchArena* ext_scratch = nullptr,
+                                          const std::function<bool()>& cancelled = {}) {
     Gemma4AudioWeights top_w;
     if (!top_w.bind_top_level(lookup, cfg, text_dim, err)) return false;
     AudioScratchArena local_scratch;
@@ -345,6 +347,10 @@ class Gemma4AudioEncoder {
     const bool ok = encode_impl(
         top_w,
         [&](int32_t li, Gemma4AudioLayerWeights& staged, const Gemma4AudioLayerWeights*& out_ptr, std::string& e) {
+          if (cancelled && cancelled()) {
+            e = "cancelled while its media was read";
+            return false;
+          }
           staged = Gemma4AudioLayerWeights{};
           if (!Gemma4AudioWeights::bind_layer(lookup, cfg, li, staged, e)) return false;
           peak_bytes = std::max(peak_bytes, top_w.top_level_weight_bytes() +

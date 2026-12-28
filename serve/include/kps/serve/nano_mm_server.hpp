@@ -503,6 +503,7 @@ struct NanoMmServerConfig {
       kps::keel::gemma4::Gemma4VramProfile::ProfileA_Bf16};
   kps::keel::tq_kv::VellumKvQuantMode kv_quant{kps::keel::tq_kv::VellumKvQuantMode::FP16};
   int32_t max_slots{4};
+  int32_t media_lanes{4};  // callers whose picture or sound is read at once, never more than slots
   int32_t max_ctx{4096};
   bool elastic_global_kv{true};
   int32_t prefill_chunk{64};
@@ -951,6 +952,12 @@ class NanoMmServer {
     out += ",\"backend\":" + json_quote(active_backend_label());
     out += ",\"weight_dtype\":" + json_quote(weight_dtype);
     out += ",\"staged_encoders\":true";
+    {
+      std::lock_guard<std::mutex> lk(slot_mu_);
+      out += ",\"requests_in_hand\":" + std::to_string(active_requests_);
+      out += ",\"media_in_hand\":" + std::to_string(media_in_hand_);
+      out += ",\"media_lanes\":" + std::to_string(media_lanes());
+    }
     out += ",\"qualification_mode\":" + json_quote(qual_mode);
     out += ",\"" + std::string(limit_key) + "\":0.05";
     out += ",\"zero_q4\":true";
@@ -3097,8 +3104,8 @@ class NanoMmServer {
     std::vector<kps::keel::gemma4::MediaInsertionItem> media_items;
     int prep_status = 200;
     std::string prep_err;
-    if (!prepare_sequence(prompt_text, parsed_media, mm_seq, media_items, prep_status, prep_err)) {
-      return error_result(prep_status, prep_err, "invalid_request_error");
+    if (!prepare_sequence(prompt_text, parsed_media, http_req.transport_cancelled, mm_seq, media_items, prep_status, prep_err)) {
+      return prepare_error(prep_status, prep_err);
     }
 
     const uint32_t prompt_toks = static_cast<uint32_t>(mm_seq.token_ids.size());
@@ -3392,6 +3399,35 @@ class NanoMmServer {
     NanoMmServer* owner_{nullptr};
   };
 
+  [[nodiscard]] int32_t media_lanes() const noexcept {
+    return std::clamp(cfg_.media_lanes, 1, std::max(1, cfg_.max_slots));
+  }
+
+  // One of the few places where a picture or a sound is read. Without a GPU path that takes the CPU
+  // for seconds, and callers who bring only text must not find every slot taken by it.
+  class MediaPlace {
+   public:
+    explicit MediaPlace(NanoMmServer* owner) noexcept : owner_(owner) {}
+    MediaPlace(const MediaPlace&) = delete;
+    MediaPlace& operator=(const MediaPlace&) = delete;
+    ~MediaPlace() {
+      if (!taken_) return;
+      std::lock_guard<std::mutex> lk(owner_->slot_mu_);
+      --owner_->media_in_hand_;
+    }
+    [[nodiscard]] bool take() noexcept {
+      if (taken_) return true;
+      std::lock_guard<std::mutex> lk(owner_->slot_mu_);
+      if (owner_->media_in_hand_ >= owner_->media_lanes()) return false;
+      ++owner_->media_in_hand_;
+      return taken_ = true;
+    }
+
+   private:
+    NanoMmServer* owner_;
+    bool taken_ = false;
+  };
+
   class MediaScratchGuard {
    public:
     MediaScratchGuard(NanoMmServer* owner, uint64_t bytes) noexcept
@@ -3470,11 +3506,16 @@ class NanoMmServer {
                                     .count());
   }
 
-  static ChatPathResult busy_result() {
+  static ChatPathResult prepare_error(int status, const std::string& msg) {
+    if (status == 503) return busy_result(msg);
+    return error_result(status, msg, status == 499 ? "request_cancelled" : "invalid_request_error");
+  }
+
+  static ChatPathResult busy_result(std::string_view msg = "all slots busy") {
     ChatPathResult res;
     res.http_status = 503;
     res.is_error = true;
-    res.body = "{\"error\":{\"code\":\"server_busy\",\"type\":\"capacity\",\"message\":\"all slots busy\"}}";
+    res.body = "{\"error\":{\"code\":\"server_busy\",\"type\":\"capacity\",\"message\":" + json_quote(msg) + "}}";
     res.response_headers.emplace_back("Retry-After", "1");
     return res;
   }
@@ -3861,13 +3902,21 @@ class NanoMmServer {
     return true;
   }
 
+  // `cancelled` is asked before every encoder layer: a caller who left gives his slot back at once.
   [[nodiscard]] bool encode_media_items(
       const ParsedMediaRequest& media,
+      const std::function<bool()>& cancelled,
       std::vector<kps::keel::gemma4::MediaInsertionItem>& out_items,
       int& out_status,
       std::string& out_err) {
     out_items.clear();
     out_items.reserve(media.payloads.size());
+    MediaPlace place(this);  // taken with the first piece that has to be read, kept for the rest
+    auto no_place = [&] {
+      out_status = 503;
+      out_err = "all places for reading media are taken";
+      return false;
+    };
     for (size_t i = 0; i < media.payloads.size(); ++i) {
       const auto& mp = media.payloads[i];
       kps::keel::gemma4::MediaInsertionItem item;
@@ -3897,6 +3946,7 @@ class NanoMmServer {
         item.preproc_params_hash = pimg.preproc_params_hash;
         if (!media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
                             item.embeddings, item.num_soft_tokens)) {
+          if (!place.take()) return no_place();
           const uint64_t est_vis_scratch =
               static_cast<uint64_t>(pimg.patch_pixels.size()) * sizeof(float) +
               static_cast<uint64_t>(pimg.num_soft_tokens) *
@@ -3916,8 +3966,8 @@ class NanoMmServer {
               gemma4_cuda_rt_.is_initialized() ? &mm_hooks : nullptr);
 #endif
           if (!kps::keel::gemma4::Gemma4VisionEncoder::encode_staged(
-                  archive_, pimg, item.embeddings, out_err)) {
-            out_status = 500;
+                  archive_, pimg, item.embeddings, out_err, nullptr, nullptr, cancelled)) {
+            out_status = cancelled && cancelled() ? 499 : 500;
             return false;
           }
           item.num_soft_tokens = pimg.num_soft_tokens;
@@ -3939,6 +3989,7 @@ class NanoMmServer {
         item.preproc_params_hash = paud.preproc_params_hash;
         if (!media_lru_.get(mp.kind, item.content_sha256, item.preproc_params_sha256,
                             item.embeddings, item.num_soft_tokens)) {
+          if (!place.take()) return no_place();
           const uint64_t est_aud_scratch =
               static_cast<uint64_t>(paud.mel_features.size()) * sizeof(float) +
               static_cast<uint64_t>(paud.num_tokens) *
@@ -3956,8 +4007,8 @@ class NanoMmServer {
               gemma4_cuda_rt_.is_initialized() ? &mm_hooks : nullptr);
 #endif
           if (!kps::keel::gemma4::Gemma4AudioEncoder::encode_staged(
-                  archive_, paud, item.embeddings, out_err)) {
-            out_status = 500;
+                  archive_, paud, item.embeddings, out_err, nullptr, nullptr, cancelled)) {
+            out_status = cancelled && cancelled() ? 499 : 500;
             return false;
           }
           item.num_soft_tokens = paud.num_tokens;
@@ -4019,11 +4070,12 @@ class NanoMmServer {
   [[nodiscard]] bool prepare_sequence(
       std::string_view prompt_text,
       const ParsedMediaRequest& media,
+      const std::function<bool()>& cancelled,
       kps::keel::gemma4::MultimodalSequence& out_seq,
       std::vector<kps::keel::gemma4::MediaInsertionItem>& out_items,
       int& out_status,
       std::string& out_err) {
-    if (!encode_media_items(media, out_items, out_status, out_err)) {
+    if (!encode_media_items(media, cancelled, out_items, out_status, out_err)) {
       return false;
     }
     return tokenize_sequence_with_items(
@@ -5078,7 +5130,7 @@ class NanoMmServer {
     }
 
     std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
-    if (!encode_media_items(media, qitems, out_status, out_err)) {
+    if (!encode_media_items(media, transport_cancelled, qitems, out_status, out_err)) {
       return false;
     }
 
@@ -5839,6 +5891,7 @@ class NanoMmServer {
       std::string_view ask,
       const std::vector<std::pair<std::string, std::string>>& options,
       const ParsedMediaRequest& media,
+      const std::function<bool()>& transport_cancelled,
       bool sandwich_ask,
       bool capture_l14_mean,
       ChoicePrompt& out,
@@ -5892,7 +5945,7 @@ class NanoMmServer {
         prompt_style_, eff_state, ask, *opts_ptr, static_cast<size_t>(cfg_.max_ctx),
         !media.payloads.empty(), tok_len, sandwich_ask, &state_byte_range, tail_compare);
 
-    if (!prepare_sequence(prompt, media, qseq, qitems, out_status, out_err)) {
+    if (!prepare_sequence(prompt, media, transport_cancelled, qseq, qitems, out_status, out_err)) {
       return false;
     }
 
@@ -5997,7 +6050,7 @@ class NanoMmServer {
     bool together = asks.size() > 1u && !allow_shared_cache && engine_.can_pack(2u, loop_passes);
     for (size_t i = 0u; i < asks.size() && together; ++i) {
       const auto& q = asks[i];
-      if (!prepare_choice_prompt(q.state, q.ask, *q.options, *q.media, q.sandwich_ask,
+      if (!prepare_choice_prompt(q.state, q.ask, *q.options, *q.media, transport_cancelled, q.sandwich_ask,
                                  q.capture_l14_mean, prompts[i], out_status, out_err)) {
         return false;
       }
@@ -6060,7 +6113,7 @@ class NanoMmServer {
       uint64_t force_sample_seed = 0u) {
     out = {};
     ChoicePrompt whole;
-    if (!prepare_choice_prompt(state, ask, options, media, sandwich_ask, capture_l14_mean, whole,
+    if (!prepare_choice_prompt(state, ask, options, media, transport_cancelled, sandwich_ask, capture_l14_mean, whole,
                                out_status, out_err)) {
       return false;
     }
@@ -6287,7 +6340,7 @@ class NanoMmServer {
     }
 
     std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
-    if (!encode_media_items(media, qitems, out_status, out_err)) {
+    if (!encode_media_items(media, transport_cancelled, qitems, out_status, out_err)) {
       return false;
     }
 
@@ -6598,7 +6651,7 @@ class NanoMmServer {
     };
 
     std::vector<kps::keel::gemma4::MediaInsertionItem> qitems;
-    if (!encode_media_items(media, qitems, out_status, out_err)) {
+    if (!encode_media_items(media, transport_cancelled, qitems, out_status, out_err)) {
       return false;
     }
 
@@ -7069,8 +7122,8 @@ class NanoMmServer {
     std::vector<kps::keel::gemma4::MediaInsertionItem> base_items;
     int prep_status = 200;
     std::string prep_err;
-    if (!prepare_sequence(state_raw, parsed_media, base_seq, base_items, prep_status, prep_err)) {
-      return error_result(prep_status, prep_err, "invalid_request_error");
+    if (!prepare_sequence(state_raw, parsed_media, http_req.transport_cancelled, base_seq, base_items, prep_status, prep_err)) {
+      return prepare_error(prep_status, prep_err);
     }
 
     uint32_t total_media_tokens = 0u;
@@ -8249,6 +8302,7 @@ class NanoMmServer {
   std::condition_variable slot_cv_;
   uint64_t slot_lru_clock_{0};
   int32_t active_requests_{0};
+  int32_t media_in_hand_{0};
   bool reclaiming_{false};
   bool initialized_{false};
   mutable std::atomic<uint64_t> ephemeral_scope_seq_{0};

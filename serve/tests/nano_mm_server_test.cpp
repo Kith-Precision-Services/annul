@@ -9496,6 +9496,94 @@ void test_many_callers_share_passes() {
 #endif
 }
 
+// Pictures are read in a few places only, so callers with text find free slots; a caller who hangs
+// up while his picture is read gives everything back at the next layer.
+void test_media_places_and_hang_up() {
+  auto cfg = make_synth_mm_arch();
+  const auto dir = std::filesystem::temp_directory_path() / "annul_media_places";
+  write_synth_mm_bundle(dir, cfg);
+  NanoMmServerConfig scfg;
+  scfg.model_path = dir.string();
+  scfg.device = RequestedDevice::Cpu;
+  scfg.max_slots = 6;
+  scfg.media_lanes = 2;
+  scfg.max_ctx = 512;
+  NanoMmServer srv(scfg);
+  std::string err;
+  assert(srv.init(err));
+  auto ask = [&](int shade, std::function<bool()> gone = {}) {
+    HttpRequest rq;
+    rq.method = "POST";
+    rq.target = "/v1/decide";
+    rq.transport_cancelled = std::move(gone);
+    const std::string media =
+        shade < 0 ? std::string{}
+                  : R"("media":[{"type":"image","format":"png","data":")" +
+                        encode_base64(build_test_png_rgb(48, 48, static_cast<uint8_t>(shade))) + R"("}],)";
+    rq.body = std::string(R"({"state":"Inspect )") + (shade < 0 ? "this" : "<|image|>") + R"(",)" + media +
+              R"("questions":{"q":{"type":"choice","criteria":["ok","err"]}}})";
+    return srv.handle_decide_request(std::move(rq));
+  };
+  auto health = [&](const char* key) {
+    JsonValue h;
+    assert(parse_json(srv.health_json(), h, err));
+    return h.get_i64(key).value_or(-1);
+  };
+  auto cached = [&] {
+    JsonValue h;
+    assert(parse_json(srv.health_json(), h, err));
+    return h.get("memory")->get_i64("media_cache_bytes").value_or(-1);
+  };
+  assert(health("media_lanes") == 2 && health("media_in_hand") == 0 && health("requests_in_hand") == 0);
+
+  // He hangs up when the reading of his picture begins.
+  int asked = 0;
+  assert(ask(200, [&] { return ++asked >= 1; }).http_status == 499);
+  assert(cached() == 0);  // the picture was not read to its end
+  assert(health("media_in_hand") == 0 && health("requests_in_hand") == 0);
+
+  // Two pictures stand still in the middle of being read.
+  std::mutex mu;
+  std::condition_variable cv;
+  int reading = 0;
+  bool go_on = false;
+  std::array<int, 2> status{};
+  std::vector<std::thread> pictures;
+  for (int i = 0; i < 2; ++i) {
+    pictures.emplace_back([&, i] {
+      auto mine = [&, first = std::make_shared<std::atomic<bool>>(true)] {
+        if (first->exchange(false)) {
+          std::unique_lock<std::mutex> lk(mu);
+          ++reading;
+          cv.notify_all();
+          cv.wait(lk, [&] { return go_on; });
+        }
+        return false;
+      };
+      status[static_cast<size_t>(i)] = ask(10 + i * 40, mine).http_status;
+    });
+  }
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return reading == 2; });
+  }
+  assert(health("media_in_hand") == 2 && health("requests_in_hand") == 2);
+  const auto third = ask(90);
+  assert(third.http_status == 503 && third.body.find("reading media") != std::string::npos);
+  for (int i = 0; i < 3; ++i) assert(ask(-1).http_status == 200);  // text goes on
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    go_on = true;
+  }
+  cv.notify_all();
+  for (auto& t : pictures) t.join();
+  assert(status[0] == 200 && status[1] == 200);
+  assert(ask(90).http_status == 200);
+  assert(health("media_in_hand") == 0 && health("requests_in_hand") == 0);
+  std::filesystem::remove_all(dir);
+  std::printf("[PASS] test_media_places_and_hang_up\n");
+}
+
 int main(int argc, char** argv) {
   const std::string_view filter =
       (argc >= 3 && std::string_view(argv[1]) == "--filter") ? std::string_view(argv[2])
@@ -9551,6 +9639,7 @@ int main(int argc, char** argv) {
   run("v18_carbon_move134_upgrades", test_v18_carbon_move134_upgrades);
   run("v19_breakthrough_pack12", test_v19_breakthrough_pack12);
   run("many_callers_share_passes", test_many_callers_share_passes);
+  run("media_places_and_hang_up", test_media_places_and_hang_up);
   std::printf("ALL nano_mm_server_test PASSED\n");
   return 0;
 }
