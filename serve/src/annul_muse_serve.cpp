@@ -4868,7 +4868,7 @@ class MuseScheduler {
          << ",\"last_slot_tps\":" << tps_buf
          << ",\"max_ctx\":" << opts_.ctx
          << ",\"slot_idle_ttl_s\":" << opts_.slot_idle_ttl_s
-        << ",\"slot_idle_default_s\":" << kps::keel::page_time_s(opts_.slot_idle_default_s, opts_.slot_idle_ttl_s)
+         << ",\"slot_idle_default_s\":" << kps::keel::page_time_s(opts_.slot_idle_default_s, opts_.slot_idle_ttl_s)
          << ",\"min_free_ram_mib\":" << opts_.min_free_ram_mib
          << ",\"kv_pool_tokens\":" << st.kv_pool_tokens
          << ",\"kv_pool_used_bytes\":" << st.kv_pool_used_bytes
