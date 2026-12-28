@@ -17,6 +17,7 @@
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/page_match.hpp"
 #include "kps/serve/tool_name_trie.hpp"
+#include "kps/serve/kept_walks.hpp"
 #include "kps/serve/rendered_prompt.hpp"
 
 #include <algorithm>
@@ -87,6 +88,9 @@ struct CliOptions {
   int32_t prefill_chunk_shared{0};  // the same while others write; 0: no other
   int32_t slots{8};
   int32_t slot_idle_ttl_s{kps::keel::kDefaultSlotIdleTtlS};
+  std::string keep_walks_dir;  // empty: kept walks on disk are off
+  int64_t keep_walks_gib{0};   // 0: no size limit
+  int64_t keep_walks_ttl_s{0};  // 0: no age limit
   int32_t min_free_ram_mib{8192};
   int32_t device_ordinal{0};
   int32_t mtp_depth{3};
@@ -141,6 +145,9 @@ void print_usage(const char* argv0) {
       << "  --slot-idle-ttl-s <N>     Idle seconds before reclaiming KV+GDP to 0 MiB (default: "
       << kps::keel::kDefaultSlotIdleTtlS << "; 0=immediate)\n"
       << "  --min-free-ram-mib <N>    Early-evict oldest cached slot below this MemAvailable MiB (default: 8192)\n"
+      << "  --keep-walks-dir <dir>    Keep finished walks on disk for callers who return (default: off)\n"
+      << "  --keep-walks-gib <N>      Total size of kept walks, GiB (default: 0, unbounded)\n"
+      << "  --keep-walks-ttl-s <N>    Age limit of kept walks, seconds (default: 0, none)\n"
       << "  --device <ordinal>        GPU device ordinal (default: 0)\n"
       << "  --kv-quant <tq4|fp16>     KV cache quantization mode (default: tq4)\n"
       << "  --kv-blendq <spec>        Mixed-precision KV & indexer protection: off|idx-f16|mtp-f16|edges|early|balanced|attn:<list> (default: off)\n"
@@ -280,6 +287,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) { err = "invalid --min-free-ram-mib"; return false; }
       opts.min_free_ram_mib = static_cast<int32_t>(n);
+    } else if (arg == "--keep-walks-dir") {
+      opts.keep_walks_dir = std::string(need_val(arg));
+    } else if (arg == "--keep-walks-gib") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 65536) { err = "invalid --keep-walks-gib"; return false; }
+      opts.keep_walks_gib = n;
+    } else if (arg == "--keep-walks-ttl-s") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 31536000) { err = "invalid --keep-walks-ttl-s"; return false; }
+      opts.keep_walks_ttl_s = n;
     } else if (arg == "--device") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0) { err = "invalid --device"; return false; }
@@ -547,6 +564,7 @@ struct SamplingParams {
   std::string forced_tool_name;
   std::vector<std::string> offered_tool_names;
   std::vector<std::string> stop;
+  std::string user;  // the OpenAI `user` field: who the caller is, for kept walks on disk
 
   bool tool_name_trie_active() const noexcept {
     return tool_choice != ToolChoiceMode::None && !offered_tool_names.empty();
@@ -928,6 +946,10 @@ bool render_mistral5_request(
       if (auto u = so.find("include_usage"); u != so.end() && u->second != "null") {
         out_sp.include_usage = parse_json_bool(u->second, "include_usage");
       }
+    }
+    if (auto it = root.find("user"); it != root.end() && it->second != "null" && !it->second.empty() &&
+        it->second.front() == '"') {
+      out_sp.user = jw::string(it->second);
     }
     if (auto it = root.find("stop"); it != root.end() && it->second != "null") {
       if (it->second.front() == '"') {
@@ -1665,6 +1687,7 @@ struct NanoRequest {
   std::vector<int32_t> vision_rows;
   bool vision_encoded{false};
   SamplingParams sp;
+  std::string owner;  // who the caller is, from the request's `user` field
   std::function<bool()> transport_cancelled;
 
   [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
@@ -2414,7 +2437,12 @@ class NanoScheduler {
     special_.tool_calls = find_special_id(tok_, "[TOOL_CALLS]");
     special_.args = find_special_id(tok_, "[ARGS]");
     slots_.resize(static_cast<size_t>(engine_.max_slots()));
+    slot_gen_.reset(new std::atomic<uint64_t>[static_cast<size_t>(engine_.max_slots())]());
+    store_ = kps::serve::KeptWalkStore(kps::serve::KeptWalkConfig{
+        opts_.keep_walks_dir, static_cast<uint64_t>(std::max<int64_t>(0, opts_.keep_walks_gib)),
+        opts_.keep_walks_ttl_s});
     worker_ = std::thread([this]() { run_loop(); });
+    if (store_.enabled()) writer_ = std::thread([this]() { writer_loop(); });
   }
 
   bool supports_tool_choice_mode(const SamplingParams& sp, std::string& err) const {
@@ -2439,6 +2467,90 @@ class NanoScheduler {
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    {
+      std::lock_guard<std::mutex> lk(wmu_);
+      writer_stop_ = true;
+    }
+    writer_cv_.notify_all();
+    if (writer_.joinable()) writer_.join();
+  }
+  // Every kept page out of memory at once: the next caller is read from disk or from cold.
+  void drop_all_pages() {
+    for (size_t i = 0; i < slots_.size(); ++i) forget_page(static_cast<int32_t>(i));
+  }
+  // Who the model file is, for kept walks on disk. Set once, after the model loads.
+  void set_kept_walk_identity(const std::array<uint8_t, 32>& model_sha256) {
+    kept_model_sha256_ = model_sha256;
+    kept_identity_set_ = true;
+  }
+
+  struct KeptWalkJob {
+    int32_t sid{0};
+    uint64_t gen{0};
+    std::string owner;
+    std::vector<int32_t> tokens;
+    std::vector<float> logits;
+    int32_t first_tok{0};
+  };
+
+  void enqueue_kept_walk(int32_t sid, const std::string& owner, const std::vector<int32_t>& tokens,
+                         const std::vector<float>& logits, int32_t first_tok) {
+    if (!store_.enabled() || !kept_identity_set_ || tokens.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(wmu_);
+      jobs_.push_back(KeptWalkJob{sid, slot_gen_[static_cast<size_t>(sid)].load(std::memory_order_relaxed), owner, tokens, logits,
+                                  first_tok});
+    }
+    writer_cv_.notify_one();
+  }
+
+  // The writer's thread: the page is copied out of the slot and written after the answer is
+  // sent, so no caller and no step waits for it. A slot that moved on while the copy ran is
+  // thrown away, never written.
+  void writer_loop() {
+    while (true) {
+      KeptWalkJob job;
+      {
+        std::unique_lock<std::mutex> lk(wmu_);
+        writer_cv_.wait(lk, [&] { return writer_stop_ || !jobs_.empty(); });
+        if (writer_stop_ && jobs_.empty()) return;
+        if (jobs_.empty()) continue;
+        job = std::move(jobs_.front());
+        jobs_.pop_front();
+      }
+      std::lock_guard<std::recursive_mutex> page_lk(slot_page_mu_);
+      if (job.gen != slot_gen_[static_cast<size_t>(job.sid)].load(std::memory_order_relaxed)) continue;
+      kps::keel::NemoChonkAqlEngine::SlotPage page;
+      std::string err;
+      if (!engine_.capture_slot_page(job.sid, page, err)) continue;
+      if (job.gen != slot_gen_[static_cast<size_t>(job.sid)].load(std::memory_order_relaxed)) continue;
+      kps::serve::KeptWalkIdentity id{kept_model_sha256_, engine_.page_settings_fingerprint(),
+                                      job.owner};
+      store_.save(id, page, job.tokens, job.logits, job.first_tok, /*keep=*/true, err);
+    }
+  }
+
+  // A returning caller whose page is on disk: put it back into a slot, whole. Returns false
+  // when no page fits, and the caller is read cold instead.
+  bool try_disk_restore(int32_t sid, const std::string& owner, const std::vector<int32_t>& prompt,
+                        size_t& lcp_out) {
+    if (!store_.enabled() || !kept_identity_set_ || prompt.empty()) return false;
+    kps::serve::KeptWalkIdentity id{kept_model_sha256_, engine_.page_settings_fingerprint(), owner};
+    kps::serve::KeptWalkLoaded loaded;
+    std::string err;
+    if (!store_.find(id, prompt, loaded, err)) return false;
+    // A prompt that ends exactly at the kept end needs the kept scores to sample without a read.
+    if (prompt.size() == loaded.tokens.size() && loaded.logits.empty()) return false;
+    forget_page(sid);
+    if (!engine_.restore_slot_page(sid, loaded.page, err)) return false;
+    auto& s = slots_[static_cast<size_t>(sid)];
+    s.cached_tokens = loaded.tokens;
+    s.ckpt_tokens = loaded.tokens;
+    s.ckpt_logits = loaded.logits;
+    s.ckpt_first_tok = loaded.first_tok;
+    s.has_vision = false;
+    lcp_out = loaded.tokens.size();
+    return true;
   }
 
   void wake() { cv_.notify_all(); }
@@ -2455,6 +2567,7 @@ class NanoScheduler {
     req->prompt_tokens = std::move(prompt_tokens);
     req->images = std::move(images);
     req->sp = std::move(sp);
+    req->owner = req->sp.user;
     req->transport_cancelled = std::move(transport_cancelled);
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -2656,6 +2769,8 @@ class NanoScheduler {
     std::vector<int32_t> ckpt_tokens;
     std::vector<float> ckpt_logits;
     int32_t ckpt_first_tok{0};
+    std::vector<float> last_logits;  // scores at the last fed token, when the step surfaced them
+    int32_t last_first_tok{0};       // its argmax
     std::chrono::steady_clock::time_point last_active{std::chrono::steady_clock::now()};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
@@ -2816,6 +2931,8 @@ class NanoScheduler {
 
   // Let a slot's page go: its KV and state, and all that was kept to continue it or send it again.
   void forget_page(int32_t sid) {
+    std::lock_guard<std::recursive_mutex> lk(slot_page_mu_);
+    slot_gen_[static_cast<size_t>(sid)].fetch_add(1, std::memory_order_relaxed);
     auto& s = slots_[static_cast<size_t>(sid)];
     engine_.reset_slot(sid);
     s.cached_tokens.clear();
@@ -2827,6 +2944,8 @@ class NanoScheduler {
 
   void finish_slot(int32_t sid, const std::string& finish_reason) {
     auto& s = slots_[static_cast<size_t>(sid)];
+    const std::string owner = s.req ? s.req->owner : std::string();
+    const bool has_vision = s.has_vision;
     if (s.req && s.parser) {
       const ParseDelta tail = s.parser->finish();
       emit_delta_sse(s, tail);
@@ -2870,6 +2989,7 @@ class NanoScheduler {
     } else if (!s.cached_tokens.empty() &&
                s.cached_tokens.size() == static_cast<size_t>(engine_.slot_pos(sid))) {
       s.phase = SlotPhase::Cached;
+      if (!has_vision) enqueue_kept_walk(sid, owner, s.cached_tokens, s.last_logits, s.last_first_tok);
     } else {
       forget_page(sid);
     }
@@ -3428,8 +3548,14 @@ class NanoScheduler {
           if (sid < 0) break;
           auto req = std::move(front);
           queue_.pop_front();
-          auto& s = slots_[static_cast<size_t>(sid)];
-          if (lcp == 0) {
+        auto& s = slots_[static_cast<size_t>(sid)];
+        // The slot's page moves on here: a kept write in flight is void, and its copy waits.
+        std::lock_guard<std::recursive_mutex> page_lk(slot_page_mu_);
+        slot_gen_[static_cast<size_t>(sid)].fetch_add(1, std::memory_order_relaxed);
+        if (lcp == 0 && !req->has_vision() &&
+             try_disk_restore(sid, req->owner, req->prompt_tokens, lcp)) {
+            s.cache_hits++;
+          } else if (lcp == 0) {
             enforce_memory_pressure(sid);
             forget_page(sid);
           } else if (use_ckpt) {
@@ -3590,6 +3716,10 @@ class NanoScheduler {
               s.ckpt_logits = logits;
               s.ckpt_first_tok = first_tok;
             }
+            if (!whole_page && !logits.empty()) {
+              s.last_logits = logits;
+              s.last_first_tok = first_tok;
+            }
             if (need_logits) first_tok = sample_with_tool_choice(s, logits);
             s.prefill_off += chunk;
             if (s.req->sp.max_tokens <= 0) {
@@ -3737,6 +3867,10 @@ class NanoScheduler {
                   }
                   s.carry_state.clear();
                   s.cached_tokens.push_back(feed_tok);
+                  if (need_logits) {
+                    s.last_logits = logits;
+                    s.last_first_tok = am[0];
+                  }
                   const int32_t tok_out = need_logits ? sample_with_tool_choice(s, logits) : am[0];
                   bool done_tok = false;
                   handle_emitted_token(sid, tok_out, done_tok);
@@ -3836,8 +3970,12 @@ class NanoScheduler {
                   auto& s = slots_[static_cast<size_t>(sid)];
                   s.req->predicted_ms += per_slot_ms;
                   s.cached_tokens.push_back(run_toks[i]);
-                  const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
-                  const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
+                 const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+                 if (need_logits && !all_logits.empty()) {
+                   s.last_logits = all_logits[i];
+                   s.last_first_tok = am[i];
+                 }
+                 const int32_t tok_out = need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i];
                   bool done_tok = false;
                   handle_emitted_token(sid, tok_out, done_tok);
                   if (!done_tok) s.next_tok = tok_out;
@@ -3871,6 +4009,8 @@ class NanoScheduler {
       const int32_t one[1] = {s.next_tok};
       if (!engine_.forward_trunk(one, 1, am, &logits, err)) return false;
       emitted.push_back(sample_logits_host(logits, s.req->sp, s.rng));
+      s.last_logits = logits;
+      s.last_first_tok = am[0];
       stats.tokens_emitted = 1;
       return true;
     }
@@ -4196,6 +4336,16 @@ class NanoScheduler {
   std::deque<std::shared_ptr<NanoRequest>> queue_;
   bool stop_{false};
   std::thread worker_;
+  std::unique_ptr<std::atomic<uint64_t>[]> slot_gen_;  // bumped whenever a slot's page moves on
+  std::recursive_mutex slot_page_mu_;  // the slot's page moves on, or its copy is taken
+  kps::serve::KeptWalkStore store_;
+  std::array<uint8_t, 32> kept_model_sha256_{};
+  bool kept_identity_set_{false};
+  mutable std::mutex wmu_;
+  std::condition_variable writer_cv_;
+  bool writer_stop_{false};
+  std::deque<KeptWalkJob> jobs_;
+  std::thread writer_;
   std::atomic<uint64_t> next_req_id_{1};
   std::atomic<uint64_t> total_draft_proposed_{0};
   std::atomic<uint64_t> total_draft_accepted_{0};
@@ -5532,6 +5682,15 @@ int main(int argc, char** argv) {
 
   if (opts.serve) {
     NanoScheduler sched(engine, tok, opts);
+    if (!opts.keep_walks_dir.empty()) {
+      std::array<uint8_t, 32> model_sha256{};
+      std::string id_err;
+      if (kps::serve::KeptWalkStore::model_identity(opts.model_path, model_sha256, id_err)) {
+        sched.set_kept_walk_identity(model_sha256);
+      } else {
+        std::cerr << "[annul_nemochonk] kept walks disabled: " << id_err << "\n";
+      }
+    }
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;

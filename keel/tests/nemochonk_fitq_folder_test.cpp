@@ -497,6 +497,49 @@ void test_the_same_text_gives_the_same_bits() {
 
 }  // namespace
 
+// A page taken out of a slot and put back gives the same scores, to the last bit, as if it had
+// never left memory - in the dense places and past the sparse attention's limit.
+void test_slot_page_roundtrip_is_bit_exact() {
+  TempDir dir;
+  TinyFolder().write(dir.path / "true");
+  NemoChonkInitOptions opts{};
+  opts.max_ctx = 512;
+  opts.max_batch = 128;
+  std::string err;
+  NemoChonkAqlEngine eng;
+  assert(eng.init(opts, err) && eng.load_model((dir.path / "true").string(), err));
+  assert(eng.arch().dsa_topk == 300);
+  auto feed = [&](const std::vector<int32_t>& toks, std::vector<float>& lg) {
+    std::vector<int32_t> am;
+    assert(eng.forward_trunk(toks, 1, am, &lg, err));
+  };
+  const int32_t next_tok = 7;
+  for (const int32_t len : {4, 320}) {  // dense, then past the sparse limit of 300 places
+    std::vector<int32_t> prompt;
+    for (int32_t i = 0; i < len; ++i) prompt.push_back((i * 37 + i * i) % TinyFolder::kVocab);
+    std::vector<float> want;
+    eng.reset_state();
+    feed(prompt, want);
+    NemoChonkAqlEngine::SlotPage page;
+    assert(eng.capture_slot_page(0, page, err));
+    feed({next_tok}, want);  // the uninterrupted continuation
+    std::vector<float> got;
+    eng.reset_state();
+    assert(eng.restore_slot_page(0, page, err));
+    assert(eng.slot_pos(0) == len);
+    feed({next_tok}, got);
+    assert(got.size() == want.size() &&
+           std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
+    // A page taken from a slot that holds nothing is refused, and a page written for another
+    // chunk geometry is refused by name.
+    eng.reset_state();
+    assert(!eng.capture_slot_page(0, page, err));
+    NemoChonkAqlEngine::SlotPage wrong = page;
+    wrong.chunk_total_bytes += 1;
+    assert(!eng.restore_slot_page(0, wrong, err));
+  }
+  std::printf("  ok  a page put back gives the same scores, to the last bit\n");
+}
 int main() {
   std::printf("nemochonk_fitq_folder_test\n");
   test_codes_match_the_reference_reader();
@@ -506,6 +549,7 @@ int main() {
   test_pairs_stand_in_the_order_of_the_text();
 #endif
   test_the_same_text_gives_the_same_bits();
+  test_slot_page_roundtrip_is_bit_exact();
   std::printf("PASS\n");
   return 0;
 }

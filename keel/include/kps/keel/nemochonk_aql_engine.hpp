@@ -802,6 +802,295 @@ class NemoChonkAqlEngine {
     s.ckpt_trunk_h.clear();
 #endif
   }
+  // A slot's whole page, in plain bytes: the paged attention memory, the linear-attention
+  // state, the draft block's rows and the positions. Written and read through one interface
+  // per form; a form that cannot hold a page says so by name instead of guessing.
+  struct SlotPage {
+    int32_t cur_pos = 0;
+    int32_t mtp_pos = 0;
+    int32_t mtp_feed_from = 0;
+    MtpLookback mtp_rows{};
+    std::vector<float> trunk_last_h;
+    std::vector<float> mtp_last_h;
+    std::vector<uint8_t> gdp_ssm;  // raw bytes, in the form's layout
+    std::vector<uint8_t> gdp_conv;  // raw bytes, in the form's layout
+    std::vector<uint8_t> kv_bytes;  // attention memory, in the form's layout
+    int32_t chunk_tokens = 0;  // Metal chunk geometry; 0 on other forms
+    size_t chunk_total_bytes = 0;  // Metal chunk geometry; 0 on other forms
+  };
+
+  // Copy the slot's page out of the engine. The slot must be idle: a step that writes the
+  // slot while the copy runs makes the page torn, and the caller checks a generation.
+  bool capture_slot_page(int32_t slot, SlotPage& out, std::string& err) {
+    if (slot < 0 || slot >= max_slots()) {
+      err = "capture_slot_page: slot out of range";
+      return false;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    (void)out;
+    err = "slot pages on disk are not implemented for the Catalyst-AQL form";
+    return false;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (static_cast<size_t>(slot) >= mslots_.size()) {
+      err = "capture_slot_page: slot out of range";
+      return false;
+    }
+    auto& s = mslots_[static_cast<size_t>(slot)];
+    if (s.cur_pos <= 0 || !s.gdp_ssm_buf.host_ptr || !s.gdp_conv_buf.host_ptr ||
+        m_chunk_total_bytes_ == 0) {
+      err = "capture_slot_page: slot holds no page";
+      return false;
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    // Snapshot the pointers first: a slot taken again while the copy runs must not move the
+    // ground under it. The caller checks a generation and throws the copy away if it moved.
+    const int32_t cur_pos = s.cur_pos;
+    const int32_t mtp_pos = s.mtp_pos;
+    const int32_t mtp_feed_from = s.mtp_feed_from;
+    const MtpLookback mtp_rows = s.mtp_rows;
+    const std::vector<float> trunk_last_h = s.trunk_last_h;
+    const std::vector<float> mtp_last_h = s.mtp_last_h;
+    const uint8_t* ssm_ptr = static_cast<const uint8_t*>(s.gdp_ssm_buf.host_ptr);
+    const size_t ssm_size = s.gdp_ssm_buf.size;
+    const uint8_t* conv_ptr = static_cast<const uint8_t*>(s.gdp_conv_buf.host_ptr);
+    const size_t conv_size = s.gdp_conv_buf.size;
+    const size_t need_chunks =
+        (static_cast<size_t>(cur_pos) + m_kv_chunk_tokens_ - 1u) / m_kv_chunk_tokens_;
+    if (need_chunks > s.kv_chunks.size()) {
+      err = "capture_slot_page: slot is short of its chunks";
+      return false;
+    }
+    std::vector<std::pair<const uint8_t*, size_t>> chunks;
+    chunks.reserve(need_chunks);
+    for (size_t ci = 0; ci < need_chunks; ++ci) {
+      if (!s.kv_chunks[ci].host_ptr || s.kv_chunks[ci].size != m_chunk_total_bytes_) {
+        err = "capture_slot_page: chunk holds no bytes";
+        return false;
+      }
+      chunks.emplace_back(static_cast<const uint8_t*>(s.kv_chunks[ci].host_ptr),
+                          s.kv_chunks[ci].size);
+    }
+    out = SlotPage{};
+    out.cur_pos = cur_pos;
+    out.mtp_pos = mtp_pos;
+    out.mtp_feed_from = mtp_feed_from;
+    out.mtp_rows = mtp_rows;
+    out.trunk_last_h = trunk_last_h;
+    out.mtp_last_h = mtp_last_h;
+    out.gdp_ssm.assign(ssm_ptr, ssm_ptr + ssm_size);
+    out.gdp_conv.assign(conv_ptr, conv_ptr + conv_size);
+    out.kv_bytes.reserve(need_chunks * m_chunk_total_bytes_);
+    for (const auto& ch : chunks) out.kv_bytes.insert(out.kv_bytes.end(), ch.first, ch.first + ch.second);
+    out.chunk_tokens = static_cast<int32_t>(m_kv_chunk_tokens_);
+    out.chunk_total_bytes = m_chunk_total_bytes_;
+    return true;
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) {
+      err = "capture_slot_page: slot out of range";
+      return false;
+    }
+    auto& s = host_slots_[static_cast<size_t>(slot)];
+    if (s.cur_pos <= 0) {
+      err = "capture_slot_page: slot holds no page";
+      return false;
+    }
+    out = SlotPage{};
+    out.cur_pos = s.cur_pos;
+    out.mtp_pos = s.mtp_pos;
+    out.mtp_feed_from = s.mtp_feed_from;
+    out.mtp_rows = s.mtp_rows;
+    out.trunk_last_h = s.trunk_last_h;
+    out.mtp_last_h = s.mtp_last_h;
+    auto flatten = [](const std::vector<std::vector<float>>& layers, std::vector<uint8_t>& dst) {
+      for (const auto& v : layers) {
+        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+        dst.insert(dst.end(), p, p + v.size() * sizeof(float));
+      }
+    };
+    flatten(s.gdp_ssm, out.gdp_ssm);
+    flatten(s.gdp_conv, out.gdp_conv);
+    const int32_t rows = s.cur_pos;
+    auto append_rows = [&](const std::vector<std::vector<float>>& layers, int32_t dim) {
+      for (const auto& v : layers) {
+        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+        out.kv_bytes.insert(out.kv_bytes.end(), p, p + static_cast<size_t>(rows) * dim * sizeof(float));
+      }
+    };
+    append_rows(s.dsa_k, arch_.head_dim);
+    append_rows(s.dsa_v, arch_.head_dim);
+    append_rows(s.dsa_idx_k, arch_.dsa_head_dim);
+    return true;
+#endif
+  }
+
+  // Put a page back into a slot. The slot must already be reset: a page lands whole, never
+  // over a live one. Returns false, naming the form, when the page was not written by it.
+  bool restore_slot_page(int32_t slot, const SlotPage& page, std::string& err) {
+    if (slot < 0 || slot >= max_slots()) {
+      err = "restore_slot_page: slot out of range";
+      return false;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    (void)page;
+    err = "slot pages on disk are not implemented for the Catalyst-AQL form";
+    return false;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (static_cast<size_t>(slot) >= mslots_.size()) {
+      err = "restore_slot_page: slot out of range";
+      return false;
+    }
+    if (page.cur_pos <= 0 || page.chunk_tokens != static_cast<int32_t>(m_kv_chunk_tokens_) ||
+        page.chunk_total_bytes != m_chunk_total_bytes_) {
+      err = "restore_slot_page: page was written for another chunk geometry";
+      return false;
+    }
+    auto& s = mslots_[static_cast<size_t>(slot)];
+    const size_t need_chunks =
+        (static_cast<size_t>(page.cur_pos) + m_kv_chunk_tokens_ - 1u) / m_kv_chunk_tokens_;
+    if (page.kv_bytes.size() != need_chunks * m_chunk_total_bytes_) {
+      err = "restore_slot_page: page is short of its chunks";
+      return false;
+    }
+    if (!ensure_slot_gdp_backed_metal(s, err)) return false;
+    if (!ensure_dsa_kv_backed_metal(s, page.cur_pos, err)) return false;
+    if (page.gdp_ssm.size() != s.gdp_ssm_buf.size || page.gdp_conv.size() != s.gdp_conv_buf.size ||
+        !s.gdp_ssm_buf.host_ptr || !s.gdp_conv_buf.host_ptr) {
+      err = "restore_slot_page: page does not fit this slot's GDP state";
+      return false;
+    }
+    std::memcpy(s.gdp_ssm_buf.host_ptr, page.gdp_ssm.data(), page.gdp_ssm.size());
+    std::memcpy(s.gdp_conv_buf.host_ptr, page.gdp_conv.data(), page.gdp_conv.size());
+    for (size_t ci = 0; ci < need_chunks; ++ci) {
+      if (!s.kv_chunks[ci].host_ptr || s.kv_chunks[ci].size != m_chunk_total_bytes_) {
+        err = "restore_slot_page: chunk holds no bytes";
+        return false;
+      }
+      std::memcpy(s.kv_chunks[ci].host_ptr, page.kv_bytes.data() + ci * m_chunk_total_bytes_,
+                  m_chunk_total_bytes_);
+    }
+    s.cur_pos = page.cur_pos;
+    s.mtp_pos = page.mtp_pos;
+    s.mtp_feed_from = page.mtp_feed_from;
+    s.mtp_rows = page.mtp_rows;
+    s.trunk_last_h = page.trunk_last_h;
+    s.mtp_last_h = page.mtp_last_h;
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) {
+      err = "restore_slot_page: slot out of range";
+      return false;
+    }
+    if (page.cur_pos <= 0 || page.chunk_tokens != 0 || page.chunk_total_bytes != 0) {
+      err = "restore_slot_page: page was not written by the host form";
+      return false;
+    }
+    auto& s = host_slots_[static_cast<size_t>(slot)];
+    auto unflatten = [](const std::vector<uint8_t>& src, std::vector<std::vector<float>>& layers,
+                        size_t per_layer, std::string& err) {
+      if (src.size() != layers.size() * per_layer * sizeof(float)) {
+        err = "restore_slot_page: page does not fit this slot's state";
+        return false;
+      }
+      size_t off = 0;
+      for (auto& v : layers) {
+        if (v.size() != per_layer) return false;
+        std::memcpy(v.data(), src.data() + off, per_layer * sizeof(float));
+        off += per_layer * sizeof(float);
+      }
+      return true;
+    };
+    const size_t ssm_elems = static_cast<size_t>(arch_.gdp_n_v_heads) * arch_.gdp_v_head_dim *
+                             arch_.gdp_qk_head_dim;
+    const size_t conv_dim = static_cast<size_t>(arch_.gdp_n_qk_heads) * arch_.gdp_qk_head_dim *
+                                (1u + static_cast<size_t>(arch_.gdp_num_householder)) +
+                            static_cast<size_t>(arch_.gdp_n_v_heads) * arch_.gdp_v_head_dim *
+                                static_cast<size_t>(arch_.gdp_num_householder);
+    if (!unflatten(page.gdp_ssm, s.gdp_ssm, ssm_elems, err) ||
+        !unflatten(page.gdp_conv, s.gdp_conv, static_cast<size_t>(arch_.gdp_conv_k - 1) * conv_dim, err)) {
+      return false;
+    }
+    const int32_t rows = page.cur_pos;
+    const size_t kv_expect = static_cast<size_t>(n_dsa_layers_) * static_cast<size_t>(rows) *
+                                 arch_.head_dim * sizeof(float) * 2u +
+                             static_cast<size_t>(n_dsa_layers_) * static_cast<size_t>(rows) *
+                                 arch_.dsa_head_dim * sizeof(float);
+    if (page.kv_bytes.size() != kv_expect) {
+      err = "restore_slot_page: page is short of its attention memory";
+      return false;
+    }
+    size_t off = 0;
+    auto fill_rows = [&](std::vector<std::vector<float>>& layers, int32_t dim) {
+      for (auto& v : layers) {
+        if (v.size() < static_cast<size_t>(rows) * dim) return false;
+        std::memcpy(v.data(), page.kv_bytes.data() + off, static_cast<size_t>(rows) * dim * sizeof(float));
+        off += static_cast<size_t>(rows) * dim * sizeof(float);
+      }
+      return true;
+    };
+    if (!fill_rows(s.dsa_k, arch_.head_dim) || !fill_rows(s.dsa_v, arch_.head_dim) ||
+        !fill_rows(s.dsa_idx_k, arch_.dsa_head_dim)) {
+      err = "restore_slot_page: page does not fit this slot's attention memory";
+      return false;
+    }
+    s.cur_pos = page.cur_pos;
+    s.mtp_pos = page.mtp_pos;
+    s.mtp_feed_from = page.mtp_feed_from;
+    s.mtp_rows = page.mtp_rows;
+    s.trunk_last_h = page.trunk_last_h;
+    s.mtp_last_h = page.mtp_last_h;
+    return true;
+#endif
+  }
+
+  // The build and KV settings a kept page was written under, as one canonical string.
+  // A page written under any other string is as if it did not exist.
+  [[nodiscard]] std::string page_settings_fingerprint() const {
+    std::string f;
+    auto add = [&](const char* key, const std::string& value) {
+      f += key;
+      f += '=';
+      f += value;
+      f += '\n';
+    };
+    add("backend", backend_name());
+    add("kv_quant", kv_quant_name());
+    add("idx_k_quant", idx_k_quant_name());
+    add("mtp_kv_quant", mtp_kv_quant_name());
+    add("kv_blendq", kv_blendq_summary());
+    add("elastic_kv", elastic_kv_enabled() ? "1" : "0");
+    add("max_ctx", std::to_string(opts_.max_ctx));
+    add("max_batch", std::to_string(opts_.max_batch));
+    add("warm_mtp_max_tokens", std::to_string(opts_.warm_mtp_max_tokens));
+    add("mtp_window", std::to_string(mtp_window()));
+    add("mtp_lookback", opts_.mtp_lookback ? "1" : "0");
+    add("dim", std::to_string(arch_.dim));
+    add("n_blocks", std::to_string(arch_.n_blocks));
+    add("n_mtp_blocks", std::to_string(arch_.n_mtp_blocks));
+    add("n_heads", std::to_string(arch_.n_heads));
+    add("n_kv_heads", std::to_string(arch_.n_kv_heads));
+    add("head_dim", std::to_string(arch_.head_dim));
+    add("dsa_head_dim", std::to_string(arch_.dsa_head_dim));
+    add("vocab_size", std::to_string(arch_.vocab_size));
+    add("dsa_topk", std::to_string(arch_.dsa_topk));
+    add("n_gdp_layers", std::to_string(n_gdp_layers_));
+    add("n_dsa_layers", std::to_string(n_dsa_layers_));
+    add("n_dsa_tq4_layers", std::to_string(n_dsa_tq4_layers_));
+    add("n_dsa_f16_layers", std::to_string(n_dsa_f16_layers_));
+    add("n_dsa_idx_layers", std::to_string(n_dsa_idx_layers_));
+    #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        add("gdp_ssm_layer_bytes", std::to_string(gdp_ssm_layer_bytes_));
+        add("gdp_conv_layer_bytes", std::to_string(gdp_conv_layer_bytes_));
+    #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        add("gdp_ssm_layer_bytes", std::to_string(gdp_ssm_layer_bytes_));
+        add("gdp_conv_layer_bytes", std::to_string(gdp_conv_layer_bytes_));
+    #endif
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    add("chunk_tokens", std::to_string(m_kv_chunk_tokens_));
+    add("chunk_total_bytes", std::to_string(m_chunk_total_bytes_));
+#endif
+    return f;
+  }
   [[nodiscard]] size_t total_kv_resident_bytes() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     size_t tot = idx_scores_buf_.size;
