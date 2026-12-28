@@ -10,6 +10,7 @@
 #include "../../keel/tests/muse_tiny_model.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
@@ -1122,6 +1123,68 @@ void test_fair_chunked_prefill_policy() {
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 4) == 4);
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 8) == 2);
   assert(compute_prefill_decode_stride(/*warm=*/false, /*pp=*/true, 11) == 2);
+
+  // 5. The PP cohort ring keeps its OWN share, separate from the read brake. These are the
+  //    same numbers the old joined stride gave, so gonk's ring is untouched by the heal.
+  assert(compute_pp_ring_rounds(/*warm=*/false, /*pp=*/true, 1) == 16);
+  assert(compute_pp_ring_rounds(/*warm=*/false, /*pp=*/false, 1) == 4);
+  assert(compute_pp_ring_rounds(/*warm=*/true, /*pp=*/true, 4) == 1);
+  assert(compute_pp_ring_rounds(/*warm=*/false, /*pp=*/true, 8) == 2);
+
+  // 6. THE READ BRAKE IS THE PROMISE, not a step count. A writer must keep the floor;
+  //    whatever that promise can spare belongs to reading, on every shape of card.
+  {
+    const double floor_tps = 10.0;
+    assert(std::fabs(ReadShareLedger::share_for(50.0, floor_tps) - 0.80) < 1e-9);
+    assert(std::fabs(ReadShareLedger::share_for(20.0, floor_tps) - 0.50) < 1e-9);
+    // At or under the promise reading keeps its guaranteed slice and never zero, or one
+    // slow writer would freeze every read on the box for ever.
+    assert(std::fabs(ReadShareLedger::share_for(10.0, floor_tps) -
+                     ReadShareLedger::kMinReadShare) < 1e-9);
+    assert(std::fabs(ReadShareLedger::share_for(2.0, floor_tps) -
+                     ReadShareLedger::kMinReadShare) < 1e-9);
+    // Promise off, or nothing measured yet: reading is never made to wait on a number
+    // that only writing can produce.
+    assert(std::fabs(ReadShareLedger::share_for(50.0, 0.0) - ReadShareLedger::kMaxReadShare) < 1e-9);
+    assert(std::fabs(ReadShareLedger::share_for(0.0, floor_tps) - ReadShareLedger::kMaxReadShare) < 1e-9);
+
+    // The share is REALISED, and it does not move with the cost of a wave. This is the
+    // whole heal: the old brake gave a pipeline 16 steps and one card 4, so reading's real
+    // share fell as waves grew. Earning from a 50 ms wave and a 100 ms wave must leave
+    // reading the same fraction of the wall.
+    const auto realised = [&](double wave_ms) {
+      ReadShareLedger l{};
+      l.credit_ms = 0.0;
+      l.write_tps = 20.0;
+      l.on_decode_wave(wave_ms, 20.0, floor_tps);
+      return l.credit_ms / (l.credit_ms + wave_ms);
+    };
+    assert(std::fabs(realised(50.0) - 0.50) < 1e-6);
+    assert(std::fabs(realised(100.0) - 0.50) < 1e-6);
+    assert(std::fabs(realised(7.0) - 0.50) < 1e-6);
+
+    // A fresh ledger reads at once; nothing writing means no brake at all; and credit is
+    // a float rather than a bank.
+    ReadShareLedger fresh{};
+    assert(fresh.may_read(/*has_active_decode=*/true));
+    assert(fresh.credit_ms > 0.0);
+    ReadShareLedger owing{};
+    owing.credit_ms = -1.0;
+    assert(owing.may_read(/*has_active_decode=*/false));
+    assert(!owing.may_read(/*has_active_decode=*/true));
+    ReadShareLedger saver{};
+    for (int i = 0; i < 1000; ++i) saver.on_decode_wave(100.0, 50.0, floor_tps);
+    assert(saver.credit_ms <= ReadShareLedger::kCreditCapMs + 1e-9);
+  }
+
+  // 7. A cold read may run on when the box is quiet. The old brake returned 1 chunk a turn
+  //    for every cold read for ever, however idle the seat; the writers are the ledger's
+  //    job now, so the only reasons left to stop at one are co-arrival lockstep and
+  //    holding the ledger's overshoot to a single chunk while writers are active.
+  assert(compute_read_chunks_per_turn(/*warm=*/false, /*has_active_decode=*/false, 0) == 4);
+  assert(compute_read_chunks_per_turn(/*warm=*/false, /*has_active_decode=*/true, 0) == 1);
+  assert(compute_read_chunks_per_turn(/*warm=*/true, /*has_active_decode=*/false, 3) == 1);
+  assert(compute_read_chunks_per_turn(/*warm=*/true, /*has_active_decode=*/false, 1) == 4);
 
   std::printf("[PASS] fair chunked prefill policy (total_new warm gate + warm RR + crowd/backend stride)\n");
 }
