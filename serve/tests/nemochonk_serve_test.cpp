@@ -284,7 +284,7 @@ void test_an_answer_that_ends_keeps_its_page(
             req->cv.wait(lk, [&] { return req->done || req->failed; });
             assert(!req->failed);
           };
-          for (int32_t round = 0; round < 5; ++round) {
+          for (int32_t round = 0; round < 8; ++round) {  // each kind of card ends other answers, and all need enough of them
             std::vector<std::vector<int32_t>> prompts;
             std::vector<decltype(sched.submit({}, SamplingParams{}, {}))> calls;
             for (int32_t c = 0; c < callers; ++c) {
@@ -326,6 +326,7 @@ void test_an_answer_that_ends_keeps_its_page(
     }
     std::printf("%-16s %3d answers, %3d found their page again, %3d of them with the whole answer; %llu guesses accepted\n", names[end],
                 answers, kept, whole, static_cast<unsigned long long>(guessed));
+    std::fflush(stdout);
     assert(answers > 40 && guessed > 0 && kept == answers);
   }
   std::printf("[PASS] an answer keeps its page, however it ends\n");
