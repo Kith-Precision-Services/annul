@@ -404,6 +404,8 @@ class MuseSafetensorsArchive {
   if (auto v = root.get_f64("rms_norm_eps")) out.rms_norm_eps = static_cast<float>(*v);
   if (const gemma4::JsonValue* rp = root.get("rope_parameters"); rp && rp->as_object()) {
     if (auto v = rp->get_f64("rope_theta")) out.rope_theta = static_cast<float>(*v);
+  } else if (auto v = root.get_f64("rope_theta")) {
+    out.rope_theta = static_cast<float>(*v);
   }
   if (const gemma4::JsonValue* dc = root.get("dflash_config"); dc && dc->as_object()) {
     if (auto v = dc->get_i64("block_size")) out.block_size = static_cast<int32_t>(*v);

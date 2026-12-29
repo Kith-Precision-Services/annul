@@ -6819,3 +6819,31 @@ kernel void k_ncm_fitq2_dense_gemm(
     a.Y[idx] = (a.add_residual != 0) ? (a.Y[idx] + v) : v;
   }
 }
+
+// ---------------------------------------------------------------------------
+// 15. DFlash-2 On-GPU Trunk Tap Scatter: [M, D] F32 -> [M, K_taps * D] F32 + BF16.
+// Grid: (ceil(D / 256), M, 1), Block: 256.
+// ---------------------------------------------------------------------------
+
+struct NcmDFlash2ScatterTapArgs {
+  device const float* src_f32;
+  device float*       dst_f32;
+  device ushort*      dst_bf16;
+  int                 M;
+  int                 D;
+  int                 K_taps;
+  int                 tap_idx;
+};
+
+kernel void k_dflash2_scatter_tap(
+    constant NcmDFlash2ScatterTapArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int c = int(tgid.x) * 256 + int(tid);
+  const int m = int(tgid.y);
+  if (c >= a.D || m >= a.M) return;
+  const float v = a.src_f32[ulong(m) * ulong(a.D) + ulong(c)];
+  const ulong out_idx = (ulong(m) * ulong(a.K_taps) + ulong(a.tap_idx)) * ulong(a.D) + ulong(c);
+  if (a.dst_f32 != nullptr) a.dst_f32[out_idx] = v;
+  if (a.dst_bf16 != nullptr) a.dst_bf16[out_idx] = f32_to_bf16(v);
+}

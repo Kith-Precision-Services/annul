@@ -10,5 +10,6 @@
 #define VELLUM_DEVICE_KERNELS_ONLY 1
 
 #include "kps/keel/nemochonk_aql_kernels.hpp"
+#include "kps/keel/dflash2_aql_kernels.hpp"
 #include "kps/keel/muse_vision_kernels.hpp"
 #include "kps/keel/pixtral_vision_kernels.hpp"
