@@ -156,7 +156,7 @@ inline TensorBlob make_bf16_tensor(const std::string& name, std::vector<uint64_t
   return tb;
 }
 
-inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = false, uint32_t vocab_size = 64u) {
+inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = false, uint32_t vocab_size = 64u, bool blk0_mixer_only = false) {
   // Exact NemoChonk head dims (HD=256, GDP_DK=128, GDP_DV=64, GDP_HH=3) so BOTH the
   // C++20 host reference AND live gfx1151 Catalyst-AQL HSACO kernels execute bit-identically!
   constexpr uint32_t D = 128;
@@ -190,13 +190,13 @@ inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = fa
                                 {0.98f, 0.0f, 0.0f, 0.0f, 0.97f, 0.0f, 0.0f, 0.0f, 0.99f}));
   };
 
-  // blk.0: GDP (3-Householder) + Dense Clamped ReLU^2 FFN
+  // blk.0: GDP (3-Householder) + optional Dense Clamped ReLU^2 FFN
   {
     const std::string p = "blk.0.";
     add_hc(p, "attn");
-    add_hc(p, "ffn");
+    if (!blk0_mixer_only) add_hc(p, "ffn");
     ts.push_back(make_f32_const(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
-    ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
+    if (!blk0_mixer_only) ts.push_back(make_f32_const(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f)));
     const uint32_t qd = GDP_H * GDP_DK;
     const uint32_t kd = GDP_HH * GDP_H * GDP_DK;
     const uint32_t vd = GDP_HH * GDP_H * GDP_DV;
@@ -214,8 +214,10 @@ inline std::vector<uint8_t> build_synthetic_nemochonk_gguf(bool tightq8_gdp = fa
     ts.push_back(make_q8_0_tensor(p + "attn_gate.weight", D, GDP_H * GDP_DV, rng, 0.15f));
     ts.push_back(make_f32_const(p + "ssm_norm.weight", {GDP_H * GDP_DV},
                                 std::vector<float>(GDP_H * GDP_DV, 1.0f)));
-    ts.push_back(make_q8_0_tensor(p + "ffn_up.weight", D, DENSE_H, rng, 0.15f));
-    ts.push_back(make_q8_0_tensor(p + "ffn_down.weight", DENSE_H, D, rng, 0.15f));
+    if (!blk0_mixer_only) {
+      ts.push_back(make_q8_0_tensor(p + "ffn_up.weight", D, DENSE_H, rng, 0.15f));
+      ts.push_back(make_q8_0_tensor(p + "ffn_down.weight", DENSE_H, D, rng, 0.15f));
+    }
   }
 
   // blk.1: DSA Sparse MQA + Latent Shortcut MXFP4 MoE

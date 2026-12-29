@@ -205,6 +205,96 @@ void test_the_fields_are_read_from_the_body() {
   std::printf("[PASS] scope_key, cache_prompt and cache_ttl_s are read from the body, and refused when they are neither\n");
 }
 
+void test_suffix_automaton_and_cli() {
+  using kps::serve::GlobalSamPool;
+  using kps::serve::SamDraftPolicy;
+  using kps::serve::SuffixAutomaton;
+
+  // 1. Exact longest-suffix match + recency preference
+  {
+    SuffixAutomaton sam(1024);
+    // Pattern [10,20,30,40,50,60] occurs at index 0..5 -> followed by [70, 71, 72]
+    // Then occurs again at index 9..14 -> followed by [80, 81, 82] (more recent!)
+    // Then ends with [10,20,30,40,50,60] at index 18..23
+    std::vector<int32_t> seq{
+        10, 20, 30, 40, 50, 60, 70, 71, 72,
+        10, 20, 30, 40, 50, 60, 80, 81, 82,
+        10, 20, 30, 40, 50, 60};
+    sam.extend_range(seq);
+    std::vector<int32_t> drafts;
+    int32_t mlen = 0;
+    const int32_t n = sam.propose_self_suffix(/*min_match=*/6, /*max_draft=*/5, 1000, drafts, &mlen);
+    assert(mlen == 6);
+    assert(n >= 3);
+    assert(drafts[0] == 80 && drafts[1] == 81 && drafts[2] == 82);
+    // Threshold gating: min_match=7 rejects match_len=6
+    assert(sam.propose_self_suffix(7, 5, 1000, drafts, &mlen) == 0);
+    assert(mlen == 6);
+  }
+
+  // 2. Online extension + periodic self-overlap continuation
+  {
+    SuffixAutomaton sam(1024);
+    const std::vector<int32_t> pat{1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4};
+    for (int32_t t : pat) sam.extend(t);
+    std::vector<int32_t> drafts;
+    int32_t mlen = 0;
+    const int32_t n = sam.propose_self_suffix(6, 10, 1000, drafts, &mlen);
+    assert(mlen == 8);
+    assert(n == 10);
+    for (int i = 0; i < 10; ++i) assert(drafts[static_cast<size_t>(i)] == (i % 4) + 1);
+  }
+
+  // 3. Memory cap compaction + reset
+  {
+    SuffixAutomaton sam(256);
+    for (int32_t i = 0; i < 600; ++i) sam.extend(100 + (i % 13));
+    assert(sam.size() <= 256);
+    std::vector<int32_t> drafts;
+    int32_t mlen = 0;
+    const int32_t n = sam.propose_self_suffix(8, 15, 1000, drafts, &mlen);
+    assert(mlen >= 8 && n == 15);
+    sam.reset();
+    assert(sam.size() == 0 && sam.state_count() == 1);
+  }
+
+  // 4. Split-threshold policy
+  {
+    SamDraftPolicy pol{};
+    assert(pol.min_match_for(/*in_think=*/false, /*warm=*/false) == 8);
+    assert(pol.min_match_for(/*in_think=*/false, /*warm=*/true) == 6);
+    assert(pol.min_match_for(/*in_think=*/true, /*warm=*/true) == 10);
+    assert(pol.max_draft_for_concurrency(1) == 15);
+    assert(pol.max_draft_for_concurrency(3) == 7);
+    assert(pol.max_draft_for_concurrency(8) == 4);
+  }
+
+  // 5. GlobalSamPool owner isolation + session sentinel boundary
+  {
+    GlobalSamPool pool(4, 1024);
+    const std::vector<int32_t> s1{11, 12, 13, 14, 15, 16, 17, 18, 99, 98, 97};
+    const std::vector<int32_t> s2{21, 22, 23, 24, 25, 26, 27, 28, 77, 76};
+    pool.ingest(s1, "alice");
+    pool.ingest(s2, "alice");
+    const std::vector<int32_t> q1{5, 11, 12, 13, 14, 15, 16, 17, 18};
+    std::vector<int32_t> drafts;
+    int32_t mlen = 0;
+    assert(pool.propose(q1, "alice", 8, 10, 1000, drafts, &mlen) == 3);
+    assert(mlen == 8 && drafts[0] == 99 && drafts[1] == 98 && drafts[2] == 97);  // stops at -1 sentinel!
+    assert(pool.propose(q1, "bob", 8, 10, 1000, drafts, &mlen) == 0);            // owner isolated!
+  }
+
+  // 6. CLI flags: --dflash-block auto, --no-sam, --global-sam
+  {
+    CliOptions o{};
+    std::string err;
+    const char* argv[] = {"annul_nemochonk_serve", "--model", "x.gguf", "--dflash-block", "auto", "--no-sam", "--global-sam"};
+    assert(parse_cli(7, const_cast<char**>(argv), o, err));
+    assert(o.dflash_block_auto && o.dflash_block_size == 0 && !o.sam_enabled && o.global_sam);
+  }
+  std::printf("[PASS] SuffixAutomaton (exact longest-suffix, recency, periodic overlap, compaction), GlobalSamPool, and --dflash-block auto verified\n");
+}
+
 // Three callers write at once, so each one's writing takes nearly as long as all of them together. A shared step whose
 // time was divided among them would add up to no more than the clock shows.
 void test_writing_time_is_the_callers_own_wait(NanoScheduler& sched, SamplingParams sp) {
@@ -336,6 +426,7 @@ void test_an_answer_that_ends_keeps_its_page(
 
 int main() {
   test_the_fields_are_read_from_the_body();
+  test_suffix_automaton_and_cli();
   const char* hsaco = std::getenv("ANNUL_NEMOCHONK_TEST_HSACO");
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   if (!hsaco || hsaco[0] == '\0') {

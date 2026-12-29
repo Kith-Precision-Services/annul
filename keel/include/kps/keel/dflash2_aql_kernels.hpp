@@ -178,27 +178,31 @@ extern "C" __global__ void __launch_bounds__(64) k_muse_dflash_qk_norm_rope(
 
 #if !defined(__CUDACC__)
 // ---------------------------------------------------------------------------
-// 4. DFlash-2 Bidirectional Cross-Context + Block-Diffusion Attention (AMDGPU).
-// Grid: (n_heads, B_blk, 1), Block: 128.
+// 4. DFlash-2 Cross-Context + Block-Diffusion Attention (AMDGPU).
+// B_blk > 0: bidirectional within block [0 .. B_blk-1].
+// B_blk < 0: causal within block [0 .. m] with |B_blk| rows (zero-ABI-break sentinel).
+// Grid: (n_heads, |B_blk|, 1), Block: 128.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(128) k_muse_dflash_bidir_attn(
-    const float* __restrict__ q,          // [B_blk, n_heads * hd]
+    const float* __restrict__ q,          // [|B_blk|, n_heads * hd]
     const uint16_t* __restrict__ ctx_k,   // [swa_ring_cap, n_kv * hd]
     const uint16_t* __restrict__ ctx_v,   // [swa_ring_cap, n_kv * hd]
-    const uint16_t* __restrict__ blk_k,   // [B_blk, n_kv * hd]
-    const uint16_t* __restrict__ blk_v,   // [B_blk, n_kv * hd]
-    float* __restrict__ out_f32,          // [B_blk, n_heads * hd]
+    const uint16_t* __restrict__ blk_k,   // [|B_blk|, n_kv * hd]
+    const uint16_t* __restrict__ blk_v,   // [|B_blk|, n_kv * hd]
+    float* __restrict__ out_f32,          // [|B_blk|, n_heads * hd]
     uint16_t* __restrict__ out_f16,       // nullable
     int32_t ctx_len,                      // total committed context positions
-    int32_t B_blk,                        // draft block size (<= 16)
+    int32_t B_blk,                        // >0 bidir, <0 causal within block
     int32_t n_heads,
     int32_t n_kv,
     int32_t head_dim,
     int32_t swa_window,
     int32_t swa_ring_cap) {
+  const bool is_causal = (B_blk < 0);
+  const int32_t abs_B = is_causal ? -B_blk : B_blk;
   const int32_t qh = static_cast<int32_t>(blockIdx.x);
   const int32_t m = static_cast<int32_t>(blockIdx.y);
-  if (qh >= n_heads || m >= B_blk) return;
+  if (qh >= n_heads || m >= abs_B || abs_B <= 0) return;
 
   const int32_t kvh = qh / (n_heads / n_kv);
   const int32_t qdim = n_heads * head_dim;
@@ -240,8 +244,9 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_dflash_bidir_attn(
     __syncthreads();
   }
 
-  // 2. Attend bidirectionally over all B_blk draft block keys [0 .. B_blk-1]
-  for (int32_t j = 0; j < B_blk; ++j) {
+  // 2. Attend over draft block keys: [0 .. m] when causal, [0 .. abs_B-1] when bidirectional
+  const int32_t j_end = is_causal ? (m + 1) : abs_B;
+  for (int32_t j = 0; j < j_end; ++j) {
     const size_t koff = static_cast<size_t>(j) * kvdim + static_cast<size_t>(kvh) * head_dim;
     float dot = (tid < head_dim) ? (qv * dev_f16_to_f32(blk_k[koff + tid])) : 0.0f;
     dot = df2_wave_sum(dot);

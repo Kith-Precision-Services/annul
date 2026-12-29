@@ -91,6 +91,9 @@ struct MuseDFlash2Config {
   int32_t conv_group_size = 16;
   int32_t selector_rank = 256;
   int32_t selector_top_k = 16;
+  bool is_causal = false;
+  int32_t num_target_layers = 0;
+  std::string tap_mode;
   std::vector<int32_t> target_layer_ids = {1, 13, 25, 37, 49};
 };
 
@@ -402,6 +405,8 @@ class MuseSafetensorsArchive {
   if (auto v = root.get_i64("vocab_size")) out.vocab_size = static_cast<int32_t>(*v);
   if (auto v = root.get_i64("sliding_window")) out.sliding_window = static_cast<int32_t>(*v);
   if (auto v = root.get_f64("rms_norm_eps")) out.rms_norm_eps = static_cast<float>(*v);
+  if (auto v = root.get_bool("is_causal")) out.is_causal = *v;
+  if (auto v = root.get_i64("num_target_layers")) out.num_target_layers = static_cast<int32_t>(*v);
   if (const gemma4::JsonValue* rp = root.get("rope_parameters"); rp && rp->as_object()) {
     if (auto v = rp->get_f64("rope_theta")) out.rope_theta = static_cast<float>(*v);
   } else if (auto v = root.get_f64("rope_theta")) {
@@ -414,6 +419,8 @@ class MuseSafetensorsArchive {
     if (auto v = dc->get_i64("conv_group_size")) out.conv_group_size = static_cast<int32_t>(*v);
     if (auto v = dc->get_i64("selector_rank")) out.selector_rank = static_cast<int32_t>(*v);
     if (auto v = dc->get_i64("selector_top_k")) out.selector_top_k = static_cast<int32_t>(*v);
+    if (auto v = dc->get_bool("is_causal")) out.is_causal = *v;
+    if (auto s = dc->get_str("tap_mode")) out.tap_mode = std::string(*s);
     if (const gemma4::JsonValue* tids = dc->get("target_layer_ids"); tids && tids->as_array()) {
       out.target_layer_ids.clear();
       for (const auto& x : *tids->as_array()) {

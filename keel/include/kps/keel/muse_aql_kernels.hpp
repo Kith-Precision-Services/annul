@@ -7501,12 +7501,14 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_dflash_bidir_attn(
     int32_t head_dim,
     int32_t swa_window,
     int32_t swa_ring_cap) {
+  const bool is_causal = (B_blk < 0);
+  const int32_t abs_B = is_causal ? -B_blk : B_blk;
   const int32_t qh = static_cast<int32_t>(blockIdx.x);
-  if (qh >= n_heads || n_kv <= 0 || B_blk <= 0) return;
-  if (head_dim == 128) {
+  if (qh >= n_heads || n_kv <= 0 || abs_B <= 0) return;
+  if (!is_causal && head_dim == 128) {
     muse_dflash_bidir_attn_hmma_cuda_body<false>(
         q, ctx_k, ctx_v, blk_k, blk_v, out_f32, out_f16,
-        ctx_len, B_blk, n_heads, n_kv, swa_window, swa_ring_cap, 0, qh);
+        ctx_len, abs_B, n_heads, n_kv, swa_window, swa_ring_cap, 0, qh);
     return;
   }
   const int32_t kvh = qh / (n_heads / n_kv);
@@ -7517,7 +7519,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_dflash_bidir_attn(
   const int32_t lane = tid & 31;
   __shared__ float s_w[4];
   const float scale = rsqrtf(static_cast<float>(head_dim));
-  for (int32_t m = 0; m < B_blk; ++m) {
+  for (int32_t m = 0; m < abs_B; ++m) {
     const float* q_ptr = q + static_cast<size_t>(m) * qdim + static_cast<size_t>(qh) * head_dim;
     const int32_t q_pos = ctx_len + m;
     const int32_t ctx_start = (swa_window > 0 && q_pos + 1 > swa_window)
@@ -7539,7 +7541,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_muse_dflash_bidir_attn(
       acc = fmaf(p, (tid < head_dim) ? dev_f16_to_f32(ctx_v[koff + tid]) : 0.0f, acc * alpha);
       __syncthreads();
     }
-    for (int32_t j = 0; j < B_blk; ++j) {
+    const int32_t j_end = is_causal ? (m + 1) : abs_B;
+    for (int32_t j = 0; j < j_end; ++j) {
       const size_t koff = static_cast<size_t>(j) * kvdim + static_cast<size_t>(kvh) * head_dim;
       float dot = muse_wave_sum((tid < head_dim) ? (qv * dev_f16_to_f32(blk_k[koff + tid])) : 0.0f);
       if (lane == 0) s_w[wave] = dot;
