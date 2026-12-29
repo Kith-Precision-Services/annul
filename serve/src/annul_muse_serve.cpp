@@ -142,6 +142,7 @@ struct CliOptions {
   int32_t min_active_decode{1};
   double min_slot_tps{10.0};
   double read_floor_tps{-1.0};  // <0: follow min_slot_tps when >0, else 10.0 tok/s promise; 0: uncapped (0.90)
+  int32_t prefill_layer_groups{1};  // 1 = monolithic (default); 2..52 = resumable layer-group yield slices (non-PP)
   // Measuring only: run the old step-counted read brake so both arms can be walked on one
   // binary in one sitting. Not a second path we keep — delete with the old brake.
   bool ration_legacy_steps{false};
@@ -374,6 +375,7 @@ void print_usage(const char* argv0) {
       << "  --min-active-decode <K> Hard floor for governor active decode callers 1..64 (default: 1)\n"
       << "  --min-slot-tps <F>     Min per-slot tok/s floor for active concurrency (default: 10.0, 0=off)\n"
       << "  --read-floor-tps <F>   Writer tok/s promise for ReadShareLedger (default: min_slot_tps if >0 else 10.0; 0=max 90% read)\n"
+      << "  --prefill-layer-groups <1..52> Layer-group yield slices per prefill chunk on non-PP seats (default: 1 = monolithic; try 8 on UMA)\n"
       << "  --ration-legacy-steps  MEASURING ONLY: the old step-counted read brake (4 decode steps on one\n"
       << "                         card, 16 on a pipeline) instead of the promise-paid ledger. For walking\n"
       << "                         both arms on one binary; it goes away with the old brake.\n"
@@ -1027,6 +1029,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--read-floor-tps") {
       double d = 0.0; if (!parse_f64(need_val(arg), d) || d < -1.0 || d > 100000.0) { err = "invalid --read-floor-tps"; return false; }
       opts.read_floor_tps = d;
+    } else if (arg == "--prefill-layer-groups") {
+      int64_t n = 0;
+      const auto v = need_val(arg);
+      if (!parse_i64(v, n) || n < 1 || n > 52) {
+        err = "invalid --prefill-layer-groups (expected 1..52): " + std::string(v);
+        return false;
+      }
+      opts.prefill_layer_groups = static_cast<int32_t>(n);
     } else if (arg == "--swa-ring-cap") {
       int64_t n = 0; if (!parse_i64(need_val(arg), n) || n < 0 || n > 65536) { err = "invalid --swa-ring-cap"; return false; }
       opts.swa_ring_cap = static_cast<int32_t>(n);
@@ -5055,6 +5065,8 @@ class MuseScheduler {
          << ",\"kv_full_resident_bytes\":" << st.kv_full_resident_bytes
          << ",\"cuda_fp32_mma_tflops\":" << engine_.cuda_fp32_mma_tflops()
          << ",\"cuda_fp32_mma_unlocked\":" << (engine_.cuda_fp32_mma_unlocked() ? "true" : "false")
+         << ",\"prefill_layer_groups\":" << (engine_.pp_active() ? 1 : opts_.prefill_layer_groups)
+         << ",\"prefill_streams_bytes\":" << engine_.total_prefill_streams_bytes()
          << ",\"kv_swa_resident_bytes\":" << st.kv_swa_resident_bytes << "}";
 
     std::ostringstream soss;
@@ -5153,6 +5165,7 @@ class MuseScheduler {
 
   void release_slot(int32_t sid) {
     slots_[static_cast<size_t>(sid)].job.reset();
+    engine_.release_slot_prefill_streams(sid);
     engine_.set_slot_in_use(sid, false);
     kv_admission_blocked_ = false;
   }
@@ -6038,6 +6051,7 @@ class MuseScheduler {
           opts_.ration_legacy_steps
               ? compute_prefill_max_steps(cur.is_warm_or_short, has_active_decode, cur.n_warm)
               : compute_read_chunks_per_turn(cur.is_warm_or_short, has_active_decode, cur.n_warm);
+      const int32_t eff_layer_groups = engine_.pp_active() ? 1 : opts_.prefill_layer_groups;
       for (int32_t iter = 0; ok && iter < max_steps_here && !done; ++iter) {
         if (iter > 0 && cancel_slot_job_if_requested(best_sid)) {
           out_prefill_ms += std::chrono::duration<double, std::milli>(
@@ -6045,12 +6059,16 @@ class MuseScheduler {
           return true;
         }
         const int32_t rem_now = job->prefill_st.total_new - job->prefill_st.off;
-        const int32_t step_budget = std::min<int32_t>(chunk_budget, rem_now);
+        const int32_t active_len = (job->prefill_st.layer_cur > 0 && job->prefill_st.active_chunk_len > 0)
+                                       ? job->prefill_st.active_chunk_len
+                                       : 0;
+        const int32_t step_budget =
+            (active_len > 0) ? active_len : std::min<int32_t>(chunk_budget, rem_now);
         const bool final_chunk = (step_budget >= rem_now);
         ok = engine_.step_prefill_chunk(
             job->prefill_st, job->ptoks, step_budget, first_tok,
             (final_chunk && job->need_logits) ? &logits : nullptr, done, gerr,
-            /*sparse=*/nullptr, eff_mb, should_yield);
+            /*sparse=*/nullptr, eff_mb, should_yield, eff_layer_groups);
         while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(best_sid)) {
           gerr.clear();
           if (!job->prefill_st.prepared) {
@@ -6060,13 +6078,17 @@ class MuseScheduler {
             }
           }
           const int32_t r2 = job->prefill_st.total_new - job->prefill_st.off;
-          const int32_t b2 = std::min<int32_t>(chunk_budget, r2);
+          const int32_t al2 = (job->prefill_st.layer_cur > 0 && job->prefill_st.active_chunk_len > 0)
+                                  ? job->prefill_st.active_chunk_len
+                                  : 0;
+          const int32_t b2 = (al2 > 0) ? al2 : std::min<int32_t>(chunk_budget, r2);
           ok = engine_.step_prefill_chunk(
               job->prefill_st, job->ptoks, b2, first_tok,
               (b2 >= r2 && job->need_logits) ? &logits : nullptr, done, gerr,
-              /*sparse=*/nullptr, eff_mb, should_yield);
+              /*sparse=*/nullptr, eff_mb, should_yield, eff_layer_groups);
         }
         if (!ok) break;
+        if (job->prefill_st.layer_cur > 0) break;
       }
 
       out_prefill_ms += std::chrono::duration<double, std::milli>(
@@ -10705,8 +10727,17 @@ int run_self_test() {
     CliOptions o_def{}, o_gpu{}, o_host{}, o_bad{};
     std::string perr;
     if (!parse_args({"annul_muse_serve", "--self-test"}, o_def, perr) || o_def.vision_offload_host ||
-        !o_def.loop_prefill_compact || o_def.prefill_iu4_q8_oproj || o_def.ration_legacy_steps) {
-      std::cerr << "[annul_muse] self-test failed: default vision_offload_host/loop_prefill_compact/prefill_iu4_q8_oproj\n";
+        !o_def.loop_prefill_compact || o_def.prefill_iu4_q8_oproj || o_def.ration_legacy_steps ||
+        o_def.prefill_layer_groups != 1) {
+      std::cerr << "[annul_muse] self-test failed: default vision_offload_host/loop_prefill_compact/prefill_iu4_q8_oproj/prefill_layer_groups\n";
+      return 1;
+    }
+    CliOptions o_lg8{}, o_lg_bad0{}, o_lg_bad53{};
+    if (!parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "8"}, o_lg8, perr) ||
+        o_lg8.prefill_layer_groups != 8 ||
+        parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "0"}, o_lg_bad0, perr) ||
+        parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "53"}, o_lg_bad53, perr)) {
+      std::cerr << "[annul_muse] self-test failed: --prefill-layer-groups CLI parse\n";
       return 1;
     }
     CliOptions o_rls_on{}, o_rls_off{};
