@@ -345,6 +345,49 @@ bool MetalDevice::replay_sequence(
   if (seq.dispatches.empty()) {
     return wait_completion ? synchronize(err) : true;
   }
+  static const bool kprof_enabled = []() {
+    const char* v = std::getenv("ANNUL_METAL_KPROF");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (kprof_enabled && wait_completion) {
+    @autoreleasepool {
+      struct KStat { uint64_t calls = 0; double gpu_us = 0.0; };
+      std::unordered_map<std::string, KStat> stats;
+      double total_gpu_us = 0.0;
+      for (const auto& d : seq.dispatches) {
+        id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        bind_active_slabs_to_encoder((__bridge void*)enc);
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)d.kernel->pso];
+        if (d.arg_size > 0u) {
+          [enc setBytes:(seq.arg_blob.data() + d.arg_offset) length:d.arg_size atIndex:0];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(d.gx, d.gy, d.gz)
+            threadsPerThreadgroup:MTLSizeMake(d.bx, d.by, d.bz)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const double us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+        auto& st = stats[d.kernel->name];
+        ++st.calls;
+        st.gpu_us += us;
+        total_gpu_us += us;
+      }
+      std::vector<std::pair<std::string, KStat>> rows(stats.begin(), stats.end());
+      std::sort(rows.begin(), rows.end(),
+                [](const auto& a, const auto& b) { return a.second.gpu_us > b.second.gpu_us; });
+      std::fprintf(stderr, "\n[catalyst-metal kprof] dispatches=%zu gpu_sum=%.3f ms\n",
+                   seq.dispatches.size(), total_gpu_us * 1e-3);
+      for (const auto& [name, st] : rows) {
+        std::fprintf(stderr, "  %-38s calls=%3llu  total=%8.3f ms (%5.1f%%)  avg=%7.1f us\n",
+                     name.c_str(), static_cast<unsigned long long>(st.calls),
+                     st.gpu_us * 1e-3, total_gpu_us > 0 ? 100.0 * st.gpu_us / total_gpu_us : 0.0,
+                     st.calls > 0 ? st.gpu_us / static_cast<double>(st.calls) : 0.0);
+      }
+      std::fflush(stderr);
+    }
+    return true;
+  }
   @autoreleasepool {
     id<MTLCommandBuffer> cb = wait_completion
                                   ? [impl_->queue commandBufferWithUnretainedReferences]
