@@ -52,10 +52,34 @@ void write_u64_le(std::ostream& os, uint64_t v) {
   os.write(buf, 8);
 }
 
-bool write_safetensors_file(
-    const fs::path& path,
+std::vector<int32_t> parse_layer_spec(std::string_view spec) {
+  std::vector<int32_t> out;
+  size_t pos = 0;
+  while (pos < spec.size()) {
+    size_t comma = spec.find(',', pos);
+    if (comma == std::string_view::npos) comma = spec.size();
+    std::string_view tok = spec.substr(pos, comma - pos);
+    while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+    while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+    if (!tok.empty()) {
+      const size_t dash = tok.find('-');
+      if (dash != std::string_view::npos) {
+        const int32_t a = std::stoi(std::string(tok.substr(0, dash)));
+        const int32_t b = std::stoi(std::string(tok.substr(dash + 1)));
+        for (int32_t x = a; x <= b; ++x) out.push_back(x);
+      } else {
+        out.push_back(std::stoi(std::string(tok)));
+      }
+    }
+    pos = comma + 1;
+  }
+  return out;
+}
+
+bool finalize_streaming_safetensors(
+    const fs::path& st_path,
+    const fs::path& raw_data_path,
     const std::vector<TensorEntry>& entries,
-    const std::vector<std::vector<uint8_t>>& blobs,
     std::string& err) {
   std::ostringstream hdr;
   hdr << "{";
@@ -75,30 +99,54 @@ bool write_safetensors_file(
   hdr << "}";
   std::string hstr = hdr.str();
   while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
-  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  std::ofstream ofs(st_path, std::ios::binary | std::ios::trunc);
   if (!ofs) {
-    err = "failed to open output safetensors: " + path.string();
+    err = "failed to open output safetensors: " + st_path.string();
     return false;
   }
   write_u64_le(ofs, static_cast<uint64_t>(hstr.size()));
   ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
-  for (const auto& b : blobs) {
-    if (!b.empty()) {
-      ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
-    }
-  }
-  if (!ofs.good()) {
-    err = "write failed for safetensors: " + path.string();
+  std::ifstream ifs(raw_data_path, std::ios::binary);
+  if (!ifs) {
+    err = "failed to reopen streaming data file: " + raw_data_path.string();
     return false;
   }
+  std::vector<char> buf(4u << 20);
+  while (ifs) {
+    ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    const std::streamsize got = ifs.gcount();
+    if (got > 0) ofs.write(buf.data(), got);
+  }
+  if (!ofs.good()) {
+    err = "write failed for safetensors: " + st_path.string();
+    return false;
+  }
+  ofs.close();
+  ifs.close();
+  std::error_code ec;
+  fs::remove(raw_data_path, ec);
   return true;
 }
 
 template <typename T>
-std::vector<uint8_t> to_bytes(const std::vector<T>& v) {
-  std::vector<uint8_t> out(v.size() * sizeof(T));
-  if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
-  return out;
+bool stream_tensor(
+    std::ofstream& raw_ofs,
+    std::vector<TensorEntry>& entries,
+    std::string name,
+    std::string dtype,
+    std::vector<int64_t> shape,
+    const std::vector<T>& v,
+    std::string& err) {
+  const size_t nbytes = v.size() * sizeof(T);
+  if (nbytes > 0) {
+    raw_ofs.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(nbytes));
+    if (!raw_ofs.good()) {
+      err = "stream write failed for tensor: " + name;
+      return false;
+    }
+  }
+  entries.push_back({std::move(name), std::move(dtype), std::move(shape), nbytes});
+  return true;
 }
 
 void write_int_vec_json(std::ostream& os, const std::vector<int32_t>& v) {
@@ -130,17 +178,103 @@ void write_json_str(std::ostream& os, std::string_view s) {
 
 void print_usage(std::ostream& os) {
   os << "usage: annul_nemochonk_mtp_cache --model GGUF --hsaco FILE --rows JSONL --out-dir DIR "
-        "[--top-k 64] [--kv-pre-window 512] [--max-ctx 8192] [--max-batch 128] "
+        "[--top-k 64] [--kv-pre-window 512] [--tap-layers 3,12,22,32,39] [--tap-pre-window 128] "
+        "[--dflash-dir DIR] [--split train|test] [--skip-kv] [--max-ctx 8192] [--max-batch 128] "
         "[--max-rows 0] [--max-turn-tokens 256] [--skip-prompt-delta 8]\n";
+}
+
+bool write_per_row_dflash_safetensors(
+    const fs::path& path,
+    const std::vector<int32_t>& tap_layers,
+    int64_t D,
+    const std::vector<int32_t>& ids,
+    int32_t p0,
+    const kps::keel::NemoChonkAqlEngine::MtpTeacherRowCapture& cap,
+    std::string& err) {
+  std::vector<uint32_t> ids_u32(ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) ids_u32[i] = static_cast<uint32_t>(ids[i]);
+  std::vector<uint8_t> loss_mask(ids.size(), 0u);
+  for (size_t i = static_cast<size_t>(std::max<int32_t>(0, p0)); i < ids.size(); ++i) {
+    loss_mask[i] = 1u;
+  }
+
+  std::vector<TensorEntry> entries;
+  entries.reserve(tap_layers.size() + 4u);
+  for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
+    entries.push_back({"htap." + std::to_string(tap_layers[ti]), "BF16",
+                       {cap.tap_rows, D}, cap.htap_bf16[ti].size() * sizeof(uint16_t)});
+  }
+  entries.push_back({"topk_ids", "U32", {cap.n_pos, cap.top_k}, cap.topk_ids.size() * sizeof(uint32_t)});
+  entries.push_back({"topk_probs", "F32", {cap.n_pos, cap.top_k}, cap.topk_probs.size() * sizeof(float)});
+  entries.push_back({"ids", "U32", {static_cast<int64_t>(ids_u32.size())}, ids_u32.size() * sizeof(uint32_t)});
+  entries.push_back({"loss_mask", "U8", {static_cast<int64_t>(loss_mask.size())}, loss_mask.size()});
+
+  std::ostringstream hdr;
+  hdr << "{";
+  size_t off = 0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) hdr << ",";
+    const auto& e = entries[i];
+    const size_t end = off + e.nbytes;
+    hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+    for (size_t d = 0; d < e.shape.size(); ++d) {
+      if (d > 0) hdr << ",";
+      hdr << e.shape[d];
+    }
+    hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+    off = end;
+  }
+  hdr << "}";
+  std::string hstr = hdr.str();
+  while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
+
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    err = "failed to open per-row dflash safetensors: " + path.string();
+    return false;
+  }
+  write_u64_le(ofs, static_cast<uint64_t>(hstr.size()));
+  ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+  for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
+    const auto& tb = cap.htap_bf16[ti];
+    if (!tb.empty()) {
+      ofs.write(reinterpret_cast<const char*>(tb.data()),
+                static_cast<std::streamsize>(tb.size() * sizeof(uint16_t)));
+    }
+  }
+  if (!cap.topk_ids.empty()) {
+    ofs.write(reinterpret_cast<const char*>(cap.topk_ids.data()),
+              static_cast<std::streamsize>(cap.topk_ids.size() * sizeof(uint32_t)));
+  }
+  if (!cap.topk_probs.empty()) {
+    ofs.write(reinterpret_cast<const char*>(cap.topk_probs.data()),
+              static_cast<std::streamsize>(cap.topk_probs.size() * sizeof(float)));
+  }
+  if (!ids_u32.empty()) {
+    ofs.write(reinterpret_cast<const char*>(ids_u32.data()),
+              static_cast<std::streamsize>(ids_u32.size() * sizeof(uint32_t)));
+  }
+  if (!loss_mask.empty()) {
+    ofs.write(reinterpret_cast<const char*>(loss_mask.data()),
+              static_cast<std::streamsize>(loss_mask.size()));
+  }
+  if (!ofs.good()) {
+    err = "write failed for per-row dflash safetensors: " + path.string();
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (kps::keel::said_version(argc, argv, "annul_nemochonk_mtp_cache")) return 0;
-  std::string model_path, hsaco_path, rows_path, out_dir;
+  std::string model_path, hsaco_path, rows_path, out_dir, tap_spec, dflash_dir;
+  std::string split_name = "train";
   int32_t top_k = 64;
   int32_t kv_pre_window = 512;
+  int32_t tap_pre_window = 128;
+  bool capture_kv = true;
   int32_t max_ctx = 8192;
   int32_t max_batch = 128;
   int32_t max_rows = 0;
@@ -165,6 +299,11 @@ int main(int argc, char** argv) {
     else if (a == "--out-dir") out_dir = need("--out-dir");
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
     else if (a == "--kv-pre-window") kv_pre_window = std::stoi(need("--kv-pre-window"));
+    else if (a == "--tap-layers") tap_spec = need("--tap-layers");
+    else if (a == "--tap-pre-window") tap_pre_window = std::stoi(need("--tap-pre-window"));
+    else if (a == "--dflash-dir") dflash_dir = need("--dflash-dir");
+    else if (a == "--split") split_name = need("--split");
+    else if (a == "--skip-kv") capture_kv = false;
     else if (a == "--max-ctx") max_ctx = std::stoi(need("--max-ctx"));
     else if (a == "--max-batch") max_batch = std::stoi(need("--max-batch"));
     else if (a == "--max-rows") max_rows = std::stoi(need("--max-rows"));
@@ -278,13 +417,26 @@ int main(int argc, char** argv) {
   std::cerr << "[mtpcache] loaded FITQ2 model in " << load_s << "s; dim=" << engine.arch().dim
             << " vocab=" << engine.arch().vocab_size << " top_k=" << top_k << "\n";
 
+  const std::vector<int32_t> tap_layers = tap_spec.empty() ? std::vector<int32_t>{} : parse_layer_spec(tap_spec);
+  const bool emit_dflash_rows = !dflash_dir.empty() && !tap_layers.empty();
   const int64_t D = engine.arch().dim;
   const int64_t kv_dim = static_cast<int64_t>(engine.arch().n_kv_heads) * engine.arch().head_dim;
 
+  fs::create_directories(out_dir);
+  if (emit_dflash_rows) fs::create_directories(dflash_dir);
+  const fs::path st_path = fs::path(out_dir) / "mtp_cache.safetensors";
+  const fs::path raw_path = fs::path(out_dir) / "mtp_cache.data.tmp";
+  std::ofstream raw_ofs(raw_path, std::ios::binary | std::ios::trunc);
+  if (!raw_ofs) {
+    std::cerr << "failed to open streaming data file: " << raw_path << "\n";
+    return 1;
+  }
+
   std::vector<TensorEntry> entries;
-  std::vector<std::vector<uint8_t>> blobs;
   std::ostringstream rows_meta;
+  std::ostringstream df_rows_meta;
   rows_meta << "[";
+  df_rows_meta << "[";
 
   int64_t total_toks = 0;
   double mass_acc = 0.0;
@@ -292,35 +444,52 @@ int main(int argc, char** argv) {
   for (size_t ri = 0; ri < rows.size(); ++ri) {
     const auto& r = rows[ri];
     kps::keel::NemoChonkAqlEngine::MtpTeacherRowCapture cap{};
-    if (!engine.capture_mtp_teacher_row(r.ids, r.p0, r.n_pos, top_k, kv_pre_window, cap, err)) {
+    if (!engine.capture_mtp_teacher_row(r.ids, r.p0, r.n_pos, top_k, kv_pre_window, cap, err,
+                                        tap_layers, tap_pre_window, capture_kv)) {
       std::cerr << "row " << ri << " (" << r.prompt_id << ") capture failed: " << err << "\n";
       return 1;
     }
     const std::string pfx = "r." + std::to_string(ri) + ".";
-    {
-      auto b = to_bytes(cap.trunk_h_bf16);
-      entries.push_back({pfx + "trunk_h", "BF16", {cap.n_pos, D}, b.size()});
-      blobs.push_back(std::move(b));
+    if (!stream_tensor(raw_ofs, entries, pfx + "trunk_h", "BF16", {cap.n_pos, D}, cap.trunk_h_bf16, err)) {
+      std::cerr << err << "\n";
+      return 1;
     }
-    {
-      auto b = to_bytes(cap.k_bf16);
-      entries.push_back({pfx + "k", "BF16", {cap.kv_rows, kv_dim}, b.size()});
-      blobs.push_back(std::move(b));
+    if (capture_kv) {
+      if (!stream_tensor(raw_ofs, entries, pfx + "k", "BF16", {cap.kv_rows, kv_dim}, cap.k_bf16, err) ||
+          !stream_tensor(raw_ofs, entries, pfx + "v", "BF16", {cap.kv_rows, kv_dim}, cap.v_bf16, err)) {
+        std::cerr << err << "\n";
+        return 1;
+      }
     }
-    {
-      auto b = to_bytes(cap.v_bf16);
-      entries.push_back({pfx + "v", "BF16", {cap.kv_rows, kv_dim}, b.size()});
-      blobs.push_back(std::move(b));
+    if (!emit_dflash_rows) {
+      for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
+        if (!stream_tensor(raw_ofs, entries, pfx + "htap." + std::to_string(tap_layers[ti]),
+                           "BF16", {cap.tap_rows, D}, cap.htap_bf16[ti], err)) {
+          std::cerr << err << "\n";
+          return 1;
+        }
+      }
+    } else {
+      char fname[64];
+      std::snprintf(fname, sizeof(fname), "row_%05zu.safetensors", ri);
+      if (!write_per_row_dflash_safetensors(fs::path(dflash_dir) / fname, tap_layers, D, r.ids, r.p0, cap, err)) {
+        std::cerr << err << "\n";
+        return 1;
+      }
+      if (ri > 0) df_rows_meta << ",";
+      df_rows_meta << "{\"file\":\"" << fname << "\",\"p0\":" << cap.p0
+                   << ",\"n_pos\":" << cap.n_pos
+                   << ",\"tap_start\":" << cap.tap_start
+                   << ",\"walk\":";
+      write_json_str(df_rows_meta, r.prompt_id);
+      df_rows_meta << ",\"split\":";
+      write_json_str(df_rows_meta, split_name);
+      df_rows_meta << "}";
     }
-    {
-      auto b = to_bytes(cap.topk_ids);
-      entries.push_back({pfx + "topk_ids", "U32", {cap.n_pos, cap.top_k}, b.size()});
-      blobs.push_back(std::move(b));
-    }
-    {
-      auto b = to_bytes(cap.topk_probs);
-      entries.push_back({pfx + "topk_probs", "F32", {cap.n_pos, cap.top_k}, b.size()});
-      blobs.push_back(std::move(b));
+    if (!stream_tensor(raw_ofs, entries, pfx + "topk_ids", "U32", {cap.n_pos, cap.top_k}, cap.topk_ids, err) ||
+        !stream_tensor(raw_ofs, entries, pfx + "topk_probs", "F32", {cap.n_pos, cap.top_k}, cap.topk_probs, err)) {
+      std::cerr << err << "\n";
+      return 1;
     }
     if (ri > 0) rows_meta << ",";
     rows_meta << "{\"row_index\":" << ri << ",\"prompt_id\":";
@@ -328,7 +497,11 @@ int main(int argc, char** argv) {
     rows_meta << ",\"ids\":";
     write_int_vec_json(rows_meta, r.ids);
     rows_meta << ",\"p0\":" << cap.p0 << ",\"n_pos\":" << cap.n_pos
-              << ",\"kv_start\":" << cap.kv_start << "}";
+              << ",\"kv_start\":" << cap.kv_start;
+    if (!tap_layers.empty()) {
+      rows_meta << ",\"tap_start\":" << cap.tap_start;
+    }
+    rows_meta << "}";
     total_toks += static_cast<int64_t>(r.ids.size());
     mass_acc += cap.mean_topk_mass;
     if ((ri + 1) % 20 == 0 || ri + 1 == rows.size()) {
@@ -341,10 +514,10 @@ int main(int argc, char** argv) {
     }
   }
   rows_meta << "]";
+  df_rows_meta << "]";
+  raw_ofs.close();
 
-  fs::create_directories(out_dir);
-  const fs::path st_path = fs::path(out_dir) / "mtp_cache.safetensors";
-  if (!write_safetensors_file(st_path, entries, blobs, err)) {
+  if (!finalize_streaming_safetensors(st_path, raw_path, entries, err)) {
     std::cerr << err << "\n";
     return 1;
   }
@@ -352,8 +525,20 @@ int main(int argc, char** argv) {
     std::ofstream mfs(fs::path(out_dir) / "meta.json", std::ios::trunc);
     mfs << "{\"hidden_size\":" << D
         << ",\"kv_dim\":" << kv_dim
+        << ",\"top_k\":" << top_k;
+    if (!tap_layers.empty()) {
+      mfs << ",\"tap_layer_ids\":";
+      write_int_vec_json(mfs, tap_layers);
+    }
+    mfs << ",\"rows\":" << rows_meta.str() << "}\n";
+  }
+  if (emit_dflash_rows) {
+    std::ofstream dfs(fs::path(dflash_dir) / "meta.json", std::ios::trunc);
+    dfs << "{\"tap_layer_ids\":";
+    write_int_vec_json(dfs, tap_layers);
+    dfs << ",\"hidden_size\":" << D
         << ",\"top_k\":" << top_k
-        << ",\"rows\":" << rows_meta.str() << "}\n";
+        << ",\"rows\":" << df_rows_meta.str() << "}\n";
   }
   const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::cout << "{\"ok\":true,\"rows\":" << rows.size()

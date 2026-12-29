@@ -4206,7 +4206,11 @@ class NanoScheduler {
             if (can_bat_mtp) {
               for (int32_t sid : run_sids) {
                 const auto& s = slots_[static_cast<size_t>(sid)];
-                if (s.req->sp.needs_tool_enforcement() ||
+                const bool tc_safe_bat =
+                    !s.req->sp.needs_tool_enforcement() ||
+                    (s.req->sp.tool_choice == ToolChoiceMode::Auto &&
+                     s.tc_state == TcState::InThinkAuto);
+                if (!tc_safe_bat ||
                     thinking_steps_until_forced_close(s) <= bat_mtp_d + 1 ||
                     engine_.slot_pos(sid) + bat_mtp_d + 2 > opts_.ctx) {
                   can_bat_mtp = false;
@@ -4824,6 +4828,12 @@ class NanoScheduler {
       }
       bool done_tok = false;
       for (int32_t tid : emitted[static_cast<size_t>(b)]) {
+        if (s.req && s.req->sp.needs_tool_enforcement()) {
+          ToolChoiceNodeState tst{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+          tst = advance_tc_node_state(s.req->sp.tool_choice, special_, s.tc_trie, tst, tid);
+          s.tc_state = tst.tc_state;
+          s.tc_trie_node = tst.tc_trie_node;
+        }
         handle_emitted_token(sid, tid, done_tok);
         if (done_tok) break;
       }
