@@ -260,6 +260,13 @@ int main(int argc, char** argv) {
         ++idx;
         continue;
       }
+      // When --max-turn-tokens truncates r.n_pos < avail, clear loss_mask past the captured
+      // target window so downstream loaders walking loss_mask stay strictly inside [0, p0 + n_pos].
+      const int32_t cap_end = r.p0 + r.n_pos;
+      const int32_t scan_end = std::min<int32_t>(static_cast<int32_t>(r.ids.size()), cap_end + 1);
+      for (int32_t j = scan_end; j < static_cast<int32_t>(r.loss_mask.size()); ++j) {
+        r.loss_mask[static_cast<size_t>(j)] = 0u;
+      }
       if (auto it = obj.find("turns"); it != obj.end() && it->second != "null") {
         for (auto tv : jw::array(it->second)) {
           auto tobj = jw::object(tv);
@@ -274,13 +281,12 @@ int main(int argc, char** argv) {
         }
       }
       if (r.turns.empty()) {
-        const int32_t cap_end = r.p0 + r.n_pos;
         int32_t cur = r.p0;
         while (cur < cap_end) {
           while (cur < cap_end && r.loss_mask[static_cast<size_t>(cur)] == 0u) ++cur;
           if (cur >= cap_end) break;
           const int32_t start = cur;
-          while (cur < cap_end && r.loss_mask[static_cast<size_t>(cur)] != 0u) ++cur;
+          while (cur < scan_end && r.loss_mask[static_cast<size_t>(cur)] != 0u) ++cur;
           r.turns.push_back(RowTurn{static_cast<int64_t>(start), static_cast<int64_t>(cur), false, 0});
         }
       }
