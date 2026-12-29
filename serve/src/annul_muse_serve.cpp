@@ -15,6 +15,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/read_share_ledger.hpp"
 #include "kps/serve/slot_choice.hpp"
 #include "kps/serve/spelled_call.hpp"
 #include "kps/serve/tool_name_trie.hpp"
@@ -102,7 +103,7 @@ struct CliOptions {
   int32_t ngram_min_words{kLeastMatchWords};
   int32_t ink_min_words{kLeastMatchWords};
   int32_t stream_alive_s{0};          // a comment line in a stream that has said nothing for so long, 0: none
-  bool warm_reads_by_arrival{false};  // callers with little to read take turns, a pass each, unless this is set
+  kps::serve::ReadOrder read_order{kps::serve::ReadOrder::turns};
   bool solospec_entropy_gate{false};
   bool solospec_adaptive_b4{false};
   bool use_graphs{true};
@@ -250,7 +251,7 @@ void print_usage(const char* argv0) {
       << "  --no-ngram-map-k       Disable Tier-0 cross-session ngram suffix pool\n"
       << "  --ngram-min-words <N>  Words that must match before the n-gram map goes ahead of the drafter, 3..256 (default 32 on AMD, 3 elsewhere)\n"
       << "  --ink-min-words <N>    The same for words copied from the prompt (default 32 on AMD, 3 elsewhere)\n"
-      << "  --warm-reads <turns|arrival> Who is read next: callers with up to 2,048 new words take turns, a pass each, before anyone with more; or whoever came first is read to the end, up to 8,192 (default turns)\n"
+      << "  --warm-reads <turns|arrival|shortest> Who is read next: callers with up to 2,048 new words take turns, a pass each, before anyone with more; or whoever came first is read to the end, up to 8,192; or whoever has the least left to read (default turns)\n"
       << "  --solospec-entropy-gate Enable per-step draft confidence/entropy verify width gating\n"
       << "  --no-solospec-entropy-gate Disable per-step draft confidence/entropy gating (default)\n"
       << "  --solospec-adaptive-b4 Measure plain decode, adapt verify width (up to 16), retire losing drafts\n"
@@ -891,8 +892,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.stream_alive_s = static_cast<int32_t>(n);
     } else if (arg == "--warm-reads") {
       const auto v = need_val(arg);
-      if (v != "turns" && v != "arrival") { err = "invalid --warm-reads (turns|arrival)"; return false; }
-      opts.warm_reads_by_arrival = (v == "arrival");
+      if (!kps::serve::parse_read_order(v, opts.read_order)) { err = "invalid --warm-reads (turns|arrival|shortest)"; return false; }
     } else if (arg == "--wide-lookback") {
       opts.wide_lookback = true;
     } else if (arg == "--no-wide-lookback") {
@@ -4540,255 +4540,25 @@ struct DecodeConcurrencyGovernor {
   return has_pending && has_idle_slot && has_kv_headroom && (active_jobs < effective_cap);
 }
 
-static constexpr int32_t kWarmShortPrefillTokens = 2048;
-static constexpr int32_t kColdPrefillDecodeStride = 16;
-// By arrival, a caller with up to this many new words keeps his place; a longer read, seconds of it, still waits for the rest.
-static constexpr int32_t kArrivalPrefillTokens = 8192;
-
-// Single source of truth for warm/short prefill classification: strictly uses the
-// initial suffix length (`total_new`), never the dwindling remaining count (`rem`),
-// so a long cold prompt cannot hijack the warm lane for its final 2048 tokens.
-[[nodiscard]] inline constexpr bool is_warm_or_short_prefill(int32_t initial_total_new) noexcept {
-  return initial_total_new <= kWarmShortPrefillTokens;
-}
-
-// The PP cohort ring's OWN share: how many ring rounds run before the ring breaks for a
-// waiting read. This is the pipeline ring's round count, separate from the read brake.
-[[nodiscard]] inline constexpr int32_t compute_pp_ring_rounds(
-    bool is_warm_or_short,
-    bool pp_active,
-    int32_t n_waiting_prefill,
-    int32_t cold_steps = 0) noexcept {
-  if (is_warm_or_short) {
-    if (pp_active && n_waiting_prefill >= 4) return 1;
-    return pp_active ? 4 : 2;
-  }
-  const int32_t base_cold_stride = (cold_steps > 0) ? cold_steps : (pp_active ? 16 : 4);
-  const int32_t min_cold_stride = std::min(pp_active ? 2 : 1, base_cold_stride);
-  const int32_t waiting = (n_waiting_prefill > 1) ? n_waiting_prefill : 1;
-  const int32_t scaled = base_cold_stride / waiting;
-  return (scaled < min_cold_stride) ? min_cold_stride
-       : (scaled > base_cold_stride) ? base_cold_stride
-                                     : scaled;
-}
-
-// THE OLD READ BRAKE, counted in decode steps. Kept only so both arms can be measured on
-// one binary in one sitting behind --ration-legacy-steps, and then deleted.
-[[nodiscard]] inline constexpr int32_t compute_prefill_decode_stride(
-    bool is_warm_or_short,
-    bool pp_active,
-    int32_t n_waiting_prefill,
-    int32_t cold_steps = 0) noexcept {
-  return compute_pp_ring_rounds(is_warm_or_short, pp_active, n_waiting_prefill, cold_steps);
-}
-
-// Maximum prefill chunks per scheduler turn:
-//  - Always 1 when active decoders are running (zero multi-chunk decode freeze).
-//  - Always 1 when multiple warm prompts co-arrive without active decode (fair round-robin
-//    so co-arriving warm prompts enter decode together in lockstep).
-//  - Up to 4 when a single solo warm prompt prefills with no active decoders.
-// How many read chunks one turn may take once the ledger has let the read run at all.
-// The writers are protected by the ledger now, not by this, so the only reasons left to
-// stop at one are fairness between callers who arrived together, and keeping the ledger's
-// overshoot to a single chunk while writers are active.
-[[nodiscard]] inline constexpr int32_t compute_read_chunks_per_turn(
-    bool is_warm_or_short,
-    bool has_active_decode,
-    int32_t n_warm_prefilling) noexcept {
-  if (has_active_decode) return 1;
-  if (is_warm_or_short && n_warm_prefilling > 1) return 1;
-  return 4;
-}
-
-[[nodiscard]] inline constexpr int32_t compute_prefill_max_steps(
-    bool is_warm_or_short,
-    bool has_active_decode,
-    int32_t n_warm_prefilling) noexcept {
-  if (!is_warm_or_short || has_active_decode || n_warm_prefilling > 1) return 1;
-  return 4;
-}
-
-// THE READ BRAKE, counted in the promise itself.
-//
-// A writer must keep `floor` tok/s. Whatever time that promise can spare belongs to
-// reading, and nothing else decides. So the brake needs no per-card constant: it is the
-// same brake on a Strix, an Arc Pro and a pipeline of eight, because the only thing it
-// reads is what the writers are actually getting on THIS card with THIS mind right now.
-//
-//   writers at 50 tok/s against a floor of 10 -> they can spare 80% of the wall to reading
-//   writers at 12 tok/s against a floor of 10 -> they can spare 17%
-//   writers at or under the promise           -> reading keeps only its guaranteed slice
-//
-// The guaranteed slice is never zero: one slow writer must not be able to freeze every
-// read on the box for ever, or a caller's first token has no bound at all.
-//
-// Credit is earned in measured milliseconds by decode waves and spent in measured
-// milliseconds by read chunks. A step count cannot do this: a decode step costs 0.05 s
-// with one writer and 0.10 s with eight, so counting steps silently halves reading's real
-// share exactly as a crowd grows (measured on a B70, 2026-12-28).
-struct ReadShareLedger {
-  static constexpr double kMinReadShare = 0.10;
-  static constexpr double kMaxReadShare = 0.90;
-  // Credit is a float, not a bank: about one read chunk's worth, so a long quiet spell
-  // cannot buy a read the right to starve the writers when they come back.
-  static constexpr double kCreditCapMs = 400.0;
-
-  double credit_ms{kCreditCapMs};  // starts able to read: a read must never wait on a
-                                   // number that only writing can produce
-  double write_tps{0.0};           // measured per-writer tok/s, EMA over decode waves
-
-  // The share of wall time reading may take while the writers hold their promise.
-  [[nodiscard]] static double share_for(double observed_write_tps, double floor_tps) noexcept {
-    if (!(floor_tps > 0.0)) return kMaxReadShare;        // no promise asked for
-    if (!(observed_write_tps > 0.0)) return kMaxReadShare;  // nothing measured yet
-    const double spare = 1.0 - (floor_tps / observed_write_tps);
-    return (spare < kMinReadShare) ? kMinReadShare
-         : (spare > kMaxReadShare) ? kMaxReadShare
-                                   : spare;
-  }
-
-  [[nodiscard]] double share(double floor_tps) const noexcept {
-    return share_for(write_tps, floor_tps);
-  }
-
-  // A decode wave ran for `step_ms` and each writer got `per_slot_tps`. It pays reading
-  // the time the promise can spare.
-  void on_decode_wave(double step_ms, double per_slot_tps, double floor_tps) noexcept {
-    if (!(step_ms > 0.0)) return;
-    if (per_slot_tps > 0.0) {
-      write_tps = (write_tps <= 0.0) ? per_slot_tps : (0.75 * write_tps + 0.25 * per_slot_tps);
-    }
-    const double s = share(floor_tps);
-    credit_ms += step_ms * (s / (1.0 - s));
-    if (credit_ms > kCreditCapMs) credit_ms = kCreditCapMs;
-  }
-
-  // A read chunk took `chunk_ms` of the wall. It spends what the writers paid.
-  void on_read_chunk(double chunk_ms) noexcept {
-    if (chunk_ms > 0.0) credit_ms -= chunk_ms;
-  }
-
-  // Reading runs while the writers have paid for it. With nobody writing there is no
-  // promise to keep and no brake at all.
-  [[nodiscard]] bool may_read(bool has_active_decode) const noexcept {
-    return !has_active_decode || credit_ms >= 0.0;
-  }
-
-  void idle() noexcept {
-    credit_ms = kCreditCapMs;
-    write_tps = 0.0;
-  }
-};
-
-struct PrefillCandidate {
-  int32_t sid{-1};
-  int32_t total_new{0};
-  int32_t rem{0};
-  uint64_t req_seq{0};
-};
-
-struct PrefillPick {
-  int32_t sid{-1};
-  int32_t rem{0};
-  bool is_warm_or_short{false};
-  int32_t n_warm{0};
-  int32_t n_bound{0};
-};
-
-inline constexpr int32_t kTinyWarmDrainTokens = 64;
-inline constexpr int32_t kTinyWarmDrainMaxSlots = 16;
-inline constexpr int32_t kTinyWarmDrainMaxTotalTokens = 256;
-
-[[nodiscard]] inline PrefillPick pick_next_tiny_warm_slot(
-    const std::vector<PrefillCandidate>& cands) noexcept {
-  PrefillPick out{};
-  out.n_bound = static_cast<int32_t>(cands.size());
-  const PrefillCandidate* best = nullptr;
-  for (const auto& c : cands) {
-    if (!is_warm_or_short_prefill(c.total_new) || c.rem <= 0 || c.rem > kTinyWarmDrainTokens) {
-      continue;
-    }
-    if (!best || c.rem < best->rem || (c.rem == best->rem && c.req_seq < best->req_seq)) {
-      best = &c;
-    }
-  }
-  if (!best) return out;
-  out.sid = best->sid;
-  out.rem = best->rem;
-  out.is_warm_or_short = true;
-  out.n_warm = 1;
-  return out;
-}
-
-[[nodiscard]] inline constexpr bool should_continue_tiny_warm_drain(
-    const PrefillPick& next_pick,
-    int32_t drained_slots,
-    int32_t drained_tokens,
-    int32_t pp_stages = 1) noexcept {
-  if (next_pick.sid < 0 || next_pick.rem <= 0 || next_pick.rem > kTinyWarmDrainTokens) return false;
-  const int32_t mult = (pp_stages >= 4) ? 4 : 1;
-  if (drained_slots >= kTinyWarmDrainMaxSlots) return false;
-  return (drained_tokens + next_pick.rem) <= (kTinyWarmDrainMaxTotalTokens * mult);
-}
-
-// Picks the next bound prefilling slot:
-//  - Warm/short slots (initial total_new <= 2048) strictly preempt cold slots and
-//    round-robin fairly starting strictly after `last_warm_sid` (wrapping around).
-//  - Cold slots use SJF by remaining tokens (ties broken by oldest req_seq).
-[[nodiscard]] inline PrefillPick pick_next_prefill_slot(
-    const std::vector<PrefillCandidate>& cands,
-    int32_t last_warm_sid,
-    bool by_arrival = false) noexcept {
-  PrefillPick out{};
-  out.n_bound = static_cast<int32_t>(cands.size());
-  if (cands.empty()) return out;
-
-  for (const auto& c : cands) {
-    if (is_warm_or_short_prefill(c.total_new)) ++out.n_warm;
-  }
-
-  if (by_arrival) {
-    const PrefillCandidate* first = nullptr;
-    for (const auto& c : cands) {
-      if (c.total_new <= kArrivalPrefillTokens && (!first || c.req_seq < first->req_seq)) first = &c;
-    }
-    if (first) {
-      out.sid = first->sid;
-      out.rem = first->rem;
-      out.is_warm_or_short = is_warm_or_short_prefill(first->total_new);
-      return out;
-    }
-  }
-
-  if (out.n_warm > 0) {
-    out.is_warm_or_short = true;
-    const PrefillCandidate* best_after = nullptr;
-    const PrefillCandidate* best_wrap = nullptr;
-    for (const auto& c : cands) {
-      if (!is_warm_or_short_prefill(c.total_new)) continue;
-      if (c.sid > last_warm_sid) {
-        if (!best_after || c.sid < best_after->sid) best_after = &c;
-      } else {
-        if (!best_wrap || c.sid < best_wrap->sid) best_wrap = &c;
-      }
-    }
-    const PrefillCandidate* pick = best_after ? best_after : best_wrap;
-    out.sid = pick->sid;
-    out.rem = pick->rem;
-    return out;
-  }
-
-  const PrefillCandidate* best = nullptr;
-  for (const auto& c : cands) {
-    if (!best || c.rem < best->rem || (c.rem == best->rem && c.req_seq < best->req_seq)) {
-      best = &c;
-    }
-  }
-  out.sid = best->sid;
-  out.rem = best->rem;
-  out.is_warm_or_short = false;
-  return out;
-}
+using kps::serve::kWarmShortPrefillTokens;
+using kps::serve::kColdPrefillDecodeStride;
+using kps::serve::kArrivalPrefillTokens;
+using kps::serve::is_warm_or_short_prefill;
+using kps::serve::compute_pp_ring_rounds;
+using kps::serve::compute_prefill_decode_stride;
+using kps::serve::compute_read_chunks_per_turn;
+using kps::serve::compute_prefill_max_steps;
+using kps::serve::ReadShareLedger;
+using kps::serve::ReadOrder;
+using kps::serve::PrefillCandidate;
+using kps::serve::PrefillPick;
+using kps::serve::kTinyWarmDrainTokens;
+using kps::serve::kTinyWarmDrainMaxSlots;
+using kps::serve::kTinyWarmDrainMaxTotalTokens;
+using kps::serve::pick_next_tiny_warm_slot;
+using kps::serve::should_continue_tiny_warm_drain;
+using kps::serve::pick_next_prefill_slot;
+using kps::serve::resolve_effective_read_floor_tps;
 
 class MuseScheduler {
  public:
@@ -6033,7 +5803,7 @@ class MuseScheduler {
 
     std::vector<PrefillCandidate> cands;
     collect_cands(cands);
-    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.warm_reads_by_arrival);
+    PrefillPick pick = pick_next_prefill_slot(cands, last_warm_prefill_sid_, opts_.read_order);
     if (pick.sid < 0) {
       decode_steps_since_prefill_ = 0;
       read_ledger_.idle();

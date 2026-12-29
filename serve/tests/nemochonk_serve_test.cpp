@@ -417,5 +417,137 @@ int main() {
       test_who_names_no_time_gets_the_default(sched, greedy, init.max_slots, unnamed > 0);
     });
   }
+  kps::keel::muse_test::on_its_own([&] {
+    // Layer-group & ReadShareLedger scheduler integration:
+    //  1) Layer-group chunked prefill beside an active writer matches monolithic greedy text & frees prefill_streams to 0 B.
+    //  2) Mid-chunk cancellation on a cached page restores its checkpoint cleanly without poisoning Turn N+1.
+    //  3) --thinking-answer-room closes [THINK] with [/THINK] and reserves visible answer tokens cleanly.
+    auto lg_init = init;
+    lg_init.max_ctx = 256;
+    lg_init.max_batch = 16;
+    lg_init.max_slots = 4;
+    kps::keel::NemoChonkAqlEngine engine;
+    load(engine, lg_init);
+
+    std::vector<int32_t> long_p(44);
+    for (size_t i = 0; i < long_p.size(); ++i) long_p[i] = static_cast<int32_t>((i * 7 + 3) % 60);
+    SamplingParams greedy{};
+    greedy.temperature = 0.0;
+
+    auto after_abort = long_p;
+    after_abort.insert(after_abort.end(), {13, 27});
+    std::string mono_text;
+    std::string mono_after_text;
+    {
+      CliOptions mono_opts{};
+      mono_opts.ctx = lg_init.max_ctx;
+      mono_opts.max_batch = lg_init.max_batch;
+      mono_opts.prefill_chunk = lg_init.max_batch;
+      mono_opts.prefill_layer_groups = 1;
+      mono_opts.min_free_ram_mib = 0;
+      NanoScheduler mono_sched(engine, tok, mono_opts);
+      mono_text = ask(mono_sched, long_p, greedy).text;
+      mono_after_text = ask(mono_sched, after_abort, greedy).text;
+    }
+    for (int32_t i = 0; i < lg_init.max_slots; ++i) engine.reset_slot(i);
+
+    {
+      CliOptions lg_opts{};
+      lg_opts.ctx = lg_init.max_ctx;
+      lg_opts.max_batch = lg_init.max_batch;
+      lg_opts.prefill_chunk = lg_init.max_batch;
+      lg_opts.prefill_layer_groups = 2;  // 2 trunk blocks -> 1 block per slice!
+      lg_opts.read_floor_tps = 10.0;
+      lg_opts.min_free_ram_mib = 0;
+      NanoScheduler lg_sched(engine, tok, lg_opts);
+
+      // Start an active writer while submitting the multi-chunk layer-group prefill + a warm turn!
+      const std::vector<int32_t> warm_base{9, 17, 25, 33, 41, 49};
+      assert(ask(lg_sched, warm_base, greedy).cached == 0);
+      auto writer_sp = greedy;
+      writer_sp.max_tokens = 36;
+      const auto writer = lg_sched.submit({4, 12, 20, 28}, writer_sp, {});
+      while (writer->generated_tokens == 0) std::this_thread::yield();
+
+      auto long_sp = greedy;
+      long_sp.max_tokens = 12;
+      const auto sliced_req = lg_sched.submit(long_p, long_sp, {});
+      auto warm_next = warm_base;
+      warm_next.insert(warm_next.end(), {11, 22});
+      const Answer warm_ans = ask(lg_sched, warm_next, greedy);
+      assert(warm_ans.cached == warm_base.size());
+
+      {
+        std::unique_lock<std::mutex> lk(sliced_req->mu);
+        sliced_req->cv.wait(lk, [&] { return sliced_req->done || sliced_req->failed; });
+      }
+      {
+        std::unique_lock<std::mutex> lk(writer->mu);
+        writer->cv.wait(lk, [&] { return writer->done || writer->failed; });
+      }
+      assert(!sliced_req->failed && !writer->failed);
+      assert((sliced_req->final_reasoning + sliced_req->final_content) == mono_text);
+      assert(engine.total_prefill_streams_bytes() == 0);
+
+      // Mid-chunk cancel after slice [0, 1) on a cached page restores checkpoint cleanly!
+      auto hang_next = long_p;
+      for (int i = 0; i < 32; ++i) hang_next.push_back(5 + (i % 40));
+      std::atomic<int> checks{0};
+      auto hang_sp = greedy;
+      hang_sp.max_tokens = 8;
+      const auto aborted = lg_sched.submit(hang_next, hang_sp, [&] { return ++checks >= 3; });
+      {
+        std::unique_lock<std::mutex> lk(aborted->mu);
+        aborted->cv.wait(lk, [&] { return aborted->done || aborted->failed; });
+      }
+      assert(engine.total_prefill_streams_bytes() == 0);
+      const Answer after_ans = ask(lg_sched, after_abort, greedy);
+      assert(after_ans.cached == long_p.size());
+      assert(after_ans.text == mono_after_text);
+    }
+
+    // 3) --thinking-answer-room closes [THINK] with [/THINK] and emits visible content
+    for (int32_t i = 0; i < lg_init.max_slots; ++i) engine.reset_slot(i);
+    {
+      auto think_tok = tok;
+      think_tok.tokens[62] = "[THINK]";
+      think_tok.tokens[63] = "[/THINK]";
+      think_tok.piece_to_id["[THINK]"] = 62;
+      think_tok.piece_to_id["[/THINK]"] = 63;
+
+      CliOptions tr_opts{};
+      tr_opts.ctx = lg_init.max_ctx;
+      tr_opts.min_free_ram_mib = 0;
+      tr_opts.thinking_answer_room = 5;
+      NanoScheduler tr_sched(engine, think_tok, tr_opts);
+
+      SamplingParams tsp{};
+      tsp.temperature = 0.0;
+      tsp.max_tokens = 12;
+      tsp.starts_in_think = true;
+      const auto r_room = tr_sched.submit({7, 15, 23, 31, 62}, tsp, {});
+      {
+        std::unique_lock<std::mutex> lk(r_room->mu);
+        r_room->cv.wait(lk, [&] { return r_room->done || r_room->failed; });
+      }
+      assert(!r_room->failed && r_room->finish_reason == "length");
+      assert(r_room->generated_tokens == 12);
+      assert(r_room->generated_reasoning_tokens == 7);
+      assert(r_room->final_content.size() == 5);
+      assert(engine.total_prefill_streams_bytes() == 0);
+
+      // Per-request thinking_answer_room = 0 disables forced close
+      auto tsp_off = tsp;
+      tsp_off.thinking_answer_room = 0;
+      const auto r_off = tr_sched.submit({8, 16, 24, 32, 62}, tsp_off, {});
+      {
+        std::unique_lock<std::mutex> lk(r_off->mu);
+        r_off->cv.wait(lk, [&] { return r_off->done || r_off->failed; });
+      }
+      assert(!r_off->failed && r_off->generated_tokens == 12);
+      assert(r_off->generated_reasoning_tokens == 12 && r_off->final_content.empty());
+    }
+    std::printf("[PASS] Layer-group yielding, mid-chunk checkpoint recovery, and --thinking-answer-room verified\n");
+  });
   return kps::keel::muse_test::all_tests_ran();
 }
