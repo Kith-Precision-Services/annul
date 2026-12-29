@@ -9262,3 +9262,222 @@ kernel void k_ncm_fitq2_moe_w2_reuse(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Batched Multi-Slot DFlash-2 Kernels (Catalyst-Metal)
+// ---------------------------------------------------------------------------
+
+struct NcmDFlashConvBatchArgs {
+  device const float* x;
+  device const float* base_kernel;
+  device const float* dyn_proj;
+  device float*       res;
+  device float*       out_f32;
+  device ushort*      out_f16;
+  device ushort*      out_bf16;
+  int                 M;
+  int                 B_blk;
+  int                 D;
+  int                 group_size;
+  int                 side;
+  int                 add_res;
+};
+
+kernel void k_ncm_dflash_conv_batch(
+    constant NcmDFlashConvBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int c = int(tgid.x) * 256 + int(tid);
+  const int t = int(tgid.y);
+  if (c >= a.D || t >= a.M || a.B_blk <= 0) return;
+  const int t_loc = t % a.B_blk;
+  const int n_groups = a.D / a.group_size;
+  const int grp = c / a.group_size;
+  device const float* bk0 = a.base_kernel + ulong(a.side * 2 + 0) * ulong(a.D);
+  device const float* bk1 = a.base_kernel + ulong(a.side * 2 + 1) * ulong(a.D);
+  device const float* dt = a.dyn_proj + ulong(t) * ulong(4 * n_groups);
+  const float w0 = bk0[c] + dt[(a.side * 2 + 0) * n_groups + grp];
+  const float w1 = bk1[c] + dt[(a.side * 2 + 1) * n_groups + grp];
+  const float x_cur = a.x[ulong(t) * ulong(a.D) + ulong(c)];
+  const float x_prev = (t_loc > 0) ? a.x[ulong(t - 1) * ulong(a.D) + ulong(c)] : 0.0f;
+  const float y = fma(w0, x_cur, w1 * x_prev);
+  const ulong idx = ulong(t) * ulong(a.D) + ulong(c);
+  if (a.add_res != 0 && a.res != nullptr) a.res[idx] += y;
+  if (a.out_f32 != nullptr) a.out_f32[idx] = y;
+  if (a.out_f16 != nullptr) a.out_f16[idx] = as_type<ushort>(half(y));
+  if (a.out_bf16 != nullptr) a.out_bf16[idx] = ushort((as_type<uint>(y) + 0x7FFFu + ((as_type<uint>(y) >> 16u) & 1u)) >> 16u);
+}
+
+struct NcmDFlashQkNormRopeBatchArgs {
+  device float*       qk_in;
+  device const float* v_in;
+  device const float* norm_w;
+  device ushort*      blk_k_dst;
+  device ushort*      blk_v_dst;
+  device const int*   pos_bases;
+  int                 B_blk;
+  int                 M;
+  int                 n_h;
+  int                 head_dim;
+  int                 is_q;
+  float               rope_theta;
+  float               eps;
+};
+
+kernel void k_ncm_dflash_qk_norm_rope_batch(
+    constant NcmDFlashQkNormRopeBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int h = int(tgid.x);
+  const int m = int(tgid.y);
+  if (h >= a.n_h || m >= a.M || a.B_blk <= 0) return;
+  const int b_idx = m / a.B_blk;
+  const int m_loc = m - b_idx * a.B_blk;
+  const int pos = a.pos_bases[b_idx] + m_loc;
+  const int half_hd = a.head_dim >> 1;
+  const int row_dim = a.n_h * a.head_dim;
+  device float* vec = a.qk_in + ulong(m) * ulong(row_dim) + ulong(h) * ulong(a.head_dim);
+  threadgroup float s_sum[2];
+  float x0 = 0.0f, x1 = 0.0f, ss = 0.0f;
+  if (int(tid) < half_hd) {
+    x0 = vec[tid];
+    x1 = vec[int(tid) + half_hd];
+    ss = fma(x0, x0, x1 * x1);
+  }
+  ss = simd_sum(ss);
+  if (lane == 0u) s_sum[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = rsqrt((s_sum[0] + s_sum[1]) / float(a.head_dim) + a.eps);
+  if (int(tid) < half_hd) {
+    float y0 = x0 * inv * a.norm_w[tid];
+    float y1 = x1 * inv * a.norm_w[int(tid) + half_hd];
+    if (a.rope_theta > 0.0f) {
+      const float freq = float(pos) * pow(a.rope_theta, -float(2 * int(tid)) / float(a.head_dim));
+      const float s_val = sin(freq), c_val = cos(freq);
+      const float r0 = fma(y0, c_val, -y1 * s_val);
+      const float r1 = fma(y0, s_val, y1 * c_val);
+      y0 = r0; y1 = r1;
+    }
+    if (a.is_q != 0) {
+      vec[tid] = y0;
+      vec[int(tid) + half_hd] = y1;
+    } else if (a.blk_k_dst != nullptr && a.blk_v_dst != nullptr && a.v_in != nullptr) {
+      const ulong off = ulong(m) * ulong(row_dim) + ulong(h) * ulong(a.head_dim);
+      a.blk_k_dst[off + ulong(tid)] = as_type<ushort>(half(y0));
+      a.blk_k_dst[off + ulong(int(tid) + half_hd)] = as_type<ushort>(half(y1));
+      a.blk_v_dst[off + ulong(tid)] = as_type<ushort>(half(a.v_in[off + ulong(tid)]));
+      a.blk_v_dst[off + ulong(int(tid) + half_hd)] = as_type<ushort>(half(a.v_in[off + ulong(int(tid) + half_hd)]));
+    }
+  }
+}
+
+struct NcmDFlashBidirAttnBatchArgs {
+  device const float*  q;
+  device const ulong*  ctx_k_ptrs;
+  device const ulong*  ctx_v_ptrs;
+  device const int*    ctx_lens;
+  device const ushort* blk_k;
+  device const ushort* blk_v;
+  device float*        out_f32;
+  device ushort*       out_f16;
+  int                  B_blk_arg;
+  int                  M_total;
+  int                  n_heads;
+  int                  n_kv;
+  int                  head_dim;
+  int                  swa_window;
+  int                  swa_ring_cap;
+};
+
+kernel void k_ncm_dflash_bidir_attn_batch(
+    constant NcmDFlashBidirAttnBatchArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int qh = int(tgid.x);
+  const int bm = int(tgid.y);
+  const bool is_causal = (a.B_blk_arg < 0);
+  const int B_blk = is_causal ? -a.B_blk_arg : a.B_blk_arg;
+  if (qh >= a.n_heads || bm >= a.M_total || B_blk <= 0 || a.head_dim <= 0 || a.head_dim > 128) return;
+
+  const int b_idx = bm / B_blk;
+  const int m_loc = bm - b_idx * B_blk;
+  const int gqa = (a.n_kv > 0) ? (a.n_heads / a.n_kv) : 1;
+  const int kvh = (gqa > 1) ? (qh / gqa) : qh;
+  const int qdim = a.n_heads * a.head_dim;
+  const int kvdim = a.n_kv * a.head_dim;
+
+  device const half* ctx_k = (device const half*)a.ctx_k_ptrs[b_idx];
+  device const half* ctx_v = (device const half*)a.ctx_v_ptrs[b_idx];
+  device const half* blk_kh = (device const half*)a.blk_k;
+  device const half* blk_vh = (device const half*)a.blk_v;
+  const int ctx_len = a.ctx_lens[b_idx];
+  const int q_pos = ctx_len + m_loc;
+  const int ctx_start =
+      (a.swa_window > 0 && q_pos + 1 > a.swa_window) ? max(0, q_pos + 1 - a.swa_window) : 0;
+  const int n_ctx = max(0, ctx_len - ctx_start);
+  const int blk_vis = is_causal ? (m_loc + 1) : B_blk;
+  const int total_kv = n_ctx + blk_vis;
+
+  const float scale = rsqrt(float(a.head_dim));
+  device const float* qp = a.q + ulong(bm) * ulong(qdim) + ulong(qh) * ulong(a.head_dim);
+  float q_reg[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int j = 0; j < 4; ++j) {
+    const int d = int(lane) * 4 + j;
+    if (d < a.head_dim) q_reg[j] = qp[d] * scale;
+  }
+  float run_max = -1e30f, run_sum = 0.0f;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int t = int(sg); t < total_kv; t += 4) {
+    device const half* kp = nullptr;
+    device const half* vp = nullptr;
+    if (t < n_ctx) {
+      const int abs_p = ctx_start + t;
+      const int st = (a.swa_ring_cap > 0) ? (abs_p % a.swa_ring_cap) : abs_p;
+      const ulong off = ulong(st) * ulong(kvdim) + ulong(kvh) * ulong(a.head_dim);
+      kp = ctx_k + off; vp = ctx_v + off;
+    } else {
+      const int bt = b_idx * B_blk + (t - n_ctx);
+      const ulong off = ulong(bt) * ulong(kvdim) + ulong(kvh) * ulong(a.head_dim);
+      kp = blk_kh + off; vp = blk_vh + off;
+    }
+    float dot_qk = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+      const int d = int(lane) * 4 + j;
+      if (d < a.head_dim) dot_qk = fma(q_reg[j], float(kp[d]), dot_qk);
+    }
+    dot_qk = simd_sum(dot_qk);
+    const float m_new = max(run_max, dot_qk);
+    const float alpha = exp(run_max - m_new);
+    const float p = exp(dot_qk - m_new);
+    run_sum = fma(run_sum, alpha, p);
+    run_max = m_new;
+    for (int j = 0; j < 4; ++j) {
+      const int d = int(lane) * 4 + j;
+      if (d < a.head_dim) acc[j] = fma(p, float(vp[d]), acc[j] * alpha);
+    }
+  }
+  threadgroup float s_max[4], s_sum[4], s_out[4][128];
+  if (lane == 0u) { s_max[sg] = run_max; s_sum[sg] = run_sum; }
+  for (int j = 0; j < 4; ++j) {
+    const int d = int(lane) * 4 + j;
+    if (d < a.head_dim) s_out[sg][d] = acc[j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float m_all = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
+  float w[4], denom = 0.0f;
+  for (int wv = 0; wv < 4; ++wv) {
+    w[wv] = (s_sum[wv] > 0.0f) ? exp(s_max[wv] - m_all) : 0.0f;
+    denom += s_sum[wv] * w[wv];
+  }
+  const float inv = 1.0f / max(denom, 1e-30f);
+  if (int(tid) < a.head_dim) {
+    const float v = (s_out[0][tid] * w[0] + s_out[1][tid] * w[1] + s_out[2][tid] * w[2] + s_out[3][tid] * w[3]) * inv;
+    const ulong oi = ulong(bm) * ulong(qdim) + ulong(qh) * ulong(a.head_dim) + ulong(tid);
+    a.out_f32[oi] = v;
+    if (a.out_f16 != nullptr) a.out_f16[oi] = as_type<ushort>(half(v));
+  }
+}

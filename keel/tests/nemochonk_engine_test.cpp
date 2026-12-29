@@ -6724,6 +6724,150 @@ int main() {
       }
     });
 
+    // 8. Single-Burst Batched Multi-Slot DFlash-2 Drafting (B=3 with distinct ctx_lens crossing SWA ring wrap,
+    //    testing BOTH bidirectional + dense logits/min_p AND causal + CandidateSelector parity vs solo!).
+    run_isolated([&]() {
+      std::string err;
+      NemoChonkAqlEngine eng;
+      auto opts_b = make_test_init_opts(128, 32, 3, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts_b, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+
+      // 8a. Bidirectional DFlash-2 (dir_1tap): B=3 slots at ctx_lens = {5, 16, 23} (crossing sliding_window=16!)
+      assert(eng.load_dflash2_dir(dir_1tap, err));
+      if (!eng.supports_batched_dflash2_draft()) {
+        std::printf("[SKIP] Batched DFlash-2 draft test (HSACO/metallib missing batch kernels)\n");
+        return;
+      }
+
+      const std::array<int32_t, 3> lens = {5, 16, 23};
+      std::array<int32_t, 3> anchors{};
+      for (int32_t b = 0; b < 3; ++b) {
+        assert(eng.select_slot(b));
+        std::vector<int32_t> p(static_cast<size_t>(lens[static_cast<size_t>(b)]));
+        for (int32_t i = 0; i < lens[static_cast<size_t>(b)]; ++i) {
+          p[static_cast<size_t>(i)] = (i * (7 + b * 4) + b * 19 + 3) % V;
+        }
+        std::vector<int32_t> am;
+        assert(eng.forward_trunk(p, 1, am, nullptr, err));
+        anchors[static_cast<size_t>(b)] = am[0];
+        assert(eng.slot_dflash2_synced(b) && eng.slot_dflash2_ctx_pos(b) == lens[static_cast<size_t>(b)]);
+      }
+
+      const int32_t n_draft = ref1.block_size - 1;
+      const std::array<int32_t, 3> sids = {0, 1, 2};
+      std::vector<std::vector<int32_t>> bat_toks;
+      std::vector<std::vector<std::vector<float>>> bat_lgs;
+      assert(eng.dflash2_draft_slots(sids, anchors, n_draft, nullptr, bat_toks, &bat_lgs, nullptr, nullptr, err));
+      assert(bat_toks.size() == 3u && bat_lgs.size() == 3u);
+
+      float max_bidir_diff = 0.0f;
+      for (int32_t b = 0; b < 3; ++b) {
+        assert(eng.select_slot(b));
+        std::vector<int32_t> solo_toks;
+        std::vector<std::vector<float>> solo_lgs;
+        assert(eng.dflash2_draft_block(anchors[static_cast<size_t>(b)], n_draft, solo_toks, &solo_lgs, err));
+        assert(bat_toks[static_cast<size_t>(b)] == solo_toks);
+        for (int32_t d = 0; d < n_draft; ++d) {
+          max_bidir_diff = std::max(max_bidir_diff,
+                                    max_abs_diff_vec(bat_lgs[static_cast<size_t>(b)][static_cast<size_t>(d)],
+                                                     solo_lgs[static_cast<size_t>(d)]));
+        }
+      }
+#if (!defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL) && \
+    (!defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL)
+      assert(max_bidir_diff < 1e-6f);
+#else
+      assert(max_bidir_diff < 1e-2f);
+#endif
+
+      // Verify per-slot distinct min_p extraction across B=3 (including greedy delta=1.0f + sampled deltas!)
+      const std::array<float, 3> mp_deltas = {1.0f, -0.30f, -0.60f};
+      const std::span<const float> mp_span(mp_deltas.data(), mp_deltas.size());
+      std::vector<std::vector<int32_t>> bat_mp_toks;
+      std::vector<std::vector<NemoChonkAqlEngine::MinpRowData>> bat_mp_rows;
+      assert(eng.dflash2_draft_slots(sids, anchors, n_draft, &mp_span, bat_mp_toks, nullptr, &bat_mp_rows, nullptr, err));
+      assert(bat_mp_toks.size() == 3u && bat_mp_rows.size() == 3u);
+      for (int32_t b = 0; b < 3; ++b) {
+        assert(bat_mp_toks[static_cast<size_t>(b)] == bat_toks[static_cast<size_t>(b)]);
+        assert(static_cast<int32_t>(bat_mp_rows[static_cast<size_t>(b)].size()) == n_draft);
+        for (int32_t d = 0; d < n_draft; ++d) {
+          const auto& mr = bat_mp_rows[static_cast<size_t>(b)][static_cast<size_t>(d)];
+          assert(mr.best_id == bat_toks[static_cast<size_t>(b)][static_cast<size_t>(d)]);
+          if (mp_deltas[static_cast<size_t>(b)] < 0.0f && mr.overflow == 0) {
+            assert(mr.count >= 1);
+            assert(mr.ids.size() == static_cast<size_t>(mr.count));
+            assert(mr.logits.size() == static_cast<size_t>(mr.count));
+          }
+        }
+      }
+
+      // 8b. Causal DFlash-2 + CandidateSelector (dir_sel, is_causal=true, R=32, K=16) on the SAME B=3 engine!
+      assert(eng.load_dflash2_dir(dir_sel, err));
+      assert(eng.dflash2_config().is_causal && eng.has_dflash2_selector());
+      for (int32_t b = 0; b < 3; ++b) {
+        eng.reset_slot(b);
+        assert(eng.select_slot(b));
+        std::vector<int32_t> p(static_cast<size_t>(lens[static_cast<size_t>(b)]));
+        for (int32_t i = 0; i < lens[static_cast<size_t>(b)]; ++i) {
+          p[static_cast<size_t>(i)] = (i * (11 + b * 3) + b * 17 + 5) % V;
+        }
+        std::vector<int32_t> am;
+        assert(eng.forward_trunk(p, 1, am, nullptr, err));
+        anchors[static_cast<size_t>(b)] = am[0];
+        assert(eng.slot_dflash2_synced(b) && eng.slot_dflash2_ctx_pos(b) == lens[static_cast<size_t>(b)]);
+      }
+
+      const int32_t n_draft_sel = m_base.block_size - 1;
+      std::vector<std::vector<int32_t>> bat_sel_toks;
+      std::vector<NemoChonkAqlEngine::DFlash2SelectorCandidates> bat_sel_cands;
+      assert(eng.dflash2_draft_slots(
+          sids, anchors, n_draft_sel, nullptr, bat_sel_toks, nullptr, nullptr, &bat_sel_cands, err));
+      assert(bat_sel_toks.size() == 3u && bat_sel_cands.size() == 3u);
+
+      float max_sel_hproj_diff = 0.0f;
+      float max_sel_score_diff = 0.0f;
+      for (int32_t b = 0; b < 3; ++b) {
+        assert(eng.select_slot(b));
+        std::vector<int32_t> solo_toks;
+        NemoChonkAqlEngine::DFlash2SelectorCandidates solo_cand{};
+        assert(eng.dflash2_draft_block(anchors[static_cast<size_t>(b)], n_draft_sel, solo_toks, nullptr, err));
+        assert(eng.dflash2_draft_block_selector(anchors[static_cast<size_t>(b)], n_draft_sel, solo_cand, err));
+        // Both greedy chain (returned in bat_sel_toks even when out_slot_selector != nullptr!)
+        // AND conditional bilinear scores must match solo!
+        assert(bat_sel_toks[static_cast<size_t>(b)] == solo_toks);
+        max_sel_hproj_diff = std::max(
+            max_sel_hproj_diff,
+            max_abs_diff_vec(bat_sel_cands[static_cast<size_t>(b)].hproj, solo_cand.hproj));
+        int32_t prev = anchors[static_cast<size_t>(b)];
+        for (int32_t d = 0; d < n_draft_sel; ++d) {
+          std::vector<int32_t> b_ids, s_ids;
+          std::vector<float> b_lgs, s_lgs;
+          const int32_t bc = eng.dflash2_selector_score_slot(bat_sel_cands[static_cast<size_t>(b)], d, prev, b_ids, b_lgs);
+          const int32_t sc = eng.dflash2_selector_score_slot(solo_cand, d, prev, s_ids, s_lgs);
+          assert(bc == sc && bc > 0);
+          assert(b_ids[0] == s_ids[0]);
+          for (int32_t k = 0; k < bc; ++k) {
+            for (int32_t j = 0; j < sc; ++j) {
+              if (b_ids[static_cast<size_t>(k)] == s_ids[static_cast<size_t>(j)]) {
+                max_sel_score_diff = std::max(
+                    max_sel_score_diff, std::fabs(b_lgs[static_cast<size_t>(k)] - s_lgs[static_cast<size_t>(j)]));
+              }
+            }
+          }
+          prev = solo_toks[static_cast<size_t>(d)];
+        }
+      }
+#if (!defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL) && \
+    (!defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL)
+      assert(max_sel_hproj_diff < 1e-6f && max_sel_score_diff < 1e-6f);
+#else
+      assert(max_sel_hproj_diff < 1e-2f && max_sel_score_diff < 2e-2f);
+#endif
+      std::printf("[PASS] Batched Multi-Slot DFlash-2 Draft (B=3, SWA-wrap lens=5/16/23, bidir diff=%.2e, causal+selector hproj=%.2e score=%.2e)!\n",
+                  max_bidir_diff, max_sel_hproj_diff, max_sel_score_diff);
+    });
+
     // 8. Multi-Slot (B=3, W=5) Batched DFlash-2 Verify + Rollback + Per-Slot Tap Commit across SWA wrap
     //    Exercises 3 concurrent slots with distinct prompts and keep={1,3,5} then keep={4,2,1} across
     //    pos > sliding_window (16), comparing logits, argmax, and subsequent DFlash-2 drafts against
