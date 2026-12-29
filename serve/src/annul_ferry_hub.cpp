@@ -160,6 +160,7 @@ class MiniHealthHttpServer {
       char req_buf[1024];
       (void)::recv(cfd, req_buf, sizeof(req_buf), 0);
       const double up = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
+      vault_.prune_expired();
       const auto st = vault_.stats(hub_.active_connections());
       const std::string body = build_hub_health_json(st, hub_.bound_port(), up);
       std::ostringstream resp;

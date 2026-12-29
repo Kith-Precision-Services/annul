@@ -391,12 +391,118 @@ int test_nope_split_kv_exactness_and_fallback() {
 #endif
 }
 
+int test_named_owner_and_ttl_expiry() {
+#if !ANNUL_FERRY_HAS_POSIX_SOCKETS
+  return 0;
+#else
+  using namespace kps::keel::muse_ferry;
+
+  MuseFerryVaultEngine vault(64ull << 20, 4);
+  MuseFerryHubServer hub(vault);
+  std::string err;
+  const bool tcp_ok = hub.start("127.0.0.1", 0, err);
+  const std::string ep = tcp_ok ? ("127.0.0.1:" + std::to_string(hub.bound_port())) : "socketpair://ttl";
+  MuseFerryClient spoke_a(ep, "cluster-secret");
+  MuseFerryClient spoke_b(ep, "cluster-secret");
+  FERRY_ASSERT(connect_test_client(hub, tcp_ok, spoke_a), "socketpair spoke_a failed");
+  FERRY_ASSERT(connect_test_client(hub, tcp_ok, spoke_b), "socketpair spoke_b failed");
+
+  constexpr int32_t kFullLayers = 2;
+  constexpr int32_t kFullToks = 64;
+  constexpr uint32_t kKRb = 272;
+  constexpr uint32_t kVRb = 144;
+  std::vector<int32_t> toks(kFullToks);
+  for (int32_t i = 0; i < kFullToks; ++i) toks[static_cast<size_t>(i)] = 500 + i;
+  std::vector<uint8_t> fk(static_cast<size_t>(kFullLayers) * kFullToks * kKRb, 0x5Au);
+  std::vector<uint8_t> fv(static_cast<size_t>(kFullLayers) * kFullToks * kVRb, 0xA5u);
+
+  const uint64_t arch_sig = 0x1122334455667788ull;
+  const auto ns_alice = make_namespace_tag("cluster-secret:alice", arch_sig, 0);
+  const auto ns_bob = make_namespace_tag("cluster-secret:bob", arch_sig, 0);
+  const auto ns_unsalted = make_namespace_tag("cluster-secret", arch_sig, 0);
+
+  FerrySnapshotWireMeta meta{};
+  meta.ns_tag = ns_alice;
+  meta.ttl_s = 1u;
+  meta.head_hash = simple_prefix_head_hash(toks);
+  meta.arch_geom_sig = arch_sig;
+  meta.n_tokens = kFullToks;
+  meta.full_tokens = kFullToks;
+  meta.max_written_pos = kFullToks;
+  meta.asked_rows = kFullToks;
+  meta.is_standby = 1u;
+  meta.full_lo_layers = kFullLayers;
+  meta.full_lo_k_rb = kKRb;
+  meta.full_lo_v_rb = kVRb;
+  meta.full_k_bytes = fk.size();
+  meta.full_v_bytes = fv.size();
+
+  std::array<FerryConstSpan, 12> slabs{};
+  slabs[0] = {fk.data(), fk.size()};
+  slabs[1] = {fv.data(), fv.size()};
+
+  uint64_t uid = 0;
+  FERRY_ASSERT(spoke_a.put_snapshot(meta, toks, slabs, uid, err), err.c_str());
+
+  // Cross-spoke restore for same named owner ("alice") succeeds
+  std::vector<int32_t> qtoks = toks;
+  qtoks.push_back(9999);
+  FerryMatchRespHdr m_alice{};
+  std::vector<int32_t> matched_toks;
+  FERRY_ASSERT(spoke_b.match_prefix(ns_alice, meta.head_hash, arch_sig, qtoks, true, m_alice, err, &matched_toks),
+               err.c_str());
+  FERRY_ASSERT(m_alice.snap_uid == uid && m_alice.matched_tokens == kFullToks, "alice match failed");
+
+  FerryGetReqHdr greq{};
+  greq.ns_tag = ns_alice;
+  greq.snap_uid = uid;
+  greq.want_full_tokens = kFullToks;
+  FerrySnapshotWireMeta got_m{};
+  std::vector<int32_t> got_toks;
+  std::vector<uint8_t> got_fk(fk.size()), got_fv(fv.size());
+  FERRY_ASSERT(spoke_b.get_snapshot_into(
+      greq, got_m, got_toks,
+      [&](const FerrySnapshotWireMeta&, std::vector<FerryMutSpan>& spans, std::string&) {
+        spans.push_back({got_fk.data(), got_fk.size()});
+        spans.push_back({got_fv.data(), got_fv.size()});
+        return true;
+      },
+      err), err.c_str());
+  FERRY_ASSERT(got_fk == fk && got_fv == fv, "alice restored bytes mismatch");
+
+  // Different owner ("bob") and unsalted namespace must both be rejected on Match and Get
+  FerryMatchRespHdr m_bob{};
+  FERRY_ASSERT(spoke_b.match_prefix(ns_bob, meta.head_hash, arch_sig, qtoks, true, m_bob, err), err.c_str());
+  FERRY_ASSERT(m_bob.snap_uid == 0u, "bob must not match alice snapshot");
+  greq.ns_tag = ns_unsalted;
+  std::string deny_err;
+  FERRY_ASSERT(!spoke_b.get_snapshot_into(
+      greq, got_m, got_toks,
+      [&](const FerrySnapshotWireMeta&, std::vector<FerryMutSpan>&, std::string&) { return true; },
+      deny_err), "unsalted get_snapshot must not read alice snapshot");
+
+  // Hub TTL expiry (1s) reaps snapshot automatically without spoke drop
+  std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+  FerryMatchRespHdr m_expired{};
+  FERRY_ASSERT(spoke_b.match_prefix(ns_alice, meta.head_hash, arch_sig, qtoks, true, m_expired, err), err.c_str());
+  FERRY_ASSERT(m_expired.snap_uid == 0u, "expired TTL snapshot must not match");
+  FerryHubStatsWire st{};
+  FERRY_ASSERT(spoke_b.fetch_hub_stats(st, err), err.c_str());
+  FERRY_ASSERT(st.active_snapshots == 0u && st.used_vault_bytes == 0u && st.total_evictions >= 1u,
+               "expired TTL snapshot must free Hub vault bytes");
+
+  hub.stop();
+  return 0;
+#endif
+}
+
 }  // namespace
 
 int main() {
   if (int rc = test_crypto_and_fp16(); rc != 0) return rc;
   if (int rc = test_vault_streaming_and_tenant_isolation(); rc != 0) return rc;
   if (int rc = test_nope_split_kv_exactness_and_fallback(); rc != 0) return rc;
+  if (int rc = test_named_owner_and_ttl_expiry(); rc != 0) return rc;
   std::printf("annul_muse_ferry_test: ALL TESTS PASSED\n");
   return 0;
 }

@@ -12831,6 +12831,7 @@ class MuseGlimmerEngine {
     GpuBuf df_v{};
     uint64_t ferry_uid = 0;
     size_t ferry_remote_bytes = 0;
+    bool ferry_imported = false;
   };
 
   struct PpPrefixSnapshotMeta {
@@ -12923,14 +12924,13 @@ class MuseGlimmerEngine {
   }
 
   void free_prefix_snapshot(PrefixSnapshot& ps) noexcept {
-#if ANNUL_FERRY_HAS_POSIX_SOCKETS
-    if (ps.ferry_uid != 0u && ps.standby && ferry_client_ != nullptr) {
-      const auto ns = muse_ferry::make_namespace_tag(ferry_client_->tenant_salt(), ferry_arch_geom_sig(), ps.page_mark);
-      (void)ferry_client_->drop_snapshot(ns, ps.ferry_uid);
-    }
-#endif
+    // Shared Hub vault snapshots outlive single-spoke pool rotation and are
+    // reaped centrally by Hub TTL (`ttl_s`) and vault LRU so peer spokes
+    // never drop each other's warm KV entries.
+    const bool had_ferry_standby = ps.standby && ps.ferry_remote_bytes > 0u;
     ps.ferry_uid = 0u;
     ps.ferry_remote_bytes = 0u;
+    ps.ferry_imported = false;
     gpu_free(ps.full_k);
     gpu_free(ps.full_v);
     gpu_free(ps.full_hi_k);
@@ -12944,7 +12944,7 @@ class MuseGlimmerEngine {
       mark_bytes_ -= ps.bytes;
       if (!ps.standby && !pp_active()) card_mark_bytes_ -= ps.bytes;
       --marks_;
-    } else if (ps.standby && ps.bytes > 0u) {
+    } else if (ps.standby && (ps.bytes > 0u || had_ferry_standby)) {
       standby_bytes_ -= ps.bytes;
       --standby_copies_;
     } else {
@@ -25379,8 +25379,7 @@ class MuseGlimmerEngine {
               }
             }
 
-            const auto ns = muse_ferry::make_namespace_tag(
-                ferry_client_->tenant_salt(), ferry_arch_geom_sig(), fs.page_mark);
+            const auto ns = ferry_namespace_tag(fs.owner.name, fs.page_mark);
             const int32_t full_pool_slot = vspec.is_hi ? 0 : vspec.full_pool_slot;
             std::string ferr;
             bool rem_ok = ferry_client_->begin_eval_split_kv_nope(
@@ -33177,14 +33176,27 @@ class MuseGlimmerEngine {
   void ferry_drop_slot_split_session(MuseSlotState& s) noexcept {
 #if ANNUL_FERRY_HAS_POSIX_SOCKETS
     if (s.ferry_split_uid != 0u && ferry_client_ != nullptr) {
-      const auto ns = muse_ferry::make_namespace_tag(
-          ferry_client_->tenant_salt(), ferry_arch_geom_sig(), s.page_mark);
+      const auto ns = ferry_namespace_tag(s.owner.name, s.page_mark);
       (void)ferry_client_->drop_split_kv(ns, s.ferry_split_uid);
     }
 #endif
     s.ferry_split_uid = 0u;
     s.ferry_split_tokens = 0;
     s.ferry_split_unmapped = false;
+  }
+
+  [[nodiscard]] muse_ferry::FerryDigest256 ferry_namespace_tag(
+      std::string_view owner_name, int32_t page_mark) const noexcept {
+    const std::string& base_salt = ferry_client_->tenant_salt();
+    if (owner_name.empty()) {
+      return muse_ferry::make_namespace_tag(base_salt, ferry_arch_geom_sig(), page_mark);
+    }
+    std::string eff_salt;
+    eff_salt.reserve(base_salt.size() + 1u + owner_name.size());
+    eff_salt.append(base_salt);
+    eff_salt.push_back(':');
+    eff_salt.append(owner_name);
+    return muse_ferry::make_namespace_tag(eff_salt, ferry_arch_geom_sig(), page_mark);
   }
 
   [[nodiscard]] uint64_t ferry_arch_geom_sig() const noexcept {
@@ -33228,12 +33240,9 @@ class MuseGlimmerEngine {
 
   bool ferry_upload_snapshot(PrefixSnapshot& ps, bool is_standby, bool release_local) {
     if (!ferry_client_ || !ps.owner.keeps || ps.tokens.empty()) return false;
-    const std::string eff_salt = ps.owner.name.empty()
-        ? ferry_client_->tenant_salt()
-        : (ferry_client_->tenant_salt() + ":" + ps.owner.name);
     muse_ferry::FerrySnapshotWireMeta m{};
-    m.ns_tag = muse_ferry::make_namespace_tag(
-        eff_salt, ferry_arch_geom_sig(), ps.page_mark);
+    m.ns_tag = ferry_namespace_tag(ps.owner.name, ps.page_mark);
+    m.ttl_s = (ps.owner.ttl_s > 0) ? static_cast<uint32_t>(ps.owner.ttl_s) : 0u;
     m.head_hash = ps.head_hash;
     m.arch_geom_sig = ferry_arch_geom_sig();
     m.n_tokens = static_cast<int32_t>(ps.tokens.size());
@@ -33370,11 +33379,7 @@ class MuseGlimmerEngine {
     const auto full_prompt_tokens = call.words;
     if (!ferry_client_ || !call.keeps || full_prompt_tokens.size() < 32u) return;
     const int32_t pmark = slots_[static_cast<size_t>(dst_slot)].page_mark;
-    const std::string eff_salt = call.owner.empty()
-        ? ferry_client_->tenant_salt()
-        : (ferry_client_->tenant_salt() + ":" + std::string(call.owner));
-    const auto ns = muse_ferry::make_namespace_tag(
-        eff_salt, ferry_arch_geom_sig(), pmark);
+    const auto ns = ferry_namespace_tag(call.owner, pmark);
     const uint64_t hh = hash_prefix_head(full_prompt_tokens);
 
     muse_ferry::FerryMatchRespHdr match{};
@@ -33390,6 +33395,7 @@ class MuseGlimmerEngine {
 
     PrefixSnapshot stub{};
     stub.ferry_uid = match.snap_uid;
+    stub.ferry_imported = true;
     stub.tokens = std::move(rtoks);
     stub.head_hash = hh;
     stub.last_used_seq = ++prefix_pool_seq_;
@@ -33437,8 +33443,7 @@ class MuseGlimmerEngine {
       return false;
     }
     muse_ferry::FerryGetReqHdr req{};
-    req.ns_tag = muse_ferry::make_namespace_tag(
-        ferry_client_->tenant_salt(), ferry_arch_geom_sig(), ps.page_mark);
+    req.ns_tag = ferry_namespace_tag(ps.owner.name, ps.page_mark);
     req.snap_uid = ps.ferry_uid;
     req.want_full_tokens = rows.full_tokens;
     req.want_rings = from_mark ? 0u : 1u;
@@ -33609,8 +33614,7 @@ class MuseGlimmerEngine {
     }
 
     muse_ferry::FerryMountSplitKvHdr mhdr{};
-    mhdr.ns_tag = muse_ferry::make_namespace_tag(
-        ferry_client_->tenant_salt(), ferry_arch_geom_sig(), s.page_mark);
+    mhdr.ns_tag = ferry_namespace_tag(s.owner.name, s.page_mark);
     mhdr.n_layers = full_lo_geom_.n_layers;
     mhdr.n_tokens = T_cut;
     mhdr.n_heads = arch_.n_heads;

@@ -479,9 +479,10 @@ struct FerrySnapshotWireMeta {
   uint32_t full_hi_v_rb = 0;
   uint32_t swa_rb = 0;
   uint32_t df_rb = 0;
-  // Optional turn_mark ring backup
+  // Optional turn_mark ring backup + per-snapshot Hub TTL
   uint8_t has_turn_mark = 0;
-  uint8_t reserved_pad[7]{};
+  uint8_t reserved_pad[3]{};
+  uint32_t ttl_s = 0;          // 0 = Hub LRU only; >0 = expire after ttl_s seconds idle
   int32_t mark_asked_rows = 0;
   uint64_t mark_words_hash = 0;
   int32_t mark_swa_start = 0;
@@ -1430,6 +1431,7 @@ struct FerryVaultEntry {
   std::vector<uint8_t> mark_df_v;
   uint64_t total_bytes = 0;
   uint64_t lru_seq = 0;
+  std::chrono::steady_clock::time_point last_used_at = std::chrono::steady_clock::now();
 };
 
 struct FerrySplitKvSession {
@@ -1481,6 +1483,11 @@ class MuseFerryVaultEngine {
     if (tx > 0) bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
   }
 
+  void prune_expired() noexcept {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    prune_expired_locked(std::chrono::steady_clock::now());
+  }
+
   [[nodiscard]] bool put_snapshot(std::shared_ptr<FerryVaultEntry> entry, uint64_t& out_uid, std::string& err) {
     if (!entry) {
       err = "null vault entry";
@@ -1492,7 +1499,9 @@ class MuseFerryVaultEngine {
       return false;
     }
 
+    const auto now = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> lk(mu_);
+    prune_expired_locked(now);
     // Deduplicate exact match within the same salted namespace if replacing an older turn
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
       const auto& ex = it->second;
@@ -1512,6 +1521,7 @@ class MuseFerryVaultEngine {
     const uint64_t uid = next_uid_++;
     entry->meta.snap_uid = uid;
     entry->lru_seq = ++lru_clock_;
+    entry->last_used_at = now;
     used_bytes_ += need;
     entries_[uid] = std::move(entry);
     total_puts_.fetch_add(1, std::memory_order_relaxed);
@@ -1524,7 +1534,9 @@ class MuseFerryVaultEngine {
     FerryMatchRespHdr best{};
     if (prompt_tokens.empty()) return best;
 
+    const auto now = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> lk(mu_);
+    prune_expired_locked(now);
     uint64_t best_lru = 0;
     FerryVaultEntry* best_entry = nullptr;
 
@@ -1591,6 +1603,7 @@ class MuseFerryVaultEngine {
 
     if (best_entry != nullptr) {
       best_entry->lru_seq = ++lru_clock_;
+      best_entry->last_used_at = now;
       total_hits_.fetch_add(1, std::memory_order_relaxed);
     } else {
       total_misses_.fetch_add(1, std::memory_order_relaxed);
@@ -1600,10 +1613,13 @@ class MuseFerryVaultEngine {
 
   [[nodiscard]] std::shared_ptr<FerryVaultEntry> get_snapshot(
       const FerryDigest256& ns_tag, uint64_t snap_uid) noexcept {
+    const auto now = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> lk(mu_);
+    prune_expired_locked(now);
     auto it = entries_.find(snap_uid);
     if (it == entries_.end() || it->second->meta.ns_tag != ns_tag) return nullptr;
     it->second->lru_seq = ++lru_clock_;
+    it->second->last_used_at = now;
     total_gets_.fetch_add(1, std::memory_order_relaxed);
     return it->second;
   }
@@ -1623,7 +1639,9 @@ class MuseFerryVaultEngine {
       err = "null split-KV session";
       return false;
     }
+    const auto now = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> lk(mu_);
+    prune_expired_locked(now);
     if (sess->hdr.from_snap_uid != 0u) {
       auto it = entries_.find(sess->hdr.from_snap_uid);
       if (it == entries_.end() || it->second->meta.ns_tag != sess->hdr.ns_tag) {
@@ -1643,6 +1661,7 @@ class MuseFerryVaultEngine {
       sess->hdr.v_row_bytes = snap->meta.full_lo_v_rb;
       sess->total_bytes = 0u;  // Zero-copy share with Vault entry!
       snap->lru_seq = ++lru_clock_;
+      snap->last_used_at = now;
     } else {
       if (sess->total_bytes > max_vault_bytes_ || !evict_until_fits_locked(sess->total_bytes)) {
         err = "insufficient vault capacity for split-KV session";
@@ -1760,6 +1779,19 @@ class MuseFerryVaultEngine {
   }
 
  private:
+  void prune_expired_locked(std::chrono::steady_clock::time_point now) noexcept {
+    for (auto it = entries_.begin(); it != entries_.end(); ) {
+      const uint32_t ttl_s = it->second->meta.ttl_s;
+      if (ttl_s > 0u && (now - it->second->last_used_at) >= std::chrono::seconds(ttl_s)) {
+        used_bytes_ -= std::min(used_bytes_, it->second->total_bytes);
+        it = entries_.erase(it);
+        total_evictions_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   bool evict_until_fits_locked(uint64_t need) noexcept {
     while (used_bytes_ + need > max_vault_bytes_) {
       uint64_t oldest_seq = std::numeric_limits<uint64_t>::max();
@@ -2632,6 +2664,7 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
       if (!ferry_send_message(fd, FerryPrio::P2_Control, FerryOp::Pong, sid, std::span(&sp, 1), err, &tx)) return false;
       vault.add_wire_bytes(0, tx);
     } else if (op == FerryOp::GetStats) {
+      vault.prune_expired();
       const auto st = vault.stats();
       const FerryConstSpan sp{&st, sizeof(st)};
       uint64_t tx = 0;
