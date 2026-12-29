@@ -4625,12 +4625,13 @@ class NanoScheduler {
               if (opts_.mtp_batch_depth >= 0) {
                 bat_mtp_d = std::min<int32_t>(opts_.mtp_batch_depth, 3);
               } else {
-                const bool metal_backend =
-                    (std::string_view(engine_.backend_name()) == "catalyst-metal");
-                if (!metal_backend || B <= 4) {
+                const std::string_view bname(engine_.backend_name());
+                const bool can_auto_gate_mtp =
+                    (bname == "catalyst-aql" && engine_.supports_slots_minp()) ||
+                    (bname == "catalyst-metal" && engine_.has_metal_fitq2_grouped_active_m16());
+                if (B <= 4 || !can_auto_gate_mtp) {
                   bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
-                } else if (B <= 16 && engine_.has_metal_fitq2_grouped_active_m16() &&
-                           mtp_auto_gate_.should_use_mtp(B)) {
+                } else if (B <= 16 && mtp_auto_gate_.should_use_mtp(B)) {
                   bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
                 }
               }
