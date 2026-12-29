@@ -1,15 +1,39 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Copyright (c) 2026 KPS / Annul Contributors -->
 
-# Muse Glimmer 1.5 (30B + DFlash-2 / House SoloSpec) — Clean-Room Catalyst-AQL, Catalyst-CUDA & Catalyst-Metal Engine
+# Muse Glimmer 1.5 (30B + DFlash-2 / House SoloSpec) — Clean-Room Catalyst-AQL, Catalyst-ZE, Catalyst-CUDA & Catalyst-Metal Engine
 
-Annul provides a 100% clean-room Apache-2.0 inference and OpenAI-compatible serving stack (`annul_muse_serve`) for **Muse Glimmer 1.5 30B** (dense hybrid SWA-2048 + Full-Attention NoPE, 52 layers, 32Q:2KV 16:1 GQA with sigmoid attention gate, centered sandwich RMSNorm, logit softcap) with optional **DFlash-2** 5-layer parallel speculative decoding (`GroupedDynamicCausalConv` + `CandidateSelector`) and **House SoloSpec** self-speculative LoRA tree verification (`--solospec-adapter`, `--solospec-litetree`, `--solospec-adaptive-b4`, `--ink-prompt-reuse`).
+Annul provides a 100% clean-room Apache-2.0 inference and OpenAI-compatible serving stack (`annul_muse_serve`) for **Muse Glimmer 1.5 30B** (dense hybrid SWA-2048 + Full-Attention NoPE, 52 layers, 32Q:2KV 16:1 GQA with sigmoid attention gate, centered sandwich RMSNorm, logit softcap) with lossless **DFlash-2** 5-layer parallel speculative decoding (`GroupedDynamicCausalConv` + `CandidateSelector`), native **FITQ2** trellis GGUF kernels, optional gated loop sidecars (`--loop-sidecar`), and **House SoloSpec** self-speculative LoRA tree verification (`--solospec-adapter`, `--solospec-litetree`, `--ink-prompt-reuse`).
 
-Clean-room device kernels (`keel/include/kps/keel/muse_aql_kernels.hpp`, composing `hearth_aql_kernels.hpp` and `gpu_compat.hpp`, plus `keel/src/metal/metal_muse.metal`) run natively across three backends:
+Clean-room device kernels (`keel/include/kps/keel/muse_aql_kernels.hpp`, `muse_fitq2_kernels.hpp`, `muse_solospec_verify_kernel.hpp`, `keel/src/ze/muse_ze_kernels.cl`, and `keel/src/metal/metal_muse.metal`) run natively across four GPU backends:
 
-- **AMD RDNA3.5 (`gfx1151`)** via **Catalyst-AQL** (direct `/dev/kfd` user-mode AQL ring — zero ROCm, HIP, HSA, or Vulkan at run time)
-- **NVIDIA Blackwell / Ampere+ (`sm_120` / `sm_86+`)** via **Catalyst-CUDA** (direct `libcuda.so.1` Driver API — zero `libcudart` or `libcublas` at run time)
-- **Apple Silicon** via **Catalyst-Metal** (native Metal compute shaders — `metal_muse.metal` — with direct command-buffer dispatch)
+- **AMD RDNA 3.5 (`gfx1151` Strix Halo) & RDNA 4 (`gfx1201` Radeon AI PRO R9700)** via **Catalyst-AQL** (direct `/dev/kfd` user-mode AQL ring — zero ROCm, HIP, HSA, or Vulkan at run time)
+- **Intel Arc Pro Battlemage (`bmg-g31`)** via **Catalyst-ZE** (direct Level Zero offline `.zebin`, `241/241` zero-spill kernels via `tools/ze_compile_audit.py`)
+- **NVIDIA Blackwell / Ampere+ (`sm_120` / `sm_86+`)** via **Catalyst-CUDA** (direct `libcuda.so.1` Driver API — zero `libcudart` or `libcublas` at run time; single-card and multi-card PP8 cohort rings)
+- **Apple Silicon (`arm64`)** via **Catalyst-Metal** (native Metal compute shaders — `metal_muse.metal` — with direct command-buffer dispatch)
+
+---
+
+## Wave 6 / 6.1 Multi-Vendor Silicon Witness (`annul@7e9e5f7`, `FITQ2-v2` + `DFlash-2`)
+
+Measured live on bare metal (`annul@7e9e5f7`, `PR #298` + `PR #300` + `PR #302`) serving `Muse-Glimmer-1.5-30B-FITQ2-4.01bpw.gguf` (`13.01 GiB`) + `Muse-Glimmer-1.5-30B-DFlash2-FITQ2-3.12bpw.gguf` (`991 MiB`) with BlendQ KV (`--kv-quant tq4 --kv-blendq swa-f16,full-k=tq8 --prefill-iu4 --coupled-gumbel --dflash-sam-hybrid --thinking-answer-room 256`):
+
+### New Engine Capabilities (Waves 1–6.1)
+1. **Per-Slot Sampling in `DFlash2TreeBatchReq` (`0.0000` KLD)**: Mixed-temperature concurrent waves (`T=0.0` + `T=0.7` + `T=1.0`) share ONE unified Coupled Gumbel-Max GPU tree wave and PP cohort ring with zero `wave.plain` demotions. Measured on `gfx1151` `C=6` heterogeneous wave (`2× T=0.0 + 2× T=0.7 + 2× T=1.0`): **`71.50 -> 133.85 agg tok/s (+87%)`**, sampled callers `12.5 -> 24.0 tok/s (+92%)`, accepted draft tokens `407 -> 1,065 (+162%)`.
+2. **Cross-Backend `304 B` GPU `seed_spine` (`--dflash-sam-hybrid`)**: Synchronized `MuseDFlash2TreeBuildArgs` (`304 B`) across CUDA/HIP, Level Zero, and Metal; pre-inserts Priority A tool-trie forced prefixes (`InHeader`/`InAtemName`) and Priority B strictly per-slot `SuffixAutomaton` continuations (lazy scheduler-thread init, zero cross-tenant state) with DFlash-2 backup siblings at every spine depth (`0.0000` KLD).
+3. **Dense-30B 2-Bucket Hysteresis (`--dflash-tree-nodes auto`)**: Automatically switches between power-of-two `32` and `16`-node buckets at `C=1..2` (`pos >= 65536` or `df_al_ema < 3.2` downshift; `pos < 65536` + `df_al_ema >= 3.8` or structured channel entry upshift).
+4. **Concurrent Masked-Tool Tap Retention & Zero-Sleep Forced Answer Closure**: `should_resume_plain_dflash_taps()` + `clamp_pp_plain_ring_rounds()` keep DFlash-2 taps synchronized across `B >= 2` concurrent `MuseToolConstraint` masked steps under `--mixed-tree`, and `scheduler_should_idle_wait()` eliminates idle-wait stalls after `--thinking-answer-room` forced `to=self -> to=user` transitions.
+5. **Resumable Layer-Group Prefill (`--prefill-layer-groups 8`) + `ReadShareLedger`**: Yields mid-prefill every ~6–7 layers on UMA and discrete GPUs (`gfx1151` max writer ITL cut `874 -> 238 ms`, slowest writer `8.86 -> 14.12 tok/s`).
+
+### Live Multi-Vendor Silicon Results (`annul@7e9e5f7`, Zero Spills on All Audited Bundles)
+
+| Hardware & Backend | Kernel Audit | Live Code Refactor (`t=0`) | Live Strict Tool (`t=0`) | Concurrency & Multi-Caller Highlights |
+| --- | --- | ---: | ---: | --- |
+| **Intel Arc Pro B70 (32 GB, 175 W)** · Catalyst-ZE (`bmg-g31`, `tree=16`, `--wide-lookback`, `lg=8`) | `241/241` `0`-spill | **`204.3 – 206.9 tok/s`** | **`124.0 – 129.7 tok/s`** | `C=16`: `563.53` sum (`33.52`/slot); `read_4k_beside_4w`: `1,323.4 tok/s`; `C=2` tool burst `+417` draft acc |
+| **AMD Radeon AI PRO R9700 (32 GB)** · Catalyst-AQL (`gfx1201`, `tree=auto`, `vb=128`, `sigma=2.0`) | `399/399` `0`-spill | **`179.9 – 205.3 tok/s`** | **`139.2 – 176.9 tok/s`** | `read_4k_beside_4w`: `1,031–1,211 tok/s`; `C=2` tool burst `+245..+341` draft acc; optional Loop `L24–28` (`avg 2.12`) |
+| **8× NVIDIA RTX 3060 Ti PP8 (64 GB, 125 W/card)** · Catalyst-CUDA (`sm_86`, `7,7,7,8,8,7,7,1`, `groups=fit`, `tree=16`, `block=6`) | `sm_86` `304 B` ABI | Solo `256t` low **`120.8 wall / 129.6 dec`** (`70 ms` ITL) · med **`102.9 / 112.3`** | `78.9 tok/s` (`C=2` tool `+546` acc) | **`C=16`**: **`661.0 agg`** (`49.59` med / `49.56` min, `121.9 ms` ITL) · **`C=48`**: **`831.8 agg`** (`20.42` med / `20.20` min, `383.0 ms` ITL) · mixed-temp `HETERO_C48`: `15.12` med/slot (`240 ms` p95 ITL) |
+| **AMD Ryzen AI Max+ 395 / Strix Halo (128 GB UMA)** · Catalyst-AQL (`gfx1151`, `MTYPE_NC` MALL, `tree=auto`, `vb=64`, `sigma=2.0`, Vision ON) | `406/406` `0`-spill | **`83.4 – 92.4 tok/s`** | **`78.6 – 122.0 tok/s`** | `C=6` mixed-temp wave **`133.85 agg`** (`+87%`); `1M` ctx + Vision; `C=2` tool burst `+242..+556` draft acc |
+| **Apple Silicon (`arm64`)** · Catalyst-Metal (MSL 3.1) | `304 B` `static_assert` | Native Metal `annul_muse_engine_test` PASS | `[DFlash2-HeteroSampling]` & `[TreeSeedSpine]` `0.0000` KLD | Verified bit-exact C=3 mixed-temp GPU parity + `seed_spine` backup rescue |
 
 ---
 
@@ -119,23 +143,50 @@ cmake --build build-aql --target annul_muse_serve annul_muse_engine_test -j
 
 ```bash
 # Offline CUBIN compile:
-nvcc -cubin -arch=sm_120 -O3 -std=c++20 -Ikeel/include \
-  keel/src/catalyst_muse_kernels.cu -o muse_sm120.cubin
+nvcc -cubin -arch=sm_86 -O3 -std=c++20 --expt-relaxed-constexpr -Ikeel/include -Ikeel/src \
+  keel/src/catalyst_muse_kernels.cu -o muse_sm86.cubin
 
 # Build server & unit test (only dlopens libcuda.so.1 at run time):
 cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
   -DANNUL_BACKEND_CATALYST_CUDA=ON -DANNUL_BUILD_MUSE_SERVE=ON
 cmake --build build-cuda --target annul_muse_serve annul_muse_engine_test -j
 
-# Serve with TQ4 KV, DFlash-2 (or --solospec-adapter), and elastic CUDA VMM KV bands:
+# Serve with TQ4 BlendQ KV, FITQ2-v2 + DFlash-2, per-slot SAM/tool seed_spine, and elastic CUDA VMM KV bands:
 ./build-cuda/annul_muse_serve \
   --model /path/to/Muse-Glimmer-1.5-30B \
+  --weights mixa --mixa-gguf /path/to/Muse-Glimmer-1.5-30B-FITQ2-4.01bpw.gguf \
   --assistant /path/to/Muse-Glimmer-1.5-30B-assistant \
-  --kv-quant tq4 --ink-prompt-reuse --cubin muse_sm120.cubin \
-  --serve --host 0.0.0.0 --port 8146 --ctx 131072 --slots 8
+  --assistant-fitq2-gguf /path/to/Muse-Glimmer-1.5-30B-DFlash2-FITQ2-3.12bpw.gguf \
+  --dflash-tree-nodes 16 --verify-bucket 64 --dflash-sam-hybrid --coupled-gumbel --mixed-tree \
+  --kv-quant tq4 --kv-blendq swa-f16,full-k=tq8 --prefill-iu4 --elastic-kv --thinking-answer-room 256 \
+  --cubin muse_sm86.cubin --serve --host 0.0.0.0 --port 8146 --ctx 131072 --slots 16
 ```
 
-### 3. Apple Silicon Catalyst-Metal
+### 3. Intel Arc Pro Battlemage — Catalyst-ZE (`bmg-g31`, Level Zero)
+
+```bash
+# Offline .zebin compile + ELF64 .ze_info zero-spill audit:
+python3 tools/ze_compile_audit.py --compile --device bmg-g31 --output muse_bmg_g31.zebin
+
+# Build server:
+cmake -S . -B build-ze -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_ZE=ON -DANNUL_BUILD_MUSE_SERVE=ON
+cmake --build build-ze --target annul_muse_serve -j
+
+# Serve single-card Arc Pro B70 (32 lanes, --wide-lookback, --prefill-layer-groups 8):
+./build-ze/annul_muse_serve \
+  --model /path/to/Muse-Glimmer-1.5-30B \
+  --zebin ./muse_bmg_g31.zebin --ze-pci-bdf 0000:06:00.0 \
+  --weights mixa --mixa-gguf /path/to/Muse-Glimmer-1.5-30B-FITQ2-4.01bpw.gguf \
+  --assistant /path/to/Muse-Glimmer-1.5-30B-assistant \
+  --assistant-fitq2-gguf /path/to/Muse-Glimmer-1.5-30B-DFlash2-FITQ2-3.12bpw.gguf \
+  --dflash-tree-nodes 16 --verify-bucket 64 --dflash-draft-block 6 --dflash-sam-hybrid \
+  --coupled-gumbel --mixed-tree --draft-with-tools --wide-lookback --prefill-layer-groups 8 \
+  --kv-quant tq4 --kv-blendq swa-f16,full-k=tq8 --prefill-iu4 --elastic-kv --thinking-answer-room 256 \
+  --serve --host 127.0.0.1 --port 8146 --ctx 131072 --slots 32
+```
+
+### 4. Apple Silicon Catalyst-Metal
 
 ```bash
 # Build server & unit test with Metal backend:

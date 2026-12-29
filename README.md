@@ -1,10 +1,11 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Annul (`Kith-Precision-Services/annul`)
 
-**Annul** is a clean-room, Apache-2.0 C++20 / Catalyst-AQL / Catalyst-CUDA / Catalyst-Metal / HIP / MLX
-inference and continuous-batching serving runtime by Kith Precision Services, verified live on
-**AMD Strix Halo (`gfx1151`, direct `/dev/kfd` Catalyst-AQL with zero ROCm/HIP/HSA host linkage)**,
-**NVIDIA Ampere RTX 3090 (`sm_86`, direct `libcuda.so.1` Catalyst-CUDA with zero `libcudart`/`libcublas` linkage)**,
+**Annul** is a clean-room, Apache-2.0 C++20 / Catalyst-AQL / Catalyst-ZE / Catalyst-CUDA / Catalyst-Metal / HIP / MLX
+inference and continuous-batching serving runtime by Kith Precision Services, verified live across
+**AMD Strix Halo (`gfx1151`) & Radeon AI PRO R9700 (`gfx1201`)** (direct `/dev/kfd` Catalyst-AQL with zero ROCm/HIP/HSA host linkage),
+**Intel Arc Pro B70 (`bmg-g31`, direct Level Zero Catalyst-ZE)**,
+**NVIDIA Ampere (`sm_86`, single-card and 8-card PP8, direct `libcuda.so.1` Catalyst-CUDA with zero `libcudart`/`libcublas` linkage)**,
 and **Apple Silicon (`arm64`, direct `Metal.framework` Catalyst-Metal with zero Xcode/llama/ggml/MLX linkage)**.
 
 **Tetractys Nano / Gemma 4 E2B:** [Build and run `annul_nano_serve`](docs/design/gemma4-multimodal/SPEC.md)
@@ -15,6 +16,8 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 
 ## Supported Model Families
 
+- **`Muse Glimmer 1.5` (`30B` FITQ2-v2 + DFlash-2 + Optional Loop Sidecar & Vision)** (`annul_muse_serve`):
+  52-layer hybrid SWA-2048 + Full-Attention NoPE (`32Q:2KV` 16:1 GQA with sigmoid gate, native `1M` elastic BlendQ `swa-f16,full-k=tq8` KV) with lossless GPU-resident **DFlash-2** Coupled Gumbel-Max tree verification (`per-slot sampling` across heterogeneous temperatures, `304 B` cross-backend GPU `seed_spine` per-slot Suffix Automaton + tool-trie seeding, dense `32 <-> 16` `--dflash-tree-nodes auto` hysteresis), resumable `--prefill-layer-groups 8` yielding + `ReadShareLedger`, `--thinking-answer-room`, and zero-spill kernels across Intel Xe2 (`bmg-g31`, `241/241` 0-spill), AMD RDNA 4 (`gfx1201`, `399/399` 0-spill), AMD Strix Halo (`gfx1151`, `406/406` 0-spill), NVIDIA Ampere (`sm_86`, single-GPU and 8-card PP8), and Apple Silicon Metal.
 - **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_serve`, `annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
   24-physical / 48-looped (`Inkling 2 Mini`) and 48-layer ragged-MoE `326.81B / 18.85B` active
   (`Inkling 2 Small Lean v2`, `10,053` `IQ2_XXS`/`IQ2_S` experts, SOA `fdot2`/WMMA MoE) hybrid
@@ -60,6 +63,9 @@ for text, image and audio inputs, decision scoring and multimodal chat.
     rollback, supervisor, and 2-process tape tests.
 
 > **Benchmarks & Silicon Witness:**
+> - **`Muse Glimmer 1.5` (`30B` FITQ2-v2 + DFlash-2) across Intel Arc Pro B70 (`bmg-g31`), AMD R9700 (`gfx1201`), AMD Strix Halo (`gfx1151`), 8× NVIDIA RTX 3060 Ti PP8 (`sm_86`), and Apple Silicon (`annul@7e9e5f7`):**
+>   [`docs/MUSE-GLIMMER-15-BENCHMARKS.md`](docs/MUSE-GLIMMER-15-BENCHMARKS.md)
+>   (Wave 6 / 6.1: `0`-spill across `bmg-g31` `241/241`, `gfx1201` `399/399`, `gfx1151` `406/406`; unified mixed-temperature waves **`+87%`** agg throughput; Intel Arc Pro B70 **`204–207 tok/s`** code / `563.5` C16; AMD R9700 **`180–205 tok/s`** code / `176.9` tool; 8× RTX 3060 Ti PP8 @ `125 W`/card **`120.8/129.6 tok/s`** solo, **`661.0 agg`** @ `C=16` (`121.9 ms` ITL), **`831.8 agg`** @ `C=48` (`20.42` med / `20.20` min per slot); Strix Halo `83–92 tok/s` code + `1M` ctx + Vision).
 > - **`Mistral 5 Nano` (`NemoChonk` 95B-A7B MXFP4 + MTP) on AMD Strix Halo Catalyst-AQL (`gfx1151`, 128 GB UMA):**
 >   [`docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md`](docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md)
 >   (`0` spills, zero ROCm/HIP/HSA linkage, native `INT8` WMMA + `v_perm_b32` MXFP4 + Shortcut MoE dual-stream AQL: **`964–1,003 tok/s`** `pp512`, **`945–986 tok/s`** `pp2048`, **`33.5–33.8 tok/s`** `M=1` plain, **`36.1–36.8 tok/s`** `tg64` MTP-1/2, **`41–49 tok/s`** coding MTP-3, `max_diff = 1.01e-06` prefill/decode parity).
