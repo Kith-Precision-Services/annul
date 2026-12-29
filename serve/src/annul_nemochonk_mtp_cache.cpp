@@ -476,10 +476,14 @@ int main(int argc, char** argv) {
         std::cerr << err << "\n";
         return 1;
       }
+      const int64_t turn_end = std::min<int64_t>(
+          static_cast<int64_t>(r.ids.size()),
+          static_cast<int64_t>(cap.p0) + static_cast<int64_t>(cap.n_pos) + 1);
       if (ri > 0) df_rows_meta << ",";
       df_rows_meta << "{\"file\":\"" << fname << "\",\"p0\":" << cap.p0
                    << ",\"n_pos\":" << cap.n_pos
                    << ",\"tap_start\":" << cap.tap_start
+                   << ",\"turns\":[{\"start\":" << cap.p0 << ",\"end\":" << turn_end << "}]"
                    << ",\"walk\":";
       write_json_str(df_rows_meta, r.prompt_id);
       df_rows_meta << ",\"split\":";
