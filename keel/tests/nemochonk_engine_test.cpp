@@ -6871,7 +6871,7 @@ int main() {
       assert(eng_ad.load_dflash2_dir(dir_sel, err));
 
       const int32_t R = eng_ad.dflash2_config().selector_rank;
-      const int32_t Ksyn = 16;
+      const int32_t Ksyn = 32;  // matches real Nano selector_top_k=32
       const int32_t Dsyn = 15;
       auto make_synth_cand = [&](const std::vector<float>& row_logits) {
         NemoChonkAqlEngine::DFlash2SelectorCandidates sc{};
@@ -6894,6 +6894,7 @@ int main() {
       const auto cfg_aql = muse_tree::adaptive_tree_config_for_backend(
           muse_tree::AdaptiveTreeProfile::CatalystAql, 512, 10, 0.0f);
       assert(std::fabs(cfg_metal.fixed_cost_experts - 94.0f) < 1e-4f);
+      assert(std::fabs(cfg_aql.fixed_cost_experts - 130.0f) < 1e-4f);
       assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 3.0, false) == 8);
       assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 4.49, false) == 8);
       assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 4.5, false) == 16);

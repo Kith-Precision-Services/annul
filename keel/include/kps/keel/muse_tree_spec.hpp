@@ -676,7 +676,7 @@ struct AdaptiveTreeConfig {
     cfg.min_nodes = 4;
     cfg.base_max_nodes = 16;
     cfg.burst_max_nodes = 16;
-    cfg.fixed_cost_experts = 75.0f * scale;
+    cfg.fixed_cost_experts = 130.0f * scale;
     cfg.tile_jump_experts = 0.0f;
     cfg.min_burst_nodes = 16;
   }
