@@ -22,6 +22,7 @@
 #include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/page_match.hpp"
 #include "kps/serve/read_share_ledger.hpp"
+#include "kps/serve/thinking_answer_room.hpp"
 #include "kps/serve/tool_name_trie.hpp"
 #include "kps/serve/rendered_prompt.hpp"
 
@@ -2372,14 +2373,7 @@ inline bool should_bypass_spec_for_tc(TcState tc) noexcept {
          tc == TcState::InToolName;
 }
 
-[[nodiscard]] inline int32_t effective_thinking_answer_room(
-    int32_t req_room,
-    int32_t srv_room,
-    int32_t max_tokens) noexcept {
-  const int32_t cfg = (req_room >= 0) ? req_room : srv_room;
-  if (cfg <= 0 || max_tokens <= 2) return 0;
-  return std::min<int32_t>(cfg, max_tokens / 2);
-}
+using kps::serve::effective_thinking_answer_room;
 
 inline bool can_admit_active(
     int32_t active_now,

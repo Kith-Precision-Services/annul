@@ -1507,6 +1507,7 @@ class MuseGlimmerEngine {
       rcfg.kprof = true;
       rcfg.spin_timeout_us = 1000000u;  // never sleep while a kernel is timed: the 50 us naps showed up as kernel time
     }
+    rcfg.prefer_noncoherent_apu = true;  // Opt-in MTYPE_NC (GL2 + 32 MiB MALL) on APUs; ANNUL_APU_COHERENCY=legacy|ext overrides
     rcfg.device_ordinal = static_cast<uint32_t>(std::max(0, opts_.device_ordinal));
     rcfg.queue_ring_packets = 4096u;
     rcfg.max_wait_total_ms = 180000u;

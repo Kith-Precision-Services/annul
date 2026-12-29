@@ -1929,5 +1929,73 @@ int main() {
     assert(E::compute_cuda_graph_cache_cap(true, 128ull << 30) == 256u);
     std::printf("[PASS] stale single-slot graph purge predicate and <=16 GiB CUDA graph cache cap\n");
   }
+  {
+    // Wave 2: shared kps::serve::effective_thinking_answer_room + CLI/request parsing + forced to=self->to=user closure
+    assert(kps::serve::effective_thinking_answer_room(-1, 0, 512) == 0);
+    assert(kps::serve::effective_thinking_answer_room(-1, 256, 2) == 0);
+    assert(kps::serve::effective_thinking_answer_room(-1, 256, 400) == 200);
+    assert(kps::serve::effective_thinking_answer_room(-1, 256, 1024) == 256);
+    assert(kps::serve::effective_thinking_answer_room(0, 256, 1024) == 0);
+    assert(kps::serve::effective_thinking_answer_room(128, 256, 1024) == 128);
+
+    CliOptions cli{};
+    std::string cli_err;
+    char a0[] = "annul_muse_serve";
+    char am[] = "--model";
+    char mv[] = "dummy";
+    char a1[] = "--thinking-answer-room";
+    char a2[] = "256";
+    char* argv_ok[] = {a0, am, mv, a1, a2};
+    assert(parse_cli(5, argv_ok, cli, cli_err) && cli.thinking_answer_room == 256);
+
+    char a_bad[] = "70000";
+    char* argv_bad[] = {a0, am, mv, a1, a_bad};
+    assert(!parse_cli(5, argv_bad, cli, cli_err));
+
+    const auto r_top = parse_openai_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"thinking_answer_room":128})", cli);
+    assert(r_top.thinking_answer_room == 128);
+    const auto r_kw = parse_openai_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"chat_template_kwargs":{"thinking_answer_room":64}})", cli);
+    assert(r_kw.thinking_answer_room == 64);
+    const auto r_off = parse_openai_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"thinking_answer_room":0})", cli);
+    assert(r_off.thinking_answer_room == 0);
+
+    // Forced channel closure from to=self -> <|eom|><|start|>assistant to=user<|message|>
+    // must flush buffered kGuard reasoning without leaking <|eom|>, keep reasoning_tokens exact,
+    // honor exclude_reasoning, and deliver non-empty answer content.
+    MuseStreamChannelParser p;
+    std::string reasoning_acc, content_acc;
+    auto feed_and_acc = [&](std::string_view chunk) {
+      const auto d = p.feed(chunk);
+      reasoning_acc += d.reasoning;
+      content_acc += d.content;
+    };
+    feed_and_acc("<|start|>assistant to=self<|message|>");
+    assert(p.in_self_body());
+    feed_and_acc("4");
+    feed_and_acc(" + ");
+    feed_and_acc("4");
+    assert(p.in_self_body());
+    // Inject forced close sequence
+    feed_and_acc("<|eom|>");
+    assert(!p.in_self_body());
+    feed_and_acc("<|start|>");
+    feed_and_acc("assistant");
+    feed_and_acc(" to=user");
+    feed_and_acc("<|message|>");
+    assert(!p.in_self_body());
+    feed_and_acc("The answer is 8.");
+    const auto fin = p.finish(false);
+    reasoning_acc += fin.reasoning;
+    content_acc += fin.content;
+    assert(reasoning_acc == "4 + 4");
+    assert(content_acc == "The answer is 8.");
+    assert(content_acc.find("<|eom|>") == std::string::npos);
+    assert(content_acc.find("<|message|>") == std::string::npos);
+    assert(p.reasoning_tokens() == 3);
+    std::printf("[PASS] Wave 2 shared thinking-answer-room math, CLI/JSON parsing, and forced to=self->to=user closure\n");
+  }
   return kps::keel::muse_test::all_tests_ran();
 }
