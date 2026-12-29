@@ -5088,7 +5088,9 @@ int main() {
   // d2t Sliced Draft Vocab, Sparse min_p, Layer-Group Tap Capture, SWA Wrap,
   // Lossless Verify+Rollback AR Parity, and Checkpoint/Reset Sync Invariants.
   // -------------------------------------------------------------------------
-  run_isolated([]() {
+  {
+    const char* df2_hsaco_env = std::getenv("ANNUL_NEMOCHONK_TEST_HSACO");
+    if (!df2_hsaco_env || !*df2_hsaco_env) df2_hsaco_env = std::getenv("ANNUL_NEMOCHONK_HSACO");
     auto f32_to_bf16_bits = [](float x) -> uint16_t {
       uint32_t u = 0;
       std::memcpy(&u, &x, 4);
@@ -5440,11 +5442,10 @@ int main() {
     }
 
     // 1. Exact CPU-vs-Engine numerical parity on 5-layer DFlash-2 (full vocab + SWA wrap-around!)
-    {
+    run_isolated([&]() {
       NemoChonkAqlEngine eng;
       std::string err;
-      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16,
-                                      std::getenv("ANNUL_NEMOCHONK_HSACO"));
+      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
       assert(eng.init(opts, err));
       assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
       assert(eng.load_dflash2_dir(dir_1tap, err));
@@ -5507,10 +5508,10 @@ int main() {
         }
       }
       std::printf("[PASS] DFlash-2 5L SWA parity (full vocab, ctx=20>W=16, max_diff=%.2e, min_p exact)!\n", worst_diff);
-    }
+    });
 
     // 2. d2t Sliced Draft Vocab (128 hot tokens) CPU-vs-Engine Parity + min_p
-    {
+    run_isolated([&]() {
       std::vector<int32_t> d2t(128);
       for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = (i * 2 + 1) % 256;
       std::vector<float> sub_head_f32(128u * 128u, 0.0f);
@@ -5521,8 +5522,7 @@ int main() {
       }
       NemoChonkAqlEngine eng;
       std::string err;
-      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16,
-                                      std::getenv("ANNUL_NEMOCHONK_HSACO"));
+      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
       opts.mtp_draft_vocab_ids = d2t;
       assert(eng.init(opts, err));
       assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
@@ -5569,14 +5569,13 @@ int main() {
         assert(d2t[static_cast<size_t>(mr.best_id)] == mp_toks[&mr - mp_rows.data()]);
       }
       std::printf("[PASS] DFlash-2 5L d2t-128 sliced draft head parity (max_diff=%.2e, min_p remapped exact)!\n", worst_d2t);
-    }
+    });
 
     // 3. Multi-Tap (taps=[0,1]) End-to-End Lossless Speculative Verify+Rollback AR Parity + Layer-Group Tap Capture + Checkpoint Sync
-    {
+    run_isolated([&]() {
       NemoChonkAqlEngine eng;
       std::string err;
-      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16,
-                                      std::getenv("ANNUL_NEMOCHONK_HSACO"));
+      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
       assert(eng.init(opts, err));
       assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
       assert(eng.load_dflash2_dir(dir_2tap, err));
@@ -5673,10 +5672,10 @@ int main() {
       assert(grp_diff < 1e-4f);
       std::printf("[PASS] DFlash-2 5L multi-tap ([0,1]) lossless AR parity (14/14 bit-exact across SWA wrap) + layer-group tap parity (diff=%.2e) + checkpoint safety!\n",
                   grp_diff);
-    }
+    });
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_root, ec);
-  });
+  }
   return 0;
 }
