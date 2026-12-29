@@ -341,7 +341,7 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_radix(
   }
 }
 
-#if !defined(__CUDACC__) && !ANNUL_AMD_GFX12
+#if !defined(__CUDACC__)
 // Ordered uint32_t key matching kps::keel::lm_head_sl::float_to_ordered_u32:
 // maps NaN/Inf to 0u strictly below all finite floats; strictly monotone across finite FP32.
 __device__ __forceinline__ uint32_t muse_sl_float_to_ordered_u32(float v) noexcept {
