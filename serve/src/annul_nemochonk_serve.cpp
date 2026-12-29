@@ -5091,12 +5091,16 @@ class NanoScheduler {
             ? rem_gen
             : (thinking_steps_until_forced_close(s) - 2);
     const bool is_auto_tree = opts_.dflash_tree_auto();
-    const auto adaptive_cfg = is_auto_tree
-                                  ? engine_.adaptive_dflash2_tree_config(
-                                        static_cast<float>(opts_.dflash_tree_min_prob))
-                                  : kps::keel::muse_tree::AdaptiveTreeConfig{};
-    const int32_t tree_budget_cap =
-        is_auto_tree ? adaptive_cfg.burst_max_nodes : opts_.dflash_tree_nodes;
+    auto adaptive_cfg = is_auto_tree
+                            ? engine_.adaptive_dflash2_tree_config(
+                                  static_cast<float>(opts_.dflash_tree_min_prob))
+                            : kps::keel::muse_tree::AdaptiveTreeConfig{};
+    int32_t tree_budget_cap = opts_.dflash_tree_nodes;
+    if (is_auto_tree) {
+      tree_budget_cap = kps::keel::muse_tree::adaptive_tree_draft_budget(
+          adaptive_cfg, s.df_al_ema, s.post_think_burst);
+      adaptive_cfg.burst_max_nodes = std::min(adaptive_cfg.burst_max_nodes, tree_budget_cap);
+    }
     const int32_t max_nodes = std::min({
         tree_budget_cap,
         kps::keel::NemoChonkAqlEngine::kMaxTreeNodes,

@@ -6893,6 +6893,14 @@ int main() {
           muse_tree::AdaptiveTreeProfile::CatalystMetal, 512, 10, 0.0f);
       const auto cfg_aql = muse_tree::adaptive_tree_config_for_backend(
           muse_tree::AdaptiveTreeProfile::CatalystAql, 512, 10, 0.0f);
+      assert(std::fabs(cfg_metal.fixed_cost_experts - 94.0f) < 1e-4f);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 3.0, false) == 8);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 4.49, false) == 8);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 4.5, false) == 16);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_metal, 3.0, true) == 16);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_aql, 3.9, false) == 12);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_aql, 4.0, false) == 16);
+      assert(muse_tree::adaptive_tree_draft_budget(cfg_aql, 3.0, true) == 16);
 
       // (1) High-entropy uniform distribution -> early prune on both Metal (M=3) and AQL (M=4)
       std::vector<float> flat_lg(static_cast<size_t>(Ksyn), 0.0f);

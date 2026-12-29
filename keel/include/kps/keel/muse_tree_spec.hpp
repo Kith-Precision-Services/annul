@@ -669,7 +669,7 @@ struct AdaptiveTreeConfig {
     cfg.min_nodes = 3;
     cfg.base_max_nodes = 8;
     cfg.burst_max_nodes = 16;
-    cfg.fixed_cost_experts = 85.0f * scale;
+    cfg.fixed_cost_experts = 94.0f * scale;
     cfg.tile_jump_experts = 24.0f * scale;
     cfg.min_burst_nodes = 11;
   } else if (profile == AdaptiveTreeProfile::CatalystAql) {
@@ -681,6 +681,25 @@ struct AdaptiveTreeConfig {
     cfg.min_burst_nodes = 16;
   }
   return cfg;
+}
+
+// Adaptive DFlash-2 draft horizon (tree budget cap) gated by recent accepted-length EMA.
+// On Catalyst-Metal (base=8, burst=16), keeps DFlash-2 drafting inside the 4.0 ms m8 AMX
+// tile (n_draft=7, M_df=8) when df_al_ema < 4.5, expanding to m16 (n_draft=15) only during
+// high-confidence streaks where 8->16 bursts pay off. On Catalyst-AQL, drafts 11 tokens
+// below df_al_ema=4.0 and 15 tokens at >=4.0.
+[[nodiscard]] inline int32_t adaptive_tree_draft_budget(
+    const AdaptiveTreeConfig& cfg,
+    double df_al_ema,
+    bool post_think_burst = false) noexcept {
+  if (cfg.profile == AdaptiveTreeProfile::CatalystMetal &&
+      cfg.base_max_nodes < cfg.burst_max_nodes) {
+    return (post_think_burst || df_al_ema >= 4.5) ? cfg.burst_max_nodes : cfg.base_max_nodes;
+  }
+  if (cfg.profile == AdaptiveTreeProfile::CatalystAql && cfg.burst_max_nodes > 12) {
+    return (post_think_burst || df_al_ema >= 4.0) ? cfg.burst_max_nodes : 12;
+  }
+  return cfg.burst_max_nodes;
 }
 
 struct MuseTreeBuildParams {
