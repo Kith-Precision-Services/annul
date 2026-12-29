@@ -5378,6 +5378,8 @@ class MuseGlimmerEngine {
     uint64_t gumbel_seed = 0;
     bool has_sampling = false;
     muse_tree::MuseTreeVerifySampling sampling{};
+    int32_t seed_spine_len = 0;
+    int32_t seed_spine_toks[muse_tree::kMuseMaxDFlashDraftSteps]{};
   };
 
   struct DFlash2TreeStepResult {
@@ -22766,16 +22768,19 @@ class MuseGlimmerEngine {
             static_cast<size_t>(C_tr + 1) * sizeof(muse_tree::MuseTreeVerifySampling);
         std::vector<DFlash2TreeBatchReq> reqs_local(static_cast<size_t>(C_tr));
         for (int32_t b = 0; b < C_tr; ++b) {
-          reqs_local[static_cast<size_t>(b)] = DFlash2TreeBatchReq{
+          auto& dst = reqs_local[static_cast<size_t>(b)];
+          dst = DFlash2TreeBatchReq{
               rw[b].slot_id, rw[b].anchor_tok, rw[b].max_nodes, rw[b].max_accept, rw[b].gumbel_seed};
           if (has_per_stream_sv) {
-            reqs_local[static_cast<size_t>(b)].has_sampling = true;
+            dst.has_sampling = true;
             std::memcpy(
-                &reqs_local[static_cast<size_t>(b)].sampling,
+                &dst.sampling,
                 base + c->tree_sampling_off +
                     static_cast<size_t>(b + 1) * sizeof(muse_tree::MuseTreeVerifySampling),
                 sizeof(muse_tree::MuseTreeVerifySampling));
           }
+          dst.seed_spine_len = rw[b].seed_spine_len;
+          std::copy_n(rw[b].seed_spine_toks, muse_tree::kMuseMaxDFlashDraftSteps, dst.seed_spine_toks);
         }
         const float* emb_all = reinterpret_cast<const float*>(base + c->draft_emb_off);
         const float* mask_emb = emb_all + static_cast<size_t>(C_tr) * static_cast<size_t>(arch_.dim);
@@ -30768,6 +30773,8 @@ class MuseGlimmerEngine {
       batch_tids.push_back(r.anchor_tok);
       req_wire[b] = muse_pp::PpTreeBatchReqWire{
           r.slot_id, r.anchor_tok, (C == 1 && pp_lone_nodes_ > 0) ? std::min(r.max_nodes, pp_lone_nodes_) : r.max_nodes, r.max_accept, r.gumbel_seed};
+      req_wire[b].seed_spine_len = r.seed_spine_len;
+      std::copy_n(r.seed_spine_toks, muse_tree::kMuseMaxDFlashDraftSteps, req_wire[b].seed_spine_toks);
     }
     if (need_mask_emb) batch_tids.push_back(pp_df_cfg_.mask_token_id);
     // Batch all C anchor (+ optional mask) embedding lookups into a single Stage 0 RPC.
@@ -31754,6 +31761,8 @@ class MuseGlimmerEngine {
           const auto& r = ch.cur_reqs[static_cast<size_t>(b)];
           req_wire[b] = muse_pp::PpTreeBatchReqWire{
               r.slot_id, r.anchor_tok, r.max_nodes, r.max_accept, r.gumbel_seed};
+          req_wire[b].seed_spine_len = r.seed_spine_len;
+          std::copy_n(r.seed_spine_toks, muse_tree::kMuseMaxDFlashDraftSteps, req_wire[b].seed_spine_toks);
         }
         float* emb_dst = reinterpret_cast<float*>(tbase + tc->draft_emb_off);
         std::copy_n(ch.next_anchor_embeds.data(),
@@ -32503,6 +32512,10 @@ class MuseGlimmerEngine {
       ba.lt_tau = 1.0f;
       ba.spine_max_depth = opts_.tree_spine_depth;
       ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
+      ba.seed_spine_len = std::clamp<int32_t>(r.seed_spine_len, 0, muse_tree::kMuseMaxDFlashDraftSteps);
+      for (int32_t si = 0; si < ba.seed_spine_len; ++si) {
+        ba.seed_spine_toks[si] = r.seed_spine_toks[si];
+      }
     }
     // Compute runtime_n_splits identically to run_forward_aql and upload BEFORE Stage 1.
     const int32_t st1_n_splits = compute_tree_verify_n_splits(total_M, max_seq_len);
@@ -33208,6 +33221,10 @@ class MuseGlimmerEngine {
       ba.lt_tau = ss_lt_ready_ ? ss_lt_tau_ : 1.0f;
       ba.spine_max_depth = opts_.tree_spine_depth;
       ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
+      ba.seed_spine_len = std::clamp<int32_t>(r.seed_spine_len, 0, muse_tree::kMuseMaxDFlashDraftSteps);
+      for (int32_t si = 0; si < ba.seed_spine_len; ++si) {
+        ba.seed_spine_toks[si] = r.seed_spine_toks[si];
+      }
     }
     if (!gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
                  build_args.size() * sizeof(muse_tree::MuseDFlash2TreeBuildArgs), err)) {

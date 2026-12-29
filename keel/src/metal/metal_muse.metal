@@ -10860,8 +10860,12 @@ struct MuseDFlash2TreeBuildArgsMetal {
   float                lt_tau;
   int                  spine_max_depth;
   float                spine_min_cum_logp;
+  int                  seed_spine_len;
+  int                  seed_spine_toks[15];
 };
-static_assert(sizeof(MuseDFlash2TreeBuildArgsMetal) == 240u, "MuseDFlash2TreeBuildArgsMetal ABI mismatch");
+static_assert(sizeof(MuseDFlash2TreeBuildArgsMetal) == 304u, "MuseDFlash2TreeBuildArgsMetal ABI mismatch");
+static_assert(__builtin_offsetof(MuseDFlash2TreeBuildArgsMetal, seed_spine_len) == 240u, "seed_spine_len offset mismatch");
+static_assert(__builtin_offsetof(MuseDFlash2TreeBuildArgsMetal, seed_spine_toks) == 244u, "seed_spine_toks offset mismatch");
 
 struct MuseDFlash2BuildTreePtrArgs {
   device const MuseDFlash2TreeBuildArgsMetal* args;
@@ -10902,6 +10906,7 @@ kernel void k_muse_dflash2_build_tree(
   threadgroup int    s_done;
   threadgroup int    s_spine_rem;
   threadgroup int    s_spine_idx;
+  threadgroup int    s_seed_len;
 
   device const MuseDFlash2TreeBuildArgsMetal& a = ptr_a.args[tgid.x];
   const int max_nodes = clamp(a.max_nodes, 1, 64);
@@ -10926,15 +10931,30 @@ kernel void k_muse_dflash2_build_tree(
     s_node_depth[0] = 0;
     s_node_cum[0] = 0.0f;
     s_node_mask[0] = 1ul;
-    s_n_nodes = 1;
+    const int half_cap = (max_nodes >= 16) ? 10 : (max_nodes / 2);
+    const int max_seed_cap = min(15, min(max_depth, max(0, min(max_nodes - 1, half_cap))));
+    const int req_seed = clamp(a.seed_spine_len, 0, max_seed_cap);
+    int seed_len = 0;
+    for (int u = 1; u <= req_seed; ++u) {
+      const int tok = a.seed_spine_toks[u - 1];
+      if (tok < 0 || tok >= a.vocab_size) break;
+      s_node_tok[u] = tok;
+      s_node_parent[u] = u - 1;
+      s_node_depth[u] = u;
+      s_node_cum[u] = -0.05f * float(u);
+      s_node_mask[u] = s_node_mask[u - 1] | (1ul << ulong(u));
+      seed_len = u;
+    }
+    s_seed_len = seed_len;
+    s_n_nodes = 1 + seed_len;
     s_pool_cnt = 0;
     s_exp_u = 0;
-    const bool use_spine = ((a.write_scalars & 2) != 0) && (a.spine_max_depth >= 0);
+    const bool use_spine = (seed_len == 0) && ((a.write_scalars & 2) != 0) && (a.spine_max_depth >= 0);
     int sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
     if (a.spine_max_depth > 0 && a.spine_max_depth < sp_want) sp_want = a.spine_max_depth;
     s_spine_rem = use_spine ? min(sp_want, max_nodes - 1) : 0;
     s_spine_idx = -1;
-    s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
+    s_done = (s_n_nodes >= max_nodes || max_depth <= 0) ? 1 : 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -11088,10 +11108,12 @@ kernel void k_muse_dflash2_build_tree(
           int best_edge_pool = -1;
           float best_edge_lp = neg_inf;
           int best_edge_tok = 0;
+          const int skip_tok = (parent_u < s_seed_len) ? s_node_tok[parent_u + 1] : -1;
           for (int i = 0; i < u_cnt; ++i) {
             if ((keep_mask & (1u << uint(i))) == 0u) continue;
             const float lp = s_edge_lp[i];
             const int tok = s_edge_tok[i];
+            if (parent_u < s_seed_len && tok == skip_tok) continue;
             const float cum = base_cum + lp;
             int placed = -1;
             if (s_pool_cnt < kPoolCap) {
@@ -11140,6 +11162,14 @@ kernel void k_muse_dflash2_build_tree(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     } else if (tid == 0u) {
       s_spine_idx = -1;
+    }
+
+    if (parent_u < s_seed_len) {
+      if (tid == 0u) {
+        s_exp_u = parent_u + 1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      continue;
     }
 
     const int pc = s_pool_cnt;

@@ -2201,5 +2201,134 @@ int main() {
     assert(w_legacy_split.n_tree == 1u && w_legacy_split.n_plain == 2u);
     std::printf("[PASS] Wave 6 P0-B heterogeneous Coupled Gumbel-Max wave planning (unified T=0.0 + T=0.7 + T=1.0, strict legacy/SoloSpec)\n");
   }
+  {
+    // Wave 6 P1: --dflash-tree-nodes auto / --dflash-sam-hybrid CLI, Dense 32<->16 hysteresis,
+    // and MuseToolConstraint::propose_forced_prefix in InHeader + InAtemName.
+    {
+      CliOptions o{};
+      std::string e;
+      const char* argv[] = {"annul_muse_serve", "--self-test", "--dflash-tree-nodes", "auto", "--no-dflash-sam-hybrid"};
+      assert(parse_cli(5, const_cast<char**>(argv), o, e));
+      assert(o.dflash_tree_auto() && o.dflash_tree_max_nodes() == 32 && !o.dflash_sam_hybrid);
+    }
+    {
+      CliOptions o{};
+      std::string e;
+      const char* argv[] = {"annul_muse_serve", "--self-test", "--assistant", "a",
+                            "--dflash-tree-nodes", "auto", "--dflash-resume-sampled", "--dflash-sam-hybrid"};
+      assert(parse_cli(8, const_cast<char**>(argv), o, e));
+      assert(o.dflash_tree_auto() && o.dflash_sam_hybrid && o.dflash_resume_sampled);
+    }
+    {
+      CliOptions o{};
+      std::string e;
+      const char* argv[] = {"annul_muse_serve", "--self-test", "--dflash-tree-nodes", "16"};
+      assert(parse_cli(4, const_cast<char**>(argv), o, e));
+      assert(!o.dflash_tree_auto() && o.dflash_tree_nodes == 16 && o.dflash_tree_max_nodes() == 16 && o.dflash_sam_hybrid);
+    }
+    for (const char* bad : {"1", "-1", "65", "bogus"}) {
+      CliOptions o{};
+      std::string e;
+      const char* argv[] = {"annul_muse_serve", "--self-test", "--dflash-tree-nodes", bad};
+      assert(!parse_cli(4, const_cast<char**>(argv), o, e));
+    }
+
+    // Dense 30B 2-bucket (32 <-> 16) hysteresis transitions & deadband (strictly {16, 32}).
+    {
+      DenseTreeHysteresisState hs{};
+      assert(hs.select_nodes(1024, false) == 32);
+      // Deadband [3.2, 3.8): EMA=3.5 keeps 32.
+      hs.df_al_ema = 3.5;
+      assert(hs.select_nodes(1024, false) == 32);
+      // Drop below 3.2 -> downshift 32 -> 16.
+      hs.df_al_ema = 3.1;
+      assert(hs.select_nodes(1024, false) == 16);
+      // Deadband [3.2, 3.8): EMA=3.5 stays 16 (no oscillation).
+      hs.df_al_ema = 3.5;
+      assert(hs.select_nodes(1024, false) == 16);
+      // Rise >= 3.8 with pos < 65536 -> upshift 16 -> 32.
+      hs.df_al_ema = 3.85;
+      assert(hs.select_nodes(1024, false) == 32);
+      // Long context pos >= 65536 ALWAYS selects 16 even with high EMA and structured transition.
+      hs.df_al_ema = 6.0;
+      assert(hs.select_nodes(65536, true) == 16);
+      assert(hs.select_nodes(70000, false) == 16);
+      // Short context, downshifted in to=self (ema=2.5), then transition into to=user/tool -> immediate upshift 16 -> 32.
+      hs.df_al_ema = 2.5;
+      assert(hs.select_nodes(4096, false) == 16);
+      assert(hs.select_nodes(4096, true) == 32);
+      // Next step still in structured stays 32 without oscillating.
+      assert(hs.select_nodes(4100, true) == 32);
+      // Observe low acceptance steps drives EMA below 3.2 and cleanly downshifts to 16.
+      for (int i = 0; i < 6; ++i) hs.observe_step(2);
+      assert(hs.df_al_ema < 3.2);
+      assert(hs.select_nodes(4120, true) == 16);
+      // Stays 16 on next step (no ping-pong while still in structured).
+      assert(hs.select_nodes(4122, true) == 16);
+    }
+
+    // MuseToolConstraint::propose_forced_prefix in State::InHeader and State::InAtemName.
+    {
+      const auto& tok = tokenizer();
+      const auto special = MuseSpecialTokens::resolve(tok, kps::keel::MuseGlimmerArchConfig{});
+      ParsedChatRequest req{};
+      req.tool_choice = ToolChoiceMode::Required;
+      req.offered_tool_names = {"get_weather_forecast"};
+      MuseToolConstraint tc{};
+      std::string terr;
+      assert(tc.init(tok, special, req, terr) && tc.active());
+
+      auto enc = [&](std::string_view s, bool parse_special) {
+        auto u64 = kps::keel::tokenize(tok, std::string(s), false, parse_special);
+        std::vector<int32_t> out;
+        out.reserve(u64.size());
+        for (auto id : u64) out.push_back(static_cast<int32_t>(id));
+        return out;
+      };
+
+      // At trie root (branching across " to=" and "to="), forced prefix is 0.
+      int32_t spine[15]{};
+      assert(tc.propose_forced_prefix(15, spine) == 0);
+
+      // Step " to=g" -> unique suffix "et_weather_forecast<|message|>" is forced!
+      const auto hdr_prefix = enc(" to=g", true);
+      for (int32_t id : hdr_prefix) assert(tc.take_drafted(id, tok));
+      const auto expected_rem = enc("et_weather_forecast<|message|>", true);
+      const int32_t n_hdr = tc.propose_forced_prefix(15, spine);
+      assert(n_hdr == std::min<int32_t>(15, static_cast<int32_t>(expected_rem.size())));
+      for (int32_t i = 0; i < n_hdr; ++i) assert(spine[i] == expected_rem[static_cast<size_t>(i)]);
+
+      // Feed entire forced remainder to transition into State::InBody -> propose_forced_prefix returns 0.
+      for (int32_t id : expected_rem) assert(tc.take_drafted(id, tok));
+      assert(tc.propose_forced_prefix(15, spine) == 0);
+
+      // Trigger <atem:invoke name -> State::InAtemName, step "=\"" -> unique tool name prefix is forced!
+      const auto trig = enc("<atem:invoke name", false);
+      for (int32_t id : trig) assert(tc.take_drafted(id, tok));
+      const auto eq_quote = enc("=\"", false);
+      for (int32_t id : eq_quote) assert(tc.take_drafted(id, tok));
+      const auto expected_name = enc("get_weather_forecast", false);
+      const int32_t n_atem = tc.propose_forced_prefix(15, spine);
+      assert(n_atem == std::min<int32_t>(15, static_cast<int32_t>(expected_name.size())));
+      for (int32_t i = 0; i < n_atem; ++i) assert(spine[i] == expected_name[static_cast<size_t>(i)]);
+    }
+
+    // Per-slot SuffixAutomaton isolation inside MuseJob (zero cross-tenant sharing).
+    {
+      ParsedChatRequest req{};
+      std::vector<int32_t> p1{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15};
+      std::vector<int32_t> p2{50, 51, 52, 53, 54, 55, 56, 57};
+      MuseJob j1("j1", 1, p1, req, MuseToolConstraint{}, false, false, /*dflash_sam_hybrid=*/true);
+      MuseJob j2("j2", 2, p2, req, MuseToolConstraint{}, false, false, /*dflash_sam_hybrid=*/true);
+      std::vector<int32_t> d1, d2;
+      int32_t ml1 = 0, ml2 = 0;
+      const int32_t n1 = j1.local_sam.propose_self_suffix(6, 10, 256, d1, &ml1);
+      assert(n1 == 10);
+      assert(ml1 == 6 && d1[0] == 16 && d1[1] == 17 && d1[2] == 18 && d1[3] == 19);
+      assert(j2.local_sam.propose_self_suffix(6, 10, 256, d2, &ml2) == 0);
+    }
+
+    std::printf("[PASS] Wave 6 P1: --dflash-tree-nodes auto, 32<->16 hysteresis, tool-trie forced spine, per-slot SAM\n");
+  }
   return kps::keel::muse_test::all_tests_ran();
 }

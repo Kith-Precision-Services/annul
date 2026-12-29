@@ -1370,7 +1370,7 @@ __kernel void k_muse_loop_scatter_rows(
 // ---------------------------------------------------------------------------
 // 5. GPU-Resident 64-Node Speculative Tree & DFlash-2 Batch Kernels
 //    Exact ABI match to muse_tree_spec.hpp (MuseTreeVerifyPlanDev = 1136 B,
-//    MuseDFlash2TreeBuildArgs = 240 B) and muse_aql_kernels.hpp.
+//    MuseDFlash2TreeBuildArgs = 304 B) and muse_aql_kernels.hpp.
 // ---------------------------------------------------------------------------
 
 #define ZE_MAX_TREE_NODES 64
@@ -1521,7 +1521,10 @@ typedef struct __attribute__((packed)) {
   float lt_tau;
   int spine_max_depth;
   float spine_min_cum_logp;
+  int seed_spine_len;
+  int seed_spine_toks[15];
 } ZeMuseDFlash2TreeBuildArgs;
+typedef char ze_muse_df_build_args_size_check[(sizeof(ZeMuseDFlash2TreeBuildArgs) == 304) ? 1 : -1];
 
 inline int ze_tree_should_filter_nucleus(float top_p, float min_p) {
   return (top_p > 0.0f && top_p < 0.9999f) || (min_p > 0.0f);
@@ -1848,7 +1851,7 @@ __kernel void k_muse_dflash2_build_tree(
   __local int      s_rd[16];
   __local int      s_rp[16];
   __local int      s_rx[16];
-  __local int      s_n_nodes, s_pool_cnt, s_exp_u, s_done, s_spine_rem, s_spine_idx;
+  __local int      s_n_nodes, s_pool_cnt, s_exp_u, s_done, s_spine_rem, s_spine_idx, s_seed_len;
 
   int tid = (int)get_local_id(0);
   int lane = tid & 15;
@@ -1877,13 +1880,29 @@ __kernel void k_muse_dflash2_build_tree(
   if (tid == 0) {
     s_node_tok[0] = a->anchor_tok; s_node_parent[0] = -1; s_node_depth[0] = 0;
     s_node_cum[0] = 0.0f; s_node_mask[0] = 1ul;
-    s_n_nodes = 1; s_pool_cnt = 0; s_exp_u = 0;
-    int use_spine = ((a->write_scalars & 2) != 0) && (a->spine_max_depth >= 0);
+    int half_cap = (max_nodes >= 16) ? 10 : (max_nodes / 2);
+    int max_seed_cap = min(max_depth, max(0, min(max_nodes - 1, half_cap)));
+    max_seed_cap = min(max_seed_cap, 15);
+    int req_seed = clamp(a->seed_spine_len, 0, max_seed_cap);
+    int seed_len = 0;
+    for (int u = 1; u <= req_seed; ++u) {
+      int tok = a->seed_spine_toks[u - 1];
+      if (tok < 0 || tok >= a->vocab_size) break;
+      s_node_tok[u] = tok;
+      s_node_parent[u] = u - 1;
+      s_node_depth[u] = u;
+      s_node_cum[u] = -0.05f * (float)u;
+      s_node_mask[u] = s_node_mask[u - 1] | (1ul << (uint)u);
+      seed_len = u;
+    }
+    s_seed_len = seed_len;
+    s_n_nodes = 1 + seed_len; s_pool_cnt = 0; s_exp_u = 0;
+    int use_spine = (seed_len == 0) && ((a->write_scalars & 2) != 0) && (a->spine_max_depth >= 0);
     int sp_want = (max_nodes >= 32) ? max_depth : (max_nodes / 2);
     if (a->spine_max_depth > 0 && a->spine_max_depth < sp_want) sp_want = a->spine_max_depth;
     s_spine_rem = use_spine ? min(sp_want, max_nodes - 1) : 0;
     s_spine_idx = -1;
-    s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
+    s_done = (s_n_nodes >= max_nodes || max_depth <= 0) ? 1 : 0;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -2010,9 +2029,12 @@ __kernel void k_muse_dflash2_build_tree(
           uint keep_mask = s_keep_mask;
           float base_cum = s_node_cum[parent_u];
           int best_ep = -1; float best_elp = -INFINITY; int best_et = 0;
+          int skip_tok = (parent_u < s_seed_len) ? s_node_tok[parent_u + 1] : -1;
           for (int i = 0; i < u_cnt; ++i) {
             if ((keep_mask & (1u << (uint)i)) == 0u) continue;
-            float lp = s_edge_lp[i]; int tok = s_edge_tok[i]; float cum = base_cum + lp;
+            float lp = s_edge_lp[i]; int tok = s_edge_tok[i];
+            if (parent_u < s_seed_len && tok == skip_tok) continue;
+            float cum = base_cum + lp;
             int placed = -1;
             if (s_pool_cnt < kPoolCap) {
               placed = s_pool_cnt++;
@@ -2048,6 +2070,14 @@ __kernel void k_muse_dflash2_build_tree(
       barrier(CLK_LOCAL_MEM_FENCE);
     } else if (tid == 0) {
       s_spine_idx = -1;
+    }
+
+    if (parent_u < s_seed_len) {
+      if (tid == 0) {
+        s_exp_u = parent_u + 1;
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      continue;
     }
 
     int pc = s_pool_cnt;

@@ -180,6 +180,18 @@ MUSE_TREE_HD int32_t muse_tree_initial_spine_rem(
   return (sp_want < max_nodes - 1) ? sp_want : (max_nodes - 1);
 }
 
+MUSE_TREE_HD int32_t muse_tree_max_seed_spine_len(
+    int32_t max_nodes,
+    int32_t max_depth) noexcept {
+  if (max_nodes <= 1 || max_depth <= 0) return 0;
+  // Reserve at least half the tree (or >= 5 backup nodes on V_b >= 16) for DFlash-2 branches.
+  const int32_t half_cap = (max_nodes >= 16) ? 10 : (max_nodes / 2);
+  int32_t cap = ((max_nodes - 1) < half_cap) ? (max_nodes - 1) : half_cap;
+  if (max_depth < cap) cap = max_depth;
+  if (kMuseMaxDFlashDraftSteps < cap) cap = kMuseMaxDFlashDraftSteps;
+  return (cap > 0) ? cap : 0;
+}
+
 MUSE_TREE_HD bool muse_tree_spine_gate_stops(
     float base_cum,
     float best_edge_lp,
@@ -496,11 +508,15 @@ struct MuseDFlash2TreeBuildArgs {
   float    lt_tau = 1.0f;    // LiteTree log_q temperature scale (<= 0 defaults to 1.0f)
   int32_t  spine_max_depth = 0;        // 0 = default heuristic, > 0 = cap sp_want, < 0 = disable spine
   float    spine_min_cum_logp = -1e30f; // <= -1e20f = disabled; else stop spine if base_cum + best_edge_lp < thresh
+  int32_t  seed_spine_len = 0;         // offset 240: 0 = off; 1..15 = pre-seeded spine [1..L]
+  int32_t  seed_spine_toks[kMuseMaxDFlashDraftSteps]{};  // offset 244..303: token IDs for depths 1..seed_spine_len
 };
-static_assert(sizeof(MuseDFlash2TreeBuildArgs) == 240u, "MuseDFlash2TreeBuildArgs ABI mismatch");
+static_assert(sizeof(MuseDFlash2TreeBuildArgs) == 304u, "MuseDFlash2TreeBuildArgs ABI mismatch");
 static_assert(offsetof(MuseDFlash2TreeBuildArgs, lt_tau) == 228u, "lt_tau offset mismatch");
 static_assert(offsetof(MuseDFlash2TreeBuildArgs, spine_max_depth) == 232u, "spine_max_depth offset mismatch");
 static_assert(offsetof(MuseDFlash2TreeBuildArgs, spine_min_cum_logp) == 236u, "spine_min_cum_logp offset mismatch");
+static_assert(offsetof(MuseDFlash2TreeBuildArgs, seed_spine_len) == 240u, "seed_spine_len offset mismatch");
+static_assert(offsetof(MuseDFlash2TreeBuildArgs, seed_spine_toks) == 244u, "seed_spine_toks offset mismatch");
 
 // ---------------------------------------------------------------------------
 // 4. Host 64-Node Tree Plan, Best-First Builder & Lossless Verifier
@@ -714,6 +730,9 @@ struct MuseTreeBuildParams {
   bool reserve_spine = false;
   int32_t spine_max_depth = 0;
   float spine_min_cum_logp = -1e30f;
+  int32_t seed_spine_len = 0;
+  std::array<int32_t, kMuseMaxDFlashDraftSteps> seed_spine_toks{};
+  int32_t vocab_size = 0;
   AdaptiveTreeConfig adaptive{};
 };
 
@@ -779,10 +798,28 @@ template <typename EdgeLogitFn>
   node_cum[0] = 0.0;
   node_path_prob[0] = 1.0;
 
+  const int32_t max_seed_cap = muse_tree_max_seed_spine_len(build_cap, max_depth);
+  const int32_t req_seed = std::clamp<int32_t>(params.seed_spine_len, 0, max_seed_cap);
+  int32_t seed_len = 0;
+  for (int32_t u = 1; u <= req_seed; ++u) {
+    const int32_t tok = params.seed_spine_toks[static_cast<size_t>(u - 1)];
+    if (tok < 0 || (params.vocab_size > 0 && tok >= params.vocab_size)) break;
+    out_plan.token_ids[static_cast<size_t>(u)] = tok;
+    out_plan.parent_idx[static_cast<size_t>(u)] = u - 1;
+    out_plan.depth[static_cast<size_t>(u)] = u;
+    out_plan.logical_pos[static_cast<size_t>(u)] = base_pos + u;
+    out_plan.ancestry_mask[static_cast<size_t>(u)] =
+        out_plan.ancestry_mask[static_cast<size_t>(u - 1)] | (1ull << static_cast<uint32_t>(u));
+    node_cum[static_cast<size_t>(u)] = static_cast<double>(-0.05f * static_cast<float>(u));
+    node_path_prob[static_cast<size_t>(u)] = 1.0;
+    seed_len = u;
+  }
+  out_plan.n_nodes = 1 + seed_len;
+
   std::vector<int32_t> uniq_toks;
   std::vector<float> uniq_base, cond_scores, edge_lps;
   std::vector<double> edge_log_probs;
-  int32_t spine_rem = use_adaptive_profile
+  int32_t spine_rem = (use_adaptive_profile || seed_len > 0)
                           ? 0
                           : muse_tree_initial_spine_rem(
                                 params.reserve_spine, build_cap, max_depth, params.spine_max_depth);
@@ -920,6 +957,10 @@ template <typename EdgeLogitFn>
     }
     for (size_t i = 0; i < U; ++i) {
       if (!keep[i]) continue;
+      if (parent_u < seed_len &&
+          uniq_toks[i] == out_plan.token_ids[static_cast<size_t>(parent_u + 1)]) {
+        continue;
+      }
       const double p_path = use_prob_prune
                                 ? (base_prob * std::exp(std::min(0.0, edge_log_probs[i])))
                                 : 0.0;
@@ -939,7 +980,11 @@ template <typename EdgeLogitFn>
     }
   };
 
-  expand_node(0);
+  if (out_plan.n_nodes < build_cap) {
+    for (int32_t pu = 0; pu <= seed_len; ++pu) {
+      expand_node(pu);
+    }
+  }
   while (out_plan.n_nodes < build_cap) {
     ExpansionCand top{};
     if (spine_rem > 0 && has_spine_cand) {
