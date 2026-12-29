@@ -273,6 +273,17 @@ int main(int argc, char** argv) {
           r.turns.push_back(t);
         }
       }
+      if (r.turns.empty()) {
+        const int32_t cap_end = r.p0 + r.n_pos;
+        int32_t cur = r.p0;
+        while (cur < cap_end) {
+          while (cur < cap_end && r.loss_mask[static_cast<size_t>(cur)] == 0u) ++cur;
+          if (cur >= cap_end) break;
+          const int32_t start = cur;
+          while (cur < cap_end && r.loss_mask[static_cast<size_t>(cur)] != 0u) ++cur;
+          r.turns.push_back(RowTurn{static_cast<int64_t>(start), static_cast<int64_t>(cur), false, 0});
+        }
+      }
       if (auto it = obj.find("walk"); it != obj.end() && it->second != "null") {
         r.walk = jw::string(it->second);
       } else if (auto pit = obj.find("prompt_id"); pit != obj.end() && pit->second != "null") {
