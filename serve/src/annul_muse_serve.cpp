@@ -4384,9 +4384,6 @@ struct MuseJob {
       prompt_index.reset(ptoks);
     }
     sam_hybrid_enabled = dflash_sam_hybrid;
-    if (dflash_sam_hybrid) {
-      local_sam.sync_history(history);
-    }
     parser.offer(req.tool_schemas);
     if (req.tool_choice == ToolChoiceMode::Named && !req.forced_tool_name.empty()) {
       parser.start_with_recipient(req.forced_tool_name);
@@ -4417,7 +4414,6 @@ struct MuseJob {
     if (prompt_index_used) prompt_index.reset(ptoks);
     if (sam_hybrid_enabled) {
       local_sam.reset_synced();
-      local_sam.sync_history(history);
     }
   }
 };
@@ -4476,6 +4472,25 @@ struct DFlashFallback {
   }
   [[nodiscard]] bool can_resume() const noexcept { return all_sampled && has_peer; }
 };
+
+// Keep DFlash-2 context taps synchronized across a B >= 2 plain decode wave when every
+// slot in the wave is taking a 1-token MuseToolConstraint masked step (already DFlash-2
+// synced, eligible for tool drafting, and returning to GPU tree drafting once sample_next
+// clears refused_). Matches B == 1 (which delegates to prefill_slot) without adding tap
+// commits to plain AR crossover waves.
+template <typename Pred>
+[[nodiscard]] bool should_resume_plain_dflash_taps(
+    bool fallback_can_resume,
+    bool gpu_tree_ready,
+    std::span<const int32_t> sids,
+    Pred&& slot_is_masked_tool_pause) noexcept {
+  if (fallback_can_resume) return true;
+  if (!gpu_tree_ready || sids.size() < 2u) return false;
+  for (int32_t sid : sids) {
+    if (!slot_is_masked_tool_pause(sid)) return false;
+  }
+  return true;
+}
 // A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
 // When `allow_heterogeneous_sampling` is true (Coupled Gumbel-Max DFlash-2), every eligible slot
 // joins the same GPU tree wave with its own per-stream sampling parameters.
@@ -8056,6 +8071,19 @@ class MuseScheduler {
               if (B == 0) handled_batch = true;
             }
           }
+          const auto plain_resume_dflash_taps = [&](std::span<const int32_t> sids) noexcept {
+            const bool gpu_tree_ready =
+                opts_.coupled_gumbel && opts_.dflash_tree_max_nodes() >= 2 && engine_.has_dflash2_gpu_tree();
+            return should_resume_plain_dflash_taps(
+                fallback.can_resume(), gpu_tree_ready, sids,
+                [&](int32_t sid) noexcept {
+                  const auto& job = *slots_[static_cast<size_t>(sid)].job;
+                  return engine_.slot_dflash2_synced(sid) &&
+                         tools_may_draft(job) &&
+                         job.constraint.active() && !job.constraint.may_draft() &&
+                         tree_job_fits(job, sampling_needs_exact_head(job));
+                });
+          };
           if (!handled_batch && engine_.pp_active() && !mixed_tree && ring_max_rounds >= 1 &&
               B >= static_cast<size_t>(engine_.pp_stage_count())) {
             // Re-sync batch_toks/flags if prune_wave_oom_slots dropped any slot.
@@ -8134,9 +8162,10 @@ class MuseScheduler {
               if (keep_going) next_out.swap(next_toks);
               return true;
             };
+            const bool ring_resume_taps = plain_resume_dflash_taps(active_sids);
             if (!engine_.run_pp_cohort_ring(
                     active_sids, batch_toks, ring_max_rounds, any_logits, ring_want_sparse,
-                    fallback.can_resume(), ring_cb, ring_toks, gerr)) {
+                    ring_resume_taps, ring_cb, ring_toks, gerr)) {
               const int status = is_oom_error(gerr) ? 507 : 503;
               for (int32_t sid : active_sids) fail_slot_job(sid, status, gerr);
             } else if (ring_toks > 0) {
@@ -8150,14 +8179,15 @@ class MuseScheduler {
               }
             }
           } else if (!handled_batch) {
+            const bool resume_dflash_taps = plain_resume_dflash_taps(active_sids);
             auto run_batch = [&]() {
               return want_sparse
                          ? engine_.decode_slots_batch_sparse(
                                active_sids, batch_toks, out_argmax, sparse_logits, &all_logits, used_sparse, gerr,
-                               fallback.can_resume())
+                               resume_dflash_taps)
                          : engine_.decode_slots_batch(
                                active_sids, batch_toks, out_argmax, any_logits ? &all_logits : nullptr, gerr,
-                               fallback.can_resume());
+                               resume_dflash_taps);
             };
             const auto before = lanes_before(engine_, active_sids);
             bool ok = run_batch();

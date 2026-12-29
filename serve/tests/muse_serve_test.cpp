@@ -2313,22 +2313,81 @@ int main() {
       for (int32_t i = 0; i < n_atem; ++i) assert(spine[i] == expected_name[static_cast<size_t>(i)]);
     }
 
-    // Per-slot SuffixAutomaton isolation inside MuseJob (zero cross-tenant sharing).
+    // Per-slot SuffixAutomaton lazy init (Wave 6.1 Rec B) and isolation inside MuseJob (zero cross-tenant sharing).
     {
       ParsedChatRequest req{};
       std::vector<int32_t> p1{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15};
       std::vector<int32_t> p2{50, 51, 52, 53, 54, 55, 56, 57};
       MuseJob j1("j1", 1, p1, req, MuseToolConstraint{}, false, false, /*dflash_sam_hybrid=*/true);
       MuseJob j2("j2", 2, p2, req, MuseToolConstraint{}, false, false, /*dflash_sam_hybrid=*/true);
+      // Lazy init: HTTP-thread MuseJob construction must NOT eagerly build the SAM before admission.
+      assert(j1.local_sam.size() == 0u && j2.local_sam.size() == 0u);
+      j1.local_sam.sync_history(j1.history);
+      j2.local_sam.sync_history(j2.history);
       std::vector<int32_t> d1, d2;
       int32_t ml1 = 0, ml2 = 0;
       const int32_t n1 = j1.local_sam.propose_self_suffix(6, 10, 256, d1, &ml1);
       assert(n1 == 10);
       assert(ml1 == 6 && d1[0] == 16 && d1[1] == 17 && d1[2] == 18 && d1[3] == 19);
       assert(j2.local_sam.propose_self_suffix(6, 10, 256, d2, &ml2) == 0);
+      // turn_to() resets synced state lazily without eagerly rebuilding SAM before decode begins.
+      MuseDayPage alt_day{};
+      alt_day.day = 2;
+      alt_day.toks = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 10, 11, 12, 13, 14, 15};
+      j1.turn_to(alt_day);
+      assert(j1.local_sam.size() == 0u);
+      j1.local_sam.sync_history(j1.history);
+      assert(j1.local_sam.size() == alt_day.toks.size());
     }
 
-    std::printf("[PASS] Wave 6 P1: --dflash-tree-nodes auto, 32<->16 hysteresis, tool-trie forced spine, per-slot SAM\n");
+    // Wave 6.1 Rec A: B >= 2 concurrent masked tool-constraint slots in wave.plain under --mixed-tree
+    // keep DFlash-2 context taps synchronized so they immediately resume tree drafting once sample_next clears refused_.
+    {
+      const auto& tok = tokenizer();
+      const auto special = MuseSpecialTokens::resolve(tok, kps::keel::MuseGlimmerArchConfig{});
+      ParsedChatRequest tool_req{};
+      tool_req.tool_choice = ToolChoiceMode::Required;
+      tool_req.offered_tool_names = {"get_weather_forecast"};
+      tool_req.sampling.temperature = 0.0;
+      MuseToolConstraint tc0{}, tc1{};
+      std::string terr;
+      assert(tc0.init(tok, special, tool_req, terr) && tc0.active());
+      assert(tc1.init(tok, special, tool_req, terr) && tc1.active());
+      // Simulate both concurrent tool callers hitting a 1-token refused_ header step on the same tick.
+      const auto bad_tok = static_cast<int32_t>(kps::keel::tokenize(tok, "hello", false, false).front());
+      assert(!tc0.take_drafted(bad_tok, tok) && !tc0.may_draft());
+      assert(!tc1.take_drafted(bad_tok, tok) && !tc1.may_draft());
+      MuseJob tj0("t0", 1, {1, 2, 3}, tool_req, std::move(tc0), false, false, true);
+      MuseJob tj1("t1", 2, {1, 2, 3}, tool_req, std::move(tc1), false, false, true);
+      assert(tree_job_fits(tj0, false) && !tree_job_eligible(tj0, false));
+      assert(tree_job_fits(tj1, false) && !tree_job_eligible(tj1, false));
+
+      const std::array<int32_t, 2> pair_sids{0, 1};
+      const std::array<const MuseJob*, 2> pair_jobs{&tj0, &tj1};
+      const auto is_masked_pause = [&](int32_t sid) noexcept {
+        const auto& j = *pair_jobs[static_cast<size_t>(sid)];
+        return j.constraint.active() && !j.constraint.may_draft() && tree_job_fits(j, false);
+      };
+      // Under --mixed-tree (fallback_can_resume=false), B=2 concurrent masked tool slots keep DFlash-2 taps synced!
+      assert(should_resume_plain_dflash_taps(false, true, pair_sids, is_masked_pause));
+      // B=1 delegates to prefill_slot directly (returns false here so only B>=2 triggers batched ResumeSampled).
+      assert(!should_resume_plain_dflash_taps(false, true, std::span(pair_sids).first(1), is_masked_pause));
+      // If a peer is NOT a masked tool pause (e.g. greedy AR crossover or stop_seqs), refuse to avoid extra tap cost.
+      ParsedChatRequest greedy_req{};
+      greedy_req.sampling.temperature = 0.0;
+      MuseJob gj("g0", 3, {1, 2, 3}, greedy_req, MuseToolConstraint{}, false, false, true);
+      const std::array<const MuseJob*, 2> mixed_plain{&tj0, &gj};
+      assert(!should_resume_plain_dflash_taps(false, true, pair_sids, [&](int32_t sid) noexcept {
+        const auto& j = *mixed_plain[static_cast<size_t>(sid)];
+        return j.constraint.active() && !j.constraint.may_draft() && tree_job_fits(j, false);
+      }));
+      // Fallback resume_sampled=true always stays honored.
+      assert(should_resume_plain_dflash_taps(true, false, std::span(pair_sids).first(1), [&](int32_t) noexcept {
+        return false;
+      }));
+    }
+
+    std::printf("[PASS] Wave 6 P1 + 6.1: --dflash-tree-nodes auto, 32<->16 hysteresis, tool-trie forced spine, lazy per-slot SAM, B>=2 masked tool tap sync\n");
   }
   return kps::keel::muse_test::all_tests_ran();
 }
