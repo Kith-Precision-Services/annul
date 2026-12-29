@@ -516,6 +516,7 @@ struct KfdRuntimeConfig {
   bool kprof = false;
   bool probe_ext_coherent = true;
   bool prefer_ext_coherent = false;
+  bool prefer_noncoherent_apu = false;  // Opt-in MTYPE_NC (GL2 + 32 MiB MALL) for unified-memory APUs (safe under acq/rel=system bursts)
   bool doorbell_write_index_minus_one = true;
   bool use_kfd_events = false;
   uint32_t wait_timeout_ms = 2;
@@ -860,6 +861,29 @@ class KfdRuntime {
       case KfdMemKind::CoherentData:
       case KfdMemKind::DeviceLocal:
       case KfdMemKind::HostStaging:
+        if (!node_.is_discrete_vram()) {
+          // On unified-memory APUs (e.g. RDNA3.5 gfx1151), KFD COHERENT without EXT_COHERENT
+          // forces MTYPE_UC (bypassing GL2 + 32 MiB MALL Infinity Cache). Honor explicit
+          // ANNUL_APU_COHERENCY=legacy|ext|nc env override first, else cfg_.prefer_noncoherent_apu.
+          const char* apu_coh = std::getenv("ANNUL_APU_COHERENCY");
+          if (apu_coh != nullptr) {
+            const std::string_view sv(apu_coh);
+            if (sv == "nc") {
+              f &= ~kfd::kAllocMemFlagCoherent;
+              break;
+            }
+            if (sv == "ext" && ext_coherent_supported_) {
+              f |= kfd::kAllocMemFlagExtCoherent;
+              break;
+            }
+            if (sv == "legacy") {
+              break;
+            }
+          } else if (cfg_.prefer_noncoherent_apu) {
+            f &= ~kfd::kAllocMemFlagCoherent;
+            break;
+          }
+        }
         if (cfg_.prefer_ext_coherent && ext_coherent_supported_) {
           f |= kfd::kAllocMemFlagExtCoherent;
         }

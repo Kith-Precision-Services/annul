@@ -17,6 +17,7 @@
 #include "kps/keel/native_vellum_sampler.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
+#include "kps/serve/cpu_draft_stack.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
@@ -95,88 +96,8 @@ struct HearthDraftVerifySummary {
   bool needs_rollback{false};
 };
 
-// Fixed-size O(1) generation-stamped direct-mapped n-gram continuation table.
-class HearthNgramTable {
- public:
-  explicit HearthNgramTable(std::size_t capacity = 16384) {
-    std::size_t cap = 64;
-    while (cap < capacity && cap < (std::size_t{1} << 22)) cap <<= 1;
-    entries_.resize(cap);
-    mask_ = cap - 1;
-  }
-
-  void clear() noexcept {
-    if (++generation_ == 0) {
-      for (auto& e : entries_) e.generation = 0;
-      generation_ = 1;
-    }
-  }
-
-  void put(uint64_t key_hash, uint8_t n, int32_t next_token) noexcept {
-    const std::size_t base = static_cast<std::size_t>(key_hash) & mask_;
-    std::size_t victim = base;
-    uint16_t min_hits = 65535u;
-    for (std::size_t p = 0; p < 4u; ++p) {
-      auto& slot = entries_[(base + p) & mask_];
-      if (slot.generation == generation_ && slot.key_hash == key_hash && slot.n == n) {
-        if (slot.next_token == next_token) {
-          if (slot.hits < 65535u) ++slot.hits;
-        } else {
-          slot.next_token = next_token;
-          slot.hits = 1u;
-        }
-        return;
-      }
-      if (slot.generation != generation_) {
-        slot.key_hash = key_hash;
-        slot.next_token = next_token;
-        slot.generation = generation_;
-        slot.n = n;
-        slot.hits = 1u;
-        return;
-      }
-      if (slot.hits < min_hits) {
-        min_hits = slot.hits;
-        victim = (base + p) & mask_;
-      }
-    }
-    auto& slot = entries_[victim];
-    slot.key_hash = key_hash;
-    slot.next_token = next_token;
-    slot.generation = generation_;
-    slot.n = n;
-    slot.hits = 1u;
-  }
-
-  [[nodiscard]] bool get(uint64_t key_hash, uint8_t n, int32_t& out_token,
-                         uint16_t min_hits = 1u) const noexcept {
-    const std::size_t base = static_cast<std::size_t>(key_hash) & mask_;
-    for (std::size_t p = 0; p < 4u; ++p) {
-      const auto& slot = entries_[(base + p) & mask_];
-      if (slot.generation == generation_ && slot.key_hash == key_hash && slot.n == n) {
-        if (slot.hits >= min_hits) {
-          out_token = slot.next_token;
-          return true;
-        }
-        return false;
-      }
-    }
-    return false;
-  }
-
- private:
-  struct Entry {
-    uint64_t key_hash{0};
-    int32_t next_token{0};
-    uint32_t generation{0};
-    uint16_t hits{0};
-    uint8_t n{0};
-  };
-
-  std::vector<Entry> entries_;
-  std::size_t mask_{0};
-  uint32_t generation_{1};
-};
+// Fixed-size O(1) generation-stamped direct-mapped n-gram continuation table (defined once in cpu_draft_stack.hpp).
+using HearthNgramTable = kps::serve::SlotNgramTable;
 
 class HearthNgramMapDrafter {
  public:
