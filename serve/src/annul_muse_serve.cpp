@@ -4315,12 +4315,30 @@ struct DFlashFallback {
   [[nodiscard]] bool can_resume() const noexcept { return all_sampled && has_peer; }
 };
 // A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
+// When `allow_heterogeneous_sampling` is true (Coupled Gumbel-Max DFlash-2), every eligible slot
+// joins the same GPU tree wave with its own per-stream sampling parameters.
 // Return an empty plan to preserve the existing fallback for unsupported waves.
 MuseTreeWave plan_muse_tree_wave(std::span<const int32_t> sids,
                                  std::span<const SamplingConfig* const> eligible,
-                                 bool allow_split) noexcept {
+                                 bool allow_split,
+                                 bool allow_heterogeneous_sampling = false) noexcept {
   MuseTreeWave out{};
   if (sids.empty() || sids.size() > out.tree.size() || sids.size() != eligible.size()) return out;
+  if (allow_heterogeneous_sampling) {
+    size_t count = 0;
+    for (const auto* candidate : eligible) {
+      if (candidate) ++count;
+    }
+    if (count == 0 || (!allow_split && count != sids.size())) return out;
+    for (size_t i = 0; i < sids.size(); ++i) {
+      if (eligible[i]) {
+        out.tree[out.n_tree++] = sids[i];
+      } else {
+        out.plain[out.n_plain++] = sids[i];
+      }
+    }
+    return out;
+  }
   const SamplingConfig* best = nullptr;
   size_t largest = 0;
   for (const auto* candidate : eligible) {
@@ -5428,6 +5446,22 @@ class MuseScheduler {
     return !j.need_logits || (tools_may_draft(j) && tree_job_eligible(j, sampling_needs_exact_head(j)));
   }
 
+  kps::keel::muse_tree::MuseTreeVerifySampling make_tree_verify_sampling(
+      const MuseJob& job, int32_t max_accept, bool coupled_gumbel) const noexcept {
+    kps::keel::muse_tree::MuseTreeVerifySampling sv{};
+    sv.eos_token_id = engine_.arch().eos_token_id;
+    sv.eot_token_id = engine_.arch().eot_token_id;
+    sv.max_accept = max_accept;
+    sv.temperature = static_cast<float>(job.req.sampling.temperature);
+    sv.top_p = static_cast<float>(job.req.sampling.top_p);
+    sv.min_p = static_cast<float>(job.req.sampling.min_p);
+    sv.top_k = job.req.sampling.top_k;
+    sv.greedy = (job.req.sampling.temperature <= 1e-6);
+    sv.coupled_gumbel = coupled_gumbel;
+    sv.gumbel_seed = job.sampling_seed;
+    return sv;
+  }
+
   int32_t effective_verify_bucket() const noexcept {
     return kps::keel::muse_tree::clamp_verify_bucket_to_batch(opts_.verify_bucket, opts_.max_batch);
   }
@@ -6425,17 +6459,9 @@ class MuseScheduler {
               sr_req.max_nodes = max_n;
               sr_req.max_accept = spec_max_accept_for(job, 64);
               sr_req.gumbel_seed = job.sampling_seed;
-              kps::keel::muse_tree::MuseTreeVerifySampling sv{};
-              sv.eos_token_id = engine_.arch().eos_token_id;
-              sv.eot_token_id = engine_.arch().eot_token_id;
-              sv.max_accept = sr_req.max_accept;
-              sv.temperature = static_cast<float>(job.req.sampling.temperature);
-              sv.top_p = static_cast<float>(job.req.sampling.top_p);
-              sv.min_p = static_cast<float>(job.req.sampling.min_p);
-              sv.top_k = job.req.sampling.top_k;
-              sv.greedy = (job.req.sampling.temperature <= 1e-6);
-              sv.coupled_gumbel = true;
-              sv.gumbel_seed = sr_req.gumbel_seed;
+              const auto sv = make_tree_verify_sampling(job, sr_req.max_accept, /*coupled_gumbel=*/true);
+              sr_req.has_sampling = true;
+              sr_req.sampling = sv;
               std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
               const auto before = lanes_before(engine_, {sid});
               bool ok = engine_.solospec_tree_decode_batch(
@@ -6742,17 +6768,7 @@ class MuseScheduler {
               dr.max_nodes = max_n;
               dr.max_accept = spec_max_accept_for(job, 64);
               dr.gumbel_seed = job.sampling_seed;
-              kps::keel::muse_tree::MuseTreeVerifySampling sv{};
-              sv.eos_token_id = engine_.arch().eos_token_id;
-              sv.eot_token_id = engine_.arch().eot_token_id;
-              sv.max_accept = dr.max_accept;
-              sv.temperature = static_cast<float>(job.req.sampling.temperature);
-              sv.top_p = static_cast<float>(job.req.sampling.top_p);
-              sv.min_p = static_cast<float>(job.req.sampling.min_p);
-              sv.top_k = job.req.sampling.top_k;
-              sv.greedy = (job.req.sampling.temperature <= 1e-6);
-              sv.coupled_gumbel = opts_.coupled_gumbel;
-              sv.gumbel_seed = dr.gumbel_seed;
+              auto sv = make_tree_verify_sampling(job, dr.max_accept, opts_.coupled_gumbel);
               if (!sv.greedy && !sv.coupled_gumbel) {
                 std::mt19937_64 rng_copy = job.rng;
                 for (int32_t d = 0; d < sv.max_accept; ++d) {
@@ -6760,6 +6776,8 @@ class MuseScheduler {
                       static_cast<float>(std::generate_canonical<double, 53>(rng_copy));
                 }
               }
+              dr.has_sampling = true;
+              dr.sampling = sv;
               std::vector<kps::keel::MuseGlimmerEngine::DFlash2TreeStepResult> outs;
               const auto before = lanes_before(engine_, {sid});
               bool ok = engine_.dflash2_tree_decode_batch(
@@ -7097,8 +7115,10 @@ class MuseScheduler {
             }
             if (try_df_tree_batch && opts_.dflash_resume_sampled) fallback.observe(job, fits);
           }
+          const bool allow_heterogeneous_sampling = opts_.coupled_gumbel && !try_ss_tree_batch;
           const auto wave = plan_muse_tree_wave(active_sids,
-              std::span<const SamplingConfig* const>(eligible.data(), B), opts_.mixed_tree);
+              std::span<const SamplingConfig* const>(eligible.data(), B),
+              opts_.mixed_tree, allow_heterogeneous_sampling);
           const int32_t streams = static_cast<int32_t>(wave.n_tree);
           if (streams > 0 && (!try_ss_tree_batch || kps::keel::MuseSoftDraftScratch::fits_tree(
                   streams * draft_width, streams * per_stream_nodes,
@@ -7152,18 +7172,14 @@ class MuseScheduler {
               tree_reqs[b].max_nodes = ring_nodes;
               tree_reqs[b].max_accept = spec_max_accept_for(job, ring_nodes);
               tree_reqs[b].gumbel_seed = job.sampling_seed;
+              tree_reqs[b].has_sampling = true;
+              tree_reqs[b].sampling = make_tree_verify_sampling(
+                  job, tree_reqs[b].max_accept, /*coupled_gumbel=*/true);
               max_acc_all = std::max(max_acc_all, tree_reqs[b].max_accept);
             }
-            kps::keel::muse_tree::MuseTreeVerifySampling sv{};
-            sv.eos_token_id = engine_.arch().eos_token_id;
-            sv.eot_token_id = engine_.arch().eot_token_id;
+            auto sv = tree_reqs[0].sampling;
             sv.max_accept = guests_may_come ? ring_nodes : max_acc_all;
-            sv.temperature = static_cast<float>(s0.temperature);
-            sv.top_p = static_cast<float>(s0.top_p);
-            sv.min_p = static_cast<float>(s0.min_p);
-            sv.top_k = s0.top_k;
-            sv.greedy = (s0.temperature <= 1e-6);
-            sv.coupled_gumbel = true;
+            sv.gumbel_seed = 0ull;
             bool ok = false;
             int32_t total_toks_acc = 0;
             bool ring_recorded_gov = false;
@@ -7293,6 +7309,8 @@ class MuseScheduler {
                   nr.max_nodes = ring_nodes;
                   nr.max_accept = std::min<int32_t>(rem_gen, ring_nodes);
                   nr.gumbel_seed = job.sampling_seed;
+                  nr.has_sampling = true;
+                  nr.sampling = make_tree_verify_sampling(job, nr.max_accept, /*coupled_gumbel=*/true);
                   out_next.push_back(nr);
                 }
                 keep_going = cohort_alive && (with_guests || !has_admittable_pending_req());
@@ -7326,7 +7344,8 @@ class MuseScheduler {
               const auto writes_here = [&](int32_t sid) {
                 const auto& job = *slots_[static_cast<size_t>(sid)].job;
                 return engine_.slot_dflash2_synced(sid) && tools_may_draft(job) &&
-                       tree_job_eligible(job, sampling_needs_exact_head(job)) && tree_sampling_compatible(job.req.sampling, s0) &&
+                       tree_job_eligible(job, sampling_needs_exact_head(job)) &&
+                       (allow_heterogeneous_sampling || tree_sampling_compatible(job.req.sampling, s0)) &&
                        opts_.ctx - engine_.slot_pos(sid) >= ring_nodes;
               };
               const auto hold_his_rounds = [&](int32_t sid) {
@@ -7379,6 +7398,8 @@ class MuseScheduler {
                     w.max_nodes = ring_nodes;
                     w.max_accept = std::min<int32_t>(job.req.max_tokens - job.n_gen, ring_nodes);
                     w.gumbel_seed = job.sampling_seed;
+                    w.has_sampling = true;
+                    w.sampling = make_tree_verify_sampling(job, w.max_accept, /*coupled_gumbel=*/true);
                     out.writers.push_back(w);
                   } else if (rr->job->is_cancelled() && ride->issued == ride->completed) {  // none of his pieces is on its way
                     rr->settled = true;

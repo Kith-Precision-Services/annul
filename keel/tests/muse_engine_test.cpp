@@ -7019,6 +7019,268 @@ void run_dflash2_fitq2_overlay_test(
   std::printf("[DFlash2-FITQ2] PASS: Metal k_muse_fitq2_* parity cos>0.9999 (M=1, M=16) + engine overlay + TQ4 SWA KV (n_layers=3,5, C=1,2)\n");
 }
 
+void test_dflash2_heterogeneous_batch_parity(
+    const MuseGlimmerArchConfig& arch,
+    const std::vector<uint8_t>& blob,
+    const char* hsaco_env) {
+#if !ANNUL_MUSE_HAS_GPU
+  (void)arch; (void)blob; (void)hsaco_env;
+  std::printf("[DFlash2-HeteroSampling] SKIP: requires GPU backend\n");
+  return;
+#else
+  const auto asst_dir = write_tiny_assistant(/*window=*/64, arch.vocab_size, /*n_layers=*/3);
+  MuseInitOptions opts{};
+  opts.max_ctx = 256;
+  opts.max_batch = 64;
+  opts.max_slots = 4;
+  opts.weight_mode = MuseWeightMode::Mxfp4;  // Q8Soa lm_head activates GPU 64-node tree kernels!
+  opts.kv_quant = tq_kv::VellumKvQuantMode::FP16;
+  opts.dflash_kv_quant = tq_kv::VellumKvQuantMode::FP16;
+  opts.dflash_swa_window = 64;
+  opts.lm_head_shortlist_min_vocab = 0;
+  opts.lm_head_shortlist_k = arch.vocab_size;
+  opts.lm_head_shortlist_k1 = arch.vocab_size;
+  if (hsaco_env) opts.hsaco_path = hsaco_env;
+
+  MuseGlimmerEngine engine;
+  std::string err;
+  assert(engine.init(opts, err));
+  assert(engine.load_from_memory(blob, arch, err));
+  assert(engine.load_dflash2_dir(asst_dir, err));
+  assert(engine.has_dflash2_gpu_tree());
+
+  constexpr int32_t kGenTokens = 32;
+  constexpr int32_t kNodes = 16;
+  // Use the SAME prompt across all 3 slots so any cross-slot sampling leak causes immediate collapse
+  // into identical outputs instead of 3 distinct, bit-exact per-slot trajectories!
+  std::vector<int32_t> prompt(16);
+  for (size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<int32_t>((i * 7 + 3) % arch.vocab_size);
+  }
+
+  // Slot 0: greedy (T=0.0)
+  // Slot 1: T=0.7, top_p=0.95, min_p=0.0, top_k=64, seed=42
+  // Slot 2: T=1.0, top_p=1.0,  min_p=0.05, top_k=128, seed=99
+  std::array<muse_tree::MuseTreeVerifySampling, 3> slot_sv{};
+  slot_sv[0].greedy = true;
+  slot_sv[0].temperature = 0.0f;
+  slot_sv[0].coupled_gumbel = false;
+  slot_sv[0].gumbel_seed = 0ull;
+
+  slot_sv[1].greedy = false;
+  slot_sv[1].temperature = 0.7f;
+  slot_sv[1].top_p = 0.95f;
+  slot_sv[1].min_p = 0.0f;
+  slot_sv[1].top_k = 64;
+  slot_sv[1].coupled_gumbel = true;
+  slot_sv[1].gumbel_seed = 42ull;
+
+  slot_sv[2].greedy = false;
+  slot_sv[2].temperature = 1.0f;
+  slot_sv[2].top_p = 1.0f;
+  slot_sv[2].min_p = 0.05f;
+  slot_sv[2].top_k = 128;
+  slot_sv[2].coupled_gumbel = true;
+  slot_sv[2].gumbel_seed = 99ull;
+
+  // Deliberately mismatched batch-level fallback sampling: if any per-stream site ignores
+  // r.has_sampling / r.sampling, results will diverge immediately.
+  muse_tree::MuseTreeVerifySampling sv_decoy{};
+  sv_decoy.greedy = false;
+  sv_decoy.temperature = 2.5f;
+  sv_decoy.top_p = 0.5f;
+  sv_decoy.min_p = 0.0f;
+  sv_decoy.top_k = 2;
+  sv_decoy.coupled_gumbel = true;
+  sv_decoy.gumbel_seed = 999999ull;
+
+  // 1. Plain 1-token AR Coupled Gumbel-Max reference via host verify_muse_tree_sparse_host (M=1 GEMV)
+  //    AND 1-token-at-a-time GPU Coupled Gumbel-Max AR (max_accept=1, same M=16 WMMA kernel -> 0.0000 KLD).
+  std::array<std::vector<int32_t>, 3> ar_host_seq{};
+  std::array<std::vector<int32_t>, 3> ar1_gpu_seq{};
+  std::array<int32_t, 3> ar1_gpu_pos{};
+  std::vector<int32_t> dense_ids(static_cast<size_t>(arch.vocab_size));
+  std::iota(dense_ids.begin(), dense_ids.end(), 0);
+  const int32_t dense_cnt = arch.vocab_size;
+  for (int s = 0; s < 3; ++s) {
+    // 1a. M=1 plain prefill_slot AR with host Coupled Gumbel-Max verifier.
+    engine.reset_all_slots();
+    int32_t anchor = 0;
+    assert(engine.prefill_slot(0, prompt, anchor, nullptr, err));
+    int32_t cur = anchor;
+    for (int step = 0; step < kGenTokens; ++step) {
+      std::vector<float> logits;
+      int32_t dummy_next = 0;
+      const int32_t pos_before = engine.slot_pos(0);
+      assert(engine.prefill_slot(0, std::span<const int32_t>(&cur, 1), dummy_next, &logits, err));
+      assert(static_cast<int32_t>(logits.size()) == arch.vocab_size);
+      muse_tree::MuseTreePlan p1{};
+      p1.n_nodes = 1;
+      p1.base_pos = pos_before;
+      p1.token_ids[0] = cur;
+      p1.parent_idx[0] = -1;
+      assert(p1.rebuild_metadata());
+      auto sv1 = slot_sv[static_cast<size_t>(s)];
+      sv1.max_accept = 1;
+      muse_tree::MuseTreeVerifySummary sum1{};
+      assert(muse_tree::verify_muse_tree_sparse_host(
+          p1, dense_ids.data(), logits.data(), &dense_cnt, arch.vocab_size, sv1, sum1));
+      assert(sum1.n_sampled == 1);
+      cur = sum1.emitted_tokens[0];
+      ar_host_seq[static_cast<size_t>(s)].push_back(cur);
+    }
+
+    // 1b. 1-token AR through GPU Coupled Gumbel-Max verifier (max_accept=1 -> exact 1 token/step).
+    engine.reset_all_slots();
+    assert(engine.prefill_slot(0, prompt, anchor, nullptr, err));
+    for (int step = 0; step < kGenTokens; ++step) {
+      MuseGlimmerEngine::DFlash2TreeBatchReq req{};
+      req.slot_id = 0;
+      req.anchor_tok = anchor;
+      req.max_nodes = kNodes;
+      req.max_accept = 1;
+      req.gumbel_seed = slot_sv[static_cast<size_t>(s)].gumbel_seed;
+      req.has_sampling = true;
+      req.sampling = slot_sv[static_cast<size_t>(s)];
+      std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+      assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), sv_decoy, outs, err));
+      assert(outs.size() == 1u && outs[0].committed_tokens.size() == 1u);
+      ar1_gpu_seq[static_cast<size_t>(s)].push_back(outs[0].committed_tokens[0]);
+      anchor = outs[0].next_anchor;
+    }
+    ar1_gpu_pos[static_cast<size_t>(s)] = engine.slot_pos(0);
+  }
+
+  // 2. Solo C=1 DFlash-2 GPU tree per slot (multi-token acceptance, per-request sampling).
+  std::array<std::vector<int32_t>, 3> solo_seq{};
+  std::array<int32_t, 3> solo_pos{};
+  for (int s = 0; s < 3; ++s) {
+    engine.reset_all_slots();
+    int32_t anchor = 0;
+    assert(engine.prefill_slot(0, prompt, anchor, nullptr, err));
+    while (static_cast<int32_t>(solo_seq[static_cast<size_t>(s)].size()) < kGenTokens) {
+      const int32_t rem = kGenTokens - static_cast<int32_t>(solo_seq[static_cast<size_t>(s)].size());
+      MuseGlimmerEngine::DFlash2TreeBatchReq req{};
+      req.slot_id = 0;
+      req.anchor_tok = anchor;
+      req.max_nodes = kNodes;
+      req.max_accept = std::min(kNodes, rem);
+      req.gumbel_seed = slot_sv[static_cast<size_t>(s)].gumbel_seed;
+      req.has_sampling = true;
+      req.sampling = slot_sv[static_cast<size_t>(s)];
+      std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+      assert(engine.dflash2_tree_decode_batch(std::span(&req, 1), sv_decoy, outs, err));
+      assert(outs.size() == 1u && !outs[0].committed_tokens.empty());
+      for (int32_t t : outs[0].committed_tokens) solo_seq[static_cast<size_t>(s)].push_back(t);
+      anchor = outs[0].next_anchor;
+    }
+    solo_pos[static_cast<size_t>(s)] = engine.slot_pos(0);
+  }
+
+  // 3. Unified C=3 heterogeneous DFlash-2 GPU tree batch (Slots 0, 1, 2 in ONE verify wave!).
+  engine.reset_all_slots();
+  std::array<std::vector<int32_t>, 3> batch_seq{};
+  std::array<int32_t, 3> batch_pos{};
+  std::array<int32_t, 3> anchors{};
+  for (int s = 0; s < 3; ++s) {
+    assert(engine.prefill_slot(s, prompt, anchors[static_cast<size_t>(s)], nullptr, err));
+  }
+  while (static_cast<int32_t>(batch_seq[0].size()) < kGenTokens ||
+         static_cast<int32_t>(batch_seq[1].size()) < kGenTokens ||
+         static_cast<int32_t>(batch_seq[2].size()) < kGenTokens) {
+    std::vector<MuseGlimmerEngine::DFlash2TreeBatchReq> reqs;
+    std::vector<int> active_idx;
+    for (int s = 0; s < 3; ++s) {
+      const int32_t rem = kGenTokens - static_cast<int32_t>(batch_seq[static_cast<size_t>(s)].size());
+      if (rem <= 0) continue;
+      MuseGlimmerEngine::DFlash2TreeBatchReq req{};
+      req.slot_id = s;
+      req.anchor_tok = anchors[static_cast<size_t>(s)];
+      req.max_nodes = kNodes;
+      req.max_accept = std::min(kNodes, rem);
+      req.gumbel_seed = slot_sv[static_cast<size_t>(s)].gumbel_seed;
+      req.has_sampling = true;
+      req.sampling = slot_sv[static_cast<size_t>(s)];
+      reqs.push_back(req);
+      active_idx.push_back(s);
+    }
+    std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+    assert(engine.dflash2_tree_decode_batch(reqs, sv_decoy, outs, err));
+    assert(outs.size() == reqs.size());
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const int s = active_idx[i];
+      assert(!outs[i].committed_tokens.empty());
+      for (int32_t t : outs[i].committed_tokens) batch_seq[static_cast<size_t>(s)].push_back(t);
+      anchors[static_cast<size_t>(s)] = outs[i].next_anchor;
+    }
+  }
+  for (int s = 0; s < 3; ++s) batch_pos[static_cast<size_t>(s)] = engine.slot_pos(s);
+
+  // Same prompt under 3 distinct sampling configs MUST produce 3 distinct sequences!
+  assert(batch_seq[0] != batch_seq[1]);
+  assert(batch_seq[1] != batch_seq[2]);
+  assert(batch_seq[0] != batch_seq[2]);
+
+  // Bit-exact emitted tokens and final slot_pos vs BOTH solo C=1 AND 1-token AR Coupled Gumbel-Max!
+  std::array<size_t, 3> host_ar_match{};
+  for (int s = 0; s < 3; ++s) {
+    assert(solo_seq[static_cast<size_t>(s)].size() == static_cast<size_t>(kGenTokens));
+    assert(batch_seq[static_cast<size_t>(s)].size() == static_cast<size_t>(kGenTokens));
+    assert(batch_seq[static_cast<size_t>(s)] == solo_seq[static_cast<size_t>(s)]);
+    assert(batch_pos[static_cast<size_t>(s)] == solo_pos[static_cast<size_t>(s)]);
+    assert(batch_seq[static_cast<size_t>(s)] == ar1_gpu_seq[static_cast<size_t>(s)]);
+    assert(batch_pos[static_cast<size_t>(s)] == ar1_gpu_pos[static_cast<size_t>(s)]);
+    size_t m = 0;
+    while (m < static_cast<size_t>(kGenTokens) &&
+           batch_seq[static_cast<size_t>(s)][m] == ar_host_seq[static_cast<size_t>(s)][m]) {
+      ++m;
+    }
+    host_ar_match[static_cast<size_t>(s)] = m;
+    // Plain M=1 GEMV vs M=16 WMMA on synthetic MXFP4 matches deeply before any FP near-tie.
+    assert(m >= 8u);
+  }
+
+  // 4. Per-stream top_k > 256 validation must reject even when batch-level fallback is greedy.
+  {
+    engine.reset_all_slots();
+    int32_t a0 = 0;
+    assert(engine.prefill_slot(0, prompt, a0, nullptr, err));
+    MuseGlimmerEngine::DFlash2TreeBatchReq bad_req{};
+    bad_req.slot_id = 0;
+    bad_req.anchor_tok = a0;
+    bad_req.max_nodes = kNodes;
+    bad_req.max_accept = kNodes;
+    bad_req.has_sampling = true;
+    bad_req.sampling.greedy = false;
+    bad_req.sampling.temperature = 0.8f;
+    bad_req.sampling.top_k = 512;
+    bad_req.sampling.coupled_gumbel = true;
+    std::vector<MuseGlimmerEngine::DFlash2TreeStepResult> outs;
+    std::string bad_err;
+    assert(!engine.dflash2_tree_decode_batch(std::span(&bad_req, 1), slot_sv[0], outs, bad_err));
+    assert(bad_err.find("top_k > 256") != std::string::npos);
+
+    // Backward compatibility: has_sampling=false uses batch fallback sampling cleanly.
+    MuseGlimmerEngine::DFlash2TreeBatchReq legacy_req{};
+    legacy_req.slot_id = 0;
+    legacy_req.anchor_tok = a0;
+    legacy_req.max_nodes = kNodes;
+    legacy_req.max_accept = kNodes;
+    legacy_req.has_sampling = false;
+    assert(engine.dflash2_tree_decode_batch(std::span(&legacy_req, 1), slot_sv[0], outs, err));
+    assert(outs.size() == 1u && !outs[0].committed_tokens.empty());
+    for (size_t i = 0; i < outs[0].committed_tokens.size(); ++i) {
+      assert(outs[0].committed_tokens[i] == ar1_gpu_seq[0][i]);
+    }
+  }
+
+  std::filesystem::remove_all(asst_dir);
+  std::printf("[DFlash2-HeteroSampling] PASS: C=3 mixed (T=0.0, T=0.7 top_p=0.95 top_k=64, T=1.0 min_p=0.05 top_k=128) "
+              "bit-exact 32/32 vs C=1 & 1-tok Coupled-Gumbel AR (M=1 host AR prefix=%zu,%zu,%zu/32, 0.0000 KLD)!\n",
+              host_ar_match[0], host_ar_match[1], host_ar_match[2]);
+#endif
+}
+
 }  // namespace
 
 void run_tap_attn_tiled_bf16_test(const char* hsaco_env) {
@@ -9814,6 +10076,7 @@ int main() {
   run_metal_solospec_wmma_litetree_parity_test(hsaco_env);
   run_metal_mxfp4_gemv_precision_test(hsaco_env);
   run_dflash2_fitq2_overlay_test(arch, blob, hsaco_env);
+  test_dflash2_heterogeneous_batch_parity(arch, blob, hsaco_env);
   run_had128s4_amuse_v2_test(arch, blob, hsaco_env);
   if (run_bf16) {
     run_isolated([&]() { run_mode_test(arch, blob, MuseWeightMode::Bf16, tq_kv::VellumKvQuantMode::FP16, hsaco_env, "BF16-FP16KV"); });

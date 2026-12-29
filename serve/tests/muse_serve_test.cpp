@@ -2147,5 +2147,59 @@ int main() {
     assert(p.reasoning_tokens() == 3);
     std::printf("[PASS] Wave 2 shared thinking-answer-room math, CLI/JSON parsing, and forced to=self->to=user closure\n");
   }
+  {
+    // Wave 6 P0-B: heterogeneous per-slot sampling inside ONE Coupled Gumbel-Max DFlash-2 tree wave.
+    SamplingConfig s_greedy{};
+    s_greedy.temperature = 0.0;
+    s_greedy.top_p = 1.0;
+    s_greedy.min_p = 0.0;
+    s_greedy.top_k = 0;
+
+    SamplingConfig s_code{};
+    s_code.temperature = 0.7;
+    s_code.top_p = 0.95;
+    s_code.min_p = 0.0;
+    s_code.top_k = 64;
+
+    SamplingConfig s_chat{};
+    s_chat.temperature = 1.0;
+    s_chat.top_p = 1.0;
+    s_chat.min_p = 0.05;
+    s_chat.top_k = 128;
+
+    assert(!tree_sampling_compatible(s_greedy, s_code));
+    assert(!tree_sampling_compatible(s_code, s_chat));
+    assert(!tree_sampling_compatible(s_greedy, s_chat));
+
+    const std::array<int32_t, 4> sids{10, 20, 30, 40};
+    const std::array<const SamplingConfig*, 3> mixed3{&s_greedy, &s_code, &s_chat};
+
+    // Coupled Gumbel-Max DFlash-2 (allow_heterogeneous_sampling=true): all 3 join ONE unified wave.tree
+    // with wave.n_plain == 0 even when allow_split=false (--mixed-tree off).
+    const auto w_unified = plan_muse_tree_wave(
+        std::span(sids).first(3), mixed3, /*allow_split=*/false, /*allow_heterogeneous_sampling=*/true);
+    assert(w_unified.n_tree == 3u && w_unified.n_plain == 0u);
+    assert(w_unified.tree[0] == 10 && w_unified.tree[1] == 20 && w_unified.tree[2] == 30);
+
+    // With a 4th ineligible slot (nullptr): allow_split=false falls back cleanly; allow_split=true keeps all 3
+    // heterogeneous slots together in wave.tree and isolates only the ineligible slot in wave.plain.
+    const std::array<const SamplingConfig*, 4> mixed4{&s_greedy, &s_code, nullptr, &s_chat};
+    const auto w_nosplit = plan_muse_tree_wave(
+        sids, mixed4, /*allow_split=*/false, /*allow_heterogeneous_sampling=*/true);
+    assert(w_nosplit.n_tree == 0u && w_nosplit.n_plain == 0u);
+    const auto w_split = plan_muse_tree_wave(
+        sids, mixed4, /*allow_split=*/true, /*allow_heterogeneous_sampling=*/true);
+    assert(w_split.n_tree == 3u && w_split.n_plain == 1u);
+    assert(w_split.tree[0] == 10 && w_split.tree[1] == 20 && w_split.tree[2] == 40 && w_split.plain[0] == 30);
+
+    // SoloSpec / legacy !coupled_gumbel (allow_heterogeneous_sampling=false): tree_sampling_compatible stays strict!
+    const auto w_legacy_nosplit = plan_muse_tree_wave(
+        std::span(sids).first(3), mixed3, /*allow_split=*/false, /*allow_heterogeneous_sampling=*/false);
+    assert(w_legacy_nosplit.n_tree == 0u && w_legacy_nosplit.n_plain == 0u);
+    const auto w_legacy_split = plan_muse_tree_wave(
+        std::span(sids).first(3), mixed3, /*allow_split=*/true, /*allow_heterogeneous_sampling=*/false);
+    assert(w_legacy_split.n_tree == 1u && w_legacy_split.n_plain == 2u);
+    std::printf("[PASS] Wave 6 P0-B heterogeneous Coupled Gumbel-Max wave planning (unified T=0.0 + T=0.7 + T=1.0, strict legacy/SoloSpec)\n");
+  }
   return kps::keel::muse_test::all_tests_ran();
 }
