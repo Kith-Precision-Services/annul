@@ -119,8 +119,14 @@ struct CliOptions {
   bool dflash_block_auto{false};
   int32_t dflash_max_batch{0};   // max concurrent slots for batched DFlash-2 (0 = single-slot only)
   int32_t dflash_batch_block{5}; // verify block size W for multi-slot DFlash-2 (2..8, default 5 = 4 drafts/slot)
-  int32_t dflash_tree_nodes{0};  // 0 = linear chain; 2..32 enables CandidateSelector branching tree verify
+  static constexpr int32_t kDFlashTreeNodesAuto = -1;
+  int32_t dflash_tree_nodes{0};  // 0 = linear chain; -1 (auto) = adaptive; 2..32 = fixed CandidateSelector tree
   double dflash_tree_sigma{1.0}; // coupled-Gumbel / lattice edge score temperature scale (0.1..10.0)
+  double dflash_tree_min_prob{0.0}; // optional marginal path probability floor (0 = hardware roofline only)
+  [[nodiscard]] bool dflash_tree_auto() const noexcept { return dflash_tree_nodes == kDFlashTreeNodesAuto; }
+  [[nodiscard]] bool dflash_tree_enabled() const noexcept {
+    return dflash_tree_nodes == kDFlashTreeNodesAuto || dflash_tree_nodes >= 2;
+  }
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   int32_t solospec_block{0};
@@ -180,8 +186,9 @@ void print_usage(const char* argv0) {
       << "  --dflash-block <auto|2..16> Optional DFlash-2 draft block size override or adaptive mode (default: 0 = config.json block_size)\n"
       << "  --dflash-max-batch <0..64>  Max concurrent slots for batched DFlash-2 (default: 0 = single-slot only)\n"
       << "  --dflash-batch-block <2..8> Verify block size W for multi-slot DFlash-2 (default: 5 = 4 drafts/slot)\n"
-      << "  --dflash-tree-nodes <0|2..32> Optional DFlash-2 CandidateSelector branching tree budget (default: 0 = linear chain)\n"
+      << "  --dflash-tree-nodes <auto|0|2..32> Optional DFlash-2 CandidateSelector branching tree budget (default: 0 = linear chain; auto = hardware-aware adaptive pruning)\n"
       << "  --dflash-tree-sigma <0.1..10> Softens DFlash-2 tree coupled-Gumbel edges (default: 1.0; >1 = wider tree)\n"
+      << "  --dflash-tree-min-prob <0..1> Optional marginal path probability floor for DFlash-2 tree pruning (default: 0.0 = roofline auto)\n"
       << "  --mtp-conf-stop <0..1>    Solo MTP confidence early-stop threshold after depth>=1 (default: 0.0 off)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
@@ -388,13 +395,19 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
       opts.dflash_batch_block = static_cast<int32_t>(n);
     } else if (arg == "--dflash-tree-nodes") {
-      int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 0 || n == 1 ||
-          n > kps::keel::NemoChonkAqlEngine::kMaxTreeNodes) {
-        err = "invalid --dflash-tree-nodes (expected 0 or 2..32)";
-        return false;
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (v == "auto") {
+        opts.dflash_tree_nodes = CliOptions::kDFlashTreeNodesAuto;
+      } else {
+        int64_t n = 0;
+        if (!parse_i64(v, n) || n < 0 || n == 1 ||
+            n > kps::keel::NemoChonkAqlEngine::kMaxTreeNodes) {
+          err = "invalid --dflash-tree-nodes (expected auto, 0, or 2..32)";
+          return false;
+        }
+        opts.dflash_tree_nodes = static_cast<int32_t>(n);
       }
-      opts.dflash_tree_nodes = static_cast<int32_t>(n);
     } else if (arg == "--dflash-tree-sigma") {
       double f = 0.0;
       if (!parse_f64(need_val(arg), f) || !(f >= 0.1 && f <= 10.0)) {
@@ -402,6 +415,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.dflash_tree_sigma = f;
+    } else if (arg == "--dflash-tree-min-prob") {
+      double f = 0.0;
+      if (!parse_f64(need_val(arg), f) || !(f >= 0.0 && f < 1.0)) {
+        err = "invalid --dflash-tree-min-prob (expected 0.0 <= p < 1.0)";
+        return false;
+      }
+      opts.dflash_tree_min_prob = f;
     } else if (arg == "--mtp-conf-stop") {
       double f = 0.0;
       if (!parse_f64(need_val(arg), f) || f < 0.0 || f > 1.0) {
@@ -2755,6 +2775,12 @@ class NanoScheduler {
     return engine_.has_solospec_litetree() || eff_verify <= 8;
   }
 
+  std::string dflash2_tree_nodes_json_value() const {
+    if (!engine_.has_dflash2_selector() || !opts_.dflash_tree_enabled()) return "0";
+    if (opts_.dflash_tree_auto()) return "\"auto\"";
+    return std::to_string(opts_.dflash_tree_nodes);
+  }
+
   std::string health_json() const {
     std::lock_guard<std::mutex> lk(stats_mu_);
     std::ostringstream oss;
@@ -2779,8 +2805,12 @@ class NanoScheduler {
         << ",\"dflash2_loaded\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash2_selector\":" << (engine_.has_dflash2_selector() ? "true" : "false")
         << ",\"dflash2_block_size\":" << (engine_.has_dflash2() ? effective_dflash2_block() : 0)
-        << ",\"dflash2_tree_nodes\":" << (engine_.has_dflash2_selector() ? opts_.dflash_tree_nodes : 0)
+        << ",\"dflash2_tree_nodes\":" << dflash2_tree_nodes_json_value()
+        << ",\"dflash2_tree_auto\":" << ((engine_.has_dflash2_selector() && opts_.dflash_tree_auto()) ? "true" : "false")
         << ",\"dflash2_tree_sigma\":" << opts_.dflash_tree_sigma
+        << ",\"dflash2_tree_min_prob\":" << opts_.dflash_tree_min_prob
+        << ",\"dflash2_tree_steps\":" << snap_.df_tree_steps
+        << ",\"dflash2_tree_last_nodes\":" << snap_.df_tree_last_nodes
         << ",\"max_batch\":" << opts_.max_batch
         << ",\"mtp_override\":" << (engine_.has_mtp_override() ? "true" : "false")
         << ",\"mtp_override_q8\":" << (engine_.mtp_override_is_q8() ? "true" : "false")
@@ -2827,6 +2857,7 @@ class NanoScheduler {
         << ",\"read_credit_ms\":" << snap_.read_credit_ms
         << ",\"write_tps\":" << snap_.write_tps
         << ",\"max_active_decode\":" << opts_.max_active_decode
+        << ",\"dflash2_tree_avg_nodes\":" << snap_.df_tree_avg_nodes
         << ",\"active_slot_tps\":" << snap_.active_slot_tps << "}";
     return oss.str();
   }
@@ -2851,7 +2882,9 @@ class NanoScheduler {
           << ",\"ckpt_pos\":" << s.ckpt_pos
           << ",\"idle_s\":" << std::fixed << std::setprecision(1) << s.idle_s
           << ",\"cache_hits\":" << s.cache_hits
-          << ",\"total_requests\":" << s.total_requests << "}";
+          << ",\"total_requests\":" << s.total_requests
+          << ",\"dflash_tree_nodes\":" << s.df_tree_last_nodes
+          << ",\"dflash_tree_avg_nodes\":" << std::fixed << std::setprecision(2) << s.df_tree_avg_nodes << "}";
     }
     oss << "]";
     return oss.str();
@@ -2896,8 +2929,10 @@ class NanoScheduler {
         << ",\"dflash2_loaded\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash2_selector\":" << (engine_.has_dflash2_selector() ? "true" : "false")
         << ",\"dflash2_block_size\":" << (engine_.has_dflash2() ? effective_dflash2_block() : 0)
-        << ",\"dflash2_tree_nodes\":" << (engine_.has_dflash2_selector() ? opts_.dflash_tree_nodes : 0)
+        << ",\"dflash2_tree_nodes\":" << dflash2_tree_nodes_json_value()
+        << ",\"dflash2_tree_auto\":" << ((engine_.has_dflash2_selector() && opts_.dflash_tree_auto()) ? "true" : "false")
         << ",\"dflash2_tree_sigma\":" << opts_.dflash_tree_sigma
+        << ",\"dflash2_tree_min_prob\":" << opts_.dflash_tree_min_prob
         << ",\"max_batch\":" << opts_.max_batch
         << ",\"solospec_spine_cap\":" << opts_.solospec_spine_cap
         << ",\"solospec_with_sampling\":true"
@@ -2962,6 +2997,9 @@ class NanoScheduler {
     int32_t draft_hit_streak{0};
     bool post_think_burst{false};
     double df_al_ema{3.0};
+    int32_t df_tree_last_nodes{0};
+    uint64_t df_tree_steps{0};
+    uint64_t df_tree_nodes_sum{0};
     kps::keel::solospec::SoloSpecCarryState carry_state;
     kps::keel::decode_opt::SoloSpecTreeScratch tree_scratch;
     kps::keel::solospec::B4VerifyCosts b4_costs;
@@ -2981,6 +3019,8 @@ class NanoScheduler {
     double idle_s{0.0};
     uint64_t cache_hits{0};
     uint64_t total_requests{0};
+    int32_t df_tree_last_nodes{0};
+    double df_tree_avg_nodes{0.0};
   };
   struct Snapshot {
     int32_t max_slots{0};
@@ -3002,6 +3042,9 @@ class NanoScheduler {
     uint64_t draft_accepted{0};
     uint64_t reuse_proposed{0};
     uint64_t reuse_accepted{0};
+    uint64_t df_tree_steps{0};
+    int32_t df_tree_last_nodes{0};
+    double df_tree_avg_nodes{0.0};
     double active_slot_tps{0.0};
     double read_share{0.0};
     double read_credit_ms{0.0};
@@ -3026,6 +3069,12 @@ class NanoScheduler {
     sn.draft_accepted = total_draft_accepted_.load(std::memory_order_relaxed);
     sn.reuse_proposed = total_reuse_proposed_.load(std::memory_order_relaxed);
     sn.reuse_accepted = total_reuse_accepted_.load(std::memory_order_relaxed);
+    sn.df_tree_steps = total_df_tree_steps_.load(std::memory_order_relaxed);
+    sn.df_tree_last_nodes = last_df_tree_nodes_.load(std::memory_order_relaxed);
+    const uint64_t df_nodes_sum = total_df_tree_nodes_sum_.load(std::memory_order_relaxed);
+    sn.df_tree_avg_nodes = (sn.df_tree_steps > 0)
+                               ? (static_cast<double>(df_nodes_sum) / static_cast<double>(sn.df_tree_steps))
+                               : 0.0;
     sn.active_slot_tps = ema_batched_slot_tps_;
     const double eff_floor =
         kps::serve::resolve_effective_read_floor_tps(opts_.read_floor_tps, opts_.min_slot_tps);
@@ -3051,6 +3100,10 @@ class NanoScheduler {
       ss.idle_s = ss.busy ? 0.0 : std::chrono::duration<double>(now - s.last_active).count();
       ss.cache_hits = s.cache_hits;
       ss.total_requests = s.total_requests;
+      ss.df_tree_last_nodes = s.df_tree_last_nodes;
+      ss.df_tree_avg_nodes = (s.df_tree_steps > 0)
+                                 ? (static_cast<double>(s.df_tree_nodes_sum) / static_cast<double>(s.df_tree_steps))
+                                 : 0.0;
       sn.total_requests += s.total_requests;
       sn.cache_hits += s.cache_hits;
       if (ss.busy) ++sn.slots_active;
@@ -3363,6 +3416,9 @@ class NanoScheduler {
     s.draft_hit_streak = 0;
     s.post_think_burst = false;
     s.df_al_ema = 3.0;
+    s.df_tree_last_nodes = 0;
+    s.df_tree_steps = 0;
+    s.df_tree_nodes_sum = 0;
     if (opts_.sam_enabled && !s.history.empty()) {
       s.local_sam.sync_history(s.history);
     }
@@ -5034,8 +5090,15 @@ class NanoScheduler {
         (thinking_steps_until_forced_close(s) > 1000000)
             ? rem_gen
             : (thinking_steps_until_forced_close(s) - 2);
+    const bool is_auto_tree = opts_.dflash_tree_auto();
+    const auto adaptive_cfg = is_auto_tree
+                                  ? engine_.adaptive_dflash2_tree_config(
+                                        static_cast<float>(opts_.dflash_tree_min_prob))
+                                  : kps::keel::muse_tree::AdaptiveTreeConfig{};
+    const int32_t tree_budget_cap =
+        is_auto_tree ? adaptive_cfg.burst_max_nodes : opts_.dflash_tree_nodes;
     const int32_t max_nodes = std::min({
-        opts_.dflash_tree_nodes,
+        tree_budget_cap,
         kps::keel::NemoChonkAqlEngine::kMaxTreeNodes,
         rem_ctx_nodes});
     const int32_t df_max_draft = std::max(1, engine_.dflash2_config().block_size - 1);
@@ -5088,7 +5151,17 @@ class NanoScheduler {
     tparams.top_p = static_cast<float>(s.req->sp.top_p);
     tparams.min_p = static_cast<float>(s.req->sp.min_p);
     tparams.gumbel_seed = gumbel_seed;
-    tparams.reserve_spine = true;
+    if (is_auto_tree) {
+      tparams.reserve_spine = false;
+      tparams.adaptive = adaptive_cfg;
+    } else {
+      tparams.reserve_spine = true;
+      if (opts_.dflash_tree_min_prob > 0.0) {
+        tparams.adaptive.profile = kps::keel::muse_tree::AdaptiveTreeProfile::Off;
+        tparams.adaptive.min_nodes = std::min<int32_t>(3, max_nodes);
+        tparams.adaptive.min_node_prob = static_cast<float>(opts_.dflash_tree_min_prob);
+      }
+    }
 
     kps::keel::muse_tree::MuseTreePlan plan{};
     const bool built = engine_.build_dflash2_selector_tree(
@@ -5101,6 +5174,12 @@ class NanoScheduler {
     }
 
     const int32_t N = plan.n_nodes;
+    s.df_tree_last_nodes = N;
+    s.df_tree_nodes_sum += static_cast<uint64_t>(N);
+    s.df_tree_steps += 1;
+    total_df_tree_steps_.fetch_add(1, std::memory_order_relaxed);
+    total_df_tree_nodes_sum_.fetch_add(static_cast<uint64_t>(N), std::memory_order_relaxed);
+    last_df_tree_nodes_.store(N, std::memory_order_relaxed);
     stats.mtp_proposed = N - 1;
     std::vector<int32_t> tree_tokens(static_cast<size_t>(N));
     std::vector<int32_t> parent_idx(static_cast<size_t>(N));
@@ -5345,7 +5424,7 @@ class NanoScheduler {
       std::vector<int32_t>& emitted,
       kps::keel::NemoChonkStepStats& stats,
       std::string& err) {
-    if (opts_.dflash_tree_nodes >= 2 && engine_.has_dflash2_selector()) {
+    if (opts_.dflash_tree_enabled() && engine_.has_dflash2_selector()) {
       return decode_dflash2_tree_single(sid, emitted, stats, err);
     }
     emitted.clear();
@@ -6342,6 +6421,9 @@ class NanoScheduler {
   std::atomic<uint64_t> total_draft_accepted_{0};
   std::atomic<uint64_t> total_reuse_proposed_{0};
   std::atomic<uint64_t> total_reuse_accepted_{0};
+  std::atomic<uint64_t> total_df_tree_steps_{0};
+  std::atomic<uint64_t> total_df_tree_nodes_sum_{0};
+  std::atomic<int32_t> last_df_tree_nodes_{0};
   uint64_t partial_cache_hits_{0};
   uint64_t pressure_evictions_{0};
   double ema_batched_slot_tps_{0.0};
@@ -7389,8 +7471,20 @@ int run_self_test() {
             "--dflash-tree-nodes", "24", "--dflash-tree-sigma", "1.5"};
         if (!check(parse_cli(7, const_cast<char**>(argv_df), o_df, e_df) &&
                    o_df.dflash_tree_nodes == 24 &&
+                   !o_df.dflash_tree_auto() &&
+                   o_df.dflash_tree_enabled() &&
                    std::fabs(o_df.dflash_tree_sigma - 1.5) < 1e-9,
                    "--dflash-tree-nodes and --dflash-tree-sigma parse")) return 1;
+        CliOptions o_df_auto{};
+        const char* argv_df_auto[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf",
+            "--dflash-tree-nodes", "auto", "--dflash-tree-min-prob", "0.12"};
+        if (!check(parse_cli(7, const_cast<char**>(argv_df_auto), o_df_auto, e_df) &&
+                   o_df_auto.dflash_tree_auto() &&
+                   o_df_auto.dflash_tree_enabled() &&
+                   o_df_auto.dflash_tree_nodes == CliOptions::kDFlashTreeNodesAuto &&
+                   std::fabs(o_df_auto.dflash_tree_min_prob - 0.12) < 1e-9,
+                   "--dflash-tree-nodes auto and --dflash-tree-min-prob parse")) return 1;
         CliOptions o_df_bad{};
         const char* argv_df_bad1[] = {
             "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-nodes", "1"};
@@ -7398,10 +7492,19 @@ int run_self_test() {
             "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-nodes", "33"};
         const char* argv_df_bad3[] = {
             "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-sigma", "0.05"};
+        const char* argv_df_bad4[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-nodes", "-1"};
+        const char* argv_df_bad5[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-min-prob", "1.0"};
+        const char* argv_df_bad6[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-min-prob", "-0.01"};
         if (!check(!parse_cli(5, const_cast<char**>(argv_df_bad1), o_df_bad, e_df) &&
                    !parse_cli(5, const_cast<char**>(argv_df_bad2), o_df_bad, e_df) &&
-                   !parse_cli(5, const_cast<char**>(argv_df_bad3), o_df_bad, e_df),
-                   "--dflash-tree-nodes / --dflash-tree-sigma bounds reject")) return 1;
+                   !parse_cli(5, const_cast<char**>(argv_df_bad3), o_df_bad, e_df) &&
+                   !parse_cli(5, const_cast<char**>(argv_df_bad4), o_df_bad, e_df) &&
+                   !parse_cli(5, const_cast<char**>(argv_df_bad5), o_df_bad, e_df) &&
+                   !parse_cli(5, const_cast<char**>(argv_df_bad6), o_df_bad, e_df),
+                   "--dflash-tree-nodes / --dflash-tree-sigma / --dflash-tree-min-prob bounds reject")) return 1;
 
         // Coupled Gumbel-Max empirical marginal matches exact target distribution (0.0000 KLD)
         const std::vector<SparseProbEntry> p_exact = {

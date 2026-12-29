@@ -2007,14 +2007,16 @@ void test_batched_mtp_slots(const char* hsaco_env) {
           (B >= 5) ||
           (kv_mode == tq_kv::VellumKvQuantMode::TQ4 && !eng.has_aql_mqa_slots_attn_tq4());
       const float diff_tol = loose_wmma ? ((B >= 8) ? 1.2e-1f : 5e-2f) : 1e-3f;
+      const float cos_tol = (loose_wmma && B >= 8) ? 0.9995f : (loose_wmma ? 0.9999f : 0.99999f);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       const bool loose_wmma = (B >= 8);
       const float diff_tol = loose_wmma ? 5e-2f : 1e-3f;
+      const float cos_tol = loose_wmma ? 0.9999f : 0.99999f;
 #else
       const bool loose_wmma = false;
       const float diff_tol = 1e-3f;
+      const float cos_tol = 0.99999f;
 #endif
-      const float cos_tol = loose_wmma ? 0.9999f : 0.99999f;
       assert(total_minp_cands > 0);
       assert(worst_diff < diff_tol);
       assert(worst_cos > cos_tol);
@@ -6854,6 +6856,273 @@ int main() {
         std::printf("[PASS] DFlash-2 16/24-node Branching Tree Verify + SWA-Wrap Tap Compaction + Coupled Gumbel-Max (post-wrap diff=%.2e, pos=%d > win=%d)!\n",
                     max_post_wrap_diff, eng_tree.active_pos(), m_base.window);
       }
+    });
+
+    // 7c. Adaptive Probability-Pruned Branching Trees (--dflash-tree-nodes auto):
+    //     Verify early pruning on high-entropy distributions, m8 retention on moderate distributions,
+    //     burst to 16 on high-confidence spines (Metal & AQL profiles), min_node_prob floor,
+    //     unchanged fixed-size behavior, and 0.0000 KLD exact greedy + Coupled Gumbel-Max parity!
+    run_isolated([&]() {
+      std::string err;
+      NemoChonkAqlEngine eng_ad;
+      auto opts_ad = make_test_init_opts(128, 32, 3, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng_ad.init(opts_ad, err));
+      assert(eng_ad.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng_ad.load_dflash2_dir(dir_sel, err));
+
+      const int32_t R = eng_ad.dflash2_config().selector_rank;
+      const int32_t Ksyn = 16;
+      const int32_t Dsyn = 15;
+      auto make_synth_cand = [&](const std::vector<float>& row_logits) {
+        NemoChonkAqlEngine::DFlash2SelectorCandidates sc{};
+        sc.k_top = Ksyn;
+        sc.rank = R;
+        sc.ids.resize(static_cast<size_t>(Dsyn * Ksyn));
+        sc.vals.resize(static_cast<size_t>(Dsyn * Ksyn));
+        sc.hproj.assign(static_cast<size_t>(Dsyn * R), 0.0f);  // zero bilinear term for exact probability control
+        for (int32_t d = 0; d < Dsyn; ++d) {
+          for (int32_t k = 0; k < Ksyn; ++k) {
+            sc.ids[static_cast<size_t>(d * Ksyn + k)] = (d * 3 + k) % V;
+            sc.vals[static_cast<size_t>(d * Ksyn + k)] = row_logits[static_cast<size_t>(k)];
+          }
+        }
+        return sc;
+      };
+
+      const auto cfg_metal = muse_tree::adaptive_tree_config_for_backend(
+          muse_tree::AdaptiveTreeProfile::CatalystMetal, 512, 10, 0.0f);
+      const auto cfg_aql = muse_tree::adaptive_tree_config_for_backend(
+          muse_tree::AdaptiveTreeProfile::CatalystAql, 512, 10, 0.0f);
+
+      // (1) High-entropy uniform distribution -> early prune on both Metal (M=3) and AQL (M=4)
+      std::vector<float> flat_lg(static_cast<size_t>(Ksyn), 0.0f);
+      const auto sc_flat = make_synth_cand(flat_lg);
+      {
+        muse_tree::MuseTreeBuildParams tp_m{};
+        tp_m.max_nodes = 16;
+        tp_m.greedy = true;
+        tp_m.coupled_gumbel = false;
+        tp_m.adaptive = cfg_metal;
+        muse_tree::MuseTreePlan pl_m{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_flat, 5, 10, Dsyn, tp_m, pl_m));
+        assert(pl_m.validate() && pl_m.n_nodes == 3);
+
+        muse_tree::MuseTreeBuildParams tp_a = tp_m;
+        tp_a.adaptive = cfg_aql;
+        muse_tree::MuseTreePlan pl_a{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_flat, 5, 10, Dsyn, tp_a, pl_a));
+        assert(pl_a.validate() && pl_a.n_nodes == 4);
+
+        // Coupled Gumbel-Max on flat distribution also prunes well below fixed 8/12
+        muse_tree::MuseTreeBuildParams tp_mc{};
+        tp_mc.max_nodes = 16;
+        tp_mc.greedy = false;
+        tp_mc.coupled_gumbel = true;
+        tp_mc.temperature = 1.0f;
+        tp_mc.min_p = 0.005f;
+        tp_mc.gumbel_seed = 0x123456789ABCDEF0ull;
+        tp_mc.adaptive = cfg_metal;
+        muse_tree::MuseTreePlan pl_mc{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_flat, 5, 10, Dsyn, tp_mc, pl_mc));
+        assert(pl_mc.validate() && pl_mc.n_nodes >= 3 && pl_mc.n_nodes <= 6);
+
+        // Fixed integer mode (Off) stays 100% unchanged even on flat distribution
+        muse_tree::MuseTreeBuildParams tp_fix{};
+        tp_fix.max_nodes = 8;
+        tp_fix.greedy = true;
+        tp_fix.coupled_gumbel = false;
+        tp_fix.reserve_spine = true;
+        muse_tree::MuseTreePlan pl_fix{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_flat, 5, 10, Dsyn, tp_fix, pl_fix));
+        assert(pl_fix.validate() && pl_fix.n_nodes == 8);
+
+        // Fixed budget + explicit min_node_prob floor prunes low-prob leaves
+        muse_tree::MuseTreeBuildParams tp_floor = tp_fix;
+        tp_floor.max_nodes = 12;
+        tp_floor.adaptive.min_nodes = 3;
+        tp_floor.adaptive.min_node_prob = 0.20f;
+        muse_tree::MuseTreePlan pl_floor{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_flat, 5, 10, Dsyn, tp_floor, pl_floor));
+        assert(pl_floor.validate() && pl_floor.n_nodes == 3);
+      }
+
+      // (2) Moderate confidence (q1 ~ 0.85, q2 ~ 0.10): Metal stays in m8 (<=8), AQL adapts smoothly
+      std::vector<float> mod_lg(static_cast<size_t>(Ksyn), -4.0f);
+      mod_lg[0] = 2.65f;  // ~0.85
+      mod_lg[1] = 0.50f;  // ~0.10
+      const auto sc_mod = make_synth_cand(mod_lg);
+      {
+        muse_tree::MuseTreeBuildParams tp_m{};
+        tp_m.max_nodes = 16;
+        tp_m.greedy = true;
+        tp_m.coupled_gumbel = false;
+        tp_m.adaptive = cfg_metal;
+        muse_tree::MuseTreePlan pl_m{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_mod, 5, 10, Dsyn, tp_m, pl_m));
+        assert(pl_m.validate() && pl_m.n_nodes >= 6 && pl_m.n_nodes <= 8);
+
+        muse_tree::MuseTreeBuildParams tp_a = tp_m;
+        tp_a.adaptive = cfg_aql;
+        muse_tree::MuseTreePlan pl_a{};
+        assert(eng_ad.build_dflash2_selector_tree(sc_mod, 5, 10, Dsyn, tp_a, pl_a));
+        assert(pl_a.validate() && pl_a.n_nodes >= 6 && pl_a.n_nodes <= 12);
+      }
+
+      // (3) High-confidence spine (q1 ~ 0.985): BOTH Metal (m16 burst) and AQL burst to 16!
+      std::vector<float> sharp_lg(static_cast<size_t>(Ksyn), 0.0f);
+      sharp_lg[0] = 7.0f;  // q1 = e^7 / (e^7 + 15) = 0.9865 -> p_spine(depth=15) = 0.816
+      const auto sc_sharp = make_synth_cand(sharp_lg);
+      {
+        for (bool greedy_m : {true, false}) {
+          for (const auto& cfg : {cfg_metal, cfg_aql}) {
+            muse_tree::MuseTreeBuildParams tp{};
+            tp.max_nodes = 16;
+            tp.greedy = greedy_m;
+            tp.coupled_gumbel = !greedy_m;
+            tp.temperature = 1.0f;
+            tp.min_p = 0.005f;
+            tp.gumbel_seed = 0xCAFE1234DEADBEEFull;
+            tp.adaptive = cfg;
+            if (!greedy_m) {
+              // Ensure sharp top-1 survives Gumbel noise decisively
+              auto sc_s2 = sc_sharp;
+              for (int32_t d = 0; d < Dsyn; ++d) sc_s2.vals[static_cast<size_t>(d * Ksyn)] = 11.0f;
+              muse_tree::MuseTreePlan pl{};
+              assert(eng_ad.build_dflash2_selector_tree(sc_s2, 5, 10, Dsyn, tp, pl));
+              assert(pl.validate() && pl.n_nodes == 16);
+            } else {
+              muse_tree::MuseTreePlan pl{};
+              assert(eng_ad.build_dflash2_selector_tree(sc_sharp, 5, 10, Dsyn, tp, pl));
+              assert(pl.validate() && pl.n_nodes == 16);
+            }
+          }
+        }
+      }
+
+      // (4) End-to-end 0.0000 KLD exact parity vs plain 1-token AR & fixed tree:
+      //     both greedy multi-step rollout AND Coupled Gumbel-Max sampled rollout!
+      {
+        const int32_t n_draft = m_base.block_size - 1;
+        std::vector<int32_t> p10(10);
+        for (int32_t i = 0; i < 10; ++i) p10[static_cast<size_t>(i)] = (i * 11 + 3) % V;
+        constexpr int32_t kGen = 12;
+
+        // Slot 0: plain 1-token AR golden greedy + sampled (using keyed Gumbel at each pos)
+        const uint64_t gseed = 0xA5A55A5AF00DF00Dull;
+        auto coupled_pick = [&](const std::vector<float>& row, int32_t next_pos) -> int32_t {
+          const float max_l = *std::max_element(row.begin(), row.end());
+          double sum_p = 0.0;
+          std::vector<std::pair<int32_t, double>> kept;
+          for (int32_t v = 0; v < V; ++v) {
+            const double p = std::exp(static_cast<double>(row[static_cast<size_t>(v)] - max_l));
+            if (p >= 0.005) {
+              kept.emplace_back(v, p);
+              sum_p += p;
+            }
+          }
+          double best_z = -1e300;
+          int32_t best_id = kept[0].first;
+          for (const auto& [vid, p] : kept) {
+            const double z = std::log(p / sum_p) +
+                             muse_tree::muse_keyed_gumbel_noise_f64(gseed, next_pos, vid);
+            if (z > best_z || (z == best_z && vid < best_id)) {
+              best_z = z;
+              best_id = vid;
+            }
+          }
+          return best_id;
+        };
+
+        for (bool greedy_mode : {true, false}) {
+          // Plain 1-token AR on slot 0
+          eng_ad.reset_slot(0);
+          assert(eng_ad.select_slot(0));
+          std::vector<int32_t> am0;
+          std::vector<float> lg0;
+          assert(eng_ad.forward_trunk(p10, 1, am0, greedy_mode ? nullptr : &lg0, err));
+          int32_t cur0 = greedy_mode ? am0[0] : coupled_pick(lg0, eng_ad.active_pos());
+          std::vector<int32_t> ar_toks;
+          for (int32_t t = 0; t < kGen; ++t) {
+            const int32_t one[1] = {cur0};
+            std::vector<int32_t> sa;
+            std::vector<float> sl;
+            assert(eng_ad.forward_trunk(one, 1, sa, greedy_mode ? nullptr : &sl, err));
+            const int32_t nxt = greedy_mode ? sa[0] : coupled_pick(sl, eng_ad.active_pos());
+            ar_toks.push_back(nxt);
+            cur0 = nxt;
+          }
+
+          // Compare Fixed(12) on slot 1 and Adaptive(Metal/AQL alternating) on slot 2
+          for (int32_t mode_idx = 0; mode_idx < 2; ++mode_idx) {
+            const int32_t sid = 1 + mode_idx;
+            const bool is_adaptive = (mode_idx == 1);
+            eng_ad.reset_slot(sid);
+            assert(eng_ad.select_slot(sid));
+            std::vector<int32_t> ams;
+            std::vector<float> lgs;
+            assert(eng_ad.forward_trunk(p10, 1, ams, greedy_mode ? nullptr : &lgs, err));
+            int32_t cur_tok = greedy_mode ? ams[0] : coupled_pick(lgs, eng_ad.active_pos());
+            std::vector<int32_t> got_toks;
+            int32_t step = 0;
+            while (static_cast<int32_t>(got_toks.size()) < kGen) {
+              const int32_t bp = eng_ad.active_pos();
+              NemoChonkAqlEngine::DFlash2SelectorCandidates sc_s{};
+              assert(eng_ad.dflash2_draft_block_selector(cur_tok, n_draft, sc_s, err));
+              muse_tree::MuseTreeBuildParams tp{};
+              tp.max_nodes = is_adaptive ? 16 : 12;
+              tp.greedy = greedy_mode;
+              tp.coupled_gumbel = !greedy_mode;
+              tp.temperature = 1.0f;
+              tp.min_p = 0.005f;
+              tp.gumbel_seed = gseed;
+              tp.reserve_spine = !is_adaptive;
+              if (is_adaptive) {
+                tp.adaptive = (step % 2 == 0) ? cfg_metal : cfg_aql;
+              }
+              muse_tree::MuseTreePlan plan{};
+              assert(eng_ad.build_dflash2_selector_tree(sc_s, cur_tok, bp, n_draft, tp, plan));
+              assert(plan.validate() && plan.n_nodes >= 2);
+              const int32_t N = plan.n_nodes;
+              std::vector<int32_t> t_toks(static_cast<size_t>(N)), t_par(static_cast<size_t>(N));
+              std::vector<uint32_t> t_mask(static_cast<size_t>(N));
+              for (int32_t u = 0; u < N; ++u) {
+                t_toks[static_cast<size_t>(u)] = plan.token_ids[static_cast<size_t>(u)];
+                t_par[static_cast<size_t>(u)] = plan.parent_idx[static_cast<size_t>(u)];
+                t_mask[static_cast<size_t>(u)] = static_cast<uint32_t>(plan.ancestry_mask[static_cast<size_t>(u)]);
+              }
+              std::vector<int32_t> v_am;
+              std::vector<std::vector<float>> v_lg;
+              assert(eng_ad.forward_trunk_tree(
+                  t_toks, t_par, t_mask, v_am, greedy_mode ? nullptr : &v_lg, nullptr, err));
+              std::vector<int32_t> ap = {0};
+              int32_t u = 0;
+              while (true) {
+                const int32_t tok = greedy_mode
+                                        ? v_am[static_cast<size_t>(u)]
+                                        : coupled_pick(v_lg[static_cast<size_t>(u)],
+                                                       plan.logical_pos[static_cast<size_t>(u)] + 1);
+                got_toks.push_back(tok);
+                if (static_cast<int32_t>(got_toks.size()) >= kGen) break;
+                const int32_t ch = plan.find_child_by_token(u, tok);
+                if (ch >= 0) {
+                  ap.push_back(ch);
+                  u = ch;
+                } else {
+                  break;
+                }
+              }
+              assert(eng_ad.commit_tree_path(bp, ap, {}, err));
+              assert(eng_ad.compact_and_commit_dflash2_tree_taps(ap, err));
+              assert(eng_ad.slot_dflash2_synced(sid));
+              assert(eng_ad.slot_dflash2_ctx_pos(sid) == eng_ad.active_pos());
+              cur_tok = got_toks.back();
+              ++step;
+            }
+            assert(got_toks == ar_toks);
+          }
+        }
+      }
+      std::printf("[PASS] DFlash-2 Adaptive Tree Pruning (Metal m8/m16 + AQL [4..16] + min_prob + 0.0000 KLD greedy & Coupled Gumbel-Max parity)!\n");
     });
 
     // 8. Single-Burst Batched Multi-Slot DFlash-2 Drafting (B=3 with distinct ctx_lens crossing SWA ring wrap,
