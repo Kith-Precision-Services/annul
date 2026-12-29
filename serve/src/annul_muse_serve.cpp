@@ -4491,6 +4491,13 @@ template <typename Pred>
   }
   return true;
 }
+
+// Clamp a PP plain cohort ring to 1 round whenever the wave fell out of GPU tree speculation
+// solely because every slot is taking a 1-token MuseToolConstraint masked step, so the wave
+// immediately re-enters run_pp_dflash2_cohort_ring on the next token instead of running 64 AR rounds.
+[[nodiscard]] constexpr int32_t clamp_pp_plain_ring_rounds(int32_t base_rounds, bool all_masked_tool_pause) noexcept {
+  return all_masked_tool_pause ? std::min<int32_t>(base_rounds, 1) : base_rounds;
+}
 // A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
 // When `allow_heterogeneous_sampling` is true (Coupled Gumbel-Max DFlash-2), every eligible slot
 // joins the same GPU tree wave with its own per-stream sampling parameters.
@@ -7360,6 +7367,7 @@ class MuseScheduler {
         const bool try_df_tree_batch =
             !handled_batch && !try_ss_tree_batch && engine_.has_dflash2_gpu_tree() && opts_.dflash_tree_max_nodes() > 0 &&
             (B >= 2 || reads_waiting) && B <= df_max_wave && opts_.coupled_gumbel;
+        bool df_tree_wave_allowed = false;
         if (try_ss_tree_batch || try_df_tree_batch) {
           int32_t tree_cap = try_ss_tree_batch ? opts_.solospec_tree_nodes : opts_.dflash_tree_max_nodes();
           const int32_t tgt_bucket = effective_verify_bucket();
@@ -7399,6 +7407,7 @@ class MuseScheduler {
           if (try_df_tree_batch && !df_crossover_allows) {
             spec_ar_crossover_steps_.fetch_add(1, std::memory_order_relaxed);
           }
+          df_tree_wave_allowed = try_df_tree_batch && df_crossover_allows && per_stream_nodes >= min_per_stream;
           const int32_t draft_width = try_ss_tree_batch ? engine_.solospec_config().block_size : 0;
           const int32_t need_span = std::max(draft_width, per_stream_nodes);
           const int32_t fit_span = df_crossover_allows ? need_span : 1;
@@ -8053,6 +8062,21 @@ class MuseScheduler {
             if (any_logits && nr >= 4u) sampler_pool_.parallel_for(nr, sample_one);
             else for (size_t b = 0; b < nr; ++b) sample_one(b);
           };
+          const auto is_masked_tool_pause_slot = [&](int32_t sid) noexcept {
+            const auto& job = *slots_[static_cast<size_t>(sid)].job;
+            return engine_.slot_dflash2_synced(sid) &&
+                   tools_may_draft(job) &&
+                   job.constraint.active() && !job.constraint.may_draft() &&
+                   tree_job_fits(job, sampling_needs_exact_head(job));
+          };
+          const auto all_slots_masked_tool_pause = [&](std::span<const int32_t> sids) noexcept {
+            return should_resume_plain_dflash_taps(
+                /*fallback_can_resume=*/false, df_tree_wave_allowed, sids, is_masked_tool_pause_slot);
+          };
+          const auto plain_resume_dflash_taps = [&](std::span<const int32_t> sids) noexcept {
+            return should_resume_plain_dflash_taps(
+                fallback.can_resume(), df_tree_wave_allowed, sids, is_masked_tool_pause_slot);
+          };
           const int32_t n_prefill_ring = prefilling_job_count();
           int32_t ring_max_rounds = 64;
           if (n_prefill_ring > 0) {
@@ -8062,6 +8086,8 @@ class MuseScheduler {
                 n_prefill_ring + pending_prefill_count(), engine_.cold_read_steps());
           }
           if (engine_.pp_active() && !mixed_tree && B >= static_cast<size_t>(engine_.pp_stage_count())) {
+            ring_max_rounds = clamp_pp_plain_ring_rounds(
+                ring_max_rounds, all_slots_masked_tool_pause(active_sids));
             for (int32_t sid : active_sids) {
               ring_max_rounds = std::min(ring_max_rounds, opts_.ctx - engine_.slot_pos(sid));
             }
@@ -8071,19 +8097,6 @@ class MuseScheduler {
               if (B == 0) handled_batch = true;
             }
           }
-          const auto plain_resume_dflash_taps = [&](std::span<const int32_t> sids) noexcept {
-            const bool gpu_tree_ready =
-                opts_.coupled_gumbel && opts_.dflash_tree_max_nodes() >= 2 && engine_.has_dflash2_gpu_tree();
-            return should_resume_plain_dflash_taps(
-                fallback.can_resume(), gpu_tree_ready, sids,
-                [&](int32_t sid) noexcept {
-                  const auto& job = *slots_[static_cast<size_t>(sid)].job;
-                  return engine_.slot_dflash2_synced(sid) &&
-                         tools_may_draft(job) &&
-                         job.constraint.active() && !job.constraint.may_draft() &&
-                         tree_job_fits(job, sampling_needs_exact_head(job));
-                });
-          };
           if (!handled_batch && engine_.pp_active() && !mixed_tree && ring_max_rounds >= 1 &&
               B >= static_cast<size_t>(engine_.pp_stage_count())) {
             // Re-sync batch_toks/flags if prune_wave_oom_slots dropped any slot.

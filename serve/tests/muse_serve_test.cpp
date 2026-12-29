@@ -2385,6 +2385,12 @@ int main() {
       assert(should_resume_plain_dflash_taps(true, false, std::span(pair_sids).first(1), [&](int32_t) noexcept {
         return false;
       }));
+      // PP plain cohort ring round clamp: an all-masked-tool-pause wave (wave.n_tree == 0, !mixed_tree, B >= pp_stages)
+      // runs 1 pipelined masked round and immediately returns to run_pp_dflash2_cohort_ring, while crossover waves keep 64.
+      assert(clamp_pp_plain_ring_rounds(64, /*all_masked_tool_pause=*/true) == 1);
+      assert(clamp_pp_plain_ring_rounds(16, /*all_masked_tool_pause=*/true) == 1);
+      assert(clamp_pp_plain_ring_rounds(0, /*all_masked_tool_pause=*/true) == 0);
+      assert(clamp_pp_plain_ring_rounds(64, /*all_masked_tool_pause=*/false) == 64);
     }
 
     std::printf("[PASS] Wave 6 P1 + 6.1: --dflash-tree-nodes auto, 32<->16 hysteresis, tool-trie forced spine, lazy per-slot SAM, B>=2 masked tool tap sync\n");
