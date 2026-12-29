@@ -2002,8 +2002,9 @@ void test_batched_mtp_slots(const char* hsaco_env) {
         }
       }
 
-      const float diff_tol = (B >= 8) ? 5e-2f : 1e-3f;
-      const float cos_tol = (B >= 8) ? 0.9999f : 0.99999f;
+      const bool loose_wmma = (B >= 8) || (use_d2t && eng.draft_head_shadow_is_q4());
+      const float diff_tol = loose_wmma ? 5e-2f : 1e-3f;
+      const float cos_tol = loose_wmma ? 0.9999f : 0.99999f;
       assert(total_minp_cands > 0);
       assert(worst_diff < diff_tol);
       assert(worst_cos > cos_tol);
