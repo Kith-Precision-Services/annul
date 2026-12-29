@@ -3707,7 +3707,7 @@ class MuseGlimmerEngine {
         !solospec_tail_fusion_loaded_ &&
         (n_layers > 1);
     const int32_t req_groups = can_slice_layers ? std::max<int32_t>(1, prefill_layer_groups) : 1;
-    const int32_t min_slice_chunk = std::min<int32_t>(64, std::max<int32_t>(8, opts_.max_batch));
+    const int32_t min_slice_chunk = std::min<int32_t>(256, std::max<int32_t>(8, opts_.max_batch));
 
     int32_t done_here = 0;
     std::vector<int32_t> argmax;
