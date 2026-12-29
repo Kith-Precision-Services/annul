@@ -18,6 +18,7 @@
 #include "kps/keel/nemochonk_aql_kernels.hpp"
 #include "kps/keel/nemochonk_gguf_loader.hpp"
 #include "kps/keel/pixtral_vision_engine.hpp"
+#include "kps/keel/prefill_width.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 
@@ -293,7 +294,8 @@ namespace kps::keel {
 struct NemoChonkInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 8192;
-  int32_t max_batch = 512;
+  int32_t max_batch = kDefaultMaxBatch;
+  bool auto_max_batch_uma = false;  // Auto-promote max_batch -> kAutoUmaMaxBatch ONLY on large UMA AQL hosts, never discrete VRAM (prefill_width.hpp)
   int32_t max_slots = 1;
   int32_t warm_mtp_max_tokens = 32;
   bool elastic_kv = true;
@@ -332,6 +334,7 @@ class NemoChonkAqlEngine {
   NemoChonkAqlEngine& operator=(const NemoChonkAqlEngine&) = delete;
 
   [[nodiscard]] const NemoChonkArchConfig& arch() const noexcept { return arch_; }
+  [[nodiscard]] const NemoChonkInitOptions& opts() const noexcept { return opts_; }
   [[nodiscard]] int32_t max_slots() const noexcept { return std::max<int32_t>(1, opts_.max_slots); }
   [[nodiscard]] int32_t active_slot() const noexcept { return active_slot_; }
   [[nodiscard]] int32_t pos() const noexcept { return slot_pos(active_slot_); }
@@ -542,6 +545,8 @@ class NemoChonkAqlEngine {
 #endif
   }
   [[nodiscard]] bool has_mtp() const noexcept { return arch_.n_mtp_blocks > 0; }
+  // The bite this engine takes in one pass, after init() has read the prefill-width rule.
+  [[nodiscard]] int32_t max_batch() const noexcept { return opts_.max_batch; }
   [[nodiscard]] bool elastic_kv_enabled() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return elastic_kv_active_;
@@ -634,6 +639,38 @@ class NemoChonkAqlEngine {
     size_t tot = 0;
     for (int32_t i = 0; i < max_slots(); ++i) tot += slot_checkpoint_bytes(i);
     return tot;
+  }
+  [[nodiscard]] size_t slot_prefill_streams_bytes(int32_t slot) const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return 0;
+    return slots_[static_cast<size_t>(slot)].prefill_streams_buf.size;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (slot < 0 || static_cast<size_t>(slot) >= mslots_.size()) return 0;
+    return mslots_[static_cast<size_t>(slot)].prefill_streams_buf.size;
+#else
+    if (slot < 0 || static_cast<size_t>(slot) >= host_slots_.size()) return 0;
+    return host_slots_[static_cast<size_t>(slot)].prefill_streams.capacity() * sizeof(float);
+#endif
+  }
+  [[nodiscard]] size_t total_prefill_streams_bytes() const noexcept {
+    size_t tot = 0;
+    for (int32_t i = 0; i < max_slots(); ++i) tot += slot_prefill_streams_bytes(i);
+    return tot;
+  }
+  void release_slot_prefill_streams(int32_t slot) noexcept {
+    if (slot < 0 || slot >= max_slots()) return;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (static_cast<size_t>(slot) >= slots_.size()) return;
+    if (kfd_) kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_streams_buf);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (static_cast<size_t>(slot) >= mslots_.size()) return;
+    metal_dev_.free_shared(mslots_[static_cast<size_t>(slot)].prefill_streams_buf);
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) return;
+    auto& ps = host_slots_[static_cast<size_t>(slot)].prefill_streams;
+    ps.clear();
+    ps.shrink_to_fit();
+#endif
   }
   // Save a lightweight host-RAM GDP state checkpoint at the slot's current pos so
   // partial prefix reuse (e.g. when a client strips assistant thinking on the next
@@ -823,6 +860,12 @@ class NemoChonkAqlEngine {
       kfd_.reset();
       return false;
     }
+    // The one prefill-width rule, read here because only now is the device known to be a host's own
+    // memory rather than a card's. Before any weights are loaded, so the host's available memory is
+    // still the host's; the serve reads max_batch() back afterwards for the width it hands us.
+    opts_.max_batch = resolve_auto_max_batch(
+        opts_.max_batch, opts_.auto_max_batch_uma, kfd_->is_discrete_vram(),
+        static_cast<size_t>(catalyst::read_linux_mem_available_bytes()));
     if (opts_.hsaco_path.empty()) {
       err = "NemoChonkInitOptions::hsaco_path is required for Catalyst-AQL";
       shutdown();
@@ -902,6 +945,7 @@ class NemoChonkAqlEngine {
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
     clear_slot_checkpoint(slot);
+    release_slot_prefill_streams(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
     std::fill(s.mtp_last_h.begin(), s.mtp_last_h.end(), 0.0f);
     if (kfd_ && (s.gdp_ssm_buf.size || s.gdp_conv_buf.size)) {
@@ -944,6 +988,7 @@ class NemoChonkAqlEngine {
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
     clear_slot_checkpoint(slot);
+    release_slot_prefill_streams(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
     std::fill(s.mtp_last_h.begin(), s.mtp_last_h.end(), 0.0f);
     metal_dev_.free_shared(s.gdp_ssm_buf);
@@ -971,6 +1016,7 @@ class NemoChonkAqlEngine {
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
     clear_slot_checkpoint(slot);
+    release_slot_prefill_streams(slot);
     for (auto& v : s.gdp_ssm) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : s.gdp_conv) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : s.dsa_k) std::fill(v.begin(), v.end(), 0.0f);
@@ -992,6 +1038,7 @@ class NemoChonkAqlEngine {
       weight_slabs_.clear();
       for (auto& sl : slots_) {
         invalidate_slot_baked_plans(sl, /*free_ka=*/true);
+        kfd_->free_buffer(sl.prefill_streams_buf);
         kfd_->free_buffer(sl.gdp_ssm_buf);
         kfd_->free_buffer(sl.gdp_conv_buf);
         sl.dsa_idx_bands.shutdown();
@@ -1052,6 +1099,7 @@ class NemoChonkAqlEngine {
     for (auto& s : m_weight_slabs_) metal_dev_.free_shared(s);
     m_weight_slabs_.clear();
     for (auto& sl : mslots_) {
+      metal_dev_.free_shared(sl.prefill_streams_buf);
       metal_dev_.free_shared(sl.gdp_ssm_buf);
       metal_dev_.free_shared(sl.gdp_conv_buf);
       for (auto& ch : sl.kv_chunks) metal_dev_.free_shared(ch);
@@ -1124,6 +1172,37 @@ class NemoChonkAqlEngine {
     return prefill_impl(tokens, &vis, out_next_tok, out_last_logits, warm_mtp, err);
   }
 
+  bool finalize_prefill_mtp_warm(
+      std::span<const int32_t> tokens,
+      int32_t base_m,
+      const std::vector<float>* all_h,
+      bool warm_mtp,
+      std::string& err) {
+    const int32_t N = static_cast<int32_t>(tokens.size());
+    const bool need_h = (warm_mtp && has_mtp() && N > 1 && opts_.warm_mtp_max_tokens > 0 && all_h != nullptr);
+    if (need_h) {
+      const int32_t n_warm = std::min<int32_t>(N - 1, opts_.warm_mtp_max_tokens);
+      const int32_t start_p = (N - 1) - n_warm;
+      if (start_p > 0 || active_pos() == N) {
+        set_active_mtp_valid_start(base_m + start_p);
+      }
+      const int32_t D = arch_.dim;
+      for (int32_t p = start_p; p + 1 < N; ++p) {
+        int32_t dummy_tok = 0;
+        if (!forward_mtp_one_ext(tokens[static_cast<size_t>(p + 1)], base_m + p,
+                                 all_h->data() + static_cast<size_t>(p) * D,
+                                 /*compute_logits=*/false, dummy_tok, err)) {
+          return false;
+        }
+      }
+      set_active_mtp_pos(active_pos() - 1);
+    } else {
+      set_active_mtp_valid_start(std::max(0, active_pos() - 1));
+      set_active_mtp_pos(std::max(0, active_pos() - 1));
+    }
+    return true;
+  }
+
   bool prefill_impl(
       std::span<const int32_t> tokens,
       const VisionScatterView* vis,
@@ -1145,27 +1224,55 @@ class NemoChonkAqlEngine {
       return false;
     }
     out_next_tok = argmax[0];
-    if (need_h) {
-      const int32_t n_warm = std::min<int32_t>(N - 1, opts_.warm_mtp_max_tokens);
-      const int32_t start_p = (N - 1) - n_warm;
-      if (start_p > 0 || active_pos() == N) {
-        set_active_mtp_valid_start(base_m + start_p);
-      }
-      const int32_t D = arch_.dim;
-      for (int32_t p = start_p; p + 1 < N; ++p) {
-        int32_t dummy_tok = 0;
-        if (!forward_mtp_one_ext(tokens[static_cast<size_t>(p + 1)], base_m + p,
-                                 all_h.data() + static_cast<size_t>(p) * D,
-                                 /*compute_logits=*/false, dummy_tok, err)) {
-          return false;
-        }
-      }
-      set_active_mtp_pos(active_pos() - 1);
-    } else {
-      set_active_mtp_valid_start(std::max(0, active_pos() - 1));
-      set_active_mtp_pos(std::max(0, active_pos() - 1));
+    return finalize_prefill_mtp_warm(tokens, base_m, need_h ? &all_h : nullptr, warm_mtp, err);
+  }
+
+  // Resumable layer-group prefill slice: runs blocks [block_begin, block_end) for a single
+  // chunk `tokens` (<= opts_.max_batch) using the active slot's per-slot `prefill_streams_buf`,
+  // allowing multi-slot decode waves to interleave between layer groups with 0 ULP drift.
+  // Advances cur_pos by M and computes final readout/logits ONLY when block_end == arch_.n_blocks.
+  bool forward_trunk_layer_group(
+      std::span<const int32_t> tokens,
+      int32_t block_begin,
+      int32_t block_end,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::vector<float>* out_all_h,
+      std::string& err,
+      const VisionScatterView* vis_scatter = nullptr,
+      bool use_prefill_streams = true) {
+    if (!model_loaded_) {
+      err = "NemoChonk model not loaded";
+      return false;
     }
-    return true;
+    const int32_t M = static_cast<int32_t>(tokens.size());
+    if (M <= 0) return true;
+    if (M > opts_.max_batch) {
+      err = "forward_trunk_layer_group requires tokens.size() <= opts_.max_batch";
+      return false;
+    }
+    if (active_pos() + M > opts_.max_ctx) {
+      err = "NemoChonk context length exceeded max_ctx";
+      return false;
+    }
+    const int32_t eff_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
+    const int32_t eff_end = (block_end < 0) ? arch_.n_blocks
+                                            : std::clamp<int32_t>(block_end, eff_begin, arch_.n_blocks);
+    if (eff_end < arch_.n_blocks) {
+      n_logit_rows = 0;
+    } else if (n_logit_rows < 0 || n_logit_rows > M) {
+      n_logit_rows = 1;
+    }
+    if (out_all_h && eff_end == arch_.n_blocks) {
+      out_all_h->clear();
+      out_all_h->reserve(static_cast<size_t>(M) * arch_.dim);
+    }
+    return forward_trunk_chunk_slice(
+        tokens, eff_begin, eff_end, use_prefill_streams, n_logit_rows, out_argmax,
+        (eff_end == arch_.n_blocks) ? out_last_logits : nullptr,
+        (eff_end == arch_.n_blocks) ? out_all_h : nullptr,
+        err, vis_scatter);
   }
 
   // Run M tokens through the 40-block trunk starting at cur_pos_, updating KV & GDP state.
@@ -3974,6 +4081,7 @@ class NemoChonkAqlEngine {
     catalyst::KvBands dsa_kv_tq4_bands{};
     catalyst::KvBands dsa_kv_f16_bands{};
     catalyst::KvBands dsa_idx_bands{};
+    catalyst::KfdBuffer prefill_streams_buf{};
     size_t dsa_backed_pages = 0;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
@@ -5268,6 +5376,24 @@ class NemoChonkAqlEngine {
                                     vis_scatter);
   }
 
+  bool forward_trunk_chunk_slice(
+      std::span<const int32_t> tokens,
+      int32_t block_begin,
+      int32_t block_end,
+      bool use_prefill_streams,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::vector<float>* out_all_h,
+      std::string& err,
+      const VisionScatterView* vis_scatter = nullptr) {
+    return forward_trunk_chunk_impl(
+        tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
+        std::span<const int32_t>{}, nullptr, false, err, vis_scatter,
+        /*multi_verify_w=*/1, nullptr, nullptr,
+        block_begin, block_end, use_prefill_streams);
+  }
+
   bool forward_slots_aql(
       std::span<const int32_t> slot_ids,
       std::span<const int32_t> tokens,
@@ -5459,9 +5585,22 @@ class NemoChonkAqlEngine {
       const VisionScatterView* vis_scatter = nullptr,
       int32_t multi_verify_w = 1,
       std::vector<float>* out_flat_logits = nullptr,
-      std::vector<MinpRowData>* out_minp_rows = nullptr) {
+      std::vector<MinpRowData>* out_minp_rows = nullptr,
+      int32_t block_begin = 0,
+      int32_t block_end = -1,
+      bool use_prefill_streams = false) {
+    const int32_t eff_block_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
+    const int32_t eff_block_end = (block_end < 0)
+                                      ? arch_.n_blocks
+                                      : std::clamp<int32_t>(block_end, eff_block_begin, arch_.n_blocks);
+    const bool is_full_blocks = (eff_block_begin == 0 && eff_block_end == arch_.n_blocks);
     const bool is_multi = !multi_slots.empty();
     const bool is_multi_verify = (is_multi && multi_verify_w > 1);
+    if ((!is_full_blocks || use_prefill_streams) && (is_multi || tree_mode)) {
+      err = "NemoChonk layer-group prefill slice is only supported for single-slot prefill";
+      return false;
+    }
+    if (eff_block_begin == eff_block_end) return true;
     const bool has_vis_scatter = (vis_scatter != nullptr && vis_scatter->n_rows > 0);
     if (has_vis_scatter && is_multi) {
       err = "NemoChonk multimodal scatter is not supported in multi-slot decode";
@@ -5474,6 +5613,21 @@ class NemoChonkAqlEngine {
     const int32_t S = arch_.num_residuals;
     auto& sl = slots_[static_cast<size_t>(active_slot_)];
     const int32_t pos0 = is_multi ? 0 : sl.cur_pos;
+    if (use_prefill_streams) {
+      const size_t need_streams_bytes =
+          static_cast<size_t>(M) * static_cast<size_t>(S) * static_cast<size_t>(D) * sizeof(float);
+      if (sl.prefill_streams_buf.size < need_streams_bytes) {
+        if (eff_block_begin > 0) {
+          err = "NemoChonk prefill_streams_buf missing on mid-chunk layer-group resume";
+          return false;
+        }
+        kfd_->free_buffer(sl.prefill_streams_buf);
+        if (!kfd_->alloc_coherent_uma(align_up(need_streams_bytes, 4096u), 2ull << 20,
+                                      sl.prefill_streams_buf, err)) {
+          return false;
+        }
+      }
+    }
     int32_t n_sparse_slots = 0;
     int32_t max_sparse_seq = 0;
     int32_t max_slot_seq = 0;
@@ -5560,7 +5714,8 @@ class NemoChonkAqlEngine {
     const bool use_shortlist =
         (sl_ready_ && !want_dense_logits && n_logit_rows >= 1 && n_logit_rows <= 8);
     const bool can_use_baked =
-        (!has_vis_scatter && !tree_mode && !is_multi && M >= 1 && M <= kMaxVerifyW && n_logit_rows == M &&
+        (is_full_blocks && !use_prefill_streams &&
+         !has_vis_scatter && !tree_mode && !is_multi && M >= 1 && M <= kMaxVerifyW && n_logit_rows == M &&
          out_all_h == nullptr && out_all_logits == nullptr &&
          !(sl_ready_ && want_dense_logits) &&
          (!sparse_dsa || sparse_tile_rows == M));
@@ -5919,70 +6074,75 @@ class NemoChonkAqlEngine {
                        });
     };
 
-    // 1. Embed & replicate to 3 streams
-    if (!emit(k_.embed_streams, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
-              [&](catalyst::KernargPacker& kp) {
-                return kp.push_ptr(dev_token_embd_, err) &&
-                       kp.push_ptr(sc_va(sc_.tok_off), err) &&
-                       kp.push_ptr(sc_va(sc_.streams_off), err) &&
-                       kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
-                       kp.push<int32_t>(S, err) && kp.push<int32_t>(embed_fmt_, err);
-              })) {
-      return false;
-    }
+    const uint64_t streams_base_va =
+        use_prefill_streams ? sl.prefill_streams_buf.va : sc_va(sc_.streams_off);
 
-    // 1b. Optional Pixtral Vision embedding scatter into all wide-residual streams
-    if (has_vis_scatter) {
-      if (!k_.vis_scatter_streams) {
-        err = "NemoChonk HSACO missing k_nc_scatter_embeds_streams_f32 kernel";
-        return false;
-      }
-      const int32_t vn = vis_scatter->n_rows;
-      if (vn > M || !vis_scatter->host_embeds || !vis_scatter->local_rows) {
-        err = "NemoChonk invalid VisionScatterView";
-        return false;
-      }
-      for (int32_t i = 0; i < vn; ++i) {
-        const int32_t lr = vis_scatter->local_rows[i];
-        if (lr < 0 || lr >= M) {
-          err = "NemoChonk VisionScatterView row out of chunk bounds";
-          return false;
-        }
-      }
-      const size_t emb_bytes = static_cast<size_t>(vn) * static_cast<size_t>(D) * sizeof(float);
-      const size_t row_bytes = static_cast<size_t>(vn) * sizeof(int32_t);
-      if (vis_scatter_buf_.size < emb_bytes) {
-        kfd_->free_buffer(vis_scatter_buf_);
-        const size_t cap = std::max<size_t>(emb_bytes, static_cast<size_t>(opts_.max_batch) * D * sizeof(float));
-        if (!kfd_->alloc_coherent_uma(cap, 2ull << 20, vis_scatter_buf_, err)) return false;
-      }
-      if (vis_scatter_rows_buf_.size < row_bytes) {
-        kfd_->free_buffer(vis_scatter_rows_buf_);
-        const size_t cap = std::max<size_t>(row_bytes, static_cast<size_t>(opts_.max_batch) * sizeof(int32_t));
-        if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, cap), 2ull << 20, vis_scatter_rows_buf_, err)) {
-          return false;
-        }
-      }
-      std::memcpy(vis_scatter_buf_.cpu_bytes(), vis_scatter->host_embeds, emb_bytes);
-      std::memcpy(vis_scatter_rows_buf_.cpu_bytes(), vis_scatter->local_rows, row_bytes);
-      std::atomic_thread_fence(std::memory_order_release);
-      if (!emit(k_.vis_scatter_streams, static_cast<uint32_t>(vn), 1, 1, 256, 1, 1,
+    // 1. Embed & replicate to 3 streams (only on initial block slice)
+    if (eff_block_begin == 0) {
+      if (!emit(k_.embed_streams, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                 [&](catalyst::KernargPacker& kp) {
-                  return kp.push_ptr(vis_scatter_buf_.va, err) &&
-                         kp.push_ptr(vis_scatter_rows_buf_.va, err) &&
-                         kp.push_ptr(sc_va(sc_.streams_off), err) &&
-                         kp.push<int32_t>(vn, err) && kp.push<int32_t>(D, err) &&
-                         kp.push<int32_t>(S, err);
+                  return kp.push_ptr(dev_token_embd_, err) &&
+                         kp.push_ptr(sc_va(sc_.tok_off), err) &&
+                         kp.push_ptr(streams_base_va, err) &&
+                         kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<int32_t>(S, err) && kp.push<int32_t>(embed_fmt_, err);
                 })) {
         return false;
       }
+
+      // 1b. Optional Pixtral Vision embedding scatter into all wide-residual streams
+      if (has_vis_scatter) {
+        if (!k_.vis_scatter_streams) {
+          err = "NemoChonk HSACO missing k_nc_scatter_embeds_streams_f32 kernel";
+          return false;
+        }
+        const int32_t vn = vis_scatter->n_rows;
+        if (vn > M || !vis_scatter->host_embeds || !vis_scatter->local_rows) {
+          err = "NemoChonk invalid VisionScatterView";
+          return false;
+        }
+        for (int32_t i = 0; i < vn; ++i) {
+          const int32_t lr = vis_scatter->local_rows[i];
+          if (lr < 0 || lr >= M) {
+            err = "NemoChonk VisionScatterView row out of chunk bounds";
+            return false;
+          }
+        }
+        const size_t emb_bytes = static_cast<size_t>(vn) * static_cast<size_t>(D) * sizeof(float);
+        const size_t row_bytes = static_cast<size_t>(vn) * sizeof(int32_t);
+        if (vis_scatter_buf_.size < emb_bytes) {
+          kfd_->free_buffer(vis_scatter_buf_);
+          const size_t cap = std::max<size_t>(emb_bytes, static_cast<size_t>(opts_.max_batch) * D * sizeof(float));
+          if (!kfd_->alloc_coherent_uma(cap, 2ull << 20, vis_scatter_buf_, err)) return false;
+        }
+        if (vis_scatter_rows_buf_.size < row_bytes) {
+          kfd_->free_buffer(vis_scatter_rows_buf_);
+          const size_t cap = std::max<size_t>(row_bytes, static_cast<size_t>(opts_.max_batch) * sizeof(int32_t));
+          if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, cap), 2ull << 20, vis_scatter_rows_buf_, err)) {
+            return false;
+          }
+        }
+        std::memcpy(vis_scatter_buf_.cpu_bytes(), vis_scatter->host_embeds, emb_bytes);
+        std::memcpy(vis_scatter_rows_buf_.cpu_bytes(), vis_scatter->local_rows, row_bytes);
+        std::atomic_thread_fence(std::memory_order_release);
+        if (!emit(k_.vis_scatter_streams, static_cast<uint32_t>(vn), 1, 1, 256, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(vis_scatter_buf_.va, err) &&
+                           kp.push_ptr(vis_scatter_rows_buf_.va, err) &&
+                           kp.push_ptr(streams_base_va, err) &&
+                           kp.push<int32_t>(vn, err) && kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(S, err);
+                  })) {
+          return false;
+        }
+      }
     }
 
-    // 2. All 40 trunk blocks (with fused wide_write_read_rms deleting 79+ barriers!)
+    // 2. Trunk blocks [eff_block_begin, eff_block_end) (with fused wide_write_read_rms!)
     bool next_attn_preloaded = false;
     bool final_head_preloaded = false;
     const int32_t n_final = out_all_h ? M : std::max(1, n_logit_rows);
-    for (int32_t b = 0; b < arch_.n_blocks; ++b) {
+    for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
       const auto& db = dev_blocks_[static_cast<size_t>(b)];
       const bool dual_shortcut = db.has_moe && db.has_shortcut_moe && (db.hc_moe_read != 0);
       // Shortcut MoE Dual-Stream Co-Schedule: for M<=7, the routed MoE branch reads norm2/x2
@@ -5992,13 +6152,13 @@ class NemoChonkAqlEngine {
       const int32_t L_ov = arch_.moe_latent_dim;
       const int32_t H_exp_ov = arch_.expert_hidden_dim;
 
-      // Wide-residual read + RMSNorm for mixer (already done by previous block's fused wide_write_read_rms when b > 0!)
+      // Wide-residual read + RMSNorm for mixer (already done by previous block's fused wide_write_read_rms when b > eff_block_begin!)
       const uint64_t x1_bf16_va = (M >= 4) ? sc_va(sc_.x_bf16_off) : 0ull;
       const uint64_t x2_bf16_va = (M >= 4) ? sc_va(sc_.x2_bf16_off) : 0ull;
       if (!next_attn_preloaded) {
         if (!emit(k_.wide_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](catalyst::KernargPacker& kp) {
-                    return kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                    return kp.push_ptr(streams_base_va, err) &&
                            kp.push_ptr(db.hc_attn_read, err) &&
                            kp.push_ptr(db.attn_norm, err) &&
                            kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
@@ -6774,7 +6934,7 @@ class NemoChonkAqlEngine {
       if (db.has_dense_ffn || db.has_moe) {
         if (!emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                   [&](catalyst::KernargPacker& kp) {
-                    return kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                    return kp.push_ptr(streams_base_va, err) &&
                            kp.push_ptr(sc_va(sc_.upd1_off), err) &&
                            kp.push_ptr(0ull, err) &&
                            kp.push_ptr(db.hc_attn_write, err) &&
@@ -6820,7 +6980,7 @@ class NemoChonkAqlEngine {
       } else {
         if (!emit(k_.wide_write, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1,
                   256, 1, 1, [&](catalyst::KernargPacker& kp) {
-                    return kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                    return kp.push_ptr(streams_base_va, err) &&
                            kp.push_ptr(sc_va(sc_.upd1_off), err) &&
                            kp.push_ptr(0ull, err) &&
                            kp.push_ptr(db.hc_attn_write, err) &&
@@ -6834,13 +6994,13 @@ class NemoChonkAqlEngine {
 
       // FFN sublayer (Dense OR Latent Shortcut MXFP4 MoE)
       auto emit_ffn_write_and_next = [&](uint64_t ffn_upd2_va) -> bool {
-        if (b + 1 < arch_.n_blocks) {
+        if (b + 1 < eff_block_end) {
           const auto& nb = dev_blocks_[static_cast<size_t>(b + 1)];
           const bool nxt_dual = nb.has_moe && nb.has_shortcut_moe && (nb.hc_moe_read != 0);
           next_attn_preloaded = true;
           return emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                       [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                        return kp.push_ptr(streams_base_va, err) &&
                                kp.push_ptr(sc_va(sc_.upd1_off), err) &&
                                kp.push_ptr(ffn_upd2_va, err) &&
                                kp.push_ptr(db.hc_ffn_write, err) &&
@@ -6861,11 +7021,11 @@ class NemoChonkAqlEngine {
                                kp.push<int32_t>(S, err) && kp.push<float>(arch_.norm_eps, err);
                       });
         }
-        if (n_final == M) {
+        if (eff_block_end == arch_.n_blocks && n_final == M) {
           final_head_preloaded = true;
           return emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
                       [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                        return kp.push_ptr(streams_base_va, err) &&
                                kp.push_ptr(sc_va(sc_.upd1_off), err) &&
                                kp.push_ptr(ffn_upd2_va, err) &&
                                kp.push_ptr(db.hc_ffn_write, err) &&
@@ -6885,7 +7045,7 @@ class NemoChonkAqlEngine {
         }
         return emit(k_.wide_write, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1,
                     256, 1, 1, [&](catalyst::KernargPacker& kp) {
-                      return kp.push_ptr(sc_va(sc_.streams_off), err) &&
+                      return kp.push_ptr(streams_base_va, err) &&
                              kp.push_ptr(sc_va(sc_.upd1_off), err) &&
                              kp.push_ptr(ffn_upd2_va, err) &&
                              kp.push_ptr(db.hc_ffn_write, err) &&
@@ -7207,10 +7367,16 @@ class NemoChonkAqlEngine {
       }
     }
 
+    if (eff_block_end < arch_.n_blocks) {
+      if (!flush_burst()) return false;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      return true;
+    }
+
     // 3. Final wide-residual readout + output_norm (already done when fused with block 39!)
     const int32_t row_start = M - n_final;
     const uint64_t final_streams_va =
-        sc_va(sc_.streams_off) + static_cast<size_t>(row_start) * S * D * sizeof(float);
+        streams_base_va + static_cast<size_t>(row_start) * S * D * sizeof(float);
     if (!final_head_preloaded) {
       if (!emit(k_.wide_read_rms, static_cast<uint32_t>(n_final), 1, 1, 256, 1, 1,
                 [&](catalyst::KernargPacker& kp) {
@@ -10998,6 +11164,7 @@ class NemoChonkAqlEngine {
     catalyst_metal::MetalUmaAlloc gdp_conv_buf{};
     catalyst_metal::MetalUmaAlloc chunk_ptrs_buf{};
     catalyst_metal::MetalUmaAlloc chunk_f16_ptrs_buf{};
+    catalyst_metal::MetalUmaAlloc prefill_streams_buf{};
     std::vector<catalyst_metal::MetalUmaAlloc> kv_chunks;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
@@ -11332,6 +11499,23 @@ class NemoChonkAqlEngine {
     return forward_trunk_chunk_metal_impl(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
                                           std::span<const int32_t>{}, out_all_logits, false, err,
                                           vis_scatter);
+  }
+
+  bool forward_trunk_chunk_slice(
+      std::span<const int32_t> tokens,
+      int32_t block_begin,
+      int32_t block_end,
+      bool use_prefill_streams,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::vector<float>* out_all_h,
+      std::string& err,
+      const VisionScatterView* vis_scatter = nullptr) {
+    return forward_trunk_chunk_metal_impl(
+        tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
+        std::span<const int32_t>{}, nullptr, false, err, vis_scatter,
+        block_begin, block_end, use_prefill_streams);
   }
 
  public:
@@ -11814,8 +11998,21 @@ class NemoChonkAqlEngine {
       std::vector<std::vector<float>>* out_all_logits,
       bool tree_mode,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      int32_t block_begin = 0,
+      int32_t block_end = -1,
+      bool use_prefill_streams = false) {
+    const int32_t eff_block_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
+    const int32_t eff_block_end = (block_end < 0)
+                                      ? arch_.n_blocks
+                                      : std::clamp<int32_t>(block_end, eff_block_begin, arch_.n_blocks);
+    const bool is_full_blocks = (eff_block_begin == 0 && eff_block_end == arch_.n_blocks);
     const bool is_multi = !multi_slots.empty();
+    if ((!is_full_blocks || use_prefill_streams) && (is_multi || tree_mode)) {
+      err = "NemoChonk Metal backend: layer-group prefill slice is only supported for single-slot prefill";
+      return false;
+    }
+    if (eff_block_begin == eff_block_end) return true;
     const bool has_vis_scatter = (vis_scatter != nullptr && vis_scatter->n_rows > 0);
     if (has_vis_scatter && is_multi) {
       err = "NemoChonk Metal backend: vision scatter is not supported in multi-slot decode";
@@ -11891,9 +12088,23 @@ class NemoChonkAqlEngine {
       }
     }
 
-    // Pre-allocate & populate optional Pixtral vision scatter buffers BEFORE burst.begin()
-    // so MetalBurstBuilder binds their MTLBuffers into the encoder residency set on the first call.
-    if (has_vis_scatter) {
+    // Pre-allocate per-slot prefill streams & optional Pixtral vision scatter buffers BEFORE
+    // burst.begin() so MetalBurstBuilder binds their MTLBuffers into the encoder residency set.
+    if (use_prefill_streams) {
+      const size_t need_streams_bytes =
+          static_cast<size_t>(M) * static_cast<size_t>(S) * static_cast<size_t>(D) * sizeof(float);
+      if (sl.prefill_streams_buf.size < need_streams_bytes) {
+        if (eff_block_begin > 0) {
+          err = "NemoChonk Metal prefill_streams_buf missing on mid-chunk layer-group resume";
+          return false;
+        }
+        metal_dev_.free_shared(sl.prefill_streams_buf);
+        if (!metal_dev_.alloc_shared(align_up(need_streams_bytes, 4096u), sl.prefill_streams_buf, err)) {
+          return false;
+        }
+      }
+    }
+    if (eff_block_begin == 0 && has_vis_scatter) {
       if (!mk_.vis_scatter_streams) {
         err = "NemoChonk Metal library missing k_nc_scatter_embeds_streams_f32 kernel";
         return false;
@@ -11932,6 +12143,8 @@ class NemoChonkAqlEngine {
 
     const bool idx_tq4 = idx_k_is_tq4();
     auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+    const uint64_t streams_base_va =
+        use_prefill_streams ? sl.prefill_streams_buf.gpu_addr : sc_va(sc_.streams_off);
     catalyst_metal::MetalBurstBuilder burst(metal_dev_);
     if (!burst.begin(err)) return false;
 
@@ -11940,35 +12153,37 @@ class NemoChonkAqlEngine {
                              x_va, qs_va, qd_va, m_rows, K);
     };
 
-    // 1. Embed & replicate to 3 streams
-    if (!burst.push_args(*mk_.embed_streams, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                         dev_token_embd_, sc_va(sc_.tok_off), sc_va(sc_.streams_off),
-                         M, D, S, embed_fmt_)) {
-      return false;
-    }
-
-    // 1b. Optional Pixtral Vision embedding scatter into all wide-residual streams
-    if (has_vis_scatter) {
-      const int32_t vn = vis_scatter->n_rows;
-      if (!burst.push_args(*mk_.vis_scatter_streams, static_cast<uint32_t>(vn), 1u, 1u,
-                           256u, 1u, 1u, true, err,
-                           m_vis_scatter_buf_.gpu_addr, m_vis_scatter_rows_buf_.gpu_addr,
-                           sc_va(sc_.streams_off), vn, D, S)) {
+    // 1. Embed & replicate to 3 streams (only on initial block slice)
+    if (eff_block_begin == 0) {
+      if (!burst.push_args(*mk_.embed_streams, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
+                           dev_token_embd_, sc_va(sc_.tok_off), streams_base_va,
+                           M, D, S, embed_fmt_)) {
         return false;
+      }
+
+      // 1b. Optional Pixtral Vision embedding scatter into all wide-residual streams
+      if (has_vis_scatter) {
+        const int32_t vn = vis_scatter->n_rows;
+        if (!burst.push_args(*mk_.vis_scatter_streams, static_cast<uint32_t>(vn), 1u, 1u,
+                             256u, 1u, 1u, true, err,
+                             m_vis_scatter_buf_.gpu_addr, m_vis_scatter_rows_buf_.gpu_addr,
+                             streams_base_va, vn, D, S)) {
+          return false;
+        }
       }
     }
 
-    // 2. All trunk blocks
+    // 2. Trunk blocks [eff_block_begin, eff_block_end)
     bool next_attn_preloaded = false;
     bool final_head_preloaded = false;
     const int32_t n_final = (out_all_h || tree_mode) ? M : std::max(1, n_logit_rows);
-    for (int32_t b = 0; b < arch_.n_blocks; ++b) {
+    for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
       const auto& db = dev_blocks_[static_cast<size_t>(b)];
       const bool dual_shortcut = db.has_moe && db.has_shortcut_moe && (db.hc_moe_read != 0);
 
       if (!next_attn_preloaded) {
         if (!burst.push_args(*mk_.wide_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                             sc_va(sc_.streams_off), db.hc_attn_read, db.attn_norm,
+                             streams_base_va, db.hc_attn_read, db.attn_norm,
                              sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                              dual_shortcut ? db.hc_moe_read : 0ull,
                              dual_shortcut ? db.ffn_pre_exp_norm : 0ull,
@@ -12328,7 +12543,7 @@ class NemoChonkAqlEngine {
 
       if (db.has_dense_ffn || db.has_moe) {
         if (!burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                             sc_va(sc_.streams_off), sc_va(sc_.upd1_off), 0ull,
+                             streams_base_va, sc_va(sc_.upd1_off), 0ull,
                              db.hc_attn_write, db.hc_attn_mix, db.hc_ffn_read, db.ffn_norm,
                              sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                              0ull, 0ull, 0ull, 0ull, 0ull,
@@ -12338,19 +12553,19 @@ class NemoChonkAqlEngine {
       } else {
         if (!burst.push_args(*mk_.wide_write, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1u,
                              256u, 1u, 1u, true, err,
-                             sc_va(sc_.streams_off), sc_va(sc_.upd1_off), 0ull,
+                             streams_base_va, sc_va(sc_.upd1_off), 0ull,
                              db.hc_attn_write, db.hc_attn_mix, M, D, S)) {
           return false;
         }
       }
 
       auto emit_ffn_write_and_next = [&](uint64_t ffn_upd2_va) -> bool {
-        if (b + 1 < arch_.n_blocks) {
+        if (b + 1 < eff_block_end) {
           const auto& nb = dev_blocks_[static_cast<size_t>(b + 1)];
           const bool nxt_dual = nb.has_moe && nb.has_shortcut_moe && (nb.hc_moe_read != 0);
           next_attn_preloaded = true;
           return burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                                 sc_va(sc_.streams_off), sc_va(sc_.upd1_off), ffn_upd2_va,
+                                 streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
                                  db.hc_ffn_write, db.hc_ffn_mix, nb.hc_attn_read, nb.attn_norm,
                                  sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                                  nxt_dual ? nb.hc_moe_read : 0ull,
@@ -12360,10 +12575,10 @@ class NemoChonkAqlEngine {
                                  nxt_dual ? sc_va(sc_.x2_qd_off) : 0ull,
                                  M, D, S, arch_.norm_eps);
         }
-        if (n_final == M) {
+        if (eff_block_end == arch_.n_blocks && n_final == M) {
           final_head_preloaded = true;
           return burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                                 sc_va(sc_.streams_off), sc_va(sc_.upd1_off), ffn_upd2_va,
+                                 streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
                                  db.hc_ffn_write, db.hc_ffn_mix, dev_hc_head_read_, dev_output_norm_,
                                  sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
                                  0ull, 0ull, 0ull, 0ull, 0ull,
@@ -12371,7 +12586,7 @@ class NemoChonkAqlEngine {
         }
         return burst.push_args(*mk_.wide_write, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1u,
                                256u, 1u, 1u, true, err,
-                               sc_va(sc_.streams_off), sc_va(sc_.upd1_off), ffn_upd2_va,
+                               streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
                                db.hc_ffn_write, db.hc_ffn_mix, M, D, S);
       };
 
@@ -12425,10 +12640,16 @@ class NemoChonkAqlEngine {
       }
     }
 
+    if (eff_block_end < arch_.n_blocks) {
+      if (!burst.submit_and_wait(err)) return false;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      return true;
+    }
+
     // 3. Final wide-residual readout + output_norm
     const int32_t row_start = M - n_final;
     const uint64_t final_streams_va =
-        sc_va(sc_.streams_off) + static_cast<size_t>(row_start) * S * D * sizeof(float);
+        streams_base_va + static_cast<size_t>(row_start) * S * D * sizeof(float);
     if (!final_head_preloaded) {
       if (!burst.push_args(*mk_.wide_read_rms, static_cast<uint32_t>(n_final), 1u, 1u, 256u, 1u, 1u, true, err,
                            final_streams_va, dev_hc_head_read_, dev_output_norm_,
@@ -13228,6 +13449,7 @@ class NemoChonkAqlEngine {
     std::vector<std::vector<std::vector<float>>> gdp_ssm_trace, gdp_conv_trace;
     std::vector<std::vector<float>> dsa_k, dsa_v, dsa_idx_k;
     std::vector<float> trunk_last_h, mtp_last_h, tree_h_trace;
+    std::vector<float> prefill_streams;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
     std::vector<std::vector<float>> ckpt_ssm, ckpt_conv;
@@ -13564,6 +13786,23 @@ class NemoChonkAqlEngine {
     }
   }
 
+  bool forward_trunk_chunk_slice(
+      std::span<const int32_t> tokens,
+      int32_t block_begin,
+      int32_t block_end,
+      bool use_prefill_streams,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::vector<float>* out_all_h,
+      std::string& err,
+      const VisionScatterView* vis_scatter = nullptr) {
+    return forward_trunk_chunk(
+        tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h, err,
+        nullptr, vis_scatter, {}, {}, false,
+        block_begin, block_end, use_prefill_streams);
+  }
+
   bool forward_trunk_chunk(
       std::span<const int32_t> tokens,
       int32_t n_logit_rows,
@@ -13575,49 +13814,77 @@ class NemoChonkAqlEngine {
       const VisionScatterView* vis_scatter = nullptr,
       std::span<const int32_t> parent_idx = {},
       std::span<const uint32_t> ancestry_mask = {},
-      bool tree_mode = false) {
-    (void)err;
+      bool tree_mode = false,
+      int32_t block_begin = 0,
+      int32_t block_end = -1,
+      bool use_prefill_streams = false) {
+    const int32_t eff_block_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
+    const int32_t eff_block_end = (block_end < 0)
+                                      ? arch_.n_blocks
+                                      : std::clamp<int32_t>(block_end, eff_block_begin, arch_.n_blocks);
+    const bool is_full_blocks = (eff_block_begin == 0 && eff_block_end == arch_.n_blocks);
+    if ((!is_full_blocks || use_prefill_streams) && tree_mode) {
+      err = "NemoChonk host layer-group prefill slice is not supported in tree_mode";
+      return false;
+    }
+    if (eff_block_begin == eff_block_end) return true;
     const int32_t M = static_cast<int32_t>(tokens.size());
     const int32_t D = arch_.dim;
     const int32_t S = arch_.num_residuals;
     auto& sl = host_slots_[static_cast<size_t>(active_slot_)];
     const int32_t pos0 = sl.cur_pos;
 
-    // Embed -> 3 streams
-    std::vector<float> streams(static_cast<size_t>(M) * S * D, 0.0f);
-    for (int32_t m = 0; m < M; ++m) {
-      const int32_t tok = tokens[static_cast<size_t>(m)];
-      std::vector<float> e(static_cast<size_t>(D), 0.0f);
-      if (host_weights_.token_embd.format == VellumQuantFormat::F32) {
-        const auto* p = reinterpret_cast<const float*>(host_weights_.token_embd.data) + static_cast<size_t>(tok) * D;
-        std::memcpy(e.data(), p, static_cast<size_t>(D) * sizeof(float));
-      } else if (host_weights_.token_embd.format == VellumQuantFormat::BF16) {
-        const auto* p = reinterpret_cast<const uint16_t*>(host_weights_.token_embd.data) + static_cast<size_t>(tok) * D;
-        for (int32_t c = 0; c < D; ++c) e[c] = bf16_to_f32_host(p[c]);
-      } else {
-        const int32_t nblk = D / 32;
-        const uint8_t* rp = host_weights_.token_embd.data + static_cast<size_t>(tok) * nblk * 34u;
-        for (int32_t b = 0; b < nblk; ++b) {
-          uint16_t db; std::memcpy(&db, rp + b * 34u, 2);
-          const float d = f16_to_f32_host(db);
-          for (int32_t j = 0; j < 32; ++j) {
-            e[b * 32 + j] = d * static_cast<float>(static_cast<int8_t>(rp[b * 34u + 2u + j]));
+    const size_t need_streams_elems = static_cast<size_t>(M) * static_cast<size_t>(S) * static_cast<size_t>(D);
+    std::vector<float> local_streams;
+    if (use_prefill_streams) {
+      if (sl.prefill_streams.size() < need_streams_elems) {
+        if (eff_block_begin > 0) {
+          err = "NemoChonk host prefill_streams missing on mid-chunk layer-group resume";
+          return false;
+        }
+        sl.prefill_streams.assign(need_streams_elems, 0.0f);
+      }
+    } else {
+      local_streams.assign(need_streams_elems, 0.0f);
+    }
+    auto& streams = use_prefill_streams ? sl.prefill_streams : local_streams;
+
+    // Embed -> 3 streams (only on initial block slice)
+    if (eff_block_begin == 0) {
+      for (int32_t m = 0; m < M; ++m) {
+        const int32_t tok = tokens[static_cast<size_t>(m)];
+        std::vector<float> e(static_cast<size_t>(D), 0.0f);
+        if (host_weights_.token_embd.format == VellumQuantFormat::F32) {
+          const auto* p = reinterpret_cast<const float*>(host_weights_.token_embd.data) + static_cast<size_t>(tok) * D;
+          std::memcpy(e.data(), p, static_cast<size_t>(D) * sizeof(float));
+        } else if (host_weights_.token_embd.format == VellumQuantFormat::BF16) {
+          const auto* p = reinterpret_cast<const uint16_t*>(host_weights_.token_embd.data) + static_cast<size_t>(tok) * D;
+          for (int32_t c = 0; c < D; ++c) e[c] = bf16_to_f32_host(p[c]);
+        } else {
+          const int32_t nblk = D / 32;
+          const uint8_t* rp = host_weights_.token_embd.data + static_cast<size_t>(tok) * nblk * 34u;
+          for (int32_t b = 0; b < nblk; ++b) {
+            uint16_t db; std::memcpy(&db, rp + b * 34u, 2);
+            const float d = f16_to_f32_host(db);
+            for (int32_t j = 0; j < 32; ++j) {
+              e[b * 32 + j] = d * static_cast<float>(static_cast<int8_t>(rp[b * 34u + 2u + j]));
+            }
           }
         }
-      }
-      for (int32_t s = 0; s < S; ++s) {
-        std::memcpy(streams.data() + (static_cast<size_t>(m) * S + s) * D, e.data(),
-                    static_cast<size_t>(D) * sizeof(float));
-      }
-    }
-    if (vis_scatter && vis_scatter->n_rows > 0) {
-      for (int32_t i = 0; i < vis_scatter->n_rows; ++i) {
-        const int32_t dst = vis_scatter->local_rows[i];
-        if (dst < 0 || dst >= M) continue;
-        const float* sp = vis_scatter->host_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
         for (int32_t s = 0; s < S; ++s) {
-          std::memcpy(streams.data() + (static_cast<size_t>(dst) * S + s) * D, sp,
+          std::memcpy(streams.data() + (static_cast<size_t>(m) * S + s) * D, e.data(),
                       static_cast<size_t>(D) * sizeof(float));
+        }
+      }
+      if (vis_scatter && vis_scatter->n_rows > 0) {
+        for (int32_t i = 0; i < vis_scatter->n_rows; ++i) {
+          const int32_t dst = vis_scatter->local_rows[i];
+          if (dst < 0 || dst >= M) continue;
+          const float* sp = vis_scatter->host_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
+          for (int32_t s = 0; s < S; ++s) {
+            std::memcpy(streams.data() + (static_cast<size_t>(dst) * S + s) * D, sp,
+                        static_cast<size_t>(D) * sizeof(float));
+          }
         }
       }
     }
@@ -13653,7 +13920,11 @@ class NemoChonkAqlEngine {
     };
 
     int32_t gdp_cur = 0, dsa_cur = 0;
-    for (int32_t b = 0; b < arch_.n_blocks; ++b) {
+    for (int32_t b = 0; b < eff_block_begin; ++b) {
+      if (host_weights_.blocks[static_cast<size_t>(b)].is_gdp) ++gdp_cur;
+      else ++dsa_cur;
+    }
+    for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
       const auto& blk = host_weights_.blocks[static_cast<size_t>(b)];
       std::vector<float> norm1, norm2;
       wide_read_rms(blk.hc_attn_read, blk.attn_norm, norm1);
@@ -13914,6 +14185,10 @@ class NemoChonkAqlEngine {
         }
         wide_write(ffn_upd, blk.hc_ffn_write, blk.hc_ffn_mix);
       }
+    }
+
+    if (eff_block_end < arch_.n_blocks) {
+      return true;
     }
 
     // Final readout + output_norm

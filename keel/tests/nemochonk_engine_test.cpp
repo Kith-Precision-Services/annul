@@ -4556,5 +4556,141 @@ int main() {
     }
     std::printf("[PASS] conf_stop on the card stops where the CPU state machine does (0 to 4 valid drafts)\n");
   });
+
+  // Resumable Layer-Group Prefill Yielding: bit-identical 0-ULP logits & MTP warm parity
+  // even when multi-slot decode waves and another slot's layer-group prefill clobber scratch_buf_
+  // between every single trunk block, plus 0-byte prefill_streams reclaim!
+  run_isolated([&]() {
+    const auto bq_gguf = build_blendq_dsa_nemochonk_gguf(/*n_trunk_dsa=*/4u, /*idx_topk=*/8u);
+    std::vector<std::span<const uint8_t>> bq_shards = {
+        std::span<const uint8_t>(bq_gguf.data(), bq_gguf.size())};
+    std::string lerr;
+    NemoChonkAqlEngine eng;
+    auto opts = make_test_init_opts(128, 16, 4, tq_kv::VellumKvQuantMode::TQ4, hsaco_env);
+    opts.kv_blendq = "balanced";
+    assert(eng.init(opts, lerr) && eng.load_model_from_memory(bq_shards, lerr));
+    const int32_t n_blocks = eng.arch().n_blocks;
+    assert(n_blocks == 5);
+
+    const std::vector<int32_t> long_prompt = {
+        3, 17, 41, 7, 29, 11, 53, 5, 37, 13, 47, 19, 61, 2, 23, 31,
+        43, 59, 9, 27, 15, 35, 21, 39, 8, 51, 14, 49};  // 28 = 16 + 12 (> dsa_topk=8)
+
+    // Baseline monolithic prefill + 6 MTP-3 greedy decode tokens on slot 0
+    eng.select_slot(0);
+    int32_t ref_tok = -1;
+    std::vector<float> ref_lg;
+    assert(eng.prefill(long_prompt, ref_tok, &ref_lg, /*warm_mtp=*/true, lerr));
+    std::vector<int32_t> ref_gen = {ref_tok};
+    {
+      int32_t cur = ref_tok;
+      while (ref_gen.size() < 7u) {
+        std::vector<int32_t> em;
+        NemoChonkStepStats st{};
+        assert(eng.decode_greedy_step(cur, 3, em, st, lerr));
+        for (int32_t t : em) {
+          if (ref_gen.size() < 7u) ref_gen.push_back(t);
+        }
+        cur = em.back();
+      }
+    }
+
+    // Reset slot 0; stand up slots 1 & 2 as active multi-slot writers and slot 3 as a concurrent prefiller
+    eng.reset_slot(0);
+    assert(eng.total_prefill_streams_bytes() == 0);
+    const std::vector<int32_t> w1_p = {4, 12, 19, 27, 33};
+    const std::vector<int32_t> w2_p = {6, 15, 22, 31, 44, 52, 9, 18, 25, 38};
+    const std::vector<int32_t> p3_chunk = {10, 20, 30, 40, 50, 60, 5, 25};
+    int32_t w1_tok = 0, w2_tok = 0;
+    eng.select_slot(1);
+    assert(eng.prefill(w1_p, w1_tok, nullptr, false, lerr));
+    eng.select_slot(2);
+    assert(eng.prefill(w2_p, w2_tok, nullptr, false, lerr));
+
+    std::vector<float> sliced_lg, all_h;
+    std::vector<int32_t> am;
+    int32_t sliced_tok = -1;
+    int32_t p3_b = 0;
+    size_t off = 0;
+    while (off < long_prompt.size()) {
+      const size_t clen = std::min<size_t>(16u, long_prompt.size() - off);
+      const bool is_last = (off + clen == long_prompt.size());
+      const auto cspan = std::span<const int32_t>(long_prompt.data() + off, clen);
+      eng.select_slot(0);
+      const int32_t base_m = eng.active_mtp_pos_public();
+      const int32_t pos_before_chunk = eng.active_pos();
+
+      // Step 1 block at a time, interleaving multi-slot decode & slot 3 prefill between EVERY block!
+      for (int32_t b = 0; b < n_blocks; ++b) {
+        eng.select_slot(0);
+        const bool last_slice = (b + 1 == n_blocks);
+        assert(eng.forward_trunk_layer_group(
+            cspan, b, b + 1,
+            (is_last && last_slice) ? 1 : 0,
+            am,
+            (is_last && last_slice) ? &sliced_lg : nullptr,
+            (is_last && last_slice) ? &all_h : nullptr,
+            lerr, nullptr, /*use_prefill_streams=*/true));
+        assert(eng.slot_prefill_streams_bytes(0) > 0);
+        if (!last_slice) {
+          assert(eng.active_pos() == pos_before_chunk);
+        } else {
+          assert(eng.active_pos() == pos_before_chunk + static_cast<int32_t>(clen));
+        }
+
+        // Clobber global scratch_buf_ with multi-slot batched decode on slots {1, 2}!
+        const int32_t sids[2] = {1, 2};
+        const int32_t in_toks[2] = {w1_tok, w2_tok};
+        std::vector<int32_t> dec_am;
+        assert(eng.forward_decode_slots(sids, in_toks, dec_am, nullptr, lerr));
+        w1_tok = dec_am[0];
+        w2_tok = dec_am[1];
+
+        // Also advance 1 block on slot 3's independent prefill_streams_buf!
+        if (p3_b < n_blocks) {
+          eng.select_slot(3);
+          std::vector<int32_t> am3;
+          assert(eng.forward_trunk_layer_group(
+              p3_chunk, p3_b, p3_b + 1, (p3_b + 1 == n_blocks) ? 1 : 0,
+              am3, nullptr, nullptr, lerr, nullptr, /*use_prefill_streams=*/true));
+          ++p3_b;
+        }
+      }
+      if (is_last) {
+        eng.select_slot(0);
+        sliced_tok = am[0];
+        assert(eng.finalize_prefill_mtp_warm(cspan, base_m, &all_h, /*warm_mtp=*/true, lerr));
+      }
+      off += clen;
+    }
+
+    eng.release_slot_prefill_streams(0);
+    eng.release_slot_prefill_streams(3);
+    assert(eng.total_prefill_streams_bytes() == 0);
+
+    const float slice_md = max_abs_diff_vec(sliced_lg, ref_lg);
+    assert(sliced_tok == ref_tok);
+    assert(slice_md == 0.0f);
+
+    // Verify MTP-3 continuation matches bit-for-bit after layer-group prefill!
+    eng.select_slot(0);
+    std::vector<int32_t> sliced_gen = {sliced_tok};
+    {
+      int32_t cur = sliced_tok;
+      while (sliced_gen.size() < 7u) {
+        std::vector<int32_t> em;
+        NemoChonkStepStats st{};
+        assert(eng.decode_greedy_step(cur, 3, em, st, lerr));
+        for (int32_t t : em) {
+          if (sliced_gen.size() < 7u) sliced_gen.push_back(t);
+        }
+        cur = em.back();
+      }
+    }
+    assert(sliced_gen == ref_gen);
+    for (int32_t s = 0; s < 4; ++s) eng.reset_slot(s);
+    assert(eng.total_prefill_streams_bytes() == 0);
+    std::printf("[PASS] Resumable layer-group prefill yielding: 0.00e+00 logit diff & 7/7 MTP-3 parity across interleaved multi-slot decode!\n");
+  });
   return 0;
 }
