@@ -340,4 +340,363 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_radix(
     if (out_margins != nullptr) out_margins[m] = s_gmax - thr_lo;
   }
 }
+
+#if !defined(__CUDACC__) && !ANNUL_AMD_GFX12
+// Ordered uint32_t key matching kps::keel::lm_head_sl::float_to_ordered_u32:
+// maps NaN/Inf to 0u strictly below all finite floats; strictly monotone across finite FP32.
+__device__ __forceinline__ uint32_t muse_sl_float_to_ordered_u32(float v) noexcept {
+  uint32_t bits = 0u;
+  __builtin_memcpy(&bits, &v, 4);
+  if ((bits & 0x7FFFFFFFu) >= 0x7F800000u) return 0u;
+  const uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+  return bits ^ mask;
+}
+
+__device__ __forceinline__ float muse_sl_ordered_u32_to_float(uint32_t key) noexcept {
+  const uint32_t mask = (key & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+  const uint32_t bits = key ^ mask;
+  float v = 0.0f;
+  __builtin_memcpy(&v, &bits, 4);
+  return v;
+}
+
+// Split-K 4-Banked Full-Vocab Radix Top-K (gfx1151, M <= 16, N_in > 16384):
+// - Interleaved 4-bank s_hist[2048][4] = exact 32 KiB LDS (2 WGs/CU, 0 bank conflicts)
+// - Single-pass wave-ballot Split-K emit -> saturates all 40 CUs across full 202K vocab
+// - Exact 3-pass 32-bit radix (11+11+10 bits) guarantees every score > threshold is selected
+// State layout [M, 8]: [0]=prefix/thr_key, [1]=rem, [2]=gmax_key, [3]=cnt_gt,
+//                      [4]=emit_gt_wr, [5]=emit_eq_wr, [6]=target_k, [7]=reserved.
+extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_clear(
+    uint32_t* __restrict__ hist,          // [M, 2048]
+    uint32_t* __restrict__ state,         // [M, 8]
+    int32_t M,
+    int32_t N_in,
+    int32_t K,
+    int32_t id_stride) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  uint32_t* hr = hist + static_cast<size_t>(m) * 2048u;
+  for (int32_t i = tid; i < 2048; i += 256) hr[i] = 0u;
+  if (tid == 0) {
+    const uint32_t target_k = static_cast<uint32_t>(max(0, min(K, min(N_in, id_stride))));
+    uint32_t* st = state + static_cast<size_t>(m) * 8u;
+    st[0] = 0u;
+    st[1] = target_k;
+    st[2] = 0u;
+    st[3] = 0u;
+    st[4] = 0u;
+    st[5] = 0u;
+    st[6] = target_k;
+    st[7] = 0u;
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) k_muse_lm_head_topk_hist(
+    const float* __restrict__ scores,     // [M, N_in]
+    uint32_t* __restrict__ hist,          // [M, 2048]
+    uint32_t* __restrict__ state,         // [M, 8]
+    int32_t M,
+    int32_t N_in,
+    int32_t pass_idx) {
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t bank = tid & 3;
+  const int32_t n_bins = (pass_idx == 2) ? 1024 : 2048;
+  const uint32_t shift = (pass_idx == 0) ? 21u : ((pass_idx == 1) ? 10u : 0u);
+  const uint32_t mask = static_cast<uint32_t>(n_bins - 1);
+  const uint32_t prev_shift = (pass_idx == 1) ? 21u : 10u;
+  uint32_t* st = state + static_cast<size_t>(m) * 8u;
+  const uint32_t prefix = st[0];
+
+  __shared__ uint32_t s_hist[2048][4];
+  uint4* sh4 = reinterpret_cast<uint4*>(s_hist);
+  for (int32_t i = tid; i < n_bins; i += 256) sh4[i] = make_uint4(0u, 0u, 0u, 0u);
+  __syncthreads();
+
+  const float* row = scores + static_cast<size_t>(m) * static_cast<size_t>(N_in);
+  const int32_t bx = static_cast<int32_t>(blockIdx.x);
+  const int32_t gx = static_cast<int32_t>(gridDim.x);
+  const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+  uint32_t lmax_u = 0u;
+
+  auto acc_key = [&](uint32_t k) __attribute__((always_inline)) {
+    if (pass_idx == 0) {
+      lmax_u = max(lmax_u, k);
+      atomicAdd(&s_hist[k >> 21u][bank], 1u);
+    } else if ((k >> prev_shift) == prefix) {
+      atomicAdd(&s_hist[(k >> shift) & mask][bank], 1u);
+    }
+  };
+
+  if (aligned4) {
+    const int32_t n4 = N_in >> 2;
+    const int32_t chunk4 = (n4 + gx - 1) / gx;
+    const int32_t i4_start = bx * chunk4;
+    const int32_t i4_end = min(n4, i4_start + chunk4);
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (int32_t i = i4_start + tid; i < i4_end; i += 256) {
+      const float4 v = row4[i];
+      acc_key(muse_sl_float_to_ordered_u32(v.x));
+      acc_key(muse_sl_float_to_ordered_u32(v.y));
+      acc_key(muse_sl_float_to_ordered_u32(v.z));
+      acc_key(muse_sl_float_to_ordered_u32(v.w));
+    }
+    if (bx == 0) {
+      for (int32_t i = (n4 << 2) + tid; i < N_in; i += 256) {
+        acc_key(muse_sl_float_to_ordered_u32(row[i]));
+      }
+    }
+  } else {
+    const int32_t chunk = (N_in + gx - 1) / gx;
+    const int32_t i_start = bx * chunk;
+    const int32_t i_end = min(N_in, i_start + chunk);
+    for (int32_t i = i_start + tid; i < i_end; i += 256) {
+      acc_key(muse_sl_float_to_ordered_u32(row[i]));
+    }
+  }
+
+  if (pass_idx == 0) {
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      lmax_u = max(lmax_u, __shfl_xor(lmax_u, off, 32));
+    }
+    if (lane == 0 && lmax_u > 0u) atomicMax(&st[2], lmax_u);
+  }
+  __syncthreads();
+
+  uint32_t* hr = hist + static_cast<size_t>(m) * 2048u;
+  for (int32_t i = tid; i < n_bins; i += 256) {
+    const uint4 v = sh4[i];
+    const uint32_t c = v.x + v.y + v.z + v.w;
+    if (c > 0u) atomicAdd(&hr[i], c);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_pick(
+    uint32_t* __restrict__ hist,          // [M, 2048]
+    uint32_t* __restrict__ state,         // [M, 8]
+    int32_t M,
+    int32_t pass_idx) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t n_bins = (pass_idx == 2) ? 1024 : 2048;
+  const int32_t bits = (pass_idx == 2) ? 10 : 11;
+  const int32_t n_active = n_bins >> 3;  // 128 or 256 threads x 8 bins each
+
+  __shared__ uint32_t s_h[2048];
+  __shared__ uint32_t s_w[8];
+  __shared__ uint32_t s_found;
+  __shared__ uint32_t s_bstar;
+  __shared__ uint32_t s_gt_add;
+  __shared__ uint32_t s_total;
+
+  uint32_t* hr = hist + static_cast<size_t>(m) * 2048u;
+  for (int32_t i = tid; i < n_bins; i += 256) {
+    s_h[i] = hr[i];
+    hr[i] = 0u;
+  }
+  if (tid == 0) { s_found = 0u; s_bstar = 0u; s_gt_add = 0u; s_total = 0u; }
+  __syncthreads();
+
+  uint32_t ts = 0u;
+  if (tid < n_active) {
+    const int32_t base_desc = (n_bins - 1) - tid * 8;
+#pragma unroll
+    for (int32_t j = 0; j < 8; ++j) ts += s_h[base_desc - j];
+  }
+  uint32_t incl = ts;
+#pragma unroll
+  for (int32_t d = 1; d < 32; d <<= 1) {
+    const int32_t v = __shfl_up(static_cast<int32_t>(incl), d, 32);
+    if (lane >= d) incl += static_cast<uint32_t>(v);
+  }
+  if (lane == 31) s_w[wave] = incl;
+  __syncthreads();
+
+  uint32_t wave_excl = 0u;
+  for (int32_t w = 0; w < wave; ++w) wave_excl += s_w[w];
+  if (tid == 0) {
+    uint32_t tot = 0u;
+    for (int32_t w = 0; w < 8; ++w) tot += s_w[w];
+    s_total = tot;
+  }
+  uint32_t* st = state + static_cast<size_t>(m) * 8u;
+  const uint32_t rem = st[1];
+  if (tid < n_active) {
+    uint32_t cur = wave_excl + (incl - ts);
+    if (cur < rem && cur + ts >= rem) {
+      const int32_t base_desc = (n_bins - 1) - tid * 8;
+#pragma unroll
+      for (int32_t j = 0; j < 8; ++j) {
+        const uint32_t bin = static_cast<uint32_t>(base_desc - j);
+        const uint32_t c = s_h[bin];
+        if (cur < rem && cur + c >= rem) {
+          s_found = 1u;
+          s_bstar = bin;
+          s_gt_add = cur;
+          break;
+        }
+        cur += c;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    if (s_found) {
+      st[0] = (pass_idx == 0) ? s_bstar : ((st[0] << bits) | s_bstar);
+      st[3] += s_gt_add;
+      st[1] -= s_gt_add;
+    } else {
+      st[0] = (pass_idx == 0) ? 0u : (st[0] << bits);
+      st[3] += s_total;
+      st[1] = 0u;
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_emit(
+    const float* __restrict__ scores,     // [M, N_in]
+    const int32_t* __restrict__ in_ids,   // nullable [M, N_in]
+    uint32_t* __restrict__ state,         // [M, 8]
+    int32_t* __restrict__ out_ids,        // [M, id_stride]
+    int32_t M,
+    int32_t N_in,
+    int32_t id_stride) {
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (m >= M) return;
+  uint32_t* st = state + static_cast<size_t>(m) * 8u;
+  const uint32_t thr_key = st[0];
+  const uint32_t cnt_gt = st[3];
+  const uint32_t target_k = st[6];
+  if (target_k == 0u) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const uint64_t lt_mask = (lane == 0) ? 0ull : ((1ull << lane) - 1ull);
+  const int32_t bx = static_cast<int32_t>(blockIdx.x);
+  const int32_t gx = static_cast<int32_t>(gridDim.x);
+  const int32_t chunk = (N_in + gx - 1) / gx;
+  const int32_t i_start = bx * chunk;
+  const int32_t i_end = min(N_in, i_start + chunk);
+
+  const float* row = scores + static_cast<size_t>(m) * static_cast<size_t>(N_in);
+  const int32_t* in_row = (in_ids != nullptr) ? (in_ids + static_cast<size_t>(m) * static_cast<size_t>(N_in)) : nullptr;
+  int32_t* out_row = out_ids + static_cast<size_t>(m) * static_cast<size_t>(id_stride);
+
+  for (int32_t base = i_start; base < i_end; base += 256) {
+    const int32_t i = base + tid;
+    const bool valid = (i < i_end);
+    const uint32_t key = valid ? muse_sl_float_to_ordered_u32(row[i]) : 0u;
+    const bool is_gt = valid && (key > thr_key);
+    const bool is_eq = valid && (key == thr_key);
+    const uint64_t m_gt = static_cast<uint64_t>(__ballot(is_gt ? 1 : 0));
+    if (m_gt != 0ull) {
+      uint32_t wbase = 0u;
+      if (lane == 0) wbase = atomicAdd(&st[4], static_cast<uint32_t>(__popcll(m_gt)));
+      wbase = static_cast<uint32_t>(__shfl(static_cast<int32_t>(wbase), 0, 32));
+      if (is_gt) {
+        const uint32_t pos = wbase + static_cast<uint32_t>(__popcll(m_gt & lt_mask));
+        if (pos < target_k) {
+          out_row[pos] = (in_row != nullptr) ? in_row[i] : i;
+        }
+      }
+    }
+    if (cnt_gt < target_k) {
+      const uint64_t m_eq = static_cast<uint64_t>(__ballot(is_eq ? 1 : 0));
+      if (m_eq != 0ull) {
+        uint32_t wbase = 0u;
+        if (lane == 0) wbase = atomicAdd(&st[5], static_cast<uint32_t>(__popcll(m_eq)));
+        wbase = static_cast<uint32_t>(__shfl(static_cast<int32_t>(wbase), 0, 32));
+        if (is_eq) {
+          const uint32_t pos = cnt_gt + wbase + static_cast<uint32_t>(__popcll(m_eq & lt_mask));
+          if (pos < target_k) {
+            out_row[pos] = (in_row != nullptr) ? in_row[i] : i;
+          }
+        }
+      }
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_muse_lm_head_topk_finalize(
+    const uint32_t* __restrict__ state,      // [M, 8]
+    const int32_t* __restrict__ force_ids,   // nullable [<=256]
+    const int32_t* __restrict__ dev_n_force, // nullable scalar device count
+    int32_t n_force_scalar,
+    int32_t* __restrict__ out_ids,           // [M, id_stride]
+    int32_t* __restrict__ out_counts,        // nullable [M]
+    float* __restrict__ out_margins,         // nullable [M]
+    int32_t M,
+    int32_t id_stride,
+    int32_t vocab_size) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x);
+  if (m >= M) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  __shared__ int32_t s_force[256];
+  __shared__ uint32_t s_seen_force[256];
+  __shared__ int32_t s_n_force;
+
+  const uint32_t* st = state + static_cast<size_t>(m) * 8u;
+  const uint32_t thr_key = st[0];
+  const uint32_t gmax_key = st[2];
+  const uint32_t target_k = st[6];
+  const uint32_t n_gt = min(st[4], target_k);
+  const int32_t wr0 = static_cast<int32_t>(min(n_gt + st[5], target_k));
+  int32_t* out_row = out_ids + static_cast<size_t>(m) * static_cast<size_t>(id_stride);
+
+  if (tid == 0) {
+    const int32_t raw_nf = (force_ids != nullptr)
+                               ? max(0, min(256, (dev_n_force != nullptr) ? (*dev_n_force) : n_force_scalar))
+                               : 0;
+    int32_t uniq_nf = 0;
+    for (int32_t i = 0; i < raw_nf; ++i) {
+      const int32_t fid = force_ids[i];
+      if (fid < 0 || fid >= vocab_size) continue;
+      bool dup = false;
+      for (int32_t j = 0; j < uniq_nf; ++j) {
+        if (s_force[j] == fid) { dup = true; break; }
+      }
+      if (!dup) {
+        s_force[uniq_nf] = fid;
+        s_seen_force[uniq_nf] = 0u;
+        ++uniq_nf;
+      }
+    }
+    s_n_force = uniq_nf;
+  }
+  __syncthreads();
+  const int32_t nf = s_n_force;
+
+  if (nf > 0) {
+    for (int32_t i = tid; i < wr0; i += 256) {
+      const int32_t tok = out_row[i];
+      for (int32_t j = 0; j < nf; ++j) {
+        if (s_force[j] == tok) s_seen_force[j] = 1u;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    int32_t wr = wr0;
+    for (int32_t j = 0; j < nf && wr < id_stride; ++j) {
+      if (s_seen_force[j] == 0u) out_row[wr++] = s_force[j];
+    }
+    if (out_counts != nullptr) out_counts[m] = wr;
+    if (out_margins != nullptr) {
+      out_margins[m] = (gmax_key != 0u && thr_key != 0u)
+                           ? (muse_sl_ordered_u32_to_float(gmax_key) - muse_sl_ordered_u32_to_float(thr_key))
+                           : 0.0f;
+    }
+  }
+}
+#endif
 #endif
