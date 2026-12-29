@@ -5877,44 +5877,185 @@ class NanoScheduler {
     }
     if (!any_sampled) use_gpu_minp = false;
 
+    // Step 1a: Zero-GPU SAM check on greedy slots first; collect remaining slots for ONE batched DFlash-2 burst!
+    std::vector<int32_t> df_slot_indices;
+    std::vector<int32_t> df_sids;
+    std::vector<int32_t> df_anchors;
+    std::vector<float> df_minp_deltas;
+    df_slot_indices.reserve(static_cast<size_t>(B));
+    df_sids.reserve(static_cast<size_t>(B));
+    df_anchors.reserve(static_cast<size_t>(B));
+    df_minp_deltas.reserve(static_cast<size_t>(B));
+    bool any_df_sampled = false;
+    bool any_df_sampled_tc_enforce = false;
     for (int32_t b = 0; b < B; ++b) {
       const int32_t sid = run_sids[static_cast<size_t>(b)];
       auto& s = slots_[static_cast<size_t>(sid)];
       const bool greedy = (s.req->sp.temperature <= 0.0);
-      std::vector<int32_t> raw_drafts;
-      const auto t_d0 = std::chrono::steady_clock::now();
-      bool got_sam = false;
       // On greedy slots, check per-slot SAM first: if SAM proposes >= D_draft tokens, skip GPU draft!
       // On sampled slots, skip SAM so DFlash-2 CandidateSelector / min_p produces exact normalized q.
       if (greedy && opts_.sam_enabled) {
+        const auto t_s0 = std::chrono::steady_clock::now();
+        std::vector<int32_t> sam_drafts;
         int tier = -1;
         const int32_t n_sam = propose_sam_draft_for_slot(
-            s, D_draft, D_draft, /*allow_global_sam=*/false, raw_drafts, tier);
+            s, D_draft, D_draft, /*allow_global_sam=*/false, sam_drafts, tier);
         if (n_sam >= D_draft) {
-          got_sam = true;
+          s.req->draft_ms += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_s0)
+                                 .count();
           slot_used_sam[static_cast<size_t>(b)] = true;
+          slot_eff_draft[static_cast<size_t>(b)] = D_draft;
+          for (int32_t d = 0; d < D_draft; ++d) {
+            flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] =
+                sam_drafts[static_cast<size_t>(d)];
+          }
+          continue;
         }
       }
-      if (!got_sam) {
-        const float slot_delta =
-            verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W)];
+      df_slot_indices.push_back(b);
+      df_sids.push_back(sid);
+      df_anchors.push_back(s.next_tok);
+      df_minp_deltas.push_back(verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W)]);
+      if (!greedy) {
+        any_df_sampled = true;
+        if (s.req->sp.needs_tool_enforcement()) any_df_sampled_tc_enforce = true;
+      }
+    }
+
+    // Step 1b: Single batched 5-layer DFlash-2 burst when >= 2 slots need neural drafting!
+    if (df_sids.size() >= 2u && engine_.supports_batched_dflash2_draft() &&
+        static_cast<int32_t>(df_sids.size()) * W <= kps::keel::NemoChonkAqlEngine::kMaxBatchedDfRows) {
+      const auto t_d0 = std::chrono::steady_clock::now();
+      const int32_t B_df = static_cast<int32_t>(df_sids.size());
+      const int32_t V = engine_.arch().vocab_size;
+      const bool use_d2t = engine_.mtp_draft_vocab_active();
+      std::vector<std::vector<int32_t>> bat_drafts;
+      std::vector<std::vector<std::vector<float>>> bat_logits;
+      std::vector<std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData>> bat_minp;
+      std::vector<kps::keel::NemoChonkAqlEngine::DFlash2SelectorCandidates> bat_sel;
+      std::span<const float> dlt_span(df_minp_deltas.data(), df_minp_deltas.size());
+      const bool want_sel = any_df_sampled && engine_.has_dflash2_selector();
+      const bool want_minp = any_df_sampled && !want_sel && use_gpu_minp && !any_df_sampled_tc_enforce;
+      const bool want_dense = any_df_sampled && !want_sel && !want_minp;
+      if (!engine_.dflash2_draft_slots(
+              df_sids, df_anchors, D_draft,
+              want_minp ? &dlt_span : nullptr,
+              bat_drafts,
+              want_dense ? &bat_logits : nullptr,
+              want_minp ? &bat_minp : nullptr,
+              want_sel ? &bat_sel : nullptr,
+              err)) {
+        return false;
+      }
+      const double share_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count() /
+          static_cast<double>(B_df);
+      for (int32_t k = 0; k < B_df; ++k) {
+        const int32_t b = df_slot_indices[static_cast<size_t>(k)];
+        const int32_t sid = df_sids[static_cast<size_t>(k)];
+        auto& s = slots_[static_cast<size_t>(sid)];
+        s.req->draft_ms += share_ms;
+        std::vector<int32_t> raw_drafts;
+        const auto tc_mode = s.req->sp.tool_choice;
+        const ToolChoiceNodeState tc_start{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+        if (s.req->sp.temperature <= 0.0) {
+          raw_drafts = std::move(bat_drafts[static_cast<size_t>(k)]);
+          if (s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
+            filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
+          }
+        } else if (want_sel) {
+          auto& dq = slot_draft_qs[static_cast<size_t>(b)];
+          dq.resize(static_cast<size_t>(D_draft));
+          std::vector<int32_t> cand_ids, legal_ids;
+          std::vector<float> cand_logits, legal_logits;
+          int32_t prev_tok = s.next_tok;
+          ToolChoiceNodeState tc_sel = tc_start;
+          for (int32_t d = 0; d < D_draft; ++d) {
+            const int32_t cnt = engine_.dflash2_selector_score_slot(
+                bat_sel[static_cast<size_t>(k)], d, prev_tok, cand_ids, cand_logits);
+            if (cnt <= 0) break;
+            std::span<const int32_t> u_ids(cand_ids.data(), static_cast<size_t>(cnt));
+            std::span<const float> u_lgs(cand_logits.data(), static_cast<size_t>(cnt));
+            if (s.req->sp.needs_tool_enforcement()) {
+              legal_ids.clear();
+              legal_logits.clear();
+              for (int32_t j = 0; j < cnt; ++j) {
+                if (is_tc_token_allowed(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_sel, cand_ids[static_cast<size_t>(j)])) {
+                  legal_ids.push_back(cand_ids[static_cast<size_t>(j)]);
+                  legal_logits.push_back(cand_logits[static_cast<size_t>(j)]);
+                }
+              }
+              if (legal_ids.empty()) break;
+              u_ids = legal_ids;
+              u_lgs = legal_logits;
+            }
+            int32_t best_q = 0;
+            build_filtered_probs_from_candidates(s.req->sp, u_ids, u_lgs, V, dq[static_cast<size_t>(d)], best_q);
+            const int32_t chosen = sample_from_sparse_probs(dq[static_cast<size_t>(d)], best_q, s.draft_rng);
+            raw_drafts.push_back(chosen);
+            prev_tok = chosen;
+            if (s.req->sp.needs_tool_enforcement()) {
+              tc_sel = advance_tc_node_state(tc_mode, special_, s.tc_trie, tc_sel, chosen);
+            }
+          }
+          dq.resize(raw_drafts.size());
+        } else if (want_minp) {
+          auto& dq = slot_draft_qs[static_cast<size_t>(b)];
+          dq.resize(static_cast<size_t>(D_draft));
+          for (int32_t d = 0; d < D_draft; ++d) {
+            int32_t best_q = 0;
+            build_filtered_probs_from_minp(
+                s.req->sp, bat_minp[static_cast<size_t>(k)][static_cast<size_t>(d)], V,
+                dq[static_cast<size_t>(d)], best_q, use_d2t ? &engine_.mtp_draft_vocab_ids() : nullptr);
+            raw_drafts.push_back(sample_from_sparse_probs(dq[static_cast<size_t>(d)], best_q, s.draft_rng));
+          }
+        } else {
+          auto& dq = slot_draft_qs[static_cast<size_t>(b)];
+          dq.resize(static_cast<size_t>(D_draft));
+          for (int32_t d = 0; d < D_draft; ++d) {
+            int32_t best_q = 0;
+            build_filtered_probs(s.req->sp, bat_logits[static_cast<size_t>(k)][static_cast<size_t>(d)],
+                                 dq[static_cast<size_t>(d)], best_q);
+            if (use_d2t) remap_sparse_probs_d2t(dq[static_cast<size_t>(d)], best_q, engine_.mtp_draft_vocab_ids());
+            raw_drafts.push_back(sample_from_sparse_probs(dq[static_cast<size_t>(d)], best_q, s.draft_rng));
+          }
+          if (s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
+            filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
+            dq.resize(raw_drafts.size());
+          }
+        }
+        const int32_t eff_d = std::min<int32_t>(D_draft, static_cast<int32_t>(raw_drafts.size()));
+        slot_eff_draft[static_cast<size_t>(b)] = eff_d;
+        for (int32_t d = 0; d < eff_d; ++d) {
+          flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] =
+              raw_drafts[static_cast<size_t>(d)];
+        }
+      }
+    } else {
+      for (size_t k = 0; k < df_sids.size(); ++k) {
+        const int32_t b = df_slot_indices[k];
+        const int32_t sid = df_sids[k];
+        auto& s = slots_[static_cast<size_t>(sid)];
+        const bool greedy = (s.req->sp.temperature <= 0.0);
         const bool slot_use_minp =
             !greedy && !s.req->sp.needs_tool_enforcement() && engine_.supports_minp_extract() &&
             s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0;
-        if (!draft_dflash2_for_slot(
-                sid, D_draft, slot_use_minp, slot_delta,
-                raw_drafts, slot_draft_qs[static_cast<size_t>(b)], err)) {
+        std::vector<int32_t> raw_drafts;
+        const auto t_d0 = std::chrono::steady_clock::now();
+        if (!draft_dflash2_for_slot(sid, D_draft, slot_use_minp, df_minp_deltas[k],
+                                    raw_drafts, slot_draft_qs[static_cast<size_t>(b)], err)) {
           return false;
         }
-      }
-      s.req->draft_ms += std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - t_d0)
-                             .count();
-      const int32_t eff_d = std::min<int32_t>(D_draft, static_cast<int32_t>(raw_drafts.size()));
-      slot_eff_draft[static_cast<size_t>(b)] = eff_d;
-      for (int32_t d = 0; d < eff_d; ++d) {
-        flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] =
-            raw_drafts[static_cast<size_t>(d)];
+        s.req->draft_ms += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t_d0)
+                               .count();
+        const int32_t eff_d = std::min<int32_t>(D_draft, static_cast<int32_t>(raw_drafts.size()));
+        slot_eff_draft[static_cast<size_t>(b)] = eff_d;
+        for (int32_t d = 0; d < eff_d; ++d) {
+          flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] =
+              raw_drafts[static_cast<size_t>(d)];
+        }
       }
     }
 

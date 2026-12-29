@@ -332,6 +332,7 @@ class NemoChonkAqlEngine {
   static constexpr int32_t kMaxMtpDepth = 4;
   static constexpr int32_t kMaxBatchedVerifyW = 8;
   static constexpr int32_t kMaxVerifyW = 16;
+  static constexpr int32_t kMaxBatchedDfRows = 64;
   static constexpr int32_t kMaxTreeNodes = 32;
   static_assert(solospec::kMaxTreeNodes <= kMaxTreeNodes);
   static_assert(kMaxVerifyW <= kMaxTreeNodes);
@@ -1997,6 +1998,73 @@ class NemoChonkAqlEngine {
 #else
     return dflash2_draft_block_host(
         active_slot_, anchor_tok, n_draft_override, nullptr, dummy_toks, nullptr, nullptr, &out_cand, err);
+#endif
+  }
+
+  [[nodiscard]] bool supports_batched_dflash2_draft() const noexcept {
+    static const bool disabled_by_env = []() {
+      const char* v = std::getenv("ANNUL_DFLASH_BATCH_DRAFT");
+      return (v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    if (disabled_by_env || !dflash2_loaded_) return false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return k_.df2_conv_batch != nullptr &&
+           k_.df2_qk_norm_rope_batch != nullptr &&
+           k_.df2_bidir_attn_batch != nullptr;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return mk_.df2_conv_batch != nullptr &&
+           mk_.df2_qk_norm_rope_batch != nullptr &&
+           mk_.df2_bidir_attn_batch != nullptr;
+#else
+    return true;
+#endif
+  }
+
+  // Single-burst multi-slot DFlash-2 draft across B slots (M_df = B * (n_draft + 1) rows).
+  // Streams all DFlash-2 layer + selector/lm_head weights ONCE across the entire wave!
+  bool dflash2_draft_slots(
+      std::span<const int32_t> slot_ids,
+      std::span<const int32_t> anchor_toks,
+      int32_t n_draft,
+      const std::span<const float>* slot_minp_deltas,
+      std::vector<std::vector<int32_t>>& out_slot_drafts,
+      std::vector<std::vector<std::vector<float>>>* out_slot_logits,
+      std::vector<std::vector<MinpRowData>>* out_slot_minp,
+      std::vector<DFlash2SelectorCandidates>* out_slot_selector,
+      std::string& err) {
+    if (!dflash2_loaded_) {
+      err = "dflash2_draft_slots called before load_dflash2_dir";
+      return false;
+    }
+    const int32_t B = static_cast<int32_t>(slot_ids.size());
+    const int32_t max_d = std::max<int32_t>(1, df_cfg_.block_size - 1);
+    if (B <= 0 || static_cast<int32_t>(anchor_toks.size()) != B ||
+        n_draft < 1 || n_draft > max_d || B * (n_draft + 1) > kMaxBatchedDfRows) {
+      err = "dflash2_draft_slots invalid batch/block dimensions";
+      return false;
+    }
+    if (out_slot_selector != nullptr && !has_dflash2_selector()) {
+      err = "dflash2_draft_slots: selector requested without loaded CandidateSelector";
+      return false;
+    }
+    for (int32_t sid : slot_ids) {
+      if (sid < 0 || sid >= max_slots() || !slot_dflash2_synced(sid)) {
+        err = "dflash2_draft_slots: slot DFlash-2 SWA KV ring is not synced";
+        return false;
+      }
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return dflash2_draft_slots_aql(
+        slot_ids, anchor_toks, n_draft, slot_minp_deltas,
+        out_slot_drafts, out_slot_logits, out_slot_minp, out_slot_selector, err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return dflash2_draft_slots_metal(
+        slot_ids, anchor_toks, n_draft, slot_minp_deltas,
+        out_slot_drafts, out_slot_logits, out_slot_minp, out_slot_selector, err);
+#else
+    return dflash2_draft_slots_host(
+        slot_ids, anchor_toks, n_draft, slot_minp_deltas,
+        out_slot_drafts, out_slot_logits, out_slot_minp, out_slot_selector, err);
 #endif
   }
 
@@ -3734,6 +3802,9 @@ class NemoChonkAqlEngine {
     size_t blk_k_f16_off = 0;
     size_t blk_v_f16_off = 0;
     size_t attn_out_off = 0;
+    size_t slot_k_ptrs_off = 0;
+    size_t slot_v_ptrs_off = 0;
+    size_t slot_ctx_lens_off = 0;
     size_t mlp_gu_off = 0;
     size_t mlp_h_off = 0;
     size_t hproj_out_off = 0;
@@ -3750,7 +3821,8 @@ class NemoChonkAqlEngine {
       off += std::max<size_t>(bytes, 256u);
     };
     const size_t mb = static_cast<size_t>(std::max<int32_t>({max_batch, kMaxVerifyW, kMaxTreeNodes, 64}));
-    const size_t B = static_cast<size_t>(kMaxVerifyW);
+    const size_t B = static_cast<size_t>(std::max<int32_t>(kMaxVerifyW, kMaxBatchedDfRows));
+    const size_t max_sl = static_cast<size_t>(kMaxBatchedDfRows);
     const size_t D = static_cast<size_t>(cfg.dim);
     const size_t H = static_cast<size_t>(cfg.intermediate_size);
     const size_t qdim = static_cast<size_t>(cfg.n_heads) * static_cast<size_t>(cfg.head_dim);
@@ -3786,6 +3858,9 @@ class NemoChonkAqlEngine {
     carve(B * kvdim * sizeof(uint16_t), sc.blk_k_f16_off);
     carve(B * kvdim * sizeof(uint16_t), sc.blk_v_f16_off);
     carve(B * qdim * sizeof(float), sc.attn_out_off);
+    carve(static_cast<size_t>(cfg.n_layers) * max_sl * sizeof(uint64_t), sc.slot_k_ptrs_off);
+    carve(static_cast<size_t>(cfg.n_layers) * max_sl * sizeof(uint64_t), sc.slot_v_ptrs_off);
+    carve(max_sl * sizeof(int32_t), sc.slot_ctx_lens_off);
     carve(B * 2u * H * sizeof(float), sc.mlp_gu_off);
     carve(B * H * sizeof(float), sc.mlp_h_off);
     carve(B * static_cast<size_t>(std::max<int32_t>(1, cfg.selector_rank)) * sizeof(float), sc.hproj_out_off);
@@ -3857,11 +3932,11 @@ class NemoChonkAqlEngine {
     return out;
   }
 
-  void extract_minp_rows_from_host_logits(
+  void extract_minp_rows_from_host_logits_per_row(
       const float* logits,
       int32_t n_rows,
       int32_t V,
-      float delta,
+      std::span<const float> row_deltas,
       bool is_draft_vocab,
       std::vector<int32_t>& out_best,
       std::vector<MinpRowData>& out_rows) const {
@@ -3886,6 +3961,7 @@ class NemoChonkAqlEngine {
       mr.is_draft_vocab = is_draft_vocab;
       int32_t* id_dst = df_host_minp_ids_.data() + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
       float* lg_dst = df_host_minp_logits_.data() + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+      const float delta = (r < static_cast<int32_t>(row_deltas.size())) ? row_deltas[static_cast<size_t>(r)] : 1.0f;
       int32_t cnt = 0;
       if (delta < 0.0f && std::isfinite(best_v)) {
         const float floor_v = best_v + delta;
@@ -3911,6 +3987,19 @@ class NemoChonkAqlEngine {
         }
       }
     }
+  }
+
+  void extract_minp_rows_from_host_logits(
+      const float* logits,
+      int32_t n_rows,
+      int32_t V,
+      float delta,
+      bool is_draft_vocab,
+      std::vector<int32_t>& out_best,
+      std::vector<MinpRowData>& out_rows) const {
+    std::vector<float> deltas(static_cast<size_t>(n_rows), delta);
+    extract_minp_rows_from_host_logits_per_row(
+        logits, n_rows, V, deltas, is_draft_vocab, out_best, out_rows);
   }
 
   struct DevLoraSite {
@@ -4331,6 +4420,9 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* df2_conv = nullptr;
     const catalyst::AqlKernelInfo* df2_qk_norm_rope = nullptr;
     const catalyst::AqlKernelInfo* df2_bidir_attn = nullptr;
+    const catalyst::AqlKernelInfo* df2_conv_batch = nullptr;
+    const catalyst::AqlKernelInfo* df2_qk_norm_rope_batch = nullptr;
+    const catalyst::AqlKernelInfo* df2_bidir_attn_batch = nullptr;
     const catalyst::AqlKernelInfo* df2_scatter_tap = nullptr;
 
     // Optional Pixtral Vision kernels (reusing k_muse_vis_bf16_wmma64 + k_muse_vis_rope2d_f32).
@@ -4516,6 +4608,9 @@ class NemoChonkAqlEngine {
     try_find("k_muse_dflash_conv", k_.df2_conv);
     try_find("k_muse_dflash_qk_norm_rope", k_.df2_qk_norm_rope);
     try_find("k_muse_dflash_bidir_attn", k_.df2_bidir_attn);
+    try_find("k_muse_dflash_conv_batch", k_.df2_conv_batch);
+    try_find("k_muse_dflash_qk_norm_rope_batch", k_.df2_qk_norm_rope_batch);
+    try_find("k_muse_dflash_bidir_attn_batch", k_.df2_bidir_attn_batch);
     try_find("k_dflash2_scatter_tap", k_.df2_scatter_tap);
     return true;
   }
@@ -6447,12 +6542,14 @@ class NemoChonkAqlEngine {
     carve(D * sizeof(float), sc_.mtp_saved_h_off);
     carve(ns * 2u * D * sizeof(float), sc_.mtp_cat_off);
     carve(ns * D * sizeof(float), sc_.mtp_res_off);
-    carve(std::max<size_t>(M, multi_slots_ptr_cap_) * sizeof(int32_t), sc_.argmax_off);
+    carve(std::max<size_t>({M, multi_slots_ptr_cap_, static_cast<size_t>(kMaxBatchedDfRows)}) * sizeof(int32_t),
+          sc_.argmax_off);
     carve(static_cast<size_t>(kMaxMtpDepth + 1) * sizeof(int32_t), sc_.mtp_chain_toks_off);
     carve(sizeof(float), sc_.mtp_conf_stop_off);
     carve(sizeof(int32_t), sc_.mtp_stop_flag_off);
     carve(sizeof(int32_t), sc_.mtp_valid_count_off);
-    const size_t minp_rows_cap = std::max<size_t>(multi_slots_ptr_cap_, static_cast<size_t>(kMaxVerifyW));
+    const size_t minp_rows_cap = std::max<size_t>(
+        {multi_slots_ptr_cap_, static_cast<size_t>(kMaxVerifyW), static_cast<size_t>(kMaxBatchedDfRows)});
     carve(minp_rows_cap * sizeof(float), sc_.minp_deltas_off);
     carve(minp_rows_cap * sizeof(int32_t), sc_.minp_cnt_off);
     carve(minp_rows_cap * sizeof(int32_t), sc_.minp_ovf_off);
@@ -13014,6 +13111,641 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool dflash2_draft_slots_aql(
+      std::span<const int32_t> slot_ids,
+      std::span<const int32_t> anchor_toks,
+      int32_t n_draft,
+      const std::span<const float>* slot_minp_deltas,
+      std::vector<std::vector<int32_t>>& out_slot_drafts,
+      std::vector<std::vector<std::vector<float>>>* out_slot_logits,
+      std::vector<std::vector<MinpRowData>>* out_slot_minp,
+      std::vector<DFlash2SelectorCandidates>* out_slot_selector,
+      std::string& err) {
+    if (!k_.df2_conv_batch || !k_.df2_qk_norm_rope_batch || !k_.df2_bidir_attn_batch) {
+      err = "dflash2_draft_slots_aql: HSACO missing batched DFlash-2 kernels";
+      return false;
+    }
+    const int32_t B = static_cast<int32_t>(slot_ids.size());
+    const int32_t B_blk = n_draft + 1;
+    const int32_t M_df = B * B_blk;
+    const int32_t total_draft = B * n_draft;
+    const int32_t D = df_cfg_.dim;
+    const int32_t H = df_cfg_.intermediate_size;
+    const int32_t qdim = df_cfg_.n_heads * df_cfg_.head_dim;
+
+    auto* tok_ptr = reinterpret_cast<int32_t*>(df_scratch_buf_.cpu_bytes() + df_sc_.tok_off);
+    auto* ctx_lens_ptr = reinterpret_cast<int32_t*>(df_scratch_buf_.cpu_bytes() + df_sc_.slot_ctx_lens_off);
+    auto* slot_k_ptrs = reinterpret_cast<uint64_t*>(df_scratch_buf_.cpu_bytes() + df_sc_.slot_k_ptrs_off);
+    auto* slot_v_ptrs = reinterpret_cast<uint64_t*>(df_scratch_buf_.cpu_bytes() + df_sc_.slot_v_ptrs_off);
+
+    for (int32_t b = 0; b < B; ++b) {
+      auto& sl = slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])];
+      if (!ensure_dflash2_slot_backed_aql(sl, err)) return false;
+      tok_ptr[b * B_blk] = anchor_toks[static_cast<size_t>(b)];
+      for (int32_t i = 1; i < B_blk; ++i) tok_ptr[b * B_blk + i] = df_cfg_.mask_token_id;
+      ctx_lens_ptr[b] = sl.df_ctx_pos;
+      for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+        const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(kMaxBatchedDfRows) + static_cast<size_t>(b);
+        slot_k_ptrs[idx] = sl.df_ctx_k_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
+        slot_v_ptrs[idx] = sl.df_ctx_v_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
+      }
+    }
+
+    const bool use_d2t = (mtp_draft_vocab_active() && dev_output_w_q8_.kind != MatKind::None);
+    const bool want_sel = df_has_selector_ && df_sel_hproj_.va != 0 &&
+                          (out_slot_selector != nullptr || (out_slot_logits == nullptr && out_slot_minp == nullptr));
+    const bool use_minp =
+        (!want_sel && out_slot_minp != nullptr && slot_minp_deltas != nullptr && k_.logits_minp_extract != nullptr);
+    const bool use_df_shortlist =
+        (!use_d2t && sl_ready_ && out_slot_logits == nullptr && out_slot_minp == nullptr &&
+         out_slot_selector == nullptr && total_draft >= 1 && total_draft <= 16);
+    const bool extract_sel_minp = want_sel && k_.logits_minp_extract != nullptr;
+
+    std::vector<float> flat_deltas(static_cast<size_t>(total_draft), 1.0f);
+    if (slot_minp_deltas != nullptr) {
+      for (int32_t b = 0; b < B; ++b) {
+        const float dlt = (b < static_cast<int32_t>(slot_minp_deltas->size()))
+                              ? (*slot_minp_deltas)[static_cast<size_t>(b)]
+                              : 1.0f;
+        for (int32_t d = 0; d < n_draft; ++d) {
+          flat_deltas[static_cast<size_t>(b * n_draft + d)] = dlt;
+        }
+      }
+    }
+    if (use_df_shortlist || extract_sel_minp) {
+      auto* deltas = reinterpret_cast<float*>(scratch_buf_.cpu_bytes() + sc_.minp_deltas_off);
+      const float dval = want_sel ? -8.0f : 1.0f;
+      for (int32_t r = 0; r < total_draft; ++r) deltas[r] = dval;
+    } else if (use_minp) {
+      std::memcpy(scratch_buf_.cpu_bytes() + sc_.minp_deltas_off, flat_deltas.data(),
+                  flat_deltas.size() * sizeof(float));
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+
+    const DevMatrix& head_w = use_d2t ? dev_output_w_q8_ : dev_output_w_;
+    const int32_t head_v = head_w.rows;
+    if (!use_df_shortlist) {
+      const size_t need_logit_bytes =
+          static_cast<size_t>(total_draft) * static_cast<size_t>(head_v) * sizeof(float);
+      if (need_logit_bytes > logits_buf_.size) {
+        kfd_->free_buffer(logits_buf_);
+        if (!kfd_->alloc_coherent_uma(need_logit_bytes, 2ull << 20, logits_buf_, err)) return false;
+      }
+    }
+
+    auto df_va = [&](size_t off) -> uint64_t { return df_scratch_buf_.va + off; };
+    auto sc_va = [&](size_t off) -> uint64_t { return scratch_buf_.va + off; };
+
+    uint8_t* ka_host = kernarg_buf_.cpu_bytes();
+    const uint64_t ka_va = kernarg_buf_.va;
+    const size_t ka_cap = kernarg_buf_.size;
+    size_t ka_off = 0;
+    const auto hctx = kfd_->hidden_kernarg_context();
+    std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+    pkts.reserve(256);
+    auto flush = [&]() -> bool {
+      if (pkts.empty()) return true;
+      if (!kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) return false;
+      pkts.clear();
+      ka_off = 0;
+      return true;
+    };
+    auto emit_impl = [&](const catalyst::AqlKernelInfo* ki,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         uint16_t bx, uint16_t by, uint16_t bz,
+                         bool barrier,
+                         auto&& pack_fn) -> bool {
+      const size_t align = std::max<size_t>(16u, ki->kernarg_segment_align);
+      ka_off = align_up(ka_off, align);
+      if (ka_off + ki->kernarg_segment_size > ka_cap) {
+        if (!flush()) return false;
+        ka_off = align_up(ka_off, align);
+      }
+      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
+      if (!pack_fn(kp)) return false;
+      if (!kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
+      catalyst::AqlKernelDispatchPacket pkt{};
+      if (!kfd_->make_dispatch_packet(hsaco_, *ki, ka_va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
+        return false;
+      }
+      if (!barrier) {
+        pkt.header = catalyst::make_aql_header(
+            catalyst::kAqlPacketTypeKernelDispatch, false,
+            catalyst::kAqlFenceScopeAgent, catalyst::kAqlFenceScopeAgent);
+      }
+      pkts.push_back(pkt);
+      ka_off += ki->kernarg_segment_size;
+      return true;
+    };
+    auto emit_lin = [&](const DevMatrix& mat, uint64_t x_f32, uint64_t x_qs, uint64_t x_qd,
+                        uint64_t x_bf16, uint64_t y_va, int32_t m_rows, int32_t add_r,
+                        bool bar = true) -> bool {
+      return emit_linear_aql(emit_impl, mat, x_f32, x_qs, x_qd, x_bf16, y_va, m_rows, add_r, bar, err);
+    };
+
+    // 1. Raw token embeddings [B * B_blk, D] -> df_h
+    if (!emit_impl(k_.embed_streams, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                   [&](catalyst::KernargPacker& kp) {
+                     return kp.push_ptr(dev_token_embd_, err) &&
+                            kp.push_ptr(df_va(df_sc_.tok_off), err) &&
+                            kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                            kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
+                            kp.push<int32_t>(1, err) && kp.push<int32_t>(embed_fmt_, err);
+                   })) {
+      return false;
+    }
+
+    // 2. All DFlash-2 layers across M_df = B * B_blk rows in ONE burst
+    const int32_t B_blk_attn_arg = df_cfg_.is_causal ? -B_blk : B_blk;
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = df_layers_[static_cast<size_t>(l)];
+      const uint64_t l_k_ptrs =
+          df_va(df_sc_.slot_k_ptrs_off) + static_cast<size_t>(l) * static_cast<size_t>(kMaxBatchedDfRows) * sizeof(uint64_t);
+      const uint64_t l_v_ptrs =
+          df_va(df_sc_.slot_v_ptrs_off) + static_cast<size_t>(l) * static_cast<size_t>(kMaxBatchedDfRows) * sizeof(uint64_t);
+
+      // 2a. input_layernorm -> optional attention_conv.prepare
+      if (!emit_impl(k_.rms_norm, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(dl.input_ln, err) &&
+                              kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                              kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     })) {
+        return false;
+      }
+      uint64_t attn_in_f32 = df_va(df_sc_.norm_f32_off);
+      const bool has_aconv = (dl.attn_conv_base != 0 && dl.attn_conv_proj.va != 0);
+      if (has_aconv) {
+        if (!emit_lin(dl.attn_conv_proj, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
+                      df_va(df_sc_.x_qd_off), df_va(df_sc_.act_bf16_off), df_va(df_sc_.dyn_off), M_df, 0) ||
+            !emit_impl(k_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(M_df), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                                kp.push_ptr(dl.attn_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.conv_f32_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(B_blk, err) &&
+                                kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
+                       })) {
+          return false;
+        }
+        attn_in_f32 = df_va(df_sc_.conv_f32_off);
+        if (dl.q_proj.kind == MatKind::Q8Soa) {
+          if (!emit_impl(k_.quant_x, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(attn_in_f32, err) &&
+                                  kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                                  kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err);
+                         })) {
+            return false;
+          }
+        }
+      }
+
+      // 2b. Q, K, V projections -> batched QK norm + RoPE -> batched SWA + block attention
+      if (!emit_lin(dl.q_proj, attn_in_f32, df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                    df_va(df_sc_.act_bf16_off), df_va(df_sc_.q_off), M_df, 0, true) ||
+          !emit_lin(dl.k_proj, attn_in_f32, df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                    df_va(df_sc_.act_bf16_off), df_va(df_sc_.k_off), M_df, 0, false) ||
+          !emit_lin(dl.v_proj, attn_in_f32, df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                    df_va(df_sc_.act_bf16_off), df_va(df_sc_.v_off), M_df, 0, false) ||
+          !emit_impl(k_.df2_qk_norm_rope_batch, static_cast<uint32_t>(df_cfg_.n_heads),
+                     static_cast<uint32_t>(M_df), 1, 64, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.q_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(dl.q_norm, err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(df_va(df_sc_.slot_ctx_lens_off), err) &&
+                              kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(M_df, err) &&
+                              kp.push<int32_t>(df_cfg_.n_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(1, err) &&
+                              kp.push<float>(df_cfg_.rope_theta, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     }) ||
+          !emit_impl(k_.df2_qk_norm_rope_batch, static_cast<uint32_t>(df_cfg_.n_kv_heads),
+                     static_cast<uint32_t>(M_df), 1, 64, 1, 1, false,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.k_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.v_off), err) &&
+                              kp.push_ptr(dl.k_norm, err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_k_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_v_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.slot_ctx_lens_off), err) &&
+                              kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(M_df, err) &&
+                              kp.push<int32_t>(df_cfg_.n_kv_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(0, err) &&
+                              kp.push<float>(df_cfg_.rope_theta, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     }) ||
+          !emit_impl(k_.df2_bidir_attn_batch, static_cast<uint32_t>(df_cfg_.n_heads),
+                     static_cast<uint32_t>(M_df), 1, 128, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.q_off), err) &&
+                              kp.push_ptr(l_k_ptrs, err) && kp.push_ptr(l_v_ptrs, err) &&
+                              kp.push_ptr(df_va(df_sc_.slot_ctx_lens_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_k_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_v_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.attn_out_off), err) &&
+                              kp.push_ptr(0ull, err) &&
+                              kp.push<int32_t>(B_blk_attn_arg, err) &&
+                              kp.push<int32_t>(M_df, err) &&
+                              kp.push<int32_t>(df_cfg_.n_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.n_kv_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(df_cfg_.sliding_window, err) &&
+                              kp.push<int32_t>(df_swa_ring_cap_, err);
+                     })) {
+        return false;
+      }
+
+      // 2c. o_proj + attention_conv.finish + residual
+      uint64_t o_bf16 = 0ull, o_qs = 0ull, o_qd = 0ull;
+      if ((qdim & 31) == 0) {
+        if (!emit_impl(k_.quant_x, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.attn_out_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(qdim, err);
+                       })) {
+          return false;
+        }
+        o_bf16 = df_va(df_sc_.act_bf16_off);
+        o_qs = df_va(df_sc_.x_qs_off);
+        o_qd = df_va(df_sc_.x_qd_off);
+      }
+      const int32_t o_add_res = has_aconv ? 0 : 1;
+      const uint64_t o_dst = has_aconv ? df_va(df_sc_.delta_off) : df_va(df_sc_.h_off);
+      if (!emit_lin(dl.o_proj, df_va(df_sc_.attn_out_off), o_qs, o_qd, o_bf16, o_dst, M_df, o_add_res)) {
+        return false;
+      }
+      if (has_aconv) {
+        if (!emit_impl(k_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(M_df), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.delta_off), err) &&
+                                kp.push_ptr(dl.attn_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(B_blk, err) &&
+                                kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(1, err) && kp.push<int32_t>(1, err);
+                       })) {
+          return false;
+        }
+      }
+
+      // 2d. post_attention_layernorm -> optional mlp_conv.prepare -> SwiGLU -> down -> mlp_conv.finish + res
+      if (!emit_impl(k_.rms_norm, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(dl.post_attn_ln, err) &&
+                              kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                              kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     })) {
+        return false;
+      }
+      uint64_t mlp_in_f32 = df_va(df_sc_.norm_f32_off);
+      const bool has_mconv = (dl.mlp_conv_base != 0 && dl.mlp_conv_proj.va != 0);
+      if (has_mconv) {
+        if (!emit_lin(dl.mlp_conv_proj, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
+                      df_va(df_sc_.x_qd_off), df_va(df_sc_.act_bf16_off), df_va(df_sc_.dyn_off), M_df, 0) ||
+            !emit_impl(k_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(M_df), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                                kp.push_ptr(dl.mlp_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.conv_f32_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(B_blk, err) &&
+                                kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
+                       })) {
+          return false;
+        }
+        mlp_in_f32 = df_va(df_sc_.conv_f32_off);
+        if (dl.mlp_gu.kind == MatKind::Q8Soa) {
+          if (!emit_impl(k_.quant_x, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(mlp_in_f32, err) &&
+                                  kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                                  kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                                  kp.push_ptr(0ull, err) &&
+                                  kp.push<int32_t>(M_df, err) && kp.push<int32_t>(D, err);
+                         })) {
+            return false;
+          }
+        }
+      }
+      const int32_t d_add_res = has_mconv ? 0 : 1;
+      const uint64_t d_dst = has_mconv ? df_va(df_sc_.delta_off) : df_va(df_sc_.h_off);
+      if (!emit_lin(dl.mlp_gu, mlp_in_f32, df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                    df_va(df_sc_.act_bf16_off), df_va(df_sc_.mlp_gu_off), M_df, 0) ||
+          !emit_impl(k_.df2_swiglu, static_cast<uint32_t>((H + 255) / 256),
+                     static_cast<uint32_t>(M_df), 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
+                              kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                              kp.push<int32_t>(M_df, err) && kp.push<int32_t>(H, err);
+                     })) {
+        return false;
+      }
+      if (dl.mlp_down.kind == MatKind::Q8Soa) {
+        if (!emit_impl(k_.quant_x, static_cast<uint32_t>(M_df), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(H, err);
+                       })) {
+          return false;
+        }
+      }
+      if (!emit_lin(dl.mlp_down, df_va(df_sc_.mlp_h_off), df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                    df_va(df_sc_.act_bf16_off), d_dst, M_df, d_add_res)) {
+        return false;
+      }
+      if (has_mconv) {
+        if (!emit_impl(k_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(M_df), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.delta_off), err) &&
+                                kp.push_ptr(dl.mlp_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push<int32_t>(M_df, err) && kp.push<int32_t>(B_blk, err) &&
+                                kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(1, err) && kp.push<int32_t>(1, err);
+                       })) {
+          return false;
+        }
+      }
+    }
+
+    // 3. Compact [B * B_blk, D] -> [B * n_draft, D] (skipping anchor row 0 of each slot)
+    //    via B concurrent final rms_norm dispatches, feeding ONE shared selector + LM head GEMM!
+    const size_t qd_stride = static_cast<size_t>((D + 31) / 32);
+    for (int32_t b = 0; b < B; ++b) {
+      const uint64_t src_h =
+          df_va(df_sc_.h_off) + static_cast<size_t>(b * B_blk + 1) * static_cast<size_t>(D) * sizeof(float);
+      const size_t dst_row = static_cast<size_t>(b) * static_cast<size_t>(n_draft);
+      const uint64_t dst_f32 = df_va(df_sc_.norm_f32_off) + dst_row * static_cast<size_t>(D) * sizeof(float);
+      const uint64_t dst_qs  = df_va(df_sc_.x_qs_off)     + dst_row * static_cast<size_t>(D);
+      const uint64_t dst_qd  = df_va(df_sc_.x_qd_off)     + dst_row * qd_stride * sizeof(float);
+      const uint64_t dst_bf  = df_va(df_sc_.act_bf16_off) + dst_row * static_cast<size_t>(D) * sizeof(uint16_t);
+      if (!emit_impl(k_.rms_norm, static_cast<uint32_t>(n_draft), 1, 1, 256, 1, 1, (b == 0),
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(src_h, err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(df_final_norm_, err) &&
+                              kp.push_ptr(dst_f32, err) && kp.push_ptr(dst_qs, err) &&
+                              kp.push_ptr(dst_qd, err) && kp.push_ptr(dst_bf, err) &&
+                              kp.push<int32_t>(n_draft, err) && kp.push<int32_t>(D, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     })) {
+        return false;
+      }
+    }
+
+    if (want_sel) {
+      if (!emit_lin(df_sel_hproj_, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
+                    df_va(df_sc_.x_qd_off), df_va(df_sc_.act_bf16_off),
+                    df_va(df_sc_.hproj_out_off), total_draft, 0, true)) {
+        return false;
+      }
+    }
+
+    if (use_df_shortlist) {
+      auto emit_bar = [&](const catalyst::AqlKernelInfo* ki,
+                          uint32_t gx, uint32_t gy, uint32_t gz,
+                          uint16_t bx, uint16_t by, uint16_t bz,
+                          auto&& pack_fn) -> bool {
+        return emit_impl(ki, gx, gy, gz, bx, by, bz, true, pack_fn);
+      };
+      if (!emit_lm_head_shortlist_aql(
+              emit_bar, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
+              df_va(df_sc_.x_qd_off), 0ull, 0, total_draft, err)) {
+        return false;
+      }
+    } else {
+      if (!emit_lin(head_w, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                    df_va(df_sc_.act_bf16_off), logits_buf_.va, total_draft, 0, !want_sel)) {
+        return false;
+      }
+      if (use_minp || extract_sel_minp) {
+        if (!emit_impl(k_.logits_minp_extract, static_cast<uint32_t>(total_draft), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(logits_buf_.va, err) &&
+                                kp.push_ptr(sc_va(sc_.minp_deltas_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_cnt_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_ovf_off), err) &&
+                                kp.push_ptr(sc_va(sc_.argmax_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_max_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_logits_off), err) &&
+                                kp.push<int32_t>(total_draft, err) && kp.push<int32_t>(head_v, err) &&
+                                kp.push<int32_t>(kMinpMaxCands, err);
+                       })) {
+          return false;
+        }
+      } else {
+        if (!emit_impl(k_.argmax_f32, static_cast<uint32_t>(total_draft), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(logits_buf_.va, err) &&
+                                kp.push_ptr(sc_va(sc_.argmax_off), err) &&
+                                kp.push<int32_t>(total_draft, err) && kp.push<int32_t>(head_v, err);
+                       })) {
+          return false;
+        }
+      }
+    }
+
+    if (!flush()) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    bool shortlist_fell_back = false;
+    if (use_df_shortlist && shortlist_any_overflow(total_draft)) {
+      shortlist_fell_back = true;
+      const size_t need_logit_bytes =
+          static_cast<size_t>(total_draft) * static_cast<size_t>(head_v) * sizeof(float);
+      if (need_logit_bytes > logits_buf_.size) {
+        kfd_->free_buffer(logits_buf_);
+        if (!kfd_->alloc_coherent_uma(need_logit_bytes, 2ull << 20, logits_buf_, err)) return false;
+      }
+      if (!emit_lin(dev_output_w_, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
+                    df_va(df_sc_.x_qd_off), df_va(df_sc_.act_bf16_off), logits_buf_.va, total_draft, 0)) {
+        return false;
+      }
+      if (use_minp || extract_sel_minp) {
+        if (!emit_impl(k_.logits_minp_extract, static_cast<uint32_t>(total_draft), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(logits_buf_.va, err) &&
+                                kp.push_ptr(sc_va(sc_.minp_deltas_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_cnt_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_ovf_off), err) &&
+                                kp.push_ptr(sc_va(sc_.argmax_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_max_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_ids_off), err) &&
+                                kp.push_ptr(sc_va(sc_.minp_logits_off), err) &&
+                                kp.push<int32_t>(total_draft, err) && kp.push<int32_t>(head_v, err) &&
+                                kp.push<int32_t>(kMinpMaxCands, err);
+                       })) {
+          return false;
+        }
+      } else {
+        if (!emit_impl(k_.argmax_f32, static_cast<uint32_t>(total_draft), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(logits_buf_.va, err) &&
+                                kp.push_ptr(sc_va(sc_.argmax_off), err) &&
+                                kp.push<int32_t>(total_draft, err) && kp.push<int32_t>(head_v, err);
+                       })) {
+          return false;
+        }
+      }
+      if (!flush()) return false;
+      std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
+    out_slot_drafts.assign(static_cast<size_t>(B), {});
+    if (want_sel) {
+      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), head_v);
+      const int32_t R = df_cfg_.selector_rank;
+      const bool has_dense_buf = (!use_df_shortlist || shortlist_fell_back);
+      const float* dense_lg = static_cast<const float*>(logits_buf_.cpu_ptr);
+      const float* hproj_all = reinterpret_cast<const float*>(df_scratch_buf_.cpu_bytes() + df_sc_.hproj_out_off);
+      const auto* cnts = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.minp_cnt_off);
+      const auto* ovfs = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.minp_ovf_off);
+      const auto* mids = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.minp_ids_off);
+      const auto* mlgs = reinterpret_cast<const float*>(scratch_buf_.cpu_bytes() + sc_.minp_logits_off);
+      std::vector<int32_t> ord;
+      if (out_slot_selector) out_slot_selector->resize(static_cast<size_t>(B));
+
+      for (int32_t b = 0; b < B; ++b) {
+        DFlash2SelectorCandidates cand{};
+        cand.k_top = Ktop;
+        cand.rank = R;
+        cand.ids.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop), -1);
+        cand.vals.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop),
+                         -std::numeric_limits<float>::infinity());
+        cand.hproj.resize(static_cast<size_t>(n_draft) * static_cast<size_t>(R));
+        std::memcpy(cand.hproj.data(),
+                    hproj_all + static_cast<size_t>(b * n_draft) * static_cast<size_t>(R),
+                    cand.hproj.size() * sizeof(float));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          const int32_t r = b * n_draft + d;
+          int32_t* dst_ids = cand.ids.data() + static_cast<size_t>(d) * static_cast<size_t>(Ktop);
+          float* dst_vals = cand.vals.data() + static_cast<size_t>(d) * static_cast<size_t>(Ktop);
+          const bool use_gpu_cands =
+              (use_df_shortlist || extract_sel_minp) && (ovfs[r] == 0) && (cnts[r] > 0) &&
+              (!has_dense_buf || head_v > 4096);
+          if (use_gpu_cands) {
+            const int32_t c = std::min<int32_t>(cnts[r], kMinpMaxCands);
+            const int32_t* rid = mids + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+            const float* rlg = mlgs + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+            ord.resize(static_cast<size_t>(c));
+            for (int32_t i = 0; i < c; ++i) ord[static_cast<size_t>(i)] = i;
+            const int32_t keep = std::min<int32_t>(c, Ktop);
+            if (keep < c) {
+              std::partial_sort(ord.begin(), ord.begin() + keep, ord.end(),
+                                [&](int32_t i0, int32_t i1) { return rlg[i0] > rlg[i1]; });
+            } else {
+              std::sort(ord.begin(), ord.end(),
+                        [&](int32_t i0, int32_t i1) { return rlg[i0] > rlg[i1]; });
+            }
+            for (int32_t k = 0; k < keep; ++k) {
+              const int32_t idx = ord[static_cast<size_t>(k)];
+              dst_ids[k] = use_d2t ? remap_mtp_draft_token(rid[idx]) : rid[idx];
+              dst_vals[k] = rlg[idx];
+            }
+          } else if (has_dense_buf) {
+            extract_topk_from_dense_row(
+                dense_lg + static_cast<size_t>(r) * static_cast<size_t>(head_v),
+                head_v, Ktop, use_d2t, mtp_draft_vocab_, dst_ids, dst_vals);
+          }
+        }
+        dflash2_selector_greedy_chain(cand, anchor_toks[static_cast<size_t>(b)], n_draft,
+                                      out_slot_drafts[static_cast<size_t>(b)]);
+        if (out_slot_selector) (*out_slot_selector)[static_cast<size_t>(b)] = std::move(cand);
+      }
+      return true;
+    }
+
+    const auto* am = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.argmax_off);
+    for (int32_t b = 0; b < B; ++b) {
+      auto& dst = out_slot_drafts[static_cast<size_t>(b)];
+      dst.resize(static_cast<size_t>(n_draft));
+      for (int32_t d = 0; d < n_draft; ++d) {
+        const int32_t raw = am[b * n_draft + d];
+        dst[static_cast<size_t>(d)] = use_d2t ? remap_mtp_draft_token(raw) : raw;
+      }
+    }
+    if (out_slot_minp) {
+      std::vector<MinpRowData> flat_minp;
+      if (use_minp) {
+        populate_minp_rows(total_draft, flat_minp, head_v, use_d2t);
+      } else {
+        std::vector<int32_t> tmp_best;
+        extract_minp_rows_from_host_logits_per_row(
+            static_cast<const float*>(logits_buf_.cpu_ptr), total_draft, head_v,
+            flat_deltas, use_d2t, tmp_best, flat_minp);
+      }
+      out_slot_minp->assign(static_cast<size_t>(B), {});
+      for (int32_t b = 0; b < B; ++b) {
+        auto& dst = (*out_slot_minp)[static_cast<size_t>(b)];
+        dst.resize(static_cast<size_t>(n_draft));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          dst[static_cast<size_t>(d)] = flat_minp[static_cast<size_t>(b * n_draft + d)];
+        }
+      }
+    }
+    if (out_slot_logits) {
+      out_slot_logits->assign(static_cast<size_t>(B), {});
+      const float* lg = static_cast<const float*>(logits_buf_.cpu_ptr);
+      for (int32_t b = 0; b < B; ++b) {
+        auto& slot_lg = (*out_slot_logits)[static_cast<size_t>(b)];
+        slot_lg.resize(static_cast<size_t>(n_draft));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          const float* row = lg + static_cast<size_t>(b * n_draft + d) * static_cast<size_t>(head_v);
+          slot_lg[static_cast<size_t>(d)].assign(row, row + head_v);
+        }
+      }
+    }
+    return true;
+  }
+
  private:
   bool elastic_kv_active_ = false;
   size_t kv_page_tokens_ = 16;
@@ -13145,11 +13877,14 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* vis_gelu_tanh_bf16 = nullptr;
     const catalyst_metal::MetalKernelInfo* vis_patch_merge_bf16 = nullptr;
     const catalyst_metal::MetalKernelInfo* vis_scatter_streams = nullptr;
-    // Optional DFlash-2 kernels (reusing k_muse_swiglu/dflash_* from metal_muse.metal + k_dflash2_scatter_tap).
+    // Optional DFlash-2 kernels (reusing k_muse_swiglu/dflash_* from metal_muse.metal + k_dflash2_scatter_tap + k_ncm_dflash_*_batch).
     const catalyst_metal::MetalKernelInfo* df2_swiglu = nullptr;
     const catalyst_metal::MetalKernelInfo* df2_conv = nullptr;
     const catalyst_metal::MetalKernelInfo* df2_qk_norm_rope = nullptr;
     const catalyst_metal::MetalKernelInfo* df2_bidir_attn = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_conv_batch = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_qk_norm_rope_batch = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_bidir_attn_batch = nullptr;
     const catalyst_metal::MetalKernelInfo* df2_scatter_tap = nullptr;
   };
 
@@ -13272,6 +14007,9 @@ class NemoChonkAqlEngine {
     mk_.df2_conv = metal_mod_.find("k_muse_dflash_conv");
     mk_.df2_qk_norm_rope = metal_mod_.find("k_muse_dflash_qk_norm_rope");
     mk_.df2_bidir_attn = metal_mod_.find("k_muse_dflash_bidir_attn");
+    mk_.df2_conv_batch = metal_mod_.find("k_ncm_dflash_conv_batch");
+    mk_.df2_qk_norm_rope_batch = metal_mod_.find("k_ncm_dflash_qk_norm_rope_batch");
+    mk_.df2_bidir_attn_batch = metal_mod_.find("k_ncm_dflash_bidir_attn_batch");
     mk_.df2_scatter_tap = metal_mod_.find("k_dflash2_scatter_tap");
     return true;
   }
@@ -14108,12 +14846,12 @@ class NemoChonkAqlEngine {
     carve(D * sizeof(float), sc_.mtp_saved_h_off);
     carve(ns * 2u * D * sizeof(float), sc_.mtp_cat_off);
     carve(ns * D * sizeof(float), sc_.mtp_res_off);
-    carve(M * sizeof(int32_t), sc_.argmax_off);
+    carve(std::max<size_t>(M, static_cast<size_t>(kMaxBatchedDfRows)) * sizeof(int32_t), sc_.argmax_off);
     carve(static_cast<size_t>(kMaxMtpDepth) * sizeof(int32_t), sc_.mtp_chain_toks_off);
     carve(sizeof(float), sc_.mtp_conf_stop_off);
     carve(sizeof(int32_t), sc_.mtp_stop_flag_off);
     carve(sizeof(int32_t), sc_.mtp_valid_count_off);
-    const size_t minp_rows_cap = std::max<size_t>(M, static_cast<size_t>(kMaxTreeNodes));
+    const size_t minp_rows_cap = std::max<size_t>({M, static_cast<size_t>(kMaxTreeNodes), static_cast<size_t>(kMaxBatchedDfRows)});
     carve(minp_rows_cap * sizeof(float), sc_.minp_deltas_off);
     carve(minp_rows_cap * sizeof(int32_t), sc_.minp_cnt_off);
     carve(minp_rows_cap * sizeof(int32_t), sc_.minp_ovf_off);
@@ -17834,6 +18572,453 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool dflash2_draft_slots_metal(
+      std::span<const int32_t> slot_ids,
+      std::span<const int32_t> anchor_toks,
+      int32_t n_draft,
+      const std::span<const float>* slot_minp_deltas,
+      std::vector<std::vector<int32_t>>& out_slot_drafts,
+      std::vector<std::vector<std::vector<float>>>* out_slot_logits,
+      std::vector<std::vector<MinpRowData>>* out_slot_minp,
+      std::vector<DFlash2SelectorCandidates>* out_slot_selector,
+      std::string& err) {
+    if (!mk_.df2_conv_batch || !mk_.df2_qk_norm_rope_batch || !mk_.df2_bidir_attn_batch) {
+      err = "dflash2_draft_slots_metal: Metal library missing batched DFlash-2 kernels";
+      return false;
+    }
+    const int32_t B = static_cast<int32_t>(slot_ids.size());
+    const int32_t B_blk = n_draft + 1;
+    const int32_t M_df = B * B_blk;
+    const int32_t total_draft = B * n_draft;
+    const int32_t D = df_cfg_.dim;
+    const int32_t H = df_cfg_.intermediate_size;
+    const int32_t qdim_df = df_cfg_.n_heads * df_cfg_.head_dim;
+
+    auto* tok_ptr = reinterpret_cast<int32_t*>(m_df_scratch_buf_.host_bytes() + m_df_sc_.tok_off);
+    auto* ctx_lens_ptr = reinterpret_cast<int32_t*>(m_df_scratch_buf_.host_bytes() + m_df_sc_.slot_ctx_lens_off);
+    auto* slot_k_ptrs = reinterpret_cast<uint64_t*>(m_df_scratch_buf_.host_bytes() + m_df_sc_.slot_k_ptrs_off);
+    auto* slot_v_ptrs = reinterpret_cast<uint64_t*>(m_df_scratch_buf_.host_bytes() + m_df_sc_.slot_v_ptrs_off);
+
+    for (int32_t b = 0; b < B; ++b) {
+      auto& sl = mslots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])];
+      if (!ensure_dflash2_slot_backed_metal(sl, err)) return false;
+      tok_ptr[b * B_blk] = anchor_toks[static_cast<size_t>(b)];
+      for (int32_t i = 1; i < B_blk; ++i) tok_ptr[b * B_blk + i] = df_cfg_.mask_token_id;
+      ctx_lens_ptr[b] = sl.df_ctx_pos;
+      for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+        const size_t idx = static_cast<size_t>(l) * static_cast<size_t>(kMaxBatchedDfRows) + static_cast<size_t>(b);
+        slot_k_ptrs[idx] = sl.df_ctx_k_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+        slot_v_ptrs[idx] = sl.df_ctx_v_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+      }
+    }
+
+    const bool want_sel = df_has_selector_ && m_df_sel_hproj_.va != 0 &&
+                          (out_slot_selector != nullptr || (out_slot_logits == nullptr && out_slot_minp == nullptr));
+    const bool use_d2t_head = mtp_draft_vocab_active() && (m_dev_output_w_q8_.kind == MatKind::Q8Soa);
+    const DevMatrix& head_w = use_d2t_head ? m_dev_output_w_q8_ : dev_output_w_;
+    const int32_t head_v = use_d2t_head ? head_w.rows : arch_.vocab_size;
+    const bool use_gpu_minp =
+        (!want_sel && out_slot_minp != nullptr && mk_.logits_minp_extract != nullptr &&
+         (!mtp_draft_vocab_active() || use_d2t_head));
+
+    std::vector<float> flat_deltas(static_cast<size_t>(total_draft), 1.0f);
+    if (slot_minp_deltas != nullptr) {
+      for (int32_t b = 0; b < B; ++b) {
+        const float dlt = (b < static_cast<int32_t>(slot_minp_deltas->size()))
+                              ? (*slot_minp_deltas)[static_cast<size_t>(b)]
+                              : 1.0f;
+        for (int32_t d = 0; d < n_draft; ++d) {
+          flat_deltas[static_cast<size_t>(b * n_draft + d)] = dlt;
+        }
+      }
+    }
+    if (use_gpu_minp) {
+      std::memcpy(m_scratch_buf_.host_bytes() + sc_.minp_deltas_off, flat_deltas.data(),
+                  flat_deltas.size() * sizeof(float));
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+
+    if (!ensure_logits_buf_metal(static_cast<size_t>(total_draft), err)) return false;
+
+    auto df_va = [&](size_t off) -> uint64_t { return m_df_scratch_buf_.gpu_addr + off; };
+    auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+
+    catalyst_metal::MetalBurstBuilder burst(metal_dev_);
+    if (!burst.begin(err)) return false;
+
+    // 1. Raw token embeddings [B * B_blk, D] -> df_h
+    if (!burst.push_args(*mk_.embed_streams, static_cast<uint32_t>(M_df), 1u, 1u, 256u, 1u, 1u, true, err,
+                         dev_token_embd_, df_va(m_df_sc_.tok_off), df_va(m_df_sc_.h_off),
+                         M_df, D, 1, embed_fmt_)) {
+      return false;
+    }
+
+    // 2. All DFlash-2 layers across M_df = B * B_blk rows in ONE burst
+    auto emit_df_quant = [&](uint64_t x_va, int32_t K_dim) -> bool {
+      return burst.push_args(*mk_.quant_x, static_cast<uint32_t>(M_df), 1u, 1u, 256u, 1u, 1u, true, err,
+                             x_va, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), M_df, K_dim);
+    };
+    const int32_t B_blk_attn_arg = df_cfg_.is_causal ? -B_blk : B_blk;
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = m_df_layers_[static_cast<size_t>(l)];
+      const uint64_t l_k_ptrs =
+          df_va(m_df_sc_.slot_k_ptrs_off) + static_cast<size_t>(l) * static_cast<size_t>(kMaxBatchedDfRows) * sizeof(uint64_t);
+      const uint64_t l_v_ptrs =
+          df_va(m_df_sc_.slot_v_ptrs_off) + static_cast<size_t>(l) * static_cast<size_t>(kMaxBatchedDfRows) * sizeof(uint64_t);
+      const bool has_aconv = (dl.attn_conv_base != 0 && dl.attn_conv_proj.va != 0);
+      const bool qkv_q8 = (dl.q_proj.kind == MatKind::Q8Soa);
+      const bool need_ln1_q8 = (!has_aconv && qkv_q8) || (has_aconv && dl.attn_conv_proj.kind == MatKind::Q8Soa);
+
+      if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(M_df), 1u, 1u, 256u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.h_off), 0ull, 0ull, dl.input_ln,
+                           df_va(m_df_sc_.norm_f32_off),
+                           need_ln1_q8 ? df_va(m_df_sc_.x_qs_off) : 0ull,
+                           need_ln1_q8 ? df_va(m_df_sc_.x_qd_off) : 0ull,
+                           M_df, D, df_cfg_.rms_norm_eps)) {
+        return false;
+      }
+      uint64_t attn_in_f32 = df_va(m_df_sc_.norm_f32_off);
+      if (has_aconv) {
+        if (!emit_metal_linear(burst, dl.attn_conv_proj, df_va(m_df_sc_.norm_f32_off),
+                               df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                               df_va(m_df_sc_.dyn_off), M_df, 0, err) ||
+            !burst.push_args(*mk_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(M_df), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.norm_f32_off), dl.attn_conv_base, df_va(m_df_sc_.dyn_off),
+                             0ull, df_va(m_df_sc_.conv_f32_off), 0ull, 0ull,
+                             M_df, B_blk, D, df_cfg_.conv_group_size, 0, 0)) {
+          return false;
+        }
+        attn_in_f32 = df_va(m_df_sc_.conv_f32_off);
+        if (qkv_q8 && !emit_df_quant(attn_in_f32, D)) return false;
+      }
+
+      bool qkv_fused = false;
+      const DevMatrix* qkv_m[6] = {&dl.q_proj, &dl.k_proj, &dl.v_proj, nullptr, nullptr, nullptr};
+      const uint64_t qkv_y[6] = {df_va(m_df_sc_.q_off), df_va(m_df_sc_.k_off), df_va(m_df_sc_.v_off), 0ull, 0ull, 0ull};
+      if (!try_emit_metal_q8_multi(burst, qkv_m, qkv_y, 3, attn_in_f32,
+                                   df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), M_df, qkv_fused, err)) {
+        return false;
+      }
+      if (!qkv_fused) {
+        if (!emit_metal_linear(burst, dl.q_proj, attn_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), df_va(m_df_sc_.q_off), M_df, 0, err) ||
+            !emit_metal_linear(burst, dl.k_proj, attn_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), df_va(m_df_sc_.k_off), M_df, 0, err) ||
+            !emit_metal_linear(burst, dl.v_proj, attn_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), df_va(m_df_sc_.v_off), M_df, 0, err)) {
+          return false;
+        }
+      }
+      if (!burst.push_args(*mk_.df2_qk_norm_rope_batch,
+                           static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(M_df), 1u,
+                           64u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.q_off), 0ull, dl.q_norm, 0ull, 0ull,
+                           df_va(m_df_sc_.slot_ctx_lens_off), B_blk, M_df,
+                           df_cfg_.n_heads, df_cfg_.head_dim,
+                           1, df_cfg_.rope_theta, df_cfg_.rms_norm_eps) ||
+          !burst.push_args(*mk_.df2_qk_norm_rope_batch,
+                           static_cast<uint32_t>(df_cfg_.n_kv_heads), static_cast<uint32_t>(M_df), 1u,
+                           64u, 1u, 1u, false, err,
+                           df_va(m_df_sc_.k_off), df_va(m_df_sc_.v_off), dl.k_norm,
+                           df_va(m_df_sc_.blk_k_f16_off), df_va(m_df_sc_.blk_v_f16_off),
+                           df_va(m_df_sc_.slot_ctx_lens_off), B_blk, M_df,
+                           df_cfg_.n_kv_heads, df_cfg_.head_dim,
+                           0, df_cfg_.rope_theta, df_cfg_.rms_norm_eps) ||
+          !burst.push_args(*mk_.df2_bidir_attn_batch,
+                           static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(M_df), 1u,
+                           128u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.q_off), l_k_ptrs, l_v_ptrs,
+                           df_va(m_df_sc_.slot_ctx_lens_off),
+                           df_va(m_df_sc_.blk_k_f16_off), df_va(m_df_sc_.blk_v_f16_off),
+                           df_va(m_df_sc_.attn_out_off), 0ull,
+                           B_blk_attn_arg, M_df, df_cfg_.n_heads, df_cfg_.n_kv_heads,
+                           df_cfg_.head_dim, df_cfg_.sliding_window, df_swa_ring_cap_)) {
+        return false;
+      }
+
+      if (dl.o_proj.kind == MatKind::Q8Soa && !emit_df_quant(df_va(m_df_sc_.attn_out_off), qdim_df)) {
+        return false;
+      }
+      const int32_t o_add_res = has_aconv ? 0 : 1;
+      const uint64_t o_dst = has_aconv ? df_va(m_df_sc_.delta_off) : df_va(m_df_sc_.h_off);
+      if (!emit_metal_linear(burst, dl.o_proj, df_va(m_df_sc_.attn_out_off),
+                             df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                             o_dst, M_df, o_add_res, err)) {
+        return false;
+      }
+      if (has_aconv) {
+        if (!burst.push_args(*mk_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(M_df), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.delta_off), dl.attn_conv_base, df_va(m_df_sc_.dyn_off),
+                             df_va(m_df_sc_.h_off), 0ull, 0ull, 0ull,
+                             M_df, B_blk, D, df_cfg_.conv_group_size, 1, 1)) {
+          return false;
+        }
+      }
+
+      const bool has_mconv = (dl.mlp_conv_base != 0 && dl.mlp_conv_proj.va != 0);
+      const bool gu_q8 = (dl.mlp_gu.kind == MatKind::Q8Soa);
+      const bool need_ln2_q8 = (!has_mconv && gu_q8) || (has_mconv && dl.mlp_conv_proj.kind == MatKind::Q8Soa);
+      if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(M_df), 1u, 1u, 256u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.h_off), 0ull, 0ull, dl.post_attn_ln,
+                           df_va(m_df_sc_.norm_f32_off),
+                           need_ln2_q8 ? df_va(m_df_sc_.x_qs_off) : 0ull,
+                           need_ln2_q8 ? df_va(m_df_sc_.x_qd_off) : 0ull,
+                           M_df, D, df_cfg_.rms_norm_eps)) {
+        return false;
+      }
+      uint64_t mlp_in_f32 = df_va(m_df_sc_.norm_f32_off);
+      if (has_mconv) {
+        if (!emit_metal_linear(burst, dl.mlp_conv_proj, df_va(m_df_sc_.norm_f32_off),
+                               df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                               df_va(m_df_sc_.dyn_off), M_df, 0, err) ||
+            !burst.push_args(*mk_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(M_df), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.norm_f32_off), dl.mlp_conv_base, df_va(m_df_sc_.dyn_off),
+                             0ull, df_va(m_df_sc_.conv_f32_off), 0ull, 0ull,
+                             M_df, B_blk, D, df_cfg_.conv_group_size, 0, 0)) {
+          return false;
+        }
+        mlp_in_f32 = df_va(m_df_sc_.conv_f32_off);
+        if (gu_q8 && !emit_df_quant(mlp_in_f32, D)) return false;
+      }
+      const int32_t d_add_res = has_mconv ? 0 : 1;
+      const uint64_t d_dst = has_mconv ? df_va(m_df_sc_.delta_off) : df_va(m_df_sc_.h_off);
+      if (!emit_metal_linear(burst, dl.mlp_gu, mlp_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                             df_va(m_df_sc_.mlp_gu_off), M_df, 0, err) ||
+          !burst.push_args(*mk_.df2_swiglu, static_cast<uint32_t>((H + 255) / 256),
+                           static_cast<uint32_t>(M_df), 1u, 256u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.mlp_gu_off), df_va(m_df_sc_.mlp_h_off), 0ull, 0ull, M_df, H)) {
+        return false;
+      }
+      if (dl.mlp_down.kind == MatKind::Q8Soa && !emit_df_quant(df_va(m_df_sc_.mlp_h_off), H)) {
+        return false;
+      }
+      if (!emit_metal_linear(burst, dl.mlp_down, df_va(m_df_sc_.mlp_h_off),
+                             df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                             d_dst, M_df, d_add_res, err)) {
+        return false;
+      }
+      if (has_mconv) {
+        if (!burst.push_args(*mk_.df2_conv_batch, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(M_df), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.delta_off), dl.mlp_conv_base, df_va(m_df_sc_.dyn_off),
+                             df_va(m_df_sc_.h_off), 0ull, 0ull, 0ull,
+                             M_df, B_blk, D, df_cfg_.conv_group_size, 1, 1)) {
+          return false;
+        }
+      }
+    }
+
+    // 3. Compact [B * B_blk, D] -> [B * n_draft, D] via B concurrent final rms_norm dispatches,
+    //    feeding ONE shared LM head + optional CandidateSelector hproj GEMM!
+    const size_t qd_stride = static_cast<size_t>((D + 31) / 32);
+    for (int32_t b = 0; b < B; ++b) {
+      const uint64_t src_h =
+          df_va(m_df_sc_.h_off) + static_cast<size_t>(b * B_blk + 1) * static_cast<size_t>(D) * sizeof(float);
+      const size_t dst_row = static_cast<size_t>(b) * static_cast<size_t>(n_draft);
+      const uint64_t dst_f32 = df_va(m_df_sc_.norm_f32_off) + dst_row * static_cast<size_t>(D) * sizeof(float);
+      const uint64_t dst_qs  = df_va(m_df_sc_.x_qs_off)     + dst_row * static_cast<size_t>(D);
+      const uint64_t dst_qd  = df_va(m_df_sc_.x_qd_off)     + dst_row * qd_stride * sizeof(float);
+      if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, (b == 0), err,
+                           src_h, 0ull, 0ull, m_df_final_norm_,
+                           dst_f32, dst_qs, dst_qd,
+                           n_draft, D, df_cfg_.rms_norm_eps)) {
+        return false;
+      }
+    }
+
+    if (!emit_metal_linear(burst, head_w, df_va(m_df_sc_.norm_f32_off),
+                           df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                           m_logits_buf_.gpu_addr, total_draft, 0, err)) {
+      return false;
+    }
+    if (use_gpu_minp) {
+      if (!burst.push_args(*mk_.logits_minp_extract, static_cast<uint32_t>(total_draft), 1u, 1u, 256u, 1u, 1u, true, err,
+                           m_logits_buf_.gpu_addr, sc_va(sc_.minp_deltas_off),
+                           sc_va(sc_.minp_cnt_off), sc_va(sc_.minp_ovf_off),
+                           sc_va(sc_.argmax_off), sc_va(sc_.minp_max_off),
+                           sc_va(sc_.minp_ids_off), sc_va(sc_.minp_logits_off),
+                           total_draft, head_v, kMinpMaxCands)) {
+        return false;
+      }
+    } else if (!want_sel) {
+      if (!burst.push_args(*mk_.argmax_f32, static_cast<uint32_t>(total_draft), 1u, 1u, 256u, 1u, 1u, true, err,
+                           m_logits_buf_.gpu_addr, sc_va(sc_.argmax_off), total_draft, head_v)) {
+        return false;
+      }
+    }
+    if (want_sel) {
+      if (!emit_metal_linear(burst, m_df_sel_hproj_, df_va(m_df_sc_.norm_f32_off),
+                             df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                             df_va(m_df_sc_.hproj_out_off), total_draft, 0, err)) {
+        return false;
+      }
+    }
+
+    if (!burst.submit_and_wait(err)) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    out_slot_drafts.assign(static_cast<size_t>(B), {});
+    const float* full_lg = static_cast<const float*>(m_logits_buf_.host_ptr);
+    const int32_t V = arch_.vocab_size;
+
+    if (want_sel) {
+      const bool use_d2t = mtp_draft_vocab_active();
+      const int32_t eff_v = use_d2t ? static_cast<int32_t>(mtp_draft_vocab_.size()) : V;
+      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), eff_v);
+      const int32_t R = df_cfg_.selector_rank;
+      const float* hproj_all = reinterpret_cast<const float*>(m_df_scratch_buf_.host_bytes() + m_df_sc_.hproj_out_off);
+      std::vector<float> sub_row;
+      if (use_d2t && !use_d2t_head) sub_row.resize(static_cast<size_t>(eff_v));
+      if (out_slot_selector) out_slot_selector->resize(static_cast<size_t>(B));
+
+      for (int32_t b = 0; b < B; ++b) {
+        DFlash2SelectorCandidates cand{};
+        cand.k_top = Ktop;
+        cand.rank = R;
+        cand.ids.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop), -1);
+        cand.vals.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop),
+                         -std::numeric_limits<float>::infinity());
+        cand.hproj.resize(static_cast<size_t>(n_draft) * static_cast<size_t>(R));
+        std::memcpy(cand.hproj.data(),
+                    hproj_all + static_cast<size_t>(b * n_draft) * static_cast<size_t>(R),
+                    cand.hproj.size() * sizeof(float));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          const int32_t r = b * n_draft + d;
+          const float* row_ptr = full_lg + static_cast<size_t>(r) * static_cast<size_t>(head_v);
+          if (use_d2t && !use_d2t_head) {
+            for (int32_t i = 0; i < eff_v; ++i) {
+              sub_row[static_cast<size_t>(i)] = row_ptr[mtp_draft_vocab_[static_cast<size_t>(i)]];
+            }
+            row_ptr = sub_row.data();
+          }
+          extract_topk_from_dense_row(
+              row_ptr, eff_v, Ktop, use_d2t, mtp_draft_vocab_,
+              cand.ids.data() + static_cast<size_t>(d) * static_cast<size_t>(Ktop),
+              cand.vals.data() + static_cast<size_t>(d) * static_cast<size_t>(Ktop));
+        }
+        dflash2_selector_greedy_chain(cand, anchor_toks[static_cast<size_t>(b)], n_draft,
+                                      out_slot_drafts[static_cast<size_t>(b)]);
+        if (out_slot_selector) (*out_slot_selector)[static_cast<size_t>(b)] = std::move(cand);
+      }
+      return true;
+    }
+
+    if (use_d2t_head) {
+      const auto* am_ptr = reinterpret_cast<const int32_t*>(m_scratch_buf_.host_bytes() + sc_.argmax_off);
+      for (int32_t b = 0; b < B; ++b) {
+        auto& dst = out_slot_drafts[static_cast<size_t>(b)];
+        dst.resize(static_cast<size_t>(n_draft));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          dst[static_cast<size_t>(d)] = remap_mtp_draft_token(am_ptr[b * n_draft + d]);
+        }
+      }
+      if (out_slot_minp) {
+        std::vector<MinpRowData> flat_minp;
+        if (use_gpu_minp) {
+          populate_minp_rows_metal(total_draft, flat_minp, head_v, /*is_draft_vocab=*/true);
+        } else {
+          std::vector<int32_t> tmp_best;
+          extract_minp_rows_from_host_logits_per_row(
+              full_lg, total_draft, head_v, flat_deltas, /*is_draft_vocab=*/true, tmp_best, flat_minp);
+        }
+        out_slot_minp->assign(static_cast<size_t>(B), {});
+        for (int32_t b = 0; b < B; ++b) {
+          auto& dst = (*out_slot_minp)[static_cast<size_t>(b)];
+          dst.resize(static_cast<size_t>(n_draft));
+          for (int32_t d = 0; d < n_draft; ++d) {
+            dst[static_cast<size_t>(d)] = flat_minp[static_cast<size_t>(b * n_draft + d)];
+          }
+        }
+      }
+      if (out_slot_logits) {
+        out_slot_logits->assign(static_cast<size_t>(B), {});
+        for (int32_t b = 0; b < B; ++b) {
+          auto& slot_lg = (*out_slot_logits)[static_cast<size_t>(b)];
+          slot_lg.resize(static_cast<size_t>(n_draft));
+          for (int32_t d = 0; d < n_draft; ++d) {
+            const float* row = full_lg + static_cast<size_t>(b * n_draft + d) * static_cast<size_t>(head_v);
+            slot_lg[static_cast<size_t>(d)].assign(row, row + head_v);
+          }
+        }
+      }
+    } else if (mtp_draft_vocab_active()) {
+      const int32_t Vd = static_cast<int32_t>(mtp_draft_vocab_.size());
+      std::vector<float> sub_flat(static_cast<size_t>(total_draft) * static_cast<size_t>(Vd));
+      if (out_slot_logits) out_slot_logits->assign(static_cast<size_t>(B), {});
+      for (int32_t b = 0; b < B; ++b) {
+        auto& dst = out_slot_drafts[static_cast<size_t>(b)];
+        dst.resize(static_cast<size_t>(n_draft));
+        if (out_slot_logits) (*out_slot_logits)[static_cast<size_t>(b)].resize(static_cast<size_t>(n_draft));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          const int32_t r = b * n_draft + d;
+          const float* src_r = full_lg + static_cast<size_t>(r) * static_cast<size_t>(V);
+          float* dst_r = sub_flat.data() + static_cast<size_t>(r) * static_cast<size_t>(Vd);
+          int32_t best_sub = 0;
+          for (int32_t i = 0; i < Vd; ++i) {
+            const float v = src_r[mtp_draft_vocab_[static_cast<size_t>(i)]];
+            dst_r[i] = v;
+            if (v > dst_r[best_sub]) best_sub = i;
+          }
+          dst[static_cast<size_t>(d)] = mtp_draft_vocab_[static_cast<size_t>(best_sub)];
+          if (out_slot_logits) (*out_slot_logits)[static_cast<size_t>(b)][static_cast<size_t>(d)].assign(dst_r, dst_r + Vd);
+        }
+      }
+      if (out_slot_minp) {
+        std::vector<int32_t> tmp_best;
+        std::vector<MinpRowData> flat_minp;
+        extract_minp_rows_from_host_logits_per_row(
+            sub_flat.data(), total_draft, Vd, flat_deltas, /*is_draft_vocab=*/true, tmp_best, flat_minp);
+        out_slot_minp->assign(static_cast<size_t>(B), {});
+        for (int32_t b = 0; b < B; ++b) {
+          auto& dst = (*out_slot_minp)[static_cast<size_t>(b)];
+          dst.resize(static_cast<size_t>(n_draft));
+          for (int32_t d = 0; d < n_draft; ++d) {
+            dst[static_cast<size_t>(d)] = flat_minp[static_cast<size_t>(b * n_draft + d)];
+          }
+        }
+      }
+    } else {
+      const auto* am_ptr = reinterpret_cast<const int32_t*>(m_scratch_buf_.host_bytes() + sc_.argmax_off);
+      for (int32_t b = 0; b < B; ++b) {
+        auto& dst = out_slot_drafts[static_cast<size_t>(b)];
+        dst.resize(static_cast<size_t>(n_draft));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          dst[static_cast<size_t>(d)] = am_ptr[b * n_draft + d];
+        }
+      }
+      if (out_slot_minp) {
+        std::vector<MinpRowData> flat_minp;
+        if (use_gpu_minp) {
+          populate_minp_rows_metal(total_draft, flat_minp, V, /*is_draft_vocab=*/false);
+        } else {
+          std::vector<int32_t> tmp_best;
+          extract_minp_rows_from_host_logits_per_row(
+              full_lg, total_draft, V, flat_deltas, /*is_draft_vocab=*/false, tmp_best, flat_minp);
+        }
+        out_slot_minp->assign(static_cast<size_t>(B), {});
+        for (int32_t b = 0; b < B; ++b) {
+          auto& dst = (*out_slot_minp)[static_cast<size_t>(b)];
+          dst.resize(static_cast<size_t>(n_draft));
+          for (int32_t d = 0; d < n_draft; ++d) {
+            dst[static_cast<size_t>(d)] = flat_minp[static_cast<size_t>(b * n_draft + d)];
+          }
+        }
+      }
+      if (out_slot_logits) {
+        out_slot_logits->assign(static_cast<size_t>(B), {});
+        for (int32_t b = 0; b < B; ++b) {
+          auto& slot_lg = (*out_slot_logits)[static_cast<size_t>(b)];
+          slot_lg.resize(static_cast<size_t>(n_draft));
+          for (int32_t d = 0; d < n_draft; ++d) {
+            const float* row = full_lg + static_cast<size_t>(b * n_draft + d) * static_cast<size_t>(V);
+            slot_lg[static_cast<size_t>(d)].assign(row, row + V);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
   catalyst_metal::MetalUmaAlloc m_df_weights_slab_{}, m_df_scratch_buf_{};
   DFlash2ScratchLayout m_df_sc_{};
   DevMatrix m_df_fc_{}, m_df_sel_hproj_{};
@@ -19851,6 +21036,91 @@ class NemoChonkAqlEngine {
           const float* row = full_lg.data() + static_cast<size_t>(r) * V_voc;
           (*out_logits)[static_cast<size_t>(r)].assign(row, row + V_voc);
         }
+      }
+    }
+    return true;
+  }
+
+  bool dflash2_draft_slots_host(
+      std::span<const int32_t> slot_ids,
+      std::span<const int32_t> anchor_toks,
+      int32_t n_draft,
+      const std::span<const float>* slot_minp_deltas,
+      std::vector<std::vector<int32_t>>& out_slot_drafts,
+      std::vector<std::vector<std::vector<float>>>* out_slot_logits,
+      std::vector<std::vector<MinpRowData>>* out_slot_minp,
+      std::vector<DFlash2SelectorCandidates>* out_slot_selector,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(slot_ids.size());
+    out_slot_drafts.assign(static_cast<size_t>(B), {});
+    if (out_slot_logits) out_slot_logits->assign(static_cast<size_t>(B), {});
+    if (out_slot_minp) out_slot_minp->assign(static_cast<size_t>(B), {});
+    if (out_slot_selector) out_slot_selector->assign(static_cast<size_t>(B), {});
+
+    if (out_slot_selector != nullptr) {
+      for (int32_t b = 0; b < B; ++b) {
+        if (!dflash2_draft_block_host(
+                slot_ids[static_cast<size_t>(b)], anchor_toks[static_cast<size_t>(b)], n_draft,
+                nullptr, out_slot_drafts[static_cast<size_t>(b)],
+                nullptr, nullptr, &(*out_slot_selector)[static_cast<size_t>(b)], err)) {
+          return false;
+        }
+        dflash2_selector_greedy_chain(
+            (*out_slot_selector)[static_cast<size_t>(b)], anchor_toks[static_cast<size_t>(b)],
+            n_draft, out_slot_drafts[static_cast<size_t>(b)]);
+      }
+      return true;
+    }
+
+    if (out_slot_minp != nullptr) {
+      // Collect all slots' dense logits first so extract_minp_rows_from_host_logits_per_row
+      // backs every slot's MinpRowData spans in ONE contiguous allocation (zero dangling spans).
+      const bool use_d2t = mtp_draft_vocab_active();
+      const int32_t head_v = use_d2t ? static_cast<int32_t>(mtp_draft_vocab_.size()) : arch_.vocab_size;
+      const int32_t total_draft = B * n_draft;
+      std::vector<float> flat_lg(static_cast<size_t>(total_draft) * static_cast<size_t>(head_v));
+      std::vector<float> flat_deltas(static_cast<size_t>(total_draft), 1.0f);
+      for (int32_t b = 0; b < B; ++b) {
+        std::vector<std::vector<float>> slot_lg;
+        if (!dflash2_draft_block_host(
+                slot_ids[static_cast<size_t>(b)], anchor_toks[static_cast<size_t>(b)], n_draft,
+                nullptr, out_slot_drafts[static_cast<size_t>(b)],
+                &slot_lg, nullptr, nullptr, err)) {
+          return false;
+        }
+        const float dlt = (slot_minp_deltas && b < static_cast<int32_t>(slot_minp_deltas->size()))
+                              ? (*slot_minp_deltas)[static_cast<size_t>(b)]
+                              : 1.0f;
+        for (int32_t d = 0; d < n_draft; ++d) {
+          const int32_t r = b * n_draft + d;
+          flat_deltas[static_cast<size_t>(r)] = dlt;
+          std::memcpy(flat_lg.data() + static_cast<size_t>(r) * static_cast<size_t>(head_v),
+                      slot_lg[static_cast<size_t>(d)].data(),
+                      static_cast<size_t>(head_v) * sizeof(float));
+        }
+        if (out_slot_logits) (*out_slot_logits)[static_cast<size_t>(b)] = std::move(slot_lg);
+      }
+      std::vector<int32_t> tmp_best;
+      std::vector<MinpRowData> flat_minp;
+      extract_minp_rows_from_host_logits_per_row(
+          flat_lg.data(), total_draft, head_v, flat_deltas, use_d2t, tmp_best, flat_minp);
+      for (int32_t b = 0; b < B; ++b) {
+        auto& dst = (*out_slot_minp)[static_cast<size_t>(b)];
+        dst.resize(static_cast<size_t>(n_draft));
+        for (int32_t d = 0; d < n_draft; ++d) {
+          dst[static_cast<size_t>(d)] = flat_minp[static_cast<size_t>(b * n_draft + d)];
+        }
+      }
+      return true;
+    }
+
+    for (int32_t b = 0; b < B; ++b) {
+      if (!dflash2_draft_block_host(
+              slot_ids[static_cast<size_t>(b)], anchor_toks[static_cast<size_t>(b)], n_draft,
+              nullptr, out_slot_drafts[static_cast<size_t>(b)],
+              out_slot_logits ? &(*out_slot_logits)[static_cast<size_t>(b)] : nullptr,
+              nullptr, nullptr, err)) {
+        return false;
       }
     }
     return true;
