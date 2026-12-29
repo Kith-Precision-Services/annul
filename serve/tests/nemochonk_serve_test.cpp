@@ -688,6 +688,70 @@ int main() {
     }
     for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
 
+    // 1a) Run C=3 concurrent greedy + sampled requests with batched blk.40 MTP
+    //     (--dflash-draft off --mtp-depth 4 --mtp-batch-depth 1) and verify exact greedy parity vs C=1!
+    if (shared_eng.supports_batched_mtp()) {
+      CliOptions mtp_opts{};
+      mtp_opts.ctx = ms_init.max_ctx;
+      mtp_opts.max_batch = ms_init.max_batch;
+      mtp_opts.min_free_ram_mib = 0;
+      mtp_opts.dflash_draft_dir.clear();
+      mtp_opts.sam_enabled = false;
+      mtp_opts.ink_prompt_reuse = false;
+      mtp_opts.ngram_map_k = false;
+      mtp_opts.mtp_depth = 4;
+      mtp_opts.mtp_batch_depth = 1;
+      mtp_opts.max_active_decode = 4;
+      NanoScheduler mtp_sched(shared_eng, tok, mtp_opts);
+
+      std::vector<std::shared_ptr<NanoRequest>> mreqs;
+      for (size_t i = 0; i < 3; ++i) {
+        mreqs.push_back(mtp_sched.submit(df_prompts[i], greedy, {}));
+      }
+      uint64_t mtp_greedy_prop = 0, mtp_greedy_acc = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        std::unique_lock<std::mutex> lk(mreqs[i]->mu);
+        mreqs[i]->cv.wait(lk, [&] { return mreqs[i]->done || mreqs[i]->failed; });
+        assert(!mreqs[i]->failed && mreqs[i]->generated_tokens == 18);
+        assert((mreqs[i]->final_reasoning + mreqs[i]->final_content) == mono_texts[i]);
+        mtp_greedy_prop += mreqs[i]->draft_proposed;
+        mtp_greedy_acc += mreqs[i]->draft_accepted;
+      }
+      assert(mtp_greedy_prop > 0);
+
+      SamplingParams msamp{};
+      msamp.temperature = 0.8;
+      msamp.min_p = 0.05;
+      msamp.max_tokens = 24;
+      msamp.seeded = true;
+      std::vector<std::shared_ptr<NanoRequest>> msreqs;
+      for (size_t i = 0; i < 3; ++i) {
+        auto sp_i = msamp;
+        sp_i.seed = 200 + i;
+        std::vector<int32_t> p_i;
+        for (int k = 0; k < 12 + static_cast<int>(i) * 2; ++k) {
+          p_i.push_back(static_cast<int32_t>((19 + static_cast<int>(i) * 9 + k * 5) % 60));
+        }
+        msreqs.push_back(mtp_sched.submit(p_i, sp_i, {}));
+      }
+      uint64_t mtp_samp_prop = 0, mtp_samp_acc = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        std::unique_lock<std::mutex> lk(msreqs[i]->mu);
+        msreqs[i]->cv.wait(lk, [&] { return msreqs[i]->done || msreqs[i]->failed; });
+        assert(!msreqs[i]->failed && msreqs[i]->generated_tokens == 24);
+        mtp_samp_prop += msreqs[i]->draft_proposed;
+        mtp_samp_acc += msreqs[i]->draft_accepted;
+      }
+      assert(mtp_samp_prop > 0);
+      assert(mtp_greedy_acc + mtp_samp_acc > 0);
+      std::printf("[PASS] C=3 concurrent batched blk.40 MTP (greedy parity + sampled): prop=%llu+%llu acc=%llu+%llu\n",
+                  static_cast<unsigned long long>(mtp_greedy_prop),
+                  static_cast<unsigned long long>(mtp_samp_prop),
+                  static_cast<unsigned long long>(mtp_greedy_acc),
+                  static_cast<unsigned long long>(mtp_samp_acc));
+    }
+    for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
+
     // 1b) Run C=3 concurrent greedy requests with SAM only (no DFlash-2 loaded yet):
     //     Construct a prompt whose 8-token suffix [tail7, first_tok] already appeared earlier
     //     followed by [5, 6, 7, 8], guaranteeing cold_min_match=8 SAM hits on all 3 concurrent slots!

@@ -4569,7 +4569,11 @@ class NanoScheduler {
               if (opts_.mtp_batch_depth >= 0) {
                 bat_mtp_d = std::min<int32_t>(opts_.mtp_batch_depth, 3);
               } else {
-                bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
+                const bool metal_backend =
+                    (std::string_view(engine_.backend_name()) == "catalyst-metal");
+                if (!metal_backend || B <= 4) {
+                  bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
+                }
               }
             }
             bool can_bat_mtp =
