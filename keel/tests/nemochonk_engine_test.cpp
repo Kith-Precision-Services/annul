@@ -6010,15 +6010,14 @@ int main() {
 
     // 7. DFlash-2 CandidateSelector (rank=32, top_k=16): exact conditional bilinear score parity,
     //    greedy chain reranking (flipping base argmax conditioned on prev_tok), and lossless sampled q!
+    const std::filesystem::path dir_sel = tmp_root / "df2_selector";
+    std::filesystem::create_directories(dir_sel);
+    const SynthDf2 m_base = write_synth_df2_dir(dir_sel, {1}, 0xDF207u, /*is_causal=*/true);
+    constexpr int32_t R = 32;
+    constexpr int32_t Ktop = 16;
+    constexpr int32_t V = 256;
     run_isolated([&]() {
-      const std::filesystem::path dir_sel = tmp_root / "df2_selector";
-      std::filesystem::create_directories(dir_sel);
-      const SynthDf2 m_base = write_synth_df2_dir(dir_sel, {1}, 0xDF207u, /*is_causal=*/true);
-
       // Re-write config.json + model.safetensors adding candidate_selector tensors (R=32, K=16, V=256)
-      constexpr int32_t R = 32;
-      constexpr int32_t Ktop = 16;
-      constexpr int32_t V = 256;
       const int32_t D = m_base.D;
       std::mt19937 rng(0x5E1EC7u);
       std::uniform_real_distribution<float> d_hp(-0.25f, 0.25f);
@@ -6149,6 +6148,360 @@ int main() {
 
       std::printf("[PASS] DFlash-2 CandidateSelector (R=%d, K=%d): exact conditional bilinear score (diff=%.2e) + greedy chain + normalized q (sum=%.12f)!\n",
                   R, Ktop, worst_sel_diff, norm_sum);
+
+      // 7b. DFlash-2 16-node & 24-node CandidateSelector branching tree build + multi-step tree verify
+      //     + compact_and_commit_dflash2_tree_taps + compact_kv_rows + GDP tree commit across SWA wrap!
+      {
+        // (a) Verify 16-node and 24-node branching tree builds (greedy AND Coupled Gumbel-Max)
+        for (int32_t budget : {16, 24}) {
+          for (bool greedy_mode : {true, false}) {
+            muse_tree::MuseTreeBuildParams tp{};
+            tp.max_nodes = budget;
+            tp.greedy = greedy_mode;
+            tp.coupled_gumbel = !greedy_mode;
+            tp.temperature = 1.0f;
+            tp.edge_sigma = 1.5f;
+            tp.top_p = 1.0f;
+            tp.min_p = 0.005f;
+            tp.gumbel_seed = 0xCAFEBABE12345678ull ^ static_cast<uint64_t>(budget);
+            tp.reserve_spine = true;
+
+            muse_tree::MuseTreePlan plan{};
+            assert(eng.build_dflash2_selector_tree(sel_cand, anchor, 20, n_draft, tp, plan));
+            assert(plan.validate());
+            assert(plan.n_nodes == budget);
+            assert(plan.token_ids[0] == anchor && plan.parent_idx[0] == -1 && plan.ancestry_mask[0] == 1ull);
+            bool has_branch = false;
+            for (int32_t u = 0; u < plan.n_nodes; ++u) {
+              if (plan.child_count[static_cast<size_t>(u)] > 1) has_branch = true;
+              // Verify ancestry_mask fits in uint32_t and matches parent chain exactly
+              assert(plan.ancestry_mask[static_cast<size_t>(u)] < (1ull << 32));
+              if (u > 0) {
+                const int32_t p = plan.parent_idx[static_cast<size_t>(u)];
+                assert(p >= 0 && p < u);
+                assert(plan.depth[static_cast<size_t>(u)] == plan.depth[static_cast<size_t>(p)] + 1);
+                assert(plan.logical_pos[static_cast<size_t>(u)] == 20 + plan.depth[static_cast<size_t>(u)]);
+                assert(plan.ancestry_mask[static_cast<size_t>(u)] ==
+                       (plan.ancestry_mask[static_cast<size_t>(p)] | (1ull << static_cast<uint32_t>(u))));
+              }
+            }
+            assert(has_branch);
+
+            // Verify greedy root's first child matches exact bilinear argmax at d=0
+            if (greedy_mode) {
+              assert(plan.find_child_by_token(0, greedy_chain[0]) > 0);
+            }
+          }
+        }
+      }
+    });
+
+    // (b) Multi-step greedy branching tree verify (N=16 then N=24) crossing SWA sliding_window=16
+    //     with bit-exact greedy parity AND post-wrap DFlash-2 draft logit parity vs 1-token AR!
+    //     Runs in its own isolated child process so AQL (/dev/kfd single-context-per-process) passes live.
+    run_isolated([&]() {
+      std::string err;
+      const int32_t n_draft = m_base.block_size - 1;
+      {
+        NemoChonkAqlEngine eng_tree;
+        auto opts_t = make_test_init_opts(128, 32, 2, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+        assert(eng_tree.init(opts_t, err));
+        assert(eng_tree.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+        assert(eng_tree.load_dflash2_dir(dir_sel, err));
+
+        // 12-token prompt (< sliding_window=16); decoding 14+ tokens crosses SWA ring wrap!
+        std::vector<int32_t> p12(12);
+        for (int32_t i = 0; i < 12; ++i) p12[static_cast<size_t>(i)] = (i * 13 + 7) % V;
+        std::vector<int32_t> am_ar, am_tr;
+        assert(eng_tree.select_slot(0));
+        assert(eng_tree.forward_trunk(p12, 1, am_ar, nullptr, err));
+        assert(eng_tree.slot_dflash2_synced(0) && eng_tree.slot_dflash2_ctx_pos(0) == 12);
+
+        // Plain 1-token AR golden rollout of 14 tokens on slot 0 (pos 12 -> 26, strictly > sliding_window=16)
+        constexpr int32_t kTotalGen = 14;
+        std::vector<int32_t> ar_emitted;
+        ar_emitted.reserve(kTotalGen);
+        int32_t cur_ar_tok = am_ar[0];
+        for (int32_t step = 0; step < kTotalGen; ++step) {
+          std::vector<int32_t> step_am;
+          const int32_t one[1] = {cur_ar_tok};
+          assert(eng_tree.forward_trunk(one, 1, step_am, nullptr, err));
+          ar_emitted.push_back(step_am[0]);
+          cur_ar_tok = step_am[0];
+        }
+        assert(eng_tree.active_pos() == 12 + kTotalGen);
+        assert(eng_tree.slot_dflash2_synced(0) && eng_tree.slot_dflash2_ctx_pos(0) == 12 + kTotalGen);
+        std::vector<int32_t> dt_ar;
+        std::vector<std::vector<float>> lg_ar;
+        assert(eng_tree.dflash2_draft_block(cur_ar_tok, n_draft, dt_ar, &lg_ar, err));
+
+        // Now run Tree rollout on slot 1: alternate N=16 and N=24 trees; inject true AR tokens
+        // on non-contiguous branching slots to guarantee non-trivial accept_nodes[i] > i compaction!
+        assert(eng_tree.select_slot(1));
+        assert(eng_tree.forward_trunk(p12, 1, am_tr, nullptr, err));
+        assert(am_ar[0] == am_tr[0]);
+        assert(eng_tree.slot_dflash2_synced(1) && eng_tree.slot_dflash2_ctx_pos(1) == 12);
+        std::vector<int32_t> tree_emitted;
+        tree_emitted.reserve(kTotalGen);
+        int32_t cur_tr_tok = am_tr[0];
+        int32_t step_idx = 0;
+        bool saw_non_contiguous_compact = false;
+        while (static_cast<int32_t>(tree_emitted.size()) < kTotalGen) {
+          const int32_t base_pos = eng_tree.active_pos();
+          assert(eng_tree.slot_dflash2_synced(1) && eng_tree.slot_dflash2_ctx_pos(1) == base_pos);
+
+          NemoChonkAqlEngine::DFlash2SelectorCandidates sc_step{};
+          assert(eng_tree.dflash2_draft_block_selector(cur_tr_tok, n_draft, sc_step, err));
+
+          const int32_t budget = (step_idx % 2 == 0) ? 16 : 24;
+          muse_tree::MuseTreeBuildParams tp{};
+          tp.max_nodes = budget;
+          tp.greedy = true;
+          tp.coupled_gumbel = false;
+          tp.reserve_spine = true;
+
+          muse_tree::MuseTreePlan plan{};
+          assert(eng_tree.build_dflash2_selector_tree(sc_step, cur_tr_tok, base_pos, n_draft, tp, plan));
+          assert(plan.n_nodes == budget && plan.validate());
+
+          // On step 0 and step 1, plant ground-truth AR tokens into a non-contiguous branch
+          // (child index > 1 at depth 1, and its child at depth 2) so compact_kv_rows AND
+          // compact_and_commit_dflash2_tree_taps execute genuine non-contiguous row moves!
+          const int32_t emitted_so_far = static_cast<int32_t>(tree_emitted.size());
+          if (step_idx <= 1 && emitted_so_far + 2 < kTotalGen) {
+            const int32_t gt0 = ar_emitted[static_cast<size_t>(emitted_so_far)];
+            const int32_t gt1 = ar_emitted[static_cast<size_t>(emitted_so_far + 1)];
+            // Find a child of root 0 at node index >= 2 that has at least one child of its own
+            int32_t br_u = -1;
+            int32_t br_c = -1;
+            for (int32_t u = 2; u < plan.n_nodes; ++u) {
+              if (plan.parent_idx[static_cast<size_t>(u)] == 0 && plan.child_count[static_cast<size_t>(u)] > 0) {
+                br_u = u;
+                br_c = plan.children[static_cast<size_t>(u)][0];
+                break;
+              }
+            }
+            if (br_u >= 2 && br_c > br_u) {
+              // Ensure root has no earlier sibling with token gt0, and br_u has no earlier child with gt1
+              for (int32_t ci = 0; ci < plan.child_count[0]; ++ci) {
+                const int32_t sib = plan.children[0][static_cast<size_t>(ci)];
+                if (sib != br_u && plan.token_ids[static_cast<size_t>(sib)] == gt0) {
+                  plan.token_ids[static_cast<size_t>(sib)] = (gt0 + 1) % V;
+                }
+              }
+              plan.token_ids[static_cast<size_t>(br_u)] = gt0;
+              for (int32_t ci = 0; ci < plan.child_count[static_cast<size_t>(br_u)]; ++ci) {
+                const int32_t sib = plan.children[static_cast<size_t>(br_u)][static_cast<size_t>(ci)];
+                if (sib != br_c && plan.token_ids[static_cast<size_t>(sib)] == gt1) {
+                  plan.token_ids[static_cast<size_t>(sib)] = (gt1 + 1) % V;
+                }
+              }
+              plan.token_ids[static_cast<size_t>(br_c)] = gt1;
+            }
+          }
+
+          const int32_t N = plan.n_nodes;
+          std::vector<int32_t> t_toks(static_cast<size_t>(N)), t_par(static_cast<size_t>(N));
+          std::vector<uint32_t> t_mask(static_cast<size_t>(N));
+          for (int32_t u = 0; u < N; ++u) {
+            t_toks[static_cast<size_t>(u)] = plan.token_ids[static_cast<size_t>(u)];
+            t_par[static_cast<size_t>(u)] = plan.parent_idx[static_cast<size_t>(u)];
+            t_mask[static_cast<size_t>(u)] = static_cast<uint32_t>(plan.ancestry_mask[static_cast<size_t>(u)]);
+          }
+
+          // Exercise fast greedy shortlist path (out_all_logits == nullptr) on even steps,
+          // and full-logits path on odd steps!
+          std::vector<int32_t> v_am;
+          std::vector<std::vector<float>> v_lg;
+          const bool use_full = (step_idx % 2 == 1);
+          assert(eng_tree.forward_trunk_tree(
+              t_toks, t_par, t_mask, v_am, use_full ? &v_lg : nullptr, nullptr, err));
+          assert(static_cast<int32_t>(v_am.size()) == N);
+
+          const int32_t rem = kTotalGen - static_cast<int32_t>(tree_emitted.size());
+          std::vector<int32_t> accept_path = {0};
+          int32_t cur_u = 0;
+          int32_t step_emitted = 0;
+          while (true) {
+            const int32_t tok = v_am[static_cast<size_t>(cur_u)];
+            assert(tok == ar_emitted[tree_emitted.size()]);
+            tree_emitted.push_back(tok);
+            ++step_emitted;
+            if (step_emitted >= rem) break;
+            const int32_t ch = plan.find_child_by_token(cur_u, tok);
+            if (ch >= 0) {
+              if (ch != static_cast<int32_t>(accept_path.size())) saw_non_contiguous_compact = true;
+              accept_path.push_back(ch);
+              cur_u = ch;
+            } else {
+              break;
+            }
+          }
+
+          assert(eng_tree.commit_tree_path(base_pos, accept_path, {}, err));
+          assert(eng_tree.compact_and_commit_dflash2_tree_taps(accept_path, err));
+          assert(eng_tree.active_pos() == base_pos + static_cast<int32_t>(accept_path.size()));
+          assert(eng_tree.slot_dflash2_synced(1));
+          assert(eng_tree.slot_dflash2_ctx_pos(1) == eng_tree.active_pos());
+
+          cur_tr_tok = tree_emitted.back();
+          ++step_idx;
+        }
+        assert(saw_non_contiguous_compact);
+        assert(tree_emitted == ar_emitted);
+        assert(eng_tree.active_pos() == 12 + kTotalGen && eng_tree.active_pos() > m_base.window);
+
+        // Compare DFlash-2 draft logits after crossing SWA ring wrap: MUST match plain 1-token AR!
+        std::vector<int32_t> dt_tr;
+        std::vector<std::vector<float>> lg_tr;
+        assert(eng_tree.dflash2_draft_block(cur_tr_tok, n_draft, dt_tr, &lg_tr, err));
+        assert(dt_ar == dt_tr);
+        float max_post_wrap_diff = 0.0f;
+        double dot_pw = 0.0, na_pw = 0.0, nb_pw = 0.0;
+        for (int32_t d = 0; d < n_draft; ++d) {
+          for (int32_t v = 0; v < V; ++v) {
+            const float a = lg_ar[static_cast<size_t>(d)][static_cast<size_t>(v)];
+            const float b = lg_tr[static_cast<size_t>(d)][static_cast<size_t>(v)];
+            max_post_wrap_diff = std::max(max_post_wrap_diff, std::fabs(a - b));
+            dot_pw += static_cast<double>(a) * static_cast<double>(b);
+            na_pw += static_cast<double>(a) * static_cast<double>(a);
+            nb_pw += static_cast<double>(b) * static_cast<double>(b);
+          }
+        }
+        const double cos_pw = dot_pw / (std::sqrt(na_pw * nb_pw) + 1e-12);
+#if (!defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL) && \
+    (!defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL)
+        assert(cos_pw > 0.999999 && max_post_wrap_diff < 1e-5f);
+#else
+        assert(cos_pw > 0.99995 && max_post_wrap_diff < 2e-2f);
+#endif
+
+        // (c) Lossless Coupled Gumbel-Max sampled tree verify (T=1.0, min_p=0.005):
+        //     Verify exact parity between GPU min_p sparse path (when available) and dense logits,
+        //     and verify slot_dflash2_synced + ctx_pos stay exact after sampled tree commit!
+        {
+          const int32_t bp_s = eng_tree.active_pos();
+          NemoChonkAqlEngine::DFlash2SelectorCandidates sc_s{};
+          assert(eng_tree.dflash2_draft_block_selector(cur_tr_tok, n_draft, sc_s, err));
+          const uint64_t gseed = 0x9E3779B97F4A7C15ull;
+          muse_tree::MuseTreeBuildParams tp_s{};
+          tp_s.max_nodes = 20;
+          tp_s.greedy = false;
+          tp_s.coupled_gumbel = true;
+          tp_s.temperature = 1.0f;
+          tp_s.edge_sigma = 1.25f;
+          tp_s.top_p = 1.0f;
+          tp_s.min_p = 0.005f;
+          tp_s.gumbel_seed = gseed;
+          tp_s.reserve_spine = true;
+          muse_tree::MuseTreePlan plan_s{};
+          assert(eng_tree.build_dflash2_selector_tree(sc_s, cur_tr_tok, bp_s, n_draft, tp_s, plan_s));
+          assert(plan_s.n_nodes == 20 && plan_s.validate());
+
+          std::vector<int32_t> s_toks(20), s_par(20);
+          std::vector<uint32_t> s_mask(20);
+          for (int32_t u = 0; u < 20; ++u) {
+            s_toks[static_cast<size_t>(u)] = plan_s.token_ids[static_cast<size_t>(u)];
+            s_par[static_cast<size_t>(u)] = plan_s.parent_idx[static_cast<size_t>(u)];
+            s_mask[static_cast<size_t>(u)] = static_cast<uint32_t>(plan_s.ancestry_mask[static_cast<size_t>(u)]);
+          }
+
+          std::vector<int32_t> s_am_dense;
+          std::vector<std::vector<float>> s_lg_dense;
+          assert(eng_tree.forward_trunk_tree(s_toks, s_par, s_mask, s_am_dense, &s_lg_dense, nullptr, err));
+
+          // Helper computing Coupled Gumbel-Max argmax from a dense logit row (T=1.0, min_p=0.005)
+          auto coupled_pick_dense = [&](const std::vector<float>& row, int32_t next_pos) -> int32_t {
+            const float max_l = *std::max_element(row.begin(), row.end());
+            double sum_p = 0.0;
+            std::vector<std::pair<int32_t, double>> kept;
+            for (int32_t v = 0; v < V; ++v) {
+              const double p = std::exp(static_cast<double>(row[static_cast<size_t>(v)] - max_l));
+              if (p >= 0.005) {
+                kept.emplace_back(v, p);
+                sum_p += p;
+              }
+            }
+            assert(sum_p > 0.0);
+            double check_sum = 0.0;
+            double best_z = -1e300;
+            int32_t best_id = kept[0].first;
+            for (const auto& [vid, p] : kept) {
+              const double pn = p / sum_p;
+              check_sum += pn;
+              const double z = std::log(pn) + muse_tree::muse_keyed_gumbel_noise_f64(gseed, next_pos, vid);
+              if (z > best_z || (z == best_z && vid < best_id)) {
+                best_z = z;
+                best_id = vid;
+              }
+            }
+            assert(std::fabs(check_sum - 1.0) < 1e-12);
+            return best_id;
+          };
+
+          if (eng_tree.supports_minp_extract()) {
+            const float safe_delta = std::nextafterf(static_cast<float>(std::log(0.005) - 1e-4), -1e30f);
+            std::vector<float> deltas(20, safe_delta);
+            std::vector<int32_t> s_am_minp;
+            std::vector<NemoChonkAqlEngine::MinpRowData> s_minp_rows;
+            assert(eng_tree.forward_trunk_tree(
+                s_toks, s_par, s_mask, s_am_minp, nullptr, nullptr, err, deltas, &s_minp_rows));
+            assert(static_cast<int32_t>(s_minp_rows.size()) == 20);
+            for (int32_t u = 0; u < 20; ++u) {
+              assert(s_am_minp[static_cast<size_t>(u)] == s_am_dense[static_cast<size_t>(u)]);
+              const int32_t dense_pick = coupled_pick_dense(
+                  s_lg_dense[static_cast<size_t>(u)], plan_s.logical_pos[static_cast<size_t>(u)] + 1);
+              // Reconstruct from sparse MinpRowData and verify identical Coupled Gumbel-Max winner!
+              const auto& mr = s_minp_rows[static_cast<size_t>(u)];
+              double sum_p = 0.0;
+              std::vector<std::pair<int32_t, double>> kept;
+              for (int32_t i = 0; i < mr.count; ++i) {
+                const double p = std::exp(static_cast<double>(mr.logits[static_cast<size_t>(i)] - mr.max_logit));
+                if (p >= 0.005) {
+                  kept.emplace_back(mr.ids[static_cast<size_t>(i)], p);
+                  sum_p += p;
+                }
+              }
+              assert(sum_p > 0.0);
+              double best_z = -1e300;
+              int32_t minp_pick = kept[0].first;
+              for (const auto& [vid, p] : kept) {
+                const double z = std::log(p / sum_p) +
+                                 muse_tree::muse_keyed_gumbel_noise_f64(
+                                     gseed, plan_s.logical_pos[static_cast<size_t>(u)] + 1, vid);
+                if (z > best_z || (z == best_z && vid < minp_pick)) {
+                  best_z = z;
+                  minp_pick = vid;
+                }
+              }
+              assert(minp_pick == dense_pick);
+            }
+          }
+
+          // Walk & commit the sampled tree path and verify DFlash-2 sync + ctx_pos!
+          std::vector<int32_t> s_path = {0};
+          int32_t su = 0;
+          while (true) {
+            const int32_t tok = coupled_pick_dense(
+                s_lg_dense[static_cast<size_t>(su)], plan_s.logical_pos[static_cast<size_t>(su)] + 1);
+            const int32_t ch = plan_s.find_child_by_token(su, tok);
+            if (ch >= 0) {
+              s_path.push_back(ch);
+              su = ch;
+            } else {
+              break;
+            }
+          }
+          assert(eng_tree.commit_tree_path(bp_s, s_path, {}, err));
+          assert(eng_tree.compact_and_commit_dflash2_tree_taps(s_path, err));
+          assert(eng_tree.slot_dflash2_synced(1));
+          assert(eng_tree.slot_dflash2_ctx_pos(1) == eng_tree.active_pos());
+          assert(eng_tree.active_pos() == bp_s + static_cast<int32_t>(s_path.size()));
+        }
+
+        std::printf("[PASS] DFlash-2 16/24-node Branching Tree Verify + SWA-Wrap Tap Compaction + Coupled Gumbel-Max (post-wrap diff=%.2e, pos=%d > win=%d)!\n",
+                    max_post_wrap_diff, eng_tree.active_pos(), m_base.window);
+      }
     });
 
     // 8. Multi-Slot (B=3, W=5) Batched DFlash-2 Verify + Rollback + Per-Slot Tap Commit across SWA wrap
