@@ -6810,13 +6810,11 @@ class MuseGlimmerEngine {
   }
 
   // CPU-cached coherent GTT for small host-written/host-read buffers (kernargs,
-  // metadata tables, logits readback) — zero BAR aperture, fast cached CPU access.
+  // metadata tables, logits readback) — zero BAR aperture, fast cached CPU access,
+  // and strictly CPU-coherent on APUs even when DeviceLocal/CoherentData use MTYPE_NC.
   bool gpu_alloc_host(size_t bytes, size_t align, GpuBuf& out, std::string& err) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (kfd_ && kfd_->is_discrete_vram()) {
-      return kfd_->alloc_host_staging(bytes, align, out, err);
-    }
-    return kfd_->alloc_coherent_uma(bytes, align, out, err);
+    return kfd_->alloc_host_staging(bytes, align, out, err);
 #else
     return gpu_alloc(bytes, align, out, err);
 #endif
@@ -33373,6 +33371,7 @@ class MuseGlimmerEngine {
       return true;
     }
     if (buf.cpu_bytes() != nullptr) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       out_sp = {buf.cpu_bytes(), buf.size};
       return true;
     }

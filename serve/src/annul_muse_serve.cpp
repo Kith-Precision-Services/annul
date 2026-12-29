@@ -11633,9 +11633,19 @@ int main(int argc, char** argv) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
       }
       finish_reason = finish_of(!parsed.tool_calls.empty(), finish_reason);
-      const size_t reasoning_toks = parsed.reasoning.empty()
-          ? 0u
-          : kps::keel::tokenize(tok, parsed.reasoning, /*add_special=*/false, /*parse_special=*/false).size();
+      size_t reasoning_toks = 0u;
+      if (!parsed.reasoning.empty()) {
+        MuseStreamChannelParser rt_parser;
+        rt_parser.offer(job->req.tool_schemas);
+        if (!initial_recipient.empty()) {
+          rt_parser.start_with_recipient(std::string(initial_recipient));
+        }
+        for (const uint64_t tid : job->gen_ids) {
+          (void)rt_parser.feed(muse_answer_piece(tok, tid));
+        }
+        (void)rt_parser.finish(job->finish_reason == "length");
+        reasoning_toks = static_cast<size_t>(std::max<int32_t>(0, rt_parser.reasoning_tokens()));
+      }
 
       res.http_status = 200;
       res.body = format_muse_chat_completion_json(
