@@ -27,11 +27,13 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -95,6 +97,8 @@ enum class FerryOp : uint8_t {
   EvalSplitKvNopeResp = 16,
   DropSplitKv = 17,
   DropSplitKvResp = 18,
+  Auth = 19,
+  AuthResp = 20,
   ErrorResp = 255,
 };
 
@@ -158,6 +162,16 @@ using FerryDigest256 = std::array<uint8_t, 32>;
     acc = acc * P1 + P4;
     return acc;
   };
+
+  if (len == 0u || data == nullptr) {
+    uint64_t h64 = seed + P5;
+    h64 ^= h64 >> 33;
+    h64 *= P2;
+    h64 ^= h64 >> 29;
+    h64 *= P3;
+    h64 ^= h64 >> 32;
+    return h64;
+  }
 
   const auto* p = static_cast<const uint8_t*>(data);
   const uint8_t* const b_end = p + len;
@@ -618,6 +632,269 @@ struct FerryHubStatsWire {
 #pragma pack(pop)
 
 // ---------------------------------------------------------------------------
+// Overflow-Safe Arithmetic, Bounds Validation & Auth Helpers
+// ---------------------------------------------------------------------------
+[[nodiscard]] constexpr bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+  if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+  out = a + b;
+  return true;
+}
+
+[[nodiscard]] constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+  if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+  out = a * b;
+  return true;
+}
+
+[[nodiscard]] constexpr uint32_t min_kv_row_bytes(FerryKvMode mode, int32_t n_kv_heads) noexcept {
+  if (n_kv_heads <= 0) return 0u;
+  const uint64_t h = static_cast<uint64_t>(n_kv_heads);
+  switch (mode) {
+    case FerryKvMode::Tq8: return static_cast<uint32_t>(h * 130u);
+    case FerryKvMode::Tq4: return static_cast<uint32_t>(h * 66u);
+    case FerryKvMode::Fp16: return static_cast<uint32_t>(h * 256u);
+  }
+  return 0u;
+}
+
+[[nodiscard]] inline bool validate_slab_bytes(
+    int32_t layers,
+    int32_t rows,
+    uint32_t row_bytes,
+    uint64_t slab_bytes,
+    std::string_view label,
+    std::string& err) {
+  if (layers < 0 || rows < 0) {
+    err = std::string(label) + ": negative layer/row count";
+    return false;
+  }
+  uint64_t lr = 0u;
+  uint64_t need = 0u;
+  if (!checked_mul_u64(static_cast<uint64_t>(layers), static_cast<uint64_t>(rows), lr) ||
+      !checked_mul_u64(lr, static_cast<uint64_t>(row_bytes), need)) {
+    err = std::string(label) + ": slab dimension overflow";
+    return false;
+  }
+  if (slab_bytes != need) {
+    err = std::string(label) + ": slab byte count mismatch vs layers * rows * row_bytes";
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool validate_snapshot_meta(
+    const FerrySnapshotWireMeta& m, uint64_t& out_total_slab_bytes, std::string& err) {
+  if (m.n_tokens <= 0 || m.n_tokens > 2097152) {
+    err = "PutSnapshot n_tokens out of bounds";
+    return false;
+  }
+  if (m.full_tokens < 0 || m.full_tokens > m.n_tokens) {
+    err = "PutSnapshot full_tokens out of bounds";
+    return false;
+  }
+  if (m.swa_start < 0 || m.swa_count < 0 || m.df_start < 0 || m.df_count < 0 ||
+      m.mark_asked_rows < 0 || m.mark_swa_start < 0 || m.mark_swa_count < 0 ||
+      m.mark_df_start < 0 || m.mark_df_count < 0) {
+    err = "PutSnapshot negative ring/mark count";
+    return false;
+  }
+  if (m.n_kv_heads <= 0 || m.n_heads <= 0 || (m.n_heads % m.n_kv_heads) != 0 || m.head_dim != 128) {
+    err = "PutSnapshot invalid head geometry";
+    return false;
+  }
+  if (m.full_lo_layers < 0 || m.full_hi_layers < 0 || m.swa_layers < 0 || m.df_layers < 0) {
+    err = "PutSnapshot negative layer count";
+    return false;
+  }
+  if (m.full_lo_k_mode > static_cast<uint8_t>(FerryKvMode::Tq8) ||
+      m.full_lo_v_mode > static_cast<uint8_t>(FerryKvMode::Tq8)) {
+    err = "PutSnapshot invalid KV mode";
+    return false;
+  }
+
+  if (!validate_slab_bytes(m.full_lo_layers, m.full_tokens, m.full_lo_k_rb, m.full_k_bytes, "full_k", err) ||
+      !validate_slab_bytes(m.full_lo_layers, m.full_tokens, m.full_lo_v_rb, m.full_v_bytes, "full_v", err) ||
+      !validate_slab_bytes(m.full_hi_layers, m.full_tokens, m.full_hi_k_rb, m.full_hi_k_bytes, "full_hi_k", err) ||
+      !validate_slab_bytes(m.full_hi_layers, m.full_tokens, m.full_hi_v_rb, m.full_hi_v_bytes, "full_hi_v", err) ||
+      !validate_slab_bytes(m.swa_layers, m.swa_count, m.swa_rb, m.swa_k_bytes, "swa_k", err) ||
+      !validate_slab_bytes(m.swa_layers, m.swa_count, m.swa_rb, m.swa_v_bytes, "swa_v", err) ||
+      !validate_slab_bytes(m.df_layers, m.df_count, m.df_rb, m.df_k_bytes, "df_k", err) ||
+      !validate_slab_bytes(m.df_layers, m.df_count, m.df_rb, m.df_v_bytes, "df_v", err)) {
+    return false;
+  }
+
+  if (m.has_turn_mark != 0u) {
+    if (!validate_slab_bytes(m.swa_layers, m.mark_swa_count, m.swa_rb, m.mark_swa_k_bytes, "mark_swa_k", err) ||
+        !validate_slab_bytes(m.swa_layers, m.mark_swa_count, m.swa_rb, m.mark_swa_v_bytes, "mark_swa_v", err) ||
+        !validate_slab_bytes(m.df_layers, m.mark_df_count, m.df_rb, m.mark_df_k_bytes, "mark_df_k", err) ||
+        !validate_slab_bytes(m.df_layers, m.mark_df_count, m.df_rb, m.mark_df_v_bytes, "mark_df_v", err)) {
+      return false;
+    }
+  } else if (m.mark_swa_k_bytes != 0u || m.mark_swa_v_bytes != 0u ||
+             m.mark_df_k_bytes != 0u || m.mark_df_v_bytes != 0u) {
+    err = "PutSnapshot non-zero turn_mark slab bytes when has_turn_mark==0";
+    return false;
+  }
+
+  const uint64_t slabs[12] = {
+      m.full_k_bytes, m.full_v_bytes, m.full_hi_k_bytes, m.full_hi_v_bytes,
+      m.swa_k_bytes, m.swa_v_bytes, m.df_k_bytes, m.df_v_bytes,
+      m.mark_swa_k_bytes, m.mark_swa_v_bytes, m.mark_df_k_bytes, m.mark_df_v_bytes,
+  };
+  uint64_t sum = 0u;
+  for (uint64_t s : slabs) {
+    if (!checked_add_u64(sum, s, sum)) {
+      err = "PutSnapshot slab sum overflow";
+      return false;
+    }
+  }
+  uint64_t total_check = 0u;
+  const uint64_t tok_bytes = static_cast<uint64_t>(m.n_tokens) * sizeof(int32_t);
+  if (!checked_add_u64(sum, tok_bytes, total_check) || sum > kFerryMaxSlabBytes || total_check > kFerryMaxSlabBytes) {
+    err = "PutSnapshot slab size exceeds 16 GiB safety limit";
+    return false;
+  }
+  out_total_slab_bytes = sum;
+  return true;
+}
+
+[[nodiscard]] inline bool validate_split_kv_hdr(
+    const FerryMountSplitKvHdr& h, bool check_slabs, uint64_t& out_total_slab_bytes, std::string& err) {
+  out_total_slab_bytes = 0u;
+  if (h.n_tokens <= 0 || h.n_tokens > 2097152) {
+    err = "MountSplitKv n_tokens out of bounds";
+    return false;
+  }
+  if (!check_slabs) {
+    if (h.k_slab_bytes != 0u || h.v_slab_bytes != 0u) {
+      err = "MountSplitKv from_snap_uid must have zero slab bytes";
+      return false;
+    }
+    return true;
+  }
+  if (h.n_layers <= 0 || h.n_layers > 1024) {
+    err = "MountSplitKv n_layers out of bounds";
+    return false;
+  }
+  if (h.n_kv_heads <= 0 || h.n_heads <= 0 || (h.n_heads % h.n_kv_heads) != 0 || h.head_dim != 128) {
+    err = "MountSplitKv invalid head geometry";
+    return false;
+  }
+  if (h.k_mode > static_cast<uint8_t>(FerryKvMode::Tq8) ||
+      h.v_mode > static_cast<uint8_t>(FerryKvMode::Tq8)) {
+    err = "MountSplitKv invalid KV mode";
+    return false;
+  }
+  if (h.k_row_bytes < min_kv_row_bytes(static_cast<FerryKvMode>(h.k_mode), h.n_kv_heads) ||
+      h.v_row_bytes < min_kv_row_bytes(static_cast<FerryKvMode>(h.v_mode), h.n_kv_heads)) {
+    err = "MountSplitKv row_bytes smaller than head geometry requires";
+    return false;
+  }
+  if (!validate_slab_bytes(h.n_layers, h.n_tokens, h.k_row_bytes, h.k_slab_bytes, "MountSplitKv k_slab", err) ||
+      !validate_slab_bytes(h.n_layers, h.n_tokens, h.v_row_bytes, h.v_slab_bytes, "MountSplitKv v_slab", err)) {
+    return false;
+  }
+  uint64_t sum = 0u;
+  if (!checked_add_u64(h.k_slab_bytes, h.v_slab_bytes, sum) || sum > kFerryMaxSlabBytes) {
+    err = "MountSplitKv slab size exceeds safety limit";
+    return false;
+  }
+  out_total_slab_bytes = sum;
+  return true;
+}
+
+[[nodiscard]] inline bool ferry_constant_time_eq(const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+  uint8_t diff = 0u;
+  for (size_t i = 0; i < n; ++i) diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+  return diff == 0u;
+}
+
+[[nodiscard]] inline std::string_view ferry_trim_ws(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+[[nodiscard]] inline std::vector<std::string> ferry_split_csv(std::string_view csv) {
+  std::vector<std::string> out;
+  size_t start = 0;
+  while (start <= csv.size()) {
+    const size_t comma = csv.find(',', start);
+    const std::string_view tok = ferry_trim_ws(
+        (comma == std::string_view::npos) ? csv.substr(start) : csv.substr(start, comma - start));
+    if (!tok.empty()) out.emplace_back(tok);
+    if (comma == std::string_view::npos) break;
+    start = comma + 1;
+  }
+  return out;
+}
+
+[[nodiscard]] inline FerryDigest256 ferry_auth_mac(
+    std::string_view key,
+    std::string_view domain,
+    const FerryDigest256& client_nonce,
+    const FerryDigest256& server_nonce) noexcept {
+  std::array<uint8_t, 80> msg{};
+  const size_t dlen = std::min(domain.size(), size_t{16});
+  if (dlen > 0u) std::memcpy(msg.data(), domain.data(), dlen);
+  std::memcpy(msg.data() + dlen, client_nonce.data(), 32u);
+  std::memcpy(msg.data() + dlen + 32u, server_nonce.data(), 32u);
+  return ferry_hmac_sha256(key, std::span<const uint8_t>(msg.data(), dlen + 64u));
+}
+
+[[nodiscard]] inline bool ferry_read_auth_key_file(
+    std::string_view path, std::string& out_key, std::string& err) {
+  std::ifstream ifs(std::string(path), std::ios::binary);
+  if (!ifs.is_open()) {
+    err = std::string("failed to open ferry auth key file: ") + std::string(path);
+    return false;
+  }
+  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  while (!content.empty() && (content.back() == '\r' || content.back() == '\n')) content.pop_back();
+  if (content.empty()) {
+    err = std::string("ferry auth key file is empty: ") + std::string(path);
+    return false;
+  }
+  out_key = std::move(content);
+  return true;
+}
+
+[[nodiscard]] inline FerryDigest256 ferry_random_nonce256() noexcept {
+  FerryDigest256 out{};
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+  const int urfd = ::open("/dev/urandom", O_RDONLY);
+  if (urfd >= 0) {
+    size_t got = 0;
+    while (got < out.size()) {
+      const ssize_t n = ::read(urfd, out.data() + got, out.size() - got);
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        break;
+      }
+      got += static_cast<size_t>(n);
+    }
+    ::close(urfd);
+    if (got == out.size()) return out;
+  }
+#endif
+  std::random_device rd;
+  FerrySha256 sha;
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t r = rd();
+    sha.update(&r, sizeof(r));
+  }
+  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+  sha.update(&now, sizeof(now));
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(&out);
+  sha.update(&addr, sizeof(addr));
+  return sha.finalize();
+}
+
+// ---------------------------------------------------------------------------
 // Scatter-Gather Framed Socket I/O (64 KiB chunking + XXH64 verification)
 // ---------------------------------------------------------------------------
 struct FerryConstSpan {
@@ -682,6 +959,282 @@ inline void ferry_configure_socket(int fd, bool bulk_lane, int timeout_ms = 1500
     out_port.assign(endpoint.substr(colon + 1));
   }
   return !out_host.empty() && !out_port.empty();
+}
+
+struct FerryIpAddr {
+  bool is_v4 = false;
+  std::array<uint8_t, 16> bytes{};
+
+  [[nodiscard]] bool operator==(const FerryIpAddr& o) const noexcept {
+    if (is_v4 != o.is_v4) return false;
+    const size_t n = is_v4 ? 4u : 16u;
+    return std::memcmp(bytes.data(), o.bytes.data(), n) == 0;
+  }
+
+  [[nodiscard]] bool is_loopback() const noexcept {
+    if (is_v4) return bytes[0] == 127u;
+    for (size_t i = 0; i < 15u; ++i) {
+      if (bytes[i] != 0u) return false;
+    }
+    return bytes[15] == 1u;
+  }
+};
+
+[[nodiscard]] inline bool ferry_parse_ip_addr(std::string_view raw, FerryIpAddr& out) {
+  std::string_view sv = ferry_trim_ws(raw);
+  if (sv.size() >= 2u && sv.front() == '[' && sv.back() == ']') {
+    sv = sv.substr(1, sv.size() - 2);
+  }
+  const size_t pct = sv.find('%');
+  if (pct != std::string_view::npos) sv = sv.substr(0, pct);
+  if (sv.empty() || sv.size() >= 128u) return false;
+  const std::string s(sv);
+  in_addr v4{};
+  if (::inet_pton(AF_INET, s.c_str(), &v4) == 1) {
+    out = FerryIpAddr{};
+    out.is_v4 = true;
+    std::memcpy(out.bytes.data(), &v4, 4u);
+    return true;
+  }
+  in6_addr v6{};
+  if (::inet_pton(AF_INET6, s.c_str(), &v6) == 1) {
+    out = FerryIpAddr{};
+    bool v4_mapped = true;
+    for (int i = 0; i < 10; ++i) {
+      if (v6.s6_addr[i] != 0u) {
+        v4_mapped = false;
+        break;
+      }
+    }
+    if (v4_mapped && v6.s6_addr[10] == 0xFFu && v6.s6_addr[11] == 0xFFu) {
+      out.is_v4 = true;
+      std::memcpy(out.bytes.data(), v6.s6_addr + 12, 4u);
+    } else {
+      out.is_v4 = false;
+      std::memcpy(out.bytes.data(), v6.s6_addr, 16u);
+    }
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool ferry_sockaddr_to_ip(const sockaddr_storage& ss, FerryIpAddr& out) noexcept {
+  out = FerryIpAddr{};
+  if (ss.ss_family == AF_INET) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+    out.is_v4 = true;
+    std::memcpy(out.bytes.data(), &sin->sin_addr, 4u);
+    return true;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    bool v4_mapped = true;
+    for (int i = 0; i < 10; ++i) {
+      if (sin6->sin6_addr.s6_addr[i] != 0u) {
+        v4_mapped = false;
+        break;
+      }
+    }
+    if (v4_mapped && sin6->sin6_addr.s6_addr[10] == 0xFFu && sin6->sin6_addr.s6_addr[11] == 0xFFu) {
+      out.is_v4 = true;
+      std::memcpy(out.bytes.data(), sin6->sin6_addr.s6_addr + 12, 4u);
+    } else {
+      out.is_v4 = false;
+      std::memcpy(out.bytes.data(), sin6->sin6_addr.s6_addr, 16u);
+    }
+    return true;
+  }
+  return false;
+}
+
+class FerryIpAllowlist {
+ public:
+  void clear() noexcept { addrs_.clear(); }
+  [[nodiscard]] bool empty() const noexcept { return addrs_.empty(); }
+
+  void add_loopback_defaults() {
+    FerryIpAddr lo4{}, lo6{};
+    (void)ferry_parse_ip_addr("127.0.0.1", lo4);
+    (void)ferry_parse_ip_addr("::1", lo6);
+    add_unique(lo4);
+    add_unique(lo6);
+  }
+
+  [[nodiscard]] bool add_from_strings(std::span<const std::string> entries, std::string& err) {
+    for (const auto& e : entries) {
+      FerryIpAddr ip{};
+      if (!ferry_parse_ip_addr(e, ip)) {
+        err = std::string("invalid --allow-peer IP address: ") + e;
+        return false;
+      }
+      add_unique(ip);
+    }
+    return !addrs_.empty();
+  }
+
+  [[nodiscard]] bool allows_sockaddr(const sockaddr_storage& ss) const noexcept {
+    if (ss.ss_family == AF_UNIX) return true;
+    FerryIpAddr peer{};
+    if (!ferry_sockaddr_to_ip(ss, peer)) return false;
+    for (const auto& a : addrs_) {
+      if (a == peer) return true;
+    }
+    return false;
+  }
+
+ private:
+  void add_unique(const FerryIpAddr& ip) {
+    for (const auto& a : addrs_) {
+      if (a == ip) return;
+    }
+    addrs_.push_back(ip);
+  }
+
+  std::vector<FerryIpAddr> addrs_;
+};
+
+[[nodiscard]] inline bool ferry_is_loopback_host(std::string_view host) {
+  std::string_view sv = ferry_trim_ws(host);
+  if (sv.size() >= 2u && sv.front() == '[' && sv.back() == ']') {
+    sv = sv.substr(1, sv.size() - 2);
+  }
+  if (sv == "localhost") return true;
+  FerryIpAddr ip{};
+  return ferry_parse_ip_addr(sv, ip) && ip.is_loopback();
+}
+
+[[nodiscard]] inline bool ferry_is_loopback_bind_list(std::string_view bind_hosts_csv) {
+  const auto hosts = ferry_split_csv(bind_hosts_csv);
+  if (hosts.empty()) return false;
+  for (const auto& h : hosts) {
+    if (h.starts_with("unix://")) continue;
+    if (!ferry_is_loopback_host(h)) return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool ferry_is_loopback_endpoint(std::string_view endpoint) {
+  if (endpoint.starts_with("unix://")) return true;
+  std::string host, port, err;
+  if (!ferry_parse_host_port(endpoint, host, port, err)) return false;
+  return ferry_is_loopback_host(host);
+}
+
+[[nodiscard]] inline bool ferry_bind_listen_sockets(
+    std::string_view bind_hosts_csv,
+    uint16_t port,
+    int backlog,
+    std::vector<int>& out_fds,
+    uint16_t& out_bound_port,
+    std::string& out_unix_path,
+    std::string& err) {
+  out_fds.clear();
+  out_bound_port = 0;
+  out_unix_path.clear();
+
+  const auto hosts = ferry_split_csv(bind_hosts_csv);
+  if (hosts.empty()) {
+    err = "empty ferry bind host list";
+    return false;
+  }
+  auto cleanup = [&]() {
+    for (int fd : out_fds) ferry_close_fd(fd);
+    out_fds.clear();
+    if (!out_unix_path.empty()) {
+      (void)::unlink(out_unix_path.c_str());
+      out_unix_path.clear();
+    }
+  };
+
+  if (hosts.size() == 1u && hosts[0].starts_with("unix://")) {
+    const std::string upath = hosts[0].substr(7);
+    sockaddr_un sun{};
+    sun.sun_family = AF_UNIX;
+    if (upath.empty() || upath.size() >= sizeof(sun.sun_path)) {
+      err = "invalid unix:// bind path";
+      return false;
+    }
+    (void)::unlink(upath.c_str());
+    std::memcpy(sun.sun_path, upath.data(), upath.size());
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&sun), sizeof(sun)) != 0 || ::listen(fd, backlog) != 0) {
+      err = std::string("failed to bind/listen on ") + hosts[0];
+      if (fd >= 0) ::close(fd);
+      return false;
+    }
+    out_unix_path = upath;
+    out_fds.push_back(fd);
+    return true;
+  }
+
+  for (const auto& raw_host : hosts) {
+    if (raw_host.starts_with("unix://")) {
+      cleanup();
+      err = "unix:// bind path cannot be combined with TCP addresses";
+      return false;
+    }
+    std::string host_buf = raw_host;
+    if (host_buf.size() >= 2u && host_buf.front() == '[' && host_buf.back() == ']') {
+      host_buf = host_buf.substr(1, host_buf.size() - 2);
+    }
+    const bool dual_stack_wildcard = (host_buf == "*");
+    const uint16_t target_port = (port == 0u && out_bound_port != 0u) ? out_bound_port : port;
+    const std::string port_s = std::to_string(target_port);
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_PASSIVE;
+
+    addrinfo* res = nullptr;
+    const int gai = ::getaddrinfo(dual_stack_wildcard ? nullptr : host_buf.c_str(), port_s.c_str(), &hints, &res);
+    if (gai != 0 || res == nullptr) {
+      cleanup();
+      err = std::string("getaddrinfo bind failed for ") + raw_host + ": " + ::gai_strerror(gai);
+      return false;
+    }
+
+    int lfd = -1;
+    for (int pass = 0; pass < 2 && lfd < 0; ++pass) {
+      for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        if (dual_stack_wildcard && pass == 0 && ai->ai_family != AF_INET6) continue;
+        if (dual_stack_wildcard && pass == 1 && ai->ai_family == AF_INET6) continue;
+        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (ai->ai_family == AF_INET6) {
+          int v6only = dual_stack_wildcard ? 0 : 1;
+          (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        }
+        if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, backlog) == 0) {
+          lfd = fd;
+          if (out_bound_port == 0u) {
+            sockaddr_storage ss{};
+            socklen_t slen = sizeof(ss);
+            if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0) {
+              if (ss.ss_family == AF_INET) {
+                out_bound_port = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+              } else if (ss.ss_family == AF_INET6) {
+                out_bound_port = ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
+              }
+            }
+          }
+          break;
+        }
+        ::close(fd);
+      }
+    }
+    ::freeaddrinfo(res);
+    if (lfd < 0) {
+      cleanup();
+      err = std::string("failed to bind/listen on ") + raw_host + ":" + port_s;
+      return false;
+    }
+    out_fds.push_back(lfd);
+  }
+  return true;
 }
 
 [[nodiscard]] inline int ferry_connect_endpoint(
@@ -1086,6 +1639,7 @@ class FerryThreadPool {
     std::atomic<int32_t> next_idx{0};
     const int32_t n_tasks = std::min<int32_t>(count, static_cast<int32_t>(workers_.size()) + 1);
     std::atomic<int32_t> pending{n_tasks};
+    bool done = false;
 
     auto run_task = [&]() {
       while (true) {
@@ -1095,6 +1649,7 @@ class FerryThreadPool {
       }
       if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         std::lock_guard<std::mutex> blk(batch_mu);
+        done = true;
         done_cv.notify_one();
       }
     };
@@ -1111,7 +1666,7 @@ class FerryThreadPool {
     run_task();
 
     std::unique_lock<std::mutex> blk(batch_mu);
-    done_cv.wait(blk, [&]() { return pending.load(std::memory_order_acquire) == 0; });
+    done_cv.wait(blk, [&]() { return done; });
   }
 
  private:
@@ -1441,12 +1996,20 @@ struct FerrySplitKvSession {
   std::vector<uint8_t> owned_v;
   uint64_t total_bytes = 0;
   uint64_t lru_seq = 0;
+  uint32_t ttl_s = 0;
+  std::chrono::steady_clock::time_point last_used_at = std::chrono::steady_clock::now();
 
   [[nodiscard]] const uint8_t* k_ptr() const noexcept {
     return backing_snap ? backing_snap->full_k.data() : owned_k.data();
   }
   [[nodiscard]] const uint8_t* v_ptr() const noexcept {
     return backing_snap ? backing_snap->full_v.data() : owned_v.data();
+  }
+  [[nodiscard]] size_t k_size() const noexcept {
+    return backing_snap ? backing_snap->full_k.size() : owned_k.size();
+  }
+  [[nodiscard]] size_t v_size() const noexcept {
+    return backing_snap ? backing_snap->full_v.size() : owned_v.size();
   }
 };
 
@@ -1509,7 +2072,7 @@ class MuseFerryVaultEngine {
           ex->meta.head_hash == entry->meta.head_hash &&
           ex->tokens == entry->tokens &&
           ex->meta.is_standby == entry->meta.is_standby) {
-        used_bytes_ -= std::min(used_bytes_, ex->total_bytes);
+        release_entry_accounting_locked(ex.get());
         entries_.erase(it);
         break;
       }
@@ -1628,7 +2191,7 @@ class MuseFerryVaultEngine {
     std::unique_lock<std::shared_mutex> lk(mu_);
     auto it = entries_.find(snap_uid);
     if (it == entries_.end() || it->second->meta.ns_tag != ns_tag) return false;
-    used_bytes_ -= std::min(used_bytes_, it->second->total_bytes);
+    release_entry_accounting_locked(it->second.get());
     entries_.erase(it);
     return true;
   }
@@ -1653,16 +2216,46 @@ class MuseFerryVaultEngine {
         err = "mount_split_kv n_tokens exceeds backing snapshot full_tokens";
         return false;
       }
+      if (snap->meta.full_lo_layers <= 0 || snap->meta.full_lo_layers > 1024 ||
+          snap->meta.n_kv_heads <= 0 || snap->meta.n_heads <= 0 ||
+          (snap->meta.n_heads % snap->meta.n_kv_heads) != 0 || snap->meta.head_dim != 128) {
+        err = "mount_split_kv backing snapshot has invalid head/layer geometry";
+        return false;
+      }
+      if (snap->meta.full_lo_k_mode > static_cast<uint8_t>(FerryKvMode::Tq8) ||
+          snap->meta.full_lo_v_mode > static_cast<uint8_t>(FerryKvMode::Tq8) ||
+          snap->meta.full_lo_k_rb < min_kv_row_bytes(static_cast<FerryKvMode>(snap->meta.full_lo_k_mode), snap->meta.n_kv_heads) ||
+          snap->meta.full_lo_v_rb < min_kv_row_bytes(static_cast<FerryKvMode>(snap->meta.full_lo_v_mode), snap->meta.n_kv_heads)) {
+        err = "mount_split_kv backing snapshot has invalid KV row layout";
+        return false;
+      }
+      if (!validate_slab_bytes(snap->meta.full_lo_layers, snap->meta.full_tokens, snap->meta.full_lo_k_rb,
+                               snap->full_k.size(), "mount_split_kv backing full_k", err) ||
+          !validate_slab_bytes(snap->meta.full_lo_layers, snap->meta.full_tokens, snap->meta.full_lo_v_rb,
+                               snap->full_v.size(), "mount_split_kv backing full_v", err)) {
+        return false;
+      }
       sess->backing_snap = snap;
       sess->hdr.n_layers = snap->meta.full_lo_layers;
+      sess->hdr.n_heads = snap->meta.n_heads;
+      sess->hdr.n_kv_heads = snap->meta.n_kv_heads;
+      sess->hdr.head_dim = snap->meta.head_dim;
       sess->hdr.k_mode = snap->meta.full_lo_k_mode;
       sess->hdr.v_mode = snap->meta.full_lo_v_mode;
       sess->hdr.k_row_bytes = snap->meta.full_lo_k_rb;
       sess->hdr.v_row_bytes = snap->meta.full_lo_v_rb;
+      sess->ttl_s = snap->meta.ttl_s;
       sess->total_bytes = 0u;  // Zero-copy share with Vault entry!
       snap->lru_seq = ++lru_clock_;
       snap->last_used_at = now;
     } else {
+      uint64_t dummy_sum = 0u;
+      if (!validate_split_kv_hdr(sess->hdr, /*check_slabs=*/true, dummy_sum, err) ||
+          sess->owned_k.size() != sess->hdr.k_slab_bytes ||
+          sess->owned_v.size() != sess->hdr.v_slab_bytes) {
+        if (err.empty()) err = "mount_split_kv invalid session slabs";
+        return false;
+      }
       if (sess->total_bytes > max_vault_bytes_ || !evict_until_fits_locked(sess->total_bytes)) {
         err = "insufficient vault capacity for split-KV session";
         return false;
@@ -1674,7 +2267,7 @@ class MuseFerryVaultEngine {
     if (uid != 0u) {
       auto old = split_sessions_.find(uid);
       if (old != split_sessions_.end() && old->second->hdr.ns_tag == sess->hdr.ns_tag) {
-        used_bytes_ -= std::min(used_bytes_, old->second->total_bytes);
+        release_session_accounting_locked(old->second.get());
         split_sessions_.erase(old);
       } else {
         uid = next_session_uid_++;
@@ -1684,6 +2277,7 @@ class MuseFerryVaultEngine {
     }
     sess->hdr.session_uid = uid;
     sess->lru_seq = ++lru_clock_;
+    sess->last_used_at = now;
     split_sessions_[uid] = std::move(sess);
     out_session_uid = uid;
     return true;
@@ -1693,7 +2287,7 @@ class MuseFerryVaultEngine {
     std::unique_lock<std::shared_mutex> lk(mu_);
     auto it = split_sessions_.find(session_uid);
     if (it == split_sessions_.end() || it->second->hdr.ns_tag != ns_tag) return false;
-    used_bytes_ -= std::min(used_bytes_, it->second->total_bytes);
+    release_session_accounting_locked(it->second.get());
     split_sessions_.erase(it);
     return true;
   }
@@ -1709,13 +2303,21 @@ class MuseFerryVaultEngine {
     std::shared_ptr<FerrySplitKvSession> sess;
     int32_t backing_stride_tokens = 0;
     {
-      std::shared_lock<std::shared_mutex> lk(mu_);
+      const auto now = std::chrono::steady_clock::now();
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      prune_expired_locked(now);
       auto it = split_sessions_.find(req.session_uid);
       if (it == split_sessions_.end() || it->second->hdr.ns_tag != req.ns_tag) {
         err = "unknown or unauthorized split-KV session_uid";
         return false;
       }
       sess = it->second;
+      sess->lru_seq = ++lru_clock_;
+      sess->last_used_at = now;
+      if (sess->backing_snap) {
+        sess->backing_snap->lru_seq = lru_clock_;
+        sess->backing_snap->last_used_at = now;
+      }
       backing_stride_tokens = sess->backing_snap ? sess->backing_snap->meta.full_tokens : sess->hdr.n_tokens;
     }
 
@@ -1725,6 +2327,26 @@ class MuseFerryVaultEngine {
     }
     if (req.t_end < 0 || req.t_end > sess->hdr.n_tokens || req.M <= 0 || req.M > 256 || req.head_dim != 128) {
       err = "invalid eval_split_kv_nope dimensions";
+      return false;
+    }
+    if (req.n_heads <= 0 || sess->hdr.n_kv_heads <= 0 ||
+        req.n_heads != sess->hdr.n_heads || (req.n_heads % sess->hdr.n_kv_heads) != 0) {
+      err = "eval_split_kv_nope invalid n_heads geometry";
+      return false;
+    }
+    if (backing_stride_tokens < sess->hdr.n_tokens) {
+      err = "eval_split_kv_nope invalid backing stride";
+      return false;
+    }
+    uint64_t k_need_end = 0u;
+    uint64_t v_need_end = 0u;
+    uint64_t row_off = 0u;
+    if (!checked_mul_u64(static_cast<uint64_t>(req.full_layer_idx), static_cast<uint64_t>(backing_stride_tokens), row_off) ||
+        !checked_add_u64(row_off, static_cast<uint64_t>(req.t_end), row_off) ||
+        !checked_mul_u64(row_off, sess->hdr.k_row_bytes, k_need_end) ||
+        !checked_mul_u64(row_off, sess->hdr.v_row_bytes, v_need_end) ||
+        k_need_end > sess->k_size() || v_need_end > sess->v_size()) {
+      err = "eval_split_kv_nope backing KV slab smaller than requested range";
       return false;
     }
 
@@ -1740,7 +2362,7 @@ class MuseFerryVaultEngine {
     if (req.q_is_fp16 != 0u) {
       const auto* qh = reinterpret_cast<const uint16_t*>(q_bytes.data());
       for (size_t i = 0; i < q_elems; ++i) q_f32[i] = ferry_f16_to_f32(qh[i]);
-    } else {
+    } else if (expect_q_bytes > 0u) {
       std::memcpy(q_f32.data(), q_bytes.data(), expect_q_bytes);
     }
 
@@ -1779,10 +2401,60 @@ class MuseFerryVaultEngine {
   }
 
  private:
+  [[nodiscard]] bool is_entry_pinned_locked(const FerryVaultEntry* ep) const noexcept {
+    if (ep == nullptr) return false;
+    for (const auto& [uid, sp] : split_sessions_) {
+      (void)uid;
+      if (sp->backing_snap.get() == ep) return true;
+    }
+    return false;
+  }
+
+  // When an entry is removed from entries_ while referenced by active Split-KV sessions,
+  // transfer its byte accounting onto the first referencing session so used_bytes_ stays exact.
+  void release_entry_accounting_locked(const FerryVaultEntry* ep) noexcept {
+    if (ep == nullptr || ep->total_bytes == 0u) return;
+    for (auto& [uid, sp] : split_sessions_) {
+      (void)uid;
+      if (sp->backing_snap.get() == ep) {
+        sp->total_bytes += ep->total_bytes;
+        return;
+      }
+    }
+    used_bytes_ -= std::min(used_bytes_, ep->total_bytes);
+  }
+
+  // When a Split-KV session is removed, keep backing_snap byte accounting if another
+  // live Split-KV session still holds it (and it is no longer in entries_).
+  void release_session_accounting_locked(const FerrySplitKvSession* sess) noexcept {
+    if (sess == nullptr || sess->total_bytes == 0u) return;
+    if (sess->backing_snap) {
+      for (auto& [uid, sp] : split_sessions_) {
+        (void)uid;
+        if (sp.get() != sess && sp->backing_snap.get() == sess->backing_snap.get()) {
+          sp->total_bytes += sess->total_bytes;
+          return;
+        }
+      }
+    }
+    used_bytes_ -= std::min(used_bytes_, sess->total_bytes);
+  }
+
   void prune_expired_locked(std::chrono::steady_clock::time_point now) noexcept {
+    for (auto it = split_sessions_.begin(); it != split_sessions_.end(); ) {
+      const uint32_t ttl_s = it->second->ttl_s;
+      if (ttl_s > 0u && (now - it->second->last_used_at) >= std::chrono::seconds(ttl_s)) {
+        release_session_accounting_locked(it->second.get());
+        it = split_sessions_.erase(it);
+        total_evictions_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        ++it;
+      }
+    }
     for (auto it = entries_.begin(); it != entries_.end(); ) {
       const uint32_t ttl_s = it->second->meta.ttl_s;
-      if (ttl_s > 0u && (now - it->second->last_used_at) >= std::chrono::seconds(ttl_s)) {
+      if (ttl_s > 0u && (now - it->second->last_used_at) >= std::chrono::seconds(ttl_s) &&
+          !is_entry_pinned_locked(it->second.get())) {
         used_bytes_ -= std::min(used_bytes_, it->second->total_bytes);
         it = entries_.erase(it);
         total_evictions_.fetch_add(1, std::memory_order_relaxed);
@@ -1799,7 +2471,7 @@ class MuseFerryVaultEngine {
       bool victim_is_sess = false;
 
       for (const auto& [uid, ep] : entries_) {
-        if (ep->lru_seq < oldest_seq) {
+        if (!is_entry_pinned_locked(ep.get()) && ep->lru_seq < oldest_seq) {
           oldest_seq = ep->lru_seq;
           victim_uid = uid;
           victim_is_sess = false;
@@ -1812,10 +2484,19 @@ class MuseFerryVaultEngine {
           victim_is_sess = true;
         }
       }
+      if (victim_uid == 0u) {
+        for (const auto& [uid, sp] : split_sessions_) {
+          if (sp->lru_seq < oldest_seq) {
+            oldest_seq = sp->lru_seq;
+            victim_uid = uid;
+            victim_is_sess = true;
+          }
+        }
+      }
       if (victim_uid == 0u) return false;
       if (victim_is_sess) {
         auto it = split_sessions_.find(victim_uid);
-        used_bytes_ -= std::min(used_bytes_, it->second->total_bytes);
+        release_session_accounting_locked(it->second.get());
         split_sessions_.erase(it);
       } else {
         auto it = entries_.find(victim_uid);
@@ -1873,8 +2554,10 @@ struct FerryClientTelemetry {
 
 class MuseFerryClient {
  public:
-  MuseFerryClient(std::string endpoint, std::string tenant_salt)
-      : endpoint_(std::move(endpoint)), tenant_salt_(std::move(tenant_salt)) {}
+  MuseFerryClient(std::string endpoint, std::string tenant_salt, std::string auth_key = {})
+      : endpoint_(std::move(endpoint)),
+        tenant_salt_(std::move(tenant_salt)),
+        auth_key_(std::move(auth_key)) {}
 
   ~MuseFerryClient() { disconnect(); }
 
@@ -1883,6 +2566,7 @@ class MuseFerryClient {
 
   [[nodiscard]] const std::string& endpoint() const noexcept { return endpoint_; }
   [[nodiscard]] const std::string& tenant_salt() const noexcept { return tenant_salt_; }
+  [[nodiscard]] const std::string& auth_key() const noexcept { return auth_key_; }
 
   void attach_connected_fds(int p0_fd, int p1_fd) noexcept {
     disconnect();
@@ -1890,6 +2574,8 @@ class MuseFerryClient {
     if (p1_fd >= 0) ferry_configure_socket(p1_fd, /*bulk_lane=*/true, 30000);
     p0_fd_ = p0_fd;
     p1_fd_ = p1_fd;
+    p0_authed_ = auth_key_.empty();
+    p1_authed_ = auth_key_.empty();
     connected_.store(p0_fd >= 0 || p1_fd >= 0, std::memory_order_relaxed);
     if (p0_fd >= 0 || p1_fd >= 0) {
       next_retry_at_ = std::chrono::steady_clock::time_point::max();
@@ -1906,10 +2592,12 @@ class MuseFerryClient {
     {
       std::lock_guard<std::mutex> lk0(p0_mu_);
       ferry_close_fd(p0_fd_);
+      p0_authed_ = false;
     }
     {
       std::lock_guard<std::mutex> lk1(p1_mu_);
       ferry_close_fd(p1_fd_);
+      p1_authed_ = false;
     }
     connected_.store(false, std::memory_order_relaxed);
   }
@@ -1951,7 +2639,15 @@ class MuseFerryClient {
     FerryOp rop{};
     uint32_t rsid = 0;
     std::vector<uint8_t> rpay;
-    if (!ferry_recv_message(p0_fd_, rop, rsid, rpay, 1024u, err, &rx) || rop != FerryOp::Pong) {
+    if (!ferry_recv_message(p0_fd_, rop, rsid, rpay, 1024u, err, &rx)) {
+      return fail_p0_locked();
+    }
+    if (rop == FerryOp::ErrorResp) {
+      err.assign(reinterpret_cast<const char*>(rpay.data()), rpay.size());
+      return fail_p0_locked();
+    }
+    if (rop != FerryOp::Pong) {
+      err = "unexpected Pong response";
       return fail_p0_locked();
     }
     bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
@@ -1970,8 +2666,15 @@ class MuseFerryClient {
     FerryOp rop{};
     uint32_t rsid = 0;
     std::vector<uint8_t> rpay;
-    if (!ferry_recv_message(p0_fd_, rop, rsid, rpay, 4096u, err, &rx) ||
-        rop != FerryOp::StatsResp || rpay.size() != sizeof(FerryHubStatsWire)) {
+    if (!ferry_recv_message(p0_fd_, rop, rsid, rpay, 4096u, err, &rx)) {
+      return fail_p0_locked();
+    }
+    if (rop == FerryOp::ErrorResp) {
+      err.assign(reinterpret_cast<const char*>(rpay.data()), rpay.size());
+      return fail_p0_locked();
+    }
+    if (rop != FerryOp::StatsResp || rpay.size() != sizeof(FerryHubStatsWire)) {
+      err = "unexpected StatsResp response";
       return fail_p0_locked();
     }
     bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
@@ -2065,6 +2768,10 @@ class MuseFerryClient {
     }
     bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
     bytes_rx_.fetch_add(rx, std::memory_order_relaxed);
+    if (rop == FerryOp::ErrorResp) {
+      err.assign(reinterpret_cast<const char*>(rpay.data()), rpay.size());
+      return fail_p0_locked();
+    }
     if (rop != FerryOp::MatchPrefixResp || rpay.size() < sizeof(FerryMatchRespHdr)) {
       err = "unexpected MatchPrefixResp";
       return fail_p0_locked();
@@ -2157,7 +2864,7 @@ class MuseFerryClient {
     }
     bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
     bytes_rx_.fetch_add(rx, std::memory_order_relaxed);
-    return rop == FerryOp::DropSnapshotResp;
+    return rop == FerryOp::DropSnapshotResp && rpay.size() == 1u && rpay[0] != 0u;
   }
 
   // Mounts a 13-layer NoPE Split-KV session on the Hub (either zero-copy from a Vault snap_uid,
@@ -2226,7 +2933,7 @@ class MuseFerryClient {
     }
     bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
     bytes_rx_.fetch_add(rx, std::memory_order_relaxed);
-    return rop == FerryOp::DropSplitKvResp;
+    return rop == FerryOp::DropSplitKvResp && rpay.size() == 1u && rpay[0] != 0u;
   }
 
   // Asynchronous two-phase Lane P0 Split-KV dispatch so Strix overlaps local GPU split kernel
@@ -2319,8 +3026,67 @@ class MuseFerryClient {
   }
 
  private:
+  bool authenticate_fd_locked(int fd, std::string& err) {
+    if (auth_key_.empty()) return true;
+    const FerryDigest256 client_nonce = ferry_random_nonce256();
+    const FerryConstSpan sp1{client_nonce.data(), client_nonce.size()};
+    uint64_t tx = 0, rx = 0;
+    if (!ferry_send_message(fd, FerryPrio::P2_Control, FerryOp::Auth, ++stream_seq_, std::span(&sp1, 1), err, &tx)) {
+      return false;
+    }
+    FerryOp rop{};
+    uint32_t rsid = 0;
+    std::vector<uint8_t> rpay;
+    if (!ferry_recv_message(fd, rop, rsid, rpay, 1024u, err, &rx)) return false;
+    bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
+    bytes_rx_.fetch_add(rx, std::memory_order_relaxed);
+    if (rop == FerryOp::ErrorResp) {
+      err.assign(reinterpret_cast<const char*>(rpay.data()), rpay.size());
+      return false;
+    }
+    if (rop != FerryOp::AuthResp || rpay.size() != 64u) {
+      err = "unexpected Ferry Auth challenge response";
+      return false;
+    }
+    FerryDigest256 server_nonce{};
+    std::memcpy(server_nonce.data(), rpay.data(), 32u);
+    const FerryDigest256 expect_srv_mac = ferry_auth_mac(auth_key_, "ANFY/1-SRV:", client_nonce, server_nonce);
+    if (!ferry_constant_time_eq(rpay.data() + 32u, expect_srv_mac.data(), 32u)) {
+      err = "Ferry Hub server authentication failed";
+      return false;
+    }
+    const FerryDigest256 cli_mac = ferry_auth_mac(auth_key_, "ANFY/1-CLI:", client_nonce, server_nonce);
+    const FerryConstSpan sp2{cli_mac.data(), cli_mac.size()};
+    tx = 0; rx = 0;
+    if (!ferry_send_message(fd, FerryPrio::P2_Control, FerryOp::Auth, ++stream_seq_, std::span(&sp2, 1), err, &tx)) {
+      return false;
+    }
+    if (!ferry_recv_message(fd, rop, rsid, rpay, 256u, err, &rx)) return false;
+    bytes_tx_.fetch_add(tx, std::memory_order_relaxed);
+    bytes_rx_.fetch_add(rx, std::memory_order_relaxed);
+    if (rop == FerryOp::ErrorResp) {
+      err.assign(reinterpret_cast<const char*>(rpay.data()), rpay.size());
+      return false;
+    }
+    if (rop != FerryOp::AuthResp || rpay.size() != 1u || rpay[0] == 0u) {
+      err = "Ferry Hub rejected authentication";
+      return false;
+    }
+    return true;
+  }
+
   bool ensure_p0_locked(std::string& err) {
-    if (p0_fd_ >= 0) return true;
+    if (p0_fd_ >= 0) {
+      if (!p0_authed_) {
+        if (!authenticate_fd_locked(p0_fd_, err)) {
+          ferry_close_fd(p0_fd_);
+          connected_.store(false, std::memory_order_relaxed);
+          return false;
+        }
+        p0_authed_ = true;
+      }
+      return true;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now < next_retry_at_) {
       err = "ferry hub reconnect backoff active";
@@ -2332,12 +3098,29 @@ class MuseFerryClient {
       connected_.store(false, std::memory_order_relaxed);
       return false;
     }
+    if (!authenticate_fd_locked(p0_fd_, err)) {
+      ferry_close_fd(p0_fd_);
+      next_retry_at_ = now + std::chrono::seconds(2);
+      connected_.store(false, std::memory_order_relaxed);
+      return false;
+    }
+    p0_authed_ = true;
     connected_.store(true, std::memory_order_relaxed);
     return true;
   }
 
   bool ensure_p1_locked(std::string& err) {
-    if (p1_fd_ >= 0) return true;
+    if (p1_fd_ >= 0) {
+      if (!p1_authed_) {
+        if (!authenticate_fd_locked(p1_fd_, err)) {
+          ferry_close_fd(p1_fd_);
+          connected_.store(false, std::memory_order_relaxed);
+          return false;
+        }
+        p1_authed_ = true;
+      }
+      return true;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now < next_retry_at_) {
       err = "ferry hub reconnect backoff active";
@@ -2349,12 +3132,20 @@ class MuseFerryClient {
       connected_.store(false, std::memory_order_relaxed);
       return false;
     }
+    if (!authenticate_fd_locked(p1_fd_, err)) {
+      ferry_close_fd(p1_fd_);
+      next_retry_at_ = now + std::chrono::seconds(2);
+      connected_.store(false, std::memory_order_relaxed);
+      return false;
+    }
+    p1_authed_ = true;
     connected_.store(true, std::memory_order_relaxed);
     return true;
   }
 
   bool fail_p0_locked() noexcept {
     ferry_close_fd(p0_fd_);
+    p0_authed_ = false;
     connected_.store(false, std::memory_order_relaxed);
     fallbacks_.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -2362,6 +3153,7 @@ class MuseFerryClient {
 
   bool fail_p1_locked() noexcept {
     ferry_close_fd(p1_fd_);
+    p1_authed_ = false;
     connected_.store(false, std::memory_order_relaxed);
     fallbacks_.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -2369,10 +3161,13 @@ class MuseFerryClient {
 
   std::string endpoint_;
   std::string tenant_salt_;
+  std::string auth_key_;
   std::mutex p0_mu_;
   std::mutex p1_mu_;
   int p0_fd_ = -1;
   int p1_fd_ = -1;
+  bool p0_authed_ = false;
+  bool p1_authed_ = false;
   bool p0_inflight_ = false;
   std::atomic<uint32_t> stream_seq_{0};
   std::chrono::steady_clock::time_point next_retry_at_{};
@@ -2395,7 +3190,8 @@ class MuseFerryClient {
 // ---------------------------------------------------------------------------
 // Hub Connection Handler & Embedded/Standalone Multi-Spoke TCP/IPv6 Server
 // ---------------------------------------------------------------------------
-inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault) {
+inline bool handle_ferry_hub_connection_loop_impl(
+    int fd, MuseFerryVaultEngine& vault, std::string_view auth_key) {
   auto send_err = [&](uint32_t sid, std::string_view msg) -> bool {
     const FerryConstSpan sp{msg.data(), msg.size()};
     std::string dummy;
@@ -2404,6 +3200,12 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
     vault.add_wire_bytes(0, tx);
     return ok;
   };
+
+  const bool auth_required = !auth_key.empty();
+  bool authenticated = !auth_required;
+  bool challenge_issued = false;
+  FerryDigest256 client_nonce{};
+  FerryDigest256 server_nonce{};
 
   while (true) {
     FerryFrameHdr hdr{};
@@ -2415,6 +3217,11 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
     const auto op = static_cast<FerryOp>(hdr.op);
     const uint32_t sid = hdr.stream_id;
 
+    if (!authenticated && op != FerryOp::Auth) {
+      (void)send_err(sid, "authentication required");
+      return false;
+    }
+
     // Streaming fast path for large P1 PutSnapshot & MountSplitKv payloads
     if (op == FerryOp::PutSnapshot) {
       uint64_t rx = sizeof(hdr) + hdr.payload_len;
@@ -2422,6 +3229,8 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
       if (hdr.payload_len > 0u) {
         if (!ferry_read_exact(fd, first_chunk.data(), first_chunk.size(), err)) return false;
         if (ferry_xxh64(first_chunk.data(), first_chunk.size()) != hdr.xxh64) return false;
+      } else if (hdr.xxh64 != ferry_xxh64(nullptr, 0u)) {
+        return false;
       }
       // Assemble header + slabs stream
       std::vector<uint8_t> prefix;
@@ -2442,15 +3251,15 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
             meta_ready = true;
             std::memcpy(&entry->meta, prefix.data(), sizeof(FerrySnapshotWireMeta));
             const auto& m = entry->meta;
-            if (m.n_tokens < 0 || m.n_tokens > 2097152) {
-              app_err = "PutSnapshot n_tokens out of bounds";
+            uint64_t sum = 0u;
+            if (!validate_snapshot_meta(m, sum, app_err)) {
               return false;
             }
-            const uint64_t sum = m.full_k_bytes + m.full_v_bytes + m.full_hi_k_bytes + m.full_hi_v_bytes +
-                                 m.swa_k_bytes + m.swa_v_bytes + m.df_k_bytes + m.df_v_bytes +
-                                 m.mark_swa_k_bytes + m.mark_swa_v_bytes + m.mark_df_k_bytes + m.mark_df_v_bytes;
-            if (sum > kFerryMaxSlabBytes) {
-              app_err = "PutSnapshot slab size exceeds 16 GiB safety limit";
+            const uint64_t tok_bytes = static_cast<uint64_t>(m.n_tokens) * sizeof(int32_t);
+            uint64_t tot_bytes = 0u;
+            if (!checked_add_u64(sum, tok_bytes, tot_bytes) ||
+                !checked_add_u64(tot_bytes, sizeof(FerryVaultEntry), tot_bytes)) {
+              app_err = "PutSnapshot entry total_bytes overflow";
               return false;
             }
             entry->tokens.resize(static_cast<size_t>(m.n_tokens));
@@ -2466,7 +3275,7 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
             entry->mark_swa_v.resize(static_cast<size_t>(m.mark_swa_v_bytes));
             entry->mark_df_k.resize(static_cast<size_t>(m.mark_df_k_bytes));
             entry->mark_df_v.resize(static_cast<size_t>(m.mark_df_v_bytes));
-            entry->total_bytes = sum + entry->tokens.size() * sizeof(int32_t) + sizeof(FerryVaultEntry);
+            entry->total_bytes = tot_bytes;
 
             dst_spans = {
                 {entry->tokens.data(), entry->tokens.size() * sizeof(int32_t)},
@@ -2495,7 +3304,9 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
             return false;
           }
           const size_t take = std::min(len - pos, dst_spans[dst_idx].len - dst_off);
-          std::memcpy(static_cast<uint8_t*>(dst_spans[dst_idx].ptr) + dst_off, data + pos, take);
+          if (take > 0u) {
+            std::memcpy(static_cast<uint8_t*>(dst_spans[dst_idx].ptr) + dst_off, data + pos, take);
+          }
           dst_off += take;
           pos += take;
         }
@@ -2514,11 +3325,21 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
           if (!ferry_read_exact(fd, cbuf.data(), cl, err)) return false;
           if (ferry_xxh64(cbuf.data(), cl) != nh.xxh64) return false;
           if (ok) ok = process_bytes(cbuf.data(), cl);
+        } else if (nh.xxh64 != ferry_xxh64(nullptr, 0u)) {
+          return false;
         }
         rx += sizeof(nh) + nh.payload_len;
         eom = ((nh.flags & 1u) != 0u);
       }
       vault.add_wire_bytes(rx, 0);
+      while (dst_idx < dst_spans.size() && dst_spans[dst_idx].len == dst_off) {
+        ++dst_idx;
+        dst_off = 0;
+      }
+      if (ok && (!meta_ready || dst_idx != dst_spans.size())) {
+        ok = false;
+        if (app_err.empty()) app_err = "PutSnapshot truncated stream body";
+      }
       if (!ok || !meta_ready) {
         if (!send_err(sid, app_err.empty() ? "invalid PutSnapshot stream" : app_err)) return false;
         continue;
@@ -2543,6 +3364,8 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
       if (hdr.payload_len > 0u) {
         if (!ferry_read_exact(fd, first_chunk.data(), first_chunk.size(), err)) return false;
         if (ferry_xxh64(first_chunk.data(), first_chunk.size()) != hdr.xxh64) return false;
+      } else if (hdr.xxh64 != ferry_xxh64(nullptr, 0u)) {
+        return false;
       }
       std::vector<uint8_t> prefix;
       prefix.reserve(sizeof(FerryMountSplitKvHdr));
@@ -2561,14 +3384,20 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
           if (prefix.size() == sizeof(FerryMountSplitKvHdr)) {
             meta_ready = true;
             std::memcpy(&sess->hdr, prefix.data(), sizeof(FerryMountSplitKvHdr));
-            if (sess->hdr.from_snap_uid == 0u) {
-              if (sess->hdr.k_slab_bytes + sess->hdr.v_slab_bytes > kFerryMaxSlabBytes) {
-                app_err = "MountSplitKv slab size exceeds safety limit";
+            uint64_t sum = 0u;
+            const bool check_slabs = (sess->hdr.from_snap_uid == 0u);
+            if (!validate_split_kv_hdr(sess->hdr, check_slabs, sum, app_err)) {
+              return false;
+            }
+            if (check_slabs) {
+              uint64_t tot_bytes = 0u;
+              if (!checked_add_u64(sum, sizeof(FerrySplitKvSession), tot_bytes)) {
+                app_err = "MountSplitKv total_bytes overflow";
                 return false;
               }
               sess->owned_k.resize(static_cast<size_t>(sess->hdr.k_slab_bytes));
               sess->owned_v.resize(static_cast<size_t>(sess->hdr.v_slab_bytes));
-              sess->total_bytes = sess->hdr.k_slab_bytes + sess->hdr.v_slab_bytes + sizeof(FerrySplitKvSession);
+              sess->total_bytes = tot_bytes;
               dst_spans = {
                   {sess->owned_k.data(), sess->owned_k.size()},
                   {sess->owned_v.data(), sess->owned_v.size()},
@@ -2586,7 +3415,9 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
             return false;
           }
           const size_t take = std::min(len - pos, dst_spans[dst_idx].len - dst_off);
-          std::memcpy(static_cast<uint8_t*>(dst_spans[dst_idx].ptr) + dst_off, data + pos, take);
+          if (take > 0u) {
+            std::memcpy(static_cast<uint8_t*>(dst_spans[dst_idx].ptr) + dst_off, data + pos, take);
+          }
           dst_off += take;
           pos += take;
         }
@@ -2605,11 +3436,21 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
           if (!ferry_read_exact(fd, cbuf.data(), cl, err)) return false;
           if (ferry_xxh64(cbuf.data(), cl) != nh.xxh64) return false;
           if (ok) ok = process_bytes(cbuf.data(), cl);
+        } else if (nh.xxh64 != ferry_xxh64(nullptr, 0u)) {
+          return false;
         }
         rx += sizeof(nh) + nh.payload_len;
         eom = ((nh.flags & 1u) != 0u);
       }
       vault.add_wire_bytes(rx, 0);
+      while (dst_idx < dst_spans.size() && dst_spans[dst_idx].len == dst_off) {
+        ++dst_idx;
+        dst_off = 0;
+      }
+      if (ok && (!meta_ready || dst_idx != dst_spans.size())) {
+        ok = false;
+        if (app_err.empty()) app_err = "MountSplitKv truncated stream body";
+      }
       if (!ok || !meta_ready) {
         if (!send_err(sid, app_err.empty() ? "invalid MountSplitKv stream" : app_err)) return false;
         continue;
@@ -2652,11 +3493,62 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
         payload.resize(old + static_cast<size_t>(nh.payload_len));
         if (!ferry_read_exact(fd, payload.data() + old, static_cast<size_t>(nh.payload_len), err)) return false;
         if (ferry_xxh64(payload.data() + old, static_cast<size_t>(nh.payload_len)) != nh.xxh64) return false;
+      } else if (nh.xxh64 != ferry_xxh64(nullptr, 0u)) {
+        return false;
       }
       rx += sizeof(nh) + nh.payload_len;
       eom = ((nh.flags & 1u) != 0u);
     }
     vault.add_wire_bytes(rx, 0);
+
+    if (op == FerryOp::Auth) {
+      if (!auth_required) {
+        (void)send_err(sid, "hub has no auth key configured");
+        return false;
+      }
+      if (authenticated) {
+        (void)send_err(sid, "already authenticated");
+        return false;
+      }
+      if (!challenge_issued) {
+        if (payload.size() != 32u) {
+          (void)send_err(sid, "invalid Auth challenge request");
+          return false;
+        }
+        std::memcpy(client_nonce.data(), payload.data(), 32u);
+        server_nonce = ferry_random_nonce256();
+        challenge_issued = true;
+        const FerryDigest256 srv_mac = ferry_auth_mac(auth_key, "ANFY/1-SRV:", client_nonce, server_nonce);
+        std::array<uint8_t, 64> resp{};
+        std::memcpy(resp.data(), server_nonce.data(), 32u);
+        std::memcpy(resp.data() + 32u, srv_mac.data(), 32u);
+        const FerryConstSpan sp{resp.data(), resp.size()};
+        uint64_t tx = 0;
+        if (!ferry_send_message(fd, FerryPrio::P2_Control, FerryOp::AuthResp, sid, std::span(&sp, 1), err, &tx)) {
+          return false;
+        }
+        vault.add_wire_bytes(0, tx);
+      } else {
+        if (payload.size() != 32u) {
+          (void)send_err(sid, "invalid Auth response");
+          return false;
+        }
+        const FerryDigest256 expect_mac = ferry_auth_mac(auth_key, "ANFY/1-CLI:", client_nonce, server_nonce);
+        if (!ferry_constant_time_eq(payload.data(), expect_mac.data(), 32u)) {
+          (void)send_err(sid, "authentication failed");
+          return false;
+        }
+        authenticated = true;
+        const uint8_t ok_byte = 1u;
+        const FerryConstSpan sp{&ok_byte, 1u};
+        uint64_t tx = 0;
+        if (!ferry_send_message(fd, FerryPrio::P2_Control, FerryOp::AuthResp, sid, std::span(&sp, 1), err, &tx)) {
+          return false;
+        }
+        vault.add_wire_bytes(0, tx);
+      }
+      continue;
+    }
 
     if (op == FerryOp::Ping) {
       const FerryConstSpan sp{payload.data(), payload.size()};
@@ -2677,14 +3569,18 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
       }
       FerryMatchReqHdr req{};
       std::memcpy(&req, payload.data(), sizeof(req));
-      const size_t expect = sizeof(req) + static_cast<size_t>(std::max(0, req.n_tokens)) * sizeof(int32_t);
+      if (req.n_tokens < 0 || req.n_tokens > 2097152) {
+        if (!send_err(sid, "MatchPrefix n_tokens out of bounds")) return false;
+        continue;
+      }
+      const size_t expect = sizeof(req) + static_cast<size_t>(req.n_tokens) * sizeof(int32_t);
       if (payload.size() != expect) {
         if (!send_err(sid, "MatchPrefix token count mismatch")) return false;
         continue;
       }
       std::span<const int32_t> toks(
           reinterpret_cast<const int32_t*>(payload.data() + sizeof(req)),
-          static_cast<size_t>(std::max(0, req.n_tokens)));
+          static_cast<size_t>(req.n_tokens));
       const auto match = vault.match_prefix(req, toks);
       std::shared_ptr<FerryVaultEntry> matched_snap;
       if (match.snap_uid != 0u) matched_snap = vault.get_snapshot(req.ns_tag, match.snap_uid);
@@ -2709,15 +3605,33 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
         continue;
       }
       const auto& sm = snap->meta;
+      if (req.want_full_tokens < 0 || req.want_full_tokens > sm.full_tokens) {
+        if (!send_err(sid, "GetSnapshot want_full_tokens out of range")) return false;
+        continue;
+      }
       const int32_t n_full = (req.want_full_tokens > 0 && req.want_full_tokens < sm.full_tokens)
                                  ? req.want_full_tokens
                                  : sm.full_tokens;
       FerrySnapshotWireMeta out_m = sm;
       out_m.full_tokens = n_full;
-      out_m.full_k_bytes = static_cast<uint64_t>(sm.full_lo_layers) * static_cast<uint64_t>(n_full) * sm.full_lo_k_rb;
-      out_m.full_v_bytes = static_cast<uint64_t>(sm.full_lo_layers) * static_cast<uint64_t>(n_full) * sm.full_lo_v_rb;
-      out_m.full_hi_k_bytes = static_cast<uint64_t>(sm.full_hi_layers) * static_cast<uint64_t>(n_full) * sm.full_hi_k_rb;
-      out_m.full_hi_v_bytes = static_cast<uint64_t>(sm.full_hi_layers) * static_cast<uint64_t>(n_full) * sm.full_hi_v_rb;
+      uint64_t tmp_unused = 0u;
+      uint64_t out_fk = 0u, out_fv = 0u, out_hik = 0u, out_hiv = 0u;
+      if (!checked_mul_u64(static_cast<uint64_t>(std::max(0, sm.full_lo_layers)), static_cast<uint64_t>(n_full), tmp_unused) ||
+          !checked_mul_u64(tmp_unused, sm.full_lo_k_rb, out_fk) ||
+          !checked_mul_u64(tmp_unused, sm.full_lo_v_rb, out_fv)) {
+        if (!send_err(sid, "GetSnapshot full_lo size overflow")) return false;
+        continue;
+      }
+      if (!checked_mul_u64(static_cast<uint64_t>(std::max(0, sm.full_hi_layers)), static_cast<uint64_t>(n_full), tmp_unused) ||
+          !checked_mul_u64(tmp_unused, sm.full_hi_k_rb, out_hik) ||
+          !checked_mul_u64(tmp_unused, sm.full_hi_v_rb, out_hiv)) {
+        if (!send_err(sid, "GetSnapshot full_hi size overflow")) return false;
+        continue;
+      }
+      out_m.full_k_bytes = out_fk;
+      out_m.full_v_bytes = out_fv;
+      out_m.full_hi_k_bytes = out_hik;
+      out_m.full_hi_v_bytes = out_hiv;
       if (!req.want_rings) {
         out_m.swa_k_bytes = out_m.swa_v_bytes = 0u;
       }
@@ -2728,6 +3642,16 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
         out_m.has_turn_mark = 0u;
         out_m.mark_swa_k_bytes = out_m.mark_swa_v_bytes = out_m.mark_df_k_bytes = out_m.mark_df_v_bytes = 0u;
       }
+      if (snap->tokens.size() != static_cast<size_t>(std::max(0, sm.n_tokens)) ||
+          snap->full_k.size() < out_m.full_k_bytes || snap->full_v.size() < out_m.full_v_bytes ||
+          snap->full_hi_k.size() < out_m.full_hi_k_bytes || snap->full_hi_v.size() < out_m.full_hi_v_bytes ||
+          snap->swa_k.size() < out_m.swa_k_bytes || snap->swa_v.size() < out_m.swa_v_bytes ||
+          snap->df_k.size() < out_m.df_k_bytes || snap->df_v.size() < out_m.df_v_bytes ||
+          snap->mark_swa_k.size() < out_m.mark_swa_k_bytes || snap->mark_swa_v.size() < out_m.mark_swa_v_bytes ||
+          snap->mark_df_k.size() < out_m.mark_df_k_bytes || snap->mark_df_v.size() < out_m.mark_df_v_bytes) {
+        if (!send_err(sid, "GetSnapshot backing buffer invariant violation")) return false;
+        continue;
+      }
 
       // Build scatter-gather spans (slicing each layer's [0..n_full) rows cleanly when n_full < sm.full_tokens!)
       std::vector<FerryConstSpan> parts;
@@ -2735,31 +3659,37 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
       parts.push_back({&out_m, sizeof(out_m)});
       parts.push_back({snap->tokens.data(), snap->tokens.size() * sizeof(int32_t)});
 
-      auto push_full_2d = [&](const std::vector<uint8_t>& buf, int32_t layers, uint32_t rb) {
-        if (layers <= 0 || n_full <= 0 || rb == 0u || buf.empty()) return;
+      auto push_full_2d = [&](const std::vector<uint8_t>& buf, int32_t layers, uint32_t rb, uint64_t expected_bytes) -> bool {
+        if (expected_bytes == 0u) return true;
+        if (layers <= 0 || n_full <= 0 || rb == 0u) return false;
+        const size_t src_st = static_cast<size_t>(sm.full_tokens) * rb;
+        const size_t dst_st = static_cast<size_t>(n_full) * rb;
+        if (buf.size() < static_cast<size_t>(layers) * src_st) return false;
         if (n_full == sm.full_tokens) {
-          parts.push_back({buf.data(), buf.size()});
+          parts.push_back({buf.data(), static_cast<size_t>(expected_bytes)});
         } else {
-          const size_t src_st = static_cast<size_t>(sm.full_tokens) * rb;
-          const size_t dst_st = static_cast<size_t>(n_full) * rb;
           for (int32_t l = 0; l < layers; ++l) {
             parts.push_back({buf.data() + static_cast<size_t>(l) * src_st, dst_st});
           }
         }
+        return true;
       };
-      push_full_2d(snap->full_k, sm.full_lo_layers, sm.full_lo_k_rb);
-      push_full_2d(snap->full_v, sm.full_lo_layers, sm.full_lo_v_rb);
-      push_full_2d(snap->full_hi_k, sm.full_hi_layers, sm.full_hi_k_rb);
-      push_full_2d(snap->full_hi_v, sm.full_hi_layers, sm.full_hi_v_rb);
+      if (!push_full_2d(snap->full_k, sm.full_lo_layers, sm.full_lo_k_rb, out_m.full_k_bytes) ||
+          !push_full_2d(snap->full_v, sm.full_lo_layers, sm.full_lo_v_rb, out_m.full_v_bytes) ||
+          !push_full_2d(snap->full_hi_k, sm.full_hi_layers, sm.full_hi_k_rb, out_m.full_hi_k_bytes) ||
+          !push_full_2d(snap->full_hi_v, sm.full_hi_layers, sm.full_hi_v_rb, out_m.full_hi_v_bytes)) {
+        if (!send_err(sid, "GetSnapshot 2D backing slab shorter than metadata")) return false;
+        continue;
+      }
 
-      if (out_m.swa_k_bytes > 0u) parts.push_back({snap->swa_k.data(), snap->swa_k.size()});
-      if (out_m.swa_v_bytes > 0u) parts.push_back({snap->swa_v.data(), snap->swa_v.size()});
-      if (out_m.df_k_bytes > 0u) parts.push_back({snap->df_k.data(), snap->df_k.size()});
-      if (out_m.df_v_bytes > 0u) parts.push_back({snap->df_v.data(), snap->df_v.size()});
-      if (out_m.mark_swa_k_bytes > 0u) parts.push_back({snap->mark_swa_k.data(), snap->mark_swa_k.size()});
-      if (out_m.mark_swa_v_bytes > 0u) parts.push_back({snap->mark_swa_v.data(), snap->mark_swa_v.size()});
-      if (out_m.mark_df_k_bytes > 0u) parts.push_back({snap->mark_df_k.data(), snap->mark_df_k.size()});
-      if (out_m.mark_df_v_bytes > 0u) parts.push_back({snap->mark_df_v.data(), snap->mark_df_v.size()});
+      if (out_m.swa_k_bytes > 0u) parts.push_back({snap->swa_k.data(), static_cast<size_t>(out_m.swa_k_bytes)});
+      if (out_m.swa_v_bytes > 0u) parts.push_back({snap->swa_v.data(), static_cast<size_t>(out_m.swa_v_bytes)});
+      if (out_m.df_k_bytes > 0u) parts.push_back({snap->df_k.data(), static_cast<size_t>(out_m.df_k_bytes)});
+      if (out_m.df_v_bytes > 0u) parts.push_back({snap->df_v.data(), static_cast<size_t>(out_m.df_v_bytes)});
+      if (out_m.mark_swa_k_bytes > 0u) parts.push_back({snap->mark_swa_k.data(), static_cast<size_t>(out_m.mark_swa_k_bytes)});
+      if (out_m.mark_swa_v_bytes > 0u) parts.push_back({snap->mark_swa_v.data(), static_cast<size_t>(out_m.mark_swa_v_bytes)});
+      if (out_m.mark_df_k_bytes > 0u) parts.push_back({snap->mark_df_k.data(), static_cast<size_t>(out_m.mark_df_k_bytes)});
+      if (out_m.mark_df_v_bytes > 0u) parts.push_back({snap->mark_df_v.data(), static_cast<size_t>(out_m.mark_df_v_bytes)});
 
       uint64_t tx = 0;
       if (!ferry_send_message(fd, FerryPrio::P1_VaultBulk, FerryOp::GetSnapshotResp, sid, parts, err, &tx)) return false;
@@ -2819,95 +3749,64 @@ inline bool handle_ferry_hub_connection_loop(int fd, MuseFerryVaultEngine& vault
   }
 }
 
+inline bool handle_ferry_hub_connection_loop(
+    int fd, MuseFerryVaultEngine& vault, std::string_view auth_key = {}) noexcept {
+  try {
+    return handle_ferry_hub_connection_loop_impl(fd, vault, auth_key);
+  } catch (...) {
+    return false;
+  }
+}
+
+struct FerryHubServerConfig {
+  std::string auth_key;
+  std::vector<std::string> allow_peers;
+};
+
 class MuseFerryHubServer {
  public:
   explicit MuseFerryHubServer(MuseFerryVaultEngine& vault) : vault_(vault) {}
   ~MuseFerryHubServer() { stop(); }
 
+  void set_auth_key(std::string auth_key) { default_cfg_.auth_key = std::move(auth_key); }
+  void set_allow_peers(std::vector<std::string> peers) { default_cfg_.allow_peers = std::move(peers); }
+
   [[nodiscard]] bool start(std::string_view bind_host, uint16_t port, std::string& err) {
+    return start(bind_host, port, default_cfg_, err);
+  }
+
+  [[nodiscard]] bool start(
+      std::string_view bind_host, uint16_t port, const FerryHubServerConfig& cfg, std::string& err) {
     stop();
-    if (bind_host.starts_with("unix://")) {
-      const std::string upath(bind_host.substr(7));
-      sockaddr_un sun{};
-      sun.sun_family = AF_UNIX;
-      if (upath.empty() || upath.size() >= sizeof(sun.sun_path)) {
-        err = "invalid unix:// bind path";
-        return false;
-      }
-      (void)::unlink(upath.c_str());
-      std::memcpy(sun.sun_path, upath.data(), upath.size());
-      int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-      if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&sun), sizeof(sun)) != 0 || ::listen(fd, 128) != 0) {
-        err = std::string("failed to bind/listen on ") + std::string(bind_host);
-        if (fd >= 0) ::close(fd);
-        return false;
-      }
-      unix_path_ = upath;
-      bound_port_ = 0;
-      listen_fd_ = fd;
-      stop_.store(false, std::memory_order_release);
-      accept_thread_ = std::thread([this]() { accept_loop(); });
-      return true;
-    }
+    const bool loopback_only = ferry_is_loopback_bind_list(bind_host);
 
-    const std::string port_s = std::to_string(port);
-    std::string host_buf(bind_host);
-    if (!host_buf.empty() && host_buf.front() == '[' && host_buf.back() == ']') {
-      host_buf = host_buf.substr(1, host_buf.size() - 2);
-    }
-    const bool dual_stack_wildcard = (host_buf.empty() || host_buf == "*");
-    const char* host_c = dual_stack_wildcard ? nullptr : host_buf.c_str();
-
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_PASSIVE;
-
-    addrinfo* res = nullptr;
-    const int gai = ::getaddrinfo(host_c, port_s.c_str(), &hints, &res);
-    if (gai != 0 || res == nullptr) {
-      err = std::string("getaddrinfo bind failed: ") + ::gai_strerror(gai);
+    FerryIpAllowlist allowlist;
+    if (!cfg.allow_peers.empty()) {
+      if (!allowlist.add_from_strings(cfg.allow_peers, err)) return false;
+    } else if (loopback_only) {
+      allowlist.add_loopback_defaults();
+    } else {
+      err = "non-loopback Ferry Hub bind requires explicit --allow-peer allowlist";
       return false;
     }
 
-    int lfd = -1;
-    // Prefer AF_INET6 with IPV6_V6ONLY=0 on wildcard binds so USB4 IPv6 link-local and IPv4 both work.
-    for (int pass = 0; pass < 2 && lfd < 0; ++pass) {
-      for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-        if (dual_stack_wildcard && pass == 0 && ai->ai_family != AF_INET6) continue;
-        if (dual_stack_wildcard && pass == 1 && ai->ai_family == AF_INET6) continue;
-        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        int one = 1;
-        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (ai->ai_family == AF_INET6) {
-          int zero = 0;
-          (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
-        }
-        if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 128) == 0) {
-          lfd = fd;
-          sockaddr_storage ss{};
-          socklen_t slen = sizeof(ss);
-          if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0) {
-            if (ss.ss_family == AF_INET) {
-              bound_port_ = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
-            } else if (ss.ss_family == AF_INET6) {
-              bound_port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
-            }
-          }
-          break;
-        }
-        ::close(fd);
-      }
-    }
-    ::freeaddrinfo(res);
-    if (lfd < 0) {
-      err = std::string("failed to bind/listen on ") + std::string(bind_host) + ":" + port_s;
+    if (!loopback_only && cfg.auth_key.empty()) {
+      err = "non-loopback Ferry Hub bind requires --ferry-auth-key or --ferry-auth-key-file";
       return false;
     }
 
-    listen_fd_ = lfd;
+    std::vector<int> fds;
+    uint16_t bport = 0;
+    std::string upath;
+    if (!ferry_bind_listen_sockets(bind_host, port, 128, fds, bport, upath, err)) {
+      return false;
+    }
+
+    auth_key_ = cfg.auth_key;
+    allowlist_ = std::move(allowlist);
+    listen_fds_ = std::move(fds);
+    bound_port_ = bport;
+    unix_path_ = std::move(upath);
     stop_.store(false, std::memory_order_release);
     accept_thread_ = std::thread([this]() { accept_loop(); });
     return true;
@@ -2915,10 +3814,13 @@ class MuseFerryHubServer {
 
   void stop() noexcept {
     stop_.store(true, std::memory_order_release);
-    if (listen_fd_ >= 0) {
-      ::shutdown(listen_fd_, SHUT_RDWR);
-      ferry_close_fd(listen_fd_);
+    for (int lfd : listen_fds_) {
+      if (lfd >= 0) {
+        ::shutdown(lfd, SHUT_RDWR);
+        ferry_close_fd(lfd);
+      }
     }
+    listen_fds_.clear();
     if (!unix_path_.empty()) {
       (void)::unlink(unix_path_.c_str());
       unix_path_.clear();
@@ -2942,12 +3844,23 @@ class MuseFerryHubServer {
 
   void attach_client_fd(int cfd) {
     if (cfd < 0) return;
+    spawn_client_thread(cfd);
+  }
+
+  [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
+  [[nodiscard]] uint32_t active_connections() const noexcept {
+    return active_conns_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void spawn_client_thread(int cfd) {
     ferry_configure_socket(cfd, /*bulk_lane=*/true, /*timeout_ms=*/0);
     active_conns_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(conn_mu_);
     client_fds_.push_back(cfd);
-    client_threads_.emplace_back([this, cfd]() {
-      (void)handle_ferry_hub_connection_loop(cfd, vault_);
+    const std::string auth_copy = auth_key_;
+    client_threads_.emplace_back([this, cfd, auth_copy]() {
+      (void)handle_ferry_hub_connection_loop(cfd, vault_, auth_copy);
       {
         std::lock_guard<std::mutex> clk(conn_mu_);
         auto it = std::find(client_fds_.begin(), client_fds_.end(), cfd);
@@ -2958,44 +3871,44 @@ class MuseFerryHubServer {
     });
   }
 
-  [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
-  [[nodiscard]] uint32_t active_connections() const noexcept {
-    return active_conns_.load(std::memory_order_relaxed);
-  }
-
- private:
   void accept_loop() {
+    auto last_prune = std::chrono::steady_clock::now();
+    std::vector<pollfd> pfds;
+    pfds.reserve(listen_fds_.size());
     while (!stop_.load(std::memory_order_acquire)) {
-      pollfd pfd{};
-      pfd.fd = listen_fd_;
-      pfd.events = POLLIN;
-      const int pr = ::poll(&pfd, 1, 250);
+      pfds.clear();
+      for (int lfd : listen_fds_) {
+        if (lfd >= 0) pfds.push_back(pollfd{lfd, POLLIN, 0});
+      }
+      if (pfds.empty()) break;
+      const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 250);
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_prune >= std::chrono::seconds(1)) {
+        vault_.prune_expired();
+        last_prune = now;
+      }
       if (pr <= 0) continue;
 
-      sockaddr_storage ss{};
-      socklen_t slen = sizeof(ss);
-      int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&ss), &slen);
-      if (cfd < 0) continue;
-
-      ferry_configure_socket(cfd, /*bulk_lane=*/true, /*timeout_ms=*/0);
-      active_conns_.fetch_add(1, std::memory_order_relaxed);
-      std::lock_guard<std::mutex> lk(conn_mu_);
-      client_fds_.push_back(cfd);
-      client_threads_.emplace_back([this, cfd]() {
-        (void)handle_ferry_hub_connection_loop(cfd, vault_);
-        {
-          std::lock_guard<std::mutex> clk(conn_mu_);
-          auto it = std::find(client_fds_.begin(), client_fds_.end(), cfd);
-          if (it != client_fds_.end()) client_fds_.erase(it);
+      for (const auto& pfd : pfds) {
+        if ((pfd.revents & POLLIN) == 0) continue;
+        sockaddr_storage ss{};
+        socklen_t slen = sizeof(ss);
+        int cfd = ::accept(pfd.fd, reinterpret_cast<sockaddr*>(&ss), &slen);
+        if (cfd < 0) continue;
+        if (!allowlist_.allows_sockaddr(ss)) {
+          ::close(cfd);
+          continue;
         }
-        ::close(cfd);
-        active_conns_.fetch_sub(1, std::memory_order_relaxed);
-      });
+        spawn_client_thread(cfd);
+      }
     }
   }
 
   MuseFerryVaultEngine& vault_;
-  int listen_fd_ = -1;
+  FerryHubServerConfig default_cfg_{};
+  std::string auth_key_;
+  FerryIpAllowlist allowlist_;
+  std::vector<int> listen_fds_;
   uint16_t bound_port_ = 0;
   std::string unix_path_;
   std::atomic<bool> stop_{false};

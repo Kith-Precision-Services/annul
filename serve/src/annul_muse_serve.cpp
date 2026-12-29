@@ -205,7 +205,9 @@ struct CliOptions {
   int32_t kv_standby_from_pct{kps::keel::muse_kv::kStandbyFromPct};
   int32_t kv_standby_ram_mib{0};
   std::string ferry_vault_endpoint;
-  std::string ferry_tenant_salt{"annul-ferry-v1"};
+  std::string ferry_tenant_salt;
+  bool ferry_tenant_salt_set{false};
+  std::string ferry_auth_key;
   int32_t ferry_split_kv_min_tok{0};
   int32_t ferry_split_kv_tail_tok{2048};
   int32_t prefill_sparse_pages{0};
@@ -341,7 +343,9 @@ void print_usage(const char* argv0) {
       << "  --kv-standby-ram-mib <N> Most host memory for those pages; the oldest make way (default: 0 = three eighths).\n"
       << "                         An eighth of the host, or --min-free-ram-mib if more, always stays free\n"
       << "  --ferry-vault <ep>     Connect to Annul Ferry USB4/TCP Hub (host:port or [ipv6%iface]:port) for L2 BlendQ KV Vault\n"
-      << "  --ferry-tenant-salt <s> HMAC-SHA256 tenant isolation salt for Annul Ferry (default: annul-ferry-v1)\n"
+      << "  --ferry-tenant-salt <s> HMAC-SHA256 tenant isolation salt for Annul Ferry (required with --ferry-vault)\n"
+      << "  --ferry-auth-key <k>   HMAC-SHA256 peer auth key for Annul Ferry Hub (required for non-loopback --ferry-vault)\n"
+      << "  --ferry-auth-key-file <p> Read HMAC-SHA256 peer auth key for Annul Ferry Hub from file\n"
       << "  --ferry-split-kv-min-tok <N> Mount frozen [0, T_cut) of 13 NoPE full layers on Ferry Hub once pos >= N (0=off)\n"
       << "  --ferry-split-kv-tail-tok <N> Local full-KV tail tokens retained on spoke under Ferry Split-KV (default: 2048)\n"
       << "  --prefill-sparse-pages <K> Opt-in NoPE 64-tok page-centroid top-K sparse full-attn prefill (default: 0 = dense)\n"
@@ -931,6 +935,17 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.ferry_vault_endpoint = std::string(need_val(arg));
     } else if (arg == "--ferry-tenant-salt") {
       opts.ferry_tenant_salt = std::string(need_val(arg));
+      opts.ferry_tenant_salt_set = true;
+    } else if (arg == "--ferry-auth-key") {
+      opts.ferry_auth_key = std::string(need_val(arg));
+      if (opts.ferry_auth_key.empty()) {
+        err = "--ferry-auth-key cannot be empty";
+        return false;
+      }
+    } else if (arg == "--ferry-auth-key-file") {
+      if (!kps::keel::muse_ferry::ferry_read_auth_key_file(need_val(arg), opts.ferry_auth_key, err)) {
+        return false;
+      }
     } else if (arg == "--ferry-split-kv-min-tok") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 0 || n > 1048576) {
@@ -1043,6 +1058,20 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     // Bench must measure the loop the way it is served, with 0.05.
     // An explicit --loop-exit-eps (even 0) still wins, and serving is unchanged.
     opts.loop_exit_eps = 0.05;
+  }
+  if (!opts.ferry_vault_endpoint.empty()) {
+    if (!opts.ferry_tenant_salt_set || opts.ferry_tenant_salt.empty() ||
+        opts.ferry_tenant_salt == "annul-ferry-v1") {
+      err = "--ferry-vault requires an explicit non-default --ferry-tenant-salt";
+      return false;
+    }
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+    if (!kps::keel::muse_ferry::ferry_is_loopback_endpoint(opts.ferry_vault_endpoint) &&
+        opts.ferry_auth_key.empty()) {
+      err = "non-loopback --ferry-vault requires --ferry-auth-key or --ferry-auth-key-file";
+      return false;
+    }
+#endif
   }
   if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
   return true;
@@ -1712,19 +1741,30 @@ class MuseStreamChannelParser {
   void offer(const MuseToolSchemas& tools) { tools_ = &tools; }
 
   Delta feed(std::string_view chunk) {
+    const bool was_self = (state_ == State::Body && recipient_ == "self");
     Delta out{};
     buf_.append(chunk.data(), chunk.size());
     process(out, /*eof=*/false);
+    const bool now_self = (state_ == State::Body && recipient_ == "self");
+    if ((!chunk.empty() && was_self && now_self) || (!was_self && !out.reasoning.empty())) {
+      ++reasoning_tokens_;
+    }
     return out;
   }
 
   // `cut`: the token limit ended the answer.
   Delta finish(bool cut = false) {
+    const bool was_self = (state_ == State::Body && recipient_ == "self");
     cut_ = cut;
     Delta out{};
     process(out, /*eof=*/true);
+    if (!was_self && !out.reasoning.empty()) {
+      ++reasoning_tokens_;
+    }
     return out;
   }
+
+  [[nodiscard]] int32_t reasoning_tokens() const noexcept { return reasoning_tokens_; }
 
  private:
   enum class State { Header, Body };
@@ -1735,6 +1775,7 @@ class MuseStreamChannelParser {
   inline static const MuseToolSchemas kNoTools{};
   const MuseToolSchemas* tools_ = &kNoTools;
   bool cut_ = false;
+  int32_t reasoning_tokens_ = 0;
 
   void emit_body(std::string_view as_written, Delta& out) {
     const std::string text = her_words(as_written);
@@ -1852,6 +1893,7 @@ struct ParsedChatRequest {
   SamplingConfig sampling{};
   bool stream = false;
   bool include_usage = false;
+  bool exclude_reasoning = false;
   bool parallel_tool_calls = true;
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
@@ -3750,13 +3792,25 @@ ParsedChatRequest parse_openai_chat_request(
     if (v.starts_with('"')) return kps::serve::native_json_wire::string(v);
     return v.find_first_not_of("0123456789") == std::string_view::npos ? std::string(v) : std::string();
   };
+  const auto norm_effort = [](std::string e) {
+    return (e == "none" || e == "minimal") ? std::string("low") : e;
+  };
   if (auto it = root.find("reasoning_effort"); it != root.end() && it->second != "null") {
-    req.effort = effort_said(it->second);
+    req.effort = norm_effort(effort_said(it->second));
+  }
+  if (auto it = root.find("reasoning"); it != root.end() && it->second != "null") {
+    auto robj = kps::serve::native_json_wire::object(it->second);
+    if (auto ex = robj.find("exclude"); ex != robj.end() && ex->second != "null") {
+      req.exclude_reasoning = parse_json_bool(ex->second, "reasoning.exclude");
+    }
+    if (auto ef = robj.find("effort"); ef != robj.end() && ef->second != "null") {
+      req.effort = norm_effort(effort_said(ef->second));
+    }
   }
   if (auto it = root.find("chat_template_kwargs"); it != root.end() && it->second != "null") {
     auto kw = kps::serve::native_json_wire::object(it->second);
     if (auto re = kw.find("reasoning_effort"); re != kw.end() && re->second != "null") {
-      req.effort = effort_said(re->second);
+      req.effort = norm_effort(effort_said(re->second));
     }
     if (auto f = kw.find("frame"); f != kw.end() && f->second != "null") {
       const auto frame = kps::serve::muse_frame_named(kps::serve::native_json_wire::string(f->second));
@@ -4257,8 +4311,9 @@ void format_muse_sse_delta_events(
     int32_t& tool_idx,
     bool& role_sent,
     bool& had_tool_call,
-    std::vector<std::string>& out_events) {
-  if (!d.reasoning.empty()) {
+    std::vector<std::string>& out_events,
+    bool exclude_reasoning = false) {
+  if (!d.reasoning.empty() && !exclude_reasoning) {
     std::ostringstream oss;
     oss << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
         << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"delta\":{";
@@ -4298,7 +4353,9 @@ std::string format_muse_chat_completion_json(
     const std::string& finish_reason,
     size_t prompt_tok_count,
     size_t gen_tok_count,
-    int32_t cached_toks) {
+    int32_t cached_toks,
+    size_t reasoning_tok_count = 0,
+    bool exclude_reasoning = false) {
   std::ostringstream oss;
   oss << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"model\":\""
       << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",";
@@ -4307,7 +4364,7 @@ std::string format_muse_chat_completion_json(
   } else {
     oss << "\"content\":\"" << json_escape(parsed.content) << "\"";
   }
-  if (!parsed.reasoning.empty()) {
+  if (!parsed.reasoning.empty() && !exclude_reasoning) {
     oss << ",\"reasoning_content\":\"" << json_escape(parsed.reasoning) << "\"";
   }
   if (!parsed.tool_calls.empty()) {
@@ -4322,7 +4379,8 @@ std::string format_muse_chat_completion_json(
   oss << "},\"finish_reason\":\"" << finish_reason << "\"}],\"usage\":{\"prompt_tokens\":"
       << prompt_tok_count << ",\"completion_tokens\":" << gen_tok_count
       << ",\"total_tokens\":" << (prompt_tok_count + gen_tok_count)
-      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}}}";
+      << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}"
+      << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << std::min(reasoning_tok_count, gen_tok_count) << "}}}";
   return oss.str();
 }
 
@@ -5038,7 +5096,8 @@ class MuseScheduler {
                       std::vector<std::string>& out_events) {
     format_muse_sse_delta_events(
         job.comp_id, job.req_seq, opts_.alias, d,
-        job.tool_idx, job.role_sent, job.had_tool_call, out_events);
+        job.tool_idx, job.role_sent, job.had_tool_call, out_events,
+        job.req.exclude_reasoning);
   }
 
   void release_slot(int32_t sid) {
@@ -5093,7 +5152,9 @@ class MuseScheduler {
       oss << ",\"usage\":{\"prompt_tokens\":" << job.ptoks.size()
           << ",\"completion_tokens\":" << final_n_gen
           << ",\"total_tokens\":" << (job.ptoks.size() + static_cast<size_t>(final_n_gen))
-          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job.cached_toks << "}}";
+          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << job.cached_toks << "}"
+          << ",\"completion_tokens_details\":{\"reasoning_tokens\":"
+          << std::clamp<int32_t>(job.parser.reasoning_tokens(), 0, std::max<int32_t>(0, final_n_gen)) << "}}";
     }
     oss << "}\n\ndata: [DONE]\n\n";
     events.push_back(oss.str());
@@ -10723,6 +10784,7 @@ int main(int argc, char** argv) {
   init_opts.kv_standby_ram_mib = opts.kv_standby_ram_mib;
   init_opts.ferry_vault_endpoint = opts.ferry_vault_endpoint;
   init_opts.ferry_tenant_salt = opts.ferry_tenant_salt;
+  init_opts.ferry_auth_key = opts.ferry_auth_key;
   init_opts.ferry_split_kv_min_tok = opts.ferry_split_kv_min_tok;
   init_opts.ferry_split_kv_tail_tok = opts.ferry_split_kv_tail_tok;
   init_opts.prefill_sparse_pages = opts.prefill_sparse_pages;
@@ -11422,11 +11484,15 @@ int main(int argc, char** argv) {
         if (check_stop_hit(parsed.content, job->req.stop_seqs)) finish_reason = "stop";
       }
       finish_reason = finish_of(!parsed.tool_calls.empty(), finish_reason);
+      const size_t reasoning_toks = parsed.reasoning.empty()
+          ? 0u
+          : kps::keel::tokenize(tok, parsed.reasoning, /*add_special=*/false, /*parse_special=*/false).size();
 
       res.http_status = 200;
       res.body = format_muse_chat_completion_json(
           comp_id, req_seq, opts.alias, parsed, finish_reason,
-          job->ptoks.size(), job->gen_ids.size(), job->cached_toks);
+          job->ptoks.size(), job->gen_ids.size(), job->cached_toks,
+          reasoning_toks, job->req.exclude_reasoning);
       return res;
     });
 

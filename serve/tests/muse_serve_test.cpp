@@ -115,6 +115,212 @@ void test_the_fields_are_read_from_the_body() {
   std::printf("[PASS] scope_key, cache_prompt and cache_ttl_s are read from the body, and refused when they are neither\n");
 }
 
+void test_reasoning_request_and_response_formatting() {
+  const auto said = [](const std::string& fields) {
+    return parse_openai_chat_request(with(body("S", {"hi"}), fields), CliOptions{});
+  };
+  const auto r_ex = said(R"("reasoning":{"exclude":true,"effort":"low"})");
+  assert(r_ex.exclude_reasoning && r_ex.effort == "low");
+  const auto r_min = said(R"("reasoning":{"exclude":false,"effort":"minimal"})");
+  assert(!r_min.exclude_reasoning && r_min.effort == "low");
+  const auto r_none = said(R"("reasoning":{"effort":"none"})");
+  assert(!r_none.exclude_reasoning && r_none.effort == "low");
+  assert(said(R"("reasoning_effort":"none")").effort == "low");
+  assert(said(R"("reasoning_effort":"minimal")").effort == "low");
+  assert(said(R"("chat_template_kwargs":{"reasoning_effort":"none"})").effort == "low");
+  assert(said(R"("chat_template_kwargs":{"reasoning_effort":"minimal"})").effort == "low");
+  for (const char* bad : {
+           R"("reasoning":"bad")",
+           R"("reasoning":{"exclude":"true"})",
+           R"("reasoning":{"effort":"bogus"})",
+           R"("reasoning":{"effort":true})",
+       }) {
+    bool refused = false;
+    try {
+      (void)said(bad);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    assert(refused);
+  }
+
+  MuseParsedOutput parsed{};
+  parsed.reasoning = "thinking carefully";
+  parsed.content = "final answer";
+  const std::string j_inc = format_muse_chat_completion_json(
+      "chatcmpl-1", 1, "muse-openrouter", parsed, "stop", 10, 12, 4, 7, /*exclude_reasoning=*/false);
+  assert(j_inc.find(R"("reasoning_content":"thinking carefully")") != std::string::npos);
+  assert(j_inc.find(R"("completion_tokens_details":{"reasoning_tokens":7})") != std::string::npos);
+
+  const std::string j_exc = format_muse_chat_completion_json(
+      "chatcmpl-2", 2, "muse-openrouter", parsed, "stop", 10, 12, 4, 7, /*exclude_reasoning=*/true);
+  assert(j_exc.find("reasoning_content") == std::string::npos);
+  assert(j_exc.find(R"("content":"final answer")") != std::string::npos);
+  assert(j_exc.find(R"("completion_tokens_details":{"reasoning_tokens":7})") != std::string::npos);
+
+  const std::string j_clamp = format_muse_chat_completion_json(
+      "chatcmpl-3", 3, "muse-openrouter", parsed, "stop", 10, 5, 0, 20, /*exclude_reasoning=*/true);
+  assert(j_clamp.find(R"("completion_tokens_details":{"reasoning_tokens":5})") != std::string::npos);
+
+  // SSE delta suppression when exclude_reasoning == true, while keeping content, tool_calls, and reasoning_tokens count.
+  const std::string raw =
+      "<|start|>assistant to=self<|message|>step one and two<|eom|>"
+      "<|start|>assistant to=user<|message|>ok<|eom|>"
+      "<|start|>assistant to=calc<|message|>{\"a\":1}<|eom|>";
+  {
+    MuseStreamChannelParser sp;
+    std::vector<std::string> ev_exc;
+    int32_t tool_idx = 0;
+    bool role_sent = false;
+    bool had_tool = false;
+    for (size_t i = 0; i < raw.size(); i += 3) {
+      format_muse_sse_delta_events(
+          "chatcmpl-sse-exc", 10, "muse-openrouter",
+          sp.feed(std::string_view(raw).substr(i, std::min<size_t>(3, raw.size() - i))),
+          tool_idx, role_sent, had_tool, ev_exc, /*exclude_reasoning=*/true);
+    }
+    format_muse_sse_delta_events(
+        "chatcmpl-sse-exc", 10, "muse-openrouter", sp.finish(),
+        tool_idx, role_sent, had_tool, ev_exc, /*exclude_reasoning=*/true);
+    assert(sp.reasoning_tokens() > 0);
+    assert(role_sent && had_tool);
+    std::string joined;
+    for (const auto& ev : ev_exc) joined += ev;
+    assert(joined.find("reasoning_content") == std::string::npos);
+    assert(joined.find(R"("role":"assistant")") != std::string::npos);
+    assert(joined.find(R"("content":"")") == std::string::npos);
+    assert(joined.find(R"("content":"o")") != std::string::npos);
+    assert(joined.find(R"("content":"k")") != std::string::npos);
+    assert(joined.find(R"("tool_calls":[)") != std::string::npos);
+  }
+  {
+    MuseStreamChannelParser sp;
+    std::vector<std::string> ev_inc;
+    int32_t tool_idx = 0;
+    bool role_sent = false;
+    bool had_tool = false;
+    format_muse_sse_delta_events(
+        "chatcmpl-sse-inc", 11, "muse-openrouter", sp.feed(raw),
+        tool_idx, role_sent, had_tool, ev_inc, /*exclude_reasoning=*/false);
+    format_muse_sse_delta_events(
+        "chatcmpl-sse-inc", 11, "muse-openrouter", sp.finish(),
+        tool_idx, role_sent, had_tool, ev_inc, /*exclude_reasoning=*/false);
+    assert(sp.reasoning_tokens() >= 1);
+    std::string joined;
+    for (const auto& ev : ev_inc) joined += ev;
+    assert(joined.find(R"("reasoning_content":"step one and two")") != std::string::npos);
+  }
+  // Short token-by-token thought fully buffered inside kGuard=7u must still count exact tokens.
+  {
+    MuseStreamChannelParser sp;
+    (void)sp.feed("<|start|>assistant to=self<|message|>");
+    (void)sp.feed("4");
+    (void)sp.feed(" + ");
+    (void)sp.feed("4");
+    const auto tail = sp.feed("<|eom|>");
+    assert(tail.reasoning == "4 + 4");
+    (void)sp.finish();
+    assert(sp.reasoning_tokens() == 3);
+  }
+  std::printf("[PASS] reasoning.exclude, reasoning.effort, and completion_tokens_details.reasoning_tokens\n");
+}
+
+void test_ferry_weight_identity_signature() {
+  namespace fs = std::filesystem;
+  using E = kps::keel::MuseGlimmerEngine;
+
+  const fs::path tmp_root = fs::temp_directory_path() / "annul_ferry_weight_sig_test";
+  std::error_code ec;
+  fs::remove_all(tmp_root, ec);
+  const fs::path dir_a = tmp_root / "host_a" / "weights";
+  const fs::path dir_b = tmp_root / "host_b" / "nested" / "weights";
+  fs::create_directories(dir_a, ec);
+  fs::create_directories(dir_b, ec);
+
+  auto write_blob = [](const fs::path& p, std::string_view prefix, size_t size) {
+    std::ofstream ofs(p, std::ios::binary);
+    std::vector<uint8_t> data(size, 0x5Au);
+    std::memcpy(data.data(), prefix.data(), std::min(prefix.size(), size));
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    assert(ofs.good());
+  };
+
+  const fs::path gguf_a = dir_a / "model.mixa.gguf";
+  const fs::path gguf_b = dir_b / "model.mixa.gguf";
+  const fs::path gguf_other = dir_a / "model_alt.mixa.gguf";
+  const fs::path loop_a = dir_a / "loop-v2.gguf";
+  const fs::path loop_b = dir_b / "loop-v2.gguf";
+  write_blob(gguf_a, "GGUF-CROWN-V2", 70000u);
+  write_blob(gguf_b, "GGUF-CROWN-V2", 70000u);
+  write_blob(gguf_other, "GGUF-STOCK-V1", 70000u);
+  write_blob(loop_a, "LOOP-V2-SIDECAR", 4096u);
+  write_blob(loop_b, "LOOP-V2-SIDECAR", 4096u);
+
+  auto sig_for = [](const kps::keel::MuseInitOptions& o) {
+    E eng;
+    std::string err;
+    assert(eng.init(o, err));
+    return eng.ferry_arch_geom_sig();
+  };
+
+  kps::keel::MuseInitOptions opts_a{};
+  opts_a.mixa_gguf_path = gguf_a.string();
+  opts_a.loop_sidecar_path = loop_a.string();
+  opts_a.weight_mode = kps::keel::MuseWeightMode::MixA;
+  opts_a.loop_passes = 3;
+  opts_a.loop_min_passes = 2;
+  opts_a.loop_exit_eps = 0.05f;
+
+  kps::keel::MuseInitOptions opts_b = opts_a;
+  opts_b.mixa_gguf_path = gguf_b.string();
+  opts_b.loop_sidecar_path = loop_b.string();
+
+  const uint64_t sig_a = sig_for(opts_a);
+  const uint64_t sig_b = sig_for(opts_b);
+  assert(sig_a == sig_b);  // Identical GGUF + loop contents across different host dirs MUST match
+
+  kps::keel::MuseInitOptions opts_diff_gguf = opts_a;
+  opts_diff_gguf.mixa_gguf_path = gguf_other.string();
+  assert(sig_for(opts_diff_gguf) != sig_a);
+
+  kps::keel::MuseInitOptions opts_diff_loop_passes = opts_a;
+  opts_diff_loop_passes.loop_passes = 4;
+  assert(sig_for(opts_diff_loop_passes) != sig_a);
+
+  kps::keel::MuseInitOptions opts_diff_eps = opts_a;
+  opts_diff_eps.loop_exit_eps = 0.10f;
+  assert(sig_for(opts_diff_eps) != sig_a);
+
+  kps::keel::MuseInitOptions opts_diff_mode = opts_a;
+  opts_diff_mode.mixa_gguf_path.clear();
+  opts_diff_mode.weight_mode = kps::keel::MuseWeightMode::Had128S4;
+  assert(sig_for(opts_diff_mode) != sig_a);
+
+  // Verify cached signature does not re-read disk after first computation
+  {
+    E cached_eng;
+    std::string err;
+    assert(cached_eng.init(opts_a, err));
+    const uint64_t first = cached_eng.ferry_arch_geom_sig();
+    fs::remove_all(tmp_root, ec);
+    const uint64_t second = cached_eng.ferry_arch_geom_sig();
+    assert(first == second && first == sig_a);
+  }
+  fs::remove_all(tmp_root, ec);
+  std::printf("[PASS] ferry_arch_geom_sig folds weight identity, matches across host dirs, and caches\n");
+
+  // Split-KV backend/elastic-KV layout guard: any non-Metal elastic_kv (AQL/CUDA/ZE) must be skipped cleanly.
+  assert(!E::ferry_split_kv_backend_supported(/*elastic_kv=*/true, /*is_aql=*/true, /*is_metal=*/false, 1u));
+  assert(!E::ferry_split_kv_backend_supported(/*elastic_kv=*/true, /*is_aql=*/true, /*is_metal=*/false, 16u));
+  assert(!E::ferry_split_kv_backend_supported(/*elastic_kv=*/true, /*is_aql=*/false, /*is_metal=*/false, 1u));
+  assert(!E::ferry_split_kv_backend_supported(/*elastic_kv=*/true, /*is_aql=*/false, /*is_metal=*/false, 4u));
+  assert(E::ferry_split_kv_backend_supported(/*elastic_kv=*/false, /*is_aql=*/true, /*is_metal=*/false, 1u));
+  assert(E::ferry_split_kv_backend_supported(/*elastic_kv=*/false, /*is_aql=*/false, /*is_metal=*/false, 1u));
+  assert(E::ferry_split_kv_backend_supported(/*elastic_kv=*/true, /*is_aql=*/false, /*is_metal=*/true, 1u));
+  assert(E::ferry_split_kv_backend_supported(/*elastic_kv=*/true, /*is_aql=*/false, /*is_metal=*/true, 16u));
+  std::printf("[PASS] ferry_split_kv_backend_supported refuses non-Metal elastic KV\n");
+}
+
 void test_the_word_map_keeps_owners_apart() {
   using kps::serve::NgramMapPool;
   const auto hers = NgramMapPool::owner_key("her"), his = NgramMapPool::owner_key("him");
@@ -1110,6 +1316,47 @@ void test_fair_chunked_prefill_policy() {
       assert(!parse("--kv-standby-ram-mib", "-1", o));
     }
 
+    // --ferry-vault requires explicit non-default --ferry-tenant-salt and auth key for non-loopback endpoints.
+    {
+      std::string cli_err;
+      CliOptions o{};
+      const char* no_salt[] = {"annul_muse_serve", "--self-test", "--ferry-vault", "127.0.0.1:28470"};
+      assert(!parse_cli(4, const_cast<char**>(no_salt), o, cli_err));
+
+      CliOptions o_def{};
+      const char* def_salt[] = {
+          "annul_muse_serve", "--self-test", "--ferry-vault", "127.0.0.1:28470",
+          "--ferry-tenant-salt", "annul-ferry-v1"};
+      assert(!parse_cli(6, const_cast<char**>(def_salt), o_def, cli_err));
+
+      CliOptions o_empty{};
+      const char* empty_salt[] = {
+          "annul_muse_serve", "--self-test", "--ferry-vault", "127.0.0.1:28470",
+          "--ferry-tenant-salt", ""};
+      assert(!parse_cli(6, const_cast<char**>(empty_salt), o_empty, cli_err));
+
+      CliOptions o_ok_lo{};
+      const char* ok_lo[] = {
+          "annul_muse_serve", "--self-test", "--ferry-vault", "127.0.0.1:28470",
+          "--ferry-tenant-salt", "unit-test-salt-2026"};
+      assert(parse_cli(6, const_cast<char**>(ok_lo), o_ok_lo, cli_err) &&
+             o_ok_lo.ferry_tenant_salt == "unit-test-salt-2026");
+
+      CliOptions o_rem_no_auth{};
+      const char* rem_no_auth[] = {
+          "annul_muse_serve", "--self-test", "--ferry-vault", "203.0.113.10:28470",
+          "--ferry-tenant-salt", "unit-test-salt-2026"};
+      assert(!parse_cli(6, const_cast<char**>(rem_no_auth), o_rem_no_auth, cli_err));
+
+      CliOptions o_rem_ok{};
+      const char* rem_ok[] = {
+          "annul_muse_serve", "--self-test", "--ferry-vault", "203.0.113.10:28470",
+          "--ferry-tenant-salt", "unit-test-salt-2026",
+          "--ferry-auth-key", "unit-test-auth-key"};
+      assert(parse_cli(8, const_cast<char**>(rem_ok), o_rem_ok, cli_err) &&
+             o_rem_ok.ferry_auth_key == "unit-test-auth-key");
+    }
+
     // Solo warm with no active decode still runs 4-step fast path; active decode ALWAYS caps at 1 step.
     assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/false, /*n_warm=*/1) == 4);
     assert(compute_prefill_max_steps(/*warm=*/true, /*has_active_decode=*/true, /*n_warm=*/1) == 1);
@@ -1384,6 +1631,8 @@ void test_dynamic_concurrency_crossover_e2e(
 
 int main() {
   test_the_fields_are_read_from_the_body();
+  test_reasoning_request_and_response_formatting();
+  test_ferry_weight_identity_signature();
   test_the_word_map_keeps_owners_apart();
   test_the_idle_switch_means_one_thing();
   test_a_silent_stream_says_it_is_alive();
