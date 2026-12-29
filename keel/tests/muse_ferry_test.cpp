@@ -45,6 +45,11 @@ int test_crypto_and_fp16() {
       0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
   FERRY_ASSERT(std::memcmp(d.data(), expect_abc, 32) == 0, "SHA-256('abc') test vector mismatch");
 
+  // XXH64 empty/null safety (UBSan clean)
+  const uint8_t empty_byte = 0u;
+  FERRY_ASSERT(ferry_xxh64(nullptr, 0u) == ferry_xxh64(&empty_byte, 0u),
+               "empty XXH64 with nullptr must match non-null zero-length hash");
+
   // Salted tenant namespace isolation
   const auto ns_a = make_namespace_tag("salt-alpha", 0x123456789ABCDEF0ull, 101);
   const auto ns_b = make_namespace_tag("salt-alpha", 0x123456789ABCDEF0ull, 102);
@@ -496,6 +501,396 @@ int test_named_owner_and_ttl_expiry() {
 #endif
 }
 
+int test_drop_refusal_and_bounds_safety() {
+#if !ANNUL_FERRY_HAS_POSIX_SOCKETS
+  return 0;
+#else
+  using namespace kps::keel::muse_ferry;
+
+  MuseFerryVaultEngine vault(64ull << 20, 4);
+  MuseFerryHubServer hub(vault);
+  std::string err;
+  const bool tcp_ok = hub.start("127.0.0.1", 0, err);
+  const std::string ep = tcp_ok ? ("127.0.0.1:" + std::to_string(hub.bound_port())) : "socketpair://bounds";
+  MuseFerryClient cli(ep, "bounds-salt");
+  FERRY_ASSERT(connect_test_client(hub, tcp_ok, cli), "socketpair client failed");
+
+  constexpr int32_t kToks = 64;
+  constexpr uint32_t kKRb = 272;
+  constexpr uint32_t kVRb = 144;
+  std::vector<int32_t> toks(kToks, 42);
+  std::vector<uint8_t> fk(static_cast<size_t>(kToks) * kKRb, 0x11u);
+  std::vector<uint8_t> fv(static_cast<size_t>(kToks) * kVRb, 0x22u);
+
+  const uint64_t geom = 0x99887766ull;
+  const auto ns_alice = make_namespace_tag("bounds-salt:alice", geom, 0);
+  const auto ns_bare = make_namespace_tag("bounds-salt", geom, 0);
+
+  // Finding #2: drop_snapshot & drop_split_kv must return false on refusal, true on actual drop
+  FerrySnapshotWireMeta m{};
+  m.ns_tag = ns_alice;
+  m.head_hash = simple_prefix_head_hash(toks);
+  m.arch_geom_sig = geom;
+  m.n_tokens = kToks;
+  m.full_tokens = kToks;
+  m.n_heads = 32;
+  m.n_kv_heads = 2;
+  m.head_dim = 128;
+  m.full_lo_layers = 1;
+  m.full_lo_k_rb = kKRb;
+  m.full_lo_v_rb = kVRb;
+  m.full_k_bytes = fk.size();
+  m.full_v_bytes = fv.size();
+  std::array<FerryConstSpan, 12> slabs{};
+  slabs[0] = {fk.data(), fk.size()};
+  slabs[1] = {fv.data(), fv.size()};
+
+  uint64_t uid = 0;
+  FERRY_ASSERT(cli.put_snapshot(m, toks, slabs, uid, err), err.c_str());
+  FERRY_ASSERT(!cli.drop_snapshot(ns_bare, uid), "drop_snapshot with wrong ns_tag MUST return false");
+  FERRY_ASSERT(vault.stats().active_snapshots == 1u, "snapshot must remain after refused drop");
+  FERRY_ASSERT(cli.drop_snapshot(ns_alice, uid), "drop_snapshot with matching ns_tag must return true");
+  FERRY_ASSERT(vault.stats().active_snapshots == 0u, "snapshot must be removed after authorized drop");
+
+  // Findings #4 & #5: malformed/short/overflow PutSnapshot & MountSplitKv must be rejected without crash
+  {
+    FerrySnapshotWireMeta bad = m;
+    bad.ns_tag = ns_bare;
+    bad.full_lo_layers = 13;
+    bad.full_k_bytes = 16;
+    bad.full_v_bytes = 0;
+    std::array<FerryConstSpan, 12> short_slabs{};
+    short_slabs[0] = {fk.data(), 16};
+    uint64_t bad_uid = 0;
+    FERRY_ASSERT(!cli.put_snapshot(bad, toks, short_slabs, bad_uid, err),
+                 "short PutSnapshot slab must be refused");
+  }
+  {
+    FerrySnapshotWireMeta wrap = m;
+    wrap.ns_tag = ns_bare;
+    wrap.full_k_bytes = 1ull << 63;
+    wrap.full_v_bytes = 1ull << 63;
+    std::array<FerryConstSpan, 12> empty_slabs{};
+    uint64_t bad_uid = 0;
+    FERRY_ASSERT(!cli.put_snapshot(wrap, toks, empty_slabs, bad_uid, err),
+                 "uint64 wrap PutSnapshot must be refused");
+  }
+  {
+    FerrySnapshotWireMeta zero_kv = m;
+    zero_kv.n_kv_heads = 0;
+    uint64_t bad_uid = 0;
+    FERRY_ASSERT(!cli.put_snapshot(zero_kv, toks, slabs, bad_uid, err),
+                 "n_kv_heads==0 PutSnapshot must be refused");
+  }
+  {
+    FerrySnapshotWireMeta bad_dim = m;
+    bad_dim.head_dim = 64;
+    uint64_t bad_uid = 0;
+    FERRY_ASSERT(!cli.put_snapshot(bad_dim, toks, slabs, bad_uid, err),
+                 "head_dim!=128 PutSnapshot must be refused");
+  }
+  // Truncated PutSnapshot over raw socket
+  if (tcp_ok) {
+    std::string raw_err;
+    int rfd = ferry_connect_endpoint(ep, false, 1000, 2000, raw_err);
+    FERRY_ASSERT(rfd >= 0, "raw connect failed");
+    const FerryConstSpan meta_only{&m, sizeof(m)};
+    FERRY_ASSERT(ferry_send_message(rfd, FerryPrio::P1_VaultBulk, FerryOp::PutSnapshot, 1u,
+                                    std::span(&meta_only, 1), raw_err), raw_err.c_str());
+    FerryOp rop{};
+    uint32_t rsid = 0;
+    std::vector<uint8_t> rpay;
+    FERRY_ASSERT(ferry_recv_message(rfd, rop, rsid, rpay, 4096u, raw_err) && rop == FerryOp::ErrorResp,
+                 "truncated PutSnapshot must yield ErrorResp");
+    ::close(rfd);
+  }
+
+  // MountSplitKv validation: n_kv_heads==0, wrap, short, and unauthorized drop_split_kv
+  {
+    FerryMountSplitKvHdr mh{};
+    mh.ns_tag = ns_alice;
+    mh.n_layers = 1;
+    mh.n_tokens = kToks;
+    mh.n_heads = 32;
+    mh.n_kv_heads = 0;
+    mh.head_dim = 128;
+    mh.k_row_bytes = kKRb;
+    mh.v_row_bytes = kVRb;
+    mh.k_slab_bytes = fk.size();
+    mh.v_slab_bytes = fv.size();
+    uint64_t suid = 0;
+    FERRY_ASSERT(!cli.mount_split_kv(mh, fk.data(), fv.data(), suid, err),
+                 "MountSplitKv with n_kv_heads==0 must be refused");
+
+    mh.n_kv_heads = 2;
+    mh.k_slab_bytes = 1ull << 63;
+    mh.v_slab_bytes = 1ull << 63;
+    FERRY_ASSERT(!cli.mount_split_kv(mh, nullptr, nullptr, suid, err),
+                 "MountSplitKv with uint64 wrap must be refused");
+
+    mh.k_slab_bytes = fk.size();
+    mh.v_slab_bytes = fv.size();
+    FERRY_ASSERT(cli.mount_split_kv(mh, fk.data(), fv.data(), suid, err), err.c_str());
+    FERRY_ASSERT(!cli.drop_split_kv(ns_bare, suid), "drop_split_kv with wrong ns_tag must return false");
+    std::vector<uint16_t> qh(32u * 128u, ferry_f32_to_f16(0.1f));
+    FERRY_ASSERT(!cli.begin_eval_split_kv_nope(ns_alice, suid, 0, kToks, 1, 16, qh, err) ||
+                     !cli.finish_eval_split_kv_nope(1, 16, nullptr, nullptr, nullptr, err),
+                 "eval_split_kv_nope with mismatched n_heads must fail");
+    FERRY_ASSERT(cli.drop_split_kv(ns_alice, suid), "drop_split_kv with matching ns_tag must return true");
+  }
+
+  double rtt = 0.0;
+  FERRY_ASSERT(cli.ping(rtt, err), "Hub must remain healthy after malformed frames");
+
+  hub.stop();
+  return 0;
+#endif
+}
+
+int test_split_kv_ttl_and_pin_accounting() {
+#if !ANNUL_FERRY_HAS_POSIX_SOCKETS
+  return 0;
+#else
+  using namespace kps::keel::muse_ferry;
+
+  MuseFerryVaultEngine vault(64ull << 20, 2);
+  MuseFerryHubServer hub(vault);
+  std::string err;
+  const bool tcp_ok = hub.start("127.0.0.1", 0, err);
+  const std::string ep = tcp_ok ? ("127.0.0.1:" + std::to_string(hub.bound_port())) : "socketpair://pin";
+  MuseFerryClient cli(ep, "pin-salt");
+  FERRY_ASSERT(connect_test_client(hub, tcp_ok, cli), "socketpair client failed");
+
+  constexpr int32_t kToks = 64;
+  constexpr uint32_t kKRb = 272;
+  constexpr uint32_t kVRb = 144;
+  std::vector<int32_t> toks(kToks, 77);
+  std::vector<uint8_t> fk(static_cast<size_t>(kToks) * kKRb, 0x01u);
+  std::vector<uint8_t> fv(static_cast<size_t>(kToks) * kVRb, 0x02u);
+  const auto ns = make_namespace_tag("pin-salt:alice", 0xABCD1234ull, 0);
+
+  FerrySnapshotWireMeta m{};
+  m.ns_tag = ns;
+  m.ttl_s = 1u;
+  m.head_hash = simple_prefix_head_hash(toks);
+  m.arch_geom_sig = 0xABCD1234ull;
+  m.n_tokens = kToks;
+  m.full_tokens = kToks;
+  m.n_heads = 32;
+  m.n_kv_heads = 2;
+  m.head_dim = 128;
+  m.full_lo_layers = 1;
+  m.full_lo_k_rb = kKRb;
+  m.full_lo_v_rb = kVRb;
+  m.full_k_bytes = fk.size();
+  m.full_v_bytes = fv.size();
+  std::array<FerryConstSpan, 12> slabs{};
+  slabs[0] = {fk.data(), fk.size()};
+  slabs[1] = {fv.data(), fv.size()};
+
+  uint64_t uid = 0;
+  FERRY_ASSERT(cli.put_snapshot(m, toks, slabs, uid, err), err.c_str());
+
+  FerryMountSplitKvHdr mh{};
+  mh.ns_tag = ns;
+  mh.from_snap_uid = uid;
+  mh.n_tokens = kToks;
+  uint64_t suid = 0;
+  FERRY_ASSERT(cli.mount_split_kv(mh, nullptr, nullptr, suid, err), err.c_str());
+
+  FerryHubStatsWire st0{};
+  FERRY_ASSERT(cli.fetch_hub_stats(st0, err), err.c_str());
+  const uint64_t expected_snap_bytes = st0.used_vault_bytes;
+  FERRY_ASSERT(expected_snap_bytes > 0u && st0.active_snapshots == 1u && st0.active_split_sessions == 1u,
+               "expected 1 snapshot and 1 pinned split session");
+
+  // Keep session alive past 1s via eval_split_kv_nope refreshes
+  std::vector<uint16_t> qh(32u * 128u, ferry_f32_to_f16(0.05f));
+  std::vector<float> oo(32u * 128u), om(32u), ol(32u);
+  for (int i = 0; i < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    FERRY_ASSERT(cli.begin_eval_split_kv_nope(ns, suid, 0, kToks, 1, 32, qh, err) &&
+                     cli.finish_eval_split_kv_nope(1, 32, oo.data(), om.data(), ol.data(), err),
+                 err.c_str());
+  }
+
+  // Dropping snapshot while Split-KV is active must preserve used_vault_bytes accounting!
+  FERRY_ASSERT(cli.drop_snapshot(ns, uid), "drop_snapshot should succeed");
+  FerryHubStatsWire st1{};
+  FERRY_ASSERT(cli.fetch_hub_stats(st1, err), err.c_str());
+  FERRY_ASSERT(st1.active_snapshots == 0u && st1.active_split_sessions == 1u &&
+                   st1.used_vault_bytes == expected_snap_bytes,
+               "used_vault_bytes must remain accounted while pinned by active split session");
+
+  // After TTL expires without evals, Hub must reap split session and free used_vault_bytes
+  std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+  FerryHubStatsWire st2{};
+  FERRY_ASSERT(cli.fetch_hub_stats(st2, err), err.c_str());
+  FERRY_ASSERT(st2.active_split_sessions == 0u && st2.used_vault_bytes == 0u,
+               "expired Split-KV session must release pinned vault bytes");
+
+  hub.stop();
+  return 0;
+#endif
+}
+
+int test_multi_fd_allowlist_and_auth() {
+#if !ANNUL_FERRY_HAS_POSIX_SOCKETS
+  return 0;
+#else
+  using namespace kps::keel::muse_ferry;
+
+  MuseFerryVaultEngine vault(16ull << 20, 2);
+  MuseFerryHubServer hub(vault);
+  std::string err;
+
+  // 1) Non-loopback bind without auth/allowlist must be refused
+  FERRY_ASSERT(!hub.start("0.0.0.0", 0, err), "non-loopback bind without auth/allowlist must fail");
+
+  // 2) Loopback multi-fd bind with HMAC auth + allowlist
+  FerryHubServerConfig cfg{};
+  cfg.auth_key = "test-cluster-auth-key-2026";
+  cfg.allow_peers = {"127.0.0.1", "::1"};
+  const bool multi_ok = hub.start("127.0.0.1,[::1]", 0, cfg, err);
+  if (!multi_ok) {
+    // Fallback to IPv4 loopback if IPv6 loopback is disabled on host
+    FERRY_ASSERT(hub.start("127.0.0.1", 0, cfg, err), err.c_str());
+  }
+  const std::string ep = "127.0.0.1:" + std::to_string(hub.bound_port());
+
+  // Unauthenticated client fails
+  {
+    MuseFerryClient no_auth(ep, "s1");
+    double rtt = 0.0;
+    std::string aerr;
+    FERRY_ASSERT(!no_auth.ping(rtt, aerr), "unauthenticated client must be rejected");
+  }
+  // Wrong auth key fails
+  {
+    MuseFerryClient bad_auth(ep, "s1", "wrong-key");
+    double rtt = 0.0;
+    std::string aerr;
+    FERRY_ASSERT(!bad_auth.ping(rtt, aerr), "wrong auth key must be rejected");
+  }
+  // Right auth key succeeds on IPv4 (and IPv6 if bound)
+  {
+    MuseFerryClient ok_auth(ep, "s1", cfg.auth_key);
+    double rtt = 0.0;
+    FERRY_ASSERT(ok_auth.ping(rtt, err), err.c_str());
+  }
+  if (multi_ok) {
+    MuseFerryClient ok_v6("[::1]:" + std::to_string(hub.bound_port()), "s1", cfg.auth_key);
+    double rtt = 0.0;
+    FERRY_ASSERT(ok_v6.ping(rtt, err), err.c_str());
+  }
+  hub.stop();
+
+  // 3) IP allowlist rejects non-listed peer on accept
+  FerryHubServerConfig deny_cfg{};
+  deny_cfg.auth_key = "k";
+  deny_cfg.allow_peers = {"203.0.113.99"};
+  if (hub.start("127.0.0.1", 0, deny_cfg, err)) {
+    MuseFerryClient blocked("127.0.0.1:" + std::to_string(hub.bound_port()), "s1", "k");
+    double rtt = 0.0;
+    std::string berr;
+    FERRY_ASSERT(!blocked.ping(rtt, berr), "IP not in allowlist must be dropped at accept");
+    hub.stop();
+  }
+  return 0;
+#endif
+}
+
+int test_concurrent_thread_pool_and_split_kv() {
+  using namespace kps::keel::muse_ferry;
+
+  // 1) Direct concurrent FerryThreadPool::parallel_for stress test
+  {
+    FerryThreadPool pool(8);
+    std::vector<std::thread> callers;
+    std::atomic<int> bad{0};
+    for (int t = 0; t < 8; ++t) {
+      callers.emplace_back([&]() {
+        for (int iter = 0; iter < 200; ++iter) {
+          std::array<std::atomic<int>, 32> hits{};
+          pool.parallel_for(32, [&](int32_t idx) { hits[static_cast<size_t>(idx)].fetch_add(1, std::memory_order_relaxed); });
+          for (const auto& h : hits) {
+            if (h.load(std::memory_order_relaxed) != 1) bad.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& c : callers) c.join();
+    FERRY_ASSERT(bad.load() == 0, "FerryThreadPool::parallel_for missed or duplicated an item under contention");
+  }
+
+#if ANNUL_FERRY_HAS_POSIX_SOCKETS
+  // 2) Concurrent multi-client EvalSplitKvNope stress against a single Hub
+  {
+    MuseFerryVaultEngine vault(64ull << 20, 8);
+    MuseFerryHubServer hub(vault);
+    std::string err;
+    if (hub.start("127.0.0.1", 0, err)) {
+      const std::string ep = "127.0.0.1:" + std::to_string(hub.bound_port());
+      constexpr int32_t n_layers = 2;
+      constexpr int32_t n_toks = 1024;
+      constexpr uint32_t k_rb = 272;
+      constexpr uint32_t v_rb = 144;
+      std::vector<uint8_t> rk(static_cast<size_t>(n_layers) * n_toks * k_rb, 0x05u);
+      std::vector<uint8_t> rv(static_cast<size_t>(n_layers) * n_toks * v_rb, 0x11u);
+      const uint16_t sc = ferry_f32_to_f16(0.05f);
+      for (int32_t l = 0; l < n_layers; ++l) {
+        for (int32_t t = 0; t < n_toks; ++t) {
+          uint8_t* kr = rk.data() + (static_cast<size_t>(l) * n_toks + static_cast<size_t>(t)) * k_rb;
+          uint8_t* vr = rv.data() + (static_cast<size_t>(l) * n_toks + static_cast<size_t>(t)) * v_rb;
+          std::memcpy(kr + 256, &sc, 2); std::memcpy(kr + 258, &sc, 2);
+          std::memcpy(vr + 128, &sc, 2); std::memcpy(vr + 130, &sc, 2);
+        }
+      }
+
+      const auto ns = make_namespace_tag("concurrent-split-salt", 0xCAFE1234ull, 0);
+      FerryMountSplitKvHdr mh{};
+      mh.ns_tag = ns;
+      mh.n_layers = n_layers;
+      mh.n_tokens = n_toks;
+      mh.n_heads = 32;
+      mh.n_kv_heads = 2;
+      mh.head_dim = 128;
+      mh.k_row_bytes = k_rb;
+      mh.v_row_bytes = v_rb;
+      mh.k_slab_bytes = rk.size();
+      mh.v_slab_bytes = rv.size();
+
+      MuseFerryClient mounter(ep, "concurrent-split-salt");
+      uint64_t suid = 0;
+      FERRY_ASSERT(mounter.mount_split_kv(mh, rk.data(), rv.data(), suid, err), err.c_str());
+
+      std::atomic<int> failures{0};
+      std::vector<std::thread> clients;
+      for (int c = 0; c < 8; ++c) {
+        clients.emplace_back([&, c]() {
+          MuseFerryClient cli(ep, "concurrent-split-salt");
+          std::string cerr;
+          std::vector<uint16_t> qh(32u * 128u, ferry_f32_to_f16(0.02f * static_cast<float>(c + 1)));
+          std::vector<float> oo(32u * 128u), om(32u), ol(32u);
+          for (int step = 0; step < 12; ++step) {
+            if (!cli.begin_eval_split_kv_nope(ns, suid, step % n_layers, n_toks, 1, 32, qh, cerr) ||
+                !cli.finish_eval_split_kv_nope(1, 32, oo.data(), om.data(), ol.data(), cerr)) {
+              failures.fetch_add(1, std::memory_order_relaxed);
+              break;
+            }
+          }
+        });
+      }
+      for (auto& c : clients) c.join();
+      FERRY_ASSERT(failures.load() == 0, "concurrent EvalSplitKvNope clients failed");
+      FERRY_ASSERT(mounter.drop_split_kv(ns, suid), "drop_split_kv failed");
+      hub.stop();
+    }
+  }
+#endif
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -503,6 +898,10 @@ int main() {
   if (int rc = test_vault_streaming_and_tenant_isolation(); rc != 0) return rc;
   if (int rc = test_nope_split_kv_exactness_and_fallback(); rc != 0) return rc;
   if (int rc = test_named_owner_and_ttl_expiry(); rc != 0) return rc;
+  if (int rc = test_drop_refusal_and_bounds_safety(); rc != 0) return rc;
+  if (int rc = test_split_kv_ttl_and_pin_accounting(); rc != 0) return rc;
+  if (int rc = test_multi_fd_allowlist_and_auth(); rc != 0) return rc;
+  if (int rc = test_concurrent_thread_pool_and_split_kv(); rc != 0) return rc;
   std::printf("annul_muse_ferry_test: ALL TESTS PASSED\n");
   return 0;
 }

@@ -38,9 +38,13 @@ bool parse_i64(std::string_view sv, int64_t& out) noexcept {
 void print_usage(const char* prog) {
   std::cerr
       << "Usage: " << prog << " [options]\n"
-      << "  --host <addr>          Bind address (IPv4, IPv6, or * for dual-stack; default: *)\n"
+      << "  --host <addr[,...]>    Comma-separated bind address(es) (default: 127.0.0.1)\n"
       << "  --port <N>             ANFY v1 binary Ferry listen port (default: 28470)\n"
+      << "  --http-host <addr[,..]> Comma-separated HTTP /health bind address(es) (default: 127.0.0.1)\n"
       << "  --http-port <N>        Optional HTTP /health JSON telemetry port (default: 28471, 0=off)\n"
+      << "  --allow-peer <ip[,..]> Allowed peer IPv4/IPv6 addresses (required for non-loopback binds; default: 127.0.0.1,::1)\n"
+      << "  --ferry-auth-key <k>   HMAC-SHA256 peer auth key (required for non-loopback binds)\n"
+      << "  --ferry-auth-key-file <p> Read HMAC-SHA256 peer auth key from file (required for non-loopback binds)\n"
       << "  --max-vault-gib <N>    Max BlendQ KV Vault arena in GiB (default: 192)\n"
       << "  --max-vault-mib <N>    Max BlendQ KV Vault arena in MiB (overrides --max-vault-gib)\n"
       << "  --workers <N>          Persistent SIMD Split-KV worker threads (default: 0 = auto)\n"
@@ -89,53 +93,27 @@ class MiniHealthHttpServer {
 
   ~MiniHealthHttpServer() { stop(); }
 
-  bool start(std::string_view bind_host, uint16_t port, std::string& err) {
+  bool start(
+      std::string_view bind_host,
+      uint16_t port,
+      const std::vector<std::string>& allow_peers,
+      std::string& err) {
+    stop();
     if (port == 0u) return true;
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_PASSIVE;
-
-    std::string host_buf(bind_host);
-    if (!host_buf.empty() && host_buf.front() == '[' && host_buf.back() == ']') {
-      host_buf = host_buf.substr(1, host_buf.size() - 2);
-    }
-    const bool dual_stack_wildcard = (host_buf.empty() || host_buf == "*");
-    const char* host_c = dual_stack_wildcard ? nullptr : host_buf.c_str();
-    const std::string port_s = std::to_string(port);
-
-    addrinfo* res = nullptr;
-    if (::getaddrinfo(host_c, port_s.c_str(), &hints, &res) != 0 || res == nullptr) {
-      err = "http getaddrinfo failed";
+    const bool loopback_only = kps::keel::muse_ferry::ferry_is_loopback_bind_list(bind_host);
+    allowlist_.clear();
+    if (!allow_peers.empty()) {
+      if (!allowlist_.add_from_strings(allow_peers, err)) return false;
+    } else if (loopback_only) {
+      allowlist_.add_loopback_defaults();
+    } else {
+      err = "non-loopback HTTP health bind requires --allow-peer";
       return false;
     }
-    int lfd = -1;
-    for (int pass = 0; pass < 2 && lfd < 0; ++pass) {
-      for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-        if (dual_stack_wildcard && pass == 0 && ai->ai_family != AF_INET6) continue;
-        if (dual_stack_wildcard && pass == 1 && ai->ai_family == AF_INET6) continue;
-        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        int one = 1;
-        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (ai->ai_family == AF_INET6) {
-          int zero = 0;
-          (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
-        }
-        if (::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 32) == 0) {
-          lfd = fd;
-          break;
-        }
-        ::close(fd);
-      }
-    }
-    ::freeaddrinfo(res);
-    if (lfd < 0) {
-      err = "failed to bind HTTP health port " + port_s;
+    if (!kps::keel::muse_ferry::ferry_bind_listen_sockets(
+            bind_host, port, 32, listen_fds_, bound_port_, unix_path_, err)) {
       return false;
     }
-    fd_ = lfd;
     stop_.store(false, std::memory_order_release);
     th_ = std::thread([this]() { loop(); });
     return true;
@@ -143,43 +121,80 @@ class MiniHealthHttpServer {
 
   void stop() noexcept {
     stop_.store(true, std::memory_order_release);
-    if (fd_ >= 0) {
-      ::shutdown(fd_, SHUT_RDWR);
-      kps::keel::muse_ferry::ferry_close_fd(fd_);
+    for (int lfd : listen_fds_) {
+      if (lfd >= 0) {
+        ::shutdown(lfd, SHUT_RDWR);
+        kps::keel::muse_ferry::ferry_close_fd(lfd);
+      }
+    }
+    listen_fds_.clear();
+    if (!unix_path_.empty()) {
+      (void)::unlink(unix_path_.c_str());
+      unix_path_.clear();
     }
     if (th_.joinable()) th_.join();
   }
 
  private:
   void loop() {
+    std::vector<pollfd> pfds;
+    pfds.reserve(listen_fds_.size());
     while (!stop_.load(std::memory_order_acquire)) {
-      pollfd pfd{fd_, POLLIN, 0};
-      if (::poll(&pfd, 1, 250) <= 0) continue;
-      int cfd = ::accept(fd_, nullptr, nullptr);
-      if (cfd < 0) continue;
-      char req_buf[1024];
-      (void)::recv(cfd, req_buf, sizeof(req_buf), 0);
-      const double up = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
-      vault_.prune_expired();
-      const auto st = vault_.stats(hub_.active_connections());
-      const std::string body = build_hub_health_json(st, hub_.bound_port(), up);
-      std::ostringstream resp;
-      resp << "HTTP/1.1 200 OK\r\n"
-           << "Content-Type: application/json\r\n"
-           << "Content-Length: " << body.size() << "\r\n"
-           << "Connection: close\r\n\r\n"
-           << body;
-      const std::string wire = resp.str();
-      std::string dummy;
-      (void)kps::keel::muse_ferry::ferry_write_exact(cfd, wire.data(), wire.size(), dummy);
-      ::close(cfd);
+      pfds.clear();
+      for (int lfd : listen_fds_) {
+        if (lfd >= 0) pfds.push_back(pollfd{lfd, POLLIN, 0});
+      }
+      if (pfds.empty()) break;
+      if (::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 250) <= 0) continue;
+      for (const auto& pfd : pfds) {
+        if ((pfd.revents & POLLIN) == 0) continue;
+        sockaddr_storage ss{};
+        socklen_t slen = sizeof(ss);
+        int cfd = ::accept(pfd.fd, reinterpret_cast<sockaddr*>(&ss), &slen);
+        if (cfd < 0) continue;
+        if (!allowlist_.allows_sockaddr(ss)) {
+          ::close(cfd);
+          continue;
+        }
+        timeval tv{};
+        tv.tv_sec = 2;
+        tv.tv_usec = 0;
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#if defined(SO_NOSIGPIPE)
+        int one = 1;
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        char req_buf[1024];
+        if (::recv(cfd, req_buf, sizeof(req_buf), 0) <= 0) {
+          ::close(cfd);
+          continue;
+        }
+        const double up = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
+        vault_.prune_expired();
+        const auto st = vault_.stats(hub_.active_connections());
+        const std::string body = build_hub_health_json(st, hub_.bound_port(), up);
+        std::ostringstream resp;
+        resp << "HTTP/1.1 200 OK\r\n"
+             << "Content-Type: application/json\r\n"
+             << "Content-Length: " << body.size() << "\r\n"
+             << "Connection: close\r\n\r\n"
+             << body;
+        const std::string wire = resp.str();
+        std::string dummy;
+        (void)kps::keel::muse_ferry::ferry_write_exact(cfd, wire.data(), wire.size(), dummy);
+        ::close(cfd);
+      }
     }
   }
 
   kps::keel::muse_ferry::MuseFerryVaultEngine& vault_;
   kps::keel::muse_ferry::MuseFerryHubServer& hub_;
   std::chrono::steady_clock::time_point t0_;
-  int fd_ = -1;
+  kps::keel::muse_ferry::FerryIpAllowlist allowlist_;
+  std::vector<int> listen_fds_;
+  uint16_t bound_port_ = 0;
+  std::string unix_path_;
   std::atomic<bool> stop_{false};
   std::thread th_;
 };
@@ -220,14 +235,15 @@ int run_self_test() {
 #endif
 }
 
-int run_ping_or_bench(const std::string& endpoint, bool do_bench, int32_t bench_tokens) {
+int run_ping_or_bench(
+    const std::string& endpoint, std::string_view auth_key, bool do_bench, int32_t bench_tokens) {
 #if !ANNUL_FERRY_HAS_POSIX_SOCKETS
-  (void)endpoint; (void)do_bench; (void)bench_tokens;
+  (void)endpoint; (void)auth_key; (void)do_bench; (void)bench_tokens;
   std::cerr << "POSIX sockets required\n";
   return 1;
 #else
   using namespace kps::keel::muse_ferry;
-  MuseFerryClient cli(endpoint, "annul-ferry-bench-salt");
+  MuseFerryClient cli(endpoint, "annul-ferry-bench-salt", std::string(auth_key));
   std::string err;
   double rtt_us = 0.0;
   if (!cli.ping(rtt_us, err)) {
@@ -406,7 +422,8 @@ int run_ping_or_bench(const std::string& endpoint, bool do_bench, int32_t bench_
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string host = "*";
+  std::string host = "127.0.0.1";
+  std::string http_host = "127.0.0.1";
   uint16_t port = 28470;
   uint16_t http_port = 28471;
   uint64_t max_vault_bytes = 192ull << 30;
@@ -415,6 +432,8 @@ int main(int argc, char** argv) {
   std::string ping_ep;
   std::string bench_ep;
   int32_t bench_tokens = 16384;
+  std::vector<std::string> allow_peers;
+  std::string auth_key;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
@@ -430,6 +449,8 @@ int main(int argc, char** argv) {
       return 0;
     } else if (arg == "--host") {
       host = std::string(need_val(arg));
+    } else if (arg == "--http-host") {
+      http_host = std::string(need_val(arg));
     } else if (arg == "--port") {
       int64_t v = 0;
       if (!parse_i64(need_val(arg), v) || v < 0 || v > 65535) {
@@ -444,6 +465,25 @@ int main(int argc, char** argv) {
         return 2;
       }
       http_port = static_cast<uint16_t>(v);
+    } else if (arg == "--allow-peer") {
+      const auto parsed = kps::keel::muse_ferry::ferry_split_csv(need_val(arg));
+      if (parsed.empty()) {
+        std::cerr << "invalid empty --allow-peer list\n";
+        return 2;
+      }
+      allow_peers.insert(allow_peers.end(), parsed.begin(), parsed.end());
+    } else if (arg == "--ferry-auth-key") {
+      auth_key = std::string(need_val(arg));
+      if (auth_key.empty()) {
+        std::cerr << "--ferry-auth-key cannot be empty\n";
+        return 2;
+      }
+    } else if (arg == "--ferry-auth-key-file") {
+      std::string kerr;
+      if (!kps::keel::muse_ferry::ferry_read_auth_key_file(need_val(arg), auth_key, kerr)) {
+        std::cerr << kerr << "\n";
+        return 2;
+      }
     } else if (arg == "--max-vault-gib") {
       int64_t v = 0;
       if (!parse_i64(need_val(arg), v) || v < 1 || v > 4096) {
@@ -486,13 +526,20 @@ int main(int argc, char** argv) {
   }
 
   if (self_test) return run_self_test();
-  if (!bench_ep.empty()) return run_ping_or_bench(bench_ep, /*do_bench=*/true, bench_tokens);
-  if (!ping_ep.empty()) return run_ping_or_bench(ping_ep, /*do_bench=*/false, bench_tokens);
+  if (!bench_ep.empty()) return run_ping_or_bench(bench_ep, auth_key, /*do_bench=*/true, bench_tokens);
+  if (!ping_ep.empty()) return run_ping_or_bench(ping_ep, auth_key, /*do_bench=*/false, bench_tokens);
 
 #if !ANNUL_FERRY_HAS_POSIX_SOCKETS
   std::cerr << "annul_ferry_hub requires POSIX sockets\n";
   return 1;
 #else
+  if (!kps::keel::muse_ferry::ferry_is_loopback_bind_list(host)) {
+    if (auth_key.empty() || allow_peers.empty()) {
+      std::cerr << "[annul_ferry_hub] FATAL: non-loopback --host requires both --allow-peer and --ferry-auth-key / --ferry-auth-key-file\n";
+      return 2;
+    }
+  }
+
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 #if defined(SIGPIPE)
@@ -501,24 +548,29 @@ int main(int argc, char** argv) {
 
   kps::keel::muse_ferry::MuseFerryVaultEngine vault(max_vault_bytes, workers);
   kps::keel::muse_ferry::MuseFerryHubServer hub(vault);
+  kps::keel::muse_ferry::FerryHubServerConfig hub_cfg{};
+  hub_cfg.auth_key = auth_key;
+  hub_cfg.allow_peers = allow_peers;
   std::string err;
-  if (!hub.start(host, port, err)) {
+  if (!hub.start(host, port, hub_cfg, err)) {
     std::cerr << "[annul_ferry_hub] FATAL: " << err << "\n";
     return 1;
   }
 
   MiniHealthHttpServer http_srv(vault, hub);
-  if (http_port > 0u && !http_srv.start(host, http_port, err)) {
+  if (http_port > 0u && !http_srv.start(http_host, http_port, allow_peers, err)) {
     std::cerr << "[annul_ferry_hub] WARN: HTTP health server disabled: " << err << "\n";
   }
 
   std::fprintf(stderr,
-               "[annul_ferry_hub] listening ANFY/1 on %s:%u (http_health=:%u, vault_cap=%.2f GiB, workers=%u)\n",
+               "[annul_ferry_hub] listening ANFY/1 on %s:%u (http_health=%s:%u, vault_cap=%.2f GiB, workers=%u, auth=%s)\n",
                host.c_str(),
                static_cast<unsigned>(hub.bound_port()),
+               http_host.c_str(),
                static_cast<unsigned>(http_port),
                static_cast<double>(max_vault_bytes) / static_cast<double>(1ull << 30),
-               vault.worker_threads());
+               vault.worker_threads(),
+               auth_key.empty() ? "loopback-open" : "hmac-sha256");
 
   while (!g_stop.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));

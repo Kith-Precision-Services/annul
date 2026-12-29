@@ -63,6 +63,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -396,7 +397,8 @@ struct MuseInitOptions {
   int32_t kv_standby_from_pct = muse_kv::kStandbyFromPct;  // and only once this much of the card's room for pages is in use
   int32_t kv_standby_ram_mib = 0;    // most host memory standby pages may take (0 = three eighths of the host's)
   std::string ferry_vault_endpoint;  // Optional ANFY/1 USB4/TCP Ferry Hub endpoint for remote BlendQ KV Vault & Split-KV
-  std::string ferry_tenant_salt = "annul-ferry-v1";  // Salted HMAC-SHA256 namespace key for multi-tenant Ferry isolation
+  std::string ferry_tenant_salt;     // Salted HMAC-SHA256 namespace key for multi-tenant Ferry isolation (explicit required)
+  std::string ferry_auth_key;        // Optional/non-loopback-required HMAC-SHA256 connection auth secret
   int32_t ferry_split_kv_min_tok = 0;    // >0: mount frozen [0, T_cut) of 13 NoPE full layers on Ferry Hub when pos >= N
   int32_t ferry_split_kv_tail_tok = 2048; // Recent full-KV tokens kept locally on spoke when Ferry Split-KV is active
   int32_t prefill_sparse_pages = 0;  // >0: NoPE 64-tok page-centroid top-K sparse full-attn prefill
@@ -1426,6 +1428,9 @@ class MuseGlimmerEngine {
 
   bool init(const MuseInitOptions& opts, std::string& err) {
     shutdown();
+    model_dir_.clear();
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+    ferry_split_kv_skip_logged_ = false;
     opts_ = opts;
     if (opts_.max_slots < 1) opts_.max_slots = 1;
     if (opts_.max_batch < 1) opts_.max_batch = 1;
@@ -1623,6 +1628,8 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine::init must be called before load_model_dir";
       return false;
     }
+    model_dir_ = model_dir.string();
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
     gemma4::Gemma4MappedFile cfg_mf;
     if (!cfg_mf.open((model_dir / "config.json").string(), err)) return false;
     MuseGlimmerArchConfig arch{};
@@ -1633,7 +1640,9 @@ class MuseGlimmerEngine {
     }
 #if ANNUL_MUSE_HAS_GPU
     if (!opts_.pp_devices.empty()) {
-      return load_model_dir_pp(model_dir, arch, err);
+      const bool ok = load_model_dir_pp(model_dir, arch, err);
+      ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+      return ok;
     }
     if (opts_.weight_mode == MuseWeightMode::MixA || !opts_.mixa_gguf_path.empty()) {
       opts_.weight_mode = MuseWeightMode::MixA;
@@ -1645,7 +1654,9 @@ class MuseGlimmerEngine {
           ? (model_dir / "model.mixa.gguf")
           : std::filesystem::path(opts_.mixa_gguf_path);
       if (!load_mixa_gguf_aql(gguf_path, arch, err)) return false;
-      return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
+      const bool ok = opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
+      ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+      return ok;
     }
     if (opts_.weight_mode == MuseWeightMode::Had128S4) {
       if (!had128s4_kernels_ready_) {
@@ -1680,14 +1691,18 @@ class MuseGlimmerEngine {
       }
       if (use_amuse) {
         if (!load_target_amuse_aql(amuse_path, arch, err)) return false;
-        return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
+        const bool ok = opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
+        ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+        return ok;
       }
     }
 #endif
     auto archive = std::make_unique<MuseSafetensorsArchive>();
     if (!archive->open_directory(model_dir, err)) return false;
     if (!load_from_archive(std::move(archive), arch, err)) return false;
-    return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
+    const bool ok = opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+    return ok;
   }
 
   bool load_from_memory(
@@ -1698,9 +1713,13 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine::init must be called before load_from_memory";
       return false;
     }
+    model_dir_.clear();
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+    ferry_split_kv_skip_logged_ = false;
     auto archive = std::make_unique<MuseSafetensorsArchive>();
     if (!archive->add_memory_buffer(safetensors_blob, "memory.safetensors", err)) return false;
     if (!load_from_archive(std::move(archive), arch, err)) return false;
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
     return opts_.runtime_loras.empty() ? true : load_runtime_loras(opts_.runtime_loras, err);
   }
 
@@ -2297,6 +2316,7 @@ class MuseGlimmerEngine {
     if (!alloc_dflash2_scratch_aql(err)) return false;
     dflash2_loaded_ = true;
     reconcile_kv_pool_limit_after_dflash2();
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
     return true;
 #else
     (void)dw;
@@ -2618,6 +2638,147 @@ class MuseGlimmerEngine {
     ferry_client_ = std::move(cli);
   }
 #endif
+
+  [[nodiscard]] static std::string ferry_path_basename(std::string_view p) {
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
+    if (p.empty()) return {};
+    return std::filesystem::path(p).filename().string();
+  }
+
+  [[nodiscard]] static uint64_t ferry_basename_hash(std::string_view path) noexcept {
+    if (path.empty()) return 0ull;
+    try {
+      const std::string base = ferry_path_basename(path);
+      if (base.empty()) return 0ull;
+      return muse_ferry::ferry_xxh64(base.data(), base.size(), 0x4D4449524E414D45ull);
+    } catch (...) {
+      return 0ull;
+    }
+  }
+
+  [[nodiscard]] static uint64_t ferry_file_fingerprint(const std::string& path) noexcept {
+    if (path.empty()) return 0ull;
+    try {
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(path, ec) && !ec) {
+        const uint64_t fsize = static_cast<uint64_t>(std::filesystem::file_size(path, ec));
+        if (!ec) {
+          std::ifstream ifs(path, std::ios::binary);
+          if (ifs.is_open()) {
+            std::vector<uint8_t> buf(sizeof(uint64_t) + 65536u, 0u);
+            std::memcpy(buf.data(), &fsize, sizeof(uint64_t));
+            ifs.read(reinterpret_cast<char*>(buf.data() + sizeof(uint64_t)), 65536);
+            if (!ifs.bad()) {
+              const size_t got = static_cast<size_t>(ifs.gcount());
+              return muse_ferry::ferry_xxh64(buf.data(), sizeof(uint64_t) + got);
+            }
+          }
+        }
+      }
+      const std::string base = ferry_path_basename(path);
+      if (base.empty()) return 0ull;
+      return muse_ferry::ferry_xxh64(base.data(), base.size(), 0x464E414D45534947ull);
+    } catch (...) {
+      return 0ull;
+    }
+  }
+
+  [[nodiscard]] uint64_t ferry_weight_identity_sig() const noexcept {
+    uint64_t primary_fp = 0ull;
+    uint64_t auto_mixa_fp = 0ull;
+    if (!opts_.mixa_gguf_path.empty()) {
+      primary_fp = ferry_file_fingerprint(opts_.mixa_gguf_path);
+    } else if (!model_dir_.empty()) {
+      primary_fp = ferry_basename_hash(model_dir_);
+      try {
+        std::error_code ec;
+        const std::filesystem::path auto_mixa = std::filesystem::path(model_dir_) / "model.mixa.gguf";
+        if (std::filesystem::is_regular_file(auto_mixa, ec) && !ec) {
+          auto_mixa_fp = ferry_file_fingerprint(auto_mixa.string());
+        }
+      } catch (...) {
+      }
+    }
+    uint64_t lora_sig = static_cast<uint64_t>(opts_.runtime_loras.size());
+    for (const auto& spec : opts_.runtime_loras) {
+      const uint64_t step[3] = {
+          lora_sig,
+          ferry_file_fingerprint(spec.path),
+          static_cast<uint64_t>(std::bit_cast<uint32_t>(spec.scale)),
+      };
+      lora_sig = muse_ferry::ferry_xxh64(step, sizeof(step));
+    }
+    const uint64_t fields[11] = {
+        primary_fp,
+        auto_mixa_fp,
+        ferry_file_fingerprint(opts_.loop_sidecar_path),
+        ferry_file_fingerprint(opts_.assistant_fitq2_gguf_path),
+        static_cast<uint64_t>(opts_.weight_mode),
+        static_cast<uint64_t>(opts_.loop_passes),
+        static_cast<uint64_t>(opts_.loop_min_passes),
+        static_cast<uint64_t>(std::bit_cast<uint32_t>(opts_.loop_exit_eps)),
+        static_cast<uint64_t>(opts_.loop_prefill_compact ? 1u : 0u),
+        static_cast<uint64_t>(opts_.loop_tree_root_only ? 1u : 0u),
+        lora_sig,
+    };
+    return muse_ferry::ferry_xxh64(fields, sizeof(fields));
+  }
+
+  [[nodiscard]] uint64_t ferry_arch_geom_sig() const noexcept {
+    if (ferry_arch_geom_sig_valid_.load(std::memory_order_acquire)) {
+      return ferry_arch_geom_sig_cache_.load(std::memory_order_relaxed);
+    }
+#if ANNUL_MUSE_HAS_GPU
+    const uint64_t full_lo_layers = static_cast<uint64_t>(full_lo_geom_.n_layers);
+    const uint64_t full_lo_k_rb = static_cast<uint64_t>(full_lo_geom_.row_bytes);
+    const uint64_t full_lo_v_rb = static_cast<uint64_t>(full_lo_geom_.v_row_bytes);
+    const uint64_t full_hi_layers = static_cast<uint64_t>(full_hi_geom_.n_layers);
+    const uint64_t full_hi_k_rb = static_cast<uint64_t>(full_hi_geom_.row_bytes);
+    const uint64_t swa_rb = static_cast<uint64_t>(swa_kv_row_bytes_);
+    const uint64_t df_layers = static_cast<uint64_t>(dflash2_loaded_ ? df_cfg_.n_layers : 0);
+    const uint64_t df_rb = static_cast<uint64_t>(dflash2_loaded_ ? df_kv_row_bytes_ : 0u);
+#else
+    const uint64_t full_lo_layers = static_cast<uint64_t>(n_full_lo_layers_);
+    const uint64_t full_lo_k_rb = 0u;
+    const uint64_t full_lo_v_rb = 0u;
+    const uint64_t full_hi_layers = static_cast<uint64_t>(n_full_hi_layers_);
+    const uint64_t full_hi_k_rb = 0u;
+    const uint64_t swa_rb = 0u;
+    const uint64_t df_layers = 0u;
+    const uint64_t df_rb = 0u;
+#endif
+    const uint64_t fields[17] = {
+        static_cast<uint64_t>(arch_.n_layers),
+        static_cast<uint64_t>(arch_.n_heads),
+        static_cast<uint64_t>(arch_.n_kv_heads),
+        static_cast<uint64_t>(arch_.head_dim),
+        static_cast<uint64_t>(arch_.sliding_window),
+        full_lo_layers,
+        full_lo_k_rb,
+        full_lo_v_rb,
+        full_hi_layers,
+        full_hi_k_rb,
+        static_cast<uint64_t>(n_swa_layers_),
+        swa_rb,
+        df_layers,
+        df_rb,
+        static_cast<uint64_t>(opts_.kv_fwht_salt ? 1u : 0u),
+        static_cast<uint64_t>(blendq_full_k_tq8_ ? 2u : (use_tq4_kv() ? 1u : 0u)),
+        ferry_weight_identity_sig(),
+    };
+    const uint64_t sig = muse_ferry::ferry_xxh64(fields, sizeof(fields));
+    ferry_arch_geom_sig_cache_.store(sig, std::memory_order_relaxed);
+    ferry_arch_geom_sig_valid_.store(true, std::memory_order_release);
+    return sig;
+  }
+
+  [[nodiscard]] static bool ferry_split_kv_backend_supported(
+      bool elastic_kv, bool is_aql, bool is_metal, size_t band_pages) noexcept {
+    (void)band_pages;
+    if (is_aql && elastic_kv) return false;
+    if (!is_metal && elastic_kv) return false;
+    return true;
+  }
 
   [[nodiscard]] int32_t standby_idle_s() const noexcept {
 #if ANNUL_MUSE_HAS_GPU
@@ -3280,6 +3441,9 @@ class MuseGlimmerEngine {
 #endif
     model_loaded_ = false;
     initialized_ = false;
+    model_dir_.clear();
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
+    ferry_split_kv_skip_logged_ = false;
     runtime_lora_layers_.clear();
     runtime_lora_infos_.clear();
     runtime_lora_loaded_ = false;
@@ -4547,6 +4711,7 @@ class MuseGlimmerEngine {
     runtime_lora_infos_ = std::move(new_infos);
     runtime_lora_loaded_ = true;
     ++runtime_lora_generation_;
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
     return true;
   }
 
@@ -5137,8 +5302,12 @@ class MuseGlimmerEngine {
     }
     if (reqs.size() > 1u && std::ranges::any_of(reqs, [&](const auto& r) { return slot_ferry_split_tokens(r.slot_id) > 0; })) {
       for (size_t i = 0; i < reqs.size(); ++i) {
-        std::vector<DFlash2TreeStepResult> one;
+        std::vector<DFlash2TreeStepResult> one(1);
         if (!run_dflash2_tree_batch_aql(reqs.subspan(i, 1u), sampling, one, err)) return false;
+        if (one.empty()) {
+          err = "MuseGlimmerEngine: dflash2_tree_decode_batch single-stream returned empty result";
+          return false;
+        }
         outs[i] = std::move(one[0]);
       }
       return true;
@@ -11878,6 +12047,7 @@ class MuseGlimmerEngine {
     if (!alloc_dflash2_scratch_aql(err)) return false;
     dflash2_loaded_ = true;
     reconcile_kv_pool_limit_after_dflash2();
+    ferry_arch_geom_sig_valid_.store(false, std::memory_order_release);
     return true;
   }
 
@@ -33148,8 +33318,13 @@ class MuseGlimmerEngine {
   void init_ferry_client_if_configured() {
 #if ANNUL_FERRY_HAS_POSIX_SOCKETS
     if (!ferry_client_ && !opts_.ferry_vault_endpoint.empty()) {
+      if (opts_.ferry_tenant_salt.empty() || opts_.ferry_tenant_salt == "annul-ferry-v1") {
+        std::fprintf(stderr, "[annul_ferry] WARN: refusing Ferry Hub %s without explicit non-default ferry_tenant_salt\n",
+                     opts_.ferry_vault_endpoint.c_str());
+        return;
+      }
       ferry_client_ = std::make_unique<muse_ferry::MuseFerryClient>(
-          opts_.ferry_vault_endpoint, opts_.ferry_tenant_salt);
+          opts_.ferry_vault_endpoint, opts_.ferry_tenant_salt, opts_.ferry_auth_key);
       std::string ferr;
       double rtt_us = 0.0;
       if (ferry_client_->ping(rtt_us, ferr)) {
@@ -33190,28 +33365,6 @@ class MuseGlimmerEngine {
     return muse_ferry::make_namespace_tag(eff_salt, ferry_arch_geom_sig(), page_mark);
   }
 
-  [[nodiscard]] uint64_t ferry_arch_geom_sig() const noexcept {
-    const uint64_t fields[16] = {
-        static_cast<uint64_t>(arch_.n_layers),
-        static_cast<uint64_t>(arch_.n_heads),
-        static_cast<uint64_t>(arch_.n_kv_heads),
-        static_cast<uint64_t>(arch_.head_dim),
-        static_cast<uint64_t>(arch_.sliding_window),
-        static_cast<uint64_t>(full_lo_geom_.n_layers),
-        static_cast<uint64_t>(full_lo_geom_.row_bytes),
-        static_cast<uint64_t>(full_lo_geom_.v_row_bytes),
-        static_cast<uint64_t>(full_hi_geom_.n_layers),
-        static_cast<uint64_t>(full_hi_geom_.row_bytes),
-        static_cast<uint64_t>(n_swa_layers_),
-        static_cast<uint64_t>(swa_kv_row_bytes_),
-        static_cast<uint64_t>(dflash2_loaded_ ? df_cfg_.n_layers : 0),
-        static_cast<uint64_t>(dflash2_loaded_ ? df_kv_row_bytes_ : 0u),
-        static_cast<uint64_t>(opts_.kv_fwht_salt ? 1u : 0u),
-        static_cast<uint64_t>(blendq_full_k_tq8_ ? 2u : (use_tq4_kv() ? 1u : 0u)),
-    };
-    return muse_ferry::ferry_xxh64(fields, sizeof(fields));
-  }
-
 #if ANNUL_FERRY_HAS_POSIX_SOCKETS
   bool ferry_read_buf_host(const GpuBuf& buf, std::vector<uint8_t>& stage, muse_ferry::FerryConstSpan& out_sp) {
     if (buf.size == 0u) {
@@ -33231,9 +33384,11 @@ class MuseGlimmerEngine {
 
   bool ferry_upload_snapshot(PrefixSnapshot& ps, bool is_standby, bool release_local) {
     if (!ferry_client_ || !ps.owner.keeps || ps.tokens.empty()) return false;
+    const int32_t eff_ttl = page_time_s(ps.owner.ttl_s, idle_limit_s());
+    if (eff_ttl <= 0) return false;
     muse_ferry::FerrySnapshotWireMeta m{};
     m.ns_tag = ferry_namespace_tag(ps.owner.name, ps.page_mark);
-    m.ttl_s = (ps.owner.ttl_s > 0) ? static_cast<uint32_t>(ps.owner.ttl_s) : 0u;
+    m.ttl_s = static_cast<uint32_t>(eff_ttl);
     m.head_hash = ps.head_hash;
     m.arch_geom_sig = ferry_arch_geom_sig();
     m.n_tokens = static_cast<int32_t>(ps.tokens.size());
@@ -33555,6 +33710,23 @@ class MuseGlimmerEngine {
     if (!ferry_vault_active() || opts_.ferry_split_kv_min_tok <= 0 || pp_active() ||
         n_full_hi_layers_ > 0 || full_lo_geom_.n_layers <= 0 ||
         arch_.head_dim != 128 || arch_.n_kv_heads <= 0 || (arch_.n_heads / arch_.n_kv_heads) != 16) {
+      return;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    constexpr bool kIsAql = true;
+#else
+    constexpr bool kIsAql = false;
+#endif
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    constexpr bool kIsMetal = true;
+#else
+    constexpr bool kIsMetal = false;
+#endif
+    if (!ferry_split_kv_backend_supported(opts_.elastic_kv, kIsAql, kIsMetal, full_lo_geom_.band_pages)) {
+      if (!ferry_split_kv_skip_logged_) {
+        ferry_split_kv_skip_logged_ = true;
+        std::fprintf(stderr, "[annul_ferry] Split-KV mount skipped: incompatible with elastic_kv / banded VA layout on this backend\n");
+      }
       return;
     }
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) return;
@@ -35813,6 +35985,10 @@ class MuseGlimmerEngine {
   int32_t n_kv_visits_ = 0;
   std::array<std::atomic<uint64_t>, kMaxLoopTelemetryPasses> loop_exit_counts_{};
   MusePhaseTimings last_phase_timings_{};
+  std::string model_dir_;
+  mutable std::atomic<uint64_t> ferry_arch_geom_sig_cache_{0u};
+  mutable std::atomic<bool> ferry_arch_geom_sig_valid_{false};
+  bool ferry_split_kv_skip_logged_ = false;
 
 #if ANNUL_MUSE_HAS_GPU
   bool vis_loaded_ = false;
