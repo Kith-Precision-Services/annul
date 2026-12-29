@@ -466,8 +466,15 @@ __global__ void __launch_bounds__(128) k_hearth_q8_0_qkv_gemv_multi(
   }
 }
 
+// Universal 16-block LPDDR5X channel stagger for Q8_0 GEMV (covers K=1024/1536/3072/4096/12288).
+__device__ __forceinline__ int32_t dev_q8_gemv_b_start(int32_t nblk, int32_t wave_gid) noexcept {
+  if ((nblk & 15) != 0 || nblk < 32) return 0;
+  const int32_t n_g16 = nblk >> 4;
+  return ((n_g16 >= 8) ? (wave_gid & 7) : (wave_gid % n_g16)) << 4;
+}
+
 // ---------------------------------------------------------------------------
-// 4A. Lean M==1 2-Row-Per-Wave SOA Q8_0 x Q8_1 GEMV (128-bit uint4 + sdot4 + K=4096 stagger!).
+// 4A. Lean M==1 2-Row-Per-Wave SOA Q8_0 x Q8_1 GEMV (128-bit uint4 + sdot4 + universal K stagger!).
 // Grid: (ceil(N / 8), 1, 1), Block: 128.
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 6) k_hearth_q8_0_gemv_m1(
@@ -497,12 +504,13 @@ __global__ void __launch_bounds__(128, 6) k_hearth_q8_0_gemv_m1(
   const int32_t blk_off = lane >> 1;  // 0..15
   const int32_t half = lane & 1;      // 0..1
 
-  // Stagger starting 16-block slice ONLY on power-of-2 multiples of 4096B (K=4096/12288)!
+  // Universal 16-block channel stagger (K=1024/1536/3072/4096/12288), with trailing 16-block tail for nblk%32==16!
   float a0 = 0.0f, a1 = 0.0f;
-  if ((nblk & 127) == 0 && nblk >= 128) {
-    const int32_t b_start = (wave_gid & 7) << 4;
+  if ((nblk & 15) == 0 && nblk >= 32) {
+    const int32_t b_start = dev_q8_gemv_b_start(nblk, wave_gid);
+    int32_t s = 0;
 #pragma unroll 1
-    for (int32_t s = 0; s + 32 <= nblk; s += 32) {
+    for (; s + 32 <= nblk; s += 32) {
       int32_t b0_cur = b_start + s + blk_off;
       if (b0_cur >= nblk) b0_cur -= nblk;
       int32_t b1_cur = b_start + s + 16 + blk_off;
@@ -525,6 +533,19 @@ __global__ void __launch_bounds__(128, 6) k_hearth_q8_0_gemv_m1(
       a1 = fmaf(d1a, static_cast<float>(dev_sdot16(q1a, xva)), a1);
       a0 = fmaf(d0b, static_cast<float>(dev_sdot16(q0b, xvb)), a0);
       a1 = fmaf(d1b, static_cast<float>(dev_sdot16(q1b, xvb)), a1);
+    }
+    if (s < nblk) {
+      int32_t b0_cur = b_start + s + blk_off;
+      if (b0_cur >= nblk) b0_cur -= nblk;
+      const int32_t idx16 = (b0_cur << 1) + half;
+      const uint4 q0 = wq0[idx16];
+      const uint4 q1 = wq1[idx16];
+      const uint4 xv = xq[idx16];
+      const float xs = X_d[b0_cur];
+      const float d0 = dev_f16_to_f32(wd0[b0_cur]) * xs;
+      const float d1 = dev_f16_to_f32(wd1[b0_cur]) * xs;
+      a0 = fmaf(d0, static_cast<float>(dev_sdot16(q0, xv)), a0);
+      a1 = fmaf(d1, static_cast<float>(dev_sdot16(q1, xv)), a1);
     }
   } else {
     int32_t b = blk_off;

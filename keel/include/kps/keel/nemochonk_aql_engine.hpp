@@ -2546,17 +2546,21 @@ class NemoChonkAqlEngine {
     int32_t n_pos = 0;
     int32_t kv_start = 0;
     int32_t kv_rows = 0;
+    int32_t tap_start = 0;
+    int32_t tap_rows = 0;
     int32_t top_k = 64;
     double mean_topk_mass = 0.0;
-    std::vector<uint16_t> trunk_h_bf16;   // [n_pos, D]
-    std::vector<uint16_t> k_bf16;         // [kv_rows, kv_dim]
-    std::vector<uint16_t> v_bf16;         // [kv_rows, kv_dim]
-    std::vector<uint32_t> topk_ids;       // [n_pos, top_k]
-    std::vector<float> topk_probs;        // [n_pos, top_k] (exact softmax prob at temp=1.0)
+    std::vector<uint16_t> trunk_h_bf16;            // [n_pos, D]
+    std::vector<uint16_t> k_bf16;                  // [kv_rows, kv_dim]
+    std::vector<uint16_t> v_bf16;                  // [kv_rows, kv_dim]
+    std::vector<std::vector<uint16_t>> htap_bf16;  // [K_taps][tap_rows, D]
+    std::vector<uint32_t> topk_ids;                // [n_pos, top_k]
+    std::vector<float> topk_probs;                 // [n_pos, top_k] (exact softmax prob at temp=1.0)
   };
 
-  // Capture exact served trunk_last_h (post-output_norm), blk.40 base K/V, and top-K softmax
-  // target distributions for on-policy blk.40 MTP alignment (requires FP16 KV mode).
+  // Capture exact served trunk_last_h (post-output_norm), blk.40 base K/V, optional multi-layer
+  // DFlash-2 taps (post-wide_write_read_rms), and top-K softmax target distributions for on-policy
+  // blk.40 MTP & DFlash-2 alignment (requires FP16 KV mode when capture_kv is true).
   bool capture_mtp_teacher_row(
       std::span<const int32_t> ids,
       int32_t p0,
@@ -2564,13 +2568,16 @@ class NemoChonkAqlEngine {
       int32_t top_k,
       int32_t kv_pre_window,
       MtpTeacherRowCapture& out,
-      std::string& err) {
+      std::string& err,
+      const std::vector<int32_t>& tap_layers = {},
+      int32_t tap_pre_window = 0,
+      bool capture_kv = true) {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (!model_loaded_ || !has_mtp()) {
+    if (!model_loaded_ || (capture_kv && !has_mtp())) {
       err = "capture_mtp_teacher_row requires loaded NemoChonk model with MTP";
       return false;
     }
-    if (use_tq4_kv()) {
+    if (capture_kv && use_tq4_kv()) {
       err = "capture_mtp_teacher_row requires --kv-quant fp16 for exact blk.40 KV readback";
       return false;
     }
@@ -2579,6 +2586,12 @@ class NemoChonkAqlEngine {
       err = "capture_mtp_teacher_row invalid p0/n_pos/top_k bounds";
       return false;
     }
+    for (int32_t tl : tap_layers) {
+      if (tl < 0 || tl >= arch_.n_blocks) {
+        err = "capture_mtp_teacher_row tap layer out of range";
+        return false;
+      }
+    }
     const int32_t D = arch_.dim;
     const int32_t V = arch_.vocab_size;
     const int32_t K = std::min(top_k, V);
@@ -2586,38 +2599,12 @@ class NemoChonkAqlEngine {
     const int32_t cap_sup_end = p0 + n_pos;
     const int32_t kv_start = (kv_pre_window >= 0) ? std::max(0, p0 - kv_pre_window) : 0;
     const int32_t kv_end = cap_sup_end - 1;  // m_pos in [kv_start .. kv_end)
-    const int32_t kv_rows = std::max(0, kv_end - kv_start);
-
-    reset_slot(0);
-    select_slot(0);
-
-    std::vector<float> all_h(static_cast<size_t>(cap_sup_end) * static_cast<size_t>(D), 0.0f);
-    std::vector<int32_t> am;
-    std::vector<float> chunk_h;
-    // 1. Prompt prefix [0..p0) without logits
-    for (int32_t off = 0; off < p0; ) {
-      const int32_t chunk = std::min(opts_.max_batch, p0 - off);
-      if (!forward_trunk_impl(ids.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk)),
-                              0, am, nullptr, &chunk_h, err)) {
-        return false;
-      }
-      std::memcpy(all_h.data() + static_cast<size_t>(off) * static_cast<size_t>(D),
-                  chunk_h.data(), static_cast<size_t>(chunk) * static_cast<size_t>(D) * sizeof(float));
-      off += chunk;
-    }
-
-    // 2. Supervised positions [p0..p0+n_pos) with full-vocab logits in bounded chunks
-    out = {};
-    out.p0 = p0;
-    out.n_pos = n_pos;
-    out.kv_start = kv_start;
-    out.kv_rows = kv_rows;
-    out.top_k = K;
-    out.trunk_h_bf16.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(D));
-    out.topk_ids.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(K));
-    out.topk_probs.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(K));
-    out.k_bf16.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(kv_dim));
-    out.v_bf16.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(kv_dim));
+    const int32_t kv_rows = capture_kv ? std::max(0, kv_end - kv_start) : 0;
+    const bool want_taps = !tap_layers.empty();
+    const int32_t tap_start = want_taps
+                                  ? ((tap_pre_window >= 0) ? std::max(0, p0 - tap_pre_window) : 0)
+                                  : cap_sup_end;
+    const int32_t tap_rows = want_taps ? std::max(0, cap_sup_end - tap_start) : 0;
 
     auto f32_to_bf16_rne = [](float x) -> uint16_t {
       uint32_t u = 0;
@@ -2627,18 +2614,94 @@ class NemoChonkAqlEngine {
       return static_cast<uint16_t>(u >> 16);
     };
 
+    reset_slot(0);
+    select_slot(0);
+
+    out = {};
+    out.p0 = p0;
+    out.n_pos = n_pos;
+    out.kv_start = kv_start;
+    out.kv_rows = kv_rows;
+    out.tap_start = tap_start;
+    out.tap_rows = tap_rows;
+    out.top_k = K;
+    out.trunk_h_bf16.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(D));
+    out.topk_ids.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(K));
+    out.topk_probs.resize(static_cast<size_t>(n_pos) * static_cast<size_t>(K));
+    out.k_bf16.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(kv_dim));
+    out.v_bf16.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(kv_dim));
+    if (want_taps) {
+      out.htap_bf16.resize(tap_layers.size());
+      for (auto& tb : out.htap_bf16) {
+        tb.reserve(static_cast<size_t>(tap_rows) * static_cast<size_t>(D));
+      }
+    }
+
+    auto append_chunk_taps = [&](const std::vector<std::vector<float>>& chunk_taps, int32_t chunk_len) {
+      if (!want_taps) return;
+      const size_t n_el = static_cast<size_t>(chunk_len) * static_cast<size_t>(D);
+      for (size_t ti = 0; ti < tap_layers.size(); ++ti) {
+        auto& dst = out.htap_bf16[ti];
+        const auto& src = chunk_taps[ti];
+        for (size_t i = 0; i < n_el && i < src.size(); ++i) {
+          dst.push_back(f32_to_bf16_rne(src[i]));
+        }
+      }
+    };
+
+    std::vector<float> all_h(static_cast<size_t>(cap_sup_end) * static_cast<size_t>(D), 0.0f);
+    std::vector<int32_t> am;
+    std::vector<float> chunk_h;
+    std::vector<std::vector<float>> chunk_taps;
+    // 1a. Prompt prefix [0..pre_tap_end) without logits or taps
+    const int32_t pre_tap_end = want_taps ? std::min(p0, tap_start) : p0;
+    for (int32_t off = 0; off < pre_tap_end; ) {
+      const int32_t chunk = std::min(opts_.max_batch, pre_tap_end - off);
+      chunk_h.clear();
+      if (!forward_trunk_chunk_impl(ids.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk)),
+                                    0, am, nullptr, &chunk_h, std::span<const int32_t>{},
+                                    nullptr, false, err)) {
+        return false;
+      }
+      std::memcpy(all_h.data() + static_cast<size_t>(off) * static_cast<size_t>(D),
+                  chunk_h.data(), static_cast<size_t>(chunk) * static_cast<size_t>(D) * sizeof(float));
+      off += chunk;
+    }
+    // 1b. Prompt tap pre-window [pre_tap_end..p0) without logits, with taps
+    for (int32_t off = pre_tap_end; off < p0; ) {
+      const int32_t chunk = std::min(opts_.max_batch, p0 - off);
+      chunk_h.clear();
+      if (!forward_trunk_chunk_impl(ids.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk)),
+                                    0, am, nullptr, &chunk_h, std::span<const int32_t>{},
+                                    nullptr, false, err, nullptr, 1, nullptr, nullptr,
+                                    0, -1, false, &tap_layers, &chunk_taps)) {
+        return false;
+      }
+      std::memcpy(all_h.data() + static_cast<size_t>(off) * static_cast<size_t>(D),
+                  chunk_h.data(), static_cast<size_t>(chunk) * static_cast<size_t>(D) * sizeof(float));
+      append_chunk_taps(chunk_taps, chunk);
+      off += chunk;
+    }
+
+    // 2. Supervised positions [p0..p0+n_pos) with full-vocab logits in bounded chunks
     const int32_t logit_chunk = std::max(1, std::min(64, opts_.max_batch));
     std::vector<std::vector<float>> chunk_logits;
     std::vector<int32_t> idx_order(static_cast<size_t>(V));
     double mass_sum = 0.0;
     for (int32_t off = 0; off < n_pos; ) {
       const int32_t chunk = std::min(logit_chunk, n_pos - off);
-      if (!forward_trunk_impl(ids.subspan(static_cast<size_t>(p0 + off), static_cast<size_t>(chunk)),
-                              chunk, am, nullptr, &chunk_h, err, &chunk_logits)) {
+      chunk_h.clear();
+      if (!forward_trunk_chunk_impl(ids.subspan(static_cast<size_t>(p0 + off), static_cast<size_t>(chunk)),
+                                    chunk, am, nullptr, &chunk_h, std::span<const int32_t>{},
+                                    &chunk_logits, false, err, nullptr, 1, nullptr, nullptr,
+                                    0, -1, false,
+                                    want_taps ? &tap_layers : nullptr,
+                                    want_taps ? &chunk_taps : nullptr)) {
         return false;
       }
       std::memcpy(all_h.data() + static_cast<size_t>(p0 + off) * static_cast<size_t>(D),
                   chunk_h.data(), static_cast<size_t>(chunk) * static_cast<size_t>(D) * sizeof(float));
+      append_chunk_taps(chunk_taps, chunk);
       for (int32_t j = 0; j < chunk; ++j) {
         const int32_t local = off + j;
         const auto& lg = chunk_logits[static_cast<size_t>(j)];
@@ -2723,6 +2786,9 @@ class NemoChonkAqlEngine {
     (void)top_k;
     (void)kv_pre_window;
     (void)out;
+    (void)tap_layers;
+    (void)tap_pre_window;
+    (void)capture_kv;
     err = "capture_mtp_teacher_row requires ANNUL_HAS_CATALYST_AQL";
     return false;
 #endif
@@ -3134,6 +3200,11 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* lm_head_2b_score_m8 = nullptr;
     const catalyst::AqlKernelInfo* lm_head_2b_score_gather = nullptr;
     const catalyst::AqlKernelInfo* lm_head_topk_radix = nullptr;
+    const catalyst::AqlKernelInfo* lm_head_topk_clear = nullptr;
+    const catalyst::AqlKernelInfo* lm_head_topk_hist = nullptr;
+    const catalyst::AqlKernelInfo* lm_head_topk_pick = nullptr;
+    const catalyst::AqlKernelInfo* lm_head_topk_emit = nullptr;
+    const catalyst::AqlKernelInfo* lm_head_topk_finalize = nullptr;
     const catalyst::AqlKernelInfo* q8_gemv_gather = nullptr;
     const catalyst::AqlKernelInfo* bf16_gemv_gather = nullptr;
     const catalyst::AqlKernelInfo* shortlist_minp_extract = nullptr;
@@ -3218,9 +3289,11 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* compact_kv_rows = nullptr;
     // R3 Performance kernels
     const catalyst::AqlKernelInfo* q8_iu8_wmma16 = nullptr;
+    const catalyst::AqlKernelInfo* q8_iu8_wmma16_32n = nullptr;
     const catalyst::AqlKernelInfo* q8_iu8_wmma32 = nullptr;
     const catalyst::AqlKernelInfo* q8_iu8_wmma48 = nullptr;
     const catalyst::AqlKernelInfo* q8_iu8_multi_wmma16 = nullptr;
+    const catalyst::AqlKernelInfo* q8_iu8_multi_wmma16_32n = nullptr;
     const catalyst::AqlKernelInfo* q8_iu8_multi_wmma32 = nullptr;
     const catalyst::AqlKernelInfo* q8_iu8_multi_wmma48 = nullptr;
     const catalyst::AqlKernelInfo* q8_iu8_multi_wmma64 = nullptr;
@@ -3380,9 +3453,11 @@ class NemoChonkAqlEngine {
     try_find("k_pixtral_attn_hd128_f32", k_.vis_attn_hd128_f32);
     try_find("k_pixtral_swiglu_bf16", k_.vis_swiglu_bf16);
     try_find("k_pixtral_gelu_tanh_bf16", k_.vis_gelu_tanh_bf16);
+    try_find("k_nc_q8_iu8_wmma16_32n", k_.q8_iu8_wmma16_32n);
     try_find("k_nc_q8_iu8_wmma32", k_.q8_iu8_wmma32);
     try_find("k_nc_q8_iu8_wmma48", k_.q8_iu8_wmma48);
     try_find("k_nc_q8_iu8_multi_wmma16", k_.q8_iu8_multi_wmma16);
+    try_find("k_nc_q8_iu8_multi_wmma16_32n", k_.q8_iu8_multi_wmma16_32n);
     try_find("k_nc_q8_iu8_multi_wmma32", k_.q8_iu8_multi_wmma32);
     try_find("k_nc_q8_iu8_multi_wmma48", k_.q8_iu8_multi_wmma48);
     try_find("k_nc_q8_iu8_multi_wmma64", k_.q8_iu8_multi_wmma64);
@@ -3413,6 +3488,11 @@ class NemoChonkAqlEngine {
     try_find("k_nc_lm_head_2b_score_m8", k_.lm_head_2b_score_m8);
     try_find("k_nc_lm_head_2b_score_gather", k_.lm_head_2b_score_gather);
     try_find("k_nc_lm_head_topk_radix", k_.lm_head_topk_radix);
+    try_find("k_nc_lm_head_topk_clear", k_.lm_head_topk_clear);
+    try_find("k_nc_lm_head_topk_hist", k_.lm_head_topk_hist);
+    try_find("k_nc_lm_head_topk_pick", k_.lm_head_topk_pick);
+    try_find("k_nc_lm_head_topk_emit", k_.lm_head_topk_emit);
+    try_find("k_nc_lm_head_topk_finalize", k_.lm_head_topk_finalize);
     try_find("k_nc_q8_gemv_gather", k_.q8_gemv_gather);
     try_find("k_nc_bf16_gemv_gather", k_.bf16_gemv_gather);
     try_find("k_nc_shortlist_minp_extract", k_.shortlist_minp_extract);
@@ -4228,20 +4308,24 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* ki = nullptr;
     bool is_wmma = false;
     uint32_t m_tile = 16u;
+    uint32_t n_tile = 128u;
+    uint16_t bx = 128u;
     if (m_rows == 1) {
       ki = k_.q8_multi_proj_m1;
     } else if (m_rows <= 4) {
       ki = k_.q8_multi_proj;
+    } else if (m_rows <= 16 && (K & 31) == 0 && k_.q8_iu8_multi_wmma16_32n != nullptr) {
+      ki = k_.q8_iu8_multi_wmma16_32n; is_wmma = true; m_tile = 16u; n_tile = 32u; bx = 64u;
     } else if (m_rows <= 8 && k_.q8_multi_proj_m8 != nullptr) {
       ki = k_.q8_multi_proj_m8;
     } else if (m_rows <= 16 && k_.q8_iu8_multi_wmma16 != nullptr) {
-      ki = k_.q8_iu8_multi_wmma16; is_wmma = true; m_tile = 16u;
+      ki = k_.q8_iu8_multi_wmma16; is_wmma = true; m_tile = 16u; n_tile = 128u; bx = 256u;
     } else if (m_rows <= 32 && k_.q8_iu8_multi_wmma32 != nullptr) {
-      ki = k_.q8_iu8_multi_wmma32; is_wmma = true; m_tile = 32u;
+      ki = k_.q8_iu8_multi_wmma32; is_wmma = true; m_tile = 32u; n_tile = 128u; bx = 256u;
     } else if (m_rows <= 48 && k_.q8_iu8_multi_wmma48 != nullptr) {
-      ki = k_.q8_iu8_multi_wmma48; is_wmma = true; m_tile = 48u;
+      ki = k_.q8_iu8_multi_wmma48; is_wmma = true; m_tile = 48u; n_tile = 128u; bx = 256u;
     } else if (m_rows >= 33 && k_.q8_iu8_multi_wmma64 != nullptr) {
-      ki = k_.q8_iu8_multi_wmma64; is_wmma = true; m_tile = 64u;
+      ki = k_.q8_iu8_multi_wmma64; is_wmma = true; m_tile = 64u; n_tile = 128u; bx = 256u;
     }
     if (ki == nullptr || (is_wmma && (K & 31) != 0)) return true;
     int32_t total_n = 0;
@@ -4252,7 +4336,8 @@ class NemoChonkAqlEngine {
         return true;
       }
       total_n += mats[i]->rows;
-      total_g += static_cast<uint32_t>((mats[i]->rows + 127) / 128);
+      total_g += static_cast<uint32_t>((mats[i]->rows + static_cast<int32_t>(n_tile) - 1) /
+                                       static_cast<int32_t>(n_tile));
     }
     handled = true;
     auto g_va = [&](int32_t i) -> uint64_t { return (i < n_mats) ? mats[i]->va : 0ull; };
@@ -4261,7 +4346,6 @@ class NemoChonkAqlEngine {
     auto g_n  = [&](int32_t i) -> int32_t  { return (i < n_mats) ? mats[i]->rows : 0; };
     const uint32_t gx = is_wmma ? total_g : static_cast<uint32_t>((total_n + 7) / 8);
     const uint32_t gy = is_wmma ? static_cast<uint32_t>((m_rows + static_cast<int32_t>(m_tile) - 1) / static_cast<int32_t>(m_tile)) : 1u;
-    const uint16_t bx = is_wmma ? 256u : 128u;
     return emit_impl(ki, gx, gy, 1, bx, 1, 1, first_barrier,
                      [&](catalyst::KernargPacker& kp) {
                        bool ok = true;
@@ -4524,6 +4608,17 @@ class NemoChonkAqlEngine {
       }
       if (m_rows <= 4) {
         return emit_impl(k_.q8_gemv_m4, static_cast<uint32_t>((N + 7) / 8), 1, 1, 128, 1, 1, barrier,
+                         [&](catalyst::KernargPacker& kp) {
+                           return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
+                                  kp.push<int32_t>(mat.sc_stride, err) &&
+                                  kp.push_ptr(x_qs_va, err) && kp.push_ptr(x_qd_va, err) &&
+                                  kp.push_ptr(y_va, err) && kp.push<int32_t>(m_rows, err) &&
+                                  kp.push<int32_t>(N, err) && kp.push<int32_t>(K, err) &&
+                                  kp.push<int32_t>(add_res, err);
+                         });
+      }
+      if (m_rows <= 16 && (K & 31) == 0 && k_.q8_iu8_wmma16_32n != nullptr) {
+        return emit_impl(k_.q8_iu8_wmma16_32n, static_cast<uint32_t>((N + 31) / 32), 1, 1, 64, 1, 1, barrier,
                          [&](catalyst::KernargPacker& kp) {
                            return kp.push_ptr(mat.va, err) && kp.push_ptr(mat.sc_va, err) &&
                                   kp.push<int32_t>(mat.sc_stride, err) &&
@@ -5614,7 +5709,12 @@ class NemoChonkAqlEngine {
       std::vector<MinpRowData>* out_minp_rows = nullptr,
       int32_t block_begin = 0,
       int32_t block_end = -1,
-      bool use_prefill_streams = false) {
+      bool use_prefill_streams = false,
+      const std::vector<int32_t>* tap_layers = nullptr,
+      std::vector<std::vector<float>>* out_taps = nullptr) {
+    if (tap_layers && out_taps) {
+      out_taps->assign(tap_layers->size(), {});
+    }
     const int32_t eff_block_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
     const int32_t eff_block_end = (block_end < 0)
                                       ? arch_.n_blocks
@@ -6242,10 +6342,12 @@ class NemoChonkAqlEngine {
         const int32_t q_dim_gdp = arch_.gdp_n_v_heads * 128;
         const int32_t k_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * 128;
         const int32_t v_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads * 64;
-        const size_t total_conv_bytes =
-            static_cast<size_t>(M) * static_cast<size_t>(q_dim_gdp + k_dim_gdp + v_dim_gdp) * sizeof(uint16_t);
+        constexpr int32_t kGdpPrefillStripMax = 512;
+        const int32_t max_strip_m = std::min<int32_t>(M, kGdpPrefillStripMax);
+        const size_t strip_conv_bytes =
+            static_cast<size_t>(max_strip_m) * static_cast<size_t>(q_dim_gdp + k_dim_gdp + v_dim_gdp) * sizeof(uint16_t);
         const bool use_parallel_gdp =
-            (!is_multi && M >= 32 && !record_gdp_trace && arch_.gdp_num_householder <= 4 && total_conv_bytes <= moe_act_bytes_);
+            (!is_multi && M >= 32 && !record_gdp_trace && arch_.gdp_num_householder <= 4 && strip_conv_bytes <= moe_act_bytes_);
         if (is_multi) {
           const uint64_t c_ptrs_va = sc_va(sc_.slot_conv_ptrs_off) + static_cast<size_t>(db.gdp_idx) * ns_ptrs * sizeof(uint64_t);
           const uint64_t s_ptrs_va = sc_va(sc_.slot_ssm_ptrs_off) + static_cast<size_t>(db.gdp_idx) * ns_ptrs * sizeof(uint64_t);
@@ -6330,46 +6432,68 @@ class NemoChonkAqlEngine {
             }
           }
         } else if (use_parallel_gdp) {
-          const uint64_t q_conv_va = sc_va(sc_.moe_act_off);
-          const uint64_t k_conv_va = q_conv_va + static_cast<size_t>(M) * q_dim_gdp * sizeof(uint16_t);
-          const uint64_t v_conv_va = k_conv_va + static_cast<size_t>(M) * k_dim_gdp * sizeof(uint16_t);
-          if (!emit(k_.gdp_prefill_conv, static_cast<uint32_t>(arch_.gdp_n_v_heads),
-                    static_cast<uint32_t>((M + 15) / 16), 1, 128, 1, 1,
-                    [&](catalyst::KernargPacker& kp) {
-                      return kp.push_ptr(sc_va(sc_.q_off), err) &&
-                             kp.push_ptr(sc_va(sc_.k_off), err) &&
-                             kp.push_ptr(sc_va(sc_.v_off), err) &&
-                             kp.push_ptr(db.ssm_conv1d, err) &&
-                             kp.push_ptr(conv_va, err) &&
-                             kp.push_ptr(q_conv_va, err) &&
-                             kp.push_ptr(k_conv_va, err) &&
-                             kp.push_ptr(v_conv_va, err) &&
-                             kp.push<int32_t>(M, err) &&
-                             kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
-                             kp.push<int32_t>(arch_.gdp_num_householder, err);
-                    }) ||
-              !emit(k_.gdp_prefill_recur, static_cast<uint32_t>(arch_.gdp_n_v_heads), 4, 1, 128, 1, 1,
-                    [&](catalyst::KernargPacker& kp) {
-                      return kp.push_ptr(sc_va(sc_.q_off), err) &&
-                             kp.push_ptr(sc_va(sc_.k_off), err) &&
-                             kp.push_ptr(sc_va(sc_.v_off), err) &&
-                             kp.push_ptr(q_conv_va, err) &&
-                             kp.push_ptr(k_conv_va, err) &&
-                             kp.push_ptr(v_conv_va, err) &&
-                             kp.push_ptr(sc_va(sc_.decay_off), err) &&
-                             kp.push_ptr(sc_va(sc_.beta_off), err) &&
-                             kp.push_ptr(db.ssm_a, err) &&
-                             kp.push_ptr(db.ssm_dt_bias, err) &&
-                             kp.push_ptr(conv_va, err) &&
-                             kp.push_ptr(ssm_va, err) &&
-                             kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
-                             kp.push<int32_t>(M, err) &&
-                             kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
-                             kp.push<int32_t>(arch_.gdp_num_householder, err) &&
-                             kp.push<int32_t>(arch_.gdp_has_decay_min ? 1 : 0, err) &&
-                             kp.push<float>(arch_.gdp_decay_min, err);
-                    }) ||
-              !emit(k_.gdp_norm_gate_quant, static_cast<uint32_t>(arch_.gdp_n_v_heads),
+          // 512-token sub-sliced GDP prefill keeps FP16 q/k/v_conv (~16.5 MiB) 100% resident inside 32 MiB MALL.
+          // Halving any rem in (512, 544) guarantees every strip has ms >= 16 >= 3 so conv_state always updates!
+          const int32_t beta_dim_gdp = arch_.gdp_num_householder * arch_.gdp_n_v_heads;
+          const int32_t out_dim_gdp = arch_.gdp_n_v_heads * 64;
+          for (int32_t m_off = 0; m_off < M;) {
+            const int32_t rem = M - m_off;
+            const int32_t ms = (rem <= kGdpPrefillStripMax)
+                                   ? rem
+                                   : ((rem < kGdpPrefillStripMax + 32) ? (rem / 2) : kGdpPrefillStripMax);
+            const uint64_t q_in_va = sc_va(sc_.q_off) + static_cast<size_t>(m_off) * q_dim_gdp * sizeof(float);
+            const uint64_t k_in_va = sc_va(sc_.k_off) + static_cast<size_t>(m_off) * k_dim_gdp * sizeof(float);
+            const uint64_t v_in_va = sc_va(sc_.v_off) + static_cast<size_t>(m_off) * v_dim_gdp * sizeof(float);
+            const uint64_t dec_in_va =
+                sc_va(sc_.decay_off) + static_cast<size_t>(m_off) * arch_.gdp_n_v_heads * sizeof(float);
+            const uint64_t beta_in_va =
+                sc_va(sc_.beta_off) + static_cast<size_t>(m_off) * beta_dim_gdp * sizeof(float);
+            const uint64_t raw_out_va =
+                sc_va(sc_.attn_out_off) + static_cast<size_t>(m_off) * out_dim_gdp * sizeof(float);
+            const uint64_t q_conv_va = sc_va(sc_.moe_act_off);
+            const uint64_t k_conv_va = q_conv_va + static_cast<size_t>(ms) * q_dim_gdp * sizeof(uint16_t);
+            const uint64_t v_conv_va = k_conv_va + static_cast<size_t>(ms) * k_dim_gdp * sizeof(uint16_t);
+            if (!emit(k_.gdp_prefill_conv, static_cast<uint32_t>(arch_.gdp_n_v_heads),
+                      static_cast<uint32_t>((ms + 15) / 16), 1, 128, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(q_in_va, err) &&
+                               kp.push_ptr(k_in_va, err) &&
+                               kp.push_ptr(v_in_va, err) &&
+                               kp.push_ptr(db.ssm_conv1d, err) &&
+                               kp.push_ptr(conv_va, err) &&
+                               kp.push_ptr(q_conv_va, err) &&
+                               kp.push_ptr(k_conv_va, err) &&
+                               kp.push_ptr(v_conv_va, err) &&
+                               kp.push<int32_t>(ms, err) &&
+                               kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
+                               kp.push<int32_t>(arch_.gdp_num_householder, err);
+                      }) ||
+                !emit(k_.gdp_prefill_recur, static_cast<uint32_t>(arch_.gdp_n_v_heads), 4, 1, 128, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(q_in_va, err) &&
+                               kp.push_ptr(k_in_va, err) &&
+                               kp.push_ptr(v_in_va, err) &&
+                               kp.push_ptr(q_conv_va, err) &&
+                               kp.push_ptr(k_conv_va, err) &&
+                               kp.push_ptr(v_conv_va, err) &&
+                               kp.push_ptr(dec_in_va, err) &&
+                               kp.push_ptr(beta_in_va, err) &&
+                               kp.push_ptr(db.ssm_a, err) &&
+                               kp.push_ptr(db.ssm_dt_bias, err) &&
+                               kp.push_ptr(conv_va, err) &&
+                               kp.push_ptr(ssm_va, err) &&
+                               kp.push_ptr(raw_out_va, err) &&
+                               kp.push<int32_t>(ms, err) &&
+                               kp.push<int32_t>(arch_.gdp_n_v_heads, err) &&
+                               kp.push<int32_t>(arch_.gdp_num_householder, err) &&
+                               kp.push<int32_t>(arch_.gdp_has_decay_min ? 1 : 0, err) &&
+                               kp.push<float>(arch_.gdp_decay_min, err);
+                      })) {
+              return false;
+            }
+            m_off += ms;
+          }
+          if (!emit(k_.gdp_norm_gate_quant, static_cast<uint32_t>(arch_.gdp_n_v_heads),
                     static_cast<uint32_t>(M), 1, 64, 1, 1,
                     [&](catalyst::KernargPacker& kp) {
                       return kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
@@ -7024,54 +7148,74 @@ class NemoChonkAqlEngine {
 
       // FFN sublayer (Dense OR Latent Shortcut MXFP4 MoE)
       auto emit_ffn_write_and_next = [&](uint64_t ffn_upd2_va) -> bool {
+        auto maybe_capture_tap = [&]() -> bool {
+          if (!tap_layers || !out_taps || tap_layers->empty()) return true;
+          for (size_t ti = 0; ti < tap_layers->size(); ++ti) {
+            if ((*tap_layers)[ti] == b) {
+              if (!flush_burst()) return false;
+              std::atomic_thread_fence(std::memory_order_acquire);
+              const float* h_ptr =
+                  reinterpret_cast<const float*>(scratch_buf_.cpu_bytes() + sc_.norm1_f32_off);
+              auto& dst = (*out_taps)[ti];
+              dst.insert(dst.end(), h_ptr, h_ptr + static_cast<size_t>(M) * static_cast<size_t>(D));
+            }
+          }
+          return true;
+        };
         if (b + 1 < eff_block_end) {
           const auto& nb = dev_blocks_[static_cast<size_t>(b + 1)];
           const bool nxt_dual = nb.has_moe && nb.has_shortcut_moe && (nb.hc_moe_read != 0);
           next_attn_preloaded = true;
-          return emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
-                      [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(streams_base_va, err) &&
-                               kp.push_ptr(sc_va(sc_.upd1_off), err) &&
-                               kp.push_ptr(ffn_upd2_va, err) &&
-                               kp.push_ptr(db.hc_ffn_write, err) &&
-                               kp.push_ptr(db.hc_ffn_mix, err) &&
-                               kp.push_ptr(nb.hc_attn_read, err) &&
-                               kp.push_ptr(nb.attn_norm, err) &&
-                               kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
-                               kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
-                               kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                               kp.push_ptr(x1_bf16_va, err) &&
-                               kp.push_ptr(nxt_dual ? nb.hc_moe_read : 0ull, err) &&
-                               kp.push_ptr(nxt_dual ? nb.ffn_pre_exp_norm : 0ull, err) &&
-                               kp.push_ptr(nxt_dual ? sc_va(sc_.norm2_f32_off) : 0ull, err) &&
-                               kp.push_ptr(nxt_dual ? sc_va(sc_.x2_qs_off) : 0ull, err) &&
-                               kp.push_ptr(nxt_dual ? sc_va(sc_.x2_qd_off) : 0ull, err) &&
-                               kp.push_ptr(nxt_dual ? x2_bf16_va : 0ull, err) &&
-                               kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
-                               kp.push<int32_t>(S, err) && kp.push<float>(arch_.norm_eps, err);
-                      });
+          if (!emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](catalyst::KernargPacker& kp) {
+                      return kp.push_ptr(streams_base_va, err) &&
+                             kp.push_ptr(sc_va(sc_.upd1_off), err) &&
+                             kp.push_ptr(ffn_upd2_va, err) &&
+                             kp.push_ptr(db.hc_ffn_write, err) &&
+                             kp.push_ptr(db.hc_ffn_mix, err) &&
+                             kp.push_ptr(nb.hc_attn_read, err) &&
+                             kp.push_ptr(nb.attn_norm, err) &&
+                             kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
+                             kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                             kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
+                             kp.push_ptr(x1_bf16_va, err) &&
+                             kp.push_ptr(nxt_dual ? nb.hc_moe_read : 0ull, err) &&
+                             kp.push_ptr(nxt_dual ? nb.ffn_pre_exp_norm : 0ull, err) &&
+                             kp.push_ptr(nxt_dual ? sc_va(sc_.norm2_f32_off) : 0ull, err) &&
+                             kp.push_ptr(nxt_dual ? sc_va(sc_.x2_qs_off) : 0ull, err) &&
+                             kp.push_ptr(nxt_dual ? sc_va(sc_.x2_qd_off) : 0ull, err) &&
+                             kp.push_ptr(nxt_dual ? x2_bf16_va : 0ull, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<int32_t>(S, err) && kp.push<float>(arch_.norm_eps, err);
+                    })) {
+            return false;
+          }
+          return maybe_capture_tap();
         }
         if (eff_block_end == arch_.n_blocks && n_final == M) {
           final_head_preloaded = true;
-          return emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
-                      [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(streams_base_va, err) &&
-                               kp.push_ptr(sc_va(sc_.upd1_off), err) &&
-                               kp.push_ptr(ffn_upd2_va, err) &&
-                               kp.push_ptr(db.hc_ffn_write, err) &&
-                               kp.push_ptr(db.hc_ffn_mix, err) &&
-                               kp.push_ptr(dev_hc_head_read_, err) &&
-                               kp.push_ptr(dev_output_norm_, err) &&
-                               kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
-                               kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
-                               kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
-                               kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
-                               kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
-                               kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
-                               kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
-                               kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
-                               kp.push<int32_t>(S, err) && kp.push<float>(arch_.norm_eps, err);
-                      });
+          if (!emit(k_.wide_write_read_rms, static_cast<uint32_t>(M), 1, 1, 256, 1, 1,
+                    [&](catalyst::KernargPacker& kp) {
+                      return kp.push_ptr(streams_base_va, err) &&
+                             kp.push_ptr(sc_va(sc_.upd1_off), err) &&
+                             kp.push_ptr(ffn_upd2_va, err) &&
+                             kp.push_ptr(db.hc_ffn_write, err) &&
+                             kp.push_ptr(db.hc_ffn_mix, err) &&
+                             kp.push_ptr(dev_hc_head_read_, err) &&
+                             kp.push_ptr(dev_output_norm_, err) &&
+                             kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
+                             kp.push_ptr(sc_va(sc_.x_qs_off), err) &&
+                             kp.push_ptr(sc_va(sc_.x_qd_off), err) &&
+                             kp.push_ptr(sc_va(sc_.x_bf16_off), err) &&
+                             kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                             kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                             kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                             kp.push<int32_t>(S, err) && kp.push<float>(arch_.norm_eps, err);
+                    })) {
+            return false;
+          }
+          return maybe_capture_tap();
         }
         return emit(k_.wide_write, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1,
                     256, 1, 1, [&](catalyst::KernargPacker& kp) {
@@ -7449,6 +7593,68 @@ class NemoChonkAqlEngine {
         const uint64_t out_margin_va = sl_scratch_buf_.va + sl_out_margin_off_;
         const uint64_t force_ids_va = sc_va(sc_.tok_off);
         const int32_t n_force = std::min<int32_t>(M, kLmHeadMaxForceIds);
+        const bool has_split_topk =
+            (k_.lm_head_topk_clear != nullptr && k_.lm_head_topk_hist != nullptr &&
+             k_.lm_head_topk_pick != nullptr && k_.lm_head_topk_emit != nullptr &&
+             k_.lm_head_topk_finalize != nullptr);
+        auto emit_lm_head_topk = [&](uint64_t sc_in_va, uint64_t in_ids_va, uint64_t f_ids_va,
+                                     int32_t nf, uint64_t o_ids_va, uint64_t o_cnt_va,
+                                     uint64_t o_margin_va, int32_t rc_rows, int32_t n_in,
+                                     int32_t k_sel, int32_t id_str) -> bool {
+          if (has_split_topk && n_in > 16384 && n_in > k_sel && k_sel > 0) {
+            const uint32_t n_splits = std::clamp<uint32_t>(
+                static_cast<uint32_t>((n_in + 4095) / 4096), 1u, (rc_rows <= 2) ? 32u : 16u);
+            const uint64_t hist_va = sc_va(sc_.dsa_topk_hist_off);
+            const uint64_t state_va = sc_va(sc_.dsa_topk_state_off);
+            if (!emit(k_.lm_head_topk_clear, static_cast<uint32_t>(rc_rows), 1, 1, 256, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(hist_va, err) && kp.push_ptr(state_va, err) &&
+                               kp.push<int32_t>(rc_rows, err) && kp.push<int32_t>(n_in, err) &&
+                               kp.push<int32_t>(k_sel, err) && kp.push<int32_t>(id_str, err);
+                      })) {
+              return false;
+            }
+            for (int32_t pass = 0; pass < 3; ++pass) {
+              if (!emit(k_.lm_head_topk_hist, n_splits, static_cast<uint32_t>(rc_rows), 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(sc_in_va, err) && kp.push_ptr(hist_va, err) &&
+                                 kp.push_ptr(state_va, err) && kp.push<int32_t>(rc_rows, err) &&
+                                 kp.push<int32_t>(n_in, err) && kp.push<int32_t>(pass, err);
+                        }) ||
+                  !emit(k_.lm_head_topk_pick, static_cast<uint32_t>(rc_rows), 1, 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(hist_va, err) && kp.push_ptr(state_va, err) &&
+                                 kp.push<int32_t>(rc_rows, err) && kp.push<int32_t>(pass, err);
+                        })) {
+                return false;
+              }
+            }
+            return emit(k_.lm_head_topk_emit, n_splits, static_cast<uint32_t>(rc_rows), 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(sc_in_va, err) && kp.push_ptr(in_ids_va, err) &&
+                                 kp.push_ptr(state_va, err) && kp.push_ptr(o_ids_va, err) &&
+                                 kp.push<int32_t>(rc_rows, err) && kp.push<int32_t>(n_in, err) &&
+                                 kp.push<int32_t>(id_str, err);
+                        }) &&
+                   emit(k_.lm_head_topk_finalize, static_cast<uint32_t>(rc_rows), 1, 1, 256, 1, 1,
+                        [&](catalyst::KernargPacker& kp) {
+                          return kp.push_ptr(state_va, err) && kp.push_ptr(f_ids_va, err) &&
+                                 kp.push<int32_t>(nf, err) && kp.push_ptr(o_ids_va, err) &&
+                                 kp.push_ptr(o_cnt_va, err) && kp.push_ptr(o_margin_va, err) &&
+                                 kp.push<int32_t>(rc_rows, err) && kp.push<int32_t>(id_str, err) &&
+                                 kp.push<int32_t>(V, err);
+                        });
+          }
+          return emit(k_.lm_head_topk_radix, static_cast<uint32_t>(rc_rows), 1, 1, 256, 1, 1,
+                      [&](catalyst::KernargPacker& kp) {
+                        return kp.push_ptr(sc_in_va, err) && kp.push_ptr(in_ids_va, err) &&
+                               kp.push_ptr(f_ids_va, err) && kp.push<int32_t>(nf, err) &&
+                               kp.push_ptr(o_ids_va, err) && kp.push_ptr(o_cnt_va, err) &&
+                               kp.push_ptr(o_margin_va, err) && kp.push<int32_t>(rc_rows, err) &&
+                               kp.push<int32_t>(n_in, err) && kp.push<int32_t>(k_sel, err) &&
+                               kp.push<int32_t>(id_str, err) && kp.push<int32_t>(V, err);
+                      });
+        };
         constexpr int32_t kSlChunkMax = 8;
         for (int32_t r0 = 0; r0 < n_logit_rows; r0 += kSlChunkMax) {
           const int32_t rc = std::min<int32_t>(kSlChunkMax, n_logit_rows - r0);
@@ -7468,15 +7674,7 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(c_qd, err) && kp.push_ptr(scores_va, err) &&
                                kp.push<int32_t>(rc, err) && kp.push<int32_t>(V, err);
                       }) ||
-                !emit(k_.lm_head_topk_radix, static_cast<uint32_t>(rc), 1, 1, 256, 1, 1,
-                      [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(scores_va, err) && kp.push_ptr(0ull, err) &&
-                               kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
-                               kp.push_ptr(cand1_va, err) && kp.push_ptr(0ull, err) &&
-                               kp.push_ptr(0ull, err) && kp.push<int32_t>(rc, err) &&
-                               kp.push<int32_t>(V, err) && kp.push<int32_t>(n_k1, err) &&
-                               kp.push<int32_t>(n_k1, err) && kp.push<int32_t>(V, err);
-                      }) ||
+                !emit_lm_head_topk(scores_va, 0ull, 0ull, 0, cand1_va, 0ull, 0ull, rc, V, n_k1, n_k1) ||
                 !emit(k_.lm_head_2b_score_gather, static_cast<uint32_t>((n_k1 + 3) / 4),
                       static_cast<uint32_t>(rc), 1, 128, 1, 1,
                       [&](catalyst::KernargPacker& kp) {
@@ -7486,15 +7684,8 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(c_qd, err) && kp.push_ptr(scores_k1_va, err) &&
                                kp.push<int32_t>(rc, err) && kp.push<int32_t>(n_k1, err);
                       }) ||
-                !emit(k_.lm_head_topk_radix, static_cast<uint32_t>(rc), 1, 1, 256, 1, 1,
-                      [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(scores_k1_va, err) && kp.push_ptr(cand1_va, err) &&
-                               kp.push_ptr(force_ids_va, err) && kp.push<int32_t>(n_force, err) &&
-                               kp.push_ptr(out_ids_va, err) && kp.push_ptr(out_cnt_va, err) &&
-                               kp.push_ptr(out_margin_va, err) && kp.push<int32_t>(rc, err) &&
-                               kp.push<int32_t>(n_k1, err) && kp.push<int32_t>(sl_k2_, err) &&
-                               kp.push<int32_t>(sl_id_stride_, err) && kp.push<int32_t>(V, err);
-                      })) {
+                !emit_lm_head_topk(scores_k1_va, cand1_va, force_ids_va, n_force, out_ids_va,
+                                   out_cnt_va, out_margin_va, rc, n_k1, sl_k2_, sl_id_stride_)) {
               return false;
             }
           } else {
@@ -7506,15 +7697,8 @@ class NemoChonkAqlEngine {
                                kp.push_ptr(scores_va, err) && kp.push<int32_t>(rc, err) &&
                                kp.push<int32_t>(V, err);
                       }) ||
-                !emit(k_.lm_head_topk_radix, static_cast<uint32_t>(rc), 1, 1, 256, 1, 1,
-                      [&](catalyst::KernargPacker& kp) {
-                        return kp.push_ptr(scores_va, err) && kp.push_ptr(0ull, err) &&
-                               kp.push_ptr(force_ids_va, err) && kp.push<int32_t>(n_force, err) &&
-                               kp.push_ptr(out_ids_va, err) && kp.push_ptr(out_cnt_va, err) &&
-                               kp.push_ptr(out_margin_va, err) && kp.push<int32_t>(rc, err) &&
-                               kp.push<int32_t>(V, err) && kp.push<int32_t>(sl_k2_, err) &&
-                               kp.push<int32_t>(sl_id_stride_, err) && kp.push<int32_t>(V, err);
-                      })) {
+                !emit_lm_head_topk(scores_va, 0ull, force_ids_va, n_force, out_ids_va,
+                                   out_cnt_va, out_margin_va, rc, V, sl_k2_, sl_id_stride_)) {
               return false;
             }
           }
@@ -12048,7 +12232,12 @@ class NemoChonkAqlEngine {
       const VisionScatterView* vis_scatter = nullptr,
       int32_t block_begin = 0,
       int32_t block_end = -1,
-      bool use_prefill_streams = false) {
+      bool use_prefill_streams = false,
+      const std::vector<int32_t>* tap_layers = nullptr,
+      std::vector<std::vector<float>>* out_taps = nullptr) {
+    if (tap_layers && out_taps) {
+      out_taps->assign(tap_layers->size(), {});
+    }
     const int32_t eff_block_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
     const int32_t eff_block_end = (block_end < 0)
                                       ? arch_.n_blocks
@@ -13865,7 +14054,12 @@ class NemoChonkAqlEngine {
       bool tree_mode = false,
       int32_t block_begin = 0,
       int32_t block_end = -1,
-      bool use_prefill_streams = false) {
+      bool use_prefill_streams = false,
+      const std::vector<int32_t>* tap_layers = nullptr,
+      std::vector<std::vector<float>>* out_taps = nullptr) {
+    if (tap_layers && out_taps) {
+      out_taps->assign(tap_layers->size(), {});
+    }
     const int32_t eff_block_begin = std::clamp<int32_t>(block_begin, 0, arch_.n_blocks);
     const int32_t eff_block_end = (block_end < 0)
                                       ? arch_.n_blocks
