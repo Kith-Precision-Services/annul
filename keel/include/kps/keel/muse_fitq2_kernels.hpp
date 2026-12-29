@@ -4916,18 +4916,12 @@ __device__ __forceinline__ uint32_t muse_fitq2_decode_row16_half_s4_lds(
     uint32_t i2,
     uint32_t bo0) noexcept {
   if constexpr (CODE_ID == 3) {
-    const bool hi = (lhi != 0);
-    const uint32_t w0 = tw[i0];
-    const uint32_t w1 = tw[i1];
-    const uint32_t wf = tw[12u + r];
-    const uint32_t wf_sh = hi ? 4u : 0u;
-    uint32_t xc_a = 0u, xc_b = 0u;
-    muse_fitq2_t3p5_unpack2_half_lds(w0, w1, tw, i2, bo0, hi, xc_a, xc_b);
-    const uint32_t k0_a = hi ? 0x67BC822Du : 0xA4B0A0D3u;
-    const uint32_t k0_b = hi ? 0xED744423u : 0x56A38BFBu;
-    return muse_fitq2_pack_t3p5_u8x8_to_s4(
-        muse_fitq2_t3p5_k0_u8x4(xc_a, wf >> wf_sh, k0_a),
-        muse_fitq2_t3p5_k0_u8x4(xc_b, wf >> (wf_sh + 2u), k0_b));
+    (void)i0;
+    (void)i1;
+    (void)i2;
+    (void)bo0;
+    const uint2 u = MuseFitq2T3p5Lane(r, lhi).u8(tw);
+    return muse_fitq2_pack_t3p5_u8x8_to_s4(u.x, u.y);
   } else if constexpr (CODE_ID == 4) {
     (void)r;
     const bool hi = (lhi != 0);
@@ -5551,13 +5545,16 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m64_iu4_impl(
       uint32_t r_g = static_cast<uint32_t>(l16);
 #if ANNUL_AMD_GFX12
       if constexpr (CID_G != CID_U) asm volatile("" : "+v"(r_g));
+      const int32_t l16_g = static_cast<int32_t>(r_g);
+#else
+      const int32_t l16_g = l16;
 #endif
       uint32_t i0_g = 0u, i1_g = 0u, i2_g = 0u, bo0_g = 0u;
       muse_fitq2_row_window_params<CID_G>(r_g, i0_g, i1_g, i2_g, bo0_g);
       muse_fitq2_decode_1x_half_to_sW4<CID_G, 8>(
-          w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16, lhi, i0_g, i1_g, i2_g, bo0_g);
+          w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16_g, lhi, i0_g, i1_g, i2_g, bo0_g);
       muse_fitq2_decode_1x_half_to_sW4<CID_G, 8>(
-          w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16, lhi, i0_g, i1_g, i2_g, bo0_g);
+          w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16_g, lhi, i0_g, i1_g, i2_g, bo0_g);
     }
     muse_fitq2_lds_barrier();
 
@@ -5571,13 +5568,16 @@ __device__ __forceinline__ void muse_fitq2_mlp_gu_swiglu_prep_x_m64_iu4_impl(
       uint32_t r_u = static_cast<uint32_t>(l16);
 #if ANNUL_AMD_GFX12
       if constexpr (CID_G != CID_U) asm volatile("" : "+v"(r_u));
+      const int32_t l16_u = static_cast<int32_t>(r_u);
+#else
+      const int32_t l16_u = l16;
 #endif
       uint32_t i0_u = 0u, i1_u = 0u, i2_u = 0u, bo0_u = 0u;
       muse_fitq2_row_window_params<CID_U>(r_u, i0_u, i1_u, i2_u, bo0_u);
       muse_fitq2_decode_1x_half_to_sW4<CID_U, 8>(
-          w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16, lhi, i0_u, i1_u, i2_u, bo0_u);
+          w_raw, pf0, true, smem.gemm.sW, s_base, n_wbase, lane, l16_u, lhi, i0_u, i1_u, i2_u, bo0_u);
       muse_fitq2_decode_1x_half_to_sW4<CID_U, 8>(
-          w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16, lhi, i0_u, i1_u, i2_u, bo0_u);
+          w_raw, pf1, true, smem.gemm.sW, s_base, n_wbase + 1, lane, l16_u, lhi, i0_u, i1_u, i2_u, bo0_u);
     }
     muse_fitq2_lds_barrier();
 
