@@ -411,19 +411,20 @@ struct PrebakedScalarPatch {
 // unnecessary PCIe/QPI system-scope L2 flushes between GPU-to-GPU dispatches.
 inline void apply_burst_fence_scopes(
     std::span<AqlKernelDispatchPacket> pkts,
-    uint64_t terminal_signal_va) noexcept {
+    uint64_t terminal_signal_va,
+    uint8_t entry_acq = kAqlFenceScopeSystem) noexcept {
   const size_t n = pkts.size();
   if (n == 0) return;
   const uint8_t tail_rel =
       (terminal_signal_va != 0ull) ? kAqlFenceScopeSystem : kAqlFenceScopeAgent;
   if (n == 1u) {
     pkts[0].header = make_aql_header(
-        kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, tail_rel);
+        kAqlPacketTypeKernelDispatch, true, entry_acq, tail_rel);
     pkts[0].completion_signal = terminal_signal_va;
     return;
   }
   pkts[0].header = make_aql_header(
-      kAqlPacketTypeKernelDispatch, true, kAqlFenceScopeSystem, kAqlFenceScopeAgent);
+      kAqlPacketTypeKernelDispatch, true, entry_acq, kAqlFenceScopeAgent);
   pkts[0].completion_signal = 0;
   for (size_t i = 1; i + 1u < n; ++i) {
     const bool bar = ((pkts[i].header >> 8u) & 1u) != 0u;
@@ -860,7 +861,6 @@ class KfdRuntime {
     switch (kind) {
       case KfdMemKind::CoherentData:
       case KfdMemKind::DeviceLocal:
-      case KfdMemKind::HostStaging:
         if (!node_.is_discrete_vram()) {
           // On unified-memory APUs (e.g. RDNA3.5 gfx1151), KFD COHERENT without EXT_COHERENT
           // forces MTYPE_UC (bypassing GL2 + 32 MiB MALL Infinity Cache). Honor explicit
@@ -884,6 +884,14 @@ class KfdRuntime {
             break;
           }
         }
+        if (cfg_.prefer_ext_coherent && ext_coherent_supported_) {
+          f |= kfd::kAllocMemFlagExtCoherent;
+        }
+        break;
+      case KfdMemKind::HostStaging:
+        // Small CPU<->GPU shared metadata, kernarg slabs, and readback staging buffers MUST
+        // stay CPU-coherent on APUs so chained async bursts (wait_completion=false) never
+        // suffer stale CPU writes or lost dirty GL2 lines under MTYPE_NC.
         if (cfg_.prefer_ext_coherent && ext_coherent_supported_) {
           f |= kfd::kAllocMemFlagExtCoherent;
         }
@@ -1272,7 +1280,8 @@ class KfdRuntime {
 
     std::lock_guard<std::mutex> lock(queue_mutex_);
     const uint64_t term_sig = wait_completion ? signal_buf_.va : 0ull;
-    apply_burst_fence_scopes(pkts, term_sig);
+    const uint8_t entry_acq = has_pending_work_ ? kAqlFenceScopeAgent : kAqlFenceScopeSystem;
+    apply_burst_fence_scopes(pkts, term_sig, entry_acq);
     if (wait_completion) {
       reset_signal(batch_signal_);
     }
@@ -1306,17 +1315,22 @@ class KfdRuntime {
       reset_signal(batch_signal_);
     }
     const size_t n = seq.dispatches.size();
+    const uint8_t entry_acq = has_pending_work_ ? kAqlFenceScopeAgent : kAqlFenceScopeSystem;
     scratch_pkts_.resize(n);
     for (size_t i = 0; i < n; ++i) {
       scratch_pkts_[i] = seq.dispatches[i].packet;
     }
+    if (n > 1u && entry_acq != kAqlFenceScopeSystem) {
+      scratch_pkts_[0].header = make_aql_header(
+          kAqlPacketTypeKernelDispatch, true, entry_acq, kAqlFenceScopeAgent);
+    }
     if (wait_completion) {
-      if (scratch_pkts_[n - 1u].completion_signal == 0) {
+      if (scratch_pkts_[n - 1u].completion_signal == 0 || n == 1u) {
         scratch_pkts_[n - 1u].completion_signal = signal_buf_.va;
         scratch_pkts_[n - 1u].header = make_aql_header(
             kAqlPacketTypeKernelDispatch,
             true,
-            (n == 1u) ? kAqlFenceScopeSystem : kAqlFenceScopeAgent,
+            (n == 1u) ? entry_acq : kAqlFenceScopeAgent,
             kAqlFenceScopeSystem);
       }
     } else {
@@ -1324,7 +1338,7 @@ class KfdRuntime {
       scratch_pkts_[n - 1u].header = make_aql_header(
           kAqlPacketTypeKernelDispatch,
           true,
-          (n == 1u) ? kAqlFenceScopeSystem : kAqlFenceScopeAgent,
+          (n == 1u) ? entry_acq : kAqlFenceScopeAgent,
           kAqlFenceScopeAgent);
     }
 

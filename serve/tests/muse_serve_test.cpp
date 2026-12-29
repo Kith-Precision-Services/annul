@@ -926,6 +926,155 @@ void test_chunked_prefill_interleaves_sjf_cancel_and_short_page(
   });
 }
 
+void test_prefill_layer_groups_parity_and_interleave(
+    const std::vector<uint8_t>& blob,
+    const kps::keel::MuseGlimmerArchConfig& arch,
+    const char* hsaco) {
+  // 1. CLI parsing: default 1 (monolithic), valid 1..52, invalid 0 / 53.
+  {
+    auto parse_args = [](std::initializer_list<const char*> args, CliOptions& out, std::string& perr) -> bool {
+      std::vector<std::string> storage(args.begin(), args.end());
+      std::vector<char*> argv;
+      argv.reserve(storage.size());
+      for (auto& s : storage) argv.push_back(s.data());
+      out = CliOptions{};
+      perr.clear();
+      return parse_cli(static_cast<int>(argv.size()), argv.data(), out, perr);
+    };
+    CliOptions o{};
+    std::string perr;
+    assert(parse_args({"annul_muse_serve", "--self-test"}, o, perr) && o.prefill_layer_groups == 1);
+    assert(parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "8"}, o, perr) &&
+           o.prefill_layer_groups == 8);
+    assert(parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "52"}, o, perr) &&
+           o.prefill_layer_groups == 52);
+    assert(!parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "0"}, o, perr));
+    assert(!parse_args({"annul_muse_serve", "--self-test", "--prefill-layer-groups", "53"}, o, perr));
+  }
+
+  kps::keel::muse_test::run_isolated([&] {
+    kps::keel::MuseInitOptions init{};
+    init.max_ctx = 4096;
+    init.max_batch = 256;
+    init.max_slots = 4;
+    if (hsaco) init.hsaco_path = hsaco;
+    std::string err;
+    kps::keel::MuseGlimmerEngine engine;
+    if (!engine.init(init, err) || !engine.load_from_memory(blob, arch, err)) {
+      std::fprintf(stderr, "layer-groups tiny model did not load: %s\n", err.c_str());
+      std::exit(1);
+    }
+
+    auto make_job = [&](const std::string& json, bool stream = false) {
+      static uint64_t seq = 9000;
+      auto req = parse_openai_chat_request(json, CliOptions{});
+      req.stream = stream;
+      auto enc = encode_prompt(tokenizer(), req);
+      auto job = std::make_shared<MuseJob>("lg", ++seq, std::move(enc.toks), std::move(req), MuseToolConstraint{});
+      job->first_message_end = enc.first_message_end;
+      return job;
+    };
+
+    // 2. Direct prefill_layer_range parity with active decode waves interleaved between every layer slice!
+    {
+      auto ref_job = make_job(body("LG", {words(120, 42)}, /*max_tokens=*/4));
+      const int32_t M = std::min<int32_t>(static_cast<int32_t>(ref_job->ptoks.size()), init.max_batch);
+      const auto span_m = std::span<const int32_t>(ref_job->ptoks).first(static_cast<size_t>(M));
+      int32_t mono_tok = -1;
+      std::vector<float> mono_logits;
+      assert(engine.prefill_slot(0, span_m, mono_tok, &mono_logits, err));
+      assert(engine.slot_pos(0) == M);
+      engine.reset_slot(0);
+
+      // Seed slot 1 as an active decoder that will run between every layer slice of slot 0.
+      auto dec_job = make_job(body("DEC", {words(32, 7)}, /*max_tokens=*/4));
+      int32_t dec_tok = 0;
+      assert(engine.prefill_slot(1, dec_job->ptoks, dec_tok, nullptr, err));
+
+      const int32_t n_layers = engine.arch().n_layers;
+      int32_t sliced_tok = -1;
+      std::vector<float> sliced_logits;
+      for (int32_t l = 0; l < n_layers; ++l) {
+        const bool is_last = (l + 1 == n_layers);
+        assert(engine.prefill_layer_range(
+            0, span_m, l, l + 1, /*emit_logits=*/true, sliced_tok,
+            &sliced_logits, err));
+        if (!is_last) {
+          assert(engine.slot_pos(0) == 0);
+          assert(engine.slot_prefill_streams_bytes(0) > 0u);
+          assert(sliced_logits.empty());
+          // Partial layer-group slot must never be evicted even if not marked in_use!
+          assert(!engine.evict_lru_slot(1));
+          // Interleave a real decode step on slot 1 (clobbers shared scratch buffers!).
+          const int32_t sids[1] = {1};
+          const int32_t dtoks[1] = {dec_tok};
+          std::vector<int32_t> dam;
+          assert(engine.decode_slots_batch(sids, dtoks, dam, nullptr, err));
+          dec_tok = dam[0];
+        }
+      }
+      assert(engine.slot_pos(0) == M);
+      assert(sliced_tok == mono_tok);
+      assert(sliced_logits.size() == mono_logits.size());
+      for (size_t i = 0; i < mono_logits.size(); ++i) {
+        assert(std::fabs(sliced_logits[i] - mono_logits[i]) <= 1e-4f);
+      }
+      engine.release_slot_prefill_streams(0);
+      assert(engine.slot_prefill_streams_bytes(0) == 0u);
+      engine.reset_all_slots();
+    }
+
+    // 3. Scheduler bit-exact greedy parity: --prefill-layer-groups 1 vs 8 (solo AND interleaved with writers).
+    const std::string cold_json = body("LG_COLD", {words(1200, 93)}, /*max_tokens=*/6);
+    std::vector<uint64_t> ref_ids;
+    {
+      CliOptions o1{};
+      o1.ctx = init.max_ctx;
+      o1.max_batch = init.max_batch;
+      o1.min_free_ram_mib = 0;
+      o1.max_active_decode = 4;
+      o1.prefill_layer_groups = 1;
+      MuseScheduler sched1(engine, tokenizer(), o1);
+      auto j1 = make_job(cold_json, /*stream=*/false);
+      sched1.enqueue(j1);
+      {
+        std::unique_lock<std::mutex> lk(j1->mu);
+        j1->cv.wait(lk, [&] { return j1->finished; });
+      }
+      assert(!j1->failed && j1->gen_ids.size() == 6u);
+      ref_ids = j1->gen_ids;
+    }
+    engine.reset_all_slots();
+    {
+      CliOptions o8{};
+      o8.ctx = init.max_ctx;
+      o8.max_batch = init.max_batch;
+      o8.min_free_ram_mib = 0;
+      o8.max_active_decode = 4;
+      o8.prefill_layer_groups = 8;
+      MuseScheduler sched8(engine, tokenizer(), o8);
+      auto writer_a = make_job(body("WR_A", {words(48, 15)}, /*max_tokens=*/16), /*stream=*/true);
+      auto writer_b = make_job(body("WR_B", {words(48, 16)}, /*max_tokens=*/16), /*stream=*/true);
+      sched8.enqueue(writer_a);
+      sched8.enqueue(writer_b);
+      {
+        std::unique_lock<std::mutex> lk(writer_a->mu);
+        writer_a->cv.wait(lk, [&] { return !writer_a->sse_queue.empty() || writer_a->finished; });
+      }
+      auto j8 = make_job(cold_json, /*stream=*/false);
+      sched8.enqueue(j8);
+      for (auto& j : {writer_a, writer_b, j8}) {
+        std::unique_lock<std::mutex> lk(j->mu);
+        j->cv.wait(lk, [&] { return j->finished; });
+        assert(!j->failed);
+      }
+      assert(j8->gen_ids == ref_ids);
+      assert(engine.total_prefill_streams_bytes() == 0u);
+    }
+    std::printf("[PASS] prefill_layer_groups CLI + prefill_layer_range interleaved parity + scheduler lg=1 vs lg=8 parity\n");
+  });
+}
+
 void test_only_an_allocator_means_memory() {
   for (const char* memory : {"Muse elastic KV pool budget exhausted (out of memory)",
                              "AQL allocation would consume host reserve or available memory is unknown",
@@ -1907,6 +2056,7 @@ int main() {
     });
   }
   kps::keel::muse_test::on_its_own([&] { test_chunked_prefill_interleaves_sjf_cancel_and_short_page(blob, arch, hsaco); });
+  kps::keel::muse_test::on_its_own([&] { test_prefill_layer_groups_parity_and_interleave(blob, arch, hsaco); });
   kps::keel::muse_test::on_its_own([&] { test_dynamic_concurrency_crossover_e2e(blob, arch, hsaco); });
   kps::keel::muse_test::on_its_own([&] { test_one_oom_slot_does_not_fail_its_wave(blob, arch, hsaco); });
   kps::keel::muse_test::on_its_own([&] { test_memory_that_runs_out_costs_no_page(blob, arch, hsaco); });
@@ -1928,6 +2078,74 @@ int main() {
     assert(E::compute_cuda_graph_cache_cap(true, 16ull << 30) == 256u);
     assert(E::compute_cuda_graph_cache_cap(true, 128ull << 30) == 256u);
     std::printf("[PASS] stale single-slot graph purge predicate and <=16 GiB CUDA graph cache cap\n");
+  }
+  {
+    // Wave 2: shared kps::serve::effective_thinking_answer_room + CLI/request parsing + forced to=self->to=user closure
+    assert(kps::serve::effective_thinking_answer_room(-1, 0, 512) == 0);
+    assert(kps::serve::effective_thinking_answer_room(-1, 256, 2) == 0);
+    assert(kps::serve::effective_thinking_answer_room(-1, 256, 400) == 200);
+    assert(kps::serve::effective_thinking_answer_room(-1, 256, 1024) == 256);
+    assert(kps::serve::effective_thinking_answer_room(0, 256, 1024) == 0);
+    assert(kps::serve::effective_thinking_answer_room(128, 256, 1024) == 128);
+
+    CliOptions cli{};
+    std::string cli_err;
+    char a0[] = "annul_muse_serve";
+    char am[] = "--model";
+    char mv[] = "dummy";
+    char a1[] = "--thinking-answer-room";
+    char a2[] = "256";
+    char* argv_ok[] = {a0, am, mv, a1, a2};
+    assert(parse_cli(5, argv_ok, cli, cli_err) && cli.thinking_answer_room == 256);
+
+    char a_bad[] = "70000";
+    char* argv_bad[] = {a0, am, mv, a1, a_bad};
+    assert(!parse_cli(5, argv_bad, cli, cli_err));
+
+    const auto r_top = parse_openai_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"thinking_answer_room":128})", cli);
+    assert(r_top.thinking_answer_room == 128);
+    const auto r_kw = parse_openai_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"chat_template_kwargs":{"thinking_answer_room":64}})", cli);
+    assert(r_kw.thinking_answer_room == 64);
+    const auto r_off = parse_openai_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"thinking_answer_room":0})", cli);
+    assert(r_off.thinking_answer_room == 0);
+
+    // Forced channel closure from to=self -> <|eom|><|start|>assistant to=user<|message|>
+    // must flush buffered kGuard reasoning without leaking <|eom|>, keep reasoning_tokens exact,
+    // honor exclude_reasoning, and deliver non-empty answer content.
+    MuseStreamChannelParser p;
+    std::string reasoning_acc, content_acc;
+    auto feed_and_acc = [&](std::string_view chunk) {
+      const auto d = p.feed(chunk);
+      reasoning_acc += d.reasoning;
+      content_acc += d.content;
+    };
+    feed_and_acc("<|start|>assistant to=self<|message|>");
+    assert(p.in_self_body());
+    feed_and_acc("4");
+    feed_and_acc(" + ");
+    feed_and_acc("4");
+    assert(p.in_self_body());
+    // Inject forced close sequence
+    feed_and_acc("<|eom|>");
+    assert(!p.in_self_body());
+    feed_and_acc("<|start|>");
+    feed_and_acc("assistant");
+    feed_and_acc(" to=user");
+    feed_and_acc("<|message|>");
+    assert(!p.in_self_body());
+    feed_and_acc("The answer is 8.");
+    const auto fin = p.finish(false);
+    reasoning_acc += fin.reasoning;
+    content_acc += fin.content;
+    assert(reasoning_acc == "4 + 4");
+    assert(content_acc == "The answer is 8.");
+    assert(content_acc.find("<|eom|>") == std::string::npos);
+    assert(content_acc.find("<|message|>") == std::string::npos);
+    assert(p.reasoning_tokens() == 3);
+    std::printf("[PASS] Wave 2 shared thinking-answer-room math, CLI/JSON parsing, and forced to=self->to=user closure\n");
   }
   return kps::keel::muse_test::all_tests_ran();
 }
