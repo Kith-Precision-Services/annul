@@ -20,6 +20,7 @@
 #include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/ngram_map_pool.hpp"
+#include "kps/serve/suffix_automaton.hpp"
 #include "kps/serve/page_match.hpp"
 #include "kps/serve/read_share_ledger.hpp"
 #include "kps/serve/thinking_answer_room.hpp"
@@ -115,6 +116,7 @@ struct CliOptions {
   std::string mtp_draft_vocab_path;
   std::string dflash_draft_dir;
   int32_t dflash_block_size{0};  // 0 = config.json block_size; 2..16 explicit override
+  bool dflash_block_auto{false};
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   int32_t solospec_block{0};
@@ -124,6 +126,8 @@ struct CliOptions {
   int32_t solospec_tree_override{-1};  // -1 = auto, 0 = chain, 1 = tree
   bool ink_prompt_reuse{true};
   bool ngram_map_k{true};
+  bool sam_enabled{true};
+  bool global_sam{false};
   int32_t cpu_draft_max_verify{kps::keel::NemoChonkAqlEngine::kMaxVerifyW};
   bool adaptive_b4{false};
   double min_slot_tps{10.0};
@@ -169,7 +173,7 @@ void print_usage(const char* argv0) {
       << "  --mtp-batch-depth <-1..3> Batched MTP draft depth (-1=auto, 0..3 explicit override)\n"
       << "  --mtp-draft-vocab <path|off> Optional hot-vocab d2t LUT (.safetensors I32[V_d] or raw u32/i32[V_d], V_d % 128 == 0)\n"
       << "  --dflash-draft <dir|off>  Optional 5-layer pure-SWA DFlash-2 drafter dir (config.json + model.safetensors)\n"
-      << "  --dflash-block <2..16>    Optional DFlash-2 draft block size override (default: 0 = config.json block_size)\n"
+      << "  --dflash-block <auto|2..16> Optional DFlash-2 draft block size override or adaptive mode (default: 0 = config.json block_size)\n"
       << "  --mtp-conf-stop <0..1>    Solo MTP confidence early-stop threshold after depth>=1 (default: 0.0 off)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
@@ -188,6 +192,8 @@ void print_usage(const char* argv0) {
       << "  --ink-prompt-reuse             Verify matched prompt spans before neural drafting (default: on)\n"
       << "  --no-ink-prompt-reuse          Disable prompt-span speculative reuse\n"
       << "  --no-ngram-map-k               Disable rolling session & cross-session CPU n-gram drafting\n"
+      << "  --sam / --no-sam               Enable/disable online per-slot Suffix Automaton (SAM) drafting (default: on)\n"
+      << "  --global-sam                   Enable owner-scoped cross-session Global SAM drafting (default: off)\n"
       << "  --solospec-adaptive-b4         Measure plain decode, adapt width, retire losing drafts\n"
       << "  --min-slot-tps <float>         Minimum per-caller decode tok/s floor (default: 10.0; 0=off)\n"
       << "  --read-floor-tps <float>       Writer tok/s floor protected during interleaved reads (default: follows --min-slot-tps; 0=off)\n"
@@ -344,12 +350,20 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!err.empty()) return false;
       opts.dflash_draft_dir = (v == "off") ? std::string() : std::string(v);
     } else if (arg == "--dflash-block") {
-      int64_t n = 0;
-      if (!parse_i64(need_val(arg), n) || n < 2 || n > kps::keel::NemoChonkAqlEngine::kMaxVerifyW) {
-        err = "invalid --dflash-block (expected 2..16)";
-        return false;
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (v == "auto") {
+        opts.dflash_block_auto = true;
+        opts.dflash_block_size = 0;
+      } else {
+        int64_t n = 0;
+        if (!parse_i64(v, n) || n < 2 || n > kps::keel::NemoChonkAqlEngine::kMaxVerifyW) {
+          err = "invalid --dflash-block (expected auto or 2..16)";
+          return false;
+        }
+        opts.dflash_block_auto = false;
+        opts.dflash_block_size = static_cast<int32_t>(n);
       }
-      opts.dflash_block_size = static_cast<int32_t>(n);
     } else if (arg == "--mtp-conf-stop") {
       double f = 0.0;
       if (!parse_f64(need_val(arg), f) || f < 0.0 || f > 1.0) {
@@ -445,6 +459,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.ink_prompt_reuse = false;
     } else if (arg == "--no-ngram-map-k") {
       opts.ngram_map_k = false;
+    } else if (arg == "--sam") {
+      opts.sam_enabled = true;
+    } else if (arg == "--no-sam") {
+      opts.sam_enabled = false;
+    } else if (arg == "--global-sam") {
+      opts.global_sam = true;
     } else if (arg == "--solospec-adaptive-b4") {
       opts.adaptive_b4 = true;
     } else if (arg == "--min-slot-tps") {
@@ -1727,7 +1747,10 @@ std::string build_timings_json(
     uint64_t draft_proposed = 0,
     uint64_t draft_accepted = 0,
     uint64_t reuse_proposed = 0,
-    uint64_t reuse_accepted = 0) {
+    uint64_t reuse_accepted = 0,
+    uint64_t decode_steps = 0,
+    double draft_ms = 0.0,
+    double verify_ms = 0.0) {
   const size_t prompt_n = (prompt_toks >= cached_toks) ? (prompt_toks - cached_toks) : 0;
   std::ostringstream oss;
   oss << std::fixed << std::setprecision(3)
@@ -1741,6 +1764,11 @@ std::string build_timings_json(
         << ",\"draft_accepted\":" << draft_accepted
         << ",\"reuse_proposed\":" << reuse_proposed
         << ",\"reuse_accepted\":" << reuse_accepted;
+  }
+  if (decode_steps > 0) {
+    oss << ",\"decode_steps\":" << decode_steps
+        << ",\"draft_ms\":" << draft_ms
+        << ",\"verify_ms\":" << verify_ms;
   }
   oss << "}";
   return oss.str();
@@ -1800,6 +1828,9 @@ struct NanoRequest {
   uint64_t draft_accepted{0};
   uint64_t reuse_proposed{0};
   uint64_t reuse_accepted{0};
+  uint64_t decode_steps{0};
+  double draft_ms{0.0};
+  double verify_ms{0.0};
   bool speculative_active{false};
   std::string final_content;
   std::string final_reasoning;
@@ -2484,6 +2515,9 @@ class NanoScheduler {
     if (opts_.ngram_map_k) {
       ngram_pool_ = std::make_unique<kps::serve::NgramMapPool>();
     }
+    if (opts_.global_sam) {
+      global_sam_pool_ = std::make_unique<kps::serve::GlobalSamPool>();
+    }
     slots_.resize(static_cast<size_t>(engine_.max_slots()));
     worker_ = std::thread([this]() { run_loop(); });
   }
@@ -2769,7 +2803,10 @@ class NanoScheduler {
     InkwellPromptIndex prompt_index;
     kps::serve::SlotNgramTable local_ngram;
     kps::serve::NgramSessionState ngram_state;
+    kps::serve::SuffixAutomaton local_sam;
     int32_t draft_hit_streak{0};
+    bool post_think_burst{false};
+    double df_al_ema{3.0};
     kps::keel::solospec::SoloSpecCarryState carry_state;
     kps::keel::decode_opt::SoloSpecTreeScratch tree_scratch;
     kps::keel::solospec::B4VerifyCosts b4_costs;
@@ -2952,7 +2989,8 @@ class NanoScheduler {
               s.req->prompt_tokens.size(), s.req->cached_tokens,
               s.req->generated_tokens, s.req->prompt_ms, s.req->predicted_ms,
               s.req->speculative_active, s.req->draft_proposed, s.req->draft_accepted,
-              s.req->reuse_proposed, s.req->reuse_accepted);
+              s.req->reuse_proposed, s.req->reuse_accepted,
+              s.req->decode_steps, s.req->draft_ms, s.req->verify_ms);
           s.req->push_sse(build_sse_chunk(
               s.req->id, s.req->created, opts_.alias, "{}", fr.c_str(), &uj, &tj));
         } else {
@@ -2972,6 +3010,13 @@ class NanoScheduler {
           std::span<const int32_t>(s.history.data() + p_sz, s.history.size() - p_sz),
           s.ngram_state.owner);
     }
+    if (global_sam_pool_ && s.req && s.req->sp.cache_prompt &&
+        s.history.size() > s.req->prompt_tokens.size() + 6) {
+      const size_t p_sz = s.req->prompt_tokens.size();
+      global_sam_pool_->ingest(
+          std::span<const int32_t>(s.history.data() + p_sz, s.history.size() - p_sz),
+          s.owner);
+    }
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
@@ -2979,7 +3024,10 @@ class NanoScheduler {
     s.history.clear();
     s.local_ngram.clear();
     s.ngram_state.reset();
+    s.local_sam.reset_synced();
     s.draft_hit_streak = 0;
+    s.post_think_burst = false;
+    s.df_al_ema = 3.0;
     s.carry_state.clear();
     s.prefill_off = 0;
     s.prefill_initial_new = 0;
@@ -3027,6 +3075,13 @@ class NanoScheduler {
           std::span<const int32_t>(s.history.data() + p_sz, s.history.size() - p_sz),
           s.ngram_state.owner);
     }
+    if (global_sam_pool_ && s.req && s.req->sp.cache_prompt &&
+        s.history.size() > s.req->prompt_tokens.size() + 6) {
+      const size_t p_sz = s.req->prompt_tokens.size();
+      global_sam_pool_->ingest(
+          std::span<const int32_t>(s.history.data() + p_sz, s.history.size() - p_sz),
+          s.owner);
+    }
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
@@ -3034,7 +3089,10 @@ class NanoScheduler {
     s.history.clear();
     s.local_ngram.clear();
     s.ngram_state.reset();
+    s.local_sam.reset_synced();
     s.draft_hit_streak = 0;
+    s.post_think_burst = false;
+    s.df_al_ema = 3.0;
     s.carry_state.clear();
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
@@ -3146,7 +3204,13 @@ class NanoScheduler {
     s.local_ngram.clear();
     s.ngram_state.reset();
     s.ngram_state.owner = kps::serve::NgramMapPool::owner_key(s.req->sp.scope_key);
+    s.local_sam.reset_synced();
     s.draft_hit_streak = 0;
+    s.post_think_burst = false;
+    s.df_al_ema = 3.0;
+    if (opts_.sam_enabled && !s.history.empty()) {
+      s.local_sam.sync_history(s.history);
+    }
     if (opts_.ngram_map_k && !s.history.empty()) {
       kps::serve::SlotNgramOps::index_range(
           s.local_ngram, s.history, 0, cpu_draft_policy_.min_n, cpu_draft_policy_.max_n);
@@ -3182,6 +3246,9 @@ class NanoScheduler {
     }
     s.req->count_word();
     s.history.push_back(tid);
+    if (opts_.sam_enabled) {
+      s.local_sam.sync_history(s.history);
+    }
     if (opts_.ngram_map_k) {
       kps::serve::SlotNgramOps::index_position(
           s.local_ngram, s.history, s.history.size() - 1,
@@ -3194,6 +3261,11 @@ class NanoScheduler {
         tid, special_.think_open, special_.think_close,
         was_in_think, s.parser->is_in_think(),
         s.in_think, s.req->generated_reasoning_tokens);
+    if (was_in_think && !s.in_think) {
+      // Instant burst on [/THINK] exit: open DFlash-2 to full block width and warm SAM threshold!
+      s.post_think_burst = true;
+      s.df_al_ema = 5.0;
+    }
     emit_delta_sse(s, pd);
     if (pd.hit_stop) {
       finish_slot(sid, "stop");
@@ -3707,7 +3779,8 @@ class NanoScheduler {
           s.ttl_s = s.req->sp.cache_ttl_s;
           s.req->cached_tokens = lcp;
           s.req->speculative_active =
-              engine_.has_solospec_adapter() || opts_.ink_prompt_reuse ||
+              engine_.has_solospec_adapter() || engine_.has_dflash2() ||
+              opts_.sam_enabled || opts_.global_sam || opts_.ink_prompt_reuse ||
               (engine_.has_mtp() && opts_.mtp_depth > 0);
           s.parser = std::make_unique<NanoStreamParser>(s.req->sp.stop, s.req->id);
           if (s.req->sp.seeded) s.rng.seed(s.req->sp.seed);
@@ -4030,7 +4103,9 @@ class NanoScheduler {
               if (!spec_ran && !need_fallback_plain) {
                 fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
               }
-            } else if (opts_.ink_prompt_reuse || opts_.ngram_map_k || s.req->sp.needs_tool_enforcement()) {
+            } else if (opts_.sam_enabled || opts_.global_sam ||
+                       opts_.ink_prompt_reuse || opts_.ngram_map_k ||
+                       s.req->sp.needs_tool_enforcement()) {
               std::vector<int32_t> cpu_emitted;
               int32_t cpu_prop = 0, cpu_acc = 0;
               bool cpu_ran = false;
@@ -4158,6 +4233,10 @@ class NanoScheduler {
                   const double mtp_ms = std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - t_mtp0)
                                             .count();
+                  s.req->decode_steps += 1;
+                  if (s.req->sp.temperature <= 0.0) {
+                    s.req->verify_ms += mtp_ms;
+                  }
                   if (mtp_ms > 0.0) {
                     const double n_em = static_cast<double>(std::max<size_t>(1u, emitted.size()));
                     read_ledger_.on_decode_wave(mtp_ms, (1000.0 * n_em) / mtp_ms, eff_read_floor);
@@ -4396,8 +4475,40 @@ class NanoScheduler {
         tier = 0;
       }
     }
-    // Tier 1: Prompt verbatim reuse (code edits / RAG copy-back)
-    if (tier < 0 && opts_.ink_prompt_reuse && cap >= 3 && !s.req->prompt_tokens.empty()) {
+    const bool has_df2 = engine_.has_dflash2() && engine_.slot_dflash2_synced(sid);
+    const int32_t sam_min_draft = has_df2 ? sam_policy_.dflash_min_draft : sam_policy_.min_draft;
+    const bool sam_warm = (s.draft_hit_streak > 0) || s.post_think_burst;
+    const int32_t sam_min_match = sam_policy_.min_match_for(s.in_think, sam_warm);
+    auto is_stop_fn = [&](int32_t t) { return kps::keel::is_eog(tok_, static_cast<uint64_t>(t)); };
+
+    // Tier 1a: Per-slot online Suffix Automaton (exact O(1) longest-suffix match over prompt + generation)
+    if (tier < 0 && opts_.sam_enabled && cap >= sam_min_draft &&
+        s.history.size() >= static_cast<size_t>(sam_min_match + 1)) {
+      s.local_sam.sync_history(s.history);
+      int32_t match_len = 0;
+      const int32_t n_sam = s.local_sam.propose_self_suffix(
+          sam_min_match, cap, V, raw_drafts, &match_len, is_stop_fn);
+      if (n_sam >= sam_min_draft) {
+        tier = 4;
+      } else {
+        raw_drafts.clear();
+      }
+    }
+    // Tier 1b: Optional owner-scoped cross-session Global SAM (always skipped on seeded sampled calls)
+    if (tier < 0 && global_sam_pool_ && cap >= sam_min_draft && !s.in_think &&
+        !(s.req->sp.seeded && s.req->sp.temperature > 0.0)) {
+      int32_t match_len = 0;
+      const int32_t n_gsam = global_sam_pool_->propose(
+          s.history, s.owner, sam_policy_.cold_min_match, cap, V,
+          raw_drafts, &match_len, is_stop_fn);
+      if (n_gsam >= sam_min_draft) {
+        tier = 5;
+      } else {
+        raw_drafts.clear();
+      }
+    }
+    // Tier 1c: Prompt verbatim reuse (fallback when SAM disabled or shorter prompt-only match)
+    if (tier < 0 && opts_.ink_prompt_reuse && !has_df2 && cap >= 3 && !s.req->prompt_tokens.empty()) {
       const int n_p = s.prompt_index.propose_linear(
           s.req->prompt_tokens, s.history, cap, lin_buf, cap + 1);
       if (n_p >= 3 && static_cast<int32_t>(lin_buf.size()) == n_p + 1) {
@@ -4405,14 +4516,13 @@ class NanoScheduler {
         tier = 1;
       }
     }
-    // Tier 2a: Per-slot rolling n-gram table (code/JSON/boilerplate repetition)
-    if (tier < 0 && opts_.ngram_map_k && cap >= 2) {
+    // Tier 2a: Per-slot rolling n-gram table (skip weak n-gram preempt when DFlash-2 is active)
+    if (tier < 0 && opts_.ngram_map_k && !has_df2 && cap >= 2) {
       int32_t first_k = 0;
       const int32_t t2_cap =
           (s.req->sp.temperature > 0.0 && s.draft_hit_streak == 0)
               ? std::min<int32_t>(cap, 4)
               : cap;
-      auto is_stop_fn = [&](int32_t t) { return kps::keel::is_eog(tok_, static_cast<uint64_t>(t)); };
       const int32_t n_s = kps::serve::SlotNgramOps::propose(
           s.local_ngram, s.history, t2_cap, V, raw_drafts,
           cpu_draft_policy_.min_n, cpu_draft_policy_.max_n, is_stop_fn, &first_k);
@@ -4422,8 +4532,8 @@ class NanoScheduler {
         raw_drafts.clear();
       }
     }
-    // Tier 2b: Cross-session owner-scoped NgramMapPool (skip for seeded sampled calls so repeat seeds stay deterministic)
-    if (tier < 0 && ngram_pool_ && cap >= 3 && !s.in_think &&
+    // Tier 2b: Cross-session owner-scoped NgramMapPool (skip for seeded sampled calls or when DFlash-2 is active)
+    if (tier < 0 && ngram_pool_ && !has_df2 && cap >= 3 && !s.in_think &&
         !(s.req->sp.seeded && s.req->sp.temperature > 0.0)) {
       const int n_m = ngram_pool_->propose_linear(
           s.history, static_cast<int>(s.req->generated_tokens), cap, s.ngram_state, lin_buf, cap + 1);
@@ -4469,6 +4579,7 @@ class NanoScheduler {
     std::vector<int32_t> v_am;
     std::vector<std::vector<float>> v_logits;
     std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    const auto t_v0 = std::chrono::steady_clock::now();
     if (greedy && !any_tc_mask) {
       if (!engine_.verify_mtp_chain(verify_toks, v_am, nullptr, err)) return false;
     } else if (use_gpu_minp) {
@@ -4477,6 +4588,11 @@ class NanoScheduler {
     } else {
       if (!engine_.verify_mtp_chain(verify_toks, v_am, &v_logits, err)) return false;
     }
+    const double v_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_v0)
+                            .count();
+    s.req->verify_ms += v_ms;
+    s.req->decode_steps += 1;
 
     int32_t n_acc = 0;
     bool hit_eog = false;
@@ -4571,14 +4687,19 @@ class NanoScheduler {
     return true;
   }
 
-  int32_t effective_dflash2_block() const noexcept {
+  int32_t effective_dflash2_block(const SlotRuntime* slot = nullptr) const noexcept {
     if (!engine_.has_dflash2()) return 0;
-    const int32_t cfg_b = engine_.dflash2_config().block_size;
-    if (opts_.dflash_block_size >= 2) {
-      return std::min<int32_t>(std::min<int32_t>(opts_.dflash_block_size, cfg_b),
-                               kps::keel::NemoChonkAqlEngine::kMaxVerifyW);
+    const int32_t cfg_b = std::min<int32_t>(
+        engine_.dflash2_config().block_size, kps::keel::NemoChonkAqlEngine::kMaxVerifyW);
+    if (opts_.dflash_block_auto && slot != nullptr) {
+      if (slot->post_think_burst || slot->df_al_ema >= 4.5) return std::min<int32_t>(cfg_b, 16);
+      if (slot->df_al_ema >= 3.2) return std::min<int32_t>(cfg_b, 12);
+      return std::min<int32_t>(cfg_b, 8);
     }
-    return std::min<int32_t>(cfg_b, kps::keel::NemoChonkAqlEngine::kMaxVerifyW);
+    if (opts_.dflash_block_size >= 2) {
+      return std::min<int32_t>(opts_.dflash_block_size, cfg_b);
+    }
+    return cfg_b;
   }
 
   // Single-slot 5-layer pure-SWA DFlash-2 speculative step (greedy AND lossless sampled).
@@ -4593,7 +4714,7 @@ class NanoScheduler {
     stats = {};
     auto& s = slots_[static_cast<size_t>(sid)];
     const int32_t base_pos = engine_.active_pos();
-    const int32_t eff_block = effective_dflash2_block();
+    const int32_t eff_block = effective_dflash2_block(&s);
     const int32_t rem_ctx = opts_.ctx - base_pos - 2;
     const int32_t rem_gen =
         s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
@@ -4632,6 +4753,7 @@ class NanoScheduler {
     const float minp_delta =
         use_gpu_minp ? compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p) : 1.0f;
 
+    const auto t_df_d0 = std::chrono::steady_clock::now();
     if (greedy) {
       if (!engine_.dflash2_draft_block(s.next_tok, n_draft_req, raw_drafts, nullptr, err)) {
         return false;
@@ -4676,6 +4798,9 @@ class NanoScheduler {
         }
       }
     }
+    s.req->draft_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t_df_d0)
+                           .count();
 
     if (raw_drafts.empty()) {
       std::vector<int32_t> am;
@@ -4712,6 +4837,7 @@ class NanoScheduler {
     std::vector<int32_t> v_am;
     std::vector<std::vector<float>> v_logits;
     std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    const auto t_df_v0 = std::chrono::steady_clock::now();
     if (greedy && !any_tc_mask) {
       if (!engine_.verify_mtp_chain(verify_toks, v_am, nullptr, err)) return false;
     } else if (use_gpu_minp && !any_tc_mask) {
@@ -4720,6 +4846,10 @@ class NanoScheduler {
     } else {
       if (!engine_.verify_mtp_chain(verify_toks, v_am, &v_logits, err)) return false;
     }
+    s.req->verify_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_df_v0)
+                            .count();
+    s.req->decode_steps += 1;
 
     int32_t n_acc = 0;
     bool hit_eog = false;
@@ -4799,6 +4929,8 @@ class NanoScheduler {
       s.tc_state = tc_cur.tc_state;
       s.tc_trie_node = tc_cur.tc_trie_node;
     }
+    s.df_al_ema = 0.25 * static_cast<double>(n_keep) + 0.75 * s.df_al_ema;
+    s.post_think_burst = false;
     stats.mtp_accepted = n_acc;
     stats.tokens_emitted = static_cast<int32_t>(emitted.size());
     return true;
@@ -4841,6 +4973,7 @@ class NanoScheduler {
     int32_t prev_tok = s.next_tok;
     int32_t m_pos = std::max(0, base_pos - 1);
     bool use_trunk_h = true;
+    const auto t_sd0 = std::chrono::steady_clock::now();
     for (int32_t d = 0; d < D_draft; ++d) {
       int32_t dummy_am = 0;
       int32_t best_q = 0;
@@ -4872,18 +5005,25 @@ class NanoScheduler {
         if (max_q < opts_.mtp_conf_stop) break;
       }
     }
+    s.req->draft_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t_sd0)
+                           .count();
     const int32_t eff_draft = static_cast<int32_t>(draft_toks.size()) - 1;
     stats.mtp_proposed = eff_draft;
 
     std::vector<int32_t> v_am;
     std::vector<std::vector<float>> v_logits;
     std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    const auto t_sv0 = std::chrono::steady_clock::now();
     if (use_gpu_minp) {
       std::vector<float> v_deltas(draft_toks.size(), minp_delta);
       if (!engine_.verify_mtp_chain_minp(draft_toks, v_deltas, v_am, v_minp, err)) return false;
     } else {
       if (!engine_.verify_mtp_chain(draft_toks, v_am, &v_logits, err)) return false;
     }
+    s.req->verify_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_sv0)
+                            .count();
 
     int32_t n_acc = 0;
     bool hit_eog = false;
@@ -5167,7 +5307,9 @@ class NanoScheduler {
   double ema_batched_k_{0.0};
   kps::serve::ReadShareLedger read_ledger_{};
   kps::serve::CpuDraftPolicy cpu_draft_policy_{};
+  kps::serve::SamDraftPolicy sam_policy_{};
   std::unique_ptr<kps::serve::NgramMapPool> ngram_pool_;
+  std::unique_ptr<kps::serve::GlobalSamPool> global_sam_pool_;
   int32_t last_warm_prefill_sid_{-1};
   std::vector<float> flat_verify_logits_;
   std::vector<float> mtp_draft_logits_;
@@ -6692,7 +6834,8 @@ int main(int argc, char** argv) {
           << build_timings_json(nreq->prompt_tokens.size(), nreq->cached_tokens,
                                 nreq->generated_tokens, nreq->prompt_ms, nreq->predicted_ms,
                                 nreq->speculative_active, nreq->draft_proposed, nreq->draft_accepted,
-                                nreq->reuse_proposed, nreq->reuse_accepted)
+                                nreq->reuse_proposed, nreq->reuse_accepted,
+                                nreq->decode_steps, nreq->draft_ms, nreq->verify_ms)
           << "}";
       res.http_status = 200;
       res.body = oss.str();

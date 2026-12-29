@@ -4143,9 +4143,11 @@ kernel void k_muse_dflash_bidir_attn(
     uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const bool is_causal = (a.B_blk < 0);
+  const int abs_B = is_causal ? -a.B_blk : a.B_blk;
   const int qh = int(tgid.x);
   const int m = int(tgid.y);
-  if (qh >= a.n_heads || m >= a.B_blk) return;
+  if (qh >= a.n_heads || m >= abs_B || abs_B <= 0) return;
 
   const int kvh = qh / (a.n_heads / a.n_kv);
   const int qdim = a.n_heads * a.head_dim;
@@ -4181,7 +4183,8 @@ kernel void k_muse_dflash_bidir_attn(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  for (int j = 0; j < a.B_blk; ++j) {
+  const int j_end = is_causal ? (m + 1) : abs_B;
+  for (int j = 0; j < j_end; ++j) {
     const ulong koff = ulong(j) * ulong(kvdim) + ulong(kvh) * ulong(a.head_dim);
     float dot = (int(tid) < a.head_dim) ? (qv * f16_to_f32(a.blk_k[koff + ulong(tid)])) : 0.0f;
     dot = simd_sum(dot);

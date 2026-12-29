@@ -5117,6 +5117,9 @@ int main() {
       int32_t group = 32;
       float eps = 1e-5f;
       float theta = 1000000.0f;
+      bool is_causal = false;
+      int32_t num_target_layers = 0;
+      std::string tap_mode;
       std::vector<int32_t> taps;
       std::vector<float> fc, hidden_norm, final_norm;
       struct Layer {
@@ -5127,10 +5130,15 @@ int main() {
     };
 
     auto write_synth_df2_dir = [&](const std::filesystem::path& dir, const std::vector<int32_t>& taps,
-                                   uint32_t seed) -> SynthDf2 {
+                                   uint32_t seed, bool is_causal = false,
+                                   int32_t num_target_layers = 0,
+                                   const std::string& tap_mode = {}) -> SynthDf2 {
       std::filesystem::create_directories(dir);
       SynthDf2 m{};
       m.taps = taps;
+      m.is_causal = is_causal;
+      m.num_target_layers = num_target_layers;
+      m.tap_mode = tap_mode;
       const int32_t D = m.D, H = m.H, qd = m.nq * m.hd, kd = m.nkv * m.hd;
       const int32_t dyn_dim = 4 * (D / m.group);
       const int32_t K_taps = static_cast<int32_t>(taps.size());
@@ -5251,11 +5259,18 @@ int main() {
            << "  \"rms_norm_eps\": " << m.eps << ",\n"
            << "  \"vocab_size\": 256,\n"
            << "  \"sliding_window\": " << m.window << ",\n"
-           << "  \"rope_parameters\": { \"rope_theta\": " << m.theta << " },\n"
+           << "  \"is_causal\": " << (m.is_causal ? "true" : "false") << ",\n";
+        if (m.num_target_layers > 0) {
+          cf << "  \"num_target_layers\": " << m.num_target_layers << ",\n";
+        }
+        cf << "  \"rope_parameters\": { \"rope_theta\": " << m.theta << " },\n"
            << "  \"dflash_config\": {\n"
            << "    \"block_size\": " << m.block_size << ",\n"
-           << "    \"mask_token_id\": " << m.mask_id << ",\n"
-           << "    \"target_layer_ids\": [";
+           << "    \"mask_token_id\": " << m.mask_id << ",\n";
+        if (!m.tap_mode.empty()) {
+          cf << "    \"tap_mode\": \"" << m.tap_mode << "\",\n";
+        }
+        cf << "    \"target_layer_ids\": [";
         for (size_t i = 0; i < taps.size(); ++i) cf << (i ? "," : "") << taps[i];
         cf << "],\n"
            << "    \"conv_group_size\": " << m.group << ",\n"
@@ -5380,7 +5395,8 @@ int main() {
               for (int32_t c = 0; c < hd; ++c) op[c] = op[c] * al + p * vp[c];
             };
             for (int32_t t = c0; t < ctx_len; ++t) step(ck.data() + t * kd + kvh * hd, cv.data() + t * kd + kvh * hd);
-            for (int32_t j = 0; j < B_blk; ++j) step(K.data() + j * kd + kvh * hd, Vb.data() + j * kd + kvh * hd);
+            const int32_t j_end = m.is_causal ? (r + 1) : B_blk;
+            for (int32_t j = 0; j < j_end; ++j) step(K.data() + j * kd + kvh * hd, Vb.data() + j * kd + kvh * hd);
             for (int32_t c = 0; c < hd; ++c) op[c] /= rsum;
           }
         }
@@ -5858,6 +5874,136 @@ int main() {
       assert(iso_diff < 1e-5f);
       std::printf("[PASS] DFlash-2 Heal 1: 2-slot interleaved LG prefill isolation + skip_df + 0 B release (diff=%.2e)!\n",
                   iso_diff);
+    });
+
+    // 5. tlwu DFlash-2 Causal-Within-Block (`is_causal: true`) & Megatron `tap_mode: "readout"` Parity
+    //    (including a mixer-only block with !has_dense_ffn && !has_moe, matching Nano blk.2/11/21/31!)
+    run_isolated([&]() {
+      const std::filesystem::path dir_causal = tmp_root / "df2_causal";
+      const std::filesystem::path dir_readout = tmp_root / "df2_readout";
+      const SynthDf2 ref_causal = write_synth_df2_dir(
+          dir_causal, {1}, 0xDF201u, /*is_causal=*/true);
+      // Synthetic 2-block GGUF has blk.0 (GDP+Dense = subs 0,1) and blk.1 (DSA+MoE = subs 2,3) -> total 4 subs.
+      // Megatron readout IDs [2, 4] map dynamically to Annul tap blocks [0, 1]!
+      (void)write_synth_df2_dir(
+          dir_readout, {2, 4}, 0xDF202u, /*is_causal=*/true, /*num_target_layers=*/4, "readout");
+
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(128, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.load_dflash2_dir(dir_causal, err));
+      assert(eng.dflash2_config().is_causal == true);
+
+      std::vector<int32_t> prompt(20);
+      for (int32_t i = 0; i < 20; ++i) prompt[static_cast<size_t>(i)] = (i * 11 + 3) % 256;
+      std::vector<int32_t> am;
+      std::vector<float> all_h;
+      assert(eng.forward_trunk_impl(prompt, 1, am, nullptr, &all_h, err));
+      const int32_t anchor_tok = am[0];
+
+      std::vector<int32_t> causal_toks;
+      std::vector<std::vector<float>> causal_lg;
+      assert(eng.dflash2_draft_block(anchor_tok, 0, causal_toks, &causal_lg, err));
+
+      std::vector<float> x0(static_cast<size_t>(ref_causal.block_size) * ref_causal.D, 0.0f);
+      for (int32_t m = 0; m < ref_causal.block_size; ++m) {
+        const int32_t tid = (m == 0) ? anchor_tok : ref_causal.mask_id;
+        assert(eng.lookup_token_embedding(
+            tid, std::span<float>(x0.data() + static_cast<size_t>(m) * ref_causal.D, static_cast<size_t>(ref_causal.D)), err));
+      }
+      auto ref_c_lg = ref_dflash2_forward(ref_causal, all_h, 20, x0, ref_causal.block_size, target_head_f32, 256);
+      auto ref_b_lg = ref_dflash2_forward(ref1, all_h, 20, x0, ref1.block_size, target_head_f32, 256);
+      float worst_causal_diff = 0.0f;
+      float worst_causal_cos = 1.0f;
+      float causal_vs_bidir = 0.0f;
+      for (size_t r = 0; r < ref_c_lg.size(); ++r) {
+        worst_causal_diff = std::max(worst_causal_diff, max_abs_diff_vec(causal_lg[r], ref_c_lg[r]));
+        worst_causal_cos = std::min(worst_causal_cos, cosine_similarity_vec(causal_lg[r], ref_c_lg[r]));
+        causal_vs_bidir = std::max(causal_vs_bidir, max_abs_diff_vec(causal_lg[r], ref_b_lg[r]));
+        assert(causal_toks[r] == best_word(ref_c_lg[r]));
+      }
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+      assert(worst_causal_cos > 0.9995f && worst_causal_diff < 5e-2f);
+#else
+      assert(worst_causal_diff < 1e-3f);
+#endif
+      assert(causal_vs_bidir > 1e-3f);  // causal attention genuinely differs from bidirectional!
+
+      // Verify tap_mode=="readout" [2, 4] matches direct Annul [0, 1] with identical causal weights!
+      const std::filesystem::path dir_direct_causal = tmp_root / "df2_direct_causal";
+      (void)write_synth_df2_dir(dir_direct_causal, {0, 1}, 0xDF202u, /*is_causal=*/true);
+      eng.reset_slot(0);
+      assert(eng.load_dflash2_dir(dir_direct_causal, err));
+      std::vector<int32_t> am_d;
+      assert(eng.forward_trunk(prompt, 1, am_d, nullptr, err));
+      std::vector<int32_t> dt_d;
+      std::vector<std::vector<float>> lg_d;
+      assert(eng.dflash2_draft_block(am_d[0], 0, dt_d, &lg_d, err));
+
+      eng.reset_slot(0);
+      assert(eng.load_dflash2_dir(dir_readout, err));
+      assert(eng.dflash2_config().tap_mode == "readout");
+      assert(eng.dflash2_config().num_target_layers == 4);
+      std::vector<int32_t> am_r;
+      assert(eng.forward_trunk(prompt, 1, am_r, nullptr, err));
+      std::vector<int32_t> dt_r;
+      std::vector<std::vector<float>> lg_r;
+      assert(eng.dflash2_draft_block(am_r[0], 0, dt_r, &lg_r, err));
+      assert(dt_r == dt_d);
+      float readout_diff = 0.0f;
+      for (size_t r = 0; r < lg_d.size(); ++r) {
+        readout_diff = std::max(readout_diff, max_abs_diff_vec(lg_d[r], lg_r[r]));
+      }
+      assert(readout_diff < 1e-5f);
+
+      std::printf("[PASS] DFlash-2 tlwu causal-block parity (diff=%.2e, cos=%.6f, vs_bidir=%.2e) + tap_mode=readout (diff=%.2e)!\n",
+                  worst_causal_diff, worst_causal_cos, causal_vs_bidir, readout_diff);
+    });
+
+    // 6. Mixer-only block tap (blk.0 has GDP mixer ONLY, NO FFN, mirroring Nano blk.2/11/21/31!):
+    // blk.0 (GDP only = sub 0) + blk.1 (DSA+MoE = subs 1,2) -> total_subs = 3.
+    // Readout target_layer_ids = [1, 3] maps dynamically to Annul blocks [0, 1]!
+    run_isolated([&]() {
+      const auto mix_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/false, /*vocab_size=*/256u, /*blk0_mixer_only=*/true);
+      const std::filesystem::path dir_mix_readout = tmp_root / "df2_mix_readout";
+      (void)write_synth_df2_dir(
+          dir_mix_readout, {1, 3}, 0xDF203u, /*is_causal=*/true, /*num_target_layers=*/3, "readout");
+      NemoChonkAqlEngine mix_eng;
+      std::string err;
+      auto opts = make_test_init_opts(128, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(mix_eng.init(opts, err));
+      assert(mix_eng.load_model_from_memory({std::span<const uint8_t>(mix_gguf)}, err));
+      assert(mix_eng.load_dflash2_dir(dir_mix_readout, err));
+      std::vector<int32_t> prompt(20);
+      for (int32_t i = 0; i < 20; ++i) prompt[static_cast<size_t>(i)] = (i * 11 + 3) % 256;
+      std::vector<int32_t> am_m;
+      assert(mix_eng.forward_trunk(prompt, 1, am_m, nullptr, err));
+      std::vector<int32_t> dt_m_full;
+      std::vector<std::vector<float>> lg_m_full;
+      assert(mix_eng.dflash2_draft_block(am_m[0], 0, dt_m_full, &lg_m_full, err));
+
+      // Compare against layer-group split [0,1) + [1,2) where blk.1 begins a new layer-group (b == eff_block_begin)
+      mix_eng.reset_slot(0);
+      std::vector<int32_t> am_mg;
+      assert(mix_eng.forward_trunk_layer_group(prompt, 0, 1, 0, am_mg, nullptr, nullptr, err, nullptr, true, false));
+      assert(mix_eng.forward_trunk_layer_group(prompt, 1, 2, 1, am_mg, nullptr, nullptr, err, nullptr, true, false));
+      std::vector<int32_t> dt_m_grp;
+      std::vector<std::vector<float>> lg_m_grp;
+      assert(mix_eng.dflash2_draft_block(am_mg[0], 0, dt_m_grp, &lg_m_grp, err));
+      assert(dt_m_grp == dt_m_full);
+      float mix_diff = 0.0f;
+      for (size_t r = 0; r < lg_m_full.size(); ++r) {
+        mix_diff = std::max(mix_diff, max_abs_diff_vec(lg_m_full[r], lg_m_grp[r]));
+      }
+      assert(mix_diff < 1e-5f);
+      float sum_abs = 0.0f;
+      for (float v : lg_m_full[0]) sum_abs += std::fabs(v);
+      assert(sum_abs > 1.0f);
+
+      std::printf("[PASS] DFlash-2 mixer-only blk tap (readout [1,3]->[0,1], full vs LG diff=%.2e)!\n",
+                  mix_diff);
     });
 
     std::error_code ec;
