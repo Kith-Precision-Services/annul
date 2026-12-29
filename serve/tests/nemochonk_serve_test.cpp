@@ -982,6 +982,150 @@ int main() {
     std::error_code ec;
     std::filesystem::remove_all(df_dir, ec);
     std::printf("[PASS] C=3 concurrent batched DFlash-2 (greedy parity + sampled + synced rings) and multi-slot SAM verified\n");
+
+    // 5) Verify --dflash-tree-nodes auto CLI parsing + end-to-end adaptive CandidateSelector tree decode
+    //    (exact greedy parity + sampled Coupled Gumbel-Max + /health & /slots telemetry)
+    {
+      CliOptions o_auto{};
+      std::string cli_err;
+      const char* argv_auto[] = {
+          "annul_nemochonk_serve", "--model", "m.gguf",
+          "--dflash-tree-nodes", "auto", "--dflash-tree-min-prob", "0.08"};
+      assert(parse_cli(7, const_cast<char**>(argv_auto), o_auto, cli_err));
+      assert(o_auto.dflash_tree_auto() && o_auto.dflash_tree_enabled());
+      assert(std::fabs(o_auto.dflash_tree_min_prob - 0.08) < 1e-9);
+
+      const auto sel_dir =
+          std::filesystem::temp_directory_path() /
+          ("annul_nc_serve_df2_autotree_" +
+           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+      std::filesystem::create_directories(sel_dir);
+      {
+        const int32_t R = 16;
+        auto mk_bf16 = [](size_t n, float v) {
+          std::vector<uint16_t> out(n);
+          uint32_t bits = 0;
+          std::memcpy(&bits, &v, 4);
+          const uint16_t h = static_cast<uint16_t>(bits >> 16);
+          std::fill(out.begin(), out.end(), h);
+          return out;
+        };
+        std::vector<std::pair<std::string, std::pair<std::vector<int64_t>, std::vector<uint16_t>>>> tensors;
+        auto add = [&](const std::string& name, std::vector<int64_t> shape, float v) {
+          size_t n = 1;
+          for (int64_t s : shape) n *= static_cast<size_t>(s);
+          tensors.push_back({name, {std::move(shape), mk_bf16(n, v)}});
+        };
+        add("fc.weight", {128, 128}, 0.02f);
+        add("hidden_norm.weight", {128}, 1.0f);
+        add("norm.weight", {128}, 1.0f);
+        add("layers.0.input_layernorm.weight", {128}, 1.0f);
+        add("layers.0.post_attention_layernorm.weight", {128}, 1.0f);
+        add("layers.0.self_attn.q_proj.weight", {256, 128}, 0.01f);
+        add("layers.0.self_attn.k_proj.weight", {128, 128}, 0.01f);
+        add("layers.0.self_attn.v_proj.weight", {128, 128}, 0.01f);
+        add("layers.0.self_attn.o_proj.weight", {128, 256}, 0.01f);
+        add("layers.0.self_attn.q_norm.weight", {64}, 1.0f);
+        add("layers.0.self_attn.k_norm.weight", {64}, 1.0f);
+        add("layers.0.mlp.gate_proj.weight", {256, 128}, 0.01f);
+        add("layers.0.mlp.up_proj.weight", {256, 128}, 0.01f);
+        add("layers.0.mlp.down_proj.weight", {128, 256}, 0.01f);
+        add("conv.weight", {32, 3}, 0.05f);
+        add("candidate_selector.hidden_projection.weight", {R, 128}, 0.01f);
+        add("candidate_selector.predecessor_codebook", {64, R}, 0.01f);
+        add("candidate_selector.successor_codebook", {64, R}, 0.01f);
+
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+          if (i > 0) hdr += ",";
+          const size_t nbytes = tensors[i].second.second.size() * 2u;
+          hdr += "\"" + tensors[i].first + "\":{\"dtype\":\"BF16\",\"shape\":[";
+          for (size_t s = 0; s < tensors[i].second.first.size(); ++s) {
+            if (s > 0) hdr += ",";
+            hdr += std::to_string(tensors[i].second.first[s]);
+          }
+          hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+          off += nbytes;
+        }
+        hdr += "}";
+        while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+        const uint64_t hlen = hdr.size();
+        std::ofstream sf(sel_dir / "model.safetensors", std::ios::binary);
+        sf.write(reinterpret_cast<const char*>(&hlen), 8);
+        sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& t : tensors) {
+          sf.write(reinterpret_cast<const char*>(t.second.second.data()),
+                   static_cast<std::streamsize>(t.second.second.size() * 2u));
+        }
+        assert(sf.good());
+
+        std::ofstream cf(sel_dir / "config.json", std::ios::binary);
+        cf << "{\n"
+           << "  \"hidden_size\": 128, \"intermediate_size\": 256, \"num_hidden_layers\": 1,\n"
+           << "  \"num_attention_heads\": 4, \"num_key_value_heads\": 2, \"head_dim\": 64,\n"
+           << "  \"rms_norm_eps\": 1e-5, \"vocab_size\": 64, \"sliding_window\": 16,\n"
+           << "  \"is_causal\": true, \"rope_parameters\": { \"rope_theta\": 1000000.0 },\n"
+           << "  \"dflash_config\": { \"block_size\": 8, \"mask_token_id\": 0,\n"
+           << "    \"target_layer_ids\": [1], \"conv_group_size\": 32,\n"
+           << "    \"selector_rank\": 16, \"selector_top_k\": 8 }\n"
+           << "}\n";
+        assert(cf.good());
+      }
+
+      std::string err;
+      assert(shared_eng.load_dflash2_dir(sel_dir, err));
+      assert(shared_eng.has_dflash2_selector());
+
+      CliOptions at_opts{};
+      at_opts.ctx = ms_init.max_ctx;
+      at_opts.max_batch = ms_init.max_batch;
+      at_opts.prefill_chunk = ms_init.max_batch;
+      at_opts.prefill_layer_groups = 1;
+      at_opts.min_free_ram_mib = 0;
+      at_opts.dflash_draft_dir = sel_dir.string();
+      at_opts.dflash_tree_nodes = CliOptions::kDFlashTreeNodesAuto;
+      at_opts.sam_enabled = false;
+      at_opts.ink_prompt_reuse = false;
+      at_opts.ngram_map_k = false;
+      at_opts.max_active_decode = 1;
+      NanoScheduler at_sched(shared_eng, tok, at_opts);
+
+      // Greedy exact parity vs plain AR
+      {
+        const auto req = at_sched.submit(df_prompts[0], greedy, {});
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&] { return req->done || req->failed; });
+        assert(!req->failed && req->generated_tokens == 18);
+        assert((req->final_reasoning + req->final_content) == mono_texts[0]);
+      }
+
+      // Sampled Coupled Gumbel-Max with adaptive tree
+      {
+        SamplingParams sp_s{};
+        sp_s.temperature = 0.9;
+        sp_s.min_p = 0.01;
+        sp_s.max_tokens = 12;
+        sp_s.seeded = true;
+        sp_s.seed = 4242;
+        const auto req = at_sched.submit({11, 22, 33, 44, 5, 16, 27, 38}, sp_s, {});
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&] { return req->done || req->failed; });
+        assert(!req->failed && req->generated_tokens == 12);
+      }
+
+      const std::string hjson = at_sched.health_json();
+      const std::string pjson = at_sched.props_json();
+      const std::string sjson = at_sched.slots_json();
+      assert(hjson.find("\"dflash2_tree_nodes\":\"auto\"") != std::string::npos);
+      assert(hjson.find("\"dflash2_tree_auto\":true") != std::string::npos);
+      assert(hjson.find("\"dflash2_tree_steps\":0") == std::string::npos);
+      assert(pjson.find("\"dflash2_tree_nodes\":\"auto\"") != std::string::npos);
+      assert(sjson.find("\"dflash_tree_nodes\":") != std::string::npos);
+
+      std::filesystem::remove_all(sel_dir, ec);
+      std::printf("[PASS] --dflash-tree-nodes auto end-to-end (greedy parity + Coupled Gumbel-Max + /health /props /slots)\n");
+    }
   });
   return kps::keel::muse_test::all_tests_ran();
 }

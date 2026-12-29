@@ -1591,6 +1591,18 @@ class NemoChonkAqlEngine {
     return static_cast<int32_t>(out_ids.size());
   }
 
+  // Hardware-aware adaptive DFlash-2 branching tree roofline profile for this backend.
+  [[nodiscard]] muse_tree::AdaptiveTreeConfig adaptive_dflash2_tree_config(
+      float min_node_prob = 0.0f) const noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    constexpr auto kProf = muse_tree::AdaptiveTreeProfile::CatalystMetal;
+#else
+    constexpr auto kProf = muse_tree::AdaptiveTreeProfile::CatalystAql;
+#endif
+    return muse_tree::adaptive_tree_config_for_backend(
+        kProf, arch_.n_experts, arch_.top_k, min_node_prob);
+  }
+
   // Build a rooted branching speculative tree (N <= kMaxTreeNodes = 32) from CandidateSelector
   // lattice output by composing the shared muse_tree::build_muse_tree_host best-first builder
   // with dflash2_selector_score_candidates (greedy log_softmax or Coupled Gumbel-Max).
@@ -1611,6 +1623,16 @@ class NemoChonkAqlEngine {
 
     muse_tree::MuseTreeBuildParams clamped = params;
     clamped.max_nodes = std::clamp<int32_t>(params.max_nodes, 1, kMaxTreeNodes);
+    if (clamped.adaptive.profile != muse_tree::AdaptiveTreeProfile::Off) {
+      clamped.adaptive.burst_max_nodes = std::clamp<int32_t>(
+          clamped.adaptive.burst_max_nodes, 1, kMaxTreeNodes);
+      clamped.adaptive.base_max_nodes = std::clamp<int32_t>(
+          clamped.adaptive.base_max_nodes, 1, clamped.adaptive.burst_max_nodes);
+      clamped.adaptive.min_nodes = std::clamp<int32_t>(
+          clamped.adaptive.min_nodes, 1, clamped.adaptive.base_max_nodes);
+      clamped.adaptive.min_burst_nodes = std::clamp<int32_t>(
+          clamped.adaptive.min_burst_nodes, clamped.adaptive.base_max_nodes, clamped.adaptive.burst_max_nodes);
+    }
 
     std::vector<solospec::DraftDepthCandidates> depth_cands(static_cast<size_t>(avail_draft));
     for (int32_t d = 0; d < avail_draft; ++d) {

@@ -613,6 +613,95 @@ struct MuseTreePlan {
   }
 };
 
+// Hardware profile for adaptive probability-pruned DFlash-2 branching trees.
+enum class AdaptiveTreeProfile : uint8_t {
+  Off = 0,        // Fixed max_nodes (legacy behavior, 100% unchanged)
+  CatalystMetal,  // Apple M3 Ultra: m8 AMX fast path [3..8], burst [11..16] on high spine confidence
+  CatalystAql,    // Strix Halo gfx1151: single 16-row WMMA16 wave [4..16] smooth MoE roofline
+};
+
+struct AdaptiveTreeConfig {
+  AdaptiveTreeProfile profile = AdaptiveTreeProfile::Off;
+  int32_t min_nodes = 3;             // floor node count (root + drafts), clamped to built nodes
+  int32_t base_max_nodes = 8;        // preferred tile cap (m8 AMX on Metal; 16 on AQL)
+  int32_t burst_max_nodes = 16;      // high-confidence ceiling (m16 AMX / WMMA16)
+  float   min_node_prob = 0.0f;      // optional marginal path probability floor (0 = roofline only)
+  float   fixed_cost_experts = 75.0f; // fixed step overhead in MoE unique-expert units
+  float   tile_jump_experts = 0.0f;  // discrete tile step penalty crossing base_max_nodes
+  int32_t n_experts = 512;           // MoE pool size (Nano: 512)
+  int32_t top_k = 10;                // MoE active experts per token (Nano: 10)
+  int32_t min_burst_nodes = 11;      // minimum size when crossing base_max_nodes into burst tile
+};
+
+// Expected unique MoE experts touched for M verify rows: E * (1 - ((E - K) / E)^M).
+[[nodiscard]] inline double expected_unique_moe_experts(
+    int32_t m, int32_t n_experts, int32_t top_k) noexcept {
+  if (m <= 0 || n_experts <= 0 || top_k <= 0) return 0.0;
+  if (top_k >= n_experts) return static_cast<double>(n_experts);
+  const double miss = static_cast<double>(n_experts - top_k) / static_cast<double>(n_experts);
+  return static_cast<double>(n_experts) * (1.0 - std::pow(miss, static_cast<double>(m)));
+}
+
+[[nodiscard]] inline double adaptive_tree_step_cost(
+    int32_t m, const AdaptiveTreeConfig& cfg) noexcept {
+  const double moe = expected_unique_moe_experts(m, cfg.n_experts, cfg.top_k);
+  const double tile = (cfg.tile_jump_experts > 0.0f && m > cfg.base_max_nodes)
+                          ? static_cast<double>(cfg.tile_jump_experts)
+                          : 0.0;
+  return static_cast<double>(cfg.fixed_cost_experts) + moe + tile;
+}
+
+// Single source of truth for hardware-calibrated adaptive tree roofline parameters.
+// Normalizes tiny synthetic test fixtures (<32 experts) to the 512x10 Nano MoE roofline.
+[[nodiscard]] inline AdaptiveTreeConfig adaptive_tree_config_for_backend(
+    AdaptiveTreeProfile profile,
+    int32_t n_experts = 512,
+    int32_t top_k = 10,
+    float min_node_prob = 0.0f) noexcept {
+  AdaptiveTreeConfig cfg{};
+  cfg.profile = profile;
+  const bool use_model_moe = (n_experts >= 32 && top_k > 0 && top_k < n_experts);
+  cfg.n_experts = use_model_moe ? n_experts : 512;
+  cfg.top_k = use_model_moe ? top_k : 10;
+  cfg.min_node_prob = (min_node_prob > 0.0f && min_node_prob < 1.0f) ? min_node_prob : 0.0f;
+  const float scale = static_cast<float>(cfg.top_k) / 10.0f;
+  if (profile == AdaptiveTreeProfile::CatalystMetal) {
+    cfg.min_nodes = 3;
+    cfg.base_max_nodes = 8;
+    cfg.burst_max_nodes = 16;
+    cfg.fixed_cost_experts = 94.0f * scale;
+    cfg.tile_jump_experts = 24.0f * scale;
+    cfg.min_burst_nodes = 11;
+  } else if (profile == AdaptiveTreeProfile::CatalystAql) {
+    cfg.min_nodes = 4;
+    cfg.base_max_nodes = 16;
+    cfg.burst_max_nodes = 16;
+    cfg.fixed_cost_experts = 130.0f * scale;
+    cfg.tile_jump_experts = 0.0f;
+    cfg.min_burst_nodes = 16;
+  }
+  return cfg;
+}
+
+// Adaptive DFlash-2 draft horizon (tree budget cap) gated by recent accepted-length EMA.
+// On Catalyst-Metal (base=8, burst=16), keeps DFlash-2 drafting inside the 4.0 ms m8 AMX
+// tile (n_draft=7, M_df=8) when df_al_ema < 4.5, expanding to m16 (n_draft=15) only during
+// high-confidence streaks where 8->16 bursts pay off. On Catalyst-AQL, drafts 11 tokens
+// below df_al_ema=4.0 and 15 tokens at >=4.0.
+[[nodiscard]] inline int32_t adaptive_tree_draft_budget(
+    const AdaptiveTreeConfig& cfg,
+    double df_al_ema,
+    bool post_think_burst = false) noexcept {
+  if (cfg.profile == AdaptiveTreeProfile::CatalystMetal &&
+      cfg.base_max_nodes < cfg.burst_max_nodes) {
+    return (post_think_burst || df_al_ema >= 4.5) ? cfg.burst_max_nodes : cfg.base_max_nodes;
+  }
+  if (cfg.profile == AdaptiveTreeProfile::CatalystAql && cfg.burst_max_nodes > 12) {
+    return (post_think_burst || df_al_ema >= 4.0) ? cfg.burst_max_nodes : 12;
+  }
+  return cfg.burst_max_nodes;
+}
+
 struct MuseTreeBuildParams {
   int32_t max_nodes = kMuseDefaultTreeNodes;
   bool greedy = true;
@@ -625,11 +714,16 @@ struct MuseTreeBuildParams {
   bool reserve_spine = false;
   int32_t spine_max_depth = 0;
   float spine_min_cum_logp = -1e30f;
+  AdaptiveTreeConfig adaptive{};
 };
 
 // Shared best-first 64-node tree builder (host reference matching k_muse_dflash2_build_tree).
 // `edge_logits_fn(depth, parent_tok, cand_tokens, base_scores, out_scores)` allows plugging in
 // either DFlash-2 CandidateSelector transition bias or LiteTree / identity.
+// When `params.adaptive.profile != Off` (or `params.adaptive.min_node_prob > 0`), computes
+// each node's calibrated path acceptance probability and selects the globally optimal prefix
+// M* maximizing expected emitted tokens per unit hardware cost (0.0000 KLD — pruning occurs
+// strictly before target verification).
 template <typename EdgeLogitFn>
 [[nodiscard]] inline bool build_muse_tree_host(
     int32_t anchor_tok,
@@ -639,6 +733,15 @@ template <typename EdgeLogitFn>
     EdgeLogitFn&& edge_logits_fn,
     MuseTreePlan& out_plan) {
   if (params.max_nodes < 1 || params.max_nodes > kMuseMaxTreeNodes || base_pos < 0) return false;
+
+  const bool use_adaptive_profile = (params.adaptive.profile != AdaptiveTreeProfile::Off);
+  const bool use_prob_prune =
+      use_adaptive_profile || (params.adaptive.min_node_prob > 0.0f && params.adaptive.min_node_prob < 1.0f);
+  const int32_t build_cap = use_adaptive_profile
+                                ? std::clamp<int32_t>(
+                                      std::min(params.max_nodes, params.adaptive.burst_max_nodes),
+                                      1, kMuseMaxTreeNodes)
+                                : params.max_nodes;
 
   out_plan = MuseTreePlan{};
   out_plan.base_pos = base_pos;
@@ -656,6 +759,7 @@ template <typename EdgeLogitFn>
 
   struct ExpansionCand {
     double cum_score;
+    double path_prob;
     int32_t parent_node;
     int32_t depth;
     int32_t token_id;
@@ -671,12 +775,17 @@ template <typename EdgeLogitFn>
 
   std::priority_queue<ExpansionCand, std::vector<ExpansionCand>, CandCmp> pq;
   std::array<double, kMuseMaxTreeNodes> node_cum{};
+  std::array<double, kMuseMaxTreeNodes> node_path_prob{};
   node_cum[0] = 0.0;
+  node_path_prob[0] = 1.0;
 
   std::vector<int32_t> uniq_toks;
   std::vector<float> uniq_base, cond_scores, edge_lps;
-  int32_t spine_rem = muse_tree_initial_spine_rem(
-      params.reserve_spine, params.max_nodes, max_depth, params.spine_max_depth);
+  std::vector<double> edge_log_probs;
+  int32_t spine_rem = use_adaptive_profile
+                          ? 0
+                          : muse_tree_initial_spine_rem(
+                                params.reserve_spine, build_cap, max_depth, params.spine_max_depth);
   bool has_spine_cand = false;
   ExpansionCand spine_cand{};
 
@@ -740,6 +849,7 @@ template <typename EdgeLogitFn>
     const double lse = max_s * static_cast<double>(inv_t) + std::log(std::max(sum_e, 1e-300));
 
     edge_lps.resize(U);
+    if (use_prob_prune) edge_log_probs.assign(U, -1e30);
     if (use_coupled) {
       const int32_t next_pos = base_pos + d + 1;
       double max_z = -std::numeric_limits<double>::infinity();
@@ -749,28 +859,43 @@ template <typename EdgeLogitFn>
         const double log_q = static_cast<double>(cond_scores[i]) * static_cast<double>(inv_t) - lse;
         const double z = log_q + muse_keyed_gumbel_noise_f64(params.gumbel_seed, next_pos, uniq_toks[i]);
         edge_lps[i] = static_cast<float>(z);
+        if (use_prob_prune) edge_log_probs[i] = z;
         if (!have_z || z > max_z) {
           max_z = z;
           have_z = true;
         }
       }
       double sum_z = 0.0;
+      double sum_z1 = 0.0;
       for (size_t i = 0; i < U; ++i) {
         if (!keep[i]) continue;
         sum_z += std::exp((static_cast<double>(edge_lps[i]) - max_z) * static_cast<double>(inv_sig));
+        if (use_prob_prune) sum_z1 += std::exp(edge_log_probs[i] - max_z);
       }
       const double lse_z = max_z * static_cast<double>(inv_sig) + std::log(std::max(sum_z, 1e-300));
+      const double lse_z1 = use_prob_prune ? (max_z + std::log(std::max(sum_z1, 1e-300))) : 0.0;
       for (size_t i = 0; i < U; ++i) {
         if (!keep[i]) continue;
+        if (use_prob_prune) {
+          // Geometric mean of draft prior q_i and sigma=1 Gumbel posterior p_gumbel(i):
+          // Cauchy-Schwarz guarantees sum_i sqrt(q_i * p_gumbel(i)) <= 1 and keeps pruning
+          // calibrated independently of edge_sigma while suppressing lucky Gumbel spikes on flat vocab.
+          const double log_q = static_cast<double>(cond_scores[i]) * static_cast<double>(inv_t) - lse;
+          const double log_pg = edge_log_probs[i] - lse_z1;
+          edge_log_probs[i] = 0.5 * (log_q + log_pg);
+        }
         edge_lps[i] = static_cast<float>(static_cast<double>(edge_lps[i]) * static_cast<double>(inv_sig) - lse_z);
       }
     } else {
       for (size_t i = 0; i < U; ++i) {
-        edge_lps[i] = static_cast<float>(static_cast<double>(cond_scores[i]) * static_cast<double>(inv_t) - lse);
+        const double lq = static_cast<double>(cond_scores[i]) * static_cast<double>(inv_t) - lse;
+        edge_lps[i] = static_cast<float>(lq);
+        if (use_prob_prune) edge_log_probs[i] = lq;
       }
     }
 
     const double base_sc = node_cum[static_cast<size_t>(parent_u)];
+    const double base_prob = node_path_prob[static_cast<size_t>(parent_u)];
     const float base_cum_f = static_cast<float>(base_sc);
     int32_t best_edge_i = -1;
     float best_edge_lp = -std::numeric_limits<float>::infinity();
@@ -795,8 +920,12 @@ template <typename EdgeLogitFn>
     }
     for (size_t i = 0; i < U; ++i) {
       if (!keep[i]) continue;
+      const double p_path = use_prob_prune
+                                ? (base_prob * std::exp(std::min(0.0, edge_log_probs[i])))
+                                : 0.0;
       ExpansionCand ec{
           base_sc + static_cast<double>(edge_lps[i]),
+          p_path,
           parent_u,
           d + 1,
           uniq_toks[i],
@@ -811,7 +940,7 @@ template <typename EdgeLogitFn>
   };
 
   expand_node(0);
-  while (out_plan.n_nodes < params.max_nodes) {
+  while (out_plan.n_nodes < build_cap) {
     ExpansionCand top{};
     if (spine_rem > 0 && has_spine_cand) {
       top = spine_cand;
@@ -832,7 +961,52 @@ template <typename EdgeLogitFn>
     out_plan.depth[static_cast<size_t>(u)] = top.depth;
     out_plan.logical_pos[static_cast<size_t>(u)] = base_pos + top.depth;
     node_cum[static_cast<size_t>(u)] = top.cum_score;
-    if (out_plan.n_nodes < params.max_nodes) expand_node(u);
+    node_path_prob[static_cast<size_t>(u)] = top.path_prob;
+    if (out_plan.n_nodes < build_cap) expand_node(u);
+  }
+
+  if (use_prob_prune && out_plan.n_nodes > 1) {
+    const int32_t built_n = out_plan.n_nodes;
+    const int32_t eff_min = std::clamp<int32_t>(params.adaptive.min_nodes, 1, built_n);
+    if (use_adaptive_profile) {
+      int32_t prob_cap = built_n;
+      if (params.adaptive.min_node_prob > 0.0f) {
+        prob_cap = eff_min;
+        while (prob_cap < built_n &&
+               node_path_prob[static_cast<size_t>(prob_cap)] >=
+                   static_cast<double>(params.adaptive.min_node_prob)) {
+          ++prob_cap;
+        }
+      }
+      double exp_tok = 1.0;
+      for (int32_t u = 1; u < eff_min; ++u) {
+        exp_tok += node_path_prob[static_cast<size_t>(u)];
+      }
+      int32_t best_m = eff_min;
+      double best_rate = exp_tok / adaptive_tree_step_cost(eff_min, params.adaptive);
+      const int32_t base_cap = std::min(prob_cap, std::max(eff_min, params.adaptive.base_max_nodes));
+      double cur_exp = exp_tok;
+      for (int32_t m = eff_min + 1; m <= prob_cap; ++m) {
+        cur_exp += node_path_prob[static_cast<size_t>(m - 1)];
+        if (m > base_cap && m < params.adaptive.min_burst_nodes) {
+          continue;
+        }
+        const double rate = cur_exp / adaptive_tree_step_cost(m, params.adaptive);
+        if (rate > best_rate) {
+          best_rate = rate;
+          best_m = m;
+        }
+      }
+      out_plan.n_nodes = best_m;
+    } else {
+      int32_t keep_n = eff_min;
+      while (keep_n < built_n &&
+             node_path_prob[static_cast<size_t>(keep_n)] >=
+                 static_cast<double>(params.adaptive.min_node_prob)) {
+        ++keep_n;
+      }
+      out_plan.n_nodes = keep_n;
+    }
   }
   return out_plan.rebuild_metadata() && out_plan.validate();
 }
