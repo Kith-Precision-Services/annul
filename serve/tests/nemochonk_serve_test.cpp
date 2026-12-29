@@ -641,5 +641,283 @@ int main() {
     }
     std::printf("[PASS] Layer-group yielding, mid-chunk checkpoint recovery, and --thinking-answer-room verified\n");
   });
+
+  kps::keel::muse_test::on_its_own([&] {
+    // Multi-slot C=3 batched DFlash-2 (--dflash-max-batch 4, --dflash-batch-block 5)
+    // and multi-slot C=3 per-slot SAM greedy parity against solo C=1 monolithic baselines!
+    auto ms_init = init;
+    ms_init.max_ctx = 256;
+    ms_init.max_batch = 32;
+    ms_init.max_slots = 4;
+    ms_init.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+
+    const std::vector<std::vector<int32_t>> df_prompts = {
+        {2, 9, 17, 25, 33, 41, 49, 57, 3, 12, 21, 30},
+        {4, 13, 22, 31, 40, 49, 58, 6, 15, 24, 33, 42, 51, 60},
+        {7, 16, 25, 34, 43, 52, 61, 8, 17, 26, 35, 44, 53, 62, 10, 19},
+    };
+    SamplingParams greedy{};
+    greedy.temperature = 0.0;
+    greedy.max_tokens = 18;
+
+    // Single engine reused across baseline, SAM-only, and DFlash-2 phases so Catalyst-AQL
+    // (/dev/kfd single-VM-per-PID) runs the entire scheduler test live on GPU.
+    kps::keel::NemoChonkAqlEngine shared_eng;
+    load(shared_eng, ms_init);
+
+    // 1) Monolithic C=1 greedy baseline for the 3 prompts (no DFlash-2, no SAM)
+    std::vector<std::string> mono_texts(3);
+    {
+      CliOptions ref_opts{};
+      ref_opts.ctx = ms_init.max_ctx;
+      ref_opts.max_batch = ms_init.max_batch;
+      ref_opts.min_free_ram_mib = 0;
+      ref_opts.sam_enabled = false;
+      ref_opts.ink_prompt_reuse = false;
+      ref_opts.ngram_map_k = false;
+      ref_opts.mtp_depth = 0;
+      ref_opts.max_active_decode = 1;
+      NanoScheduler ref_sched(shared_eng, tok, ref_opts);
+      for (size_t i = 0; i < 3; ++i) {
+        const auto req = ref_sched.submit(df_prompts[i], greedy, {});
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&] { return req->done || req->failed; });
+        assert(!req->failed && req->generated_tokens == 18);
+        mono_texts[i] = req->final_reasoning + req->final_content;
+      }
+    }
+    for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
+
+    // 1b) Run C=3 concurrent greedy requests with SAM only (no DFlash-2 loaded yet):
+    //     Construct a prompt whose 8-token suffix [tail7, first_tok] already appeared earlier
+    //     followed by [5, 6, 7, 8], guaranteeing cold_min_match=8 SAM hits on all 3 concurrent slots!
+    {
+      const std::vector<int32_t> tail7 = {14, 23, 32, 41, 50, 5, 19};
+      auto make_sam_prompt = [&](int32_t guess_tok) {
+        std::vector<int32_t> p = tail7;
+        p.push_back(guess_tok);
+        p.insert(p.end(), {5, 6, 7, 8});
+        for (int k = 0; k < 16; ++k) p.push_back(static_cast<int32_t>((k * 7 + 3) % 60));
+        p.insert(p.end(), tail7.begin(), tail7.end());
+        return p;
+      };
+      std::vector<int32_t> sam_p;
+      {
+        std::string perr;
+        int32_t guess = 0;
+        bool fixed = false;
+        for (int it = 0; it < 16; ++it) {
+          shared_eng.reset_slot(0);
+          shared_eng.select_slot(0);
+          sam_p = make_sam_prompt(guess);
+          int32_t first_tok = -1;
+          assert(shared_eng.prefill(sam_p, first_tok, nullptr, /*warm_mtp=*/false, perr));
+          if (first_tok == guess) {
+            fixed = true;
+            break;
+          }
+          guess = first_tok;
+        }
+        assert(fixed);
+        shared_eng.reset_slot(0);
+      }
+      SamplingParams sam_sp = greedy;
+      sam_sp.max_tokens = 18;
+      std::string sam_ref_text;
+      {
+        CliOptions ref_opts{};
+        ref_opts.ctx = ms_init.max_ctx;
+        ref_opts.max_batch = ms_init.max_batch;
+        ref_opts.min_free_ram_mib = 0;
+        ref_opts.sam_enabled = false;
+        ref_opts.ink_prompt_reuse = false;
+        ref_opts.ngram_map_k = false;
+        ref_opts.mtp_depth = 0;
+        ref_opts.max_active_decode = 1;
+        NanoScheduler ref_sched(shared_eng, tok, ref_opts);
+        const auto req = ref_sched.submit(sam_p, sam_sp, {});
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&] { return req->done || req->failed; });
+        assert(!req->failed && req->generated_tokens == 18);
+        sam_ref_text = req->final_reasoning + req->final_content;
+      }
+      for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
+      CliOptions sam_opts{};
+      sam_opts.ctx = ms_init.max_ctx;
+      sam_opts.max_batch = ms_init.max_batch;
+      sam_opts.min_free_ram_mib = 0;
+      sam_opts.sam_enabled = true;
+      sam_opts.ink_prompt_reuse = false;
+      sam_opts.ngram_map_k = false;
+      sam_opts.mtp_depth = 0;
+      sam_opts.max_active_decode = 4;
+      NanoScheduler sam_sched(shared_eng, tok, sam_opts);
+      std::vector<std::shared_ptr<NanoRequest>> sreqs;
+      const char* owners[3] = {"sam-a", "sam-b", "sam-c"};
+      for (size_t i = 0; i < 3; ++i) {
+        auto sp_i = sam_sp;
+        sp_i.scope_key = owners[i];
+        sreqs.push_back(sam_sched.submit(sam_p, sp_i, {}));
+      }
+      uint64_t sam_tot_prop = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        std::unique_lock<std::mutex> lk(sreqs[i]->mu);
+        sreqs[i]->cv.wait(lk, [&] { return sreqs[i]->done || sreqs[i]->failed; });
+        assert(!sreqs[i]->failed && sreqs[i]->generated_tokens == 18);
+        assert((sreqs[i]->final_reasoning + sreqs[i]->final_content) == sam_ref_text);
+        sam_tot_prop += sreqs[i]->reuse_proposed;
+      }
+      assert(sam_tot_prop > 0);
+    }
+    for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
+
+    // 2) Build a tiny synthetic 1-layer DFlash-2 dir matching tiny_gguf (D=128, V=64, block_size=6, window=16)
+    const std::filesystem::path df_dir =
+        std::filesystem::temp_directory_path() /
+        ("annul_serve_multislot_df2_" + std::to_string(static_cast<unsigned long>(getpid())));
+    std::filesystem::create_directories(df_dir);
+    {
+      constexpr int32_t D = 128, H = 256, nq = 4, nkv = 2, hd = 64, group = 32;
+      constexpr int32_t qd = nq * hd, kd = nkv * hd, dyn_dim = 4 * (D / group);
+      std::mt19937 rng(0xDF3301u);
+      auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        const uint32_t lsb = (u >> 16) & 1u;
+        return static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
+      };
+      std::vector<std::pair<std::string, std::pair<std::vector<int64_t>, std::vector<uint16_t>>>> tensors;
+      auto push_rand = [&](const std::string& name, std::vector<int64_t> shape, float lo, float hi) {
+        size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        std::uniform_real_distribution<float> dist(lo, hi);
+        std::vector<uint16_t> vals(n);
+        for (size_t i = 0; i < n; ++i) vals[i] = f32_to_bf16(dist(rng));
+        tensors.push_back({name, {std::move(shape), std::move(vals)}});
+      };
+      push_rand("fc.weight", {D, D}, -0.08f, 0.08f);
+      push_rand("hidden_norm.weight", {D}, 0.9f, 1.1f);
+      push_rand("norm.weight", {D}, 0.9f, 1.1f);
+      push_rand("layers.0.input_layernorm.weight", {D}, 0.9f, 1.1f);
+      push_rand("layers.0.post_attention_layernorm.weight", {D}, 0.9f, 1.1f);
+      push_rand("layers.0.self_attn.q_norm.weight", {hd}, 0.9f, 1.1f);
+      push_rand("layers.0.self_attn.k_norm.weight", {hd}, 0.9f, 1.1f);
+      push_rand("layers.0.input_conv.base_weights", {4, D}, -0.1f, 0.9f);
+      push_rand("layers.0.post_attention_conv.base_weights", {4, D}, -0.1f, 0.9f);
+      push_rand("layers.0.input_conv.conv_weight_proj.weight", {dyn_dim, D}, -0.03f, 0.03f);
+      push_rand("layers.0.post_attention_conv.conv_weight_proj.weight", {dyn_dim, D}, -0.03f, 0.03f);
+      push_rand("layers.0.self_attn.q_proj.weight", {qd, D}, -0.08f, 0.08f);
+      push_rand("layers.0.self_attn.k_proj.weight", {kd, D}, -0.08f, 0.08f);
+      push_rand("layers.0.self_attn.v_proj.weight", {kd, D}, -0.08f, 0.08f);
+      push_rand("layers.0.self_attn.o_proj.weight", {D, qd}, -0.08f, 0.08f);
+      push_rand("layers.0.mlp.gate_proj.weight", {H, D}, -0.08f, 0.08f);
+      push_rand("layers.0.mlp.up_proj.weight", {H, D}, -0.08f, 0.08f);
+      push_rand("layers.0.mlp.down_proj.weight", {D, H}, -0.08f, 0.08f);
+
+      std::string hdr = "{";
+      size_t off = 0;
+      for (size_t i = 0; i < tensors.size(); ++i) {
+        if (i) hdr += ",";
+        const size_t nb = tensors[i].second.second.size() * 2u;
+        hdr += "\"" + tensors[i].first + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t j = 0; j < tensors[i].second.first.size(); ++j) {
+          if (j) hdr += ",";
+          hdr += std::to_string(tensors[i].second.first[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+        off += nb;
+      }
+      hdr += "}";
+      while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+      std::ofstream sf(df_dir / "model.safetensors", std::ios::binary);
+      const uint64_t hlen = static_cast<uint64_t>(hdr.size());
+      sf.write(reinterpret_cast<const char*>(&hlen), 8);
+      sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      for (const auto& t : tensors) {
+        sf.write(reinterpret_cast<const char*>(t.second.second.data()),
+                 static_cast<std::streamsize>(t.second.second.size() * 2u));
+      }
+      assert(sf.good());
+
+      std::ofstream cf(df_dir / "config.json", std::ios::binary);
+      cf << "{\n"
+         << "  \"hidden_size\": 128, \"intermediate_size\": 256, \"num_hidden_layers\": 1,\n"
+         << "  \"num_attention_heads\": 4, \"num_key_value_heads\": 2, \"head_dim\": 64,\n"
+         << "  \"rms_norm_eps\": 1e-5, \"vocab_size\": 64, \"sliding_window\": 16,\n"
+         << "  \"is_causal\": true, \"rope_parameters\": { \"rope_theta\": 1000000.0 },\n"
+         << "  \"dflash_config\": { \"block_size\": 6, \"mask_token_id\": 0,\n"
+         << "    \"target_layer_ids\": [1], \"conv_group_size\": 32,\n"
+         << "    \"selector_rank\": 0, \"selector_top_k\": 16 }\n"
+         << "}\n";
+      assert(cf.good());
+    }
+
+    // 3) Run C=3 concurrent greedy requests with --dflash-draft + --dflash-max-batch 4 + --dflash-batch-block 5
+    {
+      std::string err;
+      assert(shared_eng.load_dflash2_dir(df_dir, err));
+
+      CliOptions df_opts{};
+      df_opts.ctx = ms_init.max_ctx;
+      df_opts.max_batch = ms_init.max_batch;
+      df_opts.prefill_chunk = ms_init.max_batch;
+      df_opts.prefill_layer_groups = 1;
+      df_opts.min_free_ram_mib = 0;
+      df_opts.dflash_draft_dir = df_dir.string();
+      df_opts.dflash_max_batch = 4;
+      df_opts.dflash_batch_block = 5;
+      df_opts.sam_enabled = true;
+      df_opts.max_active_decode = 4;
+      NanoScheduler df_sched(shared_eng, tok, df_opts);
+
+      std::vector<std::shared_ptr<NanoRequest>> reqs;
+      for (size_t i = 0; i < 3; ++i) {
+        reqs.push_back(df_sched.submit(df_prompts[i], greedy, {}));
+      }
+      uint64_t tot_prop = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        std::unique_lock<std::mutex> lk(reqs[i]->mu);
+        reqs[i]->cv.wait(lk, [&] { return reqs[i]->done || reqs[i]->failed; });
+        assert(!reqs[i]->failed && reqs[i]->generated_tokens == 18);
+        assert((reqs[i]->final_reasoning + reqs[i]->final_content) == mono_texts[i]);
+        tot_prop += reqs[i]->draft_proposed + reqs[i]->reuse_proposed;
+      }
+      assert(tot_prop > 0);
+      for (int32_t sid = 0; sid < 3; ++sid) {
+        assert(shared_eng.slot_dflash2_synced(sid));
+        assert(shared_eng.slot_dflash2_ctx_pos(sid) == shared_eng.slot_pos(sid));
+      }
+
+      // 4) Run C=3 concurrent SAMPLED requests (temperature=0.8, min_p=0.05) with batched DFlash-2
+      //    Use fresh prompts (no checkpoint prefix collision with step 3) so all 3 slots stay df_synced!
+      SamplingParams samp{};
+      samp.temperature = 0.8;
+      samp.min_p = 0.05;
+      samp.max_tokens = 12;
+      samp.seeded = true;
+      std::vector<std::shared_ptr<NanoRequest>> sreqs;
+      for (size_t i = 0; i < 3; ++i) {
+        auto sp_i = samp;
+        sp_i.seed = 100 + i;
+        std::vector<int32_t> p_i;
+        for (int k = 0; k < 12 + static_cast<int>(i) * 2; ++k) {
+          p_i.push_back(static_cast<int32_t>((13 + static_cast<int>(i) * 7 + k * 5) % 60));
+        }
+        sreqs.push_back(df_sched.submit(p_i, sp_i, {}));
+      }
+      uint64_t samp_prop = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        std::unique_lock<std::mutex> lk(sreqs[i]->mu);
+        sreqs[i]->cv.wait(lk, [&] { return sreqs[i]->done || sreqs[i]->failed; });
+        assert(!sreqs[i]->failed && sreqs[i]->generated_tokens == 12);
+        samp_prop += sreqs[i]->draft_proposed;
+      }
+      assert(samp_prop > 0);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(df_dir, ec);
+    std::printf("[PASS] C=3 concurrent batched DFlash-2 (greedy parity + sampled + synced rings) and multi-slot SAM verified\n");
+  });
   return kps::keel::muse_test::all_tests_ran();
 }

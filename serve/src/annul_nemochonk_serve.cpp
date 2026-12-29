@@ -117,6 +117,8 @@ struct CliOptions {
   std::string dflash_draft_dir;
   int32_t dflash_block_size{0};  // 0 = config.json block_size; 2..16 explicit override
   bool dflash_block_auto{false};
+  int32_t dflash_max_batch{0};   // max concurrent slots for batched DFlash-2 (0 = single-slot only)
+  int32_t dflash_batch_block{5}; // verify block size W for multi-slot DFlash-2 (2..8, default 5 = 4 drafts/slot)
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   int32_t solospec_block{0};
@@ -174,6 +176,8 @@ void print_usage(const char* argv0) {
       << "  --mtp-draft-vocab <path|off> Optional hot-vocab d2t LUT (.safetensors I32[V_d] or raw u32/i32[V_d], V_d % 128 == 0)\n"
       << "  --dflash-draft <dir|off>  Optional 5-layer pure-SWA DFlash-2 drafter dir (config.json + model.safetensors)\n"
       << "  --dflash-block <auto|2..16> Optional DFlash-2 draft block size override or adaptive mode (default: 0 = config.json block_size)\n"
+      << "  --dflash-max-batch <0..64>  Max concurrent slots for batched DFlash-2 (default: 0 = single-slot only)\n"
+      << "  --dflash-batch-block <2..8> Verify block size W for multi-slot DFlash-2 (default: 5 = 4 drafts/slot)\n"
       << "  --mtp-conf-stop <0..1>    Solo MTP confidence early-stop threshold after depth>=1 (default: 0.0 off)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
@@ -364,6 +368,21 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         opts.dflash_block_auto = false;
         opts.dflash_block_size = static_cast<int32_t>(n);
       }
+    } else if (arg == "--dflash-max-batch") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n > 64) {
+        err = "invalid --dflash-max-batch (expected 0..64)";
+        return false;
+      }
+      opts.dflash_max_batch = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-batch-block") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 2 || n > kps::keel::NemoChonkAqlEngine::kMaxBatchedVerifyW) {
+        err = "invalid --dflash-batch-block (expected 2.." +
+              std::to_string(kps::keel::NemoChonkAqlEngine::kMaxBatchedVerifyW) + ")";
+        return false;
+      }
+      opts.dflash_batch_block = static_cast<int32_t>(n);
     } else if (arg == "--mtp-conf-stop") {
       double f = 0.0;
       if (!parse_f64(need_val(arg), f) || f < 0.0 || f > 1.0) {
@@ -4421,8 +4440,84 @@ class NanoScheduler {
           }
           if (!run_sids.empty()) {
             const int32_t B = static_cast<int32_t>(run_sids.size());
+            auto slot_tc_safe_for_batched = [&](const SlotRuntime& s) -> bool {
+              return !s.req->sp.needs_tool_enforcement() ||
+                     (s.req->sp.tool_choice == ToolChoiceMode::Auto &&
+                      s.tc_state == TcState::InThinkAuto);
+            };
+
+            // Priority 1: Multi-slot batched DFlash-2 (+ per-slot SAM first on greedy slots)
+            bool can_bat_dflash2 = false;
+            int32_t bat_df_w = 0;
+            if (engine_.has_dflash2() && engine_.supports_batched_verify() &&
+                opts_.dflash_max_batch >= 2 && B >= 2 && B <= opts_.dflash_max_batch) {
+              const int32_t max_cfg_w = std::min<int32_t>({
+                  opts_.dflash_batch_block,
+                  engine_.dflash2_config().block_size,
+                  kps::keel::NemoChonkAqlEngine::kMaxBatchedVerifyW,
+                  kps::keel::NemoChonkAqlEngine::kMaxVerifyW});
+              const int32_t max_batch_w = opts_.max_batch / B;
+              bat_df_w = std::min(max_cfg_w, max_batch_w);
+              can_bat_dflash2 = (bat_df_w >= 2);
+              if (can_bat_dflash2) {
+                for (int32_t sid : run_sids) {
+                  const auto& s = slots_[static_cast<size_t>(sid)];
+                  if (!engine_.slot_dflash2_synced(sid) ||
+                      !slot_tc_safe_for_batched(s) ||
+                      thinking_steps_until_forced_close(s) <= bat_df_w ||
+                      engine_.slot_pos(sid) + bat_df_w + 1 > opts_.ctx) {
+                    can_bat_dflash2 = false;
+                    break;
+                  }
+                }
+              }
+            }
+
+            // Priority 2: Multi-slot per-slot SAM on greedy waves (C=2..4) when DFlash-2 is not active
+            bool can_bat_sam = false;
+            std::vector<std::vector<int32_t>> sam_bat_drafts;
+            int32_t sam_bat_w = 0;
+            if (!can_bat_dflash2 && opts_.sam_enabled && engine_.supports_batched_verify() &&
+                B >= 2 && B <= 4 && !any_sampled) {
+              const int32_t max_sam_w = std::min<int32_t>(
+                  kps::keel::NemoChonkAqlEngine::kMaxBatchedVerifyW, opts_.max_batch / B);
+              const int32_t max_sam_d = max_sam_w - 1;
+              if (max_sam_d >= sam_policy_.min_draft) {
+                sam_bat_drafts.resize(static_cast<size_t>(B));
+                bool all_matched = true;
+                int32_t max_d = 0;
+                for (int32_t b = 0; b < B; ++b) {
+                  auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+                  if (!slot_tc_safe_for_batched(s) ||
+                      thinking_steps_until_forced_close(s) <= max_sam_w ||
+                      engine_.slot_pos(run_sids[static_cast<size_t>(b)]) + max_sam_w + 1 > opts_.ctx) {
+                    all_matched = false;
+                    break;
+                  }
+                  const int32_t rem_gen =
+                      s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
+                  const int32_t cap_b = std::min(max_sam_d, rem_gen);
+                  int tier = -1;
+                  const int32_t n_sam = propose_sam_draft_for_slot(
+                      s, cap_b, sam_policy_.min_draft, /*allow_global_sam=*/false,
+                      sam_bat_drafts[static_cast<size_t>(b)], tier);
+                  if (n_sam < sam_policy_.min_draft) {
+                    all_matched = false;
+                    break;
+                  }
+                  max_d = std::max(max_d, n_sam);
+                }
+                if (all_matched && max_d >= sam_policy_.min_draft) {
+                  can_bat_sam = true;
+                  sam_bat_w = 1 + max_d;
+                }
+              }
+            }
+
+            // Priority 3: Multi-slot batched blk.40 MTP (fallback when DFlash-2 / SAM not eligible)
             int32_t bat_mtp_d = 0;
-            if (engine_.supports_batched_mtp() && opts_.mtp_depth > 0 && B >= 2) {
+            if (!can_bat_dflash2 && !can_bat_sam &&
+                engine_.supports_batched_mtp() && opts_.mtp_depth > 0 && B >= 2) {
               if (opts_.mtp_batch_depth >= 0) {
                 bat_mtp_d = std::min<int32_t>(opts_.mtp_batch_depth, 3);
               } else {
@@ -4436,11 +4531,7 @@ class NanoScheduler {
             if (can_bat_mtp) {
               for (int32_t sid : run_sids) {
                 const auto& s = slots_[static_cast<size_t>(sid)];
-                const bool tc_safe_bat =
-                    !s.req->sp.needs_tool_enforcement() ||
-                    (s.req->sp.tool_choice == ToolChoiceMode::Auto &&
-                     s.tc_state == TcState::InThinkAuto);
-                if (!tc_safe_bat ||
+                if (!slot_tc_safe_for_batched(s) ||
                     thinking_steps_until_forced_close(s) <= bat_mtp_d + 1 ||
                     engine_.slot_pos(sid) + bat_mtp_d + 2 > opts_.ctx) {
                   can_bat_mtp = false;
@@ -4448,7 +4539,27 @@ class NanoScheduler {
                 }
               }
             }
-            if (can_bat_mtp) {
+            if (can_bat_dflash2) {
+              bool ok = decode_slots_with_dflash2(run_sids, bat_df_w, gerr);
+              if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+                ok = decode_slots_with_dflash2(run_sids, bat_df_w, gerr);
+              }
+              if (!ok) {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              }
+            } else if (can_bat_sam) {
+              bool ok = decode_slots_with_sam(run_sids, sam_bat_w, sam_bat_drafts, gerr);
+              if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
+                gerr.clear();
+                ok = decode_slots_with_sam(run_sids, sam_bat_w, sam_bat_drafts, gerr);
+              }
+              if (!ok) {
+                const int code = is_oom_error(gerr) ? 507 : 500;
+                for (int32_t sid : run_sids) fail_slot(sid, gerr, code);
+              }
+            } else if (can_bat_mtp) {
               bool ok = decode_slots_with_mtp(run_sids, bat_mtp_d, gerr);
               if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
                 gerr.clear();
@@ -4552,6 +4663,47 @@ class NanoScheduler {
     refresh_snapshot();
   }
 
+  int32_t propose_sam_draft_for_slot(
+      SlotRuntime& s,
+      int32_t cap,
+      int32_t min_draft,
+      bool allow_global_sam,
+      std::vector<int32_t>& out_drafts,
+      int& out_tier) {
+    out_drafts.clear();
+    out_tier = -1;
+    if (cap < min_draft) return 0;
+    const int32_t V = engine_.arch().vocab_size;
+    const bool sam_warm = (s.draft_hit_streak > 0) || s.post_think_burst;
+    const int32_t sam_min_match = sam_policy_.min_match_for(s.in_think, sam_warm);
+    auto is_stop_fn = [&](int32_t t) { return kps::keel::is_eog(tok_, static_cast<uint64_t>(t)); };
+
+    if (opts_.sam_enabled && s.history.size() >= static_cast<size_t>(sam_min_match + 1)) {
+      s.local_sam.sync_history(s.history);
+      int32_t match_len = 0;
+      const int32_t n_sam = s.local_sam.propose_self_suffix(
+          sam_min_match, cap, V, out_drafts, &match_len, is_stop_fn);
+      if (n_sam >= min_draft) {
+        out_tier = 4;
+        return n_sam;
+      }
+      out_drafts.clear();
+    }
+    if (allow_global_sam && global_sam_pool_ && !s.in_think &&
+        !(s.req->sp.seeded && s.req->sp.temperature > 0.0)) {
+      int32_t match_len = 0;
+      const int32_t n_gsam = global_sam_pool_->propose(
+          s.history, s.owner, sam_policy_.cold_min_match, cap, V,
+          out_drafts, &match_len, is_stop_fn);
+      if (n_gsam >= min_draft) {
+        out_tier = 5;
+        return n_gsam;
+      }
+      out_drafts.clear();
+    }
+    return 0;
+  }
+
   // Unified 4-tier zero-GPU-draft linear speculative step (Tiers 0..2b -> baked verify_mtp_chain up to W=16):
   //   Tier 0: Grammar-forced deterministic tool-call chain (ForceToolCalls / InToolName)
   //   Tier 1: Prompt verbatim reuse (InkwellPromptIndex::propose_linear)
@@ -4602,35 +4754,11 @@ class NanoScheduler {
     }
     const bool has_df2 = engine_.has_dflash2() && engine_.slot_dflash2_synced(sid);
     const int32_t sam_min_draft = has_df2 ? sam_policy_.dflash_min_draft : sam_policy_.min_draft;
-    const bool sam_warm = (s.draft_hit_streak > 0) || s.post_think_burst;
-    const int32_t sam_min_match = sam_policy_.min_match_for(s.in_think, sam_warm);
     auto is_stop_fn = [&](int32_t t) { return kps::keel::is_eog(tok_, static_cast<uint64_t>(t)); };
 
-    // Tier 1a: Per-slot online Suffix Automaton (exact O(1) longest-suffix match over prompt + generation)
-    if (tier < 0 && opts_.sam_enabled && cap >= sam_min_draft &&
-        s.history.size() >= static_cast<size_t>(sam_min_match + 1)) {
-      s.local_sam.sync_history(s.history);
-      int32_t match_len = 0;
-      const int32_t n_sam = s.local_sam.propose_self_suffix(
-          sam_min_match, cap, V, raw_drafts, &match_len, is_stop_fn);
-      if (n_sam >= sam_min_draft) {
-        tier = 4;
-      } else {
-        raw_drafts.clear();
-      }
-    }
-    // Tier 1b: Optional owner-scoped cross-session Global SAM (always skipped on seeded sampled calls)
-    if (tier < 0 && global_sam_pool_ && cap >= sam_min_draft && !s.in_think &&
-        !(s.req->sp.seeded && s.req->sp.temperature > 0.0)) {
-      int32_t match_len = 0;
-      const int32_t n_gsam = global_sam_pool_->propose(
-          s.history, s.owner, sam_policy_.cold_min_match, cap, V,
-          raw_drafts, &match_len, is_stop_fn);
-      if (n_gsam >= sam_min_draft) {
-        tier = 5;
-      } else {
-        raw_drafts.clear();
-      }
+    // Tier 1a & 1b: Per-slot online SAM (+ optional owner-scoped cross-session Global SAM)
+    if (tier < 0) {
+      propose_sam_draft_for_slot(s, cap, sam_min_draft, /*allow_global_sam=*/true, raw_drafts, tier);
     }
     // Tier 1c: Prompt verbatim reuse (fallback when SAM disabled or shorter prompt-only match)
     if (tier < 0 && opts_.ink_prompt_reuse && !has_df2 && cap >= 3 && !s.req->prompt_tokens.empty()) {
@@ -4828,42 +4956,20 @@ class NanoScheduler {
     return cfg_b;
   }
 
-  // Single-slot 5-layer pure-SWA DFlash-2 speculative step (greedy AND lossless sampled).
-  // Drafts B-1 tokens in ONE 5-layer DFlash-2 forward pass, verifies [anchor, d_1..d_{B-1}]
-  // in ONE baked trunk pass (W <= 16), rolls back rejected suffix, and auto-commits kept taps.
-  bool decode_dflash2_single(
+  // Shared per-slot DFlash-2 draft proposer (greedy, CandidateSelector, GPU min_p, or dense logits).
+  // Composed by both decode_dflash2_single and decode_slots_with_dflash2.
+  bool draft_dflash2_for_slot(
       int32_t sid,
-      std::vector<int32_t>& emitted,
-      kps::keel::NemoChonkStepStats& stats,
+      int32_t n_draft_req,
+      bool use_gpu_minp,
+      float minp_delta,
+      std::vector<int32_t>& raw_drafts,
+      std::vector<std::vector<SparseProbEntry>>& draft_qs,
       std::string& err) {
-    emitted.clear();
-    stats = {};
+    raw_drafts.clear();
+    draft_qs.clear();
     auto& s = slots_[static_cast<size_t>(sid)];
-    const int32_t base_pos = engine_.active_pos();
-    const int32_t eff_block = effective_dflash2_block(&s);
-    const int32_t rem_ctx = opts_.ctx - base_pos - 2;
-    const int32_t rem_gen =
-        s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
-    const int32_t rem_think =
-        (thinking_steps_until_forced_close(s) > 1000000)
-            ? rem_gen
-            : (thinking_steps_until_forced_close(s) - 2);
-    const int32_t n_draft_req = std::min({
-        eff_block - 1,
-        kps::keel::NemoChonkAqlEngine::kMaxVerifyW - 1,
-        rem_ctx,
-        rem_gen,
-        rem_think});
-    if (n_draft_req < 1) {
-      std::vector<int32_t> am;
-      std::vector<float> logits;
-      const int32_t one[1] = {s.next_tok};
-      const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
-      if (!engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, err)) return false;
-      emitted.push_back(need_logits ? sample_with_tool_choice(s, logits) : am[0]);
-      stats.tokens_emitted = 1;
-      return true;
-    }
+    engine_.select_slot(sid);
 
     const int32_t V = engine_.arch().vocab_size;
     const bool greedy = (s.req->sp.temperature <= 0.0);
@@ -4871,15 +4977,6 @@ class NanoScheduler {
     const auto tc_mode = s.req->sp.tool_choice;
     const ToolChoiceNodeState tc_start{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
 
-    std::vector<int32_t> raw_drafts;
-    std::vector<std::vector<SparseProbEntry>> draft_qs;
-    const bool use_gpu_minp =
-        !greedy && !s.req->sp.needs_tool_enforcement() && engine_.supports_minp_extract() &&
-        s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0;
-    const float minp_delta =
-        use_gpu_minp ? compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p) : 1.0f;
-
-    const auto t_df_d0 = std::chrono::steady_clock::now();
     if (greedy) {
       if (!engine_.dflash2_draft_block(s.next_tok, n_draft_req, raw_drafts, nullptr, err)) {
         return false;
@@ -4887,7 +4984,10 @@ class NanoScheduler {
       if (s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
         filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
       }
-    } else if (engine_.has_dflash2_selector()) {
+      return true;
+    }
+
+    if (engine_.has_dflash2_selector()) {
       kps::keel::NemoChonkAqlEngine::DFlash2SelectorCandidates sel_cand{};
       if (!engine_.dflash2_draft_block_selector(s.next_tok, n_draft_req, sel_cand, err)) {
         return false;
@@ -4927,42 +5027,101 @@ class NanoScheduler {
         }
       }
       draft_qs.resize(raw_drafts.size());
-    } else {
-      draft_qs.resize(static_cast<size_t>(n_draft_req));
-      raw_drafts.reserve(static_cast<size_t>(n_draft_req));
-      if (use_gpu_minp) {
-        std::vector<int32_t> dummy_am;
-        std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> d_minp;
-        if (!engine_.dflash2_draft_block_minp(
-                s.next_tok, n_draft_req, minp_delta, dummy_am, d_minp, err)) {
-          return false;
-        }
-        for (int32_t d = 0; d < n_draft_req; ++d) {
-          int32_t best_q = 0;
-          build_filtered_probs_from_minp(
-              s.req->sp, d_minp[static_cast<size_t>(d)], V, draft_qs[static_cast<size_t>(d)], best_q,
-              use_d2t ? &engine_.mtp_draft_vocab_ids() : nullptr);
-          raw_drafts.push_back(sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng));
-        }
-      } else {
-        std::vector<int32_t> dummy_am;
-        std::vector<std::vector<float>> d_logits;
-        if (!engine_.dflash2_draft_block(s.next_tok, n_draft_req, dummy_am, &d_logits, err)) {
-          return false;
-        }
-        for (int32_t d = 0; d < n_draft_req; ++d) {
-          int32_t best_q = 0;
-          build_filtered_probs(s.req->sp, d_logits[static_cast<size_t>(d)], draft_qs[static_cast<size_t>(d)], best_q);
-          if (use_d2t) {
-            remap_sparse_probs_d2t(draft_qs[static_cast<size_t>(d)], best_q, engine_.mtp_draft_vocab_ids());
-          }
-          raw_drafts.push_back(sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng));
-        }
-        if (s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
-          filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
-          draft_qs.resize(raw_drafts.size());
-        }
+      return true;
+    }
+
+    draft_qs.resize(static_cast<size_t>(n_draft_req));
+    raw_drafts.reserve(static_cast<size_t>(n_draft_req));
+    if (use_gpu_minp) {
+      std::vector<int32_t> dummy_am;
+      std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> d_minp;
+      if (!engine_.dflash2_draft_block_minp(
+              s.next_tok, n_draft_req, minp_delta, dummy_am, d_minp, err)) {
+        return false;
       }
+      for (int32_t d = 0; d < n_draft_req; ++d) {
+        int32_t best_q = 0;
+        build_filtered_probs_from_minp(
+            s.req->sp, d_minp[static_cast<size_t>(d)], V, draft_qs[static_cast<size_t>(d)], best_q,
+            use_d2t ? &engine_.mtp_draft_vocab_ids() : nullptr);
+        raw_drafts.push_back(sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng));
+      }
+      return true;
+    }
+
+    std::vector<int32_t> dummy_am;
+    std::vector<std::vector<float>> d_logits;
+    if (!engine_.dflash2_draft_block(s.next_tok, n_draft_req, dummy_am, &d_logits, err)) {
+      return false;
+    }
+    for (int32_t d = 0; d < n_draft_req; ++d) {
+      int32_t best_q = 0;
+      build_filtered_probs(s.req->sp, d_logits[static_cast<size_t>(d)], draft_qs[static_cast<size_t>(d)], best_q);
+      if (use_d2t) {
+        remap_sparse_probs_d2t(draft_qs[static_cast<size_t>(d)], best_q, engine_.mtp_draft_vocab_ids());
+      }
+      raw_drafts.push_back(sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng));
+    }
+    if (s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
+      filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
+      draft_qs.resize(raw_drafts.size());
+    }
+    return true;
+  }
+
+  // Single-slot 5-layer pure-SWA DFlash-2 speculative step (greedy AND lossless sampled).
+  // Drafts B-1 tokens in ONE 5-layer DFlash-2 forward pass, verifies [anchor, d_1..d_{B-1}]
+  // in ONE baked trunk pass (W <= 16), rolls back rejected suffix, and auto-commits kept taps.
+  bool decode_dflash2_single(
+      int32_t sid,
+      std::vector<int32_t>& emitted,
+      kps::keel::NemoChonkStepStats& stats,
+      std::string& err) {
+    emitted.clear();
+    stats = {};
+    auto& s = slots_[static_cast<size_t>(sid)];
+    const int32_t base_pos = engine_.active_pos();
+    const int32_t eff_block = effective_dflash2_block(&s);
+    const int32_t rem_ctx = opts_.ctx - base_pos - 2;
+    const int32_t rem_gen =
+        s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
+    const int32_t rem_think =
+        (thinking_steps_until_forced_close(s) > 1000000)
+            ? rem_gen
+            : (thinking_steps_until_forced_close(s) - 2);
+    const int32_t n_draft_req = std::min({
+        eff_block - 1,
+        kps::keel::NemoChonkAqlEngine::kMaxVerifyW - 1,
+        rem_ctx,
+        rem_gen,
+        rem_think});
+    if (n_draft_req < 1) {
+      std::vector<int32_t> am;
+      std::vector<float> logits;
+      const int32_t one[1] = {s.next_tok};
+      const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+      if (!engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, err)) return false;
+      emitted.push_back(need_logits ? sample_with_tool_choice(s, logits) : am[0]);
+      stats.tokens_emitted = 1;
+      return true;
+    }
+
+    const int32_t V = engine_.arch().vocab_size;
+    const bool greedy = (s.req->sp.temperature <= 0.0);
+    const auto tc_mode = s.req->sp.tool_choice;
+    const ToolChoiceNodeState tc_start{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+
+    std::vector<int32_t> raw_drafts;
+    std::vector<std::vector<SparseProbEntry>> draft_qs;
+    const bool use_gpu_minp =
+        !greedy && !s.req->sp.needs_tool_enforcement() && engine_.supports_minp_extract() &&
+        s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0;
+    const float minp_delta =
+        use_gpu_minp ? compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p) : 1.0f;
+
+    const auto t_df_d0 = std::chrono::steady_clock::now();
+    if (!draft_dflash2_for_slot(sid, n_draft_req, use_gpu_minp, minp_delta, raw_drafts, draft_qs, err)) {
+      return false;
     }
     s.req->draft_ms += std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - t_df_d0)
@@ -5234,6 +5393,306 @@ class NanoScheduler {
     stats.mtp_accepted = n_acc;
     stats.tokens_emitted = static_cast<int32_t>(emitted.size());
     return true;
+  }
+
+  // Shared batched verify + exact greedy/lossless-sampled accept + rollback + tap-slice commit.
+  // Composed by decode_slots_with_dflash2 and decode_slots_with_sam.
+  bool verify_and_commit_slots_wave(
+      const std::vector<int32_t>& run_sids,
+      const std::vector<int32_t>& base_pos,
+      int32_t W,
+      const std::vector<int32_t>& flat_verify,
+      const std::vector<int32_t>& slot_eff_draft,
+      const std::vector<bool>& slot_used_sam,
+      const std::vector<std::vector<std::vector<SparseProbEntry>>>& slot_draft_qs,
+      bool any_sampled,
+      bool use_gpu_minp,
+      const std::vector<float>& verify_deltas,
+      std::chrono::steady_clock::time_point t_wave0,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(run_sids.size());
+    const int32_t V = engine_.arch().vocab_size;
+    std::vector<int32_t> v_am;
+    std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    const auto t_v0 = std::chrono::steady_clock::now();
+    if (use_gpu_minp) {
+      if (!engine_.forward_verify_slots_minp(run_sids, flat_verify, W, verify_deltas, v_am, v_minp, err)) {
+        return false;
+      }
+    } else if (!engine_.forward_verify_slots(
+                   run_sids, flat_verify, W, v_am, any_sampled ? &mtp_verify_logits_ : nullptr, err)) {
+      return false;
+    }
+    const double v_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_v0)
+                            .count();
+
+    std::vector<std::vector<int32_t>> emitted(static_cast<size_t>(B));
+    std::vector<int32_t> n_acc(static_cast<size_t>(B), 0);
+    std::vector<int32_t> n_keep(static_cast<size_t>(B), 1);
+    size_t total_emitted = 0;
+    for (int32_t b = 0; b < B; ++b) {
+      auto& s = slots_[static_cast<size_t>(run_sids[static_cast<size_t>(b)])];
+      const bool sampled_slot = (s.req->sp.temperature > 0.0);
+      const int32_t eff_d = slot_eff_draft[static_cast<size_t>(b)];
+      const int32_t rem_gen = std::max<int32_t>(
+          1, s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens));
+      bool hit_eog = false;
+      bool hit_max = false;
+      for (int32_t d = 0; d < eff_d; ++d) {
+        const size_t row_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d);
+        const int32_t dtok = flat_verify[row_idx + 1u];
+        int32_t out_tok = 0;
+        bool acc = false;
+        if (sampled_slot) {
+          if (use_gpu_minp) {
+            int32_t best_p = 0;
+            build_filtered_probs_from_minp(s.req->sp, v_minp[row_idx], V, mtp_scratch_p_, best_p);
+            acc = spec_verify_probs_exact(
+                s.req->sp, mtp_scratch_p_, best_p, dtok,
+                slot_draft_qs[static_cast<size_t>(b)][static_cast<size_t>(d)],
+                s.rng, out_tok, mtp_scratch_diff_);
+          } else {
+            std::span<const float> row(
+                mtp_verify_logits_.data() + row_idx * static_cast<size_t>(V), static_cast<size_t>(V));
+            acc = spec_verify_step_exact(
+                s.req->sp, row, dtok,
+                slot_draft_qs[static_cast<size_t>(b)][static_cast<size_t>(d)],
+                s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+          }
+        } else {
+          out_tok = v_am[row_idx];
+          acc = (out_tok == dtok);
+        }
+        emitted[static_cast<size_t>(b)].push_back(out_tok);
+        if (static_cast<int32_t>(emitted[static_cast<size_t>(b)].size()) >= rem_gen) {
+          hit_max = true;
+          break;
+        }
+        if (acc) {
+          n_acc[static_cast<size_t>(b)]++;
+          if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok))) {
+            hit_eog = true;
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+      if (n_acc[static_cast<size_t>(b)] == eff_d && !hit_eog && !hit_max) {
+        const size_t bonus_idx = static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(eff_d);
+        int32_t bonus_tok = v_am[bonus_idx];
+        if (sampled_slot) {
+          int32_t best_b = 0;
+          if (use_gpu_minp) {
+            build_filtered_probs_from_minp(s.req->sp, v_minp[bonus_idx], V, mtp_scratch_p_, best_b);
+          } else {
+            std::span<const float> row(
+                mtp_verify_logits_.data() + bonus_idx * static_cast<size_t>(V), static_cast<size_t>(V));
+            build_filtered_probs(s.req->sp, row, mtp_scratch_p_, best_b);
+          }
+          bonus_tok = sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng);
+        }
+        emitted[static_cast<size_t>(b)].push_back(bonus_tok);
+      }
+      n_keep[static_cast<size_t>(b)] = 1 + n_acc[static_cast<size_t>(b)];
+      total_emitted += emitted[static_cast<size_t>(b)].size();
+    }
+
+    if (!engine_.rollback_verify_slots(run_sids, base_pos, W, n_keep, err)) return false;
+
+    const double bat_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t_wave0)
+                              .count();
+    if (bat_ms > 0.0) {
+      const double avg_tok_per_slot =
+          static_cast<double>(std::max<size_t>(static_cast<size_t>(B), total_emitted)) /
+          static_cast<double>(B);
+      const double step_tps = (1000.0 * avg_tok_per_slot) / bat_ms;
+      const double eff_read_floor =
+          kps::serve::resolve_effective_read_floor_tps(opts_.read_floor_tps, opts_.min_slot_tps);
+      read_ledger_.on_decode_wave(bat_ms, step_tps, eff_read_floor);
+      if (B >= 2) {
+        if (ema_batched_slot_tps_ <= 0.0) {
+          ema_batched_slot_tps_ = step_tps;
+          ema_batched_k_ = static_cast<double>(B);
+        } else {
+          ema_batched_slot_tps_ = 0.3 * step_tps + 0.7 * ema_batched_slot_tps_;
+          ema_batched_k_ = 0.3 * static_cast<double>(B) + 0.7 * ema_batched_k_;
+        }
+      }
+    }
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = run_sids[static_cast<size_t>(b)];
+      auto& s = slots_[static_cast<size_t>(sid)];
+      engine_.select_slot(sid);
+      engine_.set_active_mtp_valid_start_public(std::max(0, engine_.slot_pos(sid) - 1));
+      s.req->verify_ms += v_ms;
+      s.req->decode_steps += 1;
+      const uint64_t prop = static_cast<uint64_t>(slot_eff_draft[static_cast<size_t>(b)]);
+      const uint64_t acc_u = static_cast<uint64_t>(n_acc[static_cast<size_t>(b)]);
+      if (slot_used_sam[static_cast<size_t>(b)]) {
+        s.req->reuse_proposed += prop;
+        s.req->reuse_accepted += acc_u;
+        total_reuse_proposed_.fetch_add(prop, std::memory_order_relaxed);
+        total_reuse_accepted_.fetch_add(acc_u, std::memory_order_relaxed);
+        s.draft_hit_streak = (acc_u > 0) ? (s.draft_hit_streak + 1) : 0;
+      } else {
+        s.req->draft_proposed += prop;
+        s.req->draft_accepted += acc_u;
+        total_draft_proposed_.fetch_add(prop, std::memory_order_relaxed);
+        total_draft_accepted_.fetch_add(acc_u, std::memory_order_relaxed);
+        s.df_al_ema = 0.25 * static_cast<double>(n_keep[static_cast<size_t>(b)]) + 0.75 * s.df_al_ema;
+        s.post_think_burst = false;
+      }
+      const size_t base_f = static_cast<size_t>(b) * static_cast<size_t>(W);
+      for (int32_t k = 0; k < n_keep[static_cast<size_t>(b)]; ++k) {
+        s.cached_tokens.push_back(flat_verify[base_f + static_cast<size_t>(k)]);
+      }
+      bool done_tok = false;
+      for (int32_t tid : emitted[static_cast<size_t>(b)]) {
+        if (s.req && s.req->sp.needs_tool_enforcement()) {
+          ToolChoiceNodeState tst{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+          tst = advance_tc_node_state(s.req->sp.tool_choice, special_, s.tc_trie, tst, tid);
+          s.tc_state = tst.tc_state;
+          s.tc_trie_node = tst.tc_trie_node;
+        }
+        handle_emitted_token(sid, tid, done_tok);
+        if (done_tok) break;
+      }
+      if (!done_tok && !emitted[static_cast<size_t>(b)].empty()) {
+        s.next_tok = emitted[static_cast<size_t>(b)].back();
+      }
+      const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
+      if (s.phase == SlotPhase::Cached && s.cached_tokens.size() != target_pos) {
+        forget_page(sid);
+      }
+      s.last_active = clock_now();
+    }
+    return true;
+  }
+
+  // Multi-slot batched DFlash-2 speculative step (C=2..dflash_max_batch):
+  //   Step 1: Per-slot draft — zero-GPU SAM first on greedy slots (if match >= W-1),
+  //           else 5-layer DFlash-2 (greedy / CandidateSelector / min_p / full logits).
+  //   Step 2: ONE batched trunk verify pass (B * W rows) capturing per-slot DFlash-2 taps.
+  //   Step 3: Exact per-slot greedy/lossless-sampled verify + 1-launch GDP rollback + per-slot tap slice commit.
+  bool decode_slots_with_dflash2(
+      const std::vector<int32_t>& run_sids,
+      int32_t W,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(run_sids.size());
+    const int32_t D_draft = W - 1;
+    const auto t_wave0 = std::chrono::steady_clock::now();
+
+    bool any_sampled = false;
+    bool use_gpu_minp = engine_.supports_minp_extract();
+    std::vector<int32_t> base_pos(static_cast<size_t>(B));
+    std::vector<int32_t> flat_verify(static_cast<size_t>(B) * static_cast<size_t>(W), 0);
+    std::vector<int32_t> slot_eff_draft(static_cast<size_t>(B), 0);
+    std::vector<bool> slot_used_sam(static_cast<size_t>(B), false);
+    std::vector<float> verify_deltas(static_cast<size_t>(B) * static_cast<size_t>(W), 1.0f);
+    std::vector<std::vector<std::vector<SparseProbEntry>>> slot_draft_qs(static_cast<size_t>(B));
+
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = run_sids[static_cast<size_t>(b)];
+      const auto& s = slots_[static_cast<size_t>(sid)];
+      base_pos[static_cast<size_t>(b)] = engine_.slot_pos(sid);
+      flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W)] = s.next_tok;
+      if (s.req->sp.temperature > 0.0) {
+        any_sampled = true;
+        if (s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0 && !s.req->sp.needs_tool_enforcement()) {
+          const float delta = compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p);
+          for (int32_t w = 0; w < W; ++w) {
+            verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(w)] = delta;
+          }
+        } else {
+          use_gpu_minp = false;
+        }
+      }
+    }
+    if (!any_sampled) use_gpu_minp = false;
+
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = run_sids[static_cast<size_t>(b)];
+      auto& s = slots_[static_cast<size_t>(sid)];
+      const bool greedy = (s.req->sp.temperature <= 0.0);
+      std::vector<int32_t> raw_drafts;
+      const auto t_d0 = std::chrono::steady_clock::now();
+      bool got_sam = false;
+      // On greedy slots, check per-slot SAM first: if SAM proposes >= D_draft tokens, skip GPU draft!
+      // On sampled slots, skip SAM so DFlash-2 CandidateSelector / min_p produces exact normalized q.
+      if (greedy && opts_.sam_enabled) {
+        int tier = -1;
+        const int32_t n_sam = propose_sam_draft_for_slot(
+            s, D_draft, D_draft, /*allow_global_sam=*/false, raw_drafts, tier);
+        if (n_sam >= D_draft) {
+          got_sam = true;
+          slot_used_sam[static_cast<size_t>(b)] = true;
+        }
+      }
+      if (!got_sam) {
+        const float slot_delta =
+            verify_deltas[static_cast<size_t>(b) * static_cast<size_t>(W)];
+        const bool slot_use_minp =
+            !greedy && !s.req->sp.needs_tool_enforcement() && engine_.supports_minp_extract() &&
+            s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0;
+        if (!draft_dflash2_for_slot(
+                sid, D_draft, slot_use_minp, slot_delta,
+                raw_drafts, slot_draft_qs[static_cast<size_t>(b)], err)) {
+          return false;
+        }
+      }
+      s.req->draft_ms += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_d0)
+                             .count();
+      const int32_t eff_d = std::min<int32_t>(D_draft, static_cast<int32_t>(raw_drafts.size()));
+      slot_eff_draft[static_cast<size_t>(b)] = eff_d;
+      for (int32_t d = 0; d < eff_d; ++d) {
+        flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] =
+            raw_drafts[static_cast<size_t>(d)];
+      }
+    }
+
+    return verify_and_commit_slots_wave(
+        run_sids, base_pos, W, flat_verify, slot_eff_draft, slot_used_sam,
+        slot_draft_qs, any_sampled, use_gpu_minp, verify_deltas, t_wave0, err);
+  }
+
+  // Multi-slot batched per-slot SAM speculative step (C=2..4 greedy waves when DFlash-2 is inactive).
+  bool decode_slots_with_sam(
+      const std::vector<int32_t>& run_sids,
+      int32_t W,
+      const std::vector<std::vector<int32_t>>& sam_drafts,
+      std::string& err) {
+    const int32_t B = static_cast<int32_t>(run_sids.size());
+    const int32_t D_draft = W - 1;
+    const auto t_wave0 = std::chrono::steady_clock::now();
+
+    std::vector<int32_t> base_pos(static_cast<size_t>(B));
+    std::vector<int32_t> flat_verify(static_cast<size_t>(B) * static_cast<size_t>(W), 0);
+    std::vector<int32_t> slot_eff_draft(static_cast<size_t>(B), 0);
+    std::vector<bool> slot_used_sam(static_cast<size_t>(B), true);
+    std::vector<float> verify_deltas;
+    std::vector<std::vector<std::vector<SparseProbEntry>>> slot_draft_qs(static_cast<size_t>(B));
+
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = run_sids[static_cast<size_t>(b)];
+      const auto& s = slots_[static_cast<size_t>(sid)];
+      base_pos[static_cast<size_t>(b)] = engine_.slot_pos(sid);
+      flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W)] = s.next_tok;
+      const auto& dvec = sam_drafts[static_cast<size_t>(b)];
+      const int32_t eff_d = std::min<int32_t>(D_draft, static_cast<int32_t>(dvec.size()));
+      slot_eff_draft[static_cast<size_t>(b)] = eff_d;
+      for (int32_t d = 0; d < eff_d; ++d) {
+        flat_verify[static_cast<size_t>(b) * static_cast<size_t>(W) + static_cast<size_t>(d + 1)] =
+            dvec[static_cast<size_t>(d)];
+      }
+    }
+
+    return verify_and_commit_slots_wave(
+        run_sids, base_pos, W, flat_verify, slot_eff_draft, slot_used_sam,
+        slot_draft_qs, /*any_sampled=*/false, /*use_gpu_minp=*/false, verify_deltas, t_wave0, err);
   }
 
   bool decode_slots_with_mtp(
@@ -6346,24 +6805,30 @@ int run_self_test() {
       const char* argv_l4[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-depth", "4",
                                "--mtp-draft-vocab", "/tmp/d2t.safetensors", "--mtp-conf-stop", "0.18",
                                "--max-batch", "64", "--mtp-batch-depth", "2",
-                               "--dflash-draft", "/tmp/df2", "--dflash-block", "12"};
-      if (!check(parse_cli(17, const_cast<char**>(argv_l4), o_l4, e_l4) &&
+                               "--dflash-draft", "/tmp/df2", "--dflash-block", "12",
+                               "--dflash-max-batch", "4", "--dflash-batch-block", "6"};
+      if (!check(parse_cli(21, const_cast<char**>(argv_l4), o_l4, e_l4) &&
                      o_l4.mtp_depth == 4 && o_l4.mtp_draft_vocab_path == "/tmp/d2t.safetensors" &&
                      std::fabs(o_l4.mtp_conf_stop - 0.18) < 1e-9 && o_l4.max_batch == 64 &&
                      o_l4.max_batch_set && o_l4.mtp_batch_depth == 2 &&
-                     o_l4.dflash_draft_dir == "/tmp/df2" && o_l4.dflash_block_size == 12,
-                 "--mtp-depth 4 / --mtp-draft-vocab / --dflash-draft / --dflash-block parse cleanly")) return 1;
+                     o_l4.dflash_draft_dir == "/tmp/df2" && o_l4.dflash_block_size == 12 &&
+                     o_l4.dflash_max_batch == 4 && o_l4.dflash_batch_block == 6,
+                 "--mtp-depth 4 / --mtp-draft-vocab / --dflash-draft / --dflash-block / --dflash-max-batch / --dflash-batch-block parse cleanly")) return 1;
       const char* bad_d5[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-depth", "5"};
       const char* bad_cs[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-conf-stop", "1.5"};
       const char* bad_bd[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--mtp-batch-depth", "4"};
       const char* bad_dfb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--dflash-block", "17"};
+      const char* bad_dfmb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--dflash-max-batch", "65"};
+      const char* bad_dfbb[] = {"annul_nemochonk_serve", "--model", "m.gguf", "--dflash-batch-block", "9"};
       CliOptions o_tmp{};
       std::string e_tmp;
       if (!check(!parse_cli(5, const_cast<char**>(bad_d5), o_tmp, e_tmp) &&
                  !parse_cli(5, const_cast<char**>(bad_cs), o_tmp, e_tmp) &&
                  !parse_cli(5, const_cast<char**>(bad_bd), o_tmp, e_tmp) &&
-                 !parse_cli(5, const_cast<char**>(bad_dfb), o_tmp, e_tmp),
-                 "invalid --mtp-depth 5 / --mtp-conf-stop 1.5 / --mtp-batch-depth 4 / --dflash-block 17 rejected")) return 1;
+                 !parse_cli(5, const_cast<char**>(bad_dfb), o_tmp, e_tmp) &&
+                 !parse_cli(5, const_cast<char**>(bad_dfmb), o_tmp, e_tmp) &&
+                 !parse_cli(5, const_cast<char**>(bad_dfbb), o_tmp, e_tmp),
+                 "invalid --mtp-depth / --mtp-conf-stop / --mtp-batch-depth / --dflash-* rejected")) return 1;
       std::vector<int32_t> good_lut(128);
       for (int32_t i = 0; i < 128; ++i) good_lut[static_cast<size_t>(i)] = 255 - i;
       std::vector<int32_t> bad_dup = good_lut; bad_dup[5] = bad_dup[0];
@@ -6859,7 +7324,9 @@ int main(int argc, char** argv) {
     const auto& dfc = engine.dflash2_config();
     std::cerr << " dflash2=" << dfc.n_layers << "L,B="
               << (opts.dflash_block_size >= 2 ? std::min(opts.dflash_block_size, dfc.block_size) : dfc.block_size)
-              << ",W=" << dfc.sliding_window;
+              << ",W=" << dfc.sliding_window
+              << ",max_batch=" << opts.dflash_max_batch
+              << ",batch_block=" << opts.dflash_batch_block;
   }
   if (engine.has_mtp_override()) {
     std::cerr << " mtp_override_q8=" << (engine.mtp_override_is_q8() ? "on" : "off");
