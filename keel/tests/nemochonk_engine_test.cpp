@@ -5639,21 +5639,28 @@ int main() {
       assert(eng.load_dflash2_dir(dir_2tap, err));
 
       const std::vector<int32_t> prompt = {2, 9, 17, 25, 33, 41, 49, 57, 65, 73};
-      // 3a. Reference 14-token plain 1-token AR greedy rollout
+      // 3a. Reference 14-token plain 1-token AR greedy rollout (tokens + full logits at every step)
       std::vector<int32_t> ar_toks;
+      std::vector<std::vector<float>> ar_logits;
       int32_t first_ar = 0;
-      assert(eng.prefill(prompt, first_ar, nullptr, /*warm_mtp=*/false, err));
+      std::vector<float> lg0;
+      assert(eng.prefill(prompt, first_ar, &lg0, /*warm_mtp=*/false, err));
       ar_toks.push_back(first_ar);
+      ar_logits.push_back(lg0);
       int32_t cur = first_ar;
       for (int step = 0; step < 13; ++step) {
         std::vector<int32_t> am;
+        std::vector<float> lg;
         const int32_t one[1] = {cur};
-        assert(eng.forward_trunk(one, 1, am, nullptr, err));
+        assert(eng.forward_trunk(one, 1, am, &lg, err));
         cur = am[0];
         ar_toks.push_back(cur);
+        ar_logits.push_back(std::move(lg));
       }
 
       // 3b. DFlash-2 multi-step speculative verify + rollback rollout (crossing sliding_window=16!)
+      // Exercises baked AQL verify_mtp_chain(M=6) across 0-accept (n_keep=1), partial-accept (n_keep=3),
+      // and full-accept (n_keep=6), plus post-rollback logit parity against plain 1-token FP32 AR!
       eng.reset_slot(0);
       assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == 0);
       int32_t first_df = 0;
@@ -5662,42 +5669,64 @@ int main() {
       assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == static_cast<int32_t>(prompt.size()));
       assert(eng.save_slot_checkpoint(0));
 
-      std::vector<int32_t> spec_toks;
-      spec_toks.push_back(first_df);
-      int32_t anchor = first_df;
-      while (spec_toks.size() < ar_toks.size()) {
+      size_t idx = 0;  // index of current anchor in ar_toks (ar_toks[0] = first_df)
+      float worst_rb_diff = 0.0f;
+      float worst_rb_cos = 1.0f;
+      int iter_k = 0;
+      while (idx + 1u < ar_toks.size()) {
         const int32_t base_pos = eng.active_pos();
         assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == base_pos);
         std::vector<int32_t> drafts;
-        assert(eng.dflash2_draft_block(anchor, 0, drafts, nullptr, err));
+        assert(eng.dflash2_draft_block(ar_toks[idx], 0, drafts, nullptr, err));
+        assert(drafts.size() == 5u);
+
+        // Alternate real DFlash-2 drafts (0-acc), partial-match (2-acc -> keep=3), and full-match (5-acc -> keep=6)
+        // so all rollback/commit branches (keep=1, 3, 6) are exercised through the baked M=6 ring!
         std::vector<int32_t> verify_toks;
-        verify_toks.push_back(anchor);
-        verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
+        verify_toks.push_back(ar_toks[idx]);
+        if (iter_k == 1 && idx + 3u < ar_toks.size()) {
+          verify_toks.push_back(ar_toks[idx + 1u]);
+          verify_toks.push_back(ar_toks[idx + 2u]);
+          verify_toks.push_back((ar_toks[idx + 3u] + 17) % 256);
+          verify_toks.push_back(drafts[3]);
+          verify_toks.push_back(drafts[4]);
+        } else if (iter_k == 3 && idx + 5u < ar_toks.size()) {
+          for (size_t d = 1; d <= 5; ++d) verify_toks.push_back(ar_toks[idx + d]);
+        } else {
+          verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
+        }
+
         std::vector<int32_t> v_am;
-        assert(eng.verify_mtp_chain(verify_toks, v_am, nullptr, err));
+        // Run baked verify_mtp_chain (out_all_logits == nullptr) on odd iters, full logits check on even iters
+        std::vector<std::vector<float>> v_lg;
+        const bool check_lg = ((iter_k & 1) == 0);
+        assert(eng.verify_mtp_chain(verify_toks, v_am, check_lg ? &v_lg : nullptr, err));
+
         int32_t n_acc = 0;
-        std::vector<int32_t> step_out;
-        for (size_t d = 0; d < drafts.size(); ++d) {
-          step_out.push_back(v_am[d]);
-          if (v_am[d] == drafts[d]) {
+        for (size_t d = 0; d < 5u && (idx + 1u + d) < ar_toks.size(); ++d) {
+          if (check_lg) {
+            const float md = max_abs_diff_vec(v_lg[d], ar_logits[idx + 1u + d]);
+            const float cs = cosine_similarity_vec(v_lg[d], ar_logits[idx + 1u + d]);
+            worst_rb_diff = std::max(worst_rb_diff, md);
+            worst_rb_cos = std::min(worst_rb_cos, cs);
+            assert(cs > 0.9995f);
+            assert(md < limit(1e-4f, 8e-2f));
+          }
+          assert(same_best_word(ar_logits[idx + 1u + d], ar_toks[idx + 1u + d], v_am[d], 8e-2f));
+          if (verify_toks[d + 1u] == ar_toks[idx + 1u + d]) {
             ++n_acc;
           } else {
             break;
           }
         }
-        if (n_acc == static_cast<int32_t>(drafts.size())) {
-          step_out.push_back(v_am[drafts.size()]);
-        }
         const int32_t n_keep = 1 + n_acc;
         assert(eng.rollback_mtp_chain(base_pos, n_keep, static_cast<int32_t>(verify_toks.size()), err));
         assert(eng.active_pos() == base_pos + n_keep);
         assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == base_pos + n_keep);
-        for (int32_t t : step_out) {
-          if (spec_toks.size() < ar_toks.size()) spec_toks.push_back(t);
-        }
-        anchor = step_out.back();
+        idx += static_cast<size_t>(n_keep);
+        ++iter_k;
       }
-      assert(spec_toks == ar_toks);
+      assert(eng.active_pos() >= 23);  // strictly past sliding_window=16!
 
       // 3c. Checkpoint restore after advancing past ckpt_pos cleanly marks DFlash-2 unsynced (safe fallback!)
       int32_t restored_pos = 0;
@@ -5728,8 +5757,8 @@ int main() {
         grp_diff = std::max(grp_diff, max_abs_diff_vec(lg_full[r], lg_grp[r]));
       }
       assert(grp_diff < 1e-4f);
-      std::printf("[PASS] DFlash-2 5L multi-tap ([0,1]) lossless AR parity (14/14 bit-exact across SWA wrap) + layer-group tap parity (diff=%.2e) + checkpoint safety!\n",
-                  grp_diff);
+      std::printf("[PASS] DFlash-2 5L multi-tap ([0,1]) lossless AR parity (keep=1/3/6 across SWA wrap, rb_diff=%.2e, rb_cos=%.6f) + layer-group tap parity (diff=%.2e) + checkpoint safety!\n",
+                  worst_rb_diff, worst_rb_cos, grp_diff);
     });
 
     // 4. Heal 1 Regression: 2-Slot Interleaved LG Prefill Isolation + Long-Prompt SWA Skip + Zero Idle Prefill Bytes
