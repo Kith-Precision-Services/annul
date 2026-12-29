@@ -4692,5 +4692,395 @@ int main() {
     assert(eng.total_prefill_streams_bytes() == 0);
     std::printf("[PASS] Resumable layer-group prefill yielding: 0.00e+00 logit diff & 7/7 MTP-3 parity across interleaved multi-slot decode!\n");
   });
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+  if (hsaco_env && hsaco_env[0] != '\0') {
+    // Direct gfx1151 single-kernel parity check for the 4 HSACO lifts:
+    //  1) k_nc_q8_iu8_wmma16_32n & k_nc_q8_iu8_multi_wmma16_32n (M=5,8,9,16; K=1536,3072)
+    //  2) Universal K=1536 (nblk=48) & K=3072 (nblk=96) b_start stagger on Q8/Q4 GEMV kernels
+    //  3) Split-K 4-banked k_nc_lm_head_topk_{clear,hist,pick,emit,finalize} on N_in=65536 (clustered + ties + NaN + force_ids)
+    catalyst::KfdRuntime kfd;
+    catalyst::HsacoModule mod{};
+    std::string kerr;
+    assert(kfd.init(kerr));
+    assert(kfd.load_hsaco_file(std::string(hsaco_env), mod, kerr));
+    auto find_k = [&](std::string_view needle) -> const catalyst::AqlKernelInfo* {
+      for (const auto& ki : mod.parsed.kernels) {
+        if (ki.name == needle ||
+            (ki.name.size() > needle.size() && ki.name.compare(0, needle.size(), needle) == 0 &&
+             ki.name[needle.size()] == '.') ||
+            ki.name.find(needle) != std::string::npos) {
+          return &ki;
+        }
+      }
+      return nullptr;
+    };
+    const auto* k_w32n = find_k("k_nc_q8_iu8_wmma16_32n");
+    const auto* k_mw32n = find_k("k_nc_q8_iu8_multi_wmma16_32n");
+    const auto* k_q8_m1 = find_k("k_hearth_q8_0_gemv_m1");
+    const auto* k_q8_m4 = find_k("k_nc_q8_gemv_m4");
+    const auto* k_q8_m8 = find_k("k_nc_q8_gemv_m8");
+    const auto* k_q8_mp = find_k("k_nc_q8_multi_proj.");
+    if (!k_q8_mp) k_q8_mp = find_k("k_nc_q8_multi_proj");
+    const auto* k_q8_mp8 = find_k("k_nc_q8_multi_proj_m8");
+    const auto* k_q8_mp1 = find_k("k_nc_q8_multi_proj_m1");
+    const auto* k_q4_m1 = find_k("k_nc_q4_gemv_m1");
+    const auto* k_q4_m4 = find_k("k_nc_q4_gemv_m4");
+    const auto* k_q4_m8 = find_k("k_nc_q4_gemv_m8");
+    const auto* k_tk_clr = find_k("k_nc_lm_head_topk_clear");
+    const auto* k_tk_hst = find_k("k_nc_lm_head_topk_hist");
+    const auto* k_tk_pck = find_k("k_nc_lm_head_topk_pick");
+    const auto* k_tk_emt = find_k("k_nc_lm_head_topk_emit");
+    const auto* k_tk_fin = find_k("k_nc_lm_head_topk_finalize");
+    assert(k_w32n && k_mw32n && k_q8_m1 && k_q8_m4 && k_q8_m8 && k_q8_mp && k_q8_mp8 && k_q8_mp1 &&
+           k_q4_m1 && k_q4_m4 && k_q4_m8 && k_tk_clr && k_tk_hst && k_tk_pck && k_tk_emt && k_tk_fin);
+
+    const auto hctx = kfd.hidden_kernarg_context();
+    catalyst::KfdBuffer bka{};
+    assert(kfd.alloc_coherent_uma(65536u, 4096u, bka, kerr));
+    auto run_one = [&](const catalyst::AqlKernelInfo* ki, uint32_t gx, uint32_t gy, uint16_t bx, auto&& pack_fn) {
+      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(bka.cpu_bytes(), ki->kernarg_segment_size));
+      assert(pack_fn(kp) && kp.finalize(gx, gy, 1, bx, 1, 1, kerr, hctx));
+      catalyst::AqlKernelDispatchPacket pkt{};
+      assert(kfd.make_dispatch_packet(mod, *ki, bka.va, gx, gy, 1, bx, 1, 1, pkt, kerr));
+      std::atomic_thread_fence(std::memory_order_release);
+      assert(kfd.submit_raw_burst(std::span<catalyst::AqlKernelDispatchPacket>(&pkt, 1), true, kerr));
+      std::atomic_thread_fence(std::memory_order_acquire);
+    };
+
+    float worst_q8 = 0.0f;
+    float worst_q4 = 0.0f;
+    for (int32_t K : {1536, 3072}) {
+      const int32_t nblk = K / 32;
+      const int32_t d_stride = (nblk + 7) & ~7;
+      const int32_t N0 = 70, N1 = 96;
+      const int32_t M_max = 16;
+      std::vector<int8_t> w0_q(static_cast<size_t>(N0) * K), w1_q(static_cast<size_t>(N1) * K);
+      std::vector<uint16_t> w0_d(static_cast<size_t>(N0) * d_stride, 0u), w1_d(static_cast<size_t>(N1) * d_stride, 0u);
+      std::vector<int8_t> x_q(static_cast<size_t>(M_max) * K);
+      std::vector<float> x_d(static_cast<size_t>(M_max) * nblk);
+      std::vector<uint8_t> q4_w(static_cast<size_t>(N0) * (K / 2));
+      uint32_t rng = static_cast<uint32_t>(K * 1337u + 17u);
+      auto next_u32 = [&]() -> uint32_t { rng = rng * 1664525u + 1013904223u; return rng; };
+      auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &f, 4);
+        uint32_t sign = (u >> 16) & 0x8000u;
+        int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = (u >> 13) & 0x3FFu;
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+      };
+      auto f16_to_f32 = [](uint16_t h) -> float {
+        uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x3FFu;
+        if (exp == 0) return 0.0f;
+        uint32_t u = sign | ((exp - 15u + 127u) << 23) | (mant << 13);
+        float f = 0.0f; std::memcpy(&f, &u, 4); return f;
+      };
+      for (auto& v : w0_q) v = static_cast<int8_t>((next_u32() % 201u) - 100);
+      for (auto& v : w1_q) v = static_cast<int8_t>((next_u32() % 201u) - 100);
+      for (auto& v : x_q) v = static_cast<int8_t>((next_u32() % 201u) - 100);
+      for (int32_t r = 0; r < N0; ++r)
+        for (int32_t b = 0; b < nblk; ++b)
+          w0_d[static_cast<size_t>(r) * d_stride + b] = f32_to_f16(0.002f + 0.001f * float(next_u32() & 7u));
+      for (int32_t r = 0; r < N1; ++r)
+        for (int32_t b = 0; b < nblk; ++b)
+          w1_d[static_cast<size_t>(r) * d_stride + b] = f32_to_f16(0.002f + 0.001f * float(next_u32() & 7u));
+      for (auto& v : x_d) v = 0.003f + 0.001f * float(next_u32() & 7u);
+      for (auto& v : q4_w) v = static_cast<uint8_t>(next_u32() & 0xFFu);
+
+      auto ref_q8 = [&](const std::vector<int8_t>& wq, const std::vector<uint16_t>& wd, int32_t N, int32_t M) {
+        std::vector<float> y(static_cast<size_t>(M) * N, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int32_t b = 0; b < nblk; ++b) {
+              int32_t dp = 0;
+              for (int32_t j = 0; j < 32; ++j)
+                dp += int32_t(wq[static_cast<size_t>(n) * K + b * 32 + j]) *
+                      int32_t(x_q[static_cast<size_t>(m) * K + b * 32 + j]);
+              acc += double(f16_to_f32(wd[static_cast<size_t>(n) * d_stride + b])) *
+                     double(x_d[static_cast<size_t>(m) * nblk + b]) * double(dp);
+            }
+            y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+          }
+        }
+        return y;
+      };
+      auto ref_q4 = [&](int32_t M) {
+        std::vector<float> y(static_cast<size_t>(M) * N0, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < N0; ++n) {
+            double acc = 0.0;
+            for (int32_t b = 0; b < nblk; ++b) {
+              int32_t dp = 0;
+              for (int32_t j = 0; j < 16; ++j) {
+                const uint8_t pk = q4_w[static_cast<size_t>(n) * (K / 2) + b * 16 + j];
+                const int32_t qlo = int32_t(pk & 0xFu) - 8;
+                const int32_t qhi = int32_t((pk >> 4) & 0xFu) - 8;
+                dp += qlo * int32_t(x_q[static_cast<size_t>(m) * K + b * 32 + j]) +
+                      qhi * int32_t(x_q[static_cast<size_t>(m) * K + b * 32 + 16 + j]);
+              }
+              acc += double(f16_to_f32(w0_d[static_cast<size_t>(n) * d_stride + b])) *
+                     double(x_d[static_cast<size_t>(m) * nblk + b]) * double(dp);
+            }
+            y[static_cast<size_t>(m) * N0 + n] = static_cast<float>(acc);
+          }
+        }
+        return y;
+      };
+
+      catalyst::KfdBuffer bw0q{}, bw0d{}, bw1q{}, bw1d{}, bxq{}, bxd{}, bq4{}, by0{}, by1{};
+      auto au = [&](size_t bytes, catalyst::KfdBuffer& b) {
+        assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, b, kerr));
+      };
+      au(w0_q.size(), bw0q); au(w0_d.size() * 2u, bw0d);
+      au(w1_q.size(), bw1q); au(w1_d.size() * 2u, bw1d);
+      au(x_q.size(), bxq); au(x_d.size() * 4u, bxd);
+      au(q4_w.size(), bq4);
+      au(static_cast<size_t>(M_max) * N0 * 4u, by0);
+      au(static_cast<size_t>(M_max) * N1 * 4u, by1);
+      std::memcpy(bw0q.cpu_ptr, w0_q.data(), w0_q.size());
+      std::memcpy(bw0d.cpu_ptr, w0_d.data(), w0_d.size() * 2u);
+      std::memcpy(bw1q.cpu_ptr, w1_q.data(), w1_q.size());
+      std::memcpy(bw1d.cpu_ptr, w1_d.data(), w1_d.size() * 2u);
+      std::memcpy(bxq.cpu_ptr, x_q.data(), x_q.size());
+      std::memcpy(bxd.cpu_ptr, x_d.data(), x_d.size() * 4u);
+      std::memcpy(bq4.cpu_ptr, q4_w.data(), q4_w.size());
+
+      auto check_buf = [&](const catalyst::KfdBuffer& by, const std::vector<float>& ref, float& worst) {
+        std::vector<float> got(ref.size());
+        std::memcpy(got.data(), by.cpu_ptr, ref.size() * 4u);
+        const float d = max_abs_diff_vec(got, ref);
+        if (d > worst) worst = d;
+        assert(d < 1e-3f);
+      };
+
+      // Test Q8 single GEMV M=1, 4, 6 + 32N WMMA16 M=5, 8, 9, 16
+      run_one(k_q8_m1, static_cast<uint32_t>((N0 + 7) / 8), 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) &&
+               kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) &&
+               kp.push<int32_t>(0, kerr);
+      });
+      check_buf(by0, ref_q8(w0_q, w0_d, N0, 1), worst_q8);
+
+      run_one(k_q8_m4, static_cast<uint32_t>((N0 + 7) / 8), 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+               kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) && kp.push_ptr(by0.va, kerr) &&
+               kp.push<int32_t>(4, kerr) && kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) &&
+               kp.push<int32_t>(0, kerr);
+      });
+      check_buf(by0, ref_q8(w0_q, w0_d, N0, 4), worst_q8);
+
+      run_one(k_q8_m8, static_cast<uint32_t>((N0 + 7) / 8), 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+               kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) && kp.push_ptr(by0.va, kerr) &&
+               kp.push<int32_t>(6, kerr) && kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) &&
+               kp.push<int32_t>(0, kerr);
+      });
+      check_buf(by0, ref_q8(w0_q, w0_d, N0, 6), worst_q8);
+
+      for (int32_t M : {5, 8, 9, 16}) {
+        run_one(k_w32n, static_cast<uint32_t>((N0 + 31) / 32), 1, 64, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+                 kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) && kp.push_ptr(by0.va, kerr) &&
+                 kp.push<int32_t>(M, kerr) && kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) &&
+                 kp.push<int32_t>(0, kerr);
+        });
+        check_buf(by0, ref_q8(w0_q, w0_d, N0, M), worst_q8);
+
+        const uint32_t gxm = static_cast<uint32_t>((N0 + 31) / 32 + (N1 + 31) / 32);
+        run_one(k_mw32n, gxm, 1, 64, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(N0, kerr) &&
+                 kp.push_ptr(bw1q.va, kerr) && kp.push_ptr(bw1d.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(N1, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push<int32_t>(d_stride, kerr) && kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) &&
+                 kp.push<int32_t>(M, kerr) && kp.push<int32_t>(K, kerr);
+        });
+        check_buf(by0, ref_q8(w0_q, w0_d, N0, M), worst_q8);
+        check_buf(by1, ref_q8(w1_q, w1_d, N1, M), worst_q8);
+      }
+
+      // Test multi_proj_m1 (M=1), multi_proj (M=1,4), multi_proj_m8 (M=6)
+      const uint32_t gx_mp = static_cast<uint32_t>((N0 + N1 + 7) / 8);
+      run_one(k_q8_mp1, gx_mp, 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(N0, kerr) &&
+               kp.push_ptr(bw1q.va, kerr) && kp.push_ptr(bw1d.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(N1, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push<int32_t>(d_stride, kerr) && kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) &&
+               kp.push<int32_t>(K, kerr);
+      });
+      check_buf(by0, ref_q8(w0_q, w0_d, N0, 1), worst_q8);
+      check_buf(by1, ref_q8(w1_q, w1_d, N1, 1), worst_q8);
+
+      for (int32_t M : {1, 4}) {
+        run_one(k_q8_mp, gx_mp, 1, 128, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(N0, kerr) &&
+                 kp.push_ptr(bw1q.va, kerr) && kp.push_ptr(bw1d.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(N1, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+                 kp.push<int32_t>(d_stride, kerr) && kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) &&
+                 kp.push<int32_t>(M, kerr) && kp.push<int32_t>(K, kerr);
+        });
+        check_buf(by0, ref_q8(w0_q, w0_d, N0, M), worst_q8);
+        check_buf(by1, ref_q8(w1_q, w1_d, N1, M), worst_q8);
+      }
+
+      run_one(k_q8_mp8, gx_mp, 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bw0q.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push_ptr(by0.va, kerr) && kp.push<int32_t>(N0, kerr) &&
+               kp.push_ptr(bw1q.va, kerr) && kp.push_ptr(bw1d.va, kerr) && kp.push_ptr(by1.va, kerr) && kp.push<int32_t>(N1, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(0ull, kerr) && kp.push<int32_t>(0, kerr) &&
+               kp.push<int32_t>(d_stride, kerr) && kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) &&
+               kp.push<int32_t>(6, kerr) && kp.push<int32_t>(K, kerr);
+      });
+      check_buf(by0, ref_q8(w0_q, w0_d, N0, 6), worst_q8);
+      check_buf(by1, ref_q8(w1_q, w1_d, N1, 6), worst_q8);
+
+      // Test Q4 GEMV M=1, 4, 8
+      run_one(k_q4_m1, static_cast<uint32_t>((N0 + 7) / 8), 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bq4.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+               kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) && kp.push_ptr(by0.va, kerr) &&
+               kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) && kp.push<int32_t>(0, kerr);
+      });
+      check_buf(by0, ref_q4(1), worst_q4);
+      run_one(k_q4_m4, static_cast<uint32_t>((N0 + 7) / 8), 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bq4.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+               kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) && kp.push_ptr(by0.va, kerr) &&
+               kp.push<int32_t>(4, kerr) && kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) &&
+               kp.push<int32_t>(0, kerr);
+      });
+      check_buf(by0, ref_q4(4), worst_q4);
+      run_one(k_q4_m8, static_cast<uint32_t>((N0 + 7) / 8), 1, 128, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bq4.va, kerr) && kp.push_ptr(bw0d.va, kerr) && kp.push<int32_t>(d_stride, kerr) &&
+               kp.push_ptr(bxq.va, kerr) && kp.push_ptr(bxd.va, kerr) && kp.push_ptr(by0.va, kerr) &&
+               kp.push<int32_t>(6, kerr) && kp.push<int32_t>(N0, kerr) && kp.push<int32_t>(K, kerr) &&
+               kp.push<int32_t>(0, kerr);
+      });
+      check_buf(by0, ref_q4(6), worst_q4);
+
+      kfd.free_buffer(bw0q); kfd.free_buffer(bw0d); kfd.free_buffer(bw1q); kfd.free_buffer(bw1d);
+      kfd.free_buffer(bxq); kfd.free_buffer(bxd); kfd.free_buffer(bq4); kfd.free_buffer(by0); kfd.free_buffer(by1);
+    }
+
+    // Test Split-K 4-banked lm_head_topk_{clear,hist,pick,emit,finalize} on N_in=65536, M=4, K=1024
+    {
+      const int32_t M_tk = 4, N_tk = 65536, K_tk = 1024, id_str = 1056;
+      std::vector<float> sc(static_cast<size_t>(M_tk) * N_tk);
+      uint32_t rng = 0xCAFEBABEu;
+      auto next_u = [&]() -> uint32_t { rng = rng * 1664525u + 1013904223u; return rng; };
+      for (int32_t m = 0; m < M_tk; ++m) {
+        for (int32_t i = 0; i < N_tk; ++i) {
+          // Heavily clustered around 0 with exact ties + a few NaNs + distinct highs!
+          if ((i % 4099) == 0) sc[static_cast<size_t>(m) * N_tk + i] = std::numeric_limits<float>::quiet_NaN();
+          else if ((i % 7919) == 0) sc[static_cast<size_t>(m) * N_tk + i] = 1.5f;  // exact ties
+          else sc[static_cast<size_t>(m) * N_tk + i] = static_cast<float>(static_cast<int32_t>(next_u() & 511u) - 256) * 0.01f;
+        }
+        // Inject 100 exact ties near the K-th boundary and one distinct maximum
+        for (int32_t t = 0; t < 100; ++t) sc[static_cast<size_t>(m) * N_tk + 2000 + t * 17] = 2.45f;
+        sc[static_cast<size_t>(m) * N_tk + 12345 + m] = 9.25f + float(m);
+      }
+      const std::vector<int32_t> force_ids = {12345, 7, 7, -1, 999999, 42424};
+      catalyst::KfdBuffer bsc{}, bhist{}, bst{}, bfid{}, boid{}, bocnt{}, bomarg{};
+      auto au = [&](size_t bytes, catalyst::KfdBuffer& b) {
+        assert(kfd.alloc_coherent_uma(std::max<size_t>(4096u, bytes), 4096u, b, kerr));
+      };
+      au(sc.size() * 4u, bsc);
+      au(static_cast<size_t>(M_tk) * 2048u * 4u, bhist);
+      au(static_cast<size_t>(M_tk) * 8u * 4u, bst);
+      au(force_ids.size() * 4u, bfid);
+      au(static_cast<size_t>(M_tk) * id_str * 4u, boid);
+      au(static_cast<size_t>(M_tk) * 4u, bocnt);
+      au(static_cast<size_t>(M_tk) * 4u, bomarg);
+      std::memcpy(bsc.cpu_ptr, sc.data(), sc.size() * 4u);
+      std::memcpy(bfid.cpu_ptr, force_ids.data(), force_ids.size() * 4u);
+
+      const uint32_t n_splits = 16u;
+      run_one(k_tk_clr, static_cast<uint32_t>(M_tk), 1, 256, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bhist.va, kerr) && kp.push_ptr(bst.va, kerr) &&
+               kp.push<int32_t>(M_tk, kerr) && kp.push<int32_t>(N_tk, kerr) &&
+               kp.push<int32_t>(K_tk, kerr) && kp.push<int32_t>(id_str, kerr);
+      });
+      for (int32_t pass = 0; pass < 3; ++pass) {
+        run_one(k_tk_hst, n_splits, static_cast<uint32_t>(M_tk), 256, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(bsc.va, kerr) && kp.push_ptr(bhist.va, kerr) && kp.push_ptr(bst.va, kerr) &&
+                 kp.push<int32_t>(M_tk, kerr) && kp.push<int32_t>(N_tk, kerr) && kp.push<int32_t>(pass, kerr);
+        });
+        run_one(k_tk_pck, static_cast<uint32_t>(M_tk), 1, 256, [&](catalyst::KernargPacker& kp) {
+          return kp.push_ptr(bhist.va, kerr) && kp.push_ptr(bst.va, kerr) &&
+                 kp.push<int32_t>(M_tk, kerr) && kp.push<int32_t>(pass, kerr);
+        });
+      }
+      run_one(k_tk_emt, n_splits, static_cast<uint32_t>(M_tk), 256, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bsc.va, kerr) && kp.push_ptr(0ull, kerr) && kp.push_ptr(bst.va, kerr) &&
+               kp.push_ptr(boid.va, kerr) && kp.push<int32_t>(M_tk, kerr) &&
+               kp.push<int32_t>(N_tk, kerr) && kp.push<int32_t>(id_str, kerr);
+      });
+      run_one(k_tk_fin, static_cast<uint32_t>(M_tk), 1, 256, [&](catalyst::KernargPacker& kp) {
+        return kp.push_ptr(bst.va, kerr) && kp.push_ptr(bfid.va, kerr) &&
+               kp.push<int32_t>(static_cast<int32_t>(force_ids.size()), kerr) &&
+               kp.push_ptr(boid.va, kerr) && kp.push_ptr(bocnt.va, kerr) && kp.push_ptr(bomarg.va, kerr) &&
+               kp.push<int32_t>(M_tk, kerr) && kp.push<int32_t>(id_str, kerr) && kp.push<int32_t>(N_tk, kerr);
+      });
+
+      std::vector<int32_t> oids(static_cast<size_t>(M_tk) * id_str);
+      std::vector<int32_t> ocnt(M_tk);
+      std::vector<float> omarg(M_tk);
+      std::memcpy(oids.data(), boid.cpu_ptr, oids.size() * 4u);
+      std::memcpy(ocnt.data(), bocnt.cpu_ptr, ocnt.size() * 4u);
+      std::memcpy(omarg.data(), bomarg.cpu_ptr, omarg.size() * 4u);
+
+      for (int32_t m = 0; m < M_tk; ++m) {
+        std::vector<float> row_vals;
+        row_vals.reserve(N_tk);
+        for (int32_t i = 0; i < N_tk; ++i) {
+          float v = sc[static_cast<size_t>(m) * N_tk + i];
+          row_vals.push_back(std::isfinite(v) ? v : -1e38f);
+        }
+        std::vector<float> sorted = row_vals;
+        std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+        const float kth = sorted[K_tk - 1];
+        const float gmax = sorted[0];
+        assert(std::fabs(omarg[m] - (gmax - kth)) < 1e-5f);
+        const int32_t cnt = ocnt[m];
+        assert(cnt >= K_tk && cnt <= id_str);
+        std::vector<uint8_t> seen(N_tk, 0u);
+        for (int32_t j = 0; j < cnt; ++j) {
+          const int32_t id = oids[static_cast<size_t>(m) * id_str + j];
+          assert(id >= 0 && id < N_tk);
+          assert(seen[id] == 0u);
+          seen[id] = 1u;
+          if (j < K_tk) assert(row_vals[id] >= kth);
+        }
+        // Every strictly-greater element and every valid force_id must be present!
+        for (int32_t i = 0; i < N_tk; ++i) {
+          if (row_vals[i] > kth) assert(seen[i] == 1u);
+        }
+        for (int32_t fid : {12345, 7, 42424}) assert(seen[fid] == 1u);
+      }
+      kfd.free_buffer(bsc); kfd.free_buffer(bhist); kfd.free_buffer(bst);
+      kfd.free_buffer(bfid); kfd.free_buffer(boid); kfd.free_buffer(bocnt); kfd.free_buffer(bomarg);
+    }
+
+    kfd.free_buffer(bka);
+    kfd.unload_hsaco(mod);
+    kfd.shutdown();
+    std::printf("[PASS] HSACO lifts gfx1151 direct parity: 32N WMMA16 (M=5,8,9,16) + K=1536/3072 stagger (q8_max=%.2e, q4_max=%.2e) + Split-K 4-banked top-K (N=65536 exact)!\n",
+                worst_q8, worst_q4);
+  }
+#endif
   return 0;
 }
