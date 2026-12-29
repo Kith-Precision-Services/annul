@@ -4498,6 +4498,14 @@ template <typename Pred>
 [[nodiscard]] constexpr int32_t clamp_pp_plain_ring_rounds(int32_t base_rounds, bool all_masked_tool_pause) noexcept {
   return all_masked_tool_pause ? std::min<int32_t>(base_rounds, 1) : base_rounds;
 }
+
+// Never put the GPU scheduler thread into its 1-second idle wait while any slot is still
+// prefilling or decoding (e.g. when `maybe_force_answer_transition` already stepped every
+// decoding slot on this tick, leaving `active_sids` empty).
+[[nodiscard]] constexpr bool scheduler_should_idle_wait(
+    size_t active_sids, int32_t prefilling_jobs, int32_t decoding_jobs) noexcept {
+  return active_sids == 0u && prefilling_jobs <= 0 && decoding_jobs <= 0;
+}
 // A null entry requires ordinary decoding. Ties follow the scheduler's fair order.
 // When `allow_heterogeneous_sampling` is true (Coupled Gumbel-Max DFlash-2), every eligible slot
 // joins the same GPU tree wave with its own per-stream sampling parameters.
@@ -6557,7 +6565,7 @@ class MuseScheduler {
       }
 
       if (active_sids.empty()) {
-        if (prefilling_job_count() > 0) {
+        if (!scheduler_should_idle_wait(active_sids.size(), prefilling_job_count(), decoding_job_count())) {
           std::unique_lock<std::mutex> lk(q_mu_);
           const bool stopping = stop_;
           const size_t qd = pending_.size();
@@ -8592,6 +8600,8 @@ class MuseScheduler {
       }
       const std::string piece = muse_answer_piece(tok_, static_cast<uint64_t>(ct));
       const auto delta = job.parser.feed(piece);
+      const uint8_t phase = job.parser.in_self_body() ? 1u : (job.parser.in_structured_body() ? 2u : 0u);
+      job.channel_phase.store(phase, std::memory_order_relaxed);
       if (job.req.stream) {
         std::vector<std::string> events;
         push_sse_delta(job, delta, events);

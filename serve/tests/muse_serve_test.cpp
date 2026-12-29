@@ -2391,6 +2391,11 @@ int main() {
       assert(clamp_pp_plain_ring_rounds(16, /*all_masked_tool_pause=*/true) == 1);
       assert(clamp_pp_plain_ring_rounds(0, /*all_masked_tool_pause=*/true) == 0);
       assert(clamp_pp_plain_ring_rounds(64, /*all_masked_tool_pause=*/false) == 64);
+      // Never sleep 1s when active_sids is empty because maybe_force_answer_transition stepped all decoding slots.
+      assert(scheduler_should_idle_wait(/*active_sids=*/0u, /*prefilling=*/0, /*decoding=*/0));
+      assert(!scheduler_should_idle_wait(/*active_sids=*/0u, /*prefilling=*/0, /*decoding=*/1));
+      assert(!scheduler_should_idle_wait(/*active_sids=*/0u, /*prefilling=*/1, /*decoding=*/0));
+      assert(!scheduler_should_idle_wait(/*active_sids=*/1u, /*prefilling=*/0, /*decoding=*/1));
     }
 
     std::printf("[PASS] Wave 6 P1 + 6.1: --dflash-tree-nodes auto, 32<->16 hysteresis, tool-trie forced spine, lazy per-slot SAM, B>=2 masked tool tap sync\n");
