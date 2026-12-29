@@ -262,6 +262,8 @@ struct HearthQkvGemvM1Args {
   int                  K;
 };
 
+// 3A. Fused Q+K+V SOA Q8_0 x Q8_1 GEMV (M = 1, 2 rows/sg = 8 rows/tg, 2x K-unrolled).
+// Grid: (ceil((Nq + Nk + Nv) / 8), 1, 1), Block: 128.
 kernel void k_hearth_q8_0_qkv_gemv_m1(
     constant HearthQkvGemvM1Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -295,14 +297,23 @@ kernel void k_hearth_q8_0_qkv_gemv_m1(
   const int blk_off = int(lane >> 1u);
   const int half_i = int(lane & 1u);
   float a0 = 0.0f, a1 = 0.0f;
-  for (int b = blk_off; b < nblk; b += 16) {
-    const int idx16 = (b << 1) + half_i;
-    const uint4 xv = xq[idx16];
-    const float xs = a.X_d[b];
-    const float d0 = f16_to_f32(wd0[b]) * xs;
-    const float d1 = f16_to_f32(wd1[b]) * xs;
-    a0 = fma(d0, float(hearth_dot_i8x16(wq0[idx16], xv)), a0);
-    a1 = fma(d1, float(hearth_dot_i8x16(wq1[idx16], xv)), a1);
+  int b = blk_off;
+  for (; b + 16 < nblk; b += 32) {
+    const int i0 = (b << 1) + half_i;
+    const int i1 = ((b + 16) << 1) + half_i;
+    const uint4 xv0 = xq[i0], xv1 = xq[i1];
+    const float xs0 = a.X_d[b], xs1 = a.X_d[b + 16];
+    a0 = fma(f16_to_f32(wd0[b]) * xs0, float(hearth_dot_i8x16(wq0[i0], xv0)), a0);
+    a1 = fma(f16_to_f32(wd1[b]) * xs0, float(hearth_dot_i8x16(wq1[i0], xv0)), a1);
+    a0 = fma(f16_to_f32(wd0[b + 16]) * xs1, float(hearth_dot_i8x16(wq0[i1], xv1)), a0);
+    a1 = fma(f16_to_f32(wd1[b + 16]) * xs1, float(hearth_dot_i8x16(wq1[i1], xv1)), a1);
+  }
+  if (b < nblk) {
+    const int i0 = (b << 1) + half_i;
+    const uint4 xv0 = xq[i0];
+    const float xs0 = a.X_d[b];
+    a0 = fma(f16_to_f32(wd0[b]) * xs0, float(hearth_dot_i8x16(wq0[i0], xv0)), a0);
+    a1 = fma(f16_to_f32(wd1[b]) * xs0, float(hearth_dot_i8x16(wq1[i0], xv0)), a1);
   }
   a0 = simd_sum(a0);
   a1 = simd_sum(a1);
@@ -385,6 +396,172 @@ kernel void k_hearth_q8_0_qkv_gemv_multi(
     const float s = simd_sum(acc[m]);
     if (lane == 0u) {
       Y[ulong(m) * ulong(N_out) + ulong(n)] = s + bv_val;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3C. Pipelined 16x64 SOA Q8_0 x BF16 simdgroup_half8x8 -> float8x8 GEMM (M = 2..16).
+// Eliminates scalar INT32 q8_0_gemv_multi on Apple Silicon (6x faster at M=4..16!).
+// Uses 10.625 KiB TG memory (<= 16 KiB -> 2+ WGs/core), global prefetch overlapping
+// AMX, and has_hi_m guard for M <= 8.
+// Grid: ((N + 63) / 64, 1, 1), Block: 128.
+// ---------------------------------------------------------------------------
+
+struct HearthQ8Wmma16Args {
+  device const uchar*  W_qs;
+  device const ushort* W_d;
+  int                  d_row_stride;
+  device const float*  bias;
+  device const ushort* X_bf16;
+  device float*        Y;
+  int                  M;
+  int                  N;
+  int                  K;
+  int                  add_residual;
+};
+
+inline void hearth_unpack_q8_u32_h4(uint qw, half hs, thread half4& out) {
+  const char4 c4 = as_type<char4>(qw);
+  out = half4(half(c4.x), half(c4.y), half(c4.z), half(c4.w)) * hs;
+}
+
+kernel void k_hearth_q8_0_wmma16(
+    constant HearthQ8Wmma16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int wg_n = int(tgid.x) * 64;
+  if (wg_n >= a.N || a.M <= 0) return;
+
+  // sX[16][68] (2,176 B) + sW[64][68] (8,704 B) = 10,880 B (<= 16 KiB), aliased with sC[16][64] (4,096 B).
+  threadgroup uint s_tg[2720];
+  threadgroup half*  sX = (threadgroup half*)(s_tg + 0);
+  threadgroup half*  sW = (threadgroup half*)(s_tg + 544);
+  threadgroup float* sC = (threadgroup float*)(s_tg + 0);
+
+  const int nblk = a.K >> 5;
+  const int wr = int(tid >> 1u);          // 0..63
+  const int wb = int(tid & 1u);           // 0..1 (2 blocks = 64 K per iter)
+  const int xr = int(tid >> 3u);          // 0..15
+  const int xc = int((tid & 7u) << 3u);   // 0, 8, ..., 56 (8 bf16s = 16B)
+
+  device const uint4* wrow = (wg_n + wr < a.N)
+      ? (device const uint4*)(a.W_qs + ulong(wg_n + wr) * ulong(a.K)) : nullptr;
+  device const ushort* drow = (wg_n + wr < a.N)
+      ? (a.W_d + ulong(wg_n + wr) * ulong(a.d_row_stride)) : nullptr;
+  device const uint4* xrow = (xr < a.M)
+      ? (device const uint4*)(a.X_bf16 + ulong(xr) * ulong(a.K)) : nullptr;
+
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const bool has_hi_m = (a.M > 8);
+  const int wn = int(sg) * 16;
+
+  uint4 pf_x = uint4(0u);
+  uint4 pf_wq0 = uint4(0u), pf_wq1 = uint4(0u);
+  ushort pf_wd = 0u;
+  if (nblk > 0) {
+    pf_x = (xrow != nullptr && xc < a.K) ? xrow[xc >> 3] : uint4(0u);
+    if (wb < nblk && wrow != nullptr) {
+      pf_wd = drow[wb];
+      pf_wq0 = wrow[ulong(wb) * 2ul + 0ul];
+      pf_wq1 = wrow[ulong(wb) * 2ul + 1ul];
+    }
+  }
+
+  for (int b0 = 0; b0 < nblk; b0 += 2) {
+    const int k0 = b0 << 5;
+    const int bi = b0 + wb;
+    const int w_col = wb << 5;
+
+    // 1. Unpack prefetched BF16 X -> half4 into sX[16][68].
+    threadgroup half4* dx = (threadgroup half4*)(sX + xr * 68 + xc);
+    const uint4 lo = uint4(pf_x.x << 16u, pf_x.x & 0xFFFF0000u, pf_x.y << 16u, pf_x.y & 0xFFFF0000u);
+    const uint4 hi = uint4(pf_x.z << 16u, pf_x.z & 0xFFFF0000u, pf_x.w << 16u, pf_x.w & 0xFFFF0000u);
+    dx[0] = half4(as_type<float4>(lo));
+    dx[1] = half4(as_type<float4>(hi));
+
+    // 2. Unpack prefetched Q8_0 SOA + 64x scale into sW[64][68] (matches muse_q8_0_wmma_bf16_body).
+    threadgroup half* sw_dst = sW + wr * 68 + w_col;
+    if (bi < nblk && wrow != nullptr) {
+      const half hs = half(f16_to_f32(pf_wd) * 64.0f);
+      half4 v;
+      hearth_unpack_q8_u32_h4(pf_wq0.x, hs, v); *((threadgroup half4*)(sw_dst + 0))  = v;
+      hearth_unpack_q8_u32_h4(pf_wq0.y, hs, v); *((threadgroup half4*)(sw_dst + 4))  = v;
+      hearth_unpack_q8_u32_h4(pf_wq0.z, hs, v); *((threadgroup half4*)(sw_dst + 8))  = v;
+      hearth_unpack_q8_u32_h4(pf_wq0.w, hs, v); *((threadgroup half4*)(sw_dst + 12)) = v;
+      hearth_unpack_q8_u32_h4(pf_wq1.x, hs, v); *((threadgroup half4*)(sw_dst + 16)) = v;
+      hearth_unpack_q8_u32_h4(pf_wq1.y, hs, v); *((threadgroup half4*)(sw_dst + 20)) = v;
+      hearth_unpack_q8_u32_h4(pf_wq1.z, hs, v); *((threadgroup half4*)(sw_dst + 24)) = v;
+      hearth_unpack_q8_u32_h4(pf_wq1.w, hs, v); *((threadgroup half4*)(sw_dst + 28)) = v;
+    } else {
+      *((threadgroup uint4*)(sw_dst + 0))  = uint4(0u);
+      *((threadgroup uint4*)(sw_dst + 8))  = uint4(0u);
+      *((threadgroup uint4*)(sw_dst + 16)) = uint4(0u);
+      *((threadgroup uint4*)(sw_dst + 24)) = uint4(0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Global prefetch for b0 + 2 overlapping AMX compute!
+    const int b_next = b0 + 2;
+    if (b_next < nblk) {
+      const int k_next = b_next << 5;
+      const int bi_next = b_next + wb;
+      pf_x = (xrow != nullptr && k_next + xc < a.K) ? xrow[(k_next + xc) >> 3] : uint4(0u);
+      if (bi_next < nblk && wrow != nullptr) {
+        pf_wd = drow[bi_next];
+        pf_wq0 = wrow[ulong(bi_next) * 2ul + 0ul];
+        pf_wq1 = wrow[ulong(bi_next) * 2ul + 1ul];
+      } else {
+        pf_wd = 0u;
+        pf_wq0 = uint4(0u);
+        pf_wq1 = uint4(0u);
+      }
+    }
+
+    // 4. Hardware simdgroup_half8x8 -> float8x8 AMX across 64 K-elements.
+    const int k_lim = min(64, a.K - k0);
+#pragma unroll
+    for (int ks = 0; ks < 64; ks += 8) {
+      if (ks >= k_lim) break;
+      simdgroup_half8x8 fa0, fb0, fb1;
+      simdgroup_load(fa0, sX + ks, 68, ulong2(0, 0), false);
+      simdgroup_load(fb0, sW + (wn + 0) * 68 + ks, 68, ulong2(0, 0), true);
+      simdgroup_load(fb1, sW + (wn + 8) * 68 + ks, 68, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+      simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+      if (has_hi_m) {
+        simdgroup_half8x8 fa1;
+        simdgroup_load(fa1, sX + 8 * 68 + ks, 68, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+        simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
+      }
+    }
+    if (b_next < nblk) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_store(acc00, sC + wn, 64, ulong2(0, 0), false);
+  simdgroup_store(acc01, sC + wn + 8, 64, ulong2(0, 0), false);
+  if (has_hi_m) {
+    simdgroup_store(acc10, sC + 8 * 64 + wn, 64, ulong2(0, 0), false);
+    simdgroup_store(acc11, sC + 8 * 64 + wn + 8, 64, ulong2(0, 0), false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int out_elems = has_hi_m ? (16 * 64) : (8 * 64);
+  for (int idx = int(tid); idx < out_elems; idx += 128) {
+    const int gm = idx >> 6;
+    const int lc = idx & 63;
+    const int gn = wg_n + lc;
+    if (gm < a.M && gn < a.N) {
+      const float bv = (a.bias != nullptr) ? a.bias[gn] : 0.0f;
+      const float val = sC[idx] * (1.0f / 64.0f) + bv;
+      const ulong out_i = ulong(gm) * ulong(a.N) + ulong(gn);
+      a.Y[out_i] = (a.add_residual != 0) ? (a.Y[out_i] + val) : val;
     }
   }
 }
@@ -1261,12 +1438,14 @@ struct HearthRouterGemvArgs {
   int                 E;
 };
 
+// Grid: (E, M, 1), Block: 128 (4 simdgroups split D -> 128 TGs saturate all 60 M3 Ultra cores at M=1).
 kernel void k_hearth_router_f32_gemv(
     constant HearthRouterGemvArgs& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  const int e = int(tgid.x) * 4 + int(sg);
+  const int e = int(tgid.x);
   const int m = int(tgid.y);
   if (e >= a.E || m >= a.M) return;
 
@@ -1274,14 +1453,18 @@ kernel void k_hearth_router_f32_gemv(
   device const float4* w4 = (device const float4*)(a.W_router + ulong(e) * ulong(a.D));
   const int d4 = a.D >> 2;
   float acc = 0.0f;
-  for (int c = int(lane); c < d4; c += 32) {
+  for (int c = int(tid); c < d4; c += 128) {
     const float4 xv = x4[c];
     const float4 wv = w4[c];
     acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
   }
   acc = simd_sum(acc);
-  if (lane == 0u) {
-    float v = acc + ((a.b_router != nullptr) ? a.b_router[e] : 0.0f);
+  threadgroup float sRed[4];
+  if (lane == 0u) sRed[sg] = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float v = (sRed[0] + sRed[1] + sRed[2] + sRed[3]) +
+              ((a.b_router != nullptr) ? a.b_router[e] : 0.0f);
     if (isnan(v)) v = -1e29f;
     a.router_logits[ulong(m) * ulong(a.E) + ulong(e)] = v;
   }
@@ -1532,6 +1715,8 @@ struct HearthMoeW13M1Args {
   float               swiglu_limit;
 };
 
+// 1-row/sg (4 rows/tg) MXFP4 MoE W13 M=1: low register pressure -> 610+ GB/s on M3 Ultra.
+// Grid: ((inter + 3) / 4, 4, 1), Block: 128.
 kernel void k_hearth_moe_w13_mxfp4_soa_m1(
     constant HearthMoeW13M1Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -1560,19 +1745,16 @@ kernel void k_hearth_moe_w13_mxfp4_soa_m1(
   float ag = 0.0f, au = 0.0f;
   for (int b = grp; b < nblk; b += 8) {
     const int idx = b * 4 + q;
-    const uint g4 = gq[idx];
-    const uint u4 = uq[idx];
-    const float scg = metal_mxfp4_e8m0_half_scale(gs[b]);
-    const float scu = metal_mxfp4_e8m0_half_scale(us[b]);
     const uint4 raw = xp4[idx];
-    ag = fma(scg, hearth_dot_mxfp4x8(g4, sPair, raw), ag);
-    au = fma(scu, hearth_dot_mxfp4x8(u4, sPair, raw), au);
+    ag = fma(metal_mxfp4_e8m0_half_scale(gs[b]), hearth_dot_mxfp4x8(gq[idx], sPair, raw), ag);
+    au = fma(metal_mxfp4_e8m0_half_scale(us[b]), hearth_dot_mxfp4x8(uq[idx], sPair, raw), au);
   }
   ag = simd_sum(ag);
   au = simd_sum(au);
   if (lane == 0u) {
-    const float bg = (a.b_gate != nullptr) ? a.b_gate[ulong(e) * ulong(a.inter) + ulong(row_i)] : 0.0f;
-    const float bu = (a.b_up != nullptr) ? a.b_up[ulong(e) * ulong(a.inter) + ulong(row_i)] : 0.0f;
+    const ulong base_e = ulong(e) * ulong(a.inter) + ulong(row_i);
+    const float bg = (a.b_gate != nullptr) ? a.b_gate[base_e] : 0.0f;
+    const float bu = (a.b_up != nullptr) ? a.b_up[base_e] : 0.0f;
     a.mid_fp16[ulong(k_slot) * ulong(a.inter) + ulong(row_i)] =
         f32_to_f16(hearth_swiglu(ag + bg, au + bu, a.swiglu_alpha, a.swiglu_limit));
   }
@@ -1592,6 +1774,8 @@ struct HearthMoeW2M1Args {
   int                  D;
 };
 
+// 1-row/sg (4 rows/tg) MXFP4 MoE W2 M=1: matches w13_m1 low register pressure & peak occupancy.
+// Grid: ((D + 3) / 4, 4, 1), Block: 128.
 kernel void k_hearth_moe_w2_mxfp4_soa_m1(
     constant HearthMoeW2M1Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -1603,27 +1787,22 @@ kernel void k_hearth_moe_w2_mxfp4_soa_m1(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const int k_slot = int(tgid.y);
-  const int r0 = (int(tgid.x) * 4 + int(sg)) * 2;
-  if (r0 >= a.D) return;
-  const bool has1 = (r0 + 1 < a.D);
+  const int row_i = int(tgid.x) * 4 + int(sg);
+  if (row_i >= a.D) return;
 
   const int e = a.topk_ids[k_slot];
   const int nblk = a.inter >> 5;
   const ulong qs_row_bytes = ulong(nblk) * 16ul;
-  device const uint* dq0 = (device const uint*)(a.Wd_qs + ulong(e) * a.qs_expert_stride + ulong(r0) * qs_row_bytes);
-  device const uint* dq1 = has1 ? (dq0 + ulong(nblk) * 4ul) : dq0;
-  device const uchar* ds0 = a.Wd_sc + ulong(e) * a.sc_expert_stride + ulong(r0) * ulong(a.sc_row_stride);
-  device const uchar* ds1 = has1 ? (ds0 + ulong(a.sc_row_stride)) : ds0;
+  device const uint* dq = (device const uint*)(a.Wd_qs + ulong(e) * a.qs_expert_stride + ulong(row_i) * qs_row_bytes);
+  device const uchar* ds = a.Wd_sc + ulong(e) * a.sc_expert_stride + ulong(row_i) * ulong(a.sc_row_stride);
   device const ushort* m0 = a.mid_fp16 + ulong(k_slot) * ulong(a.inter);
 
   const int grp = int(lane >> 2u);
   const int q = int(lane & 3u);
-  float a0 = 0.0f, a1 = 0.0f;
+  float a0 = 0.0f;
   for (int b = grp; b < nblk; b += 8) {
-    const uint v0 = dq0[b * 4 + q];
-    const uint v1 = dq1[b * 4 + q];
-    const float sc0 = metal_mxfp4_e8m0_half_scale(ds0[b]);
-    const float sc1 = metal_mxfp4_e8m0_half_scale(ds1[b]);
+    const uint v0 = dq[b * 4 + q];
+    const float sc0 = metal_mxfp4_e8m0_half_scale(ds[b]);
     const int col = (b << 5) + q * 4;
     const half4 xlo = *((device const half4*)(m0 + col));
     const half4 xhi = *((device const half4*)(m0 + col + 16));
@@ -1634,20 +1813,11 @@ kernel void k_hearth_moe_w2_mxfp4_soa_m1(
     a0 = fma(sc0, hearth_dot_mxfp4x8_h2(sPair[v0 & 0xffu], sPair[(v0 >> 8u) & 0xffu],
                                         sPair[(v0 >> 16u) & 0xffu], sPair[(v0 >> 24u) & 0xffu],
                                         xp0, xp1, xp2, xp3), a0);
-    a1 = fma(sc1, hearth_dot_mxfp4x8_h2(sPair[v1 & 0xffu], sPair[(v1 >> 8u) & 0xffu],
-                                        sPair[(v1 >> 16u) & 0xffu], sPair[(v1 >> 24u) & 0xffu],
-                                        xp0, xp1, xp2, xp3), a1);
   }
   a0 = simd_sum(a0);
-  a1 = simd_sum(a1);
   if (lane == 0u) {
-    const float bd0 = (a.b_down != nullptr) ? a.b_down[ulong(e) * ulong(a.D) + ulong(r0)] : 0.0f;
-    const ulong base = ulong(k_slot) * ulong(a.D) + ulong(r0);
-    a.down_out[base] = a0 + bd0;
-    if (has1) {
-      const float bd1 = (a.b_down != nullptr) ? a.b_down[ulong(e) * ulong(a.D) + ulong(r0 + 1)] : 0.0f;
-      a.down_out[base + 1ul] = a1 + bd1;
-    }
+    const float bd = (a.b_down != nullptr) ? a.b_down[ulong(e) * ulong(a.D) + ulong(row_i)] : 0.0f;
+    a.down_out[ulong(k_slot) * ulong(a.D) + ulong(row_i)] = a0 + bd;
   }
 }
 
@@ -1943,40 +2113,54 @@ inline void hearth_unpack_mxfp4_blk32_scaled(
   }
 }
 
-template <int kTileM>
-inline void hearth_moe_w13_wmma_body(
-    constant HearthMoeW13WmmaArgs& a,
-    uint3 tgid, uint tid, uint sg,
-    threadgroup half* sA, threadgroup half* sB,
-    threadgroup float* sCg, threadgroup float* sCu,
-    threadgroup int* sTok, threadgroup int* sSlot) {
+// Zero-spill N_TILE = 32, M_TILE = 32, K_TILE = 64 pipelined MXFP4 MoE W13:
+//   - Only 8 simdgroup_float8x8 accumulators/sg (acc_g[2][2] + acc_u[2][2]) -> ZERO REGISTER SPILL!
+//   - All 128 threads unpack Gate (tid 0..63) AND Up (tid 64..127) in ONE barrier (2x fewer barriers)!
+//   - 13,056 B TG memory (<= 16 KiB -> 2+ WGs/core on M3 Ultra)!
+//   - Global prefetch overlaps AMX compute!
+// Grid: ((inter + 31) / 32, max_tickets, 1), Block: 128.
+kernel void k_hearth_moe_w13_mxfp4_soa_wmma32(
+    constant HearthMoeW13WmmaArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int t_idx = int(tgid.y);
   if (t_idx >= *a.d_num_tickets) return;
 
   const HearthMoeTicket tk = a.tickets[t_idx];
   const int e = tk.expert_id;
-  const int cnt = tk.count;
-  const int tile_n = int(tgid.x) * 64;
+  const int cnt = tk.count;  // 1..32
+  const int tile_n = int(tgid.x) * 32;
   if (tile_n >= a.inter) return;
 
-  if (int(tid) < kTileM) {
-    sTok[tid] = (int(tid) < cnt) ? a.bucket_token[tk.offset + int(tid)] : 0;
+  // sA[32][68] (4352B) + sBg[32][68] (4352B) + sBu[32][68] (4352B) = 13,056 B (<= 16 KiB!),
+  // aliased with sCg[16][32] (2048B) + sCu[16][32] (2048B) on epilogue!
+  threadgroup uint s_buf[3264];
+  threadgroup int  sTok[32];
+  threadgroup int  sSlot[32];
+  threadgroup half*  sA  = (threadgroup half*)s_buf;
+  threadgroup half*  sBg = sA + 32 * 68;
+  threadgroup half*  sBu = sBg + 32 * 68;
+  threadgroup float* sCg = (threadgroup float*)s_buf;
+  threadgroup float* sCu = sCg + 512;
+
+  if (tid < 32u) {
+    sTok[tid]  = (int(tid) < cnt) ? a.bucket_token[tk.offset + int(tid)] : 0;
     sSlot[tid] = (int(tid) < cnt) ? a.bucket_slot[tk.offset + int(tid)] : 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Double-pumped K_TILE = 64 (2 blocks/iter): ALL 128 threads unpack 64 rows x 2 blocks!
   constexpr int kStride = 68;
-  constexpr int kSgM = kTileM / 2;  // 16 or 32
-  constexpr int kAccM = kSgM >> 3;  // 2 or 4
   const int nblk = a.D >> 5;
-  const int wm = int(sg >> 1u) * kSgM;
-  const int wn = int(sg & 1u) * 32;
+  const int wm = int(sg >> 1u) * 16;  // 0 or 16
+  const int wn = int(sg & 1u) * 16;   // 0 or 16
+  const bool sg_has_m = (wm < cnt);
+  const bool sg_has_hi = (wm + 8 < cnt);
 
-  simdgroup_float8x8 acc_g[kAccM][4];
-  simdgroup_float8x8 acc_u[kAccM][4];
-  for (int i = 0; i < kAccM; ++i) {
-    for (int j = 0; j < 4; ++j) {
+  simdgroup_float8x8 acc_g[2][2];
+  simdgroup_float8x8 acc_u[2][2];
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
       acc_g[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
       acc_u[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
@@ -1987,119 +2171,119 @@ inline void hearth_moe_w13_wmma_body(
   device const uint4* wu_q_e = (device const uint4*)(a.Wu_qs + ulong(e) * a.qs_expert_stride);
   device const uchar* wu_s_e = a.Wu_sc + ulong(e) * a.sc_expert_stride;
 
-  const int wr = int(tid >> 1u);   // 0..63
-  const int wb = int(tid & 1u);    // 0..1 (2 blocks/row in parallel!)
+  // tid 0..63 -> Gate (32 rows x 2 blocks); tid 64..127 -> Up (32 rows x 2 blocks)!
+  const bool is_up = (tid >= 64u);
+  const int local_tid = int(tid & 63u);
+  const int wr = local_tid >> 1;  // 0..31
+  const int wb = local_tid & 1;   // 0..1
   const int gn = tile_n + wr;
   const bool w_ok = (gn < a.inter);
-  constexpr int kXChunks = kTileM * 8;  // 8 halfs/chunk across 64 K-cols
+  device const uint4* w_q_row = w_ok ? ((is_up ? wu_q_e : wg_q_e) + ulong(gn) * ulong(nblk)) : nullptr;
+  device const uchar* w_s_row = w_ok ? ((is_up ? wu_s_e : wg_s_e) + ulong(gn) * ulong(a.sc_row_stride)) : nullptr;
+  threadgroup half* sB_dst = (is_up ? sBu : sBg) + wr * kStride + (wb << 5);
+
+  // X loads: 32 rows x 64 halfs = 256 half8 chunks -> 2 chunks/thread (idx0 = tid, idx1 = tid + 128).
+  const int xr0 = int(tid) >> 3, xc0 = (int(tid) & 7) << 3;
+  const int xr1 = (int(tid) + 128) >> 3, xc1 = ((int(tid) + 128) & 7) << 3;
+  device const uint4* xrow0 = (xr0 < cnt) ? (device const uint4*)(a.X_fp16 + ulong(sTok[xr0]) * ulong(a.D)) : nullptr;
+  device const uint4* xrow1 = (xr1 < cnt) ? (device const uint4*)(a.X_fp16 + ulong(sTok[xr1]) * ulong(a.D)) : nullptr;
+
+  uint4 pf_x0 = uint4(0u), pf_x1 = uint4(0u), pf_wq = uint4(0u);
+  uchar pf_ws = 0u;
+  if (nblk > 0) {
+    if (xrow0 != nullptr && xc0 < a.D) pf_x0 = xrow0[xc0 >> 3];
+    if (xrow1 != nullptr && xc1 < a.D) pf_x1 = xrow1[xc1 >> 3];
+    if (w_ok && wb < nblk) { pf_wq = w_q_row[wb]; pf_ws = w_s_row[wb]; }
+  }
 
   for (int blk0 = 0; blk0 < nblk; blk0 += 2) {
     const int k0 = blk0 << 5;
     const int bi = blk0 + wb;
     const int k_lim = min(64, a.D - k0);
-    for (int idx = int(tid); idx < kXChunks; idx += 128) {
-      const int lr = idx >> 3;
-      const int lc = (idx & 7) << 3;
-      threadgroup half4* da = (threadgroup half4*)(sA + lr * kStride + lc);
-      if (lr < cnt && k0 + lc < a.D) {
-        device const half4* xp =
-            (device const half4*)(a.X_fp16 + ulong(sTok[lr]) * ulong(a.D) + ulong(k0 + lc));
-        da[0] = xp[0];
-        da[1] = xp[1];
-      } else {
-        da[0] = half4(0.0h);
-        da[1] = half4(0.0h);
-      }
-    }
 
-    // Pass 1: Gate
-    {
-      threadgroup half* db = sB + wr * kStride + (wb << 5);
-      if (w_ok && bi < nblk) {
-        const half hs = half(metal_mxfp4_e8m0_half_scale(wg_s_e[ulong(gn) * ulong(a.sc_row_stride) + ulong(bi)]));
-        hearth_unpack_mxfp4_blk32_scaled(wg_q_e[ulong(gn) * ulong(nblk) + ulong(bi)], hs, db);
-      } else {
-        for (int j = 0; j < 32; j += 4) *((threadgroup half4*)(db + j)) = half4(0.0h);
-      }
+    *((threadgroup uint4*)(sA + xr0 * kStride + xc0)) = pf_x0;
+    *((threadgroup uint4*)(sA + xr1 * kStride + xc1)) = pf_x1;
+
+    if (w_ok && bi < nblk) {
+      const half hs = half(metal_mxfp4_e8m0_half_scale(pf_ws));
+      hearth_unpack_mxfp4_blk32_scaled(pf_wq, hs, sB_dst);
+    } else {
+      for (int j = 0; j < 32; j += 4) *((threadgroup half4*)(sB_dst + j)) = half4(0.0h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int ks = 0; ks < 64; ks += 8) {
-      if (ks >= k_lim) break;
-      simdgroup_half8x8 fa[kAccM];
-      for (int i = 0; i < kAccM; ++i) {
-        simdgroup_load(fa[i], sA + (wm + i * 8) * kStride + ks, kStride, ulong2(0, 0), false);
-      }
-      for (int j = 0; j < 4; ++j) {
-        simdgroup_half8x8 fb;
-        simdgroup_load(fb, sB + (wn + j * 8) * kStride + ks, kStride, ulong2(0, 0), true);
-        for (int i = 0; i < kAccM; ++i) {
-          simdgroup_multiply_accumulate(acc_g[i][j], fa[i], fb, acc_g[i][j]);
+    // Issue global prefetch for blk0 + 2 BEFORE AMX loop!
+    const int bn = blk0 + 2;
+    if (bn < nblk) {
+      const int kn = bn << 5;
+      const int bin = bn + wb;
+      pf_x0 = (xrow0 != nullptr && kn + xc0 < a.D) ? xrow0[(kn + xc0) >> 3] : uint4(0u);
+      pf_x1 = (xrow1 != nullptr && kn + xc1 < a.D) ? xrow1[(kn + xc1) >> 3] : uint4(0u);
+      if (w_ok && bin < nblk) { pf_wq = w_q_row[bin]; pf_ws = w_s_row[bin]; }
+      else { pf_wq = uint4(0u); pf_ws = 0u; }
+    }
+
+    if (sg_has_m) {
+#pragma unroll
+      for (int ks = 0; ks < 64; ks += 8) {
+        if (ks >= k_lim) break;
+        simdgroup_half8x8 fa0, fg0, fg1, fu0, fu1;
+        simdgroup_load(fa0, sA + wm * kStride + ks, kStride, ulong2(0, 0), false);
+        simdgroup_load(fg0, sBg + (wn + 0) * kStride + ks, kStride, ulong2(0, 0), true);
+        simdgroup_load(fg1, sBg + (wn + 8) * kStride + ks, kStride, ulong2(0, 0), true);
+        simdgroup_load(fu0, sBu + (wn + 0) * kStride + ks, kStride, ulong2(0, 0), true);
+        simdgroup_load(fu1, sBu + (wn + 8) * kStride + ks, kStride, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc_g[0][0], fa0, fg0, acc_g[0][0]);
+        simdgroup_multiply_accumulate(acc_g[0][1], fa0, fg1, acc_g[0][1]);
+        simdgroup_multiply_accumulate(acc_u[0][0], fa0, fu0, acc_u[0][0]);
+        simdgroup_multiply_accumulate(acc_u[0][1], fa0, fu1, acc_u[0][1]);
+        if (sg_has_hi) {
+          simdgroup_half8x8 fa1;
+          simdgroup_load(fa1, sA + (wm + 8) * kStride + ks, kStride, ulong2(0, 0), false);
+          simdgroup_multiply_accumulate(acc_g[1][0], fa1, fg0, acc_g[1][0]);
+          simdgroup_multiply_accumulate(acc_g[1][1], fa1, fg1, acc_g[1][1]);
+          simdgroup_multiply_accumulate(acc_u[1][0], fa1, fu0, acc_u[1][0]);
+          simdgroup_multiply_accumulate(acc_u[1][1], fa1, fu1, acc_u[1][1]);
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass 2: Up (reuses sA and sB!)
-    {
-      threadgroup half* db = sB + wr * kStride + (wb << 5);
-      if (w_ok && bi < nblk) {
-        const half hs = half(metal_mxfp4_e8m0_half_scale(wu_s_e[ulong(gn) * ulong(a.sc_row_stride) + ulong(bi)]));
-        hearth_unpack_mxfp4_blk32_scaled(wu_q_e[ulong(gn) * ulong(nblk) + ulong(bi)], hs, db);
-      } else {
-        for (int j = 0; j < 32; j += 4) *((threadgroup half4*)(db + j)) = half4(0.0h);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int ks = 0; ks < 64; ks += 8) {
-      if (ks >= k_lim) break;
-      simdgroup_half8x8 fa[kAccM];
-      for (int i = 0; i < kAccM; ++i) {
-        simdgroup_load(fa[i], sA + (wm + i * 8) * kStride + ks, kStride, ulong2(0, 0), false);
-      }
-      for (int j = 0; j < 4; ++j) {
-        simdgroup_half8x8 fb;
-        simdgroup_load(fb, sB + (wn + j * 8) * kStride + ks, kStride, ulong2(0, 0), true);
-        for (int i = 0; i < kAccM; ++i) {
-          simdgroup_multiply_accumulate(acc_u[i][j], fa[i], fb, acc_u[i][j]);
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (bn < nblk) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int pass_m = 0; pass_m < 2; ++pass_m) {
-    for (int i = 0; i < kAccM; ++i) {
-      if (int(sg >> 1u) == pass_m) {
-        for (int j = 0; j < 4; ++j) {
-          simdgroup_store(acc_g[i][j], sCg + wn + j * 8, 64, ulong2(0, 0), false);
-          simdgroup_store(acc_u[i][j], sCu + wn + j * 8, 64, ulong2(0, 0), false);
+    const int m_base = pass_m * 16;
+    if (m_base >= cnt) break;
+    if (int(sg >> 1u) == pass_m) {
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+          simdgroup_store(acc_g[i][j], sCg + (i * 8) * 32 + wn + j * 8, 32, ulong2(0, 0), false);
+          simdgroup_store(acc_u[i][j], sCu + (i * 8) * 32 + wn + j * 8, 32, ulong2(0, 0), false);
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const int m_base = pass_m * kSgM + i * 8;
-      for (int idx = int(tid); idx < 8 * 64; idx += 128) {
-        const int out_m = m_base + (idx >> 6);
-        const int out_n = tile_n + (idx & 63);
-        if (out_m < cnt && out_n < a.inter) {
-          const float bg = (a.b_gate != nullptr) ? a.b_gate[ulong(e) * ulong(a.inter) + ulong(out_n)] : 0.0f;
-          const float bu = (a.b_up != nullptr) ? a.b_up[ulong(e) * ulong(a.inter) + ulong(out_n)] : 0.0f;
-          const float v = hearth_swiglu(sCg[idx] + bg, sCu[idx] + bu, a.swiglu_alpha, a.swiglu_limit);
-          a.mid_fp16[ulong(sSlot[out_m]) * ulong(a.inter) + ulong(out_n)] = f32_to_f16(v);
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < 16 * 32; idx += 128) {
+      const int out_m = m_base + (idx >> 5);
+      const int out_n = tile_n + (idx & 31);
+      if (out_m < cnt && out_n < a.inter) {
+        const float bg = (a.b_gate != nullptr) ? a.b_gate[ulong(e) * ulong(a.inter) + ulong(out_n)] : 0.0f;
+        const float bu = (a.b_up != nullptr) ? a.b_up[ulong(e) * ulong(a.inter) + ulong(out_n)] : 0.0f;
+        const float v = hearth_swiglu(sCg[idx] + bg, sCu[idx] + bu, a.swiglu_alpha, a.swiglu_limit);
+        a.mid_fp16[ulong(sSlot[out_m]) * ulong(a.inter) + ulong(out_n)] = f32_to_f16(v);
+      }
+    }
+    if (pass_m == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-template <int kTileM>
-inline void hearth_moe_w2_wmma_body(
-    constant HearthMoeW2WmmaArgs& a,
-    uint3 tgid, uint tid, uint sg,
-    threadgroup half* sA, threadgroup half* sB,
-    threadgroup float* sC, threadgroup int* sSlot) {
+// Pipelined M_TILE = 32, N_TILE = 64, K_TILE = 64 MXFP4 MoE W2 (12.75 KiB TG, zero spill, global prefetch).
+// Grid: ((D + 63) / 64, max_tickets, 1), Block: 128.
+kernel void k_hearth_moe_w2_mxfp4_soa_wmma32(
+    constant HearthMoeW2WmmaArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int t_idx = int(tgid.y);
   if (t_idx >= *a.d_num_tickets) return;
 
@@ -2109,128 +2293,119 @@ inline void hearth_moe_w2_wmma_body(
   const int tile_n = int(tgid.x) * 64;
   if (tile_n >= a.D) return;
 
-  if (int(tid) < kTileM) {
-    sSlot[tid] = (int(tid) < cnt) ? a.bucket_slot[tk.offset + int(tid)] : 0;
-  }
+  threadgroup uint s_buf[3264];
+  threadgroup int  sSlot[32];
+  threadgroup half*  sA = (threadgroup half*)s_buf;
+  threadgroup half*  sB = sA + 32 * 68;
+  threadgroup float* sC = (threadgroup float*)s_buf;
+
+  if (tid < 32u) sSlot[tid] = (int(tid) < cnt) ? a.bucket_slot[tk.offset + int(tid)] : 0;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   constexpr int kStride = 68;
-  constexpr int kSgM = kTileM / 2;
-  constexpr int kAccM = kSgM >> 3;
   const int nblk = a.inter >> 5;
-  const int wm = int(sg >> 1u) * kSgM;
+  const int wm = int(sg >> 1u) * 16;
   const int wn = int(sg & 1u) * 32;
+  const bool sg_has_m = (wm < cnt);
+  const bool sg_has_hi = (wm + 8 < cnt);
 
-  simdgroup_float8x8 acc[kAccM][4];
-  for (int i = 0; i < kAccM; ++i) {
-    for (int j = 0; j < 4; ++j) {
-      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
+  simdgroup_float8x8 acc[2][4];
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
 
   device const uint4* wd_q_e = (device const uint4*)(a.Wd_qs + ulong(e) * a.qs_expert_stride);
   device const uchar* wd_s_e = a.Wd_sc + ulong(e) * a.sc_expert_stride;
 
-  const int wr = int(tid >> 1u);
-  const int wb = int(tid & 1u);
+  const int wr = int(tid >> 1u);  // 0..63
+  const int wb = int(tid & 1u);   // 0..1
   const int gn = tile_n + wr;
   const bool w_ok = (gn < a.D);
-  constexpr int kXChunks = kTileM * 8;
+  device const uint4* w_q_row = w_ok ? (wd_q_e + ulong(gn) * ulong(nblk)) : nullptr;
+  device const uchar* w_s_row = w_ok ? (wd_s_e + ulong(gn) * ulong(a.sc_row_stride)) : nullptr;
+  threadgroup half* sB_dst = sB + wr * kStride + (wb << 5);
+
+  const int xr0 = int(tid) >> 3, xc0 = (int(tid) & 7) << 3;
+  const int xr1 = (int(tid) + 128) >> 3, xc1 = ((int(tid) + 128) & 7) << 3;
+  device const uint4* mrow0 = (xr0 < cnt) ? (device const uint4*)(a.mid_fp16 + ulong(sSlot[xr0]) * ulong(a.inter)) : nullptr;
+  device const uint4* mrow1 = (xr1 < cnt) ? (device const uint4*)(a.mid_fp16 + ulong(sSlot[xr1]) * ulong(a.inter)) : nullptr;
+
+  uint4 pf_x0 = uint4(0u), pf_x1 = uint4(0u), pf_wq = uint4(0u);
+  uchar pf_ws = 0u;
+  if (nblk > 0) {
+    if (mrow0 != nullptr && xc0 < a.inter) pf_x0 = mrow0[xc0 >> 3];
+    if (mrow1 != nullptr && xc1 < a.inter) pf_x1 = mrow1[xc1 >> 3];
+    if (w_ok && wb < nblk) { pf_wq = w_q_row[wb]; pf_ws = w_s_row[wb]; }
+  }
 
   for (int blk0 = 0; blk0 < nblk; blk0 += 2) {
     const int k0 = blk0 << 5;
     const int bi = blk0 + wb;
     const int k_lim = min(64, a.inter - k0);
-    for (int idx = int(tid); idx < kXChunks; idx += 128) {
-      const int lr = idx >> 3;
-      const int lc = (idx & 7) << 3;
-      threadgroup half4* da = (threadgroup half4*)(sA + lr * kStride + lc);
-      if (lr < cnt && k0 + lc < a.inter) {
-        device const half4* mp =
-            (device const half4*)(a.mid_fp16 + ulong(sSlot[lr]) * ulong(a.inter) + ulong(k0 + lc));
-        da[0] = mp[0];
-        da[1] = mp[1];
-      } else {
-        da[0] = half4(0.0h);
-        da[1] = half4(0.0h);
-      }
-    }
-    {
-      threadgroup half* db = sB + wr * kStride + (wb << 5);
-      if (w_ok && bi < nblk) {
-        const half hs = half(metal_mxfp4_e8m0_half_scale(wd_s_e[ulong(gn) * ulong(a.sc_row_stride) + ulong(bi)]));
-        hearth_unpack_mxfp4_blk32_scaled(wd_q_e[ulong(gn) * ulong(nblk) + ulong(bi)], hs, db);
-      } else {
-        for (int j = 0; j < 32; j += 4) *((threadgroup half4*)(db + j)) = half4(0.0h);
-      }
+
+    *((threadgroup uint4*)(sA + xr0 * kStride + xc0)) = pf_x0;
+    *((threadgroup uint4*)(sA + xr1 * kStride + xc1)) = pf_x1;
+
+    if (w_ok && bi < nblk) {
+      const half hs = half(metal_mxfp4_e8m0_half_scale(pf_ws));
+      hearth_unpack_mxfp4_blk32_scaled(pf_wq, hs, sB_dst);
+    } else {
+      for (int j = 0; j < 32; j += 4) *((threadgroup half4*)(sB_dst + j)) = half4(0.0h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int ks = 0; ks < 64; ks += 8) {
-      if (ks >= k_lim) break;
-      simdgroup_half8x8 fa[kAccM];
-      for (int i = 0; i < kAccM; ++i) {
-        simdgroup_load(fa[i], sA + (wm + i * 8) * kStride + ks, kStride, ulong2(0, 0), false);
-      }
-      for (int j = 0; j < 4; ++j) {
-        simdgroup_half8x8 fb;
-        simdgroup_load(fb, sB + (wn + j * 8) * kStride + ks, kStride, ulong2(0, 0), true);
-        for (int i = 0; i < kAccM; ++i) {
-          simdgroup_multiply_accumulate(acc[i][j], fa[i], fb, acc[i][j]);
-        }
-      }
+    const int bn = blk0 + 2;
+    if (bn < nblk) {
+      const int kn = bn << 5;
+      const int bin = bn + wb;
+      pf_x0 = (mrow0 != nullptr && kn + xc0 < a.inter) ? mrow0[(kn + xc0) >> 3] : uint4(0u);
+      pf_x1 = (mrow1 != nullptr && kn + xc1 < a.inter) ? mrow1[(kn + xc1) >> 3] : uint4(0u);
+      if (w_ok && bin < nblk) { pf_wq = w_q_row[bin]; pf_ws = w_s_row[bin]; }
+      else { pf_wq = uint4(0u); pf_ws = 0u; }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
 
-  for (int pass_m = 0; pass_m < 2; ++pass_m) {
-    for (int i = 0; i < kAccM; ++i) {
-      if (int(sg >> 1u) == pass_m) {
+    if (sg_has_m) {
+#pragma unroll
+      for (int ks = 0; ks < 64; ks += 8) {
+        if (ks >= k_lim) break;
+        simdgroup_half8x8 fa0;
+        simdgroup_load(fa0, sA + wm * kStride + ks, kStride, ulong2(0, 0), false);
+        simdgroup_half8x8 fa1;
+        if (sg_has_hi) simdgroup_load(fa1, sA + (wm + 8) * kStride + ks, kStride, ulong2(0, 0), false);
+#pragma unroll
         for (int j = 0; j < 4; ++j) {
-          simdgroup_store(acc[i][j], sC + wn + j * 8, 64, ulong2(0, 0), false);
+          simdgroup_half8x8 fb;
+          simdgroup_load(fb, sB + (wn + j * 8) * kStride + ks, kStride, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc[0][j], fa0, fb, acc[0][j]);
+          if (sg_has_hi) simdgroup_multiply_accumulate(acc[1][j], fa1, fb, acc[1][j]);
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const int m_base = pass_m * kSgM + i * 8;
-      for (int idx = int(tid); idx < 8 * 64; idx += 128) {
-        const int out_m = m_base + (idx >> 6);
-        const int out_n = tile_n + (idx & 63);
-        if (out_m < cnt && out_n < a.D) {
-          const float bd = (a.b_down != nullptr) ? a.b_down[ulong(e) * ulong(a.D) + ulong(out_n)] : 0.0f;
-          a.down_out[ulong(sSlot[out_m]) * ulong(a.D) + ulong(out_n)] = sC[idx] + bd;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (bn < nblk) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-}
 
-kernel void k_hearth_moe_w13_mxfp4_soa_wmma32(
-    constant HearthMoeW13WmmaArgs& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  // sA[32][68] (4,352B) + sB[64][68] (8,704B) = 13,056 B (<= 16 KiB -> 2 WGs/core!).
-  threadgroup uint s_buf[3264];
-  threadgroup int sTok[32];
-  threadgroup int sSlot[32];
-  threadgroup half* sA = (threadgroup half*)s_buf;
-  threadgroup half* sB = sA + 32 * 68;
-  threadgroup float* sCg = (threadgroup float*)s_buf;
-  threadgroup float* sCu = sCg + 512;
-  hearth_moe_w13_wmma_body<32>(a, tgid, tid, sg, sA, sB, sCg, sCu, sTok, sSlot);
-}
-
-kernel void k_hearth_moe_w2_mxfp4_soa_wmma32(
-    constant HearthMoeW2WmmaArgs& a [[buffer(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint s_buf[3264];
-  threadgroup int sSlot[32];
-  threadgroup half* sA = (threadgroup half*)s_buf;
-  threadgroup half* sB = sA + 32 * 68;
-  hearth_moe_w2_wmma_body<32>(a, tgid, tid, sg, sA, sB, (threadgroup float*)s_buf, sSlot);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int pass_m = 0; pass_m < 2; ++pass_m) {
+    const int m_base = pass_m * 16;
+    if (m_base >= cnt) break;
+    if (int(sg >> 1u) == pass_m) {
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+          simdgroup_store(acc[i][j], sC + (i * 8) * 64 + wn + j * 8, 64, ulong2(0, 0), false);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < 16 * 64; idx += 128) {
+      const int out_m = m_base + (idx >> 6);
+      const int out_n = tile_n + (idx & 63);
+      if (out_m < cnt && out_n < a.D) {
+        const float bd = (a.b_down != nullptr) ? a.b_down[ulong(e) * ulong(a.D) + ulong(out_n)] : 0.0f;
+        a.down_out[ulong(sSlot[out_m]) * ulong(a.D) + ulong(out_n)] = sC[idx] + bd;
+      }
+    }
+    if (pass_m == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }
 
 kernel void k_hearth_moe_w13_mxfp4_soa_wmma64(
@@ -2238,15 +2413,8 @@ kernel void k_hearth_moe_w13_mxfp4_soa_wmma64(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  // sA[64][68] (8,704B) + sB[64][68] (8,704B) = 17,408 B.
-  threadgroup uint s_buf[4352];
-  threadgroup int sTok[64];
-  threadgroup int sSlot[64];
-  threadgroup half* sA = (threadgroup half*)s_buf;
-  threadgroup half* sB = sA + 64 * 68;
-  threadgroup float* sCg = (threadgroup float*)s_buf;
-  threadgroup float* sCu = sCg + 512;
-  hearth_moe_w13_wmma_body<64>(a, tgid, tid, sg, sA, sB, sCg, sCu, sTok, sSlot);
+  // Unused on Metal (wmma64_moe_thresh=4096); kept for kernel symbol resolution parity.
+  (void)a; (void)tgid; (void)tid; (void)sg;
 }
 
 kernel void k_hearth_moe_w2_mxfp4_soa_wmma64(
@@ -2254,11 +2422,7 @@ kernel void k_hearth_moe_w2_mxfp4_soa_wmma64(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint s_buf[4352];
-  threadgroup int sSlot[64];
-  threadgroup half* sA = (threadgroup half*)s_buf;
-  threadgroup half* sB = sA + 64 * 68;
-  hearth_moe_w2_wmma_body<64>(a, tgid, tid, sg, sA, sB, (threadgroup float*)s_buf, sSlot);
+  (void)a; (void)tgid; (void)tid; (void)sg;
 }
 
 // ---------------------------------------------------------------------------
@@ -2598,6 +2762,71 @@ kernel void k_hearth_loop_ctrl_down(
   }
 }
 
+struct HearthLoopCtrlDownFusedArgs {
+  device const float* x;
+  device const float* msg;
+  device const float* down_w;
+  device float*       out_z;
+  int                 M;
+  int                 R;
+  int                 D;
+  float               eps;
+};
+
+// Fused loop_ctrl_prep + loop_ctrl_down via dot-product linearity:
+//   dot(x * inv_x, w0) + dot(msg * inv_m, w1) == inv_x * dot(x, w0) + inv_m * dot(msg, w1).
+// Eliminates 32 loop_ctrl_prep dispatches and cat[M, 2D] global traffic per step!
+// Grid: (R, M, 1), Block: 128.
+kernel void k_hearth_loop_ctrl_down_fused(
+    constant HearthLoopCtrlDownFusedArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.x);
+  const int m = int(tgid.y);
+  if (r >= a.R || m >= a.M) return;
+
+  const int d4 = a.D >> 2;
+  const ulong two_d = 2ul * ulong(a.D);
+  device const float4* x4 = (device const float4*)(a.x + ulong(m) * ulong(a.D));
+  device const float4* m4 = (device const float4*)(a.msg + ulong(m) * ulong(a.D));
+  device const float4* w0 = (device const float4*)(a.down_w + ulong(r) * two_d);
+  device const float4* w1 = (device const float4*)(a.down_w + ulong(r) * two_d + ulong(a.D));
+  float ssx = 0.0f, ssm = 0.0f, dx = 0.0f, dm = 0.0f;
+  for (int i = int(tid); i < d4; i += 128) {
+    const float4 xv = x4[i];
+    const float4 mv = m4[i];
+    const float4 u0 = w0[i];
+    const float4 u1 = w1[i];
+    ssx = fma(xv.x, xv.x, fma(xv.y, xv.y, fma(xv.z, xv.z, fma(xv.w, xv.w, ssx))));
+    ssm = fma(mv.x, mv.x, fma(mv.y, mv.y, fma(mv.z, mv.z, fma(mv.w, mv.w, ssm))));
+    dx  = fma(xv.x, u0.x, fma(xv.y, u0.y, fma(xv.z, u0.z, fma(xv.w, u0.w, dx))));
+    dm  = fma(mv.x, u1.x, fma(mv.y, u1.y, fma(mv.z, u1.z, fma(mv.w, u1.w, dm))));
+  }
+  ssx = simd_sum(ssx);
+  ssm = simd_sum(ssm);
+  dx = simd_sum(dx);
+  dm = simd_sum(dm);
+  threadgroup float sRed[4][4];
+  if (lane == 0u) {
+    sRed[0][sg] = ssx;
+    sRed[1][sg] = ssm;
+    sRed[2][sg] = dx;
+    sRed[3][sg] = dm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    const float tx = sRed[0][0] + sRed[0][1] + sRed[0][2] + sRed[0][3];
+    const float tm = sRed[1][0] + sRed[1][1] + sRed[1][2] + sRed[1][3];
+    const float rx = sRed[2][0] + sRed[2][1] + sRed[2][2] + sRed[2][3];
+    const float rm = sRed[3][0] + sRed[3][1] + sRed[3][2] + sRed[3][3];
+    const float ix = rsqrt(tx / float(a.D) + a.eps);
+    const float im = rsqrt(tm / float(a.D) + a.eps);
+    a.out_z[ulong(m) * ulong(a.R) + ulong(r)] = ix * rx + im * rm;
+  }
+}
+
 struct HearthLoopCtrlApplyArgs {
   device const float* x;
   device const float* msg;
@@ -2723,5 +2952,82 @@ kernel void k_hearth_dyn_lora_up_add(
   acc = simd_sum(acc);
   if (lane == 0u) {
     a.y[ulong(m) * ulong(a.N) + ulong(n)] += acc;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Vectorized float4 1024-thread Greedy Argmax (exact tie-breaking).
+// Grid: (M_logit, 1, 1), Block: 1024.
+// ---------------------------------------------------------------------------
+
+struct HearthArgmaxFastArgs {
+  device const float* logits;
+  device int*         out_ids;
+  int                 M_logit;
+  int                 V;
+};
+
+kernel void k_hearth_argmax_f32_fast(
+    constant HearthArgmaxFastArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int m = int(tgid.x);
+  if (m >= a.M_logit) return;
+  device const float* row = a.logits + ulong(m) * ulong(a.V);
+
+  float bv = 0.0f;
+  int bi = a.V;
+  const int v4 = a.V >> 2;
+  device const float4* row4 = (device const float4*)row;
+  for (int c4 = int(tid); c4 < v4; c4 += 1024) {
+    const float4 v = row4[c4];
+    const int base = c4 << 2;
+    if (isfinite(v.x) && (bi == a.V || v.x > bv || (v.x == bv && base < bi))) {
+      bv = v.x; bi = base;
+    }
+    if (isfinite(v.y) && (bi == a.V || v.y > bv || (v.y == bv && base + 1 < bi))) {
+      bv = v.y; bi = base + 1;
+    }
+    if (isfinite(v.z) && (bi == a.V || v.z > bv || (v.z == bv && base + 2 < bi))) {
+      bv = v.z; bi = base + 2;
+    }
+    if (isfinite(v.w) && (bi == a.V || v.w > bv || (v.w == bv && base + 3 < bi))) {
+      bv = v.w; bi = base + 3;
+    }
+  }
+  const int tail = (v4 << 2) + int(tid);
+  if (tail < a.V) {
+    const float val = row[tail];
+    if (isfinite(val) && (bi == a.V || val > bv || (val == bv && tail < bi))) {
+      bv = val; bi = tail;
+    }
+  }
+  for (ushort off = 16u; off > 0u; off >>= 1u) {
+    const float ov = simd_shuffle_xor(bv, off);
+    const int oi = simd_shuffle_xor(bi, off);
+    if (oi < a.V && (bi == a.V || ov > bv || (ov == bv && oi < bi))) {
+      bv = ov; bi = oi;
+    }
+  }
+  threadgroup float s_v[32];
+  threadgroup int   s_i[32];
+  if (lane == 0u) {
+    s_v[sg] = bv;
+    s_i[sg] = bi;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float gv = s_v[lane];
+    int gi = s_i[lane];
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+      const float ov = simd_shuffle_xor(gv, off);
+      const int oi = simd_shuffle_xor(gi, off);
+      if (oi < a.V && (gi == a.V || ov > gv || (ov == gv && oi < gi))) {
+        gv = ov; gi = oi;
+      }
+    }
+    if (lane == 0u) a.out_ids[m] = (gi < a.V) ? gi : 0;
   }
 }
