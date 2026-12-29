@@ -1071,12 +1071,8 @@ class NativeVellumSampler {
       }
     } else if (params_.temperature > 0.0f) {
       // Prune negligible-mass tail before sorting/exp over 200K vocab:
-      // exp(-24) ~= 3.8e-11; exp(-28) * 200K ~= 1.4e-7.
-      // When top_k > 0, if >= top_k candidates survive above cutoff, the exact
-      // top_k set is guaranteed to be a subset; otherwise we fall back to -inf.
-      const float margin =
-          (params_.top_p > 0.0f && params_.top_p < 0.9999f) ? 24.0f : 28.0f;
-      cutoff = max_logit - margin * params_.temperature;
+      // exp(-28) ~= 6.9e-13 (below float32 precision).
+      cutoff = max_logit - 28.0f * params_.temperature;
       top_k_tail_cutoff = (params_.top_k > 0);
     }
 
@@ -1112,9 +1108,42 @@ class NativeVellumSampler {
     };
 
     collect_all(cutoff);
+    // When top_p < 0.9999 and >= 1 token survived above max_logit - 28*T, surviving
+    // tokens already carry > (1 - 1e-10) > top_p of probability mass, so tail tokens
+    // with exp(-28) ~= 6.9e-13 can never enter the top_p nucleus. When top_p >= 0.9999,
+    // use a tiny O(K) min-heap scan instead of copying all 200K tokens.
+    const bool nucleus_active = (params_.top_p > 0.0f && params_.top_p < 0.9999f);
     if (top_k_tail_cutoff &&
-        compact_.size() < static_cast<std::size_t>(params_.top_k)) {
-      collect_all(-std::numeric_limits<float>::infinity());
+        compact_.size() < static_cast<std::size_t>(params_.top_k) &&
+        !(nucleus_active && !compact_.empty())) {
+      const std::size_t k = static_cast<std::size_t>(params_.top_k);
+      if (!mask_words && k <= 256u) {
+        compact_.clear();
+        auto worse = [](const Candidate& a, const Candidate& b) {
+          return (a.logit != b.logit) ? (a.logit > b.logit) : (a.token < b.token);
+        };
+        for (std::size_t i = 0; i < vocab_size_; ++i) {
+          if (forbidden && i == *forbidden) continue;
+          const float val = logits[i];
+          if (!std::isfinite(val)) continue;
+          const std::uint32_t id = static_cast<std::uint32_t>(i);
+          if (compact_.size() < k) {
+            compact_.push_back(Candidate{id, val, 0.0});
+            if (compact_.size() == k) {
+              std::make_heap(compact_.begin(), compact_.end(), worse);
+            }
+          } else {
+            const auto& top = compact_.front();
+            if (val > top.logit || (val == top.logit && id < top.token)) {
+              std::pop_heap(compact_.begin(), compact_.end(), worse);
+              compact_.back() = Candidate{id, val, 0.0};
+              std::push_heap(compact_.begin(), compact_.end(), worse);
+            }
+          }
+        }
+      } else {
+        collect_all(-std::numeric_limits<float>::infinity());
+      }
     }
 
     finalize_compact_distribution(max_logit, max_id);

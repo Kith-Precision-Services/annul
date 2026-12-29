@@ -83,6 +83,25 @@ inline void hearth_fwht64_simd32_strided(thread float o[2], uint lane, bool inve
   }
 }
 
+// Zero-TG constant MXFP4 E2M1 pair decode (Wave 3B 1e5c9d6: 0 B TG, 0 init loop, 0 barrier!).
+inline half2 hearth_mxfp4_pair_const(uint byte_val) {
+  return half2(half(kMetalMxfp4E2M1Doubled[byte_val & 15u]),
+               half(kMetalMxfp4E2M1Doubled[(byte_val >> 4u) & 15u]));
+}
+
+inline float hearth_dot_mxfp4x8_const(uint b4, uint4 raw_xp) {
+  const half2 x0 = as_type<half2>(raw_xp.x);
+  const half2 x1 = as_type<half2>(raw_xp.y);
+  const half2 x2 = as_type<half2>(raw_xp.z);
+  const half2 x3 = as_type<half2>(raw_xp.w);
+  const half2 s01 = fma(hearth_mxfp4_pair_const(b4 & 0xffu), x0,
+                        hearth_mxfp4_pair_const((b4 >> 8u) & 0xffu) * x1);
+  const half2 s23 = fma(hearth_mxfp4_pair_const((b4 >> 16u) & 0xffu), x2,
+                        hearth_mxfp4_pair_const((b4 >> 24u) & 0xffu) * x3);
+  const half2 s = s01 + s23;
+  return float(s.x) + float(s.y);
+}
+
 inline void hearth_init_mxfp4_pair_lut(threadgroup half2* sPair, uint tid, uint block_size) {
   for (uint i = tid; i < 256u; i += block_size) {
     sPair[i] = half2(half(kMetalMxfp4E2M1Doubled[i & 15u]),
@@ -1049,8 +1068,9 @@ kernel void k_hearth_attn_decode_single(
   if (t0 < t1) {
     const int kvh = qh / (a.n_q_heads / a.n_kv_heads);
     device const float* q_ptr = a.Q + (ulong(m) * ulong(a.n_q_heads) + ulong(qh)) * 64ul;
-    const float q0 = q_ptr[2u * lane] * 0.125f;
-    const float q1 = q_ptr[2u * lane + 1u] * 0.125f;
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float q0 = q_ptr[2u * lane] * (0.125f * kLog2E);
+    const float q1 = q_ptr[2u * lane + 1u] * (0.125f * kLog2E);
 
     if (a.is_swa != 0) {
       const ulong slot_base =
@@ -1058,14 +1078,43 @@ kernel void k_hearth_attn_decode_single(
                ulong(a.n_kv_heads) +
            ulong(kvh)) *
           ulong(a.swa_ring);
-      for (int t = t0; t < t1; ++t) {
-        const int rp = t % a.swa_ring;
-        const ulong off = (slot_base + ulong(rp)) * 64ul + 2ul * lane;
+      int t = t0;
+      for (; t + 3 < t1; t += 4) {
+        const ulong off0 = (slot_base + ulong((t + 0) % a.swa_ring)) * 64ul + 2ul * lane;
+        const ulong off1 = (slot_base + ulong((t + 1) % a.swa_ring)) * 64ul + 2ul * lane;
+        const ulong off2 = (slot_base + ulong((t + 2) % a.swa_ring)) * 64ul + 2ul * lane;
+        const ulong off3 = (slot_base + ulong((t + 3) % a.swa_ring)) * 64ul + 2ul * lane;
+        const half2 k0 = *((device const half2*)(a.swa_k_pool + off0));
+        const half2 k1 = *((device const half2*)(a.swa_k_pool + off1));
+        const half2 k2 = *((device const half2*)(a.swa_k_pool + off2));
+        const half2 k3 = *((device const half2*)(a.swa_k_pool + off3));
+        const float s0 = simd_sum(fma(q0, float(k0.x), q1 * float(k0.y)));
+        const float s1 = simd_sum(fma(q0, float(k1.x), q1 * float(k1.y)));
+        const float s2 = simd_sum(fma(q0, float(k2.x), q1 * float(k2.y)));
+        const float s3 = simd_sum(fma(q0, float(k3.x), q1 * float(k3.y)));
+        const float bmax = max(max(s0, s1), max(s2, s3));
+        const float new_mx = max(mx, bmax);
+        const float alpha = (den > 0.0f) ? exp2(mx - new_mx) : 0.0f;
+        const float p0 = exp2(s0 - new_mx);
+        const float p1 = exp2(s1 - new_mx);
+        const float p2 = exp2(s2 - new_mx);
+        const float p3 = exp2(s3 - new_mx);
+        const half2 v0 = *((device const half2*)(a.swa_v_pool + off0));
+        const half2 v1 = *((device const half2*)(a.swa_v_pool + off1));
+        const half2 v2 = *((device const half2*)(a.swa_v_pool + off2));
+        const half2 v3 = *((device const half2*)(a.swa_v_pool + off3));
+        o0 = fma(o0, alpha, fma(p0, float(v0.x), fma(p1, float(v1.x), fma(p2, float(v2.x), p3 * float(v3.x)))));
+        o1 = fma(o1, alpha, fma(p0, float(v0.y), fma(p1, float(v1.y), fma(p2, float(v2.y), p3 * float(v3.y)))));
+        den = fma(den, alpha, (p0 + p1) + (p2 + p3));
+        mx = new_mx;
+      }
+      for (; t < t1; ++t) {
+        const ulong off = (slot_base + ulong(t % a.swa_ring)) * 64ul + 2ul * lane;
         const half2 kv = *((device const half2*)(a.swa_k_pool + off));
         const float dot = simd_sum(fma(q0, float(kv.x), q1 * float(kv.y)));
         const float new_mx = max(mx, dot);
-        const float alpha = exp(mx - new_mx);
-        const float p = exp(dot - new_mx);
+        const float alpha = (den > 0.0f) ? exp2(mx - new_mx) : 0.0f;
+        const float p = exp2(dot - new_mx);
         const half2 vv = *((device const half2*)(a.swa_v_pool + off));
         o0 = fma(o0, alpha, p * float(vv.x));
         o1 = fma(o1, alpha, p * float(vv.y));
@@ -1074,54 +1123,88 @@ kernel void k_hearth_attn_decode_single(
       }
     } else {
       device const int* pt = a.page_table + ulong(rm.slot) * ulong(a.max_pages_per_slot);
-      int cur_lp = -1;
-      ulong cur_page_head_base = 0ul;
-      for (int t = t0; t < t1; ++t) {
+      int t = t0;
+      while (t < t1) {
         const int lp = t / a.page_tokens;
-        const int ip = t - lp * a.page_tokens;
-        if (lp != cur_lp) {
-          cur_lp = lp;
-          const int pp = pt[lp];
-          cur_page_head_base =
-              ((ulong(pp) * ulong(a.n_glob_layers) + ulong(a.layer_pool_idx)) *
-                   ulong(a.n_kv_heads) +
-               ulong(kvh)) *
-              ulong(a.page_tokens);
+        const int ip0 = t - lp * a.page_tokens;
+        const int pp = pt[lp];
+        const ulong page_head_base =
+            ((ulong(pp) * ulong(a.n_glob_layers) + ulong(a.layer_pool_idx)) *
+                 ulong(a.n_kv_heads) +
+             ulong(kvh)) *
+            ulong(a.page_tokens);
+        const int page_end = min(t1, (lp + 1) * a.page_tokens);
+        int cur = t;
+        if (a.kv_quant_mode == 1) {
+          for (; cur + 3 < page_end; cur += 4) {
+            const ulong hs0 = page_head_base + ulong(cur - lp * a.page_tokens);
+            const char2 kc0 = *((device const char2*)(a.glob_k_pool + (hs0 + 0ul) * 64ul + 2ul * lane));
+            const char2 kc1 = *((device const char2*)(a.glob_k_pool + (hs0 + 1ul) * 64ul + 2ul * lane));
+            const char2 kc2 = *((device const char2*)(a.glob_k_pool + (hs0 + 2ul) * 64ul + 2ul * lane));
+            const char2 kc3 = *((device const char2*)(a.glob_k_pool + (hs0 + 3ul) * 64ul + 2ul * lane));
+            const float s0 = simd_sum(fma(q0, float(kc0.x), q1 * float(kc0.y))) * f16_to_f32(a.glob_k_scales[hs0 + 0ul]);
+            const float s1 = simd_sum(fma(q0, float(kc1.x), q1 * float(kc1.y))) * f16_to_f32(a.glob_k_scales[hs0 + 1ul]);
+            const float s2 = simd_sum(fma(q0, float(kc2.x), q1 * float(kc2.y))) * f16_to_f32(a.glob_k_scales[hs0 + 2ul]);
+            const float s3 = simd_sum(fma(q0, float(kc3.x), q1 * float(kc3.y))) * f16_to_f32(a.glob_k_scales[hs0 + 3ul]);
+            const float bmax = max(max(s0, s1), max(s2, s3));
+            const float new_mx = max(mx, bmax);
+            const float alpha = (den > 0.0f) ? exp2(mx - new_mx) : 0.0f;
+            const float p0 = exp2(s0 - new_mx);
+            const float p1 = exp2(s1 - new_mx);
+            const float p2 = exp2(s2 - new_mx);
+            const float p3 = exp2(s3 - new_mx);
+            const float pv0 = p0 * f16_to_f32(a.glob_v_scales[hs0 + 0ul]);
+            const float pv1 = p1 * f16_to_f32(a.glob_v_scales[hs0 + 1ul]);
+            const float pv2 = p2 * f16_to_f32(a.glob_v_scales[hs0 + 2ul]);
+            const float pv3 = p3 * f16_to_f32(a.glob_v_scales[hs0 + 3ul]);
+            const char2 vc0 = *((device const char2*)(a.glob_v_pool + (hs0 + 0ul) * 64ul + 2ul * lane));
+            const char2 vc1 = *((device const char2*)(a.glob_v_pool + (hs0 + 1ul) * 64ul + 2ul * lane));
+            const char2 vc2 = *((device const char2*)(a.glob_v_pool + (hs0 + 2ul) * 64ul + 2ul * lane));
+            const char2 vc3 = *((device const char2*)(a.glob_v_pool + (hs0 + 3ul) * 64ul + 2ul * lane));
+            o0 = fma(o0, alpha, fma(pv0, float(vc0.x), fma(pv1, float(vc1.x), fma(pv2, float(vc2.x), pv3 * float(vc3.x)))));
+            o1 = fma(o1, alpha, fma(pv0, float(vc0.y), fma(pv1, float(vc1.y), fma(pv2, float(vc2.y), pv3 * float(vc3.y)))));
+            den = fma(den, alpha, (p0 + p1) + (p2 + p3));
+            mx = new_mx;
+          }
         }
-        const ulong hs = cur_page_head_base + ulong(ip);
-        float k0, k1, v0, v1;
-        if (a.kv_quant_mode == 0) {
-          const half2 kv = *((device const half2*)(a.glob_k_pool + hs * 128ul + 4ul * lane));
-          const half2 vv = *((device const half2*)(a.glob_v_pool + hs * 128ul + 4ul * lane));
-          k0 = float(kv.x); k1 = float(kv.y);
-          v0 = float(vv.x); v1 = float(vv.y);
-        } else if (a.kv_quant_mode == 1) {
-          const float ksc = f16_to_f32(a.glob_k_scales[hs]);
-          const float vsc = f16_to_f32(a.glob_v_scales[hs]);
-          const char2 kc = *((device const char2*)(a.glob_k_pool + hs * 64ul + 2ul * lane));
-          const char2 vc = *((device const char2*)(a.glob_v_pool + hs * 64ul + 2ul * lane));
-          k0 = float(kc.x) * ksc; k1 = float(kc.y) * ksc;
-          v0 = float(vc.x) * vsc; v1 = float(vc.y) * vsc;
-        } else {
-          const float ksc = f16_to_f32(a.glob_k_scales[hs]);
-          const float vsc = f16_to_f32(a.glob_v_scales[hs]);
-          const uchar kb = a.glob_k_pool[hs * 32ul + lane];
-          const uchar vb = a.glob_v_pool[hs * 32ul + lane];
-          k0 = kTq4Centroids[kb & 15u] * ksc;
-          k1 = kTq4Centroids[(kb >> 4u) & 15u] * ksc;
-          v0 = kTq4Centroids[vb & 15u] * vsc;
-          v1 = kTq4Centroids[(vb >> 4u) & 15u] * vsc;
+        for (; cur < page_end; ++cur) {
+          const ulong hs = page_head_base + ulong(cur - lp * a.page_tokens);
+          float k0, k1, v0, v1;
+          if (a.kv_quant_mode == 0) {
+            const half2 kv = *((device const half2*)(a.glob_k_pool + hs * 128ul + 4ul * lane));
+            const half2 vv = *((device const half2*)(a.glob_v_pool + hs * 128ul + 4ul * lane));
+            k0 = float(kv.x); k1 = float(kv.y);
+            v0 = float(vv.x); v1 = float(vv.y);
+          } else if (a.kv_quant_mode == 1) {
+            const float ksc = f16_to_f32(a.glob_k_scales[hs]);
+            const float vsc = f16_to_f32(a.glob_v_scales[hs]);
+            const char2 kc = *((device const char2*)(a.glob_k_pool + hs * 64ul + 2ul * lane));
+            const char2 vc = *((device const char2*)(a.glob_v_pool + hs * 64ul + 2ul * lane));
+            k0 = float(kc.x) * ksc; k1 = float(kc.y) * ksc;
+            v0 = float(vc.x) * vsc; v1 = float(vc.y) * vsc;
+          } else {
+            const float ksc = f16_to_f32(a.glob_k_scales[hs]);
+            const float vsc = f16_to_f32(a.glob_v_scales[hs]);
+            const uchar kb = a.glob_k_pool[hs * 32ul + lane];
+            const uchar vb = a.glob_v_pool[hs * 32ul + lane];
+            k0 = kTq4Centroids[kb & 15u] * ksc;
+            k1 = kTq4Centroids[(kb >> 4u) & 15u] * ksc;
+            v0 = kTq4Centroids[vb & 15u] * vsc;
+            v1 = kTq4Centroids[(vb >> 4u) & 15u] * vsc;
+          }
+          const float dot = simd_sum(fma(q0, k0, q1 * k1));
+          const float new_mx = max(mx, dot);
+          const float alpha = (den > 0.0f) ? exp2(mx - new_mx) : 0.0f;
+          const float p = exp2(dot - new_mx);
+          o0 = fma(o0, alpha, p * v0);
+          o1 = fma(o1, alpha, p * v1);
+          den = fma(den, alpha, p);
+          mx = new_mx;
         }
-        const float dot = simd_sum(fma(q0, k0, q1 * k1));
-        const float new_mx = max(mx, dot);
-        const float alpha = exp(mx - new_mx);
-        const float p = exp(dot - new_mx);
-        o0 = fma(o0, alpha, p * v0);
-        o1 = fma(o1, alpha, p * v1);
-        den = fma(den, alpha, p);
-        mx = new_mx;
+        t = page_end;
       }
     }
+    if (den > 0.0f) mx *= 0.6931471805599453f;  // convert log2 max back to natural log for cross-sg reduce!
   }
 
   sO[sg][2u * lane] = o0;
@@ -1715,18 +1798,13 @@ struct HearthMoeW13M1Args {
   float               swiglu_limit;
 };
 
-// 1-row/sg (4 rows/tg) MXFP4 MoE W13 M=1: low register pressure -> 610+ GB/s on M3 Ultra.
+// 1-row/sg (4 rows/tg) MXFP4 MoE W13 M=1: 0 B TG constant LUT -> zero init/barrier, max occupancy!
 // Grid: ((inter + 3) / 4, 4, 1), Block: 128.
 kernel void k_hearth_moe_w13_mxfp4_soa_m1(
     constant HearthMoeW13M1Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half2 sPair[256];
-  hearth_init_mxfp4_pair_lut(sPair, tid, 128u);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
   const int k_slot = int(tgid.y);
   const int row_i = int(tgid.x) * 4 + int(sg);
   if (row_i >= a.inter) return;
@@ -1746,8 +1824,8 @@ kernel void k_hearth_moe_w13_mxfp4_soa_m1(
   for (int b = grp; b < nblk; b += 8) {
     const int idx = b * 4 + q;
     const uint4 raw = xp4[idx];
-    ag = fma(metal_mxfp4_e8m0_half_scale(gs[b]), hearth_dot_mxfp4x8(gq[idx], sPair, raw), ag);
-    au = fma(metal_mxfp4_e8m0_half_scale(us[b]), hearth_dot_mxfp4x8(uq[idx], sPair, raw), au);
+    ag = fma(metal_mxfp4_e8m0_half_scale(gs[b]), hearth_dot_mxfp4x8_const(gq[idx], raw), ag);
+    au = fma(metal_mxfp4_e8m0_half_scale(us[b]), hearth_dot_mxfp4x8_const(uq[idx], raw), au);
   }
   ag = simd_sum(ag);
   au = simd_sum(au);
@@ -1774,18 +1852,13 @@ struct HearthMoeW2M1Args {
   int                  D;
 };
 
-// 1-row/sg (4 rows/tg) MXFP4 MoE W2 M=1: matches w13_m1 low register pressure & peak occupancy.
+// 1-row/sg (4 rows/tg) MXFP4 MoE W2 M=1: 0 B TG constant LUT -> zero init/barrier, max occupancy!
 // Grid: ((D + 3) / 4, 4, 1), Block: 128.
 kernel void k_hearth_moe_w2_mxfp4_soa_m1(
     constant HearthMoeW2M1Args& a [[buffer(0)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half2 sPair[256];
-  hearth_init_mxfp4_pair_lut(sPair, tid, 128u);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
   const int k_slot = int(tgid.y);
   const int row_i = int(tgid.x) * 4 + int(sg);
   if (row_i >= a.D) return;
@@ -1810,9 +1883,10 @@ kernel void k_hearth_moe_w2_mxfp4_soa_m1(
     const half2 xp1 = half2(xlo.y, xhi.y);
     const half2 xp2 = half2(xlo.z, xhi.z);
     const half2 xp3 = half2(xlo.w, xhi.w);
-    a0 = fma(sc0, hearth_dot_mxfp4x8_h2(sPair[v0 & 0xffu], sPair[(v0 >> 8u) & 0xffu],
-                                        sPair[(v0 >> 16u) & 0xffu], sPair[(v0 >> 24u) & 0xffu],
-                                        xp0, xp1, xp2, xp3), a0);
+    a0 = fma(sc0, hearth_dot_mxfp4x8_h2(
+        hearth_mxfp4_pair_const(v0 & 0xffu), hearth_mxfp4_pair_const((v0 >> 8u) & 0xffu),
+        hearth_mxfp4_pair_const((v0 >> 16u) & 0xffu), hearth_mxfp4_pair_const((v0 >> 24u) & 0xffu),
+        xp0, xp1, xp2, xp3), a0);
   }
   a0 = simd_sum(a0);
   if (lane == 0u) {

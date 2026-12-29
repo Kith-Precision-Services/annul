@@ -1048,6 +1048,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const GpuKernel* q8_gemv_m1_fast = nullptr;
     const GpuKernel* q8_gemv = nullptr;
     const GpuKernel* q8_iu8_wmma16 = nullptr;
+    const GpuKernel* q8_iu8_wmma64 = nullptr;
     const GpuKernel* q8_wmma16 = nullptr;
     const GpuKernel* q8_wmma32 = nullptr;
     const GpuKernel* q8_wmma = nullptr;
@@ -1178,6 +1179,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
            grab_opt("k_hearth_dyn_lora_up_add", k_.dyn_lora_up_add)
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
            && grab_opt("k_hearth_q8_0_iu8_wmma16_32n", k_.q8_iu8_wmma16)
+           && grab_opt("k_hearth_q8_0_iu8_wmma64", k_.q8_iu8_wmma64)
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
            && grab_opt("k_muse_q8_0_gemv_m1", k_.q8_gemv_m1_fast)
            && grab_opt("k_hearth_q8_0_wmma16", k_.q8_wmma16)
@@ -2031,6 +2033,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
 #else
     const bool use_wmma_unembed = (M_logit >= 17);
 #endif
+    const bool use_iu8_wmma64_qkv = (k_.q8_iu8_wmma64 != nullptr && use_wmma_dense && M >= 17);
+    const bool use_iu8_wmma64_unembed = (k_.q8_iu8_wmma64 != nullptr && use_wmma_unembed && M_logit >= 17);
+    const bool qkv_needs_q8 = (!use_wmma_dense || use_iu8_wmma64_qkv);
+    const bool qkv_needs_bf16 = (use_wmma_dense && !use_iu8_wmma64_qkv);
+    const bool unembed_needs_q8 = (!use_wmma_unembed || use_iu8_wmma64_unembed);
+    const bool unembed_needs_bf16 = (use_wmma_unembed && !use_iu8_wmma64_unembed);
     const int32_t loop_S = loop_active_ ? (loop_sidecar_.end - loop_sidecar_.start) : 0;
     const int32_t loop_R = loop_active_ ? loop_sidecar_.rank : 0;
     uint64_t prev_states_va = loop_active_ ? sc_va(sc_.loop_states_a_off) : 0ull;
@@ -2064,6 +2072,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
           });
         }
         return emit(k_.q8_gemv, (N_out + 3) / 4, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
+          return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
+                 kp.push_ptr(B, err) &&
+                 kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
+                 kp.push_ptr(sc_va(sc_.h_norm_q8_d_off), err) &&
+                 kp.push_ptr(Y, err) && kp.push<int32_t>(M, err) &&
+                 kp.push<int32_t>(N_out, err) && kp.push<int32_t>(D, err) && kp.push<int32_t>(0, err);
+        });
+      }
+      if (use_iu8_wmma64_qkv) {
+        return emit(k_.q8_iu8_wmma64, (N_out + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
           return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
                  kp.push_ptr(B, err) &&
                  kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
@@ -2194,10 +2212,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return kp.push_ptr(sc_va(sc_.loop_x_ctrl_off), err) &&
                    kp.push_ptr(dl.attn_norm, err) &&
                    kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
-                   kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                   kp.push_ptr(qkv_needs_bf16 ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
                    kp.push_ptr(0ull, err) &&
-                   kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
-                   kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
+                   kp.push_ptr(qkv_needs_q8 ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
+                   kp.push_ptr(qkv_needs_q8 ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
                    kp.push_ptr(0ull, err) &&
                    kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                    kp.push<float>(arch_.rms_eps, err);
@@ -2225,10 +2243,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
                 return kp.push_ptr(sc_va(sc_.h_off), err) &&
                        kp.push_ptr(dl.attn_norm, err) &&
                        kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
-                       kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                       kp.push_ptr(qkv_needs_bf16 ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
                        kp.push_ptr(0ull, err) &&
-                       kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
-                       kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
+                       kp.push_ptr(qkv_needs_q8 ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
+                       kp.push_ptr(qkv_needs_q8 ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
                        kp.push_ptr(0ull, err) &&
                        kp.push<int32_t>(M, err) &&
                        kp.push<int32_t>(D, err) &&
@@ -2332,7 +2350,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       // 2d. Decode / Ragged Verify Attention (4-wave cooperative single-dispatch + fused Q8_1!).
       if (M_decode > 0) {
         const int32_t n_splits = dl.is_swa ? 1 : glob_splits;
-        const bool emit_o_q8 = (!use_wmma_dense && !dl.o_is_f32);
+        const bool use_iu8_o = (k_.q8_iu8_wmma64 != nullptr && use_wmma_dense && M >= 17 && M_prefill == 0 && !dl.o_is_f32);
+        const bool emit_o_q8 = ((!use_wmma_dense || use_iu8_o) && !dl.o_is_f32);
         if (n_splits == 1) {
           if (!emit(k_.attn_dec_single, arch_.n_q_heads, M_decode, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(sc_va(sc_.q_off), err) &&
@@ -2536,21 +2555,36 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return false;
           }
         } else {
-          const bool use16 = (k_.q8_wmma16 != nullptr && M <= 16);
-          const bool use32 = (!use16 && k_.q8_wmma32 != nullptr && M <= 32);
-          const auto* kn = use16 ? k_.q8_wmma16 : (use32 ? k_.q8_wmma32 : k_.q8_wmma);
-          const uint32_t gy = use16 ? 1u
-                                    : (use32 ? static_cast<uint32_t>((M + 31) / 32)
-                                             : static_cast<uint32_t>((M + 63) / 64));
-          if (!emit(kn, (D + 63) / 64, gy, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
-                return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_d, err) &&
-                       kp.push<int32_t>(dl.o_d_row_stride, err) && kp.push_ptr(dl.o_b, err) &&
-                       kp.push_ptr(sc_va(sc_.attn_o_bf16_off), err) &&
-                       kp.push_ptr(sc_va(sc_.h_off), err) &&
-                       kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
-                       kp.push<int32_t>(Qdim, err) && kp.push<int32_t>(1, err);
-              })) {
-            return false;
+          const bool use_iu8_o = (k_.q8_iu8_wmma64 != nullptr && M >= 17 && M_prefill == 0);
+          if (use_iu8_o) {
+            if (!emit(k_.q8_iu8_wmma64, (D + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_d, err) &&
+                         kp.push<int32_t>(dl.o_d_row_stride, err) && kp.push_ptr(dl.o_b, err) &&
+                         kp.push_ptr(sc_va(sc_.attn_o_q8_qs_off), err) &&
+                         kp.push_ptr(sc_va(sc_.attn_o_q8_d_off), err) &&
+                         kp.push_ptr(sc_va(sc_.h_off), err) &&
+                         kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<int32_t>(Qdim, err) && kp.push<int32_t>(1, err);
+                })) {
+              return false;
+            }
+          } else {
+            const bool use16 = (k_.q8_wmma16 != nullptr && M <= 16);
+            const bool use32 = (!use16 && k_.q8_wmma32 != nullptr && M <= 32);
+            const auto* kn = use16 ? k_.q8_wmma16 : (use32 ? k_.q8_wmma32 : k_.q8_wmma);
+            const uint32_t gy = use16 ? 1u
+                                      : (use32 ? static_cast<uint32_t>((M + 31) / 32)
+                                               : static_cast<uint32_t>((M + 63) / 64));
+            if (!emit(kn, (D + 63) / 64, gy, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_d, err) &&
+                         kp.push<int32_t>(dl.o_d_row_stride, err) && kp.push_ptr(dl.o_b, err) &&
+                         kp.push_ptr(sc_va(sc_.attn_o_bf16_off), err) &&
+                         kp.push_ptr(sc_va(sc_.h_off), err) &&
+                         kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                         kp.push<int32_t>(Qdim, err) && kp.push<int32_t>(1, err);
+                })) {
+              return false;
+            }
           }
         }
       }
@@ -2771,9 +2805,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
                      kp.push_ptr(sc_va(sc_.h_off), err) &&
                      kp.push_ptr(next_dl.attn_norm, err) &&
                      kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
-                     kp.push_ptr(use_wmma_dense ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
-                     kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
-                     kp.push_ptr(!use_wmma_dense ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
+                     kp.push_ptr(qkv_needs_bf16 ? sc_va(sc_.h_norm_bf16_off) : 0ull, err) &&
+                     kp.push_ptr(qkv_needs_q8 ? sc_va(sc_.h_norm_q8_qs_off) : 0ull, err) &&
+                     kp.push_ptr(qkv_needs_q8 ? sc_va(sc_.h_norm_q8_d_off) : 0ull, err) &&
                      kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                      kp.push<float>(arch_.rms_eps, err);
             })) {
@@ -2786,9 +2820,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
                      kp.push_ptr(sc_va(sc_.h_off), err) &&
                      kp.push_ptr(dev_output_norm_, err) &&
                      kp.push_ptr(sc_va(sc_.logit_h_norm_off), err) &&
-                     kp.push_ptr(use_wmma_unembed ? sc_va(sc_.logit_h_norm_bf16_off) : 0ull, err) &&
-                     kp.push_ptr(!use_wmma_unembed ? sc_va(sc_.logit_h_norm_q8_qs_off) : 0ull, err) &&
-                     kp.push_ptr(!use_wmma_unembed ? sc_va(sc_.logit_h_norm_q8_d_off) : 0ull, err) &&
+                     kp.push_ptr(unembed_needs_bf16 ? sc_va(sc_.logit_h_norm_bf16_off) : 0ull, err) &&
+                     kp.push_ptr(unembed_needs_q8 ? sc_va(sc_.logit_h_norm_q8_qs_off) : 0ull, err) &&
+                     kp.push_ptr(unembed_needs_q8 ? sc_va(sc_.logit_h_norm_q8_d_off) : 0ull, err) &&
                      kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                      kp.push<float>(arch_.rms_eps, err);
             })) {
@@ -2843,10 +2877,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
               return kp.push_ptr(final_in_va, err) &&
                      kp.push_ptr(dev_output_norm_, err) &&
                      kp.push_ptr(sc_va(sc_.logit_h_norm_off), err) &&
-                     kp.push_ptr(use_wmma_unembed ? sc_va(sc_.logit_h_norm_bf16_off) : 0ull, err) &&
+                     kp.push_ptr(unembed_needs_bf16 ? sc_va(sc_.logit_h_norm_bf16_off) : 0ull, err) &&
                      kp.push_ptr(0ull, err) &&
-                     kp.push_ptr(!use_wmma_unembed ? sc_va(sc_.logit_h_norm_q8_qs_off) : 0ull, err) &&
-                     kp.push_ptr(!use_wmma_unembed ? sc_va(sc_.logit_h_norm_q8_d_off) : 0ull, err) &&
+                     kp.push_ptr(unembed_needs_q8 ? sc_va(sc_.logit_h_norm_q8_qs_off) : 0ull, err) &&
+                     kp.push_ptr(unembed_needs_q8 ? sc_va(sc_.logit_h_norm_q8_d_off) : 0ull, err) &&
                      kp.push_ptr(0ull, err) &&
                      kp.push<int32_t>(M_logit, err) && kp.push<int32_t>(D, err) &&
                      kp.push<float>(arch_.rms_eps, err);
@@ -2894,6 +2928,23 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return false;
           }
         } else if (!emit(k_.q8_gemv, (arch_.vocab_size + 3) / 4, 1, 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(dev_output_weight_, err) &&
+                           kp.push_ptr(dev_output_weight_d_, err) &&
+                           kp.push<int32_t>(dev_output_d_row_stride_, err) &&
+                           kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(sc_va(sc_.logit_h_norm_q8_qs_off), err) &&
+                           kp.push_ptr(sc_va(sc_.logit_h_norm_q8_d_off), err) &&
+                           kp.push_ptr(buf_va(logits_buf_), err) &&
+                           kp.push<int32_t>(M_logit, err) &&
+                           kp.push<int32_t>(arch_.vocab_size, err) &&
+                           kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(0, err);
+                  })) {
+          return false;
+        }
+      } else if (use_iu8_wmma64_unembed) {
+        if (!emit(k_.q8_iu8_wmma64, (arch_.vocab_size + 63) / 64, (M_logit + 63) / 64, 1, 128, 1, 1,
                   [&](GpuArgPacker& kp) {
                     return kp.push_ptr(dev_output_weight_, err) &&
                            kp.push_ptr(dev_output_weight_d_, err) &&

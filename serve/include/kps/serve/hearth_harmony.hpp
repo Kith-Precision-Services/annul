@@ -716,6 +716,12 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
         throw std::invalid_argument("reasoning_budget_tokens out of range");
       }
       req.reasoning_budget_tokens = static_cast<int32_t>(v);
+    } else if (fields.count("reasoning_budget") && trim_ws(fields.at("reasoning_budget")) != "null") {
+      const int64_t v = parse_int64(fields.at("reasoning_budget"), "reasoning_budget");
+      if (v < -1 || v > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument("reasoning_budget out of range");
+      }
+      req.reasoning_budget_tokens = static_cast<int32_t>(v);
     }
 
     if (fields.count("cache_prompt") && trim_ws(fields.at("cache_prompt")) != "null") {

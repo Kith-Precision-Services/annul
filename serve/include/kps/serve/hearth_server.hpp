@@ -70,7 +70,7 @@ struct HearthNgramDrafterConfig {
   int32_t max_n{12};
   int32_t draft_max{8};
   bool use_shared_map{true};
-  uint16_t shared_min_hits{2u};
+  uint16_t shared_min_hits{1u};
   std::size_t slot_table_entries{16384};    // must be power of 2
   std::size_t shared_table_entries{65536};  // must be power of 2
 };
@@ -96,6 +96,199 @@ struct HearthDraftVerifySummary {
   bool needs_rollback{false};
 };
 
+// Noise-resistant verbatim suffix-indexed token corpus bank (v5 retained-backing equivalent).
+// Stores contiguous published spans in a ring buffer indexed by key-only n-grams (k in {4,6,8,12})
+// keyed by (hash, n, next_token) in 4-way sets so stochastic variants coexist and majority wins,
+// with exact token-by-token suffix verification and O(1) verbatim slice extraction.
+class HearthCorpusNgramBank {
+ public:
+  static constexpr std::size_t kCorpusCap = 262144;  // 1u << 18 (~2 MiB total with seq_id_)
+  static constexpr std::size_t kCorpusMask = kCorpusCap - 1;
+  static constexpr std::size_t kIndexCap = 262144;   // 1u << 18 (4-way associative sets)
+  static constexpr std::size_t kIndexMask = kIndexCap - 1;
+
+  HearthCorpusNgramBank()
+      : corpus_(kCorpusCap, -1), seq_id_(kCorpusCap, 0u), index_(kIndexCap) {}
+
+  void clear() noexcept {
+    total_written_ = 0;
+    next_seq_id_ = 0;
+    if (++generation_ == 0) {
+      for (auto& e : index_) e.generation = 0;
+      generation_ = 1;
+    }
+  }
+
+  void publish_span(std::span<const int32_t> span, std::size_t index_from = 0) noexcept {
+    if (span.size() < 5u) return;
+    if (++next_seq_id_ == 0u) next_seq_id_ = 1u;
+    const uint32_t sid = next_seq_id_;
+    const uint64_t base_abs = total_written_;
+    for (std::size_t i = 0; i < span.size(); ++i) {
+      const std::size_t slot = static_cast<std::size_t>((base_abs + i) & kCorpusMask);
+      corpus_[slot] = span[i];
+      seq_id_[slot] = sid;
+    }
+    total_written_ += span.size();
+
+    const std::size_t begin = std::max<std::size_t>(4u, index_from);
+    for (std::size_t pos = begin; pos < span.size(); ++pos) {
+      const int32_t next_tok = span[pos];
+      const uint64_t abs_pos = base_abs + pos;
+      uint64_t h = kHashBasis;
+      const std::size_t max_k = std::min<std::size_t>(12u, pos);
+      for (std::size_t k = 1; k <= max_k; ++k) {
+        h = hash_step(h, span[pos - k], static_cast<int32_t>(k));
+        if (k == 4u || k == 6u || k == 8u || k == 12u) {
+          insert(h, static_cast<uint8_t>(k), abs_pos, sid, next_tok);
+        }
+      }
+    }
+  }
+
+  // Exact verbatim slice lookup: probes k = 12, 8, 6, 4 and returns the highest-hit verified match.
+  // Requires hits >= min_hits_long (default 1) for k >= 6 and hits >= 2 for k == 4.
+  int32_t propose_slice(std::span<const int32_t> history,
+                        int32_t cap,
+                        int32_t vocab_size,
+                        uint16_t min_hits_long,
+                        std::vector<int32_t>& out_drafts,
+                        const std::function<bool(int32_t)>& is_stop_token = {}) const {
+    out_drafts.clear();
+    if (cap <= 0 || history.size() < 4u || total_written_ < 5u) return 0;
+
+    std::array<uint64_t, 4> hashes{};
+    constexpr std::array<std::size_t, 4> kLens{4u, 6u, 8u, 12u};
+    const std::size_t max_k = std::min<std::size_t>(12u, history.size());
+    uint64_t h = kHashBasis;
+    for (std::size_t k = 1; k <= max_k; ++k) {
+      h = hash_step(h, history[history.size() - k], static_cast<int32_t>(k));
+      if (k == 4u) hashes[0] = h;
+      else if (k == 6u) hashes[1] = h;
+      else if (k == 8u) hashes[2] = h;
+      else if (k == 12u) hashes[3] = h;
+    }
+
+    for (int li = 3; li >= 0; --li) {
+      const std::size_t k = kLens[static_cast<std::size_t>(li)];
+      if (history.size() < k) continue;
+      const uint16_t need_hits = (k >= 6u) ? std::max<uint16_t>(1u, min_hits_long) : 2u;
+      const uint64_t kh = hashes[static_cast<std::size_t>(li)];
+      const std::size_t base = static_cast<std::size_t>(kh) & kIndexMask;
+
+      uint64_t best_abs = 0;
+      uint32_t best_sid = 0;
+      uint16_t best_hits = 0;
+      bool found = false;
+
+      for (std::size_t p = 0; p < 4u; ++p) {
+        const auto& e = index_[(base + p) & kIndexMask];
+        if (e.generation != generation_ || e.hash != kh || e.n != static_cast<uint8_t>(k)) continue;
+        if (e.hits < need_hits) continue;
+        if (!is_live_match(e.abs_pos, e.seq_id, k, history)) continue;
+        if (!found || e.hits > best_hits || (e.hits == best_hits && e.abs_pos > best_abs)) {
+          best_abs = e.abs_pos;
+          best_sid = e.seq_id;
+          best_hits = e.hits;
+          found = true;
+        }
+      }
+
+      if (found) {
+        for (int32_t s = 0; s < cap; ++s) {
+          const uint64_t ap = best_abs + static_cast<uint64_t>(s);
+          if (ap >= total_written_ || ap + kCorpusCap <= total_written_) break;
+          const std::size_t idx = static_cast<std::size_t>(ap & kCorpusMask);
+          if (seq_id_[idx] != best_sid) break;
+          const int32_t tok = corpus_[idx];
+          if (tok < 0 || tok >= vocab_size) break;
+          out_drafts.push_back(tok);
+          if (is_stop_token && is_stop_token(tok)) break;
+        }
+        if (!out_drafts.empty()) return static_cast<int32_t>(k);
+      }
+    }
+    return 0;
+  }
+
+ private:
+  struct IndexEntry {
+    uint64_t hash{0};
+    uint64_t abs_pos{0};
+    int32_t next_tok{0};
+    uint32_t seq_id{0};
+    uint32_t generation{0};
+    uint16_t hits{0};
+    uint8_t n{0};
+  };
+
+  static constexpr uint64_t kHashBasis = 0xcbf29ce484222325ULL;
+  static uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  }
+  static uint64_t hash_step(uint64_t h, int32_t tok, int32_t dist) noexcept {
+    const uint64_t mixed = splitmix64(
+        static_cast<uint64_t>(static_cast<uint32_t>(tok)) ^
+        (static_cast<uint64_t>(static_cast<uint32_t>(dist)) * 0x9e3779b97f4a7c15ULL));
+    return splitmix64(h ^ mixed);
+  }
+
+  [[nodiscard]] bool is_live_match(uint64_t abs_pos,
+                                   uint32_t sid,
+                                   std::size_t k,
+                                   std::span<const int32_t> history) const noexcept {
+    if (abs_pos < k || abs_pos >= total_written_) return false;
+    if ((abs_pos - k) + kCorpusCap <= total_written_) return false;
+    if (seq_id_[static_cast<std::size_t>(abs_pos & kCorpusMask)] != sid) return false;
+    const std::size_t h_sz = history.size();
+    for (std::size_t j = 1; j <= k; ++j) {
+      const std::size_t idx = static_cast<std::size_t>((abs_pos - j) & kCorpusMask);
+      if (seq_id_[idx] != sid || corpus_[idx] != history[h_sz - j]) return false;
+    }
+    return true;
+  }
+
+  void insert(uint64_t kh, uint8_t n, uint64_t abs_pos, uint32_t sid, int32_t next_tok) noexcept {
+    const std::size_t base = static_cast<std::size_t>(kh) & kIndexMask;
+    std::size_t victim = base;
+    uint16_t min_hits = 65535u;
+    bool victim_is_stale = false;
+    for (std::size_t p = 0; p < 4u; ++p) {
+      const std::size_t idx = (base + p) & kIndexMask;
+      auto& e = index_[idx];
+      if (e.generation == generation_ && e.hash == kh && e.n == n && e.next_tok == next_tok) {
+        if (e.hits < 65535u) ++e.hits;
+        e.abs_pos = abs_pos;
+        e.seq_id = sid;
+        return;
+      }
+      if (e.generation != generation_) {
+        e = IndexEntry{kh, abs_pos, next_tok, sid, generation_, 1u, n};
+        return;
+      }
+      const bool stale = (e.abs_pos + kCorpusCap <= total_written_);
+      if (stale && !victim_is_stale) {
+        victim = idx;
+        victim_is_stale = true;
+      } else if (!victim_is_stale && e.hits < min_hits) {
+        min_hits = e.hits;
+        victim = idx;
+      }
+    }
+    index_[victim] = IndexEntry{kh, abs_pos, next_tok, sid, generation_, 1u, n};
+  }
+
+  std::vector<int32_t> corpus_;
+  std::vector<uint32_t> seq_id_;
+  std::vector<IndexEntry> index_;
+  uint64_t total_written_{0};
+  uint32_t next_seq_id_{0};
+  uint32_t generation_{1};
+};
+
 // Fixed-size O(1) generation-stamped direct-mapped n-gram continuation table (defined once in cpu_draft_stack.hpp).
 using HearthNgramTable = kps::serve::SlotNgramTable;
 
@@ -108,6 +301,12 @@ class HearthNgramMapDrafter {
   [[nodiscard]] const HearthNgramDrafterConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] bool enabled() const noexcept {
     return cfg_.mode == HearthSpeculativeMode::NgramMapK && cfg_.draft_max > 0;
+  }
+
+  // Publish a contiguous token span into the noise-resistant shared corpus bank.
+  void publish_shared_span(std::span<const int32_t> span, std::size_t index_from = 0) noexcept {
+    if (!enabled() || !cfg_.use_shared_map) return;
+    shared_corpus_.publish_span(span, index_from);
   }
 
   // Index the transition history[pos - n .. pos - 1] -> history[pos] for all
@@ -169,8 +368,16 @@ class HearthNgramMapDrafter {
         kps::keel::kHearthMaxVerifyRowsPerOwner - 1);
     if (cap <= 0) return;
 
-    // Copy tail of history into a small stack scratch buffer so chained
-    // proposals require zero heap allocations.
+    // 1. Exact verbatim slice lookup in the noise-resistant shared corpus bank (zero chain drift!).
+    std::vector<int32_t> corpus_drafts;
+    int32_t corpus_k = 0;
+    if (cfg_.use_shared_map) {
+      corpus_drafts.reserve(static_cast<std::size_t>(cap));
+      corpus_k = shared_corpus_.propose_slice(
+          history, cap, vocab_size, cfg_.shared_min_hits, corpus_drafts, is_stop_token);
+    }
+
+    // 2. Per-slot rolling n-gram lookup (for in-prompt self-copy & private cache_prompt=false calls).
     constexpr std::size_t kMaxScratch = 64;
     std::array<int32_t, kMaxScratch> scratch{};
     const std::size_t tail_len =
@@ -179,6 +386,8 @@ class HearthNgramMapDrafter {
       scratch[i] = history[history.size() - tail_len + i];
     }
     std::size_t cur_len = tail_len;
+    int32_t local_first_k = 0;
+    bool local_first_is_slot = false;
 
     for (int32_t step = 0; step < cap; ++step) {
       const int32_t max_k = static_cast<int32_t>(
@@ -197,7 +406,7 @@ class HearthNgramMapDrafter {
           best_tok = cand;
           best_k_slot = k;
         } else if (cfg_.use_shared_map &&
-                   shared_table_.get(h, static_cast<uint8_t>(k), cand, cfg_.shared_min_hits)) {
+                   shared_table_.get(h, static_cast<uint8_t>(k), cand, std::max<uint16_t>(2u, cfg_.shared_min_hits))) {
           shared_tok = cand;
           best_k_shared = k;
         }
@@ -217,8 +426,8 @@ class HearthNgramMapDrafter {
       }
       if (chosen < 0 || chosen >= vocab_size) break;
       if (step == 0) {
-        if (out_first_match_k) *out_first_match_k = chosen_k;
-        if (out_first_match_local) *out_first_match_local = chosen_local;
+        local_first_k = chosen_k;
+        local_first_is_slot = chosen_local;
       }
 
       out_drafts.push_back(chosen);
@@ -229,6 +438,19 @@ class HearthNgramMapDrafter {
         std::move(scratch.begin() + 1, scratch.end(), scratch.begin());
         scratch[kMaxScratch - 1] = chosen;
       }
+    }
+
+    // Prefer verified verbatim corpus slice whenever its match length >= local match (or local was shorter/empty).
+    if (corpus_k > 0 && !corpus_drafts.empty() &&
+        (corpus_k > local_first_k ||
+         (corpus_k == local_first_k && corpus_drafts.size() >= out_drafts.size()) ||
+         (!local_first_is_slot && corpus_k >= 4))) {
+      out_drafts = std::move(corpus_drafts);
+      if (out_first_match_k) *out_first_match_k = corpus_k;
+      if (out_first_match_local) *out_first_match_local = false;
+    } else if (!out_drafts.empty()) {
+      if (out_first_match_k) *out_first_match_k = local_first_k;
+      if (out_first_match_local) *out_first_match_local = local_first_is_slot;
     }
   }
 
@@ -261,26 +483,29 @@ class HearthNgramMapDrafter {
 
     for (int32_t j = 0; j < n_draft; ++j) {
       const uint32_t draft_tok = static_cast<uint32_t>(draft_tokens[static_cast<std::size_t>(j)]);
-      kps::keel::VellumVerifyResult vr{};
+      uint32_t target_id = 0;
       if (fast_gpu_greedy) {
-        const uint32_t target_id = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(j)]);
-        if (sampler.is_token_allowed_by_constraint(target_id)) {
-          vr = kps::keel::VellumVerifyResult{target_id, target_id == draft_tok};
+        const uint32_t cand = static_cast<uint32_t>(gpu_argmax_ids[static_cast<std::size_t>(j)]);
+        if (sampler.is_token_allowed_by_constraint(cand)) {
+          target_id = cand;
         } else {
           const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
-          verify_point_q_[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
-          vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, verify_point_q_);
+          target_id = sampler.sample_logits(row, static_cast<std::size_t>(vocab_size));
         }
       } else {
+        // Exact coupled point-mass (q(d)=1) speculative verification:
+        // P(sample(p)==d) = p(d) and P(sample(p)=x | sample(p)!=d) = p(x)/(1-p(d)),
+        // mathematically identical to Leviathan rejection sampling with q={d:1.0} while
+        // consuming exactly 1 RNG draw/token (100% seed-invariant, zero residual alloc).
         const float* row = logits_span.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(vocab_size);
-        verify_point_q_[0] = kps::keel::VellumProposalEntry{draft_tok, 1.0f};
-        vr = sampler.verify_draft(row, static_cast<std::size_t>(vocab_size), draft_tok, verify_point_q_);
+        target_id = sampler.sample_logits(row, static_cast<std::size_t>(vocab_size));
       }
-      const int32_t tok = static_cast<int32_t>(vr.token);
-      (void)sampler.accept(vr.token, /*apply_constraints=*/true);
+      const bool accepted = (target_id == draft_tok);
+      const int32_t tok = static_cast<int32_t>(target_id);
+      (void)sampler.accept(target_id, /*apply_constraints=*/true);
       res.emitted_tokens.push_back(tok);
 
-      if (vr.accepted) {
+      if (accepted) {
         ++res.n_draft_accepted;
         const bool keep_going = on_token_accepted(tok);
         if (!keep_going) {
@@ -330,7 +555,10 @@ class HearthNgramMapDrafter {
     return res;
   }
 
-  void clear_shared() noexcept { shared_table_.clear(); }
+  void clear_shared() noexcept {
+    shared_table_.clear();
+    shared_corpus_.clear();
+  }
 
   [[nodiscard]] HearthNgramStats stats() const noexcept {
     return HearthNgramStats{
@@ -369,6 +597,7 @@ class HearthNgramMapDrafter {
 
   HearthNgramDrafterConfig cfg_;
   HearthNgramTable shared_table_;
+  HearthCorpusNgramBank shared_corpus_;
   std::vector<kps::keel::VellumProposalEntry> verify_point_q_;
   std::atomic<uint64_t> total_proposed_{0};
   std::atomic<uint64_t> total_accepted_{0};
@@ -1074,6 +1303,7 @@ class HearthServer {
     int32_t draft_hit_streak{0};
     int32_t draft_miss_streak{0};
     int32_t draft_cooldown{0};
+    std::size_t shared_pub_pos{0};
     std::chrono::steady_clock::time_point t_start{};
     std::chrono::steady_clock::time_point t_prefill_done{};
     std::chrono::steady_clock::time_point last_used_at{};
@@ -1373,6 +1603,9 @@ class HearthServer {
       if (tok_channel && tok_message && tok_end && tok_start &&
           !ids_analysis.empty() && !ids_assistant.empty() && !ids_final.empty()) {
         p.reasoning_budget_tokens = req.reasoning_budget_tokens;
+        if (req.reasoning_budget_tokens == 0) {
+          p.reasoning_single_use = false;
+        }
         p.reasoning_start_tokens.push_back(*tok_channel);
         for (auto id : ids_analysis) p.reasoning_start_tokens.push_back(static_cast<uint32_t>(id));
         p.reasoning_start_tokens.push_back(*tok_message);
@@ -1441,6 +1674,10 @@ class HearthServer {
     // Preserve prior turn n-grams on warm same-scope return; only index new prompt suffix.
     if (prefix_match == 0) s.local_ngram.clear();
     drafter_.index_range(s.local_ngram, s.history, static_cast<std::size_t>(prefix_match), s.task->req.cache_prompt);
+    if (s.task->req.cache_prompt) {
+      drafter_.publish_shared_span(s.history, 0u);
+    }
+    s.shared_pub_pos = s.history.size();
     s.draft_proposed = 0;
     s.draft_accepted = 0;
     s.draft_hit_streak = 0;
@@ -1493,10 +1730,16 @@ class HearthServer {
     if (!piece.empty()) {
       s.parser.feed(piece);
     }
-    // Index generated tokens into n-gram tables only outside Harmony analysis so
-    // transient reasoning paraphrases never trigger false-positive drafts in final.
+    // Publish contiguous spans into shared_corpus_ (exact 12-gram verified inside analysis,
+    // 6-gram verified outside) only when cache_prompt is allowed; keep local_ngram final-only.
     if (!s.parser.in_analysis()) {
       drafter_.index_position(s.local_ngram, s.history, new_pos, s.task->req.cache_prompt);
+    }
+    if (s.task->req.cache_prompt && s.history.size() >= s.shared_pub_pos + 32u) {
+      const std::size_t start = (s.shared_pub_pos > 12u) ? (s.shared_pub_pos - 12u) : 0u;
+      const std::span<const int32_t> chunk(s.history.data() + start, s.history.size() - start);
+      drafter_.publish_shared_span(chunk, s.shared_pub_pos - start);
+      s.shared_pub_pos = s.history.size();
     }
     if (!was_final && s.parser.in_final()) {
       // Entering final channel after cold analysis: immediately unlock speculative drafting.
@@ -1559,6 +1802,14 @@ class HearthServer {
         std::chrono::duration<double, std::milli>(s.t_prefill_done - s.t_start).count();
     const double predicted_ms =
         std::chrono::duration<double, std::milli>(now - s.t_prefill_done).count();
+
+    // Flush final generated tail into the shared corpus bank (only if cache_prompt allowed).
+    if (s.task && s.task->req.cache_prompt && s.history.size() > s.shared_pub_pos) {
+      const std::size_t start = (s.shared_pub_pos > 12u) ? (s.shared_pub_pos - 12u) : 0u;
+      const std::span<const int32_t> tail(s.history.data() + start, s.history.size() - start);
+      drafter_.publish_shared_span(tail, s.shared_pub_pos - start);
+      s.shared_pub_pos = s.history.size();
+    }
 
     auto task = std::move(s.task);
     task->content = s.parser.content();
@@ -1832,18 +2083,21 @@ class HearthServer {
         const int32_t rem_ctx = cfg_.max_ctx_per_slot - s.kv_len - 1;
         const int32_t conc_draft_cap =
             (active_decode_lanes <= 2) ? std::min<int32_t>(cfg_.draft_max, 15)
-            : (active_decode_lanes <= 8) ? std::min<int32_t>(cfg_.draft_max, 8)
-                                         : cfg_.draft_max;
+            : (active_decode_lanes <= 8) ? std::min<int32_t>(cfg_.draft_max, 12)
+            : (s.draft_hit_streak >= 2) ? std::min<int32_t>(cfg_.draft_max, 24)
+            : (s.draft_hit_streak >= 1) ? std::min<int32_t>(cfg_.draft_max, 16)
+                                        : std::min<int32_t>(cfg_.draft_max, 10);
         int32_t max_draft_now = std::min<int32_t>(
             conc_draft_cap,
             std::min<int32_t>(std::max<int32_t>(0, rem_gen - 1), std::max<int32_t>(0, rem_ctx)));
 
         // Universal MoE speculative cost guard across ALL concurrencies (C=1..28):
-        //   - Concurrency-adaptive cap: C<=2 caps at 15 (M<=16 fast GEMV sweet spot),
-        //     C=3..8 caps at 8, C>=9 unlocks full draft_max (up to 31) on flat WMMA32.
+        //   - Concurrency-adaptive cap: C<=2 caps at 15 (M<=16 WMMA16 sweet spot),
+        //     C=3..8 caps at 12, C>=9 probes 16 and ramps to 24 on active hit_streak.
         //   - Inside Harmony <|channel|>analysis, skip speculative drafting unless >=10-tok match.
-        //   - At C<=8 outside analysis, require local k>=6 (initial 8-tok probe -> full cap on hit)
-        //     or active hit_streak with k>=4 so cold prose stays at pure M=1 / C=6 speed.
+        //   - Outside analysis, accept verified k>=6 matches from EITHER local or shared corpus bank,
+        //     or k>=4 during an active warm hit_streak so cold prose stays pure AR while warm returns
+        //     and concurrent cohorts immediately hit high-precision verbatim slices.
         if (drafter_.enabled() && !forced_active && max_draft_now > 0) {
           int32_t first_match_k = 0;
           bool first_match_local = false;
@@ -1858,16 +2112,6 @@ class HearthServer {
               &first_match_local);
           if (s.parser.in_analysis()) {
             if (first_match_k >= 10) {
-              s.draft_cooldown = 0;
-              s.draft_miss_streak = 0;
-            } else {
-              if (s.draft_cooldown > 0) --s.draft_cooldown;
-              s.draft_buf.clear();
-            }
-          } else if (active_decode_lanes <= 8) {
-            if (s.draft_hit_streak > 0 && first_match_k >= 4) {
-              // Active warm streak: keep full conc_draft_cap!
-            } else if (first_match_local && first_match_k >= 6) {
               s.draft_cooldown = 0;
               s.draft_miss_streak = 0;
             } else {
@@ -1955,9 +2199,16 @@ class HearthServer {
           s.task->push_sse(sse_chunk(*s.task, "{\"role\":\"assistant\"}", "null"));
         }
       }
+      static const bool step_trace = []() {
+        const char* v = std::getenv("ANNUL_HEARTH_STEP_TRACE");
+        return v != nullptr && v[0] == '1';
+      }();
+      const auto t_fwd0 = step_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       kps::keel::HearthForwardOutput out{};
       std::string err;
       const bool fwd_ok = backend_.forward_mixed_frame(frame, out, err);
+      const auto t_fwd1 = step_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      int32_t trace_emitted = 0, trace_prop = 0, trace_acc = 0;
       const std::size_t expected_floats =
           static_cast<std::size_t>(frame.total_logit_rows()) * static_cast<std::size_t>(vocab_size);
       if (!fwd_ok || out.logits.size() < expected_floats) {
@@ -2016,6 +2267,9 @@ class HearthServer {
 
         s.draft_proposed += static_cast<uint64_t>(summary.n_draft_proposed);
         s.draft_accepted += static_cast<uint64_t>(summary.n_draft_accepted);
+        trace_emitted += static_cast<int32_t>(summary.emitted_tokens.size());
+        trace_prop += summary.n_draft_proposed;
+        trace_acc += summary.n_draft_accepted;
         if (summary.n_draft_proposed > 0) {
           const bool profitable =
               (active_decode_lanes >= 9) ? (summary.n_draft_accepted >= 1)
@@ -2052,6 +2306,14 @@ class HearthServer {
       }
 
       // 7. Process prefill owners in frame order.
+      if (step_trace && frame.decode_owners > 0) {
+        const auto t_ver1 = std::chrono::steady_clock::now();
+        const double fwd_ms = std::chrono::duration<double, std::milli>(t_fwd1 - t_fwd0).count();
+        const double ver_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_fwd1).count();
+        std::fprintf(stderr, "[hearth-step] dec_lanes=%d M_dec=%d M_pf=%d fwd=%.1fms ver=%.1fms emit=%d acc=%d/%d\n",
+                     frame.decode_owners, frame.total_decode_rows(), frame.total_prefill_rows(),
+                     fwd_ms, ver_ms, trace_emitted, trace_acc, trace_prop);
+      }
       for (int32_t i = 0; i < frame.prefill_owners; ++i) {
         auto& s = *prefill_slots[static_cast<std::size_t>(i)];
         const auto& span = frame.prefill[static_cast<std::size_t>(i)];
