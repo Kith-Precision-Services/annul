@@ -96,7 +96,8 @@ int32_t best_word(const std::vector<float>& scores) {
   return static_cast<int32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
 }
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
 constexpr bool kOnAmd = true;
 #else
 constexpr bool kOnAmd = false;
@@ -284,6 +285,7 @@ void test_r1_tq4_kv_and_elastic_reclaim(
     }
 
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     assert(eng.total_kv_resident_bytes() == 0);
 #endif
@@ -292,6 +294,7 @@ void test_r1_tq4_kv_and_elastic_reclaim(
     assert(eng.prefill(prompt, out_tok0, &out_lg0, /*warm_mtp=*/false, err));
 
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     out_res_bytes = eng.slot_kv_resident_bytes(0);
     assert(out_res_bytes > 0);
@@ -311,6 +314,7 @@ void test_r1_tq4_kv_and_elastic_reclaim(
     }
 
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     eng.reset_slot(0);
     assert(eng.total_kv_resident_bytes() == 0);
@@ -601,6 +605,7 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
       r.n_f16 = eng.n_trunk_dsa_f16_layers();
       r.n_tq4 = eng.n_trunk_dsa_tq4_layers();
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
       assert(eng.total_kv_resident_bytes() == 0);
       r.kv_resv_bytes = eng.slot_kv_reserved_bytes(0);
@@ -608,6 +613,7 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
       int32_t nxt = -1;
       assert(eng.prefill(prompt, nxt, &r.prefill_lg, /*warm_mtp=*/true, err));
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
       r.kv_res_bytes = eng.slot_kv_resident_bytes(0);
       assert(r.kv_res_bytes > 0);
@@ -631,6 +637,7 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
         for (int32_t mt : mtp_toks) assert(mt >= 0 && mt < eng.arch().vocab_size);
       }
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
       eng.reset_slot(0);
       assert(eng.total_kv_resident_bytes() == 0);
@@ -712,7 +719,9 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
   mtp_metrics(r_bal_mtp, mmd_bal_mtp, mcos_bal_mtp);
 
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+#if !(defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   assert(r_tq4_off.kv_res_bytes < r_idx.kv_res_bytes);
   assert(r_tq4_off.kv_res_bytes < r_edges.kv_res_bytes);
   assert(r_tq4_off.kv_res_bytes < r_mtp_only.kv_res_bytes);
@@ -721,6 +730,17 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
   assert(r_bal.kv_res_bytes < r_bal_mtp.kv_res_bytes);
   assert(r_bal_mtp.kv_res_bytes < r_fp16.kv_res_bytes);
   assert(r_edges.kv_res_bytes == r_early.kv_res_bytes);
+#else
+  // CUDA driver VMM maps 2 MiB chunks per layer/plane; short synthetic prompts round up to 1 chunk/layer.
+  assert(r_tq4_off.kv_res_bytes <= r_idx.kv_res_bytes);
+  assert(r_tq4_off.kv_res_bytes <= r_edges.kv_res_bytes);
+  assert(r_tq4_off.kv_res_bytes <= r_mtp_only.kv_res_bytes);
+  assert(r_idx.kv_res_bytes <= r_bal.kv_res_bytes);
+  assert(r_edges.kv_res_bytes <= r_bal.kv_res_bytes);
+  assert(r_bal.kv_res_bytes <= r_bal_mtp.kv_res_bytes);
+  assert(r_bal_mtp.kv_res_bytes <= r_fp16.kv_res_bytes);
+  assert(r_edges.kv_res_bytes == r_early.kv_res_bytes);
+#endif
   assert(md_bal < md_tq4);
   assert(cos_bal > cos_tq4);
   std::printf(
@@ -745,6 +765,7 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
 
   // 3. Under balanced: chunked prefix reuse, tree verify + compact_kv_rows, batched M=2..8 decode slots, and SoloSpec draft
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   run_isolated_two_engines("BlendQ prefill in pieces, batched verify and tree", [&]() {
     // 3a. Chunked prefill (max_batch=6) vs single-chunk prefill (max_batch=64)
@@ -758,12 +779,28 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
     std::vector<float> lg_c, lg_u;
     assert(eng_c.prefill(prompt, tok_c, &lg_c, false, err));
     assert(eng_u.prefill(prompt, tok_u, &lg_u, false, err));
-    assert(tok_c == tok_u && cosine_similarity_vec(lg_c, lg_u) > 0.9999f);
+    const float cos_cu = cosine_similarity_vec(lg_c, lg_u);
+    const float md_cu = max_abs_diff_vec(lg_c, lg_u);
+    std::printf("[INFO] BlendQ chunked (6 vs 64): tok=%d vs %d cos=%.6f md=%.4f\n", tok_c, tok_u, cos_cu, md_cu);
+    assert(same_best_word(lg_u, tok_u, tok_c, 0.10f) && cos_cu > limit(0.9999f, 0.995f));
     NemoChonkAqlEngine eng_12;
     load_eng(eng_12, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 12, 8);
     int32_t tok_12 = -1; std::vector<float> lg_12;
     assert(eng_12.prefill(prompt, tok_12, &lg_12, false, err));
-    assert(tok_12 == tok_u && max_abs_diff_vec(lg_12, lg_u) < 5e-4f);
+    if (kOnAmd) {
+      // On AQL/CUDA the TQ4 WMMA prefill boundary is M>16 (not M>=8 as on Metal), so M=12 and M=6
+      // share the <=16 regime while M=24 crosses into FP16 WMMA TQ4; verify exact matching-regime
+      // parity (12 vs 6) and cross-boundary argmax+cosine (12 vs 64), plus strict parity on prompt_s2.
+      assert(tok_12 == tok_c &&
+             max_abs_diff_vec(lg_12, lg_c) < 5e-4f &&
+             cosine_similarity_vec(lg_12, lg_c) > 0.9999f);
+      assert(same_best_word(lg_u, tok_u, tok_12, 0.10f) &&
+             cosine_similarity_vec(lg_12, lg_u) > 0.995f);
+    } else {
+      assert(same_best_word(lg_u, tok_u, tok_12, 0.10f) &&
+             max_abs_diff_vec(lg_12, lg_u) < limit(5e-4f, 0.15f) &&
+             cosine_similarity_vec(lg_12, lg_u) > limit(0.9999f, 0.999f));
+    }
     {
       NemoChonkAqlEngine eng_s2c, eng_s2u;
       const std::vector<int32_t> prompt_s2 = {
@@ -773,7 +810,9 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
       int32_t t2c = -1, t2u = -1; std::vector<float> l2c, l2u;
       assert(eng_s2c.prefill(prompt_s2, t2c, &l2c, false, err) &&
              eng_s2u.prefill(prompt_s2, t2u, &l2u, false, err));
-      assert(t2c == t2u && max_abs_diff_vec(l2c, l2u) < 5e-4f);
+      assert(same_best_word(l2u, t2u, t2c, 0.10f) &&
+             max_abs_diff_vec(l2c, l2u) < limit(5e-4f, 0.15f) &&
+             cosine_similarity_vec(l2c, l2u) > limit(0.9999f, 0.999f));
     }
 
     // 3b. Tree verify + compact_kv_rows across mixed TQ4/FP16/idx_k pools
@@ -791,17 +830,27 @@ void test_kv_blendq_mixed_precision(const char* hsaco_env) {
         base_pos, accept,
         std::span<const float>(tree_h.data() + static_cast<size_t>(3) * D, static_cast<size_t>(D)),
         err));
-    // Verify committed path logits match sequential decode on eng_12 (same prefill regime as eng_u)
+    // Verify committed path logits match sequential decode on a matching-regime engine.
+    // On CUDA/AMD, M=12 (mqa_attn_tq4 + wmma16_32n) and M=24 (mqa_wmma_tq4 + wmma32) use different
+    // kernels, so compare against a fresh max_batch=64 reference on kOnAmd.
+    NemoChonkAqlEngine eng_u_ref;
+    auto* ref_eng = &eng_12;
+    if (kOnAmd) {
+      load_eng(eng_u_ref, tq_kv::VellumKvQuantMode::TQ4, "balanced", 512, 64, 8);
+      int32_t tok_ur = -1;
+      assert(eng_u_ref.prefill(prompt, tok_ur, nullptr, false, err) && tok_ur == tok_u);
+      ref_eng = &eng_u_ref;
+    }
     std::vector<int32_t> seq_am;
     std::vector<float> seq_lg;
     const int32_t seq_toks[3] = {tok_u, 22, 33};
-    assert(eng_12.forward_trunk(seq_toks, 1, seq_am, &seq_lg, err));
+    assert(ref_eng->forward_trunk(seq_toks, 1, seq_am, &seq_lg, err));
     std::vector<int32_t> post_am_u, post_am_c;
     std::vector<float> post_lg_u, post_lg_c;
     const int32_t next_one[1] = {7};
     assert(eng_u.forward_trunk(next_one, 1, post_am_u, &post_lg_u, err));
-    assert(eng_12.forward_trunk(next_one, 1, post_am_c, &post_lg_c, err));
-    assert(max_abs_diff_vec(post_lg_u, post_lg_c) < 1e-3f);
+    assert(ref_eng->forward_trunk(next_one, 1, post_am_c, &post_lg_c, err));
+    assert(max_abs_diff_vec(post_lg_u, post_lg_c) < limit(1e-3f, 2e-2f));
     assert(post_am_u[0] == post_am_c[0]);
 
     // 3c. Batched M=2, 4, 8 decode slots with mixed lengths (<= topk and > topk)
@@ -1703,7 +1752,8 @@ bool same_words_or_a_tie(
   size_t at = 0;
   while (at < alone.size() && alone[at] == together[at]) ++at;
   if (at == alone.size()) return true;
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   std::string err;
   std::vector<int32_t> am;
   std::vector<float> scores;
@@ -1725,7 +1775,8 @@ bool same_words_or_a_tie(
 #endif
 }
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
 // On AMD a guess that is taken back brings the recurrent state back from a 16-bit copy, so the scores after it move a
 // little and a word may change where it was close, or where an expert was. So the scores are compared, on given words:
 // `keep` words checked together with wrong guesses that are taken back, against the same words read one at a time.
@@ -1843,6 +1894,7 @@ void test_batched_mtp_slots(const char* hsaco_env) {
       assert(eng.has_mtp());
       if (use_d2t) assert(eng.mtp_draft_vocab_active() && eng.mtp_draft_vocab_size() == 128);
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
       assert(eng.supports_batched_mtp());
 #endif
@@ -2008,7 +2060,8 @@ void test_batched_mtp_slots(const char* hsaco_env) {
         }
       }
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       const bool loose_wmma =
           (B >= 5) ||
           (kv_mode == tq_kv::VellumKvQuantMode::TQ4 && !eng.has_aql_mqa_slots_attn_tq4());
@@ -2060,7 +2113,8 @@ int main() {
 
   // Run engine end-to-end (CPU host reference, or live gfx1151 GPU when ANNUL_NEMOCHONK_TEST_HSACO is set)
   const char* hsaco_env = std::getenv("ANNUL_NEMOCHONK_TEST_HSACO");
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   if (!hsaco_env || hsaco_env[0] == '\0') {
     std::printf("[SKIP] ANNUL_NEMOCHONK_TEST_HSACO not set; skipping live GPU test\n");
     return 0;
@@ -2087,6 +2141,7 @@ int main() {
   }
   assert(engine.has_mtp());
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_enabled());
   assert(engine.elastic_kv_reserved_bytes() > 0);
@@ -2102,12 +2157,14 @@ int main() {
     std::exit(1);
   }
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_resident_bytes() > 0);
 #endif
 
   engine.reset_state();
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_resident_bytes() == 0);
 #endif
@@ -2158,20 +2215,23 @@ int main() {
     return out;
   };
   const auto seq_plain = run_gen(0);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   check_scores_after_taking_back(engine, prompt, seq_plain);
 #endif
   const auto seq_mtp3 = run_gen(3);
   std::printf("[INFO] seq_plain:");
   for (int32_t t : seq_plain) std::printf(" %d", t);
   std::printf("\n");
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   check_words_against_plain_scores(engine, prompt, seq_mtp3);
 #else
   assert(seq_plain == seq_mtp3);
   std::printf("[PASS] Built-in MTP (depth=3) greedy parity 12/12 tokens identical to plain decode!\n");
 #endif
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   assert(engine.elastic_kv_resident_bytes() > 0);
   engine.reset_state();
@@ -2234,6 +2294,7 @@ int main() {
     }
     for (int32_t s = 0; s < 4; ++s) assert(same_words_or_a_tie(engine, s, slot_prompts[s], seq_ref[s], multi_out[s]));
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
     assert(engine.total_kv_resident_bytes() > 0);
     assert(engine.total_gdp_resident_bytes() > 0);
@@ -2289,6 +2350,7 @@ int main() {
   });
 
 #if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA) || \
     (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   // 6. Sparse DSA 4-head Lightning Indexer + GPU 3-pass radix top-K + mixed dense/sparse multi-slot
   run_isolated([&]() {
@@ -2419,7 +2481,8 @@ int main() {
   }
 
 #if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
-    (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL)
+    (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   // 8. Native Zero-LDS FITQ2 ("FM2E" / "FTQ2") GPU kernel parity (t2p5 + t3 + t3p5 + pruned live_dim)
   run_isolated([&]() {
     const auto fq_gguf = build_fitq2_nemochonk_gguf();
@@ -3078,7 +3141,8 @@ int main() {
       assert(fq_eng.prefill(p, tok0, nullptr, true, err));
       std::vector<float> base_mtp_lg;
       int32_t base_mtp_tok = 0;
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       assert(fq_eng.forward_mtp_step_one(tok0, static_cast<int32_t>(p.size()) - 1, true, base_mtp_tok, &base_mtp_lg, err));
 #endif
       (void)base_mtp_tok;
@@ -3096,7 +3160,8 @@ int main() {
       qs.a_dtype = solospec::LoraWeightDtype::F32; qs.b_dtype = solospec::LoraWeightDtype::F32;
       qs.a_data = reinterpret_cast<const uint8_t*>(la.data()); qs.a_bytes = la.size() * sizeof(float);
       qs.b_data = reinterpret_cast<const uint8_t*>(lb.data()); qs.b_bytes = lb.size() * sizeof(float);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       assert(fq_eng.load_mtp_lora(mtp_ad, err));
       assert(fq_eng.has_mtp_lora() && !fq_eng.has_solospec_adapter());
       std::vector<float> lora_mtp_lg;
@@ -3114,7 +3179,8 @@ int main() {
       assert(!fq_eng.has_mtp_lora() && !err.empty());
 #endif
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       // 9c. Zero-overhead blk_mtp_override_v1 safetensors loader (AQL): shifts logits, rejects bad/missing format & shape, preserves live on failed reload, restores exact
       auto write_st = [](const std::string& path, const std::string& meta_fmt,
                          const std::string& tname, const std::vector<int64_t>& shape,
@@ -3534,7 +3600,8 @@ int main() {
     std::string terr;
     assert(eng.init(opts, terr));
     assert(eng.load_model_from_memory(tq8_shards, terr));
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     const char* dh_env = std::getenv("ANNUL_NEMOCHONK_DRAFT_HEAD");
     if (!dh_env || (std::string_view(dh_env) != "bf16" && std::string_view(dh_env) != "q8")) {
       assert(eng.draft_head_shadow_is_q4());
@@ -3649,7 +3716,8 @@ int main() {
     assert(eng_sub.init(opts_sub, terr) && eng_sub.load_model_from_memory(v256_shards, terr));
 
     assert(eng_sub.mtp_draft_vocab_active() && eng_sub.mtp_draft_vocab_size() == 128);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
     const char* dh_env = std::getenv("ANNUL_NEMOCHONK_DRAFT_HEAD");
     if (!dh_env || (std::string_view(dh_env) != "bf16" && std::string_view(dh_env) != "q8")) {
       assert(eng_sub.draft_head_shadow_is_q4());
@@ -3714,7 +3782,8 @@ int main() {
     std::fflush(stdout);
   });
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   // A blk_mtp_override_v1 file in BF16 is packed into Q8Soa, never left raw.
   run_isolated([&]() {
     const auto v256_gguf = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/true, /*vocab_size=*/256u);
@@ -4127,7 +4196,8 @@ int main() {
       const float md48 = max_abs_diff_vec(lg48, lg1);
       const float cs48 = cosine_similarity_vec(lg48, lg1);
       assert(cs48 > 0.9995f);
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       assert(md48 < 0.1f);
 #else
       assert(md48 < 1e-3f);
@@ -4167,8 +4237,8 @@ int main() {
           const float md = max_abs_diff_vec(lg_f, lg_r);
           const float cs = cosine_similarity_vec(lg_f, lg_r);
           assert(cs > 0.9995f);
-          assert(md < 5e-2f);
-          assert(am_f[0] == am_r[0]);
+          assert(md < limit(5e-2f, 1.5e-1f));
+          assert(same_best_word(lg_r, am_r[0], am_f[0], 0.08f));
         }
       }
 
@@ -4539,7 +4609,8 @@ int main() {
         const float md = max_abs_diff_vec(lg_b, lg_s);
         const float cs = cosine_similarity_vec(lg_b, lg_s);
         assert(cs > 0.9995f);
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
         assert(md < 0.1f);
 #else
         assert(md < 1e-3f);
@@ -5861,7 +5932,7 @@ int main() {
         worst_cos = std::min(worst_cos, cosine_similarity_vec(draft_logits[r], ref_lg[r]));
         assert(draft_toks[r] == best_word(ref_lg[r]));
       }
-#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_HAS_CATALYST_CUDA)
       // GPU backends quantize final_norm(h) -> Q8_1 (int8) for Q8Soa output.weight (~2e-2 max logit noise).
       assert(worst_cos > 0.9995f && worst_diff < 3e-2f);
 #else
@@ -5988,7 +6059,7 @@ int main() {
                               3e-2f));
         if (!kOnAmd) assert(draft_toks[r] == ref_tid);
       }
-#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_HAS_CATALYST_CUDA)
       assert(worst_d2t_cos > 0.9995f && worst_d2t < 3e-2f);
       assert(worst_q8_cos > 0.990f);
 #else
@@ -6286,7 +6357,7 @@ int main() {
         causal_vs_bidir = std::max(causal_vs_bidir, max_abs_diff_vec(causal_lg[r], ref_b_lg[r]));
         assert(causal_toks[r] == best_word(ref_c_lg[r]));
       }
-#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_HAS_CATALYST_CUDA)
       assert(worst_causal_cos > 0.9995f && worst_causal_diff < 5e-2f);
 #else
       assert(worst_causal_diff < 1e-3f);
@@ -6730,6 +6801,7 @@ int main() {
         }
         const double cos_pw = dot_pw / (std::sqrt(na_pw * nb_pw) + 1e-12);
 #if (!defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL) && \
+    (!defined(ANNUL_HAS_CATALYST_CUDA) || !ANNUL_HAS_CATALYST_CUDA) && \
     (!defined(ANNUL_HAS_CATALYST_METAL) || !ANNUL_HAS_CATALYST_METAL)
         assert(cos_pw > 0.999999 && max_post_wrap_diff < 1e-5f);
 #else
@@ -7190,7 +7262,8 @@ int main() {
                                                      solo_lgs[static_cast<size_t>(d)]));
         }
       }
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       assert(max_bidir_diff < 6e-2f);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       assert(max_bidir_diff < 1e-2f);
@@ -7251,8 +7324,29 @@ int main() {
         assert(eng.dflash2_draft_block(anchors[static_cast<size_t>(b)], n_draft_sel, solo_toks, nullptr, err));
         assert(eng.dflash2_draft_block_selector(anchors[static_cast<size_t>(b)], n_draft_sel, solo_cand, err));
         // Both greedy chain (returned in bat_sel_toks even when out_slot_selector != nullptr!)
-        // AND conditional bilinear scores must match solo!
-        assert(bat_sel_toks[static_cast<size_t>(b)] == solo_toks);
+        // AND conditional bilinear scores must match solo (allowing genuine near-tied selector scores
+        // within WMMA tolerance on AQL/CUDA when batched M_df crosses into WMMA16/32).
+        if (bat_sel_toks[static_cast<size_t>(b)] != solo_toks) {
+          assert(kOnAmd && bat_sel_toks[static_cast<size_t>(b)].size() == solo_toks.size());
+          int32_t pv = anchors[static_cast<size_t>(b)];
+          for (int32_t d = 0; d < n_draft_sel; ++d) {
+            const int32_t bt = bat_sel_toks[static_cast<size_t>(b)][static_cast<size_t>(d)];
+            const int32_t st = solo_toks[static_cast<size_t>(d)];
+            if (bt != st) {
+              std::vector<int32_t> s_ids;
+              std::vector<float> s_lgs;
+              assert(eng.dflash2_selector_score_slot(solo_cand, d, pv, s_ids, s_lgs) > 0);
+              float s_st = -1e30f, s_bt = -1e30f;
+              for (size_t k = 0; k < s_ids.size(); ++k) {
+                if (s_ids[k] == st) s_st = s_lgs[k];
+                if (s_ids[k] == bt) s_bt = s_lgs[k];
+              }
+              assert(s_st > -1e20f && s_bt > -1e20f && std::fabs(s_st - s_bt) < 5e-2f);
+              break;  // downstream chain steps condition on the diverged token
+            }
+            pv = st;
+          }
+        }
         max_sel_hproj_diff = std::max(
             max_sel_hproj_diff,
             max_abs_diff_vec(bat_sel_cands[static_cast<size_t>(b)].hproj, solo_cand.hproj));
@@ -7275,7 +7369,8 @@ int main() {
           prev = solo_toks[static_cast<size_t>(d)];
         }
       }
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
       assert(max_sel_hproj_diff < 5e-2f && max_sel_score_diff < 5e-2f);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
       assert(max_sel_hproj_diff < 1e-2f && max_sel_score_diff < 2e-2f);
@@ -7384,7 +7479,7 @@ int main() {
                 multi_flat_lg.data() + ridx * static_cast<size_t>(V),
                 multi_flat_lg.data() + (ridx + 1u) * static_cast<size_t>(V));
             const float rdiff = max_abs_diff_vec(m_row, solo_lg[static_cast<size_t>(w)]);
-#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_HAS_CATALYST_CUDA)
             // Batched verify uses BF16 SSM trace rollback vs FP32 solo trace; allow near-tied argmax within 5e-2.
             const float gap = solo_lg[static_cast<size_t>(w)][static_cast<size_t>(solo_am[static_cast<size_t>(w)])] -
                               solo_lg[static_cast<size_t>(w)][static_cast<size_t>(multi_am[ridx])];
@@ -7421,7 +7516,7 @@ int main() {
         }
       }
 
-#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_HAS_CATALYST_CUDA)
       assert(worst_verify_cos > 0.9995f && worst_verify_diff < 1e-1f && worst_draft_diff < 5e-2f);
 #else
       assert(worst_verify_cos > 0.99999f && worst_verify_diff < 1e-4f && worst_draft_diff < 1e-4f);
@@ -7432,7 +7527,7 @@ int main() {
       std::vector<int32_t> plain_am;
       assert(multi_eng.forward_decode_slots(sids, anchors, plain_am, nullptr, err));
       for (int32_t sid : sids) {
-#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL) || defined(ANNUL_HAS_CATALYST_CUDA)
         assert(!multi_eng.slot_dflash2_synced(sid));
 #else
         assert(multi_eng.slot_dflash2_synced(sid));

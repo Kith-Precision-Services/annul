@@ -327,6 +327,9 @@ if(ANNUL_BUILD_NEMOCHONK_SERVE
       PCRE2::8BIT)
   if(ANNUL_BACKEND_CATALYST_AQL)
     target_compile_definitions(annul_nemochonk_serve PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_nemochonk_serve PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_nemochonk_serve PRIVATE ${CMAKE_DL_LIBS})
   elseif(ANNUL_BACKEND_CATALYST_METAL)
     target_compile_definitions(annul_nemochonk_serve PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
@@ -350,6 +353,9 @@ if(ANNUL_BUILD_NEMOCHONK_SERVE
       Threads::Threads)
   if(ANNUL_BACKEND_CATALYST_AQL)
     target_compile_definitions(annul_nemochonk_mtp_cache PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_nemochonk_mtp_cache PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_nemochonk_mtp_cache PRIVATE ${CMAKE_DL_LIBS})
   elseif(ANNUL_BACKEND_CATALYST_METAL)
     target_compile_definitions(annul_nemochonk_mtp_cache PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
@@ -560,7 +566,10 @@ if(ANNUL_BUILD_TESTS)
   # NemoChonk (Mistral 5 Nano / Flash) clean-room hybrid GDP + DSA + MXFP4 MoE + MTP test
   annul_add_vellum_test(annul_nemochonk_engine_test
     "keel/tests/nemochonk_engine_test.cpp")
-  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_engine_test)
+  if(ANNUL_BACKEND_CATALYST_CUDA AND TARGET annul_nemochonk_engine_test)
+    target_compile_definitions(annul_nemochonk_engine_test PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+    target_link_libraries(annul_nemochonk_engine_test PRIVATE ${CMAKE_DL_LIBS})
+  elseif(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_engine_test)
     target_compile_definitions(annul_nemochonk_engine_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
   endif()
   # Muse Glimmer 1.5 clean-room SWA+Full GQA-16 + MXFP4 + Elastic Multi-Slot test
@@ -665,7 +674,10 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_nemochonk_serve_test
       "serve/tests/nemochonk_serve_test.cpp"
       annul_serve_vellum_http PCRE2::8BIT)
-    if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_serve_test)
+    if(ANNUL_BACKEND_CATALYST_CUDA AND TARGET annul_nemochonk_serve_test)
+      target_compile_definitions(annul_nemochonk_serve_test PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+      target_link_libraries(annul_nemochonk_serve_test PRIVATE ${CMAKE_DL_LIBS})
+    elseif(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_nemochonk_serve_test)
       target_compile_definitions(annul_nemochonk_serve_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
     endif()
     annul_add_vellum_test(annul_muse_serve_test
