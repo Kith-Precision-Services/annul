@@ -778,6 +778,92 @@ inline void remap_sparse_probs_d2t(
   for (auto& e : probs) e.id = map_one(e.id);
 }
 
+inline void build_filtered_probs_from_candidates(
+    const SamplingParams& sp,
+    std::span<const int32_t> ids,
+    std::span<const float> logits,
+    int32_t vocab_size,
+    std::vector<SparseProbEntry>& out_probs,
+    int32_t& out_best_idx) {
+  out_probs.clear();
+  out_best_idx = 0;
+  const size_t n = std::min(ids.size(), logits.size());
+  if (n == 0) {
+    out_probs.push_back(SparseProbEntry{0, 1.0});
+    return;
+  }
+  double max_l = -std::numeric_limits<double>::infinity();
+  int32_t best_id = ids[0];
+  for (size_t i = 0; i < n; ++i) {
+    if (ids[i] < 0 || ids[i] >= vocab_size || !std::isfinite(logits[i])) continue;
+    const double v = static_cast<double>(logits[i]);
+    if (v > max_l) {
+      max_l = v;
+      best_id = ids[i];
+    }
+  }
+  out_best_idx = best_id;
+  if (sp.temperature <= 0.0 || !std::isfinite(max_l)) {
+    out_probs.push_back(SparseProbEntry{best_id, 1.0});
+    return;
+  }
+  const double inv_t = 1.0 / sp.temperature;
+  const bool use_minp = (sp.min_p > 0.0 && sp.min_p < 1.0);
+  const double logit_floor = use_minp ? (max_l + sp.temperature * std::log(sp.min_p) - 1e-6)
+                                      : -std::numeric_limits<double>::infinity();
+  std::vector<size_t> order;
+  order.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (ids[i] < 0 || ids[i] >= vocab_size || !std::isfinite(logits[i])) continue;
+    const double v = static_cast<double>(logits[i]);
+    if (use_minp && (v < logit_floor || std::exp((v - max_l) * inv_t) < sp.min_p)) continue;
+    order.push_back(i);
+  }
+  if (order.empty()) {
+    out_probs.push_back(SparseProbEntry{best_id, 1.0});
+    return;
+  }
+  auto cmp_desc = [&](size_t a, size_t b) { return logits[a] > logits[b]; };
+  if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < order.size()) {
+    std::partial_sort(order.begin(), order.begin() + sp.top_k, order.end(), cmp_desc);
+    order.resize(static_cast<size_t>(sp.top_k));
+  } else if (sp.top_p > 0.0 && sp.top_p < 1.0 && order.size() > 1) {
+    std::sort(order.begin(), order.end(), cmp_desc);
+  }
+  out_probs.resize(order.size());
+  double sum = 0.0;
+  for (size_t i = 0; i < order.size(); ++i) {
+    const size_t oi = order[i];
+    const double p = std::exp((static_cast<double>(logits[oi]) - max_l) * inv_t);
+    out_probs[i] = SparseProbEntry{ids[oi], p};
+    sum += p;
+  }
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{best_id, 1.0});
+    return;
+  }
+  if (sp.top_p > 0.0 && sp.top_p < 1.0) {
+    double cum = 0.0;
+    size_t keep = order.size();
+    for (size_t i = 0; i < order.size(); ++i) {
+      cum += out_probs[i].p / sum;
+      if (cum >= sp.top_p) {
+        keep = i + 1;
+        break;
+      }
+    }
+    out_probs.resize(keep);
+    sum = 0.0;
+    for (const auto& e : out_probs) sum += e.p;
+  }
+  if (sum <= 0.0 || !std::isfinite(sum)) {
+    out_probs.assign(1, SparseProbEntry{best_id, 1.0});
+    return;
+  }
+  const double inv_sum = 1.0 / sum;
+  for (auto& e : out_probs) e.p *= inv_sum;
+}
+
 inline void build_filtered_probs_from_minp(
     const SamplingParams& sp,
     const kps::keel::NemoChonkAqlEngine::MinpRowData& row,
@@ -2628,6 +2714,7 @@ class NanoScheduler {
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
         << ",\"dflash2_loaded\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash2_selector\":" << (engine_.has_dflash2_selector() ? "true" : "false")
         << ",\"dflash2_block_size\":" << (engine_.has_dflash2() ? effective_dflash2_block() : 0)
         << ",\"max_batch\":" << opts_.max_batch
         << ",\"mtp_override\":" << (engine_.has_mtp_override() ? "true" : "false")
@@ -2742,6 +2829,7 @@ class NanoScheduler {
         << ",\"mtp_draft_vocab\":" << (engine_.mtp_draft_vocab_active() ? "true" : "false")
         << ",\"mtp_draft_vocab_size\":" << (engine_.mtp_draft_vocab_active() ? engine_.mtp_draft_vocab_size() : 0)
         << ",\"dflash2_loaded\":" << (engine_.has_dflash2() ? "true" : "false")
+        << ",\"dflash2_selector\":" << (engine_.has_dflash2_selector() ? "true" : "false")
         << ",\"dflash2_block_size\":" << (engine_.has_dflash2() ? effective_dflash2_block() : 0)
         << ",\"max_batch\":" << opts_.max_batch
         << ",\"solospec_spine_cap\":" << opts_.solospec_spine_cap
@@ -4693,8 +4781,9 @@ class NanoScheduler {
         engine_.dflash2_config().block_size, kps::keel::NemoChonkAqlEngine::kMaxVerifyW);
     if (opts_.dflash_block_auto && slot != nullptr) {
       if (slot->post_think_burst || slot->df_al_ema >= 4.5) return std::min<int32_t>(cfg_b, 16);
-      if (slot->df_al_ema >= 3.2) return std::min<int32_t>(cfg_b, 12);
-      return std::min<int32_t>(cfg_b, 8);
+      if (slot->df_al_ema >= 3.4) return std::min<int32_t>(cfg_b, 12);
+      if (slot->df_al_ema >= 2.5) return std::min<int32_t>(cfg_b, 8);
+      return std::min<int32_t>(cfg_b, 5);
     }
     if (opts_.dflash_block_size >= 2) {
       return std::min<int32_t>(opts_.dflash_block_size, cfg_b);
@@ -4761,6 +4850,46 @@ class NanoScheduler {
       if (s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
         filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
       }
+    } else if (engine_.has_dflash2_selector()) {
+      kps::keel::NemoChonkAqlEngine::DFlash2SelectorCandidates sel_cand{};
+      if (!engine_.dflash2_draft_block_selector(s.next_tok, n_draft_req, sel_cand, err)) {
+        return false;
+      }
+      draft_qs.resize(static_cast<size_t>(n_draft_req));
+      raw_drafts.reserve(static_cast<size_t>(n_draft_req));
+      std::vector<int32_t> cand_ids, legal_ids;
+      std::vector<float> cand_logits, legal_logits;
+      int32_t prev_tok = s.next_tok;
+      ToolChoiceNodeState tc_sel = tc_start;
+      for (int32_t d = 0; d < n_draft_req; ++d) {
+        const int32_t cnt = engine_.dflash2_selector_score_slot(sel_cand, d, prev_tok, cand_ids, cand_logits);
+        if (cnt <= 0) break;
+        std::span<const int32_t> use_ids(cand_ids.data(), static_cast<size_t>(cnt));
+        std::span<const float> use_logits(cand_logits.data(), static_cast<size_t>(cnt));
+        if (s.req->sp.needs_tool_enforcement()) {
+          legal_ids.clear();
+          legal_logits.clear();
+          for (int32_t k = 0; k < cnt; ++k) {
+            if (is_tc_token_allowed(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_sel, cand_ids[static_cast<size_t>(k)])) {
+              legal_ids.push_back(cand_ids[static_cast<size_t>(k)]);
+              legal_logits.push_back(cand_logits[static_cast<size_t>(k)]);
+            }
+          }
+          if (legal_ids.empty()) break;
+          use_ids = legal_ids;
+          use_logits = legal_logits;
+        }
+        int32_t best_q = 0;
+        build_filtered_probs_from_candidates(
+            s.req->sp, use_ids, use_logits, V, draft_qs[static_cast<size_t>(d)], best_q);
+        const int32_t chosen = sample_from_sparse_probs(draft_qs[static_cast<size_t>(d)], best_q, s.draft_rng);
+        raw_drafts.push_back(chosen);
+        prev_tok = chosen;
+        if (s.req->sp.needs_tool_enforcement()) {
+          tc_sel = advance_tc_node_state(tc_mode, special_, s.tc_trie, tc_sel, chosen);
+        }
+      }
+      draft_qs.resize(raw_drafts.size());
     } else {
       draft_qs.resize(static_cast<size_t>(n_draft_req));
       raw_drafts.reserve(static_cast<size_t>(n_draft_req));

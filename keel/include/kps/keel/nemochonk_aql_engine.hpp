@@ -1112,6 +1112,7 @@ class NemoChonkAqlEngine {
       kfd_->free_buffer(df_scratch_buf_);
       df_layers_.clear();
       df_fc_ = {};
+      df_sel_hproj_ = {};
       df_hidden_norm_ = 0;
       df_final_norm_ = 0;
       kfd_->free_buffer(gdp_ssm_trace_buf_);
@@ -1177,6 +1178,7 @@ class NemoChonkAqlEngine {
     metal_dev_.free_shared(m_df_scratch_buf_);
     m_df_layers_.clear();
     m_df_fc_ = {};
+    m_df_sel_hproj_ = {};
     m_df_hidden_norm_ = 0;
     m_df_final_norm_ = 0;
       metal_dev_.free_shared(m_gdp_ssm_trace_buf_);
@@ -1206,6 +1208,9 @@ class NemoChonkAqlEngine {
     model_loaded_ = false;
     initialized_ = false;
     dflash2_loaded_ = false;
+    df_has_selector_ = false;
+    df_sel_pred_bf16_.clear();
+    df_sel_succ_bf16_.clear();
     df_cfg_ = {};
     df_swa_ring_cap_ = 0;
     df_weights_bytes_ = 0;
@@ -1470,9 +1475,95 @@ class NemoChonkAqlEngine {
   // -------------------------------------------------------------------------
   // Clean-room Apache-2.0 5-Layer Pure-SWA DFlash-2 Drafter API
   // -------------------------------------------------------------------------
+  struct DFlash2SelectorCandidates {
+    int32_t k_top = 0;         // candidate slots per draft position (<= selector_top_k)
+    int32_t rank = 0;          // selector_rank (e.g. 256)
+    std::vector<int32_t> ids;  // [n_draft * k_top] target vocab IDs (-1 = unused)
+    std::vector<float> vals;   // [n_draft * k_top] base lm_head logits
+    std::vector<float> hproj;  // [n_draft * rank] hidden_projection @ h_final
+  };
+
   [[nodiscard]] bool has_dflash2() const noexcept { return dflash2_loaded_; }
+  [[nodiscard]] bool has_dflash2_selector() const noexcept { return dflash2_loaded_ && df_has_selector_; }
   [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept { return df_cfg_; }
   [[nodiscard]] size_t dflash2_weights_bytes() const noexcept { return df_weights_bytes_; }
+
+  // Compute exact conditional CandidateSelector logits for draft slot `slot_idx` given `prev_tok`:
+  //   adj[k] = cand.vals[slot_idx, k] + dot((cand.hproj[slot_idx] * pred_cb[prev_tok]), succ_cb[cand_id[k]])
+  // Runs on host in <0.01 ms per slot (R=256, K=32 -> 8,192 FMAs) with zero GPU VRAM overhead.
+  int32_t dflash2_selector_score_slot(
+      const DFlash2SelectorCandidates& cand,
+      int32_t slot_idx,
+      int32_t prev_tok,
+      std::vector<int32_t>& out_ids,
+      std::vector<float>& out_logits) const {
+    out_ids.clear();
+    out_logits.clear();
+    if (!df_has_selector_ || cand.k_top <= 0 || cand.rank <= 0) return 0;
+    const int32_t R = cand.rank;
+    const int32_t K = cand.k_top;
+    const int32_t V = arch_.vocab_size;
+    const size_t base_k = static_cast<size_t>(slot_idx) * static_cast<size_t>(K);
+    const size_t base_r = static_cast<size_t>(slot_idx) * static_cast<size_t>(R);
+    if (base_k + static_cast<size_t>(K) > cand.ids.size() ||
+        base_k + static_cast<size_t>(K) > cand.vals.size() ||
+        base_r + static_cast<size_t>(R) > cand.hproj.size()) {
+      return 0;
+    }
+
+    const bool valid_prev = (prev_tok >= 0 && prev_tok < V &&
+                             static_cast<size_t>(prev_tok + 1) * static_cast<size_t>(R) <= df_sel_pred_bf16_.size());
+    std::vector<float> gated(static_cast<size_t>(R), 0.0f);
+    if (valid_prev) {
+      const float* hp = cand.hproj.data() + base_r;
+      const uint16_t* pred_row = df_sel_pred_bf16_.data() + static_cast<size_t>(prev_tok) * static_cast<size_t>(R);
+      for (int32_t r = 0; r < R; ++r) {
+        gated[static_cast<size_t>(r)] = hp[r] * bf16_to_f32_host(pred_row[static_cast<size_t>(r)]);
+      }
+    }
+
+    out_ids.reserve(static_cast<size_t>(K));
+    out_logits.reserve(static_cast<size_t>(K));
+    for (int32_t k = 0; k < K; ++k) {
+      const int32_t cid = cand.ids[base_k + static_cast<size_t>(k)];
+      const float base_v = cand.vals[base_k + static_cast<size_t>(k)];
+      if (cid < 0 || cid >= V || !std::isfinite(base_v)) continue;
+      float trans = 0.0f;
+      if (valid_prev && static_cast<size_t>(cid + 1) * static_cast<size_t>(R) <= df_sel_succ_bf16_.size()) {
+        const uint16_t* succ_row = df_sel_succ_bf16_.data() + static_cast<size_t>(cid) * static_cast<size_t>(R);
+        for (int32_t r = 0; r < R; ++r) {
+          trans += gated[static_cast<size_t>(r)] * bf16_to_f32_host(succ_row[static_cast<size_t>(r)]);
+        }
+      }
+      out_ids.push_back(cid);
+      out_logits.push_back(base_v + trans);
+    }
+    return static_cast<int32_t>(out_ids.size());
+  }
+
+  void dflash2_selector_greedy_chain(
+      const DFlash2SelectorCandidates& cand,
+      int32_t anchor_tok,
+      int32_t n_draft,
+      std::vector<int32_t>& out_draft_toks) const {
+    out_draft_toks.resize(static_cast<size_t>(n_draft));
+    std::vector<int32_t> cids;
+    std::vector<float> clgs;
+    int32_t prev_tok = anchor_tok;
+    for (int32_t d = 0; d < n_draft; ++d) {
+      const int32_t cnt = dflash2_selector_score_slot(cand, d, prev_tok, cids, clgs);
+      int32_t best_tok = (cnt > 0) ? cids[0] : 0;
+      float best_sc = (cnt > 0) ? clgs[0] : -1e30f;
+      for (int32_t k = 1; k < cnt; ++k) {
+        if (clgs[static_cast<size_t>(k)] > best_sc) {
+          best_sc = clgs[static_cast<size_t>(k)];
+          best_tok = cids[static_cast<size_t>(k)];
+        }
+      }
+      out_draft_toks[static_cast<size_t>(d)] = best_tok;
+      prev_tok = best_tok;
+    }
+  }
 
   [[nodiscard]] bool slot_dflash2_synced(int32_t slot) const noexcept {
     if (!dflash2_loaded_ || slot < 0 || slot >= max_slots()) return false;
@@ -1613,6 +1704,26 @@ class NemoChonkAqlEngine {
     MuseDFlash2Weights dw{};
     if (!MuseGlimmerLoader::bind_dflash2(archive, dcfg, dw, err)) return false;
 
+    bool allow_sel = true;
+    if (const char* se = std::getenv("ANNUL_DFLASH2_SELECTOR"); se && *se) {
+      allow_sel = (std::atoi(se) != 0);
+    }
+    bool sel_ready = false;
+    std::vector<uint16_t> sel_pred_bf16;
+    std::vector<uint16_t> sel_succ_bf16;
+    if (allow_sel && dcfg.selector_rank > 0 && dcfg.selector_top_k > 0 &&
+        dw.selector_hidden_proj.valid() && dw.selector_pred_cb.valid() && dw.selector_succ_cb.valid()) {
+      const int64_t R = dcfg.selector_rank;
+      const int64_t V = arch_.vocab_size;
+      if (dw.selector_hidden_proj.rows() == R && dw.selector_hidden_proj.cols() == dcfg.dim &&
+          dw.selector_pred_cb.rows() == V && dw.selector_pred_cb.cols() == R &&
+          dw.selector_succ_cb.rows() == V && dw.selector_succ_cb.cols() == R) {
+        sel_pred_bf16 = muse_tensor_to_bf16(dw.selector_pred_cb);
+        sel_succ_bf16 = muse_tensor_to_bf16(dw.selector_succ_cb);
+        sel_ready = true;
+      }
+    }
+
     const int32_t ring_cap = std::max<int32_t>(1, dcfg.sliding_window);
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (!k_.df2_swiglu || !k_.df2_conv || !k_.df2_qk_norm_rope ||
@@ -1666,6 +1777,9 @@ class NemoChonkAqlEngine {
     df_swa_ring_cap_ = ring_cap;
     df_tap_slot_for_block_ = std::move(tap_slot);
     df_tap_has_last_block_ = has_last;
+    df_sel_pred_bf16_ = std::move(sel_pred_bf16);
+    df_sel_succ_bf16_ = std::move(sel_succ_bf16);
+    df_has_selector_ = sel_ready;
     dflash2_loaded_ = true;
     return true;
   }
@@ -1700,13 +1814,13 @@ class NemoChonkAqlEngine {
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return dflash2_draft_block_aql(
-        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, err);
+        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, nullptr, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return dflash2_draft_block_metal(
-        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, err);
+        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, nullptr, err);
 #else
     return dflash2_draft_block_host(
-        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, err);
+        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, nullptr, err);
 #endif
   }
 
@@ -1728,13 +1842,41 @@ class NemoChonkAqlEngine {
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return dflash2_draft_block_aql(
-        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, err);
+        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, nullptr, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     return dflash2_draft_block_metal(
-        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, err);
+        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, nullptr, err);
 #else
     return dflash2_draft_block_host(
-        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, err);
+        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, nullptr, err);
+#endif
+  }
+
+  // Run one DFlash-2 draft block and return top-K candidates + hproj for conditional
+  // CandidateSelector autoregressive chain scoring (greedy or lossless sampled T>0).
+  bool dflash2_draft_block_selector(
+      int32_t anchor_tok,
+      int32_t n_draft_override,
+      DFlash2SelectorCandidates& out_cand,
+      std::string& err) {
+    if (!has_dflash2_selector()) {
+      err = "dflash2_draft_block_selector called without loaded CandidateSelector";
+      return false;
+    }
+    if (!slot_dflash2_synced(active_slot_)) {
+      err = "dflash2_draft_block_selector: active slot DFlash-2 SWA KV ring is not synced";
+      return false;
+    }
+    std::vector<int32_t> dummy_toks;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return dflash2_draft_block_aql(
+        active_slot_, anchor_tok, n_draft_override, nullptr, dummy_toks, nullptr, nullptr, &out_cand, err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return dflash2_draft_block_metal(
+        active_slot_, anchor_tok, n_draft_override, nullptr, dummy_toks, nullptr, nullptr, &out_cand, err);
+#else
+    return dflash2_draft_block_host(
+        active_slot_, anchor_tok, n_draft_override, nullptr, dummy_toks, nullptr, nullptr, &out_cand, err);
 #endif
   }
 
@@ -3288,6 +3430,7 @@ class NemoChonkAqlEngine {
     size_t attn_out_off = 0;
     size_t mlp_gu_off = 0;
     size_t mlp_h_off = 0;
+    size_t hproj_out_off = 0;
     size_t total_bytes = 0;
   };
 
@@ -3339,8 +3482,41 @@ class NemoChonkAqlEngine {
     carve(B * qdim * sizeof(float), sc.attn_out_off);
     carve(B * 2u * H * sizeof(float), sc.mlp_gu_off);
     carve(B * H * sizeof(float), sc.mlp_h_off);
+    carve(B * static_cast<size_t>(std::max<int32_t>(1, cfg.selector_rank)) * sizeof(float), sc.hproj_out_off);
     sc.total_bytes = align_up(off, 4096u);
     return sc;
+  }
+
+  static void extract_topk_from_dense_row(
+      const float* row,
+      int32_t head_v,
+      int32_t k_top,
+      bool is_draft_vocab,
+      const std::vector<int32_t>& d2t_ids,
+      int32_t* out_ids,
+      float* out_vals) {
+    const int32_t eff_k = std::min<int32_t>(k_top, head_v);
+    for (int32_t k = 0; k < k_top; ++k) {
+      out_ids[k] = -1;
+      out_vals[k] = -std::numeric_limits<float>::infinity();
+    }
+    if (eff_k <= 0 || !row) return;
+    float thresh = -std::numeric_limits<float>::infinity();
+    for (int32_t i = 0; i < head_v; ++i) {
+      const float v = row[i];
+      if (!std::isfinite(v) || v <= thresh) continue;
+      int32_t pos = eff_k - 1;
+      while (pos > 0 && v > out_vals[pos - 1]) {
+        out_vals[pos] = out_vals[pos - 1];
+        out_ids[pos] = out_ids[pos - 1];
+        --pos;
+      }
+      out_vals[pos] = v;
+      out_ids[pos] = (is_draft_vocab && static_cast<size_t>(i) < d2t_ids.size())
+                         ? d2t_ids[static_cast<size_t>(i)]
+                         : i;
+      thresh = out_vals[eff_k - 1];
+    }
   }
 
   static std::vector<float> muse_tensor_to_f32(const MuseTensorView& tv) {
@@ -11485,6 +11661,7 @@ class NemoChonkAqlEngine {
     kfd_->free_buffer(df_weights_slab_);
     df_layers_.clear();
     df_fc_ = {};
+    df_sel_hproj_ = {};
     df_hidden_norm_ = 0;
     df_final_norm_ = 0;
     df_weights_bytes_ = 0;
@@ -11619,6 +11796,9 @@ class NemoChonkAqlEngine {
     };
 
     add_mat(dw.fc, df_fc_, /*allow_q8=*/true);
+    if (dw.selector_hidden_proj.valid()) {
+      add_mat(dw.selector_hidden_proj, df_sel_hproj_, /*allow_q8=*/false);
+    }
     add_vec(dw.hidden_norm, &df_hidden_norm_);
     add_vec(dw.norm, &df_final_norm_);
     df_layers_.resize(static_cast<size_t>(cfg.n_layers));
@@ -11849,6 +12029,7 @@ class NemoChonkAqlEngine {
       std::vector<int32_t>& out_draft_toks,
       std::vector<std::vector<float>>* out_logits,
       std::vector<MinpRowData>* out_minp,
+      DFlash2SelectorCandidates* out_selector_cand,
       std::string& err) {
     auto& sl = slots_[static_cast<size_t>(slot_id)];
     if (!ensure_dflash2_slot_backed_aql(sl, err)) return false;
@@ -12186,16 +12367,21 @@ class NemoChonkAqlEngine {
     }
 
     // 3. Final norm on rows 1..B_blk-1 + target (d2t-sliced, 2-bit shortlist, or full) LM head
+    //    + optional CandidateSelector hidden_projection ([n_draft, R])
     const bool use_d2t = (mtp_draft_vocab_active() && dev_output_w_q8_.kind != MatKind::None);
+    const bool want_sel = df_has_selector_ && df_sel_hproj_.va != 0 &&
+                          (out_selector_cand != nullptr || (out_logits == nullptr && out_minp == nullptr));
     // For greedy full-vocab DFlash-2 drafting (0% shortlist overflow), use the 2-bit shortlist
     // to slash 805 MB lm_head traffic -> 50 MB (~3.5 ms saved/step). For high-entropy sampled
     // min_p drafting without d2t, go straight to full lm_head to avoid shortlist+fallback double work.
     const bool use_df_shortlist =
         (!use_d2t && sl_ready_ && out_logits == nullptr && out_minp == nullptr &&
-         n_draft >= 1 && n_draft <= 16);
-    if (use_df_shortlist && !use_minp) {
+         out_selector_cand == nullptr && n_draft >= 1 && n_draft <= 16);
+    const bool extract_sel_minp = want_sel && k_.logits_minp_extract != nullptr;
+    if (use_df_shortlist || extract_sel_minp) {
       auto* deltas = reinterpret_cast<float*>(scratch_buf_.cpu_bytes() + sc_.minp_deltas_off);
-      for (int32_t r = 0; r < n_draft; ++r) deltas[r] = 1.0f;
+      const float dval = want_sel ? -8.0f : 1.0f;
+      for (int32_t r = 0; r < n_draft; ++r) deltas[r] = dval;
       std::atomic_thread_fence(std::memory_order_release);
     }
     const DevMatrix& head_w = use_d2t ? dev_output_w_q8_ : dev_output_w_;
@@ -12216,6 +12402,14 @@ class NemoChonkAqlEngine {
       return false;
     }
 
+    if (want_sel) {
+      if (!emit_lin(df_sel_hproj_, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
+                    df_va(df_sc_.x_qd_off), df_va(df_sc_.act_bf16_off),
+                    df_va(df_sc_.hproj_out_off), n_draft, 0, true)) {
+        return false;
+      }
+    }
+
     if (use_df_shortlist) {
       auto emit_bar = [&](const catalyst::AqlKernelInfo* ki,
                           uint32_t gx, uint32_t gy, uint32_t gz,
@@ -12230,10 +12424,10 @@ class NemoChonkAqlEngine {
       }
     } else {
       if (!emit_lin(head_w, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
-                    df_va(df_sc_.act_bf16_off), logits_buf_.va, n_draft, 0)) {
+                    df_va(df_sc_.act_bf16_off), logits_buf_.va, n_draft, 0, !want_sel)) {
         return false;
       }
-      if (use_minp) {
+      if (use_minp || extract_sel_minp) {
         if (!emit_impl(k_.logits_minp_extract, static_cast<uint32_t>(n_draft), 1, 1, 256, 1, 1, true,
                        [&](catalyst::KernargPacker& kp) {
                          return kp.push_ptr(logits_buf_.va, err) &&
@@ -12264,12 +12458,14 @@ class NemoChonkAqlEngine {
     if (!flush()) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
 
+    bool shortlist_fell_back = false;
     if (use_df_shortlist && shortlist_any_overflow(n_draft)) {
+      shortlist_fell_back = true;
       if (!emit_lin(dev_output_w_, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off),
                     df_va(df_sc_.x_qd_off), df_va(df_sc_.act_bf16_off), logits_buf_.va, n_draft, 0)) {
         return false;
       }
-      if (use_minp) {
+      if (use_minp || extract_sel_minp) {
         if (!emit_impl(k_.logits_minp_extract, static_cast<uint32_t>(n_draft), 1, 1, 256, 1, 1, true,
                        [&](catalyst::KernargPacker& kp) {
                          return kp.push_ptr(logits_buf_.va, err) &&
@@ -12297,6 +12493,67 @@ class NemoChonkAqlEngine {
       }
       if (!flush()) return false;
       std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
+    if (want_sel) {
+      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), head_v);
+      const int32_t R = df_cfg_.selector_rank;
+      DFlash2SelectorCandidates cand{};
+      cand.k_top = Ktop;
+      cand.rank = R;
+      cand.ids.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop), -1);
+      cand.vals.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop),
+                       -std::numeric_limits<float>::infinity());
+      cand.hproj.resize(static_cast<size_t>(n_draft) * static_cast<size_t>(R));
+      std::memcpy(cand.hproj.data(), df_scratch_buf_.cpu_bytes() + df_sc_.hproj_out_off,
+                  cand.hproj.size() * sizeof(float));
+
+      const bool has_dense_buf = (!use_df_shortlist || shortlist_fell_back);
+      const float* dense_lg = static_cast<const float*>(logits_buf_.cpu_ptr);
+      const auto* cnts = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.minp_cnt_off);
+      const auto* ovfs = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.minp_ovf_off);
+      const auto* mids = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.minp_ids_off);
+      const auto* mlgs = reinterpret_cast<const float*>(scratch_buf_.cpu_bytes() + sc_.minp_logits_off);
+      std::vector<int32_t> ord;
+
+      for (int32_t r = 0; r < n_draft; ++r) {
+        int32_t* dst_ids = cand.ids.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop);
+        float* dst_vals = cand.vals.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop);
+        const bool use_gpu_cands =
+            (use_df_shortlist || extract_sel_minp) && (ovfs[r] == 0) && (cnts[r] > 0) &&
+            (!has_dense_buf || head_v > 4096);
+        if (use_gpu_cands) {
+          const int32_t c = std::min<int32_t>(cnts[r], kMinpMaxCands);
+          const int32_t* rid = mids + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+          const float* rlg = mlgs + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+          ord.resize(static_cast<size_t>(c));
+          for (int32_t i = 0; i < c; ++i) ord[static_cast<size_t>(i)] = i;
+          const int32_t keep = std::min<int32_t>(c, Ktop);
+          if (keep < c) {
+            std::partial_sort(ord.begin(), ord.begin() + keep, ord.end(),
+                              [&](int32_t a, int32_t b) { return rlg[a] > rlg[b]; });
+          } else {
+            std::sort(ord.begin(), ord.end(),
+                      [&](int32_t a, int32_t b) { return rlg[a] > rlg[b]; });
+          }
+          for (int32_t k = 0; k < keep; ++k) {
+            const int32_t idx = ord[static_cast<size_t>(k)];
+            dst_ids[k] = use_d2t ? remap_mtp_draft_token(rid[idx]) : rid[idx];
+            dst_vals[k] = rlg[idx];
+          }
+        } else if (has_dense_buf) {
+          extract_topk_from_dense_row(
+              dense_lg + static_cast<size_t>(r) * static_cast<size_t>(head_v),
+              head_v, Ktop, use_d2t, mtp_draft_vocab_, dst_ids, dst_vals);
+        }
+      }
+
+      if (out_selector_cand) {
+        *out_selector_cand = std::move(cand);
+        return true;
+      }
+      dflash2_selector_greedy_chain(cand, anchor_tok, n_draft, out_draft_toks);
+      return true;
     }
 
     out_draft_toks.resize(static_cast<size_t>(n_draft));
@@ -12333,7 +12590,7 @@ class NemoChonkAqlEngine {
   catalyst::KfdBuffer scratch_buf_{}, logits_buf_{}, kernarg_buf_{};
   catalyst::KfdBuffer df_weights_slab_{}, df_scratch_buf_{};
   DFlash2ScratchLayout df_sc_{};
-  DevMatrix df_fc_{};
+  DevMatrix df_fc_{}, df_sel_hproj_{};
   uint64_t df_hidden_norm_ = 0, df_final_norm_ = 0;
   std::vector<DevDFlash2Layer> df_layers_;
   size_t df_kv_layer_bytes_ = 0;
@@ -15255,6 +15512,7 @@ class NemoChonkAqlEngine {
     metal_dev_.free_shared(m_df_weights_slab_);
     m_df_layers_.clear();
     m_df_fc_ = {};
+    m_df_sel_hproj_ = {};
     m_df_hidden_norm_ = 0;
     m_df_final_norm_ = 0;
     df_weights_bytes_ = 0;
@@ -15314,6 +15572,9 @@ class NemoChonkAqlEngine {
     };
 
     add_mat(dw.fc, m_df_fc_);
+    if (dw.selector_hidden_proj.valid()) {
+      add_mat(dw.selector_hidden_proj, m_df_sel_hproj_);
+    }
     add_vec(dw.hidden_norm, &m_df_hidden_norm_);
     add_vec(dw.norm, &m_df_final_norm_);
     m_df_layers_.resize(static_cast<size_t>(cfg.n_layers));
@@ -15454,6 +15715,7 @@ class NemoChonkAqlEngine {
       std::vector<int32_t>& out_draft_toks,
       std::vector<std::vector<float>>* out_logits,
       std::vector<MinpRowData>* out_minp,
+      DFlash2SelectorCandidates* out_selector_cand,
       std::string& err) {
     auto& sl = mslots_[static_cast<size_t>(slot_id)];
     if (!ensure_dflash2_slot_backed_metal(sl, err)) return false;
@@ -15597,7 +15859,9 @@ class NemoChonkAqlEngine {
       }
     }
 
-    // 3. Final norm on rows 1..B_blk-1 + target LM head
+    // 3. Final norm on rows 1..B_blk-1 + target LM head + optional CandidateSelector hproj
+    const bool want_sel = df_has_selector_ && m_df_sel_hproj_.va != 0 &&
+                          (out_selector_cand != nullptr || (out_logits == nullptr && out_minp == nullptr));
     const uint64_t h_draft_va = df_va(m_df_sc_.h_off) + static_cast<size_t>(D) * sizeof(float);
     if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
                          h_draft_va, 0ull, 0ull, m_df_final_norm_,
@@ -15610,12 +15874,53 @@ class NemoChonkAqlEngine {
                          m_logits_buf_.gpu_addr, sc_va(sc_.argmax_off), n_draft, arch_.vocab_size)) {
       return false;
     }
+    if (want_sel) {
+      if (!emit_metal_linear(burst, m_df_sel_hproj_, df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                             df_va(m_df_sc_.hproj_out_off), n_draft, 0, err)) {
+        return false;
+      }
+    }
 
     if (!burst.submit_and_wait(err)) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
 
     const float* full_lg = static_cast<const float*>(m_logits_buf_.host_ptr);
     const int32_t V = arch_.vocab_size;
+    if (want_sel) {
+      const bool use_d2t = mtp_draft_vocab_active();
+      const int32_t head_v = use_d2t ? static_cast<int32_t>(mtp_draft_vocab_.size()) : V;
+      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), head_v);
+      const int32_t R = df_cfg_.selector_rank;
+      DFlash2SelectorCandidates cand{};
+      cand.k_top = Ktop;
+      cand.rank = R;
+      cand.ids.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop), -1);
+      cand.vals.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop),
+                       -std::numeric_limits<float>::infinity());
+      cand.hproj.resize(static_cast<size_t>(n_draft) * static_cast<size_t>(R));
+      std::memcpy(cand.hproj.data(), m_df_scratch_buf_.host_bytes() + m_df_sc_.hproj_out_off,
+                  cand.hproj.size() * sizeof(float));
+      std::vector<float> sub_row;
+      if (use_d2t) sub_row.resize(static_cast<size_t>(head_v));
+      for (int32_t r = 0; r < n_draft; ++r) {
+        const float* src_r = full_lg + static_cast<size_t>(r) * static_cast<size_t>(V);
+        const float* row_ptr = src_r;
+        if (use_d2t) {
+          for (int32_t i = 0; i < head_v; ++i) sub_row[static_cast<size_t>(i)] = src_r[mtp_draft_vocab_[static_cast<size_t>(i)]];
+          row_ptr = sub_row.data();
+        }
+        extract_topk_from_dense_row(
+            row_ptr, head_v, Ktop, use_d2t, mtp_draft_vocab_,
+            cand.ids.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop),
+            cand.vals.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop));
+      }
+      if (out_selector_cand) {
+        *out_selector_cand = std::move(cand);
+        return true;
+      }
+      dflash2_selector_greedy_chain(cand, anchor_tok, n_draft, out_draft_toks);
+      return true;
+    }
     if (mtp_draft_vocab_active()) {
       const int32_t Vd = static_cast<int32_t>(mtp_draft_vocab_.size());
       std::vector<float> sub_flat(static_cast<size_t>(n_draft) * static_cast<size_t>(Vd));
@@ -15662,7 +15967,7 @@ class NemoChonkAqlEngine {
 
   catalyst_metal::MetalUmaAlloc m_df_weights_slab_{}, m_df_scratch_buf_{};
   DFlash2ScratchLayout m_df_sc_{};
-  DevMatrix m_df_fc_{};
+  DevMatrix m_df_fc_{}, m_df_sel_hproj_{};
   uint64_t m_df_hidden_norm_ = 0, m_df_final_norm_ = 0;
   std::vector<DevDFlash2Layer> m_df_layers_;
   size_t m_df_kv_layer_bytes_ = 0;
@@ -17186,6 +17491,7 @@ class NemoChonkAqlEngine {
   bool load_dflash2_weights_host(
       const MuseDFlash2Config& cfg, const MuseDFlash2Weights& dw, int32_t /*ring_cap*/, std::string& /*err*/) {
     host_df_fc_ = muse_tensor_to_f32(dw.fc);
+    host_df_sel_hproj_ = dw.selector_hidden_proj.valid() ? muse_tensor_to_f32(dw.selector_hidden_proj) : std::vector<float>{};
     host_df_hidden_norm_ = muse_tensor_to_f32(dw.hidden_norm);
     host_df_final_norm_ = muse_tensor_to_f32(dw.norm);
     host_df_layers_.clear();
@@ -17275,6 +17581,7 @@ class NemoChonkAqlEngine {
       std::vector<int32_t>& out_draft_toks,
       std::vector<std::vector<float>>* out_logits,
       std::vector<MinpRowData>* out_minp,
+      DFlash2SelectorCandidates* out_selector_cand,
       std::string& err) {
     auto& sl = host_slots_[static_cast<size_t>(slot_id)];
     const int32_t max_draft = std::max<int32_t>(1, df_cfg_.block_size - 1);
@@ -17412,6 +17719,43 @@ class NemoChonkAqlEngine {
     std::vector<float> full_lg(static_cast<size_t>(n_draft) * V_voc);
     host_matvec(host_weights_.output_weight, hf.data(), full_lg.data(), n_draft);
 
+    const bool want_sel = df_has_selector_ && !host_df_sel_hproj_.empty() &&
+                          (out_selector_cand != nullptr || (out_logits == nullptr && out_minp == nullptr));
+    if (want_sel) {
+      const bool use_d2t = mtp_draft_vocab_active();
+      const int32_t head_v = use_d2t ? static_cast<int32_t>(mtp_draft_vocab_.size()) : V_voc;
+      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), head_v);
+      const int32_t R = df_cfg_.selector_rank;
+      DFlash2SelectorCandidates cand{};
+      cand.k_top = Ktop;
+      cand.rank = R;
+      cand.ids.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop), -1);
+      cand.vals.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(Ktop),
+                       -std::numeric_limits<float>::infinity());
+      cand.hproj.assign(static_cast<size_t>(n_draft) * static_cast<size_t>(R), 0.0f);
+      host_df2_matvec(host_df_sel_hproj_, hf.data(), cand.hproj.data(), n_draft, R, D, false);
+      std::vector<float> sub_row;
+      if (use_d2t) sub_row.resize(static_cast<size_t>(head_v));
+      for (int32_t r = 0; r < n_draft; ++r) {
+        const float* src_r = full_lg.data() + static_cast<size_t>(r) * static_cast<size_t>(V_voc);
+        const float* row_ptr = src_r;
+        if (use_d2t) {
+          for (int32_t i = 0; i < head_v; ++i) sub_row[static_cast<size_t>(i)] = src_r[mtp_draft_vocab_[static_cast<size_t>(i)]];
+          row_ptr = sub_row.data();
+        }
+        extract_topk_from_dense_row(
+            row_ptr, head_v, Ktop, use_d2t, mtp_draft_vocab_,
+            cand.ids.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop),
+            cand.vals.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop));
+      }
+      if (out_selector_cand) {
+        *out_selector_cand = std::move(cand);
+        return true;
+      }
+      dflash2_selector_greedy_chain(cand, anchor_tok, n_draft, out_draft_toks);
+      return true;
+    }
+
     if (mtp_draft_vocab_active()) {
       const int32_t Vd = static_cast<int32_t>(mtp_draft_vocab_.size());
       std::vector<float> sub_flat(static_cast<size_t>(n_draft) * static_cast<size_t>(Vd));
@@ -17460,7 +17804,7 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  std::vector<float> host_df_fc_, host_df_hidden_norm_, host_df_final_norm_;
+  std::vector<float> host_df_fc_, host_df_sel_hproj_, host_df_hidden_norm_, host_df_final_norm_;
   std::vector<HostDFlash2Layer> host_df_layers_;
   std::vector<float> host_df_tap_f32_;
 
@@ -17521,10 +17865,13 @@ class NemoChonkAqlEngine {
 
   MuseDFlash2Config df_cfg_{};
   bool dflash2_loaded_ = false;
+  bool df_has_selector_ = false;
   int32_t df_swa_ring_cap_ = 0;
   size_t df_weights_bytes_ = 0;
   std::vector<int32_t> df_tap_slot_for_block_;
   bool df_tap_has_last_block_ = false;
+  std::vector<uint16_t> df_sel_pred_bf16_;
+  std::vector<uint16_t> df_sel_succ_bf16_;
   mutable std::vector<int32_t> df_host_minp_ids_;
   mutable std::vector<float> df_host_minp_logits_;
   mutable std::vector<float> df_host_minp_full_;

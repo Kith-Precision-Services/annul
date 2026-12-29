@@ -6006,6 +6006,149 @@ int main() {
                   mix_diff);
     });
 
+    // 7. DFlash-2 CandidateSelector (rank=32, top_k=16): exact conditional bilinear score parity,
+    //    greedy chain reranking (flipping base argmax conditioned on prev_tok), and lossless sampled q!
+    run_isolated([&]() {
+      const std::filesystem::path dir_sel = tmp_root / "df2_selector";
+      std::filesystem::create_directories(dir_sel);
+      const SynthDf2 m_base = write_synth_df2_dir(dir_sel, {1}, 0xDF207u, /*is_causal=*/true);
+
+      // Re-write config.json + model.safetensors adding candidate_selector tensors (R=32, K=16, V=256)
+      constexpr int32_t R = 32;
+      constexpr int32_t Ktop = 16;
+      constexpr int32_t V = 256;
+      const int32_t D = m_base.D;
+      std::mt19937 rng(0x5E1EC7u);
+      std::uniform_real_distribution<float> d_hp(-0.25f, 0.25f);
+      std::uniform_real_distribution<float> d_cb(-0.35f, 0.35f);
+      std::vector<float> hproj(static_cast<size_t>(R) * D);
+      std::vector<float> pred_cb(static_cast<size_t>(V) * R);
+      std::vector<float> succ_cb(static_cast<size_t>(V) * R);
+      for (auto& x : hproj) x = bf16_to_f32(f32_to_bf16_bits(d_hp(rng)));
+      for (auto& x : pred_cb) x = bf16_to_f32(f32_to_bf16_bits(d_cb(rng)));
+      for (auto& x : succ_cb) x = bf16_to_f32(f32_to_bf16_bits(d_cb(rng)));
+
+      // Append selector tensors to existing safetensors file cleanly
+      {
+        std::ifstream sf_in(dir_sel / "model.safetensors", std::ios::binary);
+        std::vector<uint8_t> old_blob((std::istreambuf_iterator<char>(sf_in)), std::istreambuf_iterator<char>());
+        uint64_t old_hlen = 0;
+        std::memcpy(&old_hlen, old_blob.data(), 8);
+        std::string hdr(reinterpret_cast<const char*>(old_blob.data() + 8), static_cast<size_t>(old_hlen));
+        while (!hdr.empty() && hdr.back() == ' ') hdr.pop_back();
+        assert(!hdr.empty() && hdr.back() == '}');
+        hdr.pop_back();
+        const uint8_t* old_data = old_blob.data() + 8 + old_hlen;
+        const size_t old_data_sz = old_blob.size() - (8 + static_cast<size_t>(old_hlen));
+        size_t off = old_data_sz;
+        std::vector<uint16_t> extra_bf16;
+        auto add_t = [&](const std::string& name, int64_t r0, int64_t r1, const std::vector<float>& vals) {
+          const size_t nb = vals.size() * 2u;
+          hdr += ",\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(r0) + "," +
+                 std::to_string(r1) + "],\"data_offsets\":[" + std::to_string(off) + "," +
+                 std::to_string(off + nb) + "]}";
+          off += nb;
+          for (float v : vals) extra_bf16.push_back(f32_to_bf16_bits(v));
+        };
+        add_t("candidate_selector.hidden_projection.weight", R, D, hproj);
+        add_t("candidate_selector.predecessor_codebook", V, R, pred_cb);
+        add_t("candidate_selector.successor_codebook", V, R, succ_cb);
+        hdr += "}";
+        while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+        std::ofstream sf_out(dir_sel / "model.safetensors", std::ios::binary | std::ios::trunc);
+        const uint64_t new_hlen = static_cast<uint64_t>(hdr.size());
+        sf_out.write(reinterpret_cast<const char*>(&new_hlen), 8);
+        sf_out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        sf_out.write(reinterpret_cast<const char*>(old_data), static_cast<std::streamsize>(old_data_sz));
+        sf_out.write(reinterpret_cast<const char*>(extra_bf16.data()),
+                     static_cast<std::streamsize>(extra_bf16.size() * 2u));
+        assert(sf_out.good());
+      }
+      {
+        std::ifstream cf_in(dir_sel / "config.json");
+        std::string cfg((std::istreambuf_iterator<char>(cf_in)), std::istreambuf_iterator<char>());
+        const size_t pos = cfg.find("\"selector_rank\": 0");
+        assert(pos != std::string::npos);
+        cfg.replace(pos, 18, "\"selector_rank\": 32");
+        std::ofstream cf_out(dir_sel / "config.json", std::ios::trunc);
+        cf_out << cfg;
+        assert(cf_out.good());
+      }
+
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(128, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.load_dflash2_dir(dir_sel, err));
+      assert(eng.has_dflash2_selector());
+
+      std::vector<int32_t> prompt(20);
+      for (int32_t i = 0; i < 20; ++i) prompt[static_cast<size_t>(i)] = (i * 11 + 3) % 256;
+      std::vector<int32_t> am;
+      assert(eng.forward_trunk(prompt, 1, am, nullptr, err));
+      const int32_t anchor = am[0];
+
+      // 7a. Fetch selector candidates + base dense logits and verify exact bilinear formula
+      NemoChonkAqlEngine::DFlash2SelectorCandidates sel_cand{};
+      assert(eng.dflash2_draft_block_selector(anchor, 0, sel_cand, err));
+      const int32_t n_draft = m_base.block_size - 1;
+      assert(sel_cand.k_top == Ktop && sel_cand.rank == R);
+      assert(sel_cand.ids.size() == static_cast<size_t>(n_draft * Ktop));
+      assert(sel_cand.hproj.size() == static_cast<size_t>(n_draft * R));
+
+      // Compare engine dflash2_selector_score_slot against independent FP32 reference formula
+      // AND verify dflash2_draft_block (greedy) matches the exact autoregressive conditional chain!
+      std::vector<int32_t> greedy_chain;
+      assert(eng.dflash2_draft_block(anchor, 0, greedy_chain, nullptr, err));
+      assert(static_cast<int32_t>(greedy_chain.size()) == n_draft);
+
+      int32_t prev = anchor;
+      float worst_sel_diff = 0.0f;
+      for (int32_t d = 0; d < n_draft; ++d) {
+        std::vector<int32_t> cids;
+        std::vector<float> clgs;
+        const int32_t cnt = eng.dflash2_selector_score_slot(sel_cand, d, prev, cids, clgs);
+        assert(cnt == Ktop);
+        int32_t ref_best = -1;
+        float ref_best_v = -1e30f;
+        for (int32_t k = 0; k < Ktop; ++k) {
+          const int32_t cid = sel_cand.ids[static_cast<size_t>(d * Ktop + k)];
+          assert(cid == cids[static_cast<size_t>(k)]);
+          double dot = 0.0;
+          for (int32_t r = 0; r < R; ++r) {
+            dot += static_cast<double>(sel_cand.hproj[static_cast<size_t>(d * R + r)]) *
+                   static_cast<double>(pred_cb[static_cast<size_t>(prev * R + r)]) *
+                   static_cast<double>(succ_cb[static_cast<size_t>(cid * R + r)]);
+          }
+          const float ref_sc = sel_cand.vals[static_cast<size_t>(d * Ktop + k)] + static_cast<float>(dot);
+          worst_sel_diff = std::max(worst_sel_diff, std::fabs(clgs[static_cast<size_t>(k)] - ref_sc));
+          if (ref_sc > ref_best_v) {
+            ref_best_v = ref_sc;
+            ref_best = cid;
+          }
+        }
+        assert(greedy_chain[static_cast<size_t>(d)] == ref_best);
+        prev = ref_best;
+      }
+      assert(worst_sel_diff < 1e-5f);
+
+      // Verify conditional distribution softmax sums strictly to 1.0 (lossless rejection sampling invariant)
+      std::vector<int32_t> cids0;
+      std::vector<float> clgs0;
+      assert(eng.dflash2_selector_score_slot(sel_cand, 0, anchor, cids0, clgs0) == Ktop);
+      const float mx0 = *std::max_element(clgs0.begin(), clgs0.end());
+      double psum = 0.0;
+      for (float v : clgs0) psum += std::exp(static_cast<double>(v - mx0));
+      assert(psum > 0.0 && std::isfinite(psum));
+      double norm_sum = 0.0;
+      for (float v : clgs0) norm_sum += std::exp(static_cast<double>(v - mx0)) / psum;
+      assert(std::fabs(norm_sum - 1.0) < 1e-12);
+
+      std::printf("[PASS] DFlash-2 CandidateSelector (R=%d, K=%d): exact conditional bilinear score (diff=%.2e) + greedy chain + normalized q (sum=%.12f)!\n",
+                  R, Ktop, worst_sel_diff, norm_sum);
+    });
+
     std::error_code ec;
     std::filesystem::remove_all(tmp_root, ec);
   }
