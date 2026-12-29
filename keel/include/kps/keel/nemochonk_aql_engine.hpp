@@ -14,6 +14,7 @@
 
 #include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
+#include "kps/keel/muse_glimmer_loader.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
 #include "kps/keel/nemochonk_aql_kernels.hpp"
 #include "kps/keel/nemochonk_gguf_loader.hpp"
@@ -327,6 +328,24 @@ struct VisionScatterView {
 
 class NemoChonkAqlEngine {
  public:
+  static constexpr int32_t kMaxMtpDepth = 4;
+  static constexpr int32_t kMaxBatchedVerifyW = 5;
+  static constexpr int32_t kMaxVerifyW = 16;
+  static_assert(kMaxVerifyW <= solospec::kMaxTreeNodes);
+  static constexpr int32_t kMinpMaxCands = 1024;
+
+  struct MinpRowData {
+    int32_t count = 0;
+    int32_t overflow = 0;
+    int32_t best_id = 0;
+    float max_logit = 0.0f;
+    std::span<const int32_t> ids;
+    std::span<const float> logits;
+    const float* raw_full_row = nullptr;  // populated only when overflow != 0
+    int32_t vocab_size = 0;
+    bool is_draft_vocab = false;
+  };
+
   NemoChonkAqlEngine() = default;
   ~NemoChonkAqlEngine() { shutdown(); }
 
@@ -643,13 +662,16 @@ class NemoChonkAqlEngine {
   [[nodiscard]] size_t slot_prefill_streams_bytes(int32_t slot) const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return 0;
-    return slots_[static_cast<size_t>(slot)].prefill_streams_buf.size;
+    const auto& s = slots_[static_cast<size_t>(slot)];
+    return s.prefill_streams_buf.size + s.prefill_df_taps_buf.size;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (slot < 0 || static_cast<size_t>(slot) >= mslots_.size()) return 0;
-    return mslots_[static_cast<size_t>(slot)].prefill_streams_buf.size;
+    const auto& s = mslots_[static_cast<size_t>(slot)];
+    return s.prefill_streams_buf.size + s.prefill_df_taps_buf.size;
 #else
     if (slot < 0 || static_cast<size_t>(slot) >= host_slots_.size()) return 0;
-    return host_slots_[static_cast<size_t>(slot)].prefill_streams.capacity() * sizeof(float);
+    const auto& s = host_slots_[static_cast<size_t>(slot)];
+    return (s.prefill_streams.capacity() + s.prefill_df_taps.capacity()) * sizeof(float);
 #endif
   }
   [[nodiscard]] size_t total_prefill_streams_bytes() const noexcept {
@@ -661,15 +683,22 @@ class NemoChonkAqlEngine {
     if (slot < 0 || slot >= max_slots()) return;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (static_cast<size_t>(slot) >= slots_.size()) return;
-    if (kfd_) kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_streams_buf);
+    if (kfd_) {
+      kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_streams_buf);
+      kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_df_taps_buf);
+    }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (static_cast<size_t>(slot) >= mslots_.size()) return;
     metal_dev_.free_shared(mslots_[static_cast<size_t>(slot)].prefill_streams_buf);
+    metal_dev_.free_shared(mslots_[static_cast<size_t>(slot)].prefill_df_taps_buf);
 #else
     if (static_cast<size_t>(slot) >= host_slots_.size()) return;
     auto& ps = host_slots_[static_cast<size_t>(slot)].prefill_streams;
     ps.clear();
     ps.shrink_to_fit();
+    auto& dt = host_slots_[static_cast<size_t>(slot)].prefill_df_taps;
+    dt.clear();
+    dt.shrink_to_fit();
 #endif
   }
   // Save a lightweight host-RAM GDP state checkpoint at the slot's current pos so
@@ -732,6 +761,8 @@ class NemoChonkAqlEngine {
     s.cur_pos = s.ckpt_pos;
     s.mtp_pos = std::max(0, s.ckpt_pos - 1);
     s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    s.df_pending_taps = 0;
+    if (!(s.df_synced && s.df_ctx_pos == s.ckpt_pos)) s.df_synced = false;
     out_pos = s.ckpt_pos;
     return true;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -748,6 +779,8 @@ class NemoChonkAqlEngine {
     s.cur_pos = s.ckpt_pos;
     s.mtp_pos = std::max(0, s.ckpt_pos - 1);
     s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    s.df_pending_taps = 0;
+    if (!(s.df_synced && s.df_ctx_pos == s.ckpt_pos)) s.df_synced = false;
     out_pos = s.ckpt_pos;
     return true;
 #else
@@ -760,6 +793,8 @@ class NemoChonkAqlEngine {
     s.cur_pos = s.ckpt_pos;
     s.mtp_pos = std::max(0, s.ckpt_pos - 1);
     s.mtp_valid_start = std::max(0, s.ckpt_pos - 1);
+    s.df_pending_taps = 0;
+    if (!(s.df_synced && s.df_ctx_pos == s.ckpt_pos)) s.df_synced = false;
     out_pos = s.ckpt_pos;
     return true;
 #endif
@@ -945,6 +980,13 @@ class NemoChonkAqlEngine {
     s.cur_pos = 0;
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
+    s.df_ctx_pos = 0;
+    s.df_synced = true;
+    s.df_pending_taps = 0;
+    if (kfd_) {
+      kfd_->free_buffer(s.df_ctx_k_buf);
+      kfd_->free_buffer(s.df_ctx_v_buf);
+    }
     clear_slot_checkpoint(slot);
     release_slot_prefill_streams(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
@@ -988,6 +1030,11 @@ class NemoChonkAqlEngine {
     s.cur_pos = 0;
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
+    s.df_ctx_pos = 0;
+    s.df_synced = true;
+    s.df_pending_taps = 0;
+    metal_dev_.free_shared(s.df_ctx_k_buf);
+    metal_dev_.free_shared(s.df_ctx_v_buf);
     clear_slot_checkpoint(slot);
     release_slot_prefill_streams(slot);
     std::fill(s.trunk_last_h.begin(), s.trunk_last_h.end(), 0.0f);
@@ -1016,6 +1063,11 @@ class NemoChonkAqlEngine {
     s.cur_pos = 0;
     s.mtp_pos = 0;
     s.mtp_valid_start = 0;
+    s.df_ctx_pos = 0;
+    s.df_synced = true;
+    s.df_pending_taps = 0;
+    for (auto& v : s.df_ctx_k) std::fill(v.begin(), v.end(), 0.0f);
+    for (auto& v : s.df_ctx_v) std::fill(v.begin(), v.end(), 0.0f);
     clear_slot_checkpoint(slot);
     release_slot_prefill_streams(slot);
     for (auto& v : s.gdp_ssm) std::fill(v.begin(), v.end(), 0.0f);
@@ -1040,6 +1092,7 @@ class NemoChonkAqlEngine {
       for (auto& sl : slots_) {
         invalidate_slot_baked_plans(sl, /*free_ka=*/true);
         kfd_->free_buffer(sl.prefill_streams_buf);
+        kfd_->free_buffer(sl.prefill_df_taps_buf);
         kfd_->free_buffer(sl.gdp_ssm_buf);
         kfd_->free_buffer(sl.gdp_conv_buf);
         sl.dsa_idx_bands.shutdown();
@@ -1051,8 +1104,16 @@ class NemoChonkAqlEngine {
         kfd_->free_buffer(sl.dsa_k_f16_buf);
         kfd_->free_buffer(sl.dsa_v_f16_buf);
         kfd_->free_buffer(sl.dsa_idx_k_buf);
+        kfd_->free_buffer(sl.df_ctx_k_buf);
+        kfd_->free_buffer(sl.df_ctx_v_buf);
       }
       slots_.clear();
+      kfd_->free_buffer(df_weights_slab_);
+      kfd_->free_buffer(df_scratch_buf_);
+      df_layers_.clear();
+      df_fc_ = {};
+      df_hidden_norm_ = 0;
+      df_final_norm_ = 0;
       kfd_->free_buffer(gdp_ssm_trace_buf_);
       kfd_->free_buffer(gdp_conv_trace_buf_);
       kfd_->free_buffer(gdp_solo_ssm_trace_bf16_buf_);
@@ -1101,14 +1162,23 @@ class NemoChonkAqlEngine {
     m_weight_slabs_.clear();
     for (auto& sl : mslots_) {
       metal_dev_.free_shared(sl.prefill_streams_buf);
+      metal_dev_.free_shared(sl.prefill_df_taps_buf);
       metal_dev_.free_shared(sl.gdp_ssm_buf);
       metal_dev_.free_shared(sl.gdp_conv_buf);
       for (auto& ch : sl.kv_chunks) metal_dev_.free_shared(ch);
       sl.kv_chunks.clear();
       metal_dev_.free_shared(sl.chunk_ptrs_buf);
       metal_dev_.free_shared(sl.chunk_f16_ptrs_buf);
+      metal_dev_.free_shared(sl.df_ctx_k_buf);
+      metal_dev_.free_shared(sl.df_ctx_v_buf);
     }
     mslots_.clear();
+    metal_dev_.free_shared(m_df_weights_slab_);
+    metal_dev_.free_shared(m_df_scratch_buf_);
+    m_df_layers_.clear();
+    m_df_fc_ = {};
+    m_df_hidden_norm_ = 0;
+    m_df_final_norm_ = 0;
       metal_dev_.free_shared(m_gdp_ssm_trace_buf_);
       metal_dev_.free_shared(m_gdp_conv_trace_buf_);
       metal_dev_.free_shared(m_solospec_lora_slab_);
@@ -1135,6 +1205,12 @@ class NemoChonkAqlEngine {
     active_slot_ = 0;
     model_loaded_ = false;
     initialized_ = false;
+    dflash2_loaded_ = false;
+    df_cfg_ = {};
+    df_swa_ring_cap_ = 0;
+    df_weights_bytes_ = 0;
+    df_tap_slot_for_block_.clear();
+    df_tap_has_last_block_ = false;
     mtp_draft_vocab_.clear();
     mtp_draft_vocab_active_ = false;
     draft_head_shadow_bytes_ = 0u;
@@ -1242,7 +1318,8 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err,
       const VisionScatterView* vis_scatter = nullptr,
-      bool use_prefill_streams = true) {
+      bool use_prefill_streams = true,
+      bool skip_dflash2_commit = false) {
     if (!model_loaded_) {
       err = "NemoChonk model not loaded";
       return false;
@@ -1273,7 +1350,7 @@ class NemoChonkAqlEngine {
         tokens, eff_begin, eff_end, use_prefill_streams, n_logit_rows, out_argmax,
         (eff_end == arch_.n_blocks) ? out_last_logits : nullptr,
         (eff_end == arch_.n_blocks) ? out_all_h : nullptr,
-        err, vis_scatter);
+        err, vis_scatter, skip_dflash2_commit);
   }
 
   // Run M tokens through the 40-block trunk starting at cur_pos_, updating KV & GDP state.
@@ -1335,7 +1412,8 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool defer_dflash2_commit = false) {
     if (!model_loaded_) {
       err = "NemoChonk model not loaded";
       return false;
@@ -1358,6 +1436,7 @@ class NemoChonkAqlEngine {
         err = "out_all_logits does not support n_logit_rows > max_batch";
         return false;
       }
+      const int32_t total_end = active_pos() + M;
       int32_t off = 0;
       std::vector<int32_t> chunk_vrows;
       std::vector<float> chunk_vembeds;
@@ -1365,6 +1444,9 @@ class NemoChonkAqlEngine {
         const int32_t chunk = std::min(opts_.max_batch, M - off);
         const bool is_last = (off + chunk == M);
         const int32_t lr = is_last ? std::min(n_logit_rows, chunk) : 0;
+        const bool skip_df =
+            dflash2_loaded_ && !defer_dflash2_commit && df_cfg_.sliding_window > 0 &&
+            (active_pos() + chunk + df_cfg_.sliding_window <= total_end);
         VisionScatterView cview{};
         const VisionScatterView* cview_ptr = nullptr;
         if (vis_scatter && vis_scatter->n_rows > 0) {
@@ -1373,7 +1455,8 @@ class NemoChonkAqlEngine {
         }
         if (!forward_trunk_chunk(tokens.subspan(static_cast<size_t>(off), static_cast<size_t>(chunk)),
                                  lr, out_argmax, is_last ? out_last_logits : nullptr, out_all_h, err,
-                                 is_last ? out_all_logits : nullptr, cview_ptr)) {
+                                 is_last ? out_all_logits : nullptr, cview_ptr,
+                                 is_last ? defer_dflash2_commit : false, skip_df)) {
           return false;
         }
         off += chunk;
@@ -1381,7 +1464,228 @@ class NemoChonkAqlEngine {
       return true;
     }
     return forward_trunk_chunk(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h, err,
-                               out_all_logits, vis_scatter);
+                               out_all_logits, vis_scatter, defer_dflash2_commit, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Clean-room Apache-2.0 5-Layer Pure-SWA DFlash-2 Drafter API
+  // -------------------------------------------------------------------------
+  [[nodiscard]] bool has_dflash2() const noexcept { return dflash2_loaded_; }
+  [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept { return df_cfg_; }
+  [[nodiscard]] size_t dflash2_weights_bytes() const noexcept { return df_weights_bytes_; }
+
+  [[nodiscard]] bool slot_dflash2_synced(int32_t slot) const noexcept {
+    if (!dflash2_loaded_ || slot < 0 || slot >= max_slots()) return false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (static_cast<size_t>(slot) >= slots_.size()) return false;
+    const auto& s = slots_[static_cast<size_t>(slot)];
+    return s.df_synced && s.df_ctx_pos == s.cur_pos;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (static_cast<size_t>(slot) >= mslots_.size()) return false;
+    const auto& s = mslots_[static_cast<size_t>(slot)];
+    return s.df_synced && s.df_ctx_pos == s.cur_pos;
+#else
+    if (static_cast<size_t>(slot) >= host_slots_.size()) return false;
+    const auto& s = host_slots_[static_cast<size_t>(slot)];
+    return s.df_synced && s.df_ctx_pos == s.cur_pos;
+#endif
+  }
+
+  [[nodiscard]] int32_t slot_dflash2_ctx_pos(int32_t slot) const noexcept {
+    if (slot < 0 || slot >= max_slots()) return 0;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return (static_cast<size_t>(slot) < slots_.size()) ? slots_[static_cast<size_t>(slot)].df_ctx_pos : 0;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return (static_cast<size_t>(slot) < mslots_.size()) ? mslots_[static_cast<size_t>(slot)].df_ctx_pos : 0;
+#else
+    return (static_cast<size_t>(slot) < host_slots_.size()) ? host_slots_[static_cast<size_t>(slot)].df_ctx_pos : 0;
+#endif
+  }
+
+  bool load_dflash2_dir(const std::filesystem::path& dir_path, std::string& err) {
+    if (!model_loaded_) {
+      err = "NemoChonk model must be loaded before load_dflash2_dir";
+      return false;
+    }
+    const std::filesystem::path cfg_path = dir_path / "config.json";
+    std::ifstream cf(cfg_path, std::ios::binary);
+    if (!cf.good()) {
+      err = "load_dflash2_dir: cannot open " + cfg_path.string();
+      return false;
+    }
+    const std::string cfg_src((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    MuseDFlash2Config dcfg{};
+    if (!parse_muse_dflash2_config_json(cfg_src, dcfg, err)) return false;
+    if (dcfg.dim != arch_.dim) {
+      err = "load_dflash2_dir: hidden_size " + std::to_string(dcfg.dim) +
+            " != target dim " + std::to_string(arch_.dim);
+      return false;
+    }
+    if (dcfg.n_layers < 1 || dcfg.intermediate_size < 1 || dcfg.n_heads < 1 ||
+        dcfg.n_kv_heads < 1 || (dcfg.n_heads % dcfg.n_kv_heads) != 0) {
+      err = "load_dflash2_dir: invalid layer/head dimensions";
+      return false;
+    }
+    if (dcfg.head_dim < 2 || (dcfg.head_dim & 1) != 0 || dcfg.head_dim > 128) {
+      err = "load_dflash2_dir: head_dim must be even and in 2..128";
+      return false;
+    }
+    if (dcfg.block_size < 2 || dcfg.block_size > kMaxVerifyW) {
+      err = "load_dflash2_dir: block_size must be in 2.." + std::to_string(kMaxVerifyW);
+      return false;
+    }
+    if (dcfg.conv_group_size < 1 || (dcfg.dim % dcfg.conv_group_size) != 0) {
+      err = "load_dflash2_dir: conv_group_size must divide hidden_size";
+      return false;
+    }
+    if (dcfg.target_layer_ids.empty()) {
+      err = "load_dflash2_dir: target_layer_ids must not be empty";
+      return false;
+    }
+    std::vector<int32_t> tap_slot(static_cast<size_t>(arch_.n_blocks), -1);
+    bool has_last = false;
+    for (size_t i = 0; i < dcfg.target_layer_ids.size(); ++i) {
+      const int32_t lid = dcfg.target_layer_ids[i];
+      if (lid < 0 || lid >= arch_.n_blocks) {
+        err = "load_dflash2_dir: target_layer_id " + std::to_string(lid) + " out of range";
+        return false;
+      }
+      if (tap_slot[static_cast<size_t>(lid)] >= 0) {
+        err = "load_dflash2_dir: duplicate target_layer_id " + std::to_string(lid);
+        return false;
+      }
+      tap_slot[static_cast<size_t>(lid)] = static_cast<int32_t>(i);
+      if (lid == arch_.n_blocks - 1) has_last = true;
+    }
+
+    MuseSafetensorsArchive archive;
+    if (!archive.open_directory(dir_path, err)) return false;
+    MuseDFlash2Weights dw{};
+    if (!MuseGlimmerLoader::bind_dflash2(archive, dcfg, dw, err)) return false;
+
+    const int32_t ring_cap = std::max<int32_t>(1, dcfg.sliding_window);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    if (!k_.df2_swiglu || !k_.df2_conv || !k_.df2_qk_norm_rope ||
+        !k_.df2_bidir_attn || !k_.df2_scatter_tap) {
+      err = "load_dflash2_dir: HSACO missing DFlash-2 kernels (rebuild nemochonk HSACO with dflash2_aql_kernels.hpp)";
+      return false;
+    }
+    if (!upload_dflash2_weights_aql(dcfg, dw, ring_cap, err)) return false;
+    if (!alloc_dflash2_scratch_aql(dcfg, err)) return false;
+    for (auto& sl : slots_) {
+      invalidate_slot_baked_plans(sl);
+      kfd_->free_buffer(sl.df_ctx_k_buf);
+      kfd_->free_buffer(sl.df_ctx_v_buf);
+      kfd_->free_buffer(sl.prefill_df_taps_buf);
+      sl.df_ctx_pos = 0;
+      sl.df_synced = (sl.cur_pos == 0);
+      sl.df_pending_taps = 0;
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (!mk_.df2_swiglu || !mk_.df2_conv || !mk_.df2_qk_norm_rope ||
+        !mk_.df2_bidir_attn || !mk_.df2_scatter_tap) {
+      err = "load_dflash2_dir: Metal library missing DFlash-2 kernels";
+      return false;
+    }
+    if (!upload_dflash2_weights_metal(dcfg, dw, ring_cap, err)) return false;
+    if (!alloc_dflash2_scratch_metal(dcfg, err)) return false;
+    for (auto& sl : mslots_) {
+      metal_dev_.free_shared(sl.df_ctx_k_buf);
+      metal_dev_.free_shared(sl.df_ctx_v_buf);
+      metal_dev_.free_shared(sl.prefill_df_taps_buf);
+      sl.df_ctx_pos = 0;
+      sl.df_synced = (sl.cur_pos == 0);
+      sl.df_pending_taps = 0;
+    }
+#else
+    if (!load_dflash2_weights_host(dcfg, dw, ring_cap, err)) return false;
+    for (auto& sl : host_slots_) {
+      sl.df_ctx_pos = 0;
+      sl.df_synced = (sl.cur_pos == 0);
+      sl.df_pending_taps = 0;
+      sl.prefill_df_taps.clear();
+      sl.prefill_df_taps.shrink_to_fit();
+      const size_t kv_elems = static_cast<size_t>(ring_cap) *
+                              static_cast<size_t>(dcfg.n_kv_heads) *
+                              static_cast<size_t>(dcfg.head_dim);
+      sl.df_ctx_k.assign(static_cast<size_t>(dcfg.n_layers), std::vector<float>(kv_elems, 0.0f));
+      sl.df_ctx_v.assign(static_cast<size_t>(dcfg.n_layers), std::vector<float>(kv_elems, 0.0f));
+    }
+#endif
+    df_cfg_ = std::move(dcfg);
+    df_swa_ring_cap_ = ring_cap;
+    df_tap_slot_for_block_ = std::move(tap_slot);
+    df_tap_has_last_block_ = has_last;
+    dflash2_loaded_ = true;
+    return true;
+  }
+
+  bool commit_dflash2_taps(int32_t n_commit, std::string& err) {
+    if (!dflash2_loaded_ || n_commit <= 0) return true;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return commit_dflash2_taps_aql(active_slot_, n_commit, err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return commit_dflash2_taps_metal(active_slot_, n_commit, err);
+#else
+    return commit_dflash2_taps_host(active_slot_, n_commit, err);
+#endif
+  }
+
+  // Run one 5-layer DFlash-2 draft block pass on `[anchor_tok, mask_id x n_draft]`,
+  // returning `n_draft` draft token IDs (mapped to target vocab when d2t is active)
+  // and optional per-row logits (`[n_draft][head_vocab]`).
+  bool dflash2_draft_block(
+      int32_t anchor_tok,
+      int32_t n_draft_override,
+      std::vector<int32_t>& out_draft_toks,
+      std::vector<std::vector<float>>* out_draft_logits,
+      std::string& err) {
+    if (!dflash2_loaded_) {
+      err = "dflash2_draft_block called before load_dflash2_dir";
+      return false;
+    }
+    if (!slot_dflash2_synced(active_slot_)) {
+      err = "dflash2_draft_block: active slot DFlash-2 SWA KV ring is not synced";
+      return false;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return dflash2_draft_block_aql(
+        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return dflash2_draft_block_metal(
+        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, err);
+#else
+    return dflash2_draft_block_host(
+        active_slot_, anchor_tok, n_draft_override, nullptr, out_draft_toks, out_draft_logits, nullptr, err);
+#endif
+  }
+
+  // Sparse min_p DFlash-2 draft block for exact lossless sampled speculative decoding.
+  bool dflash2_draft_block_minp(
+      int32_t anchor_tok,
+      int32_t n_draft_override,
+      float minp_delta,
+      std::vector<int32_t>& out_draft_toks,
+      std::vector<MinpRowData>& out_minp_rows,
+      std::string& err) {
+    if (!dflash2_loaded_) {
+      err = "dflash2_draft_block_minp called before load_dflash2_dir";
+      return false;
+    }
+    if (!slot_dflash2_synced(active_slot_)) {
+      err = "dflash2_draft_block_minp: active slot DFlash-2 SWA KV ring is not synced";
+      return false;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return dflash2_draft_block_aql(
+        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return dflash2_draft_block_metal(
+        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, err);
+#else
+    return dflash2_draft_block_host(
+        active_slot_, anchor_tok, n_draft_override, &minp_delta, out_draft_toks, nullptr, &out_minp_rows, err);
+#endif
   }
 
   // SoloSpec + Tree Verification + Draft Block + Token Embed + MTP Composition APIs
@@ -2078,7 +2382,8 @@ class NemoChonkAqlEngine {
 
     // 2. Verify all (1 + eff_draft) tokens in ONE batched trunk forward pass (pre-baked AQL ring + per-token GDP trace!).
     std::vector<int32_t> verify_argmax;
-    if (!forward_trunk_impl(draft_tokens, eff_draft + 1, verify_argmax, nullptr, nullptr, err)) {
+    if (!forward_trunk_impl(draft_tokens, eff_draft + 1, verify_argmax, nullptr, nullptr, err,
+                            nullptr, nullptr, /*defer_dflash2_commit=*/true)) {
       return false;
     }
 
@@ -2098,40 +2403,9 @@ class NemoChonkAqlEngine {
       emitted.push_back(verify_argmax[static_cast<size_t>(eff_draft)]);
     }
 
-    // 4. Reconcile exact state:
-    // Zero-replay GPU rollback: restore per-token traced GDP state for slot (n_keep - 1),
-    // copy post-output_norm hidden state row (n_keep - 1) into trunk_last_h, and rewind cur_pos!
+    // 4. Reconcile exact state (GDP trace rollback + trunk_last_h + DFlash-2 tap commit if loaded)
     const int32_t n_keep = 1 + n_acc;
-    if (n_keep < eff_draft + 1) {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-      auto& sl = slots_[static_cast<size_t>(active_slot_)];
-      if (!restore_gdp_from_solo_bf16_trace(sl, n_keep - 1, err)) return false;
-      const int32_t D = arch_.dim;
-      const float* final_h_ptr =
-          reinterpret_cast<const float*>(scratch_buf_.cpu_bytes() + sc_.norm1_f32_off);
-      std::memcpy(sl.trunk_last_h.data(),
-                  final_h_ptr + static_cast<size_t>(n_keep - 1) * D,
-                  static_cast<size_t>(D) * sizeof(float));
-      sl.cur_pos = base_pos + n_keep;
-#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-      auto& sl = mslots_[static_cast<size_t>(active_slot_)];
-      if (!restore_gdp_from_trace_metal(sl, n_keep - 1, err)) return false;
-      const int32_t D = arch_.dim;
-      const float* final_h_ptr =
-          reinterpret_cast<const float*>(m_scratch_buf_.host_bytes() + sc_.norm1_f32_off);
-      std::memcpy(sl.trunk_last_h.data(),
-                  final_h_ptr + static_cast<size_t>(n_keep - 1) * D,
-                  static_cast<size_t>(D) * sizeof(float));
-      sl.cur_pos = base_pos + n_keep;
-#else
-      restore_gdp_state();
-      set_active_pos(base_pos);
-      std::vector<int32_t> dummy_am;
-      std::span<const int32_t> keep_span(draft_tokens.data(), static_cast<size_t>(n_keep));
-      if (!forward_trunk_impl(keep_span, 0, dummy_am, nullptr, nullptr, err)) return false;
-#endif
-    }
-    set_active_mtp_pos(std::max(0, active_pos() - 1));
+    if (!rollback_mtp_chain(base_pos, n_keep, eff_draft + 1, err)) return false;
     stats.mtp_accepted = n_acc;
     stats.tokens_emitted = static_cast<int32_t>(emitted.size());
     stats.wall_ms = std::chrono::duration<double, std::milli>(
@@ -2139,24 +2413,6 @@ class NemoChonkAqlEngine {
                         .count();
     return true;
   }
-
-  static constexpr int32_t kMaxMtpDepth = 4;
-  static constexpr int32_t kMaxBatchedVerifyW = 5;
-  static constexpr int32_t kMaxVerifyW = 16;
-  static_assert(kMaxVerifyW <= solospec::kMaxTreeNodes);
-  static constexpr int32_t kMinpMaxCands = 1024;
-
-  struct MinpRowData {
-    int32_t count = 0;
-    int32_t overflow = 0;
-    int32_t best_id = 0;
-    float max_logit = 0.0f;
-    std::span<const int32_t> ids;
-    std::span<const float> logits;
-    const float* raw_full_row = nullptr;  // populated only when overflow != 0
-    int32_t vocab_size = 0;
-    bool is_draft_vocab = false;
-  };
 
   [[nodiscard]] bool supports_minp_extract() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
@@ -2304,7 +2560,8 @@ class NemoChonkAqlEngine {
       err = "verify_mtp_chain requires 2..16 tokens";
       return false;
     }
-    return forward_trunk_impl(tokens, M, out_argmax, nullptr, nullptr, err, out_all_logits);
+    return forward_trunk_impl(tokens, M, out_argmax, nullptr, nullptr, err, out_all_logits,
+                              nullptr, /*defer_dflash2_commit=*/true);
   }
 
   // Single-slot W-token speculative verify pass using GPU min_p extraction (keeps baked plans active!).
@@ -2336,7 +2593,9 @@ class NemoChonkAqlEngine {
                 static_cast<size_t>(M) * sizeof(float));
     return forward_trunk_chunk_impl(tokens, M, out_argmax, nullptr, nullptr,
                                     std::span<const int32_t>{}, nullptr, false, err,
-                                    nullptr, 1, nullptr, &out_rows);
+                                    nullptr, 1, nullptr, &out_rows,
+                                    0, -1, false, nullptr, nullptr,
+                                    /*defer_dflash2_commit=*/true, /*skip_dflash2_commit=*/false);
 #else
     (void)row_deltas; (void)out_argmax; (void)out_rows;
     err = "verify_mtp_chain_minp requires Catalyst-AQL backend";
@@ -2392,6 +2651,22 @@ class NemoChonkAqlEngine {
                   static_cast<size_t>(D) * sizeof(float));
       sl.cur_pos = base_pos + n_keep;
 #endif
+    }
+    if (dflash2_loaded_) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      auto& df_sl = slots_[static_cast<size_t>(active_slot_)];
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      auto& df_sl = mslots_[static_cast<size_t>(active_slot_)];
+#else
+      auto& df_sl = host_slots_[static_cast<size_t>(active_slot_)];
+#endif
+      const int32_t pending = df_sl.df_pending_taps;
+      df_sl.df_pending_taps = 0;
+      if (df_sl.df_synced && df_sl.df_ctx_pos == base_pos && pending == total_verify) {
+        if (!commit_dflash2_taps(n_keep, err)) return false;
+      } else if (df_sl.df_ctx_pos != base_pos + n_keep) {
+        df_sl.df_synced = false;
+      }
     }
     set_active_mtp_pos(std::max(0, active_pos() - 1));
     return true;
@@ -2909,6 +3184,195 @@ class NemoChonkAqlEngine {
     uint64_t nextn_enorm = 0, nextn_hnorm = 0, nextn_shared_head_norm = 0;
   };
 
+  struct DevDFlash2Layer {
+    uint64_t input_ln = 0, post_attn_ln = 0, q_norm = 0, k_norm = 0;
+    uint64_t attn_conv_base = 0, mlp_conv_base = 0;
+    DevMatrix attn_conv_proj{}, mlp_conv_proj{};
+    DevMatrix q_proj{}, k_proj{}, v_proj{}, o_proj{};
+    DevMatrix mlp_gu{}, mlp_down{};
+  };
+
+  struct PrefillDfTapsLayout {
+    size_t tap_f32_off = 0;
+    size_t tap_bf16_off = 0;
+    size_t total_bytes = 0;
+  };
+
+  [[nodiscard]] PrefillDfTapsLayout compute_prefill_df_taps_layout() const noexcept {
+    PrefillDfTapsLayout lay{};
+    const size_t mb = static_cast<size_t>(std::max<int32_t>(opts_.max_batch, kMaxVerifyW));
+    const size_t K_taps = std::max<size_t>(1u, df_cfg_.target_layer_ids.size());
+    const size_t D = static_cast<size_t>(df_cfg_.dim);
+    lay.tap_f32_off = 0;
+    lay.tap_bf16_off = align_up(mb * K_taps * D * sizeof(float), 256u);
+    lay.total_bytes = align_up(lay.tap_bf16_off + mb * K_taps * D * sizeof(uint16_t), 4096u);
+    return lay;
+  }
+
+  struct DFlash2ScratchLayout {
+    size_t tap_f32_off = 0;
+    size_t tap_bf16_off = 0;
+    size_t ctx_proj_off = 0;
+    size_t ctx_norm_f32_off = 0;
+    size_t ctx_norm_bf16_off = 0;
+    size_t ctx_k_tmp_off = 0;
+    size_t ctx_v_tmp_off = 0;
+    size_t tok_off = 0;
+    size_t h_off = 0;
+    size_t norm_f32_off = 0;
+    size_t act_bf16_off = 0;
+    size_t x_qs_off = 0;
+    size_t x_qd_off = 0;
+    size_t dyn_off = 0;
+    size_t conv_f32_off = 0;
+    size_t delta_off = 0;
+    size_t q_off = 0;
+    size_t k_off = 0;
+    size_t v_off = 0;
+    size_t blk_k_f16_off = 0;
+    size_t blk_v_f16_off = 0;
+    size_t attn_out_off = 0;
+    size_t mlp_gu_off = 0;
+    size_t mlp_h_off = 0;
+    size_t total_bytes = 0;
+  };
+
+  static DFlash2ScratchLayout compute_dflash2_scratch_layout(
+      const MuseDFlash2Config& cfg, int32_t max_batch) noexcept {
+    DFlash2ScratchLayout sc{};
+    size_t off = 0;
+    auto carve = [&](size_t bytes, size_t& out_off) {
+      off = align_up(off, 256u);
+      out_off = off;
+      off += std::max<size_t>(bytes, 256u);
+    };
+    const size_t mb = static_cast<size_t>(std::max<int32_t>(max_batch, kMaxVerifyW));
+    const size_t B = static_cast<size_t>(kMaxVerifyW);
+    const size_t D = static_cast<size_t>(cfg.dim);
+    const size_t H = static_cast<size_t>(cfg.intermediate_size);
+    const size_t qdim = static_cast<size_t>(cfg.n_heads) * static_cast<size_t>(cfg.head_dim);
+    const size_t kvdim = static_cast<size_t>(cfg.n_kv_heads) * static_cast<size_t>(cfg.head_dim);
+    const size_t K_taps = std::max<size_t>(1u, cfg.target_layer_ids.size());
+    const size_t dyn_dim = 4u * (D / static_cast<size_t>(std::max<int32_t>(1, cfg.conv_group_size)));
+    const size_t max_act = std::max({D, H, qdim});
+
+    carve(mb * K_taps * D * sizeof(float), sc.tap_f32_off);
+    carve(mb * K_taps * D * sizeof(uint16_t), sc.tap_bf16_off);
+    carve(mb * D * sizeof(float), sc.ctx_proj_off);
+    carve(mb * D * sizeof(float), sc.ctx_norm_f32_off);
+    carve(mb * D * sizeof(uint16_t), sc.ctx_norm_bf16_off);
+    carve(mb * kvdim * sizeof(float), sc.ctx_k_tmp_off);
+    carve(mb * kvdim * sizeof(float), sc.ctx_v_tmp_off);
+
+    carve(B * sizeof(int32_t), sc.tok_off);
+    carve(B * D * sizeof(float), sc.h_off);
+    carve(B * max_act * sizeof(float), sc.norm_f32_off);
+    carve(B * max_act * sizeof(uint16_t), sc.act_bf16_off);
+    carve(B * max_act * sizeof(int8_t), sc.x_qs_off);
+    carve(B * ((max_act + 31u) / 32u) * sizeof(float), sc.x_qd_off);
+    carve(B * dyn_dim * sizeof(float), sc.dyn_off);
+    carve(B * D * sizeof(float), sc.conv_f32_off);
+    carve(B * D * sizeof(float), sc.delta_off);
+    carve(B * qdim * sizeof(float), sc.q_off);
+    carve(B * kvdim * sizeof(float), sc.k_off);
+    carve(B * kvdim * sizeof(float), sc.v_off);
+    carve(B * kvdim * sizeof(uint16_t), sc.blk_k_f16_off);
+    carve(B * kvdim * sizeof(uint16_t), sc.blk_v_f16_off);
+    carve(B * qdim * sizeof(float), sc.attn_out_off);
+    carve(B * 2u * H * sizeof(float), sc.mlp_gu_off);
+    carve(B * H * sizeof(float), sc.mlp_h_off);
+    sc.total_bytes = align_up(off, 4096u);
+    return sc;
+  }
+
+  static std::vector<float> muse_tensor_to_f32(const MuseTensorView& tv) {
+    const size_t n = tv.numel();
+    std::vector<float> out(n, 0.0f);
+    if (!tv.valid() || n == 0) return out;
+    if (tv.dtype == MuseTensorDtype::F32) {
+      std::memcpy(out.data(), tv.data, n * sizeof(float));
+    } else if (tv.dtype == MuseTensorDtype::BF16) {
+      const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+      for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32_host(p[i]);
+    } else {
+      const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+      for (size_t i = 0; i < n; ++i) out[i] = f16_to_f32_host(p[i]);
+    }
+    return out;
+  }
+
+  static std::vector<uint16_t> muse_tensor_to_bf16(const MuseTensorView& tv) {
+    const size_t n = tv.numel();
+    std::vector<uint16_t> out(n, 0u);
+    if (!tv.valid() || n == 0) return out;
+    if (tv.dtype == MuseTensorDtype::BF16) {
+      std::memcpy(out.data(), tv.data, n * sizeof(uint16_t));
+    } else if (tv.dtype == MuseTensorDtype::F32) {
+      const auto* p = reinterpret_cast<const float*>(tv.data);
+      for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16_host(p[i]);
+    } else {
+      const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+      for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16_host(f16_to_f32_host(p[i]));
+    }
+    return out;
+  }
+
+  void extract_minp_rows_from_host_logits(
+      const float* logits,
+      int32_t n_rows,
+      int32_t V,
+      float delta,
+      bool is_draft_vocab,
+      std::vector<int32_t>& out_best,
+      std::vector<MinpRowData>& out_rows) const {
+    out_best.resize(static_cast<size_t>(n_rows));
+    out_rows.resize(static_cast<size_t>(n_rows));
+    df_host_minp_ids_.assign(static_cast<size_t>(n_rows) * static_cast<size_t>(kMinpMaxCands), 0);
+    df_host_minp_logits_.assign(static_cast<size_t>(n_rows) * static_cast<size_t>(kMinpMaxCands), 0.0f);
+    df_host_minp_full_.assign(logits, logits + static_cast<size_t>(n_rows) * static_cast<size_t>(V));
+    for (int32_t r = 0; r < n_rows; ++r) {
+      const float* row = df_host_minp_full_.data() + static_cast<size_t>(r) * static_cast<size_t>(V);
+      float best_v = -std::numeric_limits<float>::infinity();
+      int32_t best_i = 0;
+      for (int32_t v = 0; v < V; ++v) {
+        if (row[v] > best_v) { best_v = row[v]; best_i = v; }
+      }
+      out_best[static_cast<size_t>(r)] = best_i;
+      auto& mr = out_rows[static_cast<size_t>(r)];
+      mr = {};
+      mr.best_id = best_i;
+      mr.max_logit = best_v;
+      mr.vocab_size = V;
+      mr.is_draft_vocab = is_draft_vocab;
+      int32_t* id_dst = df_host_minp_ids_.data() + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+      float* lg_dst = df_host_minp_logits_.data() + static_cast<size_t>(r) * static_cast<size_t>(kMinpMaxCands);
+      int32_t cnt = 0;
+      if (delta < 0.0f && std::isfinite(best_v)) {
+        const float floor_v = best_v + delta;
+        for (int32_t v = 0; v < V; ++v) {
+          if (row[v] >= floor_v) {
+            if (cnt < kMinpMaxCands) {
+              id_dst[cnt] = v;
+              lg_dst[cnt] = row[v];
+              ++cnt;
+            } else {
+              mr.overflow = 1;
+              break;
+            }
+          }
+        }
+        if (mr.overflow != 0) {
+          mr.count = 0;
+          mr.raw_full_row = row;
+        } else {
+          mr.count = cnt;
+          mr.ids = std::span<const int32_t>(id_dst, static_cast<size_t>(cnt));
+          mr.logits = std::span<const float>(lg_dst, static_cast<size_t>(cnt));
+        }
+      }
+    }
+  }
+
   struct DevLoraSite {
     bool present = false;
     int32_t rank = 0;
@@ -3322,6 +3786,13 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* bf16_wmma64 = nullptr;
     const catalyst::AqlKernelInfo* argmax_f32 = nullptr;
 
+    // Reused from dflash2_aql_kernels.hpp (optional unless --dflash-draft is loaded)
+    const catalyst::AqlKernelInfo* df2_swiglu = nullptr;
+    const catalyst::AqlKernelInfo* df2_conv = nullptr;
+    const catalyst::AqlKernelInfo* df2_qk_norm_rope = nullptr;
+    const catalyst::AqlKernelInfo* df2_bidir_attn = nullptr;
+    const catalyst::AqlKernelInfo* df2_scatter_tap = nullptr;
+
     // Optional Pixtral Vision kernels (reusing k_muse_vis_bf16_wmma64 + k_muse_vis_rope2d_f32).
     const catalyst::AqlKernelInfo* vis_bf16_wmma64 = nullptr;
     const catalyst::AqlKernelInfo* vis_rope2d_f32 = nullptr;
@@ -3501,6 +3972,11 @@ class NemoChonkAqlEngine {
     try_find("k_nc_fitq2_moe_iu8_grouped_m16_c3", k_.fitq2_moe_grouped_m16_c3);
     try_find("k_nc_fitq2_moe_iu8_grouped_m16_c2_w1", k_.fitq2_moe_grouped_m16_c2_w1);
     try_find("k_nc_fitq2_moe_iu8_grouped_m16_c2", k_.fitq2_moe_grouped_m16_c2);
+    try_find("k_muse_swiglu", k_.df2_swiglu);
+    try_find("k_muse_dflash_conv", k_.df2_conv);
+    try_find("k_muse_dflash_qk_norm_rope", k_.df2_qk_norm_rope);
+    try_find("k_muse_dflash_bidir_attn", k_.df2_bidir_attn);
+    try_find("k_dflash2_scatter_tap", k_.df2_scatter_tap);
     return true;
   }
 
@@ -3710,7 +4186,7 @@ class NemoChonkAqlEngine {
     const bool out_is_bf16 = (w.output_weight.format == VellumQuantFormat::BF16);
     const bool out_is_q8 = (w.output_weight.format == VellumQuantFormat::Q8_0);
     if (w.output_weight.data && (out_is_bf16 || out_is_q8) &&
-        w.blocks.size() > static_cast<size_t>(arch_.n_blocks) &&
+        (w.blocks.size() > static_cast<size_t>(arch_.n_blocks) || mtp_draft_vocab_active()) &&
         (w.output_weight.ne[0] % 32u) == 0u) {
       const char* dh_env = std::getenv("ANNUL_NEMOCHONK_DRAFT_HEAD");
       const bool want_bf16 = (dh_env != nullptr && std::string_view(dh_env) == "bf16");
@@ -4163,6 +4639,9 @@ class NemoChonkAqlEngine {
     int32_t cur_pos = 0;
     int32_t mtp_pos = 0;
     int32_t mtp_valid_start = 0;
+    int32_t df_ctx_pos = 0;
+    bool df_synced = true;
+    int32_t df_pending_taps = 0;
     std::vector<float> trunk_last_h;
     std::vector<float> mtp_last_h;
     catalyst::KfdBuffer gdp_ssm_buf{};
@@ -4172,10 +4651,13 @@ class NemoChonkAqlEngine {
     catalyst::KfdBuffer dsa_k_f16_buf{};
     catalyst::KfdBuffer dsa_v_f16_buf{};
     catalyst::KfdBuffer dsa_idx_k_buf{};
+    catalyst::KfdBuffer df_ctx_k_buf{};
+    catalyst::KfdBuffer df_ctx_v_buf{};
     catalyst::KvBands dsa_kv_tq4_bands{};
     catalyst::KvBands dsa_kv_f16_bands{};
     catalyst::KvBands dsa_idx_bands{};
     catalyst::KfdBuffer prefill_streams_buf{};
+    catalyst::KfdBuffer prefill_df_taps_buf{};
     size_t dsa_backed_pages = 0;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
@@ -5491,10 +5973,13 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool defer_dflash2_commit = false,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_impl(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
                                     std::span<const int32_t>{}, out_all_logits, false, err,
-                                    vis_scatter);
+                                    vis_scatter, 1, nullptr, nullptr, 0, -1, false,
+                                    nullptr, nullptr, defer_dflash2_commit, skip_dflash2_commit);
   }
 
   bool forward_trunk_chunk_slice(
@@ -5507,12 +5992,14 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_impl(
         tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
         std::span<const int32_t>{}, nullptr, false, err, vis_scatter,
         /*multi_verify_w=*/1, nullptr, nullptr,
-        block_begin, block_end, use_prefill_streams);
+        block_begin, block_end, use_prefill_streams,
+        nullptr, nullptr, /*defer_dflash2_commit=*/false, skip_dflash2_commit);
   }
 
   bool forward_slots_aql(
@@ -5689,6 +6176,8 @@ class NemoChonkAqlEngine {
                   static_cast<size_t>(D) * sizeof(float));
       ms.cur_pos = base_pos[static_cast<size_t>(i)] + k;
       ms.mtp_pos = std::max(0, ms.cur_pos - 1);
+      ms.df_synced = false;
+      ms.df_pending_taps = 0;
     }
     return true;
   }
@@ -5711,7 +6200,9 @@ class NemoChonkAqlEngine {
       int32_t block_end = -1,
       bool use_prefill_streams = false,
       const std::vector<int32_t>* tap_layers = nullptr,
-      std::vector<std::vector<float>>* out_taps = nullptr) {
+      std::vector<std::vector<float>>* out_taps = nullptr,
+      bool defer_dflash2_commit = false,
+      bool skip_dflash2_commit = false) {
     if (tap_layers && out_taps) {
       out_taps->assign(tap_layers->size(), {});
     }
@@ -5843,8 +6334,11 @@ class NemoChonkAqlEngine {
     const int32_t sl_row_cap = (out_minp_rows == nullptr) ? 16 : 8;
     const bool use_shortlist =
         (sl_ready_ && !want_dense_logits && n_logit_rows >= 1 && n_logit_rows <= sl_row_cap);
+    const bool capture_df_taps =
+        dflash2_loaded_ && !is_multi && !tree_mode && !skip_dflash2_commit &&
+        !df_tap_slot_for_block_.empty() && k_.df2_scatter_tap != nullptr && df_scratch_buf_.va != 0;
     const bool can_use_baked =
-        (is_full_blocks && !use_prefill_streams &&
+        (is_full_blocks && !use_prefill_streams && !skip_dflash2_commit &&
          !has_vis_scatter && !tree_mode && !is_multi && M >= 1 && M <= kMaxVerifyW && n_logit_rows == M &&
          out_all_h == nullptr && out_all_logits == nullptr &&
          !(sl_ready_ && want_dense_logits) &&
@@ -5893,6 +6387,13 @@ class NemoChonkAqlEngine {
                     static_cast<size_t>(arch_.vocab_size) * sizeof(float));
       }
       sl.cur_pos += M;
+      if (dflash2_loaded_) {
+        if (defer_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
+        } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
+          if (!commit_dflash2_taps_aql(active_slot_, M, err)) return false;
+        }
+      }
       return true;
     }
 
@@ -6271,7 +6772,34 @@ class NemoChonkAqlEngine {
     // 2. Trunk blocks [eff_block_begin, eff_block_end) (with fused wide_write_read_rms!)
     bool next_attn_preloaded = false;
     bool final_head_preloaded = false;
-    const int32_t n_final = out_all_h ? M : std::max(1, n_logit_rows);
+    const int32_t n_final =
+        (out_all_h || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
+    uint64_t tap_dst_f32_va = df_scratch_buf_.va + df_sc_.tap_f32_off;
+    uint64_t tap_dst_bf16_va = df_scratch_buf_.va + df_sc_.tap_bf16_off;
+    if (capture_df_taps && use_prefill_streams) {
+      PrefillDfTapsLayout pt_lay{};
+      if (!ensure_slot_prefill_df_taps_aql(sl, pt_lay, err)) return false;
+      tap_dst_f32_va = sl.prefill_df_taps_buf.va + pt_lay.tap_f32_off;
+      tap_dst_bf16_va = sl.prefill_df_taps_buf.va + pt_lay.tap_bf16_off;
+    }
+    auto emit_df_scatter_tap = [&](int32_t blk_idx) -> bool {
+      if (!capture_df_taps || blk_idx < 0 ||
+          static_cast<size_t>(blk_idx) >= df_tap_slot_for_block_.size()) {
+        return true;
+      }
+      const int32_t tap_idx = df_tap_slot_for_block_[static_cast<size_t>(blk_idx)];
+      if (tap_idx < 0) return true;
+      return emit(k_.df2_scatter_tap, static_cast<uint32_t>((D + 255) / 256),
+                  static_cast<uint32_t>(M), 1, 256, 1, 1,
+                  [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
+                           kp.push_ptr(tap_dst_f32_va, err) &&
+                           kp.push_ptr(tap_dst_bf16_va, err) &&
+                           kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
+                           kp.push<int32_t>(static_cast<int32_t>(df_cfg_.target_layer_ids.size()), err) &&
+                           kp.push<int32_t>(tap_idx, err);
+                  });
+    };
     for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
       const auto& db = dev_blocks_[static_cast<size_t>(b)];
       const bool dual_shortcut = db.has_moe && db.has_shortcut_moe && (db.hc_moe_read != 0);
@@ -6307,6 +6835,7 @@ class NemoChonkAqlEngine {
                   })) {
           return false;
         }
+        if (b == eff_block_begin && b > 0 && !emit_df_scatter_tap(b - 1)) return false;
       }
       next_attn_preloaded = false;
 
@@ -7149,6 +7678,7 @@ class NemoChonkAqlEngine {
       // FFN sublayer (Dense OR Latent Shortcut MXFP4 MoE)
       auto emit_ffn_write_and_next = [&](uint64_t ffn_upd2_va) -> bool {
         auto maybe_capture_tap = [&]() -> bool {
+          if (!emit_df_scatter_tap(b)) return false;
           if (!tap_layers || !out_taps || tap_layers->empty()) return true;
           for (size_t ti = 0; ti < tap_layers->size(); ++ti) {
             if ((*tap_layers)[ti] == b) {
@@ -7837,6 +8367,8 @@ class NemoChonkAqlEngine {
         }
         ms.cur_pos += 1;
         ms.mtp_pos = std::max(0, ms.cur_pos - 1);
+        ms.df_synced = false;
+        ms.df_pending_taps = 0;
       }
       return true;
     }
@@ -7874,6 +8406,24 @@ class NemoChonkAqlEngine {
     }
     if (!tree_mode) {
       sl.cur_pos += M;
+      if (dflash2_loaded_) {
+        if (skip_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = sl.cur_pos;
+          else sl.df_synced = false;
+          sl.df_pending_taps = 0;
+        } else if (defer_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
+        } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
+          if (!commit_dflash2_taps_aql(active_slot_, M, err, /*from_prefill_taps=*/use_prefill_streams)) {
+            return false;
+          }
+        } else {
+          sl.df_synced = false;
+        }
+      }
+    } else {
+      sl.df_synced = false;
+      sl.df_pending_taps = 0;
     }
     return true;
   }
@@ -10833,11 +11383,653 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool upload_dflash2_weights_aql(
+      const MuseDFlash2Config& cfg,
+      const MuseDFlash2Weights& dw,
+      int32_t ring_cap,
+      std::string& err) {
+    kfd_->free_buffer(df_weights_slab_);
+    df_layers_.clear();
+    df_fc_ = {};
+    df_hidden_norm_ = 0;
+    df_final_norm_ = 0;
+    df_weights_bytes_ = 0;
+
+    struct PackItem {
+      bool is_vec = false;
+      std::vector<float> f32;
+      std::vector<uint16_t> bf16;
+      size_t off = 0;
+      uint64_t* dst_va = nullptr;
+    };
+    std::vector<PackItem> items;
+    items.reserve(static_cast<size_t>(cfg.n_layers) * 14u + 4u);
+    size_t total = 0;
+
+    auto add_vec = [&](const MuseTensorView& tv, uint64_t* dst_va) {
+      if (!tv.valid()) return;
+      PackItem it{};
+      it.is_vec = true;
+      it.f32 = muse_tensor_to_f32(tv);
+      total = align_up(total, 256u);
+      it.off = total;
+      it.dst_va = dst_va;
+      total += it.f32.size() * sizeof(float);
+      items.push_back(std::move(it));
+    };
+    auto add_mat = [&](const MuseTensorView& tv, DevMatrix& dm) {
+      if (!tv.valid()) return;
+      PackItem it{};
+      it.is_vec = false;
+      it.bf16 = muse_tensor_to_bf16(tv);
+      total = align_up(total, 256u);
+      it.off = total;
+      dm = {};
+      dm.kind = MatKind::BF16;
+      dm.rows = static_cast<int32_t>(tv.rows());
+      dm.cols = static_cast<int32_t>(tv.cols());
+      it.dst_va = &dm.va;
+      total += it.bf16.size() * sizeof(uint16_t);
+      items.push_back(std::move(it));
+    };
+    auto add_concat_mat = [&](const MuseTensorView& tv_a, const MuseTensorView& tv_b, DevMatrix& dm) {
+      PackItem it{};
+      it.is_vec = false;
+      it.bf16 = muse_tensor_to_bf16(tv_a);
+      auto b2 = muse_tensor_to_bf16(tv_b);
+      it.bf16.insert(it.bf16.end(), b2.begin(), b2.end());
+      total = align_up(total, 256u);
+      it.off = total;
+      dm = {};
+      dm.kind = MatKind::BF16;
+      dm.rows = static_cast<int32_t>(tv_a.rows() + tv_b.rows());
+      dm.cols = static_cast<int32_t>(tv_a.cols());
+      it.dst_va = &dm.va;
+      total += it.bf16.size() * sizeof(uint16_t);
+      items.push_back(std::move(it));
+    };
+
+    add_mat(dw.fc, df_fc_);
+    add_vec(dw.hidden_norm, &df_hidden_norm_);
+    add_vec(dw.norm, &df_final_norm_);
+    df_layers_.resize(static_cast<size_t>(cfg.n_layers));
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+      const auto& sl = dw.layers[static_cast<size_t>(l)];
+      auto& dl = df_layers_[static_cast<size_t>(l)];
+      add_vec(sl.input_layernorm, &dl.input_ln);
+      add_vec(sl.post_attention_layernorm, &dl.post_attn_ln);
+      add_vec(sl.q_norm, &dl.q_norm);
+      add_vec(sl.k_norm, &dl.k_norm);
+      if (sl.attn_conv_base.valid() && sl.attn_conv_proj.valid()) {
+        add_vec(sl.attn_conv_base, &dl.attn_conv_base);
+        add_mat(sl.attn_conv_proj, dl.attn_conv_proj);
+      }
+      if (sl.mlp_conv_base.valid() && sl.mlp_conv_proj.valid()) {
+        add_vec(sl.mlp_conv_base, &dl.mlp_conv_base);
+        add_mat(sl.mlp_conv_proj, dl.mlp_conv_proj);
+      }
+      add_mat(sl.q_proj, dl.q_proj);
+      add_mat(sl.k_proj, dl.k_proj);
+      add_mat(sl.v_proj, dl.v_proj);
+      add_mat(sl.o_proj, dl.o_proj);
+      add_concat_mat(sl.mlp_gate_proj, sl.mlp_up_proj, dl.mlp_gu);
+      add_mat(sl.mlp_down_proj, dl.mlp_down);
+    }
+
+    const size_t alloc_sz = align_up(std::max<size_t>(4096u, total), 4096u);
+    if (!kfd_->alloc_coherent_uma(alloc_sz, 2ull << 20, df_weights_slab_, err)) return false;
+    uint8_t* dst = df_weights_slab_.cpu_bytes();
+    for (const auto& it : items) {
+      if (it.is_vec) {
+        std::memcpy(dst + it.off, it.f32.data(), it.f32.size() * sizeof(float));
+      } else {
+        std::memcpy(dst + it.off, it.bf16.data(), it.bf16.size() * sizeof(uint16_t));
+      }
+      *it.dst_va = df_weights_slab_.va + it.off;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    df_weights_bytes_ = alloc_sz;
+    df_kv_layer_bytes_ = static_cast<size_t>(ring_cap) *
+                         static_cast<size_t>(cfg.n_kv_heads) *
+                         static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+    return true;
+  }
+
+  bool alloc_dflash2_scratch_aql(const MuseDFlash2Config& cfg, std::string& err) {
+    kfd_->free_buffer(df_scratch_buf_);
+    df_sc_ = compute_dflash2_scratch_layout(cfg, opts_.max_batch);
+    return kfd_->alloc_coherent_uma(df_sc_.total_bytes, 2ull << 20, df_scratch_buf_, err);
+  }
+
+  bool ensure_dflash2_slot_backed_aql(SlotState& sl, std::string& err) {
+    if (sl.df_ctx_k_buf.size > 0 && sl.df_ctx_v_buf.size > 0) return true;
+    const size_t kv_total = align_up(
+        static_cast<size_t>(df_cfg_.n_layers) * df_kv_layer_bytes_, 4096u);
+    if (!kfd_->alloc_coherent_uma(kv_total, 2ull << 20, sl.df_ctx_k_buf, err)) return false;
+    if (!kfd_->alloc_coherent_uma(kv_total, 2ull << 20, sl.df_ctx_v_buf, err)) {
+      kfd_->free_buffer(sl.df_ctx_k_buf);
+      return false;
+    }
+    std::memset(sl.df_ctx_k_buf.cpu_ptr, 0, sl.df_ctx_k_buf.size);
+    std::memset(sl.df_ctx_v_buf.cpu_ptr, 0, sl.df_ctx_v_buf.size);
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+  }
+
+  bool ensure_slot_prefill_df_taps_aql(SlotState& sl, PrefillDfTapsLayout& out_lay, std::string& err) {
+    out_lay = compute_prefill_df_taps_layout();
+    if (sl.prefill_df_taps_buf.size >= out_lay.total_bytes && sl.prefill_df_taps_buf.cpu_ptr) {
+      return true;
+    }
+    kfd_->free_buffer(sl.prefill_df_taps_buf);
+    return kfd_->alloc_coherent_uma(out_lay.total_bytes, 2ull << 20, sl.prefill_df_taps_buf, err);
+  }
+
+  bool commit_dflash2_taps_aql(
+      int32_t slot_id, int32_t n_commit, std::string& err, bool from_prefill_taps = false) {
+    if (!dflash2_loaded_ || n_commit <= 0) return true;
+    auto& sl = slots_[static_cast<size_t>(slot_id)];
+    if (!ensure_dflash2_slot_backed_aql(sl, err)) return false;
+
+    const int32_t D = df_cfg_.dim;
+    const int32_t concat_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
+    // Never write more than df_swa_ring_cap_ rows in one dispatch (prevents ring-slot write races).
+    const int32_t skip_rows = (df_swa_ring_cap_ > 0 && n_commit > df_swa_ring_cap_)
+                                  ? (n_commit - df_swa_ring_cap_)
+                                  : 0;
+    const int32_t eff_commit = n_commit - skip_rows;
+    const int32_t pos0 = sl.df_ctx_pos + skip_rows;
+    const size_t tap_skip_elems = static_cast<size_t>(skip_rows) * static_cast<size_t>(concat_dim);
+    auto df_va = [&](size_t off) -> uint64_t { return df_scratch_buf_.va + off; };
+    const PrefillDfTapsLayout pt_lay = compute_prefill_df_taps_layout();
+    const uint64_t src_tap_f32_base =
+        (from_prefill_taps && sl.prefill_df_taps_buf.va != 0)
+            ? (sl.prefill_df_taps_buf.va + pt_lay.tap_f32_off)
+            : df_va(df_sc_.tap_f32_off);
+    const uint64_t src_tap_bf16_base =
+        (from_prefill_taps && sl.prefill_df_taps_buf.va != 0)
+            ? (sl.prefill_df_taps_buf.va + pt_lay.tap_bf16_off)
+            : df_va(df_sc_.tap_bf16_off);
+
+    uint8_t* ka_host = kernarg_buf_.cpu_bytes();
+    const uint64_t ka_va = kernarg_buf_.va;
+    const size_t ka_cap = kernarg_buf_.size;
+    size_t ka_off = 0;
+    const auto hctx = kfd_->hidden_kernarg_context();
+    std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+    pkts.reserve(64);
+    auto flush = [&]() -> bool {
+      if (pkts.empty()) return true;
+      if (!kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) return false;
+      pkts.clear();
+      ka_off = 0;
+      return true;
+    };
+    auto emit_impl = [&](const catalyst::AqlKernelInfo* ki,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         uint16_t bx, uint16_t by, uint16_t bz,
+                         bool barrier,
+                         auto&& pack_fn) -> bool {
+      const size_t align = std::max<size_t>(16u, ki->kernarg_segment_align);
+      ka_off = align_up(ka_off, align);
+      if (ka_off + ki->kernarg_segment_size > ka_cap) {
+        if (!flush()) return false;
+        ka_off = align_up(ka_off, align);
+      }
+      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
+      if (!pack_fn(kp)) return false;
+      if (!kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
+      catalyst::AqlKernelDispatchPacket pkt{};
+      if (!kfd_->make_dispatch_packet(hsaco_, *ki, ka_va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
+        return false;
+      }
+      if (!barrier) {
+        pkt.header = catalyst::make_aql_header(
+            catalyst::kAqlPacketTypeKernelDispatch, false,
+            catalyst::kAqlFenceScopeAgent, catalyst::kAqlFenceScopeAgent);
+      }
+      pkts.push_back(pkt);
+      ka_off += ki->kernarg_segment_size;
+      return true;
+    };
+    auto emit_lin = [&](const DevMatrix& mat, uint64_t x_f32, uint64_t x_bf16,
+                        uint64_t y_va, int32_t m_rows, int32_t add_r, bool bar = true) -> bool {
+      return emit_linear_aql(emit_impl, mat, x_f32, 0ull, 0ull, x_bf16, y_va, m_rows, add_r, bar, err);
+    };
+
+    if (!emit_lin(df_fc_, src_tap_f32_base + tap_skip_elems * sizeof(float),
+                  src_tap_bf16_base + tap_skip_elems * sizeof(uint16_t),
+                  df_va(df_sc_.ctx_proj_off), eff_commit, 0) ||
+        !emit_impl(k_.rms_norm, static_cast<uint32_t>(eff_commit), 1, 1, 256, 1, 1, true,
+                   [&](catalyst::KernargPacker& kp) {
+                     return kp.push_ptr(df_va(df_sc_.ctx_proj_off), err) &&
+                            kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                            kp.push_ptr(df_hidden_norm_, err) &&
+                            kp.push_ptr(df_va(df_sc_.ctx_norm_f32_off), err) &&
+                            kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                            kp.push_ptr(df_va(df_sc_.ctx_norm_bf16_off), err) &&
+                            kp.push<int32_t>(eff_commit, err) && kp.push<int32_t>(D, err) &&
+                            kp.push<float>(df_cfg_.rms_norm_eps, err);
+                   })) {
+      return false;
+    }
+
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = df_layers_[static_cast<size_t>(l)];
+      const uint64_t kc = sl.df_ctx_k_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
+      const uint64_t vc = sl.df_ctx_v_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
+      if (!emit_lin(dl.k_proj, df_va(df_sc_.ctx_norm_f32_off), df_va(df_sc_.ctx_norm_bf16_off),
+                    df_va(df_sc_.ctx_k_tmp_off), eff_commit, 0, true) ||
+          !emit_lin(dl.v_proj, df_va(df_sc_.ctx_norm_f32_off), df_va(df_sc_.ctx_norm_bf16_off),
+                    df_va(df_sc_.ctx_v_tmp_off), eff_commit, 0, false) ||
+          !emit_impl(k_.df2_qk_norm_rope, static_cast<uint32_t>(df_cfg_.n_kv_heads),
+                     static_cast<uint32_t>(eff_commit), 1, 64, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.ctx_k_tmp_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.ctx_v_tmp_off), err) &&
+                              kp.push_ptr(dl.k_norm, err) &&
+                              kp.push_ptr(kc, err) && kp.push_ptr(vc, err) &&
+                              kp.push<int32_t>(pos0, err) && kp.push<int32_t>(eff_commit, err) &&
+                              kp.push<int32_t>(df_cfg_.n_kv_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(df_swa_ring_cap_, err) &&
+                              kp.push<int32_t>(0, err) &&
+                              kp.push<float>(df_cfg_.rope_theta, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     })) {
+        return false;
+      }
+    }
+    if (!flush()) return false;
+    sl.df_ctx_pos = pos0 + eff_commit;
+    return true;
+  }
+
+  bool dflash2_draft_block_aql(
+      int32_t slot_id,
+      int32_t anchor_tok,
+      int32_t n_draft_override,
+      const float* minp_delta_opt,
+      std::vector<int32_t>& out_draft_toks,
+      std::vector<std::vector<float>>* out_logits,
+      std::vector<MinpRowData>* out_minp,
+      std::string& err) {
+    auto& sl = slots_[static_cast<size_t>(slot_id)];
+    if (!ensure_dflash2_slot_backed_aql(sl, err)) return false;
+
+    const int32_t max_draft = std::max<int32_t>(1, df_cfg_.block_size - 1);
+    const int32_t n_draft = (n_draft_override > 0 && n_draft_override <= max_draft)
+                                ? n_draft_override
+                                : max_draft;
+    const int32_t B_blk = n_draft + 1;
+    const int32_t D = df_cfg_.dim;
+    const int32_t H = df_cfg_.intermediate_size;
+    const int32_t qdim = df_cfg_.n_heads * df_cfg_.head_dim;
+    const int32_t ctx_len = sl.df_ctx_pos;
+
+    auto* tok_ptr = reinterpret_cast<int32_t*>(df_scratch_buf_.cpu_bytes() + df_sc_.tok_off);
+    tok_ptr[0] = anchor_tok;
+    for (int32_t i = 1; i < B_blk; ++i) tok_ptr[i] = df_cfg_.mask_token_id;
+    const bool use_minp = (out_minp != nullptr && minp_delta_opt != nullptr && k_.logits_minp_extract != nullptr);
+    if (use_minp) {
+      auto* deltas = reinterpret_cast<float*>(scratch_buf_.cpu_bytes() + sc_.minp_deltas_off);
+      for (int32_t r = 0; r < n_draft; ++r) deltas[r] = *minp_delta_opt;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+
+    auto df_va = [&](size_t off) -> uint64_t { return df_scratch_buf_.va + off; };
+    auto sc_va = [&](size_t off) -> uint64_t { return scratch_buf_.va + off; };
+
+    uint8_t* ka_host = kernarg_buf_.cpu_bytes();
+    const uint64_t ka_va = kernarg_buf_.va;
+    const size_t ka_cap = kernarg_buf_.size;
+    size_t ka_off = 0;
+    const auto hctx = kfd_->hidden_kernarg_context();
+    std::vector<catalyst::AqlKernelDispatchPacket> pkts;
+    pkts.reserve(256);
+    auto flush = [&]() -> bool {
+      if (pkts.empty()) return true;
+      if (!kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) return false;
+      pkts.clear();
+      ka_off = 0;
+      return true;
+    };
+    auto emit_impl = [&](const catalyst::AqlKernelInfo* ki,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         uint16_t bx, uint16_t by, uint16_t bz,
+                         bool barrier,
+                         auto&& pack_fn) -> bool {
+      const size_t align = std::max<size_t>(16u, ki->kernarg_segment_align);
+      ka_off = align_up(ka_off, align);
+      if (ka_off + ki->kernarg_segment_size > ka_cap) {
+        if (!flush()) return false;
+        ka_off = align_up(ka_off, align);
+      }
+      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
+      if (!pack_fn(kp)) return false;
+      if (!kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
+      catalyst::AqlKernelDispatchPacket pkt{};
+      if (!kfd_->make_dispatch_packet(hsaco_, *ki, ka_va + ka_off, gx, gy, gz, bx, by, bz, pkt, err)) {
+        return false;
+      }
+      if (!barrier) {
+        pkt.header = catalyst::make_aql_header(
+            catalyst::kAqlPacketTypeKernelDispatch, false,
+            catalyst::kAqlFenceScopeAgent, catalyst::kAqlFenceScopeAgent);
+      }
+      pkts.push_back(pkt);
+      ka_off += ki->kernarg_segment_size;
+      return true;
+    };
+    auto emit_lin = [&](const DevMatrix& mat, uint64_t x_f32, uint64_t x_qs, uint64_t x_qd,
+                        uint64_t x_bf16, uint64_t y_va, int32_t m_rows, int32_t add_r,
+                        bool bar = true) -> bool {
+      return emit_linear_aql(emit_impl, mat, x_f32, x_qs, x_qd, x_bf16, y_va, m_rows, add_r, bar, err);
+    };
+
+    // 1. Raw token embeddings [anchor_tok, mask_id x n_draft] -> df_h [B_blk, D]
+    if (!emit_impl(k_.embed_streams, static_cast<uint32_t>(B_blk), 1, 1, 256, 1, 1, true,
+                   [&](catalyst::KernargPacker& kp) {
+                     return kp.push_ptr(dev_token_embd_, err) &&
+                            kp.push_ptr(df_va(df_sc_.tok_off), err) &&
+                            kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                            kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                            kp.push<int32_t>(1, err) && kp.push<int32_t>(embed_fmt_, err);
+                   })) {
+      return false;
+    }
+
+    // 2. Run all DFlash-2 decoder layers
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = df_layers_[static_cast<size_t>(l)];
+      const uint64_t ctx_k = sl.df_ctx_k_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
+      const uint64_t ctx_v = sl.df_ctx_v_buf.va + static_cast<size_t>(l) * df_kv_layer_bytes_;
+
+      // 2a. input_layernorm -> optional attention_conv.prepare
+      if (!emit_impl(k_.rms_norm, static_cast<uint32_t>(B_blk), 1, 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(dl.input_ln, err) &&
+                              kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                              kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     })) {
+        return false;
+      }
+      uint64_t attn_in_f32 = df_va(df_sc_.norm_f32_off);
+      const bool has_aconv = (dl.attn_conv_base != 0 && dl.attn_conv_proj.va != 0);
+      if (has_aconv) {
+        if (!emit_lin(dl.attn_conv_proj, df_va(df_sc_.norm_f32_off), 0ull, 0ull,
+                      df_va(df_sc_.act_bf16_off), df_va(df_sc_.dyn_off), B_blk, 0) ||
+            !emit_impl(k_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(B_blk), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                                kp.push_ptr(dl.attn_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.conv_f32_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
+                       })) {
+          return false;
+        }
+        attn_in_f32 = df_va(df_sc_.conv_f32_off);
+      }
+
+      // 2b. Q, K, V projections -> QK norm + RoPE -> bidir SWA+block attention -> o_proj
+      if (!emit_lin(dl.q_proj, attn_in_f32, 0ull, 0ull, df_va(df_sc_.act_bf16_off), df_va(df_sc_.q_off), B_blk, 0, true) ||
+          !emit_lin(dl.k_proj, attn_in_f32, 0ull, 0ull, df_va(df_sc_.act_bf16_off), df_va(df_sc_.k_off), B_blk, 0, false) ||
+          !emit_lin(dl.v_proj, attn_in_f32, 0ull, 0ull, df_va(df_sc_.act_bf16_off), df_va(df_sc_.v_off), B_blk, 0, false) ||
+          !emit_impl(k_.df2_qk_norm_rope, static_cast<uint32_t>(df_cfg_.n_heads),
+                     static_cast<uint32_t>(B_blk), 1, 64, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.q_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(dl.q_norm, err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push<int32_t>(ctx_len, err) && kp.push<int32_t>(B_blk, err) &&
+                              kp.push<int32_t>(df_cfg_.n_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(0, err) && kp.push<int32_t>(1, err) &&
+                              kp.push<float>(df_cfg_.rope_theta, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     }) ||
+          !emit_impl(k_.df2_qk_norm_rope, static_cast<uint32_t>(df_cfg_.n_kv_heads),
+                     static_cast<uint32_t>(B_blk), 1, 64, 1, 1, false,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.k_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.v_off), err) &&
+                              kp.push_ptr(dl.k_norm, err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_k_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_v_f16_off), err) &&
+                              kp.push<int32_t>(ctx_len, err) && kp.push<int32_t>(B_blk, err) &&
+                              kp.push<int32_t>(df_cfg_.n_kv_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err) &&
+                              kp.push<float>(df_cfg_.rope_theta, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     }) ||
+          !emit_impl(k_.df2_bidir_attn, static_cast<uint32_t>(df_cfg_.n_heads),
+                     static_cast<uint32_t>(B_blk), 1, 128, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.q_off), err) &&
+                              kp.push_ptr(ctx_k, err) && kp.push_ptr(ctx_v, err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_k_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.blk_v_f16_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.attn_out_off), err) &&
+                              kp.push_ptr(0ull, err) &&
+                              kp.push<int32_t>(ctx_len, err) && kp.push<int32_t>(B_blk, err) &&
+                              kp.push<int32_t>(df_cfg_.n_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.n_kv_heads, err) &&
+                              kp.push<int32_t>(df_cfg_.head_dim, err) &&
+                              kp.push<int32_t>(df_cfg_.sliding_window, err) &&
+                              kp.push<int32_t>(df_swa_ring_cap_, err);
+                     })) {
+        return false;
+      }
+
+      // 2c. Quantize attn_out -> BF16 for WMMA16 o_proj + attention_conv.finish + residual
+      uint64_t o_bf16 = 0ull;
+      if ((qdim & 31) == 0) {
+        if (!emit_impl(k_.quant_x, static_cast<uint32_t>(B_blk), 1, 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.attn_out_off), err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(qdim, err);
+                       })) {
+          return false;
+        }
+        o_bf16 = df_va(df_sc_.act_bf16_off);
+      }
+      const int32_t o_add_res = has_aconv ? 0 : 1;
+      const uint64_t o_dst = has_aconv ? df_va(df_sc_.delta_off) : df_va(df_sc_.h_off);
+      if (!emit_lin(dl.o_proj, df_va(df_sc_.attn_out_off), 0ull, 0ull, o_bf16, o_dst, B_blk, o_add_res)) {
+        return false;
+      }
+      if (has_aconv) {
+        if (!emit_impl(k_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(B_blk), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.delta_off), err) &&
+                                kp.push_ptr(dl.attn_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(1, err) && kp.push<int32_t>(1, err);
+                       })) {
+          return false;
+        }
+      }
+
+      // 2d. post_attention_layernorm -> optional mlp_conv.prepare -> SwiGLU -> down -> mlp_conv.finish + res
+      if (!emit_impl(k_.rms_norm, static_cast<uint32_t>(B_blk), 1, 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(dl.post_attn_ln, err) &&
+                              kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                              kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                              kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                              kp.push<float>(df_cfg_.rms_norm_eps, err);
+                     })) {
+        return false;
+      }
+      uint64_t mlp_in_f32 = df_va(df_sc_.norm_f32_off);
+      const bool has_mconv = (dl.mlp_conv_base != 0 && dl.mlp_conv_proj.va != 0);
+      if (has_mconv) {
+        if (!emit_lin(dl.mlp_conv_proj, df_va(df_sc_.norm_f32_off), 0ull, 0ull,
+                      df_va(df_sc_.act_bf16_off), df_va(df_sc_.dyn_off), B_blk, 0) ||
+            !emit_impl(k_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(B_blk), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                                kp.push_ptr(dl.mlp_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.conv_f32_off), err) &&
+                                kp.push_ptr(0ull, err) &&
+                                kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(0, err) && kp.push<int32_t>(0, err);
+                       })) {
+          return false;
+        }
+        mlp_in_f32 = df_va(df_sc_.conv_f32_off);
+      }
+      const int32_t d_add_res = has_mconv ? 0 : 1;
+      const uint64_t d_dst = has_mconv ? df_va(df_sc_.delta_off) : df_va(df_sc_.h_off);
+      if (!emit_lin(dl.mlp_gu, mlp_in_f32, 0ull, 0ull, df_va(df_sc_.act_bf16_off), df_va(df_sc_.mlp_gu_off), B_blk, 0) ||
+          !emit_impl(k_.df2_swiglu, static_cast<uint32_t>((H + 255) / 256),
+                     static_cast<uint32_t>(B_blk), 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(df_va(df_sc_.mlp_gu_off), err) &&
+                              kp.push_ptr(df_va(df_sc_.mlp_h_off), err) &&
+                              kp.push_ptr(0ull, err) &&
+                              kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                              kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(H, err);
+                     }) ||
+          !emit_lin(dl.mlp_down, df_va(df_sc_.mlp_h_off), 0ull, 0ull, df_va(df_sc_.act_bf16_off), d_dst, B_blk, d_add_res)) {
+        return false;
+      }
+      if (has_mconv) {
+        if (!emit_impl(k_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                       static_cast<uint32_t>(B_blk), 1, 256, 1, 1, true,
+                       [&](catalyst::KernargPacker& kp) {
+                         return kp.push_ptr(df_va(df_sc_.delta_off), err) &&
+                                kp.push_ptr(dl.mlp_conv_base, err) &&
+                                kp.push_ptr(df_va(df_sc_.dyn_off), err) &&
+                                kp.push_ptr(df_va(df_sc_.h_off), err) &&
+                                kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                                kp.push<int32_t>(B_blk, err) && kp.push<int32_t>(D, err) &&
+                                kp.push<int32_t>(df_cfg_.conv_group_size, err) &&
+                                kp.push<int32_t>(1, err) && kp.push<int32_t>(1, err);
+                       })) {
+          return false;
+        }
+      }
+    }
+
+    // 3. Final norm on rows 1..B_blk-1 + target (or d2t-sliced) LM head + argmax / sparse min_p
+    const bool use_d2t = (mtp_draft_vocab_active() && dev_output_w_q8_.kind != MatKind::None);
+    const DevMatrix& head_w = use_d2t ? dev_output_w_q8_ : dev_output_w_;
+    const int32_t head_v = head_w.rows;
+    const uint64_t h_draft_va = df_va(df_sc_.h_off) + static_cast<size_t>(D) * sizeof(float);
+    if (!emit_impl(k_.rms_norm, static_cast<uint32_t>(n_draft), 1, 1, 256, 1, 1, true,
+                   [&](catalyst::KernargPacker& kp) {
+                     return kp.push_ptr(h_draft_va, err) &&
+                            kp.push_ptr(0ull, err) && kp.push_ptr(0ull, err) &&
+                            kp.push_ptr(df_final_norm_, err) &&
+                            kp.push_ptr(df_va(df_sc_.norm_f32_off), err) &&
+                            kp.push_ptr(df_va(df_sc_.x_qs_off), err) &&
+                            kp.push_ptr(df_va(df_sc_.x_qd_off), err) &&
+                            kp.push_ptr(df_va(df_sc_.act_bf16_off), err) &&
+                            kp.push<int32_t>(n_draft, err) && kp.push<int32_t>(D, err) &&
+                            kp.push<float>(df_cfg_.rms_norm_eps, err);
+                   }) ||
+        !emit_lin(head_w, df_va(df_sc_.norm_f32_off), df_va(df_sc_.x_qs_off), df_va(df_sc_.x_qd_off),
+                  df_va(df_sc_.act_bf16_off), logits_buf_.va, n_draft, 0)) {
+      return false;
+    }
+
+    if (use_minp) {
+      if (!emit_impl(k_.logits_minp_extract, static_cast<uint32_t>(n_draft), 1, 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(logits_buf_.va, err) &&
+                              kp.push_ptr(sc_va(sc_.minp_deltas_off), err) &&
+                              kp.push_ptr(sc_va(sc_.minp_cnt_off), err) &&
+                              kp.push_ptr(sc_va(sc_.minp_ovf_off), err) &&
+                              kp.push_ptr(sc_va(sc_.argmax_off), err) &&
+                              kp.push_ptr(sc_va(sc_.minp_max_off), err) &&
+                              kp.push_ptr(sc_va(sc_.minp_ids_off), err) &&
+                              kp.push_ptr(sc_va(sc_.minp_logits_off), err) &&
+                              kp.push<int32_t>(n_draft, err) && kp.push<int32_t>(head_v, err) &&
+                              kp.push<int32_t>(kMinpMaxCands, err);
+                     })) {
+        return false;
+      }
+    } else {
+      if (!emit_impl(k_.argmax_f32, static_cast<uint32_t>(n_draft), 1, 1, 256, 1, 1, true,
+                     [&](catalyst::KernargPacker& kp) {
+                       return kp.push_ptr(logits_buf_.va, err) &&
+                              kp.push_ptr(sc_va(sc_.argmax_off), err) &&
+                              kp.push<int32_t>(n_draft, err) && kp.push<int32_t>(head_v, err);
+                     })) {
+        return false;
+      }
+    }
+
+    if (!flush()) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    out_draft_toks.resize(static_cast<size_t>(n_draft));
+    const auto* am = reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.argmax_off);
+    for (int32_t r = 0; r < n_draft; ++r) {
+      out_draft_toks[static_cast<size_t>(r)] = use_d2t ? remap_mtp_draft_token(am[r]) : am[r];
+    }
+    if (out_minp) {
+      if (use_minp) {
+        populate_minp_rows(n_draft, *out_minp, head_v, use_d2t);
+      } else {
+        std::vector<int32_t> tmp_best;
+        extract_minp_rows_from_host_logits(
+            static_cast<const float*>(logits_buf_.cpu_ptr), n_draft, head_v,
+            minp_delta_opt ? *minp_delta_opt : 1.0f, use_d2t, tmp_best, *out_minp);
+      }
+    }
+    if (out_logits) {
+      out_logits->resize(static_cast<size_t>(n_draft));
+      const float* lg = static_cast<const float*>(logits_buf_.cpu_ptr);
+      for (int32_t r = 0; r < n_draft; ++r) {
+        auto& dst = (*out_logits)[static_cast<size_t>(r)];
+        const float* row = lg + static_cast<size_t>(r) * static_cast<size_t>(head_v);
+        dst.assign(row, row + head_v);
+      }
+    }
+    return true;
+  }
+
  private:
   bool elastic_kv_active_ = false;
   size_t kv_page_tokens_ = 16;
   size_t dsa_kv_pages_ = 0;
   catalyst::KfdBuffer scratch_buf_{}, logits_buf_{}, kernarg_buf_{};
+  catalyst::KfdBuffer df_weights_slab_{}, df_scratch_buf_{};
+  DFlash2ScratchLayout df_sc_{};
+  DevMatrix df_fc_{};
+  uint64_t df_hidden_norm_ = 0, df_final_norm_ = 0;
+  std::vector<DevDFlash2Layer> df_layers_;
+  size_t df_kv_layer_bytes_ = 0;
   ScratchOffsets sc_{};
   size_t gdp_ssm_layer_bytes_ = 0, gdp_conv_layer_bytes_ = 0;
   size_t dsa_kv_tq4_layer_bytes_ = 0, dsa_kv_f16_layer_bytes_ = 0, dsa_idx_layer_bytes_ = 0;
@@ -10929,6 +12121,12 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* vis_gelu_tanh_bf16 = nullptr;
     const catalyst_metal::MetalKernelInfo* vis_patch_merge_bf16 = nullptr;
     const catalyst_metal::MetalKernelInfo* vis_scatter_streams = nullptr;
+    // Optional DFlash-2 kernels (reusing k_muse_swiglu/dflash_* from metal_muse.metal + k_dflash2_scatter_tap).
+    const catalyst_metal::MetalKernelInfo* df2_swiglu = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_conv = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_qk_norm_rope = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_bidir_attn = nullptr;
+    const catalyst_metal::MetalKernelInfo* df2_scatter_tap = nullptr;
   };
 
   bool resolve_metal_kernels(std::string& err) {
@@ -11018,6 +12216,11 @@ class NemoChonkAqlEngine {
     mk_.vis_gelu_tanh_bf16 = metal_mod_.find("k_pixtral_gelu_tanh_bf16");
     mk_.vis_patch_merge_bf16 = metal_mod_.find("k_pixtral_patch_merge_bf16");
     mk_.vis_scatter_streams = metal_mod_.find("k_nc_scatter_embeds_streams_f32");
+    mk_.df2_swiglu = metal_mod_.find("k_muse_swiglu");
+    mk_.df2_conv = metal_mod_.find("k_muse_dflash_conv");
+    mk_.df2_qk_norm_rope = metal_mod_.find("k_muse_dflash_qk_norm_rope");
+    mk_.df2_bidir_attn = metal_mod_.find("k_muse_dflash_bidir_attn");
+    mk_.df2_scatter_tap = metal_mod_.find("k_dflash2_scatter_tap");
     return true;
   }
 
@@ -11389,6 +12592,9 @@ class NemoChonkAqlEngine {
     int32_t cur_pos = 0;
     int32_t mtp_pos = 0;
     int32_t mtp_valid_start = 0;
+    int32_t df_ctx_pos = 0;
+    bool df_synced = true;
+    int32_t df_pending_taps = 0;
     std::vector<float> trunk_last_h;
     std::vector<float> mtp_last_h;
     catalyst_metal::MetalUmaAlloc gdp_ssm_buf{};
@@ -11396,6 +12602,9 @@ class NemoChonkAqlEngine {
     catalyst_metal::MetalUmaAlloc chunk_ptrs_buf{};
     catalyst_metal::MetalUmaAlloc chunk_f16_ptrs_buf{};
     catalyst_metal::MetalUmaAlloc prefill_streams_buf{};
+    catalyst_metal::MetalUmaAlloc prefill_df_taps_buf{};
+    catalyst_metal::MetalUmaAlloc df_ctx_k_buf{};
+    catalyst_metal::MetalUmaAlloc df_ctx_v_buf{};
     std::vector<catalyst_metal::MetalUmaAlloc> kv_chunks;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
@@ -11726,10 +12935,13 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool defer_dflash2_commit = false,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_metal_impl(tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
                                           std::span<const int32_t>{}, out_all_logits, false, err,
-                                          vis_scatter);
+                                          vis_scatter, 0, -1, false, nullptr, nullptr,
+                                          defer_dflash2_commit, skip_dflash2_commit);
   }
 
   bool forward_trunk_chunk_slice(
@@ -11742,11 +12954,13 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_metal_impl(
         tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
         std::span<const int32_t>{}, nullptr, false, err, vis_scatter,
-        block_begin, block_end, use_prefill_streams);
+        block_begin, block_end, use_prefill_streams,
+        nullptr, nullptr, /*defer_dflash2_commit=*/false, skip_dflash2_commit);
   }
 
  public:
@@ -12234,7 +13448,9 @@ class NemoChonkAqlEngine {
       int32_t block_end = -1,
       bool use_prefill_streams = false,
       const std::vector<int32_t>* tap_layers = nullptr,
-      std::vector<std::vector<float>>* out_taps = nullptr) {
+      std::vector<std::vector<float>>* out_taps = nullptr,
+      bool defer_dflash2_commit = false,
+      bool skip_dflash2_commit = false) {
     if (tap_layers && out_taps) {
       out_taps->assign(tap_layers->size(), {});
     }
@@ -12412,7 +13628,34 @@ class NemoChonkAqlEngine {
     // 2. Trunk blocks [eff_block_begin, eff_block_end)
     bool next_attn_preloaded = false;
     bool final_head_preloaded = false;
-    const int32_t n_final = (out_all_h || tree_mode) ? M : std::max(1, n_logit_rows);
+    const bool capture_df_taps =
+        dflash2_loaded_ && !is_multi && !tree_mode && !skip_dflash2_commit &&
+        !df_tap_slot_for_block_.empty() && mk_.df2_scatter_tap != nullptr && m_df_scratch_buf_.gpu_addr != 0;
+    const int32_t n_final =
+        (out_all_h || tree_mode || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
+    uint64_t m_tap_dst_f32_va = m_df_scratch_buf_.gpu_addr + m_df_sc_.tap_f32_off;
+    uint64_t m_tap_dst_bf16_va = m_df_scratch_buf_.gpu_addr + m_df_sc_.tap_bf16_off;
+    if (capture_df_taps && use_prefill_streams) {
+      PrefillDfTapsLayout pt_lay{};
+      if (!ensure_slot_prefill_df_taps_metal(sl, pt_lay, err)) return false;
+      m_tap_dst_f32_va = sl.prefill_df_taps_buf.gpu_addr + pt_lay.tap_f32_off;
+      m_tap_dst_bf16_va = sl.prefill_df_taps_buf.gpu_addr + pt_lay.tap_bf16_off;
+    }
+    auto emit_df_scatter_tap_metal = [&](int32_t blk_idx) -> bool {
+      if (!capture_df_taps || blk_idx < 0 ||
+          static_cast<size_t>(blk_idx) >= df_tap_slot_for_block_.size()) {
+        return true;
+      }
+      const int32_t tap_idx = df_tap_slot_for_block_[static_cast<size_t>(blk_idx)];
+      if (tap_idx < 0) return true;
+      return burst.push_args(
+          *mk_.df2_scatter_tap, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1u,
+          256u, 1u, 1u, true, err,
+          sc_va(sc_.norm1_f32_off),
+          m_tap_dst_f32_va,
+          m_tap_dst_bf16_va,
+          M, D, static_cast<int32_t>(df_cfg_.target_layer_ids.size()), tap_idx);
+    };
     for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
       const auto& db = dev_blocks_[static_cast<size_t>(b)];
       const bool dual_shortcut = db.has_moe && db.has_shortcut_moe && (db.hc_moe_read != 0);
@@ -12429,6 +13672,7 @@ class NemoChonkAqlEngine {
                              M, D, S, arch_.norm_eps)) {
           return false;
         }
+        if (b == eff_block_begin && b > 0 && !emit_df_scatter_tap_metal(b - 1)) return false;
       }
       next_attn_preloaded = false;
 
@@ -12800,25 +14044,31 @@ class NemoChonkAqlEngine {
           const auto& nb = dev_blocks_[static_cast<size_t>(b + 1)];
           const bool nxt_dual = nb.has_moe && nb.has_shortcut_moe && (nb.hc_moe_read != 0);
           next_attn_preloaded = true;
-          return burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                                 streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
-                                 db.hc_ffn_write, db.hc_ffn_mix, nb.hc_attn_read, nb.attn_norm,
-                                 sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                                 nxt_dual ? nb.hc_moe_read : 0ull,
-                                 nxt_dual ? nb.ffn_pre_exp_norm : 0ull,
-                                 nxt_dual ? sc_va(sc_.norm2_f32_off) : 0ull,
-                                 nxt_dual ? sc_va(sc_.x2_qs_off) : 0ull,
-                                 nxt_dual ? sc_va(sc_.x2_qd_off) : 0ull,
-                                 M, D, S, arch_.norm_eps);
+          if (!burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
+                               streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
+                               db.hc_ffn_write, db.hc_ffn_mix, nb.hc_attn_read, nb.attn_norm,
+                               sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
+                               nxt_dual ? nb.hc_moe_read : 0ull,
+                               nxt_dual ? nb.ffn_pre_exp_norm : 0ull,
+                               nxt_dual ? sc_va(sc_.norm2_f32_off) : 0ull,
+                               nxt_dual ? sc_va(sc_.x2_qs_off) : 0ull,
+                               nxt_dual ? sc_va(sc_.x2_qd_off) : 0ull,
+                               M, D, S, arch_.norm_eps)) {
+            return false;
+          }
+          return emit_df_scatter_tap_metal(b);
         }
         if (eff_block_end == arch_.n_blocks && n_final == M) {
           final_head_preloaded = true;
-          return burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
-                                 streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
-                                 db.hc_ffn_write, db.hc_ffn_mix, dev_hc_head_read_, dev_output_norm_,
-                                 sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
-                                 0ull, 0ull, 0ull, 0ull, 0ull,
-                                 M, D, S, arch_.norm_eps);
+          if (!burst.push_args(*mk_.wide_write_read_rms, static_cast<uint32_t>(M), 1u, 1u, 256u, 1u, 1u, true, err,
+                               streams_base_va, sc_va(sc_.upd1_off), ffn_upd2_va,
+                               db.hc_ffn_write, db.hc_ffn_mix, dev_hc_head_read_, dev_output_norm_,
+                               sc_va(sc_.norm1_f32_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off),
+                               0ull, 0ull, 0ull, 0ull, 0ull,
+                               M, D, S, arch_.norm_eps)) {
+            return false;
+          }
+          return emit_df_scatter_tap_metal(b);
         }
         return burst.push_args(*mk_.wide_write, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1u,
                                256u, 1u, 1u, true, err,
@@ -12930,6 +14180,8 @@ class NemoChonkAqlEngine {
         }
         ms.cur_pos += 1;
         ms.mtp_pos = std::max(0, ms.cur_pos - 1);
+        ms.df_synced = false;
+        ms.df_pending_taps = 0;
       }
       return true;
     }
@@ -12963,7 +14215,27 @@ class NemoChonkAqlEngine {
         }
       }
     }
-    if (!tree_mode) sl.cur_pos += M;
+    if (!tree_mode) {
+      sl.cur_pos += M;
+      if (dflash2_loaded_) {
+        if (skip_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = sl.cur_pos;
+          else sl.df_synced = false;
+          sl.df_pending_taps = 0;
+        } else if (defer_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
+        } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
+          if (!commit_dflash2_taps_metal(active_slot_, M, err, /*from_prefill_taps=*/use_prefill_streams)) {
+            return false;
+          }
+        } else {
+          sl.df_synced = false;
+        }
+      }
+    } else {
+      sl.df_synced = false;
+      sl.df_pending_taps = 0;
+    }
     return true;
   }
 
@@ -13667,6 +14939,425 @@ class NemoChonkAqlEngine {
   catalyst_metal::MetalUmaAlloc m_vis_weights_slab_{}, m_vis_scratch_slab_{};
   catalyst_metal::MetalUmaAlloc m_vis_scatter_buf_{}, m_vis_scatter_rows_buf_{};
   pixtral_vision::PixtralWeightsLayout m_vis_weights_{};
+  bool upload_dflash2_weights_metal(
+      const MuseDFlash2Config& cfg,
+      const MuseDFlash2Weights& dw,
+      int32_t ring_cap,
+      std::string& err) {
+    metal_dev_.free_shared(m_df_weights_slab_);
+    m_df_layers_.clear();
+    m_df_fc_ = {};
+    m_df_hidden_norm_ = 0;
+    m_df_final_norm_ = 0;
+    df_weights_bytes_ = 0;
+
+    struct PackItem {
+      bool is_vec = false;
+      std::vector<float> f32;
+      std::vector<uint16_t> bf16;
+      size_t off = 0;
+      uint64_t* dst_va = nullptr;
+    };
+    std::vector<PackItem> items;
+    items.reserve(static_cast<size_t>(cfg.n_layers) * 14u + 4u);
+    size_t total = 0;
+
+    auto add_vec = [&](const MuseTensorView& tv, uint64_t* dst_va) {
+      if (!tv.valid()) return;
+      PackItem it{};
+      it.is_vec = true;
+      it.f32 = muse_tensor_to_f32(tv);
+      total = align_up(total, 256u);
+      it.off = total;
+      it.dst_va = dst_va;
+      total += it.f32.size() * sizeof(float);
+      items.push_back(std::move(it));
+    };
+    auto add_mat = [&](const MuseTensorView& tv, DevMatrix& dm) {
+      if (!tv.valid()) return;
+      PackItem it{};
+      it.is_vec = false;
+      it.bf16 = muse_tensor_to_bf16(tv);
+      total = align_up(total, 256u);
+      it.off = total;
+      dm = {};
+      dm.kind = MatKind::BF16;
+      dm.rows = static_cast<int32_t>(tv.rows());
+      dm.cols = static_cast<int32_t>(tv.cols());
+      it.dst_va = &dm.va;
+      total += it.bf16.size() * sizeof(uint16_t);
+      items.push_back(std::move(it));
+    };
+    auto add_concat_mat = [&](const MuseTensorView& tv_a, const MuseTensorView& tv_b, DevMatrix& dm) {
+      PackItem it{};
+      it.is_vec = false;
+      it.bf16 = muse_tensor_to_bf16(tv_a);
+      auto b2 = muse_tensor_to_bf16(tv_b);
+      it.bf16.insert(it.bf16.end(), b2.begin(), b2.end());
+      total = align_up(total, 256u);
+      it.off = total;
+      dm = {};
+      dm.kind = MatKind::BF16;
+      dm.rows = static_cast<int32_t>(tv_a.rows() + tv_b.rows());
+      dm.cols = static_cast<int32_t>(tv_a.cols());
+      it.dst_va = &dm.va;
+      total += it.bf16.size() * sizeof(uint16_t);
+      items.push_back(std::move(it));
+    };
+
+    add_mat(dw.fc, m_df_fc_);
+    add_vec(dw.hidden_norm, &m_df_hidden_norm_);
+    add_vec(dw.norm, &m_df_final_norm_);
+    m_df_layers_.resize(static_cast<size_t>(cfg.n_layers));
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+      const auto& sl = dw.layers[static_cast<size_t>(l)];
+      auto& dl = m_df_layers_[static_cast<size_t>(l)];
+      add_vec(sl.input_layernorm, &dl.input_ln);
+      add_vec(sl.post_attention_layernorm, &dl.post_attn_ln);
+      add_vec(sl.q_norm, &dl.q_norm);
+      add_vec(sl.k_norm, &dl.k_norm);
+      if (sl.attn_conv_base.valid() && sl.attn_conv_proj.valid()) {
+        add_vec(sl.attn_conv_base, &dl.attn_conv_base);
+        add_mat(sl.attn_conv_proj, dl.attn_conv_proj);
+      }
+      if (sl.mlp_conv_base.valid() && sl.mlp_conv_proj.valid()) {
+        add_vec(sl.mlp_conv_base, &dl.mlp_conv_base);
+        add_mat(sl.mlp_conv_proj, dl.mlp_conv_proj);
+      }
+      add_mat(sl.q_proj, dl.q_proj);
+      add_mat(sl.k_proj, dl.k_proj);
+      add_mat(sl.v_proj, dl.v_proj);
+      add_mat(sl.o_proj, dl.o_proj);
+      add_concat_mat(sl.mlp_gate_proj, sl.mlp_up_proj, dl.mlp_gu);
+      add_mat(sl.mlp_down_proj, dl.mlp_down);
+    }
+
+    const size_t alloc_sz = align_up(std::max<size_t>(4096u, total), 4096u);
+    if (!metal_dev_.alloc_shared(alloc_sz, m_df_weights_slab_, err)) return false;
+    uint8_t* dst = m_df_weights_slab_.host_bytes();
+    for (const auto& it : items) {
+      if (it.is_vec) {
+        std::memcpy(dst + it.off, it.f32.data(), it.f32.size() * sizeof(float));
+      } else {
+        std::memcpy(dst + it.off, it.bf16.data(), it.bf16.size() * sizeof(uint16_t));
+      }
+      *it.dst_va = m_df_weights_slab_.gpu_addr + it.off;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    df_weights_bytes_ = alloc_sz;
+    m_df_kv_layer_bytes_ = static_cast<size_t>(ring_cap) *
+                           static_cast<size_t>(cfg.n_kv_heads) *
+                           static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+    return true;
+  }
+
+  bool alloc_dflash2_scratch_metal(const MuseDFlash2Config& cfg, std::string& err) {
+    metal_dev_.free_shared(m_df_scratch_buf_);
+    m_df_sc_ = compute_dflash2_scratch_layout(cfg, opts_.max_batch);
+    return metal_dev_.alloc_shared(m_df_sc_.total_bytes, m_df_scratch_buf_, err);
+  }
+
+  bool ensure_dflash2_slot_backed_metal(MetalSlotState& sl, std::string& err) {
+    if (sl.df_ctx_k_buf.size > 0 && sl.df_ctx_v_buf.size > 0) return true;
+    const size_t kv_total = align_up(
+        static_cast<size_t>(df_cfg_.n_layers) * m_df_kv_layer_bytes_, 4096u);
+    if (!metal_dev_.alloc_shared(kv_total, sl.df_ctx_k_buf, err)) return false;
+    if (!metal_dev_.alloc_shared(kv_total, sl.df_ctx_v_buf, err)) {
+      metal_dev_.free_shared(sl.df_ctx_k_buf);
+      return false;
+    }
+    std::memset(sl.df_ctx_k_buf.host_ptr, 0, sl.df_ctx_k_buf.size);
+    std::memset(sl.df_ctx_v_buf.host_ptr, 0, sl.df_ctx_v_buf.size);
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+  }
+
+  bool ensure_slot_prefill_df_taps_metal(
+      MetalSlotState& sl, PrefillDfTapsLayout& out_lay, std::string& err) {
+    out_lay = compute_prefill_df_taps_layout();
+    if (sl.prefill_df_taps_buf.size >= out_lay.total_bytes && sl.prefill_df_taps_buf.host_ptr) {
+      return true;
+    }
+    metal_dev_.free_shared(sl.prefill_df_taps_buf);
+    return metal_dev_.alloc_shared(out_lay.total_bytes, sl.prefill_df_taps_buf, err);
+  }
+
+  bool commit_dflash2_taps_metal(
+      int32_t slot_id, int32_t n_commit, std::string& err, bool from_prefill_taps = false) {
+    if (!dflash2_loaded_ || n_commit <= 0) return true;
+    auto& sl = mslots_[static_cast<size_t>(slot_id)];
+    if (!ensure_dflash2_slot_backed_metal(sl, err)) return false;
+
+    const int32_t D = df_cfg_.dim;
+    const int32_t concat_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
+    // Never write more than df_swa_ring_cap_ rows in one dispatch (prevents ring-slot write races).
+    const int32_t skip_rows = (df_swa_ring_cap_ > 0 && n_commit > df_swa_ring_cap_)
+                                  ? (n_commit - df_swa_ring_cap_)
+                                  : 0;
+    const int32_t eff_commit = n_commit - skip_rows;
+    const int32_t pos0 = sl.df_ctx_pos + skip_rows;
+    const size_t tap_skip_elems = static_cast<size_t>(skip_rows) * static_cast<size_t>(concat_dim);
+    auto df_va = [&](size_t off) -> uint64_t { return m_df_scratch_buf_.gpu_addr + off; };
+    const PrefillDfTapsLayout pt_lay = compute_prefill_df_taps_layout();
+    const uint64_t src_tap_f32_base =
+        (from_prefill_taps && sl.prefill_df_taps_buf.gpu_addr != 0)
+            ? (sl.prefill_df_taps_buf.gpu_addr + pt_lay.tap_f32_off)
+            : df_va(m_df_sc_.tap_f32_off);
+
+    catalyst_metal::MetalBurstBuilder burst(metal_dev_);
+    if (!burst.begin(err)) return false;
+
+    if (!emit_metal_linear(burst, m_df_fc_, src_tap_f32_base + tap_skip_elems * sizeof(float), 0ull, 0ull,
+                           df_va(m_df_sc_.ctx_proj_off), eff_commit, 0, err) ||
+        !burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(eff_commit), 1u, 1u, 256u, 1u, 1u, true, err,
+                         df_va(m_df_sc_.ctx_proj_off), 0ull, 0ull, m_df_hidden_norm_,
+                         df_va(m_df_sc_.ctx_norm_f32_off), 0ull, 0ull,
+                         eff_commit, D, df_cfg_.rms_norm_eps)) {
+      return false;
+    }
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = m_df_layers_[static_cast<size_t>(l)];
+      const uint64_t kc = sl.df_ctx_k_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+      const uint64_t vc = sl.df_ctx_v_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+      if (!emit_metal_linear(burst, dl.k_proj, df_va(m_df_sc_.ctx_norm_f32_off), 0ull, 0ull,
+                             df_va(m_df_sc_.ctx_k_tmp_off), eff_commit, 0, err) ||
+          !emit_metal_linear(burst, dl.v_proj, df_va(m_df_sc_.ctx_norm_f32_off), 0ull, 0ull,
+                             df_va(m_df_sc_.ctx_v_tmp_off), eff_commit, 0, err) ||
+          !burst.push_args(*mk_.df2_qk_norm_rope,
+                           static_cast<uint32_t>(df_cfg_.n_kv_heads), static_cast<uint32_t>(eff_commit), 1u,
+                           64u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.ctx_k_tmp_off), df_va(m_df_sc_.ctx_v_tmp_off),
+                           dl.k_norm, kc, vc,
+                           pos0, eff_commit, df_cfg_.n_kv_heads, df_cfg_.head_dim,
+                           df_swa_ring_cap_, 0, df_cfg_.rope_theta, df_cfg_.rms_norm_eps)) {
+        return false;
+      }
+    }
+    if (!burst.submit_and_wait(err)) return false;
+    sl.df_ctx_pos = pos0 + eff_commit;
+    return true;
+  }
+
+  bool dflash2_draft_block_metal(
+      int32_t slot_id,
+      int32_t anchor_tok,
+      int32_t n_draft_override,
+      const float* minp_delta_opt,
+      std::vector<int32_t>& out_draft_toks,
+      std::vector<std::vector<float>>* out_logits,
+      std::vector<MinpRowData>* out_minp,
+      std::string& err) {
+    auto& sl = mslots_[static_cast<size_t>(slot_id)];
+    if (!ensure_dflash2_slot_backed_metal(sl, err)) return false;
+
+    const int32_t max_draft = std::max<int32_t>(1, df_cfg_.block_size - 1);
+    const int32_t n_draft = (n_draft_override > 0 && n_draft_override <= max_draft)
+                                ? n_draft_override
+                                : max_draft;
+    const int32_t B_blk = n_draft + 1;
+    const int32_t D = df_cfg_.dim;
+    const int32_t H = df_cfg_.intermediate_size;
+    const int32_t ctx_len = sl.df_ctx_pos;
+
+    auto* tok_ptr = reinterpret_cast<int32_t*>(m_df_scratch_buf_.host_bytes() + m_df_sc_.tok_off);
+    tok_ptr[0] = anchor_tok;
+    for (int32_t i = 1; i < B_blk; ++i) tok_ptr[i] = df_cfg_.mask_token_id;
+    std::atomic_thread_fence(std::memory_order_release);
+
+    auto df_va = [&](size_t off) -> uint64_t { return m_df_scratch_buf_.gpu_addr + off; };
+    auto sc_va = [&](size_t off) -> uint64_t { return m_scratch_buf_.gpu_addr + off; };
+
+    catalyst_metal::MetalBurstBuilder burst(metal_dev_);
+    if (!burst.begin(err)) return false;
+
+    // 1. Raw token embeddings [anchor_tok, mask_id x n_draft] -> df_h [B_blk, D]
+    if (!burst.push_args(*mk_.embed_streams, static_cast<uint32_t>(B_blk), 1u, 1u, 256u, 1u, 1u, true, err,
+                         dev_token_embd_, df_va(m_df_sc_.tok_off), df_va(m_df_sc_.h_off),
+                         B_blk, D, 1, embed_fmt_)) {
+      return false;
+    }
+
+    // 2. Run all DFlash-2 decoder layers
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = m_df_layers_[static_cast<size_t>(l)];
+      const uint64_t ctx_k = sl.df_ctx_k_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+      const uint64_t ctx_v = sl.df_ctx_v_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+
+      if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(B_blk), 1u, 1u, 256u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.h_off), 0ull, 0ull, dl.input_ln,
+                           df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                           B_blk, D, df_cfg_.rms_norm_eps)) {
+        return false;
+      }
+      uint64_t attn_in_f32 = df_va(m_df_sc_.norm_f32_off);
+      const bool has_aconv = (dl.attn_conv_base != 0 && dl.attn_conv_proj.va != 0);
+      if (has_aconv) {
+        if (!emit_metal_linear(burst, dl.attn_conv_proj, df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                               df_va(m_df_sc_.dyn_off), B_blk, 0, err) ||
+            !burst.push_args(*mk_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.norm_f32_off), dl.attn_conv_base, df_va(m_df_sc_.dyn_off),
+                             0ull, df_va(m_df_sc_.conv_f32_off), 0ull, 0ull,
+                             B_blk, D, df_cfg_.conv_group_size, 0, 0)) {
+          return false;
+        }
+        attn_in_f32 = df_va(m_df_sc_.conv_f32_off);
+      }
+
+      if (!emit_metal_linear(burst, dl.q_proj, attn_in_f32, 0ull, 0ull, df_va(m_df_sc_.q_off), B_blk, 0, err) ||
+          !emit_metal_linear(burst, dl.k_proj, attn_in_f32, 0ull, 0ull, df_va(m_df_sc_.k_off), B_blk, 0, err) ||
+          !emit_metal_linear(burst, dl.v_proj, attn_in_f32, 0ull, 0ull, df_va(m_df_sc_.v_off), B_blk, 0, err) ||
+          !burst.push_args(*mk_.df2_qk_norm_rope,
+                           static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(B_blk), 1u,
+                           64u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.q_off), 0ull, dl.q_norm, 0ull, 0ull,
+                           ctx_len, B_blk, df_cfg_.n_heads, df_cfg_.head_dim,
+                           0, 1, df_cfg_.rope_theta, df_cfg_.rms_norm_eps) ||
+          !burst.push_args(*mk_.df2_qk_norm_rope,
+                           static_cast<uint32_t>(df_cfg_.n_kv_heads), static_cast<uint32_t>(B_blk), 1u,
+                           64u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.k_off), df_va(m_df_sc_.v_off), dl.k_norm,
+                           df_va(m_df_sc_.blk_k_f16_off), df_va(m_df_sc_.blk_v_f16_off),
+                           ctx_len, B_blk, df_cfg_.n_kv_heads, df_cfg_.head_dim,
+                           0, 0, df_cfg_.rope_theta, df_cfg_.rms_norm_eps) ||
+          !burst.push_args(*mk_.df2_bidir_attn,
+                           static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(B_blk), 1u,
+                           128u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.q_off), ctx_k, ctx_v,
+                           df_va(m_df_sc_.blk_k_f16_off), df_va(m_df_sc_.blk_v_f16_off),
+                           df_va(m_df_sc_.attn_out_off), 0ull,
+                           ctx_len, B_blk, df_cfg_.n_heads, df_cfg_.n_kv_heads,
+                           df_cfg_.head_dim, df_cfg_.sliding_window, df_swa_ring_cap_)) {
+        return false;
+      }
+
+      const int32_t o_add_res = has_aconv ? 0 : 1;
+      const uint64_t o_dst = has_aconv ? df_va(m_df_sc_.delta_off) : df_va(m_df_sc_.h_off);
+      if (!emit_metal_linear(burst, dl.o_proj, df_va(m_df_sc_.attn_out_off), 0ull, 0ull,
+                             o_dst, B_blk, o_add_res, err)) {
+        return false;
+      }
+      if (has_aconv) {
+        if (!burst.push_args(*mk_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.delta_off), dl.attn_conv_base, df_va(m_df_sc_.dyn_off),
+                             df_va(m_df_sc_.h_off), 0ull, 0ull, 0ull,
+                             B_blk, D, df_cfg_.conv_group_size, 1, 1)) {
+          return false;
+        }
+      }
+
+      if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(B_blk), 1u, 1u, 256u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.h_off), 0ull, 0ull, dl.post_attn_ln,
+                           df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                           B_blk, D, df_cfg_.rms_norm_eps)) {
+        return false;
+      }
+      uint64_t mlp_in_f32 = df_va(m_df_sc_.norm_f32_off);
+      const bool has_mconv = (dl.mlp_conv_base != 0 && dl.mlp_conv_proj.va != 0);
+      if (has_mconv) {
+        if (!emit_metal_linear(burst, dl.mlp_conv_proj, df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                               df_va(m_df_sc_.dyn_off), B_blk, 0, err) ||
+            !burst.push_args(*mk_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.norm_f32_off), dl.mlp_conv_base, df_va(m_df_sc_.dyn_off),
+                             0ull, df_va(m_df_sc_.conv_f32_off), 0ull, 0ull,
+                             B_blk, D, df_cfg_.conv_group_size, 0, 0)) {
+          return false;
+        }
+        mlp_in_f32 = df_va(m_df_sc_.conv_f32_off);
+      }
+      const int32_t d_add_res = has_mconv ? 0 : 1;
+      const uint64_t d_dst = has_mconv ? df_va(m_df_sc_.delta_off) : df_va(m_df_sc_.h_off);
+      if (!emit_metal_linear(burst, dl.mlp_gu, mlp_in_f32, 0ull, 0ull, df_va(m_df_sc_.mlp_gu_off), B_blk, 0, err) ||
+          !burst.push_args(*mk_.df2_swiglu, static_cast<uint32_t>((H + 255) / 256),
+                           static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
+                           df_va(m_df_sc_.mlp_gu_off), df_va(m_df_sc_.mlp_h_off), 0ull, 0ull, B_blk, H) ||
+          !emit_metal_linear(burst, dl.mlp_down, df_va(m_df_sc_.mlp_h_off), 0ull, 0ull,
+                             d_dst, B_blk, d_add_res, err)) {
+        return false;
+      }
+      if (has_mconv) {
+        if (!burst.push_args(*mk_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
+                             static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
+                             df_va(m_df_sc_.delta_off), dl.mlp_conv_base, df_va(m_df_sc_.dyn_off),
+                             df_va(m_df_sc_.h_off), 0ull, 0ull, 0ull,
+                             B_blk, D, df_cfg_.conv_group_size, 1, 1)) {
+          return false;
+        }
+      }
+    }
+
+    // 3. Final norm on rows 1..B_blk-1 + target LM head
+    const uint64_t h_draft_va = df_va(m_df_sc_.h_off) + static_cast<size_t>(D) * sizeof(float);
+    if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
+                         h_draft_va, 0ull, 0ull, m_df_final_norm_,
+                         df_va(m_df_sc_.norm_f32_off), df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                         n_draft, D, df_cfg_.rms_norm_eps) ||
+        !emit_metal_linear(burst, dev_output_w_, df_va(m_df_sc_.norm_f32_off),
+                           df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                           m_logits_buf_.gpu_addr, n_draft, 0, err) ||
+        !burst.push_args(*mk_.argmax_f32, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
+                         m_logits_buf_.gpu_addr, sc_va(sc_.argmax_off), n_draft, arch_.vocab_size)) {
+      return false;
+    }
+
+    if (!burst.submit_and_wait(err)) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    const float* full_lg = static_cast<const float*>(m_logits_buf_.host_ptr);
+    const int32_t V = arch_.vocab_size;
+    if (mtp_draft_vocab_active()) {
+      const int32_t Vd = static_cast<int32_t>(mtp_draft_vocab_.size());
+      std::vector<float> sub_flat(static_cast<size_t>(n_draft) * static_cast<size_t>(Vd));
+      out_draft_toks.resize(static_cast<size_t>(n_draft));
+      if (out_logits) out_logits->resize(static_cast<size_t>(n_draft));
+      for (int32_t r = 0; r < n_draft; ++r) {
+        const float* src_r = full_lg + static_cast<size_t>(r) * static_cast<size_t>(V);
+        float* dst_r = sub_flat.data() + static_cast<size_t>(r) * static_cast<size_t>(Vd);
+        int32_t best_sub = 0;
+        for (int32_t i = 0; i < Vd; ++i) {
+          const float v = src_r[mtp_draft_vocab_[static_cast<size_t>(i)]];
+          dst_r[i] = v;
+          if (v > dst_r[best_sub]) best_sub = i;
+        }
+        out_draft_toks[static_cast<size_t>(r)] = mtp_draft_vocab_[static_cast<size_t>(best_sub)];
+        if (out_logits) (*out_logits)[static_cast<size_t>(r)].assign(dst_r, dst_r + Vd);
+      }
+      if (out_minp) {
+        std::vector<int32_t> tmp_best;
+        extract_minp_rows_from_host_logits(
+            sub_flat.data(), n_draft, Vd,
+            minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/true, tmp_best, *out_minp);
+      }
+    } else {
+      out_draft_toks.resize(static_cast<size_t>(n_draft));
+      std::memcpy(out_draft_toks.data(), m_scratch_buf_.host_bytes() + sc_.argmax_off,
+                  static_cast<size_t>(n_draft) * sizeof(int32_t));
+      if (out_minp) {
+        std::vector<int32_t> tmp_best;
+        extract_minp_rows_from_host_logits(
+            full_lg, n_draft, V,
+            minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/false, tmp_best, *out_minp);
+      }
+      if (out_logits) {
+        out_logits->resize(static_cast<size_t>(n_draft));
+        for (int32_t r = 0; r < n_draft; ++r) {
+          const float* row = full_lg + static_cast<size_t>(r) * static_cast<size_t>(V);
+          (*out_logits)[static_cast<size_t>(r)].assign(row, row + V);
+        }
+      }
+    }
+    return true;
+  }
+
+  catalyst_metal::MetalUmaAlloc m_df_weights_slab_{}, m_df_scratch_buf_{};
+  DFlash2ScratchLayout m_df_sc_{};
+  DevMatrix m_df_fc_{};
+  uint64_t m_df_hidden_norm_ = 0, m_df_final_norm_ = 0;
+  std::vector<DevDFlash2Layer> m_df_layers_;
+  size_t m_df_kv_layer_bytes_ = 0;
+
   pixtral_vision::PixtralScratchLayout m_vis_scratch_layout_{};
   bool m_vis_loaded_ = false;
   int32_t m_vis_max_image_tokens_ = 1024;
@@ -13681,12 +15372,17 @@ class NemoChonkAqlEngine {
     int32_t cur_pos = 0;
     int32_t mtp_pos = 0;
     int32_t mtp_valid_start = 0;
+    int32_t df_ctx_pos = 0;
+    bool df_synced = true;
+    int32_t df_pending_taps = 0;
     std::vector<std::vector<float>> gdp_ssm, gdp_conv;
     std::vector<std::vector<float>> gdp_ssm_snap, gdp_conv_snap;
     std::vector<std::vector<std::vector<float>>> gdp_ssm_trace, gdp_conv_trace;
     std::vector<std::vector<float>> dsa_k, dsa_v, dsa_idx_k;
+    std::vector<std::vector<float>> df_ctx_k, df_ctx_v;
     std::vector<float> trunk_last_h, mtp_last_h, tree_h_trace;
     std::vector<float> prefill_streams;
+    std::vector<float> prefill_df_taps;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
     std::vector<std::vector<float>> ckpt_ssm, ckpt_conv;
@@ -14023,6 +15719,23 @@ class NemoChonkAqlEngine {
     }
   }
 
+  bool forward_trunk_chunk(
+      std::span<const int32_t> tokens,
+      int32_t n_logit_rows,
+      std::vector<int32_t>& out_argmax,
+      std::vector<float>* out_last_logits,
+      std::vector<float>* out_all_h,
+      std::string& err,
+      std::vector<std::vector<float>>* out_all_logits = nullptr,
+      const VisionScatterView* vis_scatter = nullptr,
+      bool defer_dflash2_commit = false,
+      bool skip_dflash2_commit = false) {
+    return forward_trunk_chunk_host_impl(
+        tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h, err,
+        out_all_logits, vis_scatter, {}, {}, false,
+        0, -1, false, nullptr, nullptr, defer_dflash2_commit, skip_dflash2_commit);
+  }
+
   bool forward_trunk_chunk_slice(
       std::span<const int32_t> tokens,
       int32_t block_begin,
@@ -14033,14 +15746,16 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
-    return forward_trunk_chunk(
+      const VisionScatterView* vis_scatter = nullptr,
+      bool skip_dflash2_commit = false) {
+    return forward_trunk_chunk_host_impl(
         tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h, err,
         nullptr, vis_scatter, {}, {}, false,
-        block_begin, block_end, use_prefill_streams);
+        block_begin, block_end, use_prefill_streams,
+        nullptr, nullptr, /*defer_dflash2_commit=*/false, skip_dflash2_commit);
   }
 
-  bool forward_trunk_chunk(
+  bool forward_trunk_chunk_host_impl(
       std::span<const int32_t> tokens,
       int32_t n_logit_rows,
       std::vector<int32_t>& out_argmax,
@@ -14056,7 +15771,9 @@ class NemoChonkAqlEngine {
       int32_t block_end = -1,
       bool use_prefill_streams = false,
       const std::vector<int32_t>* tap_layers = nullptr,
-      std::vector<std::vector<float>>* out_taps = nullptr) {
+      std::vector<std::vector<float>>* out_taps = nullptr,
+      bool defer_dflash2_commit = false,
+      bool skip_dflash2_commit = false) {
     if (tap_layers && out_taps) {
       out_taps->assign(tap_layers->size(), {});
     }
@@ -14166,10 +15883,34 @@ class NemoChonkAqlEngine {
       if (host_weights_.blocks[static_cast<size_t>(b)].is_gdp) ++gdp_cur;
       else ++dsa_cur;
     }
+    const bool capture_df_taps =
+        dflash2_loaded_ && !tree_mode && !skip_dflash2_commit && !df_tap_slot_for_block_.empty();
+    std::vector<float>& tap_dst_vec = use_prefill_streams ? sl.prefill_df_taps : host_df_tap_f32_;
+    if (capture_df_taps && eff_block_begin == 0) {
+      tap_dst_vec.assign(
+          static_cast<size_t>(M) * df_cfg_.target_layer_ids.size() * static_cast<size_t>(D), 0.0f);
+    }
+    auto scatter_df_tap_host = [&](int32_t blk_idx, const std::vector<float>& src) {
+      if (!capture_df_taps || blk_idx < 0 ||
+          static_cast<size_t>(blk_idx) >= df_tap_slot_for_block_.size()) {
+        return;
+      }
+      const int32_t tap_idx = df_tap_slot_for_block_[static_cast<size_t>(blk_idx)];
+      if (tap_idx < 0) return;
+      const size_t K_taps = df_cfg_.target_layer_ids.size();
+      for (int32_t m = 0; m < M; ++m) {
+        std::memcpy(
+            tap_dst_vec.data() +
+                (static_cast<size_t>(m) * K_taps + static_cast<size_t>(tap_idx)) * static_cast<size_t>(D),
+            src.data() + static_cast<size_t>(m) * static_cast<size_t>(D),
+            static_cast<size_t>(D) * sizeof(float));
+      }
+    };
     for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
       const auto& blk = host_weights_.blocks[static_cast<size_t>(b)];
       std::vector<float> norm1, norm2;
       wide_read_rms(blk.hc_attn_read, blk.attn_norm, norm1);
+      if (b > 0) scatter_df_tap_host(b - 1, norm1);
       if (blk.has_moe && blk.has_shortcut_moe && blk.hc_moe_read.data) {
         wide_read_rms(blk.hc_moe_read, blk.ffn_pre_exp_norm, norm2);
       }
@@ -14436,6 +16177,7 @@ class NemoChonkAqlEngine {
     // Final readout + output_norm
     std::vector<float> final_h;
     wide_read_rms(host_weights_.hc_head_read, host_weights_.output_norm, final_h);
+    scatter_df_tap_host(arch_.n_blocks - 1, final_h);
     if (out_all_h) {
       out_all_h->insert(out_all_h->end(), final_h.begin(), final_h.end());
     }
@@ -14469,7 +16211,27 @@ class NemoChonkAqlEngine {
         }
       }
     }
-    if (!tree_mode) sl.cur_pos += M;
+    if (!tree_mode) {
+      sl.cur_pos += M;
+      if (dflash2_loaded_) {
+        if (skip_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = sl.cur_pos;
+          else sl.df_synced = false;
+          sl.df_pending_taps = 0;
+        } else if (defer_dflash2_commit) {
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
+        } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
+          if (!commit_dflash2_taps_host(active_slot_, M, err, /*from_prefill_taps=*/use_prefill_streams)) {
+            return false;
+          }
+        } else {
+          sl.df_synced = false;
+        }
+      }
+    } else {
+      sl.df_synced = false;
+      sl.df_pending_taps = 0;
+    }
     return true;
   }
 
@@ -14481,8 +16243,9 @@ class NemoChonkAqlEngine {
       std::vector<std::vector<float>>& out_all_logits,
       std::vector<float>* out_all_h,
       std::string& err) {
-    return forward_trunk_chunk(tree_tokens, static_cast<int32_t>(tree_tokens.size()), out_argmax,
-                               nullptr, out_all_h, err, &out_all_logits, nullptr, parent_idx, ancestry_mask, true);
+    return forward_trunk_chunk_host_impl(
+        tree_tokens, static_cast<int32_t>(tree_tokens.size()), out_argmax,
+        nullptr, out_all_h, err, &out_all_logits, nullptr, parent_idx, ancestry_mask, true);
   }
 
   bool commit_tree_path_host(
@@ -15034,6 +16797,363 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  struct HostDFlash2Layer {
+    std::vector<float> input_ln, post_attn_ln, q_norm, k_norm;
+    std::vector<float> attn_conv_base, mlp_conv_base;
+    std::vector<float> attn_conv_proj, mlp_conv_proj;
+    int32_t attn_conv_rows = 0, mlp_conv_rows = 0;
+    std::vector<float> q_proj, k_proj, v_proj, o_proj;
+    std::vector<float> mlp_gate, mlp_up, mlp_down;
+  };
+
+  static void host_df2_matvec(
+      const std::vector<float>& w, const float* x, float* y,
+      int32_t M, int32_t N, int32_t K, bool add_res) noexcept {
+    for (int32_t m = 0; m < M; ++m) {
+      const float* xm = x + static_cast<size_t>(m) * K;
+      float* ym = y + static_cast<size_t>(m) * N;
+      for (int32_t n = 0; n < N; ++n) {
+        const float* wn = w.data() + static_cast<size_t>(n) * K;
+        double acc = 0.0;
+        for (int32_t k = 0; k < K; ++k) acc += static_cast<double>(wn[k]) * static_cast<double>(xm[k]);
+        ym[n] = add_res ? (ym[n] + static_cast<float>(acc)) : static_cast<float>(acc);
+      }
+    }
+  }
+
+  static void host_df2_conv(
+      const float* x, const std::vector<float>& base, const float* dyn,
+      float* y, int32_t M, int32_t D, int32_t group_size, int32_t side, bool add_res) noexcept {
+    const int32_t ng = D / group_size;
+    const float* bk0 = base.data() + static_cast<size_t>(side * 2 + 0) * D;
+    const float* bk1 = base.data() + static_cast<size_t>(side * 2 + 1) * D;
+    for (int32_t t = 0; t < M; ++t) {
+      const float* dt = dyn + static_cast<size_t>(t) * (4 * ng);
+      for (int32_t c = 0; c < D; ++c) {
+        const int32_t grp = c / group_size;
+        const float w0 = bk0[c] + dt[(side * 2 + 0) * ng + grp];
+        const float w1 = bk1[c] + dt[(side * 2 + 1) * ng + grp];
+        const float x_cur = x[static_cast<size_t>(t) * D + c];
+        const float x_prev = (t > 0) ? x[static_cast<size_t>(t - 1) * D + c] : 0.0f;
+        const float v = w0 * x_cur + w1 * x_prev;
+        const size_t idx = static_cast<size_t>(t) * D + c;
+        y[idx] = add_res ? (y[idx] + v) : v;
+      }
+    }
+  }
+
+  static void host_df2_qk_norm_rope(
+      float* x, const std::vector<float>& w, int32_t pos0, int32_t M,
+      int32_t n_h, int32_t hd, float rope_theta, float eps) noexcept {
+    const int32_t half_hd = hd / 2;
+    const int32_t row_dim = n_h * hd;
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t h = 0; h < n_h; ++h) {
+        float* v = x + static_cast<size_t>(m) * row_dim + static_cast<size_t>(h) * hd;
+        double ss = 0.0;
+        for (int32_t d = 0; d < hd; ++d) ss += static_cast<double>(v[d]) * static_cast<double>(v[d]);
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hd)) + eps);
+        for (int32_t d = 0; d < half_hd; ++d) {
+          float y0 = v[d] * inv * w[static_cast<size_t>(d)];
+          float y1 = v[d + half_hd] * inv * w[static_cast<size_t>(d + half_hd)];
+          if (rope_theta > 0.0f) {
+            const double freq = static_cast<double>(pos0 + m) *
+                                std::pow(static_cast<double>(rope_theta),
+                                         -static_cast<double>(2 * d) / static_cast<double>(hd));
+            const float c = static_cast<float>(std::cos(freq));
+            const float s = static_cast<float>(std::sin(freq));
+            const float r0 = y0 * c - y1 * s;
+            const float r1 = y1 * c + y0 * s;
+            y0 = r0;
+            y1 = r1;
+          }
+          v[d] = y0;
+          v[d + half_hd] = y1;
+        }
+      }
+    }
+  }
+
+  bool load_dflash2_weights_host(
+      const MuseDFlash2Config& cfg, const MuseDFlash2Weights& dw, int32_t /*ring_cap*/, std::string& /*err*/) {
+    host_df_fc_ = muse_tensor_to_f32(dw.fc);
+    host_df_hidden_norm_ = muse_tensor_to_f32(dw.hidden_norm);
+    host_df_final_norm_ = muse_tensor_to_f32(dw.norm);
+    host_df_layers_.clear();
+    host_df_layers_.resize(static_cast<size_t>(cfg.n_layers));
+    size_t bytes = (host_df_fc_.size() + host_df_hidden_norm_.size() + host_df_final_norm_.size()) * 2u;
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+      const auto& s = dw.layers[static_cast<size_t>(l)];
+      auto& d = host_df_layers_[static_cast<size_t>(l)];
+      d.input_ln = muse_tensor_to_f32(s.input_layernorm);
+      d.post_attn_ln = muse_tensor_to_f32(s.post_attention_layernorm);
+      d.q_norm = muse_tensor_to_f32(s.q_norm);
+      d.k_norm = muse_tensor_to_f32(s.k_norm);
+      if (s.attn_conv_base.valid() && s.attn_conv_proj.valid()) {
+        d.attn_conv_base = muse_tensor_to_f32(s.attn_conv_base);
+        d.attn_conv_proj = muse_tensor_to_f32(s.attn_conv_proj);
+        d.attn_conv_rows = static_cast<int32_t>(s.attn_conv_proj.rows());
+      }
+      if (s.mlp_conv_base.valid() && s.mlp_conv_proj.valid()) {
+        d.mlp_conv_base = muse_tensor_to_f32(s.mlp_conv_base);
+        d.mlp_conv_proj = muse_tensor_to_f32(s.mlp_conv_proj);
+        d.mlp_conv_rows = static_cast<int32_t>(s.mlp_conv_proj.rows());
+      }
+      d.q_proj = muse_tensor_to_f32(s.q_proj);
+      d.k_proj = muse_tensor_to_f32(s.k_proj);
+      d.v_proj = muse_tensor_to_f32(s.v_proj);
+      d.o_proj = muse_tensor_to_f32(s.o_proj);
+      d.mlp_gate = muse_tensor_to_f32(s.mlp_gate_proj);
+      d.mlp_up = muse_tensor_to_f32(s.mlp_up_proj);
+      d.mlp_down = muse_tensor_to_f32(s.mlp_down_proj);
+      bytes += (d.q_proj.size() + d.k_proj.size() + d.v_proj.size() + d.o_proj.size() +
+                d.mlp_gate.size() + d.mlp_up.size() + d.mlp_down.size()) * 2u;
+    }
+    df_weights_bytes_ = bytes;
+    return true;
+  }
+
+  bool commit_dflash2_taps_host(
+      int32_t slot_id, int32_t n_commit, std::string& /*err*/, bool from_prefill_taps = false) {
+    if (!dflash2_loaded_ || n_commit <= 0) return true;
+    auto& sl = host_slots_[static_cast<size_t>(slot_id)];
+    const int32_t D = df_cfg_.dim;
+    const int32_t concat_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
+    const int32_t kvdim = df_cfg_.n_kv_heads * df_cfg_.head_dim;
+    const int32_t skip_rows = (df_swa_ring_cap_ > 0 && n_commit > df_swa_ring_cap_)
+                                  ? (n_commit - df_swa_ring_cap_)
+                                  : 0;
+    const int32_t eff_commit = n_commit - skip_rows;
+    const int32_t pos0 = sl.df_ctx_pos + skip_rows;
+    const float* tap_src = (from_prefill_taps && !sl.prefill_df_taps.empty())
+                               ? sl.prefill_df_taps.data()
+                               : host_df_tap_f32_.data();
+    const float* tap_ptr = tap_src + static_cast<size_t>(skip_rows) * static_cast<size_t>(concat_dim);
+    std::vector<float> ctx_proj(static_cast<size_t>(eff_commit) * D, 0.0f);
+    std::vector<float> ctx_norm(static_cast<size_t>(eff_commit) * D, 0.0f);
+    host_df2_matvec(host_df_fc_, tap_ptr, ctx_proj.data(), eff_commit, D, concat_dim, false);
+    host_rmsnorm(ctx_proj.data(), host_df_hidden_norm_, ctx_norm.data(), eff_commit, D, df_cfg_.rms_norm_eps);
+
+    std::vector<float> k_tmp(static_cast<size_t>(eff_commit) * kvdim);
+    std::vector<float> v_tmp(static_cast<size_t>(eff_commit) * kvdim);
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = host_df_layers_[static_cast<size_t>(l)];
+      host_df2_matvec(dl.k_proj, ctx_norm.data(), k_tmp.data(), eff_commit, kvdim, D, false);
+      host_df2_matvec(dl.v_proj, ctx_norm.data(), v_tmp.data(), eff_commit, kvdim, D, false);
+      host_df2_qk_norm_rope(k_tmp.data(), dl.k_norm, pos0, eff_commit,
+                            df_cfg_.n_kv_heads, df_cfg_.head_dim, df_cfg_.rope_theta, df_cfg_.rms_norm_eps);
+      auto& kc = sl.df_ctx_k[static_cast<size_t>(l)];
+      auto& vc = sl.df_ctx_v[static_cast<size_t>(l)];
+      for (int32_t m = 0; m < eff_commit; ++m) {
+        const int32_t wpos = (df_swa_ring_cap_ > 0) ? ((pos0 + m) % df_swa_ring_cap_) : (pos0 + m);
+        std::memcpy(kc.data() + static_cast<size_t>(wpos) * kvdim,
+                    k_tmp.data() + static_cast<size_t>(m) * kvdim,
+                    static_cast<size_t>(kvdim) * sizeof(float));
+        std::memcpy(vc.data() + static_cast<size_t>(wpos) * kvdim,
+                    v_tmp.data() + static_cast<size_t>(m) * kvdim,
+                    static_cast<size_t>(kvdim) * sizeof(float));
+      }
+    }
+    sl.df_ctx_pos = pos0 + eff_commit;
+    return true;
+  }
+
+  bool dflash2_draft_block_host(
+      int32_t slot_id,
+      int32_t anchor_tok,
+      int32_t n_draft_override,
+      const float* minp_delta_opt,
+      std::vector<int32_t>& out_draft_toks,
+      std::vector<std::vector<float>>* out_logits,
+      std::vector<MinpRowData>* out_minp,
+      std::string& err) {
+    auto& sl = host_slots_[static_cast<size_t>(slot_id)];
+    const int32_t max_draft = std::max<int32_t>(1, df_cfg_.block_size - 1);
+    const int32_t n_draft = (n_draft_override > 0 && n_draft_override <= max_draft)
+                                ? n_draft_override
+                                : max_draft;
+    const int32_t B_blk = n_draft + 1;
+    const int32_t D = df_cfg_.dim;
+    const int32_t H = df_cfg_.intermediate_size;
+    const int32_t nq = df_cfg_.n_heads;
+    const int32_t nkv = df_cfg_.n_kv_heads;
+    const int32_t hd = df_cfg_.head_dim;
+    const int32_t qdim = nq * hd;
+    const int32_t kvdim = nkv * hd;
+    const int32_t ctx_len = sl.df_ctx_pos;
+
+    std::vector<float> h(static_cast<size_t>(B_blk) * D, 0.0f);
+    for (int32_t m = 0; m < B_blk; ++m) {
+      const int32_t tok = (m == 0) ? anchor_tok : df_cfg_.mask_token_id;
+      if (!lookup_token_embedding(tok, std::span<float>(h.data() + static_cast<size_t>(m) * D, static_cast<size_t>(D)), err)) {
+        return false;
+      }
+    }
+
+    std::vector<float> norm(static_cast<size_t>(B_blk) * D);
+    std::vector<float> conv_buf(static_cast<size_t>(B_blk) * D);
+    std::vector<float> delta(static_cast<size_t>(B_blk) * D);
+    std::vector<float> Q(static_cast<size_t>(B_blk) * qdim);
+    std::vector<float> K(static_cast<size_t>(B_blk) * kvdim);
+    std::vector<float> V(static_cast<size_t>(B_blk) * kvdim);
+    std::vector<float> aout(static_cast<size_t>(B_blk) * qdim);
+    std::vector<float> gate(static_cast<size_t>(B_blk) * H);
+    std::vector<float> up(static_cast<size_t>(B_blk) * H);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
+      const auto& dl = host_df_layers_[static_cast<size_t>(l)];
+      host_rmsnorm(h.data(), dl.input_ln, norm.data(), B_blk, D, df_cfg_.rms_norm_eps);
+      const float* attn_in = norm.data();
+      std::vector<float> dyn_a;
+      const bool has_aconv = !dl.attn_conv_base.empty() && !dl.attn_conv_proj.empty();
+      if (has_aconv) {
+        dyn_a.assign(static_cast<size_t>(B_blk) * dl.attn_conv_rows, 0.0f);
+        host_df2_matvec(dl.attn_conv_proj, norm.data(), dyn_a.data(), B_blk, dl.attn_conv_rows, D, false);
+        host_df2_conv(norm.data(), dl.attn_conv_base, dyn_a.data(), conv_buf.data(),
+                      B_blk, D, df_cfg_.conv_group_size, 0, false);
+        attn_in = conv_buf.data();
+      }
+
+      host_df2_matvec(dl.q_proj, attn_in, Q.data(), B_blk, qdim, D, false);
+      host_df2_matvec(dl.k_proj, attn_in, K.data(), B_blk, kvdim, D, false);
+      host_df2_matvec(dl.v_proj, attn_in, V.data(), B_blk, kvdim, D, false);
+      host_df2_qk_norm_rope(Q.data(), dl.q_norm, ctx_len, B_blk, nq, hd, df_cfg_.rope_theta, df_cfg_.rms_norm_eps);
+      host_df2_qk_norm_rope(K.data(), dl.k_norm, ctx_len, B_blk, nkv, hd, df_cfg_.rope_theta, df_cfg_.rms_norm_eps);
+
+      std::fill(aout.begin(), aout.end(), 0.0f);
+      const auto& kc = sl.df_ctx_k[static_cast<size_t>(l)];
+      const auto& vc = sl.df_ctx_v[static_cast<size_t>(l)];
+      for (int32_t m = 0; m < B_blk; ++m) {
+        const int32_t q_pos = ctx_len + m;
+        const int32_t ctx_start = (df_cfg_.sliding_window > 0 && q_pos + 1 > df_cfg_.sliding_window)
+                                      ? std::max(0, q_pos + 1 - df_cfg_.sliding_window)
+                                      : 0;
+        for (int32_t qh = 0; qh < nq; ++qh) {
+          const int32_t kvh = qh / (nq / nkv);
+          const float* qp = Q.data() + static_cast<size_t>(m) * qdim + static_cast<size_t>(qh) * hd;
+          float run_max = -1e30f;
+          float run_sum = 0.0f;
+          float* op = aout.data() + static_cast<size_t>(m) * qdim + static_cast<size_t>(qh) * hd;
+          auto attend_one = [&](const float* kp, const float* vp) {
+            float dot = 0.0f;
+            for (int32_t d = 0; d < hd; ++d) dot += qp[d] * kp[d];
+            const float sc = dot * scale;
+            const float nm = std::max(run_max, sc);
+            const float alpha = std::exp(run_max - nm);
+            const float p = std::exp(sc - nm);
+            run_sum = run_sum * alpha + p;
+            run_max = nm;
+            for (int32_t d = 0; d < hd; ++d) op[d] = op[d] * alpha + p * vp[d];
+          };
+          for (int32_t t = ctx_start; t < ctx_len; ++t) {
+            const int32_t st = (df_swa_ring_cap_ > 0) ? (t % df_swa_ring_cap_) : t;
+            const size_t koff = static_cast<size_t>(st) * kvdim + static_cast<size_t>(kvh) * hd;
+            attend_one(kc.data() + koff, vc.data() + koff);
+          }
+          for (int32_t j = 0; j < B_blk; ++j) {
+            const size_t koff = static_cast<size_t>(j) * kvdim + static_cast<size_t>(kvh) * hd;
+            attend_one(K.data() + koff, V.data() + koff);
+          }
+          if (run_sum > 0.0f) {
+            for (int32_t d = 0; d < hd; ++d) op[d] /= run_sum;
+          }
+        }
+      }
+      if (has_aconv) {
+        host_df2_matvec(dl.o_proj, aout.data(), delta.data(), B_blk, D, qdim, false);
+        host_df2_conv(delta.data(), dl.attn_conv_base, dyn_a.data(), h.data(),
+                      B_blk, D, df_cfg_.conv_group_size, 1, true);
+      } else {
+        host_df2_matvec(dl.o_proj, aout.data(), h.data(), B_blk, D, qdim, true);
+      }
+
+      host_rmsnorm(h.data(), dl.post_attn_ln, norm.data(), B_blk, D, df_cfg_.rms_norm_eps);
+      const float* mlp_in = norm.data();
+      std::vector<float> dyn_m;
+      const bool has_mconv = !dl.mlp_conv_base.empty() && !dl.mlp_conv_proj.empty();
+      if (has_mconv) {
+        dyn_m.assign(static_cast<size_t>(B_blk) * dl.mlp_conv_rows, 0.0f);
+        host_df2_matvec(dl.mlp_conv_proj, norm.data(), dyn_m.data(), B_blk, dl.mlp_conv_rows, D, false);
+        host_df2_conv(norm.data(), dl.mlp_conv_base, dyn_m.data(), conv_buf.data(),
+                      B_blk, D, df_cfg_.conv_group_size, 0, false);
+        mlp_in = conv_buf.data();
+      }
+      host_df2_matvec(dl.mlp_gate, mlp_in, gate.data(), B_blk, H, D, false);
+      host_df2_matvec(dl.mlp_up, mlp_in, up.data(), B_blk, H, D, false);
+      for (size_t i = 0; i < gate.size(); ++i) {
+        const float g = gate[i];
+        gate[i] = (g / (1.0f + std::exp(-g))) * up[i];
+      }
+      if (has_mconv) {
+        host_df2_matvec(dl.mlp_down, gate.data(), delta.data(), B_blk, D, H, false);
+        host_df2_conv(delta.data(), dl.mlp_conv_base, dyn_m.data(), h.data(),
+                      B_blk, D, df_cfg_.conv_group_size, 1, true);
+      } else {
+        host_df2_matvec(dl.mlp_down, gate.data(), h.data(), B_blk, D, H, true);
+      }
+    }
+
+    // Final norm on rows 1..B_blk-1 + target (or d2t-sliced) LM head
+    std::vector<float> hf(static_cast<size_t>(n_draft) * D);
+    host_rmsnorm(h.data() + static_cast<size_t>(D), host_df_final_norm_, hf.data(),
+                 n_draft, D, df_cfg_.rms_norm_eps);
+    const int32_t V_voc = arch_.vocab_size;
+    std::vector<float> full_lg(static_cast<size_t>(n_draft) * V_voc);
+    host_matvec(host_weights_.output_weight, hf.data(), full_lg.data(), n_draft);
+
+    if (mtp_draft_vocab_active()) {
+      const int32_t Vd = static_cast<int32_t>(mtp_draft_vocab_.size());
+      std::vector<float> sub_flat(static_cast<size_t>(n_draft) * static_cast<size_t>(Vd));
+      out_draft_toks.resize(static_cast<size_t>(n_draft));
+      if (out_logits) out_logits->resize(static_cast<size_t>(n_draft));
+      for (int32_t r = 0; r < n_draft; ++r) {
+        const float* src_r = full_lg.data() + static_cast<size_t>(r) * V_voc;
+        float* dst_r = sub_flat.data() + static_cast<size_t>(r) * Vd;
+        int32_t best_sub = 0;
+        for (int32_t i = 0; i < Vd; ++i) {
+          const float v = src_r[mtp_draft_vocab_[static_cast<size_t>(i)]];
+          dst_r[i] = v;
+          if (v > dst_r[best_sub]) best_sub = i;
+        }
+        out_draft_toks[static_cast<size_t>(r)] = mtp_draft_vocab_[static_cast<size_t>(best_sub)];
+        if (out_logits) (*out_logits)[static_cast<size_t>(r)].assign(dst_r, dst_r + Vd);
+      }
+      if (out_minp) {
+        std::vector<int32_t> tmp_best;
+        extract_minp_rows_from_host_logits(
+            sub_flat.data(), n_draft, Vd,
+            minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/true, tmp_best, *out_minp);
+      }
+    } else {
+      out_draft_toks.resize(static_cast<size_t>(n_draft));
+      for (int32_t r = 0; r < n_draft; ++r) {
+        const float* row = full_lg.data() + static_cast<size_t>(r) * V_voc;
+        int32_t best = 0;
+        for (int32_t v = 1; v < V_voc; ++v) if (row[v] > row[best]) best = v;
+        out_draft_toks[static_cast<size_t>(r)] = best;
+      }
+      if (out_minp) {
+        std::vector<int32_t> tmp_best;
+        extract_minp_rows_from_host_logits(
+            full_lg.data(), n_draft, V_voc,
+            minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/false, tmp_best, *out_minp);
+      }
+      if (out_logits) {
+        out_logits->resize(static_cast<size_t>(n_draft));
+        for (int32_t r = 0; r < n_draft; ++r) {
+          const float* row = full_lg.data() + static_cast<size_t>(r) * V_voc;
+          (*out_logits)[static_cast<size_t>(r)].assign(row, row + V_voc);
+        }
+      }
+    }
+    return true;
+  }
+
+  std::vector<float> host_df_fc_, host_df_hidden_norm_, host_df_final_norm_;
+  std::vector<HostDFlash2Layer> host_df_layers_;
+  std::vector<float> host_df_tap_f32_;
+
   std::unique_ptr<HearthGgufBundle> host_bundle_;
   NemoChonkModelWeights host_weights_{};
   std::vector<HostSlotState> host_slots_;
@@ -15088,6 +17208,16 @@ class NemoChonkAqlEngine {
   std::vector<int32_t> mtp_draft_vocab_;
   bool mtp_draft_vocab_active_ = false;
   size_t draft_head_shadow_bytes_ = 0u;
+
+  MuseDFlash2Config df_cfg_{};
+  bool dflash2_loaded_ = false;
+  int32_t df_swa_ring_cap_ = 0;
+  size_t df_weights_bytes_ = 0;
+  std::vector<int32_t> df_tap_slot_for_block_;
+  bool df_tap_has_last_block_ = false;
+  mutable std::vector<int32_t> df_host_minp_ids_;
+  mutable std::vector<float> df_host_minp_logits_;
+  mutable std::vector<float> df_host_minp_full_;
 };
 
 }  // namespace kps::keel

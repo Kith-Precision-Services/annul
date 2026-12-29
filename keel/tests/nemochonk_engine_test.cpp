@@ -5082,5 +5082,786 @@ int main() {
                 worst_q8, worst_q4);
   }
 #endif
+
+  // -------------------------------------------------------------------------
+  // 5-Layer Pure-SWA DFlash-2 Drafter: Independent CPU Reference Parity,
+  // d2t Sliced Draft Vocab, Sparse min_p, Layer-Group Tap Capture, SWA Wrap,
+  // Lossless Verify+Rollback AR Parity, and Checkpoint/Reset Sync Invariants.
+  // -------------------------------------------------------------------------
+  {
+    const char* df2_hsaco_env = std::getenv("ANNUL_NEMOCHONK_TEST_HSACO");
+    if (!df2_hsaco_env || !*df2_hsaco_env) df2_hsaco_env = std::getenv("ANNUL_NEMOCHONK_HSACO");
+    auto f32_to_bf16_bits = [](float x) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &x, 4);
+      u += 0x7fffu + ((u >> 16u) & 1u);
+      return static_cast<uint16_t>(u >> 16u);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+      const uint32_t u = static_cast<uint32_t>(b) << 16u;
+      float f = 0.0f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+
+    struct SynthDf2 {
+      int32_t D = 128;
+      int32_t H = 256;
+      int32_t L = 5;
+      int32_t nq = 4;
+      int32_t nkv = 2;
+      int32_t hd = 64;
+      int32_t window = 16;
+      int32_t block_size = 6;
+      int32_t mask_id = 0;
+      int32_t group = 32;
+      float eps = 1e-5f;
+      float theta = 1000000.0f;
+      std::vector<int32_t> taps;
+      std::vector<float> fc, hidden_norm, final_norm;
+      struct Layer {
+        std::vector<float> ln1, ln2, qn, kn, base1, base2;
+        std::vector<float> conv1, conv2, q, k, v, o, gate, up, down;
+      };
+      std::vector<Layer> layers;
+    };
+
+    auto write_synth_df2_dir = [&](const std::filesystem::path& dir, const std::vector<int32_t>& taps,
+                                   uint32_t seed) -> SynthDf2 {
+      std::filesystem::create_directories(dir);
+      SynthDf2 m{};
+      m.taps = taps;
+      const int32_t D = m.D, H = m.H, qd = m.nq * m.hd, kd = m.nkv * m.hd;
+      const int32_t dyn_dim = 4 * (D / m.group);
+      const int32_t K_taps = static_cast<int32_t>(taps.size());
+      std::mt19937 rng(seed);
+      auto rand_bf16 = [&](size_t n, float sc) -> std::vector<float> {
+        std::uniform_real_distribution<float> dist(-sc, sc);
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(f32_to_bf16_bits(dist(rng)));
+        return out;
+      };
+      auto norm_bf16 = [&](size_t n) -> std::vector<float> {
+        std::uniform_real_distribution<float> dist(0.85f, 1.15f);
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(f32_to_bf16_bits(dist(rng)));
+        return out;
+      };
+      auto base_conv_bf16 = [&]() -> std::vector<float> {
+        std::vector<float> out(static_cast<size_t>(4 * D), 0.0f);
+        std::uniform_real_distribution<float> d0(0.8f, 1.1f);
+        std::uniform_real_distribution<float> d1(-0.15f, 0.15f);
+        for (int32_t side = 0; side < 2; ++side) {
+          for (int32_t c = 0; c < D; ++c) {
+            out[static_cast<size_t>((side * 2 + 0) * D + c)] = bf16_to_f32(f32_to_bf16_bits(d0(rng)));
+            out[static_cast<size_t>((side * 2 + 1) * D + c)] = bf16_to_f32(f32_to_bf16_bits(d1(rng)));
+          }
+        }
+        return out;
+      };
+
+      m.fc = rand_bf16(static_cast<size_t>(D) * K_taps * D, 0.08f);
+      m.hidden_norm = norm_bf16(static_cast<size_t>(D));
+      m.final_norm = norm_bf16(static_cast<size_t>(D));
+      m.layers.resize(static_cast<size_t>(m.L));
+      for (int32_t l = 0; l < m.L; ++l) {
+        auto& ly = m.layers[static_cast<size_t>(l)];
+        ly.ln1 = norm_bf16(static_cast<size_t>(D));
+        ly.ln2 = norm_bf16(static_cast<size_t>(D));
+        ly.qn = norm_bf16(static_cast<size_t>(m.hd));
+        ly.kn = norm_bf16(static_cast<size_t>(m.hd));
+        ly.base1 = base_conv_bf16();
+        ly.base2 = base_conv_bf16();
+        ly.conv1 = rand_bf16(static_cast<size_t>(dyn_dim) * D, 0.03f);
+        ly.conv2 = rand_bf16(static_cast<size_t>(dyn_dim) * D, 0.03f);
+        ly.q = rand_bf16(static_cast<size_t>(qd) * D, 0.08f);
+        ly.k = rand_bf16(static_cast<size_t>(kd) * D, 0.08f);
+        ly.v = rand_bf16(static_cast<size_t>(kd) * D, 0.08f);
+        ly.o = rand_bf16(static_cast<size_t>(D) * qd, 0.05f);
+        ly.gate = rand_bf16(static_cast<size_t>(H) * D, 0.08f);
+        ly.up = rand_bf16(static_cast<size_t>(H) * D, 0.08f);
+        ly.down = rand_bf16(static_cast<size_t>(D) * H, 0.05f);
+      }
+
+      // Serialize BF16 model.safetensors
+      struct Entry { std::string name; std::vector<int64_t> shape; std::vector<uint16_t> bf16; };
+      std::vector<Entry> ents;
+      auto push_e = [&](const std::string& name, std::vector<int64_t> sh, const std::vector<float>& v) {
+        Entry e{name, std::move(sh), std::vector<uint16_t>(v.size())};
+        for (size_t i = 0; i < v.size(); ++i) e.bf16[i] = f32_to_bf16_bits(v[i]);
+        ents.push_back(std::move(e));
+      };
+      push_e("fc.weight", {D, K_taps * D}, m.fc);
+      push_e("hidden_norm.weight", {D}, m.hidden_norm);
+      push_e("norm.weight", {D}, m.final_norm);
+      for (int32_t l = 0; l < m.L; ++l) {
+        const auto& ly = m.layers[static_cast<size_t>(l)];
+        const std::string p = "layers." + std::to_string(l) + ".";
+        push_e(p + "input_layernorm.weight", {D}, ly.ln1);
+        push_e(p + "post_attention_layernorm.weight", {D}, ly.ln2);
+        push_e(p + "self_attn.q_norm.weight", {m.hd}, ly.qn);
+        push_e(p + "self_attn.k_norm.weight", {m.hd}, ly.kn);
+        push_e(p + "attention_conv.base_kernel", {2, 2, D}, ly.base1);
+        push_e(p + "attention_conv.kernel_projection.weight", {dyn_dim, D}, ly.conv1);
+        push_e(p + "mlp_conv.base_kernel", {2, 2, D}, ly.base2);
+        push_e(p + "mlp_conv.kernel_projection.weight", {dyn_dim, D}, ly.conv2);
+        push_e(p + "self_attn.q_proj.weight", {qd, D}, ly.q);
+        push_e(p + "self_attn.k_proj.weight", {kd, D}, ly.k);
+        push_e(p + "self_attn.v_proj.weight", {kd, D}, ly.v);
+        push_e(p + "self_attn.o_proj.weight", {D, qd}, ly.o);
+        push_e(p + "mlp.gate_proj.weight", {H, D}, ly.gate);
+        push_e(p + "mlp.up_proj.weight", {H, D}, ly.up);
+        push_e(p + "mlp.down_proj.weight", {D, H}, ly.down);
+      }
+      std::string hdr = "{";
+      size_t data_off = 0;
+      for (size_t i = 0; i < ents.size(); ++i) {
+        const size_t nbytes = ents[i].bf16.size() * 2u;
+        if (i > 0) hdr += ",";
+        hdr += "\"" + ents[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < ents[i].shape.size(); ++d) {
+          if (d > 0) hdr += ",";
+          hdr += std::to_string(ents[i].shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(data_off) + "," + std::to_string(data_off + nbytes) + "]}";
+        data_off += nbytes;
+      }
+      hdr += "}";
+      while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+      {
+        std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+        const uint64_t hl = static_cast<uint64_t>(hdr.size());
+        sf.write(reinterpret_cast<const char*>(&hl), 8);
+        sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& e : ents) {
+          sf.write(reinterpret_cast<const char*>(e.bf16.data()),
+                   static_cast<std::streamsize>(e.bf16.size() * 2u));
+        }
+        assert(sf.good());
+      }
+      {
+        std::ofstream cf(dir / "config.json", std::ios::binary);
+        cf << "{\n"
+           << "  \"hidden_size\": " << D << ",\n"
+           << "  \"intermediate_size\": " << H << ",\n"
+           << "  \"num_hidden_layers\": " << m.L << ",\n"
+           << "  \"num_attention_heads\": " << m.nq << ",\n"
+           << "  \"num_key_value_heads\": " << m.nkv << ",\n"
+           << "  \"head_dim\": " << m.hd << ",\n"
+           << "  \"rms_norm_eps\": " << m.eps << ",\n"
+           << "  \"vocab_size\": 256,\n"
+           << "  \"sliding_window\": " << m.window << ",\n"
+           << "  \"rope_parameters\": { \"rope_theta\": " << m.theta << " },\n"
+           << "  \"dflash_config\": {\n"
+           << "    \"block_size\": " << m.block_size << ",\n"
+           << "    \"mask_token_id\": " << m.mask_id << ",\n"
+           << "    \"target_layer_ids\": [";
+        for (size_t i = 0; i < taps.size(); ++i) cf << (i ? "," : "") << taps[i];
+        cf << "],\n"
+           << "    \"conv_group_size\": " << m.group << ",\n"
+           << "    \"selector_rank\": 0,\n"
+           << "    \"selector_top_k\": 16\n"
+           << "  }\n"
+           << "}\n";
+        assert(cf.good());
+      }
+      return m;
+    };
+
+    // Independent pure-CPU FP32 DFlash-2 forward reference (matches model.rs verbatim)
+    auto ref_dflash2_forward = [&](const SynthDf2& m,
+                                   const std::vector<float>& ctx_taps,  // [ctx_len, K_taps * D]
+                                   int32_t ctx_len,
+                                   const std::vector<float>& x0_embeds, // [B, D]
+                                   int32_t B_blk,
+                                   const std::vector<float>& head_w,    // [V, D]
+                                   int32_t V) -> std::vector<std::vector<float>> {
+      const int32_t D = m.D, H = m.H, nq = m.nq, nkv = m.nkv, hd = m.hd;
+      const int32_t qd = nq * hd, kd = nkv * hd;
+      const int32_t K_taps = static_cast<int32_t>(m.taps.size());
+      const int32_t ng = D / m.group, dyn_dim = 4 * ng;
+      auto mm = [](const std::vector<float>& w, const float* x, float* y, int32_t M, int32_t N, int32_t K, bool acc) {
+        for (int32_t i = 0; i < M; ++i) {
+          for (int32_t n = 0; n < N; ++n) {
+            double s = 0.0;
+            for (int32_t k = 0; k < K; ++k) {
+              s += static_cast<double>(x[static_cast<size_t>(i) * K + k]) *
+                   static_cast<double>(w[static_cast<size_t>(n) * K + k]);
+            }
+            const size_t idx = static_cast<size_t>(i) * N + n;
+            y[idx] = acc ? (y[idx] + static_cast<float>(s)) : static_cast<float>(s);
+          }
+        }
+      };
+      auto rms = [&](const float* x, const std::vector<float>& w, float* y, int32_t M, int32_t dim) {
+        for (int32_t i = 0; i < M; ++i) {
+          double ss = 0.0;
+          for (int32_t c = 0; c < dim; ++c) ss += static_cast<double>(x[i * dim + c]) * x[i * dim + c];
+          const float inv = 1.0f / std::sqrt(static_cast<float>(ss / dim) + m.eps);
+          for (int32_t c = 0; c < dim; ++c) y[i * dim + c] = x[i * dim + c] * inv * w[c];
+        }
+      };
+      auto qk_nr = [&](std::vector<float>& a, const std::vector<float>& w, int32_t pos0, int32_t M, int32_t nh) {
+        for (int32_t i = 0; i < M; ++i) {
+          for (int32_t h = 0; h < nh; ++h) {
+            float* v = a.data() + (static_cast<size_t>(i) * nh + h) * hd;
+            double ss = 0.0;
+            for (int32_t c = 0; c < hd; ++c) ss += static_cast<double>(v[c]) * v[c];
+            const float inv = 1.0f / std::sqrt(static_cast<float>(ss / hd) + m.eps);
+            for (int32_t c = 0; c < hd / 2; ++c) {
+              const float y0 = v[c] * inv * w[c];
+              const float y1 = v[c + hd / 2] * inv * w[c + hd / 2];
+              const double fr = static_cast<double>(pos0 + i) *
+                                std::pow(static_cast<double>(m.theta), -static_cast<double>(2 * c) / hd);
+              const float cv = static_cast<float>(std::cos(fr));
+              const float sv = static_cast<float>(std::sin(fr));
+              v[c] = y0 * cv - y1 * sv;
+              v[c + hd / 2] = y1 * cv + y0 * sv;
+            }
+          }
+        }
+      };
+      auto conv = [&](const float* x, const std::vector<float>& base, const float* dyn, float* y, int32_t M, int32_t side, bool acc) {
+        for (int32_t t = 0; t < M; ++t) {
+          for (int32_t c = 0; c < D; ++c) {
+            const int32_t g = c / m.group;
+            const float w0 = base[(side * 2 + 0) * D + c] + dyn[t * dyn_dim + (side * 2 + 0) * ng + g];
+            const float w1 = base[(side * 2 + 1) * D + c] + dyn[t * dyn_dim + (side * 2 + 1) * ng + g];
+            const float cur = x[t * D + c];
+            const float prev = (t > 0) ? x[(t - 1) * D + c] : 0.0f;
+            const float val = w0 * cur + w1 * prev;
+            y[t * D + c] = acc ? (y[t * D + c] + val) : val;
+          }
+        }
+      };
+
+      std::vector<float> ctx_p(static_cast<size_t>(ctx_len) * D), ctx_n(static_cast<size_t>(ctx_len) * D);
+      if (ctx_len > 0) {
+        mm(m.fc, ctx_taps.data(), ctx_p.data(), ctx_len, D, K_taps * D, false);
+        rms(ctx_p.data(), m.hidden_norm, ctx_n.data(), ctx_len, D);
+      }
+      std::vector<float> h = x0_embeds;
+      std::vector<float> norm(static_cast<size_t>(B_blk) * D), cbuf(static_cast<size_t>(B_blk) * D);
+      std::vector<float> dyn(static_cast<size_t>(B_blk) * dyn_dim), delta(static_cast<size_t>(B_blk) * D);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+      for (int32_t l = 0; l < m.L; ++l) {
+        const auto& ly = m.layers[static_cast<size_t>(l)];
+        std::vector<float> ck(static_cast<size_t>(ctx_len) * kd), cv(static_cast<size_t>(ctx_len) * kd);
+        if (ctx_len > 0) {
+          mm(ly.k, ctx_n.data(), ck.data(), ctx_len, kd, D, false);
+          mm(ly.v, ctx_n.data(), cv.data(), ctx_len, kd, D, false);
+          qk_nr(ck, ly.kn, 0, ctx_len, nkv);
+        }
+        rms(h.data(), ly.ln1, norm.data(), B_blk, D);
+        mm(ly.conv1, norm.data(), dyn.data(), B_blk, dyn_dim, D, false);
+        conv(norm.data(), ly.base1, dyn.data(), cbuf.data(), B_blk, 0, false);
+        std::vector<float> Q(static_cast<size_t>(B_blk) * qd), K(static_cast<size_t>(B_blk) * kd), Vb(static_cast<size_t>(B_blk) * kd);
+        mm(ly.q, cbuf.data(), Q.data(), B_blk, qd, D, false);
+        mm(ly.k, cbuf.data(), K.data(), B_blk, kd, D, false);
+        mm(ly.v, cbuf.data(), Vb.data(), B_blk, kd, D, false);
+        qk_nr(Q, ly.qn, ctx_len, B_blk, nq);
+        qk_nr(K, ly.kn, ctx_len, B_blk, nkv);
+        std::vector<float> aout(static_cast<size_t>(B_blk) * qd, 0.0f);
+        for (int32_t r = 0; r < B_blk; ++r) {
+          const int32_t c0 = std::max(0, ctx_len + r + 1 - m.window);
+          for (int32_t qh = 0; qh < nq; ++qh) {
+            const int32_t kvh = qh / (nq / nkv);
+            const float* qp = Q.data() + r * qd + qh * hd;
+            float rmax = -1e30f, rsum = 0.0f;
+            float* op = aout.data() + r * qd + qh * hd;
+            auto step = [&](const float* kp, const float* vp) {
+              float dot = 0.0f;
+              for (int32_t c = 0; c < hd; ++c) dot += qp[c] * kp[c];
+              const float sc = dot * scale;
+              const float nm = std::max(rmax, sc);
+              const float al = std::exp(rmax - nm), p = std::exp(sc - nm);
+              rsum = rsum * al + p;
+              rmax = nm;
+              for (int32_t c = 0; c < hd; ++c) op[c] = op[c] * al + p * vp[c];
+            };
+            for (int32_t t = c0; t < ctx_len; ++t) step(ck.data() + t * kd + kvh * hd, cv.data() + t * kd + kvh * hd);
+            for (int32_t j = 0; j < B_blk; ++j) step(K.data() + j * kd + kvh * hd, Vb.data() + j * kd + kvh * hd);
+            for (int32_t c = 0; c < hd; ++c) op[c] /= rsum;
+          }
+        }
+        mm(ly.o, aout.data(), delta.data(), B_blk, D, qd, false);
+        conv(delta.data(), ly.base1, dyn.data(), h.data(), B_blk, 1, true);
+
+        rms(h.data(), ly.ln2, norm.data(), B_blk, D);
+        mm(ly.conv2, norm.data(), dyn.data(), B_blk, dyn_dim, D, false);
+        conv(norm.data(), ly.base2, dyn.data(), cbuf.data(), B_blk, 0, false);
+        std::vector<float> g(static_cast<size_t>(B_blk) * H), u(static_cast<size_t>(B_blk) * H);
+        mm(ly.gate, cbuf.data(), g.data(), B_blk, H, D, false);
+        mm(ly.up, cbuf.data(), u.data(), B_blk, H, D, false);
+        for (size_t i = 0; i < g.size(); ++i) g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+        mm(ly.down, g.data(), delta.data(), B_blk, D, H, false);
+        conv(delta.data(), ly.base2, dyn.data(), h.data(), B_blk, 1, true);
+      }
+      const int32_t n_draft = B_blk - 1;
+      std::vector<float> hf(static_cast<size_t>(n_draft) * D);
+      rms(h.data() + D, m.final_norm, hf.data(), n_draft, D);
+      std::vector<std::vector<float>> out(static_cast<size_t>(n_draft), std::vector<float>(static_cast<size_t>(V), 0.0f));
+      for (int32_t r = 0; r < n_draft; ++r) {
+        mm(head_w, hf.data() + r * D, out[static_cast<size_t>(r)].data(), 1, V, D, false);
+      }
+      return out;
+    };
+
+    const std::filesystem::path tmp_root =
+        std::filesystem::temp_directory_path() / ("annul_nc_df2_test_" + std::to_string(static_cast<long>(::getpid())));
+    const std::filesystem::path dir_1tap = tmp_root / "df2_1tap";
+    const std::filesystem::path dir_2tap = tmp_root / "df2_2tap";
+    const SynthDf2 ref1 = write_synth_df2_dir(dir_1tap, {1}, 0xDF201u);
+    (void)write_synth_df2_dir(dir_2tap, {0, 1}, 0xDF202u);
+
+    auto gguf_bytes = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/false, /*vocab_size=*/256u);
+    // Decode target output.weight (Q8_0 [D=128, V=256]) to FP32 for independent CPU reference head
+    std::vector<float> target_head_f32(256u * 128u, 0.0f);
+    {
+      auto bundle = HearthGgufBundle::from_memory_shards({std::span<const uint8_t>(gguf_bytes)});
+      auto w = NemoChonkGgufLoader::bind(bundle);
+      assert(w.output_weight.format == VellumQuantFormat::Q8_0);
+      const size_t nblk = 128u / 32u;
+      for (size_t r = 0; r < 256u; ++r) {
+        const uint8_t* rp = w.output_weight.data + r * nblk * 34u;
+        for (size_t b = 0; b < nblk; ++b) {
+          uint16_t db = 0; std::memcpy(&db, rp + b * 34u, 2);
+          const uint32_t s = (static_cast<uint32_t>(db) & 0x8000u) << 16u;
+          uint32_t e = (db >> 10u) & 0x1fu, mn = db & 0x3ffu, bits = 0;
+          if (e == 0) {
+            if (mn == 0) bits = s;
+            else { e = 1; while ((mn & 0x400u) == 0) { mn <<= 1u; e--; } mn &= 0x3ffu; bits = s | ((e + 112u) << 23u) | (mn << 13u); }
+          } else if (e == 31) bits = s | 0x7f800000u | (mn << 13u);
+          else bits = s | ((e + 112u) << 23u) | (mn << 13u);
+          float d = 0.0f; std::memcpy(&d, &bits, 4);
+          for (size_t j = 0; j < 32u; ++j) {
+            target_head_f32[r * 128u + b * 32u + j] = d * static_cast<float>(static_cast<int8_t>(rp[b * 34u + 2u + j]));
+          }
+        }
+      }
+    }
+
+    // 1. Exact CPU-vs-Engine numerical parity on 5-layer DFlash-2 (full vocab + SWA wrap-around!)
+    run_isolated([&]() {
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.load_dflash2_dir(dir_1tap, err));
+      assert(eng.has_dflash2());
+      assert(eng.slot_dflash2_synced(0));
+      assert(eng.slot_dflash2_ctx_pos(0) == 0);
+
+      // Prefill 20 tokens (> sliding_window=16 so ring wrap-around is exercised!)
+      std::vector<int32_t> prompt(20);
+      for (int32_t i = 0; i < 20; ++i) prompt[static_cast<size_t>(i)] = (i * 11 + 3) % 256;
+      std::vector<int32_t> am;
+      std::vector<float> all_h;
+      assert(eng.forward_trunk_impl(prompt, 1, am, nullptr, &all_h, err));
+      assert(eng.slot_dflash2_synced(0));
+      assert(eng.slot_dflash2_ctx_pos(0) == 20);
+      assert(all_h.size() == 20u * 128u);
+
+      const int32_t anchor_tok = am[0];
+      std::vector<int32_t> draft_toks;
+      std::vector<std::vector<float>> draft_logits;
+      assert(eng.dflash2_draft_block(anchor_tok, 0, draft_toks, &draft_logits, err));
+      assert(static_cast<int32_t>(draft_toks.size()) == ref1.block_size - 1);
+      assert(draft_logits.size() == draft_toks.size());
+
+      std::vector<float> x0(static_cast<size_t>(ref1.block_size) * 128u, 0.0f);
+      for (int32_t i = 0; i < ref1.block_size; ++i) {
+        const int32_t tid = (i == 0) ? anchor_tok : ref1.mask_id;
+        assert(eng.lookup_token_embedding(tid, std::span<float>(x0.data() + i * 128, 128u), err));
+      }
+      auto ref_lg = ref_dflash2_forward(ref1, all_h, 20, x0, ref1.block_size, target_head_f32, 256);
+      float worst_diff = 0.0f;
+      float worst_cos = 1.0f;
+      for (size_t r = 0; r < draft_logits.size(); ++r) {
+        worst_diff = std::max(worst_diff, max_abs_diff_vec(draft_logits[r], ref_lg[r]));
+        worst_cos = std::min(worst_cos, cosine_similarity_vec(draft_logits[r], ref_lg[r]));
+        assert(draft_toks[r] == best_word(ref_lg[r]));
+      }
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+      // GPU backends quantize final_norm(h) -> Q8_1 (int8) for Q8Soa output.weight (~2e-2 max logit noise).
+      assert(worst_cos > 0.9995f && worst_diff < 3e-2f);
+#else
+      assert(worst_diff < 1e-3f);
+#endif
+
+      // Verify dflash2_draft_block_minp matches full draft logits exactly
+      std::vector<int32_t> mp_toks;
+      std::vector<NemoChonkAqlEngine::MinpRowData> mp_rows;
+      const float delta = -0.35f;
+      assert(eng.dflash2_draft_block_minp(anchor_tok, 0, delta, mp_toks, mp_rows, err));
+      assert(mp_toks == draft_toks);
+      assert(mp_rows.size() == draft_logits.size());
+      for (size_t r = 0; r < mp_rows.size(); ++r) {
+        assert(!mp_rows[r].is_draft_vocab);
+        assert(mp_rows[r].best_id == draft_toks[r]);
+        const float expected_max = *std::max_element(draft_logits[r].begin(), draft_logits[r].end());
+        assert(std::fabs(mp_rows[r].max_logit - expected_max) < 1e-4f);
+        assert(!mp_rows[r].ids.empty());
+        for (size_t j = 0; j < mp_rows[r].ids.size(); ++j) {
+          assert(std::fabs(mp_rows[r].logits[j] - draft_logits[r][static_cast<size_t>(mp_rows[r].ids[j])]) < 1e-5f);
+        }
+      }
+      std::printf("[PASS] DFlash-2 5L SWA parity (full vocab, ctx=20>W=16, max_diff=%.2e, min_p exact)!\n", worst_diff);
+    });
+
+    // 2. d2t Sliced Draft Vocab (128 hot tokens) CPU-vs-Engine Parity + min_p
+    run_isolated([&]() {
+      std::vector<int32_t> d2t(128);
+      for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = (i * 2 + 1) % 256;
+      std::vector<float> sub_head_f32(128u * 128u, 0.0f);
+      for (int32_t i = 0; i < 128; ++i) {
+        std::memcpy(sub_head_f32.data() + static_cast<size_t>(i) * 128u,
+                    target_head_f32.data() + static_cast<size_t>(d2t[static_cast<size_t>(i)]) * 128u,
+                    128u * sizeof(float));
+      }
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      opts.mtp_draft_vocab_ids = d2t;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.mtp_draft_vocab_active());
+      assert(eng.load_dflash2_dir(dir_1tap, err));
+
+      const std::vector<int32_t> prompt = {5, 13, 21, 29, 37, 45};
+      std::vector<int32_t> am;
+      std::vector<float> all_h;
+      assert(eng.forward_trunk_impl(prompt, 1, am, nullptr, &all_h, err));
+      const int32_t anchor_tok = am[0];
+
+      std::vector<int32_t> draft_toks;
+      std::vector<std::vector<float>> draft_logits;
+      assert(eng.dflash2_draft_block(anchor_tok, 0, draft_toks, &draft_logits, err));
+      assert(draft_logits[0].size() == 128u);
+
+      std::vector<float> x0(static_cast<size_t>(ref1.block_size) * 128u, 0.0f);
+      for (int32_t i = 0; i < ref1.block_size; ++i) {
+        const int32_t tid = (i == 0) ? anchor_tok : ref1.mask_id;
+        assert(eng.lookup_token_embedding(tid, std::span<float>(x0.data() + i * 128, 128u), err));
+      }
+      // On Catalyst-AQL the default d2t draft head shadow is symmetric Q4_0 (draft_head_shadow_is_q4()),
+      // so match its exact block-32 Q4_0 quantization for tight kernel parity and also check Q8_0 alignment.
+      std::vector<float> expected_head_f32 = sub_head_f32;
+      const bool head_is_q4 = eng.draft_head_shadow_is_q4();
+      if (head_is_q4) {
+        auto f16_to_f32_local = [](uint16_t h) -> float {
+          const uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
+          uint32_t e = (h >> 10u) & 0x1fu, mn = h & 0x3ffu, bits = 0;
+          if (e == 0) {
+            if (mn == 0) bits = s;
+            else { e = 1; while ((mn & 0x400u) == 0) { mn <<= 1u; e--; } mn &= 0x3ffu; bits = s | ((e + 112u) << 23u) | (mn << 13u); }
+          } else if (e == 31) bits = s | 0x7f800000u | (mn << 13u);
+          else bits = s | ((e + 112u) << 23u) | (mn << 13u);
+          float f = 0.0f; std::memcpy(&f, &bits, 4); return f;
+        };
+        auto f32_to_f16_rne = [](float f) -> uint16_t {
+          uint32_t x = 0; std::memcpy(&x, &f, 4);
+          const uint32_t sign = (x >> 16u) & 0x8000u;
+          const int32_t exp = static_cast<int32_t>((x >> 23u) & 0xffu) - 127;
+          uint32_t mant = x & 0x7fffffu;
+          if (exp == 128) return static_cast<uint16_t>(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+          if (exp > 15) return static_cast<uint16_t>(sign | 0x7c00u);
+          if (exp >= -14) {
+            const uint32_t rnd = mant + 0x00000fffu + ((mant >> 13u) & 1u);
+            if (rnd & 0x00800000u) return (exp + 1 > 15) ? static_cast<uint16_t>(sign | 0x7c00u)
+                                                         : static_cast<uint16_t>(sign | static_cast<uint32_t>((exp + 16) << 10u));
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | (rnd >> 13u));
+          }
+          if (exp < -24) return static_cast<uint16_t>(sign);
+          mant |= 0x00800000u;
+          const uint32_t sh = static_cast<uint32_t>(-14 - exp);
+          const uint32_t rnd = mant + ((1u << (sh + 12u)) - 1u) + ((mant >> (sh + 13u)) & 1u);
+          return static_cast<uint16_t>(sign | (rnd >> (sh + 13u)));
+        };
+        for (size_t r = 0; r < 128u; ++r) {
+          for (size_t b = 0; b < 4u; ++b) {
+            float* blk = expected_head_f32.data() + r * 128u + b * 32u;
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32u; ++j) amax = std::max(amax, std::fabs(blk[j]));
+            const float d = f16_to_f32_local(f32_to_f16_rne(amax / 7.0f));
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            for (size_t j = 0; j < 32u; ++j) {
+              const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(blk[j] * id)), -7, 7);
+              blk[j] = d * static_cast<float>(q);
+            }
+          }
+        }
+      }
+      auto ref_sub_q8 = ref_dflash2_forward(ref1, all_h, 6, x0, ref1.block_size, sub_head_f32, 128);
+      auto ref_sub = head_is_q4
+                         ? ref_dflash2_forward(ref1, all_h, 6, x0, ref1.block_size, expected_head_f32, 128)
+                         : ref_sub_q8;
+      float worst_d2t = 0.0f;
+      float worst_d2t_cos = 1.0f;
+      float worst_q8_cos = 1.0f;
+      for (size_t r = 0; r < draft_logits.size(); ++r) {
+        worst_d2t = std::max(worst_d2t, max_abs_diff_vec(draft_logits[r], ref_sub[r]));
+        worst_d2t_cos = std::min(worst_d2t_cos, cosine_similarity_vec(draft_logits[r], ref_sub[r]));
+        worst_q8_cos = std::min(worst_q8_cos, cosine_similarity_vec(draft_logits[r], ref_sub_q8[r]));
+        const int32_t ref_tid = d2t[static_cast<size_t>(best_word(ref_sub[r]))];
+        assert(same_best_word(ref_sub[r], best_word(ref_sub[r]),
+                              static_cast<int32_t>(std::find(d2t.begin(), d2t.end(), draft_toks[r]) - d2t.begin()),
+                              3e-2f));
+        if (!kOnAmd) assert(draft_toks[r] == ref_tid);
+      }
+#if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
+      assert(worst_d2t_cos > 0.9995f && worst_d2t < 3e-2f);
+      assert(worst_q8_cos > 0.990f);
+#else
+      assert(worst_d2t < 1e-3f);
+#endif
+
+      std::vector<int32_t> mp_toks;
+      std::vector<NemoChonkAqlEngine::MinpRowData> mp_rows;
+      assert(eng.dflash2_draft_block_minp(anchor_tok, 0, -0.35f, mp_toks, mp_rows, err));
+      assert(mp_toks == draft_toks);
+      for (const auto& mr : mp_rows) {
+        assert(mr.is_draft_vocab);
+        assert(d2t[static_cast<size_t>(mr.best_id)] == mp_toks[&mr - mp_rows.data()]);
+      }
+      std::printf("[PASS] DFlash-2 5L d2t-128 sliced draft head parity (head=%s, max_diff=%.2e, cos=%.6f, q8_cos=%.6f, min_p remapped exact)!\n",
+                  head_is_q4 ? "Q4Soa" : "Q8Soa", worst_d2t, worst_d2t_cos, worst_q8_cos);
+    });
+
+    // 3. Multi-Tap (taps=[0,1]) End-to-End Lossless Speculative Verify+Rollback AR Parity + Layer-Group Tap Capture + Checkpoint Sync
+    run_isolated([&]() {
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(256, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.load_dflash2_dir(dir_2tap, err));
+
+      const std::vector<int32_t> prompt = {2, 9, 17, 25, 33, 41, 49, 57, 65, 73};
+      // 3a. Reference 14-token plain 1-token AR greedy rollout (tokens + full logits at every step)
+      std::vector<int32_t> ar_toks;
+      std::vector<std::vector<float>> ar_logits;
+      int32_t first_ar = 0;
+      std::vector<float> lg0;
+      assert(eng.prefill(prompt, first_ar, &lg0, /*warm_mtp=*/false, err));
+      ar_toks.push_back(first_ar);
+      ar_logits.push_back(lg0);
+      int32_t cur = first_ar;
+      for (int step = 0; step < 13; ++step) {
+        std::vector<int32_t> am;
+        std::vector<float> lg;
+        const int32_t one[1] = {cur};
+        assert(eng.forward_trunk(one, 1, am, &lg, err));
+        cur = am[0];
+        ar_toks.push_back(cur);
+        ar_logits.push_back(std::move(lg));
+      }
+
+      // 3b. DFlash-2 multi-step speculative verify + rollback rollout (crossing sliding_window=16!)
+      // Exercises baked AQL verify_mtp_chain(M=6) across 0-accept (n_keep=1), partial-accept (n_keep=3),
+      // and full-accept (n_keep=6), plus post-rollback logit parity against plain 1-token FP32 AR!
+      eng.reset_slot(0);
+      assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == 0);
+      int32_t first_df = 0;
+      assert(eng.prefill(prompt, first_df, nullptr, /*warm_mtp=*/false, err));
+      assert(first_df == first_ar);
+      assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == static_cast<int32_t>(prompt.size()));
+      assert(eng.save_slot_checkpoint(0));
+
+      size_t idx = 0;  // index of current anchor in ar_toks (ar_toks[0] = first_df)
+      float worst_rb_diff = 0.0f;
+      float worst_rb_cos = 1.0f;
+      int iter_k = 0;
+      while (idx + 1u < ar_toks.size()) {
+        const int32_t base_pos = eng.active_pos();
+        assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == base_pos);
+        std::vector<int32_t> drafts;
+        assert(eng.dflash2_draft_block(ar_toks[idx], 0, drafts, nullptr, err));
+        assert(drafts.size() == 5u);
+
+        // Alternate real DFlash-2 drafts (0-acc), partial-match (2-acc -> keep=3), and full-match (5-acc -> keep=6)
+        // so all rollback/commit branches (keep=1, 3, 6) are exercised through the baked M=6 ring!
+        std::vector<int32_t> verify_toks;
+        verify_toks.push_back(ar_toks[idx]);
+        if (iter_k == 1 && idx + 3u < ar_toks.size()) {
+          verify_toks.push_back(ar_toks[idx + 1u]);
+          verify_toks.push_back(ar_toks[idx + 2u]);
+          verify_toks.push_back((ar_toks[idx + 3u] + 17) % 256);
+          verify_toks.push_back(drafts[3]);
+          verify_toks.push_back(drafts[4]);
+        } else if (iter_k == 3 && idx + 5u < ar_toks.size()) {
+          for (size_t d = 1; d <= 5; ++d) verify_toks.push_back(ar_toks[idx + d]);
+        } else {
+          verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
+        }
+
+        std::vector<int32_t> v_am;
+        // Run baked verify_mtp_chain (out_all_logits == nullptr) on odd iters, full logits check on even iters
+        std::vector<std::vector<float>> v_lg;
+        const bool check_lg = ((iter_k & 1) == 0);
+        assert(eng.verify_mtp_chain(verify_toks, v_am, check_lg ? &v_lg : nullptr, err));
+
+        int32_t n_acc = 0;
+        for (size_t d = 0; d < 5u && (idx + 1u + d) < ar_toks.size(); ++d) {
+          if (check_lg) {
+            const float md = max_abs_diff_vec(v_lg[d], ar_logits[idx + 1u + d]);
+            const float cs = cosine_similarity_vec(v_lg[d], ar_logits[idx + 1u + d]);
+            worst_rb_diff = std::max(worst_rb_diff, md);
+            worst_rb_cos = std::min(worst_rb_cos, cs);
+            assert(cs > 0.9995f);
+            assert(md < limit(1e-4f, 8e-2f));
+          }
+          assert(same_best_word(ar_logits[idx + 1u + d], ar_toks[idx + 1u + d], v_am[d], 8e-2f));
+          if (verify_toks[d + 1u] == ar_toks[idx + 1u + d]) {
+            ++n_acc;
+          } else {
+            break;
+          }
+        }
+        const int32_t n_keep = 1 + n_acc;
+        assert(eng.rollback_mtp_chain(base_pos, n_keep, static_cast<int32_t>(verify_toks.size()), err));
+        assert(eng.active_pos() == base_pos + n_keep);
+        assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == base_pos + n_keep);
+        idx += static_cast<size_t>(n_keep);
+        ++iter_k;
+      }
+      assert(eng.active_pos() >= 23);  // strictly past sliding_window=16!
+
+      // 3c. Checkpoint restore after advancing past ckpt_pos cleanly marks DFlash-2 unsynced (safe fallback!)
+      int32_t restored_pos = 0;
+      assert(eng.restore_slot_checkpoint(0, restored_pos));
+      assert(restored_pos == static_cast<int32_t>(prompt.size()));
+      assert(!eng.slot_dflash2_synced(0));
+
+      // 3d. Layer-group prefill ([0,1) then [1,2)) captures identical taps as single-pass prefill!
+      eng.reset_slot(0);
+      int32_t p_tok = 0;
+      assert(eng.prefill(prompt, p_tok, nullptr, false, err));
+      std::vector<int32_t> dt_full;
+      std::vector<std::vector<float>> lg_full;
+      assert(eng.dflash2_draft_block(p_tok, 0, dt_full, &lg_full, err));
+
+      eng.reset_slot(0);
+      std::vector<int32_t> lg_am;
+      assert(eng.forward_trunk_layer_group(prompt, 0, 1, 0, lg_am, nullptr, nullptr, err));
+      assert(eng.forward_trunk_layer_group(prompt, 1, 2, 1, lg_am, nullptr, nullptr, err));
+      assert(lg_am[0] == p_tok);
+      assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == static_cast<int32_t>(prompt.size()));
+      std::vector<int32_t> dt_grp;
+      std::vector<std::vector<float>> lg_grp;
+      assert(eng.dflash2_draft_block(p_tok, 0, dt_grp, &lg_grp, err));
+      assert(dt_grp == dt_full);
+      float grp_diff = 0.0f;
+      for (size_t r = 0; r < lg_full.size(); ++r) {
+        grp_diff = std::max(grp_diff, max_abs_diff_vec(lg_full[r], lg_grp[r]));
+      }
+      assert(grp_diff < 1e-4f);
+      std::printf("[PASS] DFlash-2 5L multi-tap ([0,1]) lossless AR parity (keep=1/3/6 across SWA wrap, rb_diff=%.2e, rb_cos=%.6f) + layer-group tap parity (diff=%.2e) + checkpoint safety!\n",
+                  worst_rb_diff, worst_rb_cos, grp_diff);
+    });
+
+    // 4. Heal 1 Regression: 2-Slot Interleaved LG Prefill Isolation + Long-Prompt SWA Skip + Zero Idle Prefill Bytes
+    run_isolated([&]() {
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(256, 16, 2, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.load_dflash2_dir(dir_2tap, err));
+
+      // 40-token prompt (> 2 * sliding_window=16) on Slot 0 in one uninterrupted prefill -> reference
+      std::vector<int32_t> p0(40);
+      for (int32_t i = 0; i < 40; ++i) p0[static_cast<size_t>(i)] = (i * 7 + 5) % 256;
+      assert(eng.select_slot(0));
+      int32_t ref_first = 0;
+      assert(eng.prefill(p0, ref_first, nullptr, /*warm_mtp=*/false, err));
+      assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == 40);
+      std::vector<int32_t> ref_dt;
+      std::vector<std::vector<float>> ref_lg;
+      assert(eng.dflash2_draft_block(ref_first, 0, ref_dt, &ref_lg, err));
+
+      // Reset both slots; warm Writer Slot 1 with a distinct prompt so it can decode DFlash-2 steps
+      eng.reset_slot(0);
+      eng.reset_slot(1);
+      std::vector<int32_t> p1(12);
+      for (int32_t i = 0; i < 12; ++i) p1[static_cast<size_t>(i)] = (i * 13 + 19) % 256;
+      assert(eng.select_slot(1));
+      int32_t anchor1 = 0;
+      assert(eng.prefill(p1, anchor1, nullptr, /*warm_mtp=*/false, err));
+      assert(eng.slot_dflash2_synced(1) && eng.slot_dflash2_ctx_pos(1) == 12);
+
+      auto step_writer_slot1 = [&]() {
+        assert(eng.select_slot(1));
+        const int32_t bp = eng.active_pos();
+        assert(eng.slot_dflash2_synced(1) && eng.slot_dflash2_ctx_pos(1) == bp);
+        std::vector<int32_t> dr;
+        assert(eng.dflash2_draft_block(anchor1, 0, dr, nullptr, err));
+        std::vector<int32_t> vt;
+        vt.push_back(anchor1);
+        vt.insert(vt.end(), dr.begin(), dr.end());
+        std::vector<int32_t> vam;
+        assert(eng.verify_mtp_chain(vt, vam, nullptr, err));
+        int32_t n_acc = 0;
+        int32_t next_a = vam[0];
+        for (size_t d = 0; d < dr.size(); ++d) {
+          next_a = vam[d];
+          if (vam[d] == dr[d]) ++n_acc;
+          else break;
+        }
+        if (n_acc == static_cast<int32_t>(dr.size())) next_a = vam[dr.size()];
+        assert(eng.rollback_mtp_chain(bp, 1 + n_acc, static_cast<int32_t>(vt.size()), err));
+        assert(eng.slot_dflash2_synced(1) && eng.slot_dflash2_ctx_pos(1) == bp + 1 + n_acc);
+        anchor1 = next_a;
+      };
+
+      // Prefill Reader Slot 0 across 3 chunks (16, 16, 8) with 2 layer-group slices ([0,1), [1,2)),
+      // skipping DFlash-2 taps on chunk 0 (0+16+16 <= 40) and interleaving Writer Slot 1 between EVERY slice!
+      const int32_t df_win = eng.dflash2_config().sliding_window;
+      assert(df_win == 16);
+      const std::pair<int32_t, int32_t> chunks[3] = {{0, 16}, {16, 16}, {32, 8}};
+      int32_t int_first = -1;
+      for (int ci = 0; ci < 3; ++ci) {
+        const int32_t off = chunks[ci].first;
+        const int32_t len = chunks[ci].second;
+        const bool is_last_chunk = (ci == 2);
+        const bool skip_df = (off + len + df_win <= 40);
+        assert(skip_df == (ci == 0));
+        auto cspan = std::span<const int32_t>(p0.data() + off, static_cast<size_t>(len));
+        std::vector<int32_t> am;
+
+        assert(eng.select_slot(0));
+        assert(eng.forward_trunk_layer_group(cspan, 0, 1, 0, am, nullptr, nullptr, err, nullptr, true, skip_df));
+        // Interleave full DFlash-2 draft+verify+rollback on Writer Slot 1 (writes shared df_scratch_buf_!)
+        step_writer_slot1();
+
+        assert(eng.select_slot(0));
+        assert(eng.forward_trunk_layer_group(
+            cspan, 1, 2, is_last_chunk ? 1 : 0, am, nullptr, nullptr, err, nullptr, true, skip_df));
+        assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == off + len);
+        if (is_last_chunk) int_first = am[0];
+        step_writer_slot1();
+      }
+      assert(int_first == ref_first);
+      eng.release_slot_prefill_streams(0);
+      assert(eng.slot_prefill_streams_bytes(0) == 0u);
+
+      assert(eng.select_slot(0));
+      std::vector<int32_t> int_dt;
+      std::vector<std::vector<float>> int_lg;
+      assert(eng.dflash2_draft_block(int_first, 0, int_dt, &int_lg, err));
+      assert(int_dt == ref_dt);
+      float iso_diff = 0.0f;
+      for (size_t r = 0; r < ref_lg.size(); ++r) {
+        iso_diff = std::max(iso_diff, max_abs_diff_vec(int_lg[r], ref_lg[r]));
+      }
+      assert(iso_diff < 1e-5f);
+      std::printf("[PASS] DFlash-2 Heal 1: 2-slot interleaved LG prefill isolation + skip_df + 0 B release (diff=%.2e)!\n",
+                  iso_diff);
+    });
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+  }
   return 0;
 }
