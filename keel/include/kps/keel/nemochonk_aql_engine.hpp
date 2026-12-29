@@ -18,6 +18,7 @@
 #include "kps/keel/nemochonk_aql_kernels.hpp"
 #include "kps/keel/nemochonk_gguf_loader.hpp"
 #include "kps/keel/pixtral_vision_engine.hpp"
+#include "kps/keel/prefill_width.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_solospec.hpp"
 
@@ -293,7 +294,8 @@ namespace kps::keel {
 struct NemoChonkInitOptions {
   int32_t device_ordinal = 0;
   int32_t max_ctx = 8192;
-  int32_t max_batch = 512;
+  int32_t max_batch = kDefaultMaxBatch;
+  bool auto_max_batch_uma = false;  // Auto-promote max_batch -> kAutoUmaMaxBatch ONLY on large UMA AQL hosts, never discrete VRAM (prefill_width.hpp)
   int32_t max_slots = 1;
   int32_t warm_mtp_max_tokens = 32;
   bool elastic_kv = true;
@@ -542,6 +544,8 @@ class NemoChonkAqlEngine {
 #endif
   }
   [[nodiscard]] bool has_mtp() const noexcept { return arch_.n_mtp_blocks > 0; }
+  // The bite this engine takes in one pass, after init() has read the prefill-width rule.
+  [[nodiscard]] int32_t max_batch() const noexcept { return opts_.max_batch; }
   [[nodiscard]] bool elastic_kv_enabled() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return elastic_kv_active_;
@@ -823,6 +827,12 @@ class NemoChonkAqlEngine {
       kfd_.reset();
       return false;
     }
+    // The one prefill-width rule, read here because only now is the device known to be a host's own
+    // memory rather than a card's. Before any weights are loaded, so the host's available memory is
+    // still the host's; the serve reads max_batch() back afterwards for the width it hands us.
+    opts_.max_batch = resolve_auto_max_batch(
+        opts_.max_batch, opts_.auto_max_batch_uma, kfd_->is_discrete_vram(),
+        static_cast<size_t>(catalyst::read_linux_mem_available_bytes()));
     if (opts_.hsaco_path.empty()) {
       err = "NemoChonkInitOptions::hsaco_path is required for Catalyst-AQL";
       shutdown();
