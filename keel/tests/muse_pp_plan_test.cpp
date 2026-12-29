@@ -862,16 +862,29 @@ int main() {
           assert(static_cast<int32_t>(p.cohorts.size()) == std::min(c, g) && p.per_stream_nodes >= 8);
         }
       }
-      // The rule for eight cards: callers share groups once a seventh group would only wait for the last card.
-      for (const auto [c, want] : {std::pair{1, 1}, {6, 6}, {7, 4}, {8, 4}, {12, 6}, {16, 8}, {17, 5}, {32, 8}, {33, 5}, {64, 8}}) {
+      // Deep pipelines (PP >= 6, e.g. PP8 tail1): cap visits at 4 (size=1,2) and 6 (size=4) so the
+      // tail stage's fixed draft + lm_head cost amortizes over larger cohorts (C=16->4, C=32->4, C=48->6).
+      for (const auto [c, want] : {std::pair{1, 1}, {2, 2}, {4, 4},
+                                   {5, 3}, {6, 3}, {7, 4}, {8, 4},
+                                   {9, 3}, {12, 3}, {16, 4}, {17, 5}, {24, 6},
+                                   {25, 4}, {32, 4}, {33, 5}, {48, 6}, {64, 8}}) {
         assert(pp_ring_groups_that_fit(c, 8) == want);
       }
-      for (const auto [c, want] : {std::pair{4, 4}, {5, 3}, {8, 4}, {12, 6}, {16, 4}, {24, 6}, {32, 4}}) assert(pp_ring_groups_that_fit(c, 4) == want);
+      // PP=4..5 stay unchanged from prior rule.
+      for (const auto [c, want] : {std::pair{4, 4}, {5, 3}, {8, 4}, {12, 6}, {16, 4}, {24, 6}, {32, 4}}) {
+        assert(pp_ring_groups_that_fit(c, 4) == want);
+      }
+      for (const auto [c, want] : {std::pair{5, 5}, {6, 3}, {14, 7}, {15, 4}, {28, 7}, {29, 4}}) {
+        assert(pp_ring_groups_that_fit(c, 5) == want);
+      }
       for (int32_t c = 2; c <= 64; ++c) {
         const auto p = plan_pp_dflash2_ring(c, 8, 16, 64, 6, kPpRingGroupsFit, 32);
         int32_t seated = 0;
         for (const auto& mb : p.cohorts) { assert(mb.offset == seated && mb.count > 0); seated += mb.count; }
-        assert(seated == c && p.cohorts.size() <= 8u && p.per_stream_nodes == (c <= 16 ? 16 : 8) && p.max_cohort_rows <= 64);
+        assert(seated == c && p.cohorts.size() <= 8u && p.per_stream_nodes == (c <= 8 ? 16 : 8) && p.max_cohort_rows <= 64);
+        if (c == 16) assert(p.cohorts.size() == 4u && p.max_cohort_rows <= 32);
+        if (c == 32) assert(p.cohorts.size() == 4u);
+        if (c == 48) assert(p.cohorts.size() == 6u);
         assert(plan_pp_dflash2_ring(c, 4, 16, 64, 6, kPpRingGroupsFit, 32).cohorts.size() <= (c <= 48 ? 6u : 8u));
         assert(plan_pp_dflash2_ring(c, 7, 16, 64, 6, kPpRingGroupsFit, 32).cohorts.size() == p.cohorts.size());
         const auto three = plan_pp_dflash2_ring(c, 3, 16, 64, 6, kPpRingGroupsFit, 32), as_was = plan_pp_dflash2_ring(c, 3, 16, 64, 6, 0, 32);

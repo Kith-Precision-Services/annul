@@ -139,6 +139,8 @@ struct PpTreeBatchReqWire {
   int32_t max_nodes = 0;
   int32_t max_accept = 0;
   uint64_t gumbel_seed = 0;
+  int32_t seed_spine_len = 0;
+  int32_t seed_spine_toks[muse_tree::kMuseMaxDFlashDraftSteps]{};
 };
 
 struct PpTreeCompactPayload {

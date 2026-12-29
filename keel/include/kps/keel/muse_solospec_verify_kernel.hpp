@@ -799,6 +799,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
   __shared__ int32_t  s_done;
   __shared__ int32_t  s_spine_rem;
   __shared__ int32_t  s_spine_idx;
+  __shared__ int32_t  s_seed_len;
 
   const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
   const uint32_t lane = tid & 31u;
@@ -833,13 +834,30 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
     s_node_depth[0] = 0;
     s_node_cum[0] = 0.0f;
     s_node_mask[0] = 1ull;
-    s_n_nodes = 1;
+    const int32_t max_seed_cap =
+        kps::keel::muse_tree::muse_tree_max_seed_spine_len(max_nodes, max_depth);
+    const int32_t req_seed = muse_sv_clamp_i32(a.seed_spine_len, 0, max_seed_cap);
+    int32_t seed_len = 0;
+    for (int32_t u = 1; u <= req_seed; ++u) {
+      const int32_t tok = a.seed_spine_toks[u - 1];
+      if (tok < 0 || tok >= a.vocab_size) break;
+      s_node_tok[u] = tok;
+      s_node_parent[u] = u - 1;
+      s_node_depth[u] = u;
+      s_node_cum[u] = -0.05f * static_cast<float>(u);
+      s_node_mask[u] = s_node_mask[u - 1] | (1ull << static_cast<uint32_t>(u));
+      seed_len = u;
+    }
+    s_seed_len = seed_len;
+    s_n_nodes = 1 + seed_len;
     s_pool_cnt = 0;
     s_exp_u = 0;
-    s_spine_rem = kps::keel::muse_tree::muse_tree_initial_spine_rem(
-        (a.write_scalars & 2) != 0, max_nodes, max_depth, a.spine_max_depth);
+    s_spine_rem = (seed_len > 0)
+        ? 0
+        : kps::keel::muse_tree::muse_tree_initial_spine_rem(
+              (a.write_scalars & 2) != 0, max_nodes, max_depth, a.spine_max_depth);
     s_spine_idx = -1;
-    s_done = (max_nodes <= 1 || max_depth <= 0) ? 1 : 0;
+    s_done = (s_n_nodes >= max_nodes || max_depth <= 0) ? 1 : 0;
   }
   __syncthreads();
 
@@ -1015,10 +1033,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
           int32_t best_edge_pool = -1;
           float best_edge_lp = neg_inf;
           int32_t best_edge_tok = 0;
+          const int32_t skip_tok = (parent_u < s_seed_len) ? s_node_tok[parent_u + 1] : -1;
           for (int32_t i = 0; i < u_cnt; ++i) {
             if ((keep_mask & (1u << static_cast<uint32_t>(i))) == 0u) continue;
             const float lp = s_edge_lp[i];
             const int32_t tok = s_edge_tok[i];
+            if (parent_u < s_seed_len && tok == skip_tok) continue;
             const float cum = base_cum + lp;
             int32_t placed = -1;
             if (s_pool_cnt < kPoolCap) {
@@ -1067,6 +1087,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_muse_dflash2_build_tree(
       __syncthreads();
     } else if (tid == 0u) {
       s_spine_idx = -1;
+    }
+
+    if (parent_u < s_seed_len) {
+      if (tid == 0u) {
+        s_exp_u = parent_u + 1;
+      }
+      __syncthreads();
+      continue;
     }
 
     // Parallel pick best candidate from frontier pool with exact tie-break

@@ -1121,9 +1121,21 @@ inline constexpr int32_t kPpRingReadsPerTree = 16;
 // Two more groups are worth their wait where a larger group would cut each caller's tree from 16 nodes to 8.
 inline constexpr int32_t kPpRingGroupsFit = -1;
 [[nodiscard]] inline constexpr int32_t pp_ring_groups_that_fit(int32_t n_streams, int32_t n_stages) noexcept {
-  const int32_t alone = std::min<int32_t>(n_stages, 6), shared = std::min<int32_t>(n_stages + 2, 8);
+  if (n_streams <= 1 || n_stages < 4) return std::max<int32_t>(1, n_streams);
+  // On deep pipelines (PP >= 6, e.g. PP8 tail1), Stage N-1's fixed per-visit DFlash-2 draft +
+  // 202k lm_head work (~10 trunk-layer equivalents) saturates past 4..6 cohort visits per round:
+  //   C=1..4   -> size=1 (1..4 groups, V_b=16..32)
+  //   C=5..8   -> size=2 (3..4 groups of c=2, V_b=16, M=32)
+  //   C=9..24  -> size=4 (3..6 groups of c=3..4, V_b=8, M=24..32)
+  //   C=25..64 -> size=8 (4..8 groups of c=6..8, V_b=8, M=48..64)
+  // For PP=4..5, preserve the exact prior caps (alone=n_stages, shared=n_stages+2).
+  const int32_t cap_s1 = (n_stages >= 6) ? 4 : std::min<int32_t>(n_stages, 6);
+  const int32_t cap_s2 = (n_stages >= 6) ? 4 : std::min<int32_t>(n_stages + 2, 8);
+  const int32_t cap_s4 = (n_stages >= 6) ? 6 : std::min<int32_t>(n_stages + 2, 8);
   int32_t size = 1;
-  while (size < 8 && (n_streams + size - 1) / size > (size == 1 ? alone : shared)) size *= 2;
+  if ((n_streams + size - 1) / size > cap_s1) size = 2;
+  if ((n_streams + size - 1) / size > cap_s2) size = 4;
+  if ((n_streams + size - 1) / size > cap_s4) size = 8;
   return std::max<int32_t>(1, (n_streams + size - 1) / size);
 }
 

@@ -5376,6 +5376,10 @@ class MuseGlimmerEngine {
     int32_t max_nodes = 64;
     int32_t max_accept = 64;
     uint64_t gumbel_seed = 0;
+    bool has_sampling = false;
+    muse_tree::MuseTreeVerifySampling sampling{};
+    int32_t seed_spine_len = 0;
+    int32_t seed_spine_toks[muse_tree::kMuseMaxDFlashDraftSteps]{};
   };
 
   struct DFlash2TreeStepResult {
@@ -20479,7 +20483,8 @@ class MuseGlimmerEngine {
     if (!pp_ipc_->init_shm(
             pp_specs_, arch.dim, opts_.max_batch, eff_logit_rows, arch.vocab_size,
             opts_.max_slots, sizeof(solospec::VellumTreePlan), 128, err,
-            sizeof(GraphMetaHost), sizeof(muse_tree::MuseTreeVerifySampling),
+            sizeof(GraphMetaHost),
+            static_cast<size_t>(muse_pp::kMaxPpTreeStreams + 1) * sizeof(muse_tree::MuseTreeVerifySampling),
             sizeof(muse_tree::MuseTreeVerifySummary))) {
       free_pp_resources_gpu();
       return false;
@@ -22756,13 +22761,27 @@ class MuseGlimmerEngine {
             c->tree_cohort_idx, 0, muse_pp::kMaxPpTreeCohorts - 1);
         const bool save_meta = (c->flags & muse_pp::pp_flag::kSaveCohortMeta) != 0u;
         const auto* rw = reinterpret_cast<const muse_pp::PpTreeBatchReqWire*>(base + c->tree_reqs_off);
-        std::vector<DFlash2TreeBatchReq> reqs_local(static_cast<size_t>(C_tr));
-        for (int32_t b = 0; b < C_tr; ++b) {
-          reqs_local[static_cast<size_t>(b)] = DFlash2TreeBatchReq{
-              rw[b].slot_id, rw[b].anchor_tok, rw[b].max_nodes, rw[b].max_accept, rw[b].gumbel_seed};
-        }
         muse_tree::MuseTreeVerifySampling sv_local{};
         std::memcpy(&sv_local, base + c->tree_sampling_off, sizeof(sv_local));
+        const bool has_per_stream_sv =
+            c->tree_sampling_bytes >=
+            static_cast<size_t>(C_tr + 1) * sizeof(muse_tree::MuseTreeVerifySampling);
+        std::vector<DFlash2TreeBatchReq> reqs_local(static_cast<size_t>(C_tr));
+        for (int32_t b = 0; b < C_tr; ++b) {
+          auto& dst = reqs_local[static_cast<size_t>(b)];
+          dst = DFlash2TreeBatchReq{
+              rw[b].slot_id, rw[b].anchor_tok, rw[b].max_nodes, rw[b].max_accept, rw[b].gumbel_seed};
+          if (has_per_stream_sv) {
+            dst.has_sampling = true;
+            std::memcpy(
+                &dst.sampling,
+                base + c->tree_sampling_off +
+                    static_cast<size_t>(b + 1) * sizeof(muse_tree::MuseTreeVerifySampling),
+                sizeof(muse_tree::MuseTreeVerifySampling));
+          }
+          dst.seed_spine_len = rw[b].seed_spine_len;
+          std::copy_n(rw[b].seed_spine_toks, muse_tree::kMuseMaxDFlashDraftSteps, dst.seed_spine_toks);
+        }
         const float* emb_all = reinterpret_cast<const float*>(base + c->draft_emb_off);
         const float* mask_emb = emb_all + static_cast<size_t>(C_tr) * static_cast<size_t>(arch_.dim);
         std::vector<DFlash2TreeStepResult> outs_dummy;
@@ -30665,6 +30684,54 @@ class MuseGlimmerEngine {
     p = PpStepProf{};
   }
 
+  static const muse_tree::MuseTreeVerifySampling& resolve_tree_req_sampling(
+      const DFlash2TreeBatchReq& r,
+      const muse_tree::MuseTreeVerifySampling& fallback) noexcept {
+    return r.has_sampling ? r.sampling : fallback;
+  }
+
+  static bool validate_tree_batch_sampling(
+      std::span<const DFlash2TreeBatchReq> reqs,
+      const muse_tree::MuseTreeVerifySampling& fallback,
+      std::string& err) {
+    for (const auto& r : reqs) {
+      const auto& r_sv = resolve_tree_req_sampling(r, fallback);
+      if (!r_sv.greedy && r_sv.temperature > 1e-6f && r_sv.top_k > 256) {
+        err = "MuseGlimmerEngine: top_k > 256 unsupported by GPU coupled verifier";
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool pack_pp_tree_sampling_wire(
+      uint8_t* dst,
+      size_t cap_bytes,
+      std::span<const DFlash2TreeBatchReq> reqs,
+      const muse_tree::MuseTreeVerifySampling& fallback,
+      std::string& err) {
+    if (!validate_tree_batch_sampling(reqs, fallback, err)) return false;
+    const size_t sv_bytes = sizeof(muse_tree::MuseTreeVerifySampling);
+    if (cap_bytes < sv_bytes) {
+      err = "MuseGlimmerEngine: PP IPC tree sampling buffer too small";
+      return false;
+    }
+    std::memcpy(dst, &fallback, sv_bytes);
+    const size_t need_per_stream = (reqs.size() + 1u) * sv_bytes;
+    if (cap_bytes >= need_per_stream) {
+      for (size_t b = 0; b < reqs.size(); ++b) {
+        const auto& r_sv = resolve_tree_req_sampling(reqs[b], fallback);
+        std::memcpy(dst + (b + 1u) * sv_bytes, &r_sv, sv_bytes);
+      }
+      return true;
+    }
+    if (std::ranges::any_of(reqs, [](const DFlash2TreeBatchReq& r) { return r.has_sampling; })) {
+      err = "MuseGlimmerEngine: PP IPC tree sampling buffer too small for per-stream sampling";
+      return false;
+    }
+    return true;
+  }
+
   bool dflash2_tree_decode_batch_pp(
       std::span<const DFlash2TreeBatchReq> reqs,
       const muse_tree::MuseTreeVerifySampling& sampling,
@@ -30706,6 +30773,8 @@ class MuseGlimmerEngine {
       batch_tids.push_back(r.anchor_tok);
       req_wire[b] = muse_pp::PpTreeBatchReqWire{
           r.slot_id, r.anchor_tok, (C == 1 && pp_lone_nodes_ > 0) ? std::min(r.max_nodes, pp_lone_nodes_) : r.max_nodes, r.max_accept, r.gumbel_seed};
+      req_wire[b].seed_spine_len = r.seed_spine_len;
+      std::copy_n(r.seed_spine_toks, muse_tree::kMuseMaxDFlashDraftSteps, req_wire[b].seed_spine_toks);
     }
     if (need_mask_emb) batch_tids.push_back(pp_df_cfg_.mask_token_id);
     // Batch all C anchor (+ optional mask) embedding lookups into a single Stage 0 RPC.
@@ -30719,7 +30788,10 @@ class MuseGlimmerEngine {
       std::copy_n(pp_mask_embed_f32_.data(), static_cast<size_t>(D),
                   emb_dst + static_cast<size_t>(C) * static_cast<size_t>(D));
     }
-    std::memcpy(tbase + tc->tree_sampling_off, &sampling, sizeof(sampling));
+    if (!pack_pp_tree_sampling_wire(
+            tbase + tc->tree_sampling_off, tc->tree_sampling_bytes, reqs, sampling, err)) {
+      return false;
+    }
     tc->n_tree_reqs = static_cast<uint32_t>(C);
     tc->tree_cohort_idx = 0;
     tc->flags = 0u;
@@ -31689,13 +31761,21 @@ class MuseGlimmerEngine {
           const auto& r = ch.cur_reqs[static_cast<size_t>(b)];
           req_wire[b] = muse_pp::PpTreeBatchReqWire{
               r.slot_id, r.anchor_tok, r.max_nodes, r.max_accept, r.gumbel_seed};
+          req_wire[b].seed_spine_len = r.seed_spine_len;
+          std::copy_n(r.seed_spine_toks, muse_tree::kMuseMaxDFlashDraftSteps, req_wire[b].seed_spine_toks);
         }
         float* emb_dst = reinterpret_cast<float*>(tbase + tc->draft_emb_off);
         std::copy_n(ch.next_anchor_embeds.data(),
                     static_cast<size_t>(C_c) * static_cast<size_t>(D), emb_dst);
         std::copy_n(pp_mask_embed_f32_.data(), static_cast<size_t>(D),
                     emb_dst + static_cast<size_t>(C_c) * static_cast<size_t>(D));
-        std::memcpy(tbase + tc->tree_sampling_off, &sampling, sizeof(sampling));
+        if (!pack_pp_tree_sampling_wire(
+                tbase + tc->tree_sampling_off, tc->tree_sampling_bytes,
+                ch.cur_reqs, sampling, stage_errs[static_cast<size_t>(tail_si)])) {
+          stage_ok[static_cast<size_t>(tail_si)] = false;
+          abort_all();
+          break;
+        }
         tc->n_tree_reqs = static_cast<uint32_t>(C_c);
         tc->tree_cohort_idx = static_cast<int32_t>(draft_ci);
         tc->flags = muse_pp::pp_flag::kSaveCohortMeta;
@@ -32266,8 +32346,7 @@ class MuseGlimmerEngine {
       err = "MuseGlimmerEngine: DFlash-2 GPU tree kernels unavailable";
       return false;
     }
-    if (!sampling.greedy && sampling.temperature > 1e-6f && sampling.top_k > 256) {
-      err = "MuseGlimmerEngine: top_k > 256 unsupported by GPU coupled verifier";
+    if (!validate_tree_batch_sampling(reqs, sampling, err)) {
       return false;
     }
 
@@ -32357,7 +32436,6 @@ class MuseGlimmerEngine {
     }
 
     // Prepare all C verify plan structs + tree builder args on host before batched upload.
-    const bool use_coupled = (!sampling.greedy && sampling.temperature > 1e-6f && sampling.coupled_gumbel);
     auto df_va = [&](size_t o) -> uint64_t { return df_scratch_buf_.va + o; };
     auto df_io_va = [&](size_t o) -> uint64_t { return df_io_scratch_buf_.va + o; };
     auto gm_va = [&](size_t o) -> uint64_t { return graph_meta_buf_.va + o; };
@@ -32368,8 +32446,14 @@ class MuseGlimmerEngine {
     std::vector<muse_tree::MuseDFlash2TreeBuildArgs> build_args(static_cast<size_t>(C));
     for (int32_t b = 0; b < C; ++b) {
       const auto& r = reqs[static_cast<size_t>(b)];
-      muse_tree::MuseTreeVerifySampling sv = sampling;
-      sv.gumbel_seed = (r.gumbel_seed != 0ull) ? r.gumbel_seed : sampling.gumbel_seed;
+      const auto& r_sv = resolve_tree_req_sampling(r, sampling);
+      const bool b_greedy = (r_sv.greedy || r_sv.temperature <= 1e-6f);
+      const bool b_coupled = (!b_greedy && r_sv.coupled_gumbel);
+      muse_tree::MuseTreeVerifySampling sv = r_sv;
+      sv.greedy = b_greedy;
+      sv.coupled_gumbel = b_coupled;
+      sv.temperature = b_greedy ? 1.0f : r_sv.temperature;
+      sv.gumbel_seed = (r.gumbel_seed != 0ull) ? r.gumbel_seed : r_sv.gumbel_seed;
       sv.max_accept = std::clamp<int32_t>(r.max_accept, 1, V_b);
       const uint64_t dev_kp = gm_va(offsetof(GraphMetaHost, batch_keep) + static_cast<size_t>(b) * sizeof(int32_t));
       const uint64_t dev_path = gm_va(offsetof(GraphMetaHost, batch_path) +
@@ -32414,20 +32498,24 @@ class MuseGlimmerEngine {
       ba.max_nodes = std::clamp<int32_t>(r.max_nodes, 1, V_b);
       ba.slot_rows = V_b;
       ba.row_offset = b * V_b;
-      ba.greedy = (sampling.greedy || sampling.temperature <= 1e-6f) ? 1 : 0;
-      ba.coupled_gumbel = use_coupled ? 1 : 0;
-      ba.temperature = sampling.temperature;
+      ba.greedy = b_greedy ? 1 : 0;
+      ba.coupled_gumbel = b_coupled ? 1 : 0;
+      ba.temperature = b_greedy ? 1.0f : r_sv.temperature;
       ba.edge_sigma = opts_.dflash_tree_sigma;
       ba.max_depth = eff_draft;
       // bit 0: write single-slot scalars; bit 1: reserve deep spine before global best-first expansion.
       ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2;
-      ba.top_p = !use_coupled ? 1.0f : (opts_.dflash_tree_top_p > 0.0f) ? opts_.dflash_tree_top_p : sampling.top_p;
-      ba.min_p = !use_coupled ? 0.0f
+      ba.top_p = !b_coupled ? 1.0f : (opts_.dflash_tree_top_p > 0.0f) ? opts_.dflash_tree_top_p : r_sv.top_p;
+      ba.min_p = !b_coupled ? 0.0f
                  : (opts_.dflash_tree_min_p >= 0.0f) ? opts_.dflash_tree_min_p
-                 : (sampling.min_p > 0.0f) ? sampling.min_p : 0.01f;
+                 : (r_sv.min_p > 0.0f) ? r_sv.min_p : 0.01f;
       ba.lt_tau = 1.0f;
       ba.spine_max_depth = opts_.tree_spine_depth;
       ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
+      ba.seed_spine_len = std::clamp<int32_t>(r.seed_spine_len, 0, muse_tree::kMuseMaxDFlashDraftSteps);
+      for (int32_t si = 0; si < ba.seed_spine_len; ++si) {
+        ba.seed_spine_toks[si] = r.seed_spine_toks[si];
+      }
     }
     // Compute runtime_n_splits identically to run_forward_aql and upload BEFORE Stage 1.
     const int32_t st1_n_splits = compute_tree_verify_n_splits(total_M, max_seq_len);
@@ -33049,7 +33137,7 @@ class MuseGlimmerEngine {
     }
     // Prepare Stage 1b/2 tables + verify plan + tree builder args BEFORE Stage 1a so zero
     // host writes or stalls occur between Stage 1a (SoloSpecDraft) -> Stage 1b -> Stage 2.
-    const bool use_coupled = (!sampling.greedy && sampling.temperature > 1e-6f && sampling.coupled_gumbel);
+    if (!validate_tree_batch_sampling(reqs, sampling, err)) return false;
     auto gm_va = [&](size_t o) -> uint64_t { return graph_meta_buf_.va + o; };
     const uint64_t topk_vals_va = sl_scratch_buf_.va + sl_ss_topk_vals_off_;
     const uint64_t topk_ids_va = sl_scratch_buf_.va + sl_ss_topk_ids_off_;
@@ -33062,8 +33150,14 @@ class MuseGlimmerEngine {
     std::vector<muse_tree::MuseDFlash2TreeBuildArgs> build_args(static_cast<size_t>(C));
     for (int32_t b = 0; b < C; ++b) {
       const auto& r = reqs[static_cast<size_t>(b)];
-      muse_tree::MuseTreeVerifySampling sv = sampling;
-      sv.gumbel_seed = (r.gumbel_seed != 0ull) ? r.gumbel_seed : sampling.gumbel_seed;
+      const auto& r_sv = resolve_tree_req_sampling(r, sampling);
+      const bool b_greedy = (r_sv.greedy || r_sv.temperature <= 1e-6f);
+      const bool b_coupled = (!b_greedy && r_sv.coupled_gumbel);
+      muse_tree::MuseTreeVerifySampling sv = r_sv;
+      sv.greedy = b_greedy;
+      sv.coupled_gumbel = b_coupled;
+      sv.temperature = b_greedy ? 1.0f : r_sv.temperature;
+      sv.gumbel_seed = (r.gumbel_seed != 0ull) ? r.gumbel_seed : r_sv.gumbel_seed;
       sv.max_accept = std::clamp<int32_t>(r.max_accept, 1, V_b);
       const uint64_t dev_kp = gm_va(offsetof(GraphMetaHost, batch_keep) + static_cast<size_t>(b) * sizeof(int32_t));
       const uint64_t dev_path = gm_va(offsetof(GraphMetaHost, batch_path) +
@@ -33112,21 +33206,25 @@ class MuseGlimmerEngine {
       ba.max_nodes = std::clamp<int32_t>(r.max_nodes, 1, V_b);
       ba.slot_rows = V_b;
       ba.row_offset = b * V_b;
-      ba.greedy = (sampling.greedy || sampling.temperature <= 1e-6f) ? 1 : 0;
-      ba.coupled_gumbel = use_coupled ? 1 : 0;
-      ba.temperature = sampling.temperature;
+      ba.greedy = b_greedy ? 1 : 0;
+      ba.coupled_gumbel = b_coupled ? 1 : 0;
+      ba.temperature = b_greedy ? 1.0f : r_sv.temperature;
       ba.edge_sigma = muse_tree::kMuseDefaultGumbelEdgeSigma;
       ba.max_depth = eff_draft;
       // bit 0: single-slot scalars; bit 1: reserve deep spine; bit 2: lt_additive; bit 3: lt_skip_d0.
       ba.write_scalars = ((C == 1 && b == 0) ? 1 : 0) | 2 |
                          ((ss_lt_ready_ && !ss_lt_multiplicative_) ? 4 : 0) |
                          (ss_lt_ready_ ? 8 : 0);
-      ba.top_p = use_coupled ? sampling.top_p : 1.0f;
-      ba.min_p = use_coupled ? ((sampling.min_p > 0.0f) ? sampling.min_p : 0.01f) : 0.0f;
+      ba.top_p = b_coupled ? r_sv.top_p : 1.0f;
+      ba.min_p = b_coupled ? ((r_sv.min_p > 0.0f) ? r_sv.min_p : 0.01f) : 0.0f;
       ba.verify_n_splits = st1_n_splits;
       ba.lt_tau = ss_lt_ready_ ? ss_lt_tau_ : 1.0f;
       ba.spine_max_depth = opts_.tree_spine_depth;
       ba.spine_min_cum_logp = (opts_.tree_spine_min_prob > 0.0f) ? std::log(opts_.tree_spine_min_prob) : -1e30f;
+      ba.seed_spine_len = std::clamp<int32_t>(r.seed_spine_len, 0, muse_tree::kMuseMaxDFlashDraftSteps);
+      for (int32_t si = 0; si < ba.seed_spine_len; ++si) {
+        ba.seed_spine_toks[si] = r.seed_spine_toks[si];
+      }
     }
     if (!gpu_h2d(graph_meta_buf_, df_tree_build_args_off_, build_args.data(),
                  build_args.size() * sizeof(muse_tree::MuseDFlash2TreeBuildArgs), err)) {
