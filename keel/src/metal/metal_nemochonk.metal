@@ -3510,6 +3510,7 @@ struct NcmMqaSlotsAttnArgs {
   device const float* Q_in;
   device const ulong* slot_chunk_ptrs;
   device const int*   pos_arr;
+  device const int*   win_start_arr; // optional per-slot sliding-window base (nullptr -> 0)
   device const int*   topk_idx;
   device const int*   topk_row_arr;
   device float*       out;
@@ -3840,16 +3841,18 @@ inline void ncm_mqa256_slots_attn_entry(
   if (m >= a.B) return;
   device const ulong* c_ptrs = (device const ulong*)a.slot_chunk_ptrs[m];
   const int seq_len = a.pos_arr[m] + 1;
+  const int win_start = (a.win_start_arr != nullptr) ? a.win_start_arr[m] : 0;
+  const int avail = max(0, seq_len - win_start);
   const int trow = (a.topk_idx && a.topk_row_arr) ? a.topk_row_arr[m] : -1;
-  const bool use_sparse = (trow >= 0 && seq_len > a.topk);
-  const int n_attend = use_sparse ? a.topk : seq_len;
+  const bool use_sparse = (trow >= 0 && avail > a.topk);
+  const int n_attend = use_sparse ? a.topk : avail;
   device const int* idx_row = use_sparse ? (a.topk_idx + ulong(trow) * ulong(a.topk)) : nullptr;
 
   ncm_mqa256_attn_body<kTq4, true>(
       a.Q_in + ulong(m) * ulong(a.n_heads) * 256ul,
       c_ptrs, a.dsa_idx, a.layer_stride, a.kv_half_bytes,
       a.chunk_shift, a.chunk_mask,
-      idx_row, seq_len, 0, 0, n_attend, a.n_heads,
+      idx_row, seq_len, win_start, 0, n_attend, a.n_heads,
       use_sparse, m, nullptr, 0,
       a.out + ulong(m) * ulong(a.n_heads) * 256ul,
       nullptr, nullptr, nullptr,
@@ -3941,9 +3944,11 @@ inline void ncm_mqa256_flash_split_slots_entry(
 
   device const ulong* c_ptrs = (device const ulong*)a.slot_chunk_ptrs[m];
   const int seq_len = a.pos_arr[m] + 1;
+  const int win_start = (a.win_start_arr != nullptr) ? a.win_start_arr[m] : 0;
+  const int avail = max(0, seq_len - win_start);
   const int trow = (a.topk_idx && a.topk_row_arr) ? a.topk_row_arr[m] : -1;
-  const bool use_sparse = (trow >= 0 && seq_len > a.topk);
-  const int n_attend = use_sparse ? a.topk : seq_len;
+  const bool use_sparse = (trow >= 0 && avail > a.topk);
+  const int n_attend = use_sparse ? a.topk : avail;
   device const int* idx_row = use_sparse ? (a.topk_idx + ulong(trow) * ulong(a.topk)) : nullptr;
 
   const int chunk = max(16, ((n_attend + a.n_splits - 1) / a.n_splits + 15) & ~15);
@@ -3955,7 +3960,7 @@ inline void ncm_mqa256_flash_split_slots_entry(
       a.Q_in + ulong(m) * ulong(a.n_heads) * 256ul,
       c_ptrs, a.dsa_idx, a.layer_stride, a.kv_half_bytes,
       a.chunk_shift, a.chunk_mask,
-      idx_row, seq_len, 0, t_begin, t_end, a.n_heads,
+      idx_row, seq_len, win_start, t_begin, t_end, a.n_heads,
       use_sparse, m, nullptr, 0,
       nullptr,
       a.part_m + split_base * ulong(a.n_heads),

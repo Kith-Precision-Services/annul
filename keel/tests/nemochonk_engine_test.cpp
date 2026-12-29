@@ -1799,6 +1799,225 @@ void check_words_against_plain_scores(
 }
 #endif
 
+// Batched multi-slot native MTP (blk.40) parity vs solo forward_mtp_step_one / forward_mtp_step_one_minp.
+// Uses a single NemoChonkAqlEngine per run_isolated block so Catalyst-AQL (/dev/kfd) and Catalyst-Metal
+// both execute live on GPU without opening two GPU contexts in one process.
+void test_batched_mtp_slots(const char* hsaco_env) {
+  auto sorted_minp_pairs = [](const NemoChonkAqlEngine::MinpRowData& row) {
+    std::vector<std::pair<int32_t, float>> out;
+    out.reserve(static_cast<size_t>(std::max(0, row.count)));
+    for (int32_t i = 0; i < row.count; ++i) {
+      out.emplace_back(row.ids[static_cast<size_t>(i)], row.logits[static_cast<size_t>(i)]);
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
+  };
+
+  auto check_case = [&](int32_t B,
+                        int32_t n_steps,
+                        tq_kv::VellumKvQuantMode kv_mode,
+                        bool use_d2t,
+                        int32_t warm_mtp_max,
+                        const char* tag) {
+    run_isolated([&]() {
+      const uint32_t vocab_sz = use_d2t ? 256u : 64u;
+      const auto gguf_bytes = build_synthetic_nemochonk_gguf(/*tightq8_gdp=*/use_d2t, vocab_sz);
+      std::vector<std::span<const uint8_t>> shards = {
+          std::span<const uint8_t>(gguf_bytes.data(), gguf_bytes.size())};
+
+      const bool paired_refs = (B <= 4);
+      const int32_t total_slots = paired_refs ? (2 * B) : (B + 1);
+      auto opts = make_test_init_opts(128, std::max<int32_t>(32, B * 2), total_slots, kv_mode, hsaco_env);
+      opts.warm_mtp_max_tokens = warm_mtp_max;
+      std::vector<int32_t> d2t;
+      if (use_d2t) {
+        d2t.resize(128);
+        for (int32_t i = 0; i < 128; ++i) d2t[static_cast<size_t>(i)] = (i * 2 + 1) % 256;
+        opts.mtp_draft_vocab_ids = d2t;
+      }
+
+      NemoChonkAqlEngine eng;
+      std::string err;
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory(shards, err));
+      assert(eng.has_mtp());
+      if (use_d2t) assert(eng.mtp_draft_vocab_active() && eng.mtp_draft_vocab_size() == 128);
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
+      assert(eng.supports_batched_mtp());
+#endif
+      if (!eng.supports_batched_mtp()) return;
+
+      const int32_t head_v = eng.mtp_draft_vocab_active() ? eng.mtp_draft_vocab_size() : eng.arch().vocab_size;
+      std::vector<int32_t> sids(static_cast<size_t>(B));
+      std::vector<std::vector<int32_t>> prompts(static_cast<size_t>(B));
+      std::vector<int32_t> cur_toks(static_cast<size_t>(B), 0);
+      std::vector<int32_t> m_pos(static_cast<size_t>(B), 0);
+
+      for (int32_t b = 0; b < B; ++b) {
+        sids[static_cast<size_t>(b)] = b;
+        const int32_t plen = 6 + (b % 5) * 3 + (b / 5);
+        prompts[static_cast<size_t>(b)].resize(static_cast<size_t>(plen));
+        for (int32_t k = 0; k < plen; ++k) {
+          prompts[static_cast<size_t>(b)][static_cast<size_t>(k)] =
+              static_cast<int32_t>((b * 13 + k * 7 + 3) % static_cast<int32_t>(vocab_sz));
+        }
+        assert(eng.select_slot(b));
+        assert(eng.prefill(prompts[static_cast<size_t>(b)], cur_toks[static_cast<size_t>(b)], nullptr,
+                           /*warm_mtp=*/true, err));
+        m_pos[static_cast<size_t>(b)] = eng.slot_pos(b) - 1;
+        if (paired_refs) {
+          int32_t ref_tok = -1;
+          assert(eng.select_slot(B + b));
+          assert(eng.prefill(prompts[static_cast<size_t>(b)], ref_tok, nullptr, /*warm_mtp=*/true, err));
+          assert(ref_tok == cur_toks[static_cast<size_t>(b)]);
+        }
+      }
+
+      // 1) Batched forward_mtp_slots (dense logits + argmax) across n_steps vs solo forward_mtp_step_one
+      std::vector<int32_t> step_toks = cur_toks;
+      std::vector<int32_t> step_mpos = m_pos;
+      std::vector<std::vector<int32_t>> bat_step_toks_hist(static_cast<size_t>(n_steps));
+      std::vector<std::vector<int32_t>> bat_step_mpos_hist(static_cast<size_t>(n_steps));
+      std::vector<std::vector<int32_t>> bat_am_hist(static_cast<size_t>(n_steps));
+      std::vector<std::vector<float>> bat_lg_hist(static_cast<size_t>(n_steps));
+
+      for (int32_t d = 0; d < n_steps; ++d) {
+        bat_step_toks_hist[static_cast<size_t>(d)] = step_toks;
+        bat_step_mpos_hist[static_cast<size_t>(d)] = step_mpos;
+        std::vector<int32_t> bat_am;
+        std::vector<float> bat_flat_lg;
+        assert(eng.forward_mtp_slots(sids, step_toks, step_mpos, /*from_trunk_h=*/(d == 0),
+                                     bat_am, &bat_flat_lg, err));
+        assert(static_cast<int32_t>(bat_am.size()) == B);
+        assert(bat_flat_lg.size() == static_cast<size_t>(B) * static_cast<size_t>(head_v));
+        bat_am_hist[static_cast<size_t>(d)] = bat_am;
+        bat_lg_hist[static_cast<size_t>(d)] = std::move(bat_flat_lg);
+        for (int32_t b = 0; b < B; ++b) {
+          step_toks[static_cast<size_t>(b)] = bat_am[static_cast<size_t>(b)];
+          step_mpos[static_cast<size_t>(b)] += 1;
+        }
+      }
+
+      // 2) Batched forward_mtp_slots_minp on d=0 (resets from trunk_last_h at original m_pos)
+      // Note: row_deltas are negative log-min_p offsets (floor = max_logit + delta, delta < 0).
+      std::vector<float> deltas(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) deltas[static_cast<size_t>(b)] = -(1.25f + 0.5f * static_cast<float>(b % 4));
+      std::vector<int32_t> bat_minp_am;
+      std::vector<NemoChonkAqlEngine::MinpRowData> bat_minp_rows;
+      assert(eng.forward_mtp_slots_minp(sids, cur_toks, m_pos, /*from_trunk_h=*/true,
+                                        deltas, bat_minp_am, bat_minp_rows, err));
+      assert(static_cast<int32_t>(bat_minp_am.size()) == B);
+      assert(static_cast<int32_t>(bat_minp_rows.size()) == B);
+      // Copy minp data out before running solo calls that reuse engine scratch!
+      std::vector<int32_t> saved_minp_best(static_cast<size_t>(B));
+      std::vector<int32_t> saved_minp_ovf(static_cast<size_t>(B));
+      std::vector<int32_t> saved_minp_vocab(static_cast<size_t>(B));
+      std::vector<bool> saved_minp_d2t(static_cast<size_t>(B));
+      std::vector<float> saved_minp_max(static_cast<size_t>(B));
+      std::vector<std::vector<std::pair<int32_t, float>>> saved_minp_pairs(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        const auto& r = bat_minp_rows[static_cast<size_t>(b)];
+        assert(r.count > 0);
+        saved_minp_best[static_cast<size_t>(b)] = r.best_id;
+        saved_minp_ovf[static_cast<size_t>(b)] = r.overflow;
+        saved_minp_vocab[static_cast<size_t>(b)] = r.vocab_size;
+        saved_minp_d2t[static_cast<size_t>(b)] = r.is_draft_vocab;
+        saved_minp_max[static_cast<size_t>(b)] = r.max_logit;
+        saved_minp_pairs[static_cast<size_t>(b)] = sorted_minp_pairs(r);
+        // Verify GPU min_p extraction is bit-exact against batched dense logits from step d=0!
+        const float* b_row = bat_lg_hist[0].data() + static_cast<size_t>(b) * static_cast<size_t>(head_v);
+        const float floor_l = r.max_logit + deltas[static_cast<size_t>(b)];
+        std::vector<std::pair<int32_t, float>> ref_extract;
+        for (int32_t v = 0; v < head_v; ++v) {
+          if (b_row[v] >= floor_l) ref_extract.emplace_back(v, b_row[v]);
+        }
+        assert(r.overflow == 0);
+        assert(saved_minp_pairs[static_cast<size_t>(b)].size() == ref_extract.size());
+        for (size_t k = 0; k < ref_extract.size(); ++k) {
+          assert(saved_minp_pairs[static_cast<size_t>(b)][k].first == ref_extract[k].first);
+          assert(std::fabs(saved_minp_pairs[static_cast<size_t>(b)][k].second - ref_extract[k].second) < 1e-5f);
+        }
+      }
+
+      // 3) Compare against solo forward_mtp_step_one + forward_mtp_step_one_minp
+      std::vector<int32_t> check_slots;
+      if (paired_refs) {
+        for (int32_t b = 0; b < B; ++b) check_slots.push_back(b);
+      } else {
+        check_slots = {0, B / 3, (2 * B) / 3, B - 1};
+      }
+      float worst_diff = 0.0f;
+      float worst_cos = 1.0f;
+      float worst_minp_diff = 0.0f;
+      int32_t total_minp_cands = 0;
+      for (int32_t b : check_slots) {
+        const int32_t rsid = paired_refs ? (B + b) : B;
+        if (!paired_refs) {
+          int32_t ref_tok = -1;
+          eng.reset_slot(rsid);
+          assert(eng.select_slot(rsid));
+          assert(eng.prefill(prompts[static_cast<size_t>(b)], ref_tok, nullptr, /*warm_mtp=*/true, err));
+          assert(ref_tok == cur_toks[static_cast<size_t>(b)]);
+        } else {
+          assert(eng.select_slot(rsid));
+        }
+
+        for (int32_t d = 0; d < n_steps; ++d) {
+          int32_t solo_am = -1;
+          std::vector<float> solo_lg;
+          assert(eng.forward_mtp_step_one(bat_step_toks_hist[static_cast<size_t>(d)][static_cast<size_t>(b)],
+                                          bat_step_mpos_hist[static_cast<size_t>(d)][static_cast<size_t>(b)],
+                                          /*from_trunk_h=*/(d == 0), solo_am, &solo_lg, err));
+          assert(solo_am == bat_am_hist[static_cast<size_t>(d)][static_cast<size_t>(b)]);
+          assert(static_cast<int32_t>(solo_lg.size()) == head_v);
+          const float* b_row = bat_lg_hist[static_cast<size_t>(d)].data() +
+                               static_cast<size_t>(b) * static_cast<size_t>(head_v);
+          std::vector<float> bat_row(b_row, b_row + head_v);
+          worst_diff = std::max(worst_diff, max_abs_diff_vec(bat_row, solo_lg));
+          worst_cos = std::min(worst_cos, cosine_similarity_vec(bat_row, solo_lg));
+        }
+
+        int32_t solo_minp_am = -1;
+        NemoChonkAqlEngine::MinpRowData solo_minp{};
+        assert(eng.forward_mtp_step_one_minp(cur_toks[static_cast<size_t>(b)], m_pos[static_cast<size_t>(b)],
+                                             /*from_trunk_h=*/true, deltas[static_cast<size_t>(b)],
+                                             solo_minp_am, solo_minp, err));
+        assert(solo_minp_am == bat_minp_am[static_cast<size_t>(b)]);
+        assert(solo_minp.best_id == saved_minp_best[static_cast<size_t>(b)]);
+        assert(solo_minp.overflow == saved_minp_ovf[static_cast<size_t>(b)]);
+        assert(solo_minp.vocab_size == saved_minp_vocab[static_cast<size_t>(b)]);
+        assert(solo_minp.is_draft_vocab == saved_minp_d2t[static_cast<size_t>(b)]);
+        assert(solo_minp.count > 0);
+        total_minp_cands += solo_minp.count;
+        worst_minp_diff = std::max(worst_minp_diff, std::fabs(solo_minp.max_logit - saved_minp_max[static_cast<size_t>(b)]));
+        if (B < 8 && solo_minp.overflow == 0) {
+          const auto solo_pairs = sorted_minp_pairs(solo_minp);
+          const auto& bat_pairs = saved_minp_pairs[static_cast<size_t>(b)];
+          assert(solo_pairs.size() == bat_pairs.size());
+          for (size_t k = 0; k < solo_pairs.size(); ++k) {
+            assert(solo_pairs[k].first == bat_pairs[k].first);
+            worst_minp_diff = std::max(worst_minp_diff, std::fabs(solo_pairs[k].second - bat_pairs[k].second));
+          }
+        }
+      }
+
+      const float diff_tol = (B >= 8) ? 5e-2f : 1e-3f;
+      const float cos_tol = (B >= 8) ? 0.9999f : 0.99999f;
+      assert(total_minp_cands > 0);
+      assert(worst_diff < diff_tol);
+      assert(worst_cos > cos_tol);
+      assert(worst_minp_diff < diff_tol);
+      std::printf("[PASS] Batched MTP %s (B=%d, steps=%d, d2t=%d, warm=%d): exact argmax + minp parity (diff=%.2e, cos=%.7f, minp_diff=%.2e, cands=%d)\n",
+                  tag, B, n_steps, use_d2t ? 1 : 0, warm_mtp_max, worst_diff, worst_cos, worst_minp_diff, total_minp_cands);
+    });
+  };
+
+  check_case(/*B=*/3, /*n_steps=*/3, tq_kv::VellumKvQuantMode::FP16, /*use_d2t=*/false, /*warm_mtp_max=*/4, "FP16-win");
+  check_case(/*B=*/4, /*n_steps=*/2, tq_kv::VellumKvQuantMode::TQ4,  /*use_d2t=*/true,  /*warm_mtp_max=*/6, "TQ4-d2t");
+  check_case(/*B=*/16, /*n_steps=*/2, tq_kv::VellumKvQuantMode::FP16, /*use_d2t=*/false, /*warm_mtp_max=*/4, "FP16-B16");
+}
+
 }  // namespace
 
 int main() {
@@ -6655,5 +6874,6 @@ int main() {
     std::error_code ec;
     std::filesystem::remove_all(tmp_root, ec);
   }
+  test_batched_mtp_slots(hsaco_env);
   return 0;
 }
