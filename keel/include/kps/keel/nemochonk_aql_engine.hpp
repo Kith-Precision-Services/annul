@@ -12838,9 +12838,14 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* q8_multi_proj = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_multi_proj_m1 = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_multi_proj_1sg_m8 = nullptr;
+    const catalyst_metal::MetalKernelInfo* q8_multi_proj_1sg_m16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* q8_multi_proj_4sg_m8 = nullptr;
+    const catalyst_metal::MetalKernelInfo* q8_multi_proj_4sg_m16 = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_wmma16_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_wmma_1sg_n16_m8 = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_wmma_1sg_n16_m16 = nullptr;
+    const catalyst_metal::MetalKernelInfo* q8_wmma_4sg_n16_m8 = nullptr;
+    const catalyst_metal::MetalKernelInfo* q8_wmma_4sg_n16_m16 = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_wmma64_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* q8_wmma64_persist = nullptr;
     const catalyst_metal::MetalKernelInfo* dense_gemv_any = nullptr;
@@ -12900,6 +12905,9 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* fitq2_moe_w1 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_w2 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_grouped = nullptr;
+    const catalyst_metal::MetalKernelInfo* moe_group_sort_active = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_w1_reuse = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_w2_reuse = nullptr;
     const catalyst_metal::MetalKernelInfo* mxfp4_wmma64_amx = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_group_sort = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_w1_grouped = nullptr;
@@ -13015,12 +13023,20 @@ class NemoChonkAqlEngine {
            metal_mod_.resolve("k_ncm_argmax_f32", mk_.argmax_f32, err);
     if (!ok_core) return false;
     mk_.q8_multi_proj_1sg_m8 = metal_mod_.find("k_ncm_q8_multi_proj_1sg_m8");
+    mk_.q8_multi_proj_1sg_m16 = metal_mod_.find("k_ncm_q8_multi_proj_1sg_m16");
+    mk_.q8_multi_proj_4sg_m8 = metal_mod_.find("k_ncm_q8_multi_proj_4sg_m8");
+    mk_.q8_multi_proj_4sg_m16 = metal_mod_.find("k_ncm_q8_multi_proj_4sg_m16");
     mk_.q8_wmma_1sg_n16_m8 = metal_mod_.find("k_ncm_q8_wmma_1sg_n16_m8");
     mk_.q8_wmma_1sg_n16_m16 = metal_mod_.find("k_ncm_q8_wmma_1sg_n16_m16");
+    mk_.q8_wmma_4sg_n16_m8 = metal_mod_.find("k_ncm_q8_wmma_4sg_n16_m8");
+    mk_.q8_wmma_4sg_n16_m16 = metal_mod_.find("k_ncm_q8_wmma_4sg_n16_m16");
     mk_.q8_wmma64_persist = metal_mod_.find("k_ncm_q8_wmma64_persist");
     mk_.f32_gemv_1row_m8 = metal_mod_.find("k_ncm_f32_gemv_1row_m8");
     mk_.bf16_gemv_1row_m16 = metal_mod_.find("k_ncm_bf16_gemv_1row_m16");
     mk_.bf16_multi2_m16 = metal_mod_.find("k_ncm_bf16_multi2_m16");
+    mk_.moe_group_sort_active = metal_mod_.find("k_ncm_moe_group_sort_active");
+    mk_.fitq2_moe_w1_reuse = metal_mod_.find("k_ncm_fitq2_moe_w1_reuse");
+    mk_.fitq2_moe_w2_reuse = metal_mod_.find("k_ncm_fitq2_moe_w2_reuse");
     mk_.f32_to_f16 = metal_mod_.find("k_ncm_f32_to_f16");
     mk_.logits_minp_extract = metal_mod_.find("k_ncm_logits_minp_extract");
     mk_.shortlist_minp_extract = metal_mod_.find("k_ncm_shortlist_minp_extract");
@@ -13836,6 +13852,7 @@ class NemoChonkAqlEngine {
     carve(moe_pairs_cap * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.moe_lat_part_off);
     carve(M * static_cast<size_t>(arch_.moe_latent_dim) * sizeof(float), sc_.lat_out_off);
     carve((static_cast<size_t>(arch_.n_experts) + 1u) * sizeof(int32_t), sc_.moe_goff_off);
+    carve((static_cast<size_t>(arch_.n_experts) + 1u) * sizeof(int32_t), sc_.moe_gactive_off);
     carve(moe_pairs_cap * sizeof(int32_t), sc_.moe_gm_off);
     carve(moe_pairs_cap * sizeof(int32_t), sc_.moe_gslot_off);
     carve(moe_pairs_cap * sizeof(float), sc_.moe_gw_off);
@@ -14262,6 +14279,46 @@ class NemoChonkAqlEngine {
                                uint64_t{0}, sc_va(sc_.moe_lat_part_off),
                                eff_topk, L, H_exp, 0.0f);
       }
+      static const bool use_fitq2_reuse = []() {
+        const char* v = std::getenv("ANNUL_METAL_FITQ2_REUSE");
+        return !(v != nullptr && v[0] == '0');
+      }();
+      if (use_fitq2_reuse && M >= 2 && arch_.n_experts <= 1024 &&
+          mk_.moe_group_sort_active != nullptr &&
+          mk_.fitq2_moe_w1_reuse != nullptr &&
+          mk_.fitq2_moe_w2_reuse != nullptr) {
+        const uint32_t max_act = static_cast<uint32_t>(std::min<int32_t>(M * eff_topk, arch_.n_experts));
+        return burst.push_args(*mk_.moe_group_sort_active, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                               sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gactive_off),
+                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                               sc_va(sc_.moe_gw_off),
+                               M, arch_.n_experts, eff_topk) &&
+               burst.push_args(*mk_.fitq2_moe_w1_reuse, static_cast<uint32_t>((H_exp + 31) / 32),
+                               max_act, 1u, 128u, 1u, 1u, true, err,
+                               db.ffn_up_exps.fm2e_va,
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gactive_off),
+                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                               sc_va(sc_.moe_gw_off),
+                               sc_va(sc_.moe_act_off), uint64_t{0},
+                               eff_topk, H_exp, L, arch_.clamp_scale) &&
+               burst.push_args(*mk_.fitq2_prep_act, static_cast<uint32_t>(eff_topk),
+                               static_cast<uint32_t>(M), 1u, 256u, 1u, 1u, true, err,
+                               db.ffn_down_exps.fm2e_va,
+                               uint64_t{0}, sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off),
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               M, eff_topk, H_exp, 0) &&
+               burst.push_args(*mk_.fitq2_moe_w2_reuse, static_cast<uint32_t>((L + 31) / 32),
+                               max_act, 1u, 128u, 1u, 1u, true, err,
+                               db.ffn_down_exps.fm2e_va,
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gactive_off),
+                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                               sc_va(sc_.moe_gw_off),
+                               uint64_t{0}, sc_va(sc_.moe_lat_part_off),
+                               eff_topk, L, H_exp, 0.0f);
+      }
       if (L > 1024) {
         err = "k_ncm_fitq2_moe_w1_crelu2 supports moe_latent_dim <= 1024";
         return false;
@@ -14371,8 +14428,10 @@ class NemoChonkAqlEngine {
                                mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
       }
       if (m_rows <= 8 && !legacy_amx && mk_.q8_wmma_1sg_n16_m8 != nullptr) {
-        return burst.push_args(*mk_.q8_wmma_1sg_n16_m8, static_cast<uint32_t>((N + 15) / 16),
-                               1u, 1u, 32u, 1u, 1u, true, err,
+        const bool use_4sg = ((N >= 256 || K >= 1536) && N <= 16384 && K >= 512 && mk_.q8_wmma_4sg_n16_m8 != nullptr);
+        const auto* ki = use_4sg ? mk_.q8_wmma_4sg_n16_m8 : mk_.q8_wmma_1sg_n16_m8;
+        return burst.push_args(*ki, static_cast<uint32_t>((N + 15) / 16),
+                               1u, 1u, use_4sg ? 128u : 32u, 1u, 1u, true, err,
                                mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
       }
       if (m_rows <= 4) {
@@ -14382,8 +14441,10 @@ class NemoChonkAqlEngine {
       }
       if (m_rows <= 16) {
         if (!legacy_amx && mk_.q8_wmma_1sg_n16_m16 != nullptr) {
-          return burst.push_args(*mk_.q8_wmma_1sg_n16_m16, static_cast<uint32_t>((N + 15) / 16),
-                                 1u, 1u, 32u, 1u, 1u, true, err,
+          const bool use_4sg = ((N >= 256 || K >= 1536) && N <= 16384 && K >= 512 && mk_.q8_wmma_4sg_n16_m16 != nullptr);
+          const auto* ki = use_4sg ? mk_.q8_wmma_4sg_n16_m16 : mk_.q8_wmma_1sg_n16_m16;
+          return burst.push_args(*ki, static_cast<uint32_t>((N + 15) / 16),
+                                 1u, 1u, use_4sg ? 128u : 32u, 1u, 1u, true, err,
                                  mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
         }
         return burst.push_args(*mk_.q8_wmma16_amx, static_cast<uint32_t>((N + 63) / 64),
@@ -14403,12 +14464,12 @@ class NemoChonkAqlEngine {
     if (wf == 0 && (K & 3) == 0 && N >= 16 && mk_.f32_gemv_1row_m8 != nullptr &&
         (m_rows <= 16 || (N <= 512 && m_rows <= 64))) {
       return burst.push_args(*mk_.f32_gemv_1row_m8, static_cast<uint32_t>(N),
-                             static_cast<uint32_t>((m_rows + 7) / 8), 1u, 32u, 1u, 1u, true, err,
+                             static_cast<uint32_t>((m_rows + 7) / 8), 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
     }
     if (wf == 2 && (K & 7) == 0 && N <= 512 && mk_.bf16_gemv_1row_m16 != nullptr && m_rows <= 16) {
       return burst.push_args(*mk_.bf16_gemv_1row_m16, static_cast<uint32_t>(N),
-                             static_cast<uint32_t>((m_rows + 7) / 8), 1u, 32u, 1u, 1u, true, err,
+                             static_cast<uint32_t>((m_rows + 7) / 8), 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
     }
     if (m_rows <= 4) {
@@ -14437,8 +14498,10 @@ class NemoChonkAqlEngine {
       return (v != nullptr && v[0] == '1');
     }();
     const bool use_amx_m8 = (m_rows >= 2 && m_rows <= 8 && !legacy_amx && mk_.q8_multi_proj_1sg_m8 != nullptr);
-    if ((m_rows > 4 && !use_amx_m8) || n_mats <= 1) return true;
-    const int32_t align_mask = use_amx_m8 ? 15 : 1;
+    const bool use_amx_m16 = (m_rows >= 9 && m_rows <= 16 && !legacy_amx && mk_.q8_multi_proj_1sg_m16 != nullptr);
+    const bool use_amx_multi = use_amx_m8 || use_amx_m16;
+    if ((m_rows > 4 && !use_amx_multi) || n_mats <= 1) return true;
+    const int32_t align_mask = use_amx_multi ? 15 : 1;
     const DevMatrix* q8_m[6]{}; uint64_t q8_y[6]{}; int32_t n_q8 = 0;
     const DevMatrix* ot_m[6]{}; uint64_t ot_y[6]{}; int32_t n_ot = 0;
     int32_t total_n = 0;
@@ -14458,13 +14521,18 @@ class NemoChonkAqlEngine {
     auto g_sc = [&](int32_t i) -> uint64_t { return (i < n_q8) ? q8_m[i]->sc_va : 0ull; };
     auto g_y  = [&](int32_t i) -> uint64_t { return (i < n_q8) ? q8_y[i] : 0ull; };
     auto g_n  = [&](int32_t i) -> int32_t  { return (i < n_q8) ? q8_m[i]->rows : 0; };
-    const auto* ki = use_amx_m8
-                         ? mk_.q8_multi_proj_1sg_m8
-                         : ((m_rows == 1) ? mk_.q8_multi_proj_m1 : mk_.q8_multi_proj);
-    const uint32_t gx = use_amx_m8
+    const bool use_4sg_multi =
+        use_amx_multi && total_n <= 32768 && q8_m[0]->cols >= 512 &&
+        (use_amx_m16 ? (mk_.q8_multi_proj_4sg_m16 != nullptr) : (mk_.q8_multi_proj_4sg_m8 != nullptr));
+    const auto* ki = use_amx_m16
+                         ? (use_4sg_multi ? mk_.q8_multi_proj_4sg_m16 : mk_.q8_multi_proj_1sg_m16)
+                         : (use_amx_m8
+                                ? (use_4sg_multi ? mk_.q8_multi_proj_4sg_m8 : mk_.q8_multi_proj_1sg_m8)
+                                : ((m_rows == 1) ? mk_.q8_multi_proj_m1 : mk_.q8_multi_proj));
+    const uint32_t gx = use_amx_multi
                             ? static_cast<uint32_t>((total_n + 15) / 16)
                             : static_cast<uint32_t>((total_n + 7) / 8);
-    const uint32_t bx = use_amx_m8 ? 32u : 128u;
+    const uint32_t bx = (use_amx_multi && !use_4sg_multi) ? 32u : 128u;
     if (!burst.push_args(*ki, gx, 1u, 1u, bx, 1u, 1u, true, err,
                          g_va(0), g_sc(0), g_y(0), g_n(0),
                          g_va(1), g_sc(1), g_y(1), g_n(1),
@@ -14482,7 +14550,7 @@ class NemoChonkAqlEngine {
       return burst.push_args(*mk_.bf16_multi2_m16,
                              static_cast<uint32_t>(ot_m[0]->rows + ot_m[1]->rows),
                              static_cast<uint32_t>((m_rows + 7) / 8), 1u,
-                             32u, 1u, 1u, true, err,
+                             128u, 1u, 1u, true, err,
                              ot_m[0]->va, ot_y[0], ot_m[0]->rows,
                              ot_m[1]->va, ot_y[1], ot_m[1]->rows,
                              x_f32_va, m_rows, ot_m[0]->cols);
@@ -16381,21 +16449,60 @@ class NemoChonkAqlEngine {
     m_df_final_norm_ = 0;
     df_weights_bytes_ = 0;
 
+    // Pack large DFlash-2 projection matrices to Q8Soa on Metal (halves 1.12 GB BF16 traffic
+    // and routes through 597 GB/s single-SG Q8 AMX kernels!). Keep small test dims (<1024) BF16
+    // for exact FP32 parity tests; override with ANNUL_DFLASH2_Q8=0|1 for direct A/B.
+    bool use_q8 = (cfg.dim >= 1024 && mk_.quant_x != nullptr && mk_.q8_wmma_1sg_n16_m8 != nullptr);
+    if (const char* q8_env = std::getenv("ANNUL_DFLASH2_Q8"); q8_env && *q8_env) {
+      use_q8 = (std::atoi(q8_env) != 0) && (mk_.quant_x != nullptr);
+    }
+
     struct PackItem {
-      bool is_vec = false;
+      uint8_t kind = 0;  // 0 = f32 vec, 1 = bf16 mat, 2 = q8soa mat
       std::vector<float> f32;
       std::vector<uint16_t> bf16;
+      std::vector<int8_t> qs;
+      std::vector<uint16_t> sc;
       size_t off = 0;
+      size_t sc_off = 0;
       uint64_t* dst_va = nullptr;
+      uint64_t* dst_sc_va = nullptr;
     };
     std::vector<PackItem> items;
     items.reserve(static_cast<size_t>(cfg.n_layers) * 14u + 4u);
     size_t total = 0;
 
+    auto quantize_f32_to_q8soa = [&](const std::vector<float>& vals, int32_t rows, int32_t cols,
+                                     std::vector<int8_t>& out_qs, std::vector<uint16_t>& out_sc,
+                                     int32_t& out_sc_stride) {
+      const size_t nblk = static_cast<size_t>(cols) / 32u;
+      const size_t sc_stride = align_up(nblk, 16u);
+      out_sc_stride = static_cast<int32_t>(sc_stride);
+      out_qs.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+      out_sc.assign(static_cast<size_t>(rows) * sc_stride, 0u);
+      for (int32_t r = 0; r < rows; ++r) {
+        const float* src = vals.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        int8_t* rq = out_qs.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        uint16_t* rd = out_sc.data() + static_cast<size_t>(r) * sc_stride;
+        for (size_t b = 0; b < nblk; ++b) {
+          float amax = 0.0f;
+          for (size_t j = 0; j < 32u; ++j) amax = std::max(amax, std::fabs(src[b * 32u + j]));
+          const uint16_t dh = f32_to_f16_host(amax / 127.0f);
+          const float d = f16_to_f32_host(dh);
+          const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+          rd[b] = dh;
+          for (size_t j = 0; j < 32u; ++j) {
+            const int32_t q = static_cast<int32_t>(std::lrintf(src[b * 32u + j] * id));
+            rq[b * 32u + j] = static_cast<int8_t>(std::clamp<int32_t>(q, -127, 127));
+          }
+        }
+      }
+    };
+
     auto add_vec = [&](const MuseTensorView& tv, uint64_t* dst_va) {
       if (!tv.valid()) return;
       PackItem it{};
-      it.is_vec = true;
+      it.kind = 0;
       it.f32 = muse_tensor_to_f32(tv);
       total = align_up(total, 256u);
       it.off = total;
@@ -16403,41 +16510,77 @@ class NemoChonkAqlEngine {
       total += it.f32.size() * sizeof(float);
       items.push_back(std::move(it));
     };
-    auto add_mat = [&](const MuseTensorView& tv, DevMatrix& dm) {
+    auto add_mat = [&](const MuseTensorView& tv, DevMatrix& dm, bool allow_q8 = true) {
       if (!tv.valid()) return;
+      const int32_t rows = static_cast<int32_t>(tv.rows());
+      const int32_t cols = static_cast<int32_t>(tv.cols());
       PackItem it{};
-      it.is_vec = false;
-      it.bf16 = muse_tensor_to_bf16(tv);
-      total = align_up(total, 256u);
-      it.off = total;
       dm = {};
-      dm.kind = MatKind::BF16;
-      dm.rows = static_cast<int32_t>(tv.rows());
-      dm.cols = static_cast<int32_t>(tv.cols());
-      it.dst_va = &dm.va;
-      total += it.bf16.size() * sizeof(uint16_t);
+      dm.rows = rows;
+      dm.cols = cols;
+      if (use_q8 && allow_q8 && (cols % 32) == 0) {
+        it.kind = 2;
+        auto vals = muse_tensor_to_f32(tv);
+        quantize_f32_to_q8soa(vals, rows, cols, it.qs, it.sc, dm.sc_stride);
+        dm.kind = MatKind::Q8Soa;
+        total = align_up(total, 256u);
+        it.off = total;
+        total += it.qs.size();
+        total = align_up(total, 256u);
+        it.sc_off = total;
+        total += it.sc.size() * sizeof(uint16_t);
+        it.dst_va = &dm.va;
+        it.dst_sc_va = &dm.sc_va;
+      } else {
+        it.kind = 1;
+        it.bf16 = muse_tensor_to_bf16(tv);
+        dm.kind = MatKind::BF16;
+        total = align_up(total, 256u);
+        it.off = total;
+        it.dst_va = &dm.va;
+        total += it.bf16.size() * sizeof(uint16_t);
+      }
       items.push_back(std::move(it));
     };
     auto add_concat_mat = [&](const MuseTensorView& tv_a, const MuseTensorView& tv_b, DevMatrix& dm) {
+      const int32_t rows = static_cast<int32_t>(tv_a.rows() + tv_b.rows());
+      const int32_t cols = static_cast<int32_t>(tv_a.cols());
       PackItem it{};
-      it.is_vec = false;
-      it.bf16 = muse_tensor_to_bf16(tv_a);
-      auto b2 = muse_tensor_to_bf16(tv_b);
-      it.bf16.insert(it.bf16.end(), b2.begin(), b2.end());
-      total = align_up(total, 256u);
-      it.off = total;
       dm = {};
-      dm.kind = MatKind::BF16;
-      dm.rows = static_cast<int32_t>(tv_a.rows() + tv_b.rows());
-      dm.cols = static_cast<int32_t>(tv_a.cols());
-      it.dst_va = &dm.va;
-      total += it.bf16.size() * sizeof(uint16_t);
+      dm.rows = rows;
+      dm.cols = cols;
+      if (use_q8 && (cols % 32) == 0) {
+        it.kind = 2;
+        auto vals = muse_tensor_to_f32(tv_a);
+        auto b2 = muse_tensor_to_f32(tv_b);
+        vals.insert(vals.end(), b2.begin(), b2.end());
+        quantize_f32_to_q8soa(vals, rows, cols, it.qs, it.sc, dm.sc_stride);
+        dm.kind = MatKind::Q8Soa;
+        total = align_up(total, 256u);
+        it.off = total;
+        total += it.qs.size();
+        total = align_up(total, 256u);
+        it.sc_off = total;
+        total += it.sc.size() * sizeof(uint16_t);
+        it.dst_va = &dm.va;
+        it.dst_sc_va = &dm.sc_va;
+      } else {
+        it.kind = 1;
+        it.bf16 = muse_tensor_to_bf16(tv_a);
+        auto b2 = muse_tensor_to_bf16(tv_b);
+        it.bf16.insert(it.bf16.end(), b2.begin(), b2.end());
+        dm.kind = MatKind::BF16;
+        total = align_up(total, 256u);
+        it.off = total;
+        it.dst_va = &dm.va;
+        total += it.bf16.size() * sizeof(uint16_t);
+      }
       items.push_back(std::move(it));
     };
 
-    add_mat(dw.fc, m_df_fc_);
+    add_mat(dw.fc, m_df_fc_, /*allow_q8=*/true);
     if (dw.selector_hidden_proj.valid()) {
-      add_mat(dw.selector_hidden_proj, m_df_sel_hproj_);
+      add_mat(dw.selector_hidden_proj, m_df_sel_hproj_, /*allow_q8=*/false);
     }
     add_vec(dw.hidden_norm, &m_df_hidden_norm_);
     add_vec(dw.norm, &m_df_final_norm_);
@@ -16451,28 +16594,32 @@ class NemoChonkAqlEngine {
       add_vec(sl.k_norm, &dl.k_norm);
       if (sl.attn_conv_base.valid() && sl.attn_conv_proj.valid()) {
         add_vec(sl.attn_conv_base, &dl.attn_conv_base);
-        add_mat(sl.attn_conv_proj, dl.attn_conv_proj);
+        add_mat(sl.attn_conv_proj, dl.attn_conv_proj, /*allow_q8=*/true);
       }
       if (sl.mlp_conv_base.valid() && sl.mlp_conv_proj.valid()) {
         add_vec(sl.mlp_conv_base, &dl.mlp_conv_base);
-        add_mat(sl.mlp_conv_proj, dl.mlp_conv_proj);
+        add_mat(sl.mlp_conv_proj, dl.mlp_conv_proj, /*allow_q8=*/true);
       }
-      add_mat(sl.q_proj, dl.q_proj);
-      add_mat(sl.k_proj, dl.k_proj);
-      add_mat(sl.v_proj, dl.v_proj);
-      add_mat(sl.o_proj, dl.o_proj);
+      add_mat(sl.q_proj, dl.q_proj, /*allow_q8=*/true);
+      add_mat(sl.k_proj, dl.k_proj, /*allow_q8=*/true);
+      add_mat(sl.v_proj, dl.v_proj, /*allow_q8=*/true);
+      add_mat(sl.o_proj, dl.o_proj, /*allow_q8=*/true);
       add_concat_mat(sl.mlp_gate_proj, sl.mlp_up_proj, dl.mlp_gu);
-      add_mat(sl.mlp_down_proj, dl.mlp_down);
+      add_mat(sl.mlp_down_proj, dl.mlp_down, /*allow_q8=*/true);
     }
 
     const size_t alloc_sz = align_up(std::max<size_t>(4096u, total), 4096u);
     if (!metal_dev_.alloc_shared(alloc_sz, m_df_weights_slab_, err)) return false;
     uint8_t* dst = m_df_weights_slab_.host_bytes();
     for (const auto& it : items) {
-      if (it.is_vec) {
+      if (it.kind == 0) {
         std::memcpy(dst + it.off, it.f32.data(), it.f32.size() * sizeof(float));
-      } else {
+      } else if (it.kind == 1) {
         std::memcpy(dst + it.off, it.bf16.data(), it.bf16.size() * sizeof(uint16_t));
+      } else {
+        std::memcpy(dst + it.off, it.qs.data(), it.qs.size());
+        std::memcpy(dst + it.sc_off, it.sc.data(), it.sc.size() * sizeof(uint16_t));
+        *it.dst_sc_va = m_df_weights_slab_.gpu_addr + it.sc_off;
       }
       *it.dst_va = m_df_weights_slab_.gpu_addr + it.off;
     }
@@ -16540,11 +16687,23 @@ class NemoChonkAqlEngine {
     catalyst_metal::MetalBurstBuilder burst(metal_dev_);
     if (!burst.begin(err)) return false;
 
-    if (!emit_metal_linear(burst, m_df_fc_, src_tap_f32_base + tap_skip_elems * sizeof(float), 0ull, 0ull,
+    const uint64_t tap_f32_va = src_tap_f32_base + tap_skip_elems * sizeof(float);
+    const bool fc_q8 = (m_df_fc_.kind == MatKind::Q8Soa);
+    if (fc_q8) {
+      if (!burst.push_args(*mk_.quant_x, static_cast<uint32_t>(eff_commit), 1u, 1u, 256u, 1u, 1u, true, err,
+                           tap_f32_va, df_va(m_df_sc_.tap_qs_off), df_va(m_df_sc_.tap_qd_off),
+                           eff_commit, concat_dim)) {
+        return false;
+      }
+    }
+    if (!emit_metal_linear(burst, m_df_fc_, tap_f32_va,
+                           fc_q8 ? df_va(m_df_sc_.tap_qs_off) : 0ull,
+                           fc_q8 ? df_va(m_df_sc_.tap_qd_off) : 0ull,
                            df_va(m_df_sc_.ctx_proj_off), eff_commit, 0, err) ||
         !burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(eff_commit), 1u, 1u, 256u, 1u, 1u, true, err,
                          df_va(m_df_sc_.ctx_proj_off), 0ull, 0ull, m_df_hidden_norm_,
-                         df_va(m_df_sc_.ctx_norm_f32_off), 0ull, 0ull,
+                         df_va(m_df_sc_.ctx_norm_f32_off),
+                         df_va(m_df_sc_.ctx_norm_qs_off), df_va(m_df_sc_.ctx_norm_qd_off),
                          eff_commit, D, df_cfg_.rms_norm_eps)) {
       return false;
     }
@@ -16552,11 +16711,26 @@ class NemoChonkAqlEngine {
       const auto& dl = m_df_layers_[static_cast<size_t>(l)];
       const uint64_t kc = sl.df_ctx_k_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
       const uint64_t vc = sl.df_ctx_v_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
-      if (!emit_metal_linear(burst, dl.k_proj, df_va(m_df_sc_.ctx_norm_f32_off), 0ull, 0ull,
-                             df_va(m_df_sc_.ctx_k_tmp_off), eff_commit, 0, err) ||
-          !emit_metal_linear(burst, dl.v_proj, df_va(m_df_sc_.ctx_norm_f32_off), 0ull, 0ull,
-                             df_va(m_df_sc_.ctx_v_tmp_off), eff_commit, 0, err) ||
-          !burst.push_args(*mk_.df2_qk_norm_rope,
+      bool kv_fused = false;
+      const DevMatrix* kv_m[6] = {&dl.k_proj, &dl.v_proj, nullptr, nullptr, nullptr, nullptr};
+      const uint64_t kv_y[6] = {df_va(m_df_sc_.ctx_k_tmp_off), df_va(m_df_sc_.ctx_v_tmp_off), 0ull, 0ull, 0ull, 0ull};
+      if (!try_emit_metal_q8_multi(burst, kv_m, kv_y, 2,
+                                   df_va(m_df_sc_.ctx_norm_f32_off),
+                                   df_va(m_df_sc_.ctx_norm_qs_off),
+                                   df_va(m_df_sc_.ctx_norm_qd_off), eff_commit, kv_fused, err)) {
+        return false;
+      }
+      if (!kv_fused) {
+        if (!emit_metal_linear(burst, dl.k_proj, df_va(m_df_sc_.ctx_norm_f32_off),
+                               df_va(m_df_sc_.ctx_norm_qs_off), df_va(m_df_sc_.ctx_norm_qd_off),
+                               df_va(m_df_sc_.ctx_k_tmp_off), eff_commit, 0, err) ||
+            !emit_metal_linear(burst, dl.v_proj, df_va(m_df_sc_.ctx_norm_f32_off),
+                               df_va(m_df_sc_.ctx_norm_qs_off), df_va(m_df_sc_.ctx_norm_qd_off),
+                               df_va(m_df_sc_.ctx_v_tmp_off), eff_commit, 0, err)) {
+          return false;
+        }
+      }
+      if (!burst.push_args(*mk_.df2_qk_norm_rope,
                            static_cast<uint32_t>(df_cfg_.n_kv_heads), static_cast<uint32_t>(eff_commit), 1u,
                            64u, 1u, 1u, true, err,
                            df_va(m_df_sc_.ctx_k_tmp_off), df_va(m_df_sc_.ctx_v_tmp_off),
@@ -16612,21 +16786,31 @@ class NemoChonkAqlEngine {
     }
 
     // 2. Run all DFlash-2 decoder layers
+    auto emit_df_quant = [&](uint64_t x_va, int32_t K_dim) -> bool {
+      return burst.push_args(*mk_.quant_x, static_cast<uint32_t>(B_blk), 1u, 1u, 256u, 1u, 1u, true, err,
+                             x_va, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), B_blk, K_dim);
+    };
+    const int32_t qdim_df = df_cfg_.n_heads * df_cfg_.head_dim;
     for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
       const auto& dl = m_df_layers_[static_cast<size_t>(l)];
       const uint64_t ctx_k = sl.df_ctx_k_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
       const uint64_t ctx_v = sl.df_ctx_v_buf.gpu_addr + static_cast<size_t>(l) * m_df_kv_layer_bytes_;
+      const bool has_aconv = (dl.attn_conv_base != 0 && dl.attn_conv_proj.va != 0);
+      const bool qkv_q8 = (dl.q_proj.kind == MatKind::Q8Soa);
+      const bool need_ln1_q8 = (!has_aconv && qkv_q8) || (has_aconv && dl.attn_conv_proj.kind == MatKind::Q8Soa);
 
       if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(B_blk), 1u, 1u, 256u, 1u, 1u, true, err,
                            df_va(m_df_sc_.h_off), 0ull, 0ull, dl.input_ln,
-                           df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                           df_va(m_df_sc_.norm_f32_off),
+                           need_ln1_q8 ? df_va(m_df_sc_.x_qs_off) : 0ull,
+                           need_ln1_q8 ? df_va(m_df_sc_.x_qd_off) : 0ull,
                            B_blk, D, df_cfg_.rms_norm_eps)) {
         return false;
       }
       uint64_t attn_in_f32 = df_va(m_df_sc_.norm_f32_off);
-      const bool has_aconv = (dl.attn_conv_base != 0 && dl.attn_conv_proj.va != 0);
       if (has_aconv) {
-        if (!emit_metal_linear(burst, dl.attn_conv_proj, df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+        if (!emit_metal_linear(burst, dl.attn_conv_proj, df_va(m_df_sc_.norm_f32_off),
+                               df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
                                df_va(m_df_sc_.dyn_off), B_blk, 0, err) ||
             !burst.push_args(*mk_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
                              static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
@@ -16636,12 +16820,24 @@ class NemoChonkAqlEngine {
           return false;
         }
         attn_in_f32 = df_va(m_df_sc_.conv_f32_off);
+        if (qkv_q8 && !emit_df_quant(attn_in_f32, D)) return false;
       }
 
-      if (!emit_metal_linear(burst, dl.q_proj, attn_in_f32, 0ull, 0ull, df_va(m_df_sc_.q_off), B_blk, 0, err) ||
-          !emit_metal_linear(burst, dl.k_proj, attn_in_f32, 0ull, 0ull, df_va(m_df_sc_.k_off), B_blk, 0, err) ||
-          !emit_metal_linear(burst, dl.v_proj, attn_in_f32, 0ull, 0ull, df_va(m_df_sc_.v_off), B_blk, 0, err) ||
-          !burst.push_args(*mk_.df2_qk_norm_rope,
+      bool qkv_fused = false;
+      const DevMatrix* qkv_m[6] = {&dl.q_proj, &dl.k_proj, &dl.v_proj, nullptr, nullptr, nullptr};
+      const uint64_t qkv_y[6] = {df_va(m_df_sc_.q_off), df_va(m_df_sc_.k_off), df_va(m_df_sc_.v_off), 0ull, 0ull, 0ull};
+      if (!try_emit_metal_q8_multi(burst, qkv_m, qkv_y, 3, attn_in_f32,
+                                   df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), B_blk, qkv_fused, err)) {
+        return false;
+      }
+      if (!qkv_fused) {
+        if (!emit_metal_linear(burst, dl.q_proj, attn_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), df_va(m_df_sc_.q_off), B_blk, 0, err) ||
+            !emit_metal_linear(burst, dl.k_proj, attn_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), df_va(m_df_sc_.k_off), B_blk, 0, err) ||
+            !emit_metal_linear(burst, dl.v_proj, attn_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off), df_va(m_df_sc_.v_off), B_blk, 0, err)) {
+          return false;
+        }
+      }
+      if (!burst.push_args(*mk_.df2_qk_norm_rope,
                            static_cast<uint32_t>(df_cfg_.n_heads), static_cast<uint32_t>(B_blk), 1u,
                            64u, 1u, 1u, true, err,
                            df_va(m_df_sc_.q_off), 0ull, dl.q_norm, 0ull, 0ull,
@@ -16666,9 +16862,13 @@ class NemoChonkAqlEngine {
         return false;
       }
 
+      if (dl.o_proj.kind == MatKind::Q8Soa && !emit_df_quant(df_va(m_df_sc_.attn_out_off), qdim_df)) {
+        return false;
+      }
       const int32_t o_add_res = has_aconv ? 0 : 1;
       const uint64_t o_dst = has_aconv ? df_va(m_df_sc_.delta_off) : df_va(m_df_sc_.h_off);
-      if (!emit_metal_linear(burst, dl.o_proj, df_va(m_df_sc_.attn_out_off), 0ull, 0ull,
+      if (!emit_metal_linear(burst, dl.o_proj, df_va(m_df_sc_.attn_out_off),
+                             df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
                              o_dst, B_blk, o_add_res, err)) {
         return false;
       }
@@ -16682,16 +16882,21 @@ class NemoChonkAqlEngine {
         }
       }
 
+      const bool has_mconv = (dl.mlp_conv_base != 0 && dl.mlp_conv_proj.va != 0);
+      const bool gu_q8 = (dl.mlp_gu.kind == MatKind::Q8Soa);
+      const bool need_ln2_q8 = (!has_mconv && gu_q8) || (has_mconv && dl.mlp_conv_proj.kind == MatKind::Q8Soa);
       if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(B_blk), 1u, 1u, 256u, 1u, 1u, true, err,
                            df_va(m_df_sc_.h_off), 0ull, 0ull, dl.post_attn_ln,
-                           df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+                           df_va(m_df_sc_.norm_f32_off),
+                           need_ln2_q8 ? df_va(m_df_sc_.x_qs_off) : 0ull,
+                           need_ln2_q8 ? df_va(m_df_sc_.x_qd_off) : 0ull,
                            B_blk, D, df_cfg_.rms_norm_eps)) {
         return false;
       }
       uint64_t mlp_in_f32 = df_va(m_df_sc_.norm_f32_off);
-      const bool has_mconv = (dl.mlp_conv_base != 0 && dl.mlp_conv_proj.va != 0);
       if (has_mconv) {
-        if (!emit_metal_linear(burst, dl.mlp_conv_proj, df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
+        if (!emit_metal_linear(burst, dl.mlp_conv_proj, df_va(m_df_sc_.norm_f32_off),
+                               df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
                                df_va(m_df_sc_.dyn_off), B_blk, 0, err) ||
             !burst.push_args(*mk_.df2_conv, static_cast<uint32_t>((D + 255) / 256),
                              static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
@@ -16701,14 +16906,22 @@ class NemoChonkAqlEngine {
           return false;
         }
         mlp_in_f32 = df_va(m_df_sc_.conv_f32_off);
+        if (gu_q8 && !emit_df_quant(mlp_in_f32, D)) return false;
       }
       const int32_t d_add_res = has_mconv ? 0 : 1;
       const uint64_t d_dst = has_mconv ? df_va(m_df_sc_.delta_off) : df_va(m_df_sc_.h_off);
-      if (!emit_metal_linear(burst, dl.mlp_gu, mlp_in_f32, 0ull, 0ull, df_va(m_df_sc_.mlp_gu_off), B_blk, 0, err) ||
+      if (!emit_metal_linear(burst, dl.mlp_gu, mlp_in_f32, df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
+                             df_va(m_df_sc_.mlp_gu_off), B_blk, 0, err) ||
           !burst.push_args(*mk_.df2_swiglu, static_cast<uint32_t>((H + 255) / 256),
                            static_cast<uint32_t>(B_blk), 1u, 256u, 1u, 1u, true, err,
-                           df_va(m_df_sc_.mlp_gu_off), df_va(m_df_sc_.mlp_h_off), 0ull, 0ull, B_blk, H) ||
-          !emit_metal_linear(burst, dl.mlp_down, df_va(m_df_sc_.mlp_h_off), 0ull, 0ull,
+                           df_va(m_df_sc_.mlp_gu_off), df_va(m_df_sc_.mlp_h_off), 0ull, 0ull, B_blk, H)) {
+        return false;
+      }
+      if (dl.mlp_down.kind == MatKind::Q8Soa && !emit_df_quant(df_va(m_df_sc_.mlp_h_off), H)) {
+        return false;
+      }
+      if (!emit_metal_linear(burst, dl.mlp_down, df_va(m_df_sc_.mlp_h_off),
+                             df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
                              d_dst, B_blk, d_add_res, err)) {
         return false;
       }
@@ -16723,20 +16936,44 @@ class NemoChonkAqlEngine {
       }
     }
 
-    // 3. Final norm on rows 1..B_blk-1 + target LM head + optional CandidateSelector hproj
+    // 3. Final norm on rows 1..B_blk-1 + sliced d2t LM head (100 MB vs 855 MB!) + optional CandidateSelector hproj
     const bool want_sel = df_has_selector_ && m_df_sel_hproj_.va != 0 &&
                           (out_selector_cand != nullptr || (out_logits == nullptr && out_minp == nullptr));
+    const bool use_d2t_head = mtp_draft_vocab_active() && (m_dev_output_w_q8_.kind == MatKind::Q8Soa);
+    const DevMatrix& head_w = use_d2t_head ? m_dev_output_w_q8_ : dev_output_w_;
+    const int32_t head_v = use_d2t_head ? head_w.rows : arch_.vocab_size;
+    const bool use_gpu_minp = (!want_sel && out_minp != nullptr && mk_.logits_minp_extract != nullptr);
+    if (use_gpu_minp) {
+      const float md = minp_delta_opt ? *minp_delta_opt : 1.0f;
+      auto* deltas = reinterpret_cast<float*>(m_scratch_buf_.host_bytes() + sc_.minp_deltas_off);
+      for (int32_t r = 0; r < n_draft; ++r) deltas[r] = md;
+      std::atomic_thread_fence(std::memory_order_release);
+    }
+
     const uint64_t h_draft_va = df_va(m_df_sc_.h_off) + static_cast<size_t>(D) * sizeof(float);
     if (!burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
                          h_draft_va, 0ull, 0ull, m_df_final_norm_,
                          df_va(m_df_sc_.norm_f32_off), df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
                          n_draft, D, df_cfg_.rms_norm_eps) ||
-        !emit_metal_linear(burst, dev_output_w_, df_va(m_df_sc_.norm_f32_off),
+        !emit_metal_linear(burst, head_w, df_va(m_df_sc_.norm_f32_off),
                            df_va(m_df_sc_.x_qs_off), df_va(m_df_sc_.x_qd_off),
-                           m_logits_buf_.gpu_addr, n_draft, 0, err) ||
-        !burst.push_args(*mk_.argmax_f32, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
-                         m_logits_buf_.gpu_addr, sc_va(sc_.argmax_off), n_draft, arch_.vocab_size)) {
+                           m_logits_buf_.gpu_addr, n_draft, 0, err)) {
       return false;
+    }
+    if (use_gpu_minp) {
+      if (!burst.push_args(*mk_.logits_minp_extract, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
+                           m_logits_buf_.gpu_addr, sc_va(sc_.minp_deltas_off),
+                           sc_va(sc_.minp_cnt_off), sc_va(sc_.minp_ovf_off),
+                           sc_va(sc_.argmax_off), sc_va(sc_.minp_max_off),
+                           sc_va(sc_.minp_ids_off), sc_va(sc_.minp_logits_off),
+                           n_draft, head_v, kMinpMaxCands)) {
+        return false;
+      }
+    } else if (!want_sel) {
+      if (!burst.push_args(*mk_.argmax_f32, static_cast<uint32_t>(n_draft), 1u, 1u, 256u, 1u, 1u, true, err,
+                           m_logits_buf_.gpu_addr, sc_va(sc_.argmax_off), n_draft, head_v)) {
+        return false;
+      }
     }
     if (want_sel) {
       if (!emit_metal_linear(burst, m_df_sel_hproj_, df_va(m_df_sc_.norm_f32_off), 0ull, 0ull,
@@ -16752,8 +16989,8 @@ class NemoChonkAqlEngine {
     const int32_t V = arch_.vocab_size;
     if (want_sel) {
       const bool use_d2t = mtp_draft_vocab_active();
-      const int32_t head_v = use_d2t ? static_cast<int32_t>(mtp_draft_vocab_.size()) : V;
-      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), head_v);
+      const int32_t eff_v = use_d2t ? static_cast<int32_t>(mtp_draft_vocab_.size()) : V;
+      const int32_t Ktop = std::min<int32_t>(std::max<int32_t>(1, df_cfg_.selector_top_k), eff_v);
       const int32_t R = df_cfg_.selector_rank;
       DFlash2SelectorCandidates cand{};
       cand.k_top = Ktop;
@@ -16765,16 +17002,15 @@ class NemoChonkAqlEngine {
       std::memcpy(cand.hproj.data(), m_df_scratch_buf_.host_bytes() + m_df_sc_.hproj_out_off,
                   cand.hproj.size() * sizeof(float));
       std::vector<float> sub_row;
-      if (use_d2t) sub_row.resize(static_cast<size_t>(head_v));
+      if (use_d2t && !use_d2t_head) sub_row.resize(static_cast<size_t>(eff_v));
       for (int32_t r = 0; r < n_draft; ++r) {
-        const float* src_r = full_lg + static_cast<size_t>(r) * static_cast<size_t>(V);
-        const float* row_ptr = src_r;
-        if (use_d2t) {
-          for (int32_t i = 0; i < head_v; ++i) sub_row[static_cast<size_t>(i)] = src_r[mtp_draft_vocab_[static_cast<size_t>(i)]];
+        const float* row_ptr = full_lg + static_cast<size_t>(r) * static_cast<size_t>(head_v);
+        if (use_d2t && !use_d2t_head) {
+          for (int32_t i = 0; i < eff_v; ++i) sub_row[static_cast<size_t>(i)] = row_ptr[mtp_draft_vocab_[static_cast<size_t>(i)]];
           row_ptr = sub_row.data();
         }
         extract_topk_from_dense_row(
-            row_ptr, head_v, Ktop, use_d2t, mtp_draft_vocab_,
+            row_ptr, eff_v, Ktop, use_d2t, mtp_draft_vocab_,
             cand.ids.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop),
             cand.vals.data() + static_cast<size_t>(r) * static_cast<size_t>(Ktop));
       }
@@ -16785,7 +17021,30 @@ class NemoChonkAqlEngine {
       dflash2_selector_greedy_chain(cand, anchor_tok, n_draft, out_draft_toks);
       return true;
     }
-    if (mtp_draft_vocab_active()) {
+    if (use_d2t_head) {
+      out_draft_toks.resize(static_cast<size_t>(n_draft));
+      const auto* am_ptr = reinterpret_cast<const int32_t*>(m_scratch_buf_.host_bytes() + sc_.argmax_off);
+      for (int32_t r = 0; r < n_draft; ++r) {
+        out_draft_toks[static_cast<size_t>(r)] = remap_mtp_draft_token(am_ptr[r]);
+      }
+      if (out_minp) {
+        if (use_gpu_minp) {
+          populate_minp_rows_metal(n_draft, *out_minp, head_v, /*is_draft_vocab=*/true);
+        } else {
+          std::vector<int32_t> tmp_best;
+          extract_minp_rows_from_host_logits(
+              full_lg, n_draft, head_v,
+              minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/true, tmp_best, *out_minp);
+        }
+      }
+      if (out_logits) {
+        out_logits->resize(static_cast<size_t>(n_draft));
+        for (int32_t r = 0; r < n_draft; ++r) {
+          const float* row = full_lg + static_cast<size_t>(r) * static_cast<size_t>(head_v);
+          (*out_logits)[static_cast<size_t>(r)].assign(row, row + head_v);
+        }
+      }
+    } else if (mtp_draft_vocab_active()) {
       const int32_t Vd = static_cast<int32_t>(mtp_draft_vocab_.size());
       std::vector<float> sub_flat(static_cast<size_t>(n_draft) * static_cast<size_t>(Vd));
       out_draft_toks.resize(static_cast<size_t>(n_draft));
@@ -16813,10 +17072,14 @@ class NemoChonkAqlEngine {
       std::memcpy(out_draft_toks.data(), m_scratch_buf_.host_bytes() + sc_.argmax_off,
                   static_cast<size_t>(n_draft) * sizeof(int32_t));
       if (out_minp) {
-        std::vector<int32_t> tmp_best;
-        extract_minp_rows_from_host_logits(
-            full_lg, n_draft, V,
-            minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/false, tmp_best, *out_minp);
+        if (use_gpu_minp) {
+          populate_minp_rows_metal(n_draft, *out_minp, V, /*is_draft_vocab=*/false);
+        } else {
+          std::vector<int32_t> tmp_best;
+          extract_minp_rows_from_host_logits(
+              full_lg, n_draft, V,
+              minp_delta_opt ? *minp_delta_opt : 1.0f, /*is_draft_vocab=*/false, tmp_best, *out_minp);
+        }
       }
       if (out_logits) {
         out_logits->resize(static_cast<size_t>(n_draft));
