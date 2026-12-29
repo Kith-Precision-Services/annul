@@ -7207,7 +7207,8 @@ kernel void k_ncm_q8_wmma_1sg_n16_m16(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]]) {
   const int wg_n = int(tgid.x) * 16;
-  if (wg_n >= a.N || a.M <= 0) return;
+  const int wg_m = int(tgid.y) * 16;
+  if (wg_n >= a.N || wg_m >= a.M) return;
 
   threadgroup half  sX[16 * 36];  // 1,152 B
   threadgroup half  sW[16 * 36];  // 1,152 B
@@ -7222,8 +7223,9 @@ kernel void k_ncm_q8_wmma_1sg_n16_m16(
   const bool wok = (wg_n + row < a.N);
   device const uint4*  wrow = wok ? (device const uint4*)(a.W_qs + ulong(wg_n + row) * ulong(a.K)) : nullptr;
   device const ushort* drow = wok ? (a.W_d + ulong(wg_n + row) * ulong(a.d_row_stride)) : nullptr;
-  const bool xok = (row < a.M);
-  const int xr_safe = min(row, a.M - 1);
+  const int xm = wg_m + row;
+  const bool xok = (xm < a.M);
+  const int xr_safe = min(xm, a.M - 1);
   device const uint4* xrow = (device const uint4*)(a.X_qs + ulong(xr_safe) * ulong(a.K));
   device const float* xdrow = a.X_d + ulong(xr_safe) * ulong(nblk);
 
@@ -7302,7 +7304,7 @@ kernel void k_ncm_q8_wmma_1sg_n16_m16(
   if (gn < a.N) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const int gm = lr0 + i * 2;
+      const int gm = wg_m + lr0 + i * 2;
       if (gm < a.M) {
         const ulong oi = ulong(gm) * ulong(a.N) + ulong(gn);
         a.Y[oi] = (a.add_residual != 0) ? (a.Y[oi] + reg_acc[i]) : reg_acc[i];
@@ -8130,6 +8132,8 @@ kernel void k_ncm_q8_multi_proj_1sg_m16(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_simdgroup]]) {
   const int g_row = int(tgid.x) * 16;
+  const int wg_m = int(tgid.y) * 16;
+  if (wg_m >= a.M) return;
   device const uchar* Wq = nullptr;
   device const ushort* Wd = nullptr;
   device float* Y = nullptr;
@@ -8156,8 +8160,9 @@ kernel void k_ncm_q8_multi_proj_1sg_m16(
   const bool wok = (n0 + row < N_out);
   device const uint4*  wrow = wok ? (device const uint4*)(Wq + ulong(n0 + row) * ulong(a.K)) : nullptr;
   device const ushort* drow = wok ? (Wd + ulong(n0 + row) * ulong(a.d_row_stride)) : nullptr;
-  const bool xok = (row < a.M);
-  const int xr_safe = min(row, a.M - 1);
+  const int xm = wg_m + row;
+  const bool xok = (xm < a.M);
+  const int xr_safe = min(xm, a.M - 1);
   device const uint4* xrow = (device const uint4*)(a.X_qs + ulong(xr_safe) * ulong(a.K));
   device const float* xdrow = a.X_d + ulong(xr_safe) * ulong(nblk);
 
@@ -8236,7 +8241,7 @@ kernel void k_ncm_q8_multi_proj_1sg_m16(
   if (gn < N_out) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const int gm = lr0 + i * 2;
+      const int gm = wg_m + lr0 + i * 2;
       if (gm < a.M) {
         Y[ulong(gm) * ulong(N_out) + ulong(gn)] = reg_acc[i];
       }
@@ -8379,7 +8384,8 @@ kernel void k_ncm_q8_wmma_4sg_n16_m16(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int wg_n = int(tgid.x) * 16;
-  if (wg_n >= a.N || a.M <= 0) return;
+  const int wg_m = int(tgid.y) * 16;
+  if (wg_n >= a.N || wg_m >= a.M) return;
 
   threadgroup half  sX_all[4][16 * 36];
   threadgroup half  sW_all[4][16 * 36];
@@ -8400,8 +8406,9 @@ kernel void k_ncm_q8_wmma_4sg_n16_m16(
   const bool wok = (wg_n + row < a.N);
   device const uint4*  wrow = wok ? (device const uint4*)(a.W_qs + ulong(wg_n + row) * ulong(a.K)) : nullptr;
   device const ushort* drow = wok ? (a.W_d + ulong(wg_n + row) * ulong(a.d_row_stride)) : nullptr;
-  const bool xok = (row < a.M);
-  const int xr_safe = min(row, a.M - 1);
+  const int xm = wg_m + row;
+  const bool xok = (xm < a.M);
+  const int xr_safe = min(xm, a.M - 1);
   device const uint4* xrow = (device const uint4*)(a.X_qs + ulong(xr_safe) * ulong(a.K));
   device const float* xdrow = a.X_d + ulong(xr_safe) * ulong(nblk);
 
@@ -8489,9 +8496,10 @@ kernel void k_ncm_q8_wmma_4sg_n16_m16(
     if (gn < a.N) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int gm = lr0 + i * 2;
+        const int lr = lr0 + i * 2;
+        const int gm = wg_m + lr;
         if (gm < a.M) {
-          const int idx = gm * 16 + lc;
+          const int idx = lr * 16 + lc;
           const float tot = (sC_all[0][idx] + sC_all[1][idx]) + (sC_all[2][idx] + sC_all[3][idx]);
           const ulong oi = ulong(gm) * ulong(a.N) + ulong(gn);
           a.Y[oi] = (a.add_residual != 0) ? (a.Y[oi] + tot) : tot;
@@ -8641,6 +8649,8 @@ kernel void k_ncm_q8_multi_proj_4sg_m16(
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]]) {
   const int g_row = int(tgid.x) * 16;
+  const int wg_m = int(tgid.y) * 16;
+  if (wg_m >= a.M) return;
   device const uchar* Wq = nullptr;
   device const ushort* Wd = nullptr;
   device float* Y = nullptr;
@@ -8673,8 +8683,9 @@ kernel void k_ncm_q8_multi_proj_4sg_m16(
   const bool wok = (n0 + row < N_out);
   device const uint4*  wrow = wok ? (device const uint4*)(Wq + ulong(n0 + row) * ulong(a.K)) : nullptr;
   device const ushort* drow = wok ? (Wd + ulong(n0 + row) * ulong(a.d_row_stride)) : nullptr;
-  const bool xok = (row < a.M);
-  const int xr_safe = min(row, a.M - 1);
+  const int xm = wg_m + row;
+  const bool xok = (xm < a.M);
+  const int xr_safe = min(xm, a.M - 1);
   device const uint4* xrow = (device const uint4*)(a.X_qs + ulong(xr_safe) * ulong(a.K));
   device const float* xdrow = a.X_d + ulong(xr_safe) * ulong(nblk);
 
@@ -8762,9 +8773,10 @@ kernel void k_ncm_q8_multi_proj_4sg_m16(
     if (gn < N_out) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int gm = lr0 + i * 2;
+        const int lr = lr0 + i * 2;
+        const int gm = wg_m + lr;
         if (gm < a.M) {
-          const int idx = gm * 16 + lc;
+          const int idx = lr * 16 + lc;
           Y[ulong(gm) * ulong(N_out) + ulong(gn)] =
               (sC_all[0][idx] + sC_all[1][idx]) + (sC_all[2][idx] + sC_all[3][idx]);
         }

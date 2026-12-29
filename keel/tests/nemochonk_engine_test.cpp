@@ -6158,24 +6158,18 @@ int main() {
     run_isolated([&]() {
       constexpr int32_t B = 3;
       constexpr int32_t W = 5;
+      // Single engine with 2*B slots (slots 0..2 batched, slots 3..5 solo reference) so
+      // Catalyst-AQL (/dev/kfd single-context-per-process) executes the full GPU test live.
       NemoChonkAqlEngine multi_eng;
       std::string err;
-      auto m_opts = make_test_init_opts(128, 32, 4, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      auto m_opts = make_test_init_opts(128, 32, 2 * B, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
       assert(multi_eng.init(m_opts, err));
       assert(multi_eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
       assert(multi_eng.load_dflash2_dir(dir_2tap, err));
       assert(multi_eng.supports_batched_verify());
 
-      std::vector<NemoChonkAqlEngine> solo_engs(static_cast<size_t>(B));
-      for (int32_t b = 0; b < B; ++b) {
-        auto s_opts = make_test_init_opts(128, 32, 1, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
-        assert(solo_engs[static_cast<size_t>(b)].init(s_opts, err));
-        assert(solo_engs[static_cast<size_t>(b)].load_model_from_memory(
-            {std::span<const uint8_t>(gguf_bytes)}, err));
-        assert(solo_engs[static_cast<size_t>(b)].load_dflash2_dir(dir_2tap, err));
-      }
-
       const std::vector<int32_t> sids = {0, 1, 2};
+      const std::vector<int32_t> ref_sids = {3, 4, 5};
       const std::vector<std::vector<int32_t>> prompts = {
           {3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 99, 107},                      // len 14 (crosses window=16 on wave 1/2)
           {5, 14, 23, 32, 41, 50, 59, 68, 77, 86, 95, 104, 113, 122, 131, 140, 149},     // len 17 (already past window=16)
@@ -6186,7 +6180,8 @@ int main() {
         std::vector<int32_t> am_m, am_s;
         assert(multi_eng.select_slot(sids[static_cast<size_t>(b)]));
         assert(multi_eng.forward_trunk(prompts[static_cast<size_t>(b)], 1, am_m, nullptr, err));
-        assert(solo_engs[static_cast<size_t>(b)].forward_trunk(prompts[static_cast<size_t>(b)], 1, am_s, nullptr, err));
+        assert(multi_eng.select_slot(ref_sids[static_cast<size_t>(b)]));
+        assert(multi_eng.forward_trunk(prompts[static_cast<size_t>(b)], 1, am_s, nullptr, err));
         assert(am_m[0] == am_s[0]);
         anchors[static_cast<size_t>(b)] = am_m[0];
         assert(multi_eng.slot_dflash2_synced(sids[static_cast<size_t>(b)]));
@@ -6209,14 +6204,16 @@ int main() {
 
         for (int32_t b = 0; b < B; ++b) {
           const int32_t sid = sids[static_cast<size_t>(b)];
+          const int32_t rsid = ref_sids[static_cast<size_t>(b)];
           base_pos[static_cast<size_t>(b)] = multi_eng.slot_pos(sid);
-          assert(solo_engs[static_cast<size_t>(b)].active_pos() == base_pos[static_cast<size_t>(b)]);
+          assert(multi_eng.slot_pos(rsid) == base_pos[static_cast<size_t>(b)]);
 
           std::vector<int32_t> dm, ds;
           std::vector<std::vector<float>> lgm, lgs;
           assert(multi_eng.select_slot(sid));
           assert(multi_eng.dflash2_draft_block(anchors[static_cast<size_t>(b)], W - 1, dm, &lgm, err));
-          assert(solo_engs[static_cast<size_t>(b)].dflash2_draft_block(
+          assert(multi_eng.select_slot(rsid));
+          assert(multi_eng.dflash2_draft_block(
               anchors[static_cast<size_t>(b)], W - 1, ds, &lgs, err));
           assert(dm == ds);
           for (size_t r = 0; r < lgm.size(); ++r) {
@@ -6235,12 +6232,14 @@ int main() {
 
         for (int32_t b = 0; b < B; ++b) {
           const int32_t sid = sids[static_cast<size_t>(b)];
+          const int32_t rsid = ref_sids[static_cast<size_t>(b)];
           std::span<const int32_t> s_toks(
               flat_tokens.data() + static_cast<size_t>(b * W), static_cast<size_t>(W));
           std::vector<int32_t> solo_am;
           std::vector<std::vector<float>> solo_lg;
-          assert(solo_engs[static_cast<size_t>(b)].verify_mtp_chain(s_toks, solo_am, &solo_lg, err));
-          assert(solo_engs[static_cast<size_t>(b)].rollback_mtp_chain(
+          assert(multi_eng.select_slot(rsid));
+          assert(multi_eng.verify_mtp_chain(s_toks, solo_am, &solo_lg, err));
+          assert(multi_eng.rollback_mtp_chain(
               base_pos[static_cast<size_t>(b)], keep_arr[static_cast<size_t>(b)], W, err));
 
           for (int32_t w = 0; w < W; ++w) {
@@ -6262,12 +6261,14 @@ int main() {
       // Final post-wave-2 draft parity check across all 3 slots (all well past sliding_window=16!)
       for (int32_t b = 0; b < B; ++b) {
         const int32_t sid = sids[static_cast<size_t>(b)];
+        const int32_t rsid = ref_sids[static_cast<size_t>(b)];
         assert(multi_eng.slot_pos(sid) > multi_eng.dflash2_config().sliding_window);
         std::vector<int32_t> dm, ds;
         std::vector<std::vector<float>> lgm, lgs;
         assert(multi_eng.select_slot(sid));
         assert(multi_eng.dflash2_draft_block(anchors[static_cast<size_t>(b)], W - 1, dm, &lgm, err));
-        assert(solo_engs[static_cast<size_t>(b)].dflash2_draft_block(
+        assert(multi_eng.select_slot(rsid));
+        assert(multi_eng.dflash2_draft_block(
             anchors[static_cast<size_t>(b)], W - 1, ds, &lgs, err));
         assert(dm == ds);
         for (size_t r = 0; r < lgm.size(); ++r) {

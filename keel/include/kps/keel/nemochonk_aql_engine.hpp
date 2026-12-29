@@ -4566,50 +4566,6 @@ class NemoChonkAqlEngine {
     add_f32_vec(w.hc_head_read, &dev_hc_head_read_);
     add_f32_vec(w.output_norm, &dev_output_norm_);
     add_matrix(w.output_weight, dev_output_w_);
-    m_dev_output_w_q8_ = {};
-    m_dev_mtp_d2t_va_ = 0;
-    draft_head_shadow_bytes_ = 0u;
-    const bool out_is_bf16 = (w.output_weight.format == VellumQuantFormat::BF16);
-    const bool out_is_q8 = (w.output_weight.format == VellumQuantFormat::Q8_0);
-    if (w.output_weight.data && (out_is_bf16 || out_is_q8) &&
-        (w.blocks.size() > static_cast<size_t>(arch_.n_blocks) || mtp_draft_vocab_active()) &&
-        (w.output_weight.ne[0] % 32u) == 0u) {
-      const bool has_d2t = mtp_draft_vocab_active();
-      const bool need_shadow = out_is_bf16 || (out_is_q8 && has_d2t);
-      if (need_shadow) {
-        const size_t shadow_rows = has_d2t ? mtp_draft_vocab_.size() : static_cast<size_t>(w.output_weight.ne[1]);
-        m_dev_output_w_q8_.kind = MatKind::Q8Soa;
-        m_dev_output_w_q8_.cols = static_cast<int32_t>(w.output_weight.ne[0]);
-        m_dev_output_w_q8_.rows = static_cast<int32_t>(shadow_rows);
-        const size_t nblk = static_cast<size_t>(m_dev_output_w_q8_.cols) / 32u;
-        const size_t sc_stride = align_up(nblk, 16u);
-        m_dev_output_w_q8_.sc_stride = static_cast<int32_t>(sc_stride);
-        const size_t qs_bytes = shadow_rows * nblk * 32u;
-        const size_t sc_off = align_up(qs_bytes, 256u);
-        const size_t sc_bytes = shadow_rows * sc_stride * sizeof(uint16_t);
-        draft_head_shadow_bytes_ = sc_off + sc_bytes;
-        Item q8_it{};
-        q8_it.kind = out_is_q8 ? CopyKind::Q8_0ToQ8Soa : CopyKind::Bf16ToQ8Soa;
-        q8_it.src = w.output_weight.data;
-        q8_it.row_indices = has_d2t ? &mtp_draft_vocab_ : nullptr;
-        q8_it.bytes = sc_off + sc_bytes;
-        q8_it.dst_va = &m_dev_output_w_q8_.va;
-        q8_it.dst_sc_va = &m_dev_output_w_q8_.sc_va;
-        q8_it.sc_off = sc_off;
-        q8_it.n_rows = shadow_rows;
-        q8_it.nblk = nblk;
-        q8_it.sc_row_stride = sc_stride;
-        items.push_back(std::move(q8_it));
-      }
-    }
-    if (mtp_draft_vocab_active()) {
-      Item d2t_it{};
-      d2t_it.kind = CopyKind::Raw;
-      d2t_it.src = reinterpret_cast<const uint8_t*>(mtp_draft_vocab_.data());
-      d2t_it.bytes = mtp_draft_vocab_.size() * sizeof(int32_t);
-      d2t_it.dst_va = &m_dev_mtp_d2t_va_;
-      items.push_back(std::move(d2t_it));
-    }
     dev_output_w_q8_ = {};
     dev_mtp_d2t_va_ = 0;
     draft_head_shadow_bytes_ = 0u;
@@ -13590,7 +13546,7 @@ class NemoChonkAqlEngine {
     return nullptr;
   }
 
-  static constexpr int32_t kMetalSlMaxM = 16;
+  static constexpr int32_t kMetalSlMaxM = 32;
 
   bool init_lm_head_shortlist_metal(std::string& err) {
     m_sl_ready_ = false;
@@ -14677,17 +14633,20 @@ class NemoChonkAqlEngine {
                                1u, 1u, 128u, 1u, 1u, true, err,
                                mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
       }
-      if (m_rows <= 16) {
+      if (m_rows <= 32) {
         if (!legacy_amx && mk_.q8_wmma_1sg_n16_m16 != nullptr) {
           const bool use_4sg = ((N >= 256 || K >= 1536) && N <= 16384 && K >= 512 && mk_.q8_wmma_4sg_n16_m16 != nullptr);
           const auto* ki = use_4sg ? mk_.q8_wmma_4sg_n16_m16 : mk_.q8_wmma_1sg_n16_m16;
           return burst.push_args(*ki, static_cast<uint32_t>((N + 15) / 16),
-                                 1u, 1u, use_4sg ? 128u : 32u, 1u, 1u, true, err,
+                                 static_cast<uint32_t>((m_rows + 15) / 16), 1u,
+                                 use_4sg ? 128u : 32u, 1u, 1u, true, err,
                                  mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
         }
-        return burst.push_args(*mk_.q8_wmma16_amx, static_cast<uint32_t>((N + 63) / 64),
-                               1u, 1u, 128u, 1u, 1u, true, err,
-                               mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
+        if (m_rows <= 16) {
+          return burst.push_args(*mk_.q8_wmma16_amx, static_cast<uint32_t>((N + 63) / 64),
+                                 1u, 1u, 128u, 1u, 1u, true, err,
+                                 mat.va, mat.sc_va, mat.sc_stride, x_qs_va, x_qd_va, y_va, m_rows, N, K, add_res);
+        }
       }
       if (!legacy_amx && mk_.q8_wmma64_persist != nullptr) {
         return burst.push_args(*mk_.q8_wmma64_persist, static_cast<uint32_t>((N + 63) / 64),
@@ -14705,7 +14664,7 @@ class NemoChonkAqlEngine {
                              static_cast<uint32_t>((m_rows + 7) / 8), 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
     }
-    if (wf == 2 && (K & 7) == 0 && N <= 512 && mk_.bf16_gemv_1row_m16 != nullptr && m_rows <= 16) {
+    if (wf == 2 && (K & 7) == 0 && N <= 512 && mk_.bf16_gemv_1row_m16 != nullptr && m_rows <= 31) {
       return burst.push_args(*mk_.bf16_gemv_1row_m16, static_cast<uint32_t>(N),
                              static_cast<uint32_t>((m_rows + 7) / 8), 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
@@ -14736,7 +14695,7 @@ class NemoChonkAqlEngine {
       return (v != nullptr && v[0] == '1');
     }();
     const bool use_amx_m8 = (m_rows >= 2 && m_rows <= 8 && !legacy_amx && mk_.q8_multi_proj_1sg_m8 != nullptr);
-    const bool use_amx_m16 = (m_rows >= 9 && m_rows <= 16 && !legacy_amx && mk_.q8_multi_proj_1sg_m16 != nullptr);
+    const bool use_amx_m16 = (m_rows >= 9 && m_rows <= 32 && !legacy_amx && mk_.q8_multi_proj_1sg_m16 != nullptr);
     const bool use_amx_multi = use_amx_m8 || use_amx_m16;
     if ((m_rows > 4 && !use_amx_multi) || n_mats <= 1) return true;
     const int32_t align_mask = use_amx_multi ? 15 : 1;
@@ -14770,8 +14729,9 @@ class NemoChonkAqlEngine {
     const uint32_t gx = use_amx_multi
                             ? static_cast<uint32_t>((total_n + 15) / 16)
                             : static_cast<uint32_t>((total_n + 7) / 8);
+    const uint32_t gy = use_amx_m16 ? static_cast<uint32_t>((m_rows + 15) / 16) : 1u;
     const uint32_t bx = (use_amx_multi && !use_4sg_multi) ? 32u : 128u;
-    if (!burst.push_args(*ki, gx, 1u, 1u, bx, 1u, 1u, true, err,
+    if (!burst.push_args(*ki, gx, gy, 1u, bx, 1u, 1u, true, err,
                          g_va(0), g_sc(0), g_y(0), g_n(0),
                          g_va(1), g_sc(1), g_y(1), g_n(1),
                          g_va(2), g_sc(2), g_y(2), g_n(2),
@@ -14781,7 +14741,7 @@ class NemoChonkAqlEngine {
                          q8_m[0]->sc_stride, x_qs_va, x_qd_va, m_rows, q8_m[0]->cols)) {
       return false;
     }
-    if (n_ot == 2 && m_rows <= 16 && mk_.bf16_multi2_m16 != nullptr &&
+    if (n_ot == 2 && m_rows <= 31 && mk_.bf16_multi2_m16 != nullptr &&
         ot_m[0]->kind == MatKind::BF16 && ot_m[1]->kind == MatKind::BF16 &&
         ot_m[0]->cols == ot_m[1]->cols && (ot_m[0]->cols & 7) == 0 &&
         ot_m[0]->rows + ot_m[1]->rows <= 1024) {
@@ -14849,12 +14809,19 @@ class NemoChonkAqlEngine {
         return false;
       }
     } else {
-      const auto* sc2b = (n_logit_rows <= 8) ? mk_.sl_2b_score_m8 : mk_.sl_2b_score_m16;
-      if (!burst.push_args(*sc2b, static_cast<uint32_t>((V + 15) / 16), 1u, 1u,
-                           32u, 1u, 1u, true, err,
-                           p0_va, p1_va, rs_va, m_sl_layout_.words_per_row,
-                           x16_va, sc_scores_va, n_logit_rows, V) ||
-          !burst.push_args(*mk_.sl_topk_radix, static_cast<uint32_t>(n_logit_rows), 1u, 1u,
+      for (int32_t row0 = 0; row0 < n_logit_rows; row0 += 16) {
+        const int32_t m_chunk = std::min<int32_t>(16, n_logit_rows - row0);
+        const auto* sc2b = (m_chunk <= 8) ? mk_.sl_2b_score_m8 : mk_.sl_2b_score_m16;
+        const uint64_t x16_c = x16_va + static_cast<size_t>(row0) * static_cast<size_t>(D) * sizeof(uint16_t);
+        const uint64_t sc_c = sc_scores_va + static_cast<size_t>(row0) * static_cast<size_t>(V) * sizeof(float);
+        if (!burst.push_args(*sc2b, static_cast<uint32_t>((V + 15) / 16), 1u, 1u,
+                             32u, 1u, 1u, true, err,
+                             p0_va, p1_va, rs_va, m_sl_layout_.words_per_row,
+                             x16_c, sc_c, m_chunk, V)) {
+          return false;
+        }
+      }
+      if (!burst.push_args(*mk_.sl_topk_radix, static_cast<uint32_t>(n_logit_rows), 1u, 1u,
                            256u, 1u, 1u, true, err,
                            sc_scores_va, uint64_t{0}, force_ids_va, uint64_t{0}, n_force,
                            out_ids_va, out_cnt_va, out_mrg_va,

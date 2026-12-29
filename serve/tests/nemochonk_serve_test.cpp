@@ -660,11 +660,14 @@ int main() {
     greedy.temperature = 0.0;
     greedy.max_tokens = 18;
 
+    // Single engine reused across baseline, SAM-only, and DFlash-2 phases so Catalyst-AQL
+    // (/dev/kfd single-VM-per-PID) runs the entire scheduler test live on GPU.
+    kps::keel::NemoChonkAqlEngine shared_eng;
+    load(shared_eng, ms_init);
+
     // 1) Monolithic C=1 greedy baseline for the 3 prompts (no DFlash-2, no SAM)
     std::vector<std::string> mono_texts(3);
     {
-      kps::keel::NemoChonkAqlEngine ref_eng;
-      load(ref_eng, ms_init);
       CliOptions ref_opts{};
       ref_opts.ctx = ms_init.max_ctx;
       ref_opts.max_batch = ms_init.max_batch;
@@ -674,7 +677,7 @@ int main() {
       ref_opts.ngram_map_k = false;
       ref_opts.mtp_depth = 0;
       ref_opts.max_active_decode = 1;
-      NanoScheduler ref_sched(ref_eng, tok, ref_opts);
+      NanoScheduler ref_sched(shared_eng, tok, ref_opts);
       for (size_t i = 0; i < 3; ++i) {
         const auto req = ref_sched.submit(df_prompts[i], greedy, {});
         std::unique_lock<std::mutex> lk(req->mu);
@@ -683,6 +686,90 @@ int main() {
         mono_texts[i] = req->final_reasoning + req->final_content;
       }
     }
+    for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
+
+    // 1b) Run C=3 concurrent greedy requests with SAM only (no DFlash-2 loaded yet):
+    //     Construct a prompt whose 8-token suffix [tail7, first_tok] already appeared earlier
+    //     followed by [5, 6, 7, 8], guaranteeing cold_min_match=8 SAM hits on all 3 concurrent slots!
+    {
+      const std::vector<int32_t> tail7 = {14, 23, 32, 41, 50, 5, 19};
+      auto make_sam_prompt = [&](int32_t guess_tok) {
+        std::vector<int32_t> p = tail7;
+        p.push_back(guess_tok);
+        p.insert(p.end(), {5, 6, 7, 8});
+        for (int k = 0; k < 16; ++k) p.push_back(static_cast<int32_t>((k * 7 + 3) % 60));
+        p.insert(p.end(), tail7.begin(), tail7.end());
+        return p;
+      };
+      std::vector<int32_t> sam_p;
+      {
+        std::string perr;
+        int32_t guess = 0;
+        bool fixed = false;
+        for (int it = 0; it < 16; ++it) {
+          shared_eng.reset_slot(0);
+          shared_eng.select_slot(0);
+          sam_p = make_sam_prompt(guess);
+          int32_t first_tok = -1;
+          assert(shared_eng.prefill(sam_p, first_tok, nullptr, /*warm_mtp=*/false, perr));
+          if (first_tok == guess) {
+            fixed = true;
+            break;
+          }
+          guess = first_tok;
+        }
+        assert(fixed);
+        shared_eng.reset_slot(0);
+      }
+      SamplingParams sam_sp = greedy;
+      sam_sp.max_tokens = 18;
+      std::string sam_ref_text;
+      {
+        CliOptions ref_opts{};
+        ref_opts.ctx = ms_init.max_ctx;
+        ref_opts.max_batch = ms_init.max_batch;
+        ref_opts.min_free_ram_mib = 0;
+        ref_opts.sam_enabled = false;
+        ref_opts.ink_prompt_reuse = false;
+        ref_opts.ngram_map_k = false;
+        ref_opts.mtp_depth = 0;
+        ref_opts.max_active_decode = 1;
+        NanoScheduler ref_sched(shared_eng, tok, ref_opts);
+        const auto req = ref_sched.submit(sam_p, sam_sp, {});
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&] { return req->done || req->failed; });
+        assert(!req->failed && req->generated_tokens == 18);
+        sam_ref_text = req->final_reasoning + req->final_content;
+      }
+      for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
+      CliOptions sam_opts{};
+      sam_opts.ctx = ms_init.max_ctx;
+      sam_opts.max_batch = ms_init.max_batch;
+      sam_opts.min_free_ram_mib = 0;
+      sam_opts.sam_enabled = true;
+      sam_opts.ink_prompt_reuse = false;
+      sam_opts.ngram_map_k = false;
+      sam_opts.mtp_depth = 0;
+      sam_opts.max_active_decode = 4;
+      NanoScheduler sam_sched(shared_eng, tok, sam_opts);
+      std::vector<std::shared_ptr<NanoRequest>> sreqs;
+      const char* owners[3] = {"sam-a", "sam-b", "sam-c"};
+      for (size_t i = 0; i < 3; ++i) {
+        auto sp_i = sam_sp;
+        sp_i.scope_key = owners[i];
+        sreqs.push_back(sam_sched.submit(sam_p, sp_i, {}));
+      }
+      uint64_t sam_tot_prop = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        std::unique_lock<std::mutex> lk(sreqs[i]->mu);
+        sreqs[i]->cv.wait(lk, [&] { return sreqs[i]->done || sreqs[i]->failed; });
+        assert(!sreqs[i]->failed && sreqs[i]->generated_tokens == 18);
+        assert((sreqs[i]->final_reasoning + sreqs[i]->final_content) == sam_ref_text);
+        sam_tot_prop += sreqs[i]->reuse_proposed;
+      }
+      assert(sam_tot_prop > 0);
+    }
+    for (int32_t sid = 0; sid < ms_init.max_slots; ++sid) shared_eng.reset_slot(sid);
 
     // 2) Build a tiny synthetic 1-layer DFlash-2 dir matching tiny_gguf (D=128, V=64, block_size=6, window=16)
     const std::filesystem::path df_dir =
@@ -767,10 +854,8 @@ int main() {
 
     // 3) Run C=3 concurrent greedy requests with --dflash-draft + --dflash-max-batch 4 + --dflash-batch-block 5
     {
-      kps::keel::NemoChonkAqlEngine df_eng;
-      load(df_eng, ms_init);
       std::string err;
-      assert(df_eng.load_dflash2_dir(df_dir, err));
+      assert(shared_eng.load_dflash2_dir(df_dir, err));
 
       CliOptions df_opts{};
       df_opts.ctx = ms_init.max_ctx;
@@ -783,7 +868,7 @@ int main() {
       df_opts.dflash_batch_block = 5;
       df_opts.sam_enabled = true;
       df_opts.max_active_decode = 4;
-      NanoScheduler df_sched(df_eng, tok, df_opts);
+      NanoScheduler df_sched(shared_eng, tok, df_opts);
 
       std::vector<std::shared_ptr<NanoRequest>> reqs;
       for (size_t i = 0; i < 3; ++i) {
@@ -799,8 +884,8 @@ int main() {
       }
       assert(tot_prop > 0);
       for (int32_t sid = 0; sid < 3; ++sid) {
-        assert(df_eng.slot_dflash2_synced(sid));
-        assert(df_eng.slot_dflash2_ctx_pos(sid) == df_eng.slot_pos(sid));
+        assert(shared_eng.slot_dflash2_synced(sid));
+        assert(shared_eng.slot_dflash2_ctx_pos(sid) == shared_eng.slot_pos(sid));
       }
 
       // 4) Run C=3 concurrent SAMPLED requests (temperature=0.8, min_p=0.05) with batched DFlash-2
@@ -828,92 +913,6 @@ int main() {
         samp_prop += sreqs[i]->draft_proposed;
       }
       assert(samp_prop > 0);
-    }
-
-    // 5) Run C=3 concurrent greedy requests with SAM only (no DFlash-2):
-    //    Construct a prompt whose 8-token suffix [tail7, first_tok] already appeared earlier
-    //    followed by [5, 6, 7, 8], guaranteeing cold_min_match=8 SAM hits on all 3 concurrent slots!
-    {
-      const std::vector<int32_t> tail7 = {14, 23, 32, 41, 50, 5, 19};
-      auto make_sam_prompt = [&](int32_t guess_tok) {
-        std::vector<int32_t> p = tail7;
-        p.push_back(guess_tok);
-        p.insert(p.end(), {5, 6, 7, 8});
-        for (int k = 0; k < 16; ++k) p.push_back(static_cast<int32_t>((k * 7 + 3) % 60));
-        p.insert(p.end(), tail7.begin(), tail7.end());
-        return p;
-      };
-      std::vector<int32_t> sam_p;
-      {
-        kps::keel::NemoChonkAqlEngine probe_eng;
-        load(probe_eng, ms_init);
-        std::string perr;
-        int32_t guess = 0;
-        bool fixed = false;
-        for (int it = 0; it < 16; ++it) {
-          probe_eng.reset_slot(0);
-          probe_eng.select_slot(0);
-          sam_p = make_sam_prompt(guess);
-          int32_t first_tok = -1;
-          assert(probe_eng.prefill(sam_p, first_tok, nullptr, /*warm_mtp=*/false, perr));
-          if (first_tok == guess) {
-            fixed = true;
-            break;
-          }
-          guess = first_tok;
-        }
-        assert(fixed);
-      }
-      SamplingParams sam_sp = greedy;
-      sam_sp.max_tokens = 18;
-      std::string sam_ref_text;
-      {
-        kps::keel::NemoChonkAqlEngine ref_eng;
-        load(ref_eng, ms_init);
-        CliOptions ref_opts{};
-        ref_opts.ctx = ms_init.max_ctx;
-        ref_opts.max_batch = ms_init.max_batch;
-        ref_opts.min_free_ram_mib = 0;
-        ref_opts.sam_enabled = false;
-        ref_opts.ink_prompt_reuse = false;
-        ref_opts.ngram_map_k = false;
-        ref_opts.mtp_depth = 0;
-        ref_opts.max_active_decode = 1;
-        NanoScheduler ref_sched(ref_eng, tok, ref_opts);
-        const auto req = ref_sched.submit(sam_p, sam_sp, {});
-        std::unique_lock<std::mutex> lk(req->mu);
-        req->cv.wait(lk, [&] { return req->done || req->failed; });
-        assert(!req->failed && req->generated_tokens == 18);
-        sam_ref_text = req->final_reasoning + req->final_content;
-      }
-      kps::keel::NemoChonkAqlEngine sam_eng;
-      load(sam_eng, ms_init);
-      CliOptions sam_opts{};
-      sam_opts.ctx = ms_init.max_ctx;
-      sam_opts.max_batch = ms_init.max_batch;
-      sam_opts.min_free_ram_mib = 0;
-      sam_opts.sam_enabled = true;
-      sam_opts.ink_prompt_reuse = false;
-      sam_opts.ngram_map_k = false;
-      sam_opts.mtp_depth = 0;
-      sam_opts.max_active_decode = 4;
-      NanoScheduler sam_sched(sam_eng, tok, sam_opts);
-      std::vector<std::shared_ptr<NanoRequest>> sreqs;
-      const char* owners[3] = {"sam-a", "sam-b", "sam-c"};
-      for (size_t i = 0; i < 3; ++i) {
-        auto sp_i = sam_sp;
-        sp_i.scope_key = owners[i];
-        sreqs.push_back(sam_sched.submit(sam_p, sp_i, {}));
-      }
-      uint64_t sam_tot_prop = 0;
-      for (size_t i = 0; i < 3; ++i) {
-        std::unique_lock<std::mutex> lk(sreqs[i]->mu);
-        sreqs[i]->cv.wait(lk, [&] { return sreqs[i]->done || sreqs[i]->failed; });
-        assert(!sreqs[i]->failed && sreqs[i]->generated_tokens == 18);
-        assert((sreqs[i]->final_reasoning + sreqs[i]->final_content) == sam_ref_text);
-        sam_tot_prop += sreqs[i]->reuse_proposed;
-      }
-      assert(sam_tot_prop > 0);
     }
 
     std::error_code ec;

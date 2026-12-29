@@ -117,7 +117,7 @@ struct CliOptions {
   std::string dflash_draft_dir;
   int32_t dflash_block_size{0};  // 0 = config.json block_size; 2..16 explicit override
   bool dflash_block_auto{false};
-  int32_t dflash_max_batch{4};   // max concurrent slots for batched DFlash-2 (0 = single-slot only)
+  int32_t dflash_max_batch{0};   // max concurrent slots for batched DFlash-2 (0 = single-slot only)
   int32_t dflash_batch_block{5}; // verify block size W for multi-slot DFlash-2 (2..8, default 5 = 4 drafts/slot)
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
@@ -176,7 +176,7 @@ void print_usage(const char* argv0) {
       << "  --mtp-draft-vocab <path|off> Optional hot-vocab d2t LUT (.safetensors I32[V_d] or raw u32/i32[V_d], V_d % 128 == 0)\n"
       << "  --dflash-draft <dir|off>  Optional 5-layer pure-SWA DFlash-2 drafter dir (config.json + model.safetensors)\n"
       << "  --dflash-block <auto|2..16> Optional DFlash-2 draft block size override or adaptive mode (default: 0 = config.json block_size)\n"
-      << "  --dflash-max-batch <0..64>  Max concurrent slots for batched DFlash-2 (default: 4; 0 = single-slot only)\n"
+      << "  --dflash-max-batch <0..64>  Max concurrent slots for batched DFlash-2 (default: 0 = single-slot only)\n"
       << "  --dflash-batch-block <2..8> Verify block size W for multi-slot DFlash-2 (default: 5 = 4 drafts/slot)\n"
       << "  --mtp-conf-stop <0..1>    Solo MTP confidence early-stop threshold after depth>=1 (default: 0.0 off)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
