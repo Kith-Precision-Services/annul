@@ -3861,18 +3861,25 @@ class NanoScheduler {
         } else {
           const int32_t lr = (is_last && slice_finishes_chunk) ? 1 : 0;
           const auto* vptr = (c_vview.n_rows > 0) ? &c_vview : nullptr;
+          const int32_t df_win = engine_.has_dflash2() ? engine_.dflash2_config().sliding_window : 0;
+          const bool skip_df =
+              (df_win > 0) &&
+              (s.prefill_off + static_cast<size_t>(chunk) + static_cast<size_t>(df_win) <=
+               s.req->prompt_tokens.size());
           ok = engine_.forward_trunk_layer_group(
               cspan, b_begin, b_end, lr, am,
               (is_last && slice_finishes_chunk) ? &logits : nullptr,
               need_mtp_h ? &all_h : nullptr,
-              gerr, vptr, /*use_prefill_streams=*/use_layer_groups);
+              gerr, vptr, /*use_prefill_streams=*/use_layer_groups,
+              /*skip_dflash2_commit=*/skip_df);
           if (!ok && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
             gerr.clear();
             ok = engine_.forward_trunk_layer_group(
                 cspan, b_begin, b_end, lr, am,
                 (is_last && slice_finishes_chunk) ? &logits : nullptr,
                 need_mtp_h ? &all_h : nullptr,
-                gerr, vptr, /*use_prefill_streams=*/use_layer_groups);
+                gerr, vptr, /*use_prefill_streams=*/use_layer_groups,
+                /*skip_dflash2_commit=*/skip_df);
           }
           if (ok && is_last && slice_finishes_chunk) {
             first_tok = am.empty() ? 0 : am[0];

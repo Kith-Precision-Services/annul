@@ -662,13 +662,16 @@ class NemoChonkAqlEngine {
   [[nodiscard]] size_t slot_prefill_streams_bytes(int32_t slot) const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (slot < 0 || static_cast<size_t>(slot) >= slots_.size()) return 0;
-    return slots_[static_cast<size_t>(slot)].prefill_streams_buf.size;
+    const auto& s = slots_[static_cast<size_t>(slot)];
+    return s.prefill_streams_buf.size + s.prefill_df_taps_buf.size;
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (slot < 0 || static_cast<size_t>(slot) >= mslots_.size()) return 0;
-    return mslots_[static_cast<size_t>(slot)].prefill_streams_buf.size;
+    const auto& s = mslots_[static_cast<size_t>(slot)];
+    return s.prefill_streams_buf.size + s.prefill_df_taps_buf.size;
 #else
     if (slot < 0 || static_cast<size_t>(slot) >= host_slots_.size()) return 0;
-    return host_slots_[static_cast<size_t>(slot)].prefill_streams.capacity() * sizeof(float);
+    const auto& s = host_slots_[static_cast<size_t>(slot)];
+    return (s.prefill_streams.capacity() + s.prefill_df_taps.capacity()) * sizeof(float);
 #endif
   }
   [[nodiscard]] size_t total_prefill_streams_bytes() const noexcept {
@@ -680,15 +683,22 @@ class NemoChonkAqlEngine {
     if (slot < 0 || slot >= max_slots()) return;
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (static_cast<size_t>(slot) >= slots_.size()) return;
-    if (kfd_) kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_streams_buf);
+    if (kfd_) {
+      kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_streams_buf);
+      kfd_->free_buffer(slots_[static_cast<size_t>(slot)].prefill_df_taps_buf);
+    }
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     if (static_cast<size_t>(slot) >= mslots_.size()) return;
     metal_dev_.free_shared(mslots_[static_cast<size_t>(slot)].prefill_streams_buf);
+    metal_dev_.free_shared(mslots_[static_cast<size_t>(slot)].prefill_df_taps_buf);
 #else
     if (static_cast<size_t>(slot) >= host_slots_.size()) return;
     auto& ps = host_slots_[static_cast<size_t>(slot)].prefill_streams;
     ps.clear();
     ps.shrink_to_fit();
+    auto& dt = host_slots_[static_cast<size_t>(slot)].prefill_df_taps;
+    dt.clear();
+    dt.shrink_to_fit();
 #endif
   }
   // Save a lightweight host-RAM GDP state checkpoint at the slot's current pos so
@@ -1082,6 +1092,7 @@ class NemoChonkAqlEngine {
       for (auto& sl : slots_) {
         invalidate_slot_baked_plans(sl, /*free_ka=*/true);
         kfd_->free_buffer(sl.prefill_streams_buf);
+        kfd_->free_buffer(sl.prefill_df_taps_buf);
         kfd_->free_buffer(sl.gdp_ssm_buf);
         kfd_->free_buffer(sl.gdp_conv_buf);
         sl.dsa_idx_bands.shutdown();
@@ -1151,6 +1162,7 @@ class NemoChonkAqlEngine {
     m_weight_slabs_.clear();
     for (auto& sl : mslots_) {
       metal_dev_.free_shared(sl.prefill_streams_buf);
+      metal_dev_.free_shared(sl.prefill_df_taps_buf);
       metal_dev_.free_shared(sl.gdp_ssm_buf);
       metal_dev_.free_shared(sl.gdp_conv_buf);
       for (auto& ch : sl.kv_chunks) metal_dev_.free_shared(ch);
@@ -1306,7 +1318,8 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_all_h,
       std::string& err,
       const VisionScatterView* vis_scatter = nullptr,
-      bool use_prefill_streams = true) {
+      bool use_prefill_streams = true,
+      bool skip_dflash2_commit = false) {
     if (!model_loaded_) {
       err = "NemoChonk model not loaded";
       return false;
@@ -1337,7 +1350,7 @@ class NemoChonkAqlEngine {
         tokens, eff_begin, eff_end, use_prefill_streams, n_logit_rows, out_argmax,
         (eff_end == arch_.n_blocks) ? out_last_logits : nullptr,
         (eff_end == arch_.n_blocks) ? out_all_h : nullptr,
-        err, vis_scatter);
+        err, vis_scatter, skip_dflash2_commit);
   }
 
   // Run M tokens through the 40-block trunk starting at cur_pos_, updating KV & GDP state.
@@ -1563,6 +1576,7 @@ class NemoChonkAqlEngine {
       invalidate_slot_baked_plans(sl);
       kfd_->free_buffer(sl.df_ctx_k_buf);
       kfd_->free_buffer(sl.df_ctx_v_buf);
+      kfd_->free_buffer(sl.prefill_df_taps_buf);
       sl.df_ctx_pos = 0;
       sl.df_synced = (sl.cur_pos == 0);
       sl.df_pending_taps = 0;
@@ -1578,6 +1592,7 @@ class NemoChonkAqlEngine {
     for (auto& sl : mslots_) {
       metal_dev_.free_shared(sl.df_ctx_k_buf);
       metal_dev_.free_shared(sl.df_ctx_v_buf);
+      metal_dev_.free_shared(sl.prefill_df_taps_buf);
       sl.df_ctx_pos = 0;
       sl.df_synced = (sl.cur_pos == 0);
       sl.df_pending_taps = 0;
@@ -1588,6 +1603,8 @@ class NemoChonkAqlEngine {
       sl.df_ctx_pos = 0;
       sl.df_synced = (sl.cur_pos == 0);
       sl.df_pending_taps = 0;
+      sl.prefill_df_taps.clear();
+      sl.prefill_df_taps.shrink_to_fit();
       const size_t kv_elems = static_cast<size_t>(ring_cap) *
                               static_cast<size_t>(dcfg.n_kv_heads) *
                               static_cast<size_t>(dcfg.head_dim);
@@ -3175,6 +3192,23 @@ class NemoChonkAqlEngine {
     DevMatrix mlp_gu{}, mlp_down{};
   };
 
+  struct PrefillDfTapsLayout {
+    size_t tap_f32_off = 0;
+    size_t tap_bf16_off = 0;
+    size_t total_bytes = 0;
+  };
+
+  [[nodiscard]] PrefillDfTapsLayout compute_prefill_df_taps_layout() const noexcept {
+    PrefillDfTapsLayout lay{};
+    const size_t mb = static_cast<size_t>(std::max<int32_t>(opts_.max_batch, kMaxVerifyW));
+    const size_t K_taps = std::max<size_t>(1u, df_cfg_.target_layer_ids.size());
+    const size_t D = static_cast<size_t>(df_cfg_.dim);
+    lay.tap_f32_off = 0;
+    lay.tap_bf16_off = align_up(mb * K_taps * D * sizeof(float), 256u);
+    lay.total_bytes = align_up(lay.tap_bf16_off + mb * K_taps * D * sizeof(uint16_t), 4096u);
+    return lay;
+  }
+
   struct DFlash2ScratchLayout {
     size_t tap_f32_off = 0;
     size_t tap_bf16_off = 0;
@@ -4623,6 +4657,7 @@ class NemoChonkAqlEngine {
     catalyst::KvBands dsa_kv_f16_bands{};
     catalyst::KvBands dsa_idx_bands{};
     catalyst::KfdBuffer prefill_streams_buf{};
+    catalyst::KfdBuffer prefill_df_taps_buf{};
     size_t dsa_backed_pages = 0;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
@@ -5957,12 +5992,14 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_impl(
         tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
         std::span<const int32_t>{}, nullptr, false, err, vis_scatter,
         /*multi_verify_w=*/1, nullptr, nullptr,
-        block_begin, block_end, use_prefill_streams);
+        block_begin, block_end, use_prefill_streams,
+        nullptr, nullptr, /*defer_dflash2_commit=*/false, skip_dflash2_commit);
   }
 
   bool forward_slots_aql(
@@ -6737,6 +6774,14 @@ class NemoChonkAqlEngine {
     bool final_head_preloaded = false;
     const int32_t n_final =
         (out_all_h || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
+    uint64_t tap_dst_f32_va = df_scratch_buf_.va + df_sc_.tap_f32_off;
+    uint64_t tap_dst_bf16_va = df_scratch_buf_.va + df_sc_.tap_bf16_off;
+    if (capture_df_taps && use_prefill_streams) {
+      PrefillDfTapsLayout pt_lay{};
+      if (!ensure_slot_prefill_df_taps_aql(sl, pt_lay, err)) return false;
+      tap_dst_f32_va = sl.prefill_df_taps_buf.va + pt_lay.tap_f32_off;
+      tap_dst_bf16_va = sl.prefill_df_taps_buf.va + pt_lay.tap_bf16_off;
+    }
     auto emit_df_scatter_tap = [&](int32_t blk_idx) -> bool {
       if (!capture_df_taps || blk_idx < 0 ||
           static_cast<size_t>(blk_idx) >= df_tap_slot_for_block_.size()) {
@@ -6748,8 +6793,8 @@ class NemoChonkAqlEngine {
                   static_cast<uint32_t>(M), 1, 256, 1, 1,
                   [&](catalyst::KernargPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.norm1_f32_off), err) &&
-                           kp.push_ptr(df_scratch_buf_.va + df_sc_.tap_f32_off, err) &&
-                           kp.push_ptr(df_scratch_buf_.va + df_sc_.tap_bf16_off, err) &&
+                           kp.push_ptr(tap_dst_f32_va, err) &&
+                           kp.push_ptr(tap_dst_bf16_va, err) &&
                            kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(static_cast<int32_t>(df_cfg_.target_layer_ids.size()), err) &&
                            kp.push<int32_t>(tap_idx, err);
@@ -8363,11 +8408,17 @@ class NemoChonkAqlEngine {
       sl.cur_pos += M;
       if (dflash2_loaded_) {
         if (skip_dflash2_commit) {
-          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = pos0 + M;
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = sl.cur_pos;
+          else sl.df_synced = false;
+          sl.df_pending_taps = 0;
         } else if (defer_dflash2_commit) {
           if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
         } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
-          if (!commit_dflash2_taps_aql(active_slot_, M, err)) return false;
+          if (!commit_dflash2_taps_aql(active_slot_, M, err, /*from_prefill_taps=*/use_prefill_streams)) {
+            return false;
+          }
+        } else {
+          sl.df_synced = false;
         }
       }
     } else {
@@ -11465,7 +11516,17 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  bool commit_dflash2_taps_aql(int32_t slot_id, int32_t n_commit, std::string& err) {
+  bool ensure_slot_prefill_df_taps_aql(SlotState& sl, PrefillDfTapsLayout& out_lay, std::string& err) {
+    out_lay = compute_prefill_df_taps_layout();
+    if (sl.prefill_df_taps_buf.size >= out_lay.total_bytes && sl.prefill_df_taps_buf.cpu_ptr) {
+      return true;
+    }
+    kfd_->free_buffer(sl.prefill_df_taps_buf);
+    return kfd_->alloc_coherent_uma(out_lay.total_bytes, 2ull << 20, sl.prefill_df_taps_buf, err);
+  }
+
+  bool commit_dflash2_taps_aql(
+      int32_t slot_id, int32_t n_commit, std::string& err, bool from_prefill_taps = false) {
     if (!dflash2_loaded_ || n_commit <= 0) return true;
     auto& sl = slots_[static_cast<size_t>(slot_id)];
     if (!ensure_dflash2_slot_backed_aql(sl, err)) return false;
@@ -11480,6 +11541,15 @@ class NemoChonkAqlEngine {
     const int32_t pos0 = sl.df_ctx_pos + skip_rows;
     const size_t tap_skip_elems = static_cast<size_t>(skip_rows) * static_cast<size_t>(concat_dim);
     auto df_va = [&](size_t off) -> uint64_t { return df_scratch_buf_.va + off; };
+    const PrefillDfTapsLayout pt_lay = compute_prefill_df_taps_layout();
+    const uint64_t src_tap_f32_base =
+        (from_prefill_taps && sl.prefill_df_taps_buf.va != 0)
+            ? (sl.prefill_df_taps_buf.va + pt_lay.tap_f32_off)
+            : df_va(df_sc_.tap_f32_off);
+    const uint64_t src_tap_bf16_base =
+        (from_prefill_taps && sl.prefill_df_taps_buf.va != 0)
+            ? (sl.prefill_df_taps_buf.va + pt_lay.tap_bf16_off)
+            : df_va(df_sc_.tap_bf16_off);
 
     uint8_t* ka_host = kernarg_buf_.cpu_bytes();
     const uint64_t ka_va = kernarg_buf_.va;
@@ -11527,8 +11597,8 @@ class NemoChonkAqlEngine {
       return emit_linear_aql(emit_impl, mat, x_f32, 0ull, 0ull, x_bf16, y_va, m_rows, add_r, bar, err);
     };
 
-    if (!emit_lin(df_fc_, df_va(df_sc_.tap_f32_off + tap_skip_elems * sizeof(float)),
-                  df_va(df_sc_.tap_bf16_off + tap_skip_elems * sizeof(uint16_t)),
+    if (!emit_lin(df_fc_, src_tap_f32_base + tap_skip_elems * sizeof(float),
+                  src_tap_bf16_base + tap_skip_elems * sizeof(uint16_t),
                   df_va(df_sc_.ctx_proj_off), eff_commit, 0) ||
         !emit_impl(k_.rms_norm, static_cast<uint32_t>(eff_commit), 1, 1, 256, 1, 1, true,
                    [&](catalyst::KernargPacker& kp) {
@@ -12532,6 +12602,7 @@ class NemoChonkAqlEngine {
     catalyst_metal::MetalUmaAlloc chunk_ptrs_buf{};
     catalyst_metal::MetalUmaAlloc chunk_f16_ptrs_buf{};
     catalyst_metal::MetalUmaAlloc prefill_streams_buf{};
+    catalyst_metal::MetalUmaAlloc prefill_df_taps_buf{};
     catalyst_metal::MetalUmaAlloc df_ctx_k_buf{};
     catalyst_metal::MetalUmaAlloc df_ctx_v_buf{};
     std::vector<catalyst_metal::MetalUmaAlloc> kv_chunks;
@@ -12883,11 +12954,13 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_metal_impl(
         tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h,
         std::span<const int32_t>{}, nullptr, false, err, vis_scatter,
-        block_begin, block_end, use_prefill_streams);
+        block_begin, block_end, use_prefill_streams,
+        nullptr, nullptr, /*defer_dflash2_commit=*/false, skip_dflash2_commit);
   }
 
  public:
@@ -13560,6 +13633,14 @@ class NemoChonkAqlEngine {
         !df_tap_slot_for_block_.empty() && mk_.df2_scatter_tap != nullptr && m_df_scratch_buf_.gpu_addr != 0;
     const int32_t n_final =
         (out_all_h || tree_mode || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
+    uint64_t m_tap_dst_f32_va = m_df_scratch_buf_.gpu_addr + m_df_sc_.tap_f32_off;
+    uint64_t m_tap_dst_bf16_va = m_df_scratch_buf_.gpu_addr + m_df_sc_.tap_bf16_off;
+    if (capture_df_taps && use_prefill_streams) {
+      PrefillDfTapsLayout pt_lay{};
+      if (!ensure_slot_prefill_df_taps_metal(sl, pt_lay, err)) return false;
+      m_tap_dst_f32_va = sl.prefill_df_taps_buf.gpu_addr + pt_lay.tap_f32_off;
+      m_tap_dst_bf16_va = sl.prefill_df_taps_buf.gpu_addr + pt_lay.tap_bf16_off;
+    }
     auto emit_df_scatter_tap_metal = [&](int32_t blk_idx) -> bool {
       if (!capture_df_taps || blk_idx < 0 ||
           static_cast<size_t>(blk_idx) >= df_tap_slot_for_block_.size()) {
@@ -13571,8 +13652,8 @@ class NemoChonkAqlEngine {
           *mk_.df2_scatter_tap, static_cast<uint32_t>((D + 255) / 256), static_cast<uint32_t>(M), 1u,
           256u, 1u, 1u, true, err,
           sc_va(sc_.norm1_f32_off),
-          m_df_scratch_buf_.gpu_addr + m_df_sc_.tap_f32_off,
-          m_df_scratch_buf_.gpu_addr + m_df_sc_.tap_bf16_off,
+          m_tap_dst_f32_va,
+          m_tap_dst_bf16_va,
           M, D, static_cast<int32_t>(df_cfg_.target_layer_ids.size()), tap_idx);
     };
     for (int32_t b = eff_block_begin; b < eff_block_end; ++b) {
@@ -14138,11 +14219,17 @@ class NemoChonkAqlEngine {
       sl.cur_pos += M;
       if (dflash2_loaded_) {
         if (skip_dflash2_commit) {
-          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = pos0 + M;
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = sl.cur_pos;
+          else sl.df_synced = false;
+          sl.df_pending_taps = 0;
         } else if (defer_dflash2_commit) {
           if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
         } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
-          if (!commit_dflash2_taps_metal(active_slot_, M, err)) return false;
+          if (!commit_dflash2_taps_metal(active_slot_, M, err, /*from_prefill_taps=*/use_prefill_streams)) {
+            return false;
+          }
+        } else {
+          sl.df_synced = false;
         }
       }
     } else {
@@ -14985,7 +15072,18 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  bool commit_dflash2_taps_metal(int32_t slot_id, int32_t n_commit, std::string& err) {
+  bool ensure_slot_prefill_df_taps_metal(
+      MetalSlotState& sl, PrefillDfTapsLayout& out_lay, std::string& err) {
+    out_lay = compute_prefill_df_taps_layout();
+    if (sl.prefill_df_taps_buf.size >= out_lay.total_bytes && sl.prefill_df_taps_buf.host_ptr) {
+      return true;
+    }
+    metal_dev_.free_shared(sl.prefill_df_taps_buf);
+    return metal_dev_.alloc_shared(out_lay.total_bytes, sl.prefill_df_taps_buf, err);
+  }
+
+  bool commit_dflash2_taps_metal(
+      int32_t slot_id, int32_t n_commit, std::string& err, bool from_prefill_taps = false) {
     if (!dflash2_loaded_ || n_commit <= 0) return true;
     auto& sl = mslots_[static_cast<size_t>(slot_id)];
     if (!ensure_dflash2_slot_backed_metal(sl, err)) return false;
@@ -15000,11 +15098,16 @@ class NemoChonkAqlEngine {
     const int32_t pos0 = sl.df_ctx_pos + skip_rows;
     const size_t tap_skip_elems = static_cast<size_t>(skip_rows) * static_cast<size_t>(concat_dim);
     auto df_va = [&](size_t off) -> uint64_t { return m_df_scratch_buf_.gpu_addr + off; };
+    const PrefillDfTapsLayout pt_lay = compute_prefill_df_taps_layout();
+    const uint64_t src_tap_f32_base =
+        (from_prefill_taps && sl.prefill_df_taps_buf.gpu_addr != 0)
+            ? (sl.prefill_df_taps_buf.gpu_addr + pt_lay.tap_f32_off)
+            : df_va(m_df_sc_.tap_f32_off);
 
     catalyst_metal::MetalBurstBuilder burst(metal_dev_);
     if (!burst.begin(err)) return false;
 
-    if (!emit_metal_linear(burst, m_df_fc_, df_va(m_df_sc_.tap_f32_off + tap_skip_elems * sizeof(float)), 0ull, 0ull,
+    if (!emit_metal_linear(burst, m_df_fc_, src_tap_f32_base + tap_skip_elems * sizeof(float), 0ull, 0ull,
                            df_va(m_df_sc_.ctx_proj_off), eff_commit, 0, err) ||
         !burst.push_args(*mk_.rms_norm, static_cast<uint32_t>(eff_commit), 1u, 1u, 256u, 1u, 1u, true, err,
                          df_va(m_df_sc_.ctx_proj_off), 0ull, 0ull, m_df_hidden_norm_,
@@ -15279,6 +15382,7 @@ class NemoChonkAqlEngine {
     std::vector<std::vector<float>> df_ctx_k, df_ctx_v;
     std::vector<float> trunk_last_h, mtp_last_h, tree_h_trace;
     std::vector<float> prefill_streams;
+    std::vector<float> prefill_df_taps;
     bool ckpt_valid = false;
     int32_t ckpt_pos = 0;
     std::vector<std::vector<float>> ckpt_ssm, ckpt_conv;
@@ -15642,11 +15746,13 @@ class NemoChonkAqlEngine {
       std::vector<float>* out_last_logits,
       std::vector<float>* out_all_h,
       std::string& err,
-      const VisionScatterView* vis_scatter = nullptr) {
+      const VisionScatterView* vis_scatter = nullptr,
+      bool skip_dflash2_commit = false) {
     return forward_trunk_chunk_host_impl(
         tokens, n_logit_rows, out_argmax, out_last_logits, out_all_h, err,
         nullptr, vis_scatter, {}, {}, false,
-        block_begin, block_end, use_prefill_streams);
+        block_begin, block_end, use_prefill_streams,
+        nullptr, nullptr, /*defer_dflash2_commit=*/false, skip_dflash2_commit);
   }
 
   bool forward_trunk_chunk_host_impl(
@@ -15779,8 +15885,9 @@ class NemoChonkAqlEngine {
     }
     const bool capture_df_taps =
         dflash2_loaded_ && !tree_mode && !skip_dflash2_commit && !df_tap_slot_for_block_.empty();
+    std::vector<float>& tap_dst_vec = use_prefill_streams ? sl.prefill_df_taps : host_df_tap_f32_;
     if (capture_df_taps && eff_block_begin == 0) {
-      host_df_tap_f32_.assign(
+      tap_dst_vec.assign(
           static_cast<size_t>(M) * df_cfg_.target_layer_ids.size() * static_cast<size_t>(D), 0.0f);
     }
     auto scatter_df_tap_host = [&](int32_t blk_idx, const std::vector<float>& src) {
@@ -15793,7 +15900,7 @@ class NemoChonkAqlEngine {
       const size_t K_taps = df_cfg_.target_layer_ids.size();
       for (int32_t m = 0; m < M; ++m) {
         std::memcpy(
-            host_df_tap_f32_.data() +
+            tap_dst_vec.data() +
                 (static_cast<size_t>(m) * K_taps + static_cast<size_t>(tap_idx)) * static_cast<size_t>(D),
             src.data() + static_cast<size_t>(m) * static_cast<size_t>(D),
             static_cast<size_t>(D) * sizeof(float));
@@ -16108,11 +16215,17 @@ class NemoChonkAqlEngine {
       sl.cur_pos += M;
       if (dflash2_loaded_) {
         if (skip_dflash2_commit) {
-          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = pos0 + M;
+          if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_ctx_pos = sl.cur_pos;
+          else sl.df_synced = false;
+          sl.df_pending_taps = 0;
         } else if (defer_dflash2_commit) {
           if (sl.df_synced && sl.df_ctx_pos == pos0) sl.df_pending_taps = M;
         } else if (sl.df_synced && sl.df_ctx_pos == pos0) {
-          if (!commit_dflash2_taps_host(active_slot_, M, err)) return false;
+          if (!commit_dflash2_taps_host(active_slot_, M, err, /*from_prefill_taps=*/use_prefill_streams)) {
+            return false;
+          }
+        } else {
+          sl.df_synced = false;
         }
       }
     } else {
@@ -16800,29 +16913,38 @@ class NemoChonkAqlEngine {
     return true;
   }
 
-  bool commit_dflash2_taps_host(int32_t slot_id, int32_t n_commit, std::string& /*err*/) {
+  bool commit_dflash2_taps_host(
+      int32_t slot_id, int32_t n_commit, std::string& /*err*/, bool from_prefill_taps = false) {
     if (!dflash2_loaded_ || n_commit <= 0) return true;
     auto& sl = host_slots_[static_cast<size_t>(slot_id)];
     const int32_t D = df_cfg_.dim;
     const int32_t concat_dim = static_cast<int32_t>(df_cfg_.target_layer_ids.size()) * D;
     const int32_t kvdim = df_cfg_.n_kv_heads * df_cfg_.head_dim;
-    const int32_t pos0 = sl.df_ctx_pos;
-    std::vector<float> ctx_proj(static_cast<size_t>(n_commit) * D, 0.0f);
-    std::vector<float> ctx_norm(static_cast<size_t>(n_commit) * D, 0.0f);
-    host_df2_matvec(host_df_fc_, host_df_tap_f32_.data(), ctx_proj.data(), n_commit, D, concat_dim, false);
-    host_rmsnorm(ctx_proj.data(), host_df_hidden_norm_, ctx_norm.data(), n_commit, D, df_cfg_.rms_norm_eps);
+    const int32_t skip_rows = (df_swa_ring_cap_ > 0 && n_commit > df_swa_ring_cap_)
+                                  ? (n_commit - df_swa_ring_cap_)
+                                  : 0;
+    const int32_t eff_commit = n_commit - skip_rows;
+    const int32_t pos0 = sl.df_ctx_pos + skip_rows;
+    const float* tap_src = (from_prefill_taps && !sl.prefill_df_taps.empty())
+                               ? sl.prefill_df_taps.data()
+                               : host_df_tap_f32_.data();
+    const float* tap_ptr = tap_src + static_cast<size_t>(skip_rows) * static_cast<size_t>(concat_dim);
+    std::vector<float> ctx_proj(static_cast<size_t>(eff_commit) * D, 0.0f);
+    std::vector<float> ctx_norm(static_cast<size_t>(eff_commit) * D, 0.0f);
+    host_df2_matvec(host_df_fc_, tap_ptr, ctx_proj.data(), eff_commit, D, concat_dim, false);
+    host_rmsnorm(ctx_proj.data(), host_df_hidden_norm_, ctx_norm.data(), eff_commit, D, df_cfg_.rms_norm_eps);
 
-    std::vector<float> k_tmp(static_cast<size_t>(n_commit) * kvdim);
-    std::vector<float> v_tmp(static_cast<size_t>(n_commit) * kvdim);
+    std::vector<float> k_tmp(static_cast<size_t>(eff_commit) * kvdim);
+    std::vector<float> v_tmp(static_cast<size_t>(eff_commit) * kvdim);
     for (int32_t l = 0; l < df_cfg_.n_layers; ++l) {
       const auto& dl = host_df_layers_[static_cast<size_t>(l)];
-      host_df2_matvec(dl.k_proj, ctx_norm.data(), k_tmp.data(), n_commit, kvdim, D, false);
-      host_df2_matvec(dl.v_proj, ctx_norm.data(), v_tmp.data(), n_commit, kvdim, D, false);
-      host_df2_qk_norm_rope(k_tmp.data(), dl.k_norm, pos0, n_commit,
+      host_df2_matvec(dl.k_proj, ctx_norm.data(), k_tmp.data(), eff_commit, kvdim, D, false);
+      host_df2_matvec(dl.v_proj, ctx_norm.data(), v_tmp.data(), eff_commit, kvdim, D, false);
+      host_df2_qk_norm_rope(k_tmp.data(), dl.k_norm, pos0, eff_commit,
                             df_cfg_.n_kv_heads, df_cfg_.head_dim, df_cfg_.rope_theta, df_cfg_.rms_norm_eps);
       auto& kc = sl.df_ctx_k[static_cast<size_t>(l)];
       auto& vc = sl.df_ctx_v[static_cast<size_t>(l)];
-      for (int32_t m = 0; m < n_commit; ++m) {
+      for (int32_t m = 0; m < eff_commit; ++m) {
         const int32_t wpos = (df_swa_ring_cap_ > 0) ? ((pos0 + m) % df_swa_ring_cap_) : (pos0 + m);
         std::memcpy(kc.data() + static_cast<size_t>(wpos) * kvdim,
                     k_tmp.data() + static_cast<size_t>(m) * kvdim,
@@ -16832,7 +16954,7 @@ class NemoChonkAqlEngine {
                     static_cast<size_t>(kvdim) * sizeof(float));
       }
     }
-    sl.df_ctx_pos = pos0 + n_commit;
+    sl.df_ctx_pos = pos0 + eff_commit;
     return true;
   }
 

@@ -5674,6 +5674,105 @@ int main() {
                   grp_diff);
     });
 
+    // 4. Heal 1 Regression: 2-Slot Interleaved LG Prefill Isolation + Long-Prompt SWA Skip + Zero Idle Prefill Bytes
+    run_isolated([&]() {
+      NemoChonkAqlEngine eng;
+      std::string err;
+      auto opts = make_test_init_opts(256, 16, 2, tq_kv::VellumKvQuantMode::FP16, df2_hsaco_env);
+      assert(eng.init(opts, err));
+      assert(eng.load_model_from_memory({std::span<const uint8_t>(gguf_bytes)}, err));
+      assert(eng.load_dflash2_dir(dir_2tap, err));
+
+      // 40-token prompt (> 2 * sliding_window=16) on Slot 0 in one uninterrupted prefill -> reference
+      std::vector<int32_t> p0(40);
+      for (int32_t i = 0; i < 40; ++i) p0[static_cast<size_t>(i)] = (i * 7 + 5) % 256;
+      assert(eng.select_slot(0));
+      int32_t ref_first = 0;
+      assert(eng.prefill(p0, ref_first, nullptr, /*warm_mtp=*/false, err));
+      assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == 40);
+      std::vector<int32_t> ref_dt;
+      std::vector<std::vector<float>> ref_lg;
+      assert(eng.dflash2_draft_block(ref_first, 0, ref_dt, &ref_lg, err));
+
+      // Reset both slots; warm Writer Slot 1 with a distinct prompt so it can decode DFlash-2 steps
+      eng.reset_slot(0);
+      eng.reset_slot(1);
+      std::vector<int32_t> p1(12);
+      for (int32_t i = 0; i < 12; ++i) p1[static_cast<size_t>(i)] = (i * 13 + 19) % 256;
+      assert(eng.select_slot(1));
+      int32_t anchor1 = 0;
+      assert(eng.prefill(p1, anchor1, nullptr, /*warm_mtp=*/false, err));
+      assert(eng.slot_dflash2_synced(1) && eng.slot_dflash2_ctx_pos(1) == 12);
+
+      auto step_writer_slot1 = [&]() {
+        assert(eng.select_slot(1));
+        const int32_t bp = eng.active_pos();
+        assert(eng.slot_dflash2_synced(1) && eng.slot_dflash2_ctx_pos(1) == bp);
+        std::vector<int32_t> dr;
+        assert(eng.dflash2_draft_block(anchor1, 0, dr, nullptr, err));
+        std::vector<int32_t> vt;
+        vt.push_back(anchor1);
+        vt.insert(vt.end(), dr.begin(), dr.end());
+        std::vector<int32_t> vam;
+        assert(eng.verify_mtp_chain(vt, vam, nullptr, err));
+        int32_t n_acc = 0;
+        int32_t next_a = vam[0];
+        for (size_t d = 0; d < dr.size(); ++d) {
+          next_a = vam[d];
+          if (vam[d] == dr[d]) ++n_acc;
+          else break;
+        }
+        if (n_acc == static_cast<int32_t>(dr.size())) next_a = vam[dr.size()];
+        assert(eng.rollback_mtp_chain(bp, 1 + n_acc, static_cast<int32_t>(vt.size()), err));
+        assert(eng.slot_dflash2_synced(1) && eng.slot_dflash2_ctx_pos(1) == bp + 1 + n_acc);
+        anchor1 = next_a;
+      };
+
+      // Prefill Reader Slot 0 across 3 chunks (16, 16, 8) with 2 layer-group slices ([0,1), [1,2)),
+      // skipping DFlash-2 taps on chunk 0 (0+16+16 <= 40) and interleaving Writer Slot 1 between EVERY slice!
+      const int32_t df_win = eng.dflash2_config().sliding_window;
+      assert(df_win == 16);
+      const std::pair<int32_t, int32_t> chunks[3] = {{0, 16}, {16, 16}, {32, 8}};
+      int32_t int_first = -1;
+      for (int ci = 0; ci < 3; ++ci) {
+        const int32_t off = chunks[ci].first;
+        const int32_t len = chunks[ci].second;
+        const bool is_last_chunk = (ci == 2);
+        const bool skip_df = (off + len + df_win <= 40);
+        assert(skip_df == (ci == 0));
+        auto cspan = std::span<const int32_t>(p0.data() + off, static_cast<size_t>(len));
+        std::vector<int32_t> am;
+
+        assert(eng.select_slot(0));
+        assert(eng.forward_trunk_layer_group(cspan, 0, 1, 0, am, nullptr, nullptr, err, nullptr, true, skip_df));
+        // Interleave full DFlash-2 draft+verify+rollback on Writer Slot 1 (writes shared df_scratch_buf_!)
+        step_writer_slot1();
+
+        assert(eng.select_slot(0));
+        assert(eng.forward_trunk_layer_group(
+            cspan, 1, 2, is_last_chunk ? 1 : 0, am, nullptr, nullptr, err, nullptr, true, skip_df));
+        assert(eng.slot_dflash2_synced(0) && eng.slot_dflash2_ctx_pos(0) == off + len);
+        if (is_last_chunk) int_first = am[0];
+        step_writer_slot1();
+      }
+      assert(int_first == ref_first);
+      eng.release_slot_prefill_streams(0);
+      assert(eng.slot_prefill_streams_bytes(0) == 0u);
+
+      assert(eng.select_slot(0));
+      std::vector<int32_t> int_dt;
+      std::vector<std::vector<float>> int_lg;
+      assert(eng.dflash2_draft_block(int_first, 0, int_dt, &int_lg, err));
+      assert(int_dt == ref_dt);
+      float iso_diff = 0.0f;
+      for (size_t r = 0; r < ref_lg.size(); ++r) {
+        iso_diff = std::max(iso_diff, max_abs_diff_vec(int_lg[r], ref_lg[r]));
+      }
+      assert(iso_diff < 1e-5f);
+      std::printf("[PASS] DFlash-2 Heal 1: 2-slot interleaved LG prefill isolation + skip_df + 0 B release (diff=%.2e)!\n",
+                  iso_diff);
+    });
+
     std::error_code ec;
     std::filesystem::remove_all(tmp_root, ec);
   }
