@@ -74,6 +74,39 @@ class ToolNameTrie {
     return nodes_[static_cast<size_t>(node)].tag;
   }
 
+  // Returns true iff `tok` is an outgoing edge from `node` or present in `extra_allowed`.
+  bool is_token_allowed(
+      int32_t node,
+      int32_t tok,
+      std::span<const int32_t> extra_allowed = {}) const noexcept {
+    if (node < 0 || static_cast<size_t>(node) >= nodes_.size() || tok < 0) return false;
+    if (step(node, tok) >= 0) return true;
+    for (int32_t e : extra_allowed) {
+      if (e == tok) return true;
+    }
+    return false;
+  }
+
+  // Walks a deterministic single-edge chain from `node` until a branch, terminal,
+  // or `max_len` tokens. Used to emit zero-cost grammar-forced speculative drafts
+  // (e.g. a unique tool name + `[ARGS]` in one verify pass).
+  int32_t forced_chain(
+      int32_t node,
+      std::vector<int32_t>& out,
+      int32_t max_len) const {
+    if (node < 0 || static_cast<size_t>(node) >= nodes_.size() || max_len <= 0) return 0;
+    int32_t emitted = 0;
+    int32_t cur = node;
+    while (emitted < max_len) {
+      const auto& nd = nodes_[static_cast<size_t>(cur)];
+      if (nd.terminal || nd.edges.size() != 1u) break;
+      out.push_back(nd.edges[0].first);
+      cur = nd.edges[0].second;
+      ++emitted;
+    }
+    return emitted;
+  }
+
   // Masks every logit whose token ID is not an outgoing edge from `node` (and not
   // in `extra_allowed`) to -inf, preserving exact float values on kept tokens.
   // Returns true iff at least one index in [0, logits.size()) remains unmasked.

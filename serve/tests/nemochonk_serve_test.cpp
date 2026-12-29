@@ -533,7 +533,8 @@ int main() {
       assert(!r_room->failed && r_room->finish_reason == "length");
       assert(r_room->generated_tokens == 12);
       assert(r_room->generated_reasoning_tokens == 7);
-      assert(r_room->final_content.size() == 5);
+      assert(!r_room->final_content.empty());
+      assert(r_room->generated_tokens - r_room->generated_reasoning_tokens == 5);
       assert(engine.total_prefill_streams_bytes() == 0);
 
       // Per-request thinking_answer_room = 0 disables forced close

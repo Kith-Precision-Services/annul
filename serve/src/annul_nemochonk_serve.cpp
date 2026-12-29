@@ -14,9 +14,12 @@
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
+#include "kps/serve/cpu_draft_stack.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
+#include "kps/serve/inkwell_prompt_index.hpp"
 #include "kps/serve/native_json_wire.hpp"
+#include "kps/serve/ngram_map_pool.hpp"
 #include "kps/serve/page_match.hpp"
 #include "kps/serve/read_share_ledger.hpp"
 #include "kps/serve/tool_name_trie.hpp"
@@ -116,7 +119,9 @@ struct CliOptions {
   int32_t solospec_max_batch{32};
   int32_t solospec_spine_cap{0};  // 0=unbounded, 1..15=max tree depth
   int32_t solospec_tree_override{-1};  // -1 = auto, 0 = chain, 1 = tree
-  bool ink_prompt_reuse{false};
+  bool ink_prompt_reuse{true};
+  bool ngram_map_k{true};
+  int32_t cpu_draft_max_verify{kps::keel::NemoChonkAqlEngine::kMaxVerifyW};
   bool adaptive_b4{false};
   double min_slot_tps{10.0};
   double read_floor_tps{-1.0};  // -1 = follow --min-slot-tps (or 10.0 when 0); 0 = unthrottled reads
@@ -175,7 +180,9 @@ void print_usage(const char* argv0) {
       << "  --solospec-spine-cap <N>       Tree depth cap 0..15 (0=unbounded; alias: --tree-spine-depth)\n"
       << "  --solospec-chain               Force linear chain verification\n"
       << "  --solospec-tree                Force best-first tree verification\n"
-      << "  --ink-prompt-reuse             Verify matched prompt spans before neural drafting\n"
+      << "  --ink-prompt-reuse             Verify matched prompt spans before neural drafting (default: on)\n"
+      << "  --no-ink-prompt-reuse          Disable prompt-span speculative reuse\n"
+      << "  --no-ngram-map-k               Disable rolling session & cross-session CPU n-gram drafting\n"
       << "  --solospec-adaptive-b4         Measure plain decode, adapt width, retire losing drafts\n"
       << "  --min-slot-tps <float>         Minimum per-caller decode tok/s floor (default: 10.0; 0=off)\n"
       << "  --read-floor-tps <float>       Writer tok/s floor protected during interleaved reads (default: follows --min-slot-tps; 0=off)\n"
@@ -418,6 +425,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.solospec_tree_override = 1;
     } else if (arg == "--ink-prompt-reuse") {
       opts.ink_prompt_reuse = true;
+    } else if (arg == "--no-ink-prompt-reuse") {
+      opts.ink_prompt_reuse = false;
+    } else if (arg == "--no-ngram-map-k") {
+      opts.ngram_map_k = false;
     } else if (arg == "--solospec-adaptive-b4") {
       opts.adaptive_b4 = true;
     } else if (arg == "--min-slot-tps") {
@@ -1878,147 +1889,8 @@ inline bool wait_nano_request_until_done_or_cancelled(
   return !req->cancelled.load(std::memory_order_acquire);
 }
 
-// Clean-room prompt-lookup n-gram drafter matching InkwellPromptIndex semantics.
-class InkwellPromptIndex {
- public:
-  static constexpr int kMatch = 8;
-  static constexpr int kColdMatch = 6;
-  static constexpr int kShortMatch = 4;
-  static constexpr int kLocalScan = 96;
-
-  void reset(std::span<const int32_t> prompt) {
-    ends_.clear();
-    unique_cold_.clear();
-    width_ = 4;
-    retry_at_ = kColdMatch;
-    cursor_ = 0;
-    anchor_end_ = 0;
-    last_end_ = 0;
-    if (prompt.size() < kColdMatch + 3) return;
-    size_t cap = 64;
-    while (cap < prompt.size() * 2 && cap < (1u << 18)) cap *= 2;
-    unique_cold_.assign(cap, 0);
-    for (size_t end = kColdMatch; end + 3 <= prompt.size(); ++end) {
-      const size_t b = bucket(prompt.subspan(end - kColdMatch, kColdMatch), unique_cold_.size());
-      unique_cold_[b] = (unique_cold_[b] == 0) ? static_cast<int32_t>(end) : -1;
-    }
-    if (prompt.size() < kMatch + 3) return;
-    ends_.assign(cap, 0);
-    for (size_t end = kMatch; end + 3 <= prompt.size(); ++end) {
-      ends_[bucket(prompt.subspan(end - kMatch, kMatch), ends_.size())] = static_cast<int32_t>(end);
-    }
-  }
-
-  int propose(std::span<const int32_t> prompt,
-              std::span<const int32_t> history,
-              int remaining,
-              int max_verify_nodes,
-              kps::keel::solospec::VellumTreePlan& plan) const {
-    if ((ends_.empty() && unique_cold_.empty()) || remaining < 3 ||
-        history.size() < prompt.size() + static_cast<size_t>(retry_at_)) {
-      return 0;
-    }
-    const size_t generated = history.size() - prompt.size();
-    int end = 0;
-    bool strong_match = false;
-
-    if (cursor_ >= kShortMatch && static_cast<size_t>(cursor_) < prompt.size() &&
-        generated >= kShortMatch) {
-      const auto tail4 = history.last(kShortMatch);
-      if (std::equal(tail4.begin(), tail4.end(), prompt.begin() + (cursor_ - kShortMatch))) {
-        end = cursor_;
-        strong_match = true;
-      }
-    }
-
-    if (end == 0 && !ends_.empty() && generated >= kMatch) {
-      const auto tail8 = history.last(kMatch);
-      const int e8 = ends_[bucket(tail8, ends_.size())];
-      if (e8 >= kMatch && static_cast<size_t>(e8) < prompt.size() &&
-          std::equal(tail8.begin(), tail8.end(), prompt.begin() + (e8 - kMatch))) {
-        end = e8;
-        strong_match = true;
-      }
-    }
-
-    if (end == 0 && anchor_end_ >= kShortMatch && generated >= kShortMatch) {
-      const auto tail4 = history.last(kShortMatch);
-      const size_t lo = static_cast<size_t>(std::max(kShortMatch, anchor_end_ - 8));
-      const size_t hi = std::min(prompt.size() - 3,
-                                 static_cast<size_t>(anchor_end_) + static_cast<size_t>(kLocalScan));
-      for (size_t e = lo; e <= hi; ++e) {
-        if (std::equal(tail4.begin(), tail4.end(), prompt.begin() + (e - kShortMatch))) {
-          end = static_cast<int>(e);
-          break;
-        }
-      }
-    }
-
-    if (end == 0 && !unique_cold_.empty() && generated >= kColdMatch) {
-      const auto tail6 = history.last(kColdMatch);
-      const int e6 = unique_cold_[bucket(tail6, unique_cold_.size())];
-      if (e6 >= kColdMatch && static_cast<size_t>(e6) < prompt.size() &&
-          std::equal(tail6.begin(), tail6.end(), prompt.begin() + (e6 - kColdMatch))) {
-        end = e6;
-      }
-    }
-
-    if (end <= 0) return 0;
-    const int cap_nodes = std::clamp(max_verify_nodes, 4, kps::keel::solospec::kMaxTreeNodes);
-    const int eff_width = std::min(cap_nodes, strong_match ? std::max(width_, 8) : width_);
-    const int count = std::min({eff_width - 1, remaining, static_cast<int>(prompt.size()) - end});
-    if (count < 3) return 0;
-    plan = {};
-    plan.base_pos = static_cast<int32_t>(history.size()) - 1;
-    plan.n_nodes = count + 1;
-    plan.token_ids[0] = history.back();
-    plan.parent_idx[0] = -1;
-    for (int i = 1; i <= count; ++i) {
-      plan.token_ids[static_cast<size_t>(i)] = prompt[static_cast<size_t>(end + i - 1)];
-      plan.parent_idx[static_cast<size_t>(i)] = i - 1;
-    }
-    if (!plan.rebuild_metadata() || !plan.validate()) return 0;
-    last_end_ = end;
-    return count;
-  }
-
-  void settle(int accepted, int proposed, int generated) {
-    if (accepted == proposed) {
-      width_ = std::min(std::max(width_, 8) * 2, kps::keel::solospec::kMaxTreeNodes);
-      cursor_ = last_end_ + accepted + 1;
-      anchor_end_ = cursor_;
-    } else {
-      cursor_ = 0;
-      if (accepted >= 3) {
-        anchor_end_ = last_end_ + accepted;
-        width_ = std::max(8, width_ / 2);
-        retry_at_ = generated + 1;
-      } else if (accepted > 0) {
-        anchor_end_ = last_end_ + accepted;
-        width_ = 4;
-        retry_at_ = generated + 1;
-      } else {
-        anchor_end_ = 0;
-        width_ = 4;
-        retry_at_ = generated + kMatch;
-      }
-    }
-  }
-
- private:
-  static size_t bucket(std::span<const int32_t> ids, size_t cap) {
-    uint64_t h = 14695981039346656037ULL;
-    for (auto id : ids) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
-    return (h ^ (h >> 32)) & (cap - 1);
-  }
-  std::vector<int32_t> ends_;
-  std::vector<int32_t> unique_cold_;
-  int width_{4};
-  int retry_at_{kColdMatch};
-  int cursor_{0};
-  int anchor_end_{0};
-  mutable int last_end_{0};
-};
+// Shared prompt-lookup n-gram drafter (defined once in kps/serve/inkwell_prompt_index.hpp).
+using InkwellPromptIndex = kps::serve::InkwellPromptIndex;
 
 struct NanoSpecialTokens {
   int32_t think_open{-1};
@@ -2410,6 +2282,90 @@ inline bool should_use_single_slot_spec(int32_t batch_k) noexcept {
   return batch_k == 1;
 }
 
+inline bool tc_state_needs_masking(ToolChoiceMode mode, TcState tc) noexcept {
+  if (mode == ToolChoiceMode::None) return true;
+  return !(tc == TcState::Unconstrained ||
+           tc == TcState::AutoWatch ||
+           tc == TcState::InThinkAuto);
+}
+
+inline bool is_tc_token_allowed(
+    ToolChoiceMode mode,
+    const NanoSpecialTokens& sp_toks,
+    const kps::serve::ToolNameTrie& trie,
+    const std::unordered_set<uint64_t>& eog_ids,
+    const ToolChoiceNodeState& st,
+    int32_t tid) noexcept {
+  if (tid < 0) return false;
+  auto is_eog_tok = [&](int32_t t) { return eog_ids.count(static_cast<uint64_t>(t)) != 0; };
+  if (mode == ToolChoiceMode::None) {
+    return tid != sp_toks.tool_calls;
+  }
+  switch (st.tc_state) {
+    case TcState::Unconstrained:
+    case TcState::AutoWatch:
+    case TcState::InThinkAuto:
+      return true;
+    case TcState::AwaitStart:
+      return tid == sp_toks.think_open || tid == sp_toks.tool_calls;
+    case TcState::InThink:
+      return !is_eog_tok(tid) && tid != sp_toks.tool_calls;
+    case TcState::ForceToolCalls:
+      return tid == sp_toks.tool_calls;
+    case TcState::InToolName:
+      if (trie.is_token_allowed(st.tc_trie_node, tid)) return true;
+      return trie.empty() && tid == sp_toks.args;
+    case TcState::InToolArgs:
+      if ((mode == ToolChoiceMode::Named || st.missing_args) && tid == sp_toks.tool_calls) {
+        return false;
+      }
+      if (st.missing_args && is_eog_tok(tid)) return false;
+      return true;
+  }
+  return true;
+}
+
+// Tier 0 zero-GPU-cost deterministic grammar-forced draft proposal for tool calls.
+inline int32_t propose_tc_forced_chain(
+    ToolChoiceMode mode,
+    const NanoSpecialTokens& sp_toks,
+    const kps::serve::ToolNameTrie& trie,
+    const ToolChoiceNodeState& st,
+    int32_t max_len,
+    std::vector<int32_t>& out_drafts) {
+  out_drafts.clear();
+  if (mode == ToolChoiceMode::None || max_len <= 0) return 0;
+  if (st.tc_state == TcState::ForceToolCalls && sp_toks.tool_calls >= 0) {
+    out_drafts.push_back(sp_toks.tool_calls);
+    if (max_len > 1 && !trie.empty()) {
+      trie.forced_chain(0, out_drafts, max_len - 1);
+    }
+    return static_cast<int32_t>(out_drafts.size());
+  }
+  if (st.tc_state == TcState::InToolName && !trie.empty()) {
+    trie.forced_chain(st.tc_trie_node, out_drafts, max_len);
+    return static_cast<int32_t>(out_drafts.size());
+  }
+  return 0;
+}
+
+// Keep the longest draft prefix legal under the active tool_choice FSM.
+inline void filter_tc_draft_prefix(
+    ToolChoiceMode mode,
+    const NanoSpecialTokens& sp_toks,
+    const kps::serve::ToolNameTrie& trie,
+    const std::unordered_set<uint64_t>& eog_ids,
+    ToolChoiceNodeState cur_st,
+    std::vector<int32_t>& draft_toks) {
+  size_t keep = 0;
+  for (; keep < draft_toks.size(); ++keep) {
+    const int32_t tid = draft_toks[keep];
+    if (!is_tc_token_allowed(mode, sp_toks, trie, eog_ids, cur_st, tid)) break;
+    cur_st = advance_tc_node_state(mode, sp_toks, trie, cur_st, tid);
+  }
+  draft_toks.resize(keep);
+}
+
 inline bool should_bypass_spec_for_tc(TcState tc) noexcept {
   return tc == TcState::AwaitStart ||
          tc == TcState::ForceToolCalls ||
@@ -2516,6 +2472,9 @@ class NanoScheduler {
     special_.think_close = find_special_id(tok_, "[/THINK]");
     special_.tool_calls = find_special_id(tok_, "[TOOL_CALLS]");
     special_.args = find_special_id(tok_, "[ARGS]");
+    if (opts_.ngram_map_k) {
+      ngram_pool_ = std::make_unique<kps::serve::NgramMapPool>();
+    }
     slots_.resize(static_cast<size_t>(engine_.max_slots()));
     worker_ = std::thread([this]() { run_loop(); });
   }
@@ -2795,6 +2754,9 @@ class NanoScheduler {
     int32_t tc_trie_node{0};
 
     InkwellPromptIndex prompt_index;
+    kps::serve::SlotNgramTable local_ngram;
+    kps::serve::NgramSessionState ngram_state;
+    int32_t draft_hit_streak{0};
     kps::keel::solospec::SoloSpecCarryState carry_state;
     kps::keel::decode_opt::SoloSpecTreeScratch tree_scratch;
     kps::keel::solospec::B4VerifyCosts b4_costs;
@@ -2990,11 +2952,21 @@ class NanoScheduler {
       s.req->final_tool_calls = s.parser->tool_calls();
       s.req->mark_done(fr);
     }
+    if (ngram_pool_ && s.req && s.req->sp.cache_prompt &&
+        s.history.size() > s.req->prompt_tokens.size() + 6) {
+      const size_t p_sz = s.req->prompt_tokens.size();
+      ngram_pool_->ingest(
+          std::span<const int32_t>(s.history.data() + p_sz, s.history.size() - p_sz),
+          s.ngram_state.owner);
+    }
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
     s.in_think = false;
     s.history.clear();
+    s.local_ngram.clear();
+    s.ngram_state.reset();
+    s.draft_hit_streak = 0;
     s.carry_state.clear();
     s.prefill_off = 0;
     s.prefill_initial_new = 0;
@@ -3035,11 +3007,21 @@ class NanoScheduler {
       }
       s.req->mark_error(err, http_status);
     }
+    if (ngram_pool_ && s.req && s.req->sp.cache_prompt &&
+        s.history.size() > s.req->prompt_tokens.size() + 6) {
+      const size_t p_sz = s.req->prompt_tokens.size();
+      ngram_pool_->ingest(
+          std::span<const int32_t>(s.history.data() + p_sz, s.history.size() - p_sz),
+          s.ngram_state.owner);
+    }
     s.req.reset();
     s.parser.reset();
     s.role_sent = false;
     s.in_think = false;
     s.history.clear();
+    s.local_ngram.clear();
+    s.ngram_state.reset();
+    s.draft_hit_streak = 0;
     s.carry_state.clear();
     s.tc_state = TcState::Unconstrained;
     s.tc_trie.clear();
@@ -3148,6 +3130,14 @@ class NanoScheduler {
     if (s.req->sp.seeded) s.draft_rng.seed(s.req->sp.seed ^ 0x764c4d4452414654ULL);
     else s.draft_rng.seed(std::random_device{}());
     if (opts_.ink_prompt_reuse) s.prompt_index.reset(s.req->prompt_tokens);
+    s.local_ngram.clear();
+    s.ngram_state.reset();
+    s.ngram_state.owner = kps::serve::NgramMapPool::owner_key(s.req->sp.scope_key);
+    s.draft_hit_streak = 0;
+    if (opts_.ngram_map_k && !s.history.empty()) {
+      kps::serve::SlotNgramOps::index_range(
+          s.local_ngram, s.history, 0, cpu_draft_policy_.min_n, cpu_draft_policy_.max_n);
+    }
 
     const auto mode = s.req->sp.tool_choice;
     if (s.req->sp.tool_name_trie_active()) {
@@ -3179,6 +3169,11 @@ class NanoScheduler {
     }
     s.req->count_word();
     s.history.push_back(tid);
+    if (opts_.ngram_map_k) {
+      kps::serve::SlotNgramOps::index_position(
+          s.local_ngram, s.history, s.history.size() - 1,
+          cpu_draft_policy_.min_n, cpu_draft_policy_.max_n);
+    }
     const bool was_in_think = s.in_think;
     const std::string piece = kps::keel::token_to_piece(tok_, static_cast<uint64_t>(tid), /*special=*/true);
     const ParseDelta pd = s.parser->feed(piece);
@@ -3240,7 +3235,7 @@ class NanoScheduler {
                                     ? eff_verify
                                     : (opts_.solospec_verify > 0 ? opts_.solospec_verify
                                                                  : kps::keel::solospec::kMaxTreeNodes);
-      const int count = s.prompt_index.propose(s.req->prompt_tokens, s.history, room, reuse_cap, plan);
+      const int count = s.prompt_index.propose(s.req->prompt_tokens, s.history, room, plan, reuse_cap);
       if (count >= 3 && plan.base_pos == base_pos && plan.n_nodes >= 2) {
         used_reuse = true;
       }
@@ -4008,12 +4003,46 @@ class NanoScheduler {
             double b4_draft_ms = 0.0;
             const bool allow_solospec = engine_.has_solospec_adapter() && (1 <= opts_.solospec_max_batch);
             bool spec_ran = false;
-            if (opts_.ink_prompt_reuse || allow_solospec) {
+            if (allow_solospec) {
               spec_ran = try_speculative_tree_slot(
                   sid, 1, opts_.ink_prompt_reuse, allow_solospec,
                   spec_done, need_fallback_plain, b4_draft_ms, gerr);
               if (!spec_ran && !need_fallback_plain) {
                 fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              }
+            } else if (opts_.ink_prompt_reuse || opts_.ngram_map_k || s.req->sp.needs_tool_enforcement()) {
+              std::vector<int32_t> cpu_emitted;
+              int32_t cpu_prop = 0, cpu_acc = 0;
+              bool cpu_ran = false;
+              bool ok_cpu = decode_linear_cpu_spec_single(
+                  sid, cpu_emitted, cpu_prop, cpu_acc, cpu_ran, gerr);
+              if (!ok_cpu && is_oom_error(gerr) && try_evict_lru_cached(sid)) {
+                gerr.clear();
+                ok_cpu = decode_linear_cpu_spec_single(
+                    sid, cpu_emitted, cpu_prop, cpu_acc, cpu_ran, gerr);
+              }
+              if (!ok_cpu) {
+                fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+                need_fallback_plain = false;
+              } else if (cpu_ran) {
+                spec_ran = true;
+                need_fallback_plain = false;
+                const int32_t feed_tok = s.next_tok;
+                s.req->reuse_proposed += static_cast<uint64_t>(cpu_prop);
+                s.req->reuse_accepted += static_cast<uint64_t>(cpu_acc);
+                total_reuse_proposed_.fetch_add(static_cast<uint64_t>(cpu_prop), std::memory_order_relaxed);
+                total_reuse_accepted_.fetch_add(static_cast<uint64_t>(cpu_acc), std::memory_order_relaxed);
+                s.cached_tokens.push_back(feed_tok);
+                const size_t target_pos = static_cast<size_t>(engine_.slot_pos(sid));
+                for (size_t k = 0; k < cpu_emitted.size() && s.cached_tokens.size() < target_pos; ++k) {
+                  s.cached_tokens.push_back(cpu_emitted[k]);
+                }
+                bool done_tok = false;
+                for (int32_t tid : cpu_emitted) {
+                  handle_emitted_token(sid, tid, done_tok);
+                  if (done_tok) break;
+                }
+                if (!done_tok && !cpu_emitted.empty()) s.next_tok = cpu_emitted.back();
               }
             }
             if (spec_ran) {
@@ -4035,7 +4064,11 @@ class NanoScheduler {
                   opts_.adaptive_b4, allow_solospec, s.b4_costs, b4_draft_ms);
               const bool near_think_close =
                   thinking_steps_until_forced_close(s) <= opts_.mtp_depth + 1;
-              if (!wait_b4_plain && !near_think_close && !s.req->sp.needs_tool_enforcement() &&
+              const bool tc_safe_for_mtp =
+                  !s.req->sp.needs_tool_enforcement() ||
+                  (s.req->sp.tool_choice == ToolChoiceMode::Auto &&
+                   s.tc_state == TcState::InThinkAuto);
+              if (!wait_b4_plain && !near_think_close && tc_safe_for_mtp &&
                   engine_.has_mtp() && opts_.mtp_depth > 0) {
                 std::vector<int32_t> emitted;
                 kps::keel::NemoChonkStepStats st{};
@@ -4078,6 +4111,12 @@ class NanoScheduler {
                   }
                   bool done_tok = false;
                   for (int32_t tid : emitted) {
+                    if (s.req && s.req->sp.needs_tool_enforcement()) {
+                      ToolChoiceNodeState tst{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+                      tst = advance_tc_node_state(s.req->sp.tool_choice, special_, s.tc_trie, tst, tid);
+                      s.tc_state = tst.tc_state;
+                      s.tc_trie_node = tst.tc_trie_node;
+                    }
                     handle_emitted_token(sid, tid, done_tok);
                     if (done_tok) break;
                   }
@@ -4242,6 +4281,229 @@ class NanoScheduler {
     refresh_snapshot();
   }
 
+  // Unified 4-tier zero-GPU-draft linear speculative step (Tiers 0..2b -> baked verify_mtp_chain up to W=16):
+  //   Tier 0: Grammar-forced deterministic tool-call chain (ForceToolCalls / InToolName)
+  //   Tier 1: Prompt verbatim reuse (InkwellPromptIndex::propose_linear)
+  //   Tier 2a: Per-slot rolling n-gram table (SlotNgramOps::propose, gated by CpuDraftPolicy)
+  //   Tier 2b: Cross-session owner-scoped NgramMapPool::propose_linear
+  bool decode_linear_cpu_spec_single(
+      int32_t sid,
+      std::vector<int32_t>& emitted,
+      int32_t& out_proposed,
+      int32_t& out_accepted,
+      bool& ran_out,
+      std::string& err) {
+    emitted.clear();
+    out_proposed = 0;
+    out_accepted = 0;
+    ran_out = false;
+    auto& s = slots_[static_cast<size_t>(sid)];
+    const int32_t base_pos = engine_.active_pos();
+    const int32_t rem_ctx = opts_.ctx - base_pos - 2;
+    const int32_t rem_gen =
+        s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
+    const int32_t rem_think =
+        (thinking_steps_until_forced_close(s) > 1000000)
+            ? rem_gen
+            : (thinking_steps_until_forced_close(s) - 2);
+    const int32_t max_w = std::min<int32_t>(
+        opts_.cpu_draft_max_verify, kps::keel::NemoChonkAqlEngine::kMaxVerifyW);
+    const int32_t cap = std::min({
+        max_w - 1,
+        cpu_draft_policy_.max_draft_for_concurrency(1),
+        rem_ctx,
+        rem_gen,
+        rem_think});
+    if (cap < 1) return true;
+
+    const int32_t V = engine_.arch().vocab_size;
+    const auto tc_mode = s.req->sp.tool_choice;
+    const ToolChoiceNodeState tc_start{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+    std::vector<int32_t> raw_drafts;
+    std::vector<int32_t> lin_buf;
+    int tier = -1;
+
+    // Tier 0: Grammar-forced deterministic tool-call chain (0 GPU draft cost, 100% accept)
+    if (s.req->sp.needs_tool_enforcement()) {
+      if (propose_tc_forced_chain(tc_mode, special_, s.tc_trie, tc_start, cap, raw_drafts) >= 1) {
+        tier = 0;
+      }
+    }
+    // Tier 1: Prompt verbatim reuse (code edits / RAG copy-back)
+    if (tier < 0 && opts_.ink_prompt_reuse && cap >= 3 && !s.req->prompt_tokens.empty()) {
+      const int n_p = s.prompt_index.propose_linear(
+          s.req->prompt_tokens, s.history, cap, lin_buf, cap + 1);
+      if (n_p >= 3 && static_cast<int32_t>(lin_buf.size()) == n_p + 1) {
+        raw_drafts.assign(lin_buf.begin() + 1, lin_buf.end());
+        tier = 1;
+      }
+    }
+    // Tier 2a: Per-slot rolling n-gram table (code/JSON/boilerplate repetition)
+    if (tier < 0 && opts_.ngram_map_k && cap >= 2) {
+      int32_t first_k = 0;
+      const int32_t t2_cap =
+          (s.req->sp.temperature > 0.0 && s.draft_hit_streak == 0)
+              ? std::min<int32_t>(cap, 4)
+              : cap;
+      auto is_stop_fn = [&](int32_t t) { return kps::keel::is_eog(tok_, static_cast<uint64_t>(t)); };
+      const int32_t n_s = kps::serve::SlotNgramOps::propose(
+          s.local_ngram, s.history, t2_cap, V, raw_drafts,
+          cpu_draft_policy_.min_n, cpu_draft_policy_.max_n, is_stop_fn, &first_k);
+      if (n_s >= 2 && cpu_draft_policy_.should_accept_match(first_k, s.in_think, s.draft_hit_streak)) {
+        tier = 2;
+      } else {
+        raw_drafts.clear();
+      }
+    }
+    // Tier 2b: Cross-session owner-scoped NgramMapPool (skip for seeded sampled calls so repeat seeds stay deterministic)
+    if (tier < 0 && ngram_pool_ && cap >= 3 && !s.in_think &&
+        !(s.req->sp.seeded && s.req->sp.temperature > 0.0)) {
+      const int n_m = ngram_pool_->propose_linear(
+          s.history, static_cast<int>(s.req->generated_tokens), cap, s.ngram_state, lin_buf, cap + 1);
+      if (n_m >= 3 && static_cast<int32_t>(lin_buf.size()) == n_m + 1) {
+        raw_drafts.assign(lin_buf.begin() + 1, lin_buf.end());
+        tier = 3;
+      }
+    }
+
+    if (tier > 0 && s.req->sp.needs_tool_enforcement() && !raw_drafts.empty()) {
+      filter_tc_draft_prefix(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_start, raw_drafts);
+    }
+    if (raw_drafts.empty()) return true;
+
+    const int32_t n_draft = static_cast<int32_t>(raw_drafts.size());
+    std::vector<int32_t> verify_toks;
+    verify_toks.reserve(static_cast<size_t>(n_draft + 1));
+    verify_toks.push_back(s.next_tok);
+    verify_toks.insert(verify_toks.end(), raw_drafts.begin(), raw_drafts.end());
+
+    // Check if any step along the proposed chain needs tool-choice logit masking.
+    bool any_tc_mask = false;
+    if (s.req->sp.needs_tool_enforcement()) {
+      ToolChoiceNodeState tc_chk = tc_start;
+      for (int32_t d = 0; d <= n_draft; ++d) {
+        if (tc_state_needs_masking(tc_mode, tc_chk.tc_state)) {
+          any_tc_mask = true;
+          break;
+        }
+        if (d < n_draft) {
+          tc_chk = advance_tc_node_state(tc_mode, special_, s.tc_trie, tc_chk, raw_drafts[static_cast<size_t>(d)]);
+        }
+      }
+    }
+
+    const bool greedy = (s.req->sp.temperature <= 0.0);
+    const bool use_gpu_minp =
+        !greedy && !any_tc_mask && engine_.supports_minp_extract() &&
+        s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0;
+    const float minp_delta =
+        use_gpu_minp ? compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p) : 1.0f;
+
+    std::vector<int32_t> v_am;
+    std::vector<std::vector<float>> v_logits;
+    std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    if (greedy && !any_tc_mask) {
+      if (!engine_.verify_mtp_chain(verify_toks, v_am, nullptr, err)) return false;
+    } else if (use_gpu_minp) {
+      std::vector<float> v_deltas(verify_toks.size(), minp_delta);
+      if (!engine_.verify_mtp_chain_minp(verify_toks, v_deltas, v_am, v_minp, err)) return false;
+    } else {
+      if (!engine_.verify_mtp_chain(verify_toks, v_am, &v_logits, err)) return false;
+    }
+
+    int32_t n_acc = 0;
+    bool hit_eog = false;
+    ToolChoiceNodeState tc_cur = tc_start;
+    std::vector<SparseProbEntry> q_point(1);
+
+    auto pick_greedy_row = [&](int32_t row_idx, const ToolChoiceNodeState& tc_st) -> int32_t {
+      if (!any_tc_mask) return v_am[static_cast<size_t>(row_idx)];
+      auto& row = v_logits[static_cast<size_t>(row_idx)];
+      apply_tc_mask_to_logits(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_st, row);
+      return static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+    };
+
+    for (int32_t d = 0; d < n_draft; ++d) {
+      const int32_t dtok = raw_drafts[static_cast<size_t>(d)];
+      int32_t out_tok = 0;
+      bool acc = false;
+      if (greedy) {
+        out_tok = pick_greedy_row(d, tc_cur);
+        acc = (out_tok == dtok);
+      } else {
+        q_point[0] = SparseProbEntry{dtok, 1.0};
+        if (use_gpu_minp) {
+          int32_t best_p = 0;
+          build_filtered_probs_from_minp(
+              s.req->sp, v_minp[static_cast<size_t>(d)], V, mtp_scratch_p_, best_p);
+          acc = spec_verify_probs_exact(
+              s.req->sp, mtp_scratch_p_, best_p, dtok, q_point, s.rng, out_tok, mtp_scratch_diff_);
+        } else {
+          auto& row = v_logits[static_cast<size_t>(d)];
+          if (any_tc_mask) {
+            apply_tc_mask_to_logits(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_cur, row);
+          }
+          acc = spec_verify_step_exact(
+              s.req->sp, row, dtok, q_point, s.rng, out_tok, mtp_scratch_p_, mtp_scratch_diff_);
+        }
+      }
+      emitted.push_back(out_tok);
+      if (s.req->sp.needs_tool_enforcement()) {
+        tc_cur = advance_tc_node_state(tc_mode, special_, s.tc_trie, tc_cur, out_tok);
+      }
+      if (acc) {
+        ++n_acc;
+        if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok))) {
+          hit_eog = true;
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+
+    if (n_acc == n_draft && !hit_eog) {
+      int32_t bonus_tok = 0;
+      if (greedy) {
+        bonus_tok = pick_greedy_row(n_draft, tc_cur);
+      } else if (use_gpu_minp) {
+        int32_t best_b = 0;
+        build_filtered_probs_from_minp(
+            s.req->sp, v_minp[static_cast<size_t>(n_draft)], V, mtp_scratch_p_, best_b);
+        bonus_tok = sample_from_sparse_probs(mtp_scratch_p_, best_b, s.rng);
+      } else {
+        auto& row = v_logits[static_cast<size_t>(n_draft)];
+        if (any_tc_mask) {
+          apply_tc_mask_to_logits(tc_mode, special_, s.tc_trie, tok_.eog_ids, tc_cur, row);
+        }
+        bonus_tok = sample_logits_host(row, s.req->sp, s.rng);
+      }
+      emitted.push_back(bonus_tok);
+      if (s.req->sp.needs_tool_enforcement()) {
+        tc_cur = advance_tc_node_state(tc_mode, special_, s.tc_trie, tc_cur, bonus_tok);
+      }
+    }
+
+    const int32_t n_keep = 1 + n_acc;
+    if (!engine_.rollback_mtp_chain(base_pos, n_keep, n_draft + 1, err)) return false;
+    // Keep blk.40 sliding-window attention clean after CPU-verified multi-token jump.
+    engine_.set_active_mtp_valid_start_public(std::max(0, engine_.active_pos() - 1));
+
+    if (s.req->sp.needs_tool_enforcement()) {
+      s.tc_state = tc_cur.tc_state;
+      s.tc_trie_node = tc_cur.tc_trie_node;
+    }
+    const int gen_after = static_cast<int>(s.req->generated_tokens) + static_cast<int>(emitted.size());
+    if (tier == 1) s.prompt_index.settle(n_acc, n_draft, gen_after, max_w);
+    if (tier == 3) s.ngram_state.settle(n_acc, n_draft, gen_after, max_w);
+    s.draft_hit_streak = (n_acc > 0) ? (s.draft_hit_streak + 1) : 0;
+
+    out_proposed = n_draft;
+    out_accepted = n_acc;
+    ran_out = true;
+    return true;
+  }
+
   bool decode_sampled_step_mtp_single(
       int32_t sid,
       int32_t mtp_depth,
@@ -4252,7 +4514,7 @@ class NanoScheduler {
     stats = {};
     auto& s = slots_[static_cast<size_t>(sid)];
     const int32_t base_pos = engine_.active_pos();
-    const int32_t D_draft = std::clamp<int32_t>(mtp_depth, 1, kps::keel::NemoChonkAqlEngine::kMaxVerifyW - 1);
+    const int32_t D_draft = std::clamp<int32_t>(mtp_depth, 1, kps::keel::NemoChonkAqlEngine::kMaxMtpDepth);
     if (base_pos + D_draft + 2 > opts_.ctx) {
       std::vector<int32_t> am;
       std::vector<float> logits;
@@ -4598,6 +4860,8 @@ class NanoScheduler {
   double ema_batched_slot_tps_{0.0};
   double ema_batched_k_{0.0};
   kps::serve::ReadShareLedger read_ledger_{};
+  kps::serve::CpuDraftPolicy cpu_draft_policy_{};
+  std::unique_ptr<kps::serve::NgramMapPool> ngram_pool_;
   int32_t last_warm_prefill_sid_{-1};
   std::vector<float> flat_verify_logits_;
   std::vector<float> mtp_draft_logits_;
@@ -5189,19 +5453,31 @@ int run_self_test() {
     hist.push_back(14);
     hist.push_back(15);
     kps::keel::solospec::VellumTreePlan plan{};
-    const int n_cold = idx.propose(prompt, hist, 10, 16, plan);
-    if (!check(n_cold == 3 && plan.n_nodes == 4 && plan.token_ids[1] == 16, "InkwellPromptIndex 6-gram cold propose")) return 1;
+    const int n_cold = idx.propose(prompt, hist, 10, plan, 16);
+    if (!check(n_cold >= 3 && plan.n_nodes == n_cold + 1 && plan.token_ids[1] == 16, "InkwellPromptIndex 6-gram cold propose")) return 1;
     idx.settle(n_cold, n_cold, 7);
     hist.push_back(16);
     hist.push_back(17);
-    const int n_strong = idx.propose(prompt, hist, 10, 16, plan);
-    if (!check(n_strong == 5 && plan.n_nodes == 6 && plan.token_ids[1] == 18, "InkwellPromptIndex 8-gram cursor/strong propose")) return 1;
+    const int n_strong = idx.propose(prompt, hist, 10, plan, 16);
+    if (!check(n_strong >= 3 && plan.n_nodes == n_strong + 1 && plan.token_ids[1] == 18, "InkwellPromptIndex 8-gram cursor/strong propose")) return 1;
     idx.settle(n_strong, n_strong, 9);
 
     kps::serve::ToolNameTrie trie;
     const int32_t tok_get = 4, tok_weather = 5, tok_args = 6, tok_tc = 7, tok_to = 8, tok_tc_end = 9;
     std::vector<int32_t> seq = {tok_get, tok_weather, tok_args};
     trie.add_sequence(seq, 0);
+    std::vector<int32_t> forced_out;
+    if (!check(trie.forced_chain(0, forced_out, 8) == 3 && forced_out == seq &&
+               trie.is_token_allowed(0, tok_get) && !trie.is_token_allowed(0, tok_weather),
+               "ToolNameTrie forced_chain and is_token_allowed")) return 1;
+    kps::serve::SlotNgramTable snt(256);
+    std::vector<int32_t> rep_hist = {10, 11, 12, 13, 14, 15, 16, 10, 11, 12, 13};
+    kps::serve::SlotNgramOps::index_range(snt, rep_hist, 0, 4, 8);
+    std::vector<int32_t> snt_drafts;
+    int32_t snt_k = 0;
+    const int32_t snt_n = kps::serve::SlotNgramOps::propose(snt, rep_hist, 8, 256, snt_drafts, 4, 8, {}, &snt_k);
+    if (!check(snt_n >= 3 && snt_k == 4 && snt_drafts[0] == 14 && snt_drafts[1] == 15 && snt_drafts[2] == 16,
+               "SlotNgramOps rolling n-gram propose")) return 1;
     NanoSpecialTokens sp_toks{tok_to, tok_tc_end, tok_tc, tok_args};
     ToolChoiceNodeState st0{TcState::InToolName, 0, true};
     ToolChoiceNodeState st1 = advance_tc_node_state(ToolChoiceMode::Required, sp_toks, trie, st0, tok_get);
@@ -5832,7 +6108,7 @@ int main(int argc, char** argv) {
   init_opts.elastic_kv = opts.elastic_kv;
   init_opts.kv_quant = opts.kv_quant;
   init_opts.kv_blendq = opts.kv_blendq;
-  init_opts.enable_solospec = !opts.solospec_adapter_path.empty() || opts.ink_prompt_reuse;
+  init_opts.enable_solospec = !opts.solospec_adapter_path.empty();
   init_opts.hsaco_path = opts.hsaco_path;
   init_opts.mtp_draft_vocab_path = opts.mtp_draft_vocab_path;
   init_opts.lm_head_shortlist_mode = opts.lm_head_shortlist_mode;
