@@ -4461,13 +4461,40 @@ class NanoScheduler {
             } else {
               std::vector<int32_t> am;
               std::vector<std::vector<float>> all_logits;
+              std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> all_minp;
+              bool use_slots_minp = any_sampled && engine_.supports_slots_minp();
+              std::vector<float> slot_deltas;
+              if (use_slots_minp) {
+                slot_deltas.resize(run_sids.size(), 1.0f);
+                for (size_t i = 0; i < run_sids.size(); ++i) {
+                  const auto& s = slots_[static_cast<size_t>(run_sids[i])];
+                  const bool force_close = should_force_think_close_now(s);
+                  if (force_close || s.req->sp.temperature <= 0.0) {
+                    if (!force_close && s.req->sp.needs_tool_enforcement()) {
+                      use_slots_minp = false;
+                      break;
+                    }
+                    slot_deltas[i] = 1.0f;
+                  } else if (s.req->sp.needs_tool_enforcement() ||
+                             !(s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0)) {
+                    use_slots_minp = false;
+                    break;
+                  } else {
+                    slot_deltas[i] = compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p);
+                  }
+                }
+              }
               const auto t_bat0 = std::chrono::steady_clock::now();
-              bool ok = engine_.forward_decode_slots(run_sids, run_toks, am,
-                                                     any_sampled ? &all_logits : nullptr, gerr);
+              bool ok = use_slots_minp
+                            ? engine_.forward_decode_slots_minp(run_sids, run_toks, slot_deltas, am, all_minp, gerr)
+                            : engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                           any_sampled ? &all_logits : nullptr, gerr);
               if (!ok && is_oom_error(gerr) && try_evict_lru_cached()) {
                 gerr.clear();
-                ok = engine_.forward_decode_slots(run_sids, run_toks, am,
-                                                  any_sampled ? &all_logits : nullptr, gerr);
+                ok = use_slots_minp
+                         ? engine_.forward_decode_slots_minp(run_sids, run_toks, slot_deltas, am, all_minp, gerr)
+                         : engine_.forward_decode_slots(run_sids, run_toks, am,
+                                                        any_sampled ? &all_logits : nullptr, gerr);
               }
               if (!ok) {
                 const int code = is_oom_error(gerr) ? 507 : 500;
@@ -4496,9 +4523,19 @@ class NanoScheduler {
                   const bool force_close = should_force_think_close_now(s);
                   const bool need_logits = !force_close &&
                       (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
-                  const int32_t tok_out = force_close
-                                              ? force_think_close_token(s)
-                                              : (need_logits ? sample_with_tool_choice(s, all_logits[i]) : am[i]);
+                  int32_t tok_out = am[i];
+                  if (force_close) {
+                    tok_out = force_think_close_token(s);
+                  } else if (need_logits) {
+                    if (use_slots_minp) {
+                      int32_t best_p = 0;
+                      build_filtered_probs_from_minp(
+                          s.req->sp, all_minp[i], engine_.arch().vocab_size, mtp_scratch_p_, best_p);
+                      tok_out = sample_from_sparse_probs(mtp_scratch_p_, best_p, s.rng);
+                    } else {
+                      tok_out = sample_with_tool_choice(s, all_logits[i]);
+                    }
+                  }
                   bool done_tok = false;
                   handle_emitted_token(sid, tok_out, done_tok);
                   if (!done_tok) s.next_tok = tok_out;

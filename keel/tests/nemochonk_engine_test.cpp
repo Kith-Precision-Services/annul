@@ -3551,12 +3551,13 @@ int main() {
     for (int32_t i = 0; i < 128; ++i) assert(d2t[static_cast<size_t>(i)] != i);
 
     std::string werr;
-    NemoChonkAqlEngine eng_plain, eng_d2t;
+    NemoChonkAqlEngine eng_plain, eng_d2t, eng_d2t_minp;
     auto opts_p = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
     auto opts_d = make_test_init_opts(128, 64, 2, tq_kv::VellumKvQuantMode::FP16, hsaco_env);
     opts_d.mtp_draft_vocab_ids = d2t;
     assert(eng_plain.init(opts_p, werr) && eng_plain.load_model_from_memory(v256_shards, werr));
     assert(eng_d2t.init(opts_d, werr) && eng_d2t.load_model_from_memory(v256_shards, werr));
+    assert(eng_d2t_minp.init(opts_d, werr) && eng_d2t_minp.load_model_from_memory(v256_shards, werr));
     assert(eng_d2t.mtp_draft_vocab_active() && eng_d2t.mtp_draft_vocab_size() == 128);
     assert(eng_d2t.mtp_draft_vocab_ids() == d2t);
 
@@ -3564,10 +3565,11 @@ int main() {
     //    AND second from_trunk_h=true call (baked mtp_slot=1 replay)!
     const std::vector<int32_t> prompt_long = {
         4, 17, 88, 2, 199, 6, 42, 12, 55, 73, 101, 211};
-    int32_t tok_p = -1, tok_d = -1;
+    int32_t tok_p = -1, tok_d = -1, tok_dm = -1;
     assert(eng_plain.prefill(prompt_long, tok_p, nullptr, false, werr));
     assert(eng_d2t.prefill(prompt_long, tok_d, nullptr, false, werr));
-    assert(tok_p == tok_d);
+    assert(eng_d2t_minp.prefill(prompt_long, tok_dm, nullptr, false, werr));
+    assert(tok_p == tok_d && tok_dm == tok_d);
 
     auto check_mtp_d2t_step = [&](int32_t in_tok, int32_t m_pos, bool from_trunk_h) -> int32_t {
       int32_t out_tok = -1;
@@ -3580,11 +3582,11 @@ int main() {
       }
       assert(out_tok == d2t[static_cast<size_t>(best_sub)]);
       assert(out_tok != best_sub);
-      if (eng_d2t.supports_minp_extract()) {
+      if (eng_d2t_minp.supports_minp_extract()) {
         int32_t minp_tok = -1;
         NemoChonkAqlEngine::MinpRowData mrow{};
         const float delta = static_cast<float>(std::log(0.05) - 1e-4);
-        assert(eng_d2t.forward_mtp_step_one_minp(in_tok, m_pos, from_trunk_h, delta, minp_tok, mrow, werr));
+        assert(eng_d2t_minp.forward_mtp_step_one_minp(in_tok, m_pos, from_trunk_h, delta, minp_tok, mrow, werr));
         assert(minp_tok == out_tok);
         assert(mrow.is_draft_vocab && mrow.vocab_size == 128);
         assert(d2t[static_cast<size_t>(mrow.best_id)] == out_tok);
