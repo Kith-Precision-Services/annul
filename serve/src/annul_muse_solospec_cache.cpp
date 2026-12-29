@@ -66,6 +66,8 @@ void print_usage(std::ostream& os) {
   os << "usage: annul_muse_solospec_cache --model DIR --hsaco FILE --rows JSONL "
         "(--out-dir DIR | --dflash-dir DIR) "
         "[--weight-format had128s4|mxfp4|mixa|fitq2] [--mixa-gguf FILE] "
+        "[--loop-sidecar FILE] [--loop-passes 0] [--loop-min-passes 2] "
+        "[--loop-exit-eps 0.0] [--[no-]loop-prefill-compact] "
         "[--kv-quant fp16] [--draft-layers 48-51] [--tap-layers 9,19,29,39,47] "
         "[--prefill-iu4] [--top-k 64] [--tap-pre-window 0] [--skip-kv] "
         "[--per-row] [--dflash-dir DIR] [--split train] [--skip-prompt-delta 0] "
@@ -78,6 +80,7 @@ void print_usage(std::ostream& os) {
 int main(int argc, char** argv) {
   if (kps::keel::said_version(argc, argv, "annul_muse_solospec_cache")) return 0;
   std::string model_dir, hsaco_path, rows_path, out_dir, dflash_dir, mixa_gguf_path;
+  std::string loop_sidecar_path;
   std::string draft_spec = "48-51";
   std::string tap_spec = "9,19,29,39,47";
   std::string weight_fmt = "had128s4";
@@ -86,6 +89,10 @@ int main(int argc, char** argv) {
   bool weight_fmt_explicit = false;
   bool skip_kv = false;
   bool per_row = false;
+  bool loop_prefill_compact = true;
+  int32_t loop_passes = 0;
+  int32_t loop_min_passes = 2;
+  float loop_exit_eps = 0.0f;
   int32_t top_k = 64;
   int32_t tap_pre_window = 0;
   int32_t max_rows = 0;
@@ -128,6 +135,12 @@ int main(int argc, char** argv) {
     } else if (a == "--mixa-gguf" || a == "--fitq2-gguf" || a == "--gguf") {
       mixa_gguf_path = need(a == "--fitq2-gguf" ? "--fitq2-gguf" : (a == "--gguf" ? "--gguf" : "--mixa-gguf"));
     }
+    else if (a == "--loop-sidecar") loop_sidecar_path = need("--loop-sidecar");
+    else if (a == "--loop-passes") loop_passes = std::stoi(need("--loop-passes"));
+    else if (a == "--loop-min-passes") loop_min_passes = std::stoi(need("--loop-min-passes"));
+    else if (a == "--loop-exit-eps") loop_exit_eps = std::stof(need("--loop-exit-eps"));
+    else if (a == "--loop-prefill-compact") loop_prefill_compact = true;
+    else if (a == "--no-loop-prefill-compact") loop_prefill_compact = false;
     else if (a == "--prefill-iu4") prefill_iu4 = true;
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));
     else if (a == "--tap-pre-window") tap_pre_window = std::stoi(need("--tap-pre-window"));
@@ -325,6 +338,17 @@ int main(int argc, char** argv) {
   opts.hsaco_path = hsaco_path;
   opts.weight_mode = weight_mode;
   opts.mixa_gguf_path = mixa_gguf_path;
+  if (!loop_sidecar_path.empty() && loop_sidecar_path != "off") {
+    if (!fs::is_regular_file(loop_sidecar_path)) {
+      std::cerr << "--loop-sidecar file not found: " << loop_sidecar_path << "\n";
+      return 2;
+    }
+    opts.loop_sidecar_path = loop_sidecar_path;
+    opts.loop_passes = loop_passes;
+    opts.loop_min_passes = loop_min_passes;
+    opts.loop_exit_eps = loop_exit_eps;
+    opts.loop_prefill_compact = loop_prefill_compact;
+  }
 
   kps::keel::MuseGlimmerEngine engine;
   std::string err;
@@ -340,6 +364,11 @@ int main(int argc, char** argv) {
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
   std::cerr << "[tcache] loaded " << weight_fmt;
   if (!opts.mixa_gguf_path.empty()) std::cerr << " (" << opts.mixa_gguf_path << ")";
+  if (!opts.loop_sidecar_path.empty()) {
+    std::cerr << " + loop(" << fs::path(opts.loop_sidecar_path).filename().string()
+              << ", passes=" << opts.loop_passes << ", min=" << opts.loop_min_passes
+              << ", eps=" << opts.loop_exit_eps << ")";
+  }
   std::cerr << " in " << load_s << "s; mode=" << (per_row ? "per-row" : "monolithic")
             << " rows=" << rows.size() << " skipped=" << skipped
             << " taps=" << tap_layers.size() << " draft=" << draft_layers.size()
@@ -455,8 +484,15 @@ int main(int argc, char** argv) {
       mfs << "{\"tap_layer_ids\":";
       tcio::write_int_vec_json(mfs, tap_layers);
       mfs << ",\"hidden_size\":" << D
-          << ",\"top_k\":" << top_k
-          << ",\"rows\":" << rows_meta.str() << "}\n";
+          << ",\"top_k\":" << top_k;
+      if (!opts.loop_sidecar_path.empty()) {
+        mfs << ",\"loop_sidecar\":";
+        tcio::write_json_str(mfs, fs::path(opts.loop_sidecar_path).filename().string());
+        mfs << ",\"loop_passes\":" << opts.loop_passes
+            << ",\"loop_min_passes\":" << opts.loop_min_passes
+            << ",\"loop_exit_eps\":" << opts.loop_exit_eps;
+      }
+      mfs << ",\"rows\":" << rows_meta.str() << "}\n";
     } else {
       mfs << "{\"draft_layer_ids\":";
       tcio::write_int_vec_json(mfs, draft_layers);
