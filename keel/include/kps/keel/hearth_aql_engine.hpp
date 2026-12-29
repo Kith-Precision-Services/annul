@@ -27,6 +27,13 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#define KPS_HEARTH_HAS_GPU 1
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#include "kps/keel/catalyst_metal_kv.hpp"
+#include "kps/keel/catalyst_metal_runtime.hpp"
+#define KPS_HEARTH_HAS_GPU 1
+#else
+#define KPS_HEARTH_HAS_GPU 0
 #endif
 
 #include <algorithm>
@@ -125,9 +132,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
   void set_yarn_apply_mscale(bool enable) {
     arch_.yarn_apply_mscale = enable;
     hearth_detail::compute_hearth_yarn_table(arch_, yarn_inv_freq_, yarn_mscale_);
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (yarn_freq_buf_.cpu_ptr) {
-      std::memcpy(yarn_freq_buf_.cpu_ptr, yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
+#if KPS_HEARTH_HAS_GPU
+    if (buf_cpu(yarn_freq_buf_)) {
+      std::memcpy(buf_cpu(yarn_freq_buf_), yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
     }
     invalidate_rings();
 #endif
@@ -145,9 +152,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return false;
     }
     opts_ = options;
-#if !defined(ANNUL_HAS_CATALYST_AQL) || !ANNUL_HAS_CATALYST_AQL
+#if !KPS_HEARTH_HAS_GPU
     if (opts_.elastic_global_kv) {
-      err = "elastic global KV requires Catalyst AQL";
+      err = "elastic global KV requires Catalyst AQL or Catalyst Metal";
       return false;
     }
 #endif
@@ -183,6 +190,31 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return false;
     }
     if (!resolve_kernels(err)) {
+      shutdown();
+      return false;
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (!metal_dev_.init(opts_.device_ordinal, err)) {
+      shutdown();
+      return false;
+    }
+    dev_info_.device_ordinal = opts_.device_ordinal;
+    dev_info_.gcn_arch_name = metal_dev_.arch_name();
+    dev_info_.compute_units = metal_dev_.compute_units();
+    dev_info_.wavefront_size = static_cast<int32_t>(metal_dev_.simd_width());
+    dev_info_.is_uma = metal_dev_.has_unified_memory();
+    dev_info_.total_vram_bytes = metal_dev_.recommended_max_working_set_bytes();
+    dev_info_.free_vram_bytes = metal_dev_.recommended_max_working_set_bytes();
+
+    bool mod_ok = false;
+    if (!opts_.catalyst_hsaco_path.empty() &&
+        opts_.catalyst_hsaco_path.size() >= 9u &&
+        opts_.catalyst_hsaco_path.substr(opts_.catalyst_hsaco_path.size() - 9u) == ".metallib") {
+      mod_ok = metal_mod_.load_metallib_file(metal_dev_, opts_.catalyst_hsaco_path, err);
+    } else {
+      mod_ok = metal_mod_.load_default_directory(metal_dev_, err, opts_.catalyst_hsaco_path);
+    }
+    if (!mod_ok || !resolve_kernels(err)) {
       shutdown();
       return false;
     }
@@ -294,6 +326,37 @@ class HearthAqlEngine final : public HearthAqlBackend {
       kfd_->shutdown();
       kfd_.reset();
     }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (metal_dev_.is_initialized()) {
+      for (auto& b : weight_slabs_) metal_dev_.free_shared(b);
+      weight_slabs_.clear();
+      metal_dev_.free_shared(loop_weights_buf_);
+      dev_loop_layers_.clear();
+      metal_dev_.free_shared(dyn_lora_buf_);
+      dev_dyn_loras_.clear();
+      metal_dev_.free_shared(yarn_freq_buf_);
+      metal_dev_.free_shared(swa_k_buf_);
+      metal_dev_.free_shared(swa_v_buf_);
+      if (opts_.elastic_global_kv) {
+        metal_kv_scale_pool_.shutdown();
+        metal_kv_pool_.shutdown();
+        glob_k_buf_ = {};
+        glob_v_buf_ = {};
+        glob_k_sc_buf_ = {};
+        glob_v_sc_buf_ = {};
+      } else {
+        metal_dev_.free_shared(glob_k_buf_);
+        metal_dev_.free_shared(glob_v_buf_);
+        metal_dev_.free_shared(glob_k_sc_buf_);
+        metal_dev_.free_shared(glob_v_sc_buf_);
+      }
+      scales_banded_ = false;
+      metal_dev_.free_shared(page_table_buf_);
+      metal_dev_.free_shared(scratch_buf_);
+      metal_dev_.free_shared(logits_buf_);
+      metal_mod_.unload();
+      metal_dev_.shutdown();
+    }
 #endif
     host_bundle_.reset();
     host_weights_ = {};
@@ -344,6 +407,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
       st.backed_global_kv_bytes =
           kv_bands_.resident_bytes() +
           (scales_banded_ ? kv_scale_bands_.resident_bytes()
+                          : (glob_k_sc_buf_.size + glob_v_sc_buf_.size));
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (opts_.elastic_global_kv) {
+      st.backed_global_kv_bytes =
+          metal_kv_pool_.resident_bytes() +
+          (scales_banded_ ? metal_kv_scale_pool_.resident_bytes()
                           : (glob_k_sc_buf_.size + glob_v_sc_buf_.size));
     }
 #endif
@@ -470,6 +540,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
     }
     prebaked_decode_rings_.clear();
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    prebaked_decode_rings_.clear();
 #endif
   }
 
@@ -477,6 +549,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (!kfd_) return true;
     return kfd_->synchronize(err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (!metal_dev_.is_initialized()) return true;
+    return metal_dev_.synchronize(err);
 #else
     (void)err;
     return true;
@@ -525,8 +600,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
     const auto t0 = std::chrono::steady_clock::now();
     bool ok = false;
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    ok = forward_catalyst_aql(frame, out, err);
+#if KPS_HEARTH_HAS_GPU
+    ok = forward_catalyst_gpu(frame, out, err);
 #else
     ok = forward_host_reference(frame, out, err);
 #endif
@@ -791,9 +866,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
         static_cast<uint64_t>(total_global_pages_) * static_cast<uint64_t>(opts_.kv_page_tokens) *
         static_cast<uint64_t>(bytes_per_token_global);
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    if (!upload_weights_and_alloc_pools_kfd(weights, loras, err)) return false;
-    // Immediately release host GGUF mmap so Linux frees the 60 GiB page cache!
+#if KPS_HEARTH_HAS_GPU
+    if (!upload_weights_and_alloc_pools_gpu(weights, loras, err)) return false;
+    // Immediately release host GGUF mmap so OS frees the 60 GiB page cache!
     bundle = {};
 #else
     host_bundle_ = std::make_unique<HearthGgufBundle>(std::move(bundle));
@@ -830,6 +905,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
           if (scales_banded_) kv_scale_bands_.release(static_cast<size_t>(pp));
           kv_bands_.release(static_cast<size_t>(pp));
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+          if (scales_banded_) metal_kv_scale_pool_.release(static_cast<size_t>(pp));
+          metal_kv_pool_.release(static_cast<size_t>(pp));
 #endif
         }
       }
@@ -867,6 +945,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
           kv_bands_.release(p_acq);
           return false;
         }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        const size_t p_acq = static_cast<size_t>(free_pages_.front());
+        if (!metal_kv_pool_.acquire(p_acq, err)) {
+          return false;
+        }
+        if (scales_banded_ && !metal_kv_scale_pool_.acquire(p_acq, err)) {
+          metal_kv_pool_.release(p_acq);
+          return false;
+        }
 #endif
         std::pop_heap(free_pages_.begin(), free_pages_.end(), std::greater<int32_t>{});
       }
@@ -883,17 +970,51 @@ class HearthAqlEngine final : public HearthAqlBackend {
   }
 
   int32_t* page_table_host_ptr() noexcept {
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    return static_cast<int32_t*>(page_table_buf_.cpu_ptr);
+#if KPS_HEARTH_HAS_GPU
+    return static_cast<int32_t*>(buf_cpu(page_table_buf_));
 #else
     return host_page_table_.empty() ? nullptr : host_page_table_.data();
 #endif
   }
 
+#if KPS_HEARTH_HAS_GPU
+  // =========================================================================
+  // Direct Catalyst-AQL (/dev/kfd) & Catalyst-Metal (Apple Silicon) GPU Path
+  // =========================================================================
+
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-  // =========================================================================
-  // Direct /dev/kfd Catalyst-AQL Backend Path
-  // =========================================================================
+  using GpuBuf = catalyst::KfdBuffer;
+  using GpuKernel = catalyst::AqlKernelInfo;
+  using GpuArgPacker = catalyst::KernargPacker;
+  static uint64_t buf_va(const GpuBuf& b) noexcept { return b.va; }
+  static void* buf_cpu(const GpuBuf& b) noexcept { return b.cpu_ptr; }
+  static uint8_t* buf_bytes(const GpuBuf& b) noexcept { return b.cpu_bytes(); }
+  bool gpu_alloc(size_t bytes, size_t align, GpuBuf& out, std::string& err) {
+    return kfd_->alloc_coherent_uma(bytes, align, out, err);
+  }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  using GpuBuf = catalyst_metal::MetalUmaAlloc;
+  using GpuKernel = catalyst_metal::MetalKernelInfo;
+  struct MetalArgPackerAdapter {
+    catalyst_metal::MetalArgPacker& inner;
+    bool push_ptr(uint64_t va, std::string&) {
+      inner.push<uint64_t>(va);
+      return true;
+    }
+    template <typename T>
+    bool push(const T& v, std::string&) {
+      inner.push<T>(v);
+      return true;
+    }
+  };
+  using GpuArgPacker = MetalArgPackerAdapter;
+  static uint64_t buf_va(const GpuBuf& b) noexcept { return b.gpu_addr; }
+  static void* buf_cpu(const GpuBuf& b) noexcept { return b.host_ptr; }
+  static uint8_t* buf_bytes(const GpuBuf& b) noexcept { return b.host_bytes(); }
+  bool gpu_alloc(size_t bytes, size_t /*align*/, GpuBuf& out, std::string& err) {
+    return metal_dev_.alloc_shared(bytes, out, err);
+  }
+#endif
 
   struct DevLayerPtrs {
     bool is_swa = false;
@@ -918,44 +1039,46 @@ class HearthAqlEngine final : public HearthAqlBackend {
   };
 
   struct KernelSet {
-    const catalyst::AqlKernelInfo* embed_q8 = nullptr;
-    const catalyst::AqlKernelInfo* rmsnorm = nullptr;
-    const catalyst::AqlKernelInfo* qkv_gemv_m1 = nullptr;
-    const catalyst::AqlKernelInfo* qkv_gemv = nullptr;
-    const catalyst::AqlKernelInfo* q8_gemv_m1 = nullptr;
-    const catalyst::AqlKernelInfo* q8_gemv = nullptr;
-    const catalyst::AqlKernelInfo* q8_wmma = nullptr;
-    const catalyst::AqlKernelInfo* bf16_gemv_m1 = nullptr;
-    const catalyst::AqlKernelInfo* bf16_gemv = nullptr;
-    const catalyst::AqlKernelInfo* bf16_wmma = nullptr;
-    const catalyst::AqlKernelInfo* rope_scatter = nullptr;
-    const catalyst::AqlKernelInfo* attn_dec_split = nullptr;
-    const catalyst::AqlKernelInfo* attn_dec_red = nullptr;
-    const catalyst::AqlKernelInfo* attn_dec_single = nullptr;
-    const catalyst::AqlKernelInfo* attn_prefill = nullptr;
-    const catalyst::AqlKernelInfo* router_top4 = nullptr;
-    const catalyst::AqlKernelInfo* router_gemv = nullptr;
-    const catalyst::AqlKernelInfo* router_soft = nullptr;
-    const catalyst::AqlKernelInfo* bucket_build = nullptr;
-    const catalyst::AqlKernelInfo* moe_w13_m1 = nullptr;
-    const catalyst::AqlKernelInfo* moe_w2_m1 = nullptr;
-    const catalyst::AqlKernelInfo* moe_w13_gemv = nullptr;
-    const catalyst::AqlKernelInfo* moe_w2_gemv = nullptr;
-    const catalyst::AqlKernelInfo* moe_w13_wmma32 = nullptr;
-    const catalyst::AqlKernelInfo* moe_w2_wmma32 = nullptr;
-    const catalyst::AqlKernelInfo* moe_w13_wmma = nullptr;
-    const catalyst::AqlKernelInfo* moe_w2_wmma = nullptr;
-    const catalyst::AqlKernelInfo* moe_reduce = nullptr;
-    const catalyst::AqlKernelInfo* moe_reduce_rmsnorm = nullptr;
-    const catalyst::AqlKernelInfo* gather_rows = nullptr;
-    const catalyst::AqlKernelInfo* argmax_f32 = nullptr;
-    const catalyst::AqlKernelInfo* loop_copy_rms = nullptr;
-    const catalyst::AqlKernelInfo* loop_messages = nullptr;
-    const catalyst::AqlKernelInfo* loop_ctrl_prep = nullptr;
-    const catalyst::AqlKernelInfo* loop_ctrl_down = nullptr;
-    const catalyst::AqlKernelInfo* loop_ctrl_apply = nullptr;
-    const catalyst::AqlKernelInfo* dyn_lora_down = nullptr;
-    const catalyst::AqlKernelInfo* dyn_lora_up_add = nullptr;
+    const GpuKernel* embed_q8 = nullptr;
+    const GpuKernel* rmsnorm = nullptr;
+    const GpuKernel* qkv_gemv_m1 = nullptr;
+    const GpuKernel* qkv_gemv = nullptr;
+    const GpuKernel* q8_gemv_m1 = nullptr;
+    const GpuKernel* q8_gemv_m1_fast = nullptr;
+    const GpuKernel* q8_gemv = nullptr;
+    const GpuKernel* q8_wmma32 = nullptr;
+    const GpuKernel* q8_wmma = nullptr;
+    const GpuKernel* bf16_gemv_m1 = nullptr;
+    const GpuKernel* bf16_gemv = nullptr;
+    const GpuKernel* bf16_wmma = nullptr;
+    const GpuKernel* rope_scatter = nullptr;
+    const GpuKernel* attn_dec_split = nullptr;
+    const GpuKernel* attn_dec_red = nullptr;
+    const GpuKernel* attn_dec_single = nullptr;
+    const GpuKernel* attn_prefill = nullptr;
+    const GpuKernel* router_top4 = nullptr;
+    const GpuKernel* router_gemv = nullptr;
+    const GpuKernel* router_soft = nullptr;
+    const GpuKernel* bucket_build = nullptr;
+    const GpuKernel* moe_w13_m1 = nullptr;
+    const GpuKernel* moe_w2_m1 = nullptr;
+    const GpuKernel* moe_w13_gemv = nullptr;
+    const GpuKernel* moe_w2_gemv = nullptr;
+    const GpuKernel* moe_w13_wmma32 = nullptr;
+    const GpuKernel* moe_w2_wmma32 = nullptr;
+    const GpuKernel* moe_w13_wmma = nullptr;
+    const GpuKernel* moe_w2_wmma = nullptr;
+    const GpuKernel* moe_reduce = nullptr;
+    const GpuKernel* moe_reduce_rmsnorm = nullptr;
+    const GpuKernel* gather_rows = nullptr;
+    const GpuKernel* argmax_f32 = nullptr;
+    const GpuKernel* loop_copy_rms = nullptr;
+    const GpuKernel* loop_messages = nullptr;
+    const GpuKernel* loop_ctrl_prep = nullptr;
+    const GpuKernel* loop_ctrl_down = nullptr;
+    const GpuKernel* loop_ctrl_apply = nullptr;
+    const GpuKernel* dyn_lora_down = nullptr;
+    const GpuKernel* dyn_lora_up_add = nullptr;
   };
 
   struct DevDynLoraProj {
@@ -972,7 +1095,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
   };
 
   bool resolve_kernels(std::string& err) {
-    auto grab = [&](std::string_view sub, const catalyst::AqlKernelInfo*& dst) -> bool {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    auto grab = [&](std::string_view sub, const GpuKernel*& dst) -> bool {
       auto hits = hsaco_.parsed.find_kernels_containing(sub);
       if (hits.empty()) {
         err = "HSACO missing Hearth kernel matching: " + std::string(sub);
@@ -985,7 +1109,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
       return true;
     };
-    auto grab_opt = [&](std::string_view sub, const catalyst::AqlKernelInfo*& dst) -> bool {
+    auto grab_opt = [&](std::string_view sub, const GpuKernel*& dst) -> bool {
       auto hits = hsaco_.parsed.find_kernels_containing(sub);
       if (hits.empty()) {
         dst = nullptr;
@@ -998,6 +1122,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
       return true;
     };
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    auto grab = [&](const char* name, const GpuKernel*& dst) -> bool {
+      return metal_mod_.resolve(name, dst, err);
+    };
+    auto grab_opt = [&](const char* name, const GpuKernel*& dst) -> bool {
+      dst = metal_mod_.find(name);
+      return true;
+    };
+#endif
     return grab("k_hearth_embed_q8_0", k_.embed_q8) &&
            grab("k_hearth_rmsnorm_f32_bf16", k_.rmsnorm) &&
            grab("k_hearth_q8_0_qkv_gemv_m1", k_.qkv_gemv_m1) &&
@@ -1035,13 +1168,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
            grab_opt("k_hearth_loop_ctrl_down", k_.loop_ctrl_down) &&
            grab_opt("k_hearth_loop_ctrl_apply", k_.loop_ctrl_apply) &&
            grab_opt("k_hearth_dyn_lora_down", k_.dyn_lora_down) &&
-           grab_opt("k_hearth_dyn_lora_up_add", k_.dyn_lora_up_add);
+           grab_opt("k_hearth_dyn_lora_up_add", k_.dyn_lora_up_add)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+           && grab_opt("k_muse_q8_0_gemv_m1", k_.q8_gemv_m1_fast)
+           && grab_opt("k_muse_q8_0_wmma32", k_.q8_wmma32)
+#endif
+           ;
   }
 
   // Pack weights into 2 MiB-aligned 4 GiB-chunked coherent UMA slabs (low TLB misses, fast ioctl).
   // Any configured LoRA adapters are merged cleanly into matching dense/Q8_0 weights during slab copy
   // so runtime inference pays zero LoRA overhead.
-  bool upload_weights_and_alloc_pools_kfd(
+  bool upload_weights_and_alloc_pools_gpu(
       const HearthModelWeights& w, const HearthLoraSet& loras, std::string& err) {
     constexpr size_t kSlabCap = 4ull << 30;  // 4 GiB per KFD BO slab
     constexpr size_t kAlign = 256u;
@@ -1205,20 +1343,20 @@ class HearthAqlEngine final : public HearthAqlBackend {
         slab_sz = next_sz;
         ++end;
       }
-      catalyst::KfdBuffer slab{};
-      if (!kfd_->alloc_coherent_uma(slab_sz, 2ull << 20, slab, err)) return false;
+      GpuBuf slab{};
+      if (!gpu_alloc(slab_sz, 2ull << 20, slab, err)) return false;
       std::vector<size_t> offs(end - idx);
       size_t off = 0;
       for (size_t i = idx; i < end; ++i) {
         off = hearth_detail::align_up(off, kAlign);
         offs[i - idx] = off;
-        *items[i].dst_va = slab.va + off;
-        if (items[i].dst_sc_va) *items[i].dst_sc_va = slab.va + off + items[i].sc_off_in_item;
+        *items[i].dst_va = buf_va(slab) + off;
+        if (items[i].dst_sc_va) *items[i].dst_sc_va = buf_va(slab) + off + items[i].sc_off_in_item;
         off += items[i].bytes;
       }
       auto copy_one = [&](size_t i) {
         const auto& it = items[idx + i];
-        uint8_t* dst = slab.cpu_bytes() + offs[i];
+        uint8_t* dst = buf_bytes(slab) + offs[i];
         if (it.kind == CopyKind::F32ToQ8Soa) {
           uint8_t* dst_qs = dst;
           uint16_t* dst_d = reinterpret_cast<uint16_t*>(dst + it.sc_off_in_item);
@@ -1337,13 +1475,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
           plan(lw.forget[c], dl.forget[c]);
         }
       }
-      if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, loop_off), 2ull << 20, loop_weights_buf_, err)) {
+      if (!gpu_alloc(std::max<size_t>(4096u, loop_off), 2ull << 20, loop_weights_buf_, err)) {
         return false;
       }
       auto copy_f32 = [&](const std::vector<float>& vec, uint64_t& va_field) {
         const size_t off_b = static_cast<size_t>(va_field);
-        std::memcpy(loop_weights_buf_.cpu_bytes() + off_b, vec.data(), vec.size() * sizeof(float));
-        va_field = loop_weights_buf_.va + static_cast<uint64_t>(off_b);
+        std::memcpy(buf_bytes(loop_weights_buf_) + off_b, vec.data(), vec.size() * sizeof(float));
+        va_field = buf_va(loop_weights_buf_) + static_cast<uint64_t>(off_b);
       };
       for (size_t i = 0; i < n_ll; ++i) {
         const auto& lw = loop_sidecar_.layers[i];
@@ -1382,13 +1520,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       }
       if (dyn_off > 0) {
-        if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, dyn_off), 2ull << 20, dyn_lora_buf_, err)) {
+        if (!gpu_alloc(std::max<size_t>(4096u, dyn_off), 2ull << 20, dyn_lora_buf_, err)) {
           return false;
         }
         auto copy_dyn = [&](const std::vector<float>& vec, uint64_t& va_field) {
           const size_t off_b = static_cast<size_t>(va_field);
-          std::memcpy(dyn_lora_buf_.cpu_bytes() + off_b, vec.data(), vec.size() * sizeof(float));
-          va_field = dyn_lora_buf_.va + static_cast<uint64_t>(off_b);
+          std::memcpy(buf_bytes(dyn_lora_buf_) + off_b, vec.data(), vec.size() * sizeof(float));
+          va_field = buf_va(dyn_lora_buf_) + static_cast<uint64_t>(off_b);
         };
         for (int32_t l = 0; l < arch_.n_layers; ++l) {
           for (size_t p = 0; p < 4u; ++p) {
@@ -1404,13 +1542,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
     }
 
     // YaRN inv_freq table.
-    if (!kfd_->alloc_coherent_uma(4096u, 4096u, yarn_freq_buf_, err)) return false;
-    std::memcpy(yarn_freq_buf_.cpu_ptr, yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
+    if (!gpu_alloc(4096u, 4096u, yarn_freq_buf_, err)) return false;
+    std::memcpy(buf_cpu(yarn_freq_buf_), yarn_inv_freq_.data(), sizeof(yarn_inv_freq_));
 
     // SWA-128 ring pool (FP16 K & V).
     const size_t swa_half_bytes = swa_kv_bytes_ / 2u;
-    if (!kfd_->alloc_coherent_uma(swa_half_bytes, 2ull << 20, swa_k_buf_, err)) return false;
-    if (!kfd_->alloc_coherent_uma(swa_half_bytes, 2ull << 20, swa_v_buf_, err)) return false;
+    if (!gpu_alloc(swa_half_bytes, 2ull << 20, swa_k_buf_, err)) return false;
+    if (!gpu_alloc(swa_half_bytes, 2ull << 20, swa_v_buf_, err)) return false;
 
     // Huge shared Global Paged KV pool (FP16 / TQ8 / TQ4; includes per-pass KV on looped layers).
     const size_t total_head_slots =
@@ -1418,12 +1556,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
         static_cast<size_t>(arch_.n_kv_heads) * static_cast<size_t>(opts_.kv_page_tokens);
     const size_t head_payload =
         tq_kv::kv_head_payload_bytes(opts_.global_kv_quant, arch_.head_dim);
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (opts_.elastic_global_kv) {
       const size_t page_bytes = size_t(arch_.n_kv_heads) * opts_.kv_page_tokens * head_payload;
       if (!kv_bands_.init(*kfd_, glob_k_buf_, glob_v_buf_, n_glob_kv_slots_,
                           total_global_pages_, page_bytes, err)) return false;
-    } else if (!kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_k_buf_, err) ||
-               !kfd_->alloc_coherent_uma(total_head_slots * head_payload, 2ull << 20, glob_v_buf_, err)) {
+    } else if (!gpu_alloc(total_head_slots * head_payload, 2ull << 20, glob_k_buf_, err) ||
+               !gpu_alloc(total_head_slots * head_payload, 2ull << 20, glob_v_buf_, err)) {
       return false;
     }
     if (opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
@@ -1438,22 +1577,66 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
         scales_banded_ = true;
       } else {
-        if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_k_sc_buf_, err)) {
+        if (!gpu_alloc(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_k_sc_buf_, err)) {
           return false;
         }
-        if (!kfd_->alloc_coherent_uma(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_v_sc_buf_, err)) {
+        if (!gpu_alloc(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_v_sc_buf_, err)) {
           return false;
         }
       }
     }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (opts_.elastic_global_kv) {
+      const size_t page_all_layers_bytes =
+          static_cast<size_t>(n_glob_kv_slots_) * static_cast<size_t>(arch_.n_kv_heads) *
+          static_cast<size_t>(opts_.kv_page_tokens) * head_payload;
+      if (!metal_kv_pool_.init(
+              metal_dev_, total_global_pages_, page_all_layers_bytes,
+              [this](const catalyst_metal::MetalUmaAlloc& k, const catalyst_metal::MetalUmaAlloc& v) {
+                glob_k_buf_ = k;
+                glob_v_buf_ = v;
+                invalidate_rings();
+              },
+              err)) {
+        return false;
+      }
+      if (opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+        const size_t scale_all_layers_bytes =
+            static_cast<size_t>(n_glob_kv_slots_) * static_cast<size_t>(arch_.n_kv_heads) *
+            static_cast<size_t>(opts_.kv_page_tokens) * sizeof(uint16_t);
+        if (!metal_kv_scale_pool_.init(
+                metal_dev_, total_global_pages_, scale_all_layers_bytes,
+                [this](const catalyst_metal::MetalUmaAlloc& k, const catalyst_metal::MetalUmaAlloc& v) {
+                  glob_k_sc_buf_ = k;
+                  glob_v_sc_buf_ = v;
+                  invalidate_rings();
+                },
+                err)) {
+          return false;
+        }
+        scales_banded_ = true;
+      }
+    } else {
+      if (!gpu_alloc(total_head_slots * head_payload, 2ull << 20, glob_k_buf_, err) ||
+          !gpu_alloc(total_head_slots * head_payload, 2ull << 20, glob_v_buf_, err)) {
+        return false;
+      }
+      if (opts_.global_kv_quant != tq_kv::VellumKvQuantMode::FP16) {
+        if (!gpu_alloc(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_k_sc_buf_, err) ||
+            !gpu_alloc(total_head_slots * sizeof(uint16_t), 2ull << 20, glob_v_sc_buf_, err)) {
+          return false;
+        }
+      }
+    }
+#endif
 
     // Page table [max_slots * max_pages_per_slot].
     const size_t pt_bytes =
         static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t);
-    if (!kfd_->alloc_coherent_uma(std::max<size_t>(4096u, pt_bytes), 4096u, page_table_buf_, err)) {
+    if (!gpu_alloc(std::max<size_t>(4096u, pt_bytes), 4096u, page_table_buf_, err)) {
       return false;
     }
-    std::fill_n(static_cast<int32_t*>(page_table_buf_.cpu_ptr),
+    std::fill_n(static_cast<int32_t*>(buf_cpu(page_table_buf_)),
                 static_cast<size_t>(opts_.max_slots) * static_cast<size_t>(max_pages_per_slot_),
                 -1);
 
@@ -1528,19 +1711,21 @@ class HearthAqlEngine final : public HearthAqlBackend {
       carve(M * static_cast<size_t>(max_dyn_lora_rank_) * sizeof(float), sc_.dyn_lora_z_off);
     }
 
-    if (!kfd_->alloc_coherent_uma(off, 2ull << 20, scratch_buf_, err)) return false;
+    if (!gpu_alloc(off, 2ull << 20, scratch_buf_, err)) return false;
 
-    // Pinned coherent logits output buffer (up to 256 logit rows x 201088 vocab = ~205 MiB).
+    // Pinned coherent logits output buffer (up to 256+ logit rows x 201088 vocab).
     const size_t logit_bytes =
         static_cast<size_t>(max_decode_rows_cap_) * static_cast<size_t>(arch_.vocab_size) * sizeof(float);
-    if (!kfd_->alloc_coherent_uma(logit_bytes, 2ull << 20, logits_buf_, err)) return false;
+    if (!gpu_alloc(logit_bytes, 2ull << 20, logits_buf_, err)) return false;
 
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     // Dynamic kernarg ring buffer (4 MiB holds >8000 kernel argument blocks).
-    if (!kfd_->alloc_coherent_uma(4ull << 20, 4096u, kernarg_ring_buf_, err)) return false;
+    if (!gpu_alloc(4ull << 20, 4096u, kernarg_ring_buf_, err)) return false;
+#endif
     return true;
   }
 
-  bool forward_catalyst_aql(
+  bool forward_catalyst_gpu(
       const HearthMixedFrame& frame,
       HearthForwardOutput& out,
       std::string& err) {
@@ -1555,13 +1740,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
     }
 
     // 1. Populate tokens, row_adapter_ids, row_meta, prefill_tiles, and logit_row_indices in coherent scratch.
-    auto* tok_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.tokens_off);
-    auto* aid_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.row_adapter_off);
+    auto* tok_ptr = reinterpret_cast<int32_t*>(buf_bytes(scratch_buf_) + sc_.tokens_off);
+    auto* aid_ptr = reinterpret_cast<int32_t*>(buf_bytes(scratch_buf_) + sc_.row_adapter_off);
     auto* meta_ptr =
-        reinterpret_cast<hearth_kernels::HearthRowMeta*>(scratch_buf_.cpu_bytes() + sc_.row_meta_off);
+        reinterpret_cast<hearth_kernels::HearthRowMeta*>(buf_bytes(scratch_buf_) + sc_.row_meta_off);
     auto* tile_ptr = reinterpret_cast<hearth_kernels::HearthPrefillTile*>(
-        scratch_buf_.cpu_bytes() + sc_.prefill_tiles_off);
-    auto* lidx_ptr = reinterpret_cast<int32_t*>(scratch_buf_.cpu_bytes() + sc_.logit_row_idx_off);
+        buf_bytes(scratch_buf_) + sc_.prefill_tiles_off);
+    auto* lidx_ptr = reinterpret_cast<int32_t*>(buf_bytes(scratch_buf_) + sc_.logit_row_idx_off);
 
     int32_t r = 0;
     int32_t l_out = 0;
@@ -1621,6 +1806,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
     std::atomic_thread_fence(std::memory_order_release);
 
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (can_prebake) {
       auto it = prebaked_decode_rings_.find(ring_key);
       if (it == prebaked_decode_rings_.end()) {
@@ -1644,14 +1830,39 @@ class HearthAqlEngine final : public HearthAqlBackend {
       if (!kfd_->submit_raw_burst(pkts, /*wait_completion=*/true, err)) return false;
       out.ring_replayed = false;
     }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (can_prebake) {
+      auto it = prebaked_decode_rings_.find(ring_key);
+      if (it == prebaked_decode_rings_.end()) {
+        catalyst_metal::PrebakedMetalSequence seq{};
+        if (!build_frame_sequence(M_decode, 0, M_logit, 0, glob_splits, any_dyn_lora,
+                                  /*prebaked=*/true, &seq, err)) {
+          return false;
+        }
+        it = prebaked_decode_rings_.emplace(ring_key, std::move(seq)).first;
+      }
+      if (!metal_dev_.replay_sequence(it->second, /*wait_completion=*/true, err)) return false;
+      out.ring_replayed = true;
+    } else {
+      catalyst_metal::PrebakedMetalSequence seq{};
+      seq.dispatches.reserve(768);
+      if (!build_frame_sequence(
+              M_decode, M_prefill, M_logit, num_prefill_tiles, glob_splits, any_dyn_lora,
+              /*prebaked=*/false, &seq, err)) {
+        return false;
+      }
+      if (!metal_dev_.replay_sequence(seq, /*wait_completion=*/true, err)) return false;
+      out.ring_replayed = false;
+    }
+#endif
 
     std::atomic_thread_fence(std::memory_order_acquire);
     out.logits = std::span<float>(
-        static_cast<float*>(logits_buf_.cpu_ptr),
+        static_cast<float*>(buf_cpu(logits_buf_)),
         static_cast<size_t>(M_logit) * static_cast<size_t>(arch_.vocab_size));
     out.argmax_ids = (M_logit > 0)
         ? std::span<const int32_t>(
-              reinterpret_cast<const int32_t*>(scratch_buf_.cpu_bytes() + sc_.argmax_ids_off),
+              reinterpret_cast<const int32_t*>(buf_bytes(scratch_buf_) + sc_.argmax_ids_off),
               static_cast<size_t>(M_logit))
         : std::span<const int32_t>{};
     return true;
@@ -1665,8 +1876,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
       int32_t glob_splits,
       bool any_dyn_lora,
       bool prebaked,
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
       catalyst::PrebakedAqlSequence* out_seq,
       std::vector<catalyst::AqlKernelDispatchPacket>* out_pkts,
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      catalyst_metal::PrebakedMetalSequence* out_seq,
+#endif
       std::string& err) {
     const int32_t M = M_decode + M_prefill;
     const int32_t D = arch_.hidden;
@@ -1687,7 +1902,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
         const int v = std::atoi(env);
         if (v >= 8 && v <= 4096) return v;
       }
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      // Metal M3/M4/M5: zero-spill K_TILE=64 wmma32 outperforms wmma64 across all M.
+      return 4096;
+#else
       return 1024;
+#endif
     }();
     const bool use_wmma64_moe = (M >= wmma64_moe_thresh);
     const bool use_wmma32_moe = (!use_wmma64_moe && M >= wmma32_moe_thresh);
@@ -1696,6 +1916,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const int32_t moe_max_tickets =
         std::min(M * 4, arch_.n_experts + (M * 4) / moe_tile_max);
 
+    auto sc_va = [&](size_t off) -> uint64_t { return buf_va(scratch_buf_) + off; };
+
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     uint8_t* ka_host = nullptr;
     uint64_t ka_va = 0;
     size_t ka_cap = 0;
@@ -1717,9 +1940,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
     }
 
     const auto hctx = kfd_->hidden_kernarg_context();
-    auto sc_va = [&](size_t off) -> uint64_t { return scratch_buf_.va + off; };
 
-    auto emit = [&](const catalyst::AqlKernelInfo* ki,
+    auto emit = [&](const GpuKernel* ki,
                     uint32_t gx, uint32_t gy, uint32_t gz,
                     uint16_t bx, uint16_t by, uint16_t bz,
                     auto&& pack_fn) -> bool {
@@ -1729,7 +1951,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         err = "Hearth kernarg slab overflow";
         return false;
       }
-      catalyst::KernargPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
+      GpuArgPacker kp(*ki, std::span<uint8_t>(ka_host + ka_off, ki->kernarg_segment_size));
       if (!pack_fn(kp)) return false;
       if (!kp.finalize(gx, gy, gz, bx, by, bz, err, hctx)) return false;
 
@@ -1746,9 +1968,32 @@ class HearthAqlEngine final : public HearthAqlBackend {
       ka_off += ki->kernarg_segment_size;
       return true;
     };
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    (void)prebaked;
+    catalyst_metal::MetalArgPacker mpacker;
+    auto emit = [&](const GpuKernel* ki,
+                    uint32_t gx, uint32_t gy, uint32_t gz,
+                    uint16_t bx, uint16_t by, uint16_t bz,
+                    auto&& pack_fn) -> bool {
+      if (!ki || !ki->valid()) {
+        err = "Hearth Metal null kernel info";
+        return false;
+      }
+      mpacker.reset();
+      GpuArgPacker kp{mpacker};
+      if (!pack_fn(kp)) return false;
+      mpacker.finalize();
+      const uint32_t arg_off = static_cast<uint32_t>(out_seq->arg_blob.size());
+      const uint32_t arg_sz = static_cast<uint32_t>(mpacker.size());
+      out_seq->arg_blob.insert(out_seq->arg_blob.end(), mpacker.data(), mpacker.data() + arg_sz);
+      out_seq->dispatches.push_back(catalyst_metal::MetalDispatch{
+          ki, gx, gy, gz, bx, by, bz, arg_off, arg_sz, /*barrier=*/true});
+      return true;
+    };
+#endif
 
     // 1. Token embedding lookup.
-    if (!emit(k_.embed_q8, (D + 127) / 128, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+    if (!emit(k_.embed_q8, (D + 127) / 128, M, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
           return kp.push_ptr(dev_token_embd_, err) &&
                  kp.push_ptr(sc_va(sc_.tokens_off), err) &&
                  kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -1770,7 +2015,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
     auto emit_q8_single = [&](uint64_t Wq, uint64_t Wd, int32_t drs, uint64_t B,
                               uint64_t Y, int32_t N_out) -> bool {
       if (M == 1 && !use_wmma_dense) {
-        return emit(k_.q8_gemv_m1, (N_out + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        const bool fast16 = (k_.q8_gemv_m1_fast != nullptr);
+        const auto* kn = fast16 ? k_.q8_gemv_m1_fast : k_.q8_gemv_m1;
+        const uint32_t gx = fast16 ? static_cast<uint32_t>((N_out + 15) / 16)
+                                   : static_cast<uint32_t>((N_out + 7) / 8);
+        return emit(kn, gx, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
           return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
                  kp.push_ptr(B, err) &&
                  kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
@@ -1780,7 +2029,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         });
       }
       if (!use_wmma_dense) {
-        return emit(k_.q8_gemv, (N_out + 3) / 4, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        return emit(k_.q8_gemv, (N_out + 3) / 4, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
           return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
                  kp.push_ptr(B, err) &&
                  kp.push_ptr(sc_va(sc_.h_norm_q8_qs_off), err) &&
@@ -1789,7 +2038,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
                  kp.push<int32_t>(N_out, err) && kp.push<int32_t>(D, err) && kp.push<int32_t>(0, err);
         });
       }
-      return emit(k_.q8_wmma, (N_out + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+      const bool use32 = (k_.q8_wmma32 != nullptr && M <= 32);
+      const auto* kn = use32 ? k_.q8_wmma32 : k_.q8_wmma;
+      const uint32_t gy = use32 ? static_cast<uint32_t>((M + 31) / 32)
+                                : static_cast<uint32_t>((M + 63) / 64);
+      return emit(kn, (N_out + 63) / 64, gy, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
         return kp.push_ptr(Wq, err) && kp.push_ptr(Wd, err) && kp.push<int32_t>(drs, err) &&
                kp.push_ptr(B, err) && kp.push_ptr(sc_va(sc_.h_norm_bf16_off), err) &&
                kp.push_ptr(Y, err) && kp.push<int32_t>(M, err) &&
@@ -1801,20 +2054,20 @@ class HearthAqlEngine final : public HearthAqlBackend {
       const uint64_t msg_va = sc_va(sc_.loop_msgs_off) +
                               static_cast<uint64_t>(site) * static_cast<uint64_t>(M) *
                                   static_cast<uint64_t>(D) * sizeof(float);
-      return emit(k_.loop_ctrl_prep, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+      return emit(k_.loop_ctrl_prep, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
                return kp.push_ptr(x_va, err) && kp.push_ptr(msg_va, err) &&
                       kp.push_ptr(sc_va(sc_.loop_cat_off), err) &&
                       kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                       kp.push<float>(1e-6f, err);
              }) &&
-             emit(k_.loop_ctrl_down, loop_R, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+             emit(k_.loop_ctrl_down, loop_R, M, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                return kp.push_ptr(sc_va(sc_.loop_cat_off), err) &&
                       kp.push_ptr(ll.down[static_cast<size_t>(site)], err) &&
                       kp.push_ptr(sc_va(sc_.loop_z_off), err) &&
                       kp.push<int32_t>(M, err) && kp.push<int32_t>(loop_R, err) &&
                       kp.push<int32_t>(2 * D, err);
              }) &&
-             emit(k_.loop_ctrl_apply, (D + 3) / 4, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+             emit(k_.loop_ctrl_apply, (D + 3) / 4, M, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                return kp.push_ptr(x_va, err) && kp.push_ptr(msg_va, err) &&
                       kp.push_ptr(sc_va(sc_.loop_z_off), err) &&
                       kp.push_ptr(ll.gain[static_cast<size_t>(site)], err) &&
@@ -1833,14 +2086,14 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
       const auto& dp = dev_dyn_loras_[static_cast<size_t>(layer)][static_cast<size_t>(proj_idx)];
       if (dp.rank <= 0) return true;
-      return emit(k_.dyn_lora_down, dp.rank, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+      return emit(k_.dyn_lora_down, dp.rank, M, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                return kp.push_ptr(x_va, err) && kp.push_ptr(dp.a_va, err) &&
                       kp.push_ptr(sc_va(sc_.row_adapter_off), err) &&
                       kp.push_ptr(sc_va(sc_.dyn_lora_z_off), err) &&
                       kp.push<int32_t>(M, err) && kp.push<int32_t>(dp.rank, err) &&
                       kp.push<int32_t>(K, err) && kp.push<int32_t>(num_dyn_loras_, err);
              }) &&
-             emit(k_.dyn_lora_up_add, (N + 3) / 4, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+             emit(k_.dyn_lora_up_add, (N + 3) / 4, M, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                return kp.push_ptr(sc_va(sc_.dyn_lora_z_off), err) && kp.push_ptr(dp.b_va, err) &&
                       kp.push_ptr(sc_va(sc_.row_adapter_off), err) && kp.push_ptr(y_va, err) &&
                       kp.push<int32_t>(M, err) && kp.push<int32_t>(N, err) &&
@@ -1857,7 +2110,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       const bool prev_fused_norm = (vi > 0u) && fuse_next_attn_norm(vi - 1u);
 
       if (v.save_prelude) {
-        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.h_off), err) &&
                      kp.push_ptr(sc_va(sc_.loop_prelude_off), err) &&
                      kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
@@ -1868,7 +2121,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       }
       if (v.load_prelude) {
-        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.loop_prelude_off), err) &&
                      kp.push_ptr(sc_va(sc_.h_off), err) &&
                      kp.push_ptr(0ull, err) && kp.push<int32_t>(0, err) &&
@@ -1882,7 +2135,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       if (v.apply_ctrl) {
         const auto& ll = dev_loop_layers_[static_cast<size_t>(l - loop_sidecar_.start)];
         // Mix previous-pass RMS-normed states into msgs[0..3] (q, k, v, ffn).
-        if (!emit(k_.loop_messages, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.loop_messages, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(prev_states_va, err) &&
                      kp.push_ptr(ll.query, err) &&
                      kp.push_ptr(sc_va(sc_.loop_msgs_off), err) &&
@@ -1892,7 +2145,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
         auto emit_attn_norm_ctrl = [&]() -> bool {
-          return emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+          return emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
             return kp.push_ptr(sc_va(sc_.loop_x_ctrl_off), err) &&
                    kp.push_ptr(dl.attn_norm, err) &&
                    kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
@@ -1923,7 +2176,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       } else {
         // 2a. Bare Attention RMSNorm when not fused into previous visit's moe_reduce_rmsnorm.
         if (!prev_fused_norm) {
-          if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(sc_va(sc_.h_off), err) &&
                        kp.push_ptr(dl.attn_norm, err) &&
                        kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
@@ -1943,7 +2196,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         // 2b. Bare QKV Projection (SOA Q8_0 x Q8_1 sdot4: M=1 2-row, M=2..16 single-pass, M>=17 WMMA64).
         if (M == 1 && !use_wmma_dense) {
           if (!emit(k_.qkv_gemv_m1, (Qdim + KVdim + KVdim + 7) / 8, 1, 1, 128, 1, 1,
-                    [&](catalyst::KernargPacker& kp) {
+                    [&](GpuArgPacker& kp) {
                       return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_d, err) && kp.push_ptr(dl.q_b, err) &&
                              kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_d, err) && kp.push_ptr(dl.k_b, err) &&
                              kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_d, err) && kp.push_ptr(dl.v_b, err) &&
@@ -1961,7 +2214,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           }
         } else if (!use_wmma_dense) {
           if (!emit(k_.qkv_gemv, (Qdim + KVdim + KVdim + 3) / 4, 1, 1, 128, 1, 1,
-                    [&](catalyst::KernargPacker& kp) {
+                    [&](GpuArgPacker& kp) {
                       return kp.push_ptr(dl.q_w, err) && kp.push_ptr(dl.q_d, err) && kp.push_ptr(dl.q_b, err) &&
                              kp.push_ptr(dl.k_w, err) && kp.push_ptr(dl.k_d, err) && kp.push_ptr(dl.k_b, err) &&
                              kp.push_ptr(dl.v_w, err) && kp.push_ptr(dl.v_d, err) && kp.push_ptr(dl.v_b, err) &&
@@ -1992,19 +2245,19 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
 
       // 2c. NeoX YaRN RoPE + Q-FWHT + SWA/Global KV Scatter.
-      if (!emit(k_.rope_scatter, M, arch_.n_q_heads + arch_.n_kv_heads, 1, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+      if (!emit(k_.rope_scatter, M, arch_.n_q_heads + arch_.n_kv_heads, 1, 32, 1, 1, [&](GpuArgPacker& kp) {
             return kp.push_ptr(sc_va(sc_.q_off), err) &&
                    kp.push_ptr(sc_va(sc_.k_off), err) &&
                    kp.push_ptr(sc_va(sc_.v_off), err) &&
-                   kp.push_ptr(yarn_freq_buf_.va, err) &&
+                   kp.push_ptr(buf_va(yarn_freq_buf_), err) &&
                    kp.push_ptr(sc_va(sc_.row_meta_off), err) &&
-                   kp.push_ptr(page_table_buf_.va, err) &&
-                   kp.push_ptr(swa_k_buf_.va, err) &&
-                   kp.push_ptr(swa_v_buf_.va, err) &&
-                   kp.push_ptr(glob_k_buf_.va, err) &&
-                   kp.push_ptr(glob_v_buf_.va, err) &&
-                   kp.push_ptr(glob_k_sc_buf_.va, err) &&
-                   kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                   kp.push_ptr(buf_va(page_table_buf_), err) &&
+                   kp.push_ptr(buf_va(swa_k_buf_), err) &&
+                   kp.push_ptr(buf_va(swa_v_buf_), err) &&
+                   kp.push_ptr(buf_va(glob_k_buf_), err) &&
+                   kp.push_ptr(buf_va(glob_v_buf_), err) &&
+                   kp.push_ptr(buf_va(glob_k_sc_buf_), err) &&
+                   kp.push_ptr(buf_va(glob_v_sc_buf_), err) &&
                    kp.push<int32_t>(M, err) &&
                    kp.push<int32_t>(arch_.n_q_heads, err) &&
                    kp.push<int32_t>(arch_.n_kv_heads, err) &&
@@ -2016,7 +2269,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
                    kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
                    kp.push<int32_t>(opts_.kv_page_tokens, err) &&
                    kp.push<int32_t>(kv_qmode, err) &&
-                   kp.push<float>(yarn_mscale_, err);
+                   kp.push<float>(yarn_mscale_, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                   && kp.push<int32_t>(n_glob_kv_slots_, err)
+#endif
+                   ;
           })) {
         return false;
       }
@@ -2026,16 +2283,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
         const int32_t n_splits = dl.is_swa ? 1 : glob_splits;
         const bool emit_o_q8 = (!use_wmma_dense && !dl.o_is_f32);
         if (n_splits == 1) {
-          if (!emit(k_.attn_dec_single, arch_.n_q_heads, M_decode, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.attn_dec_single, arch_.n_q_heads, M_decode, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(sc_va(sc_.q_off), err) &&
                        kp.push_ptr(sc_va(sc_.row_meta_off), err) &&
-                       kp.push_ptr(page_table_buf_.va, err) &&
-                       kp.push_ptr(swa_k_buf_.va, err) &&
-                       kp.push_ptr(swa_v_buf_.va, err) &&
-                       kp.push_ptr(glob_k_buf_.va, err) &&
-                       kp.push_ptr(glob_v_buf_.va, err) &&
-                       kp.push_ptr(glob_k_sc_buf_.va, err) &&
-                       kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                       kp.push_ptr(buf_va(page_table_buf_), err) &&
+                       kp.push_ptr(buf_va(swa_k_buf_), err) &&
+                       kp.push_ptr(buf_va(swa_v_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_k_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_v_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_k_sc_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_v_sc_buf_), err) &&
                        kp.push_ptr(dl.sinks, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
                        kp.push_ptr(use_wmma_dense ? sc_va(sc_.attn_o_bf16_off) : 0ull, err) &&
@@ -2052,21 +2309,25 @@ class HearthAqlEngine final : public HearthAqlBackend {
                        kp.push<int32_t>(max_pages_per_slot_, err) &&
                        kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
                        kp.push<int32_t>(opts_.kv_page_tokens, err) &&
-                       kp.push<int32_t>(kv_qmode, err);
+                       kp.push<int32_t>(kv_qmode, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                       && kp.push<int32_t>(n_glob_kv_slots_, err)
+#endif
+                       ;
               })) {
             return false;
           }
         } else {
-          if (!emit(k_.attn_dec_split, arch_.n_q_heads, M_decode, n_splits, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.attn_dec_split, arch_.n_q_heads, M_decode, n_splits, 32, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(sc_va(sc_.q_off), err) &&
                        kp.push_ptr(sc_va(sc_.row_meta_off), err) &&
-                       kp.push_ptr(page_table_buf_.va, err) &&
-                       kp.push_ptr(swa_k_buf_.va, err) &&
-                       kp.push_ptr(swa_v_buf_.va, err) &&
-                       kp.push_ptr(glob_k_buf_.va, err) &&
-                       kp.push_ptr(glob_v_buf_.va, err) &&
-                       kp.push_ptr(glob_k_sc_buf_.va, err) &&
-                       kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                       kp.push_ptr(buf_va(page_table_buf_), err) &&
+                       kp.push_ptr(buf_va(swa_k_buf_), err) &&
+                       kp.push_ptr(buf_va(swa_v_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_k_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_v_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_k_sc_buf_), err) &&
+                       kp.push_ptr(buf_va(glob_v_sc_buf_), err) &&
                        kp.push_ptr(sc_va(sc_.split_o_off), err) &&
                        kp.push_ptr(sc_va(sc_.split_ml_off), err) &&
                        kp.push_ptr(dl.sinks, err) &&
@@ -2084,12 +2345,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
                        kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
                        kp.push<int32_t>(opts_.kv_page_tokens, err) &&
                        kp.push<int32_t>(kv_qmode, err) &&
-                       kp.push<int32_t>(n_splits, err);
+                       kp.push<int32_t>(n_splits, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                       && kp.push<int32_t>(n_glob_kv_slots_, err)
+#endif
+                       ;
               })) {
             return false;
           }
           const int32_t apply_inv = (!dl.is_swa && kv_qmode != 0) ? 1 : 0;
-          if (!emit(k_.attn_dec_red, arch_.n_q_heads, M_decode, 1, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.attn_dec_red, arch_.n_q_heads, M_decode, 1, 32, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(sc_va(sc_.split_o_off), err) &&
                        kp.push_ptr(sc_va(sc_.split_ml_off), err) &&
                        kp.push_ptr(dl.sinks, err) &&
@@ -2109,16 +2374,16 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
       // 2e. Prefill Wave32 BF16 WMMA FlashAttn-2 (64-row tiles, Attention Sinks, Fused inv_fwht64).
       if (num_prefill_tiles > 0) {
-        if (!emit(k_.attn_prefill, num_prefill_tiles, arch_.n_q_heads, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.attn_prefill, num_prefill_tiles, arch_.n_q_heads, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.q_off), err) &&
                      kp.push_ptr(sc_va(sc_.prefill_tiles_off), err) &&
-                     kp.push_ptr(page_table_buf_.va, err) &&
-                     kp.push_ptr(swa_k_buf_.va, err) &&
-                     kp.push_ptr(swa_v_buf_.va, err) &&
-                     kp.push_ptr(glob_k_buf_.va, err) &&
-                     kp.push_ptr(glob_v_buf_.va, err) &&
-                     kp.push_ptr(glob_k_sc_buf_.va, err) &&
-                     kp.push_ptr(glob_v_sc_buf_.va, err) &&
+                     kp.push_ptr(buf_va(page_table_buf_), err) &&
+                     kp.push_ptr(buf_va(swa_k_buf_), err) &&
+                     kp.push_ptr(buf_va(swa_v_buf_), err) &&
+                     kp.push_ptr(buf_va(glob_k_buf_), err) &&
+                     kp.push_ptr(buf_va(glob_v_buf_), err) &&
+                     kp.push_ptr(buf_va(glob_k_sc_buf_), err) &&
+                     kp.push_ptr(buf_va(glob_v_sc_buf_), err) &&
                      kp.push_ptr(dl.sinks, err) &&
                      kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
                      kp.push_ptr(use_wmma_dense ? sc_va(sc_.attn_o_bf16_off) : 0ull, err) &&
@@ -2133,7 +2398,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
                      kp.push<int32_t>(max_pages_per_slot_, err) &&
                      kp.push<int32_t>(static_cast<int32_t>(total_global_pages_), err) &&
                      kp.push<int32_t>(opts_.kv_page_tokens, err) &&
-                     kp.push<int32_t>(kv_qmode, err);
+                     kp.push<int32_t>(kv_qmode, err)
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+                     && kp.push<int32_t>(n_glob_kv_slots_, err)
+#endif
+                     ;
             })) {
           return false;
         }
@@ -2142,7 +2411,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       // 2f. O-Projection + Residual Add into h (SOA Q8_0 x Q8_1 sdot4 or BF16 Magic Loom layers).
       if (M == 1 && !use_wmma_dense) {
         if (dl.o_is_f32) {
-          if (!emit(k_.bf16_gemv_m1, (D + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.bf16_gemv_m1, (D + 7) / 8, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_b, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
                        kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -2152,7 +2421,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return false;
           }
         } else {
-          if (!emit(k_.q8_gemv_m1, (D + 7) / 8, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          const bool fast16 = (k_.q8_gemv_m1_fast != nullptr);
+          const auto* kn = fast16 ? k_.q8_gemv_m1_fast : k_.q8_gemv_m1;
+          const uint32_t gx = fast16 ? static_cast<uint32_t>((D + 15) / 16)
+                                     : static_cast<uint32_t>((D + 7) / 8);
+          if (!emit(kn, gx, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_d, err) &&
                        kp.push<int32_t>(dl.o_d_row_stride, err) && kp.push_ptr(dl.o_b, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_q8_qs_off), err) &&
@@ -2166,7 +2439,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       } else if (!use_wmma_dense) {
         if (dl.o_is_f32) {
-          if (!emit(k_.bf16_gemv, (D + 7) / 8, (M + 7) / 8, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.bf16_gemv, (D + 7) / 8, (M + 7) / 8, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_b, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_off), err) &&
                        kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -2176,7 +2449,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return false;
           }
         } else {
-          if (!emit(k_.q8_gemv, (D + 3) / 4, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.q8_gemv, (D + 3) / 4, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_d, err) &&
                        kp.push<int32_t>(dl.o_d_row_stride, err) && kp.push_ptr(dl.o_b, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_q8_qs_off), err) &&
@@ -2190,7 +2463,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       } else {
         if (dl.o_is_f32) {
-          if (!emit(k_.bf16_wmma, (D + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.bf16_wmma, (D + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_b, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_bf16_off), err) &&
                        kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -2200,7 +2473,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
             return false;
           }
         } else {
-          if (!emit(k_.q8_wmma, (D + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          const bool use32 = (k_.q8_wmma32 != nullptr && M <= 32);
+          const auto* kn = use32 ? k_.q8_wmma32 : k_.q8_wmma;
+          const uint32_t gy = use32 ? static_cast<uint32_t>((M + 31) / 32)
+                                    : static_cast<uint32_t>((M + 63) / 64);
+          if (!emit(kn, (D + 63) / 64, gy, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.o_w, err) && kp.push_ptr(dl.o_d, err) &&
                        kp.push<int32_t>(dl.o_d_row_stride, err) && kp.push_ptr(dl.o_b, err) &&
                        kp.push_ptr(sc_va(sc_.attn_o_bf16_off), err) &&
@@ -2226,7 +2503,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
         ffn_norm_in_va = sc_va(sc_.loop_x_ctrl_off);
       }
-      if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+      if (!emit(k_.rmsnorm, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
             return kp.push_ptr(ffn_norm_in_va, err) &&
                    kp.push_ptr(dl.post_attn_norm, err) &&
                    kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
@@ -2245,7 +2522,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       // 2h. F32 Router + Top-4 Softmax (multi-CU parallel GEMV at M<16, fused 256-thr at M>=16).
       if (M < 16) {
         if (!emit(k_.router_gemv, (arch_.n_experts + 3) / 4, M, 1, 128, 1, 1,
-                  [&](catalyst::KernargPacker& kp) {
+                  [&](GpuArgPacker& kp) {
                     return kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
                            kp.push_ptr(dl.router_w, err) &&
                            kp.push_ptr(dl.router_b, err) &&
@@ -2253,7 +2530,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
                            kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(arch_.n_experts, err);
                   }) ||
-            !emit(k_.router_soft, M, 1, 1, 32, 1, 1, [&](catalyst::KernargPacker& kp) {
+            !emit(k_.router_soft, M, 1, 1, 32, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.router_logits_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
@@ -2262,7 +2539,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       } else {
-        if (!emit(k_.router_top4, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.router_top4, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.h_norm_off), err) &&
                      kp.push_ptr(dl.router_w, err) &&
                      kp.push_ptr(dl.router_b, err) &&
@@ -2278,7 +2555,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       // 2i-2j. Grouped SOA MXFP4 MoE W13 (SwiGLU) + W2 (Down + Bias + Fused Weighted atomicAdd!).
       // Eliminates moe_reduce_add dispatch + barrier + down_out scratch bandwidth across ALL M!
       if (M == 1) {
-        if (!emit(k_.moe_w13_m1, (I + 3) / 4, 4, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.moe_w13_m1, (I + 3) / 4, 4, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(dl.gate_qs, err) && kp.push_ptr(dl.gate_sc, err) &&
                      kp.push_ptr(dl.gate_b, err) &&
                      kp.push_ptr(dl.up_qs, err) && kp.push_ptr(dl.up_sc, err) &&
@@ -2295,7 +2572,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
             })) {
           return false;
         }
-        if (!emit(k_.moe_w2_m1, (D + 7) / 8, 4, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.moe_w2_m1, (D + 7) / 8, 4, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(dl.down_qs, err) && kp.push_ptr(dl.down_sc, err) &&
                      kp.push_ptr(dl.down_b, err) &&
                      kp.push<uint64_t>(dl.down_qs_stride, err) &&
@@ -2309,7 +2586,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       } else {
-        if (!emit(k_.bucket_build, 1, 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.bucket_build, 1, 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.topk_ids_off), err) &&
                      kp.push_ptr(sc_va(sc_.tickets_off), err) &&
                      kp.push_ptr(sc_va(sc_.bucket_tok_off), err) &&
@@ -2322,7 +2599,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
 
         if (!use_wmma_moe) {
-          if (!emit(k_.moe_w13_gemv, (I + 3) / 4, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.moe_w13_gemv, (I + 3) / 4, moe_max_tickets, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.gate_qs, err) && kp.push_ptr(dl.gate_sc, err) &&
                        kp.push_ptr(dl.gate_b, err) &&
                        kp.push_ptr(dl.up_qs, err) && kp.push_ptr(dl.up_sc, err) &&
@@ -2342,7 +2619,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
               })) {
             return false;
           }
-          if (!emit(k_.moe_w2_gemv, (D + 7) / 8, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.moe_w2_gemv, (D + 7) / 8, moe_max_tickets, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.down_qs, err) && kp.push_ptr(dl.down_sc, err) &&
                        kp.push_ptr(dl.down_b, err) &&
                        kp.push<uint64_t>(dl.down_qs_stride, err) &&
@@ -2360,7 +2637,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
         } else {
           const auto* k_w13 = use_wmma64_moe ? k_.moe_w13_wmma : k_.moe_w13_wmma32;
           const auto* k_w2 = use_wmma64_moe ? k_.moe_w2_wmma : k_.moe_w2_wmma32;
-          if (!emit(k_w13, (I + 63) / 64, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_w13, (I + 63) / 64, moe_max_tickets, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.gate_qs, err) && kp.push_ptr(dl.gate_sc, err) &&
                        kp.push_ptr(dl.gate_b, err) &&
                        kp.push_ptr(dl.up_qs, err) && kp.push_ptr(dl.up_sc, err) &&
@@ -2380,7 +2657,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
               })) {
             return false;
           }
-          if (!emit(k_w2, (D + 63) / 64, moe_max_tickets, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_w2, (D + 63) / 64, moe_max_tickets, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(dl.down_qs, err) && kp.push_ptr(dl.down_sc, err) &&
                        kp.push_ptr(dl.down_b, err) &&
                        kp.push<uint64_t>(dl.down_qs_stride, err) &&
@@ -2402,7 +2679,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       const bool is_last_visit = (vi + 1u == visits_.size());
       if (fuse_next_attn_norm(vi)) {
         const auto& next_dl = dev_layers_[static_cast<size_t>(visits_[vi + 1u].layer)];
-        if (!emit(k_.moe_reduce_rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.moe_reduce_rmsnorm, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
                      kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -2417,7 +2694,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       } else if (is_last_visit && fuse_final_norm) {
-        if (!emit(k_.moe_reduce_rmsnorm, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.moe_reduce_rmsnorm, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
                      kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -2432,7 +2709,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       } else {
-        if (!emit(k_.moe_reduce, (D + 127) / 128, M, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.moe_reduce, (D + 127) / 128, M, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.moe_down_off), err) &&
                      kp.push_ptr(sc_va(sc_.topk_weights_off), err) &&
                      kp.push_ptr(sc_va(sc_.h_off), err) &&
@@ -2444,7 +2721,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
       if (v.record_state) {
         const int32_t st_idx = loop_sidecar_.end - 1 - l;
-        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.loop_copy_rms, M, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(sc_va(sc_.h_off), err) &&
                      kp.push_ptr(0ull, err) &&
                      kp.push_ptr(cur_states_va, err) &&
@@ -2465,7 +2742,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       if (!fuse_final_norm) {
         uint64_t final_in_va = sc_va(sc_.h_off);
         if (M_logit != M || M_prefill > 0) {
-          if (!emit(k_.gather_rows, (D + 127) / 128, M_logit, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+          if (!emit(k_.gather_rows, (D + 127) / 128, M_logit, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
                 return kp.push_ptr(sc_va(sc_.h_off), err) &&
                        kp.push_ptr(sc_va(sc_.logit_row_idx_off), err) &&
                        kp.push_ptr(sc_va(sc_.logit_h_off), err) &&
@@ -2476,7 +2753,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
           final_in_va = sc_va(sc_.logit_h_off);
         }
 
-        if (!emit(k_.rmsnorm, M_logit, 1, 1, 256, 1, 1, [&](catalyst::KernargPacker& kp) {
+        if (!emit(k_.rmsnorm, M_logit, 1, 1, 256, 1, 1, [&](GpuArgPacker& kp) {
               return kp.push_ptr(final_in_va, err) &&
                      kp.push_ptr(dev_output_norm_, err) &&
                      kp.push_ptr(sc_va(sc_.logit_h_norm_off), err) &&
@@ -2493,15 +2770,19 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
 
       if (M_logit == 1) {
-        if (!emit(k_.q8_gemv_m1, (arch_.vocab_size + 7) / 8, 1, 1, 128, 1, 1,
-                  [&](catalyst::KernargPacker& kp) {
+        const bool fast16 = (k_.q8_gemv_m1_fast != nullptr);
+        const auto* kn = fast16 ? k_.q8_gemv_m1_fast : k_.q8_gemv_m1;
+        const uint32_t gx = fast16 ? static_cast<uint32_t>((arch_.vocab_size + 15) / 16)
+                                   : static_cast<uint32_t>((arch_.vocab_size + 7) / 8);
+        if (!emit(kn, gx, 1, 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
                     return kp.push_ptr(dev_output_weight_, err) &&
                            kp.push_ptr(dev_output_weight_d_, err) &&
                            kp.push<int32_t>(dev_output_d_row_stride_, err) &&
                            kp.push_ptr(0ull, err) &&
                            kp.push_ptr(sc_va(sc_.logit_h_norm_q8_qs_off), err) &&
                            kp.push_ptr(sc_va(sc_.logit_h_norm_q8_d_off), err) &&
-                           kp.push_ptr(logits_buf_.va, err) &&
+                           kp.push_ptr(buf_va(logits_buf_), err) &&
                            kp.push<int32_t>(arch_.vocab_size, err) &&
                            kp.push<int32_t>(D, err) &&
                            kp.push<int32_t>(0, err);
@@ -2510,14 +2791,14 @@ class HearthAqlEngine final : public HearthAqlBackend {
         }
       } else if (!use_wmma_unembed) {
         if (!emit(k_.q8_gemv, (arch_.vocab_size + 3) / 4, 1, 1, 128, 1, 1,
-                  [&](catalyst::KernargPacker& kp) {
+                  [&](GpuArgPacker& kp) {
                     return kp.push_ptr(dev_output_weight_, err) &&
                            kp.push_ptr(dev_output_weight_d_, err) &&
                            kp.push<int32_t>(dev_output_d_row_stride_, err) &&
                            kp.push_ptr(0ull, err) &&
                            kp.push_ptr(sc_va(sc_.logit_h_norm_q8_qs_off), err) &&
                            kp.push_ptr(sc_va(sc_.logit_h_norm_q8_d_off), err) &&
-                           kp.push_ptr(logits_buf_.va, err) &&
+                           kp.push_ptr(buf_va(logits_buf_), err) &&
                            kp.push<int32_t>(M_logit, err) &&
                            kp.push<int32_t>(arch_.vocab_size, err) &&
                            kp.push<int32_t>(D, err) &&
@@ -2526,14 +2807,18 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       } else {
-        if (!emit(k_.q8_wmma, (arch_.vocab_size + 63) / 64, (M_logit + 63) / 64, 1, 128, 1, 1,
-                  [&](catalyst::KernargPacker& kp) {
+        const bool use32 = (k_.q8_wmma32 != nullptr && M_logit <= 32);
+        const auto* kn = use32 ? k_.q8_wmma32 : k_.q8_wmma;
+        const uint32_t gy = use32 ? static_cast<uint32_t>((M_logit + 31) / 32)
+                                  : static_cast<uint32_t>((M_logit + 63) / 64);
+        if (!emit(kn, (arch_.vocab_size + 63) / 64, gy, 1, 128, 1, 1,
+                  [&](GpuArgPacker& kp) {
                     return kp.push_ptr(dev_output_weight_, err) &&
                            kp.push_ptr(dev_output_weight_d_, err) &&
                            kp.push<int32_t>(dev_output_d_row_stride_, err) &&
                            kp.push_ptr(0ull, err) &&
                            kp.push_ptr(sc_va(sc_.logit_h_norm_bf16_off), err) &&
-                           kp.push_ptr(logits_buf_.va, err) &&
+                           kp.push_ptr(buf_va(logits_buf_), err) &&
                            kp.push<int32_t>(M_logit, err) &&
                            kp.push<int32_t>(arch_.vocab_size, err) &&
                            kp.push<int32_t>(D, err) &&
@@ -2544,8 +2829,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
 
       if (!emit(k_.argmax_f32, M_logit, 1, 1, 256, 1, 1,
-                [&](catalyst::KernargPacker& kp) {
-                  return kp.push_ptr(logits_buf_.va, err) &&
+                [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(buf_va(logits_buf_), err) &&
                          kp.push_ptr(sc_va(sc_.argmax_ids_off), err) &&
                          kp.push<int32_t>(M_logit, err) &&
                          kp.push<int32_t>(arch_.vocab_size, err);
@@ -2554,9 +2839,11 @@ class HearthAqlEngine final : public HearthAqlBackend {
       }
     }
 
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     if (prebaked) {
       if (!out_seq->finalize_fence_scopes(0ull, err)) return false;
     }
+#endif
     return true;
   }
 
@@ -2579,33 +2866,41 @@ class HearthAqlEngine final : public HearthAqlBackend {
     size_t dyn_lora_z_off = 0;
   };
 
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
   std::unique_ptr<catalyst::KfdRuntime> kfd_;
   catalyst::HsacoModule hsaco_{};
+  catalyst::KvBands kv_bands_;
+  catalyst::KvBands kv_scale_bands_;
+  GpuBuf kernarg_ring_buf_{};
+  std::unordered_map<uint64_t, catalyst::PrebakedAqlSequence> prebaked_decode_rings_;
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  catalyst_metal::MetalDevice metal_dev_{};
+  catalyst_metal::MetalModule metal_mod_{};
+  catalyst_metal::MetalKvPool metal_kv_pool_{};
+  catalyst_metal::MetalKvPool metal_kv_scale_pool_{};
+  std::unordered_map<uint64_t, catalyst_metal::PrebakedMetalSequence> prebaked_decode_rings_;
+#endif
   KernelSet k_{};
-  std::vector<catalyst::KfdBuffer> weight_slabs_;
-  catalyst::KfdBuffer loop_weights_buf_{};
+  std::vector<GpuBuf> weight_slabs_;
+  GpuBuf loop_weights_buf_{};
   std::vector<DevLoopLayerPtrs> dev_loop_layers_;
-  catalyst::KfdBuffer dyn_lora_buf_{};
+  GpuBuf dyn_lora_buf_{};
   std::vector<std::array<DevDynLoraProj, 4>> dev_dyn_loras_;
   uint64_t dev_token_embd_ = 0, dev_output_norm_ = 0;
   uint64_t dev_output_weight_ = 0, dev_output_weight_d_ = 0;
   int32_t dev_output_d_row_stride_ = 0;
   std::vector<DevLayerPtrs> dev_layers_;
-  catalyst::KfdBuffer yarn_freq_buf_{};
-  catalyst::KfdBuffer swa_k_buf_{}, swa_v_buf_{};
-  catalyst::KfdBuffer glob_k_buf_{}, glob_v_buf_{}, glob_k_sc_buf_{}, glob_v_sc_buf_{};
-  catalyst::KvBands kv_bands_;
-  catalyst::KvBands kv_scale_bands_;
+  GpuBuf yarn_freq_buf_{};
+  GpuBuf swa_k_buf_{}, swa_v_buf_{};
+  GpuBuf glob_k_buf_{}, glob_v_buf_{}, glob_k_sc_buf_{}, glob_v_sc_buf_{};
   bool scales_banded_ = false;
-  catalyst::KfdBuffer page_table_buf_{};
-  catalyst::KfdBuffer scratch_buf_{};
-  catalyst::KfdBuffer kernarg_ring_buf_{};
-  catalyst::KfdBuffer logits_buf_{};
+  GpuBuf page_table_buf_{};
+  GpuBuf scratch_buf_{};
+  GpuBuf logits_buf_{};
   ScratchLayout sc_{};
   int32_t max_frame_rows_ = 0;
   int32_t max_decode_splits_ = 16;
   int32_t max_decode_rows_cap_ = 256;
-  std::unordered_map<uint64_t, catalyst::PrebakedAqlSequence> prebaked_decode_rings_;
 #endif
 
   // =========================================================================

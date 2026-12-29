@@ -122,7 +122,8 @@ struct HearthInitOptions {
   //   - TQ8: min(max_slots * max_ctx_per_slot, 1,966,080 tokens)
   //   - FP16: min(max_slots * max_ctx_per_slot, 1,048,576 tokens)
   int64_t total_global_kv_tokens = 0;
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL)
   bool elastic_global_kv = true;
 #else
   bool elastic_global_kv = false;
