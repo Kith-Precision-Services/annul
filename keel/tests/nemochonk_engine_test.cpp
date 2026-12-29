@@ -5545,17 +5545,74 @@ int main() {
         const int32_t tid = (i == 0) ? anchor_tok : ref1.mask_id;
         assert(eng.lookup_token_embedding(tid, std::span<float>(x0.data() + i * 128, 128u), err));
       }
-      auto ref_sub = ref_dflash2_forward(ref1, all_h, 6, x0, ref1.block_size, sub_head_f32, 128);
+      // On Catalyst-AQL the default d2t draft head shadow is symmetric Q4_0 (draft_head_shadow_is_q4()),
+      // so match its exact block-32 Q4_0 quantization for tight kernel parity and also check Q8_0 alignment.
+      std::vector<float> expected_head_f32 = sub_head_f32;
+      const bool head_is_q4 = eng.draft_head_shadow_is_q4();
+      if (head_is_q4) {
+        auto f16_to_f32_local = [](uint16_t h) -> float {
+          const uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
+          uint32_t e = (h >> 10u) & 0x1fu, mn = h & 0x3ffu, bits = 0;
+          if (e == 0) {
+            if (mn == 0) bits = s;
+            else { e = 1; while ((mn & 0x400u) == 0) { mn <<= 1u; e--; } mn &= 0x3ffu; bits = s | ((e + 112u) << 23u) | (mn << 13u); }
+          } else if (e == 31) bits = s | 0x7f800000u | (mn << 13u);
+          else bits = s | ((e + 112u) << 23u) | (mn << 13u);
+          float f = 0.0f; std::memcpy(&f, &bits, 4); return f;
+        };
+        auto f32_to_f16_rne = [](float f) -> uint16_t {
+          uint32_t x = 0; std::memcpy(&x, &f, 4);
+          const uint32_t sign = (x >> 16u) & 0x8000u;
+          const int32_t exp = static_cast<int32_t>((x >> 23u) & 0xffu) - 127;
+          uint32_t mant = x & 0x7fffffu;
+          if (exp == 128) return static_cast<uint16_t>(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+          if (exp > 15) return static_cast<uint16_t>(sign | 0x7c00u);
+          if (exp >= -14) {
+            const uint32_t rnd = mant + 0x00000fffu + ((mant >> 13u) & 1u);
+            if (rnd & 0x00800000u) return (exp + 1 > 15) ? static_cast<uint16_t>(sign | 0x7c00u)
+                                                         : static_cast<uint16_t>(sign | static_cast<uint32_t>((exp + 16) << 10u));
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | (rnd >> 13u));
+          }
+          if (exp < -24) return static_cast<uint16_t>(sign);
+          mant |= 0x00800000u;
+          const uint32_t sh = static_cast<uint32_t>(-14 - exp);
+          const uint32_t rnd = mant + ((1u << (sh + 12u)) - 1u) + ((mant >> (sh + 13u)) & 1u);
+          return static_cast<uint16_t>(sign | (rnd >> (sh + 13u)));
+        };
+        for (size_t r = 0; r < 128u; ++r) {
+          for (size_t b = 0; b < 4u; ++b) {
+            float* blk = expected_head_f32.data() + r * 128u + b * 32u;
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32u; ++j) amax = std::max(amax, std::fabs(blk[j]));
+            const float d = f16_to_f32_local(f32_to_f16_rne(amax / 7.0f));
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            for (size_t j = 0; j < 32u; ++j) {
+              const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(blk[j] * id)), -7, 7);
+              blk[j] = d * static_cast<float>(q);
+            }
+          }
+        }
+      }
+      auto ref_sub_q8 = ref_dflash2_forward(ref1, all_h, 6, x0, ref1.block_size, sub_head_f32, 128);
+      auto ref_sub = head_is_q4
+                         ? ref_dflash2_forward(ref1, all_h, 6, x0, ref1.block_size, expected_head_f32, 128)
+                         : ref_sub_q8;
       float worst_d2t = 0.0f;
       float worst_d2t_cos = 1.0f;
+      float worst_q8_cos = 1.0f;
       for (size_t r = 0; r < draft_logits.size(); ++r) {
         worst_d2t = std::max(worst_d2t, max_abs_diff_vec(draft_logits[r], ref_sub[r]));
         worst_d2t_cos = std::min(worst_d2t_cos, cosine_similarity_vec(draft_logits[r], ref_sub[r]));
+        worst_q8_cos = std::min(worst_q8_cos, cosine_similarity_vec(draft_logits[r], ref_sub_q8[r]));
         const int32_t ref_tid = d2t[static_cast<size_t>(best_word(ref_sub[r]))];
+        assert(same_best_word(ref_sub[r], best_word(ref_sub[r]),
+                              static_cast<int32_t>(std::find(d2t.begin(), d2t.end(), draft_toks[r]) - d2t.begin()),
+                              3e-2f));
         if (!kOnAmd) assert(draft_toks[r] == ref_tid);
       }
 #if defined(ANNUL_HAS_CATALYST_METAL) || defined(ANNUL_HAS_CATALYST_AQL)
-      assert(worst_d2t_cos > 0.999f && worst_d2t < (kOnAmd ? 8e-2f : 3e-2f));
+      assert(worst_d2t_cos > 0.9995f && worst_d2t < 3e-2f);
+      assert(worst_q8_cos > 0.990f);
 #else
       assert(worst_d2t < 1e-3f);
 #endif
@@ -5568,7 +5625,8 @@ int main() {
         assert(mr.is_draft_vocab);
         assert(d2t[static_cast<size_t>(mr.best_id)] == mp_toks[&mr - mp_rows.data()]);
       }
-      std::printf("[PASS] DFlash-2 5L d2t-128 sliced draft head parity (max_diff=%.2e, min_p remapped exact)!\n", worst_d2t);
+      std::printf("[PASS] DFlash-2 5L d2t-128 sliced draft head parity (head=%s, max_diff=%.2e, cos=%.6f, q8_cos=%.6f, min_p remapped exact)!\n",
+                  head_is_q4 ? "Q4Soa" : "Q8Soa", worst_d2t, worst_d2t_cos, worst_q8_cos);
     });
 
     // 3. Multi-Tap (taps=[0,1]) End-to-End Lossless Speculative Verify+Rollback AR Parity + Layer-Group Tap Capture + Checkpoint Sync
