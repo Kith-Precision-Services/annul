@@ -3310,7 +3310,7 @@ void test_shared_prefix_batch_parity_and_caching() {
   {
     NanoMmServerConfig cfg;
     cfg.model_path = tmp_dir.string();
-    cfg.bind_host = "10.0.0.2";
+    cfg.bind_host = "192.0.2.2";
     cfg.device = RequestedDevice::Cpu;
     cfg.max_slots = 2;
     cfg.max_ctx = 512;

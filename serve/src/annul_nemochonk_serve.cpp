@@ -4050,7 +4050,7 @@ class NanoScheduler {
         const bool slice_finishes_chunk = (b_end >= n_blocks);
         if (b_begin == 0) {
           s.active_chunk_len = chunk;
-          if (is_last) s.prefill_base_mtp_pos = engine_.active_mtp_pos();
+          if (is_last) s.prefill_base_mtp_pos = static_cast<int32_t>(s.prefill_off);
         }
 
         const bool need_logits =
@@ -4573,6 +4573,9 @@ class NanoScheduler {
                     (std::string_view(engine_.backend_name()) == "catalyst-metal");
                 if (!metal_backend || B <= 4) {
                   bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
+                } else if (B <= 16 && engine_.has_metal_fitq2_grouped_active_m16() &&
+                           mtp_auto_gate_.should_use_mtp(B)) {
+                  bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
                 }
               }
             }
@@ -4669,6 +4672,10 @@ class NanoScheduler {
                 if (bat_ms > 0.0) {
                   const double step_tps = 1000.0 / bat_ms;
                   read_ledger_.on_decode_wave(bat_ms, step_tps, eff_read_floor);
+                  if (run_sids.size() >= 5 && run_sids.size() <= 16) {
+                    mtp_auto_gate_.record(static_cast<int32_t>(run_sids.size()), /*used_mtp=*/false,
+                                          bat_ms, run_sids.size());
+                  }
                   if (run_sids.size() >= 2) {
                     if (ema_batched_slot_tps_ <= 0.0) {
                       ema_batched_slot_tps_ = step_tps;
@@ -6271,6 +6278,10 @@ class NanoScheduler {
       const double eff_read_floor =
           kps::serve::resolve_effective_read_floor_tps(opts_.read_floor_tps, opts_.min_slot_tps);
       read_ledger_.on_decode_wave(bat_ms, step_tps, eff_read_floor);
+      if (D_draft == 1 && B >= 5 && B <= 16) {
+        mtp_auto_gate_.record(B, /*used_mtp=*/true, bat_ms,
+                              std::max<size_t>(static_cast<size_t>(B), total_emitted));
+      }
       if (B >= 2) {
         if (ema_batched_slot_tps_ <= 0.0) {
           ema_batched_slot_tps_ = step_tps;
@@ -6335,7 +6346,60 @@ class NanoScheduler {
   uint64_t pressure_evictions_{0};
   double ema_batched_slot_tps_{0.0};
   double ema_batched_k_{0.0};
+  struct MtpBatchAutoGate {
+    struct Bucket {
+      double ema_mtp_tps{0.0};
+      double ema_plain_tps{0.0};
+      uint32_t mtp_samples{0};
+      uint32_t plain_samples{0};
+      uint32_t waves_since_probe{0};
+      uint32_t reprobe_left{0};
+      bool reprobing_mtp{false};
+    };
+    static constexpr uint32_t kWarmupWaves = 2;
+    static constexpr uint32_t kReprobeInterval = 64;
+    static constexpr uint32_t kReprobeWaves = 2;
+    Bucket buckets[2]{};  // [0]: B in [5..8], [1]: B in [9..16]
+
+    static int bucket_idx(int32_t B) noexcept { return (B <= 8) ? 0 : 1; }
+
+    bool should_use_mtp(int32_t B) noexcept {
+      if (B < 5 || B > 16) return false;
+      Bucket& bk = buckets[bucket_idx(B)];
+      if (bk.plain_samples < kWarmupWaves) return false;
+      if (bk.mtp_samples < kWarmupWaves) return true;
+      if (bk.reprobe_left > 0) return bk.reprobing_mtp;
+      if (bk.waves_since_probe >= kReprobeInterval) {
+        bk.reprobing_mtp = !(bk.ema_mtp_tps > bk.ema_plain_tps);
+        bk.reprobe_left = kReprobeWaves;
+        bk.waves_since_probe = 0;
+        return bk.reprobing_mtp;
+      }
+      return bk.ema_mtp_tps > bk.ema_plain_tps;
+    }
+
+    void record(int32_t B, bool used_mtp, double elapsed_ms, size_t tokens_emitted) noexcept {
+      if (B < 5 || B > 16 || elapsed_ms <= 0.0 || tokens_emitted == 0) return;
+      Bucket& bk = buckets[bucket_idx(B)];
+      const double slot_tps =
+          (1000.0 * static_cast<double>(tokens_emitted)) / (static_cast<double>(B) * elapsed_ms);
+      if (used_mtp) {
+        bk.ema_mtp_tps = (bk.mtp_samples == 0) ? slot_tps : (0.35 * slot_tps + 0.65 * bk.ema_mtp_tps);
+        ++bk.mtp_samples;
+      } else {
+        bk.ema_plain_tps = (bk.plain_samples == 0) ? slot_tps : (0.35 * slot_tps + 0.65 * bk.ema_plain_tps);
+        ++bk.plain_samples;
+      }
+      if (bk.reprobe_left > 0) {
+        --bk.reprobe_left;
+      } else if (bk.plain_samples >= kWarmupWaves && bk.mtp_samples >= kWarmupWaves) {
+        ++bk.waves_since_probe;
+      }
+    }
+  };
+
   kps::serve::ReadShareLedger read_ledger_{};
+  MtpBatchAutoGate mtp_auto_gate_{};
   kps::serve::CpuDraftPolicy cpu_draft_policy_{};
   kps::serve::SamDraftPolicy sam_policy_{};
   std::unique_ptr<kps::serve::NgramMapPool> ngram_pool_;

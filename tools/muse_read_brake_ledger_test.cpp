@@ -35,7 +35,7 @@ static double realised_read_share(double write_tps, double floor_tps, double wav
 }
 
 int main() {
-  const double F = 10.0;  // Neil's promise, 2026-12-28
+  const double F = 10.0;  // Configured writer tok/s floor beside cold reads.
 
   std::printf("\n== A. THE BRAKE IS THE PROMISE, not a per-card constant ==\n");
   check(near(ReadShareLedger::share_for(50.0, F), 0.80),

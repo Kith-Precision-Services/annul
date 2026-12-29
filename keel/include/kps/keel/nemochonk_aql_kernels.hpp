@@ -5838,6 +5838,86 @@ extern "C" __global__ void __launch_bounds__(128) k_nc_mqa256_slots_wmma_tq4(
       wave, lane, l16, lhi, smem.sO_sb);
 }
 
+// 32L. Exact FP32 multi-slot MQA-256 TQ4 decode/MTP attention for small batch B <= 4
+// (matches solo k_nc_sparse_mqa256_attn_tq4 to < 1e-5 while launching n_heads * B WGs across 40 CUs).
+// Grid: (n_heads=16, B, 1), Block: 64 (Wave 0 = sb0 0..127, Wave 1 = sb1 128..255; lane=32 -> 4 elems).
+extern "C" __global__ void __launch_bounds__(64) k_nc_mqa256_slots_attn_tq4(
+    const float* __restrict__ Q_rot,          // [B, n_heads * 256]
+    const uint64_t* __restrict__ k_ptrs,      // [B] -> uint8_t* TQ4 (144 B/row)
+    const uint64_t* __restrict__ v_ptrs,      // [B] -> uint8_t* TQ4 (144 B/row)
+    const int32_t* __restrict__ pos_arr,      // [B]
+    const int32_t* __restrict__ topk_idx,     // [B, topk] (nullable)
+    const int32_t* __restrict__ topk_row_arr, // [B]
+    float* __restrict__ out,                  // [B, n_heads * 256]
+    int32_t B,
+    int32_t n_heads,
+    int32_t topk) {
+  const int32_t h = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  if (h >= n_heads || m >= B) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t sb = tid >> 5;   // 0..1
+  const int32_t lane = tid & 31; // 0..31 -> 4 elems
+  const float lut_reg = kps::keel::tq_kv::dev_tq4_lut_init(lane);
+
+  const uint8_t* K_cache = reinterpret_cast<const uint8_t*>(k_ptrs[m]);
+  const uint8_t* V_cache = reinterpret_cast<const uint8_t*>(v_ptrs[m]);
+  const int32_t seq_len = pos_arr[m] + 1;
+  const int32_t trow = (topk_idx && topk_row_arr) ? topk_row_arr[m] : -1;
+  const bool use_sparse = (trow >= 0 && seq_len > topk);
+  const int32_t n_attend = use_sparse ? topk : seq_len;
+  const int32_t* idx_row = use_sparse ? (topk_idx + static_cast<size_t>(trow) * topk) : nullptr;
+
+  const size_t q_off = (static_cast<size_t>(m) * n_heads + h) * 256u + sb * 128u + lane * 4u;
+  const float4 q_raw = *reinterpret_cast<const float4*>(Q_rot + q_off);
+  const float4 qv = make_float4(
+      q_raw.x * 0.0625f, q_raw.y * 0.0625f, q_raw.z * 0.0625f, q_raw.w * 0.0625f);
+
+  float run_max = -1e30f;
+  float run_sum = 0.0f;
+  float4 acc_o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  __shared__ float s_dot[2];
+
+  for (int32_t i = 0; i < n_attend; ++i) {
+    const int32_t t = use_sparse ? idx_row[i] : i;
+    if (t < 0 || t >= seq_len) continue;
+
+    const uint8_t* krow = K_cache + static_cast<size_t>(t) * kNcTq4KvRowBytes;
+    const uint16_t knib = reinterpret_cast<const uint16_t*>(krow + sb * 64)[lane];
+    const float kalpha = dev_f16_to_f32(reinterpret_cast<const uint16_t*>(krow + 128)[sb]);
+    const float4 kv = kps::keel::tq_kv::dev_tq4_unpack4_lut_f32(knib, lut_reg, kalpha);
+    const float wdot = nc_wave_sum(fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))));
+    if (lane == 0) s_dot[sb] = wdot;
+    __syncthreads();
+
+    const float score = s_dot[0] + s_dot[1];
+    const float new_max = fmaxf(run_max, score);
+    const float alpha = expf(run_max - new_max);
+    const float p = expf(score - new_max);
+
+    const uint8_t* vrow = V_cache + static_cast<size_t>(t) * kNcTq4KvRowBytes;
+    const uint16_t vnib = reinterpret_cast<const uint16_t*>(vrow + sb * 64)[lane];
+    const float valpha = dev_f16_to_f32(reinterpret_cast<const uint16_t*>(vrow + 128)[sb]);
+    const float4 vv = kps::keel::tq_kv::dev_tq4_unpack4_lut_f32(vnib, lut_reg, valpha);
+    acc_o.x = fmaf(p, vv.x, acc_o.x * alpha);
+    acc_o.y = fmaf(p, vv.y, acc_o.y * alpha);
+    acc_o.z = fmaf(p, vv.z, acc_o.z * alpha);
+    acc_o.w = fmaf(p, vv.w, acc_o.w * alpha);
+    run_sum = fmaf(run_sum, alpha, p);
+    run_max = new_max;
+    __syncthreads();
+  }
+
+  const float inv_sum = (run_sum > 0.0f) ? (1.0f / run_sum) : 0.0f;
+  acc_o.x *= inv_sum;
+  acc_o.y *= inv_sum;
+  acc_o.z *= inv_sum;
+  acc_o.w *= inv_sum;
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      acc_o, lane, /*inverse=*/true, sb ? kps::keel::tq_kv::kFwhtSb1Salt : 0u);
+  *reinterpret_cast<float4*>(out + q_off) = acc_o;
+}
+
 // ===========================================================================
 // 33. R2: SoloSpec Engine & Tree-Verify Kernels
 // ===========================================================================

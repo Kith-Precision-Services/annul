@@ -1283,17 +1283,22 @@ class NemoChonkAqlEngine {
       bool warm_mtp,
       std::string& err) {
     const int32_t N = static_cast<int32_t>(tokens.size());
-    const bool need_h = (warm_mtp && has_mtp() && N > 1 && opts_.warm_mtp_max_tokens > 0 && all_h != nullptr);
+    const bool need_h = (warm_mtp && has_mtp() && N > 1 && opts_.warm_mtp_max_tokens > 0 &&
+                         all_h != nullptr &&
+                         all_h->size() == static_cast<size_t>(N) * static_cast<size_t>(arch_.dim));
     if (need_h) {
+      const int32_t chunk_base = std::max<int32_t>(0, active_pos() - N);
+      const int32_t eff_base = (base_m == 0 && chunk_base > 0) ? chunk_base : base_m;
+      const int32_t prev_mtp_pos = active_mtp_pos();
       const int32_t n_warm = std::min<int32_t>(N - 1, opts_.warm_mtp_max_tokens);
       const int32_t start_p = (N - 1) - n_warm;
-      if (start_p > 0 || active_pos() == N) {
-        set_active_mtp_valid_start(base_m + start_p);
+      if (start_p > 0 || active_pos() == N || eff_base > prev_mtp_pos) {
+        set_active_mtp_valid_start(eff_base + start_p);
       }
       const int32_t D = arch_.dim;
       for (int32_t p = start_p; p + 1 < N; ++p) {
         int32_t dummy_tok = 0;
-        if (!forward_mtp_one_ext(tokens[static_cast<size_t>(p + 1)], base_m + p,
+        if (!forward_mtp_one_ext(tokens[static_cast<size_t>(p + 1)], eff_base + p,
                                  all_h->data() + static_cast<size_t>(p) * D,
                                  /*compute_logits=*/false, dummy_tok, err)) {
           return false;
@@ -2936,6 +2941,24 @@ class NemoChonkAqlEngine {
     return false;
 #endif
   }
+  [[nodiscard]] bool has_aql_mqa_slots_attn_tq4() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return k_.mqa_slots_attn_tq4 != nullptr;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] bool has_metal_fitq2_grouped_active_m16() const noexcept {
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    static const bool enabled = []() {
+      const char* v = std::getenv("ANNUL_METAL_FITQ2_ACTIVE_M16");
+      return (v != nullptr && v[0] == '1');
+    }();
+    return enabled && mk_.moe_group_sort_active != nullptr && mk_.fitq2_moe_grouped_active_m16 != nullptr;
+#else
+    return false;
+#endif
+  }
   [[nodiscard]] bool draft_head_shadow_is_q8() const noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
     return dev_output_w_q8_.kind == MatKind::Q8Soa;
@@ -4370,6 +4393,7 @@ class NemoChonkAqlEngine {
     const catalyst::AqlKernelInfo* dsa_scores_slots_tq4 = nullptr;
     const catalyst::AqlKernelInfo* mqa_attn_tq4 = nullptr;
     const catalyst::AqlKernelInfo* mqa_slots_wmma_tq4 = nullptr;
+    const catalyst::AqlKernelInfo* mqa_slots_attn_tq4 = nullptr;
     // R2 SoloSpec / Tree kernels
     const catalyst::AqlKernelInfo* gdp_tree_step = nullptr;
     const catalyst::AqlKernelInfo* gdp_draft_block = nullptr;
@@ -4550,6 +4574,7 @@ class NemoChonkAqlEngine {
       (void)find_sub(needle, dst);
       err.clear();
     };
+    try_find("k_nc_mqa256_slots_attn_tq4", k_.mqa_slots_attn_tq4);
     try_find("k_muse_vis_bf16_wmma64", k_.vis_bf16_wmma64);
     try_find("k_pixtral_rope2d_interleaved_f32", k_.vis_rope2d_f32);
     try_find("k_pixtral_rmsnorm_bf16", k_.vis_rmsnorm_bf16);
@@ -10275,17 +10300,34 @@ class NemoChonkAqlEngine {
         return false;
       }
     } else {
-      const auto* sw_ki = tq4 ? k_.mqa_slots_wmma_tq4 : k_.mqa_slots_wmma;
-      if (!emit(sw_ki, static_cast<uint32_t>(B), 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
-            return kp.push_ptr(q_attn_va, err) && kp.push_ptr(sc_va(sc_.slot_k_ptrs_off), err) &&
-                   kp.push_ptr(sc_va(sc_.slot_v_ptrs_off), err) &&
-                   kp.push_ptr(sc_va(sc_.slot_pos_arr_off), err) && kp.push_ptr(0ull, err) &&
-                   kp.push_ptr(sc_va(sc_.slot_topk_row_arr_off), err) &&
-                   kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
-                   kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.n_heads, err) &&
-                   kp.push<int32_t>(arch_.dsa_topk, err);
-          })) {
-        return false;
+      const bool use_fp32_slots_tq4 =
+          tq4 && k_.mqa_slots_attn_tq4 != nullptr && (B <= 4 || max_rel_seq <= 64);
+      if (use_fp32_slots_tq4) {
+        if (!emit(k_.mqa_slots_attn_tq4, static_cast<uint32_t>(arch_.n_heads), static_cast<uint32_t>(B), 1,
+                  64, 1, 1, [&](catalyst::KernargPacker& kp) {
+                    return kp.push_ptr(q_attn_va, err) && kp.push_ptr(sc_va(sc_.slot_k_ptrs_off), err) &&
+                           kp.push_ptr(sc_va(sc_.slot_v_ptrs_off), err) &&
+                           kp.push_ptr(sc_va(sc_.slot_pos_arr_off), err) && kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(sc_va(sc_.slot_topk_row_arr_off), err) &&
+                           kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                           kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.n_heads, err) &&
+                           kp.push<int32_t>(arch_.dsa_topk, err);
+                  })) {
+          return false;
+        }
+      } else {
+        const auto* sw_ki = tq4 ? k_.mqa_slots_wmma_tq4 : k_.mqa_slots_wmma;
+        if (!emit(sw_ki, static_cast<uint32_t>(B), 1, 1, 128, 1, 1, [&](catalyst::KernargPacker& kp) {
+              return kp.push_ptr(q_attn_va, err) && kp.push_ptr(sc_va(sc_.slot_k_ptrs_off), err) &&
+                     kp.push_ptr(sc_va(sc_.slot_v_ptrs_off), err) &&
+                     kp.push_ptr(sc_va(sc_.slot_pos_arr_off), err) && kp.push_ptr(0ull, err) &&
+                     kp.push_ptr(sc_va(sc_.slot_topk_row_arr_off), err) &&
+                     kp.push_ptr(sc_va(sc_.attn_out_off), err) &&
+                     kp.push<int32_t>(B, err) && kp.push<int32_t>(arch_.n_heads, err) &&
+                     kp.push<int32_t>(arch_.dsa_topk, err);
+            })) {
+          return false;
+        }
       }
     }
     if (!emit_quant(sc_va(sc_.attn_out_off), sc_va(sc_.x_qs_off), sc_va(sc_.x_qd_off), sc_va(sc_.x_bf16_off), qdim) ||
@@ -13844,6 +13886,7 @@ class NemoChonkAqlEngine {
     const catalyst_metal::MetalKernelInfo* fitq2_moe_w1 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_w2 = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_grouped = nullptr;
+    const catalyst_metal::MetalKernelInfo* fitq2_moe_grouped_active_m16 = nullptr;
     const catalyst_metal::MetalKernelInfo* moe_group_sort_active = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_w1_reuse = nullptr;
     const catalyst_metal::MetalKernelInfo* fitq2_moe_w2_reuse = nullptr;
@@ -13977,6 +14020,7 @@ class NemoChonkAqlEngine {
     mk_.bf16_gemv_1row_m16 = metal_mod_.find("k_ncm_bf16_gemv_1row_m16");
     mk_.bf16_multi2_m16 = metal_mod_.find("k_ncm_bf16_multi2_m16");
     mk_.moe_group_sort_active = metal_mod_.find("k_ncm_moe_group_sort_active");
+    mk_.fitq2_moe_grouped_active_m16 = metal_mod_.find("k_ncm_fitq2_moe_grouped_active_m16");
     mk_.fitq2_moe_w1_reuse = metal_mod_.find("k_ncm_fitq2_moe_w1_reuse");
     mk_.fitq2_moe_w2_reuse = metal_mod_.find("k_ncm_fitq2_moe_w2_reuse");
     mk_.f32_to_f16 = metal_mod_.find("k_ncm_f32_to_f16");
@@ -14893,10 +14937,11 @@ class NemoChonkAqlEngine {
     const int32_t cap_b = std::max(B, m_slots_trace_cap_b_);
     const int32_t cap_w = std::max(wm1, m_slots_trace_cap_wm1_);
     const size_t n_snaps = static_cast<size_t>(n_gdp_layers_) * static_cast<size_t>(cap_b) * static_cast<size_t>(cap_w);
+    const size_t ssm_trace_layer_bytes = gdp_ssm_layer_bytes_ / 2u;  // BF16 packed SSM trace
     metal_dev_.free_shared(m_slots_trace_ssm_buf_);
     metal_dev_.free_shared(m_slots_trace_conv_buf_);
     metal_dev_.free_shared(m_slots_keep_buf_);
-    if (!metal_dev_.alloc_shared(n_snaps * gdp_ssm_layer_bytes_, m_slots_trace_ssm_buf_, err) ||
+    if (!metal_dev_.alloc_shared(n_snaps * ssm_trace_layer_bytes, m_slots_trace_ssm_buf_, err) ||
         !metal_dev_.alloc_shared(n_snaps * gdp_conv_layer_bytes_, m_slots_trace_conv_buf_, err) ||
         !metal_dev_.alloc_shared(std::max<size_t>(4096u, static_cast<size_t>(cap_b) * sizeof(int32_t)),
                                  m_slots_keep_buf_, err)) {
@@ -15406,6 +15451,45 @@ class NemoChonkAqlEngine {
                                uint64_t{0}, sc_va(sc_.moe_lat_part_off),
                                eff_topk, L, H_exp, 0.0f);
       }
+      static const bool use_fitq2_active_m16 = []() {
+        const char* v = std::getenv("ANNUL_METAL_FITQ2_ACTIVE_M16");
+        return (v != nullptr && v[0] == '1');
+      }();
+      if (use_fitq2_active_m16 && M >= 12 && M < eff_grouped_m && arch_.n_experts <= 1024 &&
+          mk_.moe_group_sort_active != nullptr &&
+          mk_.fitq2_moe_grouped_active_m16 != nullptr) {
+        const uint32_t max_act = static_cast<uint32_t>(std::min<int32_t>(M * eff_topk, arch_.n_experts));
+        return burst.push_args(*mk_.moe_group_sort_active, 1u, 1u, 1u, 256u, 1u, 1u, true, err,
+                               sc_va(sc_.topk_ids_off), sc_va(sc_.topk_w_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gactive_off),
+                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                               sc_va(sc_.moe_gw_off),
+                               M, arch_.n_experts, eff_topk) &&
+               burst.push_args(*mk_.fitq2_moe_grouped_active_m16, static_cast<uint32_t>((H_exp + 63) / 64),
+                               max_act, 1u, 128u, 1u, 1u, true, err,
+                               db.ffn_up_exps.fm2e_va,
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gactive_off),
+                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                               sc_va(sc_.moe_gw_off),
+                               sc_va(sc_.moe_act_off), uint64_t{0},
+                               eff_topk, H_exp, L, arch_.clamp_scale) &&
+               burst.push_args(*mk_.fitq2_prep_act, static_cast<uint32_t>(eff_topk),
+                               static_cast<uint32_t>(M), 1u, 256u, 1u, 1u, true, err,
+                               db.ffn_down_exps.fm2e_va,
+                               uint64_t{0}, sc_va(sc_.moe_act_off), sc_va(sc_.topk_ids_off),
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               M, eff_topk, H_exp, 0) &&
+               burst.push_args(*mk_.fitq2_moe_grouped_active_m16, static_cast<uint32_t>((L + 63) / 64),
+                               max_act, 1u, 128u, 1u, 1u, true, err,
+                               db.ffn_down_exps.fm2e_va,
+                               sc_va(sc_.fitq2_rot_off), sc_va(sc_.fitq2_sum_off),
+                               sc_va(sc_.moe_goff_off), sc_va(sc_.moe_gactive_off),
+                               sc_va(sc_.moe_gm_off), sc_va(sc_.moe_gslot_off),
+                               sc_va(sc_.moe_gw_off),
+                               uint64_t{0}, sc_va(sc_.moe_lat_part_off),
+                               eff_topk, L, H_exp, 0.0f);
+      }
       static const bool use_fitq2_reuse = []() {
         const char* v = std::getenv("ANNUL_METAL_FITQ2_REUSE");
         return !(v != nullptr && v[0] == '0');
@@ -15592,12 +15676,12 @@ class NemoChonkAqlEngine {
     }
     const int32_t wf = (mat.kind == MatKind::F32) ? 0 : ((mat.kind == MatKind::F16) ? 1 : 2);
     if (wf == 0 && (K & 3) == 0 && N >= 16 && mk_.f32_gemv_1row_m8 != nullptr &&
-        (m_rows <= 16 || (N <= 512 && m_rows <= 64))) {
+        (m_rows <= 32 || (N <= 512 && m_rows <= 64))) {
       return burst.push_args(*mk_.f32_gemv_1row_m8, static_cast<uint32_t>(N),
                              static_cast<uint32_t>((m_rows + 7) / 8), 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
     }
-    if (wf == 2 && (K & 7) == 0 && N <= 512 && mk_.bf16_gemv_1row_m16 != nullptr && m_rows <= 31) {
+    if (wf == 2 && (K & 7) == 0 && N <= 512 && mk_.bf16_gemv_1row_m16 != nullptr && m_rows <= 64) {
       return burst.push_args(*mk_.bf16_gemv_1row_m16, static_cast<uint32_t>(N),
                              static_cast<uint32_t>((m_rows + 7) / 8), 1u, 128u, 1u, 1u, true, err,
                              mat.va, x_f32_va, y_va, m_rows, N, K, wf, add_res);
@@ -15674,7 +15758,7 @@ class NemoChonkAqlEngine {
                          q8_m[0]->sc_stride, x_qs_va, x_qd_va, m_rows, q8_m[0]->cols)) {
       return false;
     }
-    if (n_ot == 2 && m_rows <= 31 && mk_.bf16_multi2_m16 != nullptr &&
+    if (n_ot == 2 && m_rows <= 64 && mk_.bf16_multi2_m16 != nullptr &&
         ot_m[0]->kind == MatKind::BF16 && ot_m[1]->kind == MatKind::BF16 &&
         ot_m[0]->cols == ot_m[1]->cols && (ot_m[0]->cols & 7) == 0 &&
         ot_m[0]->rows + ot_m[1]->rows <= 1024) {
@@ -16187,7 +16271,7 @@ class NemoChonkAqlEngine {
                                           static_cast<size_t>(B_multi) *
                                           static_cast<size_t>(W_verify - 1);
             const uint64_t tr_c_va = m_slots_trace_conv_buf_.gpu_addr + layer_snap_off * gdp_conv_layer_bytes_;
-            const uint64_t tr_s_va = m_slots_trace_ssm_buf_.gpu_addr + layer_snap_off * gdp_ssm_layer_bytes_;
+            const uint64_t tr_s_va = m_slots_trace_ssm_buf_.gpu_addr + layer_snap_off * (gdp_ssm_layer_bytes_ / 2u);
             if (!burst.push_args(*mk_.gdp_step_slots_verify, static_cast<uint32_t>(arch_.gdp_n_v_heads),
                                  static_cast<uint32_t>(B_multi), 1u, 256u, 1u, 1u, true, err,
                                  sc_va(sc_.q_off), sc_va(sc_.k_off), sc_va(sc_.v_off),
@@ -17234,7 +17318,10 @@ class NemoChonkAqlEngine {
     if (!ensure_slot_gdp_backed_metal(sl, err)) return false;
     if (!ensure_dsa_kv_backed_metal(sl, m_pos + 1, err)) return false;
     const int32_t D = arch_.dim;
-    const DevMatrix& head_w = (m_dev_output_w_q8_.kind == MatKind::Q8Soa) ? m_dev_output_w_q8_ : dev_output_w_;
+    const DevMatrix& head_w = (m_dev_output_w_q8_.kind == MatKind::Q8Soa ||
+                               m_dev_output_w_q8_.kind == MatKind::Q4Soa)
+                                  ? m_dev_output_w_q8_
+                                  : dev_output_w_;
     const bool use_d2t = (&head_w == &m_dev_output_w_q8_ && mtp_draft_vocab_active());
     const int32_t head_v = use_d2t ? head_w.rows : arch_.vocab_size;
     const bool use_minp_extract = (compute_logits && out_minp_row != nullptr && mk_.logits_minp_extract != nullptr);
