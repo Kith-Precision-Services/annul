@@ -16,6 +16,7 @@
 #include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
 #include "kps/keel/muse_lm_head_shortlist.hpp"
+#include "kps/keel/muse_tree_spec.hpp"
 #include "kps/keel/nemochonk_aql_kernels.hpp"
 #include "kps/keel/nemochonk_gguf_loader.hpp"
 #include "kps/keel/pixtral_vision_engine.hpp"
@@ -331,7 +332,9 @@ class NemoChonkAqlEngine {
   static constexpr int32_t kMaxMtpDepth = 4;
   static constexpr int32_t kMaxBatchedVerifyW = 8;
   static constexpr int32_t kMaxVerifyW = 16;
-  static_assert(kMaxVerifyW <= solospec::kMaxTreeNodes);
+  static constexpr int32_t kMaxTreeNodes = 32;
+  static_assert(solospec::kMaxTreeNodes <= kMaxTreeNodes);
+  static_assert(kMaxVerifyW <= kMaxTreeNodes);
   static constexpr int32_t kMinpMaxCands = 1024;
 
   struct MinpRowData {
@@ -1506,6 +1509,48 @@ class NemoChonkAqlEngine {
   [[nodiscard]] const MuseDFlash2Config& dflash2_config() const noexcept { return df_cfg_; }
   [[nodiscard]] size_t dflash2_weights_bytes() const noexcept { return df_weights_bytes_; }
 
+  // Shared bilinear transition scorer for CandidateSelector:
+  //   out_scores[i] = base_vals[i] + dot((cand.hproj[slot_idx] * pred_cb[prev_tok]), succ_cb[cand_ids[i]])
+  // Composed by both linear chain scoring (dflash2_selector_score_slot) and branching tree building.
+  void dflash2_selector_score_candidates(
+      const DFlash2SelectorCandidates& cand,
+      int32_t slot_idx,
+      int32_t prev_tok,
+      std::span<const int32_t> cand_ids,
+      std::span<const float> base_vals,
+      std::vector<float>& out_scores) const {
+    const size_t n = std::min(cand_ids.size(), base_vals.size());
+    out_scores.assign(base_vals.begin(), base_vals.begin() + static_cast<ptrdiff_t>(n));
+    if (!df_has_selector_ || cand.rank <= 0 || n == 0) return;
+    const int32_t R = cand.rank;
+    const int32_t V = arch_.vocab_size;
+    const size_t base_r = static_cast<size_t>(slot_idx) * static_cast<size_t>(R);
+    if (base_r + static_cast<size_t>(R) > cand.hproj.size()) return;
+
+    const bool valid_prev = (prev_tok >= 0 && prev_tok < V &&
+                             static_cast<size_t>(prev_tok + 1) * static_cast<size_t>(R) <= df_sel_pred_bf16_.size());
+    if (!valid_prev) return;
+
+    std::vector<float> gated(static_cast<size_t>(R), 0.0f);
+    const float* hp = cand.hproj.data() + base_r;
+    const uint16_t* pred_row = df_sel_pred_bf16_.data() + static_cast<size_t>(prev_tok) * static_cast<size_t>(R);
+    for (int32_t r = 0; r < R; ++r) {
+      gated[static_cast<size_t>(r)] = hp[r] * bf16_to_f32_host(pred_row[static_cast<size_t>(r)]);
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+      const int32_t cid = cand_ids[i];
+      if (cid < 0 || cid >= V || !std::isfinite(base_vals[i])) continue;
+      if (static_cast<size_t>(cid + 1) * static_cast<size_t>(R) > df_sel_succ_bf16_.size()) continue;
+      const uint16_t* succ_row = df_sel_succ_bf16_.data() + static_cast<size_t>(cid) * static_cast<size_t>(R);
+      float trans = 0.0f;
+      for (int32_t r = 0; r < R; ++r) {
+        trans += gated[static_cast<size_t>(r)] * bf16_to_f32_host(succ_row[static_cast<size_t>(r)]);
+      }
+      out_scores[i] = base_vals[i] + trans;
+    }
+  }
+
   // Compute exact conditional CandidateSelector logits for draft slot `slot_idx` given `prev_tok`:
   //   adj[k] = cand.vals[slot_idx, k] + dot((cand.hproj[slot_idx] * pred_cb[prev_tok]), succ_cb[cand_id[k]])
   // Runs on host in <0.01 ms per slot (R=256, K=32 -> 8,192 FMAs) with zero GPU VRAM overhead.
@@ -1518,45 +1563,73 @@ class NemoChonkAqlEngine {
     out_ids.clear();
     out_logits.clear();
     if (!df_has_selector_ || cand.k_top <= 0 || cand.rank <= 0) return 0;
-    const int32_t R = cand.rank;
     const int32_t K = cand.k_top;
     const int32_t V = arch_.vocab_size;
     const size_t base_k = static_cast<size_t>(slot_idx) * static_cast<size_t>(K);
-    const size_t base_r = static_cast<size_t>(slot_idx) * static_cast<size_t>(R);
     if (base_k + static_cast<size_t>(K) > cand.ids.size() ||
-        base_k + static_cast<size_t>(K) > cand.vals.size() ||
-        base_r + static_cast<size_t>(R) > cand.hproj.size()) {
+        base_k + static_cast<size_t>(K) > cand.vals.size()) {
       return 0;
     }
 
-    const bool valid_prev = (prev_tok >= 0 && prev_tok < V &&
-                             static_cast<size_t>(prev_tok + 1) * static_cast<size_t>(R) <= df_sel_pred_bf16_.size());
-    std::vector<float> gated(static_cast<size_t>(R), 0.0f);
-    if (valid_prev) {
-      const float* hp = cand.hproj.data() + base_r;
-      const uint16_t* pred_row = df_sel_pred_bf16_.data() + static_cast<size_t>(prev_tok) * static_cast<size_t>(R);
-      for (int32_t r = 0; r < R; ++r) {
-        gated[static_cast<size_t>(r)] = hp[r] * bf16_to_f32_host(pred_row[static_cast<size_t>(r)]);
-      }
-    }
-
+    std::vector<float> base_vals;
     out_ids.reserve(static_cast<size_t>(K));
-    out_logits.reserve(static_cast<size_t>(K));
+    base_vals.reserve(static_cast<size_t>(K));
     for (int32_t k = 0; k < K; ++k) {
       const int32_t cid = cand.ids[base_k + static_cast<size_t>(k)];
       const float base_v = cand.vals[base_k + static_cast<size_t>(k)];
       if (cid < 0 || cid >= V || !std::isfinite(base_v)) continue;
-      float trans = 0.0f;
-      if (valid_prev && static_cast<size_t>(cid + 1) * static_cast<size_t>(R) <= df_sel_succ_bf16_.size()) {
-        const uint16_t* succ_row = df_sel_succ_bf16_.data() + static_cast<size_t>(cid) * static_cast<size_t>(R);
-        for (int32_t r = 0; r < R; ++r) {
-          trans += gated[static_cast<size_t>(r)] * bf16_to_f32_host(succ_row[static_cast<size_t>(r)]);
-        }
-      }
       out_ids.push_back(cid);
-      out_logits.push_back(base_v + trans);
+      base_vals.push_back(base_v);
     }
+    dflash2_selector_score_candidates(cand, slot_idx, prev_tok, out_ids, base_vals, out_logits);
     return static_cast<int32_t>(out_ids.size());
+  }
+
+  // Build a rooted branching speculative tree (N <= kMaxTreeNodes = 32) from CandidateSelector
+  // lattice output by composing the shared muse_tree::build_muse_tree_host best-first builder
+  // with dflash2_selector_score_candidates (greedy log_softmax or Coupled Gumbel-Max).
+  [[nodiscard]] bool build_dflash2_selector_tree(
+      const DFlash2SelectorCandidates& cand,
+      int32_t anchor_tok,
+      int32_t base_pos,
+      int32_t n_draft,
+      const muse_tree::MuseTreeBuildParams& params,
+      muse_tree::MuseTreePlan& out_plan) const {
+    if (!df_has_selector_ || cand.k_top <= 0 || cand.rank <= 0 || n_draft <= 0) return false;
+    const int32_t K = cand.k_top;
+    const int32_t V = arch_.vocab_size;
+    const int32_t avail_draft = std::min<int32_t>(
+        n_draft,
+        static_cast<int32_t>(std::min(cand.ids.size(), cand.vals.size()) / static_cast<size_t>(K)));
+    if (avail_draft <= 0) return false;
+
+    muse_tree::MuseTreeBuildParams clamped = params;
+    clamped.max_nodes = std::clamp<int32_t>(params.max_nodes, 1, kMaxTreeNodes);
+
+    std::vector<solospec::DraftDepthCandidates> depth_cands(static_cast<size_t>(avail_draft));
+    for (int32_t d = 0; d < avail_draft; ++d) {
+      auto& dc = depth_cands[static_cast<size_t>(d)];
+      dc.token_ids.reserve(static_cast<size_t>(K));
+      dc.log_probs.reserve(static_cast<size_t>(K));
+      const size_t base_k = static_cast<size_t>(d) * static_cast<size_t>(K);
+      for (int32_t k = 0; k < K; ++k) {
+        const int32_t cid = cand.ids[base_k + static_cast<size_t>(k)];
+        const float bv = cand.vals[base_k + static_cast<size_t>(k)];
+        if (cid < 0 || cid >= V || !std::isfinite(bv)) continue;
+        dc.token_ids.push_back(cid);
+        dc.log_probs.push_back(bv);
+      }
+    }
+
+    auto edge_fn = [&](int32_t depth,
+                       int32_t parent_tok,
+                       const std::vector<int32_t>& uniq_toks,
+                       const std::vector<float>& uniq_base,
+                       std::vector<float>& cond_scores) {
+      dflash2_selector_score_candidates(cand, depth, parent_tok, uniq_toks, uniq_base, cond_scores);
+    };
+    return muse_tree::build_muse_tree_host(
+        anchor_tok, base_pos, depth_cands, clamped, edge_fn, out_plan);
   }
 
   void dflash2_selector_greedy_chain(
@@ -1810,6 +1883,35 @@ class NemoChonkAqlEngine {
     return commit_dflash2_taps_metal(active_slot_, n_commit, err);
 #else
     return commit_dflash2_taps_host(active_slot_, n_commit, err);
+#endif
+  }
+
+  // Gather ONLY the winning tree path rows `[0, n_1, ..., n_{k-1}]` from the captured
+  // N-node DFlash-2 tap buffer into contiguous `[0..n_keep-1]` and commit them into the
+  // active slot's DFlash-2 SWA KV ring (keeps df_synced == true and df_ctx_pos == cur_pos).
+  bool compact_and_commit_dflash2_tree_taps(
+      std::span<const int32_t> accepted_node_indices,
+      std::string& err) {
+    if (!dflash2_loaded_) return true;
+    if (accepted_node_indices.empty() ||
+        static_cast<int32_t>(accepted_node_indices.size()) > kMaxTreeNodes) {
+      err = "compact_and_commit_dflash2_tree_taps requires 1..32 accepted node indices";
+      return false;
+    }
+    int32_t prev = -1;
+    for (int32_t idx : accepted_node_indices) {
+      if (idx <= prev || idx >= kMaxTreeNodes) {
+        err = "compact_and_commit_dflash2_tree_taps indices must be strictly ascending in [0..31]";
+        return false;
+      }
+      prev = idx;
+    }
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    return compact_and_commit_dflash2_tree_taps_aql(active_slot_, accepted_node_indices, err);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    return compact_and_commit_dflash2_tree_taps_metal(active_slot_, accepted_node_indices, err);
+#else
+    return compact_and_commit_dflash2_tree_taps_host(active_slot_, accepted_node_indices, err);
 #endif
   }
 
@@ -2438,21 +2540,27 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> parent_idx,
       std::span<const uint32_t> ancestry_mask,
       std::vector<int32_t>& out_argmax,
-      std::vector<std::vector<float>>& out_all_logits,
+      std::vector<std::vector<float>>* out_all_logits,
       std::vector<float>* out_all_h,
-      std::string& err) {
+      std::string& err,
+      std::span<const float> minp_deltas = {},
+      std::vector<MinpRowData>* out_minp_rows = nullptr) {
     if (!model_loaded_) {
       err = "NemoChonk model not loaded";
       return false;
     }
     const int32_t N = static_cast<int32_t>(tree_tokens.size());
-    if (N <= 0 || N > solospec::kMaxTreeNodes) {
-      err = "forward_trunk_tree requires 1 <= tree_tokens.size() <= 16";
+    if (N <= 0 || N > kMaxTreeNodes) {
+      err = "forward_trunk_tree requires 1 <= tree_tokens.size() <= 32";
       return false;
     }
     if (static_cast<int32_t>(parent_idx.size()) != N ||
         static_cast<int32_t>(ancestry_mask.size()) != N) {
       err = "forward_trunk_tree parent_idx and ancestry_mask must match tree_tokens length";
+      return false;
+    }
+    if (out_minp_rows != nullptr && static_cast<int32_t>(minp_deltas.size()) != N) {
+      err = "forward_trunk_tree minp_deltas must match tree_tokens length";
       return false;
     }
     if (active_pos() + N > opts_.max_ctx) {
@@ -2464,12 +2572,30 @@ class NemoChonkAqlEngine {
       out_all_h->reserve(static_cast<size_t>(N) * arch_.dim);
     }
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
-    return forward_trunk_tree_aql(tree_tokens, parent_idx, ancestry_mask, out_argmax, out_all_logits, out_all_h, err);
+    return forward_trunk_tree_aql(
+        tree_tokens, parent_idx, ancestry_mask, out_argmax, out_all_logits, out_all_h,
+        minp_deltas, out_minp_rows, err);
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
-    return forward_trunk_tree_metal(tree_tokens, parent_idx, ancestry_mask, out_argmax, out_all_logits, out_all_h, err);
+    return forward_trunk_tree_metal(
+        tree_tokens, parent_idx, ancestry_mask, out_argmax, out_all_logits, out_all_h,
+        minp_deltas, out_minp_rows, err);
 #else
-    return forward_trunk_tree_host(tree_tokens, parent_idx, ancestry_mask, out_argmax, out_all_logits, out_all_h, err);
+    return forward_trunk_tree_host(
+        tree_tokens, parent_idx, ancestry_mask, out_argmax, out_all_logits, out_all_h,
+        minp_deltas, out_minp_rows, err);
 #endif
+  }
+
+  bool forward_trunk_tree(
+      std::span<const int32_t> tree_tokens,
+      std::span<const int32_t> parent_idx,
+      std::span<const uint32_t> ancestry_mask,
+      std::vector<int32_t>& out_argmax,
+      std::vector<std::vector<float>>& out_all_logits,
+      std::vector<float>* out_all_h,
+      std::string& err) {
+    return forward_trunk_tree(
+        tree_tokens, parent_idx, ancestry_mask, out_argmax, &out_all_logits, out_all_h, err);
   }
 
   bool commit_tree_path(
@@ -2481,14 +2607,14 @@ class NemoChonkAqlEngine {
       err = "NemoChonk model not loaded";
       return false;
     }
-    if (accept_nodes.empty() || static_cast<int32_t>(accept_nodes.size()) > solospec::kMaxTreeNodes) {
-      err = "commit_tree_path requires 1..16 accepted node indices";
+    if (accept_nodes.empty() || static_cast<int32_t>(accept_nodes.size()) > kMaxTreeNodes) {
+      err = "commit_tree_path requires 1..32 accepted node indices";
       return false;
     }
     int32_t prev = -1;
     for (int32_t idx : accept_nodes) {
-      if (idx <= prev || idx >= solospec::kMaxTreeNodes) {
-        err = "commit_tree_path accept_nodes must be strictly ascending in [0..15]";
+      if (idx <= prev || idx >= kMaxTreeNodes) {
+        err = "commit_tree_path accept_nodes must be strictly ascending in [0..31]";
         return false;
       }
       prev = idx;
@@ -3536,6 +3662,29 @@ class NemoChonkAqlEngine {
     DevMatrix mlp_gu{}, mlp_down{};
   };
 
+  static void compact_dflash2_tap_rows_inplace(
+      uint8_t* f32_base,
+      uint8_t* bf16_base,
+      size_t row_f32_bytes,
+      size_t row_bf16_bytes,
+      std::span<const int32_t> accepted_node_indices) noexcept {
+    const int32_t n_keep = static_cast<int32_t>(accepted_node_indices.size());
+    for (int32_t i = 0; i < n_keep; ++i) {
+      const int32_t src = accepted_node_indices[static_cast<size_t>(i)];
+      if (src == i) continue;
+      if (f32_base != nullptr && row_f32_bytes > 0u) {
+        std::memcpy(f32_base + static_cast<size_t>(i) * row_f32_bytes,
+                    f32_base + static_cast<size_t>(src) * row_f32_bytes,
+                    row_f32_bytes);
+      }
+      if (bf16_base != nullptr && row_bf16_bytes > 0u) {
+        std::memcpy(bf16_base + static_cast<size_t>(i) * row_bf16_bytes,
+                    bf16_base + static_cast<size_t>(src) * row_bf16_bytes,
+                    row_bf16_bytes);
+      }
+    }
+  }
+
   struct PrefillDfTapsLayout {
     size_t tap_f32_off = 0;
     size_t tap_bf16_off = 0;
@@ -3544,7 +3693,7 @@ class NemoChonkAqlEngine {
 
   [[nodiscard]] PrefillDfTapsLayout compute_prefill_df_taps_layout() const noexcept {
     PrefillDfTapsLayout lay{};
-    const size_t mb = static_cast<size_t>(std::max<int32_t>(opts_.max_batch, kMaxVerifyW));
+    const size_t mb = static_cast<size_t>(std::max<int32_t>(opts_.max_batch, kMaxTreeNodes));
     const size_t K_taps = std::max<size_t>(1u, df_cfg_.target_layer_ids.size());
     const size_t D = static_cast<size_t>(df_cfg_.dim);
     lay.tap_f32_off = 0;
@@ -3595,7 +3744,7 @@ class NemoChonkAqlEngine {
       out_off = off;
       off += std::max<size_t>(bytes, 256u);
     };
-    const size_t mb = static_cast<size_t>(std::max<int32_t>({max_batch, kMaxVerifyW, 64}));
+    const size_t mb = static_cast<size_t>(std::max<int32_t>({max_batch, kMaxVerifyW, kMaxTreeNodes, 64}));
     const size_t B = static_cast<size_t>(kMaxVerifyW);
     const size_t D = static_cast<size_t>(cfg.dim);
     const size_t H = static_cast<size_t>(cfg.intermediate_size);
@@ -5158,9 +5307,9 @@ class NemoChonkAqlEngine {
     if (n_gdp_layers_ <= 0) return true;
     if (gdp_ssm_trace_buf_.size > 0 && gdp_conv_trace_buf_.size > 0) return true;
     const size_t ssm_total = static_cast<size_t>(n_gdp_layers_) * gdp_ssm_layer_bytes_ *
-                             static_cast<size_t>(solospec::kMaxTreeNodes);
+                             static_cast<size_t>(kMaxTreeNodes);
     const size_t conv_total = static_cast<size_t>(n_gdp_layers_) * gdp_conv_layer_bytes_ *
-                              static_cast<size_t>(solospec::kMaxTreeNodes);
+                              static_cast<size_t>(kMaxTreeNodes);
     if (gdp_ssm_trace_buf_.size == 0) {
       if (!kfd_->alloc_coherent_uma(ssm_total, 2ull << 20, gdp_ssm_trace_buf_, err)) return false;
     }
@@ -6176,11 +6325,11 @@ class NemoChonkAqlEngine {
       sl.mtp_last_h.assign(static_cast<size_t>(arch_.dim), 0.0f);
     }
 
-    // Scratch buffers sized for max(max_batch, max_slots, SoloSpec tree/block cap)
+    // Scratch buffers sized for max(max_batch, max_slots, tree/block cap)
     const size_t min_m = static_cast<size_t>(
         opts_.enable_solospec
-            ? std::max(solospec::kMaxBlockSize, solospec::kMaxTreeNodes)
-            : solospec::kMaxTreeNodes);
+            ? std::max(solospec::kMaxBlockSize, kMaxTreeNodes)
+            : kMaxTreeNodes);
     const size_t M = std::max({static_cast<size_t>(opts_.max_batch), static_cast<size_t>(n_slots), min_m});
     const size_t D = static_cast<size_t>(arch_.dim);
     const size_t max_k = static_cast<size_t>(std::max({arch_.dense_ffn_dim, arch_.expert_hidden_dim, 2 * arch_.dim, 9216}));
@@ -6234,7 +6383,7 @@ class NemoChonkAqlEngine {
     carve(M * max_moe_k * sizeof(float), sc_.moe_gw_off);
     const size_t fitq2_pairs_cap = std::max<size_t>(
         M * static_cast<size_t>(arch_.top_k),
-        static_cast<size_t>(std::max<int32_t>(solospec::kMaxBlockSize, solospec::kMaxTreeNodes)) * max_moe_k);
+        static_cast<size_t>(std::max<int32_t>(solospec::kMaxBlockSize, kMaxTreeNodes)) * max_moe_k);
     const size_t fitq2_max_k = static_cast<size_t>(std::max<int32_t>(arch_.moe_latent_dim, arch_.expert_hidden_dim));
     carve(fitq2_pairs_cap * fitq2_max_k * sizeof(int8_t), sc_.fitq2_rot_off);
     carve(fitq2_pairs_cap * std::max<size_t>(1u, fitq2_max_k / 128u) * sizeof(float) * 2u, sc_.fitq2_sum_off);
@@ -6252,7 +6401,7 @@ class NemoChonkAqlEngine {
     const size_t ns = static_cast<size_t>(n_slots);
     multi_slots_ptr_cap_ = std::max<size_t>(
         ns * static_cast<size_t>(kMaxBatchedVerifyW),
-        static_cast<size_t>(kMaxVerifyW));
+        static_cast<size_t>(kMaxTreeNodes));
     carve(M * static_cast<size_t>(arch_.dsa_n_heads) * sizeof(float), sc_.idx_w_off);
     carve(std::max<size_t>(M, multi_slots_ptr_cap_) * static_cast<size_t>(arch_.dsa_topk) * sizeof(int32_t),
           sc_.idx_topk_off);
@@ -6269,8 +6418,8 @@ class NemoChonkAqlEngine {
           sc_.flash_part_o_off);
 
     // Tree verify & SoloSpec block draft scratch
-    carve(static_cast<size_t>(solospec::kMaxTreeNodes) * sizeof(int32_t), sc_.tree_parent_off);
-    carve(static_cast<size_t>(solospec::kMaxTreeNodes) * sizeof(uint32_t), sc_.tree_ancestry_off);
+    carve(static_cast<size_t>(kMaxTreeNodes) * sizeof(int32_t), sc_.tree_parent_off);
+    carve(static_cast<size_t>(kMaxTreeNodes) * sizeof(uint32_t), sc_.tree_ancestry_off);
     carve(static_cast<size_t>(solospec::kMaxBlockSize) * sizeof(float), sc_.draft_depth_w_off);
     carve(4u * 16u * 128u * sizeof(float), sc_.lora_tmp_off);
 
@@ -6308,8 +6457,8 @@ class NemoChonkAqlEngine {
 
     if (!kfd_->alloc_coherent_uma(align_up(off, 4096u), 2ull << 20, scratch_buf_, err)) return false;
     const size_t min_logits =
-        opts_.enable_solospec ? static_cast<size_t>(solospec::kMaxBlockSize)
-                              : static_cast<size_t>(solospec::kMaxTreeNodes);
+        opts_.enable_solospec ? static_cast<size_t>(std::max(solospec::kMaxBlockSize, kMaxTreeNodes))
+                              : static_cast<size_t>(kMaxTreeNodes);
     const size_t logit_rows_cap = std::max<size_t>(min_logits, multi_slots_ptr_cap_);
     if (!kfd_->alloc_coherent_uma(logit_rows_cap * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
                                   2ull << 20, logits_buf_, err)) {
@@ -6321,7 +6470,7 @@ class NemoChonkAqlEngine {
 
   bool restore_gdp_from_trace(SlotState& sl, int32_t keep_idx, std::string& err) {
     if (n_gdp_layers_ <= 0 || !gdp_ssm_trace_buf_.cpu_ptr || !sl.gdp_ssm_buf.va ||
-        keep_idx < 0 || keep_idx >= solospec::kMaxTreeNodes) {
+        keep_idx < 0 || keep_idx >= kMaxTreeNodes) {
       return true;
     }
     uint8_t* ka_host = kernarg_buf_.cpu_bytes();
@@ -6351,7 +6500,7 @@ class NemoChonkAqlEngine {
     };
 
     for (int32_t g = 0; g < n_gdp_layers_; ++g) {
-      const size_t stride_slots = static_cast<size_t>(solospec::kMaxTreeNodes);
+      const size_t stride_slots = static_cast<size_t>(kMaxTreeNodes);
       const size_t ssm_slot = (static_cast<size_t>(g) * stride_slots + static_cast<size_t>(keep_idx)) * gdp_ssm_layer_bytes_;
       const size_t ssm_dst = static_cast<size_t>(g) * gdp_ssm_layer_bytes_;
       const size_t conv_slot = (static_cast<size_t>(g) * stride_slots + static_cast<size_t>(keep_idx)) * gdp_conv_layer_bytes_;
@@ -6977,7 +7126,7 @@ class NemoChonkAqlEngine {
       }
     }
     const bool capture_df_taps =
-        dflash2_loaded_ && (!is_multi || any_multi_df_synced) && !tree_mode && !skip_dflash2_commit &&
+        dflash2_loaded_ && (!is_multi || any_multi_df_synced) && !skip_dflash2_commit &&
         !df_tap_slot_for_block_.empty() && k_.df2_scatter_tap != nullptr && df_scratch_buf_.va != 0;
     const bool can_use_baked =
         (is_full_blocks && !use_prefill_streams && !skip_dflash2_commit &&
@@ -7415,7 +7564,7 @@ class NemoChonkAqlEngine {
     bool next_attn_preloaded = false;
     bool final_head_preloaded = false;
     const int32_t n_final =
-        (out_all_h || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
+        (out_all_h || tree_mode || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
     uint64_t tap_dst_f32_va = df_scratch_buf_.va + df_sc_.tap_f32_off;
     uint64_t tap_dst_bf16_va = df_scratch_buf_.va + df_sc_.tap_bf16_off;
     if (capture_df_taps && use_prefill_streams) {
@@ -7449,7 +7598,7 @@ class NemoChonkAqlEngine {
       // computed BEFORE the mixer (disjoint from mixer & DSA indexer scratch; use_parallel_gdp
       // aliases moe_act_off only at M>=32), so we overlap routed MoE stages concurrently with
       // the mixer & shared expert across both solo MTP verify and multi-slot decode!
-      const bool use_shortcut_overlap = dual_shortcut && M <= 31;
+      const bool use_shortcut_overlap = dual_shortcut && (M <= 31 || tree_mode);
       const int32_t L_ov = arch_.moe_latent_dim;
       const int32_t H_exp_ov = arch_.expert_hidden_dim;
 
@@ -7699,7 +7848,7 @@ class NemoChonkAqlEngine {
           }
         } else {
           if (tree_mode) {
-            const size_t trace_slots = static_cast<size_t>(solospec::kMaxTreeNodes);
+            const size_t trace_slots = static_cast<size_t>(kMaxTreeNodes);
             const uint64_t ssm_tr_va = record_tree_fp32_trace
                 ? (gdp_ssm_trace_buf_.va + static_cast<size_t>(db.gdp_idx) * trace_slots * gdp_ssm_layer_bytes_)
                 : 0ull;
@@ -8157,7 +8306,7 @@ class NemoChonkAqlEngine {
                     })) {
             return false;
           }
-        } else if (M <= 16 && arch_.head_dim == 256 && arch_.n_heads <= 16 &&
+        } else if (M <= kMaxTreeNodes && arch_.head_dim == 256 && arch_.n_heads <= 16 &&
                    (need_sparse ? (arch_.dsa_topk >= 256) : (pos0 + 1 >= 256))) {
           const int32_t n_splits = 16;
           const auto* fs_ki = tq4 ? k_.mqa_flash_split_tq4 : k_.mqa_flash_split;
@@ -8923,8 +9072,12 @@ class NemoChonkAqlEngine {
         }
       }
     } else {
-      sl.df_synced = false;
-      sl.df_pending_taps = 0;
+      if (dflash2_loaded_ && capture_df_taps && sl.df_synced && sl.df_ctx_pos == pos0) {
+        sl.df_pending_taps = M;
+      } else {
+        sl.df_synced = false;
+        sl.df_pending_taps = 0;
+      }
     }
     return true;
   }
@@ -10268,19 +10421,30 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> parent_idx,
       std::span<const uint32_t> ancestry_mask,
       std::vector<int32_t>& out_argmax,
-      std::vector<std::vector<float>>& out_all_logits,
+      std::vector<std::vector<float>>* out_all_logits,
       std::vector<float>* out_all_h,
+      std::span<const float> minp_deltas,
+      std::vector<MinpRowData>* out_minp_rows,
       std::string& err) {
     const int32_t N = static_cast<int32_t>(tree_tokens.size());
     if (!ensure_gdp_trace_backed(err)) return false;
+    if (out_minp_rows != nullptr) {
+      if (!k_.logits_minp_extract) {
+        err = "forward_trunk_tree min_p requires k_nc_logits_minp_extract in HSACO";
+        return false;
+      }
+      std::memcpy(scratch_buf_.cpu_bytes() + sc_.minp_deltas_off, minp_deltas.data(),
+                  static_cast<size_t>(N) * sizeof(float));
+    }
     std::memcpy(scratch_buf_.cpu_bytes() + sc_.tree_parent_off, parent_idx.data(),
                 static_cast<size_t>(N) * sizeof(int32_t));
     std::memcpy(scratch_buf_.cpu_bytes() + sc_.tree_ancestry_off, ancestry_mask.data(),
                 static_cast<size_t>(N) * sizeof(uint32_t));
     std::atomic_thread_fence(std::memory_order_release);
     return forward_trunk_chunk_impl(tree_tokens, N, out_argmax, nullptr, out_all_h,
-                                    std::span<const int32_t>{}, &out_all_logits,
-                                    /*tree_mode=*/true, err);
+                                    std::span<const int32_t>{}, out_all_logits,
+                                    /*tree_mode=*/true, err,
+                                    nullptr, 1, nullptr, out_minp_rows);
   }
 
   bool commit_tree_path_aql(
@@ -12257,6 +12421,32 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool compact_and_commit_dflash2_tree_taps_aql(
+      int32_t slot_id,
+      std::span<const int32_t> accepted_node_indices,
+      std::string& err) {
+    auto& sl = slots_[static_cast<size_t>(slot_id)];
+    const int32_t n_keep = static_cast<int32_t>(accepted_node_indices.size());
+    if (!sl.df_synced || sl.df_pending_taps <= 0 ||
+        accepted_node_indices.back() >= sl.df_pending_taps) {
+      sl.df_synced = false;
+      sl.df_pending_taps = 0;
+      err = "compact_and_commit_dflash2_tree_taps_aql: no pending synced tree taps";
+      return false;
+    }
+    const size_t concat_dim =
+        df_cfg_.target_layer_ids.size() * static_cast<size_t>(df_cfg_.dim);
+    compact_dflash2_tap_rows_inplace(
+        df_scratch_buf_.cpu_bytes() + df_sc_.tap_f32_off,
+        df_scratch_buf_.cpu_bytes() + df_sc_.tap_bf16_off,
+        concat_dim * sizeof(float),
+        concat_dim * sizeof(uint16_t),
+        accepted_node_indices);
+    std::atomic_thread_fence(std::memory_order_release);
+    sl.df_pending_taps = 0;
+    return commit_dflash2_taps_aql(slot_id, n_keep, err);
+  }
+
   bool dflash2_draft_block_aql(
       int32_t slot_id,
       int32_t anchor_tok,
@@ -13656,9 +13846,9 @@ class NemoChonkAqlEngine {
     if (n_gdp_layers_ <= 0) return true;
     if (m_gdp_ssm_trace_buf_.size > 0 && m_gdp_conv_trace_buf_.size > 0) return true;
     const size_t ssm_total = static_cast<size_t>(n_gdp_layers_) * gdp_ssm_layer_bytes_ *
-                             static_cast<size_t>(solospec::kMaxTreeNodes);
+                             static_cast<size_t>(kMaxTreeNodes);
     const size_t conv_total = static_cast<size_t>(n_gdp_layers_) * gdp_conv_layer_bytes_ *
-                              static_cast<size_t>(solospec::kMaxTreeNodes);
+                              static_cast<size_t>(kMaxTreeNodes);
     if (m_gdp_ssm_trace_buf_.size == 0) {
       if (!metal_dev_.alloc_shared(ssm_total, m_gdp_ssm_trace_buf_, err)) return false;
     }
@@ -13816,7 +14006,7 @@ class NemoChonkAqlEngine {
       sl.mtp_last_h.assign(static_cast<size_t>(arch_.dim), 0.0f);
     }
 
-    const size_t M = static_cast<size_t>(std::max({opts_.max_batch, n_slots, solospec::kMaxTreeNodes}));
+    const size_t M = static_cast<size_t>(std::max({opts_.max_batch, n_slots, kMaxTreeNodes}));
     const size_t D = static_cast<size_t>(arch_.dim);
     const size_t max_k = static_cast<size_t>(std::max({arch_.dense_ffn_dim, arch_.expert_hidden_dim, 2 * arch_.dim, 9216}));
     const size_t max_moe_k = static_cast<size_t>(std::max<int32_t>(arch_.top_k, 64));
@@ -13903,8 +14093,8 @@ class NemoChonkAqlEngine {
     carve(m_multi_slots_ptr_cap_ * sizeof(int32_t), sc_.slot_sparse_ids_off);
     carve(m_multi_slots_ptr_cap_ * sizeof(int32_t), sc_.slot_sparse_seq_lens_off);
 
-    carve(static_cast<size_t>(solospec::kMaxTreeNodes) * sizeof(int32_t), sc_.tree_parent_off);
-    carve(static_cast<size_t>(solospec::kMaxTreeNodes) * sizeof(uint32_t), sc_.tree_ancestry_off);
+    carve(static_cast<size_t>(kMaxTreeNodes) * sizeof(int32_t), sc_.tree_parent_off);
+    carve(static_cast<size_t>(kMaxTreeNodes) * sizeof(uint32_t), sc_.tree_ancestry_off);
     carve(static_cast<size_t>(solospec::kMaxBlockSize) * sizeof(float), sc_.draft_depth_w_off);
     carve(4u * 16u * 128u * sizeof(float), sc_.lora_tmp_off);
 
@@ -13918,7 +14108,7 @@ class NemoChonkAqlEngine {
     carve(sizeof(float), sc_.mtp_conf_stop_off);
     carve(sizeof(int32_t), sc_.mtp_stop_flag_off);
     carve(sizeof(int32_t), sc_.mtp_valid_count_off);
-    const size_t minp_rows_cap = std::max<size_t>(M, static_cast<size_t>(kMaxVerifyW));
+    const size_t minp_rows_cap = std::max<size_t>(M, static_cast<size_t>(kMaxTreeNodes));
     carve(minp_rows_cap * sizeof(float), sc_.minp_deltas_off);
     carve(minp_rows_cap * sizeof(int32_t), sc_.minp_cnt_off);
     carve(minp_rows_cap * sizeof(int32_t), sc_.minp_ovf_off);
@@ -13928,7 +14118,7 @@ class NemoChonkAqlEngine {
 
     if (!metal_dev_.alloc_shared(align_up(off, 4096u), m_scratch_buf_, err)) return false;
     const size_t min_logits = static_cast<size_t>(
-        std::max<int32_t>(solospec::kMaxBlockSize, solospec::kMaxTreeNodes));
+        std::max<int32_t>(solospec::kMaxBlockSize, kMaxTreeNodes));
     const size_t logit_rows_cap = std::max<size_t>({min_logits, ns, 32u});
     if (!metal_dev_.alloc_shared(logit_rows_cap * static_cast<size_t>(arch_.vocab_size) * sizeof(float),
                                  m_logits_buf_, err)) {
@@ -13981,7 +14171,7 @@ class NemoChonkAqlEngine {
 
   bool restore_gdp_from_trace_metal(MetalSlotState& sl, int32_t keep_idx, std::string& err) {
     if (n_gdp_layers_ <= 0 || !m_gdp_ssm_trace_buf_.host_ptr || !sl.gdp_ssm_buf.gpu_addr ||
-        keep_idx < 0 || keep_idx >= solospec::kMaxTreeNodes) {
+        keep_idx < 0 || keep_idx >= kMaxTreeNodes) {
       return true;
     }
     catalyst_metal::MetalBurstBuilder burst(metal_dev_);
@@ -13999,7 +14189,7 @@ class NemoChonkAqlEngine {
                            static_cast<uint64_t>(gdp_ssm_layer_bytes_ / sizeof(float)),
                            static_cast<uint64_t>(gdp_conv_layer_bytes_ / sizeof(float)),
                            n_gdp_layers_,
-                           static_cast<int32_t>(solospec::kMaxTreeNodes),
+                           static_cast<int32_t>(kMaxTreeNodes),
                            keep_idx,
                            kChunksPerLayer)) {
         return false;
@@ -14012,7 +14202,7 @@ class NemoChonkAqlEngine {
       return burst.push_args(*mk_.copy_f32, gx, 1u, 1u, 256u, 1u, 1u, true, err,
                              src_va, dst_va, n_f32);
     };
-    const size_t trace_slots = static_cast<size_t>(solospec::kMaxTreeNodes);
+    const size_t trace_slots = static_cast<size_t>(kMaxTreeNodes);
     for (int32_t g = 0; g < n_gdp_layers_; ++g) {
       const size_t ssm_slot = (static_cast<size_t>(g) * trace_slots + static_cast<size_t>(keep_idx)) * gdp_ssm_layer_bytes_;
       const size_t ssm_dst = static_cast<size_t>(g) * gdp_ssm_layer_bytes_;
@@ -14995,6 +15185,14 @@ class NemoChonkAqlEngine {
     const bool record_gdp_trace =
         tree_mode || (!is_multi && M >= 2 && M <= kMaxVerifyW && n_logit_rows == M);
     if (record_gdp_trace && !ensure_gdp_trace_backed_metal(err)) return false;
+    if (n_logit_rows > 0) {
+      const size_t need_logit_bytes =
+          static_cast<size_t>(n_logit_rows) * static_cast<size_t>(arch_.vocab_size) * sizeof(float);
+      if (need_logit_bytes > m_logits_buf_.size) {
+        metal_dev_.free_shared(m_logits_buf_);
+        if (!metal_dev_.alloc_shared(need_logit_bytes, m_logits_buf_, err)) return false;
+      }
+    }
 
     if (is_multi) {
       const size_t ns = m_multi_slots_ptr_cap_;
@@ -15160,7 +15358,7 @@ class NemoChonkAqlEngine {
       }
     }
     const bool capture_df_taps =
-        dflash2_loaded_ && (!is_multi || any_multi_df_synced) && !tree_mode && !skip_dflash2_commit &&
+        dflash2_loaded_ && (!is_multi || any_multi_df_synced) && !skip_dflash2_commit &&
         !df_tap_slot_for_block_.empty() && mk_.df2_scatter_tap != nullptr && m_df_scratch_buf_.gpu_addr != 0;
     const int32_t n_final =
         (out_all_h || tree_mode || (capture_df_taps && df_tap_has_last_block_)) ? M : std::max(1, n_logit_rows);
@@ -15270,7 +15468,7 @@ class NemoChonkAqlEngine {
             return false;
           }
         } else if (tree_mode) {
-          const size_t trace_slots = static_cast<size_t>(solospec::kMaxTreeNodes);
+          const size_t trace_slots = static_cast<size_t>(kMaxTreeNodes);
           const uint64_t ssm_tr_va =
               m_gdp_ssm_trace_buf_.gpu_addr + static_cast<size_t>(db.gdp_idx) * trace_slots * gdp_ssm_layer_bytes_;
           const uint64_t conv_tr_va =
@@ -15311,7 +15509,7 @@ class NemoChonkAqlEngine {
             return false;
           }
         } else {
-          const size_t trace_slots = static_cast<size_t>(solospec::kMaxTreeNodes);
+          const size_t trace_slots = static_cast<size_t>(kMaxTreeNodes);
           const uint64_t ssm_tr_va = record_gdp_trace
               ? (m_gdp_ssm_trace_buf_.gpu_addr + static_cast<size_t>(db.gdp_idx) * trace_slots * gdp_ssm_layer_bytes_)
               : 0ull;
@@ -15851,8 +16049,12 @@ class NemoChonkAqlEngine {
         }
       }
     } else {
-      sl.df_synced = false;
-      sl.df_pending_taps = 0;
+      if (dflash2_loaded_ && capture_df_taps && sl.df_synced && sl.df_ctx_pos == pos0) {
+        sl.df_pending_taps = M;
+      } else {
+        sl.df_synced = false;
+        sl.df_pending_taps = 0;
+      }
     }
     return true;
   }
@@ -16209,18 +16411,30 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> parent_idx,
       std::span<const uint32_t> ancestry_mask,
       std::vector<int32_t>& out_argmax,
-      std::vector<std::vector<float>>& out_all_logits,
+      std::vector<std::vector<float>>* out_all_logits,
       std::vector<float>* out_all_h,
+      std::span<const float> minp_deltas,
+      std::vector<MinpRowData>* out_minp_rows,
       std::string& err) {
     const int32_t N = static_cast<int32_t>(tree_tokens.size());
     if (!ensure_gdp_trace_backed_metal(err)) return false;
+    if (out_minp_rows != nullptr) {
+      if (!mk_.logits_minp_extract) {
+        err = "forward_trunk_tree min_p requires k_ncm_logits_minp_extract in Metal library";
+        return false;
+      }
+      std::memcpy(m_scratch_buf_.host_bytes() + sc_.minp_deltas_off, minp_deltas.data(),
+                  static_cast<size_t>(N) * sizeof(float));
+    }
     std::memcpy(m_scratch_buf_.host_bytes() + sc_.tree_parent_off, parent_idx.data(),
                 static_cast<size_t>(N) * sizeof(int32_t));
     std::memcpy(m_scratch_buf_.host_bytes() + sc_.tree_ancestry_off, ancestry_mask.data(),
                 static_cast<size_t>(N) * sizeof(uint32_t));
     std::atomic_thread_fence(std::memory_order_release);
     return forward_trunk_chunk_metal_impl(tree_tokens, N, out_argmax, nullptr, out_all_h,
-                                          std::span<const int32_t>{}, &out_all_logits, true, err);
+                                          std::span<const int32_t>{}, out_all_logits, true, err,
+                                          nullptr, 0, -1, false, nullptr, nullptr,
+                                          false, false, out_minp_rows);
   }
 
   bool commit_tree_path_metal(
@@ -17024,6 +17238,32 @@ class NemoChonkAqlEngine {
     return true;
   }
 
+  bool compact_and_commit_dflash2_tree_taps_metal(
+      int32_t slot_id,
+      std::span<const int32_t> accepted_node_indices,
+      std::string& err) {
+    auto& sl = mslots_[static_cast<size_t>(slot_id)];
+    const int32_t n_keep = static_cast<int32_t>(accepted_node_indices.size());
+    if (!sl.df_synced || sl.df_pending_taps <= 0 ||
+        accepted_node_indices.back() >= sl.df_pending_taps) {
+      sl.df_synced = false;
+      sl.df_pending_taps = 0;
+      err = "compact_and_commit_dflash2_tree_taps_metal: no pending synced tree taps";
+      return false;
+    }
+    const size_t concat_dim =
+        df_cfg_.target_layer_ids.size() * static_cast<size_t>(df_cfg_.dim);
+    compact_dflash2_tap_rows_inplace(
+        m_df_scratch_buf_.host_bytes() + m_df_sc_.tap_f32_off,
+        m_df_scratch_buf_.host_bytes() + m_df_sc_.tap_bf16_off,
+        concat_dim * sizeof(float),
+        concat_dim * sizeof(uint16_t),
+        accepted_node_indices);
+    std::atomic_thread_fence(std::memory_order_release);
+    sl.df_pending_taps = 0;
+    return commit_dflash2_taps_metal(slot_id, n_keep, err);
+  }
+
   bool dflash2_draft_block_metal(
       int32_t slot_id,
       int32_t anchor_tok,
@@ -17426,12 +17666,12 @@ class NemoChonkAqlEngine {
                          std::vector<float>(static_cast<size_t>(arch_.gdp_conv_k - 1) * conv_dim, 0.0f));
       sl.gdp_ssm_trace.assign(
           static_cast<size_t>(n_gdp_layers_),
-          std::vector<std::vector<float>>(static_cast<size_t>(solospec::kMaxTreeNodes),
+          std::vector<std::vector<float>>(static_cast<size_t>(kMaxTreeNodes),
                                           std::vector<float>(ssm_elems, 0.0f)));
       sl.gdp_conv_trace.assign(
           static_cast<size_t>(n_gdp_layers_),
           std::vector<std::vector<float>>(
-              static_cast<size_t>(solospec::kMaxTreeNodes),
+              static_cast<size_t>(kMaxTreeNodes),
               std::vector<float>(static_cast<size_t>(arch_.gdp_conv_k - 1) * conv_dim, 0.0f)));
       sl.dsa_k.assign(static_cast<size_t>(n_dsa_layers_),
                       std::vector<float>(static_cast<size_t>(opts_.max_ctx) * arch_.head_dim, 0.0f));
@@ -17794,7 +18034,7 @@ class NemoChonkAqlEngine {
       std::vector<std::vector<float>>* out_taps = nullptr,
       bool defer_dflash2_commit = false,
       bool skip_dflash2_commit = false,
-      std::vector<MinpRowData>* out_minp_rows = nullptr) {
+      std::vector<MinpRowData>* /*out_minp_rows*/ = nullptr) {
     if (tap_layers && out_taps) {
       out_taps->assign(tap_layers->size(), {});
     }
@@ -17905,7 +18145,7 @@ class NemoChonkAqlEngine {
       else ++dsa_cur;
     }
     const bool capture_df_taps =
-        dflash2_loaded_ && !tree_mode && !skip_dflash2_commit && !df_tap_slot_for_block_.empty();
+        dflash2_loaded_ && !skip_dflash2_commit && !df_tap_slot_for_block_.empty();
     std::vector<float>& tap_dst_vec = use_prefill_streams ? sl.prefill_df_taps : host_df_tap_f32_;
     if (capture_df_taps && eff_block_begin == 0) {
       tap_dst_vec.assign(
@@ -18039,7 +18279,7 @@ class NemoChonkAqlEngine {
               aout[m * nh * dv + h * dv + r] = og[r] * ir * onw[h * dv + r];
             }
           }
-          if ((tree_mode || (M >= 2 && M <= kMaxVerifyW)) && m < solospec::kMaxTreeNodes) {
+          if ((tree_mode || (M >= 2 && M <= kMaxVerifyW)) && m < kMaxTreeNodes) {
             sl.gdp_conv_trace[static_cast<size_t>(gi)][static_cast<size_t>(m)] = cs_buf;
             sl.gdp_ssm_trace[static_cast<size_t>(gi)][static_cast<size_t>(m)] = ssm_buf;
           }
@@ -18250,8 +18490,12 @@ class NemoChonkAqlEngine {
         }
       }
     } else {
-      sl.df_synced = false;
-      sl.df_pending_taps = 0;
+      if (dflash2_loaded_ && capture_df_taps && sl.df_synced && sl.df_ctx_pos == pos0) {
+        sl.df_pending_taps = M;
+      } else {
+        sl.df_synced = false;
+        sl.df_pending_taps = 0;
+      }
     }
     return true;
   }
@@ -18261,12 +18505,19 @@ class NemoChonkAqlEngine {
       std::span<const int32_t> parent_idx,
       std::span<const uint32_t> ancestry_mask,
       std::vector<int32_t>& out_argmax,
-      std::vector<std::vector<float>>& out_all_logits,
+      std::vector<std::vector<float>>* out_all_logits,
       std::vector<float>* out_all_h,
+      std::span<const float> minp_deltas,
+      std::vector<MinpRowData>* out_minp_rows,
       std::string& err) {
+    if (out_minp_rows != nullptr) {
+      (void)minp_deltas;
+      err = "forward_trunk_tree min_p requires Catalyst-AQL/Metal backend";
+      return false;
+    }
     return forward_trunk_chunk_host_impl(
         tree_tokens, static_cast<int32_t>(tree_tokens.size()), out_argmax,
-        nullptr, out_all_h, err, &out_all_logits, nullptr, parent_idx, ancestry_mask, true);
+        nullptr, out_all_h, err, out_all_logits, nullptr, parent_idx, ancestry_mask, true);
   }
 
   bool commit_tree_path_host(
@@ -19124,6 +19375,31 @@ class NemoChonkAqlEngine {
     }
     sl.df_ctx_pos = pos0 + eff_commit;
     return true;
+  }
+
+  bool compact_and_commit_dflash2_tree_taps_host(
+      int32_t slot_id,
+      std::span<const int32_t> accepted_node_indices,
+      std::string& err) {
+    auto& sl = host_slots_[static_cast<size_t>(slot_id)];
+    const int32_t n_keep = static_cast<int32_t>(accepted_node_indices.size());
+    if (!sl.df_synced || sl.df_pending_taps <= 0 ||
+        accepted_node_indices.back() >= sl.df_pending_taps) {
+      sl.df_synced = false;
+      sl.df_pending_taps = 0;
+      err = "compact_and_commit_dflash2_tree_taps_host: no pending synced tree taps";
+      return false;
+    }
+    const size_t concat_dim =
+        df_cfg_.target_layer_ids.size() * static_cast<size_t>(df_cfg_.dim);
+    compact_dflash2_tap_rows_inplace(
+        reinterpret_cast<uint8_t*>(host_df_tap_f32_.data()),
+        nullptr,
+        concat_dim * sizeof(float),
+        0u,
+        accepted_node_indices);
+    sl.df_pending_taps = 0;
+    return commit_dflash2_taps_host(slot_id, n_keep, err);
   }
 
   bool dflash2_draft_block_host(

@@ -119,6 +119,8 @@ struct CliOptions {
   bool dflash_block_auto{false};
   int32_t dflash_max_batch{0};   // max concurrent slots for batched DFlash-2 (0 = single-slot only)
   int32_t dflash_batch_block{5}; // verify block size W for multi-slot DFlash-2 (2..8, default 5 = 4 drafts/slot)
+  int32_t dflash_tree_nodes{0};  // 0 = linear chain; 2..32 enables CandidateSelector branching tree verify
+  double dflash_tree_sigma{1.0}; // coupled-Gumbel / lattice edge score temperature scale (0.1..10.0)
   kps::keel::MuseLmHeadShortlistMode lm_head_shortlist_mode{kps::keel::MuseLmHeadShortlistMode::Auto};
   int32_t lm_head_shortlist_k{kps::keel::kLmHeadDefaultShortlistK};
   int32_t solospec_block{0};
@@ -178,6 +180,8 @@ void print_usage(const char* argv0) {
       << "  --dflash-block <auto|2..16> Optional DFlash-2 draft block size override or adaptive mode (default: 0 = config.json block_size)\n"
       << "  --dflash-max-batch <0..64>  Max concurrent slots for batched DFlash-2 (default: 0 = single-slot only)\n"
       << "  --dflash-batch-block <2..8> Verify block size W for multi-slot DFlash-2 (default: 5 = 4 drafts/slot)\n"
+      << "  --dflash-tree-nodes <0|2..32> Optional DFlash-2 CandidateSelector branching tree budget (default: 0 = linear chain)\n"
+      << "  --dflash-tree-sigma <0.1..10> Softens DFlash-2 tree coupled-Gumbel edges (default: 1.0; >1 = wider tree)\n"
       << "  --mtp-conf-stop <0..1>    Solo MTP confidence early-stop threshold after depth>=1 (default: 0.0 off)\n"
       << "  --mtp-override <path|off> Optional blk.N MTP weight override safetensors (blk_mtp_override_v1, 0 ms overhead)\n"
       << "  --mtp-lora <path|off>     Optional blk.N MTP LoRA adapter dir or GGUF sidecar\n"
@@ -383,6 +387,21 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.dflash_batch_block = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-tree-nodes") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 0 || n == 1 ||
+          n > kps::keel::NemoChonkAqlEngine::kMaxTreeNodes) {
+        err = "invalid --dflash-tree-nodes (expected 0 or 2..32)";
+        return false;
+      }
+      opts.dflash_tree_nodes = static_cast<int32_t>(n);
+    } else if (arg == "--dflash-tree-sigma") {
+      double f = 0.0;
+      if (!parse_f64(need_val(arg), f) || !(f >= 0.1 && f <= 10.0)) {
+        err = "invalid --dflash-tree-sigma (expected 0.1..10.0)";
+        return false;
+      }
+      opts.dflash_tree_sigma = f;
     } else if (arg == "--mtp-conf-stop") {
       double f = 0.0;
       if (!parse_f64(need_val(arg), f) || f < 0.0 || f > 1.0) {
@@ -986,6 +1005,31 @@ inline int32_t sample_from_sparse_probs(
     if (r <= 0.0) return e.id;
   }
   return probs.back().id;
+}
+
+// Exact lossless Coupled Gumbel-Max sampling over a filtered sparse target distribution
+// (0.0000 KLD vs plain sampling from `probs`, coupled via shared keyed Gumbel field G).
+inline int32_t sample_coupled_gumbel_from_sparse_probs(
+    const std::vector<SparseProbEntry>& probs,
+    int32_t best_idx,
+    uint64_t gumbel_seed,
+    int32_t next_pos) noexcept {
+  if (probs.empty()) return best_idx;
+  if (probs.size() == 1u) return probs[0].id;
+  double best_z = -std::numeric_limits<double>::infinity();
+  int32_t best_id = probs[0].id;
+  bool have = false;
+  for (const auto& e : probs) {
+    if (!(e.p > 0.0) || !std::isfinite(e.p)) continue;
+    const double z = std::log(e.p) +
+                     kps::keel::muse_tree::muse_keyed_gumbel_noise_f64(gumbel_seed, next_pos, e.id);
+    if (!have || z > best_z || (z == best_z && e.id < best_id)) {
+      best_z = z;
+      best_id = e.id;
+      have = true;
+    }
+  }
+  return have ? best_id : best_idx;
 }
 
 // Mathematically lossless speculative rejection sampling (Leviathan/Chen 2023):
@@ -2735,6 +2779,8 @@ class NanoScheduler {
         << ",\"dflash2_loaded\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash2_selector\":" << (engine_.has_dflash2_selector() ? "true" : "false")
         << ",\"dflash2_block_size\":" << (engine_.has_dflash2() ? effective_dflash2_block() : 0)
+        << ",\"dflash2_tree_nodes\":" << (engine_.has_dflash2_selector() ? opts_.dflash_tree_nodes : 0)
+        << ",\"dflash2_tree_sigma\":" << opts_.dflash_tree_sigma
         << ",\"max_batch\":" << opts_.max_batch
         << ",\"mtp_override\":" << (engine_.has_mtp_override() ? "true" : "false")
         << ",\"mtp_override_q8\":" << (engine_.mtp_override_is_q8() ? "true" : "false")
@@ -2850,6 +2896,8 @@ class NanoScheduler {
         << ",\"dflash2_loaded\":" << (engine_.has_dflash2() ? "true" : "false")
         << ",\"dflash2_selector\":" << (engine_.has_dflash2_selector() ? "true" : "false")
         << ",\"dflash2_block_size\":" << (engine_.has_dflash2() ? effective_dflash2_block() : 0)
+        << ",\"dflash2_tree_nodes\":" << (engine_.has_dflash2_selector() ? opts_.dflash_tree_nodes : 0)
+        << ",\"dflash2_tree_sigma\":" << opts_.dflash_tree_sigma
         << ",\"max_batch\":" << opts_.max_batch
         << ",\"solospec_spine_cap\":" << opts_.solospec_spine_cap
         << ",\"solospec_with_sampling\":true"
@@ -4956,6 +5004,215 @@ class NanoScheduler {
     return cfg_b;
   }
 
+  // Single-slot 5-layer pure-SWA DFlash-2 branching tree verify step (greedy AND lossless Coupled Gumbel-Max).
+  // Builds an N <= 32 rooted tree from the CandidateSelector lattice, verifies all N nodes in ONE
+  // forward_trunk_tree pass, commits the winning path (GDP + DSA KV), and compacts+commits kept DFlash-2 taps.
+  bool decode_dflash2_tree_single(
+      int32_t sid,
+      std::vector<int32_t>& emitted,
+      kps::keel::NemoChonkStepStats& stats,
+      std::string& err) {
+    emitted.clear();
+    stats = {};
+    auto& s = slots_[static_cast<size_t>(sid)];
+    const int32_t base_pos = engine_.active_pos();
+    const int32_t rem_ctx_nodes = opts_.ctx - base_pos;
+    const int32_t rem_gen =
+        s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens) - 1;
+    const int32_t rem_think =
+        (thinking_steps_until_forced_close(s) > 1000000)
+            ? rem_gen
+            : (thinking_steps_until_forced_close(s) - 2);
+    const int32_t max_nodes = std::min({
+        opts_.dflash_tree_nodes,
+        kps::keel::NemoChonkAqlEngine::kMaxTreeNodes,
+        rem_ctx_nodes});
+    const int32_t df_max_draft = std::max(1, engine_.dflash2_config().block_size - 1);
+    const int32_t n_draft_req = std::min({
+        df_max_draft,
+        kps::keel::NemoChonkAqlEngine::kMaxVerifyW - 1,
+        max_nodes - 1,
+        rem_ctx_nodes - 1,
+        rem_gen,
+        rem_think});
+
+    auto fallback_plain_one = [&]() -> bool {
+      std::vector<int32_t> am;
+      std::vector<float> logits;
+      const int32_t one[1] = {s.next_tok};
+      const bool need_logits = (s.req->sp.temperature > 0.0 || s.req->sp.needs_tool_enforcement());
+      if (!engine_.forward_trunk(one, 1, am, need_logits ? &logits : nullptr, err)) return false;
+      emitted.push_back(need_logits ? sample_with_tool_choice(s, logits) : am[0]);
+      stats.tokens_emitted = 1;
+      return true;
+    };
+
+    if (max_nodes < 2 || n_draft_req < 1) {
+      return fallback_plain_one();
+    }
+
+    const int32_t V = engine_.arch().vocab_size;
+    const bool greedy = (s.req->sp.temperature <= 0.0 || s.req->sp.min_p >= 1.0);
+    const auto tc_mode = s.req->sp.tool_choice;
+    const ToolChoiceNodeState tc_start{s.tc_state, s.tc_trie_node, missing_tool_call_args(s)};
+    const bool use_gpu_minp =
+        !greedy && !s.req->sp.needs_tool_enforcement() && engine_.supports_minp_extract() &&
+        s.req->sp.min_p > 0.0 && s.req->sp.min_p < 1.0;
+    const float minp_delta =
+        use_gpu_minp ? compute_safe_minp_delta(s.req->sp.temperature, s.req->sp.min_p) : 1.0f;
+    const uint64_t gumbel_seed = greedy ? 0ull : s.rng();
+
+    const auto t_df_d0 = std::chrono::steady_clock::now();
+    kps::keel::NemoChonkAqlEngine::DFlash2SelectorCandidates sel_cand{};
+    if (!engine_.dflash2_draft_block_selector(s.next_tok, n_draft_req, sel_cand, err)) {
+      return false;
+    }
+
+    kps::keel::muse_tree::MuseTreeBuildParams tparams{};
+    tparams.max_nodes = max_nodes;
+    tparams.greedy = greedy;
+    tparams.coupled_gumbel = !greedy;
+    tparams.temperature = static_cast<float>(std::max(1e-4, s.req->sp.temperature));
+    tparams.edge_sigma = static_cast<float>(opts_.dflash_tree_sigma);
+    tparams.top_p = static_cast<float>(s.req->sp.top_p);
+    tparams.min_p = static_cast<float>(s.req->sp.min_p);
+    tparams.gumbel_seed = gumbel_seed;
+    tparams.reserve_spine = true;
+
+    kps::keel::muse_tree::MuseTreePlan plan{};
+    const bool built = engine_.build_dflash2_selector_tree(
+        sel_cand, s.next_tok, base_pos, n_draft_req, tparams, plan);
+    s.req->draft_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t_df_d0)
+                           .count();
+    if (!built || plan.n_nodes < 2) {
+      return fallback_plain_one();
+    }
+
+    const int32_t N = plan.n_nodes;
+    stats.mtp_proposed = N - 1;
+    std::vector<int32_t> tree_tokens(static_cast<size_t>(N));
+    std::vector<int32_t> parent_idx(static_cast<size_t>(N));
+    std::vector<uint32_t> ancestry_mask(static_cast<size_t>(N));
+    for (int32_t u = 0; u < N; ++u) {
+      tree_tokens[static_cast<size_t>(u)] = plan.token_ids[static_cast<size_t>(u)];
+      parent_idx[static_cast<size_t>(u)] = plan.parent_idx[static_cast<size_t>(u)];
+      ancestry_mask[static_cast<size_t>(u)] =
+          static_cast<uint32_t>(plan.ancestry_mask[static_cast<size_t>(u)]);
+    }
+
+    std::array<ToolChoiceNodeState, kps::keel::NemoChonkAqlEngine::kMaxTreeNodes> node_tc{};
+    bool any_tc_mask = false;
+    if (s.req->sp.needs_tool_enforcement()) {
+      node_tc[0] = tc_start;
+      any_tc_mask = tc_state_needs_masking(tc_mode, node_tc[0].tc_state);
+      for (int32_t u = 1; u < N; ++u) {
+        node_tc[static_cast<size_t>(u)] = advance_tc_node_state(
+            tc_mode, special_, s.tc_trie,
+            node_tc[static_cast<size_t>(plan.parent_idx[static_cast<size_t>(u)])],
+            plan.token_ids[static_cast<size_t>(u)]);
+        if (tc_state_needs_masking(tc_mode, node_tc[static_cast<size_t>(u)].tc_state)) {
+          any_tc_mask = true;
+        }
+      }
+    }
+
+    std::vector<int32_t> v_am;
+    std::vector<std::vector<float>> v_logits;
+    std::vector<kps::keel::NemoChonkAqlEngine::MinpRowData> v_minp;
+    const auto t_df_v0 = std::chrono::steady_clock::now();
+    if (greedy && !any_tc_mask) {
+      if (!engine_.forward_trunk_tree(
+              tree_tokens, parent_idx, ancestry_mask, v_am, nullptr, nullptr, err)) {
+        return false;
+      }
+    } else if (!greedy && use_gpu_minp && !any_tc_mask) {
+      std::vector<float> v_deltas(static_cast<size_t>(N), minp_delta);
+      if (!engine_.forward_trunk_tree(
+              tree_tokens, parent_idx, ancestry_mask, v_am, nullptr, nullptr, err,
+              v_deltas, &v_minp)) {
+        return false;
+      }
+    } else {
+      if (!engine_.forward_trunk_tree(
+              tree_tokens, parent_idx, ancestry_mask, v_am, &v_logits, nullptr, err)) {
+        return false;
+      }
+    }
+    s.req->verify_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_df_v0)
+                            .count();
+    s.req->decode_steps += 1;
+
+    const int32_t max_emit = std::max<int32_t>(
+        1, s.req->sp.max_tokens - static_cast<int32_t>(s.req->generated_tokens));
+    std::vector<int32_t> accepted_path;
+    accepted_path.reserve(static_cast<size_t>(N));
+    accepted_path.push_back(0);
+    int32_t cur = 0;
+    int32_t n_acc = 0;
+    ToolChoiceNodeState tc_cur = tc_start;
+
+    while (true) {
+      int32_t out_tok = 0;
+      if (greedy) {
+        if (!any_tc_mask) {
+          out_tok = v_am[static_cast<size_t>(cur)];
+        } else {
+          auto& row = v_logits[static_cast<size_t>(cur)];
+          apply_tc_mask_to_logits(tc_mode, special_, s.tc_trie, tok_.eog_ids, node_tc[static_cast<size_t>(cur)], row);
+          out_tok = static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+        }
+      } else if (use_gpu_minp && !any_tc_mask) {
+        int32_t best_p = 0;
+        build_filtered_probs_from_minp(
+            s.req->sp, v_minp[static_cast<size_t>(cur)], V, mtp_scratch_p_, best_p);
+        out_tok = sample_coupled_gumbel_from_sparse_probs(
+            mtp_scratch_p_, best_p, gumbel_seed, plan.logical_pos[static_cast<size_t>(cur)] + 1);
+      } else {
+        auto& row = v_logits[static_cast<size_t>(cur)];
+        if (any_tc_mask) {
+          apply_tc_mask_to_logits(tc_mode, special_, s.tc_trie, tok_.eog_ids, node_tc[static_cast<size_t>(cur)], row);
+        }
+        int32_t best_p = 0;
+        build_filtered_probs(s.req->sp, row, mtp_scratch_p_, best_p);
+        out_tok = sample_coupled_gumbel_from_sparse_probs(
+            mtp_scratch_p_, best_p, gumbel_seed, plan.logical_pos[static_cast<size_t>(cur)] + 1);
+      }
+
+      emitted.push_back(out_tok);
+      if (s.req->sp.needs_tool_enforcement()) {
+        tc_cur = advance_tc_node_state(tc_mode, special_, s.tc_trie, tc_cur, out_tok);
+      }
+      if (kps::keel::is_eog(tok_, static_cast<uint64_t>(out_tok)) ||
+          static_cast<int32_t>(emitted.size()) >= max_emit) {
+        break;
+      }
+      const int32_t child = plan.find_child_by_token(cur, out_tok);
+      if (child >= 0 && static_cast<int32_t>(accepted_path.size()) < N) {
+        accepted_path.push_back(child);
+        ++n_acc;
+        cur = child;
+      } else {
+        break;
+      }
+    }
+
+    if (!engine_.commit_tree_path(base_pos, accepted_path, {}, err)) return false;
+    if (!engine_.compact_and_commit_dflash2_tree_taps(accepted_path, err)) return false;
+    engine_.set_active_mtp_valid_start_public(std::max(0, engine_.active_pos() - 1));
+    if (s.req->sp.needs_tool_enforcement()) {
+      s.tc_state = tc_cur.tc_state;
+      s.tc_trie_node = tc_cur.tc_trie_node;
+    }
+    const int32_t n_keep = static_cast<int32_t>(accepted_path.size());
+    s.df_al_ema = 0.25 * static_cast<double>(n_keep) + 0.75 * s.df_al_ema;
+    s.post_think_burst = false;
+    stats.mtp_accepted = n_acc;
+    stats.tokens_emitted = static_cast<int32_t>(emitted.size());
+    return true;
+  }
+
   // Shared per-slot DFlash-2 draft proposer (greedy, CandidateSelector, GPU min_p, or dense logits).
   // Composed by both decode_dflash2_single and decode_slots_with_dflash2.
   bool draft_dflash2_for_slot(
@@ -5077,6 +5334,9 @@ class NanoScheduler {
       std::vector<int32_t>& emitted,
       kps::keel::NemoChonkStepStats& stats,
       std::string& err) {
+    if (opts_.dflash_tree_nodes >= 2 && engine_.has_dflash2_selector()) {
+      return decode_dflash2_tree_single(sid, emitted, stats, err);
+    }
     emitted.clear();
     stats = {};
     auto& s = slots_[static_cast<size_t>(sid)];
@@ -6909,6 +7169,53 @@ int run_self_test() {
         build_filtered_probs_from_minp(sp_a, r_inf, 4, op, ob, &tiny_d2t);
         if (!check(ob == 20 && op.size() == 1u && op[0].id == 20,
                    "minp d2t remap on non-finite sum early return")) return 1;
+      }
+
+      // Verify --dflash-tree-nodes / --dflash-tree-sigma CLI parsing & Coupled Gumbel-Max exactness
+      {
+        CliOptions o_df{};
+        std::string e_df;
+        const char* argv_df[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf",
+            "--dflash-tree-nodes", "24", "--dflash-tree-sigma", "1.5"};
+        if (!check(parse_cli(7, const_cast<char**>(argv_df), o_df, e_df) &&
+                   o_df.dflash_tree_nodes == 24 &&
+                   std::fabs(o_df.dflash_tree_sigma - 1.5) < 1e-9,
+                   "--dflash-tree-nodes and --dflash-tree-sigma parse")) return 1;
+        CliOptions o_df_bad{};
+        const char* argv_df_bad1[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-nodes", "1"};
+        const char* argv_df_bad2[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-nodes", "33"};
+        const char* argv_df_bad3[] = {
+            "annul_nemochonk_serve", "--model", "m.gguf", "--dflash-tree-sigma", "0.05"};
+        if (!check(!parse_cli(5, const_cast<char**>(argv_df_bad1), o_df_bad, e_df) &&
+                   !parse_cli(5, const_cast<char**>(argv_df_bad2), o_df_bad, e_df) &&
+                   !parse_cli(5, const_cast<char**>(argv_df_bad3), o_df_bad, e_df),
+                   "--dflash-tree-nodes / --dflash-tree-sigma bounds reject")) return 1;
+
+        // Coupled Gumbel-Max empirical marginal matches exact target distribution (0.0000 KLD)
+        const std::vector<SparseProbEntry> p_exact = {
+            {7, 0.45}, {19, 0.30}, {42, 0.15}, {99, 0.10}};
+        std::array<int, 4> cg_counts{};
+        std::mt19937_64 cg_rng(0xD7A542ULL);
+        constexpr int kCgTrials = 60000;
+        for (int t = 0; t < kCgTrials; ++t) {
+          const int32_t tok = sample_coupled_gumbel_from_sparse_probs(
+              p_exact, 7, cg_rng(), 17 + (t & 15));
+          for (size_t i = 0; i < p_exact.size(); ++i) {
+            if (p_exact[i].id == tok) { ++cg_counts[i]; break; }
+          }
+        }
+        double cg_max_err = 0.0;
+        for (size_t i = 0; i < p_exact.size(); ++i) {
+          const double emp = static_cast<double>(cg_counts[i]) / static_cast<double>(kCgTrials);
+          cg_max_err = std::max(cg_max_err, std::fabs(emp - p_exact[i].p));
+        }
+        if (!check(cg_max_err < 0.008,
+                   "sample_coupled_gumbel_from_sparse_probs exact marginal parity (0.0000 KLD)")) {
+          return 1;
+        }
       }
     }
   }
