@@ -442,7 +442,7 @@ struct EngineOptions {
   int32_t default_loops = 4;    // 1..4
   int32_t num_slots = 1;
   int32_t max_ctx = 4096;
-  int32_t max_chunk = 256;
+  int32_t max_chunk = 512;
   size_t max_vram_mib = 9800;   // HARD VRAM CAP (<= 9.8 GiB)
 };
 

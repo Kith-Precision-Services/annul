@@ -1735,6 +1735,7 @@ __kernel void k_dory2_gdp_scalars(
 // Zero-barrier 2-subgroup (32-thread) design: each thread owns 1 full column (64 rows in registers).
 // Grid: (96, 1, 1), Local: (32, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
 __kernel void k_dory2_gdp_scan(
     __global const float* q_norm,
     __global const float* k_norm,
@@ -1749,6 +1750,7 @@ __kernel void k_dory2_gdp_scan(
   if (vh >= DORY_GDP_VALUE_HEADS) return;
   int kh = vh / DORY_GDP_GROUP_SIZE;
   int col = (int)get_local_id(0);  // 0..31 (2 simd16 subgroups, 0 barriers, 0 SLM)
+  if (col >= DORY_GDP_VALUE_DIM) return;
 
   __global float* sh = state_s + (size_t)vh * (size_t)(DORY_GDP_KEY_DIM * DORY_GDP_VALUE_DIM);
   float4 st[16];
