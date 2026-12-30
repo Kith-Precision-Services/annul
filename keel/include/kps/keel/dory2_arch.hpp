@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -105,6 +106,8 @@ struct DoryHiddenCaptureOptions {
 };
 
 // Loop & option-logit telemetry returned by Dory 2.0 forward_sequence_with_telemetry.
+#ifndef KPS_KEEL_DORY2_TELEMETRY_TYPE_DEFINED
+#define KPS_KEEL_DORY2_TELEMETRY_TYPE_DEFINED
 struct DoryTelemetryResult {
   bool valid = false;
   std::int32_t loops = 4;
@@ -114,9 +117,34 @@ struct DoryTelemetryResult {
   std::vector<float> z4_options;
   bool has_z3_full = false;
   std::vector<float> z3_full_options;
+  std::vector<float> h_final;          // [3072] post-norm_f h_51 (annul#307 return_hidden)
   std::vector<float> last_hidden;      // [3072] post-norm_f h_51 when capture_last_hidden
   std::vector<float> l37_mean_hidden;  // [3072] mean-pooled post-K L37 exit when capture_l37_mean
 };
+#endif
+
+#ifndef KPS_KEEL_DORY2_BATCH_TYPES_DEFINED
+#define KPS_KEEL_DORY2_BATCH_TYPES_DEFINED
+struct BatchTokenItem {
+  std::int32_t slot = 0;
+  std::int32_t token = 0;
+  std::span<const std::int32_t> option_token_ids{};
+  bool compute_z3_full = false;
+  bool return_hidden = false;
+};
+
+struct BatchPromptItem {
+  std::int32_t slot = 0;
+  std::span<const std::int32_t> tokens{};
+  std::span<const Dory2MediaSpan> media_spans{};
+  std::span<const std::int32_t> option_token_ids{};
+  bool compute_z3_full = false;
+  bool return_hidden = false;
+  bool capture_l37_mean = false;
+  std::size_t l37_pool_start = 0u;
+  std::size_t l37_pool_end = 0u;
+};
+#endif
 
 // GDP derived dimensions. group_size = value heads sharing one key head.
 [[nodiscard]] inline int32_t gdp_group_size(const Config& c) noexcept {

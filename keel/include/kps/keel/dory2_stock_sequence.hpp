@@ -1127,6 +1127,7 @@ class Dory2CpuEngine {
       }
       if (want_last_hidden) {
         tel.last_hidden = last_hidden;
+        tel.h_final = last_hidden;
       }
       if (want_l37_mean && l37_count > 0u) {
         tel.l37_mean_hidden.resize(3072u);
@@ -1158,6 +1159,53 @@ class Dory2CpuEngine {
         slot, tokens, {}, loops, option_token_ids, compute_z3_full,
         out_last_logits, out_telemetry, err, out_all_logits, hessians,
         linear_depth_weighting, hidden_capture);
+  }
+
+  [[nodiscard]] bool forward_tokens_with_telemetry(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::span<const int32_t> option_token_ids,
+      bool compute_z3_full,
+      std::vector<float>* out_last_logits,
+      DoryTelemetryResult* out_telemetry,
+      std::string& err,
+      std::vector<std::vector<float>>* out_all_logits,
+      std::map<std::string, HessianSpace>* hessians,
+      bool linear_depth_weighting,
+      bool return_hidden) {
+    DoryHiddenCaptureOptions hcap{};
+    hcap.capture_last_hidden = return_hidden;
+    return forward_sequence_with_telemetry(
+        slot, tokens, {}, loops, option_token_ids, compute_z3_full,
+        out_last_logits, out_telemetry, err, out_all_logits, hessians,
+        linear_depth_weighting, hcap);
+  }
+
+  [[nodiscard]] bool flush_pending(std::string& /*err*/) noexcept { return true; }
+
+  [[nodiscard]] bool score_batch_prompts(
+      std::span<const BatchPromptItem> items,
+      int32_t loops,
+      std::vector<DoryTelemetryResult>& out_telemetry,
+      std::string& err) {
+    out_telemetry.clear();
+    if (items.empty()) return true;
+    out_telemetry.resize(items.size());
+    for (size_t i = 0u; i < items.size(); ++i) {
+      const auto& it = items[i];
+      DoryHiddenCaptureOptions hcap{};
+      hcap.capture_last_hidden = it.return_hidden;
+      hcap.capture_l37_mean = it.capture_l37_mean;
+      hcap.l37_pool_start = it.l37_pool_start;
+      hcap.l37_pool_end = it.l37_pool_end;
+      if (!forward_sequence_with_telemetry(
+              it.slot, it.tokens, it.media_spans, loops, it.option_token_ids, it.compute_z3_full,
+              nullptr, &out_telemetry[i], err, nullptr, nullptr, false, hcap)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   [[nodiscard]] bool forward_tokens(

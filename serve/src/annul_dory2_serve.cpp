@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -56,9 +58,10 @@ void handle_signal(int) noexcept {
 bool parse_i32(std::string_view s, int32_t& out) {
   if (s.empty()) return false;
   std::string tmp(s);
+  errno = 0;
   char* end = nullptr;
-  const long v = std::strtol(tmp.c_str(), &end, 10);
-  if (!end || *end != '\0') return false;
+  const long long v = std::strtoll(tmp.c_str(), &end, 10);
+  if (errno == ERANGE || !end || *end != '\0' || v < INT32_MIN || v > INT32_MAX) return false;
   out = static_cast<int32_t>(v);
   return true;
 }
@@ -127,8 +130,13 @@ struct CliOptions {
   kps::serve::dory2_mm::Dory2MmServerConfig srv;
   RequestedDevice device = RequestedDevice::Auto;
   bool max_vram_explicit = false;
+  bool user_set_chunk = false;
+  bool user_set_bench_prefill = false;
+  bool user_set_bench_decode = false;
   bool parity_check = false;
   bool bench = false;
+  int32_t bench_batch = 0;
+  int32_t bench_prefix = 192;
   bool serve = false;
   bool show_help = false;
   bool hessian_linear_depth_weighting = false;
@@ -162,7 +170,7 @@ void print_usage(const char* argv0) {
       << "  --max-vram-mib <N>              Hard VRAM/UMA ceiling in MiB (default: backend-specific)\n"
       << "  --slots <N>                     Concurrent KV/GDP slots (default: 1)\n"
       << "  --ctx <N>                       Max context length per slot (default: 4096)\n"
-      << "  --chunk <N>                     Prefill chunk size (default: 256)\n"
+      << "  --chunk <N>, --max-chunk <N>    Prefill chunk size (default: 256; auto >=2048 when slots>=8)\n"
       << "  --device-ordinal <N>            GPU device ordinal (default: 0)\n"
       << "Multimodal Options:\n"
       << "  --mm-gemma4-dir <dir>           Gemma-4 archive directory for vision/audio towers\n"
@@ -180,13 +188,17 @@ void print_usage(const char* argv0) {
       << "  --tokens-file <path>            Lines of token IDs for multi-seq D2L2 dump/hessians\n"
       << "  --parity-check                  Verify GPU logits vs host FP32 oracle\n"
       << "  --bench                         Measure prefill & decode tok/s + VRAM\n"
-      << "  --bench-prefill <N>             Prefill benchmark tokens (default: 256)\n"
+      << "  --bench-batch <B>, --bench-c32  Measure C=1 cold/prefix + C=B batched decision & decode throughput\n"
+      << "  --bench-prefix <N>              Shared prefix tokens for --bench-batch (default: 192)\n"
+      << "  --bench-prefill <N>             Prefill tokens (default: 256; --bench-batch delta default: 64)\n"
       << "  --bench-decode <N>              Decode benchmark tokens (default: 64)\n"
       << "  --dump-logits <path>            Dump per-token logits binary (D2L2/D2LG)\n"
       << "  --eval-kld <ref_logits.bin>     Compute mean KLD, Top-1 match %, delta-PPL vs ref\n"
       << "  --collect-hessians <out_dir>    Accumulate per-matrix diag + block-128 Hessians\n"
       << "  --hessian-depth-weighting <m>   uniform | linear (default: uniform)\n"
       << "Zero-Generated-Token Decision Engine & House Substrate Options:\n"
+      << "  --decision-prompt-format <dory-json|nano-plain>\n"
+      << "                                  Decision prompt framing (default: dory-json, native multi-turn JSON)\n"
       << "  --think-tokens <N>              Short-thought budget 0..128 (default: 0, strict zero-token)\n"
       << "  --choice-perms <N>              Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
       << "  --choice-rev-margin <f64>       Lazy reversed-option average when top1-top2 < margin (default: 0.0)\n"
@@ -212,6 +224,10 @@ void print_usage(const char* argv0) {
       << "  --serve                         Start native HttpEdge OpenAI + Multimodal + Dory API server\n"
       << "  --host <ip>                     Listen host (default: 127.0.0.1)\n"
       << "  --port <port>                   Listen port (default: 8190)\n"
+      << "  --http-threads <N>              Concurrent HTTP workers (default: min(64, max(8, slots*2)))\n"
+      << "  --batch-wait-us <N>             Rocket score batch coalesce window in us (default: 1000)\n"
+      << "  --prefix-cache-max-snapshots <N> Max GPU-resident prefix snapshots (default: 8)\n"
+      << "  --no-prefix-cache               Disable automatic GPU prefix cache reuse\n"
       << "  --alias <name>                  Served model ID (default: dory2-4b)\n"
       << "  --serve-id <id>                 Serve instance ID (default: annul-dory2-serve)\n"
       << "  --max-body-bytes <N>            Max HTTP body size in bytes (default: 33554432)\n"
@@ -255,6 +271,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!parse_i32(need(), opts.srv.eng.default_loops) ||
           opts.srv.eng.default_loops < 1 || opts.srv.eng.default_loops > 4) {
         err = "invalid " + std::string(a) + " (expected 1..4)";
+        return false;
+      }
+    } else if (a == "--decision-prompt-format") {
+      const auto v = need();
+      if (!err.empty()) return false;
+      if (!kps::serve::dory2_mm::parse_decision_prompt_format(
+              v, opts.srv.decision_prompt_format)) {
+        err = "invalid --decision-prompt-format (expected dory-json|nano-plain)";
         return false;
       }
     } else if (a == "--think-tokens") {
@@ -378,11 +402,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         err = "invalid --ctx";
         return false;
       }
-    } else if (a == "--chunk") {
+    } else if (a == "--chunk" || a == "--max-chunk") {
       if (!parse_i32(need(), opts.srv.eng.max_chunk) || opts.srv.eng.max_chunk < 1) {
-        err = "invalid --chunk";
+        err = "invalid " + std::string(a);
         return false;
       }
+      opts.user_set_chunk = true;
     } else if (a == "--device-ordinal") {
       if (!parse_i32(need(), opts.srv.eng.device_ordinal) || opts.srv.eng.device_ordinal < 0) {
         err = "invalid --device-ordinal";
@@ -421,16 +446,29 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (a == "--tokens-file") opts.tokens_file = std::string(need());
     else if (a == "--parity-check") opts.parity_check = true;
     else if (a == "--bench") opts.bench = true;
-    else if (a == "--bench-prefill") {
+    else if (a == "--bench-c32") opts.bench_batch = 32;
+    else if (a == "--bench-batch") {
+      if (!parse_i32(need(), opts.bench_batch) || opts.bench_batch < 1) {
+        err = "invalid --bench-batch";
+        return false;
+      }
+    } else if (a == "--bench-prefix") {
+      if (!parse_i32(need(), opts.bench_prefix) || opts.bench_prefix < 0) {
+        err = "invalid --bench-prefix";
+        return false;
+      }
+    } else if (a == "--bench-prefill") {
       if (!parse_i32(need(), opts.bench_prefill) || opts.bench_prefill < 1) {
         err = "invalid --bench-prefill";
         return false;
       }
+      opts.user_set_bench_prefill = true;
     } else if (a == "--bench-decode") {
       if (!parse_i32(need(), opts.bench_decode) || opts.bench_decode < 1) {
         err = "invalid --bench-decode";
         return false;
       }
+      opts.user_set_bench_decode = true;
     } else if (a == "--dump-logits") opts.dump_logits_path = std::string(need());
     else if (a == "--eval-kld") opts.eval_kld_path = std::string(need());
     else if (a == "--collect-hessians") opts.collect_hessians_dir = std::string(need());
@@ -446,7 +484,21 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!parse_i32(need(), v) || v < 0 || v > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(v);
     } else if (a == "--alias") opts.srv.model_alias = std::string(need());
-    else if (a == "--serve-id") opts.srv.serve_id = std::string(need());
+    else if (a == "--http-threads") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 1 || v > 256) { err = "invalid --http-threads"; return false; }
+      opts.srv.http_threads = static_cast<size_t>(v);
+    } else if (a == "--batch-wait-us") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0) { err = "invalid --batch-wait-us"; return false; }
+      opts.srv.batch_wait_us = static_cast<int64_t>(v);
+    } else if (a == "--prefix-cache-max-snapshots" || a == "--prefix-cache-snapshots") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0) { err = "invalid " + std::string(a); return false; }
+      opts.srv.prefix_cache_snapshots = static_cast<size_t>(v);
+    } else if (a == "--no-prefix-cache") {
+      opts.srv.prefix_cache_enabled = false;
+    } else if (a == "--serve-id") opts.srv.serve_id = std::string(need());
     else if (a == "--max-body-bytes") {
       uint64_t n = 0;
       if (!parse_u64(need(), n) || n < 1024ull) { err = "invalid --max-body-bytes"; return false; }
@@ -470,6 +522,21 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   return true;
 }
 
+int32_t compute_auto_max_chunk(const CliOptions& opts) noexcept {
+  if (opts.user_set_chunk || opts.srv.eng.num_slots < 8) {
+    return opts.srv.eng.max_chunk;
+  }
+  const int32_t desired = std::max<int32_t>(opts.srv.eng.max_chunk, 2048);
+  const double weights_est_mib = opts.srv.eng.gguf_path.empty() ? 5200.0 : 3200.0;
+  const double per_slot_mib = 50.0 + (static_cast<double>(opts.srv.eng.max_ctx) * 0.06);
+  const double base_mib = weights_est_mib + static_cast<double>(opts.srv.eng.num_slots) * per_slot_mib;
+  const double cap_mib = static_cast<double>(opts.srv.eng.max_vram_mib);
+  const double headroom_mib = std::max(0.0, cap_mib - base_mib);
+  const int32_t safe_chunk = static_cast<int32_t>((headroom_mib * 1024.0) / 384.0);
+  if (safe_chunk <= opts.srv.eng.max_chunk) return opts.srv.eng.max_chunk;
+  return std::min(desired, safe_chunk);
+}
+
 template <typename Engine>
 int run_with_engine(CliOptions opts) {
   std::string err;
@@ -487,6 +554,11 @@ int run_with_engine(CliOptions opts) {
 #endif
   }
 
+  if (opts.bench_batch > 0 && opts.srv.eng.num_slots < opts.bench_batch) {
+    opts.srv.eng.num_slots = opts.bench_batch;
+  }
+  opts.srv.eng.max_chunk = compute_auto_max_chunk(opts);
+
   // Legacy CLI alias compatibility (--hsaco passed on CUDA build without --cubin).
   if constexpr (std::is_same_v<Engine, kps::keel::dory2::Dory2CudaEngine>) {
     if (opts.srv.eng.cubin_path.empty() && !opts.srv.eng.hsaco_path.empty()) {
@@ -495,7 +567,8 @@ int run_with_engine(CliOptions opts) {
   }
 
   if (opts.serve && !opts.parity_check && opts.dump_logits_path.empty() &&
-      opts.eval_kld_path.empty() && opts.collect_hessians_dir.empty() && !opts.bench) {
+      opts.eval_kld_path.empty() && opts.collect_hessians_dir.empty() &&
+      !opts.bench && opts.bench_batch == 0) {
     kps::serve::dory2_mm::Dory2MmServer<Engine> server(opts.srv);
     const auto t0 = std::chrono::steady_clock::now();
     if (!server.init(err)) {
@@ -532,7 +605,9 @@ int run_with_engine(CliOptions opts) {
     edge_cfg.host = opts.host;
     edge_cfg.port = opts.port;
     edge_cfg.workers =
-        static_cast<uint64_t>(std::max<int32_t>(8, opts.srv.eng.num_slots * 2));
+        (opts.srv.http_threads > 0u)
+            ? static_cast<uint64_t>(opts.srv.http_threads)
+            : static_cast<uint64_t>(std::min<int32_t>(64, std::max<int32_t>(8, opts.srv.eng.num_slots * 2)));
     edge_cfg.max_body_bytes = opts.srv.max_body_bytes;
     edge_cfg.backlog = 64;
     edge_cfg.read_timeout_ms = 60000;
@@ -839,6 +914,285 @@ int run_with_engine(CliOptions opts) {
     std::fflush(stdout);
   }
 
+  // 5b. --bench-batch <B> / --bench-c32 (C=1 cold/prefix + C=B batched decision & decode benchmark)
+  if (opts.bench_batch > 0) {
+    if constexpr (requires(Engine& e, std::span<const kps::keel::dory2::BatchPromptItem> bi,
+                           int32_t k, std::vector<kps::keel::dory2::DoryTelemetryResult>& ot,
+                           std::string& er) {
+                    e.score_batch_prompts(bi, k, ot, er);
+                  }) {
+      const int32_t B = opts.bench_batch;
+      const int32_t prefix_len = opts.bench_prefix;
+      const int32_t delta_len = opts.user_set_bench_prefill ? opts.bench_prefill : 64;
+      const int32_t decode_steps = opts.user_set_bench_decode ? opts.bench_decode : 16;
+      const int32_t loops = opts.srv.eng.default_loops;
+      const std::vector<int32_t> opt_ids = {100, 200, 300, 400};
+
+      std::vector<int32_t> shared_prefix(static_cast<size_t>(prefix_len));
+      for (int32_t i = 0; i < prefix_len; ++i) {
+        shared_prefix[static_cast<size_t>(i)] = static_cast<int32_t>(1 + ((i * 131 + 17) % 60000));
+      }
+      std::vector<std::vector<int32_t>> deltas(static_cast<size_t>(B + 2));
+      std::vector<std::vector<int32_t>> full_prompts(static_cast<size_t>(B + 2));
+      for (int32_t b = 0; b < B + 2; ++b) {
+        deltas[static_cast<size_t>(b)].resize(static_cast<size_t>(delta_len));
+        for (int32_t j = 0; j < delta_len; ++j) {
+          deltas[static_cast<size_t>(b)][static_cast<size_t>(j)] =
+              static_cast<int32_t>(1000 + ((b * 997 + j * 137 + 29) % 58000));
+        }
+        auto& fp = full_prompts[static_cast<size_t>(b)];
+        fp.reserve(static_cast<size_t>(prefix_len + delta_len));
+        fp.insert(fp.end(), shared_prefix.begin(), shared_prefix.end());
+        fp.insert(fp.end(), deltas[static_cast<size_t>(b)].begin(), deltas[static_cast<size_t>(b)].end());
+      }
+
+      // Warmup
+      {
+        if (!engine.reset_slot(0, err)) {
+          std::cerr << "bench-batch warmup reset failed: " << err << "\n";
+          mm_probe.shutdown();
+          engine.shutdown();
+          return 1;
+        }
+        std::vector<int32_t> warm = {1, 11};
+        kps::keel::dory2::BatchPromptItem witem{};
+        witem.slot = 0;
+        witem.tokens = warm;
+        witem.option_token_ids = opt_ids;
+        std::vector<kps::keel::dory2::DoryTelemetryResult> wtel;
+        if (!engine.score_batch_prompts(
+                std::span<const kps::keel::dory2::BatchPromptItem>(&witem, 1u), loops, wtel, err)) {
+          std::cerr << "bench-batch warmup failed: " << err << "\n";
+          mm_probe.shutdown();
+          engine.shutdown();
+          return 1;
+        }
+      }
+
+      // (1) Cold & Prefix-Cached C=1 Decision Latency via Dory2ScoreBatcher
+      {
+        using BenchBatcher = kps::serve::dory2::Dory2ScoreBatcher<
+            Engine, kps::keel::dory2::DoryTelemetryResult, kps::keel::dory2::BatchPromptItem>;
+        kps::serve::dory2::BatchSchedulerConfig bcfg{};
+        bcfg.num_slots = 1;
+        bcfg.default_loops = loops;
+        bcfg.batch_wait_us = 0;
+        bcfg.prefix_cache.num_slots = 1;
+        bcfg.prefix_cache.min_prefix_tokens =
+            static_cast<size_t>(std::max<int32_t>(1, std::min<int32_t>(16, prefix_len)));
+        bcfg.prefix_cache.max_snapshots = 4;
+        bcfg.prefix_cache.enabled = (prefix_len > 0);
+        BenchBatcher c1_batcher(engine, bcfg);
+
+        typename BenchBatcher::ScoreRequest cold_req{};
+        cold_req.prompt_ids = full_prompts[0];
+        cold_req.option_token_ids = opt_ids;
+        cold_req.loops = loops;
+        cold_req.allow_prefix_reuse = false;
+        const auto c0 = std::chrono::steady_clock::now();
+        const auto cold_resp = c1_batcher.submit_score(cold_req);
+        const double cold_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        if (!cold_resp.ok) {
+          std::cerr << "bench-batch C=1 cold failed: " << cold_resp.error << "\n";
+          c1_batcher.stop();
+          mm_probe.shutdown();
+          engine.shutdown();
+          return 1;
+        }
+
+        double cached_ms = cold_ms;
+        bool cached_hit = false;
+        size_t cached_matched = 0;
+        if (prefix_len > 0) {
+          typename BenchBatcher::ScoreRequest p1{};
+          p1.prompt_ids = full_prompts[0];
+          p1.option_token_ids = opt_ids;
+          p1.loops = loops;
+          p1.allow_prefix_reuse = true;
+          typename BenchBatcher::ScoreRequest p2 = p1;
+          p2.prompt_ids = full_prompts[1];
+          (void)c1_batcher.submit_score(p1);
+          (void)c1_batcher.submit_score(p2);
+
+          typename BenchBatcher::ScoreRequest probe = p1;
+          probe.prompt_ids = full_prompts[static_cast<size_t>(B + 1)];
+          const auto p0 = std::chrono::steady_clock::now();
+          const auto pr = c1_batcher.submit_score(probe);
+          cached_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+          cached_hit = pr.prefix_hit;
+          cached_matched = pr.matched_prefix_len;
+        }
+        c1_batcher.stop();
+        std::printf(
+            "DORY2_BENCH_C1_DECISION backend=%s K=%d cold_tokens=%d cold_ms=%.3f "
+            "prefix_tokens=%d delta_tokens=%d cached_hit=%d cached_matched=%zu cached_ms=%.3f speedup=%.2fx\n",
+            backend_label, loops, prefix_len + delta_len, cold_ms, prefix_len, delta_len,
+            cached_hit ? 1 : 0, cached_matched, cached_ms, cold_ms / std::max(1e-6, cached_ms));
+      }
+
+      // (2a) Batched C=B Cold Zero-Token Decisions
+      {
+        for (int32_t b = 0; b < B; ++b) {
+          if (!engine.reset_slot(b, err)) {
+            std::cerr << "bench-batch cold reset failed: " << err << "\n";
+            mm_probe.shutdown();
+            engine.shutdown();
+            return 1;
+          }
+        }
+        std::vector<kps::keel::dory2::BatchPromptItem> batch_items(static_cast<size_t>(B));
+        for (int32_t b = 0; b < B; ++b) {
+          batch_items[static_cast<size_t>(b)].slot = b;
+          batch_items[static_cast<size_t>(b)].tokens = full_prompts[static_cast<size_t>(b)];
+          batch_items[static_cast<size_t>(b)].option_token_ids = opt_ids;
+        }
+        std::vector<kps::keel::dory2::DoryTelemetryResult> batch_tel;
+        const auto b0 = std::chrono::steady_clock::now();
+        if (!engine.score_batch_prompts(batch_items, loops, batch_tel, err)) {
+          std::cerr << "bench-batch cold score_batch_prompts failed: " << err << "\n";
+          mm_probe.shutdown();
+          engine.shutdown();
+          return 1;
+        }
+        const double batch_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count();
+        const double batch_ms = batch_sec * 1000.0;
+        const int64_t total_toks = static_cast<int64_t>(B) * (prefix_len + delta_len);
+        std::printf(
+            "DORY2_BENCH_BATCH_DECISION_COLD backend=%s K=%d B=%d tokens_per_req=%d total_tokens=%lld "
+            "batch_ms=%.3f ms_per_decision=%.3f decisions_per_sec=%.2f prefill_tps=%.2f\n",
+            backend_label, loops, B, prefix_len + delta_len, static_cast<long long>(total_toks),
+            batch_ms, batch_ms / static_cast<double>(B),
+            static_cast<double>(B) / std::max(1e-9, batch_sec),
+            static_cast<double>(total_toks) / std::max(1e-9, batch_sec));
+      }
+
+      // (2b) Batched C=B Prefix-Cached Delta Zero-Token Decisions
+      {
+        for (int32_t b = 0; b < B; ++b) {
+          if (!engine.reset_slot(b, err)) {
+            mm_probe.shutdown();
+            engine.shutdown();
+            return 1;
+          }
+        }
+        double rewind_ms = 0.0;
+        if (prefix_len > 0) {
+          std::vector<kps::keel::dory2::BatchPromptItem> pfx_items(static_cast<size_t>(B));
+          for (int32_t b = 0; b < B; ++b) {
+            pfx_items[static_cast<size_t>(b)].slot = b;
+            pfx_items[static_cast<size_t>(b)].tokens = shared_prefix;
+          }
+          std::vector<kps::keel::dory2::DoryTelemetryResult> pfx_tel;
+          if (!engine.score_batch_prompts(pfx_items, loops, pfx_tel, err)) {
+            mm_probe.shutdown();
+            engine.shutdown();
+            return 1;
+          }
+          if constexpr (kps::serve::dory2::HasDory2Snapshots<Engine>) {
+            for (int32_t b = 0; b < B; ++b) {
+              int32_t spos = 0;
+              if (!engine.snapshot_slot(b, "__bench_c_pfx_" + std::to_string(b), spos, err)) {
+                mm_probe.shutdown();
+                engine.shutdown();
+                return 1;
+              }
+            }
+            std::vector<kps::keel::dory2::BatchPromptItem> warm_d(static_cast<size_t>(B));
+            for (int32_t b = 0; b < B; ++b) {
+              warm_d[static_cast<size_t>(b)].slot = b;
+              warm_d[static_cast<size_t>(b)].tokens = deltas[static_cast<size_t>(b)];
+            }
+            std::vector<kps::keel::dory2::DoryTelemetryResult> wt;
+            if (!engine.score_batch_prompts(warm_d, loops, wt, err)) {
+              mm_probe.shutdown();
+              engine.shutdown();
+              return 1;
+            }
+            const auto r0 = std::chrono::steady_clock::now();
+            for (int32_t b = 0; b < B; ++b) {
+              int32_t rpos = 0;
+              if (!engine.rewind_slot(b, "__bench_c_pfx_" + std::to_string(b), rpos, err)) {
+                mm_probe.shutdown();
+                engine.shutdown();
+                return 1;
+              }
+            }
+            rewind_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
+          }
+        }
+        std::vector<kps::keel::dory2::BatchPromptItem> delta_items(static_cast<size_t>(B));
+        for (int32_t b = 0; b < B; ++b) {
+          delta_items[static_cast<size_t>(b)].slot = b;
+          delta_items[static_cast<size_t>(b)].tokens = deltas[static_cast<size_t>(b)];
+          delta_items[static_cast<size_t>(b)].option_token_ids = opt_ids;
+        }
+        std::vector<kps::keel::dory2::DoryTelemetryResult> delta_tel;
+        const auto d0 = std::chrono::steady_clock::now();
+        if (!engine.score_batch_prompts(delta_items, loops, delta_tel, err)) {
+          mm_probe.shutdown();
+          engine.shutdown();
+          return 1;
+        }
+        const double batch_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count();
+        const double batch_ms = batch_sec * 1000.0;
+        const double total_ms = rewind_ms + batch_ms;
+        const int64_t total_delta = static_cast<int64_t>(B) * delta_len;
+        std::printf(
+            "DORY2_BENCH_BATCH_DECISION_DELTA backend=%s K=%d B=%d prefix_tokens=%d delta_tokens=%d "
+            "total_delta_tokens=%lld rewind_ms=%.3f batch_ms=%.3f total_ms=%.3f "
+            "ms_per_decision=%.3f decisions_per_sec=%.2f prefill_tps=%.2f\n",
+            backend_label, loops, B, prefix_len, delta_len, static_cast<long long>(total_delta),
+            rewind_ms, batch_ms, total_ms, total_ms / static_cast<double>(B),
+            static_cast<double>(B) / std::max(1e-9, total_ms / 1000.0),
+            static_cast<double>(total_delta) / std::max(1e-9, batch_sec));
+      }
+
+      // (3) Batched C=B Decode Throughput via forward_batch_1tok
+      if constexpr (requires(Engine& e, std::span<const kps::keel::dory2::BatchTokenItem> ti,
+                             int32_t k, std::vector<std::vector<float>>* ol, std::string& er) {
+                      e.forward_batch_1tok(ti, k, ol, nullptr, er);
+                    }) {
+        std::vector<int32_t> cur_toks(static_cast<size_t>(B), 100);
+        for (int32_t b = 0; b < B; ++b) cur_toks[static_cast<size_t>(b)] = deltas[static_cast<size_t>(b)].back();
+        std::vector<kps::keel::dory2::BatchTokenItem> tok_items(static_cast<size_t>(B));
+        std::vector<std::vector<float>> out_logits;
+        const auto g0 = std::chrono::steady_clock::now();
+        for (int32_t step = 0; step < decode_steps; ++step) {
+          for (int32_t b = 0; b < B; ++b) {
+            tok_items[static_cast<size_t>(b)].slot = b;
+            tok_items[static_cast<size_t>(b)].token = cur_toks[static_cast<size_t>(b)];
+          }
+          if (!engine.forward_batch_1tok(tok_items, loops, &out_logits, nullptr, err)) {
+            mm_probe.shutdown();
+            engine.shutdown();
+            return 1;
+          }
+          for (int32_t b = 0; b < B; ++b) {
+            if (static_cast<size_t>(b) < out_logits.size() && !out_logits[static_cast<size_t>(b)].empty()) {
+              cur_toks[static_cast<size_t>(b)] =
+                  kps::keel::dory2::lm_head_argmax(out_logits[static_cast<size_t>(b)]);
+            }
+          }
+        }
+        const double dec_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count();
+        const int64_t total_dec = static_cast<int64_t>(B) * decode_steps;
+        std::printf(
+            "DORY2_BENCH_BATCH_DECODE backend=%s K=%d B=%d steps=%d total_tokens=%lld "
+            "decode_sec=%.4f agg_tps=%.2f per_slot_tps=%.2f\n",
+            backend_label, loops, B, decode_steps, static_cast<long long>(total_dec), dec_sec,
+            static_cast<double>(total_dec) / std::max(1e-9, dec_sec),
+            static_cast<double>(decode_steps) / std::max(1e-9, dec_sec));
+      }
+      std::fflush(stdout);
+    }
+  }
+
   mm_probe.shutdown();
   engine.shutdown();
 
@@ -846,6 +1200,7 @@ int run_with_engine(CliOptions opts) {
     CliOptions serve_only = opts;
     serve_only.parity_check = false;
     serve_only.bench = false;
+    serve_only.bench_batch = 0;
     serve_only.dump_logits_path.clear();
     serve_only.eval_kld_path.clear();
     serve_only.collect_hessians_dir.clear();

@@ -74,6 +74,21 @@ if(TARGET annul_serve_vellum_http)
     annul_serve_vellum_http)
 endif()
 
+if(ANNUL_BUILD_DORY2_TESTS AND NOT TARGET annul_dory2_prefix_batch_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/dory2_prefix_batch_test.cpp")
+  add_executable(annul_dory2_prefix_batch_test
+    "${ANNUL_REPO_ROOT}/keel/tests/dory2_prefix_batch_test.cpp")
+  target_include_directories(annul_dory2_prefix_batch_test
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/serve/include"
+      "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_dory2_prefix_batch_test PRIVATE Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_dory2_prefix_batch_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  endif()
+  add_test(NAME annul_dory2_prefix_batch_test COMMAND annul_dory2_prefix_batch_test)
+endif()
+
 if((ANNUL_BACKEND_CATALYST_CUDA OR ANNUL_BACKEND_CATALYST_AQL OR ANNUL_BACKEND_CATALYST_ZE OR ANNUL_BUILD_DORY2_SERVE)
    AND NOT TARGET annul_dory2_serve
    AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_dory2_serve.cpp")
