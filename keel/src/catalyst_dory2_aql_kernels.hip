@@ -10,6 +10,37 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if !defined(DORY2_NO_PIXTRAL_KERNELS)
+#include "kps/keel/gpu_compat.hpp"
+
+namespace kps::keel::hearth_kernels {
+
+__device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) noexcept {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16u);
+}
+
+__device__ __forceinline__ uint16_t dev_f32_to_bf16_rn(float x) noexcept {
+  const uint32_t u = __float_as_uint(x);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+  const uint32_t lsb = (u >> 16u) & 1u;
+  return static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16u);
+}
+
+__device__ __forceinline__ kps::keel::gpu_compat::bf16_vec16_t dev_ld_bf16_frag16(
+    const uint16_t* aligned_lds) noexcept {
+  kps::keel::gpu_compat::bf16_vec16_t frag{};
+  const uint4* p4 = reinterpret_cast<const uint4*>(aligned_lds);
+  const uint4 tmp[2] = {p4[0], p4[1]};
+  __builtin_memcpy(&frag, tmp, 32);
+  return frag;
+}
+
+}  // namespace kps::keel::hearth_kernels
+
+#include "kps/keel/muse_vision_kernels.hpp"
+#include "kps/keel/pixtral_vision_kernels.hpp"
+#endif  // !defined(DORY2_NO_PIXTRAL_KERNELS)
+
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #define DORY2_AMD_GFX12 1
 #else

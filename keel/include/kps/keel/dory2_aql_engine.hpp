@@ -49,6 +49,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <span>
 #include <string>
@@ -61,361 +62,8 @@
 namespace kps::keel::dory2 {
 
 // ---------------------------------------------------------------------------
-// 1. Utility Helpers (BF16 conversion, Pinned Default Layer Schedule, Mmap)
+// 1. Device Weight Structures (AQL Buffers; shared host types in dory2_stock_sequence.hpp)
 // ---------------------------------------------------------------------------
-
-[[nodiscard]] inline uint16_t f32_to_bf16_rne_host(float f) noexcept {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(u));
-  if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-    return static_cast<uint16_t>((u >> 16u) | 0x0040u);
-  }
-  const uint32_t lsb = (u >> 16u) & 1u;
-  u += 0x7FFFu + lsb;
-  return static_cast<uint16_t>(u >> 16u);
-}
-
-[[nodiscard]] inline float fp16_bits_to_f32_host(uint16_t h) noexcept {
-  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
-  const uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
-  const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-  uint32_t out = 0;
-  if (exp == 0u) {
-    if (mant == 0u) {
-      out = sign;
-    } else {
-      uint32_t m = mant;
-      int32_t e = -14;
-      while ((m & 0x0400u) == 0u) {
-        m <<= 1u;
-        --e;
-      }
-      m &= 0x03FFu;
-      out = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
-    }
-  } else if (exp == 31u) {
-    out = sign | 0x7F800000u | (mant << 13u);
-  } else {
-    out = sign | ((exp + 112u) << 23u) | (mant << 13u);
-  }
-  float f = 0.0f;
-  std::memcpy(&f, &out, sizeof(f));
-  return f;
-}
-
-[[nodiscard]] inline std::vector<std::string> default_dory2_layer_types() {
-  return {
-      "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "full_attention", "mlp",
-      "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "full_attention", "mlp",
-      "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "mlp", "linear_attention", "mlp",
-  };
-}
-
-class MmapRegion {
- public:
-  MmapRegion() = default;
-  ~MmapRegion() { close(); }
-  MmapRegion(const MmapRegion&) = delete;
-  MmapRegion& operator=(const MmapRegion&) = delete;
-  MmapRegion(MmapRegion&& o) noexcept : data_(o.data_), size_(o.size_), fd_(o.fd_) {
-    o.data_ = nullptr;
-    o.size_ = 0;
-    o.fd_ = -1;
-  }
-  MmapRegion& operator=(MmapRegion&& o) noexcept {
-    if (this != &o) {
-      close();
-      data_ = o.data_;
-      size_ = o.size_;
-      fd_ = o.fd_;
-      o.data_ = nullptr;
-      o.size_ = 0;
-      o.fd_ = -1;
-    }
-    return *this;
-  }
-
-  [[nodiscard]] bool open(const std::string& path, std::string& err) {
-    close();
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
-      err = "failed to open file: " + path;
-      return false;
-    }
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0 || st.st_size <= 0) {
-      err = "failed to stat file: " + path;
-      close();
-      return false;
-    }
-    size_ = static_cast<size_t>(st.st_size);
-    void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (p == MAP_FAILED) {
-      err = "mmap failed for: " + path;
-      close();
-      return false;
-    }
-    data_ = static_cast<const uint8_t*>(p);
-    return true;
-  }
-
-  void close() noexcept {
-    if (data_ != nullptr && size_ > 0) {
-      ::munmap(const_cast<uint8_t*>(data_), size_);
-    }
-    if (fd_ >= 0) ::close(fd_);
-    data_ = nullptr;
-    size_ = 0;
-    fd_ = -1;
-  }
-
-  [[nodiscard]] const uint8_t* data() const noexcept { return data_; }
-  [[nodiscard]] size_t size() const noexcept { return size_; }
-  [[nodiscard]] bool valid() const noexcept { return data_ != nullptr && size_ > 0; }
-
- private:
-  const uint8_t* data_ = nullptr;
-  size_t size_ = 0;
-  int fd_ = -1;
-};
-
-class MmapSafetensorsDir {
- public:
-  struct Entry {
-    size_t shard_idx = 0;
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t data_offset = 0;
-    uint64_t byte_len = 0;
-  };
-
-  [[nodiscard]] bool open(const std::string& dir, std::string& err) {
-    shards_.clear();
-    entries_.clear();
-    dir_ = dir;
-
-    std::vector<std::string> files;
-    namespace fs = std::filesystem;
-    if (!fs::exists(dir)) {
-      err = "safetensors path does not exist: " + dir;
-      return false;
-    }
-    if (fs::is_regular_file(dir)) {
-      files.push_back(dir);
-    } else {
-      for (const auto& de : fs::directory_iterator(dir)) {
-        if (de.is_regular_file() && de.path().extension() == ".safetensors") {
-          files.push_back(de.path().string());
-        }
-      }
-      std::sort(files.begin(), files.end());
-    }
-    if (files.empty()) {
-      err = "no .safetensors shards found in: " + dir;
-      return false;
-    }
-
-    shards_.reserve(files.size());
-    for (size_t s = 0; s < files.size(); ++s) {
-      MmapRegion mr;
-      if (!mr.open(files[s], err)) return false;
-      if (mr.size() < 8u) {
-        err = "truncated safetensors shard: " + files[s];
-        return false;
-      }
-      uint64_t hlen = 0;
-      std::memcpy(&hlen, mr.data(), sizeof(hlen));
-      if (hlen == 0u || 8u + hlen > mr.size()) {
-        err = "invalid safetensors header length in: " + files[s];
-        return false;
-      }
-      const std::string_view hdr(reinterpret_cast<const char*>(mr.data() + 8u),
-                                 static_cast<size_t>(hlen));
-      if (!parse_header(hdr, s, 8u + hlen, mr.size(), err)) return false;
-      shards_.push_back(std::move(mr));
-    }
-    return !entries_.empty();
-  }
-
-  [[nodiscard]] bool has(const std::string& name) const noexcept {
-    return entries_.find(name) != entries_.end();
-  }
-
-  [[nodiscard]] const Entry* find(const std::string& name) const noexcept {
-    const auto it = entries_.find(name);
-    return (it == entries_.end()) ? nullptr : &it->second;
-  }
-
-  [[nodiscard]] const uint8_t* raw_ptr(const Entry& e) const noexcept {
-    return shards_[e.shard_idx].data() + e.data_offset;
-  }
-
-  [[nodiscard]] bool load_f32(const std::string& name, std::vector<float>& out,
-                              std::vector<int64_t>* out_shape, std::string& err) const {
-    const Entry* e = find(name);
-    if (!e) {
-      err = "tensor not found in safetensors: " + name;
-      return false;
-    }
-    int64_t count = 1;
-    for (int64_t d : e->shape) count *= d;
-    const uint8_t* ptr = raw_ptr(*e);
-    out.resize(static_cast<size_t>(count));
-    if (e->dtype == "BF16") {
-      if (e->byte_len != static_cast<uint64_t>(count) * 2u) {
-        err = "BF16 byte length mismatch: " + name;
-        return false;
-      }
-      const auto* words = reinterpret_cast<const uint16_t*>(ptr);
-      for (int64_t i = 0; i < count; ++i) out[static_cast<size_t>(i)] = bf16_bits_to_f32(words[i]);
-    } else if (e->dtype == "F32") {
-      if (e->byte_len != static_cast<uint64_t>(count) * 4u) {
-        err = "F32 byte length mismatch: " + name;
-        return false;
-      }
-      std::memcpy(out.data(), ptr, static_cast<size_t>(e->byte_len));
-    } else if (e->dtype == "F16") {
-      if (e->byte_len != static_cast<uint64_t>(count) * 2u) {
-        err = "F16 byte length mismatch: " + name;
-        return false;
-      }
-      const auto* words = reinterpret_cast<const uint16_t*>(ptr);
-      for (int64_t i = 0; i < count; ++i) out[static_cast<size_t>(i)] = fp16_bits_to_f32_host(words[i]);
-    } else {
-      err = "unsupported safetensors dtype '" + e->dtype + "' for: " + name;
-      return false;
-    }
-    if (out_shape) *out_shape = e->shape;
-    return true;
-  }
-
-  [[nodiscard]] bool open() const noexcept { return !shards_.empty(); }
-
- private:
-  static void skip_ws(std::string_view s, size_t& i) noexcept {
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
-  }
-
-  static bool parse_json_str(std::string_view s, size_t& i, std::string& out) {
-    skip_ws(s, i);
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    out.clear();
-    while (i < s.size() && s[i] != '"') {
-      if (s[i] == '\\' && i + 1 < s.size()) {
-        ++i;
-        out.push_back(s[i]);
-      } else {
-        out.push_back(s[i]);
-      }
-      ++i;
-    }
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    return true;
-  }
-
-  static bool skip_json_val(std::string_view s, size_t& i) {
-    skip_ws(s, i);
-    if (i >= s.size()) return false;
-    if (s[i] == '"') {
-      std::string dummy;
-      return parse_json_str(s, i, dummy);
-    }
-    if (s[i] == '{' || s[i] == '[') {
-      const char open_c = s[i];
-      const char close_c = (open_c == '{') ? '}' : ']';
-      int depth = 1;
-      ++i;
-      while (i < s.size() && depth > 0) {
-        if (s[i] == '"') {
-          std::string dummy;
-          if (!parse_json_str(s, i, dummy)) return false;
-        } else {
-          if (s[i] == open_c) ++depth;
-          else if (s[i] == close_c) --depth;
-          ++i;
-        }
-      }
-      return depth == 0;
-    }
-    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
-    return true;
-  }
-
-  bool parse_header(std::string_view hdr, size_t shard_idx, uint64_t base_off, size_t file_sz,
-                    std::string& err) {
-    size_t i = 0;
-    skip_ws(hdr, i);
-    if (i >= hdr.size() || hdr[i] != '{') {
-      err = "safetensors header must be a JSON object";
-      return false;
-    }
-    ++i;
-    while (i < hdr.size()) {
-      skip_ws(hdr, i);
-      if (i < hdr.size() && hdr[i] == '}') break;
-      std::string key;
-      if (!parse_json_str(hdr, i, key)) {
-        err = "safetensors header malformed key";
-        return false;
-      }
-      skip_ws(hdr, i);
-      if (i >= hdr.size() || hdr[i] != ':') return false;
-      ++i;
-      if (key == "__metadata__") {
-        if (!skip_json_val(hdr, i)) return false;
-      } else {
-        skip_ws(hdr, i);
-        if (i >= hdr.size() || hdr[i] != '{') return false;
-        const size_t obj_start = i;
-        if (!skip_json_val(hdr, i)) return false;
-        const std::string_view obj = hdr.substr(obj_start, i - obj_start);
-        Entry e{};
-        e.shard_idx = shard_idx;
-        e.dtype = std::string(json_value_after(obj, "dtype", obj));
-        e.shape = parse_int_array(json_value_after(obj, "shape", obj));
-        const auto offs = parse_int_array(json_value_after(obj, "data_offsets", obj));
-        if (offs.size() != 2 || offs[0] < 0 || offs[1] < offs[0]) {
-          err = "invalid data_offsets for tensor: " + key;
-          return false;
-        }
-        e.data_offset = base_off + static_cast<uint64_t>(offs[0]);
-        e.byte_len = static_cast<uint64_t>(offs[1] - offs[0]);
-        if (e.data_offset + e.byte_len > file_sz) {
-          err = "out-of-range data_offsets for tensor: " + key;
-          return false;
-        }
-        entries_[std::move(key)] = std::move(e);
-      }
-      skip_ws(hdr, i);
-      if (i < hdr.size() && hdr[i] == ',') ++i;
-    }
-    return true;
-  }
-
-  std::string dir_;
-  std::vector<MmapRegion> shards_;
-  std::unordered_map<std::string, Entry> entries_;
-};
-
-// ---------------------------------------------------------------------------
-// 2. Engine Configuration, Quant Types, Telemetry & Device Weight Structures
-// ---------------------------------------------------------------------------
-
-enum class MatrixKind : uint8_t {
-  BF16 = 0,
-  Q8_0 = 1,
-  FTQ2 = 2,
-};
 
 struct AqlDeviceMatrix {
   MatrixKind kind = MatrixKind::BF16;
@@ -436,70 +84,15 @@ struct AqlDeviceMatrix {
   [[nodiscard]] bool valid() const noexcept { return data.valid() && rows > 0 && cols > 0; }
 };
 
-struct EngineOptions {
-  std::string model_dir;        // BF16 safetensors directory
-  std::string gguf_path;        // Optional FTQ2 / Q8_0 / Q6_K / BF16 GGUF path
-  std::string weights_f32_dir;  // Optional per-tensor .f32 weights directory
-  std::string stock_fallback;   // Optional BF16 safetensors fallback for missing .f32 tensors
-  std::string hsaco_path;       // Path to compiled dory2_gfx1151.hsaco
-  std::string cubin_path;       // Alias kept for CLI compatibility
-  int device_ordinal = 0;
-  int32_t default_loops = 4;    // 1..4
-  int32_t num_slots = 1;
-  int32_t max_ctx = 4096;
-  int32_t max_chunk = 256;
-  size_t max_vram_mib = 16384;  // UMA / VRAM ceiling in MiB
-};
-
-struct DoryTelemetryResult {
-  bool valid = false;
-  int32_t loops = 4;
-  double loop_delta_norm = 0.0;  // ||s_K - s_{K-1}||_2 / ||s_{K-1}||_2 at pos n-1
-  double cos_s3_s4 = 1.0;        // cos(s_{K-1}, s_K) at pos n-1
-  std::vector<int32_t> option_token_ids;
-  std::vector<float> z4_options;
-  bool has_z3_full = false;
-  std::vector<float> z3_full_options;
-};
-
-struct ParityPositionStats {
-  int32_t pos = 0;
-  int32_t token_id = 0;
-  double max_abs = 0.0;
-  double rmse = 0.0;
-  int32_t gpu_top1 = 0;
-  int32_t cpu_top1 = 0;
-  bool top1_match = false;
-  bool top5_match = false;
-};
-
-struct KldEvalReport {
-  int32_t n_tokens = 0;
-  int32_t loops = 1;
-  double mean_kld = 0.0;
-  double max_kld = 0.0;
-  double top1_match_pct = 0.0;
-  double ref_nll = 0.0;
-  double test_nll = 0.0;
-  double ref_ppl = 0.0;
-  double test_ppl = 0.0;
-  double delta_ppl = 0.0;
-};
-
-struct HessianSpace {
-  uint32_t K = 0;
-  uint64_t n_samples = 0;
-  double weighted_samples = 0.0;
-  std::vector<double> diag;
-  std::vector<double> blk128;
-};
-
 // ---------------------------------------------------------------------------
-// 3. Clean-Room Catalyst-AQL Dory 2.0 Engine
+// 2. Clean-Room Catalyst-AQL Dory 2.0 Engine
 // ---------------------------------------------------------------------------
 
 class Dory2AqlEngine {
  public:
+  static constexpr bool kSupportsCausalRewind = true;
+  static constexpr bool kSupportsLoopTelemetry = true;
+
   Dory2AqlEngine() = default;
   ~Dory2AqlEngine() { shutdown(); }
   Dory2AqlEngine(const Dory2AqlEngine&) = delete;
@@ -611,10 +204,14 @@ class Dory2AqlEngine {
   }
 
   void shutdown() noexcept {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     loaded_ = false;
     pending_pkts_.clear();
     kernarg_cursor_ = 0;
-    snapshots_.clear();
+    {
+      std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+      snapshots_.clear();
+    }
 
     if (rt_ && rt_->is_initialized()) {
       std::string dummy_err;
@@ -748,7 +345,82 @@ class Dory2AqlEngine {
     return (slot >= 0 && slot < static_cast<int32_t>(slots_.size())) ? slots_[slot].pos : 0;
   }
 
+  [[nodiscard]] bool compute_embed_tokens_rms(
+      size_t sample_rows, float& out_rms, std::string& err) const {
+    if (!loaded_) {
+      err = "dory2-aql: engine not loaded";
+      return false;
+    }
+    return compute_strided_embed_tokens_rms(
+        cfg_.vocab_size, sample_rows,
+        [this](int32_t tok, float* dst, std::string&) {
+          gather_embedding_row(tok, dst);
+          return true;
+        },
+        out_rms, err);
+  }
+
+  // -------------------------------------------------------------------------
+  // Public Auxiliary AQL Surface (for Pixtral gfx1151/gfx1201 Vision Acceleration)
+  // Shares rt_, mod_, kernarg_slab_, and unified max_vram_mib tracking.
+  // -------------------------------------------------------------------------
+  [[nodiscard]] bool alloc_aux_uma_buffer(
+      size_t bytes, catalyst::KfdBuffer& out, std::string& err) {
+    if (!rt_ || !rt_->is_initialized()) {
+      err = "dory2-aql: runtime not initialized";
+      return false;
+    }
+    return alloc_gpu_buf(bytes, out, err, /*host_staging=*/false);
+  }
+
+  [[nodiscard]] std::unique_lock<std::mutex> acquire_aux_submit_lock() const {
+    return std::unique_lock<std::mutex>(aql_submit_mu_);
+  }
+
+  void free_aux_uma_buffer(catalyst::KfdBuffer& buf) noexcept {
+    std::lock_guard<std::mutex> vram_lk(vram_mu_);
+    const size_t sz = buf.size;
+    if (rt_ && rt_->is_initialized() && buf.valid()) {
+      rt_->free_buffer(buf);
+    } else {
+      buf = {};
+    }
+    if (vram_allocated_bytes_ >= sz) {
+      vram_allocated_bytes_ -= sz;
+    } else {
+      vram_allocated_bytes_ = 0u;
+    }
+  }
+
+  [[nodiscard]] const catalyst::AqlKernelInfo* find_kernel(const char* name) const noexcept {
+    if (!rt_ || !rt_->is_initialized() || !name) return nullptr;
+    return mod_.find_kernel(name);
+  }
+
+  template <typename... Args>
+  [[nodiscard]] bool enqueue_aux_kernel(
+      const catalyst::AqlKernelInfo* kern,
+      uint32_t gx, uint32_t gy, uint32_t gz,
+      uint16_t bx, uint16_t by, uint16_t bz,
+      std::string& err,
+      Args... args) {
+    if (!loaded_ || !kern) {
+      err = "dory2-aql: invalid engine state or null aux kernel";
+      return false;
+    }
+    return enqueue_kernel(kern, gx, gy, gz, bx, by, bz, err, args...);
+  }
+
+  [[nodiscard]] bool flush_aux_burst(bool wait_completion, std::string& err) {
+    if (!loaded_) {
+      err = "dory2-aql: engine not loaded";
+      return false;
+    }
+    return flush_burst(wait_completion, err);
+  }
+
   [[nodiscard]] bool reset_slot(int32_t slot, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid slot index";
       return false;
@@ -771,6 +443,7 @@ class Dory2AqlEngine {
   // -------------------------------------------------------------------------
   [[nodiscard]] bool snapshot_slot(
       int32_t slot, const std::string& snapshot_id, int32_t& out_pos, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid slot index";
       return false;
@@ -801,25 +474,54 @@ class Dory2AqlEngine {
     std::memcpy(snap.gdp_s.data(), d_snap_gdp_s_stage_.cpu_ptr, static_cast<size_t>(n_s) * sizeof(float));
     std::memcpy(snap.gdp_conv.data(), d_snap_gdp_conv_stage_.cpu_ptr, static_cast<size_t>(n_c) * sizeof(float));
     out_pos = snap.pos;
-    snapshots_[snapshot_id] = std::move(snap);
+    {
+      std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+      snapshots_[snapshot_id] = std::move(snap);
+    }
     return true;
+  }
+
+  bool erase_snapshot(std::string_view snapshot_id) noexcept {
+    std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+    return snapshots_.erase(std::string(snapshot_id)) > 0u;
+  }
+
+  void erase_slot_snapshots(int32_t slot) noexcept {
+    std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+    for (auto it = snapshots_.begin(); it != snapshots_.end();) {
+      if (it->second.slot == slot) {
+        it = snapshots_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  [[nodiscard]] size_t snapshot_count() const noexcept {
+    std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+    return snapshots_.size();
   }
 
   [[nodiscard]] bool rewind_slot(
       int32_t slot, const std::string& snapshot_id, int32_t& out_pos, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid slot index";
       return false;
     }
-    const auto it = snapshots_.find(snapshot_id);
-    if (it == snapshots_.end()) {
-      err = "dory2-aql: unknown snapshot_id: " + snapshot_id;
-      return false;
+    SlotSnapshot snap{};
+    {
+      std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+      const auto it = snapshots_.find(snapshot_id);
+      if (it == snapshots_.end()) {
+        err = "dory2-aql: unknown snapshot_id: " + snapshot_id;
+        return false;
+      }
+      snap = it->second;
     }
     if (!ensure_snapshot_stage(err)) return false;
     if (!flush_burst(true, err)) return false;
 
-    const auto& snap = it->second;
     auto& sl = slots_[slot];
     const uint32_t n_s = static_cast<uint32_t>(snap.gdp_s.size());
     const uint32_t n_c = static_cast<uint32_t>(snap.gdp_conv.size());
@@ -841,11 +543,12 @@ class Dory2AqlEngine {
   }
 
   // -------------------------------------------------------------------------
-  // Primitive 1 & Core Forward: Tokens + Optional DoryTelemetry (z4/s3/s4/z3_full)
+  // Primitive 1 & Core Forward: Multimodal Sequence + Optional DoryTelemetry
   // -------------------------------------------------------------------------
-  [[nodiscard]] bool forward_tokens_with_telemetry(
+  [[nodiscard]] bool forward_sequence_with_telemetry(
       int32_t slot,
       std::span<const int32_t> tokens,
+      std::span<const Dory2MediaSpan> media_spans,
       int32_t loops,
       std::span<const int32_t> option_token_ids,
       bool compute_z3_full,
@@ -871,8 +574,10 @@ class Dory2AqlEngine {
       err = "dory2-aql: option_token_ids exceeds max " + std::to_string(kMaxOptionIds);
       return false;
     }
+    if (!validate_dory2_media_spans(tokens.size(), media_spans, err)) return false;
     if (tokens.empty()) return true;
 
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     auto& sl = slots_[slot];
     if (sl.pos + static_cast<int32_t>(tokens.size()) > opts_.max_ctx) {
       err = "dory2-aql: sequence exceeds max_ctx (" + std::to_string(opts_.max_ctx) + ")";
@@ -888,20 +593,37 @@ class Dory2AqlEngine {
     const bool want_tel = (out_telemetry != nullptr);
     const bool want_z3 = want_tel && compute_z3_full && (loops >= 2) && (n_opts > 0u);
     const int32_t total = static_cast<int32_t>(tokens.size());
+    size_t span_idx = 0u;
 
     for (int32_t off = 0; off < total; off += opts_.max_chunk) {
       const int32_t chunk = std::min(opts_.max_chunk, total - off);
       const bool is_last_chunk = (off + chunk == total);
 
-      // 1. Gather embeddings on host directly into CPU-coherent HostStaging buffer.
+      // 1. Gather hard-token embeddings OR scatter soft-token embeddings directly into HostStaging.
       auto* emb_dst = reinterpret_cast<float*>(d_emb_stage_.cpu_ptr);
       for (int32_t t = 0; t < chunk; ++t) {
-        const int32_t tok = tokens[static_cast<size_t>(off + t)];
-        if (tok < 0 || tok >= cfg_.vocab_size) {
-          err = "dory2-aql: token id out of range: " + std::to_string(tok);
-          return false;
+        const size_t seq_pos = static_cast<size_t>(off + t);
+        while (span_idx < media_spans.size() &&
+               seq_pos >= static_cast<size_t>(media_spans[span_idx].soft_start) +
+                              media_spans[span_idx].soft_len) {
+          ++span_idx;
         }
-        gather_embedding_row(tok, emb_dst + static_cast<size_t>(t) * 3072u);
+        float* row_dst = emb_dst + static_cast<size_t>(t) * 3072u;
+        if (span_idx < media_spans.size() &&
+            seq_pos >= static_cast<size_t>(media_spans[span_idx].soft_start) &&
+            seq_pos < static_cast<size_t>(media_spans[span_idx].soft_start) +
+                          media_spans[span_idx].soft_len) {
+          const size_t rel = seq_pos - static_cast<size_t>(media_spans[span_idx].soft_start);
+          std::memcpy(row_dst, media_spans[span_idx].embeddings + rel * 3072u,
+                      3072u * sizeof(float));
+        } else {
+          const int32_t tok = tokens[seq_pos];
+          if (tok < 0 || tok >= cfg_.vocab_size) {
+            err = "dory2-aql: token id out of range: " + std::to_string(tok);
+            return false;
+          }
+          gather_embedding_row(tok, row_dst);
+        }
       }
       std::atomic_thread_fence(std::memory_order_release);
 
@@ -1036,6 +758,24 @@ class Dory2AqlEngine {
     return true;
   }
 
+  [[nodiscard]] bool forward_tokens_with_telemetry(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::span<const int32_t> option_token_ids,
+      bool compute_z3_full,
+      std::vector<float>* out_last_logits,
+      DoryTelemetryResult* out_telemetry,
+      std::string& err,
+      std::vector<std::vector<float>>* out_all_logits = nullptr,
+      std::map<std::string, HessianSpace>* hessians = nullptr,
+      bool linear_depth_weighting = false) {
+    return forward_sequence_with_telemetry(
+        slot, tokens, {}, loops, option_token_ids, compute_z3_full,
+        out_last_logits, out_telemetry, err, out_all_logits, hessians,
+        linear_depth_weighting);
+  }
+
   // Standard forward_tokens matching Dory2CudaEngine signature.
   [[nodiscard]] bool forward_tokens(
       int32_t slot,
@@ -1046,14 +786,15 @@ class Dory2AqlEngine {
       std::string& err,
       std::map<std::string, HessianSpace>* hessians = nullptr,
       bool linear_depth_weighting = false) {
-    return forward_tokens_with_telemetry(
-        slot, tokens, loops, {}, false, out_last_logits, nullptr, err,
+    return forward_sequence_with_telemetry(
+        slot, tokens, {}, loops, {}, false, out_last_logits, nullptr, err,
         out_all_logits, hessians, linear_depth_weighting);
   }
 
   // Fast single-token greedy decode step (submits ONE burst, reads 4-byte argmax).
   [[nodiscard]] bool decode_token_argmax(
       int32_t slot, int32_t token, int32_t loops, int32_t& out_next_token, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid engine/slot";
       return false;
@@ -1087,10 +828,19 @@ class Dory2AqlEngine {
   }
 
   // -------------------------------------------------------------------------
-  // 4. Built-in Host FP32 Oracle Parity Check (K=1 & K=4)
+  // 4. Built-in Host FP32 Oracle Parity Check (Text & Multimodal, K=1 & K=4)
   // -------------------------------------------------------------------------
   [[nodiscard]] bool run_parity_check(
       std::span<const int32_t> tokens,
+      int32_t loops,
+      std::vector<ParityPositionStats>& out_stats,
+      std::string& err) {
+    return run_multimodal_parity_check(tokens, {}, loops, out_stats, err);
+  }
+
+  [[nodiscard]] bool run_multimodal_parity_check(
+      std::span<const int32_t> tokens,
+      std::span<const Dory2MediaSpan> media_spans,
       int32_t loops,
       std::vector<ParityPositionStats>& out_stats,
       std::string& err) {
@@ -1099,186 +849,29 @@ class Dory2AqlEngine {
       err = "parity-check against FP32 host oracle requires safetensors or weights-f32-dir";
       return false;
     }
+    if (!validate_dory2_media_spans(tokens.size(), media_spans, err)) return false;
     if (!reset_slot(0, err)) return false;
 
     std::vector<std::vector<float>> gpu_logits;
-    if (!forward_tokens(0, tokens, loops, nullptr, &gpu_logits, err)) return false;
-
-    std::unordered_map<std::string, ShardTensor> host_cache;
-    StockTensorLoader host_load = [&](const std::string& name, ShardTensor& t, std::string& e) -> bool {
-      if (const auto it = host_cache.find(name); it != host_cache.end()) {
-        t = it->second;
-        return true;
-      }
-      if (!load_host_tensor_f32(name, t.values, &t.shape, e)) return false;
-      host_cache.emplace(name, t);
-      return true;
-    };
-
-    ShardTensor m0w, m0b, m2w, m2b, entry_norm, base_alpha;
-    if (!host_load("model.loop_conditioner.mlp.0.weight", m0w, err) ||
-        !host_load("model.loop_conditioner.mlp.0.bias", m0b, err) ||
-        !host_load("model.loop_conditioner.mlp.2.weight", m2w, err) ||
-        !host_load("model.loop_conditioner.mlp.2.bias", m2b, err) ||
-        !host_load("model.loop_seam.entry_norm.weight", entry_norm, err) ||
-        !host_load("model.state_update.base_alpha_raw", base_alpha, err)) {
+    if (!forward_sequence_with_telemetry(
+            0, tokens, media_spans, loops, {}, false, nullptr, nullptr, err, &gpu_logits)) {
       return false;
     }
-    std::vector<float> lm_w_vals;
-    if (!load_host_tensor_f32("lm_head.weight", lm_w_vals, nullptr, err)) return false;
 
-    auto mt_lm_head = [&](std::span<const float> h) -> std::vector<float> {
-      const size_t vocab = static_cast<size_t>(cfg_.vocab_size);
-      std::vector<float> out(vocab);
-      const unsigned n_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
-      std::vector<std::thread> workers;
-      workers.reserve(n_threads);
-      const size_t chunk = (vocab + n_threads - 1u) / n_threads;
-      for (unsigned tid = 0; tid < n_threads; ++tid) {
-        const size_t r0 = tid * chunk;
-        const size_t r1 = std::min(vocab, r0 + chunk);
-        workers.emplace_back([&, r0, r1]() {
-          for (size_t o = r0; o < r1; ++o) {
-            float acc = 0.0f;
-            const float* row = lm_w_vals.data() + o * 3072u;
-            for (size_t i = 0; i < 3072u; ++i) acc += row[i] * h[i];
-            out[o] = acc;
-          }
-        });
-      }
-      for (auto& th : workers) th.join();
-      return out;
+    StockTensorLoader host_load = [this](const std::string& name, ShardTensor& t, std::string& e) -> bool {
+      return load_host_tensor_f32(name, t.values, &t.shape, e);
     };
-
-    std::vector<std::vector<float>> conds;
-    for (int32_t d = 1; d <= loops; ++d) {
-      auto c = stock_conditioning_vector(
-          static_cast<double>(d) / static_cast<double>(loops),
-          static_cast<double>(loops) / 4.0,
-          m0w.values, m0b.values, m2w.values, m2b.values, err);
-      if (c.size() != 256u) return false;
-      conds.push_back(std::move(c));
-    }
-
-    auto seam_affine = [&](const std::string& prefix, std::span<const float> x,
-                           std::vector<float>& y) -> bool {
-      ShardTensor w, b;
-      if (!host_load(prefix + ".weight", w, err) || !host_load(prefix + ".bias", b, err)) return false;
-      y = gemv_row_major(w.values, x, 3072, static_cast<int32_t>(x.size()));
-      for (size_t i = 0; i < 3072u; ++i) y[i] += b.values[i];
+    auto embed_fn = [this](int32_t tok, float* dst, std::string& e) -> bool {
+      if (tok < 0 || tok >= cfg_.vocab_size) {
+        e = "dory2-aql: token id out of range";
+        return false;
+      }
+      gather_embedding_row(tok, dst);
       return true;
     };
-
-    Dory2SequenceCache outer;
-    struct HostLoopCache {
-      std::map<int32_t, GdpState> gdp;
-      std::map<int32_t, AttnCache> attn;
-    };
-    std::vector<HostLoopCache> rec_caches(static_cast<size_t>(loops));
-
-    for (size_t pos = 0; pos < tokens.size(); ++pos) {
-      std::vector<float> emb(3072);
-      gather_embedding_row(tokens[pos], emb.data());
-      std::vector<float> hidden(3072);
-      if (loops == 1) {
-        if (!stock_k1_token_forward(emb, host_load, cfg_.layer_types, conds[0], outer,
-                                    hidden, 1e-5f, err)) {
-          return false;
-        }
-      } else {
-        std::vector<float> h_in(3072);
-        if (!stock_input_block_forward(emb, host_load, cfg_.layer_types, &outer.gdp_states,
-                                       &outer.attn_caches, h_in, nullptr, 1e-5f, err)) {
-          return false;
-        }
-        std::vector<float> state = h_in;
-        for (int32_t depth = 0; depth < loops; ++depth) {
-          const auto& c = conds[static_cast<size_t>(depth)];
-          auto& hc = rec_caches[static_cast<size_t>(depth)];
-          std::vector<float> loop_input(3072);
-          for (size_t i = 0; i < 3072u; ++i) loop_input[i] = state[i] + h_in[i];
-          std::vector<float> cur = loop_input;
-          if (depth > 0) {
-            const auto nrm = rms_norm_pre(loop_input, entry_norm.values, 1e-5f);
-            std::vector<float> eg, eb, im;
-            if (!seam_affine("model.loop_seam.entry_gamma", c, eg) ||
-                !seam_affine("model.loop_seam.entry_beta", c, eb) ||
-                !seam_affine("model.loop_seam.input_mix", c, im)) {
-              return false;
-            }
-            for (size_t i = 0; i < 3072u; ++i) {
-              cur[i] = (1.0f + eg[i]) * nrm[i] + eb[i] + im[i] * h_in[i];
-            }
-          }
-          for (int32_t layer = 14; layer < 38; ++layer) {
-            const auto& ltype = cfg_.layer_types[static_cast<size_t>(layer)];
-            GdpState dummy;
-            GdpState* gp = &dummy;
-            AttnCache* ap = nullptr;
-            if (ltype == "linear_attention") {
-              if (hc.gdp.find(layer) == hc.gdp.end()) {
-                hc.gdp.emplace(layer, GdpState::zero(kDory2GdpGeometry));
-              }
-              gp = &hc.gdp[layer];
-            } else if (ltype == "full_attention") {
-              ap = &hc.attn[layer];
-            }
-            std::vector<float> nxt(3072);
-            if (!stock_conditioned_layer_forward(cur, ltype, layer, host_load, c, *gp, ap,
-                                                 nxt, 1e-5f, err)) {
-              return false;
-            }
-            cur.swap(nxt);
-          }
-          std::vector<float> upd, ex;
-          if (!seam_affine("model.state_update.proj", loop_input, upd) ||
-              !seam_affine("model.loop_seam.exit_gate", c, ex)) {
-            return false;
-          }
-          const float prior = (depth == 0) ? 1.0f : 0.0f;
-          for (size_t i = 0; i < 3072u; ++i) {
-            const float b = gdp_sigmoid(upd[i]) * gdp_softplus(base_alpha.values[i]);
-            const float ns = state[i] + b * (cur[i] - state[i]);
-            state[i] += (prior + ex[i]) * (ns - state[i]);
-          }
-        }
-        if (!stock_output_k1(state, host_load, cfg_.layer_types, &outer.gdp_states,
-                             &outer.attn_caches, conds.back(), hidden, 1e-5f, err)) {
-          return false;
-        }
-        ++outer.tokens;
-      }
-
-      const auto cpu_logits = mt_lm_head(hidden);
-      const auto& gl = gpu_logits[pos];
-      double max_abs = 0.0, sq = 0.0;
-      for (size_t i = 0; i < cpu_logits.size(); ++i) {
-        const double d = std::abs(static_cast<double>(gl[i]) - static_cast<double>(cpu_logits[i]));
-        max_abs = std::max(max_abs, d);
-        sq += d * d;
-      }
-      auto top5 = [](const std::vector<float>& v) {
-        std::vector<int32_t> idx(v.size());
-        std::iota(idx.begin(), idx.end(), 0);
-        std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
-                          [&](int32_t a, int32_t b) { return v[a] > v[b]; });
-        idx.resize(5);
-        return idx;
-      };
-      const auto g5 = top5(gl);
-      const auto c5 = top5(cpu_logits);
-      ParityPositionStats st{};
-      st.pos = static_cast<int32_t>(pos);
-      st.token_id = tokens[pos];
-      st.max_abs = max_abs;
-      st.rmse = std::sqrt(sq / static_cast<double>(cpu_logits.size()));
-      st.gpu_top1 = g5[0];
-      st.cpu_top1 = c5[0];
-      st.top1_match = (g5[0] == c5[0]);
-      st.top5_match = (g5 == c5);
-      out_stats.push_back(st);
-    }
-    return true;
+    return compare_gpu_logits_against_host_fp32_oracle(
+        cfg_, std::move(host_load), std::move(embed_fn),
+        tokens, media_spans, loops, gpu_logits, out_stats, err);
   }
 
   // -------------------------------------------------------------------------
@@ -1592,6 +1185,7 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool alloc_gpu_buf(
       size_t bytes, catalyst::KfdBuffer& out, std::string& err, bool host_staging = false) {
+    std::lock_guard<std::mutex> vram_lk(vram_mu_);
     const size_t aligned = std::max<size_t>((bytes + 4095u) & ~size_t{4095u}, 4096u);
     const size_t cap_bytes = opts_.max_vram_mib * 1024ull * 1024ull;
     if (cap_bytes > 0u && vram_allocated_bytes_ + aligned > cap_bytes) {
@@ -3097,6 +2691,10 @@ class Dory2AqlEngine {
   catalyst::KfdBuffer d_z3_full_logits_{};
   catalyst::KfdBuffer d_snap_gdp_s_stage_{};
   catalyst::KfdBuffer d_snap_gdp_conv_stage_{};
+
+  mutable std::mutex aql_submit_mu_;
+  mutable std::mutex vram_mu_;
+  mutable std::mutex snapshots_mu_;
 
   size_t vram_allocated_bytes_ = 0;
   size_t weights_vram_bytes_ = 0;

@@ -108,6 +108,7 @@ class HttpEdge {
   void set_embeddings_request_handler(ChatRequestHandler h) { embeddings_request_ = std::move(h); }
   void set_rerank_request_handler(ChatRequestHandler h) { rerank_request_ = std::move(h); }
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
+  void set_dory_request_handler(ModelUtilityHandler h) { dory_request_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
   void set_interweave_handler(TextHandler h) { interweave_ = std::move(h); }
@@ -153,6 +154,7 @@ class HttpEdge {
   ChatRequestHandler embeddings_request_;
   ChatRequestHandler rerank_request_;
   ModelUtilityHandler model_utility_;
+  ModelUtilityHandler dory_request_;
   TextHandler interweave_;
   TextHandler slots_;
   TextHandler props_;

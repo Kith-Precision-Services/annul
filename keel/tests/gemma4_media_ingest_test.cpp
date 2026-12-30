@@ -648,7 +648,7 @@ void test_video_pdf_planner_and_live_encoders(const IngestToolRegistry& tools) {
         {"-nostdin", "-v", "error", "-y",
          "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=5",
          "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*(440+25*t)*t):s=16000:d=5",
-         "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+         "-c:v", "mpeg4", "-g", "1", "-pix_fmt", "yuv420p",
          "-c:a", "alac", "-ar", "16000", "-ac", "1",
          "-movflags", "+faststart",
          mp4_5s.string()},
@@ -669,7 +669,7 @@ void test_video_pdf_planner_and_live_encoders(const IngestToolRegistry& tools) {
         tools.ffmpeg_path,
         {"-nostdin", "-v", "error", "-y",
          "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=3",
-         "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-an", "-c:v", "mpeg4", "-pix_fmt", "yuv420p",
          mp4_silent.string()},
         15000u, 65536u, sres, status));
   }
@@ -1034,7 +1034,7 @@ void test_optional_live_model_video_encode(const IngestToolRegistry& tools) {
       {"-nostdin", "-v", "error", "-y",
        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=5:duration=2",
        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
-       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+       "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "aac",
        mp4_2s.string()},
       15000u, 65536u, sres, status));
 
@@ -1254,7 +1254,7 @@ void test_red_review_regressions(const IngestToolRegistry& tools) {
           {"-nostdin", "-v", "error", "-y",
            "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=2:d=20",
            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=20",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "aac",
            mp4_20s.string()},
           15000u, 65536u, sres, status));
       IngestLimits strided;

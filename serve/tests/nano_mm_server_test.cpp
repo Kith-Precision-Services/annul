@@ -1861,7 +1861,7 @@ void test_http_video_and_pdf_ingest_and_fail_closed() {
         {"-nostdin", "-v", "error", "-y",
          "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=2",
          "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*440*t):s=16000:d=2",
-         "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+         "-c:v", "mpeg4", "-g", "1", "-pix_fmt", "yuv420p",
          "-c:a", "alac", "-ar", "16000", "-ac", "1",
          "-movflags", "+faststart",
          mp4_path.string()},

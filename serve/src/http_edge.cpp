@@ -1173,12 +1173,37 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
-  if (req.target == "/v1/chat/completions" || req.target == "/completion" ||
+  if (req.target.starts_with("/v1/dory/")) {
+    if (req.method != "POST") {
+      reply(405, req.method + " is not allowed on " + req.target + "; POST is required");
+      return;
+    }
+    if (!dory_request_) {
+      reply(404, "Dory route \"" + req.target + "\" is not enabled on this Serve profile");
+      return;
+    }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
+    try {
+      const auto result = dory_request_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "Dory request handler returned an invalid HTTP response");
+        return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (...) {
+      reply(503, "Dory request handler unavailable");
+    }
+    return;
+  }
+
+  if (req.target == "/v1/chat/completions" || req.target == "/v1/completions" ||
+      req.target == "/completion" ||
       req.target == "/v1/decide" || req.target == "/v1/advise" ||
       req.target == "/v1/systemone" || req.target == "/v1/decisions" ||
       req.target == "/v1/embeddings" || req.target == "/v1/rerank" ||
       req.target == "/rerank") {
-    const bool is_completion = (req.target == "/completion");
+    const bool is_completion = (req.target == "/completion" || req.target == "/v1/completions");
     const bool is_decide = (req.target == "/v1/decide");
     const bool is_advise = (req.target == "/v1/advise");
     const bool is_systemone = (req.target == "/v1/systemone");

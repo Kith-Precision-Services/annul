@@ -85,6 +85,25 @@ struct Config {
   std::vector<std::string> layer_types;  // "linear_attention" | "full_attention" | "mlp"
 };
 
+// Soft-token embedding span for multimodal sequence forward / prefill.
+struct Dory2MediaSpan {
+  std::uint32_t soft_start{0};          // token index in the passed sequence [0..tokens.size())
+  std::uint32_t soft_len{0};            // number of consecutive soft tokens
+  const float* embeddings{nullptr};     // [soft_len * 3072] F32 row-major
+};
+
+// Loop & option-logit telemetry returned by Dory 2.0 forward_sequence_with_telemetry.
+struct DoryTelemetryResult {
+  bool valid = false;
+  std::int32_t loops = 4;
+  double loop_delta_norm = 0.0;  // ||s_K - s_{K-1}||_2 / ||s_{K-1}||_2 at pos n-1
+  double cos_s3_s4 = 1.0;        // cos(s_{K-1}, s_K) at pos n-1
+  std::vector<std::int32_t> option_token_ids;
+  std::vector<float> z4_options;
+  bool has_z3_full = false;
+  std::vector<float> z3_full_options;
+};
+
 // GDP derived dimensions. group_size = value heads sharing one key head.
 [[nodiscard]] inline int32_t gdp_group_size(const Config& c) noexcept {
   return c.linear_num_value_heads / c.linear_num_key_heads;
