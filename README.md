@@ -16,6 +16,8 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 
 ## Supported Model Families
 
+- **`NVIDIA Nemotron Labs Dory 2.0 4B` (`Dory2ForCausalLM` BF16 / `Q8_0` / Higher-Chain `FITQ2` `T5p5` + Optional DNA Helix)** (`annul_dory2_serve`):
+  52-layer Elastic Loop-Recurrent (`ELR`: 14 input + 24 tied recurrent `K=1..4` + 14 output; 23 3-Householder Gated Delta Product + 23 ReLU² MLP + 6 NoPE GQA) with `T5p5` (`code_id=5`, 91 exact signed `int8` levels) + `Q8_0` Tensor Core / WMMA16 / Xe2 DPAS prefill, zero-rebuild low-rank DNA Helix residual strands, host-mmap embeddings, hard `--max-vram-mib` guardrails, and native `/v1/dory/score`, `/v1/dory/snapshot`, `/v1/dory/rewind` (0.0 ULP GDP-only rewind), and `/v1/chat/completions` endpoints — verified `0`-spill across Intel Xe2 (`bmg-g31`, `35/35`), AMD RDNA 4 (`gfx1201`, `33/33`), AMD Strix Halo (`gfx1151`, `33/33`), and NVIDIA Ampere (`sm_80`, `29/29`).
 - **`Muse Glimmer 1.5` (`30B` FITQ2-v2 + DFlash-2 + Optional Loop Sidecar & Vision)** (`annul_muse_serve`):
   52-layer hybrid SWA-2048 + Full-Attention NoPE (`32Q:2KV` 16:1 GQA with sigmoid gate, native `1M` elastic BlendQ `swa-f16,full-k=tq8` KV) with lossless GPU-resident **DFlash-2** Coupled Gumbel-Max tree verification (`per-slot sampling` across heterogeneous temperatures, `304 B` cross-backend GPU `seed_spine` per-slot Suffix Automaton + tool-trie seeding, dense `32 <-> 16` `--dflash-tree-nodes auto` hysteresis), resumable `--prefill-layer-groups 8` yielding + `ReadShareLedger`, `--thinking-answer-room`, and zero-spill kernels across Intel Xe2 (`bmg-g31`, `241/241` 0-spill), AMD RDNA 4 (`gfx1201`, `399/399` 0-spill), AMD Strix Halo (`gfx1151`, `406/406` 0-spill), NVIDIA Ampere (`sm_86`, single-GPU and 8-card PP8), and Apple Silicon Metal.
 - **`Inkling 2 Mini` (`Vellum`) & `Inkling 2 Small Lean v2` (`Inkwell`)** (`annul_vellum_serve`, `annul_vellum_executor` + `annul_vellum_peer` / `catalyst/mlx/`):
@@ -253,6 +255,77 @@ For Apple Silicon, build with `-DANNUL_BACKEND_CATALYST_METAL=ON` instead and se
 See [`docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md`](docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md)
 for the full witness: kernel architecture, measured `gfx1151` and `M3 Ultra` benchmarks, and the
 complete build and run commands these lines are copied from.
+
+### 8. `Dory 2.0 4B` (`Dory2ForCausalLM`) Across Intel Xe2, AMD RDNA 4, AMD Strix Halo & NVIDIA Ampere (`annul_dory2_serve`)
+
+Supports stock BF16 safetensors (`--model`), per-tensor FP32 directories (`--weights-f32-dir`), and native Higher-Chain `FITQ2` (`T5p5` + `Q8_0` + optional DNA Helix) GGUF files (`--gguf`), with zero third-party GPU/ML runtime linkage (`ldd` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc`).
+
+**Intel Arc Pro B70 (`bmg-g31`, Catalyst-ZE, `35/35` `grf=128` 0-spill):**
+```sh
+# 1. Compile and spill-audit the bmg-g31 Zebin offline (requires ocloc)
+python3 tools/ze_compile_audit.py --compile \
+  --file keel/src/ze/dory2_bmg_g31.cl --device bmg-g31 \
+  --output dory2_bmg_g31.zebin \
+  --require-simd 16 --max-total-spill-bytes 0 --max-kernel-spill-bytes 0
+
+# 2. Build annul_dory2_serve (Catalyst-ZE)
+cmake -S . -B build-dory2-ze -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_ZE=ON -DANNUL_BUILD_TESTS=OFF
+cmake --build build-dory2-ze --target annul_dory2_serve -j
+
+# 3. Serve a FITQ2 GGUF (3.02 GiB weights+base; ~3.9 GiB with 2x8K slots)
+./build-dory2-ze/annul_dory2_serve \
+  --zebin ./dory2_bmg_g31.zebin \
+  --gguf /path/to/NVIDIA-Nemotron-Labs-Dory2.0-4B-FITQ2-6.00bpw.gguf \
+  --tokenizer /path/to/tokenizer.json \
+  --loops 4 --ctx 8192 --slots 2 --max-vram-mib 4500 \
+  --serve --host 127.0.0.1 --port 8190
+```
+*(Pass `--ze-pci-bdf <bdf>` on multi-card Intel systems to pin a specific card.)*
+
+**AMD Strix Halo (`gfx1151`) & AMD Radeon AI PRO R9700 (`gfx1201`, Catalyst-AQL, `33/33` 0-spill):**
+```sh
+# 1. Compile the gfx1151 or gfx1201 HSACO offline (Clang AMDGPU LLVM backend)
+clang++ -x hip --offload-device-only --no-gpu-bundle-output \
+  --offload-arch=gfx1151 -O3 -std=c++20 --rocm-path=/opt/rocm \
+  -DANNUL_HAS_CATALYST_AQL=1 -I keel/include -I keel/src \
+  keel/src/catalyst_dory2_aql_kernels.hip -o dory2_gfx1151.hsaco
+
+# 2. Build annul_dory2_serve (Catalyst-AQL)
+cmake -S . -B build-dory2-aql -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_AQL=ON -DANNUL_BUILD_TESTS=OFF
+cmake --build build-dory2-aql --target annul_dory2_serve -j
+
+# 3. Serve a FITQ2 GGUF (2.76 GiB GPU weights, up to 128K context on Strix Halo)
+./build-dory2-aql/annul_dory2_serve \
+  --hsaco ./dory2_gfx1151.hsaco \
+  --gguf /path/to/NVIDIA-Nemotron-Labs-Dory2.0-4B-FITQ2-6.00bpw.gguf \
+  --tokenizer /path/to/tokenizer.json \
+  --loops 4 --ctx 131072 --max-vram-mib 24576 \
+  --serve --host 127.0.0.1 --port 8190
+```
+*(Replace `gfx1151` with `gfx1201` for AMD RDNA 4 GPUs; pass `--device-ordinal <N>` to pick a GPU.)*
+
+**NVIDIA Ampere (`sm_80` / `sm_86`, Catalyst-CUDA, `29/29` 0-spill):**
+```sh
+# 1. Compile the sm_80 CUBIN (Ampere INT8/BF16 Tensor Core MMA, 0 spills)
+nvcc -O3 -std=c++20 --expt-relaxed-constexpr -arch=sm_80 --cubin \
+  -I keel/include -I keel/src \
+  keel/src/catalyst_dory2_kernels.cu -o dory2_sm80.cubin
+
+# 2. Build annul_dory2_serve (Catalyst-CUDA, zero libcudart/libcublas)
+cmake -S . -B build-dory2-cuda -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_CUDA=ON -DANNUL_BUILD_TESTS=OFF
+cmake --build build-dory2-cuda --target annul_dory2_serve -j
+
+# 3. Serve a FITQ2 GGUF
+./build-dory2-cuda/annul_dory2_serve \
+  --cubin ./dory2_sm80.cubin \
+  --gguf /path/to/NVIDIA-Nemotron-Labs-Dory2.0-4B-FITQ2-6.00bpw.gguf \
+  --tokenizer /path/to/tokenizer.json \
+  --loops 4 --ctx 32768 --max-vram-mib 9000 \
+  --serve --host 127.0.0.1 --port 8190
+```
 
 ## Licensing, CI Hygiene & Sponsorship
 
