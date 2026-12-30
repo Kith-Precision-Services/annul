@@ -1732,8 +1732,10 @@ __kernel void k_dory2_gdp_scalars(
 }
 
 // Exact 3-Householder recurrent GDP scan over S[96, 64, 32] in FP32 registers.
-// Grid: (96, 1, 1), Local: (128, 1, 1).
+// Zero-barrier 2-subgroup (32-thread) design: each thread owns 1 full column (64 rows in registers).
+// Grid: (96, 1, 1), Local: (32, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
 __kernel void k_dory2_gdp_scan(
     __global const float* q_norm,
     __global const float* k_norm,
@@ -1747,67 +1749,73 @@ __kernel void k_dory2_gdp_scan(
   int vh = (int)get_group_id(0);
   if (vh >= DORY_GDP_VALUE_HEADS) return;
   int kh = vh / DORY_GDP_GROUP_SIZE;
-  int tid = (int)get_local_id(0);
-  int col = tid & 31;
-  int grp = tid >> 5;  // 0..3
+  int col = (int)get_local_id(0);  // 0..31 (2 simd16 subgroups, 0 barriers, 0 SLM)
+  if (col >= DORY_GDP_VALUE_DIM) return;
 
   __global float* sh = state_s + (size_t)vh * (size_t)(DORY_GDP_KEY_DIM * DORY_GDP_VALUE_DIM);
-  float st[16];
+  float4 st[16];
   #pragma unroll
-  for (int n = 0; n < 16; ++n) {
-    int kd = grp + 4 * n;
-    st[n] = sh[kd * DORY_GDP_VALUE_DIM + col];
+  for (int m = 0; m < 16; ++m) {
+    int kd0 = m << 2;
+    st[m] = (float4)(
+        sh[(kd0 + 0) * DORY_GDP_VALUE_DIM + col],
+        sh[(kd0 + 1) * DORY_GDP_VALUE_DIM + col],
+        sh[(kd0 + 2) * DORY_GDP_VALUE_DIM + col],
+        sh[(kd0 + 3) * DORY_GDP_VALUE_DIM + col]);
   }
 
-  __local float s_red[4][DORY_GDP_VALUE_DIM];
-
+  __attribute__((opencl_unroll_hint(1)))
   for (uint t = 0u; t < T; ++t) {
     float dec = decay[(size_t)t * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh];
     #pragma unroll
-    for (int n = 0; n < 16; ++n) st[n] *= dec;
+    for (int m = 0; m < 16; ++m) st[m] *= dec;
 
     __global const float* v_row = v_conv + (size_t)t * (size_t)v_stride;
     #pragma unroll
     for (int u = 0; u < DORY_GDP_UPDATES; ++u) {
       size_t sub = (size_t)t * (size_t)DORY_GDP_UPDATES + (size_t)u;
-      __global const float* k_vec = k_norm + (sub * (size_t)DORY_GDP_KEY_HEADS + (size_t)kh) * (size_t)DORY_GDP_KEY_DIM;
-      float inner = 0.0f;
+      __global const float4* k4 = (__global const float4*)(
+          k_norm + (sub * (size_t)DORY_GDP_KEY_HEADS + (size_t)kh) * (size_t)DORY_GDP_KEY_DIM);
+      float sk = 0.0f;
       #pragma unroll
-      for (int n = 0; n < 16; ++n) {
-        inner = fma(st[n], k_vec[grp + 4 * n], inner);
+      for (int m = 0; m < 16; ++m) {
+        float4 kv = k4[m];
+        sk = fma(st[m].x, kv.x, sk);
+        sk = fma(st[m].y, kv.y, sk);
+        sk = fma(st[m].z, kv.z, sk);
+        sk = fma(st[m].w, kv.w, sk);
       }
-      s_red[grp][col] = inner;
-      barrier(CLK_LOCAL_MEM_FENCE);
-      float sk = s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col];
       float target = v_row[(u * DORY_GDP_VALUE_HEADS + vh) * DORY_GDP_VALUE_DIM + col];
       float b = beta[sub * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh];
       float delta = b * (target - sk);
       #pragma unroll
-      for (int n = 0; n < 16; ++n) {
-        st[n] = fma(delta, k_vec[grp + 4 * n], st[n]);
+      for (int m = 0; m < 16; ++m) {
+        float4 kv = k4[m];
+        st[m] = fma((float4)(delta), kv, st[m]);
       }
-      barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    __global const float* q_vec = q_norm + ((size_t)t * (size_t)DORY_GDP_KEY_HEADS + (size_t)kh) * (size_t)DORY_GDP_KEY_DIM;
+    __global const float4* q4 = (__global const float4*)(
+        q_norm + ((size_t)t * (size_t)DORY_GDP_KEY_HEADS + (size_t)kh) * (size_t)DORY_GDP_KEY_DIM);
     float ro = 0.0f;
     #pragma unroll
-    for (int n = 0; n < 16; ++n) {
-      ro = fma(st[n], q_vec[grp + 4 * n], ro);
+    for (int m = 0; m < 16; ++m) {
+      float4 qv = q4[m];
+      ro = fma(st[m].x, qv.x, ro);
+      ro = fma(st[m].y, qv.y, ro);
+      ro = fma(st[m].z, qv.z, ro);
+      ro = fma(st[m].w, qv.w, ro);
     }
-    s_red[grp][col] = ro;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (grp == 0) {
-      readout_out[((size_t)t * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh) * (size_t)DORY_GDP_VALUE_DIM + (size_t)col] =
-          s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col];
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    readout_out[((size_t)t * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh) * (size_t)DORY_GDP_VALUE_DIM + (size_t)col] = ro;
   }
 
   #pragma unroll
-  for (int n = 0; n < 16; ++n) {
-    int kd = grp + 4 * n;
-    sh[kd * DORY_GDP_VALUE_DIM + col] = st[n];
+  for (int m = 0; m < 16; ++m) {
+    int kd0 = m << 2;
+    sh[(kd0 + 0) * DORY_GDP_VALUE_DIM + col] = st[m].x;
+    sh[(kd0 + 1) * DORY_GDP_VALUE_DIM + col] = st[m].y;
+    sh[(kd0 + 2) * DORY_GDP_VALUE_DIM + col] = st[m].z;
+    sh[(kd0 + 3) * DORY_GDP_VALUE_DIM + col] = st[m].w;
   }
 }
 
@@ -1868,7 +1876,102 @@ __kernel void k_dory2_kv_append_fp16(
   v_cache[dst] = dory_f32_to_f16(v_in[idx]);
 }
 
-// Causal NoPE GQA attention (24Q:8KV, head_dim=128, scale 1/sqrt(128)) with online softmax.
+// Shared zero-barrier-in-KV-loop simd16 split-KV causal NoPE GQA decode core.
+// 8 subgroups (128 threads): each subgroup owns full head_dim=128 (8 dims = 1 uint4 FP16 load/lane)
+// and strides seq_len by 8 with 0 barriers in the KV loop + 1 final online-softmax merge across 8 sgs.
+inline void dory_gqa_decode_sg16_core(
+    __global const float* q_vec,
+    __global const ushort* k_cache,
+    __global const ushort* v_cache,
+    __global float* out_vec,
+    uint kvh,
+    uint seq_len,
+    int tid,
+    __local float* s_m,
+    __local float* s_l,
+    __local float s_o[8][128]) {
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  __global const float4* q4 = (__global const float4*)q_vec;
+  float4 qa = q4[lane * 2 + 0] * DORY_INV_SQRT_128;
+  float4 qb = q4[lane * 2 + 1] * DORY_INV_SQRT_128;
+
+  float m_max = -1e38f;
+  float l_sum = 0.0f;
+  float4 o0 = (float4)(0.0f);
+  float4 o1 = (float4)(0.0f);
+
+  size_t kv_head_off = (size_t)kvh * (size_t)DORY_ATTN_HEAD_DIM;
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint tt = (uint)sg; tt < seq_len; tt += 8u) {
+    size_t off = (size_t)tt * (size_t)(DORY_ATTN_KV_HEADS * DORY_ATTN_HEAD_DIM) + kv_head_off;
+    uint4 kp = ((__global const uint4*)(k_cache + off))[lane];
+    float4 kf0 = convert_float4(as_half4(kp.xy));
+    float4 kf1 = convert_float4(as_half4(kp.zw));
+    float dot = fma(qa.x, kf0.x, fma(qa.y, kf0.y, fma(qa.z, kf0.z, qa.w * kf0.w)))
+              + fma(qb.x, kf1.x, fma(qb.y, kf1.y, fma(qb.z, kf1.z, qb.w * kf1.w)));
+    float score = sub_group_reduce_add(dot);
+    float m_new = fmax(m_max, score);
+    float alpha = exp(m_max - m_new);
+    float p = exp(score - m_new);
+    uint4 vp = ((__global const uint4*)(v_cache + off))[lane];
+    float4 vf0 = convert_float4(as_half4(vp.xy));
+    float4 vf1 = convert_float4(as_half4(vp.zw));
+    o0 = fma((float4)(p), vf0, o0 * alpha);
+    o1 = fma((float4)(p), vf1, o1 * alpha);
+    l_sum = l_sum * alpha + p;
+    m_max = m_new;
+  }
+
+  if (lane == 0) {
+    s_m[sg] = m_max;
+    s_l[sg] = l_sum;
+  }
+  ((__local float4*)s_o[sg])[lane * 2 + 0] = o0;
+  ((__local float4*)s_o[sg])[lane * 2 + 1] = o1;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  float m_global = s_m[0];
+  #pragma unroll
+  for (int s = 1; s < 8; ++s) m_global = fmax(m_global, s_m[s]);
+  float l_tot = 0.0f;
+  float o_tot = 0.0f;
+  #pragma unroll
+  for (int s = 0; s < 8; ++s) {
+    float ls = s_l[s];
+    if (ls > 0.0f) {
+      float w = exp(s_m[s] - m_global);
+      l_tot = fma(ls, w, l_tot);
+      o_tot = fma(s_o[s][tid], w, o_tot);
+    }
+  }
+  out_vec[tid] = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+}
+
+// Fast zero-barrier-in-KV-loop causal NoPE GQA decode attention (24Q:8KV, head_dim=128).
+// Grid: (24, T, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_decode_fast(
+    __global const float* q,
+    __global const ushort* k_cache,
+    __global const ushort* v_cache,
+    __global float* out,
+    uint T,
+    uint pos) {
+  uint qh = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
+
+  __local float s_m[8];
+  __local float s_l[8];
+  __local float s_o[8][128];
+  size_t q_base = ((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
+  dory_gqa_decode_sg16_core(
+      q + q_base, k_cache, v_cache, out + q_base,
+      qh / 3u, pos + t + 1u, (int)get_local_id(0), s_m, s_l, s_o);
+}
+
+// Legacy entrypoint upgraded to the same zero-barrier simd16 split-KV core.
 // Grid: (24, T, 1), Local: (128, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_dory2_gqa_attn(
@@ -1882,42 +1985,196 @@ __kernel void k_dory2_gqa_attn(
   uint t = (uint)get_group_id(1);
   if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
 
-  uint d = (uint)get_local_id(0);
-  uint sg = d >> 4;
-  uint lane = d & 15u;
-  uint kvh = qh / 3u;
-  uint kv_stride = (uint)(DORY_ATTN_KV_HEADS * DORY_ATTN_HEAD_DIM);
-  uint seq_len = pos + t + 1u;
+  __local float s_m[8];
+  __local float s_l[8];
+  __local float s_o[8][128];
+  size_t q_base = ((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
+  dory_gqa_decode_sg16_core(
+      q + q_base, k_cache, v_cache, out + q_base,
+      qh / 3u, pos + t + 1u, (int)get_local_id(0), s_m, s_l, s_o);
+}
 
-  float q_val = q[((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d]
-              * DORY_INV_SQRT_128;
+// Tiled Xe2 XMX DPAS.f16 FlashAttention-2 Prefill for NoPE GQA (24Q:8KV, head_dim=128, T >= 16).
+// 1 WG = 1 KV head x 3 GQA heads x BM=8 query tokens (24 query rows, 3 query groups x 4 D-quarters
+// = 12 simd16 subgroups = 192 threads) sharing ONE BN=32 FP16 K/V SLM tile (24x KV reuse).
+// Splitting head_dim=128 into 4x32 across subgroup quads keeps O accumulators to 2x float8
+// -> strictly grf=128, spill=0, priv=0 (full 8-thread/XVE Xe2 occupancy) with zero duplicate QK^T!
+// Grid: (8, ceil(T / 8), 1), Local: (192, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_prefill_fa2(
+    __global const float* q,
+    __global const ushort* k_cache,
+    __global const ushort* v_cache,
+    __global float* out,
+    uint T,
+    uint pos) {
+  uint kvh = (uint)get_group_id(0);
+  uint t0 = (uint)get_group_id(1) * 8u;
+  if (kvh >= (uint)DORY_ATTN_KV_HEADS || t0 >= T) return;
 
-  __local float s_sg[8];
-  float m_max = -1e38f;
-  float l_sum = 0.0f;
-  float acc_v = 0.0f;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;       // 0..11
+  int lane = tid & 15;     // 0..15
+  int g = sg >> 2;         // 0..2 GQA head within KV head group
+  int d_q = sg & 3;        // 0..3 D-quarter (32 dims each: [0..31], [32..63], [64..95], [96..127])
+  uint qh = kvh * 3u + (uint)g;
+  int q_off = sg << 3;     // subgroup's private 8x32 quarter-Q slice in sQ[96][32]
+  int d_base = d_q << 5;
 
-  size_t kv_head_off = (size_t)kvh * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d;
-  for (uint tt = 0u; tt < seq_len; ++tt) {
-    size_t off = (size_t)tt * (size_t)kv_stride + kv_head_off;
-    float k_val = dory_f16_to_f32(k_cache[off]);
-    float dot = sub_group_reduce_add(q_val * k_val);
-    if (lane == 0u) s_sg[sg] = dot;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float score = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]
-                + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
-    float m_new = fmax(m_max, score);
-    float alpha = exp(m_max - m_new);
-    float p = exp(score - m_new);
-    float v_val = dory_f16_to_f32(v_cache[off]);
-    acc_v = fma(p, v_val, acc_v * alpha);
-    l_sum = l_sum * alpha + p;
-    m_max = m_new;
-    barrier(CLK_LOCAL_MEM_FENCE);
+  __local ushort sQ[96][32];     // 12 sgs x 8 rows x 32 FP16 (6,144 B, subgroup-private)
+  __local uint sK[32][65];       // 32 rows x 128 FP16 packed as 64 uints + 1 pad (8,320 B)
+  __local ushort sV[32][128];    // 32 rows x 128 FP16 (8,192 B)
+  __local float sS[3][4][128];   // 3 GQA heads x 4 D-quarters x (8 rows x 16 KV) (6,144 B)
+
+  // Preload this subgroup's 8x32 scaled Q slice into sQ as FP16 (coalesced float2 loads).
+  __attribute__((opencl_unroll_hint(1)))
+  for (int m = 0; m < 8; ++m) {
+    uint qt = t0 + (uint)m;
+    uint h1 = 0u;
+    if (qt < T) {
+      __global const float2* qp = (__global const float2*)(
+          q + ((size_t)qt * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM
+            + (size_t)d_base);
+      float2 fv = qp[lane] * DORY_INV_SQRT_128;
+      h1 = as_uint(convert_half2_rte(fv));
+    }
+    ((__local uint*)sQ[q_off + m])[lane] = h1;
   }
 
-  out[((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d] =
-      (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+  float8 m_max = (float8)(-1e38f);
+  float8 l_sum = (float8)(0.0f);
+  float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f);
+
+  uint max_q_pos = pos + min(t0 + 7u, T - 1u);
+  size_t kv_head_off = (size_t)kvh * (size_t)DORY_ATTN_HEAD_DIM;
+  uint kv_stride = (uint)(DORY_ATTN_KV_HEADS * DORY_ATTN_HEAD_DIM);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint kv0 = 0u; kv0 <= max_q_pos; kv0 += 32u) {
+    // Coalesced uint4 load of BN=32 FP16 K and V rows into SLM (512 uint4s across 192 threads).
+    for (int idx = tid; idx < 512; idx += 192) {
+      int r = idx >> 4;
+      int u4 = idx & 15;
+      uint kv_pos = kv0 + (uint)r;
+      uint4 kv_v = (uint4)(0u);
+      uint4 vv_v = (uint4)(0u);
+      if (kv_pos <= max_q_pos) {
+        size_t base = (size_t)kv_pos * (size_t)kv_stride + kv_head_off;
+        kv_v = ((__global const uint4*)(k_cache + base))[u4];
+        vv_v = ((__global const uint4*)(v_cache + base))[u4];
+      }
+      int uc = u4 << 2;
+      sK[r][uc + 0] = kv_v.x;
+      sK[r][uc + 1] = kv_v.y;
+      sK[r][uc + 2] = kv_v.z;
+      sK[r][uc + 3] = kv_v.w;
+      ((__local uint4*)sV[r])[u4] = vv_v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int sub = 0; sub < 2; ++sub) {
+      uint kv_sub = kv0 + (uint)(sub << 4);
+      if (kv_sub > max_q_pos) break;
+      uint kv_tok = kv_sub + (uint)lane;
+
+      // 1. Quarter-D QK^T: Sp[8, 16] = Q_q[8, 32] @ K_q[16, 32]^T via 2x XMX DPAS.f16
+      float8 Sp = (float8)(0.0f);
+      int kr = (sub << 4) + lane;
+      int ku_base = d_q << 4;  // 0, 16, 32, or 48 uints (32 halfs)
+      __attribute__((opencl_unroll_hint(1)))
+      for (int kb = 0; kb < 2; ++kb) {
+        int kc = (kb << 4) + lane;
+        short8 qa = as_short8((ushort8)(
+            sQ[q_off + 0][kc], sQ[q_off + 1][kc], sQ[q_off + 2][kc], sQ[q_off + 3][kc],
+            sQ[q_off + 4][kc], sQ[q_off + 5][kc], sQ[q_off + 6][kc], sQ[q_off + 7][kc]));
+        int ku = ku_base + (kb << 3);
+        int8 kbv = as_int8((uint8)(
+            sK[kr][ku + 0], sK[kr][ku + 1], sK[kr][ku + 2], sK[kr][ku + 3],
+            sK[kr][ku + 4], sK[kr][ku + 5], sK[kr][ku + 6], sK[kr][ku + 7]));
+        Sp = intel_sub_group_f16_f16_matrix_mad_k16(qa, kbv, Sp);
+      }
+
+      // Reduce 4 D-quarters via SLM so all 4 subgroups of head g obtain exact full S[8, 16].
+      sS[g][d_q][  0 + lane] = Sp.s0; sS[g][d_q][ 16 + lane] = Sp.s1;
+      sS[g][d_q][ 32 + lane] = Sp.s2; sS[g][d_q][ 48 + lane] = Sp.s3;
+      sS[g][d_q][ 64 + lane] = Sp.s4; sS[g][d_q][ 80 + lane] = Sp.s5;
+      sS[g][d_q][ 96 + lane] = Sp.s6; sS[g][d_q][112 + lane] = Sp.s7;
+      barrier(CLK_LOCAL_MEM_FENCE);
+
+      // 2. Online softmax across 16 KV tokens (bit-identical across all 4 D-quarters)
+      short8 P = (short8)(0);
+      #define _DORY_FA2_SM(R, PVAL, MVAL, LVAL) do {                                         \
+        uint _qpos = pos + t0 + (uint)(R);                                                   \
+        if (kv_sub <= _qpos) {                                                               \
+          int _ok = (kv_tok <= _qpos && kv_tok <= max_q_pos);                                \
+          int _si = ((R) << 4) + lane;                                                       \
+          float _sv = _ok                                                                    \
+              ? ((sS[g][0][_si] + sS[g][1][_si]) + (sS[g][2][_si] + sS[g][3][_si]))          \
+              : -1e38f;                                                                      \
+          float _rm = sub_group_reduce_max(_sv);                                             \
+          float _mn = fmax((MVAL), _rm);                                                     \
+          float _al = exp((MVAL) - _mn);                                                     \
+          float _pv = _ok ? exp(_sv - _mn) : 0.0f;                                           \
+          float _rs = sub_group_reduce_add(_pv);                                             \
+          (LVAL) = (LVAL) * _al + _rs;                                                       \
+          (MVAL) = _mn;                                                                      \
+          o0.s##R *= _al; o1.s##R *= _al;                                                    \
+          (PVAL) = as_short(convert_half_rte(_pv));                                          \
+        }                                                                                    \
+      } while (0)
+
+      _DORY_FA2_SM(0, P.s0, m_max.s0, l_sum.s0);
+      _DORY_FA2_SM(1, P.s1, m_max.s1, l_sum.s1);
+      _DORY_FA2_SM(2, P.s2, m_max.s2, l_sum.s2);
+      _DORY_FA2_SM(3, P.s3, m_max.s3, l_sum.s3);
+      _DORY_FA2_SM(4, P.s4, m_max.s4, l_sum.s4);
+      _DORY_FA2_SM(5, P.s5, m_max.s5, l_sum.s5);
+      _DORY_FA2_SM(6, P.s6, m_max.s6, l_sum.s6);
+      _DORY_FA2_SM(7, P.s7, m_max.s7, l_sum.s7);
+      #undef _DORY_FA2_SM
+
+      // 3. O_q[8, 32] += P[8, 16] @ V_sub[16, 32] via 2x XMX DPAS.f16
+      int vr = sub << 4;
+      #define _DORY_FA2_PV(DB, OACC) do {                                                    \
+        int _d = d_base + ((DB) << 4) + lane;                                                \
+        int8 _vb = as_int8((uint8)(                                                          \
+            (uint)sV[vr +  0][_d] | ((uint)sV[vr +  1][_d] << 16u),                          \
+            (uint)sV[vr +  2][_d] | ((uint)sV[vr +  3][_d] << 16u),                          \
+            (uint)sV[vr +  4][_d] | ((uint)sV[vr +  5][_d] << 16u),                          \
+            (uint)sV[vr +  6][_d] | ((uint)sV[vr +  7][_d] << 16u),                          \
+            (uint)sV[vr +  8][_d] | ((uint)sV[vr +  9][_d] << 16u),                          \
+            (uint)sV[vr + 10][_d] | ((uint)sV[vr + 11][_d] << 16u),                          \
+            (uint)sV[vr + 12][_d] | ((uint)sV[vr + 13][_d] << 16u),                          \
+            (uint)sV[vr + 14][_d] | ((uint)sV[vr + 15][_d] << 16u)));                        \
+        (OACC) = intel_sub_group_f16_f16_matrix_mad_k16(P, _vb, (OACC));                     \
+      } while (0)
+
+      _DORY_FA2_PV(0, o0);
+      _DORY_FA2_PV(1, o1);
+      #undef _DORY_FA2_PV
+
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+  }
+
+  // Write normalized FP32 quarter-D output rows.
+  #define _DORY_FA2_STORE(R, LVAL) do {                                                      \
+    uint _qt = t0 + (uint)(R);                                                               \
+    if (_qt < T) {                                                                           \
+      float _inv = ((LVAL) > 0.0f) ? (1.0f / (LVAL)) : 0.0f;                                 \
+      __global float* _dst = out + ((size_t)_qt * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh)    \
+                                   * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d_base;            \
+      _dst[ 0 + lane] = o0.s##R * _inv;                                                      \
+      _dst[16 + lane] = o1.s##R * _inv;                                                      \
+    }                                                                                        \
+  } while (0)
+
+  _DORY_FA2_STORE(0, l_sum.s0); _DORY_FA2_STORE(1, l_sum.s1);
+  _DORY_FA2_STORE(2, l_sum.s2); _DORY_FA2_STORE(3, l_sum.s3);
+  _DORY_FA2_STORE(4, l_sum.s4); _DORY_FA2_STORE(5, l_sum.s5);
+  _DORY_FA2_STORE(6, l_sum.s6); _DORY_FA2_STORE(7, l_sum.s7);
+  #undef _DORY_FA2_STORE
 }
 
 // ===========================================================================
@@ -2539,7 +2796,7 @@ __kernel void k_dory2_kv_append_fp16_batched(
   vc[dst] = dory_f32_to_f16(v_in[src]);
 }
 
-// Batched B-slot single-token causal NoPE GQA attention (24Q:8KV, head_dim=128).
+// Batched B-slot single-token causal NoPE GQA attention (zero-barrier-in-KV-loop simd16 split-KV).
 // Grid: (24, B, 1), Local: (128, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_dory2_gqa_attn_batched(
@@ -2556,12 +2813,8 @@ __kernel void k_dory2_gqa_attn_batched(
   uint b = (uint)get_group_id(1);
   if (qh >= (uint)DORY_ATTN_Q_HEADS || b >= B) return;
 
-  uint d = (uint)get_local_id(0);
-  uint sg = d >> 4;
-  uint lane = d & 15u;
   int sl = batch_slots[b];
   uint seq_len = batch_pos[b] + 1u;
-  uint kvh = qh / 3u;
   uint kv_stride = (uint)(DORY_ATTN_KV_HEADS * DORY_ATTN_HEAD_DIM);
   size_t layer_elems = (size_t)max_ctx * (size_t)kv_stride;
   __global const ushort* k_cache =
@@ -2569,33 +2822,11 @@ __kernel void k_dory2_gqa_attn_batched(
   __global const ushort* v_cache =
       (__global const ushort*)(uintptr_t)slot_kv_v_ptrs[sl] + (size_t)vattn * layer_elems;
 
-  float q_val = q[((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d]
-              * DORY_INV_SQRT_128;
-
-  __local float s_sg[8];
-  float m_max = -1e38f;
-  float l_sum = 0.0f;
-  float acc_v = 0.0f;
-
-  size_t kv_head_off = (size_t)kvh * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d;
-  for (uint tt = 0u; tt < seq_len; ++tt) {
-    size_t off = (size_t)tt * (size_t)kv_stride + kv_head_off;
-    float k_val = dory_f16_to_f32(k_cache[off]);
-    float dot = sub_group_reduce_add(q_val * k_val);
-    if (lane == 0u) s_sg[sg] = dot;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float score = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]
-                + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
-    float m_new = fmax(m_max, score);
-    float alpha = exp(m_max - m_new);
-    float p = exp(score - m_new);
-    float v_val = dory_f16_to_f32(v_cache[off]);
-    acc_v = fma(p, v_val, acc_v * alpha);
-    l_sum = l_sum * alpha + p;
-    m_max = m_new;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-
-  out[((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d] =
-      (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+  __local float s_m[8];
+  __local float s_l[8];
+  __local float s_o[8][128];
+  size_t q_base = ((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
+  dory_gqa_decode_sg16_core(
+      q + q_base, k_cache, v_cache, out + q_base,
+      qh / 3u, seq_len, (int)get_local_id(0), s_m, s_l, s_o);
 }

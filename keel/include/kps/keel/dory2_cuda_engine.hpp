@@ -442,7 +442,7 @@ struct EngineOptions {
   int32_t default_loops = 4;    // 1..4
   int32_t num_slots = 1;
   int32_t max_ctx = 4096;
-  int32_t max_chunk = 256;
+  int32_t max_chunk = 512;
   size_t max_vram_mib = 9800;   // HARD VRAM CAP (<= 9.8 GiB)
 };
 
@@ -2397,6 +2397,8 @@ class Dory2CudaEngine {
            req("k_dory2_kv_append_fp16", k_kv_append_fp16_) &&
            req("k_dory2_kv_append_fp16_batched", k_kv_append_fp16_batched_) &&
            req("k_dory2_gqa_attn", k_gqa_attn_) &&
+           req("k_dory2_gqa_decode_fast", k_gqa_decode_fast_) &&
+           req("k_dory2_gqa_prefill_fa2", k_gqa_prefill_fa2_) &&
            req("k_dory2_gqa_attn_batched", k_gqa_attn_batched_) &&
            req("k_dory2_seam_entry", k_seam_entry_) &&
            req("k_dory2_state_update_exit", k_state_update_exit_) &&
@@ -3583,7 +3585,7 @@ class Dory2CudaEngine {
                       d_a_raw_.dev_void_ptr(), d_b_raw_.dev_void_ptr(),
                       lw.a_log.dev_void_ptr(), lw.dt_bias.dev_void_ptr(),
                       d_decay_.dev_void_ptr(), d_beta_.dev_void_ptr(), T) ||
-            !launch_k(*k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+            !launch_k(*k_gdp_scan_, 96u, 1u, 1u, 32u, 1u, 1u, err,
                       d_q_norm_.dev_void_ptr(), d_k_norm_.dev_void_ptr(),
                       d_conv_out_.dev_void_ptr(), d_decay_.dev_void_ptr(),
                       d_beta_.dev_void_ptr(), s_ptr, d_readout_.dev_void_ptr(), T, ch) ||
@@ -3619,7 +3621,7 @@ class Dory2CudaEngine {
                       d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
                       static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
                       uint32_t{1u}, kvd) ||
-            !launch_k(*k_gqa_attn_batched_, 24u, 1u, 1u, 128u, 1u, 1u, err,
+            !launch_k(*k_gqa_attn_batched_, 24u, 1u, 1u, 256u, 1u, 1u, err,
                       d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
                       d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
                       d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
@@ -3633,8 +3635,8 @@ class Dory2CudaEngine {
         void* vc = ptr_off(sl.v_cache, static_cast<size_t>(vattn) * layer_kv_bytes);
         if (!launch_k(*k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
                       d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(), kc, vc, T, pos, kvd) ||
-            !launch_k(*k_gqa_attn_, 24u, T, 1u, 128u, 1u, 1u, err,
-                      d_q_attn_.dev_void_ptr(), kc, vc, d_attn_out_.dev_void_ptr(), T, pos)) {
+            !launch_gqa_single_slot(d_q_attn_.dev_void_ptr(), kc, vc, d_attn_out_.dev_void_ptr(),
+                                    T, pos, err)) {
           return false;
         }
       }
@@ -4048,7 +4050,7 @@ class Dory2CudaEngine {
           void* dc_p = ptr_off(d_decay_, static_cast<size_t>(ps.tok_off) * 96u * sizeof(float));
           void* bt_p = ptr_off(d_beta_, static_cast<size_t>(ps.tok_off) * 288u * sizeof(float));
           void* ro_p = ptr_off(d_readout_, static_cast<size_t>(ps.tok_off) * D * sizeof(float));
-          if (!launch_k(*k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+          if (!launch_k(*k_gdp_scan_, 96u, 1u, 1u, 32u, 1u, 1u, err,
                         qn_p, kn_p, vc_p, dc_p, bt_p, s_ptr, ro_p, ps.tok_len, ch)) {
             return false;
           }
@@ -4078,7 +4080,7 @@ class Dory2CudaEngine {
                       d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
                       d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
                       static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B, kvd) ||
-            !launch_k(*k_gqa_attn_batched_, 24u, B, 1u, 128u, 1u, 1u, err,
+            !launch_k(*k_gqa_attn_batched_, 24u, B, 1u, 256u, 1u, 1u, err,
                       d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
                       d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
                       d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
@@ -4097,8 +4099,7 @@ class Dory2CudaEngine {
           void* ao = ptr_off(d_attn_out_, static_cast<size_t>(ps.tok_off) * D * sizeof(float));
           if (!launch_k(*k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
                         256u, 1u, 1u, err, kp, vp, kc, vc, ps.tok_len, ps.start_pos, kvd) ||
-              !launch_k(*k_gqa_attn_, 24u, ps.tok_len, 1u, 128u, 1u, 1u, err,
-                        qp, kc, vc, ao, ps.tok_len, ps.start_pos)) {
+              !launch_gqa_single_slot(qp, kc, vc, ao, ps.tok_len, ps.start_pos, err)) {
             return false;
           }
         }
@@ -4412,7 +4413,19 @@ class Dory2CudaEngine {
   const catalyst_cuda::CudaKernelInfo* k_gdp_step_m1_fused_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_kv_append_fp16_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_kv_append_fp16_batched_ = nullptr;
+  [[nodiscard]] bool launch_gqa_single_slot(
+      void* qp, void* kc, void* vc, void* ao, uint32_t T, uint32_t pos, std::string& err) {
+    if (T >= 16u) {
+      return launch_k(*k_gqa_prefill_fa2_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
+                      qp, kc, vc, ao, T, pos);
+    }
+    return launch_k(*k_gqa_decode_fast_, 24u, T, 1u, 256u, 1u, 1u, err,
+                    qp, kc, vc, ao, T, pos);
+  }
+
   const catalyst_cuda::CudaKernelInfo* k_gqa_attn_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gqa_decode_fast_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gqa_prefill_fa2_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gqa_attn_batched_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_seam_entry_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_state_update_exit_ = nullptr;
