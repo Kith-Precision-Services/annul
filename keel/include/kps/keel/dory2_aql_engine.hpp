@@ -1957,7 +1957,7 @@ class Dory2AqlEngine {
       Args... args) {
     const size_t align = std::max<size_t>(64u, kern->kernarg_segment_align);
     const size_t need = (kern->kernarg_segment_size + align - 1u) & ~(align - 1u);
-    if (pending_pkts_.size() >= 2048u || kernarg_cursor_ + need > kernarg_slab_.size) {
+    if (pending_pkts_.size() >= 3584u || kernarg_cursor_ + need > kernarg_slab_.size) {
       if (!flush_burst(true, err)) return false;
     }
     const size_t off = (kernarg_cursor_ + align - 1u) & ~(align - 1u);
@@ -2070,6 +2070,8 @@ class Dory2AqlEngine {
            req("k_dory2_kv_append_fp16", k_kv_append_fp16_) &&
            req("k_dory2_kv_append_fp16_batched", k_kv_append_fp16_batched_) &&
            req("k_dory2_gqa_attn", k_gqa_attn_) &&
+           req("k_dory2_gqa_decode_fast", k_gqa_decode_fast_) &&
+           req("k_dory2_gqa_prefill_fa2_wmma", k_gqa_prefill_fa2_wmma_) &&
            req("k_dory2_gqa_attn_batched", k_gqa_attn_batched_) &&
            req("k_dory2_seam_entry", k_seam_entry_) &&
            req("k_dory2_state_update_exit", k_state_update_exit_) &&
@@ -3227,10 +3229,10 @@ class Dory2AqlEngine {
                             d_conv_raw_.va, lw.conv_w.va, c_va, d_conv_out_.va, T, ch) ||
             !enqueue_kernel(k_gdp_qk_norm_, 32u, T, 1u, 64u, 1u, 1u, err,
                             d_conv_out_.va, d_q_norm_.va, d_k_norm_.va, T, ch, koff, qoff) ||
-            !enqueue_kernel(k_gdp_scalars_, (T * 288u + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+            !enqueue_kernel_nobarrier(k_gdp_scalars_, (T * 288u + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
                             d_a_raw_.va, d_b_raw_.va, lw.a_log.va, lw.dt_bias.va,
                             d_decay_.va, d_beta_.va, T) ||
-            !enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+            !enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 32u, 1u, 1u, err,
                             d_q_norm_.va, d_k_norm_.va, d_conv_out_.va, d_decay_.va,
                             d_beta_.va, s_va, d_readout_.va, T, ch) ||
             !enqueue_kernel(k_gdp_gated_rmsnorm_, 8u, T, 1u, 256u, 1u, 1u, err,
@@ -3258,10 +3260,19 @@ class Dory2AqlEngine {
       const uint32_t kvd = 1024u;
 
       if (!enqueue_kernel(k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_k_attn_.va, d_v_attn_.va, kc_va, vc_va, T, pos, kvd) ||
-          !enqueue_kernel(k_gqa_attn_, 24u, T, 1u, 128u, 1u, 1u, err,
-                          d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+                          d_k_attn_.va, d_v_attn_.va, kc_va, vc_va, T, pos, kvd)) {
         return false;
+      }
+      if (T >= 16u) {
+        if (!enqueue_kernel(k_gqa_prefill_fa2_wmma_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
+                            d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+          return false;
+        }
+      } else {
+        if (!enqueue_kernel(k_gqa_decode_fast_, 24u, T, 1u, 256u, 1u, 1u, err,
+                            d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+          return false;
+        }
       }
       if (hessians) {
         const std::string key = "model.layers." + std::to_string(layer_idx) + ".attn_out";
@@ -3669,24 +3680,28 @@ class Dory2AqlEngine {
         }
       } else {
         const uint32_t ch = 11264u, koff = 9216u, qoff = 10752u;
-        for (const auto& ps : slices) {
+        for (size_t si = 0; si < slices.size(); ++si) {
+          const auto& ps = slices[si];
           const auto& sl = slots_[static_cast<size_t>(ps.slot)];
           const uint64_t c_va = sl.gdp_conv.va + static_cast<size_t>(vgdp) * kGdpConvFloats * sizeof(float);
           const uint64_t raw_va = d_conv_raw_.va + static_cast<size_t>(ps.tok_off) * ch * sizeof(float);
           const uint64_t out_va = d_conv_out_.va + static_cast<size_t>(ps.tok_off) * ch * sizeof(float);
-          if (!enqueue_kernel(k_gdp_conv1d_silu_, (ch + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                              raw_va, lw.conv_w.va, c_va, out_va, ps.tok_len, ch)) {
+          if (!enqueue_kernel_ex(si == 0u, k_gdp_conv1d_silu_, (ch + 255u) / 256u, 1u, 1u,
+                                 256u, 1u, 1u, err,
+                                 raw_va, lw.conv_w.va, c_va, out_va, ps.tok_len, ch)) {
             return false;
           }
         }
         if (!enqueue_kernel(k_gdp_qk_norm_, 32u, total_tok, 1u, 64u, 1u, 1u, err,
                             d_conv_out_.va, d_q_norm_.va, d_k_norm_.va, total_tok, ch, koff, qoff) ||
-            !enqueue_kernel(k_gdp_scalars_, (total_tok * 288u + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                            d_a_raw_.va, d_b_raw_.va, lw.a_log.va, lw.dt_bias.va,
-                            d_decay_.va, d_beta_.va, total_tok)) {
+            !enqueue_kernel_nobarrier(k_gdp_scalars_, (total_tok * 288u + 255u) / 256u, 1u, 1u,
+                                      256u, 1u, 1u, err,
+                                      d_a_raw_.va, d_b_raw_.va, lw.a_log.va, lw.dt_bias.va,
+                                      d_decay_.va, d_beta_.va, total_tok)) {
           return false;
         }
-        for (const auto& ps : slices) {
+        for (size_t si = 0; si < slices.size(); ++si) {
+          const auto& ps = slices[si];
           const auto& sl = slots_[static_cast<size_t>(ps.slot)];
           const uint64_t s_va = sl.gdp_s.va + static_cast<size_t>(vgdp) * kGdpSFloats * sizeof(float);
           const uint64_t qn_va = d_q_norm_.va + static_cast<size_t>(ps.tok_off) * 512u * sizeof(float);
@@ -3695,8 +3710,8 @@ class Dory2AqlEngine {
           const uint64_t dc_va = d_decay_.va + static_cast<size_t>(ps.tok_off) * 96u * sizeof(float);
           const uint64_t bt_va = d_beta_.va + static_cast<size_t>(ps.tok_off) * 288u * sizeof(float);
           const uint64_t ro_va = d_readout_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
-          if (!enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
-                              qn_va, kn_va, vc_va, dc_va, bt_va, s_va, ro_va, ps.tok_len, ch)) {
+          if (!enqueue_kernel_ex(si == 0u, k_gdp_scan_, 96u, 1u, 1u, 32u, 1u, 1u, err,
+                                 qn_va, kn_va, vc_va, dc_va, bt_va, s_va, ro_va, ps.tok_len, ch)) {
             return false;
           }
         }
@@ -3719,6 +3734,7 @@ class Dory2AqlEngine {
       const uint32_t kvd = 1024u;
       if (all_len1) {
         const uint32_t B = static_cast<uint32_t>(slices.size());
+        const uint16_t attn_bx = (B <= 2u) ? 256u : 128u;
         if (!enqueue_kernel(k_kv_append_fp16_batched_, (kvd + 255u) / 256u, B, 1u,
                             256u, 1u, 1u, err,
                             d_k_attn_.va, d_v_attn_.va,
@@ -3726,7 +3742,7 @@ class Dory2AqlEngine {
                             d_batch_slots_.va, d_batch_pos_.va,
                             static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
                             B, kvd) ||
-            !enqueue_kernel(k_gqa_attn_batched_, 24u, B, 1u, 128u, 1u, 1u, err,
+            !enqueue_kernel(k_gqa_attn_batched_, 24u, B, 1u, attn_bx, 1u, 1u, err,
                             d_q_attn_.va, d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
                             d_batch_slots_.va, d_batch_pos_.va, d_attn_out_.va,
                             static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
@@ -3734,20 +3750,38 @@ class Dory2AqlEngine {
         }
       } else {
         const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-        for (const auto& ps : slices) {
+        for (size_t si = 0; si < slices.size(); ++si) {
+          const auto& ps = slices[si];
+          const auto& sl = slots_[static_cast<size_t>(ps.slot)];
+          const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
+          const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
+          const uint64_t k_va = d_k_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
+          const uint64_t v_va = d_v_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
+          if (!enqueue_kernel_ex(si == 0u, k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
+                                 256u, 1u, 1u, err,
+                                 k_va, v_va, kc_va, vc_va, ps.tok_len, ps.start_pos, kvd)) {
+            return false;
+          }
+        }
+        for (size_t si = 0; si < slices.size(); ++si) {
+          const auto& ps = slices[si];
           const auto& sl = slots_[static_cast<size_t>(ps.slot)];
           const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
           const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
           const uint64_t q_va = d_q_attn_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
-          const uint64_t k_va = d_k_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
-          const uint64_t v_va = d_v_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
           const uint64_t ao_va = d_attn_out_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
-          if (!enqueue_kernel(k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
-                              256u, 1u, 1u, err,
-                              k_va, v_va, kc_va, vc_va, ps.tok_len, ps.start_pos, kvd) ||
-              !enqueue_kernel(k_gqa_attn_, 24u, ps.tok_len, 1u, 128u, 1u, 1u, err,
-                              q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
-            return false;
+          if (ps.tok_len >= 16u) {
+            if (!enqueue_kernel_ex(si == 0u, k_gqa_prefill_fa2_wmma_, 8u, (ps.tok_len + 15u) / 16u, 1u,
+                                   96u, 1u, 1u, err,
+                                   q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
+              return false;
+            }
+          } else {
+            if (!enqueue_kernel_ex(si == 0u, k_gqa_decode_fast_, 24u, ps.tok_len, 1u,
+                                   256u, 1u, 1u, err,
+                                   q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
+              return false;
+            }
           }
         }
       }
@@ -4090,6 +4124,8 @@ class Dory2AqlEngine {
   const catalyst::AqlKernelInfo* k_kv_append_fp16_ = nullptr;
   const catalyst::AqlKernelInfo* k_kv_append_fp16_batched_ = nullptr;
   const catalyst::AqlKernelInfo* k_gqa_attn_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gqa_decode_fast_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gqa_prefill_fa2_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_gqa_attn_batched_ = nullptr;
   const catalyst::AqlKernelInfo* k_seam_entry_ = nullptr;
   const catalyst::AqlKernelInfo* k_state_update_exit_ = nullptr;
