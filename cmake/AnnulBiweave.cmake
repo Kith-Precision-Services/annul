@@ -26,3 +26,21 @@ if(ANNUL_BUILD_TESTS
   endif()
   add_test(NAME annul_biweave_qwen4_vision_test COMMAND annul_biweave_qwen4_vision_test)
 endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_media_ingest_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_media_ingest_test.cpp")
+  add_executable(annul_biweave_media_ingest_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_media_ingest_test.cpp")
+  target_include_directories(annul_biweave_media_ingest_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_media_ingest_test
+    PRIVATE Threads::Threads)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_media_ingest_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_media_ingest_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_media_ingest_test COMMAND annul_biweave_media_ingest_test)
+endif()
