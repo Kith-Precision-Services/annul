@@ -136,8 +136,10 @@ cmake --build build-aql --target annul_muse_serve annul_muse_engine_test -j
   --solospec-adapter /path/to/solospec-adapter \
   --solospec-adaptive-b4 --ink-prompt-reuse \
   --kv-quant tq4 --hsaco muse_gfx1151.hsaco \
-  --serve --host 0.0.0.0 --port 8146 --ctx 131072 --slots 8
+  --serve --host 127.0.0.1 --port 8146 --ctx 131072 --slots 8
 ```
+
+*(Bind to `--host 127.0.0.1` so only this machine can reach the server; `0.0.0.0` listens on every network address of the machine, so others on your network can reach it unless a firewall or a key stands in the way.)*
 
 ### 2. NVIDIA Catalyst-CUDA (`sm_120` Blackwell / `sm_86+`, zero `libcudart`/`libcublas`)
 
@@ -159,7 +161,7 @@ cmake --build build-cuda --target annul_muse_serve annul_muse_engine_test -j
   --assistant-fitq2-gguf /path/to/Muse-Glimmer-1.5-30B-DFlash2-FITQ2-3.12bpw.gguf \
   --dflash-tree-nodes 16 --verify-bucket 64 --dflash-sam-hybrid --coupled-gumbel --mixed-tree \
   --kv-quant tq4 --kv-blendq swa-f16,full-k=tq8 --prefill-iu4 --elastic-kv --thinking-answer-room 256 \
-  --cubin muse_sm86.cubin --serve --host 0.0.0.0 --port 8146 --ctx 131072 --slots 16
+  --cubin muse_sm86.cubin --serve --host 127.0.0.1 --port 8146 --ctx 131072 --slots 16
 ```
 
 ### 3. Intel Arc Pro Battlemage — Catalyst-ZE (`bmg-g31`, Level Zero)
@@ -200,5 +202,5 @@ cmake --build build-metal --target annul_muse_serve annul_muse_engine_test -j
   --model /path/to/Muse-Glimmer-1.5-30B \
   --solospec-adapter /path/to/solospec-adapter \
   --solospec-adaptive-b4 --ink-prompt-reuse --kv-quant tq4 \
-  --serve --host 0.0.0.0 --port 8146 --ctx 131072 --slots 8
+  --serve --host 127.0.0.1 --port 8146 --ctx 131072 --slots 8
 ```
