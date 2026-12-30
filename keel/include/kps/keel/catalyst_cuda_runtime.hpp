@@ -1486,6 +1486,11 @@ L_exit:
             } else {
               continue;  // Skip exposing m128 fused MLP on GPUs with <98.5 KiB opt-in SMEM.
             }
+          } else if (const size_t ds = s.rfind("_ds"); s.rfind("k_fast_", 0) == 0 && ds != std::string::npos) {
+            const int bytes = std::atoi(s.c_str() + ds + 3) * 1024;  // k_fast_..._dsN: N KB of dynamic shared memory
+            if (bytes <= 0 || bytes > max_optin_smem_) continue;
+            (void)cuFuncSetAttribute_(fn, kCuFuncAttrMaxDynamicSharedSizeBytes, bytes);
+            info.dynamic_smem_bytes = static_cast<uint32_t>(bytes);
           }
           // Only enable Blackwell/Hopper PDL (programmatic stream serialization) on kernels
           // that explicitly execute griddepcontrol.wait before reading producer-written memory.
