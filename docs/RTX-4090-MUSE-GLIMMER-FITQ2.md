@@ -120,15 +120,16 @@ Right answers:
 | LiveCodeBench, 21 hard AtCoder problems, twice | 29/42 | 27/42 | 28/42 |
 | BFCL v3, one turn, 160 questions | 154/160 | 152/160 | 150/160 |
 | BFCL v3, several turns, 200 questions | 157/200 | 150/200 | 155/200 |
-| BrowseComp-Plus, 20 questions | not run | 17/20 | 16/20 |
-| Terminal-Bench 4.1, 12 tasks, one try, 2 hours each | not run | 3/12 | 2/12 |
+| BrowseComp-Plus, 20 questions | 15/20 | 17/20 | 16/20 |
+| Terminal-Bench 4.1, 12 tasks, one try, 2 hours each | 2/12 | 3/12 | 2/12 |
 
 - I take no ranking from this table. Of the 18 comparisons between two models in the first six rows, one has p below 0.05 (paired test
   over the questions): Loomed over plain FITQ2 on GPQA, 71 against 65 of 80, p = 0.03. Chance alone gives about one in 18, and on
-  BigCodeBench-Hard the same two go the other way, 63 against 74 of 160, p = 0.07.
+  BigCodeBench-Hard the same two go the other way, 63 against 74 of 160, p = 0.07. The last two rows differ by one or two answers,
+  too few to separate the models.
 - The first six rows ran on Annul `e2b1b91` without this overlay, four requests at a time. The last two ran with the overlay on
-  `4172eb5`, six slots. The 160 one-turn BFCL questions, repeated with the overlay on `2f87b75` and the Loomed model, gave 151 right
-  answers.
+  `4172eb5`, six slots, 262,144 tokens of context; INT4 had 524,288 there, with the same questions, tools and time limits. The 160
+  one-turn BFCL questions, repeated with the overlay on `2f87b75` and the Loomed model, gave 151 right answers.
 - The question sets are samples: 20 of the 830 BrowseComp-Plus questions with a fixed local search index, and 12 of the 50 Terminal-Bench
   tasks with the `pi` agent. Do not compare them with leaderboard numbers.
 
