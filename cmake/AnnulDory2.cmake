@@ -68,6 +68,8 @@ annul_add_dory2_test(annul_dory2_natural_forms_test "keel/tests/dory2_natural_fo
 annul_add_dory2_test(annul_dory2_media_ingest_test "keel/tests/dory2_media_ingest_test.cpp")
 annul_add_dory2_test(annul_dory2_mm_cache_test "keel/tests/dory2_mm_cache_test.cpp")
 annul_add_dory2_test(annul_dory2_mm_encoder_test "keel/tests/dory2_mm_encoder_test.cpp")
+annul_add_dory2_test(annul_dory2_zero_token_determinists_test
+  "serve/tests/dory2_zero_token_determinists_test.cpp")
 if(TARGET annul_serve_vellum_http)
   annul_add_dory2_test(annul_dory2_mm_server_test
     "serve/tests/dory2_mm_server_test.cpp"

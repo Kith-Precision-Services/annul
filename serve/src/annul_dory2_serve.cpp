@@ -202,7 +202,20 @@ void print_usage(const char* argv0) {
       << "  --think-tokens <N>              Short-thought budget 0..128 (default: 0, strict zero-token)\n"
       << "  --choice-perms <N>              Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
       << "  --choice-rev-margin <f64>       Lazy reversed-option average when top1-top2 < margin (default: 0.0)\n"
-      << "  --duel-top2-margin <f64>        Top-2 counterfactual margin threshold in [0.0, 1.0] (default: 0.0)\n"
+      << "  --duel-top2-margin <f64>        Top-2/Top-3 contender duel margin threshold in [0.0, 1.0] (default: 0.0)\n"
+      << "  --choice-prior-debias-gamma <f64>\n"
+      << "                                  Universal cached [N/A] prior debias on ZS+FS [0.0, 2.0] (default: 0.0)\n"
+      << "  --contender-tournament          Enable Trajectory CA Zero-Token Batched Contender Tournament\n"
+      << "  --zero-token-tourney <off|on>   Alias for --contender-tournament (default: off)\n"
+      << "  --contender-u-gate <f64>        Contender tournament soft_nll escalation gate [0.0, 5.0] (default: 0.14)\n"
+      << "  --contender-top3-gap <f64>      Include Rank #3 in duel when z2-z3 < gap [0.0, 10.0] (default: 0.85)\n"
+      << "  --contender-duel-beta <f64>     Focused contender duel fusion weight [0.0, 1.0] (default: 0.72)\n"
+      << "  --wide-fanout-cyclic            Enable K>=6 P=4 quarter-turn cyclic wave -> Top-3 duel\n"
+      << "  --auto-clause-ledger            Enable label-free AutoClauseLedger + exact civil-date span math\n"
+      << "  --worked-example-diff           Enable schema-agnostic WorkedExampleDiff (1-shot delta)\n"
+      << "  --auto-factual-ledger <off|on>  Enable/disable both --auto-clause-ledger and --worked-example-diff\n"
+      << "  --dory-json-preface <off|auto|on>\n"
+      << "                                  Pre-state causal focus header for wide-K/long states (default: off)\n"
       << "  --fewshot-debias-gamma <f64>    Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
       << "  --fewshot-zs-fuse <f64>         Blend weight in [0.0, 1.0] on zero-shot TTT branch (default: 0.0)\n"
       << "  --fewshot-ttt-lam <f64>         Convex support bias L2 regularization >= 0.0 (default: 0.0, off)\n"
@@ -309,6 +322,68 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.duel_top2_margin = d;
+    } else if (a == "--choice-prior-debias-gamma") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 2.0) {
+        err = "invalid --choice-prior-debias-gamma (expected float in [0.0, 2.0])";
+        return false;
+      }
+      opts.srv.choice_prior_debias_gamma = d;
+    } else if (a == "--contender-tournament") {
+      opts.srv.contender_tournament = true;
+    } else if (a == "--zero-token-tourney") {
+      const std::string lv = kps::serve::nano_mm::ascii_lower(need());
+      if (!err.empty()) return false;
+      if (lv == "off") opts.srv.contender_tournament = false;
+      else if (lv == "on") opts.srv.contender_tournament = true;
+      else { err = "invalid --zero-token-tourney (expected off|on)"; return false; }
+    } else if (a == "--contender-u-gate") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 5.0) {
+        err = "invalid --contender-u-gate (expected float in [0.0, 5.0])";
+        return false;
+      }
+      opts.srv.contender_u_gate = d;
+    } else if (a == "--contender-top3-gap") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 10.0) {
+        err = "invalid --contender-top3-gap (expected float in [0.0, 10.0])";
+        return false;
+      }
+      opts.srv.contender_top3_gap = d;
+    } else if (a == "--contender-duel-beta") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 1.0) {
+        err = "invalid --contender-duel-beta (expected float in [0.0, 1.0])";
+        return false;
+      }
+      opts.srv.contender_duel_beta = d;
+    } else if (a == "--wide-fanout-cyclic") {
+      opts.srv.wide_fanout_cyclic = true;
+    } else if (a == "--auto-clause-ledger") {
+      opts.srv.auto_clause_ledger = true;
+    } else if (a == "--worked-example-diff") {
+      opts.srv.worked_example_diff = true;
+    } else if (a == "--auto-factual-ledger") {
+      const std::string lv = kps::serve::nano_mm::ascii_lower(need());
+      if (!err.empty()) return false;
+      if (lv == "off") {
+        opts.srv.auto_clause_ledger = false;
+        opts.srv.worked_example_diff = false;
+      } else if (lv == "on") {
+        opts.srv.auto_clause_ledger = true;
+        opts.srv.worked_example_diff = true;
+      } else {
+        err = "invalid --auto-factual-ledger (expected off|on)";
+        return false;
+      }
+    } else if (a == "--dory-json-preface") {
+      const std::string lv = kps::serve::nano_mm::ascii_lower(need());
+      if (!err.empty()) return false;
+      if (lv == "off") opts.srv.dory_json_preface = kps::serve::nano_mm::SandwichAskMode::Off;
+      else if (lv == "auto") opts.srv.dory_json_preface = kps::serve::nano_mm::SandwichAskMode::Auto;
+      else if (lv == "on") opts.srv.dory_json_preface = kps::serve::nano_mm::SandwichAskMode::On;
+      else { err = "invalid --dory-json-preface (expected off|auto|on)"; return false; }
     } else if (a == "--fewshot-debias-gamma") {
       double d = 0.0;
       if (!parse_f64(need(), d) || d < 0.0 || d > 2.0) {

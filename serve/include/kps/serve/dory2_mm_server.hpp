@@ -45,6 +45,8 @@
 #include "kps/keel/gemma4_preproc.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/dory2_batch_scheduler.hpp"
+#include "kps/serve/dory2_contender_tournament.hpp"
+#include "kps/serve/dory2_zero_token_determinists.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/nano_mm_server.hpp"
 #include "kps/serve/nano_substrates.hpp"
@@ -62,6 +64,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <list>
 #include <map>
@@ -699,6 +702,17 @@ struct Dory2MmServerConfig {
   double fewshot_ttt_ridge{0.0};     // Kernel Ridge Prototype weight >= 0.0 (prod 3.5)
   double fewshot_ttt_alpha{1.0};     // scale >= 0.0 on convex support bias b* (prod 1.0)
   bool fewshot_ttt_ridge_l14{false}; // concat post-K L37 recurrent exit with h_51 in Kernel Ridge
+
+  // Zero-Sit, Zero-Token 4-Track Determinist & Batched Contender Tournament Dials.
+  double choice_prior_debias_gamma{0.0};  // universal cached [N/A] prior debias [0..2] (prod 0.35)
+  bool contender_tournament{false};       // Trajectory CA gate -> batched Top-2/Top-3 duel
+  double contender_u_gate{0.14};          // soft_nll escalation threshold [0..5]
+  double contender_top3_gap{0.85};        // include Rank #3 when z2-z3 < gap [0..10]
+  double contender_duel_beta{0.72};       // focused duel fusion weight [0..1]
+  bool wide_fanout_cyclic{false};         // K>=6 P=4 quarter-turn cyclic -> Top-3 duel
+  bool auto_clause_ledger{false};         // Track A/B AutoClauseLedger + days_from_civil
+  bool worked_example_diff{false};        // Track B WorkedExampleDiff (1-shot structural delta)
+  nano_mm::SandwichAskMode dory_json_preface{nano_mm::SandwichAskMode::Off};  // Track D focus header
 };
 
 template <typename Engine = kps::keel::dory2::Dory2CpuEngine>
@@ -972,6 +986,21 @@ class Dory2MmServer {
     out += ",\"fewshot_ttt_ridge_tap\":\"l37_recurrent_exit\"";
     out += ",\"sandwich_ask\":" +
            nano_mm::json_quote(nano_mm::sandwich_ask_mode_name(cfg_.sandwich_ask));
+    out += ",\"choice_prior_debias_gamma\":" +
+           nano_mm::json_double(cfg_.choice_prior_debias_gamma);
+    out += ",\"contender_tournament\":" +
+           std::string(cfg_.contender_tournament ? "true" : "false");
+    out += ",\"contender_u_gate\":" + nano_mm::json_double(cfg_.contender_u_gate);
+    out += ",\"contender_top3_gap\":" + nano_mm::json_double(cfg_.contender_top3_gap);
+    out += ",\"contender_duel_beta\":" + nano_mm::json_double(cfg_.contender_duel_beta);
+    out += ",\"wide_fanout_cyclic\":" +
+           std::string(cfg_.wide_fanout_cyclic ? "true" : "false");
+    out += ",\"auto_clause_ledger\":" +
+           std::string(cfg_.auto_clause_ledger ? "true" : "false");
+    out += ",\"worked_example_diff\":" +
+           std::string(cfg_.worked_example_diff ? "true" : "false");
+    out += ",\"dory_json_preface\":" +
+           nano_mm::json_quote(nano_mm::sandwich_ask_mode_name(cfg_.dory_json_preface));
     out += ",\"route_profile_loaded\":" +
            std::string(route_profile_.loaded() ? "true" : "false");
     out += ",\"route_profile_full\":" +
@@ -1707,6 +1736,26 @@ class Dory2MmServer {
     }
     if (!std::isfinite(cfg_.fewshot_ttt_alpha) || cfg_.fewshot_ttt_alpha < 0.0) {
       err = "Dory2MmServer: fewshot_ttt_alpha must be finite and >= 0.0";
+      return false;
+    }
+    if (!std::isfinite(cfg_.choice_prior_debias_gamma) || cfg_.choice_prior_debias_gamma < 0.0 ||
+        cfg_.choice_prior_debias_gamma > 2.0) {
+      err = "Dory2MmServer: choice_prior_debias_gamma must be in [0.0, 2.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.contender_u_gate) || cfg_.contender_u_gate < 0.0 ||
+        cfg_.contender_u_gate > 5.0) {
+      err = "Dory2MmServer: contender_u_gate must be in [0.0, 5.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.contender_top3_gap) || cfg_.contender_top3_gap < 0.0 ||
+        cfg_.contender_top3_gap > 10.0) {
+      err = "Dory2MmServer: contender_top3_gap must be in [0.0, 10.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.contender_duel_beta) || cfg_.contender_duel_beta < 0.0 ||
+        cfg_.contender_duel_beta > 1.0) {
+      err = "Dory2MmServer: contender_duel_beta must be in [0.0, 1.0]";
       return false;
     }
     if (cfg_.route_path != "profile" && cfg_.route_path != "direct") {
@@ -4503,6 +4552,15 @@ class Dory2MmServer {
         "fewshot_ttt_alpha",
         "fewshot_ttt_ridge_l14",
         "fewshot_ttt_ridge_l37",
+        "choice_prior_debias_gamma",
+        "contender_tournament",
+        "contender_u_gate",
+        "contender_top3_gap",
+        "contender_duel_beta",
+        "wide_fanout_cyclic",
+        "auto_clause_ledger",
+        "worked_example_diff",
+        "dory_json_preface",
         "sandwich_ask",
         "route_path",
         "route_profile_variant",
@@ -4668,12 +4726,27 @@ class Dory2MmServer {
     double fewshot_ttt_ridge{0.0};
     double fewshot_ttt_alpha{1.0};
     bool fewshot_ttt_ridge_l14{false};
+    double choice_prior_debias_gamma{0.0};
+    bool contender_tournament{false};
+    double contender_u_gate{0.14};
+    double contender_top3_gap{0.85};
+    double contender_duel_beta{0.72};
+    bool wide_fanout_cyclic{false};
+    bool auto_clause_ledger{false};
+    bool worked_example_diff{false};
+    nano_mm::SandwichAskMode dory_json_preface{nano_mm::SandwichAskMode::Off};
   };
 
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
-    return {cfg_.choice_rev_margin,  cfg_.duel_top2_margin,    cfg_.fewshot_debias_gamma,
-            cfg_.fewshot_zs_fuse,    cfg_.fewshot_ttt_lam,     cfg_.fewshot_ttt_ridge,
-            cfg_.fewshot_ttt_alpha,  cfg_.fewshot_ttt_ridge_l14};
+    return {cfg_.choice_rev_margin,         cfg_.duel_top2_margin,
+            cfg_.fewshot_debias_gamma,      cfg_.fewshot_zs_fuse,
+            cfg_.fewshot_ttt_lam,           cfg_.fewshot_ttt_ridge,
+            cfg_.fewshot_ttt_alpha,         cfg_.fewshot_ttt_ridge_l14,
+            cfg_.choice_prior_debias_gamma, cfg_.contender_tournament,
+            cfg_.contender_u_gate,          cfg_.contender_top3_gap,
+            cfg_.contender_duel_beta,       cfg_.wide_fanout_cyclic,
+            cfg_.auto_clause_ledger,        cfg_.worked_example_diff,
+            cfg_.dory_json_preface};
   }
 
   [[nodiscard]] bool parse_wave2_readout_params(const kps::keel::gemma4::JsonValue& root,
@@ -4695,6 +4768,18 @@ class Dory2MmServer {
       dst = num;
       return true;
     };
+    auto parse_bool_field = [&](std::string_view key, bool& dst) -> bool {
+      const auto* v = root.get(key);
+      if (!v || v->is_null()) return true;
+      const auto b = v->as_bool();
+      if (!b) {
+        out_status = 400;
+        out_err = std::string(key) + " must be a boolean";
+        return false;
+      }
+      dst = *b;
+      return true;
+    };
     if (!parse_bounded("choice_rev_margin", out.choice_rev_margin, 0.0, 1.0,
                        "choice_rev_margin must be in [0.0, 1.0]")) return false;
     if (!parse_bounded("duel_top2_margin", out.duel_top2_margin, 0.0, 1.0,
@@ -4709,23 +4794,39 @@ class Dory2MmServer {
                        "fewshot_ttt_ridge must be finite and >= 0.0")) return false;
     if (!parse_bounded("fewshot_ttt_alpha", out.fewshot_ttt_alpha, 0.0, std::nullopt,
                        "fewshot_ttt_alpha must be finite and >= 0.0")) return false;
-    if (const auto* l14_v = root.get("fewshot_ttt_ridge_l14"); l14_v && !l14_v->is_null()) {
-      const auto b = l14_v->as_bool();
-      if (!b) {
+    if (!parse_bool_field("fewshot_ttt_ridge_l14", out.fewshot_ttt_ridge_l14)) return false;
+    if (!parse_bool_field("fewshot_ttt_ridge_l37", out.fewshot_ttt_ridge_l14)) return false;
+    if (!parse_bounded("choice_prior_debias_gamma", out.choice_prior_debias_gamma, 0.0, 2.0,
+                       "choice_prior_debias_gamma must be in [0.0, 2.0]")) return false;
+    if (!parse_bool_field("contender_tournament", out.contender_tournament)) return false;
+    if (!parse_bounded("contender_u_gate", out.contender_u_gate, 0.0, 5.0,
+                       "contender_u_gate must be in [0.0, 5.0]")) return false;
+    if (!parse_bounded("contender_top3_gap", out.contender_top3_gap, 0.0, 10.0,
+                       "contender_top3_gap must be in [0.0, 10.0]")) return false;
+    if (!parse_bounded("contender_duel_beta", out.contender_duel_beta, 0.0, 1.0,
+                       "contender_duel_beta must be in [0.0, 1.0]")) return false;
+    if (!parse_bool_field("wide_fanout_cyclic", out.wide_fanout_cyclic)) return false;
+    if (!parse_bool_field("auto_clause_ledger", out.auto_clause_ledger)) return false;
+    if (!parse_bool_field("worked_example_diff", out.worked_example_diff)) return false;
+    if (const auto* pf = root.get("dory_json_preface"); pf && !pf->is_null()) {
+      if (const auto* b = pf->as_bool()) {
+        out.dory_json_preface =
+            *b ? nano_mm::SandwichAskMode::On : nano_mm::SandwichAskMode::Off;
+      } else if (const auto* s = pf->as_string()) {
+        const std::string low = nano_mm::ascii_lower(nano_mm::trim_ws(*s));
+        if (low == "off") out.dory_json_preface = nano_mm::SandwichAskMode::Off;
+        else if (low == "auto") out.dory_json_preface = nano_mm::SandwichAskMode::Auto;
+        else if (low == "on") out.dory_json_preface = nano_mm::SandwichAskMode::On;
+        else {
+          out_status = 400;
+          out_err = "dory_json_preface must be 'off', 'auto', or 'on'";
+          return false;
+        }
+      } else {
         out_status = 400;
-        out_err = "fewshot_ttt_ridge_l14 must be a boolean";
+        out_err = "dory_json_preface must be 'off', 'auto', 'on', or boolean";
         return false;
       }
-      out.fewshot_ttt_ridge_l14 = *b;
-    }
-    if (const auto* l37_v = root.get("fewshot_ttt_ridge_l37"); l37_v && !l37_v->is_null()) {
-      const auto b = l37_v->as_bool();
-      if (!b) {
-        out_status = 400;
-        out_err = "fewshot_ttt_ridge_l37 must be a boolean";
-        return false;
-      }
-      out.fewshot_ttt_ridge_l14 = *b;
     }
     out_status = 200;
     return true;
@@ -4759,6 +4860,8 @@ class Dory2MmServer {
 
   struct ChoiceRawOut {
     std::vector<double> raw_logits;
+    std::vector<double> z3_raw_logits;
+    double cos_s3_s4{1.0};
     std::vector<float> last_hidden;
     std::vector<float> l37_mean_hidden;
     uint32_t input_tokens{0u};
@@ -4873,7 +4976,8 @@ class Dory2MmServer {
       int& out_status,
       std::string& out_err,
       DecisionPromptFormat prompt_format = DecisionPromptFormat::DoryJson,
-      std::span<const nano_mm::FewShotExample> shots = {}) {
+      std::span<const nano_mm::FewShotExample> shots = {},
+      bool compute_z3_full = false) {
     out = {};
     if (options.empty() || options.size() > 26u) {
       out_status = 400;
@@ -4933,7 +5037,7 @@ class Dory2MmServer {
       for (uint32_t t : seq.masked_token_ids) sreq.prompt_ids.push_back(static_cast<int32_t>(t));
       sreq.option_token_ids = opt_ids;
       sreq.loops = loops;
-      sreq.compute_z3_full = false;
+      sreq.compute_z3_full = compute_z3_full;
       sreq.return_hidden = hcap.capture_last_hidden;
       sreq.capture_l37_mean = hcap.capture_l37_mean;
       sreq.l37_pool_start = hcap.l37_pool_start;
@@ -4958,6 +5062,14 @@ class Dory2MmServer {
         }
         out.raw_logits[i] = static_cast<double>(z);
       }
+      out.cos_s3_s4 = sresp.telemetry.cos_s3_s4;
+      if (sresp.telemetry.has_z3_full &&
+          sresp.telemetry.z3_full_options.size() == options.size()) {
+        out.z3_raw_logits.resize(options.size());
+        for (size_t i = 0u; i < options.size(); ++i) {
+          out.z3_raw_logits[i] = static_cast<double>(sresp.telemetry.z3_full_options[i]);
+        }
+      }
       out.last_hidden = !sresp.telemetry.last_hidden.empty()
                             ? std::move(sresp.telemetry.last_hidden)
                             : std::move(sresp.telemetry.h_final);
@@ -4972,7 +5084,7 @@ class Dory2MmServer {
     kps::keel::dory2::DoryTelemetryResult tel{};
     if (!execute_prefill_with_cache(
             scope, scope_ns, allow_shared_cache, std::nullopt, std::nullopt, {}, {},
-            seq, items, loops, opt_ids, false,
+            seq, items, loops, opt_ids, compute_z3_full,
             /*want_logits=*/!Engine::kSupportsLoopTelemetry, /*want_tel=*/true,
             transport_cancelled, slot, lease, logits, tel, out.cached_tokens,
             out_status, out_err, hcap)) {
@@ -5009,8 +5121,89 @@ class Dory2MmServer {
       }
       out.raw_logits[i] = static_cast<double>(z);
     }
+    out.cos_s3_s4 = tel.cos_s3_s4;
+    if (tel.has_z3_full && tel.z3_full_options.size() == options.size()) {
+      out.z3_raw_logits.resize(options.size());
+      for (size_t i = 0u; i < options.size(); ++i) {
+        out.z3_raw_logits[i] = static_cast<double>(tel.z3_full_options[i]);
+      }
+    }
     out.last_hidden = std::move(tel.last_hidden);
     out.l37_mean_hidden = std::move(tel.l37_mean_hidden);
+    out_status = 200;
+    return true;
+  }
+
+  // Dispatches a wave of option-list permutations concurrently into Dory2ScoreBatcher
+  // (coalescing all 2..4 passes into ONE C=32 score_batch_prompts GPU wave with 9 us prefix
+  // rewind!), falling back to sequential execution on single-slot or multimodal requests.
+  [[nodiscard]] bool eval_choice_wave_batched(
+      const kps::keel::dory2::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      bool keeps_cache,
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::vector<std::pair<std::string, std::string>>>& wave_options,
+      const IngestedMediaState& media,
+      int32_t loops,
+      bool sandwich_ask,
+      const std::function<bool()>& transport_cancelled,
+      DecisionPromptFormat prompt_format,
+      std::span<const nano_mm::FewShotExample> shots,
+      std::vector<ChoiceRawOut>& out_wave,
+      int& out_status,
+      std::string& out_err) {
+    out_wave.clear();
+    if (wave_options.empty()) {
+      out_status = 200;
+      return true;
+    }
+    const size_t n = wave_options.size();
+    out_wave.resize(n);
+    if (score_batcher_ && media.payloads.empty() && n > 1u) {
+      struct ItemRes {
+        bool ok{false};
+        int status{200};
+        std::string err;
+        ChoiceRawOut out;
+      };
+      std::vector<std::future<ItemRes>> futs;
+      futs.reserve(n);
+      for (size_t i = 0u; i < n; ++i) {
+        futs.push_back(std::async(std::launch::async, [&, i]() {
+          ItemRes ir;
+          ir.ok = eval_dory2_choice_once(
+              scope, scope_ns, allow_shared_cache, keeps_cache, state, ask, wave_options[i],
+              media, loops, sandwich_ask, /*capture_last_hidden=*/false,
+              /*capture_l37_mean=*/false, transport_cancelled, ir.out, ir.status, ir.err,
+              prompt_format, shots, /*compute_z3_full=*/false);
+          return ir;
+        }));
+      }
+      bool all_ok = true;
+      for (size_t i = 0u; i < n; ++i) {
+        auto ir = futs[i].get();
+        if (!ir.ok && all_ok) {
+          all_ok = false;
+          out_status = ir.status;
+          out_err = std::move(ir.err);
+        }
+        out_wave[i] = std::move(ir.out);
+      }
+      if (!all_ok) return false;
+      out_status = 200;
+      return true;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+      if (!eval_dory2_choice_once(
+              scope, scope_ns, allow_shared_cache, keeps_cache, state, ask, wave_options[i],
+              media, loops, sandwich_ask, /*capture_last_hidden=*/false,
+              /*capture_l37_mean=*/false, transport_cancelled, out_wave[i], out_status, out_err,
+              prompt_format, shots, /*compute_z3_full=*/false)) {
+        return false;
+      }
+    }
     out_status = 200;
     return true;
   }
@@ -5592,6 +5785,16 @@ class Dory2MmServer {
         double perm_agree_rate = 1.0;
         bool rev_avg_applied = false;
         bool fewshot_debias_applied = false;
+        bool auto_ledger_applied = false;
+        bool dory_json_preface_applied = false;
+        bool choice_prior_debias_applied = false;
+        bool wide_fanout_cyclic_applied = false;
+        bool contender_duel_applied = false;
+        size_t contender_count = 0u;
+        bool tourney_diag_present = false;
+        double tourney_soft_nll = 0.0;
+        bool tourney_z3_z4_flip = false;
+        bool tourney_loop_stalled = false;
         TttSupportBranch ttt_branch;
         double reported_t = t_eff;
 
@@ -5692,11 +5895,62 @@ class Dory2MmServer {
           } else {
             (void)nano_mm::hoist_fewshot_examples_v3(eff_state, eff_ask);
           }
+
+          // Rank 2 + Rank 3: 100% label-free, domain-agnostic AutoClauseLedger +
+          // Howard Hinnant civil-date spans + WorkedExampleDiff (strictly bitwise no-op
+          // when disabled or when no quantitative/date/boolean/diff facts match).
+          if (req_w2.auto_clause_ledger || req_w2.worked_example_diff) {
+            std::vector<std::string> ex_states;
+            if (req_w2.worked_example_diff && fs_split.found) {
+              ex_states.reserve(fs_split.examples.size());
+              for (const auto& ex : fs_split.examples) ex_states.push_back(ex.state);
+            }
+            const std::string_view ledger_state =
+                fs_split.found ? std::string_view(fs_split.target_state)
+                               : std::string_view(eff_state);
+            const std::string_view ledger_ask =
+                fs_split.found ? std::string_view(fs_split.bare_ask)
+                               : std::string_view(eff_ask);
+            dory2_det::AutoLedgerOptions lopts{};
+            lopts.include_clause_ledger = req_w2.auto_clause_ledger;
+            lopts.include_worked_example_diff = req_w2.worked_example_diff;
+            const auto ledger = dory2_det::build_zero_token_factual_ledger(
+                ledger_state, ledger_ask, pairs, ex_states, lopts);
+            if (ledger.applied && !ledger.rendered_appendix.empty()) {
+              eff_state.append(ledger.rendered_appendix);
+              if (fs_split.found) {
+                fs_split.target_state.append(ledger.rendered_appendix);
+              }
+              auto_ledger_applied = true;
+            }
+          }
+
+          // Rank 4: Optional pre-state causal focus header for DoryJson wide-fanout / long states.
+          if (req_prompt_format == DecisionPromptFormat::DoryJson &&
+              req_w2.dory_json_preface != nano_mm::SandwichAskMode::Off) {
+            const bool fire_preface =
+                (req_w2.dory_json_preface == nano_mm::SandwichAskMode::On) ||
+                (req_w2.dory_json_preface == nano_mm::SandwichAskMode::Auto &&
+                 (pairs.size() >= 6u || eff_state.size() > 900u));
+            if (fire_preface) {
+              const std::string hdr = dory2_det::build_pre_state_focus_header(eff_ask, pairs);
+              if (!hdr.empty()) {
+                eff_state.insert(0u, hdr);
+                dory_json_preface_applied = true;
+              }
+            }
+          }
+
           const bool eff_sandwich = nano_mm::should_sandwich_ask(
               cfg_.sandwich_ask, req_sandwich_ask, eff_state, has_media);
           eff_perms = nano_mm::resolve_effective_choice_perms(req_choice_perms, keys.size());
 
           if (eff_perms <= 1u) {
+            const bool tourney_active =
+                keys.size() >= 2u &&
+                (req_w2.contender_tournament || req_w2.duel_top2_margin > 0.0 ||
+                 (req_w2.wide_fanout_cyclic && keys.size() >= 6u));
+            const bool want_z3 = tourney_active && (loops >= 2);
             ChoiceRawOut c_out;
             int c_st = 200;
             std::string c_err;
@@ -5704,7 +5958,8 @@ class Dory2MmServer {
                                         eff_state, eff_ask, pairs, media, loops, eff_sandwich,
                                         /*capture_last_hidden=*/legacy_route,
                                         /*capture_l37_mean=*/false, http_req.transport_cancelled,
-                                        c_out, c_st, c_err, req_prompt_format, fs_shots)) {
+                                        c_out, c_st, c_err, req_prompt_format, fs_shots,
+                                        want_z3)) {
               if (c_st == 503) return busy_result();
               return error_result(c_st, c_err,
                                   c_st == 499 ? "request_cancelled" : "engine_error");
@@ -5713,26 +5968,67 @@ class Dory2MmServer {
             total_media_tokens = std::max(total_media_tokens, c_out.media_tokens);
             total_cached_tokens += c_out.cached_tokens;
 
-            auto build_fs_logits = [&](const std::vector<double>& raw_l) {
-              std::vector<double> z_vec(keys.size(), 0.0);
+            auto build_raw_with_legacy = [&](const std::vector<double>& raw_l) {
+              std::vector<double> r_vec(keys.size(), 0.0);
               for (size_t i = 0u; i < keys.size(); ++i) {
-                double z = raw_l[i] / t_eff;
+                double r = raw_l[i];
                 if (legacy_route) {
                   if (const auto bonus = route_profile_.score_entry_legacy(
                           route_profile_.resolve_option_legacy(keys[i]), c_out.last_hidden)) {
-                    z += *bonus / t_eff;
+                    r += *bonus;
                   }
                 }
-                z_vec[i] = z;
+                r_vec[i] = r;
               }
-              return z_vec;
+              return r_vec;
+            };
+            auto build_fs_logits = [&](const std::vector<double>& raw_l) {
+              auto r_vec = build_raw_with_legacy(raw_l);
+              for (double& v : r_vec) v /= t_eff;
+              return r_vec;
             };
 
-            std::vector<double> logits = build_fs_logits(c_out.raw_logits);
+            dory2_tourney::ZeroTokenTourneyConfig tcfg{};
+            tcfg.escalate_soft_nll = req_w2.contender_u_gate;
+            tcfg.top3_gap_margin = req_w2.contender_top3_gap;
+            tcfg.prior_debias_gamma = req_w2.choice_prior_debias_gamma;
+            tcfg.duel_fusion_beta = req_w2.contender_duel_beta;
 
-            // Optional few-shot prior debiasing (when TTT ZS-fuse is off).
+            // Rank 1: Universal cached `[N/A]` null-state prior debias (applies to BOTH
+            // zero-shot and few-shot calls, amortized 1 call per unique rubric in prior_lru_map_).
+            std::vector<double> z_null_prior;
+            if (req_w2.choice_prior_debias_gamma > 0.0) {
+              int pr_st = 200;
+              std::string pr_err;
+              const std::string_view prior_ask =
+                  (req_prompt_format == DecisionPromptFormat::DoryJson && fs_split.found)
+                      ? std::string_view(fs_split.bare_ask)
+                      : std::string_view(ask);
+              if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, keeps, prior_ask,
+                                             pairs, loops, eff_sandwich,
+                                             http_req.transport_cancelled, z_null_prior, pr_st,
+                                             pr_err, req_prompt_format)) {
+                if (pr_st == 503) return busy_result();
+                return error_result(pr_st, pr_err,
+                                    pr_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              choice_prior_debias_applied = true;
+            }
+
+            std::vector<double> logits;
+            if (choice_prior_debias_applied || tourney_active) {
+              const auto z4_eff_raw = build_raw_with_legacy(c_out.raw_logits);
+              logits = dory2_tourney::calibrate_pass1_logits(
+                  z4_eff_raw, c_out.z3_raw_logits, z_null_prior, c_out.cos_s3_s4, t_eff, tcfg);
+            } else {
+              logits = build_fs_logits(c_out.raw_logits);
+            }
+
+            // Legacy few-shot prior debiasing (when universal choice_prior_debias_gamma &
+            // TTT ZS-fuse are off).
             std::vector<double> log_p_prior;
-            if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
+            if (!choice_prior_debias_applied && req_w2.fewshot_debias_gamma > 0.0 &&
+                req_w2.fewshot_zs_fuse == 0.0 &&
                 (orig_has_fewshot_markers || fs_split.found)) {
               std::vector<double> z_prior;
               int pr_st = 200;
@@ -5783,9 +6079,154 @@ class Dory2MmServer {
 
             probs = nano_mm::softmax_f64(logits);
 
+            // Rank 1 + Rank 4: Trajectory CA Zero-Token Escalation Gate -> Batched
+            // Quarter-Turn Cyclic Wave (K >= 6) & Focused Top-2/Top-3 Contender Duel
+            // packed into ONE C=32 score_batch_prompts wave from the 9 us GPU snapshot!
+            if (tourney_active) {
+              std::vector<size_t> req_shot_indices;
+              if (!fs_shots.empty()) {
+                for (const auto& shot : fs_shots) {
+                  const int idx = nano_mm::match_option_key(shot.label, keys);
+                  if (idx >= 0 && static_cast<size_t>(idx) < keys.size()) {
+                    req_shot_indices.push_back(static_cast<size_t>(idx));
+                  }
+                }
+              }
+              auto cal_lp = dory2_tourney::log_softmax_vec(logits);
+              auto plan = dory2_tourney::plan_zero_token_tournament(
+                  cal_lp, c_out.raw_logits, c_out.z3_raw_logits, c_out.cos_s3_s4,
+                  req_shot_indices, tcfg);
+              tourney_diag_present = true;
+              tourney_soft_nll = plan.soft_nll;
+              tourney_z3_z4_flip = plan.z3_z4_flip;
+              tourney_loop_stalled = plan.loop_stalled;
+
+              const bool margin_triggered =
+                  (req_w2.duel_top2_margin > 0.0) &&
+                  (nano_mm::top1_top2_gap(probs) < req_w2.duel_top2_margin);
+              if (!req_w2.contender_tournament && !req_w2.wide_fanout_cyclic) {
+                if (margin_triggered && !plan.should_escalate) {
+                  auto tcfg_m = tcfg;
+                  tcfg_m.escalate_soft_nll = 0.0;
+                  plan = dory2_tourney::plan_zero_token_tournament(
+                      cal_lp, c_out.raw_logits, c_out.z3_raw_logits, c_out.cos_s3_s4,
+                      req_shot_indices, tcfg_m);
+                } else if (!margin_triggered) {
+                  plan.should_escalate = false;
+                }
+              } else if (margin_triggered && !plan.should_escalate) {
+                auto tcfg_m = tcfg;
+                tcfg_m.escalate_soft_nll = 0.0;
+                plan = dory2_tourney::plan_zero_token_tournament(
+                    cal_lp, c_out.raw_logits, c_out.z3_raw_logits, c_out.cos_s3_s4,
+                    req_shot_indices, tcfg_m);
+              }
+
+              if (plan.should_escalate) {
+                // Wave A (Track D): P=4 Quarter-Turn Cyclic Wave on wide-fanout K >= 6.
+                if (req_w2.wide_fanout_cyclic && plan.run_quarter_cyclic_wave &&
+                    !plan.cyclic_shifts.empty()) {
+                  std::vector<std::vector<std::pair<std::string, std::string>>> cyc_wave;
+                  cyc_wave.reserve(plan.cyclic_shifts.size());
+                  for (size_t sh : plan.cyclic_shifts) {
+                    cyc_wave.push_back(nano_mm::rotate_options_cyclic(pairs, sh));
+                  }
+                  std::vector<ChoiceRawOut> cyc_out;
+                  int cyc_st = 200;
+                  std::string cyc_err;
+                  if (!eval_choice_wave_batched(
+                          scope, scope_ns, allow_shared_cache, keeps, eff_state, eff_ask,
+                          cyc_wave, media, loops, eff_sandwich, http_req.transport_cancelled,
+                          req_prompt_format, fs_shots, cyc_out, cyc_st, cyc_err)) {
+                    if (cyc_st == 503) return busy_result();
+                    return error_result(cyc_st, cyc_err,
+                                        cyc_st == 499 ? "request_cancelled" : "engine_error");
+                  }
+                  const auto z4_pass1_raw = build_raw_with_legacy(c_out.raw_logits);
+                  std::vector<double> pass1_scaled(keys.size(), 0.0);
+                  for (size_t j = 0u; j < keys.size(); ++j) pass1_scaled[j] = z4_pass1_raw[j] / t_eff;
+                  std::vector<double> acc_lp = dory2_tourney::log_softmax_vec(pass1_scaled);
+                  for (size_t ci = 0u; ci < cyc_out.size(); ++ci) {
+                    max_input_tokens = std::max(max_input_tokens, cyc_out[ci].input_tokens);
+                    total_media_tokens = std::max(total_media_tokens, cyc_out[ci].media_tokens);
+                    total_cached_tokens += cyc_out[ci].cached_tokens;
+                    std::vector<double> rot_s(keys.size(), 0.0);
+                    for (size_t j = 0u; j < keys.size(); ++j) {
+                      rot_s[j] = cyc_out[ci].raw_logits[j] / t_eff;
+                    }
+                    const auto unrot_lp = nano_mm::unrotate_vector_cyclic(
+                        dory2_tourney::log_softmax_vec(rot_s), plan.cyclic_shifts[ci]);
+                    for (size_t j = 0u; j < keys.size(); ++j) acc_lp[j] += unrot_lp[j];
+                  }
+                  const double denom = static_cast<double>(1u + cyc_out.size());
+                  for (double& v : acc_lp) v /= denom;
+                  cal_lp = dory2_tourney::log_softmax_vec(acc_lp);
+                  if (ttt_branch.applied && ttt_branch.z_branch.size() == keys.size()) {
+                    const auto z_cyc = nano_mm::center_f64(cal_lp);
+                    const auto z_ttt = nano_mm::center_f64(ttt_branch.z_branch);
+                    for (size_t j = 0u; j < keys.size(); ++j) {
+                      cal_lp[j] = (1.0 - req_w2.fewshot_zs_fuse) * z_cyc[j] +
+                                  req_w2.fewshot_zs_fuse * z_ttt[j];
+                    }
+                    cal_lp = dory2_tourney::log_softmax_vec(cal_lp);
+                  }
+                  probs = dory2_tourney::softmax_vec(cal_lp);
+                  wide_fanout_cyclic_applied = true;
+
+                  // Re-plan contender subset on the debiased cyclic posterior!
+                  plan = dory2_tourney::plan_zero_token_tournament(
+                      cal_lp, {}, {}, 0.0, req_shot_indices, tcfg);
+                  tourney_soft_nll = plan.soft_nll;
+                }
+
+                // Wave B (Tracks A-D): Focused Top-2 / Top-3 Contender Duel packed in 1 wave.
+                const bool run_duel =
+                    plan.duel_permutations.size() >= 2u &&
+                    (wide_fanout_cyclic_applied
+                         ? (req_w2.contender_tournament || req_w2.duel_top2_margin > 0.0 ||
+                            plan.soft_nll >= tcfg.post_cyclic_duel_nll)
+                         : (req_w2.contender_tournament || req_w2.duel_top2_margin > 0.0));
+                if (run_duel) {
+                  std::vector<std::vector<std::pair<std::string, std::string>>> duel_wave;
+                  duel_wave.reserve(plan.duel_permutations.size());
+                  for (const auto& perm : plan.duel_permutations) {
+                    std::vector<std::pair<std::string, std::string>> sub_opts;
+                    sub_opts.reserve(perm.size());
+                    for (size_t idx : perm) sub_opts.push_back(pairs[idx]);
+                    duel_wave.push_back(std::move(sub_opts));
+                  }
+                  std::vector<ChoiceRawOut> duel_out;
+                  int duel_st = 200;
+                  std::string duel_err;
+                  if (!eval_choice_wave_batched(
+                          scope, scope_ns, allow_shared_cache, keeps, eff_state, eff_ask,
+                          duel_wave, media, loops, eff_sandwich, http_req.transport_cancelled,
+                          req_prompt_format, fs_shots, duel_out, duel_st, duel_err)) {
+                    if (duel_st == 503) return busy_result();
+                    return error_result(duel_st, duel_err,
+                                        duel_st == 499 ? "request_cancelled" : "engine_error");
+                  }
+                  std::vector<std::vector<double>> duel_raw_logits;
+                  duel_raw_logits.reserve(duel_out.size());
+                  for (const auto& d_item : duel_out) {
+                    max_input_tokens = std::max(max_input_tokens, d_item.input_tokens);
+                    total_media_tokens = std::max(total_media_tokens, d_item.media_tokens);
+                    total_cached_tokens += d_item.cached_tokens;
+                    duel_raw_logits.push_back(d_item.raw_logits);
+                  }
+                  probs = dory2_tourney::fuse_contender_duel_posterior(
+                      cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
+                      tcfg.duel_fusion_beta);
+                  contender_duel_applied = true;
+                  contender_count = plan.contender_indices.size();
+                }
+              }
+            }
+
             // Lazy option-order reversal: strictly fire ONLY when margin(z_base) < choice_rev_margin
-            // so median latency stays ONE zero-token forward pass!
-            if (keys.size() >= 2u && req_w2.choice_rev_margin > 0.0 &&
+            // and neither contender duel nor wide-fanout cyclic already ran!
+            if (!contender_duel_applied && !wide_fanout_cyclic_applied &&
+                keys.size() >= 2u && req_w2.choice_rev_margin > 0.0 &&
                 nano_mm::top1_top2_gap(probs) < req_w2.choice_rev_margin) {
               std::vector<std::pair<std::string, std::string>> rev_opts(
                   pairs.rbegin(), pairs.rend());
@@ -5807,7 +6248,13 @@ class Dory2MmServer {
               for (size_t i = 0u; i < k; ++i) {
                 raw_comb[i] = 0.5 * (c_out.raw_logits[i] + rev_out.raw_logits[k - 1u - i]);
               }
-              logits = build_fs_logits(raw_comb);
+              if (choice_prior_debias_applied) {
+                const auto z4_comb_raw = build_raw_with_legacy(raw_comb);
+                logits = dory2_tourney::calibrate_pass1_logits(
+                    z4_comb_raw, {}, z_null_prior, 0.0, t_eff, tcfg);
+              } else {
+                logits = build_fs_logits(raw_comb);
+              }
               if (fewshot_debias_applied) {
                 for (size_t i = 0u; i < logits.size() && i < log_p_prior.size(); ++i) {
                   logits[i] -= req_w2.fewshot_debias_gamma * log_p_prior[i];
@@ -5832,8 +6279,31 @@ class Dory2MmServer {
             // Cyclic option-permutation readout (choice_perms = 0 or 2..10).
             const auto shifts = nano_mm::build_cyclic_perm_shifts(keys.size(), eff_perms);
             std::vector<double> log_p_prior;
-            if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
-                (orig_has_fewshot_markers || fs_split.found)) {
+            double eff_prior_gamma = 0.0;
+            if (req_w2.choice_prior_debias_gamma > 0.0) {
+              std::vector<double> z_prior;
+              int pr_st = 200;
+              std::string pr_err;
+              const std::string_view prior_ask =
+                  (req_prompt_format == DecisionPromptFormat::DoryJson && fs_split.found)
+                      ? std::string_view(fs_split.bare_ask)
+                      : std::string_view(ask);
+              if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, keeps, prior_ask,
+                                             pairs, loops, eff_sandwich,
+                                             http_req.transport_cancelled, z_prior, pr_st,
+                                             pr_err, req_prompt_format)) {
+                if (pr_st == 503) return busy_result();
+                return error_result(pr_st, pr_err,
+                                    pr_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              std::vector<double> z_prior_scaled(z_prior.size(), 0.0);
+              for (size_t i = 0u; i < z_prior.size(); ++i) z_prior_scaled[i] = z_prior[i] / t_eff;
+              log_p_prior =
+                  dory2_tourney::mean_center(dory2_tourney::log_softmax_vec(z_prior_scaled));
+              eff_prior_gamma = req_w2.choice_prior_debias_gamma;
+              choice_prior_debias_applied = true;
+            } else if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
+                       (orig_has_fewshot_markers || fs_split.found)) {
               std::vector<double> z_prior;
               int pr_st = 200;
               std::string pr_err;
@@ -5852,6 +6322,7 @@ class Dory2MmServer {
               std::vector<double> z_prior_scaled(z_prior.size(), 0.0);
               for (size_t i = 0u; i < z_prior.size(); ++i) z_prior_scaled[i] = z_prior[i] / t_eff;
               log_p_prior = nano_mm::log_softmax_f64(z_prior_scaled);
+              eff_prior_gamma = req_w2.fewshot_debias_gamma;
               fewshot_debias_applied = true;
             }
             if (req_w2.fewshot_zs_fuse > 0.0 && fs_split.found) {
@@ -5897,8 +6368,9 @@ class Dory2MmServer {
                     z += *bonus / t_eff;
                   }
                 }
-                if (fewshot_debias_applied && orig_idx < log_p_prior.size()) {
-                  z -= req_w2.fewshot_debias_gamma * log_p_prior[orig_idx];
+                if ((choice_prior_debias_applied || fewshot_debias_applied) &&
+                    orig_idx < log_p_prior.size()) {
+                  z -= eff_prior_gamma * log_p_prior[orig_idx];
                 }
                 rot_logits[j] = z;
               }
@@ -5939,6 +6411,30 @@ class Dory2MmServer {
           answers_json += ",\"perm_js_div\":" + nano_mm::json_double(perm_js_div) +
                           ",\"perm_agree_rate\":" + nano_mm::json_double(perm_agree_rate) +
                           ",\"choice_perms\":" + std::to_string(eff_perms);
+        }
+        if (auto_ledger_applied) {
+          answers_json += ",\"auto_ledger_applied\":true";
+        }
+        if (dory_json_preface_applied) {
+          answers_json += ",\"dory_json_preface_applied\":true";
+        }
+        if (choice_prior_debias_applied) {
+          answers_json += ",\"choice_prior_debias_applied\":true";
+        }
+        if (wide_fanout_cyclic_applied) {
+          answers_json += ",\"wide_fanout_cyclic_applied\":true";
+        }
+        if (contender_duel_applied) {
+          answers_json += ",\"contender_duel_applied\":true"
+                          ",\"contender_count\":" + std::to_string(contender_count);
+        }
+        if (tourney_diag_present) {
+          answers_json += ",\"tourney_soft_nll\":" +
+                          nano_mm::json_double(nano_mm::round6(tourney_soft_nll)) +
+                          ",\"tourney_z3_z4_flip\":" +
+                          std::string(tourney_z3_z4_flip ? "true" : "false") +
+                          ",\"tourney_loop_stalled\":" +
+                          std::string(tourney_loop_stalled ? "true" : "false");
         }
         if (rev_avg_applied) {
           answers_json += ",\"choice_rev_applied\":true";

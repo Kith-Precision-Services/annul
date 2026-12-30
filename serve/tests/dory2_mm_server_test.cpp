@@ -1753,10 +1753,71 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(j_sys1.get("answers")->get("sev")->get_str("choice").has_value());
   }
 
-  // 7. Fail-closed validation on out-of-range v3 decision dials & prompt_format.
+  // 7. Fail-closed validation on out-of-range v3/v4 decision dials & prompt_format.
   {
+    const auto rh_v4 = http_get(fx.port, "/health");
+    assert(rh_v4.status == 200);
+    JsonValue jh_v4;
+    assert(parse_json(rh_v4.body, jh_v4, err));
+    assert(jh_v4.get("choice_prior_debias_gamma") != nullptr);
+    assert(jh_v4.get("contender_tournament") != nullptr);
+    assert(jh_v4.get("contender_u_gate") != nullptr);
+    assert(jh_v4.get("contender_top3_gap") != nullptr);
+    assert(jh_v4.get("contender_duel_beta") != nullptr);
+    assert(jh_v4.get("wide_fanout_cyclic") != nullptr);
+    assert(jh_v4.get("auto_clause_ledger") != nullptr);
+    assert(jh_v4.get("worked_example_diff") != nullptr);
+    assert(jh_v4.get_str("dory_json_preface") == "off");
+
+    // End-to-end zero-token 4-track determinist + universal prior + contender duel wave.
+    const auto r_det = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"rt: 2ms","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
+            "auto_clause_ledger":true,"worked_example_diff":true,
+            "dory_json_preface":"on","choice_prior_debias_gamma":0.35,
+            "contender_tournament":true,"contender_u_gate":0.0,
+            "questions":{"q":{"type":"choice","ask":"P",
+              "criteria":{"a":"rt >= 1ms","b":"rt < 1ms"}}}})");
+    assert(r_det.status == 200);
+    JsonValue j_det;
+    assert(parse_json(r_det.body, j_det, err));
+    assert(j_det.get("usage")->get_i64("output_tokens") == 0);
+    const auto* q_det = j_det.get("answers")->get("q");
+    assert(q_det && q_det->get_str("choice").has_value());
+    assert(q_det->get_bool("auto_ledger_applied") == true);
+    assert(q_det->get_bool("dory_json_preface_applied") == true);
+    assert(q_det->get_bool("choice_prior_debias_applied") == true);
+    assert(q_det->get_bool("contender_duel_applied") == true);
+    assert(q_det->get_i64("contender_count") == 2);
+    assert(q_det->get("tourney_soft_nll") != nullptr);
+
+    // Wide-fanout K=6 quarter-turn cyclic wave (zero generated tokens).
+    const auto r_wf = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"s","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
+            "wide_fanout_cyclic":true,"contender_u_gate":0.0,
+            "questions":{"q":{"type":"choice","ask":"K",
+              "criteria":["1","2","3","4","5","6"]}}})");
+    assert(r_wf.status == 200);
+    JsonValue j_wf;
+    assert(parse_json(r_wf.body, j_wf, err));
+    assert(j_wf.get("usage")->get_i64("output_tokens") == 0);
+    assert(j_wf.get("answers")->get("q")->get_bool("wide_fanout_cyclic_applied") == true);
+
     assert(http_post(fx.port, "/v1/decide",
                      R"({"state":"s","prompt_format":"bogus","questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","choice_prior_debias_gamma":3.0,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","contender_u_gate":-0.1,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","contender_duel_beta":1.5,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","dory_json_preface":"bogus","questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
     // Per-request nano-plain override succeeds (200).
     assert(http_post(fx.port, "/v1/decide",
