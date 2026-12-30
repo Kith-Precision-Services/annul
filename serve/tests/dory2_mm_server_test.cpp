@@ -1791,13 +1791,13 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(q_det->get_i64("contender_count") == 2);
     assert(q_det->get("tourney_soft_nll") != nullptr);
 
-    // Wide-fanout K=6 quarter-turn cyclic wave (zero generated tokens).
+    // Wide-fanout K=5 5-irrational Weyl-Klein quartet (zero generated tokens).
     const auto r_wf = http_post(
         fx.port, "/v1/decide",
         R"({"state":"s","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
             "wide_fanout_cyclic":true,"contender_u_gate":0.0,
             "questions":{"q":{"type":"choice","ask":"K",
-              "criteria":["1","2","3","4","5","6"]}}})");
+              "criteria":["1","2","3","4","5"]}}})");
     assert(r_wf.status == 200);
     JsonValue j_wf;
     assert(parse_json(r_wf.body, j_wf, err));

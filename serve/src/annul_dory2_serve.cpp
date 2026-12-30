@@ -210,7 +210,7 @@ void print_usage(const char* argv0) {
       << "  --contender-u-gate <f64>        Contender tournament soft_nll escalation gate [0.0, 5.0] (default: 0.14)\n"
       << "  --contender-top3-gap <f64>      Include Rank #3 in duel when z2-z3 < gap [0.0, 10.0] (default: 0.85)\n"
       << "  --contender-duel-beta <f64>     Focused contender duel fusion weight [0.0, 1.0] (default: 0.72)\n"
-      << "  --wide-fanout-cyclic            Enable K>=6 P=4 quarter-turn cyclic wave -> Top-3 duel\n"
+      << "  --wide-fanout-cyclic            Enable K>=5 5-irrational Weyl-Klein quartet -> Latin duel\n"
       << "  --auto-clause-ledger            Enable label-free AutoClauseLedger + exact civil-date span math\n"
       << "  --worked-example-diff           Enable schema-agnostic WorkedExampleDiff (1-shot delta)\n"
       << "  --auto-factual-ledger <off|on>  Enable/disable both --auto-clause-ledger and --worked-example-diff\n"

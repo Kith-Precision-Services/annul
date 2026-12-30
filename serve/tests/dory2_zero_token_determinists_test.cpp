@@ -137,7 +137,15 @@ void test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel() {
   assert(plan.run_quarter_cyclic_wave);
   assert(plan.cyclic_shifts.size() == 3u);
   assert(plan.contender_indices.size() == 3u);
-  assert(plan.duel_permutations.size() == 4u);  // 3 cyclic + 1 reverse = 4 slots in 1 C=32 batch!
+  assert(plan.wide_permutations.size() == 3u);  // 3 extra 5-Irrational Weyl-Klein passes (+ Pass 1 = 4)
+  assert(plan.duel_permutations.size() == 3u);  // 3x3 exact Equal-Exposure Latin cycle (0.0 slot-'A' skew!)
+
+  // Verify #72008: 5-shot required_shot_indices on K=5 rollout_gate NEVER bloats M past 3!
+  const std::vector<double> cal_k5 = {1.4, 1.3, 0.2, -0.5, -1.1};
+  const std::vector<size_t> five_shots = {0, 1, 2, 3, 4};
+  const auto plan_k5 = plan_zero_token_tournament(cal_k5, cal_k5, {}, 0.496, five_shots, cfg, 0.900);
+  assert(plan_k5.run_quarter_cyclic_wave && plan_k5.wide_permutations.size() == 3u);
+  assert(plan_k5.contender_indices.size() == 2u && plan_k5.duel_permutations.size() == 2u);
 
   // Verify pre-state focus header lists all 10 candidate keys cleanly for GDP conditioning
   std::vector<std::pair<std::string, std::string>> opts10;
