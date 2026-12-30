@@ -2474,6 +2474,8 @@ class Dory2ZeEngine {
            req("k_dory2_kv_append_fp16", k_kv_append_fp16_) &&
            req("k_dory2_kv_append_fp16_batched", k_kv_append_fp16_batched_) &&
            req("k_dory2_gqa_attn", k_gqa_attn_) &&
+           req("k_dory2_gqa_decode_fast", k_gqa_decode_fast_) &&
+           req("k_dory2_gqa_prefill_fa2", k_gqa_prefill_fa2_) &&
            req("k_dory2_gqa_attn_batched", k_gqa_attn_batched_) &&
            req("k_dory2_seam_entry", k_seam_entry_) &&
            req("k_dory2_state_update_exit", k_state_update_exit_) &&
@@ -3654,7 +3656,7 @@ class Dory2ZeEngine {
                             ZePtr{d_a_raw_.va()}, ZePtr{d_b_raw_.va()},
                             ZePtr{lw.a_log.va()}, ZePtr{lw.dt_bias.va()},
                             ZePtr{d_decay_.va()}, ZePtr{d_beta_.va()}, T) ||
-            !enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+            !enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 32u, 1u, 1u, err,
                             ZePtr{d_q_norm_.va()}, ZePtr{d_k_norm_.va()}, ZePtr{d_conv_out_.va()},
                             ZePtr{d_decay_.va()}, ZePtr{d_beta_.va()},
                             ZePtr{s_va}, ZePtr{d_readout_.va()}, T, ch) ||
@@ -3685,10 +3687,10 @@ class Dory2ZeEngine {
 
       if (!enqueue_kernel(k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
                           ZePtr{d_k_attn_.va()}, ZePtr{d_v_attn_.va()},
-                          ZePtr{kc_va}, ZePtr{vc_va}, T, pos, kvd) ||
-          !enqueue_kernel(k_gqa_attn_, 24u, T, 1u, 128u, 1u, 1u, err,
-                          ZePtr{d_q_attn_.va()}, ZePtr{kc_va}, ZePtr{vc_va},
-                          ZePtr{d_attn_out_.va()}, T, pos)) {
+                          ZePtr{kc_va}, ZePtr{vc_va}, T, pos, kvd)) {
+        return false;
+      }
+      if (!launch_gqa_single_slot(d_q_attn_.va(), kc_va, vc_va, d_attn_out_.va(), T, pos, err)) {
         return false;
       }
       if (hessians) {
@@ -4115,7 +4117,7 @@ class Dory2ZeEngine {
           const uint64_t dc_va = d_decay_.va() + static_cast<size_t>(ps.tok_off) * 96u * sizeof(float);
           const uint64_t bt_va = d_beta_.va() + static_cast<size_t>(ps.tok_off) * 288u * sizeof(float);
           const uint64_t ro_va = d_readout_.va() + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
-          if (!enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+          if (!enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 32u, 1u, 1u, err,
                               ZePtr{qn_va}, ZePtr{kn_va}, ZePtr{vc_va},
                               ZePtr{dc_va}, ZePtr{bt_va}, ZePtr{s_va}, ZePtr{ro_va},
                               ps.tok_len, ch)) {
@@ -4170,9 +4172,7 @@ class Dory2ZeEngine {
                               256u, 1u, 1u, err,
                               ZePtr{k_va}, ZePtr{v_va}, ZePtr{kc_va}, ZePtr{vc_va},
                               ps.tok_len, ps.start_pos, kvd) ||
-              !enqueue_kernel(k_gqa_attn_, 24u, ps.tok_len, 1u, 128u, 1u, 1u, err,
-                              ZePtr{q_va}, ZePtr{kc_va}, ZePtr{vc_va}, ZePtr{ao_va},
-                              ps.tok_len, ps.start_pos)) {
+              !launch_gqa_single_slot(q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos, err)) {
             return false;
           }
         }
@@ -4515,7 +4515,20 @@ class Dory2ZeEngine {
   const catalyst_ze::ZeKernelInfo* k_gdp_step_m1_fused_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_kv_append_fp16_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_kv_append_fp16_batched_ = nullptr;
+  [[nodiscard]] bool launch_gqa_single_slot(
+      uint64_t q_va, uint64_t kc_va, uint64_t vc_va, uint64_t ao_va,
+      uint32_t T, uint32_t pos, std::string& err) {
+    if (T >= 16u) {
+      return enqueue_kernel(k_gqa_prefill_fa2_, 8u, (T + 7u) / 8u, 1u, 192u, 1u, 1u, err,
+                            ZePtr{q_va}, ZePtr{kc_va}, ZePtr{vc_va}, ZePtr{ao_va}, T, pos);
+    }
+    return enqueue_kernel(k_gqa_decode_fast_, 24u, T, 1u, 128u, 1u, 1u, err,
+                          ZePtr{q_va}, ZePtr{kc_va}, ZePtr{vc_va}, ZePtr{ao_va}, T, pos);
+  }
+
   const catalyst_ze::ZeKernelInfo* k_gqa_attn_ = nullptr;
+  const catalyst_ze::ZeKernelInfo* k_gqa_decode_fast_ = nullptr;
+  const catalyst_ze::ZeKernelInfo* k_gqa_prefill_fa2_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_gqa_attn_batched_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_seam_entry_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_state_update_exit_ = nullptr;
