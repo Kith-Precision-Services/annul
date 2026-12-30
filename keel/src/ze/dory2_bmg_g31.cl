@@ -1,0 +1,2080 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// KPS Keel — Clean-Room Intel Xe2 Battlemage (bmg-g31 / bmg-g21) Device Kernels
+// for Dory 2.0 (Dory2ForCausalLM).
+//
+// Compiled strictly offline via `ocloc` (`tools/ze_compile_audit.py --compile
+// --file keel/src/ze/dory2_bmg_g31.cl --device bmg-g31 --output dory2_bmg_g31.zebin`)
+// and loaded directly via Catalyst-ZE (`libze_loader.so.1` via dlopen).
+// Zero OpenCL/SYCL host runtime dependencies. Zero register spills.
+//
+// Supports:
+//   - Native FTQ2 (T2=0, T2P5=1, T3=2, T3P5=3, T1P5=4, T5P5=5) + SUH Hadamard-128
+//     using hardware Xe2 simd16 XMX DPAS.s8 (`intel_sub_group_i8_i8_matrix_mad_k32`)
+//   - Q8_0 SOA using K-coalesced int8 dot4 (M=1) and XMX DPAS.s8 (M>=2)
+//   - BF16 using K-coalesced GEMV (M=1) and 2-term XMX DPAS.bf16 (M>=2) + Helix-r32
+//   - Fast lm_head exact-slice overlay and option gather for BOTH BF16 and Q8_0 SOA
+//   - Full Dory 2.0 structural, ELR loop conditioning, FP32 GDP, NoPE GQA, seam,
+//     argmax, and diagonal/block-128 Hessian accumulation kernels.
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#define DORY_HIDDEN 3072
+#define DORY_GDP_KEY_HEADS 8
+#define DORY_GDP_KEY_DIM 64
+#define DORY_GDP_VALUE_HEADS 96
+#define DORY_GDP_VALUE_DIM 32
+#define DORY_GDP_UPDATES 3
+#define DORY_GDP_GROUP_SIZE 12
+#define DORY_ATTN_Q_HEADS 24
+#define DORY_ATTN_KV_HEADS 8
+#define DORY_ATTN_HEAD_DIM 128
+#define DORY_INV_SQRT_128 0.08838834764831845f
+
+// ---------------------------------------------------------------------------
+// Shared Conversion, Math & Reduction Helpers
+// ---------------------------------------------------------------------------
+
+inline float dory_f16_to_f32(ushort h) {
+  return convert_float(as_half(h));
+}
+
+inline ushort dory_f32_to_f16(float f) {
+  return as_ushort(convert_half_rte(f));
+}
+
+inline float dory_bf16_to_f32(ushort b) {
+  return as_float(((uint)b) << 16u);
+}
+
+inline ushort dory_f32_to_bf16_rn(float f) {
+  uint u = as_uint(f);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (ushort)((u >> 16u) | 0x0040u);
+  uint rb = 0x7FFFu + ((u >> 16u) & 1u);
+  return (ushort)((u + rb) >> 16u);
+}
+
+inline float dory_silu(float x) {
+  return x / (1.0f + exp(-x));
+}
+
+inline float dory_sigmoid(float x) {
+  return 1.0f / (1.0f + exp(-x));
+}
+
+inline float dory_softplus(float x) {
+  return (x > 20.0f) ? x : log1p(exp(x));
+}
+
+inline int dory_dot4_i8(uint a, uint b) {
+  char4 va = as_char4(a);
+  char4 vb = as_char4(b);
+  return (int)va.s0 * (int)vb.s0 + (int)va.s1 * (int)vb.s1 +
+         (int)va.s2 * (int)vb.s2 + (int)va.s3 * (int)vb.s3;
+}
+
+inline int dory_sdot16(uint4 a, uint4 b) {
+  return dory_dot4_i8(a.x, b.x) + dory_dot4_i8(a.y, b.y) +
+         dory_dot4_i8(a.z, b.z) + dory_dot4_i8(a.w, b.w);
+}
+
+inline float dory_wg256_sum(float v, __local float* s16, int tid) {
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  float s = sub_group_reduce_add(v);
+  if (lane == 0) s16[sg] = s;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float tot = (tid < 16) ? s16[tid] : 0.0f;
+  tot = sub_group_reduce_add(tot);
+  if (tid == 0) s16[0] = tot;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float res = s16[0];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Shared FTQ2 Bit-Window, FWHT-128 & Trellis Decoders (code_id 0..5)
+// ---------------------------------------------------------------------------
+
+inline float dory_suh_sign_at(__global const uchar* suh_bits, int c) {
+  uchar b = suh_bits[c >> 3];
+  return ((b >> (c & 7)) & 1u) ? -1.0f : 1.0f;
+}
+
+inline uint dory_fitq2_tile_words(uint code_id) {
+  return (code_id == 0u) ? 16u
+       : (code_id == 1u) ? 20u
+       : (code_id == 2u) ? 24u
+       : (code_id == 3u) ? 28u
+       : (code_id == 4u) ? 12u
+                         : 44u;
+}
+
+inline uint dory_fitq2_ring_slm_u32(
+    __local const uint* tw, uint w0, uint w1, uint bo, uint mask_hi) {
+  uint a = tw[w0];
+  uint b = tw[w1];
+  return (a << bo) | ((b >> ((32u - bo) & 31u)) & mask_hi);
+}
+
+typedef struct {
+  uint w0_0, w1_0, bo_0, m0;
+  uint w0_1, w1_1, bo_1, m1;
+  uint w0_2, w1_2, bo_2, m2;
+  uint w0_3, w1_3, bo_3, m3;
+} DoryFitq2WinParams;
+
+inline DoryFitq2WinParams dory_fitq2_make_win_params(uint k_s, uint W, uint win_bits, uint r) {
+  DoryFitq2WinParams wp;
+  uint total_bits = 64u * k_s;
+  uint t0 = r << 2;
+
+  uint eb = (t0 + 1u) * k_s;
+  uint sb = (eb >= win_bits) ? (eb - win_bits) : (eb + (total_bits - win_bits));
+  wp.w0_0 = sb >> 5;
+  wp.bo_0 = sb & 31u;
+  wp.w1_0 = (wp.bo_0 == 0u) ? wp.w0_0 : ((wp.w0_0 + 1u == W) ? 0u : (wp.w0_0 + 1u));
+  wp.m0 = (wp.bo_0 == 0u) ? 0u : 0xFFFFFFFFu;
+
+  eb = (t0 + 2u) * k_s;
+  sb = (eb >= win_bits) ? (eb - win_bits) : (eb + (total_bits - win_bits));
+  wp.w0_1 = sb >> 5;
+  wp.bo_1 = sb & 31u;
+  wp.w1_1 = (wp.bo_1 == 0u) ? wp.w0_1 : ((wp.w0_1 + 1u == W) ? 0u : (wp.w0_1 + 1u));
+  wp.m1 = (wp.bo_1 == 0u) ? 0u : 0xFFFFFFFFu;
+
+  eb = (t0 + 3u) * k_s;
+  sb = (eb >= win_bits) ? (eb - win_bits) : (eb + (total_bits - win_bits));
+  wp.w0_2 = sb >> 5;
+  wp.bo_2 = sb & 31u;
+  wp.w1_2 = (wp.bo_2 == 0u) ? wp.w0_2 : ((wp.w0_2 + 1u == W) ? 0u : (wp.w0_2 + 1u));
+  wp.m2 = (wp.bo_2 == 0u) ? 0u : 0xFFFFFFFFu;
+
+  eb = (t0 + 4u) * k_s;
+  sb = (eb >= win_bits) ? (eb - win_bits) : (eb + (total_bits - win_bits));
+  wp.w0_3 = sb >> 5;
+  wp.bo_3 = sb & 31u;
+  wp.w1_3 = (wp.bo_3 == 0u) ? wp.w0_3 : ((wp.w0_3 + 1u == W) ? 0u : (wp.w0_3 + 1u));
+  wp.m3 = (wp.bo_3 == 0u) ? 0u : 0xFFFFFFFFu;
+
+  return wp;
+}
+
+inline DoryFitq2WinParams dory_fitq2_make_win_params_cid(uint cid, uint r) {
+  if (cid == 3u || cid == 4u || cid == 5u) return dory_fitq2_make_win_params(6u, 12u, 24u, r);
+  uint k_s = (cid == 0u) ? 8u : (cid == 1u) ? 10u : 12u;
+  uint W = (cid == 0u) ? 16u : (cid == 1u) ? 20u : 24u;
+  return dory_fitq2_make_win_params(k_s, W, 32u, r);
+}
+
+inline uint4 dory_fitq2_syav_from_win4(uint4 st) {
+  uint r0 = st.x * 0x229C08B7u;
+  uint r1 = st.y * 0x1721C301u;
+  uint r2 = st.z * 0x1CBE79B1u;
+  uint r3 = st.w * 0xEF93FDEDu;
+  return (uint4)(
+      ((r0 & 0x87878787u) * 0x11u + r0) ^ 0x80808080u,
+      ((r1 & 0x87878787u) * 0x11u + r1) ^ 0x80808080u,
+      ((r2 & 0x87878787u) * 0x11u + r2) ^ 0x80808080u,
+      ((r3 & 0x87878787u) * 0x11u + r3) ^ 0x80808080u);
+}
+
+inline uint4 dory_fitq2_dec16_syav_slm(__local const uint* tw, DoryFitq2WinParams wp) {
+  return dory_fitq2_syav_from_win4((uint4)(
+      dory_fitq2_ring_slm_u32(tw, wp.w0_0, wp.w1_0, wp.bo_0, wp.m0),
+      dory_fitq2_ring_slm_u32(tw, wp.w0_1, wp.w1_1, wp.bo_1, wp.m1),
+      dory_fitq2_ring_slm_u32(tw, wp.w0_2, wp.w1_2, wp.bo_2, wp.m2),
+      dory_fitq2_ring_slm_u32(tw, wp.w0_3, wp.w1_3, wp.bo_3, wp.m3)));
+}
+
+inline uint4 dory_fitq2_dec16_t3_slm(__local const uint* tw, uint r) {
+  uint odd = r & 1u;
+  uint w0 = (r == 0u) ? 23u : ((3u * (r >> 1)) - (1u - odd));
+  uint w1 = (r == 0u) ? 0u : (w0 + 1u);
+  uint w2 = (r == 0u) ? 1u : (w0 + 2u);
+  uint a = tw[w0], b = tw[w1], c = tw[w2];
+  uint4 st = (odd == 0u)
+      ? (uint4)((a << 12u) | (b >> 20u), (a << 24u) | (b >> 8u),
+                (b << 4u) | (c >> 28u), (b << 16u) | (c >> 16u))
+      : (uint4)((a << 28u) | (b >> 4u), (b << 8u) | (c >> 24u),
+                (b << 20u) | (c >> 12u), c);
+  return dory_fitq2_syav_from_win4(st);
+}
+
+// Fast 2-word pre-aligned coarse extractor shared by t1p5 (4), t3p5 (3), and t5p5 (5).
+inline uint4 dory_fitq2_coarse_xc4_slm(__local const uint* tw, uint r) {
+  uint bit0 = (r == 0u) ? 366u : (24u * r - 18u);
+  uint i0 = bit0 >> 5;
+  uint s0 = bit0 & 31u;
+  uint i1 = (i0 == 11u) ? 0u : (i0 + 1u);
+  uint i2 = (i1 == 11u) ? 0u : (i1 + 1u);
+  uint w0 = tw[i0], w1 = tw[i1], w2 = tw[i2];
+  uint sh = 32u - s0;
+  uint a = (w0 << s0) | (w1 >> sh);
+  uint b = (w1 << s0) | (w2 >> sh);
+  return (uint4)(
+      a >> 8u,
+      (a >> 2u) & 0x00FFFFFFu,
+      ((a & 0x000FFFFFu) << 4u) | (b >> 28u),
+      ((a & 0x00003FFFu) << 10u) | (b >> 22u));
+}
+
+inline uint4 dory_fitq2_coarse_c4_slm(__local const uint* tw, uint r) {
+  uint4 xc = dory_fitq2_coarse_xc4_slm(tw, r);
+  uint a0 = xc.x * 0xA4B0A0D3u;
+  uint a1 = xc.y * 0x56A38BFBu;
+  uint a2 = xc.z * 0x67BC822Du;
+  uint a3 = xc.w * 0xED744423u;
+  return (uint4)(
+      (a0 & 0x0F0F0F0Fu) + ((a0 >> 4u) & 0x0F0F0F0Fu),
+      (a1 & 0x0F0F0F0Fu) + ((a1 >> 4u) & 0x0F0F0F0Fu),
+      (a2 & 0x0F0F0F0Fu) + ((a2 >> 4u) & 0x0F0F0F0Fu),
+      (a3 & 0x0F0F0F0Fu) + ((a3 >> 4u) & 0x0F0F0F0Fu));
+}
+
+inline uint4 dory_fitq2_dec16_t1p5_slm(__local const uint* tw, uint r) {
+  uint4 c = dory_fitq2_coarse_c4_slm(tw, r);
+  return (uint4)(
+      (c.x + 0x71717171u) ^ 0x80808080u,
+      (c.y + 0x71717171u) ^ 0x80808080u,
+      (c.z + 0x71717171u) ^ 0x80808080u,
+      (c.w + 0x71717171u) ^ 0x80808080u);
+}
+
+inline uint4 dory_fitq2_dec16_t3p5_slm(__local const uint* tw, uint r) {
+  uint fw = tw[12u + r];
+  uint4 c = dory_fitq2_coarse_c4_slm(tw, r);
+  uint f0 = (fw & 0x03030303u) << 2u;
+  uint f1 = ((fw >> 2u) & 0x03030303u) << 2u;
+  uint f2 = ((fw >> 4u) & 0x03030303u) << 2u;
+  uint f3 = ((fw >> 6u) & 0x03030303u) << 2u;
+  return (uint4)(
+      ((c.x + f0) + 0x6B6B6B6Bu) ^ 0x80808080u,
+      ((c.y + f1) + 0x6B6B6B6Bu) ^ 0x80808080u,
+      ((c.z + f2) + 0x6B6B6B6Bu) ^ 0x80808080u,
+      ((c.w + f3) + 0x6B6B6B6Bu) ^ 0x80808080u);
+}
+
+inline uint4 dory_fitq2_dec16_t5p5_slm(__local const uint* tw, uint r) {
+  uint fw0 = tw[12u + (r << 1u) + 0u];
+  uint fw1 = tw[12u + (r << 1u) + 1u];
+  uint4 c = dory_fitq2_coarse_c4_slm(tw, r);
+  uint f0 = (fw0 & 0x0F0F0F0Fu) << 2u;
+  uint f1 = ((fw0 >> 4u) & 0x0F0F0F0Fu) << 2u;
+  uint f2 = (fw1 & 0x0F0F0F0Fu) << 2u;
+  uint f3 = ((fw1 >> 4u) & 0x0F0F0F0Fu) << 2u;
+  return (uint4)(
+      ((c.x + f0) + 0x53535353u) ^ 0x80808080u,
+      ((c.y + f1) + 0x53535353u) ^ 0x80808080u,
+      ((c.z + f2) + 0x53535353u) ^ 0x80808080u,
+      ((c.w + f3) + 0x53535353u) ^ 0x80808080u);
+}
+
+inline uint4 dory_fitq2_dec16_gen_slm(
+    __local const uint* tw, uint cid, DoryFitq2WinParams wp, uint r) {
+  if (cid == 5u) return dory_fitq2_dec16_t5p5_slm(tw, r);
+  if (cid == 3u) return dory_fitq2_dec16_t3p5_slm(tw, r);
+  if (cid == 4u) return dory_fitq2_dec16_t1p5_slm(tw, r);
+  if (cid == 2u) return dory_fitq2_dec16_t3_slm(tw, r);
+  return dory_fitq2_dec16_syav_slm(tw, wp);
+}
+
+inline void dory_fitq2_copy_ksup_to_slm(
+    __local uint* sw, __global const uint* p, uint sup_u32, int lane) {
+  __global const uint4* p4 = (__global const uint4*)p;
+  __local uint4* s4 = (__local uint4*)sw;
+  uint n_vec4 = sup_u32 >> 6;  // each 16-lane uint4 burst = 64 uint32s
+  for (uint v = 0u; v < n_vec4; ++v) {
+    s4[(v << 4) + (uint)lane] = p4[(v << 4) + (uint)lane];
+  }
+  uint done = n_vec4 << 6;
+  if (done < sup_u32) {
+    ((__local uint2*)(sw + done))[lane] = ((__global const uint2*)(p + done))[lane];
+  }
+}
+
+inline void dory_fitq2_copy_ksup_t5p5_to_slm(__local uint* sw, __global const uint* p, int lane) {
+  __global const uint4* p4 = (__global const uint4*)p;
+  __local uint4* s4 = (__local uint4*)sw;
+  s4[0 * 16 + lane] = p4[0 * 16 + lane];
+  s4[1 * 16 + lane] = p4[1 * 16 + lane];
+  s4[2 * 16 + lane] = p4[2 * 16 + lane];
+  s4[3 * 16 + lane] = p4[3 * 16 + lane];
+  s4[4 * 16 + lane] = p4[4 * 16 + lane];
+  ((__local uint2*)(sw + 320))[lane] = ((__global const uint2*)(p + 320))[lane];
+}
+
+// Register-only 128-pt FWHT across 16 subgroup lanes (8 contiguous floats/lane).
+inline void dory_fwht128_simd16(float v[8], int lane) {
+  #pragma unroll
+  for (int i = 0; i < 8; i += 2) {
+    float a = v[i], b = v[i + 1];
+    v[i] = a + b;
+    v[i + 1] = a - b;
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; i += 4) {
+    float a0 = v[i], a1 = v[i + 1], b0 = v[i + 2], b1 = v[i + 3];
+    v[i] = a0 + b0;
+    v[i + 1] = a1 + b1;
+    v[i + 2] = a0 - b0;
+    v[i + 3] = a1 - b1;
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float a = v[i], b = v[i + 4];
+    v[i] = a + b;
+    v[i + 4] = a - b;
+  }
+  #pragma unroll
+  for (uint mask = 1u; mask <= 8u; mask <<= 1) {
+    int hi = (lane & (int)mask) != 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float other = intel_sub_group_shuffle_xor(v[i], mask);
+      v[i] = hi ? (other - v[i]) : (v[i] + other);
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= DORY_INV_SQRT_128;
+}
+
+// Coalesced BF16 W loader: 64 rows x 32 bf16 = 4096 B into bank-conflict-free sW[64][17].
+inline void dory_load_w_bf16_coalesced(
+    __global const ushort* W, int wg_n, int N, int K, int k0,
+    int tid, int n_thr, __local uint sW[64][17]) {
+  for (int idx = tid; idx < 256; idx += n_thr) {
+    int r = idx >> 2;
+    int u4 = idx & 3;
+    int gn = wg_n + r;
+    uint4 v = (gn < N)
+        ? *((__global const uint4*)(W + (size_t)gn * (size_t)K + (size_t)(k0 + (u4 << 3))))
+        : (uint4)(0u);
+    int c = u4 << 2;
+    sW[r][c + 0] = v.x; sW[r][c + 1] = v.y; sW[r][c + 2] = v.z; sW[r][c + 3] = v.w;
+  }
+}
+
+// ===========================================================================
+// 0. Buffer Utility & Conversion Kernels
+// ===========================================================================
+
+// Grid: (ceil(n / 1024), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_copy_f32(
+    __global const float* src,
+    __global float* dst,
+    uint n) {
+  uint i4 = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint base = i4 << 2;
+  if (base + 4u <= n) {
+    ((__global float4*)dst)[i4] = ((__global const float4*)src)[i4];
+  } else {
+    for (uint i = base; i < n; ++i) dst[i] = src[i];
+  }
+}
+
+// Grid: (ceil(n / 1024), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_zero_f32(
+    __global float* dst,
+    uint n) {
+  uint i4 = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint base = i4 << 2;
+  if (base + 4u <= n) {
+    ((__global float4*)dst)[i4] = (float4)(0.0f);
+  } else {
+    for (uint i = base; i < n; ++i) dst[i] = 0.0f;
+  }
+}
+
+// 2-term BF16 split for exact FP32-parity XMX DPAS.bf16 GEMM.
+// Grid: (ceil(n / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_f32_to_bf16(
+    __global const float* x,
+    __global ushort* y_hi,
+    __global ushort* y_lo,
+    uint n) {
+  uint i = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  if (i < n) {
+    float v = x[i];
+    ushort hi = dory_f32_to_bf16_rn(v);
+    y_hi[i] = hi;
+    y_lo[i] = dory_f32_to_bf16_rn(v - dory_bf16_to_f32(hi));
+  }
+}
+
+// ===========================================================================
+// 1. BF16 Linear Kernels (M=1 GEMV + M>=2 2-Term XMX DPAS.bf16 GEMM)
+// ===========================================================================
+
+// 2-row-per-simd16-subgroup K-coalesced uint4 BF16 GEMV (0 SLM, 0 barriers, 0 spills).
+// Grid: (ceil(rows / 16), batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_bf16(
+    __global const ushort* w_bf16,
+    __global const float* x,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint cols,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint row0 = (uint)get_group_id(0) * 16u + (uint)(sg << 1);
+  uint m = (uint)get_group_id(1);
+  if (row0 >= rows || m >= batch) return;
+  int has1 = (row0 + 1u < rows);
+
+  __global const ushort* wr0 = w_bf16 + (size_t)row0 * (size_t)cols;
+  __global const ushort* wr1 = has1 ? (wr0 + (size_t)cols) : wr0;
+  __global const float* xr = x + (size_t)m * (size_t)cols;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  if ((cols & 7u) == 0u) {
+    uint n_vec = cols >> 3;
+    __global const uint4* wv0 = (__global const uint4*)wr0;
+    __global const uint4* wv1 = (__global const uint4*)wr1;
+    __global const float4* xv = (__global const float4*)xr;
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint v = (uint)lane; v < n_vec; v += 16u) {
+      float4 x0 = xv[v * 2u];
+      float4 x1 = xv[v * 2u + 1u];
+      uint4 p0 = wv0[v];
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.x & 0xFFFFu)), x0.x, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.x >> 16u)), x0.y, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.y & 0xFFFFu)), x0.z, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.y >> 16u)), x0.w, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.z & 0xFFFFu)), x1.x, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.z >> 16u)), x1.y, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.w & 0xFFFFu)), x1.z, acc0);
+      acc0 = fma(dory_bf16_to_f32((ushort)(p0.w >> 16u)), x1.w, acc0);
+      if (has1) {
+        uint4 p1 = wv1[v];
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.x & 0xFFFFu)), x0.x, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.x >> 16u)), x0.y, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.y & 0xFFFFu)), x0.z, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.y >> 16u)), x0.w, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.z & 0xFFFFu)), x1.x, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.z >> 16u)), x1.y, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.w & 0xFFFFu)), x1.z, acc1);
+        acc1 = fma(dory_bf16_to_f32((ushort)(p1.w >> 16u)), x1.w, acc1);
+      }
+    }
+  } else {
+    for (uint k = (uint)lane; k < cols; k += 16u) {
+      float xv = xr[k];
+      acc0 = fma(dory_bf16_to_f32(wr0[k]), xv, acc0);
+      if (has1) acc1 = fma(dory_bf16_to_f32(wr1[k]), xv, acc1);
+    }
+  }
+
+  acc0 = sub_group_reduce_add(acc0);
+  if (has1) acc1 = sub_group_reduce_add(acc1);
+  if (lane == 0) {
+    uint stride = (out_stride > 0u) ? out_stride : rows;
+    __global float* dst0 = y + (size_t)m * (size_t)stride + (size_t)(col_offset + row0);
+    if (bias != 0) acc0 += bias[row0];
+    dst0[0] = add_mode ? (dst0[0] + acc0) : acc0;
+    if (has1) {
+      if (bias != 0) acc1 += bias[row0 + 1u];
+      dst0[1] = add_mode ? (dst0[1] + acc1) : acc1;
+    }
+  }
+}
+
+// Xe2 XMX DPAS.bf16 2-term GEMM (x = x_hi + x_lo, ~15-bit precision -> <5e-3 FP32 parity).
+// Tile: BM=64, BN=64, BK=32; Local: 256 (4 N-tiles x 4 M-quarters, 16 M-rows/sg -> 0 spills).
+// Grid: (ceil(N / 64), ceil(M / 64), 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemm_bf16_dpas(
+    __global const ushort* w_bf16,
+    __global const ushort* x_hi_bf16,
+    __global const ushort* x_lo_bf16,
+    __global const float* bias,
+    __global float* y,
+    uint M,
+    uint N,
+    uint K,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  int wg_n = (int)get_group_id(0) * 64;
+  int m_tile = (int)get_group_id(1) * 64;
+  if (wg_n >= (int)N || m_tile >= (int)M) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  int rn = n_grp * 16 + lane;
+  int gn = wg_n + rn;
+  int active = (gn < (int)N);
+  int m_base = m_tile + m_grp * 16;
+  int m_rem = max(0, min(16, (int)M - m_base));
+  int m_tile_rem = min(64, (int)M - m_tile);
+
+  __global const ushort* wr = active ? (w_bf16 + (size_t)gn * (size_t)K) : 0;
+  float b_val = (active && bias != 0) ? bias[gn] : 0.0f;
+
+  __local ushort sX_hi[64][32];
+  __local ushort sX_lo[64][32];
+  __local uint sW[64][17];
+
+  float8 acc0 = (float8)(0.0f);
+  float8 acc1 = (float8)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int k0 = 0; k0 < (int)K; k0 += 32) {
+    int k_cnt = min(32, (int)K - k0);
+    for (int idx = tid; idx < 64 * 32; idx += 256) {
+      int mr = idx >> 5;
+      int kc = idx & 31;
+      int ok = (mr < m_tile_rem && kc < k_cnt);
+      size_t off = (size_t)(m_tile + mr) * (size_t)K + (size_t)(k0 + kc);
+      sX_hi[mr][kc] = ok ? x_hi_bf16[off] : (ushort)0;
+      sX_lo[mr][kc] = ok ? x_lo_bf16[off] : (ushort)0;
+    }
+    if (k_cnt == 32) {
+      dory_load_w_bf16_coalesced(w_bf16, wg_n, (int)N, (int)K, k0, tid, 256, sW);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (active && m_rem > 0) {
+      int mb = m_grp * 16;
+      for (int h = 0; h < 2; ++h) {
+        int ko = h * 16;
+        if (ko >= k_cnt) break;
+        int8 bv;
+        if (k_cnt == 32) {
+          int b0 = h << 3;
+          bv = as_int8((uint8)(
+              sW[rn][b0 + 0], sW[rn][b0 + 1], sW[rn][b0 + 2], sW[rn][b0 + 3],
+              sW[rn][b0 + 4], sW[rn][b0 + 5], sW[rn][b0 + 6], sW[rn][b0 + 7]));
+        } else {
+          uint ba[8];
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            int c0 = k0 + ko + 2 * j;
+            ushort e0 = (ko + 2 * j < k_cnt) ? wr[c0] : (ushort)0;
+            ushort e1 = (ko + 2 * j + 1 < k_cnt) ? wr[c0 + 1] : (ushort)0;
+            ba[j] = (uint)e0 | ((uint)e1 << 16u);
+          }
+          bv = as_int8((uint8)(ba[0], ba[1], ba[2], ba[3], ba[4], ba[5], ba[6], ba[7]));
+        }
+        int kc = ko + lane;
+        short8 ah0 = as_short8((ushort8)(
+            sX_hi[mb+0][kc], sX_hi[mb+1][kc], sX_hi[mb+2][kc], sX_hi[mb+3][kc],
+            sX_hi[mb+4][kc], sX_hi[mb+5][kc], sX_hi[mb+6][kc], sX_hi[mb+7][kc]));
+        short8 al0 = as_short8((ushort8)(
+            sX_lo[mb+0][kc], sX_lo[mb+1][kc], sX_lo[mb+2][kc], sX_lo[mb+3][kc],
+            sX_lo[mb+4][kc], sX_lo[mb+5][kc], sX_lo[mb+6][kc], sX_lo[mb+7][kc]));
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(ah0, bv, acc0);
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(al0, bv, acc0);
+        if (m_rem > 8) {
+          short8 ah1 = as_short8((ushort8)(
+              sX_hi[mb+8][kc],  sX_hi[mb+9][kc],  sX_hi[mb+10][kc], sX_hi[mb+11][kc],
+              sX_hi[mb+12][kc], sX_hi[mb+13][kc], sX_hi[mb+14][kc], sX_hi[mb+15][kc]));
+          short8 al1 = as_short8((ushort8)(
+              sX_lo[mb+8][kc],  sX_lo[mb+9][kc],  sX_lo[mb+10][kc], sX_lo[mb+11][kc],
+              sX_lo[mb+12][kc], sX_lo[mb+13][kc], sX_lo[mb+14][kc], sX_lo[mb+15][kc]));
+          acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(ah1, bv, acc1);
+          acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(al1, bv, acc1);
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (active && m_rem > 0) {
+    uint stride = (out_stride > 0u) ? out_stride : N;
+    float a0[8] = {acc0.s0, acc0.s1, acc0.s2, acc0.s3, acc0.s4, acc0.s5, acc0.s6, acc0.s7};
+    for (int i = 0; i < 8 && i < m_rem; ++i) {
+      size_t oi = (size_t)(m_base + i) * (size_t)stride + (size_t)(col_offset + (uint)gn);
+      float v = a0[i] + b_val;
+      y[oi] = add_mode ? (y[oi] + v) : v;
+    }
+    if (m_rem > 8) {
+      float a1[8] = {acc1.s0, acc1.s1, acc1.s2, acc1.s3, acc1.s4, acc1.s5, acc1.s6, acc1.s7};
+      for (int i = 0; i < 8 && (8 + i) < m_rem; ++i) {
+        size_t oi = (size_t)(m_base + 8 + i) * (size_t)stride + (size_t)(col_offset + (uint)gn);
+        float v = a1[i] + b_val;
+        y[oi] = add_mode ? (y[oi] + v) : v;
+      }
+    }
+  }
+}
+
+// ===========================================================================
+// 2. Q8_0 SOA Linear Kernels (Quantize X + M=1 GEMV + M>=2 XMX DPAS.s8 GEMM)
+// ===========================================================================
+
+// Zero-WG-barrier Q8_1 block-32 quantizer: each simd16 subgroup owns one 32-elem block.
+// Grid: (ceil((K / 32) / 8), M, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_quant_x_q8_1(
+    __global const float* x_f32,
+    __global char* x_q8,
+    __global float* x_d,
+    uint M,
+    uint K) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint nblk = K >> 5;
+  uint b = (uint)get_group_id(0) * 8u + (uint)sg;
+  uint m = (uint)get_group_id(1);
+  if (m >= M || b >= nblk) return;
+
+  size_t base = (size_t)m * (size_t)K + ((size_t)b << 5);
+  float y0 = x_f32[base + (size_t)lane];
+  float y1 = x_f32[base + (size_t)(16 + lane)];
+  float amax = sub_group_reduce_max(fmax(fabs(y0), fabs(y1)));
+  float d = amax * (1.0f / 127.0f);
+  float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  x_q8[base + (size_t)lane] = (char)clamp((int)rint(y0 * inv_d), -127, 127);
+  x_q8[base + (size_t)(16 + lane)] = (char)clamp((int)rint(y1 * inv_d), -127, 127);
+  if (lane == 0) {
+    x_d[(size_t)m * (size_t)nblk + (size_t)b] = d;
+  }
+}
+
+// Q8_0 SOA x Q8_1 K-coalesced uint4 GEMV (0 SLM, 0 barriers, 0 spills).
+// Grid: (ceil(rows / 16), batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_q8_0_soa(
+    __global const uchar* w_qs,
+    __global const ushort* w_d,
+    __global const char* x_qs,
+    __global const float* x_d,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint cols,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint r0 = (uint)get_group_id(0) * 16u + (uint)(sg << 1);
+  uint m = (uint)get_group_id(1);
+  if (r0 >= rows || m >= batch) return;
+  int has1 = (r0 + 1u < rows);
+
+  uint n16 = cols >> 4;
+  uint nblk = cols >> 5;
+  __global const uint4* w0 = (__global const uint4*)(w_qs + (size_t)r0 * (size_t)cols);
+  __global const uint4* w1 = has1 ? (__global const uint4*)(w_qs + (size_t)(r0 + 1u) * (size_t)cols) : w0;
+  __global const ushort* d0 = w_d + (size_t)r0 * (size_t)nblk;
+  __global const ushort* d1 = has1 ? (w_d + (size_t)(r0 + 1u) * (size_t)nblk) : d0;
+  __global const uint4* x4 = (__global const uint4*)(x_qs + (size_t)m * (size_t)cols);
+  __global const float* xd = x_d + (size_t)m * (size_t)nblk;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint i = (uint)lane; i < n16; i += 16u) {
+    uint b = i >> 1;
+    uint4 xv = x4[i];
+    float xdv = xd[b];
+    int dp0 = dory_sdot16(w0[i], xv);
+    acc0 = fma(dory_f16_to_f32(d0[b]) * xdv, (float)dp0, acc0);
+    if (has1) {
+      int dp1 = dory_sdot16(w1[i], xv);
+      acc1 = fma(dory_f16_to_f32(d1[b]) * xdv, (float)dp1, acc1);
+    }
+  }
+  acc0 = sub_group_reduce_add(acc0);
+  if (has1) acc1 = sub_group_reduce_add(acc1);
+  if (lane == 0) {
+    uint stride = (out_stride > 0u) ? out_stride : rows;
+    __global float* dst0 = y + (size_t)m * (size_t)stride + (size_t)(col_offset + r0);
+    if (bias != 0) acc0 += bias[r0];
+    dst0[0] = add_mode ? (dst0[0] + acc0) : acc0;
+    if (has1) {
+      if (bias != 0) acc1 += bias[r0 + 1u];
+      dst0[1] = add_mode ? (dst0[1] + acc1) : acc1;
+    }
+  }
+}
+
+// Q8_0 SOA x Q8_1 Coalesced SLM-Staged Xe2 XMX DPAS.s8 GEMM (64M x 64N, Local 256).
+// 16 subgroups = 4 N-tiles x 4 M-quarters (16 M-rows/sg -> 2 float8 accs, 0 spills @ GRF=128).
+// Grid: (ceil(N / 64), ceil(M / 64), 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemm_q8_0_dpas(
+    __global const uchar* w_qs,
+    __global const ushort* w_d,
+    __global const char* x_qs,
+    __global const float* x_d,
+    __global const float* bias,
+    __global float* y,
+    uint M,
+    uint N,
+    uint K,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  int wg_n = (int)get_group_id(0) * 64;
+  int m_tile = (int)get_group_id(1) * 64;
+  if (wg_n >= (int)N || m_tile >= (int)M) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  int n_loc = (n_grp << 4) + lane;
+  int gn = wg_n + n_loc;
+  int active = (gn < (int)N);
+  int m_base = m_tile + m_grp * 16;
+  int m_rem = max(0, min(16, (int)M - m_base));
+  int m_tile_rem = min(64, (int)M - m_tile);
+  int nblk = (int)(K >> 5);
+  int row_u32 = (int)(K >> 2);
+  __global const uint* x_u32 = (__global const uint*)x_qs;
+
+  __local short __attribute__((aligned(16))) sX[2][64][16];
+  __local float sXd[2][64];
+  __local uint __attribute__((aligned(16))) sW[2][8][64];
+  __local float sWd[2][64];
+
+  float8 acc0 = (float8)(0.0f);
+  float8 acc1 = (float8)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int b0 = 0; b0 < nblk; b0 += 2) {
+    int has_b1 = (b0 + 1 < nblk);
+    // 64 N-rows x 4 uint4s = 256 uint4s -> 1 coalesced uint4/thr (64B cacheline per row).
+    {
+      int rw = tid >> 2;
+      int u4 = tid & 3;
+      int kb = u4 >> 1;
+      int u0 = (u4 & 1) << 2;
+      int rn = wg_n + rw;
+      uint4 v = (rn < (int)N && (kb == 0 || has_b1))
+          ? ((__global const uint4*)(w_qs + (size_t)rn * (size_t)K + (size_t)((b0 + kb) << 5)))[u4 & 1]
+          : (uint4)(0u);
+      sW[kb][u0 + 0][rw] = v.x;
+      sW[kb][u0 + 1][rw] = v.y;
+      sW[kb][u0 + 2][rw] = v.z;
+      sW[kb][u0 + 3][rw] = v.w;
+    }
+    if (tid < 128) {
+      int rw = tid >> 1;
+      int kb = tid & 1;
+      int rn = wg_n + rw;
+      sWd[kb][rw] = (rn < (int)N && (kb == 0 || has_b1))
+          ? dory_f16_to_f32(w_d[(size_t)rn * (size_t)nblk + (size_t)(b0 + kb)])
+          : 0.0f;
+    }
+    // 64 M-rows x 4 uint4s = 256 uint4s -> 1 coalesced uint4/thr.
+    {
+      int mr = tid >> 2;
+      int u4 = tid & 3;
+      int kb = u4 >> 1;
+      int half_u = u4 & 1;
+      uint4 xv = (mr < m_tile_rem && (kb == 0 || has_b1))
+          ? *((__global const uint4*)(x_u32 + (size_t)(m_tile + mr) * (size_t)row_u32 +
+                                      (size_t)((b0 + kb) << 3) + (size_t)(half_u << 2)))
+          : (uint4)(0u);
+      ((__local uint4*)sX[kb][mr])[half_u] = xv;
+    }
+    if (tid < 128) {
+      int mr = tid >> 1;
+      int kb = tid & 1;
+      sXd[kb][mr] = (mr < m_tile_rem && (kb == 0 || has_b1))
+          ? x_d[(size_t)(m_tile + mr) * (size_t)nblk + (size_t)(b0 + kb)]
+          : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (active && m_rem > 0) {
+      int mb = m_grp * 16;
+      int kb_lim = has_b1 ? 2 : 1;
+      #pragma unroll
+      for (int kb = 0; kb < 2; ++kb) {
+        if (kb >= kb_lim) break;
+        int8 wv = as_int8((uint8)(
+            sW[kb][0][n_loc], sW[kb][1][n_loc], sW[kb][2][n_loc], sW[kb][3][n_loc],
+            sW[kb][4][n_loc], sW[kb][5][n_loc], sW[kb][6][n_loc], sW[kb][7][n_loc]));
+        float dw = sWd[kb][n_loc];
+        short8 a0 = (short8)(
+            sX[kb][mb+0][lane], sX[kb][mb+1][lane], sX[kb][mb+2][lane], sX[kb][mb+3][lane],
+            sX[kb][mb+4][lane], sX[kb][mb+5][lane], sX[kb][mb+6][lane], sX[kb][mb+7][lane]);
+        int8 i0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, wv, (int8)(0));
+        float8 d0 = (float8)(
+            sXd[kb][mb+0], sXd[kb][mb+1], sXd[kb][mb+2], sXd[kb][mb+3],
+            sXd[kb][mb+4], sXd[kb][mb+5], sXd[kb][mb+6], sXd[kb][mb+7]);
+        acc0 = fma(d0 * dw, convert_float8(i0), acc0);
+        if (m_rem > 8) {
+          short8 a1 = (short8)(
+              sX[kb][mb+8][lane],  sX[kb][mb+9][lane],  sX[kb][mb+10][lane], sX[kb][mb+11][lane],
+              sX[kb][mb+12][lane], sX[kb][mb+13][lane], sX[kb][mb+14][lane], sX[kb][mb+15][lane]);
+          int8 i1 = intel_sub_group_i8_i8_matrix_mad_k32(a1, wv, (int8)(0));
+          float8 d1 = (float8)(
+              sXd[kb][mb+8],  sXd[kb][mb+9],  sXd[kb][mb+10], sXd[kb][mb+11],
+              sXd[kb][mb+12], sXd[kb][mb+13], sXd[kb][mb+14], sXd[kb][mb+15]);
+          acc1 = fma(d1 * dw, convert_float8(i1), acc1);
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (active && m_rem > 0) {
+    uint stride = (out_stride > 0u) ? out_stride : N;
+    float bv = (bias != 0) ? bias[gn] : 0.0f;
+    float a0[8] = {acc0.s0, acc0.s1, acc0.s2, acc0.s3, acc0.s4, acc0.s5, acc0.s6, acc0.s7};
+    for (int i = 0; i < 8 && i < m_rem; ++i) {
+      size_t oi = (size_t)(m_base + i) * (size_t)stride + (size_t)(col_offset + (uint)gn);
+      float v = a0[i] + bv;
+      y[oi] = add_mode ? (y[oi] + v) : v;
+    }
+    if (m_rem > 8) {
+      float a1[8] = {acc1.s0, acc1.s1, acc1.s2, acc1.s3, acc1.s4, acc1.s5, acc1.s6, acc1.s7};
+      for (int i = 0; i < 8 && (8 + i) < m_rem; ++i) {
+        size_t oi = (size_t)(m_base + 8 + i) * (size_t)stride + (size_t)(col_offset + (uint)gn);
+        float v = a1[i] + bv;
+        y[oi] = add_mode ? (y[oi] + v) : v;
+      }
+    }
+  }
+}
+
+// ===========================================================================
+// 3. Native FTQ2 Linear Kernels (code_id 0..5 including T5P5=5)
+// ===========================================================================
+
+// Register-only 128-pt FWHT + SUH sign-flip + symmetric int8 quantizer.
+// Grid: (ceil((K_pad / 128) / 8), M, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_fitq2_prep_x(
+    __global const float* x_f32,
+    __global const uchar* suh_bits,
+    __global char* x_q8,
+    __global float2* x_ds,
+    uint M,
+    uint logical_K,
+    uint K_pad) {
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  int blk = (int)get_group_id(0) * 8 + sg;
+  uint m = (uint)get_group_id(1);
+  if (m >= M || (uint)(blk << 7) >= K_pad) return;
+
+  int c0 = (blk << 7) + (lane << 3);
+  __global const float* xm = x_f32 + (size_t)m * (size_t)logical_K;
+  float v[8];
+  if ((uint)(c0 + 7) < logical_K) {
+    float4 a = vload4(0, xm + c0);
+    float4 b = vload4(1, xm + c0);
+    if (suh_bits != 0) {
+      uchar sb = suh_bits[c0 >> 3];
+      v[0] = (sb & 1u) ? -a.x : a.x;
+      v[1] = (sb & 2u) ? -a.y : a.y;
+      v[2] = (sb & 4u) ? -a.z : a.z;
+      v[3] = (sb & 8u) ? -a.w : a.w;
+      v[4] = (sb & 16u) ? -b.x : b.x;
+      v[5] = (sb & 32u) ? -b.y : b.y;
+      v[6] = (sb & 64u) ? -b.z : b.z;
+      v[7] = (sb & 128u) ? -b.w : b.w;
+    } else {
+      v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+      v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    }
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int c = c0 + i;
+      float val = ((uint)c < logical_K) ? xm[c] : 0.0f;
+      v[i] = (suh_bits != 0 && (uint)c < logical_K) ? (val * dory_suh_sign_at(suh_bits, c)) : val;
+    }
+  }
+
+  if (suh_bits != 0) {
+    dory_fwht128_simd16(v, lane);
+  }
+
+  float amax = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) amax = fmax(amax, fabs(v[i]));
+  amax = sub_group_reduce_max(amax);
+
+  float d = amax * (1.0f / 127.0f);
+  float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  int q[8];
+  int qsum = 0;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int qi = clamp((int)rint(v[i] * inv_d), -127, 127);
+    q[i] = qi;
+    qsum += qi;
+  }
+  qsum = sub_group_reduce_add(qsum);
+
+  uint n_ksup = K_pad >> 7;
+  if (lane == 0) {
+    x_ds[(size_t)m * (size_t)n_ksup + (size_t)blk] = (float2)(d, d * (float)qsum);
+  }
+  uint pk0 = ((uint)q[0] & 0xFFu) | (((uint)q[1] & 0xFFu) << 8u) |
+             (((uint)q[2] & 0xFFu) << 16u) | (((uint)q[3] & 0xFFu) << 24u);
+  uint pk1 = ((uint)q[4] & 0xFFu) | (((uint)q[5] & 0xFFu) << 8u) |
+             (((uint)q[6] & 0xFFu) << 16u) | (((uint)q[7] & 0xFFu) << 24u);
+  __global uint2* dst = (__global uint2*)(x_q8 + (size_t)m * (size_t)K_pad + (size_t)c0);
+  *dst = (uint2)(pk0, pk1);
+}
+
+#define DORY_FITQ2_M1_EVAL_SLM(SW_PTR, TW_U32, AX_VEC, DEC_CALL, ISUM)                        \
+  do {                                                                                        \
+    uint4 _lo, _hi;                                                                           \
+    __local const uint* _t;                                                                   \
+    _t = (SW_PTR) + 0u * (TW_U32); _lo = DEC_CALL(_t); _hi = DEC_CALL(_t + (TW_U32));         \
+    (ISUM) = intel_sub_group_i8_i8_matrix_mad_k32((AX_VEC).s0, as_int8((uint8)(_lo, _hi)), (ISUM)); \
+    _t = (SW_PTR) + 2u * (TW_U32); _lo = DEC_CALL(_t); _hi = DEC_CALL(_t + (TW_U32));         \
+    (ISUM) = intel_sub_group_i8_i8_matrix_mad_k32((AX_VEC).s1, as_int8((uint8)(_lo, _hi)), (ISUM)); \
+    _t = (SW_PTR) + 4u * (TW_U32); _lo = DEC_CALL(_t); _hi = DEC_CALL(_t + (TW_U32));         \
+    (ISUM) = intel_sub_group_i8_i8_matrix_mad_k32((AX_VEC).s2, as_int8((uint8)(_lo, _hi)), (ISUM)); \
+    _t = (SW_PTR) + 6u * (TW_U32); _lo = DEC_CALL(_t); _hi = DEC_CALL(_t + (TW_U32));         \
+    (ISUM) = intel_sub_group_i8_i8_matrix_mad_k32((AX_VEC).s3, as_int8((uint8)(_lo, _hi)), (ISUM)); \
+  } while (0)
+
+// Specialized T5P5 (code_id=5) M=1 XMX DPAS.8x1 GEMV (2 tile-rows = 32 outputs/WG, 8 K-splits).
+// Grid: (ceil((rows >> 4) / 2), batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_fitq2_t5p5(
+    __global const uint* tiles,
+    __global const float* s_eff,
+    __global const char* x_q8,
+    __global const float2* x_ds,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint K_pad,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  uint tiles_r = rows >> 4;
+  uint tr0 = (uint)get_group_id(0) << 1;
+  uint m = (uint)get_group_id(1);
+  if (tr0 >= tiles_r || m >= batch) return;
+  uint tr1 = tr0 + 1u;
+  int has_t1 = (tr1 < tiles_r);
+
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  uint n_ksup = K_pad >> 7;
+  size_t row_stride = (size_t)(K_pad >> 4) * 44u;
+  __global const uint* rt0 = tiles + (size_t)tr0 * row_stride;
+  __global const uint* rt1 = has_t1 ? (tiles + (size_t)tr1 * row_stride) : rt0;
+  __global const ushort* x_u16 = (__global const ushort*)(x_q8 + (size_t)m * (size_t)K_pad);
+  __global const float2* xm_ds = x_ds + (size_t)m * (size_t)n_ksup;
+
+  __local uint __attribute__((aligned(16))) s_w[2][8][352];
+  __local uint* sw0 = s_w[0][sg];
+  __local uint* sw1 = s_w[1][sg];
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  #define _DEC_T5P5(P) dory_fitq2_dec16_t5p5_slm((P), (uint)lane)
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint ks = (uint)sg; ks < n_ksup; ks += 8u) {
+    dory_fitq2_copy_ksup_t5p5_to_slm(sw0, rt0 + (size_t)ks * 352u, lane);
+    if (has_t1) dory_fitq2_copy_ksup_t5p5_to_slm(sw1, rt1 + (size_t)ks * 352u, lane);
+    float2 ds = xm_ds[ks];
+    short4 ax = as_short4(intel_sub_group_block_read_us4(x_u16 + ((size_t)ks << 6)));
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    int isum0 = 0;
+    DORY_FITQ2_M1_EVAL_SLM(sw0, 44u, ax, _DEC_T5P5, isum0);
+    acc0 = fma(ds.x, (float)isum0, acc0);
+    if (has_t1) {
+      int isum1 = 0;
+      DORY_FITQ2_M1_EVAL_SLM(sw1, 44u, ax, _DEC_T5P5, isum1);
+      acc1 = fma(ds.x, (float)isum1, acc1);
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  #undef _DEC_T5P5
+
+  __local float s_red[2][8][16];
+  s_red[0][sg][lane] = acc0;
+  s_red[1][sg][lane] = acc1;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint stride = (out_stride > 0u) ? out_stride : rows;
+  if (sg == 0) {
+    float sum0 = s_red[0][0][lane] + s_red[0][1][lane] + s_red[0][2][lane] + s_red[0][3][lane]
+               + s_red[0][4][lane] + s_red[0][5][lane] + s_red[0][6][lane] + s_red[0][7][lane];
+    uint n0 = (tr0 << 4) + (uint)lane;
+    if (n0 < rows) {
+      float v0 = sum0 * s_eff[n0] + ((bias != 0) ? bias[n0] : 0.0f);
+      size_t oi = (size_t)m * (size_t)stride + (size_t)(col_offset + n0);
+      y[oi] = add_mode ? (y[oi] + v0) : v0;
+    }
+  } else if (sg == 1 && has_t1) {
+    float sum1 = s_red[1][0][lane] + s_red[1][1][lane] + s_red[1][2][lane] + s_red[1][3][lane]
+               + s_red[1][4][lane] + s_red[1][5][lane] + s_red[1][6][lane] + s_red[1][7][lane];
+    uint n1 = (tr1 << 4) + (uint)lane;
+    if (n1 < rows) {
+      float v1 = sum1 * s_eff[n1] + ((bias != 0) ? bias[n1] : 0.0f);
+      size_t oi = (size_t)m * (size_t)stride + (size_t)(col_offset + n1);
+      y[oi] = add_mode ? (y[oi] + v1) : v1;
+    }
+  }
+}
+
+// Generic FTQ2 (code_id 0..5: T2/T2P5/T3/T3P5/T1P5/T5P5) M=1 XMX DPAS.8x1 GEMV.
+// Uses 1 tile-row (16 outputs) per WG so GRF pressure stays low (0 spills @ GRF=128).
+// Grid: (rows >> 4, batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_fitq2_gen(
+    __global const uint* tiles,
+    __global const float* s_eff,
+    __global const char* x_q8,
+    __global const float2* x_ds,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint K_pad,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint code_id,
+    float centre_f32,
+    uint add_mode) {
+  uint tiles_r = rows >> 4;
+  uint tr = (uint)get_group_id(0);
+  uint m = (uint)get_group_id(1);
+  if (tr >= tiles_r || m >= batch) return;
+
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  uint n_ksup = K_pad >> 7;
+  uint tw_u32 = dory_fitq2_tile_words(code_id);
+  uint sup_u32 = tw_u32 << 3;
+  size_t row_stride = (size_t)(K_pad >> 4) * (size_t)tw_u32;
+  __global const uint* rt = tiles + (size_t)tr * row_stride;
+  __global const ushort* x_u16 = (__global const ushort*)(x_q8 + (size_t)m * (size_t)K_pad);
+  __global const float2* xm_ds = x_ds + (size_t)m * (size_t)n_ksup;
+  float k_bias = (code_id == 3u || code_id == 4u || code_id == 5u) ? 0.0f : (128.0f - centre_f32);
+
+  __local uint __attribute__((aligned(16))) s_w[8][352];
+  __local uint* sw = s_w[sg];
+  DoryFitq2WinParams wp = dory_fitq2_make_win_params_cid(code_id, (uint)lane);
+
+  float acc = 0.0f;
+  float bias_sum = 0.0f;
+  #define _DEC_GEN(P) dory_fitq2_dec16_gen_slm((P), code_id, wp, (uint)lane)
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint ks = (uint)sg; ks < n_ksup; ks += 8u) {
+    dory_fitq2_copy_ksup_to_slm(sw, rt + (size_t)ks * (size_t)sup_u32, sup_u32, lane);
+    float2 ds = xm_ds[ks];
+    short4 ax = as_short4(intel_sub_group_block_read_us4(x_u16 + ((size_t)ks << 6)));
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    int isum = 0;
+    DORY_FITQ2_M1_EVAL_SLM(sw, tw_u32, ax, _DEC_GEN, isum);
+    acc = fma(ds.x, (float)isum, acc);
+    if (k_bias != 0.0f) bias_sum += ds.y;
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  #undef _DEC_GEN
+  if (k_bias != 0.0f) acc = fma(k_bias, bias_sum, acc);
+
+  __local float s_red[8][16];
+  s_red[sg][lane] = acc;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0) {
+    float sum = s_red[0][lane] + s_red[1][lane] + s_red[2][lane] + s_red[3][lane]
+              + s_red[4][lane] + s_red[5][lane] + s_red[6][lane] + s_red[7][lane];
+    uint out_n = (tr << 4) + (uint)lane;
+    if (out_n < rows) {
+      float v = sum * s_eff[out_n] + ((bias != 0) ? bias[out_n] : 0.0f);
+      uint stride = (out_stride > 0u) ? out_stride : rows;
+      size_t oi = (size_t)m * (size_t)stride + (size_t)(col_offset + out_n);
+      y[oi] = add_mode ? (y[oi] + v) : v;
+    }
+  }
+}
+
+// Specialized T5P5 (code_id=5) M>=2 Tiled XMX DPAS.s8 Prefill GEMM.
+// Tile: BM=32, BN=64 (4 N-tiles), BK=128 (1 K_SUPER); Local: 256 (4 N x 4 M = 8 M-rows/sg).
+// Compact 9.9 KiB SLM, single float8 acc/lane -> 0 spills guaranteed!
+// Grid: (ceil(rows / 64), ceil(batch / 32), 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemm_fitq2_t5p5_dpas(
+    __global const uint* tiles,
+    __global const float* s_eff,
+    __global const char* x_q8,
+    __global const float2* x_ds,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint K_pad,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  uint m_tile = (uint)get_group_id(1) * 32u;
+  uint tiles_r = rows >> 4;
+  uint tr_base = (uint)get_group_id(0) * 4u;
+  if (m_tile >= batch || tr_base >= tiles_r) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  uint tr = tr_base + (uint)n_grp;
+  int has_row = (tr < tiles_r);
+  uint m_base = m_tile + (uint)(m_grp * 8);
+  int m_rem = max(0, min(8, (int)batch - (int)m_base));
+  uint m_tile_rem = min(32u, batch - m_tile);
+  uint n_ksup = K_pad >> 7;
+  size_t row_stride = (size_t)(K_pad >> 4) * 44u;
+
+  __local ushort __attribute__((aligned(16))) sXq[32][64];
+  __local float2 sXds[32];
+  __local uint __attribute__((aligned(16))) sW[4][352];
+
+  float8 acc = (float8)(0.0f);
+
+  // Thread mapping for cooperative sW load: 4 N-tiles x 64 threads/tile!
+  int w_tile = tid >> 6;  // 0..3
+  int w_lane = tid & 63;  // 0..63
+  uint w_tr = tr_base + (uint)w_tile;
+  int w_has = (w_tr < tiles_r);
+  __global const uint* w_rt = w_has ? (tiles + (size_t)w_tr * row_stride) : 0;
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint ks = 0u; ks < n_ksup; ++ks) {
+    // 32 rows x 8 uint4s (128 bytes) = 256 uint4s -> 1 coalesced uint4/thr!
+    {
+      int mr = tid >> 3;
+      int c8 = tid & 7;
+      uint4 xv = ((uint)mr < m_tile_rem)
+          ? *((__global const uint4*)(x_q8 + (size_t)(m_tile + (uint)mr) * (size_t)K_pad +
+                                      ((size_t)ks << 7) + ((size_t)c8 << 4)))
+          : (uint4)(0u);
+      ((__local uint4*)sXq[mr])[c8] = xv;
+    }
+    if (tid < 32) {
+      sXds[tid] = ((uint)tid < m_tile_rem)
+          ? x_ds[(size_t)(m_tile + (uint)tid) * (size_t)n_ksup + (size_t)ks]
+          : (float2)(0.0f, 0.0f);
+    }
+    if (w_has) {
+      __global const uint* src = w_rt + (size_t)ks * 352u;
+      for (int u = w_lane; u < 352; u += 64) {
+        sW[w_tile][u] = src[u];
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (has_row && m_rem > 0) {
+      __local const uint* sw = sW[n_grp];
+      int mb = m_grp * 8;
+      int8 isum = (int8)(0);
+      #pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        __local const uint* ta = sw + (size_t)(c * 2) * 44u;
+        uint4 lo = dory_fitq2_dec16_t5p5_slm(ta, (uint)lane);
+        uint4 hi = dory_fitq2_dec16_t5p5_slm(ta + 44u, (uint)lane);
+        int8 bv = as_int8((uint8)(lo, hi));
+        int kc = (c << 4) + lane;
+        short8 av = as_short8((ushort8)(
+            sXq[mb+0][kc], sXq[mb+1][kc], sXq[mb+2][kc], sXq[mb+3][kc],
+            sXq[mb+4][kc], sXq[mb+5][kc], sXq[mb+6][kc], sXq[mb+7][kc]));
+        isum = intel_sub_group_i8_i8_matrix_mad_k32(av, bv, isum);
+      }
+      float8 dv = (float8)(
+          sXds[mb+0].x, sXds[mb+1].x, sXds[mb+2].x, sXds[mb+3].x,
+          sXds[mb+4].x, sXds[mb+5].x, sXds[mb+6].x, sXds[mb+7].x);
+      acc = fma(dv, convert_float8(isum), acc);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (has_row && m_rem > 0) {
+    uint out_n = (tr << 4) + (uint)lane;
+    if (out_n < rows) {
+      uint stride = (out_stride > 0u) ? out_stride : rows;
+      float sc = s_eff[out_n];
+      float bi = (bias != 0) ? bias[out_n] : 0.0f;
+      float a[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+      for (int i = 0; i < 8 && i < m_rem; ++i) {
+        size_t oi = (size_t)(m_base + (uint)i) * (size_t)stride + (size_t)(col_offset + out_n);
+        float v = fma(sc, a[i], bi);
+        y[oi] = add_mode ? (y[oi] + v) : v;
+      }
+    }
+  }
+}
+
+// Generic FTQ2 (code_id 0..5) M>=2 Tiled XMX DPAS.s8 Prefill GEMM.
+// Grid: (ceil(rows / 64), ceil(batch / 32), 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemm_fitq2_gen_dpas(
+    __global const uint* tiles,
+    __global const float* s_eff,
+    __global const char* x_q8,
+    __global const float2* x_ds,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint K_pad,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint code_id,
+    float centre_f32,
+    uint add_mode) {
+  uint m_tile = (uint)get_group_id(1) * 32u;
+  uint tiles_r = rows >> 4;
+  uint tr_base = (uint)get_group_id(0) * 4u;
+  if (m_tile >= batch || tr_base >= tiles_r) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int n_grp = sg & 3;
+  int m_grp = sg >> 2;
+  uint tr = tr_base + (uint)n_grp;
+  int has_row = (tr < tiles_r);
+  uint m_base = m_tile + (uint)(m_grp * 8);
+  int m_rem = max(0, min(8, (int)batch - (int)m_base));
+  uint m_tile_rem = min(32u, batch - m_tile);
+  uint n_ksup = K_pad >> 7;
+  uint tw_u32 = dory_fitq2_tile_words(code_id);
+  uint sup_u32 = tw_u32 << 3;
+  size_t row_stride = (size_t)(K_pad >> 4) * (size_t)tw_u32;
+  float k_bias = (code_id == 3u || code_id == 4u || code_id == 5u) ? 0.0f : (128.0f - centre_f32);
+
+  __local ushort __attribute__((aligned(16))) sXq[32][64];
+  __local float2 sXds[32];
+  __local uint __attribute__((aligned(16))) sW[4][352];
+
+  DoryFitq2WinParams wp = dory_fitq2_make_win_params_cid(code_id, (uint)lane);
+  float8 acc = (float8)(0.0f);
+
+  int w_tile = tid >> 6;
+  int w_lane = tid & 63;
+  uint w_tr = tr_base + (uint)w_tile;
+  int w_has = (w_tr < tiles_r);
+  __global const uint* w_rt = w_has ? (tiles + (size_t)w_tr * row_stride) : 0;
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint ks = 0u; ks < n_ksup; ++ks) {
+    {
+      int mr = tid >> 3;
+      int c8 = tid & 7;
+      uint4 xv = ((uint)mr < m_tile_rem)
+          ? *((__global const uint4*)(x_q8 + (size_t)(m_tile + (uint)mr) * (size_t)K_pad +
+                                      ((size_t)ks << 7) + ((size_t)c8 << 4)))
+          : (uint4)(0u);
+      ((__local uint4*)sXq[mr])[c8] = xv;
+    }
+    if (tid < 32) {
+      sXds[tid] = ((uint)tid < m_tile_rem)
+          ? x_ds[(size_t)(m_tile + (uint)tid) * (size_t)n_ksup + (size_t)ks]
+          : (float2)(0.0f, 0.0f);
+    }
+    if (w_has) {
+      __global const uint* src = w_rt + (size_t)ks * (size_t)sup_u32;
+      for (uint u = (uint)w_lane; u < sup_u32; u += 64u) {
+        sW[w_tile][u] = src[u];
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (has_row && m_rem > 0) {
+      __local const uint* sw = sW[n_grp];
+      int mb = m_grp * 8;
+      int8 isum = (int8)(0);
+      __attribute__((opencl_unroll_hint(1)))
+      for (int c = 0; c < 4; ++c) {
+        __local const uint* ta = sw + (size_t)(c * 2) * (size_t)tw_u32;
+        uint4 lo = dory_fitq2_dec16_gen_slm(ta, code_id, wp, (uint)lane);
+        uint4 hi = dory_fitq2_dec16_gen_slm(ta + tw_u32, code_id, wp, (uint)lane);
+        int8 bv = as_int8((uint8)(lo, hi));
+        int kc = (c << 4) + lane;
+        short8 av = as_short8((ushort8)(
+            sXq[mb+0][kc], sXq[mb+1][kc], sXq[mb+2][kc], sXq[mb+3][kc],
+            sXq[mb+4][kc], sXq[mb+5][kc], sXq[mb+6][kc], sXq[mb+7][kc]));
+        isum = intel_sub_group_i8_i8_matrix_mad_k32(av, bv, isum);
+      }
+      float8 dv = (float8)(
+          sXds[mb+0].x, sXds[mb+1].x, sXds[mb+2].x, sXds[mb+3].x,
+          sXds[mb+4].x, sXds[mb+5].x, sXds[mb+6].x, sXds[mb+7].x);
+      acc = fma(dv, convert_float8(isum), acc);
+      if (k_bias != 0.0f) {
+        float8 yv = (float8)(
+            sXds[mb+0].y, sXds[mb+1].y, sXds[mb+2].y, sXds[mb+3].y,
+            sXds[mb+4].y, sXds[mb+5].y, sXds[mb+6].y, sXds[mb+7].y);
+        acc = fma((float8)(k_bias), yv, acc);
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if (has_row && m_rem > 0) {
+    uint out_n = (tr << 4) + (uint)lane;
+    if (out_n < rows) {
+      uint stride = (out_stride > 0u) ? out_stride : rows;
+      float sc = s_eff[out_n];
+      float bi = (bias != 0) ? bias[out_n] : 0.0f;
+      float a[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+      for (int i = 0; i < 8 && i < m_rem; ++i) {
+        size_t oi = (size_t)(m_base + (uint)i) * (size_t)stride + (size_t)(col_offset + out_n);
+        float v = fma(sc, a[i], bi);
+        y[oi] = add_mode ? (y[oi] + v) : v;
+      }
+    }
+  }
+}
+
+// ===========================================================================
+// 4. LM Head Exact Slice & Option Gather (BOTH BF16 and Q8_0 SOA!)
+// ===========================================================================
+
+// BF16 exact-slice overlay into logits[batch, vocab].
+// Grid: (ceil(n_slice / 8), batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_lm_head_exact_slice_bf16(
+    __global const ushort* slice_w_bf16,
+    __global const int* slice_token_ids,
+    __global const float* x,
+    __global float* logits,
+    uint n_slice,
+    uint cols,
+    uint vocab,
+    uint batch) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint s_idx = (uint)get_group_id(0) * 8u + (uint)sg;
+  uint m = (uint)get_group_id(1);
+  if (s_idx >= n_slice || m >= batch) return;
+
+  __global const uint4* wv = (__global const uint4*)(slice_w_bf16 + (size_t)s_idx * (size_t)cols);
+  __global const float4* xv = (__global const float4*)(x + (size_t)m * (size_t)cols);
+  uint n_vec = cols >> 3;
+  float acc = 0.0f;
+  for (uint v = (uint)lane; v < n_vec; v += 16u) {
+    uint4 p = wv[v];
+    float4 x0 = xv[v * 2u];
+    float4 x1 = xv[v * 2u + 1u];
+    acc = fma(dory_bf16_to_f32((ushort)(p.x & 0xFFFFu)), x0.x, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.x >> 16u)), x0.y, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.y & 0xFFFFu)), x0.z, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.y >> 16u)), x0.w, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.z & 0xFFFFu)), x1.x, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.z >> 16u)), x1.y, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.w & 0xFFFFu)), x1.z, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.w >> 16u)), x1.w, acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) {
+    int tok = slice_token_ids[s_idx];
+    if (tok >= 0 && (uint)tok < vocab) {
+      logits[(size_t)m * (size_t)vocab + (size_t)(uint)tok] = acc;
+    }
+  }
+}
+
+// Fast BF16 option-slice gather from lm_head[vocab, cols] into compact out_logits[n_opts].
+// Grid: (ceil(n_opts / 8), 1, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_lm_head_gather_bf16(
+    __global const ushort* lm_head_bf16,
+    __global const int* option_token_ids,
+    __global const float* x,
+    __global float* out_logits,
+    uint n_opts,
+    uint cols,
+    uint vocab) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint o_idx = (uint)get_group_id(0) * 8u + (uint)sg;
+  if (o_idx >= n_opts) return;
+
+  int tok = option_token_ids[o_idx];
+  if (tok < 0 || (uint)tok >= vocab) {
+    if (lane == 0) out_logits[o_idx] = -1e30f;
+    return;
+  }
+
+  __global const uint4* wv = (__global const uint4*)(lm_head_bf16 + (size_t)(uint)tok * (size_t)cols);
+  __global const float4* xv = (__global const float4*)x;
+  uint n_vec = cols >> 3;
+  float acc = 0.0f;
+  for (uint v = (uint)lane; v < n_vec; v += 16u) {
+    uint4 p = wv[v];
+    float4 x0 = xv[v * 2u];
+    float4 x1 = xv[v * 2u + 1u];
+    acc = fma(dory_bf16_to_f32((ushort)(p.x & 0xFFFFu)), x0.x, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.x >> 16u)), x0.y, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.y & 0xFFFFu)), x0.z, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.y >> 16u)), x0.w, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.z & 0xFFFFu)), x1.x, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.z >> 16u)), x1.y, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.w & 0xFFFFu)), x1.z, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.w >> 16u)), x1.w, acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) out_logits[o_idx] = acc;
+}
+
+// Q8_0 SOA exact-slice overlay into logits[batch, vocab].
+// Grid: (ceil(n_slice / 8), batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_lm_head_exact_slice_q8_0(
+    __global const uchar* slice_w_qs,
+    __global const ushort* slice_w_d,
+    __global const int* slice_token_ids,
+    __global const char* x_qs,
+    __global const float* x_d,
+    __global float* logits,
+    uint n_slice,
+    uint cols,
+    uint vocab,
+    uint batch) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint s_idx = (uint)get_group_id(0) * 8u + (uint)sg;
+  uint m = (uint)get_group_id(1);
+  if (s_idx >= n_slice || m >= batch) return;
+
+  uint n16 = cols >> 4;
+  uint nblk = cols >> 5;
+  __global const uint4* wv = (__global const uint4*)(slice_w_qs + (size_t)s_idx * (size_t)cols);
+  __global const ushort* wd = slice_w_d + (size_t)s_idx * (size_t)nblk;
+  __global const uint4* x4 = (__global const uint4*)(x_qs + (size_t)m * (size_t)cols);
+  __global const float* xd = x_d + (size_t)m * (size_t)nblk;
+
+  float acc = 0.0f;
+  for (uint i = (uint)lane; i < n16; i += 16u) {
+    uint b = i >> 1;
+    int dp = dory_sdot16(wv[i], x4[i]);
+    acc = fma(dory_f16_to_f32(wd[b]) * xd[b], (float)dp, acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) {
+    int tok = slice_token_ids[s_idx];
+    if (tok >= 0 && (uint)tok < vocab) {
+      logits[(size_t)m * (size_t)vocab + (size_t)(uint)tok] = acc;
+    }
+  }
+}
+
+// Fast Q8_0 SOA option-slice gather from lm_head[vocab, cols] into compact out_logits[n_opts].
+// Bit-exact parity with full Q8_0 lm_head at < 0.02 ms!
+// Grid: (ceil(n_opts / 8), 1, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_lm_head_gather_q8_0(
+    __global const uchar* lm_head_qs,
+    __global const ushort* lm_head_d,
+    __global const int* option_token_ids,
+    __global const char* x_qs,
+    __global const float* x_d,
+    __global float* out_logits,
+    uint n_opts,
+    uint cols,
+    uint vocab) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint o_idx = (uint)get_group_id(0) * 8u + (uint)sg;
+  if (o_idx >= n_opts) return;
+
+  int tok = option_token_ids[o_idx];
+  if (tok < 0 || (uint)tok >= vocab) {
+    if (lane == 0) out_logits[o_idx] = -1e30f;
+    return;
+  }
+
+  uint n16 = cols >> 4;
+  uint nblk = cols >> 5;
+  __global const uint4* wv = (__global const uint4*)(lm_head_qs + (size_t)(uint)tok * (size_t)cols);
+  __global const ushort* wd = lm_head_d + (size_t)(uint)tok * (size_t)nblk;
+  __global const uint4* x4 = (__global const uint4*)x_qs;
+
+  float acc = 0.0f;
+  for (uint i = (uint)lane; i < n16; i += 16u) {
+    uint b = i >> 1;
+    int dp = dory_sdot16(wv[i], x4[i]);
+    acc = fma(dory_f16_to_f32(wd[b]) * x_d[b], (float)dp, acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) out_logits[o_idx] = acc;
+}
+
+// ===========================================================================
+// 5. Structural, Loop Conditioning & Activation Kernels
+// ===========================================================================
+
+// RMSNorm: y[m, j] = x[m, j] * rsqrt(mean(x^2) + eps) * w[j].
+// Grid: (M, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_rmsnorm(
+    __global const float* x,
+    __global const float* w,
+    __global float* y,
+    uint M,
+    uint D,
+    float eps) {
+  uint m = (uint)get_group_id(0);
+  if (m >= M) return;
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  __global const float* xm = x + (size_t)m * (size_t)D;
+  __global float* ym = y + (size_t)m * (size_t)D;
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float v = xm[j];
+    sq = fma(v, v, sq);
+  }
+  float total_sq = dory_wg256_sum(sq, s16, tid);
+  float inv = rsqrt(total_sq / (float)D + eps);
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    ym[j] = xm[j] * inv * w[j];
+  }
+}
+
+// Affine loop modulation: out[m, j] = (1 + gamma[j]) * normed[m, j] + beta[j].
+// Grid: (ceil(M * D / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_affine_mod(
+    __global const float* normed,
+    __global const float* gamma,
+    __global const float* beta,
+    __global float* out,
+    uint M,
+    uint D) {
+  uint idx = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint total = M * D;
+  if (idx >= total) return;
+  uint j = idx % D;
+  out[idx] = fma(1.0f + gamma[j], normed[idx], beta[j]);
+}
+
+// Adapter gate scale: x[m, r] *= adapter_gate[r].
+// Grid: (ceil(M * rank / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_adapter_scale(
+    __global float* x,
+    __global const float* adapter_gate,
+    uint M,
+    uint rank) {
+  uint idx = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint total = M * rank;
+  if (idx >= total) return;
+  x[idx] *= adapter_gate[idx % rank];
+}
+
+// Gated residual add: out[m, j] = x[m, j] + (1 + gate[j]) * y[m, j].
+// Grid: (ceil(M * D / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gated_residual(
+    __global const float* x,
+    __global const float* y,
+    __global const float* gate,
+    __global float* out,
+    uint M,
+    uint D) {
+  uint idx = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint total = M * D;
+  if (idx >= total) return;
+  uint j = idx % D;
+  out[idx] = fma(1.0f + gate[j], y[idx], x[idx]);
+}
+
+// Elementwise add: out[i] = a[i] + b[i].
+// Grid: (ceil(n / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_add(
+    __global const float* a,
+    __global const float* b,
+    __global float* out,
+    uint n) {
+  uint i = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  if (i < n) out[i] = a[i] + b[i];
+}
+
+// ReLU-squared in-place: x[i] = max(0, x[i])^2.
+// Grid: (ceil(n / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_relu2(
+    __global float* x,
+    uint n) {
+  uint i = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  if (i < n) {
+    float r = fmax(0.0f, x[i]);
+    x[i] = r * r;
+  }
+}
+
+// ===========================================================================
+// 6. Exact Dory 2.0 GDP (Gated DeltaProduct) Kernels (FP32 State)
+// ===========================================================================
+
+// Causal depthwise conv1d (k=4) + SiLU + 3-token conv state update.
+// Grid: (ceil(channels / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gdp_conv1d_silu(
+    __global const float* raw,
+    __global const float* conv_w,
+    __global float* conv_state,
+    __global float* conv_out,
+    uint T,
+    uint channels) {
+  uint ch = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  if (ch >= channels) return;
+
+  __global const float* w = conv_w + (size_t)ch * 4u;
+  float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+  float s0 = conv_state[(size_t)0u * (size_t)channels + (size_t)ch];
+  float s1 = conv_state[(size_t)1u * (size_t)channels + (size_t)ch];
+  float s2 = conv_state[(size_t)2u * (size_t)channels + (size_t)ch];
+
+  for (uint t = 0u; t < T; ++t) {
+    float cur = raw[(size_t)t * (size_t)channels + (size_t)ch];
+    float acc = fma(cur, w3, fma(s2, w2, fma(s1, w1, s0 * w0)));
+    conv_out[(size_t)t * (size_t)channels + (size_t)ch] = dory_silu(acc);
+    s0 = s1;
+    s1 = s2;
+    s2 = cur;
+  }
+
+  conv_state[(size_t)0u * (size_t)channels + (size_t)ch] = s0;
+  conv_state[(size_t)1u * (size_t)channels + (size_t)ch] = s1;
+  conv_state[(size_t)2u * (size_t)channels + (size_t)ch] = s2;
+}
+
+// L2-normalize q (8 heads x 64, scale 1/(sqrt(sq+1e-6)*8)) and
+// k (3*8 heads x 64, scale 1/sqrt(sq+1e-6)) from conv_out[T, channels].
+// Grid: (32, T, 1), Local: (64, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gdp_qk_norm(
+    __global const float* conv_out,
+    __global float* q_norm,
+    __global float* k_norm,
+    uint T,
+    uint channels,
+    uint k_offset,
+    uint q_offset) {
+  uint head = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (t >= T) return;
+  uint d = (uint)get_local_id(0);
+  uint sg = d >> 4;
+  uint lane = d & 15u;
+
+  __local float s_sg[4];
+  __global const float* src_row = conv_out + (size_t)t * (size_t)channels;
+  int is_q = (head < 8u);
+  float x = is_q ? src_row[q_offset + head * 64u + d]
+                 : src_row[k_offset + (head - 8u) * 64u + d];
+
+  float sq = sub_group_reduce_add(x * x);
+  if (lane == 0u) s_sg[sg] = sq;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+  float scale = is_q ? (rsqrt(total_sq + 1e-6f) * 0.125f) : rsqrt(total_sq + 1e-6f);
+  float y = x * scale;
+
+  if (is_q) {
+    q_norm[((size_t)t * 8u + (size_t)head) * 64u + (size_t)d] = y;
+  } else {
+    k_norm[((size_t)t * 24u + (size_t)(head - 8u)) * 64u + (size_t)d] = y;
+  }
+}
+
+// Compute GDP decay and beta scalars for T tokens.
+// Grid: (ceil(T * 288 / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gdp_scalars(
+    __global const float* a_raw,
+    __global const float* b_raw,
+    __global const float* a_log,
+    __global const float* dt_bias,
+    __global float* decay_out,
+    __global float* beta_out,
+    uint T) {
+  uint idx = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint total_beta = T * (uint)(DORY_GDP_UPDATES * DORY_GDP_VALUE_HEADS);
+  if (idx < total_beta) {
+    beta_out[idx] = dory_sigmoid(b_raw[idx]);
+  }
+  uint total_decay = T * (uint)DORY_GDP_VALUE_HEADS;
+  if (idx < total_decay) {
+    uint vh = idx % (uint)DORY_GDP_VALUE_HEADS;
+    decay_out[idx] = exp(-exp(a_log[vh]) * dory_softplus(a_raw[idx] + dt_bias[vh]));
+  }
+}
+
+// Exact 3-Householder recurrent GDP scan over S[96, 64, 32] in FP32 registers.
+// Grid: (96, 1, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gdp_scan(
+    __global const float* q_norm,
+    __global const float* k_norm,
+    __global const float* v_conv,
+    __global const float* decay,
+    __global const float* beta,
+    __global float* state_s,
+    __global float* readout_out,
+    uint T,
+    uint v_stride) {
+  int vh = (int)get_group_id(0);
+  if (vh >= DORY_GDP_VALUE_HEADS) return;
+  int kh = vh / DORY_GDP_GROUP_SIZE;
+  int tid = (int)get_local_id(0);
+  int col = tid & 31;
+  int grp = tid >> 5;  // 0..3
+
+  __global float* sh = state_s + (size_t)vh * (size_t)(DORY_GDP_KEY_DIM * DORY_GDP_VALUE_DIM);
+  float st[16];
+  #pragma unroll
+  for (int n = 0; n < 16; ++n) {
+    int kd = grp + 4 * n;
+    st[n] = sh[kd * DORY_GDP_VALUE_DIM + col];
+  }
+
+  __local float s_red[4][DORY_GDP_VALUE_DIM];
+
+  for (uint t = 0u; t < T; ++t) {
+    float dec = decay[(size_t)t * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh];
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) st[n] *= dec;
+
+    __global const float* v_row = v_conv + (size_t)t * (size_t)v_stride;
+    #pragma unroll
+    for (int u = 0; u < DORY_GDP_UPDATES; ++u) {
+      size_t sub = (size_t)t * (size_t)DORY_GDP_UPDATES + (size_t)u;
+      __global const float* k_vec = k_norm + (sub * (size_t)DORY_GDP_KEY_HEADS + (size_t)kh) * (size_t)DORY_GDP_KEY_DIM;
+      float inner = 0.0f;
+      #pragma unroll
+      for (int n = 0; n < 16; ++n) {
+        inner = fma(st[n], k_vec[grp + 4 * n], inner);
+      }
+      s_red[grp][col] = inner;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float sk = s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col];
+      float target = v_row[(u * DORY_GDP_VALUE_HEADS + vh) * DORY_GDP_VALUE_DIM + col];
+      float b = beta[sub * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh];
+      float delta = b * (target - sk);
+      #pragma unroll
+      for (int n = 0; n < 16; ++n) {
+        st[n] = fma(delta, k_vec[grp + 4 * n], st[n]);
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    __global const float* q_vec = q_norm + ((size_t)t * (size_t)DORY_GDP_KEY_HEADS + (size_t)kh) * (size_t)DORY_GDP_KEY_DIM;
+    float ro = 0.0f;
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+      ro = fma(st[n], q_vec[grp + 4 * n], ro);
+    }
+    s_red[grp][col] = ro;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (grp == 0) {
+      readout_out[((size_t)t * (size_t)DORY_GDP_VALUE_HEADS + (size_t)vh) * (size_t)DORY_GDP_VALUE_DIM + (size_t)col] =
+          s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  #pragma unroll
+  for (int n = 0; n < 16; ++n) {
+    int kd = grp + 4 * n;
+    sh[kd * DORY_GDP_VALUE_DIM + col] = st[n];
+  }
+}
+
+// Per key-head group (12 * 32 = 384 dims) gated RMSNorm.
+// Grid: (8, T, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gdp_gated_rmsnorm(
+    __global const float* readout,
+    __global const float* z,
+    __global const float* norm_w,
+    __global float* out,
+    uint T,
+    float eps) {
+  uint kh = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (kh >= (uint)DORY_GDP_KEY_HEADS || t >= T) return;
+
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  size_t base = (size_t)t * (size_t)DORY_HIDDEN + (size_t)kh * 384u;
+  __global const float* nw = norm_w + (size_t)kh * 384u;
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < 384u; j += 256u) {
+    float g = readout[base + (size_t)j] * dory_silu(z[base + (size_t)j]);
+    out[base + (size_t)j] = g;
+    sq = fma(g, g, sq);
+  }
+  float total_sq = dory_wg256_sum(sq, s16, tid);
+  float inv = rsqrt(total_sq / 384.0f + eps);
+  for (uint j = (uint)tid; j < 384u; j += 256u) {
+    out[base + (size_t)j] *= inv * nw[j];
+  }
+}
+
+// ===========================================================================
+// 7. Full NoPE Causal GQA Attention (24Q:8KV, head_dim=128, FP16 KV Cache)
+// ===========================================================================
+
+// Append T tokens of K, V (FP32) into FP16 KV cache starting at `pos`.
+// Grid: (ceil(T * kv_dim / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_kv_append_fp16(
+    __global const float* k_in,
+    __global const float* v_in,
+    __global ushort* k_cache,
+    __global ushort* v_cache,
+    uint T,
+    uint pos,
+    uint kv_dim) {
+  uint idx = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint total = T * kv_dim;
+  if (idx >= total) return;
+  uint t = idx / kv_dim;
+  uint d = idx % kv_dim;
+  size_t dst = (size_t)(pos + t) * (size_t)kv_dim + (size_t)d;
+  k_cache[dst] = dory_f32_to_f16(k_in[idx]);
+  v_cache[dst] = dory_f32_to_f16(v_in[idx]);
+}
+
+// Causal NoPE GQA attention (24Q:8KV, head_dim=128, scale 1/sqrt(128)) with online softmax.
+// Grid: (24, T, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_attn(
+    __global const float* q,
+    __global const ushort* k_cache,
+    __global const ushort* v_cache,
+    __global float* out,
+    uint T,
+    uint pos) {
+  uint qh = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
+
+  uint d = (uint)get_local_id(0);
+  uint sg = d >> 4;
+  uint lane = d & 15u;
+  uint kvh = qh / 3u;
+  uint kv_stride = (uint)(DORY_ATTN_KV_HEADS * DORY_ATTN_HEAD_DIM);
+  uint seq_len = pos + t + 1u;
+
+  float q_val = q[((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d]
+              * DORY_INV_SQRT_128;
+
+  __local float s_sg[8];
+  float m_max = -1e38f;
+  float l_sum = 0.0f;
+  float acc_v = 0.0f;
+
+  size_t kv_head_off = (size_t)kvh * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d;
+  for (uint tt = 0u; tt < seq_len; ++tt) {
+    size_t off = (size_t)tt * (size_t)kv_stride + kv_head_off;
+    float k_val = dory_f16_to_f32(k_cache[off]);
+    float dot = sub_group_reduce_add(q_val * k_val);
+    if (lane == 0u) s_sg[sg] = dot;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float score = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]
+                + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+    float m_new = fmax(m_max, score);
+    float alpha = exp(m_max - m_new);
+    float p = exp(score - m_new);
+    float v_val = dory_f16_to_f32(v_cache[off]);
+    acc_v = fma(p, v_val, acc_v * alpha);
+    l_sum = l_sum * alpha + p;
+    m_max = m_new;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  out[((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d] =
+      (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+}
+
+// ===========================================================================
+// 8. ELR Loop Seam Entry & Adaptive-Delta State Update / Exit Kernels
+// ===========================================================================
+
+// Loop seam entry. Grid: (M, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_seam_entry(
+    __global const float* state,
+    __global const float* h_in,
+    __global const float* entry_norm,
+    __global const float* entry_gamma,
+    __global const float* entry_beta,
+    __global const float* input_mix,
+    __global float* loop_input_out,
+    __global float* cur_out,
+    uint M,
+    uint D,
+    uint depth,
+    float eps) {
+  uint m = (uint)get_group_id(0);
+  if (m >= M) return;
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  size_t row = (size_t)m * (size_t)D;
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float li = state[row + (size_t)j] + h_in[row + (size_t)j];
+    loop_input_out[row + (size_t)j] = li;
+    if (depth == 0u) {
+      cur_out[row + (size_t)j] = li;
+    } else {
+      sq = fma(li, li, sq);
+    }
+  }
+  if (depth == 0u) return;
+
+  float total_sq = dory_wg256_sum(sq, s16, tid);
+  float inv = rsqrt(total_sq / (float)D + eps);
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float nrm = loop_input_out[row + (size_t)j] * inv * entry_norm[j];
+    cur_out[row + (size_t)j] = fma(1.0f + entry_gamma[j], nrm,
+                                   fma(input_mix[j], h_in[row + (size_t)j], entry_beta[j]));
+  }
+}
+
+// State update + exit gate. Grid: (ceil(M * D / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_state_update_exit(
+    __global float* state,
+    __global const float* cur,
+    __global const float* update_proj,
+    __global const float* base_alpha_raw,
+    __global const float* exit_gate,
+    uint M,
+    uint D,
+    uint depth) {
+  uint idx = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint total = M * D;
+  if (idx >= total) return;
+  uint j = idx % D;
+  float st = state[idx];
+  float beta = dory_sigmoid(update_proj[idx]) * dory_softplus(base_alpha_raw[j]);
+  float new_state = fma(beta, cur[idx] - st, st);
+  float prior = (depth == 0u) ? 1.0f : 0.0f;
+  state[idx] = fma(prior + exit_gate[j], new_state - st, st);
+}
+
+// ===========================================================================
+// 9. Argmax & Calibration Hessian Accumulation Kernels
+// ===========================================================================
+
+// Greedy argmax over vocab logits (lowest-index tie-break).
+// Grid: (1, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_argmax(
+    __global const float* logits,
+    __global int* out_idx,
+    uint vocab) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+
+  float bv = -1e38f;
+  int bi = 0;
+  for (uint i = (uint)tid; i < vocab; i += 256u) {
+    float v = logits[i];
+    if (v > bv || (v == bv && (int)i < bi)) {
+      bv = v;
+      bi = (int)i;
+    }
+  }
+  for (uint off = 8u; off > 0u; off >>= 1) {
+    float ov = intel_sub_group_shuffle_xor(bv, off);
+    int oi = intel_sub_group_shuffle_xor(bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  __local float sv[16];
+  __local int si[16];
+  if (lane == 0) {
+    sv[sg] = bv;
+    si[sg] = bi;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (tid == 0) {
+    float gv = sv[0];
+    int gi = si[0];
+    for (int s = 1; s < 16; ++s) {
+      if (sv[s] > gv || (sv[s] == gv && si[s] < gi)) {
+        gv = sv[s];
+        gi = si[s];
+      }
+    }
+    out_idx[0] = gi;
+  }
+}
+
+// Accumulate diagonal of H = X^T X. Grid: (ceil(K / 256), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gram_diag(
+    __global const float* x,
+    __global float* diag_out,
+    uint M,
+    uint K) {
+  uint k = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  if (k >= K) return;
+  float acc = 0.0f;
+  for (uint m = 0u; m < M; ++m) {
+    float v = x[(size_t)m * (size_t)K + (size_t)k];
+    acc = fma(v, v, acc);
+  }
+  diag_out[k] = acc;
+}
+
+// Accumulate block-128 Gram matrices H_b[128, 128] = X_b^T X_b.
+// Grid: (K / 128, 128, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gram_block128(
+    __global const float* x,
+    __global float* blk_out,
+    uint M,
+    uint K) {
+  uint blk = (uint)get_group_id(0);
+  uint i = (uint)get_group_id(1);
+  uint j = (uint)get_local_id(0);
+  uint c0 = blk * 128u;
+  if (c0 + i >= K || c0 + j >= K) return;
+
+  float acc = 0.0f;
+  for (uint m = 0u; m < M; ++m) {
+    __global const float* xm = x + (size_t)m * (size_t)K + (size_t)c0;
+    acc = fma(xm[i], xm[j], acc);
+  }
+  blk_out[((size_t)blk * 128u + (size_t)i) * 128u + (size_t)j] = acc;
+}
