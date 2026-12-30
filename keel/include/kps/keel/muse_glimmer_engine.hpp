@@ -8089,6 +8089,9 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* fast_qgkv_two32 = nullptr;
     const GpuKernelInfo* fast_q8_line32_open = nullptr;
     const GpuKernelInfo* fast_t3p5_mm_line32_open = nullptr;
+    const GpuKernelInfo* fast_loop_down = nullptr;
+    const GpuKernelInfo* fast_loop_down_sum = nullptr;
+    const GpuKernelInfo* fast_loop_apply = nullptr;
     const GpuKernelInfo* fast_tree_edges = nullptr;
     const GpuKernelInfo* fast_tree_pick = nullptr;
     const GpuKernelInfo* fast_dedup = nullptr;
@@ -8921,6 +8924,9 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_fast_qgkv_two32_ds69", k_.fast_qgkv_two32);
     (void)try_find_sub("k_fast_q8_line32_open_ds70", k_.fast_q8_line32_open);
     (void)try_find_sub("k_fast_t3p5_mm_line32_open_ds53", k_.fast_t3p5_mm_line32_open);
+    (void)try_find_sub("k_fast_loop_down", k_.fast_loop_down);
+    (void)try_find_sub("k_fast_loop_down_sum", k_.fast_loop_down_sum);
+    (void)try_find_sub("k_fast_loop_apply", k_.fast_loop_apply);
     (void)try_find_sub("k_fast_tree_edges", k_.fast_tree_edges);
     (void)try_find_sub("k_fast_tree_pick_ds60", k_.fast_tree_pick);
     (void)try_find_sub("k_fast_dedup", k_.fast_dedup);
@@ -25218,6 +25224,30 @@ class MuseGlimmerEngine {
       auto emit_loop_ctrl_site = [&](const DevLoopLayer& lcl, uint64_t x_in_va, int32_t site_idx, uint64_t x_out_va) -> bool {
         const uint64_t msg_c_va =
             loop_msgs_va + static_cast<size_t>(site_idx) * static_cast<size_t>(M) * static_cast<size_t>(D) * sizeof(float);
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+        // 64 pieces x 64 rows x 64 ranks of partial sums, and 64 x 64 sums of squares (loop_ss_part always has that room).
+        constexpr int32_t kPieces = 64;
+        if (M >= 4 && M <= 64 && loop_rank_ == 64 && D == 6656 && opts_.max_batch >= 2 * kPieces && k_.fast_loop_down != nullptr &&
+            k_.fast_loop_down_sum != nullptr && k_.fast_loop_apply != nullptr) {
+          const size_t si = static_cast<size_t>(site_idx);
+          return emit(k_.fast_loop_down, static_cast<uint32_t>((M + 31) / 32), kPieces, 1, 128, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(x_in_va, err) && kp.push_ptr(msg_c_va, err) && kp.push_ptr(lcl.down_va[si], err) &&
+                               kp.push_ptr(loop_z_part_va, err) && kp.push_ptr(loop_ss_part_va, err) && kp.push<int32_t>(M, err) &&
+                               kp.push<int32_t>(D, err);
+                      }) &&
+                 emit(k_.fast_loop_down_sum, static_cast<uint32_t>(M), 1, 1, 64, 1, 1,
+                      [&](GpuArgPacker& kp) {
+                        return kp.push_ptr(loop_z_part_va, err) && kp.push_ptr(loop_ss_part_va, err) && kp.push_ptr(loop_z_va, err) &&
+                               kp.push<int32_t>(kPieces, err) && kp.push<int32_t>(D, err) && kp.push<float>(kLoopCtrlEps, err);
+                      }) &&
+                 emit(k_.fast_loop_apply, static_cast<uint32_t>(D / 52), 1, 1, 128, 1, 1, [&](GpuArgPacker& kp) {
+                   return kp.push_ptr(x_in_va, err) && kp.push_ptr(msg_c_va, err) && kp.push_ptr(loop_z_va, err) &&
+                          kp.push_ptr(lcl.gain_va[si], err) && kp.push_ptr(lcl.forget_va[si], err) && kp.push_ptr(x_out_va, err) &&
+                          kp.push<int32_t>(M, err) && kp.push<int32_t>(D, err);
+                 });
+        }
+#endif
         const bool use_apply_m32 = (M >= 4 && k_.loop_ctrl_apply_m32 != nullptr);
         const GpuKernelInfo* k_apply = use_apply_m32 ? k_.loop_ctrl_apply_m32 : k_.loop_ctrl_apply;
         const uint32_t apply_gx = use_apply_m32 ? static_cast<uint32_t>((D + 31) / 32)

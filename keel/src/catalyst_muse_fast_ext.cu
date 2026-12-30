@@ -254,3 +254,20 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     k_fast_dedup(const int32_t* in, int32_t n, int32_t vocab, int32_t cap, int32_t* out, int32_t* out_n) {
   dedup_fast(in, n, vocab, cap, out, out_n);
 }
+
+// ---- Controls of the looped layers
+#include "kps/keel/fast/loop_ctrl.hpp"
+extern "C" __global__ void __launch_bounds__(128, 2)
+    k_fast_loop_down(const float* x, const float* msg, const float* down, float* part, float* ss, int32_t M, int32_t D) {
+  __shared__ LoopDownShared sm;
+  loop_down(sm, x, msg, down, part, ss, M, D);
+}
+extern "C" __global__ void __launch_bounds__(64)
+    k_fast_loop_down_sum(const float* part, const float* ss, float* z, int32_t pieces, int32_t D, float eps) {
+  loop_down_sum(part, ss, z, pieces, D, eps);
+}
+extern "C" __global__ void __launch_bounds__(128, 1) k_fast_loop_apply(const float* x, const float* msg, const float* z, const float* gain,
+                                                                       const float* forget, float* out, int32_t M, int32_t D) {
+  __shared__ LoopApplyShared sm;
+  loop_apply(sm, x, msg, z, gain, forget, out, M, D);
+}
