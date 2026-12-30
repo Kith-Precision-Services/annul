@@ -2078,3 +2078,524 @@ __kernel void k_dory2_gram_block128(
   }
   blk_out[((size_t)blk * 128u + (size_t)i) * 128u + (size_t)j] = acc;
 }
+
+// ===========================================================================
+// 10. Wave A High-Throughput Xe2 Kernels: Packed Gather, Hot Fusions & C=32 Batch
+// ===========================================================================
+
+// Gather selected rows from src[total_tok, D] into compact dst[n_rows, D].
+// Grid: (n_rows, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gather_rows_f32(
+    __global const float* src,
+    __global const int* row_indices,
+    __global float* dst,
+    uint n_rows,
+    uint D) {
+  uint r = (uint)get_group_id(0);
+  if (r >= n_rows) return;
+  int src_row = row_indices[r];
+  if (src_row < 0) return;
+  __global const float4* sp4 = (__global const float4*)(src + (size_t)(uint)src_row * (size_t)D);
+  __global float4* dp4 = (__global float4*)(dst + (size_t)r * (size_t)D);
+  uint n4 = D >> 2;
+  for (uint i = (uint)get_local_id(0); i < n4; i += 256u) {
+    dp4[i] = sp4[i];
+  }
+}
+
+// Fast packed BF16 multi-row option-slice gather.
+// Grid: (ceil(n_opts / 8), 1, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_lm_head_gather_bf16_packed(
+    __global const ushort* lm_head_bf16,
+    __global const int* opt_tok_ids,
+    __global const int* opt_row_ids,
+    __global const float* x,
+    __global float* out_logits,
+    uint n_opts,
+    uint cols,
+    uint vocab) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint o_idx = (uint)get_group_id(0) * 8u + (uint)sg;
+  if (o_idx >= n_opts) return;
+
+  int tok = opt_tok_ids[o_idx];
+  if (tok < 0 || (uint)tok >= vocab) {
+    if (lane == 0) out_logits[o_idx] = -1e30f;
+    return;
+  }
+  uint row = (opt_row_ids != 0) ? (uint)opt_row_ids[o_idx] : 0u;
+  __global const uint4* wv = (__global const uint4*)(lm_head_bf16 + (size_t)(uint)tok * (size_t)cols);
+  __global const float4* xv = (__global const float4*)(x + (size_t)row * (size_t)cols);
+  uint n_vec = cols >> 3;
+  float acc = 0.0f;
+  for (uint v = (uint)lane; v < n_vec; v += 16u) {
+    uint4 p = wv[v];
+    float4 x0 = xv[v * 2u];
+    float4 x1 = xv[v * 2u + 1u];
+    acc = fma(dory_bf16_to_f32((ushort)(p.x & 0xFFFFu)), x0.x, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.x >> 16u)), x0.y, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.y & 0xFFFFu)), x0.z, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.y >> 16u)), x0.w, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.z & 0xFFFFu)), x1.x, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.z >> 16u)), x1.y, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.w & 0xFFFFu)), x1.z, acc);
+    acc = fma(dory_bf16_to_f32((ushort)(p.w >> 16u)), x1.w, acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) out_logits[o_idx] = acc;
+}
+
+// Fast packed Q8_0 SOA multi-row option-slice gather.
+// Grid: (ceil(n_opts / 8), 1, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_lm_head_gather_q8_0_packed(
+    __global const uchar* lm_head_qs,
+    __global const ushort* lm_head_d,
+    __global const int* opt_tok_ids,
+    __global const int* opt_row_ids,
+    __global const char* x_qs,
+    __global const float* x_d,
+    __global float* out_logits,
+    uint n_opts,
+    uint cols,
+    uint vocab) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint o_idx = (uint)get_group_id(0) * 8u + (uint)sg;
+  if (o_idx >= n_opts) return;
+
+  int tok = opt_tok_ids[o_idx];
+  if (tok < 0 || (uint)tok >= vocab) {
+    if (lane == 0) out_logits[o_idx] = -1e30f;
+    return;
+  }
+  uint row = (opt_row_ids != 0) ? (uint)opt_row_ids[o_idx] : 0u;
+  uint n16 = cols >> 4;
+  uint nblk = cols >> 5;
+  __global const uint4* wv = (__global const uint4*)(lm_head_qs + (size_t)(uint)tok * (size_t)cols);
+  __global const ushort* wd = lm_head_d + (size_t)(uint)tok * (size_t)nblk;
+  __global const uint4* x4 = (__global const uint4*)(x_qs + (size_t)row * (size_t)cols);
+  __global const float* xd = x_d + (size_t)row * (size_t)nblk;
+
+  float acc = 0.0f;
+  for (uint i = (uint)lane; i < n16; i += 16u) {
+    uint b = i >> 1;
+    int dp = dory_sdot16(wv[i], x4[i]);
+    acc = fma(dory_f16_to_f32(wd[b]) * xd[b], (float)dp, acc);
+  }
+  acc = sub_group_reduce_add(acc);
+  if (lane == 0) out_logits[o_idx] = acc;
+}
+
+// Fused RMSNorm + affine loop modulation.
+// Grid: (M, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_rmsnorm_affine_mod(
+    __global const float* x,
+    __global const float* w,
+    __global const float* gamma,
+    __global const float* beta,
+    __global float* out,
+    uint M,
+    uint D,
+    float eps) {
+  uint m = (uint)get_group_id(0);
+  if (m >= M) return;
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  __global const float* xm = x + (size_t)m * (size_t)D;
+  __global float* om = out + (size_t)m * (size_t)D;
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float v = xm[j];
+    sq = fma(v, v, sq);
+  }
+  float total_sq = dory_wg256_sum(sq, s16, tid);
+  float inv = rsqrt(total_sq / (float)D + eps);
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float nrm = xm[j] * inv * w[j];
+    om[j] = fma(1.0f + gamma[j], nrm, beta[j]);
+  }
+}
+
+// Fused unconditioned residual add + next layer's RMSNorm.
+// Grid: (M, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_add_rmsnorm(
+    __global float* x,
+    __global const float* y,
+    __global const float* next_w,
+    __global float* out_normed,
+    uint M,
+    uint D,
+    float eps) {
+  uint m = (uint)get_group_id(0);
+  if (m >= M) return;
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  __global float* xm = x + (size_t)m * (size_t)D;
+  __global const float* ym = y + (size_t)m * (size_t)D;
+  __global float* om = out_normed + (size_t)m * (size_t)D;
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float v = xm[j] + ym[j];
+    xm[j] = v;
+    sq = fma(v, v, sq);
+  }
+  float total_sq = dory_wg256_sum(sq, s16, tid);
+  float inv = rsqrt(total_sq / (float)D + eps);
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    om[j] = xm[j] * inv * next_w[j];
+  }
+}
+
+// Fused gated residual add + next conditioned layer's RMSNorm + affine loop modulation.
+// Grid: (M, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gated_residual_rmsnorm_affine(
+    __global float* x,
+    __global const float* y,
+    __global const float* gate,
+    __global const float* next_w,
+    __global const float* next_gamma,
+    __global const float* next_beta,
+    __global float* out_x_hat,
+    uint M,
+    uint D,
+    float eps) {
+  uint m = (uint)get_group_id(0);
+  if (m >= M) return;
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  __global float* xm = x + (size_t)m * (size_t)D;
+  __global const float* ym = y + (size_t)m * (size_t)D;
+  __global float* om = out_x_hat + (size_t)m * (size_t)D;
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float v = fma(1.0f + gate[j], ym[j], xm[j]);
+    xm[j] = v;
+    sq = fma(v, v, sq);
+  }
+  float total_sq = dory_wg256_sum(sq, s16, tid);
+  float inv = rsqrt(total_sq / (float)D + eps);
+  for (uint j = (uint)tid; j < D; j += 256u) {
+    float nrm = xm[j] * inv * next_w[j];
+    om[j] = fma(1.0f + next_gamma[j], nrm, next_beta[j]);
+  }
+}
+
+// Fused adapter gate scale + BF16 cond_up_proj accumulate (x_hat += W_up @ (adapter * gate)).
+// Grid: (ceil(rows / 16), batch, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_adapter_scale_up_bf16(
+    __global const ushort* w_up_bf16,
+    __global const float* adapter_in,
+    __global const float* adapter_gate,
+    __global float* x_hat_io,
+    uint rows,
+    uint rank,
+    uint batch) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint row0 = (uint)get_group_id(0) * 16u + (uint)(sg << 1);
+  uint m = (uint)get_group_id(1);
+  if (row0 >= rows || m >= batch) return;
+  int has1 = (row0 + 1u < rows);
+
+  __global const uint4* wv0 = (__global const uint4*)(w_up_bf16 + (size_t)row0 * (size_t)rank);
+  __global const uint4* wv1 = has1 ? (__global const uint4*)(w_up_bf16 + (size_t)(row0 + 1u) * (size_t)rank) : wv0;
+  __global const float4* av = (__global const float4*)(adapter_in + (size_t)m * (size_t)rank);
+  __global const float4* gv = (__global const float4*)adapter_gate;
+  uint n_vec = rank >> 3;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint v = (uint)lane; v < n_vec; v += 16u) {
+    float4 x0 = av[v * 2u] * gv[v * 2u];
+    float4 x1 = av[v * 2u + 1u] * gv[v * 2u + 1u];
+    uint4 p0 = wv0[v];
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.x & 0xFFFFu)), x0.x, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.x >> 16u)), x0.y, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.y & 0xFFFFu)), x0.z, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.y >> 16u)), x0.w, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.z & 0xFFFFu)), x1.x, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.z >> 16u)), x1.y, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.w & 0xFFFFu)), x1.z, acc0);
+    acc0 = fma(dory_bf16_to_f32((ushort)(p0.w >> 16u)), x1.w, acc0);
+    if (has1) {
+      uint4 p1 = wv1[v];
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.x & 0xFFFFu)), x0.x, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.x >> 16u)), x0.y, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.y & 0xFFFFu)), x0.z, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.y >> 16u)), x0.w, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.z & 0xFFFFu)), x1.x, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.z >> 16u)), x1.y, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.w & 0xFFFFu)), x1.z, acc1);
+      acc1 = fma(dory_bf16_to_f32((ushort)(p1.w >> 16u)), x1.w, acc1);
+    }
+  }
+  acc0 = sub_group_reduce_add(acc0);
+  if (has1) acc1 = sub_group_reduce_add(acc1);
+  if (lane == 0) {
+    __global float* dst0 = x_hat_io + (size_t)m * (size_t)rows + (size_t)row0;
+    dst0[0] += acc0;
+    if (has1) dst0[1] += acc1;
+  }
+}
+
+// Single-launch fused M=1 / B-slot GDP step:
+//   conv1d_silu + qk_norm + scalars + 3-Householder gdp_scan + gdp_gated_rmsnorm!
+// Grid: (8, B, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gdp_step_m1_fused(
+    __global const float* conv_raw,
+    __global const float* conv_w,
+    __global const float* a_raw,
+    __global const float* b_raw,
+    __global const float* a_log,
+    __global const float* dt_bias,
+    __global const float* z,
+    __global const float* gdp_norm_w,
+    __global const ulong* slot_gdp_s_ptrs,
+    __global const ulong* slot_gdp_conv_ptrs,
+    __global const int* batch_slots,
+    __global float* out,
+    uint vgdp,
+    uint B,
+    float eps) {
+  uint kh = (uint)get_group_id(0);
+  uint b = (uint)get_group_id(1);
+  if (kh >= 8u || b >= B) return;
+
+  int tid = (int)get_local_id(0);
+  int sl = batch_slots[b];
+  __global float* state_s = (__global float*)(uintptr_t)slot_gdp_s_ptrs[sl] +
+                            (size_t)vgdp * (size_t)(96u * 64u * 32u);
+  __global float* conv_state = (__global float*)(uintptr_t)slot_gdp_conv_ptrs[sl] +
+                               (size_t)vgdp * (size_t)(3u * 11264u);
+  __global const float* raw_b = conv_raw + (size_t)b * 11264u;
+
+  __local float s_q[64];
+  __local float s_k[3][64];
+  __local float s_dec[12];
+  __local float s_beta[3][12];
+  __local float s_red[8][32];
+  __local float s_delta[32];
+  __local float s_g[384];
+  __local float s_sg[16];
+
+  if (tid < 12) {
+    uint vh = kh * 12u + (uint)tid;
+    s_dec[tid] = exp(-exp(a_log[vh]) * dory_softplus(a_raw[(size_t)b * 96u + vh] + dt_bias[vh]));
+  }
+  if (tid < 36) {
+    uint u = (uint)tid / 12u;
+    uint g = (uint)tid % 12u;
+    uint vh = kh * 12u + g;
+    s_beta[u][g] = dory_sigmoid(b_raw[((size_t)b * 3u + u) * 96u + vh]);
+  }
+
+  {
+    uint h = (uint)tid >> 6;
+    uint d = (uint)tid & 63u;
+    uint ch = (h == 0u) ? (10752u + kh * 64u + d)
+                        : (9216u + ((h - 1u) * 8u + kh) * 64u + d);
+    __global const float* w = conv_w + (size_t)ch * 4u;
+    float s0 = conv_state[(size_t)0u * 11264u + (size_t)ch];
+    float s1 = conv_state[(size_t)1u * 11264u + (size_t)ch];
+    float s2 = conv_state[(size_t)2u * 11264u + (size_t)ch];
+    float cur = raw_b[ch];
+    float cv = dory_silu(fma(cur, w[3], fma(s2, w[2], fma(s1, w[1], s0 * w[0]))));
+    conv_state[(size_t)0u * 11264u + (size_t)ch] = s1;
+    conv_state[(size_t)1u * 11264u + (size_t)ch] = s2;
+    conv_state[(size_t)2u * 11264u + (size_t)ch] = cur;
+
+    float sq = sub_group_reduce_add(cv * cv);
+    if ((tid & 15) == 0) s_sg[tid >> 4] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float tot = s_sg[h * 4u] + s_sg[h * 4u + 1u] + s_sg[h * 4u + 2u] + s_sg[h * 4u + 3u];
+    float sc = (h == 0u) ? (rsqrt(tot + 1e-6f) * 0.125f) : rsqrt(tot + 1e-6f);
+    float nv = cv * sc;
+    if (h == 0u) s_q[d] = nv;
+    else s_k[h - 1u][d] = nv;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  int col = tid & 31;
+  int grp = tid >> 5;
+  __global const float* z_base = z + (size_t)b * 3072u + (size_t)kh * 384u;
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint g = 0u; g < 12u; ++g) {
+    uint vh = kh * 12u + g;
+    __global float* sh = state_s + (size_t)vh * (size_t)(64u * 32u);
+    float dec = s_dec[g];
+
+    float lane_s[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      lane_s[n] = sh[(grp + 8 * n) * 32 + col] * dec;
+    }
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint u = 0u; u < 3u; ++u) {
+      float inner = 0.0f;
+      #pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        inner = fma(lane_s[n], s_k[u][grp + 8 * n], inner);
+      }
+      s_red[grp][col] = inner;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      if (grp == 0) {
+        float sk = s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col]
+                 + s_red[4][col] + s_red[5][col] + s_red[6][col] + s_red[7][col];
+        uint vch = (u * 96u + vh) * 32u + (uint)col;
+        __global const float* vw = conv_w + (size_t)vch * 4u;
+        float vs0 = conv_state[(size_t)0u * 11264u + (size_t)vch];
+        float vs1 = conv_state[(size_t)1u * 11264u + (size_t)vch];
+        float vs2 = conv_state[(size_t)2u * 11264u + (size_t)vch];
+        float vcur = raw_b[vch];
+        float vconv = dory_silu(fma(vcur, vw[3], fma(vs2, vw[2], fma(vs1, vw[1], vs0 * vw[0]))));
+        conv_state[(size_t)0u * 11264u + (size_t)vch] = vs1;
+        conv_state[(size_t)1u * 11264u + (size_t)vch] = vs2;
+        conv_state[(size_t)2u * 11264u + (size_t)vch] = vcur;
+        s_delta[col] = s_beta[u][g] * (vconv - sk);
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float delta = s_delta[col];
+      #pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        lane_s[n] = fma(delta, s_k[u][grp + 8 * n], lane_s[n]);
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float ro = 0.0f;
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      sh[(grp + 8 * n) * 32 + col] = lane_s[n];
+      ro = fma(lane_s[n], s_q[grp + 8 * n], ro);
+    }
+    s_red[grp][col] = ro;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (grp == 0) {
+      float ro_tot = s_red[0][col] + s_red[1][col] + s_red[2][col] + s_red[3][col]
+                   + s_red[4][col] + s_red[5][col] + s_red[6][col] + s_red[7][col];
+      uint j = g * 32u + (uint)col;
+      s_g[j] = ro_tot * dory_silu(z_base[j]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  float sq = 0.0f;
+  for (uint j = (uint)tid; j < 384u; j += 256u) {
+    float gv = s_g[j];
+    sq = fma(gv, gv, sq);
+  }
+  float total_sq = dory_wg256_sum(sq, s_sg, tid);
+  float inv = rsqrt(total_sq / 384.0f + eps);
+  __global const float* nw = gdp_norm_w + (size_t)kh * 384u;
+  __global float* out_b = out + (size_t)b * 3072u + (size_t)kh * 384u;
+  for (uint j = (uint)tid; j < 384u; j += 256u) {
+    out_b[j] = s_g[j] * inv * nw[j];
+  }
+}
+
+// Batched B-slot single-token FP16 KV cache append.
+// Grid: (ceil(kv_dim / 256), B, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_kv_append_fp16_batched(
+    __global const float* k_in,
+    __global const float* v_in,
+    __global const ulong* slot_kv_k_ptrs,
+    __global const ulong* slot_kv_v_ptrs,
+    __global const int* batch_slots,
+    __global const uint* batch_pos,
+    uint vattn,
+    uint max_ctx,
+    uint B,
+    uint kv_dim) {
+  uint d = (uint)get_group_id(0) * 256u + (uint)get_local_id(0);
+  uint b = (uint)get_group_id(1);
+  if (b >= B || d >= kv_dim) return;
+  int sl = batch_slots[b];
+  uint pos = batch_pos[b];
+  size_t layer_elems = (size_t)max_ctx * (size_t)kv_dim;
+  __global ushort* kc = (__global ushort*)(uintptr_t)slot_kv_k_ptrs[sl] + (size_t)vattn * layer_elems;
+  __global ushort* vc = (__global ushort*)(uintptr_t)slot_kv_v_ptrs[sl] + (size_t)vattn * layer_elems;
+  size_t src = (size_t)b * (size_t)kv_dim + (size_t)d;
+  size_t dst = (size_t)pos * (size_t)kv_dim + (size_t)d;
+  kc[dst] = dory_f32_to_f16(k_in[src]);
+  vc[dst] = dory_f32_to_f16(v_in[src]);
+}
+
+// Batched B-slot single-token causal NoPE GQA attention (24Q:8KV, head_dim=128).
+// Grid: (24, B, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_attn_batched(
+    __global const float* q,
+    __global const ulong* slot_kv_k_ptrs,
+    __global const ulong* slot_kv_v_ptrs,
+    __global const int* batch_slots,
+    __global const uint* batch_pos,
+    __global float* out,
+    uint vattn,
+    uint max_ctx,
+    uint B) {
+  uint qh = (uint)get_group_id(0);
+  uint b = (uint)get_group_id(1);
+  if (qh >= (uint)DORY_ATTN_Q_HEADS || b >= B) return;
+
+  uint d = (uint)get_local_id(0);
+  uint sg = d >> 4;
+  uint lane = d & 15u;
+  int sl = batch_slots[b];
+  uint seq_len = batch_pos[b] + 1u;
+  uint kvh = qh / 3u;
+  uint kv_stride = (uint)(DORY_ATTN_KV_HEADS * DORY_ATTN_HEAD_DIM);
+  size_t layer_elems = (size_t)max_ctx * (size_t)kv_stride;
+  __global const ushort* k_cache =
+      (__global const ushort*)(uintptr_t)slot_kv_k_ptrs[sl] + (size_t)vattn * layer_elems;
+  __global const ushort* v_cache =
+      (__global const ushort*)(uintptr_t)slot_kv_v_ptrs[sl] + (size_t)vattn * layer_elems;
+
+  float q_val = q[((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d]
+              * DORY_INV_SQRT_128;
+
+  __local float s_sg[8];
+  float m_max = -1e38f;
+  float l_sum = 0.0f;
+  float acc_v = 0.0f;
+
+  size_t kv_head_off = (size_t)kvh * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d;
+  for (uint tt = 0u; tt < seq_len; ++tt) {
+    size_t off = (size_t)tt * (size_t)kv_stride + kv_head_off;
+    float k_val = dory_f16_to_f32(k_cache[off]);
+    float dot = sub_group_reduce_add(q_val * k_val);
+    if (lane == 0u) s_sg[sg] = dot;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float score = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]
+                + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+    float m_new = fmax(m_max, score);
+    float alpha = exp(m_max - m_new);
+    float p = exp(score - m_new);
+    float v_val = dory_f16_to_f32(v_cache[off]);
+    acc_v = fma(p, v_val, acc_v * alpha);
+    l_sum = l_sum * alpha + p;
+    m_max = m_new;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  out[((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM + (size_t)d] =
+      (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+}
