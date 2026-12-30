@@ -28,6 +28,8 @@
 #include "kps/keel/dory2_cuda_engine.hpp"
 #endif
 #include "kps/keel/tokenizer.hpp"
+#include "kps/serve/dory2_batch_scheduler.hpp"
+#include "kps/serve/dory2_prefix_cache.hpp"
 #include "kps/serve/http_edge.hpp"
 
 #include <arpa/inet.h>
@@ -57,6 +59,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -585,6 +588,8 @@ struct DoryApiRequest {
   bool enable_thinking = false;
   std::vector<int32_t> option_token_ids;
   bool compute_z3_full = false;
+  bool return_hidden = false;
+  bool allow_prefix_reuse = true;
   std::string snapshot_id;
   std::string save_snapshot_id;
   std::optional<bool> reset;
@@ -620,6 +625,10 @@ bool parse_dory_request(std::string_view body, bool is_chat, DoryApiRequest& out
       out.reset = b;
     } else if (k == "compute_z3_full") {
       if (!cur.parse_bool(out.compute_z3_full)) return false;
+    } else if (k == "return_hidden") {
+      if (!cur.parse_bool(out.return_hidden)) return false;
+    } else if (k == "allow_prefix_reuse") {
+      if (!cur.parse_bool(out.allow_prefix_reuse)) return false;
     } else if (k == "messages") {
       saw_messages = true;
       if (!cur.consume('[')) return false;
@@ -694,21 +703,45 @@ bool parse_dory_request(std::string_view body, bool is_chat, DoryApiRequest& out
   return true;
 }
 
-#if defined(DORY2_HAS_SERVING_PRIMITIVES)
-std::string format_telemetry_json(const kps::keel::dory2::DoryTelemetryResult& tel) {
+template <typename EngineT>
+concept HasDory2TelemetryForward = requires(
+    EngineT& e,
+    int32_t slot,
+    std::span<const int32_t> tokens,
+    int32_t loops,
+    std::span<const int32_t> opts,
+    bool z3,
+    std::vector<float>* logits,
+    kps::keel::dory2::DoryTelemetryResult* tel,
+    std::string& err) {
+  { e.forward_tokens_with_telemetry(slot, tokens, loops, opts, z3, logits, tel, err) }
+      -> std::convertible_to<bool>;
+};
+
+template <typename TelemetryT>
+std::string format_telemetry_json(const TelemetryT& tel) {
   std::ostringstream oss;
-  oss << "{\"telemetry_available\":true,\"loops\":" << tel.loops
-      << ",\"loop_delta_norm\":" << fmt_double(tel.loop_delta_norm)
-      << ",\"cos_s3_s4\":" << fmt_double(tel.cos_s3_s4)
-      << ",\"option_token_ids\":" << fmt_i32_array(tel.option_token_ids)
+  if (tel.valid) {
+    oss << "{\"telemetry_available\":true,\"loops\":" << tel.loops
+        << ",\"loop_delta_norm\":" << fmt_double(tel.loop_delta_norm)
+        << ",\"cos_s3_s4\":" << fmt_double(tel.cos_s3_s4);
+  } else {
+    oss << "{\"telemetry_available\":false,\"loops\":" << tel.loops
+        << ",\"loop_delta_norm\":null,\"cos_s3_s4\":null";
+  }
+  oss << ",\"option_token_ids\":" << fmt_i32_array(tel.option_token_ids)
       << ",\"z4_options\":" << fmt_f32_array(tel.z4_options);
   if (tel.has_z3_full) {
     oss << ",\"z3_full_options\":" << fmt_f32_array(tel.z3_full_options);
   }
+  if constexpr (requires { tel.h_final.empty(); }) {
+    if (!tel.h_final.empty()) {
+      oss << ",\"h_final\":" << fmt_f32_array(tel.h_final);
+    }
+  }
   oss << "}";
   return oss.str();
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // Minimal Clean-Room POSIX HTTP/1.1 Server Loop composing kps::serve::parse_http_request
@@ -807,6 +840,10 @@ struct CliOptions {
   bool serve = false;
   bool show_help = false;
   bool hessian_linear_depth_weighting = false;
+  bool user_set_chunk = false;
+  bool user_set_bench_prefill = false;
+  bool user_set_bench_decode = false;
+  bool prefix_cache_enabled = true;
   std::string tokenizer_path;
   std::string dump_logits_path;
   std::string eval_kld_path;
@@ -818,43 +855,56 @@ struct CliOptions {
   std::string alias = "dory2-4b";
   int32_t bench_prefill = 256;
   int32_t bench_decode = 64;
+  int32_t bench_batch = 0;
+  int32_t bench_prefix = 192;
+  int32_t http_threads = 0;
+  int64_t batch_wait_us = -1;
+  int32_t prefix_cache_min_tokens = 16;
+  int32_t prefix_cache_max_snapshots = 8;
 };
 
 void print_usage(const char* argv0) {
   std::cerr
       << "Usage: " << argv0 << " (--hsaco <dory2_gfx1151.hsaco> | --zebin <dory2_bmg_g31.zebin> | --cubin <dory2_sm80.cubin>) "
       << "(--model <dir> | --gguf <file> | --weights-f32-dir <dir>) [options]\n"
-      << "  --model <dir>                 BF16 safetensors directory (config.json + tokenizer.json)\n"
-      << "  --gguf <path>                 Native FTQ2 / Q8_0 / Q6_K / BF16 GGUF model\n"
-      << "  --tokenizer <path>            Explicit HF tokenizer.json path (auto-probes <gguf_dir>/tokenizer.json)\n"
-      << "  --weights-f32-dir <dir>       Per-tensor .f32 weights directory\n"
-      << "  --stock-fallback <dir>        BF16 safetensors fallback for missing .f32 tensors\n"
-      << "  --hsaco <path>                Compiled gfx1151/gfx1201 .hsaco module (Catalyst-AQL)\n"
-      << "  --zebin <path>                Compiled bmg-g31 .zebin module (Catalyst-ZE)\n"
-      << "  --ze-pci-bdf <bdf>            Strict PCI BDF card selector for Catalyst-ZE (e.g. 0000:8a:00.0)\n"
-      << "  --cubin <path>                Compiled sm_80 .cubin module (Catalyst-CUDA)\n"
-      << "  --loops <1..4>                ELR recurrent loop budget (default: 4)\n"
-      << "  --max-vram-mib <N>            Hard VRAM/UMA ceiling in MiB\n"
-      << "  --slots <N>                   Concurrent KV/GDP slots (default: 1)\n"
-      << "  --ctx <N>                     Max context length per slot (default: 4096)\n"
-      << "  --chunk <N>                   Prefill chunk size (default: 256)\n"
-      << "  --device-ordinal <N>          GPU device ordinal (default: 0)\n"
-      << "  --tokens <id,id,...>          Explicit token IDs for parity/dump/hessians\n"
-      << "  --tokens-file <path>          Lines of token IDs for multi-seq D2L2 dump/hessians\n"
-      << "  --parity-check                Verify GPU logits vs host FP32 oracle\n"
-      << "  --bench                       Measure prefill & decode tok/s + VRAM\n"
-      << "  --bench-prefill <N>           Prefill benchmark tokens (default: 256)\n"
-      << "  --bench-decode <N>            Decode benchmark tokens (default: 64)\n"
-      << "  --dump-logits <path>          Dump per-token logits binary (D2L2 for --tokens-file, D2LG for --tokens)\n"
-      << "  --eval-kld <ref_logits.bin>   Compute mean KLD, Top-1 match %, delta-PPL vs ref\n"
-      << "  --collect-hessians <out_dir>  Accumulate per-matrix diag + block-128 Hessians\n"
-      << "  --hessian-depth-weighting <m> uniform | linear (default: uniform)\n"
-      << "  --serve                       Start native HTTP OpenAI + Dory API server\n"
-      << "  --host <ip>                   Listen host (default: 127.0.0.1)\n"
-      << "  --port <port>                 Listen port (default: 8190)\n"
-      << "  --alias <name>                Served model ID (default: dory2-4b)\n"
-      << "  --version                     Print build commit and exit\n"
-      << "  -h, --help                    Show help\n";
+      << "  --model <dir>                      BF16 safetensors directory (config.json + tokenizer.json)\n"
+      << "  --gguf <path>                      Native FTQ2 / Q8_0 / Q6_K / BF16 GGUF model\n"
+      << "  --tokenizer <path>                 Explicit HF tokenizer.json path (auto-probes <gguf_dir>/tokenizer.json)\n"
+      << "  --weights-f32-dir <dir>            Per-tensor .f32 weights directory\n"
+      << "  --stock-fallback <dir>             BF16 safetensors fallback for missing .f32 tensors\n"
+      << "  --hsaco <path>                     Compiled gfx1151/gfx1201 .hsaco module (Catalyst-AQL)\n"
+      << "  --zebin <path>                     Compiled bmg-g31 .zebin module (Catalyst-ZE)\n"
+      << "  --ze-pci-bdf <bdf>                 Strict PCI BDF card selector for Catalyst-ZE (e.g. 0000:8a:00.0)\n"
+      << "  --cubin <path>                     Compiled sm_80 .cubin module (Catalyst-CUDA)\n"
+      << "  --loops <1..4>                     ELR recurrent loop budget (default: 4)\n"
+      << "  --max-vram-mib <N>                 Hard VRAM/UMA ceiling in MiB\n"
+      << "  --slots <N>                        Concurrent KV/GDP slots (default: 1)\n"
+      << "  --ctx <N>                          Max context length per slot (default: 4096)\n"
+      << "  --chunk <N>, --max-chunk <N>       Prefill chunk size (default: 256; auto >=2048 when slots>=8)\n"
+      << "  --device-ordinal <N>               GPU device ordinal (default: 0)\n"
+      << "  --tokens <id,id,...>               Explicit token IDs for parity/dump/hessians\n"
+      << "  --tokens-file <path>               Lines of token IDs for multi-seq D2L2 dump/hessians\n"
+      << "  --parity-check                     Verify GPU logits vs host FP32 oracle\n"
+      << "  --bench                            Measure single-slot prefill & decode tok/s + VRAM\n"
+      << "  --bench-batch <B>, --bench-c32     Measure C=1 cold/prefix + C=B batched decision & decode throughput\n"
+      << "  --bench-prefix <N>                 Shared prefix tokens for --bench-batch (default: 192)\n"
+      << "  --bench-prefill <N>                Prefill tokens (--bench default: 256; --bench-batch delta default: 64)\n"
+      << "  --bench-decode <N>                 Decode tokens (--bench default: 64; --bench-batch default: 16)\n"
+      << "  --dump-logits <path>               Dump per-token logits binary (D2L2 for --tokens-file, D2LG for --tokens)\n"
+      << "  --eval-kld <ref_logits.bin>        Compute mean KLD, Top-1 match %, delta-PPL vs ref\n"
+      << "  --collect-hessians <out_dir>       Accumulate per-matrix diag + block-128 Hessians\n"
+      << "  --hessian-depth-weighting <m>      uniform | linear (default: uniform)\n"
+      << "  --serve                            Start concurrent HTTP OpenAI + Dory API server\n"
+      << "  --host <ip>                        Listen host (default: 127.0.0.1)\n"
+      << "  --port <port>                      Listen port (default: 8190)\n"
+      << "  --alias <name>                     Served model ID (default: dory2-4b)\n"
+      << "  --http-threads <N>                 Concurrent HTTP worker threads (default: min(64, max(8, slots*2)))\n"
+      << "  --batch-wait-us <N>                Score micro-batch coalesce window in us (default: 1000 if slots>1 else 0)\n"
+      << "  --prefix-cache-min-tokens <N>      Min shared prefix length for reuse (default: 16)\n"
+      << "  --prefix-cache-max-snapshots <N>   Max auto-captured shared-prefix snapshots (default: 8)\n"
+      << "  --no-prefix-cache                  Disable automatic prompt-prefix cache\n"
+      << "  --version                          Print build commit and exit\n"
+      << "  -h, --help                         Show help\n";
 }
 
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
@@ -905,8 +955,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!parse_i32(need(), opts.eng.num_slots) || opts.eng.num_slots < 1) { err = "invalid --slots"; return false; }
     } else if (a == "--ctx") {
       if (!parse_i32(need(), opts.eng.max_ctx) || opts.eng.max_ctx < 16) { err = "invalid --ctx"; return false; }
-    } else if (a == "--chunk") {
+    } else if (a == "--chunk" || a == "--max-chunk") {
       if (!parse_i32(need(), opts.eng.max_chunk) || opts.eng.max_chunk < 1) { err = "invalid --chunk"; return false; }
+      opts.user_set_chunk = true;
     } else if (a == "--device-ordinal") {
       if (!parse_i32(need(), opts.eng.device_ordinal) || opts.eng.device_ordinal < 0) {
         err = "invalid --device-ordinal";
@@ -916,10 +967,17 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (a == "--tokens-file") opts.tokens_file = std::string(need());
     else if (a == "--parity-check") opts.parity_check = true;
     else if (a == "--bench") opts.bench = true;
-    else if (a == "--bench-prefill") {
+    else if (a == "--bench-c32") opts.bench_batch = 32;
+    else if (a == "--bench-batch") {
+      if (!parse_i32(need(), opts.bench_batch) || opts.bench_batch < 1) { err = "invalid --bench-batch"; return false; }
+    } else if (a == "--bench-prefix") {
+      if (!parse_i32(need(), opts.bench_prefix) || opts.bench_prefix < 0) { err = "invalid --bench-prefix"; return false; }
+    } else if (a == "--bench-prefill") {
       if (!parse_i32(need(), opts.bench_prefill) || opts.bench_prefill < 1) { err = "invalid --bench-prefill"; return false; }
+      opts.user_set_bench_prefill = true;
     } else if (a == "--bench-decode") {
       if (!parse_i32(need(), opts.bench_decode) || opts.bench_decode < 1) { err = "invalid --bench-decode"; return false; }
+      opts.user_set_bench_decode = true;
     } else if (a == "--dump-logits") opts.dump_logits_path = std::string(need());
     else if (a == "--eval-kld") opts.eval_kld_path = std::string(need());
     else if (a == "--collect-hessians") opts.collect_hessians_dir = std::string(need());
@@ -935,13 +993,48 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       if (!parse_i32(need(), v) || v < 0 || v > 65535) { err = "invalid --port"; return false; }
       opts.port = static_cast<uint16_t>(v);
     } else if (a == "--alias") opts.alias = std::string(need());
-    else {
+    else if (a == "--http-threads") {
+      if (!parse_i32(need(), opts.http_threads) || opts.http_threads < 1) { err = "invalid --http-threads"; return false; }
+    } else if (a == "--batch-wait-us") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0) { err = "invalid --batch-wait-us"; return false; }
+      opts.batch_wait_us = static_cast<int64_t>(v);
+    } else if (a == "--prefix-cache-min-tokens") {
+      if (!parse_i32(need(), opts.prefix_cache_min_tokens) || opts.prefix_cache_min_tokens < 0) {
+        err = "invalid --prefix-cache-min-tokens";
+        return false;
+      }
+    } else if (a == "--prefix-cache-max-snapshots") {
+      if (!parse_i32(need(), opts.prefix_cache_max_snapshots) || opts.prefix_cache_max_snapshots < 0) {
+        err = "invalid --prefix-cache-max-snapshots";
+        return false;
+      }
+    } else if (a == "--no-prefix-cache") {
+      opts.prefix_cache_enabled = false;
+    } else {
       err = "unknown option: " + std::string(a);
       return false;
     }
     if (!err.empty()) return false;
   }
   return true;
+}
+
+int32_t compute_auto_max_chunk(const CliOptions& opts) noexcept {
+  if (opts.user_set_chunk || opts.eng.num_slots < 8) {
+    return opts.eng.max_chunk;
+  }
+  const int32_t desired = std::max<int32_t>(opts.eng.max_chunk, 2048);
+  // Estimate baseline weights + per-slot KV/GDP footprint so auto-bump never breaches max_vram_mib.
+  const double weights_est_mib = opts.eng.gguf_path.empty() ? 5200.0 : 3200.0;
+  const double per_slot_mib = 50.0 + (static_cast<double>(opts.eng.max_ctx) * 0.06);
+  const double base_mib = weights_est_mib + static_cast<double>(opts.eng.num_slots) * per_slot_mib;
+  const double cap_mib = static_cast<double>(opts.eng.max_vram_mib);
+  const double headroom_mib = std::max(0.0, cap_mib - base_mib);
+  // Conservative ~384 KiB scratch per chunk token.
+  const int32_t safe_chunk = static_cast<int32_t>((headroom_mib * 1024.0) / 384.0);
+  if (safe_chunk <= opts.eng.max_chunk) return opts.eng.max_chunk;
+  return std::min(desired, safe_chunk);
 }
 
 }  // namespace
@@ -961,6 +1054,11 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  if (opts.bench_batch > 0 && opts.eng.num_slots < opts.bench_batch) {
+    opts.eng.num_slots = opts.bench_batch;
+  }
+  opts.eng.max_chunk = compute_auto_max_chunk(opts);
+
   ActiveDory2Engine engine;
   const auto t0 = std::chrono::steady_clock::now();
   if (!engine.load(opts.eng, err)) {
@@ -970,7 +1068,8 @@ int main(int argc, char** argv) {
   const double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf(
       "DORY2_LOADED backend=%s device=\"%s\" load_sec=%.2f tracked_vram_mib=%.1f "
-      "(weights=%.1f kv=%.1f gdp=%.1f scratch=%.1f) driver_delta_mib=%.1f cap_mib=%zu loops=%d\n",
+      "(weights=%.1f kv=%.1f gdp=%.1f scratch=%.1f) driver_delta_mib=%.1f cap_mib=%zu "
+      "slots=%d max_chunk=%d loops=%d\n",
       kBackendLabel,
       engine.device_name().c_str(),
       load_sec,
@@ -981,6 +1080,8 @@ int main(int argc, char** argv) {
       static_cast<double>(engine.scratch_vram_bytes()) / (1024.0 * 1024.0),
       static_cast<double>(engine.driver_vram_delta_bytes()) / (1024.0 * 1024.0),
       opts.eng.max_vram_mib,
+      opts.eng.num_slots,
+      opts.eng.max_chunk,
       opts.eng.default_loops);
   std::fflush(stdout);
 
@@ -1140,6 +1241,313 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
   }
 
+  // 5b. --bench-batch <B> / --bench-c32 (C=1 cold/prefix + C=B batched decision & decode benchmark)
+  if (opts.bench_batch > 0) {
+    const int32_t B = opts.bench_batch;
+    const int32_t prefix_len = opts.bench_prefix;
+    const int32_t delta_len = opts.user_set_bench_prefill ? opts.bench_prefill : 64;
+    const int32_t decode_steps = opts.user_set_bench_decode ? opts.bench_decode : 16;
+    const int32_t loops = opts.eng.default_loops;
+    const std::vector<int32_t> opt_ids = {100, 200, 300, 400};
+
+    std::vector<int32_t> shared_prefix(static_cast<size_t>(prefix_len));
+    for (int32_t i = 0; i < prefix_len; ++i) {
+      shared_prefix[static_cast<size_t>(i)] = static_cast<int32_t>(1 + ((i * 131 + 17) % 60000));
+    }
+    std::vector<std::vector<int32_t>> deltas(static_cast<size_t>(B + 2));
+    std::vector<std::vector<int32_t>> full_prompts(static_cast<size_t>(B + 2));
+    for (int32_t b = 0; b < B + 2; ++b) {
+      deltas[static_cast<size_t>(b)].resize(static_cast<size_t>(delta_len));
+      for (int32_t j = 0; j < delta_len; ++j) {
+        deltas[static_cast<size_t>(b)][static_cast<size_t>(j)] =
+            static_cast<int32_t>(1000 + ((b * 997 + j * 137 + 29) % 58000));
+      }
+      auto& fp = full_prompts[static_cast<size_t>(b)];
+      fp.reserve(static_cast<size_t>(prefix_len + delta_len));
+      fp.insert(fp.end(), shared_prefix.begin(), shared_prefix.end());
+      fp.insert(fp.end(), deltas[static_cast<size_t>(b)].begin(), deltas[static_cast<size_t>(b)].end());
+    }
+
+    // Warmup GPU kernels on slot 0.
+    {
+      if (!engine.reset_slot(0, err)) {
+        std::cerr << "bench-batch warmup reset failed: " << err << "\n";
+        return 1;
+      }
+      std::vector<int32_t> warm = {1, 11};
+      kps::keel::dory2::BatchPromptItem witem{};
+      witem.slot = 0;
+      witem.tokens = warm;
+      witem.option_token_ids = opt_ids;
+      std::vector<kps::keel::dory2::DoryTelemetryResult> wtel;
+      if (!engine.score_batch_prompts(std::span<const kps::keel::dory2::BatchPromptItem>(&witem, 1u),
+                                      loops, wtel, err)) {
+        std::cerr << "bench-batch warmup failed: " << err << "\n";
+        return 1;
+      }
+    }
+
+    // (1) Cold & Prefix-Cached C=1 Decision Latency via Dory2ScoreBatcher (/v1/dory/score path).
+    {
+      using BenchBatcher = kps::serve::dory2::Dory2ScoreBatcher<
+          ActiveDory2Engine,
+          kps::keel::dory2::DoryTelemetryResult,
+          kps::keel::dory2::BatchPromptItem>;
+      kps::serve::dory2::BatchSchedulerConfig bcfg{};
+      bcfg.num_slots = 1;
+      bcfg.default_loops = loops;
+      bcfg.batch_wait_us = 0;
+      bcfg.prefix_cache.num_slots = 1;
+      bcfg.prefix_cache.min_prefix_tokens =
+          static_cast<size_t>(std::max<int32_t>(1, std::min<int32_t>(16, prefix_len)));
+      bcfg.prefix_cache.max_snapshots = 4;
+      bcfg.prefix_cache.enabled = (prefix_len > 0);
+      BenchBatcher c1_batcher(engine, bcfg);
+
+      // Cold C=1 decision
+      BenchBatcher::ScoreRequest cold_req{};
+      cold_req.prompt_ids = full_prompts[0];
+      cold_req.option_token_ids = opt_ids;
+      cold_req.loops = loops;
+      cold_req.allow_prefix_reuse = false;
+      const auto c0 = std::chrono::steady_clock::now();
+      const auto cold_resp = c1_batcher.submit_score(cold_req);
+      const double cold_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+      if (!cold_resp.ok) {
+        std::cerr << "bench-batch C=1 cold failed: " << cold_resp.error << "\n";
+        return 1;
+      }
+
+      // Prime shared-prefix cache, then measure Prefix-Cached C=1 decision.
+      double cached_ms = cold_ms;
+      bool cached_hit = false;
+      size_t cached_matched = 0;
+      if (prefix_len > 0) {
+        if constexpr (kps::serve::dory2::HasDory2Snapshots<ActiveDory2Engine>) {
+          BenchBatcher::ScoreRequest prime1{full_prompts[0], opt_ids, loops, false, false, true};
+          BenchBatcher::ScoreRequest prime2{full_prompts[1], opt_ids, loops, false, false, true};
+          if (!c1_batcher.submit_score(prime1).ok || !c1_batcher.submit_score(prime2).ok) {
+            std::cerr << "bench-batch C=1 prefix prime failed\n";
+            return 1;
+          }
+        } else {
+          // Direct-continuation prime when backend has no snapshot_slot.
+          BenchBatcher::ScoreRequest prime_pfx{shared_prefix, opt_ids, loops, false, false, true};
+          if (!c1_batcher.submit_score(prime_pfx).ok) {
+            std::cerr << "bench-batch C=1 prefix prime failed\n";
+            return 1;
+          }
+        }
+        BenchBatcher::ScoreRequest probe_req{
+            full_prompts[static_cast<size_t>(B + 1)], opt_ids, loops, false, false, true};
+        const auto p0 = std::chrono::steady_clock::now();
+        const auto probe_resp = c1_batcher.submit_score(probe_req);
+        cached_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+        if (!probe_resp.ok) {
+          std::cerr << "bench-batch C=1 cached failed: " << probe_resp.error << "\n";
+          return 1;
+        }
+        cached_hit = probe_resp.prefix_hit;
+        cached_matched = probe_resp.matched_prefix_len;
+      }
+      c1_batcher.stop();
+
+      std::printf(
+          "DORY2_BENCH_C1_DECISION backend=%s K=%d cold_tokens=%d cold_ms=%.3f "
+          "prefix_tokens=%d delta_tokens=%d cached_hit=%d cached_matched=%zu cached_ms=%.3f speedup=%.2fx\n",
+          kBackendLabel,
+          loops,
+          prefix_len + delta_len,
+          cold_ms,
+          prefix_len,
+          delta_len,
+          cached_hit ? 1 : 0,
+          cached_matched,
+          cached_ms,
+          cold_ms / std::max(1e-6, cached_ms));
+    }
+
+    // (2a) Batched C=B Cold Zero-Token Decision Throughput & Latency via score_batch_prompts.
+    {
+      for (int32_t b = 0; b < B; ++b) {
+        if (!engine.reset_slot(b, err)) {
+          std::cerr << "bench-batch cold reset failed on slot " << b << ": " << err << "\n";
+          return 1;
+        }
+      }
+      std::vector<kps::keel::dory2::BatchPromptItem> batch_items(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        batch_items[static_cast<size_t>(b)].slot = b;
+        batch_items[static_cast<size_t>(b)].tokens = full_prompts[static_cast<size_t>(b)];
+        batch_items[static_cast<size_t>(b)].option_token_ids = opt_ids;
+      }
+      std::vector<kps::keel::dory2::DoryTelemetryResult> batch_tel;
+      const auto b0 = std::chrono::steady_clock::now();
+      if (!engine.score_batch_prompts(batch_items, loops, batch_tel, err)) {
+        std::cerr << "bench-batch cold score_batch_prompts failed: " << err << "\n";
+        return 1;
+      }
+      const double batch_sec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count();
+      const double batch_ms = batch_sec * 1000.0;
+      const int64_t total_toks = static_cast<int64_t>(B) * (prefix_len + delta_len);
+      std::printf(
+          "DORY2_BENCH_BATCH_DECISION_COLD backend=%s K=%d B=%d tokens_per_req=%d total_tokens=%lld "
+          "batch_ms=%.3f ms_per_decision=%.3f decisions_per_sec=%.2f prefill_tps=%.2f\n",
+          kBackendLabel,
+          loops,
+          B,
+          prefix_len + delta_len,
+          static_cast<long long>(total_toks),
+          batch_ms,
+          batch_ms / static_cast<double>(B),
+          static_cast<double>(B) / std::max(1e-9, batch_sec),
+          static_cast<double>(total_toks) / std::max(1e-9, batch_sec));
+    }
+
+    // (2b) Batched C=B Prefix-Cached Delta Zero-Token Decision Throughput & Latency.
+    {
+      for (int32_t b = 0; b < B; ++b) {
+        if (!engine.reset_slot(b, err)) {
+          std::cerr << "bench-batch delta reset failed on slot " << b << ": " << err << "\n";
+          return 1;
+        }
+      }
+      double rewind_ms = 0.0;
+      if (prefix_len > 0) {
+        std::vector<kps::keel::dory2::BatchPromptItem> pfx_items(static_cast<size_t>(B));
+        for (int32_t b = 0; b < B; ++b) {
+          pfx_items[static_cast<size_t>(b)].slot = b;
+          pfx_items[static_cast<size_t>(b)].tokens = shared_prefix;
+        }
+        std::vector<kps::keel::dory2::DoryTelemetryResult> pfx_tel;
+        if (!engine.score_batch_prompts(pfx_items, loops, pfx_tel, err)) {
+          std::cerr << "bench-batch prefix prime failed: " << err << "\n";
+          return 1;
+        }
+        auto run_snap_and_rewind = [&](auto& eng) -> bool {
+          if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+            for (int32_t b = 0; b < B; ++b) {
+              int32_t spos = 0;
+              if (!eng.snapshot_slot(b, "__bench_c_pfx_" + std::to_string(b), spos, err)) {
+                return false;
+              }
+            }
+            // Advance slots once, then time the steady-state rewind + delta batch!
+            std::vector<kps::keel::dory2::BatchPromptItem> warm_d(static_cast<size_t>(B));
+            for (int32_t b = 0; b < B; ++b) {
+              warm_d[static_cast<size_t>(b)].slot = b;
+              warm_d[static_cast<size_t>(b)].tokens = deltas[static_cast<size_t>(b)];
+            }
+            std::vector<kps::keel::dory2::DoryTelemetryResult> wt;
+            if (!eng.score_batch_prompts(warm_d, loops, wt, err)) return false;
+
+            const auto r0 = std::chrono::steady_clock::now();
+            for (int32_t b = 0; b < B; ++b) {
+              int32_t rpos = 0;
+              if (!eng.rewind_slot(b, "__bench_c_pfx_" + std::to_string(b), rpos, err)) {
+                return false;
+              }
+            }
+            rewind_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - r0)
+                            .count();
+          }
+          return true;
+        };
+        if (!run_snap_and_rewind(engine)) {
+          std::cerr << "bench-batch snapshot/rewind failed: " << err << "\n";
+          return 1;
+        }
+      }
+
+      std::vector<kps::keel::dory2::BatchPromptItem> delta_items(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        delta_items[static_cast<size_t>(b)].slot = b;
+        delta_items[static_cast<size_t>(b)].tokens = deltas[static_cast<size_t>(b)];
+        delta_items[static_cast<size_t>(b)].option_token_ids = opt_ids;
+      }
+      std::vector<kps::keel::dory2::DoryTelemetryResult> delta_tel;
+      const auto d0 = std::chrono::steady_clock::now();
+      if (!engine.score_batch_prompts(delta_items, loops, delta_tel, err)) {
+        std::cerr << "bench-batch delta score_batch_prompts failed: " << err << "\n";
+        return 1;
+      }
+      const double batch_sec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count();
+      const double batch_ms = batch_sec * 1000.0;
+      const double total_ms = rewind_ms + batch_ms;
+      const double total_sec = total_ms / 1000.0;
+      const int64_t total_delta = static_cast<int64_t>(B) * delta_len;
+      std::printf(
+          "DORY2_BENCH_BATCH_DECISION_DELTA backend=%s K=%d B=%d prefix_tokens=%d delta_tokens=%d "
+          "total_delta_tokens=%lld rewind_ms=%.3f batch_ms=%.3f total_ms=%.3f "
+          "ms_per_decision=%.3f decisions_per_sec=%.2f prefill_tps=%.2f\n",
+          kBackendLabel,
+          loops,
+          B,
+          prefix_len,
+          delta_len,
+          static_cast<long long>(total_delta),
+          rewind_ms,
+          batch_ms,
+          total_ms,
+          total_ms / static_cast<double>(B),
+          static_cast<double>(B) / std::max(1e-9, total_sec),
+          static_cast<double>(total_delta) / std::max(1e-9, batch_sec));
+    }
+
+    // (3) Batched C=B Decode Throughput via forward_batch_1tok.
+    {
+      std::vector<int32_t> cur_toks(static_cast<size_t>(B), 100);
+      for (int32_t b = 0; b < B; ++b) {
+        cur_toks[static_cast<size_t>(b)] = deltas[static_cast<size_t>(b)].back();
+      }
+      std::vector<kps::keel::dory2::BatchTokenItem> tok_items(static_cast<size_t>(B));
+      std::vector<std::vector<float>> out_logits;
+      const auto g0 = std::chrono::steady_clock::now();
+      for (int32_t step = 0; step < decode_steps; ++step) {
+        for (int32_t b = 0; b < B; ++b) {
+          tok_items[static_cast<size_t>(b)].slot = b;
+          tok_items[static_cast<size_t>(b)].token = cur_toks[static_cast<size_t>(b)];
+          tok_items[static_cast<size_t>(b)].option_token_ids = {};
+          tok_items[static_cast<size_t>(b)].compute_z3_full = false;
+        }
+        if (!engine.forward_batch_1tok(tok_items, loops, &out_logits, nullptr, err)) {
+          std::cerr << "bench-batch forward_batch_1tok failed at step " << step << ": " << err << "\n";
+          return 1;
+        }
+        for (int32_t b = 0; b < B; ++b) {
+          if (static_cast<size_t>(b) < out_logits.size() && !out_logits[static_cast<size_t>(b)].empty()) {
+            cur_toks[static_cast<size_t>(b)] = kps::keel::dory2::lm_head_argmax(out_logits[static_cast<size_t>(b)]);
+          }
+        }
+      }
+      const double dec_sec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count();
+      const int64_t total_dec = static_cast<int64_t>(B) * decode_steps;
+      const double agg_tps = static_cast<double>(total_dec) / std::max(1e-9, dec_sec);
+      const double per_slot_tps = static_cast<double>(decode_steps) / std::max(1e-9, dec_sec);
+      const double ms_per_step = (dec_sec * 1000.0) / static_cast<double>(std::max<int32_t>(1, decode_steps));
+      std::printf(
+          "DORY2_BENCH_BATCH_DECODE backend=%s K=%d B=%d steps=%d total_tokens=%lld "
+          "decode_sec=%.4f ms_per_step=%.3f per_slot_tok_s=%.2f agg_tok_s=%.2f tracked_vram_mib=%.1f\n",
+          kBackendLabel,
+          loops,
+          B,
+          decode_steps,
+          static_cast<long long>(total_dec),
+          dec_sec,
+          ms_per_step,
+          per_slot_tps,
+          agg_tps,
+          static_cast<double>(engine.tracked_vram_bytes()) / (1024.0 * 1024.0));
+    }
+    std::fflush(stdout);
+  }
+
   // 6. --serve (Native HTTP/1.1 Server with OpenAI + All 3 Dory Serving-Engine API Primitives)
   if (opts.serve) {
     kps::keel::TokenizerTable tok_table;
@@ -1176,8 +1584,23 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    std::mutex engine_mu;
-    std::mt19937_64 rng(0xD022026ull);
+    using ScoreBatcher = kps::serve::dory2::Dory2ScoreBatcher<
+        ActiveDory2Engine,
+        kps::keel::dory2::DoryTelemetryResult,
+        kps::keel::dory2::BatchPromptItem>;
+
+    kps::serve::dory2::BatchSchedulerConfig sched_cfg{};
+    sched_cfg.num_slots = opts.eng.num_slots;
+    sched_cfg.default_loops = opts.eng.default_loops;
+    sched_cfg.batch_wait_us =
+        (opts.batch_wait_us >= 0) ? opts.batch_wait_us : ((opts.eng.num_slots > 1) ? 1000 : 0);
+    sched_cfg.prefix_cache.num_slots = opts.eng.num_slots;
+    sched_cfg.prefix_cache.min_prefix_tokens = static_cast<size_t>(opts.prefix_cache_min_tokens);
+    sched_cfg.prefix_cache.max_snapshots = static_cast<size_t>(opts.prefix_cache_max_snapshots);
+    sched_cfg.prefix_cache.enabled = opts.prefix_cache_enabled && (opts.prefix_cache_min_tokens > 0);
+
+    ScoreBatcher scheduler(engine, sched_cfg);
+    std::mt19937_64 rng(0xD022026ull);  // Accessed exclusively on the GPU scheduler thread.
 
     auto resolve_prompt_tokens = [&](const DoryApiRequest& req, std::vector<int32_t>& out_ids) -> bool {
       if (req.has_tokens) {
@@ -1204,47 +1627,58 @@ int main(int argc, char** argv) {
     };
 
     auto handle_snapshot = [&](const DoryApiRequest& req) -> kps::serve::HttpRouteResponse {
-#if defined(DORY2_HAS_SERVING_PRIMITIVES)
       if (req.snapshot_id.empty()) {
         return {400, "{\"error\":{\"message\":\"snapshot_id is required\"}}", "application/json"};
       }
-      std::lock_guard<std::mutex> lk(engine_mu);
-      int32_t pos = 0;
-      std::string serr;
-      if (!engine.snapshot_slot(req.slot, req.snapshot_id, pos, serr)) {
-        return {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
-      }
-      return {200,
-              "{\"ok\":true,\"slot\":" + std::to_string(req.slot) +
-                  ",\"snapshot_id\":\"" + json_escape(req.snapshot_id) +
-                  "\",\"pos\":" + std::to_string(pos) + "}",
-              "application/json"};
-#else
-      (void)req;
-      return {501, "{\"error\":{\"message\":\"snapshot requires Catalyst-AQL backend\"}}", "application/json"};
-#endif
+      kps::serve::HttpRouteResponse resp{500, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
+      (void)scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache&) {
+        if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+          int32_t pos = 0;
+          std::string serr;
+          if (!eng.snapshot_slot(req.slot, req.snapshot_id, pos, serr)) {
+            resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+            return;
+          }
+          resp = {200,
+                  "{\"ok\":true,\"slot\":" + std::to_string(req.slot) +
+                      ",\"snapshot_id\":\"" + json_escape(req.snapshot_id) +
+                      "\",\"pos\":" + std::to_string(pos) + "}",
+                  "application/json"};
+        } else {
+          resp = {501,
+                  "{\"error\":{\"message\":\"snapshot_slot not supported by this backend\"}}",
+                  "application/json"};
+        }
+      });
+      return resp;
     };
 
     auto handle_rewind = [&](const DoryApiRequest& req) -> kps::serve::HttpRouteResponse {
-#if defined(DORY2_HAS_SERVING_PRIMITIVES)
       if (req.snapshot_id.empty()) {
         return {400, "{\"error\":{\"message\":\"snapshot_id is required\"}}", "application/json"};
       }
-      std::lock_guard<std::mutex> lk(engine_mu);
-      int32_t pos = 0;
-      std::string serr;
-      if (!engine.rewind_slot(req.slot, req.snapshot_id, pos, serr)) {
-        return {404, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
-      }
-      return {200,
-              "{\"ok\":true,\"slot\":" + std::to_string(req.slot) +
-                  ",\"snapshot_id\":\"" + json_escape(req.snapshot_id) +
-                  "\",\"pos\":" + std::to_string(pos) + "}",
-              "application/json"};
-#else
-      (void)req;
-      return {501, "{\"error\":{\"message\":\"rewind requires Catalyst-AQL backend\"}}", "application/json"};
-#endif
+      kps::serve::HttpRouteResponse resp{500, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
+      (void)scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
+        if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+          int32_t pos = 0;
+          std::string serr;
+          if (!eng.rewind_slot(req.slot, req.snapshot_id, pos, serr)) {
+            resp = {404, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+            return;
+          }
+          cache.invalidate_slot(req.slot);
+          resp = {200,
+                  "{\"ok\":true,\"slot\":" + std::to_string(req.slot) +
+                      ",\"snapshot_id\":\"" + json_escape(req.snapshot_id) +
+                      "\",\"pos\":" + std::to_string(pos) + "}",
+                  "application/json"};
+        } else {
+          resp = {501,
+                  "{\"error\":{\"message\":\"rewind_slot not supported by this backend\"}}",
+                  "application/json"};
+        }
+      });
+      return resp;
     };
 
     auto handle_score = [&](const DoryApiRequest& req) -> kps::serve::HttpRouteResponse {
@@ -1253,61 +1687,113 @@ int main(int argc, char** argv) {
       if (!resolve_prompt_tokens(req, prompt_ids)) {
         return {400, "{\"error\":{\"message\":\"empty tokenized input for /v1/dory/score\"}}", "application/json"};
       }
-      std::lock_guard<std::mutex> lk(engine_mu);
-      std::string serr;
-#if defined(DORY2_HAS_SERVING_PRIMITIVES)
-      if (!req.snapshot_id.empty()) {
-        int32_t rpos = 0;
-        if (!engine.rewind_slot(req.slot, req.snapshot_id, rpos, serr)) {
-          return {404, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+
+      // Fast concurrent micro-batched path for stateless /v1/dory/score calls.
+      const bool use_batched_path =
+          req.reset.value_or(true) && req.snapshot_id.empty() && req.save_snapshot_id.empty();
+      if (use_batched_path) {
+        ScoreBatcher::ScoreRequest sreq{};
+        sreq.prompt_ids = std::move(prompt_ids);
+        sreq.option_token_ids = req.option_token_ids;
+        sreq.loops = loops;
+        sreq.compute_z3_full = req.compute_z3_full;
+        sreq.return_hidden = req.return_hidden;
+        sreq.allow_prefix_reuse = req.allow_prefix_reuse;
+
+        const size_t n_prompt_tokens = sreq.prompt_ids.size();
+        const auto sresp = scheduler.submit_score(std::move(sreq));
+        if (!sresp.ok) {
+          return {500, "{\"error\":{\"message\":\"" + json_escape(sresp.error) + "\"}}", "application/json"};
         }
-      } else if (req.reset.value_or(true)) {
-        if (!engine.reset_slot(req.slot, serr)) {
-          return {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+        std::ostringstream oss;
+        oss << "{\"slot\":" << sresp.slot
+            << ",\"pos\":" << sresp.pos
+            << ",\"loops\":" << sresp.loops
+            << ",\"prompt_tokens\":" << n_prompt_tokens
+            << ",\"prefix_hit\":" << (sresp.prefix_hit ? "true" : "false")
+            << ",\"prefix_tokens_saved\":" << sresp.matched_prefix_len
+            << ",\"dory_telemetry\":" << format_telemetry_json(sresp.telemetry)
+            << "}";
+        return {200, oss.str(), "application/json"};
+      }
+
+      // Stateful /v1/dory/score path (explicit snapshot_id, save_snapshot_id, or reset=false).
+      kps::serve::HttpRouteResponse resp{500, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
+      (void)scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
+        std::string serr;
+        if (!req.snapshot_id.empty()) {
+          if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+            int32_t rpos = 0;
+            if (!eng.rewind_slot(req.slot, req.snapshot_id, rpos, serr)) {
+              resp = {404, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+              return;
+            }
+            cache.invalidate_slot(req.slot);
+          } else {
+            resp = {501,
+                    "{\"error\":{\"message\":\"snapshot rewind not supported by this backend\"}}",
+                    "application/json"};
+            return;
+          }
+        } else if (req.reset.value_or(true)) {
+          if (!eng.reset_slot(req.slot, serr)) {
+            cache.on_slot_reset(req.slot);
+            resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+            return;
+          }
+          cache.on_slot_reset(req.slot);
+        } else {
+          cache.invalidate_slot(req.slot);
         }
-      }
-      kps::keel::dory2::DoryTelemetryResult tel{};
-      if (!engine.forward_tokens_with_telemetry(
-              req.slot, prompt_ids, loops, req.option_token_ids, req.compute_z3_full,
-              nullptr, &tel, serr)) {
-        return {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
-      }
-      if (!req.save_snapshot_id.empty()) {
-        int32_t spos = 0;
-        if (!engine.snapshot_slot(req.slot, req.save_snapshot_id, spos, serr)) {
-          return {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+
+        kps::keel::dory2::BatchPromptItem item{};
+        item.slot = req.slot;
+        item.tokens = prompt_ids;
+        item.option_token_ids = req.option_token_ids;
+        item.compute_z3_full = req.compute_z3_full;
+        if constexpr (requires { item.return_hidden = true; }) {
+          item.return_hidden = req.return_hidden;
         }
-      }
-      std::ostringstream oss;
-      oss << "{\"slot\":" << req.slot
-          << ",\"pos\":" << engine.slot_pos(req.slot)
-          << ",\"loops\":" << loops
-          << ",\"prompt_tokens\":" << prompt_ids.size()
-          << ",\"dory_telemetry\":" << format_telemetry_json(tel)
-          << "}";
-      return {200, oss.str(), "application/json"};
-#else
-      if (req.reset.value_or(true)) {
-        if (!engine.reset_slot(req.slot, serr)) {
-          return {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+        std::vector<kps::keel::dory2::DoryTelemetryResult> out_tel;
+        if (!eng.score_batch_prompts(
+                std::span<const kps::keel::dory2::BatchPromptItem>(&item, 1u), loops, out_tel, serr) ||
+            out_tel.empty()) {
+          cache.invalidate_slot(req.slot);
+          resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+          return;
         }
-      }
-      std::vector<float> logits;
-      if (!engine.forward_tokens(req.slot, prompt_ids, loops, &logits, nullptr, serr)) {
-        return {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
-      }
-      const auto z4 = slice_option_logits(logits, req.option_token_ids);
-      std::ostringstream oss;
-      oss << "{\"slot\":" << req.slot
-          << ",\"pos\":" << engine.slot_pos(req.slot)
-          << ",\"loops\":" << loops
-          << ",\"prompt_tokens\":" << prompt_ids.size()
-          << ",\"dory_telemetry\":{\"telemetry_available\":false,\"loops\":" << loops
-          << ",\"loop_delta_norm\":null,\"cos_s3_s4\":null,\"option_token_ids\":"
-          << fmt_i32_array(req.option_token_ids)
-          << ",\"z4_options\":" << fmt_f32_array(z4) << "}}";
-      return {200, oss.str(), "application/json"};
-#endif
+
+        if (!req.save_snapshot_id.empty()) {
+          if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+            int32_t spos = 0;
+            if (!eng.snapshot_slot(req.slot, req.save_snapshot_id, spos, serr)) {
+              resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+              return;
+            }
+          } else {
+            resp = {501,
+                    "{\"error\":{\"message\":\"snapshot save not supported by this backend\"}}",
+                    "application/json"};
+            return;
+          }
+        }
+
+        if (req.reset.value_or(true) && req.snapshot_id.empty()) {
+          cache.on_slot_committed(req.slot, prompt_ids);
+        } else {
+          cache.invalidate_slot(req.slot);
+        }
+
+        std::ostringstream oss;
+        oss << "{\"slot\":" << req.slot
+            << ",\"pos\":" << eng.slot_pos(req.slot)
+            << ",\"loops\":" << loops
+            << ",\"prompt_tokens\":" << prompt_ids.size()
+            << ",\"dory_telemetry\":" << format_telemetry_json(out_tel[0])
+            << "}";
+        resp = {200, oss.str(), "application/json"};
+      });
+      return resp;
     };
 
     auto handle_gen = [&](const DoryApiRequest& req, bool is_chat) -> kps::serve::HttpRouteResponse {
@@ -1322,58 +1808,93 @@ int main(int argc, char** argv) {
       bool captured_verdict = false;
       std::string finish_reason = "length";
       std::string telemetry_json;
-      std::string gerr;
+      std::optional<kps::serve::HttpRouteResponse> early_err;
 
       // Determine whether the prompt itself already closes </think> (token 13).
-      bool prompt_closed_think = (!prompt_ids.empty() && prompt_ids.back() == kDoryEndThinkTokenId);
+      const bool prompt_closed_think = (!prompt_ids.empty() && prompt_ids.back() == kDoryEndThinkTokenId);
 
-      {
-        std::lock_guard<std::mutex> lk(engine_mu);
-#if defined(DORY2_HAS_SERVING_PRIMITIVES)
+      const bool ran = scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
+        std::string gerr;
+        const bool clean_from_zero = req.reset.value_or(true) && req.snapshot_id.empty();
         if (!req.snapshot_id.empty()) {
-          int32_t rpos = 0;
-          if (!engine.rewind_slot(req.slot, req.snapshot_id, rpos, gerr)) {
-            return {404, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+          if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+            int32_t rpos = 0;
+            if (!eng.rewind_slot(req.slot, req.snapshot_id, rpos, gerr)) {
+              early_err = kps::serve::HttpRouteResponse{
+                  404, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+              return;
+            }
+            cache.invalidate_slot(req.slot);
+          } else {
+            early_err = kps::serve::HttpRouteResponse{
+                501, "{\"error\":{\"message\":\"snapshot rewind not supported by this backend\"}}",
+                "application/json"};
+            return;
           }
         } else if (req.reset.value_or(true)) {
-          if (!engine.reset_slot(req.slot, gerr)) {
-            return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+          if (!eng.reset_slot(req.slot, gerr)) {
+            cache.on_slot_reset(req.slot);
+            early_err = kps::serve::HttpRouteResponse{
+                500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+            return;
           }
+          cache.on_slot_reset(req.slot);
+        } else {
+          cache.invalidate_slot(req.slot);
         }
+
         std::vector<float> logits;
-        kps::keel::dory2::DoryTelemetryResult tel{};
-        if (!engine.forward_tokens_with_telemetry(
-                req.slot, prompt_ids, loops, req.option_token_ids, req.compute_z3_full,
-                &logits, &tel, gerr)) {
-          return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+        if constexpr (HasDory2TelemetryForward<std::decay_t<decltype(eng)>>) {
+          kps::keel::dory2::DoryTelemetryResult tel{};
+          if (!eng.forward_tokens_with_telemetry(
+                  req.slot, prompt_ids, loops, req.option_token_ids, req.compute_z3_full,
+                  &logits, &tel, gerr)) {
+            cache.invalidate_slot(req.slot);
+            early_err = kps::serve::HttpRouteResponse{
+                500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+            return;
+          }
+          telemetry_json = format_telemetry_json(tel);
+        } else {
+          if (!eng.forward_tokens(req.slot, prompt_ids, loops, &logits, nullptr, gerr)) {
+            cache.invalidate_slot(req.slot);
+            early_err = kps::serve::HttpRouteResponse{
+                500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+            return;
+          }
+          kps::keel::dory2::DoryTelemetryResult tel{};
+          tel.valid = false;
+          tel.loops = loops;
+          tel.option_token_ids = req.option_token_ids;
+          tel.z4_options = slice_option_logits(logits, req.option_token_ids);
+          telemetry_json = format_telemetry_json(tel);
         }
-        telemetry_json = format_telemetry_json(tel);
+
         if (!req.save_snapshot_id.empty()) {
-          int32_t spos = 0;
-          if (!engine.snapshot_slot(req.slot, req.save_snapshot_id, spos, gerr)) {
-            return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+          if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
+            int32_t spos = 0;
+            if (!eng.snapshot_slot(req.slot, req.save_snapshot_id, spos, gerr)) {
+              early_err = kps::serve::HttpRouteResponse{
+                  500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+              return;
+            }
+          } else {
+            early_err = kps::serve::HttpRouteResponse{
+                501, "{\"error\":{\"message\":\"snapshot save not supported by this backend\"}}",
+                "application/json"};
+            return;
           }
         }
-#else
-        if (req.reset.value_or(true)) {
-          if (!engine.reset_slot(req.slot, gerr)) {
-            return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
-          }
-        }
-        std::vector<float> logits;
-        if (!engine.forward_tokens(req.slot, prompt_ids, loops, &logits, nullptr, gerr)) {
-          return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
-        }
-        const auto z4 = slice_option_logits(logits, req.option_token_ids);
-        telemetry_json = "{\"telemetry_available\":false,\"loops\":" + std::to_string(loops) +
-                         ",\"loop_delta_norm\":null,\"cos_s3_s4\":null,\"option_token_ids\":" +
-                         fmt_i32_array(req.option_token_ids) + ",\"z4_options\":" +
-                         fmt_f32_array(z4) + "}";
-#endif
 
         if (!req.option_token_ids.empty() && prompt_closed_think) {
           verdict_option_logits = slice_option_logits(logits, req.option_token_ids);
           captured_verdict = true;
+        }
+
+        std::vector<int32_t> committed_tokens;
+        if (clean_from_zero) {
+          committed_tokens = prompt_ids;
+          committed_tokens.reserve(prompt_ids.size() + static_cast<size_t>(req.max_tokens));
         }
 
         for (int32_t step = 0; step < req.max_tokens; ++step) {
@@ -1388,15 +1909,32 @@ int main(int argc, char** argv) {
               (!captured_verdict && !req.option_token_ids.empty() && nxt == kDoryEndThinkTokenId);
           if (need_step_forward) {
             int32_t one[1] = {nxt};
-            if (!engine.forward_tokens(req.slot, one, loops, &logits, nullptr, gerr)) {
-              return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+            if (!eng.forward_tokens(req.slot, one, loops, &logits, nullptr, gerr)) {
+              cache.invalidate_slot(req.slot);
+              early_err = kps::serve::HttpRouteResponse{
+                  500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+              return;
             }
+            if (clean_from_zero) committed_tokens.push_back(nxt);
             if (!captured_verdict && !req.option_token_ids.empty() && nxt == kDoryEndThinkTokenId) {
               verdict_option_logits = slice_option_logits(logits, req.option_token_ids);
               captured_verdict = true;
             }
           }
         }
+
+        if (clean_from_zero) {
+          cache.on_slot_committed(req.slot, committed_tokens);
+        } else {
+          cache.invalidate_slot(req.slot);
+        }
+      });
+
+      if (!ran) {
+        return {503, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
+      }
+      if (early_err.has_value()) {
+        return *early_err;
       }
 
       const std::string text = kps::keel::detokenize_ids(tok_table, generated);
@@ -1444,7 +1982,7 @@ int main(int argc, char** argv) {
     sin.sin_addr = addr4;
     sin.sin_port = htons(opts.port);
     if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0 ||
-        ::listen(listen_fd, 32) != 0) {
+        ::listen(listen_fd, 128) != 0) {
       std::cerr << "annul_dory2_serve: bind/listen failed: " << std::strerror(errno) << "\n";
       ::close(listen_fd);
       return 1;
@@ -1453,26 +1991,18 @@ int main(int argc, char** argv) {
     (void)::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&sin), &slen);
     const uint16_t bound_port = ntohs(sin.sin_port);
 
-    g_stop_server.store(false, std::memory_order_release);
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
-    std::cerr << "annul_dory2_serve: listening on http://" << opts.host << ":" << bound_port
-              << " backend=" << kBackendLabel << " model=" << opts.alias
-              << " loops=" << opts.eng.default_loops << "\n";
+    const size_t n_http_threads = static_cast<size_t>(
+        (opts.http_threads > 0)
+            ? opts.http_threads
+            : std::min<int32_t>(64, std::max<int32_t>(8, opts.eng.num_slots * 2)));
 
     constexpr size_t kMaxBodyBytes = 16ull << 20;
-    while (!g_stop_server.load(std::memory_order_acquire)) {
-      pollfd pfd{listen_fd, POLLIN, 0};
-      const int pr = ::poll(&pfd, 1, 50);
-      if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
-
-      const int cfd = ::accept(listen_fd, nullptr, nullptr);
-      if (cfd < 0) continue;
-
+    auto handle_client = [&](int cfd) {
       timeval tv{30, 0};
+      const int nodelay = 1;
       (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
       (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-      (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
       std::string raw;
       if (read_http_request_fd(cfd, kMaxBodyBytes, raw)) {
@@ -1483,13 +2013,23 @@ int main(int argc, char** argv) {
                   "{\"error\":{\"message\":\"" + json_escape(req.refusal) + "\"}}",
                   "application/json"};
         } else if (req.target == "/health" && req.method == "GET") {
-          resp = {200,
-                  std::string("{\"status\":\"ok\",\"arch\":\"dory2\",\"backend\":\"") + kBackendLabel +
-                      "\",\"loops\":" + std::to_string(opts.eng.default_loops) +
-                      ",\"tracked_vram_mib\":" +
-                      std::to_string(engine.tracked_vram_bytes() / (1024ull * 1024ull)) +
-                      ",\"commit\":\"" + std::string(kps::keel::annul_commit()) + "\"}",
-                  "application/json"};
+          const auto st = scheduler.stats();
+          std::ostringstream hoss;
+          hoss << "{\"status\":\"ok\",\"arch\":\"dory2\",\"backend\":\"" << kBackendLabel
+               << "\",\"loops\":" << opts.eng.default_loops
+               << ",\"tracked_vram_mib\":"
+               << (engine.tracked_vram_bytes() / (1024ull * 1024ull))
+               << ",\"prefix_hits\":" << st.prefix_hits
+               << ",\"prefix_misses\":" << st.prefix_misses
+               << ",\"prefix_tokens_saved\":" << st.prefix_tokens_saved
+               << ",\"slots_busy\":" << st.slots_busy
+               << ",\"slots_total\":" << st.slots_total
+               << ",\"cached_snapshots\":" << st.cached_snapshots
+               << ",\"batches_dispatched\":" << st.batches_dispatched
+               << ",\"avg_batch_size\":" << fmt_double(st.avg_batch_size)
+               << ",\"http_threads\":" << n_http_threads
+               << ",\"commit\":\"" << kps::keel::annul_commit() << "\"}";
+          resp = {200, hoss.str(), "application/json"};
         } else if (req.target == "/v1/models" && req.method == "GET") {
           resp = {200,
                   "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(opts.alias) +
@@ -1519,8 +2059,41 @@ int main(int argc, char** argv) {
         (void)send_all_fd(cfd, wire);
       }
       ::close(cfd);
+    };
+
+    kps::serve::dory2::Dory2HttpThreadPool http_pool(n_http_threads, handle_client);
+
+    g_stop_server.store(false, std::memory_order_release);
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+#ifdef SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    std::cerr << "annul_dory2_serve: listening on http://" << opts.host << ":" << bound_port
+              << " backend=" << kBackendLabel << " model=" << opts.alias
+              << " slots=" << opts.eng.num_slots << " http_threads=" << n_http_threads
+              << " batch_wait_us=" << sched_cfg.batch_wait_us
+              << " prefix_cache=" << (sched_cfg.prefix_cache.enabled ? "on" : "off")
+              << " loops=" << opts.eng.default_loops << "\n";
+
+    while (!g_stop_server.load(std::memory_order_acquire)) {
+      pollfd pfd{listen_fd, POLLIN, 0};
+      const int pr = ::poll(&pfd, 1, 50);
+      if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+
+      const int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) continue;
+
+      if (!http_pool.enqueue(cfd)) {
+        const std::string busy_wire = kps::serve::format_http_response(
+            503, "{\"error\":{\"message\":\"server overloaded\"}}", "application/json", {}, false);
+        (void)send_all_fd(cfd, busy_wire);
+        ::close(cfd);
+      }
     }
     ::close(listen_fd);
+    http_pool.stop();
+    scheduler.stop();
   }
 
   engine.shutdown();
