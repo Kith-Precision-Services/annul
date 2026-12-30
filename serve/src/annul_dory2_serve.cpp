@@ -18,8 +18,12 @@
 //       /v1/chat/completions with dory_telemetry & post-</think> verdict_option_logits)
 
 #include "kps/keel/annul_commit.hpp"
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(ANNUL_HAS_CATALYST_ZE) && !defined(ANNUL_HAS_CATALYST_CUDA) && !defined(ANNUL_HAS_CATALYST_AQL)
+#include "kps/keel/dory2_ze_engine.hpp"
+#define DORY2_HAS_SERVING_PRIMITIVES 1
+#elif defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
 #include "kps/keel/dory2_aql_engine.hpp"
+#define DORY2_HAS_SERVING_PRIMITIVES 1
 #else
 #include "kps/keel/dory2_cuda_engine.hpp"
 #endif
@@ -57,7 +61,11 @@
 
 namespace {
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(ANNUL_HAS_CATALYST_ZE) && !defined(ANNUL_HAS_CATALYST_CUDA) && !defined(ANNUL_HAS_CATALYST_AQL)
+using ActiveDory2Engine = kps::keel::dory2::Dory2ZeEngine;
+constexpr bool kIsCatalystAql = false;
+constexpr const char* kBackendLabel = "catalyst_ze";
+#elif defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
 using ActiveDory2Engine = kps::keel::dory2::Dory2AqlEngine;
 constexpr bool kIsCatalystAql = true;
 constexpr const char* kBackendLabel = "catalyst_aql";
@@ -689,7 +697,7 @@ bool parse_dory_request(std::string_view body, bool is_chat, DoryApiRequest& out
   return true;
 }
 
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(DORY2_HAS_SERVING_PRIMITIVES)
 std::string format_telemetry_json(const kps::keel::dory2::DoryTelemetryResult& tel) {
   std::ostringstream oss;
   oss << "{\"loops\":" << tel.loops
@@ -810,14 +818,16 @@ struct CliOptions {
 
 void print_usage(const char* argv0) {
   std::cerr
-      << "Usage: " << argv0 << " (--hsaco <dory2_gfx1151.hsaco> | --cubin <dory2_sm80.cubin>) "
+      << "Usage: " << argv0 << " (--hsaco <dory2_gfx1151.hsaco> | --zebin <dory2_bmg_g31.zebin> | --cubin <dory2_sm80.cubin>) "
       << "(--model <dir> | --gguf <file> | --weights-f32-dir <dir>) [options]\n"
       << "  --model <dir>                 BF16 safetensors directory (config.json + tokenizer.json)\n"
       << "  --gguf <path>                 Native FTQ2 / Q8_0 / Q6_K / BF16 GGUF model\n"
       << "  --tokenizer <path>            Explicit HF tokenizer.json path (auto-probes <gguf_dir>/tokenizer.json)\n"
       << "  --weights-f32-dir <dir>       Per-tensor .f32 weights directory\n"
       << "  --stock-fallback <dir>        BF16 safetensors fallback for missing .f32 tensors\n"
-      << "  --hsaco <path>                Compiled gfx1151 .hsaco module (Catalyst-AQL)\n"
+      << "  --hsaco <path>                Compiled gfx1151/gfx1201 .hsaco module (Catalyst-AQL)\n"
+      << "  --zebin <path>                Compiled bmg-g31 .zebin module (Catalyst-ZE)\n"
+      << "  --ze-pci-bdf <bdf>            Strict PCI BDF card selector for Catalyst-ZE (e.g. 0000:8a:00.0)\n"
       << "  --cubin <path>                Compiled sm_80 .cubin module (Catalyst-CUDA)\n"
       << "  --loops <1..4>                ELR recurrent loop budget (default: 4)\n"
       << "  --max-vram-mib <N>            Hard VRAM/UMA ceiling in MiB\n"
@@ -860,10 +870,24 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (a == "--weights-f32-dir") opts.eng.weights_f32_dir = std::string(need());
     else if (a == "--stock-fallback") opts.eng.stock_fallback = std::string(need());
     else if (a == "--hsaco") {
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(ANNUL_HAS_CATALYST_ZE) && !defined(ANNUL_HAS_CATALYST_CUDA) && !defined(ANNUL_HAS_CATALYST_AQL)
+      opts.eng.hsaco_path = std::string(need());
+#elif defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
       opts.eng.hsaco_path = std::string(need());
 #else
       opts.eng.cubin_path = std::string(need());
+#endif
+    } else if (a == "--zebin") {
+#if defined(ANNUL_HAS_CATALYST_ZE) && !defined(ANNUL_HAS_CATALYST_CUDA) && !defined(ANNUL_HAS_CATALYST_AQL)
+      opts.eng.zebin_path = std::string(need());
+#else
+      (void)need();
+#endif
+    } else if (a == "--ze-pci-bdf") {
+#if defined(ANNUL_HAS_CATALYST_ZE) && !defined(ANNUL_HAS_CATALYST_CUDA) && !defined(ANNUL_HAS_CATALYST_AQL)
+      opts.eng.pci_bdf = std::string(need());
+#else
+      (void)need();
 #endif
     } else if (a == "--cubin") {
       opts.eng.cubin_path = std::string(need());
@@ -1176,7 +1200,7 @@ int main(int argc, char** argv) {
     };
 
     auto handle_snapshot = [&](const DoryApiRequest& req) -> kps::serve::HttpRouteResponse {
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(DORY2_HAS_SERVING_PRIMITIVES)
       if (req.snapshot_id.empty()) {
         return {400, "{\"error\":{\"message\":\"snapshot_id is required\"}}", "application/json"};
       }
@@ -1198,7 +1222,7 @@ int main(int argc, char** argv) {
     };
 
     auto handle_rewind = [&](const DoryApiRequest& req) -> kps::serve::HttpRouteResponse {
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(DORY2_HAS_SERVING_PRIMITIVES)
       if (req.snapshot_id.empty()) {
         return {400, "{\"error\":{\"message\":\"snapshot_id is required\"}}", "application/json"};
       }
@@ -1227,7 +1251,7 @@ int main(int argc, char** argv) {
       }
       std::lock_guard<std::mutex> lk(engine_mu);
       std::string serr;
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(DORY2_HAS_SERVING_PRIMITIVES)
       if (!req.snapshot_id.empty()) {
         int32_t rpos = 0;
         if (!engine.rewind_slot(req.slot, req.snapshot_id, rpos, serr)) {
@@ -1301,7 +1325,7 @@ int main(int argc, char** argv) {
 
       {
         std::lock_guard<std::mutex> lk(engine_mu);
-#if defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
+#if defined(DORY2_HAS_SERVING_PRIMITIVES)
         if (!req.snapshot_id.empty()) {
           int32_t rpos = 0;
           if (!engine.rewind_slot(req.slot, req.snapshot_id, rpos, gerr)) {

@@ -1004,7 +1004,7 @@ class Dory2AqlEngine {
                                     ? (*out_last_logits)[static_cast<size_t>(tok)]
                                     : -1e30f;
           }
-        } else if (lm_head_.kind == MatrixKind::BF16) {
+        } else if (can_fast_gather_options()) {
           const auto* z4 = reinterpret_cast<const float*>(d_z4_opt_logits_.cpu_ptr);
           for (uint32_t i = 0; i < n_opts; ++i) tel.z4_options[i] = z4[i];
         } else {
@@ -1018,7 +1018,7 @@ class Dory2AqlEngine {
         if (want_z3) {
           tel.has_z3_full = true;
           tel.z3_full_options.resize(n_opts);
-          if (lm_head_.kind == MatrixKind::BF16) {
+          if (can_fast_gather_options()) {
             const auto* z3 = reinterpret_cast<const float*>(d_z3_opt_logits_.cpu_ptr);
             for (uint32_t i = 0; i < n_opts; ++i) tel.z3_full_options[i] = z3[i];
           } else {
@@ -1695,11 +1695,13 @@ class Dory2AqlEngine {
            req("k_dory2_gemv_q8_0", k_gemv_q8_0_) &&
            req("k_dory2_quant_x_q8_1", k_quant_x_q8_1_) &&
            req("k_dory2_gemv_q8_0_dp4a", k_gemv_q8_0_dp4a_) &&
+           req("k_dory2_gemm_q8_0_wmma", k_gemm_q8_0_wmma_) &&
            req("k_dory2_fitq2_prep_x", k_fitq2_prep_x_) &&
            req("k_dory2_gemv_fitq2", k_gemv_fitq2_) &&
            req("k_dory2_gemm_fitq2_wmma", k_gemm_fitq2_wmma_) &&
            req("k_dory2_lm_head_exact_slice_bf16", k_lm_head_exact_slice_bf16_) &&
            req("k_dory2_lm_head_gather_bf16", k_lm_head_gather_bf16_) &&
+           req("k_dory2_lm_head_gather_q8_0", k_lm_head_gather_q8_0_) &&
            req("k_dory2_rmsnorm", k_rmsnorm_) &&
            req("k_dory2_affine_mod", k_affine_mod_) &&
            req("k_dory2_adapter_scale", k_adapter_scale_) &&
@@ -2375,15 +2377,31 @@ class Dory2AqlEngine {
            a.fitq2_suh_host == b.fitq2_suh_host;
   }
 
+  [[nodiscard]] bool can_fast_gather_options() const noexcept {
+    return (lm_head_.kind == MatrixKind::BF16 || lm_head_.kind == MatrixKind::Q8_0) &&
+           lm_head_.helix_rank == 0u;
+  }
+
   [[nodiscard]] bool launch_option_logits(
       uint64_t h_va, uint32_t n_opts, uint64_t out_opt_va, uint64_t fallback_full_va,
       std::string& err) {
-    if (lm_head_.kind == MatrixKind::BF16) {
+    if (can_fast_gather_options()) {
       const uint32_t cols = 3072u;
       const uint32_t vocab = static_cast<uint32_t>(cfg_.vocab_size);
+      if (lm_head_.kind == MatrixKind::BF16) {
+        return enqueue_kernel(
+            k_lm_head_gather_bf16_, (n_opts + 3u) / 4u, 1u, 1u, 128u, 1u, 1u, err,
+            lm_head_.data.va, d_opt_ids_.va, h_va, out_opt_va, n_opts, cols, vocab);
+      }
+      if (!enqueue_kernel(k_quant_x_q8_1_, (cols + 1023u) / 1024u, 1u, 1u,
+                          256u, 1u, 1u, err,
+                          h_va, d_q8_x_i32_.va, d_q8_x_d_.va, 1u, cols)) {
+        return false;
+      }
       return enqueue_kernel(
-          k_lm_head_gather_bf16_, (n_opts + 3u) / 4u, 1u, 1u, 128u, 1u, 1u, err,
-          lm_head_.data.va, d_opt_ids_.va, h_va, out_opt_va, n_opts, cols, vocab);
+          k_lm_head_gather_q8_0_, (n_opts + 3u) / 4u, 1u, 1u, 128u, 1u, 1u, err,
+          lm_head_.data.va, d_opt_ids_.va, d_q8_x_i32_.va, d_q8_x_d_.va,
+          out_opt_va, n_opts, cols, vocab);
     }
     return launch_linear(lm_head_, h_va, 0ull, fallback_full_va, 1u, 0u, 0u, 0u, err);
   }
@@ -2425,17 +2443,20 @@ class Dory2AqlEngine {
       uint32_t out_stride,
       uint32_t col_offset,
       uint32_t add_mode,
-      std::string& err) {
+      std::string& err,
+      bool skip_prep_x = false) {
     if (M == 1u) {
       return enqueue_kernel(
           k_gemv_bf16_, (rows + 7u) / 8u, M, 1u, 128u, 1u, 1u, err,
           w_va, x_va, bias_va, y_va, rows, cols, M,
           out_stride, col_offset, add_mode);
     }
-    const uint32_t n_el = M * cols;
-    if (!enqueue_kernel(k_f32_to_bf16_, (n_el + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                        x_va, d_bf16_x_.va, d_bf16_x_lo_.va, n_el)) {
-      return false;
+    if (!skip_prep_x) {
+      const uint32_t n_el = M * cols;
+      if (!enqueue_kernel(k_f32_to_bf16_, (n_el + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                          x_va, d_bf16_x_.va, d_bf16_x_lo_.va, n_el)) {
+        return false;
+      }
     }
     return enqueue_kernel(
         k_gemm_bf16_wmma_, (rows + 63u) / 64u, (M + 63u) / 64u, 1u,
@@ -2457,20 +2478,32 @@ class Dory2AqlEngine {
       bool skip_prep_x = false) {
     if (mat.kind == MatrixKind::BF16) {
       if (!launch_bf16_linear(mat.data.va, mat.rows, mat.cols, x_va, bias_va, y_va,
-                              M, out_stride, col_offset, add_mode, err)) {
+                              M, out_stride, col_offset, add_mode, err, skip_prep_x)) {
         return false;
       }
     } else if (mat.kind == MatrixKind::Q8_0) {
-      if (!enqueue_kernel(k_quant_x_q8_1_, (mat.cols + 1023u) / 1024u, M, 1u,
-                          256u, 1u, 1u, err,
-                          x_va, d_q8_x_i32_.va, d_q8_x_d_.va, M, mat.cols)) {
-        return false;
+      if (!skip_prep_x) {
+        if (!enqueue_kernel(k_quant_x_q8_1_, (mat.cols + 1023u) / 1024u, M, 1u,
+                            256u, 1u, 1u, err,
+                            x_va, d_q8_x_i32_.va, d_q8_x_d_.va, M, mat.cols)) {
+          return false;
+        }
       }
-      if (!enqueue_kernel(
-              k_gemv_q8_0_dp4a_, (mat.rows + 7u) / 8u, M, 1u, 256u, 1u, 1u, err,
-              mat.data.va, d_q8_x_i32_.va, d_q8_x_d_.va, bias_va, y_va,
-              mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
-        return false;
+      if (M >= 8u) {
+        if (!enqueue_kernel(
+                k_gemm_q8_0_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+                128u, 1u, 1u, err,
+                mat.data.va, d_q8_x_i32_.va, d_q8_x_d_.va, bias_va, y_va,
+                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+          return false;
+        }
+      } else {
+        if (!enqueue_kernel(
+                k_gemv_q8_0_dp4a_, (mat.rows + 7u) / 8u, M, 1u, 128u, 1u, 1u, err,
+                mat.data.va, d_q8_x_i32_.va, d_q8_x_d_.va, bias_va, y_va,
+                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+          return false;
+        }
       }
     } else {
       if (!skip_prep_x) {
@@ -2598,13 +2631,26 @@ class Dory2AqlEngine {
     }
 
     const AqlDeviceMatrix* prepped_ftq2 = nullptr;
+    bool prepped_q8 = false;
+    bool prepped_bf16 = false;
     auto launch_shared_in = [&](const AqlDeviceMatrix& mat, uint64_t y_va,
                                 uint32_t out_stride, uint32_t col_offset) -> bool {
-      const bool reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
+      bool reuse = false;
+      if (mat.kind == MatrixKind::FTQ2) {
+        reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
+      } else if (mat.kind == MatrixKind::Q8_0) {
+        reuse = prepped_q8;
+      } else if (mat.kind == MatrixKind::BF16) {
+        reuse = prepped_bf16;
+      }
       if (!launch_linear(mat, mixer_in_va, 0ull, y_va, T, out_stride, col_offset, 0u, err, reuse)) {
         return false;
       }
       if (mat.kind == MatrixKind::FTQ2 && !reuse) prepped_ftq2 = &mat;
+      if (mat.kind == MatrixKind::Q8_0) prepped_q8 = true;
+      if (mat.kind == MatrixKind::BF16 && T >= 2u) prepped_bf16 = true;
+      // Helix uses d_bf16_x_ for M >= 2, invalidating cached BF16 input conversion.
+      if (mat.helix_rank > 0u && T >= 2u) prepped_bf16 = false;
       return true;
     };
 
@@ -2953,11 +2999,13 @@ class Dory2AqlEngine {
   const catalyst::AqlKernelInfo* k_gemv_q8_0_ = nullptr;
   const catalyst::AqlKernelInfo* k_quant_x_q8_1_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemv_q8_0_dp4a_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemm_q8_0_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_fitq2_prep_x_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemv_fitq2_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemm_fitq2_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_exact_slice_bf16_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_gather_bf16_ = nullptr;
+  const catalyst::AqlKernelInfo* k_lm_head_gather_q8_0_ = nullptr;
   const catalyst::AqlKernelInfo* k_rmsnorm_ = nullptr;
   const catalyst::AqlKernelInfo* k_affine_mod_ = nullptr;
   const catalyst::AqlKernelInfo* k_adapter_scale_ = nullptr;

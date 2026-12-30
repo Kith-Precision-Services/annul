@@ -1419,6 +1419,7 @@ class Dory2CudaEngine {
            req("k_dory2_gemv_q8_0", k_gemv_q8_0_) &&
            req("k_dory2_quant_x_q8_1", k_quant_x_q8_1_) &&
            req("k_dory2_gemv_q8_0_dp4a", k_gemv_q8_0_dp4a_) &&
+           req("k_dory2_gemm_q8_0_mma", k_gemm_q8_0_mma_) &&
            req("k_dory2_fitq2_prep_x", k_fitq2_prep_x_) &&
            req("k_dory2_gemv_fitq2", k_gemv_fitq2_) &&
            req("k_dory2_gemm_fitq2_mma", k_gemm_fitq2_mma_) &&
@@ -2146,7 +2147,8 @@ class Dory2CudaEngine {
       uint32_t out_stride,
       uint32_t col_offset,
       uint32_t add_mode,
-      std::string& err) {
+      std::string& err,
+      bool skip_prep_x = false) {
     if (M == 1u) {
       void* w = w_bf16;
       void* x = const_cast<void*>(x_f32);
@@ -2154,16 +2156,18 @@ class Dory2CudaEngine {
       void* y = y_f32;
       uint32_t batch = M;
       void* args[] = {&w, &x, &b, &y, &rows, &cols, &batch, &out_stride, &col_offset, &add_mode};
-      return rt_.launch_raw(*k_gemv_bf16_, (rows + 3u) / 4u, batch, 1u, 128u, 1u, 1u, args, err);
+      return rt_.launch_raw(*k_gemv_bf16_, (rows + 7u) / 8u, batch, 1u, 128u, 1u, 1u, args, err);
     }
     // Convert X_f32 -> (X_hi_bf16, X_lo_bf16) (~15-bit precision) and run Tensor Core MMA GEMM.
-    uint32_t n_el = M * cols;
-    void* x = const_cast<void*>(x_f32);
     void* xb_hi = d_bf16_x_.dev_void_ptr();
     void* xb_lo = d_bf16_x_lo_.dev_void_ptr();
-    void* cargs[] = {&x, &xb_hi, &xb_lo, &n_el};
-    if (!rt_.launch_raw(*k_f32_to_bf16_, (n_el + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, cargs, err)) {
-      return false;
+    if (!skip_prep_x) {
+      uint32_t n_el = M * cols;
+      void* x = const_cast<void*>(x_f32);
+      void* cargs[] = {&x, &xb_hi, &xb_lo, &n_el};
+      if (!rt_.launch_raw(*k_f32_to_bf16_, (n_el + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, cargs, err)) {
+        return false;
+      }
     }
     void* w = w_bf16;
     void* b = const_cast<void*>(bias_f32);
@@ -2173,7 +2177,7 @@ class Dory2CudaEngine {
                           256u, 1u, 1u, margs, err);
   }
 
-  // Unified Linear Dispatch: BF16 (GEMV / MMA), Q8_0 (Q8_1 prep + dp4a), or FTQ2 (GEMV / sm_80 MMA),
+  // Unified Linear Dispatch: BF16 (GEMV / MMA), Q8_0 (Q8_1 prep + dp4a / sm_80 MMA), or FTQ2 (GEMV / sm_80 MMA),
   // plus optional Zero-Kernel-Rebuild DNA Helix rank-r BF16 residual strand.
   [[nodiscard]] bool launch_linear(
       const DeviceMatrix& mat,
@@ -2188,26 +2192,36 @@ class Dory2CudaEngine {
       bool skip_prep_x = false) {
     if (mat.kind == MatrixKind::BF16) {
       if (!launch_bf16_linear(mat.data.dev_void_ptr(), mat.rows, mat.cols, x_f32, bias_f32, y_f32,
-                              M, out_stride, col_offset, add_mode, err)) {
+                              M, out_stride, col_offset, add_mode, err, skip_prep_x)) {
         return false;
       }
     } else if (mat.kind == MatrixKind::Q8_0) {
-      void* x = const_cast<void*>(x_f32);
       void* xq = d_q8_x_i32_.dev_void_ptr();
       void* xd = d_q8_x_d_.dev_void_ptr();
       uint32_t cols = mat.cols;
-      void* qargs[] = {&x, &xq, &xd, &M, &cols};
-      if (!rt_.launch_raw(*k_quant_x_q8_1_, (cols + 1023u) / 1024u, M, 1u,
-                          256u, 1u, 1u, qargs, err)) {
-        return false;
+      if (!skip_prep_x) {
+        void* x = const_cast<void*>(x_f32);
+        void* qargs[] = {&x, &xq, &xd, &M, &cols};
+        if (!rt_.launch_raw(*k_quant_x_q8_1_, (cols + 1023u) / 1024u, M, 1u,
+                            256u, 1u, 1u, qargs, err)) {
+          return false;
+        }
       }
       void* w = mat.data.dev_void_ptr();
       void* b = const_cast<void*>(bias_f32);
       void* y = y_f32;
       uint32_t rows = mat.rows, batch = M;
       void* args[] = {&w, &xq, &xd, &b, &y, &rows, &cols, &batch, &out_stride, &col_offset, &add_mode};
-      if (!rt_.launch_raw(*k_gemv_q8_0_dp4a_, (rows + 7u) / 8u, batch, 1u, 256u, 1u, 1u, args, err)) {
-        return false;
+      if (M >= 8u) {
+        if (!rt_.launch_raw(*k_gemm_q8_0_mma_, (rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+                            128u, 1u, 1u, args, err)) {
+          return false;
+        }
+      } else {
+        if (!rt_.launch_raw(*k_gemv_q8_0_dp4a_, (rows + 7u) / 8u, batch, 1u,
+                            128u, 1u, 1u, args, err)) {
+          return false;
+        }
       }
     } else {
       // Native FTQ2: prep_x (optional SUH Hadamard-128 + Q8) -> MMA GEMM (M>=2) or GEMV (M==1).
@@ -2362,17 +2376,29 @@ class Dory2CudaEngine {
       if (!record_hessian(*hessians, key, mixer_in, T, D, err, hessian_weight)) return false;
     }
 
-    // Shared-SUH single prep_x reuse helper across sibling projections consuming `mixer_in`.
+    // Shared input prep reuse helper across sibling projections consuming `mixer_in`
+    // (FITQ2 SUH Hadamard-128, Q8_1 quant, and BF16 2-term split).
     const DeviceMatrix* prepped_ftq2 = nullptr;
+    bool prepped_q8 = false;
+    bool prepped_bf16 = false;
     auto launch_shared_in = [&](const DeviceMatrix& mat, void* y_dst,
                                 uint32_t out_stride, uint32_t col_offset) -> bool {
-      const bool reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
+      bool reuse = false;
+      if (mat.kind == MatrixKind::FTQ2) {
+        reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
+      } else if (mat.kind == MatrixKind::Q8_0) {
+        reuse = prepped_q8;
+      } else if (mat.kind == MatrixKind::BF16) {
+        reuse = prepped_bf16;
+      }
       if (!launch_linear(mat, mixer_in, nullptr, y_dst, T, out_stride, col_offset, 0u, err, reuse)) {
         return false;
       }
-      if (mat.kind == MatrixKind::FTQ2 && !reuse) {
-        prepped_ftq2 = &mat;
-      }
+      if (mat.kind == MatrixKind::FTQ2 && !reuse) prepped_ftq2 = &mat;
+      if (mat.kind == MatrixKind::Q8_0) prepped_q8 = true;
+      if (mat.kind == MatrixKind::BF16 && T >= 2u) prepped_bf16 = true;
+      // Helix uses d_bf16_x_ for M >= 2, invalidating cached BF16 input conversion.
+      if (mat.helix_rank > 0u && T >= 2u) prepped_bf16 = false;
       return true;
     };
 
@@ -2671,6 +2697,7 @@ class Dory2CudaEngine {
   const catalyst_cuda::CudaKernelInfo* k_gemv_q8_0_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_quant_x_q8_1_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gemv_q8_0_dp4a_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gemm_q8_0_mma_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_fitq2_prep_x_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gemv_fitq2_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gemm_fitq2_mma_ = nullptr;
