@@ -345,7 +345,8 @@ class Dory2CudaEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* hessians = nullptr,
-      bool linear_depth_weighting = false) {
+      bool linear_depth_weighting = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     if (!loaded_) {
       err = "dory2: engine not loaded";
       return false;
@@ -367,6 +368,21 @@ class Dory2CudaEngine {
     }
 
     const bool want_tel = (out_telemetry != nullptr);
+    const bool want_last_hidden = want_tel && hidden_capture.capture_last_hidden;
+    const bool want_l37_mean = want_tel && hidden_capture.capture_l37_mean;
+    const size_t l37_start =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? hidden_capture.l37_pool_start
+            : 0u;
+    const size_t l37_end =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? std::min(hidden_capture.l37_pool_end, tokens.size())
+            : tokens.size();
+    std::vector<double> l37_sum(want_l37_mean ? 3072u : 0u, 0.0);
+    size_t l37_count = 0u;
+    std::vector<float> captured_last_hidden;
     std::vector<float> local_last_logits;
     std::vector<float>* eff_last_logits =
         (out_last_logits != nullptr)
@@ -415,6 +431,36 @@ class Dory2CudaEngine {
       // 2. Run 52-layer ELR forward on GPU for `chunk` tokens starting at `sl.pos`.
       if (!run_chunk_gpu(sl, chunk, sl.pos, loops, hessians, linear_depth_weighting, err)) return false;
       sl.pos += chunk;
+
+      if (want_l37_mean) {
+        const size_t c_lo = static_cast<size_t>(off);
+        const size_t c_hi = c_lo + static_cast<size_t>(chunk);
+        const size_t ov_lo = std::max(c_lo, l37_start);
+        const size_t ov_hi = std::min(c_hi, l37_end);
+        if (ov_hi > ov_lo) {
+          const size_t local_start = ov_lo - c_lo;
+          const size_t local_count = ov_hi - ov_lo;
+          std::vector<float> h37(local_count * 3072u);
+          if (!rt_.copy_d2h(h37.data(),
+                            ptr_off(d_state_, local_start * 3072u * sizeof(float)),
+                            h37.size() * sizeof(float), err)) {
+            return false;
+          }
+          for (size_t r = 0u; r < local_count; ++r) {
+            const float* row = h37.data() + r * 3072u;
+            for (size_t d = 0u; d < 3072u; ++d) l37_sum[d] += static_cast<double>(row[d]);
+          }
+          l37_count += local_count;
+        }
+      }
+      if (is_last_chunk && want_last_hidden) {
+        captured_last_hidden.resize(3072u);
+        if (!rt_.copy_d2h(captured_last_hidden.data(),
+                          ptr_off(d_hidden_, static_cast<size_t>(chunk - 1) * 3072u * sizeof(float)),
+                          3072u * sizeof(float), err)) {
+          return false;
+        }
+      }
 
       // 3. LM Head projections.
       if (out_all_logits != nullptr) {
@@ -476,6 +522,16 @@ class Dory2CudaEngine {
                                   : -1e30f;
         }
       }
+      if (want_last_hidden) {
+        tel.last_hidden = std::move(captured_last_hidden);
+      }
+      if (want_l37_mean && l37_count > 0u) {
+        tel.l37_mean_hidden.resize(3072u);
+        const double inv_n = 1.0 / static_cast<double>(l37_count);
+        for (size_t d = 0u; d < 3072u; ++d) {
+          tel.l37_mean_hidden[d] = static_cast<float>(l37_sum[d] * inv_n);
+        }
+      }
       *out_telemetry = std::move(tel);
     }
     return true;
@@ -492,11 +548,12 @@ class Dory2CudaEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* hessians = nullptr,
-      bool linear_depth_weighting = false) {
+      bool linear_depth_weighting = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     return forward_sequence_with_telemetry(
         slot, tokens, {}, loops, option_token_ids, compute_z3_full,
         out_last_logits, out_telemetry, err, out_all_logits, hessians,
-        linear_depth_weighting);
+        linear_depth_weighting, hidden_capture);
   }
 
   // Forward a sequence of tokens through a slot with loop budget `loops` (1..4).

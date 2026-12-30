@@ -925,7 +925,8 @@ class Dory2CpuEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* /*hessians*/ = nullptr,
-      bool /*linear_depth_weighting*/ = false) {
+      bool /*linear_depth_weighting*/ = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     if (!loaded_) {
       err = "dory2-cpu: engine not loaded";
       return false;
@@ -949,6 +950,18 @@ class Dory2CpuEngine {
 
     const bool want_tel = (out_telemetry != nullptr);
     const bool want_z3 = want_tel && compute_z3_full && (loops >= 2) && !option_token_ids.empty();
+    const bool want_last_hidden = want_tel && hidden_capture.capture_last_hidden;
+    const bool want_l37_mean = want_tel && hidden_capture.capture_l37_mean;
+    const size_t l37_start =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? hidden_capture.l37_pool_start
+            : 0u;
+    const size_t l37_end =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? std::min(hidden_capture.l37_pool_end, tokens.size())
+            : tokens.size();
     const float eps = static_cast<float>(cfg_.rms_norm_eps);
 
     std::size_t span_idx = 0u;
@@ -956,6 +969,8 @@ class Dory2CpuEngine {
     std::vector<float> s3_last(3072u, 0.0f);
     std::vector<float> s4_last(3072u, 0.0f);
     std::vector<float> last_hidden(3072u, 0.0f);
+    std::vector<double> l37_sum(want_l37_mean ? 3072u : 0u, 0.0);
+    std::size_t l37_count = 0u;
     std::vector<float> z3_opt_logits;
 
     for (std::size_t pos = 0; pos < tokens.size(); ++pos) {
@@ -1026,6 +1041,10 @@ class Dory2CpuEngine {
         }
         if (is_last_tok && want_tel && loops >= 2 && depth == loops - 2) s3_last = state;
         if (is_last_tok && want_tel && depth == loops - 1) s4_last = state;
+      }
+      if (want_l37_mean && pos >= l37_start && pos < l37_end) {
+        for (size_t i = 0; i < 3072u; ++i) l37_sum[i] += static_cast<double>(state[i]);
+        ++l37_count;
       }
 
       // 3. Output block (layers 38..51 + norm_f).
@@ -1106,6 +1125,16 @@ class Dory2CpuEngine {
           tel.z3_full_options = std::move(z3_opt_logits);
         }
       }
+      if (want_last_hidden) {
+        tel.last_hidden = last_hidden;
+      }
+      if (want_l37_mean && l37_count > 0u) {
+        tel.l37_mean_hidden.resize(3072u);
+        const double inv_n = 1.0 / static_cast<double>(l37_count);
+        for (size_t i = 0; i < 3072u; ++i) {
+          tel.l37_mean_hidden[i] = static_cast<float>(l37_sum[i] * inv_n);
+        }
+      }
       *out_telemetry = std::move(tel);
     }
 
@@ -1123,11 +1152,12 @@ class Dory2CpuEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* hessians = nullptr,
-      bool linear_depth_weighting = false) {
+      bool linear_depth_weighting = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     return forward_sequence_with_telemetry(
         slot, tokens, {}, loops, option_token_ids, compute_z3_full,
         out_last_logits, out_telemetry, err, out_all_logits, hessians,
-        linear_depth_weighting);
+        linear_depth_weighting, hidden_capture);
   }
 
   [[nodiscard]] bool forward_tokens(

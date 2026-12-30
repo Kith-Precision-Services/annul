@@ -79,6 +79,14 @@ bool parse_f32(std::string_view s, float& out) {
   return end != nullptr && *end == '\0' && std::isfinite(out);
 }
 
+bool parse_f64(std::string_view s, double& out) {
+  if (s.empty()) return false;
+  std::string tmp(s);
+  char* end = nullptr;
+  out = std::strtod(tmp.c_str(), &end);
+  return end != nullptr && *end == '\0' && std::isfinite(out);
+}
+
 std::vector<int32_t> parse_token_csv(std::string_view s) {
   std::vector<int32_t> out;
   size_t pos = 0;
@@ -150,7 +158,7 @@ void print_usage(const char* argv0) {
       << "  --cubin <path>                  Compiled sm_80 .cubin module (Catalyst-CUDA)\n"
       << "  --zebin <path>                  Compiled bmg-g31 .zebin module (Catalyst-ZE)\n"
       << "  --ze-pci-bdf <bdf>              Explicit Intel GPU PCI-BDF selector (Catalyst-ZE)\n"
-      << "  --loops <1..4>                  ELR recurrent loop budget (default: 4)\n"
+      << "  --loops, --loop-passes <1..4>   ELR recurrent loop budget (default: 4)\n"
       << "  --max-vram-mib <N>              Hard VRAM/UMA ceiling in MiB (default: backend-specific)\n"
       << "  --slots <N>                     Concurrent KV/GDP slots (default: 1)\n"
       << "  --ctx <N>                       Max context length per slot (default: 4096)\n"
@@ -178,6 +186,28 @@ void print_usage(const char* argv0) {
       << "  --eval-kld <ref_logits.bin>     Compute mean KLD, Top-1 match %, delta-PPL vs ref\n"
       << "  --collect-hessians <out_dir>    Accumulate per-matrix diag + block-128 Hessians\n"
       << "  --hessian-depth-weighting <m>   uniform | linear (default: uniform)\n"
+      << "Zero-Generated-Token Decision Engine & House Substrate Options:\n"
+      << "  --think-tokens <N>              Short-thought budget 0..128 (default: 0, strict zero-token)\n"
+      << "  --choice-perms <N>              Cyclic option-permutation readout 0..10 (0=auto, 1=off; default: 1)\n"
+      << "  --choice-rev-margin <f64>       Lazy reversed-option average when top1-top2 < margin (default: 0.0)\n"
+      << "  --duel-top2-margin <f64>        Top-2 counterfactual margin threshold in [0.0, 1.0] (default: 0.0)\n"
+      << "  --fewshot-debias-gamma <f64>    Subtract gamma * log_softmax(z_prior) on few-shot prompts (default: 0.0)\n"
+      << "  --fewshot-zs-fuse <f64>         Blend weight in [0.0, 1.0] on zero-shot TTT branch (default: 0.0)\n"
+      << "  --fewshot-ttt-lam <f64>         Convex support bias L2 regularization >= 0.0 (default: 0.0, off)\n"
+      << "  --fewshot-ttt-ridge <f64>       Weight >= 0.0 on Kernel Ridge Prototype s_ridge (default: 0.0)\n"
+      << "  --fewshot-ttt-alpha <f64>       Scale >= 0.0 on convex support bias b* (default: 1.0)\n"
+      << "  --fewshot-ttt-ridge-l14         Concat post-K L37 recurrent exit with h_51 in Kernel Ridge (v3 compat)\n"
+      << "  --fewshot-ttt-ridge-l37         Alias for --fewshot-ttt-ridge-l14 (Dory 2.0 L37 recurrent exit)\n"
+      << "  --sandwich-ask <off|auto|on>    Prepend QUESTION before long state/media (default: off)\n"
+      << "  --assets-dir <dir>              Optional directory for triggers.json/route_profile.json\n"
+      << "  --route-profile <path>          Path to route_profile.json substrate\n"
+      << "  --route-profile-variant <name>  House/variant override in route_profile.json\n"
+      << "  --route-path <profile|direct>   Route-model evaluation path (default: profile)\n"
+      << "  --route-substitutes <spec>      Route substitute policy (auto|off|house:<name>|csv)\n"
+      << "  --no-route-substitutes          Disable route_profile.json post-pick substitutes\n"
+      << "  --triggers <path>               Path to triggers.json substrate (outage/calm/journal)\n"
+      << "  --score-trim-tilt <f64>         Optional score rubric tilt in [-10.0, 10.0]\n"
+      << "  --abstain-threshold <f64>       Optional choice abstain threshold in [0.0, 1.0]\n"
       << "HTTP Serving Options:\n"
       << "  --serve                         Start native HttpEdge OpenAI + Multimodal + Dory API server\n"
       << "  --host <ip>                     Listen host (default: 127.0.0.1)\n"
@@ -221,8 +251,118 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (a == "--cubin") opts.srv.eng.cubin_path = std::string(need());
     else if (a == "--zebin") opts.srv.eng.zebin_path = std::string(need());
     else if (a == "--ze-pci-bdf") opts.srv.eng.pci_bdf = std::string(need());
-    else if (a == "--loops") {
-      if (!parse_i32(need(), opts.srv.eng.default_loops)) { err = "invalid --loops"; return false; }
+    else if (a == "--loops" || a == "--loop-passes") {
+      if (!parse_i32(need(), opts.srv.eng.default_loops) ||
+          opts.srv.eng.default_loops < 1 || opts.srv.eng.default_loops > 4) {
+        err = "invalid " + std::string(a) + " (expected 1..4)";
+        return false;
+      }
+    } else if (a == "--think-tokens") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0 || v > 128) {
+        err = "invalid --think-tokens (expected 0..128)";
+        return false;
+      }
+      opts.srv.default_think_tokens = v;
+    } else if (a == "--choice-perms") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0 || v > 10) {
+        err = "invalid --choice-perms (expected 0..10; 0=auto, 1=off)";
+        return false;
+      }
+      opts.srv.choice_perms = v;
+    } else if (a == "--choice-rev-margin") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 1.0) {
+        err = "invalid --choice-rev-margin (expected float in [0.0, 1.0])";
+        return false;
+      }
+      opts.srv.choice_rev_margin = d;
+    } else if (a == "--duel-top2-margin") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 1.0) {
+        err = "invalid --duel-top2-margin (expected float in [0.0, 1.0])";
+        return false;
+      }
+      opts.srv.duel_top2_margin = d;
+    } else if (a == "--fewshot-debias-gamma") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 2.0) {
+        err = "invalid --fewshot-debias-gamma (expected float in [0.0, 2.0])";
+        return false;
+      }
+      opts.srv.fewshot_debias_gamma = d;
+    } else if (a == "--fewshot-zs-fuse") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 1.0) {
+        err = "invalid --fewshot-zs-fuse (expected float in [0.0, 1.0])";
+        return false;
+      }
+      opts.srv.fewshot_zs_fuse = d;
+    } else if (a == "--fewshot-ttt-lam") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-lam (expected finite float >= 0.0)";
+        return false;
+      }
+      opts.srv.fewshot_ttt_lam = d;
+    } else if (a == "--fewshot-ttt-ridge") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-ridge (expected finite float >= 0.0)";
+        return false;
+      }
+      opts.srv.fewshot_ttt_ridge = d;
+    } else if (a == "--fewshot-ttt-alpha") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0) {
+        err = "invalid --fewshot-ttt-alpha (expected finite float >= 0.0)";
+        return false;
+      }
+      opts.srv.fewshot_ttt_alpha = d;
+    } else if (a == "--fewshot-ttt-ridge-l14" || a == "--fewshot-ttt-ridge-l37") {
+      opts.srv.fewshot_ttt_ridge_l14 = true;
+    } else if (a == "--sandwich-ask") {
+      const std::string lv = kps::serve::nano_mm::ascii_lower(need());
+      if (!err.empty()) return false;
+      if (lv == "off") opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::Off;
+      else if (lv == "auto") opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::Auto;
+      else if (lv == "on") opts.srv.sandwich_ask = kps::serve::nano_mm::SandwichAskMode::On;
+      else { err = "invalid --sandwich-ask (expected off|auto|on)"; return false; }
+    } else if (a == "--assets-dir") {
+      opts.srv.assets_dir = std::string(need());
+    } else if (a == "--route-profile") {
+      opts.srv.route_profile_path = std::string(need());
+    } else if (a == "--route-profile-variant") {
+      opts.srv.route_profile_variant = std::string(need());
+    } else if (a == "--route-path") {
+      const std::string lv = kps::serve::nano_mm::ascii_lower(need());
+      if (!err.empty()) return false;
+      if (lv != "profile" && lv != "direct") {
+        err = "invalid --route-path (expected profile|direct)";
+        return false;
+      }
+      opts.srv.route_path = lv;
+    } else if (a == "--route-substitutes") {
+      opts.srv.route_substitutes = std::string(need());
+    } else if (a == "--no-route-substitutes") {
+      opts.srv.route_substitutes = "off";
+    } else if (a == "--triggers") {
+      opts.srv.triggers_path = std::string(need());
+    } else if (a == "--score-trim-tilt") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < -10.0 || d > 10.0) {
+        err = "invalid --score-trim-tilt (expected finite float in [-10.0, 10.0])";
+        return false;
+      }
+      opts.srv.score_trim_tilt = d;
+    } else if (a == "--abstain-threshold") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 1.0) {
+        err = "invalid --abstain-threshold (expected float in [0.0, 1.0])";
+        return false;
+      }
+      opts.srv.abstain_threshold = d;
     } else if (a == "--max-vram-mib") {
       int32_t v = 0;
       if (!parse_i32(need(), v) || v < 512) { err = "invalid --max-vram-mib"; return false; }

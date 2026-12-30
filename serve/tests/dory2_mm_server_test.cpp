@@ -585,6 +585,32 @@ TokenizerTable make_fast_test_tokenizer() {
   t.token_types[298] = static_cast<uint8_t>(TokenType::UserDefined);
   t.tokens[299] = "[PDF Page 2]\n";
   t.token_types[299] = static_cast<uint8_t>(TokenType::UserDefined);
+  // Compact synthetic tokens for route_attr_prompt & urgency descriptions so CPU tests stay <30s.
+  t.tokens[300] = "Solved examples of this decision (the inputs below are not the input to decide):";
+  t.tokens[301] = "Now decide this input:\n";
+  t.tokens[302] = "trivial \xE2\x80\x94 simple lookup, one-liner, or straightforward reply";
+  t.tokens[303] = "light \xE2\x80\x94 brief analysis or small self-contained change";
+  t.tokens[304] = "deep \xE2\x80\x94 multi-step reasoning, design, or non-trivial code";
+  t.tokens[305] = "frontier \xE2\x80\x94 hardest research, architecture, or complex debugging";
+  t.tokens[306] = "low \xE2\x80\x94 casual or easily reversible, minimal impact";
+  t.tokens[307] = "moderate \xE2\x80\x94 normal day-to-day engineering or writing";
+  t.tokens[308] = "high \xE2\x80\x94 production, security, financial, or user-facing impact";
+  t.tokens[309] = "critical \xE2\x80\x94 irreversible, safety-critical, or mission-critical";
+  t.tokens[310] = "short \xE2\x80\x94 single turn or immediate quick answer";
+  t.tokens[311] = "medium \xE2\x80\x94 multi-step task within one session";
+  t.tokens[312] = "long \xE2\x80\x94 extended multi-file, multi-stage, or ongoing project";
+  t.tokens[313] = "code \xE2\x80\x94 software engineering, coding, debugging, refactoring";
+  t.tokens[314] = "math_science \xE2\x80\x94 mathematics, physics, statistics, scientific proof";
+  t.tokens[315] = "systems_infra \xE2\x80\x94 systems, DevOps, Linux, networking, databases, GPU/infra";
+  t.tokens[316] = "writing \xE2\x80\x94 prose, documentation, copywriting, editing";
+  t.tokens[317] = "review_audit \xE2\x80\x94 code review, security audit, verification, QA";
+  t.tokens[318] = "research \xE2\x80\x94 literature synthesis, investigation, technical research";
+  t.tokens[319] = "chat_admin \xE2\x80\x94 general chat, scheduling, admin, light coordination";
+  t.tokens[320] = "single \xE2\x80\x94 one focused task or item";
+  t.tokens[321] = "bulk \xE2\x80\x94 high-volume repetitive batch or mass classification";
+  for (uint32_t id = 300u; id <= 321u; ++id) {
+    t.token_types[id] = static_cast<uint8_t>(TokenType::UserDefined);
+  }
   finalize_tokenizer_table(&t);
   t.eog_ids.insert(2u);
   t.eog_ids.insert(11u);
@@ -1470,6 +1496,270 @@ void test_batch_b_regressions(TestServerFixture& fx) {
   std::fflush(stdout);
 }
 
+void test_v3_zero_token_dials_ridge_l37_and_substrates() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / ("dory2_v4_zero_tok_test_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+
+  // Write valid house-triggers.json and house-route-profile.json substrates.
+  const fs::path triggers_path = tmp_dir / "house-triggers.json";
+  {
+    std::ofstream ofs(triggers_path);
+    ofs << R"({
+      "outage": ["kernel panic", "database unreachable"],
+      "calm": ["all systems nominal"],
+      "journal_rules": {
+        "enabled": true,
+        "service_exited_fail": ["exited with status=1/FAILURE"],
+        "oom_kill": ["Out of memory: Killed process"]
+      }
+    })";
+  }
+  const fs::path route_profile_path = tmp_dir / "house-route-profile.json";
+  {
+    std::ofstream ofs(route_profile_path);
+    ofs << R"({
+      "task_attributes": {
+        "domain_to_kind": {
+          "code": ["code"],
+          "reasoning": ["reasoning"],
+          "writing": ["writing"],
+          "general": ["general"],
+          "ops": ["ops"],
+          "data": ["data"],
+          "math": ["math"]
+        }
+      },
+      "entries": [
+        {"id": "fast-small", "aliases": ["small", "fast"], "bands": ["cheap"],
+         "routed_in_v2": true, "cost": {"cost_out": 0.5},
+         "strengths": {"code": 0.6, "reasoning": 0.5, "writing": 0.6, "general": 0.7, "ops": 0.7, "data": 0.6, "math": 0.5}},
+        {"id": "deep-large", "aliases": ["large", "deep"], "bands": ["mid", "heavy"],
+         "routed_in_v2": true, "cost": {"cost_out": 10.0},
+         "strengths": {"code": 0.95, "reasoning": 0.95, "writing": 0.9, "general": 0.9, "ops": 0.85, "data": 0.9, "math": 0.95}}
+      ],
+      "houses": {
+        "kps": {
+          "substitutes": {}
+        }
+      }
+    })";
+  }
+
+  Dory2MmServerConfig cfg = default_test_cfg();
+  cfg.eng.default_loops = 1;
+  cfg.default_think_tokens = 0;
+  cfg.choice_perms = 1;
+  cfg.choice_rev_margin = 0.25;
+  cfg.fewshot_debias_gamma = 0.0;
+  cfg.fewshot_zs_fuse = 0.5;
+  cfg.fewshot_ttt_lam = 0.15;
+  cfg.fewshot_ttt_ridge = 3.5;
+  cfg.fewshot_ttt_alpha = 1.0;
+  cfg.fewshot_ttt_ridge_l14 = true;
+  cfg.route_profile_path = route_profile_path.string();
+  cfg.route_profile_variant = "kps";
+  cfg.triggers_path = triggers_path.string();
+
+  TestServerFixture fx(cfg);
+  std::string err;
+
+  // 1. GET /health exposes every v3 zero-token decision dial & house substrate flag.
+  {
+    const auto rh = http_get(fx.port, "/health");
+    assert(rh.status == 200);
+    JsonValue jh;
+    assert(parse_json(rh.body, jh, err));
+    assert(jh.get_i64("think_tokens") == 0);
+    assert(jh.get_i64("choice_perms") == 1);
+    assert(std::abs(*jh.get_f64("choice_rev_margin") - 0.25) < 1e-6);
+    assert(std::abs(*jh.get_f64("fewshot_debias_gamma") - 0.0) < 1e-6);
+    assert(std::abs(*jh.get_f64("fewshot_zs_fuse") - 0.5) < 1e-6);
+    assert(std::abs(*jh.get_f64("fewshot_ttt_lam") - 0.15) < 1e-6);
+    assert(std::abs(*jh.get_f64("fewshot_ttt_ridge") - 3.5) < 1e-6);
+    assert(std::abs(*jh.get_f64("fewshot_ttt_alpha") - 1.0) < 1e-6);
+    assert(jh.get_bool("fewshot_ttt_ridge_l14") == true);
+    assert(jh.get_bool("fewshot_ttt_ridge_l37") == true);
+    assert(jh.get_str("fewshot_ttt_ridge_tap") == "l37_recurrent_exit");
+    assert(jh.get_bool("route_profile_loaded") == true);
+    assert(jh.get_bool("route_profile_full") == true);
+    assert(jh.get_str("route_profile_variant") == "kps");
+    assert(jh.get_bool("triggers_loaded") == true);
+    assert(jh.get("substrates") && jh.get("substrates")->as_array()->size() == 7u);
+  }
+
+  // 2. /v1/dory/score carries telemetry_available:true guard on loop-telemetry-capable engines,
+  //    and route_model evaluates through full route_profile attribute marginalization!
+  {
+    const auto rs = http_post(
+        fx.port, "/v1/dory/score",
+        R"({"tokens":[1,65,66,11],"loops":2,"option_token_ids":[65,66]})");
+    assert(rs.status == 200);
+    JsonValue js;
+    assert(parse_json(rs.body, js, err));
+    const auto* tel = js.get("dory_telemetry");
+    assert(tel && tel->get_bool("telemetry_available") == true);
+    assert(tel->get_f64("loop_delta_norm").has_value());
+    assert(tel->get_f64("cos_s3_s4").has_value());
+
+    const auto rr = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"lock","questions":{"route_model":{
+            "type":"choice","ask":"Which model should take this task?",
+            "criteria":["fast-small","deep-large"]}}})");
+    if (rr.status != 200) {
+      std::fprintf(stderr, "route_model failed: status=%d body=%s\n", rr.status, rr.body.c_str());
+    }
+    assert(rr.status == 200);
+    JsonValue jr;
+    assert(parse_json(rr.body, jr, err));
+    const auto* qr = jr.get("answers")->get("route_model");
+    assert(qr != nullptr);
+    assert(qr->get_bool("profile_route") == true);
+    assert(qr->get_bool("profile_attr") == true);
+    assert(jr.get("usage")->get_i64("output_tokens") == 0);
+  }
+
+  // 3. Zero-token few-shot Ridge TTT (L37 recurrent exit + h_51) + LRU support cache hit!
+  {
+    const std::string body1 = R"({
+      "state": "T92",
+      "questions": {
+        "q": {
+          "type": "choice",
+          "ask": "Sev\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: T45\nAnswer: ok\n\nExample 2.\nInput: T99\nAnswer: err",
+          "criteria": ["ok", "err"]
+        }
+      }
+    })";
+    const auto r1 = http_post(fx.port, "/v1/decide", body1);
+    assert(r1.status == 200);
+    JsonValue j1;
+    assert(parse_json(r1.body, j1, err));
+    assert(j1.get("usage")->get_i64("output_tokens") == 0);
+    assert(j1.get("usage")->get_i64("thought_tokens") == 0);
+    const auto* q1 = j1.get("answers")->get("q");
+    assert(q1 != nullptr);
+    assert(q1->get_bool("fewshot_zs_fuse_applied") == true);
+    assert(q1->get_i64("fewshot_ttt_support_n") == 2);
+    assert(q1->get_bool("fewshot_ttt_ridge_applied") == true);
+    assert(q1->get_str("fewshot_ttt_ridge_tap") == "l37");
+    assert(fx.server.support_cache_size() == 2u);
+    assert(fx.server.support_cache_misses() == 2u);
+
+    // Second request with same worked examples and new target hits the LRU support cache!
+    const std::string body2 = R"({
+      "state": "T38",
+      "questions": {
+        "q": {
+          "type": "choice",
+          "ask": "Sev\n\nSolved examples of this decision (the inputs below are not the input to decide):\n\nExample 1.\nInput: T45\nAnswer: ok\n\nExample 2.\nInput: T99\nAnswer: err",
+          "criteria": ["ok", "err"]
+        }
+      }
+    })";
+    const auto r2 = http_post(fx.port, "/v1/decide", body2);
+    assert(r2.status == 200);
+    assert(fx.server.support_cache_hits() >= 2u);
+  }
+
+  // 4. Lazy option-order reversal triggers strictly when margin < choice_rev_margin,
+  //    and skips when choice_rev_margin == 0.0; cyclic choice_perms == 2 emits JS div & agree rate.
+  {
+    const auto r_rev = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"b","choice_rev_margin":0.99,"fewshot_zs_fuse":0.0,
+            "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
+    assert(r_rev.status == 200);
+    JsonValue j_rev;
+    assert(parse_json(r_rev.body, j_rev, err));
+    assert(j_rev.get("answers")->get("q")->get_bool("choice_rev_applied") == true);
+
+    const auto r_norev = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"b","choice_rev_margin":0.0,"fewshot_zs_fuse":0.0,
+            "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
+    assert(r_norev.status == 200);
+    JsonValue j_norev;
+    assert(parse_json(r_norev.body, j_norev, err));
+    assert(j_norev.get("answers")->get("q")->get("choice_rev_applied") == nullptr);
+
+    const auto r_perm = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"c","choice_perms":2,"fewshot_zs_fuse":0.0,
+            "questions":{"q":{"type":"choice","ask":"P","criteria":["a","b","c"]}}})");
+    assert(r_perm.status == 200);
+    JsonValue j_perm;
+    assert(parse_json(r_perm.body, j_perm, err));
+    const auto* qp = j_perm.get("answers")->get("q");
+    assert(qp->get_i64("choice_perms") == 2);
+    assert(qp->get_f64("perm_js_div").has_value() && *qp->get_f64("perm_js_div") >= 0.0);
+    assert(qp->get_f64("perm_agree_rate").has_value());
+  }
+
+  // 5. Few-shot prior debiasing (--fewshot-debias-gamma when zs_fuse == 0.0).
+  {
+    const auto r_deb = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"Example 1.\nInput: x\nAnswer: ok\n\nNow decide this input:\ny",
+            "fewshot_zs_fuse":0.0,"fewshot_debias_gamma":0.5,"choice_rev_margin":0.0,
+            "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
+    assert(r_deb.status == 200);
+    JsonValue j_deb;
+    assert(parse_json(r_deb.body, j_deb, err));
+    assert(j_deb.get("answers")->get("q")->get_bool("fewshot_debias_applied") == true);
+    assert(fx.server.prior_cache_size() >= 1u);
+  }
+
+  // 6. House triggers substrate + /v1/advise journal_facts + /v1/systemone zero-token forwarding.
+  {
+    const auto r_adv = http_post(
+        fx.port, "/v1/advise",
+        R"({"state":"exited with status=1/FAILURE kernel panic",
+            "questions":{"u":{"type":"urgency","ask":"Urgent?"}}})");
+    assert(r_adv.status == 200);
+    JsonValue j_adv;
+    assert(parse_json(r_adv.body, j_adv, err));
+    assert(j_adv.get("usage")->get_i64("output_tokens") == 0);
+    assert(j_adv.get("journal_facts") != nullptr);
+    assert(j_adv.get("journal_facts")->get_bool("service_exited_fail") == true);
+
+    const auto r_sys1 = http_post(
+        fx.port, "/v1/systemone",
+        R"({"input":"T88","think_tokens":0,"choice_rev_margin":0.25,
+            "fewshot_zs_fuse":0.5,"fewshot_ttt_lam":0.15,"fewshot_ttt_ridge":3.5,
+            "fewshot_ttt_ridge_l14":true,
+            "questions":{"sev":{"type":"choice","instructions":"Sev",
+              "criteria":{"ok":{"what":"ok","examples":["T40"]},
+                          "err":{"what":"err","examples":["T95"]}}}}})");
+    assert(r_sys1.status == 200);
+    JsonValue j_sys1;
+    assert(parse_json(r_sys1.body, j_sys1, err));
+    assert(j_sys1.get("usage")->get_i64("output_tokens") == 0);
+    assert(j_sys1.get("answers")->get("sev")->get_str("choice").has_value());
+  }
+
+  // 7. Fail-closed validation on out-of-range v3 decision dials.
+  {
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","fewshot_zs_fuse":1.5,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","choice_rev_margin":-0.1,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+    assert(http_post(fx.port, "/v1/decide",
+                     R"({"state":"s","choice_perms":99,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
+               .status == 400);
+  }
+
+  fs::remove_all(tmp_dir, ec);
+  std::printf("[PASS] test_v3_zero_token_dials_ridge_l37_and_substrates\n");
+  std::fflush(stdout);
+}
+
 }  // namespace
 
 int main() {
@@ -1480,6 +1770,7 @@ int main() {
   test_batch_b_regressions(fx);
   test_chat_completions_sse_and_multimodal(fx);
   test_decide_advise_systemone_decisions(fx);
+  test_v3_zero_token_dials_ridge_l37_and_substrates();
   std::cout << "annul_dory2_mm_server_test: PASS\n";
   return 0;
 }

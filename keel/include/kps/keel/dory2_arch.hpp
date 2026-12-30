@@ -92,6 +92,18 @@ struct Dory2MediaSpan {
   const float* embeddings{nullptr};     // [soft_len * 3072] F32 row-major
 };
 
+// Optional hidden-state capture request for zero-token closed-form Ridge TTT:
+//   - capture_last_hidden: copies post-norm_f pre-lm_head hidden state h_51 ([3072], 12 KiB)
+//     at the final token of the forward call with zero extra forward pass.
+//   - capture_l37_mean: mean-pools post-K recurrent exit hidden state s_K (L37, [3072]) over
+//     [l37_pool_start, l37_pool_end) (or all tokens in the call when start >= end).
+struct DoryHiddenCaptureOptions {
+  bool capture_last_hidden = false;
+  bool capture_l37_mean = false;
+  std::size_t l37_pool_start = 0u;
+  std::size_t l37_pool_end = 0u;
+};
+
 // Loop & option-logit telemetry returned by Dory 2.0 forward_sequence_with_telemetry.
 struct DoryTelemetryResult {
   bool valid = false;
@@ -102,6 +114,8 @@ struct DoryTelemetryResult {
   std::vector<float> z4_options;
   bool has_z3_full = false;
   std::vector<float> z3_full_options;
+  std::vector<float> last_hidden;      // [3072] post-norm_f h_51 when capture_last_hidden
+  std::vector<float> l37_mean_hidden;  // [3072] mean-pooled post-K L37 exit when capture_l37_mean
 };
 
 // GDP derived dimensions. group_size = value heads sharing one key head.

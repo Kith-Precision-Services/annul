@@ -62,10 +62,12 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -303,14 +305,20 @@ struct TokenizerJsonCursor {
 }
 
 [[nodiscard]] inline std::string format_telemetry_json(
-    const kps::keel::dory2::DoryTelemetryResult& tel) {
+    const kps::keel::dory2::DoryTelemetryResult& tel,
+    bool telemetry_available = true) {
   std::ostringstream oss;
-  oss << "{\"loops\":" << tel.loops
-      << ",\"loop_delta_norm\":" << nano_mm::json_double(tel.loop_delta_norm)
-      << ",\"cos_s3_s4\":" << nano_mm::json_double(tel.cos_s3_s4)
-      << ",\"option_token_ids\":" << fmt_i32_array(tel.option_token_ids)
+  oss << "{\"telemetry_available\":" << (telemetry_available ? "true" : "false")
+      << ",\"loops\":" << tel.loops;
+  if (telemetry_available) {
+    oss << ",\"loop_delta_norm\":" << nano_mm::json_double(tel.loop_delta_norm)
+        << ",\"cos_s3_s4\":" << nano_mm::json_double(tel.cos_s3_s4);
+  } else {
+    oss << ",\"loop_delta_norm\":null,\"cos_s3_s4\":null";
+  }
+  oss << ",\"option_token_ids\":" << fmt_i32_array(tel.option_token_ids)
       << ",\"z4_options\":" << fmt_f32_array(tel.z4_options);
-  if (tel.has_z3_full) {
+  if (telemetry_available && tel.has_z3_full) {
     oss << ",\"z3_full_options\":" << fmt_f32_array(tel.z3_full_options);
   }
   oss << "}";
@@ -578,6 +586,7 @@ concept Dory2EngineConcept = requires(
     std::span<const int32_t> opt_ids,
     std::vector<float>* out_logits,
     kps::keel::dory2::DoryTelemetryResult* out_tel,
+    const kps::keel::dory2::DoryHiddenCaptureOptions& hcap,
     std::string& err,
     int32_t slot,
     const std::string& snap_id,
@@ -594,8 +603,9 @@ concept Dory2EngineConcept = requires(
   { e.reset_slot(slot, err) } -> std::convertible_to<bool>;
   { e.snapshot_slot(slot, snap_id, pos_ref, err) } -> std::convertible_to<bool>;
   { e.rewind_slot(slot, snap_id, pos_ref, err) } -> std::convertible_to<bool>;
-  { e.forward_sequence_with_telemetry(slot, toks, spans, 4, opt_ids, false, out_logits, out_tel, err) }
-      -> std::convertible_to<bool>;
+  { e.forward_sequence_with_telemetry(
+        slot, toks, spans, 4, opt_ids, false, out_logits, out_tel, err,
+        nullptr, nullptr, false, hcap) } -> std::convertible_to<bool>;
   { e.forward_tokens(slot, toks, 4, out_logits, nullptr, err) } -> std::convertible_to<bool>;
 };
 
@@ -632,6 +642,29 @@ struct Dory2MmServerConfig {
   bool require_authenticated_scope{false};
   bool allow_synthetic_tokenizer{false};
   uint64_t rng_seed{0xD022026ull};
+
+  // Tetractys v3/v4 House Substrates (triggers, route_profile, score_trim, abstain).
+  std::string assets_dir;
+  std::string route_profile_path;
+  std::string route_profile_variant;
+  std::string route_path{"profile"};  // "profile" | "direct"
+  std::optional<std::string> route_substitutes;
+  std::string triggers_path;
+  std::optional<double> score_trim_tilt;
+  std::optional<double> abstain_threshold;
+
+  // Strict Zero-Generated-Token Decision Engine Dials (v3 prod parity).
+  int32_t default_think_tokens{0};   // strict 0 default on /v1/{decide,advise,systemone,decisions}
+  int32_t choice_perms{1};           // 0=auto min(K,4), 1=off (lazy rev-margin), 2..10=cyclic
+  nano_mm::SandwichAskMode sandwich_ask{nano_mm::SandwichAskMode::Off};
+  double choice_rev_margin{0.0};     // lazy reversed-option average when margin < threshold (prod 0.25)
+  double duel_top2_margin{0.0};      // symmetric AB+BA top-2 duel when K>=3 and margin < threshold
+  double fewshot_debias_gamma{0.0};  // subtract gamma * log_softmax(z_prior) on few-shot prompts
+  double fewshot_zs_fuse{0.0};       // blend weight [0..1] on zero-shot TTT branch (prod 0.5)
+  double fewshot_ttt_lam{0.0};       // convex support bias L2 reg >= 0.0 (prod 0.15)
+  double fewshot_ttt_ridge{0.0};     // Kernel Ridge Prototype weight >= 0.0 (prod 3.5)
+  double fewshot_ttt_alpha{1.0};     // scale >= 0.0 on convex support bias b* (prod 1.0)
+  bool fewshot_ttt_ridge_l14{false}; // concat post-K L37 recurrent exit with h_51 in Kernel Ridge
 };
 
 template <typename Engine = kps::keel::dory2::Dory2CpuEngine>
@@ -685,6 +718,12 @@ class Dory2MmServer {
       return false;
     }
 
+    if (!load_substrates(err)) {
+      encoder_.shutdown();
+      engine_.shutdown();
+      return false;
+    }
+
     finish_init();
     return true;
   }
@@ -724,6 +763,11 @@ class Dory2MmServer {
       engine_.shutdown();
       return false;
     }
+    if (!load_substrates(err)) {
+      encoder_.shutdown();
+      engine_.shutdown();
+      return false;
+    }
     finish_init();
     return true;
   }
@@ -736,6 +780,16 @@ class Dory2MmServer {
     engine_.shutdown();
     slot_states_.clear();
     snapshot_meta_.clear();
+    {
+      std::lock_guard<std::mutex> plk(prior_cache_mu_);
+      prior_lru_map_.clear();
+      prior_lru_list_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> slk(support_cache_mu_);
+      support_lru_map_.clear();
+      support_lru_list_.clear();
+    }
     initialized_ = false;
   }
 
@@ -745,6 +799,22 @@ class Dory2MmServer {
   [[nodiscard]] const Engine& engine() const noexcept { return engine_; }
   [[nodiscard]] const kps::keel::dory2::Dory2MmEncoder& encoder() const noexcept { return encoder_; }
   [[nodiscard]] size_t prefix_cache_size() const { return prefix_cache_.size(); }
+  [[nodiscard]] size_t prior_cache_size() const {
+    std::lock_guard<std::mutex> lk(prior_cache_mu_);
+    return prior_lru_map_.size();
+  }
+  [[nodiscard]] size_t support_cache_size() const {
+    std::lock_guard<std::mutex> lk(support_cache_mu_);
+    return support_lru_map_.size();
+  }
+  [[nodiscard]] uint64_t support_cache_hits() const noexcept {
+    return support_cache_hits_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t support_cache_misses() const noexcept {
+    return support_cache_misses_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool route_profile_loaded() const noexcept { return route_profile_.loaded(); }
+  [[nodiscard]] bool triggers_loaded() const noexcept { return triggers_.loaded_from_file(); }
   [[nodiscard]] uint64_t slot_epoch(int32_t slot) const {
     return prefix_cache_.slot_epoch(static_cast<uint32_t>(slot));
   }
@@ -829,6 +899,40 @@ class Dory2MmServer {
            ",\"audio\":" + std::string(aud ? "true" : "false") +
            ",\"video\":" + std::string(vid ? "true" : "false") +
            ",\"pdf\":" + std::string(pdf ? "true" : "false") + "}";
+    out += ",\"think_tokens\":" + std::to_string(cfg_.default_think_tokens);
+    out += ",\"choice_perms\":" + std::to_string(cfg_.choice_perms);
+    out += ",\"choice_rev_margin\":" + nano_mm::json_double(cfg_.choice_rev_margin);
+    out += ",\"duel_top2_margin\":" + nano_mm::json_double(cfg_.duel_top2_margin);
+    out += ",\"fewshot_debias_gamma\":" + nano_mm::json_double(cfg_.fewshot_debias_gamma);
+    out += ",\"fewshot_zs_fuse\":" + nano_mm::json_double(cfg_.fewshot_zs_fuse);
+    out += ",\"fewshot_ttt_lam\":" + nano_mm::json_double(cfg_.fewshot_ttt_lam);
+    out += ",\"fewshot_ttt_ridge\":" + nano_mm::json_double(cfg_.fewshot_ttt_ridge);
+    out += ",\"fewshot_ttt_alpha\":" + nano_mm::json_double(cfg_.fewshot_ttt_alpha);
+    out += ",\"fewshot_ttt_ridge_l14\":" +
+           std::string(cfg_.fewshot_ttt_ridge_l14 ? "true" : "false");
+    out += ",\"fewshot_ttt_ridge_l37\":" +
+           std::string(cfg_.fewshot_ttt_ridge_l14 ? "true" : "false");
+    out += ",\"fewshot_ttt_ridge_tap\":\"l37_recurrent_exit\"";
+    out += ",\"sandwich_ask\":" +
+           nano_mm::json_quote(nano_mm::sandwich_ask_mode_name(cfg_.sandwich_ask));
+    out += ",\"route_profile_loaded\":" +
+           std::string(route_profile_.loaded() ? "true" : "false");
+    out += ",\"route_profile_full\":" +
+           std::string(route_profile_.has_full_profile() ? "true" : "false");
+    if (!cfg_.route_profile_variant.empty()) {
+      out += ",\"route_profile_variant\":" + nano_mm::json_quote(cfg_.route_profile_variant);
+    }
+    out += ",\"route_path\":" + nano_mm::json_quote(cfg_.route_path);
+    out += ",\"triggers_loaded\":" +
+           std::string(triggers_.loaded_from_file() ? "true" : "false");
+    if (score_trim_tilt_) {
+      out += ",\"score_trim_tilt\":" + nano_mm::json_double(*score_trim_tilt_);
+    }
+    if (cfg_.abstain_threshold) {
+      out += ",\"abstain_threshold\":" + nano_mm::json_double(*cfg_.abstain_threshold);
+    }
+    out += ",\"substrates\":[\"default_temps\",\"score_trim\",\"triggers\",\"facts\","
+           "\"journal_rules\",\"route_profile\",\"upper_loop\"]";
     if (include_commit) {
       out += ",\"commit\":" + nano_mm::json_quote(kps::keel::annul_commit());
     }
@@ -1397,6 +1501,8 @@ class Dory2MmServer {
     std::vector<AutoSnapshotRecord> auto_snapshots;
     bool has_last_tel{false};
     kps::keel::dory2::DoryTelemetryResult last_tel{};
+    size_t last_l37_pool_start{0u};
+    size_t last_l37_pool_end{0u};
     std::vector<float> last_logits;
   };
 
@@ -1486,6 +1592,62 @@ class Dory2MmServer {
       err = "Dory2MmServer: default_loops must be in 1..4";
       return false;
     }
+    if (cfg_.default_think_tokens < 0 || cfg_.default_think_tokens > 128) {
+      err = "Dory2MmServer: default_think_tokens must be in [0, 128]";
+      return false;
+    }
+    if (cfg_.choice_perms < 0 || cfg_.choice_perms > 10) {
+      err = "Dory2MmServer: choice_perms must be in [0, 10] (0=auto, 1=off)";
+      return false;
+    }
+    if (!std::isfinite(cfg_.choice_rev_margin) || cfg_.choice_rev_margin < 0.0 ||
+        cfg_.choice_rev_margin > 1.0) {
+      err = "Dory2MmServer: choice_rev_margin must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.duel_top2_margin) || cfg_.duel_top2_margin < 0.0 ||
+        cfg_.duel_top2_margin > 1.0) {
+      err = "Dory2MmServer: duel_top2_margin must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_debias_gamma) || cfg_.fewshot_debias_gamma < 0.0 ||
+        cfg_.fewshot_debias_gamma > 2.0) {
+      err = "Dory2MmServer: fewshot_debias_gamma must be in [0.0, 2.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_zs_fuse) || cfg_.fewshot_zs_fuse < 0.0 ||
+        cfg_.fewshot_zs_fuse > 1.0) {
+      err = "Dory2MmServer: fewshot_zs_fuse must be in [0.0, 1.0]";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_ttt_lam) || cfg_.fewshot_ttt_lam < 0.0) {
+      err = "Dory2MmServer: fewshot_ttt_lam must be finite and >= 0.0";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_ttt_ridge) || cfg_.fewshot_ttt_ridge < 0.0) {
+      err = "Dory2MmServer: fewshot_ttt_ridge must be finite and >= 0.0";
+      return false;
+    }
+    if (!std::isfinite(cfg_.fewshot_ttt_alpha) || cfg_.fewshot_ttt_alpha < 0.0) {
+      err = "Dory2MmServer: fewshot_ttt_alpha must be finite and >= 0.0";
+      return false;
+    }
+    if (cfg_.route_path != "profile" && cfg_.route_path != "direct") {
+      err = "Dory2MmServer: route_path must be 'profile' or 'direct'";
+      return false;
+    }
+    if (cfg_.score_trim_tilt &&
+        (!std::isfinite(*cfg_.score_trim_tilt) || *cfg_.score_trim_tilt < -10.0 ||
+         *cfg_.score_trim_tilt > 10.0)) {
+      err = "Dory2MmServer: score_trim_tilt must be finite in [-10.0, 10.0]";
+      return false;
+    }
+    if (cfg_.abstain_threshold &&
+        (!std::isfinite(*cfg_.abstain_threshold) || *cfg_.abstain_threshold < 0.0 ||
+         *cfg_.abstain_threshold > 1.0)) {
+      err = "Dory2MmServer: abstain_threshold must be finite in [0.0, 1.0]";
+      return false;
+    }
     if (cfg_.scope_hmac_key.empty()) {
       if (const char* env_k = std::getenv("ANNUL_SCOPE_HMAC_KEY"); env_k && *env_k != '\0') {
         if (!nano_mm::parse_scope_hmac_key_spec(env_k, cfg_.scope_hmac_key, err)) {
@@ -1514,6 +1676,148 @@ class Dory2MmServer {
     }
     snapshot_meta_.clear();
     initialized_ = true;
+  }
+
+  [[nodiscard]] bool load_substrates(std::string& err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path bundle_dir;
+    if (!cfg_.eng.model_dir.empty()) {
+      bundle_dir = fs::path(cfg_.eng.model_dir);
+    } else if (!cfg_.eng.gguf_path.empty()) {
+      bundle_dir = fs::path(cfg_.eng.gguf_path).parent_path();
+    } else if (!cfg_.eng.weights_f32_dir.empty()) {
+      bundle_dir = fs::path(cfg_.eng.weights_f32_dir);
+    }
+
+    default_temps_ = nano_mm::DefaultTemps{};
+    triggers_ = nano_mm::TriggerSubstrate{};
+    route_profile_ = nano_mm::RouteProfileSubstrate{};
+    score_trim_tilt_ = cfg_.score_trim_tilt;
+    std::optional<std::string> cfg_triggers_rel;
+    std::optional<std::string> cfg_route_rel;
+
+    if (!bundle_dir.empty()) {
+      const fs::path cp = bundle_dir / "config.json";
+      const fs::file_status st = fs::symlink_status(cp, ec);
+      if (!ec && st.type() == fs::file_type::regular) {
+        std::string raw;
+        if (nano_mm::read_regular_file_no_symlink(cp, raw, err, bundle_dir)) {
+          kps::keel::gemma4::JsonValue jv;
+          std::string perr;
+          if (kps::keel::gemma4::parse_json(raw, jv, perr) && jv.as_object()) {
+            if (const auto* dt = jv.get("default_temps"); dt && !dt->is_null()) {
+              if (!default_temps_.load_from_json(*dt, err)) return false;
+            }
+            if (!score_trim_tilt_) {
+              if (const auto* stv = jv.get("score_trim_tilt"); stv && !stv->is_null()) {
+                double tilt = 0.0;
+                if (!nano_mm::parse_finite_json_f64(*stv, "config.score_trim_tilt", tilt, err)) {
+                  return false;
+                }
+                score_trim_tilt_ = tilt;
+              }
+            }
+            if (const auto* profs = jv.get("profiles"); profs && profs->as_object()) {
+              if (const auto tr = profs->get_str("triggers"); tr && !tr->empty()) {
+                fs::path chk;
+                if (!nano_mm::validate_relative_normal_path(*tr, chk, err, "profiles.triggers")) {
+                  return false;
+                }
+                cfg_triggers_rel = std::string(*tr);
+              }
+              if (const auto rp = profs->get_str("route_profile"); rp && !rp->empty()) {
+                fs::path chk;
+                if (!nano_mm::validate_relative_normal_path(*rp, chk, err,
+                                                            "profiles.route_profile")) {
+                  return false;
+                }
+                cfg_route_rel = std::string(*rp);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    auto load_json_substrate = [&](const std::string& explicit_path,
+                                   const std::optional<std::string>& cfg_rel,
+                                   const char* filename,
+                                   auto&& loader_fn) -> bool {
+      if (!explicit_path.empty()) {
+        std::string raw;
+        if (!nano_mm::read_regular_file_no_symlink(fs::path(explicit_path), raw, err)) {
+          return false;
+        }
+        kps::keel::gemma4::JsonValue jv;
+        if (!kps::keel::gemma4::parse_json(raw, jv, err)) {
+          err = std::string(filename) + ": " + err;
+          return false;
+        }
+        return loader_fn(jv, err);
+      }
+
+      struct Cand {
+        fs::path path;
+        std::optional<fs::path> root;
+      };
+      std::vector<Cand> cands;
+      if (!cfg_.assets_dir.empty()) {
+        const fs::path ad(cfg_.assets_dir);
+        cands.push_back({ad / filename, ad});
+      }
+      if (!bundle_dir.empty()) {
+        if (cfg_rel) cands.push_back({bundle_dir / *cfg_rel, bundle_dir});
+        cands.push_back({bundle_dir / "profiles" / filename, bundle_dir});
+        cands.push_back({bundle_dir / filename, bundle_dir});
+      }
+      for (const auto& c : cands) {
+        std::error_code sec;
+        const fs::file_status st = fs::symlink_status(c.path, sec);
+        if (sec) {
+          if (st.type() == fs::file_type::not_found ||
+              sec == std::errc::no_such_file_or_directory) {
+            continue;
+          }
+          err = "cannot stat " + c.path.string() + ": " + sec.message();
+          return false;
+        }
+        std::string raw;
+        if (!nano_mm::read_regular_file_no_symlink(c.path, raw, err, c.root)) return false;
+        kps::keel::gemma4::JsonValue jv;
+        if (!kps::keel::gemma4::parse_json(raw, jv, err)) {
+          err = c.path.string() + ": " + err;
+          return false;
+        }
+        return loader_fn(jv, err);
+      }
+      return true;
+    };
+
+    if (!load_json_substrate(cfg_.triggers_path, cfg_triggers_rel, "triggers.json",
+                             [this](const kps::keel::gemma4::JsonValue& jv, std::string& e) {
+                               return triggers_.load_from_json(jv, e);
+                             })) {
+      return false;
+    }
+    if (!load_json_substrate(cfg_.route_profile_path, cfg_route_rel, "route_profile.json",
+                             [this](const kps::keel::gemma4::JsonValue& jv, std::string& e) {
+                               return route_profile_.load_from_json(jv, e);
+                             })) {
+      return false;
+    }
+    if (route_profile_.has_full_profile()) {
+      std::map<std::string, nano_mm::RouteProfileSubstrate::SubSpec> subs_chk;
+      if (!route_profile_.effective_substitutes(
+              cfg_.route_substitutes,
+              cfg_.route_profile_variant.empty()
+                  ? std::nullopt
+                  : std::optional<std::string>(cfg_.route_profile_variant),
+              subs_chk, err)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   [[nodiscard]] bool load_tokenizer(std::string& err) {
@@ -2468,11 +2772,27 @@ class Dory2MmServer {
       std::vector<float>* out_last_logits,
       kps::keel::dory2::DoryTelemetryResult* out_tel,
       int& out_status,
-      std::string& out_err) {
+      std::string& out_err,
+      const kps::keel::dory2::DoryHiddenCaptureOptions& hidden_capture = {}) {
     const uint32_t chunk_sz = static_cast<uint32_t>(std::max<int32_t>(1, cfg_.eng.max_chunk));
     const uint32_t total = seq_end_offset - seq_start_offset;
     const int64_t slot_shift =
         static_cast<int64_t>(slot_write_base) - static_cast<int64_t>(seq_start_offset);
+    const bool want_l37_mean = (want_tel && out_tel != nullptr && hidden_capture.capture_l37_mean);
+    const size_t seq_n = seq.token_ids.size();
+    const size_t l37_eff_start =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < seq_n)
+            ? hidden_capture.l37_pool_start
+            : 0u;
+    const size_t l37_eff_end =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < seq_n)
+            ? std::min<size_t>(hidden_capture.l37_pool_end, seq_n)
+            : seq_n;
+    std::vector<double> l37_acc(want_l37_mean ? 3072u : 0u, 0.0);
+    size_t l37_total_toks = 0u;
+
     uint32_t cur = 0u;
     while (cur < total) {
       if (transport_cancelled && transport_cancelled()) {
@@ -2491,6 +2811,27 @@ class Dory2MmServer {
       }
       const auto chunk_spans = build_engine_spans(seq, items, seq_off, take);
 
+      kps::keel::dory2::DoryHiddenCaptureOptions chunk_hcap{};
+      size_t chunk_l37_ov = 0u;
+      if (is_last && want_tel && hidden_capture.capture_last_hidden) {
+        chunk_hcap.capture_last_hidden = true;
+      }
+      if (want_l37_mean) {
+        const size_t c_lo = static_cast<size_t>(seq_off);
+        const size_t c_hi = c_lo + static_cast<size_t>(take);
+        const size_t ov_lo = std::max(c_lo, l37_eff_start);
+        const size_t ov_hi = std::min(c_hi, l37_eff_end);
+        if (ov_hi > ov_lo) {
+          chunk_l37_ov = ov_hi - ov_lo;
+          chunk_hcap.capture_l37_mean = true;
+          chunk_hcap.l37_pool_start = ov_lo - c_lo;
+          chunk_hcap.l37_pool_end = ov_hi - c_lo;
+        }
+      }
+      kps::keel::dory2::DoryTelemetryResult mid_tel{};
+      kps::keel::dory2::DoryTelemetryResult* chunk_tel_ptr =
+          (is_last && want_tel) ? out_tel : (chunk_l37_ov > 0u ? &mid_tel : nullptr);
+
       if (!engine_.forward_sequence_with_telemetry(
               slot,
               chunk_toks,
@@ -2499,10 +2840,22 @@ class Dory2MmServer {
               is_last ? option_token_ids : std::span<const int32_t>{},
               is_last ? compute_z3_full : false,
               (is_last && want_logits) ? out_last_logits : nullptr,
-              (is_last && want_tel) ? out_tel : nullptr,
-              out_err)) {
+              chunk_tel_ptr,
+              out_err,
+              nullptr,
+              nullptr,
+              false,
+              chunk_hcap)) {
         out_status = 500;
         return false;
+      }
+      if (chunk_l37_ov > 0u && chunk_tel_ptr != nullptr &&
+          chunk_tel_ptr->l37_mean_hidden.size() == 3072u) {
+        const double w = static_cast<double>(chunk_l37_ov);
+        for (size_t d = 0u; d < 3072u; ++d) {
+          l37_acc[d] += static_cast<double>(chunk_tel_ptr->l37_mean_hidden[d]) * w;
+        }
+        l37_total_toks += chunk_l37_ov;
       }
 
       // Sync residency tracking in slot-absolute coordinates, including chunk-crossing
@@ -2543,6 +2896,13 @@ class Dory2MmServer {
       erase_engine_snapshots_list(erased_snaps);
 
       cur += take;
+    }
+    if (want_l37_mean && l37_total_toks > 0u) {
+      out_tel->l37_mean_hidden.resize(3072u);
+      const double inv_n = 1.0 / static_cast<double>(l37_total_toks);
+      for (size_t d = 0u; d < 3072u; ++d) {
+        out_tel->l37_mean_hidden[d] = static_cast<float>(l37_acc[d] * inv_n);
+      }
     }
     out_status = 200;
     return true;
@@ -2635,7 +2995,8 @@ class Dory2MmServer {
       kps::keel::dory2::DoryTelemetryResult& out_tel,
       uint32_t& out_cached_tokens,
       int& out_status,
-      std::string& out_err) {
+      std::string& out_err,
+      const kps::keel::dory2::DoryHiddenCaptureOptions& hidden_capture = {}) {
     out_cached_tokens = 0u;
     out_slot = -1;
     out_lease.reset();
@@ -2733,7 +3094,12 @@ class Dory2MmServer {
                          std::equal(sb.last_tel.option_token_ids.begin(),
                                     sb.last_tel.option_token_ids.end(),
                                     option_token_ids.begin()) &&
-                         (!compute_z3_full || sb.last_tel.has_z3_full)))) {
+                         (!compute_z3_full || sb.last_tel.has_z3_full) &&
+                         (!hidden_capture.capture_last_hidden || !sb.last_tel.last_hidden.empty()) &&
+                         (!hidden_capture.capture_l37_mean ||
+                          (!sb.last_tel.l37_mean_hidden.empty() &&
+                           sb.last_l37_pool_start == hidden_capture.l37_pool_start &&
+                           sb.last_l37_pool_end == hidden_capture.l37_pool_end))))) {
         exact_payload_cached = true;
         out_logits = sb.last_logits;
         out_tel = sb.last_tel;
@@ -2860,6 +3226,12 @@ class Dory2MmServer {
       return true;
     }
 
+    // When full-span L37 pooling is requested without an exact cached hit, run cold from
+    // pos 0 so every token in [l37_pool_start, l37_pool_end) contributes to l37_mean_hidden.
+    if (hidden_capture.capture_l37_mean && !exact_payload_cached) {
+      reuse_len = 0u;
+    }
+
     // Automatic epoch-fenced prefix cache path:
     uint64_t active_epoch = 0ull;
     std::string active_snap;
@@ -2969,7 +3341,8 @@ class Dory2MmServer {
       if (!run_chunked_prefill_locked(
               slot, seq, items, cursor, static_cast<uint32_t>(seq.token_ids.size()),
               cursor, loops, option_token_ids, compute_z3_full, want_logits, want_tel,
-              transport_cancelled, &out_logits, &out_tel, out_status, out_err)) {
+              transport_cancelled, &out_logits, &out_tel, out_status, out_err,
+              hidden_capture)) {
         rollback_or_reset_slot_locked(slot, active_epoch, static_cast<int32_t>(cursor), active_snap);
         return false;
       }
@@ -3010,7 +3383,13 @@ class Dory2MmServer {
         sb.sealed_len = full_len;
         sb.active_snapshot_id = full_snap;
         sb.has_last_tel = want_tel;
-        if (want_tel) sb.last_tel = out_tel;
+        if (want_tel) {
+          sb.last_tel = out_tel;
+          sb.last_l37_pool_start =
+              hidden_capture.capture_l37_mean ? hidden_capture.l37_pool_start : 0u;
+          sb.last_l37_pool_end =
+              hidden_capture.capture_l37_mean ? hidden_capture.l37_pool_end : 0u;
+        }
         if (want_logits) sb.last_logits = out_logits;
       }
     }
@@ -3514,7 +3893,8 @@ class Dory2MmServer {
         << ",\"loops\":" << loops
         << ",\"prompt_tokens\":" << seq.token_ids.size()
         << ",\"cached_tokens\":" << cached_tokens
-        << ",\"dory_telemetry\":" << detail::format_telemetry_json(tel)
+        << ",\"dory_telemetry\":"
+        << detail::format_telemetry_json(tel, Engine::kSupportsLoopTelemetry)
         << "}";
     ChatPathResult r;
     r.http_status = 200;
@@ -3800,7 +4180,8 @@ class Dory2MmServer {
     }
     oss << ",\"finish_reason\":" << nano_mm::json_quote(finish_reason)
         << ",\"emitted_token_ids\":" << detail::fmt_u64_array(generated)
-        << ",\"dory_telemetry\":" << detail::format_telemetry_json(tel);
+        << ",\"dory_telemetry\":"
+        << detail::format_telemetry_json(tel, Engine::kSupportsLoopTelemetry);
     if (captured_verdict) {
       oss << ",\"verdict_option_logits\":" << detail::fmt_f32_array(verdict_option_logits);
     }
@@ -3903,6 +4284,28 @@ class Dory2MmServer {
     } else if (const auto* tstv = root.get("target_soft_tokens"); tstv && !tstv->is_null()) {
       out += ",\"target_soft_tokens\":" + serialize_json_value(*tstv);
     }
+    static constexpr const char* kDecisionDialKeys[] = {
+        "think_tokens",
+        "choice_perms",
+        "choice_rev_margin",
+        "duel_top2_margin",
+        "fewshot_debias_gamma",
+        "fewshot_zs_fuse",
+        "fewshot_ttt_lam",
+        "fewshot_ttt_ridge",
+        "fewshot_ttt_alpha",
+        "fewshot_ttt_ridge_l14",
+        "fewshot_ttt_ridge_l37",
+        "sandwich_ask",
+        "route_path",
+        "route_profile_variant",
+        "route_substitutes",
+    };
+    for (const char* key : kDecisionDialKeys) {
+      if (const auto* v = root.get(key); v && !v->is_null()) {
+        out += "," + nano_mm::json_quote(key) + ":" + serialize_json_value(*v);
+      }
+    }
     return out;
   }
 
@@ -3950,18 +4353,34 @@ class Dory2MmServer {
     return "null";
   }
 
-  [[nodiscard]] static TrackedPrompt build_dory2_decision_prompt(
+  struct DecisionPromptParts {
+    TrackedPrompt full;
+    TrackedPrompt before_state;
+    TrackedPrompt through_state;
+    bool has_state{false};
+  };
+
+  [[nodiscard]] static DecisionPromptParts build_dory2_decision_prompt_parts(
       std::string_view state,
       std::string_view ask,
       const std::vector<std::pair<std::string, std::string>>& options,
-      std::string_view media_markers) {
-    TrackedPrompt tp;
+      std::string_view media_markers,
+      bool sandwich_ask = false) {
+    DecisionPromptParts parts;
+    TrackedPrompt& tp = parts.full;
     tp.tmpl("<|im_start|>").content("user").tmpl("\n");
     if (!media_markers.empty() && state.find("<|image|>") == std::string_view::npos &&
         state.find("<|audio|>") == std::string_view::npos) {
       tp.tmpl(media_markers);
     }
-    tp.content(state).tmpl("\n\n");
+    if (sandwich_ask && !nano_mm::trim_ws(ask).empty()) {
+      tp.tmpl("QUESTION: ").content(ask).tmpl("\n");
+    }
+    parts.before_state = tp;
+    parts.has_state = !state.empty();
+    tp.content(state);
+    parts.through_state = tp;
+    tp.tmpl("\n\n");
     if (!ask.empty()) {
       tp.content(ask).tmpl("\n");
     }
@@ -3975,7 +4394,559 @@ class Dory2MmServer {
       tp.tmpl("\n");
     }
     tp.tmpl("<|im_end|>\n<|im_start|>").content("assistant").tmpl("\n<think></think>");
-    return tp;
+    return parts;
+  }
+
+  struct Wave2ReadoutParams {
+    double choice_rev_margin{0.0};
+    double duel_top2_margin{0.0};
+    double fewshot_debias_gamma{0.0};
+    double fewshot_zs_fuse{0.0};
+    double fewshot_ttt_lam{0.0};
+    double fewshot_ttt_ridge{0.0};
+    double fewshot_ttt_alpha{1.0};
+    bool fewshot_ttt_ridge_l14{false};
+  };
+
+  [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
+    return {cfg_.choice_rev_margin,  cfg_.duel_top2_margin,    cfg_.fewshot_debias_gamma,
+            cfg_.fewshot_zs_fuse,    cfg_.fewshot_ttt_lam,     cfg_.fewshot_ttt_ridge,
+            cfg_.fewshot_ttt_alpha,  cfg_.fewshot_ttt_ridge_l14};
+  }
+
+  [[nodiscard]] bool parse_wave2_readout_params(const kps::keel::gemma4::JsonValue& root,
+                                                Wave2ReadoutParams& out,
+                                                int& out_status,
+                                                std::string& out_err) const {
+    auto parse_bounded = [&](std::string_view key, double& dst, double lo,
+                             std::optional<double> hi, const char* msg) -> bool {
+      const auto* v = root.get(key);
+      if (!v || v->is_null()) return true;
+      double num = 0.0;
+      std::string perr;
+      if (!nano_mm::parse_finite_json_f64(*v, std::string(key), num, perr) || num < lo ||
+          (hi && num > *hi)) {
+        out_status = 400;
+        out_err = msg;
+        return false;
+      }
+      dst = num;
+      return true;
+    };
+    if (!parse_bounded("choice_rev_margin", out.choice_rev_margin, 0.0, 1.0,
+                       "choice_rev_margin must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("duel_top2_margin", out.duel_top2_margin, 0.0, 1.0,
+                       "duel_top2_margin must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("fewshot_debias_gamma", out.fewshot_debias_gamma, 0.0, 2.0,
+                       "fewshot_debias_gamma must be in [0.0, 2.0]")) return false;
+    if (!parse_bounded("fewshot_zs_fuse", out.fewshot_zs_fuse, 0.0, 1.0,
+                       "fewshot_zs_fuse must be in [0.0, 1.0]")) return false;
+    if (!parse_bounded("fewshot_ttt_lam", out.fewshot_ttt_lam, 0.0, std::nullopt,
+                       "fewshot_ttt_lam must be finite and >= 0.0")) return false;
+    if (!parse_bounded("fewshot_ttt_ridge", out.fewshot_ttt_ridge, 0.0, std::nullopt,
+                       "fewshot_ttt_ridge must be finite and >= 0.0")) return false;
+    if (!parse_bounded("fewshot_ttt_alpha", out.fewshot_ttt_alpha, 0.0, std::nullopt,
+                       "fewshot_ttt_alpha must be finite and >= 0.0")) return false;
+    if (const auto* l14_v = root.get("fewshot_ttt_ridge_l14"); l14_v && !l14_v->is_null()) {
+      const auto b = l14_v->as_bool();
+      if (!b) {
+        out_status = 400;
+        out_err = "fewshot_ttt_ridge_l14 must be a boolean";
+        return false;
+      }
+      out.fewshot_ttt_ridge_l14 = *b;
+    }
+    if (const auto* l37_v = root.get("fewshot_ttt_ridge_l37"); l37_v && !l37_v->is_null()) {
+      const auto b = l37_v->as_bool();
+      if (!b) {
+        out_status = 400;
+        out_err = "fewshot_ttt_ridge_l37 must be a boolean";
+        return false;
+      }
+      out.fewshot_ttt_ridge_l14 = *b;
+    }
+    out_status = 200;
+    return true;
+  }
+
+  [[nodiscard]] bool parse_choice_perms(const kps::keel::gemma4::JsonValue& root,
+                                        int32_t& out_perms,
+                                        int& out_status,
+                                        std::string& out_err) const {
+    const auto* cp_v = root.get("choice_perms");
+    if (!cp_v || cp_v->is_null()) {
+      out_perms = cfg_.choice_perms;
+      out_status = 200;
+      return true;
+    }
+    double num = 0.0;
+    std::string perr;
+    if (!nano_mm::parse_finite_json_f64(*cp_v, "choice_perms", num, perr) ||
+        std::floor(num) != num || num < 0.0 || num > 10.0) {
+      out_status = 400;
+      out_err = "choice_perms must be an integer in [0, 10] (0=auto, 1=off)";
+      return false;
+    }
+    out_perms = static_cast<int32_t>(num);
+    out_status = 200;
+    return true;
+  }
+
+  static constexpr size_t kPriorCacheMaxEntries = 256u;
+  static constexpr size_t kSupportCacheMaxEntries = 1024u;
+
+  struct ChoiceRawOut {
+    std::vector<double> raw_logits;
+    std::vector<float> last_hidden;
+    std::vector<float> l37_mean_hidden;
+    uint32_t input_tokens{0u};
+    uint32_t media_tokens{0u};
+    uint32_t cached_tokens{0u};
+  };
+
+  struct SupportCacheEntry {
+    std::vector<double> raw_logits;
+    std::vector<float> last_hidden;
+    std::vector<float> l37_mean_hidden;
+  };
+
+  struct TttSupportBranch {
+    bool applied{false};
+    size_t support_n{0u};
+    bool ridge_applied{false};
+    bool ridge_used_l37{false};
+    std::vector<double> z_branch;
+  };
+
+  [[nodiscard]] static std::string hash_decision_cache_key(std::string_view raw) {
+    const auto dig = kps::keel::gemma4::sha256_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
+    return kps::keel::gemma4::sha256_to_hex(dig);
+  }
+
+  static void append_options_to_cache_key(
+      std::string& raw,
+      const std::vector<std::pair<std::string, std::string>>& options) {
+    for (const auto& [k, d] : options) {
+      raw.push_back('\x1e');
+      raw.append(k);
+      raw.push_back('\x1d');
+      raw.append(d);
+    }
+  }
+
+  [[nodiscard]] std::string make_prior_cache_key(
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      int32_t loops,
+      bool sandwich_ask) const {
+    std::string raw;
+    raw.reserve(128u + ask.size());
+    raw += "dory2-prior-v1\x1f";
+    raw += std::to_string(loops);
+    raw.push_back(sandwich_ask ? '1' : '0');
+    raw.push_back('\x1f');
+    raw.append(ask);
+    append_options_to_cache_key(raw, options);
+    return hash_decision_cache_key(raw);
+  }
+
+  [[nodiscard]] std::string make_support_cache_key(
+      std::string_view tenant_ns,
+      std::string_view ex_state,
+      std::string_view bare_ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      int32_t loops,
+      bool sandwich_ask) const {
+    std::string raw;
+    raw.reserve(160u + tenant_ns.size() + ex_state.size() + bare_ask.size());
+    raw += "dory2-supp-v1\x1f";
+    if (!tenant_ns.empty()) {
+      raw.append(tenant_ns);
+      raw.push_back('\x1b');
+    }
+    raw += std::to_string(loops);
+    raw.push_back(sandwich_ask ? '1' : '0');
+    raw.push_back('\x1f');
+    raw.append(ex_state);
+    raw.push_back('\x1c');
+    raw.append(bare_ask);
+    append_options_to_cache_key(raw, options);
+    return hash_decision_cache_key(raw);
+  }
+
+  [[nodiscard]] std::vector<uint32_t> tokenize_tracked_prompt(const TrackedPrompt& tp) const {
+    std::vector<uint32_t> out;
+    if (tp.text.empty()) return out;
+    try {
+      const auto ids64 =
+          kps::keel::tokenize_rendered(tok_table_, tp.text, tp.spans, /*add_special=*/false);
+      out.reserve(ids64.size());
+      for (uint64_t id : ids64) out.push_back(static_cast<uint32_t>(id));
+    } catch (const std::exception&) {
+      out.clear();
+    }
+    return out;
+  }
+
+  [[nodiscard]] bool eval_dory2_choice_once(
+      const kps::keel::dory2::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      bool keeps_cache,
+      std::string_view state,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const IngestedMediaState& media,
+      int32_t loops,
+      bool sandwich_ask,
+      bool capture_last_hidden,
+      bool capture_l37_mean,
+      const std::function<bool()>& transport_cancelled,
+      ChoiceRawOut& out,
+      int& out_status,
+      std::string& out_err) {
+    out = {};
+    if (options.empty() || options.size() > 26u) {
+      out_status = 400;
+      out_err = "decision options must be in [1, 26]";
+      return false;
+    }
+
+    const auto parts = build_dory2_decision_prompt_parts(
+        state, ask, options, media.prompt_markers, sandwich_ask);
+    kps::keel::dory2::MultimodalSequence seq;
+    std::vector<kps::keel::dory2::MediaInsertionItem> items;
+    if (!encode_and_build_sequence(
+            parts.full, media, keeps_cache, seq, items, out_status, out_err)) {
+      return false;
+    }
+    out.input_tokens = static_cast<uint32_t>(seq.token_ids.size());
+    for (const auto& sp : seq.media_spans) out.media_tokens += sp.soft_len;
+
+    kps::keel::dory2::DoryHiddenCaptureOptions hcap{};
+    hcap.capture_last_hidden = capture_last_hidden;
+    hcap.capture_l37_mean = capture_l37_mean;
+    if (capture_l37_mean && parts.has_state && !seq.token_ids.empty()) {
+      const size_t n_tok = seq.token_ids.size();
+      const auto pre_ids = tokenize_tracked_prompt(parts.before_state);
+      size_t lcp_s = 0u;
+      while (lcp_s < pre_ids.size() && lcp_s < n_tok && pre_ids[lcp_s] == seq.token_ids[lcp_s]) {
+        ++lcp_s;
+      }
+      size_t tok_e = n_tok;
+      if (seq.media_spans.empty()) {
+        const auto thru_ids = tokenize_tracked_prompt(parts.through_state);
+        size_t lcp_e = 0u;
+        while (lcp_e < thru_ids.size() && lcp_e < n_tok &&
+               thru_ids[lcp_e] == seq.token_ids[lcp_e]) {
+          ++lcp_e;
+        }
+        tok_e = (lcp_e == thru_ids.size()) ? lcp_e : std::min(lcp_e + 1u, n_tok);
+      }
+      if (tok_e > lcp_s && tok_e <= n_tok) {
+        hcap.l37_pool_start = lcp_s;
+        hcap.l37_pool_end = tok_e;
+      }
+    }
+
+    const std::vector<int32_t> opt_ids = resolve_decision_letter_tokens(options.size());
+    int32_t slot = -1;
+    std::optional<SlotLease> lease;
+    std::vector<float> logits;
+    kps::keel::dory2::DoryTelemetryResult tel{};
+    if (!execute_prefill_with_cache(
+            scope, scope_ns, allow_shared_cache, std::nullopt, std::nullopt, {}, {},
+            seq, items, loops, opt_ids, false,
+            /*want_logits=*/!Engine::kSupportsLoopTelemetry, /*want_tel=*/true,
+            transport_cancelled, slot, lease, logits, tel, out.cached_tokens,
+            out_status, out_err, hcap)) {
+      return false;
+    }
+    if (!allow_shared_cache) {
+      std::lock_guard<std::mutex> elk(engine_mu_);
+      std::string rerr;
+      (void)engine_.reset_slot(slot, rerr);
+      (void)engine_.erase_slot_snapshots(slot);
+      const uint64_t new_ep = prefix_cache_.on_slot_reset(static_cast<uint32_t>(slot));
+      std::lock_guard<std::mutex> slk(slot_mu_);
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.slot_epoch = new_ep;
+      sb.seq_len = 0;
+      sb.sealed_len = 0;
+      sb.active_snapshot_id.clear();
+      sb.has_last_tel = false;
+      sb.last_tel = {};
+      sb.last_l37_pool_start = 0u;
+      sb.last_l37_pool_end = 0u;
+      sb.last_logits.clear();
+      (void)erase_slot_snapshots_unlocked(slot);
+    }
+    lease.reset();
+
+    out.raw_logits.assign(options.size(), 0.0);
+    for (size_t i = 0u; i < options.size(); ++i) {
+      const float z = (i < tel.z4_options.size()) ? tel.z4_options[i] : 0.0f;
+      if (!std::isfinite(z)) {
+        out_status = 500;
+        out_err = "engine returned non-finite option logit at index " + std::to_string(i);
+        return false;
+      }
+      out.raw_logits[i] = static_cast<double>(z);
+    }
+    out.last_hidden = std::move(tel.last_hidden);
+    out.l37_mean_hidden = std::move(tel.l37_mean_hidden);
+    out_status = 200;
+    return true;
+  }
+
+  [[nodiscard]] bool get_or_eval_support_entry(
+      const kps::keel::dory2::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      bool keeps_cache,
+      std::string_view ex_state,
+      std::string_view bare_ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      int32_t loops,
+      bool sandwich_ask,
+      bool capture_last_hidden,
+      bool capture_l37_mean,
+      const std::function<bool()>& transport_cancelled,
+      SupportCacheEntry& out_entry,
+      uint32_t& out_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_cached_tokens = 0u;
+    const std::string_view tenant_ns =
+        (scope.authenticated || cfg_.require_authenticated_scope) ? scope_ns : std::string_view{};
+    const std::string key =
+        make_support_cache_key(tenant_ns, ex_state, bare_ask, options, loops, sandwich_ask);
+    {
+      std::lock_guard<std::mutex> lk(support_cache_mu_);
+      if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
+        const auto& cached = it->second->second;
+        if ((!capture_last_hidden || !cached.last_hidden.empty()) &&
+            (!capture_l37_mean || !cached.l37_mean_hidden.empty())) {
+          support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+          out_entry = cached;
+          support_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+          out_status = 200;
+          return true;
+        }
+      }
+    }
+    ChoiceRawOut s_out;
+    IngestedMediaState empty_media;
+    if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps_cache, ex_state,
+                                bare_ask, options, empty_media, loops, sandwich_ask,
+                                capture_last_hidden, capture_l37_mean, transport_cancelled,
+                                s_out, out_status, out_err)) {
+      return false;
+    }
+    out_cached_tokens = s_out.cached_tokens;
+    out_entry.raw_logits = std::move(s_out.raw_logits);
+    out_entry.last_hidden = std::move(s_out.last_hidden);
+    out_entry.l37_mean_hidden = std::move(s_out.l37_mean_hidden);
+    support_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(support_cache_mu_);
+      if (auto it = support_lru_map_.find(key); it != support_lru_map_.end()) {
+        it->second->second = out_entry;
+        support_lru_list_.splice(support_lru_list_.begin(), support_lru_list_, it->second);
+      } else {
+        while (support_lru_list_.size() >= kSupportCacheMaxEntries) {
+          support_lru_map_.erase(support_lru_list_.back().first);
+          support_lru_list_.pop_back();
+        }
+        support_lru_list_.emplace_front(key, out_entry);
+        support_lru_map_.emplace(key, support_lru_list_.begin());
+      }
+    }
+    out_status = 200;
+    return true;
+  }
+
+  [[nodiscard]] bool get_or_eval_fewshot_prior(
+      const kps::keel::dory2::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      bool keeps_cache,
+      std::string_view ask,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      int32_t loops,
+      bool sandwich_ask,
+      const std::function<bool()>& transport_cancelled,
+      std::vector<double>& out_z_prior,
+      int& out_status,
+      std::string& out_err) {
+    const std::string key = make_prior_cache_key(ask, options, loops, sandwich_ask);
+    {
+      std::lock_guard<std::mutex> lk(prior_cache_mu_);
+      if (auto it = prior_lru_map_.find(key); it != prior_lru_map_.end()) {
+        prior_lru_list_.splice(prior_lru_list_.begin(), prior_lru_list_, it->second);
+        out_z_prior = it->second->second;
+        out_status = 200;
+        return true;
+      }
+    }
+    ChoiceRawOut p_out;
+    IngestedMediaState empty_media;
+    if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps_cache, "[N/A]",
+                                ask, options, empty_media, loops, sandwich_ask,
+                                /*capture_last_hidden=*/false, /*capture_l37_mean=*/false,
+                                transport_cancelled, p_out, out_status, out_err)) {
+      return false;
+    }
+    out_z_prior = std::move(p_out.raw_logits);
+    {
+      std::lock_guard<std::mutex> lk(prior_cache_mu_);
+      if (auto it = prior_lru_map_.find(key); it != prior_lru_map_.end()) {
+        it->second->second = out_z_prior;
+        prior_lru_list_.splice(prior_lru_list_.begin(), prior_lru_list_, it->second);
+      } else {
+        while (prior_lru_list_.size() >= kPriorCacheMaxEntries) {
+          prior_lru_map_.erase(prior_lru_list_.back().first);
+          prior_lru_list_.pop_back();
+        }
+        prior_lru_list_.emplace_front(key, out_z_prior);
+        prior_lru_map_.emplace(key, prior_lru_list_.begin());
+      }
+    }
+    out_status = 200;
+    return true;
+  }
+
+  [[nodiscard]] bool eval_fewshot_ttt_branch(
+      const kps::keel::dory2::ScopeAuthContext& scope,
+      std::string_view scope_ns,
+      bool allow_shared_cache,
+      bool keeps_cache,
+      const nano_mm::FewShotContext& fs_ctx,
+      const std::vector<std::pair<std::string, std::string>>& options,
+      const std::vector<std::string>& orig_keys,
+      const IngestedMediaState& media,
+      int32_t loops,
+      bool sandwich_ask,
+      double t_eff,
+      const Wave2ReadoutParams& w2,
+      const std::function<bool()>& transport_cancelled,
+      TttSupportBranch& out_branch,
+      uint32_t& io_cached_tokens,
+      int& out_status,
+      std::string& out_err) {
+    out_branch = {};
+    if (!fs_ctx.found || fs_ctx.target_state.empty() || options.empty() ||
+        orig_keys.size() != options.size()) {
+      out_status = 200;
+      return true;
+    }
+    std::vector<std::pair<const nano_mm::FewShotExample*, size_t>> matched;
+    if (w2.fewshot_ttt_lam > 0.0) {
+      matched.reserve(fs_ctx.examples.size());
+      for (const auto& ex : fs_ctx.examples) {
+        const int idx = nano_mm::match_option_key(ex.label, orig_keys);
+        if (idx >= 0) matched.emplace_back(&ex, static_cast<size_t>(idx));
+      }
+    }
+    const bool want_ridge_cap =
+        (w2.fewshot_ttt_lam > 0.0 && w2.fewshot_ttt_ridge > 0.0 &&
+         matched.size() >= 2u && matched.size() <= nano_mm::kKernelRidgeMaxSupport);
+    const bool want_l37 = (want_ridge_cap && w2.fewshot_ttt_ridge_l14);
+
+    ChoiceRawOut zs_out;
+    if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps_cache,
+                                fs_ctx.target_state, fs_ctx.bare_ask, options, media, loops,
+                                sandwich_ask, want_ridge_cap, want_l37, transport_cancelled,
+                                zs_out, out_status, out_err)) {
+      return false;
+    }
+    io_cached_tokens += zs_out.cached_tokens;
+    out_branch.z_branch = nano_mm::centered_log_softmax_scaled(zs_out.raw_logits, t_eff);
+    out_branch.applied = true;
+
+    if (w2.fewshot_ttt_lam > 0.0 && matched.size() >= 2u) {
+      const bool want_ridge = (want_ridge_cap && !zs_out.last_hidden.empty());
+      std::vector<std::vector<double>> z_supp;
+      std::vector<size_t> y_supp;
+      std::vector<std::vector<float>> h_supp;
+      std::vector<std::vector<float>> l37_supp;
+      z_supp.reserve(matched.size());
+      y_supp.reserve(matched.size());
+      if (want_ridge) h_supp.reserve(matched.size());
+      if (want_l37) l37_supp.reserve(matched.size());
+      bool h_dims_ok = want_ridge;
+      bool l37_dims_ok = (want_ridge && want_l37 && !zs_out.l37_mean_hidden.empty());
+      const size_t h_dim = zs_out.last_hidden.size();
+      const size_t l37_dim = zs_out.l37_mean_hidden.size();
+
+      for (const auto& [ex_ptr, y_idx] : matched) {
+        SupportCacheEntry entry;
+        uint32_t s_cached = 0u;
+        if (!get_or_eval_support_entry(scope, scope_ns, allow_shared_cache, keeps_cache,
+                                       ex_ptr->state, fs_ctx.bare_ask, options, loops,
+                                       sandwich_ask, want_ridge, want_l37, transport_cancelled,
+                                       entry, s_cached, out_status, out_err)) {
+          return false;
+        }
+        io_cached_tokens += s_cached;
+        z_supp.push_back(nano_mm::centered_log_softmax_scaled(entry.raw_logits, t_eff));
+        y_supp.push_back(y_idx);
+        if (want_ridge) {
+          if (entry.last_hidden.size() != h_dim) h_dims_ok = false;
+          h_supp.push_back(std::move(entry.last_hidden));
+        }
+        if (want_l37) {
+          if (entry.l37_mean_hidden.size() != l37_dim) l37_dims_ok = false;
+          l37_supp.push_back(std::move(entry.l37_mean_hidden));
+        }
+      }
+      const auto b_star = nano_mm::solve_convex_support_bias(
+          z_supp, y_supp, options.size(), w2.fewshot_ttt_lam);
+      for (size_t i = 0u; i < out_branch.z_branch.size() && i < b_star.size(); ++i) {
+        out_branch.z_branch[i] += w2.fewshot_ttt_alpha * b_star[i];
+      }
+      out_branch.support_n = matched.size();
+
+      if (h_dims_ok) {
+        const size_t k_cls = options.size();
+        std::vector<double> residual_targets(matched.size() * k_cls, 0.0);
+        std::vector<double> z_cal_m(k_cls, 0.0);
+        for (size_t m = 0u; m < matched.size(); ++m) {
+          for (size_t c = 0u; c < k_cls; ++c) {
+            z_cal_m[c] = z_supp[m][c] + w2.fewshot_ttt_alpha * b_star[c];
+          }
+          const auto p_cal_m = nano_mm::softmax_f64(z_cal_m);
+          for (size_t c = 0u; c < k_cls; ++c) {
+            residual_targets[m * k_cls + c] = (c == y_supp[m] ? 1.0 : 0.0) - p_cal_m[c];
+          }
+        }
+        std::vector<double> s_ridge;
+        if (l37_dims_ok) {
+          std::vector<std::vector<float>> concat_supp;
+          std::vector<float> concat_tgt;
+          if (nano_mm::build_concat_mid_final_ridge_features(
+                  l37_supp, zs_out.l37_mean_hidden, h_supp, zs_out.last_hidden,
+                  concat_supp, concat_tgt)) {
+            s_ridge = nano_mm::solve_kernel_ridge_targets(
+                concat_supp, residual_targets, concat_tgt, k_cls, 0.25);
+            out_branch.ridge_used_l37 = !s_ridge.empty();
+          }
+        }
+        if (s_ridge.empty()) {
+          s_ridge = nano_mm::solve_kernel_ridge_targets(
+              h_supp, residual_targets, zs_out.last_hidden, k_cls, 0.25);
+        }
+        for (size_t i = 0u; i < out_branch.z_branch.size() && i < s_ridge.size(); ++i) {
+          out_branch.z_branch[i] += w2.fewshot_ttt_ridge * s_ridge[i];
+        }
+        out_branch.ridge_applied = true;
+      }
+    }
+    // Strictly mean-center z_branch over valid options A..K before fusing.
+    out_branch.z_branch = nano_mm::center_f64(std::move(out_branch.z_branch));
+    out_status = 200;
+    return true;
   }
 
   ChatPathResult handle_decide_or_advise(HttpRequest&& http_req, bool is_advise) {
@@ -4012,7 +4983,83 @@ class Dory2MmServer {
       return error_result(lp_st, lp_err, "invalid_request_error");
     }
 
-    std::optional<double> req_abstain_thr;
+    // Strict zero-generated-token decision mode: accept think_tokens (default 0) fail-closed.
+    int32_t req_think_tokens = cfg_.default_think_tokens;
+    if (const auto* tkv = root.get("think_tokens"); tkv && !tkv->is_null()) {
+      double num = 0.0;
+      std::string terr;
+      if (!nano_mm::parse_finite_json_f64(*tkv, "think_tokens", num, terr) ||
+          std::floor(num) != num || num < 0.0 || num > 128.0) {
+        return error_result(400, "think_tokens must be an integer in [0, 128]",
+                            "invalid_request_error");
+      }
+      req_think_tokens = static_cast<int32_t>(num);
+    }
+    (void)req_think_tokens;  // Dory 2.0 /v1/decide runs strict zero-generated-token scoring.
+
+    Wave2ReadoutParams req_w2 = default_wave2_readout_params();
+    {
+      int w2_st = 200;
+      std::string w2_err;
+      if (!parse_wave2_readout_params(root, req_w2, w2_st, w2_err)) {
+        return error_result(w2_st, w2_err, "invalid_request_error");
+      }
+    }
+
+    int32_t req_choice_perms = cfg_.choice_perms;
+    {
+      int cp_st = 200;
+      std::string cp_err;
+      if (!parse_choice_perms(root, req_choice_perms, cp_st, cp_err)) {
+        return error_result(cp_st, cp_err, "invalid_request_error");
+      }
+    }
+
+    std::optional<bool> req_sandwich_ask;
+    if (const auto* sv = root.get("sandwich_ask"); sv && !sv->is_null()) {
+      const auto* b = sv->as_bool();
+      if (!b) {
+        return error_result(400, "sandwich_ask must be a boolean", "invalid_request_error");
+      }
+      req_sandwich_ask = *b;
+    }
+
+    std::string req_route_path = cfg_.route_path;
+    if (const auto* rpv = root.get("route_path"); rpv && !rpv->is_null()) {
+      const auto* s = rpv->as_string();
+      if (!s) {
+        return error_result(400, "route_path must be 'profile' or 'direct'",
+                            "invalid_request_error");
+      }
+      const std::string low = nano_mm::ascii_lower(nano_mm::trim_ws(*s));
+      if (low != "profile" && low != "direct") {
+        return error_result(400, "route_path must be 'profile' or 'direct'",
+                            "invalid_request_error");
+      }
+      req_route_path = low;
+    }
+    std::optional<std::string> req_route_variant =
+        cfg_.route_profile_variant.empty()
+            ? std::nullopt
+            : std::optional<std::string>(cfg_.route_profile_variant);
+    if (const auto* rvv = root.get("route_profile_variant"); rvv && !rvv->is_null()) {
+      const auto* s = rvv->as_string();
+      if (!s) {
+        return error_result(400, "route_profile_variant must be a string",
+                            "invalid_request_error");
+      }
+      req_route_variant = *s;
+    }
+    std::optional<std::string> req_route_subs = cfg_.route_substitutes;
+    if (const auto* rsv = root.get("route_substitutes"); rsv && !rsv->is_null()) {
+      const auto* s = rsv->as_string();
+      if (!s) {
+        return error_result(400, "route_substitutes must be a string", "invalid_request_error");
+      }
+      req_route_subs = *s;
+    }
+
+    std::optional<double> req_abstain_thr = cfg_.abstain_threshold;
     if (const auto* av = root.get("abstain_threshold"); av && !av->is_null()) {
       double thr = 0.0;
       std::string aerr;
@@ -4031,8 +5078,21 @@ class Dory2MmServer {
     std::string state_raw(*state_opt);
 
     const auto* temps_v = root.get("temps");
-    if (temps_v && !temps_v->is_null() && !temps_v->as_object()) {
-      return error_result(400, "'temps' must be a JSON object", "invalid_request_error");
+    if (temps_v && !temps_v->is_null()) {
+      const auto* tm = temps_v->as_object();
+      if (!tm) {
+        return error_result(400, "'temps' must be a JSON object", "invalid_request_error");
+      }
+      for (const auto& [k, v] : *tm) {
+        if (!v.is_null()) {
+          double d = 0.0;
+          std::string derr;
+          if (!nano_mm::parse_finite_json_f64(v, "temps." + k, d, derr) || d <= 0.0) {
+            return error_result(400, "temps." + k + " must be finite > 0",
+                                "invalid_request_error");
+          }
+        }
+      }
     }
 
     struct QEntry {
@@ -4092,22 +5152,21 @@ class Dory2MmServer {
     }
 
     const bool want_why = root.get_bool("want_why").value_or(is_advise);
+    const bool has_media = !media.payloads.empty();
     std::string answers_json = "{";
     bool first_ans = true;
     uint32_t max_input_tokens = 0u;
     uint32_t total_media_tokens = 0u;
     uint32_t total_cached_tokens = 0u;
 
-    auto resolve_temp = [&](const kps::keel::gemma4::JsonValue& q, std::string_view organ,
-                            double& out_t, std::string& terr) -> bool {
+    auto resolve_caller_temp = [&](const kps::keel::gemma4::JsonValue& q, std::string_view organ,
+                                   std::optional<double>& out_t, std::string& terr) -> bool {
+      out_t.reset();
       const auto* qv = q.get("temperature");
       const auto* tv = (qv && !qv->is_null())
                            ? qv
                            : (temps_v ? temps_v->get(organ) : nullptr);
-      if (!tv || tv->is_null()) {
-        out_t = 1.0;
-        return true;
-      }
+      if (!tv || tv->is_null()) return true;
       double num = 1.0;
       if (!nano_mm::parse_finite_json_f64(*tv, "temperature", num, terr) || num <= 0.0) {
         if (terr.empty()) terr = "temperature must be finite > 0";
@@ -4152,18 +5211,9 @@ class Dory2MmServer {
         q_abstain = thr;
       }
 
-      double temp = 1.0;
-      std::string terr;
-      if (!resolve_temp(q, qtype, temp, terr)) {
-        return error_result(400, terr, "invalid_request_error");
-      }
-
-      std::vector<std::string> keys;
-      std::vector<std::pair<std::string, std::string>> opts;
-      std::vector<std::string> levels;
-      size_t n_rungs = 5u;
-
       if (qtype == "choice") {
+        std::vector<std::string> keys;
+        std::vector<std::string> glosses;
         if (crit && crit->as_object()) {
           const auto& cobj = *crit->as_object();
           keys = crit->ordered_keys();
@@ -4173,13 +5223,15 @@ class Dory2MmServer {
           }
           for (const auto& k : keys) {
             const auto& v = cobj.at(k);
-            opts.emplace_back(k, v.is_null() ? std::string{} : nano_mm::json_value_to_str(v));
+            if (const auto* s = v.as_string()) glosses.push_back(*s);
+            else if (v.is_null()) glosses.push_back({});
+            else glosses.push_back(nano_mm::json_value_to_str(v));
           }
         } else if (crit && crit->as_array()) {
           for (const auto& v : *crit->as_array()) {
             const std::string s = nano_mm::json_value_to_str(v);
             keys.push_back(s);
-            opts.emplace_back(s, s);
+            glosses.push_back(s);
           }
         }
         if (keys.empty()) {
@@ -4188,13 +5240,400 @@ class Dory2MmServer {
                           "\"probabilities\":{},\"confidence\":0.0,\"sure\":0.0}";
           continue;
         }
-      } else if (qtype == "score" || qtype == "urgency") {
-        if (crit && crit->as_array() && !crit->as_array()->empty()) {
-          for (const auto& v : *crit->as_array()) {
-            const std::string s = nano_mm::json_value_to_str(v);
-            levels.push_back(s);
-            opts.emplace_back(s, s);
+        if (keys.size() > 26u) {
+          return error_result(400, "decision options exceed limit of 26", "invalid_request_error");
+        }
+
+        std::optional<double> t_call;
+        std::string terr;
+        if (!resolve_caller_temp(q, "choice", t_call, terr)) {
+          return error_result(400, terr, "invalid_request_error");
+        }
+        const double t_seat = std::max(default_temps_.for_organ("choice"), 1e-3);
+        const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+        const char* t_by = t_call ? "caller" : "seat";
+
+        // Full house route_profile attribute marginalization (5 attribute groups -> model probs).
+        const bool is_route_ask =
+            (qe.id == "route_model" || nano_mm::trim_ws(ask) == nano_mm::kRouteAsk);
+        bool profile_route = false;
+        std::vector<double> probs;
+        size_t best_i = 0u;
+        size_t eff_perms = 1u;
+        double perm_js_div = 0.0;
+        double perm_agree_rate = 1.0;
+        bool rev_avg_applied = false;
+        bool fewshot_debias_applied = false;
+        TttSupportBranch ttt_branch;
+        double reported_t = t_eff;
+
+        if (is_route_ask && req_route_path != "direct" && route_profile_.has_full_profile()) {
+          const auto task_kind = nano_mm::RouteProfileSubstrate::parse_task_kind(state_raw);
+          const auto mapped = route_profile_.resolve_route_options(keys, task_kind);
+          std::set<std::string> uniq_eids;
+          for (const auto& [_, eid] : mapped) uniq_eids.insert(eid);
+          if (!mapped.empty() && uniq_eids.size() >= 2u && uniq_eids.size() == mapped.size()) {
+            std::map<std::string, nano_mm::RouteProfileSubstrate::SubSpec> subs;
+            std::string serr;
+            if (!route_profile_.effective_substitutes(
+                    req_route_subs, req_route_variant, subs, serr)) {
+              return error_result(400, serr, "invalid_request_error");
+            }
+            const bool eff_sandwich = nano_mm::should_sandwich_ask(
+                cfg_.sandwich_ask, req_sandwich_ask, state_raw, has_media);
+            std::array<std::vector<double>, 5> gp;
+            for (size_t gi = 0u; gi < 5u; ++gi) {
+              const auto [attr_ask, attr_opts] = nano_mm::route_attr_prompt(gi);
+              ChoiceRawOut g_out;
+              int g_st = 200;
+              std::string g_err;
+              if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                          state_raw, attr_ask, attr_opts, media, loops,
+                                          eff_sandwich, /*capture_last_hidden=*/false,
+                                          /*capture_l37_mean=*/false, http_req.transport_cancelled,
+                                          g_out, g_st, g_err)) {
+                if (g_st == 503) return busy_result();
+                return error_result(g_st, g_err,
+                                    g_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              max_input_tokens = std::max(max_input_tokens, g_out.input_tokens);
+              total_media_tokens = std::max(total_media_tokens, g_out.media_tokens);
+              total_cached_tokens += g_out.cached_tokens;
+              gp[gi] = nano_mm::softmax_f64(g_out.raw_logits);
+            }
+            const auto pm = route_profile_.marginalize_model_probs(
+                gp, &uniq_eids, task_kind, &subs);
+            std::vector<double> logits;
+            logits.reserve(keys.size());
+            for (const auto& k : keys) {
+              double z = -30.0;
+              if (auto mit = mapped.find(k); mit != mapped.end()) {
+                double p_val = 0.0;
+                if (auto pit = pm.find(mit->second); pit != pm.end()) p_val = pit->second;
+                z = std::log(std::max(p_val, 1e-9));
+              }
+              logits.push_back(t_call ? (z / *t_call) : z);
+            }
+            if (!subs.empty()) {
+              const auto pr = nano_mm::softmax_f64(logits);
+              const auto np = route_profile_.apply_pick_substitutes(
+                  pr, keys, mapped, subs, task_kind);
+              if (np != pr) {
+                logits.resize(np.size());
+                for (size_t i = 0u; i < np.size(); ++i) {
+                  logits[i] = std::log(std::max(np[i], 1e-9));
+                }
+              }
+            }
+            reported_t = t_call.value_or(1.0);
+            probs = nano_mm::softmax_f64(logits);
+            for (size_t i = 1u; i < probs.size(); ++i) {
+              if (probs[i] > probs[best_i]) best_i = i;
+            }
+            profile_route = true;
           }
+        }
+
+        if (!profile_route) {
+          std::string eff_state;
+          std::string ferr;
+          if (!nano_mm::apply_structured_facts(state_raw, q.get("facts"), eff_state, ferr)) {
+            return error_result(400, ferr, "invalid_request_error");
+          }
+          const bool legacy_route =
+              is_route_ask && req_route_path != "direct" && route_profile_.loaded() &&
+              !route_profile_.has_full_profile();
+          std::vector<std::pair<std::string, std::string>> pairs;
+          pairs.reserve(keys.size());
+          for (size_t i = 0u; i < keys.size(); ++i) {
+            const std::string label =
+                legacy_route ? route_profile_.resolve_option_legacy(keys[i]) : keys[i];
+            pairs.emplace_back(label, glosses[i]);
+          }
+          std::string eff_ask = ask;
+          nano_mm::FewShotContext fs_split;
+          if (req_w2.fewshot_zs_fuse > 0.0) {
+            fs_split = nano_mm::extract_fewshot_context(eff_state, eff_ask);
+          }
+          (void)nano_mm::hoist_fewshot_examples_v3(eff_state, eff_ask);
+          const bool eff_sandwich = nano_mm::should_sandwich_ask(
+              cfg_.sandwich_ask, req_sandwich_ask, eff_state, has_media);
+          eff_perms = nano_mm::resolve_effective_choice_perms(req_choice_perms, keys.size());
+
+          if (eff_perms <= 1u) {
+            ChoiceRawOut c_out;
+            int c_st = 200;
+            std::string c_err;
+            if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                        eff_state, eff_ask, pairs, media, loops, eff_sandwich,
+                                        /*capture_last_hidden=*/legacy_route,
+                                        /*capture_l37_mean=*/false, http_req.transport_cancelled,
+                                        c_out, c_st, c_err)) {
+              if (c_st == 503) return busy_result();
+              return error_result(c_st, c_err,
+                                  c_st == 499 ? "request_cancelled" : "engine_error");
+            }
+            max_input_tokens = std::max(max_input_tokens, c_out.input_tokens);
+            total_media_tokens = std::max(total_media_tokens, c_out.media_tokens);
+            total_cached_tokens += c_out.cached_tokens;
+
+            auto build_fs_logits = [&](const std::vector<double>& raw_l) {
+              std::vector<double> z_vec(keys.size(), 0.0);
+              for (size_t i = 0u; i < keys.size(); ++i) {
+                double z = raw_l[i] / t_eff;
+                if (legacy_route) {
+                  if (const auto bonus = route_profile_.score_entry_legacy(
+                          route_profile_.resolve_option_legacy(keys[i]), c_out.last_hidden)) {
+                    z += *bonus / t_eff;
+                  }
+                }
+                z_vec[i] = z;
+              }
+              return z_vec;
+            };
+
+            std::vector<double> logits = build_fs_logits(c_out.raw_logits);
+
+            // Optional few-shot prior debiasing (when TTT ZS-fuse is off).
+            std::vector<double> log_p_prior;
+            if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
+                (nano_mm::has_fewshot_markers(eff_state) || nano_mm::has_fewshot_markers(ask))) {
+              std::vector<double> z_prior;
+              int pr_st = 200;
+              std::string pr_err;
+              if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, keeps, ask,
+                                             pairs, loops, eff_sandwich,
+                                             http_req.transport_cancelled, z_prior, pr_st,
+                                             pr_err)) {
+                if (pr_st == 503) return busy_result();
+                return error_result(pr_st, pr_err,
+                                    pr_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              std::vector<double> z_prior_scaled(z_prior.size(), 0.0);
+              for (size_t i = 0u; i < z_prior.size(); ++i) z_prior_scaled[i] = z_prior[i] / t_eff;
+              log_p_prior = nano_mm::log_softmax_f64(z_prior_scaled);
+              for (size_t i = 0u; i < logits.size() && i < log_p_prior.size(); ++i) {
+                logits[i] -= req_w2.fewshot_debias_gamma * log_p_prior[i];
+              }
+              fewshot_debias_applied = true;
+            }
+
+            // Closed-form Ridge TTT + Zero-Shot/Few-Shot Fusion (both branches strictly
+            // mean-centered over valid options A..K before fusing).
+            if (req_w2.fewshot_zs_fuse > 0.0 && fs_split.found) {
+              int ttt_st = 200;
+              std::string ttt_err;
+              if (!eval_fewshot_ttt_branch(
+                      scope, scope_ns, allow_shared_cache, keeps, fs_split, pairs, keys, media,
+                      loops, eff_sandwich, t_eff, req_w2, http_req.transport_cancelled,
+                      ttt_branch, total_cached_tokens, ttt_st, ttt_err)) {
+                if (ttt_st == 503) return busy_result();
+                return error_result(ttt_st, ttt_err,
+                                    ttt_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              if (ttt_branch.applied && ttt_branch.z_branch.size() == logits.size()) {
+                const auto z_fs = nano_mm::center_f64(nano_mm::log_softmax_f64(logits));
+                const auto z_ttt = nano_mm::center_f64(ttt_branch.z_branch);
+                for (size_t i = 0u; i < logits.size(); ++i) {
+                  logits[i] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs[i] +
+                              req_w2.fewshot_zs_fuse * z_ttt[i];
+                }
+              }
+            }
+
+            probs = nano_mm::softmax_f64(logits);
+
+            // Lazy option-order reversal: strictly fire ONLY when margin(z_base) < choice_rev_margin
+            // so median latency stays ONE zero-token forward pass!
+            if (keys.size() >= 2u && req_w2.choice_rev_margin > 0.0 &&
+                nano_mm::top1_top2_gap(probs) < req_w2.choice_rev_margin) {
+              std::vector<std::pair<std::string, std::string>> rev_opts(
+                  pairs.rbegin(), pairs.rend());
+              ChoiceRawOut rev_out;
+              int rev_st = 200;
+              std::string rev_err;
+              if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                          eff_state, eff_ask, rev_opts, media, loops,
+                                          eff_sandwich, /*capture_last_hidden=*/false,
+                                          /*capture_l37_mean=*/false, http_req.transport_cancelled,
+                                          rev_out, rev_st, rev_err)) {
+                if (rev_st == 503) return busy_result();
+                return error_result(rev_st, rev_err,
+                                    rev_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              total_cached_tokens += rev_out.cached_tokens;
+              const size_t k = keys.size();
+              std::vector<double> raw_comb(k, 0.0);
+              for (size_t i = 0u; i < k; ++i) {
+                raw_comb[i] = 0.5 * (c_out.raw_logits[i] + rev_out.raw_logits[k - 1u - i]);
+              }
+              logits = build_fs_logits(raw_comb);
+              if (fewshot_debias_applied) {
+                for (size_t i = 0u; i < logits.size() && i < log_p_prior.size(); ++i) {
+                  logits[i] -= req_w2.fewshot_debias_gamma * log_p_prior[i];
+                }
+              }
+              if (ttt_branch.applied && ttt_branch.z_branch.size() == logits.size()) {
+                const auto z_fs = nano_mm::center_f64(nano_mm::log_softmax_f64(logits));
+                const auto z_ttt = nano_mm::center_f64(ttt_branch.z_branch);
+                for (size_t i = 0u; i < logits.size(); ++i) {
+                  logits[i] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs[i] +
+                              req_w2.fewshot_zs_fuse * z_ttt[i];
+                }
+              }
+              probs = nano_mm::softmax_f64(logits);
+              rev_avg_applied = true;
+            }
+
+            for (size_t i = 1u; i < probs.size(); ++i) {
+              if (probs[i] > probs[best_i]) best_i = i;
+            }
+          } else {
+            // Cyclic option-permutation readout (choice_perms = 0 or 2..10).
+            const auto shifts = nano_mm::build_cyclic_perm_shifts(keys.size(), eff_perms);
+            std::vector<double> log_p_prior;
+            if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
+                (nano_mm::has_fewshot_markers(eff_state) || nano_mm::has_fewshot_markers(ask))) {
+              std::vector<double> z_prior;
+              int pr_st = 200;
+              std::string pr_err;
+              if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, keeps, ask,
+                                             pairs, loops, eff_sandwich,
+                                             http_req.transport_cancelled, z_prior, pr_st,
+                                             pr_err)) {
+                if (pr_st == 503) return busy_result();
+                return error_result(pr_st, pr_err,
+                                    pr_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              std::vector<double> z_prior_scaled(z_prior.size(), 0.0);
+              for (size_t i = 0u; i < z_prior.size(); ++i) z_prior_scaled[i] = z_prior[i] / t_eff;
+              log_p_prior = nano_mm::log_softmax_f64(z_prior_scaled);
+              fewshot_debias_applied = true;
+            }
+            if (req_w2.fewshot_zs_fuse > 0.0 && fs_split.found) {
+              int ttt_st = 200;
+              std::string ttt_err;
+              if (!eval_fewshot_ttt_branch(
+                      scope, scope_ns, allow_shared_cache, keeps, fs_split, pairs, keys, media,
+                      loops, eff_sandwich, t_eff, req_w2, http_req.transport_cancelled,
+                      ttt_branch, total_cached_tokens, ttt_st, ttt_err)) {
+                if (ttt_st == 503) return busy_result();
+                return error_result(ttt_st, ttt_err,
+                                    ttt_st == 499 ? "request_cancelled" : "engine_error");
+              }
+            }
+            std::vector<std::vector<double>> unrot_probs;
+            unrot_probs.reserve(shifts.size());
+            for (size_t p = 0u; p < shifts.size(); ++p) {
+              const auto rot_opts = nano_mm::rotate_options_cyclic(pairs, shifts[p]);
+              ChoiceRawOut p_out;
+              int p_st = 200;
+              std::string p_err;
+              if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                          eff_state, eff_ask, rot_opts, media, loops,
+                                          eff_sandwich, /*capture_last_hidden=*/legacy_route,
+                                          /*capture_l37_mean=*/false, http_req.transport_cancelled,
+                                          p_out, p_st, p_err)) {
+                if (p_st == 503) return busy_result();
+                return error_result(p_st, p_err,
+                                    p_st == 499 ? "request_cancelled" : "engine_error");
+              }
+              max_input_tokens = std::max(max_input_tokens, p_out.input_tokens);
+              total_media_tokens = std::max(total_media_tokens, p_out.media_tokens);
+              total_cached_tokens += p_out.cached_tokens;
+
+              std::vector<double> rot_logits(keys.size(), 0.0);
+              for (size_t j = 0u; j < keys.size(); ++j) {
+                const size_t orig_idx = (j + shifts[p]) % keys.size();
+                double z = p_out.raw_logits[j] / t_eff;
+                if (legacy_route) {
+                  if (const auto bonus = route_profile_.score_entry_legacy(
+                          route_profile_.resolve_option_legacy(keys[orig_idx]),
+                          p_out.last_hidden)) {
+                    z += *bonus / t_eff;
+                  }
+                }
+                if (fewshot_debias_applied && orig_idx < log_p_prior.size()) {
+                  z -= req_w2.fewshot_debias_gamma * log_p_prior[orig_idx];
+                }
+                rot_logits[j] = z;
+              }
+              if (ttt_branch.applied && ttt_branch.z_branch.size() == keys.size()) {
+                const auto z_fs_rot = nano_mm::center_f64(nano_mm::log_softmax_f64(rot_logits));
+                const auto z_ttt = nano_mm::center_f64(ttt_branch.z_branch);
+                for (size_t j = 0u; j < keys.size(); ++j) {
+                  const size_t orig_idx = (j + shifts[p]) % keys.size();
+                  rot_logits[j] = (1.0 - req_w2.fewshot_zs_fuse) * z_fs_rot[j] +
+                                  req_w2.fewshot_zs_fuse * z_ttt[orig_idx];
+                }
+              }
+              unrot_probs.push_back(
+                  nano_mm::unrotate_vector_cyclic(nano_mm::softmax_f64(rot_logits), shifts[p]));
+            }
+            const auto agg = nano_mm::aggregate_perm_probs(unrot_probs);
+            probs = agg.mean_probs;
+            best_i = agg.best_idx;
+            perm_js_div = agg.perm_js_div;
+            perm_agree_rate = agg.perm_agree_rate;
+          }
+        }
+
+        const double best_p = std::max(probs[best_i], 0.0);
+        const double sure = nano_mm::competing_log_odds(probs);
+        std::string dist_json = "{";
+        for (size_t i = 0u; i < keys.size(); ++i) {
+          if (i > 0u) dist_json.push_back(',');
+          dist_json += nano_mm::json_quote(keys[i]) + ":" + nano_mm::json_double(probs[i]);
+        }
+        dist_json.push_back('}');
+        answers_json += nano_mm::json_quote(qe.id) + ":{\"type\":\"choice\",\"choice\":" +
+                        nano_mm::json_quote(keys[best_i]) + ",\"p\":" + dist_json +
+                        ",\"probabilities\":" + dist_json +
+                        ",\"confidence\":" + nano_mm::json_double(best_p) +
+                        ",\"sure\":" + nano_mm::json_double(sure);
+        if (eff_perms > 1u) {
+          answers_json += ",\"perm_js_div\":" + nano_mm::json_double(perm_js_div) +
+                          ",\"perm_agree_rate\":" + nano_mm::json_double(perm_agree_rate) +
+                          ",\"choice_perms\":" + std::to_string(eff_perms);
+        }
+        if (rev_avg_applied) {
+          answers_json += ",\"choice_rev_applied\":true";
+        }
+        if (fewshot_debias_applied) {
+          answers_json += ",\"fewshot_debias_applied\":true";
+        }
+        if (ttt_branch.applied) {
+          answers_json += ",\"fewshot_zs_fuse_applied\":true";
+          if (ttt_branch.support_n >= 2u) {
+            answers_json += ",\"fewshot_ttt_support_n\":" + std::to_string(ttt_branch.support_n);
+          }
+          if (ttt_branch.ridge_applied) {
+            answers_json += ",\"fewshot_ttt_ridge_applied\":true";
+            answers_json += ",\"fewshot_ttt_ridge_tap\":" +
+                            nano_mm::json_quote(ttt_branch.ridge_used_l37 ? "l37" : "h51");
+          }
+        }
+        if (profile_route) {
+          answers_json += ",\"profile_route\":true,\"profile_attr\":true";
+        }
+        if (q_abstain) {
+          answers_json += ",\"abstain\":" +
+                          std::string(best_p < *q_abstain ? "true" : "false");
+        }
+        answers_json += ",\"temperature\":" + nano_mm::json_double(nano_mm::round6(reported_t)) +
+                        ",\"temperature_by\":" + nano_mm::json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; dory2 zero-token readout, %d pass(es)", best_p, loops);
+          answers_json += ",\"why\":" + nano_mm::json_quote(wbuf);
+        }
+        answers_json.push_back('}');
+      } else if (qtype == "score" || qtype == "urgency") {
+        const bool is_urg = nano_mm::is_urgency_question(qtype, ask, q, triggers_);
+        std::vector<std::string> levels;
+        if (crit && crit->as_array() && !crit->as_array()->empty()) {
+          for (const auto& v : *crit->as_array()) levels.push_back(nano_mm::json_value_to_str(v));
         } else if (crit && crit->as_object() && !crit->as_object()->empty()) {
           const auto& cobj = *crit->as_object();
           std::vector<std::string> ckeys = crit->ordered_keys();
@@ -4204,153 +5643,158 @@ class Dory2MmServer {
           }
           for (const auto& k : ckeys) {
             const auto& v = cobj.at(k);
-            const std::string desc = v.is_null() ? k : nano_mm::json_value_to_str(v);
-            levels.push_back(desc);
-            opts.emplace_back(k, desc);
+            levels.push_back(v.is_null() ? k : nano_mm::json_value_to_str(v));
           }
         } else {
-          for (auto lv : nano_mm::kLevels5) {
-            levels.emplace_back(lv);
-            opts.emplace_back(std::string(lv), std::string(lv));
+          for (auto lv : nano_mm::kLevels5) levels.emplace_back(lv);
+        }
+
+        std::vector<double> probs;
+        double reported_t = 1.0;
+        const char* t_by = "seat";
+
+        if (is_urg) {
+          std::string premise;
+          std::string ferr;
+          if (!nano_mm::apply_structured_facts(state_raw, q.get("facts"), premise, ferr)) {
+            return error_result(400, ferr, "invalid_request_error");
           }
-        }
-        n_rungs = levels.size();
-        if (qtype == "urgency" && opts.size() > 5u) {
-          opts.resize(5u);
-        }
-      } else if (qtype == "noul" || qtype == "ns") {
-        opts = {{"yes", "Yes"}, {"no", "No"}};
-      } else {
-        answers_json += nano_mm::json_quote(qe.id) +
-                        ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
-                        "\"why\":" + nano_mm::json_quote("unsupported kind '" + qtype + "'") + "}";
-        continue;
-      }
+          std::optional<double> t_call;
+          std::string terr;
+          if (!resolve_caller_temp(q, "urgency", t_call, terr)) {
+            return error_result(400, terr, "invalid_request_error");
+          }
+          const double t_seat = std::max(default_temps_.for_organ("urgency"), 1e-3);
+          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+          t_by = t_call ? "caller" : "seat";
 
-      if (opts.size() > 26u) {
-        return error_result(400, "decision options exceed limit of 26", "invalid_request_error");
-      }
+          const bool crit_non_empty =
+              (crit && crit->as_array() && !crit->as_array()->empty()) ||
+              (crit && crit->as_object() && !crit->as_object()->empty());
+          const size_t n_rungs = crit_non_empty ? levels.size() : 5u;
+          if (n_rungs > 64u) {
+            return error_result(400, "urgency criteria count exceeds maximum of 64 rungs",
+                                "invalid_request_error");
+          }
+          const std::string ask_eff =
+              nano_mm::trim_ws(ask).empty() ? std::string("How urgent is this?") : ask;
+          std::vector<std::pair<std::string, std::string>> urg_opts;
+          urg_opts.reserve(5u);
+          for (size_t i = 0u; i < 5u; ++i) {
+            urg_opts.emplace_back(std::string(nano_mm::kUrgencyDefault[i]),
+                                  std::string(nano_mm::kUrgencyDescs[i]));
+          }
+          const bool eff_sandwich = nano_mm::should_sandwich_ask(
+              cfg_.sandwich_ask, req_sandwich_ask, premise, has_media);
+          ChoiceRawOut u_out;
+          int u_st = 200;
+          std::string u_err;
+          if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                      premise, ask_eff, urg_opts, media, loops, eff_sandwich,
+                                      /*capture_last_hidden=*/false, /*capture_l37_mean=*/false,
+                                      http_req.transport_cancelled, u_out, u_st, u_err)) {
+            if (u_st == 503) return busy_result();
+            return error_result(u_st, u_err,
+                                u_st == 499 ? "request_cancelled" : "engine_error");
+          }
+          max_input_tokens = std::max(max_input_tokens, u_out.input_tokens);
+          total_media_tokens = std::max(total_media_tokens, u_out.media_tokens);
+          total_cached_tokens += u_out.cached_tokens;
 
-      std::string eff_state = state_raw;
-      std::string eff_ask = ask;
-      if (qtype == "choice") {
-        (void)nano_mm::NanoMmServer::hoist_fewshot_examples_to_prefix(eff_state, eff_ask);
-      }
+          const auto bias = nano_mm::urgency_substrate_logit_bias(premise, ask, triggers_);
+          std::vector<double> logits(5u, 0.0);
+          for (size_t i = 0u; i < 5u; ++i) {
+            logits[i] = u_out.raw_logits[i] / t_eff + bias[i];
+          }
+          probs = nano_mm::fold_to_ladder(nano_mm::softmax_f64(logits), n_rungs);
+        } else {
+          std::optional<double> t_call;
+          std::string terr;
+          if (!resolve_caller_temp(q, "score", t_call, terr)) {
+            return error_result(400, terr, "invalid_request_error");
+          }
+          const double t_seat = std::max(default_temps_.for_organ("score"), 1e-3);
+          const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+          reported_t = t_eff;
+          t_by = t_call ? "caller" : "seat";
 
-      const TrackedPrompt prompt_tp =
-          build_dory2_decision_prompt(eff_state, eff_ask, opts, media.prompt_markers);
-      kps::keel::dory2::MultimodalSequence seq;
-      std::vector<kps::keel::dory2::MediaInsertionItem> items;
-      int prep_st = 200;
-      std::string prep_err;
-      if (!encode_and_build_sequence(
-              prompt_tp, media, keeps, seq, items, prep_st, prep_err)) {
-        return error_result(prep_st, prep_err, "invalid_request_error");
-      }
-      max_input_tokens = std::max(max_input_tokens, static_cast<uint32_t>(seq.token_ids.size()));
-      uint32_t q_media_toks = 0u;
-      for (const auto& sp : seq.media_spans) q_media_toks += sp.soft_len;
-      total_media_tokens = std::max(total_media_tokens, q_media_toks);
+          std::vector<std::pair<std::string, std::string>> pairs;
+          if (crit && crit->as_object() && !crit->as_object()->empty()) {
+            const auto& cobj = *crit->as_object();
+            std::vector<std::string> ckeys = crit->ordered_keys();
+            if (ckeys.empty()) {
+              for (const auto& [k, _] : cobj) ckeys.push_back(k);
+              std::sort(ckeys.begin(), ckeys.end());
+            }
+            for (const auto& k : ckeys) {
+              const auto& v = cobj.at(k);
+              pairs.emplace_back(k, v.is_null() ? k : nano_mm::json_value_to_str(v));
+            }
+          } else {
+            for (const auto& r : levels) pairs.emplace_back(r, r);
+          }
+          if (pairs.size() > 26u) {
+            return error_result(400, "decision options exceed limit of 26",
+                                "invalid_request_error");
+          }
+          const std::string ask_eff =
+              nano_mm::trim_ws(ask).empty() ? std::string("Choose the best matching rating.") : ask;
+          const bool eff_sandwich = nano_mm::should_sandwich_ask(
+              cfg_.sandwich_ask, req_sandwich_ask, state_raw, has_media);
+          ChoiceRawOut s_out;
+          int s_st = 200;
+          std::string s_err;
+          if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                      state_raw, ask_eff, pairs, media, loops, eff_sandwich,
+                                      /*capture_last_hidden=*/false, /*capture_l37_mean=*/false,
+                                      http_req.transport_cancelled, s_out, s_st, s_err)) {
+            if (s_st == 503) return busy_result();
+            return error_result(s_st, s_err,
+                                s_st == 499 ? "request_cancelled" : "engine_error");
+          }
+          max_input_tokens = std::max(max_input_tokens, s_out.input_tokens);
+          total_media_tokens = std::max(total_media_tokens, s_out.media_tokens);
+          total_cached_tokens += s_out.cached_tokens;
 
-      const std::vector<int32_t> opt_ids = resolve_decision_letter_tokens(opts.size());
-      int32_t slot = -1;
-      std::optional<SlotLease> lease;
-      std::vector<float> logits;
-      kps::keel::dory2::DoryTelemetryResult tel{};
-      uint32_t cached_toks = 0u;
-      int exec_st = 200;
-      std::string exec_err;
-      if (!execute_prefill_with_cache(
-              scope, scope_ns, allow_shared_cache, std::nullopt, std::nullopt, {}, {},
-              seq, items, loops, opt_ids, false,
-              /*want_logits=*/!Engine::kSupportsLoopTelemetry, /*want_tel=*/true,
-              http_req.transport_cancelled, slot, lease, logits, tel, cached_toks,
-              exec_st, exec_err)) {
-        if (exec_st == 503) return busy_result();
-        return error_result(exec_st, exec_err,
-                            exec_st == 499 ? "request_cancelled" : "engine_error");
-      }
-      total_cached_tokens += cached_toks;
-      if (!allow_shared_cache) {
-        std::lock_guard<std::mutex> elk(engine_mu_);
-        std::string rerr;
-        (void)engine_.reset_slot(slot, rerr);
-        (void)engine_.erase_slot_snapshots(slot);
-        const uint64_t new_ep = prefix_cache_.on_slot_reset(static_cast<uint32_t>(slot));
-        std::lock_guard<std::mutex> slk(slot_mu_);
-        auto& sb = slot_states_[static_cast<size_t>(slot)];
-        sb.slot_epoch = new_ep;
-        sb.seq_len = 0;
-        sb.sealed_len = 0;
-        sb.active_snapshot_id.clear();
-        sb.has_last_tel = false;
-        sb.last_logits.clear();
-        (void)erase_slot_snapshots_unlocked(slot);
-      }
-      lease.reset();
-
-      std::vector<double> scaled_logits(opts.size(), 0.0);
-      for (size_t i = 0; i < opts.size(); ++i) {
-        const float z = (i < tel.z4_options.size()) ? tel.z4_options[i] : 0.0f;
-        scaled_logits[i] = static_cast<double>(z) / temp;
-      }
-      std::vector<double> probs = nano_mm::softmax_f64(scaled_logits);
-
-      if (qtype == "choice") {
-        size_t best_i = 0;
-        for (size_t i = 1; i < probs.size(); ++i) {
-          if (probs[i] > probs[best_i]) best_i = i;
+          std::vector<double> logits(pairs.size(), 0.0);
+          for (size_t i = 0u; i < pairs.size(); ++i) logits[i] = s_out.raw_logits[i] / t_eff;
+          if (score_trim_tilt_) {
+            nano_mm::apply_score_trim_tilt(logits, *score_trim_tilt_);
+          }
+          probs = nano_mm::softmax_f64(logits);
         }
-        const double best_p = std::max(probs[best_i], 0.0);
-        const double sure = nano_mm::competing_log_odds(probs);
-        std::string dist_json = "{";
-        for (size_t i = 0; i < keys.size(); ++i) {
-          if (i > 0) dist_json.push_back(',');
-          dist_json += nano_mm::json_quote(keys[i]) + ":" + nano_mm::json_double(probs[i]);
-        }
-        dist_json.push_back('}');
-        answers_json += nano_mm::json_quote(qe.id) + ":{\"type\":\"choice\",\"choice\":" +
-                        nano_mm::json_quote(keys[best_i]) + ",\"p\":" + dist_json +
-                        ",\"probabilities\":" + dist_json +
-                        ",\"confidence\":" + nano_mm::json_double(best_p) +
-                        ",\"sure\":" + nano_mm::json_double(sure);
-        if (q_abstain) {
-          answers_json += ",\"abstain\":" +
-                          std::string(best_p < *q_abstain ? "true" : "false");
-        }
-        answers_json += ",\"temperature\":" + nano_mm::json_double(nano_mm::round6(temp));
-        if (want_why) {
-          answers_json += ",\"why\":\"dory2 option logprobs\"";
-        }
-        answers_json.push_back('}');
-      } else if (qtype == "score" || qtype == "urgency") {
-        if (qtype == "urgency") probs = nano_mm::fold_to_ladder(probs, n_rungs);
-        size_t best_bin = 0;
+
+        size_t best_bin = 0u;
         double expected = 0.0;
         double sum_p = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
+        for (size_t i = 0u; i < probs.size(); ++i) {
           if (probs[i] > probs[best_bin]) best_bin = i;
           expected += static_cast<double>(i) * probs[i];
           sum_p += probs[i];
         }
+        const size_t n_head = probs.size();
+        const size_t n_leg = std::max<size_t>(1u, levels.size());
+        const double jev = expected * static_cast<double>(n_leg - 1u) /
+                           static_cast<double>(std::max<size_t>(1u, n_head > 0u ? n_head - 1u : 0u));
         const double best_p = probs.empty() ? 0.0 : std::max(probs[best_bin], 0.0);
         const double sure = nano_mm::competing_log_odds(probs);
         answers_json += nano_mm::json_quote(qe.id) + ":{\"type\":" + nano_mm::json_quote(qtype) +
                         ",\"bin\":" + std::to_string(best_bin) +
-                        ",\"score\":" + nano_mm::json_double(expected) + ",\"p\":[";
-        for (size_t i = 0; i < probs.size(); ++i) {
-          if (i > 0) answers_json.push_back(',');
+                        ",\"score\":" + nano_mm::json_double(jev) + ",\"p\":[";
+        for (size_t i = 0u; i < probs.size(); ++i) {
+          if (i > 0u) answers_json.push_back(',');
           answers_json += nano_mm::json_double(probs[i]);
         }
         answers_json += "],\"probabilities\":{";
-        for (size_t i = 0; i < probs.size(); ++i) {
-          if (i > 0) answers_json.push_back(',');
+        for (size_t i = 0u; i < probs.size(); ++i) {
+          if (i > 0u) answers_json.push_back(',');
           answers_json += nano_mm::json_quote(std::to_string(i)) + ":" +
                           nano_mm::json_double(probs[i]);
         }
         answers_json += "},\"legend\":{";
-        for (size_t i = 0; i < probs.size(); ++i) {
-          if (i > 0) answers_json.push_back(',');
+        for (size_t i = 0u; i < probs.size(); ++i) {
+          if (i > 0u) answers_json.push_back(',');
           const std::string lbl =
               (i < levels.size()) ? levels[i] : ("bin" + std::to_string(i));
           answers_json += nano_mm::json_quote(std::to_string(i)) + ":" +
@@ -4358,15 +5802,57 @@ class Dory2MmServer {
         }
         answers_json += "},\"sum_p\":" + nano_mm::json_double(nano_mm::round6(sum_p)) +
                         ",\"confidence\":" + nano_mm::json_double(best_p) +
-                        ",\"sure\":" + nano_mm::json_double(sure);
+                        ",\"sure\":" + nano_mm::json_double(sure) +
+                        ",\"shape\":\"legacy\"";
         if (q_abstain) {
           answers_json += ",\"abstain\":" +
                           std::string(best_p < *q_abstain ? "true" : "false");
         }
-        answers_json += ",\"temperature\":" + nano_mm::json_double(nano_mm::round6(temp));
-        if (want_why) answers_json += ",\"why\":\"dory2 option logprobs\"";
+        answers_json += ",\"temperature\":" + nano_mm::json_double(nano_mm::round6(reported_t)) +
+                        ",\"temperature_by\":" + nano_mm::json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; dory2 zero-token readout, %d pass(es)", best_p, loops);
+          answers_json += ",\"why\":" + nano_mm::json_quote(wbuf);
+        }
         answers_json.push_back('}');
-      } else {
+      } else if (qtype == "noul" || qtype == "ns") {
+        std::optional<double> t_call;
+        std::string terr;
+        if (!resolve_caller_temp(q, qtype, t_call, terr)) {
+          return error_result(400, terr, "invalid_request_error");
+        }
+        const double t_seat = std::max(default_temps_.for_organ(qtype), 1e-3);
+        const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+        const char* t_by = t_call ? "caller" : "seat";
+
+        const std::string ask_eff =
+            nano_mm::trim_ws(ask).empty() ? std::string("(empty)") : nano_mm::trim_ws(ask);
+        const auto [yes_desc, no_desc] = nano_mm::noul_choice_lm_rubrics(crit);
+        const std::vector<std::pair<std::string, std::string>> opts = {
+            {"yes", yes_desc.empty() ? "Yes" : ("Yes — " + yes_desc)},
+            {"no", no_desc.empty() ? "No" : ("No — " + no_desc)},
+        };
+        const bool eff_sandwich = nano_mm::should_sandwich_ask(
+            cfg_.sandwich_ask, req_sandwich_ask, state_raw, has_media);
+        ChoiceRawOut n_out;
+        int n_st = 200;
+        std::string n_err;
+        if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                    state_raw, ask_eff, opts, media, loops, eff_sandwich,
+                                    /*capture_last_hidden=*/false, /*capture_l37_mean=*/false,
+                                    http_req.transport_cancelled, n_out, n_st, n_err)) {
+          if (n_st == 503) return busy_result();
+          return error_result(n_st, n_err,
+                              n_st == 499 ? "request_cancelled" : "engine_error");
+        }
+        max_input_tokens = std::max(max_input_tokens, n_out.input_tokens);
+        total_media_tokens = std::max(total_media_tokens, n_out.media_tokens);
+        total_cached_tokens += n_out.cached_tokens;
+
+        const auto probs =
+            nano_mm::softmax_f64({n_out.raw_logits[0] / t_eff, n_out.raw_logits[1] / t_eff});
         const double pyes = probs[0];
         const double pno = probs[1];
         const double conf = std::max(pyes, pno);
@@ -4376,14 +5862,25 @@ class Dory2MmServer {
                         ",\"p\":[" + nano_mm::json_double(pno) + "," +
                         nano_mm::json_double(pyes) + "]" +
                         ",\"confidence\":" + nano_mm::json_double(conf) +
-                        ",\"sure\":" + nano_mm::json_double(sure);
+                        ",\"sure\":" + nano_mm::json_double(sure) +
+                        ",\"shape\":\"legacy\"";
         if (q_abstain) {
           answers_json += ",\"abstain\":" +
                           std::string(conf < *q_abstain ? "true" : "false");
         }
-        answers_json += ",\"temperature\":" + nano_mm::json_double(nano_mm::round6(temp));
-        if (want_why) answers_json += ",\"why\":\"dory2 option logprobs\"";
+        answers_json += ",\"temperature\":" + nano_mm::json_double(nano_mm::round6(t_eff)) +
+                        ",\"temperature_by\":" + nano_mm::json_quote(t_by);
+        if (want_why) {
+          char wbuf[128];
+          std::snprintf(wbuf, sizeof(wbuf),
+                        "confidence %.2f; dory2 zero-token readout, %d pass(es)", conf, loops);
+          answers_json += ",\"why\":" + nano_mm::json_quote(wbuf);
+        }
         answers_json.push_back('}');
+      } else {
+        answers_json += nano_mm::json_quote(qe.id) +
+                        ":{\"type\":\"unrouted\",\"confidence\":0.0,\"sure\":0.0,"
+                        "\"why\":" + nano_mm::json_quote("unsupported kind '" + qtype + "'") + "}";
       }
     }
     answers_json.push_back('}');
@@ -4395,9 +5892,17 @@ class Dory2MmServer {
                        ",\"usage\":{\"input_tokens\":" + std::to_string(max_input_tokens) +
                        ",\"media_tokens\":" + std::to_string(total_media_tokens) +
                        ",\"output_tokens\":0" +
+                       ",\"thought_tokens\":0" +
                        ",\"cached_tokens\":" + std::to_string(total_cached_tokens) +
                        ",\"loop_passes\":" + std::to_string(loops) +
-                       ",\"latency_ms\":" + nano_mm::json_double(ms) + "}}";
+                       ",\"latency_ms\":" + nano_mm::json_double(ms) + "}";
+    if (is_advise) {
+      const auto jf = triggers_.extract_journal_facts(state_raw);
+      if (jf.has_signals()) {
+        resp += ",\"journal_facts\":" + jf.to_json();
+      }
+    }
+    resp.push_back('}');
 
     ChatPathResult r;
     r.http_status = 200;
@@ -4414,6 +5919,25 @@ class Dory2MmServer {
   bool reclaiming_{false};
   bool initialized_{false};
   mutable std::atomic<uint64_t> ephemeral_scope_seq_{0};
+
+  // Pre-serve house substrates.
+  nano_mm::DefaultTemps default_temps_;
+  nano_mm::TriggerSubstrate triggers_;
+  nano_mm::RouteProfileSubstrate route_profile_;
+  std::optional<double> score_trim_tilt_;
+
+  // Bounded LRU caches for few-shot prior debias & zero-shot TTT support entries.
+  mutable std::mutex prior_cache_mu_;
+  using PriorLruList = std::list<std::pair<std::string, std::vector<double>>>;
+  PriorLruList prior_lru_list_;
+  std::unordered_map<std::string, PriorLruList::iterator> prior_lru_map_;
+
+  mutable std::mutex support_cache_mu_;
+  using SupportLruList = std::list<std::pair<std::string, SupportCacheEntry>>;
+  SupportLruList support_lru_list_;
+  std::unordered_map<std::string, typename SupportLruList::iterator> support_lru_map_;
+  std::atomic<uint64_t> support_cache_hits_{0u};
+  std::atomic<uint64_t> support_cache_misses_{0u};
 
   Engine engine_;
   kps::keel::dory2::Dory2MmEncoder encoder_;

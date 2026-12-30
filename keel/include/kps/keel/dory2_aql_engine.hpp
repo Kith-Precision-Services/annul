@@ -297,6 +297,7 @@ class Dory2AqlEngine {
       rt_->free_buffer(d_gram_blk128_);
       rt_->free_buffer(d_s3_last_);
       rt_->free_buffer(d_s4_last_);
+      rt_->free_buffer(d_last_hidden_);
       rt_->free_buffer(d_z3_hidden_);
       rt_->free_buffer(d_z3_gdp_s_);
       rt_->free_buffer(d_z3_gdp_conv_);
@@ -569,7 +570,8 @@ class Dory2AqlEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* hessians = nullptr,
-      bool linear_depth_weighting = false) {
+      bool linear_depth_weighting = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     if (!loaded_) {
       err = "dory2-aql: engine not loaded";
       return false;
@@ -604,6 +606,20 @@ class Dory2AqlEngine {
 
     const bool want_tel = (out_telemetry != nullptr);
     const bool want_z3 = want_tel && compute_z3_full && (loops >= 2) && (n_opts > 0u);
+    const bool want_last_hidden = want_tel && hidden_capture.capture_last_hidden;
+    const bool want_l37_mean = want_tel && hidden_capture.capture_l37_mean;
+    const size_t l37_start =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? hidden_capture.l37_pool_start
+            : 0u;
+    const size_t l37_end =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? std::min(hidden_capture.l37_pool_end, tokens.size())
+            : tokens.size();
+    std::vector<double> l37_sum(want_l37_mean ? 3072u : 0u, 0.0);
+    size_t l37_count = 0u;
     const int32_t total = static_cast<int32_t>(tokens.size());
     size_t span_idx = 0u;
 
@@ -648,11 +664,32 @@ class Dory2AqlEngine {
       // 2. Run 52-layer ELR forward on GPU for `chunk` tokens starting at `sl.pos`.
       const bool capture_s3_s4 = is_last_chunk && want_tel && (loops >= 2);
       const bool do_z3_probe = is_last_chunk && want_z3;
+      uint32_t l37_local_start = 0u;
+      uint32_t l37_local_count = 0u;
+      if (want_l37_mean) {
+        const size_t c_lo = static_cast<size_t>(off);
+        const size_t c_hi = c_lo + static_cast<size_t>(chunk);
+        const size_t ov_lo = std::max(c_lo, l37_start);
+        const size_t ov_hi = std::min(c_hi, l37_end);
+        if (ov_hi > ov_lo) {
+          l37_local_start = static_cast<uint32_t>(ov_lo - c_lo);
+          l37_local_count = static_cast<uint32_t>(ov_hi - ov_lo);
+        }
+      }
       if (!run_chunk_gpu(sl, chunk, sl.pos, loops, capture_s3_s4, do_z3_probe, n_opts,
-                         hessians, linear_depth_weighting, err)) {
+                         hessians, linear_depth_weighting, err, l37_local_start,
+                         l37_local_count)) {
         return false;
       }
       sl.pos += chunk;
+
+      if (is_last_chunk && want_last_hidden) {
+        const uint64_t h_va = d_hidden_.va + static_cast<size_t>(chunk - 1) * 3072u * sizeof(float);
+        if (!enqueue_kernel(k_copy_f32_, (3072u + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            h_va, d_last_hidden_.va, 3072u)) {
+          return false;
+        }
+      }
 
       // 3. LM Head projections.
       if (out_all_logits != nullptr) {
@@ -699,6 +736,17 @@ class Dory2AqlEngine {
           }
         }
         if (!flush_burst(true, err)) return false;
+      }
+
+      if (l37_local_count > 0u) {
+        const auto* h37 = reinterpret_cast<const float*>(d_emb_stage_.cpu_ptr);
+        for (uint32_t r = 0u; r < l37_local_count; ++r) {
+          const float* row = h37 + static_cast<size_t>(r) * 3072u;
+          for (size_t d = 0u; d < 3072u; ++d) {
+            l37_sum[d] += static_cast<double>(row[d]);
+          }
+        }
+        l37_count += l37_local_count;
       }
     }
 
@@ -764,6 +812,17 @@ class Dory2AqlEngine {
           }
         }
       }
+      if (want_last_hidden) {
+        tel.last_hidden.resize(3072u);
+        std::memcpy(tel.last_hidden.data(), d_last_hidden_.cpu_ptr, 3072u * sizeof(float));
+      }
+      if (want_l37_mean && l37_count > 0u) {
+        tel.l37_mean_hidden.resize(3072u);
+        const double inv_n = 1.0 / static_cast<double>(l37_count);
+        for (size_t d = 0u; d < 3072u; ++d) {
+          tel.l37_mean_hidden[d] = static_cast<float>(l37_sum[d] * inv_n);
+        }
+      }
       *out_telemetry = std::move(tel);
     }
 
@@ -781,11 +840,12 @@ class Dory2AqlEngine {
       std::string& err,
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* hessians = nullptr,
-      bool linear_depth_weighting = false) {
+      bool linear_depth_weighting = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     return forward_sequence_with_telemetry(
         slot, tokens, {}, loops, option_token_ids, compute_z3_full,
         out_last_logits, out_telemetry, err, out_all_logits, hessians,
-        linear_depth_weighting);
+        linear_depth_weighting, hidden_capture);
   }
 
   // Standard forward_tokens matching Dory2CudaEngine signature.
@@ -1962,6 +2022,7 @@ class Dory2AqlEngine {
            alloc_host_s((12288u / 128u) * 128u * 128u * 4u, d_gram_blk128_) &&
            alloc_host_s(3072u * 4u, d_s3_last_) &&
            alloc_host_s(3072u * 4u, d_s4_last_) &&
+           alloc_host_s(3072u * 4u, d_last_hidden_) &&
            alloc_gpu_s(3072u * 4u, d_z3_hidden_) &&
            alloc_gpu_s(z3_gdp_s_bytes, d_z3_gdp_s_) &&
            alloc_gpu_s(z3_gdp_c_bytes, d_z3_gdp_conv_) &&
@@ -2362,7 +2423,9 @@ class Dory2AqlEngine {
       uint32_t n_opts,
       std::map<std::string, HessianSpace>* hessians,
       bool linear_depth_weighting,
-      std::string& err) {
+      std::string& err,
+      uint32_t l37_local_start = 0u,
+      uint32_t l37_local_count = 0u) {
     const uint32_t T = static_cast<uint32_t>(chunk);
     const uint32_t u_pos = static_cast<uint32_t>(pos);
     const uint32_t D = 3072u;
@@ -2432,6 +2495,16 @@ class Dory2AqlEngine {
                             d_state_.va + last_row_off, d_s4_last_.va, D)) {
           return false;
         }
+      }
+    }
+
+    // Optional post-K L37 recurrent exit capture into idle d_emb_stage_ (0 extra VRAM).
+    if (l37_local_count > 0u) {
+      const uint64_t l37_src = d_state_.va + static_cast<size_t>(l37_local_start) * D * sizeof(float);
+      const uint32_t l37_n = l37_local_count * D;
+      if (!enqueue_kernel(k_copy_f32_, (l37_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          l37_src, d_emb_stage_.va, l37_n)) {
+        return false;
       }
     }
 
@@ -2690,6 +2763,7 @@ class Dory2AqlEngine {
   catalyst::KfdBuffer d_gram_blk128_{};
   catalyst::KfdBuffer d_s3_last_{};
   catalyst::KfdBuffer d_s4_last_{};
+  catalyst::KfdBuffer d_last_hidden_{};
   catalyst::KfdBuffer d_z3_hidden_{};
   catalyst::KfdBuffer d_z3_gdp_s_{};
   catalyst::KfdBuffer d_z3_gdp_conv_{};
