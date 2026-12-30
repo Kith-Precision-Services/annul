@@ -755,6 +755,7 @@ class Dory2AqlEngine {
     }
     auto& sl = slots_[slot];
     sl.pos = 0;
+    std::erase_if(snapshots_, [slot](const auto& kv) { return kv.second.slot == slot; });
     const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
     const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
     if (!enqueue_kernel(k_zero_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -816,11 +817,22 @@ class Dory2AqlEngine {
       err = "dory2-aql: unknown snapshot_id: " + snapshot_id;
       return false;
     }
+    const auto& snap = it->second;
+    auto& sl = slots_[slot];
+    if (snap.slot != slot) {
+      err = "dory2-aql: snapshot '" + snapshot_id + "' belongs to slot " +
+            std::to_string(snap.slot) + ", cannot rewind slot " + std::to_string(slot);
+      return false;
+    }
+    if (sl.pos < snap.pos) {
+      err = "dory2-aql: slot " + std::to_string(slot) + " pos (" + std::to_string(sl.pos) +
+            ") is behind snapshot '" + snapshot_id + "' pos (" + std::to_string(snap.pos) +
+            "); KV prefix no longer matches";
+      return false;
+    }
     if (!ensure_snapshot_stage(err)) return false;
     if (!flush_burst(true, err)) return false;
 
-    const auto& snap = it->second;
-    auto& sl = slots_[slot];
     const uint32_t n_s = static_cast<uint32_t>(snap.gdp_s.size());
     const uint32_t n_c = static_cast<uint32_t>(snap.gdp_conv.size());
     std::memcpy(d_snap_gdp_s_stage_.cpu_ptr, snap.gdp_s.data(), static_cast<size_t>(n_s) * sizeof(float));

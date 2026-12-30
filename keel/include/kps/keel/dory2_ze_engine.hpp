@@ -818,6 +818,7 @@ class Dory2ZeEngine {
     }
     auto& sl = slots_[slot];
     sl.pos = 0;
+    std::erase_if(snapshots_, [slot](const auto& kv) { return kv.second.slot == slot; });
     const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
     const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
     if (!enqueue_kernel(k_zero_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -876,11 +877,22 @@ class Dory2ZeEngine {
       err = "dory2-ze: unknown snapshot_id: " + snapshot_id;
       return false;
     }
+    const auto& snap = it->second;
+    auto& sl = slots_[slot];
+    if (snap.slot != slot) {
+      err = "dory2-ze: snapshot '" + snapshot_id + "' belongs to slot " +
+            std::to_string(snap.slot) + ", cannot rewind slot " + std::to_string(slot);
+      return false;
+    }
+    if (sl.pos < snap.pos) {
+      err = "dory2-ze: slot " + std::to_string(slot) + " pos (" + std::to_string(sl.pos) +
+            ") is behind snapshot '" + snapshot_id + "' pos (" + std::to_string(snap.pos) +
+            "); KV prefix no longer matches";
+      return false;
+    }
     if (!ensure_snapshot_stage(err)) return false;
     if (!flush_burst(true, err)) return false;
 
-    const auto& snap = it->second;
-    auto& sl = slots_[slot];
     const size_t n_s = snap.gdp_s.size();
     const size_t n_c = snap.gdp_conv.size();
     std::memcpy(d_snap_gdp_s_stage_.ptr, snap.gdp_s.data(), n_s * sizeof(float));
@@ -1055,8 +1067,7 @@ class Dory2ZeEngine {
         tel.cos_s3_s4 = 1.0;
       }
 
-      const bool fast_opt_gather =
-          (lm_head_.kind == MatrixKind::BF16 || lm_head_.kind == MatrixKind::Q8_0);
+      const bool fast_opt_gather = can_fast_gather_options();
       if (n_opts > 0u) {
         tel.z4_options.resize(n_opts);
         if (out_last_logits != nullptr) {
@@ -2508,6 +2519,11 @@ class Dory2ZeEngine {
            a.fitq2_suh_host == b.fitq2_suh_host;
   }
 
+  [[nodiscard]] bool can_fast_gather_options() const noexcept {
+    return (lm_head_.kind == MatrixKind::BF16 || lm_head_.kind == MatrixKind::Q8_0) &&
+           lm_head_.helix_rank == 0u;
+  }
+
   [[nodiscard]] bool launch_option_logits(
       uint64_t h_va,
       uint32_t n_opts,
@@ -2518,7 +2534,7 @@ class Dory2ZeEngine {
       std::string& err) {
     const uint32_t cols = 3072u;
     const uint32_t vocab = static_cast<uint32_t>(cfg_.vocab_size);
-    if (lm_head_.kind == MatrixKind::BF16) {
+    if (can_fast_gather_options() && lm_head_.kind == MatrixKind::BF16) {
       if (!enqueue_kernel(
               k_lm_head_gather_bf16_, (n_opts + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
               ZePtr{lm_head_.data.va()}, ZePtr{d_opt_ids_dev_.va()}, ZePtr{h_va},
@@ -2529,7 +2545,7 @@ class Dory2ZeEngine {
           out_opt_stage_ptr, reinterpret_cast<const void*>(static_cast<uintptr_t>(out_opt_dev_va)),
           static_cast<size_t>(n_opts) * sizeof(float), err);
     }
-    if (lm_head_.kind == MatrixKind::Q8_0) {
+    if (can_fast_gather_options() && lm_head_.kind == MatrixKind::Q8_0) {
       if (!enqueue_kernel(
               k_quant_x_q8_1_, ((cols >> 5u) + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
               ZePtr{h_va}, ZePtr{d_q8_x_qs_.va()}, ZePtr{d_q8_x_d_.va()}, 1u, cols) ||

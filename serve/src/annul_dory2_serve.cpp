@@ -63,15 +63,12 @@ namespace {
 
 #if defined(ANNUL_HAS_CATALYST_ZE) && !defined(ANNUL_HAS_CATALYST_CUDA) && !defined(ANNUL_HAS_CATALYST_AQL)
 using ActiveDory2Engine = kps::keel::dory2::Dory2ZeEngine;
-constexpr bool kIsCatalystAql = false;
 constexpr const char* kBackendLabel = "catalyst_ze";
 #elif defined(ANNUL_HAS_CATALYST_AQL) && !defined(ANNUL_HAS_CATALYST_CUDA)
 using ActiveDory2Engine = kps::keel::dory2::Dory2AqlEngine;
-constexpr bool kIsCatalystAql = true;
 constexpr const char* kBackendLabel = "catalyst_aql";
 #else
 using ActiveDory2Engine = kps::keel::dory2::Dory2CudaEngine;
-constexpr bool kIsCatalystAql = false;
 constexpr const char* kBackendLabel = "catalyst_cuda";
 #endif
 
@@ -700,7 +697,7 @@ bool parse_dory_request(std::string_view body, bool is_chat, DoryApiRequest& out
 #if defined(DORY2_HAS_SERVING_PRIMITIVES)
 std::string format_telemetry_json(const kps::keel::dory2::DoryTelemetryResult& tel) {
   std::ostringstream oss;
-  oss << "{\"loops\":" << tel.loops
+  oss << "{\"telemetry_available\":true,\"loops\":" << tel.loops
       << ",\"loop_delta_norm\":" << fmt_double(tel.loop_delta_norm)
       << ",\"cos_s3_s4\":" << fmt_double(tel.cos_s3_s4)
       << ",\"option_token_ids\":" << fmt_i32_array(tel.option_token_ids)
@@ -770,7 +767,14 @@ bool read_http_request_fd(int fd, size_t max_body_bytes, std::string& raw) {
           while (v0 < hdr_lower.size() && (hdr_lower[v0] == ' ' || hdr_lower[v0] == '\t')) ++v0;
           size_t v1 = hdr_lower.find("\r\n", v0);
           if (v1 == std::string::npos) v1 = hdr_lower.size();
-          content_length = static_cast<size_t>(std::strtoull(hdr_lower.substr(v0, v1 - v0).c_str(), nullptr, 10));
+          const std::string cl_str = hdr_lower.substr(v0, v1 - v0);
+          errno = 0;
+          char* endp = nullptr;
+          const unsigned long long parsed_cl = std::strtoull(cl_str.c_str(), &endp, 10);
+          if (errno == ERANGE || endp == cl_str.c_str() || parsed_cl > max_body_bytes) {
+            return false;
+          }
+          content_length = static_cast<size_t>(parsed_cl);
           has_cl = true;
         }
         if (hdr_lower.find("\r\ntransfer-encoding:") != std::string::npos &&
@@ -1298,8 +1302,8 @@ int main(int argc, char** argv) {
           << ",\"pos\":" << engine.slot_pos(req.slot)
           << ",\"loops\":" << loops
           << ",\"prompt_tokens\":" << prompt_ids.size()
-          << ",\"dory_telemetry\":{\"loops\":" << loops
-          << ",\"loop_delta_norm\":0.0,\"cos_s3_s4\":1.0,\"option_token_ids\":"
+          << ",\"dory_telemetry\":{\"telemetry_available\":false,\"loops\":" << loops
+          << ",\"loop_delta_norm\":null,\"cos_s3_s4\":null,\"option_token_ids\":"
           << fmt_i32_array(req.option_token_ids)
           << ",\"z4_options\":" << fmt_f32_array(z4) << "}}";
       return {200, oss.str(), "application/json"};
@@ -1361,8 +1365,8 @@ int main(int argc, char** argv) {
           return {500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
         }
         const auto z4 = slice_option_logits(logits, req.option_token_ids);
-        telemetry_json = "{\"loops\":" + std::to_string(loops) +
-                         ",\"loop_delta_norm\":0.0,\"cos_s3_s4\":1.0,\"option_token_ids\":" +
+        telemetry_json = "{\"telemetry_available\":false,\"loops\":" + std::to_string(loops) +
+                         ",\"loop_delta_norm\":null,\"cos_s3_s4\":null,\"option_token_ids\":" +
                          fmt_i32_array(req.option_token_ids) + ",\"z4_options\":" +
                          fmt_f32_array(z4) + "}";
 #endif
