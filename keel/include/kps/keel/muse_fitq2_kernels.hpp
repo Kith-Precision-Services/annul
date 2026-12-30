@@ -28,36 +28,39 @@ enum class Fitq2CodeId : uint8_t {
   T3 = 2,
   T3P5 = 3,
   T1P5 = 4,
+  T5P5 = 5,
 };
 
 struct Fitq2TensorHeader {
   char magic[4];         // "FTQ2"
-  uint8_t code_id;       // 0=t2, 1=t2p5, 2=t3, 3=t3p5, 4=t1p5
-  uint8_t kS;            // 8, 10, 12, 14, 6
-  uint8_t L;             // 32, 32, 32, 24, 24
+  uint8_t code_id;       // 0=t2, 1=t2p5, 2=t3, 3=t3p5, 4=t1p5, 5=t5p5
+  uint8_t kS;            // 8, 10, 12, 14, 6, 22
+  uint8_t L;             // 32, 32, 32, 24, 24, 24
   uint8_t flags;         // bit 0: has_suh_had128
   uint32_t rows;         // output dim N (multiple of 16)
   uint32_t cols;         // input dim K (multiple of 16; multiple of 128 when has_suh_had128)
-  uint32_t tile_words;   // uint32 words per 16x16 tile: 16 (t2), 20 (t2p5), 24 (t3), 28 (t3p5), 12 (t1p5)
+  uint32_t tile_words;   // uint32 words per 16x16 tile: 16 (t2), 20 (t2p5), 24 (t3), 28 (t3p5), 12 (t1p5), 44 (t5p5)
   uint32_t reserved;     // 0
   float unit_f32;        // canonical FITQ unit
-  float centre_f32;      // canonical FITQ centre (32347/256 for SyAv, 21.0 for t3p5, 15.0 for t1p5)
+  float centre_f32;      // canonical FITQ centre (32347/256 for SyAv, 21.0 for t3p5, 15.0 for t1p5, 45.0 for t5p5)
 };
 static_assert(sizeof(Fitq2TensorHeader) == 32u, "Fitq2TensorHeader must be 32 bytes");
 
 constexpr uint8_t kFitq2FlagHasSuhHad128 = 1u;
 
-// Canonical FITQ 1.0 constants (SyAv K_T2 for t2/t2p5/t3; Q2 split-trellis K0 for t3p5/t1p5).
+// Canonical FITQ 1.0 constants (SyAv K_T2 for t2/t2p5/t3; Q2 split-trellis K0 for t3p5/t1p5/t5p5).
 constexpr uint32_t kSyAvK[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
 constexpr uint32_t kSplitK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
 constexpr float kSyAvCentre = 32347.0f / 256.0f;           // 126.35546875f
 constexpr float kSyAvBiasI8 = 128.0f - kSyAvCentre;        // +1.64453125f
 constexpr float kSplitT3P5Centre = 21.0f;
 constexpr float kSplitT1P5Centre = 15.0f;
+constexpr float kSplitT5P5Centre = 45.0f;
 constexpr float kUnitT2P5 = 0.020539404824376106f;         // 0x3CA84241
 constexpr float kUnitT3 = 0.02089974470436573f;            // 0x3CAB35F1
 constexpr float kUnitT3P5 = 0.14546477794647217f;          // 0x3E14F4B8
 constexpr float kUnitT1P5 = 0.147f;
+constexpr float kUnitT5P5 = 0.074f;
 
 inline constexpr uint32_t expected_tile_words(uint8_t code_id) noexcept {
   switch (code_id) {
@@ -66,6 +69,7 @@ inline constexpr uint32_t expected_tile_words(uint8_t code_id) noexcept {
     case 2: return 24u;  // t3:   64 * 12 / 32
     case 3: return 28u;  // t3p5: 12 coarse + 16 fine
     case 4: return 12u;  // t1p5: 12 coarse + 0 fine
+    case 5: return 44u;  // t5p5: 12 coarse + 32 fine
     default: return 0u;
   }
 }
@@ -77,12 +81,13 @@ inline constexpr uint8_t expected_ks(uint8_t code_id) noexcept {
     case 2: return 12u;
     case 3: return 14u;
     case 4: return 6u;
+    case 5: return 22u;
     default: return 0u;
   }
 }
 
 inline constexpr uint8_t expected_L(uint8_t code_id) noexcept {
-  return (code_id == 3u || code_id == 4u) ? 24u : 32u;
+  return (code_id == 3u || code_id == 4u || code_id == 5u) ? 24u : 32u;
 }
 
 struct Fitq2BlobLayout {
@@ -105,7 +110,7 @@ inline bool parse_fitq2_header(
   if (hdr.magic[0] != 'F' || hdr.magic[1] != 'T' || hdr.magic[2] != 'Q' || hdr.magic[3] != '2') {
     return false;
   }
-  if (hdr.code_id > 4u) return false;
+  if (hdr.code_id > 5u) return false;
   if (hdr.kS != expected_ks(hdr.code_id) || hdr.L != expected_L(hdr.code_id)) return false;
   if (hdr.tile_words != expected_tile_words(hdr.code_id)) return false;
   if (hdr.rows == 0u || hdr.cols == 0u || (hdr.rows & 15u) != 0u || (hdr.cols & 15u) != 0u) {
@@ -155,25 +160,37 @@ inline uint32_t decode_t3p5_word_host(uint32_t x_c24, uint32_t fine_w, uint32_t 
   return c + (f << 2u);
 }
 
+inline uint32_t decode_t5p5_word_host(uint32_t x_c24, uint32_t fine_w, uint32_t phase) noexcept {
+  const uint32_t c = decode_t1p5_word_host(x_c24, phase);
+  const uint32_t f = (fine_w >> ((phase & 1u) << 2u)) & 0x0F0F0F0Fu;
+  return c + (f << 2u);
+}
+
 // Decode a single 16x16 FITQ2 tile into row-major signed int8_t[16][16]
-// (q_u8 - 128 for SyAv; q_u8 - 21 for t3p5; q_u8 - 15 for t1p5).
+// (q_u8 - 128 for SyAv; q_u8 - 21 for t3p5; q_u8 - 15 for t1p5; q_u8 - 45 for t5p5).
 inline void decode_tile_i8_host(
     uint8_t code_id,
     const uint32_t* tile_words,
     int8_t out_16x16[256]) noexcept {
-  if (code_id == 3u || code_id == 4u) {
+  if (code_id == 3u || code_id == 4u || code_id == 5u) {
     const uint32_t* wc = tile_words;
-    const uint32_t* wf = (code_id == 3u) ? (tile_words + 12u) : nullptr;
+    const uint32_t* wf = (code_id == 3u || code_id == 5u) ? (tile_words + 12u) : nullptr;
     for (uint32_t r = 0u; r < 16u; ++r) {
-      const uint32_t fw = (wf != nullptr) ? wf[r] : 0u;
+      const uint32_t fw3 = (code_id == 3u) ? wf[r] : 0u;
       for (uint32_t p = 0u; p < 4u; ++p) {
         const uint32_t t = (r << 2) | p;
         const uint32_t end_bit = (t + 1u) * 6u;
         const uint32_t start_bit = (end_bit + 384u - 24u) % 384u;
         const uint32_t x_c = read_ring_u32_window_host(wc, 12u, 384u, start_bit) >> 8u;
-        const uint32_t i8x4 = (code_id == 3u)
-            ? ((decode_t3p5_word_host(x_c, fw, p) + 0x6B6B6B6Bu) ^ 0x80808080u)
-            : ((decode_t1p5_word_host(x_c, p) + 0x71717171u) ^ 0x80808080u);
+        uint32_t i8x4 = 0u;
+        if (code_id == 3u) {
+          i8x4 = (decode_t3p5_word_host(x_c, fw3, p) + 0x6B6B6B6Bu) ^ 0x80808080u;
+        } else if (code_id == 5u) {
+          const uint32_t fw5 = wf[(r << 1u) + (p >> 1u)];
+          i8x4 = (decode_t5p5_word_host(x_c, fw5, p) + 0x53535353u) ^ 0x80808080u;
+        } else {
+          i8x4 = (decode_t1p5_word_host(x_c, p) + 0x71717171u) ^ 0x80808080u;
+        }
         std::memcpy(&out_16x16[r * 16u + p * 4u], &i8x4, 4u);
       }
     }
@@ -203,7 +220,8 @@ inline void decode_tile_f32_host(
     float out_16x16[256]) noexcept {
   int8_t qi8[256];
   decode_tile_i8_host(hdr.code_id, tile_words, qi8);
-  const float bias = (hdr.code_id == 3u || hdr.code_id == 4u) ? 0.0f : (128.0f - hdr.centre_f32);
+  const float bias =
+      (hdr.code_id == 3u || hdr.code_id == 4u || hdr.code_id == 5u) ? 0.0f : (128.0f - hdr.centre_f32);
   for (uint32_t r = 0u; r < 16u; ++r) {
     const float sr = s_eff_row16[r];
     for (uint32_t c = 0u; c < 16u; ++c) {
@@ -221,8 +239,8 @@ inline constexpr void fitq2_row_window_params(
     uint32_t& i1,
     uint32_t& i2,
     uint32_t& bo0) noexcept {
-  if (code_id == 3u || code_id == 4u) {
-    // t3p5 / t1p5 coarse ring: L=24, kS_c=6, W_c=12, total_bits=384; t3p5 fine word is tile_w[12 + r].
+  if (code_id == 3u || code_id == 4u || code_id == 5u) {
+    // t3p5 / t1p5 / t5p5 coarse ring: L=24, kS_c=6, W_c=12, total_bits=384.
     const uint32_t sb0 = (24u * r + 366u) % 384u;
     i0 = sb0 >> 5;
     i1 = (i0 + 1u == 12u) ? 0u : (i0 + 1u);
@@ -327,7 +345,7 @@ constexpr int32_t whole_blocks(int32_t blocks, int32_t grid_x) noexcept {
 namespace kps::keel::muse_kernels {
 
 __device__ __forceinline__ uint32_t muse_fitq2_tile_words(int32_t cid) noexcept {
-  return (cid == 0) ? 16u : (cid == 1) ? 20u : (cid == 2) ? 24u : (cid == 3) ? 28u : 12u;
+  return (cid == 0) ? 16u : (cid == 1) ? 20u : (cid == 2) ? 24u : (cid == 3) ? 28u : (cid == 4) ? 12u : 44u;
 }
 
 __device__ __forceinline__ uint32_t muse_fitq2_ring_u32(
@@ -352,8 +370,9 @@ __device__ __forceinline__ uint32_t muse_fitq2_decode_step_i8x4(
     uint32_t r,
     uint32_t p) noexcept {
   const uint32_t t = (r << 2) | p;
-  if constexpr (CODE_ID == 3 || CODE_ID == 4) {
-    // t3p5/t1p5: L=24, kS_c=6, W_c=12, total_coarse_bits=384; t3p5 fine word is tile_w[12 + r].
+  if constexpr (CODE_ID == 3 || CODE_ID == 4 || CODE_ID == 5) {
+    // t3p5/t1p5/t5p5: L=24, kS_c=6, W_c=12, total_coarse_bits=384;
+    // t3p5 fine word is tile_w[12 + r]; t5p5 fine words are tile_w[12 + 2*r + (p >> 1)].
     const uint32_t end_bit = (t + 1u) * 6u;
     const uint32_t start_bit = (end_bit >= 24u) ? (end_bit - 24u) : (end_bit + 360u);
     const uint32_t x_c = muse_fitq2_ring_u32(tile_w, 12u, start_bit) >> 8u;
@@ -364,6 +383,11 @@ __device__ __forceinline__ uint32_t muse_fitq2_decode_step_i8x4(
       const uint32_t f = (tile_w[12u + r] >> (p << 1u)) & 0x03030303u;
       const uint32_t u = c + (f << 2u);
       return (u + 0x6B6B6B6Bu) ^ 0x80808080u;
+    } else if constexpr (CODE_ID == 5) {
+      const uint32_t fw = tile_w[12u + (r << 1u) + (p >> 1u)];
+      const uint32_t f = (fw >> ((p & 1u) << 2u)) & 0x0F0F0F0Fu;
+      const uint32_t u = c + (f << 2u);
+      return (u + 0x53535353u) ^ 0x80808080u;
     } else {
       return (c + 0x71717171u) ^ 0x80808080u;
     }
