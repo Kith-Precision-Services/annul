@@ -162,6 +162,9 @@ cmake --build build-cuda --target annul_muse_serve annul_muse_engine_test -j
   --cubin muse_sm86.cubin --serve --host 0.0.0.0 --port 8146 --ctx 131072 --slots 16
 ```
 
+RTX 40 cards (`sm_89`) with FITQ2 weights and DFlash-2: an optional overlay cubin makes a step of 64 rows 1.6 to 1.8 times as
+fast on an RTX 4090, see [RTX-4090-MUSE-GLIMMER-FITQ2.md](RTX-4090-MUSE-GLIMMER-FITQ2.md).
+
 ### 3. Intel Arc Pro Battlemage — Catalyst-ZE (`bmg-g31`, Level Zero)
 
 ```bash
