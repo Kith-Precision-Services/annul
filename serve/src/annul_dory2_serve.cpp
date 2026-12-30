@@ -536,9 +536,14 @@ int32_t sample_logits(const std::vector<float>& logits, double temperature, doub
 bool parse_i32(std::string_view s, int32_t& out) {
   if (s.empty()) return false;
   std::string tmp(s);
+  errno = 0;
   char* end = nullptr;
-  const long v = std::strtol(tmp.c_str(), &end, 10);
-  if (!end || *end != '\0') return false;
+  const long long v = std::strtoll(tmp.c_str(), &end, 10);
+  if (errno == ERANGE || !end || *end != '\0') return false;
+  if (v < static_cast<long long>(std::numeric_limits<int32_t>::min()) ||
+      v > static_cast<long long>(std::numeric_limits<int32_t>::max())) {
+    return false;
+  }
   out = static_cast<int32_t>(v);
   return true;
 }
@@ -581,6 +586,7 @@ struct DoryApiRequest {
   std::vector<int32_t> tokens;
   bool has_tokens = false;
   int32_t slot = 0;
+  bool has_slot = false;
   int32_t max_tokens = 128;
   double temperature = 0.0;
   double top_p = 1.0;
@@ -619,6 +625,7 @@ bool parse_dory_request(std::string_view body, bool is_chat, DoryApiRequest& out
       double v = 0.0;
       if (!cur.parse_number(v)) return false;
       out.slot = static_cast<int32_t>(std::llround(v));
+      out.has_slot = true;
     } else if (k == "reset") {
       bool b = false;
       if (!cur.parse_bool(b)) return false;
@@ -1639,6 +1646,12 @@ int main(int argc, char** argv) {
             resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
             return;
           }
+          if constexpr (requires { eng.flush_pending(serr); }) {
+            if (!eng.flush_pending(serr)) {
+              resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+              return;
+            }
+          }
           resp = {200,
                   "{\"ok\":true,\"slot\":" + std::to_string(req.slot) +
                       ",\"snapshot_id\":\"" + json_escape(req.snapshot_id) +
@@ -1666,6 +1679,12 @@ int main(int argc, char** argv) {
             resp = {404, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
             return;
           }
+          if constexpr (requires { eng.flush_pending(serr); }) {
+            if (!eng.flush_pending(serr)) {
+              resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+              return;
+            }
+          }
           cache.invalidate_slot(req.slot);
           resp = {200,
                   "{\"ok\":true,\"slot\":" + std::to_string(req.slot) +
@@ -1690,7 +1709,8 @@ int main(int argc, char** argv) {
 
       // Fast concurrent micro-batched path for stateless /v1/dory/score calls.
       const bool use_batched_path =
-          req.reset.value_or(true) && req.snapshot_id.empty() && req.save_snapshot_id.empty();
+          !req.has_slot && req.reset.value_or(true) &&
+          req.snapshot_id.empty() && req.save_snapshot_id.empty();
       if (use_batched_path) {
         ScoreBatcher::ScoreRequest sreq{};
         sreq.prompt_ids = std::move(prompt_ids);
@@ -1717,7 +1737,10 @@ int main(int argc, char** argv) {
         return {200, oss.str(), "application/json"};
       }
 
-      // Stateful /v1/dory/score path (explicit snapshot_id, save_snapshot_id, or reset=false).
+      // Stateful /v1/dory/score path (explicit slot, snapshot_id, save_snapshot_id, or reset=false).
+      if (req.slot < 0 || req.slot >= opts.eng.num_slots) {
+        return {400, "{\"error\":{\"message\":\"slot index out of range\"}}", "application/json"};
+      }
       kps::serve::HttpRouteResponse resp{500, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
       (void)scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
         std::string serr;
@@ -1769,6 +1792,12 @@ int main(int argc, char** argv) {
             if (!eng.snapshot_slot(req.slot, req.save_snapshot_id, spos, serr)) {
               resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
               return;
+            }
+            if constexpr (requires { eng.flush_pending(serr); }) {
+              if (!eng.flush_pending(serr)) {
+                resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+                return;
+              }
             }
           } else {
             resp = {501,

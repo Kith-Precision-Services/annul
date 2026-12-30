@@ -352,20 +352,23 @@ class Dory2SlotPrefixCache {
       std::span<const int32_t> prompt_ids,
       std::span<const PromptPlanInput> batch_items,
       size_t self_idx) const noexcept {
-    if (prompt_ids.size() <= cfg_.min_prefix_tokens) return 0;
+    if (prompt_ids.size() <= cfg_.min_prefix_tokens || prompt_ids.size() < 2u) return 0;
+    const size_t max_usable = prompt_ids.size() - 1u;
     size_t best_l = 0;
 
     for (const auto& prev : recent_prompts_) {
       const size_t c = longest_common_prefix(prompt_ids, prev);
-      if (c >= cfg_.min_prefix_tokens && c < prompt_ids.size() && c > best_l) {
-        best_l = c;
+      const size_t usable = std::min(c, max_usable);
+      if (usable >= cfg_.min_prefix_tokens && usable > best_l) {
+        best_l = usable;
       }
     }
     for (size_t j = 0; j < batch_items.size(); ++j) {
       if (j == self_idx) continue;
       const size_t c = longest_common_prefix(prompt_ids, batch_items[j].prompt_ids);
-      if (c >= cfg_.min_prefix_tokens && c < prompt_ids.size() && c > best_l) {
-        best_l = c;
+      const size_t usable = std::min(c, max_usable);
+      if (usable >= cfg_.min_prefix_tokens && usable > best_l) {
+        best_l = usable;
       }
     }
     return best_l;

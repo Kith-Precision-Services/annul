@@ -1354,6 +1354,11 @@ class Dory2AqlEngine {
   // -------------------------------------------------------------------------
   // Batched Multi-Slot Zero-Generated-Token Prompt Scoring (C=32 Rocket!)
   // -------------------------------------------------------------------------
+  [[nodiscard]] bool flush_pending(std::string& err) {
+    if (!loaded_) return true;
+    return flush_burst(true, err);
+  }
+
   [[nodiscard]] bool score_batch_prompts(
       std::span<const BatchPromptItem> items,
       int32_t loops,
@@ -1373,6 +1378,10 @@ class Dory2AqlEngine {
     std::vector<uint8_t> seen(slots_.size(), 0u);
     for (size_t b = 0; b < B; ++b) {
       const auto& it = items[b];
+      if (it.tokens.empty()) {
+        err = "dory2-aql: empty token span in score_batch_prompts";
+        return false;
+      }
       if (it.slot < 0 || it.slot >= static_cast<int32_t>(slots_.size())) {
         err = "dory2-aql: invalid slot index in score_batch_prompts";
         return false;
