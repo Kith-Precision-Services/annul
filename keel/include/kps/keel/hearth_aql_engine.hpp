@@ -2220,8 +2220,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
       return false;
     }
 
-    // 1b. Optional Biweave post-embed_q8 vision row scatter (zero-overhead skip when vis_scatter_n_ == 0).
+    // 1b. Optional Biweave post-embed_q8 vision/audio row scatter (zero-overhead skip when vis_scatter_n_ == 0).
     if (vis_scatter_n_ > 0 && k_.vis_scatter_rows_f32 != nullptr) {
+      for (int32_t r : host_vis_scatter_rows_) {
+        if (r < 0 || r >= M) {
+          clear_pending_vision_scatter();
+          err = "HearthAqlEngine: multimodal scatter row index out of [0, M) bounds";
+          return false;
+        }
+      }
       const int32_t vn = vis_scatter_n_;
       if (!emit(k_.vis_scatter_rows_f32, static_cast<uint32_t>(vn), 1, 1, 256, 1, 1,
                 [&](GpuArgPacker& kp) {
@@ -2229,7 +2236,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
                          kp.push_ptr(buf_va(vis_scatter_rows_buf_), err) &&
                          kp.push_ptr(sc_va(sc_.h_off), err) &&
                          kp.push<int32_t>(vn, err) &&
-                         kp.push<int32_t>(D, err);
+                         kp.push<int32_t>(D, err) &&
+                         kp.push<int32_t>(M, err);
                 })) {
         return false;
       }

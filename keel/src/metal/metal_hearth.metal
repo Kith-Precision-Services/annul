@@ -190,6 +190,7 @@ struct HearthScatterRowsArgs {
   device float*       h_out;
   int                 vn;
   int                 D;
+  int                 M;
 };
 
 kernel void k_hearth_scatter_rows_f32(
@@ -199,7 +200,7 @@ kernel void k_hearth_scatter_rows_f32(
   const int i = int(tgid.x);
   if (i >= a.vn) return;
   const int row = a.vis_rows[i];
-  if (row < 0) return;
+  if (row < 0 || row >= a.M) return;
   device const float* src = a.vis_embeds + ulong(i) * ulong(a.D);
   device float* dst = a.h_out + ulong(row) * ulong(a.D);
   for (int col = int(tid); col < a.D; col += 256) {

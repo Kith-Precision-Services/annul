@@ -216,7 +216,7 @@ class BiweaveVisionPipeline {
     std::vector<float> clip_proj;
     for (const auto& clip : clips) {
       BiweaveQwen4CpuEngine::encode_trunk(trunk_, clip, merged_4608, num_threads);
-      proj_.forward(merged_4608, clip.num_merged_tokens, clip_proj);
+      proj_.forward(merged_4608, clip.num_merged_tokens, clip_proj, num_threads);
       out_embeds_f32.insert(out_embeds_f32.end(), clip_proj.begin(), clip_proj.end());
     }
     return true;

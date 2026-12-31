@@ -238,11 +238,12 @@ __global__ void __launch_bounds__(256) k_hearth_scatter_rows_f32(
     const int32_t* __restrict__ vis_rows,
     float* __restrict__ h_out,
     int32_t vn,
-    int32_t D) {
+    int32_t D,
+    int32_t M) {
   const int32_t i = static_cast<int32_t>(blockIdx.x);
   if (i >= vn) return;
   const int32_t row = vis_rows[i];
-  if (row < 0) return;
+  if (row < 0 || row >= M) return;
   const float* src = vis_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
   float* dst = h_out + static_cast<size_t>(row) * static_cast<size_t>(D);
   for (int32_t col = static_cast<int32_t>(threadIdx.x); col < D; col += 256) {

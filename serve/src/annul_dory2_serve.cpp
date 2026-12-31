@@ -871,6 +871,7 @@ struct CliOptions {
   std::string biweave_vision_proj_path;
   std::string biweave_audio_trunk_path;
   std::string biweave_audio_proj_path;
+  std::string ast_model_dir;
   std::string media_root;
   int32_t vision_max_tokens = 1024;
 };
@@ -919,6 +920,7 @@ void print_usage(const char* argv0) {
       << "  --biweave-vision-proj <path>       Biweave Dory2 H=3072 vision_proj safetensors\n"
       << "  --biweave-audio-trunk <path>       Biweave Qwen3-ASR 12.5 Hz AuT safetensors trunk\n"
       << "  --biweave-audio-proj <path>        Biweave Dory2 H=3072 audio_proj safetensors\n"
+      << "  --ast-model <dir>                  AstAudioTagger 527-class environmental audio specialist dir\n"
       << "  --media-root <dir>                 Allowed root directory for O_NOFOLLOW local media ingest (disabled if unset)\n"
       << "  --vision-max-tokens <N>            Max merged vision tokens per image/frame (default: 1024)\n"
       << "  --version                          Print build commit and exit\n"
@@ -1037,6 +1039,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.biweave_audio_trunk_path = std::string(need());
     } else if (a == "--biweave-audio-proj") {
       opts.biweave_audio_proj_path = std::string(need());
+    } else if (a == "--ast-model") {
+      opts.ast_model_dir = std::string(need());
     } else if (a == "--media-root") {
       opts.media_root = std::string(need());
     } else if (a == "--vision-max-tokens") {
@@ -1131,11 +1135,17 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  if (!opts.ast_model_dir.empty()) {
+    if (!engine.load_ast_audio_tagger(opts.ast_model_dir, err)) {
+      std::cerr << "annul_dory2_serve: AstAudioTagger load failed: " << err << "\n";
+      return 1;
+    }
+  }
   const double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf(
       "DORY2_LOADED backend=%s device=\"%s\" load_sec=%.2f tracked_vram_mib=%.1f "
       "(weights=%.1f kv=%.1f gdp=%.1f scratch=%.1f) driver_delta_mib=%.1f cap_mib=%zu "
-      "slots=%d max_chunk=%d loops=%d biweave_vision_ready=%d biweave_audio_ready=%d\n",
+      "slots=%d max_chunk=%d loops=%d biweave_vision_ready=%d biweave_audio_ready=%d ast_ready=%d\n",
       kBackendLabel,
       engine.device_name().c_str(),
       load_sec,
@@ -1150,7 +1160,8 @@ int main(int argc, char** argv) {
       opts.eng.max_chunk,
       opts.eng.default_loops,
       engine.has_vision() ? 1 : 0,
-      engine.has_audio() ? 1 : 0);
+      engine.has_audio() ? 1 : 0,
+      engine.has_ast_tagger() ? 1 : 0);
   std::fflush(stdout);
 
   // 1. --parity-check
@@ -2177,7 +2188,8 @@ int main(int argc, char** argv) {
     const size_t max_body_bytes =
         (engine.has_vision() || engine.has_audio()) ? (64ull << 20) : (16ull << 20);
     const kps::serve::dory2::Dory2MultimodalParseOptions mm_parse_opts{
-        engine.has_vision(), engine.has_audio(), opts.vision_max_tokens, opts.media_root};
+        engine.has_vision(), engine.has_audio(), opts.vision_max_tokens, opts.media_root,
+        &engine.modality_bank()};
     auto handle_client = [&](int cfd) {
       timeval tv{30, 0};
       const int nodelay = 1;
@@ -2202,6 +2214,7 @@ int main(int argc, char** argv) {
                << (engine.tracked_vram_bytes() / (1024ull * 1024ull))
                << ",\"biweave_vision_ready\":" << (engine.has_vision() ? "true" : "false")
                << ",\"biweave_audio_ready\":" << (engine.has_audio() ? "true" : "false")
+               << ",\"ast_audio_tagger_ready\":" << (engine.has_ast_tagger() ? "true" : "false")
                << ",\"vision_host_weights_bytes\":" << engine.vision_host_weights_bytes()
                << ",\"audio_host_weights_bytes\":" << engine.audio_host_weights_bytes()
                << ",\"prefix_hits\":" << st.prefix_hits
@@ -2266,7 +2279,8 @@ int main(int argc, char** argv) {
               << " prefix_cache=" << (sched_cfg.prefix_cache.enabled ? "on" : "off")
               << " loops=" << opts.eng.default_loops
               << " biweave_vision_ready=" << (engine.has_vision() ? 1 : 0)
-              << " biweave_audio_ready=" << (engine.has_audio() ? 1 : 0) << "\n";
+              << " biweave_audio_ready=" << (engine.has_audio() ? 1 : 0)
+              << " ast_ready=" << (engine.has_ast_tagger() ? 1 : 0) << "\n";
 
     while (!g_stop_server.load(std::memory_order_acquire)) {
       pollfd pfd{listen_fd, POLLIN, 0};

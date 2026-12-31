@@ -19,6 +19,7 @@
 #pragma once
 
 #include "kps/keel/biweave_audio_adapter.hpp"
+#include "kps/keel/biweave_modality_bank.hpp"
 #include "kps/keel/biweave_vision_adapter.hpp"
 #include "kps/keel/dory2_arch.hpp"
 
@@ -49,10 +50,11 @@ class Dory2BiweaveMultimodal {
     }
   };
 
-  [[nodiscard]] bool has_vision() const noexcept { return vis_.loaded(); }
-  [[nodiscard]] bool has_biweave_vision() const noexcept { return vis_.loaded(); }
-  [[nodiscard]] bool has_audio() const noexcept { return aud_.loaded(); }
-  [[nodiscard]] bool has_biweave_audio() const noexcept { return aud_.loaded(); }
+  [[nodiscard]] bool has_vision() const noexcept { return bank_.has_vision_primary(); }
+  [[nodiscard]] bool has_biweave_vision() const noexcept { return bank_.has_vision_primary(); }
+  [[nodiscard]] bool has_audio() const noexcept { return bank_.has_hearing_primary(); }
+  [[nodiscard]] bool has_biweave_audio() const noexcept { return bank_.has_hearing_primary(); }
+  [[nodiscard]] bool has_ast_tagger() const noexcept { return bank_.has_ast_tagger(); }
   [[nodiscard]] bool has_pending_scatter() const noexcept {
     return pending_active_ && !pending_entries_.empty();
   }
@@ -60,12 +62,22 @@ class Dory2BiweaveMultimodal {
     return pending_active_ ? pending_entries_.size() : 0u;
   }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
-    return vis_.loaded() ? (vis_.trunk_bytes() + vis_.projector_bytes()) : 0u;
+    return bank_.slot(biweave::ModalitySlotId::VisionPrimaryQwen4Vit).weights_bytes;
   }
   [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
-    return aud_.loaded() ? (aud_.trunk_bytes() + aud_.projector_bytes()) : 0u;
+    return bank_.slot(biweave::ModalitySlotId::HearingPrimaryQwen3Aut).weights_bytes;
   }
+  [[nodiscard]] float vision_gamma_rms() const noexcept {
+    return bank_.slot(biweave::ModalitySlotId::VisionPrimaryQwen4Vit).calibrated_gamma_rms;
+  }
+  [[nodiscard]] float audio_gamma_rms() const noexcept {
+    return bank_.slot(biweave::ModalitySlotId::HearingPrimaryQwen3Aut).calibrated_gamma_rms;
+  }
+  [[nodiscard]] const biweave::BiweaveModalityBank& modality_bank() const noexcept { return bank_; }
+  [[nodiscard]] biweave::BiweaveModalityBank& modality_bank() noexcept { return bank_; }
 
+  // Enforces Trap #4 fail-closed radial guard: requires LearnedGammaRmsNorm with
+  // gamma_rms in [0.005f, 0.150f] (refuses WeightlessRmsNorm RMS=1.0 projectors).
   [[nodiscard]] bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
@@ -74,9 +86,13 @@ class Dory2BiweaveMultimodal {
       std::string& err) {
     auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
     if (hidden_size > 0) cfg.text_hidden_size = hidden_size;
-    return vis_.load(trunk_path, projector_path, cfg, max_image_tokens, err);
+    return bank_.load_vision_primary(
+        trunk_path, projector_path, cfg, max_image_tokens,
+        /*enforce_dory2_gamma_guard=*/true, err);
   }
 
+  // Enforces Trap #4 fail-closed radial guard: requires LearnedGammaRmsNorm with
+  // gamma_rms in [0.005f, 0.150f] (refuses WeightlessRmsNorm RMS=1.0 projectors).
   [[nodiscard]] bool load_biweave_audio_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
@@ -84,20 +100,49 @@ class Dory2BiweaveMultimodal {
       std::string& err) {
     auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForDory2();
     if (hidden_size > 0) cfg.text_hidden_size = hidden_size;
-    return aud_.load(trunk_path, projector_path, cfg, err);
+    return bank_.load_hearing_primary(
+        trunk_path, projector_path, cfg,
+        /*enforce_dory2_gamma_guard=*/true, err);
+  }
+
+  [[nodiscard]] bool load_ast_audio_tagger(
+      const std::filesystem::path& model_dir,
+      std::string& err) {
+    return bank_.load_ast_audio_tagger(model_dir, err);
   }
 
   [[nodiscard]] bool encode_biweave_clips(
       std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
       std::vector<float>& out_embeds_f32,
       double& out_encode_ms,
-      std::string& err) const {
+      std::string& err,
+      std::string_view scope_id = {}) const {
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = vis_.encode_clips(clips, out_embeds_f32, err);
+    out_embeds_f32.clear();
+    if (!bank_.has_vision_primary()) {
+      err = "Dory2BiweaveMultimodal: Biweave vision model is not loaded";
+      out_encode_ms = 0.0;
+      return false;
+    }
+    const size_t H = static_cast<size_t>(bank_.vision_primary().config().text_hidden_size);
+    size_t total_toks = 0u;
+    for (const auto& c : clips) total_toks += static_cast<size_t>(std::max<int32_t>(0, c.num_merged_tokens));
+    out_embeds_f32.reserve(total_toks * H);
+    std::vector<float> clip_emb;
+    for (const auto& c : clips) {
+      if (!bank_.encode_vision_clip_cached(c, scope_id, /*use_specialist=*/false, clip_emb, err)) {
+        out_embeds_f32.clear();
+        out_encode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        return false;
+      }
+      out_embeds_f32.insert(out_embeds_f32.end(), clip_emb.begin(), clip_emb.end());
+    }
     out_encode_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
-    return ok;
+    return true;
   }
 
   [[nodiscard]] bool encode_biweave_clips(
@@ -113,9 +158,18 @@ class Dory2BiweaveMultimodal {
       std::vector<float>& out_embeds_f32,
       int32_t& out_num_tokens,
       double& out_encode_ms,
-      std::string& err) const {
+      std::string& err,
+      std::string_view scope_id = {}) const {
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = aud_.encode_pcm_16khz(pcm_16khz_f32, out_embeds_f32, out_num_tokens, err);
+    if (!bank_.has_hearing_primary()) {
+      err = "Dory2BiweaveMultimodal: Biweave audio model is not loaded";
+      out_num_tokens = 0;
+      out_encode_ms = 0.0;
+      return false;
+    }
+    const auto sha = gemma4::compute_pcm_f32_content_sha256(pcm_16khz_f32, gemma4::kAudioSampleRate);
+    const bool ok = bank_.encode_audio_chunk_cached(
+        pcm_16khz_f32, sha, scope_id, out_embeds_f32, out_num_tokens, err);
     out_encode_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
@@ -136,13 +190,35 @@ class Dory2BiweaveMultimodal {
       std::vector<float>& out_embeds_f32,
       std::vector<int32_t>* out_chunk_tokens,
       double& out_encode_ms,
-      std::string& err) const {
+      std::string& err,
+      std::string_view scope_id = {}) const {
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = aud_.encode_pcm_chunks(chunks_16khz, out_embeds_f32, out_chunk_tokens, err);
+    out_embeds_f32.clear();
+    if (out_chunk_tokens != nullptr) out_chunk_tokens->clear();
+    if (!bank_.has_hearing_primary()) {
+      err = "Dory2BiweaveMultimodal: Biweave audio model is not loaded";
+      out_encode_ms = 0.0;
+      return false;
+    }
+    std::vector<float> chunk_emb;
+    for (const auto& pcm : chunks_16khz) {
+      int32_t nt = 0;
+      const auto sha = gemma4::compute_pcm_f32_content_sha256(pcm, gemma4::kAudioSampleRate);
+      if (!bank_.encode_audio_chunk_cached(pcm, sha, scope_id, chunk_emb, nt, err)) {
+        out_embeds_f32.clear();
+        if (out_chunk_tokens != nullptr) out_chunk_tokens->clear();
+        out_encode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        return false;
+      }
+      out_embeds_f32.insert(out_embeds_f32.end(), chunk_emb.begin(), chunk_emb.end());
+      if (out_chunk_tokens != nullptr) out_chunk_tokens->push_back(nt);
+    }
     out_encode_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
-    return ok;
+    return true;
   }
 
   // Stage vision and/or audio `[hidden_size]` FP32 embeddings to overwrite the corresponding
@@ -281,8 +357,7 @@ class Dory2BiweaveMultimodal {
     size_t embed_slot = 0;
   };
 
-  biweave_vision::BiweaveVisionPipeline vis_{};
-  biweave_audio::BiweaveAudioPipeline aud_{};
+  biweave::BiweaveModalityBank bank_{};
   std::vector<ScatterEntry> pending_entries_;
   std::vector<float> pending_embeds_;
   int32_t pending_hidden_size_ = 0;

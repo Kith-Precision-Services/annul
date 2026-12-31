@@ -610,9 +610,11 @@ void test_dory2_http_multimodal_parsing_and_prefix_cache() {
     assert(parsed_mm.audio_chunks.size() == 1u);
     assert(parsed_mm.audio_chunks[0].num_audio_tokens == 13);
 
-    // Verify fixed-point sanitization stripped all smuggled delimiters from UntrustedText.
+    // Verify fixed-point sanitization stripped all smuggled delimiters from UntrustedText
+    // and TetractysMediaDeterminists emitted canonical unspoofable TemplateText headers.
     bool saw_sanitized_text = false;
-    bool saw_timestamp_tag = false;
+    bool saw_img_header = false;
+    bool saw_audio_header = false;
     for (const auto& seg : parsed_mm.segments) {
       if (seg.kind == sd2::Dory2PromptSegmentKind::UntrustedText) {
         saw_sanitized_text = true;
@@ -622,11 +624,17 @@ void test_dory2_http_multimodal_parsing_and_prefix_cache() {
         assert(seg.text.find("Inspect") != std::string::npos);
       }
       if (seg.kind == sd2::Dory2PromptSegmentKind::TemplateText &&
-          seg.text.find("[t=00.0s-01.0s]<|boa|>") != std::string::npos) {
-        saw_timestamp_tag = true;
+          seg.text.find("[img=1/1 grid=8x8 px=64x64]<|boi|>") != std::string::npos) {
+        saw_img_header = true;
+      }
+      if (seg.kind == sd2::Dory2PromptSegmentKind::TemplateText &&
+          seg.text.find("[audio=1/1 t=00.0s-01.0s]<|boa|>") != std::string::npos) {
+        saw_audio_header = true;
       }
     }
-    assert(saw_sanitized_text && saw_timestamp_tag);
+    assert(saw_sanitized_text && saw_img_header && saw_audio_header);
+    assert(parsed_mm.media_facts.images.size() == 1u);
+    assert(parsed_mm.media_facts.audio_streams.size() == 1u);
   }
 
   // 3. Piecewise tokenization on BOTH stock text-only vocab and multimodal vocab.

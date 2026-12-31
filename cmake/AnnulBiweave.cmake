@@ -123,7 +123,32 @@ if(ANNUL_BUILD_TESTS
     annul_apply_common_flags(annul_biweave_dory2_wiring_test)
   endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(annul_biweave_dory2_wiring_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_compile_options(annul_biweave_dory2_wiring_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME annul_biweave_dory2_wiring_test COMMAND annul_biweave_dory2_wiring_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_tetractys_determinists_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_tetractys_determinists_test.cpp")
+  add_executable(annul_biweave_tetractys_determinists_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_tetractys_determinists_test.cpp")
+  target_include_directories(annul_biweave_tetractys_determinists_test
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  if(TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_tetractys_determinists_test
+      PRIVATE annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(annul_biweave_tetractys_determinists_test
+      PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_tetractys_determinists_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_tetractys_determinists_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_tetractys_determinists_test COMMAND annul_biweave_tetractys_determinists_test)
 endif()

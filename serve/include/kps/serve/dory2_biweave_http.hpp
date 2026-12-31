@@ -18,11 +18,13 @@
 #pragma once
 
 #include "kps/keel/biweave_media_ingest.hpp"
+#include "kps/keel/biweave_modality_bank.hpp"
 #include "kps/keel/biweave_qwen4_vision_config.hpp"
 #include "kps/keel/dory2_biweave_adapter.hpp"
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/dory2_prefix_cache.hpp"
+#include "kps/serve/tetractys_media_determinists.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +45,7 @@ struct Dory2MultimodalParseOptions {
   bool allow_audio = false;
   int32_t vision_max_tokens = 1024;
   std::string_view allowed_media_root{};
+  const kps::keel::biweave::BiweaveModalityBank* modality_bank = nullptr;
 };
 
 enum class Dory2PromptSegmentKind : uint8_t {
@@ -64,6 +67,7 @@ struct Dory2MultimodalRequest {
   std::vector<Dory2PromptSegment> segments;
   std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip> vision_clips;
   std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord> audio_chunks;
+  tetractys::MediaFacts media_facts;
 
   [[nodiscard]] bool has_vision() const noexcept { return !vision_clips.empty(); }
   [[nodiscard]] bool has_audio() const noexcept { return !audio_chunks.empty(); }
@@ -211,11 +215,157 @@ namespace detail {
 
   const size_t clip_idx = mm.vision_clips.size();
   const int32_t n_toks = clip.num_merged_tokens;
+  const uint32_t img_idx = static_cast<uint32_t>(mm.media_facts.images.size() + 1u);
+  const auto vfacts = tetractys::VisualGeometryDeterminist::analyze(
+      img, clip, img_idx, img_idx, bundle.items[0].image.content_sha256);
+  const std::string img_hdr = tetractys::VisualGeometryDeterminist::format_header(vfacts);
+  mm.media_facts.images.push_back(vfacts);
   mm.vision_clips.push_back(std::move(clip));
 
-  mm.segments.push_back(Dory2PromptSegment{Dory2PromptSegmentKind::TemplateText, policy.boi_token, 0, 0, 0});
+  mm.segments.push_back(Dory2PromptSegment{
+      Dory2PromptSegmentKind::TemplateText, img_hdr + policy.boi_token, 0, 0, 0});
   mm.segments.push_back(Dory2PromptSegment{Dory2PromptSegmentKind::VisionTokens, {}, clip_idx, 0, n_toks});
   mm.segments.push_back(Dory2PromptSegment{Dory2PromptSegmentKind::TemplateText, policy.eoi_token, 0, 0, 0});
+  return true;
+}
+
+[[nodiscard]] inline bool extract_pdf_part(
+    const std::map<std::string, std::string_view>& part_obj,
+    const Dory2MultimodalParseOptions& opts,
+    Dory2MultimodalRequest& mm,
+    std::string& err) {
+  if (!opts.allow_vision) {
+    err = "Biweave vision model is not loaded on this server";
+    return false;
+  }
+
+  std::map<std::string, std::string_view> inner = part_obj;
+  for (const char* nested_key : {"pdf", "pdf_url", "document", "input_pdf", "file"}) {
+    auto it = part_obj.find(nested_key);
+    if (it == part_obj.end()) continue;
+    const std::string_view v = trim_ws(it->second);
+    if (!v.empty() && v.front() == '{') {
+      inner = kps::keel::native_json_wire::object(v);
+      break;
+    }
+    if (!v.empty() && v.front() == '"') {
+      inner = {{"url", v}};
+      break;
+    }
+  }
+
+  std::string file_path;
+  (void)json_string_field(inner, "file_path", file_path);
+  std::string data_or_url;
+  if (!json_string_field(inner, "data", data_or_url)) {
+    if (!json_string_field(inner, "file_data", data_or_url)) {
+      if (!json_string_field(inner, "base64", data_or_url)) {
+        (void)json_string_field(inner, "url", data_or_url);
+      }
+    }
+  }
+  if (file_path.empty() && data_or_url.rfind("file://", 0) == 0) {
+    file_path = data_or_url.substr(7);
+    data_or_url.clear();
+  }
+
+  const auto tools = kps::keel::gemma4::IngestToolRegistry::discover();
+  kps::keel::gemma4::IngestLimits lim;
+  lim.max_bytes = 50ull << 20;
+  lim.extract_pdf_text = true;
+  kps::keel::gemma4::MediaBundle bundle;
+  kps::keel::gemma4::IngestStatus status;
+
+  if (!file_path.empty()) {
+    if (opts.allowed_media_root.empty()) {
+      err = "local media file ingest requires --media-root";
+      return false;
+    }
+    if (!kps::keel::gemma4::ingest_pdf_file(
+            file_path, lim, tools, bundle, status,
+            std::filesystem::path(opts.allowed_media_root))) {
+      err = "failed to ingest PDF file: " + status.message;
+      return false;
+    }
+  } else {
+    if (data_or_url.empty()) {
+      err = "pdf/document part missing base64 data (or file_path with --media-root)";
+      return false;
+    }
+    if (data_or_url.rfind("http://", 0) == 0 || data_or_url.rfind("https://", 0) == 0) {
+      err = "pdf/document does not allow remote HTTP/HTTPS URLs; send base64 data";
+      return false;
+    }
+    std::vector<uint8_t> raw_bytes;
+    std::string mime;
+    if (!kps::keel::gemma4::decode_ingest_data_uri_or_base64(
+            data_or_url, mime, raw_bytes, status, lim.max_bytes)) {
+      err = "invalid pdf base64: " + status.message;
+      return false;
+    }
+    if (!kps::keel::gemma4::ingest_pdf(raw_bytes, lim, tools, bundle, status)) {
+      err = "failed to decode PDF: " + status.message;
+      return false;
+    }
+  }
+
+  const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
+  const auto policy = kps::keel::biweave_vision::BiweaveIngestPolicy::ForDory2();
+  const int32_t total_pages = static_cast<int32_t>(bundle.items.size());
+  int32_t page_num = 0;
+  for (size_t i = 0u; i < bundle.items.size(); ++i) {
+    if (bundle.items[i].kind != kps::keel::gemma4::BundleItemKind::Image) continue;
+    ++page_num;
+    kps::keel::gemma4::ImageBuffer img;
+    int http_code = 200;
+    std::string ierr;
+    if (!bundle.items[i].image.to_image_buffer(img, http_code, ierr)) {
+      err = "failed to convert PDF page image: " + ierr;
+      return false;
+    }
+    const std::string_view page_txt =
+        (i < bundle.pdf_page_texts.size()) ? std::string_view(bundle.pdf_page_texts[i]) : std::string_view{};
+    int32_t non_ws = 0;
+    for (unsigned char c : page_txt) {
+      if (c > ' ') ++non_ws;
+    }
+    const int32_t page_tok_cap = std::min<int32_t>(
+        std::max<int32_t>(64, opts.vision_max_tokens),
+        (non_ws < 32) ? 512 : 256);
+    const int64_t max_px = static_cast<int64_t>(page_tok_cap) *
+                           static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                           static_cast<int64_t>(vcfg.spatial_unit_px());
+    auto clip = kps::keel::biweave_vision::preprocess_biweave_image(img, vcfg, max_px);
+    if (clip.num_merged_tokens <= 0) continue;
+
+    const auto pfacts = tetractys::PdfDocumentDeterminist::analyze_page(
+        page_num, total_pages, static_cast<int32_t>(lim.pdf_render_dpi),
+        page_txt, img, clip, bundle.items[i].image.content_sha256);
+    const std::string phdr = tetractys::PdfDocumentDeterminist::format_page_header(pfacts);
+    mm.media_facts.pdf_pages.push_back(pfacts);
+
+    const size_t clip_idx = mm.vision_clips.size();
+    const int32_t n_toks = clip.num_merged_tokens;
+    mm.vision_clips.push_back(std::move(clip));
+
+    mm.segments.push_back(Dory2PromptSegment{
+        Dory2PromptSegmentKind::TemplateText, phdr + policy.boi_token, 0, 0, 0});
+    mm.segments.push_back(Dory2PromptSegment{
+        Dory2PromptSegmentKind::VisionTokens, {}, clip_idx, 0, n_toks});
+    mm.segments.push_back(Dory2PromptSegment{
+        Dory2PromptSegmentKind::TemplateText, policy.eoi_token, 0, 0, 0});
+    if (non_ws >= 32) {
+      const std::string safe_txt = kps::keel::biweave_vision::sanitize_biweave_untrusted_text(page_txt);
+      if (!safe_txt.empty()) {
+        mm.segments.push_back(Dory2PromptSegment{
+            Dory2PromptSegmentKind::UntrustedText, "\n" + safe_txt + "\n", 0, 0, 0});
+      }
+    }
+  }
+  if (page_num == 0) {
+    err = "PDF ingest produced 0 renderable pages";
+    return false;
+  }
   return true;
 }
 
@@ -310,14 +460,33 @@ namespace detail {
     }
   }
 
+  const uint32_t total_chunks = static_cast<uint32_t>(chunks.size());
+  uint32_t c_idx_1based = 0u;
   for (auto& ch : chunks) {
     if (ch.num_audio_tokens <= 0) continue;
+    ++c_idx_1based;
+    kps::keel::ast::AstTagResult ast_res{};
+    bool has_ast = false;
+    if (opts.modality_bank != nullptr && opts.modality_bank->has_ast_tagger()) {
+      bool pure_speech = true;
+      std::string aerr;
+      if (opts.modality_bank->tag_audio_pcm_cached(
+              ch.mono_f32, ch.sample_rate, ch.content_sha256, ast_res, pure_speech, aerr)) {
+        has_ast = true;
+      }
+    }
+    const auto afacts = tetractys::AcousticProsodyDeterminist::analyze(
+        ch.mono_f32, static_cast<int32_t>(ch.sample_rate), ch.num_audio_tokens,
+        ch.content_sha256, has_ast ? &ast_res : nullptr);
+    const std::string ahdr = tetractys::AcousticProsodyDeterminist::format_chunk_header(
+        c_idx_1based, total_chunks, ch.start_ms, ch.end_ms, &afacts);
+    mm.media_facts.audio_streams.push_back(afacts);
+
     const int32_t n_aud = ch.num_audio_tokens;
-    const std::string ts = kps::keel::biweave_vision::format_biweave_timestamp_tag(ch.start_ms, ch.end_ms);
     const size_t chunk_idx = mm.audio_chunks.size();
     mm.audio_chunks.push_back(std::move(ch));
     mm.segments.push_back(Dory2PromptSegment{
-        Dory2PromptSegmentKind::TemplateText, ts + policy.boa_token, 0, 0, 0});
+        Dory2PromptSegmentKind::TemplateText, ahdr + policy.boa_token, 0, 0, 0});
     mm.segments.push_back(Dory2PromptSegment{
         Dory2PromptSegmentKind::AudioTokens, {}, chunk_idx, 0, n_aud});
     mm.segments.push_back(Dory2PromptSegment{
@@ -407,31 +576,58 @@ namespace detail {
     }
   }
 
+  mm.media_facts.av_sync = tetractys::TemporalAvSyncDeterminist::analyze_video(ingested);
+  const uint32_t total_pairs = static_cast<uint32_t>(ingested.pairs.size());
+  const int32_t v_mh = ingested.clip.merged_h;
+  const int32_t v_mw = ingested.clip.merged_w;
   const size_t clip_idx = mm.vision_clips.size();
   mm.vision_clips.push_back(std::move(ingested.clip));
 
   const size_t aud_base_idx = mm.audio_chunks.size();
+  std::vector<tetractys::AudioStreamFacts> vid_aud_facts;
   if (policy.extract_audio) {
+    vid_aud_facts.reserve(ingested.audio_chunks.size());
     for (auto& ch : ingested.audio_chunks) {
+      kps::keel::ast::AstTagResult ast_res{};
+      bool has_ast = false;
+      if (opts.modality_bank != nullptr && opts.modality_bank->has_ast_tagger()) {
+        bool pure_speech = true;
+        std::string aerr;
+        if (opts.modality_bank->tag_audio_pcm_cached(
+                ch.mono_f32, ch.sample_rate, ch.content_sha256, ast_res, pure_speech, aerr)) {
+          has_ast = true;
+        }
+      }
+      auto af = tetractys::AcousticProsodyDeterminist::analyze(
+          ch.mono_f32, static_cast<int32_t>(ch.sample_rate), ch.num_audio_tokens,
+          ch.content_sha256, has_ast ? &ast_res : nullptr);
+      vid_aud_facts.push_back(af);
+      mm.media_facts.audio_streams.push_back(std::move(af));
       mm.audio_chunks.push_back(std::move(ch));
     }
   }
 
+  const uint32_t total_aud_chunks = static_cast<uint32_t>(vid_aud_facts.size());
   for (const auto& seg : ingested.timeline) {
     if (seg.num_tokens <= 0) continue;
     const bool is_vis = (seg.kind == kps::keel::biweave_vision::BiweaveTimelineKind::Vision);
     if (!is_vis && !policy.extract_audio) continue;
-    const std::string ts = kps::keel::biweave_vision::format_biweave_timestamp_tag(seg.start_ms, seg.end_ms);
     if (is_vis) {
+      const std::string vhdr = tetractys::TemporalAvSyncDeterminist::format_video_pair_header(
+          seg.item_index + 1u, total_pairs, seg.start_ms, seg.end_ms, v_mh, v_mw);
       mm.segments.push_back(Dory2PromptSegment{
-          Dory2PromptSegmentKind::TemplateText, ts + policy.boi_token, 0, 0, 0});
+          Dory2PromptSegmentKind::TemplateText, vhdr + policy.boi_token, 0, 0, 0});
       mm.segments.push_back(Dory2PromptSegment{
           Dory2PromptSegmentKind::VisionTokens, {}, clip_idx, seg.token_offset, seg.num_tokens});
       mm.segments.push_back(Dory2PromptSegment{
           Dory2PromptSegmentKind::TemplateText, policy.eoi_token, 0, 0, 0});
     } else {
+      const tetractys::AudioStreamFacts* afp =
+          (seg.item_index < vid_aud_facts.size()) ? &vid_aud_facts[seg.item_index] : nullptr;
+      const std::string ahdr = tetractys::AcousticProsodyDeterminist::format_chunk_header(
+          seg.item_index + 1u, total_aud_chunks, seg.start_ms, seg.end_ms, afp);
       mm.segments.push_back(Dory2PromptSegment{
-          Dory2PromptSegmentKind::TemplateText, ts + policy.boa_token, 0, 0, 0});
+          Dory2PromptSegmentKind::TemplateText, ahdr + policy.boa_token, 0, 0, 0});
       mm.segments.push_back(Dory2PromptSegment{
           Dory2PromptSegmentKind::AudioTokens, {}, aud_base_idx + seg.item_index, 0, seg.num_tokens});
       mm.segments.push_back(Dory2PromptSegment{
@@ -491,7 +687,9 @@ namespace detail {
             (void)detail::json_string_field(pobj, "type", ptype);
             if (ptype == "image_url" || ptype == "input_image" || ptype == "image" ||
                 ptype == "input_audio" || ptype == "audio" || ptype == "audio_url" ||
-                ptype == "video_url" || ptype == "input_video" || ptype == "video") {
+                ptype == "video_url" || ptype == "input_video" || ptype == "video" ||
+                ptype == "pdf" || ptype == "document" || ptype == "input_pdf" ||
+                ptype == "pdf_url" || ptype == "file") {
               saw_mm_part = true;
             }
           }
@@ -553,6 +751,9 @@ namespace detail {
             if (!detail::extract_audio_part(pobj, opts, out_mm, err)) return false;
           } else if (ptype == "video_url" || ptype == "input_video" || ptype == "video") {
             if (!detail::extract_video_part(pobj, opts, out_mm, err)) return false;
+          } else if (ptype == "pdf" || ptype == "document" || ptype == "input_pdf" ||
+                     ptype == "pdf_url" || ptype == "file") {
+            if (!detail::extract_pdf_part(pobj, opts, out_mm, err)) return false;
           } else {
             std::string ptext;
             if (detail::json_string_field(pobj, "text", ptext) && !ptext.empty()) {

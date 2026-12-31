@@ -748,6 +748,13 @@ class Dory2CudaEngine {
   [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_mm_.has_biweave_vision(); }
   [[nodiscard]] bool has_audio() const noexcept { return biweave_mm_.has_audio(); }
   [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_mm_.has_biweave_audio(); }
+  [[nodiscard]] bool has_ast_tagger() const noexcept { return biweave_mm_.has_ast_tagger(); }
+  [[nodiscard]] const biweave::BiweaveModalityBank& modality_bank() const noexcept {
+    return biweave_mm_.modality_bank();
+  }
+  [[nodiscard]] bool load_ast_audio_tagger(const std::filesystem::path& model_dir, std::string& err) {
+    return biweave_mm_.load_ast_audio_tagger(model_dir, err);
+  }
   [[nodiscard]] bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
