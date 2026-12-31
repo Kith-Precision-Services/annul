@@ -97,6 +97,18 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 The build needs CMake, a C++20 compiler and the PCRE2 headers (`pcre2-devel` on Fedora, `libpcre2-dev` on Debian and
 Ubuntu, `pcre2` in Homebrew).
 
+**Fast check (~15–30 s on a 2-core machine — smallest target that proves Annul builds and runs):**
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
+cmake --build build --target annul_dory2_prefix_batch_test -j
+./build/annul_dory2_prefix_batch_test
+```
+
+*(If you only want a server binary and no tests, pass `-DANNUL_BUILD_TESTS=OFF` and `--target annul_muse_serve` or `--target annul_dory2_serve` with your GPU backend flag below.)*
+
+**Full host test suite (all targets):**
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
 cmake --build build -j

@@ -3751,7 +3751,7 @@ class MuseGlimmerEngine {
           l_begin, l_end, /*use_prefill_streams=*/use_layer_groups
 #else
           , /*advance_pos=*/true, /*out_all_logits=*/nullptr,
-          l_begin, l_end, /*use_prefill_streams=*/use_layer_groups
+          l_begin, use_layer_groups ? l_end : -1, /*use_prefill_streams=*/use_layer_groups
 #endif
       );
       if (!ok) {

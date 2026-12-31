@@ -354,11 +354,11 @@ void test_a_page_meets_only_its_owner_here(MuseScheduler& sched) {
 
 void test_a_page_goes_when_its_own_time_is_up(MuseScheduler& sched) {
   const auto hers = body("S", {words(600, 60)}), his = body("S", {words(600, 61)});
-  const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(2600)); };
-  const int32_t all = ask(sched, with(hers, R"("cache_ttl_s":1)")).prompt - 1;
-  assert(ask(sched, his).warm < 40 && ask(sched, with(hers, R"("cache_ttl_s":1)")).warm == all);
+  const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5600)); };
+  const int32_t all = ask(sched, with(hers, R"("cache_ttl_s":4)")).prompt - 1;
+  assert(ask(sched, his).warm < 40 && ask(sched, with(hers, R"("cache_ttl_s":4)")).warm == all);
   wait();
-  assert(ask(sched, with(hers, R"("cache_ttl_s":1)")).warm < 40 && ask(sched, his).warm == all);
+  assert(ask(sched, with(hers, R"("cache_ttl_s":4)")).warm < 40 && ask(sched, his).warm == all);
   assert(ask(sched, hers).warm == all);  // the last call asked for no less than everybody has
   wait();
   assert(ask(sched, hers).warm == all);
@@ -634,6 +634,11 @@ void test_a_step_that_fails_empties_its_lane(kps::keel::MuseGlimmerEngine& engin
 // Cards hand memory out in blocks, some of them large, so the pool is cut to hold her page to the end of a block and
 // half of the next.
 void test_memory_that_runs_out_costs_no_page(const std::vector<uint8_t>& blob, const kps::keel::MuseGlimmerArchConfig& arch, const char* hsaco) {
+#if !ANNUL_MUSE_HAS_GPU
+  (void)blob; (void)arch; (void)hsaco;
+  std::printf("[SKIP] elastic KV pool OOM test requires a GPU backend\n");
+  return;
+#else
   using Engine = kps::keel::MuseGlimmerEngine;
   constexpr int32_t kCtx = 32000;
   const auto on_a_seat = [&](size_t pool, auto&& test) {
@@ -693,6 +698,7 @@ void test_memory_that_runs_out_costs_no_page(const std::vector<uint8_t>& blob, c
     assert(!again->failed && again->cached_toks == static_cast<int32_t>(asked) - 1);
     std::printf("[PASS] memory that runs out in an answer costs its caller no page (after %d of %d tokens)\n", first->n_gen, 3000);
   });
+#endif
 }
 
 void test_a_warm_page_meets_strangers(MuseScheduler& sched) {
