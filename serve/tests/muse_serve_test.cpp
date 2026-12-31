@@ -634,6 +634,11 @@ void test_a_step_that_fails_empties_its_lane(kps::keel::MuseGlimmerEngine& engin
 // Cards hand memory out in blocks, some of them large, so the pool is cut to hold her page to the end of a block and
 // half of the next.
 void test_memory_that_runs_out_costs_no_page(const std::vector<uint8_t>& blob, const kps::keel::MuseGlimmerArchConfig& arch, const char* hsaco) {
+#if !ANNUL_MUSE_HAS_GPU
+  (void)blob; (void)arch; (void)hsaco;
+  std::printf("[SKIP] elastic KV pool OOM test requires a GPU backend\n");
+  return;
+#else
   using Engine = kps::keel::MuseGlimmerEngine;
   constexpr int32_t kCtx = 32000;
   const auto on_a_seat = [&](size_t pool, auto&& test) {
@@ -693,6 +698,7 @@ void test_memory_that_runs_out_costs_no_page(const std::vector<uint8_t>& blob, c
     assert(!again->failed && again->cached_toks == static_cast<int32_t>(asked) - 1);
     std::printf("[PASS] memory that runs out in an answer costs its caller no page (after %d of %d tokens)\n", first->n_gen, 3000);
   });
+#endif
 }
 
 void test_a_warm_page_meets_strangers(MuseScheduler& sched) {
