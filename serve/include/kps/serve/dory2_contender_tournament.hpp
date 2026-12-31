@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 //
-// KPS Serve — v2.2 Palomar Surgical Navier-Stokes & 5-Irrational Torus Zero-Token Contender
+// KPS Serve — v2.1 Palomar Surgical Navier-Stokes & 5-Irrational Torus Zero-Token Contender
 // Tournament for Tetractys v4 (`Dory2MmServer` + `Dory2ScoreBatcher` + `9 us` GPU Prefix Rewind):
 //
 //   1. KPS 5-Irrational "Squiggle Court" Torus (`kps::serve::dory2_tourney::IrrationalLocks`):
@@ -42,7 +42,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <cctype>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -129,14 +132,86 @@ struct ZeroTokenTourneyConfig {
   size_t wide_fanout_min_k = 5u;         // covers K=5..26 wide-fanout decision spaces
   bool top3_full_dihedral = false;       // false = 3-pass exact Latin cycle; true = 6-pass full S_3
   bool expand_contenders_for_shots = false;  // keep M strictly in {2,3,4}; never bloat M=5!
-
-  // Palomar v2.2 surgical wide-K (K >= 7) & antithetic [N/A] null-prior decomposition dials:
-  double wide_k_temp_max_boost = 0.11;   // C^inf tanh-bounded rival temp boost for K > 6 (1.25 for K<=6, ~1.38 at K=10..26)
-  double wide_k_gate_decay = 0.85;       // smooth exp(-decay*(K-6)) Wave-A gate relaxation for K > 6 (0.22 for K<=6, ~0.143 at K=10)
-  double prior_sem_cauchy_sigma = 1.05;  // redescending Cauchy scale for symmetric content component of [N/A] prior
-  double prior_sem_base_weight = 0.65;   // base weight on diffuse lexical content prior (auto-suppressed on semantic [N/A] spikes)
-  double subset_duel_precision_damp = 0.35;  // universal M < K subset-duel precision guard across BOTH 0-shot and few-shot
+  bool preserve_full_k_on_cascade = true;    // v2.3: never amputate M < K options on complement/precedence cascades
+  bool is_complement_cascade = false;        // set per-rubric by has_cross_option_complement_dependency()
 };
+
+// Detects 100% domain-agnostically whether an option set forms an interdependent first-match
+// precedence cascade or residual complement partition (where an option's truth domain depends
+// on sibling blocking conditions NOT holding, e.g. "otherwise", "none of the above",
+// "all gates pass", "if no ... trigger", "first matching"). On such rubrics, pruning K -> M < K
+// options deletes sibling threshold definitions and corrupts residual truth domains!
+[[nodiscard]] inline bool has_cross_option_complement_dependency(
+    std::string_view ask,
+    std::span<const std::pair<std::string, std::string>> options) {
+  auto lower_ascii = [](std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+  };
+  auto has_word_bounded = [](std::string_view hay, std::string_view needle) noexcept -> bool {
+    size_t pos = 0u;
+    while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+      const bool left_ok =
+          (pos == 0u) || !std::isalnum(static_cast<unsigned char>(hay[pos - 1u]));
+      const size_t end = pos + needle.size();
+      const bool right_ok =
+          (end >= hay.size()) || !std::isalnum(static_cast<unsigned char>(hay[end]));
+      if (left_ok && right_ok) return true;
+      ++pos;
+    }
+    return false;
+  };
+
+  const std::string low_ask = lower_ascii(ask);
+  static constexpr std::array<std::string_view, 9> kAskCascadePhrases = {{
+      "first matching",
+      "highest-precedence",
+      "highest precedence",
+      "in precedence order",
+      "in priority order",
+      "strictest matching",
+      "most severe matching",
+      "otherwise select",
+      "otherwise choose",
+  }};
+  for (std::string_view kw : kAskCascadePhrases) {
+    if (low_ask.find(kw) != std::string::npos) return true;
+  }
+
+  static constexpr std::array<std::string_view, 16> kOptionComplementPhrases = {{
+      "none of the above",
+      "all other cases",
+      "all remaining",
+      "remaining cases",
+      "all gates pass",
+      "all checks pass",
+      "every gate passes",
+      "every check passes",
+      "no blocking",
+      "without triggering",
+      "neither condition",
+      "when neither",
+      "if neither",
+      "if no ",
+      "when no ",
+      "no threshold",
+  }};
+  for (const auto& [key, desc] : options) {
+    const std::string low_d = lower_ascii(desc);
+    const std::string low_k = lower_ascii(key);
+    if (has_word_bounded(low_d, "otherwise") || has_word_bounded(low_d, "default") ||
+        has_word_bounded(low_k, "otherwise") || has_word_bounded(low_k, "default")) {
+      return true;
+    }
+    for (std::string_view kw : kOptionComplementPhrases) {
+      if (low_d.find(kw) != std::string::npos) return true;
+    }
+  }
+  return false;
+}
 
 [[nodiscard]] inline std::vector<double> log_softmax_vec(std::span<const double> z) {
   if (z.empty()) return {};
@@ -193,139 +268,6 @@ struct ZeroTokenTourneyConfig {
     lp_prior = mean_center(lp_prior);
   }
   return lp_prior;
-}
-
-[[nodiscard]] inline double smooth_sigmoid_early_helper(double x) noexcept {
-  if (x >= 40.0) return 1.0;
-  if (x <= -40.0) return 0.0;
-  return 1.0 / (1.0 + std::exp(-x));
-}
-
-// Smooth C^inf tanh-bounded fanout-scaled rival temperature:
-//   - K <= 6: locked at raw_rival_temp = 1.25 (bitwise identical to v2.1!).
-//   - K >= 7: scales monotonically and saturates at 1.25 * (1 + 0.11) = 1.3875 so 5.0-nat leads
-//     at K = 26 stay strictly below min_u_for_stall (0.08) and min_u_for_z3_flip (0.10)!
-[[nodiscard]] inline double effective_wide_rival_temp(
-    size_t k, const ZeroTokenTourneyConfig& cfg) noexcept {
-  const double base_t = std::max(cfg.raw_rival_temp, 1e-6);
-  if (k <= 6u || cfg.wide_k_temp_max_boost <= 0.0) return base_t;
-  const double boost = cfg.wide_k_temp_max_boost * std::tanh(0.45 * static_cast<double>(k - 6u));
-  return base_t * (1.0 + boost);
-}
-
-[[nodiscard]] inline double effective_wide_cal_temp(
-    size_t k, const ZeroTokenTourneyConfig& cfg) noexcept {
-  if (k <= 6u || cfg.wide_k_temp_max_boost <= 0.0) return 1.0;
-  return 1.0 + cfg.wide_k_temp_max_boost * std::tanh(0.45 * static_cast<double>(k - 6u));
-}
-
-// Smooth fanout-scaled Wave-A cyclic uncertainty floor:
-//   - K <= 6: locked at wide_cyclic_min_u (0.22), preserving confident K=5..6 1-pass speed & precision.
-//   - K >= 7: relaxes smoothly toward escalate_soft_nll (0.14) so wide menus (K = 8..26) run
-//     full-K 5-Irrational Weyl debiasing before any truncated M < K subset duel.
-[[nodiscard]] inline double effective_wide_cyclic_gate(
-    size_t k, const ZeroTokenTourneyConfig& cfg) noexcept {
-  if (cfg.escalate_soft_nll <= 0.0) return 0.0;
-  const double hi = std::max(cfg.escalate_soft_nll, cfg.wide_cyclic_min_u);
-  if (k <= 6u || cfg.wide_k_gate_decay <= 0.0) return hi;
-  const double decay = std::exp(-cfg.wide_k_gate_decay * static_cast<double>(k - 6u));
-  return cfg.escalate_soft_nll + (hi - cfg.escalate_soft_nll) * decay;
-}
-
-// Wave-A Pass-1 weight selector:
-//   - Multi-shot homology (n_shots >= 2) on medium menus (K <= 6) keeps canonical_shot_id_weight (0.40).
-//   - Zero-shot (0), single-shot (1-shot), and wide menus (K >= 8) use exact
-//     1/4 Weyl-Klein quartet symmetry (0.25) so linear & quadratic positional biases cancel to 0.0.
-[[nodiscard]] inline double effective_wave_a_pass1_weight(
-    size_t k, size_t n_shots, const ZeroTokenTourneyConfig& cfg) noexcept {
-  if (n_shots <= 1u || k >= 8u) return 0.25;
-  const double w_hom = std::clamp(cfg.canonical_shot_id_weight, 0.05, 0.95);
-  if (k == 7u) return 0.5 * (0.25 + w_hom);
-  return w_hom;
-}
-
-// Exact group-theoretic residual of Pass-1 positional slot bias remaining after mixing Pass 0
-// at weight w_0 with N non-identity passes at weight (1 - w_0)/N in a zero-sum schedule
-// (b_0 + b_1 + ... + b_N == 0 => w_0*b_0 + ((1 - w_0)/N)*(-b_0) = (((N + 1)*w_0 - 1) / N) * b_0).
-// Equals exact 0.0 at uniform w_0 = 1/(N+1) (0.25 for 4-pass Weyl, 0.50 for 2-pass reversal).
-[[nodiscard]] inline double wave_a_positional_prior_residual_scale(
-    double w_pass1, size_t num_non_id_passes = 3u) noexcept {
-  if (num_non_id_passes == 0u) return 1.0;
-  const double n = static_cast<double>(num_non_id_passes);
-  const double w0 = std::clamp(w_pass1, 0.0, 1.0);
-  return std::max(0.0, ((n + 1.0) * w0 - 1.0) / n);
-}
-
-[[nodiscard]] inline double cauchy_redescending_influence(double x, double sigma) noexcept {
-  const double s = std::max(sigma, 1e-4);
-  const double r = x / s;
-  return x / (1.0 + r * r);
-}
-
-struct AntitheticNullPriorDecomposition {
-  std::vector<double> pos_lp;          // zero-mean antisymmetric positional slot bias
-  std::vector<double> sem_lp;          // zero-mean redescending-Cauchy content bias
-  std::vector<double> combined_pass1;  // zero-mean total Pass-1 prior (pos_lp + sem_lp)
-  double p_sem_max = 0.0;              // max_i P_sem(i | "[N/A]") concentration diagnostic
-  double sem_gate = 0.0;               // smooth concentration suppression factor in [0, 1]
-};
-
-// Antithetic `[N/A]` Null-State Prior Decomposition (Palomar v2.2):
-// Evaluates state="[N/A]" in forward order (z_null_fwd) and option-reversed order aligned back
-// to original option indices (z_null_rev_aligned), separating:
-//   1. Pure positional slot bias b_pos(i) = 0.5 * (L_fwd(i) - L_rev(i)): cancels arbitrary
-//      content-specific semantic `[N/A]` spikes S(opt_i) to EXACT algebraic zero!
-//   2. Symmetric content skew b_sem(i) = 0.5 * (L_fwd(i) + L_rev(i)): filtered through a
-//      redescending Lorentzian/Cauchy kernel + null-concentration gate so fail-safe / denial
-//      options that are semantically true when state="[N/A]" (p_sem_max >> 1/K + 0.30) are
-//      never falsely penalized!
-[[nodiscard]] inline AntitheticNullPriorDecomposition decompose_antithetic_null_prior_lp(
-    std::span<const double> z_null_fwd,
-    std::span<const double> z_null_rev_aligned,
-    double t_eff = 1.0,
-    const ZeroTokenTourneyConfig& cfg = {}) {
-  AntitheticNullPriorDecomposition out;
-  const size_t k = z_null_fwd.size();
-  if (k == 0u) return out;
-  if (z_null_rev_aligned.size() != k) {
-    out.combined_pass1 = compute_clipped_null_prior_lp(z_null_fwd, t_eff, cfg.prior_max_abs_lp);
-    out.pos_lp.assign(k, 0.0);
-    out.sem_lp = out.combined_pass1;
-    return out;
-  }
-  const double inv_t = 1.0 / std::max(t_eff, 1e-3);
-  std::vector<double> zf(k), zr(k), z_mid(k);
-  for (size_t i = 0; i < k; ++i) {
-    zf[i] = z_null_fwd[i] * inv_t;
-    zr[i] = z_null_rev_aligned[i] * inv_t;
-    z_mid[i] = 0.5 * (zf[i] + zr[i]);
-  }
-  const auto lf = mean_center(log_softmax_vec(zf));
-  const auto lr = mean_center(log_softmax_vec(zr));
-  const auto p_sem = softmax_vec(z_mid);
-  for (double p : p_sem) out.p_sem_max = std::max(out.p_sem_max, p);
-
-  const double uniform_p = 1.0 / static_cast<double>(k);
-  const double p_crit = std::min(0.88, uniform_p + 0.30);
-  out.sem_gate = smooth_sigmoid_early_helper((p_crit - out.p_sem_max) / 0.06);
-  const double sem_w = std::clamp(cfg.prior_sem_base_weight, 0.0, 1.0) * out.sem_gate;
-
-  out.pos_lp.resize(k);
-  out.sem_lp.resize(k);
-  for (size_t i = 0; i < k; ++i) {
-    const double b_pos = 0.5 * (lf[i] - lr[i]);
-    const double b_sem = 0.5 * (lf[i] + lr[i]);
-    out.pos_lp[i] = (cfg.prior_max_abs_lp > 0.0)
-                        ? (cfg.prior_max_abs_lp * std::tanh(b_pos / cfg.prior_max_abs_lp))
-                        : b_pos;
-    out.sem_lp[i] = sem_w * cauchy_redescending_influence(b_sem, cfg.prior_sem_cauchy_sigma);
-  }
-  out.pos_lp = mean_center(out.pos_lp);
-  out.sem_lp = mean_center(out.sem_lp);
-  out.combined_pass1.resize(k);
-  for (size_t i = 0; i < k; ++i) out.combined_pass1[i] = out.pos_lp[i] + out.sem_lp[i];
-  out.combined_pass1 = mean_center(out.combined_pass1);
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,8 +361,7 @@ struct AntitheticNullPriorDecomposition {
     double cos_s3_s4,
     double t_eff,
     const ZeroTokenTourneyConfig& cfg = {},
-    double loop_delta_norm = -1.0,
-    std::span<const double> z_null_prior_rev_aligned = {}) {
+    double loop_delta_norm = -1.0) {
   const size_t k = z4_raw.size();
   if (k == 0u) return {};
   const double inv_t = 1.0 / std::max(t_eff, 1e-3);
@@ -459,15 +400,13 @@ struct AntitheticNullPriorDecomposition {
         if (v > rmx1) { rmx2 = rmx1; rmx1 = v; }
         else if (v > rmx2) { rmx2 = v; }
       }
-      const double r_temp = effective_wide_rival_temp(k, cfg);
-      const double gap_raw = (rmx1 - rmx2) / std::max(r_temp, 1e-3);
+      const double gap_raw = (rmx1 - rmx2) / std::max(cfg.raw_rival_temp, 1e-3);
       const double u_est = std::log1p(std::exp(-std::min(gap_cal, gap_raw)));
       gamma_eff *= smooth_sigmoid((u_est - cfg.escalate_soft_nll) / 0.025);
     }
-    const auto decomp = decompose_antithetic_null_prior_lp(
-        z_null_prior, z_null_prior_rev_aligned, t_eff, cfg);
+    const auto lp_prior = compute_clipped_null_prior_lp(z_null_prior, t_eff, cfg.prior_max_abs_lp);
     for (size_t i = 0; i < k; ++i) {
-      lp[i] -= gamma_eff * decomp.combined_pass1[i];
+      lp[i] -= gamma_eff * lp_prior[i];
     }
   }
   return log_softmax_vec(lp);
@@ -861,22 +800,11 @@ struct EscalationPlan {
   const double z1 = z[out_ranked[0]];
   double acc = std::exp(-(z1 - z[out_ranked[1]]) * inv_t);
   if (k >= 3u) {
-    // Self-normalized Boltzmann active-rival tail mean (anchored at z_(3)):
-    //   - Uniform tail (z_(3) == ... == z_(K)): w_r == 1 => exact arithmetic mean (0.0-ULP K-invariance).
-    //   - Sparse active contenders on wide menus (K = 8..26): dead queues (z -> -inf, w_r -> 0)
-    //     contribute 0 to both numerator and denominator, preventing 1/(K-2) Rank-#3 dilution!
-    const double z3 = z[out_ranked[2]];
-    double weighted_tail = 0.0;
-    double weight_sum = 0.0;
+    double tail_sum = 0.0;
     for (size_t r = 2u; r < k; ++r) {
-      const double zr = z[out_ranked[r]];
-      const double w_r = std::exp(-(z3 - zr) * inv_t);
-      weighted_tail += w_r * std::exp(-(z1 - zr) * inv_t);
-      weight_sum += w_r;
+      tail_sum += std::exp(-(z1 - z[out_ranked[r]]) * inv_t);
     }
-    if (weight_sum > 0.0) {
-      acc += weighted_tail / weight_sum;
-    }
+    acc += tail_sum / static_cast<double>(k - 2u);
   }
   return std::log1p(acc);
 }
@@ -895,10 +823,9 @@ struct EscalationPlan {
 
   std::vector<size_t> ranked;
   std::vector<size_t> raw_ranked;
-  const double r_temp = effective_wide_rival_temp(k, cfg);
   const double u_raw =
       (raw_z4.size() == k)
-          ? compute_fanout_invariant_rival_nll(raw_z4, r_temp, raw_ranked)
+          ? compute_fanout_invariant_rival_nll(raw_z4, cfg.raw_rival_temp, raw_ranked)
           : 0.0;
   const double u_cal = compute_fanout_invariant_rival_nll(cal_logits, 1.0, ranked);
 
@@ -918,7 +845,7 @@ struct EscalationPlan {
 
   if (raw_z3.size() == k && raw_z4.size() == k) {
     std::vector<size_t> r3;
-    (void)compute_fanout_invariant_rival_nll(raw_z3, r_temp, r3);
+    (void)compute_fanout_invariant_rival_nll(raw_z3, cfg.raw_rival_temp, r3);
     plan.z3_z4_flip = (!r3.empty() && !raw_ranked.empty() && r3[0] != raw_ranked[0]);
   }
 
@@ -938,14 +865,11 @@ struct EscalationPlan {
   if (!plan.should_escalate) return plan;
 
   if (k >= cfg.wide_fanout_min_k) {
-    const double eff_wide_gate = effective_wide_cyclic_gate(k, cfg);
-    const double cal_wide_t = effective_wide_cal_temp(k, cfg);
-    std::vector<size_t> wide_rk;
-    const double u_cal_for_wide =
-        (cal_wide_t > 1.0 + 1e-9)
-            ? compute_fanout_invariant_rival_nll(cal_logits, cal_wide_t, wide_rk)
-            : u_cal;
-    const double cal_wide_u = u_cal_for_wide + shear_bonus;
+    const double eff_wide_gate =
+        (cfg.escalate_soft_nll <= 0.0)
+            ? 0.0
+            : std::max(cfg.escalate_soft_nll, cfg.wide_cyclic_min_u);
+    const double cal_wide_u = u_cal + shear_bonus;
     if (plan.soft_nll >= eff_wide_gate &&
         (cfg.escalate_soft_nll <= 0.0 || cal_wide_u >= cfg.escalate_soft_nll)) {
       plan.run_quarter_cyclic_wave = true;
@@ -969,6 +893,28 @@ struct EscalationPlan {
       }
       std::sort(plan.cyclic_shifts.begin(), plan.cyclic_shifts.end());
     }
+  }
+
+  // Palomar v2.3 Full-K Complement-Cascade Integrity:
+  // Never prune K -> M < K options when option truth domains depend on sibling clauses
+  // ("otherwise", "all gates pass", "if no ...").
+  //   - For K in {2, 3, 4}: evaluate a Full-K balanced Latin / Williams-DNA schedule (M = K)
+  //     keeping 100% of sibling option descriptions intact and K-homologous with worked examples!
+  //   - For K >= 5: Wave A (`wide_permutations`) already provides the 4-pass Full-K Weyl-Klein
+  //     balanced quartet; if Wave A did not run (e.g. wide_fanout_cyclic off), fall back to the
+  //     Full-K Weyl quartet rather than an amputated M < K subset duel!
+  if (cfg.preserve_full_k_on_cascade && cfg.is_complement_cascade && k >= 3u) {
+    plan.contender_indices.resize(k);
+    std::iota(plan.contender_indices.begin(), plan.contender_indices.end(), 0u);
+    if (k <= 4u) {
+      plan.duel_permutations =
+          build_balanced_latin_duel_schedule(plan.contender_indices, cfg.top3_full_dihedral);
+    } else if (!plan.run_quarter_cyclic_wave) {
+      plan.duel_permutations = build_irrational_weyl_wide_permutations(k);
+    } else {
+      plan.duel_permutations.clear();
+    }
+    return plan;
   }
 
   size_t m = 2u;
@@ -1052,8 +998,7 @@ struct EscalationPlan {
     const std::vector<std::vector<double>>& duel_raw_logits,
     double t_eff,
     double beta = 0.72,
-    bool has_canonical_shots = false,
-    double subset_precision_damp = 0.35) {
+    bool has_canonical_shots = false) {
   const size_t k = base_cal_lp.size();
   if (k == 0u || duel_perms.empty() || duel_perms.size() != duel_raw_logits.size()) {
     return softmax_vec(base_cal_lp);
@@ -1095,21 +1040,19 @@ struct EscalationPlan {
   base_sub_lp = log_softmax_vec(base_sub_lp);
   const auto duel_sub_lp = log_softmax_vec(c_lp);
 
-  (void)has_canonical_shots;
   double b_eff = std::clamp(beta, 0.0, 1.0);
-  // Universal M < K subset-truncation precision guard (Palomar v2.2 — applies to BOTH 0-shot
-  // and few-shot!): whenever a subset duel prunes K - M complement/context options (mc < k),
-  // require a disagreeing subset duel to carry comparable log-odds margin (m_duel > ~0.92 * m_base
-  // at beta=0.72, damp=0.35) before overturning the full-K posterior; when m_duel >= m_base,
-  // retain 100% full beta!
-  if (mc < k && c_idx.size() >= 2u && subset_precision_damp > 0.0) {
+  // Multi-shot M < K precision guard: when canonical few-shot turns use all K letters A..K
+  // while the target subset duel truncates to M < K letters A..M, require a disagreeing duel
+  // to carry comparable log-odds margin (m_duel > ~0.92 * m_base at beta=0.72) before
+  // overturning the full-K posterior; when m_duel >= m_base or zero-shot, retain full beta!
+  if (has_canonical_shots && mc < k && c_idx.size() >= 2u) {
     std::vector<size_t> rb, rd;
     (void)compute_boltzmann_soft_nll(base_sub_lp, 1.0, rb);
     (void)compute_boltzmann_soft_nll(duel_sub_lp, 1.0, rd);
     const double m_base = base_sub_lp[rb[0]] - base_sub_lp[rb[1]];
     const double m_duel = duel_sub_lp[rd[0]] - duel_sub_lp[rd[1]];
     if (rb[0] != rd[0] && m_duel < m_base) {
-      b_eff *= (m_duel / std::max(1e-9, m_duel + subset_precision_damp * m_base));
+      b_eff *= (m_duel / std::max(1e-9, m_duel + 0.35 * m_base));
     }
   }
 

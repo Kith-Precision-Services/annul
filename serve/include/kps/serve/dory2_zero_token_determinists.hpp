@@ -1,25 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 //
-// KPS Serve — v2 Certified 128-Bit Interval, Buckingham-Pi & Besicovitch-Irrational
-// Zero-Token Determinists for Tetractys v4 (Dory 2.0):
+// KPS Serve — Palomar v2.3 Pareto-Locked 128-Bit Interval, Buckingham-Pi & Besicovitch
+// Zero-Token Numeric/Comparison Determinists for Tetractys v4 (Dory 2.0):
 //
 //   1. Overflow-Free ExactRational (__int128 gcd-normalized p/q with Euclid continued-fraction
 //      zero-overflow 256-bit-equivalent comparison) + ExactInterval128 ([lo, hi] outward-rounded
-//      rigorous interval certificates with 3-valued CertVerdict::True / False / Indeterminate,
-//      cf. Alpoge-Buckmaster Nov 2026 128-bit interval certificate verification).
-//   2. Dimensional Unit & Buckingham-Pi Normalizer:
-//      Scalar, Ratio (%/pp/bps), Time (ms..weeks), Bytes (B..TB), Currency ($/cents), and
-//      Buckingham-Pi Magnification Multipliers (`UnitDim::Multiplier`, canonical `"x"`, e.g. `2.5x`).
-//   3. Besicovitch Q(sqrt(2), sqrt(3), sqrt(5)) Irrational Linear-Form Metric Binding:
-//      Injective map Z_{\ge 0}^4 -> R over Q-linearly independent algebraic irrationals
-//      {phi^-2, sqrt(2), sqrt(3), sqrt(6)-1} eliminating accidental integer-score collisions
-//      while failing closed on true semantic ties (identical feature vectors).
-//   4. Track A/B/D Determinist Ledgers:
-//      Homologous baseline-vs-current deltas, pp rate deltas, Buckingham-Pi `*_ratio_x`,
-//      exact signed threshold boundary margins, complete interior partition intervals `[t_i, t_{i+1})`,
-//      Howard Hinnant proleptic Gregorian civil-calendar spans, Worked-Example -> Target structural
-//      deltas, and order-invariant pre-state causal focus headers (100% label-free, fail-closed).
+//      rigorous interval certificates with 3-valued CertVerdict::True / False / Indeterminate).
+//   2. Expanded Dimensional Unit & Buckingham-Pi Normalizer:
+//      Scalar (with 15k / 1.2M count suffixes), Ratio (%/pp/bps), Time (us..weeks),
+//      Bytes (B..TB), Currency ($/cents), Throughput (rps/qps/krps), and Buckingham-Pi
+//      Magnification Multipliers (`UnitDim::Multiplier`, canonical `"x"`, e.g. `1.8x`).
+//   3. Multi-Format Realistic-Prose, JSON-Envelope, & Pipe-Table Fact Extractor:
+//      - Unwraps JSON string envelopes (`{"domain": ..., "context": "...\n..."}`) with escaped
+//        newlines/quotes while preserving structured scalar/boolean/date fields.
+//      - Parses Markdown/ASCII pipe tables (Metric-Row, Arm-Row, and 2-Column KV tables).
+//      - Recognizes both prefix (`canary_p99`) and suffix (`p99_canary`) homologous arm tokens,
+//        arrow transitions (`210 ms -> 268 ms`, `from 0.35% to 0.58%`), parenthetical/versus
+//        baselines (`0.58% (baseline 0.35%)`, `268 ms vs 210 ms baseline`), explicit signed
+//        prose deltas (`error rate increased by 0.18 pp`), and natural copula sentences
+//        (`Canary has soaked for 38 minutes`, `Order placed on 2026-02-10`).
+//   4. Strict Pareto-Lock Activation Gate & Token-Boundary Besicovitch Rubric Binding:
+//      - Exact underscore-delimited token matching (eliminating raw substring `.find()` traps
+//        such as `"age"` matching `"page"`/`"outage"` or `"at"` matching `"status"`).
+//      - Specific-domain-stem requirement (`c_domain_specific >= 1`, excluding generic measure
+//        heads like `"count"`, `"rate"`, `"time"` from binding unrelated subjects) + percentile
+//        and status-family conflict vetoes (`p95` != `p99`, `4xx` != `5xx`, `cpu` != `memory`).
+//      - Fires ONLY when >= 1 certified threshold binds under the Pareto Activation Contract;
+//        100% bitwise no-op (`applied == false`, `0` bytes mutated) on pure semantic prompts!
 
 #pragma once
 
@@ -49,7 +57,7 @@ namespace kps::serve::dory2_det {
 struct ExactRational {
   __int128 num = 0;
   __int128 den = 1;
-  bool valid = true;  // false ONLY if an arithmetic step overflowed 128-bit signed range
+  bool valid = true;
 
   constexpr ExactRational() noexcept = default;
   ExactRational(__int128 n, __int128 d = 1, bool ok = true) noexcept : valid(ok) {
@@ -173,8 +181,6 @@ struct ExactRational {
     return ExactRational(num < 0 ? -num : num, den, true);
   }
 
-  // Euclid continued-fraction exact comparison on positive rationals a/b vs c/d (a,b,c,d > 0):
-  // ZERO multiplications — mathematically immune to __int128 cross-multiply overflow!
   [[nodiscard]] static int cmp_pos_cf(__int128 a, __int128 b, __int128 c, __int128 d) noexcept {
     bool flip = false;
     while (true) {
@@ -190,7 +196,6 @@ struct ExactRational {
         const int res = (r1 == r2) ? 0 : ((r1 == 0) ? -1 : 1);
         return flip ? -res : res;
       }
-      // 1 / (r1/b) = b/r1 and 1 / (r2/d) = d/r2 -> inequality reverses!
       a = b;
       b = r1;
       c = d;
@@ -212,7 +217,6 @@ struct ExactRational {
       }
       return cmp_pos_cf(num, den, o.num, o.den);
     }
-    // Both strictly negative: -|a|/b vs -|c|/d -> reverse of |a|/b vs |c|/d
     return -cmp_pos_cf(-num, den, -o.num, o.den);
   }
 
@@ -251,7 +255,6 @@ struct ExactRational {
     __int128 scale = 1;
     for (size_t i = 0; i < places; ++i) scale *= 10;
 
-    // Overflow-safe integer + fractional extraction: whole = anum / den, rem = anum % den!
     const __int128 q_int = anum / den;
     const __int128 rem = anum % den;
     const bool exact_dec = (d == 1 && std::max(twos, fives) <= 6);
@@ -280,9 +283,6 @@ struct ExactRational {
 enum class CmpOp : uint8_t { Lt = 0, Le = 1, Gt = 2, Ge = 3, Eq = 4 };
 enum class CertVerdict : uint8_t { False = 0, True = 1, Indeterminate = 2 };
 
-// Rigorous 128-Bit Interval Enclosure [lo, hi] (lo <= x_true <= hi).
-// Exact point rationals satisfy lo == hi; outward-rounded bounds fail closed to Indeterminate
-// whenever a strict threshold falls inside (lo, hi)!
 struct ExactInterval128 {
   ExactRational lo;
   ExactRational hi;
@@ -296,7 +296,6 @@ struct ExactInterval128 {
 
   [[nodiscard]] bool is_point() const noexcept { return valid && (lo == hi); }
 
-  // Outward-rounded decimal interval enclosure at 10^-scale resolution (guaranteed lo <= x <= hi)
   static ExactInterval128 enclose_ratio(__int128 num, __int128 den, __int128 dec_scale = 1000000000LL) noexcept {
     ExactRational exact(num, den, den != 0);
     if (exact.valid && exact.den <= (static_cast<__int128>(1) << 62)) {
@@ -366,6 +365,7 @@ enum class UnitDim : uint8_t {
   Bytes = 3,       // base = 1 byte (binary 1024)
   Usd = 4,         // base = 1 USD
   Multiplier = 5,  // Buckingham-Pi dimensionless magnification factor (e.g. 2.5x baseline)
+  RatePerSec = 6,  // base = 1 req/s (rps, qps, krps, kqps)
 };
 
 struct UnitSpec {
@@ -391,21 +391,36 @@ struct UnitSpec {
 
 [[nodiscard]] inline std::optional<UnitSpec> lookup_unit(std::string_view raw) {
   const std::string u = ascii_lower(trim_ws(raw));
-  if (u.empty() || u == "count" || u == "items" || u == "requests" || u == "reqs" ||
-      u == "errors" || u == "events" || u == "samples" || u == "users" || u == "hosts") {
-    return UnitSpec{UnitDim::Scalar, ExactRational(1, 1), u.empty() ? "" : u};
+  if (u.empty() || u == "count" || u == "items" || u == "requests" || u == "request" ||
+      u == "reqs" || u == "req" || u == "errors" || u == "error" || u == "events" ||
+      u == "event" || u == "samples" || u == "sample" || u == "users" || u == "user" ||
+      u == "hosts" || u == "host" || u == "nodes" || u == "pods" || u == "incidents" ||
+      u == "calls" || u == "checks" || u == "probes" || u == "sessions" || u == "orders") {
+    const std::string canon =
+        (u == "request" || u == "req") ? "requests"
+        : (u == "sample") ? "samples"
+        : (u == "event") ? "events"
+        : (u == "user") ? "users"
+        : (u == "error") ? "errors"
+        : u;
+    return UnitSpec{UnitDim::Scalar, ExactRational(1, 1), canon};
   }
-  if (u == "%" || u == "pct" || u == "percent") {
+  if (u == "%" || u == "pct" || u == "percent" || u == "percentage") {
     return UnitSpec{UnitDim::Ratio, ExactRational(1, 1), "%"};
   }
-  if (u == "pp" || u == "percentage_points" || u == "pct_pts") {
+  if (u == "pp" || u == "percentage_points" || u == "percentage_point" ||
+      u == "pct_pts" || u == "pct_pt" || u == "percentage points" || u == "percentage point") {
     return UnitSpec{UnitDim::Ratio, ExactRational(1, 1), "pp"};
   }
-  if (u == "bps") {
+  if (u == "bps" || u == "bp" || u == "basis_points" || u == "basis_point" ||
+      u == "basis points" || u == "basis point") {
     return UnitSpec{UnitDim::Ratio, ExactRational(1, 100), "bps"};
   }
   if (u == "x" || u == "times" || u == "fold") {
     return UnitSpec{UnitDim::Multiplier, ExactRational(1, 1), "x"};
+  }
+  if (u == "us" || u == "usec" || u == "microsecond" || u == "microseconds") {
+    return UnitSpec{UnitDim::Time, ExactRational(1, 1000000), "us"};
   }
   if (u == "ms" || u == "msec" || u == "millisecond" || u == "milliseconds") {
     return UnitSpec{UnitDim::Time, ExactRational(1, 1000), "ms"};
@@ -446,6 +461,12 @@ struct UnitSpec {
   if (u == "cent" || u == "cents") {
     return UnitSpec{UnitDim::Usd, ExactRational(1, 100), "cents"};
   }
+  if (u == "rps" || u == "qps" || u == "req/s" || u == "reqs/s" || u == "requests/s") {
+    return UnitSpec{UnitDim::RatePerSec, ExactRational(1, 1), "rps"};
+  }
+  if (u == "krps" || u == "kqps") {
+    return UnitSpec{UnitDim::RatePerSec, ExactRational(1000, 1), "krps"};
+  }
   return std::nullopt;
 }
 
@@ -475,7 +496,7 @@ struct TypedQuantity {
 };
 
 // ---------------------------------------------------------------------------
-// 3. Howard Hinnant Exact Civil-Calendar & ISO-8601 Timestamp Math (Track B)
+// 3. Howard Hinnant Exact Civil-Calendar & ISO-8601 Timestamp Math
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] inline constexpr int64_t days_from_civil(int32_t y, uint32_t m, uint32_t d) noexcept {
@@ -487,7 +508,6 @@ struct TypedQuantity {
   return static_cast<int64_t>(era) * 146097LL + static_cast<int64_t>(doe) - 719468LL;
 }
 
-// Exact inverse bijection civil_from_days (verifies proleptic Gregorian round-trip isomorphism).
 [[nodiscard]] inline constexpr std::array<int32_t, 3> civil_from_days(int64_t z) noexcept {
   z += 719468LL;
   const int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
@@ -555,7 +575,7 @@ struct ParsedTimestamp {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Schema-Agnostic Fact, Buckingham-Pi Ratio, & Rubric Inequality Extractor
+// 4. Multi-Format Realistic-Prose, JSON-Envelope, & Pipe-Table Fact Extractor
 // ---------------------------------------------------------------------------
 
 struct ExtractedStateFacts {
@@ -563,6 +583,7 @@ struct ExtractedStateFacts {
   std::map<std::string, bool> booleans;
   std::map<std::string, std::string> strings;
   std::vector<ParsedTimestamp> timestamps;
+  bool has_homologous_pair = false;
 };
 
 [[nodiscard]] inline std::string normalize_key_ident(std::string_view raw) {
@@ -581,40 +602,16 @@ struct ExtractedStateFacts {
   return out;
 }
 
-[[nodiscard]] inline std::optional<TypedQuantity> try_parse_quantity_value(std::string_view raw) {
-  std::string s = trim_ws(raw);
-  while (!s.empty() && (s.back() == ',' || s.back() == ';')) s.pop_back();
-  if (s.empty()) return std::nullopt;
-
-  bool lead_usd = false;
-  size_t i = 0;
-  if (s[0] == '$') {
-    lead_usd = true;
-    i = 1;
-  } else if ((s[0] == '+' || s[0] == '-') && s.size() > 1 && s[1] == '$') {
-    lead_usd = true;
-    s.erase(1, 1);
+[[nodiscard]] inline std::vector<std::string> split_ident_tokens(std::string_view ident) {
+  std::vector<std::string> toks;
+  size_t pos = 0u;
+  while (pos < ident.size()) {
+    size_t us = ident.find('_', pos);
+    if (us == std::string_view::npos) us = ident.size();
+    if (us > pos) toks.emplace_back(ident.substr(pos, us - pos));
+    pos = us + 1u;
   }
-  if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
-  bool got_dig = false;
-  while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) ||
-                          s[i] == '.' || s[i] == ',')) {
-    if (std::isdigit(static_cast<unsigned char>(s[i]))) got_dig = true;
-    ++i;
-  }
-  if (!got_dig) return std::nullopt;
-  const std::string_view num_sv = std::string_view(s).substr(lead_usd && s[0] == '$' ? 1 : 0,
-                                                              i - (lead_usd && s[0] == '$' ? 1 : 0));
-  const auto qv = ExactRational::parse_decimal(num_sv);
-  if (!qv) return std::nullopt;
-
-  const std::string unit_tail = trim_ws(std::string_view(s).substr(i));
-  if (lead_usd && unit_tail.empty()) {
-    return TypedQuantity{*qv, *lookup_unit("$")};
-  }
-  const auto us = lookup_unit(unit_tail);
-  if (!us) return std::nullopt;
-  return TypedQuantity{*qv, *us};
+  return toks;
 }
 
 [[nodiscard]] inline bool is_thousands_comma_at(std::string_view s, size_t idx) noexcept {
@@ -631,96 +628,363 @@ struct ExtractedStateFacts {
   return true;
 }
 
+[[nodiscard]] inline std::optional<TypedQuantity> try_parse_quantity_value(std::string_view raw) {
+  std::string s = trim_ws(raw);
+  while (!s.empty() && (s.back() == ',' || s.back() == ';' || s.back() == '.')) s.pop_back();
+  s = trim_ws(s);
+  if (s.empty()) return std::nullopt;
+
+  bool lead_usd = false;
+  size_t i = 0;
+  if (s[0] == '$') {
+    lead_usd = true;
+    i = 1;
+  } else if ((s[0] == '+' || s[0] == '-') && s.size() > 1 && s[1] == '$') {
+    lead_usd = true;
+    s.erase(1, 1);
+  }
+  if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+  bool got_dig = false;
+  while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) ||
+                          s[i] == '.' || s[i] == ',')) {
+    if (s[i] == ',' && !is_thousands_comma_at(s, i)) break;
+    if (std::isdigit(static_cast<unsigned char>(s[i]))) got_dig = true;
+    ++i;
+  }
+  if (!got_dig) return std::nullopt;
+  const std::string_view num_sv = std::string_view(s).substr(
+      lead_usd && s[0] == '$' ? 1 : 0, i - (lead_usd && s[0] == '$' ? 1 : 0));
+  auto qv = ExactRational::parse_decimal(num_sv);
+  if (!qv) return std::nullopt;
+
+  // Optional compact magnitude suffix `k`/`K` (1,000) or `M` (1,000,000) on counts (e.g. "15k requests")
+  // strictly distinguished from "m" (minutes) or "ms" / "mb" / "kb"!
+  std::string unit_tail = trim_ws(std::string_view(s).substr(i));
+  if (!lead_usd && (i < s.size()) && (s[i] == 'k' || s[i] == 'K')) {
+    const std::string after_k = trim_ws(std::string_view(s).substr(i + 1u));
+    if (after_k.empty() || lookup_unit(after_k).has_value()) {
+      const auto us_after = lookup_unit(after_k);
+      if (!us_after || us_after->dim == UnitDim::Scalar) {
+        *qv = (*qv) * ExactRational(1000, 1);
+        unit_tail = after_k;
+      }
+    }
+  }
+
+  if (lead_usd && unit_tail.empty()) {
+    return TypedQuantity{*qv, *lookup_unit("$")};
+  }
+  const auto us = lookup_unit(unit_tail);
+  if (!us) return std::nullopt;
+  return TypedQuantity{*qv, *us};
+}
+
+// Canonicalizes diverse prose/table arm names into `"baseline"` vs `"canary"` (or `""` if not an arm).
+[[nodiscard]] inline std::string_view canonicalize_arm_token(std::string_view tok) noexcept {
+  if (tok == "baseline" || tok == "base" || tok == "control" || tok == "ctrl" ||
+      tok == "prev" || tok == "previous" || tok == "prior" || tok == "before" ||
+      tok == "prod" || tok == "production" || tok == "incumbent" || tok == "reference" ||
+      tok == "stable") {
+    return "baseline";
+  }
+  if (tok == "canary" || tok == "current" || tok == "cur" || tok == "treatment" ||
+      tok == "treat" || tok == "candidate" || tok == "cand" || tok == "after" ||
+      tok == "new" || tok == "experiment" || tok == "staged" || tok == "rollout") {
+    return "canary";
+  }
+  return {};
+}
+
 [[nodiscard]] inline bool is_homologous_arm_token(std::string_view tok) noexcept {
-  return tok == "baseline" || tok == "canary" || tok == "current" ||
-         tok == "control" || tok == "treatment" || tok == "prev" ||
-         tok == "before" || tok == "after";
+  return !canonicalize_arm_token(tok).empty();
 }
 
 inline void infer_unit_from_key_suffix(std::string_view key, TypedQuantity& qty) {
   if (!qty.unit.canonical.empty()) return;
-  if (key.size() > 3u && key.ends_with("_ms")) qty.unit = *lookup_unit("ms");
+  if (key.size() > 3u && key.ends_with("_us")) qty.unit = *lookup_unit("us");
+  else if (key.size() > 3u && key.ends_with("_ms")) qty.unit = *lookup_unit("ms");
   else if (key.size() > 2u && key.ends_with("_s")) qty.unit = *lookup_unit("s");
-  else if (key.size() > 4u && (key.ends_with("_sec") || key.ends_with("_secs"))) qty.unit = *lookup_unit("s");
-  else if ((key.size() > 4u && (key.ends_with("_min") || key.ends_with("_mins") || key.ends_with("_minutes"))) ||
-           key.starts_with("minutes_")) {
-    qty.unit = *lookup_unit("min");
-  } else if ((key.size() > 3u && (key.ends_with("_hr") || key.ends_with("_hrs") || key.ends_with("_hours"))) ||
-             key.starts_with("hours_")) {
-    qty.unit = *lookup_unit("h");
-  } else if ((key.size() > 5u && key.ends_with("_days")) || key.starts_with("days_")) {
-    qty.unit = *lookup_unit("days");
-  } else if ((key.size() > 6u && key.ends_with("_weeks")) || key.starts_with("weeks_")) {
-    qty.unit = *lookup_unit("weeks");
-  } else if (key.size() > 4u && (key.ends_with("_pct") || key.ends_with("_rate_pct"))) {
+  else if (key.size() > 4u && key.ends_with("_sec")) qty.unit = *lookup_unit("s");
+  else if (key.size() > 5u && key.ends_with("_secs")) qty.unit = *lookup_unit("s");
+  else if (key.size() > 4u && (key.ends_with("_min") || key.ends_with("_mins"))) qty.unit = *lookup_unit("min");
+  else if (key.size() > 8u && key.ends_with("_minutes")) qty.unit = *lookup_unit("min");
+  else if (key.size() > 6u && (key.ends_with("_hours") || key.ends_with("_hrs"))) qty.unit = *lookup_unit("h");
+  else if (key.size() > 5u && key.ends_with("_days")) qty.unit = *lookup_unit("days");
+  else if (key.size() > 4u && (key.ends_with("_pct") || key.ends_with("_rate_pct") || key.ends_with("_percent"))) {
     qty.unit = *lookup_unit("%");
+  } else if (key.size() > 3u && key.ends_with("_pp")) {
+    qty.unit = *lookup_unit("pp");
   } else if (key.size() > 4u && key.ends_with("_bps")) {
     qty.unit = *lookup_unit("bps");
-  } else if ((key.size() > 4u && (key.ends_with("_usd") || key.ends_with("_dollars"))) ||
-             key.starts_with("usd_")) {
+  } else if (key.size() > 4u && key.ends_with("_usd")) {
     qty.unit = *lookup_unit("$");
   } else if (key.size() > 2u && key.ends_with("_x")) {
     qty.unit = *lookup_unit("x");
+  } else if (key.size() > 4u && (key.ends_with("_rps") || key.ends_with("_qps"))) {
+    qty.unit = *lookup_unit("rps");
   }
 }
 
-// Extracts an optional `<arm> [=:]? <qty>` clause (e.g. "baseline 140" or "canary 272 ms").
-[[nodiscard]] inline std::optional<std::pair<std::string, TypedQuantity>>
-try_parse_arm_prefixed_quantity(std::string_view clause) {
-  std::string s = trim_ws(clause);
-  while (!s.empty() && (s.back() == ',' || s.back() == ';')) s.pop_back();
-  s = trim_ws(s);
-  if (s.empty()) return std::nullopt;
+// Records a quantity AND mirrors prefix/suffix arm keys (e.g. `p99_ms_canary` or `prod_error_rate`)
+// into canonical `baseline_<stem>` / `canary_<stem>` so homologous delta synthesis always fires!
+inline void store_quantity_with_arm_mirror(
+    const std::string& key,
+    TypedQuantity qty,
+    std::map<std::string, TypedQuantity>& out_quantities) {
+  if (key.empty() || key.size() > 64u) return;
+  infer_unit_from_key_suffix(key, qty);
+  out_quantities[key] = qty;
 
-  size_t p = 0u;
-  while (p < s.size() && std::isalpha(static_cast<unsigned char>(s[p]))) ++p;
-  if (p == 0u) return std::nullopt;
-  const std::string arm = ascii_lower(std::string_view(s).substr(0u, p));
-  if (!is_homologous_arm_token(arm)) return std::nullopt;
-
-  while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == ':' || s[p] == '=')) ++p;
-  if (p >= s.size()) return std::nullopt;
-  auto qty = try_parse_quantity_value(std::string_view(s).substr(p));
-  if (!qty) return std::nullopt;
-  return std::make_pair(arm, *qty);
+  const auto toks = split_ident_tokens(key);
+  if (toks.size() >= 2u) {
+    if (const auto arm_front = canonicalize_arm_token(toks.front()); !arm_front.empty()) {
+      std::string stem;
+      for (size_t i = 1u; i < toks.size(); ++i) {
+        if (!stem.empty()) stem.push_back('_');
+        stem += toks[i];
+      }
+      if (!stem.empty()) {
+        std::string canon_k = std::string(arm_front) + "_" + stem;
+        TypedQuantity q2 = qty;
+        infer_unit_from_key_suffix(canon_k, q2);
+        out_quantities.try_emplace(canon_k, q2);
+      }
+    } else if (const auto arm_back = canonicalize_arm_token(toks.back()); !arm_back.empty()) {
+      std::string stem;
+      for (size_t i = 0u; i + 1u < toks.size(); ++i) {
+        if (!stem.empty()) stem.push_back('_');
+        stem += toks[i];
+      }
+      if (!stem.empty()) {
+        std::string canon_k = std::string(arm_back) + "_" + stem;
+        TypedQuantity q2 = qty;
+        infer_unit_from_key_suffix(canon_k, q2);
+        out_quantities.try_emplace(canon_k, q2);
+      }
+    }
+  }
 }
 
-// Parses inline multi-arm comparison values such as:
-//   "baseline 140, canary 215" or "baseline 0.25 s, canary 272 ms"
+// Extracts `<arm> [=:]? <qty>` OR `<qty> [on|in|for]? <arm>` (e.g. "baseline 140" or "0.35% baseline").
+[[nodiscard]] inline std::optional<std::pair<std::string, TypedQuantity>>
+try_parse_arm_tagged_quantity(std::string_view clause) {
+  std::string s = trim_ws(clause);
+  while (!s.empty() && (s.front() == '(' || s.front() == '[')) s.erase(s.begin());
+  while (!s.empty() && (s.back() == ')' || s.back() == ']' || s.back() == ',' || s.back() == ';')) {
+    s.pop_back();
+  }
+  s = trim_ws(s);
+  const std::string low_s = ascii_lower(s);
+  for (std::string_view lead : {"vs. ", "vs ", "versus ", "compared to ", "against "}) {
+    if (low_s.starts_with(lead)) {
+      s = trim_ws(std::string_view(s).substr(lead.size()));
+      break;
+    }
+  }
+  if (s.empty()) return std::nullopt;
+
+  // Form 1: `<arm> [:|=|is|at|of]? <qty>`
+  {
+    size_t p = 0u;
+    while (p < s.size() && std::isalpha(static_cast<unsigned char>(s[p]))) ++p;
+    if (p > 0u) {
+      const std::string arm_raw = ascii_lower(std::string_view(s).substr(0u, p));
+      const auto canon = canonicalize_arm_token(arm_raw);
+      if (!canon.empty()) {
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == ':' || s[p] == '=')) ++p;
+        const std::string rem_low = ascii_lower(std::string_view(s).substr(p));
+        for (std::string_view cop : {"is ", "was ", "at ", "of "}) {
+          if (rem_low.starts_with(cop)) {
+            p += cop.size();
+            break;
+          }
+        }
+        if (p < s.size()) {
+          if (auto qty = try_parse_quantity_value(std::string_view(s).substr(p))) {
+            return std::make_pair(std::string(canon), *qty);
+          }
+        }
+      }
+    }
+  }
+
+  // Form 2: `<qty> [on|in|for]? <arm>` (e.g. "0.35% baseline", "210 ms on control")
+  {
+    size_t e = s.size();
+    while (e > 0u && std::isalpha(static_cast<unsigned char>(s[e - 1u]))) --e;
+    if (e < s.size() && e > 0u) {
+      const std::string tail_tok = ascii_lower(std::string_view(s).substr(e));
+      const auto canon = canonicalize_arm_token(tail_tok);
+      if (!canon.empty()) {
+        std::string head = trim_ws(std::string_view(s).substr(0u, e));
+        const std::string low_h = ascii_lower(head);
+        for (std::string_view prep : {" on", " in", " for", " at"}) {
+          if (low_h.size() > prep.size() && low_h.ends_with(prep)) {
+            head.resize(head.size() - prep.size());
+            head = trim_ws(head);
+            break;
+          }
+        }
+        if (auto qty = try_parse_quantity_value(head)) {
+          return std::make_pair(std::string(canon), *qty);
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// Parses comparative values on a metric stem:
+//   - "baseline 140, canary 215" / "baseline 0.25 s vs canary 272 ms"
+//   - "210 ms -> 268 ms" / "210 ms → 268 ms" / "from 0.35% to 0.58%"
+//   - "268 ms (baseline 210 ms)" / "0.58% (vs. 0.35% control)" / "0.58% vs 0.35% baseline"
 [[nodiscard]] inline bool try_extract_inline_arm_quantities(
     std::string_view metric_key,
     std::string_view raw_v,
     std::map<std::string, TypedQuantity>& out_quantities) {
+  std::string sv_str = trim_ws(raw_v);
+  if (sv_str.empty()) return false;
+
+  // Strip a known leading arm prefix on metric_key if value has `(baseline ...)` so stem stays clean!
+  std::string clean_stem(metric_key);
+  {
+    const auto m_toks = split_ident_tokens(metric_key);
+    if (m_toks.size() >= 2u) {
+      if (const auto af = canonicalize_arm_token(m_toks.front()); !af.empty()) {
+        clean_stem.clear();
+        for (size_t i = 1u; i < m_toks.size(); ++i) {
+          if (!clean_stem.empty()) clean_stem.push_back('_');
+          clean_stem += m_toks[i];
+        }
+      } else if (const auto ab = canonicalize_arm_token(m_toks.back()); !ab.empty()) {
+        clean_stem.clear();
+        for (size_t i = 0u; i + 1u < m_toks.size(); ++i) {
+          if (!clean_stem.empty()) clean_stem.push_back('_');
+          clean_stem += m_toks[i];
+        }
+      }
+    }
+  }
+  if (clean_stem.empty()) return false;
+
+  // 1. Arrow transition: `<qty_base> (->|=>|→) <qty_cur>`
+  for (std::string_view arrow : {"->", "=>", "\xe2\x86\x92"}) {
+    if (const size_t ap = sv_str.find(arrow); ap != std::string::npos) {
+      const std::string lhs = trim_ws(std::string_view(sv_str).substr(0u, ap));
+      std::string rhs = trim_ws(std::string_view(sv_str).substr(ap + arrow.size()));
+      if (const size_t lp = rhs.find('('); lp != std::string::npos) {
+        rhs = trim_ws(std::string_view(rhs).substr(0u, lp));
+      }
+      auto qb = try_parse_quantity_value(lhs);
+      auto qc = try_parse_quantity_value(rhs);
+      if (qb && qc) {
+        store_quantity_with_arm_mirror("baseline_" + clean_stem, *qb, out_quantities);
+        store_quantity_with_arm_mirror("canary_" + clean_stem, *qc, out_quantities);
+        return true;
+      }
+    }
+  }
+
+  // 2. `from <qty_base> to <qty_cur>`
+  {
+    const std::string low_v = ascii_lower(sv_str);
+    size_t fp = std::string::npos;
+    if (low_v.starts_with("from ")) fp = 5u;
+    else if (const size_t p = low_v.find(" from "); p != std::string::npos) fp = p + 6u;
+    if (fp != std::string::npos) {
+      if (const size_t tp = low_v.find(" to ", fp); tp != std::string::npos) {
+        const std::string lhs = trim_ws(std::string_view(sv_str).substr(fp, tp - fp));
+        std::string rhs = trim_ws(std::string_view(sv_str).substr(tp + 4u));
+        if (const size_t lp = rhs.find('('); lp != std::string::npos) {
+          rhs = trim_ws(std::string_view(rhs).substr(0u, lp));
+        }
+        auto qb = try_parse_quantity_value(lhs);
+        auto qc = try_parse_quantity_value(rhs);
+        if (qb && qc) {
+          store_quantity_with_arm_mirror("baseline_" + clean_stem, *qb, out_quantities);
+          store_quantity_with_arm_mirror("canary_" + clean_stem, *qc, out_quantities);
+          return true;
+        }
+      }
+    }
+  }
+
+  // 3. Parenthetical comparison: `<qty_primary> (baseline <qty_ref>)` or `<qty_primary> (vs. <qty_ref> control)`
+  if (const size_t lp = sv_str.find('('); lp != std::string::npos) {
+    const size_t rp = sv_str.find(')', lp + 1u);
+    if (rp != std::string::npos && rp > lp + 1u) {
+      const std::string head = trim_ws(std::string_view(sv_str).substr(0u, lp));
+      const std::string inside = trim_ws(std::string_view(sv_str).substr(lp + 1u, rp - lp - 1u));
+      auto q_head = try_parse_quantity_value(head);
+      auto aq_in = try_parse_arm_tagged_quantity(inside);
+      if (q_head && aq_in) {
+        const std::string other_arm = (aq_in->first == "baseline") ? "canary" : "baseline";
+        store_quantity_with_arm_mirror(aq_in->first + "_" + clean_stem, aq_in->second, out_quantities);
+        store_quantity_with_arm_mirror(other_arm + "_" + clean_stem, *q_head, out_quantities);
+        return true;
+      }
+    }
+  }
+
+  // 4. `vs` / `versus` / `compared to` two-arm inline form:
+  //    e.g. "268 ms vs 210 ms baseline" or "baseline 210 ms vs canary 268 ms"
+  {
+    const std::string low_v = ascii_lower(sv_str);
+    for (std::string_view sep_kw : {" vs. ", " vs ", " versus ", " compared to ", " / "}) {
+      if (const size_t sp = low_v.find(sep_kw); sp != std::string::npos) {
+        const std::string_view lhs = std::string_view(sv_str).substr(0u, sp);
+        const std::string_view rhs = std::string_view(sv_str).substr(sp + sep_kw.size());
+        const auto a1 = try_parse_arm_tagged_quantity(lhs);
+        const auto a2 = try_parse_arm_tagged_quantity(rhs);
+        if (a1 && a2 && a1->first != a2->first) {
+          store_quantity_with_arm_mirror(a1->first + "_" + clean_stem, a1->second, out_quantities);
+          store_quantity_with_arm_mirror(a2->first + "_" + clean_stem, a2->second, out_quantities);
+          return true;
+        }
+        if (!a1 && a2) {
+          if (auto q1 = try_parse_quantity_value(lhs)) {
+            const std::string other_arm = (a2->first == "baseline") ? "canary" : "baseline";
+            store_quantity_with_arm_mirror(other_arm + "_" + clean_stem, *q1, out_quantities);
+            store_quantity_with_arm_mirror(a2->first + "_" + clean_stem, a2->second, out_quantities);
+            return true;
+          }
+        }
+        if (a1 && !a2) {
+          if (auto q2 = try_parse_quantity_value(rhs)) {
+            const std::string other_arm = (a1->first == "baseline") ? "canary" : "baseline";
+            store_quantity_with_arm_mirror(a1->first + "_" + clean_stem, a1->second, out_quantities);
+            store_quantity_with_arm_mirror(other_arm + "_" + clean_stem, *q2, out_quantities);
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Comma/semicolon separated arm list: "baseline 140, canary 215"
   std::vector<std::pair<std::string, TypedQuantity>> parsed;
   size_t i = 0u;
-  while (i < raw_v.size()) {
+  while (i < sv_str.size()) {
     size_t j = i;
-    while (j < raw_v.size()) {
-      if ((raw_v[j] == ',' || raw_v[j] == ';') && !is_thousands_comma_at(raw_v, j)) {
+    while (j < sv_str.size()) {
+      if ((sv_str[j] == ',' || sv_str[j] == ';') && !is_thousands_comma_at(sv_str, j)) {
         break;
       }
       ++j;
     }
-    const std::string_view part = raw_v.substr(i, j - i);
-    const auto aq = try_parse_arm_prefixed_quantity(part);
+    const std::string_view part = std::string_view(sv_str).substr(i, j - i);
+    const auto aq = try_parse_arm_tagged_quantity(part);
     if (!aq) return false;
     parsed.push_back(*aq);
     i = j + 1u;
   }
   if (parsed.empty()) return false;
-  for (auto& [arm, q] : parsed) {
-    const std::string full_k = arm + "_" + std::string(metric_key);
-    if (full_k.size() <= 64u) {
-      infer_unit_from_key_suffix(full_k, q);
-      out_quantities[full_k] = q;
-    }
+  for (const auto& [arm, q] : parsed) {
+    store_quantity_with_arm_mirror(arm + "_" + clean_stem, q, out_quantities);
   }
   return true;
 }
 
-// Strips an embedded parenthesized sample/window count qualifier from a metric header, e.g.:
-//   "Matched-window errors (50,000 requests each)" -> "Matched-window errors"
-// and records `window_requests = 50000` when the parenthesized quantity carries a request/sample unit.
 [[nodiscard]] inline std::string extract_parenthesized_window_qualifier(
     std::string_view raw_k,
     std::map<std::string, TypedQuantity>& out_quantities) {
@@ -731,7 +995,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
   }
   std::string inside = trim_ws(raw_k.substr(lp + 1u, rp - lp - 1u));
   const std::string low_in = ascii_lower(inside);
-  for (std::string_view tail : {" each", " per arm", " per group", " per side", " per bucket", " apiece"}) {
+  for (std::string_view tail : {" each", " per arm", " per group", " per side", " per bucket", " per cohort", " apiece"}) {
     if (low_in.size() > tail.size() && low_in.ends_with(tail)) {
       inside.resize(inside.size() - tail.size());
       inside = trim_ws(inside);
@@ -740,7 +1004,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
   }
   if (auto q = try_parse_quantity_value(inside)) {
     const std::string_view u = q->unit.canonical;
-    if ((u == "requests" || u == "reqs" || u == "samples" || u == "events" || u == "users") &&
+    if ((u == "requests" || u == "samples" || u == "events" || u == "users") &&
         q->value > ExactRational(0)) {
       out_quantities.try_emplace("window_requests", *q);
     }
@@ -754,57 +1018,472 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
   return cleaned;
 }
 
-[[nodiscard]] inline std::string unwrap_single_json_prose_envelope(std::string_view state) {
-  const std::string t = trim_ws(state);
-  if (t.size() < 12u || t.front() != '{' || t.back() != '}') return {};
-  size_t k0 = t.find('"');
-  if (k0 == std::string::npos) return {};
-  size_t k1 = t.find('"', k0 + 1u);
-  if (k1 == std::string::npos) return {};
-  const std::string key = ascii_lower(std::string_view(t).substr(k0 + 1u, k1 - k0 - 1u));
-  if (key != "context" && key != "record" && key != "facts" && key != "text") return {};
-  size_t colon = t.find(':', k1 + 1u);
-  if (colon == std::string::npos) return {};
-  size_t v0 = colon + 1u;
-  while (v0 < t.size() && (t[v0] == ' ' || t[v0] == '\t' || t[v0] == '\n' || t[v0] == '\r')) ++v0;
-  if (v0 >= t.size() || t[v0] != '"') return {};
-  std::string inner;
-  inner.reserve(t.size());
-  size_t i = v0 + 1u;
-  bool closed = false;
-  for (; i < t.size(); ++i) {
-    if (t[i] == '\\' && i + 1u < t.size()) {
-      const char nxt = t[++i];
-      if (nxt == 'n') inner.push_back('\n');
-      else if (nxt == 'r') inner.push_back('\n');
-      else if (nxt == 't') inner.push_back(' ');
-      else inner.push_back(nxt);
-    } else if (t[i] == '"') {
-      closed = true;
-      ++i;
-      break;
+// Unwraps top-level JSON string envelopes such as `{"domain":"...","context":"line1\nline2..."}`
+// by unescaping JSON string values (`\n`, `\t`, `\"`, `\\`) so embedded multi-line prose, bullets,
+// and Markdown pipe tables inside JSON string fields are extracted identically to raw text!
+[[nodiscard]] inline std::string unwrap_json_prose_envelopes(std::string_view state) {
+  const std::string trimmed = trim_ws(state);
+  if (trimmed.size() < 4u || trimmed.front() != '{' || trimmed.back() != '}') {
+    return std::string(state);
+  }
+  std::string out;
+  out.reserve(trimmed.size() + 32u);
+  size_t i = 1u;
+  const size_t end = trimmed.size() - 1u;
+
+  auto parse_json_str = [&](size_t& p) -> std::optional<std::string> {
+    if (p >= end || trimmed[p] != '"') return std::nullopt;
+    ++p;
+    std::string res;
+    while (p < end) {
+      const char c = trimmed[p++];
+      if (c == '"') return res;
+      if (c == '\\' && p < end) {
+        const char esc = trimmed[p++];
+        switch (esc) {
+          case 'n': res.push_back('\n'); break;
+          case 'r': res.push_back('\n'); break;
+          case 't': res.push_back('\t'); break;
+          case '"': res.push_back('"'); break;
+          case '\\': res.push_back('\\'); break;
+          case '/': res.push_back('/'); break;
+          default: res.push_back(esc); break;
+        }
+      } else {
+        res.push_back(c);
+      }
+    }
+    return std::nullopt;
+  };
+
+  bool parsed_any_field = false;
+  while (i < end) {
+    while (i < end && (std::isspace(static_cast<unsigned char>(trimmed[i])) || trimmed[i] == ',')) ++i;
+    if (i >= end) break;
+    if (trimmed[i] != '"') return std::string(state);
+    const auto k = parse_json_str(i);
+    if (!k) return std::string(state);
+    while (i < end && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+    if (i >= end || trimmed[i] != ':') return std::string(state);
+    ++i;
+    while (i < end && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+    if (i >= end) break;
+
+    if (trimmed[i] == '"') {
+      const auto v = parse_json_str(i);
+      if (!v) return std::string(state);
+      parsed_any_field = true;
+      const std::string low_k = ascii_lower(*k);
+      const bool is_prose_container =
+          (low_k == "context" || low_k == "text" || low_k == "body" || low_k == "summary" ||
+           low_k == "report" || low_k == "telemetry" || low_k == "details" || low_k == "notes" ||
+           low_k == "situation" || low_k == "description" || low_k == "record") &&
+          (v->find('\n') != std::string::npos || v->find(':') != std::string::npos ||
+           v->find('|') != std::string::npos || v->size() > 48u);
+      if (is_prose_container) {
+        out += *v;
+        out.push_back('\n');
+      } else {
+        out += *k + ": " + *v + "\n";
+      }
     } else {
-      inner.push_back(t[i]);
+      // Capture nested object, array, number, bool, or null verbatim
+      const size_t v0 = i;
+      int depth = 0;
+      bool in_q = false;
+      while (i < end) {
+        const char vc = trimmed[i];
+        if (vc == '"' && (i == v0 || trimmed[i - 1u] != '\\')) in_q = !in_q;
+        if (!in_q) {
+          if (vc == '{' || vc == '[') ++depth;
+          else if (vc == '}' || vc == ']') {
+            if (depth > 0) --depth;
+            else break;
+          } else if (vc == ',' && depth == 0) {
+            break;
+          }
+        }
+        ++i;
+      }
+      const std::string raw_val = trim_ws(std::string_view(trimmed).substr(v0, i - v0));
+      parsed_any_field = true;
+      out += *k + ": " + raw_val + "\n";
     }
   }
-  if (!closed) return {};
-  while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')) ++i;
-  if (i + 1u != t.size() || t[i] != '}') return {};
-  if (inner.find('\n') == std::string::npos && inner.find(':') == std::string::npos) return {};
-  return inner;
+  return parsed_any_field ? out : std::string(state);
 }
 
-[[nodiscard]] inline ExtractedStateFacts extract_state_facts(std::string_view state) {
-  ExtractedStateFacts out;
-  const std::string unwrapped_buf = unwrap_single_json_prose_envelope(state);
-  if (!unwrapped_buf.empty()) state = unwrapped_buf;
+// Parses Markdown / ASCII pipe tables (`| col1 | col2 | ... |`) in any orientation:
+//   - Metric-Row tables: `| Metric | Baseline | Canary |`
+//   - Arm-Row tables:    `| Cohort | 5xx Error Rate | P99 Latency |`
+//   - 2-Col KV tables:   `| Soak Duration | 38 minutes |`
+inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts& out) {
+  auto split_pipe_row = [](std::string_view line) -> std::vector<std::string> {
+    std::string s = trim_ws(line);
+    if (s.find('|') == std::string::npos) return {};
+    if (!s.empty() && s.front() == '|') s.erase(s.begin());
+    if (!s.empty() && s.back() == '|') s.pop_back();
+    std::vector<std::string> cells;
+    size_t p = 0u;
+    while (p <= s.size()) {
+      size_t q = s.find('|', p);
+      if (q == std::string::npos) q = s.size();
+      cells.push_back(trim_ws(std::string_view(s).substr(p, q - p)));
+      if (q == s.size()) break;
+      p = q + 1u;
+    }
+    return cells;
+  };
+  auto is_sep_row = [](const std::vector<std::string>& cells) -> bool {
+    if (cells.empty()) return false;
+    for (const auto& c : cells) {
+      if (c.empty()) continue;
+      for (char ch : c) {
+        if (ch != '-' && ch != ':' && ch != ' ') return false;
+      }
+    }
+    return true;
+  };
 
-  // Smart comma & delimiter normalizer (Palomar v2.1):
-  //   1. Never splits thousands-grouped numbers (`50,000`, `$1,250.00`),
-  //   2. Never splits commas inside `(...)` or `[...]`,
-  //   3. Splits top-level commas ONLY when the following clause up to the next top-level
-  //      delimiter contains an unquoted `:` or `=` (keeping inline values like
-  //      `baseline 140, canary 215` intact on one key-value line!).
+  std::vector<std::vector<std::string>> cur_table;
+  auto flush_table = [&]() {
+    if (cur_table.size() < 2u) {
+      cur_table.clear();
+      return;
+    }
+    const auto& hdr = cur_table.front();
+    if (hdr.size() < 2u) {
+      cur_table.clear();
+      return;
+    }
+    // Check if header columns 1..N are homologous arms (`| Metric | Baseline | Canary |`)
+    std::vector<std::string> col_arms(hdr.size());
+    size_t arm_cols = 0u;
+    for (size_t c = 1u; c < hdr.size(); ++c) {
+      const auto h_toks = split_ident_tokens(normalize_key_ident(hdr[c]));
+      for (const auto& ht : h_toks) {
+        if (const auto ca = canonicalize_arm_token(ht); !ca.empty()) {
+          col_arms[c] = std::string(ca);
+          ++arm_cols;
+          break;
+        }
+      }
+    }
+
+    for (size_t r = 1u; r < cur_table.size(); ++r) {
+      const auto& row = cur_table[r];
+      if (is_sep_row(row) || row.size() < 2u) continue;
+      const std::string c0_clean = extract_parenthesized_window_qualifier(row[0], out.quantities);
+      const std::string k0 = normalize_key_ident(c0_clean);
+      if (k0.empty()) continue;
+
+      if (arm_cols >= 1u) {
+        for (size_t c = 1u; c < row.size() && c < hdr.size(); ++c) {
+          if (col_arms[c].empty()) continue;
+          if (auto q = try_parse_quantity_value(row[c])) {
+            store_quantity_with_arm_mirror(col_arms[c] + "_" + k0, *q, out.quantities);
+          }
+        }
+        continue;
+      }
+
+      // Check Arm-Row orientation (`| Baseline | 0.35% | 210 ms |`)
+      std::string row_arm;
+      for (const auto& rt : split_ident_tokens(k0)) {
+        if (const auto ca = canonicalize_arm_token(rt); !ca.empty()) {
+          row_arm = std::string(ca);
+          break;
+        }
+      }
+      if (!row_arm.empty()) {
+        for (size_t c = 1u; c < row.size() && c < hdr.size(); ++c) {
+          const std::string hm = normalize_key_ident(
+              extract_parenthesized_window_qualifier(hdr[c], out.quantities));
+          if (hm.empty()) continue;
+          if (auto q = try_parse_quantity_value(row[c])) {
+            store_quantity_with_arm_mirror(row_arm + "_" + hm, *q, out.quantities);
+          }
+        }
+        continue;
+      }
+
+      // 2-Column Key-Value table (`| Soak Duration | 38 minutes |`)
+      if (row.size() == 2u) {
+        if (auto ts = try_parse_iso_date_prefix(k0, row[1])) {
+          out.timestamps.push_back(*ts);
+          out.strings[k0] = ts->raw_iso;
+        } else if (auto q = try_parse_quantity_value(row[1])) {
+          store_quantity_with_arm_mirror(k0, *q, out.quantities);
+        }
+      }
+    }
+    cur_table.clear();
+  };
+
+  size_t pos = 0u;
+  while (pos <= text.size()) {
+    size_t nl = text.find('\n', pos);
+    if (nl == std::string_view::npos) nl = text.size();
+    const std::string_view line = text.substr(pos, nl - pos);
+    pos = nl + 1u;
+    if (line.find('|') != std::string_view::npos) {
+      auto cells = split_pipe_row(line);
+      if (cells.size() >= 2u) {
+        cur_table.push_back(std::move(cells));
+        continue;
+      }
+    }
+    flush_table();
+  }
+  flush_table();
+}
+
+// Extracts natural-prose quantitative & ISO-date clauses from sentences lacking `:` / `=`:
+//   - Transitions: "5xx error rate rose from 0.35% to 0.58%", "p99 latency moved from 210 ms to 268 ms"
+//   - Copula / verb measurements: "canary p99 latency is 268 ms (baseline 210 ms)",
+//     "canary has soaked for 38 minutes across 14,200 requests", "burn rate stands at 1.8x"
+//   - Signed deltas: "error rate increased by 0.18 pp", "p99 latency regressed by 14.5%"
+//   - Prose ISO dates: "purchased on 2026-02-10 and requested on 2026-03-15"
+inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedStateFacts& out) {
+  std::string s = trim_ws(sentence);
+  while (!s.empty() && (s.front() == '-' || s.front() == '*')) {
+    s = trim_ws(std::string_view(s).substr(1u));
+  }
+  if (s.size() < 6u || s.find('|') != std::string::npos) return;
+
+  // 1. Scan for inline ISO-8601 dates (`YYYY-MM-DD`) preceded by an anchor word (`delivered on`, `purchased`, etc.)
+  for (size_t i = 0u; i + 10u <= s.size(); ++i) {
+    if (std::isdigit(static_cast<unsigned char>(s[i])) && s[i + 4u] == '-' && s[i + 7u] == '-') {
+      if (i > 0u && std::isalnum(static_cast<unsigned char>(s[i - 1u]))) continue;
+      const size_t ctx0 = (i > 36u) ? (i - 36u) : 0u;
+      const auto prev_toks = split_ident_tokens(normalize_key_ident(std::string_view(s).substr(ctx0, i - ctx0)));
+      std::string anchor = "event_date";
+      for (auto it = prev_toks.rbegin(); it != prev_toks.rend(); ++it) {
+        if (*it == "on" || *it == "at" || *it == "was" || *it == "is" || *it == "date") continue;
+        anchor = *it + "_date";
+        break;
+      }
+      if (auto ts = try_parse_iso_date_prefix(anchor, std::string_view(s).substr(i))) {
+        const bool dup = std::any_of(out.timestamps.begin(), out.timestamps.end(),
+                                     [&](const ParsedTimestamp& e) {
+                                       return e.raw_iso == ts->raw_iso && e.key == ts->key;
+                                     });
+        if (!dup) out.timestamps.push_back(*ts);
+        i += ts->raw_iso.size() - 1u;
+      }
+    }
+  }
+
+  // Split compound prose sentence on clause connectors (`, while `, `; `, `, and `, ` while `, ` across `)
+  std::vector<std::string> clauses;
+  {
+    const std::string low = ascii_lower(s);
+    size_t start = 0u;
+    for (size_t i = 0u; i < s.size(); ++i) {
+      if (s[i] == ',' && !is_thousands_comma_at(s, i)) {
+        // Keep `(baseline ...)` or `, canary 215` intact if followed by arm token!
+        const std::string after_c = trim_ws(std::string_view(s).substr(i + 1u));
+        const auto first_sp = after_c.find(' ');
+        const std::string first_w = ascii_lower(
+            first_sp == std::string::npos ? std::string_view(after_c)
+                                          : std::string_view(after_c).substr(0u, first_sp));
+        if (is_homologous_arm_token(first_w)) continue;
+        clauses.push_back(trim_ws(std::string_view(s).substr(start, i - start)));
+        start = i + 1u;
+      } else if (low.substr(i).starts_with(" while ") || low.substr(i).starts_with(" whereas ")) {
+        const size_t wlen = low.substr(i).starts_with(" whereas ") ? 9u : 7u;
+        clauses.push_back(trim_ws(std::string_view(s).substr(start, i - start)));
+        start = i + wlen;
+        i += wlen - 1u;
+      }
+    }
+    if (start < s.size()) clauses.push_back(trim_ws(std::string_view(s).substr(start)));
+    // Also surface parenthesized prose clauses (e.g. "(soaked for 50 minutes across 30k requests)")
+    // when they are not pure `<arm> <qty>` comparative baselines!
+    const size_t base_n = clauses.size();
+    for (size_t ci = 0u; ci < base_n; ++ci) {
+      const std::string& cc = clauses[ci];
+      const size_t lp = cc.find('(');
+      const size_t rp = (lp != std::string::npos) ? cc.find(')', lp + 1u) : std::string::npos;
+      if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1u) {
+        const std::string inside = trim_ws(std::string_view(cc).substr(lp + 1u, rp - lp - 1u));
+        if (!try_parse_arm_tagged_quantity(inside)) {
+          clauses.push_back("canary " + inside);
+        }
+      }
+    }
+  }
+
+  auto strip_subject_stopwords = [](std::string_view raw_subj) -> std::string {
+    const auto toks = split_ident_tokens(normalize_key_ident(raw_subj));
+    std::string res;
+    size_t kept = 0u;
+    // Keep last <= 5 content words so leading narrative ("During the afternoon window the canary p99 latency")
+    // trims cleanly to "canary_p99_latency"!
+    std::vector<std::string> clean;
+    for (const auto& t : toks) {
+      if (t == "the" || t == "a" || t == "an" || t == "and" || t == "but" || t == "with" ||
+          t == "currently" || t == "now" || t == "observed" || t == "measured" ||
+          t == "reported" || t == "recorded" || t == "has" || t == "had" || t == "have") {
+        continue;
+      }
+      clean.push_back(t);
+    }
+    const size_t start_idx = (clean.size() > 5u) ? (clean.size() - 5u) : 0u;
+    for (size_t i = start_idx; i < clean.size(); ++i) {
+      if (!res.empty()) res.push_back('_');
+      res += clean[i];
+      ++kept;
+    }
+    return (kept > 0u && res.size() <= 56u) ? res : std::string{};
+  };
+
+  for (const auto& cl : clauses) {
+    if (cl.empty()) continue;
+    const std::string low_c = ascii_lower(cl);
+
+    // Check embedded `across <N> [matched] requests/samples` window denominator!
+    for (std::string_view win_kw : {" across ", " over ", " out of ", " per "}) {
+      if (const size_t wp = low_c.find(win_kw); wp != std::string::npos) {
+        std::string tail = trim_ws(std::string_view(cl).substr(wp + win_kw.size()));
+        const std::string low_t = ascii_lower(tail);
+        if (low_t.starts_with("matched ")) tail = trim_ws(std::string_view(tail).substr(8u));
+        for (std::string_view sfx : {" per arm", " each", " apiece"}) {
+          if (ascii_lower(tail).ends_with(sfx)) {
+            tail.resize(tail.size() - sfx.size());
+            tail = trim_ws(tail);
+          }
+        }
+        if (auto wq = try_parse_quantity_value(tail)) {
+          if ((wq->unit.canonical == "requests" || wq->unit.canonical == "samples" ||
+               wq->unit.canonical == "events" || wq->unit.canonical == "users") &&
+              wq->value > ExactRational(0)) {
+            out.quantities.try_emplace("window_requests", *wq);
+          }
+        }
+      }
+    }
+
+    // A. `<subject> (rose|increased|climbed|moved|dropped|fell|went|shifted|regressed) from <q1> to <q2>`
+    struct TransVerb { std::string_view kw; };
+    static constexpr std::array<TransVerb, 10> kTransVerbs = {{
+        {" rose from "}, {" increased from "}, {" climbed from "}, {" moved from "},
+        {" went from "}, {" shifted from "}, {" regressed from "}, {" dropped from "},
+        {" fell from "}, {" decreased from "},
+    }};
+    bool matched_clause = false;
+    for (const auto& tv : kTransVerbs) {
+      if (const size_t vp = low_c.find(tv.kw); vp != std::string::npos) {
+        const std::string subj = strip_subject_stopwords(std::string_view(cl).substr(0u, vp));
+        const std::string rhs = "from " + std::string(std::string_view(cl).substr(vp + tv.kw.size()));
+        if (!subj.empty() && try_extract_inline_arm_quantities(subj, rhs, out.quantities)) {
+          matched_clause = true;
+          break;
+        }
+      }
+    }
+    if (matched_clause) continue;
+
+    // B. Signed delta verb: `<subject> (increased|rose|regressed|climbed|decreased|dropped|fell) by <qty>`
+    struct DeltaVerb { std::string_view kw; int sign; };
+    static constexpr std::array<DeltaVerb, 8> kDeltaVerbs = {{
+        {" increased by ", +1}, {" rose by ", +1}, {" regressed by ", +1}, {" climbed by ", +1},
+        {" jumped by ", +1}, {" decreased by ", -1}, {" dropped by ", -1}, {" fell by ", -1},
+    }};
+    for (const auto& dv : kDeltaVerbs) {
+      if (const size_t vp = low_c.find(dv.kw); vp != std::string::npos) {
+        std::string subj = strip_subject_stopwords(std::string_view(cl).substr(0u, vp));
+        // Strip leading canary/current arm token from delta subject stem
+        const auto stoks = split_ident_tokens(subj);
+        if (stoks.size() >= 2u && !canonicalize_arm_token(stoks.front()).empty()) {
+          subj.clear();
+          for (size_t ti = 1u; ti < stoks.size(); ++ti) {
+            if (!subj.empty()) subj.push_back('_');
+            subj += stoks[ti];
+          }
+        }
+        std::string val_part = trim_ws(std::string_view(cl).substr(vp + dv.kw.size()));
+        if (const size_t lp = val_part.find('('); lp != std::string::npos) {
+          val_part = trim_ws(std::string_view(val_part).substr(0u, lp));
+        }
+        if (!subj.empty()) {
+          if (auto dq = try_parse_quantity_value(val_part)) {
+            if (dv.sign < 0 && dq->value > ExactRational(0)) {
+              dq->value = ExactRational(-dq->value.num, dq->value.den, dq->value.valid);
+            }
+            if (dq->unit.canonical == "pp" || dq->unit.canonical == "bps") {
+              out.quantities[subj + "_delta_pp"] = *dq;
+            } else if (dq->unit.canonical == "%") {
+              out.quantities[subj + "_pct_change"] = *dq;
+              out.quantities.try_emplace(subj + "_delta_pp", *dq);
+            } else {
+              out.quantities[subj + "_delta"] = *dq;
+            }
+            matched_clause = true;
+            break;
+          }
+        }
+      }
+    }
+    if (matched_clause) continue;
+
+    // C. Soak / bake duration verbs: `soaked for 38 minutes`, `baked for 1.5 hours`
+    for (std::string_view skw : {" soaked for ", " baked for ", " baking for ", " soaking for "}) {
+      if (const size_t sp = low_c.find(skw); sp != std::string::npos) {
+        std::string val_part = trim_ws(std::string_view(cl).substr(sp + skw.size()));
+        for (std::string_view cut_kw : {" across ", " over ", " with ", " at "}) {
+          if (const size_t cp = ascii_lower(val_part).find(cut_kw); cp != std::string::npos) {
+            val_part = trim_ws(std::string_view(val_part).substr(0u, cp));
+          }
+        }
+        if (auto sq = try_parse_quantity_value(val_part); sq && sq->unit.dim == UnitDim::Time) {
+          const std::string key_name =
+              (skw.find("bak") != std::string_view::npos) ? "bake_duration" : "soak_duration";
+          out.quantities.try_emplace(key_name, *sq);
+          matched_clause = true;
+          break;
+        }
+      }
+    }
+    if (matched_clause) continue;
+
+    // D. Copula measurements: `<subject> (is|was|stands at|sits at|measured at|observed at|reached) <val>`
+    static constexpr std::array<std::string_view, 7> kCopulas = {{
+        " stands at ", " sits at ", " measured at ", " observed at ", " reached ", " is ", " was ",
+    }};
+    for (std::string_view cop : kCopulas) {
+      if (const size_t cp = low_c.find(cop); cp != std::string::npos) {
+        const std::string subj = strip_subject_stopwords(std::string_view(cl).substr(0u, cp));
+        if (subj.empty()) continue;
+        std::string rhs = trim_ws(std::string_view(cl).substr(cp + cop.size()));
+        for (std::string_view cut_kw : {" across ", " over ", " after "}) {
+          if (const size_t kp = ascii_lower(rhs).find(cut_kw); kp != std::string::npos) {
+            rhs = trim_ws(std::string_view(rhs).substr(0u, kp));
+          }
+        }
+        if (try_extract_inline_arm_quantities(subj, rhs, out.quantities)) {
+          break;
+        }
+        if (auto q = try_parse_quantity_value(rhs)) {
+          store_quantity_with_arm_mirror(subj, *q, out.quantities);
+          break;
+        }
+      }
+    }
+  }
+}
+
+[[nodiscard]] inline ExtractedStateFacts extract_state_facts(std::string_view raw_state) {
+  ExtractedStateFacts out;
+
+  // Step 0: Unwrap JSON string envelopes (`{"domain": ..., "context": "...\n..."}`) if present!
+  const std::string unwrapped = unwrap_json_prose_envelopes(raw_state);
+  const std::string_view state(unwrapped);
+
+  // Step 1: Parse any Markdown / ASCII pipe tables in the state
+  extract_pipe_table_facts(state, out);
+
+  // Step 2: Smart comma & delimiter normalizer for structured JSON/YAML/bullet/KV lines
   auto next_clause_has_kv_sep = [&](size_t comma_idx) noexcept -> bool {
     bool q2 = false;
     int depth2 = 0;
@@ -847,8 +1526,6 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
       norm.push_back('\n');
     } else if (!in_quotes && paren_depth == 0 && c == ',' &&
                !is_thousands_comma_at(state, i) && next_clause_has_kv_sep(i)) {
-      // Mark synthetic comma-split newlines with a trailing '\r' marker so bare arm continuations
-      // like "p99 latency: baseline=250ms, canary=272ms" can inherit the inline metric stem!
       norm += "\n\r";
     } else {
       norm.push_back(c);
@@ -875,7 +1552,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
     const bool indented =
         !from_comma_split && !raw_line.empty() && (raw_line.front() == ' ' || raw_line.front() == '\t');
     std::string seg = trim_ws(raw_line);
-    if (seg.empty()) continue;
+    if (seg.empty() || seg.find('|') != std::string::npos) continue;
     if (seg == "{") {
       brace_sections.push_back(pending_section);
       pending_section.clear();
@@ -901,7 +1578,24 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
       else if (!q && (seg[i] == ')' || seg[i] == ']') && pdepth > 0) --pdepth;
       else if (!q && pdepth == 0 && (seg[i] == ':' || seg[i] == '=')) { sep = i; break; }
     }
-    if (sep == std::string::npos || sep == 0) continue;
+    if (sep == std::string::npos || sep == 0) {
+      // Natural prose line without `:` or `=` -> split into sentences and extract prose facts!
+      size_t s0 = 0u;
+      for (size_t si = 0u; si < seg.size(); ++si) {
+        if (seg[si] == '.' && (si + 1u == seg.size() || seg[si + 1u] == ' ')) {
+          // Do not split "vs."!
+          const std::string tail3 =
+              (si >= 2u) ? ascii_lower(std::string_view(seg).substr(si - 2u, 3u)) : "";
+          if (tail3 == "vs.") continue;
+          extract_prose_sentence_facts(std::string_view(seg).substr(s0, si - s0), out);
+          s0 = si + 1u;
+        }
+      }
+      if (s0 < seg.size()) {
+        extract_prose_sentence_facts(std::string_view(seg).substr(s0), out);
+      }
+      continue;
+    }
 
     std::string raw_k = trim_ws(std::string_view(seg).substr(0, sep));
     std::string raw_v = trim_ws(std::string_view(seg).substr(sep + 1));
@@ -911,12 +1605,26 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
     if (raw_v.size() >= 2 && raw_v.front() == '"' && raw_v.back() == '"') {
       raw_v = raw_v.substr(1, raw_v.size() - 2);
     }
+    const std::string orig_raw_k = raw_k;
     raw_k = extract_parenthesized_window_qualifier(raw_k, out.quantities);
-    const std::string base_key = normalize_key_ident(raw_k);
-    if (base_key.empty() || base_key.size() > 64u) continue;
+    std::string base_key = normalize_key_ident(raw_k);
+    if (const auto canon_sec = canonicalize_arm_token(base_key); !canon_sec.empty()) {
+      base_key = std::string(canon_sec);
+    }
+    if (base_key.empty() || base_key.size() > 64u) {
+      extract_prose_sentence_facts(seg, out);
+      continue;
+    }
     if (raw_v.empty()) {
-      pending_section = base_key;
-      yaml_section = base_key;
+      const bool has_digit_in_hdr = std::any_of(
+          orig_raw_k.begin(), orig_raw_k.end(),
+          [](unsigned char ch) { return std::isdigit(ch) != 0; });
+      if (has_digit_in_hdr || orig_raw_k.size() > 28u) {
+        extract_prose_sentence_facts(orig_raw_k, out);
+      } else {
+        pending_section = base_key;
+        yaml_section = base_key;
+      }
       continue;
     }
     pending_section.clear();
@@ -924,8 +1632,12 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
     for (auto it = brace_sections.rbegin(); it != brace_sections.rend(); ++it) {
       if (!it->empty()) { active_pfx = *it; break; }
     }
-    if (active_pfx.empty() && indented && !yaml_section.empty()) {
+    if (active_pfx.empty() && !yaml_section.empty() &&
+        (indented || is_homologous_arm_token(yaml_section))) {
       active_pfx = yaml_section;
+    }
+    if (const auto canon_p = canonicalize_arm_token(active_pfx); !canon_p.empty()) {
+      active_pfx = std::string(canon_p);
     }
     std::string key =
         (!active_pfx.empty() && !base_key.starts_with(active_pfx + "_"))
@@ -933,7 +1645,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
             : base_key;
     if (from_comma_split && !inline_arm_metric.empty() && is_homologous_arm_token(base_key) &&
         active_pfx.empty()) {
-      key = base_key + "_" + inline_arm_metric;
+      key = std::string(canonicalize_arm_token(base_key)) + "_" + inline_arm_metric;
     }
     if (key.size() > 64u) continue;
 
@@ -955,29 +1667,37 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
       continue;
     }
 
-    if (!is_homologous_arm_token(base_key) &&
-        try_extract_inline_arm_quantities(key, raw_v, out.quantities)) {
+    if (try_extract_inline_arm_quantities(key, raw_v, out.quantities)) {
       inline_arm_metric = key;
       continue;
     }
 
     if (auto qty = try_parse_quantity_value(raw_v)) {
-      infer_unit_from_key_suffix(key, *qty);
-      out.quantities[key] = *qty;
+      store_quantity_with_arm_mirror(key, *qty, out.quantities);
       continue;
     }
 
     if (raw_v.size() <= 80u) {
       out.strings[key] = raw_v;
+    } else {
+      // Long prose value on a generic header key (e.g. "Summary: Canary p99 latency is 268 ms...")
+      size_t s0 = 0u;
+      for (size_t si = 0u; si < raw_v.size(); ++si) {
+        if (raw_v[si] == '.' && (si + 1u == raw_v.size() || raw_v[si + 1u] == ' ')) {
+          const std::string tail3 =
+              (si >= 2u) ? ascii_lower(std::string_view(raw_v).substr(si - 2u, 3u)) : "";
+          if (tail3 == "vs.") continue;
+          extract_prose_sentence_facts(std::string_view(raw_v).substr(s0, si - s0), out);
+          s0 = si + 1u;
+        }
+      }
+      if (s0 < raw_v.size()) {
+        extract_prose_sentence_facts(std::string_view(raw_v).substr(s0), out);
+      }
     }
   }
 
-  // Synthesize elapsed civil-calendar spans across ordered timestamp pairs (Track B):
-  //   - Exact 2-timestamp state (`timestamps.size() == 2u`): unambiguous span -> `elapsed_days`
-  //   - Multi-timestamp state (`timestamps.size() >= 3u`, e.g. member_since + order_date +
-  //     delivery_date + request_date): NEVER collapse `max - min` into generic `elapsed_days`;
-  //     instead synthesize anchor-qualified `<anchor>_elapsed_days` against the latest event date
-  //     so rubric clauses ("within 30 days of delivery") bind only to the named anchor!
+  // Synthesize elapsed civil-calendar spans across ordered timestamp pairs
   if (out.timestamps.size() == 2u) {
     auto sorted_ts = out.timestamps;
     std::sort(sorted_ts.begin(), sorted_ts.end(),
@@ -1021,7 +1741,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
     }
   }
 
-  // Synthesize homologous deltas, pp rate deltas, AND Buckingham-Pi dimensionless magnification ratios!
+  // Synthesize homologous deltas, pp rate deltas, relative % changes, and Buckingham-Pi `*_ratio_x`!
   struct PrefixPair { std::string_view base_p; std::string_view cur_p; };
   static constexpr std::array<PrefixPair, 5> kPairs = {{
       {"baseline_", "canary_"},
@@ -1059,6 +1779,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
       const auto cur_aligned = cit->second.convert_to(base_q.unit);
       if (!cur_aligned) continue;
 
+      out.has_homologous_pair = true;
       const ExactRational diff = cur_aligned->value - base_q.value;
       if (diff.valid) {
         synth.emplace_back(stem + "_delta", TypedQuantity{diff, base_q.unit});
@@ -1071,22 +1792,24 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
                              TypedQuantity{cur_pp->value - base_pp->value, *lookup_unit("pp")});
         }
       }
-      // Buckingham-Pi dimensionless magnification factor M = x_cur / x_base (in "x") & % change
       if (base_q.value > ExactRational(0)) {
         const ExactRational mag_x = cur_aligned->value / base_q.value;
         if (mag_x.valid) {
           synth.emplace_back(stem + "_ratio_x", TypedQuantity{mag_x, *lookup_unit("x")});
         }
-        if (base_q.unit.dim != UnitDim::Ratio) {
-          const ExactRational rel_pct = (diff * ExactRational(100)) / base_q.value;
-          if (rel_pct.valid) {
+        const ExactRational rel_pct = (diff * ExactRational(100)) / base_q.value;
+        if (rel_pct.valid) {
+          if (base_q.unit.dim != UnitDim::Ratio) {
             synth.emplace_back(stem + "_pct_change", TypedQuantity{rel_pct, *lookup_unit("%")});
+          } else {
+            synth.emplace_back(stem + "_relative_pct_change", TypedQuantity{rel_pct, *lookup_unit("%")});
           }
         }
       }
       if (base_q.unit.dim == UnitDim::Scalar &&
           (stem.find("error") != std::string::npos || stem.find("fail") != std::string::npos ||
-           stem.find("timeout") != std::string::npos || stem.find("drop") != std::string::npos)) {
+           stem.find("timeout") != std::string::npos || stem.find("drop") != std::string::npos ||
+           stem.find("5xx") != std::string::npos || stem.find("500") != std::string::npos)) {
         const auto db = find_denom(bp);
         const auto dc = find_denom(cp);
         if (db && dc) {
@@ -1114,7 +1837,7 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Besicovitch Irrational Linear-Form Rubric Binding & Certified Clause Ledger
+// 5. Token-Bounded Besicovitch Rubric Binding & Pareto-Locked Factual Ledger
 // ---------------------------------------------------------------------------
 
 [[nodiscard]] inline const char* cmp_op_str(CmpOp op) noexcept {
@@ -1142,26 +1865,182 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
 struct RubricThreshold {
   CmpOp op = CmpOp::Ge;
   TypedQuantity threshold;
-  std::string context_words;  // local lowercased words preceding threshold (NEVER option letters!)
+  std::string context_words;
 };
 
 [[nodiscard]] inline std::vector<RubricThreshold> extract_rubric_thresholds(std::string_view rubric) {
   std::vector<RubricThreshold> out;
-  const std::string low = ascii_lower(rubric);
+  // Normalize Unicode ≥ (\xe2\x89\xa5) and ≤ (\xe2\x89\xa4) to ASCII `>=` and `<=` first
+  std::string norm_r;
+  norm_r.reserve(rubric.size() + 8u);
+  for (size_t i = 0u; i < rubric.size(); ++i) {
+    if (i + 2u < rubric.size() &&
+        static_cast<unsigned char>(rubric[i]) == 0xE2 &&
+        static_cast<unsigned char>(rubric[i + 1u]) == 0x89) {
+      const unsigned char b2 = static_cast<unsigned char>(rubric[i + 2u]);
+      if (b2 == 0xA5) { norm_r += ">="; i += 2u; continue; }
+      if (b2 == 0xA4) { norm_r += "<="; i += 2u; continue; }
+    }
+    norm_r.push_back(rubric[i]);
+  }
+  const std::string low = ascii_lower(norm_r);
   const size_t n = low.size();
 
+  auto parse_num_and_unit_at = [&](size_t start_p, TypedQuantity& out_qty, size_t& out_end_p) -> bool {
+    size_t p = start_p;
+    while (p < n && (low[p] == ' ' || low[p] == '\t')) ++p;
+    bool lead_usd = false;
+    if (p < n && low[p] == '$') { lead_usd = true; ++p; }
+    const size_t num0 = p;
+    if (p < n && (low[p] == '+' || low[p] == '-')) ++p;
+    bool got_dig = false;
+    while (p < n && (std::isdigit(static_cast<unsigned char>(low[p])) ||
+                     low[p] == '.' || low[p] == ',')) {
+      if (low[p] == ',' && !is_thousands_comma_at(low, p)) break;
+      if (std::isdigit(static_cast<unsigned char>(low[p]))) got_dig = true;
+      ++p;
+    }
+    if (!got_dig) return false;
+    std::string_view num_sv = std::string_view(low).substr(num0, p - num0);
+    while (!num_sv.empty() && (num_sv.back() == '.' || num_sv.back() == ',')) {
+      num_sv.remove_suffix(1);
+      --p;
+    }
+    auto qv = ExactRational::parse_decimal(num_sv);
+    if (!qv) return false;
+
+    bool had_k_mult = false;
+    if (!lead_usd && p < n && low[p] == 'k' &&
+        (p + 1u >= n || !std::isalpha(static_cast<unsigned char>(low[p + 1u])))) {
+      *qv = (*qv) * ExactRational(1000, 1);
+      had_k_mult = true;
+      ++p;
+    }
+
+    while (p < n && (low[p] == ' ' || low[p] == '\t')) ++p;
+    const size_t u0 = p;
+    if (p < n && low[p] == '%') {
+      ++p;
+    } else {
+      while (p < n && (std::isalpha(static_cast<unsigned char>(low[p])) ||
+                       low[p] == '_' || low[p] == '/')) {
+        ++p;
+      }
+    }
+    const std::string_view unit_sv = std::string_view(low).substr(u0, p - u0);
+    std::optional<UnitSpec> us = lead_usd ? lookup_unit("$") : lookup_unit(unit_sv);
+    if (!us && (unit_sv == "percentage" || unit_sv == "basis")) {
+      size_t p2 = p;
+      while (p2 < n && (low[p2] == ' ' || low[p2] == '\t')) ++p2;
+      const size_t u1 = p2;
+      while (p2 < n && std::isalpha(static_cast<unsigned char>(low[p2]))) ++p2;
+      const std::string two_w = std::string(unit_sv) + " " + std::string(low.substr(u1, p2 - u1));
+      if (auto u2 = lookup_unit(two_w)) {
+        us = u2;
+        p = p2;
+      }
+    }
+    if (!us) {
+      if (unit_sv == "business" || unit_sv == "working") return false;
+      if (unit_sv == "calendar" || unit_sv == "elapsed" || unit_sv == "full" ||
+          unit_sv == "total" || unit_sv == "sample" || unit_sv == "matched" ||
+          unit_sv == "consecutive") {
+        size_t p2 = p;
+        while (p2 < n && (low[p2] == ' ' || low[p2] == '\t')) ++p2;
+        const size_t u1 = p2;
+        while (p2 < n && (std::isalpha(static_cast<unsigned char>(low[p2])) || low[p2] == '_')) {
+          ++p2;
+        }
+        if (auto next_us = lookup_unit(std::string_view(low).substr(u1, p2 - u1));
+            next_us && !next_us->canonical.empty()) {
+          us = next_us;
+          p = p2;
+        }
+      }
+    }
+    if (!us) {
+      static constexpr std::array<std::string_view, 24> kClauseConnectors = {{
+          "", "and", "or", "if", "when", "where", "unless", "then", "else", "for", "to",
+          "in", "of", "on", "with", "by", "per", "from", "before", "after", "while", "that",
+          "minimum", "maximum",
+      }};
+      const bool is_connector = std::any_of(
+          kClauseConnectors.begin(), kClauseConnectors.end(),
+          [&](std::string_view kw) { return unit_sv == kw; });
+      if (!is_connector) return false;
+      us = lookup_unit(had_k_mult ? "requests" : "");
+      p = u0;
+    }
+    out_qty = TypedQuantity{*qv, *us};
+    out_end_p = p;
+    return true;
+  };
+
+  auto extract_local_ctx = [&](size_t op_idx, size_t prev_end) -> std::string {
+    size_t ctx0 = (op_idx > 64u) ? (op_idx - 64u) : 0u;
+    if (const size_t last_nl = low.rfind('\n', op_idx > 0 ? op_idx - 1 : 0);
+        last_nl != std::string::npos && last_nl + 1u > ctx0 && last_nl < op_idx) {
+      ctx0 = last_nl + 1u;
+    }
+    if (prev_end > ctx0 && prev_end < op_idx) {
+      const std::string local_seg =
+          normalize_key_ident(std::string_view(low).substr(prev_end, op_idx - prev_end));
+      bool has_subject_tok = false;
+      for (const auto& tok : split_ident_tokens(local_seg)) {
+        if (tok.size() >= 2u && tok != "and" && tok != "or" && tok != "but" &&
+            tok != "to" && tok != "nor" && tok != "yet" && tok != "is" && tok != "be") {
+          has_subject_tok = true;
+          break;
+        }
+      }
+      if (has_subject_tok) ctx0 = prev_end;
+    }
+    return normalize_key_ident(std::string_view(low).substr(ctx0, op_idx - ctx0));
+  };
+
   struct PhraseOp { std::string_view phrase; CmpOp op; };
-  static constexpr std::array<PhraseOp, 14> kPhrases = {{
+  static constexpr std::array<PhraseOp, 34> kPhrases = {{
       {">=", CmpOp::Ge}, {"<=", CmpOp::Le},
-      {"at least ", CmpOp::Ge}, {"no less than ", CmpOp::Ge},
-      {"at most ", CmpOp::Le}, {"no more than ", CmpOp::Le}, {"within ", CmpOp::Le},
-      {"up to ", CmpOp::Le}, {"exceeds ", CmpOp::Gt}, {"exceed ", CmpOp::Gt},
-      {"more than ", CmpOp::Gt}, {"over ", CmpOp::Gt}, {"greater than ", CmpOp::Gt},
-      {"less than ", CmpOp::Lt},
+      {"at least ", CmpOp::Ge}, {"no less than ", CmpOp::Ge}, {"no fewer than ", CmpOp::Ge},
+      {"minimum of ", CmpOp::Ge}, {"minimum ", CmpOp::Ge}, {"min of ", CmpOp::Ge},
+      {"at most ", CmpOp::Le}, {"no more than ", CmpOp::Le}, {"maximum of ", CmpOp::Le},
+      {"maximum ", CmpOp::Le}, {"max of ", CmpOp::Le}, {"capped at ", CmpOp::Le},
+      {"within ", CmpOp::Le}, {"up to ", CmpOp::Le},
+      {"exceeds ", CmpOp::Gt}, {"exceed ", CmpOp::Gt}, {"exceeding ", CmpOp::Gt},
+      {"more than ", CmpOp::Gt}, {"over ", CmpOp::Gt}, {"above ", CmpOp::Gt},
+      {"greater than ", CmpOp::Gt}, {"higher than ", CmpOp::Gt}, {"longer than ", CmpOp::Gt},
+      {"beyond ", CmpOp::Gt}, {"breaches ", CmpOp::Gt}, {"rises above ", CmpOp::Gt},
+      {"less than ", CmpOp::Lt}, {"under ", CmpOp::Lt}, {"below ", CmpOp::Lt},
+      {"lower than ", CmpOp::Lt}, {"fewer than ", CmpOp::Lt}, {"shorter than ", CmpOp::Lt},
   }};
 
   size_t prev_thr_end = 0u;
   for (size_t i = 0; i < n; ++i) {
+    // 1. Check `between <qty1> and <qty2>` band expression
+    if (i + 8u <= n && std::string_view(low).substr(i, 8u) == "between " &&
+        (i == 0u || !std::isalnum(static_cast<unsigned char>(low[i - 1u])))) {
+      TypedQuantity q1{}, q2{};
+      size_t e1 = 0u, e2 = 0u;
+      if (parse_num_and_unit_at(i + 8u, q1, e1)) {
+        size_t p_and = e1;
+        while (p_and < n && (low[p_and] == ' ' || low[p_and] == '\t')) ++p_and;
+        if (p_and + 4u <= n && std::string_view(low).substr(p_and, 4u) == "and ") {
+          if (parse_num_and_unit_at(p_and + 4u, q2, e2)) {
+            if (q1.unit.canonical.empty() && !q2.unit.canonical.empty()) q1.unit = q2.unit;
+            if (q1.unit.dim == q2.unit.dim) {
+              const std::string ctx = extract_local_ctx(i, prev_thr_end);
+              out.push_back(RubricThreshold{CmpOp::Ge, q1, ctx});
+              out.push_back(RubricThreshold{CmpOp::Le, q2, ctx});
+              prev_thr_end = e2;
+              i = (e2 > i) ? (e2 - 1u) : i;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Pre-number comparator phrases & symbols
     std::optional<CmpOp> matched_op;
     size_t after_op = i;
     for (const auto& po : kPhrases) {
@@ -1180,135 +2059,150 @@ struct RubricThreshold {
       matched_op = (low[i] == '>') ? CmpOp::Gt : CmpOp::Lt;
       after_op = i + 1;
     }
-    if (!matched_op && i + 6 <= n && std::string_view(low).substr(i, 6) == "under " &&
-        (i == 0 || !std::isalnum(static_cast<unsigned char>(low[i - 1])))) {
-      matched_op = CmpOp::Lt;
-      after_op = i + 6;
-    }
-    if (!matched_op) continue;
-
-    size_t p = after_op;
-    while (p < n && (low[p] == ' ' || low[p] == '\t')) ++p;
-    bool lead_usd = false;
-    if (p < n && low[p] == '$') { lead_usd = true; ++p; }
-    const size_t num0 = p;
-    if (p < n && (low[p] == '+' || low[p] == '-')) ++p;
-    bool got_dig = false;
-    while (p < n && (std::isdigit(static_cast<unsigned char>(low[p])) ||
-                     low[p] == '.' || low[p] == ',')) {
-      if (std::isdigit(static_cast<unsigned char>(low[p]))) got_dig = true;
-      ++p;
-    }
-    if (!got_dig) continue;
-    std::string_view num_sv = std::string_view(low).substr(num0, p - num0);
-    while (!num_sv.empty() && (num_sv.back() == '.' || num_sv.back() == ',')) {
-      num_sv.remove_suffix(1);
-      --p;
-    }
-    const auto qv = ExactRational::parse_decimal(num_sv);
-    if (!qv) continue;
-
-    while (p < n && (low[p] == ' ' || low[p] == '\t')) ++p;
-    const size_t u0 = p;
-    if (p < n && low[p] == '%') {
-      ++p;
-    } else {
-      while (p < n && (std::isalpha(static_cast<unsigned char>(low[p])) || low[p] == '_')) ++p;
-    }
-    const std::string_view unit_sv = std::string_view(low).substr(u0, p - u0);
-    std::optional<UnitSpec> us = lead_usd ? lookup_unit("$") : lookup_unit(unit_sv);
-    if (!us) {
-      // Fail-closed on business/working day qualifiers (civil elapsed_days != holiday calendar,
-      // and NEVER coerce "14 business days" into unitless Scalar 14!).
-      if (unit_sv == "business" || unit_sv == "working") {
-        i = (p > i) ? (p - 1) : i;
+    if (matched_op) {
+      TypedQuantity tq{};
+      size_t end_p = 0u;
+      if (parse_num_and_unit_at(after_op, tq, end_p)) {
+        std::string ctx = extract_local_ctx(i, prev_thr_end);
+        out.push_back(RubricThreshold{*matched_op, std::move(tq), std::move(ctx)});
+        prev_thr_end = end_p;
+        i = (end_p > i) ? (end_p - 1u) : i;
         continue;
       }
-      // Unwrap exact civil/total qualifiers ("30 calendar days", "1000 total requests").
-      if (unit_sv == "calendar" || unit_sv == "elapsed" || unit_sv == "full" ||
-          unit_sv == "total" || unit_sv == "sample") {
-        size_t p2 = p;
-        while (p2 < n && (low[p2] == ' ' || low[p2] == '\t')) ++p2;
-        const size_t u1 = p2;
-        while (p2 < n && (std::isalpha(static_cast<unsigned char>(low[p2])) || low[p2] == '_')) {
-          ++p2;
-        }
-        if (auto next_us = lookup_unit(std::string_view(low).substr(u1, p2 - u1));
-            next_us && !next_us->canonical.empty()) {
-          us = next_us;
-          p = p2;
-        }
-      }
-    }
-    if (!us) {
-      // Only treat bare numbers followed by punctuation or clause connectors as unitless Scalar;
-      // fail closed on unrecognized physical/domain units ("18 knots", "2.2 metres", "3 tiers").
-      static constexpr std::array<std::string_view, 22> kClauseConnectors = {{
-          "", "and", "or", "if", "when", "where", "unless", "then", "else", "for", "to",
-          "in", "of", "on", "with", "by", "per", "from", "before", "after", "while", "that",
-      }};
-      const bool is_connector = std::any_of(
-          kClauseConnectors.begin(), kClauseConnectors.end(),
-          [&](std::string_view kw) { return unit_sv == kw; });
-      if (!is_connector) {
-        i = (p > i) ? (p - 1) : i;
-        continue;
-      }
-      us = lookup_unit("");
-      p = u0;
     }
 
-    // Never cross '\n' line boundaries backwards, and never bleed across an earlier inequality
-    // on the same line when the intervening clause introduces its own subject tokens!
-    size_t ctx0 = (i > 56u) ? (i - 56u) : 0u;
-    if (const size_t last_nl = low.rfind('\n', i > 0 ? i - 1 : 0);
-        last_nl != std::string::npos && last_nl + 1u > ctx0 && last_nl < i) {
-      ctx0 = last_nl + 1u;
-    }
-    if (prev_thr_end > ctx0 && prev_thr_end < i) {
-      const std::string local_seg =
-          normalize_key_ident(std::string_view(low).substr(prev_thr_end, i - prev_thr_end));
-      bool has_subject_tok = false;
-      size_t sp = 0u;
-      while (sp < local_seg.size()) {
-        size_t us_pos = local_seg.find('_', sp);
-        if (us_pos == std::string::npos) us_pos = local_seg.size();
-        const std::string_view tok = std::string_view(local_seg).substr(sp, us_pos - sp);
-        sp = us_pos + 1u;
-        if (tok.size() >= 2u && tok != "and" && tok != "or" && tok != "but" &&
-            tok != "to" && tok != "nor" && tok != "yet" && tok != "is" && tok != "be") {
-          has_subject_tok = true;
-          break;
+    // 3. Post-number comparator phrases: `<qty> or more`, `<qty> or higher`, `<qty> or less`, `<qty>+`
+    if ((std::isdigit(static_cast<unsigned char>(low[i])) || low[i] == '$') &&
+        (i == 0u || !std::isalnum(static_cast<unsigned char>(low[i - 1u])))) {
+      TypedQuantity tq{};
+      size_t end_p = 0u;
+      if (parse_num_and_unit_at(i, tq, end_p) && !tq.unit.canonical.empty()) {
+        std::optional<CmpOp> post_op;
+        size_t post_end = end_p;
+        if (end_p < n && low[end_p] == '+' &&
+            (end_p + 1u >= n || !std::isalnum(static_cast<unsigned char>(low[end_p + 1u])))) {
+          post_op = CmpOp::Ge;
+          post_end = end_p + 1u;
+        } else {
+          size_t q = end_p;
+          while (q < n && (low[q] == ' ' || low[q] == '\t')) ++q;
+          static constexpr std::array<PhraseOp, 12> kPostPhrases = {{
+              {"or more", CmpOp::Ge}, {"or higher", CmpOp::Ge}, {"or greater", CmpOp::Ge},
+              {"or above", CmpOp::Ge}, {"or longer", CmpOp::Ge}, {"minimum", CmpOp::Ge},
+              {"or less", CmpOp::Le}, {"or lower", CmpOp::Le}, {"or fewer", CmpOp::Le},
+              {"or below", CmpOp::Le}, {"or shorter", CmpOp::Le}, {"maximum", CmpOp::Le},
+          }};
+          for (const auto& pp : kPostPhrases) {
+            if (q + pp.phrase.size() <= n &&
+                std::string_view(low).substr(q, pp.phrase.size()) == pp.phrase &&
+                (q + pp.phrase.size() >= n ||
+                 !std::isalnum(static_cast<unsigned char>(low[q + pp.phrase.size()])))) {
+              post_op = pp.op;
+              post_end = q + pp.phrase.size();
+              break;
+            }
+          }
+        }
+        if (post_op) {
+          std::string ctx = extract_local_ctx(i, prev_thr_end);
+          out.push_back(RubricThreshold{*post_op, std::move(tq), std::move(ctx)});
+          prev_thr_end = post_end;
+          i = (post_end > i) ? (post_end - 1u) : i;
         }
       }
-      if (has_subject_tok) ctx0 = prev_thr_end;
     }
-    std::string ctx = normalize_key_ident(std::string_view(low).substr(ctx0, i - ctx0));
-    out.push_back(RubricThreshold{*matched_op, TypedQuantity{*qv, *us}, std::move(ctx)});
-    prev_thr_end = p;
-    i = (p > i) ? (p - 1) : i;
   }
   return out;
 }
 
 [[nodiscard]] inline bool has_delta_semantics(std::string_view ident) noexcept {
-  for (std::string_view kw : {"delta", "diff", "change", "increase", "decrease",
-                              "regression", "shift", "spike", "drop"}) {
-    if (ident.find(kw) != std::string_view::npos) return true;
+  for (const auto& t : split_ident_tokens(ident)) {
+    if (t == "delta" || t == "diff" || t == "change" || t == "increase" || t == "increases" ||
+        t == "increased" || t == "decrease" || t == "decreases" || t == "decreased" ||
+        t == "regression" || t == "regresses" || t == "shift" || t == "spike" ||
+        t == "drop" || t == "drops" || t == "rise" || t == "rises" || t == "gain") {
+      return true;
+    }
   }
   return false;
 }
 
-// Besicovitch Q-Linearly Independent Algebraic Irrational Feature Vector & Score:
-// By Besicovitch's Theorem (1940), {1, sqrt(5), sqrt(2), sqrt(3), sqrt(6)} are linearly
-// independent over Q. Mapping integer feature counts (c_unit, c_domain, c_mod, c_prox) via:
-//   S_KPS(c) = 2 * c_unit * phi^-2 + 7 * c_domain * sqrt(2) + 4 * c_mod * sqrt(3) + c_prox * (sqrt(6) - 1)
-// is strictly INJECTIVE on Z^4: two metrics tie iff they have identical (c_unit, c_domain, c_mod, c_prox)!
+// Canonical morphological stemmer for exact token-boundary metric matching (NEVER substring .find()!).
+[[nodiscard]] inline std::string canonical_metric_token(std::string_view tok) {
+  if (tok == "pct" || tok == "percent" || tok == "percentage") return "pct";
+  if (tok == "err" || tok == "errs" || tok == "error" || tok == "errors") return "error";
+  if (tok == "lat" || tok == "latency" || tok == "latencies") return "latency";
+  if (tok == "req" || tok == "reqs" || tok == "request" || tok == "requests") return "request";
+  if (tok == "soak" || tok == "soaked" || tok == "soaking") return "soak";
+  if (tok == "bake" || tok == "baked" || tok == "baking") return "bake";
+  if (tok == "dur" || tok == "duration") return "duration";
+  if (tok == "mem" || tok == "memory") return "memory";
+  if (tok == "util" || tok == "utilization") return "utilization";
+  if (tok == "avail" || tok == "availability") return "availability";
+  if (tok == "conv" || tok == "conversion") return "conversion";
+  if (tok == "deliver" || tok == "delivered" || tok == "delivery") return "delivery";
+  if (tok == "purchase" || tok == "purchased") return "purchase";
+  if (tok.size() >= 4u && tok.back() == 's' && tok != "days" && tok != "bps" &&
+      tok != "hrs" && tok != "mins" && tok != "secs") {
+    return std::string(tok.substr(0u, tok.size() - 1u));
+  }
+  return std::string(tok);
+}
+
+// Generic measure-head nouns that MUST NOT count as standalone domain-specific subject grounding
+// (e.g. `retry_count` must NEVER bind to `affected_user_count` merely on `"count"`!).
+[[nodiscard]] inline bool is_generic_measure_head(std::string_view stem) noexcept {
+  static constexpr std::array<std::string_view, 27> kGenericHeads = {{
+      "count", "rate", "time", "total", "number", "num", "value", "val", "level", "score",
+      "index", "metric", "stat", "limit", "threshold", "cap", "min", "max", "avg", "mean",
+      "window", "period", "span", "tier", "step", "stage", "phase",
+  }};
+  return std::any_of(kGenericHeads.begin(), kGenericHeads.end(),
+                     [&](std::string_view g) { return stem == g; });
+}
+
+[[nodiscard]] inline bool is_structural_mod_token(std::string_view stem) noexcept {
+  return stem == "delta" || stem == "change" || stem == "increase" || stem == "decrease" ||
+         stem == "regression" || stem == "elapsed" || stem == "days" || stem == "day" ||
+         stem == "ratio" || stem == "pct" || stem == "pp" || stem == "bps" ||
+         stem == "relative" || stem == "baseline" || stem == "canary" || stem == "current";
+}
+
+// Mutually-exclusive qualifier families: if BOTH metric_key and rubric context explicitly name
+// members of a qualifier family (e.g. `p95` vs `p99`, `4xx` vs `5xx`, `cpu` vs `memory`),
+// they MUST match or binding is strictly vetoed!
+[[nodiscard]] inline bool has_conflicting_qualifier_family(
+    const std::set<std::string>& m_stems,
+    const std::set<std::string>& r_stems) {
+  auto check_family = [&](std::span<const std::string_view> fam) -> bool {
+    std::string_view m_hit{}, r_hit{};
+    for (std::string_view f : fam) {
+      if (m_stems.contains(std::string(f))) m_hit = f;
+      if (r_stems.contains(std::string(f))) r_hit = f;
+    }
+    return (!m_hit.empty() && !r_hit.empty() && m_hit != r_hit);
+  };
+  static constexpr std::array<std::string_view, 6> kPercentiles = {{
+      "p50", "p75", "p90", "p95", "p99", "p999",
+  }};
+  static constexpr std::array<std::string_view, 4> kHttpClasses = {{
+      "2xx", "3xx", "4xx", "5xx",
+  }};
+  static constexpr std::array<std::string_view, 4> kResourceAxes = {{
+      "cpu", "memory", "disk", "network",
+  }};
+  return check_family(kPercentiles) || check_family(kHttpClasses) || check_family(kResourceAxes);
+}
+
 struct BesicovitchBindingFeatures {
-  int c_unit = 0;    // 0 = incompatible, 1 = same dim, 2 = exact canonical sub-unit match
-  int c_domain = 0;  // domain stem token matches (e.g. error, latency, p99, requests, refund)
-  int c_mod = 0;     // structural operator matches (delta, change, elapsed, days, ratio, pct)
-  int c_prox = 0;    // 1 if primary domain stem sits in the immediate 18-char suffix before op
+  int c_unit = 0;            // 0 = incompatible, 1 = same dim, 2 = exact canonical sub-unit match
+  int c_domain = 0;          // weighted domain stem count (3 * specific + 1 * generic)
+  int c_mod = 0;             // structural operator matches (delta, change, elapsed, ratio, pp...)
+  int c_prox = 0;            // 1 if a specific domain stem sits in the last 4 context tokens
+  int c_domain_specific = 0; // concrete non-generic subject stem matches (p99, error, soak, refund...)
+  int c_domain_generic = 0;  // generic measure-head matches (rate, time, count, duration...)
+  int m_specific_total = 0;  // total specific tokens present on metric_key
+  int m_generic_total = 0;   // total generic tokens present on metric_key
 
   [[nodiscard]] bool operator==(const BesicovitchBindingFeatures& o) const noexcept {
     return c_unit == o.c_unit && c_domain == o.c_domain &&
@@ -1331,53 +2225,73 @@ struct BesicovitchBindingFeatures {
 [[nodiscard]] inline BesicovitchBindingFeatures compute_besicovitch_binding(
     std::string_view metric_key, const UnitSpec& m_unit, const RubricThreshold& rt) {
   if (m_unit.dim != rt.threshold.unit.dim) return {};
-  // Fail-closed guard: NEVER bind an absolute rate/level (e.g. 1.30%) to a delta/pp rubric clause!
+
+  const auto r_raw_toks = split_ident_tokens(rt.context_words);
+  std::set<std::string> r_stems;
+  std::set<std::string> r_near_stems;
+  for (size_t i = 0u; i < r_raw_toks.size(); ++i) {
+    const std::string st = canonical_metric_token(r_raw_toks[i]);
+    if (st.size() >= 2u) {
+      r_stems.insert(st);
+      if (i + 4u >= r_raw_toks.size()) r_near_stems.insert(st);
+    }
+  }
+
+  const auto m_raw_toks = split_ident_tokens(metric_key);
+  std::set<std::string> m_stems;
+  for (const auto& mt : m_raw_toks) {
+    const std::string st = canonical_metric_token(mt);
+    if (st.size() >= 2u) m_stems.insert(st);
+  }
+
+  // Veto conflicting percentile / HTTP status / resource qualifiers (`p95` != `p99`, `4xx` != `5xx`)!
+  if (has_conflicting_qualifier_family(m_stems, r_stems)) return {};
+
+  // Strict delta vs absolute-level separation + relative-rate vs pp-rate disambiguation:
   if (m_unit.dim != UnitDim::Multiplier) {
     const bool rubric_wants_delta =
         (rt.threshold.unit.canonical == "pp") || has_delta_semantics(rt.context_words);
     const bool metric_is_delta =
         (m_unit.canonical == "pp") || metric_key.ends_with("_pp") || has_delta_semantics(metric_key);
     if (rubric_wants_delta != metric_is_delta) return {};
+
+    const bool metric_is_rel_rate = metric_key.ends_with("_relative_pct_change");
+    const bool rubric_says_relative = r_stems.contains("relative");
+    if (metric_is_rel_rate != rubric_says_relative && metric_is_rel_rate) return {};
+
+
   }
 
   BesicovitchBindingFeatures f;
   f.c_unit = (m_unit.canonical == rt.threshold.unit.canonical) ? 2 : 1;
-  const std::string_view near_suffix =
-      (rt.context_words.size() > 18u)
-          ? std::string_view(rt.context_words).substr(rt.context_words.size() - 18u)
-          : std::string_view(rt.context_words);
 
-  size_t pos = 0;
-  while (pos < metric_key.size()) {
-    size_t us = metric_key.find('_', pos);
-    if (us == std::string_view::npos) us = metric_key.size();
-    const std::string_view tok = metric_key.substr(pos, us - pos);
-    pos = us + 1;
-    if (tok.size() < 2u) continue;
-    const std::string_view stem =
-        (tok.size() >= 4u && tok.back() == 's' && tok != "days" && tok != "bps" && tok != "ms")
-            ? tok.substr(0, tok.size() - 1u)
-            : tok;
-    const bool matched = (rt.context_words.find(tok) != std::string::npos) ||
-                         (stem != tok && rt.context_words.find(stem) != std::string::npos);
-    if (matched) {
-      const bool is_mod = (tok == "delta" || tok == "change" || tok == "elapsed" ||
-                           tok == "days" || tok == "ratio" || tok == "pct" || tok == "pp");
-      if (is_mod) {
-        ++f.c_mod;
-      } else {
-        ++f.c_domain;
-        if (near_suffix.find(tok) != std::string_view::npos ||
-            (stem != tok && near_suffix.find(stem) != std::string_view::npos)) {
-          f.c_prox = 1;
-        }
+  for (const auto& st : m_stems) {
+    if (is_structural_mod_token(st)) {
+      if (r_stems.contains(st)) ++f.c_mod;
+    } else if (is_generic_measure_head(st)) {
+      ++f.m_generic_total;
+      if (r_stems.contains(st)) ++f.c_domain_generic;
+    } else {
+      ++f.m_specific_total;
+      if (r_stems.contains(st)) {
+        ++f.c_domain_specific;
+        if (r_near_stems.contains(st)) f.c_prox = 1;
       }
     }
   }
+
+  // Synonym bridge: `soak_duration` / `bake_duration` <-> `soaked` / `soak_time` / `baking_window`
+  if (f.c_domain_specific == 0 && m_unit.dim == UnitDim::Time) {
+    if ((m_stems.contains("soak") || m_stems.contains("bake")) &&
+        (r_stems.contains("soak") || r_stems.contains("bake"))) {
+      f.c_domain_specific = 1;
+      f.c_prox = 1;
+    }
+  }
+  f.c_domain = 3 * f.c_domain_specific + f.c_domain_generic;
   return f;
 }
 
-// Legacy integer-compatible wrapper (retained for external caller compatibility).
 [[nodiscard]] inline int score_metric_binding(
     std::string_view metric_key, const UnitSpec& m_unit, const RubricThreshold& rt) {
   const auto f = compute_besicovitch_binding(metric_key, m_unit, rt);
@@ -1388,11 +2302,11 @@ struct BesicovitchBindingFeatures {
 struct AutoLedgerOptions {
   bool include_clause_ledger = true;
   bool include_worked_example_diff = true;
-  size_t max_worked_example_shots = 2u;  // v2 (#72008): true 1-2 shot contrast only; skip 5-shot noise!
-  size_t max_worked_diff_items = 8u;     // cap structural diff entries
-  size_t max_string_diff_chars = 32u;    // skip free-text prose/log strings in structural diffs
-  size_t max_boolean_flags = 10u;        // cap active boolean flags line
-  size_t max_appendix_chars = 900u;      // hard <= ~220-token ceiling so Pass-1 delta stays fast
+  size_t max_worked_example_shots = 2u;
+  size_t max_worked_diff_items = 8u;
+  size_t max_string_diff_chars = 32u;
+  size_t max_boolean_flags = 10u;
+  size_t max_appendix_chars = 900u;
 };
 
 struct AutoLedgerSummary {
@@ -1411,8 +2325,6 @@ struct AutoLedgerSummary {
   return false;
 }
 
-// Builds a 100% label-free, 128-bit interval-certified factual verification appendix from raw
-// `state`, `ask`, `options`, and optional `example_states` (fail-closed empty string on no-match).
 [[nodiscard]] inline AutoLedgerSummary build_zero_token_factual_ledger(
     std::string_view target_state,
     std::string_view ask,
@@ -1436,6 +2348,7 @@ struct AutoLedgerSummary {
     TypedQuantity thr;
     TypedQuantity signed_margin;
     bool holds;
+    int c_domain_specific;
   };
   std::vector<BoundClause> evaluated;
   if (opts.include_clause_ledger) {
@@ -1468,27 +2381,46 @@ struct AutoLedgerSummary {
           runner_feat = feat;
         }
       }
-      // Fail-closed ambiguity guard:
-      //   1. Must have compatible dimension (best_score > 0),
-      //   2. If two distinct metrics produce the EXACT same feature vector (best_feat == runner_feat)
-      //      without domain token disambiguation (c_domain == 0 && c_mod == 0), fail closed!
-      // Fail-closed domain-grounding & ambiguity guard (#72033):
-      //   1. Must have compatible dimension (best_score > 0),
-      //   2. Must share >= 1 domain stem token (c_domain >= 1), EXCEPT unambiguous 2-timestamp
-      //      civil-calendar elapsed_days / elapsed_time spans when no explicit time metric ties,
-      //   3. Strict tie on Besicovitch feature vector (best_feat == runner_feat) fails closed!
+
       if (best_score <= 0.0) continue;
+      const auto& obs_q = tgt.quantities.at(best_metric);
+      const bool is_calendar_scale_threshold =
+          (rt.threshold.unit.dim == UnitDim::Time) &&
+          (rt.threshold.unit.to_base >= ExactRational(3600, 1)) &&
+          (rt.context_words.find("latency") == std::string::npos) &&
+          (rt.context_words.find("p99") == std::string::npos) &&
+          (rt.context_words.find("p95") == std::string::npos);
       const bool allow_unambiguous_two_date_span =
           (tgt.timestamps.size() == 2u) &&
-          (best_metric == "elapsed_days" || best_metric == "elapsed_time");
-      if (best_feat.c_domain < 1 && !allow_unambiguous_two_date_span) continue;
+          (best_metric == "elapsed_days" || best_metric == "elapsed_time") &&
+          is_calendar_scale_threshold;
+      // Exact generic-only identifier match (e.g. `metric_val: 50 ms` <-> `metric_val < 20 ms`):
+      // allowed ONLY when metric_key carries ZERO unmatched specific qualifiers (`m_specific_total == 0`),
+      // EVERY generic token in metric_key matched (`c_domain_generic == m_generic_total >= 1`),
+      // AND either `m_generic_total >= 2` or the metric carries an explicit physical unit (`UnitDim != Scalar`).
+      const bool exact_unqualified_generic_key_match =
+          (best_feat.m_specific_total == 0) &&
+          (best_feat.m_generic_total >= 1) &&
+          (best_feat.c_domain_generic == best_feat.m_generic_total) &&
+          (best_feat.m_generic_total >= 2 || obs_q.unit.dim != UnitDim::Scalar);
+      if (best_feat.c_domain_specific < 1 && !allow_unambiguous_two_date_span &&
+          !exact_unqualified_generic_key_match) {
+        continue;
+      }
       if (runner_score > 0.0 && best_feat == runner_feat) continue;
 
-      const auto& obs_q = tgt.quantities.at(best_metric);
+      // Pareto-Lock Guard B: Unitless generic-only Scalar metrics require >= 2 matched tokens
+      // (`metric_val`), whereas concrete specific domain nouns (`requests < 1000`, `c_domain_specific >= 1`)
+      // bind cleanly when domain-grounded!
+      if (obs_q.unit.dim == UnitDim::Scalar && obs_q.unit.canonical.empty() &&
+          rt.threshold.unit.canonical.empty() &&
+          best_feat.c_domain_specific < 1 && best_feat.c_domain_generic < 2) {
+        continue;
+      }
+
       const auto aligned = obs_q.convert_to(rt.threshold.unit);
       if (!aligned) continue;
 
-      // Certified 128-bit interval evaluation: fail closed if Indeterminate!
       const ExactInterval128 cert_iv(aligned->value);
       const CertVerdict verdict = cert_iv.eval_certified(rt.op, rt.threshold.value);
       if (verdict == CertVerdict::Indeterminate) continue;
@@ -1504,10 +2436,17 @@ struct AutoLedgerSummary {
           *aligned,
           rt.threshold,
           TypedQuantity{margin_v.valid ? margin_v : ExactRational(0), rt.threshold.unit},
-          holds});
+          holds,
+          best_feat.c_domain_specific});
     }
   }
-  // Canonically sort evaluated predicates so rendered_appendix is 100% byte-invariant to option order!
+
+  // Pareto-Lock Activation Contract:
+  // Zero mutation (`applied = false`) if no certified quantitative threshold bound!
+  if (evaluated.empty()) {
+    return res;
+  }
+
   std::sort(evaluated.begin(), evaluated.end(), [](const BoundClause& a, const BoundClause& b) {
     if (a.metric != b.metric) return a.metric < b.metric;
     const int c = a.thr.in_base().cmp(b.thr.in_base());
@@ -1518,61 +2457,59 @@ struct AutoLedgerSummary {
   std::ostringstream oss;
   bool wrote_any = false;
 
-  if (!evaluated.empty()) {
-    oss << "\n[Verified Factual Ledger — exact rational math, no option labels]:\n";
-    wrote_any = true;
-    std::map<std::string, std::vector<const BoundClause*>> by_metric;
-    for (const auto& bc : evaluated) {
-      by_metric[bc.metric].push_back(&bc);
-      if (bc.holds) ++res.predicates_true;
-      else ++res.predicates_false;
-      const std::string m_sign = (bc.signed_margin.value >= ExactRational(0)) ? "+" : "";
-      oss << "- " << bc.metric << " (" << bc.obs_in_thr_unit.render() << ") "
-          << cmp_op_str(bc.op) << " " << bc.thr.render() << ": "
-          << (bc.holds ? "TRUE" : "FALSE")
-          << " [margin: " << m_sign << bc.signed_margin.render() << "]\n";
+  oss << "\n[Verified Factual Ledger — exact rational math, no option labels]:\n";
+  wrote_any = true;
+  std::map<std::string, std::vector<const BoundClause*>> by_metric;
+  for (const auto& bc : evaluated) {
+    by_metric[bc.metric].push_back(&bc);
+    if (bc.holds) ++res.predicates_true;
+    else ++res.predicates_false;
+    const std::string m_sign = (bc.signed_margin.value >= ExactRational(0)) ? "+" : "";
+    oss << "- " << bc.metric << " (" << bc.obs_in_thr_unit.render() << ") "
+        << cmp_op_str(bc.op) << " " << bc.thr.render() << ": "
+        << (bc.holds ? "TRUE" : "FALSE")
+        << " [margin: " << m_sign << bc.signed_margin.render() << "]\n";
+  }
+
+  for (const auto& [mk, clauses] : by_metric) {
+    if (clauses.size() < 2u) continue;
+    const UnitSpec& u = clauses[0]->thr.unit;
+    const auto obs_u = clauses[0]->obs_in_thr_unit.convert_to(u);
+    if (!obs_u) continue;
+    std::vector<ExactRational> cuts;
+    std::map<std::string, bool> upper_inclusive;
+    for (const BoundClause* c : clauses) {
+      const auto ct = c->thr.convert_to(u);
+      if (!ct) continue;
+      if (std::find(cuts.begin(), cuts.end(), ct->value) == cuts.end()) {
+        cuts.push_back(ct->value);
+      }
+      if (c->op == CmpOp::Le || c->op == CmpOp::Gt) {
+        upper_inclusive[ct->value.format(6)] = true;
+      }
     }
-    // Synthesize complete, pairwise-disjoint interior partition intervals `[t_i, t_{i+1})`
-    for (const auto& [mk, clauses] : by_metric) {
-      if (clauses.size() < 2u) continue;
-      const UnitSpec& u = clauses[0]->thr.unit;
-      const auto obs_u = clauses[0]->obs_in_thr_unit.convert_to(u);
-      if (!obs_u) continue;
-      std::vector<ExactRational> cuts;
-      std::map<std::string, bool> upper_inclusive;
-      for (const BoundClause* c : clauses) {
-        const auto ct = c->thr.convert_to(u);
-        if (!ct) continue;
-        if (std::find(cuts.begin(), cuts.end(), ct->value) == cuts.end()) {
-          cuts.push_back(ct->value);
-        }
-        if (c->op == CmpOp::Le || c->op == CmpOp::Gt) {
-          upper_inclusive[ct->value.format(6)] = true;
-        }
-      }
-      std::sort(cuts.begin(), cuts.end());
-      for (size_t ci = 0; ci + 1u < cuts.size(); ++ci) {
-        const ExactRational& lo = cuts[ci];
-        const ExactRational& hi = cuts[ci + 1u];
-        const bool lo_strict = upper_inclusive.contains(lo.format(6)) &&
-                               !std::any_of(clauses.begin(), clauses.end(), [&](const BoundClause* c) {
-                                 const auto ct = c->thr.convert_to(u);
-                                 return ct && ct->value == lo && c->op == CmpOp::Ge;
-                               });
-        const bool hi_inc = upper_inclusive.contains(hi.format(6)) &&
-                            !std::any_of(clauses.begin(), clauses.end(), [&](const BoundClause* c) {
-                              const auto ct = c->thr.convert_to(u);
-                              return ct && ct->value == hi && c->op == CmpOp::Ge;
-                            });
-        const bool lo_ok = lo_strict ? (obs_u->value > lo) : (obs_u->value >= lo);
-        const bool hi_ok = hi_inc ? (obs_u->value <= hi) : (obs_u->value < hi);
-        const bool in_mid = (lo_ok && hi_ok);
-        oss << "- " << TypedQuantity{lo, u}.render() << " "
-            << (lo_strict ? "<" : "<=") << " " << mk << " (" << obs_u->render() << ") "
-            << (hi_inc ? "<=" : "<") << " "
-            << TypedQuantity{hi, u}.render() << ": "
-            << (in_mid ? "TRUE" : "FALSE") << " [interval]\n";
-      }
+    std::sort(cuts.begin(), cuts.end());
+    for (size_t ci = 0; ci + 1u < cuts.size(); ++ci) {
+      const ExactRational& lo = cuts[ci];
+      const ExactRational& hi = cuts[ci + 1u];
+      const bool lo_strict = upper_inclusive.contains(lo.format(6)) &&
+                             !std::any_of(clauses.begin(), clauses.end(), [&](const BoundClause* c) {
+                               const auto ct = c->thr.convert_to(u);
+                               return ct && ct->value == lo && c->op == CmpOp::Ge;
+                             });
+      const bool hi_inc = upper_inclusive.contains(hi.format(6)) &&
+                          !std::any_of(clauses.begin(), clauses.end(), [&](const BoundClause* c) {
+                            const auto ct = c->thr.convert_to(u);
+                            return ct && ct->value == hi && c->op == CmpOp::Ge;
+                          });
+      const bool lo_ok = lo_strict ? (obs_u->value > lo) : (obs_u->value >= lo);
+      const bool hi_ok = hi_inc ? (obs_u->value <= hi) : (obs_u->value < hi);
+      const bool in_mid = (lo_ok && hi_ok);
+      oss << "- " << TypedQuantity{lo, u}.render() << " "
+          << (lo_strict ? "<" : "<=") << " " << mk << " (" << obs_u->render() << ") "
+          << (hi_inc ? "<=" : "<") << " "
+          << TypedQuantity{hi, u}.render() << ": "
+          << (in_mid ? "TRUE" : "FALSE") << " [interval]\n";
     }
   }
 
@@ -1586,8 +2523,6 @@ struct AutoLedgerSummary {
     }
   };
 
-  // Emit boolean flags ONLY when at least one mathematical clause bound (`wrote_any`),
-  // never mutating zero-clause states or flooding state with ungrounded `predicate_tally: X FALSE`!
   if (opts.include_clause_ledger && wrote_any && !tgt.booleans.empty()) {
     std::ostringstream bss;
     bss << "[Active Boolean Flags]: ";
@@ -1604,14 +2539,6 @@ struct AutoLedgerSummary {
     append_if_within_budget(bss.str());
   }
 
-  // Palomar v2.1 Counterfactual Twin Verification Guard (#72128):
-  // Emit `[Delta from Worked Example to Target]` ONLY when:
-  //   1. At least one verified quantitative rubric clause bound (`!evaluated.empty()`),
-  //   2. Target and Worked Example share >= 1 identical anchor timestamp or quantity (proving
-  //      Target is a counterfactual perturbation of the same base case rather than an unrelated
-  //      random 1-shot example), AND
-  //   3. Zero short non-timestamp entity/identifier strings (`<= max_string_diff_chars`, e.g.
-  //      order_id, sku, category, service) disagree between Example and Target!
   if (opts.include_worked_example_diff && !evaluated.empty() && !example_states.empty() &&
       (opts.max_worked_example_shots == 0u ||
        example_states.size() <= opts.max_worked_example_shots)) {

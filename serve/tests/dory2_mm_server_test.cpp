@@ -1823,21 +1823,6 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(j_wf.get("usage")->get_i64("output_tokens") == 0);
     assert(j_wf.get("answers")->get("q")->get_bool("wide_fanout_cyclic_applied") == true);
 
-    // Palomar v2.2: Wide-fanout K=10 Weyl quartet + antithetic cached [N/A] null-prior debias.
-    const auto r_wf10 = http_post(
-        fx.port, "/v1/decide",
-        R"({"state":"s10","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
-            "choice_prior_debias_gamma":0.35,"contender_tournament":true,
-            "wide_fanout_cyclic":true,"contender_u_gate":0.01,
-            "questions":{"q":{"type":"choice","ask":"K10",
-              "criteria":["q0","q1","q2","q3","q4","q5","q6","q7","q8","q9"]}}})");
-    assert(r_wf10.status == 200);
-    JsonValue j_wf10;
-    assert(parse_json(r_wf10.body, j_wf10, err));
-    assert(j_wf10.get("usage")->get_i64("output_tokens") == 0);
-    assert(j_wf10.get("answers")->get("q")->get_bool("choice_prior_debias_applied") == true);
-    assert(j_wf10.get("answers")->get("q")->get_bool("wide_fanout_cyclic_applied") == true);
-
     assert(http_post(fx.port, "/v1/decide",
                      R"({"state":"s","prompt_format":"bogus","questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);

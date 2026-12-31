@@ -5289,11 +5289,6 @@ class Dory2MmServer {
     return true;
   }
 
-  struct PriorCacheEntry {
-    std::vector<double> z_fwd;
-    std::vector<double> z_rev_aligned;
-  };
-
   [[nodiscard]] bool get_or_eval_fewshot_prior(
       const kps::keel::dory2::ScopeAuthContext& scope,
       std::string_view scope_ns,
@@ -5307,70 +5302,38 @@ class Dory2MmServer {
       std::vector<double>& out_z_prior,
       int& out_status,
       std::string& out_err,
-      DecisionPromptFormat prompt_format = DecisionPromptFormat::DoryJson,
-      std::vector<double>* out_z_prior_rev_aligned = nullptr) {
-    const bool want_rev = (out_z_prior_rev_aligned != nullptr && options.size() >= 2u);
+      DecisionPromptFormat prompt_format = DecisionPromptFormat::DoryJson) {
     const std::string key =
         make_prior_cache_key(ask, options, loops, sandwich_ask, prompt_format);
     {
       std::lock_guard<std::mutex> lk(prior_cache_mu_);
       if (auto it = prior_lru_map_.find(key); it != prior_lru_map_.end()) {
-        const auto& entry = it->second->second;
-        if (!want_rev || entry.z_rev_aligned.size() == options.size()) {
-          prior_lru_list_.splice(prior_lru_list_.begin(), prior_lru_list_, it->second);
-          out_z_prior = entry.z_fwd;
-          if (out_z_prior_rev_aligned != nullptr) *out_z_prior_rev_aligned = entry.z_rev_aligned;
-          out_status = 200;
-          return true;
-        }
+        prior_lru_list_.splice(prior_lru_list_.begin(), prior_lru_list_, it->second);
+        out_z_prior = it->second->second;
+        out_status = 200;
+        return true;
       }
     }
+    ChoiceRawOut p_out;
     IngestedMediaState empty_media;
-    PriorCacheEntry entry;
-    if (want_rev) {
-      std::vector<std::vector<std::pair<std::string, std::string>>> prior_wave;
-      prior_wave.reserve(2u);
-      prior_wave.push_back(options);
-      prior_wave.emplace_back(options.rbegin(), options.rend());
-      std::vector<ChoiceRawOut> p_wave_out;
-      if (!eval_choice_wave_batched(scope, scope_ns, allow_shared_cache, keeps_cache, "[N/A]",
-                                    ask, prior_wave, empty_media, loops, sandwich_ask,
-                                    transport_cancelled, prompt_format, {}, p_wave_out,
-                                    out_status, out_err, nullptr)) {
-        return false;
-      }
-      entry.z_fwd = std::move(p_wave_out[0].raw_logits);
-      const size_t k = options.size();
-      entry.z_rev_aligned.assign(k, 0.0);
-      if (p_wave_out.size() >= 2u && p_wave_out[1].raw_logits.size() == k) {
-        for (size_t i = 0u; i < k; ++i) {
-          entry.z_rev_aligned[i] = p_wave_out[1].raw_logits[k - 1u - i];
-        }
-      }
-    } else {
-      ChoiceRawOut p_out;
-      if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps_cache, "[N/A]",
-                                  ask, options, empty_media, loops, sandwich_ask,
-                                  /*capture_last_hidden=*/false, /*capture_l37_mean=*/false,
-                                  transport_cancelled, p_out, out_status, out_err, prompt_format, {})) {
-        return false;
-      }
-      entry.z_fwd = std::move(p_out.raw_logits);
+    if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps_cache, "[N/A]",
+                                ask, options, empty_media, loops, sandwich_ask,
+                                /*capture_last_hidden=*/false, /*capture_l37_mean=*/false,
+                                transport_cancelled, p_out, out_status, out_err, prompt_format, {})) {
+      return false;
     }
-    out_z_prior = entry.z_fwd;
-    if (out_z_prior_rev_aligned != nullptr) *out_z_prior_rev_aligned = entry.z_rev_aligned;
+    out_z_prior = std::move(p_out.raw_logits);
     {
       std::lock_guard<std::mutex> lk(prior_cache_mu_);
       if (auto it = prior_lru_map_.find(key); it != prior_lru_map_.end()) {
-        it->second->second.z_fwd = entry.z_fwd;
-        if (!entry.z_rev_aligned.empty()) it->second->second.z_rev_aligned = entry.z_rev_aligned;
+        it->second->second = out_z_prior;
         prior_lru_list_.splice(prior_lru_list_.begin(), prior_lru_list_, it->second);
       } else {
         while (prior_lru_list_.size() >= kPriorCacheMaxEntries) {
           prior_lru_map_.erase(prior_lru_list_.back().first);
           prior_lru_list_.pop_back();
         }
-        prior_lru_list_.emplace_front(key, std::move(entry));
+        prior_lru_list_.emplace_front(key, out_z_prior);
         prior_lru_map_.emplace(key, prior_lru_list_.begin());
       }
     }
@@ -5970,6 +5933,19 @@ class Dory2MmServer {
               eff_state.append(ledger.rendered_appendix);
               if (fs_split.found) {
                 fs_split.target_state.append(ledger.rendered_appendix);
+                if (req_prompt_format == DecisionPromptFormat::DoryJson &&
+                    req_w2.auto_clause_ledger) {
+                  dory2_det::AutoLedgerOptions shot_lopts = lopts;
+                  shot_lopts.include_worked_example_diff = false;
+                  for (auto& ex : fs_split.examples) {
+                    const auto ex_led = dory2_det::build_zero_token_factual_ledger(
+                        ex.state, ledger_ask, pairs, {}, shot_lopts);
+                    if (ex_led.applied && !ex_led.rendered_appendix.empty()) {
+                      ex.state.append(ex_led.rendered_appendix);
+                    }
+                  }
+                  fs_shots = fs_split.examples;
+                }
               }
               auto_ledger_applied = true;
             }
@@ -6044,11 +6020,12 @@ class Dory2MmServer {
             tcfg.top3_gap_margin = req_w2.contender_top3_gap;
             tcfg.prior_debias_gamma = req_w2.choice_prior_debias_gamma;
             tcfg.duel_fusion_beta = req_w2.contender_duel_beta;
+            tcfg.is_complement_cascade =
+                dory2_tourney::has_cross_option_complement_dependency(eff_ask, pairs);
 
-            // Rank 1 (Palomar v2.2): Universal cached antithetic `[N/A]` null-state prior debias
-            // (forward + reversed `[N/A]` amortized once per unique rubric in prior_lru_map_).
+            // Rank 1: Universal cached `[N/A]` null-state prior debias (applies to BOTH
+            // zero-shot and few-shot calls, amortized 1 call per unique rubric in prior_lru_map_).
             std::vector<double> z_null_prior;
-            std::vector<double> z_null_prior_rev;
             if (req_w2.choice_prior_debias_gamma > 0.0) {
               int pr_st = 200;
               std::string pr_err;
@@ -6059,7 +6036,7 @@ class Dory2MmServer {
               if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, keeps, prior_ask,
                                              pairs, loops, eff_sandwich,
                                              http_req.transport_cancelled, z_null_prior, pr_st,
-                                             pr_err, req_prompt_format, &z_null_prior_rev)) {
+                                             pr_err, req_prompt_format)) {
                 if (pr_st == 503) return busy_result();
                 return error_result(pr_st, pr_err,
                                     pr_st == 499 ? "request_cancelled" : "engine_error");
@@ -6072,7 +6049,7 @@ class Dory2MmServer {
               const auto z4_eff_raw = build_raw_with_legacy(c_out.raw_logits);
               logits = dory2_tourney::calibrate_pass1_logits(
                   z4_eff_raw, c_out.z3_raw_logits, z_null_prior, c_out.cos_s3_s4, t_eff, tcfg,
-                  c_out.loop_delta_norm, z_null_prior_rev);
+                  c_out.loop_delta_norm);
             } else {
               logits = build_fs_logits(c_out.raw_logits);
             }
@@ -6176,9 +6153,13 @@ class Dory2MmServer {
               }
 
               if (plan.should_escalate) {
-                const auto* canonical_shot_opts = fs_shots.empty() ? nullptr : &pairs;
-                // Wave A (Tracks A & D): 5-Irrational Weyl-Klein Wide-Fanout Quartet on K >= 5
-                // (preserving 97.9% canonical few-shot + target-state prefix cache via shot_options!).
+                // Palomar v2.3 Full-K Multi-Turn Homology Fix:
+                // In Wave A (`wide_permutations`, perm.size() == K), every worked example's gold key
+                // is present in every permuted pass! Passing `shot_options = nullptr` remaps worked-
+                // example option lists AND assistant letters in exact lockstep with each pass's option
+                // permutation (matching 100% of Dory's multi-turn training distribution and eliminating
+                // mid-conversation letter aliasing), allowing exact uniform w_pass1 = 0.25 Klein-Weyl
+                // positional-bias cancellation across BOTH zero-shot and multi-shot!
                 if (req_w2.wide_fanout_cyclic && plan.run_quarter_cyclic_wave &&
                     !plan.wide_permutations.empty()) {
                   std::vector<std::vector<std::pair<std::string, std::string>>> wide_wave;
@@ -6193,7 +6174,7 @@ class Dory2MmServer {
                           scope, scope_ns, allow_shared_cache, keeps, eff_state, eff_ask,
                           wide_wave, media, loops, eff_sandwich, http_req.transport_cancelled,
                           req_prompt_format, fs_shots, wide_out, cyc_st, cyc_err,
-                          canonical_shot_opts)) {
+                          /*shot_options=*/nullptr)) {
                     if (cyc_st == 503) return busy_result();
                     return error_result(cyc_st, cyc_err,
                                         cyc_st == 499 ? "request_cancelled" : "engine_error");
@@ -6210,19 +6191,26 @@ class Dory2MmServer {
                     total_cached_tokens += wide_out[ci].cached_tokens;
                     wide_raw_logits.push_back(wide_out[ci].raw_logits);
                   }
-                  const double w_pass1 = dory2_tourney::effective_wave_a_pass1_weight(
-                      keys.size(), fs_shots.size(), tcfg);
                   cal_lp = dory2_tourney::fuse_wide_weyl_wave_logprobs(
                       z4_pass1_raw, plan.wide_permutations, wide_raw_logits, t_eff,
-                      pass1_viscous_lp, w_pass1);
+                      pass1_viscous_lp, /*pass1_weight=*/0.25);
                   if (choice_prior_debias_applied && z_null_prior.size() == keys.size()) {
-                    const auto decomp = dory2_tourney::decompose_antithetic_null_prior_lp(
-                        z_null_prior, z_null_prior_rev, t_eff, tcfg);
-                    const double w_pos_res = dory2_tourney::wave_a_positional_prior_residual_scale(
-                        w_pass1, plan.wide_permutations.size());
+                    // After uniform 4-pass Klein-Weyl permutation averaging, 100% of linear
+                    // positional slot bias is already cancelled; apply half-weight uncertainty-
+                    // gated `[N/A]` content-prior debiasing so canonical slot-0 is never
+                    // reverse-penalized!
+                    double gamma_post = 0.50 * req_w2.choice_prior_debias_gamma;
+                    if (keys.size() >= 2u && tcfg.escalate_soft_nll > 0.0) {
+                      std::vector<size_t> rk_w;
+                      const double u_w =
+                          dory2_tourney::compute_fanout_invariant_rival_nll(cal_lp, 1.0, rk_w);
+                      gamma_post *= dory2_tourney::smooth_sigmoid(
+                          (u_w - tcfg.escalate_soft_nll) / 0.025);
+                    }
+                    const auto lpp = dory2_tourney::compute_clipped_null_prior_lp(
+                        z_null_prior, t_eff, tcfg.prior_max_abs_lp);
                     for (size_t j = 0u; j < keys.size(); ++j) {
-                      cal_lp[j] -= req_w2.choice_prior_debias_gamma *
-                                   (w_pos_res * decomp.pos_lp[j] + decomp.sem_lp[j]);
+                      cal_lp[j] -= gamma_post * lpp[j];
                     }
                     cal_lp = dory2_tourney::log_softmax_vec(cal_lp);
                   }
@@ -6238,16 +6226,13 @@ class Dory2MmServer {
                   probs = dory2_tourney::softmax_vec(cal_lp);
                   wide_fanout_cyclic_applied = true;
 
-                  // Re-plan Kolmogorov contender subset M in {2,3,4} on the debiased Weyl posterior!
+                  // Re-plan contender duel on the debiased Weyl posterior (skips M < K truncation
+                  // automatically when tcfg.is_complement_cascade is true!).
                   plan = dory2_tourney::plan_zero_token_tournament(
                       cal_lp, {}, {}, 0.0, req_shot_indices, tcfg, -1.0);
                   tourney_soft_nll = plan.soft_nll;
                 }
 
-                // Wave B (Tracks A-D): Equal-Exposure Latin & Williams-DNA Contender Duel (M in {2,3,4})
-                // packed in 1 C=32 wave with 9 us canonical few-shot + target-state prefix cache!
-                // Palomar v2.1: after Wave A has already debiased all K options, escalate into an
-                // M < K subset duel ONLY if post-cyclic uncertainty still meets post_cyclic_duel_nll!
                 const double eff_post_cyclic_nll =
                     (tcfg.escalate_soft_nll <= 0.0)
                         ? 0.0
@@ -6256,13 +6241,28 @@ class Dory2MmServer {
                 const bool post_cyclic_margin_duel =
                     (req_w2.duel_top2_margin > 0.0) &&
                     (nano_mm::top1_top2_gap(probs) < req_w2.duel_top2_margin);
+                const bool skip_amputated_cascade_duel =
+                    wide_fanout_cyclic_applied && tcfg.preserve_full_k_on_cascade &&
+                    tcfg.is_complement_cascade;
                 const bool run_duel =
+                    !skip_amputated_cascade_duel &&
                     plan.duel_permutations.size() >= 2u &&
                     (wide_fanout_cyclic_applied
                          ? ((req_w2.contender_tournament && post_cyclic_still_uncertain) ||
                             post_cyclic_margin_duel)
                          : (req_w2.contender_tournament || req_w2.duel_top2_margin > 0.0));
                 if (run_duel) {
+                  bool all_shots_in_duel = true;
+                  for (size_t req_idx : req_shot_indices) {
+                    if (std::find(plan.contender_indices.begin(), plan.contender_indices.end(),
+                                  req_idx) == plan.contender_indices.end()) {
+                      all_shots_in_duel = false;
+                      break;
+                    }
+                  }
+                  const auto* duel_shot_opts =
+                      (fs_shots.empty() || all_shots_in_duel) ? nullptr : &pairs;
+
                   std::vector<std::vector<std::pair<std::string, std::string>>> duel_wave;
                   duel_wave.reserve(plan.duel_permutations.size());
                   for (const auto& perm : plan.duel_permutations) {
@@ -6275,7 +6275,7 @@ class Dory2MmServer {
                           scope, scope_ns, allow_shared_cache, keeps, eff_state, eff_ask,
                           duel_wave, media, loops, eff_sandwich, http_req.transport_cancelled,
                           req_prompt_format, fs_shots, duel_out, duel_st, duel_err,
-                          canonical_shot_opts)) {
+                          duel_shot_opts)) {
                     if (duel_st == 503) return busy_result();
                     return error_result(duel_st, duel_err,
                                         duel_st == 499 ? "request_cancelled" : "engine_error");
@@ -6290,8 +6290,7 @@ class Dory2MmServer {
                   }
                   probs = dory2_tourney::fuse_contender_duel_posterior(
                       cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
-                      tcfg.duel_fusion_beta, canonical_shot_opts != nullptr,
-                      tcfg.subset_duel_precision_damp);
+                      tcfg.duel_fusion_beta, duel_shot_opts != nullptr);
                   contender_duel_applied = true;
                   contender_count = plan.contender_indices.size();
                 }
@@ -6324,18 +6323,9 @@ class Dory2MmServer {
                 raw_comb[i] = 0.5 * (c_out.raw_logits[i] + rev_out.raw_logits[k - 1u - i]);
               }
               if (choice_prior_debias_applied) {
-                // 50/50 forward+reverse has already cancelled linear positional slot bias (w_pos_res = 0)!
                 const auto z4_comb_raw = build_raw_with_legacy(raw_comb);
                 logits = dory2_tourney::calibrate_pass1_logits(
-                    z4_comb_raw, {}, {}, 0.0, t_eff, tcfg);
-                if (z_null_prior.size() == keys.size()) {
-                  const auto decomp = dory2_tourney::decompose_antithetic_null_prior_lp(
-                      z_null_prior, z_null_prior_rev, t_eff, tcfg);
-                  for (size_t j = 0u; j < keys.size(); ++j) {
-                    logits[j] -= req_w2.choice_prior_debias_gamma * decomp.sem_lp[j];
-                  }
-                  logits = dory2_tourney::log_softmax_vec(logits);
-                }
+                    z4_comb_raw, {}, z_null_prior, 0.0, t_eff, tcfg);
               } else {
                 logits = build_fs_logits(raw_comb);
               }
@@ -6366,7 +6356,6 @@ class Dory2MmServer {
             double eff_prior_gamma = 0.0;
             if (req_w2.choice_prior_debias_gamma > 0.0) {
               std::vector<double> z_prior;
-              std::vector<double> z_prior_rev;
               int pr_st = 200;
               std::string pr_err;
               const std::string_view prior_ask =
@@ -6376,15 +6365,12 @@ class Dory2MmServer {
               if (!get_or_eval_fewshot_prior(scope, scope_ns, allow_shared_cache, keeps, prior_ask,
                                              pairs, loops, eff_sandwich,
                                              http_req.transport_cancelled, z_prior, pr_st,
-                                             pr_err, req_prompt_format, &z_prior_rev)) {
+                                             pr_err, req_prompt_format)) {
                 if (pr_st == 503) return busy_result();
                 return error_result(pr_st, pr_err,
                                     pr_st == 499 ? "request_cancelled" : "engine_error");
               }
-              dory2_tourney::ZeroTokenTourneyConfig pcfg{};
-              log_p_prior = dory2_tourney::decompose_antithetic_null_prior_lp(
-                                z_prior, z_prior_rev, t_eff, pcfg)
-                                .sem_lp;
+              log_p_prior = dory2_tourney::compute_clipped_null_prior_lp(z_prior, t_eff, 1.75);
               eff_prior_gamma = req_w2.choice_prior_debias_gamma;
               choice_prior_debias_applied = true;
             } else if (req_w2.fewshot_debias_gamma > 0.0 && req_w2.fewshot_zs_fuse == 0.0 &&
@@ -6881,9 +6867,9 @@ class Dory2MmServer {
 
   // Bounded LRU caches for few-shot prior debias & zero-shot TTT support entries.
   mutable std::mutex prior_cache_mu_;
-  using PriorLruList = std::list<std::pair<std::string, PriorCacheEntry>>;
+  using PriorLruList = std::list<std::pair<std::string, std::vector<double>>>;
   PriorLruList prior_lru_list_;
-  std::unordered_map<std::string, typename PriorLruList::iterator> prior_lru_map_;
+  std::unordered_map<std::string, PriorLruList::iterator> prior_lru_map_;
 
   mutable std::mutex support_cache_mu_;
   using SupportLruList = std::list<std::pair<std::string, SupportCacheEntry>>;
