@@ -5173,7 +5173,9 @@ class Dory2MmServer {
     const size_t n = wave_options.size();
     out_wave.resize(n);
     const bool prefer_hot_slot_snapshot_reuse =
-        allow_shared_cache && (!shots.empty() || state.size() >= 1024u);
+        allow_shared_cache &&
+        ((!shots.empty() && shot_options != nullptr) ||
+         (shots.empty() && state.size() >= 1024u));
     if (score_batcher_ && media.payloads.empty() && n > 1u && !prefer_hot_slot_snapshot_reuse) {
       struct ItemRes {
         bool ok{false};
@@ -5933,19 +5935,6 @@ class Dory2MmServer {
               eff_state.append(ledger.rendered_appendix);
               if (fs_split.found) {
                 fs_split.target_state.append(ledger.rendered_appendix);
-                if (req_prompt_format == DecisionPromptFormat::DoryJson &&
-                    req_w2.auto_clause_ledger) {
-                  dory2_det::AutoLedgerOptions shot_lopts = lopts;
-                  shot_lopts.include_worked_example_diff = false;
-                  for (auto& ex : fs_split.examples) {
-                    const auto ex_led = dory2_det::build_zero_token_factual_ledger(
-                        ex.state, ledger_ask, pairs, {}, shot_lopts);
-                    if (ex_led.applied && !ex_led.rendered_appendix.empty()) {
-                      ex.state.append(ex_led.rendered_appendix);
-                    }
-                  }
-                  fs_shots = fs_split.examples;
-                }
               }
               auto_ledger_applied = true;
             }
@@ -6153,15 +6142,22 @@ class Dory2MmServer {
               }
 
               if (plan.should_escalate) {
-                // Palomar v2.3 Full-K Multi-Turn Homology Fix:
-                // In Wave A (`wide_permutations`, perm.size() == K), every worked example's gold key
-                // is present in every permuted pass! Passing `shot_options = nullptr` remaps worked-
-                // example option lists AND assistant letters in exact lockstep with each pass's option
-                // permutation (matching 100% of Dory's multi-turn training distribution and eliminating
-                // mid-conversation letter aliasing), allowing exact uniform w_pass1 = 0.25 Klein-Weyl
-                // positional-bias cancellation across BOTH zero-shot and multi-shot!
+                // Palomar v2.4 Pigeonhole Shot-Coverage & 9 us Prefix-Cache Wave-A Routing:
+                // - When 0 < S < K (`fs_shots.size() < keys.size()`), K - S >= 1 option letters are
+                //   unrepresented in canonical worked examples, so `wave_a_shot_opts = nullptr`
+                //   remaps worked-example turns in lockstep across C=32 batched passes (`w_pass1 = 0.25`).
+                // - When S >= K (`fs_shots.size() >= keys.size()`), canonical worked examples already
+                //   cover the fanout capacity, so `wave_a_shot_opts = &pairs` locks >95% of the multi-turn
+                //   prefix in the 9 us GPU KV snapshot (`w_pass1 = tcfg.canonical_shot_id_weight`).
                 if (req_w2.wide_fanout_cyclic && plan.run_quarter_cyclic_wave &&
                     !plan.wide_permutations.empty()) {
+                  const bool incomplete_shot_coverage =
+                      !fs_shots.empty() && (fs_shots.size() < keys.size());
+                  const auto* wave_a_shot_opts =
+                      (fs_shots.empty() || incomplete_shot_coverage) ? nullptr : &pairs;
+                  const double wave_a_pass1_weight =
+                      (wave_a_shot_opts != nullptr) ? tcfg.canonical_shot_id_weight : 0.25;
+
                   std::vector<std::vector<std::pair<std::string, std::string>>> wide_wave;
                   wide_wave.reserve(plan.wide_permutations.size());
                   for (const auto& perm : plan.wide_permutations) {
@@ -6174,7 +6170,7 @@ class Dory2MmServer {
                           scope, scope_ns, allow_shared_cache, keeps, eff_state, eff_ask,
                           wide_wave, media, loops, eff_sandwich, http_req.transport_cancelled,
                           req_prompt_format, fs_shots, wide_out, cyc_st, cyc_err,
-                          /*shot_options=*/nullptr)) {
+                          wave_a_shot_opts)) {
                     if (cyc_st == 503) return busy_result();
                     return error_result(cyc_st, cyc_err,
                                         cyc_st == 499 ? "request_cancelled" : "engine_error");
@@ -6193,7 +6189,7 @@ class Dory2MmServer {
                   }
                   cal_lp = dory2_tourney::fuse_wide_weyl_wave_logprobs(
                       z4_pass1_raw, plan.wide_permutations, wide_raw_logits, t_eff,
-                      pass1_viscous_lp, /*pass1_weight=*/0.25);
+                      pass1_viscous_lp, wave_a_pass1_weight);
                   if (choice_prior_debias_applied && z_null_prior.size() == keys.size()) {
                     // After uniform 4-pass Klein-Weyl permutation averaging, 100% of linear
                     // positional slot bias is already cancelled; apply half-weight uncertainty-

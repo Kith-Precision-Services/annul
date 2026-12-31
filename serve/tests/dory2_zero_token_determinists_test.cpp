@@ -19,7 +19,7 @@ namespace {
 using namespace kps::serve::dory2_det;
 using namespace kps::serve::dory2_tourney;
 
-void test_track_a_rollout_gate_rate_delta_and_complement_intervals() {
+void test_track_a_release_gate_rate_delta_and_complement_intervals() {
   // Contrastive pair across a 0.15 pp canary error-rate delta boundary:
   // Half 1: 12 -> 19 errors out of 5000 requests = +0.14 pp (< 0.15 pp)
   // Half 2: 12 -> 20 errors out of 5000 requests = +0.16 pp (>= 0.15 pp)
@@ -55,7 +55,7 @@ void test_track_a_rollout_gate_rate_delta_and_complement_intervals() {
       "Customer says the dashboard font looks blurry on Safari.", "Route ticket", opts);
   assert(!noop.applied && noop.rendered_appendix.empty());
 
-  std::printf("[PASS] test_track_a_rollout_gate_rate_delta_and_complement_intervals\n");
+  std::printf("[PASS] test_track_a_release_gate_rate_delta_and_complement_intervals\n");
 }
 
 void test_track_b_calendar_window_and_worked_example_structural_diff() {
@@ -86,7 +86,7 @@ void test_track_b_calendar_window_and_worked_example_structural_diff() {
 }
 
 void test_track_c_null_prior_debias_and_top2_contender_duel() {
-  // Simulate ticket_triage contrastive pair where Option A has a +1.2 logit prior head start:
+  // Simulate queue-routing contrastive pair where Option A has a +1.2 logit prior head start:
   // Half 1 (true A): raw z4 = [5.2, 3.6, 0.5, 0.1]
   // Half 2 (true B, Raw Sit-6 miss with margin 0.60 collapsing onto A!): raw z4 = [4.3, 3.7, 0.4, 0.0]
   // Null-state prior z_prior(state="[N/A]") = [3.1, 1.4, 0.9, 0.8]
@@ -124,7 +124,7 @@ void test_track_c_null_prior_debias_and_top2_contender_duel() {
 }
 
 void test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel() {
-  // K=10 email_triage item where gold is at Rank #3 (idx 5, middle option 'F') behind A(0) & C(2):
+  // K=10 wide-fanout routing item where gold is at Rank #3 (idx 5, middle option 'F') behind A(0) & C(2):
   const std::vector<double> raw_z4 = {3.9, 1.0, 3.5, 0.8, 0.7, 3.1, 0.5, 0.4, 0.3, 0.2};
   const std::vector<double> z_prior = {2.4, 1.5, 1.8, 1.4, 1.3, 1.1, 1.2, 1.2, 1.1, 1.0};
 
@@ -140,7 +140,7 @@ void test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel() {
   assert(plan.wide_permutations.size() == 3u);  // 3 extra 5-Irrational Weyl-Klein passes (+ Pass 1 = 4)
   assert(plan.duel_permutations.size() == 3u);  // 3x3 exact Equal-Exposure Latin cycle (0.0 slot-'A' skew!)
 
-  // Verify #72008: 5-shot required_shot_indices on K=5 rollout_gate NEVER bloats M past 3!
+  // Verify #72008: 5-shot required_shot_indices on K=5 release-gate schema NEVER bloats M past 3!
   const std::vector<double> cal_k5 = {1.4, 1.3, 0.2, -0.5, -1.1};
   const std::vector<size_t> five_shots = {0, 1, 2, 3, 4};
   const auto plan_k5 = plan_zero_token_tournament(cal_k5, cal_k5, {}, 0.496, five_shots, cfg, 0.900);
@@ -221,7 +221,7 @@ void test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards() {
          std::string::npos);
   assert(led.rendered_appendix.find("change_freeze_active=FALSE") != std::string::npos);
 
-  // 2. Confident K=6 `agent_routing` hit (5.0-nat raw margin, even with noisy pre-convergence z3 flip)
+  // 2. Confident K=6 specialist-routing hit (5.0-nat raw margin, even with noisy pre-convergence z3 flip)
   //    MUST stay 1-pass (`should_escalate == false`, `run_quarter_cyclic_wave == false`)!
   ZeroTokenTourneyConfig cfg{};
   const std::vector<double> confident_k6 = {5.4, 0.3, 0.1, -0.1, -0.3, -0.4};
@@ -310,6 +310,7 @@ void test_palomar_v2_3_prose_json_tables_pareto_lock_and_cascade_tourney() {
   assert(has_cross_option_complement_dependency(ask, opts));
   ZeroTokenTourneyConfig ccfg{};
   ccfg.is_complement_cascade = true;
+  ccfg.preserve_full_k_on_cascade = true;
   const std::vector<double> z_k4 = log_softmax_vec(std::vector<double>{2.1, 2.0, 0.5, 1.9});
   const std::vector<double> raw_k4 = {2.1, 2.0, 0.5, 1.9};
   const auto plan_k4 = plan_zero_token_tournament(z_k4, raw_k4, {}, 0.42, {}, ccfg, 0.95);
@@ -328,16 +329,84 @@ void test_palomar_v2_3_prose_json_tables_pareto_lock_and_cascade_tourney() {
   std::printf("[PASS] test_palomar_v2_3_prose_json_tables_pareto_lock_and_cascade_tourney\n");
 }
 
+
+void test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery() {
+  using namespace kps::serve::dory2_det;
+  using namespace kps::serve::dory2_tourney;
+
+  // 1. Non-canonical arm prefixes (`current_*`, `rollout_*`, `candidate_*`, `prod_*`) NEVER
+  //    self-cancel via duplicate shadow clones, AND homologous deltas still synthesize cleanly!
+  const std::string ask =
+      "Select release action: abort if error rate > 0.50% or error rate increase >= 0.15 pp or "
+      "p99_ms > 250 or conversion rate drop >= 0.40 pp; hold if canary_minutes < 30 or "
+      "window < 30 min; promote otherwise.";
+  const std::vector<std::pair<std::string, std::string>> opts = {
+      {"abort", "error rate > 0.50% or error rate increase >= 0.15 pp or p99_ms > 250 or conversion rate drop >= 0.40 pp"},
+      {"hold", "canary_minutes < 30 or window < 30 min"},
+      {"promote", "otherwise"},
+  };
+  const std::string state =
+      "prod_error_rate: 0.20%, current_error_rate: 0.42%, "
+      "prod_conversion_rate: 4.00%, current_conversion_rate: 3.50%, "
+      "current_p99_ms: 215, canary_minutes: 25, window_min: 20, freeze_active: false";
+  const auto led = build_zero_token_factual_ledger(state, ask, opts);
+  assert(led.applied);
+  // Active cohort `current_error_rate (0.42%)` beats `prod_error_rate (0.20%)` with zero tie wipeout:
+  assert(led.rendered_appendix.find("current_error_rate (0.42%) > 0.5%: FALSE") != std::string::npos);
+  // Homologous delta across `prod_*` and `current_*` synthesizes +0.22 pp >= 0.15 pp: TRUE!
+  assert(led.rendered_appendix.find("error_rate_delta_pp (0.22 pp) >= 0.15 pp: TRUE") != std::string::npos);
+  // Unsigned drop polarity: 4.00% -> 3.50% is +0.50 pp drop >= 0.40 pp: TRUE (never -0.50 >= +0.40 FALSE!):
+  assert(led.rendered_appendix.find("conversion_rate_drop_pp (0.5 pp) >= 0.4 pp: TRUE") != std::string::npos);
+  // Bare-number context-suffix unit inference (`p99_ms > 250`, `canary_minutes < 30`) + `window_min < 30 min`:
+  assert(led.rendered_appendix.find("current_p99_ms (215 ms) > 250 ms: FALSE") != std::string::npos);
+  assert(led.rendered_appendix.find("canary_minutes (25 min) < 30 min: TRUE") != std::string::npos);
+  assert(led.rendered_appendix.find("window_min (20 min) < 30 min: TRUE") != std::string::npos);
+  assert(led.rendered_appendix.find("freeze_active=FALSE") != std::string::npos);
+
+  // 2. Unindented Markdown bullets under `Baseline:` / `Canary:` headers + bidirectional `relative` %:
+  const std::string bullet_state =
+      "Baseline:\n"
+      "- error_rate: 0.40%\n"
+      "Canary:\n"
+      "- error_rate: 0.52%\n";
+  const std::vector<std::pair<std::string, std::string>> rel_opts = {
+      {"abort", "relative error rate increase > 25%"},
+      {"promote", "otherwise"},
+  };
+  const auto led_rel = build_zero_token_factual_ledger(
+      bullet_state, "Abort if relative error rate increase > 25%; otherwise promote.", rel_opts);
+  assert(led_rel.applied);
+  // (0.52 - 0.40) / 0.40 = +30% > 25%: TRUE!
+  assert(led_rel.rendered_appendix.find("error_rate_relative_pct_change (30%) > 25%: TRUE") !=
+         std::string::npos);
+
+  // 3. Default v2.4 tournament schedules focused M=2/3 Wave-B contender duels on K=5 cascades!
+  ZeroTokenTourneyConfig dcfg{};
+  dcfg.is_complement_cascade = true;
+  assert(!dcfg.preserve_full_k_on_cascade);
+  const std::vector<double> z_k5 = log_softmax_vec(std::vector<double>{2.05, 1.98, 0.1, -0.6, -1.2});
+  const std::vector<double> raw_k5 = {2.05, 1.98, 0.1, -0.6, -1.2};
+  const std::vector<size_t> s5 = {0, 1, 2, 3, 4};
+  const auto plan_k5 = plan_zero_token_tournament(z_k5, raw_k5, {}, 0.44, s5, dcfg, 0.94);
+  assert(plan_k5.should_escalate);
+  assert(plan_k5.run_quarter_cyclic_wave);
+  assert(plan_k5.contender_indices.size() == 2u);
+  assert(plan_k5.duel_permutations.size() == 2u);
+
+  std::printf("[PASS] test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery\n");
+}
+
 }  // namespace
 
 int main() {
-  test_track_a_rollout_gate_rate_delta_and_complement_intervals();
+  test_track_a_release_gate_rate_delta_and_complement_intervals();
   test_track_b_calendar_window_and_worked_example_structural_diff();
   test_track_c_null_prior_debias_and_top2_contender_duel();
   test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel();
   test_p1_nested_json_sections_and_delta_vs_level_guard();
   test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards();
   test_palomar_v2_3_prose_json_tables_pareto_lock_and_cascade_tourney();
+  test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }

@@ -578,8 +578,14 @@ struct ParsedTimestamp {
 // 4. Multi-Format Realistic-Prose, JSON-Envelope, & Pipe-Table Fact Extractor
 // ---------------------------------------------------------------------------
 
+struct HomologousArmPair {
+  std::optional<TypedQuantity> baseline;
+  std::optional<TypedQuantity> canary;
+};
+
 struct ExtractedStateFacts {
   std::map<std::string, TypedQuantity> quantities;
+  std::map<std::string, HomologousArmPair> arm_pairs;
   std::map<std::string, bool> booleans;
   std::map<std::string, std::string> strings;
   std::vector<ParsedTimestamp> timestamps;
@@ -725,44 +731,72 @@ inline void infer_unit_from_key_suffix(std::string_view key, TypedQuantity& qty)
   }
 }
 
-// Records a quantity AND mirrors prefix/suffix arm keys (e.g. `p99_ms_canary` or `prod_error_rate`)
-// into canonical `baseline_<stem>` / `canary_<stem>` so homologous delta synthesis always fires!
-inline void store_quantity_with_arm_mirror(
+// Infers unit dimension on bare-number rubric thresholds whose left-hand identifier carries
+// an explicit unit suffix (e.g. `"canary_minutes < 30"`, `"if p99_ms is > 250"`, `"error_rate_pct > 0.5"`).
+inline void infer_unit_from_rubric_context(std::string_view ctx_ident, TypedQuantity& qty) {
+  if (!qty.unit.canonical.empty()) return;
+  infer_unit_from_key_suffix(ctx_ident, qty);
+  if (!qty.unit.canonical.empty()) return;
+  auto toks = split_ident_tokens(ctx_ident);
+  while (!toks.empty() &&
+         (toks.back() == "is" || toks.back() == "was" || toks.back() == "are" ||
+          toks.back() == "were" || toks.back() == "be" || toks.back() == "stands" ||
+          toks.back() == "sits" || toks.back() == "at")) {
+    toks.pop_back();
+  }
+  if (!toks.empty()) {
+    infer_unit_from_key_suffix("_" + toks.back(), qty);
+  }
+}
+
+// Records a genuine state quantity WITHOUT inserting duplicate shadow clones into `out_quantities`,
+// while registering canonical baseline/canary cohort stems in `out_arm_pairs` for delta synthesis!
+inline void record_state_quantity(
     const std::string& key,
     TypedQuantity qty,
-    std::map<std::string, TypedQuantity>& out_quantities) {
+    std::map<std::string, TypedQuantity>& out_quantities,
+    std::map<std::string, HomologousArmPair>* out_arm_pairs = nullptr) {
   if (key.empty() || key.size() > 64u) return;
   infer_unit_from_key_suffix(key, qty);
-  out_quantities[key] = qty;
 
   const auto toks = split_ident_tokens(key);
+  std::string_view arm_role{};
+  std::string stem;
   if (toks.size() >= 2u) {
     if (const auto arm_front = canonicalize_arm_token(toks.front()); !arm_front.empty()) {
-      std::string stem;
+      arm_role = arm_front;
       for (size_t i = 1u; i < toks.size(); ++i) {
         if (!stem.empty()) stem.push_back('_');
         stem += toks[i];
       }
-      if (!stem.empty()) {
-        std::string canon_k = std::string(arm_front) + "_" + stem;
-        TypedQuantity q2 = qty;
-        infer_unit_from_key_suffix(canon_k, q2);
-        out_quantities.try_emplace(canon_k, q2);
-      }
     } else if (const auto arm_back = canonicalize_arm_token(toks.back()); !arm_back.empty()) {
-      std::string stem;
+      arm_role = arm_back;
       for (size_t i = 0u; i + 1u < toks.size(); ++i) {
         if (!stem.empty()) stem.push_back('_');
         stem += toks[i];
       }
-      if (!stem.empty()) {
-        std::string canon_k = std::string(arm_back) + "_" + stem;
-        TypedQuantity q2 = qty;
-        infer_unit_from_key_suffix(canon_k, q2);
-        out_quantities.try_emplace(canon_k, q2);
-      }
     }
   }
+  if (!stem.empty() && qty.unit.canonical.empty()) {
+    infer_unit_from_key_suffix("_" + stem, qty);
+  }
+  out_quantities[key] = qty;
+
+  if (out_arm_pairs != nullptr && !arm_role.empty() && !stem.empty()) {
+    auto& slot = (*out_arm_pairs)[stem];
+    if (arm_role == "baseline") {
+      if (!slot.baseline.has_value()) slot.baseline = qty;
+    } else if (arm_role == "canary") {
+      if (!slot.canary.has_value()) slot.canary = qty;
+    }
+  }
+}
+
+inline void store_quantity_with_arm_mirror(
+    const std::string& key,
+    TypedQuantity qty,
+    std::map<std::string, TypedQuantity>& out_quantities) {
+  record_state_quantity(key, qty, out_quantities, nullptr);
 }
 
 // Extracts `<arm> [=:]? <qty>` OR `<qty> [on|in|for]? <arm>` (e.g. "baseline 140" or "0.35% baseline").
@@ -841,7 +875,8 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
 [[nodiscard]] inline bool try_extract_inline_arm_quantities(
     std::string_view metric_key,
     std::string_view raw_v,
-    std::map<std::string, TypedQuantity>& out_quantities) {
+    std::map<std::string, TypedQuantity>& out_quantities,
+    std::map<std::string, HomologousArmPair>* out_arm_pairs = nullptr) {
   std::string sv_str = trim_ws(raw_v);
   if (sv_str.empty()) return false;
 
@@ -878,8 +913,8 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
       auto qb = try_parse_quantity_value(lhs);
       auto qc = try_parse_quantity_value(rhs);
       if (qb && qc) {
-        store_quantity_with_arm_mirror("baseline_" + clean_stem, *qb, out_quantities);
-        store_quantity_with_arm_mirror("canary_" + clean_stem, *qc, out_quantities);
+        record_state_quantity("baseline_" + clean_stem, *qb, out_quantities, out_arm_pairs);
+        record_state_quantity("canary_" + clean_stem, *qc, out_quantities, out_arm_pairs);
         return true;
       }
     }
@@ -901,8 +936,8 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
         auto qb = try_parse_quantity_value(lhs);
         auto qc = try_parse_quantity_value(rhs);
         if (qb && qc) {
-          store_quantity_with_arm_mirror("baseline_" + clean_stem, *qb, out_quantities);
-          store_quantity_with_arm_mirror("canary_" + clean_stem, *qc, out_quantities);
+          record_state_quantity("baseline_" + clean_stem, *qb, out_quantities, out_arm_pairs);
+          record_state_quantity("canary_" + clean_stem, *qc, out_quantities, out_arm_pairs);
           return true;
         }
       }
@@ -919,8 +954,8 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
       auto aq_in = try_parse_arm_tagged_quantity(inside);
       if (q_head && aq_in) {
         const std::string other_arm = (aq_in->first == "baseline") ? "canary" : "baseline";
-        store_quantity_with_arm_mirror(aq_in->first + "_" + clean_stem, aq_in->second, out_quantities);
-        store_quantity_with_arm_mirror(other_arm + "_" + clean_stem, *q_head, out_quantities);
+        record_state_quantity(aq_in->first + "_" + clean_stem, aq_in->second, out_quantities, out_arm_pairs);
+        record_state_quantity(other_arm + "_" + clean_stem, *q_head, out_quantities, out_arm_pairs);
         return true;
       }
     }
@@ -937,23 +972,23 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
         const auto a1 = try_parse_arm_tagged_quantity(lhs);
         const auto a2 = try_parse_arm_tagged_quantity(rhs);
         if (a1 && a2 && a1->first != a2->first) {
-          store_quantity_with_arm_mirror(a1->first + "_" + clean_stem, a1->second, out_quantities);
-          store_quantity_with_arm_mirror(a2->first + "_" + clean_stem, a2->second, out_quantities);
+          record_state_quantity(a1->first + "_" + clean_stem, a1->second, out_quantities, out_arm_pairs);
+          record_state_quantity(a2->first + "_" + clean_stem, a2->second, out_quantities, out_arm_pairs);
           return true;
         }
         if (!a1 && a2) {
           if (auto q1 = try_parse_quantity_value(lhs)) {
             const std::string other_arm = (a2->first == "baseline") ? "canary" : "baseline";
-            store_quantity_with_arm_mirror(other_arm + "_" + clean_stem, *q1, out_quantities);
-            store_quantity_with_arm_mirror(a2->first + "_" + clean_stem, a2->second, out_quantities);
+            record_state_quantity(other_arm + "_" + clean_stem, *q1, out_quantities, out_arm_pairs);
+            record_state_quantity(a2->first + "_" + clean_stem, a2->second, out_quantities, out_arm_pairs);
             return true;
           }
         }
         if (a1 && !a2) {
           if (auto q2 = try_parse_quantity_value(rhs)) {
             const std::string other_arm = (a1->first == "baseline") ? "canary" : "baseline";
-            store_quantity_with_arm_mirror(a1->first + "_" + clean_stem, a1->second, out_quantities);
-            store_quantity_with_arm_mirror(other_arm + "_" + clean_stem, *q2, out_quantities);
+            record_state_quantity(a1->first + "_" + clean_stem, a1->second, out_quantities, out_arm_pairs);
+            record_state_quantity(other_arm + "_" + clean_stem, *q2, out_quantities, out_arm_pairs);
             return true;
           }
         }
@@ -980,7 +1015,7 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
   }
   if (parsed.empty()) return false;
   for (const auto& [arm, q] : parsed) {
-    store_quantity_with_arm_mirror(arm + "_" + clean_stem, q, out_quantities);
+    record_state_quantity(arm + "_" + clean_stem, q, out_quantities, out_arm_pairs);
   }
   return true;
 }
@@ -1083,6 +1118,8 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
       if (is_prose_container) {
         out += *v;
         out.push_back('\n');
+      } else if (v->find('\n') != std::string::npos) {
+        out += *k + ":\n" + *v + "\n";
       } else {
         out += *k + ": " + *v + "\n";
       }
@@ -1181,7 +1218,7 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
         for (size_t c = 1u; c < row.size() && c < hdr.size(); ++c) {
           if (col_arms[c].empty()) continue;
           if (auto q = try_parse_quantity_value(row[c])) {
-            store_quantity_with_arm_mirror(col_arms[c] + "_" + k0, *q, out.quantities);
+            record_state_quantity(col_arms[c] + "_" + k0, *q, out.quantities, &out.arm_pairs);
           }
         }
         continue;
@@ -1201,7 +1238,7 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
               extract_parenthesized_window_qualifier(hdr[c], out.quantities));
           if (hm.empty()) continue;
           if (auto q = try_parse_quantity_value(row[c])) {
-            store_quantity_with_arm_mirror(row_arm + "_" + hm, *q, out.quantities);
+            record_state_quantity(row_arm + "_" + hm, *q, out.quantities, &out.arm_pairs);
           }
         }
         continue;
@@ -1213,7 +1250,7 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
           out.timestamps.push_back(*ts);
           out.strings[k0] = ts->raw_iso;
         } else if (auto q = try_parse_quantity_value(row[1])) {
-          store_quantity_with_arm_mirror(k0, *q, out.quantities);
+          record_state_quantity(k0, *q, out.quantities, &out.arm_pairs);
         }
       }
     }
@@ -1376,7 +1413,7 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
       if (const size_t vp = low_c.find(tv.kw); vp != std::string::npos) {
         const std::string subj = strip_subject_stopwords(std::string_view(cl).substr(0u, vp));
         const std::string rhs = "from " + std::string(std::string_view(cl).substr(vp + tv.kw.size()));
-        if (!subj.empty() && try_extract_inline_arm_quantities(subj, rhs, out.quantities)) {
+        if (!subj.empty() && try_extract_inline_arm_quantities(subj, rhs, out.quantities, &out.arm_pairs)) {
           matched_clause = true;
           break;
         }
@@ -1408,16 +1445,27 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
         }
         if (!subj.empty()) {
           if (auto dq = try_parse_quantity_value(val_part)) {
+            const TypedQuantity pos_mag = *dq;
             if (dv.sign < 0 && dq->value > ExactRational(0)) {
               dq->value = ExactRational(-dq->value.num, dq->value.den, dq->value.valid);
             }
             if (dq->unit.canonical == "pp" || dq->unit.canonical == "bps") {
               out.quantities[subj + "_delta_pp"] = *dq;
+              if (dv.sign < 0 && pos_mag.value > ExactRational(0)) {
+                out.quantities[subj + "_drop_pp"] = pos_mag;
+              }
             } else if (dq->unit.canonical == "%") {
               out.quantities[subj + "_pct_change"] = *dq;
               out.quantities.try_emplace(subj + "_delta_pp", *dq);
+              if (dv.sign < 0 && pos_mag.value > ExactRational(0)) {
+                out.quantities[subj + "_drop_pct"] = pos_mag;
+                out.quantities.try_emplace(subj + "_drop_pp", pos_mag);
+              }
             } else {
               out.quantities[subj + "_delta"] = *dq;
+              if (dv.sign < 0 && pos_mag.value > ExactRational(0)) {
+                out.quantities[subj + "_drop"] = pos_mag;
+              }
             }
             matched_clause = true;
             break;
@@ -1461,11 +1509,11 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
             rhs = trim_ws(std::string_view(rhs).substr(0u, kp));
           }
         }
-        if (try_extract_inline_arm_quantities(subj, rhs, out.quantities)) {
+        if (try_extract_inline_arm_quantities(subj, rhs, out.quantities, &out.arm_pairs)) {
           break;
         }
         if (auto q = try_parse_quantity_value(rhs)) {
-          store_quantity_with_arm_mirror(subj, *q, out.quantities);
+          record_state_quantity(subj, *q, out.quantities, &out.arm_pairs);
           break;
         }
       }
@@ -1565,7 +1613,11 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
       inline_arm_metric.clear();
       continue;
     }
-    if (!indented && !from_comma_split) yaml_section.clear();
+    const bool is_bullet_item = !seg.empty() && (seg.front() == '-' || seg.front() == '*');
+    if (!indented && !from_comma_split &&
+        !(is_bullet_item && is_homologous_arm_token(yaml_section))) {
+      yaml_section.clear();
+    }
     while (!seg.empty() && (seg.front() == '-' || seg.front() == '*')) {
       seg = trim_ws(std::string_view(seg).substr(1));
     }
@@ -1667,13 +1719,13 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
       continue;
     }
 
-    if (try_extract_inline_arm_quantities(key, raw_v, out.quantities)) {
+    if (try_extract_inline_arm_quantities(key, raw_v, out.quantities, &out.arm_pairs)) {
       inline_arm_metric = key;
       continue;
     }
 
     if (auto qty = try_parse_quantity_value(raw_v)) {
-      store_quantity_with_arm_mirror(key, *qty, out.quantities);
+      record_state_quantity(key, *qty, out.quantities, &out.arm_pairs);
       continue;
     }
 
@@ -1741,22 +1793,15 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
     }
   }
 
-  // Synthesize homologous deltas, pp rate deltas, relative % changes, and Buckingham-Pi `*_ratio_x`!
-  struct PrefixPair { std::string_view base_p; std::string_view cur_p; };
-  static constexpr std::array<PrefixPair, 5> kPairs = {{
-      {"baseline_", "canary_"},
-      {"baseline_", "current_"},
-      {"control_", "treatment_"},
-      {"prev_", "current_"},
-      {"before_", "after_"},
-  }};
-
-  auto find_denom = [&](std::string_view pfx) -> std::optional<ExactRational> {
-    for (std::string_view stem : {"requests", "reqs", "samples", "total", "events", "traffic"}) {
-      const std::string k1 = std::string(pfx) + std::string(stem);
-      if (auto it = out.quantities.find(k1); it != out.quantities.end() &&
-          it->second.unit.dim == UnitDim::Scalar && it->second.value > ExactRational(0)) {
-        return it->second.value;
+  // Synthesize homologous deltas, pp rate deltas, unsigned drops, relative % changes,
+  // and Buckingham-Pi `*_ratio_x` directly from `out.arm_pairs` (zero shadow clones in `out.quantities`!)
+  auto find_arm_denom = [&](bool want_canary) -> std::optional<ExactRational> {
+    for (std::string_view dstem : {"requests", "reqs", "samples", "total", "events", "traffic"}) {
+      if (auto ait = out.arm_pairs.find(std::string(dstem)); ait != out.arm_pairs.end()) {
+        const auto& opt_q = want_canary ? ait->second.canary : ait->second.baseline;
+        if (opt_q && opt_q->unit.dim == UnitDim::Scalar && opt_q->value > ExactRational(0)) {
+          return opt_q->value;
+        }
       }
     }
     for (std::string_view stem : {"window_requests", "requests", "sample_size", "total_requests", "window_size"}) {
@@ -1769,61 +1814,75 @@ inline void extract_prose_sentence_facts(std::string_view sentence, ExtractedSta
   };
 
   std::vector<std::pair<std::string, TypedQuantity>> synth;
-  for (const auto& [bp, cp] : kPairs) {
-    for (const auto& [k, base_q] : out.quantities) {
-      if (!k.starts_with(bp)) continue;
-      const std::string stem = k.substr(bp.size());
-      const std::string ck = std::string(cp) + stem;
-      auto cit = out.quantities.find(ck);
-      if (cit == out.quantities.end()) continue;
-      const auto cur_aligned = cit->second.convert_to(base_q.unit);
-      if (!cur_aligned) continue;
+  for (const auto& [stem, ap] : out.arm_pairs) {
+    if (!ap.baseline.has_value() || !ap.canary.has_value()) continue;
+    const TypedQuantity& base_q = *ap.baseline;
+    const TypedQuantity& cur_raw = *ap.canary;
+    const auto cur_aligned = cur_raw.convert_to(base_q.unit);
+    if (!cur_aligned) continue;
 
-      out.has_homologous_pair = true;
-      const ExactRational diff = cur_aligned->value - base_q.value;
-      if (diff.valid) {
-        synth.emplace_back(stem + "_delta", TypedQuantity{diff, base_q.unit});
-      }
-      if (base_q.unit.dim == UnitDim::Ratio) {
-        const auto base_pp = base_q.convert_to(*lookup_unit("pp"));
-        const auto cur_pp = cit->second.convert_to(*lookup_unit("pp"));
-        if (base_pp && cur_pp && (cur_pp->value - base_pp->value).valid) {
+    out.has_homologous_pair = true;
+    const ExactRational diff = cur_aligned->value - base_q.value;
+    const ExactRational drop_v = base_q.value - cur_aligned->value;
+    if (diff.valid) {
+      synth.emplace_back(stem + "_delta", TypedQuantity{diff, base_q.unit});
+    }
+    if (drop_v.valid) {
+      synth.emplace_back(stem + "_drop", TypedQuantity{drop_v, base_q.unit});
+    }
+    if (base_q.unit.dim == UnitDim::Ratio) {
+      const auto base_pp = base_q.convert_to(*lookup_unit("pp"));
+      const auto cur_pp = cur_raw.convert_to(*lookup_unit("pp"));
+      if (base_pp && cur_pp) {
+        if ((cur_pp->value - base_pp->value).valid) {
           synth.emplace_back(stem + "_delta_pp",
                              TypedQuantity{cur_pp->value - base_pp->value, *lookup_unit("pp")});
         }
-      }
-      if (base_q.value > ExactRational(0)) {
-        const ExactRational mag_x = cur_aligned->value / base_q.value;
-        if (mag_x.valid) {
-          synth.emplace_back(stem + "_ratio_x", TypedQuantity{mag_x, *lookup_unit("x")});
+        if ((base_pp->value - cur_pp->value).valid) {
+          synth.emplace_back(stem + "_drop_pp",
+                             TypedQuantity{base_pp->value - cur_pp->value, *lookup_unit("pp")});
         }
-        const ExactRational rel_pct = (diff * ExactRational(100)) / base_q.value;
-        if (rel_pct.valid) {
-          if (base_q.unit.dim != UnitDim::Ratio) {
-            synth.emplace_back(stem + "_pct_change", TypedQuantity{rel_pct, *lookup_unit("%")});
-          } else {
-            synth.emplace_back(stem + "_relative_pct_change", TypedQuantity{rel_pct, *lookup_unit("%")});
+      }
+    }
+    if (base_q.value > ExactRational(0)) {
+      const ExactRational mag_x = cur_aligned->value / base_q.value;
+      if (mag_x.valid) {
+        synth.emplace_back(stem + "_ratio_x", TypedQuantity{mag_x, *lookup_unit("x")});
+      }
+      const ExactRational rel_pct = (diff * ExactRational(100)) / base_q.value;
+      const ExactRational drop_pct = (drop_v * ExactRational(100)) / base_q.value;
+      if (rel_pct.valid) {
+        if (base_q.unit.dim != UnitDim::Ratio) {
+          synth.emplace_back(stem + "_pct_change", TypedQuantity{rel_pct, *lookup_unit("%")});
+          if (drop_pct.valid) {
+            synth.emplace_back(stem + "_drop_pct", TypedQuantity{drop_pct, *lookup_unit("%")});
+          }
+        } else {
+          synth.emplace_back(stem + "_relative_pct_change", TypedQuantity{rel_pct, *lookup_unit("%")});
+          if (drop_pct.valid) {
+            synth.emplace_back(stem + "_relative_drop_pct", TypedQuantity{drop_pct, *lookup_unit("%")});
           }
         }
       }
-      if (base_q.unit.dim == UnitDim::Scalar &&
-          (stem.find("error") != std::string::npos || stem.find("fail") != std::string::npos ||
-           stem.find("timeout") != std::string::npos || stem.find("drop") != std::string::npos ||
-           stem.find("5xx") != std::string::npos || stem.find("500") != std::string::npos)) {
-        const auto db = find_denom(bp);
-        const auto dc = find_denom(cp);
-        if (db && dc) {
-          const ExactRational rb = (base_q.value * ExactRational(100)) / *db;
-          const ExactRational rc = (cit->second.value * ExactRational(100)) / *dc;
-          if (rb.valid && rc.valid) {
-            synth.emplace_back(std::string(bp) + stem + "_rate", TypedQuantity{rb, *lookup_unit("%")});
-            synth.emplace_back(std::string(cp) + stem + "_rate", TypedQuantity{rc, *lookup_unit("%")});
-            synth.emplace_back(stem + "_rate_delta_pp", TypedQuantity{rc - rb, *lookup_unit("pp")});
-            if (rb > ExactRational(0)) {
-              const ExactRational rx = rc / rb;
-              if (rx.valid) {
-                synth.emplace_back(stem + "_rate_ratio_x", TypedQuantity{rx, *lookup_unit("x")});
-              }
+    }
+    if (base_q.unit.dim == UnitDim::Scalar &&
+        (stem.find("error") != std::string::npos || stem.find("fail") != std::string::npos ||
+         stem.find("timeout") != std::string::npos || stem.find("drop") != std::string::npos ||
+         stem.find("5xx") != std::string::npos || stem.find("500") != std::string::npos)) {
+      const auto db = find_arm_denom(/*want_canary=*/false);
+      const auto dc = find_arm_denom(/*want_canary=*/true);
+      if (db && dc) {
+        const ExactRational rb = (base_q.value * ExactRational(100)) / *db;
+        const ExactRational rc = (cur_raw.value * ExactRational(100)) / *dc;
+        if (rb.valid && rc.valid) {
+          synth.emplace_back("baseline_" + stem + "_rate", TypedQuantity{rb, *lookup_unit("%")});
+          synth.emplace_back("canary_" + stem + "_rate", TypedQuantity{rc, *lookup_unit("%")});
+          synth.emplace_back(stem + "_rate_delta_pp", TypedQuantity{rc - rb, *lookup_unit("pp")});
+          synth.emplace_back(stem + "_rate_drop_pp", TypedQuantity{rb - rc, *lookup_unit("pp")});
+          if (rb > ExactRational(0)) {
+            const ExactRational rx = rc / rb;
+            if (rx.valid) {
+              synth.emplace_back(stem + "_rate_ratio_x", TypedQuantity{rx, *lookup_unit("x")});
             }
           }
         }
@@ -2026,9 +2085,13 @@ struct RubricThreshold {
         while (p_and < n && (low[p_and] == ' ' || low[p_and] == '\t')) ++p_and;
         if (p_and + 4u <= n && std::string_view(low).substr(p_and, 4u) == "and ") {
           if (parse_num_and_unit_at(p_and + 4u, q2, e2)) {
+            const std::string ctx = extract_local_ctx(i, prev_thr_end);
             if (q1.unit.canonical.empty() && !q2.unit.canonical.empty()) q1.unit = q2.unit;
+            if (q1.unit.canonical.empty() && q2.unit.canonical.empty()) {
+              infer_unit_from_rubric_context(ctx, q1);
+              infer_unit_from_rubric_context(ctx, q2);
+            }
             if (q1.unit.dim == q2.unit.dim) {
-              const std::string ctx = extract_local_ctx(i, prev_thr_end);
               out.push_back(RubricThreshold{CmpOp::Ge, q1, ctx});
               out.push_back(RubricThreshold{CmpOp::Le, q2, ctx});
               prev_thr_end = e2;
@@ -2064,6 +2127,7 @@ struct RubricThreshold {
       size_t end_p = 0u;
       if (parse_num_and_unit_at(after_op, tq, end_p)) {
         std::string ctx = extract_local_ctx(i, prev_thr_end);
+        infer_unit_from_rubric_context(ctx, tq);
         out.push_back(RubricThreshold{*matched_op, std::move(tq), std::move(ctx)});
         prev_thr_end = end_p;
         i = (end_p > i) ? (end_p - 1u) : i;
@@ -2115,12 +2179,41 @@ struct RubricThreshold {
   return out;
 }
 
-[[nodiscard]] inline bool has_delta_semantics(std::string_view ident) noexcept {
+[[nodiscard]] inline bool has_increase_word(std::string_view ident) noexcept {
   for (const auto& t : split_ident_tokens(ident)) {
-    if (t == "delta" || t == "diff" || t == "change" || t == "increase" || t == "increases" ||
-        t == "increased" || t == "decrease" || t == "decreases" || t == "decreased" ||
-        t == "regression" || t == "regresses" || t == "shift" || t == "spike" ||
-        t == "drop" || t == "drops" || t == "rise" || t == "rises" || t == "gain") {
+    if (t == "increase" || t == "increases" || t == "increased" || t == "regression" ||
+        t == "regresses" || t == "regressed" || t == "spike" || t == "spikes" ||
+        t == "rise" || t == "rises" || t == "rose" || t == "climb" || t == "climbs" ||
+        t == "gain" || t == "gains" || t == "jump" || t == "jumps") {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool has_drop_word(std::string_view ident) noexcept {
+  for (const auto& t : split_ident_tokens(ident)) {
+    if (t == "drop" || t == "drops" || t == "dropped" || t == "decrease" ||
+        t == "decreases" || t == "decreased" || t == "decline" || t == "declines" ||
+        t == "declined" || t == "fall" || t == "falls" || t == "fell" ||
+        t == "reduction" || t == "degradation") {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool is_synthesized_drop_key(std::string_view mk) noexcept {
+  return mk.ends_with("_drop") || mk.ends_with("_drop_pp") || mk.ends_with("_drop_pct") ||
+         mk.ends_with("_relative_drop_pct") || mk.ends_with("_rate_drop_pp");
+}
+
+[[nodiscard]] inline bool has_delta_semantics(std::string_view ident) noexcept {
+  if (is_synthesized_drop_key(ident) || has_increase_word(ident) || has_drop_word(ident)) {
+    return true;
+  }
+  for (const auto& t : split_ident_tokens(ident)) {
+    if (t == "delta" || t == "diff" || t == "change" || t == "shift") {
       return true;
     }
   }
@@ -2130,6 +2223,9 @@ struct RubricThreshold {
 // Canonical morphological stemmer for exact token-boundary metric matching (NEVER substring .find()!).
 [[nodiscard]] inline std::string canonical_metric_token(std::string_view tok) {
   if (tok == "pct" || tok == "percent" || tok == "percentage") return "pct";
+  if (tok == "min" || tok == "mins" || tok == "minute" || tok == "minutes") return "min";
+  if (tok == "sec" || tok == "secs" || tok == "second" || tok == "seconds") return "sec";
+  if (tok == "hr" || tok == "hrs" || tok == "hour" || tok == "hours") return "hr";
   if (tok == "err" || tok == "errs" || tok == "error" || tok == "errors") return "error";
   if (tok == "lat" || tok == "latency" || tok == "latencies") return "latency";
   if (tok == "req" || tok == "reqs" || tok == "request" || tok == "requests") return "request";
@@ -2143,7 +2239,7 @@ struct RubricThreshold {
   if (tok == "deliver" || tok == "delivered" || tok == "delivery") return "delivery";
   if (tok == "purchase" || tok == "purchased") return "purchase";
   if (tok.size() >= 4u && tok.back() == 's' && tok != "days" && tok != "bps" &&
-      tok != "hrs" && tok != "mins" && tok != "secs") {
+      tok != "hrs" && tok != "mins" && tok != "secs" && tok != "qps" && tok != "rps") {
     return std::string(tok.substr(0u, tok.size() - 1u));
   }
   return std::string(tok);
@@ -2152,20 +2248,27 @@ struct RubricThreshold {
 // Generic measure-head nouns that MUST NOT count as standalone domain-specific subject grounding
 // (e.g. `retry_count` must NEVER bind to `affected_user_count` merely on `"count"`!).
 [[nodiscard]] inline bool is_generic_measure_head(std::string_view stem) noexcept {
-  static constexpr std::array<std::string_view, 27> kGenericHeads = {{
+  static constexpr std::array<std::string_view, 26> kGenericHeads = {{
       "count", "rate", "time", "total", "number", "num", "value", "val", "level", "score",
-      "index", "metric", "stat", "limit", "threshold", "cap", "min", "max", "avg", "mean",
+      "index", "metric", "stat", "limit", "threshold", "cap", "max", "avg", "mean",
       "window", "period", "span", "tier", "step", "stage", "phase",
   }};
   return std::any_of(kGenericHeads.begin(), kGenericHeads.end(),
                      [&](std::string_view g) { return stem == g; });
 }
 
+[[nodiscard]] inline bool is_unit_suffix_mod_token(std::string_view stem) noexcept {
+  return stem == "us" || stem == "ms" || stem == "sec" || stem == "min" || stem == "hr" ||
+         stem == "days" || stem == "day" || stem == "pct" || stem == "pp" || stem == "bps" ||
+         stem == "usd" || stem == "rps" || stem == "qps";
+}
+
 [[nodiscard]] inline bool is_structural_mod_token(std::string_view stem) noexcept {
-  return stem == "delta" || stem == "change" || stem == "increase" || stem == "decrease" ||
-         stem == "regression" || stem == "elapsed" || stem == "days" || stem == "day" ||
-         stem == "ratio" || stem == "pct" || stem == "pp" || stem == "bps" ||
-         stem == "relative" || stem == "baseline" || stem == "canary" || stem == "current";
+  if (is_unit_suffix_mod_token(stem) || is_homologous_arm_token(stem)) return true;
+  return stem == "delta" || stem == "diff" || stem == "change" || stem == "increase" ||
+         stem == "decrease" || stem == "drop" || stem == "decline" || stem == "fall" ||
+         stem == "reduction" || stem == "degradation" || stem == "regression" ||
+         stem == "elapsed" || stem == "ratio" || stem == "relative";
 }
 
 // Mutually-exclusive qualifier families: if BOTH metric_key and rubric context explicitly name
@@ -2247,7 +2350,13 @@ struct BesicovitchBindingFeatures {
   // Veto conflicting percentile / HTTP status / resource qualifiers (`p95` != `p99`, `4xx` != `5xx`)!
   if (has_conflicting_qualifier_family(m_stems, r_stems)) return {};
 
-  // Strict delta vs absolute-level separation + relative-rate vs pp-rate disambiguation:
+  // Unsigned drop/decrease polarity + delta vs level + bidirectional relative-rate disambiguation:
+  const bool metric_is_synth_drop = is_synthesized_drop_key(metric_key);
+  const bool rubric_wants_unsigned_drop =
+      has_drop_word(rt.context_words) && !has_increase_word(rt.context_words) &&
+      (rt.threshold.value > ExactRational(0));
+  if (metric_is_synth_drop && !rubric_wants_unsigned_drop) return {};
+
   if (m_unit.dim != UnitDim::Multiplier) {
     const bool rubric_wants_delta =
         (rt.threshold.unit.canonical == "pp") || has_delta_semantics(rt.context_words);
@@ -2255,11 +2364,33 @@ struct BesicovitchBindingFeatures {
         (m_unit.canonical == "pp") || metric_key.ends_with("_pp") || has_delta_semantics(metric_key);
     if (rubric_wants_delta != metric_is_delta) return {};
 
-    const bool metric_is_rel_rate = metric_key.ends_with("_relative_pct_change");
+    const bool metric_is_rel_rate =
+        metric_key.ends_with("_relative_pct_change") || metric_key.ends_with("_relative_drop_pct");
     const bool rubric_says_relative = r_stems.contains("relative");
-    if (metric_is_rel_rate != rubric_says_relative && metric_is_rel_rate) return {};
+    if (metric_is_rel_rate && !rubric_says_relative) return {};
+    if (rubric_says_relative && rt.threshold.unit.canonical == "%" &&
+        (m_unit.canonical == "pp" || metric_key.ends_with("_delta_pp") ||
+         metric_key.ends_with("_drop_pp"))) {
+      return {};
+    }
+  }
 
-
+  // Cohort-role alignment (`baseline` reference vs `canary`/active candidate):
+  std::string_view m_arm_role{};
+  if (m_raw_toks.size() >= 2u) {
+    m_arm_role = canonicalize_arm_token(m_raw_toks.front());
+    if (m_arm_role.empty()) m_arm_role = canonicalize_arm_token(m_raw_toks.back());
+  }
+  bool r_mentions_baseline = false;
+  bool r_mentions_canary = false;
+  for (const auto& rt_tok : r_raw_toks) {
+    const auto ca = canonicalize_arm_token(rt_tok);
+    if (ca == "baseline") r_mentions_baseline = true;
+    else if (ca == "canary") r_mentions_canary = true;
+  }
+  if (!m_arm_role.empty()) {
+    if (r_mentions_baseline && !r_mentions_canary && m_arm_role == "canary") return {};
+    if (r_mentions_canary && !r_mentions_baseline && m_arm_role == "baseline") return {};
   }
 
   BesicovitchBindingFeatures f;
@@ -2278,6 +2409,18 @@ struct BesicovitchBindingFeatures {
         if (r_near_stems.contains(st)) f.c_prox = 1;
       }
     }
+  }
+  if (metric_is_synth_drop && rubric_wants_unsigned_drop) {
+    ++f.c_mod;  // strictly prefer unsigned positive drop over signed negative delta!
+  }
+  if (!r_mentions_baseline && !r_mentions_canary && m_arm_role != "baseline") {
+    // Unqualified level threshold ("error rate > 0.50%") evaluates the active/candidate arm
+    // rather than historical baseline when both arms are present in state.
+    ++f.c_mod;
+  } else if (r_mentions_baseline && !r_mentions_canary && m_arm_role == "baseline") {
+    ++f.c_mod;
+  } else if (r_mentions_canary && !r_mentions_baseline && m_arm_role == "canary") {
+    ++f.c_mod;
   }
 
   // Synonym bridge: `soak_duration` / `bake_duration` <-> `soaked` / `soak_time` / `baking_window`
@@ -2394,20 +2537,76 @@ struct AutoLedgerSummary {
           (tgt.timestamps.size() == 2u) &&
           (best_metric == "elapsed_days" || best_metric == "elapsed_time") &&
           is_calendar_scale_threshold;
-      // Exact generic-only identifier match (e.g. `metric_val: 50 ms` <-> `metric_val < 20 ms`):
-      // allowed ONLY when metric_key carries ZERO unmatched specific qualifiers (`m_specific_total == 0`),
-      // EVERY generic token in metric_key matched (`c_domain_generic == m_generic_total >= 1`),
-      // AND either `m_generic_total >= 2` or the metric carries an explicit physical unit (`UnitDim != Scalar`).
+      std::string runner_metric;
+      for (const auto& [mk, mq] : tgt.quantities) {
+        if (mk == best_metric) continue;
+        const auto feat = compute_besicovitch_binding(mk, mq.unit, rt);
+        if (std::abs(feat.irrational_score() - runner_score) <= 1e-12 && feat == runner_feat) {
+          runner_metric = mk;
+          break;
+        }
+      }
+      size_t r_specific_count = 0u;
+      for (const auto& rtok : split_ident_tokens(rt.context_words)) {
+        const std::string rst = canonical_metric_token(rtok);
+        if (rst.size() < 2u || rst == "if" || rst == "when" || rst == "where" || rst == "while" ||
+            rst == "unless" || rst == "is" || rst == "was" || rst == "are" || rst == "be" ||
+            rst == "the" || rst == "an" || rst == "or" || rst == "and" || rst == "for" ||
+            rst == "in" || rst == "on" || rst == "at" || rst == "to" || rst == "of" ||
+            rst == "hold" || rst == "abort" || rst == "promote" || rst == "pause") {
+          continue;
+        }
+        if (!is_structural_mod_token(rst) && !is_generic_measure_head(rst)) {
+          ++r_specific_count;
+        }
+      }
+      // Exact generic-only identifier match (e.g. `metric_val: 50 ms`, `window_min: 20` <-> `window < 30 min`):
       const bool exact_unqualified_generic_key_match =
           (best_feat.m_specific_total == 0) &&
           (best_feat.m_generic_total >= 1) &&
           (best_feat.c_domain_generic == best_feat.m_generic_total) &&
-          (best_feat.m_generic_total >= 2 || obs_q.unit.dim != UnitDim::Scalar);
+          (best_feat.m_generic_total >= 2 ||
+           (obs_q.unit.dim != UnitDim::Scalar && r_specific_count == 0u));
+      // Exact structural-modifier time/rate identifier match (e.g. `canary_minutes < 30`, `elapsed_min < 30 min`):
+      bool all_non_arm_mods_matched = true;
+      size_t matched_non_arm_mods = 0u;
+      {
+        std::set<std::string> r_set;
+        for (const auto& rtok : split_ident_tokens(rt.context_words)) {
+          r_set.insert(canonical_metric_token(rtok));
+        }
+        for (const auto& mtok : split_ident_tokens(best_metric)) {
+          const std::string mst = canonical_metric_token(mtok);
+          if (mst.size() < 2u || is_homologous_arm_token(mst)) continue;
+          if (!r_set.contains(mst)) {
+            if (!is_unit_suffix_mod_token(mst)) all_non_arm_mods_matched = false;
+          } else {
+            ++matched_non_arm_mods;
+          }
+        }
+      }
+      const bool exact_unqualified_structural_key_match =
+          (best_feat.m_specific_total == 0) &&
+          (best_feat.m_generic_total == 0) &&
+          (r_specific_count == 0u) &&
+          (obs_q.unit.dim != UnitDim::Scalar) &&
+          all_non_arm_mods_matched &&
+          (matched_non_arm_mods >= 1u);
+
       if (best_feat.c_domain_specific < 1 && !allow_unambiguous_two_date_span &&
-          !exact_unqualified_generic_key_match) {
+          !exact_unqualified_generic_key_match && !exact_unqualified_structural_key_match) {
         continue;
       }
-      if (runner_score > 0.0 && best_feat == runner_feat) continue;
+      if (runner_score > 0.0 && best_feat == runner_feat) {
+        bool unanimous_same_value = false;
+        if (!runner_metric.empty()) {
+          const auto& run_q = tgt.quantities.at(runner_metric);
+          const auto al1 = obs_q.convert_to(rt.threshold.unit);
+          const auto al2 = run_q.convert_to(rt.threshold.unit);
+          if (al1 && al2 && al1->value == al2->value) unanimous_same_value = true;
+        }
+        if (!unanimous_same_value) continue;
+      }
 
       // Pareto-Lock Guard B: Unitless generic-only Scalar metrics require >= 2 matched tokens
       // (`metric_val`), whereas concrete specific domain nouns (`requests < 1000`, `c_domain_specific >= 1`)
@@ -2438,6 +2637,65 @@ struct AutoLedgerSummary {
           TypedQuantity{margin_v.valid ? margin_v : ExactRational(0), rt.threshold.unit},
           holds,
           best_feat.c_domain_specific});
+    }
+
+    // Dynamic in-state homologous `(observed, limit/threshold/min/max/slo)` pair evaluation:
+    const std::string low_rubric = ascii_lower(neutral_rubric);
+    const bool rubric_mentions_dynamic_bounds =
+        !evaluated.empty() ||
+        low_rubric.find("threshold") != std::string::npos ||
+        low_rubric.find("limit") != std::string::npos ||
+        low_rubric.find("slo") != std::string::npos ||
+        low_rubric.find("budget") != std::string::npos ||
+        low_rubric.find("ceiling") != std::string::npos ||
+        low_rubric.find("minimum") != std::string::npos ||
+        low_rubric.find("maximum") != std::string::npos;
+    if (rubric_mentions_dynamic_bounds) {
+      struct BoundAffix { std::string_view pfx; std::string_view sfx; CmpOp breach_op; };
+      static constexpr std::array<BoundAffix, 12> kBoundAffixes = {{
+          {"max_", "", CmpOp::Gt}, {"maximum_", "", CmpOp::Gt},
+          {"", "_max", CmpOp::Gt}, {"", "_maximum", CmpOp::Gt},
+          {"", "_threshold", CmpOp::Gt}, {"threshold_", "", CmpOp::Gt},
+          {"", "_limit", CmpOp::Gt}, {"limit_", "", CmpOp::Gt},
+          {"", "_slo", CmpOp::Gt}, {"slo_", "", CmpOp::Gt},
+          {"min_", "", CmpOp::Lt}, {"minimum_", "", CmpOp::Lt},
+      }};
+      for (const auto& [tk, tq_raw] : tgt.quantities) {
+        for (const auto& ba : kBoundAffixes) {
+          std::string stem;
+          if (!ba.pfx.empty() && tk.size() > ba.pfx.size() && tk.starts_with(ba.pfx)) {
+            stem = tk.substr(ba.pfx.size());
+          } else if (!ba.sfx.empty() && tk.size() > ba.sfx.size() && tk.ends_with(ba.sfx)) {
+            stem = tk.substr(0u, tk.size() - ba.sfx.size());
+          }
+          if (stem.empty()) continue;
+          const std::array<std::string, 4> obs_candidates = {{
+              "canary_" + stem, "current_" + stem, "observed_" + stem, stem,
+          }};
+          for (const auto& ok : obs_candidates) {
+            if (ok == tk) continue;
+            auto oit = tgt.quantities.find(ok);
+            if (oit == tgt.quantities.end()) continue;
+            TypedQuantity oq = oit->second;
+            TypedQuantity bq = tq_raw;
+            if (bq.unit.canonical.empty() && !oq.unit.canonical.empty()) bq.unit = oq.unit;
+            if (oq.unit.canonical.empty() && !bq.unit.canonical.empty()) oq.unit = bq.unit;
+            const auto aligned = oq.convert_to(bq.unit);
+            if (!aligned) continue;
+            const ExactInterval128 cert_iv(aligned->value);
+            const CertVerdict verdict = cert_iv.eval_certified(ba.breach_op, bq.value);
+            if (verdict == CertVerdict::Indeterminate) continue;
+            const std::string sig = ok + "|" + cmp_op_str(ba.breach_op) + "|" + bq.render();
+            if (!dedup.insert(sig).second) break;
+            const ExactRational mv = aligned->value - bq.value;
+            evaluated.push_back(BoundClause{
+                ok, ba.breach_op, *aligned, bq,
+                TypedQuantity{mv.valid ? mv : ExactRational(0), bq.unit},
+                verdict == CertVerdict::True, 1});
+            break;
+          }
+        }
+      }
     }
   }
 

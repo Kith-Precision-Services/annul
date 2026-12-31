@@ -132,7 +132,7 @@ struct ZeroTokenTourneyConfig {
   size_t wide_fanout_min_k = 5u;         // covers K=5..26 wide-fanout decision spaces
   bool top3_full_dihedral = false;       // false = 3-pass exact Latin cycle; true = 6-pass full S_3
   bool expand_contenders_for_shots = false;  // keep M strictly in {2,3,4}; never bloat M=5!
-  bool preserve_full_k_on_cascade = true;    // v2.3: never amputate M < K options on complement/precedence cascades
+  bool preserve_full_k_on_cascade = false;   // v2.4: allow focused M in {2,3} Wave-B contender duels by default (opt-in true preserves Full-K)
   bool is_complement_cascade = false;        // set per-rubric by has_cross_option_complement_dependency()
 };
 
