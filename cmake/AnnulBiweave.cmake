@@ -80,3 +80,21 @@ if(ANNUL_BUILD_TESTS
   endif()
   add_test(NAME annul_biweave_qwen3_audio_test COMMAND annul_biweave_qwen3_audio_test)
 endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_audio_wiring_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_audio_wiring_test.cpp")
+  add_executable(annul_biweave_audio_wiring_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_audio_wiring_test.cpp")
+  target_include_directories(annul_biweave_audio_wiring_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include" "${ANNUL_REPO_ROOT}/serve/include")
+  target_link_libraries(annul_biweave_audio_wiring_test
+    PRIVATE Threads::Threads)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_audio_wiring_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_audio_wiring_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_audio_wiring_test COMMAND annul_biweave_audio_wiring_test)
+endif()

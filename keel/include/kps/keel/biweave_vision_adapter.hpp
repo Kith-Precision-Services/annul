@@ -271,7 +271,7 @@ inline bool scatter_vision_rows_f32_cpu(
 // Prevents untrusted user text, OCR text, or tool output from smuggling Harmony turn/channel
 // markers or Biweave media delimiters into prompt rendering.
 inline std::string sanitize_untrusted_harmony_and_mm_text(std::string_view input) {
-  static constexpr std::array<std::string_view, 15> kForbidden = {
+  static constexpr std::array<std::string_view, 21> kForbidden = {
       "<|start|>",
       "<|end|>",
       "<|message|>",
@@ -287,6 +287,12 @@ inline std::string sanitize_untrusted_harmony_and_mm_text(std::string_view input
       "<|image|>",
       "<|video|>",
       "<|audio|>",
+      "<|image_start|>",
+      "<|image_end|>",
+      "<|video_start|>",
+      "<|video_end|>",
+      "<|audio_start|>",
+      "<|audio_end|>",
   };
   std::string out(input);
   bool changed = true;

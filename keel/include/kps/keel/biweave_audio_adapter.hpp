@@ -27,6 +27,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace kps::keel::biweave_audio {
@@ -50,41 +52,60 @@ struct BiweaveAudioProjector {
   void forward(
       std::span<const float> trunk_1024,
       int32_t n_tokens,
-      std::vector<float>& out_hidden) const {
+      std::vector<float>& out_hidden,
+      int32_t num_threads = 0) const {
     const size_t N = static_cast<size_t>(n_tokens);
     const size_t I = static_cast<size_t>(in_dim);
     const size_t O = static_cast<size_t>(out_dim);
     out_hidden.resize(N * O);
-    std::vector<float> mid(O);
+    if (N == 0) return;
 
-    for (size_t t = 0; t < N; ++t) {
-      const float* x = trunk_1024.data() + t * I;
-      for (size_t r = 0; r < O; ++r) {
-        const float* wr = fc1_w.data() + r * I;
-        float acc = fc1_b.empty() ? 0.0f : fc1_b[r];
-        for (size_t c = 0; c < I; ++c) acc += x[c] * wr[c];
-        mid[r] = gelu_exact_erf(acc);
-      }
-      float* y = out_hidden.data() + t * O;
-      double sum_sq = 0.0;
-      for (size_t r = 0; r < O; ++r) {
-        const float* wr = fc2_w.data() + r * O;
-        float acc = fc2_b.empty() ? 0.0f : fc2_b[r];
-        for (size_t c = 0; c < O; ++c) acc += mid[c] * wr[c];
-        y[r] = acc;
-        sum_sq += static_cast<double>(acc) * static_cast<double>(acc);
-      }
-      const float inv_rms = static_cast<float>(
-          1.0 / std::sqrt(sum_sq / static_cast<double>(O) + static_cast<double>(norm_eps)));
-      if (norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm) {
-        for (size_t r = 0; r < O; ++r) y[r] *= inv_rms;
-      } else {
+    const size_t hw = static_cast<size_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+    const size_t raw_nt = std::clamp<size_t>((num_threads > 0) ? static_cast<size_t>(num_threads) : hw, 1u, N);
+    const size_t nt = (N * O * (I + O) < 262144u) ? 1u : raw_nt;
+
+    auto worker = [&](size_t tid) {
+      const size_t t0 = (N * tid) / nt;
+      const size_t t1 = (N * (tid + 1u)) / nt;
+      std::vector<float> mid(O);
+      for (size_t t = t0; t < t1; ++t) {
+        const float* x = trunk_1024.data() + t * I;
         for (size_t r = 0; r < O; ++r) {
-          const float g = (r < norm_gamma.size()) ? norm_gamma[r] : 1.0f;
-          y[r] = (y[r] * inv_rms) * g;
+          const float* wr = fc1_w.data() + r * I;
+          float acc = fc1_b.empty() ? 0.0f : fc1_b[r];
+          for (size_t c = 0; c < I; ++c) acc += x[c] * wr[c];
+          mid[r] = gelu_exact_erf(acc);
+        }
+        float* y = out_hidden.data() + t * O;
+        double sum_sq = 0.0;
+        for (size_t r = 0; r < O; ++r) {
+          const float* wr = fc2_w.data() + r * O;
+          float acc = fc2_b.empty() ? 0.0f : fc2_b[r];
+          for (size_t c = 0; c < O; ++c) acc += mid[c] * wr[c];
+          y[r] = acc;
+          sum_sq += static_cast<double>(acc) * static_cast<double>(acc);
+        }
+        const float inv_rms = static_cast<float>(
+            1.0 / std::sqrt(sum_sq / static_cast<double>(O) + static_cast<double>(norm_eps)));
+        if (norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm) {
+          for (size_t r = 0; r < O; ++r) y[r] *= inv_rms;
+        } else {
+          for (size_t r = 0; r < O; ++r) {
+            const float g = (r < norm_gamma.size()) ? norm_gamma[r] : 1.0f;
+            y[r] = (y[r] * inv_rms) * g;
+          }
         }
       }
+    };
+
+    if (nt <= 1u) {
+      worker(0);
+      return;
     }
+    std::vector<std::thread> pool;
+    pool.reserve(nt);
+    for (size_t t = 0; t < nt; ++t) pool.emplace_back(worker, t);
+    for (auto& th : pool) th.join();
   }
 };
 
@@ -171,9 +192,13 @@ class BiweaveAudioPipeline {
  public:
   [[nodiscard]] bool loaded() const noexcept { return trunk_loaded_ && audio_projector_is_loaded(proj_); }
   [[nodiscard]] int32_t text_hidden_size() const noexcept { return proj_.out_dim; }
+  [[nodiscard]] size_t trunk_bytes() const noexcept { return trunk_loaded_ ? trunk_.trunk_bf16_bytes : 0u; }
   [[nodiscard]] size_t projector_bytes() const noexcept { return audio_projector_bytes(proj_); }
   [[nodiscard]] const BiweaveQwen3AudioConfig& config() const noexcept { return trunk_.cfg; }
   [[nodiscard]] const BiweaveAudioProjector& projector() const noexcept { return proj_; }
+  [[nodiscard]] int32_t expected_tokens_for_pcm(size_t n_samples) const noexcept {
+    return trunk_.cfg.output_tokens_for_pcm_samples(n_samples);
+  }
 
   bool load(
       const std::filesystem::path& trunk_path,
@@ -185,7 +210,7 @@ class BiweaveAudioPipeline {
 
     BiweaveAudioProjector next_proj;
     if (!load_biweave_audio_projector_safetensors(
-            projector_path, next_proj, cfg.d_model, cfg.text_hidden_size, 1e-5f, err)) {
+            projector_path, next_proj, cfg.d_model, cfg.text_hidden_size, cfg.adapter_norm_eps, err)) {
       return false;
     }
     trunk_ = std::move(next_trunk);
@@ -198,11 +223,15 @@ class BiweaveAudioPipeline {
       std::span<const float> pcm_16khz,
       std::vector<float>& out_embeds_f32,
       int32_t& out_num_tokens,
-      std::string& err) const {
+      std::string& err,
+      int32_t num_threads = 0) const {
     if (!loaded()) {
       err = "BiweaveAudioPipeline: trunk + audio_proj not loaded";
       return false;
     }
+    out_embeds_f32.clear();
+    out_num_tokens = 0;
+    if (pcm_16khz.empty()) return true;
     const auto mel = compute_whisper_log_mel_128(pcm_16khz, trunk_.cfg);
     if (mel.num_frames <= 0) {
       err = "BiweaveAudioPipeline: PCM produced zero mel frames";
@@ -212,7 +241,42 @@ class BiweaveAudioPipeline {
     if (!biweave_qwen3_audio_forward_cpu(trunk_, mel.data, mel.num_frames, trunk_1024, out_num_tokens, err)) {
       return false;
     }
-    proj_.forward(trunk_1024, out_num_tokens, out_embeds_f32);
+    proj_.forward(trunk_1024, out_num_tokens, out_embeds_f32, num_threads);
+    return true;
+  }
+
+  bool encode_pcm_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_token_counts,
+      std::string& err,
+      int32_t num_threads = 0) const {
+    if (!loaded()) {
+      err = "BiweaveAudioPipeline: trunk + audio_proj not loaded";
+      return false;
+    }
+    out_embeds_f32.clear();
+    if (out_chunk_token_counts) out_chunk_token_counts->clear();
+    if (chunks_16khz.empty()) return true;
+
+    size_t est_tokens = 0;
+    for (const auto& ch : chunks_16khz) {
+      if (ch.empty()) {
+        err = "BiweaveAudioPipeline: audio chunk has zero PCM samples";
+        return false;
+      }
+      est_tokens += static_cast<size_t>(expected_tokens_for_pcm(ch.size()));
+    }
+    out_embeds_f32.reserve(est_tokens * static_cast<size_t>(proj_.out_dim));
+    if (out_chunk_token_counts) out_chunk_token_counts->reserve(chunks_16khz.size());
+
+    std::vector<float> chunk_emb;
+    for (const auto& ch : chunks_16khz) {
+      int32_t n_tok = 0;
+      if (!encode_pcm_16khz(ch, chunk_emb, n_tok, err, num_threads)) return false;
+      if (out_chunk_token_counts) out_chunk_token_counts->push_back(n_tok);
+      out_embeds_f32.insert(out_embeds_f32.end(), chunk_emb.begin(), chunk_emb.end());
+    }
     return true;
   }
 
@@ -221,5 +285,53 @@ class BiweaveAudioPipeline {
   BiweaveAudioProjector proj_{};
   bool trunk_loaded_ = false;
 };
+
+// Reference post-embedding audio row scatter (zero-diff invariance when `aud_rows.empty()`).
+inline bool scatter_audio_rows_f32_cpu(
+    std::span<float> h_f32,
+    int32_t M,
+    int32_t D,
+    std::span<const float> aud_embeds_f32,
+    std::span<const int32_t> aud_rows,
+    std::string& err) {
+  return biweave_vision::scatter_vision_rows_f32_cpu(h_f32, M, D, aud_embeds_f32, aud_rows, err);
+}
+
+// Reference coexisting vision + audio post-embedding scatter (zero-diff when both are empty,
+// fail-closed on overlapping vision/audio row indices or out-of-bounds indices).
+inline bool scatter_multimodal_rows_f32_cpu(
+    std::span<float> h_f32,
+    int32_t M,
+    int32_t D,
+    std::span<const float> vis_embeds_f32,
+    std::span<const int32_t> vis_rows,
+    std::span<const float> aud_embeds_f32,
+    std::span<const int32_t> aud_rows,
+    std::string& err) {
+  if (M < 0 || D <= 0 || h_f32.size() != static_cast<size_t>(M) * static_cast<size_t>(D)) {
+    err = "scatter_multimodal_rows_f32_cpu: invalid hidden buffer geometry";
+    return false;
+  }
+  if (vis_rows.empty() && aud_rows.empty()) {
+    if (!vis_embeds_f32.empty() || !aud_embeds_f32.empty()) {
+      err = "scatter_multimodal_rows_f32_cpu: non-empty embeds with empty row indices";
+      return false;
+    }
+    return true;
+  }
+  if (!vis_rows.empty() && !aud_rows.empty()) {
+    std::unordered_set<int32_t> seen(vis_rows.begin(), vis_rows.end());
+    for (int32_t r : aud_rows) {
+      if (seen.count(r) != 0u) {
+        err = "scatter_multimodal_rows_f32_cpu: overlapping vision and audio scatter row index";
+        return false;
+      }
+    }
+  }
+  if (!biweave_vision::scatter_vision_rows_f32_cpu(h_f32, M, D, vis_embeds_f32, vis_rows, err)) {
+    return false;
+  }
+  return biweave_vision::scatter_vision_rows_f32_cpu(h_f32, M, D, aud_embeds_f32, aud_rows, err);
+}
 
 }  // namespace kps::keel::biweave_audio

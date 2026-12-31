@@ -7,7 +7,7 @@
 // a message's words stay whole, and RenderedPrompt keeps them words.
 #pragma once
 
-#include "kps/keel/biweave_qwen4_vision_config.hpp"
+#include "kps/keel/biweave_media_ingest.hpp"
 #include "kps/keel/muse_vision_config.hpp"
 #include "kps/keel/native_json_constraint.hpp"
 #include "kps/serve/native_json_wire.hpp"
@@ -54,6 +54,19 @@ struct MusePage {
   RenderedPrompt rest;       // from there on, to where she writes
   bool dated = false;        // the frame names a day
   bool answered = false;     // she has answered on this page before
+};
+
+enum class MuseMediaKind : uint8_t {
+  MuseImage = 0,
+  BiweaveVisionClip = 1,
+  BiweaveAudioChunk = 2,
+};
+
+struct MuseMediaOrderItem {
+  MuseMediaKind kind = MuseMediaKind::MuseImage;
+  size_t index = 0;         // index into images, biweave_clips, or biweave_audio_chunks
+  int32_t token_offset = 0; // token offset inside item (non-zero for interleaved video pairs)
+  int32_t num_tokens = 0;   // exact <|patch|> placeholder count emitted at this position
 };
 
 namespace muse_frame_detail {
@@ -211,7 +224,8 @@ inline void append_muse_image_part(
     RenderedPrompt& out,
     std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
     uint64_t* vision_sig,
-    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr) {
+    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr,
+    std::vector<MuseMediaOrderItem>* media_order = nullptr) {
   if (!allow_images) {
     throw std::runtime_error("vision model is not loaded on this server");
   }
@@ -256,7 +270,11 @@ inline void append_muse_image_part(
           *vision_sig, &clip.content_hash, sizeof(clip.content_hash));
     }
     n_img_toks = clip.num_merged_tokens;
+    const size_t idx = biweave_clips->size();
     biweave_clips->push_back(std::move(clip));
+    if (media_order) {
+      media_order->push_back(MuseMediaOrderItem{MuseMediaKind::BiweaveVisionClip, idx, 0, n_img_toks});
+    }
   } else {
     const auto vcfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
     auto pre = kps::keel::muse_vision::preprocess_muse_image(img, vcfg, vision_max_tokens);
@@ -266,13 +284,241 @@ inline void append_muse_image_part(
           *vision_sig, &pre.content_hash, sizeof(pre.content_hash));
     }
     n_img_toks = pre.num_merged_tokens;
+    const size_t idx = images ? images->size() : 0u;
     if (images) images->push_back(std::move(pre));
+    if (media_order) {
+      media_order->push_back(MuseMediaOrderItem{MuseMediaKind::MuseImage, idx, 0, n_img_toks});
+    }
   }
   out.tmpl("<|image_start|>");
   std::string patches;
   patches.reserve(static_cast<std::size_t>(n_img_toks) * 9u);
   for (int32_t k = 0; k < n_img_toks; ++k) patches.append("<|patch|>");
   out.tmpl(patches).tmpl("<|image_end|>");
+}
+
+inline void emit_muse_audio_chunks(
+    std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>&& chunks,
+    RenderedPrompt& out,
+    std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks,
+    uint64_t* vision_sig,
+    std::vector<MuseMediaOrderItem>* media_order) {
+  for (auto& ch : chunks) {
+    if (ch.num_audio_tokens <= 0) continue;
+    if (vision_sig) {
+      if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
+      const uint8_t tag = 0xA0u;
+      *vision_sig = kps::keel::muse_vision::fnv1a_update(*vision_sig, &tag, 1u);
+      *vision_sig = kps::keel::muse_vision::fnv1a_update(
+          *vision_sig, ch.content_sha256.data(), ch.content_sha256.size());
+    }
+    const int32_t n_aud = ch.num_audio_tokens;
+    // Only emit canonical fixed-format timestamp tag and template delimiters (never untrusted text).
+    const std::string ts = kps::keel::biweave_vision::format_biweave_timestamp_tag(ch.start_ms, ch.end_ms);
+    const size_t idx = biweave_audio_chunks ? biweave_audio_chunks->size() : 0u;
+    if (biweave_audio_chunks) biweave_audio_chunks->push_back(std::move(ch));
+    if (media_order) {
+      media_order->push_back(MuseMediaOrderItem{MuseMediaKind::BiweaveAudioChunk, idx, 0, n_aud});
+    }
+    out.tmpl(ts).tmpl("<|audio_start|>");
+    std::string patches;
+    patches.reserve(static_cast<std::size_t>(n_aud) * 9u);
+    for (int32_t k = 0; k < n_aud; ++k) patches.append("<|patch|>");
+    out.tmpl(patches).tmpl("<|audio_end|>");
+  }
+}
+
+inline void append_muse_audio_part(
+    const Fields& fields,
+    bool allow_audio,
+    RenderedPrompt& out,
+    std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks,
+    uint64_t* vision_sig,
+    std::vector<MuseMediaOrderItem>* media_order = nullptr,
+    std::string_view allowed_media_root = {}) {
+  if (!allow_audio) {
+    throw std::runtime_error("audio model is not loaded on this server");
+  }
+  Fields inner = fields;
+  if (const auto ia_v = field(fields, "input_audio"); given(ia_v) && ia_v.front() == '{') {
+    inner = fields_of(ia_v);
+  } else if (const auto au_v = field(fields, "audio"); given(au_v) && au_v.front() == '{') {
+    inner = fields_of(au_v);
+  } else if (const auto au_url_v = field(fields, "audio_url"); given(au_url_v)) {
+    if (au_url_v.front() == '{') inner = fields_of(au_url_v);
+    else if (au_url_v.front() == '"') inner = {{"url", au_url_v}};
+  }
+
+  const auto policy = kps::keel::biweave_vision::BiweaveIngestPolicy::ForMuseGlimmer15();
+  const auto tools = kps::keel::gemma4::IngestToolRegistry::discover();
+  std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord> chunks;
+  kps::keel::gemma4::IngestStatus status;
+
+  std::string file_path = text_field(inner, "file_path");
+  std::string data_or_url = text_field(inner, "data");
+  if (data_or_url.empty()) data_or_url = text_field(inner, "base64");
+  if (data_or_url.empty()) data_or_url = text_field(inner, "url");
+  if (file_path.empty() && data_or_url.rfind("file://", 0) == 0) {
+    file_path = data_or_url.substr(7);
+    data_or_url.clear();
+  }
+
+  if (!file_path.empty()) {
+    if (allowed_media_root.empty()) {
+      throw std::runtime_error("local media file ingest requires --media-root");
+    }
+    if (!kps::keel::biweave_vision::ingest_biweave_audio_file(
+            file_path, policy, tools, chunks, status,
+            std::filesystem::path(allowed_media_root))) {
+      throw std::runtime_error("failed to ingest audio file: " + status.message);
+    }
+  } else {
+    if (data_or_url.empty()) {
+      throw std::runtime_error("input_audio part missing base64 data");
+    }
+    if (data_or_url.rfind("http://", 0) == 0 || data_or_url.rfind("https://", 0) == 0) {
+      throw std::runtime_error("input_audio does not allow remote URLs; send base64 data");
+    }
+    std::vector<uint8_t> raw_bytes;
+    std::string mime;
+    constexpr std::size_t kMaxAudBytes = 50ull << 20;
+    if (!kps::keel::gemma4::decode_ingest_data_uri_or_base64(
+            data_or_url, mime, raw_bytes, status, kMaxAudBytes)) {
+      throw std::runtime_error("invalid input_audio base64: " + status.message);
+    }
+    std::string fmt = text_field(inner, "format");
+    if (fmt.empty()) fmt = mime.empty() ? std::string("auto") : mime;
+    uint32_t raw_sr = kps::keel::gemma4::kAudioSampleRate;
+    if (const auto sr_v = field(inner, "sample_rate"); given(sr_v)) {
+      int64_t parsed_sr = 0;
+      const std::string sr_s(sr_v);
+      char* end = nullptr;
+      parsed_sr = std::strtoll(sr_s.c_str(), &end, 10);
+      if (end != nullptr && *end == '\0' && parsed_sr >= 8000 && parsed_sr <= 192000) {
+        raw_sr = static_cast<uint32_t>(parsed_sr);
+      }
+    }
+    if (!kps::keel::biweave_vision::ingest_biweave_audio_bytes(
+            raw_bytes, fmt, policy, tools, chunks, status, raw_sr)) {
+      throw std::runtime_error("failed to decode input_audio: " + status.message);
+    }
+  }
+  emit_muse_audio_chunks(std::move(chunks), out, biweave_audio_chunks, vision_sig, media_order);
+}
+
+inline void append_muse_video_part(
+    const Fields& fields,
+    bool allow_images,
+    bool allow_audio,
+    int32_t vision_max_tokens,
+    RenderedPrompt& out,
+    uint64_t* vision_sig,
+    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips,
+    std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks,
+    std::vector<MuseMediaOrderItem>* media_order = nullptr,
+    std::string_view allowed_media_root = {}) {
+  if (!allow_images || biweave_clips == nullptr) {
+    throw std::runtime_error("Biweave vision model is not loaded on this server");
+  }
+  Fields inner = fields;
+  if (const auto vv = field(fields, "video_url"); given(vv)) {
+    if (vv.front() == '{') inner = fields_of(vv);
+    else if (vv.front() == '"') inner = {{"url", vv}};
+  } else if (const auto iv = field(fields, "input_video"); given(iv) && iv.front() == '{') {
+    inner = fields_of(iv);
+  } else if (const auto v = field(fields, "video"); given(v) && v.front() == '{') {
+    inner = fields_of(v);
+  }
+
+  auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+  auto policy = kps::keel::biweave_vision::BiweaveIngestPolicy::ForMuseGlimmer15();
+  policy.extract_audio = allow_audio && (biweave_audio_chunks != nullptr);
+  const int64_t max_frame_px = static_cast<int64_t>(std::max<int32_t>(1, vision_max_tokens)) *
+                               static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                               static_cast<int64_t>(vcfg.spatial_unit_px());
+  policy.video_max_pixels_per_frame = std::min(policy.video_max_pixels_per_frame, max_frame_px);
+
+  const auto tools = kps::keel::gemma4::IngestToolRegistry::discover();
+  const std::array<uint8_t, 32> zero_sha{};
+  kps::keel::biweave_vision::BiweaveIngestedVideo ingested;
+  kps::keel::gemma4::IngestStatus status;
+
+  std::string file_path = text_field(inner, "file_path");
+  std::string url = text_field(inner, "url");
+  if (url.empty()) url = text_field(inner, "data");
+  if (file_path.empty() && url.rfind("file://", 0) == 0) {
+    file_path = url.substr(7);
+    url.clear();
+  }
+
+  if (!file_path.empty()) {
+    if (allowed_media_root.empty()) {
+      throw std::runtime_error("local media file ingest requires --media-root");
+    }
+    if (!kps::keel::biweave_vision::ingest_biweave_video_file(
+            file_path, vcfg, policy, tools, zero_sha, zero_sha, ingested, status,
+            std::filesystem::path(allowed_media_root))) {
+      throw std::runtime_error("failed to ingest video file: " + status.message);
+    }
+  } else {
+    if (url.empty() || url.rfind("data:", 0) != 0) {
+      throw std::runtime_error("video_url must be a base64 data: URI (or file_path with --media-root)");
+    }
+    std::vector<uint8_t> raw_bytes;
+    std::string mime;
+    constexpr std::size_t kMaxVidBytes = 50ull << 20;
+    if (!kps::keel::gemma4::decode_ingest_data_uri_or_base64(
+            url, mime, raw_bytes, status, kMaxVidBytes)) {
+      throw std::runtime_error("invalid video_url base64: " + status.message);
+    }
+    if (!kps::keel::biweave_vision::ingest_biweave_video_bytes(
+            raw_bytes, mime.empty() ? std::string_view("auto") : std::string_view(mime),
+            vcfg, policy, tools, zero_sha, zero_sha, ingested, status)) {
+      throw std::runtime_error("failed to decode video: " + status.message);
+    }
+  }
+
+  const size_t clip_idx = biweave_clips->size();
+  if (vision_sig) {
+    if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
+    *vision_sig = kps::keel::muse_vision::fnv1a_update(
+        *vision_sig, &ingested.clip.content_hash, sizeof(ingested.clip.content_hash));
+  }
+  biweave_clips->push_back(std::move(ingested.clip));
+
+  const size_t aud_base_idx = biweave_audio_chunks ? biweave_audio_chunks->size() : 0u;
+  if (policy.extract_audio && biweave_audio_chunks != nullptr) {
+    for (auto& ch : ingested.audio_chunks) {
+      if (vision_sig) {
+        const uint8_t tag = 0xA0u;
+        *vision_sig = kps::keel::muse_vision::fnv1a_update(*vision_sig, &tag, 1u);
+        *vision_sig = kps::keel::muse_vision::fnv1a_update(
+            *vision_sig, ch.content_sha256.data(), ch.content_sha256.size());
+      }
+      biweave_audio_chunks->push_back(std::move(ch));
+    }
+  }
+
+  for (const auto& seg : ingested.timeline) {
+    if (seg.num_tokens <= 0) continue;
+    const bool is_vis = (seg.kind == kps::keel::biweave_vision::BiweaveTimelineKind::Vision);
+    if (!is_vis && (!policy.extract_audio || biweave_audio_chunks == nullptr)) continue;
+    const std::string ts = kps::keel::biweave_vision::format_biweave_timestamp_tag(seg.start_ms, seg.end_ms);
+    out.tmpl(ts).tmpl(is_vis ? "<|image_start|>" : "<|audio_start|>");
+    std::string patches;
+    patches.reserve(static_cast<std::size_t>(seg.num_tokens) * 9u);
+    for (int32_t k = 0; k < seg.num_tokens; ++k) patches.append("<|patch|>");
+    out.tmpl(patches).tmpl(is_vis ? "<|image_end|>" : "<|audio_end|>");
+    if (media_order) {
+      if (is_vis) {
+        media_order->push_back(MuseMediaOrderItem{
+            MuseMediaKind::BiweaveVisionClip, clip_idx, seg.token_offset, seg.num_tokens});
+      } else {
+        media_order->push_back(MuseMediaOrderItem{
+            MuseMediaKind::BiweaveAudioChunk, aud_base_idx + seg.item_index, 0, seg.num_tokens});
+      }
+    }
+  }
 }
 
 inline void append_user_content(
@@ -282,7 +528,11 @@ inline void append_user_content(
     RenderedPrompt& out,
     std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
     uint64_t* vision_sig,
-    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr) {
+    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr,
+    bool allow_audio = false,
+    std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks = nullptr,
+    std::vector<MuseMediaOrderItem>* media_order = nullptr,
+    std::string_view allowed_media_root = {}) {
   if (!given(v)) return;
   if (v.front() == '"') {
     out.content(wire::string(v));
@@ -293,7 +543,15 @@ inline void append_user_content(
     const auto fields = fields_of(part);
     const auto type = text_field(fields, "type");
     if (type == "image_url" || type == "input_image" || type == "image") {
-      append_muse_image_part(fields, allow_images, vision_max_tokens, out, images, vision_sig, biweave_clips);
+      append_muse_image_part(
+          fields, allow_images, vision_max_tokens, out, images, vision_sig, biweave_clips, media_order);
+    } else if (type == "input_audio" || type == "audio" || type == "audio_url") {
+      append_muse_audio_part(
+          fields, allow_audio, out, biweave_audio_chunks, vision_sig, media_order, allowed_media_root);
+    } else if (type == "video_url" || type == "input_video" || type == "video") {
+      append_muse_video_part(
+          fields, allow_images, allow_audio, vision_max_tokens, out, vision_sig,
+          biweave_clips, biweave_audio_chunks, media_order, allowed_media_root);
     } else if (type == "text" || type == "input_text" || type == "output_text") {
       out.content(text_field(fields, "text"));
     }
@@ -425,10 +683,14 @@ struct MuseFrameRequest {
   bool someone_wakes = false;    // the caller's own words say who thinks with her
   std::string_view named_tool;   // the call is already hers to write
   bool allow_images = false;
+  bool allow_audio = false;
   int32_t vision_max_tokens = 1024;
   std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images = nullptr;
   std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr;
+  std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks = nullptr;
+  std::vector<MuseMediaOrderItem>* media_order = nullptr;
   uint64_t* vision_sig = nullptr;
+  std::string_view allowed_media_root;
 };
 
 // The page in the maker's form. Throws where a request holds no messages or a role nobody here knows.
@@ -495,7 +757,9 @@ inline MusePage render_muse_page(const MuseFrameRequest& r) {
     auto& to = page.answered ? page.rest : page.opening;
     if (role == "user") {
       to.tmpl("<|start|>user<|message|>");
-      append_user_content(field(m, "content"), r.allow_images, r.vision_max_tokens, to, r.images, r.vision_sig, r.biweave_clips);
+      append_user_content(
+          field(m, "content"), r.allow_images, r.vision_max_tokens, to, r.images, r.vision_sig,
+          r.biweave_clips, r.allow_audio, r.biweave_audio_chunks, r.media_order, r.allowed_media_root);
       to.tmpl("<|eot|>");
     } else if (role == "system" || role == "developer") {
       to.tmpl("<|start|>" + role + "<|message|>").content(content_of(field(m, "content"))).tmpl("<|eot|>");

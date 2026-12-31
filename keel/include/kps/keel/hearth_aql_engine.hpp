@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "kps/keel/biweave_audio_adapter.hpp"
 #include "kps/keel/biweave_vision_adapter.hpp"
 #include "kps/keel/e8_lattice_quant.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
@@ -486,8 +487,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
     slots_[static_cast<size_t>(slot)].state = {};
   }
 
-  // Biweave v0.2.0 shared vision trunk + post-embed_q8 row scatter API.
+  // Biweave v0.2.0 shared vision & audio trunks + post-embed_q8 row scatter API.
   [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
+  [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
+    return biweave_aud_.loaded() ? (biweave_aud_.trunk_bytes() + biweave_aud_.projector_bytes()) : 0u;
+  }
 
   bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
@@ -504,6 +510,31 @@ class HearthAqlEngine final : public HearthAqlBackend {
       std::vector<float>& out_embeds_f32,
       std::string& err) const {
     return biweave_vis_.encode_clips(clips, out_embeds_f32, err);
+  }
+
+  bool load_biweave_audio_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      std::string& err) {
+    auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForOss120b();
+    if (arch_.hidden > 0) cfg.text_hidden_size = arch_.hidden;
+    return biweave_aud_.load(trunk_path, projector_path, cfg, err);
+  }
+
+  bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err) const {
+    return biweave_aud_.encode_pcm_16khz(pcm_16khz_f32, out_embeds_f32, out_num_tokens, err);
+  }
+
+  bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_tokens,
+      std::string& err) const {
+    return biweave_aud_.encode_pcm_chunks(chunks_16khz, out_embeds_f32, out_chunk_tokens, err);
   }
 
   // Stage vision row embeddings to be scattered directly over post-embed_q8 hidden rows on the
@@ -573,6 +604,63 @@ class HearthAqlEngine final : public HearthAqlBackend {
     vis_scatter_n_ = 0;
 #endif
   }
+
+  // Stage audio-only row embeddings over post-embed_q8 hidden rows (exact zero-diff when empty).
+  bool set_pending_audio_scatter(
+      std::span<const float> aud_embeds_f32,
+      std::span<const int32_t> aud_rows,
+      std::string& err) {
+    return set_pending_vision_scatter(aud_embeds_f32, aud_rows, err);
+  }
+
+  // Stage coexisting vision + audio row embeddings in a single post-embed_q8 scatter dispatch
+  // (validates disjoint row indices; guaranteed zero-diff when both spans are empty).
+  bool set_pending_multimodal_scatter(
+      std::span<const float> vis_embeds_f32,
+      std::span<const int32_t> vis_rows,
+      std::span<const float> aud_embeds_f32,
+      std::span<const int32_t> aud_rows,
+      std::string& err) {
+    clear_pending_vision_scatter();
+    if (vis_rows.empty() && aud_rows.empty()) {
+      if (!vis_embeds_f32.empty() || !aud_embeds_f32.empty()) {
+        err = "HearthAqlEngine: non-empty multimodal embeds with empty row indices";
+        return false;
+      }
+      return true;
+    }
+    if (aud_rows.empty()) {
+      return set_pending_vision_scatter(vis_embeds_f32, vis_rows, err);
+    }
+    if (vis_rows.empty()) {
+      return set_pending_vision_scatter(aud_embeds_f32, aud_rows, err);
+    }
+    const int32_t D = arch_.hidden;
+    if (D <= 0 ||
+        vis_embeds_f32.size() != vis_rows.size() * static_cast<size_t>(D) ||
+        aud_embeds_f32.size() != aud_rows.size() * static_cast<size_t>(D)) {
+      err = "HearthAqlEngine: multimodal scatter embedding size mismatch";
+      return false;
+    }
+    std::unordered_set<int32_t> seen(vis_rows.begin(), vis_rows.end());
+    for (int32_t r : aud_rows) {
+      if (seen.count(r) != 0u) {
+        err = "HearthAqlEngine: overlapping vision and audio scatter row index";
+        return false;
+      }
+    }
+    std::vector<float> combined_embeds;
+    combined_embeds.reserve(vis_embeds_f32.size() + aud_embeds_f32.size());
+    combined_embeds.insert(combined_embeds.end(), vis_embeds_f32.begin(), vis_embeds_f32.end());
+    combined_embeds.insert(combined_embeds.end(), aud_embeds_f32.begin(), aud_embeds_f32.end());
+    std::vector<int32_t> combined_rows;
+    combined_rows.reserve(vis_rows.size() + aud_rows.size());
+    combined_rows.insert(combined_rows.end(), vis_rows.begin(), vis_rows.end());
+    combined_rows.insert(combined_rows.end(), aud_rows.begin(), aud_rows.end());
+    return set_pending_vision_scatter(combined_embeds, combined_rows, err);
+  }
+
+  void clear_pending_multimodal_scatter() noexcept { clear_pending_vision_scatter(); }
 
   [[nodiscard]] HearthSlotState slot_state(int32_t slot) const noexcept override {
     if (slot < 0 || slot >= static_cast<int32_t>(slots_.size())) return {};
@@ -3179,6 +3267,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
   int32_t max_decode_rows_cap_ = 256;
 #endif
   biweave_vision::BiweaveVisionPipeline biweave_vis_{};
+  biweave_audio::BiweaveAudioPipeline biweave_aud_{};
   std::vector<float> host_vis_scatter_embeds_;
   std::vector<int32_t> host_vis_scatter_rows_;
 

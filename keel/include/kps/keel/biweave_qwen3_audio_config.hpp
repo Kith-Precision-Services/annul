@@ -90,6 +90,16 @@ struct BiweaveQwen3AudioConfig {
     const int32_t rem = mel_frames % chunk;
     return full_chunks * per_full + conv3_chunk_out_len(rem);
   }
+  [[nodiscard]] int32_t mel_frames_for_pcm_samples(size_t n_samples) const noexcept {
+    if (n_samples == 0) return 0;
+    const int64_t pad = static_cast<int64_t>(n_fft / 2);
+    const int64_t numer = static_cast<int64_t>(n_samples) + 2 * pad - static_cast<int64_t>(n_fft);
+    if (numer < 0 || hop_length <= 0) return 1;
+    return static_cast<int32_t>(std::max<int64_t>(1, numer / static_cast<int64_t>(hop_length)));
+  }
+  [[nodiscard]] int32_t output_tokens_for_pcm_samples(size_t n_samples) const noexcept {
+    return feat_extract_output_length(mel_frames_for_pcm_samples(n_samples));
+  }
 
   static BiweaveQwen3AudioConfig ForMuseGlimmer15() noexcept {
     BiweaveQwen3AudioConfig c;

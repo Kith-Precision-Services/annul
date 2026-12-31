@@ -362,6 +362,7 @@ struct BiweaveQwen3AudioCpuModel {
   std::vector<BiweaveQwen3AudioCpuLayer> layers;
   size_t bound_tensor_count = 0;
   size_t ignored_native_proj_count = 0;
+  size_t trunk_bf16_bytes = 0;
 };
 
 [[nodiscard]] inline bool load_biweave_qwen3_audio_cpu_model(
@@ -379,6 +380,7 @@ struct BiweaveQwen3AudioCpuModel {
   out.cfg = cfg;
   out.bound_tensor_count = layout.bound_tensor_count;
   out.ignored_native_proj_count = layout.ignored_native_proj_count;
+  out.trunk_bf16_bytes = layout.total_bytes;
   out.pos_embed_table = build_sinusoids_pos_embed(cfg.max_source_positions, cfg.d_model, cfg.max_timescale);
 
   auto load = [&](std::string_view bare, std::vector<float>& dst) {

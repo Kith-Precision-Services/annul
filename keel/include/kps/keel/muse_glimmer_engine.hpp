@@ -30,6 +30,7 @@
 #include "kps/keel/muse_pp_plan.hpp"
 #include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
+#include "kps/keel/biweave_audio_adapter.hpp"
 #include "kps/keel/biweave_vision_adapter.hpp"
 #include "kps/keel/muse_vision_engine.hpp"
 #include "kps/keel/prefill_width.hpp"
@@ -3175,7 +3176,7 @@ class MuseGlimmerEngine {
   // before the prompt's end, so that this read rebuilds it. Where the rings no longer reach that far, or the request
   // cannot draft, the target's own page is kept, and the assistant rebuilds from the tokens that follow.
   [[nodiscard]] PageReuse page_reuse_of(const PageRows& s, std::span<const int32_t> tokens,
-                                        bool may_draft) const noexcept {
+                                        [[maybe_unused]] bool may_draft) const noexcept {
     const auto cached = s.tokens;
     if (cached.empty() || tokens.empty()) return {};
     const size_t lim = std::min(cached.size(), tokens.size());
@@ -36522,9 +36523,15 @@ class MuseGlimmerEngine {
   int32_t vis_scatter_n_ = 0;
   std::atomic<uint64_t> pp_vis_shm_seq_{0};
   biweave_vision::BiweaveVisionPipeline biweave_vis_{};
+  biweave_audio::BiweaveAudioPipeline biweave_aud_{};
 
  public:
   [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
+  [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
+    return biweave_aud_.loaded() ? (biweave_aud_.trunk_bytes() + biweave_aud_.projector_bytes()) : 0u;
+  }
   bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
@@ -36545,6 +36552,48 @@ class MuseGlimmerEngine {
       std::string& err) const {
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = biweave_vis_.encode_clips(clips, out_embeds_f32, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+  bool load_biweave_audio_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      std::string& err) {
+    auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForMuseGlimmer15();
+    if (arch_.dim > 0) cfg.text_hidden_size = arch_.dim;
+    return biweave_aud_.load(trunk_path, projector_path, cfg, err);
+  }
+  bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      double& out_encode_ms,
+      std::string& err) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = biweave_aud_.encode_pcm_16khz(pcm_16khz_f32, out_embeds_f32, out_num_tokens, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+  bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err) const {
+    double ms = 0.0;
+    return encode_biweave_audio(pcm_16khz_f32, out_embeds_f32, out_num_tokens, ms, err);
+  }
+  bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_tokens,
+      double& out_encode_ms,
+      std::string& err) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = biweave_aud_.encode_pcm_chunks(chunks_16khz, out_embeds_f32, out_chunk_tokens, err);
     out_encode_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
@@ -37062,8 +37111,8 @@ class MuseGlimmerEngine {
       int32_t cached = 0;
       return prefill_with_reuse(slot_id, tokens, out_next_tok, cached, out_last_logits, err);
     }
-    if (!has_vision() || vision_embeds_f32.size() != n_vis_toks * static_cast<size_t>(D)) {
-      err = "MuseGlimmerEngine: vision embedding count mismatch";
+    if ((!has_vision() && !has_audio()) || vision_embeds_f32.size() != n_vis_toks * static_cast<size_t>(D)) {
+      err = "MuseGlimmerEngine: multimodal embedding count mismatch";
       return false;
     }
     reset_slot(slot_id);
@@ -37175,12 +37224,92 @@ class MuseGlimmerEngine {
     touch_slot_state(s, /*set_touched=*/true);
     return true;
   }
+
+  // Coexisting vision + audio multimodal prefill supporting either shared `<|patch|>`
+  // slots or distinct `audio_token_id` slots, with guaranteed zero-diff invariance when
+  // both vision and audio slot counts are zero.
+  bool prefill_slot_multimodal_av(
+      int32_t slot_id,
+      std::span<const int32_t> tokens,
+      std::span<const float> vision_embeds_f32,
+      std::span<const float> audio_embeds_f32,
+      int32_t audio_token_id,
+      uint64_t media_sig,
+      int32_t& out_next_tok,
+      std::vector<float>* out_last_logits,
+      std::string& err) {
+    if (!model_loaded_ || slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size())) {
+      err = "MuseGlimmerEngine: invalid state for multimodal AV prefill";
+      return false;
+    }
+    const bool shared_slot_id = (audio_token_id <= 0 || audio_token_id == muse_vision::kImageTokenId);
+    if (shared_slot_id) {
+      if (audio_embeds_f32.empty()) {
+        return prefill_slot_multimodal(slot_id, tokens, vision_embeds_f32, media_sig,
+                                       out_next_tok, out_last_logits, err);
+      }
+      if (vision_embeds_f32.empty()) {
+        return prefill_slot_multimodal(slot_id, tokens, audio_embeds_f32, media_sig,
+                                       out_next_tok, out_last_logits, err);
+      }
+      std::vector<float> combined;
+      combined.reserve(vision_embeds_f32.size() + audio_embeds_f32.size());
+      combined.insert(combined.end(), vision_embeds_f32.begin(), vision_embeds_f32.end());
+      combined.insert(combined.end(), audio_embeds_f32.begin(), audio_embeds_f32.end());
+      return prefill_slot_multimodal(slot_id, tokens, combined, media_sig,
+                                     out_next_tok, out_last_logits, err);
+    }
+
+    const int32_t D = arch_.dim;
+    size_t n_vis_toks = 0;
+    size_t n_aud_toks = 0;
+    for (int32_t t : tokens) {
+      if (t == muse_vision::kImageTokenId) ++n_vis_toks;
+      else if (t == audio_token_id) ++n_aud_toks;
+    }
+    if (n_vis_toks == 0 && n_aud_toks == 0) {
+      int32_t cached = 0;
+      return prefill_with_reuse(slot_id, tokens, out_next_tok, cached, out_last_logits, err);
+    }
+    if ((n_vis_toks > 0 && !has_vision()) || (n_aud_toks > 0 && !has_audio()) ||
+        vision_embeds_f32.size() != n_vis_toks * static_cast<size_t>(D) ||
+        audio_embeds_f32.size() != n_aud_toks * static_cast<size_t>(D)) {
+      err = "MuseGlimmerEngine: multimodal AV embedding count or loader mismatch";
+      return false;
+    }
+
+    // Rewrite audio_token_id slots to kImageTokenId on a local token copy and interleave
+    // embeddings in exact prompt order so the proven scatter path handles both modalities.
+    std::vector<int32_t> unified_tokens(tokens.begin(), tokens.end());
+    std::vector<float> unified_embeds;
+    unified_embeds.reserve((n_vis_toks + n_aud_toks) * static_cast<size_t>(D));
+    size_t vc = 0;
+    size_t ac = 0;
+    for (int32_t& t : unified_tokens) {
+      if (t == muse_vision::kImageTokenId) {
+        const float* src = vision_embeds_f32.data() + (vc++) * static_cast<size_t>(D);
+        unified_embeds.insert(unified_embeds.end(), src, src + D);
+      } else if (t == audio_token_id) {
+        t = muse_vision::kImageTokenId;
+        const float* src = audio_embeds_f32.data() + (ac++) * static_cast<size_t>(D);
+        unified_embeds.insert(unified_embeds.end(), src, src + D);
+      }
+    }
+    return prefill_slot_multimodal(slot_id, unified_tokens, unified_embeds, media_sig,
+                                   out_next_tok, out_last_logits, err);
+  }
  private:
 #else
   biweave_vision::BiweaveVisionPipeline biweave_vis_{};
+  biweave_audio::BiweaveAudioPipeline biweave_aud_{};
 
  public:
   [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
+  [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
+    return biweave_aud_.loaded() ? (biweave_aud_.trunk_bytes() + biweave_aud_.projector_bytes()) : 0u;
+  }
   bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
@@ -37197,6 +37326,48 @@ class MuseGlimmerEngine {
       std::string& err) const {
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = biweave_vis_.encode_clips(clips, out_embeds_f32, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+  bool load_biweave_audio_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      std::string& err) {
+    auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForMuseGlimmer15();
+    if (arch_.dim > 0) cfg.text_hidden_size = arch_.dim;
+    return biweave_aud_.load(trunk_path, projector_path, cfg, err);
+  }
+  bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      double& out_encode_ms,
+      std::string& err) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = biweave_aud_.encode_pcm_16khz(pcm_16khz_f32, out_embeds_f32, out_num_tokens, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+  bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err) const {
+    double ms = 0.0;
+    return encode_biweave_audio(pcm_16khz_f32, out_embeds_f32, out_num_tokens, ms, err);
+  }
+  bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_tokens,
+      double& out_encode_ms,
+      std::string& err) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = biweave_aud_.encode_pcm_chunks(chunks_16khz, out_embeds_f32, out_chunk_tokens, err);
     out_encode_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
@@ -37234,6 +37405,19 @@ class MuseGlimmerEngine {
       std::vector<float>* /*out_last_logits*/,
       std::string& err) {
     err = "vision requires GPU backend";
+    return false;
+  }
+  bool prefill_slot_multimodal_av(
+      int32_t /*slot_id*/,
+      std::span<const int32_t> /*tokens*/,
+      std::span<const float> /*vision_embeds_f32*/,
+      std::span<const float> /*audio_embeds_f32*/,
+      int32_t /*audio_token_id*/,
+      uint64_t /*media_sig*/,
+      int32_t& /*out_next_tok*/,
+      std::vector<float>* /*out_last_logits*/,
+      std::string& err) {
+    err = "multimodal prefill requires GPU backend";
     return false;
   }
  private:

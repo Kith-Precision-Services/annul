@@ -801,9 +801,11 @@ struct HearthRenderedSegment {
 // delimiters from untrusted user/tool content (immune to nested smuggling like `<|<|start|>start|>`).
 inline std::string sanitize_harmony_biweave_text(std::string_view input) {
   static constexpr std::string_view kForbidden[] = {
-      "<|start|>",     "<|end|>",   "<|message|>", "<|channel|>", "<|call|>",
-      "<|return|>",    "<|constrain|>", "<|boi|>", "<|eoi|>",     "<|patch|>",
-      "<|boa|>",       "<|eoa|>",   "<|image|>",   "<|video|>",   "<|audio|>",
+      "<|start|>",       "<|end|>",         "<|message|>",     "<|channel|>", "<|call|>",
+      "<|return|>",      "<|constrain|>",   "<|boi|>",         "<|eoi|>",     "<|patch|>",
+      "<|boa|>",         "<|eoa|>",         "<|image|>",       "<|video|>",   "<|audio|>",
+      "<|image_start|>", "<|image_end|>",   "<|video_start|>", "<|video_end|>",
+      "<|audio_start|>", "<|audio_end|>",
   };
   std::string out(input);
   bool changed = true;
