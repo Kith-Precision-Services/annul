@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 KPS / Annul Contributors
+#
+# Clean-room Apache-2.0 CMake module for Biweave v0.2.0 Shared Multimodal Trunk tests.
+
+include_guard(GLOBAL)
+
+if(NOT DEFINED ANNUL_REPO_ROOT)
+  get_filename_component(ANNUL_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_qwen4_vision_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_qwen4_vision_test.cpp")
+  add_executable(annul_biweave_qwen4_vision_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_qwen4_vision_test.cpp")
+  target_include_directories(annul_biweave_qwen4_vision_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_qwen4_vision_test
+    PRIVATE Threads::Threads)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_qwen4_vision_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_qwen4_vision_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_qwen4_vision_test COMMAND annul_biweave_qwen4_vision_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_media_ingest_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_media_ingest_test.cpp")
+  add_executable(annul_biweave_media_ingest_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_media_ingest_test.cpp")
+  target_include_directories(annul_biweave_media_ingest_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_media_ingest_test
+    PRIVATE Threads::Threads)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_media_ingest_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_media_ingest_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_media_ingest_test COMMAND annul_biweave_media_ingest_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_engine_wiring_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_engine_wiring_test.cpp")
+  add_executable(annul_biweave_engine_wiring_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_engine_wiring_test.cpp")
+  target_include_directories(annul_biweave_engine_wiring_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include" "${ANNUL_REPO_ROOT}/serve/include")
+  target_link_libraries(annul_biweave_engine_wiring_test
+    PRIVATE Threads::Threads)
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_engine_wiring_test PRIVATE annul_keel_vellum)
+    target_compile_definitions(annul_biweave_engine_wiring_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_engine_wiring_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_engine_wiring_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_engine_wiring_test COMMAND annul_biweave_engine_wiring_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_qwen3_audio_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_qwen3_audio_test.cpp")
+  add_executable(annul_biweave_qwen3_audio_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_qwen3_audio_test.cpp")
+  target_include_directories(annul_biweave_qwen3_audio_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_qwen3_audio_test
+    PRIVATE Threads::Threads)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_qwen3_audio_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_qwen3_audio_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_qwen3_audio_test COMMAND annul_biweave_qwen3_audio_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_audio_wiring_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_audio_wiring_test.cpp")
+  add_executable(annul_biweave_audio_wiring_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_audio_wiring_test.cpp")
+  target_include_directories(annul_biweave_audio_wiring_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include" "${ANNUL_REPO_ROOT}/serve/include")
+  target_link_libraries(annul_biweave_audio_wiring_test
+    PRIVATE Threads::Threads)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_audio_wiring_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_audio_wiring_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_audio_wiring_test COMMAND annul_biweave_audio_wiring_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_dory2_wiring_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_dory2_wiring_test.cpp")
+  add_executable(annul_biweave_dory2_wiring_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_dory2_wiring_test.cpp")
+  target_include_directories(annul_biweave_dory2_wiring_test
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  if(TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_dory2_wiring_test
+      PRIVATE annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(annul_biweave_dory2_wiring_test
+      PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_dory2_wiring_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_dory2_wiring_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_dory2_wiring_test COMMAND annul_biweave_dory2_wiring_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_tetractys_determinists_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_tetractys_determinists_test.cpp")
+  add_executable(annul_biweave_tetractys_determinists_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_tetractys_determinists_test.cpp")
+  target_include_directories(annul_biweave_tetractys_determinists_test
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  if(TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_tetractys_determinists_test
+      PRIVATE annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(annul_biweave_tetractys_determinists_test
+      PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_tetractys_determinists_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_tetractys_determinists_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_tetractys_determinists_test COMMAND annul_biweave_tetractys_determinists_test)
+endif()
