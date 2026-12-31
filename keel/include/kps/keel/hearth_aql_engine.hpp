@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "kps/keel/biweave_vision_adapter.hpp"
 #include "kps/keel/e8_lattice_quant.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/hearth_aql_kernels.hpp"
@@ -323,6 +324,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       kfd_->free_buffer(scratch_buf_);
       kfd_->free_buffer(kernarg_ring_buf_);
       kfd_->free_buffer(logits_buf_);
+      kfd_->free_buffer(vis_scatter_buf_);
+      kfd_->free_buffer(vis_scatter_rows_buf_);
+      vis_scatter_n_ = 0;
       kfd_->unload_hsaco(hsaco_);
       kfd_->shutdown();
       kfd_.reset();
@@ -355,6 +359,9 @@ class HearthAqlEngine final : public HearthAqlBackend {
       metal_dev_.free_shared(page_table_buf_);
       metal_dev_.free_shared(scratch_buf_);
       metal_dev_.free_shared(logits_buf_);
+      metal_dev_.free_shared(vis_scatter_buf_);
+      metal_dev_.free_shared(vis_scatter_rows_buf_);
+      vis_scatter_n_ = 0;
       metal_mod_.unload();
       metal_dev_.shutdown();
     }
@@ -363,6 +370,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
     host_weights_ = {};
     host_merged_tensors_.clear();
     host_dyn_loras_.clear();
+    host_vis_scatter_embeds_.clear();
+    host_vis_scatter_rows_.clear();
     num_dyn_loras_ = 0;
     max_dyn_lora_rank_ = 0;
     loop_sidecar_ = {};
@@ -475,6 +484,94 @@ class HearthAqlEngine final : public HearthAqlBackend {
     if (slot < 0 || slot >= static_cast<int32_t>(slots_.size())) return;
     release_slot_pages(slot, 0);
     slots_[static_cast<size_t>(slot)].state = {};
+  }
+
+  // Biweave v0.2.0 shared vision trunk + post-embed_q8 row scatter API.
+  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
+
+  bool load_biweave_vision_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      int32_t max_image_tokens,
+      std::string& err) {
+    auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForOss120b();
+    if (arch_.hidden > 0) cfg.text_hidden_size = arch_.hidden;
+    return biweave_vis_.load(trunk_path, projector_path, cfg, max_image_tokens, err);
+  }
+
+  bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      std::string& err) const {
+    return biweave_vis_.encode_clips(clips, out_embeds_f32, err);
+  }
+
+  // Stage vision row embeddings to be scattered directly over post-embed_q8 hidden rows on the
+  // next forward pass. Passing empty spans clears pending scatter (guaranteed zero-diff text path).
+  bool set_pending_vision_scatter(
+      std::span<const float> vis_embeds_f32,
+      std::span<const int32_t> vis_rows,
+      std::string& err) {
+    clear_pending_vision_scatter();
+    if (vis_rows.empty()) {
+      if (!vis_embeds_f32.empty()) {
+        err = "HearthAqlEngine: non-empty vision embeds with empty row indices";
+        return false;
+      }
+      return true;
+    }
+    const int32_t D = arch_.hidden;
+    if (D <= 0 || vis_embeds_f32.size() != vis_rows.size() * static_cast<size_t>(D)) {
+      err = "HearthAqlEngine: vision scatter embedding size mismatch";
+      return false;
+    }
+    host_vis_scatter_embeds_.assign(vis_embeds_f32.begin(), vis_embeds_f32.end());
+    host_vis_scatter_rows_.assign(vis_rows.begin(), vis_rows.end());
+#if KPS_HEARTH_HAS_GPU
+    if (gpu_ready_) {
+      if (k_.vis_scatter_rows_f32 == nullptr) {
+        err = "HearthAqlEngine: GPU module missing k_hearth_scatter_rows_f32";
+        clear_pending_vision_scatter();
+        return false;
+      }
+      const size_t eb = vis_embeds_f32.size() * sizeof(float);
+      const size_t rb = vis_rows.size() * sizeof(int32_t);
+      if (vis_scatter_buf_.size < eb) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        kfd_->free_buffer(vis_scatter_buf_);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        metal_dev_.free_shared(vis_scatter_buf_);
+#endif
+        if (!gpu_alloc(eb, 256u, vis_scatter_buf_, err)) {
+          clear_pending_vision_scatter();
+          return false;
+        }
+      }
+      if (vis_scatter_rows_buf_.size < rb) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+        kfd_->free_buffer(vis_scatter_rows_buf_);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+        metal_dev_.free_shared(vis_scatter_rows_buf_);
+#endif
+        if (!gpu_alloc(rb, 256u, vis_scatter_rows_buf_, err)) {
+          clear_pending_vision_scatter();
+          return false;
+        }
+      }
+      std::memcpy(vis_scatter_buf_.host_ptr, vis_embeds_f32.data(), eb);
+      std::memcpy(vis_scatter_rows_buf_.host_ptr, vis_rows.data(), rb);
+      vis_scatter_n_ = static_cast<int32_t>(vis_rows.size());
+    }
+#endif
+    return true;
+  }
+
+  void clear_pending_vision_scatter() noexcept {
+    host_vis_scatter_embeds_.clear();
+    host_vis_scatter_rows_.clear();
+#if KPS_HEARTH_HAS_GPU
+    vis_scatter_n_ = 0;
+#endif
   }
 
   [[nodiscard]] HearthSlotState slot_state(int32_t slot) const noexcept override {
@@ -1041,6 +1138,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
 
   struct KernelSet {
     const GpuKernel* embed_q8 = nullptr;
+    const GpuKernel* vis_scatter_rows_f32 = nullptr;
     const GpuKernel* rmsnorm = nullptr;
     const GpuKernel* qkv_gemv_m1 = nullptr;
     const GpuKernel* qkv_gemv = nullptr;
@@ -1176,7 +1274,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
            grab_opt("k_hearth_loop_ctrl_down_fused", k_.loop_ctrl_down_fused) &&
            grab_opt("k_hearth_loop_ctrl_apply", k_.loop_ctrl_apply) &&
            grab_opt("k_hearth_dyn_lora_down", k_.dyn_lora_down) &&
-           grab_opt("k_hearth_dyn_lora_up_add", k_.dyn_lora_up_add)
+           grab_opt("k_hearth_dyn_lora_up_add", k_.dyn_lora_up_add) &&
+           grab_opt("k_hearth_scatter_rows_f32", k_.vis_scatter_rows_f32)
 #if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
            && grab_opt("k_hearth_q8_0_iu8_wmma16_32n", k_.q8_iu8_wmma16)
            && grab_opt("k_hearth_q8_0_iu8_wmma64", k_.q8_iu8_wmma64)
@@ -2024,6 +2123,22 @@ class HearthAqlEngine final : public HearthAqlBackend {
                  kp.push<int32_t>(arch_.vocab_size, err);
         })) {
       return false;
+    }
+
+    // 1b. Optional Biweave post-embed_q8 vision row scatter (zero-overhead skip when vis_scatter_n_ == 0).
+    if (vis_scatter_n_ > 0 && k_.vis_scatter_rows_f32 != nullptr) {
+      const int32_t vn = vis_scatter_n_;
+      if (!emit(k_.vis_scatter_rows_f32, static_cast<uint32_t>(vn), 1, 1, 256, 1, 1,
+                [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(vis_scatter_buf_.gpu_va, err) &&
+                         kp.push_ptr(vis_scatter_rows_buf_.gpu_va, err) &&
+                         kp.push_ptr(sc_va(sc_.h_off), err) &&
+                         kp.push<int32_t>(vn, err) &&
+                         kp.push<int32_t>(D, err);
+                })) {
+        return false;
+      }
+      vis_scatter_n_ = 0;
     }
 
     // 2. All Transformer visits (bare: 36 layers; loop sidecar: prelude + passes * [start, end) + tail).
@@ -3055,11 +3170,17 @@ class HearthAqlEngine final : public HearthAqlBackend {
   GpuBuf page_table_buf_{};
   GpuBuf scratch_buf_{};
   GpuBuf logits_buf_{};
+  GpuBuf vis_scatter_buf_{};
+  GpuBuf vis_scatter_rows_buf_{};
+  int32_t vis_scatter_n_ = 0;
   ScratchLayout sc_{};
   int32_t max_frame_rows_ = 0;
   int32_t max_decode_splits_ = 16;
   int32_t max_decode_rows_cap_ = 256;
 #endif
+  biweave_vision::BiweaveVisionPipeline biweave_vis_{};
+  std::vector<float> host_vis_scatter_embeds_;
+  std::vector<int32_t> host_vis_scatter_rows_;
 
   // =========================================================================
   // Host C++20 Reference Path (Exact Math Mirror for Host ASan+UBSan Tests)
@@ -3221,6 +3342,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
                 d * static_cast<float>(static_cast<int8_t>(blk[2 + j]));
           }
         }
+      }
+      if (!host_vis_scatter_rows_.empty()) {
+        const bool ok = biweave_vision::scatter_vision_rows_f32_cpu(
+            h, M, D, host_vis_scatter_embeds_, host_vis_scatter_rows_, err);
+        host_vis_scatter_embeds_.clear();
+        host_vis_scatter_rows_.clear();
+        if (!ok) return false;
       }
     }
 

@@ -30,6 +30,7 @@
 #include "kps/keel/muse_pp_plan.hpp"
 #include "kps/keel/muse_q8_tiles.hpp"
 #include "kps/keel/muse_tree_spec.hpp"
+#include "kps/keel/biweave_vision_adapter.hpp"
 #include "kps/keel/muse_vision_engine.hpp"
 #include "kps/keel/prefill_width.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
@@ -36520,15 +36521,43 @@ class MuseGlimmerEngine {
   GpuBuf vis_scatter_rows_buf_{};
   int32_t vis_scatter_n_ = 0;
   std::atomic<uint64_t> pp_vis_shm_seq_{0};
+  biweave_vision::BiweaveVisionPipeline biweave_vis_{};
 
  public:
+  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
+  bool load_biweave_vision_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      int32_t max_image_tokens,
+      std::string& err) {
+    if (!model_loaded_) {
+      err = "MuseGlimmerEngine: load_model_dir must run before load_biweave_vision_model";
+      return false;
+    }
+    auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+    cfg.text_hidden_size = arch_.dim;
+    return biweave_vis_.load(trunk_path, projector_path, cfg, max_image_tokens, err);
+  }
+  bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = biweave_vis_.encode_clips(clips, out_embeds_f32, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+
   [[nodiscard]] bool has_vision() const noexcept {
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_loaded != 0;
-    return vis_loaded_;
+    return vis_loaded_ || biweave_vis_.loaded();
   }
   [[nodiscard]] bool vision_offload_host() const noexcept {
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_offload_host != 0;
-    return vis_loaded_ && vis_offload_host_;
+    return (vis_loaded_ && vis_offload_host_) || (!vis_loaded_ && biweave_vis_.loaded());
   }
   [[nodiscard]] size_t vision_weights_bytes() const noexcept {
     if (pp_active() && !pp_worker_meta_.empty()) {
@@ -36540,11 +36569,13 @@ class MuseGlimmerEngine {
     if (pp_active() && !pp_worker_meta_.empty()) {
       return static_cast<size_t>(pp_worker_meta_.front().vis_host_weights_bytes);
     }
-    return (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
+    size_t b = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
+    if (biweave_vis_.loaded()) b += biweave_vis_.trunk_bytes() + biweave_vis_.projector_bytes();
+    return b;
   }
   [[nodiscard]] int32_t vision_max_image_tokens() const noexcept {
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_max_image_tokens;
-    return vis_max_image_tokens_;
+    return biweave_vis_.loaded() ? biweave_vis_.max_image_tokens() : vis_max_image_tokens_;
   }
 
   bool load_vision_model(const std::filesystem::path& path, int32_t max_image_tokens, std::string& err) {
@@ -37146,12 +37177,40 @@ class MuseGlimmerEngine {
   }
  private:
 #else
+  biweave_vision::BiweaveVisionPipeline biweave_vis_{};
+
  public:
-  [[nodiscard]] bool has_vision() const noexcept { return false; }
-  [[nodiscard]] bool vision_offload_host() const noexcept { return false; }
+  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
+  bool load_biweave_vision_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      int32_t max_image_tokens,
+      std::string& err) {
+    auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+    if (arch_.dim > 0) cfg.text_hidden_size = arch_.dim;
+    return biweave_vis_.load(trunk_path, projector_path, cfg, max_image_tokens, err);
+  }
+  bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = biweave_vis_.encode_clips(clips, out_embeds_f32, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+  [[nodiscard]] bool has_vision() const noexcept { return biweave_vis_.loaded(); }
+  [[nodiscard]] bool vision_offload_host() const noexcept { return biweave_vis_.loaded(); }
   [[nodiscard]] size_t vision_weights_bytes() const noexcept { return 0u; }
-  [[nodiscard]] size_t vision_host_weights_bytes() const noexcept { return 0u; }
-  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept { return 0; }
+  [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
+    return biweave_vis_.loaded() ? (biweave_vis_.trunk_bytes() + biweave_vis_.projector_bytes()) : 0u;
+  }
+  [[nodiscard]] int32_t vision_max_image_tokens() const noexcept {
+    return biweave_vis_.loaded() ? biweave_vis_.max_image_tokens() : 0;
+  }
   bool load_vision_model(const std::filesystem::path& /*path*/, int32_t /*max_image_tokens*/, std::string& err) {
     err = "vision requires GPU backend";
     return false;

@@ -797,11 +797,35 @@ struct HearthRenderedSegment {
   std::string text;
 };
 
+// Fixed-point sanitizer stripping untrusted Harmony control tokens and Biweave media
+// delimiters from untrusted user/tool content (immune to nested smuggling like `<|<|start|>start|>`).
+inline std::string sanitize_harmony_biweave_text(std::string_view input) {
+  static constexpr std::string_view kForbidden[] = {
+      "<|start|>",     "<|end|>",   "<|message|>", "<|channel|>", "<|call|>",
+      "<|return|>",    "<|constrain|>", "<|boi|>", "<|eoi|>",     "<|patch|>",
+      "<|boa|>",       "<|eoa|>",   "<|image|>",   "<|video|>",   "<|audio|>",
+  };
+  std::string out(input);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (std::string_view tok : kForbidden) {
+      std::size_t pos = 0;
+      while ((pos = out.find(tok, pos)) != std::string::npos) {
+        out.erase(pos, tok.size());
+        changed = true;
+      }
+    }
+  }
+  return out;
+}
+
 // Build structured Harmony prompt segments (special control tokens separated
 // from user/payload text so payload text can never spoof control tokens).
 inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
     const HearthChatCompletionRequest& req,
-    std::string_view current_date = "2026-01-01") {
+    std::string_view current_date = "2026-01-01",
+    bool sanitize_biweave_delimiters = false) {
   std::vector<HearthRenderedSegment> segs;
   segs.reserve(req.messages.size() * 8 + 16);
 
@@ -909,7 +933,11 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
       special("<|start|>");
       text(speaker);
       special("<|message|>");
-      text(m.content);
+      if (sanitize_biweave_delimiters && m.role == "user") {
+        text(sanitize_harmony_biweave_text(m.content));
+      } else {
+        text(m.content);
+      }
       special("<|end|>");
     } else if (m.role == "assistant") {
       if (!m.reasoning_content.empty()) {
@@ -949,7 +977,11 @@ inline std::vector<HearthRenderedSegment> build_hearth_harmony_segments(
       special("<|channel|>");
       text("commentary");
       special("<|message|>");
-      text(m.content);
+      if (sanitize_biweave_delimiters) {
+        text(sanitize_harmony_biweave_text(m.content));
+      } else {
+        text(m.content);
+      }
       special("<|end|>");
     }
   }
