@@ -23,6 +23,9 @@
 #include "kps/keel/muse_glimmer_loader.hpp"
 
 #include <algorithm>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -513,6 +516,136 @@ struct BiweaveQwen4HostTrunk {
 // Per-LLM Vision Projector:
 //   x [N_merged, 4608] -> Linear(4608, llm_hidden) -> exact erf GELU -> Linear(llm_hidden, llm_hidden)
 //   -> WeightlessRmsNorm (Muse Glimmer 1.5, RMS=1.0) OR LearnedGammaRmsNorm (oss120b, RMS=gamma)
+namespace cpu_ops {
+
+#if defined(__AVX2__) && defined(__FMA__)
+inline float hsum256_ps(__m256 v) noexcept {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+
+inline float dot_f32_fast(const float* a, const float* b, size_t K) noexcept {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  size_t k = 0;
+  for (; k + 15u < K; k += 16u) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8u), _mm256_loadu_ps(b + k + 8u), acc1);
+  }
+  acc0 = _mm256_add_ps(acc0, acc1);
+  for (; k + 7u < K; k += 8u) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+  }
+  float sum = hsum256_ps(acc0);
+  for (; k < K; ++k) sum += a[k] * b[k];
+  return sum;
+}
+
+inline void axpy_f32_fast(float* dst, const float* src, float w, size_t K) noexcept {
+  __m256 wv = _mm256_set1_ps(w);
+  size_t k = 0;
+  for (; k + 7u < K; k += 8u) {
+    __m256 dv = _mm256_loadu_ps(dst + k);
+    __m256 sv = _mm256_loadu_ps(src + k);
+    _mm256_storeu_ps(dst + k, _mm256_fmadd_ps(wv, sv, dv));
+  }
+  for (; k < K; ++k) dst[k] += w * src[k];
+}
+
+inline void gemm_2x4_block(
+    const float* x,
+    int32_t M,
+    int32_t K,
+    const float* w0,
+    const float* w1,
+    const float* w2,
+    const float* w3,
+    float b0,
+    float b1,
+    float b2,
+    float b3,
+    float* y,
+    int32_t N,
+    int32_t n) noexcept {
+  const size_t Ku = static_cast<size_t>(K);
+  const size_t Nu = static_cast<size_t>(N);
+  int32_t m = 0;
+  for (; m + 1 < M; m += 2) {
+    const float* xm0 = x + static_cast<size_t>(m) * Ku;
+    const float* xm1 = xm0 + Ku;
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+    int32_t k = 0;
+    for (; k + 7 < K; k += 8) {
+      __m256 x0 = _mm256_loadu_ps(xm0 + k);
+      __m256 x1 = _mm256_loadu_ps(xm1 + k);
+      __m256 v0 = _mm256_loadu_ps(w0 + k);
+      __m256 v1 = _mm256_loadu_ps(w1 + k);
+      __m256 v2 = _mm256_loadu_ps(w2 + k);
+      __m256 v3 = _mm256_loadu_ps(w3 + k);
+      c00 = _mm256_fmadd_ps(x0, v0, c00);
+      c10 = _mm256_fmadd_ps(x1, v0, c10);
+      c01 = _mm256_fmadd_ps(x0, v1, c01);
+      c11 = _mm256_fmadd_ps(x1, v1, c11);
+      c02 = _mm256_fmadd_ps(x0, v2, c02);
+      c12 = _mm256_fmadd_ps(x1, v2, c12);
+      c03 = _mm256_fmadd_ps(x0, v3, c03);
+      c13 = _mm256_fmadd_ps(x1, v3, c13);
+    }
+    float s00 = b0 + hsum256_ps(c00), s01 = b1 + hsum256_ps(c01);
+    float s02 = b2 + hsum256_ps(c02), s03 = b3 + hsum256_ps(c03);
+    float s10 = b0 + hsum256_ps(c10), s11 = b1 + hsum256_ps(c11);
+    float s12 = b2 + hsum256_ps(c12), s13 = b3 + hsum256_ps(c13);
+    for (; k < K; ++k) {
+      s00 += xm0[k] * w0[k];
+      s01 += xm0[k] * w1[k];
+      s02 += xm0[k] * w2[k];
+      s03 += xm0[k] * w3[k];
+      s10 += xm1[k] * w0[k];
+      s11 += xm1[k] * w1[k];
+      s12 += xm1[k] * w2[k];
+      s13 += xm1[k] * w3[k];
+    }
+    float* ym0 = y + static_cast<size_t>(m) * Nu + static_cast<size_t>(n);
+    float* ym1 = ym0 + Nu;
+    ym0[0] = s00;
+    ym0[1] = s01;
+    ym0[2] = s02;
+    ym0[3] = s03;
+    ym1[0] = s10;
+    ym1[1] = s11;
+    ym1[2] = s12;
+    ym1[3] = s13;
+  }
+  for (; m < M; ++m) {
+    const float* xm = x + static_cast<size_t>(m) * Ku;
+    float* ym = y + static_cast<size_t>(m) * Nu + static_cast<size_t>(n);
+    ym[0] = b0 + dot_f32_fast(xm, w0, Ku);
+    ym[1] = b1 + dot_f32_fast(xm, w1, Ku);
+    ym[2] = b2 + dot_f32_fast(xm, w2, Ku);
+    ym[3] = b3 + dot_f32_fast(xm, w3, Ku);
+  }
+}
+#else
+inline float dot_f32_fast(const float* a, const float* b, size_t K) noexcept {
+  float sum = 0.0f;
+  for (size_t k = 0; k < K; ++k) sum += a[k] * b[k];
+  return sum;
+}
+
+inline void axpy_f32_fast(float* dst, const float* src, float w, size_t K) noexcept {
+  for (size_t k = 0; k < K; ++k) dst[k] += w * src[k];
+}
+#endif
+
+}  // namespace cpu_ops
+
 struct BiweaveVisionProjector {
   int32_t in_dim = 4608;
   int32_t out_dim = 6656;
@@ -551,16 +684,15 @@ struct BiweaveVisionProjector {
         const float* x = merged_4608.data() + t * I;
         for (size_t r = 0; r < O; ++r) {
           const float* wr = fc1_w.data() + r * I;
-          float acc = fc1_b.empty() ? 0.0f : fc1_b[r];
-          for (size_t c = 0; c < I; ++c) acc += x[c] * wr[c];
-          mid[r] = detail::gelu_exact_erf(acc);
+          const float bias = fc1_b.empty() ? 0.0f : fc1_b[r];
+          mid[r] = detail::gelu_exact_erf(bias + cpu_ops::dot_f32_fast(x, wr, I));
         }
         float* y = out_hidden.data() + t * O;
         double sum_sq = 0.0;
         for (size_t r = 0; r < O; ++r) {
           const float* wr = fc2_w.data() + r * O;
-          float acc = fc2_b.empty() ? 0.0f : fc2_b[r];
-          for (size_t c = 0; c < O; ++c) acc += mid[c] * wr[c];
+          const float bias = fc2_b.empty() ? 0.0f : fc2_b[r];
+          const float acc = bias + cpu_ops::dot_f32_fast(mid.data(), wr, O);
           y[r] = acc;
           sum_sq += static_cast<double>(acc) * static_cast<double>(acc);
         }
@@ -630,26 +762,103 @@ inline void linear_bf16_mt(
     float* y,               // [M, N]
     int32_t num_threads = 0) {
   const int32_t hw = static_cast<int32_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
-  const int32_t nt = std::clamp((num_threads > 0) ? num_threads : hw, 1, std::max<int32_t>(1, N));
+  const int32_t raw_nt = std::clamp((num_threads > 0) ? num_threads : hw, 1, std::max<int32_t>(1, N));
+  const int32_t nt = (static_cast<int64_t>(M) * N * K < 262144) ? 1 : raw_nt;
   auto worker = [&](int32_t tid) {
     const int32_t n0 = (N * tid) / nt;
     const int32_t n1 = (N * (tid + 1)) / nt;
-    std::vector<float> wrow(static_cast<size_t>(K));
-    for (int32_t n = n0; n < n1; ++n) {
-      const uint8_t* wp = w_bf16 + static_cast<size_t>(n) * static_cast<size_t>(K) * 2u;
+    const size_t Ku = static_cast<size_t>(K);
+#if defined(__AVX2__) && defined(__FMA__)
+    std::vector<float> wblk(4u * Ku);
+#else
+    std::vector<float> wblk(Ku);
+#endif
+    auto unpack_row = [&](int32_t row_idx, float* dst) {
+      const uint8_t* wp = w_bf16 + static_cast<size_t>(row_idx) * Ku * 2u;
       for (int32_t k = 0; k < K; ++k) {
-        wrow[static_cast<size_t>(k)] = detail::bf16_to_f32(detail::load_le16(wp + static_cast<size_t>(k) * 2u));
+        dst[static_cast<size_t>(k)] =
+            detail::bf16_to_f32(detail::load_le16(wp + static_cast<size_t>(k) * 2u));
       }
+    };
+    int32_t n = n0;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; n + 3 < n1; n += 4) {
+      float* w0 = wblk.data() + 0u * Ku;
+      float* w1 = wblk.data() + 1u * Ku;
+      float* w2 = wblk.data() + 2u * Ku;
+      float* w3 = wblk.data() + 3u * Ku;
+      unpack_row(n + 0, w0);
+      unpack_row(n + 1, w1);
+      unpack_row(n + 2, w2);
+      unpack_row(n + 3, w3);
+      const float b0 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 0) * 2u)) : 0.0f;
+      const float b1 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 1) * 2u)) : 0.0f;
+      const float b2 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 2) * 2u)) : 0.0f;
+      const float b3 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 3) * 2u)) : 0.0f;
+      gemm_2x4_block(x, M, K, w0, w1, w2, w3, b0, b1, b2, b3, y, N, n);
+    }
+#endif
+    for (; n < n1; ++n) {
+      unpack_row(n, wblk.data());
       const float bias = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n) * 2u)) : 0.0f;
       for (int32_t m = 0; m < M; ++m) {
-        const float* xm = x + static_cast<size_t>(m) * static_cast<size_t>(K);
-        float acc = bias;
-        for (int32_t k = 0; k < K; ++k) acc += xm[k] * wrow[static_cast<size_t>(k)];
-        y[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n)] = acc;
+        const float* xm = x + static_cast<size_t>(m) * Ku;
+        y[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n)] =
+            bias + dot_f32_fast(xm, wblk.data(), Ku);
       }
     }
   };
-  if (nt == 1 || static_cast<int64_t>(M) * N * K < 262144) {
+  if (nt <= 1) {
+    worker(0);
+    return;
+  }
+  std::vector<std::thread> pool;
+  pool.reserve(static_cast<size_t>(nt));
+  for (int32_t t = 0; t < nt; ++t) pool.emplace_back(worker, t);
+  for (auto& th : pool) th.join();
+}
+
+inline void linear_f32_mt_bias_f32(
+    const float* x,      // [M, K]
+    const float* w_f32,  // [N, K]
+    const float* b_f32,  // [N] (nullable)
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float* y,            // [M, N]
+    int32_t num_threads = 0) {
+  const int32_t hw = static_cast<int32_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+  const int32_t raw_nt = std::clamp((num_threads > 0) ? num_threads : hw, 1, std::max<int32_t>(1, N));
+  const int32_t nt = (static_cast<int64_t>(M) * N * K < 262144) ? 1 : raw_nt;
+  auto worker = [&](int32_t tid) {
+    const int32_t n0 = (N * tid) / nt;
+    const int32_t n1 = (N * (tid + 1)) / nt;
+    const size_t Ku = static_cast<size_t>(K);
+    int32_t n = n0;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; n + 3 < n1; n += 4) {
+      const float* w0 = w_f32 + static_cast<size_t>(n + 0) * Ku;
+      const float* w1 = w_f32 + static_cast<size_t>(n + 1) * Ku;
+      const float* w2 = w_f32 + static_cast<size_t>(n + 2) * Ku;
+      const float* w3 = w_f32 + static_cast<size_t>(n + 3) * Ku;
+      const float b0 = b_f32 ? b_f32[n + 0] : 0.0f;
+      const float b1 = b_f32 ? b_f32[n + 1] : 0.0f;
+      const float b2 = b_f32 ? b_f32[n + 2] : 0.0f;
+      const float b3 = b_f32 ? b_f32[n + 3] : 0.0f;
+      gemm_2x4_block(x, M, K, w0, w1, w2, w3, b0, b1, b2, b3, y, N, n);
+    }
+#endif
+    for (; n < n1; ++n) {
+      const float* wn = w_f32 + static_cast<size_t>(n) * Ku;
+      const float bias = b_f32 ? b_f32[n] : 0.0f;
+      for (int32_t m = 0; m < M; ++m) {
+        const float* xm = x + static_cast<size_t>(m) * Ku;
+        y[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n)] =
+            bias + dot_f32_fast(xm, wn, Ku);
+      }
+    }
+  };
+  if (nt <= 1) {
     worker(0);
     return;
   }
@@ -666,17 +875,19 @@ inline void linear_f32_mt(
     int32_t M,
     int32_t N,
     int32_t K,
-    float* y) noexcept {
-  for (int32_t m = 0; m < M; ++m) {
-    const float* xm = x + static_cast<size_t>(m) * static_cast<size_t>(K);
-    float* ym = y + static_cast<size_t>(m) * static_cast<size_t>(N);
+    float* y,
+    int32_t num_threads = 0) {
+  std::vector<float> b_f32;
+  const float* bp = nullptr;
+  if (b_bf16) {
+    b_f32.resize(static_cast<size_t>(N));
     for (int32_t n = 0; n < N; ++n) {
-      const float* wn = w_f32 + static_cast<size_t>(n) * static_cast<size_t>(K);
-      float acc = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n) * 2u)) : 0.0f;
-      for (int32_t k = 0; k < K; ++k) acc += xm[k] * wn[k];
-      ym[n] = acc;
+      b_f32[static_cast<size_t>(n)] =
+          detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n) * 2u));
     }
+    bp = b_f32.data();
   }
+  linear_f32_mt_bias_f32(x, w_f32, bp, M, N, K, y, num_threads);
 }
 
 inline void apply_rope_rotate_half(
@@ -731,7 +942,7 @@ class BiweaveQwen4CpuEngine {
     if (clip.is_single_image_fast_path) {
       cpu_ops::linear_f32_mt(
           clip.patches_2d_f32.data(), trunk.patch_embed_2d_f32.data(),
-          trunk.patch_embed_b, S, D, cfg.patch_dim_2d(), hidden.data());
+          trunk.patch_embed_b, S, D, cfg.patch_dim_2d(), hidden.data(), num_threads);
     } else {
       cpu_ops::linear_bf16_mt(
           clip.patches_3d_f32.data(), trunk.patch_embed_3d_w,
@@ -781,46 +992,59 @@ class BiweaveQwen4CpuEngine {
       cpu_ops::apply_rope_rotate_half(q_buf.data(), sched.rope_cos.data(), sched.rope_sin.data(), S, H, HD);
       cpu_ops::apply_rope_rotate_half(k_buf.data(), sched.rope_cos.data(), sched.rope_sin.data(), S, H, HD);
 
-      // Bidirectional per-temporal-slice SDPA (strictly within each cu_seqlens segment)
+      // Bidirectional per-temporal-slice SDPA (strictly within each cu_seqlens segment, MT + SIMD)
       const size_t n_segs = sched.cu_seqlens.size() - 1u;
-      std::vector<float> scores;
+      const int32_t hw_sdpa = static_cast<int32_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+      const int32_t nt_sdpa = (num_threads > 0) ? num_threads : hw_sdpa;
+      const size_t HDu = static_cast<size_t>(HD);
       for (size_t seg = 0; seg < n_segs; ++seg) {
         const int32_t seg_start = sched.cu_seqlens[seg];
         const int32_t seg_end = sched.cu_seqlens[seg + 1u];
         const int32_t L = seg_end - seg_start;
-        scores.resize(static_cast<size_t>(L));
-        for (int32_t qi = 0; qi < L; ++qi) {
-          const int32_t gs = seg_start + qi;
-          for (int32_t h = 0; h < H; ++h) {
-            const float* qh = q_buf.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
-                              static_cast<size_t>(h) * static_cast<size_t>(HD);
-            float max_s = -std::numeric_limits<float>::infinity();
-            for (int32_t ki = 0; ki < L; ++ki) {
-              const float* kh = k_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
-                                static_cast<size_t>(h) * static_cast<size_t>(HD);
-              float dot = 0.0f;
-              for (int32_t d = 0; d < HD; ++d) dot += qh[d] * kh[d];
-              const float s_val = dot * scale;
-              scores[static_cast<size_t>(ki)] = s_val;
-              if (s_val > max_s) max_s = s_val;
-            }
-            double denom = 0.0;
-            for (int32_t ki = 0; ki < L; ++ki) {
-              const float e = std::exp(scores[static_cast<size_t>(ki)] - max_s);
-              scores[static_cast<size_t>(ki)] = e;
-              denom += static_cast<double>(e);
-            }
-            const float inv_denom = static_cast<float>(1.0 / denom);
-            float* out_h = attn_ctx.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
-                           static_cast<size_t>(h) * static_cast<size_t>(HD);
-            std::fill(out_h, out_h + HD, 0.0f);
-            for (int32_t ki = 0; ki < L; ++ki) {
-              const float w = scores[static_cast<size_t>(ki)] * inv_denom;
-              const float* vh = v_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
-                                static_cast<size_t>(h) * static_cast<size_t>(HD);
-              for (int32_t d = 0; d < HD; ++d) out_h[d] += w * vh[d];
+        const int32_t nt_use = std::clamp(nt_sdpa, 1, std::max<int32_t>(1, L));
+        auto sdpa_worker = [&](int32_t tid) {
+          const int32_t q0 = (L * tid) / nt_use;
+          const int32_t q1 = (L * (tid + 1)) / nt_use;
+          std::vector<float> scores(static_cast<size_t>(L));
+          for (int32_t qi = q0; qi < q1; ++qi) {
+            const int32_t gs = seg_start + qi;
+            for (int32_t h = 0; h < H; ++h) {
+              const float* qh = q_buf.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
+                                static_cast<size_t>(h) * HDu;
+              float max_s = -std::numeric_limits<float>::infinity();
+              for (int32_t ki = 0; ki < L; ++ki) {
+                const float* kh = k_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
+                                  static_cast<size_t>(h) * HDu;
+                const float s_val = cpu_ops::dot_f32_fast(qh, kh, HDu) * scale;
+                scores[static_cast<size_t>(ki)] = s_val;
+                if (s_val > max_s) max_s = s_val;
+              }
+              double denom = 0.0;
+              for (int32_t ki = 0; ki < L; ++ki) {
+                const float e = std::exp(scores[static_cast<size_t>(ki)] - max_s);
+                scores[static_cast<size_t>(ki)] = e;
+                denom += static_cast<double>(e);
+              }
+              const float inv_denom = static_cast<float>(1.0 / denom);
+              float* out_h = attn_ctx.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
+                             static_cast<size_t>(h) * HDu;
+              std::fill(out_h, out_h + HD, 0.0f);
+              for (int32_t ki = 0; ki < L; ++ki) {
+                const float w = scores[static_cast<size_t>(ki)] * inv_denom;
+                const float* vh = v_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
+                                  static_cast<size_t>(h) * HDu;
+                cpu_ops::axpy_f32_fast(out_h, vh, w, HDu);
+              }
             }
           }
+        };
+        if (nt_use <= 1 || L < 16) {
+          sdpa_worker(0);
+        } else {
+          std::vector<std::thread> pool;
+          pool.reserve(static_cast<size_t>(nt_use));
+          for (int32_t t = 0; t < nt_use; ++t) pool.emplace_back(sdpa_worker, t);
+          for (auto& th : pool) th.join();
         }
       }
 
