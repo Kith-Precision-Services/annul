@@ -252,6 +252,70 @@ void test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards() {
   std::printf("[PASS] test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards\n");
 }
 
+
+void test_palomar_v2_2_wide_k_cyclic_scaling_and_antithetic_null_prior() {
+  ZeroTokenTourneyConfig cfg{};
+
+  // 1. K=10 slot-biased race (2.15-nat raw gap where slot 'A' had +0.75 primacy over slot 'I',
+  //    plus a close Rank-#3 contender and 7 dead queues at -6.0):
+  //    v2.1 skipped Wave-A cyclic (`u_raw = 0.174 < 0.22`); v2.2 MUST fire Wave-A Weyl quartet!
+  const std::vector<double> z_k10 = {3.85, -6.0, 1.70, -6.0, -6.0, -6.0, -6.0, -6.0, 1.65, -6.0};
+  const auto cal_k10 = calibrate_pass1_logits(z_k10, {}, {}, 0.42, 1.0, cfg, 0.96);
+  const auto plan_k10 = plan_zero_token_tournament(cal_k10, z_k10, {}, 0.42, {}, cfg, 0.96);
+  assert(plan_k10.should_escalate);
+  assert(plan_k10.run_quarter_cyclic_wave);
+  assert(plan_k10.wide_permutations.size() == 3u);
+
+  //Meanwhile K=6 confident Pass-1 hit (5.1-nat lead) STILL stays 100% 1-pass non-escalating!
+  const std::vector<double> z_k6_conf = {5.4, 0.3, 0.1, -0.1, -0.3, -0.4};
+  const auto cal_k6 = calibrate_pass1_logits(z_k6_conf, {}, {}, 0.35, 1.0, cfg, 1.05);
+  const auto plan_k6 = plan_zero_token_tournament(cal_k6, z_k6_conf, {}, 0.35, {}, cfg, 1.05);
+  assert(!plan_k6.should_escalate && !plan_k6.run_quarter_cyclic_wave);
+
+  // 2. Wave-A Pass-1 weight restores exact 1/4 Weyl symmetry on 1-shot & K>=8 while keeping 0.40 on K<=6 K-shot:
+  assert(std::abs(effective_wave_a_pass1_weight(10u, 10u, cfg) - 0.25) < 1e-12);
+  assert(std::abs(effective_wave_a_pass1_weight(6u, 1u, cfg) - 0.25) < 1e-12);
+  assert(std::abs(effective_wave_a_pass1_weight(5u, 5u, cfg) - 0.40) < 1e-12);
+  assert(std::abs(wave_a_positional_prior_residual_scale(0.25, 3u)) < 1e-12);
+  assert(std::abs(wave_a_positional_prior_residual_scale(0.50, 1u)) < 1e-12);
+
+  // 3. Antithetic `[N/A]` null-state decomposition on K=4 first-match policy:
+  //    Option 0 has +3.8 nats semantic `[N/A]` fail-safe spike AND +0.35 nats Slot-'A' positional bias;
+  //    Option 3 has -0.35 nats Slot-'D' positional bias.
+  const std::vector<double> z_null_fwd = {4.15, 0.90, 0.70, 0.25};          // [0,1,2,3] in slots A,B,C,D
+  const std::vector<double> z_null_rev_aligned = {3.45, 0.70, 0.90, 0.95};  // [0,1,2,3] in slots D,C,B,A
+  const auto decomp = decompose_antithetic_null_prior_lp(z_null_fwd, z_null_rev_aligned, 1.0, cfg);
+  assert(decomp.pos_lp[0] > 0.30 && decomp.pos_lp[3] < -0.30);
+  assert(std::abs(decomp.sem_lp[0]) < 0.08);  // semantic [N/A] spike suppressed >90%!
+
+  // Borderline 0.45-nat true Option-0 decision on 0-shot v1-standard is preserved (never flipped by [N/A] spike!),
+  // AND universal 0-shot M < K subset-duel guard blocks a weaker 0.25-nat 2-option truncated duel from overturning it!
+  const std::vector<double> z_real_opt0 = {2.45, 2.00, -1.50, -2.00};
+  const auto cal_opt0 =
+      calibrate_pass1_logits(z_real_opt0, {}, z_null_fwd, 0.38, 1.0, cfg, 1.02, z_null_rev_aligned);
+  assert(cal_opt0[0] > cal_opt0[1]);
+  const std::vector<std::vector<size_t>> dp2 = {{0u, 1u}, {1u, 0u}};
+  const std::vector<std::vector<double>> weak_zs_duel = {{1.00, 1.15}, {1.15, 1.00}};
+  const auto fused_zs =
+      fuse_contender_duel_posterior(cal_opt0, dp2, weak_zs_duel, 1.0, 0.72, /*has_canonical_shots=*/false);
+  assert(fused_zs[0] > fused_zs[1]);
+
+  // 4. Escaped-newline JSON envelope state unwrapping + weeks/minutes prefix/suffix unit inference:
+  const std::vector<std::pair<std::string, std::string>> env_opts = {
+      {"deny", "time since purchase >= 42 days"},
+      {"refund", "time since purchase <= 14 days"},
+      {"credit", "otherwise"}};
+  const auto env_led = build_zero_token_factual_ledger(
+      R"({"context":"Merchant: Northwind\n- Item marked final sale: no\n- Time elapsed since purchase: 2.5 weeks\n- Original order total: $140"})",
+      "Full refund if time since purchase is <= 14 days; deny if time since purchase is >= 42 days.",
+      env_opts);
+  assert(env_led.applied);
+  assert(env_led.rendered_appendix.find("14 days < time_elapsed_since_purchase (17.5 days) < 42 days: TRUE [interval]") !=
+         std::string::npos);
+
+  std::printf("[PASS] test_palomar_v2_2_wide_k_cyclic_scaling_and_antithetic_null_prior\n");
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +325,7 @@ int main() {
   test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel();
   test_p1_nested_json_sections_and_delta_vs_level_guard();
   test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards();
+  test_palomar_v2_2_wide_k_cyclic_scaling_and_antithetic_null_prior();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }

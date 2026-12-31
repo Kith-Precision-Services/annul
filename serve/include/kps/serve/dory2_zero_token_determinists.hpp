@@ -261,7 +261,9 @@ struct ExactRational {
       whole += 1;
       frac_scaled -= scale;
     }
-    std::string out = (neg && (whole > 0 || frac_scaled > 0) ? "-" : "") + i128_to_str(whole);
+    std::string out;
+    if (neg && (whole > 0 || frac_scaled > 0)) out.push_back('-');
+    out += i128_to_str(whole);
     if (places > 0 && frac_scaled > 0) {
       std::string fs = i128_to_str(frac_scaled);
       if (fs.size() < places) fs.insert(0, places - fs.size(), '0');
@@ -639,15 +641,23 @@ inline void infer_unit_from_key_suffix(std::string_view key, TypedQuantity& qty)
   if (!qty.unit.canonical.empty()) return;
   if (key.size() > 3u && key.ends_with("_ms")) qty.unit = *lookup_unit("ms");
   else if (key.size() > 2u && key.ends_with("_s")) qty.unit = *lookup_unit("s");
-  else if (key.size() > 4u && key.ends_with("_sec")) qty.unit = *lookup_unit("s");
-  else if (key.size() > 4u && key.ends_with("_min")) qty.unit = *lookup_unit("min");
-  else if (key.size() > 6u && key.ends_with("_hours")) qty.unit = *lookup_unit("h");
-  else if (key.size() > 5u && key.ends_with("_days")) qty.unit = *lookup_unit("days");
-  else if (key.size() > 4u && (key.ends_with("_pct") || key.ends_with("_rate_pct"))) {
+  else if (key.size() > 4u && (key.ends_with("_sec") || key.ends_with("_secs"))) qty.unit = *lookup_unit("s");
+  else if ((key.size() > 4u && (key.ends_with("_min") || key.ends_with("_mins") || key.ends_with("_minutes"))) ||
+           key.starts_with("minutes_")) {
+    qty.unit = *lookup_unit("min");
+  } else if ((key.size() > 3u && (key.ends_with("_hr") || key.ends_with("_hrs") || key.ends_with("_hours"))) ||
+             key.starts_with("hours_")) {
+    qty.unit = *lookup_unit("h");
+  } else if ((key.size() > 5u && key.ends_with("_days")) || key.starts_with("days_")) {
+    qty.unit = *lookup_unit("days");
+  } else if ((key.size() > 6u && key.ends_with("_weeks")) || key.starts_with("weeks_")) {
+    qty.unit = *lookup_unit("weeks");
+  } else if (key.size() > 4u && (key.ends_with("_pct") || key.ends_with("_rate_pct"))) {
     qty.unit = *lookup_unit("%");
   } else if (key.size() > 4u && key.ends_with("_bps")) {
     qty.unit = *lookup_unit("bps");
-  } else if (key.size() > 4u && key.ends_with("_usd")) {
+  } else if ((key.size() > 4u && (key.ends_with("_usd") || key.ends_with("_dollars"))) ||
+             key.starts_with("usd_")) {
     qty.unit = *lookup_unit("$");
   } else if (key.size() > 2u && key.ends_with("_x")) {
     qty.unit = *lookup_unit("x");
@@ -744,8 +754,50 @@ try_parse_arm_prefixed_quantity(std::string_view clause) {
   return cleaned;
 }
 
+[[nodiscard]] inline std::string unwrap_single_json_prose_envelope(std::string_view state) {
+  const std::string t = trim_ws(state);
+  if (t.size() < 12u || t.front() != '{' || t.back() != '}') return {};
+  size_t k0 = t.find('"');
+  if (k0 == std::string::npos) return {};
+  size_t k1 = t.find('"', k0 + 1u);
+  if (k1 == std::string::npos) return {};
+  const std::string key = ascii_lower(std::string_view(t).substr(k0 + 1u, k1 - k0 - 1u));
+  if (key != "context" && key != "record" && key != "facts" && key != "text") return {};
+  size_t colon = t.find(':', k1 + 1u);
+  if (colon == std::string::npos) return {};
+  size_t v0 = colon + 1u;
+  while (v0 < t.size() && (t[v0] == ' ' || t[v0] == '\t' || t[v0] == '\n' || t[v0] == '\r')) ++v0;
+  if (v0 >= t.size() || t[v0] != '"') return {};
+  std::string inner;
+  inner.reserve(t.size());
+  size_t i = v0 + 1u;
+  bool closed = false;
+  for (; i < t.size(); ++i) {
+    if (t[i] == '\\' && i + 1u < t.size()) {
+      const char nxt = t[++i];
+      if (nxt == 'n') inner.push_back('\n');
+      else if (nxt == 'r') inner.push_back('\n');
+      else if (nxt == 't') inner.push_back(' ');
+      else inner.push_back(nxt);
+    } else if (t[i] == '"') {
+      closed = true;
+      ++i;
+      break;
+    } else {
+      inner.push_back(t[i]);
+    }
+  }
+  if (!closed) return {};
+  while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')) ++i;
+  if (i + 1u != t.size() || t[i] != '}') return {};
+  if (inner.find('\n') == std::string::npos && inner.find(':') == std::string::npos) return {};
+  return inner;
+}
+
 [[nodiscard]] inline ExtractedStateFacts extract_state_facts(std::string_view state) {
   ExtractedStateFacts out;
+  const std::string unwrapped_buf = unwrap_single_json_prose_envelope(state);
+  if (!unwrapped_buf.empty()) state = unwrapped_buf;
 
   // Smart comma & delimiter normalizer (Palomar v2.1):
   //   1. Never splits thousands-grouped numbers (`50,000`, `$1,250.00`),
@@ -1557,7 +1609,7 @@ struct AutoLedgerSummary {
   //   1. At least one verified quantitative rubric clause bound (`!evaluated.empty()`),
   //   2. Target and Worked Example share >= 1 identical anchor timestamp or quantity (proving
   //      Target is a counterfactual perturbation of the same base case rather than an unrelated
-  //      random 1-shot example as in `v2-one`), AND
+  //      random 1-shot example), AND
   //   3. Zero short non-timestamp entity/identifier strings (`<= max_string_diff_chars`, e.g.
   //      order_id, sku, category, service) disagree between Example and Target!
   if (opts.include_worked_example_diff && !evaluated.empty() && !example_states.empty() &&
