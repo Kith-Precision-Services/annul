@@ -225,6 +225,31 @@ cmake --build build-cuda --target annul_vellum_serve annul_vellum_executor annul
   --host 127.0.0.1 --port 8080
 ```
 
+#### Embeddings and reranking on NVIDIA (`annul_encoder_serve`)
+
+One program serves a cross-encoder reranker (ModernBERT), a dense embedder (bge-m3) and a sparse one (SPLADE), each on its
+own port, from `F16` GGUF files. All three together hold about 2.6 GB on a card.
+
+```sh
+nvcc -cubin -arch=sm_86 -O3 -std=c++20 --expt-relaxed-constexpr \
+  -I keel/include keel/src/catalyst_encoder_kernels.cu -o encoder_sm86.cubin
+
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DANNUL_BACKEND_CATALYST_CUDA=ON -DANNUL_BUILD_TESTS=ON
+cmake --build build-cuda --target annul_encoder_serve annul_encoder_parity_test -j
+
+# Every synthetic case on the card against the CPU reference
+./build-cuda/annul_encoder_parity_test --cubin encoder_sm86.cubin
+
+./build-cuda/annul_encoder_serve --device cuda --cubin encoder_sm86.cubin --cuda-device 0 --host 127.0.0.1 \
+  --model /path/to/gte-reranker-modernbert-base-f16.gguf --port 8216 --pooling rank \
+  --model /path/to/bge-m3-f16.gguf --port 8322 --pooling cls \
+  --model /path/to/opensearch-neural-sparse-v2-mlm-f16.gguf --port 8324 --pooling splade
+```
+
+`POST /v1/rerank` takes `query` and `documents`, `POST /v1/embeddings` takes `input`. `--cuda-device` takes a number or a
+PCIe address. If the card is lost, the program ends with exit code 3. On AMD (`--device aql --hsaco`) each model needs a
+program of its own.
+
 ### 5. Apple Silicon (`arm64` Clean-Room Catalyst-Metal — Zero Xcode / llama / ggml / MLX)
 
 ```sh

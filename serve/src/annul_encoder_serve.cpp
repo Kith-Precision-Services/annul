@@ -4,57 +4,53 @@
 // Clean-room Apache-2.0 Unified Bidirectional Encoder Serving Binary.
 // Serves OpenAI-compatible /v1/embeddings (dense CLS/mean + L2 or SPLADE MLM)
 // and Jina/TEI-compatible /v1/rerank (/rerank) over HttpEdge using
-// Catalyst-AQL (gfx1151) or exact FP32 CPU reference.
+// Catalyst-AQL (gfx1151), Catalyst-CUDA (sm_86+) or exact FP32 CPU reference.
+// One --model begins a new service; each service gets its own HttpEdge on its
+// own thread. On CUDA all services share one CudaRuntime and one loaded cubin.
 
 #include "kps/keel/annul_commit.hpp"
+#include "kps/keel/encoder_cli.hpp"
 #include "kps/keel/encoder_engine.hpp"
 #include "kps/keel/encoder_http_wire.hpp"
+#include "kps/serve/encoder_service.hpp"
 #include "kps/serve/http_edge.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
-#include <string_view>
+#include <vector>
 
 namespace {
 
-std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
+std::vector<kps::serve::HttpEdge*> g_active_edges;
+std::atomic<bool> g_asked_to_stop{false};
+std::atomic<bool> g_device_lost{false};
 
-void handle_signal(int) noexcept {
-  if (auto* edge = g_active_edge.load(std::memory_order_acquire)) {
-    edge->stop();
-  }
+void stop_all_edges() noexcept {
+  g_asked_to_stop.store(true);
+  for (auto* edge : g_active_edges) edge->stop();
 }
 
-kps::serve::ChatPathResult to_chat_result(kps::keel::encoder::wire::WireResponse&& wr) {
-  kps::serve::ChatPathResult r;
-  r.http_status = wr.http_status;
-  r.body = std::move(wr.body);
-  return r;
-}
-
-struct CliOptions {
-  std::string model_path;
-  std::string host{"127.0.0.1"};
-  uint16_t port{8322};
-  std::string alias;
-  kps::keel::encoder::EncoderEngineOptions eng;
-  bool show_help{false};
-};
+void handle_signal(int) noexcept { stop_all_edges(); }
 
 void print_usage(const char* argv0) {
   std::cerr
       << "Usage: " << argv0 << " --model <path-to-gguf> [options]\n"
-      << "  --host <ip>                   Listen IPv4 (default: 127.0.0.1)\n"
-      << "  --port <port>                 Listen port (default: 8322)\n"
-      << "  --alias <name>                Served model ID (default: model path/name)\n"
+      << "  --model <path>                Served model (repeat to serve several)\n"
+      << "  --host <ip>                   Listen IPv4 for all services (default: 127.0.0.1)\n"
+      << "  --port <port>                 Listen port for the service in hand (default: 8322)\n"
+      << "  --alias <name>                Served model ID for the service in hand\n"
       << "  --hsaco <path>                Compiled encoder_gfx1151.hsaco for Catalyst-AQL\n"
-      << "  --device <auto|cpu|aql>       Execution backend (default: auto)\n"
+      << "  --cubin <path>                Compiled encoder_sm86.cubin for Catalyst-CUDA\n"
+      << "  --device <auto|cpu|aql|cuda>  Execution backend (default: auto)\n"
       << "  --device-ordinal <N>          GPU ordinal (default: 0)\n"
-      << "  --max-seq <N>                 Max sequence tokens (0 = model ctx, capped 8192)\n"
+      << "  --cuda-device <ord|pci-bdf>   CUDA device by ordinal or PCIe bus id\n"
+      << "  --max-seq <N>                 Max sequence tokens for the service in hand\n"
       << "  --pooling <auto|cls|mean|splade|rank>\n"
       << "  --normalize <auto|on|off>     L2-normalize dense embeddings\n"
       << "  --gelu <erf|tanh>             Override GELU approximation\n"
@@ -62,153 +58,114 @@ void print_usage(const char* argv0) {
       << "  -h, --help                    Show help\n";
 }
 
-bool parse_i32(std::string_view s, int32_t& out) {
-  if (s.empty()) return false;
-  char* end = nullptr;
-  std::string tmp(s);
-  const long v = std::strtol(tmp.c_str(), &end, 10);
-  if (!end || *end != '\0') return false;
-  out = static_cast<int32_t>(v);
-  return true;
-}
-
-bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
-    auto need = [&]() -> std::string_view {
-      if (i + 1 >= argc) { err = "missing value for " + std::string(arg); return {}; }
-      return std::string_view(argv[++i]);
-    };
-    if (arg == "-h" || arg == "--help") { opts.show_help = true; return true; }
-    else if (arg == "--model") { opts.model_path = std::string(need()); }
-    else if (arg == "--host") { opts.host = std::string(need()); }
-    else if (arg == "--port") {
-      int32_t v = 0;
-      if (!parse_i32(need(), v) || v < 0 || v > 65535) { err = "invalid --port"; return false; }
-      opts.port = static_cast<uint16_t>(v);
-    } else if (arg == "--alias") { opts.alias = std::string(need()); }
-    else if (arg == "--hsaco") { opts.eng.hsaco_path = std::string(need()); }
-    else if (arg == "--device") {
-      const auto v = need();
-      if (v == "auto") opts.eng.device = kps::keel::encoder::EncoderDeviceMode::Auto;
-      else if (v == "cpu") opts.eng.device = kps::keel::encoder::EncoderDeviceMode::Cpu;
-      else if (v == "aql") opts.eng.device = kps::keel::encoder::EncoderDeviceMode::Aql;
-      else { err = "invalid --device: " + std::string(v); return false; }
-    } else if (arg == "--device-ordinal") {
-      int32_t v = 0;
-      if (!parse_i32(need(), v) || v < 0) { err = "invalid --device-ordinal"; return false; }
-      opts.eng.device_ordinal = static_cast<uint32_t>(v);
-    } else if (arg == "--max-seq") {
-      int32_t v = 0;
-      if (!parse_i32(need(), v) || v < 0) { err = "invalid --max-seq"; return false; }
-      opts.eng.max_seq = v;
-    } else if (arg == "--pooling") {
-      const auto v = need();
-      if (v == "auto") opts.eng.pooling_override = -1;
-      else if (v == "cls") opts.eng.pooling_override = 0;
-      else if (v == "mean") opts.eng.pooling_override = 1;
-      else if (v == "splade") opts.eng.pooling_override = 2;
-      else if (v == "rank") opts.eng.pooling_override = 3;
-      else { err = "invalid --pooling: " + std::string(v); return false; }
-    } else if (arg == "--normalize") {
-      const auto v = need();
-      if (v == "auto") opts.eng.l2_norm_override = -1;
-      else if (v == "on") opts.eng.l2_norm_override = 1;
-      else if (v == "off") opts.eng.l2_norm_override = 0;
-      else { err = "invalid --normalize: " + std::string(v); return false; }
-    } else if (arg == "--gelu") {
-      const auto v = need();
-      if (v == "erf") opts.eng.gelu_tanh_override = 0;
-      else if (v == "tanh") opts.eng.gelu_tanh_override = 1;
-      else { err = "invalid --gelu: " + std::string(v); return false; }
-    } else {
-      err = "unknown option: " + std::string(arg);
-      return false;
-    }
-    if (!err.empty()) return false;
-  }
-  return true;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
   if (kps::keel::said_version(argc, argv, "annul_encoder_serve")) return 0;
-  CliOptions opts;
+  kps::keel::encoder::EncoderCli cli;
   std::string err;
-  if (!parse_cli(argc, argv, opts, err)) {
+  if (!kps::keel::encoder::parse_encoder_cli(argc, argv, cli, err)) {
     std::cerr << "annul_encoder_serve: " << err << "\n";
     print_usage(argv[0]);
     return 2;
   }
-  if (opts.show_help) {
+  if (cli.show_help) {
     print_usage(argv[0]);
     return 0;
   }
-  if (opts.model_path.empty()) {
+  if (cli.services.empty()) {
     std::cerr << "annul_encoder_serve: --model <path> is required\n";
     print_usage(argv[0]);
     return 2;
   }
 
-  kps::keel::encoder::EncoderEngine engine;
-  if (!engine.load(opts.model_path, opts.eng, err)) {
-    std::cerr << "annul_encoder_serve: load failed: " << err << "\n";
-    return 1;
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  const bool use_cuda = (cli.device == kps::keel::encoder::EncoderDeviceMode::Cuda ||
+                         (cli.device == kps::keel::encoder::EncoderDeviceMode::Auto &&
+                          !cli.cubin_path.empty()));
+  // On CUDA all services share one CudaRuntime (one context, one loaded
+  // cubin), made once here and handed to every engine. Each engine frees only
+  // its own buffers. The runtime's single stream serializes work across
+  // engines, each engine's own mutex keeps one forward per engine at a time,
+  // and the launcher makes the context current on the launching thread, so a
+  // request to one model cannot corrupt another's, and a failed launch in one
+  // engine returns an error to that caller only.
+  std::shared_ptr<kps::keel::catalyst_cuda::CudaRuntime> shared_rt;
+  kps::keel::catalyst_cuda::CudaModule shared_cubin;
+  bool have_shared_cubin = false;
+  kps::keel::encoder::SharedCuda shared;
+  if (use_cuda) {
+    shared_rt = std::make_shared<kps::keel::catalyst_cuda::CudaRuntime>();
+    if (shared_rt->init(cli.device_ordinal, err,
+                        kps::keel::encoder::EncoderEngine::cuda_selector(
+                            cli.device_ordinal, cli.cuda_device_spec)) &&
+        shared_rt->load_cubin_file(cli.cubin_path, shared_cubin, err)) {
+      shared.rt = shared_rt;
+      shared.cubin = &shared_cubin;
+      have_shared_cubin = true;
+    } else {
+      shared_rt->shutdown();
+      shared_rt.reset();
+      std::cerr << "annul_encoder_serve: CUDA start failed: " << err << "\n";
+      if (cli.device == kps::keel::encoder::EncoderDeviceMode::Cuda) return 1;
+      // Not asked for by name: go on without a card, as with an --hsaco.
+      std::cerr << "annul_encoder_serve: going on with the CPU reference\n";
+      cli.cubin_path.clear();
+      err.clear();
+    }
+  }
+#else
+  kps::keel::encoder::SharedCuda shared;
+#endif
+
+  // Load models one after another; any failure names the model and ends the
+  // process non-zero before any service starts answering. Handlers capture
+  // the Service pointer (stable in its unique_ptr), never loop locals.
+  std::vector<std::unique_ptr<kps::serve::EncoderService>> services;
+  services.reserve(cli.services.size());
+  for (const auto& svc_cli : cli.services) {
+    auto svc = std::make_unique<kps::serve::EncoderService>();
+    if (!kps::serve::build_encoder_service(
+            svc_cli, cli, *svc, err, shared, []() {
+              if (g_device_lost.exchange(true, std::memory_order_acq_rel)) return;
+              kps::serve::end_process_after(std::chrono::seconds(3), 3);
+              stop_all_edges();
+            })) {
+      std::cerr << "annul_encoder_serve: load/bind failed for model '" << svc_cli.model_path
+                << "' on port " << svc_cli.port << ": " << err << "\n";
+      return 1;
+    }
+    g_active_edges.push_back(svc->edge.get());
+    services.push_back(std::move(svc));
   }
 
-  const std::string model_id = opts.alias.empty() ? opts.model_path : opts.alias;
-  const auto& cfg = engine.config();
-  const char* pool_str = kps::keel::encoder::EncoderEngine::pooling_name(cfg.pooling);
-
-  kps::serve::HttpEdgeConfig edge_cfg;
-  edge_cfg.host = opts.host;
-  edge_cfg.port = opts.port;
-  edge_cfg.workers = 8;
-  edge_cfg.max_body_bytes = 32ull << 20;
-  edge_cfg.backlog = 64;
-  edge_cfg.keep_alive_idle_ms = 30000;
-
-  kps::serve::HttpEdge edge(edge_cfg);
-
-  edge.set_health_handler([&]() {
-    return std::string("{\"status\":\"ok\",\"arch\":\"") +
-           kps::keel::encoder::wire::json_esc(cfg.arch_name) +
-           "\",\"pooling\":\"" + pool_str + "\",\"device\":\"" + engine.device_name() +
-           "\",\"max_seq\":" + std::to_string(engine.max_seq()) +
-           ",\"output_dim\":" + std::to_string(cfg.output_dim()) + "}";
-  });
-
-  edge.set_models_handler([&]() {
-    return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") +
-           kps::keel::encoder::wire::json_esc(model_id) +
-           "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}";
-  });
-
-  edge.set_embeddings_request_handler([&](kps::serve::HttpRequest&& req) {
-    return to_chat_result(
-        kps::keel::encoder::wire::handle_embeddings_json(engine, model_id, req.body_view()));
-  });
-
-  edge.set_rerank_request_handler([&](kps::serve::HttpRequest&& req) {
-    return to_chat_result(
-        kps::keel::encoder::wire::handle_rerank_json(engine, model_id, req.body_view()));
-  });
-
-  if (!edge.start(&err)) {
-    std::cerr << "annul_encoder_serve: bind failed: " << err << "\n";
-    return 1;
-  }
-  g_active_edge.store(&edge, std::memory_order_release);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
 
-  std::cerr << "annul_encoder_serve: listening on http://" << opts.host << ":" << edge.bound_port()
-            << " arch=" << cfg.arch_name << " pooling=" << pool_str
-            << " device=" << engine.device_name() << " max_seq=" << engine.max_seq() << "\n";
+  for (const auto& svc : services) {
+    std::cerr << "annul_encoder_serve: listening on http://" << cli.host << ":" << svc->edge->bound_port()
+              << " model=" << svc->cli.model_path << " arch=" << svc->engine.config().arch_name
+              << " pooling=" << kps::keel::encoder::EncoderEngine::pooling_name(
+                                     svc->engine.config().pooling)
+              << " device=" << svc->engine.device_name()
+              << " max_seq=" << svc->engine.max_seq() << "\n";
+  }
 
-  edge.serve_forever();
-  g_active_edge.store(nullptr, std::memory_order_release);
-  engine.shutdown();
-  return 0;
+  const int code = kps::serve::serve_all(services, g_asked_to_stop);
+
+  // A CUDA forward failed: end with exit code 3 so a supervisor restarts.
+  // Nothing is given back first: driver calls to a card that is gone may
+  // never return, and the process's end frees the rest.
+  if (g_device_lost.load(std::memory_order_acquire)) {
+    std::cerr << "annul_encoder_serve: the card is lost, ending with exit code 3\n";
+    std::_Exit(3);
+  }
+
+  g_active_edges.clear();
+  for (auto& svc : services) svc->engine.shutdown();
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  if (have_shared_cubin) shared_rt->unload_module(shared_cubin);
+  if (shared_rt) shared_rt->shutdown();
+#endif
+  return code;
 }
