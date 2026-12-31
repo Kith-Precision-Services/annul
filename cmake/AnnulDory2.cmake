@@ -11,7 +11,8 @@
 #   - annul_dory2_mm_server_test     : Dory 2.0 multimodal HTTP serving tests
 #   - annul_dory2_serve              : Clean-room Catalyst-AQL (AMD /dev/kfd gfx1151/gfx1201),
 #                                      Catalyst-CUDA (libcuda.so.1 via dlopen),
-#                                      Catalyst-ZE (Intel Xe2 bmg-g31 via dlopen), or CPU
+#                                      Catalyst-ZE (Intel Xe2 bmg-g31 via dlopen),
+#                                      Catalyst-Metal (Apple Silicon Metal 3.1 UMA), or CPU
 #                                      Dory 2.0 BF16 + Q8_0 + FITQ2 inference & multimodal HTTP server.
 
 include_guard(GLOBAL)
@@ -53,6 +54,14 @@ function(annul_add_dory2_test test_name src_rel)
   if(ANNUL_BACKEND_CATALYST_ZE)
     target_compile_definitions(${test_name} PRIVATE ANNUL_HAS_CATALYST_ZE=1)
   endif()
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(${test_name} PRIVATE
+      ANNUL_HAS_CATALYST_METAL=1
+      ANNUL_CATALYST_METAL_DEFAULT_DIR="${ANNUL_REPO_ROOT}/keel/src/metal")
+    if(TARGET annul_keel_vellum)
+      target_link_libraries(${test_name} PRIVATE annul_keel_vellum)
+    endif()
+  endif()
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(${test_name})
   endif()
@@ -91,7 +100,11 @@ if(ANNUL_BUILD_DORY2_TESTS AND NOT TARGET annul_dory2_prefix_batch_test
   add_test(NAME annul_dory2_prefix_batch_test COMMAND annul_dory2_prefix_batch_test)
 endif()
 
-if((ANNUL_BACKEND_CATALYST_CUDA OR ANNUL_BACKEND_CATALYST_AQL OR ANNUL_BACKEND_CATALYST_ZE OR ANNUL_BUILD_DORY2_SERVE)
+if(ANNUL_BACKEND_CATALYST_METAL)
+  annul_add_dory2_test(annul_dory2_metal_test "keel/tests/dory2_metal_test.cpp")
+endif()
+
+if((ANNUL_BACKEND_CATALYST_CUDA OR ANNUL_BACKEND_CATALYST_AQL OR ANNUL_BACKEND_CATALYST_ZE OR ANNUL_BACKEND_CATALYST_METAL OR ANNUL_BUILD_DORY2_SERVE)
    AND NOT TARGET annul_dory2_serve
    AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_dory2_serve.cpp")
   add_executable(annul_dory2_serve
@@ -109,13 +122,19 @@ if((ANNUL_BACKEND_CATALYST_CUDA OR ANNUL_BACKEND_CATALYST_AQL OR ANNUL_BACKEND_C
   if(ANNUL_BACKEND_CATALYST_ZE)
     target_compile_definitions(annul_dory2_serve PRIVATE ANNUL_HAS_CATALYST_ZE=1)
   endif()
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_dory2_serve PRIVATE
+      ANNUL_HAS_CATALYST_METAL=1
+      ANNUL_CATALYST_METAL_DEFAULT_DIR="${ANNUL_REPO_ROOT}/keel/src/metal")
+  endif()
   target_link_libraries(annul_dory2_serve PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   if(TARGET annul_serve_vellum_http)
     target_link_libraries(annul_dory2_serve PRIVATE annul_serve_vellum_http)
   endif()
   if(TARGET annul_keel_gemma4)
     target_link_libraries(annul_dory2_serve PRIVATE annul_keel_gemma4)
-  elseif(TARGET annul_keel_vellum)
+  endif()
+  if(TARGET annul_keel_vellum)
     target_link_libraries(annul_dory2_serve PRIVATE annul_keel_vellum)
   endif()
   if(TARGET PCRE2::8BIT)

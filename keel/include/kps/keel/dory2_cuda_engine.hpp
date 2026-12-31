@@ -511,6 +511,48 @@ class Dory2CudaEngine {
     return true;
   }
 
+  // Copies live prefix KV [0 .. src.pos) across all 15 virtual FullAttn layers plus full
+  // GDP recurrent/conv state from src_slot -> dst_slot (GPU-resident D2D, stream-ordered).
+  [[nodiscard]] bool clone_slot_prefix(
+      int32_t src_slot, int32_t dst_slot, std::string& err) {
+    if (!loaded_ ||
+        src_slot < 0 || src_slot >= static_cast<int32_t>(slots_.size()) ||
+        dst_slot < 0 || dst_slot >= static_cast<int32_t>(slots_.size()) ||
+        src_slot == dst_slot) {
+      err = "dory2: invalid src/dst slot index for clone_slot_prefix";
+      return false;
+    }
+    if (!erase_slot_snapshots(dst_slot, err)) return false;
+
+    const auto& src = slots_[src_slot];
+    auto& dst = slots_[dst_slot];
+    const size_t bytes_s = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
+    const size_t bytes_c = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+    if (!rt_.copy_d2d_async(dst.gdp_s.dev_void_ptr(), src.gdp_s.dev_void_ptr(), bytes_s, err) ||
+        !rt_.copy_d2d_async(dst.gdp_conv.dev_void_ptr(), src.gdp_conv.dev_void_ptr(), bytes_c, err)) {
+      return false;
+    }
+    if (src.pos > 0) {
+      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
+      const size_t live_kv_bytes = static_cast<size_t>(src.pos) * 1024u * 2u;
+      for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+        const size_t off = static_cast<size_t>(vattn) * layer_kv_bytes;
+        void* dst_k = reinterpret_cast<void*>(static_cast<uintptr_t>(dst.k_cache.dptr + off));
+        const void* src_k =
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(src.k_cache.dptr + off));
+        void* dst_v = reinterpret_cast<void*>(static_cast<uintptr_t>(dst.v_cache.dptr + off));
+        const void* src_v =
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(src.v_cache.dptr + off));
+        if (!rt_.copy_d2d_async(dst_k, src_k, live_kv_bytes, err) ||
+            !rt_.copy_d2d_async(dst_v, src_v, live_kv_bytes, err)) {
+          return false;
+        }
+      }
+    }
+    dst.pos = src.pos;
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // Primitive 1 & Core Forward: Multimodal Sequence + Optional DoryTelemetry (z4/s3/s4/z3_full/h_final/L37)
   // -------------------------------------------------------------------------

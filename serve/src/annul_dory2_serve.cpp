@@ -12,6 +12,9 @@
 #if defined(ANNUL_HAS_CATALYST_ZE)
 #include "kps/keel/dory2_ze_engine.hpp"
 #endif
+#if defined(ANNUL_HAS_CATALYST_METAL)
+#include "kps/keel/dory2_metal_engine.hpp"
+#endif
 #include "kps/keel/dory2_mm_encoder.hpp"
 #include "kps/keel/dory2_stock_sequence.hpp"
 #include "kps/serve/dory2_mm_server.hpp"
@@ -45,6 +48,7 @@ enum class RequestedDevice : uint8_t {
   Cuda = 2,
   Ze = 3,
   Cpu = 4,
+  Metal = 5,
 };
 
 std::atomic<kps::serve::HttpEdge*> g_active_edge{nullptr};
@@ -155,7 +159,7 @@ void print_usage(const char* argv0) {
   std::cerr
       << "Usage: " << argv0 << " (--model <dir> | --gguf <file> | --weights-f32-dir <dir>) [options]\n"
       << "Backend & Model Options:\n"
-      << "  --device <aql|cuda|ze|cpu|auto> Execution backend (default: auto)\n"
+      << "  --device <aql|cuda|ze|metal|cpu|auto> Execution backend (default: auto)\n"
       << "  --model <dir>                   BF16 safetensors directory (config.json + tokenizer.json)\n"
       << "  --gguf <path>                   Native FTQ2 (incl. T5p5) / Q8_0 / Q6_K / BF16 GGUF model\n"
       << "  --tokenizer <path>              Explicit HF tokenizer.json path\n"
@@ -165,6 +169,7 @@ void print_usage(const char* argv0) {
       << "  --hsaco <path>                  Compiled gfx1151/gfx1201 .hsaco module (Catalyst-AQL)\n"
       << "  --cubin <path>                  Compiled sm_80 .cubin module (Catalyst-CUDA)\n"
       << "  --zebin <path>                  Compiled bmg-g31 .zebin module (Catalyst-ZE)\n"
+      << "  --metal-src <path>              Path to metal_dory2.metal or .metallib (Catalyst-Metal)\n"
       << "  --ze-pci-bdf <bdf>              Explicit Intel GPU PCI-BDF selector (Catalyst-ZE)\n"
       << "  --loops, --loop-passes <1..4>   ELR recurrent loop budget (default: 4)\n"
       << "  --max-vram-mib <N>              Hard VRAM/UMA ceiling in MiB (default: backend-specific)\n"
@@ -268,8 +273,9 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       else if (lv == "aql") opts.device = RequestedDevice::Aql;
       else if (lv == "cuda") opts.device = RequestedDevice::Cuda;
       else if (lv == "ze") opts.device = RequestedDevice::Ze;
+      else if (lv == "metal") opts.device = RequestedDevice::Metal;
       else if (lv == "cpu") opts.device = RequestedDevice::Cpu;
-      else { err = "invalid --device (expected aql|cuda|ze|cpu|auto)"; return false; }
+      else { err = "invalid --device (expected aql|cuda|ze|metal|cpu|auto)"; return false; }
     } else if (a == "--model") opts.srv.eng.model_dir = std::string(need());
     else if (a == "--gguf") opts.srv.eng.gguf_path = std::string(need());
     else if (a == "--tokenizer") opts.srv.tokenizer_path = std::string(need());
@@ -279,6 +285,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     else if (a == "--hsaco") opts.srv.eng.hsaco_path = std::string(need());
     else if (a == "--cubin") opts.srv.eng.cubin_path = std::string(need());
     else if (a == "--zebin") opts.srv.eng.zebin_path = std::string(need());
+    else if (a == "--metal-src") opts.srv.eng.metal_src_path = std::string(need());
     else if (a == "--ze-pci-bdf") opts.srv.eng.pci_bdf = std::string(need());
     else if (a == "--loops" || a == "--loop-passes") {
       if (!parse_i32(need(), opts.srv.eng.default_loops) ||
@@ -601,11 +608,14 @@ int32_t compute_auto_max_chunk(const CliOptions& opts) noexcept {
   if (opts.user_set_chunk || opts.srv.eng.num_slots < 8) {
     return opts.srv.eng.max_chunk;
   }
-  const int32_t desired = std::max<int32_t>(opts.srv.eng.max_chunk, 2048);
+  const int32_t desired = std::max<int32_t>(
+      opts.srv.eng.max_chunk,
+      (opts.srv.eng.max_vram_mib == 0u && opts.srv.eng.num_slots >= 16) ? 4096 : 2048);
   const double weights_est_mib = opts.srv.eng.gguf_path.empty() ? 5200.0 : 3200.0;
   const double per_slot_mib = 50.0 + (static_cast<double>(opts.srv.eng.max_ctx) * 0.06);
   const double base_mib = weights_est_mib + static_cast<double>(opts.srv.eng.num_slots) * per_slot_mib;
   const double cap_mib = static_cast<double>(opts.srv.eng.max_vram_mib);
+  if (cap_mib <= 0.0) return desired;
   const double headroom_mib = std::max(0.0, cap_mib - base_mib);
   const int32_t safe_chunk = static_cast<int32_t>((headroom_mib * 1024.0) / 384.0);
   if (safe_chunk <= opts.srv.eng.max_chunk) return opts.srv.eng.max_chunk;
@@ -625,6 +635,11 @@ int run_with_engine(CliOptions opts) {
 #if defined(ANNUL_HAS_CATALYST_ZE)
     else if constexpr (std::is_same_v<Engine, kps::keel::dory2::Dory2ZeEngine>) {
       opts.srv.eng.max_vram_mib = 5120u;
+    }
+#endif
+#if defined(ANNUL_HAS_CATALYST_METAL)
+    else if constexpr (std::is_same_v<Engine, kps::keel::dory2::Dory2MetalEngine>) {
+      opts.srv.eng.max_vram_mib = 0u;  // Auto-detect Apple Silicon recommendedMaxWorkingSetSize
     }
 #endif
   }
@@ -845,7 +860,7 @@ int run_with_engine(CliOptions opts) {
                     opts.dump_logits_path.c_str(), toks.size(), opts.srv.eng.default_loops);
       }
     } else {
-      std::cerr << "annul_dory2_serve: --dump-logits is supported on GPU backends (aql/cuda/ze)\n";
+      std::cerr << "annul_dory2_serve: --dump-logits is supported on GPU backends (aql/cuda/ze/metal)\n";
       mm_probe.shutdown();
       engine.shutdown();
       return 2;
@@ -872,7 +887,7 @@ int run_with_engine(CliOptions opts) {
           rep.loops, rep.n_tokens, rep.mean_kld, rep.max_kld, rep.top1_match_pct,
           rep.ref_ppl, rep.test_ppl, rep.delta_ppl);
     } else {
-      std::cerr << "annul_dory2_serve: --eval-kld is supported on GPU backends (aql/cuda/ze)\n";
+      std::cerr << "annul_dory2_serve: --eval-kld is supported on GPU backends (aql/cuda/ze/metal)\n";
       mm_probe.shutdown();
       engine.shutdown();
       return 2;
@@ -918,7 +933,7 @@ int run_with_engine(CliOptions opts) {
           opts.collect_hessians_dir.c_str(), seqs.size(), opts.srv.eng.default_loops,
           opts.hessian_linear_depth_weighting ? "linear" : "uniform", hsec);
     } else {
-      std::cerr << "annul_dory2_serve: --collect-hessians is supported on GPU backends (aql/cuda/ze)\n";
+      std::cerr << "annul_dory2_serve: --collect-hessians is supported on GPU backends (aql/cuda/ze/metal)\n";
       mm_probe.shutdown();
       engine.shutdown();
       return 2;
@@ -1317,19 +1332,30 @@ int main(int argc, char** argv) {
 #else
   constexpr bool kHasZe = false;
 #endif
+#if defined(ANNUL_HAS_CATALYST_METAL)
+  constexpr bool kHasMetal = true;
+#else
+  constexpr bool kHasMetal = false;
+#endif
 
   RequestedDevice resolved = opts.device;
   if (resolved == RequestedDevice::Auto) {
-    if (kHasZe && !kHasAql && !kHasCuda) {
+    if (kHasMetal && !kHasAql && !kHasCuda && !kHasZe) {
+      resolved = RequestedDevice::Metal;
+    } else if (kHasZe && !kHasAql && !kHasCuda) {
       resolved = RequestedDevice::Ze;
     } else if (kHasAql && !kHasCuda && !kHasZe) {
       resolved = RequestedDevice::Aql;
     } else if (kHasCuda && !kHasAql && !kHasZe) {
       resolved = RequestedDevice::Cuda;
+    } else if (kHasMetal && !opts.srv.eng.metal_src_path.empty()) {
+      resolved = RequestedDevice::Metal;
     } else if (kHasZe && !opts.srv.eng.zebin_path.empty()) {
       resolved = RequestedDevice::Ze;
     } else if (kHasCuda && !opts.srv.eng.cubin_path.empty() && opts.srv.eng.hsaco_path.empty()) {
       resolved = RequestedDevice::Cuda;
+    } else if (kHasMetal) {
+      resolved = RequestedDevice::Metal;
     } else if (kHasAql) {
       resolved = RequestedDevice::Aql;
     } else if (kHasCuda) {
@@ -1360,6 +1386,14 @@ int main(int argc, char** argv) {
     return run_with_engine<kps::keel::dory2::Dory2ZeEngine>(opts);
 #else
     std::cerr << "annul_dory2_serve: --device ze requested, but ANNUL_HAS_CATALYST_ZE is disabled\n";
+    return 2;
+#endif
+  }
+  if (resolved == RequestedDevice::Metal) {
+#if defined(ANNUL_HAS_CATALYST_METAL)
+    return run_with_engine<kps::keel::dory2::Dory2MetalEngine>(opts);
+#else
+    std::cerr << "annul_dory2_serve: --device metal requested, but ANNUL_HAS_CATALYST_METAL is disabled\n";
     return 2;
 #endif
   }

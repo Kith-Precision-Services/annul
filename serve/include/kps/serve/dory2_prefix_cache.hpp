@@ -23,6 +23,16 @@
 
 namespace kps::serve::dory2 {
 
+[[nodiscard]] inline uint64_t hash_scope_ns(std::string_view ns) noexcept {
+  if (ns.empty()) return 0ull;
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : ns) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1ull;
+}
+
 struct PrefixCacheConfig {
   int32_t num_slots = 1;
   size_t min_prefix_tokens = 16;
@@ -45,6 +55,8 @@ struct PrefixCacheStats {
 struct PromptPlanInput {
   std::span<const int32_t> prompt_ids{};
   bool allow_prefix_reuse = true;
+  uint64_t scope_id = 0;
+  uint64_t scope_ns = 0;
 };
 
 struct SlotAcquirePlan {
@@ -89,9 +101,11 @@ class Dory2SlotPrefixCache {
   [[nodiscard]] SlotAcquirePlan acquire_for_prompt(
       std::span<const int32_t> prompt_ids,
       bool allow_prefix_reuse,
-      bool supports_snapshots) {
+      bool supports_snapshots,
+      uint64_t scope_id = 0,
+      uint64_t scope_ns = 0) {
     std::lock_guard<std::mutex> lk(mu_);
-    PromptPlanInput single{prompt_ids, allow_prefix_reuse};
+    PromptPlanInput single{prompt_ids, allow_prefix_reuse, scope_id, scope_ns};
     auto plans = plan_batch_locked(std::span<const PromptPlanInput>(&single, 1u), supports_snapshots);
     return plans.empty() ? SlotAcquirePlan{} : std::move(plans[0]);
   }
@@ -110,7 +124,10 @@ class Dory2SlotPrefixCache {
   void on_slot_reset(int32_t slot) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
-    slots_[static_cast<size_t>(slot)].tokens.clear();
+    auto& st = slots_[static_cast<size_t>(slot)];
+    st.tokens.clear();
+    st.scope_id = 0;
+    st.scope_ns = 0;
     clear_slot_snapshots_locked(slot, /*clear_reserved=*/false);
   }
 
@@ -126,6 +143,8 @@ class Dory2SlotPrefixCache {
         e.in_use = false;
         e.slot = -1;
         e.pos = 0;
+        e.scope_id = 0;
+        e.scope_ns = 0;
         e.last_used_tick = 0;
       }
     }
@@ -135,11 +154,15 @@ class Dory2SlotPrefixCache {
       int32_t slot,
       std::string_view snapshot_id,
       size_t pos,
-      std::span<const int32_t> prefix_tokens) {
+      std::span<const int32_t> prefix_tokens,
+      uint64_t scope_id = 0,
+      uint64_t scope_ns = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
+    st.scope_id = scope_id;
+    st.scope_ns = scope_ns;
     for (auto& e : snap_pool_) {
       if (e.id == snapshot_id) {
         e.in_use = true;
@@ -147,6 +170,8 @@ class Dory2SlotPrefixCache {
         e.reserved_slot = -1;
         e.slot = slot;
         e.pos = pos;
+        e.scope_id = scope_id;
+        e.scope_ns = scope_ns;
         e.last_used_tick = ++tick_;
         return;
       }
@@ -164,11 +189,17 @@ class Dory2SlotPrefixCache {
     }
   }
 
-  void on_slot_committed(int32_t slot, std::span<const int32_t> full_tokens) {
+  void on_slot_committed(
+      int32_t slot,
+      std::span<const int32_t> full_tokens,
+      uint64_t scope_id = 0,
+      uint64_t scope_ns = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.assign(full_tokens.begin(), full_tokens.end());
+    st.scope_id = scope_id;
+    st.scope_ns = scope_ns;
     for (auto& e : snap_pool_) {
       if (e.reserved && e.reserved_slot == slot) {
         e.reserved = false;
@@ -182,7 +213,10 @@ class Dory2SlotPrefixCache {
   void invalidate_slot(int32_t slot) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
-    slots_[static_cast<size_t>(slot)].tokens.clear();
+    auto& st = slots_[static_cast<size_t>(slot)];
+    st.tokens.clear();
+    st.scope_id = 0;
+    st.scope_ns = 0;
     clear_slot_snapshots_locked(slot, /*clear_reserved=*/true);
   }
 
@@ -238,6 +272,8 @@ class Dory2SlotPrefixCache {
  private:
   struct SlotState {
     std::vector<int32_t> tokens;
+    uint64_t scope_id = 0;
+    uint64_t scope_ns = 0;
     bool busy = false;
     uint64_t last_used_tick = 0;
   };
@@ -249,7 +285,15 @@ class Dory2SlotPrefixCache {
     int32_t reserved_slot = -1;
     int32_t slot = -1;
     size_t pos = 0;
+    uint64_t scope_id = 0;
+    uint64_t scope_ns = 0;
     uint64_t last_used_tick = 0;
+  };
+
+  struct RecentPromptEntry {
+    std::vector<int32_t> tokens;
+    uint64_t scope_id = 0;
+    uint64_t scope_ns = 0;
   };
 
   struct MatchCandidate {
@@ -270,6 +314,8 @@ class Dory2SlotPrefixCache {
         e.in_use = false;
         e.slot = -1;
         e.pos = 0;
+        e.scope_id = 0;
+        e.scope_ns = 0;
         e.last_used_tick = 0;
       }
       if (clear_reserved && e.reserved && e.reserved_slot == slot) {
@@ -280,7 +326,10 @@ class Dory2SlotPrefixCache {
   }
 
   [[nodiscard]] MatchCandidate find_best_match_locked(
-      std::span<const int32_t> prompt_ids, bool supports_snapshots) const {
+      std::span<const int32_t> prompt_ids,
+      bool supports_snapshots,
+      uint64_t scope_id,
+      uint64_t scope_ns) const {
     MatchCandidate best{};
     if (!cfg_.enabled || cfg_.min_prefix_tokens == 0 || prompt_ids.size() < 2u) {
       return best;
@@ -290,6 +339,7 @@ class Dory2SlotPrefixCache {
     for (size_t s = 0; s < slots_.size(); ++s) {
       const auto& sl = slots_[s];
       if (sl.busy || sl.tokens.empty()) continue;
+      if (sl.scope_id != scope_id || sl.scope_ns != scope_ns) continue;
       if (cfg_.is_slot_pinned && cfg_.is_slot_pinned(static_cast<int32_t>(s))) continue;
 
       const size_t common = longest_common_prefix(sl.tokens, prompt_ids);
@@ -312,6 +362,7 @@ class Dory2SlotPrefixCache {
         for (size_t j = 0; j < snap_pool_.size(); ++j) {
           const auto& e = snap_pool_[j];
           if (!e.in_use || e.reserved || e.slot != static_cast<int32_t>(s)) continue;
+          if (e.scope_id != scope_id || e.scope_ns != scope_ns) continue;
           if (e.pos < cfg_.min_prefix_tokens || e.pos > common ||
               e.pos > max_usable || e.pos > sl.tokens.size()) {
             continue;
@@ -354,6 +405,8 @@ class Dory2SlotPrefixCache {
 
   [[nodiscard]] size_t find_shared_prefix_boundary_locked(
       std::span<const int32_t> prompt_ids,
+      uint64_t scope_id,
+      uint64_t scope_ns,
       std::span<const PromptPlanInput> batch_items,
       size_t self_idx) const noexcept {
     if (prompt_ids.size() <= cfg_.min_prefix_tokens || prompt_ids.size() < 2u) return 0;
@@ -361,7 +414,8 @@ class Dory2SlotPrefixCache {
     size_t best_l = 0;
 
     for (const auto& prev : recent_prompts_) {
-      const size_t c = longest_common_prefix(prompt_ids, prev);
+      if (prev.scope_id != scope_id || prev.scope_ns != scope_ns) continue;
+      const size_t c = longest_common_prefix(prompt_ids, prev.tokens);
       const size_t usable = std::min(c, max_usable);
       if (usable >= cfg_.min_prefix_tokens && usable > best_l) {
         best_l = usable;
@@ -369,6 +423,8 @@ class Dory2SlotPrefixCache {
     }
     for (size_t j = 0; j < batch_items.size(); ++j) {
       if (j == self_idx) continue;
+      if (!batch_items[j].allow_prefix_reuse) continue;
+      if (batch_items[j].scope_id != scope_id || batch_items[j].scope_ns != scope_ns) continue;
       const size_t c = longest_common_prefix(prompt_ids, batch_items[j].prompt_ids);
       const size_t usable = std::min(c, max_usable);
       if (usable >= cfg_.min_prefix_tokens && usable > best_l) {
@@ -397,6 +453,8 @@ class Dory2SlotPrefixCache {
           snap_pool_[j].in_use = false;
           snap_pool_[j].slot = -1;
           snap_pool_[j].pos = 0;
+          snap_pool_[j].scope_id = 0;
+          snap_pool_[j].scope_ns = 0;
           snap_pool_[j].reserved = true;
           snap_pool_[j].reserved_slot = target_slot;
           return j;
@@ -424,25 +482,33 @@ class Dory2SlotPrefixCache {
       snap_pool_[victim].in_use = false;
       snap_pool_[victim].slot = -1;
       snap_pool_[victim].pos = 0;
+      snap_pool_[victim].scope_id = 0;
+      snap_pool_[victim].scope_ns = 0;
       snap_pool_[victim].reserved = true;
       snap_pool_[victim].reserved_slot = target_slot;
     }
     return victim;
   }
 
-  void record_recent_prompt_locked(std::span<const int32_t> prompt_ids) {
+  void record_recent_prompt_locked(
+      std::span<const int32_t> prompt_ids, uint64_t scope_id, uint64_t scope_ns) {
     if (!cfg_.enabled || cfg_.max_recent_prompts == 0 ||
         prompt_ids.size() < cfg_.min_prefix_tokens) {
       return;
     }
     const size_t cap = std::min(prompt_ids.size(), cfg_.max_recent_prompt_tokens);
     std::vector<int32_t> copy(prompt_ids.begin(), prompt_ids.begin() + static_cast<std::ptrdiff_t>(cap));
-    // Avoid duplicating the exact most-recent entry.
-    if (!recent_prompts_.empty() && recent_prompts_.back() == copy) return;
+    // Avoid duplicating the exact most-recent entry within the same scope.
+    if (!recent_prompts_.empty() &&
+        recent_prompts_.back().scope_id == scope_id &&
+        recent_prompts_.back().scope_ns == scope_ns &&
+        recent_prompts_.back().tokens == copy) {
+      return;
+    }
     if (recent_prompts_.size() >= cfg_.max_recent_prompts) {
       recent_prompts_.pop_front();
     }
-    recent_prompts_.push_back(std::move(copy));
+    recent_prompts_.push_back(RecentPromptEntry{std::move(copy), scope_id, scope_ns});
   }
 
   [[nodiscard]] std::vector<SlotAcquirePlan> plan_batch_locked(
@@ -459,7 +525,8 @@ class Dory2SlotPrefixCache {
         MatchCandidate best_cand{};
         for (size_t i = 0; i < n; ++i) {
           if (assigned[i] || !items[i].allow_prefix_reuse) continue;
-          const auto cand = find_best_match_locked(items[i].prompt_ids, supports_snapshots);
+          const auto cand = find_best_match_locked(
+              items[i].prompt_ids, supports_snapshots, items[i].scope_id, items[i].scope_ns);
           if (cand.slot < 0) continue;
           const bool better =
               (cand.matched_len > best_cand.matched_len) ||
@@ -520,7 +587,8 @@ class Dory2SlotPrefixCache {
       for (size_t i = 0; i < n; ++i) {
         auto& p = plans[i];
         if (!p.acquired || !items[i].allow_prefix_reuse) continue;
-        const size_t shared_l = find_shared_prefix_boundary_locked(items[i].prompt_ids, items, i);
+        const size_t shared_l = find_shared_prefix_boundary_locked(
+            items[i].prompt_ids, items[i].scope_id, items[i].scope_ns, items, i);
         if (shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) continue;
 
         const size_t snap_idx = reserve_snapshot_entry_locked(p.slot, p.needs_reset);
@@ -535,7 +603,7 @@ class Dory2SlotPrefixCache {
     // Pass 4: Record acquired prompts into bounded recent prompt history.
     for (size_t i = 0; i < n; ++i) {
       if (plans[i].acquired && items[i].allow_prefix_reuse) {
-        record_recent_prompt_locked(items[i].prompt_ids);
+        record_recent_prompt_locked(items[i].prompt_ids, items[i].scope_id, items[i].scope_ns);
       }
     }
 
@@ -546,7 +614,7 @@ class Dory2SlotPrefixCache {
   mutable std::mutex mu_;
   std::vector<SlotState> slots_;
   std::vector<SnapshotEntry> snap_pool_;
-  std::deque<std::vector<int32_t>> recent_prompts_;
+  std::deque<RecentPromptEntry> recent_prompts_;
   uint64_t tick_ = 0;
   uint64_t prefix_hits_ = 0;
   uint64_t prefix_misses_ = 0;
