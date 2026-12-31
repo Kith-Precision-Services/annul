@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 KPS / Annul Contributors
+//
+// Biweave v0.2.0 Dory2ForCausalLM (Tetractys v4) Multimodal Wiring Test:
+//   1. Architecture contract (H=3072, rms_norm_eps=1e-5, vocab=131072, NoPE) + exact n_mm == 0
+//      zero-diff invariance across single- and multi-chunk prefill staging.
+//   2. Fail-closed validation for duplicate/overlapping, negative, and out-of-bounds row indices.
+//   3. Real Qwen4-35B-A3B ViT trunk (793 MiB) + real Qwen3-ASR-1.7B AuT trunk (605.59 MiB) +
+//      synthetic H=3072 BF16 vision_proj & audio_proj end-to-end encode + disjoint multi-chunk
+//      scatter into [T, 3072] (finite values, calibrated RMS, untouched text rows, NoPE timeline).
+
+#include "kps/keel/biweave_media_ingest.hpp"
+#include "kps/keel/dory2_arch.hpp"
+#include "kps/keel/dory2_biweave_adapter.hpp"
+#include "kps/keel/dory2_cuda_engine.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace ba = kps::keel::biweave_audio;
+namespace bv = kps::keel::biweave_vision;
+namespace d2 = kps::keel::dory2;
+
+void write_le64(std::ofstream& os, uint64_t v) {
+  uint8_t b[8];
+  for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFu);
+  os.write(reinterpret_cast<const char*>(b), 8);
+}
+
+uint16_t f32_to_bf16_rn(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, 4u);
+  const uint32_t exp = bits & 0x7f800000u;
+  if (exp == 0x7f800000u) {
+    if ((bits & 0x007fffffu) != 0u) return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+    return static_cast<uint16_t>(bits >> 16);
+  }
+  const uint32_t lsb = (bits >> 16) & 1u;
+  bits += 0x7fffu + lsb;
+  return static_cast<uint16_t>(bits >> 16);
+}
+
+double row_rms(const float* p, int32_t d) {
+  double ss = 0.0;
+  for (int32_t i = 0; i < d; ++i) ss += static_cast<double>(p[i]) * static_cast<double>(p[i]);
+  return std::sqrt(ss / static_cast<double>(d));
+}
+
+void write_bf16_projector_safetensors(
+    const std::filesystem::path& path,
+    const char* prefix,
+    int32_t in_dim,
+    int32_t out_dim,
+    const float* opt_gamma_val) {
+  const size_t n1 = static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim);
+  const size_t n2 = static_cast<size_t>(out_dim) * static_cast<size_t>(out_dim);
+  const size_t nb = static_cast<size_t>(out_dim);
+
+  std::vector<uint16_t> w1(n1);
+  std::vector<uint16_t> b1(nb);
+  std::vector<uint16_t> w2(n2);
+  std::vector<uint16_t> b2(nb);
+  std::vector<uint16_t> gamma;
+
+  for (int32_t r = 0; r < out_dim; ++r) {
+    b1[static_cast<size_t>(r)] = f32_to_bf16_rn(0.02f * std::sin(static_cast<float>(r + 1) * 0.13f));
+    b2[static_cast<size_t>(r)] = f32_to_bf16_rn(-0.01f * std::cos(static_cast<float>(r + 1) * 0.17f));
+    uint16_t* row1 = w1.data() + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+    for (int32_t c = 0; c < in_dim; ++c) {
+      uint32_t h = static_cast<uint32_t>(r * 1315423911u) ^ static_cast<uint32_t>(c * 2654435761u);
+      h ^= h >> 16;
+      h *= 0x7feb352du;
+      h ^= h >> 15;
+      const float v = (static_cast<float>(static_cast<int32_t>(h & 0xFFFFu) - 32768) / 32768.0f) * 0.10f;
+      row1[c] = f32_to_bf16_rn(v);
+    }
+    uint16_t* row2 = w2.data() + static_cast<size_t>(r) * static_cast<size_t>(out_dim);
+    for (int32_t c = 0; c < out_dim; ++c) {
+      uint32_t h = static_cast<uint32_t>(r * 2246822519u) ^ static_cast<uint32_t>(c * 3266489917u);
+      h ^= h >> 16;
+      h *= 0x846ca68bu;
+      h ^= h >> 15;
+      const float v = (static_cast<float>(static_cast<int32_t>(h & 0xFFFFu) - 32768) / 32768.0f) * 0.05f;
+      row2[c] = f32_to_bf16_rn(v);
+    }
+  }
+  if (opt_gamma_val != nullptr) {
+    gamma.assign(nb, f32_to_bf16_rn(*opt_gamma_val));
+  }
+
+  size_t off = 0;
+  auto add_entry = [&](const std::string& name, const std::string& shape, size_t nbytes, bool comma) {
+    std::string s = comma ? "," : "";
+    s += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":" + shape +
+         ",\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+    off += nbytes;
+    return s;
+  };
+  const std::string p(prefix);
+  std::string hdr = "{";
+  hdr += add_entry(p + ".fc1.weight",
+                   "[" + std::to_string(out_dim) + "," + std::to_string(in_dim) + "]", n1 * 2u, false);
+  hdr += add_entry(p + ".fc1.bias", "[" + std::to_string(out_dim) + "]", nb * 2u, true);
+  hdr += add_entry(p + ".fc2.weight",
+                   "[" + std::to_string(out_dim) + "," + std::to_string(out_dim) + "]", n2 * 2u, true);
+  hdr += add_entry(p + ".fc2.bias", "[" + std::to_string(out_dim) + "]", nb * 2u, true);
+  if (opt_gamma_val != nullptr) {
+    hdr += add_entry(p + ".norm.gamma", "[" + std::to_string(out_dim) + "]", nb * 2u, true);
+  }
+  hdr += "}";
+  while (hdr.size() % 8u != 0u) hdr.push_back(' ');
+
+  std::ofstream os(path, std::ios::binary | std::ios::trunc);
+  assert(os.good());
+  write_le64(os, static_cast<uint64_t>(hdr.size()));
+  os.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+  os.write(reinterpret_cast<const char*>(w1.data()), static_cast<std::streamsize>(n1 * 2u));
+  os.write(reinterpret_cast<const char*>(b1.data()), static_cast<std::streamsize>(nb * 2u));
+  os.write(reinterpret_cast<const char*>(w2.data()), static_cast<std::streamsize>(n2 * 2u));
+  os.write(reinterpret_cast<const char*>(b2.data()), static_cast<std::streamsize>(nb * 2u));
+  if (opt_gamma_val != nullptr) {
+    os.write(reinterpret_cast<const char*>(gamma.data()), static_cast<std::streamsize>(nb * 2u));
+  }
+  os.flush();
+  assert(os.good());
+}
+
+std::filesystem::path find_local_weight_file(const char* env_var, const char* rel_under_home) {
+  if (const char* env_p = std::getenv(env_var); env_p && env_p[0]) {
+    std::filesystem::path p(env_p);
+    if (std::filesystem::is_regular_file(p)) return p;
+  }
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    std::filesystem::path p = std::filesystem::path(home) / rel_under_home;
+    if (std::filesystem::is_regular_file(p)) return p;
+  }
+  return {};
+}
+
+kps::keel::gemma4::ImageBuffer make_rgb_image(uint32_t w, uint32_t h) {
+  kps::keel::gemma4::ImageBuffer img;
+  img.width = w;
+  img.height = h;
+  img.rgb_f32.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+      img.rgb_f32[o + 0] = static_cast<float>((x * 9u + y * 5u) & 0xFFu) / 255.0f;
+      img.rgb_f32[o + 1] = static_cast<float>((x * 3u ^ y * 13u) & 0xFFu) / 255.0f;
+      img.rgb_f32[o + 2] = static_cast<float>((64u + ((x + 2u * y) % 191u)) & 0xFFu) / 255.0f;
+    }
+  }
+  return img;
+}
+
+void test_dory2_zero_diff_invariance_and_bounds() {
+  const d2::Config cfg{};
+  assert(cfg.hidden_size == 3072);
+  assert(std::fabs(cfg.rms_norm_eps - 1e-5) < 1e-12);
+  assert(cfg.vocab_size == 131072);
+
+  const auto vcfg = bv::BiweaveQwen4VisionConfig::ForDory2();
+  const auto acfg = ba::BiweaveQwen3AudioConfig::ForDory2();
+  const auto pol = bv::BiweaveIngestPolicy::ForDory2();
+  assert(vcfg.text_hidden_size == 3072 && std::fabs(vcfg.adapter_norm_eps - 1e-5f) < 1e-8f);
+  assert(acfg.text_hidden_size == 3072 && std::fabs(acfg.adapter_norm_eps - 1e-5f) < 1e-8f);
+  assert(pol.boi_token == "<|boi|>" && pol.boa_token == "<|boa|>");
+
+  // Verify Dory2CudaEngine compiles & satisfies zero-diff contract on host.
+  d2::Dory2CudaEngine cuda_eng;
+  assert(!cuda_eng.has_vision() && !cuda_eng.has_audio());
+  std::string err;
+  assert(cuda_eng.set_pending_multimodal_scatter({}, {}, {}, {}, err));
+  cuda_eng.clear_pending_multimodal_scatter();
+
+  // Exact n_mm == 0 bit-for-bit invariance across multi-chunk prefill.
+  d2::Dory2BiweaveMultimodal mm;
+  assert(!mm.has_vision() && !mm.has_audio() && !mm.has_pending_scatter());
+  const int32_t T = 23;
+  const int32_t D = cfg.hidden_size;
+  std::vector<float> seq_orig(static_cast<size_t>(T) * static_cast<size_t>(D));
+  for (size_t i = 0; i < seq_orig.size(); ++i) {
+    seq_orig[i] = static_cast<float>(static_cast<int32_t>(i % 97u) - 48) * 0.01f;
+  }
+  std::vector<float> seq = seq_orig;
+  assert(mm.set_pending_multimodal_scatter({}, {}, {}, {}, D, err));
+  assert(!mm.has_pending_scatter());
+  for (int32_t off = 0; off < T; off += 5) {
+    const int32_t chunk = std::min(5, T - off);
+    assert(mm.apply_chunk_scatter(
+        seq.data() + static_cast<size_t>(off) * static_cast<size_t>(D), off, chunk, T, D, err));
+  }
+  assert(seq == seq_orig);
+
+  // Fail-closed checks: overlap, duplicate, negative, out-of-bounds.
+  const std::vector<float> two_rows(static_cast<size_t>(2 * D), 0.5f);
+  const std::vector<float> one_row(static_cast<size_t>(D), -0.5f);
+  const std::array<int32_t, 2> r_37 = {3, 7};
+  const std::array<int32_t, 1> r_7 = {7};
+  const std::array<int32_t, 2> r_dup = {4, 4};
+  const std::array<int32_t, 1> r_neg = {-1};
+  const std::array<int32_t, 1> r_oob = {T};
+  assert(!mm.set_pending_multimodal_scatter(two_rows, r_37, one_row, r_7, D, err));
+  assert(!mm.set_pending_multimodal_scatter(two_rows, r_dup, {}, {}, D, err));
+  assert(!mm.set_pending_multimodal_scatter(one_row, r_neg, {}, {}, D, err));
+  assert(!mm.set_pending_multimodal_scatter(one_row, {}, {}, {}, D, err));
+
+  // Out-of-bounds row index rejected at scatter time.
+  assert(mm.set_pending_multimodal_scatter(one_row, r_oob, {}, {}, D, err));
+  assert(!mm.scatter_into_sequence(seq, T, D, err));
+  assert(!mm.has_pending_scatter());  // ScopedScatterClear cleaned up on failure too!
+  assert(seq == seq_orig);
+
+  std::cout << "[PASS] Dory2ForCausalLM (H=3072, NoPE) n_mm==0 exact invariance & fail-closed bounds\n";
+}
+
+void test_dory2_real_trunks_vision_plus_audio_scatter() {
+  const auto vis_trunk = find_local_weight_file(
+      "BIWEAVE_QWEN4_VISION_TRUNK_PATH",
+      "biweave/weights/qwen4-vision/biweave_qwen4_vision_trunk.safetensors");
+  const auto aud_trunk = find_local_weight_file(
+      "BIWEAVE_QWEN3_AUDIO_TRUNK_PATH",
+      "biweave/weights/qwen3-audio/biweave_qwen3_audio_trunk.safetensors");
+  if (vis_trunk.empty() || aud_trunk.empty()) {
+    std::cout << "[SKIP] Dory2 real Qwen4 ViT + Qwen3-ASR AuT end-to-end test (weights not present)\n";
+    return;
+  }
+
+  const int32_t D = 3072;
+  const float gamma = d2::kDory2EmbedRmsGammaInit;  // 0.020f (measured core vocab token RMS: mean=0.019915, p50=0.020216)
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto p_vis_proj = tmp_dir / "biweave_dory2_test_vis_proj_3072_bf16.safetensors";
+  const auto p_aud_proj = tmp_dir / "biweave_dory2_test_aud_proj_3072_bf16.safetensors";
+  write_bf16_projector_safetensors(p_vis_proj, "vision_proj", 4608, D, &gamma);
+  write_bf16_projector_safetensors(p_aud_proj, "audio_proj", 1024, D, &gamma);
+
+  d2::Dory2BiweaveMultimodal mm;
+  std::string err;
+  const bool vis_loaded = mm.load_biweave_vision_model(vis_trunk, p_vis_proj, 1024, D, err);
+  if (!vis_loaded) std::cerr << "Dory2 load_biweave_vision_model failed: " << err << "\n";
+  assert(vis_loaded && mm.has_vision() && mm.has_biweave_vision());
+
+  const bool aud_loaded = mm.load_biweave_audio_model(aud_trunk, p_aud_proj, D, err);
+  if (!aud_loaded) std::cerr << "Dory2 load_biweave_audio_model failed: " << err << "\n";
+  assert(aud_loaded && mm.has_audio() && mm.has_biweave_audio());
+
+  // 1. Encode 64x64 image -> 16 patches -> 4 merged vision tokens [4, 3072].
+  const auto vcfg = bv::BiweaveQwen4VisionConfig::ForDory2();
+  const auto clip = bv::preprocess_biweave_image(make_rgb_image(64, 64), vcfg, /*max_px=*/4096, /*min_px=*/4096);
+  assert(clip.num_merged_tokens == 4);
+  std::vector<bv::PreprocessedBiweaveClip> clips = {clip};
+  std::vector<float> vis_emb;
+  double vis_ms = 0.0;
+  assert(mm.encode_biweave_clips(clips, vis_emb, vis_ms, err));
+  assert(vis_emb.size() == 4u * static_cast<size_t>(D));
+  double vis_rms_avg = 0.0;
+  for (int32_t t = 0; t < 4; ++t) {
+    for (int32_t c = 0; c < D; ++c) assert(std::isfinite(vis_emb[static_cast<size_t>(t * D + c)]));
+    const double r = row_rms(vis_emb.data() + static_cast<size_t>(t * D), D);
+    assert(std::fabs(r - static_cast<double>(gamma)) < 5e-4);
+    vis_rms_avg += r;
+  }
+  vis_rms_avg /= 4.0;
+
+  // 2. Encode 1.0s 16 kHz PCM -> 13 audio tokens [13, 3072].
+  std::vector<float> pcm(16000, 0.0f);
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const double t = static_cast<double>(i) / 16000.0;
+    pcm[i] = static_cast<float>(
+        0.25 * std::sin(2.0 * 3.141592653589793 * 330.0 * t) +
+        0.12 * std::sin(2.0 * 3.141592653589793 * 1100.0 * t));
+  }
+  std::vector<float> aud_emb;
+  int32_t n_aud = 0;
+  double aud_ms = 0.0;
+  assert(mm.encode_biweave_audio(pcm, aud_emb, n_aud, aud_ms, err));
+  assert(n_aud == 13);
+  assert(aud_emb.size() == 13u * static_cast<size_t>(D));
+  double aud_rms_avg = 0.0;
+  for (int32_t t = 0; t < n_aud; ++t) {
+    for (int32_t c = 0; c < D; ++c) assert(std::isfinite(aud_emb[static_cast<size_t>(t * D + c)]));
+    const double r = row_rms(aud_emb.data() + static_cast<size_t>(t * D), D);
+    assert(std::fabs(r - static_cast<double>(gamma)) < 5e-4);
+    aud_rms_avg += r;
+  }
+  aud_rms_avg /= static_cast<double>(n_aud);
+
+  // 3. Disjoint multi-chunk scatter into [T=30, 3072] (chunk_size = 8 across 4 chunks!).
+  const int32_t T = 30;
+  std::vector<int32_t> vis_rows = {2, 3, 4, 5};
+  std::vector<int32_t> aud_rows;
+  for (int32_t i = 0; i < n_aud; ++i) aud_rows.push_back(10 + i);  // rows 10..22 (spans chunks 1 & 2!)
+
+  std::vector<float> seq_orig(static_cast<size_t>(T) * static_cast<size_t>(D));
+  for (size_t i = 0; i < seq_orig.size(); ++i) {
+    seq_orig[i] = static_cast<float>(static_cast<int32_t>(i % 131u) - 65) * 0.005f;
+  }
+  std::vector<float> seq = seq_orig;
+
+  assert(mm.set_pending_multimodal_scatter(vis_emb, vis_rows, aud_emb, aud_rows, D, err));
+  assert(mm.has_pending_scatter() && mm.pending_scatter_count() == 17u);
+  {
+    d2::Dory2BiweaveMultimodal::ScopedScatterClear guard{&mm};
+    for (int32_t off = 0; off < T; off += 8) {
+      const int32_t chunk = std::min(8, T - off);
+      assert(mm.apply_chunk_scatter(
+          seq.data() + static_cast<size_t>(off) * static_cast<size_t>(D), off, chunk, T, D, err));
+    }
+  }
+  assert(!mm.has_pending_scatter());
+
+  // Verify every row of [30, 3072]: vision rows match vis_emb, audio rows match aud_emb, text untouched.
+  for (int32_t r = 0; r < T; ++r) {
+    const float* got = seq.data() + static_cast<size_t>(r) * static_cast<size_t>(D);
+    if (r >= 2 && r <= 5) {
+      const float* exp = vis_emb.data() + static_cast<size_t>(r - 2) * static_cast<size_t>(D);
+      assert(std::memcmp(got, exp, static_cast<size_t>(D) * sizeof(float)) == 0);
+    } else if (r >= 10 && r <= 22) {
+      const float* exp = aud_emb.data() + static_cast<size_t>(r - 10) * static_cast<size_t>(D);
+      assert(std::memcmp(got, exp, static_cast<size_t>(D) * sizeof(float)) == 0);
+    } else {
+      const float* exp = seq_orig.data() + static_cast<size_t>(r) * static_cast<size_t>(D);
+      assert(std::memcmp(got, exp, static_cast<size_t>(D) * sizeof(float)) == 0);
+    }
+  }
+
+  // 4. Verify NoPE synced timeline framing for Dory2.
+  bv::BiweaveFramePairRecord pr{};
+  pr.pair_index = 0;
+  pr.t_start_ms = 0;
+  pr.t_end_ms = 1000;
+  pr.num_merged_tokens = 4;
+  pr.timestamp_tag = bv::format_biweave_timestamp_tag(0, 1000);
+  const auto achunks = bv::rechunk_biweave_audio_pcm_8s(pcm, 0, 8.0);
+  const std::string nope_prompt = bv::build_biweave_synced_av_prompt(
+      std::span<const bv::BiweaveFramePairRecord>(&pr, 1u), achunks,
+      bv::BiweaveIngestPolicy::ForDory2(), nullptr, /*compact=*/true);
+  assert(nope_prompt == "[t=00.0s-01.0s]<|boi|><|patch|>*4<|eoi|>[t=00.0s-01.0s]<|boa|><|patch|>*13<|eoa|>");
+
+  std::filesystem::remove(p_vis_proj);
+  std::filesystem::remove(p_aud_proj);
+  std::cout << "[LIVE PASS] Dory2ForCausalLM (H=3072) real Qwen4 ViT (4x3072, rms=" << vis_rms_avg
+            << ", " << vis_ms << " ms) + real Qwen3-ASR AuT (13x3072, rms=" << aud_rms_avg
+            << ", " << aud_ms << " ms) disjoint multi-chunk scatter verified!\n";
+}
+
+}  // namespace
+
+int main() {
+  test_dory2_zero_diff_invariance_and_bounds();
+  test_dory2_real_trunks_vision_plus_audio_scatter();
+  std::cout << "ALL BIWEAVE DORY2 WIRING TESTS PASSED\n";
+  return 0;
+}

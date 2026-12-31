@@ -77,6 +77,17 @@ struct BiweaveIngestPolicy {
     p.audio_patch_token = "<|patch|>";
     return p;
   }
+
+  static BiweaveIngestPolicy ForDory2() {
+    BiweaveIngestPolicy p;
+    p.boi_token = "<|boi|>";
+    p.eoi_token = "<|eoi|>";
+    p.patch_token = "<|patch|>";
+    p.boa_token = "<|boa|>";
+    p.eoa_token = "<|eoa|>";
+    p.audio_patch_token = "<|patch|>";
+    return p;
+  }
 };
 
 struct BiweaveFramePairRecord {

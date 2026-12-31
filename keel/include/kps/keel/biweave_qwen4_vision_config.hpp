@@ -108,6 +108,14 @@ struct BiweaveQwen4VisionConfig {
     c.adapter_norm_eps = 1e-5f;
     return c;
   }
+
+  static BiweaveQwen4VisionConfig ForDory2() noexcept {
+    BiweaveQwen4VisionConfig c;
+    c.text_hidden_size = 3072;
+    c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+    c.adapter_norm_eps = 1e-5f;
+    return c;
+  }
 };
 
 // Matches upstream Qwen2VL / Qwen4VL smart_resize: rounds (height, width) to multiples

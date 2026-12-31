@@ -116,6 +116,14 @@ struct BiweaveQwen3AudioConfig {
     c.adapter_norm_eps = 1e-5f;
     return c;
   }
+
+  static BiweaveQwen3AudioConfig ForDory2() noexcept {
+    BiweaveQwen3AudioConfig c;
+    c.text_hidden_size = 3072;
+    c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+    c.adapter_norm_eps = 1e-5f;
+    return c;
+  }
 };
 
 struct BiweaveAudioChunkPlan {
