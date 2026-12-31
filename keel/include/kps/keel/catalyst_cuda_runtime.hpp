@@ -1032,6 +1032,7 @@ class CudaRuntime {
       fn = reinterpret_cast<std::decay_t<decltype(fn)>>(::dlsym(dl_, name));
     };
     opt_sym(cuDriverGetVersion_, "cuDriverGetVersion");
+    opt_sym(cuMemAllocManaged_, "cuMemAllocManaged");
     opt_sym(cuDeviceGetByPCIBusId_, "cuDeviceGetByPCIBusId");
     opt_sym(cuDeviceGetPCIBusId_, "cuDeviceGetPCIBusId");
     opt_sym(cuLaunchKernelEx_, "cuLaunchKernelEx");
@@ -1583,6 +1584,46 @@ L_exit:
     buf = {};
   }
 
+  [[nodiscard]] bool alloc_managed(
+      size_t bytes,
+      void*& out_ptr,
+      size_t& out_size,
+      std::string& err,
+      unsigned int flags = 1u /* CU_MEM_ATTACH_GLOBAL */) {
+    out_ptr = nullptr;
+    out_size = 0;
+    if (!ensure_context()) {
+      err = "Catalyst-CUDA: runtime not initialized";
+      return false;
+    }
+    if (!cuMemAllocManaged_) {
+      err = "Catalyst-CUDA: cuMemAllocManaged symbol unavailable";
+      return false;
+    }
+    const size_t alloc_sz = std::max<size_t>(bytes, 256u);
+    CUdeviceptr p = 0;
+    if (const CUresult rc = cuMemAllocManaged_(&p, alloc_sz, flags); rc != kCudaSuccess || !p) {
+      size_t f = 0, t = 0;
+      (void)cuMemGetInfo_(&f, &t);
+      err = "Catalyst-CUDA: cuMemAllocManaged(" + std::to_string(alloc_sz) +
+            " B) failed rc=" + std::to_string(rc) + " (free=" +
+            std::to_string(f / (1024ull * 1024ull)) + " MiB)";
+      return false;
+    }
+    out_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(p));
+    out_size = alloc_sz;
+    return true;
+  }
+
+  void free_managed(void*& ptr, size_t& size) noexcept {
+    if (ptr && cuMemFree_) {
+      (void)ensure_context();
+      (void)cuMemFree_(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(ptr)));
+    }
+    ptr = nullptr;
+    size = 0;
+  }
+
   [[nodiscard]] bool create_stream(
       CUstream& out, std::string& err, unsigned int flags = kCuStreamNonBlocking) {
     out = nullptr;
@@ -2007,6 +2048,7 @@ L_exit:
   CUresult (*cuCtxSetCurrent_)(CUcontext) = nullptr;
   CUresult (*cuMemGetInfo_)(size_t*, size_t*) = nullptr;
   CUresult (*cuMemAlloc_)(CUdeviceptr*, size_t) = nullptr;
+  CUresult (*cuMemAllocManaged_)(CUdeviceptr*, size_t, unsigned int) = nullptr;
   CUresult (*cuMemFree_)(CUdeviceptr) = nullptr;
   CUresult (*cuMemHostAlloc_)(void**, size_t, unsigned int) = nullptr;
   CUresult (*cuMemFreeHost_)(void*) = nullptr;

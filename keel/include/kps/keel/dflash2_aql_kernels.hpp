@@ -179,7 +179,7 @@ extern "C" __global__ void __launch_bounds__(64) k_muse_dflash_qk_norm_rope(
   }
 }
 
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) || defined(ANNUL_DFLASH2_INCLUDE_BIDIR_ATTN_CUDA)
 // ---------------------------------------------------------------------------
 // 4. DFlash-2 Cross-Context + Block-Diffusion Attention (AMDGPU).
 // B_blk > 0: bidirectional within block [0 .. B_blk-1].

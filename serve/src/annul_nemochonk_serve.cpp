@@ -163,7 +163,8 @@ void print_usage(const char* argv0) {
       << "  --model <path>            Path to NemoChonk MXFP4+MTP GGUF\n"
       << "  --vision-model <path>     Optional Pixtral BF16 vision safetensors (or dir)\n"
       << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n"
-      << "  --hsaco <path>            Path to Catalyst-AQL nemochonk_gfx1151.hsaco\n"
+      << "  --hsaco <path>            Path to Catalyst-AQL .hsaco or Catalyst-CUDA .cubin\n"
+      << "  --cubin <path>            Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
       << "  --max-batch <N>           Max prefill chunk rows in engine (default: 512, auto 2048 on >=40 GiB AQL)\n"
       << "  --prefill-chunk <N>       Interleaved prefill chunk rows (default: follows --max-batch)\n"
@@ -291,7 +292,7 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.vision_max_tokens = static_cast<int32_t>(n);
-    } else if (arg == "--hsaco") {
+    } else if (arg == "--hsaco" || arg == "--cubin") {
       opts.hsaco_path = std::string(need_val(arg));
     } else if (arg == "--host") {
       opts.host = std::string(need_val(arg));
@@ -4627,7 +4628,8 @@ class NanoScheduler {
               } else {
                 const std::string_view bname(engine_.backend_name());
                 const bool can_auto_gate_mtp =
-                    (bname == "catalyst-aql" && engine_.supports_slots_minp()) ||
+                    ((bname == "catalyst-aql" || bname == "catalyst-cuda") &&
+                     engine_.supports_slots_minp()) ||
                     (bname == "catalyst-metal" && engine_.has_metal_fitq2_grouped_active_m16());
                 if (B <= 4 || !can_auto_gate_mtp) {
                   bat_mtp_d = std::min<int32_t>(opts_.mtp_depth, 1);
@@ -7804,7 +7806,8 @@ int main(int argc, char** argv) {
   init_opts.device_ordinal = opts.device_ordinal;
   init_opts.max_ctx = opts.ctx;
   init_opts.max_batch = opts.max_batch;
-#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+#if (defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
   // Large UMA hosts (>=40 GiB MemAvailable): promote default max_batch -> 2048 inside engine.init()
   // ONLY after verifying !kfd_->is_discrete_vram(), so discrete 32 GiB VRAM GPUs keep max_batch=512
   // and preserve their GDDR6 for elastic KV. The same rule Muse has carried: prefill_width.hpp.
