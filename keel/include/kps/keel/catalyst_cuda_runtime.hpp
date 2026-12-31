@@ -500,6 +500,12 @@ inline void inspect_cubin_elf(const std::vector<uint8_t>& bytes, CubinElfInfo& o
   out.is_elf64_cuda = true;
   out.os_abi = bytes[7];
   out.abi_version = bytes[8];
+  // ELF64 EM_CUDA encodes the target SM architecture (e.g. 0x50=sm_80, 0x56=sm_86, 0x59=sm_89,
+  // 0x78=sm_120) in e_flags low byte (EF_CUDA_SM), even when .note.nv.cuinfo is absent.
+  const uint32_t e_flags = rd32(48u);
+  if (const uint16_t flag_sm = static_cast<uint16_t>(e_flags & 0xFFu); flag_sm >= 50u && flag_sm <= 250u) {
+    out.sm_arch = flag_sm;
+  }
 
   const uint64_t shoff = rd64(40u);
   const uint16_t shentsize = rd16(58u);
@@ -661,6 +667,32 @@ inline void inspect_cubin_elf(const std::vector<uint8_t>& bytes, CubinElfInfo& o
          "); aborting before cuModuleLoadData to avoid a driver crash. "
          "Rebuild the .cubin with nvcc <= CUDA " + drv_str +
          " or update your NVIDIA driver to >= CUDA " + req_str + ".";
+  return false;
+}
+
+// Pre-flight ELF64 EM_CUDA SM architecture compatibility check before cuModuleLoadData.
+// Gives a plain message when a downloaded or copied .cubin targets a different GPU family
+// or newer minor SM architecture than the active NVIDIA card.
+[[nodiscard]] inline bool validate_cubin_arch_compat(
+    const std::vector<uint8_t>& bytes,
+    int gpu_cc_major,
+    int gpu_cc_minor,
+    std::string_view label,
+    std::string& err) {
+  if (gpu_cc_major <= 0 || gpu_cc_minor < 0) return true;
+  CubinElfInfo info{};
+  inspect_cubin_elf(bytes, info);
+  if (!info.is_elf64_cuda || info.sm_arch == 0u) return true;
+
+  const int cubin_maj = static_cast<int>(info.sm_arch / 10u);
+  const int cubin_min = static_cast<int>(info.sm_arch % 10u);
+  if (gpu_cc_major == cubin_maj && gpu_cc_minor >= cubin_min) return true;
+
+  const std::string gpu_sm = "sm_" + std::to_string(gpu_cc_major) + std::to_string(gpu_cc_minor);
+  const std::string cubin_sm = "sm_" + std::to_string(info.sm_arch);
+  err = "Catalyst-CUDA: cubin '" + std::string(label) + "' was built for " + cubin_sm +
+        ", which cannot run on this " + gpu_sm + " GPU; download the matching " + gpu_sm +
+        " .cubin from the Annul release or rebuild with nvcc -arch=" + gpu_sm + ".";
   return false;
 }
 
@@ -1450,6 +1482,10 @@ L_exit:
         unload_module(out);
         return false;
       }
+      if (!detail::validate_cubin_arch_compat(bytes, cc_major_, cc_minor_, sp, err)) {
+        unload_module(out);
+        return false;
+      }
       std::vector<std::string> syms;
       if (!detail::parse_cubin_kernel_symbols(bytes, syms, err)) {
         unload_module(out);
@@ -1458,7 +1494,15 @@ L_exit:
       CUmodule mod = nullptr;
       if (const CUresult rc = cuModuleLoadData_(&mod, bytes.data()); rc != kCudaSuccess) {
         unload_module(out);
-        err = "Catalyst-CUDA: cuModuleLoadData(" + sp + ") failed rc=" + std::to_string(rc);
+        if (rc == 209 /* CUDA_ERROR_NO_BINARY_FOR_GPU */) {
+          const std::string gpu_sm =
+              "sm_" + std::to_string(cc_major_) + std::to_string(cc_minor_);
+          err = "Catalyst-CUDA: cubin '" + sp + "' has no binary compatible with this " + gpu_sm +
+                " GPU (rc=209); download the matching " + gpu_sm +
+                " .cubin from the Annul release or rebuild with nvcc -arch=" + gpu_sm + ".";
+        } else {
+          err = "Catalyst-CUDA: cuModuleLoadData(" + sp + ") failed rc=" + std::to_string(rc);
+        }
         return false;
       }
       if (out.handle == nullptr) {

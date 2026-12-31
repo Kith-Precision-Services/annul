@@ -74,11 +74,12 @@ std::vector<uint8_t> make_tkinfo_note(const std::string& banner) {
   return make_elf_note("NVIDIA Corp", 0x07d0u, desc);
 }
 
-// Build a minimal valid ELF64 image with optional SHT_NOTE sections.
+// Build a minimal valid ELF64 image with optional SHT_NOTE sections and e_flags.
 std::vector<uint8_t> build_synthetic_cubin(
     uint16_t e_machine,
     uint8_t abi_version,
-    const std::vector<std::vector<uint8_t>>& note_sections) {
+    const std::vector<std::vector<uint8_t>>& note_sections,
+    uint32_t e_flags = 0u) {
   std::vector<uint8_t> img(64u, 0u);
   img[0] = 0x7fu;
   img[1] = 'E';
@@ -97,6 +98,7 @@ std::vector<uint8_t> build_synthetic_cubin(
   wr16(16u, 2u);  // ET_EXEC
   wr16(18u, e_machine);
   wr32(20u, 1u);
+  wr32(48u, e_flags);
   wr16(52u, 64u);  // e_ehsize
   wr16(58u, 64u);  // e_shentsize
 
@@ -188,6 +190,40 @@ void test_cubin_abi_preflight() {
     assert(validate_cubin_driver_compat(cubin130, 13000, "muse_sm86_cu130.cubin", err));
     assert(err.empty());
     assert(validate_cubin_driver_compat(cubin130, 13010, "muse_sm86_cu130.cubin", err));
+
+    // Architecture compatibility preflight: sm_86 cubin passes on sm_86 / sm_89,
+    // rejects cleanly on sm_80 (older minor) and sm_120 (different major).
+    err.clear();
+    assert(validate_cubin_arch_compat(cubin130, 8, 6, "muse_sm86.cubin", err));
+    assert(validate_cubin_arch_compat(cubin130, 8, 9, "muse_sm86.cubin", err));
+    assert(!validate_cubin_arch_compat(cubin130, 8, 0, "muse_sm86.cubin", err));
+    assert(err.find("sm_86") != std::string::npos && err.find("sm_80") != std::string::npos);
+    err.clear();
+    assert(!validate_cubin_arch_compat(cubin130, 12, 0, "muse_sm86.cubin", err));
+    assert(err.find("sm_86") != std::string::npos && err.find("sm_120") != std::string::npos);
+  }
+  {
+    const auto cubin89 = build_synthetic_cubin(
+        190u, 7u,
+        {make_tkinfo_note("Cuda compilation tools, release 12.8, V12.8.93"),
+         make_cuinfo_note(89u, 128u)});
+    err.clear();
+    assert(!validate_cubin_arch_compat(cubin89, 8, 6, "muse_sm89.cubin", err));
+    assert(err.find("sm_89") != std::string::npos && err.find("sm_86") != std::string::npos);
+    err.clear();
+    assert(validate_cubin_arch_compat(cubin89, 8, 9, "muse_sm89.cubin", err));
+  }
+  // Note-less nvcc 12.8 ELF64 cubin encoding EF_CUDA_SM=0x59 (sm_89) in e_flags (0x590559).
+  {
+    const auto cubin89_eflags = build_synthetic_cubin(190u, 7u, {}, 0x00590559u);
+    CubinElfInfo info{};
+    inspect_cubin_elf(cubin89_eflags, info);
+    assert(info.is_elf64_cuda && info.sm_arch == 89u);
+    err.clear();
+    assert(!validate_cubin_arch_compat(cubin89_eflags, 8, 6, "muse_sm89.cubin", err));
+    assert(err.find("sm_89") != std::string::npos && err.find("sm_86") != std::string::npos);
+    err.clear();
+    assert(validate_cubin_arch_compat(cubin89_eflags, 8, 9, "muse_sm89.cubin", err));
   }
 
   // 3. Stripped CUDA 13.0 cubin (ABI v8, ZERO note sections) on CUDA 12.6 driver: MUST STILL REJECT!
