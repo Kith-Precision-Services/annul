@@ -1791,6 +1791,25 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(q_det->get_i64("contender_count") == 2);
     assert(q_det->get("tourney_soft_nll") != nullptr);
 
+    // Palomar v2.1: prose/bullet telemetry with thousands commas (`50,000 requests each`) +
+    // `dory_json_preface: "auto"` restraint on short/few-shot K>=5 schemas (`output_tokens == 0`).
+    const auto r_v21 = http_post(
+        fx.port, "/v1/decide",
+        R"({"state":"- Matched-window errors (50,000 requests each): baseline 140, canary 215\n- p99 latency: baseline 0.25 s, canary 272 ms",
+            "fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
+            "auto_clause_ledger":true,"dory_json_preface":"auto",
+            "questions":{"q":{"type":"choice","ask":"Gate rollout",
+              "criteria":{"halt":"freeze","rollback":"matched-window error-rate increase >= 0.15 pp",
+                          "hold":"approval","bake":"p99 latency increase > 800 bps","promote":"ok"}}}})");
+    assert(r_v21.status == 200);
+    JsonValue j_v21;
+    assert(parse_json(r_v21.body, j_v21, err));
+    assert(j_v21.get("usage")->get_i64("output_tokens") == 0);
+    const auto* q_v21 = j_v21.get("answers")->get("q");
+    assert(q_v21 != nullptr);
+    assert(q_v21->get_bool("auto_ledger_applied") == true);
+    assert(q_v21->get_bool("dory_json_preface_applied").value_or(false) == false);
+
     // Wide-fanout K=5 5-irrational Weyl-Klein quartet (zero generated tokens).
     const auto r_wf = http_post(
         fx.port, "/v1/decide",

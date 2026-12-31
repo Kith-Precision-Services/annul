@@ -186,6 +186,72 @@ void test_p1_nested_json_sections_and_delta_vs_level_guard() {
   std::printf("[PASS] test_p1_nested_json_sections_and_delta_vs_level_guard\n");
 }
 
+
+void test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards() {
+  // 1. Prose/bullet telemetry with thousands commas (`50,000 requests each`), inline
+  //    `baseline X, canary Y`, and cross-unit `0.25 s` vs `272 ms` -> `880 bps`!
+  const std::string rollout_state =
+      "Service: checkout-gateway\n"
+      "- Change freeze active: no\n"
+      "- Automated rollback circuit breaker fired: no\n"
+      "- Required release approval missing: no\n"
+      "- Matched-window errors (50,000 requests each): baseline 140, canary 215\n"
+      "- p99 latency: baseline 0.25 s, canary 272 ms\n"
+      "- Active canary nodes: 8";
+  const std::string rollout_ask =
+      "Select the rollout gate action. Halt if change freeze is active; Rollback if "
+      "matched-window error-rate increase is >= 0.15 pp; Hold if approval is missing; "
+      "Keep Baking if p99 latency increase is > 800 bps (8%); otherwise Promote.";
+  const std::vector<std::pair<std::string, std::string>> rollout_opts = {
+      {"Halt Phased Release", "If a change freeze is active"},
+      {"Rollback Canary", "If the matched-window error-rate increase is >= 0.15 pp"},
+      {"Hold Missing Approval", "If a required release approval is missing"},
+      {"Keep Baking", "If the p99 latency increase is > 800 bps (8%)"},
+      {"Promote Canary", "Otherwise"},
+  };
+
+  const auto led = build_zero_token_factual_ledger(rollout_state, rollout_ask, rollout_opts);
+  assert(led.applied);
+  assert(!contains_label_leak(led.rendered_appendix));
+  // (215 - 140) / 50,000 = 75 / 50,000 = 0.15% = +0.15 pp (>= 0.15 pp: TRUE!)
+  assert(led.rendered_appendix.find("matched_window_errors_rate_delta_pp (0.15 pp) >= 0.15 pp: TRUE") !=
+         std::string::npos);
+  // (272 ms - 250 ms) / 250 ms = +8.8% = +880 bps (> 800 bps: TRUE!)
+  assert(led.rendered_appendix.find("p99_latency_pct_change (880 bps) > 800 bps: TRUE") !=
+         std::string::npos);
+  assert(led.rendered_appendix.find("change_freeze_active=FALSE") != std::string::npos);
+
+  // 2. Confident K=6 `agent_routing` hit (5.0-nat raw margin, even with noisy pre-convergence z3 flip)
+  //    MUST stay 1-pass (`should_escalate == false`, `run_quarter_cyclic_wave == false`)!
+  ZeroTokenTourneyConfig cfg{};
+  const std::vector<double> confident_k6 = {5.4, 0.3, 0.1, -0.1, -0.3, -0.4};
+  const std::vector<double> noisy_z3_k6 = {1.1, 1.3, 0.2, 0.0, -0.2, -0.3};
+  const auto cal_k6 = calibrate_pass1_logits(confident_k6, noisy_z3_k6, {}, 0.35, 1.0, cfg, 1.05);
+  const auto plan_k6 =
+      plan_zero_token_tournament(cal_k6, confident_k6, noisy_z3_k6, 0.35, {}, cfg, 1.05);
+  assert(plan_k6.z3_z4_flip);
+  assert(!plan_k6.should_escalate);
+  assert(!plan_k6.run_quarter_cyclic_wave);
+
+  // 3. Semantic `[N/A]` spike on a fail-safe/hold option (+6.0 nats above peers) is smoothly
+  //    tanh-bounded so a legitimate 1.4-nat `hold` decision is NEVER flipped by null-prior subtraction!
+  const std::vector<double> semantic_na_prior = {-1.5, 5.5, -1.2, -1.8, -2.0};
+  const std::vector<double> real_hold_state_z4 = {1.8, 3.2, 1.1, 0.4, 0.1};
+  const auto cal_hold = calibrate_pass1_logits(real_hold_state_z4, {}, semantic_na_prior, 0.30, 1.0, cfg);
+  assert(cal_hold[1] > cal_hold[0]);
+
+  // 4. Precision-guarded multi-shot M < K duel: weak truncated 2-option duel (gap 0.30 nats)
+  //    cannot overturn a stronger 5-option full-K posterior (gap 0.85 nats) when has_canonical_shots=true!
+  const std::vector<double> base_k5_lp = log_softmax_vec(std::vector<double>{-1.0, 1.15, -1.2, 2.00, -1.5});
+  const std::vector<std::vector<size_t>> duel_perms = {{3u, 1u}, {1u, 3u}};
+  const std::vector<std::vector<double>> weak_duel_z = {{1.00, 1.30}, {1.30, 1.00}};
+  const auto fused_shot =
+      fuse_contender_duel_posterior(base_k5_lp, duel_perms, weak_duel_z, 1.0, 0.72, /*has_canonical_shots=*/true);
+  assert(fused_shot[3] > fused_shot[1]);
+
+  std::printf("[PASS] test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards\n");
+}
+
 }  // namespace
 
 int main() {
@@ -194,6 +260,7 @@ int main() {
   test_track_c_null_prior_debias_and_top2_contender_duel();
   test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel();
   test_p1_nested_json_sections_and_delta_vs_level_guard();
+  test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }

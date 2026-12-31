@@ -201,9 +201,9 @@ struct ExactRational {
 
   [[nodiscard]] int cmp(const ExactRational& o) const noexcept {
     if (num == o.num && den == o.den) return 0;
-    if (num <= 0 && o.num > 0) return -1;
-    if (num >= 0 && o.num < 0) return 1;
     if (num == 0 && o.num == 0) return 0;
+    if (num <= 0 && o.num >= 0) return -1;
+    if (num >= 0 && o.num <= 0) return 1;
     if (num > 0 && o.num > 0) {
       __int128 lhs = 0, rhs = 0;
       if (!__builtin_mul_overflow(num, o.den, &lhs) &&
@@ -615,21 +615,189 @@ struct ExtractedStateFacts {
   return TypedQuantity{*qv, *us};
 }
 
+[[nodiscard]] inline bool is_thousands_comma_at(std::string_view s, size_t idx) noexcept {
+  if (idx == 0u || idx + 3u >= s.size() || s[idx] != ',') return false;
+  if (!std::isdigit(static_cast<unsigned char>(s[idx - 1u]))) return false;
+  if (!std::isdigit(static_cast<unsigned char>(s[idx + 1u])) ||
+      !std::isdigit(static_cast<unsigned char>(s[idx + 2u])) ||
+      !std::isdigit(static_cast<unsigned char>(s[idx + 3u]))) {
+    return false;
+  }
+  if (idx + 4u < s.size() && std::isdigit(static_cast<unsigned char>(s[idx + 4u]))) {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool is_homologous_arm_token(std::string_view tok) noexcept {
+  return tok == "baseline" || tok == "canary" || tok == "current" ||
+         tok == "control" || tok == "treatment" || tok == "prev" ||
+         tok == "before" || tok == "after";
+}
+
+inline void infer_unit_from_key_suffix(std::string_view key, TypedQuantity& qty) {
+  if (!qty.unit.canonical.empty()) return;
+  if (key.size() > 3u && key.ends_with("_ms")) qty.unit = *lookup_unit("ms");
+  else if (key.size() > 2u && key.ends_with("_s")) qty.unit = *lookup_unit("s");
+  else if (key.size() > 4u && key.ends_with("_sec")) qty.unit = *lookup_unit("s");
+  else if (key.size() > 4u && key.ends_with("_min")) qty.unit = *lookup_unit("min");
+  else if (key.size() > 6u && key.ends_with("_hours")) qty.unit = *lookup_unit("h");
+  else if (key.size() > 5u && key.ends_with("_days")) qty.unit = *lookup_unit("days");
+  else if (key.size() > 4u && (key.ends_with("_pct") || key.ends_with("_rate_pct"))) {
+    qty.unit = *lookup_unit("%");
+  } else if (key.size() > 4u && key.ends_with("_bps")) {
+    qty.unit = *lookup_unit("bps");
+  } else if (key.size() > 4u && key.ends_with("_usd")) {
+    qty.unit = *lookup_unit("$");
+  } else if (key.size() > 2u && key.ends_with("_x")) {
+    qty.unit = *lookup_unit("x");
+  }
+}
+
+// Extracts an optional `<arm> [=:]? <qty>` clause (e.g. "baseline 140" or "canary 272 ms").
+[[nodiscard]] inline std::optional<std::pair<std::string, TypedQuantity>>
+try_parse_arm_prefixed_quantity(std::string_view clause) {
+  std::string s = trim_ws(clause);
+  while (!s.empty() && (s.back() == ',' || s.back() == ';')) s.pop_back();
+  s = trim_ws(s);
+  if (s.empty()) return std::nullopt;
+
+  size_t p = 0u;
+  while (p < s.size() && std::isalpha(static_cast<unsigned char>(s[p]))) ++p;
+  if (p == 0u) return std::nullopt;
+  const std::string arm = ascii_lower(std::string_view(s).substr(0u, p));
+  if (!is_homologous_arm_token(arm)) return std::nullopt;
+
+  while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == ':' || s[p] == '=')) ++p;
+  if (p >= s.size()) return std::nullopt;
+  auto qty = try_parse_quantity_value(std::string_view(s).substr(p));
+  if (!qty) return std::nullopt;
+  return std::make_pair(arm, *qty);
+}
+
+// Parses inline multi-arm comparison values such as:
+//   "baseline 140, canary 215" or "baseline 0.25 s, canary 272 ms"
+[[nodiscard]] inline bool try_extract_inline_arm_quantities(
+    std::string_view metric_key,
+    std::string_view raw_v,
+    std::map<std::string, TypedQuantity>& out_quantities) {
+  std::vector<std::pair<std::string, TypedQuantity>> parsed;
+  size_t i = 0u;
+  while (i < raw_v.size()) {
+    size_t j = i;
+    while (j < raw_v.size()) {
+      if ((raw_v[j] == ',' || raw_v[j] == ';') && !is_thousands_comma_at(raw_v, j)) {
+        break;
+      }
+      ++j;
+    }
+    const std::string_view part = raw_v.substr(i, j - i);
+    const auto aq = try_parse_arm_prefixed_quantity(part);
+    if (!aq) return false;
+    parsed.push_back(*aq);
+    i = j + 1u;
+  }
+  if (parsed.empty()) return false;
+  for (auto& [arm, q] : parsed) {
+    const std::string full_k = arm + "_" + std::string(metric_key);
+    if (full_k.size() <= 64u) {
+      infer_unit_from_key_suffix(full_k, q);
+      out_quantities[full_k] = q;
+    }
+  }
+  return true;
+}
+
+// Strips an embedded parenthesized sample/window count qualifier from a metric header, e.g.:
+//   "Matched-window errors (50,000 requests each)" -> "Matched-window errors"
+// and records `window_requests = 50000` when the parenthesized quantity carries a request/sample unit.
+[[nodiscard]] inline std::string extract_parenthesized_window_qualifier(
+    std::string_view raw_k,
+    std::map<std::string, TypedQuantity>& out_quantities) {
+  const size_t lp = raw_k.find('(');
+  const size_t rp = (lp != std::string_view::npos) ? raw_k.find(')', lp + 1u) : std::string_view::npos;
+  if (lp == std::string_view::npos || rp == std::string_view::npos || rp <= lp + 1u) {
+    return std::string(raw_k);
+  }
+  std::string inside = trim_ws(raw_k.substr(lp + 1u, rp - lp - 1u));
+  const std::string low_in = ascii_lower(inside);
+  for (std::string_view tail : {" each", " per arm", " per group", " per side", " per bucket", " apiece"}) {
+    if (low_in.size() > tail.size() && low_in.ends_with(tail)) {
+      inside.resize(inside.size() - tail.size());
+      inside = trim_ws(inside);
+      break;
+    }
+  }
+  if (auto q = try_parse_quantity_value(inside)) {
+    const std::string_view u = q->unit.canonical;
+    if ((u == "requests" || u == "reqs" || u == "samples" || u == "events" || u == "users") &&
+        q->value > ExactRational(0)) {
+      out_quantities.try_emplace("window_requests", *q);
+    }
+  }
+  std::string cleaned = trim_ws(raw_k.substr(0u, lp));
+  const std::string suffix = trim_ws(raw_k.substr(rp + 1u));
+  if (!suffix.empty()) {
+    if (!cleaned.empty()) cleaned.push_back(' ');
+    cleaned += suffix;
+  }
+  return cleaned;
+}
+
 [[nodiscard]] inline ExtractedStateFacts extract_state_facts(std::string_view state) {
   ExtractedStateFacts out;
 
+  // Smart comma & delimiter normalizer (Palomar v2.1):
+  //   1. Never splits thousands-grouped numbers (`50,000`, `$1,250.00`),
+  //   2. Never splits commas inside `(...)` or `[...]`,
+  //   3. Splits top-level commas ONLY when the following clause up to the next top-level
+  //      delimiter contains an unquoted `:` or `=` (keeping inline values like
+  //      `baseline 140, canary 215` intact on one key-value line!).
+  auto next_clause_has_kv_sep = [&](size_t comma_idx) noexcept -> bool {
+    bool q2 = false;
+    int depth2 = 0;
+    for (size_t j = comma_idx + 1u; j < state.size(); ++j) {
+      const char cj = state[j];
+      if (cj == '"' && (j == 0u || state[j - 1u] != '\\')) {
+        q2 = !q2;
+        continue;
+      }
+      if (q2) continue;
+      if (cj == '(' || cj == '[') { ++depth2; continue; }
+      if (cj == ')' || cj == ']') { if (depth2 > 0) --depth2; continue; }
+      if (depth2 > 0) continue;
+      if (cj == '\n' || cj == ';' || cj == '{' || cj == '}') return false;
+      if (cj == ',' && !is_thousands_comma_at(state, j)) return false;
+      if (cj == ':' || cj == '=') return true;
+    }
+    return false;
+  };
+
   std::string norm;
-  norm.reserve(state.size() + 16);
+  norm.reserve(state.size() + 16u);
   bool in_quotes = false;
+  int paren_depth = 0;
   for (size_t i = 0; i < state.size(); ++i) {
     const char c = state[i];
-    if (c == '"' && (i == 0 || state[i - 1] != '\\')) in_quotes = !in_quotes;
+    if (c == '"' && (i == 0u || state[i - 1u] != '\\')) in_quotes = !in_quotes;
+    if (!in_quotes) {
+      if (c == '(' || c == '[') ++paren_depth;
+      else if ((c == ')' || c == ']') && paren_depth > 0) --paren_depth;
+    }
     if (!in_quotes && c == '{') {
+      paren_depth = 0;
       norm += "\n{\n";
     } else if (!in_quotes && c == '}') {
+      paren_depth = 0;
       norm += "\n}\n";
-    } else if (!in_quotes && (c == ';' || c == '\n' || c == ',')) {
+    } else if (!in_quotes && (c == ';' || c == '\n')) {
+      paren_depth = 0;
       norm.push_back('\n');
+    } else if (!in_quotes && paren_depth == 0 && c == ',' &&
+               !is_thousands_comma_at(state, i) && next_clause_has_kv_sep(i)) {
+      // Mark synthetic comma-split newlines with a trailing '\r' marker so bare arm continuations
+      // like "p99 latency: baseline=250ms, canary=272ms" can inherit the inline metric stem!
+      norm += "\n\r";
     } else {
       norm.push_back(c);
     }
@@ -638,35 +806,48 @@ struct ExtractedStateFacts {
   std::vector<std::string> brace_sections;
   std::string pending_section;
   std::string yaml_section;
+  std::string inline_arm_metric;
 
   size_t pos = 0;
   while (pos <= norm.size()) {
     size_t nl = norm.find('\n', pos);
     if (nl == std::string::npos) nl = norm.size();
-    const std::string_view raw_line = std::string_view(norm).substr(pos, nl - pos);
-    const bool indented = !raw_line.empty() && (raw_line.front() == ' ' || raw_line.front() == '\t');
-    std::string seg = trim_ws(raw_line);
+    std::string_view raw_line = std::string_view(norm).substr(pos, nl - pos);
     pos = nl + 1;
+    const bool from_comma_split = (!raw_line.empty() && raw_line.front() == '\r');
+    if (from_comma_split) {
+      raw_line.remove_prefix(1);
+    } else {
+      inline_arm_metric.clear();
+    }
+    const bool indented =
+        !from_comma_split && !raw_line.empty() && (raw_line.front() == ' ' || raw_line.front() == '\t');
+    std::string seg = trim_ws(raw_line);
     if (seg.empty()) continue;
     if (seg == "{") {
       brace_sections.push_back(pending_section);
       pending_section.clear();
+      inline_arm_metric.clear();
       continue;
     }
     if (seg == "}") {
       if (!brace_sections.empty()) brace_sections.pop_back();
       pending_section.clear();
+      inline_arm_metric.clear();
       continue;
     }
-    if (!indented) yaml_section.clear();
+    if (!indented && !from_comma_split) yaml_section.clear();
     while (!seg.empty() && (seg.front() == '-' || seg.front() == '*')) {
       seg = trim_ws(std::string_view(seg).substr(1));
     }
     size_t sep = std::string::npos;
     bool q = false;
+    int pdepth = 0;
     for (size_t i = 0; i < seg.size(); ++i) {
       if (seg[i] == '"') q = !q;
-      else if (!q && (seg[i] == ':' || seg[i] == '=')) { sep = i; break; }
+      else if (!q && (seg[i] == '(' || seg[i] == '[')) ++pdepth;
+      else if (!q && (seg[i] == ')' || seg[i] == ']') && pdepth > 0) --pdepth;
+      else if (!q && pdepth == 0 && (seg[i] == ':' || seg[i] == '=')) { sep = i; break; }
     }
     if (sep == std::string::npos || sep == 0) continue;
 
@@ -678,6 +859,7 @@ struct ExtractedStateFacts {
     if (raw_v.size() >= 2 && raw_v.front() == '"' && raw_v.back() == '"') {
       raw_v = raw_v.substr(1, raw_v.size() - 2);
     }
+    raw_k = extract_parenthesized_window_qualifier(raw_k, out.quantities);
     const std::string base_key = normalize_key_ident(raw_k);
     if (base_key.empty() || base_key.size() > 64u) continue;
     if (raw_v.empty()) {
@@ -693,10 +875,14 @@ struct ExtractedStateFacts {
     if (active_pfx.empty() && indented && !yaml_section.empty()) {
       active_pfx = yaml_section;
     }
-    const std::string key =
+    std::string key =
         (!active_pfx.empty() && !base_key.starts_with(active_pfx + "_"))
             ? (active_pfx + "_" + base_key)
             : base_key;
+    if (from_comma_split && !inline_arm_metric.empty() && is_homologous_arm_token(base_key) &&
+        active_pfx.empty()) {
+      key = base_key + "_" + inline_arm_metric;
+    }
     if (key.size() > 64u) continue;
 
     if (auto ts = try_parse_iso_date_prefix(key, raw_v)) {
@@ -717,24 +903,14 @@ struct ExtractedStateFacts {
       continue;
     }
 
+    if (!is_homologous_arm_token(base_key) &&
+        try_extract_inline_arm_quantities(key, raw_v, out.quantities)) {
+      inline_arm_metric = key;
+      continue;
+    }
+
     if (auto qty = try_parse_quantity_value(raw_v)) {
-      if (qty->unit.canonical.empty()) {
-        if (key.size() > 3 && key.ends_with("_ms")) qty->unit = *lookup_unit("ms");
-        else if (key.size() > 2 && key.ends_with("_s")) qty->unit = *lookup_unit("s");
-        else if (key.size() > 4 && key.ends_with("_sec")) qty->unit = *lookup_unit("s");
-        else if (key.size() > 4 && key.ends_with("_min")) qty->unit = *lookup_unit("min");
-        else if (key.size() > 6 && key.ends_with("_hours")) qty->unit = *lookup_unit("h");
-        else if (key.size() > 5 && key.ends_with("_days")) qty->unit = *lookup_unit("days");
-        else if (key.size() > 4 && (key.ends_with("_pct") || key.ends_with("_rate_pct"))) {
-          qty->unit = *lookup_unit("%");
-        } else if (key.size() > 4 && key.ends_with("_bps")) {
-          qty->unit = *lookup_unit("bps");
-        } else if (key.size() > 4 && key.ends_with("_usd")) {
-          qty->unit = *lookup_unit("$");
-        } else if (key.size() > 2 && key.ends_with("_x")) {
-          qty->unit = *lookup_unit("x");
-        }
-      }
+      infer_unit_from_key_suffix(key, *qty);
       out.quantities[key] = *qty;
       continue;
     }
@@ -932,6 +1108,7 @@ struct RubricThreshold {
       {"less than ", CmpOp::Lt},
   }};
 
+  size_t prev_thr_end = 0u;
   for (size_t i = 0; i < n; ++i) {
     std::optional<CmpOp> matched_op;
     size_t after_op = i;
@@ -1029,14 +1206,34 @@ struct RubricThreshold {
       p = u0;
     }
 
-    // Never cross '\n' line boundaries backwards so adjacent option descriptions never bleed!
+    // Never cross '\n' line boundaries backwards, and never bleed across an earlier inequality
+    // on the same line when the intervening clause introduces its own subject tokens!
     size_t ctx0 = (i > 56u) ? (i - 56u) : 0u;
     if (const size_t last_nl = low.rfind('\n', i > 0 ? i - 1 : 0);
         last_nl != std::string::npos && last_nl + 1u > ctx0 && last_nl < i) {
       ctx0 = last_nl + 1u;
     }
+    if (prev_thr_end > ctx0 && prev_thr_end < i) {
+      const std::string local_seg =
+          normalize_key_ident(std::string_view(low).substr(prev_thr_end, i - prev_thr_end));
+      bool has_subject_tok = false;
+      size_t sp = 0u;
+      while (sp < local_seg.size()) {
+        size_t us_pos = local_seg.find('_', sp);
+        if (us_pos == std::string::npos) us_pos = local_seg.size();
+        const std::string_view tok = std::string_view(local_seg).substr(sp, us_pos - sp);
+        sp = us_pos + 1u;
+        if (tok.size() >= 2u && tok != "and" && tok != "or" && tok != "but" &&
+            tok != "to" && tok != "nor" && tok != "yet" && tok != "is" && tok != "be") {
+          has_subject_tok = true;
+          break;
+        }
+      }
+      if (has_subject_tok) ctx0 = prev_thr_end;
+    }
     std::string ctx = normalize_key_ident(std::string_view(low).substr(ctx0, i - ctx0));
     out.push_back(RubricThreshold{*matched_op, TypedQuantity{*qv, *us}, std::move(ctx)});
+    prev_thr_end = p;
     i = (p > i) ? (p - 1) : i;
   }
   return out;
@@ -1355,49 +1552,79 @@ struct AutoLedgerSummary {
     append_if_within_budget(bss.str());
   }
 
-  if (opts.include_worked_example_diff && !example_states.empty() &&
+  // Palomar v2.1 Counterfactual Twin Verification Guard (#72128):
+  // Emit `[Delta from Worked Example to Target]` ONLY when:
+  //   1. At least one verified quantitative rubric clause bound (`!evaluated.empty()`),
+  //   2. Target and Worked Example share >= 1 identical anchor timestamp or quantity (proving
+  //      Target is a counterfactual perturbation of the same base case rather than an unrelated
+  //      random 1-shot example as in `v2-one`), AND
+  //   3. Zero short non-timestamp entity/identifier strings (`<= max_string_diff_chars`, e.g.
+  //      order_id, sku, category, service) disagree between Example and Target!
+  if (opts.include_worked_example_diff && !evaluated.empty() && !example_states.empty() &&
       (opts.max_worked_example_shots == 0u ||
        example_states.size() <= opts.max_worked_example_shots)) {
     const ExtractedStateFacts ex = extract_state_facts(example_states.back());
-    std::vector<std::string> diffs;
-    for (const auto& [k, tq] : tgt.quantities) {
-      if (opts.max_worked_diff_items > 0u && diffs.size() >= opts.max_worked_diff_items) break;
-      auto it = ex.quantities.find(k);
-      if (it == ex.quantities.end()) continue;
-      const auto al = tq.convert_to(it->second.unit);
-      if (!al || al->value == it->second.value) continue;
-      const ExactRational d = al->value - it->second.value;
-      if (!d.valid) continue;
-      const std::string sign = (d > ExactRational(0)) ? "+" : "";
-      diffs.push_back(k + ": " + it->second.render() + " -> " + al->render() +
-                      " (" + sign + TypedQuantity{d, it->second.unit}.render() + ")");
-    }
-    for (const auto& [k, tb] : tgt.booleans) {
-      if (opts.max_worked_diff_items > 0u && diffs.size() >= opts.max_worked_diff_items) break;
-      auto it = ex.booleans.find(k);
-      if (it != ex.booleans.end() && it->second != tb) {
-        diffs.push_back(k + ": " + (it->second ? "TRUE" : "FALSE") + " -> " +
-                        (tb ? "TRUE" : "FALSE") + " (flipped)");
+    std::set<std::string> ts_keys;
+    for (const auto& t : tgt.timestamps) ts_keys.insert(t.key);
+    for (const auto& t : ex.timestamps) ts_keys.insert(t.key);
+
+    size_t shared_anchors = 0u;
+    for (const auto& t : tgt.timestamps) {
+      for (const auto& et : ex.timestamps) {
+        if (t.key == et.key && t.epoch_seconds == et.epoch_seconds) ++shared_anchors;
       }
     }
+    for (const auto& [k, tq] : tgt.quantities) {
+      if (auto it = ex.quantities.find(k); it != ex.quantities.end()) {
+        if (const auto al = tq.convert_to(it->second.unit); al && al->value == it->second.value) {
+          ++shared_anchors;
+        }
+      }
+    }
+
+    bool entity_mismatch = false;
     for (const auto& [k, ts] : tgt.strings) {
-      if (opts.max_worked_diff_items > 0u && diffs.size() >= opts.max_worked_diff_items) break;
-      auto it = ex.strings.find(k);
-      if (it != ex.strings.end() && it->second != ts &&
+      if (ts_keys.contains(k)) continue;
+      if (auto it = ex.strings.find(k); it != ex.strings.end() && it->second != ts &&
           ts.size() <= opts.max_string_diff_chars &&
           it->second.size() <= opts.max_string_diff_chars) {
-        diffs.push_back(k + ": " + it->second + " -> " + ts + " (changed)");
+        entity_mismatch = true;
+        break;
       }
     }
-    if (!diffs.empty()) {
-      std::ostringstream dss;
-      dss << "[Delta from Worked Example to Target]: ";
-      for (size_t i = 0; i < diffs.size(); ++i) {
-        if (i > 0) dss << "; ";
-        dss << diffs[i];
+
+    if (shared_anchors >= 1u && !entity_mismatch) {
+      std::vector<std::string> diffs;
+      for (const auto& [k, tq] : tgt.quantities) {
+        if (opts.max_worked_diff_items > 0u && diffs.size() >= opts.max_worked_diff_items) break;
+        auto it = ex.quantities.find(k);
+        if (it == ex.quantities.end()) continue;
+        const auto al = tq.convert_to(it->second.unit);
+        if (!al || al->value == it->second.value) continue;
+        const ExactRational d = al->value - it->second.value;
+        if (!d.valid) continue;
+        const std::string sign = (d > ExactRational(0)) ? "+" : "";
+        diffs.push_back(k + ": " + it->second.render() + " -> " + al->render() +
+                        " (" + sign + TypedQuantity{d, it->second.unit}.render() + ")");
       }
-      dss << "\n";
-      append_if_within_budget(dss.str());
+      for (const auto& [k, tb] : tgt.booleans) {
+        if (opts.max_worked_diff_items > 0u && diffs.size() >= opts.max_worked_diff_items) break;
+        auto it = ex.booleans.find(k);
+        if (it != ex.booleans.end() && it->second != tb) {
+          diffs.push_back(k + ": " + (it->second ? "TRUE" : "FALSE") + " -> " +
+                          (tb ? "TRUE" : "FALSE") + " (flipped)");
+        }
+      }
+      if (!diffs.empty()) {
+        std::ostringstream dss;
+        dss << "[Delta from Worked Example to Target]: ";
+        for (size_t i = 0; i < diffs.size(); ++i) {
+          if (i > 0) dss << "; ";
+          dss << diffs[i];
+        }
+        dss << "\n";
+        append_if_within_budget(dss.str());
+      }
     }
   }
 
