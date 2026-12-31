@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 KPS / Annul Contributors
+#
+# Verifies README Quickstart Step 1 (plain CPU-only Ubuntu 24.04 build + ctest)
+# and Apache-2.0 repository hygiene on every PR and push to main.
+
+name: Ubuntu Quickstart & Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-quickstart:
+    name: Plain Ubuntu 24.04 CPU-only build & ctest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake libpcre2-dev
+
+      - name: Apache-2.0 release hygiene check
+        run: python3 tools/ci/apache_hygiene_check.py --full-tree
+
+      - name: Configure & build (README Quickstart Step 1)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
+          cmake --build build -j"$(nproc)"
+
+      - name: Run full CTest suite
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"

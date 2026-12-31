@@ -354,11 +354,11 @@ void test_a_page_meets_only_its_owner_here(MuseScheduler& sched) {
 
 void test_a_page_goes_when_its_own_time_is_up(MuseScheduler& sched) {
   const auto hers = body("S", {words(600, 60)}), his = body("S", {words(600, 61)});
-  const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(2600)); };
-  const int32_t all = ask(sched, with(hers, R"("cache_ttl_s":1)")).prompt - 1;
-  assert(ask(sched, his).warm < 40 && ask(sched, with(hers, R"("cache_ttl_s":1)")).warm == all);
+  const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5600)); };
+  const int32_t all = ask(sched, with(hers, R"("cache_ttl_s":4)")).prompt - 1;
+  assert(ask(sched, his).warm < 40 && ask(sched, with(hers, R"("cache_ttl_s":4)")).warm == all);
   wait();
-  assert(ask(sched, with(hers, R"("cache_ttl_s":1)")).warm < 40 && ask(sched, his).warm == all);
+  assert(ask(sched, with(hers, R"("cache_ttl_s":4)")).warm < 40 && ask(sched, his).warm == all);
   assert(ask(sched, hers).warm == all);  // the last call asked for no less than everybody has
   wait();
   assert(ask(sched, hers).warm == all);
