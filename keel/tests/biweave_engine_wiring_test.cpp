@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -277,6 +278,115 @@ void test_engine_api_contracts() {
   std::cout << "[PASS] MuseGlimmerEngine & HearthAqlEngine Biweave vision+audio wiring contracts\n";
 }
 
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+std::filesystem::path find_local_weight_file(const char* env_var, const char* rel_under_home) {
+  if (const char* env_p = std::getenv(env_var); env_p && env_p[0]) {
+    std::filesystem::path p(env_p);
+    if (std::filesystem::is_regular_file(p)) return p;
+  }
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    std::filesystem::path p = std::filesystem::path(home) / rel_under_home;
+    if (std::filesystem::is_regular_file(p)) return p;
+  }
+  return {};
+}
+
+kps::keel::gemma4::ImageBuffer make_textured_rgb(uint32_t w, uint32_t h) {
+  kps::keel::gemma4::ImageBuffer img;
+  img.width = w;
+  img.height = h;
+  img.rgb_f32.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+      img.rgb_f32[o + 0] = static_cast<float>((x * 7u + y * 3u) & 0xFFu) / 255.0f;
+      img.rgb_f32[o + 1] = static_cast<float>((x * 5u ^ y * 11u) & 0xFFu) / 255.0f;
+      img.rgb_f32[o + 2] = static_cast<float>((128u + ((x * y) % 127u)) & 0xFFu) / 255.0f;
+    }
+  }
+  return img;
+}
+
+void test_metal_gpu_biweave_vision_parity_and_speed() {
+  const auto trunk_path = find_local_weight_file(
+      "BIWEAVE_QWEN4_VISION_TRUNK_PATH",
+      "biweave/weights/qwen4-vision/biweave_qwen4_vision_trunk.safetensors");
+  const auto proj_path = find_local_weight_file(
+      "BIWEAVE_MUSE_VISION_PROJ_PATH",
+      "biweave/weights/muse-proj/biweave_muse_vision_proj_3900.safetensors");
+  if (trunk_path.empty() || proj_path.empty()) {
+    std::cout << "[SKIP] Metal GPU Biweave Qwen4 ViT parity test (weights not present)\n";
+    return;
+  }
+
+  kps::keel::MuseGlimmerEngine muse;
+  kps::keel::MuseInitOptions init_opts{};
+  std::string err;
+  const bool init_ok = muse.init(init_opts, err);
+  if (!init_ok) std::cerr << "Muse Metal init failed: " << err << "\n";
+  assert(init_ok);
+
+  const bool load_ok = muse.load_biweave_vision_model(trunk_path, proj_path, 1024, err);
+  if (!load_ok) std::cerr << "Muse load_biweave_vision_model failed: " << err << "\n";
+  assert(load_ok);
+  assert(muse.biweave_vis_gpu_ready());
+
+  const auto cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+
+  // 1. Parity check on 256x256 (256 patches -> 64 merged tokens): Metal GPU vs CPU reference.
+  const auto clip_256 = preprocess_biweave_image(make_textured_rgb(256, 256), cfg);
+  std::vector<PreprocessedBiweaveClip> clips_256 = {clip_256};
+
+  std::vector<float> cpu_emb, gpu_emb;
+  double cpu_ms = 0.0, gpu_ms_warm = 0.0, gpu_ms = 0.0;
+  assert(muse.encode_biweave_clips_cpu(clips_256, cpu_emb, cpu_ms, err));
+  assert(muse.encode_biweave_clips(clips_256, gpu_emb, gpu_ms_warm, err));
+  assert(muse.encode_biweave_clips(clips_256, gpu_emb, gpu_ms, err));
+
+  assert(cpu_emb.size() == gpu_emb.size());
+  assert(gpu_emb.size() == static_cast<size_t>(clip_256.num_merged_tokens) * 6656u);
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  double max_abs = 0.0;
+  for (size_t i = 0; i < gpu_emb.size(); ++i) {
+    assert(std::isfinite(gpu_emb[i]));
+    const double a = static_cast<double>(cpu_emb[i]);
+    const double b = static_cast<double>(gpu_emb[i]);
+    dot += a * b;
+    na += a * a;
+    nb += b * b;
+    max_abs = std::max(max_abs, std::fabs(a - b));
+  }
+  const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+  const double gpu_rms = row_rms(gpu_emb.data(), 6656);
+  std::cout << "[LIVE METAL PARITY] Biweave Qwen4 ViT + vision_proj (256x256, 64 tok): "
+            << "cos_sim=" << cos_sim << ", max_abs=" << max_abs << ", row0_rms=" << gpu_rms
+            << ", cpu=" << cpu_ms << " ms, metal_gpu=" << gpu_ms << " ms\n";
+  assert(cos_sim > 0.9999);
+  assert(std::fabs(gpu_rms - 1.0) < 1e-3);
+
+  // 2. Speed benchmark on 512x512 (1024 patches -> 256 merged tokens) and 1024x1024 (1024 tokens).
+  const auto clip_512 = preprocess_biweave_image(make_textured_rgb(512, 512), cfg);
+  std::vector<PreprocessedBiweaveClip> clips_512 = {clip_512};
+  std::vector<float> emb_512;
+  double ms_512_w = 0.0, ms_512 = 0.0;
+  assert(muse.encode_biweave_clips(clips_512, emb_512, ms_512_w, err));
+  assert(muse.encode_biweave_clips(clips_512, emb_512, ms_512, err));
+  assert(emb_512.size() == 256u * 6656u && std::isfinite(emb_512[0]));
+
+  const auto clip_1024 = preprocess_biweave_image(make_textured_rgb(1024, 1024), cfg);
+  std::vector<PreprocessedBiweaveClip> clips_1024 = {clip_1024};
+  std::vector<float> emb_1024;
+  double ms_1024_w = 0.0, ms_1024 = 0.0;
+  assert(muse.encode_biweave_clips(clips_1024, emb_1024, ms_1024_w, err));
+  assert(muse.encode_biweave_clips(clips_1024, emb_1024, ms_1024, err));
+  assert(emb_1024.size() == 1024u * 6656u && std::isfinite(emb_1024[0]));
+
+  std::cout << "[LIVE METAL SPEED] 256x256 (64 tok): " << gpu_ms << " ms | "
+            << "512x512 (256 tok): " << ms_512 << " ms | "
+            << "1024x1024 (1024 tok): " << ms_1024 << " ms\n";
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -284,6 +394,9 @@ int main() {
   test_scatter_invariance_and_overwrite();
   test_harmony_and_mm_delimiter_sanitization();
   test_engine_api_contracts();
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  test_metal_gpu_biweave_vision_parity_and_speed();
+#endif
   std::cout << "ALL BIWEAVE ENGINE WIRING TESTS PASSED\n";
   return 0;
 }

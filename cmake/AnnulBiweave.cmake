@@ -54,6 +54,10 @@ if(ANNUL_BUILD_TESTS
     PRIVATE "${ANNUL_REPO_ROOT}/keel/include" "${ANNUL_REPO_ROOT}/serve/include")
   target_link_libraries(annul_biweave_engine_wiring_test
     PRIVATE Threads::Threads)
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_engine_wiring_test PRIVATE annul_keel_vellum)
+    target_compile_definitions(annul_biweave_engine_wiring_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_biweave_engine_wiring_test)
   endif()

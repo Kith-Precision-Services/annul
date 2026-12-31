@@ -559,7 +559,14 @@ class HearthAqlEngine final : public HearthAqlBackend {
     host_vis_scatter_embeds_.assign(vis_embeds_f32.begin(), vis_embeds_f32.end());
     host_vis_scatter_rows_.assign(vis_rows.begin(), vis_rows.end());
 #if KPS_HEARTH_HAS_GPU
-    if (gpu_ready_) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    const bool gpu_active = (kfd_ != nullptr);
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    const bool gpu_active = metal_dev_.is_initialized();
+#else
+    const bool gpu_active = false;
+#endif
+    if (gpu_active) {
       if (k_.vis_scatter_rows_f32 == nullptr) {
         err = "HearthAqlEngine: GPU module missing k_hearth_scatter_rows_f32";
         clear_pending_vision_scatter();
@@ -2218,8 +2225,8 @@ class HearthAqlEngine final : public HearthAqlBackend {
       const int32_t vn = vis_scatter_n_;
       if (!emit(k_.vis_scatter_rows_f32, static_cast<uint32_t>(vn), 1, 1, 256, 1, 1,
                 [&](GpuArgPacker& kp) {
-                  return kp.push_ptr(vis_scatter_buf_.gpu_va, err) &&
-                         kp.push_ptr(vis_scatter_rows_buf_.gpu_va, err) &&
+                  return kp.push_ptr(buf_va(vis_scatter_buf_), err) &&
+                         kp.push_ptr(buf_va(vis_scatter_rows_buf_), err) &&
                          kp.push_ptr(sc_va(sc_.h_off), err) &&
                          kp.push<int32_t>(vn, err) &&
                          kp.push<int32_t>(D, err);

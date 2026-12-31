@@ -11592,7 +11592,8 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::cerr << "[annul_muse] Biweave Qwen4 shared vision trunk + Muse projector loaded (max_image_tokens="
-              << opts.vision_max_tokens << ", biweave_vision_ready=true)\n";
+              << opts.vision_max_tokens << ", backend=" << (engine.biweave_vis_gpu_ready() ? engine.backend_name() : "cpu")
+              << ", biweave_vision_ready=true)\n";
   } else if (!opts.vision_model_path.empty()) {
     if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {
       std::cerr << "[annul_muse] load_vision_model failed: " << err << "\n";
