@@ -43,6 +43,7 @@ struct PrefixCacheStats {
 struct PromptPlanInput {
   std::span<const int32_t> prompt_ids{};
   bool allow_prefix_reuse = true;
+  bool has_multimodal_scatter = false;
 };
 
 struct SlotAcquirePlan {
@@ -452,7 +453,7 @@ class Dory2SlotPrefixCache {
         size_t best_item = std::numeric_limits<size_t>::max();
         MatchCandidate best_cand{};
         for (size_t i = 0; i < n; ++i) {
-          if (assigned[i] || !items[i].allow_prefix_reuse) continue;
+          if (assigned[i] || !items[i].allow_prefix_reuse || items[i].has_multimodal_scatter) continue;
           const auto cand = find_best_match_locked(items[i].prompt_ids, supports_snapshots);
           if (cand.slot < 0) continue;
           const bool better =
@@ -513,7 +514,7 @@ class Dory2SlotPrefixCache {
     if (cfg_.enabled && supports_snapshots && !snap_pool_.empty()) {
       for (size_t i = 0; i < n; ++i) {
         auto& p = plans[i];
-        if (!p.acquired || !items[i].allow_prefix_reuse) continue;
+        if (!p.acquired || !items[i].allow_prefix_reuse || items[i].has_multimodal_scatter) continue;
         const size_t shared_l = find_shared_prefix_boundary_locked(items[i].prompt_ids, items, i);
         if (shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) continue;
 
@@ -528,7 +529,7 @@ class Dory2SlotPrefixCache {
 
     // Pass 4: Record acquired prompts into bounded recent prompt history.
     for (size_t i = 0; i < n; ++i) {
-      if (plans[i].acquired && items[i].allow_prefix_reuse) {
+      if (plans[i].acquired && items[i].allow_prefix_reuse && !items[i].has_multimodal_scatter) {
         record_recent_prompt_locked(items[i].prompt_ids);
       }
     }

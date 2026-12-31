@@ -846,11 +846,24 @@ class Dory2ZeEngine {
       std::string& err) {
     return biweave_mm_.load_biweave_audio_model(trunk_path, projector_path, cfg_.hidden_size, err);
   }
+  [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
+    return biweave_mm_.vision_host_weights_bytes();
+  }
+  [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
+    return biweave_mm_.audio_host_weights_bytes();
+  }
   [[nodiscard]] bool encode_biweave_clips(
       std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
       std::vector<float>& out_embeds_f32,
       std::string& err) const {
     return biweave_mm_.encode_biweave_clips(clips, out_embeds_f32, err);
+  }
+  [[nodiscard]] bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err) const {
+    return biweave_mm_.encode_biweave_clips(clips, out_embeds_f32, out_encode_ms, err);
   }
   [[nodiscard]] bool encode_biweave_audio(
       std::span<const float> pcm_16khz_f32,
@@ -858,6 +871,15 @@ class Dory2ZeEngine {
       int32_t& out_num_tokens,
       std::string& err) const {
     return biweave_mm_.encode_biweave_audio(pcm_16khz_f32, out_embeds_f32, out_num_tokens, err);
+  }
+  [[nodiscard]] bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_tokens,
+      double& out_encode_ms,
+      std::string& err) const {
+    return biweave_mm_.encode_biweave_audio_chunks(
+        chunks_16khz, out_embeds_f32, out_chunk_tokens, out_encode_ms, err);
   }
   [[nodiscard]] bool set_pending_multimodal_scatter(
       std::span<const float> vis_embeds_f32,
@@ -1487,6 +1509,7 @@ class Dory2ZeEngine {
       int32_t loops,
       std::vector<DoryTelemetryResult>& out_telemetry,
       std::string& err) {
+    Dory2BiweaveMultimodal::ScopedScatterClear mm_guard{&biweave_mm_};
     out_telemetry.clear();
     if (items.empty()) return true;
     if (!loaded_) {
@@ -1495,6 +1518,10 @@ class Dory2ZeEngine {
     }
     if (loops < 1 || loops > 4) {
       err = "dory2-ze: loops must be 1..4";
+      return false;
+    }
+    if (biweave_mm_.has_pending_scatter() && items.size() != 1u) {
+      err = "dory2-ze: multimodal scatter requires single-item score_batch_prompts";
       return false;
     }
     const size_t B = items.size();
@@ -1595,6 +1622,17 @@ class Dory2ZeEngine {
         for (uint32_t t = 0u; t < len; ++t) {
           gather_embedding_row(it.tokens[consumed[b] + t],
                                emb_dst + static_cast<size_t>(tok_cursor + t) * 3072u);
+        }
+        if (biweave_mm_.has_pending_scatter()) {
+          if (!biweave_mm_.apply_chunk_scatter(
+                  emb_dst + static_cast<size_t>(tok_cursor) * 3072u,
+                  static_cast<int32_t>(consumed[b]),
+                  static_cast<int32_t>(len),
+                  static_cast<int32_t>(it.tokens.size()),
+                  cfg_.hidden_size,
+                  err)) {
+            return false;
+          }
         }
         slot_dst[i] = it.slot;
         pos_dst[i] = start_pos;

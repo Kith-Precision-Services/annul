@@ -160,6 +160,7 @@ class Dory2ScoreBatcher {
     bool compute_z3_full = false;
     bool return_hidden = false;
     bool allow_prefix_reuse = true;
+    bool has_multimodal_scatter = false;
   };
 
   struct ScoreResponse {
@@ -372,7 +373,8 @@ class Dory2ScoreBatcher {
     for (const auto& t : batch) {
       plan_inputs.push_back(PromptPlanInput{
           std::span<const int32_t>(t->req.prompt_ids),
-          t->req.allow_prefix_reuse});
+          t->req.allow_prefix_reuse && !t->req.has_multimodal_scatter,
+          t->req.has_multimodal_scatter});
     }
 
     auto plans = prefix_cache_.plan_batch(plan_inputs, kHasSnaps);
@@ -524,7 +526,11 @@ class Dory2ScoreBatcher {
       resp.prefix_hit = plans[i].prefix_hit;
       resp.matched_prefix_len = plans[i].matched_prefix_len;
       if (batch_ok) {
-        prefix_cache_.on_slot_committed(slot, batch[i]->req.prompt_ids);
+        if (batch[i]->req.has_multimodal_scatter) {
+          prefix_cache_.invalidate_slot(slot);
+        } else {
+          prefix_cache_.on_slot_committed(slot, batch[i]->req.prompt_ids);
+        }
         resp.pos = engine_.slot_pos(slot);
         resp.telemetry = std::move(out_tel[k]);
         resp.ok = true;

@@ -109,9 +109,16 @@ if(ANNUL_BUILD_TESTS
   add_executable(annul_biweave_dory2_wiring_test
     "${ANNUL_REPO_ROOT}/keel/tests/biweave_dory2_wiring_test.cpp")
   target_include_directories(annul_biweave_dory2_wiring_test
-    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
-  target_link_libraries(annul_biweave_dory2_wiring_test
-    PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  if(TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_dory2_wiring_test
+      PRIVATE annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(annul_biweave_dory2_wiring_test
+      PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_biweave_dory2_wiring_test)
   endif()

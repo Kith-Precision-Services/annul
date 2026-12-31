@@ -29,6 +29,7 @@
 #endif
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/dory2_batch_scheduler.hpp"
+#include "kps/serve/dory2_biweave_http.hpp"
 #include "kps/serve/dory2_prefix_cache.hpp"
 #include "kps/serve/http_edge.hpp"
 
@@ -585,6 +586,7 @@ struct DoryApiRequest {
   std::string prompt;
   std::vector<int32_t> tokens;
   bool has_tokens = false;
+  kps::serve::dory2::Dory2MultimodalRequest multimodal;
   int32_t slot = 0;
   bool has_slot = false;
   int32_t max_tokens = 128;
@@ -599,113 +601,110 @@ struct DoryApiRequest {
   std::string snapshot_id;
   std::string save_snapshot_id;
   std::optional<bool> reset;
+
+  [[nodiscard]] bool has_multimodal() const noexcept { return multimodal.has_multimodal(); }
 };
 
-bool parse_dory_request(std::string_view body, bool is_chat, DoryApiRequest& out) {
+bool parse_dory_request(
+    std::string_view body,
+    bool is_chat,
+    const kps::serve::dory2::Dory2MultimodalParseOptions& mm_opts,
+    DoryApiRequest& out,
+    std::string& err) {
+  err.clear();
   MiniJsonCursor cur{body, 0};
-  if (!cur.consume('{')) return false;
+  if (!cur.consume('{')) {
+    err = "malformed JSON request body";
+    return false;
+  }
   if (cur.consume('}')) return true;
-  std::vector<std::pair<std::string, std::string>> messages;
+  std::string_view messages_raw;
   bool saw_messages = false;
   while (true) {
     std::string k;
-    if (!cur.parse_string(k) || !cur.consume(':')) return false;
+    if (!cur.parse_string(k) || !cur.consume(':')) {
+      err = "malformed JSON request body";
+      return false;
+    }
     if (k == "prompt") {
-      if (!cur.parse_string(out.prompt)) return false;
+      if (!cur.parse_string(out.prompt)) { err = "invalid prompt"; return false; }
     } else if (k == "tokens" || k == "prompt_tokens") {
-      if (!cur.parse_int_array(out.tokens)) return false;
+      if (!cur.parse_int_array(out.tokens)) { err = "invalid tokens array"; return false; }
       out.has_tokens = true;
     } else if (k == "option_token_ids") {
-      if (!cur.parse_int_array(out.option_token_ids)) return false;
+      if (!cur.parse_int_array(out.option_token_ids)) { err = "invalid option_token_ids"; return false; }
     } else if (k == "snapshot_id") {
-      if (!cur.parse_string_or_int(out.snapshot_id)) return false;
+      if (!cur.parse_string_or_int(out.snapshot_id)) { err = "invalid snapshot_id"; return false; }
     } else if (k == "save_snapshot_id") {
-      if (!cur.parse_string_or_int(out.save_snapshot_id)) return false;
+      if (!cur.parse_string_or_int(out.save_snapshot_id)) { err = "invalid save_snapshot_id"; return false; }
     } else if (k == "slot") {
       double v = 0.0;
-      if (!cur.parse_number(v)) return false;
+      if (!cur.parse_number(v)) { err = "invalid slot"; return false; }
       out.slot = static_cast<int32_t>(std::llround(v));
       out.has_slot = true;
     } else if (k == "reset") {
       bool b = false;
-      if (!cur.parse_bool(b)) return false;
+      if (!cur.parse_bool(b)) { err = "invalid reset"; return false; }
       out.reset = b;
     } else if (k == "compute_z3_full") {
-      if (!cur.parse_bool(out.compute_z3_full)) return false;
+      if (!cur.parse_bool(out.compute_z3_full)) { err = "invalid compute_z3_full"; return false; }
     } else if (k == "return_hidden") {
-      if (!cur.parse_bool(out.return_hidden)) return false;
+      if (!cur.parse_bool(out.return_hidden)) { err = "invalid return_hidden"; return false; }
     } else if (k == "allow_prefix_reuse") {
-      if (!cur.parse_bool(out.allow_prefix_reuse)) return false;
+      if (!cur.parse_bool(out.allow_prefix_reuse)) { err = "invalid allow_prefix_reuse"; return false; }
     } else if (k == "messages") {
       saw_messages = true;
-      if (!cur.consume('[')) return false;
-      if (!cur.consume(']')) {
-        while (true) {
-          if (!cur.consume('{')) return false;
-          std::string role, content;
-          if (!cur.consume('}')) {
-            while (true) {
-              std::string mk;
-              if (!cur.parse_string(mk) || !cur.consume(':')) return false;
-              if (mk == "role") { if (!cur.parse_string(role)) return false; }
-              else if (mk == "content") { if (!cur.parse_string(content)) return false; }
-              else { if (!cur.skip_value()) return false; }
-              if (cur.consume('}')) break;
-              if (!cur.consume(',')) return false;
-            }
-          }
-          messages.emplace_back(std::move(role), std::move(content));
-          if (cur.consume(']')) break;
-          if (!cur.consume(',')) return false;
-        }
+      cur.skip_ws();
+      if (cur.i >= body.size() || body[cur.i] != '[') {
+        err = "messages must be a JSON array";
+        return false;
       }
+      const size_t msg_start = cur.i;
+      if (!cur.skip_value()) {
+        err = "malformed messages array";
+        return false;
+      }
+      messages_raw = body.substr(msg_start, cur.i - msg_start);
     } else if (k == "enable_thinking") {
-      if (!cur.parse_bool(out.enable_thinking)) return false;
+      if (!cur.parse_bool(out.enable_thinking)) { err = "invalid enable_thinking"; return false; }
     } else if (k == "chat_template_kwargs") {
-      if (!cur.consume('{')) return false;
+      if (!cur.consume('{')) { err = "invalid chat_template_kwargs"; return false; }
       if (!cur.consume('}')) {
         while (true) {
           std::string tk;
-          if (!cur.parse_string(tk) || !cur.consume(':')) return false;
+          if (!cur.parse_string(tk) || !cur.consume(':')) { err = "invalid chat_template_kwargs"; return false; }
           if (tk == "enable_thinking") {
-            if (!cur.parse_bool(out.enable_thinking)) return false;
+            if (!cur.parse_bool(out.enable_thinking)) { err = "invalid enable_thinking"; return false; }
           } else {
-            if (!cur.skip_value()) return false;
+            if (!cur.skip_value()) { err = "invalid chat_template_kwargs"; return false; }
           }
           if (cur.consume('}')) break;
-          if (!cur.consume(',')) return false;
+          if (!cur.consume(',')) { err = "invalid chat_template_kwargs"; return false; }
         }
       }
     } else if (k == "max_tokens" || k == "max_completion_tokens") {
       double v = 0;
-      if (!cur.parse_number(v)) return false;
+      if (!cur.parse_number(v)) { err = "invalid max_tokens"; return false; }
       out.max_tokens = std::max<int32_t>(1, static_cast<int32_t>(std::llround(v)));
     } else if (k == "temperature") {
-      if (!cur.parse_number(out.temperature)) return false;
+      if (!cur.parse_number(out.temperature)) { err = "invalid temperature"; return false; }
     } else if (k == "top_p") {
-      if (!cur.parse_number(out.top_p)) return false;
+      if (!cur.parse_number(out.top_p)) { err = "invalid top_p"; return false; }
     } else if (k == "loops" || k == "recurrent_loops") {
       double v = 0;
-      if (!cur.parse_number(v)) return false;
+      if (!cur.parse_number(v)) { err = "invalid loops"; return false; }
       out.loops = static_cast<int32_t>(std::llround(v));
     } else {
-      if (!cur.skip_value()) return false;
+      if (!cur.skip_value()) { err = "malformed JSON request body"; return false; }
     }
     if (cur.consume('}')) break;
-    if (!cur.consume(',')) return false;
+    if (!cur.consume(',')) { err = "malformed JSON request body"; return false; }
   }
-  if ((is_chat || saw_messages) && !out.has_tokens && !messages.empty()) {
-    // Exact Dory 2.0 ChatML template (add_bos=false; <|im_start|>=10, <|im_end|>=11, <think>=12, </think>=13).
-    std::ostringstream chat_prompt;
-    for (const auto& [role, content] : messages) {
-      chat_prompt << "<|im_start|>" << role << "\n" << content << "<|im_end|>\n";
+  if ((is_chat || saw_messages) && !out.has_tokens && !messages_raw.empty()) {
+    if (!kps::serve::dory2::parse_dory2_chat_messages_json(
+            messages_raw, out.enable_thinking, mm_opts, out.prompt, out.multimodal, err)) {
+      return false;
     }
-    if (out.enable_thinking) {
-      chat_prompt << "<|im_start|>assistant\n<think>\n";
-    } else {
-      chat_prompt << "<|im_start|>assistant\n<think></think>";
-    }
-    out.prompt = chat_prompt.str();
   }
   return true;
 }
@@ -868,6 +867,12 @@ struct CliOptions {
   int64_t batch_wait_us = -1;
   int32_t prefix_cache_min_tokens = 16;
   int32_t prefix_cache_max_snapshots = 8;
+  std::string biweave_vision_trunk_path;
+  std::string biweave_vision_proj_path;
+  std::string biweave_audio_trunk_path;
+  std::string biweave_audio_proj_path;
+  std::string media_root;
+  int32_t vision_max_tokens = 1024;
 };
 
 void print_usage(const char* argv0) {
@@ -910,6 +915,12 @@ void print_usage(const char* argv0) {
       << "  --prefix-cache-min-tokens <N>      Min shared prefix length for reuse (default: 16)\n"
       << "  --prefix-cache-max-snapshots <N>   Max auto-captured shared-prefix snapshots (default: 8)\n"
       << "  --no-prefix-cache                  Disable automatic prompt-prefix cache\n"
+      << "  --biweave-vision-trunk <path>      Biweave Qwen4 ViT safetensors trunk\n"
+      << "  --biweave-vision-proj <path>       Biweave Dory2 H=3072 vision_proj safetensors\n"
+      << "  --biweave-audio-trunk <path>       Biweave Qwen3-ASR 12.5 Hz AuT safetensors trunk\n"
+      << "  --biweave-audio-proj <path>        Biweave Dory2 H=3072 audio_proj safetensors\n"
+      << "  --media-root <dir>                 Allowed root directory for O_NOFOLLOW local media ingest (disabled if unset)\n"
+      << "  --vision-max-tokens <N>            Max merged vision tokens per image/frame (default: 1024)\n"
       << "  --version                          Print build commit and exit\n"
       << "  -h, --help                         Show help\n";
 }
@@ -1018,11 +1029,34 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
     } else if (a == "--no-prefix-cache") {
       opts.prefix_cache_enabled = false;
+    } else if (a == "--biweave-vision-trunk") {
+      opts.biweave_vision_trunk_path = std::string(need());
+    } else if (a == "--biweave-vision-proj") {
+      opts.biweave_vision_proj_path = std::string(need());
+    } else if (a == "--biweave-audio-trunk") {
+      opts.biweave_audio_trunk_path = std::string(need());
+    } else if (a == "--biweave-audio-proj") {
+      opts.biweave_audio_proj_path = std::string(need());
+    } else if (a == "--media-root") {
+      opts.media_root = std::string(need());
+    } else if (a == "--vision-max-tokens") {
+      if (!parse_i32(need(), opts.vision_max_tokens) || opts.vision_max_tokens < 1) {
+        err = "invalid --vision-max-tokens";
+        return false;
+      }
     } else {
       err = "unknown option: " + std::string(a);
       return false;
     }
     if (!err.empty()) return false;
+  }
+  if (!opts.biweave_vision_trunk_path.empty() != !opts.biweave_vision_proj_path.empty()) {
+    err = "--biweave-vision-trunk and --biweave-vision-proj must be provided together";
+    return false;
+  }
+  if (!opts.biweave_audio_trunk_path.empty() != !opts.biweave_audio_proj_path.empty()) {
+    err = "--biweave-audio-trunk and --biweave-audio-proj must be provided together";
+    return false;
   }
   return true;
 }
@@ -1066,17 +1100,42 @@ int main(int argc, char** argv) {
   }
   opts.eng.max_chunk = compute_auto_max_chunk(opts);
 
+  if (!opts.media_root.empty()) {
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(opts.media_root, ec);
+    if (ec || !std::filesystem::is_directory(canon)) {
+      std::cerr << "annul_dory2_serve: --media-root is not an accessible directory: " << opts.media_root << "\n";
+      return 2;
+    }
+    opts.media_root = canon.string();
+  }
+
   ActiveDory2Engine engine;
   const auto t0 = std::chrono::steady_clock::now();
   if (!engine.load(opts.eng, err)) {
     std::cerr << "annul_dory2_serve: load failed: " << err << "\n";
     return 1;
   }
+  if (!opts.biweave_vision_trunk_path.empty()) {
+    if (!engine.load_biweave_vision_model(
+            opts.biweave_vision_trunk_path, opts.biweave_vision_proj_path,
+            opts.vision_max_tokens, err)) {
+      std::cerr << "annul_dory2_serve: Biweave vision load failed: " << err << "\n";
+      return 1;
+    }
+  }
+  if (!opts.biweave_audio_trunk_path.empty()) {
+    if (!engine.load_biweave_audio_model(
+            opts.biweave_audio_trunk_path, opts.biweave_audio_proj_path, err)) {
+      std::cerr << "annul_dory2_serve: Biweave audio load failed: " << err << "\n";
+      return 1;
+    }
+  }
   const double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf(
       "DORY2_LOADED backend=%s device=\"%s\" load_sec=%.2f tracked_vram_mib=%.1f "
       "(weights=%.1f kv=%.1f gdp=%.1f scratch=%.1f) driver_delta_mib=%.1f cap_mib=%zu "
-      "slots=%d max_chunk=%d loops=%d\n",
+      "slots=%d max_chunk=%d loops=%d biweave_vision_ready=%d biweave_audio_ready=%d\n",
       kBackendLabel,
       engine.device_name().c_str(),
       load_sec,
@@ -1089,7 +1148,9 @@ int main(int argc, char** argv) {
       opts.eng.max_vram_mib,
       opts.eng.num_slots,
       opts.eng.max_chunk,
-      opts.eng.default_loops);
+      opts.eng.default_loops,
+      engine.has_vision() ? 1 : 0,
+      engine.has_audio() ? 1 : 0);
   std::fflush(stdout);
 
   // 1. --parity-check
@@ -1609,16 +1670,66 @@ int main(int argc, char** argv) {
     ScoreBatcher scheduler(engine, sched_cfg);
     std::mt19937_64 rng(0xD022026ull);  // Accessed exclusively on the GPU scheduler thread.
 
-    auto resolve_prompt_tokens = [&](const DoryApiRequest& req, std::vector<int32_t>& out_ids) -> bool {
-      if (req.has_tokens) {
-        out_ids = req.tokens;
-        return !out_ids.empty();
+    struct PreparedPrompt {
+      std::vector<int32_t> prompt_ids;
+      std::vector<float> vis_embeds;
+      std::vector<int32_t> vis_rows;
+      std::vector<float> aud_embeds;
+      std::vector<int32_t> aud_rows;
+
+      [[nodiscard]] bool has_multimodal() const noexcept {
+        return !vis_rows.empty() || !aud_rows.empty();
       }
-      const auto ids64 = kps::keel::tokenize(tok_table, req.prompt, /*add_special=*/false, /*parse_special=*/true);
-      out_ids.clear();
-      out_ids.reserve(ids64.size());
-      for (uint64_t id : ids64) out_ids.push_back(static_cast<int32_t>(id));
-      return !out_ids.empty();
+    };
+
+    auto prepare_prompt = [&](const DoryApiRequest& req, PreparedPrompt& out, std::string& perr) -> bool {
+      out = PreparedPrompt{};
+      if (!req.has_multimodal()) {
+        if (req.has_tokens) {
+          out.prompt_ids = req.tokens;
+          if (out.prompt_ids.empty()) {
+            perr = "empty tokenized input";
+            return false;
+          }
+          return true;
+        }
+        const auto ids64 = kps::keel::tokenize(tok_table, req.prompt, /*add_special=*/false, /*parse_special=*/true);
+        out.prompt_ids.reserve(ids64.size());
+        for (uint64_t id : ids64) out.prompt_ids.push_back(static_cast<int32_t>(id));
+        if (out.prompt_ids.empty()) {
+          perr = "empty tokenized prompt";
+          return false;
+        }
+        return true;
+      }
+
+      kps::serve::dory2::Dory2TokenizedMultimodalPrompt tok_mm;
+      if (!kps::serve::dory2::tokenize_dory2_multimodal_prompt(tok_table, req.multimodal, tok_mm, perr)) {
+        return false;
+      }
+      out.prompt_ids = std::move(tok_mm.token_ids);
+      out.vis_rows = std::move(tok_mm.vision_rows);
+      out.aud_rows = std::move(tok_mm.audio_rows);
+
+      if (!req.multimodal.vision_clips.empty()) {
+        double vis_ms = 0.0;
+        if (!engine.encode_biweave_clips(req.multimodal.vision_clips, out.vis_embeds, vis_ms, perr)) {
+          return false;
+        }
+      }
+      if (!req.multimodal.audio_chunks.empty()) {
+        std::vector<std::vector<float>> pcm_chunks;
+        pcm_chunks.reserve(req.multimodal.audio_chunks.size());
+        for (const auto& ch : req.multimodal.audio_chunks) {
+          pcm_chunks.push_back(ch.mono_f32);
+        }
+        std::vector<int32_t> chunk_toks;
+        double aud_ms = 0.0;
+        if (!engine.encode_biweave_audio_chunks(pcm_chunks, out.aud_embeds, &chunk_toks, aud_ms, perr)) {
+          return false;
+        }
+      }
+      return true;
     };
 
     auto slice_option_logits = [&](const std::vector<float>& logits,
@@ -1702,18 +1813,20 @@ int main(int argc, char** argv) {
 
     auto handle_score = [&](const DoryApiRequest& req) -> kps::serve::HttpRouteResponse {
       const int32_t loops = (req.loops >= 1 && req.loops <= 4) ? req.loops : opts.eng.default_loops;
-      std::vector<int32_t> prompt_ids;
-      if (!resolve_prompt_tokens(req, prompt_ids)) {
-        return {400, "{\"error\":{\"message\":\"empty tokenized input for /v1/dory/score\"}}", "application/json"};
+      PreparedPrompt prep;
+      std::string perr;
+      if (!prepare_prompt(req, prep, perr)) {
+        return {400, "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}", "application/json"};
       }
+      const bool has_mm = prep.has_multimodal();
 
-      // Fast concurrent micro-batched path for stateless /v1/dory/score calls.
+      // Fast concurrent micro-batched path for stateless text-only /v1/dory/score calls.
       const bool use_batched_path =
-          !req.has_slot && req.reset.value_or(true) &&
+          !has_mm && !req.has_slot && req.reset.value_or(true) &&
           req.snapshot_id.empty() && req.save_snapshot_id.empty();
       if (use_batched_path) {
         ScoreBatcher::ScoreRequest sreq{};
-        sreq.prompt_ids = std::move(prompt_ids);
+        sreq.prompt_ids = std::move(prep.prompt_ids);
         sreq.option_token_ids = req.option_token_ids;
         sreq.loops = loops;
         sreq.compute_z3_full = req.compute_z3_full;
@@ -1737,12 +1850,16 @@ int main(int argc, char** argv) {
         return {200, oss.str(), "application/json"};
       }
 
-      // Stateful /v1/dory/score path (explicit slot, snapshot_id, save_snapshot_id, or reset=false).
+      // Stateful or multimodal /v1/dory/score path (bypasses prefix cache whenever has_mm is true).
       if (req.slot < 0 || req.slot >= opts.eng.num_slots) {
         return {400, "{\"error\":{\"message\":\"slot index out of range\"}}", "application/json"};
       }
       kps::serve::HttpRouteResponse resp{500, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
       (void)scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
+        struct ScatterGuard {
+          ActiveDory2Engine* e = nullptr;
+          ~ScatterGuard() { if (e != nullptr) e->clear_pending_multimodal_scatter(); }
+        } scatter_guard{&eng};
         std::string serr;
         if (!req.snapshot_id.empty()) {
           if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
@@ -1758,7 +1875,7 @@ int main(int argc, char** argv) {
                     "application/json"};
             return;
           }
-        } else if (req.reset.value_or(true)) {
+        } else if (req.reset.value_or(true) || has_mm) {
           if (!eng.reset_slot(req.slot, serr)) {
             cache.on_slot_reset(req.slot);
             resp = {500, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
@@ -1769,9 +1886,18 @@ int main(int argc, char** argv) {
           cache.invalidate_slot(req.slot);
         }
 
+        if (has_mm) {
+          cache.invalidate_slot(req.slot);
+          if (!eng.set_pending_multimodal_scatter(
+                  prep.vis_embeds, prep.vis_rows, prep.aud_embeds, prep.aud_rows, serr)) {
+            resp = {400, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+            return;
+          }
+        }
+
         kps::keel::dory2::BatchPromptItem item{};
         item.slot = req.slot;
-        item.tokens = prompt_ids;
+        item.tokens = prep.prompt_ids;
         item.option_token_ids = req.option_token_ids;
         item.compute_z3_full = req.compute_z3_full;
         if constexpr (requires { item.return_hidden = true; }) {
@@ -1807,8 +1933,8 @@ int main(int argc, char** argv) {
           }
         }
 
-        if (req.reset.value_or(true) && req.snapshot_id.empty()) {
-          cache.on_slot_committed(req.slot, prompt_ids);
+        if (req.reset.value_or(true) && req.snapshot_id.empty() && !has_mm) {
+          cache.on_slot_committed(req.slot, prep.prompt_ids);
         } else {
           cache.invalidate_slot(req.slot);
         }
@@ -1817,7 +1943,7 @@ int main(int argc, char** argv) {
         oss << "{\"slot\":" << req.slot
             << ",\"pos\":" << eng.slot_pos(req.slot)
             << ",\"loops\":" << loops
-            << ",\"prompt_tokens\":" << prompt_ids.size()
+            << ",\"prompt_tokens\":" << prep.prompt_ids.size()
             << ",\"dory_telemetry\":" << format_telemetry_json(out_tel[0])
             << "}";
         resp = {200, oss.str(), "application/json"};
@@ -1827,10 +1953,12 @@ int main(int argc, char** argv) {
 
     auto handle_gen = [&](const DoryApiRequest& req, bool is_chat) -> kps::serve::HttpRouteResponse {
       const int32_t loops = (req.loops >= 1 && req.loops <= 4) ? req.loops : opts.eng.default_loops;
-      std::vector<int32_t> prompt_ids;
-      if (!resolve_prompt_tokens(req, prompt_ids)) {
-        return {400, "{\"error\":{\"message\":\"empty tokenized prompt\"}}", "application/json"};
+      PreparedPrompt prep;
+      std::string perr;
+      if (!prepare_prompt(req, prep, perr)) {
+        return {400, "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}", "application/json"};
       }
+      const bool has_mm = prep.has_multimodal();
 
       std::vector<uint64_t> generated;
       std::vector<float> verdict_option_logits;
@@ -1840,11 +1968,16 @@ int main(int argc, char** argv) {
       std::optional<kps::serve::HttpRouteResponse> early_err;
 
       // Determine whether the prompt itself already closes </think> (token 13).
-      const bool prompt_closed_think = (!prompt_ids.empty() && prompt_ids.back() == kDoryEndThinkTokenId);
+      const bool prompt_closed_think =
+          (!prep.prompt_ids.empty() && prep.prompt_ids.back() == kDoryEndThinkTokenId);
 
       const bool ran = scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
+        struct ScatterGuard {
+          ActiveDory2Engine* e = nullptr;
+          ~ScatterGuard() { if (e != nullptr) e->clear_pending_multimodal_scatter(); }
+        } scatter_guard{&eng};
         std::string gerr;
-        const bool clean_from_zero = req.reset.value_or(true) && req.snapshot_id.empty();
+        const bool clean_from_zero = req.reset.value_or(true) && req.snapshot_id.empty() && !has_mm;
         if (!req.snapshot_id.empty()) {
           if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
             int32_t rpos = 0;
@@ -1860,7 +1993,7 @@ int main(int argc, char** argv) {
                 "application/json"};
             return;
           }
-        } else if (req.reset.value_or(true)) {
+        } else if (req.reset.value_or(true) || has_mm) {
           if (!eng.reset_slot(req.slot, gerr)) {
             cache.on_slot_reset(req.slot);
             early_err = kps::serve::HttpRouteResponse{
@@ -1872,11 +2005,21 @@ int main(int argc, char** argv) {
           cache.invalidate_slot(req.slot);
         }
 
+        if (has_mm) {
+          cache.invalidate_slot(req.slot);
+          if (!eng.set_pending_multimodal_scatter(
+                  prep.vis_embeds, prep.vis_rows, prep.aud_embeds, prep.aud_rows, gerr)) {
+            early_err = kps::serve::HttpRouteResponse{
+                400, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+            return;
+          }
+        }
+
         std::vector<float> logits;
         if constexpr (HasDory2TelemetryForward<std::decay_t<decltype(eng)>>) {
           kps::keel::dory2::DoryTelemetryResult tel{};
           if (!eng.forward_tokens_with_telemetry(
-                  req.slot, prompt_ids, loops, req.option_token_ids, req.compute_z3_full,
+                  req.slot, prep.prompt_ids, loops, req.option_token_ids, req.compute_z3_full,
                   &logits, &tel, gerr)) {
             cache.invalidate_slot(req.slot);
             early_err = kps::serve::HttpRouteResponse{
@@ -1885,7 +2028,7 @@ int main(int argc, char** argv) {
           }
           telemetry_json = format_telemetry_json(tel);
         } else {
-          if (!eng.forward_tokens(req.slot, prompt_ids, loops, &logits, nullptr, gerr)) {
+          if (!eng.forward_tokens(req.slot, prep.prompt_ids, loops, &logits, nullptr, gerr)) {
             cache.invalidate_slot(req.slot);
             early_err = kps::serve::HttpRouteResponse{
                 500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
@@ -1898,6 +2041,7 @@ int main(int argc, char** argv) {
           tel.z4_options = slice_option_logits(logits, req.option_token_ids);
           telemetry_json = format_telemetry_json(tel);
         }
+        eng.clear_pending_multimodal_scatter();
 
         if (!req.save_snapshot_id.empty()) {
           if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
@@ -1922,8 +2066,8 @@ int main(int argc, char** argv) {
 
         std::vector<int32_t> committed_tokens;
         if (clean_from_zero) {
-          committed_tokens = prompt_ids;
-          committed_tokens.reserve(prompt_ids.size() + static_cast<size_t>(req.max_tokens));
+          committed_tokens = prep.prompt_ids;
+          committed_tokens.reserve(prep.prompt_ids.size() + static_cast<size_t>(req.max_tokens));
         }
 
         for (int32_t step = 0; step < req.max_tokens; ++step) {
@@ -1987,9 +2131,9 @@ int main(int argc, char** argv) {
       if (captured_verdict) {
         oss << ",\"verdict_option_logits\":" << fmt_f32_array(verdict_option_logits);
       }
-      oss << ",\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+      oss << ",\"usage\":{\"prompt_tokens\":" << prep.prompt_ids.size()
           << ",\"completion_tokens\":" << generated.size()
-          << ",\"total_tokens\":" << (prompt_ids.size() + generated.size()) << "}}";
+          << ",\"total_tokens\":" << (prep.prompt_ids.size() + generated.size()) << "}}";
       return {200, oss.str(), "application/json"};
     };
 
@@ -2025,7 +2169,10 @@ int main(int argc, char** argv) {
             ? opts.http_threads
             : std::min<int32_t>(64, std::max<int32_t>(8, opts.eng.num_slots * 2)));
 
-    constexpr size_t kMaxBodyBytes = 16ull << 20;
+    const size_t max_body_bytes =
+        (engine.has_vision() || engine.has_audio()) ? (64ull << 20) : (16ull << 20);
+    const kps::serve::dory2::Dory2MultimodalParseOptions mm_parse_opts{
+        engine.has_vision(), engine.has_audio(), opts.vision_max_tokens, opts.media_root};
     auto handle_client = [&](int cfd) {
       timeval tv{30, 0};
       const int nodelay = 1;
@@ -2034,8 +2181,8 @@ int main(int argc, char** argv) {
       (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
       std::string raw;
-      if (read_http_request_fd(cfd, kMaxBodyBytes, raw)) {
-        const auto req = kps::serve::parse_http_request(raw, kMaxBodyBytes);
+      if (read_http_request_fd(cfd, max_body_bytes, raw)) {
+        const auto req = kps::serve::parse_http_request(raw, max_body_bytes);
         kps::serve::HttpRouteResponse resp{404, "{\"error\":{\"message\":\"unknown route\"}}", "application/json"};
         if (!req.ok) {
           resp = {req.refusal_status,
@@ -2048,6 +2195,10 @@ int main(int argc, char** argv) {
                << "\",\"loops\":" << opts.eng.default_loops
                << ",\"tracked_vram_mib\":"
                << (engine.tracked_vram_bytes() / (1024ull * 1024ull))
+               << ",\"biweave_vision_ready\":" << (engine.has_vision() ? "true" : "false")
+               << ",\"biweave_audio_ready\":" << (engine.has_audio() ? "true" : "false")
+               << ",\"vision_host_weights_bytes\":" << engine.vision_host_weights_bytes()
+               << ",\"audio_host_weights_bytes\":" << engine.audio_host_weights_bytes()
                << ",\"prefix_hits\":" << st.prefix_hits
                << ",\"prefix_misses\":" << st.prefix_misses
                << ",\"prefix_tokens_saved\":" << st.prefix_tokens_saved
@@ -2070,9 +2221,14 @@ int main(int argc, char** argv) {
                     req.target == "/v1/dory/score" || req.target == "/v1/dory/snapshot" ||
                     req.target == "/v1/dory/rewind")) {
           DoryApiRequest dreq;
+          std::string perr;
           const bool is_chat = (req.target == "/v1/chat/completions");
-          if (!parse_dory_request(req.body_view(), is_chat, dreq)) {
-            resp = {400, "{\"error\":{\"message\":\"malformed JSON request body\"}}", "application/json"};
+          if (!parse_dory_request(req.body_view(), is_chat, mm_parse_opts, dreq, perr)) {
+            resp = {400,
+                    "{\"error\":{\"message\":\"" +
+                        json_escape(perr.empty() ? std::string("malformed JSON request body") : perr) +
+                        "\"}}",
+                    "application/json"};
           } else if (req.target == "/v1/dory/snapshot") {
             resp = handle_snapshot(dreq);
           } else if (req.target == "/v1/dory/rewind") {
@@ -2103,7 +2259,9 @@ int main(int argc, char** argv) {
               << " slots=" << opts.eng.num_slots << " http_threads=" << n_http_threads
               << " batch_wait_us=" << sched_cfg.batch_wait_us
               << " prefix_cache=" << (sched_cfg.prefix_cache.enabled ? "on" : "off")
-              << " loops=" << opts.eng.default_loops << "\n";
+              << " loops=" << opts.eng.default_loops
+              << " biweave_vision_ready=" << (engine.has_vision() ? 1 : 0)
+              << " biweave_audio_ready=" << (engine.has_audio() ? 1 : 0) << "\n";
 
     while (!g_stop_server.load(std::memory_order_acquire)) {
       pollfd pfd{listen_fd, POLLIN, 0};
