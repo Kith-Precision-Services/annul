@@ -36,4 +36,4 @@ jobs:
           cmake --build build -j"$(nproc)"
 
       - name: Run full CTest suite
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: ctest --test-dir build --output-on-failure --timeout 900 -j"$(nproc)"

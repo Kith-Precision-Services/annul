@@ -301,6 +301,7 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
     if (step_delay_us_ > 0) {
       std::this_thread::sleep_for(std::chrono::microseconds(step_delay_us_));
     }
+    if (while_writing && frame.decode_owners > 0) while_writing();
 
     std::lock_guard<std::mutex> lock(mu_);
     const int32_t max_slots = static_cast<int32_t>(slots_.size());
@@ -309,7 +310,6 @@ class MockHearthAqlBackend final : public HearthAqlBackend {
       return false;
     }
 
-    if (while_writing && frame.decode_owners > 0) while_writing();
     ++total_frames_;
     if (frame.decode_owners > 0 && frame.prefill_owners > 0) ++mixed_frames_;
     if (frame.decode_owners > max_decode_owners_) max_decode_owners_ = frame.decode_owners;
@@ -1304,7 +1304,10 @@ void test_a_page_given_less_time(const TokenizerTable& tok) {
 // Her half hour runs out while she is already back and waits for the server to look: her page is still hers. One who comes
 // after it has run out finds nothing, however late the server looks.
 void test_a_page_waits_for_its_caller(const TokenizerTable& tok) {
-  MockHearthAqlBackend backend(tok, [&](const std::string&) {
+  MockHearthAqlBackend backend(tok, [&](const std::string& p) {
+    if (p.find("long answer") != std::string::npos) {
+      return encode_harmony_script(tok, "<|channel|>final<|message|>One two three four five<|return|>");
+    }
     return encode_harmony_script(tok, "<|channel|>final<|message|>Hello<|return|>");
   });
   HearthServerConfig cfg;
@@ -1355,14 +1358,19 @@ void test_a_page_waits_for_its_caller(const TokenizerTable& tok) {
     assert(r.http_status == 200);
   };
   std::atomic<int> steps{0};
-  backend.while_writing = [&] { ++steps; std::this_thread::sleep_for(std::chrono::milliseconds(400)); };
+  std::atomic<bool> hold_writer{true};
+  backend.while_writing = [&] {
+    if (++steps == 1) {
+      while (hold_writer.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
   std::thread writer([&] { pinned("A long answer, please.", "his", 3); });
   while (steps < 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   std::thread waits([&] { pinned("Tell me about the river.", "her", 3); });
   while (!queued()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   passed += 31 * 60;
-  const int then = steps;
-  while (steps < then + 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  hold_writer = false;
+  while (steps < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   assert(cached() == 0);
   writer.join();
   waits.join();
