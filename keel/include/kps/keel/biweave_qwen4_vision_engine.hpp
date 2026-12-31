@@ -473,41 +473,60 @@ struct BiweaveVisionProjector {
   void forward(
       std::span<const float> merged_4608,
       int32_t n_tokens,
-      std::vector<float>& out_hidden) const {
+      std::vector<float>& out_hidden,
+      int32_t num_threads = 0) const {
     const size_t N = static_cast<size_t>(n_tokens);
     const size_t I = static_cast<size_t>(in_dim);
     const size_t O = static_cast<size_t>(out_dim);
     out_hidden.resize(N * O);
-    std::vector<float> mid(O);
+    if (N == 0) return;
 
-    for (size_t t = 0; t < N; ++t) {
-      const float* x = merged_4608.data() + t * I;
-      for (size_t r = 0; r < O; ++r) {
-        const float* wr = fc1_w.data() + r * I;
-        float acc = fc1_b.empty() ? 0.0f : fc1_b[r];
-        for (size_t c = 0; c < I; ++c) acc += x[c] * wr[c];
-        mid[r] = detail::gelu_exact_erf(acc);
-      }
-      float* y = out_hidden.data() + t * O;
-      double sum_sq = 0.0;
-      for (size_t r = 0; r < O; ++r) {
-        const float* wr = fc2_w.data() + r * O;
-        float acc = fc2_b.empty() ? 0.0f : fc2_b[r];
-        for (size_t c = 0; c < O; ++c) acc += mid[c] * wr[c];
-        y[r] = acc;
-        sum_sq += static_cast<double>(acc) * static_cast<double>(acc);
-      }
-      const float inv_rms = static_cast<float>(
-          1.0 / std::sqrt(sum_sq / static_cast<double>(O) + static_cast<double>(norm_eps)));
-      if (norm_mode == BiweaveAdapterNormMode::WeightlessRmsNorm) {
-        for (size_t r = 0; r < O; ++r) y[r] *= inv_rms;
-      } else {
+    const size_t hw = static_cast<size_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+    const size_t raw_nt = std::clamp<size_t>((num_threads > 0) ? static_cast<size_t>(num_threads) : hw, 1u, N);
+    const size_t nt = (N * O * (I + O) < 262144u) ? 1u : raw_nt;
+
+    auto worker = [&](size_t tid) {
+      const size_t t0 = (N * tid) / nt;
+      const size_t t1 = (N * (tid + 1u)) / nt;
+      std::vector<float> mid(O);
+      for (size_t t = t0; t < t1; ++t) {
+        const float* x = merged_4608.data() + t * I;
         for (size_t r = 0; r < O; ++r) {
-          const float g = (r < norm_gamma.size()) ? norm_gamma[r] : 1.0f;
-          y[r] = (y[r] * inv_rms) * g;
+          const float* wr = fc1_w.data() + r * I;
+          float acc = fc1_b.empty() ? 0.0f : fc1_b[r];
+          for (size_t c = 0; c < I; ++c) acc += x[c] * wr[c];
+          mid[r] = detail::gelu_exact_erf(acc);
+        }
+        float* y = out_hidden.data() + t * O;
+        double sum_sq = 0.0;
+        for (size_t r = 0; r < O; ++r) {
+          const float* wr = fc2_w.data() + r * O;
+          float acc = fc2_b.empty() ? 0.0f : fc2_b[r];
+          for (size_t c = 0; c < O; ++c) acc += mid[c] * wr[c];
+          y[r] = acc;
+          sum_sq += static_cast<double>(acc) * static_cast<double>(acc);
+        }
+        const float inv_rms = static_cast<float>(
+            1.0 / std::sqrt(sum_sq / static_cast<double>(O) + static_cast<double>(norm_eps)));
+        if (norm_mode == BiweaveAdapterNormMode::WeightlessRmsNorm) {
+          for (size_t r = 0; r < O; ++r) y[r] *= inv_rms;
+        } else {
+          for (size_t r = 0; r < O; ++r) {
+            const float g = (r < norm_gamma.size()) ? norm_gamma[r] : 1.0f;
+            y[r] = (y[r] * inv_rms) * g;
+          }
         }
       }
+    };
+
+    if (nt <= 1u) {
+      worker(0);
+      return;
     }
+    std::vector<std::thread> pool;
+    pool.reserve(nt);
+    for (size_t t = 0; t < nt; ++t) pool.emplace_back(worker, t);
+    for (auto& th : pool) th.join();
   }
 };
 
