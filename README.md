@@ -171,7 +171,7 @@ cmake --build build-aql --target annul_vellum_serve annul_vellum_executor annul_
 **Option A — `Muse Glimmer 1.5` (30B FITQ2) on a single 8–24 GB NVIDIA GPU (`sm_80` A100, `sm_86` RTX 30xx, `sm_89` RTX 40xx / L4):**
 
 ```sh
-# 1. Download a ready-made zero-spill .cubin for your card (or compile from source below):
+# 1. Download a pre-built .cubin for your card (or compile from source below):
 #    https://github.com/Kith-Precision-Services/annul/releases/tag/muse-cuda-cubins-v1
 curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/muse_sm86.cubin
 curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/SHA256SUMS

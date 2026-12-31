@@ -144,7 +144,7 @@ cmake --build build-aql --target annul_muse_serve annul_muse_engine_test -j
 ### 2. NVIDIA Catalyst-CUDA (`sm_80` / `sm_86` / `sm_89` / `sm_120`, zero `libcudart`/`libcublas`)
 
 ```bash
-# Option 1 (Fastest) — Download a ready-made zero-spill .cubin from GitHub Releases and verify SHA-256:
+# Option 1 (Fastest) — Download a pre-built .cubin from GitHub Releases and verify SHA-256:
 #   https://github.com/Kith-Precision-Services/annul/releases/tag/muse-cuda-cubins-v1
 curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/muse_sm86.cubin
 curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/SHA256SUMS
