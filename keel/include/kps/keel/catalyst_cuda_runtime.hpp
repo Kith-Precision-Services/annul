@@ -500,6 +500,12 @@ inline void inspect_cubin_elf(const std::vector<uint8_t>& bytes, CubinElfInfo& o
   out.is_elf64_cuda = true;
   out.os_abi = bytes[7];
   out.abi_version = bytes[8];
+  // ELF64 EM_CUDA encodes the target SM architecture (e.g. 0x50=sm_80, 0x56=sm_86, 0x59=sm_89,
+  // 0x78=sm_120) in e_flags low byte (EF_CUDA_SM), even when .note.nv.cuinfo is absent.
+  const uint32_t e_flags = rd32(48u);
+  if (const uint16_t flag_sm = static_cast<uint16_t>(e_flags & 0xFFu); flag_sm >= 50u && flag_sm <= 250u) {
+    out.sm_arch = flag_sm;
+  }
 
   const uint64_t shoff = rd64(40u);
   const uint16_t shentsize = rd16(58u);
