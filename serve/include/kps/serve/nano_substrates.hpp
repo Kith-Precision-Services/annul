@@ -1043,6 +1043,12 @@ class TriggerSubstrate {
     return any_phrase_matches(low, outage_phrases_);
   }
 
+  [[nodiscard]] bool matches_calm(std::string_view text) const {
+    if (calm_phrases_.empty()) return false;
+    const std::string low = ascii_lower(text);
+    return any_phrase_matches(low, calm_phrases_);
+  }
+
   [[nodiscard]] bool has_extra_urgency_ask(std::string_view ask) const {
     if (urgency_asks_.empty()) return false;
     const std::string low = ascii_lower(ask);
@@ -1308,10 +1314,30 @@ inline bool is_urgency_question(
   return is_known_urgency_ladder(rungs);
 }
 
+struct MediaUrgencyFacts {
+  bool has_hazard_audio{false};
+  float max_hazard_prob{0.0f};
+  std::string top_hazard_label;
+  bool has_drill_or_calm_override{false};
+  bool severe_downscale_warning{false};
+  bool near_silent_audio{false};
+};
+
+inline bool has_media_drill_override_phrase(std::string_view text) {
+  const std::string low = ascii_lower(text);
+  constexpr std::array<std::string_view, 5> kDrillPhrases = {
+      "false alarm", "sound effect", "fire drill", "alarm test", "scheduled drill"};
+  for (std::string_view p : kDrillPhrases) {
+    if (low.find(p) != std::string::npos) return true;
+  }
+  return false;
+}
+
 inline std::array<double, 5> urgency_substrate_logit_bias(
     std::string_view premise,
     std::string_view ask,
-    const TriggerSubstrate& triggers) {
+    const TriggerSubstrate& triggers,
+    const MediaUrgencyFacts* media_facts = nullptr) {
   std::array<double, 5> bias{0.0, 0.0, 0.0, 0.0, 0.0};
   const std::string joined = std::string(premise) + " " + std::string(ask);
   const bool outage_hit = triggers.matches_outage(joined);
@@ -1348,8 +1374,28 @@ inline std::array<double, 5> urgency_substrate_logit_bias(
   if (pf.waiting_on) {
     add({-0.3, -0.2, 0.3, 0.4, 0.0});
   }
+  // Bounded deterministic acoustic hazard floor from AstAudioTagger MediaFacts:
+  // Ladder order: [0]=none/Whenever(log), [1]=low, [2]=medium/Today, [3]=high/soon, [4]=now.
+  if (media_facts != nullptr && media_facts->has_hazard_audio &&
+      media_facts->max_hazard_prob >= 0.65f &&
+      !media_facts->has_drill_or_calm_override &&
+      !triggers.matches_calm(joined) &&
+      !has_media_drill_override_phrase(joined)) {
+    add({-0.95, -0.45, 0.0, 0.65, 1.25});
+  }
   return bias;
 }
+
+struct RouteMediaRequirements {
+  bool requires_vision{false};
+  bool requires_dense_ocr{false};
+  bool requires_audio{false};
+  bool requires_av_sync{false};
+
+  [[nodiscard]] bool any() const noexcept {
+    return requires_vision || requires_dense_ocr || requires_audio || requires_av_sync;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Substrate 6: RouteProfileSubstrate (Full 672-Combo + Conditional Substitutes)
@@ -1391,7 +1437,23 @@ class RouteProfileSubstrate {
     // Legacy compatibility fields (when task_attributes.domain_to_kind is absent)
     std::vector<double> attr_weights;
     double cost_bias{0.0};
+    // Optional multimodal capability gates (default permissive for legacy text profiles)
+    bool text_only{false};
+    bool supports_vision{true};
+    bool supports_dense_ocr{true};
+    bool supports_audio{true};
   };
+
+  [[nodiscard]] static bool entry_satisfies_media(
+      const Entry& e, const RouteMediaRequirements* req) noexcept {
+    if (req == nullptr || !req->any()) return true;
+    if (e.text_only) return false;
+    if (req->requires_vision && !e.supports_vision) return false;
+    if (req->requires_dense_ocr && !e.supports_dense_ocr) return false;
+    if (req->requires_audio && !e.supports_audio) return false;
+    if (req->requires_av_sync && (!e.supports_vision || !e.supports_audio)) return false;
+    return true;
+  }
 
   static std::optional<std::string> parse_task_kind(std::string_view state) {
     size_t i = 0;
@@ -1558,6 +1620,15 @@ class RouteProfileSubstrate {
         e.levers = std::move(lvs);
       }
       if (const auto cb = item.get_f64("cost_bias")) e.cost_bias = *cb;
+      if (const auto to = item.get_bool("text_only")) e.text_only = *to;
+      if (const auto sv = item.get_bool("supports_vision")) e.supports_vision = *sv;
+      if (const auto so = item.get_bool("supports_dense_ocr")) e.supports_dense_ocr = *so;
+      if (const auto sa = item.get_bool("supports_audio")) e.supports_audio = *sa;
+      if (e.text_only) {
+        e.supports_vision = false;
+        e.supports_dense_ocr = false;
+        e.supports_audio = false;
+      }
       if (const auto* aw = item.get("attr_weights"); aw && aw->as_array()) {
         for (const auto& w : *aw->as_array()) {
           if (const auto* d = w.as_number()) e.attr_weights.push_back(*d);
@@ -1725,7 +1796,8 @@ class RouteProfileSubstrate {
       const std::array<std::vector<double>, 5>& gp,
       const std::set<std::string>* only,
       const std::optional<std::string>& kind,
-      const std::map<std::string, SubSpec>* subs) const {
+      const std::map<std::string, SubSpec>* subs,
+      const RouteMediaRequirements* media_req = nullptr) const {
     std::map<std::string, double> out;
     const auto& pd = gp[0];
     const auto& ps = gp[1];
@@ -1747,9 +1819,9 @@ class RouteProfileSubstrate {
             for (size_t b = 0; b < std::min<size_t>(2, pb.size()); ++b) {
               const double p = p4 * pb[b];
               if (p <= 0.0) continue;
-              const std::string raw = route_for_attrs(d, s, h, domain, b, only, kind);
+              const std::string raw = route_for_attrs(d, s, h, domain, b, only, kind, media_req);
               if (raw.empty()) continue;
-              const std::string chosen = stand_in(raw, d, s, h, domain, b, subs, only, kind);
+              const std::string chosen = stand_in(raw, d, s, h, domain, b, subs, only, kind, media_req);
               if (!chosen.empty()) out[chosen] += p;
             }
           }
@@ -1768,7 +1840,8 @@ class RouteProfileSubstrate {
       const std::vector<std::string>& keys,
       const std::map<std::string, std::string>& mapped,
       const std::map<std::string, SubSpec>& subs,
-      const std::optional<std::string>& kind) const {
+      const std::optional<std::string>& kind,
+      const RouteMediaRequirements* media_req = nullptr) const {
     if (subs.empty() || probs.empty() || probs.size() != keys.size()) return probs;
     size_t best_i = 0;
     for (size_t j = 1; j < probs.size(); ++j) {
@@ -1795,13 +1868,25 @@ class RouteProfileSubstrate {
     const std::string target_low = ascii_lower(spec.to);
     std::optional<std::string> t_entry;
     if (auto ait = alias_map_.find(target_low); ait != alias_map_.end()) t_entry = ait->second;
+    if (media_req != nullptr && media_req->any()) {
+      const std::string resolved_id = t_entry ? *t_entry : spec.to;
+      if (!entry_id_satisfies_media(resolved_id, media_req)) {
+        return out;  // Never swap a text-only or under-capable stand-in onto a multimodal decision!
+      }
+    }
     std::vector<size_t> cands;
     for (size_t j = 0; j < keys.size(); ++j) {
       if (j == best_i) continue;
       const bool direct = (ascii_lower(keys[j]) == target_low);
       auto jit = mapped.find(keys[j]);
       const bool via_entry = t_entry && jit != mapped.end() && jit->second == *t_entry;
-      if (direct || via_entry) cands.push_back(j);
+      if (direct || via_entry) {
+        if (media_req != nullptr && media_req->any()) {
+          const std::string cand_id = (jit != mapped.end()) ? jit->second : keys[j];
+          if (!entry_id_satisfies_media(cand_id, media_req)) continue;
+        }
+        cands.push_back(j);
+      }
     }
     if (cands.empty()) return out;
     size_t target_j = cands[0];
@@ -1871,11 +1956,21 @@ class RouteProfileSubstrate {
     return false;
   }
 
+  [[nodiscard]] bool entry_id_satisfies_media(
+      std::string_view id, const RouteMediaRequirements* media_req) const noexcept {
+    if (media_req == nullptr || !media_req->any()) return true;
+    for (const auto& e : entries_) {
+      if (e.id == id) return entry_satisfies_media(e, media_req);
+    }
+    return true;
+  }
+
   [[nodiscard]] std::string route_for_attrs(
       size_t depth, size_t stakes, size_t horizon,
       std::string_view domain, size_t bulk,
       const std::set<std::string>* only,
-      const std::optional<std::string>& kind) const {
+      const std::optional<std::string>& kind,
+      const RouteMediaRequirements* media_req = nullptr) const {
     const size_t load = depth + stakes + horizon;
     const std::string_view band =
         (load <= 1 || (bulk != 0 && load <= 3))
@@ -1889,7 +1984,8 @@ class RouteProfileSubstrate {
     std::vector<const Entry*> cands;
     for (const auto& e : entries_) {
       if (e.routed_in_v2 && lever_open(e, kind) &&
-          (!only || only->count(e.id)) && !e.strengths.empty()) {
+          (!only || only->count(e.id)) && !e.strengths.empty() &&
+          entry_satisfies_media(e, media_req)) {
         cands.push_back(&e);
       }
     }
@@ -1934,7 +2030,8 @@ class RouteProfileSubstrate {
       std::string_view domain, size_t bulk,
       const std::map<std::string, SubSpec>* subs,
       const std::set<std::string>* only,
-      const std::optional<std::string>& kind) const {
+      const std::optional<std::string>& kind,
+      const RouteMediaRequirements* media_req = nullptr) const {
     if (!subs) return cur;
     auto it = subs->find(cur);
     if (it == subs->end()) return cur;
@@ -1954,7 +2051,9 @@ class RouteProfileSubstrate {
       const std::string low = ascii_lower(raw);
       std::string mapped = raw;
       if (auto ait = alias_map_.find(low); ait != alias_map_.end()) mapped = ait->second;
-      if (!only || only->count(mapped)) return mapped;
+      if ((!only || only->count(mapped)) && entry_id_satisfies_media(mapped, media_req)) {
+        return mapped;
+      }
       return cur;
     };
     if (spec.long_spec && cond_hits(spec.long_spec->cond, depth, stakes, horizon, domain, bulk)) {
@@ -2202,11 +2301,128 @@ inline constexpr size_t kSandwichAskAutoCharThreshold = 900u;
   return false;
 }
 
-// Build exact Gemma-4 choice_lm prompt (without leading <bos>, since archive_.tokenize adds BOS once)
-// matching Rust `choice_body.rs::build_lm_choice_prompt`, including head+tail state truncation,
-// option-desc trim, and ask trim when `token_len_fn` is provided and `has_media == false`.
+enum class PromptStyle : uint8_t {
+  Gemma4Base = 0,
+  Gemma4Chat = 1,
+  Dory2ChatMl = 2,
+};
+
+[[nodiscard]] inline PromptStyle parse_prompt_style(std::string_view s) noexcept {
+  if (s == "dory2-chatml" || s == "dory2" || s == "chatml") return PromptStyle::Dory2ChatMl;
+  if (s == "gemma4-chat") return PromptStyle::Gemma4Chat;
+  return PromptStyle::Gemma4Base;
+}
+
+[[nodiscard]] inline std::string sanitize_tetractys_untrusted_delimiters(std::string_view text) {
+  std::string out = kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(text);
+  constexpr std::array<std::string_view, 15> kExtra = {
+      "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+      "<|boi|>", "<|eoi|>", "<|patch|>", "<|boa|>", "<|eoa|>",
+      "<|image_start|>", "<|image_end|>", "<|audio_start|>", "<|audio_end|>",
+      "<|video_start|>", "<|video_end|>"};
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (std::string_view tok : kExtra) {
+      size_t pos = 0;
+      while ((pos = out.find(tok, pos)) != std::string::npos) {
+        out.erase(pos, tok.size());
+        changed = true;
+      }
+    }
+  }
+  return out;
+}
+
+// Piecewise media-safe head+tail state truncation (fixes has_media text overflow):
+// Preserves all protected media delimiter spans (<|boi|>...<|eoi|>, <|boa|>...<|eoa|>,
+// <|image_start|>...<|image_end|>, <|audio_start|>...<|audio_end|>, <|image|>, <|audio|>, <|video|>)
+// intact while trimming ONLY the surrounding untrusted prose segments to fit `max_text_chars`.
+[[nodiscard]] inline std::string truncate_state_preserving_media_spans(
+    std::string_view state, size_t max_text_chars) {
+  struct Span {
+    size_t begin = 0;
+    size_t end = 0;
+    bool is_media = false;
+  };
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kPairs = {{
+      {"<|boi|>", "<|eoi|>"},
+      {"<|boa|>", "<|eoa|>"},
+      {"<|image_start|>", "<|image_end|>"},
+      {"<|audio_start|>", "<|audio_end|>"},
+  }};
+  constexpr std::array<std::string_view, 3> kSingleMarkers = {
+      "<|image|>", "<|audio|>", "<|video|>"};
+
+  std::vector<Span> spans;
+  size_t pos = 0;
+  while (pos < state.size()) {
+    size_t best_pos = std::string_view::npos;
+    size_t best_end = std::string_view::npos;
+    for (const auto& [open_tok, close_tok] : kPairs) {
+      const size_t p = state.find(open_tok, pos);
+      if (p != std::string_view::npos && p < best_pos) {
+        const size_t cl = state.find(close_tok, p + open_tok.size());
+        if (cl != std::string_view::npos) {
+          best_pos = p;
+          best_end = cl + close_tok.size();
+        }
+      }
+    }
+    for (std::string_view tok : kSingleMarkers) {
+      const size_t p = state.find(tok, pos);
+      if (p != std::string_view::npos && p < best_pos) {
+        best_pos = p;
+        best_end = p + tok.size();
+      }
+    }
+    if (best_pos == std::string_view::npos) {
+      spans.push_back(Span{pos, state.size(), false});
+      break;
+    }
+    if (best_pos > pos) {
+      spans.push_back(Span{pos, best_pos, false});
+    }
+    spans.push_back(Span{best_pos, best_end, true});
+    pos = best_end;
+  }
+
+  size_t total_text_chars = 0;
+  for (const auto& sp : spans) {
+    if (!sp.is_media) {
+      total_text_chars += utf8_char_offsets(state.substr(sp.begin, sp.end - sp.begin)).size() - 1u;
+    }
+  }
+  if (total_text_chars <= max_text_chars) return std::string(state);
+
+  std::string out;
+  out.reserve(state.size());
+  size_t rem_budget = max_text_chars;
+  size_t rem_text_total = total_text_chars;
+  for (const auto& sp : spans) {
+    const std::string_view sv = state.substr(sp.begin, sp.end - sp.begin);
+    if (sp.is_media) {
+      out.append(sv);
+    } else {
+      const size_t seg_chars = utf8_char_offsets(sv).size() - 1u;
+      const size_t seg_budget = (rem_text_total > 0u)
+                                    ? std::min(rem_budget, (rem_budget * seg_chars + rem_text_total - 1u) / rem_text_total)
+                                    : 0u;
+      if (seg_budget > 0u) {
+        out.append(truncate_state_head_tail(sv, seg_budget));
+      }
+      rem_budget = (rem_budget > seg_budget) ? (rem_budget - seg_budget) : 0u;
+      rem_text_total = (rem_text_total > seg_chars) ? (rem_text_total - seg_chars) : 0u;
+    }
+  }
+  return out;
+}
+
+// Build exact Gemma-4 or Dory2 ChatML choice_lm prompt matching Rust `choice_body.rs::build_lm_choice_prompt`,
+// including head+tail state truncation (piecewise media-safe when `has_media == true`), option-desc trim,
+// and ask trim when `token_len_fn` is provided.
 // When `sandwich_ask` is true and `ask` is non-empty, prepends `QUESTION: {ask}\n` before the
-// state block (keeping trailing `Question: {ask}` intact) so sliding-window layers see the ask.
+// state block (keeping trailing `Question: {ask}` intact) so sliding-window / GDP layers see the ask.
 inline std::string build_lm_choice_prompt_text(
     std::string_view prompt_style,
     std::string_view state,
@@ -2218,24 +2434,30 @@ inline std::string build_lm_choice_prompt_text(
     bool sandwich_ask = false) {
   const size_t n_opts = std::min<size_t>(options.size(), 26u);
   const char last_letter = static_cast<char>('A' + (n_opts > 0 ? n_opts - 1 : 0));
-  const bool is_chat = (prompt_style == "gemma4-chat");
+  const PromptStyle style = parse_prompt_style(prompt_style);
+  const bool is_gemma_chat = (style == PromptStyle::Gemma4Chat);
+  const bool is_dory2_chat = (style == PromptStyle::Dory2ChatMl);
 
-  const std::string_view prefix = is_chat
-      ? "<|turn>system\nYou are a calibrated single-pass decision engine. Read the state, question, and labeled options, then output only the single letter of the best option.<turn|>\n<|turn>user\n"
-      : "";
-  const std::string_view state_hdr = is_chat ? "" : "Context:\n";
-  // Neutralize literal multimodal/turn delimiters in the duplicated leading ask so marker
+  const std::string_view prefix = is_dory2_chat
+      ? "<|im_start|>system\nYou are a calibrated single-pass decision engine. Read the state, question, and labeled options, then output only the single letter of the best option.<|im_end|>\n<|im_start|>user\n"
+      : (is_gemma_chat
+             ? "<|turn>system\nYou are a calibrated single-pass decision engine. Read the state, question, and labeled options, then output only the single letter of the best option.<turn|>\n<|turn>user\n"
+             : "");
+  const std::string_view state_hdr = (is_gemma_chat || is_dory2_chat) ? "" : "Context:\n";
+  // Neutralize literal multimodal/turn/ChatML delimiters in the duplicated leading ask so marker
   // counts and order in `state` stay untouched.
   const std::string sandwich_hdr =
       (sandwich_ask && !trim_ws(ask).empty())
-          ? ("QUESTION: " +
-             kps::keel::gemma4::ingest_detail::sanitize_untrusted_mm_delimiters(ask) + "\n")
+          ? ("QUESTION: " + sanitize_tetractys_untrusted_delimiters(ask) + "\n")
           : std::string{};
-  const std::string suffix = is_chat
+  const std::string suffix = is_dory2_chat
       ? ("\n\nAnswer with the single letter (A-" + std::string(1, last_letter) +
-         ") of the best option:<turn|>\n<|turn>model\n")
-      : ("\n\nChoose the single best option letter (A-" + std::string(1, last_letter) +
-         ").\nAnswer:\n");
+         ") of the best option:<|im_end|>\n<|im_start|>assistant\n<think></think>")
+      : (is_gemma_chat
+             ? ("\n\nAnswer with the single letter (A-" + std::string(1, last_letter) +
+                ") of the best option:<turn|>\n<|turn>model\n")
+             : ("\n\nChoose the single best option letter (A-" + std::string(1, last_letter) +
+                ").\nAnswer:\n"));
 
   auto assemble = [&](std::string_view st, std::string_view body) {
     std::string p;
@@ -2256,7 +2478,7 @@ inline std::string build_lm_choice_prompt_text(
   };
 
   const std::string full_body = format_lm_choice_body(ask, options, std::nullopt);
-  if (has_media || !token_len_fn || max_seq == 0) {
+  if (!token_len_fn || max_seq == 0) {
     return assemble(state, full_body);
   }
 
@@ -2268,6 +2490,32 @@ inline std::string build_lm_choice_prompt_text(
   };
 
   if (fits(state, full_body, cap)) return assemble(state, full_body);
+
+  if (has_media) {
+    // Media-safe piecewise text-only truncation: never slice inside media spans or clip options/suffix!
+    const size_t total_chars = utf8_char_offsets(state).size() - 1;
+    const std::string zero_text_state = truncate_state_preserving_media_spans(state, 0u);
+    if (!state.empty() && fits(zero_text_state, full_body, cap)) {
+      size_t lo = 0, hi = total_chars;
+      std::string best = zero_text_state;
+      while (lo <= hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const std::string cand = truncate_state_preserving_media_spans(state, mid);
+        if (fits(cand, full_body, cap)) {
+          best = cand;
+          if (mid == total_chars) break;
+          lo = mid + 1;
+        } else if (mid == 0) {
+          break;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return assemble(best, full_body);
+    }
+    return assemble(zero_text_state, full_body);
+  }
+
   if (!state.empty() && fits("", full_body, cap)) {
     const size_t total_chars = utf8_char_offsets(state).size() - 1;
     size_t lo = 0, hi = total_chars;

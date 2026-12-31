@@ -22,6 +22,7 @@
 #include "kps/keel/dory2_biweave_adapter.hpp"
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/keel/tokenizer.hpp"
+#include "kps/serve/dory2_prefix_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -73,6 +74,7 @@ struct Dory2TokenizedMultimodalPrompt {
   std::vector<int32_t> token_ids;
   std::vector<int32_t> vision_rows;  // indexed in clip order [0..total_vis_tokens)
   std::vector<int32_t> audio_rows;   // indexed in chunk order [0..total_aud_tokens)
+  std::vector<Dory2MediaSpanDigest> media_spans;
 
   [[nodiscard]] bool has_scatter() const noexcept {
     return !vision_rows.empty() || !audio_rows.empty();
@@ -598,7 +600,8 @@ namespace detail {
     const kps::keel::TokenizerTable& tok_table,
     const Dory2MultimodalRequest& mm,
     Dory2TokenizedMultimodalPrompt& out,
-    std::string& err) {
+    std::string& err,
+    std::string_view scope_id = {}) {
   out = Dory2TokenizedMultimodalPrompt{};
 
   // Compute clip and audio chunk base offsets so arbitrary video+audio interleaving maps
@@ -646,10 +649,31 @@ namespace detail {
           err = "vision segment exceeds clip token count";
           return false;
         }
+        const int32_t span_start = static_cast<int32_t>(out.token_ids.size());
         for (int32_t k = 0; k < seg.num_tokens; ++k) {
           const int32_t row = static_cast<int32_t>(out.token_ids.size());
           out.token_ids.push_back(placeholder_id);
           out.vision_rows[base + static_cast<size_t>(k)] = row;
+        }
+        {
+          Dory2MediaSpanDigest dig{};
+          dig.start_tok = span_start;
+          dig.num_tok = seg.num_tokens;
+          dig.modality_slot_id = 0u;  // vision.primary.qwen4_vit
+          const auto& cl = mm.vision_clips[seg.media_index];
+          kps::keel::gemma4::Sha256Hasher ch;
+          ch.update_str("biweave_vis_clip_v1");
+          ch.update_u64_le(cl.content_hash);
+          ch.update_u32_le(static_cast<uint32_t>(seg.token_offset));
+          ch.update_u32_le(static_cast<uint32_t>(seg.num_tokens));
+          dig.content_sha256 = ch.finalize();
+          kps::keel::gemma4::Sha256Hasher ph;
+          ph.update_u32_le(static_cast<uint32_t>(cl.grid_t));
+          ph.update_u32_le(static_cast<uint32_t>(cl.grid_h));
+          ph.update_u32_le(static_cast<uint32_t>(cl.grid_w));
+          dig.params_sha256 = ph.finalize();
+          dig.scope_id.assign(scope_id.begin(), scope_id.end());
+          out.media_spans.push_back(std::move(dig));
         }
         break;
       }
@@ -663,10 +687,25 @@ namespace detail {
           err = "audio segment exceeds chunk token count";
           return false;
         }
+        const int32_t span_start = static_cast<int32_t>(out.token_ids.size());
         for (int32_t k = 0; k < seg.num_tokens; ++k) {
           const int32_t row = static_cast<int32_t>(out.token_ids.size());
           out.token_ids.push_back(placeholder_id);
           out.audio_rows[base + static_cast<size_t>(k)] = row;
+        }
+        {
+          Dory2MediaSpanDigest dig{};
+          dig.start_tok = span_start;
+          dig.num_tok = seg.num_tokens;
+          dig.modality_slot_id = 2u;  // hearing.primary.qwen3_aut
+          const auto& ac = mm.audio_chunks[seg.media_index];
+          dig.content_sha256 = ac.content_sha256;
+          kps::keel::gemma4::Sha256Hasher ph;
+          ph.update_u32_le(ac.sample_rate);
+          ph.update_u32_le(static_cast<uint32_t>(seg.num_tokens));
+          dig.params_sha256 = ph.finalize();
+          dig.scope_id.assign(scope_id.begin(), scope_id.end());
+          out.media_spans.push_back(std::move(dig));
         }
         break;
       }

@@ -1676,6 +1676,7 @@ int main(int argc, char** argv) {
       std::vector<int32_t> vis_rows;
       std::vector<float> aud_embeds;
       std::vector<int32_t> aud_rows;
+      std::vector<kps::serve::dory2::Dory2MediaSpanDigest> media_spans;
 
       [[nodiscard]] bool has_multimodal() const noexcept {
         return !vis_rows.empty() || !aud_rows.empty();
@@ -1710,6 +1711,7 @@ int main(int argc, char** argv) {
       out.prompt_ids = std::move(tok_mm.token_ids);
       out.vis_rows = std::move(tok_mm.vision_rows);
       out.aud_rows = std::move(tok_mm.audio_rows);
+      out.media_spans = std::move(tok_mm.media_spans);
 
       if (!req.multimodal.vision_clips.empty()) {
         double vis_ms = 0.0;
@@ -1933,8 +1935,9 @@ int main(int argc, char** argv) {
           }
         }
 
-        if (req.reset.value_or(true) && req.snapshot_id.empty() && !has_mm) {
-          cache.on_slot_committed(req.slot, prep.prompt_ids);
+        if (req.reset.value_or(true) && req.snapshot_id.empty() &&
+            (!has_mm || !prep.media_spans.empty())) {
+          cache.on_slot_committed(req.slot, prep.prompt_ids, loops, prep.media_spans);
         } else {
           cache.invalidate_slot(req.slot);
         }
@@ -1977,7 +1980,9 @@ int main(int argc, char** argv) {
           ~ScatterGuard() { if (e != nullptr) e->clear_pending_multimodal_scatter(); }
         } scatter_guard{&eng};
         std::string gerr;
-        const bool clean_from_zero = req.reset.value_or(true) && req.snapshot_id.empty() && !has_mm;
+        const bool clean_from_zero =
+            req.reset.value_or(true) && req.snapshot_id.empty() &&
+            (!has_mm || !prep.media_spans.empty());
         if (!req.snapshot_id.empty()) {
           if constexpr (kps::serve::dory2::HasDory2Snapshots<std::decay_t<decltype(eng)>>) {
             int32_t rpos = 0;
@@ -2097,7 +2102,7 @@ int main(int argc, char** argv) {
         }
 
         if (clean_from_zero) {
-          cache.on_slot_committed(req.slot, committed_tokens);
+          cache.on_slot_committed(req.slot, committed_tokens, loops, prep.media_spans);
         } else {
           cache.invalidate_slot(req.slot);
         }
