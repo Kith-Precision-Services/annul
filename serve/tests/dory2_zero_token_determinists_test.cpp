@@ -396,6 +396,73 @@ void test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recove
   std::printf("[PASS] test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery\n");
 }
 
+
+void test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows() {
+  using namespace kps::serve::dory2_det;
+
+  // 1. Noun-bridge polarity ("exceeds the maximum of 250 ms", "below the minimum of 30 minutes"),
+  //    unified out-of-band `[q1, q2]` interval (`0` spurious out-of-band TRUEs!), `change_freeze`
+  //    cross-clause delta-bleed immunity, post-threshold `"above baseline"` delta detection, and
+  //    single-cutpoint `(P, ~P)` option-complement collapse:
+  const std::string ask =
+      "Evaluate release decision.";
+  const std::vector<std::pair<std::string, std::string>> opts = {
+      {"abort", "Abort if p99 latency exceeds the maximum of 250 ms or error rate is more than 0.20% above baseline"},
+      {"pause", "Pause if soak duration is below the minimum of 30 minutes or error rate increase is between 0.10 pp and 0.20 pp"},
+      {"advance", "Advance if no change freeze is active and p99 latency is below 250 ms and soak duration is 30 minutes or more"},
+  };
+  // Healthy canary: error_rate 0.30% -> 0.35% (+0.05 pp; absolute 0.35% > 0.20% would be a false-TRUE
+  // if `"above baseline"` were missed!), p99_ms 190 -> 210 ms (<= 250 ms), soak = 45 min (>= 30 min):
+  const std::string healthy_state =
+      "baseline_error_rate: 0.30%, canary_error_rate: 0.35%, "
+      "baseline_p99_latency: 190 ms, canary_p99_latency: 210 ms, "
+      "soak_duration: 45 min, max_cpu_pct: 85%, cpu_pct: 42%, change_freeze: false";
+  const auto led_healthy = build_zero_token_factual_ledger(healthy_state, ask, opts);
+  assert(led_healthy.applied);
+  // EVERY single breach/hold/band predicate on this healthy state MUST certify FALSE (`predicates_true == 0`!)
+  assert(led_healthy.predicates_true == 0u);
+  assert(led_healthy.predicates_false == 4u);
+  assert(led_healthy.rendered_appendix.find("canary_p99_latency (210 ms) > 250 ms: FALSE") != std::string::npos);
+  assert(led_healthy.rendered_appendix.find("error_rate_delta (0.05%) > 0.2%: FALSE") != std::string::npos);
+  assert(led_healthy.rendered_appendix.find("soak_duration (45 min) < 30 min: FALSE") != std::string::npos);
+  assert(led_healthy.rendered_appendix.find("0.1 pp <= error_rate_delta_pp (0.05 pp) <= 0.2 pp: FALSE [interval]") !=
+         std::string::npos);
+  // Distractor `max_cpu_pct` MUST NOT bloat explicit-rubric ledgers!
+  assert(led_healthy.rendered_appendix.find("cpu_pct") == std::string::npos);
+
+  // 2. Natural English calendar dates (`Month DD, YYYY`, `Mon. DDth, YYYY`, `DD Mon YYYY`, `MM/DD/YYYY`),
+  //    3-date post-threshold `"within 30 days of delivery"` / `"31-60 days after delivery"` / `"after 60 days"`,
+  //    rubric-unique lifecycle anchor inheritance, `"delivered N days ago"`, and `$` price threshold promotion:
+  const std::string ret_ask =
+      "Evaluate customer return request (eligibility window measured from delivery date).";
+  const std::vector<std::pair<std::string, std::string>> ret_opts = {
+      {"full_refund", "Full refund within 30 days if unopened and order under $500"},
+      {"manager_review", "Manager review within 30 days for purchases of $500 or more"},
+      {"store_credit", "Store credit 31-60 days"},
+      {"deny", "Deny after 60 days"},
+  };
+  const std::string ret_state_prose =
+      R"({"domain":"commerce","context":"Order placed on Feb 10, 2025, item_price: 620.00, delivered on Feb 14, 2025, and return requested on Mar 20, 2025. Packaging unopened: yes."})";
+  const auto led_ret = build_zero_token_factual_ledger(ret_state_prose, ret_ask, ret_opts);
+  assert(led_ret.applied);
+  // Feb 14, 2025 -> Mar 20, 2025 (non-leap Feb = 28 days -> 14 + 20 = 34 days!)
+  assert(led_ret.rendered_appendix.find("delivery_elapsed_days (34 days) <= 30 days: FALSE") != std::string::npos);
+  assert(led_ret.rendered_appendix.find("31 days <= delivery_elapsed_days (34 days) <= 60 days: TRUE [interval]") !=
+         std::string::npos);
+  assert(led_ret.rendered_appendix.find("delivery_elapsed_days (34 days) > 60 days: FALSE") != std::string::npos);
+  assert(led_ret.rendered_appendix.find("item_price ($620) >= $500: TRUE") != std::string::npos);
+
+  // Relative prose elapsed window (`"delivered 24 days ago"`) + `DD Mon YYYY` & `MM/DD/YYYY`:
+  const auto led_ago = build_zero_token_factual_ledger(
+      "Customer bought headphones ($140) and parcel was delivered 24 days ago.",
+      "Approve refund within 30 days of delivery; deny after 30 days of delivery.",
+      {{{"approve", "within 30 days of delivery"}, {"deny", "after 30 days of delivery"}}});
+  assert(led_ago.applied);
+  assert(led_ago.rendered_appendix.find("delivery_elapsed_days (24 days) <= 30 days: TRUE") != std::string::npos);
+
+  std::printf("[PASS] test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows\n");
+}
+
 }  // namespace
 
 int main() {
@@ -407,6 +474,7 @@ int main() {
   test_palomar_v2_1_thousands_commas_inline_arms_and_tourney_guards();
   test_palomar_v2_3_prose_json_tables_pareto_lock_and_cascade_tourney();
   test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery();
+  test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }

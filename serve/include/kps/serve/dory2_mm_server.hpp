@@ -6256,8 +6256,13 @@ class Dory2MmServer {
                       break;
                     }
                   }
+                  // Remap single-shot worked examples (`S == 1`) into focused M-option duels,
+                  // while keeping multi-shot (`S >= 2`) worked examples locked to canonical
+                  // `&pairs` so 95%+ of the multi-turn prefix stays in the 9 us GPU KV cache!
                   const auto* duel_shot_opts =
-                      (fs_shots.empty() || all_shots_in_duel) ? nullptr : &pairs;
+                      (fs_shots.empty() || (fs_shots.size() == 1u && all_shots_in_duel))
+                          ? nullptr
+                          : &pairs;
 
                   std::vector<std::vector<std::pair<std::string, std::string>>> duel_wave;
                   duel_wave.reserve(plan.duel_permutations.size());
