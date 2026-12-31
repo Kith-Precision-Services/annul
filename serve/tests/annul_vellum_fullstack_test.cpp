@@ -1037,13 +1037,18 @@ void run_peer_to_executor_fullstack_loopback_case(bool is_looped, bool inkwell_d
   // 1. Run TWO concurrent annul_vellum_peer::generate_turn threads across the real socketpair +
   //    4-slot 0600 MappedVerifyRows file, exercising WideMultiDraftCohort -> Kind::multi_draft!
   peer::MiniWideToolResult r1{}, r2{};
+  std::atomic<int> start_ready{0};
   std::thread t1([&] {
+    start_ready.fetch_add(1, std::memory_order_acq_rel);
+    while (start_ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
     r1 = peer::generate_turn(
         ctx, make_tool_input("Turn A: read example.txt"), /*long_case=*/false,
         /*request_id=*/201, /*cancelled=*/{}, /*solo=*/[] { return false; },
         kps::serve::borrowed::tool_tape::CacheAddress{1u, 0x1111ULL}, /*park_cache=*/true);
   });
   std::thread t2([&] {
+    start_ready.fetch_add(1, std::memory_order_acq_rel);
+    while (start_ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
     r2 = peer::generate_turn(
         ctx, make_tool_input("Turn B: read example.txt"), /*long_case=*/false,
         /*request_id=*/202, /*cancelled=*/{}, /*solo=*/[] { return false; },
