@@ -463,6 +463,102 @@ void test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows() {
   std::printf("[PASS] test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows\n");
 }
 
+
+void test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows() {
+  using namespace kps::serve::dory2_det;
+
+  // 1. Live Catch #1 reproduction: canary error rate (0.9% / 2.6%) + remaining_error_budget (58%)
+  //    against error-rate threshold `> 2.0%` -> remaining_error_budget MUST NEVER bind to `> 2.0%`!
+  {
+    const std::string ask = "Determine canary deployment progression.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"promote", "Promote canary if error rate <= 2.0% and no active freeze"},
+        {"rollback", "Rollback immediately if error rate > 2.0%"},
+    };
+    const std::string state_a =
+        "Canary deployment telemetry: canary error rate remains at 0.9% across 18,400 requests, "
+        "with 58% of the error budget remaining.";
+    const auto led_a = build_zero_token_factual_ledger(state_a, ask, opts);
+    assert(led_a.applied);
+    assert(led_a.rendered_appendix.find("remaining_error_budget") == std::string::npos);
+    assert(led_a.rendered_appendix.find("canary_error_rate (0.9%) > 2%: FALSE") != std::string::npos);
+
+    const auto led_only_b = build_zero_token_factual_ledger(
+        "remaining_error_budget: 58%, active_freeze: false", ask, opts);
+    assert(!led_only_b.applied);
+    assert(led_only_b.rendered_appendix.empty());
+
+    const auto led_b = build_zero_token_factual_ledger(
+        "canary_5xx_rate: 2.6%, remaining_error_budget: 58%", ask, opts);
+    assert(led_b.applied);
+    assert(led_b.rendered_appendix.find("remaining_error_budget") == std::string::npos);
+    assert(led_b.rendered_appendix.find("canary_5xx_rate (2.6%) > 2%: TRUE") != std::string::npos);
+  }
+
+  // 2. Live Catch #2 reproduction: canary_error_rate = 0.31% + remaining_error_budget = 62%
+  //    with BOTH an error-rate gate (`> 0.1%`) AND an error-budget gate (`error budget < 20%`):
+  //    canary_error_rate MUST NEVER bind to `< 20%` or merge into `0.1% < canary_error_rate < 20%`!
+  {
+    const std::string ask = "Evaluate staged release telemetry.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"hold", "Hold release if canary error rate > 0.1% or error budget < 20%"},
+        {"abort", "Abort release if canary error rate > 1.0%"},
+        {"advance", "Advance release when canary error rate <= 0.1% and error budget >= 20%"},
+    };
+    const std::string state =
+        "Telemetry summary: canary_error_rate = 0.31%; 62% error budget remaining.";
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("canary_error_rate (0.31%) < 20%") == std::string::npos);
+    assert(led.rendered_appendix.find("0.1% < canary_error_rate (0.31%) < 20%") == std::string::npos);
+    assert(led.rendered_appendix.find("remaining_error_budget (62%) < 20%: FALSE") != std::string::npos);
+    assert(led.rendered_appendix.find("0.1% < canary_error_rate (0.31%) <= 1%: TRUE [interval]") !=
+           std::string::npos);
+  }
+
+  // 3. Disjoint Traffic Share vs Fault Rate, Health Hit/Pass vs Fault Miss/Error, Discount vs Fee:
+  {
+    const auto led_tr = build_zero_token_factual_ledger(
+        "canary_traffic_share: 25%, soak_minutes: 45",
+        "Rollback if canary error rate > 2.0%",
+        {{{"rollback", "canary error rate > 2.0%"}, {"keep", "otherwise"}}});
+    assert(!led_tr.applied);
+
+    const auto led_ch = build_zero_token_factual_ledger(
+        "canary_cache_hit_rate: 94%",
+        "Rollback if cache miss rate > 5%",
+        {{{"rollback", "cache miss rate > 5%"}, {"keep", "otherwise"}}});
+    assert(!led_ch.applied);
+
+    const auto led_df = build_zero_token_factual_ledger(
+        "discount_pct: 25%",
+        "Apply surcharge if restocking fee > 15%",
+        {{{"apply", "restocking fee > 15%"}, {"waive", "otherwise"}}});
+    assert(!led_df.applied);
+  }
+
+  // 4. Clock-colon (`14:30 UTC`) prose immunity + hyphenated `30-day return window` +
+  //    `outside 30 days` + prose purchase price (`paid $240.00`) & markdown (`25% off`):
+  {
+    const std::string state =
+        "Delivered on 2026-03-05 at 14:30 UTC, requested on 2026-03-27 at 09:15 UTC. "
+        "The customer paid $240.00 for the espresso machine at 25% off.";
+    const std::string ask = "Determine eligibility under the retail return policy.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"approve", "Full refund within the 30-day return window of delivery for items under $300 and markdown under 30%"},
+        {"credit", "Store credit for items discounted 30% or more"},
+        {"deny", "Deny requests outside the 30-day return window of delivery"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("elapsed_days (22 days)") != std::string::npos);
+    assert(led.rendered_appendix.find("purchase_price ($240) < $300: TRUE") != std::string::npos);
+    assert(led.rendered_appendix.find("discount_pct (25%) >= 30%: FALSE") != std::string::npos);
+  }
+
+  std::printf("[PASS] test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows\n");
+}
+
 }  // namespace
 
 int main() {
@@ -475,6 +571,7 @@ int main() {
   test_palomar_v2_3_prose_json_tables_pareto_lock_and_cascade_tourney();
   test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery();
   test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows();
+  test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }
