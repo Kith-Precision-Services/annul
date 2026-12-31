@@ -324,6 +324,7 @@ class Dory2ZeEngine {
       free_dev_buf(d_q8_x_d_);
       free_dev_buf(d_fitq2_xq8_);
       free_dev_buf(d_fitq2_xds_);
+      free_dev_buf(d_t5p5_w_i8_);
       free_dev_buf(d_logits_dev_);
       free_dev_buf(d_argmax_dev_);
       free_dev_buf(d_gram_diag_dev_);
@@ -622,6 +623,46 @@ class Dory2ZeEngine {
     if (!flush_burst(true, err)) return false;
     sl.pos = snap.pos;
     out_pos = snap.pos;
+    return true;
+  }
+
+  // Copies live prefix KV [0 .. src.pos) across all 15 virtual FullAttn layers plus full
+  // GDP recurrent/conv state from src_slot -> dst_slot (GPU-resident D2D, stream-ordered).
+  [[nodiscard]] bool clone_slot_prefix(
+      int32_t src_slot, int32_t dst_slot, std::string& err) {
+    if (!loaded_ ||
+        src_slot < 0 || src_slot >= static_cast<int32_t>(slots_.size()) ||
+        dst_slot < 0 || dst_slot >= static_cast<int32_t>(slots_.size()) ||
+        src_slot == dst_slot) {
+      err = "dory2-ze: invalid src/dst slot index for clone_slot_prefix";
+      return false;
+    }
+    if (!erase_slot_snapshots(dst_slot, err)) return false;
+
+    const auto& src = slots_[src_slot];
+    auto& dst = slots_[dst_slot];
+    const size_t bytes_s = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
+    const size_t bytes_c = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+    if (!enqueue_memcpy(dst.gdp_s.ptr, src.gdp_s.ptr, bytes_s, err) ||
+        !enqueue_memcpy(dst.gdp_conv.ptr, src.gdp_conv.ptr, bytes_c, err)) {
+      return false;
+    }
+    if (src.pos > 0) {
+      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
+      const size_t live_kv_bytes = static_cast<size_t>(src.pos) * 1024u * 2u;
+      auto* dst_k = static_cast<uint8_t*>(dst.k_cache.ptr);
+      const auto* src_k = static_cast<const uint8_t*>(src.k_cache.ptr);
+      auto* dst_v = static_cast<uint8_t*>(dst.v_cache.ptr);
+      const auto* src_v = static_cast<const uint8_t*>(src.v_cache.ptr);
+      for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+        const size_t off = static_cast<size_t>(vattn) * layer_kv_bytes;
+        if (!enqueue_memcpy(dst_k + off, src_k + off, live_kv_bytes, err) ||
+            !enqueue_memcpy(dst_v + off, src_v + off, live_kv_bytes, err)) {
+          return false;
+        }
+      }
+    }
+    dst.pos = src.pos;
     return true;
   }
 
@@ -1211,27 +1252,50 @@ class Dory2ZeEngine {
       }
       if (active.empty()) break;
 
-      const size_t n_pack = std::min(active.size(), max_chunk);
-      std::vector<size_t> take(n_pack, 0u);
+      std::vector<size_t> pack_items;
+      std::vector<size_t> take;
       if (total_rem <= max_chunk) {
-        for (size_t i = 0; i < n_pack; ++i) {
-          take[i] = items[active[i]].tokens.size() - consumed[active[i]];
+        pack_items = active;
+        take.reserve(active.size());
+        for (size_t b : active) {
+          take.push_back(items[b].tokens.size() - consumed[b]);
         }
       } else {
-        const size_t fair = std::max<size_t>(1u, max_chunk / n_pack);
+        // Pack complete slots up to max_chunk first so tails are not shredded into tiny chunks.
         size_t used = 0u;
-        for (size_t i = 0; i < n_pack; ++i) {
-          const size_t rem = items[active[i]].tokens.size() - consumed[active[i]];
-          take[i] = std::min(rem, fair);
-          used += take[i];
+        std::vector<uint8_t> picked(active.size(), 0u);
+        for (size_t i = 0; i < active.size(); ++i) {
+          const size_t b = active[i];
+          const size_t rem = items[b].tokens.size() - consumed[b];
+          if (used + rem <= max_chunk) {
+            pack_items.push_back(b);
+            take.push_back(rem);
+            used += rem;
+            picked[i] = 1u;
+          }
         }
-        for (size_t i = 0; i < n_pack && used < max_chunk; ++i) {
-          const size_t rem = items[active[i]].tokens.size() - consumed[active[i]];
-          const size_t add = std::min(rem - take[i], max_chunk - used);
-          take[i] += add;
-          used += add;
+        if (pack_items.empty()) {
+          const size_t b = active[0];
+          const size_t rem = items[b].tokens.size() - consumed[b];
+          pack_items.push_back(b);
+          take.push_back(std::min(rem, max_chunk));
+        } else if (used < max_chunk) {
+          const size_t rem_budget = max_chunk - used;
+          if (rem_budget >= 64u) {
+            for (size_t i = 0; i < active.size(); ++i) {
+              if (picked[i]) continue;
+              const size_t b = active[i];
+              const size_t rem = items[b].tokens.size() - consumed[b];
+              if (rem > rem_budget && (rem - rem_budget) >= 64u) {
+                pack_items.push_back(b);
+                take.push_back(rem_budget);
+                break;
+              }
+            }
+          }
         }
       }
+      const size_t n_pack = pack_items.size();
 
       std::vector<PackedSlice> slices;
       slices.reserve(n_pack);
@@ -1247,7 +1311,7 @@ class Dory2ZeEngine {
       std::vector<size_t> slice_seq_off(n_pack, 0u);
 
       for (size_t i = 0; i < n_pack; ++i) {
-        const size_t b = active[i];
+        const size_t b = pack_items[i];
         const auto& it = items[b];
         const uint32_t len = static_cast<uint32_t>(take[i]);
         if (len != 1u) all_len1 = false;
@@ -2060,6 +2124,9 @@ class Dory2ZeEngine {
       }
       return true;
     };
+    // Optional Wave C T5P5 unpack-once INT8 DPAS rocket path (gracefully falls back on older zebins).
+    k_unpack_t5p5_i8_ = mod_.find_kernel("k_dory2_unpack_t5p5_i8");
+    k_gemm_i8_dpas_ = mod_.find_kernel("k_dory2_gemm_i8_dpas");
     return req("k_dory2_copy_f32", k_copy_f32_) &&
            req("k_dory2_zero_f32", k_zero_f32_) &&
            req("k_dory2_gather_rows_f32", k_gather_rows_f32_) &&
@@ -2782,6 +2849,15 @@ class Dory2ZeEngine {
            host_s(max_b * 3072u * sizeof(float), d_batch_s4_stage_) &&
            host_s(max_b * 3072u * sizeof(float), d_batch_h_final_stage_);
     if (!ok) return false;
+    const size_t t5p5_scratch_bytes =
+        (k_unpack_t5p5_i8_ != nullptr && k_gemm_i8_dpas_ != nullptr)
+            ? max_t5p5_scratch_bytes()
+            : 0u;
+    if (t5p5_scratch_bytes > 0u) {
+      if (!dev_s(t5p5_scratch_bytes, d_t5p5_w_i8_)) {
+        return false;
+      }
+    }
     std::vector<uint64_t> ps(slots_.size()), pc(slots_.size()), pk(slots_.size()), pv(slots_.size());
     for (size_t s = 0; s < slots_.size(); ++s) {
       ps[s] = slots_[s].gdp_s.va();
@@ -2956,6 +3032,33 @@ class Dory2ZeEngine {
     return true;
   }
 
+  [[nodiscard]] size_t max_t5p5_scratch_bytes() const noexcept {
+    constexpr size_t kMaxScratch = 12288ull * 3072ull;  // 36 MiB (Dory2 MLP up/down)
+    size_t best = 0u;
+    auto consider = [&](const ZeDeviceMatrix& m) {
+      if (m.valid() && m.kind == MatrixKind::FTQ2 && m.fitq2_code_id == 5u) {
+        const size_t sz = static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols);
+        if (sz <= kMaxScratch && sz > best) best = sz;
+      }
+    };
+    for (const auto& lw : layers_) {
+      consider(lw.q_proj);
+      consider(lw.k_proj);
+      consider(lw.v_proj);
+      consider(lw.o_proj);
+      consider(lw.z_proj);
+      consider(lw.a_proj);
+      consider(lw.b_proj);
+      consider(lw.up_proj);
+      consider(lw.down_proj);
+      consider(lw.cond_down_proj);
+      consider(lw.cond_up_proj);
+    }
+    consider(state_update_proj_w_);
+    consider(lm_head_);
+    return best;
+  }
+
   [[nodiscard]] bool launch_fitq2_prepped(
       const ZeDeviceMatrix& mat,
       uint64_t bias_va,
@@ -2967,6 +3070,27 @@ class Dory2ZeEngine {
       std::string& err) {
     const uint32_t cid = mat.fitq2_code_id;
     const float centre = mat.fitq2_centre;
+    if (M >= 48u && cid == 5u &&
+        k_unpack_t5p5_i8_ != nullptr && k_gemm_i8_dpas_ != nullptr &&
+        d_t5p5_w_i8_.valid() &&
+        static_cast<size_t>(mat.rows) * static_cast<size_t>(mat.cols) <= d_t5p5_w_i8_.size) {
+      const uint32_t tiles_r = mat.rows >> 4u;
+      const uint32_t n_ksup = mat.cols >> 7u;
+      if (!enqueue_kernel(
+              k_unpack_t5p5_i8_, (n_ksup + 7u) / 8u, tiles_r, 1u,
+              128u, 1u, 1u, err,
+              ZePtr{mat.data.va()}, ZePtr{d_t5p5_w_i8_.va()},
+              tiles_r, mat.cols)) {
+        return false;
+      }
+      return enqueue_kernel(
+          k_gemm_i8_dpas_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+          256u, 1u, 1u, err,
+          ZePtr{d_t5p5_w_i8_.va()}, ZePtr{mat.scales.va()},
+          ZePtr{d_fitq2_xq8_.va()}, ZePtr{d_fitq2_xds_.va()},
+          ZePtr{bias_va}, ZePtr{y_va},
+          mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+    }
     if (M >= 2u) {
       if (cid == 5u) {
         return enqueue_kernel(
@@ -4136,6 +4260,8 @@ class Dory2ZeEngine {
   const catalyst_ze::ZeKernelInfo* k_gemv_fitq2_gen_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_gemm_fitq2_t5p5_dpas_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_gemm_fitq2_gen_dpas_ = nullptr;
+  const catalyst_ze::ZeKernelInfo* k_unpack_t5p5_i8_ = nullptr;
+  const catalyst_ze::ZeKernelInfo* k_gemm_i8_dpas_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_lm_head_exact_slice_bf16_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_lm_head_gather_bf16_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_lm_head_gather_bf16_packed_ = nullptr;
@@ -4233,6 +4359,7 @@ class Dory2ZeEngine {
   catalyst_ze::ZeDeviceBuffer d_q8_x_d_{};
   catalyst_ze::ZeDeviceBuffer d_fitq2_xq8_{};
   catalyst_ze::ZeDeviceBuffer d_fitq2_xds_{};
+  catalyst_ze::ZeDeviceBuffer d_t5p5_w_i8_{};
   catalyst_ze::ZeDeviceBuffer d_logits_dev_{};
   catalyst_ze::ZeDeviceBuffer d_argmax_dev_{};
   catalyst_ze::ZeDeviceBuffer d_gram_diag_dev_{};

@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -70,6 +71,7 @@ struct AqlDeviceMatrix {
   uint32_t rows = 0;
   uint32_t cols = 0;
   catalyst::KfdBuffer data{};    // BF16 weights, Q8_0 SOA W_qs, or FTQ2 tiles
+  catalyst::KfdBuffer w_i8{};    // Optional load-time pre-unpacked INT8 tile layout for FTQ2 T5P5
   catalyst::KfdBuffer scales{};  // Q8_0 SOA W_d (FP16) or FTQ2 s_eff (FP32)
   catalyst::KfdBuffer suh{};     // FTQ2 suh_bits[cols/8] (optional)
   uint8_t fitq2_code_id = 0;
@@ -291,6 +293,7 @@ class Dory2AqlEngine {
       rt_->free_buffer(d_q8_x_d_);
       rt_->free_buffer(d_fitq2_xq8_);
       rt_->free_buffer(d_fitq2_xds_);
+      rt_->free_buffer(d_t5p5_w_i8_);
       rt_->free_buffer(d_logits_);
       rt_->free_buffer(d_argmax_);
       rt_->free_buffer(d_gram_diag_);
@@ -643,6 +646,48 @@ class Dory2AqlEngine {
     if (!flush_burst(true, err)) return false;
     sl.pos = snap.pos;
     out_pos = snap.pos;
+    return true;
+  }
+
+  // Copies live prefix KV [0 .. src.pos) across all 15 virtual FullAttn layers plus full
+  // GDP recurrent/conv state from src_slot -> dst_slot (GPU-resident D2D, stream-ordered).
+  [[nodiscard]] bool clone_slot_prefix(
+      int32_t src_slot, int32_t dst_slot, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
+    if (!loaded_ ||
+        src_slot < 0 || src_slot >= static_cast<int32_t>(slots_.size()) ||
+        dst_slot < 0 || dst_slot >= static_cast<int32_t>(slots_.size()) ||
+        src_slot == dst_slot) {
+      err = "dory2-aql: invalid src/dst slot index for clone_slot_prefix";
+      return false;
+    }
+    if (!erase_slot_snapshots_locked(dst_slot, err)) return false;
+
+    const auto& src = slots_[src_slot];
+    auto& dst = slots_[dst_slot];
+    const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
+    const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
+    if (!enqueue_kernel(k_copy_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                        src.gdp_s.va, dst.gdp_s.va, n_s) ||
+        !enqueue_kernel_nobarrier(k_copy_f32_, (n_c + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                                  src.gdp_conv.va, dst.gdp_conv.va, n_c)) {
+      return false;
+    }
+    if (src.pos > 0) {
+      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
+      const uint32_t kv_f32 = static_cast<uint32_t>(static_cast<size_t>(src.pos) * 512u);
+      const uint32_t kv_grid = (kv_f32 + 1023u) / 1024u;
+      for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+        const size_t off = static_cast<size_t>(vattn) * layer_kv_bytes;
+        if (!enqueue_kernel_nobarrier(k_copy_f32_, kv_grid, 1u, 1u, 256u, 1u, 1u, err,
+                                      src.k_cache.va + off, dst.k_cache.va + off, kv_f32) ||
+            !enqueue_kernel_nobarrier(k_copy_f32_, kv_grid, 1u, 1u, 256u, 1u, 1u, err,
+                                      src.v_cache.va + off, dst.v_cache.va + off, kv_f32)) {
+          return false;
+        }
+      }
+    }
+    dst.pos = src.pos;
     return true;
   }
 
@@ -1225,27 +1270,50 @@ class Dory2AqlEngine {
       }
       if (active.empty()) break;
 
-      const size_t n_pack = std::min(active.size(), max_chunk);
-      std::vector<size_t> take(n_pack, 0u);
+      std::vector<size_t> pack_items;
+      std::vector<size_t> take;
       if (total_rem <= max_chunk) {
-        for (size_t i = 0; i < n_pack; ++i) {
-          take[i] = items[active[i]].tokens.size() - consumed[active[i]];
+        pack_items = active;
+        take.reserve(active.size());
+        for (size_t b : active) {
+          take.push_back(items[b].tokens.size() - consumed[b]);
         }
       } else {
-        const size_t fair = std::max<size_t>(1u, max_chunk / n_pack);
+        // Pack complete slots up to max_chunk first so tails are not shredded into tiny chunks.
         size_t used = 0u;
-        for (size_t i = 0; i < n_pack; ++i) {
-          const size_t rem = items[active[i]].tokens.size() - consumed[active[i]];
-          take[i] = std::min(rem, fair);
-          used += take[i];
+        std::vector<uint8_t> picked(active.size(), 0u);
+        for (size_t i = 0; i < active.size(); ++i) {
+          const size_t b = active[i];
+          const size_t rem = items[b].tokens.size() - consumed[b];
+          if (used + rem <= max_chunk) {
+            pack_items.push_back(b);
+            take.push_back(rem);
+            used += rem;
+            picked[i] = 1u;
+          }
         }
-        for (size_t i = 0; i < n_pack && used < max_chunk; ++i) {
-          const size_t rem = items[active[i]].tokens.size() - consumed[active[i]];
-          const size_t add = std::min(rem - take[i], max_chunk - used);
-          take[i] += add;
-          used += add;
+        if (pack_items.empty()) {
+          const size_t b = active[0];
+          const size_t rem = items[b].tokens.size() - consumed[b];
+          pack_items.push_back(b);
+          take.push_back(std::min(rem, max_chunk));
+        } else if (used < max_chunk) {
+          const size_t rem_budget = max_chunk - used;
+          if (rem_budget >= 64u) {
+            for (size_t i = 0; i < active.size(); ++i) {
+              if (picked[i]) continue;
+              const size_t b = active[i];
+              const size_t rem = items[b].tokens.size() - consumed[b];
+              if (rem > rem_budget && (rem - rem_budget) >= 64u) {
+                pack_items.push_back(b);
+                take.push_back(rem_budget);
+                break;
+              }
+            }
+          }
         }
       }
+      const size_t n_pack = pack_items.size();
 
       std::vector<PackedSlice> slices;
       slices.reserve(n_pack);
@@ -1261,7 +1329,7 @@ class Dory2AqlEngine {
       std::vector<size_t> slice_seq_off(n_pack, 0u);
 
       for (size_t i = 0; i < n_pack; ++i) {
-        const size_t b = active[i];
+        const size_t b = pack_items[i];
         const auto& it = items[b];
         const uint32_t len = static_cast<uint32_t>(take[i]);
         if (len != 1u) all_len1 = false;
@@ -1856,6 +1924,7 @@ class Dory2AqlEngine {
   void free_matrix(AqlDeviceMatrix& m) noexcept {
     if (rt_) {
       rt_->free_buffer(m.data);
+      rt_->free_buffer(m.w_i8);
       rt_->free_buffer(m.scales);
       rt_->free_buffer(m.suh);
       rt_->free_buffer(m.helix_v);
@@ -2029,6 +2098,9 @@ class Dory2AqlEngine {
       }
       return true;
     };
+    // Optional Wave C T5P5 unpack-once INT8 WMMA rocket path (gracefully falls back on older hsacos).
+    k_unpack_t5p5_i8_ = mod_.find_kernel("k_dory2_unpack_t5p5_i8");
+    k_gemm_i8_wmma_ = mod_.find_kernel("k_dory2_gemm_i8_wmma");
     return req("k_dory2_copy_f32", k_copy_f32_) &&
            req("k_dory2_zero_f32", k_zero_f32_) &&
            req("k_dory2_gather_rows_f32", k_gather_rows_f32_) &&
@@ -2761,6 +2833,20 @@ class Dory2AqlEngine {
            alloc_host_s(max_b * 3072u * sizeof(float), d_batch_s4_) &&
            alloc_host_s(max_b * 3072u * sizeof(float), d_batch_h_final_);
     if (!ok) return false;
+    // Load-time GPU pre-unpack of T5P5 weights into disjoint per-matrix INT8 tile buffers when
+    // UMA headroom allows (eliminates runtime unpack traffic + restores main_bar=false overlap).
+    if (!preunpack_t5p5_matrices(err)) {
+      return false;
+    }
+    const size_t t5p5_scratch_bytes =
+        (k_unpack_t5p5_i8_ != nullptr && k_gemm_i8_wmma_ != nullptr)
+            ? max_t5p5_scratch_bytes()
+            : 0u;
+    if (t5p5_scratch_bytes > 0u) {
+      if (!alloc_gpu_s(t5p5_scratch_bytes, d_t5p5_w_i8_)) {
+        return false;
+      }
+    }
     auto* ps = reinterpret_cast<uint64_t*>(d_slot_gdp_s_ptrs_.cpu_ptr);
     auto* pc = reinterpret_cast<uint64_t*>(d_slot_gdp_conv_ptrs_.cpu_ptr);
     auto* pk = reinterpret_cast<uint64_t*>(d_slot_kv_k_ptrs_.cpu_ptr);
@@ -2905,6 +2991,112 @@ class Dory2AqlEngine {
     return true;
   }
 
+  [[nodiscard]] bool should_preunpack_t5p5() const noexcept {
+    if (k_unpack_t5p5_i8_ == nullptr || k_gemm_i8_wmma_ == nullptr) return false;
+    if (const char* env = std::getenv("ANNUL_DORY2_PREUNPACK_I8"); env != nullptr && env[0] != '\0') {
+      return env[0] != '0';
+    }
+    return opts_.max_vram_mib == 0u || opts_.max_vram_mib >= 14336u;
+  }
+
+  [[nodiscard]] bool preunpack_t5p5_matrices(std::string& err) {
+    if (!should_preunpack_t5p5()) return true;
+    constexpr size_t kMaxMatrixBytes = 12288ull * 3072ull;       // 36 MiB cap per matrix
+    constexpr size_t kHeadroomReserve = 512ull * 1024ull * 1024ull;  // Keep >= 512 MiB free headroom
+    const size_t cap_bytes = opts_.max_vram_mib * 1024ull * 1024ull;
+
+    std::vector<AqlDeviceMatrix*> targets;
+    targets.reserve(layers_.size() * 8u + 2u);
+    auto push_layer = [&](LayerDeviceWeights& lw) {
+      AqlDeviceMatrix* mats[] = {
+          &lw.q_proj, &lw.k_proj, &lw.v_proj, &lw.o_proj,
+          &lw.z_proj, &lw.a_proj, &lw.b_proj,
+          &lw.up_proj, &lw.down_proj,
+          &lw.cond_down_proj, &lw.cond_up_proj};
+      for (AqlDeviceMatrix* m : mats) {
+        if (m->valid() && m->kind == MatrixKind::FTQ2 && m->fitq2_code_id == 5u && !m->w_i8.valid()) {
+          targets.push_back(m);
+        }
+      }
+    };
+    // Prioritize 4x-looped recurrent layers (14..37) first, then input (0..13) & output (38..51).
+    for (size_t l = 14u; l < std::min<size_t>(38u, layers_.size()); ++l) push_layer(layers_[l]);
+    for (size_t l = 0u; l < std::min<size_t>(14u, layers_.size()); ++l) push_layer(layers_[l]);
+    for (size_t l = 38u; l < layers_.size(); ++l) push_layer(layers_[l]);
+    if (state_update_proj_w_.valid() && state_update_proj_w_.kind == MatrixKind::FTQ2 &&
+        state_update_proj_w_.fitq2_code_id == 5u && !state_update_proj_w_.w_i8.valid()) {
+      targets.push_back(&state_update_proj_w_);
+    }
+    if (lm_head_.valid() && lm_head_.kind == MatrixKind::FTQ2 &&
+        lm_head_.fitq2_code_id == 5u && !lm_head_.w_i8.valid()) {
+      targets.push_back(&lm_head_);
+    }
+    if (targets.empty()) return true;
+
+    std::atomic_thread_fence(std::memory_order_release);
+    size_t unpacked_count = 0u;
+    size_t unpacked_bytes = 0u;
+    for (AqlDeviceMatrix* m : targets) {
+      const size_t raw_bytes = static_cast<size_t>(m->rows) * static_cast<size_t>(m->cols);
+      if (raw_bytes == 0u || raw_bytes > kMaxMatrixBytes) continue;
+      const size_t aligned = std::max<size_t>((raw_bytes + 4095u) & ~size_t{4095u}, 4096u);
+      if (cap_bytes > 0u && vram_allocated_bytes_ + aligned + kHeadroomReserve > cap_bytes) {
+        continue;
+      }
+      if (!alloc_gpu_buf(raw_bytes, m->w_i8, err, /*host_staging=*/false)) {
+        return false;
+      }
+      weights_vram_bytes_ += m->w_i8.size;
+      const uint32_t tiles_r = m->rows >> 4u;
+      const uint32_t n_ksup = m->cols >> 7u;
+      if (!enqueue_kernel_ex(
+              unpacked_count == 0u, k_unpack_t5p5_i8_, (n_ksup + 3u) / 4u, tiles_r, 1u,
+              128u, 1u, 1u, err,
+              m->data.va, m->w_i8.va, tiles_r, m->cols)) {
+        return false;
+      }
+      ++unpacked_count;
+      unpacked_bytes += m->w_i8.size;
+    }
+    if (unpacked_count > 0u) {
+      if (!flush_burst(true, err)) return false;
+      std::fprintf(stderr,
+                   "[dory2-aql] pre-unpacked %zu/%zu T5P5 matrices to INT8 (%.1f MiB; total UMA %.1f / %zu MiB)\n",
+                   unpacked_count, targets.size(),
+                   static_cast<double>(unpacked_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(vram_allocated_bytes_) / (1024.0 * 1024.0),
+                   opts_.max_vram_mib);
+    }
+    return true;
+  }
+
+  [[nodiscard]] size_t max_t5p5_scratch_bytes() const noexcept {
+    constexpr size_t kMaxScratch = 12288ull * 3072ull;  // 36 MiB (Dory2 MLP up/down)
+    size_t best = 0u;
+    auto consider = [&](const AqlDeviceMatrix& m) {
+      if (m.valid() && m.kind == MatrixKind::FTQ2 && m.fitq2_code_id == 5u && !m.w_i8.valid()) {
+        const size_t sz = static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols);
+        if (sz <= kMaxScratch && sz > best) best = sz;
+      }
+    };
+    for (const auto& lw : layers_) {
+      consider(lw.q_proj);
+      consider(lw.k_proj);
+      consider(lw.v_proj);
+      consider(lw.o_proj);
+      consider(lw.z_proj);
+      consider(lw.a_proj);
+      consider(lw.b_proj);
+      consider(lw.up_proj);
+      consider(lw.down_proj);
+      consider(lw.cond_down_proj);
+      consider(lw.cond_up_proj);
+    }
+    consider(state_update_proj_w_);
+    consider(lm_head_);
+    return best;
+  }
+
   [[nodiscard]] bool launch_fitq2_prepped(
       const AqlDeviceMatrix& mat,
       uint64_t bias_va,
@@ -2917,6 +3109,33 @@ class Dory2AqlEngine {
       bool barrier = true) {
     const uint32_t cid = mat.fitq2_code_id;
     const float centre = mat.fitq2_centre;
+    if (M >= 2u && cid == 5u && k_gemm_i8_wmma_ != nullptr && mat.w_i8.valid()) {
+      return enqueue_kernel_ex(
+          barrier, k_gemm_i8_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+          128u, 1u, 1u, err,
+          mat.w_i8.va, mat.scales.va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
+          bias_va, y_va, mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+    }
+    if (M >= 48u && cid == 5u &&
+        k_unpack_t5p5_i8_ != nullptr && k_gemm_i8_wmma_ != nullptr &&
+        d_t5p5_w_i8_.valid() &&
+        static_cast<size_t>(mat.rows) * static_cast<size_t>(mat.cols) <= d_t5p5_w_i8_.size) {
+      const uint32_t tiles_r = mat.rows >> 4u;
+      const uint32_t n_ksup = mat.cols >> 7u;
+      // Always barrier before unpack (protects shared d_t5p5_w_i8_ against prior sibling GEMM)
+      // and before GEMM (ensures unpack writes are visible in GL2/MALL).
+      if (!enqueue_kernel_ex(
+              true, k_unpack_t5p5_i8_, (n_ksup + 3u) / 4u, tiles_r, 1u,
+              128u, 1u, 1u, err,
+              mat.data.va, d_t5p5_w_i8_.va, tiles_r, mat.cols)) {
+        return false;
+      }
+      return enqueue_kernel_ex(
+          true, k_gemm_i8_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+          128u, 1u, 1u, err,
+          d_t5p5_w_i8_.va, mat.scales.va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
+          bias_va, y_va, mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+    }
     if (M >= 2u) {
       if (cid == 5u) {
         return enqueue_kernel_ex(
@@ -4100,6 +4319,8 @@ class Dory2AqlEngine {
   const catalyst::AqlKernelInfo* k_gemm_fitq2_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemv_fitq2_t5p5_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemm_fitq2_t5p5_wmma_ = nullptr;
+  const catalyst::AqlKernelInfo* k_unpack_t5p5_i8_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemm_i8_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_exact_slice_bf16_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_gather_bf16_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_gather_bf16_packed_ = nullptr;
@@ -4186,6 +4407,7 @@ class Dory2AqlEngine {
   catalyst::KfdBuffer d_q8_x_d_{};
   catalyst::KfdBuffer d_fitq2_xq8_{};
   catalyst::KfdBuffer d_fitq2_xds_{};
+  catalyst::KfdBuffer d_t5p5_w_i8_{};
   catalyst::KfdBuffer d_logits_{};
   catalyst::KfdBuffer d_argmax_{};
   catalyst::KfdBuffer d_gram_diag_{};

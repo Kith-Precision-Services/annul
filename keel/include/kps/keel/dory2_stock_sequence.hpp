@@ -421,16 +421,18 @@ struct EngineOptions {
   std::string hsaco_path;       // Path to compiled dory2_gfx1151.hsaco / dory2_gfx1201.hsaco
   std::string cubin_path;       // Path to compiled dory2_sm80.cubin (or alias)
   std::string zebin_path;       // Path to compiled dory2_bmg_g31.zebin (Catalyst-ZE)
+  std::string metal_src_path;   // Path to metal_dory2.metal or .metallib (Catalyst-Metal)
   std::string pci_bdf;          // Optional PCI-BDF selector for Catalyst-ZE (e.g. "0000:8a:00.0")
   int device_ordinal = 0;
   int32_t default_loops = 4;    // 1..4
   int32_t num_slots = 1;
   int32_t max_ctx = 4096;
   int32_t max_chunk = 512;
-  size_t max_vram_mib = 16384;  // UMA / VRAM ceiling in MiB
+  size_t max_vram_mib = 16384;  // UMA / VRAM ceiling in MiB (0 = auto on UMA Metal)
 };
 
 using Dory2ZeConfig = EngineOptions;
+using Dory2MetalConfig = EngineOptions;
 
 struct ParityPositionStats {
   int32_t pos = 0;

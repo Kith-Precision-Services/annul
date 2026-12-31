@@ -2717,6 +2717,231 @@ __global__ void __launch_bounds__(256) k_dory2_gemv_fitq2_t5p5(
   }
 }
 
+// Unpack T5p5 (code_id == 5) trellis tiles ONCE into WMMA-ready int8 tile layout:
+//   w_i8_u4[ (tr * (K_pad >> 4) + ks * 8 + S) * 16 + r ] = 16 int8 weights (row r, K-tile S).
+// Total footprint = rows * K_pad bytes (<= 36 MiB for Dory2 12288x3072), 100% coalesced 512B writes.
+// 4 Wave32s/WG (1 wave per (tr, ks) superblock; lhi=0..1 decodes 2 adjacent S tiles in parallel!).
+// Grid: (ceil((K_pad >> 7) / 4), rows >> 4, 1), Block: (128, 1, 1).
+__global__ void __launch_bounds__(128) k_dory2_unpack_t5p5_i8(
+    const uint32_t* __restrict__ tiles,
+    uint4* __restrict__ w_i8_u4,
+    uint32_t tiles_r,
+    uint32_t K_pad) {
+  constexpr uint32_t kTW = 44u;
+  constexpr uint32_t kSupU32 = 352u;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5u;   // 0..3
+  const uint32_t lane = tid & 31u;   // 0..31
+  const uint32_t l16 = lane & 15u;   // 0..15 (row within tile)
+  const uint32_t lhi = lane >> 4u;   // 0..1 (adjacent S parity)
+  const uint32_t n_ksup = K_pad >> 7u;
+  const uint32_t ks = blockIdx.x * 4u + wave;
+  const uint32_t tr = blockIdx.y;
+  if (tr >= tiles_r) return;
+
+  alignas(16) __shared__ uint32_t sW[4][kSupU32];
+  const bool valid = (ks < n_ksup);
+  if (valid) {
+    const size_t src_row_stride = static_cast<size_t>(K_pad >> 4u) * kTW;
+    const uint32_t* src = tiles + static_cast<size_t>(tr) * src_row_stride +
+                          static_cast<size_t>(ks) * kSupU32;
+#pragma unroll 1
+    for (uint32_t u = lane; u < kSupU32; u += 32u) {
+      sW[wave][u] = src[u];
+    }
+  }
+  __syncthreads();
+
+  if (valid) {
+    // Each tr has (K_pad >> 4) tiles of 16 uint4s = K_pad uint4s; each ks has 8 * 16 = 128 uint4s.
+    uint4* dst = w_i8_u4 + static_cast<size_t>(tr) * K_pad + (static_cast<size_t>(ks) << 7u);
+#pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+      const uint32_t S = (c << 1u) | lhi;
+      const uint32_t* tw = sW[wave] + S * kTW;
+      uint32_t w0, w1, w2, w3;
+      fitq2_decode_pair_i8x4<5>(tw, l16, 0u, w0, w1);
+      fitq2_decode_pair_i8x4<5>(tw, l16, 2u, w2, w3);
+      dst[(S << 4u) + l16] = make_uint4(w0, w1, w2, w3);
+    }
+  }
+}
+
+// Pure INT8 Wave32 IU8 WMMA GEMM consuming unpacked T5p5 tiles from k_dory2_unpack_t5p5_i8.
+// 0.0-ULP bit-identical to k_dory2_gemm_fitq2_t5p5_wmma with ZERO trellis bit-unpack ALU!
+// Tile: BM=64, BN=64 (4 waves in 2x2: each wave owns 32M x 32N = 2x2 16x16 WMMAs), BK=128.
+// 8.25 KiB XOR-swizzled LDS (X only; W streams coalesced from GL2/MALL) -> 0 VGPR/SGPR spills!
+// Grid: (ceil(rows / 64), ceil(batch / 64), 1), Block: (128, 1, 1).
+__global__ void __launch_bounds__(128) k_dory2_gemm_i8_wmma(
+    const uint4* __restrict__ w_i8_u4,
+    const float* __restrict__ s_eff,
+    const int8_t* __restrict__ x_q8,
+    const float2* __restrict__ x_ds,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    uint32_t rows,
+    uint32_t K_pad,
+    uint32_t batch,
+    uint32_t out_stride,
+    uint32_t col_offset,
+    uint32_t add_mode) {
+  constexpr uint32_t kBM = 64u;
+
+  const uint32_t block_m = blockIdx.y * kBM;
+  const uint32_t tiles_r = rows >> 4u;
+  const uint32_t tr_base = blockIdx.x * 4u;
+  if (block_m >= batch || tr_base >= tiles_r) return;
+
+  alignas(16) __shared__ uint4 sA[kBM][8];
+  alignas(16) __shared__ float sXds[kBM];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5u;   // 0..3
+  const uint32_t lane = tid & 31u;
+  const uint32_t l16 = lane & 15u;
+  const uint32_t lhi = lane >> 4u;
+  const uint32_t wm = (wave >> 1u) * 32u;
+  const uint32_t wn_tr = (wave & 1u) * 2u;
+  const uint32_t sw_l = l16 & 7u;
+
+  const uint32_t tr0 = tr_base + wn_tr;
+  const uint32_t tr1 = tr0 + 1u;
+  const bool has_n0 = (tr0 < tiles_r);
+  const bool has_n1 = (tr1 < tiles_r);
+  const uint32_t m_rem = min(kBM, batch - block_m);
+  const bool has_m0 = (wm < m_rem);
+  const bool has_m1 = (wm + 16u < m_rem);
+  const uint32_t n_ksup = K_pad >> 7u;
+
+  const uint4* w_row0 = has_n0 ? (w_i8_u4 + static_cast<size_t>(tr0) * K_pad) : nullptr;
+  const uint4* w_row1 = has_n1 ? (w_i8_u4 + static_cast<size_t>(tr1) * K_pad) : nullptr;
+
+  f32_vec8_t acc00 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc01 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc10 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  f32_vec8_t acc11 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const uint32_t a_r0 = tid >> 3u;   // 0..15
+  const uint32_t a_c8 = tid & 7u;    // 0..7
+
+  for (uint32_t ks = 0u; ks < n_ksup; ++ks) {
+    const uint32_t gk = (ks << 7u) + (a_c8 << 4u);
+#pragma unroll
+    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+      const uint32_t mr = a_r0 + (mi << 4u);
+      sA[mr][a_c8 ^ (mr & 7u)] = (mr < m_rem)
+          ? *reinterpret_cast<const uint4*>(x_q8 + static_cast<size_t>(block_m + mr) * K_pad + gk)
+          : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < kBM) {
+      sXds[tid] = (tid < m_rem)
+          ? x_ds[static_cast<size_t>(block_m + tid) * n_ksup + ks].x
+          : 0.0f;
+    }
+    __syncthreads();
+
+    if (has_m0 && has_n0) {
+      const uint4* w0_ks = w_row0 + (static_cast<size_t>(ks) << 7u);
+      const uint4* w1_ks = has_n1 ? (w_row1 + (static_cast<size_t>(ks) << 7u)) : w0_ks;
+      i32_vec8_t ia00 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t ia01 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t ia10 = {0, 0, 0, 0, 0, 0, 0, 0};
+      i32_vec8_t ia11 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll 1
+      for (uint32_t S = 0u; S < 8u; ++S) {
+        const uint32_t col = S ^ sw_l;
+        const iu8_wmma_frag_t b0 = ld_iu8_wmma_frag(w0_ks + (S << 4u) + l16, lhi);
+        const iu8_wmma_frag_t a0 = ld_iu8_wmma_frag(&sA[wm + l16][col], lhi);
+        ia00 = dory_wmma_iu8(a0, b0, ia00);
+        if (has_n1) {
+          const iu8_wmma_frag_t b1 = ld_iu8_wmma_frag(w1_ks + (S << 4u) + l16, lhi);
+          ia01 = dory_wmma_iu8(a0, b1, ia01);
+          if (has_m1) {
+            const iu8_wmma_frag_t a1 = ld_iu8_wmma_frag(&sA[wm + 16u + l16][col], lhi);
+            ia10 = dory_wmma_iu8(a1, b0, ia10);
+            ia11 = dory_wmma_iu8(a1, b1, ia11);
+          }
+        } else if (has_m1) {
+          const iu8_wmma_frag_t a1 = ld_iu8_wmma_frag(&sA[wm + 16u + l16][col], lhi);
+          ia10 = dory_wmma_iu8(a1, b0, ia10);
+        }
+      }
+
+#pragma unroll
+      for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t r = dory_wmma_row_off(lhi, k);
+        const float dx0 = sXds[wm + r];
+        acc00[k] = fmaf(dx0, static_cast<float>(ia00[k]), acc00[k]);
+        if (has_n1) acc01[k] = fmaf(dx0, static_cast<float>(ia01[k]), acc01[k]);
+        if (has_m1) {
+          const float dx1 = sXds[wm + 16u + r];
+          acc10[k] = fmaf(dx1, static_cast<float>(ia10[k]), acc10[k]);
+          if (has_n1) acc11[k] = fmaf(dx1, static_cast<float>(ia11[k]), acc11[k]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (has_m0 && has_n0) {
+    const uint32_t stride = (out_stride > 0u) ? out_stride : rows;
+    const uint32_t out_n0 = (tr0 << 4u) + l16;
+    if (out_n0 < rows) {
+      const float sc0 = s_eff[out_n0];
+      const float bi0 = (bias != nullptr) ? bias[out_n0] : 0.0f;
+#pragma unroll
+      for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t r = dory_wmma_row_off(lhi, k);
+        const uint32_t out_m0 = block_m + wm + r;
+        if (out_m0 < batch) {
+          float* dst = y + static_cast<size_t>(out_m0) * stride + col_offset + out_n0;
+          const float v = fmaf(sc0, acc00[k], bi0);
+          if (add_mode) *dst += v;
+          else *dst = v;
+        }
+        if (has_m1) {
+          const uint32_t out_m1 = block_m + wm + 16u + r;
+          if (out_m1 < batch) {
+            float* dst = y + static_cast<size_t>(out_m1) * stride + col_offset + out_n0;
+            const float v = fmaf(sc0, acc10[k], bi0);
+            if (add_mode) *dst += v;
+            else *dst = v;
+          }
+        }
+      }
+    }
+    if (has_n1) {
+      const uint32_t out_n1 = (tr1 << 4u) + l16;
+      if (out_n1 < rows) {
+        const float sc1 = s_eff[out_n1];
+        const float bi1 = (bias != nullptr) ? bias[out_n1] : 0.0f;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+          const uint32_t r = dory_wmma_row_off(lhi, k);
+          const uint32_t out_m0 = block_m + wm + r;
+          if (out_m0 < batch) {
+            float* dst = y + static_cast<size_t>(out_m0) * stride + col_offset + out_n1;
+            const float v = fmaf(sc1, acc01[k], bi1);
+            if (add_mode) *dst += v;
+            else *dst = v;
+          }
+          if (has_m1) {
+            const uint32_t out_m1 = block_m + wm + 16u + r;
+            if (out_m1 < batch) {
+              float* dst = y + static_cast<size_t>(out_m1) * stride + col_offset + out_n1;
+              const float v = fmaf(sc1, acc11[k], bi1);
+              if (add_mode) *dst += v;
+              else *dst = v;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 // Specialized T5p5 (code_id == 5) Wave32 IU8 WMMA GEMM (M >= 2, BM=32, BN=64, BK=128).
 // Cuts VGPR accumulator footprint in half vs generic 64x64 switch kernel -> higher CU occupancy & 0 spills!
 // Grid: (ceil(rows / 64), ceil(batch / 32), 1), Block: (128, 1, 1).

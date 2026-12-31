@@ -127,6 +127,19 @@ class MockDory2Engine {
     return true;
   }
 
+  [[nodiscard]] bool clone_slot_prefix(int32_t src_slot, int32_t dst_slot, std::string& err) {
+    if (src_slot < 0 || static_cast<size_t>(src_slot) >= slot_tokens_.size() ||
+        dst_slot < 0 || static_cast<size_t>(dst_slot) >= slot_tokens_.size() ||
+        src_slot == dst_slot) {
+      err = "invalid clone_slot_prefix slot";
+      return false;
+    }
+    std::erase_if(snapshots_, [dst_slot](const auto& kv) { return kv.second.slot == dst_slot; });
+    slot_tokens_[static_cast<size_t>(dst_slot)] = slot_tokens_[static_cast<size_t>(src_slot)];
+    ++clone_calls_;
+    return true;
+  }
+
   [[nodiscard]] bool score_batch_prompts(
       std::span<const MockBatchPromptItem> items,
       int32_t loops,
@@ -190,6 +203,7 @@ class MockDory2Engine {
   size_t rewind_calls() const noexcept { return rewind_calls_; }
   size_t snapshot_calls() const noexcept { return snapshot_calls_; }
   size_t reset_calls() const noexcept { return reset_calls_; }
+  size_t clone_calls() const noexcept { return clone_calls_; }
   size_t total_prefill_tokens() const noexcept { return total_prefill_tokens_; }
 
  private:
@@ -207,6 +221,7 @@ class MockDory2Engine {
   size_t rewind_calls_ = 0;
   size_t snapshot_calls_ = 0;
   size_t reset_calls_ = 0;
+  size_t clone_calls_ = 0;
   size_t total_prefill_tokens_ = 0;
   std::vector<std::pair<size_t, int32_t>> batch_loops_history_;
 };
@@ -263,6 +278,8 @@ class MockDory2EngineNoSnapshots {
 
 static_assert(kps::serve::dory2::HasDory2Snapshots<MockDory2Engine>);
 static_assert(!kps::serve::dory2::HasDory2Snapshots<MockDory2EngineNoSnapshots>);
+static_assert(kps::serve::dory2::HasDory2SlotClone<MockDory2Engine>);
+static_assert(!kps::serve::dory2::HasDory2SlotClone<MockDory2EngineNoSnapshots>);
 
 std::vector<int32_t> make_seq(int32_t base, size_t len) {
   std::vector<int32_t> v(len);
@@ -670,6 +687,487 @@ void test_http_thread_pool() {
   std::printf("[PASS] test_http_thread_pool\n");
 }
 
+void test_shared_prefix_group_32_on_8_slots() {
+  constexpr int32_t kSlots = 8;
+  constexpr size_t kQ = 32;
+  constexpr size_t kPrefixLen = 128;
+  constexpr size_t kTailLen = 24;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 8;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto shared_pfx = make_seq(1000, kPrefixLen);
+  const std::vector<int32_t> opt_ids = {11, 22, 33, 44, 55};
+  std::vector<ReqT> reqs;
+  std::vector<std::vector<int32_t>> full_prompts;
+  reqs.reserve(kQ);
+  full_prompts.reserve(kQ);
+  for (size_t i = 0u; i < kQ; ++i) {
+    auto full = concat(shared_pfx, make_seq(20000 + static_cast<int32_t>(i * 100), kTailLen));
+    full_prompts.push_back(full);
+    ReqT r{};
+    r.prompt_ids = std::move(full);
+    r.option_token_ids = opt_ids;
+    r.loops = 4;
+    r.compute_z3_full = (i % 3u == 0u);
+    r.return_hidden = (i % 5u == 0u);
+    r.allow_prefix_reuse = true;
+    reqs.push_back(std::move(r));
+  }
+
+  auto resps = batcher.submit_shared_prefix_group(std::move(reqs));
+  assert(resps.size() == kQ);
+  assert(engine.total_prefill_tokens() == kPrefixLen + kQ * kTailLen);
+  assert(engine.clone_calls() == kQ - 1u);
+  assert(engine.max_batch_seen() == 7u);  // 4 non-final waves of 7 + 1 final wave of 4
+
+  size_t cloned_hits = 0u;
+  for (size_t i = 0u; i < kQ; ++i) {
+    const auto& r = resps[i];
+    assert(r.ok);
+    assert(r.pos == static_cast<int32_t>(kPrefixLen + kTailLen));
+    assert(r.loops == 4);
+    assert(r.telemetry.valid);
+    assert(r.telemetry.z4_options.size() == opt_ids.size());
+    for (size_t k = 0u; k < opt_ids.size(); ++k) {
+      const float exp = expected_option_logit(full_prompts[i], opt_ids[k], 4);
+      assert(std::fabs(r.telemetry.z4_options[k] - exp) < 1e-6f);
+    }
+    if (i % 3u == 0u) {
+      assert(r.telemetry.has_z3_full);
+      for (size_t k = 0u; k < opt_ids.size(); ++k) {
+        const float exp3 = expected_option_logit(full_prompts[i], opt_ids[k], 3);
+        assert(std::fabs(r.telemetry.z3_full_options[k] - exp3) < 1e-6f);
+      }
+    } else {
+      assert(!r.telemetry.has_z3_full);
+    }
+    if (i % 5u == 0u) {
+      assert(r.telemetry.h_final.size() == 4u);
+    } else {
+      assert(r.telemetry.h_final.empty());
+    }
+    if (r.prefix_hit) {
+      assert(r.matched_prefix_len == kPrefixLen);
+      ++cloned_hits;
+    } else {
+      assert(r.matched_prefix_len == 0u);
+    }
+  }
+  assert(cloned_hits == kQ - 1u);
+  const auto st = batcher.stats();
+  assert(st.slots_busy == 0u);
+  assert(st.batches_dispatched == 5u);
+
+  batcher.stop();
+  std::printf("[PASS] test_shared_prefix_group_32_on_8_slots "
+              "(prefill_tok=%zu clones=%zu waves=%llu)\n",
+              engine.total_prefill_tokens(), engine.clone_calls(),
+              static_cast<unsigned long long>(st.batches_dispatched));
+}
+
+void test_shared_prefix_group_32_on_48_slots() {
+  constexpr int32_t kSlots = 48;
+  constexpr size_t kQ = 32;
+  constexpr size_t kPrefixLen = 128;
+  constexpr size_t kTailLen = 20;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 16;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto shared_pfx = make_seq(3000, kPrefixLen);
+  const std::vector<int32_t> opt_ids = {1, 2};
+  std::vector<ReqT> reqs;
+  std::vector<std::vector<int32_t>> full_prompts;
+  reqs.reserve(kQ);
+  full_prompts.reserve(kQ);
+  for (size_t i = 0u; i < kQ; ++i) {
+    auto full = concat(shared_pfx, make_seq(40000 + static_cast<int32_t>(i * 50), kTailLen));
+    full_prompts.push_back(full);
+    ReqT r{};
+    r.prompt_ids = std::move(full);
+    r.option_token_ids = opt_ids;
+    r.loops = 4;
+    r.allow_prefix_reuse = true;
+    reqs.push_back(std::move(r));
+  }
+
+  auto resps = batcher.submit_shared_prefix_group(std::move(reqs));
+  assert(resps.size() == kQ);
+  assert(engine.total_prefill_tokens() == kPrefixLen + kQ * kTailLen);
+  assert(engine.clone_calls() == kQ - 1u);
+  assert(engine.max_batch_seen() == kQ);
+
+  for (size_t i = 0u; i < kQ; ++i) {
+    assert(resps[i].ok);
+    assert(resps[i].pos == static_cast<int32_t>(kPrefixLen + kTailLen));
+    for (size_t k = 0u; k < opt_ids.size(); ++k) {
+      const float exp = expected_option_logit(full_prompts[i], opt_ids[k], 4);
+      assert(std::fabs(resps[i].telemetry.z4_options[k] - exp) < 1e-6f);
+    }
+    if (i == 0u) {
+      assert(!resps[i].prefix_hit && resps[i].matched_prefix_len == 0u);
+    } else {
+      assert(resps[i].prefix_hit && resps[i].matched_prefix_len == kPrefixLen);
+    }
+  }
+  const auto st = batcher.stats();
+  assert(st.slots_busy == 0u);
+  assert(st.batches_dispatched == 1u);
+  assert(st.total_batched_items == kQ);
+
+  batcher.stop();
+  std::printf("[PASS] test_shared_prefix_group_32_on_48_slots "
+              "(prefill_tok=%zu clones=%zu max_batch=%zu)\n",
+              engine.total_prefill_tokens(), engine.clone_calls(), engine.max_batch_seen());
+}
+
+void test_shared_prefix_group_privacy_wipe_and_fallback() {
+  // 1) Privacy wipe check with allow_prefix_reuse = false.
+  {
+    constexpr int32_t kSlots = 8;
+    constexpr size_t kQ = 10;
+    constexpr size_t kPrefixLen = 64;
+    constexpr size_t kTailLen = 16;
+    MockDory2Engine engine(kSlots);
+
+    BatchSchedulerConfig cfg{};
+    cfg.num_slots = kSlots;
+    cfg.default_loops = 4;
+    cfg.batch_wait_us = 0;
+    cfg.prefix_cache.num_slots = kSlots;
+    cfg.prefix_cache.min_prefix_tokens = 16;
+    cfg.prefix_cache.max_snapshots = 8;
+    cfg.prefix_cache.enabled = true;
+
+    Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+    using ReqT =
+        Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+    const auto secret_pfx = make_seq(7000, kPrefixLen);
+    const std::vector<int32_t> opt_ids = {9, 10};
+    std::vector<ReqT> reqs;
+    std::vector<std::vector<int32_t>> full_prompts;
+    for (size_t i = 0u; i < kQ; ++i) {
+      auto full = concat(secret_pfx, make_seq(80000 + static_cast<int32_t>(i * 30), kTailLen));
+      full_prompts.push_back(full);
+      ReqT r{};
+      r.prompt_ids = std::move(full);
+      r.option_token_ids = opt_ids;
+      r.loops = 4;
+      r.allow_prefix_reuse = false;
+      reqs.push_back(std::move(r));
+    }
+
+    auto resps = batcher.submit_shared_prefix_group(std::move(reqs));
+    assert(resps.size() == kQ);
+    assert(engine.total_prefill_tokens() == kPrefixLen + kQ * kTailLen);
+    assert(engine.clone_calls() == kQ - 1u);
+    for (size_t i = 0u; i < kQ; ++i) {
+      assert(resps[i].ok);
+      for (size_t k = 0u; k < opt_ids.size(); ++k) {
+        const float exp = expected_option_logit(full_prompts[i], opt_ids[k], 4);
+        assert(std::fabs(resps[i].telemetry.z4_options[k] - exp) < 1e-6f);
+      }
+    }
+
+    // Every single slot MUST have been wiped clean (pos == 0) and released!
+    for (int32_t s = 0; s < kSlots; ++s) {
+      assert(engine.slot_pos(s) == 0);
+    }
+    assert(batcher.stats().slots_busy == 0u);
+
+    // Next tenant probing the exact same prefix with allow_prefix_reuse = true MUST MISS.
+    ReqT probe{};
+    probe.prompt_ids = concat(secret_pfx, make_seq(99000, 8));
+    probe.option_token_ids = opt_ids;
+    probe.loops = 4;
+    probe.allow_prefix_reuse = true;
+    auto pr = batcher.submit_score(std::move(probe));
+    assert(pr.ok);
+    assert(!pr.prefix_hit);
+    assert(pr.matched_prefix_len == 0u);
+    batcher.stop();
+  }
+
+  // 2) Fallback check on backend without clone_slot_prefix (compile-time concept fallback).
+  {
+    MockDory2EngineNoSnapshots engine(4);
+    BatchSchedulerConfig cfg{};
+    cfg.num_slots = 4;
+    cfg.default_loops = 4;
+    cfg.batch_wait_us = 0;
+    cfg.prefix_cache.num_slots = 4;
+    cfg.prefix_cache.min_prefix_tokens = 16;
+    cfg.prefix_cache.enabled = true;
+
+    Dory2ScoreBatcher<MockDory2EngineNoSnapshots, MockTelemetry, MockBatchPromptItem> batcher(
+        engine, cfg);
+    using ReqT = Dory2ScoreBatcher<
+        MockDory2EngineNoSnapshots, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+    const auto pfx = make_seq(500, 48);
+    const std::vector<int32_t> opts = {3, 4};
+    std::vector<ReqT> reqs;
+    std::vector<std::vector<int32_t>> fulls;
+    for (size_t i = 0u; i < 6u; ++i) {
+      auto full = concat(pfx, make_seq(6000 + static_cast<int32_t>(i * 20), 10));
+      fulls.push_back(full);
+      ReqT r{};
+      r.prompt_ids = std::move(full);
+      r.option_token_ids = opts;
+      r.loops = 4;
+      r.allow_prefix_reuse = true;
+      reqs.push_back(std::move(r));
+    }
+    auto resps = batcher.submit_shared_prefix_group(std::move(reqs));
+    assert(resps.size() == 6u);
+    for (size_t i = 0u; i < 6u; ++i) {
+      assert(resps[i].ok);
+      for (size_t k = 0u; k < opts.size(); ++k) {
+        assert(std::fabs(resps[i].telemetry.z4_options[k] -
+                         expected_option_logit(fulls[i], opts[k], 4)) < 1e-6f);
+      }
+    }
+    assert(batcher.stats().slots_busy == 0u);
+    batcher.stop();
+  }
+
+  std::printf("[PASS] test_shared_prefix_group_privacy_wipe_and_fallback\n");
+}
+
+void test_cross_scope_isolation() {
+  constexpr int32_t kSlots = 8;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 8;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto pfx = make_seq(12000, 64);
+  const std::vector<int32_t> opts = {11, 22};
+  const uint64_t ns_a = kps::serve::dory2::hash_scope_ns("tenant_a");
+  const uint64_t ns_b = kps::serve::dory2::hash_scope_ns("tenant_b");
+
+  // 1) Single-score cross-scope isolation: Caller A (scope_id=1) commits pfx;
+  //    Caller B (scope_id=2) with EXACT SAME tokens MUST MISS!
+  ReqT ra1{};
+  ra1.prompt_ids = pfx;
+  ra1.option_token_ids = opts;
+  ra1.loops = 4;
+  ra1.allow_prefix_reuse = true;
+  ra1.scope_id = 1u;
+  ra1.scope_ns = ns_a;
+  auto res_a1 = batcher.submit_score(std::move(ra1));
+  assert(res_a1.ok && !res_a1.prefix_hit && res_a1.matched_prefix_len == 0u);
+
+  // Same scope_id + same scope_ns continuation HITS.
+  ReqT ra2{};
+  ra2.prompt_ids = concat(pfx, make_seq(33000, 8));
+  ra2.option_token_ids = opts;
+  ra2.loops = 4;
+  ra2.allow_prefix_reuse = true;
+  ra2.scope_id = 1u;
+  ra2.scope_ns = ns_a;
+  auto res_a2 = batcher.submit_score(std::move(ra2));
+  assert(res_a2.ok && res_a2.prefix_hit && res_a2.matched_prefix_len == 64u);
+
+  // Different scope_id (2 vs 1) with EXACT SAME prefix MUST MISS!
+  ReqT rb1{};
+  rb1.prompt_ids = concat(pfx, make_seq(33000, 8));
+  rb1.option_token_ids = opts;
+  rb1.loops = 4;
+  rb1.allow_prefix_reuse = true;
+  rb1.scope_id = 2u;
+  rb1.scope_ns = ns_a;
+  auto res_b1 = batcher.submit_score(std::move(rb1));
+  assert(res_b1.ok && !res_b1.prefix_hit && res_b1.matched_prefix_len == 0u);
+
+  // Same scope_id (1) but different scope_ns (ns_b vs ns_a) MUST ALSO MISS!
+  ReqT rb2{};
+  rb2.prompt_ids = concat(pfx, make_seq(33000, 8));
+  rb2.option_token_ids = opts;
+  rb2.loops = 4;
+  rb2.allow_prefix_reuse = true;
+  rb2.scope_id = 1u;
+  rb2.scope_ns = ns_b;
+  auto res_b2 = batcher.submit_score(std::move(rb2));
+  assert(res_b2.ok && !res_b2.prefix_hit && res_b2.matched_prefix_len == 0u);
+
+  // 2) Shared-prefix group cross-scope isolation:
+  //    Caller A runs a shared-prefix group on `shared_g` (anchor + workers committed under scope 1).
+  //    Caller B (scope 2) runs a shared-prefix group on the EXACT SAME `shared_g`:
+  //    its anchor MUST MISS (anchor_matched == 0, re-prefilling `shared_g` once for scope 2!).
+  const auto shared_g = make_seq(55000, 80);
+  auto build_group = [&](uint64_t sid, uint64_t sns, int32_t tag) {
+    std::vector<ReqT> g;
+    for (size_t i = 0u; i < 4u; ++i) {
+      ReqT r{};
+      r.prompt_ids = concat(shared_g, make_seq(tag + static_cast<int32_t>(i * 100), 20));
+      r.option_token_ids = opts;
+      r.loops = 4;
+      r.allow_prefix_reuse = true;
+      r.scope_id = sid;
+      r.scope_ns = sns;
+      g.push_back(std::move(r));
+    }
+    return g;
+  };
+
+  const size_t tok_before_a = engine.total_prefill_tokens();
+  auto ga = batcher.submit_shared_prefix_group(build_group(1u, ns_a, 70000));
+  assert(ga.size() == 4u && ga[0].ok && !ga[0].prefix_hit && ga[0].matched_prefix_len == 0u);
+  assert(engine.total_prefill_tokens() - tok_before_a == 80u + 4u * 20u);
+
+  // Caller B with scope_id=2 MUST NOT hit Caller A's anchor slot or snapshot!
+  const size_t tok_before_b = engine.total_prefill_tokens();
+  auto gb = batcher.submit_shared_prefix_group(build_group(2u, ns_a, 75000));
+  assert(gb.size() == 4u);
+  assert(gb[0].ok && !gb[0].prefix_hit && gb[0].matched_prefix_len == 0u);
+  assert(engine.total_prefill_tokens() - tok_before_b == 80u + 4u * 20u);
+  assert(batcher.stats().slots_busy == 0u);
+
+  batcher.stop();
+  std::printf("[PASS] test_cross_scope_isolation\n");
+}
+
+void test_single_score_privacy_wipe() {
+  constexpr int32_t kSlots = 4;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 4;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto priv_pfx = make_seq(91000, 48);
+  const std::vector<int32_t> opts = {5, 6};
+
+  ReqT r_priv{};
+  r_priv.prompt_ids = priv_pfx;
+  r_priv.option_token_ids = opts;
+  r_priv.loops = 4;
+  r_priv.allow_prefix_reuse = false;
+  r_priv.scope_id = 42u;
+  r_priv.scope_ns = 99u;
+  auto resp_priv = batcher.submit_score(std::move(r_priv));
+  assert(resp_priv.ok);
+  assert(resp_priv.pos == 48);
+  assert(resp_priv.slot >= 0);
+  // GPU slot MUST have been wiped to pos == 0 before releasing!
+  assert(engine.slot_pos(resp_priv.slot) == 0);
+  assert(batcher.stats().slots_busy == 0u);
+
+  // Subsequent same-scope caller MUST MISS (zero state survived).
+  ReqT r_next{};
+  r_next.prompt_ids = concat(priv_pfx, make_seq(95000, 8));
+  r_next.option_token_ids = opts;
+  r_next.loops = 4;
+  r_next.allow_prefix_reuse = true;
+  r_next.scope_id = 42u;
+  r_next.scope_ns = 99u;
+  auto resp_next = batcher.submit_score(std::move(r_next));
+  assert(resp_next.ok);
+  assert(!resp_next.prefix_hit);
+  assert(resp_next.matched_prefix_len == 0u);
+
+  batcher.stop();
+  std::printf("[PASS] test_single_score_privacy_wipe\n");
+}
+
+void test_shared_prefix_tail_floor_16() {
+  constexpr int32_t kSlots = 8;
+  constexpr size_t kQ = 4;
+  constexpr size_t kRawPrefix = 128;
+  constexpr size_t kRawTail = 4;  // min_prompt_len = 132 >= 48 -> l_shared MUST clamp to 132 - 16 = 116!
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 8;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto pfx = make_seq(15000, kRawPrefix);
+  const std::vector<int32_t> opts = {7, 8};
+  std::vector<ReqT> reqs;
+  std::vector<std::vector<int32_t>> fulls;
+  for (size_t i = 0u; i < kQ; ++i) {
+    auto full = concat(pfx, make_seq(25000 + static_cast<int32_t>(i * 10), kRawTail));
+    fulls.push_back(full);
+    ReqT r{};
+    r.prompt_ids = std::move(full);
+    r.option_token_ids = opts;
+    r.loops = 4;
+    r.allow_prefix_reuse = true;
+    r.scope_id = 7u;
+    reqs.push_back(std::move(r));
+  }
+
+  auto resps = batcher.submit_shared_prefix_group(std::move(reqs));
+  assert(resps.size() == kQ);
+  // Clamped l_shared == 116, so each of the 4 tails prefills 16 tokens: total = 116 + 4*16 = 180.
+  assert(engine.total_prefill_tokens() == 116u + kQ * 16u);
+  assert(engine.clone_calls() == kQ - 1u);
+  for (size_t i = 0u; i < kQ; ++i) {
+    assert(resps[i].ok);
+    assert(resps[i].pos == static_cast<int32_t>(kRawPrefix + kRawTail));
+    if (i > 0u) {
+      assert(resps[i].prefix_hit);
+      assert(resps[i].matched_prefix_len == 116u);
+    }
+    for (size_t k = 0u; k < opts.size(); ++k) {
+      assert(std::fabs(resps[i].telemetry.z4_options[k] -
+                       expected_option_logit(fulls[i], opts[k], 4)) < 1e-6f);
+    }
+  }
+  assert(batcher.stats().slots_busy == 0u);
+  batcher.stop();
+  std::printf("[PASS] test_shared_prefix_tail_floor_16 (l_shared=116 tail=16 prefill_tok=%zu)\n",
+              engine.total_prefill_tokens());
+}
+
 }  // namespace
 
 int main() {
@@ -679,6 +1177,12 @@ int main() {
   test_score_batcher_32_threads_and_loops_grouping();
   test_score_batcher_no_snapshots_backend();
   test_http_thread_pool();
+  test_shared_prefix_group_32_on_8_slots();
+  test_shared_prefix_group_32_on_48_slots();
+  test_shared_prefix_group_privacy_wipe_and_fallback();
+  test_cross_scope_isolation();
+  test_single_score_privacy_wipe();
+  test_shared_prefix_tail_floor_16();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }
