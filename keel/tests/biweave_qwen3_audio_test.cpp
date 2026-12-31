@@ -4,6 +4,7 @@
 // Clean-room Apache-2.0 verification suite for Biweave v0.2.0 Track-2 Audio Trunk
 // (`Qwen/Qwen3-ASR-1.7B` AuT — 393 bound BF16 tensors, 12.5/13 Hz conv clock).
 
+#include "kps/keel/biweave_audio_adapter.hpp"
 #include "kps/keel/biweave_qwen3_audio_engine.hpp"
 
 #include <cassert>
@@ -135,8 +136,77 @@ static void test_optional_live_trunk() {
             << ", rms=" << rms << "\n";
 }
 
+static void test_audio_projector_safetensors_roundtrip() {
+  using namespace kps::keel::biweave_audio;
+  const int32_t I = 8, O = 6;
+  std::vector<float> w1(O * I, 0.5f), b1(O, 0.1f), w2(O * O, 0.4f), b2(O, -0.2f), gamma(O, 1.5f);
+  for (int i = 0; i < O * I; ++i) w1[i] = 0.5f * std::sin(static_cast<float>(i + 1));
+  for (int i = 0; i < O * O; ++i) w2[i] = 0.5f * std::cos(static_cast<float>(i + 1));
+
+  auto write_st = [&](const std::filesystem::path& p, bool with_gamma) {
+    size_t off = 0;
+    auto entry = [&](const char* name, const std::vector<int64_t>& shape, size_t nbytes, bool first) {
+      std::string s = first ? "" : ",";
+      s += "\""; s += name; s += "\":{\"dtype\":\"F32\",\"shape\":[";
+      for (size_t k = 0; k < shape.size(); ++k) { if (k) s += ","; s += std::to_string(shape[k]); }
+      s += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+      off += nbytes;
+      return s;
+    };
+    std::string hdr = "{";
+    hdr += entry("audio_proj.fc1.weight", {O, I}, w1.size() * 4, true);
+    hdr += entry("audio_proj.fc1.bias", {O}, b1.size() * 4, false);
+    hdr += entry("audio_proj.fc2.weight", {O, O}, w2.size() * 4, false);
+    hdr += entry("audio_proj.fc2.bias", {O}, b2.size() * 4, false);
+    if (with_gamma) hdr += entry("audio_proj.norm.gamma", {O}, gamma.size() * 4, false);
+    hdr += "}";
+    while (hdr.size() % 8 != 0) hdr.push_back(' ');
+    uint64_t hlen = hdr.size();
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    f.write(reinterpret_cast<const char*>(w1.data()), static_cast<std::streamsize>(w1.size() * 4));
+    f.write(reinterpret_cast<const char*>(b1.data()), static_cast<std::streamsize>(b1.size() * 4));
+    f.write(reinterpret_cast<const char*>(w2.data()), static_cast<std::streamsize>(w2.size() * 4));
+    f.write(reinterpret_cast<const char*>(b2.data()), static_cast<std::streamsize>(b2.size() * 4));
+    if (with_gamma) f.write(reinterpret_cast<const char*>(gamma.data()), static_cast<std::streamsize>(gamma.size() * 4));
+  };
+
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto p_muse = tmp_dir / "biweave_test_audio_proj_muse.safetensors";
+  const auto p_oss = tmp_dir / "biweave_test_audio_proj_oss.safetensors";
+  write_st(p_muse, false);
+  write_st(p_oss, true);
+
+  std::string err;
+  BiweaveAudioProjector pm, po;
+  assert(load_biweave_audio_projector_safetensors(p_muse, pm, I, O, 1e-5f, err));
+  assert(load_biweave_audio_projector_safetensors(p_oss, po, I, O, 1e-5f, err));
+  assert(pm.norm_mode == kps::keel::biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm);
+  assert(po.norm_mode == kps::keel::biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm);
+
+  std::vector<float> x(2u * I, 0.3f), ym, yo;
+  pm.forward(x, 2, ym);
+  po.forward(x, 2, yo);
+  double sq_m = 0.0, sq_o = 0.0;
+  for (int c = 0; c < O; ++c) {
+    sq_m += static_cast<double>(ym[c]) * static_cast<double>(ym[c]);
+    sq_o += static_cast<double>(yo[c]) * static_cast<double>(yo[c]);
+  }
+  const double rms_m = std::sqrt(sq_m / O);
+  const double rms_o = std::sqrt(sq_o / O);
+  assert(std::abs(rms_m - 1.0) < 1e-3);
+  assert(std::abs(rms_o - 1.5) < 1e-3);
+
+  std::filesystem::remove(p_muse);
+  std::filesystem::remove(p_oss);
+  std::cout << "[PASS] BiweaveAudioProjector safetensors roundtrip (Muse RMS=" << rms_m
+            << ", oss120b gamma RMS=" << rms_o << ")\n";
+}
+
 int main() {
   test_geometry_and_sinusoids();
+  test_audio_projector_safetensors_roundtrip();
   test_optional_live_trunk();
   return 0;
 }

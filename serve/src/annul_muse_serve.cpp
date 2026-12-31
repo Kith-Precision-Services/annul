@@ -88,6 +88,8 @@ struct CliOptions {
   std::string model_dir;
   std::string assistant_dir;
   std::string vision_model_path;
+  std::string biweave_vision_trunk_path;
+  std::string biweave_vision_proj_path;
   int32_t vision_max_tokens{1024};
   bool vision_offload_host{false};
   std::string solospec_adapter_path;
@@ -242,6 +244,8 @@ void print_usage(const char* argv0) {
       << "  --model <dir>          Directory with config.json, tokenizer.json, and Safetensors\n"
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
       << "  --vision-model <path>  Optional Muse Glimmer 1.5 BF16 vision safetensors (or model dir)\n"
+      << "  --biweave-vision-trunk <p> Optional Biweave Qwen4-35B-A3B shared ViT trunk safetensors\n"
+      << "  --biweave-vision-proj <p>  Optional Biweave Muse vision_proj safetensors\n"
       << "  --vision-max-tokens <N> Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --vision-offload <gpu|host> Vision weight placement: gpu (VRAM, default) or host (0 MiB idle VRAM, layer-streamed)\n"
       << "  --solospec-adapter <p> Path to SoloSpec LoRA adapter dir or GGUF sidecar ('off' clears)\n"
@@ -588,6 +592,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.assistant_fitq2_gguf_path = std::string(need_val(arg));
     } else if (arg == "--vision-model") {
       opts.vision_model_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-vision-trunk") {
+      opts.biweave_vision_trunk_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-vision-proj") {
+      opts.biweave_vision_proj_path = std::string(need_val(arg));
     } else if (arg == "--vision-max-tokens") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 64 || n > 4096) {
@@ -1947,7 +1955,9 @@ struct ParsedChatRequest {
   MuseToolSchemas tool_schemas;
   std::vector<std::string> stop_seqs;
   std::vector<kps::keel::muse_vision::PreprocessedMuseImage> images;
+  std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip> biweave_clips;
   uint64_t vision_sig = 0u;
+  [[nodiscard]] bool has_images() const noexcept { return !images.empty() || !biweave_clips.empty(); }
   std::string scope_key;     // whose call it is; what is kept of it meets only calls of the same owner. Empty: the shared one
   bool cache_prompt = true;  // false: nothing kept is read for it, and nothing of it is kept
   int32_t cache_ttl_s = 0;   // how long what is kept of it may stay idle; 0: as long as the serve allows
@@ -3815,9 +3825,11 @@ void append_user_content_with_images(
       ptype = kps::serve::native_json_wire::string(it->second);
     }
     if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+      const bool use_biweave = !opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty();
       kps::serve::muse_frame_detail::append_muse_image_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
-          allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig);
+          allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig,
+          use_biweave ? &req.biweave_clips : nullptr);
       need_nl = false;
     } else if (auto tit = pobj.find("text"); tit != pobj.end() && tit->second != "null") {
       if (need_nl) conv.content("\n");
@@ -4098,6 +4110,8 @@ ParsedChatRequest parse_openai_chat_request(
     frame.allow_images = allow_images;
     frame.vision_max_tokens = opts.vision_max_tokens;
     frame.images = &req.images;
+    frame.biweave_clips = (!opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty())
+        ? &req.biweave_clips : nullptr;
     frame.vision_sig = &req.vision_sig;
     req.page = kps::serve::render_muse_page(frame);
     return req;
@@ -4213,7 +4227,7 @@ std::vector<MuseDayPage> muse_day_pages(const kps::keel::TokenizerTable& tok, co
     out.push_back(std::move(page));
   };
   write(today);
-  if (req.page.dated && req.page.answered && req.images.empty()) {
+  if (req.page.dated && req.page.answered && !req.has_images()) {
     for (const int32_t day : earlier) write(day);
   }
   return out;
@@ -5346,7 +5360,7 @@ class MuseScheduler {
   // The day is set when a page opens and stays for that page: a conversation that goes on after midnight finds its own
   // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
   int32_t pick_page(MuseJob& job) const {
-    const bool has_vision = !job.req.images.empty();
+    const bool has_vision = job.req.has_images();
     if (job.days.empty()) return pick_idle_slot(job.as_call(), job.first_message_end, has_vision);
     int32_t sid = pick_idle_slot(job.as_call(job.days.front().toks), job.days.front().opening_end, has_vision);
     const MuseDayPage* page = &job.days.front();
@@ -5791,7 +5805,7 @@ class MuseScheduler {
   // Estimates remaining prefill tokens for SJF warm/short prioritization without mutating slot state.
   int32_t estimate_pending_remaining(const MuseJob& job) const noexcept {
     const int32_t plen = static_cast<int32_t>(job.ptoks.size());
-    if (!job.req.images.empty()) return plen;
+    if (job.req.has_images()) return plen;
     int32_t best_shared = 0;
     if (job.days.empty()) {
       best_shared = engine_.standby_prefix_len(job.as_call());
@@ -5919,7 +5933,7 @@ class MuseScheduler {
     {
       std::lock_guard<std::mutex> lk(q_mu_);
       for (const auto& job : pending_) {
-        if (!job || !job->req.images.empty()) continue;
+        if (!job || job->req.has_images()) continue;
         if (job->page_freshened == std::chrono::steady_clock::time_point{}) {
           job->page_freshened = now;
           back.push_back(job);
@@ -5965,7 +5979,7 @@ class MuseScheduler {
             }
           }
         }
-        if (ring_rests && pending_[pick_idx] && !pending_[pick_idx]->req.images.empty()) {
+        if (ring_rests && pending_[pick_idx] && pending_[pick_idx]->req.has_images()) {
           ring_must_empty_ = true;
           break;
         }
@@ -5991,7 +6005,7 @@ class MuseScheduler {
       const int32_t projected_active = active_job_count() + 1;
       const bool may_draft_now = may_draft_at_admission(*job, projected_active);
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
-      const bool has_vision_req = !job->req.images.empty();
+      const bool has_vision_req = job->req.has_images();
       if (pool_limit > 0u) {
         const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->as_call(), may_draft_now);
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
@@ -6051,12 +6065,21 @@ class MuseScheduler {
         std::vector<float> logits;
         std::vector<float> vis_embeds;
         double vis_ms = 0.0;
-        bool ok = engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
+        bool ok = !job->req.biweave_clips.empty()
+            ? engine_.encode_biweave_clips(job->req.biweave_clips, vis_embeds, vis_ms, gerr)
+            : engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
         const bool encoded = ok;  // until then the lane has not been touched
         if (ok) {
           size_t total_vis_toks = 0;
-          for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
-          std::cerr << "[annul_muse] vision encoded " << job->req.images.size()
+          size_t n_vis_items = 0;
+          if (!job->req.biweave_clips.empty()) {
+            n_vis_items = job->req.biweave_clips.size();
+            for (const auto& cl : job->req.biweave_clips) total_vis_toks += static_cast<size_t>(cl.num_merged_tokens);
+          } else {
+            n_vis_items = job->req.images.size();
+            for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
+          }
+          std::cerr << "[annul_muse] vision encoded " << n_vis_items
                     << " image(s) (" << total_vis_toks << " tok) in " << vis_ms << " ms\n";
           job->cached_toks = 0;
           ok = engine_.prefill_slot_multimodal(
@@ -11425,7 +11448,19 @@ int main(int argc, char** argv) {
               << " block_size=" << engine.dflash2_config().block_size
               << " draft=" << opts.dflash_draft << ")\n";
   }
-  if (!opts.vision_model_path.empty()) {
+  if (!opts.biweave_vision_trunk_path.empty() || !opts.biweave_vision_proj_path.empty()) {
+    if (opts.biweave_vision_trunk_path.empty() || opts.biweave_vision_proj_path.empty()) {
+      std::cerr << "[annul_muse] both --biweave-vision-trunk and --biweave-vision-proj are required\n";
+      return 1;
+    }
+    if (!engine.load_biweave_vision_model(
+            opts.biweave_vision_trunk_path, opts.biweave_vision_proj_path, opts.vision_max_tokens, err)) {
+      std::cerr << "[annul_muse] load_biweave_vision_model failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Biweave Qwen4 shared vision trunk + Muse projector loaded (max_image_tokens="
+              << opts.vision_max_tokens << ")\n";
+  } else if (!opts.vision_model_path.empty()) {
     if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {
       std::cerr << "[annul_muse] load_vision_model failed: " << err << "\n";
       return 1;
@@ -11979,7 +12014,7 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      if (!req.images.empty() && !engine.has_vision()) {
+      if (req.has_images() && !engine.has_vision()) {
         res.http_status = 400;
         res.is_error = true;
         res.body = "{\"error\":{\"message\":\"vision model not loaded on this server\"}}";

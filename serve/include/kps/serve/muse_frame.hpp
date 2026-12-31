@@ -7,6 +7,7 @@
 // a message's words stay whole, and RenderedPrompt keeps them words.
 #pragma once
 
+#include "kps/keel/biweave_qwen4_vision_config.hpp"
 #include "kps/keel/muse_vision_config.hpp"
 #include "kps/keel/native_json_constraint.hpp"
 #include "kps/serve/native_json_wire.hpp"
@@ -209,7 +210,8 @@ inline void append_muse_image_part(
     int32_t vision_max_tokens,
     RenderedPrompt& out,
     std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
-    uint64_t* vision_sig) {
+    uint64_t* vision_sig,
+    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr) {
   if (!allow_images) {
     throw std::runtime_error("vision model is not loaded on this server");
   }
@@ -241,15 +243,31 @@ inline void append_muse_image_part(
   if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
     throw std::runtime_error("failed to decode image: " + derr);
   }
-  const auto vcfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
-  auto pre = kps::keel::muse_vision::preprocess_muse_image(img, vcfg, vision_max_tokens);
-  if (vision_sig) {
-    if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
-    *vision_sig = kps::keel::muse_vision::fnv1a_update(
-        *vision_sig, &pre.content_hash, sizeof(pre.content_hash));
+  int32_t n_img_toks = 0;
+  if (biweave_clips) {
+    const auto bcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+    const int64_t max_px = static_cast<int64_t>(std::max<int32_t>(1, vision_max_tokens)) *
+                           static_cast<int64_t>(bcfg.spatial_unit_px()) *
+                           static_cast<int64_t>(bcfg.spatial_unit_px());
+    auto clip = kps::keel::biweave_vision::preprocess_biweave_image(img, bcfg, max_px);
+    if (vision_sig) {
+      if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
+      *vision_sig = kps::keel::muse_vision::fnv1a_update(
+          *vision_sig, &clip.content_hash, sizeof(clip.content_hash));
+    }
+    n_img_toks = clip.num_merged_tokens;
+    biweave_clips->push_back(std::move(clip));
+  } else {
+    const auto vcfg = kps::keel::muse_vision::MuseVisionConfig::DefaultGlimmer15();
+    auto pre = kps::keel::muse_vision::preprocess_muse_image(img, vcfg, vision_max_tokens);
+    if (vision_sig) {
+      if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
+      *vision_sig = kps::keel::muse_vision::fnv1a_update(
+          *vision_sig, &pre.content_hash, sizeof(pre.content_hash));
+    }
+    n_img_toks = pre.num_merged_tokens;
+    if (images) images->push_back(std::move(pre));
   }
-  const int32_t n_img_toks = pre.num_merged_tokens;
-  if (images) images->push_back(std::move(pre));
   out.tmpl("<|image_start|>");
   std::string patches;
   patches.reserve(static_cast<std::size_t>(n_img_toks) * 9u);
@@ -263,7 +281,8 @@ inline void append_user_content(
     int32_t vision_max_tokens,
     RenderedPrompt& out,
     std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
-    uint64_t* vision_sig) {
+    uint64_t* vision_sig,
+    std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr) {
   if (!given(v)) return;
   if (v.front() == '"') {
     out.content(wire::string(v));
@@ -274,7 +293,7 @@ inline void append_user_content(
     const auto fields = fields_of(part);
     const auto type = text_field(fields, "type");
     if (type == "image_url" || type == "input_image" || type == "image") {
-      append_muse_image_part(fields, allow_images, vision_max_tokens, out, images, vision_sig);
+      append_muse_image_part(fields, allow_images, vision_max_tokens, out, images, vision_sig, biweave_clips);
     } else if (type == "text" || type == "input_text" || type == "output_text") {
       out.content(text_field(fields, "text"));
     }
@@ -408,6 +427,7 @@ struct MuseFrameRequest {
   bool allow_images = false;
   int32_t vision_max_tokens = 1024;
   std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images = nullptr;
+  std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr;
   uint64_t* vision_sig = nullptr;
 };
 
@@ -475,7 +495,7 @@ inline MusePage render_muse_page(const MuseFrameRequest& r) {
     auto& to = page.answered ? page.rest : page.opening;
     if (role == "user") {
       to.tmpl("<|start|>user<|message|>");
-      append_user_content(field(m, "content"), r.allow_images, r.vision_max_tokens, to, r.images, r.vision_sig);
+      append_user_content(field(m, "content"), r.allow_images, r.vision_max_tokens, to, r.images, r.vision_sig, r.biweave_clips);
       to.tmpl("<|eot|>");
     } else if (role == "system" || role == "developer") {
       to.tmpl("<|start|>" + role + "<|message|>").content(content_of(field(m, "content"))).tmpl("<|eot|>");
