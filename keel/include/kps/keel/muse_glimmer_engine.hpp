@@ -1554,7 +1554,10 @@ class MuseGlimmerEngine {
     // The engine's grids, structs, and row counts follow the kernels of its own tree. A downloaded
     // or stale cubin from another ABI has nearly every kernel name, and would mis-read struct args
     // or leave rows 33..64 of the head unscored without a word.
-    if (k_.lm_head_2b_score_batch_m64 == nullptr || cubin_.find("k_muse_abi_v2") == nullptr) {
+    const bool has_abi_v2 = std::any_of(
+        cubin_.kernels.begin(), cubin_.kernels.end(),
+        [](const auto& ki) { return ki.name == "k_muse_abi_v2"; });
+    if (k_.lm_head_2b_score_batch_m64 == nullptr || !has_abi_v2) {
       err = "MuseGlimmerEngine: cubin '" + opts_.hsaco_path +
             "' does not match this server's kernel ABI (expected k_muse_abi_v2); "
             "download the matching release .cubin for this Annul version or rebuild "
