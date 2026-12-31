@@ -12,3 +12,8 @@
 //     keel/src/catalyst_muse_kernels.cu -o muse_sm120.cubin
 
 #include "catalyst_muse_kernels.hip"
+
+// Kernel ABI sentinel stamped into every Muse .cubin so annul_muse_serve rejects
+// mismatched pre-built or stale .cubin files cleanly before running any kernel
+// (covers Wave 6 304-byte MuseDFlash2TreeBuildArgs + m64 head + FITQ2-v2 ABI).
+extern "C" __global__ void k_muse_abi_v2() {}

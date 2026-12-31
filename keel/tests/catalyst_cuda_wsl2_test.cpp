@@ -188,6 +188,28 @@ void test_cubin_abi_preflight() {
     assert(validate_cubin_driver_compat(cubin130, 13000, "muse_sm86_cu130.cubin", err));
     assert(err.empty());
     assert(validate_cubin_driver_compat(cubin130, 13010, "muse_sm86_cu130.cubin", err));
+
+    // Architecture compatibility preflight: sm_86 cubin passes on sm_86 / sm_89,
+    // rejects cleanly on sm_80 (older minor) and sm_120 (different major).
+    err.clear();
+    assert(validate_cubin_arch_compat(cubin130, 8, 6, "muse_sm86.cubin", err));
+    assert(validate_cubin_arch_compat(cubin130, 8, 9, "muse_sm86.cubin", err));
+    assert(!validate_cubin_arch_compat(cubin130, 8, 0, "muse_sm86.cubin", err));
+    assert(err.find("sm_86") != std::string::npos && err.find("sm_80") != std::string::npos);
+    err.clear();
+    assert(!validate_cubin_arch_compat(cubin130, 12, 0, "muse_sm86.cubin", err));
+    assert(err.find("sm_86") != std::string::npos && err.find("sm_120") != std::string::npos);
+  }
+  {
+    const auto cubin89 = build_synthetic_cubin(
+        190u, 7u,
+        {make_tkinfo_note("Cuda compilation tools, release 12.8, V12.8.93"),
+         make_cuinfo_note(89u, 128u)});
+    err.clear();
+    assert(!validate_cubin_arch_compat(cubin89, 8, 6, "muse_sm89.cubin", err));
+    assert(err.find("sm_89") != std::string::npos && err.find("sm_86") != std::string::npos);
+    err.clear();
+    assert(validate_cubin_arch_compat(cubin89, 8, 9, "muse_sm89.cubin", err));
   }
 
   // 3. Stripped CUDA 13.0 cubin (ABI v8, ZERO note sections) on CUDA 12.6 driver: MUST STILL REJECT!

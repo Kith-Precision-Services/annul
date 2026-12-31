@@ -141,10 +141,16 @@ cmake --build build-aql --target annul_muse_serve annul_muse_engine_test -j
 
 *(Bind to `--host 127.0.0.1` so only this machine can reach the server; `0.0.0.0` listens on every network address of the machine, so others on your network can reach it unless a firewall or a key stands in the way.)*
 
-### 2. NVIDIA Catalyst-CUDA (`sm_120` Blackwell / `sm_86+`, zero `libcudart`/`libcublas`)
+### 2. NVIDIA Catalyst-CUDA (`sm_80` / `sm_86` / `sm_89` / `sm_120`, zero `libcudart`/`libcublas`)
 
 ```bash
-# Offline CUBIN compile:
+# Option 1 (Fastest) — Download a ready-made zero-spill .cubin from GitHub Releases and verify SHA-256:
+#   https://github.com/Kith-Precision-Services/annul/releases/tag/muse-cuda-cubins-v1
+curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/muse_sm86.cubin
+curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+
+# Option 2 — Compile the .cubin from source offline (swap sm_86 for sm_80, sm_89, or sm_120):
 nvcc -cubin -arch=sm_86 -O3 -std=c++20 --expt-relaxed-constexpr -Ikeel/include -Ikeel/src \
   keel/src/catalyst_muse_kernels.cu -o muse_sm86.cubin
 

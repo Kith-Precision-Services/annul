@@ -1551,11 +1551,14 @@ class MuseGlimmerEngine {
       shutdown();
       return false;
     }
-    // The engine's grids and row counts follow the kernels of its own tree. An older cubin has nearly every name, and
-    // would draft on the wrong grid and leave rows 33 to 64 of the head unscored without a word.
-    if (k_.lm_head_2b_score_batch_m64 == nullptr) {
-      err = "MuseGlimmerEngine: this cubin is older than the engine; build it from the same "
-            "keel/src/catalyst_muse_kernels.cu";
+    // The engine's grids, structs, and row counts follow the kernels of its own tree. A downloaded
+    // or stale cubin from another ABI has nearly every kernel name, and would mis-read struct args
+    // or leave rows 33..64 of the head unscored without a word.
+    if (k_.lm_head_2b_score_batch_m64 == nullptr || cubin_.find("k_muse_abi_v2") == nullptr) {
+      err = "MuseGlimmerEngine: cubin '" + opts_.hsaco_path +
+            "' does not match this server's kernel ABI (expected k_muse_abi_v2); "
+            "download the matching release .cubin for this Annul version or rebuild "
+            "keel/src/catalyst_muse_kernels.cu from the same commit.";
       shutdown();
       return false;
     }
