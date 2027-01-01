@@ -300,9 +300,10 @@ struct SyntheticDory2Store {
   Config cfg;
   std::map<std::vector<int64_t>, ShardTensor> by_shape;
 
-  SyntheticDory2Store() {
+  explicit SyntheticDory2Store(int32_t intermediate_size = 12288) {
     cfg.vocab_size = 32;
     cfg.hidden_size = 3072;
+    cfg.intermediate_size = intermediate_size;
     cfg.layer_types = default_dory2_layer_types();
   }
 
@@ -339,9 +340,6 @@ struct SyntheticDory2Store {
 };
 
 void test_poisoned_embed_invariance_and_cpu_engine() {
-  SyntheticDory2Store store;
-  auto loader = store.make_loader();
-
   auto make_embed_fn = [](bool poison_media_tokens) {
     return [poison_media_tokens](int32_t tok, float* dst, std::string& err) -> bool {
       if (tok < 0 || tok >= 32) {
@@ -384,16 +382,18 @@ void test_poisoned_embed_invariance_and_cpu_engine() {
 
   // 1. stock_k1_multimodal_forward invariance between clean vs poisoned embed_tokens[20/23].
   {
+    SyntheticDory2Store stock_store(12288);
+    auto stock_loader = stock_store.make_loader();
     std::vector<float> c(256u, 0.1f);
     Dory2SequenceCache cache_clean, cache_poison;
     std::vector<float> out_clean(3072u, 0.0f), out_poison(3072u, 0.0f);
     std::string err;
     assert(stock_k1_multimodal_forward(
-        tokens, spans, make_embed_fn(false), loader, store.cfg.layer_types, c,
-        cache_clean, nullptr, out_clean, store.cfg.rms_norm_eps, err));
+        tokens, spans, make_embed_fn(false), stock_loader, stock_store.cfg.layer_types, c,
+        cache_clean, nullptr, out_clean, stock_store.cfg.rms_norm_eps, err));
     assert(stock_k1_multimodal_forward(
-        tokens, spans, make_embed_fn(true), loader, store.cfg.layer_types, c,
-        cache_poison, nullptr, out_poison, store.cfg.rms_norm_eps, err));
+        tokens, spans, make_embed_fn(true), stock_loader, stock_store.cfg.layer_types, c,
+        cache_poison, nullptr, out_poison, stock_store.cfg.rms_norm_eps, err));
     for (size_t i = 0; i < 3072u; ++i) {
       assert(std::isfinite(out_poison[i]));
       assert(out_clean[i] == out_poison[i]);
@@ -401,20 +401,27 @@ void test_poisoned_embed_invariance_and_cpu_engine() {
   }
 
   // 2. Dory2CpuEngine load_with_loader + K=1 / K=2 forward + snapshot/rewind + span fail-closed.
-  Dory2CpuEngine engine_clean, engine_poison;
+  // Use compact intermediate_size=256 and load sequentially so peak RSS stays bounded on 16 GiB CI runners.
+  SyntheticDory2Store store(256);
+  auto loader = store.make_loader();
   EngineOptions opts;
   opts.num_slots = 2;
   std::string err;
-  assert(engine_clean.load_with_loader(store.cfg, loader, make_embed_fn(false), opts, err));
-  assert(engine_poison.load_with_loader(store.cfg, loader, make_embed_fn(true), opts, err));
   static_assert(Dory2CpuEngine::kSupportsCausalRewind);
   static_assert(Dory2CpuEngine::kSupportsLoopTelemetry);
 
   std::vector<float> logits_clean, logits_poison;
   DoryTelemetryResult tel_clean, tel_poison;
   const std::vector<int32_t> opt_toks = {1, 5, 10};
-  assert(engine_clean.forward_sequence_with_telemetry(
-      0, tokens, spans, 2, opt_toks, true, &logits_clean, &tel_clean, err));
+  {
+    Dory2CpuEngine engine_clean;
+    assert(engine_clean.load_with_loader(store.cfg, loader, make_embed_fn(false), opts, err));
+    assert(engine_clean.forward_sequence_with_telemetry(
+        0, tokens, spans, 2, opt_toks, true, &logits_clean, &tel_clean, err));
+  }
+
+  Dory2CpuEngine engine_poison;
+  assert(engine_poison.load_with_loader(store.cfg, loader, make_embed_fn(true), opts, err));
   assert(engine_poison.forward_sequence_with_telemetry(
       0, tokens, spans, 2, opt_toks, true, &logits_poison, &tel_poison, err));
   assert(logits_clean.size() == 32u && logits_poison.size() == 32u);

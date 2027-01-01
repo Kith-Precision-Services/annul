@@ -83,6 +83,9 @@ annul_add_dory2_test(annul_dory2_fitq2_codec_test "keel/tests/dory2_fitq2_codec_
 annul_add_dory2_test(annul_dory2_natural_forms_test "keel/tests/dory2_natural_forms_test.cpp")
 annul_add_dory2_test(annul_dory2_media_ingest_test "keel/tests/dory2_media_ingest_test.cpp")
 annul_add_dory2_test(annul_dory2_mm_cache_test "keel/tests/dory2_mm_cache_test.cpp")
+if(ANNUL_BUILD_DORY2_TESTS AND TARGET annul_dory2_mm_cache_test)
+  set_tests_properties(annul_dory2_mm_cache_test PROPERTIES RUN_SERIAL TRUE)
+endif()
 annul_add_dory2_test(annul_dory2_mm_encoder_test "keel/tests/dory2_mm_encoder_test.cpp")
 annul_add_dory2_test(annul_dory2_zero_token_determinists_test
   "serve/tests/dory2_zero_token_determinists_test.cpp")
