@@ -314,7 +314,7 @@ void print_usage(const char* argv0) {
       << "  --no-coupled-gumbel    Disable Coupled Gumbel-Max (use legacy CDF verify)\n"
       << "  --mixed-tree           Opt in to experimental mixed tree / exact peer scheduling\n"
       << "  --no-mixed-tree        Whole-wave fallback for mixed batches (default)\n"
-      << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64|128|256 (default: 0 = auto)\n"
+      << "  --verify-bucket <N>    Flat verify bucket 0|16|32|64|128|256 (default: 0 = auto; 64, one caller 32 with the CUDA fast kernels)\n"
       << "  --spec-min-verify-nodes <N>  Min per-stream tree nodes before batched-AR crossover (0=auto: 2; 2..64)\n"
       << "  --pp-spec-max-conc <C>       Max active PP decode streams for DFlash-2 tree spec (-1=auto: 0/uncapped; 1..128)\n"
       << "  --hsaco <path>         Path to Catalyst-AQL .hsaco, Catalyst-CUDA .cubin, or Metal .metallib/dir\n"
@@ -7371,7 +7371,7 @@ class MuseScheduler {
             const int32_t eff_vb = (opts_.verify_bucket == 0 && engine_.pp_active())
                 ? kps::keel::muse_pp::effective_pp_dflash2_verify_bucket(
                       1, engine_.pp_stage_count(), effective_verify_bucket(), opts_.dflash_draft_block)
-                : opts_.verify_bucket;
+                : (opts_.verify_bucket == 0 && engine_.fast_short_tree()) ? 32 : opts_.verify_bucket;
             int32_t tree_nodes_cfg = opts_.dflash_tree_max_nodes();
             if (opts_.dflash_tree_auto()) {
               const bool in_structured = (job.channel_phase.load(std::memory_order_relaxed) == 2u);
@@ -9107,7 +9107,7 @@ int run_benchmark(
     std::cout << "WALK sampling: temperature=" << sv.temperature << " top_p=" << sv.top_p << " top_k=" << sv.top_k
               << " greedy=" << sv.greedy << " coupled=" << sv.coupled_gumbel << " effort=222" << std::endl;
     for (const int32_t C : callers) {
-      const int32_t bucket = (opts.verify_bucket > 0) ? opts.verify_bucket : 64;
+      const int32_t bucket = (opts.verify_bucket > 0) ? opts.verify_bucket : (C == 1 && engine.fast_short_tree()) ? 32 : 64;
       // Two or more callers on split cards are served by the cohort ring; one caller, or one card, by the plain step.
       const bool ring = engine.pp_active() && C >= 2;
       int32_t nodes = 0, rows = 0, cohorts = 1;
