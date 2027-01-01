@@ -1819,10 +1819,12 @@ class Dory2CudaEngine {
           h_slots[static_cast<size_t>(i)] = slot;
           h_pos[static_cast<size_t>(i)] = static_cast<uint32_t>(sl.pos + i);
         }
-        if (!rt_.copy_h2d_async(d_batch_slots_.dev_void_ptr(), h_slots.data(),
-                                static_cast<size_t>(chunk) * sizeof(int32_t), err) ||
-            !rt_.copy_h2d_async(d_batch_pos_.dev_void_ptr(), h_pos.data(),
-                                static_cast<size_t>(chunk) * sizeof(uint32_t), err)) {
+        // Use synchronous copy_h2d for tiny 32-byte pageable stack arrays so cuMemcpyHtoDAsync
+        // never reads freed/reused stack memory!
+        if (!rt_.copy_h2d(d_batch_slots_.dev_void_ptr(), h_slots.data(),
+                          static_cast<size_t>(chunk) * sizeof(int32_t), err) ||
+            !rt_.copy_h2d(d_batch_pos_.dev_void_ptr(), h_pos.data(),
+                          static_cast<size_t>(chunk) * sizeof(uint32_t), err)) {
           return false;
         }
         // Key includes slot because GDP scan/conv pointers are slot-specific; pos is 100% device-side!

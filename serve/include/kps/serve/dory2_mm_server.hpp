@@ -2913,7 +2913,14 @@ class Dory2MmServer {
 
     kps::keel::gemma4::HttpMediaIngestResult ing;
     std::string extracted;
-    if (!encoder_.ingest_http_media_for_dory2(media_json, lim, ing, extracted, http_status, err)) {
+    bool ext_vis = false;
+    bool ext_aud = false;
+    if constexpr (HasBiweaveMultimodal<Engine>) {
+      ext_vis = engine_.has_vision();
+      ext_aud = engine_.has_audio();
+    }
+    if (!encoder_.ingest_http_media_for_dory2(
+            media_json, lim, ing, extracted, http_status, err, ext_vis, ext_aud)) {
       return false;
     }
 

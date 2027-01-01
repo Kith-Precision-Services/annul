@@ -857,11 +857,15 @@ class Dory2MmEncoder {
       gemma4::HttpMediaIngestResult& out_ingest,
       std::string& out_sanitized_extracted_text,
       int& http_status,
-      std::string& err) const {
+      std::string& err,
+      bool allow_external_vision = false,
+      bool allow_external_audio = false) const {
     out_ingest = gemma4::HttpMediaIngestResult{};
     out_sanitized_extracted_text.clear();
 
     gemma4::IngestLimits lim = base_limits;
+    const bool eff_vis = vision_ready() || allow_external_vision;
+    const bool eff_aud = audio_ready() || allow_external_audio;
     // Enforce explicit video `include_audio: true` when neither audio_tower nor AST is loaded,
     // and default `extract_video_audio = false` when audio_ready() == false (unless AST sidecar active).
     auto check_obj = [&](const gemma4::JsonValue& obj) -> bool {
@@ -869,12 +873,12 @@ class Dory2MmEncoder {
       std::string kind_s;
       for (unsigned char c : t) kind_s.push_back(static_cast<char>(std::tolower(c)));
       if ((kind_s == "image" || kind_s == "video" || kind_s == "pdf" || kind_s == "document") &&
-          !vision_ready()) {
+          !eff_vis) {
         http_status = 400;
         err = "dory2-mm-encoder: vision weights are not loaded";
         return false;
       }
-      if (kind_s == "audio" && !audio_ready() && !audio_event_ready()) {
+      if (kind_s == "audio" && !eff_aud && !audio_event_ready()) {
         http_status = 400;
         err = "dory2-mm-encoder: audio_tower weights are not loaded";
         return false;
@@ -887,7 +891,7 @@ class Dory2MmEncoder {
             err = "video 'include_audio' must be a boolean";
             return false;
           }
-          if (*b && !audio_ready() && !audio_event_ready()) {
+          if (*b && !eff_aud && !audio_event_ready()) {
             http_status = 400;
             err = "dory2-mm-encoder: include_audio=true requested without audio_tower or AST";
             return false;
