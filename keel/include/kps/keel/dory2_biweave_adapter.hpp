@@ -107,8 +107,9 @@ class Dory2BiweaveMultimodal {
 
   [[nodiscard]] bool load_ast_audio_tagger(
       const std::filesystem::path& model_dir,
-      std::string& err) {
-    return bank_.load_ast_audio_tagger(model_dir, err);
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = biweave::BiweaveModalityBank::default_auto_gpu_opts()) {
+    return bank_.load_ast_audio_tagger(model_dir, err, gpu_opts);
   }
 
   [[nodiscard]] bool encode_biweave_clips(

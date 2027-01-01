@@ -208,6 +208,18 @@ class BiweaveAudioPipeline {
   [[nodiscard]] const char* active_backend_name() const noexcept {
     return gpu_active() ? gpu_state_->trunk.active_backend_name() : "cpu";
   }
+  [[nodiscard]] uint64_t trunk_graph_hits() const noexcept {
+    return gpu_state_ ? gpu_state_->trunk.graph_hits() : 0u;
+  }
+  [[nodiscard]] uint64_t trunk_graph_captures() const noexcept {
+    return gpu_state_ ? gpu_state_->trunk.graph_captures() : 0u;
+  }
+  [[nodiscard]] uint64_t projector_graph_hits() const noexcept {
+    return gpu_state_ ? gpu_state_->proj.graph_hits() : 0u;
+  }
+  [[nodiscard]] uint64_t projector_graph_captures() const noexcept {
+    return gpu_state_ ? gpu_state_->proj.graph_captures() : 0u;
+  }
 
   bool load(
       const std::filesystem::path& trunk_path,
@@ -276,11 +288,8 @@ class BiweaveAudioPipeline {
     if (pcm_16khz.empty()) return true;
 
     if (gpu_active()) {
-      std::vector<float> trunk_1024;
-      if (!gpu_state_->trunk.encode_pcm_16khz(pcm_16khz, trunk_1024, out_num_tokens, err, num_threads)) {
-        return false;
-      }
-      return gpu_state_->proj.forward(trunk_1024, out_num_tokens, out_embeds_f32, err);
+      return gpu_state_->trunk.encode_pcm_16khz_and_project(
+          pcm_16khz, gpu_state_->proj, out_embeds_f32, out_num_tokens, err, num_threads);
     }
 
     const auto mel = compute_whisper_log_mel_128(pcm_16khz, trunk_.cfg);

@@ -194,6 +194,20 @@ struct PreprocessedBiweaveClip {
   //   patch row order = (t, bh, bw, mh, mw).
   std::vector<float> patches_2d_f32;
   std::vector<float> patches_3d_f32;
+
+  // Zero-CPU GPU deferred RGB payload: populated by HTTP / Stage-0 ingest when a GPU
+  // vision pipeline (Metal, CUDA, AQL, or Level-Zero) is active so Catmull-Rom bicubic
+  // resize + normalization + block-ordered patchify run 100% on GPU without CPU resize.
+  gemma4::ImageBuffer deferred_gpu_rgb{};
+  int64_t deferred_max_pixels = 0;
+  int64_t deferred_min_pixels = 0;
+
+  [[nodiscard]] bool has_deferred_gpu_rgb() const noexcept {
+    return deferred_gpu_rgb.width > 0u && deferred_gpu_rgb.height > 0u &&
+           deferred_gpu_rgb.rgb_f32.size() ==
+               static_cast<size_t>(deferred_gpu_rgb.width) *
+                   static_cast<size_t>(deferred_gpu_rgb.height) * 3u;
+  }
 };
 
 namespace detail {
@@ -293,6 +307,65 @@ inline void pack_frame_pair_block_ordered(
   detail::pack_frame_pair_block_ordered(
       resized_rgb.data(), nullptr, target_h, target_w, cfg, out.patches_2d_f32.data());
   return out;
+}
+
+// Construct an O(1)-metadata Zero-CPU deferred image clip without running CPU Catmull-Rom
+// resize or patchify. GPU engines consume `deferred_gpu_rgb` directly via hardware resize+patchify;
+// CPU callers materialize `patches_2d_f32` lazily via `materialize_biweave_clip_for_cpu()`.
+[[nodiscard]] inline PreprocessedBiweaveClip make_deferred_biweave_image_clip(
+    gemma4::ImageBuffer src,
+    const BiweaveQwen4VisionConfig& cfg,
+    int64_t max_pixels_override = 0,
+    int64_t min_pixels_override = 0) {
+  PreprocessedBiweaveClip out;
+  if (src.width == 0u || src.height == 0u ||
+      src.rgb_f32.size() != static_cast<size_t>(src.width) * static_cast<size_t>(src.height) * 3u) {
+    return out;
+  }
+  const int64_t min_px = (min_pixels_override > 0) ? min_pixels_override : cfg.image_min_pixels;
+  const int64_t max_px = (max_pixels_override > 0) ? max_pixels_override : cfg.image_max_pixels;
+  const auto [target_h, target_w] = smart_resize_qwen4(
+      static_cast<int32_t>(src.height), static_cast<int32_t>(src.width),
+      cfg.spatial_unit_px(), min_px, max_px);
+
+  out.grid_t = 1;
+  out.grid_h = target_h / cfg.patch_size;
+  out.grid_w = target_w / cfg.patch_size;
+  out.merged_h = out.grid_h / cfg.spatial_merge_size;
+  out.merged_w = out.grid_w / cfg.spatial_merge_size;
+  out.num_patches = out.grid_h * out.grid_w;
+  out.num_merged_tokens = out.merged_h * out.merged_w;
+  out.source_frames = 1;
+  out.odd_tail_duplicated = false;
+  out.is_single_image_fast_path = true;
+
+  uint64_t h = 14695981039346656037ull;
+  const uint32_t sw = src.width;
+  const uint32_t sh = src.height;
+  h = muse_vision::fnv1a_update(h, &target_h, sizeof(target_h));
+  h = muse_vision::fnv1a_update(h, &target_w, sizeof(target_w));
+  h = muse_vision::fnv1a_update(h, &sw, sizeof(sw));
+  h = muse_vision::fnv1a_update(h, &sh, sizeof(sh));
+  h = muse_vision::fnv1a_update(h, src.rgb_f32.data(), src.rgb_f32.size() * sizeof(float));
+  out.content_hash = h;
+
+  out.deferred_gpu_rgb = std::move(src);
+  out.deferred_max_pixels = max_px;
+  out.deferred_min_pixels = min_px;
+  return out;
+}
+
+[[nodiscard]] inline PreprocessedBiweaveClip materialize_biweave_clip_for_cpu(
+    const PreprocessedBiweaveClip& clip,
+    const BiweaveQwen4VisionConfig& cfg) {
+  if (!clip.patches_2d_f32.empty() || !clip.patches_3d_f32.empty() ||
+      !clip.has_deferred_gpu_rgb()) {
+    return clip;
+  }
+  auto mat = preprocess_biweave_image(
+      clip.deferred_gpu_rgb, cfg, clip.deferred_max_pixels, clip.deferred_min_pixels);
+  mat.content_hash = clip.content_hash;
+  return mat;
 }
 
 // Preprocess a sequence of RGB video frames with uniform per-clip (target_h, target_w),

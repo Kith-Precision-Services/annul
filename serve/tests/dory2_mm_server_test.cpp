@@ -2018,19 +2018,23 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
   const std::string long_sys = "Classify ops by rubric.";
   const std::string long_state_1 = "Gateway 504 latency spike.";
   const std::string long_state_2 = "Staging job 9m slower ok.";
-  const std::string short_ask = "Pick.";
+  const std::string fewshot_ask =
+      "Pick.\n\n"
+      "Solved examples of this decision (the inputs below are not the input to decide):\n\n"
+      "Example 1.\nInput: DB down.\nAnswer: a\n\n"
+      "Example 2.\nInput: OK log.\nAnswer: b";
 
   auto make_decide_body = [&](const std::string& state, bool cache_prompt) {
     return "{\"state\":" + kps::serve::nano_mm::json_quote(state) +
            ",\"loops\":1"
            ",\"cache_prompt\":" + (cache_prompt ? "true" : "false") +
            ",\"questions\":{\"triage\":{\"type\":\"choice\",\"ask\":" +
-           kps::serve::nano_mm::json_quote(short_ask) +
+           kps::serve::nano_mm::json_quote(fewshot_ask) +
            ",\"criteria\":{\"a\":\"Bad\",\"b\":\"Ok\"}}}}";
   };
 
   // (a) --host 0.0.0.0 WITHOUT --shared-prefix-cache:
-  //     - Intra-request /v1/decide multi-perm passes MUST get prefix_hits > 0 & cached_tokens > 0!
+  //     - Intra-request /v1/decide Wave-A/Wave-B MUST get prefix_hits > 0 & cached_tokens > 0!
   //     - After request exit, ephemeral scope is wiped (cached_snapshots == 0).
   //     - Separate unauthenticated /v1/dory/score and /v1/chat/completions MUST have 0 cross-caller hits!
   {
@@ -2040,7 +2044,9 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     cfg.eng.num_slots = 4;
     cfg.eng.max_ctx = 1024;
     cfg.eng.default_loops = 1;
-    cfg.choice_perms = 2;  // 2 passes per /v1/decide: exercises intra-request prefix cache reuse cleanly!
+    cfg.contender_tournament = true;
+    cfg.wide_fanout_cyclic = true;
+    cfg.contender_u_gate = 0.0;  // Force Wave-A/Wave-B escalation inside /v1/decide!
     TestServerFixture fx(cfg);
 
     const auto rh0 = http_get(fx.port, "/health");
@@ -2119,7 +2125,9 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     cfg.eng.num_slots = 4;
     cfg.eng.max_ctx = 1024;
     cfg.eng.default_loops = 1;
-    cfg.choice_perms = 2;
+    cfg.contender_tournament = true;
+    cfg.wide_fanout_cyclic = true;
+    cfg.contender_u_gate = 0.0;
     TestServerFixture fx(cfg);
 
     const auto rh0 = http_get(fx.port, "/health");

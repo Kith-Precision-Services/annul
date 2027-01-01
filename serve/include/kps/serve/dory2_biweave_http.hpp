@@ -52,6 +52,10 @@ struct Dory2MultimodalParseOptions {
   bool auto_roi_crop = false;
   // Opt-in extended grounded audio header (adaptive VAD, prosody, routing, valley splits).
   bool emit_grounded_audio_facts = false;
+  // Opt-in adaptive pre-resize vision token tiering (128..1024 bounded by vision_max_tokens).
+  bool auto_vision_tier = false;
+  // Opt-in dead-silence AuT token skip when pre-encode audio determinist reports SkipSilence.
+  bool skip_silent_audio = false;
 };
 
 enum class Dory2PromptSegmentKind : uint8_t {
@@ -77,7 +81,7 @@ struct Dory2MultimodalRequest {
 
   [[nodiscard]] bool has_vision() const noexcept { return !vision_clips.empty(); }
   [[nodiscard]] bool has_audio() const noexcept { return !audio_chunks.empty(); }
-  [[nodiscard]] bool has_multimodal() const noexcept { return has_vision() || has_audio(); }
+  [[nodiscard]] bool has_multimodal() const noexcept { return has_vision() || has_audio() || !media_facts.empty(); }
 };
 
 struct Dory2TokenizedMultimodalPrompt {
@@ -118,6 +122,7 @@ namespace detail {
 [[nodiscard]] inline bool extract_image_part(
     const std::map<std::string, std::string_view>& part_obj,
     const Dory2MultimodalParseOptions& opts,
+    uint32_t total_images_in_req,
     Dory2MultimodalRequest& mm,
     std::string& err) {
   if (!opts.allow_vision) {
@@ -210,42 +215,52 @@ namespace detail {
 
   const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
   const auto policy = kps::keel::biweave_vision::BiweaveIngestPolicy::ForDory2();
-  const int64_t max_px = static_cast<int64_t>(std::max<int32_t>(1, opts.vision_max_tokens)) *
-                         static_cast<int64_t>(vcfg.spatial_unit_px()) *
-                         static_cast<int64_t>(vcfg.spatial_unit_px());
-  auto clip = kps::keel::biweave_vision::preprocess_biweave_image(img, vcfg, max_px);
+  const int32_t cap_tok = std::max<int32_t>(1, opts.vision_max_tokens);
+  const size_t clip_idx = mm.vision_clips.size();
+  const uint32_t img_idx = static_cast<uint32_t>(mm.media_facts.images.size() + 1u);
+  const uint32_t total_imgs = std::max<uint32_t>(img_idx, total_images_in_req);
+
+  auto vfacts = tetractys::VisualGeometryDeterminist::analyze_pre_resize(
+      img, img_idx, total_imgs, bundle.items[0].image.content_sha256, vcfg, cap_tok);
+
+  int32_t target_tok = cap_tok;
+  if (opts.auto_vision_tier) {
+    target_tok = std::clamp<int32_t>(
+        static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens),
+        std::min<int32_t>(64, cap_tok),
+        cap_tok);
+  }
+
+  kps::keel::gemma4::ImageBuffer target_img;
+  const kps::keel::gemma4::ImageBuffer* encode_img_ptr = &img;
+  if (opts.auto_roi_crop && vfacts.text_budget.roi_plan.has_value() &&
+      vfacts.text_budget.roi_plan->recommend_crop) {
+    target_img = tetractys::VisualRoiCropper::crop(
+        img, vfacts.text_budget.roi_plan->crop_rect);
+    if (target_img.width > 0u && target_img.height > 0u) {
+      encode_img_ptr = &target_img;
+      target_tok = std::min<int32_t>(
+          cap_tok,
+          static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens));
+    }
+  }
+
+  const int64_t final_max_px = static_cast<int64_t>(std::max<int32_t>(1, target_tok)) *
+                               static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                               static_cast<int64_t>(vcfg.spatial_unit_px());
+  const bool gpu_vis = (opts.modality_bank != nullptr && opts.modality_bank->vision_gpu_active());
+  kps::keel::biweave_vision::PreprocessedBiweaveClip clip =
+      gpu_vis
+          ? kps::keel::biweave_vision::make_deferred_biweave_image_clip(
+                (encode_img_ptr == &target_img) ? std::move(target_img) : std::move(img),
+                vcfg, final_max_px)
+          : kps::keel::biweave_vision::preprocess_biweave_image(*encode_img_ptr, vcfg, final_max_px);
   if (clip.num_merged_tokens <= 0) {
     err = "preprocessed Biweave image has 0 merged tokens";
     return false;
   }
-
-  const size_t clip_idx = mm.vision_clips.size();
-  const uint32_t img_idx = static_cast<uint32_t>(mm.media_facts.images.size() + 1u);
-  auto vfacts = tetractys::VisualGeometryDeterminist::analyze(
-      img, clip, img_idx, img_idx, bundle.items[0].image.content_sha256,
-      vcfg.patch_size, static_cast<uint32_t>(std::max<int32_t>(1, opts.vision_max_tokens)));
-  if (opts.auto_roi_crop && vfacts.text_budget.roi_plan.has_value() &&
-      vfacts.text_budget.roi_plan->recommend_crop) {
-    const auto cropped = tetractys::VisualRoiCropper::crop(
-        img, vfacts.text_budget.roi_plan->crop_rect);
-    if (cropped.width > 0u && cropped.height > 0u) {
-      const int32_t rec_tok = std::min<int32_t>(
-          std::max<int32_t>(1, opts.vision_max_tokens),
-          static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens));
-      const int64_t crop_max_px = static_cast<int64_t>(std::max<int32_t>(1, rec_tok)) *
-                                  static_cast<int64_t>(vcfg.spatial_unit_px()) *
-                                  static_cast<int64_t>(vcfg.spatial_unit_px());
-      auto cropped_clip = kps::keel::biweave_vision::preprocess_biweave_image(
-          cropped, vcfg, crop_max_px);
-      if (cropped_clip.num_merged_tokens > 0) {
-        clip = std::move(cropped_clip);
-        vfacts.resized_w = clip.grid_w * vcfg.patch_size;
-        vfacts.resized_h = clip.grid_h * vcfg.patch_size;
-        vfacts.merged_h = clip.merged_h;
-        vfacts.merged_w = clip.merged_w;
-      }
-    }
-  }
+  tetractys::VisualGeometryDeterminist::sync_grid_dims(
+      vfacts, clip.grid_h, clip.grid_w, vcfg.patch_size, vcfg.spatial_merge_size);
   const int32_t n_toks = clip.num_merged_tokens;
   const std::string img_hdr = opts.emit_grounded_visual_facts
                                   ? tetractys::VisualGeometryDeterminist::format_grounded_header(vfacts)
@@ -360,18 +375,25 @@ namespace detail {
     for (unsigned char c : page_txt) {
       if (c > ' ') ++non_ws;
     }
-    const int32_t page_tok_cap = std::min<int32_t>(
-        std::max<int32_t>(64, opts.vision_max_tokens),
-        (non_ws < 32) ? 512 : 256);
+    const int32_t srv_cap = std::max<int32_t>(64, opts.vision_max_tokens);
+    auto pfacts = tetractys::PdfDocumentDeterminist::analyze_page_pre_resize(
+        page_num, total_pages, static_cast<int32_t>(lim.pdf_render_dpi),
+        page_txt, img, bundle.items[i].image.content_sha256, vcfg,
+        std::min<int32_t>(srv_cap, (non_ws < 32) ? 512 : 256));
+    const int32_t desired_page_tok =
+        opts.auto_vision_tier ? pfacts.recommended_vision_max_tokens : ((non_ws < 32) ? 512 : 256);
+    const int32_t page_tok_cap = std::min<int32_t>(srv_cap, std::max<int32_t>(64, desired_page_tok));
     const int64_t max_px = static_cast<int64_t>(page_tok_cap) *
                            static_cast<int64_t>(vcfg.spatial_unit_px()) *
                            static_cast<int64_t>(vcfg.spatial_unit_px());
-    auto clip = kps::keel::biweave_vision::preprocess_biweave_image(img, vcfg, max_px);
+    const bool gpu_vis = (opts.modality_bank != nullptr && opts.modality_bank->vision_gpu_active());
+    auto clip = gpu_vis
+                    ? kps::keel::biweave_vision::make_deferred_biweave_image_clip(
+                          std::move(img), vcfg, max_px)
+                    : kps::keel::biweave_vision::preprocess_biweave_image(img, vcfg, max_px);
     if (clip.num_merged_tokens <= 0) continue;
-
-    const auto pfacts = tetractys::PdfDocumentDeterminist::analyze_page(
-        page_num, total_pages, static_cast<int32_t>(lim.pdf_render_dpi),
-        page_txt, img, clip, bundle.items[i].image.content_sha256);
+    tetractys::VisualGeometryDeterminist::sync_grid_dims(
+        pfacts.page_visual, clip.grid_h, clip.grid_w, vcfg.patch_size, vcfg.spatial_merge_size);
     const std::string phdr = tetractys::PdfDocumentDeterminist::format_page_header(pfacts);
     mm.media_facts.pdf_pages.push_back(pfacts);
 
@@ -509,12 +531,20 @@ namespace detail {
     const auto afacts = tetractys::AcousticProsodyDeterminist::analyze(
         ch.mono_f32, static_cast<int32_t>(ch.sample_rate), ch.num_audio_tokens,
         ch.content_sha256, has_ast ? &ast_res : nullptr);
-    const std::string ahdr = opts.emit_grounded_audio_facts
+    const bool skip_silent_chunk =
+        opts.skip_silent_audio &&
+        afacts.routing.action == tetractys::AudioRouteAction::SkipSilence;
+    const std::string ahdr = (opts.emit_grounded_audio_facts || skip_silent_chunk)
                                  ? tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
                                        c_idx_1based, total_chunks, ch.start_ms, ch.end_ms, afacts)
                                  : tetractys::AcousticProsodyDeterminist::format_chunk_header(
                                        c_idx_1based, total_chunks, ch.start_ms, ch.end_ms, &afacts);
     mm.media_facts.audio_streams.push_back(afacts);
+    if (skip_silent_chunk) {
+      mm.segments.push_back(Dory2PromptSegment{
+          Dory2PromptSegmentKind::TemplateText, ahdr, 0, 0, 0});
+      continue;
+    }
 
     const int32_t n_aud = ch.num_audio_tokens;
     const size_t chunk_idx = mm.audio_chunks.size();
@@ -647,8 +677,17 @@ namespace detail {
     const bool is_vis = (seg.kind == kps::keel::biweave_vision::BiweaveTimelineKind::Vision);
     if (!is_vis && !policy.extract_audio) continue;
     if (is_vis) {
-      const std::string vhdr = tetractys::TemporalAvSyncDeterminist::format_video_pair_header(
-          seg.item_index + 1u, total_pairs, seg.start_ms, seg.end_ms, v_mh, v_mw);
+      const tetractys::VideoPairVisualFacts* vpf =
+          (mm.media_facts.av_sync.has_value() &&
+           seg.item_index < mm.media_facts.av_sync->scene_graph.pairs.size())
+              ? &mm.media_facts.av_sync->scene_graph.pairs[seg.item_index]
+              : nullptr;
+      const std::string vhdr =
+          opts.emit_grounded_visual_facts
+              ? tetractys::TemporalAvSyncDeterminist::format_grounded_video_pair_header(
+                    seg.item_index + 1u, total_pairs, seg.start_ms, seg.end_ms, v_mh, v_mw, vpf)
+              : tetractys::TemporalAvSyncDeterminist::format_video_pair_header(
+                    seg.item_index + 1u, total_pairs, seg.start_ms, seg.end_ms, v_mh, v_mw);
       mm.segments.push_back(Dory2PromptSegment{
           Dory2PromptSegmentKind::TemplateText, vhdr + policy.boi_token, 0, 0, 0});
       mm.segments.push_back(Dory2PromptSegment{
@@ -695,8 +734,9 @@ namespace detail {
     const auto msg_items = kps::keel::native_json_wire::array(detail::trim_ws(messages_array_json));
     if (msg_items.empty()) return true;
 
-    // First pass: check if any message carries non-text multimodal parts.
+    // First pass: check if any message carries non-text multimodal parts and count total images.
     bool saw_mm_part = false;
+    uint32_t total_images_in_req = 0u;
     struct RawMsg {
       std::string role;
       std::string_view content_raw;
@@ -723,11 +763,13 @@ namespace detail {
             const auto pobj = kps::keel::native_json_wire::object(pv);
             std::string ptype;
             (void)detail::json_string_field(pobj, "type", ptype);
-            if (ptype == "image_url" || ptype == "input_image" || ptype == "image" ||
-                ptype == "input_audio" || ptype == "audio" || ptype == "audio_url" ||
-                ptype == "video_url" || ptype == "input_video" || ptype == "video" ||
-                ptype == "pdf" || ptype == "document" || ptype == "input_pdf" ||
-                ptype == "pdf_url" || ptype == "file") {
+            if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+              saw_mm_part = true;
+              ++total_images_in_req;
+            } else if (ptype == "input_audio" || ptype == "audio" || ptype == "audio_url" ||
+                       ptype == "video_url" || ptype == "input_video" || ptype == "video" ||
+                       ptype == "pdf" || ptype == "document" || ptype == "input_pdf" ||
+                       ptype == "pdf_url" || ptype == "file") {
               saw_mm_part = true;
             }
           }
@@ -784,7 +826,7 @@ namespace detail {
           std::string ptype;
           (void)detail::json_string_field(pobj, "type", ptype);
           if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
-            if (!detail::extract_image_part(pobj, opts, out_mm, err)) return false;
+            if (!detail::extract_image_part(pobj, opts, total_images_in_req, out_mm, err)) return false;
           } else if (ptype == "input_audio" || ptype == "audio" || ptype == "audio_url") {
             if (!detail::extract_audio_part(pobj, opts, out_mm, err)) return false;
           } else if (ptype == "video_url" || ptype == "input_video" || ptype == "video") {
@@ -806,6 +848,9 @@ namespace detail {
       out_mm.segments.push_back(Dory2PromptSegment{
           Dory2PromptSegmentKind::TemplateText, "<|im_end|>\n", 0, 0, 0});
     }
+
+    out_mm.media_facts.decision_graph =
+        tetractys::MultimodalDecisionGraphDeterminist::evaluate(out_mm.media_facts);
 
     out_mm.segments.push_back(Dory2PromptSegment{
         Dory2PromptSegmentKind::TemplateText,

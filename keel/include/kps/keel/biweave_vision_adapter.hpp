@@ -160,7 +160,7 @@ inline bool read_tensor_f32(
 
 // Complete Biweave v0.2.0 Vision Pipeline: Frozen Qwen4-35B-A3B ViT Trunk + Per-LLM Projector.
 // Emits `[sum(N_vis), llm_hidden_size]` FP32 embeddings ready for direct post-embedding scatter
-// into `MuseGlimmerEngine` (`H=6656`, RMS=1.0) or `HearthAqlEngine` (`H=2880`, calibrated RMS).
+// into `MuseGlimmerEngine` (`H=6656`, RMS=1.0), `Dory2ForCausalLM` (`H=3072`), or `HearthAqlEngine`.
 class BiweaveVisionPipeline {
  public:
   [[nodiscard]] bool loaded() const noexcept { return trunk_loaded_ && projector_is_loaded(proj_); }
@@ -176,6 +176,18 @@ class BiweaveVisionPipeline {
   }
   [[nodiscard]] const char* active_backend_name() const noexcept {
     return gpu_active() ? gpu_state_->trunk.active_backend_name() : "cpu";
+  }
+  [[nodiscard]] uint64_t trunk_graph_hits() const noexcept {
+    return gpu_state_ ? gpu_state_->trunk.graph_hits() : 0u;
+  }
+  [[nodiscard]] uint64_t trunk_graph_captures() const noexcept {
+    return gpu_state_ ? gpu_state_->trunk.graph_captures() : 0u;
+  }
+  [[nodiscard]] uint64_t projector_graph_hits() const noexcept {
+    return gpu_state_ ? gpu_state_->proj.graph_hits() : 0u;
+  }
+  [[nodiscard]] uint64_t projector_graph_captures() const noexcept {
+    return gpu_state_ ? gpu_state_->proj.graph_captures() : 0u;
   }
 
   bool load(
@@ -259,10 +271,14 @@ class BiweaveVisionPipeline {
     const bool use_gpu = gpu_active();
     for (const auto& clip : clips) {
       if (use_gpu) {
-        if (!gpu_state_->trunk.encode_clip(clip, merged_4608, err, num_threads) ||
-            !gpu_state_->proj.forward(merged_4608, clip.num_merged_tokens, clip_proj, err)) {
+        if (!gpu_state_->trunk.encode_clip_and_project(
+                clip, gpu_state_->proj, clip_proj, err, num_threads)) {
           return false;
         }
+      } else if (clip.has_deferred_gpu_rgb()) {
+        const auto mat = materialize_biweave_clip_for_cpu(clip, trunk_.cfg);
+        BiweaveQwen4CpuEngine::encode_trunk(trunk_, mat, merged_4608, num_threads);
+        proj_.forward(merged_4608, mat.num_merged_tokens, clip_proj, num_threads);
       } else {
         BiweaveQwen4CpuEngine::encode_trunk(trunk_, clip, merged_4608, num_threads);
         proj_.forward(merged_4608, clip.num_merged_tokens, clip_proj, num_threads);
@@ -288,11 +304,8 @@ class BiweaveVisionPipeline {
     const int64_t unit = static_cast<int64_t>(trunk_.cfg.spatial_unit_px());
     const int64_t max_px = static_cast<int64_t>(cap_toks) * unit * unit;
     if (gpu_active()) {
-      std::vector<float> merged_4608;
-      if (!gpu_state_->trunk.encode_image_rgb(img, merged_4608, out_num_tokens, err, max_px, num_threads)) {
-        return false;
-      }
-      return gpu_state_->proj.forward(merged_4608, out_num_tokens, out_embeds_f32, err);
+      return gpu_state_->trunk.encode_image_rgb_and_project(
+          img, gpu_state_->proj, out_embeds_f32, out_num_tokens, err, max_px, num_threads);
     }
     const auto clip = preprocess_biweave_image(img, trunk_.cfg, max_px);
     if (clip.num_merged_tokens <= 0) {
@@ -320,11 +333,8 @@ class BiweaveVisionPipeline {
     const int64_t unit = static_cast<int64_t>(trunk_.cfg.spatial_unit_px());
     const int64_t max_px = static_cast<int64_t>(cap_toks) * unit * unit;
     if (gpu_active()) {
-      std::vector<float> merged_4608;
-      if (!gpu_state_->trunk.encode_video_frames_rgb(frames, merged_4608, out_num_tokens, err, max_px, num_threads)) {
-        return false;
-      }
-      return gpu_state_->proj.forward(merged_4608, out_num_tokens, out_embeds_f32, err);
+      return gpu_state_->trunk.encode_video_frames_rgb_and_project(
+          frames, gpu_state_->proj, out_embeds_f32, out_num_tokens, err, max_px, num_threads);
     }
     const auto clip = preprocess_biweave_video_frames(frames, trunk_.cfg, max_px);
     if (clip.num_merged_tokens <= 0) {

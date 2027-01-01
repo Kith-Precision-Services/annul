@@ -1091,6 +1091,297 @@ void test_pass2_vision_determinists_and_decision_graph() {
   std::cout << "[PASS] Pass-2 Vision Determinists (3x3 Zones, 4x3 Table Grid, Dark Mode, 90-deg Orient, Valley Strips, Margin/Kerning QA, JSON)\n";
 }
 
+void test_pass3_chart_video_and_multimodal_decision_graph() {
+  bv::PreprocessedBiweaveClip clip{};
+  clip.grid_t = 1;
+  clip.grid_h = 24;
+  clip.grid_w = 24;
+  clip.merged_h = 12;
+  clip.merged_w = 12;
+  clip.num_merged_tokens = 144;
+  std::array<uint8_t, 32> sha{};
+
+  auto fill_rect = [](kps::keel::gemma4::ImageBuffer& img,
+                      uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                      std::array<uint8_t, 3> rgb) {
+    const float r = static_cast<float>(rgb[0]) / 255.0f;
+    const float g = static_cast<float>(rgb[1]) / 255.0f;
+    const float b = static_cast<float>(rgb[2]) / 255.0f;
+    for (uint32_t y = y0; y < y1 && y < img.height; ++y) {
+      for (uint32_t x = x0; x < x1 && x < img.width; ++x) {
+        const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(img.width) + static_cast<size_t>(x)) * 3u;
+        img.rgb_f32[o + 0u] = r;
+        img.rgb_f32[o + 1u] = g;
+        img.rgb_f32[o + 2u] = b;
+      }
+    }
+  };
+
+  // 1. 4-bar colorful BarChart (L-axes, X & Y tick marks, 4 vertical chromatic bars) -> tier >= 512!
+  kps::keel::gemma4::ImageBuffer bar_img;
+  bar_img.width = 640u;
+  bar_img.height = 480u;
+  bar_img.rgb_f32.assign(640u * 480u * 3u, 252.0f / 255.0f);
+  {
+    // Y-axis at x=[80..84), y=[56..404); X-axis at x=[80..580), y=[400..404).
+    fill_rect(bar_img, 80u, 56u, 84u, 404u, {22, 22, 28});
+    fill_rect(bar_img, 80u, 400u, 580u, 404u, {22, 22, 28});
+    // 5 Y-axis ticks on left (x=[68..80)) & 4 X-axis ticks below (y=[404..416)).
+    for (uint32_t ti = 0u; ti < 5u; ++ti) {
+      const uint32_t ty = 76u + ti * 72u;
+      fill_rect(bar_img, 68u, ty, 80u, ty + 4u, {22, 22, 28});
+    }
+    const std::array<uint32_t, 4> bar_xs = {132u, 242u, 352u, 462u};
+    const std::array<uint32_t, 4> bar_hs = {210u, 280u, 150u, 310u};
+    const std::array<std::array<uint8_t, 3>, 4> bar_cols = {{
+        {220, 36, 36},   // red
+        {36, 90, 225},   // blue
+        {34, 175, 65},   // green
+        {238, 130, 24},  // orange
+    }};
+    for (size_t bi = 0u; bi < 4u; ++bi) {
+      const uint32_t bx = bar_xs[bi];
+      const uint32_t bh = bar_hs[bi];
+      fill_rect(bar_img, bx, 400u - bh, bx + 54u, 400u, bar_cols[bi]);
+      fill_rect(bar_img, bx + 24u, 404u, bx + 28u, 416u, {22, 22, 28});
+    }
+
+    const auto vf = tt::VisualGeometryDeterminist::analyze(bar_img, clip, 1u, 1u, sha);
+    assert(vf.chart.kind == tt::ChartKind::BarChart);
+    assert(vf.chart.has_x_axis && vf.chart.has_y_axis);
+    assert(vf.chart.bars_vertical);
+    assert(vf.chart.estimated_bar_count == 4u);
+    assert(vf.chart.series_colors.size() >= 3u);
+    assert(vf.chart.recommend_high_res_tier);
+    assert(vf.text_budget.recommended_vision_max_tokens >= tt::kBiweaveTierFine);
+    bool saw_chart_reason = false;
+    for (auto r : vf.text_budget.escalation_reasons) {
+      if (r == tt::EscalationReason::ChartOrDiagramAxes) saw_chart_reason = true;
+    }
+    assert(saw_chart_reason);
+
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(vf);
+    assert(gh.find("chart=bar_chart") != std::string::npos);
+    assert(gh.find("bars=4") != std::string::npos);
+    assert(gh.find("axes=xy") != std::string::npos);
+    const std::string js = tt::VisualGeometryDeterminist::format_summary_json(vf);
+    kps::keel::gemma4::JsonValue parsed;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(js, parsed, jerr));
+    assert(js.find("\"chart\":{\"kind\":\"bar_chart\"") != std::string::npos);
+
+    // Verify standalone ChartDiagramDeterminist::analyze & analyze_rgb8 parity!
+    const auto cf_direct = tt::ChartDiagramDeterminist::analyze(bar_img);
+    assert(cf_direct.kind == tt::ChartKind::BarChart && cf_direct.estimated_bar_count == 4u);
+    std::vector<uint8_t> u8(bar_img.rgb_f32.size());
+    for (size_t i = 0u; i < u8.size(); ++i) {
+      u8[i] = static_cast<uint8_t>(std::clamp(bar_img.rgb_f32[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+    const auto cf_u8 = tt::ChartDiagramDeterminist::analyze_rgb8(
+        tt::Rgb8View{bar_img.width, bar_img.height, u8.data()});
+    assert(cf_u8.kind == tt::ChartKind::BarChart && cf_u8.estimated_bar_count == 4u);
+  }
+
+  // 2. LinePlot & ScatterPlot & DiagramFlow + Zero False Positives on primitives/stripes!
+  {
+    // LinePlot: X/Y axes + continuous blue curve across x=[96..560).
+    kps::keel::gemma4::ImageBuffer line_img;
+    line_img.width = 640u;
+    line_img.height = 480u;
+    line_img.rgb_f32.assign(640u * 480u * 3u, 252.0f / 255.0f);
+    fill_rect(line_img, 80u, 56u, 84u, 404u, {22, 22, 28});
+    fill_rect(line_img, 80u, 400u, 580u, 404u, {22, 22, 28});
+    for (uint32_t x = 96u; x < 560u; ++x) {
+      const float u = static_cast<float>(x - 96u) / 464.0f;
+      const uint32_t cy = static_cast<uint32_t>(
+          std::lround(310.0f - 160.0f * u + 35.0f * std::sin(u * 12.566f)));
+      fill_rect(line_img, x, cy > 3u ? cy - 3u : 0u, x + 2u, cy + 3u, {36, 90, 225});
+    }
+    const auto lf = tt::ChartDiagramDeterminist::analyze(line_img);
+    assert(lf.kind == tt::ChartKind::LinePlot && lf.has_x_axis && lf.has_y_axis);
+
+    // ScatterPlot: X/Y axes + 10 discrete small square/dot markers inside plot area.
+    kps::keel::gemma4::ImageBuffer scat_img;
+    scat_img.width = 640u;
+    scat_img.height = 480u;
+    scat_img.rgb_f32.assign(640u * 480u * 3u, 252.0f / 255.0f);
+    fill_rect(scat_img, 80u, 56u, 84u, 404u, {22, 22, 28});
+    fill_rect(scat_img, 80u, 400u, 580u, 404u, {22, 22, 28});
+    for (uint32_t k = 0u; k < 10u; ++k) {
+      const uint32_t px = 120u + k * 42u;
+      const uint32_t py = 340u - ((k * 73u) % 220u);
+      fill_rect(scat_img, px, py, px + 10u, py + 10u, {150, 48, 195});
+    }
+    const auto sf = tt::ChartDiagramDeterminist::analyze(scat_img);
+    assert(sf.kind == tt::ChartKind::ScatterPlot && sf.has_x_axis && sf.has_y_axis);
+
+    // DiagramFlow: 3 distinct medium block boxes across MidLeft, Center, MidRight without X/Y axes.
+    kps::keel::gemma4::ImageBuffer flow_img;
+    flow_img.width = 640u;
+    flow_img.height = 384u;
+    flow_img.rgb_f32.assign(640u * 384u * 3u, 252.0f / 255.0f);
+    fill_rect(flow_img, 40u, 140u, 170u, 230u, {36, 90, 225});
+    fill_rect(flow_img, 255u, 140u, 385u, 230u, {140, 50, 180});
+    fill_rect(flow_img, 470u, 140u, 600u, 230u, {34, 175, 65});
+    const auto df = tt::ChartDiagramDeterminist::analyze(flow_img);
+    assert(df.kind == tt::ChartKind::DiagramFlow && !df.has_x_axis && !df.has_y_axis);
+
+    // Zero false positives on geometric primitives & high-density vertical stripe patterns.
+    const auto prim = make_solid_shape_f32("circle", {220, 30, 30}, {250, 250, 250}, 384, 384);
+    assert(tt::ChartDiagramDeterminist::analyze(prim).kind == tt::ChartKind::None);
+  }
+
+  // 3. Zero-CPU analyze_pre_resize parity + sync_grid_dims post-ROI/escalation consistency + PDF chart escalation.
+  {
+    const auto vcfg = bv::BiweaveQwen4VisionConfig::ForDory2();
+    const int64_t max_px = 512ll * vcfg.spatial_unit_px() * vcfg.spatial_unit_px();
+    const auto eager_clip = bv::preprocess_biweave_image(bar_img, vcfg, max_px);
+    const auto vf_eager = tt::VisualGeometryDeterminist::analyze(
+        bar_img, eager_clip, 2u, 3u, sha, vcfg.patch_size, 512u);
+    auto vf_pre = tt::VisualGeometryDeterminist::analyze_pre_resize(
+        bar_img, 2u, 3u, sha, vcfg, 512);
+    assert(vf_pre.index_1based == 2u && vf_pre.total_items == 3u);
+    assert(vf_pre.merged_h == vf_eager.merged_h && vf_pre.merged_w == vf_eager.merged_w);
+    assert(vf_pre.chart.kind == tt::ChartKind::BarChart);
+    assert(tt::VisualGeometryDeterminist::format_header(vf_pre) ==
+           tt::VisualGeometryDeterminist::format_header(vf_eager));
+
+    // Sync grid dims after escalating to a 32x24 patch grid (16x12 = 192 merged tokens).
+    tt::VisualGeometryDeterminist::sync_grid_dims(vf_pre, 24, 32, 16, 2);
+    assert(vf_pre.merged_h == 12 && vf_pre.merged_w == 16);
+    assert(vf_pre.text_budget.grid_at_default_cap.merged_h == 12u);
+    assert(vf_pre.text_budget.grid_at_default_cap.merged_w == 16u);
+    assert(vf_pre.text_budget.grid_at_default_cap.num_merged_tokens == 192u);
+
+    // Born-digital PDF page with an embedded BarChart escalates to 1024 tokens!
+    const auto pf_chart = tt::PdfDocumentDeterminist::analyze_page_pre_resize(
+        1, 2, 150, "Figure 1: Quarterly regional revenue breakdown.", bar_img, sha, vcfg, 256);
+    assert(!pf_chart.is_scanned_image_page);
+    assert(pf_chart.recommended_vision_max_tokens == 1024);
+  }
+
+  // 4. Sub-chunk windowed AST/CED segment localization ([2.0s, 4.0s] smoke alarm after [0.0s, 2.0s] speech).
+  {
+    auto pcm = make_synthetic_speech_pcm(4.0, 0.2, 3.8, 160.0, 175.0, 0.22f, 4.0);
+    kps::keel::ast::AstTagResult seg_ast{};
+    seg_ast.overall.tags = {{0, "Speech", 0.72f}, {399, "Smoke detector, smoke alarm", 0.86f}};
+    decltype(seg_ast.segments)::value_type w0{};
+    w0.start_sec = 0.0f;
+    w0.end_sec = 2.0f;
+    w0.tags = {{0, "Speech", 0.94f}};
+    decltype(seg_ast.segments)::value_type w1{};
+    w1.start_sec = 2.0f;
+    w1.end_sec = 4.0f;
+    w1.tags = {{399, "Smoke detector, smoke alarm", 0.88f}};
+    seg_ast.segments = {w0, w1};
+
+    const auto af = tt::AcousticProsodyDeterminist::analyze(pcm, 16000, 50, sha, &seg_ast);
+    assert(!af.pure_speech_only);
+    assert(af.ast_events.size() == 1u);
+    assert(std::fabs(af.ast_events[0].t_start_s - 2.0f) < 1e-5f);
+    assert(std::fabs(af.ast_events[0].t_end_s - 4.0f) < 1e-5f);
+    assert(af.ast_events[0].is_hazard_class);
+    assert(af.routing.action == tt::AudioRouteAction::PriorityHazard);
+  }
+
+  // 5. VideoKeyframeMotionDeterminist (3x3 motion zone, moving FG color, hard scene cut & grounded header).
+  tt::AvSyncFacts av_facts{};
+  {
+    auto make_frame = [&](std::array<uint8_t, 3> bg,
+                          uint32_t bx0, uint32_t by0, uint32_t bx1, uint32_t by1,
+                          std::array<uint8_t, 3> fg) {
+      kps::keel::gemma4::ImageBuffer f;
+      f.width = 256u;
+      f.height = 256u;
+      f.rgb_f32.resize(256u * 256u * 3u);
+      fill_rect(f, 0u, 0u, 256u, 256u, bg);
+      if (bx1 > bx0 && by1 > by0) fill_rect(f, bx0, by0, bx1, by1, fg);
+      return f;
+    };
+    // Pair 1 (f0 -> f1): red object moves inside MidLeft on dark background.
+    // Pair 2 (f2 -> f3): hard cut to bright white/blue full scene!
+    std::vector<kps::keel::gemma4::ImageBuffer> frames = {
+        make_frame({18, 18, 22}, 8u, 96u, 64u, 160u, {230, 30, 30}),
+        make_frame({18, 18, 22}, 24u, 96u, 84u, 160u, {230, 30, 30}),
+        make_frame({245, 245, 250}, 150u, 60u, 240u, 200u, {30, 85, 230}),
+        make_frame({245, 245, 250}, 160u, 60u, 248u, 200u, {30, 85, 230}),
+    };
+    const auto sg = tt::VideoKeyframeMotionDeterminist::analyze_frames(frames);
+    assert(sg.pairs.size() == 2u);
+    assert(!sg.pairs[0].is_scene_cut);
+    assert(sg.pairs[0].dominant_motion_zone == tt::SpatialZone::MidLeft);
+    assert(sg.pairs[0].primary_fg_color == tt::NamedColor::Red);
+    assert(sg.pairs[1].is_scene_cut);
+    assert(sg.scene_cut_count == 1u);
+
+    const std::string h1 = tt::TemporalAvSyncDeterminist::format_grounded_video_pair_header(
+        1u, 2u, 0, 1000, 8, 8, &sg.pairs[0]);
+    const std::string h2 = tt::TemporalAvSyncDeterminist::format_grounded_video_pair_header(
+        2u, 2u, 1000, 2000, 8, 8, &sg.pairs[1]);
+    assert(h1.find("zone=mid-left") != std::string::npos && h1.find("fg=red") != std::string::npos);
+    assert(h2.find("cut=1") != std::string::npos);
+
+    av_facts.num_video_frame_pairs = 2u;
+    av_facts.video_span_s = 2.0;
+    av_facts.scene_graph = sg;
+  }
+
+  // 6. MultimodalDecisionGraphDeterminist across FastLowTier, SilentAudioTrimmed, HighDetailOcrChart & HazardImmediate!
+  {
+    // 6a. FastLowTier on simple geometric primitive.
+    tt::MediaFacts mf_fast{};
+    const auto red_sq = make_solid_shape_f32("square", {220, 30, 30}, {250, 250, 250}, 256, 256);
+    mf_fast.images.push_back(tt::VisualGeometryDeterminist::analyze(red_sq, clip, 1u, 1u, sha));
+    const auto g_fast = tt::MultimodalDecisionGraphDeterminist::evaluate(mf_fast);
+    assert(g_fast.priority == tt::MultimodalRoutePriority::FastLowTier);
+    assert(g_fast.recommended_adaptive_loops == 1u);
+
+    // 6b. SilentAudioTrimmed on pure silent audio stream.
+    tt::MediaFacts mf_sil{};
+    std::vector<float> sil_pcm(16000u, 0.0f);
+    mf_sil.audio_streams.push_back(tt::AcousticProsodyDeterminist::analyze(sil_pcm, 16000, 13, sha));
+    const auto g_sil = tt::MultimodalDecisionGraphDeterminist::evaluate(mf_sil);
+    assert(g_sil.priority == tt::MultimodalRoutePriority::SilentAudioTrimmed);
+    assert(g_sil.trimmable_silent_audio_streams == 1u);
+
+    // 6c. HighDetailOcrChart on BarChart + dense OCR document -> 4 adaptive loops!
+    tt::MediaFacts mf_chart_ocr{};
+    mf_chart_ocr.images.push_back(tt::VisualGeometryDeterminist::analyze(bar_img, clip, 1u, 2u, sha));
+    const auto dense_doc = make_synthetic_text_plate_f32(640, 480, 10, 22, 16, 22u, 14u, 10u);
+    mf_chart_ocr.images.push_back(tt::VisualGeometryDeterminist::analyze(dense_doc, clip, 2u, 2u, sha));
+    const auto g_co = tt::MultimodalDecisionGraphDeterminist::evaluate(mf_chart_ocr);
+    assert(g_co.priority == tt::MultimodalRoutePriority::HighDetailOcrChart);
+    assert(g_co.chart_or_diagram_count == 1u && g_co.dense_ocr_count >= 1u);
+    assert(g_co.recommended_adaptive_loops == 4u);
+    assert(g_co.recommended_vision_max_tokens >= tt::kBiweaveTierFine);
+
+    // 6d. HazardImmediate on 3 kHz alarm + high-motion scene-cut video!
+    tt::MediaFacts mf_haz{};
+    std::vector<float> alarm_pcm(32000u, 0.0f);
+    for (size_t i = 0u; i < alarm_pcm.size(); ++i) {
+      alarm_pcm[i] = static_cast<float>(0.35 * std::sin(6.283185307179586 * 3000.0 * static_cast<double>(i) / 16000.0));
+    }
+    mf_haz.audio_streams.push_back(tt::AcousticProsodyDeterminist::analyze(alarm_pcm, 16000, 25, sha));
+    mf_haz.av_sync = av_facts;
+    const auto g_haz = tt::MultimodalDecisionGraphDeterminist::evaluate(mf_haz);
+    assert(g_haz.priority == tt::MultimodalRoutePriority::HazardImmediate);
+    assert(g_haz.hazard_detected);
+    assert(g_haz.scene_cut_count == 1u);
+    assert(g_haz.cross_modal_urgency >= 0.85f);
+
+    const std::string gh = tt::MultimodalDecisionGraphDeterminist::format_grounded_header(g_haz);
+    assert(gh.find("priority=hazard_immediate") != std::string::npos);
+    assert(gh.find("hazard=1") != std::string::npos);
+    const std::string js = tt::MultimodalDecisionGraphDeterminist::format_summary_json(g_haz);
+    kps::keel::gemma4::JsonValue parsed;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(js, parsed, jerr));
+    assert(js.find("\"priority\":\"hazard_immediate\"") != std::string::npos);
+  }
+
+  std::cout << "[PASS] Pass-3 Determinists (Chart/Plot/Diagram, Pre-Resize+Sync, Windowed AST Segments, Video Motion/Cuts, Cross-Modal Decision Graph)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1100,6 +1391,7 @@ int main() {
   test_native_cpp_vision_determinists_suite();
   test_pass2_audio_determinists_and_decision_graph();
   test_pass2_vision_determinists_and_decision_graph();
+  test_pass3_chart_video_and_multimodal_decision_graph();
   std::cout << "ALL BIWEAVE TETRACTYS DETERMINISTS TESTS PASSED\n";
   return 0;
 }

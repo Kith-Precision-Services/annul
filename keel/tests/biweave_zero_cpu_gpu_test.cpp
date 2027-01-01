@@ -878,9 +878,66 @@ int main() {
       std::printf("[PASS] BiweaveAudioPipeline GPU LearnedGammaRmsNorm Projector (%s): cos=%.8f max_diff=%.3e\n",
                   gpu_aud_pipe.active_backend_name(), p_ap.cosine, p_ap.max_abs_diff);
       assert(p_ap.cosine > 0.9999 && p_ap.max_abs_diff < 1e-3);
+
+      // Verify fused single-CB / graph replay hits increment cleanly on repeated inference!
+      std::vector<float> gpu_vp2, gpu_ap2;
+      int32_t g_vt2 = 0, g_at2 = 0;
+      assert(gpu_vis_pipe.encode_image_rgb(pimg, gpu_vp2, g_vt2, err));
+      assert(gpu_aud_pipe.encode_pcm_16khz(apcm, gpu_ap2, g_at2, err));
+      assert(gpu_vp2 == gpu_vp && gpu_ap2 == gpu_ap);
+      assert(gpu_vis_pipe.trunk_graph_captures() >= 1u && gpu_vis_pipe.trunk_graph_hits() >= 1u);
+      assert(gpu_aud_pipe.trunk_graph_captures() >= 1u && gpu_aud_pipe.trunk_graph_hits() >= 1u);
+      std::printf("[PASS] Live GPU Graph Capture & Replay: vis(captures=%llu, hits=%llu) aud(captures=%llu, hits=%llu)\n",
+                  static_cast<unsigned long long>(gpu_vis_pipe.trunk_graph_captures()),
+                  static_cast<unsigned long long>(gpu_vis_pipe.trunk_graph_hits()),
+                  static_cast<unsigned long long>(gpu_aud_pipe.trunk_graph_captures()),
+                  static_cast<unsigned long long>(gpu_aud_pipe.trunk_graph_hits()));
     }
   }
 #endif
+
+  // 4. Always verify 0.0-ULP bit-for-bit equality of load-time Q8_0->BF16 pre-unpack vs GPU dequant formula!
+  {
+    constexpr int32_t kRows = 64;
+    constexpr int32_t kCols = 1024;
+    std::vector<float> src_vals = make_det_vec(static_cast<size_t>(kRows * kCols), 9091u, 1.75f);
+    // Inject exact edge cases: zeros, tiny subnormal-adjacent scales, negative & positive extremes.
+    for (size_t i = 0u; i < src_vals.size(); i += 97u) src_vals[i] = 0.0f;
+    for (size_t i = 32u; i < 64u; ++i) src_vals[i] = 1e-7f * static_cast<float>(static_cast<int>(i) - 48);
+
+    std::vector<uint8_t> q8_bytes;
+    bq8::quantize_q8_0(src_vals, q8_bytes);
+    bq8::Q8MatrixView qv{};
+    qv.data = q8_bytes.data();
+    qv.rows = kRows;
+    qv.cols = kCols;
+
+    std::vector<uint16_t> host_bf16;
+    bwg::detail::unpack_q8_0_matrix_to_bf16_exact(qv, host_bf16);
+    assert(host_bf16.size() == static_cast<size_t>(kRows * kCols));
+
+    // Independently emulate GPU `k_biweave_dequant_q8_0_to_bf16` kernel block-by-block and compare bits!
+    const size_t n_blocks = static_cast<size_t>(kRows * kCols) / 32u;
+    for (size_t b = 0u; b < n_blocks; ++b) {
+      const uint8_t* bp = q8_bytes.data() + b * 34u;
+      const uint16_t d_bits =
+          static_cast<uint16_t>(bp[0]) | static_cast<uint16_t>(static_cast<uint16_t>(bp[1]) << 8u);
+      const float d = bq8::f16_to_f32(d_bits);
+      for (size_t j = 0u; j < 32u; ++j) {
+        const int8_t q = static_cast<int8_t>(bp[2u + j]);
+        uint16_t gpu_bf16 = 0u;
+        if (q != 0) {
+          const float v = d * static_cast<float>(q);
+          uint32_t fbits = 0u;
+          std::memcpy(&fbits, &v, 4u);
+          const uint32_t rounding = 0x7fffu + ((fbits >> 16u) & 1u);
+          gpu_bf16 = static_cast<uint16_t>((fbits + rounding) >> 16u);
+        }
+        assert(host_bf16[b * 32u + j] == gpu_bf16);
+      }
+    }
+    std::printf("[PASS] 0.0-ULP Load-Time Q8_0->BF16 Pre-Unpack Parity: 65,536/65,536 exact BF16 bit matches\n");
+  }
 
   std::filesystem::remove_all(tmp_dir, ec);
   std::printf("ALL ZERO-CPU GPU BIWEAVE STAGE-0 & INGEST TESTS PASSED!\n");

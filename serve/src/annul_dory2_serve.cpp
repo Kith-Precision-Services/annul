@@ -745,6 +745,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (a == "--no-grounded-audio-facts") {
       opts.srv.grounded_audio_facts = false;
       user_set_grounded_aud = true;
+    } else if (a == "--auto-vision-tier") {
+      opts.srv.auto_vision_tier = true;
+    } else if (a == "--no-auto-vision-tier") {
+      opts.srv.auto_vision_tier = false;
+    } else if (a == "--skip-silent-audio") {
+      opts.srv.skip_silent_audio = true;
+    } else if (a == "--no-skip-silent-audio") {
+      opts.srv.skip_silent_audio = false;
     } else if (a == "--biweave-tts-url") {
       opts.srv.biweave_tts_url = std::string(need());
     } else if (a == "--biweave-tts-backend") {

@@ -442,9 +442,11 @@ class BiweaveModalityBank {
     vis_primary_ = {};
     vis_specialist_ = {};
     aud_primary_ = {};
+    ast_tagger_.unload();
     slot_ref(ModalitySlotId::VisionPrimaryQwen4Vit).loaded = false;
     slot_ref(ModalitySlotId::VisionSpecialistDocOcr).loaded = false;
     slot_ref(ModalitySlotId::HearingPrimaryQwen3Aut).loaded = false;
+    slot_ref(ModalitySlotId::HearingSpecialistAstEvents).loaded = false;
   }
 
   // ---- Primary Vision (vision.primary.qwen4_vit) ----
@@ -587,8 +589,9 @@ class BiweaveModalityBank {
   // ---- Hearing Specialist #2 (hearing.specialist.ast_events) ----
   [[nodiscard]] bool load_ast_audio_tagger(
       const std::filesystem::path& model_dir,
-      std::string& err) {
-    if (!ast_tagger_.load(model_dir.string(), err)) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
+    if (!ast_tagger_.load(model_dir, err, gpu_opts)) {
       return false;
     }
     auto& d = slot_ref(ModalitySlotId::HearingSpecialistAstEvents);
@@ -621,6 +624,13 @@ class BiweaveModalityBank {
   [[nodiscard]] bool has_vision_specialist() const noexcept { return vis_specialist_.loaded(); }
   [[nodiscard]] bool has_hearing_primary() const noexcept { return aud_primary_.loaded(); }
   [[nodiscard]] bool has_ast_tagger() const noexcept { return ast_tagger_.loaded(); }
+  [[nodiscard]] bool vision_gpu_active() const noexcept { return vis_primary_.gpu_active(); }
+  [[nodiscard]] bool hearing_gpu_active() const noexcept { return aud_primary_.gpu_active(); }
+  [[nodiscard]] bool ast_gpu_active() const noexcept { return ast_tagger_.gpu_active(); }
+  [[nodiscard]] uint64_t vision_graph_hits() const noexcept { return vis_primary_.trunk_graph_hits(); }
+  [[nodiscard]] uint64_t vision_graph_captures() const noexcept { return vis_primary_.trunk_graph_captures(); }
+  [[nodiscard]] uint64_t hearing_graph_hits() const noexcept { return aud_primary_.trunk_graph_hits(); }
+  [[nodiscard]] uint64_t hearing_graph_captures() const noexcept { return aud_primary_.trunk_graph_captures(); }
   [[nodiscard]] const char* vision_primary_backend_name() const noexcept {
     return vis_primary_.loaded() ? vis_primary_.active_backend_name() : "none";
   }
@@ -651,7 +661,12 @@ class BiweaveModalityBank {
   [[nodiscard]] const biweave_audio::BiweaveAudioPipeline& hearing_primary() const noexcept {
     return aud_primary_;
   }
-  [[nodiscard]] const ast::AstAudioTagger& ast_tagger() const noexcept { return ast_tagger_; }
+  [[nodiscard]] const ast::AstAudioTagger& ast_tagger() const noexcept {
+    return ast_tagger_.cpu_tagger();
+  }
+  [[nodiscard]] const biweave_gpu::BiweaveGpuAstTagger& gpu_ast_tagger() const noexcept {
+    return ast_tagger_;
+  }
 
   // ---- Tenant-Isolated MediaEmbeddingLruCache Access ----
   [[nodiscard]] static std::array<uint8_t, 32> make_scoped_params_sha(
@@ -896,7 +911,7 @@ class BiweaveModalityBank {
   biweave_vision::BiweaveVisionPipeline vis_primary_{};
   biweave_vision::BiweaveVisionPipeline vis_specialist_{};
   biweave_audio::BiweaveAudioPipeline aud_primary_{};
-  ast::AstAudioTagger ast_tagger_{};
+  biweave_gpu::BiweaveGpuAstTagger ast_tagger_{};
   std::array<uint8_t, 32> vis_primary_proj_sha_{};
   std::array<uint8_t, 32> vis_specialist_proj_sha_{};
   std::array<uint8_t, 32> aud_primary_proj_sha_{};

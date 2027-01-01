@@ -709,6 +709,8 @@ struct Dory2MmServerConfig {
   bool grounded_visual_facts{false};
   bool auto_roi_crop{false};
   bool grounded_audio_facts{false};
+  bool auto_vision_tier{false};
+  bool skip_silent_audio{false};
   std::string biweave_tts_url;
   kps::keel::biweave_tts::BiweaveTtsBackend biweave_tts_backend{
       kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz};
@@ -1139,10 +1141,18 @@ class Dory2MmServer {
       if (bw_vis) {
         out += ",\"biweave_vision_backend\":" +
                nano_mm::json_quote(engine_.modality_bank().vision_primary_backend_name());
+        out += ",\"biweave_vision_graph_captures\":" +
+               std::to_string(engine_.modality_bank().vision_graph_captures());
+        out += ",\"biweave_vision_graph_hits\":" +
+               std::to_string(engine_.modality_bank().vision_graph_hits());
       }
       if (bw_aud) {
         out += ",\"biweave_audio_backend\":" +
                nano_mm::json_quote(engine_.modality_bank().hearing_primary_backend_name());
+        out += ",\"biweave_audio_graph_captures\":" +
+               std::to_string(engine_.modality_bank().hearing_graph_captures());
+        out += ",\"biweave_audio_graph_hits\":" +
+               std::to_string(engine_.modality_bank().hearing_graph_hits());
       }
     }
     out += ",\"ast_audio_tagger_ready\":" + std::string(bw_ast ? "true" : "false");
@@ -3232,6 +3242,13 @@ class Dory2MmServer {
     if constexpr (HasBiweaveMultimodal<Engine>) {
       out_items.reserve(payloads.size());
       if (out_item_headers) out_item_headers->reserve(payloads.size());
+      uint32_t total_biweave_imgs = 0u;
+      for (const auto& p : payloads) {
+        if (p.kind == kps::keel::dory2::MediaKind::Image && !encoder_.vision_ready() &&
+            engine_.has_vision()) {
+          ++total_biweave_imgs;
+        }
+      }
       uint32_t img_counter = 0u;
       uint32_t aud_counter = 0u;
       for (size_t i = 0; i < payloads.size(); ++i) {
@@ -3266,40 +3283,49 @@ class Dory2MmServer {
           const int32_t eff_max_tok =
               (budget > 0u) ? std::min<int32_t>(cfg_.vision_max_tokens, static_cast<int32_t>(budget))
                             : std::max<int32_t>(1, cfg_.vision_max_tokens);
-          const int64_t max_px = static_cast<int64_t>(eff_max_tok) *
-                                 static_cast<int64_t>(vcfg.spatial_unit_px()) *
-                                 static_cast<int64_t>(vcfg.spatial_unit_px());
-          auto clip = kps::keel::biweave_vision::preprocess_biweave_image(img, vcfg, max_px);
+          const uint32_t total_imgs = std::max<uint32_t>(img_counter, total_biweave_imgs);
+          auto vfacts = kps::serve::tetractys::VisualGeometryDeterminist::analyze_pre_resize(
+              img, img_counter, total_imgs, content_sha, vcfg, eff_max_tok);
+
+          int32_t target_tok = eff_max_tok;
+          if (cfg_.auto_vision_tier) {
+            target_tok = std::clamp<int32_t>(
+                static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens),
+                std::min<int32_t>(64, eff_max_tok),
+                eff_max_tok);
+          }
+
+          kps::keel::gemma4::ImageBuffer cropped;
+          const kps::keel::gemma4::ImageBuffer* enc_img_ptr = &img;
+          if (cfg_.auto_roi_crop && vfacts.text_budget.roi_plan.has_value() &&
+              vfacts.text_budget.roi_plan->recommend_crop) {
+            cropped = kps::serve::tetractys::VisualRoiCropper::crop(
+                img, vfacts.text_budget.roi_plan->crop_rect);
+            if (cropped.width > 0u && cropped.height > 0u) {
+              enc_img_ptr = &cropped;
+              target_tok = std::min<int32_t>(
+                  eff_max_tok,
+                  static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens));
+            }
+          }
+
+          const int64_t final_max_px = static_cast<int64_t>(std::max<int32_t>(1, target_tok)) *
+                                       static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                                       static_cast<int64_t>(vcfg.spatial_unit_px());
+          const bool gpu_vis = engine_.modality_bank().vision_gpu_active();
+          auto clip = gpu_vis
+                          ? kps::keel::biweave_vision::make_deferred_biweave_image_clip(
+                                (enc_img_ptr == &cropped) ? std::move(cropped) : std::move(img),
+                                vcfg, final_max_px)
+                          : kps::keel::biweave_vision::preprocess_biweave_image(
+                                *enc_img_ptr, vcfg, final_max_px);
           if (clip.num_merged_tokens <= 0) {
             http_status = 400;
             err = "Biweave image preprocessing produced 0 merged tokens";
             return false;
           }
-          auto vfacts = kps::serve::tetractys::VisualGeometryDeterminist::analyze(
-              img, clip, img_counter, img_counter, content_sha, vcfg.patch_size,
-              static_cast<uint32_t>(eff_max_tok));
-          if (cfg_.auto_roi_crop && vfacts.text_budget.roi_plan.has_value() &&
-              vfacts.text_budget.roi_plan->recommend_crop) {
-            const auto cropped = kps::serve::tetractys::VisualRoiCropper::crop(
-                img, vfacts.text_budget.roi_plan->crop_rect);
-            if (cropped.width > 0u && cropped.height > 0u) {
-              const int32_t rec_tok = std::min<int32_t>(
-                  eff_max_tok,
-                  static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens));
-              const int64_t c_max_px = static_cast<int64_t>(std::max<int32_t>(1, rec_tok)) *
-                                       static_cast<int64_t>(vcfg.spatial_unit_px()) *
-                                       static_cast<int64_t>(vcfg.spatial_unit_px());
-              auto c_clip = kps::keel::biweave_vision::preprocess_biweave_image(
-                  cropped, vcfg, c_max_px);
-              if (c_clip.num_merged_tokens > 0) {
-                clip = std::move(c_clip);
-                vfacts.resized_w = clip.grid_w * vcfg.patch_size;
-                vfacts.resized_h = clip.grid_h * vcfg.patch_size;
-                vfacts.merged_h = clip.merged_h;
-                vfacts.merged_w = clip.merged_w;
-              }
-            }
-          }
+          kps::serve::tetractys::VisualGeometryDeterminist::sync_grid_dims(
+              vfacts, clip.grid_h, clip.grid_w, vcfg.patch_size, vcfg.spatial_merge_size);
           std::vector<float> embeds;
           double vis_ms = 0.0;
           std::string bw_err;
@@ -5488,7 +5514,7 @@ class Dory2MmServer {
           const kps::serve::dory2::Dory2MultimodalParseOptions bw_opts{
               engine_.has_vision(), engine_.has_audio(), eff_vis_max_tok, cfg_.media_root,
               &engine_.modality_bank(), cfg_.grounded_visual_facts, cfg_.auto_roi_crop,
-              cfg_.grounded_audio_facts};
+              cfg_.grounded_audio_facts, cfg_.auto_vision_tier, cfg_.skip_silent_audio};
           std::string bw_prompt;
           kps::serve::dory2::Dory2MultimodalRequest bw_mm;
           std::string bw_err;
