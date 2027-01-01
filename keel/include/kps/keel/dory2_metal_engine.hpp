@@ -252,6 +252,32 @@ class Dory2MetalEngine {
     if (const char* env_pu = std::getenv("ANNUL_DORY2_PREUNPACK_I8"); env_pu && *env_pu) {
       preunpack_i8_ = (env_pu[0] == '1');
     }
+    kprof_enabled_ = false;
+    if (const char* env_kp = std::getenv("ANNUL_DORY2_METAL_KPROF"); env_kp && env_kp[0] == '1') {
+      kprof_enabled_ = true;
+    }
+    lora_1tg_ = false;
+    if (const char* env_l1 = std::getenv("ANNUL_DORY2_LORA_1TG"); env_l1 && env_l1[0] == '1') {
+      lora_1tg_ = true;
+    }
+    m8_amx_ = false;
+    if (const char* env_m8 = std::getenv("ANNUL_DORY2_M8_AMX"); env_m8 && env_m8[0] == '1') {
+      m8_amx_ = true;
+    }
+    q8_exact_gemm_ = true;
+    if (const char* env_q8 = std::getenv("ANNUL_DORY2_Q8_H8"); env_q8 && env_q8[0] == '1') {
+      q8_exact_gemm_ = false;
+    }
+    wy32_enabled_ = true;
+    wy32_min_len_ = 2048u;
+    if (const char* env_wy = std::getenv("ANNUL_DORY2_WY32"); env_wy && *env_wy) {
+      if (env_wy[0] == '0') wy32_enabled_ = false;
+      else if (env_wy[0] == '1') { wy32_enabled_ = true; wy32_min_len_ = 16u; }
+    }
+    if (const char* env_wyt = std::getenv("ANNUL_DORY2_WY32_MIN_T"); env_wyt && *env_wyt) {
+      const long v = std::strtol(env_wyt, nullptr, 10);
+      if (v >= 16) wy32_min_len_ = static_cast<uint32_t>(v);
+    }
 
     if (!load_dory2_metal_module(err)) {
       shutdown();
@@ -443,6 +469,16 @@ class Dory2MetalEngine {
       free_uma_buf(d_batch_s4_dev_);
       free_uma_buf(d_batch_h_final_dev_);
       free_uma_buf(d_batch_logits_dev_);
+      free_uma_buf(d_gdp_qk_small_);
+      free_uma_buf(d_wy32_tasks_);
+      free_uma_buf(d_wy32_slice_base_);
+      free_uma_buf(d_wy32_kk_);
+      free_uma_buf(d_wy32_qk_);
+      free_uma_buf(d_wy32_u_);
+      free_uma_buf(d_wy32_w_);
+      wy32_cap_chunks_ = 0u;
+      wy32_cap_slices_ = 0u;
+      wy32_total_chunks_ = 0u;
 
       mod_.unload();
       dev_->shutdown();
@@ -2195,6 +2231,63 @@ class Dory2MetalEngine {
                     std::is_trivially_copyable_v<PackedSliceMetaDev>,
                 "PackedSliceMetaDev must match MSL Dory2PackedSliceMeta");
 
+  struct Wy32ChunkTaskDev {
+    uint32_t slice_idx = 0;
+    uint32_t tok_off = 0;
+    uint32_t chunk_len = 0;
+    uint32_t pad0 = 0;
+  };
+  static_assert(sizeof(Wy32ChunkTaskDev) == 16u && alignof(Wy32ChunkTaskDev) == 4u &&
+                    std::is_trivially_copyable_v<Wy32ChunkTaskDev>,
+                "Wy32ChunkTaskDev must match MSL Dory2Wy32ChunkTask");
+
+  struct Dory2I8MultiOutArgsDev {
+    uint64_t w_i8[4]{};
+    uint64_t s_eff[4]{};
+    uint64_t bias[4]{};
+    uint64_t y[4]{};
+    uint32_t rows[4]{};
+    uint32_t out_stride[4]{};
+    uint32_t col_offset[4]{};
+    uint32_t tg_prefix[5]{};
+    uint64_t x_q8 = 0;
+    uint64_t x_ds = 0;
+    uint32_t n_mats = 0;
+    uint32_t K_pad = 0;
+    uint32_t batch = 0;
+    uint32_t add_mode = 0;
+  };
+  static_assert(sizeof(Dory2I8MultiOutArgsDev) == 232u && alignof(Dory2I8MultiOutArgsDev) == 8u &&
+                    std::is_trivially_copyable_v<Dory2I8MultiOutArgsDev>,
+                "Dory2I8MultiOutArgsDev must match MSL Dory2I8MultiOutArgs");
+
+  struct Dory2Q8MultiOutArgsDev {
+    uint64_t w_qs[4]{};
+    uint64_t w_d[4]{};
+    uint64_t bias[4]{};
+    uint64_t y[4]{};
+    uint32_t rows[4]{};
+    uint32_t out_stride[4]{};
+    uint32_t col_offset[4]{};
+    uint32_t tg_prefix[5]{};
+    uint64_t x_qs = 0;
+    uint64_t x_d = 0;
+    uint32_t n_mats = 0;
+    uint32_t cols = 0;
+    uint32_t batch = 0;
+    uint32_t add_mode = 0;
+  };
+  static_assert(sizeof(Dory2Q8MultiOutArgsDev) == 232u && alignof(Dory2Q8MultiOutArgsDev) == 8u &&
+                    std::is_trivially_copyable_v<Dory2Q8MultiOutArgsDev>,
+                "Dory2Q8MultiOutArgsDev must match MSL Dory2Q8MultiOutArgs");
+
+  struct SharedProjSpec {
+    const MetalDeviceMatrix* mat = nullptr;
+    uint64_t y_va = 0;
+    uint32_t out_stride = 0;
+    uint32_t col_offset = 0;
+  };
+
   struct PackedSlice {
     size_t item_idx = 0;
     int32_t slot = 0;
@@ -2390,11 +2483,7 @@ class Dory2MetalEngine {
       uint32_t bx, uint32_t by, uint32_t bz,
       std::string& err,
       const Args&... args) {
-    if (!kern || !kern->valid()) {
-      err = "dory2-metal: null kernel pointer";
-      return false;
-    }
-    return burst_->push_args(*kern, gx, gy, gz, bx, by, bz, /*barrier=*/true, err, args...);
+    return enqueue_kernel_b(true, kern, gx, gy, gz, bx, by, bz, err, args...);
   }
 
   template <typename... Args>
@@ -2404,11 +2493,7 @@ class Dory2MetalEngine {
       uint32_t bx, uint32_t by, uint32_t bz,
       std::string& err,
       const Args&... args) {
-    if (!kern || !kern->valid()) {
-      err = "dory2-metal: null kernel pointer";
-      return false;
-    }
-    return burst_->push_args(*kern, gx, gy, gz, bx, by, bz, /*barrier=*/false, err, args...);
+    return enqueue_kernel_b(false, kern, gx, gy, gz, bx, by, bz, err, args...);
   }
 
   template <typename... Args>
@@ -2423,10 +2508,28 @@ class Dory2MetalEngine {
       err = "dory2-metal: null kernel pointer";
       return false;
     }
+    if (kprof_enabled_) {
+      kprof_packer_.pack_all(args...);
+      const uint32_t off = static_cast<uint32_t>(kprof_seq_.arg_blob.size());
+      const uint32_t sz = static_cast<uint32_t>(kprof_packer_.size());
+      kprof_seq_.arg_blob.insert(
+          kprof_seq_.arg_blob.end(), kprof_packer_.data(), kprof_packer_.data() + sz);
+      kprof_seq_.dispatches.push_back(
+          catalyst_metal::MetalDispatch{kern, gx, gy, gz, bx, by, bz, off, sz, barrier});
+      return true;
+    }
     return burst_->push_args(*kern, gx, gy, gz, bx, by, bz, barrier, err, args...);
   }
 
   [[nodiscard]] bool flush_burst(bool wait_completion, std::string& err) {
+    if (kprof_enabled_) {
+      if (kprof_seq_.dispatches.empty()) {
+        return wait_completion ? dev_->synchronize(err) : true;
+      }
+      const bool ok = dev_->replay_sequence(kprof_seq_, wait_completion, err);
+      kprof_seq_.clear();
+      return ok;
+    }
     if (!burst_) return true;
     return wait_completion ? burst_->submit_and_wait(err) : burst_->submit_async(err);
   }
@@ -2485,8 +2588,10 @@ class Dory2MetalEngine {
            req("k_dory2_rmsnorm", k_rmsnorm_) &&
            req("k_dory2_affine_mod", k_affine_mod_) &&
            req("k_dory2_rmsnorm_affine_mod", k_rmsnorm_affine_mod_) &&
+           req("k_dory2_rmsnorm_affine_mod_q8", k_rmsnorm_affine_mod_q8_) &&
            req("k_dory2_add_rmsnorm", k_add_rmsnorm_) &&
            req("k_dory2_gated_residual_rmsnorm_affine", k_gated_residual_rmsnorm_affine_) &&
+           req("k_dory2_gated_residual_rmsnorm_affine_q8", k_gated_residual_rmsnorm_affine_q8_) &&
            req("k_dory2_adapter_scale", k_adapter_scale_) &&
            req("k_dory2_adapter_scale_up_bf16", k_adapter_scale_up_bf16_) &&
            req("k_dory2_gated_residual", k_gated_residual_) &&
@@ -2522,7 +2627,31 @@ class Dory2MetalEngine {
            req("k_dory2_state_update_exit", k_state_update_exit_) &&
            req("k_dory2_argmax", k_argmax_) &&
            req("k_dory2_gram_diag", k_gram_diag_) &&
-           req("k_dory2_gram_block128", k_gram_blk128_);
+           req("k_dory2_gram_block128", k_gram_blk128_) &&
+           req("k_dory2_cond_lora256_mr8", k_cond_lora256_mr8_) &&
+           req("k_dory2_cond_lora256_q8_mr8", k_cond_lora256_q8_mr8_) &&
+           req("k_dory2_cond_lora_down_scale_q8_m1", k_cond_lora_down_scale_q8_m1_) &&
+           req("k_dory2_cond_lora_up_add_q8_m1", k_cond_lora_up_add_q8_m1_) &&
+           req("k_dory2_cond_lora_down_scale_q8_mr8", k_cond_lora_down_scale_q8_mr8_) &&
+           req("k_dory2_cond_lora_up_add_q8_mr8", k_cond_lora_up_add_q8_mr8_) &&
+           req("k_dory2_adapter_scale_quant_q8_1", k_adapter_scale_quant_q8_1_) &&
+           req("k_dory2_gemv_i8_quad", k_gemv_i8_quad_) &&
+           req("k_dory2_gemv_i8_mr8_quad", k_gemv_i8_mr8_quad_) &&
+           req("k_dory2_gemm_i8_m8_amx_quad", k_gemm_i8_m8_amx_quad_) &&
+           req("k_dory2_gemv_q8_0_quad", k_gemv_q8_0_quad_) &&
+           req("k_dory2_gemv_q8_0_mr8_quad", k_gemv_q8_0_mr8_quad_) &&
+           req("k_dory2_gemm_q8_0_m8_amx_quad", k_gemm_q8_0_m8_amx_quad_) &&
+           req("k_dory2_gemv_bf16_mr8_pair", k_gemv_bf16_mr8_pair_) &&
+           req("k_dory2_gemm_q8_0_bk32", k_gemm_q8_0_bk32_) &&
+           req("k_dory2_gemm_q8_0_amx_h8", k_gemm_q8_0_amx_h8_) &&
+           req("k_dory2_relu2_fitq2_prep_x", k_relu2_fitq2_prep_x_) &&
+           req("k_dory2_relu2_quant_x_q8_1", k_relu2_quant_x_q8_1_) &&
+           req("k_dory2_gdp_qk_conv_norm", k_gdp_qk_conv_norm_) &&
+           req("k_dory2_gdp_vconv_scan_fused", k_gdp_vconv_scan_fused_) &&
+           req("k_dory2_gdp_gated_rmsnorm_q8", k_gdp_gated_rmsnorm_q8_) &&
+           req("k_dory2_gdp_wy32_gram_kh8", k_gdp_wy32_gram_kh8_) &&
+           req("k_dory2_gdp_wy32_solve", k_gdp_wy32_solve_) &&
+           req("k_dory2_gdp_wy32_prop_packed", k_gdp_wy32_prop_packed_);
   }
 
   void build_layer_maps() {
@@ -3321,7 +3450,8 @@ class Dory2MetalEngine {
         uma_s(max_b * sizeof(PackedSliceMetaDev), d_packed_slices_dev_) &&
         uma_s(max_b * 3072u * sizeof(float), d_batch_s3_dev_) &&
         uma_s(max_b * 3072u * sizeof(float), d_batch_s4_dev_) &&
-        uma_s(max_b * 3072u * sizeof(float), d_batch_h_final_dev_);
+        uma_s(max_b * 3072u * sizeof(float), d_batch_h_final_dev_) &&
+        uma_s(65536u, d_gdp_qk_small_);
     if (!ok) return false;
 
     // Alias mutually-exclusive per-layer activation scratch onto owned slabs (saves ~570 MiB at C=4096):
@@ -3533,22 +3663,49 @@ class Dory2MetalEngine {
     const float centre = mat.fitq2_centre;
     if (mat.fitq2_unpacked_i8) {
       if (M == 1u) {
+        Dory2I8MultiOutArgsDev args{};
+        args.w_i8[0] = mat.data.gpu_addr;
+        args.s_eff[0] = mat.scales.gpu_addr;
+        args.bias[0] = bias_va;
+        args.y[0] = y_va;
+        args.rows[0] = mat.rows;
+        args.out_stride[0] = out_stride;
+        args.col_offset[0] = col_offset;
+        args.tg_prefix[0] = 0u;
+        args.tg_prefix[1] = (mat.rows + 7u) / 8u;
+        args.x_q8 = d_fitq2_xq8_.gpu_addr;
+        args.x_ds = d_fitq2_xds_.gpu_addr;
+        args.n_mats = 1u;
+        args.K_pad = mat.cols;
+        args.batch = M;
+        args.add_mode = add_mode;
         return enqueue_kernel_b(
-            barrier_before, k_gemv_i8_, (mat.rows + 7u) / 8u, M, 1u,
-            128u, 1u, 1u, err,
-            MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
-            MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
-            MetalPtr{bias_va}, MetalPtr{y_va},
-            mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+            barrier_before, k_gemv_i8_quad_, args.tg_prefix[1], 1u, 1u,
+            128u, 1u, 1u, err, args);
       }
       if (M <= 8u) {
+        const bool use_amx = m8_amx_;
+        const uint32_t tile_r = use_amx ? 32u : 8u;
+        Dory2I8MultiOutArgsDev args{};
+        args.w_i8[0] = mat.data.gpu_addr;
+        args.s_eff[0] = mat.scales.gpu_addr;
+        args.bias[0] = bias_va;
+        args.y[0] = y_va;
+        args.rows[0] = mat.rows;
+        args.out_stride[0] = out_stride;
+        args.col_offset[0] = col_offset;
+        args.tg_prefix[0] = 0u;
+        args.tg_prefix[1] = (mat.rows + tile_r - 1u) / tile_r;
+        args.x_q8 = d_fitq2_xq8_.gpu_addr;
+        args.x_ds = d_fitq2_xds_.gpu_addr;
+        args.n_mats = 1u;
+        args.K_pad = mat.cols;
+        args.batch = M;
+        args.add_mode = add_mode;
+        const auto* i8_k = use_amx ? k_gemm_i8_m8_amx_quad_ : k_gemv_i8_mr8_quad_;
         return enqueue_kernel_b(
-            barrier_before, k_gemv_i8_multi_, (mat.rows + 7u) / 8u, (M + 3u) / 4u, 1u,
-            128u, 1u, 1u, err,
-            MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
-            MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
-            MetalPtr{bias_va}, MetalPtr{y_va},
-            mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+            barrier_before, i8_k, args.tg_prefix[1], (M + 7u) / 8u, 1u,
+            128u, 1u, 1u, err, args);
       }
       if (M <= 64u) {
         return enqueue_kernel_b(
@@ -3692,29 +3849,36 @@ class Dory2MetalEngine {
         }
       }
       const bool mat_bar = skip_prep_x ? barrier_before : true;
-      if (M == 1u) {
+      if (M <= 8u) {
+        const bool use_amx = (M > 1u) && m8_amx_;
+        const uint32_t tile_r = use_amx ? 32u : 8u;
+        Dory2Q8MultiOutArgsDev args{};
+        args.w_qs[0] = mat.data.gpu_addr;
+        args.w_d[0] = mat.scales.gpu_addr;
+        args.bias[0] = bias_va;
+        args.y[0] = y_va;
+        args.rows[0] = mat.rows;
+        args.out_stride[0] = out_stride;
+        args.col_offset[0] = col_offset;
+        args.tg_prefix[0] = 0u;
+        args.tg_prefix[1] = (mat.rows + tile_r - 1u) / tile_r;
+        args.x_qs = d_q8_x_qs_.gpu_addr;
+        args.x_d = d_q8_x_d_.gpu_addr;
+        args.n_mats = 1u;
+        args.cols = mat.cols;
+        args.batch = M;
+        args.add_mode = add_mode;
+        const auto* q8_k = (M == 1u) ? k_gemv_q8_0_quad_
+                                     : (use_amx ? k_gemm_q8_0_m8_amx_quad_ : k_gemv_q8_0_mr8_quad_);
         if (!enqueue_kernel_b(
-                mat_bar, k_gemv_q8_0_soa_, (mat.rows + 7u) / 8u, M, 1u,
-                128u, 1u, 1u, err,
-                MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
-                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
-                MetalPtr{bias_va}, MetalPtr{y_va},
-                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
-          return false;
-        }
-      } else if (M <= 8u) {
-        if (!enqueue_kernel_b(
-                mat_bar, k_gemv_q8_0_soa_multi_, (mat.rows + 7u) / 8u, (M + 3u) / 4u, 1u,
-                128u, 1u, 1u, err,
-                MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
-                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
-                MetalPtr{bias_va}, MetalPtr{y_va},
-                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+                mat_bar, q8_k, args.tg_prefix[1], (M + 7u) / 8u, 1u,
+                128u, 1u, 1u, err, args)) {
           return false;
         }
       } else {
+        const auto* q8_pref_k = q8_exact_gemm_ ? k_gemm_q8_0_bk32_ : k_gemm_q8_0_amx_h8_;
         if (!enqueue_kernel_b(
-                mat_bar, k_gemm_q8_0_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+                mat_bar, q8_pref_k, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
                 256u, 1u, 1u, err,
                 MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
                 MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
@@ -3809,6 +3973,446 @@ class Dory2MetalEngine {
                           T, pos);
   }
 
+  // Shared Track 1 helper: fused Loop-Conditioner LoRA-256 (Q8_0 & BF16, M=1..8 and M>8).
+  [[nodiscard]] bool launch_cond_lora(
+      const LayerDeviceWeights& lw,
+      uint64_t ag_va,
+      uint32_t T,
+      int32_t layer_idx,
+      std::map<std::string, HessianSpace>* hessians,
+      double hessian_weight,
+      bool x_hat_q8_ready,
+      std::string& err) {
+    const uint32_t D = 3072u;
+    const uint32_t rank = 256u;
+    if (hessians == nullptr && T <= 8u &&
+        lw.cond_down_proj.helix_rank == 0u && lw.cond_up_proj.helix_rank == 0u) {
+      if (lw.cond_down_proj.kind == MatrixKind::Q8_0 && lw.cond_up_proj.kind == MatrixKind::Q8_0) {
+        if (lora_1tg_) {
+          return enqueue_kernel(
+              k_cond_lora256_q8_mr8_, (T + 7u) / 8u, 1u, 1u, 256u, 1u, 1u, err,
+              MetalPtr{lw.cond_down_proj.data.gpu_addr}, MetalPtr{lw.cond_down_proj.scales.gpu_addr},
+              MetalPtr{lw.cond_up_proj.data.gpu_addr}, MetalPtr{lw.cond_up_proj.scales.gpu_addr},
+              MetalPtr{ag_va}, MetalPtr{d_x_hat_.gpu_addr}, MetalPtr{d_x_hat_.gpu_addr},
+              D, rank, T);
+        }
+        if (!x_hat_q8_ready) {
+          if (!enqueue_kernel(k_quant_x_q8_1_, ((D >> 5u) + 7u) / 8u, T, 1u,
+                              256u, 1u, 1u, err,
+                              MetalPtr{d_x_hat_.gpu_addr}, MetalPtr{d_q8_x_qs_.gpu_addr},
+                              MetalPtr{d_q8_x_d_.gpu_addr}, T, D)) {
+            return false;
+          }
+        }
+        const auto* kd = (T == 1u) ? k_cond_lora_down_scale_q8_m1_ : k_cond_lora_down_scale_q8_mr8_;
+        const auto* ku = (T == 1u) ? k_cond_lora_up_add_q8_m1_ : k_cond_lora_up_add_q8_mr8_;
+        return enqueue_kernel(
+                   kd, (rank + 3u) / 4u, (T + 7u) / 8u, 1u,
+                   128u, 1u, 1u, err,
+                   MetalPtr{lw.cond_down_proj.data.gpu_addr},
+                   MetalPtr{lw.cond_down_proj.scales.gpu_addr},
+                   MetalPtr{ag_va}, MetalPtr{d_q8_x_qs_.gpu_addr},
+                   MetalPtr{d_q8_x_d_.gpu_addr}, MetalPtr{d_adapter_.gpu_addr},
+                   D, rank, T) &&
+               enqueue_kernel(
+                   ku, (D + 15u) / 16u, (T + 7u) / 8u, 1u,
+                   128u, 1u, 1u, err,
+                   MetalPtr{lw.cond_up_proj.data.gpu_addr},
+                   MetalPtr{lw.cond_up_proj.scales.gpu_addr},
+                   MetalPtr{d_adapter_.gpu_addr}, MetalPtr{d_x_hat_.gpu_addr},
+                   D, rank, T);
+      }
+      if (lw.cond_down_proj.kind == MatrixKind::BF16 && lw.cond_up_proj.kind == MatrixKind::BF16) {
+        return enqueue_kernel(
+            k_cond_lora256_mr8_, (T + 7u) / 8u, 1u, 1u, 256u, 1u, 1u, err,
+            MetalPtr{lw.cond_down_proj.data.gpu_addr}, MetalPtr{lw.cond_up_proj.data.gpu_addr},
+            MetalPtr{ag_va}, MetalPtr{d_x_hat_.gpu_addr}, MetalPtr{d_x_hat_.gpu_addr},
+            D, rank, T);
+      }
+    }
+    if (!launch_linear(lw.cond_down_proj, d_x_hat_.gpu_addr, 0ull, d_adapter_.gpu_addr,
+                       T, 0u, 0u, 0u, err)) {
+      return false;
+    }
+    if (hessians == nullptr && T > 8u &&
+        lw.cond_up_proj.kind == MatrixKind::Q8_0 && lw.cond_up_proj.helix_rank == 0u) {
+      return enqueue_kernel(k_adapter_scale_quant_q8_1_, ((rank >> 5u) + 7u) / 8u, T, 1u,
+                            256u, 1u, 1u, err,
+                            MetalPtr{d_adapter_.gpu_addr}, MetalPtr{ag_va},
+                            MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                            T, rank) &&
+             launch_linear(lw.cond_up_proj, d_adapter_.gpu_addr, 0ull, d_x_hat_.gpu_addr,
+                           T, 0u, 0u, /*add_mode=*/1u, err, /*skip_prep_x=*/true);
+    }
+    if (hessians == nullptr && T == 1u &&
+        lw.cond_up_proj.kind == MatrixKind::BF16 && lw.cond_up_proj.helix_rank == 0u) {
+      return enqueue_kernel(k_adapter_scale_up_bf16_, (D + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
+                            MetalPtr{lw.cond_up_proj.data.gpu_addr}, MetalPtr{d_adapter_.gpu_addr},
+                            MetalPtr{ag_va}, MetalPtr{d_x_hat_.gpu_addr}, D, rank, 1u);
+    }
+    if (!enqueue_kernel(k_adapter_scale_, (T * rank + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                        MetalPtr{d_adapter_.gpu_addr}, MetalPtr{ag_va}, T, rank)) {
+      return false;
+    }
+    if (hessians) {
+      const std::string key = "model.layers." + std::to_string(layer_idx) + ".cond_mid";
+      if (!record_hessian(*hessians, key, d_adapter_.gpu_addr, T, rank, err, hessian_weight)) {
+        return false;
+      }
+    }
+    return launch_linear(lw.cond_up_proj, d_adapter_.gpu_addr, 0ull, d_x_hat_.gpu_addr,
+                         T, 0u, 0u, /*add_mode=*/1u, err);
+  }
+
+  // Shared Track 1 helper: batch shared-input projections (M<=8: multi-out I8/Q8/BF16-pair).
+  [[nodiscard]] bool launch_shared_projections(
+      std::span<const SharedProjSpec> specs,
+      uint64_t mixer_in_va,
+      uint32_t T,
+      std::string& err) {
+    std::array<bool, 8> done{};
+    const size_t n = specs.size();
+    const MetalDeviceMatrix* prepped_ftq2 = nullptr;
+    bool prepped_q8 = false;
+    bool launched_any = false;
+
+    if (T <= 8u && n <= 8u) {
+      // 1. Batch up to 4 unpacked-I8 matrices sharing the same SUH into ONE launch!
+      for (size_t i = 0; i < n; ++i) {
+        if (done[i]) continue;
+        const auto& m0 = *specs[i].mat;
+        if (m0.kind != MatrixKind::FTQ2 || !m0.fitq2_unpacked_i8 || m0.helix_rank > 0u) continue;
+        std::array<size_t, 4> grp{};
+        uint32_t gcnt = 0u;
+        for (size_t j = i; j < n && gcnt < 4u; ++j) {
+          if (done[j]) continue;
+          const auto& mj = *specs[j].mat;
+          if (mj.kind == MatrixKind::FTQ2 && mj.fitq2_unpacked_i8 && mj.helix_rank == 0u &&
+              same_fitq2_suh(m0, mj)) {
+            grp[gcnt++] = j;
+          }
+        }
+        if (gcnt >= 2u) {
+          const bool reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, m0));
+          if (!reuse) {
+            const uint64_t suh_va = m0.fitq2_has_suh ? m0.suh.gpu_addr : 0ull;
+            if (!enqueue_kernel(k_fitq2_prep_x_, ((m0.cols >> 7u) + 7u) / 8u, T, 1u,
+                                256u, 1u, 1u, err,
+                                MetalPtr{mixer_in_va}, MetalPtr{suh_va},
+                                MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
+                                T, m0.cols, m0.cols)) {
+              return false;
+            }
+            prepped_ftq2 = &m0;
+          }
+          const bool use_amx = (T > 1u) && m8_amx_;
+          Dory2I8MultiOutArgsDev args{};
+          const uint32_t tile_r = use_amx ? 32u : 8u;
+          uint32_t pref = 0u;
+          args.tg_prefix[0] = 0u;
+          for (uint32_t k = 0u; k < gcnt; ++k) {
+            const auto& sp = specs[grp[k]];
+            args.w_i8[k] = sp.mat->data.gpu_addr;
+            args.s_eff[k] = sp.mat->scales.gpu_addr;
+            args.bias[k] = 0ull;
+            args.y[k] = sp.y_va;
+            args.rows[k] = sp.mat->rows;
+            args.out_stride[k] = sp.out_stride;
+            args.col_offset[k] = sp.col_offset;
+            pref += (sp.mat->rows + tile_r - 1u) / tile_r;
+            args.tg_prefix[k + 1u] = pref;
+            done[grp[k]] = true;
+          }
+          args.x_q8 = d_fitq2_xq8_.gpu_addr;
+          args.x_ds = d_fitq2_xds_.gpu_addr;
+          args.n_mats = gcnt;
+          args.K_pad = m0.cols;
+          args.batch = T;
+          args.add_mode = 0u;
+          const auto* i8_k = (T == 1u) ? k_gemv_i8_quad_
+                                       : (use_amx ? k_gemm_i8_m8_amx_quad_ : k_gemv_i8_mr8_quad_);
+          if (!enqueue_kernel_b(!reuse || !launched_any, i8_k, pref, (T + 7u) / 8u, 1u,
+                                128u, 1u, 1u, err, args)) {
+            return false;
+          }
+          launched_any = true;
+        }
+      }
+
+      // 2. Batch up to 4 Q8_0 matrices sharing input into ONE launch (e.g. FullAttn q+k+v)!
+      {
+        std::array<size_t, 4> grp{};
+        uint32_t gcnt = 0u;
+        uint32_t q8_cols = 0u;
+        for (size_t j = 0; j < n && gcnt < 4u; ++j) {
+          if (done[j]) continue;
+          const auto& mj = *specs[j].mat;
+          if (mj.kind == MatrixKind::Q8_0 && mj.helix_rank == 0u &&
+              (gcnt == 0u || mj.cols == q8_cols)) {
+            q8_cols = mj.cols;
+            grp[gcnt++] = j;
+          }
+        }
+        if (gcnt >= 2u) {
+          const bool reuse = prepped_q8;
+          if (!reuse) {
+            if (!enqueue_kernel(k_quant_x_q8_1_, ((q8_cols >> 5u) + 7u) / 8u, T, 1u,
+                                256u, 1u, 1u, err,
+                                MetalPtr{mixer_in_va}, MetalPtr{d_q8_x_qs_.gpu_addr},
+                                MetalPtr{d_q8_x_d_.gpu_addr}, T, q8_cols)) {
+              return false;
+            }
+            prepped_q8 = true;
+          }
+          const bool use_amx = (T > 1u) && m8_amx_;
+          Dory2Q8MultiOutArgsDev args{};
+          const uint32_t tile_r = use_amx ? 32u : 8u;
+          uint32_t pref = 0u;
+          args.tg_prefix[0] = 0u;
+          for (uint32_t k = 0u; k < gcnt; ++k) {
+            const auto& sp = specs[grp[k]];
+            args.w_qs[k] = sp.mat->data.gpu_addr;
+            args.w_d[k] = sp.mat->scales.gpu_addr;
+            args.bias[k] = 0ull;
+            args.y[k] = sp.y_va;
+            args.rows[k] = sp.mat->rows;
+            args.out_stride[k] = sp.out_stride;
+            args.col_offset[k] = sp.col_offset;
+            pref += (sp.mat->rows + tile_r - 1u) / tile_r;
+            args.tg_prefix[k + 1u] = pref;
+            done[grp[k]] = true;
+          }
+          args.x_qs = d_q8_x_qs_.gpu_addr;
+          args.x_d = d_q8_x_d_.gpu_addr;
+          args.n_mats = gcnt;
+          args.cols = q8_cols;
+          args.batch = T;
+          args.add_mode = 0u;
+          const auto* q8_k = (T == 1u) ? k_gemv_q8_0_quad_
+                                       : (use_amx ? k_gemm_q8_0_m8_amx_quad_ : k_gemv_q8_0_mr8_quad_);
+          if (!enqueue_kernel_b(!reuse || !launched_any, q8_k, pref, (T + 7u) / 8u, 1u,
+                                128u, 1u, 1u, err, args)) {
+            return false;
+          }
+          launched_any = true;
+        }
+      }
+
+      // 3. Batch BF16 pair (e.g. GDP a_proj[96] + b_proj[288] -> 96 TGs in ONE launch)!
+      {
+        int32_t b0 = -1, b1 = -1;
+        for (size_t j = 0; j < n; ++j) {
+          if (done[j]) continue;
+          const auto& mj = *specs[j].mat;
+          if (mj.kind == MatrixKind::BF16 && mj.helix_rank == 0u &&
+              specs[j].out_stride == 0u && specs[j].col_offset == 0u &&
+              (mj.cols & 7u) == 0u) {
+            if (b0 < 0) b0 = static_cast<int32_t>(j);
+            else if (b1 < 0 && mj.cols == specs[static_cast<size_t>(b0)].mat->cols) {
+              b1 = static_cast<int32_t>(j);
+              break;
+            }
+          }
+        }
+        if (b0 >= 0 && b1 >= 0) {
+          const auto& s0 = specs[static_cast<size_t>(b0)];
+          const auto& s1 = specs[static_cast<size_t>(b1)];
+          const uint32_t tot_rows = s0.mat->rows + s1.mat->rows;
+          if (!enqueue_kernel_b(
+                  !launched_any, k_gemv_bf16_mr8_pair_,
+                  (tot_rows + 3u) / 4u, (T + 7u) / 8u, 1u, 128u, 1u, 1u, err,
+                  MetalPtr{s0.mat->data.gpu_addr}, MetalPtr{s1.mat->data.gpu_addr},
+                  MetalPtr{s0.y_va}, MetalPtr{s1.y_va}, MetalPtr{mixer_in_va},
+                  s0.mat->rows, s1.mat->rows, s0.mat->cols, T)) {
+            return false;
+          }
+          done[static_cast<size_t>(b0)] = true;
+          done[static_cast<size_t>(b1)] = true;
+          launched_any = true;
+        }
+      }
+    }
+
+    // 4. Dispatch any remaining projections using standard shared-prep path.
+    for (size_t i = 0; i < n; ++i) {
+      if (done[i]) continue;
+      const auto& sp = specs[i];
+      const auto& mat = *sp.mat;
+      bool reuse = false;
+      if (mat.kind == MatrixKind::FTQ2) {
+        reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
+      } else if (mat.kind == MatrixKind::Q8_0) {
+        reuse = prepped_q8;
+      }
+      const bool uses_scratch_i8 =
+          (mat.kind == MatrixKind::FTQ2 && !mat.fitq2_unpacked_i8 && mat.fitq2_code_id == 5u &&
+           T >= 128u && d_t5p5_w_i8_.size >= static_cast<size_t>(mat.rows) * mat.cols);
+      const bool bar = !launched_any || (mat.helix_rank > 0u) || uses_scratch_i8;
+      if (!launch_linear(mat, mixer_in_va, 0ull, sp.y_va, T, sp.out_stride, sp.col_offset, 0u, err,
+                         reuse, bar)) {
+        return false;
+      }
+      if (mat.kind == MatrixKind::FTQ2 && !reuse) prepped_ftq2 = &mat;
+      if (mat.kind == MatrixKind::Q8_0) prepped_q8 = true;
+      launched_any = true;
+    }
+    return true;
+  }
+
+  // Shared Track 1 helper: MLP block with fused ReLU^2 + FTQ2 prep / Q8_1 quant.
+  [[nodiscard]] bool launch_mlp_block(
+      const LayerDeviceWeights& lw,
+      uint64_t mixer_in_va,
+      uint32_t T,
+      int32_t layer_idx,
+      std::map<std::string, HessianSpace>* hessians,
+      double hessian_weight,
+      std::string& err) {
+    if (!launch_linear(lw.up_proj, mixer_in_va, 0ull, d_mlp_buf_.gpu_addr, T, 0u, 0u, 0u, err)) {
+      return false;
+    }
+    if (hessians == nullptr && lw.down_proj.helix_rank == 0u) {
+      if (lw.down_proj.kind == MatrixKind::FTQ2) {
+        const uint64_t suh_va = lw.down_proj.fitq2_has_suh ? lw.down_proj.suh.gpu_addr : 0ull;
+        return enqueue_kernel(k_relu2_fitq2_prep_x_, ((lw.down_proj.cols >> 7u) + 7u) / 8u, T, 1u,
+                              256u, 1u, 1u, err,
+                              MetalPtr{d_mlp_buf_.gpu_addr}, MetalPtr{suh_va},
+                              MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
+                              T, lw.down_proj.cols, lw.down_proj.cols) &&
+               launch_linear(lw.down_proj, d_mlp_buf_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
+                             T, 0u, 0u, 0u, err, /*skip_prep_x=*/true);
+      }
+      if (lw.down_proj.kind == MatrixKind::Q8_0) {
+        return enqueue_kernel(k_relu2_quant_x_q8_1_, ((lw.down_proj.cols >> 5u) + 7u) / 8u, T, 1u,
+                              256u, 1u, 1u, err,
+                              MetalPtr{d_mlp_buf_.gpu_addr}, MetalPtr{d_q8_x_qs_.gpu_addr},
+                              MetalPtr{d_q8_x_d_.gpu_addr}, T, lw.down_proj.cols) &&
+               launch_linear(lw.down_proj, d_mlp_buf_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
+                             T, 0u, 0u, 0u, err, /*skip_prep_x=*/true);
+      }
+    }
+    const uint32_t n_mlp = T * 12288u;
+    if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                        MetalPtr{d_mlp_buf_.gpu_addr}, n_mlp)) {
+      return false;
+    }
+    if (hessians) {
+      const std::string key = "model.layers." + std::to_string(layer_idx) + ".mlp_act";
+      if (!record_hessian(*hessians, key, d_mlp_buf_.gpu_addr, T, 12288u, err, hessian_weight)) {
+        return false;
+      }
+    }
+    return launch_linear(lw.down_proj, d_mlp_buf_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
+                         T, 0u, 0u, 0u, err);
+  }
+
+  // Lazy Pillar 2 Compact-WY32 scratch allocation & task table preparation (called ONCE per chunk).
+  [[nodiscard]] bool prepare_wy32_tasks(
+      std::span<const PackedSliceMetaDev> metas,
+      std::string& err) {
+    wy32_total_chunks_ = 0u;
+    if (!wy32_enabled_ || metas.empty()) return true;
+
+    uint32_t total_chunks = 0u;
+    uint32_t max_len = 0u;
+    for (const auto& m : metas) {
+      max_len = std::max(max_len, m.tok_len);
+      if (m.tok_len > 0u) total_chunks += (m.tok_len + 31u) / 32u;
+    }
+    if (max_len < wy32_min_len_ || total_chunks == 0u) return true;
+
+    const uint32_t n_slices = static_cast<uint32_t>(metas.size());
+    if (total_chunks > wy32_cap_chunks_ || n_slices > wy32_cap_slices_) {
+      if (!flush_burst(true, err)) return false;
+      const uint32_t new_c = std::max(total_chunks, wy32_cap_chunks_);
+      const uint32_t new_s = std::max(n_slices, std::max<uint32_t>(wy32_cap_slices_, 64u));
+      const size_t tasks_b = static_cast<size_t>(new_c) * sizeof(Wy32ChunkTaskDev);
+      const size_t sbase_b = static_cast<size_t>(new_s) * sizeof(uint32_t);
+      const size_t kk_b = static_cast<size_t>(new_c) * 8u * 9216u * sizeof(float);
+      const size_t qk_b = static_cast<size_t>(new_c) * 8u * 3072u * sizeof(float);
+      const size_t u_b = static_cast<size_t>(new_c) * 96u * 3072u * sizeof(float);
+      const size_t w_b = static_cast<size_t>(new_c) * 96u * 6144u * sizeof(float);
+
+      auto release_wy = [&]() noexcept {
+        auto drop = [&](catalyst_metal::MetalUmaAlloc& b) noexcept {
+          if (b.valid()) {
+            const size_t sz = b.size;
+            vram_allocated_bytes_ = (vram_allocated_bytes_ >= sz) ? (vram_allocated_bytes_ - sz) : 0u;
+            scratch_vram_bytes_ = (scratch_vram_bytes_ >= sz) ? (scratch_vram_bytes_ - sz) : 0u;
+            free_uma_buf(b);
+          }
+        };
+        drop(d_wy32_tasks_);
+        drop(d_wy32_slice_base_);
+        drop(d_wy32_kk_);
+        drop(d_wy32_qk_);
+        drop(d_wy32_u_);
+        drop(d_wy32_w_);
+        wy32_cap_chunks_ = 0u;
+        wy32_cap_slices_ = 0u;
+      };
+      release_wy();
+
+      std::string aerr;
+      if (!alloc_uma_buf(tasks_b, d_wy32_tasks_, aerr, &scratch_vram_bytes_) ||
+          !alloc_uma_buf(sbase_b, d_wy32_slice_base_, aerr, &scratch_vram_bytes_) ||
+          !alloc_uma_buf(kk_b, d_wy32_kk_, aerr, &scratch_vram_bytes_) ||
+          !alloc_uma_buf(qk_b, d_wy32_qk_, aerr, &scratch_vram_bytes_) ||
+          !alloc_uma_buf(u_b, d_wy32_u_, aerr, &scratch_vram_bytes_) ||
+          !alloc_uma_buf(w_b, d_wy32_w_, aerr, &scratch_vram_bytes_)) {
+        release_wy();
+        // Gracefully fall back to serial GDP scan if UMA budget is tight.
+        return true;
+      }
+      wy32_cap_chunks_ = new_c;
+      wy32_cap_slices_ = new_s;
+    }
+
+    auto* tasks_dst = reinterpret_cast<Wy32ChunkTaskDev*>(d_wy32_tasks_.host_ptr);
+    auto* sbase_dst = reinterpret_cast<uint32_t*>(d_wy32_slice_base_.host_ptr);
+    uint32_t c_idx = 0u;
+    for (uint32_t si = 0u; si < n_slices; ++si) {
+      sbase_dst[si] = c_idx;
+      const auto& m = metas[si];
+      for (uint32_t off = 0u; off < m.tok_len; off += 32u) {
+        tasks_dst[c_idx].slice_idx = si;
+        tasks_dst[c_idx].tok_off = m.tok_off + off;
+        tasks_dst[c_idx].chunk_len = std::min<uint32_t>(32u, m.tok_len - off);
+        tasks_dst[c_idx].pad0 = 0u;
+        ++c_idx;
+      }
+    }
+    wy32_total_chunks_ = c_idx;
+    return true;
+  }
+
+  [[nodiscard]] bool launch_wy32_gdp_scan(
+      uint32_t vgdp,
+      uint32_t n_slices,
+      uint32_t v_stride,
+      std::string& err) {
+    return enqueue_kernel(k_gdp_wy32_gram_kh8_, 8u, wy32_total_chunks_, 1u, 128u, 1u, 1u, err,
+                          MetalPtr{d_q_norm_.gpu_addr}, MetalPtr{d_k_norm_.gpu_addr},
+                          MetalPtr{d_wy32_tasks_.gpu_addr},
+                          MetalPtr{d_wy32_kk_.gpu_addr}, MetalPtr{d_wy32_qk_.gpu_addr},
+                          wy32_total_chunks_) &&
+           enqueue_kernel(k_gdp_wy32_solve_, 96u, wy32_total_chunks_, 3u, 128u, 1u, 1u, err,
+                          MetalPtr{d_k_norm_.gpu_addr}, MetalPtr{d_conv_out_.gpu_addr},
+                          MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr},
+                          MetalPtr{d_wy32_kk_.gpu_addr}, MetalPtr{d_wy32_tasks_.gpu_addr},
+                          MetalPtr{d_wy32_u_.gpu_addr}, MetalPtr{d_wy32_w_.gpu_addr},
+                          wy32_total_chunks_, v_stride) &&
+           enqueue_kernel(k_gdp_wy32_prop_packed_, 96u, n_slices, 1u, 128u, 1u, 1u, err,
+                          MetalPtr{d_q_norm_.gpu_addr}, MetalPtr{d_k_norm_.gpu_addr},
+                          MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_wy32_qk_.gpu_addr},
+                          MetalPtr{d_wy32_u_.gpu_addr}, MetalPtr{d_wy32_w_.gpu_addr},
+                          MetalPtr{d_slot_gdp_s_ptrs_dev_.gpu_addr},
+                          MetalPtr{d_packed_slices_dev_.gpu_addr},
+                          MetalPtr{d_wy32_slice_base_.gpu_addr},
+                          MetalPtr{d_readout_.gpu_addr},
+                          wy32_total_chunks_, n_slices, vgdp);
+  }
+
   [[nodiscard]] bool run_layer_gpu(
       SlotState& sl,
       int32_t layer_idx,
@@ -3822,7 +4426,8 @@ class Dory2MetalEngine {
       std::string& err,
       bool skip_pre_norm = false,
       int32_t fuse_next_layer_idx = -1,
-      bool use_batched_m1_state = false) {
+      bool use_batched_m1_state = false,
+      bool allow_wy32 = true) {
     const auto& lw = layers_[static_cast<size_t>(layer_idx)];
     const uint32_t D = 3072u;
     const float eps = static_cast<float>(cfg_.rms_norm_eps);
@@ -3837,45 +4442,36 @@ class Dory2MetalEngine {
       gate_va = lw.cond_gate.gpu_addr + off_d;
       const uint64_t ag_va = lw.cond_adapter_gate.gpu_addr + off_r;
 
+      const bool want_q8_fuse =
+          (hessians == nullptr && T <= 8u && !lora_1tg_ &&
+           lw.cond_down_proj.kind == MatrixKind::Q8_0 && lw.cond_up_proj.kind == MatrixKind::Q8_0 &&
+           lw.cond_down_proj.helix_rank == 0u && lw.cond_up_proj.helix_rank == 0u);
+      bool x_hat_q8_ready = (skip_pre_norm && want_q8_fuse);
       if (!skip_pre_norm) {
-        if (!enqueue_kernel(k_rmsnorm_affine_mod_, T, 1u, 1u, 256u, 1u, 1u, err,
-                            MetalPtr{x_io_va}, MetalPtr{lw.norm_w.gpu_addr},
-                            MetalPtr{gamma_va}, MetalPtr{beta_va},
-                            MetalPtr{d_x_hat_.gpu_addr}, T, D, eps)) {
-          return false;
+        if (want_q8_fuse) {
+          if (!enqueue_kernel(k_rmsnorm_affine_mod_q8_, T, 1u, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{x_io_va}, MetalPtr{lw.norm_w.gpu_addr},
+                              MetalPtr{gamma_va}, MetalPtr{beta_va},
+                              MetalPtr{d_x_hat_.gpu_addr}, MetalPtr{d_q8_x_qs_.gpu_addr},
+                              MetalPtr{d_q8_x_d_.gpu_addr}, T, D, eps)) {
+            return false;
+          }
+          x_hat_q8_ready = true;
+        } else {
+          if (!enqueue_kernel(k_rmsnorm_affine_mod_, T, 1u, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{x_io_va}, MetalPtr{lw.norm_w.gpu_addr},
+                              MetalPtr{gamma_va}, MetalPtr{beta_va},
+                              MetalPtr{d_x_hat_.gpu_addr}, T, D, eps)) {
+            return false;
+          }
         }
       }
       if (hessians) {
         const std::string key = "model.layers." + std::to_string(layer_idx) + ".cond_in";
         if (!record_hessian(*hessians, key, d_x_hat_.gpu_addr, T, D, err, hessian_weight)) return false;
       }
-      if (!launch_linear(lw.cond_down_proj, d_x_hat_.gpu_addr, 0ull, d_adapter_.gpu_addr,
-                         T, 0u, 0u, 0u, err)) {
+      if (!launch_cond_lora(lw, ag_va, T, layer_idx, hessians, hessian_weight, x_hat_q8_ready, err)) {
         return false;
-      }
-      if (hessians == nullptr && T == 1u &&
-          lw.cond_up_proj.kind == MatrixKind::BF16 && lw.cond_up_proj.helix_rank == 0u) {
-        if (!enqueue_kernel(k_adapter_scale_up_bf16_, (D + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
-                            MetalPtr{lw.cond_up_proj.data.gpu_addr}, MetalPtr{d_adapter_.gpu_addr},
-                            MetalPtr{ag_va}, MetalPtr{d_x_hat_.gpu_addr}, D, 256u, 1u)) {
-          return false;
-        }
-      } else {
-        const uint32_t rank = 256u;
-        if (!enqueue_kernel(k_adapter_scale_, (T * rank + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                            MetalPtr{d_adapter_.gpu_addr}, MetalPtr{ag_va}, T, rank)) {
-          return false;
-        }
-        if (hessians) {
-          const std::string key = "model.layers." + std::to_string(layer_idx) + ".cond_mid";
-          if (!record_hessian(*hessians, key, d_adapter_.gpu_addr, T, 256u, err, hessian_weight)) {
-            return false;
-          }
-        }
-        if (!launch_linear(lw.cond_up_proj, d_adapter_.gpu_addr, 0ull, d_x_hat_.gpu_addr,
-                           T, 0u, 0u, /*add_mode=*/1u, err)) {
-          return false;
-        }
       }
       mixer_in_va = d_x_hat_.gpu_addr;
     } else if (!skip_pre_norm) {
@@ -3891,44 +4487,25 @@ class Dory2MetalEngine {
       if (!record_hessian(*hessians, key, mixer_in_va, T, D, err, hessian_weight)) return false;
     }
 
-    const MetalDeviceMatrix* prepped_ftq2 = nullptr;
-    bool prepped_q8 = false;
-    bool launched_any_shared = false;
-    auto launch_shared_in = [&](const MetalDeviceMatrix& mat, uint64_t y_va,
-                                uint32_t out_stride, uint32_t col_offset) -> bool {
-      bool reuse = false;
-      if (mat.kind == MatrixKind::FTQ2) {
-        reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
-      } else if (mat.kind == MatrixKind::Q8_0) {
-        reuse = prepped_q8;
-      }
-      // Disjoint outputs sharing the same prepped input can execute concurrently!
-      // Note: scratchpad T5P5 unpack shares d_t5p5_w_i8_, so serialize when using the scratchpad.
-      const bool uses_scratch_i8 =
-          (mat.kind == MatrixKind::FTQ2 && !mat.fitq2_unpacked_i8 && mat.fitq2_code_id == 5u &&
-           T >= 128u && d_t5p5_w_i8_.size >= static_cast<size_t>(mat.rows) * mat.cols);
-      const bool bar = !launched_any_shared || (mat.helix_rank > 0u) || uses_scratch_i8;
-      if (!launch_linear(mat, mixer_in_va, 0ull, y_va, T, out_stride, col_offset, 0u, err,
-                         reuse, bar)) {
-        return false;
-      }
-      if (mat.kind == MatrixKind::FTQ2 && !reuse) prepped_ftq2 = &mat;
-      if (mat.kind == MatrixKind::Q8_0) prepped_q8 = true;
-      launched_any_shared = true;
-      return true;
-    };
-
     if (lw.kind == LayerKind::Gdp) {
-      if (!launch_shared_in(lw.v_proj, d_conv_raw_.gpu_addr, 11264u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_conv_raw_.gpu_addr, 11264u, 9216u) ||
-          !launch_shared_in(lw.q_proj, d_conv_raw_.gpu_addr, 11264u, 10752u) ||
-          !launch_shared_in(lw.z_proj, d_z_buf_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.a_proj, d_a_raw_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.b_proj, d_b_raw_.gpu_addr, 0u, 0u)) {
+      const std::array<SharedProjSpec, 6> gdp_projs = {{
+          {&lw.v_proj, d_conv_raw_.gpu_addr, 11264u, 0u},
+          {&lw.k_proj, d_conv_raw_.gpu_addr, 11264u, 9216u},
+          {&lw.q_proj, d_conv_raw_.gpu_addr, 11264u, 10752u},
+          {&lw.z_proj, d_z_buf_.gpu_addr, 0u, 0u},
+          {&lw.a_proj, d_a_raw_.gpu_addr, 0u, 0u},
+          {&lw.b_proj, d_b_raw_.gpu_addr, 0u, 0u},
+      }};
+      if (!launch_shared_projections(gdp_projs, mixer_in_va, T, err)) {
         return false;
       }
 
       const int32_t vgdp = virtual_gdp_slot(layer_idx, depth);
+      const uint64_t s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(vgdp) * kGdpSFloats * sizeof(float);
+      const uint64_t c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(vgdp) * kGdpConvFloats * sizeof(float);
+      const uint32_t ch = 11264u, koff = 9216u, qoff = 10752u;
+      bool skip_o_prep = false;
+
       if (T == 1u && use_batched_m1_state) {
         if (!enqueue_kernel(k_gdp_step_m1_fused_, 8u, 1u, 1u, 256u, 1u, 1u, err,
                             MetalPtr{d_conv_raw_.gpu_addr}, MetalPtr{lw.conv_w.gpu_addr},
@@ -3941,11 +4518,40 @@ class Dory2MetalEngine {
                             MetalPtr{d_attn_out_.gpu_addr}, static_cast<uint32_t>(vgdp), 1u, eps)) {
           return false;
         }
+      } else if (T <= 8u && hessians == nullptr) {
+        // Race-free 96-TG fused GDP path for T=1..8 (saturates 60 M3 Ultra cores, 0 d_conv_out_ V-traffic!).
+        const uint64_t q_sm_va = d_gdp_qk_small_.gpu_addr;
+        const uint64_t k_sm_va = d_gdp_qk_small_.gpu_addr + 16384u;
+        if (!enqueue_kernel(k_gdp_qk_conv_norm_, 32u, 1u, 1u, 64u, 1u, 1u, err,
+                            MetalPtr{d_conv_raw_.gpu_addr}, MetalPtr{lw.conv_w.gpu_addr},
+                            MetalPtr{c_va}, MetalPtr{q_sm_va}, MetalPtr{k_sm_va},
+                            T, ch, koff, qoff) ||
+            !enqueue_kernel(k_gdp_vconv_scan_fused_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+                            MetalPtr{d_conv_raw_.gpu_addr}, MetalPtr{lw.conv_w.gpu_addr},
+                            MetalPtr{c_va}, MetalPtr{q_sm_va}, MetalPtr{k_sm_va},
+                            MetalPtr{d_a_raw_.gpu_addr}, MetalPtr{d_b_raw_.gpu_addr},
+                            MetalPtr{lw.a_log.gpu_addr}, MetalPtr{lw.dt_bias.gpu_addr},
+                            MetalPtr{s_va}, MetalPtr{d_readout_.gpu_addr}, T, ch)) {
+          return false;
+        }
+        if (lw.o_proj.kind == MatrixKind::Q8_0 && lw.o_proj.helix_rank == 0u) {
+          if (!enqueue_kernel(k_gdp_gated_rmsnorm_q8_, 8u, T, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
+                              MetalPtr{lw.gdp_norm_w.gpu_addr},
+                              MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                              T, eps)) {
+            return false;
+          }
+          skip_o_prep = true;
+        } else {
+          if (!enqueue_kernel(k_gdp_gated_rmsnorm_, 8u, T, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
+                              MetalPtr{lw.gdp_norm_w.gpu_addr}, MetalPtr{d_attn_out_.gpu_addr},
+                              T, eps)) {
+            return false;
+          }
+        }
       } else {
-        const uint64_t s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(vgdp) * kGdpSFloats * sizeof(float);
-        const uint64_t c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(vgdp) * kGdpConvFloats * sizeof(float);
-        const uint32_t ch = 11264u, koff = 9216u, qoff = 10752u;
-
         if (!enqueue_kernel(k_gdp_conv1d_silu_, (ch + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
                             MetalPtr{d_conv_raw_.gpu_addr}, MetalPtr{lw.conv_w.gpu_addr},
                             MetalPtr{c_va}, MetalPtr{d_conv_out_.gpu_addr}, T, ch) ||
@@ -3955,17 +4561,36 @@ class Dory2MetalEngine {
             !enqueue_kernel_nb(k_gdp_scalars_, (T * 288u + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
                                MetalPtr{d_a_raw_.gpu_addr}, MetalPtr{d_b_raw_.gpu_addr},
                                MetalPtr{lw.a_log.gpu_addr}, MetalPtr{lw.dt_bias.gpu_addr},
-                               MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr}, T) ||
-            !enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
-                            MetalPtr{d_q_norm_.gpu_addr}, MetalPtr{d_k_norm_.gpu_addr},
-                            MetalPtr{d_conv_out_.gpu_addr},
-                            MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr},
-                            MetalPtr{s_va}, MetalPtr{d_readout_.gpu_addr}, T, ch) ||
-            !enqueue_kernel(k_gdp_gated_rmsnorm_, 8u, T, 1u, 256u, 1u, 1u, err,
-                            MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
-                            MetalPtr{lw.gdp_norm_w.gpu_addr}, MetalPtr{d_attn_out_.gpu_addr},
-                            T, eps)) {
+                               MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr}, T)) {
           return false;
+        }
+        if (allow_wy32 && T >= 16u && wy32_total_chunks_ > 0u) {
+          if (!launch_wy32_gdp_scan(static_cast<uint32_t>(vgdp), 1u, ch, err)) return false;
+        } else {
+          if (!enqueue_kernel(k_gdp_scan_, 96u, 1u, 1u, 128u, 1u, 1u, err,
+                              MetalPtr{d_q_norm_.gpu_addr}, MetalPtr{d_k_norm_.gpu_addr},
+                              MetalPtr{d_conv_out_.gpu_addr},
+                              MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr},
+                              MetalPtr{s_va}, MetalPtr{d_readout_.gpu_addr}, T, ch)) {
+            return false;
+          }
+        }
+        if (hessians == nullptr && lw.o_proj.kind == MatrixKind::Q8_0 && lw.o_proj.helix_rank == 0u) {
+          if (!enqueue_kernel(k_gdp_gated_rmsnorm_q8_, 8u, T, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
+                              MetalPtr{lw.gdp_norm_w.gpu_addr},
+                              MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                              T, eps)) {
+            return false;
+          }
+          skip_o_prep = true;
+        } else {
+          if (!enqueue_kernel(k_gdp_gated_rmsnorm_, 8u, T, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
+                              MetalPtr{lw.gdp_norm_w.gpu_addr}, MetalPtr{d_attn_out_.gpu_addr},
+                              T, eps)) {
+            return false;
+          }
         }
       }
       if (hessians) {
@@ -3973,13 +4598,16 @@ class Dory2MetalEngine {
         if (!record_hessian(*hessians, key, d_attn_out_.gpu_addr, T, D, err, hessian_weight)) return false;
       }
       if (!launch_linear(lw.o_proj, d_attn_out_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
-                         T, 0u, 0u, 0u, err)) {
+                         T, 0u, 0u, 0u, err, skip_o_prep)) {
         return false;
       }
     } else if (lw.kind == LayerKind::FullAttn) {
-      if (!launch_shared_in(lw.q_proj, d_q_attn_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_k_attn_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.v_proj, d_v_attn_.gpu_addr, 0u, 0u)) {
+      const std::array<SharedProjSpec, 3> attn_projs = {{
+          {&lw.q_proj, d_q_attn_.gpu_addr, 0u, 0u},
+          {&lw.k_proj, d_k_attn_.gpu_addr, 0u, 0u},
+          {&lw.v_proj, d_v_attn_.gpu_addr, 0u, 0u},
+      }};
+      if (!launch_shared_projections(attn_projs, mixer_in_va, T, err)) {
         return false;
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
@@ -4014,22 +4642,7 @@ class Dory2MetalEngine {
         return false;
       }
     } else {
-      if (!launch_linear(lw.up_proj, mixer_in_va, 0ull, d_mlp_buf_.gpu_addr, T, 0u, 0u, 0u, err)) {
-        return false;
-      }
-      const uint32_t n_mlp = T * 12288u;
-      if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{d_mlp_buf_.gpu_addr}, n_mlp)) {
-        return false;
-      }
-      if (hessians) {
-        const std::string key = "model.layers." + std::to_string(layer_idx) + ".mlp_act";
-        if (!record_hessian(*hessians, key, d_mlp_buf_.gpu_addr, T, 12288u, err, hessian_weight)) {
-          return false;
-        }
-      }
-      if (!launch_linear(lw.down_proj, d_mlp_buf_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
-                         T, 0u, 0u, 0u, err)) {
+      if (!launch_mlp_block(lw, mixer_in_va, T, layer_idx, hessians, hessian_weight, err)) {
         return false;
       }
     }
@@ -4038,6 +4651,18 @@ class Dory2MetalEngine {
       if (fuse_next_layer_idx >= 0) {
         const auto& nlw = layers_[static_cast<size_t>(fuse_next_layer_idx)];
         const size_t off_d = static_cast<size_t>(cond_slot_idx) * D * sizeof(float);
+        const bool next_q8_fuse =
+            (hessians == nullptr && T <= 8u && !lora_1tg_ &&
+             nlw.cond_down_proj.kind == MatrixKind::Q8_0 && nlw.cond_up_proj.kind == MatrixKind::Q8_0 &&
+             nlw.cond_down_proj.helix_rank == 0u && nlw.cond_up_proj.helix_rank == 0u);
+        if (next_q8_fuse) {
+          return enqueue_kernel(k_gated_residual_rmsnorm_affine_q8_, T, 1u, 1u, 256u, 1u, 1u, err,
+                                MetalPtr{x_io_va}, MetalPtr{d_mixer_out_.gpu_addr}, MetalPtr{gate_va},
+                                MetalPtr{nlw.norm_w.gpu_addr}, MetalPtr{nlw.cond_gamma.gpu_addr + off_d},
+                                MetalPtr{nlw.cond_beta.gpu_addr + off_d}, MetalPtr{d_x_hat_.gpu_addr},
+                                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                                T, D, eps);
+        }
         return enqueue_kernel(k_gated_residual_rmsnorm_affine_, T, 1u, 1u, 256u, 1u, 1u, err,
                               MetalPtr{x_io_va}, MetalPtr{d_mixer_out_.gpu_addr}, MetalPtr{gate_va},
                               MetalPtr{nlw.norm_w.gpu_addr}, MetalPtr{nlw.cond_gamma.gpu_addr + off_d},
@@ -4061,7 +4686,7 @@ class Dory2MetalEngine {
 
   [[nodiscard]] bool run_chunk_gpu(
       SlotState& sl,
-      int32_t /*slot_idx*/,
+      int32_t slot_idx,
       int32_t chunk,
       int32_t pos,
       int32_t loops,
@@ -4080,6 +4705,17 @@ class Dory2MetalEngine {
     const uint32_t chunk_floats = T * D;
     const bool allow_fuse = (hessians == nullptr);
     const bool m1_fused = false;
+
+    wy32_total_chunks_ = 0u;
+    if (wy32_enabled_ && T >= 16u) {
+      PackedSliceMetaDev m{};
+      m.slot = slot_idx;
+      m.tok_off = 0u;
+      m.tok_len = T;
+      m.start_pos = u_pos;
+      *reinterpret_cast<PackedSliceMetaDev*>(d_packed_slices_dev_.host_ptr) = m;
+      if (!prepare_wy32_tasks(std::span<const PackedSliceMetaDev>(&m, 1u), err)) return false;
+    }
 
     for (int32_t l = 0; l < 14; ++l) {
       if (!run_layer_gpu(sl, l, 0, 0, T, u_pos, d_hidden_.gpu_addr, hessians, 1.0, err,
@@ -4251,7 +4887,7 @@ class Dory2MetalEngine {
       const uint32_t T_prev = T - 1u;
       for (int32_t l = 38; l < 52; ++l) {
         if (!run_layer_gpu(sl, l, 0, out_cidx, T_prev, u_pos, d_state_.gpu_addr, nullptr, 1.0, err,
-                           l > 38, (l < 51) ? (l + 1) : -1, false)) {
+                           l > 38, (l < 51) ? (l + 1) : -1, false, /*allow_wy32=*/false)) {
           return false;
         }
       }
@@ -4321,34 +4957,32 @@ class Dory2MetalEngine {
       gate_va = lw.cond_gate.gpu_addr + off_d;
       const uint64_t ag_va = lw.cond_adapter_gate.gpu_addr + off_r;
 
+      const bool want_q8_fuse =
+          (total_tok <= 8u && !lora_1tg_ &&
+           lw.cond_down_proj.kind == MatrixKind::Q8_0 && lw.cond_up_proj.kind == MatrixKind::Q8_0 &&
+           lw.cond_down_proj.helix_rank == 0u && lw.cond_up_proj.helix_rank == 0u);
+      bool x_hat_q8_ready = (skip_pre_norm && want_q8_fuse);
       if (!skip_pre_norm) {
-        if (!enqueue_kernel(k_rmsnorm_affine_mod_, total_tok, 1u, 1u, 256u, 1u, 1u, err,
-                            MetalPtr{x_io_va}, MetalPtr{lw.norm_w.gpu_addr},
-                            MetalPtr{gamma_va}, MetalPtr{beta_va},
-                            MetalPtr{d_x_hat_.gpu_addr}, total_tok, D, eps)) {
-          return false;
+        if (want_q8_fuse) {
+          if (!enqueue_kernel(k_rmsnorm_affine_mod_q8_, total_tok, 1u, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{x_io_va}, MetalPtr{lw.norm_w.gpu_addr},
+                              MetalPtr{gamma_va}, MetalPtr{beta_va},
+                              MetalPtr{d_x_hat_.gpu_addr}, MetalPtr{d_q8_x_qs_.gpu_addr},
+                              MetalPtr{d_q8_x_d_.gpu_addr}, total_tok, D, eps)) {
+            return false;
+          }
+          x_hat_q8_ready = true;
+        } else {
+          if (!enqueue_kernel(k_rmsnorm_affine_mod_, total_tok, 1u, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{x_io_va}, MetalPtr{lw.norm_w.gpu_addr},
+                              MetalPtr{gamma_va}, MetalPtr{beta_va},
+                              MetalPtr{d_x_hat_.gpu_addr}, total_tok, D, eps)) {
+            return false;
+          }
         }
       }
-      if (!launch_linear(lw.cond_down_proj, d_x_hat_.gpu_addr, 0ull, d_adapter_.gpu_addr,
-                         total_tok, 0u, 0u, 0u, err)) {
+      if (!launch_cond_lora(lw, ag_va, total_tok, layer_idx, nullptr, 1.0, x_hat_q8_ready, err)) {
         return false;
-      }
-      if (total_tok == 1u &&
-          lw.cond_up_proj.kind == MatrixKind::BF16 && lw.cond_up_proj.helix_rank == 0u) {
-        if (!enqueue_kernel(k_adapter_scale_up_bf16_, (D + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
-                            MetalPtr{lw.cond_up_proj.data.gpu_addr}, MetalPtr{d_adapter_.gpu_addr},
-                            MetalPtr{ag_va}, MetalPtr{d_x_hat_.gpu_addr}, D, 256u, 1u)) {
-          return false;
-        }
-      } else {
-        const uint32_t rank = 256u;
-        if (!enqueue_kernel(k_adapter_scale_, (total_tok * rank + 255u) / 256u, 1u, 1u,
-                            256u, 1u, 1u, err, MetalPtr{d_adapter_.gpu_addr}, MetalPtr{ag_va},
-                            total_tok, rank) ||
-            !launch_linear(lw.cond_up_proj, d_adapter_.gpu_addr, 0ull, d_x_hat_.gpu_addr,
-                           total_tok, 0u, 0u, /*add_mode=*/1u, err)) {
-          return false;
-        }
       }
       mixer_in_va = d_x_hat_.gpu_addr;
     } else if (!skip_pre_norm) {
@@ -4359,45 +4993,24 @@ class Dory2MetalEngine {
       }
     }
 
-    const MetalDeviceMatrix* prepped_ftq2 = nullptr;
-    bool prepped_q8 = false;
-    bool launched_any_shared = false;
-    auto launch_shared_in = [&](const MetalDeviceMatrix& mat, uint64_t y_va,
-                                uint32_t out_stride, uint32_t col_offset) -> bool {
-      bool reuse = false;
-      if (mat.kind == MatrixKind::FTQ2) {
-        reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, mat));
-      } else if (mat.kind == MatrixKind::Q8_0) {
-        reuse = prepped_q8;
-      }
-      const bool uses_scratch_i8 =
-          (mat.kind == MatrixKind::FTQ2 && !mat.fitq2_unpacked_i8 && mat.fitq2_code_id == 5u &&
-           total_tok >= 128u && d_t5p5_w_i8_.size >= static_cast<size_t>(mat.rows) * mat.cols);
-      const bool bar = !launched_any_shared || (mat.helix_rank > 0u) || uses_scratch_i8;
-      if (!launch_linear(mat, mixer_in_va, 0ull, y_va, total_tok, out_stride, col_offset, 0u, err,
-                         reuse, bar)) {
-        return false;
-      }
-      if (mat.kind == MatrixKind::FTQ2 && !reuse) prepped_ftq2 = &mat;
-      if (mat.kind == MatrixKind::Q8_0) prepped_q8 = true;
-      launched_any_shared = true;
-      return true;
-    };
-
     const uint32_t n_slices = static_cast<uint32_t>(slices.size());
     uint32_t max_slice_len = 0u;
     for (const auto& ps : slices) max_slice_len = std::max(max_slice_len, ps.tok_len);
 
     if (lw.kind == LayerKind::Gdp) {
-      if (!launch_shared_in(lw.v_proj, d_conv_raw_.gpu_addr, 11264u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_conv_raw_.gpu_addr, 11264u, 9216u) ||
-          !launch_shared_in(lw.q_proj, d_conv_raw_.gpu_addr, 11264u, 10752u) ||
-          !launch_shared_in(lw.z_proj, d_z_buf_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.a_proj, d_a_raw_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.b_proj, d_b_raw_.gpu_addr, 0u, 0u)) {
+      const std::array<SharedProjSpec, 6> gdp_projs = {{
+          {&lw.v_proj, d_conv_raw_.gpu_addr, 11264u, 0u},
+          {&lw.k_proj, d_conv_raw_.gpu_addr, 11264u, 9216u},
+          {&lw.q_proj, d_conv_raw_.gpu_addr, 11264u, 10752u},
+          {&lw.z_proj, d_z_buf_.gpu_addr, 0u, 0u},
+          {&lw.a_proj, d_a_raw_.gpu_addr, 0u, 0u},
+          {&lw.b_proj, d_b_raw_.gpu_addr, 0u, 0u},
+      }};
+      if (!launch_shared_projections(gdp_projs, mixer_in_va, total_tok, err)) {
         return false;
       }
       const int32_t vgdp = virtual_gdp_slot(layer_idx, depth);
+      bool skip_o_prep = false;
       if (all_len1) {
         if (!enqueue_kernel(k_gdp_step_m1_fused_, 8u, n_slices, 1u, 256u, 1u, 1u, err,
                             MetalPtr{d_conv_raw_.gpu_addr}, MetalPtr{lw.conv_w.gpu_addr},
@@ -4412,7 +5025,7 @@ class Dory2MetalEngine {
         }
       } else {
         const uint32_t ch = 11264u, koff = 9216u, qoff = 10752u;
-        // Single-dispatch multi-slot conv1d_silu + scan across all B packed slices!
+        // Single-dispatch multi-slot conv1d_silu + Compact-WY32 (or serial) scan across all B packed slices!
         if (!enqueue_kernel(k_gdp_conv1d_silu_packed_, (ch + 255u) / 256u, n_slices, 1u,
                             256u, 1u, 1u, err,
                             MetalPtr{d_conv_raw_.gpu_addr}, MetalPtr{lw.conv_w.gpu_addr},
@@ -4427,30 +5040,52 @@ class Dory2MetalEngine {
                                256u, 1u, 1u, err,
                                MetalPtr{d_a_raw_.gpu_addr}, MetalPtr{d_b_raw_.gpu_addr},
                                MetalPtr{lw.a_log.gpu_addr}, MetalPtr{lw.dt_bias.gpu_addr},
-                               MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr}, total_tok) ||
-            !enqueue_kernel(k_gdp_scan_packed_, 96u, n_slices, 1u, 128u, 1u, 1u, err,
-                            MetalPtr{d_q_norm_.gpu_addr}, MetalPtr{d_k_norm_.gpu_addr},
-                            MetalPtr{d_conv_out_.gpu_addr},
-                            MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr},
-                            MetalPtr{d_slot_gdp_s_ptrs_dev_.gpu_addr},
-                            MetalPtr{d_packed_slices_dev_.gpu_addr},
-                            MetalPtr{d_readout_.gpu_addr},
-                            static_cast<uint32_t>(vgdp), n_slices, ch) ||
-            !enqueue_kernel(k_gdp_gated_rmsnorm_, 8u, total_tok, 1u, 256u, 1u, 1u, err,
-                            MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
-                            MetalPtr{lw.gdp_norm_w.gpu_addr}, MetalPtr{d_attn_out_.gpu_addr},
-                            total_tok, eps)) {
+                               MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr}, total_tok)) {
           return false;
+        }
+        if (max_slice_len >= 16u && wy32_total_chunks_ > 0u) {
+          if (!launch_wy32_gdp_scan(static_cast<uint32_t>(vgdp), n_slices, ch, err)) return false;
+        } else {
+          if (!enqueue_kernel(k_gdp_scan_packed_, 96u, n_slices, 1u, 128u, 1u, 1u, err,
+                              MetalPtr{d_q_norm_.gpu_addr}, MetalPtr{d_k_norm_.gpu_addr},
+                              MetalPtr{d_conv_out_.gpu_addr},
+                              MetalPtr{d_decay_.gpu_addr}, MetalPtr{d_beta_.gpu_addr},
+                              MetalPtr{d_slot_gdp_s_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_packed_slices_dev_.gpu_addr},
+                              MetalPtr{d_readout_.gpu_addr},
+                              static_cast<uint32_t>(vgdp), n_slices, ch)) {
+            return false;
+          }
+        }
+        if (lw.o_proj.kind == MatrixKind::Q8_0 && lw.o_proj.helix_rank == 0u) {
+          if (!enqueue_kernel(k_gdp_gated_rmsnorm_q8_, 8u, total_tok, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
+                              MetalPtr{lw.gdp_norm_w.gpu_addr},
+                              MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                              total_tok, eps)) {
+            return false;
+          }
+          skip_o_prep = true;
+        } else {
+          if (!enqueue_kernel(k_gdp_gated_rmsnorm_, 8u, total_tok, 1u, 256u, 1u, 1u, err,
+                              MetalPtr{d_readout_.gpu_addr}, MetalPtr{d_z_buf_.gpu_addr},
+                              MetalPtr{lw.gdp_norm_w.gpu_addr}, MetalPtr{d_attn_out_.gpu_addr},
+                              total_tok, eps)) {
+            return false;
+          }
         }
       }
       if (!launch_linear(lw.o_proj, d_attn_out_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
-                         total_tok, 0u, 0u, 0u, err)) {
+                         total_tok, 0u, 0u, 0u, err, skip_o_prep)) {
         return false;
       }
     } else if (lw.kind == LayerKind::FullAttn) {
-      if (!launch_shared_in(lw.q_proj, d_q_attn_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_k_attn_.gpu_addr, 0u, 0u) ||
-          !launch_shared_in(lw.v_proj, d_v_attn_.gpu_addr, 0u, 0u)) {
+      const std::array<SharedProjSpec, 3> attn_projs = {{
+          {&lw.q_proj, d_q_attn_.gpu_addr, 0u, 0u},
+          {&lw.k_proj, d_k_attn_.gpu_addr, 0u, 0u},
+          {&lw.v_proj, d_v_attn_.gpu_addr, 0u, 0u},
+      }};
+      if (!launch_shared_projections(attn_projs, mixer_in_va, total_tok, err)) {
         return false;
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
@@ -4582,14 +5217,7 @@ class Dory2MetalEngine {
         return false;
       }
     } else {
-      if (!launch_linear(lw.up_proj, mixer_in_va, 0ull, d_mlp_buf_.gpu_addr, total_tok, 0u, 0u, 0u, err)) {
-        return false;
-      }
-      const uint32_t n_mlp = total_tok * 12288u;
-      if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{d_mlp_buf_.gpu_addr}, n_mlp) ||
-          !launch_linear(lw.down_proj, d_mlp_buf_.gpu_addr, 0ull, d_mixer_out_.gpu_addr,
-                         total_tok, 0u, 0u, 0u, err)) {
+      if (!launch_mlp_block(lw, mixer_in_va, total_tok, layer_idx, nullptr, 1.0, err)) {
         return false;
       }
     }
@@ -4598,6 +5226,18 @@ class Dory2MetalEngine {
       if (fuse_next_layer_idx >= 0) {
         const auto& nlw = layers_[static_cast<size_t>(fuse_next_layer_idx)];
         const size_t off_d = static_cast<size_t>(cond_slot_idx) * D * sizeof(float);
+        const bool next_q8_fuse =
+            (total_tok <= 8u && !lora_1tg_ &&
+             nlw.cond_down_proj.kind == MatrixKind::Q8_0 && nlw.cond_up_proj.kind == MatrixKind::Q8_0 &&
+             nlw.cond_down_proj.helix_rank == 0u && nlw.cond_up_proj.helix_rank == 0u);
+        if (next_q8_fuse) {
+          return enqueue_kernel(k_gated_residual_rmsnorm_affine_q8_, total_tok, 1u, 1u, 256u, 1u, 1u, err,
+                                MetalPtr{x_io_va}, MetalPtr{d_mixer_out_.gpu_addr}, MetalPtr{gate_va},
+                                MetalPtr{nlw.norm_w.gpu_addr}, MetalPtr{nlw.cond_gamma.gpu_addr + off_d},
+                                MetalPtr{nlw.cond_beta.gpu_addr + off_d}, MetalPtr{d_x_hat_.gpu_addr},
+                                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                                total_tok, D, eps);
+        }
         return enqueue_kernel(k_gated_residual_rmsnorm_affine_, total_tok, 1u, 1u, 256u, 1u, 1u, err,
                               MetalPtr{x_io_va}, MetalPtr{d_mixer_out_.gpu_addr}, MetalPtr{gate_va},
                               MetalPtr{nlw.norm_w.gpu_addr}, MetalPtr{nlw.cond_gamma.gpu_addr + off_d},
@@ -4646,6 +5286,14 @@ class Dory2MetalEngine {
       if (slices[i].is_final) ++n_finals;
       if (slices[i].capture_s3_s4) any_s3_s4 = true;
       if (slices[i].compute_z3_full) z3_slice_indices.push_back(i);
+    }
+
+    wy32_total_chunks_ = 0u;
+    if (wy32_enabled_ && !all_len1) {
+      if (!prepare_wy32_tasks(
+              std::span<const PackedSliceMetaDev>(meta_dst, slices.size()), err)) {
+        return false;
+      }
     }
 
     for (int32_t l = 0; l < 14; ++l) {
@@ -4793,7 +5441,8 @@ class Dory2MetalEngine {
             d_state_.gpu_addr + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
         for (int32_t l = 38; l < 52; ++l) {
           if (!run_layer_gpu(sl, l, 0, out_cidx, ps.tok_len - 1u, ps.start_pos, prefix_va,
-                             nullptr, 1.0, err, l > 38, (l < 51) ? (l + 1) : -1, false)) {
+                             nullptr, 1.0, err, l > 38, (l < 51) ? (l + 1) : -1, false,
+                             /*allow_wy32=*/false)) {
             return false;
           }
         }
@@ -4848,6 +5497,17 @@ class Dory2MetalEngine {
   SourceMode source_mode_ = SourceMode::Safetensors;
   bool loaded_ = false;
   bool preunpack_i8_ = false;
+  bool kprof_enabled_ = false;
+  bool lora_1tg_ = false;
+  bool m8_amx_ = true;
+  bool q8_exact_gemm_ = true;
+  bool wy32_enabled_ = true;
+  uint32_t wy32_min_len_ = 2048u;
+  uint32_t wy32_cap_chunks_ = 0u;
+  uint32_t wy32_cap_slices_ = 0u;
+  uint32_t wy32_total_chunks_ = 0u;
+  catalyst_metal::PrebakedMetalSequence kprof_seq_{};
+  catalyst_metal::MetalArgPacker kprof_packer_{};
   size_t max_batch_opts_ = 4096u;
 
   MmapSafetensorsDir primary_sf_;
@@ -4897,8 +5557,10 @@ class Dory2MetalEngine {
   const catalyst_metal::MetalKernelInfo* k_rmsnorm_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_affine_mod_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_rmsnorm_affine_mod_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_rmsnorm_affine_mod_q8_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_add_rmsnorm_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gated_residual_rmsnorm_affine_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gated_residual_rmsnorm_affine_q8_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_adapter_scale_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_adapter_scale_up_bf16_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gated_residual_ = nullptr;
@@ -4935,6 +5597,30 @@ class Dory2MetalEngine {
   const catalyst_metal::MetalKernelInfo* k_argmax_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gram_diag_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gram_blk128_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_cond_lora256_mr8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_cond_lora256_q8_mr8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_cond_lora_down_scale_q8_m1_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_cond_lora_up_add_q8_m1_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_cond_lora_down_scale_q8_mr8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_cond_lora_up_add_q8_mr8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_adapter_scale_quant_q8_1_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_i8_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_i8_mr8_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemm_i8_m8_amx_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_q8_0_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_q8_0_mr8_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemm_q8_0_m8_amx_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_bf16_mr8_pair_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemm_q8_0_bk32_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemm_q8_0_amx_h8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_relu2_fitq2_prep_x_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_relu2_quant_x_q8_1_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gdp_qk_conv_norm_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gdp_vconv_scan_fused_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gdp_gated_rmsnorm_q8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gdp_wy32_gram_kh8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gdp_wy32_solve_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gdp_wy32_prop_packed_ = nullptr;
 
   std::vector<int32_t> local_gdp_idx_;
   std::vector<int32_t> local_attn_idx_;
@@ -5022,6 +5708,13 @@ class Dory2MetalEngine {
   catalyst_metal::MetalUmaAlloc d_batch_s4_dev_{};
   catalyst_metal::MetalUmaAlloc d_batch_h_final_dev_{};
   catalyst_metal::MetalUmaAlloc d_batch_logits_dev_{};
+  catalyst_metal::MetalUmaAlloc d_gdp_qk_small_{};
+  catalyst_metal::MetalUmaAlloc d_wy32_tasks_{};
+  catalyst_metal::MetalUmaAlloc d_wy32_slice_base_{};
+  catalyst_metal::MetalUmaAlloc d_wy32_kk_{};
+  catalyst_metal::MetalUmaAlloc d_wy32_qk_{};
+  catalyst_metal::MetalUmaAlloc d_wy32_u_{};
+  catalyst_metal::MetalUmaAlloc d_wy32_w_{};
 
   size_t vram_allocated_bytes_ = 0;
   size_t weights_vram_bytes_ = 0;
