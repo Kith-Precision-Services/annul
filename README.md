@@ -302,9 +302,31 @@ See [`docs/MISTRAL5-NANO-CATALYST-AQL-BENCHMARKS.md`](docs/MISTRAL5-NANO-CATALYS
 for the full witness: kernel architecture, measured `gfx1151` and `M3 Ultra` benchmarks, and the
 complete build and run commands these lines are copied from.
 
-### 8. `Dory 2.0 4B` (`Dory2ForCausalLM`) Across Intel Xe2, AMD RDNA 4, AMD Strix Halo & NVIDIA Ampere (`annul_dory2_serve`)
+### 8. `Dory 2.0 4B` / `Tetractys v4` (`Dory2ForCausalLM` + Biweave Multimodal) Across Apple Silicon Metal, Intel Xe2, AMD RDNA 4, AMD Strix Halo & NVIDIA Ampere (`annul_dory2_serve`)
 
-Supports stock BF16 safetensors (`--model`), per-tensor FP32 directories (`--weights-f32-dir`), and native Higher-Chain `FITQ2` (`T5p5` + `Q8_0` + optional DNA Helix) GGUF files (`--gguf`), with zero third-party GPU/ML runtime linkage (`ldd` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc`).
+Supports stock BF16 safetensors (`--model`), per-tensor FP32 directories (`--weights-f32-dir`), and native Higher-Chain `FITQ2` (`T5p5` + `Q8_0` + optional DNA Helix) GGUF files (`--gguf`), with zero third-party GPU/ML runtime linkage (`ldd` links only `libpcre2-8`, `libstdc++`, `libm`, `libgcc_s`, and `libc`). When Biweave vision/audio trunks are passed, grounded visual/audio determinists, auto-ROI crop, sibling `ced-tiny/` audio-event tagging, sibling `config.json` `default_temps`, and zero-token Palomar decision helpers activate automatically (every helper supports an explicit `--no-*` opt-out).
+
+**Apple Silicon (`arm64`, Catalyst-Metal — M-series Macs):**
+```sh
+# 1. Build annul_dory2_serve (Catalyst-Metal, zero external runtimes)
+cmake -S . -B build-dory2-metal -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_METAL=ON -DANNUL_BUILD_TESTS=OFF
+cmake --build build-dory2-metal --target annul_dory2_serve -j
+
+# 2. Serve a FITQ2 GGUF (add --biweave-* flags to attach Biweave Lean eyes + ears)
+./build-dory2-metal/annul_dory2_serve \
+  --device metal \
+  --gguf /path/to/Tetractys-v4-Loomed-FITQ2-6.00bpw.gguf \
+  --tokenizer /path/to/tokenizer.json \
+  --elastic-kv --kv-quant tq8 --self-spec \
+  --loops 4 --ctx 131072 --max-request-tokens 32768 --slots 8 \
+  --biweave-vision-trunk /path/to/Biweave-Lean/q8_0/qwen4_vit_q8_0.gguf \
+  --biweave-vision-proj /path/to/Biweave-Lean/projectors/tetractys-v4/tetractys_v4_biweave_vision_proj_v2_stageA_final.safetensors \
+  --biweave-audio-trunk /path/to/Biweave-Lean/q8_0/qwen3_aut_q8_0.gguf \
+  --biweave-audio-proj /path/to/Biweave-Lean/projectors/tetractys-v4/biweave_dory2_audio_proj_600h.safetensors \
+  --serve --host 127.0.0.1 --port 8190
+```
+*(Omit the four `--biweave-*` lines for text-only serving; `ced-tiny/` beside the Biweave kit and `config.json` beside the GGUF are picked up automatically.)*
 
 **Intel Arc Pro B70 (`bmg-g31`, Catalyst-ZE, `35/35` `grf=128` 0-spill):**
 ```sh

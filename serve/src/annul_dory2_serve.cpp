@@ -291,6 +291,18 @@ void print_usage(const char* argv0) {
 }
 
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
+  // Enable Tetractys v4 calibrated decision defaults out of the box (every helper has an explicit opt-out).
+  opts.srv.choice_prior_debias_gamma = 0.35;
+  opts.srv.contender_tournament = true;
+  opts.srv.wide_fanout_cyclic = true;
+  opts.srv.dory_json_preface = kps::serve::nano_mm::SandwichAskMode::Auto;
+  opts.srv.auto_clause_ledger = true;
+  opts.srv.worked_example_diff = true;
+  bool user_set_grounded_vis = false;
+  bool user_set_auto_roi = false;
+  bool user_set_grounded_aud = false;
+  bool user_disabled_ast = false;
+
   for (int i = 1; i < argc; ++i) {
     const std::string_view a(argv[i]);
     auto need = [&]() -> std::string_view {
@@ -373,6 +385,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.choice_prior_debias_gamma = d;
     } else if (a == "--contender-tournament") {
       opts.srv.contender_tournament = true;
+    } else if (a == "--no-contender-tournament") {
+      opts.srv.contender_tournament = false;
     } else if (a == "--zero-token-tourney") {
       const std::string lv = kps::serve::nano_mm::ascii_lower(need());
       if (!err.empty()) return false;
@@ -402,10 +416,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.contender_duel_beta = d;
     } else if (a == "--wide-fanout-cyclic") {
       opts.srv.wide_fanout_cyclic = true;
+    } else if (a == "--no-wide-fanout-cyclic") {
+      opts.srv.wide_fanout_cyclic = false;
     } else if (a == "--auto-clause-ledger") {
       opts.srv.auto_clause_ledger = true;
+    } else if (a == "--no-auto-clause-ledger") {
+      opts.srv.auto_clause_ledger = false;
     } else if (a == "--worked-example-diff") {
       opts.srv.worked_example_diff = true;
+    } else if (a == "--no-worked-example-diff") {
+      opts.srv.worked_example_diff = false;
     } else if (a == "--auto-factual-ledger") {
       const std::string lv = kps::serve::nano_mm::ascii_lower(need());
       if (!err.empty()) return false;
@@ -696,6 +716,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.biweave_audio_proj_path = std::string(need());
     } else if (a == "--ast-model") {
       opts.srv.ast_model_dir = std::string(need());
+      user_disabled_ast = false;
+    } else if (a == "--no-ast-model") {
+      opts.srv.ast_model_dir.clear();
+      user_disabled_ast = true;
     } else if (a == "--media-root") {
       opts.srv.media_root = std::string(need());
     } else if (a == "--vision-max-tokens") {
@@ -705,10 +729,22 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
     } else if (a == "--grounded-visual-facts") {
       opts.srv.grounded_visual_facts = true;
+      user_set_grounded_vis = true;
+    } else if (a == "--no-grounded-visual-facts") {
+      opts.srv.grounded_visual_facts = false;
+      user_set_grounded_vis = true;
     } else if (a == "--auto-roi-crop") {
       opts.srv.auto_roi_crop = true;
+      user_set_auto_roi = true;
+    } else if (a == "--no-auto-roi-crop") {
+      opts.srv.auto_roi_crop = false;
+      user_set_auto_roi = true;
     } else if (a == "--grounded-audio-facts") {
       opts.srv.grounded_audio_facts = true;
+      user_set_grounded_aud = true;
+    } else if (a == "--no-grounded-audio-facts") {
+      opts.srv.grounded_audio_facts = false;
+      user_set_grounded_aud = true;
     } else if (a == "--biweave-tts-url") {
       opts.srv.biweave_tts_url = std::string(need());
     } else if (a == "--biweave-tts-backend") {
@@ -750,6 +786,31 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   if (!opts.srv.biweave_audio_trunk_path.empty() != !opts.srv.biweave_audio_proj_path.empty()) {
     err = "--biweave-audio-trunk and --biweave-audio-proj must be provided together";
     return false;
+  }
+  if (!opts.srv.biweave_vision_trunk_path.empty()) {
+    if (!user_set_grounded_vis) opts.srv.grounded_visual_facts = true;
+    if (!user_set_auto_roi) opts.srv.auto_roi_crop = true;
+  }
+  if (!opts.srv.biweave_audio_trunk_path.empty()) {
+    if (!user_set_grounded_aud) opts.srv.grounded_audio_facts = true;
+    if (opts.srv.ast_model_dir.empty() && !user_disabled_ast) {
+      std::error_code ec;
+      const std::filesystem::path aud_dir =
+          std::filesystem::path(opts.srv.biweave_audio_trunk_path).parent_path();
+      const std::array<std::filesystem::path, 3> cands = {
+          aud_dir / "ced-tiny",
+          aud_dir.parent_path() / "ced-tiny",
+          aud_dir.parent_path().parent_path() / "ced-tiny",
+      };
+      for (const auto& c : cands) {
+        if (!c.empty() &&
+            std::filesystem::is_regular_file(c / "config.json", ec) && !ec &&
+            std::filesystem::is_regular_file(c / "model.safetensors", ec) && !ec) {
+          opts.srv.ast_model_dir = c.string();
+          break;
+        }
+      }
+    }
   }
   if (!opts.srv.biweave_tts_url.empty()) {
     kps::keel::biweave_tts::ParsedLoopbackUrl parsed_tts{};

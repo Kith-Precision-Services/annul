@@ -2350,10 +2350,15 @@ class Dory2MmServer {
 
     if (!bundle_dir.empty()) {
       const fs::path cp = bundle_dir / "config.json";
-      const fs::file_status st = fs::symlink_status(cp, ec);
-      if (!ec && st.type() == fs::file_type::regular) {
+      if (fs::is_regular_file(cp, ec) && !ec) {
         std::string raw;
-        if (nano_mm::read_regular_file_no_symlink(cp, raw, err, bundle_dir)) {
+        std::ifstream ifs(cp, std::ios::binary);
+        if (ifs) {
+          std::ostringstream oss;
+          oss << ifs.rdbuf();
+          raw = oss.str();
+        }
+        if (!raw.empty()) {
           kps::keel::gemma4::JsonValue jv;
           std::string perr;
           if (kps::keel::gemma4::parse_json(raw, jv, perr) && jv.as_object()) {
