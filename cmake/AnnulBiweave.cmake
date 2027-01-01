@@ -272,21 +272,30 @@ if(ANNUL_BUILD_TESTS
   add_test(NAME annul_biweave_house_wiring_test COMMAND annul_biweave_house_wiring_test)
 endif()
 
+# Shared BLAS / threading link helper for Biweave Q8/FITQ2 packers & tests
+function(_annul_biweave_link_blas target_name)
+  target_link_libraries(${target_name} PRIVATE Threads::Threads)
+  if(APPLE)
+    find_library(ANNUL_BIWEAVE_ACCELERATE Accelerate QUIET)
+    if(ANNUL_BIWEAVE_ACCELERATE)
+      target_compile_definitions(${target_name} PRIVATE ANNUL_HAS_ACCELERATE=1)
+      target_link_libraries(${target_name} PRIVATE "${ANNUL_BIWEAVE_ACCELERATE}")
+    endif()
+  else()
+    find_package(OpenMP QUIET)
+    if(OpenMP_CXX_FOUND)
+      target_link_libraries(${target_name} PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+  endif()
+endfunction()
+
 if(NOT TARGET annul_biweave_tts_fitq2_pack
    AND EXISTS "${ANNUL_REPO_ROOT}/tools/biweave_tts_fitq2_pack.cpp")
   add_executable(annul_biweave_tts_fitq2_pack
     "${ANNUL_REPO_ROOT}/tools/biweave_tts_fitq2_pack.cpp")
   target_include_directories(annul_biweave_tts_fitq2_pack
     PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
-  target_link_libraries(annul_biweave_tts_fitq2_pack
-    PRIVATE Threads::Threads)
-  if(APPLE)
-    find_library(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK Accelerate QUIET)
-    if(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK)
-      target_compile_definitions(annul_biweave_tts_fitq2_pack PRIVATE ANNUL_HAS_ACCELERATE=1)
-      target_link_libraries(annul_biweave_tts_fitq2_pack PRIVATE "${ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK}")
-    endif()
-  endif()
+  _annul_biweave_link_blas(annul_biweave_tts_fitq2_pack)
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_biweave_tts_fitq2_pack)
   endif()
@@ -299,15 +308,7 @@ if(ANNUL_BUILD_TESTS
     "${ANNUL_REPO_ROOT}/keel/tests/biweave_tts_pack_test.cpp")
   target_include_directories(annul_biweave_tts_pack_test
     PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
-  target_link_libraries(annul_biweave_tts_pack_test
-    PRIVATE Threads::Threads)
-  if(APPLE)
-    find_library(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK Accelerate QUIET)
-    if(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK)
-      target_compile_definitions(annul_biweave_tts_pack_test PRIVATE ANNUL_HAS_ACCELERATE=1)
-      target_link_libraries(annul_biweave_tts_pack_test PRIVATE "${ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK}")
-    endif()
-  endif()
+  _annul_biweave_link_blas(annul_biweave_tts_pack_test)
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_biweave_tts_pack_test)
   endif()
@@ -315,4 +316,33 @@ if(ANNUL_BUILD_TESTS
     target_compile_options(annul_biweave_tts_pack_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME annul_biweave_tts_pack_test COMMAND annul_biweave_tts_pack_test)
+endif()
+
+if(NOT TARGET annul_biweave_fitq2_pack
+   AND EXISTS "${ANNUL_REPO_ROOT}/tools/biweave_fitq2_pack.cpp")
+  add_executable(annul_biweave_fitq2_pack
+    "${ANNUL_REPO_ROOT}/tools/biweave_fitq2_pack.cpp")
+  target_include_directories(annul_biweave_fitq2_pack
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  _annul_biweave_link_blas(annul_biweave_fitq2_pack)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_fitq2_pack)
+  endif()
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_fitq2_pack_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_fitq2_pack_test.cpp")
+  add_executable(annul_biweave_fitq2_pack_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_fitq2_pack_test.cpp")
+  target_include_directories(annul_biweave_fitq2_pack_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  _annul_biweave_link_blas(annul_biweave_fitq2_pack_test)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_fitq2_pack_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_fitq2_pack_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_fitq2_pack_test COMMAND annul_biweave_fitq2_pack_test)
 endif()
