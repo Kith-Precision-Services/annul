@@ -16,7 +16,10 @@
 
 #pragma once
 
+#include "kps/keel/biweave_gpu_engine.hpp"
 #include "kps/keel/biweave_qwen4_vision_engine.hpp"
+
+#include <memory>
 
 #include <algorithm>
 #include <array>
@@ -168,13 +171,25 @@ class BiweaveVisionPipeline {
   [[nodiscard]] size_t projector_bytes() const noexcept { return biweave_vision::projector_bytes(proj_); }
   [[nodiscard]] const BiweaveQwen4VisionConfig& config() const noexcept { return trunk_.cfg; }
   [[nodiscard]] const BiweaveVisionProjector& projector() const noexcept { return proj_; }
+  [[nodiscard]] bool gpu_active() const noexcept {
+    return gpu_state_ != nullptr && gpu_state_->trunk.gpu_active() && gpu_state_->proj.gpu_active();
+  }
+  [[nodiscard]] const char* active_backend_name() const noexcept {
+    return gpu_active() ? gpu_state_->trunk.active_backend_name() : "cpu";
+  }
 
   bool load(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       const BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = []() {
+        biweave_gpu::BiweaveGpuOptions o{};
+        o.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+        o.require_gpu = false;
+        return o;
+      }()) {
     BiweaveQwen4HostTrunk next_trunk;
     if (!load_biweave_qwen4_trunk_host(trunk_path, next_trunk, err, cfg)) return false;
 
@@ -184,8 +199,34 @@ class BiweaveVisionPipeline {
       return false;
     }
 
+    std::shared_ptr<GpuState> next_gpu;
+    if (gpu_opts.backend != biweave_gpu::BiweaveGpuBackend::Cpu &&
+        (biweave_gpu::has_compiled_biweave_gpu_backend() || gpu_opts.require_gpu)) {
+      auto cand = std::make_shared<GpuState>();
+      std::string g_err;
+      const bool apply_rms = true;
+      std::span<const float> gamma_sp =
+          (next_proj.norm_mode == BiweaveAdapterNormMode::LearnedGammaRmsNorm)
+              ? std::span<const float>(next_proj.norm_gamma)
+              : std::span<const float>{};
+      if (cand->trunk.load(trunk_path, next_trunk.cfg, gpu_opts, g_err) &&
+          cand->trunk.gpu_active() &&
+          cand->proj.load_weights(next_proj.in_dim, next_proj.out_dim,
+                                  next_proj.fc1_w, next_proj.fc1_b,
+                                  next_proj.fc2_w, next_proj.fc2_b,
+                                  gamma_sp, apply_rms, next_proj.norm_eps,
+                                  gpu_opts, g_err) &&
+          cand->proj.gpu_active()) {
+        next_gpu = std::move(cand);
+      } else if (gpu_opts.require_gpu) {
+        err = "BiweaveVisionPipeline GPU attach failed closed: " + g_err;
+        return false;
+      }
+    }
+
     trunk_ = std::move(next_trunk);
     proj_ = std::move(next_proj);
+    gpu_state_ = std::move(next_gpu);
     max_image_tokens_ = std::clamp<int32_t>(max_image_tokens, 64, 4096);
     trunk_loaded_ = true;
     return true;
@@ -215,17 +256,94 @@ class BiweaveVisionPipeline {
 
     std::vector<float> merged_4608;
     std::vector<float> clip_proj;
+    const bool use_gpu = gpu_active();
     for (const auto& clip : clips) {
-      BiweaveQwen4CpuEngine::encode_trunk(trunk_, clip, merged_4608, num_threads);
-      proj_.forward(merged_4608, clip.num_merged_tokens, clip_proj, num_threads);
+      if (use_gpu) {
+        if (!gpu_state_->trunk.encode_clip(clip, merged_4608, err, num_threads) ||
+            !gpu_state_->proj.forward(merged_4608, clip.num_merged_tokens, clip_proj, err)) {
+          return false;
+        }
+      } else {
+        BiweaveQwen4CpuEngine::encode_trunk(trunk_, clip, merged_4608, num_threads);
+        proj_.forward(merged_4608, clip.num_merged_tokens, clip_proj, num_threads);
+      }
       out_embeds_f32.insert(out_embeds_f32.end(), clip_proj.begin(), clip_proj.end());
     }
     return true;
   }
 
+  // Zero-CPU full vision pipeline: raw RGB F32 -> GPU resize + patchify + Q8_0 ViT + GPU vision_proj.
+  bool encode_image_rgb(
+      const gemma4::ImageBuffer& img,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err,
+      int32_t max_tokens_override = 0,
+      int32_t num_threads = 0) const {
+    if (!loaded()) {
+      err = "BiweaveVisionPipeline: trunk + projector not loaded";
+      return false;
+    }
+    const int32_t cap_toks = (max_tokens_override > 0) ? max_tokens_override : max_image_tokens_;
+    const int64_t unit = static_cast<int64_t>(trunk_.cfg.spatial_unit_px());
+    const int64_t max_px = static_cast<int64_t>(cap_toks) * unit * unit;
+    if (gpu_active()) {
+      std::vector<float> merged_4608;
+      if (!gpu_state_->trunk.encode_image_rgb(img, merged_4608, out_num_tokens, err, max_px, num_threads)) {
+        return false;
+      }
+      return gpu_state_->proj.forward(merged_4608, out_num_tokens, out_embeds_f32, err);
+    }
+    const auto clip = preprocess_biweave_image(img, trunk_.cfg, max_px);
+    if (clip.num_merged_tokens <= 0) {
+      err = "BiweaveVisionPipeline: preprocess_biweave_image returned 0 merged tokens";
+      return false;
+    }
+    out_num_tokens = clip.num_merged_tokens;
+    std::span<const PreprocessedBiweaveClip> one(&clip, 1u);
+    return encode_clips(one, out_embeds_f32, err, num_threads);
+  }
+
+  // Zero-CPU full video pipeline: raw RGB F32 frames -> GPU resize + 3D patchify + Q8_0 ViT + GPU vision_proj.
+  bool encode_video_frames_rgb(
+      std::span<const gemma4::ImageBuffer> frames,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err,
+      int32_t max_tokens_per_pair_override = 0,
+      int32_t num_threads = 0) const {
+    if (!loaded()) {
+      err = "BiweaveVisionPipeline: trunk + projector not loaded";
+      return false;
+    }
+    const int32_t cap_toks = (max_tokens_per_pair_override > 0) ? max_tokens_per_pair_override : max_image_tokens_;
+    const int64_t unit = static_cast<int64_t>(trunk_.cfg.spatial_unit_px());
+    const int64_t max_px = static_cast<int64_t>(cap_toks) * unit * unit;
+    if (gpu_active()) {
+      std::vector<float> merged_4608;
+      if (!gpu_state_->trunk.encode_video_frames_rgb(frames, merged_4608, out_num_tokens, err, max_px, num_threads)) {
+        return false;
+      }
+      return gpu_state_->proj.forward(merged_4608, out_num_tokens, out_embeds_f32, err);
+    }
+    const auto clip = preprocess_biweave_video_frames(frames, trunk_.cfg, max_px);
+    if (clip.num_merged_tokens <= 0) {
+      err = "BiweaveVisionPipeline: preprocess_biweave_video_frames returned 0 merged tokens";
+      return false;
+    }
+    out_num_tokens = clip.num_merged_tokens;
+    std::span<const PreprocessedBiweaveClip> one(&clip, 1u);
+    return encode_clips(one, out_embeds_f32, err, num_threads);
+  }
+
  private:
+  struct GpuState {
+    biweave_gpu::BiweaveGpuVisionExtractor trunk{};
+    biweave_gpu::BiweaveGpuProjector proj{};
+  };
   BiweaveQwen4HostTrunk trunk_{};
   BiweaveVisionProjector proj_{};
+  std::shared_ptr<GpuState> gpu_state_{};
   int32_t max_image_tokens_ = 1024;
   bool trunk_loaded_ = false;
 };

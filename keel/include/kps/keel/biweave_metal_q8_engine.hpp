@@ -51,7 +51,9 @@ inline constexpr uint32_t kEpilogueResidualAdd = 8u;
 struct BiweaveMetalKernels {
   const cm::MetalKernelInfo* q8_gemm = nullptr;
   const cm::MetalKernelInfo* f32_gemm = nullptr;
+  const cm::MetalKernelInfo* bf16_gemm = nullptr;
   const cm::MetalKernelInfo* layernorm = nullptr;
+  const cm::MetalKernelInfo* rmsnorm_gamma = nullptr;
   const cm::MetalKernelInfo* bf16_linear = nullptr;
   const cm::MetalKernelInfo* add_pos_bilinear = nullptr;
   const cm::MetalKernelInfo* rope_2d = nullptr;
@@ -62,6 +64,11 @@ struct BiweaveMetalKernels {
   const cm::MetalKernelInfo* aut_add_pos = nullptr;
   const cm::MetalKernelInfo* ast_embed = nullptr;
   const cm::MetalKernelInfo* ast_pool = nullptr;
+  const cm::MetalKernelInfo* resize_h = nullptr;
+  const cm::MetalKernelInfo* resize_v_patchify = nullptr;
+  const cm::MetalKernelInfo* whisper_stft_mel = nullptr;
+  const cm::MetalKernelInfo* whisper_logmel_norm = nullptr;
+  const cm::MetalKernelInfo* pack_mel_chunks = nullptr;
 };
 
 class BiweaveMetalContext {
@@ -71,6 +78,7 @@ class BiweaveMetalContext {
   BiweaveMetalContext& operator=(const BiweaveMetalContext&) = delete;
 
   [[nodiscard]] bool init(std::string& err, const std::string& shader_dir_override = "") {
+    std::lock_guard<std::mutex> lk(init_mu_);
     if (ready_) return true;
     if (!dev_.init(0, err)) return false;
 
@@ -97,7 +105,9 @@ class BiweaveMetalContext {
     }
     if (!mod_.resolve("k_metal_bw_q8_gemm_wmma", k_.q8_gemm, err) ||
         !mod_.resolve("k_metal_bw_f32_gemm_wmma", k_.f32_gemm, err) ||
+        !mod_.resolve("k_metal_bw_bf16_gemm_wmma", k_.bf16_gemm, err) ||
         !mod_.resolve("k_metal_bw_layernorm_f32", k_.layernorm, err) ||
+        !mod_.resolve("k_metal_bw_rmsnorm_gamma_f32", k_.rmsnorm_gamma, err) ||
         !mod_.resolve("k_metal_bw_bf16_linear_f32", k_.bf16_linear, err) ||
         !mod_.resolve("k_metal_bw_add_pos_embed_bilinear_bf16", k_.add_pos_bilinear, err) ||
         !mod_.resolve("k_metal_bw_rope_2d_f32", k_.rope_2d, err) ||
@@ -107,7 +117,12 @@ class BiweaveMetalContext {
         !mod_.resolve("k_metal_bw_aut_unpad_f32", k_.aut_unpad, err) ||
         !mod_.resolve("k_metal_bw_aut_add_pos_f32", k_.aut_add_pos, err) ||
         !mod_.resolve("k_metal_bw_ast_embed_f32", k_.ast_embed, err) ||
-        !mod_.resolve("k_metal_bw_ast_pool_f32", k_.ast_pool, err)) {
+        !mod_.resolve("k_metal_bw_ast_pool_f32", k_.ast_pool, err) ||
+        !mod_.resolve("k_metal_bw_resize_bicubic_h_f32", k_.resize_h, err) ||
+        !mod_.resolve("k_metal_bw_resize_v_patchify", k_.resize_v_patchify, err) ||
+        !mod_.resolve("k_metal_bw_whisper_stft_mel_f32", k_.whisper_stft_mel, err) ||
+        !mod_.resolve("k_metal_bw_whisper_logmel_norm_f32", k_.whisper_logmel_norm, err) ||
+        !mod_.resolve("k_metal_bw_pack_mel_chunks_f32", k_.pack_mel_chunks, err)) {
       return false;
     }
     ready_ = true;
@@ -155,11 +170,18 @@ class BiweaveMetalContext {
     return {};
   }
 
+  std::mutex init_mu_{};
   cm::MetalDevice dev_{};
   cm::MetalModule mod_{};
   BiweaveMetalKernels k_{};
   bool ready_ = false;
 };
+
+// Process-wide shared Metal context so multiple Biweave pipelines share 1 MTLDevice + PSO library.
+inline BiweaveMetalContext& shared_biweave_metal_context() {
+  static BiweaveMetalContext ctx;
+  return ctx;
+}
 
 namespace detail {
 
@@ -430,7 +452,6 @@ class BiweaveQwen4MetalQ8Engine {
 
     const int32_t D = cfg_.hidden_size;
     uint8_t* s_host = scratch_slab_.host_bytes();
-    const uint64_t s_gpu = scratch_slab_.gpu_addr;
 
     if (clip.is_single_image_fast_path) {
       std::memcpy(s_host + sc_patches_off_, clip.patches_2d_f32.data(),
@@ -445,12 +466,56 @@ class BiweaveQwen4MetalQ8Engine {
     std::memcpy(s_host + sc_rope_sin_off_, sched.rope_sin.data(), sched.rope_sin.size() * sizeof(float));
     std::memcpy(s_host + sc_cu_off_, sched.cu_seqlens.data(), sched.cu_seqlens.size() * sizeof(int32_t));
 
-    const auto& k = ctx_->kernels();
     cm::MetalBurstBuilder burst(ctx_->device());
     if (!burst.begin(err)) return false;
 
-    // 1. Patch embed
-    if (clip.is_single_image_fast_path) {
+    if (!push_vit_trunk_dispatches(burst, S, clip.is_single_image_fast_path,
+                                   static_cast<int32_t>(sched.cu_seqlens.size()) - 1, err)) {
+      return false;
+    }
+    if (!burst.submit_and_wait(err)) return false;
+
+    const size_t n_out = static_cast<size_t>(S) * static_cast<size_t>(D);
+    out_merged_4608.resize(n_out);
+    std::memcpy(out_merged_4608.data(), s_host + sc_out_off_, n_out * sizeof(float));
+    return true;
+  }
+
+  // Zero-CPU Image Preprocess + ViT Trunk: raw RGB F32 -> GPU bicubic resize + patchify + Q8_0 ViT.
+  [[nodiscard]] bool encode_image_rgb_gpu(
+      const gemma4::ImageBuffer& img,
+      std::vector<float>& out_merged_4608,
+      int32_t& out_num_soft_tokens,
+      std::string& err,
+      int64_t max_pixels_override = 0) {
+    std::span<const gemma4::ImageBuffer> one(&img, 1u);
+    return encode_frames_rgb_gpu_impl(one, /*single_image=*/true, out_merged_4608,
+                                      out_num_soft_tokens, err, max_pixels_override);
+  }
+
+  // Zero-CPU Video Preprocess + ViT Trunk: raw RGB F32 frames -> GPU bicubic resize + 3D patchify + Q8_0 ViT.
+  [[nodiscard]] bool encode_video_frames_rgb_gpu(
+      std::span<const gemma4::ImageBuffer> frames,
+      std::vector<float>& out_merged_4608,
+      int32_t& out_num_soft_tokens,
+      std::string& err,
+      int64_t max_pixels_per_frame_override = 0) {
+    const bool single_img = (frames.size() == 1u);
+    return encode_frames_rgb_gpu_impl(frames, single_img, out_merged_4608,
+                                      out_num_soft_tokens, err, max_pixels_per_frame_override);
+  }
+
+ private:
+  [[nodiscard]] bool push_vit_trunk_dispatches(
+      cm::MetalBurstBuilder& burst,
+      int32_t S,
+      bool single_image_fast_path,
+      int32_t num_segs,
+      std::string& err) {
+    const auto& k = ctx_->kernels();
+    const int32_t D = cfg_.hidden_size;
+    const uint64_t s_gpu = scratch_slab_.gpu_addr;
+    if (single_image_fast_path) {
       if (!burst.push_args(*k.f32_gemm, detail::ceil_div(D, 64), detail::ceil_div(S, 32), 1u,
                            128u, 1u, 1u, true, err,
                            s_gpu + sc_patches_off_, patch_embed_2d_va_, patch_embed_b_va_,
@@ -458,23 +523,19 @@ class BiweaveQwen4MetalQ8Engine {
         return false;
       }
     } else {
-      if (!burst.push_args(*k.bf16_linear, detail::ceil_div(D, 4), static_cast<uint32_t>(S), 1u,
+      if (!burst.push_args(*k.bf16_gemm, detail::ceil_div(D, 64), detail::ceil_div(S, 32), 1u,
                            128u, 1u, 1u, true, err,
                            s_gpu + sc_patches_off_, patch_embed_3d_va_, patch_embed_b_va_,
-                           s_gpu + sc_hidden_off_, S, D, cfg_.patch_dim_3d())) {
+                           s_gpu + sc_hidden_off_, S, D, cfg_.patch_dim_3d(), kEpilogueBias)) {
         return false;
       }
     }
-
-    // 2. Bilinear pos_embed add
     if (!burst.push_args(*k.add_pos_bilinear, detail::ceil_div(D, 256), static_cast<uint32_t>(S), 1u,
                          256u, 1u, 1u, true, err,
                          s_gpu + sc_hidden_off_, pos_embed_va_,
                          s_gpu + sc_pos_idx_off_, s_gpu + sc_pos_w_off_, S, D)) {
       return false;
     }
-
-    // 3. 27 Pre-LN Q8_0 Transformer layers
     detail::MetalTransformerRunArgs ta{};
     ta.hidden_va = s_gpu + sc_hidden_off_;
     ta.norm_va = s_gpu + sc_norm_off_;
@@ -492,35 +553,163 @@ class BiweaveQwen4MetalQ8Engine {
     ta.F_active = (cfg_.intermediate_size < f_pad_) ? cfg_.intermediate_size : 0;
     ta.H = cfg_.num_heads;
     ta.HD = cfg_.head_dim;
-    ta.num_segs = static_cast<int32_t>(sched.cu_seqlens.size()) - 1;
+    ta.num_segs = num_segs;
     ta.ln_eps = cfg_.layer_norm_eps;
     ta.gelu_flag = kEpilogueGeluTanh;
     ta.use_rope = true;
     if (!detail::push_q8_transformer_layers(burst, k, layers_, ta, err)) return false;
+    return burst.push_args(*k.layernorm, static_cast<uint32_t>(S), 1u, 1u, 256u, 1u, 1u, true, err,
+                           s_gpu + sc_hidden_off_, merger_norm_w_va_, merger_norm_b_va_,
+                           s_gpu + sc_out_off_, S, D, cfg_.layer_norm_eps);
+  }
 
-    // 4. Final merger.norm -> sc_out_off_
-    if (!burst.push_args(*k.layernorm, static_cast<uint32_t>(S), 1u, 1u, 256u, 1u, 1u, true, err,
-                         s_gpu + sc_hidden_off_, merger_norm_w_va_, merger_norm_b_va_,
-                         s_gpu + sc_out_off_, S, D, cfg_.layer_norm_eps)) {
+  [[nodiscard]] bool encode_frames_rgb_gpu_impl(
+      std::span<const gemma4::ImageBuffer> frames,
+      bool single_image,
+      std::vector<float>& out_merged_4608,
+      int32_t& out_num_soft_tokens,
+      std::string& err,
+      int64_t max_pixels_override) {
+    std::lock_guard<std::mutex> lk(encode_mu_);
+    if (!loaded_ || ctx_ == nullptr) {
+      err = "BiweaveQwen4MetalQ8Engine: engine is not loaded";
+      return false;
+    }
+    if (frames.empty()) {
+      err = "BiweaveQwen4MetalQ8Engine: empty frame list";
+      return false;
+    }
+    const uint32_t src_w = frames[0].width;
+    const uint32_t src_h = frames[0].height;
+    if (src_w == 0u || src_h == 0u) {
+      err = "BiweaveQwen4MetalQ8Engine: invalid 0x0 image";
+      return false;
+    }
+    for (const auto& f : frames) {
+      if (f.width != src_w || f.height != src_h ||
+          f.rgb_f32.size() != static_cast<size_t>(src_w) * src_h * 3u) {
+        err = "BiweaveQwen4MetalQ8Engine: mismatched or malformed RGB frame buffer";
+        return false;
+      }
+    }
+
+    const int64_t min_px = single_image ? cfg_.image_min_pixels : cfg_.video_min_pixels;
+    const int64_t default_max_px =
+        single_image
+            ? cfg_.image_max_pixels
+            : std::max<int64_t>(min_px, cfg_.video_max_pixels /
+                                            std::max<int32_t>(1, static_cast<int32_t>(frames.size())));
+    const int64_t max_px = (max_pixels_override > 0) ? max_pixels_override : default_max_px;
+    const auto [target_h, target_w] =
+        biweave_vision::smart_resize_qwen4(static_cast<int32_t>(src_h), static_cast<int32_t>(src_w),
+                                           cfg_.spatial_unit_px(), min_px, max_px);
+
+    const int32_t grid_t = single_image ? 1 : static_cast<int32_t>((frames.size() + 1u) / 2u);
+    const int32_t grid_h = target_h / cfg_.patch_size;
+    const int32_t grid_w = target_w / cfg_.patch_size;
+    const int32_t S = grid_t * grid_h * grid_w;
+    out_num_soft_tokens = S / cfg_.merge_area();
+
+    const auto sched = biweave_vision::build_biweave_vision_schedule(grid_t, grid_h, grid_w, cfg_);
+    const size_t n_frames_upload = single_image ? 1u : frames.size();
+    const size_t raw_rgb_floats = n_frames_upload * static_cast<size_t>(src_w) * src_h * 3u;
+    const size_t tmp_rgb_floats = (single_image ? 1u : 2u) * static_cast<size_t>(src_h) *
+                                  static_cast<size_t>(target_w) * 3u;
+    if (!ensure_scratch(S, static_cast<int32_t>(sched.cu_seqlens.size()), err,
+                        raw_rgb_floats, tmp_rgb_floats)) {
       return false;
     }
 
+    uint8_t* s_host = scratch_slab_.host_bytes();
+    const uint64_t s_gpu = scratch_slab_.gpu_addr;
+    const size_t one_src_bytes = static_cast<size_t>(src_w) * src_h * 3u * sizeof(float);
+    for (size_t fi = 0u; fi < n_frames_upload; ++fi) {
+      std::memcpy(s_host + sc_raw_rgb_off_ + fi * one_src_bytes,
+                  frames[fi].rgb_f32.data(), one_src_bytes);
+    }
+    std::memcpy(s_host + sc_pos_idx_off_, sched.pos_idx.data(), sched.pos_idx.size() * sizeof(int32_t));
+    std::memcpy(s_host + sc_pos_w_off_, sched.pos_w.data(), sched.pos_w.size() * sizeof(float));
+    std::memcpy(s_host + sc_rope_cos_off_, sched.rope_cos.data(), sched.rope_cos.size() * sizeof(float));
+    std::memcpy(s_host + sc_rope_sin_off_, sched.rope_sin.data(), sched.rope_sin.size() * sizeof(float));
+    std::memcpy(s_host + sc_cu_off_, sched.cu_seqlens.data(), sched.cu_seqlens.size() * sizeof(int32_t));
+
+    const auto& k = ctx_->kernels();
+    cm::MetalBurstBuilder burst(ctx_->device());
+    if (!burst.begin(err)) return false;
+
+    const uint32_t gx_h = detail::ceil_div(target_w, 16);
+    const uint32_t gy_h = detail::ceil_div(static_cast<int32_t>(src_h), 16);
+    const uint32_t gx_v = detail::ceil_div(target_w, 16);
+    const uint32_t gy_v = detail::ceil_div(target_h, 16);
+    const size_t one_tmp_bytes = static_cast<size_t>(src_h) * static_cast<size_t>(target_w) * 3u * sizeof(float);
+    const float inv_s0 = 1.0f / cfg_.image_std[0];
+    const float inv_s1 = 1.0f / cfg_.image_std[1];
+    const float inv_s2 = 1.0f / cfg_.image_std[2];
+
+    for (int32_t t = 0; t < grid_t; ++t) {
+      const size_t f0_idx = single_image ? 0u : static_cast<size_t>(t * 2);
+      const size_t f1_idx = single_image ? 0u : std::min<size_t>(f0_idx + 1u, frames.size() - 1u);
+      const uint64_t src0_va = s_gpu + sc_raw_rgb_off_ + f0_idx * one_src_bytes;
+      const uint64_t tmp0_va = s_gpu + sc_tmp_rgb_off_;
+      if (!burst.push_args(*k.resize_h, gx_h, gy_h, 1u, 16u, 16u, 1u, true, err,
+                           src0_va, tmp0_va, static_cast<int32_t>(src_w),
+                           static_cast<int32_t>(src_h), target_w, int32_t{1})) {
+        return false;
+      }
+      uint64_t tmp1_va = 0ull;
+      if (!single_image) {
+        if (f1_idx != f0_idx) {
+          const uint64_t src1_va = s_gpu + sc_raw_rgb_off_ + f1_idx * one_src_bytes;
+          tmp1_va = s_gpu + sc_tmp_rgb_off_ + one_tmp_bytes;
+          if (!burst.push_args(*k.resize_h, gx_h, gy_h, 1u, 16u, 16u, 1u, true, err,
+                               src1_va, tmp1_va, static_cast<int32_t>(src_w),
+                               static_cast<int32_t>(src_h), target_w, int32_t{1})) {
+            return false;
+          }
+        } else {
+          tmp1_va = tmp0_va;
+        }
+      }
+      const uint64_t out2d_va = single_image ? (s_gpu + sc_patches_off_) : 0ull;
+      const uint64_t out3d_va = single_image ? 0ull : (s_gpu + sc_patches_off_);
+      if (!burst.push_args(*k.resize_v_patchify, gx_v, gy_v, 1u, 16u, 16u, 1u, true, err,
+                           tmp0_va, tmp1_va, out2d_va, out3d_va, uint64_t{0ull},
+                           static_cast<int32_t>(src_h), target_w, target_h, t,
+                           cfg_.patch_size, cfg_.spatial_merge_size, int32_t{1},
+                           cfg_.image_mean[0], cfg_.image_mean[1], cfg_.image_mean[2],
+                           inv_s0, inv_s1, inv_s2)) {
+        return false;
+      }
+    }
+
+    if (!push_vit_trunk_dispatches(burst, S, single_image,
+                                   static_cast<int32_t>(sched.cu_seqlens.size()) - 1, err)) {
+      return false;
+    }
     if (!burst.submit_and_wait(err)) return false;
 
-    const size_t n_out = static_cast<size_t>(S) * static_cast<size_t>(D);
+    const size_t n_out = static_cast<size_t>(S) * static_cast<size_t>(cfg_.hidden_size);
     out_merged_4608.resize(n_out);
     std::memcpy(out_merged_4608.data(), s_host + sc_out_off_, n_out * sizeof(float));
     return true;
   }
 
- private:
-  [[nodiscard]] bool ensure_scratch(int32_t S, int32_t cu_len, std::string& err) {
-    if (S <= scratch_cap_patches_ && cu_len <= scratch_cap_cu_ && scratch_slab_.valid()) {
+  [[nodiscard]] bool ensure_scratch(
+      int32_t S,
+      int32_t cu_len,
+      std::string& err,
+      size_t raw_rgb_floats = 0u,
+      size_t tmp_rgb_floats = 0u) {
+    if (S <= scratch_cap_patches_ && cu_len <= scratch_cap_cu_ &&
+        raw_rgb_floats <= scratch_cap_raw_rgb_ && tmp_rgb_floats <= scratch_cap_tmp_rgb_ &&
+        scratch_slab_.valid()) {
       return true;
     }
     ctx_->device().free_shared(scratch_slab_);
-    const int32_t cap_s = std::max<int32_t>(S, 64);
-    const int32_t cap_cu = std::max<int32_t>(cu_len, 16);
+    const int32_t cap_s = std::max<int32_t>({S, scratch_cap_patches_, 64});
+    const int32_t cap_cu = std::max<int32_t>({cu_len, scratch_cap_cu_, 16});
+    const size_t cap_raw = std::max<size_t>({raw_rgb_floats, scratch_cap_raw_rgb_, 16u});
+    const size_t cap_tmp = std::max<size_t>({tmp_rgb_floats, scratch_cap_tmp_rgb_, 16u});
     const size_t D = static_cast<size_t>(cfg_.hidden_size);
     const size_t F = static_cast<size_t>(f_pad_);
 
@@ -530,6 +719,8 @@ class BiweaveQwen4MetalQ8Engine {
       cur = detail::align256(cur + bytes);
       return o;
     };
+    sc_raw_rgb_off_ = push(cap_raw * sizeof(float));
+    sc_tmp_rgb_off_ = push(cap_tmp * sizeof(float));
     sc_patches_off_ = push(static_cast<size_t>(cap_s) * static_cast<size_t>(cfg_.patch_dim_3d()) * sizeof(float));
     sc_hidden_off_ = push(static_cast<size_t>(cap_s) * D * sizeof(float));
     sc_norm_off_ = push(static_cast<size_t>(cap_s) * D * sizeof(float));
@@ -548,6 +739,8 @@ class BiweaveQwen4MetalQ8Engine {
     if (!ctx_->device().alloc_shared(cur, scratch_slab_, err)) return false;
     scratch_cap_patches_ = cap_s;
     scratch_cap_cu_ = cap_cu;
+    scratch_cap_raw_rgb_ = cap_raw;
+    scratch_cap_tmp_rgb_ = cap_tmp;
     return true;
   }
 
@@ -569,6 +762,9 @@ class BiweaveQwen4MetalQ8Engine {
   std::mutex encode_mu_{};
   int32_t scratch_cap_patches_ = 0;
   int32_t scratch_cap_cu_ = 0;
+  size_t scratch_cap_raw_rgb_ = 0u;
+  size_t scratch_cap_tmp_rgb_ = 0u;
+  size_t sc_raw_rgb_off_ = 0, sc_tmp_rgb_off_ = 0;
   size_t sc_patches_off_ = 0, sc_hidden_off_ = 0, sc_norm_off_ = 0;
   size_t sc_q_off_ = 0, sc_k_off_ = 0, sc_v_off_ = 0, sc_ctx_off_ = 0;
   size_t sc_ffn_off_ = 0, sc_out_off_ = 0;
@@ -631,6 +827,7 @@ class BiweaveQwen3AudioMetalQ8Engine {
       return false;
     }
 
+    const auto stft_tabs = biweave_audio::build_whisper_stft_tables_f32(cfg_);
     detail::UmaWeightSlabBuilder sb;
     sb.add_f32(host.conv1_w, &conv1_w_va_);
     sb.add_f32(host.conv1_b, &conv1_b_va_);
@@ -642,6 +839,9 @@ class BiweaveQwen3AudioMetalQ8Engine {
     sb.add_f32(host.ln_post_w, &ln_post_w_va_);
     sb.add_f32(host.ln_post_b, &ln_post_b_va_);
     sb.add_f32(host.pos_embed_table, &pos_table_va_);
+    sb.add_f32(stft_tabs.w_cos, &stft_w_cos_va_);
+    sb.add_f32(stft_tabs.w_sin, &stft_w_sin_va_);
+    sb.add_f32(stft_tabs.mel_filters, &stft_mel_filters_va_);
 
     layers_.resize(host.q8_layers.size());
     for (size_t l = 0u; l < host.q8_layers.size(); ++l) {
@@ -671,7 +871,44 @@ class BiweaveQwen3AudioMetalQ8Engine {
     return true;
   }
 
+  // Zero-CPU Audio Preprocess + AuT Trunk: 16 kHz PCM -> GPU STFT + Whisper-128 Mel + Q8_0 AuT.
+  [[nodiscard]] bool forward_pcm_16khz_gpu(
+      std::span<const float> pcm_16khz,
+      std::vector<float>& out_tokens_1024,
+      int32_t& out_num_tokens,
+      std::string& err) {
+    if (pcm_16khz.empty()) {
+      out_tokens_1024.clear();
+      out_num_tokens = 0;
+      return true;
+    }
+    const int32_t pad = cfg_.n_fft / 2;
+    const int32_t n_samples = static_cast<int32_t>(pcm_16khz.size());
+    const int32_t mel_frames =
+        std::max<int32_t>(1, (n_samples + 2 * pad - cfg_.n_fft) / cfg_.hop_length);
+    return forward_impl(pcm_16khz, std::span<const float>{}, mel_frames,
+                        out_tokens_1024, out_num_tokens, err);
+  }
+
   [[nodiscard]] bool forward(
+      std::span<const float> log_mel_128_by_t,
+      int32_t mel_frames,
+      std::vector<float>& out_tokens_1024,
+      int32_t& out_num_tokens,
+      std::string& err) {
+    if (mel_frames <= 0 ||
+        log_mel_128_by_t.size() !=
+            static_cast<size_t>(cfg_.num_mel_bins) * static_cast<size_t>(mel_frames)) {
+      err = "BiweaveQwen3AudioMetalQ8Engine: invalid mel spectrogram dimensions";
+      return false;
+    }
+    return forward_impl(std::span<const float>{}, log_mel_128_by_t, mel_frames,
+                        out_tokens_1024, out_num_tokens, err);
+  }
+
+ private:
+  [[nodiscard]] bool forward_impl(
+      std::span<const float> pcm_16khz,
       std::span<const float> log_mel_128_by_t,
       int32_t mel_frames,
       std::vector<float>& out_tokens_1024,
@@ -682,13 +919,7 @@ class BiweaveQwen3AudioMetalQ8Engine {
       err = "BiweaveQwen3AudioMetalQ8Engine: engine is not loaded";
       return false;
     }
-    if (mel_frames <= 0 ||
-        log_mel_128_by_t.size() !=
-            static_cast<size_t>(cfg_.num_mel_bins) * static_cast<size_t>(mel_frames)) {
-      err = "BiweaveQwen3AudioMetalQ8Engine: invalid mel spectrogram dimensions";
-      return false;
-    }
-
+    const bool gpu_mel = !pcm_16khz.empty();
     const auto plan = biweave_audio::build_biweave_audio_chunk_plan(mel_frames, cfg_);
     const int32_t B = plan.num_chunks;
     const int32_t F0 = cfg_.num_mel_bins;
@@ -705,13 +936,17 @@ class BiweaveQwen3AudioMetalQ8Engine {
     const int32_t D = cfg_.d_model;
     const int32_t FFN = cfg_.encoder_ffn_dim;
 
-    // Plan single dynamic scratch layout for this clip.
     size_t cur = 0u;
     auto push = [&](size_t bytes) -> size_t {
       const size_t o = cur;
       cur = detail::align256(cur + bytes);
       return o;
     };
+    const size_t pcm_off = push(std::max<size_t>(pcm_16khz.size(), 16u) * sizeof(float));
+    const size_t mel_off = push(static_cast<size_t>(F0) * static_cast<size_t>(mel_frames) * sizeof(float));
+    const size_t fmax_off = push(static_cast<size_t>(mel_frames) * sizeof(float));
+    const size_t cstarts_off = push(static_cast<size_t>(B) * sizeof(int32_t));
+    const size_t clens_off = push(static_cast<size_t>(B) * sizeof(int32_t));
     const size_t x0_off = push(static_cast<size_t>(B) * F0 * T0 * sizeof(float));
     const size_t col_max_elems = std::max<size_t>({
         static_cast<size_t>(B) * F1 * T1 * 9u,
@@ -742,20 +977,19 @@ class BiweaveQwen3AudioMetalQ8Engine {
 
     uint8_t* s_host = scratch_slab_.host_bytes();
     const uint64_t s_gpu = scratch_slab_.gpu_addr;
+    if (gpu_mel) {
+      std::memcpy(s_host + pcm_off, pcm_16khz.data(), pcm_16khz.size() * sizeof(float));
+    } else {
+      std::memcpy(s_host + mel_off, log_mel_128_by_t.data(), log_mel_128_by_t.size() * sizeof(float));
+    }
 
-    // Pack mel chunks into [B, 1, F0, T0] zero-padded.
-    float* x0_ptr = reinterpret_cast<float*>(s_host + x0_off);
-    std::memset(x0_ptr, 0, static_cast<size_t>(B) * F0 * T0 * sizeof(float));
+    int32_t* cstarts = reinterpret_cast<int32_t*>(s_host + cstarts_off);
+    int32_t* clens = reinterpret_cast<int32_t*>(s_host + clens_off);
     int32_t cursor = 0;
     for (int32_t b = 0; b < B; ++b) {
-      const int32_t clen = plan.chunk_mel_lens[static_cast<size_t>(b)];
-      float* xb = x0_ptr + static_cast<size_t>(b) * F0 * T0;
-      for (int32_t f = 0; f < F0; ++f) {
-        std::memcpy(xb + static_cast<size_t>(f) * T0,
-                    log_mel_128_by_t.data() + static_cast<size_t>(f) * mel_frames + cursor,
-                    static_cast<size_t>(clen) * sizeof(float));
-      }
-      cursor += clen;
+      cstarts[b] = cursor;
+      clens[b] = plan.chunk_mel_lens[static_cast<size_t>(b)];
+      cursor += clens[b];
     }
 
     int32_t* tok_chunk = reinterpret_cast<int32_t*>(s_host + tok_chunk_off);
@@ -778,6 +1012,25 @@ class BiweaveQwen3AudioMetalQ8Engine {
     const auto& k = ctx_->kernels();
     cm::MetalBurstBuilder burst(ctx_->device());
     if (!burst.begin(err)) return false;
+
+    if (gpu_mel) {
+      const int32_t n_samples = static_cast<int32_t>(pcm_16khz.size());
+      if (!burst.push_args(*k.whisper_stft_mel, static_cast<uint32_t>(mel_frames), 1u, 1u,
+                           256u, 1u, 1u, true, err,
+                           s_gpu + pcm_off, stft_w_cos_va_, stft_w_sin_va_, stft_mel_filters_va_,
+                           s_gpu + mel_off, s_gpu + fmax_off, n_samples, mel_frames, F0) ||
+          !burst.push_args(*k.whisper_logmel_norm, detail::ceil_div(F0 * mel_frames, 256), 1u, 1u,
+                           256u, 1u, 1u, true, err,
+                           s_gpu + mel_off, s_gpu + fmax_off, mel_frames, F0)) {
+        return false;
+      }
+    }
+    if (!burst.push_args(*k.pack_mel_chunks, detail::ceil_div(T0, 64), static_cast<uint32_t>(F0),
+                         static_cast<uint32_t>(B), 64u, 1u, 1u, true, err,
+                         s_gpu + mel_off, s_gpu + cstarts_off, s_gpu + clens_off,
+                         s_gpu + x0_off, B, F0, T0, mel_frames)) {
+      return false;
+    }
 
     auto push_conv2d = [&](uint64_t src_va, uint64_t w_va, uint64_t b_va,
                            uint64_t dst_nhwc_va, uint64_t dst_nchw_va,
@@ -875,12 +1128,12 @@ class BiweaveQwen3AudioMetalQ8Engine {
     return true;
   }
 
- private:
   BiweaveMetalContext* ctx_ = nullptr;
   biweave_audio::BiweaveQwen3AudioConfig cfg_{};
   bool loaded_ = false;
 
   cm::MetalUmaAlloc weight_slab_{};
+  uint64_t stft_w_cos_va_ = 0, stft_w_sin_va_ = 0, stft_mel_filters_va_ = 0;
   uint64_t conv1_w_va_ = 0, conv1_b_va_ = 0;
   uint64_t conv2_w_va_ = 0, conv2_b_va_ = 0;
   uint64_t conv3_w_va_ = 0, conv3_b_va_ = 0;
@@ -1191,6 +1444,208 @@ class BiweaveAstMetalQ8Engine {
   size_t sc_q_off_ = 0, sc_k_off_ = 0, sc_v_off_ = 0, sc_ctx_off_ = 0;
   size_t sc_ffn_off_ = 0, sc_top2_off_ = 0, sc_pool_off_ = 0;
   size_t sc_clsin_off_ = 0, sc_logits_off_ = 0, sc_cu_off_ = 0;
+};
+
+// ============================================================================
+// 5. Native Apple Silicon Metal GPU Biweave Projector Engine (Vision & Audio)
+//    Executes fc1 (F32 or BF16 simdgroup_matrix + gelu_exact_erf) -> fc2 ->
+//    WeightlessRmsNorm / LearnedGammaRmsNorm (FP32 vector gamma) 100% on GPU.
+// ============================================================================
+
+class BiweaveProjectorMetalEngine {
+ public:
+  BiweaveProjectorMetalEngine() = default;
+  ~BiweaveProjectorMetalEngine() { unload(); }
+
+  BiweaveProjectorMetalEngine(const BiweaveProjectorMetalEngine&) = delete;
+  BiweaveProjectorMetalEngine& operator=(const BiweaveProjectorMetalEngine&) = delete;
+
+  [[nodiscard]] bool loaded() const noexcept { return loaded_; }
+  [[nodiscard]] int32_t in_dim() const noexcept { return in_dim_; }
+  [[nodiscard]] int32_t out_dim() const noexcept { return out_dim_; }
+  [[nodiscard]] bool use_bf16_weights() const noexcept { return use_bf16_; }
+  [[nodiscard]] bool has_learned_gamma() const noexcept { return has_gamma_; }
+
+  void unload() noexcept {
+    if (ctx_ != nullptr) {
+      ctx_->device().free_shared(weight_slab_);
+      ctx_->device().free_shared(scratch_slab_);
+    }
+    scratch_cap_tokens_ = 0;
+    loaded_ = false;
+    ctx_ = nullptr;
+  }
+
+  [[nodiscard]] bool load_weights(
+      BiweaveMetalContext& ctx,
+      int32_t in_dim,
+      int32_t out_dim,
+      std::span<const float> fc1_w_f32,
+      std::span<const float> fc1_b_f32,
+      std::span<const float> fc2_w_f32,
+      std::span<const float> fc2_b_f32,
+      std::span<const float> norm_gamma_f32,
+      bool apply_rms_norm,
+      float norm_eps,
+      bool store_weights_bf16,
+      std::string& err) {
+    unload();
+    if (!ctx.ready()) {
+      err = "BiweaveProjectorMetalEngine: BiweaveMetalContext is not initialized";
+      return false;
+    }
+    if (in_dim <= 0 || out_dim <= 0 ||
+        fc1_w_f32.size() != static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim) ||
+        fc1_b_f32.size() != static_cast<size_t>(out_dim) ||
+        fc2_w_f32.size() != static_cast<size_t>(out_dim) * static_cast<size_t>(out_dim) ||
+        fc2_b_f32.size() != static_cast<size_t>(out_dim)) {
+      err = "BiweaveProjectorMetalEngine: invalid projector matrix dimensions";
+      return false;
+    }
+    if (!norm_gamma_f32.empty() && norm_gamma_f32.size() != static_cast<size_t>(out_dim)) {
+      err = "BiweaveProjectorMetalEngine: norm_gamma size mismatch";
+      return false;
+    }
+
+    std::vector<uint16_t> fc1_bf16;
+    std::vector<uint16_t> fc2_bf16;
+    detail::UmaWeightSlabBuilder sb;
+    if (store_weights_bf16) {
+      auto pack_bf16 = [](std::span<const float> src, std::vector<uint16_t>& dst) {
+        dst.resize(src.size());
+        for (size_t i = 0u; i < src.size(); ++i) {
+          uint32_t bits = 0u;
+          std::memcpy(&bits, &src[i], sizeof(uint32_t));
+          if ((bits & 0x7fffffffu) > 0x7f800000u) {
+            dst[i] = static_cast<uint16_t>((bits >> 16u) | 0x0040u);
+          } else {
+            const uint32_t rb = 0x7fffu + ((bits >> 16u) & 1u);
+            dst[i] = static_cast<uint16_t>((bits + rb) >> 16u);
+          }
+        }
+      };
+      pack_bf16(fc1_w_f32, fc1_bf16);
+      pack_bf16(fc2_w_f32, fc2_bf16);
+      sb.add_bytes(fc1_bf16.data(), fc1_bf16.size() * sizeof(uint16_t), &fc1_w_va_);
+      sb.add_bytes(fc2_bf16.data(), fc2_bf16.size() * sizeof(uint16_t), &fc2_w_va_);
+    } else {
+      sb.add_f32(fc1_w_f32, &fc1_w_va_);
+      sb.add_f32(fc2_w_f32, &fc2_w_va_);
+    }
+    sb.add_f32(fc1_b_f32, &fc1_b_va_);
+    sb.add_f32(fc2_b_f32, &fc2_b_va_);
+    has_gamma_ = !norm_gamma_f32.empty();
+    if (has_gamma_) {
+      sb.add_f32(norm_gamma_f32, &gamma_va_);
+    } else {
+      gamma_va_ = 0ull;
+    }
+    if (!sb.commit(ctx.device(), weight_slab_, err)) return false;
+
+    ctx_ = &ctx;
+    in_dim_ = in_dim;
+    out_dim_ = out_dim;
+    apply_rms_norm_ = apply_rms_norm;
+    norm_eps_ = norm_eps;
+    use_bf16_ = store_weights_bf16;
+    loaded_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool forward(
+      std::span<const float> x_in,
+      int32_t num_tokens,
+      std::vector<float>& out_embeds,
+      std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!loaded_ || ctx_ == nullptr) {
+      err = "BiweaveProjectorMetalEngine: not loaded";
+      return false;
+    }
+    if (num_tokens <= 0) {
+      out_embeds.clear();
+      return true;
+    }
+    if (x_in.size() != static_cast<size_t>(num_tokens) * static_cast<size_t>(in_dim_)) {
+      err = "BiweaveProjectorMetalEngine: input token shape mismatch";
+      return false;
+    }
+    if (!ensure_scratch(num_tokens, err)) return false;
+
+    uint8_t* s_host = scratch_slab_.host_bytes();
+    const uint64_t s_gpu = scratch_slab_.gpu_addr;
+    std::memcpy(s_host + sc_in_off_, x_in.data(), x_in.size() * sizeof(float));
+
+    const auto& k = ctx_->kernels();
+    cm::MetalBurstBuilder burst(ctx_->device());
+    if (!burst.begin(err)) return false;
+
+    const cm::MetalKernelInfo& gemm_k = use_bf16_ ? *k.bf16_gemm : *k.f32_gemm;
+    const uint32_t gx = detail::ceil_div(out_dim_, 64);
+    const uint32_t gy = detail::ceil_div(num_tokens, 32);
+    if (!burst.push_args(gemm_k, gx, gy, 1u, 128u, 1u, 1u, true, err,
+                         s_gpu + sc_in_off_, fc1_w_va_, fc1_b_va_,
+                         s_gpu + sc_mid_off_, num_tokens, out_dim_, in_dim_,
+                         kEpilogueBias | kEpilogueGeluErf) ||
+        !burst.push_args(gemm_k, gx, gy, 1u, 128u, 1u, 1u, true, err,
+                         s_gpu + sc_mid_off_, fc2_w_va_, fc2_b_va_,
+                         s_gpu + sc_out_off_, num_tokens, out_dim_, out_dim_,
+                         kEpilogueBias)) {
+      return false;
+    }
+    if (apply_rms_norm_) {
+      if (!burst.push_args(*k.rmsnorm_gamma, static_cast<uint32_t>(num_tokens), 1u, 1u,
+                           256u, 1u, 1u, true, err,
+                           s_gpu + sc_out_off_, has_gamma_ ? gamma_va_ : uint64_t{0ull},
+                           num_tokens, out_dim_, norm_eps_)) {
+        return false;
+      }
+    }
+    if (!burst.submit_and_wait(err)) return false;
+
+    const size_t n_out = static_cast<size_t>(num_tokens) * static_cast<size_t>(out_dim_);
+    out_embeds.resize(n_out);
+    std::memcpy(out_embeds.data(), s_host + sc_out_off_, n_out * sizeof(float));
+    return true;
+  }
+
+ private:
+  [[nodiscard]] bool ensure_scratch(int32_t n_tok, std::string& err) {
+    if (n_tok <= scratch_cap_tokens_ && scratch_slab_.valid()) return true;
+    ctx_->device().free_shared(scratch_slab_);
+    const int32_t cap = std::max<int32_t>(n_tok, 64);
+    size_t cur = 0u;
+    auto push = [&](size_t bytes) -> size_t {
+      const size_t o = cur;
+      cur = detail::align256(cur + bytes);
+      return o;
+    };
+    sc_in_off_ = push(static_cast<size_t>(cap) * static_cast<size_t>(in_dim_) * sizeof(float));
+    sc_mid_off_ = push(static_cast<size_t>(cap) * static_cast<size_t>(out_dim_) * sizeof(float));
+    sc_out_off_ = push(static_cast<size_t>(cap) * static_cast<size_t>(out_dim_) * sizeof(float));
+    if (!ctx_->device().alloc_shared(cur, scratch_slab_, err)) return false;
+    scratch_cap_tokens_ = cap;
+    return true;
+  }
+
+  BiweaveMetalContext* ctx_ = nullptr;
+  int32_t in_dim_ = 0;
+  int32_t out_dim_ = 0;
+  float norm_eps_ = 1e-5f;
+  bool apply_rms_norm_ = true;
+  bool has_gamma_ = false;
+  bool use_bf16_ = false;
+  bool loaded_ = false;
+
+  cm::MetalUmaAlloc weight_slab_{};
+  uint64_t fc1_w_va_ = 0, fc1_b_va_ = 0;
+  uint64_t fc2_w_va_ = 0, fc2_b_va_ = 0;
+  uint64_t gamma_va_ = 0;
+
+  cm::MetalUmaAlloc scratch_slab_{};
+  std::mutex mu_{};
+  int32_t scratch_cap_tokens_ = 0;
+  size_t sc_in_off_ = 0, sc_mid_off_ = 0, sc_out_off_ = 0;
 };
 
 }  // namespace kps::keel::biweave_metal

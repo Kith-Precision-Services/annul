@@ -663,6 +663,38 @@ class BiweaveModalityBank {
     return true;
   }
 
+  // Zero-CPU raw RGB image ingest: skips CPU PreprocessedBiweaveClip and runs resize+patchify+ViT+proj on GPU.
+  [[nodiscard]] bool encode_vision_rgb_cached(
+      const gemma4::ImageBuffer& img,
+      const std::array<uint8_t, 32>& content_sha,
+      std::string_view scope_id,
+      bool use_specialist,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err) const {
+    const bool specialist_active = use_specialist && vis_specialist_.loaded();
+    const auto& pipe = specialist_active ? vis_specialist_ : vis_primary_;
+    const auto slot_id = specialist_active
+                             ? ModalitySlotId::VisionSpecialistDocOcr
+                             : ModalitySlotId::VisionPrimaryQwen4Vit;
+    const auto& psha = specialist_active ? vis_specialist_proj_sha_ : vis_primary_proj_sha_;
+    const auto params_sha = make_scoped_params_sha(
+        slot_id, psha, static_cast<uint32_t>(pipe.max_image_tokens()),
+        static_cast<uint32_t>(pipe.config().text_hidden_size), scope_id);
+
+    uint32_t cached_toks = 0u;
+    if (embed_lru_.get(gemma4::MediaKind::Image, content_sha, params_sha, out_embeds_f32, cached_toks)) {
+      out_num_tokens = static_cast<int32_t>(cached_toks);
+      lru_hits_.fetch_add(1u, std::memory_order_relaxed);
+      return true;
+    }
+    lru_misses_.fetch_add(1u, std::memory_order_relaxed);
+    if (!pipe.encode_image_rgb(img, out_embeds_f32, out_num_tokens, err)) return false;
+    embed_lru_.put(gemma4::MediaKind::Image, content_sha, params_sha,
+                   static_cast<uint32_t>(out_num_tokens), out_embeds_f32);
+    return true;
+  }
+
   [[nodiscard]] bool encode_audio_chunk_cached(
       std::span<const float> pcm_16khz,
       const std::array<uint8_t, 32>& content_sha,

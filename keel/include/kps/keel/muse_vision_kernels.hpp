@@ -1198,4 +1198,678 @@ extern "C" __global__ void __launch_bounds__(256) k_biweave_q8_0_gemm_f32(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 13. Biweave BF16 <-> FP32 Vector Casts & Tiled FP32 GEMM (Conv2d + Projectors)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_biweave_bf16_to_f32(
+    const uint16_t* __restrict__ src_bf16,
+    float* __restrict__ dst_f32,
+    int32_t n) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (idx < n) dst_f32[idx] = dev_bf16_to_f32(src_bf16[idx]);
+}
+
+extern "C" __global__ void __launch_bounds__(256) k_biweave_f32_to_bf16(
+    const float* __restrict__ src_f32,
+    uint16_t* __restrict__ dst_bf16,
+    int32_t n) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (idx < n) dst_bf16[idx] = dev_f32_to_bf16_rn(src_f32[idx]);
+}
+
+// Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 256 (16x16 threads x 4x4).
+extern "C" __global__ void __launch_bounds__(256) k_biweave_f32_gemm_tiled(
+    const float* __restrict__ X_f32,      // [M, K]
+    const float* __restrict__ W_f32,      // [N, K]
+    const float* __restrict__ bias_f32,   // [N] or null
+    float* __restrict__ out_f32,          // [M, N]
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_residual,
+    int32_t act_gelu) {
+  if (M <= 0 || N <= 0 || K <= 0 || !X_f32 || !W_f32 || !out_f32) return;
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 64;
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  if (tile_n >= N || tile_m >= M) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t tx = tid & 15;
+  const int32_t ty = tid >> 4;
+  const int32_t load_row = tid >> 2;      // 0..63
+  const int32_t load_c = (tid & 3) << 2;  // 0, 4, 8, 12
+  const int32_t g_m = tile_m + load_row;
+  const int32_t g_n = tile_n + load_row;
+
+  __shared__ float sA[64][17];
+  __shared__ float sW[64][17];
+
+  float acc[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+  }
+
+  for (int32_t k0 = 0; k0 < K; k0 += 16) {
+    const int32_t kc = k0 + load_c;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      sA[load_row][load_c + e] =
+          (g_m < M && (kc + e) < K)
+              ? X_f32[static_cast<size_t>(g_m) * static_cast<size_t>(K) + static_cast<size_t>(kc + e)]
+              : 0.0f;
+      sW[load_row][load_c + e] =
+          (g_n < N && (kc + e) < K)
+              ? W_f32[static_cast<size_t>(g_n) * static_cast<size_t>(K) + static_cast<size_t>(kc + e)]
+              : 0.0f;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      float a_reg[4], w_reg[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) a_reg[i] = sA[ty + i * 16][k];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) w_reg[j] = sW[tx + j * 16][k];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a_reg[i], w_reg[j], acc[i][j]);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int32_t out_n = tile_n + tx + j * 16;
+    if (out_n >= N) continue;
+    const float bv = bias_f32 ? bias_f32[out_n] : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int32_t out_m = tile_m + ty + i * 16;
+      if (out_m < M) {
+        const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) + static_cast<size_t>(out_n);
+        float v = acc[i][j] + bv;
+        if (act_gelu == 1) v = vis_gelu_exact(v);
+        else if (act_gelu == 2) v = vis_gelu_tanh(v);
+        out_f32[idx] = add_residual ? (out_f32[idx] + v) : v;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Biweave Qwen3-ASR AuT GPU Kernels: FP32 LayerNorm, Conv2d Helpers & SDPA
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_biweave_layernorm_f32(
+    const float* __restrict__ in_f32,
+    const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b,
+    float* __restrict__ out_f32,
+    int32_t rows,
+    int32_t D,
+    float eps) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  if (r >= rows) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const float* xrow = in_f32 + static_cast<size_t>(r) * static_cast<size_t>(D);
+  float* yrow = out_f32 + static_cast<size_t>(r) * static_cast<size_t>(D);
+
+  __shared__ float s_red[8];
+  float lsum = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) lsum += xrow[c];
+  lsum = vis_wave_sum(lsum);
+  if (lane == 0) s_red[wave] = lsum;
+  __syncthreads();
+  if (wave == 0) {
+    const float tot = vis_wave_sum(lane < 8 ? s_red[lane] : 0.0f);
+    if (lane == 0) s_red[0] = tot / static_cast<float>(D);
+  }
+  __syncthreads();
+  const float mean = s_red[0];
+
+  float lvar = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float d = xrow[c] - mean;
+    lvar = fmaf(d, d, lvar);
+  }
+  lvar = vis_wave_sum(lvar);
+  if (lane == 0) s_red[wave] = lvar;
+  __syncthreads();
+  if (wave == 0) {
+    const float tot = vis_wave_sum(lane < 8 ? s_red[lane] : 0.0f);
+    if (lane == 0) s_red[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+  const float inv_std = s_red[0];
+
+  for (int32_t c = tid; c < D; c += 256) {
+    yrow[c] = (xrow[c] - mean) * inv_std * ln_w[c] + ln_b[c];
+  }
+}
+
+// Grid: (ceil(C_in * 9 / 128), B * H_out * W_out, 1), Block: 128.
+extern "C" __global__ void __launch_bounds__(128) k_biweave_im2col_k3_s2_p1_f32(
+    const float* __restrict__ src,
+    float* __restrict__ col,
+    int32_t B,
+    int32_t C_in,
+    int32_t H_in,
+    int32_t W_in,
+    int32_t H_out,
+    int32_t W_out) {
+  const int32_t K = C_in * 9;
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * 128 + static_cast<int32_t>(threadIdx.x);
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t out_hw = H_out * W_out;
+  if (k >= K || row >= B * out_hw) return;
+
+  const int32_t b = row / out_hw;
+  const int32_t rem = row - b * out_hw;
+  const int32_t oh = rem / W_out;
+  const int32_t ow = rem - oh * W_out;
+  const int32_t ic = k / 9;
+  const int32_t k9 = k - ic * 9;
+  const int32_t kh = k9 / 3;
+  const int32_t kw = k9 - kh * 3;
+  const int32_t ih = oh * 2 - 1 + kh;
+  const int32_t iw = ow * 2 - 1 + kw;
+
+  float val = 0.0f;
+  if (ih >= 0 && ih < H_in && iw >= 0 && iw < W_in) {
+    const size_t src_off =
+        ((static_cast<size_t>(b) * static_cast<size_t>(C_in) + static_cast<size_t>(ic)) *
+             static_cast<size_t>(H_in) +
+         static_cast<size_t>(ih)) *
+            static_cast<size_t>(W_in) +
+        static_cast<size_t>(iw);
+    val = src[src_off];
+  }
+  col[static_cast<size_t>(row) * static_cast<size_t>(K) + static_cast<size_t>(k)] = val;
+}
+
+// Grid: (ceil(C / 256), B * HW, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_biweave_nhwc_to_nchw_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int32_t B,
+    int32_t HW,
+    int32_t C) {
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  if (c >= C || row >= B * HW) return;
+  const int32_t b = row / HW;
+  const int32_t hw = row - b * HW;
+  dst[(static_cast<size_t>(b) * static_cast<size_t>(C) + static_cast<size_t>(c)) *
+          static_cast<size_t>(HW) +
+      static_cast<size_t>(hw)] =
+      src[static_cast<size_t>(row) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+}
+
+// Grid: (ceil(C * F3 / 256), N, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_biweave_aut_unpad_f32(
+    const float* __restrict__ src_nhwc,
+    const int32_t* __restrict__ tok_chunk,
+    const int32_t* __restrict__ tok_t,
+    float* __restrict__ dst,
+    int32_t N,
+    int32_t F3,
+    int32_t T3,
+    int32_t C) {
+  const int32_t CF = C * F3;
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t tok = static_cast<int32_t>(blockIdx.y);
+  if (idx >= CF || tok >= N) return;
+  const int32_t c = idx / F3;
+  const int32_t f = idx - c * F3;
+  const int32_t b = tok_chunk[tok];
+  const int32_t t = tok_t[tok];
+  const size_t src_off =
+      ((static_cast<size_t>(b) * static_cast<size_t>(F3) + static_cast<size_t>(f)) *
+           static_cast<size_t>(T3) +
+       static_cast<size_t>(t)) *
+          static_cast<size_t>(C) +
+      static_cast<size_t>(c);
+  dst[static_cast<size_t>(tok) * static_cast<size_t>(CF) + static_cast<size_t>(idx)] = src_nhwc[src_off];
+}
+
+// Grid: (ceil(D / 256), N, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_biweave_aut_add_pos_f32(
+    float* __restrict__ hidden,
+    const float* __restrict__ pos_table,
+    const int32_t* __restrict__ tok_t,
+    int32_t N,
+    int32_t D) {
+  const int32_t d = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t tok = static_cast<int32_t>(blockIdx.y);
+  if (d >= D || tok >= N) return;
+  const int32_t pt = tok_t[tok];
+  hidden[static_cast<size_t>(tok) * static_cast<size_t>(D) + static_cast<size_t>(d)] +=
+      pos_table[static_cast<size_t>(pt) * static_cast<size_t>(D) + static_cast<size_t>(d)];
+}
+
+// FP32 Multi-Segment Online-Softmax FlashAttention for AuT (HD <= 96, exact FP32 output).
+// Grid: (ceil(max_seg_len / 4), n_heads, n_segs), Block: 128.
+extern "C" __global__ void __launch_bounds__(128) k_biweave_aut_attn_f32(
+    const float* __restrict__ q_f32,
+    const float* __restrict__ k_f32,
+    const float* __restrict__ v_f32,
+    const int32_t* __restrict__ cu_lens,
+    float* __restrict__ out_f32,
+    int32_t H,
+    int32_t head_dim,
+    int32_t n_segs,
+    float scale) {
+  const int32_t seg = static_cast<int32_t>(blockIdx.z);
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  if (seg >= n_segs || h >= H || head_dim > 96) return;
+
+  const int32_t seg_start = cu_lens[seg];
+  const int32_t seg_end = cu_lens[seg + 1];
+  const int32_t seg_len = seg_end - seg_start;
+  const int32_t q_base_rel = static_cast<int32_t>(blockIdx.x) * 4;
+  if (q_base_rel >= seg_len) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t row_stride = H * head_dim;
+  const int32_t h_off = h * head_dim;
+  const int32_t q_rel = q_base_rel + wave;
+  const bool q_valid = (q_rel < seg_len);
+  const int32_t q_idx = seg_start + q_rel;
+
+  float q_reg[3] = {0.0f, 0.0f, 0.0f};
+  float o_acc[3] = {0.0f, 0.0f, 0.0f};
+  if (q_valid) {
+    const float* qp = q_f32 + static_cast<size_t>(q_idx) * row_stride + h_off;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const int32_t d = lane + j * 32;
+      if (d < head_dim) q_reg[j] = qp[d] * scale;
+    }
+  }
+
+  float m_run = -1e30f;
+  float l_run = 0.0f;
+
+  __shared__ float sK[32][100];
+  __shared__ float sV[32][100];
+
+  for (int32_t k0 = 0; k0 < seg_len; k0 += 32) {
+    const int32_t k_cnt = min(32, seg_len - k0);
+    for (int32_t idx = tid; idx < 32 * head_dim; idx += 128) {
+      const int32_t r = idx / head_dim;
+      const int32_t d = idx - r * head_dim;
+      if (r < k_cnt) {
+        const size_t goff = static_cast<size_t>(seg_start + k0 + r) * row_stride + h_off + d;
+        sK[r][d] = k_f32[goff];
+        sV[r][d] = v_f32[goff];
+      } else {
+        sK[r][d] = 0.0f;
+        sV[r][d] = 0.0f;
+      }
+    }
+    __syncthreads();
+
+    if (q_valid) {
+      for (int32_t r = 0; r < k_cnt; ++r) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          const int32_t d = lane + j * 32;
+          if (d < head_dim) dot = fmaf(q_reg[j], sK[r][d], dot);
+        }
+        const float score = vis_wave_sum(dot);
+        const float m_new = fmaxf(m_run, score);
+        const float alpha = expf(m_run - m_new);
+        const float p = expf(score - m_new);
+        l_run = l_run * alpha + p;
+        m_run = m_new;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          const int32_t d = lane + j * 32;
+          if (d < head_dim) o_acc[j] = fmaf(p, sV[r][d], o_acc[j] * alpha);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (q_valid) {
+    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    float* op = out_f32 + static_cast<size_t>(q_idx) * row_stride + h_off;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const int32_t d = lane + j * 32;
+      if (d < head_dim) op[d] = o_acc[j] * inv_l;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 15. GPU Vision Preprocess: Separable Antialiased Bicubic RGB Resize +
+//     Normalize + Locked (t, bh, bw, mh, mw) Block-Ordered 2D/3D Patchify
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float dev_bw_bicubic_weight(float x) noexcept {
+  const float ax = fabsf(x);
+  constexpr float a = -0.5f;
+  if (ax < 1.0f) {
+    return ((a + 2.0f) * ax - (a + 3.0f)) * ax * ax + 1.0f;
+  }
+  if (ax < 2.0f) {
+    return (((a * ax - 5.0f * a) * ax + 8.0f * a) * ax - 4.0f * a);
+  }
+  return 0.0f;
+}
+
+// Grid: (ceil(dst_w / 16), ceil(src_h / 16), 1), Block: (16, 16, 1).
+extern "C" __global__ void __launch_bounds__(256) k_biweave_resize_bicubic_h_f32(
+    const float* __restrict__ src_rgb,
+    float* __restrict__ tmp_rgb,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t dst_w,
+    int32_t antialias) {
+  const int32_t dx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int32_t sy = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+  if (dx >= dst_w || sy >= src_h) return;
+
+  const size_t dst_off = (static_cast<size_t>(sy) * static_cast<size_t>(dst_w) + static_cast<size_t>(dx)) * 3u;
+  if (src_w == dst_w) {
+    const size_t src_off = (static_cast<size_t>(sy) * static_cast<size_t>(src_w) + static_cast<size_t>(dx)) * 3u;
+    tmp_rgb[dst_off + 0u] = src_rgb[src_off + 0u];
+    tmp_rgb[dst_off + 1u] = src_rgb[src_off + 1u];
+    tmp_rgb[dst_off + 2u] = src_rgb[src_off + 2u];
+    return;
+  }
+
+  const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
+  const float fscale_x = (antialias != 0 && scale_x > 1.0f) ? scale_x : 1.0f;
+  const float support_x = 2.0f * fscale_x;
+  const float center = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
+  const int32_t x_min = max(0, static_cast<int32_t>(floorf(center - support_x)));
+  const int32_t x_max = min(src_w - 1, static_cast<int32_t>(ceilf(center + support_x)));
+
+  float wsum = 0.0f;
+  for (int32_t sx = x_min; sx <= x_max; ++sx) {
+    wsum += dev_bw_bicubic_weight((static_cast<float>(sx) - center) / fscale_x);
+  }
+  const float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 0.0f;
+
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  const size_t srow = static_cast<size_t>(sy) * static_cast<size_t>(src_w) * 3u;
+  for (int32_t sx = x_min; sx <= x_max; ++sx) {
+    const float w = dev_bw_bicubic_weight((static_cast<float>(sx) - center) / fscale_x) * inv_w;
+    const size_t idx = srow + static_cast<size_t>(sx) * 3u;
+    r = fmaf(src_rgb[idx + 0u], w, r);
+    g = fmaf(src_rgb[idx + 1u], w, g);
+    b = fmaf(src_rgb[idx + 2u], w, b);
+  }
+  tmp_rgb[dst_off + 0u] = r;
+  tmp_rgb[dst_off + 1u] = g;
+  tmp_rgb[dst_off + 2u] = b;
+}
+
+// Grid: (ceil(dst_w / 16), ceil(dst_h / 16), 1), Block: (16, 16, 1).
+extern "C" __global__ void __launch_bounds__(256) k_biweave_resize_v_patchify(
+    const float* __restrict__ tmp0_rgb,
+    const float* __restrict__ tmp1_rgb,
+    float* __restrict__ out_2d_f32,
+    float* __restrict__ out_3d_f32,
+    uint16_t* __restrict__ out_3d_bf16,
+    int32_t src_h,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t t_idx,
+    int32_t patch_size,
+    int32_t merge_size,
+    int32_t antialias,
+    float mean0,
+    float mean1,
+    float mean2,
+    float inv_std0,
+    float inv_std1,
+    float inv_std2) {
+  const int32_t dx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int32_t dy = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+  if (dx >= dst_w || dy >= dst_h) return;
+
+  float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f;
+  float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+  const bool has_f1 = (tmp1_rgb != nullptr);
+
+  if (src_h == dst_h) {
+    const size_t off = (static_cast<size_t>(dy) * static_cast<size_t>(dst_w) + static_cast<size_t>(dx)) * 3u;
+    r0 = tmp0_rgb[off + 0u];
+    g0 = tmp0_rgb[off + 1u];
+    b0 = tmp0_rgb[off + 2u];
+    if (has_f1) {
+      r1 = tmp1_rgb[off + 0u];
+      g1 = tmp1_rgb[off + 1u];
+      b1 = tmp1_rgb[off + 2u];
+    }
+  } else {
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
+    const float fscale_y = (antialias != 0 && scale_y > 1.0f) ? scale_y : 1.0f;
+    const float support_y = 2.0f * fscale_y;
+    const float center = (static_cast<float>(dy) + 0.5f) * scale_y - 0.5f;
+    const int32_t y_min = max(0, static_cast<int32_t>(floorf(center - support_y)));
+    const int32_t y_max = min(src_h - 1, static_cast<int32_t>(ceilf(center + support_y)));
+
+    float wsum = 0.0f;
+    for (int32_t sy = y_min; sy <= y_max; ++sy) {
+      wsum += dev_bw_bicubic_weight((static_cast<float>(sy) - center) / fscale_y);
+    }
+    const float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 0.0f;
+
+    for (int32_t sy = y_min; sy <= y_max; ++sy) {
+      const float w = dev_bw_bicubic_weight((static_cast<float>(sy) - center) / fscale_y) * inv_w;
+      const size_t off = (static_cast<size_t>(sy) * static_cast<size_t>(dst_w) + static_cast<size_t>(dx)) * 3u;
+      r0 = fmaf(tmp0_rgb[off + 0u], w, r0);
+      g0 = fmaf(tmp0_rgb[off + 1u], w, g0);
+      b0 = fmaf(tmp0_rgb[off + 2u], w, b0);
+      if (has_f1) {
+        r1 = fmaf(tmp1_rgb[off + 0u], w, r1);
+        g1 = fmaf(tmp1_rgb[off + 1u], w, g1);
+        b1 = fmaf(tmp1_rgb[off + 2u], w, b1);
+      }
+    }
+  }
+
+  auto clamp01 = [](float v) noexcept { return fminf(1.0f, fmaxf(0.0f, v)); };
+  const float v0_0 = (clamp01(r0) - mean0) * inv_std0;
+  const float v0_1 = (clamp01(g0) - mean1) * inv_std1;
+  const float v0_2 = (clamp01(b0) - mean2) * inv_std2;
+
+  const float v1_0 = has_f1 ? ((clamp01(r1) - mean0) * inv_std0) : v0_0;
+  const float v1_1 = has_f1 ? ((clamp01(g1) - mean1) * inv_std1) : v0_1;
+  const float v1_2 = has_f1 ? ((clamp01(b1) - mean2) * inv_std2) : v0_2;
+
+  const int32_t P = patch_size;
+  const int32_t M = merge_size;
+  const int32_t gy = dy / P;
+  const int32_t py = dy % P;
+  const int32_t gx = dx / P;
+  const int32_t px = dx % P;
+  const int32_t bh = gy / M;
+  const int32_t mh = gy % M;
+  const int32_t bw = gx / M;
+  const int32_t mw = gx % M;
+  const int32_t merged_h = dst_h / (P * M);
+  const int32_t merged_w = dst_w / (P * M);
+
+  const size_t patch_idx =
+      static_cast<size_t>((((t_idx * merged_h + bh) * merged_w + bw) * M + mh) * M + mw);
+  const size_t pp = static_cast<size_t>(py * P + px);
+  const size_t pp_area = static_cast<size_t>(P * P);
+
+  if (out_2d_f32) {
+    float* dst2 = out_2d_f32 + patch_idx * (3u * pp_area);
+    dst2[0u * pp_area + pp] = v0_0;
+    dst2[1u * pp_area + pp] = v0_1;
+    dst2[2u * pp_area + pp] = v0_2;
+  }
+  if (out_3d_f32) {
+    float* dst3 = out_3d_f32 + patch_idx * (6u * pp_area);
+    dst3[0u * pp_area + pp] = v0_0;
+    dst3[1u * pp_area + pp] = v1_0;
+    dst3[2u * pp_area + pp] = v0_1;
+    dst3[3u * pp_area + pp] = v1_1;
+    dst3[4u * pp_area + pp] = v0_2;
+    dst3[5u * pp_area + pp] = v1_2;
+  }
+  if (out_3d_bf16) {
+    uint16_t* dstb = out_3d_bf16 + patch_idx * (6u * pp_area);
+    dstb[0u * pp_area + pp] = dev_f32_to_bf16_rn(v0_0);
+    dstb[1u * pp_area + pp] = dev_f32_to_bf16_rn(v1_0);
+    dstb[2u * pp_area + pp] = dev_f32_to_bf16_rn(v0_1);
+    dstb[3u * pp_area + pp] = dev_f32_to_bf16_rn(v1_1);
+    dstb[4u * pp_area + pp] = dev_f32_to_bf16_rn(v0_2);
+    dstb[5u * pp_area + pp] = dev_f32_to_bf16_rn(v1_2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 16. GPU Audio Preprocess: 16 kHz Reflect-Pad + Periodic Hann STFT (400/160)
+//     + Slaney Whisper-128 Mel Filterbank + Log10 + Global Max-8 Clamp + Chunk Pack
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ int32_t dev_bw_reflect_index(int32_t raw_i, int32_t n_samples) noexcept {
+  if (n_samples <= 1) return 0;
+  int32_t idx = raw_i;
+  while (idx < 0 || idx >= n_samples) {
+    if (idx < 0) idx = -idx;
+    if (idx >= n_samples) idx = 2 * (n_samples - 1) - idx;
+  }
+  return idx;
+}
+
+// Grid: (total_frames, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_biweave_whisper_stft_mel_f32(
+    const float* __restrict__ pcm,
+    const float* __restrict__ w_cos,
+    const float* __restrict__ w_sin,
+    const float* __restrict__ mel_filters,
+    float* __restrict__ out_mel,
+    float* __restrict__ frame_max,
+    int32_t n_samples,
+    int32_t total_frames,
+    int32_t num_mel_bins) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x);
+  if (t >= total_frames) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  __shared__ float s_pcm[400];
+  __shared__ float s_mag2[201];
+  __shared__ float s_red[8];
+
+  const int32_t base_i = t * 160 - 200;
+  for (int32_t n = tid; n < 400; n += 256) {
+    s_pcm[n] = (n_samples > 0) ? pcm[dev_bw_reflect_index(base_i + n, n_samples)] : 0.0f;
+  }
+  __syncthreads();
+
+  if (tid < 201) {
+    const float* wc = w_cos + static_cast<size_t>(tid) * 400u;
+    const float* ws = w_sin + static_cast<size_t>(tid) * 400u;
+    float re = 0.0f;
+    float im = 0.0f;
+    for (int32_t n = 0; n < 400; ++n) {
+      const float x = s_pcm[n];
+      re = fmaf(x, wc[n], re);
+      im = fmaf(x, ws[n], im);
+    }
+    s_mag2[tid] = fmaf(re, re, im * im);
+  }
+  __syncthreads();
+
+  float my_lm = -1e30f;
+  if (tid < num_mel_bins) {
+    const float* mf = mel_filters + static_cast<size_t>(tid) * 201u;
+    float e = 0.0f;
+    for (int32_t k = 0; k < 201; ++k) {
+      e = fmaf(mf[k], s_mag2[k], e);
+    }
+    my_lm = log10f(fmaxf(1e-10f, e));
+    out_mel[static_cast<size_t>(tid) * static_cast<size_t>(total_frames) + static_cast<size_t>(t)] = my_lm;
+  }
+
+  const float wmx = vis_wave_max(my_lm);
+  if (lane == 0) s_red[wave] = wmx;
+  __syncthreads();
+
+  if (wave == 0) {
+    const float v = (lane < 8) ? s_red[lane] : -1e30f;
+    const float tot_mx = vis_wave_max(v);
+    if (lane == 0) frame_max[t] = tot_mx;
+  }
+}
+
+// Grid: (ceil((num_mel_bins * total_frames) / 256), 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) k_biweave_whisper_logmel_norm_f32(
+    float* __restrict__ mel,
+    const float* __restrict__ frame_max,
+    int32_t total_frames,
+    int32_t num_mel_bins) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  __shared__ float s_red[8];
+  float local_mx = -1e30f;
+  for (int32_t t = tid; t < total_frames; t += 256) {
+    local_mx = fmaxf(local_mx, frame_max[t]);
+  }
+  const float wmx = vis_wave_max(local_mx);
+  if (lane == 0) s_red[wave] = wmx;
+  __syncthreads();
+
+  if (wave == 0) {
+    const float v = (lane < 8) ? s_red[lane] : -1e30f;
+    const float gmx = vis_wave_max(v);
+    if (lane == 0) s_red[0] = gmx - 8.0f;
+  }
+  __syncthreads();
+
+  const float floor_val = s_red[0];
+  const size_t total = static_cast<size_t>(num_mel_bins) * static_cast<size_t>(total_frames);
+  const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(tid);
+  if (idx < total) {
+    mel[idx] = (fmaxf(mel[idx], floor_val) + 4.0f) * 0.25f;
+  }
+}
+
+// Grid: (ceil(T0 / 64), F0, B), Block: 64.
+extern "C" __global__ void __launch_bounds__(64) k_biweave_pack_mel_chunks_f32(
+    const float* __restrict__ mel,
+    const int32_t* __restrict__ chunk_starts,
+    const int32_t* __restrict__ chunk_lens,
+    float* __restrict__ x0_padded,
+    int32_t B,
+    int32_t F0,
+    int32_t T0,
+    int32_t mel_frames) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(threadIdx.x);
+  const int32_t f = static_cast<int32_t>(blockIdx.y);
+  const int32_t b = static_cast<int32_t>(blockIdx.z);
+  if (t >= T0 || f >= F0 || b >= B) return;
+
+  const int32_t cstart = chunk_starts[b];
+  const int32_t clen = chunk_lens[b];
+  const float val = (t < clen)
+                        ? mel[static_cast<size_t>(f) * static_cast<size_t>(mel_frames) +
+                              static_cast<size_t>(cstart + t)]
+                        : 0.0f;
+  x0_padded[(static_cast<size_t>(b) * static_cast<size_t>(F0) + static_cast<size_t>(f)) *
+                static_cast<size_t>(T0) +
+            static_cast<size_t>(t)] = val;
+}
+
 }  // namespace kps::keel::muse_vision_kernels

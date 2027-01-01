@@ -889,3 +889,478 @@ kernel void k_metal_bw_ast_pool_f32(
   if (d >= a.H) return;
   a.pooled[d] = 0.5f * (a.top2_norm[d] + a.top2_norm[ulong(a.H) + ulong(d)]);
 }
+
+// ============================================================================
+// 9. Tiled Hardware simdgroup_float8x8 BF16-Weight GEMM (3D PatchEmbed & Projectors)
+//    Y[M, N] = act(X[M, K] @ W_bf16[N, K]^T + bias_f32[N]) (+ optional residual Y)
+//    Grid: (ceil(N / 64), ceil(M / 32), 1), Block: (128, 1, 1)
+// ============================================================================
+
+struct MetalBwBf16GemmArgs {
+  device const float*  X;         // [M, K] F32
+  device const ushort* W_bf16;    // [N, K] BF16
+  device const float*  bias;      // [N] F32 or nullptr
+  device float*        Y;         // [M, N] F32
+  int                  M;
+  int                  N;
+  int                  K;
+  uint                 epilogue_flags;
+};
+
+kernel void k_metal_bw_bf16_gemm_wmma(
+    constant MetalBwBf16GemmArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int tile_n = int(tgid.x) * 64;
+  const int tile_m = int(tgid.y) * 32;
+  if (tile_n >= a.N || tile_m >= a.M) return;
+
+  threadgroup float s_tg[2048];
+  threadgroup float* sX = s_tg + 0;
+  threadgroup float* sW = s_tg + 640;
+
+  simdgroup_float8x8 acc[2][4];
+#pragma unroll
+  for (int im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int in = 0; in < 4; ++in) {
+      acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+  }
+
+  const int wm = int(sg >> 1u) * 16;
+  const int wn = int(sg & 1u) * 32;
+  const int xr = int(tid >> 2u);        // 0..31
+  const int xc = int((tid & 3u) << 2u); // 0, 4, 8, 12
+  const int wr0 = int(tid >> 1u);       // 0..63
+  const int wc = int((tid & 1u) << 3u); // 0, 8
+
+  device const float* x_row =
+      (tile_m + xr < a.M) ? (a.X + ulong(tile_m + xr) * ulong(a.K)) : nullptr;
+  device const ushort* w_row =
+      (tile_n + wr0 < a.N) ? (a.W_bf16 + ulong(tile_n + wr0) * ulong(a.K)) : nullptr;
+
+  for (int k0 = 0; k0 < a.K; k0 += 16) {
+    if (x_row != nullptr && k0 + xc + 4 <= a.K) {
+      *((threadgroup float4*)(sX + xr * 20 + xc)) = *((device const float4*)(x_row + k0 + xc));
+    } else {
+      for (int j = 0; j < 4; ++j) {
+        const int gk = k0 + xc + j;
+        sX[xr * 20 + xc + j] = (x_row != nullptr && gk < a.K) ? x_row[gk] : 0.0f;
+      }
+    }
+    for (int j = 0; j < 8; ++j) {
+      const int gk = k0 + wc + j;
+      sW[wr0 * 20 + wc + j] = (w_row != nullptr && gk < a.K) ? bf16_to_f32(w_row[gk]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (int ks = 0; ks < 16; ks += 8) {
+      simdgroup_float8x8 fa0, fa1;
+      simdgroup_load(fa0, sX + (wm + 0) * 20 + ks, 20, ulong2(0, 0), false);
+      simdgroup_load(fa1, sX + (wm + 8) * 20 + ks, 20, ulong2(0, 0), false);
+#pragma unroll
+      for (int in = 0; in < 4; ++in) {
+        simdgroup_float8x8 fb;
+        simdgroup_load(fb, sW + (wn + in * 8) * 20 + ks, 20, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][in], fa0, fb, acc[0][in]);
+        simdgroup_multiply_accumulate(acc[1][in], fa1, fb, acc[1][in]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup float* sC = s_tg;
+#pragma unroll
+  for (int im = 0; im < 2; ++im) {
+#pragma unroll
+    for (int in = 0; in < 4; ++in) {
+      simdgroup_store(acc[im][in], sC + (wm + im * 8) * 64 + (wn + in * 8), 64, ulong2(0, 0), false);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  bw_store_tile_32x64(sC, a.bias, a.Y, tile_m, tile_n, a.M, a.N, a.epilogue_flags, 0, tid);
+}
+
+// ============================================================================
+// 10. In-Place Projector RMSNorm (Weightless or Learned FP32 Vector Gamma)
+//     Grid: (rows, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+
+struct MetalBwRmsNormGammaArgs {
+  device float*       X;      // [rows, dim] in-place
+  device const float* gamma;  // [dim] F32 or nullptr (weightless when nullptr)
+  int                 rows;
+  int                 dim;
+  float               eps;
+};
+
+kernel void k_metal_bw_rmsnorm_gamma_f32(
+    constant MetalBwRmsNormGammaArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.x);
+  if (r >= a.rows) return;
+
+  device float* xr = a.X + ulong(r) * ulong(a.dim);
+  threadgroup float smem[8];
+
+  float ss = 0.0f;
+  for (int c = int(tid); c < a.dim; c += 256) {
+    const float v = xr[c];
+    ss = fma(v, v, ss);
+  }
+  const float mean_sq = metal_tg_sum256(ss, smem, lane, sg) / float(a.dim);
+  const float inv_rms = rsqrt(mean_sq + a.eps);
+
+  if (a.gamma != nullptr) {
+    for (int c = int(tid); c < a.dim; c += 256) {
+      xr[c] = (xr[c] * inv_rms) * a.gamma[c];
+    }
+  } else {
+    for (int c = int(tid); c < a.dim; c += 256) {
+      xr[c] *= inv_rms;
+    }
+  }
+}
+
+// ============================================================================
+// 11. GPU Vision Preprocess: Separable Antialiased Bicubic RGB Resize +
+//     Normalize + Locked (t, bh, bw, mh, mw) Block-Ordered 2D/3D Patchify
+// ============================================================================
+
+inline float bw_bicubic_weight(float x) {
+  const float ax = fabs(x);
+  constexpr float a = -0.5f;  // Catmull-Rom / Keys cubic matching PIL BICUBIC
+  if (ax < 1.0f) {
+    return ((a + 2.0f) * ax - (a + 3.0f)) * ax * ax + 1.0f;
+  }
+  if (ax < 2.0f) {
+    return (((a * ax - 5.0f * a) * ax + 8.0f * a) * ax - 4.0f * a);
+  }
+  return 0.0f;
+}
+
+struct MetalBwResizeHArgs {
+  device const float* src_rgb;  // [src_h, src_w, 3]
+  device float*       tmp_rgb;  // [src_h, dst_w, 3]
+  int                 src_w;
+  int                 src_h;
+  int                 dst_w;
+  int                 antialias;
+};
+
+// Grid: (ceil(dst_w / 16), ceil(src_h / 16), 1), Block: (16, 16, 1)
+kernel void k_metal_bw_resize_bicubic_h_f32(
+    constant MetalBwResizeHArgs& a [[buffer(0)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  const int dx = int(gid.x);
+  const int sy = int(gid.y);
+  if (dx >= a.dst_w || sy >= a.src_h) return;
+
+  const ulong dst_off = (ulong(sy) * ulong(a.dst_w) + ulong(dx)) * 3ul;
+  if (a.src_w == a.dst_w) {
+    const ulong src_off = (ulong(sy) * ulong(a.src_w) + ulong(dx)) * 3ul;
+    a.tmp_rgb[dst_off + 0ul] = a.src_rgb[src_off + 0ul];
+    a.tmp_rgb[dst_off + 1ul] = a.src_rgb[src_off + 1ul];
+    a.tmp_rgb[dst_off + 2ul] = a.src_rgb[src_off + 2ul];
+    return;
+  }
+
+  const float scale_x = float(a.src_w) / float(a.dst_w);
+  const float fscale_x = (a.antialias != 0 && scale_x > 1.0f) ? scale_x : 1.0f;
+  const float support_x = 2.0f * fscale_x;
+  const float center = (float(dx) + 0.5f) * scale_x - 0.5f;
+  const int x_min = max(0, int(floor(center - support_x)));
+  const int x_max = min(a.src_w - 1, int(ceil(center + support_x)));
+
+  float wsum = 0.0f;
+  for (int sx = x_min; sx <= x_max; ++sx) {
+    wsum += bw_bicubic_weight((float(sx) - center) / fscale_x);
+  }
+  const float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 0.0f;
+
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  const ulong srow = ulong(sy) * ulong(a.src_w) * 3ul;
+  for (int sx = x_min; sx <= x_max; ++sx) {
+    const float w = bw_bicubic_weight((float(sx) - center) / fscale_x) * inv_w;
+    const ulong idx = srow + ulong(sx) * 3ul;
+    r = fma(a.src_rgb[idx + 0ul], w, r);
+    g = fma(a.src_rgb[idx + 1ul], w, g);
+    b = fma(a.src_rgb[idx + 2ul], w, b);
+  }
+  a.tmp_rgb[dst_off + 0ul] = r;
+  a.tmp_rgb[dst_off + 1ul] = g;
+  a.tmp_rgb[dst_off + 2ul] = b;
+}
+
+struct MetalBwResizeVPatchifyArgs {
+  device const float* tmp0_rgb;     // [src_h, dst_w, 3] frame 0
+  device const float* tmp1_rgb;     // [src_h, dst_w, 3] frame 1 or nullptr (duplicates frame 0)
+  device float*       out_2d_f32;   // [grid_t * (dst_h/P) * (dst_w/P), 3*P*P] or nullptr
+  device float*       out_3d_f32;   // [grid_t * (dst_h/P) * (dst_w/P), 6*P*P] or nullptr
+  device ushort*      out_3d_bf16;  // [grid_t * (dst_h/P) * (dst_w/P), 6*P*P] or nullptr
+  int                 src_h;
+  int                 dst_w;
+  int                 dst_h;
+  int                 t_idx;
+  int                 patch_size;
+  int                 merge_size;
+  int                 antialias;
+  float               mean0, mean1, mean2;
+  float               inv_std0, inv_std1, inv_std2;
+};
+
+// Grid: (ceil(dst_w / 16), ceil(dst_h / 16), 1), Block: (16, 16, 1)
+kernel void k_metal_bw_resize_v_patchify(
+    constant MetalBwResizeVPatchifyArgs& a [[buffer(0)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  const int dx = int(gid.x);
+  const int dy = int(gid.y);
+  if (dx >= a.dst_w || dy >= a.dst_h) return;
+
+  float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f;
+  float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+  const bool has_f1 = (a.tmp1_rgb != nullptr);
+
+  if (a.src_h == a.dst_h) {
+    const ulong off = (ulong(dy) * ulong(a.dst_w) + ulong(dx)) * 3ul;
+    r0 = a.tmp0_rgb[off + 0ul];
+    g0 = a.tmp0_rgb[off + 1ul];
+    b0 = a.tmp0_rgb[off + 2ul];
+    if (has_f1) {
+      r1 = a.tmp1_rgb[off + 0ul];
+      g1 = a.tmp1_rgb[off + 1ul];
+      b1 = a.tmp1_rgb[off + 2ul];
+    }
+  } else {
+    const float scale_y = float(a.src_h) / float(a.dst_h);
+    const float fscale_y = (a.antialias != 0 && scale_y > 1.0f) ? scale_y : 1.0f;
+    const float support_y = 2.0f * fscale_y;
+    const float center = (float(dy) + 0.5f) * scale_y - 0.5f;
+    const int y_min = max(0, int(floor(center - support_y)));
+    const int y_max = min(a.src_h - 1, int(ceil(center + support_y)));
+
+    float wsum = 0.0f;
+    for (int sy = y_min; sy <= y_max; ++sy) {
+      wsum += bw_bicubic_weight((float(sy) - center) / fscale_y);
+    }
+    const float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 0.0f;
+
+    for (int sy = y_min; sy <= y_max; ++sy) {
+      const float w = bw_bicubic_weight((float(sy) - center) / fscale_y) * inv_w;
+      const ulong off = (ulong(sy) * ulong(a.dst_w) + ulong(dx)) * 3ul;
+      r0 = fma(a.tmp0_rgb[off + 0ul], w, r0);
+      g0 = fma(a.tmp0_rgb[off + 1ul], w, g0);
+      b0 = fma(a.tmp0_rgb[off + 2ul], w, b0);
+      if (has_f1) {
+        r1 = fma(a.tmp1_rgb[off + 0ul], w, r1);
+        g1 = fma(a.tmp1_rgb[off + 1ul], w, g1);
+        b1 = fma(a.tmp1_rgb[off + 2ul], w, b1);
+      }
+    }
+  }
+
+  const float v0_0 = (clamp(r0, 0.0f, 1.0f) - a.mean0) * a.inv_std0;
+  const float v0_1 = (clamp(g0, 0.0f, 1.0f) - a.mean1) * a.inv_std1;
+  const float v0_2 = (clamp(b0, 0.0f, 1.0f) - a.mean2) * a.inv_std2;
+
+  const float v1_0 = has_f1 ? ((clamp(r1, 0.0f, 1.0f) - a.mean0) * a.inv_std0) : v0_0;
+  const float v1_1 = has_f1 ? ((clamp(g1, 0.0f, 1.0f) - a.mean1) * a.inv_std1) : v0_1;
+  const float v1_2 = has_f1 ? ((clamp(b1, 0.0f, 1.0f) - a.mean2) * a.inv_std2) : v0_2;
+
+  const int P = a.patch_size;
+  const int M = a.merge_size;
+  const int gy = dy / P;
+  const int py = dy % P;
+  const int gx = dx / P;
+  const int px = dx % P;
+  const int bh = gy / M;
+  const int mh = gy % M;
+  const int bw = gx / M;
+  const int mw = gx % M;
+  const int merged_h = a.dst_h / (P * M);
+  const int merged_w = a.dst_w / (P * M);
+
+  const ulong patch_idx = ulong((((a.t_idx * merged_h + bh) * merged_w + bw) * M + mh) * M + mw);
+  const ulong pp = ulong(py * P + px);
+  const ulong pp_area = ulong(P * P);
+
+  if (a.out_2d_f32 != nullptr) {
+    device float* dst2 = a.out_2d_f32 + patch_idx * (3ul * pp_area);
+    dst2[0ul * pp_area + pp] = v0_0;
+    dst2[1ul * pp_area + pp] = v0_1;
+    dst2[2ul * pp_area + pp] = v0_2;
+  }
+  if (a.out_3d_f32 != nullptr) {
+    device float* dst3 = a.out_3d_f32 + patch_idx * (6ul * pp_area);
+    dst3[0ul * pp_area + pp] = v0_0;
+    dst3[1ul * pp_area + pp] = v1_0;
+    dst3[2ul * pp_area + pp] = v0_1;
+    dst3[3ul * pp_area + pp] = v1_1;
+    dst3[4ul * pp_area + pp] = v0_2;
+    dst3[5ul * pp_area + pp] = v1_2;
+  }
+  if (a.out_3d_bf16 != nullptr) {
+    device ushort* dstb = a.out_3d_bf16 + patch_idx * (6ul * pp_area);
+    dstb[0ul * pp_area + pp] = f32_to_bf16(v0_0);
+    dstb[1ul * pp_area + pp] = f32_to_bf16(v1_0);
+    dstb[2ul * pp_area + pp] = f32_to_bf16(v0_1);
+    dstb[3ul * pp_area + pp] = f32_to_bf16(v1_1);
+    dstb[4ul * pp_area + pp] = f32_to_bf16(v0_2);
+    dstb[5ul * pp_area + pp] = f32_to_bf16(v1_2);
+  }
+}
+
+// ============================================================================
+// 12. GPU Audio Preprocess: 16 kHz Reflect-Pad + Periodic Hann STFT (400/160)
+//     + Slaney Whisper-128 Mel Filterbank + Log10 + Global Max-8 Clamp + Chunk Pack
+// ============================================================================
+
+inline int bw_reflect_index(int raw_i, int n_samples) {
+  if (n_samples <= 1) return 0;
+  int idx = raw_i;
+  while (idx < 0 || idx >= n_samples) {
+    if (idx < 0) idx = -idx;
+    if (idx >= n_samples) idx = 2 * (n_samples - 1) - idx;
+  }
+  return idx;
+}
+
+struct MetalBwWhisperStftMelArgs {
+  device const float* pcm;          // [n_samples] 16 kHz mono F32
+  device const float* w_cos;        // [201, 400] hann[n] * cos(2*pi*k*n/400)
+  device const float* w_sin;        // [201, 400] -hann[n] * sin(2*pi*k*n/400)
+  device const float* mel_filters;  // [num_mel_bins, 201] Slaney mel weights
+  device float*       out_mel;      // [num_mel_bins, total_frames] raw log10 mel
+  device float*       frame_max;    // [total_frames] per-frame max log10 mel
+  int                 n_samples;
+  int                 total_frames;
+  int                 num_mel_bins;
+};
+
+// Grid: (total_frames, 1, 1), Block: (256, 1, 1)
+kernel void k_metal_bw_whisper_stft_mel_f32(
+    constant MetalBwWhisperStftMelArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int t = int(tgid.x);
+  if (t >= a.total_frames) return;
+
+  threadgroup float s_pcm[400];
+  threadgroup float s_mag2[201];
+  threadgroup float s_red[8];
+
+  const int base_i = t * 160 - 200;
+  for (int n = int(tid); n < 400; n += 256) {
+    s_pcm[n] = (a.n_samples > 0) ? a.pcm[bw_reflect_index(base_i + n, a.n_samples)] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < 201u) {
+    device const float* wc = a.w_cos + ulong(tid) * 400ul;
+    device const float* ws = a.w_sin + ulong(tid) * 400ul;
+    float re = 0.0f;
+    float im = 0.0f;
+    for (int n = 0; n < 400; ++n) {
+      const float x = s_pcm[n];
+      re = fma(x, wc[n], re);
+      im = fma(x, ws[n], im);
+    }
+    s_mag2[tid] = fma(re, re, im * im);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float my_lm = -1e30f;
+  if (int(tid) < a.num_mel_bins) {
+    device const float* mf = a.mel_filters + ulong(tid) * 201ul;
+    float e = 0.0f;
+    for (int k = 0; k < 201; ++k) {
+      e = fma(mf[k], s_mag2[k], e);
+    }
+    my_lm = log10(max(1e-10f, e));
+    a.out_mel[ulong(tid) * ulong(a.total_frames) + ulong(t)] = my_lm;
+  }
+
+  float sg_mx = simd_max(my_lm);
+  if (lane == 0u) s_red[sg] = sg_mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const float v = (lane < 8u) ? s_red[lane] : -1e30f;
+    const float tot_mx = simd_max(v);
+    if (lane == 0u) a.frame_max[t] = tot_mx;
+  }
+}
+
+struct MetalBwWhisperLogMelNormArgs {
+  device float*       mel;          // [num_mel_bins, total_frames] in-place
+  device const float* frame_max;    // [total_frames]
+  int                 total_frames;
+  int                 num_mel_bins;
+};
+
+// Grid: (ceil((num_mel_bins * total_frames) / 256), 1, 1), Block: (256, 1, 1)
+kernel void k_metal_bw_whisper_logmel_norm_f32(
+    constant MetalBwWhisperLogMelNormArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float s_red[8];
+  float local_mx = -1e30f;
+  for (int t = int(tid); t < a.total_frames; t += 256) {
+    local_mx = max(local_mx, a.frame_max[t]);
+  }
+  const float sg_mx = simd_max(local_mx);
+  if (lane == 0u) s_red[sg] = sg_mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const float v = (lane < 8u) ? s_red[lane] : -1e30f;
+    const float gmx = simd_max(v);
+    if (lane == 0u) s_red[0] = gmx - 8.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float floor_val = s_red[0];
+  const ulong total = ulong(a.num_mel_bins) * ulong(a.total_frames);
+  const ulong idx = ulong(tgid.x) * 256ul + ulong(tid);
+  if (idx < total) {
+    a.mel[idx] = (max(a.mel[idx], floor_val) + 4.0f) * 0.25f;
+  }
+}
+
+struct MetalBwPackMelChunksArgs {
+  device const float* mel;           // [F0, mel_frames]
+  device const int*   chunk_starts;  // [B]
+  device const int*   chunk_lens;    // [B]
+  device float*       x0_padded;     // [B, F0, T0]
+  int                 B;
+  int                 F0;
+  int                 T0;
+  int                 mel_frames;
+};
+
+// Grid: (ceil(T0 / 64), F0, B), Block: (64, 1, 1)
+kernel void k_metal_bw_pack_mel_chunks_f32(
+    constant MetalBwPackMelChunksArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int t = int(tgid.x) * 64 + int(tid);
+  const int f = int(tgid.y);
+  const int b = int(tgid.z);
+  if (t >= a.T0 || f >= a.F0 || b >= a.B) return;
+
+  const int cstart = a.chunk_starts[b];
+  const int clen = a.chunk_lens[b];
+  const float val = (t < clen) ? a.mel[ulong(f) * ulong(a.mel_frames) + ulong(cstart + t)] : 0.0f;
+  a.x0_padded[(ulong(b) * ulong(a.F0) + ulong(f)) * ulong(a.T0) + ulong(t)] = val;
+}
