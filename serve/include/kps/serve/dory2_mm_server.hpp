@@ -1040,12 +1040,6 @@ class Dory2MmServer {
     edge.set_completion_request_handler([this](HttpRequest&& req) {
       return handle_completion_request(std::move(req));
     });
-    edge.set_decide_request_handler([this](HttpRequest&& req) {
-      return handle_decide_request(std::move(req));
-    });
-    edge.set_advise_request_handler([this](HttpRequest&& req) {
-      return handle_advise_request(std::move(req));
-    });
     edge.set_systemone_request_handler([this](HttpRequest&& req) {
       return handle_systemone_request(std::move(req));
     });
@@ -1684,7 +1678,7 @@ class Dory2MmServer {
         return error_result(400, "question '" + qid + "' has unknown type '" + qtype + "'",
                             "invalid_request_error");
       }
-      std::string ask = std::string(qv.get_str("instructions").value_or(""));
+      std::string ask = std::string(qv.get_str("instructions").value_or(qv.get_str("ask").value_or("")));
       const auto* crit = qv.get("criteria");
       std::string crit_json;
       if (qtype == "choice") {
@@ -1795,7 +1789,7 @@ class Dory2MmServer {
 
     HttpRequest sub;
     sub.method = "POST";
-    sub.target = "/v1/decide";
+    sub.target = "/v1/systemone";
     sub.body = std::move(body);
     sub.caller_request_id = req.caller_request_id;
     sub.transport_cancelled = req.transport_cancelled;
@@ -1877,6 +1871,8 @@ class Dory2MmServer {
     const auto* uobj = resp.get("usage");
     out += "},\"usage\":{\"input_tokens\":" +
            std::to_string(uobj ? uobj->get_i64("input_tokens").value_or(0) : 0) +
+           ",\"cached_tokens\":" +
+           std::to_string(uobj ? uobj->get_i64("cached_tokens").value_or(0) : 0) +
            ",\"media_tokens\":" +
            std::to_string(uobj ? uobj->get_i64("media_tokens").value_or(0) : 0) +
            ",\"output_tokens\":0}}";
@@ -1928,13 +1924,34 @@ class Dory2MmServer {
                             "invalid_request_error");
       }
       if (const auto* carr = qv.get("choices") ? qv.get("choices")->as_array() : nullptr) {
+        std::vector<std::pair<std::string, std::string>> choice_examples;
         for (const auto& cv : *carr) {
           if (!cv.as_object()) {
             return error_result(400, "question '" + dq.name + "' has malformed 'choices'",
                                 "invalid_request_error");
           }
-          dq.choices.emplace_back(std::string(cv.get_str("value").value_or("")),
-                                  std::string(cv.get_str("description").value_or("")));
+          const std::string cval = std::string(cv.get_str("value").value_or(""));
+          const std::string cdesc = std::string(cv.get_str("description").value_or(
+              cv.get_str("what").value_or("")));
+          dq.choices.emplace_back(cval, cdesc);
+          if (const auto* exv = cv.get("examples"); exv && exv->as_array()) {
+            std::string ex_joined;
+            bool first_e = true;
+            for (const auto& ex : *exv->as_array()) {
+              if (!first_e) ex_joined += "; ";
+              first_e = false;
+              ex_joined += nano_mm::json_value_to_str(ex);
+            }
+            if (!ex_joined.empty()) choice_examples.emplace_back(cval, std::move(ex_joined));
+          }
+        }
+        if (!choice_examples.empty()) {
+          std::sort(choice_examples.begin(), choice_examples.end());
+          dq.ask += "\n\nSolved examples of this decision (the inputs below are not the input to decide):";
+          for (size_t ei = 0; ei < choice_examples.size(); ++ei) {
+            dq.ask += "\n\nExample " + std::to_string(ei + 1) + ".\nInput: " +
+                      choice_examples[ei].second + "\nAnswer: " + choice_examples[ei].first;
+          }
         }
       }
       if (dq.type != "noul" && dq.choices.empty()) {
@@ -1971,7 +1988,7 @@ class Dory2MmServer {
 
     HttpRequest sub;
     sub.method = "POST";
-    sub.target = "/v1/decide";
+    sub.target = "/v1/systemone";
     sub.body = std::move(body);
     sub.caller_request_id = req.caller_request_id;
     sub.transport_cancelled = req.transport_cancelled;
@@ -2036,6 +2053,8 @@ class Dory2MmServer {
     const auto* uobj = resp.get("usage");
     out += "],\"usage\":{\"input_tokens\":" +
            std::to_string(uobj ? uobj->get_i64("input_tokens").value_or(0) : 0) +
+           ",\"cached_tokens\":" +
+           std::to_string(uobj ? uobj->get_i64("cached_tokens").value_or(0) : 0) +
            ",\"media_tokens\":" +
            std::to_string(uobj ? uobj->get_i64("media_tokens").value_or(0) : 0) +
            ",\"output_tokens\":0}}";
@@ -6308,18 +6327,12 @@ class Dory2MmServer {
       out += ",\"scope_mac_hex\":" + nano_mm::json_quote(*mac);
     }
     if (const auto* v = root.get("cache_prompt"); v && !v->is_null()) {
-      if (const auto* b = v->as_bool()) {
-        out += std::string(",\"cache_prompt\":") + (*b ? "true" : "false");
-      }
+      out += ",\"cache_prompt\":" + serialize_json_value(*v);
     }
     if (const auto* lv = root.get("loops"); lv && !lv->is_null()) {
-      if (const auto* n = lv->as_number()) {
-        out += ",\"loops\":" + std::to_string(static_cast<int64_t>(std::llround(*n)));
-      }
+      out += ",\"loops\":" + serialize_json_value(*lv);
     } else if (const auto* lpv = root.get("loop_passes"); lpv && !lpv->is_null()) {
-      if (const auto* n = lpv->as_number()) {
-        out += ",\"loop_passes\":" + std::to_string(static_cast<int64_t>(std::llround(*n)));
-      }
+      out += ",\"loop_passes\":" + serialize_json_value(*lpv);
     }
     if (const auto* mv = root.get("media"); mv && !mv->is_null()) {
       out += ",\"media\":" + serialize_json_value(*mv);

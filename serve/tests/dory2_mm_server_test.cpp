@@ -1149,37 +1149,32 @@ void test_decide_advise_systemone_decisions(TestServerFixture& fx) {
   const std::string b64_png = encode_base64(build_test_png_rgb(16, 16, 23));
   const std::string b64_wav = encode_base64(build_test_wav_pcm16(16000, 800, 440.0f));
 
-  // 1. /v1/decide with PNG + WAV media[]
+  // 1. Public edge rejects removed custom /v1/decide and /v1/advise with 404.
+  {
+    const auto r_old1 = http_post(fx.port, "/v1/decide", R"({"state":"x","questions":{}})");
+    assert(r_old1.status == 404);
+    const auto r_old2 = http_post(fx.port, "/v1/advise", R"({"state":"x","questions":{}})");
+    assert(r_old2.status == 404);
+  }
+
+  // 2. /v1/systemone with PNG + WAV media[], worked examples inside criteria, score & noul
   {
     const auto r = http_post(
-        fx.port, "/v1/decide",
+        fx.port, "/v1/systemone",
         "{\"state\":\"x\",\"media\":["
         "{\"type\":\"image\",\"format\":\"png\",\"data\":\"" + b64_png + "\"},"
         "{\"type\":\"audio\",\"format\":\"wav\",\"data\":\"" + b64_wav + "\"}"
-        "],\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[\"ok\",\"err\"]}}}");
+        "],\"questions\":{"
+        "\"q\":{\"type\":\"choice\",\"instructions\":\"Pick\","
+        "\"criteria\":{\"ok\":{\"what\":\"normal\",\"examples\":[\"ok sample\"]},"
+        "\"err\":{\"what\":\"fault\",\"examples\":[\"err sample\"]}}},"
+        "\"qn\":{\"type\":\"noul\",\"instructions\":\"Is it ok?\"}}}");
     assert(r.status == 200);
     JsonValue j;
     assert(parse_json(r.body, j, err));
     assert(j.get("answers")->get("q")->get_str("choice").has_value());
+    assert(j.get("answers")->get("qn")->get("probability")->as_number() != nullptr);
     assert(j.get("usage")->get_i64("media_tokens") > 0);
-  }
-
-  // 2. /v1/advise across score, noul, urgency + cache_prompt:false
-  {
-    const auto r = http_post(
-        fx.port, "/v1/advise",
-        R"({"state":"x","cache_prompt":false,"questions":{
-            "qs":{"type":"score","criteria":["1","2"]},
-            "qn":{"type":"noul"},
-            "qu":{"type":"urgency","criteria":["1","2"]}}})");
-    assert(r.status == 200);
-    JsonValue j;
-    assert(parse_json(r.body, j, err));
-    const auto* ans = j.get("answers");
-    assert(ans && ans->get("qs")->get("score")->as_number() != nullptr);
-    assert(ans->get("qn")->get("noul")->as_number() != nullptr);
-    assert(ans->get("qu")->get("bin")->as_number() != nullptr);
-    assert(ans->get("qs")->get_str("why").has_value());
   }
 
   // 3. /v1/systemone with media[] + forwarded abstain_threshold & want_why
@@ -1244,7 +1239,7 @@ void test_fail_closed_errors_auth_oversize_503_and_499(TestServerFixture& fx) {
     assert(r2.status == 400);
 
     const auto r3 = http_post(
-        fx.port, "/v1/decide",
+        fx.port, "/v1/systemone",
         R"({"state":"x","cache_prompt":"false","questions":{"q":{"type":"noul"}}})");
     assert(r3.status == 400);
 
@@ -1494,9 +1489,9 @@ void test_batch_b_regressions(TestServerFixture& fx) {
             b64_png + "\"}}]}],\"max_tokens\":1}");
     assert(r_sibling.status == 200);
 
-    // Empty "media":[] on /v1/decide + Pixtral soft_tokens:32 succeed (200).
+    // Empty "media":[] on /v1/systemone + Pixtral soft_tokens:32 succeed (200).
     const auto r_empty_media = http_post(
-        fx.port, "/v1/decide",
+        fx.port, "/v1/systemone",
         R"({"state":"Literal <|image|> in docs","media":[],"questions":{"q":{"type":"choice","criteria":["a","b"]}}})");
     assert(r_empty_media.status == 200);
 
@@ -1622,8 +1617,17 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(tel->get_f64("loop_delta_norm").has_value());
     assert(tel->get_f64("cos_s3_s4").has_value());
 
-    const auto rr = http_post(
-        fx.port, "/v1/decide",
+    auto call_internal = [&](std::string body, bool advise = false) {
+      HttpRequest hreq;
+      hreq.method = "POST";
+      hreq.target = "/v1/systemone";
+      hreq.body = std::move(body);
+      const auto hres = advise ? fx.server.handle_advise_request(std::move(hreq))
+                               : fx.server.handle_decide_request(std::move(hreq));
+      return HttpResp{hres.http_status, "", hres.body};
+    };
+
+    const auto rr = call_internal(
         R"({"state":"lock","questions":{"route_model":{
             "type":"choice","ask":"Which model should take this task?",
             "criteria":["fast-small","deep-large"]}}})");
@@ -1640,6 +1644,16 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(jr.get("usage")->get_i64("output_tokens") == 0);
   }
 
+  auto call_internal_v3 = [&](std::string body, bool advise = false) {
+    HttpRequest hreq;
+    hreq.method = "POST";
+    hreq.target = "/v1/systemone";
+    hreq.body = std::move(body);
+    const auto hres = advise ? fx.server.handle_advise_request(std::move(hreq))
+                             : fx.server.handle_decide_request(std::move(hreq));
+    return HttpResp{hres.http_status, "", hres.body};
+  };
+
   // 3. Zero-token few-shot Ridge TTT (L37 recurrent exit + h_51) + LRU support cache hit!
   {
     const std::string body1 = R"({
@@ -1652,7 +1666,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
         }
       }
     })";
-    const auto r1 = http_post(fx.port, "/v1/decide", body1);
+    const auto r1 = call_internal_v3(body1);
     assert(r1.status == 200);
     JsonValue j1;
     assert(parse_json(r1.body, j1, err));
@@ -1678,7 +1692,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
         }
       }
     })";
-    const auto r2 = http_post(fx.port, "/v1/decide", body2);
+    const auto r2 = call_internal_v3(body2);
     assert(r2.status == 200);
     assert(fx.server.support_cache_hits() >= 2u);
   }
@@ -1686,8 +1700,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
   // 4. Lazy option-order reversal triggers strictly when margin < choice_rev_margin,
   //    and skips when choice_rev_margin == 0.0; cyclic choice_perms == 2 emits JS div & agree rate.
   {
-    const auto r_rev = http_post(
-        fx.port, "/v1/decide",
+    const auto r_rev = call_internal_v3(
         R"({"state":"b","choice_rev_margin":0.99,"fewshot_zs_fuse":0.0,
             "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
     assert(r_rev.status == 200);
@@ -1695,8 +1708,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(parse_json(r_rev.body, j_rev, err));
     assert(j_rev.get("answers")->get("q")->get_bool("choice_rev_applied") == true);
 
-    const auto r_norev = http_post(
-        fx.port, "/v1/decide",
+    const auto r_norev = call_internal_v3(
         R"({"state":"b","choice_rev_margin":0.0,"fewshot_zs_fuse":0.0,
             "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
     assert(r_norev.status == 200);
@@ -1704,8 +1716,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(parse_json(r_norev.body, j_norev, err));
     assert(j_norev.get("answers")->get("q")->get("choice_rev_applied") == nullptr);
 
-    const auto r_perm = http_post(
-        fx.port, "/v1/decide",
+    const auto r_perm = call_internal_v3(
         R"({"state":"c","choice_perms":2,"fewshot_zs_fuse":0.0,
             "questions":{"q":{"type":"choice","ask":"P","criteria":["a","b","c"]}}})");
     assert(r_perm.status == 200);
@@ -1719,8 +1730,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
 
   // 5. Few-shot prior debiasing (--fewshot-debias-gamma when zs_fuse == 0.0).
   {
-    const auto r_deb = http_post(
-        fx.port, "/v1/decide",
+    const auto r_deb = call_internal_v3(
         R"({"state":"Example 1.\nInput: x\nAnswer: ok\n\nNow decide this input:\ny",
             "fewshot_zs_fuse":0.0,"fewshot_debias_gamma":0.5,"choice_rev_margin":0.0,
             "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
@@ -1731,12 +1741,11 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(fx.server.prior_cache_size() >= 1u);
   }
 
-  // 6. House triggers substrate + /v1/advise journal_facts + /v1/systemone zero-token forwarding.
+  // 6. House triggers substrate + internal journal_facts + /v1/systemone & /v1/decisions forwarding.
   {
-    const auto r_adv = http_post(
-        fx.port, "/v1/advise",
+    const auto r_adv = call_internal_v3(
         R"({"state":"exited with status=1/FAILURE kernel panic",
-            "questions":{"u":{"type":"urgency","ask":"Urgent?"}}})");
+            "questions":{"u":{"type":"urgency","ask":"Urgent?"}}})", true);
     assert(r_adv.status == 200);
     JsonValue j_adv;
     assert(parse_json(r_adv.body, j_adv, err));
@@ -1776,8 +1785,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(jh_v4.get_str("dory_json_preface") == "off");
 
     // End-to-end zero-token 4-track determinist + universal prior + contender duel wave.
-    const auto r_det = http_post(
-        fx.port, "/v1/decide",
+    const auto r_det = call_internal_v3(
         R"({"state":"rt: 2ms","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
             "auto_clause_ledger":true,"worked_example_diff":true,
             "dory_json_preface":"on","choice_prior_debias_gamma":0.35,
@@ -1799,8 +1807,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
 
     // Palomar v2.1: prose/bullet telemetry with thousands commas (`50,000 requests each`) +
     // `dory_json_preface: "auto"` restraint on short/few-shot K>=5 schemas (`output_tokens == 0`).
-    const auto r_v21 = http_post(
-        fx.port, "/v1/decide",
+    const auto r_v21 = call_internal_v3(
         R"({"state":"- Matched-window errors (50,000 requests each): baseline 140, canary 215\n- p99 latency: baseline 0.25 s, canary 272 ms",
             "fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
             "auto_clause_ledger":true,"dory_json_preface":"auto",
@@ -1817,8 +1824,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(q_v21->get_bool("dory_json_preface_applied").value_or(false) == false);
 
     // Wide-fanout K=5 5-irrational Weyl-Klein quartet (zero generated tokens).
-    const auto r_wf = http_post(
-        fx.port, "/v1/decide",
+    const auto r_wf = call_internal_v3(
         R"({"state":"s","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
             "wide_fanout_cyclic":true,"contender_u_gate":0.0,
             "questions":{"q":{"type":"choice","ask":"K",
@@ -1829,33 +1835,33 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
     assert(j_wf.get("usage")->get_i64("output_tokens") == 0);
     assert(j_wf.get("answers")->get("q")->get_bool("wide_fanout_cyclic_applied") == true);
 
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","prompt_format":"bogus","questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","choice_prior_debias_gamma":3.0,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","contender_u_gate":-0.1,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","contender_duel_beta":1.5,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","dory_json_preface":"bogus","questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    // Per-request nano-plain override succeeds (200).
-    assert(http_post(fx.port, "/v1/decide",
+    // Per-request nano-plain override succeeds (200) over public /v1/systemone.
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","prompt_format":"nano-plain","fewshot_zs_fuse":0.0,"choice_rev_margin":0.0,
-                         "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})")
+                         "questions":{"q":{"type":"choice","instructions":"P","criteria":["ok","err"]}}})")
                .status == 200);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","fewshot_zs_fuse":1.5,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","choice_rev_margin":-0.1,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
-    assert(http_post(fx.port, "/v1/decide",
+    assert(http_post(fx.port, "/v1/systemone",
                      R"({"state":"s","choice_perms":99,"questions":{"q":{"type":"choice","criteria":["a","b"]}}})")
                .status == 400);
   }
@@ -2055,15 +2061,15 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     assert(parse_json(rh0.body, jh0, err));
     assert(jh0.get_bool("shared_prefix_cache") == false);
 
-    // Multi-pass /v1/decide on 0.0.0.0 without --shared-prefix-cache -> intra-request reuse!
-    const auto rd1 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, true));
+    // Multi-pass /v1/systemone on 0.0.0.0 without --shared-prefix-cache -> intra-request reuse!
+    const auto rd1 = http_post(fx.port, "/v1/systemone", make_decide_body(long_state_1, true));
     assert(rd1.status == 200);
     JsonValue jd1;
     assert(parse_json(rd1.body, jd1, err));
     assert(jd1.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
 
     // Parity against cache_prompt:false
-    const auto rd1_nc = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, false));
+    const auto rd1_nc = http_post(fx.port, "/v1/systemone", make_decide_body(long_state_1, false));
     assert(rd1_nc.status == 200);
     JsonValue jd1_nc;
     assert(parse_json(rd1_nc.body, jd1_nc, err));
@@ -2136,10 +2142,10 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     assert(parse_json(rh0.body, jh0, err));
     assert(jh0.get_bool("shared_prefix_cache") == true);
 
-    // Consecutive multi-shot /v1/decide calls with different target states sharing worked examples!
-    const auto rd1 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, true));
-    const auto rd2 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_2, true));
-    const auto rd3 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, true));
+    // Consecutive multi-shot /v1/systemone calls with different target states sharing worked examples!
+    const auto rd1 = http_post(fx.port, "/v1/systemone", make_decide_body(long_state_1, true));
+    const auto rd2 = http_post(fx.port, "/v1/systemone", make_decide_body(long_state_2, true));
+    const auto rd3 = http_post(fx.port, "/v1/systemone", make_decide_body(long_state_1, true));
     assert(rd1.status == 200 && rd2.status == 200 && rd3.status == 200);
     JsonValue jd1, jd2, jd3;
     assert(parse_json(rd1.body, jd1, err) && parse_json(rd2.body, jd2, err) &&

@@ -609,13 +609,13 @@ void test_http_edge_32mib_and_routes() {
 
   // Verify 2 MiB body passes framing (previously rejected at 1 MiB).
   const std::string big_body(2u << 20, 'x');
-  const std::string raw = build_http_post("/v1/decide", big_body);
+  const std::string raw = build_http_post("/v1/systemone", big_body);
   const HttpRequest parsed = parse_http_request(raw, cfg.max_body_bytes);
   assert(parsed.ok);
-  assert(parsed.target == "/v1/decide");
+  assert(parsed.target == "/v1/systemone");
   assert(parsed.body_view().size() == (2u << 20));
 
-  // Verify 405 on GET /v1/decide and 503 when handlers are unwired.
+  // Verify 405 on GET /v1/systemone, 503 when /v1/decisions is unwired, and 404 on removed /v1/decide.
   cfg.port = 0;
   cfg.workers = 2;
   HttpEdge edge(cfg);
@@ -624,11 +624,14 @@ void test_http_edge_32mib_and_routes() {
   const uint16_t port = edge.bound_port();
   std::thread t([&] { edge.serve_forever(); });
 
-  const std::string r_get = http_roundtrip(port, "GET /v1/decide HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+  const std::string r_get = http_roundtrip(port, "GET /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
   assert(r_get.find("405 Method Not Allowed") != std::string::npos);
 
-  const std::string r_unwired = http_roundtrip(port, build_http_post("/v1/advise", "{}"));
+  const std::string r_unwired = http_roundtrip(port, build_http_post("/v1/decisions", "{}"));
   assert(r_unwired.find("503 Service Unavailable") != std::string::npos);
+
+  const std::string r_removed = http_roundtrip(port, build_http_post("/v1/decide", "{}"));
+  assert(r_removed.find("404 Not Found") != std::string::npos);
 
   edge.stop();
   t.join();

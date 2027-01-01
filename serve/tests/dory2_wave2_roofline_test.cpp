@@ -1124,7 +1124,7 @@ void test_wave21_global_teff_posthoc_invariance_and_tq8_kv_snr_parity() {
 
     HttpRequest req{};
     req.method = "POST";
-    req.target = "/v1/decide";
+    req.target = "/v1/systemone";
     const std::string body =
         std::string("{\"state\":\"Inbound vendor pitch\","
                     "\"questions\":{\"triage\":{\"type\":\"choice\",\"temperature\":") +

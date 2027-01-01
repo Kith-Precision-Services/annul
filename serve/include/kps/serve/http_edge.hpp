@@ -102,8 +102,6 @@ class HttpEdge {
   void set_chat_handler(ChatHandler h) { chat_ = std::move(h); chat_request_ = {}; }
   void set_chat_request_handler(ChatRequestHandler h) { chat_request_ = std::move(h); chat_ = {}; }
   void set_completion_request_handler(ChatRequestHandler h) { completion_request_ = std::move(h); }
-  void set_decide_request_handler(ChatRequestHandler h) { decide_request_ = std::move(h); }
-  void set_advise_request_handler(ChatRequestHandler h) { advise_request_ = std::move(h); }
   void set_systemone_request_handler(ChatRequestHandler h) { systemone_request_ = std::move(h); }
   void set_decisions_request_handler(ChatRequestHandler h) { decisions_request_ = std::move(h); }
   void set_embeddings_request_handler(ChatRequestHandler h) { embeddings_request_ = std::move(h); }
@@ -150,8 +148,6 @@ class HttpEdge {
   ChatHandler chat_;
   ChatRequestHandler chat_request_;
   ChatRequestHandler completion_request_;
-  ChatRequestHandler decide_request_;
-  ChatRequestHandler advise_request_;
   ChatRequestHandler systemone_request_;
   ChatRequestHandler decisions_request_;
   ChatRequestHandler embeddings_request_;

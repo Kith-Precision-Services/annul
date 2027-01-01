@@ -328,6 +328,42 @@ cmake --build build-dory2-metal --target annul_dory2_serve -j
 ```
 *(Omit the four `--biweave-*` lines for text-only serving; `ced-tiny/` beside the Biweave kit and `config.json` beside the GGUF are picked up automatically.)*
 
+**Zero-generated-token structured decisions (`/v1/systemone` default, `/v1/decisions` beside it):**
+```sh
+# Default standard endpoint: POST /v1/systemone (supports criteria descriptions + worked examples + media[])
+curl -s http://127.0.0.1:8190/v1/systemone -H 'content-type: application/json' -d '{
+  "model": "dory2-4b",
+  "state": "Canary p99 latency rose from 250 ms to 272 ms across 50,000 requests.",
+  "questions": {
+    "decision": {
+      "type": "choice",
+      "instructions": "Choose the rollout action.",
+      "criteria": {
+        "promote": {"what": "Latency and errors within threshold", "examples": ["p99 steady at 250 ms"]},
+        "bake": {"what": "p99 latency increase > 8% with clean errors", "examples": ["p99 up 9%, 0 errors"]},
+        "rollback": {"what": "Error rate regression >= 0.15 pp", "examples": ["errors doubled"]}
+      }
+    }
+  }
+}'
+
+# OpenAI Decisions format: POST /v1/decisions
+curl -s http://127.0.0.1:8190/v1/decisions -H 'content-type: application/json' -d '{
+  "model": "dory2-4b",
+  "input": "Canary p99 latency rose from 250 ms to 272 ms across 50,000 requests.",
+  "questions": [{
+    "name": "decision",
+    "type": "choice",
+    "instructions": "Choose the rollout action.",
+    "choices": [
+      {"value": "promote", "description": "Latency and errors within threshold"},
+      {"value": "bake", "description": "p99 latency increase > 8% with clean errors"},
+      {"value": "rollback", "description": "Error rate regression >= 0.15 pp"}
+    ]
+  }]
+}'
+```
+
 **Intel Arc Pro B70 (`bmg-g31`, Catalyst-ZE, `35/35` `grf=128` 0-spill):**
 ```sh
 # 1. Compile and spill-audit the bmg-g31 Zebin offline (requires ocloc)

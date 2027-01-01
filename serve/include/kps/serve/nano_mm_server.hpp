@@ -795,12 +795,6 @@ class NanoMmServer {
   }
 
   void bind_http_edge(HttpEdge& edge) {
-    edge.set_decide_request_handler([this](HttpRequest&& req) {
-      return handle_decide_request(std::move(req));
-    });
-    edge.set_advise_request_handler([this](HttpRequest&& req) {
-      return handle_advise_request(std::move(req));
-    });
     edge.set_systemone_request_handler([this](HttpRequest&& req) {
       return handle_systemone_request(std::move(req));
     });
@@ -1099,7 +1093,7 @@ class NanoMmServer {
     body += "}" + said_about_keeping(root) + "}";
     HttpRequest sub;
     sub.method = "POST";
-    sub.target = "/v1/decide";
+    sub.target = "/v1/systemone";
     sub.body = std::move(body);
     sub.transport_cancelled = req.transport_cancelled;
     auto res = handle_decide_or_advise(std::move(sub), false);
@@ -1255,7 +1249,7 @@ class NanoMmServer {
     body += "}" + said_about_keeping(root) + "}";
     HttpRequest sub;
     sub.method = "POST";
-    sub.target = "/v1/decide";
+    sub.target = "/v1/systemone";
     sub.body = std::move(body);
     sub.transport_cancelled = req.transport_cancelled;
     auto res = handle_decide_or_advise(std::move(sub), false);
