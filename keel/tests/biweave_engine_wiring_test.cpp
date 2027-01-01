@@ -225,6 +225,84 @@ void test_harmony_and_mm_delimiter_sanitization() {
   std::cout << "[PASS] Harmony + Biweave fixed-point delimiter sanitization\n";
 }
 
+void test_cpu_ops_gemm_and_simd_parity() {
+  auto encode_bf16_le = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+  };
+  auto check_case = [&](int32_t M, int32_t N, int32_t K, int32_t threads) {
+    std::vector<float> x(static_cast<size_t>(M * K));
+    std::vector<float> w_f32(static_cast<size_t>(N * K));
+    std::vector<float> b_f32(static_cast<size_t>(N));
+    std::vector<uint8_t> w_bf16(static_cast<size_t>(N * K) * 2u);
+    std::vector<uint8_t> b_bf16(static_cast<size_t>(N) * 2u);
+
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.13f + 0.2f);
+    for (size_t i = 0; i < w_f32.size(); ++i) {
+      const float v = std::cos(static_cast<float>(i) * 0.17f - 0.3f) * 0.5f;
+      const uint16_t bf = encode_bf16_le(v);
+      w_bf16[2u * i + 0u] = static_cast<uint8_t>(bf & 0xFFu);
+      w_bf16[2u * i + 1u] = static_cast<uint8_t>((bf >> 8) & 0xFFu);
+      w_f32[i] = detail::bf16_to_f32(bf);
+    }
+    for (size_t i = 0; i < b_f32.size(); ++i) {
+      const float v = std::sin(static_cast<float>(i) * 0.29f) * 0.25f;
+      const uint16_t bf = encode_bf16_le(v);
+      b_bf16[2u * i + 0u] = static_cast<uint8_t>(bf & 0xFFu);
+      b_bf16[2u * i + 1u] = static_cast<uint8_t>((bf >> 8) & 0xFFu);
+      b_f32[i] = detail::bf16_to_f32(bf);
+    }
+
+    std::vector<float> y_bf16(static_cast<size_t>(M * N), 0.0f);
+    std::vector<float> y_f32(static_cast<size_t>(M * N), 0.0f);
+    std::vector<float> y_f32_b(static_cast<size_t>(M * N), 0.0f);
+    cpu_ops::linear_bf16_mt(x.data(), w_bf16.data(), b_bf16.data(), M, N, K, y_bf16.data(), threads);
+    cpu_ops::linear_f32_mt(x.data(), w_f32.data(), b_bf16.data(), M, N, K, y_f32.data(), threads);
+    cpu_ops::linear_f32_mt_bias_f32(x.data(), w_f32.data(), b_f32.data(), M, N, K, y_f32_b.data(), threads);
+
+    double max_err_bf16 = 0.0, max_err_f32 = 0.0, max_err_f32_b = 0.0;
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t n = 0; n < N; ++n) {
+        double ref = static_cast<double>(b_f32[static_cast<size_t>(n)]);
+        for (int32_t k = 0; k < K; ++k) {
+          ref += static_cast<double>(x[static_cast<size_t>(m * K + k)]) *
+                 static_cast<double>(w_f32[static_cast<size_t>(n * K + k)]);
+        }
+        const size_t idx = static_cast<size_t>(m * N + n);
+        max_err_bf16 = std::max(max_err_bf16, std::fabs(static_cast<double>(y_bf16[idx]) - ref));
+        max_err_f32 = std::max(max_err_f32, std::fabs(static_cast<double>(y_f32[idx]) - ref));
+        max_err_f32_b = std::max(max_err_f32_b, std::fabs(static_cast<double>(y_f32_b[idx]) - ref));
+      }
+    }
+    assert(max_err_bf16 < 1e-4);
+    assert(max_err_f32 < 1e-4);
+    assert(max_err_f32_b < 1e-4);
+  };
+
+  // Unaligned tail shapes (odd M, N not divisible by 4, K not divisible by 8/16),
+  // both single-threaded and default auto-thread threshold (< 262144 ops)
+  check_case(7, 19, 35, 1);
+  check_case(7, 19, 35, 0);
+  // Multi-threaded large shape (>= 262144 ops) exercising thread pool + 2x4 AVX2 path
+  check_case(33, 67, 131, 4);
+
+  // Verify dot_f32_fast and axpy_f32_fast on odd K
+  std::vector<float> a(37), b(37), dst(37, 1.5f);
+  double ref_dot = 0.0;
+  for (size_t i = 0; i < 37u; ++i) {
+    a[i] = static_cast<float>(i) * 0.1f - 1.7f;
+    b[i] = static_cast<float>(37u - i) * 0.07f;
+    ref_dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+  }
+  assert(std::fabs(static_cast<double>(cpu_ops::dot_f32_fast(a.data(), b.data(), 37u)) - ref_dot) < 1e-4);
+  cpu_ops::axpy_f32_fast(dst.data(), b.data(), 2.25f, 37u);
+  for (size_t i = 0; i < 37u; ++i) {
+    assert(std::fabs(dst[i] - (1.5f + 2.25f * b[i])) < 1e-5f);
+  }
+  std::cout << "[PASS] cpu_ops linear_bf16_mt / linear_f32_mt_bias_f32 / dot / axpy SIMD parity\n";
+}
+
 void test_engine_api_contracts() {
   kps::keel::HearthAqlEngine hearth;
   assert(!hearth.has_biweave_vision());
@@ -238,9 +316,48 @@ void test_engine_api_contracts() {
   hearth.clear_pending_multimodal_scatter();
 
   kps::keel::MuseGlimmerEngine muse;
+  assert(!muse.has_vision());
   assert(!muse.has_biweave_vision());
+  assert(!muse.biweave_vis_gpu_ready());
+  assert(!muse.vision_offload_host());
+  assert(muse.vision_weights_bytes() == 0u);
+  assert(muse.vision_host_weights_bytes() == 0u);
   assert(!muse.has_biweave_audio());
   assert(!muse.has_audio());
+
+  // Verify PP Stage-0 Biweave Vision IPC wire structs, opcodes, flags, and metadata contract.
+  {
+    using namespace kps::keel::muse_pp;
+    static_assert(static_cast<uint32_t>(PpIpcOpcode::LoadBiweaveVision) !=
+                  static_cast<uint32_t>(PpIpcOpcode::LoadVision));
+    static_assert(static_cast<uint32_t>(PpIpcOpcode::EncodeBiweaveVision) !=
+                  static_cast<uint32_t>(PpIpcOpcode::EncodeVision));
+    PpWorkerControl ctrl{};
+    pp_copy_cstr(ctrl.path_arg, sizeof(ctrl.path_arg), "/models/biweave_qwen4_vision_trunk.safetensors");
+    pp_copy_cstr(ctrl.path_arg2, sizeof(ctrl.path_arg2), "/models/biweave_muse_vision_proj.safetensors");
+    assert(std::string_view(ctrl.path_arg) == "/models/biweave_qwen4_vision_trunk.safetensors");
+    assert(std::string_view(ctrl.path_arg2) == "/models/biweave_muse_vision_proj.safetensors");
+    PpWorkerMeta meta{};
+    assert(meta.vis_loaded == 0 && meta.biweave_vis_loaded == 0 && meta.biweave_vis_gpu_ready == 0);
+    PpBiweaveVisionIpcHeader hdr{};
+    hdr.magic = kPpBiweaveVisionMagic;
+    hdr.n_clips = 2u;
+    hdr.total_merged = 36u;
+    hdr.text_dim = 6656u;
+    PpBiweaveVisionClipDesc desc{};
+    desc.grid_t = 1;
+    desc.grid_h = 4;
+    desc.grid_w = 4;
+    desc.merged_h = 2;
+    desc.merged_w = 2;
+    desc.num_patches = 16;
+    desc.num_merged_tokens = 4;
+    desc.source_frames = 1;
+    desc.flags = pp_biweave_vis_flag::kSingleImageFastPath;
+    assert(hdr.magic == kPpBiweaveVisionMagic);
+    assert((desc.flags & pp_biweave_vis_flag::kSingleImageFastPath) != 0u);
+    assert((desc.flags & pp_biweave_vis_flag::kOddTailDuplicated) == 0u);
+  }
 
   // Coexisting vision + audio CPU scatter + overlap rejection + nested audio delimiter sanitization.
   const int32_t M = 7;
@@ -540,6 +657,7 @@ int main() {
   test_projector_modes_and_rms_calibration();
   test_scatter_invariance_and_overwrite();
   test_harmony_and_mm_delimiter_sanitization();
+  test_cpu_ops_gemm_and_simd_parity();
   test_engine_api_contracts();
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   test_metal_gpu_biweave_vision_parity_and_speed();

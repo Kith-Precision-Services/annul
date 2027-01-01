@@ -49,6 +49,7 @@
 #include "kps/keel/catalyst_ze_runtime.hpp"
 #define ANNUL_MUSE_HAS_GPU 1
 #elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#include "kps/keel/biweave_metal_q8_engine.hpp"
 #include "kps/keel/catalyst_metal_runtime.hpp"
 #define ANNUL_MUSE_HAS_GPU 1
 #else
@@ -3397,6 +3398,10 @@ class MuseGlimmerEngine {
       vis_scratch_layout_ = {};
       biweave_vis_gpu_ready_ = false;
       biweave_vis_offload_host_ = false;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      biweave_vis_metal_q8_.reset();
+      biweave_vis_metal_ctx_.reset();
+#endif
       biweave_vis_host_weights_.clear();
       biweave_vis_host_weights_.shrink_to_fit();
       biweave_vis_host_proj_.clear();
@@ -8145,6 +8150,8 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* vis_scatter_rows_f32 = nullptr;
     const GpuKernelInfo* biweave_vis_pos_add_f32 = nullptr;
     const GpuKernelInfo* biweave_vis_merge_norm_bf16 = nullptr;
+    const GpuKernelInfo* biweave_dequant_q8_0_to_bf16 = nullptr;
+    const GpuKernelInfo* biweave_zero_tail_bf16_f32 = nullptr;
   };
 
   bool resolve_kernels(std::string& err) {
@@ -8314,6 +8321,8 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_scatter_rows_f32", k_.vis_scatter_rows_f32);
     (void)try_find_sub("k_biweave_vis_pos_add_f32", k_.biweave_vis_pos_add_f32);
     (void)try_find_sub("k_biweave_vis_merge_norm_bf16", k_.biweave_vis_merge_norm_bf16);
+    (void)try_find_sub("k_biweave_dequant_q8_0_to_bf16", k_.biweave_dequant_q8_0_to_bf16);
+    (void)try_find_sub("k_biweave_zero_tail_bf16_f32", k_.biweave_zero_tail_bf16_f32);
     if (!common_ok) return false;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
     (void)try_find_sub("k_muse_mxfp4_gemv_m2", k_.mxfp4_gemv_m2);
@@ -21656,11 +21665,13 @@ class MuseGlimmerEngine {
     m.prof_wait_ms = last_rf_wait_ms_;
     m.prof_tap_ms = last_rf_tap_ms_;
     m.prof_op_ms = last_op_ms_;
-    m.vis_loaded = vis_loaded_ ? 1 : 0;
-    m.vis_max_image_tokens = vis_max_image_tokens_;
-    m.vis_offload_host = (vis_loaded_ && vis_offload_host_) ? 1 : 0;
-    m.vis_weights_bytes = (vis_loaded_ && !vis_offload_host_) ? vis_weights_.total_bytes : 0u;
-    m.vis_host_weights_bytes = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
+    m.vis_loaded = (vis_loaded_ || biweave_vis_.loaded()) ? 1 : 0;
+    m.biweave_vis_loaded = biweave_vis_.loaded() ? 1 : 0;
+    m.biweave_vis_gpu_ready = biweave_vis_gpu_ready_ ? 1 : 0;
+    m.vis_max_image_tokens = biweave_vis_.loaded() ? biweave_vis_.max_image_tokens() : vis_max_image_tokens_;
+    m.vis_offload_host = vision_offload_host() ? 1 : 0;
+    m.vis_weights_bytes = static_cast<uint64_t>(vision_weights_bytes());
+    m.vis_host_weights_bytes = static_cast<uint64_t>(vision_host_weights_bytes());
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     m.device_vram_bytes = cuda_ ? static_cast<uint64_t>(cuda_->total_vram_bytes()) : 0u;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
@@ -22110,7 +22121,9 @@ class MuseGlimmerEngine {
       // Rows on their way are waited for only by what changes the buffers they travel in. Page work and drafting do not:
       // if they waited, a card would stand still for the visit its neighbour is still in, and in a ring at rest for ever.
       if (op == muse_pp::PpIpcOpcode::LoadModel || op == muse_pp::PpIpcOpcode::LoadDFlash2 || op == muse_pp::PpIpcOpcode::ConfigureTaps ||
-          op == muse_pp::PpIpcOpcode::LoadVision || op == muse_pp::PpIpcOpcode::EncodeVision || op == muse_pp::PpIpcOpcode::SetVisScatter) {
+          op == muse_pp::PpIpcOpcode::LoadVision || op == muse_pp::PpIpcOpcode::EncodeVision ||
+          op == muse_pp::PpIpcOpcode::LoadBiweaveVision || op == muse_pp::PpIpcOpcode::EncodeBiweaveVision ||
+          op == muse_pp::PpIpcOpcode::SetVisScatter) {
         ok = drain_cuda_async_pp(op_err);
       }
 #endif
@@ -23019,6 +23032,83 @@ class MuseGlimmerEngine {
                   if (static_cast<size_t>(vh->embeds_off) + ebytes > vshm.size()) {
                     ok = false;
                     op_err = "MuseGlimmerEngine: EncodeVision embeds buffer overflow";
+                  } else {
+                    if (ebytes > 0u) std::memcpy(vshm.data() + vh->embeds_off, embeds.data(), ebytes);
+                    vh->encode_ms = enc_ms;
+                  }
+                }
+              }
+            }
+            vshm.close();
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::LoadBiweaveVision) {
+        if (stage_idx != 0) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: LoadBiweaveVision is only valid on PP stage 0";
+        } else {
+          ok = load_biweave_vision_model(
+              std::filesystem::path(c->path_arg), std::filesystem::path(c->path_arg2), c->int_arg0, op_err);
+        }
+      } else if (op == muse_pp::PpIpcOpcode::EncodeBiweaveVision) {
+        if (stage_idx != 0 || !biweave_vis_.loaded()) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: EncodeBiweaveVision requires loaded Biweave vision model on PP stage 0";
+        } else {
+          muse_pp::PpShmRegion vshm;
+          ok = vshm.open_existing(std::string(c->path_arg), op_err);
+          if (ok) {
+            if (vshm.size() < sizeof(muse_pp::PpBiweaveVisionIpcHeader)) {
+              ok = false;
+              op_err = "MuseGlimmerEngine: EncodeBiweaveVision SHM too small";
+            } else {
+              auto* vh = reinterpret_cast<muse_pp::PpBiweaveVisionIpcHeader*>(vshm.data());
+              const size_t desc_bytes =
+                  static_cast<size_t>(vh->n_clips) * sizeof(muse_pp::PpBiweaveVisionClipDesc);
+              if (vh->magic != muse_pp::kPpBiweaveVisionMagic ||
+                  sizeof(muse_pp::PpBiweaveVisionIpcHeader) + desc_bytes > vshm.size()) {
+                ok = false;
+                op_err = "MuseGlimmerEngine: invalid EncodeBiweaveVision SHM header";
+              } else {
+                const auto* descs = reinterpret_cast<const muse_pp::PpBiweaveVisionClipDesc*>(
+                    vshm.data() + sizeof(muse_pp::PpBiweaveVisionIpcHeader));
+                std::vector<biweave_vision::PreprocessedBiweaveClip> clips(vh->n_clips);
+                for (uint32_t ii = 0u; ii < vh->n_clips && ok; ++ii) {
+                  const auto& d = descs[ii];
+                  const size_t pbytes = static_cast<size_t>(d.patch_count) * sizeof(float);
+                  if (d.patch_off > vshm.size() || pbytes > vshm.size() - d.patch_off) {
+                    ok = false;
+                    op_err = "MuseGlimmerEngine: EncodeBiweaveVision patch slice out of bounds";
+                    break;
+                  }
+                  auto& cl = clips[ii];
+                  cl.grid_t = d.grid_t;
+                  cl.grid_h = d.grid_h;
+                  cl.grid_w = d.grid_w;
+                  cl.merged_h = d.merged_h;
+                  cl.merged_w = d.merged_w;
+                  cl.num_patches = d.num_patches;
+                  cl.num_merged_tokens = d.num_merged_tokens;
+                  cl.source_frames = d.source_frames;
+                  cl.is_single_image_fast_path =
+                      (d.flags & muse_pp::pp_biweave_vis_flag::kSingleImageFastPath) != 0u;
+                  cl.odd_tail_duplicated =
+                      (d.flags & muse_pp::pp_biweave_vis_flag::kOddTailDuplicated) != 0u;
+                  cl.content_hash = d.content_hash;
+                  auto& dst_vec = cl.is_single_image_fast_path ? cl.patches_2d_f32 : cl.patches_3d_f32;
+                  dst_vec.resize(static_cast<size_t>(d.patch_count));
+                  if (pbytes > 0u) {
+                    std::memcpy(dst_vec.data(), vshm.data() + d.patch_off, pbytes);
+                  }
+                }
+                std::vector<float> embeds;
+                double enc_ms = 0.0;
+                if (ok) ok = encode_biweave_clips(clips, embeds, enc_ms, op_err);
+                if (ok) {
+                  const size_t ebytes = embeds.size() * sizeof(float);
+                  if (vh->embeds_off > vshm.size() || ebytes > vshm.size() - vh->embeds_off) {
+                    ok = false;
+                    op_err = "MuseGlimmerEngine: EncodeBiweaveVision embeds buffer overflow";
                   } else {
                     if (ebytes > 0u) std::memcpy(vshm.data() + vh->embeds_off, embeds.data(), ebytes);
                     vh->encode_ms = enc_ms;
@@ -36553,6 +36643,10 @@ class MuseGlimmerEngine {
   biweave_audio::BiweaveAudioPipeline biweave_aud_{};
   bool biweave_vis_gpu_ready_ = false;
   bool biweave_vis_offload_host_ = false;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+  std::unique_ptr<biweave_metal::BiweaveMetalContext> biweave_vis_metal_ctx_;
+  std::unique_ptr<biweave_metal::BiweaveQwen4MetalQ8Engine> biweave_vis_metal_q8_;
+#endif
   biweave_vision::BiweaveQwen4WeightsLayout biweave_vis_weights_{};
   GpuBuf biweave_vis_weights_slab_{};
   GpuBuf biweave_vis_proj_slab_{};
@@ -36569,8 +36663,16 @@ class MuseGlimmerEngine {
   int32_t biweave_vis_scratch_cap_segs_ = 0;
 
  public:
-  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
-  [[nodiscard]] bool biweave_vis_gpu_ready() const noexcept { return biweave_vis_gpu_ready_; }
+  [[nodiscard]] bool has_biweave_vision() const noexcept {
+    if (biweave_vis_.loaded()) return true;
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().biweave_vis_loaded != 0;
+    return false;
+  }
+  [[nodiscard]] bool biweave_vis_gpu_ready() const noexcept {
+    if (biweave_vis_gpu_ready_) return true;
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().biweave_vis_gpu_ready != 0;
+    return false;
+  }
   [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
   [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
   [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
@@ -36581,6 +36683,19 @@ class MuseGlimmerEngine {
       const std::filesystem::path& projector_path,
       int32_t max_image_tokens,
       std::string& err) {
+    if (pp_active()) {
+#if ANNUL_MUSE_HAS_PP_GPU
+      if (!model_loaded_) {
+        err = "MuseGlimmerEngine: load_model_dir must run before load_biweave_vision_model";
+        return false;
+      }
+      auto* c = pp_ipc_->ctrl(0);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), trunk_path.string());
+      muse_pp::pp_copy_cstr(c->path_arg2, sizeof(c->path_arg2), projector_path.string());
+      c->int_arg0 = max_image_tokens;
+      return pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::LoadBiweaveVision, err);
+#endif
+    }
     auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForMuseGlimmer15();
     if (arch_.dim > 0) cfg.text_hidden_size = arch_.dim;
     if (!biweave_vis_.load(trunk_path, projector_path, cfg, max_image_tokens, err)) {
@@ -36588,6 +36703,9 @@ class MuseGlimmerEngine {
     }
     biweave_vis_gpu_ready_ = false;
     biweave_vis_offload_host_ = false;
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    biweave_vis_metal_q8_.reset();
+#endif
     gpu_free(biweave_vis_weights_slab_);
     gpu_free(biweave_vis_proj_slab_);
     gpu_free(biweave_vis_scratch_slab_);
@@ -36598,14 +36716,40 @@ class MuseGlimmerEngine {
     biweave_vis_scratch_cap_patches_ = 0;
     biweave_vis_scratch_cap_segs_ = 0;
 
-    // Upload Qwen4 ViT trunk + BF16 vision_proj to GPU (or pack into host streaming buffers
-    // when --vision-offload host is requested, keeping 0 MiB idle VRAM) whenever GPU kernels exist.
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    // On Apple Silicon Metal, a Q8_0 GGUF trunk runs natively on the Metal GPU via
+    // BiweaveQwen4MetalQ8Engine (simdgroup_float8x8 Q8_0 GEMM + FlashAttention-2 SDPA).
+    if (biweave_vis_.is_q8_gguf() && !pp_active()) {
+      std::string metal_err;
+      if (!biweave_vis_metal_ctx_) {
+        biweave_vis_metal_ctx_ = std::make_unique<biweave_metal::BiweaveMetalContext>();
+      }
+      if (biweave_vis_metal_ctx_->init(metal_err)) {
+        auto eng = std::make_unique<biweave_metal::BiweaveQwen4MetalQ8Engine>();
+        if (eng->load(*biweave_vis_metal_ctx_, trunk_path, metal_err, cfg)) {
+          biweave_vis_metal_q8_ = std::move(eng);
+          biweave_vis_gpu_ready_ = true;
+          return true;
+        }
+      }
+      // Graceful fallback to CPU Q8_0 GGUF engine if Metal Q8 shaders are unavailable.
+      return true;
+    }
+#endif
+
+    // Upload Qwen4 ViT trunk (BF16 safetensors or Q8_0 GGUF) + BF16 vision_proj to GPU (or pack
+    // into host streaming buffers when --vision-offload host is requested, keeping 0 MiB idle
+    // VRAM) whenever GPU kernels exist. Existing .safetensors paths remain 100% untouched.
+    const bool is_q8_gguf = biweave_vis_.is_q8_gguf();
     const bool has_bw_gpu_kernels =
         initialized_ && !pp_active() &&
         k_.vis_bf16_wmma64 != nullptr && k_.vis_layernorm_bf16 != nullptr &&
         k_.vis_rope2d_f32 != nullptr && k_.vis_attn_f32 != nullptr &&
         k_.vis_rmsnorm_f32 != nullptr && k_.biweave_vis_pos_add_f32 != nullptr &&
         k_.biweave_vis_merge_norm_bf16 != nullptr &&
+        (!is_q8_gguf ||
+         (k_.biweave_dequant_q8_0_to_bf16 != nullptr &&
+          k_.biweave_zero_tail_bf16_f32 != nullptr)) &&
         biweave_vis_.projector().norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm;
     if (has_bw_gpu_kernels) {
       const bool offload_host = opts_.vision_offload_host;
@@ -36613,31 +36757,33 @@ class MuseGlimmerEngine {
       GpuBuf next_trunk_slab{};
       std::vector<uint8_t> next_host_w;
       std::string gpu_err;
-      const bool trunk_ok = biweave_vision::load_biweave_qwen4_weights_to_slab(
-          trunk_path, next_w,
-          [&](size_t bytes, uint64_t* base_va, std::string& aerr) -> bool {
-            if (offload_host) {
-              next_host_w.resize(bytes);
-              *base_va = 0ull;
-              return true;
-            }
-            if (!gpu_alloc_device(bytes, 4096u, next_trunk_slab, aerr)) return false;
-            *base_va = next_trunk_slab.va;
-            return true;
-          },
-          [&](uint64_t dst_va, const void* src, size_t bytes, std::string& herr) -> bool {
-            if (offload_host) {
-              const size_t off = static_cast<size_t>(dst_va);
-              if (off + bytes > next_host_w.size()) {
-                herr = "MuseGlimmerEngine: Biweave vision host slab overflow";
-                return false;
-              }
-              std::memcpy(next_host_w.data() + off, src, bytes);
-              return true;
-            }
-            return gpu_h2d(next_trunk_slab, static_cast<size_t>(dst_va - next_trunk_slab.va), src, bytes, herr);
-          },
-          gpu_err, cfg);
+      auto alloc_cb = [&](size_t bytes, uint64_t* base_va, std::string& aerr) -> bool {
+        if (offload_host) {
+          next_host_w.resize(bytes);
+          *base_va = 0ull;
+          return true;
+        }
+        if (!gpu_alloc_device(bytes, 4096u, next_trunk_slab, aerr)) return false;
+        *base_va = next_trunk_slab.va;
+        return true;
+      };
+      auto h2d_cb = [&](uint64_t dst_va, const void* src, size_t bytes, std::string& herr) -> bool {
+        if (offload_host) {
+          const size_t off = static_cast<size_t>(dst_va);
+          if (off + bytes > next_host_w.size()) {
+            herr = "MuseGlimmerEngine: Biweave vision host slab overflow";
+            return false;
+          }
+          std::memcpy(next_host_w.data() + off, src, bytes);
+          return true;
+        }
+        return gpu_h2d(next_trunk_slab, static_cast<size_t>(dst_va - next_trunk_slab.va), src, bytes, herr);
+      };
+      const bool trunk_ok = is_q8_gguf
+          ? biweave_vision::load_biweave_qwen4_q8_weights_to_slab(
+                trunk_path, next_w, alloc_cb, h2d_cb, gpu_err, cfg)
+          : biweave_vision::load_biweave_qwen4_weights_to_slab(
+                trunk_path, next_w, alloc_cb, h2d_cb, gpu_err, cfg);
       if (trunk_ok) {
         auto align256 = [](size_t v) noexcept -> size_t { return (v + 255u) & ~size_t{255u}; };
         const auto& pr = biweave_vis_.projector();
@@ -36720,19 +36866,117 @@ class MuseGlimmerEngine {
       std::vector<float>& out_embeds_f32,
       double& out_encode_ms,
       std::string& err) {
+    if (pp_active() && !pp_worker_meta_.empty() && pp_worker_meta_.front().biweave_vis_loaded != 0) {
+#if ANNUL_MUSE_HAS_PP_GPU
+      out_embeds_f32.clear();
+      out_encode_ms = 0.0;
+      if (clips.empty()) return true;
+      const uint32_t td = static_cast<uint32_t>(arch_.dim);
+      size_t off = sizeof(muse_pp::PpBiweaveVisionIpcHeader) +
+                   clips.size() * sizeof(muse_pp::PpBiweaveVisionClipDesc);
+      std::vector<muse_pp::PpBiweaveVisionClipDesc> descs(clips.size());
+      size_t total_merged = 0;
+      for (size_t i = 0; i < clips.size(); ++i) {
+        const auto& cl = clips[i];
+        const auto& src_vec = cl.is_single_image_fast_path ? cl.patches_2d_f32 : cl.patches_3d_f32;
+        off = muse_pp::pp_align_up(off, 64u);
+        descs[i].grid_t = cl.grid_t;
+        descs[i].grid_h = cl.grid_h;
+        descs[i].grid_w = cl.grid_w;
+        descs[i].merged_h = cl.merged_h;
+        descs[i].merged_w = cl.merged_w;
+        descs[i].num_patches = cl.num_patches;
+        descs[i].num_merged_tokens = cl.num_merged_tokens;
+        descs[i].source_frames = cl.source_frames;
+        descs[i].flags =
+            (cl.is_single_image_fast_path ? muse_pp::pp_biweave_vis_flag::kSingleImageFastPath : 0u) |
+            (cl.odd_tail_duplicated ? muse_pp::pp_biweave_vis_flag::kOddTailDuplicated : 0u);
+        descs[i].content_hash = cl.content_hash;
+        descs[i].patch_off = off;
+        descs[i].patch_count = src_vec.size();
+        off += src_vec.size() * sizeof(float);
+        total_merged += static_cast<size_t>(cl.num_merged_tokens);
+      }
+      off = muse_pp::pp_align_up(off, 64u);
+      const size_t embeds_off = off;
+      const size_t embeds_bytes = total_merged * static_cast<size_t>(td) * sizeof(float);
+      const size_t total_bytes = embeds_off + embeds_bytes;
+      const uint64_t seq = pp_vis_shm_seq_.fetch_add(1u, std::memory_order_relaxed);
+      const std::string sname = "/annul_pp_bwvis_" + std::to_string(::getpid()) + "_" + std::to_string(seq);
+      muse_pp::PpShmRegion vshm;
+      if (!vshm.create(sname, total_bytes, err)) return false;
+      muse_pp::PpBiweaveVisionIpcHeader vh{};
+      vh.magic = muse_pp::kPpBiweaveVisionMagic;
+      vh.n_clips = static_cast<uint32_t>(clips.size());
+      vh.total_merged = static_cast<uint32_t>(total_merged);
+      vh.text_dim = td;
+      vh.embeds_off = static_cast<uint64_t>(embeds_off);
+      std::memcpy(vshm.data(), &vh, sizeof(vh));
+      std::memcpy(vshm.data() + sizeof(vh), descs.data(), descs.size() * sizeof(descs[0]));
+      for (size_t i = 0; i < clips.size(); ++i) {
+        const auto& cl = clips[i];
+        const auto& src_vec = cl.is_single_image_fast_path ? cl.patches_2d_f32 : cl.patches_3d_f32;
+        const size_t pbytes = src_vec.size() * sizeof(float);
+        if (pbytes > 0u) {
+          std::memcpy(vshm.data() + descs[i].patch_off, src_vec.data(), pbytes);
+        }
+      }
+      auto* c = pp_ipc_->ctrl(0);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), vshm.name());
+      if (!pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::EncodeBiweaveVision, err)) return false;
+      std::memcpy(&vh, vshm.data(), sizeof(vh));
+      out_encode_ms = vh.encode_ms;
+      out_embeds_f32.resize(total_merged * static_cast<size_t>(td));
+      if (embeds_bytes > 0u) std::memcpy(out_embeds_f32.data(), vshm.data() + embeds_off, embeds_bytes);
+      return true;
+#endif
+    }
     if (!biweave_vis_gpu_ready_) {
       return encode_biweave_clips_cpu(clips, out_embeds_f32, out_encode_ms, err);
     }
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    if (biweave_vis_metal_q8_ && biweave_vis_metal_q8_->loaded()) {
+      out_embeds_f32.clear();
+      out_encode_ms = 0.0;
+      if (clips.empty()) return true;
+      const auto t0 = std::chrono::steady_clock::now();
+      size_t total_tokens = 0u;
+      for (const auto& c : clips) {
+        if (c.num_merged_tokens <= 0) {
+          err = "MuseGlimmerEngine: Biweave clip has zero merged tokens";
+          return false;
+        }
+        total_tokens += static_cast<size_t>(c.num_merged_tokens);
+      }
+      out_embeds_f32.reserve(total_tokens * static_cast<size_t>(biweave_vis_.projector().out_dim));
+      std::vector<float> merged_4608;
+      std::vector<float> clip_proj;
+      for (const auto& clip : clips) {
+        if (!biweave_vis_metal_q8_->encode_trunk(clip, merged_4608, err)) return false;
+        biweave_vis_.projector().forward(merged_4608, clip.num_merged_tokens, clip_proj);
+        out_embeds_f32.insert(out_embeds_f32.end(), clip_proj.begin(), clip_proj.end());
+      }
+      out_encode_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+      return true;
+    }
+#endif
     out_embeds_f32.clear();
     out_encode_ms = 0.0;
     if (clips.empty()) return true;
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto& cfg = biweave_vis_weights_.cfg;
+    const bool is_q8_gguf = biweave_vis_weights_.is_q8_gguf;
     const int32_t D = cfg.hidden_size;            // 1152
     const int32_t H = cfg.num_heads;              // 16
     const int32_t HD = cfg.head_dim;              // 72
     const int32_t F = cfg.intermediate_size;      // 4304
+    const int32_t F_eff =
+        (is_q8_gguf && biweave_vis_weights_.intermediate_size_padded >= F)
+            ? biweave_vis_weights_.intermediate_size_padded
+            : F;
     const int32_t MD = cfg.merged_hidden_size();  // 4608
     const int32_t TD = biweave_vis_proj_out_dim_; // 6656
     const int32_t PD3 = cfg.patch_dim_3d();       // 1536
@@ -36772,10 +37016,13 @@ class MuseGlimmerEngine {
     const size_t q_f32_off      = push(static_cast<size_t>(cap_S) * static_cast<size_t>(D) * 4u);
     const size_t k_f32_off      = push(static_cast<size_t>(cap_S) * static_cast<size_t>(D) * 4u);
     const size_t v_f32_off      = push(static_cast<size_t>(cap_S) * static_cast<size_t>(D) * 4u);
-    const size_t mlp_bf16_off   = push(static_cast<size_t>(cap_S) * static_cast<size_t>(F) * 2u);
+    const size_t mlp_bf16_off   = push(static_cast<size_t>(cap_S) * static_cast<size_t>(F_eff) * 2u);
     const size_t merged_bf16_off = push(static_cast<size_t>(cap_S) * static_cast<size_t>(D) * 2u);
     const size_t proj_mid_bf16_off = push(static_cast<size_t>(cap_N) * static_cast<size_t>(TD) * 2u);
     const size_t out_f32_off    = push(static_cast<size_t>(cap_N) * static_cast<size_t>(TD) * 4u);
+    const size_t dequant_bf16_off = is_q8_gguf
+        ? push(static_cast<size_t>(std::max(D, F_eff)) * static_cast<size_t>(D) * 2u)
+        : 0u;
     const size_t pos_idx_off    = push(static_cast<size_t>(cap_S) * 4u * sizeof(int32_t));
     const size_t pos_w_off      = push(static_cast<size_t>(cap_S) * 4u * sizeof(float));
     const size_t rope_cos_off   = push(static_cast<size_t>(cap_S) * static_cast<size_t>(HD) * sizeof(float));
@@ -36892,6 +37139,29 @@ class MuseGlimmerEngine {
             }, err);
       };
 
+      auto emit_layer_gemm = [&](GpuBurst& burst, uint64_t x_va, uint64_t w_va, uint64_t b_va,
+                                 uint64_t o_f32, uint64_t o_bf16,
+                                 int32_t M, int32_t No, int32_t Ko,
+                                 int32_t add_res, int32_t act_gelu) -> bool {
+        if (!is_q8_gguf) {
+          return emit_gemm(burst, x_va, w_va, b_va, o_f32, o_bf16, M, No, Ko, add_res, act_gelu);
+        }
+        const uint64_t n_blocks =
+            static_cast<uint64_t>(No) * static_cast<uint64_t>(Ko >> 5);
+        const uint32_t grid_x = static_cast<uint32_t>((n_blocks + 7u) / 8u);
+        if (!burst.emit(
+                k_.biweave_dequant_q8_0_to_bf16, grid_x, 1u, 1u, 256u, 1u, 1u,
+                [&](GpuArgPacker& kp) {
+                  return kp.push_ptr(w_va, err) &&
+                         kp.push_ptr(sva(dequant_bf16_off), err) &&
+                         kp.push<int32_t>(No, err) && kp.push<int32_t>(Ko, err);
+                }, err)) {
+          return false;
+        }
+        return emit_gemm(burst, x_va, sva(dequant_bf16_off), b_va, o_f32, o_bf16,
+                         M, No, Ko, add_res, act_gelu);
+      };
+
       const int32_t n_segs = static_cast<int32_t>(sched.cu_seqlens.size()) - 1;
       const int32_t seg_len = clip.grid_h * clip.grid_w;
 
@@ -36922,9 +37192,9 @@ class MuseGlimmerEngine {
                 }, err)) {
           return false;
         }
-        if (!emit_gemm(burst, sva(norm_bf16_off), lp.q_w, lp.q_b, sva(q_f32_off), 0ull, S, D, D, 0, 0) ||
-            !emit_gemm(burst, sva(norm_bf16_off), lp.k_w, lp.k_b, sva(k_f32_off), 0ull, S, D, D, 0, 0) ||
-            !emit_gemm(burst, sva(norm_bf16_off), lp.v_w, lp.v_b, sva(v_f32_off), 0ull, S, D, D, 0, 0)) {
+        if (!emit_layer_gemm(burst, sva(norm_bf16_off), lp.q_w, lp.q_b, sva(q_f32_off), 0ull, S, D, D, 0, 0) ||
+            !emit_layer_gemm(burst, sva(norm_bf16_off), lp.k_w, lp.k_b, sva(k_f32_off), 0ull, S, D, D, 0, 0) ||
+            !emit_layer_gemm(burst, sva(norm_bf16_off), lp.v_w, lp.v_b, sva(v_f32_off), 0ull, S, D, D, 0, 0)) {
           return false;
         }
         if (!burst.emit(
@@ -36957,7 +37227,7 @@ class MuseGlimmerEngine {
                 }, err)) {
           return false;
         }
-        if (!emit_gemm(burst, sva(norm_bf16_off), lp.proj_w, lp.proj_b, sva(hidden_f32_off), 0ull, S, D, D, 1, 0)) {
+        if (!emit_layer_gemm(burst, sva(norm_bf16_off), lp.proj_w, lp.proj_b, sva(hidden_f32_off), 0ull, S, D, D, 1, 0)) {
           return false;
         }
         if (!burst.emit(
@@ -36971,8 +37241,23 @@ class MuseGlimmerEngine {
                 }, err)) {
           return false;
         }
-        return emit_gemm(burst, sva(norm_bf16_off), lp.fc1_w, lp.fc1_b, 0ull, sva(mlp_bf16_off), S, F, D, 0, 2) &&
-               emit_gemm(burst, sva(mlp_bf16_off), lp.fc2_w, lp.fc2_b, sva(hidden_f32_off), 0ull, S, D, F, 1, 0);
+        if (!emit_layer_gemm(burst, sva(norm_bf16_off), lp.fc1_w, lp.fc1_b, 0ull, sva(mlp_bf16_off), S, F_eff, D, 0, 2)) {
+          return false;
+        }
+        if (is_q8_gguf && F_eff > F) {
+          if (!burst.emit(
+                  k_.biweave_zero_tail_bf16_f32, static_cast<uint32_t>(S), 1u, 1u, 64u, 1u, 1u,
+                  [&](GpuArgPacker& kp) {
+                    return kp.push_ptr(0ull, err) &&
+                           kp.push_ptr(sva(mlp_bf16_off), err) &&
+                           kp.push<int32_t>(S, err) &&
+                           kp.push<int32_t>(F_eff, err) &&
+                           kp.push<int32_t>(F, err);
+                  }, err)) {
+            return false;
+          }
+        }
+        return emit_layer_gemm(burst, sva(mlp_bf16_off), lp.fc2_w, lp.fc2_b, sva(hidden_f32_off), 0ull, S, D, F_eff, 1, 0);
       };
 
       auto emit_merge_norm = [&](GpuBurst& burst, uint64_t mn_w, uint64_t mn_b) -> bool {
@@ -37000,7 +37285,7 @@ class MuseGlimmerEngine {
       };
 
       if (!biweave_vis_offload_host_) {
-        GpuBurst burst(this, 384u);
+        GpuBurst burst(this, is_q8_gguf ? 768u : 384u);
         if (!emit_pre(burst, biweave_vis_weights_.patch_embed_3d_w,
                       biweave_vis_weights_.patch_embed_b, biweave_vis_weights_.pos_embed_w)) {
           return false;
@@ -37039,7 +37324,7 @@ class MuseGlimmerEngine {
                        biweave_vis_weights_.layer_bytes[static_cast<size_t>(l)], err)) {
             return false;
           }
-          GpuBurst layer_burst(this, 16u);
+          GpuBurst layer_burst(this, is_q8_gguf ? 32u : 16u);
           if (!emit_layer(layer_burst, biweave_vis_weights_.rebased_layer(l, sva_stage)) ||
               !layer_burst.flush(err)) {
             return false;
@@ -37134,11 +37419,16 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] bool has_vision() const noexcept {
+    if (biweave_vis_.loaded()) return true;
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_loaded != 0;
-    return vis_loaded_ || biweave_vis_.loaded();
+    return vis_loaded_;
   }
   [[nodiscard]] bool vision_offload_host() const noexcept {
-    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_offload_host != 0;
+    if (pp_active() && !pp_worker_meta_.empty()) {
+      if (pp_worker_meta_.front().vis_loaded != 0) return pp_worker_meta_.front().vis_offload_host != 0;
+      if (biweave_vis_.loaded()) return !biweave_vis_gpu_ready_ || biweave_vis_offload_host_;
+      return false;
+    }
     if (vis_loaded_) return vis_offload_host_;
     if (biweave_vis_.loaded()) return !biweave_vis_gpu_ready_ || biweave_vis_offload_host_;
     return false;
@@ -37154,10 +37444,12 @@ class MuseGlimmerEngine {
     return 0u;
   }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
+    size_t b = 0u;
     if (pp_active() && !pp_worker_meta_.empty()) {
-      return static_cast<size_t>(pp_worker_meta_.front().vis_host_weights_bytes);
+      b = static_cast<size_t>(pp_worker_meta_.front().vis_host_weights_bytes);
+    } else if (vis_loaded_ && vis_offload_host_) {
+      b = vis_host_weights_.size();
     }
-    size_t b = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
     if (biweave_vis_.loaded()) {
       if (biweave_vis_gpu_ready_ && biweave_vis_offload_host_) {
         b += biweave_vis_host_weights_.size() + biweave_vis_host_proj_.size();
@@ -37168,8 +37460,9 @@ class MuseGlimmerEngine {
     return b;
   }
   [[nodiscard]] int32_t vision_max_image_tokens() const noexcept {
+    if (biweave_vis_.loaded()) return biweave_vis_.max_image_tokens();
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_max_image_tokens;
-    return biweave_vis_.loaded() ? biweave_vis_.max_image_tokens() : vis_max_image_tokens_;
+    return vis_max_image_tokens_;
   }
 
   bool load_vision_model(const std::filesystem::path& path, int32_t max_image_tokens, std::string& err) {

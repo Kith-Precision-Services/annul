@@ -55,12 +55,8 @@ class Dory2BiweaveMultimodal {
   [[nodiscard]] bool has_audio() const noexcept { return bank_.has_hearing_primary(); }
   [[nodiscard]] bool has_biweave_audio() const noexcept { return bank_.has_hearing_primary(); }
   [[nodiscard]] bool has_ast_tagger() const noexcept { return bank_.has_ast_tagger(); }
-  [[nodiscard]] bool has_pending_scatter() const noexcept {
-    return pending_active_ && !pending_entries_.empty();
-  }
-  [[nodiscard]] size_t pending_scatter_count() const noexcept {
-    return pending_active_ ? pending_entries_.size() : 0u;
-  }
+  [[nodiscard]] bool has_pending_scatter() const noexcept { return overrides_.active(); }
+  [[nodiscard]] size_t pending_scatter_count() const noexcept { return overrides_.count(); }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
     return bank_.slot(biweave::ModalitySlotId::VisionPrimaryQwen4Vit).weights_bytes;
   }
@@ -231,76 +227,10 @@ class Dory2BiweaveMultimodal {
       std::span<const int32_t> aud_rows,
       int32_t hidden_size,
       std::string& err) {
-    clear_pending_multimodal_scatter();
-    if (vis_rows.empty() && aud_rows.empty()) {
-      if (!vis_embeds_f32.empty() || !aud_embeds_f32.empty()) {
-        err = "Dory2BiweaveMultimodal: non-empty embeds with empty row indices";
-        return false;
-      }
-      return true;
-    }
-    if (hidden_size <= 0) {
-      err = "Dory2BiweaveMultimodal: invalid hidden_size";
-      return false;
-    }
-    const size_t D = static_cast<size_t>(hidden_size);
-    if (vis_embeds_f32.size() != vis_rows.size() * D) {
-      err = "Dory2BiweaveMultimodal: vision embedding size mismatch";
-      return false;
-    }
-    if (aud_embeds_f32.size() != aud_rows.size() * D) {
-      err = "Dory2BiweaveMultimodal: audio embedding size mismatch";
-      return false;
-    }
-
-    const size_t total_rows = vis_rows.size() + aud_rows.size();
-    std::unordered_set<int32_t> seen;
-    seen.reserve(total_rows * 2u);
-    pending_entries_.reserve(total_rows);
-    pending_embeds_.reserve(total_rows * D);
-
-    auto stage_group = [&](std::span<const float> embs, std::span<const int32_t> rows,
-                           const char* label) -> bool {
-      for (size_t i = 0; i < rows.size(); ++i) {
-        const int32_t r = rows[i];
-        if (r < 0) {
-          err = std::string("Dory2BiweaveMultimodal: negative ") + label + " row index";
-          clear_pending_multimodal_scatter();
-          return false;
-        }
-        if (!seen.insert(r).second) {
-          err = "Dory2BiweaveMultimodal: duplicate or overlapping multimodal scatter row index";
-          clear_pending_multimodal_scatter();
-          return false;
-        }
-        const size_t slot_idx = pending_entries_.size();
-        pending_entries_.push_back(ScatterEntry{r, slot_idx});
-        const float* src = embs.data() + i * D;
-        pending_embeds_.insert(pending_embeds_.end(), src, src + D);
-      }
-      return true;
-    };
-
-    if (!stage_group(vis_embeds_f32, vis_rows, "vision") ||
-        !stage_group(aud_embeds_f32, aud_rows, "audio")) {
-      return false;
-    }
-
-    std::sort(pending_entries_.begin(), pending_entries_.end(),
-              [](const ScatterEntry& a, const ScatterEntry& b) noexcept {
-                return a.row < b.row;
-              });
-    pending_hidden_size_ = hidden_size;
-    pending_active_ = true;
-    return true;
+    return overrides_.stage(vis_embeds_f32, vis_rows, aud_embeds_f32, aud_rows, hidden_size, err);
   }
 
-  void clear_pending_multimodal_scatter() noexcept {
-    pending_entries_.clear();
-    pending_embeds_.clear();
-    pending_hidden_size_ = 0;
-    pending_active_ = false;
-  }
+  void clear_pending_multimodal_scatter() noexcept { overrides_.clear(); }
 
   // Overlays any staged rows falling inside `[chunk_off, chunk_off + chunk_len)` onto
   // `chunk_emb_f32` (`[chunk_len, hidden_size]`). Exact zero-diff no-op when no scatter is staged.
@@ -311,29 +241,8 @@ class Dory2BiweaveMultimodal {
       int32_t total_tokens,
       int32_t hidden_size,
       std::string& err) const {
-    if (!pending_active_ || pending_entries_.empty()) return true;
-    if (chunk_emb_f32 == nullptr || chunk_off < 0 || chunk_len < 0 ||
-        total_tokens < chunk_off + chunk_len || hidden_size != pending_hidden_size_) {
-      err = "Dory2BiweaveMultimodal: invalid chunk geometry or hidden_size mismatch";
-      return false;
-    }
-    if (pending_entries_.back().row >= total_tokens) {
-      err = "Dory2BiweaveMultimodal: staged scatter row index out of sequence bounds";
-      return false;
-    }
-    const size_t D = static_cast<size_t>(hidden_size);
-    const int32_t chunk_end = chunk_off + chunk_len;
-    auto it = std::lower_bound(
-        pending_entries_.begin(), pending_entries_.end(), chunk_off,
-        [](const ScatterEntry& e, int32_t target) noexcept { return e.row < target; });
-    for (; it != pending_entries_.end() && it->row < chunk_end; ++it) {
-      const int32_t local_row = it->row - chunk_off;
-      std::memcpy(
-          chunk_emb_f32 + static_cast<size_t>(local_row) * D,
-          pending_embeds_.data() + it->embed_slot * D,
-          D * sizeof(float));
-    }
-    return true;
+    return overrides_.apply_chunk(
+        chunk_emb_f32, chunk_off, chunk_len, total_tokens, hidden_size, err);
   }
 
   // Host convenience helper matching full-sequence scatter semantics (clears pending state).
@@ -342,26 +251,12 @@ class Dory2BiweaveMultimodal {
       int32_t total_tokens,
       int32_t hidden_size,
       std::string& err) {
-    ScopedScatterClear guard{this};
-    if (total_tokens < 0 || hidden_size <= 0 ||
-        seq_emb_f32.size() != static_cast<size_t>(total_tokens) * static_cast<size_t>(hidden_size)) {
-      err = "Dory2BiweaveMultimodal: invalid sequence embedding buffer geometry";
-      return false;
-    }
-    return apply_chunk_scatter(seq_emb_f32.data(), 0, total_tokens, total_tokens, hidden_size, err);
+    return overrides_.scatter_into_sequence(seq_emb_f32, total_tokens, hidden_size, err);
   }
 
  private:
-  struct ScatterEntry {
-    int32_t row = 0;
-    size_t embed_slot = 0;
-  };
-
   biweave::BiweaveModalityBank bank_{};
-  std::vector<ScatterEntry> pending_entries_;
-  std::vector<float> pending_embeds_;
-  int32_t pending_hidden_size_ = 0;
-  bool pending_active_ = false;
+  biweave::BiweaveEmbedOverrides overrides_{};
 };
 
 }  // namespace kps::keel::dory2

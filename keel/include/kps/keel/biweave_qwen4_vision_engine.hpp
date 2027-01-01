@@ -19,10 +19,14 @@
 
 #pragma once
 
+#include "kps/keel/biweave_q8_gguf.hpp"
 #include "kps/keel/biweave_qwen4_vision_config.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
 
 #include <algorithm>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +34,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,6 +56,8 @@ struct BiweaveQwen4LayerPtrs {
 
 struct BiweaveQwen4WeightsLayout {
   BiweaveQwen4VisionConfig cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+  bool is_q8_gguf = false;
+  int32_t intermediate_size_padded = 0;
   uint64_t slab_base_va = 0;
   size_t total_bytes = 0;
   size_t bound_tensor_count = 0;
@@ -178,6 +185,16 @@ namespace detail {
   return f;
 }
 
+[[nodiscard]] inline uint16_t f32_to_bf16_rn(float f) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(uint32_t));
+  if ((u & 0x7F800000u) == 0x7F800000u) {
+    return static_cast<uint16_t>((u >> 16u) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+  }
+  const uint32_t lsb = (u >> 16u) & 1u;
+  return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16u);
+}
+
 [[nodiscard]] inline uint16_t load_le16(const uint8_t* p) noexcept {
   uint16_t v = 0;
   std::memcpy(&v, p, sizeof(uint16_t));
@@ -277,15 +294,14 @@ inline size_t count_ignored_native_mergers(const MuseSafetensorsArchive& arch) n
 
 [[nodiscard]] inline std::filesystem::path resolve_biweave_trunk_path(
     const std::filesystem::path& path) {
-  namespace fs = std::filesystem;
-  if (fs::is_regular_file(path)) return path;
-  if (fs::is_directory(path)) {
-    for (const char* cand : {"biweave_qwen4_vision_trunk.safetensors", "model.safetensors"}) {
-      const fs::path p = path / cand;
-      if (fs::is_regular_file(p)) return p;
-    }
-  }
-  return {};
+  return biweave_q8::resolve_biweave_path(
+      path,
+      {
+          "qwen4_vit_q8_0.gguf",
+          "biweave_qwen4_vision_trunk.gguf",
+          "biweave_qwen4_vision_trunk.safetensors",
+          "model.safetensors",
+      });
 }
 
 // Loads all 329 canonical Qwen4-35B-A3B ViT trunk tensors into a single contiguous GPU slab,
@@ -429,9 +445,21 @@ struct BiweaveHostLayer {
   const uint8_t* fc2_b = nullptr;
 };
 
+struct BiweaveHostQ8Layer {
+  std::vector<float> norm1_w, norm1_b;
+  biweave_q8::Q8MatrixView q_w, k_w, v_w, proj_w;
+  std::vector<float> q_b, k_b, v_b, proj_b;
+  std::vector<float> norm2_w, norm2_b;
+  biweave_q8::Q8MatrixView fc1_w, fc2_w;
+  std::vector<float> fc1_b, fc2_b;
+};
+
 struct BiweaveQwen4HostTrunk {
   BiweaveQwen4VisionConfig cfg;
-  MuseSafetensorsArchive archive;  // owns mmap backing
+  MuseSafetensorsArchive archive;  // owns mmap backing (BF16 safetensors)
+  std::shared_ptr<biweave_q8::BiweaveGgufArchive> gguf_archive;  // owns mmap backing (Q8_0 GGUF)
+  bool is_q8_gguf = false;
+  int32_t intermediate_size_padded = 0;
   size_t bound_tensor_count = 0;
   size_t ignored_native_merger_count = 0;
   size_t trunk_bf16_bytes = 0;
@@ -441,9 +469,228 @@ struct BiweaveQwen4HostTrunk {
   const uint8_t* pos_embed_w = nullptr;
   const uint8_t* merger_norm_w = nullptr;
   const uint8_t* merger_norm_b = nullptr;
+  std::vector<float> patch_embed_b_f32;
+  std::vector<float> merger_norm_w_f32;
+  std::vector<float> merger_norm_b_f32;
   std::vector<float> patch_embed_2d_f32;  // [D, 768] FP32 summed single-image fast path
   std::vector<BiweaveHostLayer> layers;
+  std::vector<BiweaveHostQ8Layer> q8_layers;
 };
+
+[[nodiscard]] inline bool load_biweave_qwen4_trunk_gguf(
+    const std::filesystem::path& gguf_path,
+    BiweaveQwen4HostTrunk& out,
+    std::string& err,
+    const BiweaveQwen4VisionConfig& cfg_in = BiweaveQwen4VisionConfig::ForMuseGlimmer15()) {
+  out = BiweaveQwen4HostTrunk{};
+  out.cfg = cfg_in;
+  out.gguf_archive = std::make_shared<biweave_q8::BiweaveGgufArchive>();
+  if (!out.gguf_archive->open(gguf_path, err)) return false;
+  if (!out.gguf_archive->validate_biweave_header(biweave_q8::BiweaveArchKind::Qwen4Vit, err)) {
+    return false;
+  }
+
+  const auto& ar = *out.gguf_archive;
+  auto& cfg = out.cfg;
+  if (auto v = ar.get_u32("biweave.hidden_size")) cfg.hidden_size = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.num_layers")) cfg.num_layers = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.num_heads")) cfg.num_heads = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.head_dim")) cfg.head_dim = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.intermediate_size")) cfg.intermediate_size = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.patch_size")) cfg.patch_size = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.temporal_patch_size")) {
+    cfg.temporal_patch_size = static_cast<int32_t>(*v);
+  }
+  if (auto v = ar.get_u32("biweave.spatial_merge_size")) {
+    cfg.spatial_merge_size = static_cast<int32_t>(*v);
+  }
+  if (auto v = ar.get_u32("biweave.pos_grid_size")) {
+    cfg.pos_grid_size = static_cast<int32_t>(*v);
+    cfg.num_position_embeddings = cfg.pos_grid_size * cfg.pos_grid_size;
+  }
+  if (auto v = ar.get_f32("biweave.layer_norm_eps")) cfg.layer_norm_eps = *v;
+  if (auto v = ar.get_f32("biweave.rope_theta")) cfg.rope_theta = *v;
+
+  int32_t f_pad = cfg.intermediate_size;
+  if (auto v = ar.get_u32("biweave.intermediate_size_padded")) {
+    f_pad = static_cast<int32_t>(*v);
+  }
+  if (f_pad < cfg.intermediate_size || (f_pad % 32) != 0) {
+    err = "BiweaveQwen4Vision GGUF: invalid intermediate_size_padded=" + std::to_string(f_pad);
+    return false;
+  }
+  out.intermediate_size_padded = f_pad;
+
+  const int32_t D = cfg.hidden_size;
+  const size_t pe3d_elems = static_cast<size_t>(D) * static_cast<size_t>(cfg.patch_dim_3d());
+  const auto* pe_w = ar.find_tensor("patch_embed.proj.weight");
+  if (!pe_w || pe_w->dtype != biweave_q8::kGgufTypeBF16 || pe_w->numel() != pe3d_elems) {
+    err = "BiweaveQwen4Vision GGUF: missing or invalid BF16 patch_embed.proj.weight";
+    return false;
+  }
+  out.patch_embed_3d_w = pe_w->data;
+  if (!ar.read_tensor_f32("patch_embed.proj.bias", static_cast<size_t>(D), out.patch_embed_b_f32, err)) {
+    return false;
+  }
+
+  const size_t pos_elems = static_cast<size_t>(cfg.num_position_embeddings) * static_cast<size_t>(D);
+  const auto* pos_w = ar.find_tensor("pos_embed.weight");
+  if (!pos_w || pos_w->dtype != biweave_q8::kGgufTypeBF16 || pos_w->numel() != pos_elems) {
+    err = "BiweaveQwen4Vision GGUF: missing or invalid BF16 pos_embed.weight";
+    return false;
+  }
+  out.pos_embed_w = pos_w->data;
+
+  out.patch_embed_2d_f32.resize(static_cast<size_t>(D) * static_cast<size_t>(cfg.patch_dim_2d()));
+  detail::build_conv2d_sum_f32(out.patch_embed_3d_w, cfg.hidden_size, cfg.in_channels,
+                               cfg.patch_size, cfg.patch_size, out.patch_embed_2d_f32.data());
+
+  if (!ar.read_tensor_f32("merger.norm.weight", static_cast<size_t>(D), out.merger_norm_w_f32, err) ||
+      !ar.read_tensor_f32("merger.norm.bias", static_cast<size_t>(D), out.merger_norm_b_f32, err)) {
+    return false;
+  }
+
+  out.q8_layers.resize(static_cast<size_t>(cfg.num_layers));
+  for (int32_t l = 0; l < cfg.num_layers; ++l) {
+    auto& ly = out.q8_layers[static_cast<size_t>(l)];
+    const std::string pfx = "blocks." + std::to_string(l) + ".";
+    if (!ar.read_tensor_f32(pfx + "norm1.weight", static_cast<size_t>(D), ly.norm1_w, err) ||
+        !ar.read_tensor_f32(pfx + "norm1.bias", static_cast<size_t>(D), ly.norm1_b, err) ||
+        !ar.require_q8_matrix(pfx + "attn.q_proj.weight", D, D, ly.q_w, err) ||
+        !ar.require_q8_matrix(pfx + "attn.k_proj.weight", D, D, ly.k_w, err) ||
+        !ar.require_q8_matrix(pfx + "attn.v_proj.weight", D, D, ly.v_w, err) ||
+        !ar.require_q8_matrix(pfx + "attn.proj.weight", D, D, ly.proj_w, err) ||
+        !ar.read_tensor_f32(pfx + "attn.q_proj.bias", static_cast<size_t>(D), ly.q_b, err) ||
+        !ar.read_tensor_f32(pfx + "attn.k_proj.bias", static_cast<size_t>(D), ly.k_b, err) ||
+        !ar.read_tensor_f32(pfx + "attn.v_proj.bias", static_cast<size_t>(D), ly.v_b, err) ||
+        !ar.read_tensor_f32(pfx + "attn.proj.bias", static_cast<size_t>(D), ly.proj_b, err) ||
+        !ar.read_tensor_f32(pfx + "norm2.weight", static_cast<size_t>(D), ly.norm2_w, err) ||
+        !ar.read_tensor_f32(pfx + "norm2.bias", static_cast<size_t>(D), ly.norm2_b, err) ||
+        !ar.require_q8_matrix(pfx + "mlp.linear_fc1.weight", f_pad, D, ly.fc1_w, err) ||
+        !ar.read_tensor_f32(pfx + "mlp.linear_fc1.bias", static_cast<size_t>(f_pad), ly.fc1_b, err) ||
+        !ar.require_q8_matrix(pfx + "mlp.linear_fc2.weight", D, f_pad, ly.fc2_w, err) ||
+        !ar.read_tensor_f32(pfx + "mlp.linear_fc2.bias", static_cast<size_t>(D), ly.fc2_b, err)) {
+      return false;
+    }
+  }
+
+  out.is_q8_gguf = true;
+  out.bound_tensor_count = ar.tensor_count();
+  out.trunk_bf16_bytes = ar.file_bytes();
+  return true;
+}
+
+// Loads a Q8_0 GGUF Qwen4-35B-A3B ViT trunk into a single contiguous GPU slab (or host-offload
+// streaming buffer): Q8_0 linear weights are stored raw for on-the-fly `k_biweave_dequant_q8_0_to_bf16`
+// into an L2/MALL scratch tile, while norms/biases/patch_embed/pos_embed are packed in BF16 so all
+// existing GPU vision kernels run unchanged.
+template <typename AllocFn, typename H2dFn>
+[[nodiscard]] inline bool load_biweave_qwen4_q8_weights_to_slab(
+    const std::filesystem::path& path,
+    BiweaveQwen4WeightsLayout& out,
+    AllocFn&& alloc_slab,
+    H2dFn&& h2d_slab,
+    std::string& err,
+    const BiweaveQwen4VisionConfig& cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15()) {
+  const std::filesystem::path resolved = resolve_biweave_trunk_path(path);
+  if (resolved.empty() || !biweave_q8::is_gguf_file(resolved)) {
+    err = "BiweaveQwen4Vision: Q8_0 GGUF trunk not found at " + path.string();
+    return false;
+  }
+  BiweaveQwen4HostTrunk host;
+  if (!load_biweave_qwen4_trunk_gguf(resolved, host, err, cfg)) return false;
+  if (host.cfg.num_layers <= 0 ||
+      host.cfg.num_layers > static_cast<int32_t>(out.layers.size())) {
+    err = "BiweaveQwen4Vision GGUF: unsupported num_layers=" + std::to_string(host.cfg.num_layers);
+    return false;
+  }
+
+  struct CopyOp {
+    const uint8_t* src = nullptr;
+    size_t n_bytes = 0;
+    uint64_t* dst_va = nullptr;
+    size_t off = 0;
+  };
+  std::vector<CopyOp> ops;
+  ops.reserve(460);
+  std::vector<std::vector<uint16_t>> bf16_owned;
+  bf16_owned.reserve(320);
+  size_t total = 0;
+  auto align256 = [](size_t v) noexcept { return (v + 255u) & ~size_t{255u}; };
+
+  out = BiweaveQwen4WeightsLayout{};
+  out.cfg = host.cfg;
+  out.is_q8_gguf = true;
+  out.intermediate_size_padded = host.intermediate_size_padded;
+  out.bound_tensor_count = host.bound_tensor_count;
+
+  auto push_bytes = [&](const uint8_t* src, size_t n_bytes, uint64_t* dst_va) {
+    const size_t off = align256(total);
+    total = off + n_bytes;
+    ops.push_back(CopyOp{src, n_bytes, dst_va, off});
+  };
+  auto push_f32_as_bf16 = [&](const std::vector<float>& vals, uint64_t* dst_va) {
+    std::vector<uint16_t> buf(vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) buf[i] = detail::f32_to_bf16_rn(vals[i]);
+    bf16_owned.push_back(std::move(buf));
+    const auto& stored = bf16_owned.back();
+    push_bytes(reinterpret_cast<const uint8_t*>(stored.data()), stored.size() * 2u, dst_va);
+  };
+
+  const size_t pe3d_bytes = static_cast<size_t>(host.cfg.hidden_size) *
+                            static_cast<size_t>(host.cfg.patch_dim_3d()) * 2u;
+  const size_t pos_bytes = static_cast<size_t>(host.cfg.num_position_embeddings) *
+                           static_cast<size_t>(host.cfg.hidden_size) * 2u;
+
+  out.pre_off = 0u;
+  push_bytes(host.patch_embed_3d_w, pe3d_bytes, &out.patch_embed_3d_w);
+  push_f32_as_bf16(host.patch_embed_b_f32, &out.patch_embed_b);
+  push_bytes(host.pos_embed_w, pos_bytes, &out.pos_embed_w);
+  push_bytes(reinterpret_cast<const uint8_t*>(host.patch_embed_2d_f32.data()),
+             host.patch_embed_2d_f32.size() * sizeof(float), &out.patch_embed_2d_f32);
+  total = align256(total);
+  out.pre_bytes = total - out.pre_off;
+
+  for (int32_t l = 0; l < host.cfg.num_layers; ++l) {
+    out.layer_offs[static_cast<size_t>(l)] = total;
+    const auto& src = host.q8_layers[static_cast<size_t>(l)];
+    auto& dst = out.layers[static_cast<size_t>(l)];
+    push_f32_as_bf16(src.norm1_w, &dst.norm1_w);
+    push_f32_as_bf16(src.norm1_b, &dst.norm1_b);
+    push_bytes(src.q_w.data, src.q_w.byte_size, &dst.q_w);
+    push_bytes(src.k_w.data, src.k_w.byte_size, &dst.k_w);
+    push_bytes(src.v_w.data, src.v_w.byte_size, &dst.v_w);
+    push_f32_as_bf16(src.q_b, &dst.q_b);
+    push_f32_as_bf16(src.k_b, &dst.k_b);
+    push_f32_as_bf16(src.v_b, &dst.v_b);
+    push_bytes(src.proj_w.data, src.proj_w.byte_size, &dst.proj_w);
+    push_f32_as_bf16(src.proj_b, &dst.proj_b);
+    push_f32_as_bf16(src.norm2_w, &dst.norm2_w);
+    push_f32_as_bf16(src.norm2_b, &dst.norm2_b);
+    push_bytes(src.fc1_w.data, src.fc1_w.byte_size, &dst.fc1_w);
+    push_f32_as_bf16(src.fc1_b, &dst.fc1_b);
+    push_bytes(src.fc2_w.data, src.fc2_w.byte_size, &dst.fc2_w);
+    push_f32_as_bf16(src.fc2_b, &dst.fc2_b);
+    total = align256(total);
+    out.layer_bytes[static_cast<size_t>(l)] = total - out.layer_offs[static_cast<size_t>(l)];
+  }
+
+  out.post_off = total;
+  push_f32_as_bf16(host.merger_norm_w_f32, &out.merger_norm_w);
+  push_f32_as_bf16(host.merger_norm_b_f32, &out.merger_norm_b);
+  total = align256(total);
+  out.post_bytes = total - out.post_off;
+
+  uint64_t slab_va = 0;
+  if (!alloc_slab(total, &slab_va, err)) return false;
+  out.slab_base_va = slab_va;
+  out.total_bytes = total;
+  for (const auto& op : ops) {
+    if (!h2d_slab(slab_va + op.off, op.src, op.n_bytes, err)) return false;
+    *op.dst_va = slab_va + op.off;
+  }
+  return true;
+}
 
 [[nodiscard]] inline bool load_biweave_qwen4_trunk_host(
     const std::filesystem::path& path,
@@ -452,8 +699,11 @@ struct BiweaveQwen4HostTrunk {
     const BiweaveQwen4VisionConfig& cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15()) {
   const std::filesystem::path resolved = resolve_biweave_trunk_path(path);
   if (resolved.empty()) {
-    err = "BiweaveQwen4Vision: no trunk safetensors found at " + path.string();
+    err = "BiweaveQwen4Vision: no trunk safetensors or gguf found at " + path.string();
     return false;
+  }
+  if (biweave_q8::is_gguf_file(resolved)) {
+    return load_biweave_qwen4_trunk_gguf(resolved, out, err, cfg);
   }
   out = BiweaveQwen4HostTrunk{};
   out.cfg = cfg;
@@ -513,6 +763,136 @@ struct BiweaveQwen4HostTrunk {
 // Per-LLM Vision Projector:
 //   x [N_merged, 4608] -> Linear(4608, llm_hidden) -> exact erf GELU -> Linear(llm_hidden, llm_hidden)
 //   -> WeightlessRmsNorm (Muse Glimmer 1.5, RMS=1.0) OR LearnedGammaRmsNorm (oss120b, RMS=gamma)
+namespace cpu_ops {
+
+#if defined(__AVX2__) && defined(__FMA__)
+inline float hsum256_ps(__m256 v) noexcept {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+
+inline float dot_f32_fast(const float* a, const float* b, size_t K) noexcept {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  size_t k = 0;
+  for (; k + 15u < K; k += 16u) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8u), _mm256_loadu_ps(b + k + 8u), acc1);
+  }
+  acc0 = _mm256_add_ps(acc0, acc1);
+  for (; k + 7u < K; k += 8u) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+  }
+  float sum = hsum256_ps(acc0);
+  for (; k < K; ++k) sum += a[k] * b[k];
+  return sum;
+}
+
+inline void axpy_f32_fast(float* dst, const float* src, float w, size_t K) noexcept {
+  __m256 wv = _mm256_set1_ps(w);
+  size_t k = 0;
+  for (; k + 7u < K; k += 8u) {
+    __m256 dv = _mm256_loadu_ps(dst + k);
+    __m256 sv = _mm256_loadu_ps(src + k);
+    _mm256_storeu_ps(dst + k, _mm256_fmadd_ps(wv, sv, dv));
+  }
+  for (; k < K; ++k) dst[k] += w * src[k];
+}
+
+inline void gemm_2x4_block(
+    const float* x,
+    int32_t M,
+    int32_t K,
+    const float* w0,
+    const float* w1,
+    const float* w2,
+    const float* w3,
+    float b0,
+    float b1,
+    float b2,
+    float b3,
+    float* y,
+    int32_t N,
+    int32_t n) noexcept {
+  const size_t Ku = static_cast<size_t>(K);
+  const size_t Nu = static_cast<size_t>(N);
+  int32_t m = 0;
+  for (; m + 1 < M; m += 2) {
+    const float* xm0 = x + static_cast<size_t>(m) * Ku;
+    const float* xm1 = xm0 + Ku;
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+    int32_t k = 0;
+    for (; k + 7 < K; k += 8) {
+      __m256 x0 = _mm256_loadu_ps(xm0 + k);
+      __m256 x1 = _mm256_loadu_ps(xm1 + k);
+      __m256 v0 = _mm256_loadu_ps(w0 + k);
+      __m256 v1 = _mm256_loadu_ps(w1 + k);
+      __m256 v2 = _mm256_loadu_ps(w2 + k);
+      __m256 v3 = _mm256_loadu_ps(w3 + k);
+      c00 = _mm256_fmadd_ps(x0, v0, c00);
+      c10 = _mm256_fmadd_ps(x1, v0, c10);
+      c01 = _mm256_fmadd_ps(x0, v1, c01);
+      c11 = _mm256_fmadd_ps(x1, v1, c11);
+      c02 = _mm256_fmadd_ps(x0, v2, c02);
+      c12 = _mm256_fmadd_ps(x1, v2, c12);
+      c03 = _mm256_fmadd_ps(x0, v3, c03);
+      c13 = _mm256_fmadd_ps(x1, v3, c13);
+    }
+    float s00 = b0 + hsum256_ps(c00), s01 = b1 + hsum256_ps(c01);
+    float s02 = b2 + hsum256_ps(c02), s03 = b3 + hsum256_ps(c03);
+    float s10 = b0 + hsum256_ps(c10), s11 = b1 + hsum256_ps(c11);
+    float s12 = b2 + hsum256_ps(c12), s13 = b3 + hsum256_ps(c13);
+    for (; k < K; ++k) {
+      s00 += xm0[k] * w0[k];
+      s01 += xm0[k] * w1[k];
+      s02 += xm0[k] * w2[k];
+      s03 += xm0[k] * w3[k];
+      s10 += xm1[k] * w0[k];
+      s11 += xm1[k] * w1[k];
+      s12 += xm1[k] * w2[k];
+      s13 += xm1[k] * w3[k];
+    }
+    float* ym0 = y + static_cast<size_t>(m) * Nu + static_cast<size_t>(n);
+    float* ym1 = ym0 + Nu;
+    ym0[0] = s00;
+    ym0[1] = s01;
+    ym0[2] = s02;
+    ym0[3] = s03;
+    ym1[0] = s10;
+    ym1[1] = s11;
+    ym1[2] = s12;
+    ym1[3] = s13;
+  }
+  for (; m < M; ++m) {
+    const float* xm = x + static_cast<size_t>(m) * Ku;
+    float* ym = y + static_cast<size_t>(m) * Nu + static_cast<size_t>(n);
+    ym[0] = b0 + dot_f32_fast(xm, w0, Ku);
+    ym[1] = b1 + dot_f32_fast(xm, w1, Ku);
+    ym[2] = b2 + dot_f32_fast(xm, w2, Ku);
+    ym[3] = b3 + dot_f32_fast(xm, w3, Ku);
+  }
+}
+#else
+inline float dot_f32_fast(const float* a, const float* b, size_t K) noexcept {
+  float sum = 0.0f;
+  for (size_t k = 0; k < K; ++k) sum += a[k] * b[k];
+  return sum;
+}
+
+inline void axpy_f32_fast(float* dst, const float* src, float w, size_t K) noexcept {
+  for (size_t k = 0; k < K; ++k) dst[k] += w * src[k];
+}
+#endif
+
+}  // namespace cpu_ops
+
 struct BiweaveVisionProjector {
   int32_t in_dim = 4608;
   int32_t out_dim = 6656;
@@ -551,16 +931,15 @@ struct BiweaveVisionProjector {
         const float* x = merged_4608.data() + t * I;
         for (size_t r = 0; r < O; ++r) {
           const float* wr = fc1_w.data() + r * I;
-          float acc = fc1_b.empty() ? 0.0f : fc1_b[r];
-          for (size_t c = 0; c < I; ++c) acc += x[c] * wr[c];
-          mid[r] = detail::gelu_exact_erf(acc);
+          const float bias = fc1_b.empty() ? 0.0f : fc1_b[r];
+          mid[r] = detail::gelu_exact_erf(bias + cpu_ops::dot_f32_fast(x, wr, I));
         }
         float* y = out_hidden.data() + t * O;
         double sum_sq = 0.0;
         for (size_t r = 0; r < O; ++r) {
           const float* wr = fc2_w.data() + r * O;
-          float acc = fc2_b.empty() ? 0.0f : fc2_b[r];
-          for (size_t c = 0; c < O; ++c) acc += mid[c] * wr[c];
+          const float bias = fc2_b.empty() ? 0.0f : fc2_b[r];
+          const float acc = bias + cpu_ops::dot_f32_fast(mid.data(), wr, O);
           y[r] = acc;
           sum_sq += static_cast<double>(acc) * static_cast<double>(acc);
         }
@@ -630,26 +1009,103 @@ inline void linear_bf16_mt(
     float* y,               // [M, N]
     int32_t num_threads = 0) {
   const int32_t hw = static_cast<int32_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
-  const int32_t nt = std::clamp((num_threads > 0) ? num_threads : hw, 1, std::max<int32_t>(1, N));
+  const int32_t raw_nt = std::clamp((num_threads > 0) ? num_threads : hw, 1, std::max<int32_t>(1, N));
+  const int32_t nt = (static_cast<int64_t>(M) * N * K < 262144) ? 1 : raw_nt;
   auto worker = [&](int32_t tid) {
     const int32_t n0 = (N * tid) / nt;
     const int32_t n1 = (N * (tid + 1)) / nt;
-    std::vector<float> wrow(static_cast<size_t>(K));
-    for (int32_t n = n0; n < n1; ++n) {
-      const uint8_t* wp = w_bf16 + static_cast<size_t>(n) * static_cast<size_t>(K) * 2u;
+    const size_t Ku = static_cast<size_t>(K);
+#if defined(__AVX2__) && defined(__FMA__)
+    std::vector<float> wblk(4u * Ku);
+#else
+    std::vector<float> wblk(Ku);
+#endif
+    auto unpack_row = [&](int32_t row_idx, float* dst) {
+      const uint8_t* wp = w_bf16 + static_cast<size_t>(row_idx) * Ku * 2u;
       for (int32_t k = 0; k < K; ++k) {
-        wrow[static_cast<size_t>(k)] = detail::bf16_to_f32(detail::load_le16(wp + static_cast<size_t>(k) * 2u));
+        dst[static_cast<size_t>(k)] =
+            detail::bf16_to_f32(detail::load_le16(wp + static_cast<size_t>(k) * 2u));
       }
+    };
+    int32_t n = n0;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; n + 3 < n1; n += 4) {
+      float* w0 = wblk.data() + 0u * Ku;
+      float* w1 = wblk.data() + 1u * Ku;
+      float* w2 = wblk.data() + 2u * Ku;
+      float* w3 = wblk.data() + 3u * Ku;
+      unpack_row(n + 0, w0);
+      unpack_row(n + 1, w1);
+      unpack_row(n + 2, w2);
+      unpack_row(n + 3, w3);
+      const float b0 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 0) * 2u)) : 0.0f;
+      const float b1 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 1) * 2u)) : 0.0f;
+      const float b2 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 2) * 2u)) : 0.0f;
+      const float b3 = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n + 3) * 2u)) : 0.0f;
+      gemm_2x4_block(x, M, K, w0, w1, w2, w3, b0, b1, b2, b3, y, N, n);
+    }
+#endif
+    for (; n < n1; ++n) {
+      unpack_row(n, wblk.data());
       const float bias = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n) * 2u)) : 0.0f;
       for (int32_t m = 0; m < M; ++m) {
-        const float* xm = x + static_cast<size_t>(m) * static_cast<size_t>(K);
-        float acc = bias;
-        for (int32_t k = 0; k < K; ++k) acc += xm[k] * wrow[static_cast<size_t>(k)];
-        y[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n)] = acc;
+        const float* xm = x + static_cast<size_t>(m) * Ku;
+        y[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n)] =
+            bias + dot_f32_fast(xm, wblk.data(), Ku);
       }
     }
   };
-  if (nt == 1 || static_cast<int64_t>(M) * N * K < 262144) {
+  if (nt <= 1) {
+    worker(0);
+    return;
+  }
+  std::vector<std::thread> pool;
+  pool.reserve(static_cast<size_t>(nt));
+  for (int32_t t = 0; t < nt; ++t) pool.emplace_back(worker, t);
+  for (auto& th : pool) th.join();
+}
+
+inline void linear_f32_mt_bias_f32(
+    const float* x,      // [M, K]
+    const float* w_f32,  // [N, K]
+    const float* b_f32,  // [N] (nullable)
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float* y,            // [M, N]
+    int32_t num_threads = 0) {
+  const int32_t hw = static_cast<int32_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+  const int32_t raw_nt = std::clamp((num_threads > 0) ? num_threads : hw, 1, std::max<int32_t>(1, N));
+  const int32_t nt = (static_cast<int64_t>(M) * N * K < 262144) ? 1 : raw_nt;
+  auto worker = [&](int32_t tid) {
+    const int32_t n0 = (N * tid) / nt;
+    const int32_t n1 = (N * (tid + 1)) / nt;
+    const size_t Ku = static_cast<size_t>(K);
+    int32_t n = n0;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; n + 3 < n1; n += 4) {
+      const float* w0 = w_f32 + static_cast<size_t>(n + 0) * Ku;
+      const float* w1 = w_f32 + static_cast<size_t>(n + 1) * Ku;
+      const float* w2 = w_f32 + static_cast<size_t>(n + 2) * Ku;
+      const float* w3 = w_f32 + static_cast<size_t>(n + 3) * Ku;
+      const float b0 = b_f32 ? b_f32[n + 0] : 0.0f;
+      const float b1 = b_f32 ? b_f32[n + 1] : 0.0f;
+      const float b2 = b_f32 ? b_f32[n + 2] : 0.0f;
+      const float b3 = b_f32 ? b_f32[n + 3] : 0.0f;
+      gemm_2x4_block(x, M, K, w0, w1, w2, w3, b0, b1, b2, b3, y, N, n);
+    }
+#endif
+    for (; n < n1; ++n) {
+      const float* wn = w_f32 + static_cast<size_t>(n) * Ku;
+      const float bias = b_f32 ? b_f32[n] : 0.0f;
+      for (int32_t m = 0; m < M; ++m) {
+        const float* xm = x + static_cast<size_t>(m) * Ku;
+        y[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n)] =
+            bias + dot_f32_fast(xm, wn, Ku);
+      }
+    }
+  };
+  if (nt <= 1) {
     worker(0);
     return;
   }
@@ -666,17 +1122,19 @@ inline void linear_f32_mt(
     int32_t M,
     int32_t N,
     int32_t K,
-    float* y) noexcept {
-  for (int32_t m = 0; m < M; ++m) {
-    const float* xm = x + static_cast<size_t>(m) * static_cast<size_t>(K);
-    float* ym = y + static_cast<size_t>(m) * static_cast<size_t>(N);
+    float* y,
+    int32_t num_threads = 0) {
+  std::vector<float> b_f32;
+  const float* bp = nullptr;
+  if (b_bf16) {
+    b_f32.resize(static_cast<size_t>(N));
     for (int32_t n = 0; n < N; ++n) {
-      const float* wn = w_f32 + static_cast<size_t>(n) * static_cast<size_t>(K);
-      float acc = b_bf16 ? detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n) * 2u)) : 0.0f;
-      for (int32_t k = 0; k < K; ++k) acc += xm[k] * wn[k];
-      ym[n] = acc;
+      b_f32[static_cast<size_t>(n)] =
+          detail::bf16_to_f32(detail::load_le16(b_bf16 + static_cast<size_t>(n) * 2u));
     }
+    bp = b_f32.data();
   }
+  linear_f32_mt_bias_f32(x, w_f32, bp, M, N, K, y, num_threads);
 }
 
 inline void apply_rope_rotate_half(
@@ -728,10 +1186,24 @@ class BiweaveQwen4CpuEngine {
 
     // 1. Patch embedding: FP32-summed Conv2d fast path for single images, Conv3d for video pairs.
     std::vector<float> hidden(static_cast<size_t>(S) * static_cast<size_t>(D));
-    if (clip.is_single_image_fast_path) {
+    if (trunk.is_q8_gguf) {
+      if (clip.is_single_image_fast_path) {
+        biweave_q8::linear_f32_cpu(
+            clip.patches_2d_f32.data(), trunk.patch_embed_2d_f32.data(),
+            trunk.patch_embed_b_f32.data(), S, D, cfg.patch_dim_2d(), hidden.data(), num_threads);
+      } else {
+        cpu_ops::linear_bf16_mt(
+            clip.patches_3d_f32.data(), trunk.patch_embed_3d_w,
+            nullptr, S, D, cfg.patch_dim_3d(), hidden.data(), num_threads);
+        for (int32_t s = 0; s < S; ++s) {
+          float* dst = hidden.data() + static_cast<size_t>(s) * static_cast<size_t>(D);
+          for (int32_t c = 0; c < D; ++c) dst[c] += trunk.patch_embed_b_f32[static_cast<size_t>(c)];
+        }
+      }
+    } else if (clip.is_single_image_fast_path) {
       cpu_ops::linear_f32_mt(
           clip.patches_2d_f32.data(), trunk.patch_embed_2d_f32.data(),
-          trunk.patch_embed_b, S, D, cfg.patch_dim_2d(), hidden.data());
+          trunk.patch_embed_b, S, D, cfg.patch_dim_2d(), hidden.data(), num_threads);
     } else {
       cpu_ops::linear_bf16_mt(
           clip.patches_3d_f32.data(), trunk.patch_embed_3d_w,
@@ -751,7 +1223,50 @@ class BiweaveQwen4CpuEngine {
       }
     }
 
-    // 3. 27 full-attention pre-norm ViT layers with per-temporal-slice cu_seqlens.
+    // 3. Q8_0 GGUF fast CPU path (pre-split Q/K/V, K_pad=4352 exact zero-padded MLP).
+    if (trunk.is_q8_gguf) {
+      const int32_t F_pad = trunk.intermediate_size_padded;
+      std::vector<float> norm_buf(static_cast<size_t>(S) * static_cast<size_t>(D));
+      std::vector<float> q_buf(static_cast<size_t>(S) * static_cast<size_t>(D));
+      std::vector<float> k_buf(static_cast<size_t>(S) * static_cast<size_t>(D));
+      std::vector<float> v_buf(static_cast<size_t>(S) * static_cast<size_t>(D));
+      std::vector<float> attn_ctx(static_cast<size_t>(S) * static_cast<size_t>(D));
+      std::vector<float> mlp_mid(static_cast<size_t>(S) * static_cast<size_t>(F_pad));
+
+      for (int32_t l = 0; l < cfg.num_layers; ++l) {
+        const auto& ly = trunk.q8_layers[static_cast<size_t>(l)];
+        biweave_q8::layernorm_f32_cpu(
+            hidden.data(), ly.norm1_w.data(), ly.norm1_b.data(), S, D, cfg.layer_norm_eps, norm_buf.data());
+        biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.q_w, ly.q_b.data(), S, q_buf.data(), false, num_threads);
+        biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.k_w, ly.k_b.data(), S, k_buf.data(), false, num_threads);
+        biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.v_w, ly.v_b.data(), S, v_buf.data(), false, num_threads);
+        cpu_ops::apply_rope_rotate_half(q_buf.data(), sched.rope_cos.data(), sched.rope_sin.data(), S, H, HD);
+        cpu_ops::apply_rope_rotate_half(k_buf.data(), sched.rope_cos.data(), sched.rope_sin.data(), S, H, HD);
+        biweave_q8::segmented_sdpa_f32_cpu(
+            q_buf.data(), k_buf.data(), v_buf.data(), sched.cu_seqlens, S, D, H, HD, attn_ctx.data());
+        biweave_q8::q8_0_linear_cpu(attn_ctx.data(), ly.proj_w, ly.proj_b.data(), S, hidden.data(), true, num_threads);
+
+        biweave_q8::layernorm_f32_cpu(
+            hidden.data(), ly.norm2_w.data(), ly.norm2_b.data(), S, D, cfg.layer_norm_eps, norm_buf.data());
+        biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.fc1_w, ly.fc1_b.data(), S, mlp_mid.data(), false, num_threads);
+        for (int32_t s = 0; s < S; ++s) {
+          float* row = mlp_mid.data() + static_cast<size_t>(s) * static_cast<size_t>(F_pad);
+          for (int32_t c = 0; c < F; ++c) row[c] = detail::gelu_pytorch_tanh(row[c]);
+          // Block-134 zero-tail invariant: explicitly zero padded lanes [F .. F_pad) so
+          // half-split 32-wide blocks (e.g. 4304 = 134*32 + 16) never carry stale/non-zero tail lanes.
+          for (int32_t c = F; c < F_pad; ++c) row[c] = 0.0f;
+        }
+        biweave_q8::q8_0_linear_cpu(mlp_mid.data(), ly.fc2_w, ly.fc2_b.data(), S, hidden.data(), true, num_threads);
+      }
+
+      out_merged_4608.resize(static_cast<size_t>(S) * static_cast<size_t>(D));
+      biweave_q8::layernorm_f32_cpu(
+          hidden.data(), trunk.merger_norm_w_f32.data(), trunk.merger_norm_b_f32.data(),
+          S, D, cfg.layer_norm_eps, out_merged_4608.data());
+      return;
+    }
+
+    // 3b. BF16 safetensors path: 27 full-attention pre-norm ViT layers with per-temporal-slice cu_seqlens.
     std::vector<float> norm_buf(static_cast<size_t>(S) * static_cast<size_t>(D));
     std::vector<float> qkv_buf(static_cast<size_t>(S) * static_cast<size_t>(3 * D));
     std::vector<float> q_buf(static_cast<size_t>(S) * static_cast<size_t>(D));
@@ -781,46 +1296,60 @@ class BiweaveQwen4CpuEngine {
       cpu_ops::apply_rope_rotate_half(q_buf.data(), sched.rope_cos.data(), sched.rope_sin.data(), S, H, HD);
       cpu_ops::apply_rope_rotate_half(k_buf.data(), sched.rope_cos.data(), sched.rope_sin.data(), S, H, HD);
 
-      // Bidirectional per-temporal-slice SDPA (strictly within each cu_seqlens segment)
+      // Bidirectional per-temporal-slice SDPA (strictly within each cu_seqlens segment, MT + SIMD)
       const size_t n_segs = sched.cu_seqlens.size() - 1u;
-      std::vector<float> scores;
+      const int32_t hw_sdpa = static_cast<int32_t>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+      const int32_t nt_sdpa = (num_threads > 0) ? num_threads : hw_sdpa;
+      const size_t HDu = static_cast<size_t>(HD);
       for (size_t seg = 0; seg < n_segs; ++seg) {
         const int32_t seg_start = sched.cu_seqlens[seg];
         const int32_t seg_end = sched.cu_seqlens[seg + 1u];
         const int32_t L = seg_end - seg_start;
-        scores.resize(static_cast<size_t>(L));
-        for (int32_t qi = 0; qi < L; ++qi) {
-          const int32_t gs = seg_start + qi;
-          for (int32_t h = 0; h < H; ++h) {
-            const float* qh = q_buf.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
-                              static_cast<size_t>(h) * static_cast<size_t>(HD);
-            float max_s = -std::numeric_limits<float>::infinity();
-            for (int32_t ki = 0; ki < L; ++ki) {
-              const float* kh = k_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
-                                static_cast<size_t>(h) * static_cast<size_t>(HD);
-              float dot = 0.0f;
-              for (int32_t d = 0; d < HD; ++d) dot += qh[d] * kh[d];
-              const float s_val = dot * scale;
-              scores[static_cast<size_t>(ki)] = s_val;
-              if (s_val > max_s) max_s = s_val;
-            }
-            double denom = 0.0;
-            for (int32_t ki = 0; ki < L; ++ki) {
-              const float e = std::exp(scores[static_cast<size_t>(ki)] - max_s);
-              scores[static_cast<size_t>(ki)] = e;
-              denom += static_cast<double>(e);
-            }
-            const float inv_denom = static_cast<float>(1.0 / denom);
-            float* out_h = attn_ctx.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
-                           static_cast<size_t>(h) * static_cast<size_t>(HD);
-            std::fill(out_h, out_h + HD, 0.0f);
-            for (int32_t ki = 0; ki < L; ++ki) {
-              const float w = scores[static_cast<size_t>(ki)] * inv_denom;
-              const float* vh = v_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
-                                static_cast<size_t>(h) * static_cast<size_t>(HD);
-              for (int32_t d = 0; d < HD; ++d) out_h[d] += w * vh[d];
+        if (L <= 0) continue;
+        const int32_t nt_use = (L < 16) ? 1 : std::clamp(nt_sdpa, 1, L);
+        auto sdpa_worker = [&](int32_t tid) {
+          const int32_t q0 = (L * tid) / nt_use;
+          const int32_t q1 = (L * (tid + 1)) / nt_use;
+          std::vector<float> scores(static_cast<size_t>(L));
+          for (int32_t qi = q0; qi < q1; ++qi) {
+            const int32_t gs = seg_start + qi;
+            for (int32_t h = 0; h < H; ++h) {
+              const float* qh = q_buf.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
+                                static_cast<size_t>(h) * HDu;
+              float max_s = -std::numeric_limits<float>::infinity();
+              for (int32_t ki = 0; ki < L; ++ki) {
+                const float* kh = k_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
+                                  static_cast<size_t>(h) * HDu;
+                const float s_val = cpu_ops::dot_f32_fast(qh, kh, HDu) * scale;
+                scores[static_cast<size_t>(ki)] = s_val;
+                if (s_val > max_s) max_s = s_val;
+              }
+              double denom = 0.0;
+              for (int32_t ki = 0; ki < L; ++ki) {
+                const float e = std::exp(scores[static_cast<size_t>(ki)] - max_s);
+                scores[static_cast<size_t>(ki)] = e;
+                denom += static_cast<double>(e);
+              }
+              const float inv_denom = static_cast<float>(1.0 / denom);
+              float* out_h = attn_ctx.data() + static_cast<size_t>(gs) * static_cast<size_t>(D) +
+                             static_cast<size_t>(h) * HDu;
+              std::fill(out_h, out_h + HD, 0.0f);
+              for (int32_t ki = 0; ki < L; ++ki) {
+                const float w = scores[static_cast<size_t>(ki)] * inv_denom;
+                const float* vh = v_buf.data() + static_cast<size_t>(seg_start + ki) * static_cast<size_t>(D) +
+                                  static_cast<size_t>(h) * HDu;
+                cpu_ops::axpy_f32_fast(out_h, vh, w, HDu);
+              }
             }
           }
+        };
+        if (nt_use <= 1) {
+          sdpa_worker(0);
+        } else {
+          std::vector<std::thread> pool;
+          pool.reserve(static_cast<size_t>(nt_use));
+          for (int32_t t = 0; t < nt_use; ++t) pool.emplace_back(sdpa_worker, t);
+          for (auto& th : pool) th.join();
         }
       }
 

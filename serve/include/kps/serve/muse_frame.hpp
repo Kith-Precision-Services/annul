@@ -542,13 +542,25 @@ inline void append_user_content(
   for (const auto part : wire::array(v)) {
     const auto fields = fields_of(part);
     const auto type = text_field(fields, "type");
-    if (type == "image_url" || type == "input_image" || type == "image") {
+    const bool is_img = (type == "image_url" || type == "input_image" || type == "image") ||
+                        (type.empty() && (given(field(fields, "image_url")) ||
+                                          given(field(fields, "input_image")) ||
+                                          given(field(fields, "image"))));
+    const bool is_aud = (type == "input_audio" || type == "audio" || type == "audio_url") ||
+                        (type.empty() && (given(field(fields, "input_audio")) ||
+                                          given(field(fields, "audio")) ||
+                                          given(field(fields, "audio_url"))));
+    const bool is_vid = (type == "video_url" || type == "input_video" || type == "video") ||
+                        (type.empty() && (given(field(fields, "video_url")) ||
+                                          given(field(fields, "input_video")) ||
+                                          given(field(fields, "video"))));
+    if (is_img) {
       append_muse_image_part(
           fields, allow_images, vision_max_tokens, out, images, vision_sig, biweave_clips, media_order);
-    } else if (type == "input_audio" || type == "audio" || type == "audio_url") {
+    } else if (is_aud) {
       append_muse_audio_part(
           fields, allow_audio, out, biweave_audio_chunks, vision_sig, media_order, allowed_media_root);
-    } else if (type == "video_url" || type == "input_video" || type == "video") {
+    } else if (is_vid) {
       append_muse_video_part(
           fields, allow_images, allow_audio, vision_max_tokens, out, vision_sig,
           biweave_clips, biweave_audio_chunks, media_order, allowed_media_root);

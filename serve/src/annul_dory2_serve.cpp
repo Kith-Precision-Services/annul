@@ -183,11 +183,11 @@ void print_usage(const char* argv0) {
       << "  --chunk <N>, --max-chunk <N>    Prefill chunk size (default: 256; auto >=2048 when slots>=8)\n"
       << "  --device-ordinal <N>            GPU device ordinal (default: 0)\n"
       << "Multimodal & Biweave v0.2.0 Options:\n"
-      << "  --biweave-vision-trunk <path>   Biweave Qwen4 ViT safetensors trunk\n"
+      << "  --biweave-vision-trunk <path>   Biweave Qwen4 ViT trunk (.gguf Q8_0 or safetensors)\n"
       << "  --biweave-vision-proj <path>    Biweave Dory2 H=3072 vision_proj safetensors\n"
-      << "  --biweave-audio-trunk <path>    Biweave Qwen3-ASR 12.5 Hz AuT safetensors trunk\n"
+      << "  --biweave-audio-trunk <path>    Biweave Qwen3-ASR 12.5 Hz AuT trunk (.gguf Q8_0 or safetensors)\n"
       << "  --biweave-audio-proj <path>     Biweave Dory2 H=3072 audio_proj safetensors\n"
-      << "  --ast-model <dir>               AstAudioTagger 527-class environmental audio specialist dir\n"
+      << "  --ast-model <path>              AstAudioTagger 527-class specialist (.gguf Q8_0 or dir)\n"
       << "  --media-root <dir>              Allowed root directory for O_NOFOLLOW local media ingest\n"
       << "  --vision-max-tokens <N>         Max merged vision tokens per image/frame (default: 1024)\n"
       << "  --biweave-tts-url <url>         Loopback-only Track-3 TTS sidecar URL (/v1/audio/speech)\n"
@@ -741,7 +741,7 @@ int run_with_engine(CliOptions opts) {
         "(weights=%.1f kv=%.1f gdp=%.1f scratch=%.1f) driver_delta_mib=%.1f cap_mib=%zu "
         "loops=%d vision_backend=%s vision_ready=%s audio_ready=%s audio_event_ready=%s "
         "biweave_vision_ready=%d biweave_audio_ready=%d ast_ready=%d biweave_tts_ready=%d "
-        "mm_embed_rms=%.6f\n",
+        "biweave_voice_loop_ready=%d mm_embed_rms=%.6f\n",
         backend_label,
         eng.device_name().c_str(),
         load_sec,
@@ -761,6 +761,7 @@ int run_with_engine(CliOptions opts) {
         server.biweave_audio_ready() ? 1 : 0,
         server.biweave_ast_ready() ? 1 : 0,
         server.biweave_tts_ready() ? 1 : 0,
+        server.biweave_voice_loop_ready() ? 1 : 0,
         static_cast<double>(server.encoder().effective_mm_embed_rms()));
     std::fflush(stdout);
 

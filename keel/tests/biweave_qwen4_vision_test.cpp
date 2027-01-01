@@ -182,6 +182,104 @@ static void test_projector_scale_calibration() {
   std::puts("[PASS] projector norm calibration (Muse RMS=1.0 vs oss120b learned-gamma RMS=0.075)");
 }
 
+static void test_sdpa_short_seq_multithread_parity() {
+  // Regression test for L < 16 multi-threaded SDPA (previously left queries q1..L-1 zeroed when
+  // nt_sdpa > 1 because nt_use > 1 while if (nt_use <= 1 || L < 16) only ran sdpa_worker(0)).
+  bv::BiweaveQwen4HostTrunk trunk;
+  trunk.cfg.hidden_size = 16;
+  trunk.cfg.intermediate_size = 32;
+  trunk.cfg.num_heads = 2;
+  trunk.cfg.head_dim = 8;
+  trunk.cfg.num_layers = 1;
+  trunk.cfg.pos_grid_size = 4;
+  trunk.cfg.num_position_embeddings = 16;
+  trunk.cfg.patch_size = 16;
+  trunk.cfg.spatial_merge_size = 2;
+  trunk.cfg.temporal_patch_size = 2;
+  trunk.cfg.layer_norm_eps = 1e-6f;
+
+  auto fill_bf16 = [](std::vector<uint16_t>& buf, size_t n, float scale, float offset, int seed) {
+    buf.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      const float v = offset + scale * std::sin(static_cast<float>(i + 1u) * 0.137f + static_cast<float>(seed));
+      buf[i] = kps::keel::muse_vision::f32_to_bf16_rn(v);
+    }
+  };
+  auto as_bytes = [](const std::vector<uint16_t>& buf) -> const uint8_t* {
+    return reinterpret_cast<const uint8_t*>(buf.data());
+  };
+
+  const int32_t D = trunk.cfg.hidden_size;
+  const int32_t F = trunk.cfg.intermediate_size;
+  std::vector<uint16_t> pe3d, peb, posw, mnw, mnb;
+  std::vector<uint16_t> n1w, n1b, qkvw, qkvb, prjw, prjb, n2w, n2b, fc1w, fc1b, fc2w, fc2b;
+  fill_bf16(pe3d, static_cast<size_t>(D) * trunk.cfg.patch_dim_3d(), 0.05f, 0.0f, 1);
+  fill_bf16(peb, static_cast<size_t>(D), 0.05f, 0.0f, 2);
+  fill_bf16(posw, static_cast<size_t>(trunk.cfg.num_position_embeddings) * D, 0.1f, 0.0f, 3);
+  fill_bf16(mnw, static_cast<size_t>(D), 0.05f, 1.0f, 4);
+  fill_bf16(mnb, static_cast<size_t>(D), 0.02f, 0.0f, 5);
+  fill_bf16(n1w, static_cast<size_t>(D), 0.05f, 1.0f, 6);
+  fill_bf16(n1b, static_cast<size_t>(D), 0.02f, 0.0f, 7);
+  fill_bf16(qkvw, static_cast<size_t>(3 * D) * D, 0.15f, 0.0f, 8);
+  fill_bf16(qkvb, static_cast<size_t>(3 * D), 0.05f, 0.0f, 9);
+  fill_bf16(prjw, static_cast<size_t>(D) * D, 0.15f, 0.0f, 10);
+  fill_bf16(prjb, static_cast<size_t>(D), 0.05f, 0.0f, 11);
+  fill_bf16(n2w, static_cast<size_t>(D), 0.05f, 1.0f, 12);
+  fill_bf16(n2b, static_cast<size_t>(D), 0.02f, 0.0f, 13);
+  fill_bf16(fc1w, static_cast<size_t>(F) * D, 0.12f, 0.0f, 14);
+  fill_bf16(fc1b, static_cast<size_t>(F), 0.04f, 0.0f, 15);
+  fill_bf16(fc2w, static_cast<size_t>(D) * F, 0.12f, 0.0f, 16);
+  fill_bf16(fc2b, static_cast<size_t>(D), 0.04f, 0.0f, 17);
+
+  trunk.patch_embed_3d_w = as_bytes(pe3d);
+  trunk.patch_embed_b = as_bytes(peb);
+  trunk.pos_embed_w = as_bytes(posw);
+  trunk.merger_norm_w = as_bytes(mnw);
+  trunk.merger_norm_b = as_bytes(mnb);
+  trunk.patch_embed_2d_f32.resize(static_cast<size_t>(D) * trunk.cfg.patch_dim_2d());
+  bv::detail::build_conv2d_sum_f32(
+      trunk.patch_embed_3d_w, D, 3, trunk.cfg.patch_size, trunk.cfg.patch_size,
+      trunk.patch_embed_2d_f32.data());
+  trunk.layers.resize(1);
+  auto& lp = trunk.layers[0];
+  lp.norm1_w = as_bytes(n1w);
+  lp.norm1_b = as_bytes(n1b);
+  lp.qkv_w = as_bytes(qkvw);
+  lp.qkv_b = as_bytes(qkvb);
+  lp.proj_w = as_bytes(prjw);
+  lp.proj_b = as_bytes(prjb);
+  lp.norm2_w = as_bytes(n2w);
+  lp.norm2_b = as_bytes(n2b);
+  lp.fc1_w = as_bytes(fc1w);
+  lp.fc1_b = as_bytes(fc1b);
+  lp.fc2_w = as_bytes(fc2w);
+  lp.fc2_b = as_bytes(fc2b);
+
+  // Test L=4 (32x32), L=8 (64x32), and L=16 (64x64) comparing num_threads=1 vs num_threads=4
+  const struct { uint32_t w; uint32_t h; int32_t expected_L; } cases[] = {
+      {32, 32, 4},
+      {64, 32, 8},
+      {64, 64, 16},
+  };
+  for (const auto& tc : cases) {
+    const auto img = make_gradient_rgb(tc.w, tc.h, static_cast<uint8_t>(tc.expected_L));
+    const int64_t px = static_cast<int64_t>(tc.w) * static_cast<int64_t>(tc.h);
+    const auto clip = bv::preprocess_biweave_image(img, trunk.cfg, px, px);
+    assert(clip.num_patches == tc.expected_L);
+    std::vector<float> out_t1, out_t4;
+    bv::BiweaveQwen4CpuEngine::encode_trunk(trunk, clip, out_t1, /*num_threads=*/1);
+    bv::BiweaveQwen4CpuEngine::encode_trunk(trunk, clip, out_t4, /*num_threads=*/4);
+    assert(out_t1.size() == out_t4.size());
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < out_t1.size(); ++i) {
+      assert(std::isfinite(out_t1[i]) && std::isfinite(out_t4[i]));
+      max_diff = std::max(max_diff, std::abs(out_t1[i] - out_t4[i]));
+    }
+    assert(max_diff < 1e-5f);
+    std::printf("[PASS] SDPA MT parity L=%d (num_threads=1 vs 4): max_diff=%.3e\n", tc.expected_L, max_diff);
+  }
+}
+
 static void test_live_canonical_qwen4_trunk_if_present() {
   const char* env_path = std::getenv("BIWEAVE_QWEN4_TRUNK_PATH");
   if (!env_path || env_path[0] == '\0') {
@@ -307,6 +405,7 @@ int main() {
   test_schedule_align_corners_rope_and_seqlens();
   test_odd_frame_duplication_and_conv3d_conv2d_parity();
   test_projector_scale_calibration();
+  test_sdpa_short_seq_multithread_parity();
   test_live_canonical_qwen4_trunk_if_present();
   std::puts("ALL BIWEAVE QWEN4 VISION TESTS PASSED");
   return 0;

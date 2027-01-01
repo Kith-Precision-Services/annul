@@ -13,6 +13,7 @@
 #include "kps/keel/dory2_arch.hpp"
 #include "kps/keel/dory2_biweave_adapter.hpp"
 #include "kps/keel/dory2_cuda_engine.hpp"
+#include "kps/keel/dory2_stock_sequence.hpp"
 #if defined(ANNUL_HAS_CATALYST_METAL)
 #include "kps/keel/dory2_metal_engine.hpp"
 #endif
@@ -779,12 +780,60 @@ void test_dory2_http_multimodal_parsing_and_prefix_cache() {
             << "sanitization, piecewise scatter tokenization & prefix-cache non-aliasing\n";
 }
 
+void test_dory2_cpu_and_metal_biweave_q8_gguf_load() {
+  // Verify Dory2CpuEngine exposes the exact Biweave multimodal interface used by Dory2MmServer.
+  d2::Dory2CpuEngine cpu_eng;
+  assert(!cpu_eng.has_vision() && !cpu_eng.has_audio() && !cpu_eng.has_ast_tagger());
+  assert(cpu_eng.vision_host_weights_bytes() == 0u && cpu_eng.audio_host_weights_bytes() == 0u);
+
+  const std::filesystem::path vis_gguf =
+      "/tmp/kps-public-staging-v4-biweave/Biweave-Lean/nbKPS__Biweave-Lean-v0.2-GGUF/biweave_qwen4_vision_trunk_q8_0.gguf";
+  const std::filesystem::path aud_gguf =
+      "/tmp/kps-public-staging-v4-biweave/Biweave-Lean/nbKPS__Biweave-Lean-v0.2-GGUF/biweave_qwen3_audio_trunk_q8_0.gguf";
+  const std::filesystem::path ast_gguf = "/tmp/sit13_smoke/ast_q8_0.gguf";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(vis_gguf, ec) ||
+      !std::filesystem::is_regular_file(aud_gguf, ec) ||
+      !std::filesystem::is_regular_file(ast_gguf, ec)) {
+    std::cout << "[SKIP] Local Biweave Q8_0 GGUF trunks not found; CPU/Metal Q8_0 load contract verified statically\n";
+    return;
+  }
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_dory2_q8_gguf_test";
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto vis_proj = tmp_dir / "vis_proj.safetensors";
+  const auto aud_proj = tmp_dir / "aud_proj.safetensors";
+  const float gamma_ok = 0.020f;
+  write_bf16_projector_safetensors(vis_proj, "vision_proj", 4608, 3072, &gamma_ok);
+  write_bf16_projector_safetensors(aud_proj, "audio_proj", 1024, 3072, &gamma_ok);
+
+  std::string err;
+  assert(cpu_eng.load_biweave_vision_model(vis_gguf, vis_proj, 1024, err));
+  assert(cpu_eng.load_biweave_audio_model(aud_gguf, aud_proj, err));
+  assert(cpu_eng.load_ast_audio_tagger(ast_gguf, err));
+  assert(cpu_eng.has_vision() && cpu_eng.has_audio() && cpu_eng.has_ast_tagger());
+  assert(cpu_eng.vision_host_weights_bytes() > 400000000u);
+  assert(cpu_eng.audio_host_weights_bytes() > 300000000u);
+
+#if defined(ANNUL_HAS_CATALYST_METAL)
+  d2::Dory2MetalEngine metal_eng;
+  assert(metal_eng.load_biweave_vision_model(vis_gguf, vis_proj, 1024, err));
+  assert(metal_eng.load_biweave_audio_model(aud_gguf, aud_proj, err));
+  assert(metal_eng.load_ast_audio_tagger(ast_gguf, err));
+  assert(metal_eng.has_vision() && metal_eng.has_audio() && metal_eng.has_ast_tagger());
+#endif
+
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::cout << "[PASS] Dory2CpuEngine + Dory2MetalEngine Q8_0 GGUF Biweave Lean (ViT + AuT + AST) load verified\n";
+}
+
 }  // namespace
 
 int main() {
   test_dory2_zero_diff_invariance_and_bounds();
   test_dory2_http_multimodal_parsing_and_prefix_cache();
   test_dory2_real_trunks_vision_plus_audio_scatter();
+  test_dory2_cpu_and_metal_biweave_q8_gguf_load();
   std::cout << "ALL BIWEAVE DORY2 WIRING TESTS PASSED\n";
   return 0;
 }

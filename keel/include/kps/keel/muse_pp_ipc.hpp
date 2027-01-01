@@ -82,9 +82,12 @@ enum class PpIpcOpcode : uint32_t {
   DropTurnMark = 25,
   LayPagesBeside = 26,   // slot_id against int_arg0, both of the same words: how far their rows stand apart, in audit_*
   HashPage = 27,         // slot_id: one number over every row its page shows, in audit_hash
+  LoadBiweaveVision = 28,
+  EncodeBiweaveVision = 29,
 };
 
-inline constexpr uint32_t kPpVisionMagic = 0x414E5653u;  // "ANVS"
+inline constexpr uint32_t kPpVisionMagic = 0x414E5653u;         // "ANVS"
+inline constexpr uint32_t kPpBiweaveVisionMagic = 0x414E4257u;  // "ANBW"
 
 struct PpVisionIpcHeader {
   uint32_t magic = 0;
@@ -104,6 +107,36 @@ struct PpVisionImageDesc {
   uint64_t content_hash = 0;
   uint64_t pixel_off = 0;
   uint64_t pixel_count = 0;
+};
+
+namespace pp_biweave_vis_flag {
+inline constexpr uint32_t kSingleImageFastPath = 1u << 0;
+inline constexpr uint32_t kOddTailDuplicated = 1u << 1;
+}  // namespace pp_biweave_vis_flag
+
+struct PpBiweaveVisionIpcHeader {
+  uint32_t magic = 0;
+  uint32_t n_clips = 0;
+  uint32_t total_merged = 0;
+  uint32_t text_dim = 0;
+  uint64_t embeds_off = 0;
+  double encode_ms = 0.0;
+};
+
+struct PpBiweaveVisionClipDesc {
+  int32_t grid_t = 0;
+  int32_t grid_h = 0;
+  int32_t grid_w = 0;
+  int32_t merged_h = 0;
+  int32_t merged_w = 0;
+  int32_t num_patches = 0;
+  int32_t num_merged_tokens = 0;
+  int32_t source_frames = 0;
+  uint32_t flags = 0;
+  uint32_t reserved0 = 0;
+  uint64_t content_hash = 0;
+  uint64_t patch_off = 0;
+  uint64_t patch_count = 0;
 };
 
 namespace pp_flag {
@@ -329,6 +362,8 @@ struct PpWorkerMeta {
   int32_t vis_loaded = 0;
   int32_t vis_max_image_tokens = 0;
   int32_t vis_offload_host = 0;
+  int32_t biweave_vis_loaded = 0;
+  int32_t biweave_vis_gpu_ready = 0;
   int32_t q8_tiled = 0;  // this stage holds its Q8 layer weights in tiles
   int32_t wide_lookback = 0;  // this stage scans the full-attention walk with the wide kernels
   int32_t cuda_fp32_mma_unlocked = 0;
@@ -522,6 +557,7 @@ struct alignas(64) PpWorkerControl {
   uint32_t hop_rows = 0;         // chained step: rows per hidden-state piece
   uint32_t tap_stage_mask = 0;   // chained step: stages whose taps the last stage must wait for
   char path_arg[512]{};
+  char path_arg2[512]{};
   char err_msg[512]{};
   PpWorkerMeta meta{};
 

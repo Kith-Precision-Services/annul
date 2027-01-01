@@ -143,6 +143,7 @@ struct HeaderView {
   bool has_transfer_encoding{false};
   bool chunked{false};
   std::string content_encoding;
+  std::string content_type;
   bool has_expect{false};
   bool expect_continue{false};
   bool has_freeform_header{false};
@@ -309,6 +310,8 @@ HeaderView scan_headers(std::string_view raw) {
       }
     } else if (name == "content-encoding") {
       h.content_encoding = value;
+    } else if (name == "content-type") {
+      h.content_type = value;
     } else if (name == "x-kps-freeform") {
       if(h.has_freeform_header){fail(h,"duplicate x-kps-freeform header is ambiguous",400);return h;}
       h.has_freeform_header=true;
@@ -666,6 +669,7 @@ static HttpRequest parse_ingress(std::string_view raw, std::uint64_t max_body_by
   const HeaderView h = scan_headers(raw);
   req.method = h.method;
   req.target = h.target;
+  req.content_type = h.content_type;
   req.freeform_raw = h.freeform_raw;
   req.caller_request_id = h.caller_request_id;
   req.vellum_hop_envelope = h.vellum_hop_envelope;
@@ -1155,6 +1159,44 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
+  if (req.target == "/v1/audio/speech") {
+    if (req.method != "POST") { reply(405, req.method + " is not allowed on /v1/audio/speech; POST is required"); return; }
+    if (!audio_speech_) { reply(503, "Biweave TTS sidecar is not configured (--biweave-tts-url)"); return; }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
+    try {
+      const HttpRouteResponse result = audio_speech_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "audio speech handler returned an invalid HTTP response"); return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (const std::exception&) {
+      reply(502, "Biweave TTS sidecar synthesis failed");
+    } catch (...) {
+      reply(503, "audio speech handler unavailable");
+    }
+    return;
+  }
+
+  if (req.target == "/v1/audio/transcriptions") {
+    if (req.method != "POST") { reply(405, req.method + " is not allowed on /v1/audio/transcriptions; POST is required"); return; }
+    if (!audio_transcriptions_) { reply(503, "Biweave audio transcription handler is not configured"); return; }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
+    try {
+      const HttpRouteResponse result = audio_transcriptions_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "audio transcription handler returned an invalid HTTP response"); return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (const std::exception&) {
+      reply(500, "audio transcription handler failed");
+    } catch (...) {
+      reply(503, "audio transcription handler unavailable");
+    }
+    return;
+  }
+
   if (req.target == "/tokenize" || req.target == "/apply-template" ||
       req.target == "/cache/reclaim" || req.target == "/slots/evict") {
     if (req.method != "POST") { reply(405, req.target + " requires POST"); return; }
@@ -1170,30 +1212,6 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
       }
       send_reply(result.status, result.body, result.content_type);
     } catch (...) { reply(503, "model utility unavailable"); }
-    return;
-  }
-
-  if (req.target == "/v1/audio/speech") {
-    if (req.method != "POST") {
-      reply(405, req.method + " is not allowed on /v1/audio/speech; POST is required");
-      return;
-    }
-    if (!audio_speech_) {
-      reply(404, "route \"/v1/audio/speech\" is not enabled on this Serve profile");
-      return;
-    }
-    PeerResetWatch peer(fd);
-    req.transport_cancelled = peer.probe();
-    try {
-      const auto result = audio_speech_(std::move(req));
-      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
-        reply(500, "audio speech handler returned an invalid HTTP response");
-        return;
-      }
-      send_reply(result.status, result.body, result.content_type);
-    } catch (...) {
-      reply(503, "audio speech handler unavailable");
-    }
     return;
   }
 
@@ -1405,7 +1423,7 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   }
 
   reply(404, "unknown route \"" + req.target +
-                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/decide, POST /v1/advise, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
+                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/audio/speech, POST /v1/audio/transcriptions, POST /v1/decide, POST /v1/advise, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
                  "/v1/annul/interweave, GET /slots, GET /props and GET /v1/models");
 }
 

@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "kps/keel/biweave_q8_gguf.hpp"
 #include "kps/keel/biweave_qwen3_audio_config.hpp"
 #include "kps/keel/biweave_qwen4_vision_engine.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -351,27 +353,149 @@ struct BiweaveQwen3AudioCpuLayer {
   std::vector<float> fc2_w, fc2_b;
 };
 
+struct BiweaveQwen3AudioQ8Layer {
+  std::vector<float> ln1_w, ln1_b;
+  biweave_q8::Q8MatrixView q_w, k_w, v_w, o_w;
+  std::vector<float> q_b, k_b, v_b, o_b;
+  std::vector<float> ln2_w, ln2_b;
+  biweave_q8::Q8MatrixView fc1_w, fc2_w;
+  std::vector<float> fc1_b, fc2_b;
+};
+
 struct BiweaveQwen3AudioCpuModel {
   BiweaveQwen3AudioConfig cfg = BiweaveQwen3AudioConfig::ForMuseGlimmer15();
+  std::shared_ptr<biweave_q8::BiweaveGgufArchive> gguf_archive;
+  bool is_q8_gguf = false;
   std::vector<float> conv1_w, conv1_b;
   std::vector<float> conv2_w, conv2_b;
   std::vector<float> conv3_w, conv3_b;
   std::vector<float> conv_out_w;
+  biweave_q8::Q8MatrixView conv_out_q8;
   std::vector<float> ln_post_w, ln_post_b;
   std::vector<float> pos_embed_table;  // [max_source_positions, d_model]
   std::vector<BiweaveQwen3AudioCpuLayer> layers;
+  std::vector<BiweaveQwen3AudioQ8Layer> q8_layers;
   size_t bound_tensor_count = 0;
   size_t ignored_native_proj_count = 0;
   size_t trunk_bf16_bytes = 0;
 };
 
+[[nodiscard]] inline std::filesystem::path resolve_biweave_audio_trunk_path(
+    const std::filesystem::path& path) {
+  return biweave_q8::resolve_biweave_path(
+      path,
+      {
+          "qwen3_aut_q8_0.gguf",
+          "biweave_qwen3_audio_trunk.gguf",
+          "biweave_qwen3_audio_trunk.safetensors",
+          "model.safetensors",
+      });
+}
+
+[[nodiscard]] inline bool load_biweave_qwen3_audio_cpu_gguf(
+    const std::filesystem::path& gguf_path,
+    BiweaveQwen3AudioCpuModel& out,
+    std::string& err,
+    const BiweaveQwen3AudioConfig& cfg_in = BiweaveQwen3AudioConfig::ForMuseGlimmer15()) {
+  out = BiweaveQwen3AudioCpuModel{};
+  out.cfg = cfg_in;
+  out.gguf_archive = std::make_shared<biweave_q8::BiweaveGgufArchive>();
+  if (!out.gguf_archive->open(gguf_path, err)) return false;
+  if (!out.gguf_archive->validate_biweave_header(biweave_q8::BiweaveArchKind::Qwen3Aut, err)) {
+    return false;
+  }
+
+  const auto& ar = *out.gguf_archive;
+  auto& cfg = out.cfg;
+  if (auto v = ar.get_u32("biweave.d_model")) cfg.d_model = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.encoder_layers")) cfg.encoder_layers = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.encoder_attention_heads")) {
+    cfg.encoder_attention_heads = static_cast<int32_t>(*v);
+  }
+  if (auto v = ar.get_u32("biweave.encoder_ffn_dim")) cfg.encoder_ffn_dim = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.downsample_hidden_size")) {
+    cfg.downsample_hidden_size = static_cast<int32_t>(*v);
+  }
+  if (auto v = ar.get_u32("biweave.num_mel_bins")) cfg.num_mel_bins = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.n_window")) cfg.n_window = static_cast<int32_t>(*v);
+  if (auto v = ar.get_u32("biweave.n_window_infer")) cfg.n_window_infer = static_cast<int32_t>(*v);
+  if (auto v = ar.get_f32("biweave.layer_norm_eps")) cfg.layer_norm_eps = *v;
+
+  const int32_t C = cfg.downsample_hidden_size;
+  const int32_t D = cfg.d_model;
+  const int32_t F = cfg.encoder_ffn_dim;
+  const int32_t ConvIn = cfg.conv_out_in_features();
+
+  if (!ar.read_tensor_f32("conv2d1.weight", static_cast<size_t>(C) * 9u, out.conv1_w, err) ||
+      !ar.read_tensor_f32("conv2d1.bias", static_cast<size_t>(C), out.conv1_b, err) ||
+      !ar.read_tensor_f32("conv2d2.weight", static_cast<size_t>(C) * static_cast<size_t>(C) * 9u, out.conv2_w, err) ||
+      !ar.read_tensor_f32("conv2d2.bias", static_cast<size_t>(C), out.conv2_b, err) ||
+      !ar.read_tensor_f32("conv2d3.weight", static_cast<size_t>(C) * static_cast<size_t>(C) * 9u, out.conv3_w, err) ||
+      !ar.read_tensor_f32("conv2d3.bias", static_cast<size_t>(C), out.conv3_b, err) ||
+      !ar.require_q8_matrix("conv_out.weight", D, ConvIn, out.conv_out_q8, err) ||
+      !ar.read_tensor_f32("ln_post.weight", static_cast<size_t>(D), out.ln_post_w, err) ||
+      !ar.read_tensor_f32("ln_post.bias", static_cast<size_t>(D), out.ln_post_b, err)) {
+    return false;
+  }
+
+  out.q8_layers.resize(static_cast<size_t>(cfg.encoder_layers));
+  for (int32_t l = 0; l < cfg.encoder_layers; ++l) {
+    auto& ly = out.q8_layers[static_cast<size_t>(l)];
+    const std::string pfx = "layers." + std::to_string(l) + ".";
+    if (!ar.read_tensor_f32(pfx + "self_attn_layer_norm.weight", static_cast<size_t>(D), ly.ln1_w, err) ||
+        !ar.read_tensor_f32(pfx + "self_attn_layer_norm.bias", static_cast<size_t>(D), ly.ln1_b, err) ||
+        !ar.require_q8_matrix(pfx + "self_attn.q_proj.weight", D, D, ly.q_w, err) ||
+        !ar.require_q8_matrix(pfx + "self_attn.k_proj.weight", D, D, ly.k_w, err) ||
+        !ar.require_q8_matrix(pfx + "self_attn.v_proj.weight", D, D, ly.v_w, err) ||
+        !ar.require_q8_matrix(pfx + "self_attn.out_proj.weight", D, D, ly.o_w, err) ||
+        !ar.read_tensor_f32(pfx + "self_attn.q_proj.bias", static_cast<size_t>(D), ly.q_b, err) ||
+        !ar.read_tensor_f32(pfx + "self_attn.k_proj.bias", static_cast<size_t>(D), ly.k_b, err) ||
+        !ar.read_tensor_f32(pfx + "self_attn.v_proj.bias", static_cast<size_t>(D), ly.v_b, err) ||
+        !ar.read_tensor_f32(pfx + "self_attn.out_proj.bias", static_cast<size_t>(D), ly.o_b, err) ||
+        !ar.read_tensor_f32(pfx + "final_layer_norm.weight", static_cast<size_t>(D), ly.ln2_w, err) ||
+        !ar.read_tensor_f32(pfx + "final_layer_norm.bias", static_cast<size_t>(D), ly.ln2_b, err) ||
+        !ar.require_q8_matrix(pfx + "fc1.weight", F, D, ly.fc1_w, err) ||
+        !ar.read_tensor_f32(pfx + "fc1.bias", static_cast<size_t>(F), ly.fc1_b, err) ||
+        !ar.require_q8_matrix(pfx + "fc2.weight", D, F, ly.fc2_w, err) ||
+        !ar.read_tensor_f32(pfx + "fc2.bias", static_cast<size_t>(D), ly.fc2_b, err)) {
+      return false;
+    }
+  }
+
+  for (const char* native : {"proj1.weight", "proj1.bias", "proj2.weight", "proj2.bias"}) {
+    if (ar.find_tensor(native) != nullptr) out.ignored_native_proj_count += 1u;
+  }
+
+  const size_t expected_trunk_tensors = 9u + static_cast<size_t>(cfg.encoder_layers) * 16u;
+  out.bound_tensor_count = ar.tensor_count() - out.ignored_native_proj_count;
+  if (out.bound_tensor_count != expected_trunk_tensors) {
+    out = BiweaveQwen3AudioCpuModel{};
+    err = "BiweaveQwen3Audio GGUF: expected " + std::to_string(expected_trunk_tensors) +
+          " trunk tensors (stopping at ln_post), got " + std::to_string(ar.tensor_count());
+    return false;
+  }
+
+  out.pos_embed_table = build_sinusoids_pos_embed(cfg.max_source_positions, cfg.d_model, cfg.max_timescale);
+  out.is_q8_gguf = true;
+  out.trunk_bf16_bytes = ar.file_bytes();
+  return true;
+}
+
 [[nodiscard]] inline bool load_biweave_qwen3_audio_cpu_model(
-    const std::filesystem::path& safetensors_path,
+    const std::filesystem::path& model_path,
     BiweaveQwen3AudioCpuModel& out,
     std::string& err,
     const BiweaveQwen3AudioConfig& cfg = BiweaveQwen3AudioConfig::ForMuseGlimmer15()) {
+  const std::filesystem::path resolved = resolve_biweave_audio_trunk_path(model_path);
+  if (resolved.empty()) {
+    err = "BiweaveQwen3Audio: no audio trunk safetensors or gguf found at " + model_path.string();
+    return false;
+  }
+  if (biweave_q8::is_gguf_file(resolved)) {
+    return load_biweave_qwen3_audio_cpu_gguf(resolved, out, err, cfg);
+  }
   MuseSafetensorsArchive archive;
-  if (!archive.add_file(safetensors_path, err)) return false;
+  if (!archive.add_file(resolved, err)) return false;
 
   BiweaveQwen3AudioWeightsLayout layout;
   if (!plan_biweave_qwen3_audio_weights(archive, 0x1000u, layout, err, cfg)) return false;
@@ -466,19 +590,19 @@ struct BiweaveQwen3AudioCpuModel {
   const int32_t F1 = BiweaveQwen3AudioConfig::conv2d_stride2_len(F0);
   const int32_t T1 = BiweaveQwen3AudioConfig::conv2d_stride2_len(T0);
   std::vector<float> c1(static_cast<size_t>(B) * static_cast<size_t>(C) * static_cast<size_t>(F1) * static_cast<size_t>(T1), 0.0f);
-  audio_detail::conv2d_k3_s2_p1_gelu(x0.data(), model.conv1_w.data(), model.conv1_b.data(), c1.data(), B, 1, C, F0, T0);
+  biweave_q8::conv2d_k3_s2_p1_gelu_fast(x0.data(), model.conv1_w.data(), model.conv1_b.data(), c1.data(), B, 1, C, F0, T0);
 
   const int32_t F2 = BiweaveQwen3AudioConfig::conv2d_stride2_len(F1);
   const int32_t T2 = BiweaveQwen3AudioConfig::conv2d_stride2_len(T1);
   std::vector<float> c2(static_cast<size_t>(B) * static_cast<size_t>(C) * static_cast<size_t>(F2) * static_cast<size_t>(T2), 0.0f);
-  audio_detail::conv2d_k3_s2_p1_gelu(c1.data(), model.conv2_w.data(), model.conv2_b.data(), c2.data(), B, C, C, F1, T1);
+  biweave_q8::conv2d_k3_s2_p1_gelu_fast(c1.data(), model.conv2_w.data(), model.conv2_b.data(), c2.data(), B, C, C, F1, T1);
   c1.clear();
   c1.shrink_to_fit();
 
   const int32_t F3 = BiweaveQwen3AudioConfig::conv2d_stride2_len(F2);
   const int32_t T3 = BiweaveQwen3AudioConfig::conv2d_stride2_len(T2);
   std::vector<float> c3(static_cast<size_t>(B) * static_cast<size_t>(C) * static_cast<size_t>(F3) * static_cast<size_t>(T3), 0.0f);
-  audio_detail::conv2d_k3_s2_p1_gelu(c2.data(), model.conv3_w.data(), model.conv3_b.data(), c3.data(), B, C, C, F2, T2);
+  biweave_q8::conv2d_k3_s2_p1_gelu_fast(c2.data(), model.conv3_w.data(), model.conv3_b.data(), c3.data(), B, C, C, F2, T2);
   c2.clear();
   c2.shrink_to_fit();
 
@@ -513,7 +637,11 @@ struct BiweaveQwen3AudioCpuModel {
 
   // 4. conv_out [N, 7680] -> [N, 1024] + per-chunk SinusoidsPositionEmbedding
   std::vector<float> hidden(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
-  audio_detail::linear_f32(flat_valid.data(), model.conv_out_w.data(), nullptr, hidden.data(), N, D, CF);
+  if (model.is_q8_gguf) {
+    biweave_q8::q8_0_linear_cpu(flat_valid.data(), model.conv_out_q8, nullptr, N, hidden.data(), false);
+  } else {
+    audio_detail::linear_f32(flat_valid.data(), model.conv_out_w.data(), nullptr, hidden.data(), N, D, CF);
+  }
   flat_valid.clear();
   flat_valid.shrink_to_fit();
 
@@ -532,7 +660,6 @@ struct BiweaveQwen3AudioCpuModel {
   const int32_t H = cfg.encoder_attention_heads;  // 16
   const int32_t HD = cfg.head_dim();              // 64
   const int32_t FFN = cfg.encoder_ffn_dim;        // 4096
-  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
 
   std::vector<float> norm_buf(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
   std::vector<float> q(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
@@ -542,57 +669,39 @@ struct BiweaveQwen3AudioCpuModel {
   std::vector<float> proj_out(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
   std::vector<float> ffn_mid(static_cast<size_t>(N) * static_cast<size_t>(FFN), 0.0f);
 
-  for (int32_t l = 0; l < cfg.encoder_layers; ++l) {
-    const auto& ly = model.layers[static_cast<size_t>(l)];
-    audio_detail::layer_norm_rows(hidden.data(), ly.ln1_w.data(), ly.ln1_b.data(), norm_buf.data(), N, D, cfg.layer_norm_eps);
-    audio_detail::linear_f32(norm_buf.data(), ly.q_w.data(), ly.q_b.data(), q.data(), N, D, D);
-    audio_detail::linear_f32(norm_buf.data(), ly.k_w.data(), ly.k_b.data(), k.data(), N, D, D);
-    audio_detail::linear_f32(norm_buf.data(), ly.v_w.data(), ly.v_b.data(), v.data(), N, D, D);
+  if (model.is_q8_gguf) {
+    for (int32_t l = 0; l < cfg.encoder_layers; ++l) {
+      const auto& ly = model.q8_layers[static_cast<size_t>(l)];
+      biweave_q8::layernorm_f32_cpu(hidden.data(), ly.ln1_w.data(), ly.ln1_b.data(), N, D, cfg.layer_norm_eps, norm_buf.data());
+      biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.q_w, ly.q_b.data(), N, q.data(), false);
+      biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.k_w, ly.k_b.data(), N, k.data(), false);
+      biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.v_w, ly.v_b.data(), N, v.data(), false);
+      biweave_q8::segmented_sdpa_f32_cpu(q.data(), k.data(), v.data(), plan.cu_seqlens, N, D, H, HD, attn_ctx.data());
+      biweave_q8::q8_0_linear_cpu(attn_ctx.data(), ly.o_w, ly.o_b.data(), N, hidden.data(), true);
 
-    std::fill(attn_ctx.begin(), attn_ctx.end(), 0.0f);
-    for (size_t wi = 1; wi < plan.cu_seqlens.size(); ++wi) {
-      const int32_t s0 = plan.cu_seqlens[wi - 1];
-      const int32_t s1 = plan.cu_seqlens[wi];
-      const int32_t L = s1 - s0;
-      std::vector<float> scores(static_cast<size_t>(L), 0.0f);
-      for (int32_t h = 0; h < H; ++h) {
-        const int32_t hoff = h * HD;
-        for (int32_t qi = 0; qi < L; ++qi) {
-          const float* qr = q.data() + static_cast<size_t>(s0 + qi) * static_cast<size_t>(D) + hoff;
-          float max_s = -std::numeric_limits<float>::infinity();
-          for (int32_t ki = 0; ki < L; ++ki) {
-            const float* kr = k.data() + static_cast<size_t>(s0 + ki) * static_cast<size_t>(D) + hoff;
-            float dot = 0.0f;
-            for (int32_t d = 0; d < HD; ++d) dot += qr[d] * kr[d];
-            const float sc = dot * scale;
-            scores[static_cast<size_t>(ki)] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          double denom = 0.0;
-          for (int32_t ki = 0; ki < L; ++ki) {
-            const float ex = std::exp(scores[static_cast<size_t>(ki)] - max_s);
-            scores[static_cast<size_t>(ki)] = ex;
-            denom += static_cast<double>(ex);
-          }
-          const float inv_d = static_cast<float>(1.0 / denom);
-          float* out_h = attn_ctx.data() + static_cast<size_t>(s0 + qi) * static_cast<size_t>(D) + hoff;
-          for (int32_t ki = 0; ki < L; ++ki) {
-            const float w_att = scores[static_cast<size_t>(ki)] * inv_d;
-            const float* vr = v.data() + static_cast<size_t>(s0 + ki) * static_cast<size_t>(D) + hoff;
-            for (int32_t d = 0; d < HD; ++d) out_h[d] += w_att * vr[d];
-          }
-        }
-      }
+      biweave_q8::layernorm_f32_cpu(hidden.data(), ly.ln2_w.data(), ly.ln2_b.data(), N, D, cfg.layer_norm_eps, norm_buf.data());
+      biweave_q8::q8_0_linear_cpu(norm_buf.data(), ly.fc1_w, ly.fc1_b.data(), N, ffn_mid.data(), false);
+      for (float& x : ffn_mid) x = gelu_exact_erf(x);
+      biweave_q8::q8_0_linear_cpu(ffn_mid.data(), ly.fc2_w, ly.fc2_b.data(), N, hidden.data(), true);
     }
+  } else {
+    for (int32_t l = 0; l < cfg.encoder_layers; ++l) {
+      const auto& ly = model.layers[static_cast<size_t>(l)];
+      biweave_q8::layernorm_f32_cpu(hidden.data(), ly.ln1_w.data(), ly.ln1_b.data(), N, D, cfg.layer_norm_eps, norm_buf.data());
+      audio_detail::linear_f32(norm_buf.data(), ly.q_w.data(), ly.q_b.data(), q.data(), N, D, D);
+      audio_detail::linear_f32(norm_buf.data(), ly.k_w.data(), ly.k_b.data(), k.data(), N, D, D);
+      audio_detail::linear_f32(norm_buf.data(), ly.v_w.data(), ly.v_b.data(), v.data(), N, D, D);
+      biweave_q8::segmented_sdpa_f32_cpu(q.data(), k.data(), v.data(), plan.cu_seqlens, N, D, H, HD, attn_ctx.data());
 
-    audio_detail::linear_f32(attn_ctx.data(), ly.o_w.data(), ly.o_b.data(), proj_out.data(), N, D, D);
-    for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += proj_out[i];
+      audio_detail::linear_f32(attn_ctx.data(), ly.o_w.data(), ly.o_b.data(), proj_out.data(), N, D, D);
+      for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += proj_out[i];
 
-    audio_detail::layer_norm_rows(hidden.data(), ly.ln2_w.data(), ly.ln2_b.data(), norm_buf.data(), N, D, cfg.layer_norm_eps);
-    audio_detail::linear_f32(norm_buf.data(), ly.fc1_w.data(), ly.fc1_b.data(), ffn_mid.data(), N, FFN, D);
-    for (float& x : ffn_mid) x = gelu_exact_erf(x);
-    audio_detail::linear_f32(ffn_mid.data(), ly.fc2_w.data(), ly.fc2_b.data(), proj_out.data(), N, D, FFN);
-    for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += proj_out[i];
+      biweave_q8::layernorm_f32_cpu(hidden.data(), ly.ln2_w.data(), ly.ln2_b.data(), N, D, cfg.layer_norm_eps, norm_buf.data());
+      audio_detail::linear_f32(norm_buf.data(), ly.fc1_w.data(), ly.fc1_b.data(), ffn_mid.data(), N, FFN, D);
+      for (float& x : ffn_mid) x = gelu_exact_erf(x);
+      audio_detail::linear_f32(ffn_mid.data(), ly.fc2_w.data(), ly.fc2_b.data(), proj_out.data(), N, D, FFN);
+      for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += proj_out[i];
+    }
   }
 
   // 6. Final ln_post -> frozen Biweave Audio Trunk output [N, 1024]

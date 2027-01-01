@@ -53,6 +53,7 @@ struct HttpEdgeConfig {
 struct HttpRequest {
   std::string method;
   std::string target;
+  std::string content_type;
   std::string body;
   std::uint64_t request_id{0}; // edge-issued lifecycle identity, scoped by the serve generation
   std::string caller_request_id; // optional correlation only; never an owner/lease identity
@@ -110,6 +111,7 @@ class HttpEdge {
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
   void set_dory_request_handler(ModelUtilityHandler h) { dory_request_ = std::move(h); }
   void set_audio_speech_handler(ModelUtilityHandler h) { audio_speech_ = std::move(h); }
+  void set_audio_transcriptions_handler(ModelUtilityHandler h) { audio_transcriptions_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
   void set_interweave_handler(TextHandler h) { interweave_ = std::move(h); }
@@ -157,6 +159,7 @@ class HttpEdge {
   ModelUtilityHandler model_utility_;
   ModelUtilityHandler dory_request_;
   ModelUtilityHandler audio_speech_;
+  ModelUtilityHandler audio_transcriptions_;
   TextHandler interweave_;
   TextHandler slots_;
   TextHandler props_;

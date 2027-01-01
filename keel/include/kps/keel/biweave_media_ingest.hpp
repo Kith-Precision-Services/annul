@@ -88,6 +88,10 @@ struct BiweaveIngestPolicy {
     p.audio_patch_token = "<|patch|>";
     return p;
   }
+
+  static BiweaveIngestPolicy ForMistralNano() {
+    return ForDory2();
+  }
 };
 
 struct BiweaveFramePairRecord {

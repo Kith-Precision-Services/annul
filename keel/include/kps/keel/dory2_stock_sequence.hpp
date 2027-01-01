@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "kps/keel/dory2_biweave_adapter.hpp"
 #include "kps/keel/dory2_stock_conditioned.hpp"
 
 #include <fcntl.h>
@@ -790,6 +791,81 @@ class Dory2CpuEngine {
     embed_kind_ = EmbedKind::None;
     custom_loader_ = nullptr;
     custom_embed_fn_ = nullptr;
+    biweave_mm_.clear_pending_multimodal_scatter();
+  }
+
+  // Biweave v0.2.0 shared Vision (Qwen4 ViT) & Hearing (Qwen3-ASR AuT) multimodal API.
+  [[nodiscard]] bool has_vision() const noexcept { return biweave_mm_.has_vision(); }
+  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_mm_.has_biweave_vision(); }
+  [[nodiscard]] bool has_audio() const noexcept { return biweave_mm_.has_audio(); }
+  [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_mm_.has_biweave_audio(); }
+  [[nodiscard]] bool has_ast_tagger() const noexcept { return biweave_mm_.has_ast_tagger(); }
+  [[nodiscard]] const biweave::BiweaveModalityBank& modality_bank() const noexcept {
+    return biweave_mm_.modality_bank();
+  }
+  [[nodiscard]] bool load_ast_audio_tagger(const std::filesystem::path& model_dir, std::string& err) {
+    return biweave_mm_.load_ast_audio_tagger(model_dir, err);
+  }
+  [[nodiscard]] bool load_biweave_vision_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      int32_t max_image_tokens,
+      std::string& err) {
+    return biweave_mm_.load_biweave_vision_model(
+        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err);
+  }
+  [[nodiscard]] bool load_biweave_audio_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      std::string& err) {
+    return biweave_mm_.load_biweave_audio_model(trunk_path, projector_path, cfg_.hidden_size, err);
+  }
+  [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
+    return biweave_mm_.vision_host_weights_bytes();
+  }
+  [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
+    return biweave_mm_.audio_host_weights_bytes();
+  }
+  [[nodiscard]] bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      std::string& err) const {
+    return biweave_mm_.encode_biweave_clips(clips, out_embeds_f32, err);
+  }
+  [[nodiscard]] bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err) const {
+    return biweave_mm_.encode_biweave_clips(clips, out_embeds_f32, out_encode_ms, err);
+  }
+  [[nodiscard]] bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err) const {
+    return biweave_mm_.encode_biweave_audio(pcm_16khz_f32, out_embeds_f32, out_num_tokens, err);
+  }
+  [[nodiscard]] bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_tokens,
+      double& out_encode_ms,
+      std::string& err) const {
+    return biweave_mm_.encode_biweave_audio_chunks(
+        chunks_16khz, out_embeds_f32, out_chunk_tokens, out_encode_ms, err);
+  }
+  [[nodiscard]] bool set_pending_multimodal_scatter(
+      std::span<const float> vis_embeds_f32,
+      std::span<const int32_t> vis_rows,
+      std::span<const float> aud_embeds_f32,
+      std::span<const int32_t> aud_rows,
+      std::string& err) {
+    return biweave_mm_.set_pending_multimodal_scatter(
+        vis_embeds_f32, vis_rows, aud_embeds_f32, aud_rows, cfg_.hidden_size, err);
+  }
+  void clear_pending_multimodal_scatter() noexcept {
+    biweave_mm_.clear_pending_multimodal_scatter();
   }
 
   [[nodiscard]] bool is_loaded() const noexcept { return loaded_; }
@@ -974,6 +1050,7 @@ class Dory2CpuEngine {
     std::vector<double> l37_sum(want_l37_mean ? 3072u : 0u, 0.0);
     std::size_t l37_count = 0u;
     std::vector<float> z3_opt_logits;
+    Dory2BiweaveMultimodal::ScopedScatterClear mm_clear_guard{&biweave_mm_};
 
     for (std::size_t pos = 0; pos < tokens.size(); ++pos) {
       const bool is_last_tok = (pos + 1u == tokens.size());
@@ -991,6 +1068,13 @@ class Dory2CpuEngine {
                     3072u * sizeof(float));
       } else {
         if (!gather_embedding_checked(tokens[pos], emb.data(), err)) return false;
+      }
+      if (biweave_mm_.has_pending_scatter()) {
+        if (!biweave_mm_.apply_chunk_scatter(
+                emb.data(), static_cast<int32_t>(pos), 1,
+                static_cast<int32_t>(tokens.size()), cfg_.hidden_size, err)) {
+          return false;
+        }
       }
 
       // 1. Input block (layers 0..13, unconditioned).
@@ -1866,6 +1950,7 @@ class Dory2CpuEngine {
   std::vector<CpuSlotState> slots_;
   mutable std::mutex snapshots_mu_;
   std::unordered_map<std::string, SlotSnapshot> snapshots_;
+  Dory2BiweaveMultimodal biweave_mm_{};
 };
 
 // Shared Host FP32 Oracle Parity Verifier composed by AQL, CUDA, and ZE engines.
