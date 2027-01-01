@@ -11433,7 +11433,9 @@ int main(int argc, char** argv) {
   init_opts.pp_turn_marks = opts.pp_turn_marks;
   init_opts.pp_short_reads = opts.pp_short_reads;
   init_opts.pp_expect_dflash2 = !opts.assistant_dir.empty();
-  init_opts.pp_expect_gpu_vision = !opts.vision_model_path.empty() && !opts.vision_offload_host;
+  init_opts.pp_expect_gpu_vision =
+      (!opts.vision_model_path.empty() || !opts.biweave_vision_trunk_path.empty()) &&
+      !opts.vision_offload_host;
   init_opts.pp_worker_shm = opts.pp_worker_shm;
   init_opts.pp_worker_stage = opts.pp_worker_stage;
   if (opts.pp_worker_shm.empty() && !opts.pp_devices.empty()) {

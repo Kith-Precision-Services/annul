@@ -21656,11 +21656,13 @@ class MuseGlimmerEngine {
     m.prof_wait_ms = last_rf_wait_ms_;
     m.prof_tap_ms = last_rf_tap_ms_;
     m.prof_op_ms = last_op_ms_;
-    m.vis_loaded = vis_loaded_ ? 1 : 0;
-    m.vis_max_image_tokens = vis_max_image_tokens_;
-    m.vis_offload_host = (vis_loaded_ && vis_offload_host_) ? 1 : 0;
-    m.vis_weights_bytes = (vis_loaded_ && !vis_offload_host_) ? vis_weights_.total_bytes : 0u;
-    m.vis_host_weights_bytes = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
+    m.vis_loaded = (vis_loaded_ || biweave_vis_.loaded()) ? 1 : 0;
+    m.biweave_vis_loaded = biweave_vis_.loaded() ? 1 : 0;
+    m.biweave_vis_gpu_ready = biweave_vis_gpu_ready_ ? 1 : 0;
+    m.vis_max_image_tokens = biweave_vis_.loaded() ? biweave_vis_.max_image_tokens() : vis_max_image_tokens_;
+    m.vis_offload_host = vision_offload_host() ? 1 : 0;
+    m.vis_weights_bytes = static_cast<uint64_t>(vision_weights_bytes());
+    m.vis_host_weights_bytes = static_cast<uint64_t>(vision_host_weights_bytes());
 #if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
     m.device_vram_bytes = cuda_ ? static_cast<uint64_t>(cuda_->total_vram_bytes()) : 0u;
 #elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
@@ -22110,7 +22112,9 @@ class MuseGlimmerEngine {
       // Rows on their way are waited for only by what changes the buffers they travel in. Page work and drafting do not:
       // if they waited, a card would stand still for the visit its neighbour is still in, and in a ring at rest for ever.
       if (op == muse_pp::PpIpcOpcode::LoadModel || op == muse_pp::PpIpcOpcode::LoadDFlash2 || op == muse_pp::PpIpcOpcode::ConfigureTaps ||
-          op == muse_pp::PpIpcOpcode::LoadVision || op == muse_pp::PpIpcOpcode::EncodeVision || op == muse_pp::PpIpcOpcode::SetVisScatter) {
+          op == muse_pp::PpIpcOpcode::LoadVision || op == muse_pp::PpIpcOpcode::EncodeVision ||
+          op == muse_pp::PpIpcOpcode::LoadBiweaveVision || op == muse_pp::PpIpcOpcode::EncodeBiweaveVision ||
+          op == muse_pp::PpIpcOpcode::SetVisScatter) {
         ok = drain_cuda_async_pp(op_err);
       }
 #endif
@@ -23019,6 +23023,83 @@ class MuseGlimmerEngine {
                   if (static_cast<size_t>(vh->embeds_off) + ebytes > vshm.size()) {
                     ok = false;
                     op_err = "MuseGlimmerEngine: EncodeVision embeds buffer overflow";
+                  } else {
+                    if (ebytes > 0u) std::memcpy(vshm.data() + vh->embeds_off, embeds.data(), ebytes);
+                    vh->encode_ms = enc_ms;
+                  }
+                }
+              }
+            }
+            vshm.close();
+          }
+        }
+      } else if (op == muse_pp::PpIpcOpcode::LoadBiweaveVision) {
+        if (stage_idx != 0) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: LoadBiweaveVision is only valid on PP stage 0";
+        } else {
+          ok = load_biweave_vision_model(
+              std::filesystem::path(c->path_arg), std::filesystem::path(c->path_arg2), c->int_arg0, op_err);
+        }
+      } else if (op == muse_pp::PpIpcOpcode::EncodeBiweaveVision) {
+        if (stage_idx != 0 || !biweave_vis_.loaded()) {
+          ok = false;
+          op_err = "MuseGlimmerEngine: EncodeBiweaveVision requires loaded Biweave vision model on PP stage 0";
+        } else {
+          muse_pp::PpShmRegion vshm;
+          ok = vshm.open_existing(std::string(c->path_arg), op_err);
+          if (ok) {
+            if (vshm.size() < sizeof(muse_pp::PpBiweaveVisionIpcHeader)) {
+              ok = false;
+              op_err = "MuseGlimmerEngine: EncodeBiweaveVision SHM too small";
+            } else {
+              auto* vh = reinterpret_cast<muse_pp::PpBiweaveVisionIpcHeader*>(vshm.data());
+              const size_t desc_bytes =
+                  static_cast<size_t>(vh->n_clips) * sizeof(muse_pp::PpBiweaveVisionClipDesc);
+              if (vh->magic != muse_pp::kPpBiweaveVisionMagic ||
+                  sizeof(muse_pp::PpBiweaveVisionIpcHeader) + desc_bytes > vshm.size()) {
+                ok = false;
+                op_err = "MuseGlimmerEngine: invalid EncodeBiweaveVision SHM header";
+              } else {
+                const auto* descs = reinterpret_cast<const muse_pp::PpBiweaveVisionClipDesc*>(
+                    vshm.data() + sizeof(muse_pp::PpBiweaveVisionIpcHeader));
+                std::vector<biweave_vision::PreprocessedBiweaveClip> clips(vh->n_clips);
+                for (uint32_t ii = 0u; ii < vh->n_clips && ok; ++ii) {
+                  const auto& d = descs[ii];
+                  const size_t pbytes = static_cast<size_t>(d.patch_count) * sizeof(float);
+                  if (d.patch_off > vshm.size() || pbytes > vshm.size() - d.patch_off) {
+                    ok = false;
+                    op_err = "MuseGlimmerEngine: EncodeBiweaveVision patch slice out of bounds";
+                    break;
+                  }
+                  auto& cl = clips[ii];
+                  cl.grid_t = d.grid_t;
+                  cl.grid_h = d.grid_h;
+                  cl.grid_w = d.grid_w;
+                  cl.merged_h = d.merged_h;
+                  cl.merged_w = d.merged_w;
+                  cl.num_patches = d.num_patches;
+                  cl.num_merged_tokens = d.num_merged_tokens;
+                  cl.source_frames = d.source_frames;
+                  cl.is_single_image_fast_path =
+                      (d.flags & muse_pp::pp_biweave_vis_flag::kSingleImageFastPath) != 0u;
+                  cl.odd_tail_duplicated =
+                      (d.flags & muse_pp::pp_biweave_vis_flag::kOddTailDuplicated) != 0u;
+                  cl.content_hash = d.content_hash;
+                  auto& dst_vec = cl.is_single_image_fast_path ? cl.patches_2d_f32 : cl.patches_3d_f32;
+                  dst_vec.resize(static_cast<size_t>(d.patch_count));
+                  if (pbytes > 0u) {
+                    std::memcpy(dst_vec.data(), vshm.data() + d.patch_off, pbytes);
+                  }
+                }
+                std::vector<float> embeds;
+                double enc_ms = 0.0;
+                if (ok) ok = encode_biweave_clips(clips, embeds, enc_ms, op_err);
+                if (ok) {
+                  const size_t ebytes = embeds.size() * sizeof(float);
+                  if (vh->embeds_off > vshm.size() || ebytes > vshm.size() - vh->embeds_off) {
+                    ok = false;
+                    op_err = "MuseGlimmerEngine: EncodeBiweaveVision embeds buffer overflow";
                   } else {
                     if (ebytes > 0u) std::memcpy(vshm.data() + vh->embeds_off, embeds.data(), ebytes);
                     vh->encode_ms = enc_ms;
@@ -36569,8 +36650,16 @@ class MuseGlimmerEngine {
   int32_t biweave_vis_scratch_cap_segs_ = 0;
 
  public:
-  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
-  [[nodiscard]] bool biweave_vis_gpu_ready() const noexcept { return biweave_vis_gpu_ready_; }
+  [[nodiscard]] bool has_biweave_vision() const noexcept {
+    if (biweave_vis_.loaded()) return true;
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().biweave_vis_loaded != 0;
+    return false;
+  }
+  [[nodiscard]] bool biweave_vis_gpu_ready() const noexcept {
+    if (biweave_vis_gpu_ready_) return true;
+    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().biweave_vis_gpu_ready != 0;
+    return false;
+  }
   [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
   [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
   [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
@@ -36581,6 +36670,19 @@ class MuseGlimmerEngine {
       const std::filesystem::path& projector_path,
       int32_t max_image_tokens,
       std::string& err) {
+    if (pp_active()) {
+#if ANNUL_MUSE_HAS_PP_GPU
+      if (!model_loaded_) {
+        err = "MuseGlimmerEngine: load_model_dir must run before load_biweave_vision_model";
+        return false;
+      }
+      auto* c = pp_ipc_->ctrl(0);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), trunk_path.string());
+      muse_pp::pp_copy_cstr(c->path_arg2, sizeof(c->path_arg2), projector_path.string());
+      c->int_arg0 = max_image_tokens;
+      return pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::LoadBiweaveVision, err);
+#endif
+    }
     auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForMuseGlimmer15();
     if (arch_.dim > 0) cfg.text_hidden_size = arch_.dim;
     if (!biweave_vis_.load(trunk_path, projector_path, cfg, max_image_tokens, err)) {
@@ -36720,6 +36822,71 @@ class MuseGlimmerEngine {
       std::vector<float>& out_embeds_f32,
       double& out_encode_ms,
       std::string& err) {
+    if (pp_active() && !pp_worker_meta_.empty() && pp_worker_meta_.front().biweave_vis_loaded != 0) {
+#if ANNUL_MUSE_HAS_PP_GPU
+      out_embeds_f32.clear();
+      out_encode_ms = 0.0;
+      if (clips.empty()) return true;
+      const uint32_t td = static_cast<uint32_t>(arch_.dim);
+      size_t off = sizeof(muse_pp::PpBiweaveVisionIpcHeader) +
+                   clips.size() * sizeof(muse_pp::PpBiweaveVisionClipDesc);
+      std::vector<muse_pp::PpBiweaveVisionClipDesc> descs(clips.size());
+      size_t total_merged = 0;
+      for (size_t i = 0; i < clips.size(); ++i) {
+        const auto& cl = clips[i];
+        const auto& src_vec = cl.is_single_image_fast_path ? cl.patches_2d_f32 : cl.patches_3d_f32;
+        off = muse_pp::pp_align_up(off, 64u);
+        descs[i].grid_t = cl.grid_t;
+        descs[i].grid_h = cl.grid_h;
+        descs[i].grid_w = cl.grid_w;
+        descs[i].merged_h = cl.merged_h;
+        descs[i].merged_w = cl.merged_w;
+        descs[i].num_patches = cl.num_patches;
+        descs[i].num_merged_tokens = cl.num_merged_tokens;
+        descs[i].source_frames = cl.source_frames;
+        descs[i].flags =
+            (cl.is_single_image_fast_path ? muse_pp::pp_biweave_vis_flag::kSingleImageFastPath : 0u) |
+            (cl.odd_tail_duplicated ? muse_pp::pp_biweave_vis_flag::kOddTailDuplicated : 0u);
+        descs[i].content_hash = cl.content_hash;
+        descs[i].patch_off = off;
+        descs[i].patch_count = src_vec.size();
+        off += src_vec.size() * sizeof(float);
+        total_merged += static_cast<size_t>(cl.num_merged_tokens);
+      }
+      off = muse_pp::pp_align_up(off, 64u);
+      const size_t embeds_off = off;
+      const size_t embeds_bytes = total_merged * static_cast<size_t>(td) * sizeof(float);
+      const size_t total_bytes = embeds_off + embeds_bytes;
+      const uint64_t seq = pp_vis_shm_seq_.fetch_add(1u, std::memory_order_relaxed);
+      const std::string sname = "/annul_pp_bwvis_" + std::to_string(::getpid()) + "_" + std::to_string(seq);
+      muse_pp::PpShmRegion vshm;
+      if (!vshm.create(sname, total_bytes, err)) return false;
+      muse_pp::PpBiweaveVisionIpcHeader vh{};
+      vh.magic = muse_pp::kPpBiweaveVisionMagic;
+      vh.n_clips = static_cast<uint32_t>(clips.size());
+      vh.total_merged = static_cast<uint32_t>(total_merged);
+      vh.text_dim = td;
+      vh.embeds_off = static_cast<uint64_t>(embeds_off);
+      std::memcpy(vshm.data(), &vh, sizeof(vh));
+      std::memcpy(vshm.data() + sizeof(vh), descs.data(), descs.size() * sizeof(descs[0]));
+      for (size_t i = 0; i < clips.size(); ++i) {
+        const auto& cl = clips[i];
+        const auto& src_vec = cl.is_single_image_fast_path ? cl.patches_2d_f32 : cl.patches_3d_f32;
+        const size_t pbytes = src_vec.size() * sizeof(float);
+        if (pbytes > 0u) {
+          std::memcpy(vshm.data() + descs[i].patch_off, src_vec.data(), pbytes);
+        }
+      }
+      auto* c = pp_ipc_->ctrl(0);
+      muse_pp::pp_copy_cstr(c->path_arg, sizeof(c->path_arg), vshm.name());
+      if (!pp_ipc_call_and_sync(0, muse_pp::PpIpcOpcode::EncodeBiweaveVision, err)) return false;
+      std::memcpy(&vh, vshm.data(), sizeof(vh));
+      out_encode_ms = vh.encode_ms;
+      out_embeds_f32.resize(total_merged * static_cast<size_t>(td));
+      if (embeds_bytes > 0u) std::memcpy(out_embeds_f32.data(), vshm.data() + embeds_off, embeds_bytes);
+      return true;
+#endif
+    }
     if (!biweave_vis_gpu_ready_) {
       return encode_biweave_clips_cpu(clips, out_embeds_f32, out_encode_ms, err);
     }
@@ -37134,11 +37301,16 @@ class MuseGlimmerEngine {
   }
 
   [[nodiscard]] bool has_vision() const noexcept {
+    if (biweave_vis_.loaded()) return true;
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_loaded != 0;
-    return vis_loaded_ || biweave_vis_.loaded();
+    return vis_loaded_;
   }
   [[nodiscard]] bool vision_offload_host() const noexcept {
-    if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_offload_host != 0;
+    if (pp_active() && !pp_worker_meta_.empty()) {
+      if (pp_worker_meta_.front().vis_loaded != 0) return pp_worker_meta_.front().vis_offload_host != 0;
+      if (biweave_vis_.loaded()) return !biweave_vis_gpu_ready_ || biweave_vis_offload_host_;
+      return false;
+    }
     if (vis_loaded_) return vis_offload_host_;
     if (biweave_vis_.loaded()) return !biweave_vis_gpu_ready_ || biweave_vis_offload_host_;
     return false;
@@ -37154,10 +37326,12 @@ class MuseGlimmerEngine {
     return 0u;
   }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
+    size_t b = 0u;
     if (pp_active() && !pp_worker_meta_.empty()) {
-      return static_cast<size_t>(pp_worker_meta_.front().vis_host_weights_bytes);
+      b = static_cast<size_t>(pp_worker_meta_.front().vis_host_weights_bytes);
+    } else if (vis_loaded_ && vis_offload_host_) {
+      b = vis_host_weights_.size();
     }
-    size_t b = (vis_loaded_ && vis_offload_host_) ? vis_host_weights_.size() : 0u;
     if (biweave_vis_.loaded()) {
       if (biweave_vis_gpu_ready_ && biweave_vis_offload_host_) {
         b += biweave_vis_host_weights_.size() + biweave_vis_host_proj_.size();
@@ -37168,8 +37342,9 @@ class MuseGlimmerEngine {
     return b;
   }
   [[nodiscard]] int32_t vision_max_image_tokens() const noexcept {
+    if (biweave_vis_.loaded()) return biweave_vis_.max_image_tokens();
     if (pp_active() && !pp_worker_meta_.empty()) return pp_worker_meta_.front().vis_max_image_tokens;
-    return biweave_vis_.loaded() ? biweave_vis_.max_image_tokens() : vis_max_image_tokens_;
+    return vis_max_image_tokens_;
   }
 
   bool load_vision_model(const std::filesystem::path& path, int32_t max_image_tokens, std::string& err) {
