@@ -588,6 +588,12 @@ class BiweaveModalityBank {
   [[nodiscard]] bool has_vision_specialist() const noexcept { return vis_specialist_.loaded(); }
   [[nodiscard]] bool has_hearing_primary() const noexcept { return aud_primary_.loaded(); }
   [[nodiscard]] bool has_ast_tagger() const noexcept { return ast_tagger_.loaded(); }
+  [[nodiscard]] const char* vision_primary_backend_name() const noexcept {
+    return vis_primary_.loaded() ? vis_primary_.active_backend_name() : "none";
+  }
+  [[nodiscard]] const char* hearing_primary_backend_name() const noexcept {
+    return aud_primary_.loaded() ? aud_primary_.active_backend_name() : "none";
+  }
   [[nodiscard]] bool is_slot_loaded(ModalitySlotId id) const noexcept {
     return slots_[static_cast<size_t>(id)].loaded;
   }

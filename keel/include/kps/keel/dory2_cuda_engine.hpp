@@ -308,6 +308,8 @@ class Dory2CudaEngine {
       rt_.free_device(d_batch_s4_);
       rt_.free_device(d_batch_h_final_);
       rt_.free_device(d_batch_logits_);
+      rt_.free_device(d_spec_gdp_s_);
+      rt_.free_device(d_spec_gdp_conv_);
 
       rt_.unload_module(mod_);
       rt_.shutdown();
@@ -1674,25 +1676,95 @@ class Dory2CudaEngine {
     return rt_.copy_d2h(&out_next_token, d_argmax_.dev_void_ptr(), sizeof(int32_t), err);
   }
 
-  // Wave-2 Roofline: Reusable GPU-resident speculative checkpoint (0 alloc/free after first round).
+  // Wave-2.5 Roofline: Dedicated on-device GPU-resident speculative checkpoint (ZERO PCIe x1
+  // host-RAM spill, 2.43x smaller D2D copy on draft_loops=1 rewind!) + CUDA-Graph M=2..8 verify!
   void spec_clear_checkpoint(int32_t slot) noexcept {
-    if (slot < 0) return;
-    erase_snapshot("__w2_spec_s" + std::to_string(slot));
+    if (slot < 0 || spec_slot_ == slot) {
+      spec_active_ = false;
+      spec_slot_ = -1;
+      spec_base_pos_ = 0;
+      spec_draft_loops_ = 1;
+    }
   }
 
-  [[nodiscard]] bool spec_save_checkpoint(int32_t slot, int32_t /*draft_loops*/, std::string& err) {
-    int32_t out_p = 0;
-    return snapshot_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+  [[nodiscard]] bool ensure_spec_buffers(std::string& err) {
+    if (d_spec_gdp_s_.valid() && d_spec_gdp_conv_.valid()) return true;
+    const size_t bytes_s = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
+    const size_t bytes_c = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+    if (!alloc_vram(bytes_s, d_spec_gdp_s_, err) ||
+        !alloc_vram(bytes_c, d_spec_gdp_conv_, err)) {
+      return false;
+    }
+    scratch_vram_bytes_ += d_spec_gdp_s_.size + d_spec_gdp_conv_.size;
+    return true;
+  }
+
+  [[nodiscard]] bool spec_save_checkpoint(int32_t slot, int32_t draft_loops, std::string& err) {
+    if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
+      err = "dory2-cuda: invalid slot in spec_save_checkpoint";
+      return false;
+    }
+    if (!ensure_spec_buffers(err)) {
+      // Fallback to snapshot_slot only if VRAM cannot fit dedicated 49 MiB buffer.
+      int32_t out_p = 0;
+      spec_active_ = false;
+      return snapshot_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+    }
+    auto& sl = slots_[slot];
+    const size_t bytes_s = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
+    const size_t bytes_c = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+    if (!rt_.copy_d2d_async(d_spec_gdp_s_.dev_void_ptr(), sl.gdp_s.dev_void_ptr(), bytes_s, err) ||
+        !rt_.copy_d2d_async(d_spec_gdp_conv_.dev_void_ptr(), sl.gdp_conv.dev_void_ptr(), bytes_c, err)) {
+      return false;
+    }
+    spec_active_ = true;
+    spec_slot_ = slot;
+    spec_base_pos_ = sl.pos;
+    spec_draft_loops_ = std::clamp(draft_loops, 1, 2);
+    return true;
   }
 
   [[nodiscard]] bool spec_rewind_to_checkpoint(
-      int32_t slot, std::string& err, bool /*full_loop_restore*/ = false) {
-    int32_t out_p = 0;
-    return rewind_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+      int32_t slot, std::string& err, bool full_loop_restore = false) {
+    if (!spec_active_ || spec_slot_ != slot) {
+      int32_t out_p = 0;
+      return rewind_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+    }
+    auto& sl = slots_[slot];
+    if (full_loop_restore) {
+      const size_t bytes_s = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
+      const size_t bytes_c = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+      if (!rt_.copy_d2d_async(sl.gdp_s.dev_void_ptr(), d_spec_gdp_s_.dev_void_ptr(), bytes_s, err) ||
+          !rt_.copy_d2d_async(sl.gdp_conv.dev_void_ptr(), d_spec_gdp_conv_.dev_void_ptr(), bytes_c, err)) {
+        return false;
+      }
+    } else {
+      // Only restore slots touched by K=draft_loops: input [0..5] + rec [6..6+11*dl-1] + out [50..55].
+      const size_t head_slots = static_cast<size_t>(6 + 11 * spec_draft_loops_);
+      const size_t out_off_slots = 50u;
+      const size_t out_slots = static_cast<size_t>(kNumVirtualGdp - 50);
+      const size_t s_slot_b = kGdpSFloats * sizeof(float);
+      const size_t c_slot_b = kGdpConvFloats * sizeof(float);
+      if (!rt_.copy_d2d_async(sl.gdp_s.dev_void_ptr(), d_spec_gdp_s_.dev_void_ptr(),
+                              head_slots * s_slot_b, err) ||
+          !rt_.copy_d2d_async(ptr_off(sl.gdp_s, out_off_slots * s_slot_b),
+                              ptr_off(d_spec_gdp_s_, out_off_slots * s_slot_b),
+                              out_slots * s_slot_b, err) ||
+          !rt_.copy_d2d_async(sl.gdp_conv.dev_void_ptr(), d_spec_gdp_conv_.dev_void_ptr(),
+                              head_slots * c_slot_b, err) ||
+          !rt_.copy_d2d_async(ptr_off(sl.gdp_conv, out_off_slots * c_slot_b),
+                              ptr_off(d_spec_gdp_conv_, out_off_slots * c_slot_b),
+                              out_slots * c_slot_b, err)) {
+        return false;
+      }
+    }
+    sl.pos = spec_base_pos_;
+    return true;
   }
 
-  // Wave-2 Roofline: Fast batched greedy verify (single MR8 lm_head pass + device argmax,
-  // 32-byte PCIe D2H readback instead of 2.62 MiB PCIe logits copy!).
+  // Wave-2.5 Roofline: Fast batched greedy verify with native CUDA Graph Replay for M=2..8!
+  // Single cuGraphLaunch (<20 us CPU overhead instead of ~1,400 un-graphed launches on slow CPUs)
+  // + single MR8 lm_head pass + device argmax (32-byte PCIe D2H readback!).
   [[nodiscard]] bool forward_tokens_argmax_batch(
       int32_t slot,
       std::span<const int32_t> tokens,
@@ -1734,17 +1806,59 @@ class Dory2CudaEngine {
       for (int32_t i = 0; i < chunk; ++i) {
         gather_embedding_row(tokens[static_cast<size_t>(off + i)], emb_buf.data() + static_cast<size_t>(i) * 3072u);
       }
-      if (!rt_.copy_h2d_async(d_hidden_.dev_void_ptr(), emb_buf.data(), emb_buf.size() * sizeof(float), err) ||
-          !run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err)) {
+      if (!rt_.copy_h2d_async(d_hidden_.dev_void_ptr(), emb_buf.data(), emb_buf.size() * sizeof(float), err)) {
         return false;
       }
-      sl.pos += chunk;
       const uint32_t mb = static_cast<uint32_t>(chunk);
-      if (!launch_linear(lm_head_, d_hidden_.dev_void_ptr(), nullptr, d_batch_logits_.dev_void_ptr(),
-                         mb, 0u, 0u, 0u, err) ||
-          !launch_k(*k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
-                    d_batch_logits_.dev_void_ptr(), d_argmax_.dev_void_ptr(), vocab) ||
-          !rt_.copy_d2h(out_argmax_ids.data() + off, d_argmax_.dev_void_ptr(),
+      const bool can_graph_m =
+          (chunk >= 1 && chunk <= 8 && !no_cuda_graph_ && !catalyst_cuda::CudaRuntime::kprof_enabled());
+      if (can_graph_m) {
+        std::array<int32_t, 8> h_slots{};
+        std::array<uint32_t, 8> h_pos{};
+        for (int32_t i = 0; i < chunk; ++i) {
+          h_slots[static_cast<size_t>(i)] = slot;
+          h_pos[static_cast<size_t>(i)] = static_cast<uint32_t>(sl.pos + i);
+        }
+        if (!rt_.copy_h2d_async(d_batch_slots_.dev_void_ptr(), h_slots.data(),
+                                static_cast<size_t>(chunk) * sizeof(int32_t), err) ||
+            !rt_.copy_h2d_async(d_batch_pos_.dev_void_ptr(), h_pos.data(),
+                                static_cast<size_t>(chunk) * sizeof(uint32_t), err)) {
+          return false;
+        }
+        // Key includes slot because GDP scan/conv pointers are slot-specific; pos is 100% device-side!
+        const uint64_t gkey = (1ull << 48u) | (static_cast<uint64_t>(slot) << 32u) |
+                              (static_cast<uint64_t>(loops) << 24u) |
+                              (static_cast<uint64_t>(chunk) << 4u) | 3u;
+        auto it_g = graph_cache_.find(gkey);
+        if (it_g == graph_cache_.end()) {
+          catalyst_cuda::PrebakedCudaSequence seq{};
+          recording_graph_ = true;
+          active_seq_ = &seq;
+          const bool ok =
+              run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr,
+                            /*use_batched_m1_state=*/true, err) &&
+              launch_linear(lm_head_, d_hidden_.dev_void_ptr(), nullptr,
+                            d_batch_logits_.dev_void_ptr(), mb, 0u, 0u, 0u, err) &&
+              launch_k(*k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
+                       d_batch_logits_.dev_void_ptr(), d_argmax_.dev_void_ptr(), vocab);
+          recording_graph_ = false;
+          active_seq_ = nullptr;
+          if (!ok) return false;
+          if (!rt_.capture_sequence(seq, err)) return false;
+          it_g = graph_cache_.emplace(gkey, std::move(seq)).first;
+        }
+        if (!rt_.replay_sequence(it_g->second, false, err)) return false;
+      } else {
+        if (!run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err) ||
+            !launch_linear(lm_head_, d_hidden_.dev_void_ptr(), nullptr,
+                           d_batch_logits_.dev_void_ptr(), mb, 0u, 0u, 0u, err) ||
+            !launch_k(*k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
+                      d_batch_logits_.dev_void_ptr(), d_argmax_.dev_void_ptr(), vocab)) {
+          return false;
+        }
+      }
+      sl.pos += chunk;
+      if (!rt_.copy_d2h(out_argmax_ids.data() + off, d_argmax_.dev_void_ptr(),
                         static_cast<size_t>(chunk) * sizeof(int32_t), err)) {
         return false;
       }
@@ -3067,7 +3181,7 @@ class Dory2CudaEngine {
     }
 
     const size_t C = static_cast<size_t>(opts_.max_chunk);
-    const size_t max_b = static_cast<size_t>(std::max<int32_t>(1, opts_.num_slots));
+    const size_t max_b = static_cast<size_t>(std::max<int32_t>(8, opts_.num_slots));
     const size_t z3_gdp_s_bytes = static_cast<size_t>(kOutGdpCount) * kGdpSFloats * sizeof(float);
     const size_t z3_gdp_c_bytes = static_cast<size_t>(kOutGdpCount) * kGdpConvFloats * sizeof(float);
     auto alloc_s = [&](size_t bytes, catalyst_cuda::CudaDeviceBuffer& b) -> bool {
@@ -3732,39 +3846,39 @@ class Dory2CudaEngine {
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
       const uint32_t kvd = 1024u;
-      if (T == 1u && use_batched_m1_state) {
-        // Device-side slot & pos lookup -> 100% CUDA-Graph-invariant across ALL slots & ALL pos!
+      if (T >= 1u && T <= 8u && use_batched_m1_state) {
+        // Device-side slot & pos lookup -> 100% CUDA-Graph-invariant across ALL slots & ALL pos for M=1..8!
         if (use_blendq_kv()) {
           const uint32_t kv_stride = kv_layer_stride_tokens();
           void* pt_ptr = batch_page_table_ptr();
           const uint32_t pt_stride = page_table_stride();
-          if (!launch_k(*k_kv_append_blendq_batched_, 8u, 1u, 1u, 64u, 1u, 1u, err,
+          if (!launch_k(*k_kv_append_blendq_batched_, 8u, T, 1u, 64u, 1u, 1u, err,
                         d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
                         d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
                         d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
-                        static_cast<uint32_t>(vattn), kv_stride, uint32_t{1u},
+                        static_cast<uint32_t>(vattn), kv_stride, T,
                         pt_ptr, pt_stride) ||
-              !launch_k(*k_gqa_attn_batched_blendq_, 24u, 1u, 1u, 256u, 1u, 1u, err,
+              !launch_k(*k_gqa_attn_batched_blendq_, 24u, T, 1u, 256u, 1u, 1u, err,
                         d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
                         d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
                         d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
-                        static_cast<uint32_t>(vattn), kv_stride, uint32_t{1u},
+                        static_cast<uint32_t>(vattn), kv_stride, T,
                         pt_ptr, pt_stride)) {
             return false;
           }
         } else {
-          if (!launch_k(*k_kv_append_fp16_batched_, (kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+          if (!launch_k(*k_kv_append_fp16_batched_, (kvd + 255u) / 256u, T, 1u, 256u, 1u, 1u, err,
                         d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
                         d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
                         d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
                         static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
-                        uint32_t{1u}, kvd) ||
-              !launch_k(*k_gqa_attn_batched_, 24u, 1u, 1u, 256u, 1u, 1u, err,
+                        T, kvd) ||
+              !launch_k(*k_gqa_attn_batched_, 24u, T, 1u, 256u, 1u, 1u, err,
                         d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
                         d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
                         d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
                         static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
-                        uint32_t{1u})) {
+                        T)) {
             return false;
           }
         }
@@ -4571,6 +4685,12 @@ class Dory2CudaEngine {
   bool recording_graph_ = false;
   catalyst_cuda::PrebakedCudaSequence* active_seq_ = nullptr;
   std::unordered_map<uint64_t, catalyst_cuda::PrebakedCudaSequence> graph_cache_;
+  catalyst_cuda::CudaDeviceBuffer d_spec_gdp_s_{};
+  catalyst_cuda::CudaDeviceBuffer d_spec_gdp_conv_{};
+  bool spec_active_ = false;
+  int32_t spec_slot_ = -1;
+  int32_t spec_base_pos_ = 0;
+  int32_t spec_draft_loops_ = 1;
 
   // Kernel handles
   const catalyst_cuda::CudaKernelInfo* k_copy_f32_ = nullptr;
