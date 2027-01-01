@@ -903,6 +903,7 @@ struct CliOptions {
   int32_t vision_max_tokens = 1024;
   bool grounded_visual_facts = false;
   bool auto_roi_crop = false;
+  bool grounded_audio_facts = false;
   std::string biweave_tts_url;
   kps::keel::biweave_tts::BiweaveTtsBackend biweave_tts_backend =
       kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz;
@@ -958,6 +959,7 @@ void print_usage(const char* argv0) {
       << "  --vision-max-tokens <N>            Max merged vision tokens per image/frame (default: 1024)\n"
       << "  --grounded-visual-facts            Emit grounded visual determinist header (color/shape/OCR/ROI/tier)\n"
       << "  --auto-roi-crop                    Auto-crop sparse non-primitive image canvases to tight ROI\n"
+      << "  --grounded-audio-facts             Emit grounded audio determinist header (VAD/prosody/route/splits)\n"
       << "  --biweave-tts-url <url>            Loopback-only Track-3 TTS sidecar URL (127.0.0.1 / localhost / [::1])\n"
       << "  --biweave-tts-backend <name>       Track-3 TTS backend profile: qwen3_tts_12hz | voxcpm2 (default: qwen3_tts_12hz)\n"
       << "  --biweave-tts-timeout-ms <N>       Track-3 TTS sidecar HTTP timeout in ms (default: 15000)\n"
@@ -1090,6 +1092,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.grounded_visual_facts = true;
     } else if (a == "--auto-roi-crop") {
       opts.auto_roi_crop = true;
+    } else if (a == "--grounded-audio-facts") {
+      opts.grounded_audio_facts = true;
     } else if (a == "--biweave-tts-url") {
       opts.biweave_tts_url = std::string(need());
     } else if (a == "--biweave-tts-backend") {
@@ -2255,7 +2259,7 @@ int main(int argc, char** argv) {
       std::string terr;
       const kps::serve::dory2::Dory2MultimodalParseOptions tr_mm_opts{
           false, engine.has_audio(), opts.vision_max_tokens, opts.media_root,
-          &engine.modality_bank(), false, false};
+          &engine.modality_bank(), false, false, false};
       if (!kps::serve::dory2::parse_dory2_transcription_request(
               content_type, req_body, tr_mm_opts, treq, parse_status, terr)) {
         return {parse_status, "{\"error\":{\"message\":\"" + json_escape(terr) + "\"}}",
@@ -2382,7 +2386,8 @@ int main(int argc, char** argv) {
         (engine.has_vision() || engine.has_audio()) ? (64ull << 20) : (16ull << 20);
     const kps::serve::dory2::Dory2MultimodalParseOptions mm_parse_opts{
         engine.has_vision(), engine.has_audio(), opts.vision_max_tokens, opts.media_root,
-        &engine.modality_bank(), opts.grounded_visual_facts, opts.auto_roi_crop};
+        &engine.modality_bank(), opts.grounded_visual_facts, opts.auto_roi_crop,
+        opts.grounded_audio_facts};
     auto handle_client = [&](int cfd) {
       timeval tv{30, 0};
       const int nodelay = 1;

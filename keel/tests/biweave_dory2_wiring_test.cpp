@@ -646,17 +646,26 @@ void test_dory2_http_multimodal_parsing_and_prefix_cache() {
     gopts.allow_audio = true;
     gopts.vision_max_tokens = 1024;
     gopts.emit_grounded_visual_facts = true;
+    gopts.emit_grounded_audio_facts = true;
     assert(sd2::parse_dory2_chat_messages_json(mm_msgs, false, gopts, prompt, grounded_mm, err));
-    bool saw_grounded = false;
+    bool saw_grounded_vis = false;
+    bool saw_grounded_aud = false;
     for (const auto& seg : grounded_mm.segments) {
       if (seg.kind == sd2::Dory2PromptSegmentKind::TemplateText &&
           seg.text.find("fg_color=") != std::string::npos &&
           seg.text.find("tier=") != std::string::npos &&
           seg.text.find("]<|boi|>") != std::string::npos) {
-        saw_grounded = true;
+        saw_grounded_vis = true;
+      }
+      if (seg.kind == sd2::Dory2PromptSegmentKind::TemplateText &&
+          seg.text.find("route=") != std::string::npos &&
+          seg.text.find("snr=") != std::string::npos &&
+          seg.text.find("]<|boa|>") != std::string::npos) {
+        saw_grounded_aud = true;
       }
     }
-    assert(saw_grounded);
+    assert(saw_grounded_vis);
+    assert(saw_grounded_aud);
     assert(grounded_mm.vision_clips.size() == 1u && grounded_mm.vision_clips[0].num_merged_tokens == 64);
   }
 

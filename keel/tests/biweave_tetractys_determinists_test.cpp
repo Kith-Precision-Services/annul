@@ -682,6 +682,415 @@ void test_native_cpp_vision_determinists_suite() {
   std::cout << "[PASS] Native C++20 Vision Determinists (p99-p01 contrast, HSV+OKLab, 6 shapes, ROI crop, escalation, JSON)\n";
 }
 
+// Helper: harmonic speech-like synthetic waveform (F0 + 2*F0 + 3*F0 + 5*F0) with syllabic modulation.
+std::vector<float> make_synthetic_speech_pcm(
+    double duration_s,
+    double speech_start_s,
+    double speech_end_s,
+    double f0_start_hz,
+    double f0_end_hz,
+    float amp,
+    double syl_rate_hz = 4.0,
+    double pause_start_s = -1.0,
+    double pause_end_s = -1.0) {
+  constexpr double kFs = 16000.0;
+  constexpr double kTwoPi = 6.28318530717958647692;
+  const size_t n = static_cast<size_t>(std::llround(duration_s * kFs));
+  std::vector<float> pcm(n, 0.0f);
+  double phase = 0.0;
+  const double span = std::max(1e-6, speech_end_s - speech_start_s);
+  for (size_t i = 0u; i < n; ++i) {
+    const double t = static_cast<double>(i) / kFs;
+    if (t < speech_start_s || t >= speech_end_s) continue;
+    if (pause_start_s >= 0.0 && t >= pause_start_s && t < pause_end_s) continue;
+    const double u = std::clamp((t - speech_start_s) / span, 0.0, 1.0);
+    const double f0 = f0_start_hz + (f0_end_hz - f0_start_hz) * u;
+    phase += kTwoPi * f0 / kFs;
+    const double env = (syl_rate_hz > 0.0)
+                           ? (0.55 + 0.45 * std::sin(kTwoPi * syl_rate_hz * (t - speech_start_s)))
+                           : 1.0;
+    const double sig = 0.35 * std::sin(phase) +
+                       0.30 * std::sin(2.0 * phase) +
+                       0.22 * std::sin(3.0 * phase) +
+                       0.13 * std::sin(5.0 * phase);
+    pcm[i] = static_cast<float>(amp * env * sig);
+  }
+  return pcm;
+}
+
+void test_pass2_audio_determinists_and_decision_graph() {
+  std::array<uint8_t, 32> sha{};
+  constexpr double kTwoPi = 6.28318530717958647692;
+
+  // 1. Pure silence -> SkipSilence, has_speech=false, trim_savings_ratio=1.0.
+  {
+    std::vector<float> silent(48000u, 0.0f);
+    const auto af = tt::AcousticProsodyDeterminist::analyze(silent, 16000, 38, sha);
+    assert(af.near_silent);
+    assert(!af.vad.has_speech);
+    assert(af.routing.action == tt::AudioRouteAction::SkipSilence);
+    assert(std::fabs(af.vad.trim_savings_ratio - 1.0f) < 1e-4f);
+  }
+
+  // 2. Fan-noise room (-34 dBFS 95 Hz + 190 Hz hum) + quiet speech (0.8s..2.2s):
+  //    Adaptive noise floor MUST reject fan noise (beats fixed -45 dBFS) and route TrimAndEncode.
+  {
+    auto pcm = make_synthetic_speech_pcm(3.0, 0.8, 2.2, 160.0, 165.0, 0.16f, 4.0);
+    for (size_t i = 0u; i < pcm.size(); ++i) {
+      const double t = static_cast<double>(i) / 16000.0;
+      const double fan = 0.022 * std::sin(kTwoPi * 95.0 * t) + 0.012 * std::sin(kTwoPi * 190.0 * t);
+      pcm[i] += static_cast<float>(fan);
+    }
+    const auto af = tt::AcousticProsodyDeterminist::analyze(pcm, 16000, 38, sha);
+    assert(af.vad.has_speech);
+    assert(af.vad.noise_floor_dbfs > -40.0f && af.vad.noise_floor_dbfs < -28.0f);
+    assert(af.vad.adaptive_vad_thresh_dbfs > -30.0f);  // Far above legacy -45 dBFS!
+    assert(af.vad.snr_db >= 10.0f);
+    assert(af.vad.speech_start_ms >= 640 && af.vad.speech_start_ms <= 820);
+    assert(af.vad.speech_end_ms >= 2180 && af.vad.speech_end_ms <= 2360);
+    assert(af.vad.trim_savings_ratio >= 0.35f);
+    assert(af.routing.action == tt::AudioRouteAction::TrimAndEncode);
+    assert(af.prosody.trailing_silence_ms >= 700);
+    assert(af.prosody.turn_complete_hint);
+  }
+
+  // 3. Clean quiet speech (-39 dBFS in silent room, 0.6s..2.4s) -> NormalizeGainAndEncode + exact start/end.
+  {
+    auto pcm = make_synthetic_speech_pcm(3.0, 0.6, 2.4, 155.0, 155.0, 0.024f, 4.0);
+    const auto af = tt::AcousticProsodyDeterminist::analyze(pcm, 16000, 38, sha);
+    assert(af.vad.has_speech);
+    assert(af.rms_dbfs < -34.0f);
+    assert(af.vad.snr_db >= 14.0f);
+    assert(af.routing.action == tt::AudioRouteAction::NormalizeGainAndEncode);
+    assert(af.routing.recommend_gain_db > 5.0f && af.routing.recommend_gain_db <= 18.0f);
+    // Gain must never clip peak above -1.0 dBFS!
+    assert(af.peak_dbfs + af.routing.recommend_gain_db <= -0.95f);
+    assert(af.vad.speech_start_ms >= 480 && af.vad.speech_start_ms <= 580);
+    assert(af.vad.speech_end_ms >= 2420 && af.vad.speech_end_ms <= 2520);
+    assert(af.prosody.turn_complete_hint);
+  }
+
+  // 4. Clipped signal -> WarnLowSnrOrClipped.
+  {
+    auto pcm = make_synthetic_speech_pcm(2.0, 0.1, 1.9, 150.0, 150.0, 3.0f, 0.0);
+    for (float& s : pcm) s = std::clamp(s, -1.0f, 1.0f);
+    const auto af = tt::AcousticProsodyDeterminist::analyze(pcm, 16000, 25, sha);
+    assert(af.clipped_sample_ratio >= 0.05f);
+    assert(af.routing.action == tt::AudioRouteAction::WarnLowSnrOrClipped);
+  }
+
+  // 5. Rising-pitch question vs falling-pitch statement (F0 + end slope + syllable rate + intra-pause).
+  {
+    auto q_pcm = make_synthetic_speech_pcm(2.0, 0.1, 1.8, 140.0, 225.0, 0.30f, 4.0, 0.8, 1.1);
+    const auto aq = tt::AcousticProsodyDeterminist::analyze(q_pcm, 16000, 25, sha);
+    assert(aq.prosody.pitch_hz_p50 >= 145.0f && aq.prosody.pitch_hz_p50 <= 210.0f);
+    assert(aq.prosody.pitch_end_slope_st > 2.0f);
+    assert(aq.prosody.pitch_contour == tt::PitchContourClass::QuestionRising);
+    assert(aq.prosody.est_syllables_per_sec >= 2.0f && aq.prosody.est_syllables_per_sec <= 6.5f);
+    assert(aq.prosody.longest_pause_ms >= 200);
+
+    auto s_pcm = make_synthetic_speech_pcm(2.0, 0.1, 1.8, 220.0, 130.0, 0.30f, 4.0);
+    const auto as = tt::AcousticProsodyDeterminist::analyze(s_pcm, 16000, 25, sha);
+    assert(as.prosody.pitch_hz_p50 >= 140.0f && as.prosody.pitch_hz_p50 <= 210.0f);
+    assert(as.prosody.pitch_end_slope_st < -2.0f);
+    assert(as.prosody.pitch_contour == tt::PitchContourClass::StatementFalling);
+  }
+
+  // 6. 3 kHz narrowband alarm tone (WITHOUT AST!) -> PriorityHazard + bridges to urgency_substrate_logit_bias!
+  {
+    std::vector<float> alarm(32000u, 0.0f);
+    for (size_t i = 0u; i < alarm.size(); ++i) {
+      const double t = static_cast<double>(i) / 16000.0;
+      alarm[i] = static_cast<float>(0.35 * std::sin(kTwoPi * 3000.0 * t));
+    }
+    const auto af = tt::AcousticProsodyDeterminist::analyze(alarm, 16000, 25, sha, nullptr);
+    assert(af.routing.narrowband_alarm_tone_detected);
+    assert(std::fabs(af.routing.alarm_tone_peak_hz - 3000.0f) <= 130.0f);
+    assert(af.routing.action == tt::AudioRouteAction::PriorityHazard);
+    assert(af.prosody.urgency_hint >= 0.70f);
+
+    // Bridge to nano_substrates urgency_substrate_logit_bias without AST!
+    tt::MediaFacts mf{};
+    mf.audio_streams.push_back(af);
+    const auto uf = mf.to_urgency_facts();
+    assert(uf.has_hazard_audio && uf.max_hazard_prob >= 0.70f);
+    nm::TriggerSubstrate triggers;
+    const auto b_plain = nm::urgency_substrate_logit_bias("Hallway mic clip", "How urgent?", triggers, nullptr);
+    const auto b_alarm = nm::urgency_substrate_logit_bias("Hallway mic clip", "How urgent?", triggers, &uf);
+    assert(std::fabs((b_alarm[4] - b_plain[4]) - 1.25) < 1e-6);
+  }
+
+  // 7. Impulsive transient (loud short crash/bang) -> impulsive_transient_detected + PriorityHazard.
+  {
+    std::vector<float> imp(32000u, 0.0f);
+    for (size_t i = 16000u; i < 16024u; ++i) {
+      imp[i] = (i % 2u == 0u) ? 0.92f : -0.88f;
+    }
+    const auto af = tt::AcousticProsodyDeterminist::analyze(imp, 16000, 25, sha, nullptr);
+    assert(af.routing.impulsive_transient_detected);
+    assert(af.routing.action == tt::AudioRouteAction::PriorityHazard);
+  }
+
+  // 8. Two-speaker pitch-shift clip (125 Hz -> pause -> 240 Hz) -> split_valley_hints_ms snaps to pause valley!
+  {
+    constexpr size_t kN = 64000u;  // 4.0 s
+    auto spk1 = make_synthetic_speech_pcm(4.0, 0.1, 1.85, 125.0, 125.0, 0.30f, 3.5);
+    auto spk2 = make_synthetic_speech_pcm(4.0, 2.15, 3.9, 245.0, 245.0, 0.30f, 3.5);
+    std::vector<float> two_spk(kN, 0.0f);
+    for (size_t i = 0u; i < kN; ++i) two_spk[i] = spk1[i] + spk2[i];
+
+    const auto af = tt::AcousticProsodyDeterminist::analyze(two_spk, 16000, 50, sha);
+    assert(!af.split_valley_hints_ms.empty());
+    bool found_mid_valley = false;
+    for (int64_t ms : af.split_valley_hints_ms) {
+      if (ms >= 1750 && ms <= 2250) found_mid_valley = true;
+    }
+    assert(found_mid_valley);
+
+    // Legacy header stays clean; opt-in grounded header + JSON carry full Pass-2 telemetry.
+    assert(tt::AcousticProsodyDeterminist::format_chunk_header(1, 1, 0, 4000, &af) ==
+           "[audio=1/1 t=00.0s-04.0s]");
+    const std::string gh = tt::AcousticProsodyDeterminist::format_grounded_audio_header(1, 1, 0, 4000, af);
+    assert(gh.find("route=") != std::string::npos);
+    assert(gh.find("snr=") != std::string::npos);
+    assert(gh.find("splits=") != std::string::npos);
+
+    const std::string js = tt::AcousticProsodyDeterminist::format_audio_summary_json(af);
+    kps::keel::gemma4::JsonValue parsed;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(js, parsed, jerr));
+    assert(js.find("\"schema\":\"kps-biweave-audio-determinist-v1\"") != std::string::npos);
+    assert(js.find("\"split_valley_hints_ms\":[") != std::string::npos);
+  }
+
+  std::cout << "[PASS] Pass-2 Audio Determinists (Adaptive VAD, YIN F0, Prosody, Decision Graph, Alarm/Impulse, Valley Splits, JSON)\n";
+}
+
+void test_pass2_vision_determinists_and_decision_graph() {
+  bv::PreprocessedBiweaveClip clip{};
+  clip.grid_t = 1;
+  clip.grid_h = 24;
+  clip.grid_w = 24;
+  clip.merged_h = 12;
+  clip.merged_w = 12;
+  clip.num_merged_tokens = 144;
+  std::array<uint8_t, 32> sha{};
+
+  // 1. Multi-object 3x3 spatial zone map: red circle on left, blue square on right.
+  {
+    kps::keel::gemma4::ImageBuffer img;
+    img.width = 512u;
+    img.height = 384u;
+    img.rgb_f32.assign(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 3u, 250.0f / 255.0f);
+    for (uint32_t y = 0u; y < img.height; ++y) {
+      for (uint32_t x = 0u; x < img.width; ++x) {
+        const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(img.width) + static_cast<size_t>(x)) * 3u;
+        const float dx = static_cast<float>(x) - 110.0f;
+        const float dy = static_cast<float>(y) - 192.0f;
+        if (dx * dx + dy * dy <= 55.0f * 55.0f) {
+          img.rgb_f32[o + 0u] = 220.0f / 255.0f;
+          img.rgb_f32[o + 1u] = 28.0f / 255.0f;
+          img.rgb_f32[o + 2u] = 28.0f / 255.0f;
+        } else if (x >= 350u && x <= 450u && y >= 142u && y <= 242u) {
+          img.rgb_f32[o + 0u] = 32.0f / 255.0f;
+          img.rgb_f32[o + 1u] = 80.0f / 255.0f;
+          img.rgb_f32[o + 2u] = 225.0f / 255.0f;
+        }
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze(img, clip, 1u, 1u, sha);
+    assert(vf.spatial.objects.size() == 2u);
+    bool saw_left_red = false, saw_right_blue = false;
+    for (const auto& obj : vf.spatial.objects) {
+      if (obj.zone == tt::SpatialZone::MidLeft && obj.color == tt::NamedColor::Red) saw_left_red = true;
+      if (obj.zone == tt::SpatialZone::MidRight && obj.color == tt::NamedColor::Blue) saw_right_blue = true;
+    }
+    assert(saw_left_red && saw_right_blue);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(vf);
+    assert(gh.find("zones=") != std::string::npos);
+    assert(gh.find("mid-left:red") != std::string::npos);
+    assert(gh.find("mid-right:blue") != std::string::npos);
+  }
+
+  // 2. 4x3 Table / Grid detector (5 horizontal 2-px rules, 4 vertical 2-px rules).
+  {
+    kps::keel::gemma4::ImageBuffer tbl;
+    tbl.width = 640u;
+    tbl.height = 480u;
+    tbl.rgb_f32.assign(static_cast<size_t>(tbl.width) * static_cast<size_t>(tbl.height) * 3u, 250.0f / 255.0f);
+    auto draw_rect = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+      for (uint32_t y = y0; y < y1 && y < tbl.height; ++y) {
+        for (uint32_t x = x0; x < x1 && x < tbl.width; ++x) {
+          const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(tbl.width) + static_cast<size_t>(x)) * 3u;
+          tbl.rgb_f32[o + 0u] = 20.0f / 255.0f;
+          tbl.rgb_f32[o + 1u] = 20.0f / 255.0f;
+          tbl.rgb_f32[o + 2u] = 25.0f / 255.0f;
+        }
+      }
+    };
+    // 5 horizontal grid lines (4 rows) spanning x=[48..592], y=48, 144, 240, 336, 432.
+    for (uint32_t r = 0u; r <= 4u; ++r) {
+      const uint32_t y = 48u + r * 96u;
+      draw_rect(48u, y, 594u, y + 2u);
+    }
+    // 4 vertical grid lines (3 cols) spanning y=[48..434], x=48, 229, 411, 592.
+    const std::array<uint32_t, 4> xs = {48u, 229u, 411u, 592u};
+    for (uint32_t x : xs) draw_rect(x, 48u, x + 2u, 434u);
+    // Add cell ink inside each cell.
+    for (uint32_t r = 0u; r < 4u; ++r) {
+      for (uint32_t c = 0u; c < 3u; ++c) {
+        const uint32_t cx = xs[c] + 18u;
+        const uint32_t cy = 48u + r * 96u + 34u;
+        for (uint32_t ch = 0u; ch < 5u; ++ch) draw_rect(cx + ch * 14u, cy, cx + ch * 14u + 8u, cy + 14u);
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze(tbl, clip, 1u, 1u, sha);
+    assert(vf.spatial.has_table_grid);
+    assert(vf.spatial.est_table_rows == 4u);
+    assert(vf.spatial.est_table_cols == 3u);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(vf);
+    assert(gh.find("table=4x3") != std::string::npos);
+  }
+
+  // 3. Dark-mode terminal (bg_polarity=Dark).
+  {
+    auto dark = make_synthetic_text_plate_f32(640, 384, 5, 22, 18);
+    // Invert to dark-mode terminal (#14161c background, bright cyan/white text).
+    for (size_t i = 0u; i < dark.rgb_f32.size(); i += 3u) {
+      if (dark.rgb_f32[i] > 0.5f) {
+        dark.rgb_f32[i + 0u] = 20.0f / 255.0f;
+        dark.rgb_f32[i + 1u] = 22.0f / 255.0f;
+        dark.rgb_f32[i + 2u] = 28.0f / 255.0f;
+      } else {
+        dark.rgb_f32[i + 0u] = 230.0f / 255.0f;
+        dark.rgb_f32[i + 1u] = 240.0f / 255.0f;
+        dark.rgb_f32[i + 2u] = 245.0f / 255.0f;
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze(dark, clip, 1u, 1u, sha);
+    assert(vf.tiling.bg_polarity == tt::BgPolarity::Dark);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(vf);
+    assert(gh.find("bg_mode=dark") != std::string::npos);
+  }
+
+  // 4. 90-degree rotated text (4 vertical lines of 18 glyphs each).
+  {
+    kps::keel::gemma4::ImageBuffer rot;
+    rot.width = 480u;
+    rot.height = 640u;
+    rot.rgb_f32.assign(static_cast<size_t>(rot.width) * static_cast<size_t>(rot.height) * 3u, 252.0f / 255.0f);
+    for (uint32_t col = 0u; col < 4u; ++col) {
+      const uint32_t x0 = 40u + col * 56u;
+      for (uint32_t ch = 0u; ch < 18u; ++ch) {
+        const uint32_t y0 = 36u + ch * 28u;
+        for (uint32_t dy = 0u; dy < 16u; ++dy) {
+          for (uint32_t dx = 0u; dx < 22u; ++dx) {
+            if (dx < 3u || dy < 3u || dx + 3u >= 22u) {
+              const size_t o = (static_cast<size_t>(y0 + dy) * static_cast<size_t>(rot.width) +
+                                static_cast<size_t>(x0 + dx)) * 3u;
+              rot.rgb_f32[o + 0u] = 20.0f / 255.0f;
+              rot.rgb_f32[o + 1u] = 20.0f / 255.0f;
+              rot.rgb_f32[o + 2u] = 24.0f / 255.0f;
+            }
+          }
+        }
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze(rot, clip, 1u, 1u, sha);
+    assert(vf.tiling.orientation_hint == tt::OrientationHint::Rotated90Text);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(vf);
+    assert(gh.find("orient=rot90") != std::string::npos);
+  }
+
+  // 5. Dense 14-line small-glyph page -> valley-safe OverviewPlusStrips with ZERO ink sliced on boundaries!
+  {
+    const auto dense = make_synthetic_text_plate_f32(640, 480, 14, 24, 16, 22u, 14u, 10u);
+    const auto vf = tt::VisualGeometryDeterminist::analyze(dense, clip, 1u, 1u, sha);
+    assert(vf.text_budget.est_text_line_count >= 12u);
+    assert(vf.text_budget.est_glyph_height_px > 0.0f && vf.text_budget.est_glyph_height_px < 24.0f);
+    assert(vf.tiling.tile_mode == tt::VisualTileMode::OverviewPlusStrips);
+    assert(vf.tiling.strip_rects.size() >= 2u && vf.tiling.strip_rects.size() <= 3u);
+    // Verify non-overlapping strips AND zero ink pixels on every internal split boundary row!
+    for (size_t si = 0u; si + 1u < vf.tiling.strip_rects.size(); ++si) {
+      const auto& a = vf.tiling.strip_rects[si];
+      const auto& b = vf.tiling.strip_rects[si + 1u];
+      assert(a.y1 == b.y0);
+      assert(a.height() > 16u && b.height() > 16u);
+      const uint32_t split_y = a.y1;
+      for (uint32_t check_y : {split_y - 1u, split_y}) {
+        uint32_t ink = 0u;
+        for (uint32_t x = 0u; x < dense.width; ++x) {
+          const size_t o = (static_cast<size_t>(check_y) * static_cast<size_t>(dense.width) +
+                            static_cast<size_t>(x)) * 3u;
+          if (dense.rgb_f32[o] < 0.5f) ++ink;
+        }
+        assert(ink == 0u);  // Zero ink sliced at strip boundary!
+      }
+    }
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(vf);
+    assert(gh.find("strips=") != std::string::npos);
+
+    const std::string js = tt::VisualGeometryDeterminist::format_summary_json(vf);
+    kps::keel::gemma4::JsonValue parsed;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(js, parsed, jerr));
+    assert(js.find("\"tile_mode\":\"overview_plus_strips\"") != std::string::npos);
+    assert(js.find("\"strip_rects_xyxy\":[[") != std::string::npos);
+  }
+
+  // 6. Margin-clip warning (ink touching x=0..2 border) & dense kerning anomaly!
+  {
+    auto clipped = make_synthetic_text_plate_f32(384, 256, 3, 14, 18);
+    // Draw clipped text touching left edge (x = 0..8, y = 40..58).
+    for (uint32_t y = 40u; y < 58u; ++y) {
+      for (uint32_t x = 0u; x < 8u; ++x) {
+        const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(clipped.width) +
+                          static_cast<size_t>(x)) * 3u;
+        clipped.rgb_f32[o + 0u] = 15.0f / 255.0f;
+        clipped.rgb_f32[o + 1u] = 15.0f / 255.0f;
+        clipped.rgb_f32[o + 2u] = 18.0f / 255.0f;
+      }
+    }
+    const auto vc = tt::VisualGeometryDeterminist::analyze(clipped, clip, 1u, 1u, sha);
+    assert(vc.ocr_quality.margin_clip_warning);
+    assert(vc.ocr_quality.min_border_margin_px <= 2u);
+    assert(tt::VisualGeometryDeterminist::format_grounded_header(vc).find("warn=margin_clip") != std::string::npos);
+
+    // Anomalous kerning: cramped 2-px pairs separated by wide 56-px gaps.
+    kps::keel::gemma4::ImageBuffer kern;
+    kern.width = 640u;
+    kern.height = 256u;
+    kern.rgb_f32.assign(static_cast<size_t>(kern.width) * static_cast<size_t>(kern.height) * 3u, 252.0f / 255.0f);
+    for (uint32_t line = 0u; line < 3u; ++line) {
+      const uint32_t y0 = 36u + line * 64u;
+      uint32_t x = 32u;
+      for (uint32_t grp = 0u; grp < 5u; ++grp) {
+        for (uint32_t g = 0u; g < 3u; ++g) {
+          for (uint32_t dy = 0u; dy < 20u; ++dy) {
+            for (uint32_t dx = 0u; dx < 8u; ++dx) {
+              if (x + dx < kern.width && y0 + dy < kern.height) {
+                const size_t o = (static_cast<size_t>(y0 + dy) * static_cast<size_t>(kern.width) +
+                                  static_cast<size_t>(x + dx)) * 3u;
+                kern.rgb_f32[o + 0u] = 20.0f / 255.0f;
+                kern.rgb_f32[o + 1u] = 20.0f / 255.0f;
+                kern.rgb_f32[o + 2u] = 24.0f / 255.0f;
+              }
+            }
+          }
+          x += 12u;  // tight 4-px gap inside cramped cluster
+        }
+        x += 68u;    // anomalous wide gap spike between clusters
+      }
+    }
+    const auto vk = tt::VisualGeometryDeterminist::analyze(kern, clip, 1u, 1u, sha);
+    assert(vk.ocr_quality.dense_kerning_warning);
+    assert(!vk.ocr_quality.margin_clip_warning);
+    assert(tt::VisualGeometryDeterminist::format_grounded_header(vk).find("warn=dense_kerning") != std::string::npos);
+  }
+
+  std::cout << "[PASS] Pass-2 Vision Determinists (3x3 Zones, 4x3 Table Grid, Dark Mode, 90-deg Orient, Valley Strips, Margin/Kerning QA, JSON)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -689,6 +1098,8 @@ int main() {
   test_tetractys_media_determinists_and_urgency_floor();
   test_nano_substrates_dory2_chatml_truncation_and_route_media_gate();
   test_native_cpp_vision_determinists_suite();
+  test_pass2_audio_determinists_and_decision_graph();
+  test_pass2_vision_determinists_and_decision_graph();
   std::cout << "ALL BIWEAVE TETRACTYS DETERMINISTS TESTS PASSED\n";
   return 0;
 }
