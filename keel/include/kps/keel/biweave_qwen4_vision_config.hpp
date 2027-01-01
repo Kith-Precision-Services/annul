@@ -108,7 +108,7 @@ struct BiweaveQwen4VisionConfig {
     c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 2880;
     c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
     c.adapter_norm_eps = 1e-5f;
-    c.adapter_gamma_init = 0.080f;
+    c.adapter_gamma_init = 1.750f;
     return c;
   }
 

@@ -74,6 +74,8 @@ struct CliOptions {
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
   kps::serve::BiweaveHouseCliOptions biweave{};
+  bool grounded_vision_facts{false};
+  bool grounded_audio_facts{false};
   bool show_help{false};
 };
 
@@ -112,6 +114,8 @@ void print_usage(const char* argv0) {
       << "  --device <ordinal>             GPU device ordinal (default: 0)\n";
   kps::serve::print_biweave_cli_usage(std::cerr, "Hearth H=2880", /*include_vision_max_tokens=*/true);
   std::cerr
+      << "  --grounded-vision-facts        Emit Pass-2 VisualGeometryDeterminist grounded headers\n"
+      << "  --grounded-audio-facts         Emit Pass-2 AcousticProsodyDeterminist grounded headers\n"
       << "  --version                      Say which commit this is, and stop\n"
       << "  -h, --help                     Show this message\n";
 }
@@ -353,6 +357,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.device_ordinal = static_cast<int32_t>(n);
+    } else if (arg == "--grounded-vision-facts") {
+      opts.grounded_vision_facts = true;
+    } else if (arg == "--grounded-audio-facts") {
+      opts.grounded_audio_facts = true;
     } else if (kps::serve::try_parse_biweave_cli_arg(
                    argc, argv, i, opts.biweave, /*handle_vision_max_tokens=*/true, err)) {
       if (!err.empty()) return false;
@@ -476,6 +484,9 @@ int main(int argc, char** argv) {
   srv_cfg.biweave = kps::serve::make_biweave_health_status(
       engine->modality_bank(), tts_client.is_configured(), opts.biweave.tts_backend);
   srv_cfg.biweave_tts_client = tts_client.is_configured() ? &tts_client : nullptr;
+  srv_cfg.biweave_vision_max_tokens = opts.biweave.vision_max_tokens;
+  srv_cfg.grounded_vision_facts = opts.grounded_vision_facts;
+  srv_cfg.grounded_audio_facts = opts.grounded_audio_facts;
 
   kps::serve::HearthServer server(*backend, tokenizer, srv_cfg);
   if (!server.start(err)) {

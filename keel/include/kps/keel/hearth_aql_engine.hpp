@@ -488,10 +488,10 @@ class HearthAqlEngine final : public HearthAqlBackend {
   }
 
   // Biweave Modality Bank (Qwen4 ViT + Qwen3-ASR AuT + AST AudioSet) & zero-diff
-  // post-embed_q8 multimodal row override API (ForOss120b H=2880, gamma_init=0.080).
+  // post-embed_q8 multimodal row override API (ForOss120b H=2880, empirical gamma_init=1.750).
   [[nodiscard]] bool has_vision() const noexcept { return biweave_bank_.has_vision_primary(); }
-  [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_bank_.has_vision_primary(); }
-  [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_bank_.has_hearing_primary(); }
+  [[nodiscard]] bool has_biweave_vision() const noexcept override { return biweave_bank_.has_vision_primary(); }
+  [[nodiscard]] bool has_biweave_audio() const noexcept override { return biweave_bank_.has_hearing_primary(); }
   [[nodiscard]] bool has_audio() const noexcept { return biweave_bank_.has_hearing_primary(); }
   [[nodiscard]] bool has_ast_tagger() const noexcept { return biweave_bank_.has_ast_tagger(); }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
@@ -536,7 +536,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
       std::vector<float>& out_embeds_f32,
       std::string& err,
-      std::string_view scope_id = {}) const {
+      std::string_view scope_id = {}) const override {
     out_embeds_f32.clear();
     if (!biweave_bank_.has_vision_primary()) {
       err = "HearthAqlEngine: Biweave vision model is not loaded";
@@ -599,7 +599,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       std::vector<float>& out_embeds_f32,
       std::vector<int32_t>* out_chunk_tokens,
       std::string& err,
-      std::string_view scope_id = {}) const {
+      std::string_view scope_id = {}) const override {
     out_embeds_f32.clear();
     if (out_chunk_tokens != nullptr) out_chunk_tokens->clear();
     if (!biweave_bank_.has_hearing_primary()) {
@@ -629,7 +629,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
       std::span<const int32_t> vis_rows,
       std::span<const float> aud_embeds_f32,
       std::span<const int32_t> aud_rows,
-      std::string& err) {
+      std::string& err) override {
     clear_pending_embed_overrides();
     if (!biweave_embed_overrides_.stage(
             vis_embeds_f32, vis_rows, aud_embeds_f32, aud_rows, arch_.hidden, err)) {
@@ -692,7 +692,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     return true;
   }
 
-  void clear_pending_embed_overrides() noexcept {
+  void clear_pending_embed_overrides() noexcept override {
     biweave_embed_overrides_.clear();
 #if KPS_HEARTH_HAS_GPU
     vis_scatter_n_ = 0;
