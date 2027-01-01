@@ -1099,6 +1099,99 @@ static void test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger()
   std::printf("[PASS] test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger\n");
 }
 
+void test_palomar_v2_9_4_structured_json_math_and_relative_rate() {
+  using namespace kps::serve::dory2_det;
+  const std::vector<std::pair<std::string, std::string>> opts5 = {
+      {"rollback", "Critical breach"},
+      {"pause_and_page", "Warning breach"},
+      {"keep_baking", "Insufficient soak or sample"},
+      {"hold_for_approval", "Approval missing"},
+      {"promote", "All checks clear"},
+  };
+
+  // 1. Relative % vs pp separation on count ratios (`errors/requests`) + stage_elapsed map:
+  const std::string rel_ask =
+      "Check rules in order. "
+      "1. Rollback: canary error rate more than 1.0 percentage point above baseline. "
+      "2. Pause and page: canary error rate more than 25% above baseline (relative). "
+      "3. Keep baking: time in stage under the minimum (1%: 30 min, 10%: 60 min, 50%: 120 min). "
+      "4. Otherwise promote.";
+  const std::string rel_state =
+      R"({"stage":{"traffic_pct":10,"started_at":"2026-10-01T10:00:00Z"},"now":"2026-10-01T11:15:00Z",)"
+      R"("metrics":{"canary":{"requests":10000,"errors":270},"baseline":{"requests":10000,"errors":190}}})";
+  const auto rel_led = build_zero_token_factual_ledger(rel_state, rel_ask, opts5);
+  assert(rel_led.applied);
+  assert(rel_led.rendered_appendix.find("stage_elapsed (stage=10%) (75 min) < 60 min: FALSE") != std::string::npos);
+  assert(rel_led.rendered_appendix.find("errors_rate_relative_pct_change (42.1053%) > 25%: TRUE") != std::string::npos);
+  assert(rel_led.rendered_appendix.find("errors_rate_delta_pp (0.8 pp) > 25%") == std::string::npos);
+
+  // 2. RFC-3339 timezone-aware interval check (`-05:00` -> UTC) + `sessions_failed/sessions_started`:
+  const std::string tz_state =
+      R"({"release":{"component":"widget.js"},"stage":{"traffic_pct":50,"started_at":"2026-11-26T01:10:00Z"},)"
+      R"("now":"2026-11-26T04:40:00Z",)"
+      R"("metrics":{"canary":{"sessions_started":31800,"sessions_failed":228},"baseline":{"sessions_started":32150,"sessions_failed":231}},)"
+      R"("freeze_calendar":[{"name":"Holiday freeze","from":"2026-11-26T00:00:00-05:00","to":"2026-11-30T23:59:00-05:00"}]})";
+  const auto tz_led = build_zero_token_factual_ledger(tz_state, rel_ask, opts5);
+  assert(tz_led.applied);
+  assert(tz_led.rendered_appendix.find("OUTSIDE (20 min before start)") != std::string::npos);
+  assert(tz_led.rendered_appendix.find("canary_session_failure_rate: 228/31800") != std::string::npos);
+
+  // 3. Scoped parenthesized kind override (`model_pack` vs `app`) + candidate/shipping relative WER:
+  const std::string mp_ask =
+      "1. Pull: crash-free below 99.0%, or WER more than 15% above the shipping model. "
+      "2. Halt: crash-free more than 0.3 percentage points below previous build, or WER more than 5% above the shipping model. "
+      "3. Keep baking: under 48 hours in stage (model packs: 24 hours), or fewer than 2,000 eligible sessions (model packs: 1,000 recordings transcribed).";
+  const std::string mp_state =
+      R"({"build":{"kind":"model_pack"},"stage":{"pct":50,"started_at":"2026-10-27T06:00:00Z"},"now":"2026-10-28T12:00:00Z",)"
+      R"("metrics":{"eval":{"shipping_wer_pct":6.2,"candidate_wer_pct":6.6},"recordings_transcribed":3900}})";
+  const auto mp_led = build_zero_token_factual_ledger(mp_state, mp_ask, opts5);
+  assert(mp_led.applied);
+  assert(mp_led.rendered_appendix.find("stage_elapsed (stage=50%) (30 h) < 24 h: FALSE") != std::string::npos);
+  assert(mp_led.rendered_appendix.find("wer_relative_pct_change (6.4516%) > 5%: TRUE") != std::string::npos);
+  assert(mp_led.rendered_appendix.find("wer_relative_pct_change (6.4516%) > 15%: FALSE") != std::string::npos);
+
+  // 4. Single-cohort total_sessions (`1840 < 2000: TRUE`) + previous_build suppression:
+  const std::string coh_state =
+      R"({"build":{"kind":"app"},"stage":{"pct":2,"started_at":"2026-12-18T16:00:00Z"},"now":"2026-12-21T10:00:00Z",)"
+      R"("metrics":{"cohorts":[{"os":"macOS 26.2","chip":"Apple M3","sessions":1840,"crashed_sessions":7}],"previous_build":{"crash_free_pct":99.66}}})";
+  const auto coh_led = build_zero_token_factual_ledger(coh_state, mp_ask, opts5);
+  assert(coh_led.applied);
+  assert(coh_led.rendered_appendix.find("stage_elapsed (stage=2%) (66 h) < 48 h: FALSE") != std::string::npos);
+  assert(coh_led.rendered_appendix.find("cohorts_total_sessions (1840) < 2000: TRUE") != std::string::npos);
+  assert(coh_led.rendered_appendix.find("previous_build_crash_free_pct") == std::string::npos);
+
+  // 5. Scoped parenthesized sample count override (`content` -> `checks_completed < 150`):
+  const std::string cnt_ask =
+      "1. Roll back: canary SSO success more than 2 percentage points below baseline. "
+      "2. Keep baking: under 24 hours in stage (content releases: 6 hours), or fewer than 300 canary SSO attempts (content releases: 150 scored checks completed).";
+  const std::string cnt_state =
+      R"({"release":{"kind":"content"},"stage":{"started_at":"2026-11-05T07:30:00Z"},"now":"2026-11-05T15:00:00Z",)"
+      R"("grading":{"checks_completed":146,"mismatches":0}})";
+  const auto cnt_led = build_zero_token_factual_ledger(cnt_state, cnt_ask, opts5);
+  assert(cnt_led.applied);
+  assert(cnt_led.rendered_appendix.find("stage_elapsed (7.5 h) < 6 h: FALSE") != std::string::npos);
+  assert(cnt_led.rendered_appendix.find("checks_completed (146) < 150: TRUE") != std::string::npos);
+
+  // 6. Structured JSON civil-day diff + numeric-map sum (`returns_policy` shapes):
+  const std::string ret_ask =
+      "Full refund if requested no more than 14 days after charge and sessions <= 10; 15 to 30 days: account credit.";
+  const std::string ret_state =
+      R"({"received_at":"2026-02-06T08:40:00Z","stripe_invoices":[{"created":"2026-01-22T17:30:00Z"}],)"
+      R"("usage":{"sessions_by_project":{"alpha":6,"beta":5}}})";
+  const auto ret_led = build_zero_token_factual_ledger(ret_state, ret_ask, opts5);
+  assert(ret_led.applied);
+  assert(ret_led.rendered_appendix.find("15 calendar days") != std::string::npos);
+  assert(ret_led.rendered_appendix.find("sum(usage.sessions_by_project): 6 + 5 = 11") != std::string::npos);
+
+  // 7. Pareto-Lock: Pure semantic JSON prompt with zero quantitative rubric MUST NOT apply:
+  const std::vector<std::pair<std::string, std::string>> sem_opts = {
+      {"billing", "Billing question"}, {"technical", "Technical issue"}};
+  const auto sem_led = build_zero_token_factual_ledger(
+      ret_state, "Route this customer ticket to the best team based on topic.", sem_opts);
+  assert(!sem_led.applied);
+  std::printf("[PASS] test_palomar_v2_9_4_structured_json_math_and_relative_rate\n");
+}
+
 int main() {
   test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament();
   test_track_a_release_gate_rate_delta_and_complement_intervals();
@@ -1117,5 +1210,6 @@ int main() {
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp();
   test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger();
+  test_palomar_v2_9_4_structured_json_math_and_relative_rate();
   return 0;
 }
