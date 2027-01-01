@@ -7109,6 +7109,20 @@ class Dory2MmServer {
             tcfg.duel_fusion_beta = req_w2.contender_duel_beta;
             tcfg.is_complement_cascade =
                 dory2_tourney::has_cross_option_complement_dependency(eff_ask, pairs);
+            // Palomar v2.9.2 Multi-Shot Scope Guard:
+            // Keep v2.9.1's aggressive 0-shot / 1-shot K=5 cascade dials (THM-63) scoped strictly
+            // to `fs_shots.size() <= 1` while keeping THM-64 and bare_fastpath active on all shot
+            // regimes (proven +1/+1 on rollout_gate & email_triage, 50/60 k5-pairs, 39/60 Harbour,
+            // and 394/172 ATH on v2-one).
+            if (fs_shots.size() >= 2u) {
+              tcfg.exact_c5_latin_on_k5 = false;
+              tcfg.always_run_c5_on_k5_cascade = false;
+              tcfg.k5_wide_min_u = tcfg.wide_cyclic_min_u;
+              tcfg.cascade_u_gate = tcfg.escalate_soft_nll;
+              tcfg.cascade_top3_gap_margin = tcfg.top3_gap_margin;
+              tcfg.cascade_post_cyclic_duel_nll = tcfg.post_cyclic_duel_nll;
+              tcfg.cascade_duel_beta = tcfg.duel_fusion_beta;
+            }
 
             // Rank 1: Universal cached `[N/A]` null-state prior debias (applies to BOTH
             // zero-shot and few-shot calls, amortized 1 call per unique rubric in prior_lru_map_).
