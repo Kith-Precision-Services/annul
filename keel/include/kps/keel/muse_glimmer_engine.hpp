@@ -36741,6 +36741,11 @@ class MuseGlimmerEngine {
     // into host streaming buffers when --vision-offload host is requested, keeping 0 MiB idle
     // VRAM) whenever GPU kernels exist. Existing .safetensors paths remain 100% untouched.
     const bool is_q8_gguf = biweave_vis_.is_q8_gguf();
+    const auto& bw_proj = biweave_vis_.projector();
+    const bool bw_proj_norm_ok =
+        bw_proj.norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm ||
+        (bw_proj.norm_mode == biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm &&
+         bw_proj.norm_gamma.size() == static_cast<size_t>(bw_proj.out_dim));
     const bool has_bw_gpu_kernels =
         initialized_ && !pp_active() &&
         k_.vis_bf16_wmma64 != nullptr && k_.vis_layernorm_bf16 != nullptr &&
@@ -36750,7 +36755,7 @@ class MuseGlimmerEngine {
         (!is_q8_gguf ||
          (k_.biweave_dequant_q8_0_to_bf16 != nullptr &&
           k_.biweave_zero_tail_bf16_f32 != nullptr)) &&
-        biweave_vis_.projector().norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm;
+        bw_proj_norm_ok;
     if (has_bw_gpu_kernels) {
       const bool offload_host = opts_.vision_offload_host;
       biweave_vision::BiweaveQwen4WeightsLayout next_w{};
@@ -37367,6 +37372,20 @@ class MuseGlimmerEngine {
       if (!gpu_d2h(dst, active_scratch, out_f32_off,
                    static_cast<size_t>(N) * static_cast<size_t>(TD) * sizeof(float), err)) {
         return false;
+      }
+      const auto& pr_post = biweave_vis_.projector();
+      if (pr_post.norm_mode == biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm) {
+        if (pr_post.norm_gamma.size() != static_cast<size_t>(TD)) {
+          err = "MuseGlimmerEngine: Biweave vision projector norm_gamma size mismatch";
+          return false;
+        }
+        const float* g = pr_post.norm_gamma.data();
+        for (int32_t r = 0; r < N; ++r) {
+          float* row = dst + static_cast<size_t>(r) * static_cast<size_t>(TD);
+          for (int32_t c = 0; c < TD; ++c) {
+            row[c] *= g[c];
+          }
+        }
       }
       out_row_off += static_cast<size_t>(N);
     }
