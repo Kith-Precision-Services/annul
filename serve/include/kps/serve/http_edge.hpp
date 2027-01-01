@@ -115,6 +115,7 @@ class HttpEdge {
   void set_props_handler(TextHandler h) { props_ = std::move(h); }
   void set_models_handler(TextHandler h) { models_ = std::move(h); }
   void set_lora_adapters_handler(TextHandler h) { lora_adapters_ = std::move(h); }
+  void set_audio_speech_handler(ModelUtilityHandler h) { audio_speech_ = std::move(h); }
   void set_health_handler(TextHandler h) { health_ = std::move(h); }
   // These diagnostic control routes are wired only by the isolated borrowed
   // qualification profile; the edge itself owns no model/lease policy.
@@ -158,6 +159,7 @@ class HttpEdge {
   TextHandler props_;
   TextHandler models_;
   TextHandler lora_adapters_;
+  ModelUtilityHandler audio_speech_;
   TextHandler health_;
   QualificationHandlers qualification_;
   std::string health_note_;

@@ -8,12 +8,15 @@
 // 0.0 MiB, native Mistral 5 thinking/tool-call template & SSE streaming, and exact sampling.
 
 #include "kps/keel/annul_commit.hpp"
+#include "kps/keel/biweave_media_ingest.hpp"
+#include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/nemochonk_aql_engine.hpp"
 #include "kps/keel/pixtral_vision_config.hpp"
 #include "kps/keel/prefill_width.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/keel/vellum_decode_attn_moe_opt.hpp"
+#include "kps/serve/biweave_house_cli.hpp"
 #include "kps/serve/cpu_draft_stack.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
@@ -86,6 +89,7 @@ struct CliOptions {
   std::string model_path;
   std::string vision_model_path;
   int32_t vision_max_tokens{1024};
+  kps::serve::BiweaveHouseCliOptions biweave{};
   std::string hsaco_path;
   std::string host{"127.0.0.1"};
   uint16_t port{8145};
@@ -162,7 +166,10 @@ void print_usage(const char* argv0) {
       << "Options:\n"
       << "  --model <path>            Path to NemoChonk MXFP4+MTP GGUF\n"
       << "  --vision-model <path>     Optional Pixtral BF16 vision safetensors (or dir)\n"
-      << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n"
+      << "  --vision-max-tokens <N>   Max merged image tokens per image (64..4096, default: 1024)\n";
+  kps::serve::print_biweave_cli_usage(
+      std::cerr, "Mistral/Nano (dynamic arch.dim)", /*include_vision_max_tokens=*/false);
+  std::cerr
       << "  --hsaco <path>            Path to Catalyst-AQL .hsaco or Catalyst-CUDA .cubin\n"
       << "  --cubin <path>            Alias for --hsaco (Catalyst-CUDA .cubin module)\n"
       << "  --ctx <N>                 Max context length per slot (default: 8192; up to 1048576)\n"
@@ -602,12 +609,17 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.serve = true;
     } else if (arg == "--self-test") {
       opts.self_test = true;
+    } else if (kps::serve::try_parse_biweave_cli_arg(
+                   argc, argv, i, opts.biweave, /*handle_vision_max_tokens=*/false, err)) {
+      if (!err.empty()) return false;
     } else {
       err = "unknown argument: " + std::string(arg);
       return false;
     }
     if (!err.empty()) return false;
   }
+  opts.biweave.vision_max_tokens = opts.vision_max_tokens;
+  if (!kps::serve::validate_biweave_cli_options(opts.biweave, err)) return false;
   if (!opts.kv_quant_set) {
     if (const char* kq = std::getenv("ANNUL_KV_QUANT"); kq && *kq) {
       if (!parse_kv_quant(kq, opts.kv_quant)) {
@@ -1148,6 +1160,24 @@ int32_t sample_logits_host(const std::vector<float>& logits, const SamplingParam
   return sample_from_sparse_probs(probs, best_idx, rng);
 }
 
+struct BiweaveMediaSpan {
+  bool is_audio{false};
+  int32_t token_count{0};
+};
+
+struct BiweaveMistralMediaPayload {
+  std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip> clips;
+  std::vector<std::vector<float>> audio_chunks;
+  std::vector<BiweaveMediaSpan> spans;
+
+  [[nodiscard]] bool empty() const noexcept { return clips.empty() && audio_chunks.empty(); }
+  void clear() noexcept {
+    clips.clear();
+    audio_chunks.clear();
+    spans.clear();
+  }
+};
+
 // Clean-room renderer matching Mistral 5 Nano's GGUF chat_template.
 bool render_mistral5_request(
     std::string_view json_body,
@@ -1157,12 +1187,16 @@ bool render_mistral5_request(
     std::string& out_err,
     bool vision_enabled = false,
     int32_t vision_max_tokens = 1024,
-    std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage>* out_images = nullptr) {
+    std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage>* out_images = nullptr,
+    bool biweave_vision_enabled = false,
+    bool biweave_audio_enabled = false,
+    BiweaveMistralMediaPayload* out_biweave = nullptr) {
   namespace jw = kps::serve::native_json_wire;
   out_prompt.clear();
   out_sp = SamplingParams{};
   out_sp.max_tokens = default_max_tokens;
   if (out_images) out_images->clear();
+  if (out_biweave) out_biweave->clear();
   try {
     auto root = jw::object(json_body);
     if (auto it = root.find("max_tokens"); it != root.end() && it->second != "null") {
@@ -1461,7 +1495,10 @@ bool render_mistral5_request(
             if (role != "user" && role != "tool") {
               throw std::runtime_error("Unsupported content for " + role);
             }
-            if (!vision_enabled || !out_images) {
+            const bool use_pixtral = (vision_enabled && out_images != nullptr);
+            const bool use_biweave_vis =
+                (!use_pixtral && biweave_vision_enabled && out_biweave != nullptr);
+            if (!use_pixtral && !use_biweave_vis) {
               throw std::runtime_error("vision model is not loaded on this server");
             }
             std::string url;
@@ -1486,11 +1523,74 @@ bool render_mistral5_request(
             if (!kps::keel::muse_vision::decode_image_bytes_muse(raw_bytes, img, derr)) {
               throw std::runtime_error("failed to decode image: " + derr);
             }
-            const auto vcfg = kps::keel::pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
-            auto pre = kps::keel::pixtral_vision::preprocess_pixtral_image(img, vcfg, vision_max_tokens);
-            const std::string markers =
-                kps::keel::pixtral_vision::build_pixtral_image_token_markers(pre.merged_h, pre.merged_w);
-            out_images->push_back(std::move(pre));
+            if (use_pixtral) {
+              const auto vcfg = kps::keel::pixtral_vision::PixtralVisionConfig::DefaultNemoChonkNano();
+              auto pre = kps::keel::pixtral_vision::preprocess_pixtral_image(img, vcfg, vision_max_tokens);
+              const std::string markers =
+                  kps::keel::pixtral_vision::build_pixtral_image_token_markers(pre.merged_h, pre.merged_w);
+              out_images->push_back(std::move(pre));
+              out.tmpl(sep).tmpl(markers);
+            } else {
+              const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForMistralNano();
+              const int64_t max_px =
+                  static_cast<int64_t>(std::max<int32_t>(1, vision_max_tokens)) *
+                  static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                  static_cast<int64_t>(vcfg.spatial_unit_px());
+              auto clip = kps::keel::biweave_vision::preprocess_biweave_image(img, vcfg, max_px);
+              std::string markers;
+              markers.reserve(static_cast<size_t>(clip.num_merged_tokens) * 5u);
+              for (int32_t k = 0; k < clip.num_merged_tokens; ++k) markers += "[IMG]";
+              out_biweave->spans.push_back(BiweaveMediaSpan{false, clip.num_merged_tokens});
+              out_biweave->clips.push_back(std::move(clip));
+              out.tmpl(sep).tmpl(markers);
+            }
+            sep.clear();
+            had_text = false;
+          } else if (ptype == "input_audio" || ptype == "audio") {
+            if (role != "user" && role != "tool") {
+              throw std::runtime_error("Unsupported content for " + role);
+            }
+            if (!biweave_audio_enabled || out_biweave == nullptr) {
+              throw std::runtime_error("Biweave audio model is not loaded on this server");
+            }
+            std::string b64_data;
+            if (auto it = p.find("input_audio"); it != p.end() && it->second != "null") {
+              auto aobj = jw::object(it->second);
+              if (auto dit = aobj.find("data"); dit != aobj.end() && dit->second != "null") {
+                b64_data = jw::string(dit->second);
+              }
+            } else if (auto dit = p.find("data"); dit != p.end() && dit->second != "null") {
+              b64_data = jw::string(dit->second);
+            }
+            if (b64_data.empty()) {
+              throw std::runtime_error("input_audio requires non-empty base64 data");
+            }
+            std::vector<uint8_t> wav_bytes;
+            std::string derr;
+            if (!kps::keel::gemma4::decode_base64(b64_data, wav_bytes, derr)) {
+              throw std::runtime_error("failed to decode input_audio base64: " + derr);
+            }
+            kps::keel::gemma4::AudioBuffer wav{};
+            int wav_status = 400;
+            if (!kps::keel::gemma4::decode_wav(wav_bytes, wav, wav_status, derr)) {
+              throw std::runtime_error("failed to decode input_audio WAV: " + derr);
+            }
+            const std::vector<float> pcm_16k =
+                (wav.sample_rate == kps::keel::gemma4::kAudioSampleRate)
+                    ? std::move(wav.mono_f32)
+                    : kps::keel::gemma4::detail::resample_lanczos3(
+                          wav.mono_f32, wav.sample_rate, kps::keel::gemma4::kAudioSampleRate);
+            const auto chunks = kps::keel::biweave_vision::rechunk_biweave_audio_pcm_8s(
+                pcm_16k, /*start_ms=*/0, /*chunk_seconds=*/8.0);
+            if (chunks.empty()) {
+              throw std::runtime_error("input_audio produced zero audio tokens");
+            }
+            std::string markers;
+            for (const auto& ch : chunks) {
+              out_biweave->spans.push_back(BiweaveMediaSpan{true, ch.num_audio_tokens});
+              out_biweave->audio_chunks.push_back(ch.mono_f32);
+              for (int32_t k = 0; k < ch.num_audio_tokens; ++k) markers += "[IMG]";
+            }
             out.tmpl(sep).tmpl(markers);
             sep.clear();
             had_text = false;
@@ -1971,13 +2071,16 @@ struct NanoRequest {
   std::vector<int32_t> prompt_tokens;
   std::chrono::steady_clock::time_point came_at{};  // on the clock pages age by
   std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
+  BiweaveMistralMediaPayload biweave_media;
   std::vector<float> vision_embeds;
   std::vector<int32_t> vision_rows;
   bool vision_encoded{false};
   SamplingParams sp;
   std::function<bool()> transport_cancelled;
 
-  [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
+  [[nodiscard]] bool has_pixtral_vision() const noexcept { return !images.empty(); }
+  [[nodiscard]] bool has_biweave_media() const noexcept { return !biweave_media.empty(); }
+  [[nodiscard]] bool has_vision() const noexcept { return has_pixtral_vision() || has_biweave_media(); }
 
   std::atomic<bool> cancelled{false};
   std::mutex mu;
@@ -2676,8 +2779,9 @@ class NanoScheduler {
  public:
   NanoScheduler(kps::keel::NemoChonkAqlEngine& engine,
                 const kps::keel::TokenizerTable& tok,
-                const CliOptions& opts)
-      : engine_(engine), tok_(tok), opts_(opts) {
+                const CliOptions& opts,
+                const kps::keel::biweave_tts::BiweaveTtsSidecarClient* tts_client = nullptr)
+      : engine_(engine), tok_(tok), opts_(opts), tts_client_(tts_client) {
     special_.think_open = find_special_id(tok_, "[THINK]");
     special_.think_close = find_special_id(tok_, "[/THINK]");
     special_.tool_calls = find_special_id(tok_, "[TOOL_CALLS]");
@@ -2726,7 +2830,8 @@ class NanoScheduler {
       std::vector<int32_t> prompt_tokens,
       SamplingParams sp,
       std::function<bool()> transport_cancelled,
-      std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images = {}) {
+      std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images = {},
+      BiweaveMistralMediaPayload biweave_media = {}) {
     auto req = std::make_shared<NanoRequest>();
     const uint64_t seq = next_req_id_.fetch_add(1, std::memory_order_relaxed);
     req->seq = seq;
@@ -2734,6 +2839,7 @@ class NanoScheduler {
     req->created = unix_now_s();
     req->prompt_tokens = std::move(prompt_tokens);
     req->images = std::move(images);
+    req->biweave_media = std::move(biweave_media);
     req->sp = std::move(sp);
     req->sp.cache_ttl_s = kps::keel::named_or_default_s(req->sp.cache_ttl_s, opts_.slot_idle_default_s);
     req->transport_cancelled = std::move(transport_cancelled);
@@ -2793,8 +2899,9 @@ class NanoScheduler {
         << ",\"kv_blendq_attn_tq4\":" << engine_.n_trunk_dsa_tq4_layers()
         << ",\"idx_k_quant\":\"" << engine_.idx_k_quant_name() << "\""
         << ",\"mtp_kv_quant\":\"" << engine_.mtp_kv_quant_name() << "\""
-        << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
-        << ",\"vision_enabled\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"supports_vision\":" << ((engine_.has_vision() || engine_.has_biweave_vision()) ? "true" : "false")
+        << ",\"supports_audio\":" << (engine_.has_biweave_audio() ? "true" : "false")
+        << ",\"vision_enabled\":" << ((engine_.has_vision() || engine_.has_biweave_vision()) ? "true" : "false")
         << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"mtp\":" << (engine_.has_mtp() ? "true" : "false")
@@ -2859,8 +2966,15 @@ class NanoScheduler {
         << ",\"write_tps\":" << snap_.write_tps
         << ",\"max_active_decode\":" << opts_.max_active_decode
         << ",\"dflash2_tree_avg_nodes\":" << snap_.df_tree_avg_nodes
-        << ",\"active_slot_tps\":" << snap_.active_slot_tps << "}";
-    return oss.str();
+        << ",\"active_slot_tps\":" << snap_.active_slot_tps;
+    std::string out = oss.str();
+    const auto bw_status = kps::serve::make_biweave_health_status(
+        engine_.modality_bank(),
+        tts_client_ != nullptr && tts_client_->is_configured(),
+        opts_.biweave.tts_backend);
+    kps::keel::biweave::append_biweave_health_json_fields(out, bw_status);
+    out += "}";
+    return out;
   }
 
   std::string slots_json() const {
@@ -2917,7 +3031,8 @@ class NanoScheduler {
            "\"tools\",\"tool_choice\",\"response_format\"]"
         << ",\"reasoning_efforts\":[\"low\",\"high\",\"max\"]"
         << ",\"supports_tools\":true,\"supports_stream\":true,\"supports_sampling\":true"
-        << ",\"supports_vision\":" << (engine_.has_vision() ? "true" : "false")
+        << ",\"supports_vision\":" << ((engine_.has_vision() || engine_.has_biweave_vision()) ? "true" : "false")
+        << ",\"supports_audio\":" << (engine_.has_biweave_audio() ? "true" : "false")
         << ",\"mtp_with_sampling\":" << (engine_.has_mtp() ? "true" : "false")
         << ",\"mtp_override\":" << (engine_.has_mtp_override() ? "true" : "false")
         << ",\"mtp_override_q8\":" << (engine_.mtp_override_is_q8() ? "true" : "false")
@@ -4040,7 +4155,7 @@ class NanoScheduler {
         if (!s.req) return 0.0;
         engine_.select_slot(sid);
         std::string gerr;
-        if (s.req->has_vision() && !s.req->vision_encoded) {
+        if (s.req->has_pixtral_vision() && !s.req->vision_encoded) {
           if (!engine_.has_vision()) {
             fail_slot(sid, "vision model is not loaded on this server", 400);
             return 0.0;
@@ -4067,6 +4182,55 @@ class NanoScheduler {
           std::cerr << "[annul_nemochonk] vision encoded " << s.req->images.size()
                     << " image(s) -> " << expect_rows << " tokens in "
                     << std::fixed << std::setprecision(1) << vis_ms << " ms\n";
+        } else if (s.req->has_biweave_media() && !s.req->vision_encoded) {
+          std::vector<int32_t> placeholder_rows;
+          for (size_t i = 0; i < s.req->prompt_tokens.size(); ++i) {
+            if (s.req->prompt_tokens[i] == kps::keel::pixtral_vision::kPixtralImageTokenId) {
+              placeholder_rows.push_back(static_cast<int32_t>(i));
+            }
+          }
+          std::vector<int32_t> vis_rows, aud_rows;
+          size_t cursor = 0u;
+          for (const auto& spn : s.req->biweave_media.spans) {
+            if (cursor + static_cast<size_t>(spn.token_count) > placeholder_rows.size()) {
+              fail_slot(sid, "Biweave media token count mismatch with prompt placeholders", 400);
+              return 0.0;
+            }
+            auto& dst = spn.is_audio ? aud_rows : vis_rows;
+            for (int32_t k = 0; k < spn.token_count; ++k) {
+              dst.push_back(placeholder_rows[cursor++]);
+            }
+          }
+          std::vector<float> vis_emb, aud_emb;
+          double enc_ms = 0.0;
+          if (!s.req->biweave_media.clips.empty()) {
+            double vms = 0.0;
+            if (!engine_.encode_biweave_clips(
+                    s.req->biweave_media.clips, vis_emb, vms, gerr, s.req->sp.scope_key)) {
+              fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              return 0.0;
+            }
+            enc_ms += vms;
+          }
+          if (!s.req->biweave_media.audio_chunks.empty()) {
+            double ams = 0.0;
+            if (!engine_.encode_biweave_audio_chunks(
+                    s.req->biweave_media.audio_chunks, aud_emb, nullptr, ams, gerr,
+                    s.req->sp.scope_key)) {
+              fail_slot(sid, gerr, is_oom_error(gerr) ? 507 : 500);
+              return 0.0;
+            }
+            enc_ms += ams;
+          }
+          kps::keel::biweave::BiweaveEmbedOverrides ov;
+          if (!ov.stage(vis_emb, vis_rows, aud_emb, aud_rows, engine_.arch().dim, gerr) ||
+              !ov.validate_bounds(static_cast<int32_t>(s.req->prompt_tokens.size()), gerr)) {
+            fail_slot(sid, gerr, 400);
+            return 0.0;
+          }
+          ov.materialize_contiguous(s.req->vision_rows, s.req->vision_embeds);
+          s.req->prompt_ms += enc_ms;
+          s.req->vision_encoded = true;
         }
 
         const size_t eff_max_chunk = static_cast<size_t>(
@@ -6415,6 +6579,7 @@ class NanoScheduler {
   kps::keel::NemoChonkAqlEngine& engine_;
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
+  const kps::keel::biweave_tts::BiweaveTtsSidecarClient* tts_client_{nullptr};
   NanoSpecialTokens special_{};
   std::vector<SlotRuntime> slots_;
   mutable std::mutex mu_;
@@ -7851,6 +8016,32 @@ int main(int argc, char** argv) {
               << (engine.vision_weights_bytes() >> 20)
               << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
   }
+  if (opts.biweave.has_vision_paths()) {
+    if (!engine.load_biweave_vision_model(
+            opts.biweave.vision_trunk_path, opts.biweave.vision_proj_path,
+            opts.vision_max_tokens, err)) {
+      std::cerr << "[annul_nemochonk] load_biweave_vision_model failed: " << err << "\n";
+      return 1;
+    }
+  }
+  if (opts.biweave.has_audio_paths()) {
+    if (!engine.load_biweave_audio_model(
+            opts.biweave.audio_trunk_path, opts.biweave.audio_proj_path, err)) {
+      std::cerr << "[annul_nemochonk] load_biweave_audio_model failed: " << err << "\n";
+      return 1;
+    }
+  }
+  if (opts.biweave.has_ast_path()) {
+    if (!engine.load_ast_audio_tagger(opts.biweave.ast_model_dir, err)) {
+      std::cerr << "[annul_nemochonk] load_ast_audio_tagger failed: " << err << "\n";
+      return 1;
+    }
+  }
+  kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client;
+  if (!kps::serve::configure_biweave_tts_client(opts.biweave, tts_client, err)) {
+    std::cerr << "[annul_nemochonk] Track-3 TTS sidecar config failed: " << err << "\n";
+    return 1;
+  }
 
   if (!opts.solospec_adapter_path.empty()) {
     kps::keel::solospec::SoloSpecAdapter adapter{};
@@ -7990,7 +8181,7 @@ int main(int argc, char** argv) {
   }
 
   if (opts.serve) {
-    NanoScheduler sched(engine, tok, opts);
+    NanoScheduler sched(engine, tok, opts, tts_client.is_configured() ? &tts_client : nullptr);
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;
@@ -8004,14 +8195,36 @@ int main(int argc, char** argv) {
     edge.set_slots_handler([&]() { return sched.slots_json(); });
     edge.set_props_handler([&]() { return sched.props_json(); });
     edge.set_models_handler([&]() { return sched.models_json(); });
+    edge.set_audio_speech_handler([&](kps::serve::HttpRequest&& req) {
+      return kps::serve::handle_biweave_audio_speech_request(
+          tts_client.is_configured() ? &tts_client : nullptr, req.body_view());
+    });
     edge.set_chat_request_handler([&](kps::serve::HttpRequest&& http_req) -> kps::serve::ChatPathResult {
       kps::serve::ChatPathResult res{};
+      kps::serve::BiweaveChatAudioOutputSpec audio_out_spec{};
+      {
+        std::string audio_err;
+        if (!kps::serve::parse_biweave_chat_audio_output_from_body(
+                http_req.body_view(), audio_out_spec, audio_err)) {
+          res.http_status = 400;
+          res.body = "{\"error\":{\"message\":\"" + json_escape(audio_err) + "\"}}";
+          return res;
+        }
+        if (audio_out_spec.want_audio && !tts_client.is_configured()) {
+          res.http_status = 503;
+          res.body = "{\"error\":{\"message\":\"modalities includes \\\"audio\\\" but Biweave TTS sidecar is not configured (--biweave-tts-url)\"}}";
+          return res;
+        }
+      }
       kps::serve::RenderedPrompt prompt;
       SamplingParams sp{};
       std::vector<kps::keel::pixtral_vision::PreprocessedPixtralImage> images;
+      BiweaveMistralMediaPayload biweave_media;
       std::string perr;
       if (!render_mistral5_request(http_req.body_view(), opts.max_tokens, prompt, sp, perr,
-                                   engine.has_vision(), opts.vision_max_tokens, &images)) {
+                                   engine.has_vision(), opts.vision_max_tokens, &images,
+                                   engine.has_biweave_vision(), engine.has_biweave_audio(),
+                                   &biweave_media)) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
         return res;
@@ -8047,7 +8260,7 @@ int main(int argc, char** argv) {
       for (auto id : u64_toks) ptoks.push_back(static_cast<int32_t>(id));
 
       auto nreq = sched.submit(std::move(ptoks), std::move(sp), std::move(http_req.transport_cancelled),
-                               std::move(images));
+                               std::move(images), std::move(biweave_media));
       if (nreq->sp.stream) {
         res.http_status = 200;
         res.stream = std::make_shared<NanoSseStream>(nreq, [&sched]() { sched.wake(); });
@@ -8062,6 +8275,18 @@ int main(int argc, char** argv) {
         res.http_status = nreq->http_status;
         res.body = "{\"error\":{\"message\":\"" + json_escape(nreq->error) + "\"}}";
         return res;
+      }
+      std::string audio_json_field;
+      if (audio_out_spec.want_audio) {
+        int audio_status = 200;
+        std::string audio_err;
+        if (!kps::serve::synthesize_biweave_chat_audio_json_field(
+                &tts_client, audio_out_spec, nreq->final_content,
+                "audio_" + nreq->id, audio_json_field, audio_status, audio_err)) {
+          res.http_status = audio_status;
+          res.body = "{\"error\":{\"message\":\"" + json_escape(audio_err) + "\"}}";
+          return res;
+        }
       }
       std::ostringstream oss;
       oss << "{\"id\":\"" << json_escape(nreq->id)
@@ -8085,6 +8310,9 @@ int main(int argc, char** argv) {
               << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments) << "\"}}";
         }
         oss << "]";
+      }
+      if (!audio_json_field.empty()) {
+        oss << audio_json_field;
       }
       oss << "},\"finish_reason\":\"" << json_escape(nreq->finish_reason) << "\"}],"
           << "\"usage\":"

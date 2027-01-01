@@ -1256,6 +1256,25 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     send_reply(200, body); return;
   }
 
+  if (req.target == "/v1/audio/speech") {
+    if (req.method != "POST") { reply(405, "/v1/audio/speech requires POST"); return; }
+    if (!audio_speech_) {
+      reply(503, "Biweave TTS sidecar is not configured (--biweave-tts-url)");
+      return;
+    }
+    try {
+      const HttpRouteResponse response = audio_speech_(std::move(req));
+      if (response.status < 200 || response.status > 599 || response.content_type.empty()) {
+        reply(500, "audio speech handler returned an invalid HTTP response");
+        return;
+      }
+      send_reply(response.status, response.body, response.content_type);
+    } catch (const std::exception&) {
+      reply(502, "Biweave TTS sidecar synthesis failed");
+    }
+    return;
+  }
+
   if (req.target == "/v1/annul/qualification/runtime" ||
       req.target == "/v1/annul/qualification/requests") {
     const auto & handler = req.target == "/v1/annul/qualification/runtime"

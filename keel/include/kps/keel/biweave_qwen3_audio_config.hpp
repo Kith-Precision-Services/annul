@@ -60,6 +60,7 @@ struct BiweaveQwen3AudioConfig {
   int32_t text_hidden_size = 6656;
   BiweaveAdapterNormMode adapter_norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
   float adapter_norm_eps = 1e-5f;
+  float adapter_gamma_init = 1.0f;
 
   [[nodiscard]] int32_t head_dim() const noexcept {
     return d_model / encoder_attention_heads;  // 64
@@ -106,22 +107,34 @@ struct BiweaveQwen3AudioConfig {
     c.text_hidden_size = 6656;
     c.adapter_norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
     c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 1.0f;
     return c;
   }
 
-  static BiweaveQwen3AudioConfig ForOss120b() noexcept {
+  static BiweaveQwen3AudioConfig ForOss120b(int32_t text_hidden_size = 2880) noexcept {
     BiweaveQwen3AudioConfig c;
-    c.text_hidden_size = 2880;
+    c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 2880;
     c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
     c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 0.080f;
     return c;
   }
 
-  static BiweaveQwen3AudioConfig ForDory2() noexcept {
+  static BiweaveQwen3AudioConfig ForDory2(int32_t text_hidden_size = 3072) noexcept {
     BiweaveQwen3AudioConfig c;
-    c.text_hidden_size = 3072;
+    c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 3072;
     c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
     c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 0.020f;
+    return c;
+  }
+
+  static BiweaveQwen3AudioConfig ForMistralNano(int32_t text_hidden_size = 3072) noexcept {
+    BiweaveQwen3AudioConfig c;
+    c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 3072;
+    c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+    c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 0.040f;
     return c;
   }
 };

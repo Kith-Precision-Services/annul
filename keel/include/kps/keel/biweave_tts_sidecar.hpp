@@ -927,6 +927,12 @@ struct BiweaveHiddenToTalkerConfig {
   [[nodiscard]] static BiweaveHiddenToTalkerConfig ForOss120b(int32_t talker_dim = 2048) noexcept {
     return BiweaveHiddenToTalkerConfig{2880, talker_dim};
   }
+  [[nodiscard]] static BiweaveHiddenToTalkerConfig ForMistralNano(
+      int32_t text_hidden_size = 3072,
+      int32_t talker_dim = 2048) noexcept {
+    return BiweaveHiddenToTalkerConfig{
+        (text_hidden_size > 0) ? text_hidden_size : 3072, talker_dim};
+  }
 };
 
 class BiweaveHiddenToTalker {

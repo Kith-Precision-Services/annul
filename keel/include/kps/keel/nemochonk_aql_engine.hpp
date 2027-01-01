@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "kps/keel/biweave_modality_bank.hpp"
 #include "kps/keel/kernel_name.hpp"
 #include "kps/keel/muse_fitq2_kernels.hpp"
 #include "kps/keel/muse_glimmer_loader.hpp"
@@ -1274,6 +1275,7 @@ class NemoChonkAqlEngine {
     active_slot_ = 0;
     model_loaded_ = false;
     initialized_ = false;
+    biweave_embed_overrides_.clear();
     dflash2_loaded_ = false;
     df_has_selector_ = false;
     df_sel_pred_bf16_.clear();
@@ -1454,6 +1456,185 @@ class NemoChonkAqlEngine {
                               nullptr, &vis);
   }
 
+  // -------------------------------------------------------------------------
+  // Shared Biweave Modality Bank (Qwen4 ViT + Qwen3-ASR AuT + AST AudioSet)
+  // Dynamically matches Nemochonk's runtime `arch_.dim` via `ForMistralNano(dim)`.
+  // Strictly 0.0-ULP no-op on stock text prompts when no overrides are staged.
+  // -------------------------------------------------------------------------
+  [[nodiscard]] bool has_biweave_vision() const noexcept {
+    return biweave_bank_.has_vision_primary();
+  }
+  [[nodiscard]] bool has_biweave_audio() const noexcept {
+    return biweave_bank_.has_hearing_primary();
+  }
+  [[nodiscard]] bool has_audio() const noexcept { return biweave_bank_.has_hearing_primary(); }
+  [[nodiscard]] bool has_ast_tagger() const noexcept { return biweave_bank_.has_ast_tagger(); }
+  [[nodiscard]] size_t biweave_vision_host_weights_bytes() const noexcept {
+    return biweave_bank_.slot(biweave::ModalitySlotId::VisionPrimaryQwen4Vit).weights_bytes;
+  }
+  [[nodiscard]] size_t biweave_audio_host_weights_bytes() const noexcept {
+    return biweave_bank_.slot(biweave::ModalitySlotId::HearingPrimaryQwen3Aut).weights_bytes;
+  }
+  [[nodiscard]] float biweave_vision_gamma_rms() const noexcept {
+    return biweave_bank_.slot(biweave::ModalitySlotId::VisionPrimaryQwen4Vit).calibrated_gamma_rms;
+  }
+  [[nodiscard]] float biweave_audio_gamma_rms() const noexcept {
+    return biweave_bank_.slot(biweave::ModalitySlotId::HearingPrimaryQwen3Aut).calibrated_gamma_rms;
+  }
+  [[nodiscard]] const biweave::BiweaveModalityBank& modality_bank() const noexcept {
+    return biweave_bank_;
+  }
+  [[nodiscard]] biweave::BiweaveModalityBank& modality_bank() noexcept { return biweave_bank_; }
+  [[nodiscard]] bool has_pending_biweave_scatter() const noexcept {
+    return biweave_embed_overrides_.active();
+  }
+  [[nodiscard]] size_t pending_biweave_scatter_count() const noexcept {
+    return biweave_embed_overrides_.count();
+  }
+
+  // Enforces Trap #4 radial norm guard (`RadialGammaGuard::ForMistralNano()`).
+  [[nodiscard]] bool load_biweave_vision_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      int32_t max_image_tokens,
+      std::string& err) {
+    const int32_t dim = (arch_.dim > 0) ? arch_.dim : 3072;
+    const auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForMistralNano(dim);
+    return biweave_bank_.load_vision_primary(
+        trunk_path, projector_path, cfg, max_image_tokens,
+        biweave::RadialGammaGuard::ForMistralNano(), err);
+  }
+
+  // Enforces Trap #4 radial norm guard (`RadialGammaGuard::ForMistralNano()`).
+  [[nodiscard]] bool load_biweave_audio_model(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      std::string& err) {
+    const int32_t dim = (arch_.dim > 0) ? arch_.dim : 3072;
+    const auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForMistralNano(dim);
+    return biweave_bank_.load_hearing_primary(
+        trunk_path, projector_path, cfg,
+        biweave::RadialGammaGuard::ForMistralNano(), err);
+  }
+
+  [[nodiscard]] bool load_ast_audio_tagger(
+      const std::filesystem::path& model_dir,
+      std::string& err) {
+    return biweave_bank_.load_ast_audio_tagger(model_dir, err);
+  }
+
+  [[nodiscard]] bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip> clips,
+      std::vector<float>& out_embeds_f32,
+      double& out_encode_ms,
+      std::string& err,
+      std::string_view scope_id = {}) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    out_embeds_f32.clear();
+    if (!biweave_bank_.has_vision_primary()) {
+      err = "NemoChonkAqlEngine: Biweave vision model is not loaded";
+      out_encode_ms = 0.0;
+      return false;
+    }
+    const size_t H = static_cast<size_t>(biweave_bank_.vision_primary().config().text_hidden_size);
+    size_t total_toks = 0u;
+    for (const auto& c : clips) {
+      total_toks += static_cast<size_t>(std::max<int32_t>(0, c.num_merged_tokens));
+    }
+    out_embeds_f32.reserve(total_toks * H);
+    std::vector<float> clip_emb;
+    for (const auto& c : clips) {
+      if (!biweave_bank_.encode_vision_clip_cached(
+              c, scope_id, /*use_specialist=*/false, clip_emb, err)) {
+        out_embeds_f32.clear();
+        out_encode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        return false;
+      }
+      out_embeds_f32.insert(out_embeds_f32.end(), clip_emb.begin(), clip_emb.end());
+    }
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return true;
+  }
+
+  [[nodiscard]] bool encode_biweave_audio(
+      std::span<const float> pcm_16khz_f32,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      double& out_encode_ms,
+      std::string& err,
+      std::string_view scope_id = {}) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!biweave_bank_.has_hearing_primary()) {
+      err = "NemoChonkAqlEngine: Biweave audio model is not loaded";
+      out_num_tokens = 0;
+      out_encode_ms = 0.0;
+      return false;
+    }
+    const auto sha = gemma4::compute_pcm_f32_content_sha256(pcm_16khz_f32, gemma4::kAudioSampleRate);
+    const bool ok = biweave_bank_.encode_audio_chunk_cached(
+        pcm_16khz_f32, sha, scope_id, out_embeds_f32, out_num_tokens, err);
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return ok;
+  }
+
+  [[nodiscard]] bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>> chunks_16khz,
+      std::vector<float>& out_embeds_f32,
+      std::vector<int32_t>* out_chunk_tokens,
+      double& out_encode_ms,
+      std::string& err,
+      std::string_view scope_id = {}) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    out_embeds_f32.clear();
+    if (out_chunk_tokens != nullptr) out_chunk_tokens->clear();
+    if (!biweave_bank_.has_hearing_primary()) {
+      err = "NemoChonkAqlEngine: Biweave audio model is not loaded";
+      out_encode_ms = 0.0;
+      return false;
+    }
+    std::vector<float> chunk_emb;
+    for (const auto& pcm : chunks_16khz) {
+      int32_t nt = 0;
+      const auto sha = gemma4::compute_pcm_f32_content_sha256(pcm, gemma4::kAudioSampleRate);
+      if (!biweave_bank_.encode_audio_chunk_cached(pcm, sha, scope_id, chunk_emb, nt, err)) {
+        out_embeds_f32.clear();
+        if (out_chunk_tokens != nullptr) out_chunk_tokens->clear();
+        out_encode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        return false;
+      }
+      out_embeds_f32.insert(out_embeds_f32.end(), chunk_emb.begin(), chunk_emb.end());
+      if (out_chunk_tokens != nullptr) out_chunk_tokens->push_back(nt);
+    }
+    out_encode_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return true;
+  }
+
+  // Stage disjoint vision and/or audio embeddings to route through Nemochonk's existing
+  // `vis_scatter` / `slice_vision_scatter` path on the next `forward_trunk` call.
+  // Passing empty spans clears pending state (guaranteed 0.0-ULP no-op on stock text).
+  [[nodiscard]] bool set_pending_biweave_scatter(
+      std::span<const float> vis_embeds_f32,
+      std::span<const int32_t> vis_rows,
+      std::span<const float> aud_embeds_f32,
+      std::span<const int32_t> aud_rows,
+      std::string& err) {
+    const int32_t dim = (arch_.dim > 0) ? arch_.dim : 3072;
+    return biweave_embed_overrides_.stage(
+        vis_embeds_f32, vis_rows, aud_embeds_f32, aud_rows, dim, err);
+  }
+
+  void clear_pending_biweave_scatter() noexcept { biweave_embed_overrides_.clear(); }
+
   static void slice_vision_scatter(
       const VisionScatterView& vis,
       int32_t off,
@@ -1505,6 +1686,26 @@ class NemoChonkAqlEngine {
     if (out_all_h) {
       out_all_h->clear();
       out_all_h->reserve(static_cast<size_t>(M) * arch_.dim);
+    }
+
+    // Opt-in Biweave embed_overrides: strictly NO-OP when unconfigured / empty.
+    // Routes staged vision/audio embeddings directly through Nemochonk's existing
+    // `vis_scatter` / `slice_vision_scatter` scatter path across all backends (AQL/CUDA/Metal/Host).
+    std::vector<int32_t> bw_rows;
+    std::vector<float> bw_embeds;
+    VisionScatterView bw_view{};
+    biweave::BiweaveEmbedOverrides::ScopedClear bw_clear_guard{
+        (vis_scatter == nullptr && biweave_embed_overrides_.active()) ? &biweave_embed_overrides_
+                                                                      : nullptr};
+    if (vis_scatter == nullptr && biweave_embed_overrides_.active()) {
+      if (!biweave_embed_overrides_.validate_bounds(M, err)) {
+        return false;
+      }
+      biweave_embed_overrides_.materialize_contiguous(bw_rows, bw_embeds);
+      bw_view.host_embeds = bw_embeds.data();
+      bw_view.local_rows = bw_rows.data();
+      bw_view.n_rows = static_cast<int32_t>(bw_rows.size());
+      vis_scatter = &bw_view;
     }
 
     // Chunk large prefills to opts_.max_batch
@@ -21727,6 +21928,9 @@ class NemoChonkAqlEngine {
   mutable std::vector<int32_t> df_host_minp_ids_;
   mutable std::vector<float> df_host_minp_logits_;
   mutable std::vector<float> df_host_minp_full_;
+
+  biweave::BiweaveModalityBank biweave_bank_{};
+  biweave::BiweaveEmbedOverrides biweave_embed_overrides_{};
 };
 
 }  // namespace kps::keel
