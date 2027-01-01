@@ -90,11 +90,13 @@ if(TARGET annul_serve_vellum_http)
   annul_add_dory2_test(annul_dory2_wave2_roofline_test
     "serve/tests/dory2_wave2_roofline_test.cpp"
     annul_serve_vellum_http)
-endif()
-if(TARGET annul_serve_vellum_http)
   annul_add_dory2_test(annul_dory2_mm_server_test
     "serve/tests/dory2_mm_server_test.cpp"
     annul_serve_vellum_http)
+  if(ANNUL_BUILD_DORY2_TESTS AND TARGET annul_dory2_wave2_roofline_test AND TARGET annul_dory2_mm_server_test)
+    set_tests_properties(annul_dory2_wave2_roofline_test annul_dory2_mm_server_test
+      PROPERTIES RUN_SERIAL TRUE)
+  endif()
 endif()
 
 if(ANNUL_BUILD_DORY2_TESTS AND NOT TARGET annul_dory2_prefix_batch_test

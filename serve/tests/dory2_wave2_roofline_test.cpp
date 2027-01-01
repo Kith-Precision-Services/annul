@@ -379,6 +379,7 @@ struct Wave2SyntheticDory2Store {
   Wave2SyntheticDory2Store() {
     cfg.vocab_size = 512;
     cfg.hidden_size = 3072;
+    cfg.intermediate_size = 256;
     cfg.layer_types = default_dory2_layer_types();
 
     lm_head_tensor.shape = {cfg.vocab_size, cfg.hidden_size};
@@ -455,65 +456,73 @@ void test_full_52layer_cpu_spec_checkpoint_and_batch_argmax_parity() {
   opts.max_chunk = 8;
   opts.default_loops = 4;
 
-  Dory2CpuEngine eng_ref, eng_spec;
-  std::string err;
-  assert(eng_ref.load_with_loader(store.cfg, store.make_loader(), store.make_embed_fn(), opts, err));
-  assert(eng_spec.load_with_loader(store.cfg, store.make_loader(), store.make_embed_fn(), opts, err));
-
-  // Prefill 3 tokens at K=4 on both engines
+  // Run speculative and reference 52-layer CPU engines sequentially so peak RSS
+  // stays at one model (~8.5 GiB) instead of two (~17 GiB) on 16 GiB CI runners.
   const std::array<int32_t, 3> prompt = {65, 66, 67};
-  std::vector<float> ref_logits, spec_logits;
-  assert(eng_ref.forward_tokens(0, prompt, 4, &ref_logits, nullptr, err));
-  assert(eng_spec.forward_tokens(0, prompt, 4, &spec_logits, nullptr, err));
-  assert(lm_head_argmax(ref_logits) == lm_head_argmax(spec_logits));
-
-  const int32_t t0 = lm_head_argmax(ref_logits);
-
-  // Round 1 on eng_spec: save spec checkpoint at pos=3, draft 3 tokens at K=1 (caching L0..L13 h_in!),
-  // rewind via spec_rewind_to_checkpoint (preserving L0..L13 h_in!), then verify [t0, d0, d1, d2] at K=4!
-  assert(eng_spec.spec_save_checkpoint(0, /*draft_loops=*/1, err));
-  int32_t d0 = 0, d1 = 0, d2 = 0;
-  assert(eng_spec.decode_token_argmax(0, t0, 1, d0, err));
-  assert(eng_spec.decode_token_argmax(0, d0, 1, d1, err));
-  assert(eng_spec.decode_token_argmax(0, d1, 1, d2, err));
-  assert(eng_spec.spec_rewind_to_checkpoint(0, err, /*full_loop_restore=*/false));
-  assert(eng_spec.slot_pos(0) == 3);
-
-  // Deliberately mutate d1 to force a partial mismatch at position 2 of verify_toks!
-  const int32_t forced_bad = (d1 == 100) ? 101 : 100;
-  const std::array<int32_t, 4> verify_toks = {t0, d0, forced_bad, d2};
+  int32_t t0 = 0, d0 = 0, d1 = 0, d2 = 0;
+  std::array<int32_t, 4> verify_toks{};
   std::vector<int32_t> spec_argmax_ids;
-  assert(eng_spec.forward_tokens_argmax_batch(0, verify_toks, 4, spec_argmax_ids, err));
-  assert(spec_argmax_ids.size() == 4u);
-
-  // Compare against clean non-speculative K=4 forward on eng_ref!
-  std::vector<std::vector<float>> ref_verify_logits;
-  assert(eng_ref.forward_tokens(0, verify_toks, 4, nullptr, &ref_verify_logits, err));
-  assert(ref_verify_logits.size() == 4u);
-  for (size_t i = 0; i < 4u; ++i) {
-    const int32_t ref_tok = lm_head_argmax(ref_verify_logits[i]);
-    assert(spec_argmax_ids[i] == ref_tok);
-  }
-
-  // Test partial-accept rollback + subsequent commit reusing cached prefix [t0, d0]!
-  assert(eng_spec.spec_rewind_to_checkpoint(0, err, /*full_loop_restore=*/true));
-  assert(eng_spec.slot_pos(0) == 3);
-  const std::array<int32_t, 2> accepted_prefix = {t0, d0};
   std::vector<float> spec_after_commit;
-  assert(eng_spec.forward_tokens(0, accepted_prefix, 4, &spec_after_commit, nullptr, err));
+  std::string err;
 
-  // Re-run clean eng_ref from scratch on [prompt..., t0, d0] at K=4 -> MUST match to 0.0 ULP!
-  assert(eng_ref.reset_slot(0, err));
-  const std::array<int32_t, 5> full_seq = {65, 66, 67, t0, d0};
-  std::vector<float> ref_clean;
-  assert(eng_ref.forward_tokens(0, full_seq, 4, &ref_clean, nullptr, err));
-  float max_logit_diff = 0.0f;
-  for (size_t i = 0; i < ref_clean.size(); ++i) {
-    max_logit_diff = std::max(max_logit_diff, std::abs(ref_clean[i] - spec_after_commit[i]));
+  {
+    Dory2CpuEngine eng_spec;
+    assert(eng_spec.load_with_loader(store.cfg, store.make_loader(), store.make_embed_fn(), opts, err));
+    std::vector<float> spec_logits;
+    assert(eng_spec.forward_tokens(0, prompt, 4, &spec_logits, nullptr, err));
+    t0 = lm_head_argmax(spec_logits);
+
+    // Round 1 on eng_spec: save spec checkpoint at pos=3, draft 3 tokens at K=1 (caching L0..L13 h_in!),
+    // rewind via spec_rewind_to_checkpoint (preserving L0..L13 h_in!), then verify [t0, d0, d1, d2] at K=4!
+    assert(eng_spec.spec_save_checkpoint(0, /*draft_loops=*/1, err));
+    assert(eng_spec.decode_token_argmax(0, t0, 1, d0, err));
+    assert(eng_spec.decode_token_argmax(0, d0, 1, d1, err));
+    assert(eng_spec.decode_token_argmax(0, d1, 1, d2, err));
+    assert(eng_spec.spec_rewind_to_checkpoint(0, err, /*full_loop_restore=*/false));
+    assert(eng_spec.slot_pos(0) == 3);
+
+    // Deliberately mutate d1 to force a partial mismatch at position 2 of verify_toks!
+    const int32_t forced_bad = (d1 == 100) ? 101 : 100;
+    verify_toks = {t0, d0, forced_bad, d2};
+    assert(eng_spec.forward_tokens_argmax_batch(0, verify_toks, 4, spec_argmax_ids, err));
+    assert(spec_argmax_ids.size() == 4u);
+
+    // Test partial-accept rollback + subsequent commit reusing cached prefix [t0, d0]!
+    assert(eng_spec.spec_rewind_to_checkpoint(0, err, /*full_loop_restore=*/true));
+    assert(eng_spec.slot_pos(0) == 3);
+    const std::array<int32_t, 2> accepted_prefix = {t0, d0};
+    assert(eng_spec.forward_tokens(0, accepted_prefix, 4, &spec_after_commit, nullptr, err));
   }
-  assert(max_logit_diff == 0.0f);
-  std::printf("[PASS] test_full_52layer_cpu_spec_checkpoint_and_batch_argmax_parity (max_diff=%.8f)\n",
-              static_cast<double>(max_logit_diff));
+
+  {
+    Dory2CpuEngine eng_ref;
+    assert(eng_ref.load_with_loader(store.cfg, store.make_loader(), store.make_embed_fn(), opts, err));
+    std::vector<float> ref_logits;
+    assert(eng_ref.forward_tokens(0, prompt, 4, &ref_logits, nullptr, err));
+    assert(lm_head_argmax(ref_logits) == t0);
+
+    // Compare against clean non-speculative K=4 forward on eng_ref!
+    std::vector<std::vector<float>> ref_verify_logits;
+    assert(eng_ref.forward_tokens(0, verify_toks, 4, nullptr, &ref_verify_logits, err));
+    assert(ref_verify_logits.size() == 4u);
+    for (size_t i = 0; i < 4u; ++i) {
+      const int32_t ref_tok = lm_head_argmax(ref_verify_logits[i]);
+      assert(spec_argmax_ids[i] == ref_tok);
+    }
+
+    // Re-run clean eng_ref from scratch on [prompt..., t0, d0] at K=4 -> MUST match to 0.0 ULP!
+    assert(eng_ref.reset_slot(0, err));
+    const std::array<int32_t, 5> full_seq = {65, 66, 67, t0, d0};
+    std::vector<float> ref_clean;
+    assert(eng_ref.forward_tokens(0, full_seq, 4, &ref_clean, nullptr, err));
+    float max_logit_diff = 0.0f;
+    for (size_t i = 0; i < ref_clean.size(); ++i) {
+      max_logit_diff = std::max(max_logit_diff, std::abs(ref_clean[i] - spec_after_commit[i]));
+    }
+    assert(max_logit_diff == 0.0f);
+    std::printf("[PASS] test_full_52layer_cpu_spec_checkpoint_and_batch_argmax_parity (max_diff=%.8f)\n",
+                static_cast<double>(max_logit_diff));
+  }
 }
 
 // 4. Deterministic Instrumented Engine for Fast Server Self-Spec + GlobalSamPool Isolation Tests

@@ -11,9 +11,11 @@
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/serve/http_edge.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <ostream>
 #include <span>
 #include <sstream>
@@ -29,6 +31,7 @@ struct BiweaveHouseCliOptions {
   std::string audio_trunk_path;
   std::string audio_proj_path;
   std::string ast_model_dir;
+  bool disable_ast_auto_discover{false};
   std::string tts_url;
   kps::keel::biweave_tts::BiweaveTtsBackend tts_backend{
       kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz};
@@ -107,6 +110,12 @@ inline void print_biweave_cli_usage(
   }
   if (arg == "--ast-model") {
     opts.ast_model_dir = std::string(need_val(arg));
+    opts.disable_ast_auto_discover = false;
+    return true;
+  }
+  if (arg == "--no-ast-model") {
+    opts.ast_model_dir.clear();
+    opts.disable_ast_auto_discover = true;
     return true;
   }
   if (arg == "--biweave-tts-url") {
@@ -146,6 +155,25 @@ inline void print_biweave_cli_usage(
   return false;
 }
 
+[[nodiscard]] inline std::string discover_sibling_ced_tiny(const std::string& audio_trunk_path) {
+  if (audio_trunk_path.empty()) return {};
+  std::error_code ec;
+  const std::filesystem::path aud_dir = std::filesystem::path(audio_trunk_path).parent_path();
+  const std::array<std::filesystem::path, 3> cands = {
+      aud_dir / "ced-tiny",
+      aud_dir.parent_path() / "ced-tiny",
+      aud_dir.parent_path().parent_path() / "ced-tiny",
+  };
+  for (const auto& c : cands) {
+    if (!c.empty() &&
+        std::filesystem::is_regular_file(c / "config.json", ec) && !ec &&
+        std::filesystem::is_regular_file(c / "model.safetensors", ec) && !ec) {
+      return c.string();
+    }
+  }
+  return {};
+}
+
 [[nodiscard]] inline bool validate_biweave_cli_options(
     const BiweaveHouseCliOptions& opts,
     std::string& err) {
@@ -162,6 +190,18 @@ inline void print_biweave_cli_usage(
     if (!kps::keel::biweave_tts::parse_and_validate_loopback_tts_url(opts.tts_url, parsed, err)) {
       return false;
     }
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool validate_biweave_cli_options(
+    BiweaveHouseCliOptions& opts,
+    std::string& err) {
+  if (!validate_biweave_cli_options(static_cast<const BiweaveHouseCliOptions&>(opts), err)) {
+    return false;
+  }
+  if (opts.has_audio_paths() && opts.ast_model_dir.empty() && !opts.disable_ast_auto_discover) {
+    opts.ast_model_dir = discover_sibling_ced_tiny(opts.audio_trunk_path);
   }
   return true;
 }

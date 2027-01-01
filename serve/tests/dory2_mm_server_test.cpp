@@ -258,6 +258,7 @@ struct SyntheticDory2Store {
   SyntheticDory2Store() {
     cfg.vocab_size = 512;
     cfg.hidden_size = 3072;
+    cfg.intermediate_size = 256;
     cfg.layer_types = default_dory2_layer_types();
 
     lm_head_tensor.shape = {cfg.vocab_size, cfg.hidden_size};
@@ -1270,6 +1271,11 @@ void test_fail_closed_errors_auth_oversize_503_and_499(TestServerFixture& fx) {
     assert(rok.status == 200);
   }
 
+  std::printf("[PASS] test_fail_closed_errors_499_and_malformed\n");
+  std::fflush(stdout);
+}
+
+void test_fail_closed_auth_oversize_503_dedicated_fixture() {
   // 3. 403 scope auth enforcement + 413 oversized payload + 503 capacity admission on dedicated fixture
   {
     Dory2MmServerConfig acfg = default_test_cfg();
@@ -1911,9 +1917,22 @@ void test_dory_json_prompt_format_single_and_multiturn() {
 }
 
 void test_self_speculative_decode_bit_identical_and_telemetry() {
-  auto cfg_base = default_test_cfg();
-  cfg_base.self_spec = false;
-  TestServerFixture fx_base(cfg_base);
+  const std::string req_novel =
+      R"({"prompt":"hello world test prompt","max_tokens":20,"temperature":0.0,"loops":4,"cache_prompt":false})";
+  const std::string req_chat =
+      R"({"messages":[{"role":"user","content":"alpha beta gamma alpha beta gamma alpha beta gamma"}],"max_tokens":24,"temperature":0.0,"loops":4,"cache_prompt":false})";
+
+  // Run base and self-spec servers sequentially so peak RSS stays at one 52-layer
+  // synthetic CPU model (~8.5 GiB) instead of two (~17 GiB) on 16 GiB CI runners.
+  HttpResp rb1, rb2, rs1, rs2;
+  {
+    auto cfg_base = default_test_cfg();
+    cfg_base.self_spec = false;
+    TestServerFixture fx_base(cfg_base);
+    rb1 = http_post(fx_base.port, "/v1/completions", req_novel);
+    rb2 = http_post(fx_base.port, "/v1/chat/completions", req_chat);
+    assert(rb1.status == 200 && rb2.status == 200);
+  }
 
   auto cfg_spec = default_test_cfg();
   cfg_spec.self_spec = true;
@@ -1937,10 +1956,7 @@ void test_self_speculative_decode_bit_identical_and_telemetry() {
   assert(jh0.get_i64("self_spec_sam_hits") == 0);
 
   // 2. Bit-identical greedy output on novel completion prompt (K=4, max_tokens=20).
-  const std::string req_novel =
-      R"({"prompt":"hello world test prompt","max_tokens":20,"temperature":0.0,"loops":4,"cache_prompt":false})";
-  const auto rb1 = http_post(fx_base.port, "/v1/completions", req_novel);
-  const auto rs1 = http_post(fx_spec.port, "/v1/completions", req_novel);
+  rs1 = http_post(fx_spec.port, "/v1/completions", req_novel);
   assert(rb1.status == 200 && rs1.status == 200);
   JsonValue jb1, js1;
   assert(parse_json(rb1.body, jb1, err) && parse_json(rs1.body, js1, err));
@@ -1956,10 +1972,7 @@ void test_self_speculative_decode_bit_identical_and_telemetry() {
          (*js1.get("choices")->as_array())[0].get_str("text"));
 
   // 3. Bit-identical greedy output on chat completions with repeated pattern (exercises SAM + ELR).
-  const std::string req_chat =
-      R"({"messages":[{"role":"user","content":"alpha beta gamma alpha beta gamma alpha beta gamma"}],"max_tokens":24,"temperature":0.0,"loops":4,"cache_prompt":false})";
-  const auto rb2 = http_post(fx_base.port, "/v1/chat/completions", req_chat);
-  const auto rs2 = http_post(fx_spec.port, "/v1/chat/completions", req_chat);
+  rs2 = http_post(fx_spec.port, "/v1/chat/completions", req_chat);
   assert(rb2.status == 200 && rs2.status == 200);
   JsonValue jb2, js2;
   assert(parse_json(rb2.body, jb2, err) && parse_json(rs2.body, js2, err));
@@ -2001,26 +2014,23 @@ void test_self_speculative_decode_bit_identical_and_telemetry() {
 void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
   std::string err;
 
-  // Ultra-compact prompts (>= 20 byte-tokens on synthetic vocab, <2s on CPU F32 engine).
+  // Ultra-compact prompts (>= 20 byte-tokens on synthetic vocab, fast on CPU F32 engine).
   const std::string long_sys = "Classify ops by rubric.";
   const std::string long_state_1 = "Gateway 504 latency spike.";
   const std::string long_state_2 = "Staging job 9m slower ok.";
-  const std::string fewshot_ask =
-      "Pick.\n\n"
-      "Solved examples of this decision (the inputs below are not the input to decide):\n\n"
-      "Example 1.\nInput: DB down.\nAnswer: a\n\n"
-      "Example 2.\nInput: OK log.\nAnswer: b";
+  const std::string short_ask = "Pick.";
 
   auto make_decide_body = [&](const std::string& state, bool cache_prompt) {
     return "{\"state\":" + kps::serve::nano_mm::json_quote(state) +
+           ",\"loops\":1"
            ",\"cache_prompt\":" + (cache_prompt ? "true" : "false") +
            ",\"questions\":{\"triage\":{\"type\":\"choice\",\"ask\":" +
-           kps::serve::nano_mm::json_quote(fewshot_ask) +
+           kps::serve::nano_mm::json_quote(short_ask) +
            ",\"criteria\":{\"a\":\"Bad\",\"b\":\"Ok\"}}}}";
   };
 
   // (a) --host 0.0.0.0 WITHOUT --shared-prefix-cache:
-  //     - Intra-request /v1/decide Wave-A/Wave-B MUST get prefix_hits > 0 & cached_tokens > 0!
+  //     - Intra-request /v1/decide multi-perm passes MUST get prefix_hits > 0 & cached_tokens > 0!
   //     - After request exit, ephemeral scope is wiped (cached_snapshots == 0).
   //     - Separate unauthenticated /v1/dory/score and /v1/chat/completions MUST have 0 cross-caller hits!
   {
@@ -2030,9 +2040,7 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     cfg.eng.num_slots = 4;
     cfg.eng.max_ctx = 1024;
     cfg.eng.default_loops = 1;
-    cfg.contender_tournament = true;
-    cfg.wide_fanout_cyclic = true;
-    cfg.contender_u_gate = 0.0;  // Force Wave-A/Wave-B escalation inside /v1/decide!
+    cfg.choice_perms = 2;  // 2 passes per /v1/decide: exercises intra-request prefix cache reuse cleanly!
     TestServerFixture fx(cfg);
 
     const auto rh0 = http_get(fx.port, "/health");
@@ -2111,9 +2119,7 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     cfg.eng.num_slots = 4;
     cfg.eng.max_ctx = 1024;
     cfg.eng.default_loops = 1;
-    cfg.contender_tournament = true;
-    cfg.wide_fanout_cyclic = true;
-    cfg.contender_u_gate = 0.0;
+    cfg.choice_perms = 2;
     TestServerFixture fx(cfg);
 
     const auto rh0 = http_get(fx.port, "/health");
@@ -2192,13 +2198,16 @@ int main(int argc, char** argv) {
   test_dory_json_prompt_format_single_and_multiturn();
   test_self_speculative_decode_bit_identical_and_telemetry();
   test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
-  TestServerFixture fx(default_test_cfg());
-  test_discovery_tokenize_and_reclaim(fx);
-  test_fail_closed_errors_auth_oversize_503_and_499(fx);
-  test_dory_snapshot_rewind_score_and_generate(fx);
-  test_batch_b_regressions(fx);
-  test_chat_completions_sse_and_multimodal(fx);
-  test_decide_advise_systemone_decisions(fx);
+  {
+    TestServerFixture fx(default_test_cfg());
+    test_discovery_tokenize_and_reclaim(fx);
+    test_fail_closed_errors_auth_oversize_503_and_499(fx);
+    test_dory_snapshot_rewind_score_and_generate(fx);
+    test_batch_b_regressions(fx);
+    test_chat_completions_sse_and_multimodal(fx);
+    test_decide_advise_systemone_decisions(fx);
+  }
+  test_fail_closed_auth_oversize_503_dedicated_fixture();
   test_v3_zero_token_dials_ridge_l37_and_substrates();
   std::cout << "annul_dory2_mm_server_test: PASS\n";
   return 0;

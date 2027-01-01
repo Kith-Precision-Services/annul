@@ -636,6 +636,7 @@ struct HearthServerConfig {
   std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
   kps::keel::biweave::BiweaveHealthStatus biweave{};
   const kps::keel::biweave_tts::BiweaveTtsSidecarClient* biweave_tts_client{nullptr};
+  const kps::keel::biweave::BiweaveModalityBank* biweave_modality_bank{nullptr};
   int32_t biweave_vision_max_tokens{1024};
   bool grounded_vision_facts{false};
   bool grounded_audio_facts{false};
@@ -824,6 +825,7 @@ class HearthServer {
       bw_opts.vision_max_tokens = cfg_.biweave_vision_max_tokens;
       bw_opts.grounded_vision_facts = cfg_.grounded_vision_facts;
       bw_opts.grounded_audio_facts = cfg_.grounded_audio_facts;
+      bw_opts.modality_bank = cfg_.biweave_modality_bank;
       std::string bw_err;
       if (!parse_hearth_biweave_media(http_req.body_view(), bw_opts, bw_payload, bw_err)) {
         return error_result(400, bw_err, "invalid_request_error");

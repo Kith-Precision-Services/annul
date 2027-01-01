@@ -1964,12 +1964,13 @@ class Dory2CpuEngine {
       if (!gdp_step_single_token(g, gst, in, gdp_out, err)) return false;
       mixer_out = gemv_exact(lw.gdp.out_proj, gdp_out, 3072, g.num_value_heads * g.value_dim);
     } else if (lw.kind == PreboundLayerKind::Mlp) {
-      auto up = gemv_exact(lw.up_proj, xn, 12288, 3072);
+      const int32_t inter = cfg_.intermediate_size;
+      auto up = gemv_exact(lw.up_proj, xn, inter, 3072);
       for (float& val : up) {
         const float r = val > 0.0f ? val : 0.0f;
         val = r * r;
       }
-      mixer_out = gemv_exact(lw.down_proj, up, 3072, 12288);
+      mixer_out = gemv_exact(lw.down_proj, up, 3072, inter);
     } else {
       auto& ac = attn_caches[layer_idx];
       constexpr int32_t kQHeads = 24;

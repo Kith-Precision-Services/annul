@@ -281,6 +281,8 @@ bool parse_tokens_csv(std::string_view s, std::vector<int32_t>& out, std::string
 
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   err.clear();
+  bool user_set_grounded_vis = false;
+  bool user_set_grounded_aud = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     auto need_val = [&](std::string_view flag) -> std::string_view {
@@ -612,10 +614,18 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.bench = true;
     } else if (arg == "--serve") {
       opts.serve = true;
-    } else if (arg == "--grounded-vision-facts") {
+    } else if (arg == "--grounded-vision-facts" || arg == "--grounded-visual-facts") {
       opts.grounded_vision_facts = true;
+      user_set_grounded_vis = true;
+    } else if (arg == "--no-grounded-vision-facts" || arg == "--no-grounded-visual-facts") {
+      opts.grounded_vision_facts = false;
+      user_set_grounded_vis = true;
     } else if (arg == "--grounded-audio-facts") {
       opts.grounded_audio_facts = true;
+      user_set_grounded_aud = true;
+    } else if (arg == "--no-grounded-audio-facts") {
+      opts.grounded_audio_facts = false;
+      user_set_grounded_aud = true;
     } else if (arg == "--self-test") {
       opts.self_test = true;
     } else if (kps::serve::try_parse_biweave_cli_arg(
@@ -629,6 +639,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
   }
   opts.biweave.vision_max_tokens = opts.vision_max_tokens;
   if (!kps::serve::validate_biweave_cli_options(opts.biweave, err)) return false;
+  if (opts.biweave.has_vision_paths() && !user_set_grounded_vis) opts.grounded_vision_facts = true;
+  if (opts.biweave.has_audio_paths() && !user_set_grounded_aud) opts.grounded_audio_facts = true;
   if (!opts.kv_quant_set) {
     if (const char* kq = std::getenv("ANNUL_KV_QUANT"); kq && *kq) {
       if (!parse_kv_quant(kq, opts.kv_quant)) {
@@ -1226,7 +1238,8 @@ bool render_mistral5_request(
     bool biweave_audio_enabled = false,
     BiweaveMistralMediaPayload* out_biweave = nullptr,
     bool grounded_vision_facts = false,
-    bool grounded_audio_facts = false) {
+    bool grounded_audio_facts = false,
+    const kps::keel::biweave::BiweaveModalityBank* biweave_bank = nullptr) {
   namespace jw = kps::serve::native_json_wire;
   out_prompt.clear();
   out_sp = SamplingParams{};
@@ -1644,8 +1657,20 @@ bool render_mistral5_request(
               if (grounded_audio_facts) {
                 const auto sha = kps::keel::gemma4::compute_pcm_f32_content_sha256(
                     ch.mono_f32, kps::keel::gemma4::kAudioSampleRate);
+                kps::keel::ast::AstTagResult ast_res;
+                const kps::keel::ast::AstTagResult* ast_ptr = nullptr;
+                if (biweave_bank != nullptr && biweave_bank->has_ast_tagger()) {
+                  bool pure_speech_only = true;
+                  std::string ast_err;
+                  if (biweave_bank->tag_audio_pcm_cached(
+                          ch.mono_f32, kps::keel::gemma4::kAudioSampleRate, sha,
+                          ast_res, pure_speech_only, ast_err)) {
+                    ast_ptr = &ast_res;
+                  }
+                }
                 const auto afacts = kps::serve::tetractys::AcousticProsodyDeterminist::analyze(
-                    ch.mono_f32, wav.sample_rate, ch.num_audio_tokens, sha, nullptr);
+                    ch.mono_f32, static_cast<int32_t>(kps::keel::gemma4::kAudioSampleRate),
+                    ch.num_audio_tokens, sha, ast_ptr);
                 out.tmpl(sep).content(
                     kps::serve::tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
                         static_cast<uint32_t>(ci + 1u), total_ch, ch.start_ms, ch.end_ms, afacts) +
@@ -8299,7 +8324,7 @@ int main(int argc, char** argv) {
                                    engine.has_vision(), opts.vision_max_tokens, &images,
                                    engine.has_biweave_vision(), engine.has_biweave_audio(),
                                    &biweave_media, opts.grounded_vision_facts,
-                                   opts.grounded_audio_facts)) {
+                                   opts.grounded_audio_facts, &engine.modality_bank())) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
         return res;
