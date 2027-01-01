@@ -788,6 +788,25 @@ void test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta() {
     assert(led.applied);
     assert((led.predicates_true + led.predicates_false) == 3u);
   }
+
+  // 7. v2.8.2 Natural Human-Prose Before->After & Against-Before Deltas (#72471 / #72495, THM-48):
+  {
+    const std::string state =
+        "Canary has soaked for 75 minutes. Error rate is 0.46%, against 0.2% before, "
+        "and p99 moved from 420 ms to 447 ms.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"A", "Promote canary: soak >= 60 minutes, error rate increase <= 0.10 percentage points, and p99 latency increase <= 5%."},
+        {"B", "Extend soak: soak duration is below 60 minutes."},
+        {"C", "Hold rollout: error rate increase <= 0.10 percentage points, but p99 latency increase is between 5% and 10%."},
+        {"D", "Rollback latency: p99 latency increase exceeds 10%, while error rate remains within 0.25 percentage points."},
+        {"E", "Rollback error spike: error rate increase exceeds 0.25 percentage points."},
+    };
+    const auto led = build_zero_token_factual_ledger(state, "Which rollout action should be taken?", opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("error_rate_delta_pp (0.26 pp) > 0.25 pp: TRUE") != std::string::npos);
+    assert(led.rendered_appendix.find("5% <= p99_pct_change (6.4286%) <= 10%: TRUE [interval]") != std::string::npos);
+    assert(led.rendered_appendix.find("<= 0.25%:") == std::string::npos);
+  }
   std::printf("[PASS] test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta\n");
 }
 
