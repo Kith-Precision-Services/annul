@@ -105,6 +105,7 @@ struct BiweaveGpuOptions {
   int device_ordinal = 0;
   std::string module_path;     // .cubin / .hsaco / .zebin / Metal shader_dir override
   std::string ze_pci_bdf;      // optional Intel Xe2 PCI BDF
+  void* external_aql_runtime = nullptr;  // optional non-owning catalyst::KfdRuntime* shared with LLM engine
   bool require_gpu = true;     // fail closed if GPU init fails (never silently drop to CPU)
   bool projector_bf16 = false; // store projector fc1/fc2 weights as BF16 (biases & gamma stay F32)
 };
@@ -179,10 +180,15 @@ class DiscreteGpuDriver {
 
   void shutdown() noexcept {
 #if defined(ANNUL_HAS_CATALYST_AQL)
-    if (backend_ == BiweaveGpuBackend::Aql && aql_rt_.is_initialized()) {
-      aql_rt_.free_buffer(aql_kernarg_);
-      aql_rt_.free_buffer(aql_mod_.code_bo);
+    if (backend_ == BiweaveGpuBackend::Aql && aql_rt_ptr_ != nullptr && aql_rt_ptr_->is_initialized()) {
+      aql_rt_ptr_->free_buffer(aql_kernarg_);
+      aql_rt_ptr_->unload_hsaco(aql_mod_);
+      if (owns_aql_rt_) {
+        owned_aql_rt_.shutdown();
+      }
     }
+    aql_rt_ptr_ = nullptr;
+    owns_aql_rt_ = false;
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE)
     if (backend_ == BiweaveGpuBackend::Ze && ze_rt_.initialized()) {
@@ -222,9 +228,32 @@ class DiscreteGpuDriver {
         err = "BiweaveGpuDriver(aql): missing .hsaco path (pass --vit-hsaco or ANNUL_BIWEAVE_HSACO)";
         return false;
       }
-      if (!aql_rt_.init(err)) return false;
-      if (!aql_rt_.load_hsaco_file(mod_path, aql_mod_, err)) return false;
-      if (!aql_rt_.alloc_coherent_uma(4096u, 4096u, aql_kernarg_, err)) return false;
+      if (opts.external_aql_runtime != nullptr) {
+        aql_rt_ptr_ = static_cast<catalyst::KfdRuntime*>(opts.external_aql_runtime);
+        owns_aql_rt_ = false;
+        if (!aql_rt_ptr_->is_initialized()) {
+          err = "BiweaveGpuDriver(aql): external KfdRuntime is not initialized";
+          aql_rt_ptr_ = nullptr;
+          return false;
+        }
+      } else {
+        if (!owned_aql_rt_.init(err)) return false;
+        aql_rt_ptr_ = &owned_aql_rt_;
+        owns_aql_rt_ = true;
+      }
+      if (!aql_rt_ptr_->load_hsaco_file(mod_path, aql_mod_, err)) {
+        if (owns_aql_rt_) owned_aql_rt_.shutdown();
+        aql_rt_ptr_ = nullptr;
+        owns_aql_rt_ = false;
+        return false;
+      }
+      if (!aql_rt_ptr_->alloc_coherent_uma(4096u, 4096u, aql_kernarg_, err)) {
+        aql_rt_ptr_->unload_hsaco(aql_mod_);
+        if (owns_aql_rt_) owned_aql_rt_.shutdown();
+        aql_rt_ptr_ = nullptr;
+        owns_aql_rt_ = false;
+        return false;
+      }
       backend_ = BiweaveGpuBackend::Aql;
       dev_name_ = "Catalyst-AQL";
       ready_ = true;
@@ -274,7 +303,7 @@ class DiscreteGpuDriver {
 #endif
 #if defined(ANNUL_HAS_CATALYST_AQL)
     if (backend_ == BiweaveGpuBackend::Aql) {
-      if (!aql_rt_.alloc_coherent_uma(sz, 4096u, out.aql_buf, err)) return false;
+      if (!aql_rt_ptr_ || !aql_rt_ptr_->alloc_coherent_uma(sz, 4096u, out.aql_buf, err)) return false;
       out.va = out.aql_buf.va;
       out.host_mapped = out.aql_buf.cpu_ptr;
       out.size = sz;
@@ -299,7 +328,7 @@ class DiscreteGpuDriver {
     if (backend_ == BiweaveGpuBackend::Cuda) cuda_rt_.free_device(b.cuda_buf);
 #endif
 #if defined(ANNUL_HAS_CATALYST_AQL)
-    if (backend_ == BiweaveGpuBackend::Aql) aql_rt_.free_buffer(b.aql_buf);
+    if (backend_ == BiweaveGpuBackend::Aql && aql_rt_ptr_ != nullptr) aql_rt_ptr_->free_buffer(b.aql_buf);
 #endif
 #if defined(ANNUL_HAS_CATALYST_ZE)
     if (backend_ == BiweaveGpuBackend::Ze) ze_rt_.free_buffer(b.ze_buf);
@@ -434,7 +463,11 @@ class DiscreteGpuDriver {
         }
       };
       (push_aql(args), ...);
-      return aql_rt_.submit_single_dispatch(
+      if (!aql_rt_ptr_) {
+        err = "BiweaveGpuDriver(aql): KfdRuntime pointer is null";
+        return false;
+      }
+      return aql_rt_ptr_->submit_single_dispatch(
           aql_mod_, *k, aql_kernarg_.va, gx, gy, gz,
           static_cast<uint16_t>(bx), static_cast<uint16_t>(by), static_cast<uint16_t>(bz),
           true, err);
@@ -479,7 +512,9 @@ class DiscreteGpuDriver {
   catalyst_cuda::CudaModule cuda_mod_{};
 #endif
 #if defined(ANNUL_HAS_CATALYST_AQL)
-  catalyst::KfdRuntime aql_rt_{};
+  catalyst::KfdRuntime owned_aql_rt_{};
+  catalyst::KfdRuntime* aql_rt_ptr_ = nullptr;
+  bool owns_aql_rt_ = false;
   catalyst::HsacoModule aql_mod_{};
   catalyst::KfdBuffer aql_kernarg_{};
 #endif

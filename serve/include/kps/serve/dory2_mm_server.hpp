@@ -1146,6 +1146,18 @@ class Dory2MmServer {
       }
     }
     out += ",\"ast_audio_tagger_ready\":" + std::string(bw_ast ? "true" : "false");
+    if constexpr (HasBiweaveMultimodal<Engine>) {
+      if (bw_ast) {
+        const std::string ae_name = engine_.modality_bank().audio_event_model_name();
+        const std::string ae_sha = engine_.modality_bank().audio_event_model_sha256_prefix(16u);
+        if (!ae_name.empty()) {
+          out += ",\"audio_event_model_name\":" + nano_mm::json_quote(ae_name);
+        }
+        if (!ae_sha.empty()) {
+          out += ",\"audio_event_model_sha256_prefix\":" + nano_mm::json_quote(ae_sha);
+        }
+      }
+    }
     out += ",\"biweave_tts_ready\":" + std::string(bw_tts ? "true" : "false");
     out += ",\"biweave_voice_loop_ready\":" + std::string((bw_aud && bw_tts) ? "true" : "false");
     out += ",\"biweave_tts_backend\":" +

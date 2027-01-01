@@ -340,19 +340,28 @@ class Dory2CudaEngine {
   [[nodiscard]] bool load_ast_audio_tagger(const std::filesystem::path& model_dir, std::string& err) {
     return biweave_mm_.load_ast_audio_tagger(model_dir, err);
   }
+  [[nodiscard]] biweave_gpu::BiweaveGpuOptions make_biweave_gpu_opts() const {
+    biweave_gpu::BiweaveGpuOptions g{};
+    g.backend = biweave_gpu::BiweaveGpuBackend::Cuda;
+    g.device_ordinal = opts_.device_ordinal;
+    g.require_gpu = false;
+    return g;
+  }
   [[nodiscard]] bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       int32_t max_image_tokens,
       std::string& err) {
     return biweave_mm_.load_biweave_vision_model(
-        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err);
+        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err,
+        make_biweave_gpu_opts());
   }
   [[nodiscard]] bool load_biweave_audio_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       std::string& err) {
-    return biweave_mm_.load_biweave_audio_model(trunk_path, projector_path, cfg_.hidden_size, err);
+    return biweave_mm_.load_biweave_audio_model(
+        trunk_path, projector_path, cfg_.hidden_size, err, make_biweave_gpu_opts());
   }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
     return biweave_mm_.vision_host_weights_bytes();

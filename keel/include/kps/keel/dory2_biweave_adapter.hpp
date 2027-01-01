@@ -72,6 +72,8 @@ class Dory2BiweaveMultimodal {
   [[nodiscard]] const biweave::BiweaveModalityBank& modality_bank() const noexcept { return bank_; }
   [[nodiscard]] biweave::BiweaveModalityBank& modality_bank() noexcept { return bank_; }
 
+  void clear_modality_bank() noexcept { bank_.clear_pipelines(); }
+
   // Enforces Trap #4 fail-closed radial guard: requires LearnedGammaRmsNorm with
   // gamma_rms in [0.005f, 0.150f] (refuses WeightlessRmsNorm RMS=1.0 projectors).
   [[nodiscard]] bool load_biweave_vision_model(
@@ -79,12 +81,13 @@ class Dory2BiweaveMultimodal {
       const std::filesystem::path& projector_path,
       int32_t max_image_tokens,
       int32_t hidden_size,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = biweave::BiweaveModalityBank::default_auto_gpu_opts()) {
     auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
     if (hidden_size > 0) cfg.text_hidden_size = hidden_size;
     return bank_.load_vision_primary(
         trunk_path, projector_path, cfg, max_image_tokens,
-        /*enforce_dory2_gamma_guard=*/true, err);
+        /*enforce_dory2_gamma_guard=*/true, err, gpu_opts);
   }
 
   // Enforces Trap #4 fail-closed radial guard: requires LearnedGammaRmsNorm with
@@ -93,12 +96,13 @@ class Dory2BiweaveMultimodal {
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       int32_t hidden_size,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = biweave::BiweaveModalityBank::default_auto_gpu_opts()) {
     auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForDory2();
     if (hidden_size > 0) cfg.text_hidden_size = hidden_size;
     return bank_.load_hearing_primary(
         trunk_path, projector_path, cfg,
-        /*enforce_dory2_gamma_guard=*/true, err);
+        /*enforce_dory2_gamma_guard=*/true, err, gpu_opts);
   }
 
   [[nodiscard]] bool load_ast_audio_tagger(

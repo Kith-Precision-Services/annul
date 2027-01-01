@@ -337,6 +337,9 @@ class Dory2AqlEngine {
       rt_->free_buffer(d_snap_gdp_conv_stage_);
       rt_->free_buffer(kernarg_slab_);
 
+      // Release shared-KFD Biweave GPU buffers before tearing down the KFD runtime.
+      biweave_mm_.clear_modality_bank();
+
       rt_->unload_hsaco(mod_);
       rt_->shutdown();
     }
@@ -369,19 +372,33 @@ class Dory2AqlEngine {
   [[nodiscard]] bool load_ast_audio_tagger(const std::filesystem::path& model_dir, std::string& err) {
     return biweave_mm_.load_ast_audio_tagger(model_dir, err);
   }
+  [[nodiscard]] biweave_gpu::BiweaveGpuOptions make_biweave_gpu_opts() const {
+    biweave_gpu::BiweaveGpuOptions g{};
+    g.backend = biweave_gpu::BiweaveGpuBackend::Aql;
+    g.require_gpu = false;
+    g.external_aql_runtime = rt_.get();
+    if (const char* env_hsaco = std::getenv("ANNUL_BIWEAVE_HSACO"); env_hsaco && *env_hsaco) {
+      g.module_path = env_hsaco;
+    } else {
+      g.module_path = !opts_.hsaco_path.empty() ? opts_.hsaco_path : opts_.cubin_path;
+    }
+    return g;
+  }
   [[nodiscard]] bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       int32_t max_image_tokens,
       std::string& err) {
     return biweave_mm_.load_biweave_vision_model(
-        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err);
+        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err,
+        make_biweave_gpu_opts());
   }
   [[nodiscard]] bool load_biweave_audio_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       std::string& err) {
-    return biweave_mm_.load_biweave_audio_model(trunk_path, projector_path, cfg_.hidden_size, err);
+    return biweave_mm_.load_biweave_audio_model(
+        trunk_path, projector_path, cfg_.hidden_size, err, make_biweave_gpu_opts());
   }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
     return biweave_mm_.vision_host_weights_bytes();
@@ -5005,9 +5022,8 @@ class Dory2AqlEngine {
   MmapRegion embed_f32_mmap_;
   std::vector<float> embed_host_f32_;
   muse_exl3::MixAGgufTensor embed_gguf_tv_{};
-  Dory2BiweaveMultimodal biweave_mm_{};
-
   std::unique_ptr<catalyst::KfdRuntime> rt_;
+  Dory2BiweaveMultimodal biweave_mm_{};
   catalyst::HsacoModule mod_{};
   catalyst::KfdBuffer kernarg_slab_{};
   size_t kernarg_cursor_ = 0;

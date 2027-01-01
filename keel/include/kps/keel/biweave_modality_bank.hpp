@@ -422,6 +422,22 @@ class BiweaveModalityBank {
     init_default_slot_descriptors();
   }
 
+  static biweave_gpu::BiweaveGpuOptions default_auto_gpu_opts() noexcept {
+    biweave_gpu::BiweaveGpuOptions o{};
+    o.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+    o.require_gpu = false;
+    return o;
+  }
+
+  void clear_pipelines() noexcept {
+    vis_primary_ = {};
+    vis_specialist_ = {};
+    aud_primary_ = {};
+    slot_ref(ModalitySlotId::VisionPrimaryQwen4Vit).loaded = false;
+    slot_ref(ModalitySlotId::VisionSpecialistDocOcr).loaded = false;
+    slot_ref(ModalitySlotId::HearingPrimaryQwen3Aut).loaded = false;
+  }
+
   // ---- Primary Vision (vision.primary.qwen4_vit) ----
   [[nodiscard]] bool load_vision_primary(
       const std::filesystem::path& trunk_path,
@@ -429,9 +445,10 @@ class BiweaveModalityBank {
       const biweave_vision::BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
       std::optional<RadialGammaGuard> gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     biweave_vision::BiweaveVisionPipeline candidate;
-    if (!candidate.load(trunk_path, projector_path, cfg, max_image_tokens, err)) {
+    if (!candidate.load(trunk_path, projector_path, cfg, max_image_tokens, err, gpu_opts)) {
       return false;
     }
     float g_rms = 0.0f;
@@ -459,12 +476,13 @@ class BiweaveModalityBank {
       const biweave_vision::BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
       bool enforce_dory2_gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     return load_vision_primary(
         trunk_path, projector_path, cfg, max_image_tokens,
         enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
                                   : std::nullopt,
-        err);
+        err, gpu_opts);
   }
 
   // ---- Optional Vision Specialist (vision.specialist.doc_ocr) ----
@@ -518,9 +536,10 @@ class BiweaveModalityBank {
       const std::filesystem::path& projector_path,
       const biweave_audio::BiweaveQwen3AudioConfig& cfg,
       std::optional<RadialGammaGuard> gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     biweave_audio::BiweaveAudioPipeline candidate;
-    if (!candidate.load(trunk_path, projector_path, cfg, err)) {
+    if (!candidate.load(trunk_path, projector_path, cfg, err, gpu_opts)) {
       return false;
     }
     float g_rms = 0.0f;
@@ -547,12 +566,13 @@ class BiweaveModalityBank {
       const std::filesystem::path& projector_path,
       const biweave_audio::BiweaveQwen3AudioConfig& cfg,
       bool enforce_dory2_gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     return load_hearing_primary(
         trunk_path, projector_path, cfg,
         enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
                                   : std::nullopt,
-        err);
+        err, gpu_opts);
   }
 
   // ---- Hearing Specialist #2 (hearing.specialist.ast_events) ----
@@ -565,6 +585,10 @@ class BiweaveModalityBank {
     auto& d = slot_ref(ModalitySlotId::HearingSpecialistAstEvents);
     d.loaded = true;
     d.trunk_path = model_dir.string();
+    if (ast_tagger_.is_ced()) {
+      d.license = "Apache-2.0";
+      d.note = "CED 5.5M 527-class AudioSet (Apache-2.0), 5.0s windows + is_pure_speech_only gate";
+    }
     return true;
   }
 
@@ -593,6 +617,12 @@ class BiweaveModalityBank {
   }
   [[nodiscard]] const char* hearing_primary_backend_name() const noexcept {
     return aud_primary_.loaded() ? aud_primary_.active_backend_name() : "none";
+  }
+  [[nodiscard]] std::string audio_event_model_name() const {
+    return ast_tagger_.loaded() ? ast_tagger_.model_name() : std::string{};
+  }
+  [[nodiscard]] std::string audio_event_model_sha256_prefix(size_t n = 16u) const {
+    return ast_tagger_.loaded() ? ast_tagger_.weights_sha256_prefix(n) : std::string{};
   }
   [[nodiscard]] bool is_slot_loaded(ModalitySlotId id) const noexcept {
     return slots_[static_cast<size_t>(id)].loaded;
