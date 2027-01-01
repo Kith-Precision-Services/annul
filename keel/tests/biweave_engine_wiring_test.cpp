@@ -278,15 +278,18 @@ void test_engine_api_contracts() {
   std::cout << "[PASS] MuseGlimmerEngine & HearthAqlEngine Biweave vision+audio wiring contracts\n";
 }
 
-#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+#if (defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL) || \
+    (defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA)
 std::filesystem::path find_local_weight_file(const char* env_var, const char* rel_under_home) {
   if (const char* env_p = std::getenv(env_var); env_p && env_p[0]) {
     std::filesystem::path p(env_p);
     if (std::filesystem::is_regular_file(p)) return p;
   }
-  if (const char* home = std::getenv("HOME"); home && home[0]) {
-    std::filesystem::path p = std::filesystem::path(home) / rel_under_home;
-    if (std::filesystem::is_regular_file(p)) return p;
+  if (rel_under_home && rel_under_home[0]) {
+    if (const char* home = std::getenv("HOME"); home && home[0]) {
+      std::filesystem::path p = std::filesystem::path(home) / rel_under_home;
+      if (std::filesystem::is_regular_file(p)) return p;
+    }
   }
   return {};
 }
@@ -306,6 +309,28 @@ kps::keel::gemma4::ImageBuffer make_textured_rgb(uint32_t w, uint32_t h) {
   }
   return img;
 }
+
+double vec_cosine_and_max_abs(
+    const std::vector<float>& a,
+    const std::vector<float>& b,
+    double& out_max_abs) {
+  assert(a.size() == b.size() && !a.empty());
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  out_max_abs = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+    const double av = static_cast<double>(a[i]);
+    const double bv = static_cast<double>(b[i]);
+    dot += av * bv;
+    na += av * av;
+    nb += bv * bv;
+    out_max_abs = std::max(out_max_abs, std::fabs(av - bv));
+  }
+  return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+#endif
+
+#if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
 
 void test_metal_gpu_biweave_vision_parity_and_speed() {
   const auto trunk_path = find_local_weight_file(
@@ -387,6 +412,128 @@ void test_metal_gpu_biweave_vision_parity_and_speed() {
 }
 #endif
 
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+void test_cuda_gpu_biweave_vision_parity_and_speed() {
+  const auto trunk_path = find_local_weight_file(
+      "BIWEAVE_QWEN4_VISION_TRUNK_PATH",
+      "models/biweave/qwen4_vision_trunk.safetensors");
+  const auto proj_path = find_local_weight_file(
+      "BIWEAVE_MUSE_VISION_PROJ_PATH",
+      "models/biweave/biweave_muse_vision_proj_3900.safetensors");
+  const auto cubin_path = find_local_weight_file("BIWEAVE_MUSE_CUBIN_PATH", "");
+  if (trunk_path.empty() || proj_path.empty() || cubin_path.empty()) {
+    std::cout << "[SKIP] CUDA GPU Biweave Qwen4 ViT parity test (weights/cubin not present)\n";
+    return;
+  }
+
+  const auto cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+  const auto clip_144 = preprocess_biweave_image(make_textured_rgb(384, 384), cfg);
+  assert(clip_144.num_merged_tokens == 144);
+  const auto clip_384 = preprocess_biweave_image(make_textured_rgb(768, 512), cfg);
+  assert(clip_384.num_merged_tokens == 384);
+
+  std::vector<PreprocessedBiweaveClip> clips_144 = {clip_144};
+  std::vector<PreprocessedBiweaveClip> clips_384 = {clip_384};
+  std::vector<PreprocessedBiweaveClip> clips_empty;
+
+  // 1. Resident GPU mode (--vision-offload gpu)
+  kps::keel::MuseGlimmerEngine muse_gpu;
+  kps::keel::MuseInitOptions opts_gpu{};
+  opts_gpu.hsaco_path = cubin_path.string();
+  opts_gpu.vision_offload_host = false;
+  std::string err;
+  if (!muse_gpu.init(opts_gpu, err)) {
+    std::cerr << "Muse CUDA init failed: " << err << "\n";
+    assert(false);
+  }
+  if (!muse_gpu.load_biweave_vision_model(trunk_path, proj_path, 384, err)) {
+    std::cerr << "Muse load_biweave_vision_model (gpu) failed: " << err << "\n";
+    assert(false);
+  }
+  assert(muse_gpu.biweave_vis_gpu_ready());
+  assert(!muse_gpu.vision_offload_host());
+  assert(muse_gpu.vision_weights_bytes() > (500ull << 20));
+
+  // n_images == 0 must return empty cleanly without touching GPU.
+  std::vector<float> empty_emb;
+  double empty_ms = -1.0;
+  assert(muse_gpu.encode_biweave_clips(clips_empty, empty_emb, empty_ms, err));
+  assert(empty_emb.empty() && empty_ms == 0.0);
+
+  // CPU reference vs CUDA GPU parity on 384x384 (144 tokens).
+  std::vector<float> cpu_emb_144, gpu_emb_144;
+  double cpu_ms_144 = 0.0, gpu_ms_144_warm = 0.0, gpu_ms_144 = 0.0;
+  assert(muse_gpu.encode_biweave_clips_cpu(clips_144, cpu_emb_144, cpu_ms_144, err));
+  assert(muse_gpu.encode_biweave_clips(clips_144, gpu_emb_144, gpu_ms_144_warm, err));
+  assert(muse_gpu.encode_biweave_clips(clips_144, gpu_emb_144, gpu_ms_144, err));
+  assert(gpu_emb_144.size() == 144u * 6656u);
+
+  double max_abs_144 = 0.0;
+  const double cos_144 = vec_cosine_and_max_abs(cpu_emb_144, gpu_emb_144, max_abs_144);
+  const double rms_144 = row_rms(gpu_emb_144.data(), 6656);
+  std::cout << "[LIVE CUDA PARITY 144 tok] cos_sim=" << cos_144
+            << ", max_abs=" << max_abs_144 << ", row0_rms=" << rms_144
+            << ", cpu=" << cpu_ms_144 << " ms, cuda_gpu_resident=" << gpu_ms_144 << " ms\n"
+            << std::flush;
+  assert(cos_144 >= 0.9999);
+  assert(std::fabs(rms_144 - 1.0) < 1e-3);
+
+  // Warm speed benchmark at 384 tokens (768x512).
+  std::vector<float> gpu_emb_384;
+  double gpu_ms_384_warm = 0.0, gpu_ms_384 = 0.0;
+  assert(muse_gpu.encode_biweave_clips(clips_384, gpu_emb_384, gpu_ms_384_warm, err));
+  assert(muse_gpu.encode_biweave_clips(clips_384, gpu_emb_384, gpu_ms_384, err));
+  assert(gpu_emb_384.size() == 384u * 6656u && std::isfinite(gpu_emb_384[0]));
+  const double rms_384 = row_rms(gpu_emb_384.data(), 6656);
+  assert(std::fabs(rms_384 - 1.0) < 1e-3);
+  std::cout << "[LIVE CUDA SPEED 384 tok] cuda_gpu_resident=" << gpu_ms_384
+            << " ms, row0_rms=" << rms_384 << "\n"
+            << std::flush;
+  muse_gpu.shutdown();
+
+  // 2. Host-streamed GPU mode (--vision-offload host, 0 MiB idle VRAM).
+  kps::keel::MuseGlimmerEngine muse_host;
+  kps::keel::MuseInitOptions opts_host{};
+  opts_host.hsaco_path = cubin_path.string();
+  opts_host.vision_offload_host = true;
+  if (!muse_host.init(opts_host, err)) {
+    std::cerr << "Muse CUDA host-offload init failed: " << err << "\n";
+    assert(false);
+  }
+  if (!muse_host.load_biweave_vision_model(trunk_path, proj_path, 384, err)) {
+    std::cerr << "Muse load_biweave_vision_model (host) failed: " << err << "\n";
+    assert(false);
+  }
+  assert(muse_host.biweave_vis_gpu_ready());
+  assert(muse_host.vision_offload_host());
+  assert(muse_host.vision_weights_bytes() == 0u);
+  assert(muse_host.vision_host_weights_bytes() > (500ull << 20));
+
+  std::vector<float> host_emb_144, host_emb_384;
+  double host_ms_144_warm = 0.0, host_ms_144 = 0.0;
+  double host_ms_384_warm = 0.0, host_ms_384 = 0.0;
+  if (!muse_host.encode_biweave_clips(clips_144, host_emb_144, host_ms_144_warm, err)) {
+    std::cerr << "Muse host-stream encode 144 (warm) failed: " << err << "\n";
+    assert(false);
+  }
+  assert(muse_host.encode_biweave_clips(clips_144, host_emb_144, host_ms_144, err));
+  assert(muse_host.encode_biweave_clips(clips_384, host_emb_384, host_ms_384_warm, err));
+  assert(muse_host.encode_biweave_clips(clips_384, host_emb_384, host_ms_384, err));
+
+  double max_abs_stream_144 = 0.0, max_abs_stream_384 = 0.0;
+  const double cos_stream_144 = vec_cosine_and_max_abs(gpu_emb_144, host_emb_144, max_abs_stream_144);
+  const double cos_stream_384 = vec_cosine_and_max_abs(gpu_emb_384, host_emb_384, max_abs_stream_384);
+  std::cout << "[LIVE CUDA HOST-STREAM] 144 tok=" << host_ms_144
+            << " ms (cos_vs_resident=" << cos_stream_144 << ", max_abs=" << max_abs_stream_144
+            << ") | 384 tok=" << host_ms_384
+            << " ms (cos_vs_resident=" << cos_stream_384 << ", max_abs=" << max_abs_stream_384 << ")\n"
+            << std::flush;
+  assert(cos_stream_144 > 0.999999 && max_abs_stream_144 < 1e-4);
+  assert(cos_stream_384 > 0.999999 && max_abs_stream_384 < 1e-4);
+  muse_host.shutdown();
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -396,6 +543,9 @@ int main() {
   test_engine_api_contracts();
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
   test_metal_gpu_biweave_vision_parity_and_speed();
+#endif
+#if defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+  test_cuda_gpu_biweave_vision_parity_and_speed();
 #endif
   std::cout << "ALL BIWEAVE ENGINE WIRING TESTS PASSED\n";
   return 0;

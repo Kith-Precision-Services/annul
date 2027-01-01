@@ -28,6 +28,14 @@ __device__ __forceinline__ float vis_gelu_exact(float x) noexcept {
   return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
 }
 
+__device__ __forceinline__ float vis_gelu_tanh(float x) noexcept {
+  // PyTorch tanh-approximated GELU matching Qwen4 ViT ACT2FN["gelu_pytorch_tanh"].
+  if (x > 10.0f) return x;
+  if (x < -10.0f) return 0.0f;
+  const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  return 0.5f * x * (1.0f + tanhf(inner));
+}
+
 __device__ __forceinline__ float vis_wave_sum(float v) noexcept {
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
@@ -125,6 +133,29 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_vis_bf16_wmma64(
     }
     __syncthreads();
 
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int32_t ko = ks * 16;
+      kps::keel::gpu_compat::AmpereFragA a_frag[2];
+      kps::keel::gpu_compat::AmpereFragB b_frag[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        a_frag[i] = kps::keel::gpu_compat::ld_ampere_a_strided(&sA[0][0], 40, wm + i * 16, ko, lane);
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        b_frag[j] = kps::keel::gpu_compat::ld_ampere_b_strided(&sB[0][0], 40, wn + j * 16, ko, lane);
+      }
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(a_frag[i], b_frag[j], acc[i][j]);
+        }
+      }
+    }
+#else
     const int32_t l16 = lane & 15;
 #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
@@ -143,9 +174,37 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_vis_bf16_wmma64(
         }
       }
     }
+#endif
     __syncthreads();
   }
 
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int32_t out_m = tile_m + wm + i * 16 + kps::keel::gpu_compat::ampere_d_row_off(lane, k);
+        const int32_t out_n = tile_n + wn + j * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, k);
+        if (out_m < M && out_n < N) {
+          const float bv = bias_bf16 ? dev_bf16_to_f32(bias_bf16[out_n]) : 0.0f;
+          const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) + out_n;
+          float v = acc[i][j][k] + bv;
+          if (act_gelu == 1) v = vis_gelu_exact(v);
+          else if (act_gelu == 2) v = vis_gelu_tanh(v);
+          if (out_f32) {
+            const float res = add_residual ? (out_f32[idx] + v) : v;
+            out_f32[idx] = res;
+            if (out_bf16) out_bf16[idx] = dev_f32_to_bf16_rn(res);
+          } else if (out_bf16) {
+            out_bf16[idx] = dev_f32_to_bf16_rn(v);
+          }
+        }
+      }
+    }
+  }
+#else
   const int32_t l16 = lane & 15;
   const int32_t lhi = lane >> 4;
 #pragma unroll
@@ -161,7 +220,8 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_vis_bf16_wmma64(
         if (out_m < M) {
           const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) + out_n;
           float v = acc[i][j][k] + bv;
-          if (act_gelu) v = vis_gelu_exact(v);
+          if (act_gelu == 1) v = vis_gelu_exact(v);
+          else if (act_gelu == 2) v = vis_gelu_tanh(v);
           if (out_f32) {
             const float res = add_residual ? (out_f32[idx] + v) : v;
             out_f32[idx] = res;
@@ -173,6 +233,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_vis_bf16_wmma64(
       }
     }
   }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -359,10 +420,33 @@ extern "C" __global__ void __launch_bounds__(64) k_muse_vis_rope2d_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Bidirectional Multi-Segment Online-Softmax FlashAttention (FP32 exact).
-//    Supports head_dim <= 96 (hard-sized LDS for Muse ViT-G/14 head_dim=96).
-//    Grid: (ceil(max_seg_len / 4), n_heads, n_segs), Block: 128 (4 waves = 4 Q rows).
+// 5. Bidirectional Multi-Segment Online-Softmax FlashAttention.
+//    Supports head_dim <= 96 (covers Biweave Qwen4 ViT head_dim=72 and Muse ViT-G/14 head_dim=96).
+//    - CUDA (__CUDACC__): Native Ampere+ BF16 Tensor Core FlashAttention-2
+//      (Br=64, Bc=32, 4 warps x 16 Q-rows, zero-shuffle mma.sync.m16n8k16 for QK^T and PV,
+//      FP32 online softmax & O-accumulation). Grid: (ceil(max_seg_len / 64), n_heads, n_segs), Block: 128.
+//    - AMD HIP: FP32 online softmax (Br=4, Bc=32). Grid: (ceil(max_seg_len / 4), n_heads, n_segs), Block: 128.
 // ---------------------------------------------------------------------------
+#if defined(__CUDACC__)
+__device__ __forceinline__ uint32_t vis_pack_bf16x2(float a, float b) noexcept {
+  const uint32_t lo = static_cast<uint32_t>(dev_f32_to_bf16_rn(a));
+  const uint32_t hi = static_cast<uint32_t>(dev_f32_to_bf16_rn(b));
+  return lo | (hi << 16u);
+}
+
+__device__ __forceinline__ float vis_quad_max(float v) noexcept {
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+  return v;
+}
+
+__device__ __forceinline__ float vis_quad_sum(float v) noexcept {
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+  return v;
+}
+#endif
+
 extern "C" __global__ void __launch_bounds__(128) k_muse_vis_attn_f32(
     const float* __restrict__ q_f32,       // [S, H * hd]
     const float* __restrict__ k_f32,       // [S, H * hd]
@@ -380,14 +464,210 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_vis_attn_f32(
   const int32_t seg_start = cu_lens[seg];
   const int32_t seg_end = cu_lens[seg + 1];
   const int32_t seg_len = seg_end - seg_start;
-  const int32_t q_base_rel = static_cast<int32_t>(blockIdx.x) * 4;
-  if (q_base_rel >= seg_len) return;
-
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t wave = tid >> 5;
   const int32_t lane = tid & 31;
   const int32_t row_stride = H * head_dim;
   const int32_t h_off = h * head_dim;
+
+#if defined(__CUDACC__)
+  const int32_t q_block_base = static_cast<int32_t>(blockIdx.x) * 64;
+  if (q_block_base >= seg_len) return;
+
+  const int32_t q_warp_base = q_block_base + wave * 16;
+  const int32_t gid = lane >> 2;
+  const int32_t t4 = lane & 3;
+  const int32_t r_lo = q_warp_base + gid;
+  const int32_t r_hi = q_warp_base + gid + 8;
+  const int32_t n_hd16 = (head_dim + 15) >> 4;
+  const int32_t n_hd_pad = n_hd16 << 4;
+
+  // Load 16x(n_hd16*16) scaled Q tile directly into Ampere MMA A-fragments (zero SMEM).
+  kps::keel::gpu_compat::AmpereFragA q_frag[6];
+  f32_vec8_t o_acc[6];
+#pragma unroll
+  for (int c = 0; c < 6; ++c) {
+    o_acc[c] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (c < n_hd16) {
+      const int32_t d0 = c * 16 + (t4 << 1);
+      const int32_t d1 = d0 + 1;
+      const int32_t d2 = d0 + 8;
+      const int32_t d3 = d0 + 9;
+      const float* qp_lo = (r_lo < seg_len)
+                               ? (q_f32 + static_cast<size_t>(seg_start + r_lo) * row_stride + h_off)
+                               : nullptr;
+      const float* qp_hi = (r_hi < seg_len)
+                               ? (q_f32 + static_cast<size_t>(seg_start + r_hi) * row_stride + h_off)
+                               : nullptr;
+      auto ldq = [&](const float* p, int32_t d) noexcept -> float {
+        return (p && d < head_dim) ? (p[d] * scale) : 0.0f;
+      };
+      q_frag[c].r0 = vis_pack_bf16x2(ldq(qp_lo, d0), ldq(qp_lo, d1));
+      q_frag[c].r1 = vis_pack_bf16x2(ldq(qp_hi, d0), ldq(qp_hi, d1));
+      q_frag[c].r2 = vis_pack_bf16x2(ldq(qp_lo, d2), ldq(qp_lo, d3));
+      q_frag[c].r3 = vis_pack_bf16x2(ldq(qp_hi, d2), ldq(qp_hi, d3));
+    } else {
+      q_frag[c] = {0u, 0u, 0u, 0u};
+    }
+  }
+
+  float m_lo = -1e30f;
+  float l_lo = 0.0f;
+  float m_hi = -1e30f;
+  float l_hi = 0.0f;
+
+  // 14,336 B shared memory total (zero bank conflicts on both sK and transposed sVt).
+  __shared__ uint16_t sK[32][104];
+  __shared__ uint16_t sVt[96][40];
+
+  const int32_t c0_0 = (t4 << 1);
+  const int32_t c0_1 = c0_0 + 1;
+  const int32_t c0_4 = c0_0 + 8;
+  const int32_t c0_5 = c0_0 + 9;
+  const int32_t c1_0 = c0_0 + 16;
+  const int32_t c1_1 = c0_0 + 17;
+  const int32_t c1_4 = c0_0 + 24;
+  const int32_t c1_5 = c0_0 + 25;
+
+  for (int32_t k0 = 0; k0 < seg_len; k0 += 32) {
+    const int32_t k_cnt = min(32, seg_len - k0);
+    for (int32_t r = wave; r < 32; r += 4) {
+      const bool valid_r = (r < k_cnt);
+      const size_t goff = valid_r
+                              ? (static_cast<size_t>(seg_start + k0 + r) * row_stride + h_off)
+                              : 0u;
+      for (int32_t d = lane; d < n_hd_pad; d += 32) {
+        const uint16_t kv = (valid_r && d < head_dim) ? dev_f32_to_bf16_rn(k_f32[goff + d]) : 0u;
+        const uint16_t vv = (valid_r && d < head_dim) ? dev_f32_to_bf16_rn(v_f32[goff + d]) : 0u;
+        sK[r][d] = kv;
+        sVt[d][r] = vv;
+      }
+    }
+    __syncthreads();
+
+    if (q_warp_base < seg_len) {
+      f32_vec8_t s0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      f32_vec8_t s1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int c = 0; c < 6; ++c) {
+        if (c < n_hd16) {
+          const auto kb0 = kps::keel::gpu_compat::ld_ampere_b_strided(&sK[0][0], 104, 0, c * 16, lane);
+          const auto kb1 = kps::keel::gpu_compat::ld_ampere_b_strided(&sK[0][0], 104, 16, c * 16, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(q_frag[c], kb0, s0);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(q_frag[c], kb1, s1);
+        }
+      }
+
+      if (k_cnt < 32) {
+        if (c0_0 >= k_cnt) { s0.v[0] = -1e30f; s0.v[2] = -1e30f; }
+        if (c0_1 >= k_cnt) { s0.v[1] = -1e30f; s0.v[3] = -1e30f; }
+        if (c0_4 >= k_cnt) { s0.v[4] = -1e30f; s0.v[6] = -1e30f; }
+        if (c0_5 >= k_cnt) { s0.v[5] = -1e30f; s0.v[7] = -1e30f; }
+        if (c1_0 >= k_cnt) { s1.v[0] = -1e30f; s1.v[2] = -1e30f; }
+        if (c1_1 >= k_cnt) { s1.v[1] = -1e30f; s1.v[3] = -1e30f; }
+        if (c1_4 >= k_cnt) { s1.v[4] = -1e30f; s1.v[6] = -1e30f; }
+        if (c1_5 >= k_cnt) { s1.v[5] = -1e30f; s1.v[7] = -1e30f; }
+      }
+
+      float tmax_lo = fmaxf(fmaxf(fmaxf(s0.v[0], s0.v[1]), fmaxf(s0.v[4], s0.v[5])),
+                            fmaxf(fmaxf(s1.v[0], s1.v[1]), fmaxf(s1.v[4], s1.v[5])));
+      float tmax_hi = fmaxf(fmaxf(fmaxf(s0.v[2], s0.v[3]), fmaxf(s0.v[6], s0.v[7])),
+                            fmaxf(fmaxf(s1.v[2], s1.v[3]), fmaxf(s1.v[6], s1.v[7])));
+      tmax_lo = vis_quad_max(tmax_lo);
+      tmax_hi = vis_quad_max(tmax_hi);
+
+      const float m_new_lo = fmaxf(m_lo, tmax_lo);
+      const float m_new_hi = fmaxf(m_hi, tmax_hi);
+      const float alpha_lo = expf(m_lo - m_new_lo);
+      const float alpha_hi = expf(m_hi - m_new_hi);
+
+#pragma unroll
+      for (int c = 0; c < 6; ++c) {
+        if (c < n_hd16) {
+          o_acc[c].v[0] *= alpha_lo;
+          o_acc[c].v[1] *= alpha_lo;
+          o_acc[c].v[4] *= alpha_lo;
+          o_acc[c].v[5] *= alpha_lo;
+          o_acc[c].v[2] *= alpha_hi;
+          o_acc[c].v[3] *= alpha_hi;
+          o_acc[c].v[6] *= alpha_hi;
+          o_acc[c].v[7] *= alpha_hi;
+        }
+      }
+
+      const float p0_0 = (c0_0 < k_cnt) ? expf(s0.v[0] - m_new_lo) : 0.0f;
+      const float p0_1 = (c0_1 < k_cnt) ? expf(s0.v[1] - m_new_lo) : 0.0f;
+      const float p0_4 = (c0_4 < k_cnt) ? expf(s0.v[4] - m_new_lo) : 0.0f;
+      const float p0_5 = (c0_5 < k_cnt) ? expf(s0.v[5] - m_new_lo) : 0.0f;
+      const float p1_0 = (c1_0 < k_cnt) ? expf(s1.v[0] - m_new_lo) : 0.0f;
+      const float p1_1 = (c1_1 < k_cnt) ? expf(s1.v[1] - m_new_lo) : 0.0f;
+      const float p1_4 = (c1_4 < k_cnt) ? expf(s1.v[4] - m_new_lo) : 0.0f;
+      const float p1_5 = (c1_5 < k_cnt) ? expf(s1.v[5] - m_new_lo) : 0.0f;
+
+      const float p0_2 = (c0_0 < k_cnt) ? expf(s0.v[2] - m_new_hi) : 0.0f;
+      const float p0_3 = (c0_1 < k_cnt) ? expf(s0.v[3] - m_new_hi) : 0.0f;
+      const float p0_6 = (c0_4 < k_cnt) ? expf(s0.v[6] - m_new_hi) : 0.0f;
+      const float p0_7 = (c0_5 < k_cnt) ? expf(s0.v[7] - m_new_hi) : 0.0f;
+      const float p1_2 = (c1_0 < k_cnt) ? expf(s1.v[2] - m_new_hi) : 0.0f;
+      const float p1_3 = (c1_1 < k_cnt) ? expf(s1.v[3] - m_new_hi) : 0.0f;
+      const float p1_6 = (c1_4 < k_cnt) ? expf(s1.v[6] - m_new_hi) : 0.0f;
+      const float p1_7 = (c1_5 < k_cnt) ? expf(s1.v[7] - m_new_hi) : 0.0f;
+
+      const float psum_lo = vis_quad_sum((p0_0 + p0_1) + (p0_4 + p0_5) + (p1_0 + p1_1) + (p1_4 + p1_5));
+      const float psum_hi = vis_quad_sum((p0_2 + p0_3) + (p0_6 + p0_7) + (p1_2 + p1_3) + (p1_6 + p1_7));
+      l_lo = l_lo * alpha_lo + psum_lo;
+      l_hi = l_hi * alpha_hi + psum_hi;
+      m_lo = m_new_lo;
+      m_hi = m_new_hi;
+
+      const kps::keel::gpu_compat::AmpereFragA p_frag0 = {
+          vis_pack_bf16x2(p0_0, p0_1),
+          vis_pack_bf16x2(p0_2, p0_3),
+          vis_pack_bf16x2(p0_4, p0_5),
+          vis_pack_bf16x2(p0_6, p0_7),
+      };
+      const kps::keel::gpu_compat::AmpereFragA p_frag1 = {
+          vis_pack_bf16x2(p1_0, p1_1),
+          vis_pack_bf16x2(p1_2, p1_3),
+          vis_pack_bf16x2(p1_4, p1_5),
+          vis_pack_bf16x2(p1_6, p1_7),
+      };
+
+#pragma unroll
+      for (int c = 0; c < 6; ++c) {
+        if (c < n_hd16) {
+          const auto vb0 = kps::keel::gpu_compat::ld_ampere_b_strided(&sVt[0][0], 40, c * 16, 0, lane);
+          const auto vb1 = kps::keel::gpu_compat::ld_ampere_b_strided(&sVt[0][0], 40, c * 16, 16, lane);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(p_frag0, vb0, o_acc[c]);
+          kps::keel::gpu_compat::ampere_mma_16x16x16_acc<true>(p_frag1, vb1, o_acc[c]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (q_warp_base < seg_len) {
+    const float inv_l_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
+    const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < 6; ++c) {
+      if (c < n_hd16) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int32_t q_rel = q_warp_base + kps::keel::gpu_compat::ampere_d_row_off(lane, k);
+          const int32_t d = c * 16 + kps::keel::gpu_compat::ampere_d_col_off(lane, k);
+          if (q_rel < seg_len && d < head_dim) {
+            const float inv_l = ((k & 2) == 0) ? inv_l_lo : inv_l_hi;
+            out_bf16[static_cast<size_t>(seg_start + q_rel) * row_stride + h_off + d] =
+                dev_f32_to_bf16_rn(o_acc[c].v[k] * inv_l);
+          }
+        }
+      }
+    }
+  }
+#else
+  const int32_t q_base_rel = static_cast<int32_t>(blockIdx.x) * 4;
+  if (q_base_rel >= seg_len) return;
 
   const int32_t q_rel = q_base_rel + wave;
   const bool q_valid = (q_rel < seg_len);
@@ -461,6 +741,7 @@ extern "C" __global__ void __launch_bounds__(128) k_muse_vis_attn_f32(
       if (d < head_dim) op[d] = dev_f32_to_bf16_rn(o_acc[j] * inv_l);
     }
   }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +860,96 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_scatter_rows_f32(
   const float* sp = src_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
   float* dp = out_h_f32 + static_cast<size_t>(dst) * static_cast<size_t>(D);
   for (int32_t c = tid; c < D; c += 256) dp[c] = sp[c];
+}
+
+// ---------------------------------------------------------------------------
+// 9. Biweave Qwen4 ViT: In-place bilinear 4-corner pos_embed add (no ln_pre).
+//    Grid: (S, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_biweave_vis_pos_add_f32(
+    float* __restrict__ hidden_f32,          // [S, D]
+    const uint16_t* __restrict__ pos_table,  // [2304, D] BF16
+    const int32_t* __restrict__ pos_idx,     // [S * 4]
+    const float* __restrict__ pos_w,         // [S * 4]
+    int32_t S,
+    int32_t D) {
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  if (s >= S) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  float* hrow = hidden_f32 + static_cast<size_t>(s) * static_cast<size_t>(D);
+  const int32_t base4 = s * 4;
+  const uint16_t* p0 = pos_table + static_cast<size_t>(pos_idx[base4 + 0]) * static_cast<size_t>(D);
+  const uint16_t* p1 = pos_table + static_cast<size_t>(pos_idx[base4 + 1]) * static_cast<size_t>(D);
+  const uint16_t* p2 = pos_table + static_cast<size_t>(pos_idx[base4 + 2]) * static_cast<size_t>(D);
+  const uint16_t* p3 = pos_table + static_cast<size_t>(pos_idx[base4 + 3]) * static_cast<size_t>(D);
+  const float w0 = pos_w[base4 + 0];
+  const float w1 = pos_w[base4 + 1];
+  const float w2 = pos_w[base4 + 2];
+  const float w3 = pos_w[base4 + 3];
+  for (int32_t c = tid; c < D; c += 256) {
+    const float pe = w0 * dev_bf16_to_f32(p0[c]) + w1 * dev_bf16_to_f32(p1[c]) +
+                     w2 * dev_bf16_to_f32(p2[c]) + w3 * dev_bf16_to_f32(p3[c]);
+    hrow[c] += pe;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Biweave Qwen4 ViT: Pre-merge `merger.norm` (LayerNorm eps=1e-6) emitting
+//     contiguous subpatch-major BF16 `[S, D] == [N_merged, 4*D]` (patches are
+//     already ordered `(t, bh, bw, mh, mw)`). Uses centered two-pass variance.
+//     Grid: (S, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_biweave_vis_merge_norm_bf16(
+    const float* __restrict__ hidden_f32,   // [S, D]
+    const uint16_t* __restrict__ ln_w,      // [D] BF16
+    const uint16_t* __restrict__ ln_b,      // [D] BF16
+    uint16_t* __restrict__ out_merged_bf16, // [S, D] == [N_merged, 4 * D]
+    int32_t S,
+    int32_t D,
+    float eps) {
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  if (s >= S) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  const float* xrow = hidden_f32 + static_cast<size_t>(s) * static_cast<size_t>(D);
+  uint16_t* yrow = out_merged_bf16 + static_cast<size_t>(s) * static_cast<size_t>(D);
+
+  __shared__ float s_red[8];
+
+  float local_sum = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) local_sum += xrow[c];
+  local_sum = vis_wave_sum(local_sum);
+  if (lane == 0) s_red[wave] = local_sum;
+  __syncthreads();
+
+  if (wave == 0) {
+    const float total_sum = vis_wave_sum(lane < 8 ? s_red[lane] : 0.0f);
+    if (lane == 0) s_red[0] = total_sum / static_cast<float>(D);
+  }
+  __syncthreads();
+  const float mean = s_red[0];
+
+  float local_var = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float d = xrow[c] - mean;
+    local_var = fmaf(d, d, local_var);
+  }
+  local_var = vis_wave_sum(local_var);
+  if (lane == 0) s_red[wave] = local_var;
+  __syncthreads();
+
+  if (wave == 0) {
+    const float total_var = vis_wave_sum(lane < 8 ? s_red[lane] : 0.0f);
+    if (lane == 0) s_red[0] = rsqrtf(total_var / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+  const float inv_std = s_red[0];
+
+  for (int32_t c = tid; c < D; c += 256) {
+    const float xn = (xrow[c] - mean) * inv_std;
+    yrow[c] = dev_f32_to_bf16_rn(xn * dev_bf16_to_f32(ln_w[c]) + dev_bf16_to_f32(ln_b[c]));
+  }
 }
 
 }  // namespace kps::keel::muse_vision_kernels

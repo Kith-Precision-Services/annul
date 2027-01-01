@@ -63,6 +63,56 @@ struct BiweaveQwen4WeightsLayout {
   uint64_t merger_norm_w = 0;      // BF16 [1152]
   uint64_t merger_norm_b = 0;      // BF16 [1152]
   std::array<BiweaveQwen4LayerPtrs, 27> layers{};
+
+  // Contiguous slice spans for host-offloaded GPU streaming (0 MiB idle VRAM).
+  size_t pre_off = 0;
+  size_t pre_bytes = 0;
+  std::array<size_t, 27> layer_offs{};
+  std::array<size_t, 27> layer_bytes{};
+  size_t post_off = 0;
+  size_t post_bytes = 0;
+
+  [[nodiscard]] size_t stage_buffer_bytes() const noexcept {
+    size_t m = std::max(pre_bytes, post_bytes);
+    for (int32_t l = 0; l < cfg.num_layers && l < static_cast<int32_t>(layer_bytes.size()); ++l) {
+      m = std::max(m, layer_bytes[static_cast<size_t>(l)]);
+    }
+    return m;
+  }
+
+  [[nodiscard]] uint64_t rebase_pre(uint64_t va, uint64_t stage_va) const noexcept {
+    return stage_va + (va - slab_base_va - pre_off);
+  }
+
+  [[nodiscard]] uint64_t rebase_post(uint64_t va, uint64_t stage_va) const noexcept {
+    return stage_va + (va - slab_base_va - post_off);
+  }
+
+  [[nodiscard]] BiweaveQwen4LayerPtrs rebased_layer(int32_t l, uint64_t stage_va) const noexcept {
+    const auto& src = layers[static_cast<size_t>(l)];
+    const size_t loff = layer_offs[static_cast<size_t>(l)];
+    auto r = [&](uint64_t va) noexcept -> uint64_t {
+      return stage_va + (va - slab_base_va - loff);
+    };
+    BiweaveQwen4LayerPtrs dst{};
+    dst.norm1_w = r(src.norm1_w);
+    dst.norm1_b = r(src.norm1_b);
+    dst.q_w = r(src.q_w);
+    dst.q_b = r(src.q_b);
+    dst.k_w = r(src.k_w);
+    dst.k_b = r(src.k_b);
+    dst.v_w = r(src.v_w);
+    dst.v_b = r(src.v_b);
+    dst.proj_w = r(src.proj_w);
+    dst.proj_b = r(src.proj_b);
+    dst.norm2_w = r(src.norm2_w);
+    dst.norm2_b = r(src.norm2_b);
+    dst.fc1_w = r(src.fc1_w);
+    dst.fc1_b = r(src.fc1_b);
+    dst.fc2_w = r(src.fc2_w);
+    dst.fc2_b = r(src.fc2_b);
+    return dst;
+  }
 };
 
 struct BiweaveQwen4ScratchLayout {
@@ -291,6 +341,7 @@ template <typename AllocFn, typename H2dFn>
     return tv;
   };
 
+  out.pre_off = 0u;
   const auto* pe_w = req("patch_embed.proj.weight", &out.patch_embed_3d_w,
                          {D, cfg.in_channels, cfg.temporal_patch_size, P, P});
   if (!pe_w) return false;
@@ -303,8 +354,11 @@ template <typename AllocFn, typename H2dFn>
                                cfg.patch_size, cfg.patch_size, w_sum_f32.data());
   push_bytes(reinterpret_cast<const uint8_t*>(w_sum_f32.data()),
              w_sum_f32.size() * sizeof(float), &out.patch_embed_2d_f32);
+  total = align256(total);
+  out.pre_bytes = total - out.pre_off;
 
   for (int32_t l = 0; l < cfg.num_layers; ++l) {
+    out.layer_offs[static_cast<size_t>(l)] = total;
     auto& lp = out.layers[static_cast<size_t>(l)];
     const std::string pfx = "blocks." + std::to_string(l) + ".";
     if (!req(pfx + "norm1.weight", &lp.norm1_w, {D}) ||
@@ -332,15 +386,19 @@ template <typename AllocFn, typename H2dFn>
         !req(pfx + "mlp.linear_fc2.bias", &lp.fc2_b, {D})) {
       return false;
     }
+    total = align256(total);
+    out.layer_bytes[static_cast<size_t>(l)] = total - out.layer_offs[static_cast<size_t>(l)];
   }
 
   // Frozen trunk final norm (LayerNorm eps=1e-6 applied BEFORE 2x2 merge).
+  out.post_off = total;
   if (!req("merger.norm.weight", &out.merger_norm_w, {D}) ||
       !req("merger.norm.bias", &out.merger_norm_b, {D})) {
     return false;
   }
 
   total = align256(total);
+  out.post_bytes = total - out.post_off;
   uint64_t slab_va = 0;
   if (!alloc_slab(total, &slab_va, err)) return false;
   out.slab_base_va = slab_va;
