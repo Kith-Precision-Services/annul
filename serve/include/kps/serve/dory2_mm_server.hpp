@@ -53,6 +53,7 @@
 #include "kps/serve/dory2_contender_tournament.hpp"
 #include "kps/serve/dory2_voice_http.hpp"
 #include "kps/serve/dory2_zero_token_determinists.hpp"
+#include "kps/serve/dory2_unknown_trade_graph.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/nano_mm_server.hpp"
 #include "kps/serve/nano_substrates.hpp"
@@ -1678,7 +1679,8 @@ class Dory2MmServer {
         return error_result(400, "question '" + qid + "' has unknown type '" + qtype + "'",
                             "invalid_request_error");
       }
-      std::string ask = std::string(qv.get_str("instructions").value_or(qv.get_str("ask").value_or("")));
+      std::string ask = std::string(
+          qv.get_str("instructions").value_or(qv.get_str("ask").value_or(std::string_view{})));
       const auto* crit = qv.get("criteria");
       std::string crit_json;
       if (qtype == "choice") {
@@ -1706,13 +1708,23 @@ class Dory2MmServer {
             bool first_c = true;
             std::vector<std::pair<std::string, std::string>> crit_examples;
             for (const auto& [k, v] : *co) {
-              std::string desc, ex;
-              if (!nano_mm::NanoMmServer::sys1_crit_desc(v, desc, ex)) {
+              std::string desc, ex_joined;
+              if (!nano_mm::NanoMmServer::sys1_crit_desc(v, desc, ex_joined)) {
                 return error_result(400,
                                     "question '" + qid + "' has malformed criteria for '" + k + "'",
                                     "invalid_request_error");
               }
-              if (!ex.empty()) crit_examples.emplace_back(k, ex);
+              if (const auto* vo = v.as_object()) {
+                if (const auto eit = vo->find("examples");
+                    eit != vo->end() && eit->second.as_array() != nullptr) {
+                  for (const auto& ex_item : *eit->second.as_array()) {
+                    const std::string ex_s = nano_mm::json_value_to_str(ex_item);
+                    if (!ex_s.empty()) crit_examples.emplace_back(k, ex_s);
+                  }
+                }
+              } else if (!ex_joined.empty()) {
+                crit_examples.emplace_back(k, ex_joined);
+              }
               if (!first_c) crit_json.push_back(',');
               first_c = false;
               crit_json += nano_mm::json_quote(k) + ":" + nano_mm::json_quote(desc);
@@ -8092,6 +8104,7 @@ class Dory2MmServer {
         bool rev_avg_applied = false;
         bool fewshot_debias_applied = false;
         bool auto_ledger_applied = false;
+        bool unknown_trade_graph_applied = false;
         bool dory_json_preface_applied = false;
         bool choice_prior_debias_applied = false;
         bool wide_fanout_cyclic_applied = false;
@@ -8233,6 +8246,9 @@ class Dory2MmServer {
             (void)nano_mm::hoist_fewshot_examples_v3(eff_state, eff_ask);
           }
 
+          const std::string raw_state_for_tree = eff_state;
+          size_t auto_ledger_clauses = 0u;
+
           // Rank 2 + Rank 3: 100% label-free, domain-agnostic AutoClauseLedger +
           // Howard Hinnant civil-date spans + WorkedExampleDiff (strictly bitwise no-op
           // when disabled or when no quantitative/date/boolean/diff facts match).
@@ -8253,12 +8269,89 @@ class Dory2MmServer {
             lopts.include_worked_example_diff = req_w2.worked_example_diff;
             const auto ledger = dory2_det::build_zero_token_factual_ledger(
                 ledger_state, ledger_ask, pairs, ex_states, lopts);
+            auto_ledger_clauses = ledger.predicates_true + ledger.predicates_false;
             if (ledger.applied && !ledger.rendered_appendix.empty()) {
               eff_state.append(ledger.rendered_appendix);
               if (fs_split.found) {
                 fs_split.target_state.append(ledger.rendered_appendix);
               }
               auto_ledger_applied = true;
+            }
+          }
+
+          // First-Principles Sentence-Bound Unknown-Trade Decision Tree:
+          // Strictly gated to zero-shot non-JSON prose ordered rule lists with numeric rules
+          // not already fully certified by AutoClauseLedger (0 mutations on DecideBench v1/v2,
+          // JSON rollout payloads, and fully-certified k5-pairs!).
+          if (req_w2.auto_clause_ledger && fs_shots.empty() && !has_media &&
+              keys.size() >= 2u && !raw_state_for_tree.empty()) {
+            const std::string trimmed_raw = dory2_det::trim_ws(raw_state_for_tree);
+            if (!trimmed_raw.empty() && trimmed_raw.front() != '{') {
+              std::unordered_set<std::string> valid_key_set(keys.begin(), keys.end());
+              const auto parsed_utg = dory2_unknown_graph::parse_ordered_rules(eff_ask, valid_key_set);
+              size_t numeric_rule_count = 0u;
+              for (const auto& r : parsed_utg.rules) {
+                if (dory2_unknown_graph::parse_numeric_bound(r.first).has_value()) {
+                  ++numeric_rule_count;
+                }
+              }
+              if (!parsed_utg.empty() && numeric_rule_count >= 1u &&
+                  auto_ledger_clauses < numeric_rule_count) {
+                bool tree_err = false;
+                int tree_st = 200;
+                std::string tree_err_msg;
+                const std::vector<nano_mm::FewShotExample> empty_fs;
+                const auto eval_cb = [&](std::string_view sub_state,
+                                         std::string_view sub_ask,
+                                         const dory2_unknown_graph::Options& sub_opts)
+                    -> dory2_unknown_graph::Choice {
+                  if (tree_err || sub_opts.empty()) return {"", 0.0};
+                  ChoiceRawOut sub_out;
+                  int s_st = 200;
+                  std::string s_err;
+                  if (!eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                              sub_state, sub_ask, sub_opts, media, loops,
+                                              /*sandwich=*/false, /*capture_last_hidden=*/false,
+                                              /*capture_l37_mean=*/false,
+                                              http_req.transport_cancelled, sub_out, s_st, s_err,
+                                              req_prompt_format, empty_fs, /*want_z3=*/false,
+                                              /*shot_options=*/nullptr,
+                                              /*hint_reuse_prefix=*/true)) {
+                    tree_err = true;
+                    tree_st = s_st;
+                    tree_err_msg = std::move(s_err);
+                    return {"", 0.0};
+                  }
+                  max_input_tokens = std::max(max_input_tokens, sub_out.input_tokens);
+                  total_cached_tokens += sub_out.cached_tokens;
+                  const auto sub_p = dory2_tourney::softmax_vec(sub_out.raw_logits);
+                  size_t bi = 0u;
+                  for (size_t si = 1u; si < sub_p.size(); ++si) {
+                    if (sub_p[si] > sub_p[bi]) bi = si;
+                  }
+                  return {sub_opts[bi].first, sub_p[bi]};
+                };
+                const auto dec = dory2_unknown_graph::run_unknown_trade_tree(
+                    raw_state_for_tree, eff_ask, pairs, eval_cb);
+                if (tree_err) {
+                  if (tree_st == 503) return busy_result();
+                  return error_result(tree_st, tree_err_msg,
+                                      tree_st == 499 ? "request_cancelled" : "engine_error");
+                }
+                if (!dec.first.empty()) {
+                  for (size_t ki = 0u; ki < keys.size(); ++ki) {
+                    if (keys[ki] == dec.first) {
+                      const double p_win = std::clamp(dec.second, 0.51, 0.995);
+                      const double p_rest = (1.0 - p_win) / static_cast<double>(keys.size() - 1u);
+                      probs.assign(keys.size(), p_rest);
+                      probs[ki] = p_win;
+                      best_i = ki;
+                      unknown_trade_graph_applied = true;
+                      break;
+                    }
+                  }
+                }
+              }
             }
           }
 
@@ -8283,7 +8376,9 @@ class Dory2MmServer {
               cfg_.sandwich_ask, req_sandwich_ask, eff_state, has_media);
           eff_perms = nano_mm::resolve_effective_choice_perms(req_choice_perms, keys.size());
 
-          if (eff_perms <= 1u) {
+          if (unknown_trade_graph_applied) {
+            // Resolved directly by First-Principles Sentence-Bound Unknown-Trade Decision Tree.
+          } else if (eff_perms <= 1u) {
             const bool tourney_active =
                 keys.size() >= 2u &&
                 (req_w2.contender_tournament || req_w2.duel_top2_margin > 0.0 ||
@@ -8844,6 +8939,9 @@ class Dory2MmServer {
         }
         if (auto_ledger_applied) {
           answers_json += ",\"auto_ledger_applied\":true";
+        }
+        if (unknown_trade_graph_applied) {
+          answers_json += ",\"unknown_trade_graph_applied\":true";
         }
         if (dory_json_preface_applied) {
           answers_json += ",\"dory_json_preface_applied\":true";
