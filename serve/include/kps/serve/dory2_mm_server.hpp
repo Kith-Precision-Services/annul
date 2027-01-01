@@ -7247,7 +7247,10 @@ class Dory2MmServer {
                 // - When S >= K (`fs_shots.size() >= keys.size()`), canonical worked examples already
                 //   cover the fanout capacity, so `wave_a_shot_opts = &pairs` locks >95% of the multi-turn
                 //   prefix in the 9 us GPU KV snapshot (`w_pass1 = tcfg.canonical_shot_id_weight`).
-                if (req_w2.wide_fanout_cyclic && plan.run_quarter_cyclic_wave &&
+                const bool allow_wave_a =
+                    req_w2.wide_fanout_cyclic ||
+                    (keys.size() == 5u && req_w2.contender_tournament && tcfg.exact_c5_latin_on_k5);
+                if (allow_wave_a && plan.run_quarter_cyclic_wave &&
                     !plan.wide_permutations.empty()) {
                   const bool incomplete_shot_coverage =
                       !fs_shots.empty() && (fs_shots.size() < keys.size());
@@ -7300,8 +7303,10 @@ class Dory2MmServer {
                       std::vector<size_t> rk_w;
                       const double u_w =
                           dory2_tourney::compute_fanout_invariant_rival_nll(cal_lp, 1.0, rk_w);
+                      const double post_debias_gate =
+                          std::max(tcfg.escalate_soft_nll, tcfg.prior_debias_min_u);
                       gamma_post *= dory2_tourney::smooth_sigmoid(
-                          (u_w - tcfg.escalate_soft_nll) / 0.025);
+                          (u_w - post_debias_gate) / 0.025);
                     }
                     const auto lpp = dory2_tourney::compute_clipped_null_prior_lp(
                         z_null_prior, t_eff, tcfg.prior_max_abs_lp);
@@ -7322,17 +7327,20 @@ class Dory2MmServer {
                   probs = dory2_tourney::softmax_vec(cal_lp);
                   wide_fanout_cyclic_applied = true;
 
-                  // Re-plan contender duel on the debiased Weyl posterior (skips M < K truncation
-                  // automatically when tcfg.is_complement_cascade is true!).
+                  // Re-plan contender duel on the debiased Williams-Pentagram / Weyl posterior:
+                  auto tcfg_post = tcfg;
+                  tcfg_post.always_run_c5_on_k5_cascade = false;
                   plan = dory2_tourney::plan_zero_token_tournament(
-                      cal_lp, {}, {}, 0.0, req_shot_indices, tcfg, -1.0);
+                      cal_lp, {}, {}, 0.0, req_shot_indices, tcfg_post, -1.0);
                   tourney_soft_nll = plan.soft_nll;
                 }
 
                 const double eff_post_cyclic_nll =
                     (tcfg.escalate_soft_nll <= 0.0)
                         ? 0.0
-                        : std::max(tcfg.escalate_soft_nll, tcfg.post_cyclic_duel_nll);
+                        : (tcfg.is_complement_cascade
+                               ? tcfg.cascade_post_cyclic_duel_nll
+                               : std::max(tcfg.escalate_soft_nll, tcfg.post_cyclic_duel_nll));
                 const bool post_cyclic_still_uncertain = (plan.soft_nll >= eff_post_cyclic_nll);
                 const bool post_cyclic_margin_duel =
                     (req_w2.duel_top2_margin > 0.0) &&
@@ -7389,9 +7397,13 @@ class Dory2MmServer {
                     total_cached_tokens += d_item.cached_tokens;
                     duel_raw_logits.push_back(d_item.raw_logits);
                   }
+                  const double eff_duel_beta =
+                      (tcfg.is_complement_cascade && std::abs(tcfg.duel_fusion_beta - 0.72) < 1e-9)
+                          ? tcfg.cascade_duel_beta
+                          : tcfg.duel_fusion_beta;
                   probs = dory2_tourney::fuse_contender_duel_posterior(
                       cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
-                      tcfg.duel_fusion_beta, duel_shot_opts != nullptr,
+                      eff_duel_beta, duel_shot_opts != nullptr,
                       tcfg.is_complement_cascade);
                   contender_duel_applied = true;
                   contender_count = plan.contender_indices.size();

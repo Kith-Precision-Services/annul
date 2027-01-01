@@ -923,8 +923,8 @@ void test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp() {
   assert(pos_blk != std::string::npos && pos_p99 != std::string::npos &&
          pos_bud != std::string::npos && pos_err != std::string::npos);
   assert(pos_blk < pos_p99 && pos_p99 < pos_bud && pos_bud < pos_err);
-  assert(led_inv.rendered_appendix.find("[first-match active]") != std::string::npos);
-  assert(led_inv.rendered_appendix.find("[after earlier TRUE gate]") != std::string::npos);
+  assert(led_inv.rendered_appendix.find("[first-match active]") == std::string::npos);
+  assert(led_inv.rendered_appendix.find("[after earlier TRUE gate]") == std::string::npos);
 
   // 3. Exact 5x5 C_5 Latin wave + cascade detector + post-hoc T_cal=1.1842 argmax invariance (`THM-58`):
   assert(has_cross_option_complement_dependency(ask_009, opts_009));
@@ -948,7 +948,55 @@ void test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp() {
   std::printf("[PASS] test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp\n");
 }
 
+
+void test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament() {
+  using namespace kps::serve::dory2_det;
+  using namespace kps::serve::dory2_tourney;
+
+  // 1. Unitless before->after + reversed tense + bare-noun ID silence + 2-measure single sentence:
+  const auto u1 = say_trade_blind_sums("It was 3.5 this morning, now it's 4.2.");
+  assert(u1.size() == 1u && u1[0].find("+0.7, +20%") != std::string::npos);
+
+  const auto id_quiet = say_trade_blind_sums("Order 1182 was late, order 1190 is ready. Table 4 has 6 guests; table 9 has 2 guests.");
+  assert(id_quiet.empty());
+
+  const auto two_m = say_trade_blind_sums(
+      "The swell was 1.4 m earlier and is 2.3 m now; the wind stood at 14 knots and reads 22 knots now.");
+  assert(two_m.size() == 2u);
+  assert(two_m[0].find("+0.9 m (that is +90 cm)") != std::string::npos);
+  assert(two_m[1].find("+8 knots") != std::string::npos);
+
+  // 2. End-to-end unseen-trade quantitative rubric fires `The sums:` while pure-semantic stays 0-byte silent:
+  const auto unseen_led = build_zero_token_factual_ledger(
+      "It was 3.5 this morning, now it's 4.2.",
+      "Hold if reading increased by more than 0.5; otherwise clear.",
+      {{{"hold", "rose by > 0.5"}, {"clear", "otherwise"}}});
+  assert(unseen_led.applied && unseen_led.sums_applied && unseen_led.sums_counted.size() == 1u);
+  assert(unseen_led.rendered_appendix.find("The sums: ") != std::string::npos);
+
+  const auto sem_led = build_zero_token_factual_ledger(
+      "Ticket volume moved from 120 requests to 310 requests today.",
+      "Route this ticket to the right engineering queue.",
+      {{{"sre", "Production reliability"}, {"billing", "Invoices"}}});
+  assert(!sem_led.applied && sem_led.rendered_appendix.empty());
+
+  // 3. K=5 complement cascade never short-circuits Williams-Pentagram 5x5 on Pass-1 p > 99%,
+  //    and 0-shot M=2 < K weaker duel never overturns Full-K winner:
+  ZeroTokenTourneyConfig k5_cfg{};
+  k5_cfg.is_complement_cascade = true;
+  const std::vector<double> z_spike = {6.0, 0.2, 0.0, -0.5, -1.0};
+  const auto p_k5 = plan_zero_token_tournament(log_softmax_vec(z_spike), z_spike, z_spike, 0.30, {}, k5_cfg, 1.0);
+  assert(p_k5.should_escalate && p_k5.run_quarter_cyclic_wave && p_k5.wide_permutations.size() == 4u);
+
+  const auto base_0shot = log_softmax_vec(std::vector<double>{2.20, 1.40, -1.50, -2.00});
+  const std::vector<std::vector<size_t>> dp2 = {{0u, 1u}, {1u, 0u}};
+  const std::vector<std::vector<double>> weak_d = {{0.0, 0.45}, {0.45, 0.0}};
+  const auto p_0shot = fuse_contender_duel_posterior(base_0shot, dp2, weak_d, 1.0, 0.72, false, false);
+  assert(p_0shot[0] > p_0shot[1]);
+}
+
 int main() {
+  test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament();
   test_track_a_release_gate_rate_delta_and_complement_intervals();
   test_track_b_calendar_window_and_worked_example_structural_diff();
   test_track_c_null_prior_debias_and_top2_contender_duel();

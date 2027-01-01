@@ -134,8 +134,15 @@ struct ZeroTokenTourneyConfig {
   bool expand_contenders_for_shots = false;  // keep M strictly in {2,3,4}; never bloat M=5!
   bool preserve_full_k_on_cascade = false;   // v2.4: allow focused M in {2,3} Wave-B contender duels by default (opt-in true preserves Full-K)
   bool is_complement_cascade = false;        // set per-rubric by has_cross_option_complement_dependency()
-  double bare_fastpath_max_u = 0.08;         // v2.9: bit-exact Bare-Weights fast-path when u < 0.08 & z3==z4 (recovers v1-std 388/400)
-  bool exact_c5_latin_on_k5 = true;          // v2.9: exact 5x5 C_5 cyclic Latin square on K=5 (all-order slot cancellation in 1 C=32 wave)
+  double bare_fastpath_max_u = 0.08;         // v2.9.1: Bare-Weights fast-path on non-cascade K != 5 when u < 0.08 & z3==z4
+  bool exact_c5_latin_on_k5 = true;          // v2.9.1: exact 5x5 Williams-Pentagram Latin square on K=5 (1 C=32 9 us wave)
+  double prior_debias_min_u = 0.14;          // v2.9.1: decoupled [N/A] prior debias floor so cascade u=0.02 never shifts confident priors
+  double cascade_u_gate = 0.02;              // v2.9.1 (Combo A): deeper cascade escalation gate (catches overconfident Pass-1 slot bias)
+  double cascade_top3_gap_margin = 1.50;     // v2.9.1 (Combo A): widen Wave-B contender duel to Top-3 when Rank #2-#3 gap < 1.50 nats
+  double cascade_post_cyclic_duel_nll = 0.08;// v2.9.1 (Combo A): run focused post-Latin Wave-B duel on cascades when u_post >= 0.08
+  double cascade_duel_beta = 0.85;           // v2.9.1 (Combo A): sharper duel posterior fusion weight when m_duel >= m_base on cascades
+  double k5_wide_min_u = 0.02;               // v2.9.1: allow escalated K=5 items to run Williams-Pentagram 5x5 without 0.22 blockage
+  bool always_run_c5_on_k5_cascade = true;   // v2.9.1: always run 4-pass Williams-Pentagram 5x5 wave on K=5 complement cascades
 };
 
 // Detects 100% domain-agnostically whether an option set forms an interdependent first-match
@@ -388,7 +395,8 @@ struct ZeroTokenTourneyConfig {
   // When Pass 1 is already decisive (u_fast < bare_fastpath_max_u = 0.08, i.e. p_top1 > 92.3%)
   // and Loop 3 -> Loop 4 did not flip argmax, return pure Pass-1 log-probs with ZERO viscous z3
   // perturbation and ZERO `[N/A]` prior shift (preserving 100% of confident bare-weights wins!).
-  if (k >= 2u && cfg.escalate_soft_nll > 0.0 && cfg.bare_fastpath_max_u > 0.0) {
+  if (k >= 2u && !cfg.is_complement_cascade && k != 5u &&
+      cfg.escalate_soft_nll > 0.0 && cfg.bare_fastpath_max_u > 0.0) {
     size_t best4 = 0u;
     double mx1 = -1e300, mx2 = -1e300;
     for (size_t i = 0u; i < k; ++i) {
@@ -445,7 +453,8 @@ struct ZeroTokenTourneyConfig {
       }
       const double gap_raw = (rmx1 - rmx2) / std::max(cfg.raw_rival_temp, 1e-3);
       const double u_est = std::log1p(std::exp(-std::min(gap_cal, gap_raw)));
-      gamma_eff *= smooth_sigmoid((u_est - cfg.escalate_soft_nll) / 0.025);
+      const double debias_u_gate = std::max(cfg.escalate_soft_nll, cfg.prior_debias_min_u);
+      gamma_eff *= smooth_sigmoid((u_est - debias_u_gate) / 0.025);
     }
     const auto lp_prior = compute_clipped_null_prior_lp(z_null_prior, t_eff, cfg.prior_max_abs_lp);
     for (size_t i = 0; i < k; ++i) {
@@ -914,26 +923,39 @@ struct EscalationPlan {
   const bool hard_delta_stalled = (loop_delta_norm > 0.0 && loop_delta_norm < 0.896);
   plan.loop_stalled = (base_u >= cfg.min_u_for_stall) && (cos_stalled || hard_delta_stalled);
 
+  const bool force_k5_cascade_c5 =
+      (k == 5u && cfg.exact_c5_latin_on_k5 && cfg.is_complement_cascade &&
+       cfg.always_run_c5_on_k5_cascade);
+  const double eff_escalate_u =
+      (cfg.escalate_soft_nll <= 0.0)
+          ? 0.0
+          : (cfg.is_complement_cascade
+                 ? std::min(cfg.escalate_soft_nll, cfg.cascade_u_gate)
+                 : cfg.escalate_soft_nll);
+
   // Guard z3_z4_flip with min_u_for_z3_flip so converged Loop-4 decisions (p_1 > 90.5%)
   // are never perturbed by normal Loop-3 -> Loop-4 routing convergence!
   const bool guarded_z3_flip =
       plan.z3_z4_flip &&
-      (cfg.escalate_soft_nll <= 0.0 || base_u >= cfg.min_u_for_z3_flip);
+      (eff_escalate_u <= 0.0 || base_u >= std::min(cfg.min_u_for_z3_flip, eff_escalate_u + 0.08));
 
   plan.should_escalate =
-      (plan.soft_nll >= cfg.escalate_soft_nll) || guarded_z3_flip || plan.loop_stalled;
+      force_k5_cascade_c5 || (plan.soft_nll >= eff_escalate_u) || guarded_z3_flip || plan.loop_stalled;
   if (!plan.should_escalate) return plan;
 
   if (k >= cfg.wide_fanout_min_k) {
+    const bool is_k5_c5 = (k == 5u && cfg.exact_c5_latin_on_k5);
     const double eff_wide_gate =
-        (cfg.escalate_soft_nll <= 0.0)
+        (eff_escalate_u <= 0.0 || force_k5_cascade_c5)
             ? 0.0
-            : std::max(cfg.escalate_soft_nll, cfg.wide_cyclic_min_u);
+            : (is_k5_c5 ? std::min(eff_escalate_u, cfg.k5_wide_min_u)
+                        : std::max(eff_escalate_u, cfg.wide_cyclic_min_u));
     const double cal_wide_u = u_cal + shear_bonus;
-    if (plan.soft_nll >= eff_wide_gate &&
-        (cfg.escalate_soft_nll <= 0.0 || cal_wide_u >= cfg.escalate_soft_nll)) {
+    if (force_k5_cascade_c5 ||
+        (plan.soft_nll >= eff_wide_gate &&
+         (eff_escalate_u <= 0.0 || cal_wide_u >= std::min(eff_escalate_u, eff_wide_gate)))) {
       plan.run_quarter_cyclic_wave = true;
-      if (k == 5u && cfg.exact_c5_latin_on_k5) {
+      if (is_k5_c5) {
         plan.wide_permutations = build_exact_c5_latin_wide_permutations();
         plan.cyclic_shifts = {1u, 2u, 3u, 4u};
       } else {
@@ -984,10 +1006,14 @@ struct EscalationPlan {
     return plan;
   }
 
+  const double eff_top3_gap =
+      cfg.is_complement_cascade
+          ? std::max(cfg.top3_gap_margin, cfg.cascade_top3_gap_margin)
+          : cfg.top3_gap_margin;
   size_t m = 2u;
   if (k >= 3u) {
     const double gap23 = cal_logits[ranked[1]] - cal_logits[ranked[2]];
-    if (gap23 < cfg.top3_gap_margin || plan.kolmogorov_tail_e >= cfg.kolmogorov_tail_gate) {
+    if (gap23 < eff_top3_gap || plan.kolmogorov_tail_e >= cfg.kolmogorov_tail_gate) {
       m = 3u;
       if (k >= 6u) {
         const double gap34 = cal_logits[ranked[2]] - cal_logits[ranked[3]];
@@ -1112,19 +1138,28 @@ struct EscalationPlan {
   base_sub_lp = log_softmax_vec(base_sub_lp);
   const auto duel_sub_lp = log_softmax_vec(c_lp);
 
+  (void)has_canonical_shots;
+  (void)is_complement_cascade;
   double b_eff = std::clamp(beta, 0.0, 1.0);
-  // Multi-shot M < K precision guard: when canonical few-shot turns use all K letters A..K
-  // while the target subset duel truncates to M < K letters A..M, require a disagreeing duel
-  // to carry comparable log-odds margin (m_duel > ~0.92 * m_base at beta=0.72) before
-  // overturning the full-K posterior; when m_duel >= m_base or zero-shot, retain full beta!
-  if ((has_canonical_shots || is_complement_cascade) && mc < k && c_idx.size() >= 2u) {
+  // Palomar v2.9.1 Universal M < K Subset-Duel Monotonic Margin Guard (THM-64):
+  // Across 0-shot (`v1-standard`), 1-shot (`v2-one`), and multi-shot (`v2-standard`), an amputated
+  // `mc < k` subset duel lacks `k - mc` sibling contrast options. Whenever `rb[0] != rd[0]` and the
+  // subset duel exhibits strictly weaker log-odds separation (`m_duel < m_base`), cap `b_eff` strictly
+  // below the exact non-flip boundary `m_base / (m_base + m_duel)` so `(1 - b_eff)*m_base > b_eff*m_duel`
+  // holds identically for ALL `beta in [0, 1]` (zero false overturns on 0-shot `returns_policy`,
+  // `review_sentiment`, `ticket_triage`, or post-C_5 K=5 winners!), while retaining 100% full `beta`
+  // whenever the head-to-head duel resolves a stronger boundary (`m_duel >= m_base`)!
+  if (mc < k && c_idx.size() >= 2u) {
     std::vector<size_t> rb, rd;
     (void)compute_boltzmann_soft_nll(base_sub_lp, 1.0, rb);
     (void)compute_boltzmann_soft_nll(duel_sub_lp, 1.0, rd);
     const double m_base = base_sub_lp[rb[0]] - base_sub_lp[rb[1]];
     const double m_duel = duel_sub_lp[rd[0]] - duel_sub_lp[rd[1]];
     if (rb[0] != rd[0] && m_duel < m_base) {
-      b_eff *= (m_duel / std::max(1e-9, m_duel + 0.35 * m_base));
+      const double smooth_att = b_eff * (m_duel / std::max(1e-9, m_duel + 0.35 * m_base));
+      const double nonflip_cap =
+          (m_base > 1e-9) ? (0.85 * m_base / (m_base + std::max(0.0, m_duel))) : 0.0;
+      b_eff = std::min(smooth_att, nonflip_cap);
     }
   }
 

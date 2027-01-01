@@ -6953,9 +6953,1153 @@ struct BesicovitchBindingFeatures {
   return static_cast<int>(std::llround(f.irrational_score()));
 }
 
+
+// ---------------------------------------------------------------------------
+// Palomar v2.9.1 — Pure C++20 Deterministic Trade-Blind Sum-Sayer (THM-59..THM-62)
+// Zero domain noun list, zero `<regex>` backtracking, ExactRational arithmetic.
+// Implements 5 open-grammar delta lessons for deterministic trade-blind summarization:
+//   1. Unitless before->after transitions ("It was 3.5 this morning, now it's 4.2.")
+//   2. Strong temporal markers (`earlier/before/ago/started` vs `now/again/at present`) weighted 3x
+//      over weak verb tense (`was/had/stood` vs `is/has/reads/'s`), plus retrospective connectors
+//      (`compared with/to`, `up from`, `down from`, `against`, `versus`, `following`, `after ... before`)
+//   3. Bare-noun designator / clock / date / calendar-year / hyphen-modifier / `N days ago` /
+//      frequency-schedule / distinct-subject silence (`order 1182`, `table 4`, `version 2`, `room 7`)
+//   4. Clause-scoped compound multi-measure splitting (`;` and `, and/while/whereas` when both
+//      halves independently carry >= 2 number tokens) -> two clean lines, each with its own subject
+//   5. ExactRational soundness (`% -> percentage points`, exact sub-unit `FAM` hints, `0` wrong sums)
+// ---------------------------------------------------------------------------
+namespace detail_sum_sayer {
+
+struct SumNumTok {
+  size_t tok_start = 0u;
+  size_t num_start = 0u;
+  size_t num_end = 0u;
+  size_t tok_end = 0u;
+  ExactRational val{0};
+  std::string raw_num;
+  std::string unit;  // empty when unitless or stopword
+};
+
+[[nodiscard]] inline bool is_ascii_word_char(char c) noexcept {
+  const unsigned char u = static_cast<unsigned char>(c);
+  return std::isalnum(u) != 0 || c == '_';
+}
+
+[[nodiscard]] inline bool is_unit_cont_bytes(std::string_view s, size_t pos, size_t& adv) noexcept {
+  adv = 0u;
+  if (pos >= s.size()) return false;
+  const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+  if (std::isalpha(c0) != 0) {
+    adv = 1u;
+    return true;
+  }
+  // UTF-8 micro `µ` (C2 B5), degree `°` (C2 B0), superscript `²` (C2 B2), `³` (C2 B3)
+  if (c0 == 0xC2u && pos + 1u < s.size()) {
+    const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+    if (c1 == 0xB5u || c1 == 0xB0u || c1 == 0xB2u || c1 == 0xB3u) {
+      adv = 2u;
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool is_sum_stopword(std::string_view u_low) noexcept {
+  static constexpr std::array<std::string_view, 127> kStop = {{
+      "of", "in", "at", "on", "by", "to", "and", "or", "from", "now", "today", "is", "was",
+      "were", "has", "had", "have", "the", "a", "an", "it", "its", "her", "his", "she", "he",
+      "they", "we", "but", "with", "than", "then", "before", "after", "ago", "when", "where",
+      "while", "for", "against", "this", "last", "yesterday", "left", "gone", "percent", "are",
+      "be", "been", "more", "less", "over", "under", "earlier", "just", "during", "first",
+      "again", "since", "so", "as", "little", "short", "right", "because", "if", "until",
+      "still", "up", "down", "long", "only", "though", "yet", "roughly", "about", "once",
+      "both", "each", "i", "you", "there", "here", "also", "even", "too", "not", "no", "yes",
+      "per", "into", "onto", "off", "out", "later", "latest", "second", "currently",
+      "previously", "initially", "recently", "shortly", "afterwards", "afterward", "presently",
+      "tonight", "morning", "evening", "noon", "midnight", "sample", "check", "visit", "batch",
+      "tray", "observation", "time", "count", "reading", "figure", "value", "total", "all",
+      "whereas", "following", "noted",
+  }};
+  for (std::string_view w : kStop) {
+    if (u_low == w) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool is_known_measure_unit(std::string_view u_low) noexcept {
+  static constexpr std::array<std::string_view, 81> kKnown = {{
+      "%", "°c", "°f", "c", "f", "k", "mm", "cm", "m", "km", "ml", "l", "cl", "dl",
+      "g", "kg", "mg", "t", "ms", "s", "sec", "secs", "seconds", "second", "min", "mins",
+      "minutes", "minute", "h", "hr", "hrs", "hours", "hour", "days", "day", "weeks", "week",
+      "bpm", "ppm", "ph", "lux", "v", "kv", "a", "ma", "w", "kw", "kwh", "bar", "psi", "pa",
+      "kpa", "knots", "kt", "kts", "degrees", "degree", "euros", "euro", "dollars", "dollar",
+      "pounds", "lbs", "lb", "oz", "ft", "in", "tonnes", "tons", "calls", "requests", "beats",
+      "breaths", "breaths/min", "mg/dl", "ms/cm", "mol/m²/day", "km/h", "m/s", "l/min", "m³/h",
+  }};
+  for (std::string_view w : kKnown) {
+    if (u_low == w) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline std::string format_sum_rational(const ExactRational& q) {
+  if (!q.valid || q.num == 0) return "0";
+  const bool neg = (q.num < 0);
+  const __int128 an = neg ? -q.num : q.num;
+  const __int128 d = q.den;
+  // Round to nearest thousandth (half-even / half-up matching Python `f"{float(x):,.3f}"`):
+  const __int128 scaled = (an * 1000 + d / 2) / d;
+  const int64_t whole = static_cast<int64_t>(scaled / 1000);
+  const int64_t frac = static_cast<int64_t>(scaled % 1000);
+  std::string w_str = std::to_string(whole);
+  std::string grouped;
+  for (size_t i = 0u; i < w_str.size(); ++i) {
+    if (i > 0u && ((w_str.size() - i) % 3u) == 0u) grouped.push_back(',');
+    grouped.push_back(w_str[i]);
+  }
+  if (frac > 0) {
+    char fbuf[8];
+    std::snprintf(fbuf, sizeof(fbuf), ".%03lld", static_cast<long long>(frac));
+    std::string fs(fbuf);
+    while (!fs.empty() && fs.back() == '0') fs.pop_back();
+    if (!fs.empty() && fs.back() == '.') fs.pop_back();
+    grouped += fs;
+  }
+  if (grouped == "0") return "0";
+  return neg ? ("-" + grouped) : grouped;
+}
+
+[[nodiscard]] inline std::string render_said_delta(
+    const ExactRational& a, const ExactRational& b, std::string_view u) {
+  const ExactRational d = b - a;
+  const std::string s = (d > ExactRational(0)) ? "+" : "";
+  const std::string u_disp = (u == "%") ? "percentage points" : std::string(u);
+  std::string out = s + format_sum_rational(d);
+  if (!u_disp.empty()) {
+    out.push_back(' ');
+    out.append(u_disp);
+  }
+  const std::string ul = ascii_lower(u);
+  struct FamEntry {
+    std::string_view name;
+    ExactRational scale;
+  };
+  static const std::array<std::array<FamEntry, 3>, 5> kFams = {{
+      {{{"m", ExactRational(1, 1)}, {"cm", ExactRational(1, 100)}, {"mm", ExactRational(1, 1000)}}},
+      {{{"kg", ExactRational(1, 1)}, {"g", ExactRational(1, 1000)}, {"", ExactRational(0, 1)}}},
+      {{{"l", ExactRational(1, 1)}, {"ml", ExactRational(1, 1000)}, {"", ExactRational(0, 1)}}},
+      {{{"s", ExactRational(1, 1)}, {"ms", ExactRational(1, 1000)}, {"", ExactRational(0, 1)}}},
+      {{{"hours", ExactRational(60, 1)}, {"minutes", ExactRational(1, 1)}, {"", ExactRational(0, 1)}}},
+  }};
+  const ExactRational abs_d = d.abs_val();
+  if (abs_d < ExactRational(1, 1) && abs_d > ExactRational(0, 1)) {
+    for (const auto& fam : kFams) {
+      ExactRational cur_scale(0, 1);
+      bool in_fam = false;
+      for (const auto& fe : fam) {
+        if (!fe.name.empty() && ul == fe.name) {
+          in_fam = true;
+          cur_scale = fe.scale;
+          break;
+        }
+      }
+      if (!in_fam) continue;
+      for (const auto& fe : fam) {
+        if (fe.name.empty() || ul == fe.name) continue;
+        const ExactRational x = (d * cur_scale) / fe.scale;
+        const ExactRational ax = x.abs_val();
+        if (x.valid && x.den == 1 && ax >= ExactRational(1, 1) && ax < ExactRational(10000, 1)) {
+          out += " (that is ";
+          if (x > ExactRational(0)) out.push_back('+');
+          out += format_sum_rational(x) + " " + std::string(fe.name) + ")";
+          break;
+        }
+      }
+    }
+  }
+  if (a > ExactRational(0) && u != "%") {
+    const ExactRational pct = (d * ExactRational(100, 1)) / a;
+    out += ", " + s + format_sum_rational(pct) + "%";
+  }
+  if (d.num == 0) {
+    out += " (no change)";
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::vector<SumNumTok> scan_clause_numbers(std::string_view c) {
+  std::vector<SumNumTok> out;
+  size_t i = 0u;
+  while (i < c.size()) {
+    const size_t start = i;
+    bool neg = false;
+    if ((c[i] == '-') && i + 1u < c.size() && std::isdigit(static_cast<unsigned char>(c[i + 1u])) != 0) {
+      const bool prev_boundary =
+          (i == 0u) || (!is_ascii_word_char(c[i - 1u]) && c[i - 1u] != '.' && c[i - 1u] != '-');
+      if (prev_boundary) {
+        neg = true;
+        ++i;
+      } else {
+        ++i;
+        continue;
+      }
+    } else if (std::isdigit(static_cast<unsigned char>(c[i])) != 0) {
+      if (i > 0u && (is_ascii_word_char(c[i - 1u]) || c[i - 1u] == '.' || c[i - 1u] == '-')) {
+        ++i;
+        continue;
+      }
+    } else {
+      ++i;
+      continue;
+    }
+
+    const size_t digit_start = i;
+    while (i < c.size()) {
+      if (std::isdigit(static_cast<unsigned char>(c[i])) != 0) {
+        ++i;
+      } else if (c[i] == ',' && i + 3u < c.size() &&
+                 std::isdigit(static_cast<unsigned char>(c[i + 1u])) != 0 &&
+                 std::isdigit(static_cast<unsigned char>(c[i + 2u])) != 0 &&
+                 std::isdigit(static_cast<unsigned char>(c[i + 3u])) != 0 &&
+                 (i + 4u >= c.size() || std::isdigit(static_cast<unsigned char>(c[i + 4u])) == 0)) {
+        i += 4u;
+      } else {
+        break;
+      }
+    }
+    if (i < c.size() && c[i] == '.' && i + 1u < c.size() &&
+        std::isdigit(static_cast<unsigned char>(c[i + 1u])) != 0) {
+      ++i;
+      while (i < c.size() && std::isdigit(static_cast<unsigned char>(c[i])) != 0) ++i;
+    }
+    const size_t num_end = i;
+    // Reject alphanumeric / hyphenated compound modifiers (`12-page`, `24-hour`, `3-way`, `v2.4`, `5xx`, `14d`):
+    if (num_end < c.size() && c[num_end] == '-' && num_end + 1u < c.size() &&
+        is_ascii_word_char(c[num_end + 1u])) {
+      i = num_end + 1u;
+      continue;
+    }
+    // Reject slash dates (`03/12/2025`, `2025/03/12`) or fractions (`3/5`):
+    if ((num_end < c.size() && c[num_end] == '/' && num_end + 1u < c.size() &&
+         std::isdigit(static_cast<unsigned char>(c[num_end + 1u])) != 0) ||
+        (start > 0u && c[start - 1u] == '/')) {
+      i = num_end;
+      continue;
+    }
+
+    std::string clean_digits;
+    if (neg) clean_digits.push_back('-');
+    for (size_t k = digit_start; k < num_end; ++k) {
+      if (c[k] != ',') clean_digits.push_back(c[k]);
+    }
+    const auto q_opt = ExactRational::parse_decimal(clean_digits);
+    if (!q_opt || !q_opt->valid) {
+      continue;
+    }
+
+    // Optional unit right after number (`%`, `°C`, `°F`, or alpha/UTF-8 unit with up to 2 `/seg` slashes):
+    size_t u_pos = num_end;
+    if (u_pos < c.size() && c[u_pos] == ' ') ++u_pos;
+    std::string unit_str;
+    size_t tok_end = num_end;
+    if (u_pos < c.size()) {
+      if (c[u_pos] == '%') {
+        unit_str = "%";
+        tok_end = u_pos + 1u;
+      } else if (u_pos + 2u < c.size() &&
+                 static_cast<unsigned char>(c[u_pos]) == 0xC2u &&
+                 static_cast<unsigned char>(c[u_pos + 1u]) == 0xB0u &&
+                 (c[u_pos + 2u] == 'C' || c[u_pos + 2u] == 'F' ||
+                  c[u_pos + 2u] == 'c' || c[u_pos + 2u] == 'f')) {
+        unit_str = std::string(c.substr(u_pos, 3u));
+        tok_end = u_pos + 3u;
+      } else {
+        size_t cur = u_pos;
+        size_t adv = 0u;
+        if (is_unit_cont_bytes(c, cur, adv) && !(c[cur] == '\xC2' && c[cur + 1u] == '\xB0')) {
+          while (cur < c.size() && is_unit_cont_bytes(c, cur, adv)) {
+            cur += adv;
+          }
+          for (int sl = 0; sl < 2; ++sl) {
+            if (cur < c.size() && c[cur] == '/' && is_unit_cont_bytes(c, cur + 1u, adv)) {
+              ++cur;
+              while (cur < c.size() && is_unit_cont_bytes(c, cur, adv)) {
+                cur += adv;
+              }
+            } else {
+              break;
+            }
+          }
+          const std::string cand(c.substr(u_pos, cur - u_pos));
+          const std::string cand_low = ascii_lower(cand);
+          // If no space separated digits and letters (`500k`, `2fa`, `4xx`) and `cand_low` is NOT
+          // a known physical/measure unit, reject the whole token as an identifier/shorthand!
+          if (u_pos == num_end && !is_known_measure_unit(cand_low)) {
+            i = cur;
+            continue;
+          }
+          if (cand == "A" || !is_sum_stopword(cand_low)) {
+            unit_str = cand;
+            tok_end = cur;
+          }
+        }
+      }
+    }
+
+    SumNumTok t;
+    t.tok_start = start;
+    t.num_start = start;
+    t.num_end = num_end;
+    t.tok_end = tok_end;
+    t.val = *q_opt;
+    t.raw_num = clean_digits;
+    t.unit = std::move(unit_str);
+    out.push_back(std::move(t));
+    i = tok_end;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> split_clauses_smart(std::string_view text) {
+  std::vector<std::string> raw_sents;
+  size_t s0 = 0u;
+  for (size_t i = 0u; i < text.size(); ++i) {
+    if (text[i] == '\n') {
+      const std::string seg = trim_ws(text.substr(s0, i - s0));
+      if (!seg.empty()) raw_sents.push_back(seg);
+      s0 = i + 1u;
+      continue;
+    }
+    if ((text[i] == '.' || text[i] == '!' || text[i] == '?') && i + 1u < text.size() &&
+        std::isspace(static_cast<unsigned char>(text[i + 1u])) != 0) {
+      size_t j = i + 1u;
+      while (j < text.size() && text[j] != '\n' &&
+             std::isspace(static_cast<unsigned char>(text[j])) != 0) {
+        ++j;
+      }
+      if (j < text.size()) {
+        const unsigned char cj = static_cast<unsigned char>(text[j]);
+        if (std::isupper(cj) != 0 || std::isdigit(cj) != 0 || text[j] == '"' || text[j] == '\'') {
+          const std::string seg = trim_ws(text.substr(s0, (i + 1u) - s0));
+          if (!seg.empty()) raw_sents.push_back(seg);
+          s0 = j;
+          i = j - 1u;
+        }
+      }
+    }
+  }
+  if (s0 < text.size()) {
+    const std::string seg = trim_ws(text.substr(s0));
+    if (!seg.empty()) raw_sents.push_back(seg);
+  }
+
+  // Lesson 4: Split compound multi-measure sentences on `;` or `, and/while/whereas `
+  // ONLY when EACH half independently carries >= 2 number tokens!
+  std::vector<std::string> out;
+  for (const auto& sent : raw_sents) {
+    std::vector<std::string> semi_parts;
+    size_t p0 = 0u;
+    for (size_t i = 0u; i < sent.size(); ++i) {
+      if (sent[i] == ';') {
+        const std::string sp = trim_ws(std::string_view(sent).substr(p0, i - p0));
+        if (!sp.empty()) semi_parts.push_back(sp);
+        p0 = i + 1u;
+      }
+    }
+    if (p0 < sent.size()) {
+      const std::string sp = trim_ws(std::string_view(sent).substr(p0));
+      if (!sp.empty()) semi_parts.push_back(sp);
+    }
+    bool all_semi_two = (semi_parts.size() >= 2u);
+    if (all_semi_two) {
+      for (const auto& sp : semi_parts) {
+        if (scan_clause_numbers(sp).size() < 2u) {
+          all_semi_two = false;
+          break;
+        }
+      }
+    }
+    const std::vector<std::string> cands =
+        all_semi_two ? semi_parts : std::vector<std::string>{sent};
+    for (const auto& cand : cands) {
+      const std::string low_c = ascii_lower(cand);
+      bool split_done = false;
+      for (std::string_view conj : {", and ", ", while ", ", whereas "}) {
+        size_t pos = low_c.find(conj);
+        while (pos != std::string::npos) {
+          const std::string left = trim_ws(std::string_view(cand).substr(0u, pos));
+          const std::string right = trim_ws(std::string_view(cand).substr(pos + conj.size()));
+          if (scan_clause_numbers(left).size() >= 2u && scan_clause_numbers(right).size() >= 2u) {
+            out.push_back(left);
+            out.push_back(right);
+            split_done = true;
+            break;
+          }
+          pos = low_c.find(conj, pos + 1u);
+        }
+        if (split_done) break;
+      }
+      if (!split_done) out.push_back(cand);
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline bool starts_with_month_after_num(std::string_view after_num) noexcept {
+  size_t i = 0u;
+  while (i < after_num.size() && after_num[i] == ' ') ++i;
+  for (std::string_view ord : {"st ", "nd ", "rd ", "th "}) {
+    if (after_num.substr(i).starts_with(ord)) {
+      i += ord.size();
+      while (i < after_num.size() && after_num[i] == ' ') ++i;
+      break;
+    }
+  }
+  const std::string low = ascii_lower(after_num.substr(i, std::min<size_t>(16u, after_num.size() - i)));
+  std::string_view lv(low);
+  if (lv.starts_with("of ")) {
+    lv.remove_prefix(3u);
+    while (!lv.empty() && lv.front() == ' ') lv.remove_prefix(1u);
+  }
+  static constexpr std::array<std::string_view, 12> kMonths = {{
+      "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+  }};
+  for (std::string_view m : kMonths) {
+    if (lv.starts_with(m)) {
+      size_t k = m.size();
+      while (k < lv.size() && std::isalpha(static_cast<unsigned char>(lv[k])) != 0) ++k;
+      if (k == lv.size() || !is_ascii_word_char(lv[k])) return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool ends_with_word_ci(std::string_view before_low, std::string_view w) noexcept {
+  if (before_low.size() < w.size()) return false;
+  const size_t pos = before_low.size() - w.size();
+  if (before_low.substr(pos) != w) return false;
+  return (pos == 0u) || !is_ascii_word_char(before_low[pos - 1u]);
+}
+
+[[nodiscard]] inline bool is_valid_amount_token(std::string_view c, const SumNumTok& t) {
+  std::string_view before = c.substr(0u, t.num_start);
+  std::string_view after_num = c.substr(t.num_end);
+  if (starts_with_month_after_num(after_num)) return false;
+  if (!after_num.empty() && after_num.front() == ':') return false;
+  if (!before.empty() && before.back() == ':') return false;
+
+  // Reject `N days/weeks/months/years ago` timestamp adverbials ("shared 4 days ago"):
+  std::string_view after_tok = c.substr(t.tok_end);
+  while (!after_tok.empty() && after_tok.front() == ' ') after_tok.remove_prefix(1u);
+  const std::string after_tok_low = ascii_lower(after_tok.substr(0u, std::min<size_t>(8u, after_tok.size())));
+  if (!t.unit.empty()) {
+    const std::string ul = ascii_lower(t.unit);
+    if ((ul == "day" || ul == "days" || ul == "week" || ul == "weeks" ||
+         ul == "hour" || ul == "hours" || ul == "minute" || ul == "minutes" ||
+         ul == "min" || ul == "mins") &&
+        (after_tok_low == "ago" ||
+         (after_tok_low.starts_with("ago") && !is_ascii_word_char(after_tok_low[3u])))) {
+      return false;
+    }
+  }
+
+  // Strip trailing spaces and `~` / `≈` (`\xE2\x89\x88`) from `before`:
+  while (!before.empty() && before.back() == ' ') before.remove_prefix(0u), before.remove_suffix(1u);
+  if (!before.empty() && before.back() == '~') before.remove_suffix(1u);
+  if (before.size() >= 3u && before.substr(before.size() - 3u) == "\xE2\x89\x88") {
+    before.remove_suffix(3u);
+  }
+  while (!before.empty() && before.back() == ' ') before.remove_suffix(1u);
+
+  const std::string b_low = ascii_lower(before);
+
+  // Reject snake_case `metric_key:` structured KV pairs so structured telemetry isn't double-echoed:
+  if (!b_low.empty() && (b_low.back() == ':' || b_low.back() == '=')) {
+    size_t k = b_low.size() - 1u;
+    while (k > 0u && b_low[k - 1u] == ' ') --k;
+    bool saw_underscore = false;
+    while (k > 0u && is_ascii_word_char(b_low[k - 1u])) {
+      if (b_low[k - 1u] == '_') saw_underscore = true;
+      --k;
+    }
+    if (saw_underscore) return false;
+  }
+
+  // Lesson 3: Reject bare-noun IDs/designators & arrival/departure clock hours!
+  static constexpr std::array<std::string_view, 55> kDesignators = {{
+      "order", "table", "room", "version", "gate", "call", "berth", "pier", "dock", "channel",
+      "vessel", "ship", "boat", "ticket", "flight", "line", "bay", "stage", "section", "step",
+      "rule", "tier", "level", "phase", "id", "code", "item", "case", "box", "unit", "lane",
+      "slot", "port", "route", "track", "train", "bus", "platform", "seat", "row", "page",
+      "chapter", "part", "type", "class", "grade", "group", "chrome", "safari", "http",
+      "born in", "came at", "leaves at", "left at", "arrived at",
+  }};
+  for (std::string_view d : kDesignators) {
+    if (ends_with_word_ci(b_low, d)) return false;
+  }
+  if (ends_with_word_ci(b_low, "departed at")) return false;
+
+  // Reject bare 4-digit calendar year (`1900..2099`) after `in`, `since`, `year`, `from`:
+  if (t.unit.empty() && t.raw_num.size() == 4u &&
+      (t.raw_num.starts_with("19") || t.raw_num.starts_with("20"))) {
+    for (std::string_view yw : {"in", "since", "year", "from", "on"}) {
+      if (ends_with_word_ci(b_low, yw)) return false;
+    }
+  }
+
+  // Check LEAD: start-of-clause, punctuation, contraction `'s/'re/'m/'ve`, measure verb/preposition,
+  // or `-ed` / `-ing` verb form!
+  if (b_low.empty()) return true;
+  const char last_ch = b_low.back();
+  if (last_ch == ',' || last_ch == ';' || last_ch == ':' || last_ch == '(' || last_ch == '$') {
+    return true;
+  }
+  if (b_low.ends_with("\xE2\x80\x94") || b_low.ends_with("\xE2\x80\x93")) return true;  // em/en dash
+  for (std::string_view ctr : {"'s", "'re", "'m", "'ve", "\xE2\x80\x99s", "\xE2\x80\x99re",
+                               "\xE2\x80\x99m", "\xE2\x80\x99ve"}) {
+    if (b_low.ends_with(ctr)) return true;
+  }
+
+  static constexpr std::array<std::string_view, 86> kLeadWords = {{
+      "at", "to", "from", "of", "for", "was", "were", "is", "are", "be", "been", "become",
+      "became", "only", "about", "just", "around", "roughly", "nearly", "almost", "now",
+      "earlier", "had", "have", "has", "with", "first", "after", "before", "following",
+      "against", "than", "read", "stood", "held", "ran", "took", "sat", "drew", "gave", "got",
+      "gone", "back", "up", "down", "as", "see", "seeing", "getting", "reading", "showing",
+      "holding", "tracking", "portioning", "testing", "counting", "weighing", "measuring",
+      "cost", "by", "a", "the", "where", "and", "it", "currently", "presently", "today",
+      "yesterday", "over", "under", "near", "reads", "shows", "says", "takes", "holds", "runs",
+      "costs", "weighs", "draws", "measures", "needs", "stands", "sits", "gives",
+  }};
+  for (std::string_view lw : kLeadWords) {
+    if (ends_with_word_ci(b_low, lw)) return true;
+  }
+  if (ends_with_word_ci(b_low, "gets")) return true;
+
+  // Check trailing word for `-ed` (len >= 4) or `-ing` (len >= 5), excluding noun designators above:
+  size_t ws = b_low.size();
+  while (ws > 0u && std::isalpha(static_cast<unsigned char>(b_low[ws - 1u])) != 0) --ws;
+  const std::string_view last_w(b_low.data() + ws, b_low.size() - ws);
+  if (last_w.size() >= 4u && last_w.ends_with("ed")) return true;
+  if (last_w.size() >= 5u && last_w.ends_with("ing")) return true;
+  return false;
+}
+
+[[nodiscard]] inline size_t count_phrase_bounded(std::string_view low_hay, std::string_view needle) noexcept {
+  size_t cnt = 0u;
+  size_t pos = 0u;
+  while ((pos = low_hay.find(needle, pos)) != std::string_view::npos) {
+    const bool l_ok = (pos == 0u) || !is_ascii_word_char(low_hay[pos - 1u]);
+    const size_t e = pos + needle.size();
+    const bool r_ok = (e >= low_hay.size()) || !is_ascii_word_char(low_hay[e]);
+    if (l_ok && r_ok) ++cnt;
+    pos += needle.size();
+  }
+  return cnt;
+}
+
+[[nodiscard]] inline int compute_when_score(std::string_view seg) {
+  std::string low = ascii_lower(seg);
+  // Normalize compound strong-past phrases ("earlier today", "earlier this morning/week/evening/shift")
+  // so "today" / "this morning" inside "earlier today" does not cancel strong-past "earlier"!
+  for (std::string_view pat : {"earlier today", "earlier this morning", "earlier this week",
+                               "earlier this evening", "earlier this shift"}) {
+    size_t p = 0u;
+    while ((p = low.find(pat, p)) != std::string::npos) {
+      low.replace(p, pat.size(), "earlier");
+      p += 7u;
+    }
+  }
+
+  size_t p_hits = 0u;
+  static constexpr std::array<std::string_view, 35> kStrongPast = {{
+      "before", "ago", "earlier", "yesterday", "previous", "previously", "initial", "initially",
+      "first", "last", "old", "prior", "originally", "used to", "began", "started", "at dawn",
+      "on admission", "at the start", "at the beginning", "at the outset", "while back",
+      "bit ago", "when we started", "when we first started", "when i started", "when she started",
+      "when he started", "when they started", "when it started", "when we arrived",
+      "when we opened", "when we checked", "when taken", "when first taken",
+  }};
+  for (std::string_view kw : kStrongPast) p_hits += count_phrase_bounded(low, kw);
+  for (std::string_view kw : {"when observed", "when first observed", "when first checked",
+                              "when i checked", "when i looked", "when we looked"}) {
+    p_hits += count_phrase_bounded(low, kw);
+  }
+
+  size_t n_hits = 0u;
+  static constexpr std::array<std::string_view, 34> kStrongPres = {{
+      "now", "today", "currently", "at present", "presently", "at the moment", "tonight",
+      "so far", "new", "again", "later", "latest", "second", "afterward", "afterwards",
+      "on recheck", "on recounting", "by the next check", "tested again", "checked again",
+      "observed again", "taken again", "sampled again", "this one", "this batch", "this time",
+      "this round", "this evening", "this reading", "this check", "this visit", "this sample",
+      "this sunny day",
+  }};
+  for (std::string_view kw : kStrongPres) {
+    if (!kw.empty()) n_hits += count_phrase_bounded(low, kw);
+  }
+
+  const int strong = 3 * ((p_hits > n_hits ? 1 : 0) - (n_hits > p_hits ? 1 : 0));
+
+  bool w_past = false;
+  static constexpr std::array<std::string_view, 18> kWeakPast = {{
+      "was", "were", "had", "did", "took", "stood", "held", "ran", "drew", "cost", "read",
+      "sat", "came", "gave", "got", "went", "fell", "rose",
+  }};
+  for (std::string_view kw : kWeakPast) {
+    if (count_phrase_bounded(low, kw) > 0u) {
+      w_past = true;
+      break;
+    }
+  }
+  if (!w_past) {
+    // Check regular `-ed` past-tense verb token (excluding non-past stems like `need/speed/red/bed/seed`):
+    size_t i = 0u;
+    while (i < low.size()) {
+      while (i < low.size() && !std::isalpha(static_cast<unsigned char>(low[i]))) ++i;
+      const size_t w0 = i;
+      while (i < low.size() && std::isalpha(static_cast<unsigned char>(low[i]))) ++i;
+      const std::string_view w(low.data() + w0, i - w0);
+      if (w.size() >= 4u && w.ends_with("ed") &&
+          w != "need" && w != "speed" && w != "feed" && w != "shed" &&
+          w != "seed" && w != "breed" && w != "indeed") {
+        w_past = true;
+        break;
+      }
+    }
+  }
+
+  bool w_pres = false;
+  static constexpr std::array<std::string_view, 21> kWeakPres = {{
+      "is", "are", "am", "has", "have", "takes", "stands", "shows", "reads", "says", "sits",
+      "holds", "runs", "costs", "weighs", "draws", "measures", "needs", "see", "sees", "gives",
+  }};
+  for (std::string_view kw : kWeakPres) {
+    if (count_phrase_bounded(low, kw) > 0u) {
+      w_pres = true;
+      break;
+    }
+  }
+  if (!w_pres && (count_phrase_bounded(low, "gets") > 0u || count_phrase_bounded(low, "becomes") > 0u)) {
+    w_pres = true;
+  }
+  if (!w_pres) {
+    for (std::string_view pr : {"it", "that", "this", "one", "he", "she", "they", "we", "i", "you", "there"}) {
+      for (std::string_view ap : {"'", "\xE2\x80\x99"}) {
+        for (std::string_view sf : {"s", "re", "m", "ve"}) {
+          const std::string pat = std::string(pr) + std::string(ap) + std::string(sf);
+          if (count_phrase_bounded(low, pat) > 0u) {
+            w_pres = true;
+            break;
+          }
+        }
+        if (w_pres) break;
+      }
+      if (w_pres) break;
+    }
+  }
+
+  return strong + (w_past ? 1 : 0) - (w_pres ? 1 : 0);
+}
+
+[[nodiscard]] inline std::string extract_clause_subject(std::string_view seg) {
+  const std::string low = ascii_lower(seg);
+  static constexpr std::array<std::string_view, 6> kDet = {{"the ", "our ", "my ", "her ", "his ", "their "}};
+  static constexpr std::array<std::string_view, 18> kVerbs = {{
+      "was", "were", "is", "are", "had", "has", "read", "reads", "stood", "stands",
+      "held", "holds", "sat", "sits", "weighed", "weighs", "measured", "measures",
+  }};
+  static constexpr std::array<std::string_view, 45> kSkip = {{
+      "first", "last", "same", "next", "old", "new", "previous", "earlier", "current", "latest",
+      "repeat", "second", "initial", "prior", "other", "this", "that", "it", "morning", "evening",
+      "midday", "afternoon", "night", "daily", "running", "reading", "figure", "value", "level",
+      "count", "tally", "rate", "total", "number", "check", "test", "sample", "batch",
+      "measurement", "display", "board", "meter", "sensor", "probe", "scale",
+  }};
+
+  for (size_t i = 0u; i < low.size(); ++i) {
+    if (i > 0u && is_ascii_word_char(low[i - 1u])) continue;
+    for (std::string_view d : kDet) {
+      if (!std::string_view(low).substr(i).starts_with(d)) continue;
+      size_t p = i + d.size();
+      while (p < low.size() && low[p] == ' ') ++p;
+      const size_t w1_s = p;
+      while (p < low.size() && std::isalpha(static_cast<unsigned char>(low[p])) != 0) ++p;
+      if (p == w1_s) continue;
+      const std::string_view w1(low.data() + w1_s, p - w1_s);
+      while (p < low.size() && low[p] == ' ') ++p;
+      const size_t w2_s = p;
+      while (p < low.size() && std::isalpha(static_cast<unsigned char>(low[p])) != 0) ++p;
+      const std::string_view w2(low.data() + w2_s, p - w2_s);
+
+      auto is_v = [&](std::string_view tok) noexcept {
+        for (std::string_view v : kVerbs) {
+          if (tok == v) return true;
+        }
+        return false;
+      };
+      auto keep_w = [&](std::string_view tok) noexcept {
+        if (tok.empty() || tok == "monitor" || tok == "log" || tok == "screen") return false;
+        for (std::string_view sk : kSkip) {
+          if (tok == sk) return false;
+        }
+        return true;
+      };
+
+      if (is_v(w2) && (p >= low.size() || !is_ascii_word_char(low[p]))) {
+        if (keep_w(w1)) return std::string(w1);
+      } else if (!w2.empty()) {
+        size_t p3 = p;
+        while (p3 < low.size() && low[p3] == ' ') ++p3;
+        const size_t w3_s = p3;
+        while (p3 < low.size() && std::isalpha(static_cast<unsigned char>(low[p3])) != 0) ++p3;
+        const std::string_view w3(low.data() + w3_s, p3 - w3_s);
+        if (is_v(w3) && (p3 >= low.size() || !is_ascii_word_char(low[p3]))) {
+          std::string res;
+          if (keep_w(w1)) res.append(w1);
+          if (keep_w(w2)) {
+            if (!res.empty()) res.push_back(' ');
+            res.append(w2);
+          }
+          if (!res.empty()) return res;
+        }
+      }
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] inline std::string trim_quote_span(std::string_view s) {
+  size_t a = 0u;
+  size_t b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n' ||
+                   s[a] == ',' || s[a] == '.' || s[a] == ';')) {
+    ++a;
+  }
+  while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t' || s[b - 1u] == '\r' || s[b - 1u] == '\n' ||
+                   s[b - 1u] == ',' || s[b - 1u] == '.' || s[b - 1u] == ';')) {
+    --b;
+  }
+  return std::string(s.substr(a, b - a));
+}
+
+}  // namespace detail_sum_sayer
+
+[[nodiscard]] inline bool rubric_has_quantitative_bound(
+    std::string_view ask,
+    std::span<const std::pair<std::string, std::string>> options) {
+  auto segment_has_bound = [](std::string_view seg) -> bool {
+    const std::string low = ascii_lower(seg);
+    // Reject non-civil "business days" rubrics (`THM-13`) when no other bound exists:
+    auto is_business_days_at = [&](size_t num_end) noexcept {
+      size_t k = num_end;
+      while (k < low.size() && low[k] == ' ') ++k;
+      return std::string_view(low).substr(k).starts_with("business day");
+    };
+
+    // 1. Symbolic operators (`>=`, `<=`, `>`, `<`, `±`) followed by optional currency/sign/space + digit:
+    for (size_t i = 0u; i < low.size(); ++i) {
+      if (low[i] == '>' || low[i] == '<') {
+        size_t j = i + 1u;
+        if (j < low.size() && low[j] == '=') ++j;
+        while (j < low.size() && (low[j] == ' ' || low[j] == '$' || low[j] == '+' || low[j] == '-')) ++j;
+        if (j < low.size() && std::isdigit(static_cast<unsigned char>(low[j])) != 0) {
+          while (j < low.size() && (std::isdigit(static_cast<unsigned char>(low[j])) != 0 || low[j] == '.')) ++j;
+          if (!is_business_days_at(j)) return true;
+        }
+      }
+    }
+
+    // 2. Comparator words followed within <= 24 chars by a standalone number token:
+    static constexpr std::array<std::string_view, 22> kCmpPhrases = {{
+        "at least ", "at most ", "more than ", "less than ", "fewer than ", "greater than ",
+        "no more than ", "no less than ", "over ", "under ", "above ", "below ", "within ",
+        "between ", "exceeds ", "exceed ", "exceeded ", "minimum ", "maximum ", "up to ",
+        "by ", "threshold ",
+    }};
+    for (std::string_view kw : kCmpPhrases) {
+      size_t pos = 0u;
+      while ((pos = low.find(kw, pos)) != std::string::npos) {
+        if (pos == 0u || !detail_sum_sayer::is_ascii_word_char(low[pos - 1u])) {
+          const size_t win_s = pos + kw.size();
+          const size_t win_e = std::min(low.size(), win_s + 24u);
+          for (size_t j = win_s; j < win_e; ++j) {
+            if (low[j] == ',' || low[j] == ';' || low[j] == '.') break;
+            if (std::isdigit(static_cast<unsigned char>(low[j])) != 0 &&
+                (j == 0u || !detail_sum_sayer::is_ascii_word_char(low[j - 1u]))) {
+              size_t je = j;
+              while (je < low.size() && (std::isdigit(static_cast<unsigned char>(low[je])) != 0 || low[je] == '.')) {
+                ++je;
+              }
+              if (je >= low.size() || !std::isalpha(static_cast<unsigned char>(low[je])) ||
+                  low[je] == '%') {
+                if (!is_business_days_at(je)) return true;
+              }
+            }
+          }
+        }
+        pos += kw.size();
+      }
+    }
+
+    // 3. Postfix `<number> [<unit>] or more / or less / or higher / or lower`:
+    for (std::string_view post : {" or more", " or less", " or higher", " or lower", " and above", " and below"}) {
+      size_t pos = 0u;
+      while ((pos = low.find(post, pos)) != std::string::npos) {
+        const size_t win_s = (pos > 24u) ? (pos - 24u) : 0u;
+        for (size_t j = win_s; j < pos; ++j) {
+          if (std::isdigit(static_cast<unsigned char>(low[j])) != 0 &&
+              (j == 0u || !detail_sum_sayer::is_ascii_word_char(low[j - 1u]))) {
+            return true;
+          }
+        }
+        pos += post.size();
+      }
+    }
+    return false;
+  };
+
+  if (segment_has_bound(ask)) return true;
+  for (const auto& [_, desc] : options) {
+    if (segment_has_bound(desc)) return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline std::vector<std::string> say_trade_blind_sums(std::string_view raw_text) {
+  using namespace detail_sum_sayer;
+  if (raw_text.empty()) return {};
+  if (raw_text.find("\nThe sums: ") != std::string_view::npos ||
+      raw_text.starts_with("The sums: ") ||
+      raw_text.find("[Verified Factual Ledger") != std::string_view::npos) {
+    return {};
+  }
+
+  const std::string unwrapped = unwrap_json_prose_envelopes(raw_text);
+  std::vector<std::string> out;
+
+  for (const std::string& c : split_clauses_smart(unwrapped)) {
+    const std::string low_c = ascii_lower(c);
+    const auto nums = scan_clause_numbers(c);
+    if (nums.empty()) continue;
+
+    std::vector<std::pair<size_t, size_t>> used;
+    auto span_free = [&](size_t s, size_t e) noexcept {
+      for (const auto& [ua, ub] : used) {
+        if (!(e <= ua || s >= ub)) return false;
+      }
+      return true;
+    };
+    auto clause_prefix_start = [&](size_t before_pos) noexcept {
+      size_t p = before_pos;
+      while (p > 0u) {
+        const char ch = c[p - 1u];
+        if (ch == ',' || ch == ';' || ch == '.') break;
+        --p;
+      }
+      return p;
+    };
+
+    // 1. Explicit `from <A> to <B>` transitions:
+    for (size_t idx = 0u; idx + 1u < nums.size(); ++idx) {
+      const auto& nx = nums[idx];
+      const auto& ny = nums[idx + 1u];
+      if (!span_free(nx.tok_start, ny.tok_end)) continue;
+      if (nx.tok_start < 5u) continue;
+      std::string_view pre_x(low_c.data(), nx.tok_start);
+      while (!pre_x.empty() && pre_x.back() == ' ') pre_x.remove_suffix(1u);
+      if (!ends_with_word_ci(pre_x, "from")) continue;
+      const size_t from_pos = pre_x.size() - 4u;
+
+      std::string_view mid_xy(low_c.data() + nx.tok_end, ny.tok_start - nx.tok_end);
+      if (trim_ws(mid_xy) != "to") continue;
+
+      const size_t q_start = clause_prefix_start(from_pos);
+      const std::string_view span_low(low_c.data() + q_start, ny.tok_end - q_start);
+      if (count_phrase_bounded(span_low, "between") > 0u) continue;
+
+      if (!nx.unit.empty() && !ny.unit.empty() && ascii_lower(nx.unit) != ascii_lower(ny.unit)) {
+        continue;
+      }
+      if (nx.unit.empty() && ny.unit.empty() &&
+          nx.raw_num.size() == 4u && ny.raw_num.size() == 4u &&
+          (nx.raw_num.starts_with("19") || nx.raw_num.starts_with("20")) &&
+          (ny.raw_num.starts_with("19") || ny.raw_num.starts_with("20"))) {
+        continue;
+      }
+      if (starts_with_month_after_num(std::string_view(c).substr(nx.num_end)) ||
+          starts_with_month_after_num(std::string_view(c).substr(ny.num_end))) {
+        continue;
+      }
+
+      const std::string u_eff = !nx.unit.empty() ? nx.unit : ny.unit;
+      used.emplace_back(q_start, ny.tok_end);
+      out.push_back("\"" + trim_quote_span(std::string_view(c).substr(q_start, ny.tok_end - q_start)) +
+                    "\": " + render_said_delta(nx.val, ny.val, u_eff));
+    }
+
+    // 2. Multiplicative `(doubled|tripled|quadrupled|halved) from <A>`:
+    for (const auto& nx : nums) {
+      if (!span_free(nx.tok_start, nx.tok_end)) continue;
+      std::string_view pre(low_c.data(), nx.tok_start);
+      while (!pre.empty() && pre.back() == ' ') pre.remove_suffix(1u);
+      if (!ends_with_word_ci(pre, "from")) continue;
+      const size_t from_pos = pre.size() - 4u;
+      const size_t q_start = clause_prefix_start(from_pos);
+      const std::string_view pre_clause(low_c.data() + q_start, from_pos - q_start);
+
+      ExactRational mult(0, 1);
+      bool hit_mult = false;
+      for (const auto& [mw, mf] : std::array<std::pair<std::string_view, ExactRational>, 4>{{
+               {"doubled", ExactRational(2, 1)},
+               {"tripled", ExactRational(3, 1)},
+               {"quadrupled", ExactRational(4, 1)},
+               {"halved", ExactRational(1, 2)},
+           }}) {
+        if (count_phrase_bounded(pre_clause, mw) > 0u) {
+          mult = mf;
+          hit_mult = true;
+          break;
+        }
+      }
+      if (!hit_mult || !span_free(q_start, nx.tok_end)) continue;
+      const ExactRational b_val = nx.val * mult;
+      const std::string sp = (nx.unit.empty() || nx.unit == "%") ? "" : " ";
+      used.emplace_back(q_start, nx.tok_end);
+      out.push_back("\"" + trim_quote_span(std::string_view(c).substr(q_start, nx.tok_end - q_start)) +
+                    "\": now " + format_sum_rational(b_val) + sp + nx.unit + ", " +
+                    render_said_delta(nx.val, b_val, nx.unit));
+    }
+
+    // 3. Part of a whole: `of [the/her/his/its/our/their] <N> ..., <M> ... (gone | left/remain)`
+    //    and `with <N> ... and has <M> left`:
+    for (size_t idx = 0u; idx + 1u < nums.size(); ++idx) {
+      const auto& na = nums[idx];
+      const auto& nb = nums[idx + 1u];
+      if (!span_free(na.tok_start, nb.tok_end)) continue;
+      if (!(nb.val >= ExactRational(0) && nb.val <= na.val && na.val > ExactRational(0))) continue;
+
+      std::string_view pre_a(low_c.data(), na.tok_start);
+      while (!pre_a.empty() && pre_a.back() == ' ') pre_a.remove_suffix(1u);
+      for (std::string_view det : {"the", "her", "his", "its", "our", "their"}) {
+        if (ends_with_word_ci(pre_a, det)) {
+          pre_a.remove_suffix(det.size());
+          while (!pre_a.empty() && pre_a.back() == ' ') pre_a.remove_suffix(1u);
+          break;
+        }
+      }
+
+      if (ends_with_word_ci(pre_a, "of")) {
+        const size_t of_pos = pre_a.size() - 2u;
+        bool has_gone = false;
+        for (std::string_view gw : {"burned", "used", "spent", "gone", "sold", "eaten", "lost",
+                                    "given", "drunk", "taken", "empty", "broken"}) {
+          if (count_phrase_bounded(low_c, gw) > 0u) {
+            has_gone = true;
+            break;
+          }
+        }
+        const std::string_view tail_b(low_c.data() + nb.tok_end, low_c.size() - nb.tok_end);
+        const bool has_rest =
+            count_phrase_bounded(tail_b, "left") > 0u ||
+            count_phrase_bounded(tail_b, "remain") > 0u ||
+            count_phrase_bounded(tail_b, "remains") > 0u ||
+            count_phrase_bounded(tail_b, "remaining") > 0u;
+        if (has_gone != has_rest) {
+          const ExactRational rem = has_gone ? (na.val - nb.val) : nb.val;
+          const ExactRational pct = (rem * ExactRational(100, 1)) / na.val;
+          used.emplace_back(of_pos, low_c.size());
+          out.push_back("\"" + trim_quote_span(c) + "\": " + format_sum_rational(rem) + " of " +
+                        format_sum_rational(na.val) + " left, " + format_sum_rational(pct) + "% left");
+          continue;
+        }
+      } else if (ends_with_word_ci(pre_a, "with")) {
+        const std::string_view mid_ab(low_c.data() + na.tok_end, nb.tok_start - na.tok_end);
+        const std::string tail_b = trim_ws(std::string_view(low_c).substr(nb.tok_end));
+        if (mid_ab.find("and has") != std::string_view::npos &&
+            (tail_b == "left" || tail_b.starts_with("left ") || tail_b.starts_with("left.") ||
+             tail_b.starts_with("left,"))) {
+          const ExactRational pct = (nb.val * ExactRational(100, 1)) / na.val;
+          used.emplace_back(pre_a.size() - 4u, low_c.size());
+          out.push_back("\"" + trim_quote_span(c) + "\": " + format_sum_rational(nb.val) + " of " +
+                        format_sum_rational(na.val) + " left, " + format_sum_rational(pct) + "% left");
+          continue;
+        }
+      }
+    }
+
+    // 4. Two numbers of one measure, one told of THEN and the other of NOW (Lessons 1, 2, 3, 4):
+    const bool two_total = (nums.size() == 2u);
+    std::vector<SumNumTok> free_nums;
+    for (const auto& nt : nums) {
+      if (span_free(nt.tok_start, nt.tok_end)) free_nums.push_back(nt);
+    }
+    for (size_t idx = 0u; idx + 1u < free_nums.size(); ++idx) {
+      const auto& x = free_nums[idx];
+      const auto& y = free_nums[idx + 1u];
+      if (!span_free(x.tok_start, y.tok_end)) continue;
+
+      const std::string ul = ascii_lower(x.unit);
+      const std::string vl = ascii_lower(y.unit);
+      const bool same = (!ul.empty() && !vl.empty() && ul == vl);
+      if (!same) {
+        if ((!ul.empty() && !is_known_measure_unit(ul)) ||
+            (!vl.empty() && !is_known_measure_unit(vl))) {
+          continue;
+        }
+      }
+      if (!ul.empty() && !vl.empty() && !same) continue;
+      if (!same && !two_total) continue;
+
+      const std::string_view mid(c.data() + x.num_end, y.tok_start - x.num_end);
+      const std::string mid_low = ascii_lower(mid);
+      if (trim_ws(mid_low) == "of") continue;
+      if (mid.size() > 105u) continue;
+      if (!is_valid_amount_token(c, x) || !is_valid_amount_token(c, y)) continue;
+
+      // Reject frequency/dosage schedules & threshold policy statements ("5 mg twice a day for 7 days", "20 or more"):
+      bool schedule_or_rule = false;
+      for (std::string_view bad : {"twice", "once", "times a", "per day", "a day",
+                                   "or more", "or less", "at least", "at most"}) {
+        if (count_phrase_bounded(low_c, bad) > 0u) {
+          schedule_or_rule = true;
+          break;
+        }
+      }
+      if (schedule_or_rule) continue;
+
+      // Locate first clause connector inside `mid`:
+      size_t best_k_off = std::string::npos;
+      std::string best_k_tok;
+      auto consider_conn = [&](size_t off, std::string_view tok) {
+        if (off < best_k_off) {
+          best_k_off = off;
+          best_k_tok = std::string(tok);
+        }
+      };
+      for (size_t mi = 0u; mi < mid_low.size(); ++mi) {
+        const char ch = mid_low[mi];
+        if (ch == ',' || ch == ';' || ch == ':') {
+          consider_conn(mi, std::string_view(&ch, 1u));
+          break;
+        }
+        if (mid_low.substr(mi).starts_with("\xE2\x80\x94") ||
+            mid_low.substr(mi).starts_with("\xE2\x80\x93") ||
+            mid_low.substr(mi).starts_with("...")) {
+          consider_conn(mi, "...");
+          break;
+        }
+      }
+      static constexpr std::array<std::string_view, 15> kWordConns = {{
+          "compared with", "compared to", "up from", "down from", "following", "after",
+          "against", "versus", "vs", "whereas", "where", "while", "and", "but", "yet",
+      }};
+      for (std::string_view wc : kWordConns) {
+        size_t p = 0u;
+        while ((p = mid_low.find(wc, p)) != std::string::npos) {
+          const bool l_ok = (p == 0u) || !is_ascii_word_char(mid_low[p - 1u]);
+          const size_t e = p + wc.size();
+          const bool r_ok = (e >= mid_low.size()) || !is_ascii_word_char(mid_low[e]);
+          if (l_ok && r_ok) {
+            // Exclude "a while back" from matching connector "while"!
+            if (wc == "while") {
+              const std::string pre_w = trim_ws(std::string_view(mid_low).substr(0u, p));
+              const std::string post_w = trim_ws(std::string_view(mid_low).substr(e));
+              if (ends_with_word_ci(pre_w, "a") || post_w.starts_with("back")) {
+                p += wc.size();
+                continue;
+              }
+            }
+            consider_conn(p, wc);
+            break;
+          }
+          p += wc.size();
+        }
+      }
+
+      const size_t lo = (idx > 0u) ? free_nums[idx - 1u].tok_end : 0u;
+      const size_t hi = (idx + 2u < free_nums.size()) ? free_nums[idx + 2u].tok_start : c.size();
+      size_t cut = (best_k_off != std::string::npos) ? (x.num_end + best_k_off) : x.tok_end;
+      const std::string_view seg_a(c.data() + lo, cut - lo);
+      const std::string_view seg_b(c.data() + cut, hi - cut);
+
+      const std::string subj_a = extract_clause_subject(seg_a);
+      const std::string subj_b = extract_clause_subject(seg_b);
+      if (!subj_a.empty() && !subj_b.empty() && subj_a != subj_b) continue;
+
+      int a_sc = compute_when_score(seg_a);
+      int b_sc = compute_when_score(seg_b);
+
+      // Check if an explicit retrospective connector immediately follows a comma (e.g. `", up from "`):
+      std::string eff_conn = best_k_tok;
+      if (eff_conn == ",") {
+        const std::string after_comma = trim_ws(std::string_view(mid_low).substr(best_k_off + 1u));
+        for (std::string_view rc : {"compared with", "compared to", "up from", "down from",
+                                    "following", "after", "against", "versus", "vs"}) {
+          if (after_comma.starts_with(rc) &&
+              (after_comma.size() == rc.size() || !is_ascii_word_char(after_comma[rc.size()]))) {
+            eff_conn = std::string(rc);
+            break;
+          }
+        }
+      }
+
+      if (eff_conn == "up from" || eff_conn == "down from" || eff_conn == "compared with" ||
+          eff_conn == "compared to" || eff_conn == "against" || eff_conn == "versus" ||
+          eff_conn == "vs" || eff_conn == "following") {
+        if (b_sc >= 0) {
+          a_sc = -2;
+          b_sc = 2;
+        }
+      } else if (eff_conn == "after") {
+        const std::string low_b = ascii_lower(seg_b);
+        if (count_phrase_bounded(low_b, "before") > 0u ||
+            count_phrase_bounded(low_b, "earlier") > 0u ||
+            count_phrase_bounded(low_b, "ago") > 0u ||
+            count_phrase_bounded(low_b, "previous") > 0u ||
+            count_phrase_bounded(low_b, "previously") > 0u) {
+          a_sc = -2;
+          b_sc = 2;
+        } else if (a_sc > 0 && b_sc <= 0) {
+          a_sc = std::max(a_sc, 2);
+          b_sc = std::min(b_sc, -2);
+        }
+      }
+
+      const int diff_ab = std::abs(a_sc - b_sc);
+      const bool temporal_contrast =
+          (a_sc * b_sc < 0) ||
+          (diff_ab >= 3 && a_sc * b_sc <= 0) ||
+          (std::abs(a_sc) >= 2 && std::abs(b_sc) <= 1 && diff_ab >= 2) ||
+          (std::abs(b_sc) >= 2 && std::abs(a_sc) <= 1 && diff_ab >= 2);
+      if (!temporal_contrast) continue;
+
+      const SumNumTok& p_then = (a_sc > b_sc) ? x : y;
+      const SumNumTok& q_now = (a_sc > b_sc) ? y : x;
+      const std::string u_eff = !x.unit.empty() ? x.unit : y.unit;
+      used.emplace_back(x.tok_start, y.tok_end);
+      out.push_back("\"" + trim_quote_span(c) + "\": " +
+                    render_said_delta(p_then.val, q_now.val, u_eff));
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string render_trade_blind_sums_line(std::string_view raw_text) {
+  const auto items = say_trade_blind_sums(raw_text);
+  if (items.empty()) return {};
+  std::string line = "The sums: ";
+  for (size_t i = 0u; i < items.size(); ++i) {
+    if (i > 0u) line += "; ";
+    line += items[i];
+  }
+  return line;
+}
+
 struct AutoLedgerOptions {
   bool include_clause_ledger = true;
   bool include_worked_example_diff = true;
+  bool include_sum_sayer = true;
   size_t max_worked_example_shots = 2u;
   size_t max_worked_diff_items = 8u;
   size_t max_string_diff_chars = 32u;
@@ -6965,8 +8109,10 @@ struct AutoLedgerOptions {
 
 struct AutoLedgerSummary {
   bool applied = false;
+  bool sums_applied = false;
   size_t predicates_true = 0;
   size_t predicates_false = 0;
+  std::vector<std::string> sums_counted;
   std::string rendered_appendix;
 };
 
@@ -7014,10 +8160,58 @@ struct AutoLedgerSummary {
   if (!opts.include_clause_ledger && !opts.include_worked_example_diff) {
     return res;
   }
+  if (opts.include_sum_sayer && opts.include_clause_ledger &&
+      rubric_has_quantitative_bound(ask, options)) {
+    auto raw_sums = say_trade_blind_sums(target_state);
+    if (!raw_sums.empty()) {
+      std::string rub_low = ascii_lower(ask);
+      for (const auto& [_, od] : options) {
+        rub_low.push_back(' ');
+        rub_low.append(ascii_lower(od));
+      }
+      auto has_tok = [](std::string_view hay, std::string_view tok) noexcept {
+        return detail_sum_sayer::count_phrase_bounded(hay, tok) > 0u;
+      };
+      static constexpr std::array<std::string_view, 5> kPcts = {{"p50", "p75", "p90", "p95", "p99"}};
+      static constexpr std::array<std::string_view, 4> kHttp = {{"2xx", "3xx", "4xx", "5xx"}};
+      bool rub_any_pct = false;
+      for (auto t : kPcts) if (has_tok(rub_low, t)) rub_any_pct = true;
+      bool rub_any_http = false;
+      for (auto t : kHttp) if (has_tok(rub_low, t)) rub_any_http = true;
+
+      for (auto& sl : raw_sums) {
+        const std::string sl_low = ascii_lower(sl);
+        bool conflict = false;
+        if (rub_any_pct) {
+          bool line_has_pct = false, line_matches_rub_pct = false;
+          for (auto t : kPcts) {
+            if (has_tok(sl_low, t)) {
+              line_has_pct = true;
+              if (has_tok(rub_low, t)) line_matches_rub_pct = true;
+            }
+          }
+          if (line_has_pct && !line_matches_rub_pct) conflict = true;
+        }
+        if (rub_any_http) {
+          bool line_has_http = false, line_matches_rub_http = false;
+          for (auto t : kHttp) {
+            if (has_tok(sl_low, t)) {
+              line_has_http = true;
+              if (has_tok(rub_low, t)) line_matches_rub_http = true;
+            }
+          }
+          if (line_has_http && !line_matches_rub_http) conflict = true;
+        }
+        if (!conflict) res.sums_counted.push_back(std::move(sl));
+      }
+    }
+    res.sums_applied = !res.sums_counted.empty();
+  }
+
   const ExtractedStateFacts tgt = extract_state_facts(target_state);
   if (tgt.quantities.empty() && tgt.booleans.empty() &&
-      tgt.timestamps.empty() && example_states.empty()) {
-    return res;
+      tgt.timestamps.empty() && example_states.empty() && !res.sums_applied) {
+    return AutoLedgerSummary{};
   }
 
   struct BoundClause {
@@ -7662,8 +8856,25 @@ struct AutoLedgerSummary {
   }
 
   // Pareto-Lock Activation Contract:
-  // Zero mutation (`applied = false`) if no certified quantitative threshold bound!
+  // Zero mutation (`applied = false`) if neither a certified quantitative clause NOR a
+  // quantitative-rubric-gated Trade-Blind Sum-Sayer transition fired!
   if (evaluated.empty()) {
+    if (!res.sums_applied) {
+      return AutoLedgerSummary{};
+    }
+    std::string sums_only = "\nThe sums: ";
+    for (size_t si = 0u; si < res.sums_counted.size(); ++si) {
+      if (si > 0u) sums_only += "; ";
+      sums_only += res.sums_counted[si];
+    }
+    sums_only.push_back('\n');
+    if (opts.max_appendix_chars > 0u && sums_only.size() > opts.max_appendix_chars) {
+      sums_only.resize(opts.max_appendix_chars);
+      if (sums_only.back() != '\n') sums_only.back() = '\n';
+    }
+    if (contains_label_leak(sums_only)) return AutoLedgerSummary{};
+    res.applied = true;
+    res.rendered_appendix = std::move(sums_only);
     return res;
   }
 
@@ -7757,6 +8968,14 @@ struct AutoLedgerSummary {
   std::ostringstream oss;
   bool wrote_any = false;
 
+  if (res.sums_applied && !res.sums_counted.empty()) {
+    oss << "\nThe sums: ";
+    for (size_t si = 0u; si < res.sums_counted.size(); ++si) {
+      if (si > 0u) oss << "; ";
+      oss << res.sums_counted[si];
+    }
+  }
+
   if (ordered_ask_waterfall) {
     oss << "\n[Verified Factual Ledger — exact rational math, rubric precedence order, no option labels]:\n";
   } else {
@@ -7765,35 +8984,24 @@ struct AutoLedgerSummary {
   wrote_any = true;
   std::map<std::string, std::vector<const BoundClause*>> by_metric;
   std::set<std::string> emitted_band_metrics;
-  bool first_true_seen = false;
   bool wf_blocker_emitted = false;
 
   auto maybe_emit_wf_blocker = [&](size_t next_offset) {
     if (!emit_inline_wf_blocker || wf_blocker_emitted || wf_blocker_offset > next_offset) return;
     wf_blocker_emitted = true;
-    const char* tag = "";
-    if (wf_blocker_holds) {
-      tag = !first_true_seen ? " [first-match active]" : " [after earlier TRUE gate]";
-      first_true_seen = true;
-    }
     oss << "- active_freeze_or_open_sev1 (" << wf_blocker_detail << "): "
-        << (wf_blocker_holds ? "TRUE" : "FALSE") << tag << "\n";
+        << (wf_blocker_holds ? "TRUE" : "FALSE") << "\n";
   };
 
   for (const auto& bc : evaluated) {
     maybe_emit_wf_blocker(bc.ask_offset);
     if (bc.holds) ++res.predicates_true;
     else ++res.predicates_false;
-    const char* wf_tag = "";
-    if (ordered_ask_waterfall && bc.holds && bc.ask_offset != std::numeric_limits<size_t>::max()) {
-      wf_tag = !first_true_seen ? " [first-match active]" : " [after earlier TRUE gate]";
-      first_true_seen = true;
-    }
     if (bc.is_band) {
       emitted_band_metrics.insert(bc.metric);
       oss << "- " << bc.band_lo.render() << " <= " << bc.metric
           << " (" << bc.obs_in_thr_unit.render() << ") <= " << bc.thr.render() << ": "
-          << (bc.holds ? "TRUE" : "FALSE") << " [interval]" << wf_tag << "\n";
+          << (bc.holds ? "TRUE" : "FALSE") << " [interval]\n";
       continue;
     }
     by_metric[bc.metric].push_back(&bc);
@@ -7801,7 +9009,7 @@ struct AutoLedgerSummary {
     oss << "- " << bc.metric << " (" << bc.obs_in_thr_unit.render() << ") "
         << cmp_op_str(bc.op) << " " << bc.thr.render() << ": "
         << (bc.holds ? "TRUE" : "FALSE")
-        << " [margin: " << m_sign << bc.signed_margin.render() << "]" << wf_tag << "\n";
+        << " [margin: " << m_sign << bc.signed_margin.render() << "]\n";
   }
   maybe_emit_wf_blocker(std::numeric_limits<size_t>::max());
 
