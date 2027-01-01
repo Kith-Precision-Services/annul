@@ -196,6 +196,8 @@ void print_usage(const char* argv0) {
       << "  --ast-model <path>              AstAudioTagger 527-class specialist (.gguf Q8_0 or dir)\n"
       << "  --media-root <dir>              Allowed root directory for O_NOFOLLOW local media ingest\n"
       << "  --vision-max-tokens <N>         Max merged vision tokens per image/frame (default: 1024)\n"
+      << "  --grounded-visual-facts         Emit grounded visual determinist header (color/shape/OCR/ROI/tier)\n"
+      << "  --auto-roi-crop                 Auto-crop sparse non-primitive image canvases to tight ROI\n"
       << "  --biweave-tts-url <url>         Loopback-only Track-3 TTS sidecar URL (/v1/audio/speech)\n"
       << "  --biweave-tts-backend <name>    Track-3 TTS backend: qwen3_tts_12hz | voxcpm2\n"
       << "  --biweave-tts-timeout-ms <N>    Track-3 TTS sidecar HTTP timeout in ms (default: 15000)\n"
@@ -688,6 +690,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         err = "invalid --vision-max-tokens";
         return false;
       }
+    } else if (a == "--grounded-visual-facts") {
+      opts.srv.grounded_visual_facts = true;
+    } else if (a == "--auto-roi-crop") {
+      opts.srv.auto_roi_crop = true;
     } else if (a == "--biweave-tts-url") {
       opts.srv.biweave_tts_url = std::string(need());
     } else if (a == "--biweave-tts-backend") {

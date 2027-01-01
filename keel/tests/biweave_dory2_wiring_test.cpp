@@ -661,6 +661,29 @@ void test_dory2_http_multimodal_parsing_and_prefix_cache() {
     assert(parsed_mm.media_facts.audio_streams.size() == 1u);
   }
 
+  // 2b. Opt-in grounded visual fact header emission preserves exact scatter count.
+  {
+    sd2::Dory2MultimodalRequest grounded_mm;
+    std::string prompt, err;
+    sd2::Dory2MultimodalParseOptions gopts{};
+    gopts.allow_vision = true;
+    gopts.allow_audio = true;
+    gopts.vision_max_tokens = 1024;
+    gopts.emit_grounded_visual_facts = true;
+    assert(sd2::parse_dory2_chat_messages_json(mm_msgs, false, gopts, prompt, grounded_mm, err));
+    bool saw_grounded = false;
+    for (const auto& seg : grounded_mm.segments) {
+      if (seg.kind == sd2::Dory2PromptSegmentKind::TemplateText &&
+          seg.text.find("fg_color=") != std::string::npos &&
+          seg.text.find("tier=") != std::string::npos &&
+          seg.text.find("]<|boi|>") != std::string::npos) {
+        saw_grounded = true;
+      }
+    }
+    assert(saw_grounded);
+    assert(grounded_mm.vision_clips.size() == 1u && grounded_mm.vision_clips[0].num_merged_tokens == 64);
+  }
+
   // 3. Piecewise tokenization on BOTH stock text-only vocab and multimodal vocab.
   for (bool with_mm : {false, true}) {
     const auto& tok = with_mm ? mm_tok : stock_tok;

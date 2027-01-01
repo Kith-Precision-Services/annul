@@ -706,6 +706,8 @@ struct Dory2MmServerConfig {
   std::string ast_model_dir;
   std::string media_root;
   int32_t vision_max_tokens{1024};
+  bool grounded_visual_facts{false};
+  bool auto_roi_crop{false};
   std::string biweave_tts_url;
   kps::keel::biweave_tts::BiweaveTtsBackend biweave_tts_backend{
       kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz};
@@ -5031,7 +5033,7 @@ class Dory2MmServer {
         if (mit != fields.end() && !mit->second.empty()) {
           const kps::serve::dory2::Dory2MultimodalParseOptions bw_opts{
               engine_.has_vision(), engine_.has_audio(), cfg_.vision_max_tokens, cfg_.media_root,
-              &engine_.modality_bank()};
+              &engine_.modality_bank(), cfg_.grounded_visual_facts, cfg_.auto_roi_crop};
           std::string bw_prompt;
           kps::serve::dory2::Dory2MultimodalRequest bw_mm;
           std::string bw_err;
