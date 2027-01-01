@@ -176,3 +176,31 @@ if(ANNUL_BUILD_TESTS
   endif()
   add_test(NAME annul_biweave_tts_sidecar_test COMMAND annul_biweave_tts_sidecar_test)
 endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_dory2_voice_loop_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_dory2_voice_loop_test.cpp")
+  add_executable(annul_biweave_dory2_voice_loop_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_dory2_voice_loop_test.cpp")
+  target_include_directories(annul_biweave_dory2_voice_loop_test
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  if(TARGET annul_serve_vellum_http AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_dory2_voice_loop_test
+      PRIVATE annul_serve_vellum_http annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  elseif(TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_dory2_voice_loop_test
+      PRIVATE annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(annul_biweave_dory2_voice_loop_test
+      PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_dory2_voice_loop_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_dory2_voice_loop_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_dory2_voice_loop_test COMMAND annul_biweave_dory2_voice_loop_test)
+endif()

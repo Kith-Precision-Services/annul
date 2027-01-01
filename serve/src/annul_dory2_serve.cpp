@@ -32,6 +32,7 @@
 #include "kps/serve/dory2_batch_scheduler.hpp"
 #include "kps/serve/dory2_biweave_http.hpp"
 #include "kps/serve/dory2_prefix_cache.hpp"
+#include "kps/serve/dory2_voice_http.hpp"
 #include "kps/serve/http_edge.hpp"
 
 #include <arpa/inet.h>
@@ -602,6 +603,7 @@ struct DoryApiRequest {
   std::string snapshot_id;
   std::string save_snapshot_id;
   std::optional<bool> reset;
+  kps::serve::dory2::Dory2ChatAudioOutputSpec audio_out;
 
   [[nodiscard]] bool has_multimodal() const noexcept { return multimodal.has_multimodal(); }
 };
@@ -695,6 +697,30 @@ bool parse_dory_request(
       double v = 0;
       if (!cur.parse_number(v)) { err = "invalid loops"; return false; }
       out.loops = static_cast<int32_t>(std::llround(v));
+    } else if (k == "modalities") {
+      cur.skip_ws();
+      if (cur.i < body.size() && body.substr(cur.i, 4) == "null") {
+        cur.i += 4;
+      } else {
+        const size_t mod_start = cur.i;
+        if (!cur.skip_value()) { err = "invalid modalities"; return false; }
+        const std::string_view mod_raw = body.substr(mod_start, cur.i - mod_start);
+        if (!kps::serve::dory2::parse_chat_modalities_json(mod_raw, out.audio_out.want_audio, err)) {
+          return false;
+        }
+      }
+    } else if (k == "audio") {
+      cur.skip_ws();
+      if (cur.i < body.size() && body.substr(cur.i, 4) == "null") {
+        cur.i += 4;
+      } else {
+        const size_t aud_start = cur.i;
+        if (!cur.skip_value()) { err = "invalid audio"; return false; }
+        const std::string_view aud_raw = body.substr(aud_start, cur.i - aud_start);
+        if (!kps::serve::dory2::parse_chat_audio_output_json(aud_raw, out.audio_out, err)) {
+          return false;
+        }
+      }
     } else {
       if (!cur.skip_value()) { err = "malformed JSON request body"; return false; }
     }
@@ -2004,6 +2030,11 @@ int main(int argc, char** argv) {
     };
 
     auto handle_gen = [&](const DoryApiRequest& req, bool is_chat) -> kps::serve::HttpRouteResponse {
+      if (is_chat && req.audio_out.want_audio && !tts_client.is_configured()) {
+        return {503,
+                "{\"error\":{\"message\":\"modalities includes \\\"audio\\\" but Biweave TTS sidecar is not configured (--biweave-tts-url)\"}}",
+                "application/json"};
+      }
       const int32_t loops = (req.loops >= 1 && req.loops <= 4) ? req.loops : opts.eng.default_loops;
       PreparedPrompt prep;
       std::string perr;
@@ -2165,13 +2196,24 @@ int main(int argc, char** argv) {
       }
 
       const std::string text = kps::keel::detokenize_ids(tok_table, generated);
+      std::string audio_field_json;
+      if (is_chat && req.audio_out.want_audio) {
+        int tts_status = 200;
+        std::string tts_err;
+        if (!kps::serve::dory2::synthesize_chat_audio_json_field(
+                tts_client, req.audio_out, text, audio_field_json, tts_status, tts_err)) {
+          return {tts_status,
+                  "{\"error\":{\"message\":\"" + json_escape(tts_err) + "\"}}",
+                  "application/json"};
+        }
+      }
       std::ostringstream oss;
       if (is_chat) {
         oss << "{\"id\":\"dory2-chat\",\"object\":\"chat.completion\",\"model\":\""
             << json_escape(opts.alias)
             << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-            << json_escape(text)
-            << "\"},\"finish_reason\":\"" << finish_reason << "\"}]";
+            << json_escape(text) << "\"" << audio_field_json
+            << "},\"finish_reason\":\"" << finish_reason << "\"}]";
       } else {
         oss << "{\"id\":\"dory2-cmpl\",\"object\":\"text_completion\",\"model\":\""
             << json_escape(opts.alias)
@@ -2189,6 +2231,111 @@ int main(int argc, char** argv) {
           << ",\"completion_tokens\":" << generated.size()
           << ",\"total_tokens\":" << (prep.prompt_ids.size() + generated.size()) << "}}";
       return {200, oss.str(), "application/json"};
+    };
+
+    auto handle_transcription = [&](std::string_view raw_http,
+                                    std::string_view req_body) -> kps::serve::HttpRouteResponse {
+      if (!engine.has_audio()) {
+        return {503,
+                "{\"error\":{\"message\":\"Biweave audio model is not loaded on this server (--biweave-audio-trunk / --biweave-audio-proj)\"}}",
+                "application/json"};
+      }
+      const std::string content_type =
+          kps::serve::dory2::extract_http_header_value(raw_http, "content-type");
+      kps::serve::dory2::Dory2TranscriptionRequest treq{};
+      int parse_status = 400;
+      std::string terr;
+      const kps::serve::dory2::Dory2MultimodalParseOptions tr_mm_opts{
+          false, engine.has_audio(), opts.vision_max_tokens, opts.media_root,
+          &engine.modality_bank()};
+      if (!kps::serve::dory2::parse_dory2_transcription_request(
+              content_type, req_body, tr_mm_opts, treq, parse_status, terr)) {
+        return {parse_status, "{\"error\":{\"message\":\"" + json_escape(terr) + "\"}}",
+                "application/json"};
+      }
+
+      DoryApiRequest dreq{};
+      dreq.multimodal = std::move(treq.multimodal);
+      dreq.max_tokens = treq.max_tokens;
+      dreq.temperature = treq.temperature;
+      dreq.loops = treq.loops;
+      dreq.reset = true;
+
+      PreparedPrompt prep;
+      std::string perr;
+      if (!prepare_prompt(dreq, prep, perr)) {
+        return {400, "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}", "application/json"};
+      }
+
+      const int32_t loops = (dreq.loops >= 1 && dreq.loops <= 4) ? dreq.loops : opts.eng.default_loops;
+      std::vector<uint64_t> generated;
+      std::optional<kps::serve::HttpRouteResponse> early_err;
+      const bool ran = scheduler.run_exclusive([&](auto& eng, kps::serve::dory2::Dory2SlotPrefixCache& cache) {
+        struct ScatterGuard {
+          ActiveDory2Engine* e = nullptr;
+          ~ScatterGuard() { if (e != nullptr) e->clear_pending_multimodal_scatter(); }
+        } scatter_guard{&eng};
+        std::string gerr;
+        if (!eng.reset_slot(0, gerr)) {
+          cache.on_slot_reset(0);
+          early_err = kps::serve::HttpRouteResponse{
+              500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+          return;
+        }
+        cache.on_slot_reset(0);
+        cache.invalidate_slot(0);
+        if (!eng.set_pending_multimodal_scatter(
+                prep.vis_embeds, prep.vis_rows, prep.aud_embeds, prep.aud_rows, gerr)) {
+          early_err = kps::serve::HttpRouteResponse{
+              400, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+          return;
+        }
+        std::vector<float> logits;
+        if (!eng.forward_tokens(0, prep.prompt_ids, loops, &logits, nullptr, gerr)) {
+          cache.invalidate_slot(0);
+          early_err = kps::serve::HttpRouteResponse{
+              500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+          return;
+        }
+        eng.clear_pending_multimodal_scatter();
+
+        for (int32_t step = 0; step < dreq.max_tokens; ++step) {
+          const int32_t nxt = sample_logits(logits, dreq.temperature, 1.0, rng);
+          if (kps::keel::is_eog(tok_table, static_cast<uint64_t>(nxt)) || nxt == 2 || nxt == 11) {
+            break;
+          }
+          const std::string piece = kps::keel::detokenize_id(tok_table, static_cast<uint64_t>(nxt));
+          generated.push_back(static_cast<uint64_t>(nxt));
+          if (piece.find('\n') != std::string::npos) {
+            break;
+          }
+          if (step + 1 < dreq.max_tokens) {
+            int32_t one[1] = {nxt};
+            if (!eng.forward_tokens(0, one, loops, &logits, nullptr, gerr)) {
+              cache.invalidate_slot(0);
+              early_err = kps::serve::HttpRouteResponse{
+                  500, "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}", "application/json"};
+              return;
+            }
+          }
+        }
+        cache.invalidate_slot(0);
+      });
+
+      if (!ran) {
+        return {503, "{\"error\":{\"message\":\"scheduler stopped\"}}", "application/json"};
+      }
+      if (early_err.has_value()) {
+        return *early_err;
+      }
+
+      const std::string raw_transcript = kps::keel::detokenize_ids(tok_table, generated);
+      const std::string transcript = kps::serve::dory2::clean_transcription_output(raw_transcript);
+      std::string resp_body;
+      std::string resp_ctype;
+      kps::serve::dory2::format_transcription_response(
+          transcript, treq.response_format, treq.duration_sec, treq.language, resp_body, resp_ctype);
+      return {200, std::move(resp_body), std::move(resp_ctype)};
     };
 
     // Bind TCP socket cleanly (loopback or explicit IPv4).
@@ -2254,6 +2401,8 @@ int main(int argc, char** argv) {
                << ",\"biweave_audio_ready\":" << (engine.has_audio() ? "true" : "false")
                << ",\"ast_audio_tagger_ready\":" << (engine.has_ast_tagger() ? "true" : "false")
                << ",\"biweave_tts_ready\":" << (tts_client.is_configured() ? "true" : "false")
+               << ",\"biweave_voice_loop_ready\":"
+               << ((engine.has_audio() && tts_client.is_configured()) ? "true" : "false")
                << ",\"biweave_tts_backend\":\""
                << kps::keel::biweave_tts::biweave_tts_backend_name(opts.biweave_tts_backend) << "\""
                << ",\"vision_host_weights_bytes\":" << engine.vision_host_weights_bytes()
@@ -2274,6 +2423,8 @@ int main(int argc, char** argv) {
                   "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(opts.alias) +
                       "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}",
                   "application/json"};
+        } else if (req.method == "POST" && req.target == "/v1/audio/transcriptions") {
+          resp = handle_transcription(raw, req.body_view());
         } else if (req.method == "POST" && req.target == "/v1/audio/speech") {
           if (!tts_client.is_configured()) {
             resp = {503,
