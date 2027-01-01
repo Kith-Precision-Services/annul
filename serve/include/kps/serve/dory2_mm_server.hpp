@@ -5166,8 +5166,17 @@ class Dory2MmServer {
         const auto fields = kps::keel::native_json_wire::object(raw_body);
         auto mit = fields.find("messages");
         if (mit != fields.end() && !mit->second.empty()) {
+          int32_t eff_vis_max_tok = cfg_.vision_max_tokens;
+          if (const auto req_mit = root.get_i64("max_image_tokens"); req_mit.has_value()) {
+            if (*req_mit < 16 || *req_mit > 4096) {
+              http_status = 400;
+              err = "max_image_tokens must be in [16, 4096]";
+              return false;
+            }
+            eff_vis_max_tok = std::min<int32_t>(cfg_.vision_max_tokens, static_cast<int32_t>(*req_mit));
+          }
           const kps::serve::dory2::Dory2MultimodalParseOptions bw_opts{
-              engine_.has_vision(), engine_.has_audio(), cfg_.vision_max_tokens, cfg_.media_root,
+              engine_.has_vision(), engine_.has_audio(), eff_vis_max_tok, cfg_.media_root,
               &engine_.modality_bank(), cfg_.grounded_visual_facts, cfg_.auto_roi_crop};
           std::string bw_prompt;
           kps::serve::dory2::Dory2MultimodalRequest bw_mm;
