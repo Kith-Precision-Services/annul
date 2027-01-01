@@ -1217,7 +1217,7 @@ class BiweaveGpuProjector {
                             GpuPtr{sb + sc_mid_off_}, num_tokens, out_dim_, in_dim_, int32_t{0}, int32_t{1}) ||
             !builder.launch("k_biweave_f32_gemm_tiled",
                             detail::ceil_div_u32(out_dim_, 64), detail::ceil_div_u32(num_tokens, 64), 1u,
-                            256u, 1u, 1u, err,
+                            256u, 1u, 1u, true, err,
                             GpuPtr{sb + sc_mid_off_}, GpuPtr{wb + fc2_w_off_}, GpuPtr{wb + fc2_b_off_},
                             GpuPtr{sb + sc_out_off_}, num_tokens, out_dim_, out_dim_, int32_t{0}, int32_t{0})) {
           return false;
@@ -1448,7 +1448,7 @@ class BiweaveGpuVisionExtractor {
         active_backend_ == BiweaveGpuBackend::Ze) {
       if (clip.has_deferred_gpu_rgb()) {
         int32_t n_toks = 0;
-        std::span<const gemma4::ImageBuffer> one(clip.deferred_gpu_rgb.get(), 1u);
+        std::span<const gemma4::ImageBuffer> one(&clip.deferred_gpu_rgb, 1u);
         return encode_frames_rgb_discrete_gpu(one, /*single_image=*/true, out_merged_4608,
                                               n_toks, err, clip.deferred_max_pixels,
                                               clip.deferred_min_pixels);
