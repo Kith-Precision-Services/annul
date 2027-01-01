@@ -771,6 +771,23 @@ void test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta() {
            std::string::npos);
   }
 
+
+  // 6. v2.8.1 K=4/K=5 Over-Suppression Regression Guard (#72448):
+  //    "Promote to production" / "Rollback to stable" + colon-prefixed multi-sentence state with policy tail
+  {
+    const std::string state =
+        "Telemetry summary: canary error rate is 0.35% well within the 1.0% cap, p99 latency is 190 ms, "
+        "and canary soaked for 75 minutes. Gate note: promotion requires soak >= 60 minutes.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"promote", "Promote to production if error rate <= 0.5% tolerance and p99 latency <= 250 ms and soak >= 60 minutes"},
+        {"hold", "Hold if soak < 60 minutes"},
+        {"rollback", "Rollback to stable if error rate > 0.5% or p99 latency > 250 ms"},
+        {"freeze", "Block during change freeze"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, "Choose K=4 rollout decision.", opts);
+    assert(led.applied);
+    assert((led.predicates_true + led.predicates_false) == 3u);
+  }
   std::printf("[PASS] test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta\n");
 }
 

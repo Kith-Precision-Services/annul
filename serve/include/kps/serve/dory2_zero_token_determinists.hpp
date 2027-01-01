@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 //
-// KPS Serve — Palomar v2.8 Red-Team-Clean Rollout-Gate, Policy-Clause Filter, Lead-Time & Besicovitch
+// KPS Serve — Palomar v2.8.1 Red-Team-Clean & Zero-Over-Suppression Rollout-Gate Determinists
 // Zero-Token Numeric/Comparison Determinists for Tetractys v4 (Dory 2.0):
 //
 //   1. Overflow-Free ExactRational (__int128 gcd-normalized p/q with Euclid continued-fraction
@@ -905,6 +905,7 @@ struct ExtractedStateFacts {
   std::vector<std::string> policy_clauses;
   bool has_homologous_pair = false;
   bool has_explicit_rate_delta_or_tolerance_cue = false;
+  bool has_deploy_start_timestamp = false;
 };
 
 [[nodiscard]] inline std::string normalize_key_ident(std::string_view raw) {
@@ -1500,7 +1501,8 @@ try_parse_arm_tagged_quantity(std::string_view clause) {
       const bool is_prose_container =
           (low_k == "context" || low_k == "text" || low_k == "body" || low_k == "summary" ||
            low_k == "report" || low_k == "telemetry" || low_k == "details" || low_k == "notes" ||
-           low_k == "situation" || low_k == "description" || low_k == "record") &&
+           low_k == "situation" || low_k == "description" || low_k == "record" ||
+           low_k == "scenario" || low_k == "state" || low_k == "narrative") &&
           (v->find('\n') != std::string::npos || v->find(':') != std::string::npos ||
            v->find('|') != std::string::npos || v->size() > 48u);
       if (is_prose_container) {
@@ -1721,6 +1723,11 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
       t == "departs" || t == "departing") {
     return (t.starts_with("depart")) ? "departure_date" : "expiry_date";
   }
+  if (t == "deploy" || t == "deployed" || t == "deployment" || t == "started" ||
+      t == "start" || t == "launched" || t == "launch" || t == "rollout" ||
+      t == "canary" || t == "soak" || t == "soaked" || t == "bake" || t == "baked") {
+    return "deploy_start_date";
+  }
   if (t == "member" || t == "joined" || t == "enrolled" || t == "activated" ||
       t == "opened" || t == "registered" || t == "manufactured") {
     return std::string(t) + "_date";
@@ -1923,10 +1930,22 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
   const auto toks = split_ident_tokens(normalize_key_ident(low));
   for (size_t i = 0u; i < toks.size(); ++i) {
     const auto& t = toks[i];
-    if (t == "requires" || t == "require" || t == "must" || t == "shall" ||
+    if (t == "requires" || t == "require" || t == "shall" ||
         t == "mandates" || t == "mandatory") {
       if (out_governs_comma_list != nullptr) *out_governs_comma_list = true;
       return true;
+    }
+    if (t == "must" && i + 1u < toks.size()) {
+      const auto& nxt = toks[i + 1u];
+      // Do NOT trigger on "decision must be made" / "action must be selected"; trigger on metric constraints!
+      const bool is_decision_meta =
+          (nxt == "be" && i + 2u < toks.size() &&
+           (toks[i + 2u] == "made" || toks[i + 2u] == "chosen" || toks[i + 2u] == "selected" ||
+            toks[i + 2u] == "taken" || toks[i + 2u] == "determined" || toks[i + 2u] == "decided"));
+      if (!is_decision_meta) {
+        if (out_governs_comma_list != nullptr) *out_governs_comma_list = true;
+        return true;
+      }
     }
     if (t == "required" && i + 1u < toks.size() &&
         (toks[i + 1u] == "to" || toks[i + 1u] == "for" || toks[i + 1u] == "minimum" ||
@@ -1939,9 +1958,12 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
            "standard return window", "return window is", "return window of",
            "refund window is", "exchange window is", "policy window is",
            "cancellation window is", "eligibility window is", "grace period is",
-           "warranty period is", "cooling-off period is", "cooling off period is",
-           "well within the ", "within the configured ", "within the allowed "}) {
+           "warranty period is", "cooling-off period is", "cooling off period is"}) {
     if (low.find(pkw) != std::string::npos) return true;
+  }
+  if (low.starts_with("well within ") || low.starts_with("within the ") ||
+      low.starts_with("within configured ") || low.starts_with("within allowed ")) {
+    return true;
   }
   const bool has_obs_buy_verb = std::any_of(
       toks.begin(), toks.end(), [](const std::string& t) {
@@ -2272,6 +2294,16 @@ inline void extract_prose_sentence_facts(
         }
         clauses.push_back(trim_ws(std::string_view(s).substr(start, i - start)));
         start = i + 1u;
+      } else if (s.substr(i).starts_with(" â ") || s.substr(i).starts_with(" â ")) {
+        clauses.push_back(trim_ws(std::string_view(s).substr(start, i - start)));
+        start = i + 5u;
+        i += 4u;
+      } else if (s.substr(i).starts_with(" - ") &&
+                 (rhs_has_measurement_verb(std::string_view(low).substr(i + 2u)) ||
+                  is_policy_requirement_clause(std::string_view(s).substr(i + 3u)))) {
+        clauses.push_back(trim_ws(std::string_view(s).substr(start, i - start)));
+        start = i + 3u;
+        i += 2u;
       } else if (low.substr(i).starts_with(" while ") || low.substr(i).starts_with(" whereas ")) {
         const size_t wlen = low.substr(i).starts_with(" whereas ") ? 9u : 7u;
         clauses.push_back(trim_ws(std::string_view(s).substr(start, i - start)));
@@ -2358,8 +2390,12 @@ inline void extract_prose_sentence_facts(
       continue;
     }
     if (in_sentence_req_list) {
-      out.policy_clauses.push_back(strip_parenthetical_spans(cl));
-      continue;
+      const std::string low_cl_chk = " " + ascii_lower(strip_parenthetical_spans(cl)) + " ";
+      if (!rhs_has_measurement_verb(low_cl_chk)) {
+        out.policy_clauses.push_back(strip_parenthetical_spans(cl));
+        continue;
+      }
+      in_sentence_req_list = false;
     }
     const std::string low_c = ascii_lower(cl);
 
@@ -2632,7 +2668,16 @@ inline void extract_prose_sentence_facts(
         }
       }
     }
-    if (extracted_soak_or_sample) continue;
+    if (extracted_soak_or_sample) {
+      const bool has_other_telemetry_cue =
+          (cl.find('%') != std::string::npos || cl.find('$') != std::string::npos ||
+           low_c.find("error") != std::string::npos || low_c.find("5xx") != std::string::npos ||
+           low_c.find("latency") != std::string::npos || low_c.find("p99") != std::string::npos ||
+           low_c.find("p95") != std::string::npos || low_c.find("budget") != std::string::npos ||
+           low_c.find(" ms") != std::string::npos || low_c.find("ms ") != std::string::npos ||
+           low_c.find(" pp") != std::string::npos || low_c.find("point") != std::string::npos);
+      if (!has_other_telemetry_cue) continue;
+    }
 
     // D0. Pre-noun & transactional prose idioms ("with 62% of the error budget remaining",
     //     "paid $145.00 for the coat", "purchased at a 25% discount", "30% off"):
@@ -2662,6 +2707,31 @@ inline void extract_prose_sentence_facts(
             --nb;
           }
           if (nb < ne) {
+            size_t b_pre0 = (nb > 28u) ? (nb - 28u) : 0u;
+            if (const size_t prev_pct = std::string_view(cl).substr(0u, nb).rfind('%');
+                prev_pct != std::string_view::npos && prev_pct + 1u > b_pre0) {
+              b_pre0 = prev_pct + 1u;
+            }
+            const size_t b_post1 = std::min<size_t>(cl.size(), pct_i + 36u);
+            const auto b_pre_t = split_ident_tokens(
+                normalize_key_ident(std::string_view(cl).substr(b_pre0, nb - b_pre0)));
+            const auto b_post_t = split_ident_tokens(
+                normalize_key_ident(std::string_view(cl).substr(pct_i + 1u, b_post1 - (pct_i + 1u))));
+            const bool pre_is_rate = std::any_of(
+                b_pre_t.begin(), b_pre_t.end(),
+                [](const std::string& t) { return t == "rate" || t == "rates" || t == "latency" || t == "p99"; });
+            const bool pre_has_budget = std::any_of(
+                b_pre_t.begin(), b_pre_t.end(),
+                [](const std::string& t) { return t == "budget" || t == "allowance" || t == "reserve"; });
+            const bool post_has_budget = std::any_of(
+                b_post_t.begin(), b_post_t.end(),
+                [](const std::string& t) {
+                  return t == "budget" || t == "allowance" || t == "remaining" ||
+                         t == "remain" || t == "left";
+                });
+            if ((!pre_has_budget && !post_has_budget) || (pre_is_rate && !pre_has_budget)) {
+              continue;
+            }
             if (auto bq = ExactRational::parse_decimal(std::string_view(cl).substr(nb, ne - nb))) {
               out.quantities.try_emplace(
                   "remaining_error_budget", TypedQuantity{*bq, *lookup_unit("%")});
@@ -2814,10 +2884,20 @@ inline void extract_prose_sentence_facts(
     }};
     for (std::string_view cop : kCopulas) {
       if (const size_t cp = low_c.find(cop); cp != std::string::npos) {
-        const std::string subj = strip_subject_stopwords(std::string_view(cl).substr(0u, cp));
+        std::string raw_lhs_d = std::string(std::string_view(cl).substr(0u, cp));
+        if (extracted_soak_or_sample) {
+          const std::string low_lhs_d = ascii_lower(raw_lhs_d);
+          for (std::string_view sb_end : {" soak ", " bake ", " soaking ", " baking "}) {
+            if (const size_t sbp = low_lhs_d.rfind(sb_end); sbp != std::string::npos) {
+              raw_lhs_d = trim_ws(std::string_view(raw_lhs_d).substr(sbp + sb_end.size()));
+              break;
+            }
+          }
+        }
+        const std::string subj = strip_subject_stopwords(raw_lhs_d);
         if (subj.empty()) continue;
         std::string rhs = trim_ws(std::string_view(cl).substr(cp + cop.size()));
-        for (std::string_view cut_kw : {" across ", " over ", " after "}) {
+        for (std::string_view cut_kw : {" across ", " over ", " after ", " with ", " well within ", " within the "}) {
           if (const size_t kp = ascii_lower(rhs).find(cut_kw); kp != std::string::npos) {
             const std::string after_cut = trim_ws(std::string_view(rhs).substr(kp + cut_kw.size()));
             const auto ac_toks = split_ident_tokens(normalize_key_ident(after_cut));
@@ -3231,7 +3311,17 @@ inline void extract_prose_paragraph_facts(
       key = std::string(canonicalize_arm_token(base_key)) + "_" + inline_arm_metric;
     }
     if (key.size() > 64u) continue;
-    if (is_policy_requirement_clause(orig_raw_k) || is_policy_requirement_clause(raw_v)) {
+    const bool key_is_policy_header =
+        is_policy_requirement_clause(orig_raw_k) ||
+        base_key == "policy" || base_key == "gate_policy" || base_key == "return_policy" ||
+        base_key == "requirements" || base_key == "gate_requirements" ||
+        base_key == "standard_return_window" || base_key == "return_window";
+    const std::string trim_rv = trim_ws(raw_v);
+    const bool rv_is_direct_inequality =
+        (trim_rv.starts_with(">=") || trim_rv.starts_with("<=") ||
+         trim_rv.starts_with(">") || trim_rv.starts_with("<")) &&
+        (trim_rv.find('.') == std::string::npos || trim_rv.size() <= 24u);
+    if (key_is_policy_header || rv_is_direct_inequality) {
       out.policy_clauses.push_back(strip_parenthetical_spans(seg));
       continue;
     }
@@ -3356,6 +3446,22 @@ inline void extract_prose_paragraph_facts(
     }
     return false;
   };
+  auto is_deploy_start_ts_key = [](std::string_view k) noexcept {
+    for (const auto& t : split_ident_tokens(k)) {
+      if (t == "deploy" || t == "deployed" || t == "deployment" || t == "start" ||
+          t == "started" || t == "launch" || t == "launched" || t == "rollout" ||
+          t == "canary" || t == "soak" || t == "soaked" || t == "bake" || t == "baked") {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const auto& ts_item : out.timestamps) {
+    if (is_deploy_start_ts_key(ts_item.key)) {
+      out.has_deploy_start_timestamp = true;
+      break;
+    }
+  }
   auto strip_ts_key_suffix = [](std::string stem) {
     for (std::string_view suf : {"_timestamp", "_datetime", "_date", "_time", "_at", "_ts"}) {
       if (stem.size() > suf.size() && stem.ends_with(suf)) {
@@ -3973,7 +4079,10 @@ struct RubricThreshold {
           (low[k] == ',' && !is_thousands_comma_at(low, k))) {
         after_sep = k + 1u;
       } else {
-        for (std::string_view ckw : {" and ", " or ", " if ", " when ", " unless ", " while "}) {
+        for (std::string_view ckw : {
+                 " and ", " or ", " but ", " however ", " yet ", " except ",
+                 " although ", " though ", " whereas ", " provided ",
+                 " if ", " when ", " unless ", " while "}) {
           if (k + ckw.size() <= op_idx &&
               std::string_view(low).substr(k, ckw.size()) == ckw) {
             after_sep = k + ckw.size();
@@ -4003,8 +4112,10 @@ struct RubricThreshold {
         lim = k;
         break;
       }
-      for (std::string_view stop_kw :
-           {" and ", " or ", " if ", " when ", " unless ", " then ", " else ", " while ", " otherwise"}) {
+      for (std::string_view stop_kw : {
+               " and ", " or ", " but ", " however ", " yet ", " except ",
+               " although ", " though ", " whereas ", " provided ",
+               " if ", " when ", " unless ", " then ", " else ", " while ", " otherwise"}) {
         if (k == p) {
           const std::string_view lead_kw = stop_kw.substr(1u);
           if (k + lead_kw.size() <= lim &&
@@ -4039,12 +4150,21 @@ struct RubricThreshold {
         break;
       }
     }
+    auto is_strict_comparative_ref_arm = [](std::string_view tok, bool allow_broad_synonym) noexcept {
+      if (tok == "baseline" || tok == "control" || tok == "ctrl" || tok == "incumbent") return true;
+      if (allow_broad_synonym) {
+        return canonicalize_arm_token(tok) == "baseline";
+      }
+      return false;
+    };
     for (std::string_view cp : kCompPreps) {
       if (comp_tail.starts_with(cp)) {
+        const bool strong_comp_prep =
+            (cp != "of " && cp != "from ");
         const auto ttoks = split_ident_tokens(normalize_key_ident(comp_tail.substr(cp.size())));
         bool refs_base_arm = false;
         for (const auto& tt : ttoks) {
-          if (canonicalize_arm_token(tt) == "baseline") {
+          if (is_strict_comparative_ref_arm(tt, strong_comp_prep && tt != "production" && tt != "prod" && tt != "stable")) {
             refs_base_arm = true;
             break;
           }
@@ -4106,10 +4226,22 @@ struct RubricThreshold {
                  st == "5xx" || st == "4xx" || st == "sample" || st == "observation" ||
                  st == "tolerance" || st == "diff" || st == "delta";
         });
-    if (has_direct_telemetry_or_soak_noun &&
-        (!seg_has_domain_subject(rt.context_words) ||
-         std::find(tail_toks.begin(), tail_toks.end(), "tolerance") != tail_toks.end())) {
+    if (has_direct_telemetry_or_soak_noun && !seg_has_domain_subject(rt.context_words)) {
       rt.post_anchor_words = normalize_key_ident(tail);
+    } else if (!tail_toks.empty() && tail_toks.front() == "tolerance") {
+      const auto pre_ctx_toks = split_ident_tokens(rt.context_words);
+      const bool pre_has_non_fault_subject = std::any_of(
+          pre_ctx_toks.begin(), pre_ctx_toks.end(), [](const std::string& ct) {
+            const std::string cst = canonical_metric_token(ct);
+            return cst == "p99" || cst == "p95" || cst == "p90" || cst == "p75" ||
+                   cst == "p50" || cst == "p999" || cst == "latency" || cst == "rtt" ||
+                   cst == "ttfb" || cst == "soak" || cst == "bake" || cst == "budget" ||
+                   cst == "allowance" || cst == "reserve" || cst == "sample" ||
+                   cst == "observation";
+          });
+      if (!pre_has_non_fault_subject && rt.post_anchor_words.empty()) {
+        rt.post_anchor_words = "tolerance";
+      }
     }
   };
 
@@ -4117,33 +4249,50 @@ struct RubricThreshold {
   // or `"above control by 0.20%"`!
   auto detect_pre_comparative_baseline = [](RubricThreshold& rt) {
     const auto toks = split_ident_tokens(rt.context_words);
-    auto is_comp_prep_tok = [](const std::string& w) noexcept {
+    auto is_strong_delta_prep = [](const std::string& w) noexcept {
       return w == "exceeds" || w == "exceed" || w == "above" || w == "over" ||
-             w == "below" || w == "under" || w == "from" || w == "of" ||
-             w == "vs" || w == "versus" || w == "than" || w == "to" ||
-             w == "with" || w == "against" || w == "within" || w == "compared";
+             w == "below" || w == "under" || w == "vs" || w == "versus" ||
+             w == "than" || w == "against" || w == "compared";
     };
     for (size_t i = 0u; i < toks.size(); ++i) {
-      if (canonicalize_arm_token(toks[i]) == "baseline") {
-        size_t prev_i = i;
-        while (prev_i > 0u &&
-               (toks[prev_i - 1u] == "the" || toks[prev_i - 1u] == "a" ||
-                toks[prev_i - 1u] == "an" || toks[prev_i - 1u] == "its")) {
-          --prev_i;
+      // STRICT GUARD: Never let deployment stage nouns (`"Promote to production"`, `"Rollback to stable"`,
+      // `"Rollback to previous"`, `"of production"`) masquerade as comparative baseline deltas!
+      const auto& arm_w = toks[i];
+      const bool is_strict_base =
+          (arm_w == "baseline" || arm_w == "control" || arm_w == "ctrl" || arm_w == "incumbent");
+      if (!is_strict_base) continue;
+
+      size_t prev_i = i;
+      while (prev_i > 0u &&
+             (toks[prev_i - 1u] == "the" || toks[prev_i - 1u] == "a" ||
+              toks[prev_i - 1u] == "an" || toks[prev_i - 1u] == "its")) {
+        --prev_i;
+      }
+      const bool has_compared_to_or_with =
+          (prev_i >= 2u && (toks[prev_i - 1u] == "to" || toks[prev_i - 1u] == "with") &&
+           (toks[prev_i - 2u] == "compared" || toks[prev_i - 2u] == "relative"));
+      const bool has_from_or_of_baseline =
+          (prev_i > 0u && (toks[prev_i - 1u] == "from" ||
+                           (toks[prev_i - 1u] == "of" && prev_i >= 2u &&
+                            (toks[prev_i - 2u] == "within" || toks[prev_i - 2u] == "diff" ||
+                             toks[prev_i - 2u] == "difference" || toks[prev_i - 2u] == "delta" ||
+                             toks[prev_i - 2u] == "tolerance"))));
+      const bool has_pre_comp =
+          (prev_i > 0u && is_strong_delta_prep(toks[prev_i - 1u])) ||
+          has_compared_to_or_with ||
+          has_from_or_of_baseline;
+      bool has_post_by = false;
+      for (size_t j = i + 1u; j < std::min<size_t>(toks.size(), i + 4u); ++j) {
+        if (toks[j] == "by" ||
+            (toks[j] == "tolerance" && (i == 0u || toks[i - 1u] != "within"))) {
+          has_post_by = true;
+          break;
         }
-        const bool has_pre_comp = (prev_i > 0u && is_comp_prep_tok(toks[prev_i - 1u]));
-        bool has_post_by = false;
-        for (size_t j = i + 1u; j < std::min<size_t>(toks.size(), i + 4u); ++j) {
-          if (toks[j] == "by" || toks[j] == "of" || toks[j] == "tolerance") {
-            has_post_by = true;
-            break;
-          }
-        }
-        if (has_pre_comp || has_post_by) {
-          rt.is_explicit_delta = true;
-          if (prev_i > 0u && (toks[prev_i - 1u] == "below" || toks[prev_i - 1u] == "under")) {
-            rt.is_explicit_drop = true;
-          }
+      }
+      if (has_pre_comp || has_post_by) {
+        rt.is_explicit_delta = true;
+        if (prev_i > 0u && (toks[prev_i - 1u] == "below" || toks[prev_i - 1u] == "under")) {
+          rt.is_explicit_drop = true;
         }
       }
     }
@@ -4665,10 +4814,35 @@ struct BesicovitchBindingFeatures {
       metric_key.ends_with("_elapsed_days") || metric_key.ends_with("_elapsed_time") ||
       metric_key.starts_with("days_since_") || metric_key.starts_with("days_after_");
   if (rt.threshold.unit.dim == UnitDim::Time) {
-    if ((m_is_date_elapsed || m_is_lead_days) &&
-        (r_stems.contains("soak") || r_stems.contains("bake") || r_stems.contains("canary") ||
-         r_stems.contains("latency") || r_stems.contains("p99") || r_stems.contains("p95") ||
-         r_stems.contains("p90") || r_stems.contains("p50"))) {
+    const bool r_wants_latency =
+        r_stems.contains("latency") || r_stems.contains("p99") || r_stems.contains("p95") ||
+        r_stems.contains("p90") || r_stems.contains("p50");
+    if ((m_is_date_elapsed || m_is_lead_days) && r_wants_latency) {
+      return {};
+    }
+    // Allow 2-timestamp `elapsed_time` / `elapsed_days` to represent canary soak ONLY when:
+    //   (a) it is NOT a `*_lead_days` future span and NOT a named retail `purchase_`/`delivery_` span,
+    //   (b) `tgt_facts` has NO explicit scalar `soak`/`bake` metric, AND
+    //   (c) at least one of the 2 timestamps was an explicit `deploy`/`start`/`canary`/`rollout` timestamp!
+    bool state_has_explicit_soak = false;
+    if (tgt_facts != nullptr) {
+      for (const auto& [qk, qv] : tgt_facts->quantities) {
+        if (qv.unit.dim == UnitDim::Time &&
+            (qk.find("soak") != std::string::npos || qk.find("bake") != std::string::npos)) {
+          state_has_explicit_soak = true;
+          break;
+        }
+      }
+    }
+    const bool is_valid_two_ts_deploy_soak =
+        !m_is_lead_days &&
+        (metric_key == "elapsed_time" || metric_key == "elapsed_days") &&
+        tgt_facts != nullptr &&
+        tgt_facts->timestamps.size() == 2u &&
+        tgt_facts->has_deploy_start_timestamp &&
+        !state_has_explicit_soak;
+    if ((m_is_date_elapsed || m_is_lead_days) && !is_valid_two_ts_deploy_soak &&
+        (r_stems.contains("soak") || r_stems.contains("bake") || r_stems.contains("canary"))) {
       return {};
     }
     const bool r_has_past_lifecycle_anchor =
@@ -4732,14 +4906,32 @@ struct BesicovitchBindingFeatures {
   if (metric_is_synth_drop && !rubric_wants_unsigned_drop) return {};
 
   if (rt.threshold.unit.dim != UnitDim::Multiplier) {
+    // Only infer `tolerance_implies_delta` on `%` thresholds when a delta/pp metric for THAT
+    // matching Ratio family (fault vs latency) ACTUALLY EXISTS in `tgt_facts->quantities`, so
+    // single-arm states (`canary_error_rate: 0.42%` with `"error rate tolerance <= 0.5%"`) NEVER
+    // drop to 0 predicates!
     bool tolerance_implies_delta = false;
     if (rt.threshold.unit.dim == UnitDim::Ratio && r_stems.contains("tolerance")) {
-      if (tgt_facts == nullptr || tgt_facts->has_homologous_pair ||
-          tgt_facts->has_explicit_rate_delta_or_tolerance_cue) {
+      if ((m_unit.canonical == "pp") || metric_key.ends_with("_pp") || has_delta_semantics(metric_key)) {
         tolerance_implies_delta = true;
-      } else if ((m_unit.canonical == "pp") || metric_key.ends_with("_pp") ||
-                 has_delta_semantics(metric_key)) {
-        tolerance_implies_delta = true;
+      } else if (tgt_facts != nullptr) {
+        const bool r_is_lat = r_stems.contains("latency") || r_stems.contains("p99") || r_stems.contains("p95");
+        const bool r_is_err = r_stems.contains("error") || r_stems.contains("failure") || r_stems.contains("5xx");
+        for (const auto& [qk, qv] : tgt_facts->quantities) {
+          if (qv.unit.dim != UnitDim::Ratio) continue;
+          const bool q_is_d = (qv.unit.canonical == "pp") || qk.ends_with("_pp") || has_delta_semantics(qk);
+          if (!q_is_d) continue;
+          if (r_is_lat && (qk.find("latency") != std::string::npos || qk.find("p99") != std::string::npos ||
+                           qk.find("p95") != std::string::npos)) {
+            tolerance_implies_delta = true;
+            break;
+          }
+          if (r_is_err && (qk.find("error") != std::string::npos || qk.find("fail") != std::string::npos ||
+                           qk.find("5xx") != std::string::npos)) {
+            tolerance_implies_delta = true;
+            break;
+          }
+        }
       }
     }
     // Also detect sub-baseline Ratio delta tolerance when prose explicitly states a rate delta/tolerance
@@ -4757,7 +4949,9 @@ struct BesicovitchBindingFeatures {
         if ((astem.find("error") != std::string::npos || astem.find("fail") != std::string::npos ||
              astem.find("5xx") != std::string::npos) &&
             rt.threshold.in_base() > ExactRational(0) &&
-            rt.threshold.in_base() < ap.baseline->in_base()) {
+            rt.threshold.in_base() < ap.baseline->in_base() &&
+            (tgt_facts->quantities.contains(astem + "_delta") ||
+             tgt_facts->quantities.contains(astem + "_delta_pp"))) {
           sub_baseline_rate_delta_shorthand = true;
           break;
         }
@@ -5198,14 +5392,18 @@ struct AutoLedgerSummary {
       }
 
       if (best_score <= 0.0) continue;
+      const bool allow_deploy_start_two_ts_soak =
+          (tgt.timestamps.size() == 2u) && tgt.has_deploy_start_timestamp &&
+          (best_metric == "elapsed_time" || best_metric == "elapsed_days");
       const bool is_calendar_scale_threshold =
           (rt.threshold.unit.dim == UnitDim::Time) &&
-          (rt.threshold.unit.to_base >= ExactRational(3600, 1)) &&
-          (rt.context_words.find("soak") == std::string::npos) &&
-          (rt.context_words.find("bake") == std::string::npos) &&
-          (rt.post_anchor_words.find("soak") == std::string::npos) &&
-          (rt.post_anchor_words.find("bake") == std::string::npos) &&
-          (rt.context_words.find("canary") == std::string::npos) &&
+          (rt.threshold.unit.to_base >= ExactRational(3600, 1) || allow_deploy_start_two_ts_soak) &&
+          (allow_deploy_start_two_ts_soak ||
+           ((rt.context_words.find("soak") == std::string::npos) &&
+            (rt.context_words.find("bake") == std::string::npos) &&
+            (rt.post_anchor_words.find("soak") == std::string::npos) &&
+            (rt.post_anchor_words.find("bake") == std::string::npos) &&
+            (rt.context_words.find("canary") == std::string::npos))) &&
           (rt.context_words.find("latency") == std::string::npos) &&
           (rt.context_words.find("p99") == std::string::npos) &&
           (rt.context_words.find("p95") == std::string::npos);
