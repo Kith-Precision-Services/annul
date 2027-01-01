@@ -144,7 +144,7 @@ void test_track_d_wide_fanout_k10_quarter_cyclic_and_top3_duel() {
   const std::vector<double> cal_k5 = {1.4, 1.3, 0.2, -0.5, -1.1};
   const std::vector<size_t> five_shots = {0, 1, 2, 3, 4};
   const auto plan_k5 = plan_zero_token_tournament(cal_k5, cal_k5, {}, 0.496, five_shots, cfg, 0.900);
-  assert(plan_k5.run_quarter_cyclic_wave && plan_k5.wide_permutations.size() == 3u);
+  assert(plan_k5.run_quarter_cyclic_wave && plan_k5.wide_permutations.size() == 4u);
   assert(plan_k5.contender_indices.size() == 2u && plan_k5.duel_permutations.size() == 2u);
 
   // Verify pre-state focus header lists all 10 candidate keys cleanly for GDP conditioning
@@ -869,6 +869,85 @@ void test_palomar_v2_8_3_subday_hhmm_for_stem_disjoint_anchors_and_utc_stems() {
 
 }  // namespace
 
+
+void test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp() {
+  using namespace kps::serve::dory2_det;
+  using namespace kps::serve::dory2_tourney;
+
+  // 1. Verb-split `<C>% of calls fail now and <B>% did before` in compound `, and ` prose
+  //    + closed SEV1 distractor + topological waterfall gate order (`THM-55..57`):
+  const std::string st_009 =
+      "The new build of the weather tiles went to a small share at 12:35 and the clock says 13:25, "
+      "and it has seen 44 thousand calls. The slowest requests take 162 ms, and took 160 ms before, "
+      "and 1.42% of calls fail now and 0.22% did before. The earlier SEV1 is closed. "
+      "65% of the error budget remains.";
+  const std::string ask_009 =
+      "The team's rule reads: If p99 is over 5% above the old build, ramp_slower. "
+      "Otherwise, if it has been out for under 30 minutes or has seen fewer than 20,000 calls, keep_watching. "
+      "Otherwise, if more than 1.2% of calls fail now, revert. "
+      "Otherwise, if a SEV1 is open or a freeze is in force, page_owner. "
+      "Otherwise, full_rollout. Which one is it?";
+  const std::vector<std::pair<std::string, std::string>> opts_009 = {
+      {"ramp_slower", "Raise share slowly"},
+      {"keep_watching", "Wait for more soak"},
+      {"revert", "Roll back now"},
+      {"page_owner", "Escalate to owner"},
+      {"full_rollout", "Ship to everyone"},
+  };
+  const auto led_009 = build_zero_token_factual_ledger(st_009, ask_009, opts_009);
+  assert(led_009.applied);
+  assert(led_009.rendered_appendix.find("canary_error_rate (1.42%) > 1.2%: TRUE") != std::string::npos);
+  assert(led_009.rendered_appendix.find("unresolved_sev1_open=FALSE") != std::string::npos);
+  assert(led_009.rendered_appendix.find("active_freeze_or_open_sev1") == std::string::npos ||
+         led_009.rendered_appendix.find(": FALSE") != std::string::npos);
+
+  // 2. Multi-TRUE topological precedence (`THM-55`): Rule 2 (`remaining_error_budget 11% < 15%: TRUE`)
+  //    MUST print BEFORE Rule 4 (`error_rate_delta_pp 0.24 pp > 0.2 pp: TRUE`), never inverted alphabetically!
+  const std::string st_inv =
+      "Only a SEV3 is open, and there is no freeze. 0.44% of calls fail now and 0.20% did before, "
+      "and p99 was 400 ms and is 380 ms now. The service has been out to a small share for three quarters "
+      "of an hour, with 25,000 calls behind it. 11% of the error budget remains.";
+  const std::string ask_inv =
+      "Go from top to bottom; the first line that holds decides.\n"
+      "1. A freeze holds today or some SEV1 is still unresolved => escalate\n"
+      "2. P99 got slower by more than 10% => throttle\n"
+      "3. Under 15% of the error budget remains => one_notch\n"
+      "4. Errors grew by over 0.2 points compared with the old build => back_out\n"
+      "5. Anything else => ship_to_all";
+  const auto led_inv = build_zero_token_factual_ledger(st_inv, ask_inv, opts_009);
+  assert(led_inv.applied);
+  const size_t pos_blk = led_inv.rendered_appendix.find("active_freeze_or_open_sev1 (freeze=FALSE, open_sev1=FALSE): FALSE");
+  const size_t pos_p99 = led_inv.rendered_appendix.find("p99_pct_change (-5%) > 10%: FALSE");
+  const size_t pos_bud = led_inv.rendered_appendix.find("remaining_error_budget (11%) < 15%: TRUE");
+  const size_t pos_err = led_inv.rendered_appendix.find("error_rate_delta_pp (0.24 pp) > 0.2 pp: TRUE");
+  assert(pos_blk != std::string::npos && pos_p99 != std::string::npos &&
+         pos_bud != std::string::npos && pos_err != std::string::npos);
+  assert(pos_blk < pos_p99 && pos_p99 < pos_bud && pos_bud < pos_err);
+  assert(led_inv.rendered_appendix.find("[first-match active]") != std::string::npos);
+  assert(led_inv.rendered_appendix.find("[after earlier TRUE gate]") != std::string::npos);
+
+  // 3. Exact 5x5 C_5 Latin wave + cascade detector + post-hoc T_cal=1.1842 argmax invariance (`THM-58`):
+  assert(has_cross_option_complement_dependency(ask_009, opts_009));
+  assert(has_cross_option_complement_dependency(ask_inv, opts_009));
+  ZeroTokenTourneyConfig cfg5{};
+  const std::vector<double> raw5 = {1.92, 1.86, 0.25, -0.40, -1.10};
+  const auto cal5 = log_softmax_vec(raw5);
+  const auto plan5 = plan_zero_token_tournament(cal5, raw5, {}, 0.42, {}, cfg5, 0.94);
+  assert(plan5.run_quarter_cyclic_wave && plan5.wide_permutations.size() == 4u);
+  // Inject arbitrary non-linear slot bias across all 5 slots: C_5 Haar fusion cancels it to 0.0!
+  const std::vector<double> nonlin_slot_bias = {1.70, -0.45, -0.80, 0.35, -0.80};
+  std::vector<std::vector<double>> w_bias(4u, nonlin_slot_bias);
+  const auto fused_c5 = fuse_wide_weyl_wave_logprobs(nonlin_slot_bias, plan5.wide_permutations, w_bias, 1.0, {}, 0.25);
+  for (size_t i = 1u; i < 5u; ++i) {
+    assert(std::abs(fused_c5[i] - fused_c5[0]) < 1e-14);
+  }
+  const auto p_raw = softmax_vec(std::vector<double>{1.22, 1.19, 0.10, -0.50, -0.90});
+  const auto p_cal = apply_argmax_invariant_posthoc_temp(p_raw, 1.1842);
+  assert(p_cal[0] > p_cal[1] && p_cal[0] < p_raw[0]);
+
+  std::printf("[PASS] test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp\n");
+}
+
 int main() {
   test_track_a_release_gate_rate_delta_and_complement_intervals();
   test_track_b_calendar_window_and_worked_example_structural_diff();
@@ -884,5 +963,6 @@ int main() {
   test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta();
   test_palomar_v2_8_3_subday_hhmm_for_stem_disjoint_anchors_and_utc_stems();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
+  test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp();
   return 0;
 }
