@@ -1492,6 +1492,36 @@ class NemoChonkAqlEngine {
     return biweave_embed_overrides_.count();
   }
 
+  [[nodiscard]] biweave_gpu::BiweaveGpuOptions make_biweave_gpu_opts() const {
+    biweave_gpu::BiweaveGpuOptions g{};
+    g.require_gpu = false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    g.backend = biweave_gpu::BiweaveGpuBackend::Aql;
+    g.external_aql_runtime = kfd_.get();
+    if (const char* env_hsaco = std::getenv("ANNUL_BIWEAVE_HSACO"); env_hsaco && *env_hsaco) {
+      g.module_path = env_hsaco;
+    } else {
+      g.module_path = opts_.hsaco_path;
+    }
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    g.backend = biweave_gpu::BiweaveGpuBackend::Cuda;
+    g.device_ordinal = opts_.device_ordinal;
+    if (const char* env_cubin = std::getenv("ANNUL_BIWEAVE_CUBIN"); env_cubin && *env_cubin) {
+      g.module_path = env_cubin;
+    } else {
+      g.module_path = opts_.hsaco_path;
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    g.backend = biweave_gpu::BiweaveGpuBackend::Metal;
+    if (const char* env_dir = std::getenv("ANNUL_CATALYST_METAL_DIR"); env_dir && *env_dir) {
+      g.module_path = env_dir;
+    }
+#else
+    g.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+#endif
+    return g;
+  }
+
   // Enforces Trap #4 radial norm guard (`RadialGammaGuard::ForMistralNano()`).
   [[nodiscard]] bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
@@ -1502,7 +1532,7 @@ class NemoChonkAqlEngine {
     const auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForMistralNano(dim);
     return biweave_bank_.load_vision_primary(
         trunk_path, projector_path, cfg, max_image_tokens,
-        biweave::RadialGammaGuard::ForMistralNano(), err);
+        biweave::RadialGammaGuard::ForMistralNano(), err, make_biweave_gpu_opts());
   }
 
   // Enforces Trap #4 radial norm guard (`RadialGammaGuard::ForMistralNano()`).
@@ -1514,13 +1544,13 @@ class NemoChonkAqlEngine {
     const auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForMistralNano(dim);
     return biweave_bank_.load_hearing_primary(
         trunk_path, projector_path, cfg,
-        biweave::RadialGammaGuard::ForMistralNano(), err);
+        biweave::RadialGammaGuard::ForMistralNano(), err, make_biweave_gpu_opts());
   }
 
   [[nodiscard]] bool load_ast_audio_tagger(
       const std::filesystem::path& model_dir,
       std::string& err) {
-    return biweave_bank_.load_ast_audio_tagger(model_dir, err);
+    return biweave_bank_.load_ast_audio_tagger(model_dir, err, make_biweave_gpu_opts());
   }
 
   [[nodiscard]] bool encode_biweave_clips(

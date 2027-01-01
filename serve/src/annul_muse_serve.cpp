@@ -9,6 +9,7 @@
 #include "kps/keel/annul_commit.hpp"
 #include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
+#include "kps/serve/biweave_house_cli.hpp"
 #include "kps/serve/dory2_voice_http.hpp"
 #include "kps/serve/muse_word_check.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -94,6 +95,12 @@ struct CliOptions {
   std::string biweave_vision_proj_path;
   std::string biweave_audio_trunk_path;
   std::string biweave_audio_proj_path;
+  std::string ast_model_dir;
+  bool disable_ast_auto_discover{false};
+  bool grounded_vision_facts{false};
+  bool grounded_audio_facts{false};
+  bool user_set_grounded_vis{false};
+  bool user_set_grounded_aud{false};
   std::string biweave_tts_url;
   kps::keel::biweave_tts::BiweaveTtsBackend biweave_tts_backend{
       kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz};
@@ -619,6 +626,24 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.biweave_audio_trunk_path = std::string(need_val(arg));
     } else if (arg == "--biweave-audio-proj") {
       opts.biweave_audio_proj_path = std::string(need_val(arg));
+    } else if (arg == "--ast-model") {
+      opts.ast_model_dir = std::string(need_val(arg));
+      opts.disable_ast_auto_discover = false;
+    } else if (arg == "--no-ast-model") {
+      opts.ast_model_dir.clear();
+      opts.disable_ast_auto_discover = true;
+    } else if (arg == "--grounded-vision-facts" || arg == "--grounded-visual-facts") {
+      opts.grounded_vision_facts = true;
+      opts.user_set_grounded_vis = true;
+    } else if (arg == "--no-grounded-vision-facts" || arg == "--no-grounded-visual-facts") {
+      opts.grounded_vision_facts = false;
+      opts.user_set_grounded_vis = true;
+    } else if (arg == "--grounded-audio-facts") {
+      opts.grounded_audio_facts = true;
+      opts.user_set_grounded_aud = true;
+    } else if (arg == "--no-grounded-audio-facts") {
+      opts.grounded_audio_facts = false;
+      opts.user_set_grounded_aud = true;
     } else if (arg == "--biweave-tts-url") {
       opts.biweave_tts_url = std::string(need_val(arg));
     } else if (arg == "--biweave-tts-backend") {
@@ -1174,6 +1199,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       return false;
     }
 #endif
+  }
+  if (!opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty() &&
+      !opts.user_set_grounded_vis) {
+    opts.grounded_vision_facts = true;
+  }
+  if (!opts.biweave_audio_trunk_path.empty() && !opts.biweave_audio_proj_path.empty()) {
+    if (!opts.user_set_grounded_aud) opts.grounded_audio_facts = true;
+    if (opts.ast_model_dir.empty() && !opts.disable_ast_auto_discover) {
+      opts.ast_model_dir = kps::serve::discover_sibling_ced_tiny(opts.biweave_audio_trunk_path);
+    }
   }
   if (!opts.biweave_tts_url.empty()) {
     kps::keel::biweave_tts::ParsedLoopbackUrl parsed_tts{};
@@ -3875,7 +3910,8 @@ void append_user_content_with_images(
     bool allow_images,
     bool allow_audio,
     kps::serve::RenderedPrompt& conv,
-    ParsedChatRequest& req) {
+    ParsedChatRequest& req,
+    const kps::keel::biweave_gpu::BiweaveGpuAstTagger* ast_tagger = nullptr) {
   if (val == "null" || val.empty()) return;
   if (val.front() == '"') {
     conv.content(kps::serve::native_json_wire::string(val));
@@ -3904,13 +3940,15 @@ void append_user_content_with_images(
       kps::serve::muse_frame_detail::append_muse_image_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
           allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig,
-          use_biweave ? &req.biweave_clips : nullptr, &req.media_order);
+          use_biweave ? &req.biweave_clips : nullptr, &req.media_order,
+          use_biweave && opts.grounded_vision_facts);
       need_nl = false;
     } else if (is_aud) {
       kps::serve::muse_frame_detail::append_muse_audio_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
           allow_audio, conv, &req.biweave_audio_chunks, &req.vision_sig,
-          &req.media_order, opts.media_root);
+          &req.media_order, opts.media_root,
+          opts.grounded_audio_facts, ast_tagger);
       need_nl = false;
     } else if (is_vid) {
       kps::serve::muse_frame_detail::append_muse_video_part(
@@ -3931,7 +3969,8 @@ ParsedChatRequest parse_openai_chat_request(
     const std::string& json_body,
     const CliOptions& opts,
     bool allow_images = false,
-    bool allow_audio = false) {
+    bool allow_audio = false,
+    const kps::keel::biweave_gpu::BiweaveGpuAstTagger* ast_tagger = nullptr) {
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
   req.frame = opts.frame;
@@ -4221,6 +4260,11 @@ ParsedChatRequest parse_openai_chat_request(
     frame.media_order = &req.media_order;
     frame.vision_sig = &req.vision_sig;
     frame.allowed_media_root = opts.media_root;
+    frame.grounded_vision_facts =
+        (!opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty()) &&
+        opts.grounded_vision_facts;
+    frame.grounded_audio_facts = opts.grounded_audio_facts;
+    frame.ast_tagger = ast_tagger;
     req.page = kps::serve::render_muse_page(frame);
     return req;
   }
@@ -4237,7 +4281,7 @@ ParsedChatRequest parse_openai_chat_request(
     } else if (role == "user") {
       conv.tmpl("<|start|>user<|message|>");
       if (auto cit = mobj.find("content"); cit != mobj.end()) {
-        append_user_content_with_images(cit->second, opts, allow_images, allow_audio, conv, req);
+        append_user_content_with_images(cit->second, opts, allow_images, allow_audio, conv, req, ast_tagger);
       }
       conv.tmpl("<|eot|>");
     } else if (role == "assistant") {
@@ -5364,7 +5408,14 @@ class MuseScheduler {
         << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"biweave_vision_ready\":" << (engine_.has_biweave_vision() ? "true" : "false")
+        << ",\"biweave_vision_backend\":\"" << engine_.biweave_vision_backend_name() << "\""
+        << ",\"biweave_vis_gpu_ready\":" << (engine_.biweave_vis_gpu_ready() ? "true" : "false")
         << ",\"biweave_audio_ready\":" << (engine_.has_biweave_audio() ? "true" : "false")
+        << ",\"biweave_audio_backend\":\"" << engine_.biweave_audio_backend_name() << "\""
+        << ",\"biweave_audio_gpu_active\":" << (engine_.biweave_audio_gpu_active() ? "true" : "false")
+        << ",\"ast_audio_tagger_ready\":" << (engine_.has_ast_tagger() ? "true" : "false")
+        << ",\"ast_gpu_active\":" << (engine_.ast_gpu_active() ? "true" : "false")
+        << ",\"audio_event_model\":\"" << json_escape(engine_.audio_event_model_name()) << "\""
         << ",\"biweave_tts_ready\":" << (biweave_tts_ready_ ? "true" : "false")
         << ",\"biweave_tts_backend\":\""
         << kps::keel::biweave_tts::biweave_tts_backend_name(opts_.biweave_tts_backend) << "\""
@@ -5450,7 +5501,14 @@ class MuseScheduler {
          << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
          << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
          << ",\"biweave_vision_ready\":" << (engine_.has_biweave_vision() ? "true" : "false")
+         << ",\"biweave_vision_backend\":\"" << engine_.biweave_vision_backend_name() << "\""
+         << ",\"biweave_vis_gpu_ready\":" << (engine_.biweave_vis_gpu_ready() ? "true" : "false")
          << ",\"biweave_audio_ready\":" << (engine_.has_biweave_audio() ? "true" : "false")
+         << ",\"biweave_audio_backend\":\"" << engine_.biweave_audio_backend_name() << "\""
+         << ",\"biweave_audio_gpu_active\":" << (engine_.biweave_audio_gpu_active() ? "true" : "false")
+         << ",\"ast_audio_tagger_ready\":" << (engine_.has_ast_tagger() ? "true" : "false")
+         << ",\"ast_gpu_active\":" << (engine_.ast_gpu_active() ? "true" : "false")
+         << ",\"audio_event_model\":\"" << json_escape(engine_.audio_event_model_name()) << "\""
          << ",\"biweave_tts_ready\":" << (biweave_tts_ready_ ? "true" : "false")
          << ",\"biweave_tts_backend\":\""
          << kps::keel::biweave_tts::biweave_tts_backend_name(opts_.biweave_tts_backend) << "\""
@@ -11799,9 +11857,29 @@ int main(int argc, char** argv) {
     }
     std::cerr << "[annul_muse] Biweave Qwen3-ASR shared audio trunk + Muse audio_proj loaded ("
               << (engine.audio_host_weights_bytes() >> 20)
-              << " MiB host weights, biweave_audio_ready=true)\n";
+              << " MiB weights, backend=" << engine.biweave_audio_backend_name()
+              << ", biweave_audio_ready=true)\n";
+  }
+  if (!opts.ast_model_dir.empty()) {
+    if (!engine.load_ast_audio_tagger(opts.ast_model_dir, err)) {
+      std::cerr << "[annul_muse] load_ast_audio_tagger failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Biweave audio event tagger loaded (model="
+              << engine.audio_event_model_name()
+              << ", gpu=" << (engine.ast_gpu_active() ? "true" : "false") << ")\n";
   }
   kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client{};
+  if (!opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty() &&
+      !opts.user_set_grounded_vis) {
+    opts.grounded_vision_facts = true;
+  }
+  if (!opts.biweave_audio_trunk_path.empty() && !opts.biweave_audio_proj_path.empty()) {
+    if (!opts.user_set_grounded_aud) opts.grounded_audio_facts = true;
+    if (opts.ast_model_dir.empty() && !opts.disable_ast_auto_discover) {
+      opts.ast_model_dir = kps::serve::discover_sibling_ced_tiny(opts.biweave_audio_trunk_path);
+    }
+  }
   if (!opts.biweave_tts_url.empty()) {
     if (!tts_client.configure(
             opts.biweave_tts_url, opts.biweave_tts_backend,
@@ -12362,7 +12440,9 @@ int main(int argc, char** argv) {
       ParsedChatRequest req{};
       try {
         const std::string json_body(http_req.body_view());
-        req = parse_openai_chat_request(json_body, opts, engine.has_vision(), engine.has_audio());
+        req = parse_openai_chat_request(
+            json_body, opts, engine.has_vision(), engine.has_audio(),
+            engine.has_ast_tagger() ? &engine.biweave_ast_tagger() : nullptr);
       } catch (const std::exception& ex) {
         res.http_status = 400;
         res.is_error = true;

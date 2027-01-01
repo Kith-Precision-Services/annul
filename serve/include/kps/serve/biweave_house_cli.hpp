@@ -229,6 +229,16 @@ inline void print_biweave_cli_usage(
       bank.slot(kps::keel::biweave::ModalitySlotId::VisionPrimaryQwen4Vit).weights_bytes;
   st.audio_host_weights_bytes =
       bank.slot(kps::keel::biweave::ModalitySlotId::HearingPrimaryQwen3Aut).weights_bytes;
+  st.vision_backend = bank.vision_primary_backend_name();
+  st.audio_backend = bank.hearing_primary_backend_name();
+  st.vision_gpu_active = bank.vision_gpu_active();
+  st.audio_gpu_active = bank.hearing_gpu_active();
+  st.ast_gpu_active = bank.ast_gpu_active();
+  st.vision_graph_captures = bank.vision_graph_captures();
+  st.vision_graph_hits = bank.vision_graph_hits();
+  st.audio_graph_captures = bank.hearing_graph_captures();
+  st.audio_graph_hits = bank.hearing_graph_hits();
+  st.audio_event_model = bank.audio_event_model_name();
   return st;
 }
 

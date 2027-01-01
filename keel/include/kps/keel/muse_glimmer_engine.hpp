@@ -36645,6 +36645,7 @@ class MuseGlimmerEngine {
   std::atomic<uint64_t> pp_vis_shm_seq_{0};
   biweave_vision::BiweaveVisionPipeline biweave_vis_{};
   biweave_audio::BiweaveAudioPipeline biweave_aud_{};
+  biweave_gpu::BiweaveGpuAstTagger biweave_ast_{};
   bool biweave_vis_gpu_ready_ = false;
   bool biweave_vis_offload_host_ = false;
 #if defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
@@ -36681,6 +36682,82 @@ class MuseGlimmerEngine {
   }
   [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
   [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] bool has_ast_tagger() const noexcept { return biweave_ast_.loaded(); }
+  [[nodiscard]] bool ast_gpu_active() const noexcept { return biweave_ast_.gpu_active(); }
+  [[nodiscard]] std::string audio_event_model_name() const {
+    return biweave_ast_.loaded() ? biweave_ast_.model_name() : std::string{};
+  }
+  [[nodiscard]] const biweave_gpu::BiweaveGpuAstTagger& biweave_ast_tagger() const noexcept {
+    return biweave_ast_;
+  }
+  [[nodiscard]] const char* biweave_vision_backend_name() const noexcept {
+    if (!has_biweave_vision()) return "none";
+    if (biweave_vis_gpu_ready()) {
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+      return "aql";
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+      return "cuda";
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+      return "ze";
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+      return "metal";
+#else
+      return "gpu";
+#endif
+    }
+    return "cpu";
+  }
+  [[nodiscard]] const char* biweave_audio_backend_name() const noexcept {
+    return biweave_aud_.loaded() ? biweave_aud_.active_backend_name() : "none";
+  }
+  [[nodiscard]] bool biweave_audio_gpu_active() const noexcept {
+    return biweave_aud_.gpu_active();
+  }
+  [[nodiscard]] biweave_gpu::BiweaveGpuOptions make_biweave_gpu_opts() const {
+    biweave_gpu::BiweaveGpuOptions g{};
+    g.require_gpu = false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    g.backend = biweave_gpu::BiweaveGpuBackend::Aql;
+    g.external_aql_runtime = kfd_.get();
+    if (const char* env_hsaco = std::getenv("ANNUL_BIWEAVE_HSACO"); env_hsaco && *env_hsaco) {
+      g.module_path = env_hsaco;
+    } else {
+      g.module_path = opts_.hsaco_path;
+    }
+#elif defined(ANNUL_HAS_CATALYST_CUDA) && ANNUL_HAS_CATALYST_CUDA
+    g.backend = biweave_gpu::BiweaveGpuBackend::Cuda;
+    g.device_ordinal = opts_.device_ordinal;
+    if (const char* env_cubin = std::getenv("ANNUL_BIWEAVE_CUBIN"); env_cubin && *env_cubin) {
+      g.module_path = env_cubin;
+    } else {
+      g.module_path = opts_.hsaco_path;
+    }
+#elif defined(ANNUL_HAS_CATALYST_ZE) && ANNUL_HAS_CATALYST_ZE
+    g.backend = biweave_gpu::BiweaveGpuBackend::Ze;
+    g.ze_pci_bdf = opts_.ze_pci_bdf;
+    if (const char* env_zebin = std::getenv("ANNUL_BIWEAVE_ZEBIN"); env_zebin && *env_zebin) {
+      g.module_path = env_zebin;
+    } else {
+      g.module_path = opts_.hsaco_path;
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    g.backend = biweave_gpu::BiweaveGpuBackend::Metal;
+    if (const char* env_dir = std::getenv("ANNUL_CATALYST_METAL_DIR"); env_dir && *env_dir) {
+      g.module_path = env_dir;
+    } else if (!opts_.hsaco_path.empty()) {
+      std::error_code ec;
+      const std::filesystem::path p(opts_.hsaco_path);
+      if (std::filesystem::is_directory(p, ec) && !ec) {
+        g.module_path = p.string();
+      } else if (p.has_parent_path()) {
+        g.module_path = p.parent_path().string();
+      }
+    }
+#else
+    g.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+#endif
+    return g;
+  }
   [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
     return biweave_aud_.loaded() ? (biweave_aud_.trunk_bytes() + biweave_aud_.projector_bytes()) : 0u;
   }
@@ -37441,7 +37518,12 @@ class MuseGlimmerEngine {
       std::string& err) {
     auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForMuseGlimmer15();
     if (arch_.dim > 0) cfg.text_hidden_size = arch_.dim;
-    return biweave_aud_.load(trunk_path, projector_path, cfg, err);
+    return biweave_aud_.load(trunk_path, projector_path, cfg, err, make_biweave_gpu_opts());
+  }
+  bool load_ast_audio_tagger(
+      const std::filesystem::path& model_dir,
+      std::string& err) {
+    return biweave_ast_.load(model_dir, err, make_biweave_gpu_opts());
   }
   bool encode_biweave_audio(
       std::span<const float> pcm_16khz_f32,
@@ -38202,12 +38284,31 @@ class MuseGlimmerEngine {
 #else
   biweave_vision::BiweaveVisionPipeline biweave_vis_{};
   biweave_audio::BiweaveAudioPipeline biweave_aud_{};
+  biweave_gpu::BiweaveGpuAstTagger biweave_ast_{};
 
  public:
   [[nodiscard]] bool has_biweave_vision() const noexcept { return biweave_vis_.loaded(); }
   [[nodiscard]] bool biweave_vis_gpu_ready() const noexcept { return false; }
   [[nodiscard]] bool has_biweave_audio() const noexcept { return biweave_aud_.loaded(); }
   [[nodiscard]] bool has_audio() const noexcept { return biweave_aud_.loaded(); }
+  [[nodiscard]] bool has_ast_tagger() const noexcept { return biweave_ast_.loaded(); }
+  [[nodiscard]] bool ast_gpu_active() const noexcept { return false; }
+  [[nodiscard]] std::string audio_event_model_name() const {
+    return biweave_ast_.loaded() ? biweave_ast_.model_name() : std::string{};
+  }
+  [[nodiscard]] const biweave_gpu::BiweaveGpuAstTagger& biweave_ast_tagger() const noexcept {
+    return biweave_ast_;
+  }
+  [[nodiscard]] const char* biweave_vision_backend_name() const noexcept {
+    return biweave_vis_.loaded() ? "cpu" : "none";
+  }
+  [[nodiscard]] const char* biweave_audio_backend_name() const noexcept {
+    return biweave_aud_.loaded() ? biweave_aud_.active_backend_name() : "none";
+  }
+  [[nodiscard]] bool biweave_audio_gpu_active() const noexcept { return false; }
+  bool load_ast_audio_tagger(const std::filesystem::path& model_dir, std::string& err) {
+    return biweave_ast_.load(model_dir, err);
+  }
   [[nodiscard]] size_t audio_host_weights_bytes() const noexcept {
     return biweave_aud_.loaded() ? (biweave_aud_.trunk_bytes() + biweave_aud_.projector_bytes()) : 0u;
   }

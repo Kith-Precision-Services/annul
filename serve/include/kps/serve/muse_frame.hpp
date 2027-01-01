@@ -7,11 +7,13 @@
 // a message's words stay whole, and RenderedPrompt keeps them words.
 #pragma once
 
+#include "kps/keel/biweave_gpu_engine.hpp"
 #include "kps/keel/biweave_media_ingest.hpp"
 #include "kps/keel/muse_vision_config.hpp"
 #include "kps/keel/native_json_constraint.hpp"
 #include "kps/serve/native_json_wire.hpp"
 #include "kps/serve/rendered_prompt.hpp"
+#include "kps/serve/tetractys_media_determinists.hpp"
 
 #include <array>
 #include <charconv>
@@ -225,7 +227,8 @@ inline void append_muse_image_part(
     std::vector<kps::keel::muse_vision::PreprocessedMuseImage>* images,
     uint64_t* vision_sig,
     std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip>* biweave_clips = nullptr,
-    std::vector<MuseMediaOrderItem>* media_order = nullptr) {
+    std::vector<MuseMediaOrderItem>* media_order = nullptr,
+    bool grounded_vision_facts = false) {
   if (!allow_images) {
     throw std::runtime_error("vision model is not loaded on this server");
   }
@@ -271,6 +274,14 @@ inline void append_muse_image_part(
     }
     n_img_toks = clip.num_merged_tokens;
     const size_t idx = biweave_clips->size();
+    if (grounded_vision_facts) {
+      const uint32_t idx1 = static_cast<uint32_t>(idx + 1u);
+      const std::array<uint8_t, 32> zero_sha{};
+      const auto vfacts = kps::serve::tetractys::VisualGeometryDeterminist::analyze(
+          img, clip, idx1, idx1, zero_sha, bcfg.patch_size,
+          static_cast<uint32_t>(std::max<int32_t>(64, vision_max_tokens)));
+      out.content(kps::serve::tetractys::VisualGeometryDeterminist::format_grounded_header(vfacts) + "\n");
+    }
     biweave_clips->push_back(std::move(clip));
     if (media_order) {
       media_order->push_back(MuseMediaOrderItem{MuseMediaKind::BiweaveVisionClip, idx, 0, n_img_toks});
@@ -302,8 +313,13 @@ inline void emit_muse_audio_chunks(
     RenderedPrompt& out,
     std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks,
     uint64_t* vision_sig,
-    std::vector<MuseMediaOrderItem>* media_order) {
+    std::vector<MuseMediaOrderItem>* media_order,
+    bool grounded_audio_facts = false,
+    const kps::keel::biweave_gpu::BiweaveGpuAstTagger* ast_tagger = nullptr) {
+  const uint32_t total_ch = static_cast<uint32_t>(chunks.size());
+  uint32_t ch_idx = 0u;
   for (auto& ch : chunks) {
+    ++ch_idx;
     if (ch.num_audio_tokens <= 0) continue;
     if (vision_sig) {
       if (*vision_sig == 0u) *vision_sig = 14695981039346656037ull;
@@ -311,6 +327,23 @@ inline void emit_muse_audio_chunks(
       *vision_sig = kps::keel::muse_vision::fnv1a_update(*vision_sig, &tag, 1u);
       *vision_sig = kps::keel::muse_vision::fnv1a_update(
           *vision_sig, ch.content_sha256.data(), ch.content_sha256.size());
+    }
+    if (grounded_audio_facts) {
+      kps::keel::ast::AstTagResult ast_res;
+      const kps::keel::ast::AstTagResult* ast_ptr = nullptr;
+      if (ast_tagger != nullptr && ast_tagger->loaded()) {
+        std::string ast_err;
+        if (ast_tagger->tag_waveform(
+                ch.mono_f32, kps::keel::gemma4::kAudioSampleRate, ast_res, ast_err)) {
+          ast_ptr = &ast_res;
+        }
+      }
+      const auto afacts = kps::serve::tetractys::AcousticProsodyDeterminist::analyze(
+          ch.mono_f32, static_cast<int32_t>(kps::keel::gemma4::kAudioSampleRate),
+          ch.num_audio_tokens, ch.content_sha256, ast_ptr);
+      out.content(kps::serve::tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
+                      ch_idx, total_ch, ch.start_ms, ch.end_ms, afacts) +
+                  "\n");
     }
     const int32_t n_aud = ch.num_audio_tokens;
     // Only emit canonical fixed-format timestamp tag and template delimiters (never untrusted text).
@@ -335,7 +368,9 @@ inline void append_muse_audio_part(
     std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks,
     uint64_t* vision_sig,
     std::vector<MuseMediaOrderItem>* media_order = nullptr,
-    std::string_view allowed_media_root = {}) {
+    std::string_view allowed_media_root = {},
+    bool grounded_audio_facts = false,
+    const kps::keel::biweave_gpu::BiweaveGpuAstTagger* ast_tagger = nullptr) {
   if (!allow_audio) {
     throw std::runtime_error("audio model is not loaded on this server");
   }
@@ -403,7 +438,9 @@ inline void append_muse_audio_part(
       throw std::runtime_error("failed to decode input_audio: " + status.message);
     }
   }
-  emit_muse_audio_chunks(std::move(chunks), out, biweave_audio_chunks, vision_sig, media_order);
+  emit_muse_audio_chunks(
+      std::move(chunks), out, biweave_audio_chunks, vision_sig, media_order,
+      grounded_audio_facts, ast_tagger);
 }
 
 inline void append_muse_video_part(
@@ -532,7 +569,10 @@ inline void append_user_content(
     bool allow_audio = false,
     std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>* biweave_audio_chunks = nullptr,
     std::vector<MuseMediaOrderItem>* media_order = nullptr,
-    std::string_view allowed_media_root = {}) {
+    std::string_view allowed_media_root = {},
+    bool grounded_vision_facts = false,
+    bool grounded_audio_facts = false,
+    const kps::keel::biweave_gpu::BiweaveGpuAstTagger* ast_tagger = nullptr) {
   if (!given(v)) return;
   if (v.front() == '"') {
     out.content(wire::string(v));
@@ -556,10 +596,12 @@ inline void append_user_content(
                                           given(field(fields, "video"))));
     if (is_img) {
       append_muse_image_part(
-          fields, allow_images, vision_max_tokens, out, images, vision_sig, biweave_clips, media_order);
+          fields, allow_images, vision_max_tokens, out, images, vision_sig, biweave_clips, media_order,
+          grounded_vision_facts);
     } else if (is_aud) {
       append_muse_audio_part(
-          fields, allow_audio, out, biweave_audio_chunks, vision_sig, media_order, allowed_media_root);
+          fields, allow_audio, out, biweave_audio_chunks, vision_sig, media_order, allowed_media_root,
+          grounded_audio_facts, ast_tagger);
     } else if (is_vid) {
       append_muse_video_part(
           fields, allow_images, allow_audio, vision_max_tokens, out, vision_sig,
@@ -703,6 +745,9 @@ struct MuseFrameRequest {
   std::vector<MuseMediaOrderItem>* media_order = nullptr;
   uint64_t* vision_sig = nullptr;
   std::string_view allowed_media_root;
+  bool grounded_vision_facts = false;
+  bool grounded_audio_facts = false;
+  const kps::keel::biweave_gpu::BiweaveGpuAstTagger* ast_tagger = nullptr;
 };
 
 // The page in the maker's form. Throws where a request holds no messages or a role nobody here knows.
@@ -771,7 +816,8 @@ inline MusePage render_muse_page(const MuseFrameRequest& r) {
       to.tmpl("<|start|>user<|message|>");
       append_user_content(
           field(m, "content"), r.allow_images, r.vision_max_tokens, to, r.images, r.vision_sig,
-          r.biweave_clips, r.allow_audio, r.biweave_audio_chunks, r.media_order, r.allowed_media_root);
+          r.biweave_clips, r.allow_audio, r.biweave_audio_chunks, r.media_order, r.allowed_media_root,
+          r.grounded_vision_facts, r.grounded_audio_facts, r.ast_tagger);
       to.tmpl("<|eot|>");
     } else if (role == "system" || role == "developer") {
       to.tmpl("<|start|>" + role + "<|message|>").content(content_of(field(m, "content"))).tmpl("<|eot|>");

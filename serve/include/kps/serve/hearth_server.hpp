@@ -1020,7 +1020,17 @@ class HearthServer {
     out += ",\"draft_accepted\":" + std::to_string(ds.accepted);
     out += ",\"draft_accept_rate\":";
     out += rate_buf;
-    kps::keel::biweave::append_biweave_health_json_fields(out, cfg_.biweave);
+    if (cfg_.biweave_modality_bank != nullptr) {
+      kps::keel::biweave_tts::BiweaveTtsBackend tts_b =
+          kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz;
+      (void)kps::keel::biweave_tts::parse_biweave_tts_backend(cfg_.biweave.tts_backend, tts_b);
+      auto live_bw = make_biweave_health_status(
+          *cfg_.biweave_modality_bank, cfg_.biweave.tts_ready, tts_b);
+      live_bw.tts_backend = cfg_.biweave.tts_backend;
+      kps::keel::biweave::append_biweave_health_json_fields(out, live_bw);
+    } else {
+      kps::keel::biweave::append_biweave_health_json_fields(out, cfg_.biweave);
+    }
     out += "}";
     return out;
   }

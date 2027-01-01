@@ -384,7 +384,7 @@ class BiweaveEmbedOverrides {
   bool active_ = false;
 };
 
-// Shared `/health` readiness descriptor composed across Dory2, Hearth, and Nemochonk servers.
+// Shared `/health` readiness descriptor composed across Dory2, Hearth, Nemochonk, and Muse servers.
 struct BiweaveHealthStatus {
   bool vision_ready = false;
   bool audio_ready = false;
@@ -393,6 +393,16 @@ struct BiweaveHealthStatus {
   std::string tts_backend = "qwen3_tts_12hz";
   size_t vision_host_weights_bytes = 0u;
   size_t audio_host_weights_bytes = 0u;
+  std::string vision_backend = "none";
+  std::string audio_backend = "none";
+  bool vision_gpu_active = false;
+  bool audio_gpu_active = false;
+  bool ast_gpu_active = false;
+  uint64_t vision_graph_captures = 0u;
+  uint64_t vision_graph_hits = 0u;
+  uint64_t audio_graph_captures = 0u;
+  uint64_t audio_graph_hits = 0u;
+  std::string audio_event_model;
 
   [[nodiscard]] bool voice_loop_ready() const noexcept { return audio_ready && tts_ready; }
 };
@@ -400,21 +410,45 @@ struct BiweaveHealthStatus {
 inline void append_biweave_health_json_fields(
     std::string& out,
     const BiweaveHealthStatus& st) {
+  auto append_escaped = [&](std::string_view s) {
+    for (char c : s) {
+      if (c == '"' || c == '\\') out.push_back('\\');
+      out.push_back(c);
+    }
+  };
   out += ",\"biweave_vision_ready\":";
   out += st.vision_ready ? "true" : "false";
+  out += ",\"biweave_vision_backend\":\"";
+  append_escaped(st.vision_backend);
+  out += "\"";
+  out += ",\"biweave_vision_gpu_active\":";
+  out += st.vision_gpu_active ? "true" : "false";
+  out += ",\"biweave_vision_graph_captures\":" + std::to_string(st.vision_graph_captures);
+  out += ",\"biweave_vision_graph_hits\":" + std::to_string(st.vision_graph_hits);
   out += ",\"biweave_audio_ready\":";
   out += st.audio_ready ? "true" : "false";
+  out += ",\"biweave_audio_backend\":\"";
+  append_escaped(st.audio_backend);
+  out += "\"";
+  out += ",\"biweave_audio_gpu_active\":";
+  out += st.audio_gpu_active ? "true" : "false";
+  out += ",\"biweave_audio_graph_captures\":" + std::to_string(st.audio_graph_captures);
+  out += ",\"biweave_audio_graph_hits\":" + std::to_string(st.audio_graph_hits);
   out += ",\"ast_audio_tagger_ready\":";
   out += st.ast_audio_tagger_ready ? "true" : "false";
+  out += ",\"ast_gpu_active\":";
+  out += st.ast_gpu_active ? "true" : "false";
+  if (!st.audio_event_model.empty()) {
+    out += ",\"audio_event_model\":\"";
+    append_escaped(st.audio_event_model);
+    out += "\"";
+  }
   out += ",\"biweave_tts_ready\":";
   out += st.tts_ready ? "true" : "false";
   out += ",\"biweave_voice_loop_ready\":";
   out += st.voice_loop_ready() ? "true" : "false";
   out += ",\"biweave_tts_backend\":\"";
-  for (char c : st.tts_backend) {
-    if (c == '"' || c == '\\') out.push_back('\\');
-    out.push_back(c);
-  }
+  append_escaped(st.tts_backend);
   out += "\"";
   out += ",\"vision_host_weights_bytes\":" + std::to_string(st.vision_host_weights_bytes);
   out += ",\"audio_host_weights_bytes\":" + std::to_string(st.audio_host_weights_bytes);

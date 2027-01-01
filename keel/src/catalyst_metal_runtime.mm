@@ -591,12 +591,19 @@ bool MetalModule::load_directory(
   }
 
   std::vector<std::filesystem::path> module_files;
+  const bool has_monolithic_dory2 =
+      std::filesystem::is_regular_file(dir / "metal_dory2.metal", ec);
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
     if (ec) break;
     if (!entry.is_regular_file(ec)) continue;
     const auto p = entry.path();
     if (p.extension() != ".metal") continue;
-    if (p.filename() == "metal_common.metal") continue;
+    const auto fn = p.filename();
+    if (fn == "metal_common.metal") continue;
+    if (has_monolithic_dory2 &&
+        (fn == "metal_dory2_gdp_wy32.metal" || fn == "metal_dory2_gemv_mr8.metal")) {
+      continue;
+    }
     module_files.push_back(p);
   }
   std::sort(module_files.begin(), module_files.end());

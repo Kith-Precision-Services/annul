@@ -10,3 +10,4 @@
 #define VELLUM_DEVICE_KERNELS_ONLY 1
 
 #include "kps/keel/hearth_aql_kernels.hpp"
+#include "kps/keel/muse_vision_kernels.hpp"

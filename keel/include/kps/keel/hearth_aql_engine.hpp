@@ -519,7 +519,37 @@ class HearthAqlEngine final : public HearthAqlBackend {
     return biweave_embed_overrides_.count();
   }
 
-  // Enforces Trap #4 fail-closed radial guard for oss120b (LearnedGammaRmsNorm ~0.080).
+  [[nodiscard]] biweave_gpu::BiweaveGpuOptions make_biweave_gpu_opts() const {
+    biweave_gpu::BiweaveGpuOptions g{};
+    g.require_gpu = false;
+#if defined(ANNUL_HAS_CATALYST_AQL) && ANNUL_HAS_CATALYST_AQL
+    g.backend = biweave_gpu::BiweaveGpuBackend::Aql;
+    g.external_aql_runtime = kfd_.get();
+    if (const char* env_hsaco = std::getenv("ANNUL_BIWEAVE_HSACO"); env_hsaco && *env_hsaco) {
+      g.module_path = env_hsaco;
+    } else {
+      g.module_path = opts_.catalyst_hsaco_path;
+    }
+#elif defined(ANNUL_HAS_CATALYST_METAL) && ANNUL_HAS_CATALYST_METAL
+    g.backend = biweave_gpu::BiweaveGpuBackend::Metal;
+    if (const char* env_dir = std::getenv("ANNUL_CATALYST_METAL_DIR"); env_dir && *env_dir) {
+      g.module_path = env_dir;
+    } else if (!opts_.catalyst_hsaco_path.empty()) {
+      std::error_code ec;
+      const std::filesystem::path p(opts_.catalyst_hsaco_path);
+      if (std::filesystem::is_directory(p, ec) && !ec) {
+        g.module_path = p.string();
+      } else if (p.has_parent_path()) {
+        g.module_path = p.parent_path().string();
+      }
+    }
+#else
+    g.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+#endif
+    return g;
+  }
+
+  // Enforces Trap #4 fail-closed radial guard for oss120b (LearnedGammaRmsNorm ~1.750).
   bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
@@ -529,7 +559,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const auto cfg = biweave_vision::BiweaveQwen4VisionConfig::ForOss120b(hid);
     return biweave_bank_.load_vision_primary(
         trunk_path, projector_path, cfg, max_image_tokens,
-        biweave::RadialGammaGuard::ForOss120b(), err);
+        biweave::RadialGammaGuard::ForOss120b(), err, make_biweave_gpu_opts());
   }
 
   bool encode_biweave_clips(
@@ -560,7 +590,7 @@ class HearthAqlEngine final : public HearthAqlBackend {
     return true;
   }
 
-  // Enforces Trap #4 fail-closed radial guard for oss120b (LearnedGammaRmsNorm ~0.080).
+  // Enforces Trap #4 fail-closed radial guard for oss120b (LearnedGammaRmsNorm ~1.750).
   bool load_biweave_audio_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
@@ -569,13 +599,13 @@ class HearthAqlEngine final : public HearthAqlBackend {
     const auto cfg = biweave_audio::BiweaveQwen3AudioConfig::ForOss120b(hid);
     return biweave_bank_.load_hearing_primary(
         trunk_path, projector_path, cfg,
-        biweave::RadialGammaGuard::ForOss120b(), err);
+        biweave::RadialGammaGuard::ForOss120b(), err, make_biweave_gpu_opts());
   }
 
   bool load_ast_audio_tagger(
       const std::filesystem::path& model_dir,
       std::string& err) {
-    return biweave_bank_.load_ast_audio_tagger(model_dir, err);
+    return biweave_bank_.load_ast_audio_tagger(model_dir, err, make_biweave_gpu_opts());
   }
 
   bool encode_biweave_audio(

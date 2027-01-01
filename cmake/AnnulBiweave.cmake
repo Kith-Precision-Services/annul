@@ -433,3 +433,33 @@ if(ANNUL_BUILD_TESTS
   endif()
   add_test(NAME annul_biweave_fitq2_pack_test COMMAND annul_biweave_fitq2_pack_test)
 endif()
+
+if(NOT TARGET annul_biweave_serve
+   AND EXISTS "${ANNUL_REPO_ROOT}/serve/src/annul_biweave_serve.cpp"
+   AND TARGET annul_serve_vellum_http
+   AND TARGET annul_keel_vellum)
+  add_executable(annul_biweave_serve
+    "${ANNUL_REPO_ROOT}/serve/src/annul_biweave_serve.cpp")
+  target_include_directories(annul_biweave_serve
+    PRIVATE
+      "${ANNUL_REPO_ROOT}/keel/include"
+      "${ANNUL_REPO_ROOT}/serve/include")
+  target_link_libraries(annul_biweave_serve
+    PRIVATE annul_serve_vellum_http annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_biweave_serve
+      PRIVATE
+        ANNUL_HAS_CATALYST_METAL=1
+        ANNUL_CATALYST_METAL_DEFAULT_DIR="${ANNUL_REPO_ROOT}/keel/src/metal")
+  elseif(ANNUL_BACKEND_CATALYST_CUDA)
+    target_compile_definitions(annul_biweave_serve PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+  elseif(ANNUL_BACKEND_CATALYST_AQL)
+    target_compile_definitions(annul_biweave_serve PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  elseif(ANNUL_BACKEND_CATALYST_ZE)
+    target_compile_definitions(annul_biweave_serve PRIVATE ANNUL_HAS_CATALYST_ZE=1)
+  endif()
+  _annul_biweave_link_blas(annul_biweave_serve)
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_serve)
+  endif()
+endif()
