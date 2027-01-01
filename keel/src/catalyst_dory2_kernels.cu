@@ -4201,6 +4201,10 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_tq8(
 // Q8_0 SOA MR8 lm_head, BF16 Pair MR8, Fused ReLU^2 + FITQ2 Prep-X)
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ int32_t dory_dot4_i8(int32_t a, int32_t b, int32_t c) {
+  return __dp4a(a, b, c);
+}
+
 // Fused ReLU^2 + FITQ2 1-sided SUH Hadamard-128 input quantizer -> x_q8[M, K_pad] + x_ds[M, K_pad/128].
 // Grid: (ceil(K_pad / 1024), M, 1), Block: (256, 1, 1).
 __global__ void __launch_bounds__(256) k_dory2_relu2_fitq2_prep_x(
@@ -4220,7 +4224,7 @@ __global__ void __launch_bounds__(256) k_dory2_relu2_fitq2_prep_x(
 
   const int32_t c0 = (blk << 7) + (lane << 2);
   const float* xm = x_f32 + static_cast<size_t>(m) * logical_K;
-  auto r2 = [](float z) __device__ -> float {
+  auto r2 = [](float z) -> float {
     const float r = fmaxf(0.0f, z);
     return r * r;
   };

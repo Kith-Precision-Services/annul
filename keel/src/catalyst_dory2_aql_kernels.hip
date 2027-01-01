@@ -4263,7 +4263,7 @@ __global__ void __launch_bounds__(256) k_dory2_relu2_fitq2_prep_x(
 
   const int32_t c0 = (blk << 7) + (lane << 2);
   const float* xm = x_f32 + static_cast<size_t>(m) * logical_K;
-  auto r2 = [](float z) __device__ -> float {
+  auto r2 = [](float z) -> float {
     const float r = fmaxf(0.0f, z);
     return r * r;
   };
