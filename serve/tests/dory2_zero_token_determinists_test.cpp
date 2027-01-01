@@ -559,6 +559,79 @@ void test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows() {
   std::printf("[PASS] test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows\n");
 }
 
+
+
+void test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard() {
+  using namespace kps::serve::dory2_det;
+
+  // 1. Verbatim 5-gate real prose (`re32_rollout_gate_02134_fs`) across explicit, mixed, and delegated rubrics:
+  const std::string rg_state =
+      "The canary has soaked for 95 minutes (minimum 90 minutes), "
+      "Remaining error budget is 42% (floor 40%), "
+      "sample size is 5000 completed observations (minimum 2000), "
+      "p99 latency delta is 3% above baseline (limit 5%), "
+      "canary error rate is 0.09 percentage points above baseline (tolerance 0.10 points).";
+  const std::string ask_exp =
+      "Evaluate rollout gate: promote if canary soak is at least 90 minutes, "
+      "remaining error budget >= 40%, sample size >= 2000, p99 latency delta <= 5%, "
+      "and canary error rate is within 0.10 points of baseline.";
+  const std::vector<std::pair<std::string, std::string>> opts_exp = {
+      {"promote", "soak at least 90 minutes, error budget at least 40%, sample size at least 2000, p99 latency delta at most 5%, and error rate delta at most 0.10 points"},
+      {"hold", "soak < 90 minutes or sample size < 2000"},
+      {"rollback", "remaining error budget < 40% or p99 latency delta > 5% or error rate > 0.10 points above baseline"},
+  };
+  const auto led_exp = build_zero_token_factual_ledger(rg_state, ask_exp, opts_exp);
+  assert(led_exp.applied);
+  assert(led_exp.predicates_true == 5u && led_exp.predicates_false == 0u);
+  assert(led_exp.rendered_appendix.find("soak_duration (95 min) >= 90 min: TRUE") != std::string::npos);
+  assert(led_exp.rendered_appendix.find("remaining_error_budget (42%) >= 40%: TRUE") != std::string::npos);
+  assert(led_exp.rendered_appendix.find("sample_size (5000) >= 2000: TRUE") != std::string::npos);
+  assert(led_exp.rendered_appendix.find("p99_latency_delta (3%) <= 5%: TRUE") != std::string::npos);
+  assert(led_exp.rendered_appendix.find("error_rate_delta_pp (0.09 pp) <= 0.1 pp: TRUE") != std::string::npos);
+
+  // Post-threshold noun order ("at least a 90-minute soak", "at least 2000 observations"):
+  const auto led_post = build_zero_token_factual_ledger(
+      rg_state,
+      "Promote after at least a 90-minute soak with at least 2000 observations.",
+      {{{"promote", "at least a 90-minute soak and at least 2000 observations"}, {"hold", "otherwise"}}});
+  assert(led_post.applied);
+  assert(led_post.rendered_appendix.find("soak_duration (95 min) >= 90 min: TRUE") != std::string::npos);
+  assert(led_post.rendered_appendix.find("sample_size (5000 observations) >= 2000 observations: TRUE") !=
+         std::string::npos);
+
+  // Ratio-dimension latency-vs-fault disjointness: `%` p99 latency delta MUST NEVER bind to `%` error rate!
+  const auto led_disj = build_zero_token_factual_ledger(
+      "p99 latency delta is 3% above baseline (limit 5%).",
+      "Rollback if canary error rate increase > 1.0%.",
+      {{{"rollback", "canary error rate increase > 1.0%"}, {"promote", "otherwise"}}});
+  assert(!led_disj.applied && led_disj.rendered_appendix.empty());
+
+  // Context-guarded `points` semantic lock: loyalty / story / ticket points MUST NEVER bind as `pp`!
+  const auto led_pts_sem = build_zero_token_factual_ledger(
+      "Customer account has 4,200 loyalty points and sprint story is 8 points.",
+      "Route VIP members over 5,000 loyalty points or tickets over 5 points.",
+      {{{"vip", "over 5,000 loyalty points"}, {"eng", "tickets over 5 points"}}});
+  assert(!led_pts_sem.applied && led_pts_sem.rendered_appendix.empty());
+
+  // 2. Multi-date `returns_policy` future concert/flight/expiry date guard:
+  const std::string ret_state =
+      "Customer purchased 2 concert tickets on 2026-03-01 for $180.00 and requested a refund on 2026-03-10 "
+      "for the concert scheduled on 2026-04-20.";
+  const std::vector<std::pair<std::string, std::string>> ret_opts = {
+      {"full_refund", "Full refund within 14 days of purchase"},
+      {"credit", "Account credit 15-30 days after purchase"},
+      {"deny", "Deny more than 30 days after purchase"},
+  };
+  const auto led_ret = build_zero_token_factual_ledger(
+      ret_state, "Evaluate ticket refund eligibility from purchase date.", ret_opts);
+  assert(led_ret.applied);
+  // True purchase_elapsed_days at request time is Mar 10 - Mar 1 = 9 days (NOT Apr 20 - Mar 1 = 50 days)!
+  assert(led_ret.rendered_appendix.find("purchase_elapsed_days (9 days) <= 14 days: TRUE") != std::string::npos);
+  assert(led_ret.rendered_appendix.find("50 days") == std::string::npos);
+
+  std::printf("[PASS] test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard\n");
+}
+
 }  // namespace
 
 int main() {
@@ -572,6 +645,7 @@ int main() {
   test_palomar_v2_4_mirror_immunity_drop_polarity_unit_suffix_and_duel_recovery();
   test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows();
   test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows();
+  test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }
