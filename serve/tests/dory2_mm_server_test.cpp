@@ -1910,10 +1910,99 @@ void test_dory_json_prompt_format_single_and_multiturn() {
   std::fflush(stdout);
 }
 
+void test_self_speculative_decode_bit_identical_and_telemetry() {
+  auto cfg_base = default_test_cfg();
+  cfg_base.self_spec = false;
+  TestServerFixture fx_base(cfg_base);
+
+  auto cfg_spec = default_test_cfg();
+  cfg_spec.self_spec = true;
+  cfg_spec.self_spec_loops = 1;
+  cfg_spec.self_spec_draft = 3;
+  cfg_spec.self_spec_sam = true;
+  TestServerFixture fx_spec(cfg_spec);
+
+  std::string err;
+  // 1. Verify /health exposes all self-spec fields.
+  const auto rh0 = http_get(fx_spec.port, "/health");
+  assert(rh0.status == 200);
+  JsonValue jh0;
+  assert(parse_json(rh0.body, jh0, err));
+  assert(jh0.get_bool("self_spec") == true);
+  assert(jh0.get_i64("self_spec_draft_loops") == 1);
+  assert(jh0.get_i64("self_spec_draft_len") == 3);
+  assert(jh0.get_i64("self_spec_draft_tokens") == 0);
+  assert(jh0.get_i64("self_spec_accepted_tokens") == 0);
+  assert(jh0.get_i64("self_spec_rounds") == 0);
+  assert(jh0.get_i64("self_spec_sam_hits") == 0);
+
+  // 2. Bit-identical greedy output on novel completion prompt (K=4, max_tokens=20).
+  const std::string req_novel =
+      R"({"prompt":"hello world test prompt","max_tokens":20,"temperature":0.0,"loops":4,"cache_prompt":false})";
+  const auto rb1 = http_post(fx_base.port, "/v1/completions", req_novel);
+  const auto rs1 = http_post(fx_spec.port, "/v1/completions", req_novel);
+  assert(rb1.status == 200 && rs1.status == 200);
+  JsonValue jb1, js1;
+  assert(parse_json(rb1.body, jb1, err) && parse_json(rs1.body, js1, err));
+  const auto* tb1 = jb1.get("emitted_token_ids");
+  const auto* ts1 = js1.get("emitted_token_ids");
+  assert(tb1 && ts1 && tb1->as_array() && ts1->as_array());
+  assert(tb1->as_array()->size() == ts1->as_array()->size());
+  for (size_t i = 0; i < tb1->as_array()->size(); ++i) {
+    assert(static_cast<int64_t>(*(*tb1->as_array())[i].as_number()) ==
+           static_cast<int64_t>(*(*ts1->as_array())[i].as_number()));
+  }
+  assert((*jb1.get("choices")->as_array())[0].get_str("text") ==
+         (*js1.get("choices")->as_array())[0].get_str("text"));
+
+  // 3. Bit-identical greedy output on chat completions with repeated pattern (exercises SAM + ELR).
+  const std::string req_chat =
+      R"({"messages":[{"role":"user","content":"alpha beta gamma alpha beta gamma alpha beta gamma"}],"max_tokens":24,"temperature":0.0,"loops":4,"cache_prompt":false})";
+  const auto rb2 = http_post(fx_base.port, "/v1/chat/completions", req_chat);
+  const auto rs2 = http_post(fx_spec.port, "/v1/chat/completions", req_chat);
+  assert(rb2.status == 200 && rs2.status == 200);
+  JsonValue jb2, js2;
+  assert(parse_json(rb2.body, jb2, err) && parse_json(rs2.body, js2, err));
+  const auto* tb2 = jb2.get("emitted_token_ids");
+  const auto* ts2 = js2.get("emitted_token_ids");
+  assert(tb2 && ts2 && tb2->as_array() && ts2->as_array());
+  assert(tb2->as_array()->size() == ts2->as_array()->size());
+  for (size_t i = 0; i < tb2->as_array()->size(); ++i) {
+    assert(static_cast<int64_t>(*(*tb2->as_array())[i].as_number()) ==
+           static_cast<int64_t>(*(*ts2->as_array())[i].as_number()));
+  }
+  assert((*jb2.get("choices")->as_array())[0].get("message")->get_str("content") ==
+         (*js2.get("choices")->as_array())[0].get("message")->get_str("content"));
+
+  // 4. Verify telemetry advanced and zero temporary snapshots leaked.
+  const auto rh1 = http_get(fx_spec.port, "/health");
+  assert(rh1.status == 200);
+  JsonValue jh1;
+  assert(parse_json(rh1.body, jh1, err));
+  assert(jh1.get_i64("self_spec_rounds").value_or(0) > 0);
+  assert(jh1.get_i64("self_spec_draft_tokens").value_or(0) > 0);
+  assert(fx_spec.server.engine().snapshot_count() == 0u);
+
+  // 5. Verify temperature > 0 rejection-sampling path succeeds cleanly with zero leaked snapshots.
+  const std::string req_samp =
+      R"({"prompt":"sample test","max_tokens":12,"temperature":0.7,"top_p":0.9,"seed":42,"loops":4,"cache_prompt":false})";
+  const auto rs3 = http_post(fx_spec.port, "/v1/completions", req_samp);
+  assert(rs3.status == 200);
+  JsonValue js3;
+  assert(parse_json(rs3.body, js3, err));
+  assert(js3.get("emitted_token_ids") && js3.get("emitted_token_ids")->as_array() &&
+         !js3.get("emitted_token_ids")->as_array()->empty());
+  assert(fx_spec.server.engine().snapshot_count() == 0u);
+
+  std::printf("[PASS] test_self_speculative_decode_bit_identical_and_telemetry\n");
+  std::fflush(stdout);
+}
+
 }  // namespace
 
 int main() {
   test_dory_json_prompt_format_single_and_multiturn();
+  test_self_speculative_decode_bit_identical_and_telemetry();
   TestServerFixture fx(default_test_cfg());
   test_discovery_tokenize_and_reclaim(fx);
   test_fail_closed_errors_auth_oversize_503_and_499(fx);

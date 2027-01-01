@@ -942,18 +942,39 @@ class Dory2MetalEngine {
 
       // 3. LM Head projections.
       if (out_all_logits != nullptr) {
-        for (int32_t t = 0; t < chunk; ++t) {
-          const uint64_t h_va = d_hidden_.gpu_addr + static_cast<size_t>(t) * 3072u * sizeof(float);
-          if (hessians) {
-            if (!record_hessian(*hessians, "lm_head.in_x", h_va, 1u, 3072u, err)) return false;
+        if (hessians == nullptr && chunk > 1) {
+          if (!ensure_batch_logits_buf(err)) return false;
+          for (int32_t off_t = 0; off_t < chunk;
+               off_t += static_cast<int32_t>(kBatchLogitsChunk)) {
+            const uint32_t mb = static_cast<uint32_t>(
+                std::min<int32_t>(static_cast<int32_t>(kBatchLogitsChunk), chunk - off_t));
+            const uint64_t h_va =
+                d_hidden_.gpu_addr + static_cast<size_t>(off_t) * 3072u * sizeof(float);
+            if (!launch_linear(lm_head_, h_va, 0ull, d_batch_logits_dev_.gpu_addr,
+                               mb, 0u, 0u, 0u, err) ||
+                !flush_burst(true, err)) {
+              return false;
+            }
+            const auto* src = reinterpret_cast<const float*>(d_batch_logits_dev_.host_ptr);
+            for (uint32_t i = 0u; i < mb; ++i) {
+              out_all_logits->emplace_back(src + static_cast<size_t>(i) * vocab,
+                                           src + static_cast<size_t>(i + 1u) * vocab);
+            }
           }
-          if (!launch_linear(lm_head_, h_va, 0ull, d_logits_dev_.gpu_addr, 1u, 0u, 0u, 0u, err) ||
-              !flush_burst(true, err)) {
-            return false;
+        } else {
+          for (int32_t t = 0; t < chunk; ++t) {
+            const uint64_t h_va = d_hidden_.gpu_addr + static_cast<size_t>(t) * 3072u * sizeof(float);
+            if (hessians) {
+              if (!record_hessian(*hessians, "lm_head.in_x", h_va, 1u, 3072u, err)) return false;
+            }
+            if (!launch_linear(lm_head_, h_va, 0ull, d_logits_dev_.gpu_addr, 1u, 0u, 0u, 0u, err) ||
+                !flush_burst(true, err)) {
+              return false;
+            }
+            std::vector<float> lv(vocab);
+            std::memcpy(lv.data(), d_logits_dev_.host_ptr, vocab * sizeof(float));
+            out_all_logits->push_back(std::move(lv));
           }
-          std::vector<float> lv(vocab);
-          std::memcpy(lv.data(), d_logits_dev_.host_ptr, vocab * sizeof(float));
-          out_all_logits->push_back(std::move(lv));
         }
         if (is_last_chunk && out_last_logits != nullptr && !out_all_logits->empty()) {
           *out_last_logits = out_all_logits->back();
@@ -2044,7 +2065,7 @@ class Dory2MetalEngine {
   static constexpr size_t kGdpSFloats = 96ull * 64ull * 32ull;
   static constexpr size_t kGdpConvFloats = 3ull * 11264ull;
   static constexpr size_t kMaxOptionIds = 1024u;
-  static constexpr size_t kBatchLogitsChunk = 8u;
+  static constexpr size_t kBatchLogitsChunk = 16u;
 
   static void compute_s3_s4_metrics(
       const float* s3, const float* s4, double& out_delta_norm, double& out_cos) noexcept {
@@ -2259,15 +2280,19 @@ class Dory2MetalEngine {
            req("k_dory2_gemm_bf16", k_gemm_bf16_) &&
            req("k_dory2_quant_x_q8_1", k_quant_x_q8_1_) &&
            req("k_dory2_gemv_q8_0_soa", k_gemv_q8_0_soa_) &&
+           req("k_dory2_gemv_q8_0_soa_multi", k_gemv_q8_0_soa_multi_) &&
            req("k_dory2_gemm_q8_0", k_gemm_q8_0_) &&
            req("k_dory2_fitq2_prep_x", k_fitq2_prep_x_) &&
            req("k_dory2_gemv_fitq2_t5p5", k_gemv_fitq2_t5p5_) &&
+           req("k_dory2_gemv_fitq2_t5p5_multi", k_gemv_fitq2_t5p5_multi_) &&
+           req("k_dory2_gemm_fitq2_t5p5_m8_amx", k_gemm_fitq2_t5p5_m8_amx_) &&
            req("k_dory2_gemv_fitq2_gen", k_gemv_fitq2_gen_) &&
            req("k_dory2_gemm_fitq2_t5p5", k_gemm_fitq2_t5p5_) &&
            req("k_dory2_gemm_fitq2_t5p5_m32", k_gemm_fitq2_t5p5_m32_) &&
            req("k_dory2_gemm_fitq2_gen", k_gemm_fitq2_gen_) &&
            req("k_dory2_unpack_t5p5_i8", k_unpack_t5p5_i8_) &&
            req("k_dory2_gemv_i8", k_gemv_i8_) &&
+           req("k_dory2_gemv_i8_multi", k_gemv_i8_multi_) &&
            req("k_dory2_gemm_i8_amx", k_gemm_i8_amx_) &&
            req("k_dory2_gemm_i8_amx_m32", k_gemm_i8_amx_m32_) &&
            req("k_dory2_lm_head_exact_slice_bf16", k_lm_head_exact_slice_bf16_) &&
@@ -3188,6 +3213,15 @@ class Dory2MetalEngine {
             MetalPtr{bias_va}, MetalPtr{y_va},
             mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
       }
+      if (M <= 8u) {
+        return enqueue_kernel_b(
+            barrier_before, k_gemv_i8_multi_, (mat.rows + 7u) / 8u, (M + 3u) / 4u, 1u,
+            128u, 1u, 1u, err,
+            MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
+            MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
+            MetalPtr{bias_va}, MetalPtr{y_va},
+            mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+      }
       if (M <= 64u) {
         return enqueue_kernel_b(
             barrier_before, k_gemm_i8_amx_m32_, (mat.rows + 63u) / 64u, (M + 31u) / 32u, 1u,
@@ -3221,6 +3255,15 @@ class Dory2MetalEngine {
               k_gemm_i8_amx_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
               256u, 1u, 1u, err,
               MetalPtr{d_t5p5_w_i8_.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
+              MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
+              MetalPtr{bias_va}, MetalPtr{y_va},
+              mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+        }
+        if (M <= 8u) {
+          return enqueue_kernel_b(
+              barrier_before, k_gemm_fitq2_t5p5_m8_amx_, ((mat.rows >> 4u) + 1u) / 2u, (M + 7u) / 8u, 1u,
+              128u, 1u, 1u, err,
+              MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
               MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
               MetalPtr{bias_va}, MetalPtr{y_va},
               mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
@@ -3281,7 +3324,7 @@ class Dory2MetalEngine {
       uint32_t add_mode,
       std::string& err,
       bool barrier_before = true) {
-    if (M == 1u) {
+    if (M <= 8u) {
       return enqueue_kernel_b(
           barrier_before, k_gemv_bf16_, (rows + 7u) / 8u, M, 1u, 128u, 1u, 1u, err,
           MetalPtr{w_va}, MetalPtr{x_va}, MetalPtr{bias_va}, MetalPtr{y_va},
@@ -3321,17 +3364,7 @@ class Dory2MetalEngine {
         }
       }
       const bool mat_bar = skip_prep_x ? barrier_before : true;
-      if (M >= 2u) {
-        if (!enqueue_kernel_b(
-                mat_bar, k_gemm_q8_0_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
-                256u, 1u, 1u, err,
-                MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
-                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
-                MetalPtr{bias_va}, MetalPtr{y_va},
-                M, mat.rows, mat.cols, out_stride, col_offset, add_mode)) {
-          return false;
-        }
-      } else {
+      if (M == 1u) {
         if (!enqueue_kernel_b(
                 mat_bar, k_gemv_q8_0_soa_, (mat.rows + 7u) / 8u, M, 1u,
                 128u, 1u, 1u, err,
@@ -3339,6 +3372,26 @@ class Dory2MetalEngine {
                 MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
                 MetalPtr{bias_va}, MetalPtr{y_va},
                 mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+          return false;
+        }
+      } else if (M <= 8u) {
+        if (!enqueue_kernel_b(
+                mat_bar, k_gemv_q8_0_soa_multi_, (mat.rows + 7u) / 8u, (M + 3u) / 4u, 1u,
+                128u, 1u, 1u, err,
+                MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
+                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                MetalPtr{bias_va}, MetalPtr{y_va},
+                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+          return false;
+        }
+      } else {
+        if (!enqueue_kernel_b(
+                mat_bar, k_gemm_q8_0_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+                256u, 1u, 1u, err,
+                MetalPtr{mat.data.gpu_addr}, MetalPtr{mat.scales.gpu_addr},
+                MetalPtr{d_q8_x_qs_.gpu_addr}, MetalPtr{d_q8_x_d_.gpu_addr},
+                MetalPtr{bias_va}, MetalPtr{y_va},
+                M, mat.rows, mat.cols, out_stride, col_offset, add_mode)) {
           return false;
         }
       }
@@ -3697,7 +3750,7 @@ class Dory2MetalEngine {
     const float eps = static_cast<float>(cfg_.rms_norm_eps);
     const uint32_t chunk_floats = T * D;
     const bool allow_fuse = (hessians == nullptr);
-    const bool m1_fused = (chunk == 1);
+    const bool m1_fused = false;
 
     for (int32_t l = 0; l < 14; ++l) {
       if (!run_layer_gpu(sl, l, 0, 0, T, u_pos, d_hidden_.gpu_addr, hessians, 1.0, err,
@@ -4520,15 +4573,19 @@ class Dory2MetalEngine {
   const catalyst_metal::MetalKernelInfo* k_gemm_bf16_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_quant_x_q8_1_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_q8_0_soa_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_q8_0_soa_multi_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_q8_0_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_fitq2_prep_x_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_fitq2_t5p5_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_fitq2_t5p5_multi_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemm_fitq2_t5p5_m8_amx_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_fitq2_gen_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_fitq2_t5p5_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_fitq2_t5p5_m32_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_fitq2_gen_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_unpack_t5p5_i8_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_i8_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_i8_multi_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_i8_amx_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_i8_amx_m32_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_lm_head_exact_slice_bf16_ = nullptr;

@@ -264,6 +264,12 @@ void print_usage(const char* argv0) {
       << "  --prefix-cache-min-tokens <N>   Min shared prefix length for reuse (default: 16)\n"
       << "  --prefix-cache-max-snapshots <N> Max GPU-resident prefix snapshots (default: 8)\n"
       << "  --no-prefix-cache               Disable automatic GPU prefix cache reuse\n"
+      << "  --self-spec                     Enable lossless SAM + ELR self-speculative decoding\n"
+      << "  --no-self-spec                  Disable self-speculative decoding (default)\n"
+      << "  --self-spec-loops <1|2>         ELR draft loop count when --self-spec is on (default: 1)\n"
+      << "  --self-spec-draft <1..8>        ELR draft length per round (default: 3)\n"
+      << "  --self-spec-sam                 Enable per-request SAM zero-cost drafter (default: on)\n"
+      << "  --no-self-spec-sam              Disable per-request SAM drafter\n"
       << "  --alias <name>                  Served model ID (default: dory2-4b)\n"
       << "  --serve-id <id>                 Serve instance ID (default: annul-dory2-serve)\n"
       << "  --max-body-bytes <N>            Max HTTP body size in bytes (default: 33554432)\n"
@@ -614,6 +620,28 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.prefix_cache_min_tokens = static_cast<size_t>(v);
     } else if (a == "--no-prefix-cache") {
       opts.srv.prefix_cache_enabled = false;
+    } else if (a == "--self-spec") {
+      opts.srv.self_spec = true;
+    } else if (a == "--no-self-spec") {
+      opts.srv.self_spec = false;
+    } else if (a == "--self-spec-loops") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 1 || v > 2) {
+        err = "invalid --self-spec-loops (expected 1 or 2)";
+        return false;
+      }
+      opts.srv.self_spec_loops = v;
+    } else if (a == "--self-spec-draft") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 1 || v > 8) {
+        err = "invalid --self-spec-draft (expected 1..8)";
+        return false;
+      }
+      opts.srv.self_spec_draft = v;
+    } else if (a == "--self-spec-sam") {
+      opts.srv.self_spec_sam = true;
+    } else if (a == "--no-self-spec-sam") {
+      opts.srv.self_spec_sam = false;
     } else if (a == "--biweave-vision-trunk") {
       opts.srv.biweave_vision_trunk_path = std::string(need());
     } else if (a == "--biweave-vision-proj") {

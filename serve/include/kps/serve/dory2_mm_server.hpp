@@ -57,6 +57,7 @@
 #include "kps/serve/nano_mm_server.hpp"
 #include "kps/serve/nano_substrates.hpp"
 #include "kps/serve/rendered_prompt.hpp"
+#include "kps/serve/suffix_automaton.hpp"
 
 #include <algorithm>
 #include <array>
@@ -598,12 +599,14 @@ concept Dory2EngineConcept = requires(
     std::span<const kps::keel::dory2::Dory2MediaSpan> spans,
     std::span<const int32_t> opt_ids,
     std::vector<float>* out_logits,
+    std::vector<std::vector<float>>* out_all_logits,
     kps::keel::dory2::DoryTelemetryResult* out_tel,
     const kps::keel::dory2::DoryHiddenCaptureOptions& hcap,
     std::string& err,
     int32_t slot,
     const std::string& snap_id,
-    int32_t& pos_ref) {
+    int32_t& pos_ref,
+    int32_t& tok_out) {
   { Engine::kSupportsCausalRewind } -> std::convertible_to<bool>;
   { Engine::kSupportsLoopTelemetry } -> std::convertible_to<bool>;
   { e.load(opts, err) } -> std::convertible_to<bool>;
@@ -616,10 +619,12 @@ concept Dory2EngineConcept = requires(
   { e.reset_slot(slot, err) } -> std::convertible_to<bool>;
   { e.snapshot_slot(slot, snap_id, pos_ref, err) } -> std::convertible_to<bool>;
   { e.rewind_slot(slot, snap_id, pos_ref, err) } -> std::convertible_to<bool>;
+  { e.erase_snapshot(snap_id) } -> std::convertible_to<bool>;
   { e.forward_sequence_with_telemetry(
         slot, toks, spans, 4, opt_ids, false, out_logits, out_tel, err,
         nullptr, nullptr, false, hcap) } -> std::convertible_to<bool>;
-  { e.forward_tokens(slot, toks, 4, out_logits, nullptr, err) } -> std::convertible_to<bool>;
+  { e.forward_tokens(slot, toks, 4, out_logits, out_all_logits, err) } -> std::convertible_to<bool>;
+  { e.decode_token_argmax(slot, int32_t{0}, 1, tok_out, err) } -> std::convertible_to<bool>;
 };
 
 template <typename Engine>
@@ -737,6 +742,12 @@ struct Dory2MmServerConfig {
   bool auto_clause_ledger{false};         // Track A/B AutoClauseLedger + days_from_civil
   bool worked_example_diff{false};        // Track B WorkedExampleDiff (1-shot structural delta)
   nano_mm::SandwichAskMode dory_json_preface{nano_mm::SandwichAskMode::Off};  // Track D focus header
+
+  // Native Self-Speculative Decoding (SAM + K=1/2 ELR draft -> lossless K=4 parallel verify).
+  bool self_spec{false};
+  int32_t self_spec_loops{1};  // 1 or 2
+  int32_t self_spec_draft{3};  // 1..8
+  bool self_spec_sam{true};    // zero-cost per-request SuffixAutomaton drafter when self_spec is on
 };
 
 template <typename E>
@@ -1193,6 +1204,18 @@ class Dory2MmServer {
     } else {
       out += ",\"rocket_batcher\":false";
     }
+    out += ",\"self_spec\":" + std::string(cfg_.self_spec ? "true" : "false") +
+           ",\"self_spec_draft_loops\":" + std::to_string(cfg_.self_spec_loops) +
+           ",\"self_spec_draft_len\":" + std::to_string(cfg_.self_spec_draft) +
+           ",\"self_spec_sam\":" + std::string(cfg_.self_spec_sam ? "true" : "false") +
+           ",\"self_spec_draft_tokens\":" +
+           std::to_string(self_spec_draft_tokens_.load(std::memory_order_relaxed)) +
+           ",\"self_spec_accepted_tokens\":" +
+           std::to_string(self_spec_accepted_tokens_.load(std::memory_order_relaxed)) +
+           ",\"self_spec_rounds\":" +
+           std::to_string(self_spec_rounds_.load(std::memory_order_relaxed)) +
+           ",\"self_spec_sam_hits\":" +
+           std::to_string(self_spec_sam_hits_.load(std::memory_order_relaxed));
     if (include_commit) {
       out += ",\"commit\":" + nano_mm::json_quote(kps::keel::annul_commit());
     }
@@ -1412,8 +1435,15 @@ class Dory2MmServer {
       auto run_decode = [&](kps::serve::dory2::Dory2SlotPrefixCache* pcache) {
         std::lock_guard<std::mutex> elk(engine_mu_);
         if (pcache) pcache->on_slot_reset(slot);
-        for (int32_t step = 0; step < max_tokens; ++step) {
-          if (req.transport_cancelled && req.transport_cancelled()) {
+        const bool use_self_spec =
+            Engine::kSupportsCausalRewind && cfg_.self_spec && loops >= 2 && max_tokens >= 4;
+        if (use_self_spec) {
+          std::string dummy_finish;
+          const int ss_st = run_self_spec_decode_locked(
+              slot, loops, max_tokens, treq.temperature, 1.0, nullptr,
+              seq.token_ids, /*stop_on_newline=*/true, /*update_prefix_cache=*/false,
+              req.transport_cancelled, logits, generated, dummy_finish, exec_err);
+          if (ss_st == 499) {
             std::string rerr;
             (void)engine_.reset_slot(slot, rerr);
             decode_err_res = HttpRouteResponse{
@@ -1421,25 +1451,43 @@ class Dory2MmServer {
                 "application/json"};
             return;
           }
-          const int32_t nxt = sample_logits_locked(logits, treq.temperature, 1.0, nullptr);
-          if (kps::keel::is_eog(tok_table_, static_cast<uint64_t>(nxt)) ||
-              nxt == 2 || nxt == 11) {
-            break;
+          if (ss_st != 200) {
+            std::string rerr;
+            (void)engine_.reset_slot(slot, rerr);
+            decode_err_res = HttpRouteResponse{
+                500, error_json(exec_err, "engine_error"), "application/json"};
+            return;
           }
-          const std::string piece =
-              kps::keel::detokenize_id(tok_table_, static_cast<uint64_t>(nxt));
-          generated.push_back(static_cast<uint64_t>(nxt));
-          if (piece.find('\n') != std::string::npos) {
-            break;
-          }
-          if (step + 1 < max_tokens) {
-            int32_t one[1] = {nxt};
-            if (!engine_.forward_tokens(slot, one, loops, &logits, nullptr, exec_err)) {
+        } else {
+          for (int32_t step = 0; step < max_tokens; ++step) {
+            if (req.transport_cancelled && req.transport_cancelled()) {
               std::string rerr;
               (void)engine_.reset_slot(slot, rerr);
               decode_err_res = HttpRouteResponse{
-                  500, error_json(exec_err, "engine_error"), "application/json"};
+                  499, error_json("client disconnected during transcription", "request_cancelled"),
+                  "application/json"};
               return;
+            }
+            const int32_t nxt = sample_logits_locked(logits, treq.temperature, 1.0, nullptr);
+            if (kps::keel::is_eog(tok_table_, static_cast<uint64_t>(nxt)) ||
+                nxt == 2 || nxt == 11) {
+              break;
+            }
+            const std::string piece =
+                kps::keel::detokenize_id(tok_table_, static_cast<uint64_t>(nxt));
+            generated.push_back(static_cast<uint64_t>(nxt));
+            if (piece.find('\n') != std::string::npos) {
+              break;
+            }
+            if (step + 1 < max_tokens) {
+              int32_t one[1] = {nxt};
+              if (!engine_.forward_tokens(slot, one, loops, &logits, nullptr, exec_err)) {
+                std::string rerr;
+                (void)engine_.reset_slot(slot, rerr);
+                decode_err_res = HttpRouteResponse{
+                    500, error_json(exec_err, "engine_error"), "application/json"};
+                return;
+              }
             }
           }
         }
@@ -3960,6 +4008,520 @@ class Dory2MmServer {
     return body_ok;
   }
 
+  static void compute_sampling_probs(
+      const std::vector<float>& logits,
+      double temperature,
+      double top_p,
+      std::vector<float>& out_probs) {
+    out_probs.assign(logits.size(), 0.0f);
+    if (logits.empty()) return;
+    if (temperature <= 0.0) {
+      const int32_t best = kps::keel::dory2::lm_head_argmax(logits);
+      if (best >= 0 && static_cast<size_t>(best) < out_probs.size()) {
+        out_probs[static_cast<size_t>(best)] = 1.0f;
+      }
+      return;
+    }
+    const float inv_t = static_cast<float>(1.0 / temperature);
+    float mx = -1e38f;
+    for (float v : logits) mx = std::max(mx, v);
+    std::vector<std::pair<float, int32_t>> probs;
+    probs.reserve(logits.size());
+    double sum = 0.0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+      const float p = std::exp((logits[i] - mx) * inv_t);
+      if (p > 1e-12f) {
+        probs.emplace_back(p, static_cast<int32_t>(i));
+        sum += p;
+      }
+    }
+    if (probs.empty() || sum <= 0.0) {
+      const int32_t best = kps::keel::dory2::lm_head_argmax(logits);
+      if (best >= 0 && static_cast<size_t>(best) < out_probs.size()) {
+        out_probs[static_cast<size_t>(best)] = 1.0f;
+      }
+      return;
+    }
+    if (top_p > 0.0 && top_p < 1.0) {
+      std::sort(probs.begin(), probs.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first; });
+      double cum = 0.0;
+      size_t keep = probs.size();
+      for (size_t i = 0; i < probs.size(); ++i) {
+        cum += probs[i].first / sum;
+        if (cum >= top_p) {
+          keep = i + 1u;
+          break;
+        }
+      }
+      probs.resize(keep);
+    }
+    double wsum = 0.0;
+    for (const auto& kv : probs) wsum += kv.first;
+    if (wsum <= 0.0) {
+      const int32_t best = kps::keel::dory2::lm_head_argmax(logits);
+      if (best >= 0 && static_cast<size_t>(best) < out_probs.size()) {
+        out_probs[static_cast<size_t>(best)] = 1.0f;
+      }
+      return;
+    }
+    const double inv_w = 1.0 / wsum;
+    for (const auto& kv : probs) {
+      out_probs[static_cast<size_t>(kv.second)] = static_cast<float>(kv.first * inv_w);
+    }
+  }
+
+  [[nodiscard]] int32_t sample_from_probs_locked(
+      const std::vector<float>& probs,
+      const std::vector<float>& fallback_logits,
+      std::mt19937_64* custom_rng = nullptr) {
+    double wsum = 0.0;
+    for (float p : probs) {
+      if (p > 0.0f) wsum += static_cast<double>(p);
+    }
+    if (wsum <= 0.0) {
+      return kps::keel::dory2::lm_head_argmax(fallback_logits);
+    }
+    std::uniform_real_distribution<double> dist(0.0, wsum);
+    double r = dist(custom_rng ? *custom_rng : rng_);
+    int32_t last_nz = 0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+      if (probs[i] > 0.0f) {
+        last_nz = static_cast<int32_t>(i);
+        r -= static_cast<double>(probs[i]);
+        if (r <= 0.0) return static_cast<int32_t>(i);
+      }
+    }
+    return last_nz;
+  }
+
+  struct ScopedEngineSnapshot {
+    Engine* eng{nullptr};
+    std::string id;
+    bool active{false};
+    ~ScopedEngineSnapshot() { release(); }
+    void release() noexcept {
+      if (active && eng && !id.empty()) {
+        (void)eng->erase_snapshot(id);
+      }
+      active = false;
+    }
+  };
+
+  // Exact lossless hybrid self-speculative decode loop (SAM + K=draft_loops ELR draft ->
+  // single parallel K=loops verify). Returns 200 on success, 499 on cancel, 500 on error.
+  [[nodiscard]] int run_self_spec_decode_locked(
+      int32_t slot,
+      int32_t loops,
+      int32_t max_tokens,
+      double temperature,
+      double top_p,
+      std::mt19937_64* custom_rng,
+      std::span<const uint32_t> prompt_tokens,
+      bool stop_on_newline,
+      bool update_prefix_cache,
+      const std::function<bool()>& transport_cancelled,
+      std::vector<float>& cur_logits,
+      std::vector<uint64_t>& generated,
+      std::string& finish_reason,
+      std::string& out_err) {
+    auto is_eog_tok = [&](int32_t tok) -> bool {
+      return kps::keel::is_eog(tok_table_, static_cast<uint64_t>(tok)) ||
+             tok == 2 || tok == 11;
+    };
+    auto is_nl_tok = [&](int32_t tok) -> bool {
+      if (!stop_on_newline) return false;
+      const std::string piece = kps::keel::detokenize_id(tok_table_, static_cast<uint64_t>(tok));
+      return piece.find('\n') != std::string::npos;
+    };
+    auto is_stop_sam = [&](int32_t tok) -> bool {
+      return is_eog_tok(tok) || is_nl_tok(tok);
+    };
+    auto note_committed = [&](int32_t write_pos, std::span<const int32_t> committed) {
+      if (!update_prefix_cache || committed.empty()) return;
+      std::vector<uint32_t> u_toks(committed.size());
+      for (size_t i = 0u; i < committed.size(); ++i) {
+        u_toks[i] = static_cast<uint32_t>(committed[i]);
+      }
+      const uint64_t new_ep = prefix_cache_.note_slot_write(
+          static_cast<uint32_t>(slot), static_cast<uint32_t>(write_pos), u_toks, {});
+      std::lock_guard<std::mutex> slk(slot_mu_);
+      auto& sb = slot_states_[static_cast<size_t>(slot)];
+      sb.slot_epoch = new_ep;
+      sb.seq_len = engine_.slot_pos(slot);
+    };
+
+    if (transport_cancelled && transport_cancelled()) return 499;
+
+    const int32_t t0 = sample_logits_locked(cur_logits, temperature, top_p, custom_rng);
+    if (is_eog_tok(t0)) {
+      finish_reason = "stop";
+      return 200;
+    }
+    generated.push_back(static_cast<uint64_t>(t0));
+    if (is_nl_tok(t0) || static_cast<int32_t>(generated.size()) >= max_tokens) {
+      return 200;
+    }
+
+    const bool use_sam = cfg_.self_spec_sam && (temperature <= 0.0);
+    kps::serve::SuffixAutomaton sam(
+        std::max<std::size_t>(256u, static_cast<std::size_t>(cfg_.eng.max_ctx)));
+    if (use_sam) {
+      for (uint32_t pt : prompt_tokens) {
+        sam.extend(static_cast<int32_t>(pt));
+      }
+      sam.extend(t0);
+    }
+
+    ScopedEngineSnapshot snap_guard{
+        &engine_,
+        "__self_spec_s" + std::to_string(slot) + "_" +
+            std::to_string(ephemeral_scope_seq_.fetch_add(1u, std::memory_order_relaxed)),
+        false};
+    int32_t snap_pos = engine_.slot_pos(slot);
+    bool snap_valid = false;
+    auto ensure_snap = [&]() -> bool {
+      if (snap_valid) return true;
+      if (!engine_.snapshot_slot(slot, snap_guard.id, snap_pos, out_err)) {
+        return false;
+      }
+      snap_guard.active = true;
+      snap_valid = true;
+      return true;
+    };
+
+    std::vector<int32_t> pending = {t0};
+    const int32_t draft_loops = std::clamp(cfg_.self_spec_loops, 1, std::max<int32_t>(1, loops - 1));
+    const int32_t draft_len = std::clamp(cfg_.self_spec_draft, 1, 8);
+    const int32_t vocab_size = engine_.config().vocab_size;
+    constexpr int32_t kMaxVerifyChunk = 8;
+    const int32_t max_pending_before_commit = std::max<int32_t>(2, kMaxVerifyChunk - std::min<int32_t>(draft_len, 4));
+    double elr_accept_ema = 0.78;
+    int32_t elr_rounds_seen = 0;
+    int32_t elr_cooldown = 0;
+    int32_t elr_cooldown_span = 16;
+
+    std::vector<int32_t> drafts;
+    std::vector<std::vector<float>> draft_probs;
+    std::vector<int32_t> verify_toks;
+    std::vector<std::vector<float>> verify_logits;
+    std::vector<float> d_logits;
+    std::vector<float> t_probs;
+    std::vector<float> residual_probs;
+
+    while (static_cast<int32_t>(generated.size()) < max_tokens) {
+      if (transport_cancelled && transport_cancelled()) return 499;
+
+      const int32_t rem = max_tokens - static_cast<int32_t>(generated.size());
+      const int32_t ctx_rem = cfg_.eng.max_ctx - (snap_pos + static_cast<int32_t>(pending.size()));
+      if (ctx_rem < 0) break;
+
+      if (rem == 1 || ctx_rem == 0) {
+        if (!engine_.forward_tokens(slot, pending, loops, &cur_logits, nullptr, out_err)) {
+          return 500;
+        }
+        note_committed(snap_pos, pending);
+        const int32_t last_tok = sample_logits_locked(cur_logits, temperature, top_p, custom_rng);
+        if (is_eog_tok(last_tok)) {
+          finish_reason = "stop";
+        } else {
+          generated.push_back(static_cast<uint64_t>(last_tok));
+        }
+        break;
+      }
+
+      if (static_cast<int32_t>(pending.size()) >= max_pending_before_commit) {
+        const size_t commit_n = pending.size() - 1u;
+        const int32_t tail_tok = pending.back();
+        if (!engine_.forward_tokens(
+                slot, std::span<const int32_t>(pending.data(), commit_n),
+                loops, nullptr, nullptr, out_err)) {
+          return 500;
+        }
+        note_committed(snap_pos, std::span<const int32_t>(pending.data(), commit_n));
+        snap_pos = engine_.slot_pos(slot);
+        snap_valid = false;
+        pending.assign(1u, tail_tok);
+      }
+
+      const int32_t max_draft_budget = std::min<int32_t>({
+          rem - 1,
+          ctx_rem,
+          kMaxVerifyChunk - static_cast<int32_t>(pending.size()),
+      });
+      if (max_draft_budget <= 0) {
+        if (!engine_.forward_tokens(slot, pending, loops, &cur_logits, nullptr, out_err)) {
+          return 500;
+        }
+        note_committed(snap_pos, pending);
+        const int32_t nxt = sample_logits_locked(cur_logits, temperature, top_p, custom_rng);
+        if (is_eog_tok(nxt)) {
+          finish_reason = "stop";
+          break;
+        }
+        generated.push_back(static_cast<uint64_t>(nxt));
+        if (use_sam) sam.extend(nxt);
+        if (is_nl_tok(nxt) || static_cast<int32_t>(generated.size()) >= max_tokens) break;
+        snap_pos = engine_.slot_pos(slot);
+        snap_valid = false;
+        pending.assign(1u, nxt);
+        continue;
+      }
+
+      drafts.clear();
+      draft_probs.clear();
+      bool used_sam = false;
+
+      // Path A: Zero-cost per-request Suffix Automaton (SAM) draft (exact greedy only).
+      if (use_sam && max_draft_budget >= 2) {
+        const int32_t sam_cap = std::min<int32_t>(7, max_draft_budget);
+        int32_t match_len = 0;
+        (void)sam.propose_self_suffix(/*min_match=*/3, sam_cap, vocab_size, drafts,
+                                      &match_len, is_stop_sam);
+        while (!drafts.empty() && is_eog_tok(drafts.back())) {
+          drafts.pop_back();
+        }
+        if (static_cast<int32_t>(drafts.size()) >= 2) {
+          used_sam = true;
+          self_spec_sam_hits_.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+          drafts.clear();
+        }
+      }
+
+      // Adaptive zero-regression guard: when recent K=draft_loops acceptance is below
+      // break-even and SAM did not match, run direct K=loops decode during cooldown
+      // (while keeping zero-cost SAM active on every single token, with zero snapshot copies).
+      if (!used_sam && elr_cooldown > 0) {
+        --elr_cooldown;
+        if (elr_cooldown == 0) {
+          elr_accept_ema = 0.74;
+        }
+        if (!engine_.forward_tokens(slot, pending, loops, &cur_logits, nullptr, out_err)) {
+          return 500;
+        }
+        note_committed(snap_pos, pending);
+        const int32_t nxt = sample_logits_locked(cur_logits, temperature, top_p, custom_rng);
+        if (is_eog_tok(nxt)) {
+          finish_reason = "stop";
+          break;
+        }
+        generated.push_back(static_cast<uint64_t>(nxt));
+        if (use_sam) sam.extend(nxt);
+        if (is_nl_tok(nxt) || static_cast<int32_t>(generated.size()) >= max_tokens) break;
+        snap_pos = engine_.slot_pos(slot);
+        snap_valid = false;
+        pending.assign(1u, nxt);
+        continue;
+      }
+
+      if (!ensure_snap()) return 500;
+
+      // Path B: Native ELR K=draft_loops (1 or 2) self-speculative draft.
+      if (!used_sam) {
+        const int32_t gamma = std::min<int32_t>(draft_len, max_draft_budget);
+        for (int32_t k = 0; k < gamma; ++k) {
+          if (transport_cancelled && transport_cancelled()) return 499;
+          int32_t d_tok = -1;
+          if (temperature <= 0.0) {
+            if (k == 0 && pending.size() > 1u) {
+              if (!engine_.forward_tokens(slot, pending, draft_loops, &d_logits, nullptr, out_err)) {
+                return 500;
+              }
+              d_tok = kps::keel::dory2::lm_head_argmax(d_logits);
+            } else {
+              const int32_t feed_tok = (k == 0) ? pending[0] : drafts.back();
+              if (!engine_.decode_token_argmax(slot, feed_tok, draft_loops, d_tok, out_err)) {
+                return 500;
+              }
+            }
+          } else {
+            const std::span<const int32_t> feed =
+                (k == 0) ? std::span<const int32_t>(pending)
+                         : std::span<const int32_t>(&drafts.back(), 1u);
+            if (!engine_.forward_tokens(slot, feed, draft_loops, &d_logits, nullptr, out_err)) {
+              return 500;
+            }
+            std::vector<float> probs;
+            compute_sampling_probs(d_logits, temperature, top_p, probs);
+            d_tok = sample_from_probs_locked(probs, d_logits, custom_rng);
+            draft_probs.push_back(std::move(probs));
+          }
+          if (is_eog_tok(d_tok)) {
+            if (draft_probs.size() > drafts.size()) draft_probs.pop_back();
+            break;
+          }
+          drafts.push_back(d_tok);
+          if (is_nl_tok(d_tok)) break;
+        }
+        int32_t rpos = 0;
+        if (!engine_.rewind_slot(slot, snap_guard.id, rpos, out_err)) {
+          return 500;
+        }
+      }
+
+      if (drafts.empty()) {
+        if (!engine_.forward_tokens(slot, pending, loops, &cur_logits, nullptr, out_err)) {
+          return 500;
+        }
+        note_committed(snap_pos, pending);
+        const int32_t nxt = sample_logits_locked(cur_logits, temperature, top_p, custom_rng);
+        if (is_eog_tok(nxt)) {
+          finish_reason = "stop";
+          break;
+        }
+        generated.push_back(static_cast<uint64_t>(nxt));
+        if (use_sam) sam.extend(nxt);
+        if (is_nl_tok(nxt) || static_cast<int32_t>(generated.size()) >= max_tokens) break;
+        snap_pos = engine_.slot_pos(slot);
+        snap_valid = false;
+        pending.assign(1u, nxt);
+        continue;
+      }
+
+      // Single parallel K=loops verify pass over [pending..., drafts...].
+      verify_toks.clear();
+      verify_toks.reserve(pending.size() + drafts.size());
+      verify_toks.insert(verify_toks.end(), pending.begin(), pending.end());
+      verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
+      verify_logits.clear();
+      verify_logits.reserve(verify_toks.size());
+      if (!engine_.forward_tokens(slot, verify_toks, loops, nullptr, &verify_logits, out_err)) {
+        return 500;
+      }
+      if (verify_logits.size() != verify_toks.size()) {
+        out_err = "self-spec verify returned unexpected logits count";
+        return 500;
+      }
+
+      const size_t base = pending.size() - 1u;
+      const int32_t m = static_cast<int32_t>(drafts.size());
+      int32_t accepted = 0;
+      int32_t next_tok = -1;
+
+      self_spec_rounds_.fetch_add(1u, std::memory_order_relaxed);
+      self_spec_draft_tokens_.fetch_add(static_cast<uint64_t>(m), std::memory_order_relaxed);
+
+      for (int32_t i = 0; i < m; ++i) {
+        const auto& t_logits = verify_logits[base + static_cast<size_t>(i)];
+        if (temperature <= 0.0) {
+          const int32_t t_tok = kps::keel::dory2::lm_head_argmax(t_logits);
+          if (t_tok == drafts[static_cast<size_t>(i)]) {
+            ++accepted;
+          } else {
+            next_tok = t_tok;
+            break;
+          }
+        } else {
+          compute_sampling_probs(t_logits, temperature, top_p, t_probs);
+          const int32_t d = drafts[static_cast<size_t>(i)];
+          const auto& d_probs = draft_probs[static_cast<size_t>(i)];
+          const float pt =
+              (d >= 0 && static_cast<size_t>(d) < t_probs.size())
+                  ? t_probs[static_cast<size_t>(d)]
+                  : 0.0f;
+          const float pd =
+              (d >= 0 && static_cast<size_t>(d) < d_probs.size())
+                  ? d_probs[static_cast<size_t>(d)]
+                  : 0.0f;
+          const double accept_p =
+              (pd > 0.0f) ? std::min(1.0, static_cast<double>(pt) / static_cast<double>(pd))
+                          : ((pt > 0.0f) ? 1.0 : 0.0);
+          std::uniform_real_distribution<double> u01(0.0, 1.0);
+          const double u = u01(custom_rng ? *custom_rng : rng_);
+          if (u < accept_p) {
+            ++accepted;
+          } else {
+            residual_probs.resize(t_probs.size());
+            double rsum = 0.0;
+            for (size_t v = 0u; v < t_probs.size(); ++v) {
+              const float diff = t_probs[v] - ((v < d_probs.size()) ? d_probs[v] : 0.0f);
+              const float rv = (diff > 0.0f) ? diff : 0.0f;
+              residual_probs[v] = rv;
+              rsum += static_cast<double>(rv);
+            }
+            if (rsum > 1e-12) {
+              next_tok = sample_from_probs_locked(residual_probs, t_logits, custom_rng);
+            } else {
+              next_tok = sample_from_probs_locked(t_probs, t_logits, custom_rng);
+            }
+            break;
+          }
+        }
+      }
+
+      self_spec_accepted_tokens_.fetch_add(
+          static_cast<uint64_t>(accepted), std::memory_order_relaxed);
+      if (!used_sam && m > 0) {
+        ++elr_rounds_seen;
+        const double round_acc = static_cast<double>(accepted) / static_cast<double>(m);
+        elr_accept_ema = 0.50 * elr_accept_ema + 0.50 * round_acc;
+        if (round_acc >= 0.75) {
+          elr_cooldown_span = 16;
+        } else if (elr_accept_ema < 0.72 || (elr_rounds_seen >= 1 && round_acc < 0.67)) {
+          elr_cooldown = elr_cooldown_span;
+          elr_cooldown_span = std::min<int32_t>(64, elr_cooldown_span * 2);
+        }
+      }
+
+      if (accepted == m) {
+        next_tok = sample_logits_locked(
+            verify_logits[base + static_cast<size_t>(m)], temperature, top_p, custom_rng);
+      }
+
+      bool stopped = false;
+      for (int32_t i = 0; i < accepted; ++i) {
+        const int32_t tok = drafts[static_cast<size_t>(i)];
+        if (is_eog_tok(tok)) {
+          finish_reason = "stop";
+          stopped = true;
+          break;
+        }
+        generated.push_back(static_cast<uint64_t>(tok));
+        if (use_sam) sam.extend(tok);
+        if (is_nl_tok(tok) || static_cast<int32_t>(generated.size()) >= max_tokens) {
+          stopped = true;
+          break;
+        }
+      }
+      if (!stopped) {
+        if (is_eog_tok(next_tok)) {
+          finish_reason = "stop";
+          stopped = true;
+        } else {
+          generated.push_back(static_cast<uint64_t>(next_tok));
+          if (use_sam) sam.extend(next_tok);
+          if (is_nl_tok(next_tok) || static_cast<int32_t>(generated.size()) >= max_tokens) {
+            stopped = true;
+          }
+        }
+      }
+
+      if (accepted == m) {
+        // Full accept: zero rewind! Slot is already at exact K=loops state after verify_toks.
+        note_committed(snap_pos, verify_toks);
+        if (stopped) break;
+        snap_pos = engine_.slot_pos(slot);
+        snap_valid = false;
+        pending.assign(1u, next_tok);
+      } else {
+        // Partial accept: rewind to snap_spec and fold accepted tokens + corrected token
+        // into pending so the next round verifies them in ONE K=loops pass (zero wasted sync).
+        int32_t rpos = 0;
+        if (!engine_.rewind_slot(slot, snap_guard.id, rpos, out_err)) {
+          return 500;
+        }
+        if (stopped) break;
+        for (int32_t i = 0; i < accepted; ++i) {
+          pending.push_back(drafts[static_cast<size_t>(i)]);
+        }
+        pending.push_back(next_tok);
+      }
+    }
+
+    return 200;
+  }
+
   [[nodiscard]] int32_t sample_logits_locked(
       const std::vector<float>& logits,
       double temperature,
@@ -4900,46 +5462,68 @@ class Dory2MmServer {
         pre_decode_snap = snap_id;
       }
 
-      for (int32_t step = 0; step < max_tokens; ++step) {
-        if (http_req.transport_cancelled && http_req.transport_cancelled()) {
+      const bool use_self_spec =
+          Engine::kSupportsCausalRewind && cfg_.self_spec && loops >= 2 &&
+          max_tokens >= 4 && option_token_ids.empty();
+      if (use_self_spec) {
+        const int ss_st = run_self_spec_decode_locked(
+            slot, loops, max_tokens, temperature, top_p,
+            req_rng ? &*req_rng : nullptr,
+            seq.token_ids, /*stop_on_newline=*/false, /*update_prefix_cache=*/true,
+            http_req.transport_cancelled, logits, generated, finish_reason, exec_err);
+        if (ss_st == 499) {
           rollback_or_reset_slot_locked(slot, pre_decode_ep, pre_decode_pos, pre_decode_snap);
           decode_err_res =
               error_result(499, "client disconnected during generation", "request_cancelled");
           return;
         }
-        const int32_t nxt =
-            sample_logits_locked(logits, temperature, top_p, req_rng ? &*req_rng : nullptr);
-        if (kps::keel::is_eog(tok_table_, static_cast<uint64_t>(nxt)) ||
-            nxt == 2 || nxt == 11) {
-          finish_reason = "stop";
-          break;
+        if (ss_st != 200) {
+          rollback_or_reset_slot_locked(slot, pre_decode_ep, pre_decode_pos, pre_decode_snap);
+          decode_err_res = error_result(500, exec_err, "engine_error");
+          return;
         }
-        generated.push_back(static_cast<uint64_t>(nxt));
-        const bool need_step_forward =
-            (step + 1 < max_tokens) ||
-            (!captured_verdict && !option_token_ids.empty() &&
-             nxt == static_cast<int32_t>(kps::keel::dory2::kDory2ThinkEndTokenId));
-        if (need_step_forward) {
-          int32_t one[1] = {nxt};
-          if (!engine_.forward_tokens(slot, one, loops, &logits, nullptr, exec_err)) {
+      } else {
+        for (int32_t step = 0; step < max_tokens; ++step) {
+          if (http_req.transport_cancelled && http_req.transport_cancelled()) {
             rollback_or_reset_slot_locked(slot, pre_decode_ep, pre_decode_pos, pre_decode_snap);
-            decode_err_res = error_result(500, exec_err, "engine_error");
+            decode_err_res =
+                error_result(499, "client disconnected during generation", "request_cancelled");
             return;
           }
-          const uint32_t wpos = static_cast<uint32_t>(engine_.slot_pos(slot) - 1);
-          const uint32_t u_nxt = static_cast<uint32_t>(nxt);
-          const uint64_t new_ep = prefix_cache_.note_slot_write(
-              static_cast<uint32_t>(slot), wpos, std::span<const uint32_t>(&u_nxt, 1u), {});
-          {
-            std::lock_guard<std::mutex> slk(slot_mu_);
-            auto& sb = slot_states_[static_cast<size_t>(slot)];
-            sb.slot_epoch = new_ep;
-            sb.seq_len = engine_.slot_pos(slot);
+          const int32_t nxt =
+              sample_logits_locked(logits, temperature, top_p, req_rng ? &*req_rng : nullptr);
+          if (kps::keel::is_eog(tok_table_, static_cast<uint64_t>(nxt)) ||
+              nxt == 2 || nxt == 11) {
+            finish_reason = "stop";
+            break;
           }
-          if (!captured_verdict && !option_token_ids.empty() &&
-              nxt == static_cast<int32_t>(kps::keel::dory2::kDory2ThinkEndTokenId)) {
-            verdict_option_logits = slice_option_logits(logits, option_token_ids);
-            captured_verdict = true;
+          generated.push_back(static_cast<uint64_t>(nxt));
+          const bool need_step_forward =
+              (step + 1 < max_tokens) ||
+              (!captured_verdict && !option_token_ids.empty() &&
+               nxt == static_cast<int32_t>(kps::keel::dory2::kDory2ThinkEndTokenId));
+          if (need_step_forward) {
+            int32_t one[1] = {nxt};
+            if (!engine_.forward_tokens(slot, one, loops, &logits, nullptr, exec_err)) {
+              rollback_or_reset_slot_locked(slot, pre_decode_ep, pre_decode_pos, pre_decode_snap);
+              decode_err_res = error_result(500, exec_err, "engine_error");
+              return;
+            }
+            const uint32_t wpos = static_cast<uint32_t>(engine_.slot_pos(slot) - 1);
+            const uint32_t u_nxt = static_cast<uint32_t>(nxt);
+            const uint64_t new_ep = prefix_cache_.note_slot_write(
+                static_cast<uint32_t>(slot), wpos, std::span<const uint32_t>(&u_nxt, 1u), {});
+            {
+              std::lock_guard<std::mutex> slk(slot_mu_);
+              auto& sb = slot_states_[static_cast<size_t>(slot)];
+              sb.slot_epoch = new_ep;
+              sb.seq_len = engine_.slot_pos(slot);
+            }
+            if (!captured_verdict && !option_token_ids.empty() &&
+                nxt == static_cast<int32_t>(kps::keel::dory2::kDory2ThinkEndTokenId)) {
+              verdict_option_logits = slice_option_logits(logits, option_token_ids);
+              captured_verdict = true;
+            }
           }
         }
       }
@@ -7109,6 +7693,19 @@ class Dory2MmServer {
             tcfg.duel_fusion_beta = req_w2.contender_duel_beta;
             tcfg.is_complement_cascade =
                 dory2_tourney::has_cross_option_complement_dependency(eff_ask, pairs);
+            // Multi-shot scope guard: keep aggressive forced C_5 / cascade dials & bare fast-path
+            // strictly on zero-shot / 1-shot (`fs_shots.size() <= 1`), preserving calibrated
+            // multi-shot tournament & prior-debias behavior when >= 2 worked examples ground slots.
+            if (fs_shots.size() >= 2u) {
+              tcfg.always_run_c5_on_k5_cascade = false;
+              tcfg.cascade_u_gate = tcfg.escalate_soft_nll;
+              tcfg.cascade_top3_gap_margin = tcfg.top3_gap_margin;
+              tcfg.cascade_post_cyclic_duel_nll = tcfg.post_cyclic_duel_nll;
+              tcfg.cascade_duel_beta = tcfg.duel_fusion_beta;
+              tcfg.k5_wide_min_u = tcfg.wide_cyclic_min_u;
+              tcfg.prior_debias_min_u = 0.0;
+              tcfg.bare_fastpath_max_u = 0.0;
+            }
 
             // Rank 1: Universal cached `[N/A]` null-state prior debias (applies to BOTH
             // zero-shot and few-shot calls, amortized 1 call per unique rubric in prior_lru_map_).
@@ -8003,6 +8600,10 @@ class Dory2MmServer {
   std::unordered_map<std::string, typename SupportLruList::iterator> support_lru_map_;
   std::atomic<uint64_t> support_cache_hits_{0u};
   std::atomic<uint64_t> support_cache_misses_{0u};
+  std::atomic<uint64_t> self_spec_draft_tokens_{0u};
+  std::atomic<uint64_t> self_spec_accepted_tokens_{0u};
+  std::atomic<uint64_t> self_spec_rounds_{0u};
+  std::atomic<uint64_t> self_spec_sam_hits_{0u};
 
   Engine engine_;
   kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client_{};

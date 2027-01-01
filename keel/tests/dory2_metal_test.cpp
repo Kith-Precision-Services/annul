@@ -267,8 +267,9 @@ int main(int argc, char** argv) {
   const char* kAllKernels[] = {
       "k_dory2_copy_f32", "k_dory2_zero_f32", "k_dory2_f32_to_bf16", "k_dory2_gather_rows_f32",
       "k_dory2_gemv_bf16", "k_dory2_gemm_bf16",
-      "k_dory2_quant_x_q8_1", "k_dory2_gemv_q8_0_soa", "k_dory2_gemm_q8_0",
-      "k_dory2_fitq2_prep_x", "k_dory2_gemv_fitq2_t5p5", "k_dory2_gemv_fitq2_gen",
+      "k_dory2_quant_x_q8_1", "k_dory2_gemv_q8_0_soa", "k_dory2_gemv_q8_0_soa_multi", "k_dory2_gemm_q8_0",
+      "k_dory2_fitq2_prep_x", "k_dory2_gemv_fitq2_t5p5", "k_dory2_gemv_fitq2_t5p5_multi",
+      "k_dory2_gemm_fitq2_t5p5_m8_amx", "k_dory2_gemv_fitq2_gen",
       "k_dory2_gemm_fitq2_t5p5", "k_dory2_gemm_fitq2_t5p5_m32", "k_dory2_gemm_fitq2_gen",
       "k_dory2_unpack_t5p5_i8", "k_dory2_gemv_i8", "k_dory2_gemm_i8_amx", "k_dory2_gemm_i8_amx_m32",
       "k_dory2_lm_head_exact_slice_bf16", "k_dory2_lm_head_gather_bf16",
@@ -425,6 +426,15 @@ int main(int argc, char** argv) {
 
     CHECK_TOL("Q8_0 SOA GEMV (M=1)", max_abs_diff(reinterpret_cast<float*>(bY1.host_ptr), ref.data(), N), 1e-4);
     CHECK_TOL("Q8_0 SOA AMX GEMM (M=41)", max_abs_diff(reinterpret_cast<float*>(bYm.host_ptr), ref.data(), M * N), 1e-3);
+    if (!b.push_args(*ctx.kern("k_dory2_gemv_q8_0_soa_multi"), (N + 7u) / 8u, (M + 3u) / 4u, 1u, 128u, 1u, 1u, true, err,
+                     MetalPtr{bWqs.gpu_addr}, MetalPtr{bWd.gpu_addr},
+                     MetalPtr{bXqs.gpu_addr}, MetalPtr{bXd.gpu_addr}, MetalPtr{0},
+                     MetalPtr{bYm.gpu_addr}, N, K, M, 0u, 0u, 0u) ||
+        !b.submit_and_wait(err)) {
+      std::cerr << "Q8_0 multi test failed: " << err << "\n";
+      return 1;
+    }
+    CHECK_TOL("Q8_0 SOA MULTI (M=41)", max_abs_diff(reinterpret_cast<float*>(bYm.host_ptr), ref.data(), M * N), 1e-4);
     CHECK_TOL("Q8_0 Packed LM Head Gather", max_abs_diff(reinterpret_cast<float*>(bOptOut.host_ptr), ref_opt.data(), 8), 1e-4);
   }
 
@@ -549,6 +559,26 @@ int main(int argc, char** argv) {
       }
       CHECK_TOL("FITQ2 T5P5 AMX GEMM32 (M=35)",
                 max_abs_diff(reinterpret_cast<float*>(bYm.host_ptr), ref.data(), M * N), 1e-3);
+      if (!b.push_args(*ctx.kern("k_dory2_gemm_fitq2_t5p5_m8_amx"), ((N >> 4u) + 1u) / 2u, (M + 7u) / 8u, 1u, 128u, 1u, 1u, true, err,
+                       MetalPtr{bTiles.gpu_addr}, MetalPtr{bSeff.gpu_addr},
+                       MetalPtr{bXq8.gpu_addr}, MetalPtr{bXds.gpu_addr}, MetalPtr{0},
+                       MetalPtr{bYm.gpu_addr}, N, K, M, 0u, 0u, 0u) ||
+          !b.submit_and_wait(err)) {
+        std::cerr << "FITQ2 t5p5_m8_amx failed: " << err << "\n";
+        return 1;
+      }
+      CHECK_TOL("FITQ2 T5P5 AMX GEMM8 (M=35)",
+                max_abs_diff(reinterpret_cast<float*>(bYm.host_ptr), ref.data(), M * N), 1e-4);
+      if (!b.push_args(*ctx.kern("k_dory2_gemv_fitq2_t5p5_multi"), ((N >> 4u) + 1u) / 2u, (M + 3u) / 4u, 1u, 128u, 1u, 1u, true, err,
+                       MetalPtr{bTiles.gpu_addr}, MetalPtr{bSeff.gpu_addr},
+                       MetalPtr{bXq8.gpu_addr}, MetalPtr{bXds.gpu_addr}, MetalPtr{0},
+                       MetalPtr{bYm.gpu_addr}, N, K, M, 0u, 0u, 0u) ||
+          !b.submit_and_wait(err)) {
+        std::cerr << "FITQ2 t5p5_multi failed: " << err << "\n";
+        return 1;
+      }
+      CHECK_TOL("FITQ2 T5P5 MULTI (M=35)",
+                max_abs_diff(reinterpret_cast<float*>(bYm.host_ptr), ref.data(), M * N), 1e-4);
 
       // Wave C: verify k_dory2_unpack_t5p5_i8 + k_dory2_gemv_i8 + k_dory2_gemm_i8_amx + _m32!
       auto bWi8 = ctx.alloc(N * K);

@@ -921,18 +921,39 @@ class Dory2AqlEngine {
 
       // 3. LM Head projections.
       if (out_all_logits != nullptr) {
-        for (int32_t t = 0; t < chunk; ++t) {
-          const uint64_t h_va = d_hidden_.va + static_cast<size_t>(t) * 3072u * sizeof(float);
-          if (hessians) {
-            if (!record_hessian(*hessians, "lm_head.in_x", h_va, 1u, 3072u, err)) return false;
+        const size_t vocab = static_cast<size_t>(cfg_.vocab_size);
+        if (hessians == nullptr && chunk > 1) {
+          if (!ensure_batch_logits_buf(err)) return false;
+          for (int32_t off_t = 0; off_t < chunk;
+               off_t += static_cast<int32_t>(kBatchLogitsChunk)) {
+            const uint32_t mb = static_cast<uint32_t>(
+                std::min<int32_t>(static_cast<int32_t>(kBatchLogitsChunk), chunk - off_t));
+            const uint64_t h_va =
+                d_hidden_.va + static_cast<size_t>(off_t) * 3072u * sizeof(float);
+            if (!launch_linear(lm_head_, h_va, 0ull, d_batch_logits_.va, mb, 0u, 0u, 0u, err) ||
+                !flush_burst(true, err)) {
+              return false;
+            }
+            const auto* src = reinterpret_cast<const float*>(d_batch_logits_.cpu_ptr);
+            for (uint32_t i = 0u; i < mb; ++i) {
+              out_all_logits->emplace_back(src + static_cast<size_t>(i) * vocab,
+                                           src + static_cast<size_t>(i + 1u) * vocab);
+            }
           }
-          if (!launch_linear(lm_head_, h_va, 0ull, d_logits_.va, 1u, 0u, 0u, 0u, err)) {
-            return false;
+        } else {
+          for (int32_t t = 0; t < chunk; ++t) {
+            const uint64_t h_va = d_hidden_.va + static_cast<size_t>(t) * 3072u * sizeof(float);
+            if (hessians) {
+              if (!record_hessian(*hessians, "lm_head.in_x", h_va, 1u, 3072u, err)) return false;
+            }
+            if (!launch_linear(lm_head_, h_va, 0ull, d_logits_.va, 1u, 0u, 0u, 0u, err)) {
+              return false;
+            }
+            if (!flush_burst(true, err)) return false;
+            std::vector<float> lv(vocab);
+            std::memcpy(lv.data(), d_logits_.cpu_ptr, lv.size() * sizeof(float));
+            out_all_logits->push_back(std::move(lv));
           }
-          if (!flush_burst(true, err)) return false;
-          std::vector<float> lv(static_cast<size_t>(cfg_.vocab_size));
-          std::memcpy(lv.data(), d_logits_.cpu_ptr, lv.size() * sizeof(float));
-          out_all_logits->push_back(std::move(lv));
         }
         if (is_last_chunk && out_last_logits != nullptr && !out_all_logits->empty()) {
           *out_last_logits = out_all_logits->back();
