@@ -1810,54 +1810,12 @@ class Dory2CudaEngine {
         return false;
       }
       const uint32_t mb = static_cast<uint32_t>(chunk);
-      const bool can_graph_m =
-          (chunk >= 1 && chunk <= 8 && !no_cuda_graph_ && !catalyst_cuda::CudaRuntime::kprof_enabled());
-      if (can_graph_m) {
-        std::array<int32_t, 8> h_slots{};
-        std::array<uint32_t, 8> h_pos{};
-        for (int32_t i = 0; i < chunk; ++i) {
-          h_slots[static_cast<size_t>(i)] = slot;
-          h_pos[static_cast<size_t>(i)] = static_cast<uint32_t>(sl.pos + i);
-        }
-        // Use synchronous copy_h2d for tiny 32-byte pageable stack arrays so cuMemcpyHtoDAsync
-        // never reads freed/reused stack memory!
-        if (!rt_.copy_h2d(d_batch_slots_.dev_void_ptr(), h_slots.data(),
-                          static_cast<size_t>(chunk) * sizeof(int32_t), err) ||
-            !rt_.copy_h2d(d_batch_pos_.dev_void_ptr(), h_pos.data(),
-                          static_cast<size_t>(chunk) * sizeof(uint32_t), err)) {
-          return false;
-        }
-        // Key includes slot because GDP scan/conv pointers are slot-specific; pos is 100% device-side!
-        const uint64_t gkey = (1ull << 48u) | (static_cast<uint64_t>(slot) << 32u) |
-                              (static_cast<uint64_t>(loops) << 24u) |
-                              (static_cast<uint64_t>(chunk) << 4u) | 3u;
-        auto it_g = graph_cache_.find(gkey);
-        if (it_g == graph_cache_.end()) {
-          catalyst_cuda::PrebakedCudaSequence seq{};
-          recording_graph_ = true;
-          active_seq_ = &seq;
-          const bool ok =
-              run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr,
-                            /*use_batched_m1_state=*/true, err) &&
-              launch_linear(lm_head_, d_hidden_.dev_void_ptr(), nullptr,
-                            d_batch_logits_.dev_void_ptr(), mb, 0u, 0u, 0u, err) &&
-              launch_k(*k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
-                       d_batch_logits_.dev_void_ptr(), d_argmax_.dev_void_ptr(), vocab);
-          recording_graph_ = false;
-          active_seq_ = nullptr;
-          if (!ok) return false;
-          if (!rt_.capture_sequence(seq, err)) return false;
-          it_g = graph_cache_.emplace(gkey, std::move(seq)).first;
-        }
-        if (!rt_.replay_sequence(it_g->second, false, err)) return false;
-      } else {
-        if (!run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err) ||
-            !launch_linear(lm_head_, d_hidden_.dev_void_ptr(), nullptr,
-                           d_batch_logits_.dev_void_ptr(), mb, 0u, 0u, 0u, err) ||
-            !launch_k(*k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
-                      d_batch_logits_.dev_void_ptr(), d_argmax_.dev_void_ptr(), vocab)) {
-          return false;
-        }
+      if (!run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err) ||
+          !launch_linear(lm_head_, d_hidden_.dev_void_ptr(), nullptr,
+                         d_batch_logits_.dev_void_ptr(), mb, 0u, 0u, 0u, err) ||
+          !launch_k(*k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
+                    d_batch_logits_.dev_void_ptr(), d_argmax_.dev_void_ptr(), vocab)) {
+        return false;
       }
       sl.pos += chunk;
       if (!rt_.copy_d2h(out_argmax_ids.data() + off, d_argmax_.dev_void_ptr(),
