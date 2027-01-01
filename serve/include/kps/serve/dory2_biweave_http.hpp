@@ -50,6 +50,8 @@ struct Dory2MultimodalParseOptions {
   bool emit_grounded_visual_facts = false;
   // Opt-in tight ROI crop on sparse non-primitive canvases (e.g., borderless signs / single glyphs).
   bool auto_roi_crop = false;
+  // Opt-in extended grounded audio header (adaptive VAD, prosody, routing, valley splits).
+  bool emit_grounded_audio_facts = false;
 };
 
 enum class Dory2PromptSegmentKind : uint8_t {
@@ -507,8 +509,11 @@ namespace detail {
     const auto afacts = tetractys::AcousticProsodyDeterminist::analyze(
         ch.mono_f32, static_cast<int32_t>(ch.sample_rate), ch.num_audio_tokens,
         ch.content_sha256, has_ast ? &ast_res : nullptr);
-    const std::string ahdr = tetractys::AcousticProsodyDeterminist::format_chunk_header(
-        c_idx_1based, total_chunks, ch.start_ms, ch.end_ms, &afacts);
+    const std::string ahdr = opts.emit_grounded_audio_facts
+                                 ? tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
+                                       c_idx_1based, total_chunks, ch.start_ms, ch.end_ms, afacts)
+                                 : tetractys::AcousticProsodyDeterminist::format_chunk_header(
+                                       c_idx_1based, total_chunks, ch.start_ms, ch.end_ms, &afacts);
     mm.media_facts.audio_streams.push_back(afacts);
 
     const int32_t n_aud = ch.num_audio_tokens;
@@ -653,8 +658,12 @@ namespace detail {
     } else {
       const tetractys::AudioStreamFacts* afp =
           (seg.item_index < vid_aud_facts.size()) ? &vid_aud_facts[seg.item_index] : nullptr;
-      const std::string ahdr = tetractys::AcousticProsodyDeterminist::format_chunk_header(
-          seg.item_index + 1u, total_aud_chunks, seg.start_ms, seg.end_ms, afp);
+      const std::string ahdr =
+          (opts.emit_grounded_audio_facts && afp != nullptr)
+              ? tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
+                    seg.item_index + 1u, total_aud_chunks, seg.start_ms, seg.end_ms, *afp)
+              : tetractys::AcousticProsodyDeterminist::format_chunk_header(
+                    seg.item_index + 1u, total_aud_chunks, seg.start_ms, seg.end_ms, afp);
       mm.segments.push_back(Dory2PromptSegment{
           Dory2PromptSegmentKind::TemplateText, ahdr + policy.boa_token, 0, 0, 0});
       mm.segments.push_back(Dory2PromptSegment{
