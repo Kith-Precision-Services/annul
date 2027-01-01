@@ -1063,6 +1063,12 @@ class Dory2MmServer {
     out += "{\"status\":\"ok\"";
     out += ",\"arch\":\"dory2\"";
     out += ",\"model\":" + nano_mm::json_quote(cfg_.model_alias);
+    if (!weights_file_.empty()) {
+      out += ",\"weights_file\":" + nano_mm::json_quote(weights_file_);
+    }
+    if (!weights_sha256_prefix_.empty()) {
+      out += ",\"weights_sha256_prefix\":" + nano_mm::json_quote(weights_sha256_prefix_);
+    }
     out += ",\"serve_id\":" + nano_mm::json_quote(cfg_.serve_id);
     out += ",\"backend\":" + nano_mm::json_quote(dory2_backend_label<Engine>());
     out += ",\"vision_backend\":" + nano_mm::json_quote(encoder_.vision_backend_id());
@@ -1087,6 +1093,29 @@ class Dory2MmServer {
                kps::keel::biweave_tts::biweave_tts_backend_name(cfg_.biweave_tts_backend));
     out += ",\"vision_host_weights_bytes\":" + std::to_string(biweave_vision_host_weights_bytes());
     out += ",\"audio_host_weights_bytes\":" + std::to_string(biweave_audio_host_weights_bytes());
+    if (!biweave_vision_trunk_file_.empty()) {
+      out += ",\"biweave_vision_trunk\":" + nano_mm::json_quote(biweave_vision_trunk_file_);
+    }
+    if (!biweave_vision_proj_file_.empty()) {
+      out += ",\"biweave_vision_proj\":" + nano_mm::json_quote(biweave_vision_proj_file_);
+    }
+    if (!biweave_vision_proj_sha256_prefix_.empty()) {
+      out += ",\"biweave_vision_proj_sha256_prefix\":" +
+             nano_mm::json_quote(biweave_vision_proj_sha256_prefix_);
+    }
+    if (!biweave_audio_trunk_file_.empty()) {
+      out += ",\"biweave_audio_trunk\":" + nano_mm::json_quote(biweave_audio_trunk_file_);
+    }
+    if (!biweave_audio_proj_file_.empty()) {
+      out += ",\"biweave_audio_proj\":" + nano_mm::json_quote(biweave_audio_proj_file_);
+    }
+    if (!biweave_audio_proj_sha256_prefix_.empty()) {
+      out += ",\"biweave_audio_proj_sha256_prefix\":" +
+             nano_mm::json_quote(biweave_audio_proj_sha256_prefix_);
+    }
+    if (!ast_model_file_.empty()) {
+      out += ",\"ast_model\":" + nano_mm::json_quote(ast_model_file_);
+    }
     out += ",\"supports_causal_rewind\":" +
            std::string(Engine::kSupportsCausalRewind ? "true" : "false");
     out += ",\"supports_loop_telemetry\":" +
@@ -2091,8 +2120,58 @@ class Dory2MmServer {
     return true;
   }
 
+  static std::string artifact_basename(const std::string& p) {
+    if (p.empty()) return {};
+    std::filesystem::path fp(p);
+    auto name = fp.filename().string();
+    if (name.empty() && fp.has_parent_path()) {
+      name = fp.parent_path().filename().string();
+    }
+    return name;
+  }
+
+  static std::string compute_file_sha256_prefix(const std::string& p, size_t hex_chars = 16u) {
+    if (p.empty()) return {};
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) return {};
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) return {};
+    kps::keel::gemma4::Sha256Hasher h;
+    std::vector<uint8_t> buf(1024u * 1024u);
+    while (ifs) {
+      ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+      const auto got = ifs.gcount();
+      if (got > 0) {
+        h.update(std::span<const uint8_t>(buf.data(), static_cast<size_t>(got)));
+      }
+    }
+    const std::string hex = kps::keel::gemma4::sha256_to_hex(h.finalize());
+    return hex.substr(0, std::min(hex_chars, hex.size()));
+  }
+
   void finish_init() {
     model_weights_sha256_ = compute_model_weights_sha256();
+    if (!cfg_.eng.gguf_path.empty()) {
+      weights_file_ = artifact_basename(cfg_.eng.gguf_path);
+      weights_sha256_prefix_ = compute_file_sha256_prefix(cfg_.eng.gguf_path, 16u);
+    } else if (!cfg_.eng.model_dir.empty()) {
+      weights_file_ = artifact_basename(cfg_.eng.model_dir);
+      weights_sha256_prefix_ =
+          kps::keel::gemma4::sha256_to_hex(model_weights_sha256_).substr(0, 16u);
+    } else if (!cfg_.eng.weights_f32_dir.empty()) {
+      weights_file_ = artifact_basename(cfg_.eng.weights_f32_dir);
+      weights_sha256_prefix_ =
+          kps::keel::gemma4::sha256_to_hex(model_weights_sha256_).substr(0, 16u);
+    }
+    biweave_vision_trunk_file_ = artifact_basename(cfg_.biweave_vision_trunk_path);
+    biweave_vision_proj_file_ = artifact_basename(cfg_.biweave_vision_proj_path);
+    biweave_vision_proj_sha256_prefix_ =
+        compute_file_sha256_prefix(cfg_.biweave_vision_proj_path, 16u);
+    biweave_audio_trunk_file_ = artifact_basename(cfg_.biweave_audio_trunk_path);
+    biweave_audio_proj_file_ = artifact_basename(cfg_.biweave_audio_proj_path);
+    biweave_audio_proj_sha256_prefix_ =
+        compute_file_sha256_prefix(cfg_.biweave_audio_proj_path, 16u);
+    ast_model_file_ = artifact_basename(cfg_.ast_model_dir);
     const int32_t n_slots = std::max(1, cfg_.eng.num_slots);
     slot_states_.assign(static_cast<size_t>(n_slots), SlotBookkeeping{});
     for (int32_t s = 0; s < n_slots; ++s) {
@@ -7908,6 +7987,15 @@ class Dory2MmServer {
   kps::keel::dory2::Dory2MmPrefixCache prefix_cache_;
   kps::keel::TokenizerTable tok_table_;
   std::array<uint8_t, 32> model_weights_sha256_{};
+  std::string weights_file_;
+  std::string weights_sha256_prefix_;
+  std::string biweave_vision_trunk_file_;
+  std::string biweave_vision_proj_file_;
+  std::string biweave_vision_proj_sha256_prefix_;
+  std::string biweave_audio_trunk_file_;
+  std::string biweave_audio_proj_file_;
+  std::string biweave_audio_proj_sha256_prefix_;
+  std::string ast_model_file_;
   std::vector<SlotBookkeeping> slot_states_;
   std::unordered_map<std::string, SnapshotMeta> snapshot_meta_;
   std::mt19937_64 rng_;
