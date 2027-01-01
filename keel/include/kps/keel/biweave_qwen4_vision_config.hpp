@@ -129,6 +129,12 @@ struct BiweaveQwen4VisionConfig {
     c.adapter_gamma_init = 0.040f;
     return c;
   }
+
+  // Canonical NemoChonk-Nano-95B-A7B alias (H=3072, measured token_embd Q8_0 p50 RMS=0.01915,
+  // native Pixtral vision adapter output RMS=0.06564, LearnedGammaRmsNorm eps=1e-5).
+  static BiweaveQwen4VisionConfig ForNemoChonkNano(int32_t text_hidden_size = 3072) noexcept {
+    return ForMistralNano(text_hidden_size);
+  }
 };
 
 // Matches upstream Qwen2VL / Qwen4VL smart_resize: rounds (height, width) to multiples

@@ -36,6 +36,8 @@ namespace kps::keel::pixtral_vision {
 inline constexpr int32_t kPixtralImageTokenId = 10;       // [IMG]
 inline constexpr int32_t kPixtralImageBreakTokenId = 12;  // [IMG_BREAK]
 inline constexpr int32_t kPixtralImageEndTokenId = 13;    // [IMG_END]
+inline constexpr int32_t kNemoChonkAudioTokenId = 24;       // [AUDIO]
+inline constexpr int32_t kNemoChonkBeginAudioTokenId = 25;  // [BEGIN_AUDIO]
 inline constexpr size_t kPixtralMaxEncodedBytes = 20ull << 20;
 
 inline constexpr std::array<float, 3> kClipImageMean = {0.48145466f, 0.4578275f, 0.40821073f};
