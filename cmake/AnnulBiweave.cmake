@@ -178,6 +178,38 @@ if(ANNUL_BUILD_TESTS
 endif()
 
 if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_q8_runtime_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_q8_runtime_test.cpp")
+  add_executable(annul_biweave_q8_runtime_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_q8_runtime_test.cpp")
+  target_include_directories(annul_biweave_q8_runtime_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_q8_runtime_test
+    PRIVATE Threads::Threads)
+  if(APPLE)
+    find_library(ANNUL_BIWEAVE_ACCELERATE Accelerate QUIET)
+    if(ANNUL_BIWEAVE_ACCELERATE)
+      target_compile_definitions(annul_biweave_q8_runtime_test PRIVATE ANNUL_HAS_ACCELERATE=1)
+      target_link_libraries(annul_biweave_q8_runtime_test PRIVATE "${ANNUL_BIWEAVE_ACCELERATE}")
+    endif()
+  endif()
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_q8_runtime_test PRIVATE annul_keel_vellum)
+    target_compile_definitions(annul_biweave_q8_runtime_test
+      PRIVATE
+        ANNUL_HAS_CATALYST_METAL=1
+        ANNUL_CATALYST_METAL_DEFAULT_DIR="${ANNUL_REPO_ROOT}/keel/src/metal")
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_q8_runtime_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_q8_runtime_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_q8_runtime_test COMMAND annul_biweave_q8_runtime_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
    AND NOT TARGET annul_biweave_dory2_voice_loop_test
    AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_dory2_voice_loop_test.cpp")
   add_executable(annul_biweave_dory2_voice_loop_test

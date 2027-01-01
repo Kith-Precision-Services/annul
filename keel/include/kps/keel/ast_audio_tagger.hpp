@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "kps/keel/biweave_q8_gguf.hpp"
 #include "kps/keel/gemma4_loader.hpp"
 #include "kps/keel/gemma4_media_ingest.hpp"
 #include "kps/keel/gemma4_preproc.hpp"
@@ -36,6 +37,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <span>
 #include <string>
@@ -359,34 +361,52 @@ class AstAudioTagger {
   AstAudioTagger() = default;
 
   [[nodiscard]] bool loaded() const noexcept { return loaded_; }
+  [[nodiscard]] bool is_q8_gguf() const noexcept { return is_q8_gguf_; }
   [[nodiscard]] const AstConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] const std::string& weights_sha256_hex() const noexcept { return weights_sha256_hex_; }
 
   [[nodiscard]] bool load(const std::string& model_dir, std::string& err) {
     loaded_ = false;
+    is_q8_gguf_ = false;
     mapped_.reset();
+    gguf_archive_.reset();
     tensors_.clear();
     layers_.clear();
+    q8_layers_.clear();
+    gguf_f32_storage_.clear();
     mel_fb_.clear();
     hann_window_.clear();
     cfg_ = AstConfig{};
     weights_sha256_hex_.clear();
 
-    const std::filesystem::path dir(model_dir);
+    const std::filesystem::path p(model_dir);
     std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec)) {
-      err = "AST model directory does not exist: " + model_dir;
+    if (std::filesystem::is_regular_file(p, ec)) {
+      if (biweave_q8::is_gguf_file(p)) {
+        return load_gguf(p, err);
+      }
+      err = "AST model file is not a GGUF checkpoint: " + model_dir;
       return false;
     }
+    if (!std::filesystem::is_directory(p, ec)) {
+      err = "AST model directory or file does not exist: " + model_dir;
+      return false;
+    }
+    for (const char* gguf_cand : {"ast_q8_0.gguf", "biweave_ast.gguf"}) {
+      const std::filesystem::path gp = p / gguf_cand;
+      if (biweave_q8::is_gguf_file(gp)) {
+        return load_gguf(gp, err);
+      }
+    }
 
-    if (!load_config_json(dir / "config.json", err)) return false;
-    const std::filesystem::path pre_path = dir / "preprocessor_config.json";
+    if (!load_config_json(p / "config.json", err)) return false;
+    const std::filesystem::path pre_path = p / "preprocessor_config.json";
     if (std::filesystem::is_regular_file(pre_path, ec)) {
       if (!load_preprocessor_json(pre_path, err)) return false;
     }
     if (!detail::validate_config(cfg_, err)) return false;
 
-    const std::filesystem::path st_path = dir / "model.safetensors";
+    const std::filesystem::path st_path = p / "model.safetensors";
     if (!open_safetensors(st_path, err)) return false;
     if (!bind_and_validate_weights(err)) return false;
 
@@ -518,56 +538,76 @@ class AstAudioTagger {
     std::vector<float> inter(S * FFN);
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+    const std::array<int32_t, 2> full_cu = {0, static_cast<int32_t>(S)};
 
-    for (const auto& L : layers_) {
-      detail::layer_norm_f32(hidden.data(), S, H, L.ln_before_w, L.ln_before_b, eps, ln_buf.data());
-      detail::linear_nt_f32(ln_buf.data(), S, H, L.q_w, H, L.q_b, q_buf.data());
-      detail::linear_nt_f32(ln_buf.data(), S, H, L.k_w, H, L.k_b, k_buf.data());
-      detail::linear_nt_f32(ln_buf.data(), S, H, L.v_w, H, L.v_b, v_buf.data());
+    if (is_q8_gguf_) {
+      for (const auto& L : q8_layers_) {
+        detail::layer_norm_f32(hidden.data(), S, H, L.ln_before_w.data(), L.ln_before_b.data(), eps, ln_buf.data());
+        biweave_q8::q8_0_linear_cpu(ln_buf.data(), L.q_w, L.q_b.data(), static_cast<int32_t>(S), q_buf.data(), false);
+        biweave_q8::q8_0_linear_cpu(ln_buf.data(), L.k_w, L.k_b.data(), static_cast<int32_t>(S), k_buf.data(), false);
+        biweave_q8::q8_0_linear_cpu(ln_buf.data(), L.v_w, L.v_b.data(), static_cast<int32_t>(S), v_buf.data(), false);
+        biweave_q8::segmented_sdpa_f32_cpu(
+            q_buf.data(), k_buf.data(), v_buf.data(), full_cu,
+            static_cast<int32_t>(S), static_cast<int32_t>(H),
+            static_cast<int32_t>(n_heads), static_cast<int32_t>(Dh), ctx_buf.data());
+        biweave_q8::q8_0_linear_cpu(ctx_buf.data(), L.o_w, L.o_b.data(), static_cast<int32_t>(S), hidden.data(), true);
 
-      for (size_t h = 0u; h < n_heads; ++h) {
-        const float* qh = q_buf.data() + h * Dh;
-        const float* kh = k_buf.data() + h * Dh;
-        const float* vh = v_buf.data() + h * Dh;
-        float* ch = ctx_buf.data() + h * Dh;
-#if defined(__APPLE__) && defined(ANNUL_HAS_ACCELERATE)
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                    static_cast<int>(S), static_cast<int>(S), static_cast<int>(Dh),
-                    attn_scale, qh, static_cast<int>(H), kh, static_cast<int>(H),
-                    0.0f, scores.data(), static_cast<int>(S));
-        detail::softmax_rows_inplace(scores.data(), S, S);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                    static_cast<int>(S), static_cast<int>(Dh), static_cast<int>(S),
-                    1.0f, scores.data(), static_cast<int>(S), vh, static_cast<int>(H),
-                    0.0f, ch, static_cast<int>(H));
-#else
-        for (size_t qi = 0u; qi < S; ++qi) {
-          const float* qr = qh + qi * H;
-          float* sr = scores.data() + qi * S;
-          for (size_t ki = 0u; ki < S; ++ki) {
-            sr[ki] = kps::keel::gemma4::mm_ops::dot_f32_simd(qr, kh + ki * H, Dh) * attn_scale;
-          }
-        }
-        detail::softmax_rows_inplace(scores.data(), S, S);
-        for (size_t qi = 0u; qi < S; ++qi) {
-          const float* sr = scores.data() + qi * S;
-          float* cr = ch + qi * H;
-          std::fill(cr, cr + Dh, 0.0f);
-          for (size_t ki = 0u; ki < S; ++ki) {
-            kps::keel::gemma4::mm_ops::axpy_f32_simd(cr, vh + ki * H, sr[ki], Dh);
-          }
-        }
-#endif
+        detail::layer_norm_f32(hidden.data(), S, H, L.ln_after_w.data(), L.ln_after_b.data(), eps, ln_buf.data());
+        biweave_q8::q8_0_linear_cpu(ln_buf.data(), L.fc1_w, L.fc1_b.data(), static_cast<int32_t>(S), inter.data(), false);
+        detail::gelu_exact_inplace(inter.data(), S * FFN);
+        biweave_q8::q8_0_linear_cpu(inter.data(), L.fc2_w, L.fc2_b.data(), static_cast<int32_t>(S), hidden.data(), true);
       }
+    } else {
+      for (const auto& L : layers_) {
+        detail::layer_norm_f32(hidden.data(), S, H, L.ln_before_w, L.ln_before_b, eps, ln_buf.data());
+        detail::linear_nt_f32(ln_buf.data(), S, H, L.q_w, H, L.q_b, q_buf.data());
+        detail::linear_nt_f32(ln_buf.data(), S, H, L.k_w, H, L.k_b, k_buf.data());
+        detail::linear_nt_f32(ln_buf.data(), S, H, L.v_w, H, L.v_b, v_buf.data());
 
-      detail::linear_nt_f32(ctx_buf.data(), S, H, L.o_w, H, L.o_b, attn_out.data());
-      detail::add_inplace(hidden.data(), attn_out.data(), S * H);
+        for (size_t h = 0u; h < n_heads; ++h) {
+          const float* qh = q_buf.data() + h * Dh;
+          const float* kh = k_buf.data() + h * Dh;
+          const float* vh = v_buf.data() + h * Dh;
+          float* ch = ctx_buf.data() + h * Dh;
+#if defined(__APPLE__) && defined(ANNUL_HAS_ACCELERATE)
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                      static_cast<int>(S), static_cast<int>(S), static_cast<int>(Dh),
+                      attn_scale, qh, static_cast<int>(H), kh, static_cast<int>(H),
+                      0.0f, scores.data(), static_cast<int>(S));
+          detail::softmax_rows_inplace(scores.data(), S, S);
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                      static_cast<int>(S), static_cast<int>(Dh), static_cast<int>(S),
+                      1.0f, scores.data(), static_cast<int>(S), vh, static_cast<int>(H),
+                      0.0f, ch, static_cast<int>(H));
+#else
+          for (size_t qi = 0u; qi < S; ++qi) {
+            const float* qr = qh + qi * H;
+            float* sr = scores.data() + qi * S;
+            for (size_t ki = 0u; ki < S; ++ki) {
+              sr[ki] = kps::keel::gemma4::mm_ops::dot_f32_simd(qr, kh + ki * H, Dh) * attn_scale;
+            }
+          }
+          detail::softmax_rows_inplace(scores.data(), S, S);
+          for (size_t qi = 0u; qi < S; ++qi) {
+            const float* sr = scores.data() + qi * S;
+            float* cr = ch + qi * H;
+            std::fill(cr, cr + Dh, 0.0f);
+            for (size_t ki = 0u; ki < S; ++ki) {
+              kps::keel::gemma4::mm_ops::axpy_f32_simd(cr, vh + ki * H, sr[ki], Dh);
+            }
+          }
+#endif
+        }
 
-      detail::layer_norm_f32(hidden.data(), S, H, L.ln_after_w, L.ln_after_b, eps, ln_buf.data());
-      detail::linear_nt_f32(ln_buf.data(), S, H, L.fc1_w, FFN, L.fc1_b, inter.data());
-      detail::gelu_exact_inplace(inter.data(), S * FFN);
-      detail::linear_nt_f32(inter.data(), S, FFN, L.fc2_w, H, L.fc2_b, attn_out.data());
-      detail::add_inplace(hidden.data(), attn_out.data(), S * H);
+        detail::linear_nt_f32(ctx_buf.data(), S, H, L.o_w, H, L.o_b, attn_out.data());
+        detail::add_inplace(hidden.data(), attn_out.data(), S * H);
+
+        detail::layer_norm_f32(hidden.data(), S, H, L.ln_after_w, L.ln_after_b, eps, ln_buf.data());
+        detail::linear_nt_f32(ln_buf.data(), S, H, L.fc1_w, FFN, L.fc1_b, inter.data());
+        detail::gelu_exact_inplace(inter.data(), S * FFN);
+        detail::linear_nt_f32(inter.data(), S, FFN, L.fc2_w, H, L.fc2_b, attn_out.data());
+        detail::add_inplace(hidden.data(), attn_out.data(), S * H);
+      }
     }
 
     // Final layernorm only on tokens 0 (cls) and 1 (distillation), then average pool.
@@ -859,6 +899,106 @@ class AstAudioTagger {
     const float* fc2_w{nullptr};
     const float* fc2_b{nullptr};
   };
+
+  struct Q8LayerWeights {
+    std::vector<float> ln_before_w, ln_before_b;
+    biweave_q8::Q8MatrixView q_w, k_w, v_w, o_w;
+    std::vector<float> q_b, k_b, v_b, o_b;
+    std::vector<float> ln_after_w, ln_after_b;
+    biweave_q8::Q8MatrixView fc1_w, fc2_w;
+    std::vector<float> fc1_b, fc2_b;
+  };
+
+  [[nodiscard]] bool load_gguf(const std::filesystem::path& gguf_path, std::string& err) {
+    gguf_archive_ = std::make_shared<biweave_q8::BiweaveGgufArchive>();
+    if (!gguf_archive_->open(gguf_path, err)) return false;
+    if (!gguf_archive_->validate_biweave_header(biweave_q8::BiweaveArchKind::Ast, err)) return false;
+
+    const auto& ar = *gguf_archive_;
+    if (auto v = ar.get_u32("biweave.hidden_size")) cfg_.hidden_size = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.num_hidden_layers")) cfg_.num_hidden_layers = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.num_attention_heads")) cfg_.num_attention_heads = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.intermediate_size")) cfg_.intermediate_size = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.patch_size")) cfg_.patch_size = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.frequency_stride")) cfg_.frequency_stride = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.time_stride")) cfg_.time_stride = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.max_length")) cfg_.max_length = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.num_mel_bins")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
+    if (auto v = ar.get_u32("biweave.num_labels")) cfg_.num_labels = static_cast<int32_t>(*v);
+    if (auto v = ar.get_f32("biweave.layer_norm_eps")) cfg_.layer_norm_eps = *v;
+    if (auto v = ar.get_f32("biweave.norm_mean")) cfg_.norm_mean = *v;
+    if (auto v = ar.get_f32("biweave.norm_std")) cfg_.norm_std = *v;
+    if (const auto* labels = ar.get_str_array("biweave.id2label")) {
+      cfg_.id2label = *labels;
+      if (cfg_.num_labels <= 0) cfg_.num_labels = static_cast<int32_t>(cfg_.id2label.size());
+    }
+    if (!detail::validate_config(cfg_, err)) return false;
+
+    const int32_t H = cfg_.hidden_size;
+    const int32_t FFN = cfg_.intermediate_size;
+    const int32_t P = cfg_.patch_size;
+    const int32_t S = cfg_.seq_len();
+    const int32_t C = cfg_.num_labels;
+
+    gguf_f32_storage_.clear();
+    gguf_f32_storage_.reserve(16u);
+    auto load_pinned = [&](const std::string& name, size_t elems, const float*& dst_ptr) -> bool {
+      gguf_f32_storage_.emplace_back();
+      if (!ar.read_tensor_f32(name, elems, gguf_f32_storage_.back(), err)) return false;
+      dst_ptr = gguf_f32_storage_.back().data();
+      return true;
+    };
+
+    const std::string emb = "audio_spectrogram_transformer.embeddings.";
+    if (!load_pinned(emb + "cls_token", static_cast<size_t>(H), cls_token_) ||
+        !load_pinned(emb + "distillation_token", static_cast<size_t>(H), dist_token_) ||
+        !load_pinned(emb + "patch_embeddings.projection.weight", static_cast<size_t>(H) * static_cast<size_t>(P) * static_cast<size_t>(P), patch_proj_w_) ||
+        !load_pinned(emb + "patch_embeddings.projection.bias", static_cast<size_t>(H), patch_proj_b_) ||
+        !load_pinned(emb + "position_embeddings", static_cast<size_t>(S) * static_cast<size_t>(H), pos_embed_) ||
+        !load_pinned("audio_spectrogram_transformer.layernorm.weight", static_cast<size_t>(H), final_ln_w_) ||
+        !load_pinned("audio_spectrogram_transformer.layernorm.bias", static_cast<size_t>(H), final_ln_b_) ||
+        !load_pinned("classifier.layernorm.weight", static_cast<size_t>(H), cls_ln_w_) ||
+        !load_pinned("classifier.layernorm.bias", static_cast<size_t>(H), cls_ln_b_) ||
+        !load_pinned("classifier.dense.weight", static_cast<size_t>(C) * static_cast<size_t>(H), cls_w_) ||
+        !load_pinned("classifier.dense.bias", static_cast<size_t>(C), cls_b_)) {
+      return false;
+    }
+
+    q8_layers_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
+    for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+      const std::string pfx = "audio_spectrogram_transformer.encoder.layer." + std::to_string(i) + ".";
+      auto& L = q8_layers_[static_cast<size_t>(i)];
+      if (!ar.read_tensor_f32(pfx + "layernorm_before.weight", static_cast<size_t>(H), L.ln_before_w, err) ||
+          !ar.read_tensor_f32(pfx + "layernorm_before.bias", static_cast<size_t>(H), L.ln_before_b, err) ||
+          !ar.require_q8_matrix(pfx + "attention.attention.query.weight", H, H, L.q_w, err) ||
+          !ar.read_tensor_f32(pfx + "attention.attention.query.bias", static_cast<size_t>(H), L.q_b, err) ||
+          !ar.require_q8_matrix(pfx + "attention.attention.key.weight", H, H, L.k_w, err) ||
+          !ar.read_tensor_f32(pfx + "attention.attention.key.bias", static_cast<size_t>(H), L.k_b, err) ||
+          !ar.require_q8_matrix(pfx + "attention.attention.value.weight", H, H, L.v_w, err) ||
+          !ar.read_tensor_f32(pfx + "attention.attention.value.bias", static_cast<size_t>(H), L.v_b, err) ||
+          !ar.require_q8_matrix(pfx + "attention.output.dense.weight", H, H, L.o_w, err) ||
+          !ar.read_tensor_f32(pfx + "attention.output.dense.bias", static_cast<size_t>(H), L.o_b, err) ||
+          !ar.read_tensor_f32(pfx + "layernorm_after.weight", static_cast<size_t>(H), L.ln_after_w, err) ||
+          !ar.read_tensor_f32(pfx + "layernorm_after.bias", static_cast<size_t>(H), L.ln_after_b, err) ||
+          !ar.require_q8_matrix(pfx + "intermediate.dense.weight", FFN, H, L.fc1_w, err) ||
+          !ar.read_tensor_f32(pfx + "intermediate.dense.bias", static_cast<size_t>(FFN), L.fc1_b, err) ||
+          !ar.require_q8_matrix(pfx + "output.dense.weight", H, FFN, L.fc2_w, err) ||
+          !ar.read_tensor_f32(pfx + "output.dense.bias", static_cast<size_t>(H), L.fc2_b, err)) {
+        return false;
+      }
+    }
+
+    kps::keel::gemma4::Sha256 h;
+    const uint64_t fsz = ar.file_bytes();
+    h.update(&fsz, sizeof(fsz));
+    h.update(gguf_path.filename().string());
+    weights_sha256_hex_ = h.finish_hex();
+
+    build_fbank_tables();
+    is_q8_gguf_ = true;
+    loaded_ = true;
+    return true;
+  }
 
   [[nodiscard]] bool load_config_json(const std::filesystem::path& path, std::string& err) {
     std::string raw;
@@ -1167,13 +1307,16 @@ class AstAudioTagger {
   }
 
   bool loaded_{false};
+  bool is_q8_gguf_{false};
   AstConfig cfg_{};
   uint32_t fft_size_{512u};
   std::vector<double> hann_window_;
   std::vector<double> mel_fb_;
 
   kps::keel::gemma4::Gemma4MappedFile mapped_;
+  std::shared_ptr<biweave_q8::BiweaveGgufArchive> gguf_archive_;
   std::unordered_map<std::string, TensorSlice> tensors_;
+  std::vector<std::vector<float>> gguf_f32_storage_;
   std::string weights_sha256_hex_;
 
   const float* cls_token_{nullptr};
@@ -1182,6 +1325,7 @@ class AstAudioTagger {
   const float* patch_proj_b_{nullptr};
   const float* pos_embed_{nullptr};
   std::vector<LayerWeights> layers_;
+  std::vector<Q8LayerWeights> q8_layers_;
   const float* final_ln_w_{nullptr};
   const float* final_ln_b_{nullptr};
   const float* cls_ln_w_{nullptr};
