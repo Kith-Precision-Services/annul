@@ -765,7 +765,9 @@ class HearthServer {
       return error_result(503, "HearthServer is not running", "service_unavailable");
     }
 
-    auto parsed = parse_hearth_chat_request(http_req.body_view());
+    const bool allow_bw_media =
+        backend_.has_biweave_vision() || backend_.has_biweave_audio();
+    auto parsed = parse_hearth_chat_request(http_req.body_view(), allow_bw_media);
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
     }

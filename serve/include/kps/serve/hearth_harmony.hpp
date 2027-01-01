@@ -264,7 +264,7 @@ inline std::string normalize_reasoning_effort(std::string_view raw) {
   throw std::invalid_argument("reasoning_effort must be one of 'low', 'medium', 'high'");
 }
 
-inline std::string parse_message_content(std::string_view raw) {
+inline std::string parse_message_content(std::string_view raw, bool allow_biweave_media = false) {
   using namespace kps::keel::native_json_wire;
   raw = hearth_json::trim_ws(raw);
   if (raw.empty() || raw == "null") return {};
@@ -287,6 +287,11 @@ inline std::string parse_message_content(std::string_view raw) {
         if (pf.count("text") && hearth_json::trim_ws(pf.at("text")) != "null") {
           joined += hearth_json::parse_string(pf.at("text"), "content[].text");
         }
+      } else if (allow_biweave_media &&
+                 (type == "image_url" || type == "input_image" || type == "image" ||
+                  type == "input_audio" || type == "audio")) {
+        // Validated and rewritten with sentinel + grounded headers by parse_hearth_biweave_media().
+        continue;
       } else {
         throw std::invalid_argument("unsupported message content part type: " + type);
       }
@@ -469,7 +474,9 @@ inline std::string resolve_tool_name_for_message(const std::vector<HearthChatMes
 }  // namespace hearth_detail
 
 // Parse an OpenAI /v1/chat/completions JSON body into HearthChatCompletionRequest.
-inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view json_body) {
+inline HearthChatCompletionRequest parse_hearth_chat_request(
+    std::string_view json_body,
+    bool allow_biweave_media = false) {
   using namespace kps::keel::native_json_wire;
   using namespace hearth_json;
 
@@ -511,7 +518,7 @@ inline HearthChatCompletionRequest parse_hearth_chat_request(std::string_view js
         throw std::invalid_argument("unsupported message role: " + m.role);
       }
       if (mf.count("content")) {
-        m.content = hearth_detail::parse_message_content(mf.at("content"));
+        m.content = hearth_detail::parse_message_content(mf.at("content"), allow_biweave_media);
       }
       if (mf.count("reasoning_content") && trim_ws(mf.at("reasoning_content")) != "null") {
         m.reasoning_content = parse_string(mf.at("reasoning_content"), "messages[].reasoning_content");
