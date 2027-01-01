@@ -3381,9 +3381,19 @@ class Dory2MmServer {
           item.embeddings = std::move(embeds);
           out_items.push_back(std::move(item));
           if (out_item_headers) {
+            kps::keel::ast::AstTagResult ast_res;
+            const kps::keel::ast::AstTagResult* ast_ptr = nullptr;
+            if (engine_.has_ast_tagger()) {
+              bool pure_speech_only = true;
+              std::string ast_err;
+              if (engine_.modality_bank().tag_audio_pcm_cached(
+                      full_pcm, sr, content_sha, ast_res, pure_speech_only, ast_err)) {
+                ast_ptr = &ast_res;
+              }
+            }
             const auto afacts = kps::serve::tetractys::AcousticProsodyDeterminist::analyze(
                 full_pcm, static_cast<int32_t>(sr), static_cast<int32_t>(total_aud),
-                content_sha, nullptr);
+                content_sha, ast_ptr);
             const uint32_t end_ms =
                 (sr > 0u) ? static_cast<uint32_t>((static_cast<uint64_t>(full_pcm.size()) * 1000ull) / sr)
                           : 0u;

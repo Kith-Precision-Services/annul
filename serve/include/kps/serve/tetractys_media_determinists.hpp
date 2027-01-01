@@ -3303,7 +3303,18 @@ struct AcousticProsodyDeterminist {
         static_cast<double>(f.vad.snr_db));
     std::string out(buf);
 
-    if (f.vad.has_speech) {
+    bool ast_says_nonspeech = false;
+    if (!f.pure_speech_only && !f.ast_events.empty()) {
+      ast_says_nonspeech = true;
+      for (const auto& ev : f.ast_events) {
+        if (kps::keel::ast::AstAudioTagger::is_speech_core_label(ev.label) && ev.prob >= 0.25f) {
+          ast_says_nonspeech = false;
+          break;
+        }
+      }
+    }
+
+    if (f.vad.has_speech && !ast_says_nonspeech) {
       std::snprintf(
           buf, sizeof(buf), " speech=%.2fs-%.2fs",
           static_cast<double>(f.vad.speech_start_ms) / 1000.0,
@@ -3357,6 +3368,8 @@ struct AcousticProsodyDeterminist {
         out += f.ast_events[i].label + " (" + buf + ")";
       }
       out.push_back('"');
+    } else if (f.near_silent || f.routing.action == AudioRouteAction::SkipSilence) {
+      out += " events=\"silence / no audible sound\"";
     }
     out.push_back(']');
     return out;
