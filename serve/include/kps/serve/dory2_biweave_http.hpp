@@ -46,6 +46,10 @@ struct Dory2MultimodalParseOptions {
   int32_t vision_max_tokens = 1024;
   std::string_view allowed_media_root{};
   const kps::keel::biweave::BiweaveModalityBank* modality_bank = nullptr;
+  // Opt-in extended grounded visual header (color-sense, geometry/layout, OCR tier, ROI).
+  bool emit_grounded_visual_facts = false;
+  // Opt-in tight ROI crop on sparse non-primitive canvases (e.g., borderless signs / single glyphs).
+  bool auto_roi_crop = false;
 };
 
 enum class Dory2PromptSegmentKind : uint8_t {
@@ -214,12 +218,37 @@ namespace detail {
   }
 
   const size_t clip_idx = mm.vision_clips.size();
-  const int32_t n_toks = clip.num_merged_tokens;
   const uint32_t img_idx = static_cast<uint32_t>(mm.media_facts.images.size() + 1u);
-  const auto vfacts = tetractys::VisualGeometryDeterminist::analyze(
-      img, clip, img_idx, img_idx, bundle.items[0].image.content_sha256);
-  const std::string img_hdr = tetractys::VisualGeometryDeterminist::format_header(vfacts);
-  mm.media_facts.images.push_back(vfacts);
+  auto vfacts = tetractys::VisualGeometryDeterminist::analyze(
+      img, clip, img_idx, img_idx, bundle.items[0].image.content_sha256,
+      vcfg.patch_size, static_cast<uint32_t>(std::max<int32_t>(1, opts.vision_max_tokens)));
+  if (opts.auto_roi_crop && vfacts.text_budget.roi_plan.has_value() &&
+      vfacts.text_budget.roi_plan->recommend_crop) {
+    const auto cropped = tetractys::VisualRoiCropper::crop(
+        img, vfacts.text_budget.roi_plan->crop_rect);
+    if (cropped.width > 0u && cropped.height > 0u) {
+      const int32_t rec_tok = std::min<int32_t>(
+          std::max<int32_t>(1, opts.vision_max_tokens),
+          static_cast<int32_t>(vfacts.text_budget.recommended_vision_max_tokens));
+      const int64_t crop_max_px = static_cast<int64_t>(std::max<int32_t>(1, rec_tok)) *
+                                  static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                                  static_cast<int64_t>(vcfg.spatial_unit_px());
+      auto cropped_clip = kps::keel::biweave_vision::preprocess_biweave_image(
+          cropped, vcfg, crop_max_px);
+      if (cropped_clip.num_merged_tokens > 0) {
+        clip = std::move(cropped_clip);
+        vfacts.resized_w = clip.grid_w * vcfg.patch_size;
+        vfacts.resized_h = clip.grid_h * vcfg.patch_size;
+        vfacts.merged_h = clip.merged_h;
+        vfacts.merged_w = clip.merged_w;
+      }
+    }
+  }
+  const int32_t n_toks = clip.num_merged_tokens;
+  const std::string img_hdr = opts.emit_grounded_visual_facts
+                                  ? tetractys::VisualGeometryDeterminist::format_grounded_header(vfacts)
+                                  : tetractys::VisualGeometryDeterminist::format_header(vfacts);
+  mm.media_facts.images.push_back(std::move(vfacts));
   mm.vision_clips.push_back(std::move(clip));
 
   mm.segments.push_back(Dory2PromptSegment{
