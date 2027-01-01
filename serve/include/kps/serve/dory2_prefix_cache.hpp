@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -33,6 +34,26 @@ namespace kps::serve::dory2 {
   return h ? h : 1ull;
 }
 
+// Exact identity of a scattered multimodal span inside a token sequence so Dory2SlotPrefixCache
+// never aliases distinct images/audio chunks sharing placeholder token IDs (<|patch|> / pad_id).
+struct Dory2MediaSpanDigest {
+  int32_t start_tok = 0;
+  int32_t num_tok = 0;
+  uint8_t modality_slot_id = 0;  // 0=vision.primary, 1=vision.specialist, 2=hearing.primary, 3=hearing.swap
+  std::array<uint8_t, 32> content_sha256{};
+  std::array<uint8_t, 32> params_sha256{};
+  std::string scope_id{};
+
+  [[nodiscard]] int32_t end_tok() const noexcept { return start_tok + num_tok; }
+  [[nodiscard]] bool operator==(const Dory2MediaSpanDigest& o) const noexcept {
+    return start_tok == o.start_tok && num_tok == o.num_tok &&
+           modality_slot_id == o.modality_slot_id &&
+           content_sha256 == o.content_sha256 &&
+           params_sha256 == o.params_sha256 &&
+           scope_id == o.scope_id;
+  }
+};
+
 struct PrefixCacheConfig {
   int32_t num_slots = 1;
   size_t min_prefix_tokens = 16;
@@ -55,6 +76,10 @@ struct PrefixCacheStats {
 struct PromptPlanInput {
   std::span<const int32_t> prompt_ids{};
   bool allow_prefix_reuse = true;
+  bool has_multimodal_scatter = false;
+  int32_t loops = 0;  // ELR loop conditioning key (Trap #2: K=1..4 must never cross-alias)
+  std::span<const Dory2MediaSpanDigest> media_spans{};
+  std::string_view tenant_scope{};
   uint64_t scope_id = 0;
   uint64_t scope_ns = 0;
 };
@@ -94,6 +119,69 @@ class Dory2SlotPrefixCache {
     return k;
   }
 
+  // Media-span-aware LCP (Trap #1 fix):
+  //   1. Token IDs in [0, L) must match identically.
+  //   2. Every Dory2MediaSpanDigest overlapping [0, L) must match identically across a and b.
+  //   3. L is clamped strictly outside any media span so a prefix boundary never splits
+  //      a scattered image/audio span (preventing half-scattered GDP conv1d state).
+  [[nodiscard]] static size_t longest_common_prefix_mm(
+      std::span<const int32_t> a,
+      std::span<const Dory2MediaSpanDigest> a_spans,
+      std::span<const int32_t> b,
+      std::span<const Dory2MediaSpanDigest> b_spans) noexcept {
+    size_t limit = longest_common_prefix(a, b);
+    if (a_spans.empty() && b_spans.empty()) return limit;
+
+    // Compare sorted spans sequentially; any mismatch clamps limit to the earlier span start.
+    size_t ia = 0u, ib = 0u;
+    while (ia < a_spans.size() || ib < b_spans.size()) {
+      const bool has_a = (ia < a_spans.size() && static_cast<size_t>(std::max<int32_t>(0, a_spans[ia].start_tok)) < limit);
+      const bool has_b = (ib < b_spans.size() && static_cast<size_t>(std::max<int32_t>(0, b_spans[ib].start_tok)) < limit);
+      if (!has_a && !has_b) break;
+      if (has_a && has_b && a_spans[ia] == b_spans[ib]) {
+        const size_t sp_start = static_cast<size_t>(std::max<int32_t>(0, a_spans[ia].start_tok));
+        const size_t sp_end = static_cast<size_t>(std::max<int32_t>(0, a_spans[ia].end_tok()));
+        if (sp_end > limit) {
+          // Never land strictly inside a media span!
+          limit = sp_start;
+          break;
+        }
+        ++ia;
+        ++ib;
+      } else {
+        size_t clamp_to = limit;
+        if (has_a) clamp_to = std::min(clamp_to, static_cast<size_t>(std::max<int32_t>(0, a_spans[ia].start_tok)));
+        if (has_b) clamp_to = std::min(clamp_to, static_cast<size_t>(std::max<int32_t>(0, b_spans[ib].start_tok)));
+        limit = clamp_to;
+        break;
+      }
+    }
+    // Second pass: ensure limit never splits any earlier span in either list.
+    for (const auto& sp : a_spans) {
+      const size_t s = static_cast<size_t>(std::max<int32_t>(0, sp.start_tok));
+      const size_t e = static_cast<size_t>(std::max<int32_t>(0, sp.end_tok()));
+      if (s < limit && e > limit) limit = s;
+    }
+    for (const auto& sp : b_spans) {
+      const size_t s = static_cast<size_t>(std::max<int32_t>(0, sp.start_tok));
+      const size_t e = static_cast<size_t>(std::max<int32_t>(0, sp.end_tok()));
+      if (s < limit && e > limit) limit = s;
+    }
+    return limit;
+  }
+
+  // Clamp a proposed prefix/snapshot position `pos` down so it never splits any span in `spans`.
+  [[nodiscard]] static size_t clamp_outside_media_spans(
+      size_t pos,
+      std::span<const Dory2MediaSpanDigest> spans) noexcept {
+    for (const auto& sp : spans) {
+      const size_t s = static_cast<size_t>(std::max<int32_t>(0, sp.start_tok));
+      const size_t e = static_cast<size_t>(std::max<int32_t>(0, sp.end_tok()));
+      if (s < pos && e > pos) pos = s;
+    }
+    return pos;
+  }
+
   [[nodiscard]] int32_t num_slots() const noexcept {
     return cfg_.num_slots;
   }
@@ -102,10 +190,15 @@ class Dory2SlotPrefixCache {
       std::span<const int32_t> prompt_ids,
       bool allow_prefix_reuse,
       bool supports_snapshots,
+      int32_t loops = 0,
+      std::span<const Dory2MediaSpanDigest> media_spans = {},
+      std::string_view tenant_scope = {},
       uint64_t scope_id = 0,
       uint64_t scope_ns = 0) {
     std::lock_guard<std::mutex> lk(mu_);
-    PromptPlanInput single{prompt_ids, allow_prefix_reuse, scope_id, scope_ns};
+    PromptPlanInput single{
+        prompt_ids, allow_prefix_reuse, !media_spans.empty(),
+        loops, media_spans, tenant_scope, scope_id, scope_ns};
     auto plans = plan_batch_locked(std::span<const PromptPlanInput>(&single, 1u), supports_snapshots);
     return plans.empty() ? SlotAcquirePlan{} : std::move(plans[0]);
   }
@@ -126,6 +219,9 @@ class Dory2SlotPrefixCache {
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.clear();
+    st.media_spans.clear();
+    st.loops = 0;
+    st.tenant_scope.clear();
     st.scope_id = 0;
     st.scope_ns = 0;
     clear_slot_snapshots_locked(slot, /*clear_reserved=*/false);
@@ -138,11 +234,17 @@ class Dory2SlotPrefixCache {
     if (new_pos < st.tokens.size()) {
       st.tokens.resize(new_pos);
     }
+    std::erase_if(st.media_spans, [new_pos](const Dory2MediaSpanDigest& sp) {
+      return static_cast<size_t>(std::max<int32_t>(0, sp.end_tok())) > new_pos;
+    });
     for (auto& e : snap_pool_) {
       if (e.in_use && e.slot == slot && e.pos > new_pos) {
         e.in_use = false;
         e.slot = -1;
         e.pos = 0;
+        e.loops = 0;
+        e.tenant_scope.clear();
+        e.media_spans.clear();
         e.scope_id = 0;
         e.scope_ns = 0;
         e.last_used_tick = 0;
@@ -155,14 +257,25 @@ class Dory2SlotPrefixCache {
       std::string_view snapshot_id,
       size_t pos,
       std::span<const int32_t> prefix_tokens,
+      int32_t loops = 0,
+      std::span<const Dory2MediaSpanDigest> media_spans = {},
+      std::string_view tenant_scope = {},
       uint64_t scope_id = 0,
       uint64_t scope_ns = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
+    st.loops = loops;
+    st.tenant_scope.assign(tenant_scope.begin(), tenant_scope.end());
     st.scope_id = scope_id;
     st.scope_ns = scope_ns;
+    st.media_spans.clear();
+    for (const auto& sp : media_spans) {
+      if (static_cast<size_t>(std::max<int32_t>(0, sp.end_tok())) <= pos) {
+        st.media_spans.push_back(sp);
+      }
+    }
     for (auto& e : snap_pool_) {
       if (e.id == snapshot_id) {
         e.in_use = true;
@@ -170,6 +283,9 @@ class Dory2SlotPrefixCache {
         e.reserved_slot = -1;
         e.slot = slot;
         e.pos = pos;
+        e.loops = loops;
+        e.tenant_scope = st.tenant_scope;
+        e.media_spans = st.media_spans;
         e.scope_id = scope_id;
         e.scope_ns = scope_ns;
         e.last_used_tick = ++tick_;
@@ -192,12 +308,18 @@ class Dory2SlotPrefixCache {
   void on_slot_committed(
       int32_t slot,
       std::span<const int32_t> full_tokens,
+      int32_t loops = 0,
+      std::span<const Dory2MediaSpanDigest> media_spans = {},
+      std::string_view tenant_scope = {},
       uint64_t scope_id = 0,
       uint64_t scope_ns = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.assign(full_tokens.begin(), full_tokens.end());
+    st.loops = loops;
+    st.tenant_scope.assign(tenant_scope.begin(), tenant_scope.end());
+    st.media_spans.assign(media_spans.begin(), media_spans.end());
     st.scope_id = scope_id;
     st.scope_ns = scope_ns;
     for (auto& e : snap_pool_) {
@@ -215,6 +337,9 @@ class Dory2SlotPrefixCache {
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.clear();
+    st.media_spans.clear();
+    st.loops = 0;
+    st.tenant_scope.clear();
     st.scope_id = 0;
     st.scope_ns = 0;
     clear_slot_snapshots_locked(slot, /*clear_reserved=*/true);
@@ -272,6 +397,9 @@ class Dory2SlotPrefixCache {
  private:
   struct SlotState {
     std::vector<int32_t> tokens;
+    std::vector<Dory2MediaSpanDigest> media_spans;
+    int32_t loops = 0;
+    std::string tenant_scope;
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
     bool busy = false;
@@ -285,6 +413,9 @@ class Dory2SlotPrefixCache {
     int32_t reserved_slot = -1;
     int32_t slot = -1;
     size_t pos = 0;
+    int32_t loops = 0;
+    std::string tenant_scope;
+    std::vector<Dory2MediaSpanDigest> media_spans;
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
     uint64_t last_used_tick = 0;
@@ -292,6 +423,9 @@ class Dory2SlotPrefixCache {
 
   struct RecentPromptEntry {
     std::vector<int32_t> tokens;
+    std::vector<Dory2MediaSpanDigest> media_spans;
+    int32_t loops = 0;
+    std::string tenant_scope;
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
   };
@@ -314,6 +448,9 @@ class Dory2SlotPrefixCache {
         e.in_use = false;
         e.slot = -1;
         e.pos = 0;
+        e.loops = 0;
+        e.tenant_scope.clear();
+        e.media_spans.clear();
         e.scope_id = 0;
         e.scope_ns = 0;
         e.last_used_tick = 0;
@@ -325,12 +462,17 @@ class Dory2SlotPrefixCache {
     }
   }
 
+  [[nodiscard]] static bool item_is_cacheable(const PromptPlanInput& item) noexcept {
+    if (!item.allow_prefix_reuse) return false;
+    // Fail closed if caller marks multimodal scatter without providing Dory2MediaSpanDigest keys.
+    if (item.has_multimodal_scatter && item.media_spans.empty()) return false;
+    return true;
+  }
+
   [[nodiscard]] MatchCandidate find_best_match_locked(
-      std::span<const int32_t> prompt_ids,
-      bool supports_snapshots,
-      uint64_t scope_id,
-      uint64_t scope_ns) const {
+      const PromptPlanInput& item, bool supports_snapshots) const {
     MatchCandidate best{};
+    const auto prompt_ids = item.prompt_ids;
     if (!cfg_.enabled || cfg_.min_prefix_tokens == 0 || prompt_ids.size() < 2u) {
       return best;
     }
@@ -339,10 +481,15 @@ class Dory2SlotPrefixCache {
     for (size_t s = 0; s < slots_.size(); ++s) {
       const auto& sl = slots_[s];
       if (sl.busy || sl.tokens.empty()) continue;
-      if (sl.scope_id != scope_id || sl.scope_ns != scope_ns) continue;
       if (cfg_.is_slot_pinned && cfg_.is_slot_pinned(static_cast<int32_t>(s))) continue;
+      // Trap #2 + Carbon P0 scope fencing: ELR loop conditioning (K=1..4) and all tenant/scope keys MUST match.
+      if (sl.loops != item.loops || sl.tenant_scope != item.tenant_scope ||
+          sl.scope_id != item.scope_id || sl.scope_ns != item.scope_ns) {
+        continue;
+      }
 
-      const size_t common = longest_common_prefix(sl.tokens, prompt_ids);
+      const size_t common = longest_common_prefix_mm(
+          sl.tokens, sl.media_spans, prompt_ids, item.media_spans);
       if (common < cfg_.min_prefix_tokens) continue;
 
       MatchCandidate cand{};
@@ -362,11 +509,16 @@ class Dory2SlotPrefixCache {
         for (size_t j = 0; j < snap_pool_.size(); ++j) {
           const auto& e = snap_pool_[j];
           if (!e.in_use || e.reserved || e.slot != static_cast<int32_t>(s)) continue;
-          if (e.scope_id != scope_id || e.scope_ns != scope_ns) continue;
+          if (e.loops != item.loops || e.tenant_scope != item.tenant_scope ||
+              e.scope_id != item.scope_id || e.scope_ns != item.scope_ns) {
+            continue;
+          }
           if (e.pos < cfg_.min_prefix_tokens || e.pos > common ||
               e.pos > max_usable || e.pos > sl.tokens.size()) {
             continue;
           }
+          // Never land strictly inside a media span on rewind.
+          if (clamp_outside_media_spans(e.pos, item.media_spans) != e.pos) continue;
           if (e.pos > cand.matched_len) {
             cand.matched_len = e.pos;
             cand.needs_rewind = true;
@@ -404,29 +556,36 @@ class Dory2SlotPrefixCache {
   }
 
   [[nodiscard]] size_t find_shared_prefix_boundary_locked(
-      std::span<const int32_t> prompt_ids,
-      uint64_t scope_id,
-      uint64_t scope_ns,
+      const PromptPlanInput& self,
       std::span<const PromptPlanInput> batch_items,
       size_t self_idx) const noexcept {
+    const auto prompt_ids = self.prompt_ids;
     if (prompt_ids.size() <= cfg_.min_prefix_tokens || prompt_ids.size() < 2u) return 0;
     const size_t max_usable = prompt_ids.size() - 1u;
     size_t best_l = 0;
 
     for (const auto& prev : recent_prompts_) {
-      if (prev.scope_id != scope_id || prev.scope_ns != scope_ns) continue;
-      const size_t c = longest_common_prefix(prompt_ids, prev.tokens);
-      const size_t usable = std::min(c, max_usable);
+      if (prev.loops != self.loops || prev.tenant_scope != self.tenant_scope ||
+          prev.scope_id != self.scope_id || prev.scope_ns != self.scope_ns) {
+        continue;
+      }
+      const size_t c = longest_common_prefix_mm(prompt_ids, self.media_spans, prev.tokens, prev.media_spans);
+      const size_t usable = clamp_outside_media_spans(std::min(c, max_usable), self.media_spans);
       if (usable >= cfg_.min_prefix_tokens && usable > best_l) {
         best_l = usable;
       }
     }
     for (size_t j = 0; j < batch_items.size(); ++j) {
-      if (j == self_idx) continue;
-      if (!batch_items[j].allow_prefix_reuse) continue;
-      if (batch_items[j].scope_id != scope_id || batch_items[j].scope_ns != scope_ns) continue;
-      const size_t c = longest_common_prefix(prompt_ids, batch_items[j].prompt_ids);
-      const size_t usable = std::min(c, max_usable);
+      if (j == self_idx || !item_is_cacheable(batch_items[j])) continue;
+      if (batch_items[j].loops != self.loops ||
+          batch_items[j].tenant_scope != self.tenant_scope ||
+          batch_items[j].scope_id != self.scope_id ||
+          batch_items[j].scope_ns != self.scope_ns) {
+        continue;
+      }
+      const size_t c = longest_common_prefix_mm(
+          prompt_ids, self.media_spans, batch_items[j].prompt_ids, batch_items[j].media_spans);
+      const size_t usable = clamp_outside_media_spans(std::min(c, max_usable), self.media_spans);
       if (usable >= cfg_.min_prefix_tokens && usable > best_l) {
         best_l = usable;
       }
@@ -453,6 +612,9 @@ class Dory2SlotPrefixCache {
           snap_pool_[j].in_use = false;
           snap_pool_[j].slot = -1;
           snap_pool_[j].pos = 0;
+          snap_pool_[j].loops = 0;
+          snap_pool_[j].tenant_scope.clear();
+          snap_pool_[j].media_spans.clear();
           snap_pool_[j].scope_id = 0;
           snap_pool_[j].scope_ns = 0;
           snap_pool_[j].reserved = true;
@@ -482,6 +644,9 @@ class Dory2SlotPrefixCache {
       snap_pool_[victim].in_use = false;
       snap_pool_[victim].slot = -1;
       snap_pool_[victim].pos = 0;
+      snap_pool_[victim].loops = 0;
+      snap_pool_[victim].tenant_scope.clear();
+      snap_pool_[victim].media_spans.clear();
       snap_pool_[victim].scope_id = 0;
       snap_pool_[victim].scope_ns = 0;
       snap_pool_[victim].reserved = true;
@@ -490,25 +655,37 @@ class Dory2SlotPrefixCache {
     return victim;
   }
 
-  void record_recent_prompt_locked(
-      std::span<const int32_t> prompt_ids, uint64_t scope_id, uint64_t scope_ns) {
+  void record_recent_prompt_locked(const PromptPlanInput& item) {
     if (!cfg_.enabled || cfg_.max_recent_prompts == 0 ||
-        prompt_ids.size() < cfg_.min_prefix_tokens) {
+        item.prompt_ids.size() < cfg_.min_prefix_tokens) {
       return;
     }
-    const size_t cap = std::min(prompt_ids.size(), cfg_.max_recent_prompt_tokens);
-    std::vector<int32_t> copy(prompt_ids.begin(), prompt_ids.begin() + static_cast<std::ptrdiff_t>(cap));
-    // Avoid duplicating the exact most-recent entry within the same scope.
+    const size_t cap = std::min(item.prompt_ids.size(), cfg_.max_recent_prompt_tokens);
+    RecentPromptEntry rec{};
+    rec.tokens.assign(item.prompt_ids.begin(), item.prompt_ids.begin() + static_cast<std::ptrdiff_t>(cap));
+    rec.loops = item.loops;
+    rec.tenant_scope.assign(item.tenant_scope.begin(), item.tenant_scope.end());
+    rec.scope_id = item.scope_id;
+    rec.scope_ns = item.scope_ns;
+    for (const auto& sp : item.media_spans) {
+      if (static_cast<size_t>(std::max<int32_t>(0, sp.end_tok())) <= cap) {
+        rec.media_spans.push_back(sp);
+      }
+    }
+    // Avoid duplicating the exact most-recent entry within the same scope/loops/media.
     if (!recent_prompts_.empty() &&
-        recent_prompts_.back().scope_id == scope_id &&
-        recent_prompts_.back().scope_ns == scope_ns &&
-        recent_prompts_.back().tokens == copy) {
+        recent_prompts_.back().loops == rec.loops &&
+        recent_prompts_.back().tenant_scope == rec.tenant_scope &&
+        recent_prompts_.back().scope_id == rec.scope_id &&
+        recent_prompts_.back().scope_ns == rec.scope_ns &&
+        recent_prompts_.back().tokens == rec.tokens &&
+        recent_prompts_.back().media_spans == rec.media_spans) {
       return;
     }
     if (recent_prompts_.size() >= cfg_.max_recent_prompts) {
       recent_prompts_.pop_front();
     }
-    recent_prompts_.push_back(RecentPromptEntry{std::move(copy), scope_id, scope_ns});
+    recent_prompts_.push_back(std::move(rec));
   }
 
   [[nodiscard]] std::vector<SlotAcquirePlan> plan_batch_locked(
@@ -524,9 +701,8 @@ class Dory2SlotPrefixCache {
         size_t best_item = std::numeric_limits<size_t>::max();
         MatchCandidate best_cand{};
         for (size_t i = 0; i < n; ++i) {
-          if (assigned[i] || !items[i].allow_prefix_reuse) continue;
-          const auto cand = find_best_match_locked(
-              items[i].prompt_ids, supports_snapshots, items[i].scope_id, items[i].scope_ns);
+          if (assigned[i] || !item_is_cacheable(items[i])) continue;
+          const auto cand = find_best_match_locked(items[i], supports_snapshots);
           if (cand.slot < 0) continue;
           const bool better =
               (cand.matched_len > best_cand.matched_len) ||
@@ -586,9 +762,8 @@ class Dory2SlotPrefixCache {
     if (cfg_.enabled && supports_snapshots && !snap_pool_.empty()) {
       for (size_t i = 0; i < n; ++i) {
         auto& p = plans[i];
-        if (!p.acquired || !items[i].allow_prefix_reuse) continue;
-        const size_t shared_l = find_shared_prefix_boundary_locked(
-            items[i].prompt_ids, items[i].scope_id, items[i].scope_ns, items, i);
+        if (!p.acquired || !item_is_cacheable(items[i])) continue;
+        const size_t shared_l = find_shared_prefix_boundary_locked(items[i], items, i);
         if (shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) continue;
 
         const size_t snap_idx = reserve_snapshot_entry_locked(p.slot, p.needs_reset);
@@ -602,8 +777,8 @@ class Dory2SlotPrefixCache {
 
     // Pass 4: Record acquired prompts into bounded recent prompt history.
     for (size_t i = 0; i < n; ++i) {
-      if (plans[i].acquired && items[i].allow_prefix_reuse) {
-        record_recent_prompt_locked(items[i].prompt_ids, items[i].scope_id, items[i].scope_ns);
+      if (plans[i].acquired && item_is_cacheable(items[i])) {
+        record_recent_prompt_locked(items[i]);
       }
     }
 

@@ -529,41 +529,44 @@ void test_image_and_audio_ingest(const IngestToolRegistry& tools) {
   assert(pp_img.content_sha256 == png_bundle.items[0].image.content_sha256);
 
   // 2b. Real JPEG & WebP generated via ffmpeg -> decoded by ffmpeg AND macOS sips fallback.
-  assert(tools.has_ffmpeg());
   ingest_detail::ScopedTempDir tmp;
   assert(tmp.create(status));
-  std::filesystem::path png_path;
-  assert(tmp.write_file("src.png", png, png_path, status));
+  if (tools.has_ffmpeg()) {
+    std::filesystem::path png_path;
+    assert(tmp.write_file("src.png", png, png_path, status));
 
-  const std::filesystem::path jpg_path = tmp.path() / "test.jpg";
-  {
-    SubprocessResult sres;
-    assert(run_subprocess_argv(
-        tools.ffmpeg_path,
-        {"-nostdin", "-v", "error", "-y", "-i", png_path.string(), "-q:v", "2", jpg_path.string()},
-        10000u, 65536u, sres, status));
+    const std::filesystem::path jpg_path = tmp.path() / "test.jpg";
+    {
+      SubprocessResult sres;
+      assert(run_subprocess_argv(
+          tools.ffmpeg_path,
+          {"-nostdin", "-v", "error", "-y", "-i", png_path.string(), "-q:v", "2", jpg_path.string()},
+          10000u, 65536u, sres, status));
+    }
+    const auto jpg_bytes = read_file_raw(jpg_path);
+    MediaBundle jpg_bundle;
+    assert(ingest_image(jpg_bytes, "auto", lim, tools, jpg_bundle, status));
+    assert(jpg_bundle.items.size() == 1u);
+    assert(jpg_bundle.items[0].image.width == 64u && jpg_bundle.items[0].image.height == 48u);
+
+    // Verify macOS sips fallback when ffmpeg is disabled.
+    if (tools.has_sips()) {
+      IngestToolRegistry sips_only;
+      sips_only.sips_path = tools.sips_path;
+      MediaBundle sips_bundle;
+      assert(ingest_image(jpg_bytes, "jpeg", lim, sips_only, sips_bundle, status));
+      assert(sips_bundle.items.size() == 1u);
+      assert(sips_bundle.items[0].image.width == 64u && sips_bundle.items[0].image.height == 48u);
+    }
+
+    // Corrupt JPEG rejection.
+    const std::vector<uint8_t> corrupt_jpg = {0xffu, 0xd8u, 0xffu, 0xe0u, 0xdeu, 0xadu, 0xbeu, 0xefu};
+    MediaBundle bad_b;
+    assert(!ingest_image(corrupt_jpg, "jpeg", lim, tools, bad_b, status));
+    assert(status.code == IngestErrorCode::CorruptPayload);
+  } else {
+    std::printf("[SKIP] ffmpeg not installed; skipping JPEG ffmpeg ingest checks\n");
   }
-  const auto jpg_bytes = read_file_raw(jpg_path);
-  MediaBundle jpg_bundle;
-  assert(ingest_image(jpg_bytes, "auto", lim, tools, jpg_bundle, status));
-  assert(jpg_bundle.items.size() == 1u);
-  assert(jpg_bundle.items[0].image.width == 64u && jpg_bundle.items[0].image.height == 48u);
-
-  // Verify macOS sips fallback when ffmpeg is disabled.
-  if (tools.has_sips()) {
-    IngestToolRegistry sips_only;
-    sips_only.sips_path = tools.sips_path;
-    MediaBundle sips_bundle;
-    assert(ingest_image(jpg_bytes, "jpeg", lim, sips_only, sips_bundle, status));
-    assert(sips_bundle.items.size() == 1u);
-    assert(sips_bundle.items[0].image.width == 64u && sips_bundle.items[0].image.height == 48u);
-  }
-
-  // Corrupt JPEG rejection.
-  const std::vector<uint8_t> corrupt_jpg = {0xffu, 0xd8u, 0xffu, 0xe0u, 0xdeu, 0xadu, 0xbeu, 0xefu};
-  MediaBundle bad_b;
-  assert(!ingest_image(corrupt_jpg, "jpeg", lim, tools, bad_b, status));
-  assert(status.code == IngestErrorCode::CorruptPayload);
 
   // 2c. Native pure-C++ WAV ingest (48 kHz stereo -> 16 kHz mono f32, empty tools).
   const auto wav48 = build_test_wav_pcm16(48000u, 2u, 48000u, 440.0f);
@@ -580,46 +583,50 @@ void test_image_and_audio_ingest(const IngestToolRegistry& tools) {
   assert(pp_aud.num_frames == 99u && pp_aud.num_tokens == 25u);
 
   // 2d. Real MP3 & FLAC generated via ffmpeg -> decoded to 16 kHz mono f32 + max_audio_seconds cap.
-  std::filesystem::path wav_path;
-  assert(tmp.write_file("tone.wav", wav48, wav_path, status));
-  const std::filesystem::path mp3_path = tmp.path() / "tone.mp3";
-  {
-    SubprocessResult sres;
-    assert(run_subprocess_argv(
-        tools.ffmpeg_path,
-        {"-nostdin", "-v", "error", "-y", "-i", wav_path.string(), "-c:a", "libmp3lame",
-         "-b:a", "128k", mp3_path.string()},
-        10000u, 65536u, sres, status));
-  }
-  MediaBundle mp3_bundle;
-  assert(ingest_audio_file(mp3_path.string(), lim, tools, mp3_bundle, status, tmp.path()));
-  assert(mp3_bundle.audio_chunk_count == 1u);
-  assert(mp3_bundle.items[0].audio.sample_rate == 16000u);
-  assert(mp3_bundle.items[0].audio.mono_f32.size() >= 15000u);
+  if (tools.has_ffmpeg()) {
+    std::filesystem::path wav_path;
+    assert(tmp.write_file("tone.wav", wav48, wav_path, status));
+    const std::filesystem::path mp3_path = tmp.path() / "tone.mp3";
+    {
+      SubprocessResult sres;
+      assert(run_subprocess_argv(
+          tools.ffmpeg_path,
+          {"-nostdin", "-v", "error", "-y", "-i", wav_path.string(), "-c:a", "libmp3lame",
+           "-b:a", "128k", mp3_path.string()},
+          10000u, 65536u, sres, status));
+    }
+    MediaBundle mp3_bundle;
+    assert(ingest_audio_file(mp3_path.string(), lim, tools, mp3_bundle, status, tmp.path()));
+    assert(mp3_bundle.audio_chunk_count == 1u);
+    assert(mp3_bundle.items[0].audio.sample_rate == 16000u);
+    assert(mp3_bundle.items[0].audio.mono_f32.size() >= 15000u);
 
-  // Real FLAC decode to 16 kHz mono f32.
-  const std::filesystem::path flac_path = tmp.path() / "tone.flac";
-  {
-    SubprocessResult sres;
-    assert(run_subprocess_argv(
-        tools.ffmpeg_path,
-        {"-nostdin", "-v", "error", "-y", "-i", wav_path.string(), "-c:a", "flac",
-         flac_path.string()},
-        10000u, 65536u, sres, status));
-  }
-  MediaBundle flac_bundle;
-  assert(ingest_audio_file(flac_path.string(), lim, tools, flac_bundle, status, tmp.path()));
-  assert(flac_bundle.audio_chunk_count == 1u);
-  assert(flac_bundle.items[0].audio.sample_rate == 16000u);
-  assert(flac_bundle.items[0].audio.mono_f32.size() == 16000u);
+    // Real FLAC decode to 16 kHz mono f32.
+    const std::filesystem::path flac_path = tmp.path() / "tone.flac";
+    {
+      SubprocessResult sres;
+      assert(run_subprocess_argv(
+          tools.ffmpeg_path,
+          {"-nostdin", "-v", "error", "-y", "-i", wav_path.string(), "-c:a", "flac",
+           flac_path.string()},
+          10000u, 65536u, sres, status));
+    }
+    MediaBundle flac_bundle;
+    assert(ingest_audio_file(flac_path.string(), lim, tools, flac_bundle, status, tmp.path()));
+    assert(flac_bundle.audio_chunk_count == 1u);
+    assert(flac_bundle.items[0].audio.sample_rate == 16000u);
+    assert(flac_bundle.items[0].audio.mono_f32.size() == 16000u);
 
-  // Cap audio duration cleanly via max_audio_seconds = 0.5s.
-  IngestLimits cap_lim;
-  cap_lim.max_audio_seconds = 0.5;
-  MediaBundle capped_bundle;
-  assert(ingest_audio_file(mp3_path.string(), cap_lim, tools, capped_bundle, status, tmp.path()));
-  assert(capped_bundle.items[0].audio.mono_f32.size() == 8000u);
-  assert(capped_bundle.audio_truncated);
+    // Cap audio duration cleanly via max_audio_seconds = 0.5s.
+    IngestLimits cap_lim;
+    cap_lim.max_audio_seconds = 0.5;
+    MediaBundle capped_bundle;
+    assert(ingest_audio_file(mp3_path.string(), cap_lim, tools, capped_bundle, status, tmp.path()));
+    assert(capped_bundle.items[0].audio.mono_f32.size() == 8000u);
+    assert(capped_bundle.audio_truncated);
+  } else {
+    std::printf("[SKIP] ffmpeg not installed; skipping MP3/FLAC ingest checks\n");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -628,8 +635,10 @@ void test_image_and_audio_ingest(const IngestToolRegistry& tools) {
 // ---------------------------------------------------------------------------
 
 void test_video_pdf_planner_and_live_encoders(const IngestToolRegistry& tools) {
-  assert(tools.has_ffmpeg());
-  assert(tools.has_pdftoppm() || tools.has_mutool());
+  if (!tools.has_ffmpeg() || (!tools.has_pdftoppm() && !tools.has_mutool())) {
+    std::printf("[SKIP] ffmpeg or pdftoppm/mutool not installed; skipping external video/PDF ingest test\n");
+    return;
+  }
 
   IngestStatus status;
   ingest_detail::ScopedTempDir tmp;

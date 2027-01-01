@@ -47,7 +47,7 @@ using hearth_kernels::dev_sdot16;
 // Every 2*E2M1 magnitude {0,1,2,3,4,6,8,12} has FP16 low byte 0x00 and high byte in
 // {0x00,0x3C,0x40,0x42,0x44,0x46,0x48,0x4A}. Selector 0x0c emits literal 0x00. ZERO LDS!
 __device__ __forceinline__ uint32_t nc_mxfp4_pair_to_fp16x2_perm(uint32_t n0, uint32_t n1) noexcept {
-  const uint32_t sel = 0x000c000cu | ((n0 & 7u) << 8u) | ((n1 & 7u) << 24u);
+  const uint32_t sel = ((n0 & 7u) << 8u) | ((n1 & 7u) << 24u);
   const uint32_t mag = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, sel);
   const uint32_t sgn = ((n0 & 8u) << 12u) | ((n1 & 8u) << 28u);
   return mag | sgn;
@@ -70,6 +70,14 @@ __device__ __forceinline__ float nc_dot_mxfp4x8_reg_fdot2(
     s = __builtin_amdgcn_fdot2(w2, xp[i], s, false);
   }
   return s;
+}
+
+__device__ __forceinline__ uint64_t nc_ballot(bool pred) noexcept {
+#if defined(__CUDACC__)
+  return static_cast<uint64_t>(__ballot_sync(__activemask(), pred ? 1 : 0));
+#else
+  return static_cast<uint64_t>(__ballot(pred ? 1 : 0));
+#endif
 }
 
 __device__ __forceinline__ float nc_silu_fast(float x) noexcept {
@@ -5071,8 +5079,8 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_dsa_topk_emit(
     const uint32_t u = valid ? nc_f32_to_ordered(row[t]) : 0u;
     const bool is_gt = valid && (u > thresh);
     const bool is_eq = valid && (u == thresh);
-    const uint64_t m_gt = static_cast<uint64_t>(__ballot(is_gt ? 1 : 0));
-    const uint64_t m_eq = static_cast<uint64_t>(__ballot(is_eq ? 1 : 0));
+    const uint64_t m_gt = nc_ballot(is_gt);
+    const uint64_t m_eq = nc_ballot(is_eq);
     if (lane == 0) {
       s_gt[wave] = static_cast<uint32_t>(__popcll(m_gt));
       s_eq[wave] = static_cast<uint32_t>(__popcll(m_eq));
@@ -5637,6 +5645,7 @@ __device__ __forceinline__ void nc_mqa256_wmma_qkt_softmax_128(
       sAlpha[h] = 1.0f;
     }
   }
+  __syncthreads();
 }
 
 __device__ __forceinline__ void nc_mqa256_wmma_pv_128(
@@ -8110,6 +8119,7 @@ extern "C" __global__ void __launch_bounds__(128) k_nc_mqa256_prefill_wmma_tq4(
       sSum[h] = fmaf(sSum[h], al, psum);
       sAlpha[h] = al;
     }
+    __syncthreads();
 
     load_tile_tq4(V_cache);
     __syncthreads();
@@ -12280,7 +12290,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_lm_head_topk_emit(
     const uint32_t key = valid ? nc_sl_float_to_ordered_u32(row[i]) : 0u;
     const bool is_gt = valid && (key > thr_key);
     const bool is_eq = valid && (key == thr_key);
-    const uint64_t m_gt = static_cast<uint64_t>(__ballot(is_gt ? 1 : 0));
+    const uint64_t m_gt = nc_ballot(is_gt);
     if (m_gt != 0ull) {
       uint32_t wbase = 0u;
       if (lane == 0) wbase = atomicAdd(&st[4], static_cast<uint32_t>(__popcll(m_gt)));
@@ -12293,7 +12303,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_lm_head_topk_emit(
       }
     }
     if (cnt_gt < target_k) {
-      const uint64_t m_eq = static_cast<uint64_t>(__ballot(is_eq ? 1 : 0));
+      const uint64_t m_eq = nc_ballot(is_eq);
       if (m_eq != 0ull) {
         uint32_t wbase = 0u;
         if (lane == 0) wbase = atomicAdd(&st[5], static_cast<uint32_t>(__popcll(m_eq)));
@@ -12667,7 +12677,7 @@ extern "C" __global__ void __launch_bounds__(256) k_nc_fitq2_dense_gemv_m1(
   const int32_t l16 = lane & 15;
   const int32_t lhi = lane >> 4;
 
-  __shared__ uint32_t sW[8][258];
+  alignas(16) __shared__ uint32_t sW[8][260];
   __shared__ float sRed[8][32];
   float acc0 = 0.0f, acc1 = 0.0f;
   switch (code_id) {
@@ -12816,7 +12826,7 @@ extern "C" __global__ void __launch_bounds__(128) k_nc_fitq2_dense_gemv_m8(
   const int32_t l16 = lane & 15;
   const int32_t lhi = lane >> 4;
 
-  __shared__ uint32_t sW[4][224];
+  alignas(16) __shared__ uint32_t sW[4][224];
   __shared__ uint32_t sX[8][32];
   __shared__ float2 sXd[8];
   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -13046,7 +13056,7 @@ __device__ __forceinline__ void nc_fitq2_dense_wmma_entry(
 
   __shared__ uint4 sX[MTILE][8];
   __shared__ float2 sXd[MTILE];
-  __shared__ uint32_t sW[8][224];
+  alignas(16) __shared__ uint32_t sW[8][224];
 
   constexpr int32_t IM = MTILE / 16;
   kps::keel::gpu_compat::f32_vec8_t acc[IM];

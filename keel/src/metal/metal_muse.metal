@@ -15756,6 +15756,13 @@ inline float muse_vis_gelu_exact(float x) {
   return 0.5f * x * (1.0f + muse_vis_erf_f32(x * 0.70710678118654752440f));
 }
 
+inline float muse_vis_gelu_tanh(float x) {
+  if (x > 10.0f) return x;
+  if (x < -10.0f) return 0.0f;
+  const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  return 0.5f * x * (1.0f + precise::tanh(inner));
+}
+
 // Shared 256-thread LayerNorm reduction helper (8 simdgroups x 32 lanes).
 inline void muse_vis_ln_stats256(
     float local_sum,
@@ -15833,7 +15840,8 @@ inline void muse_vis_gemm_epilogue64(
       if (out_m < a.M && out_n < a.N) {
         const float bv = (a.bias_bf16 != nullptr) ? bf16_to_f32(a.bias_bf16[out_n]) : 0.0f;
         float v = sC[lm][ln] + bv;
-        if (a.act_gelu != 0) v = muse_vis_gelu_exact(v);
+        if (a.act_gelu == 1) v = muse_vis_gelu_exact(v);
+        else if (a.act_gelu == 2) v = muse_vis_gelu_tanh(v);
         const ulong out_i = ulong(out_m) * ulong(a.N) + ulong(out_n);
         if (a.out_f32 != nullptr) {
           const float res = (a.add_residual != 0) ? (a.out_f32[out_i] + v) : v;
@@ -16497,6 +16505,82 @@ kernel void k_muse_scatter_rows_f32(
   device const float* sp = a.src_embeds + ulong(i) * ulong(a.D);
   device float* dp = a.out_h_f32 + ulong(dst) * ulong(a.D);
   for (int c = int(tid); c < a.D; c += 256) dp[c] = sp[c];
+}
+
+struct BiweaveVisPosAddF32Args {
+  device float*        hidden_f32;
+  device const ushort* pos_table;
+  device const int*    pos_idx;
+  device const float*  pos_w;
+  int                  S;
+  int                  D;
+};
+
+// 9. Biweave Qwen4 ViT: In-place bilinear 4-corner pos_embed add (no ln_pre, no window permute).
+//    Grid: (S, 1, 1), Block: (256, 1, 1).
+kernel void k_biweave_vis_pos_add_f32(
+    constant BiweaveVisPosAddF32Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int s = int(tgid.x);
+  if (s >= a.S) return;
+  device float* hrow = a.hidden_f32 + ulong(s) * ulong(a.D);
+  const int base4 = s * 4;
+  device const ushort* p0 = a.pos_table + ulong(a.pos_idx[base4 + 0]) * ulong(a.D);
+  device const ushort* p1 = a.pos_table + ulong(a.pos_idx[base4 + 1]) * ulong(a.D);
+  device const ushort* p2 = a.pos_table + ulong(a.pos_idx[base4 + 2]) * ulong(a.D);
+  device const ushort* p3 = a.pos_table + ulong(a.pos_idx[base4 + 3]) * ulong(a.D);
+  const float w0 = a.pos_w[base4 + 0];
+  const float w1 = a.pos_w[base4 + 1];
+  const float w2 = a.pos_w[base4 + 2];
+  const float w3 = a.pos_w[base4 + 3];
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float pe = w0 * bf16_to_f32(p0[c]) + w1 * bf16_to_f32(p1[c]) +
+                     w2 * bf16_to_f32(p2[c]) + w3 * bf16_to_f32(p3[c]);
+    hrow[c] += pe;
+  }
+}
+
+struct BiweaveVisMergeNormBf16Args {
+  device const float*  hidden_f32;
+  device const ushort* ln_w;
+  device const ushort* ln_b;
+  device ushort*       out_merged_bf16;
+  int                  S;
+  int                  D;
+  float                eps;
+};
+
+// 10. Biweave Qwen4 ViT: Pre-merge `merger.norm` (LayerNorm eps=1e-6) emitting contiguous
+//     subpatch-major BF16 `[S, D] == [N_merged, 4*D]` (patches already in (t, bh, bw, mh, mw) order).
+//     Grid: (S, 1, 1), Block: (256, 1, 1).
+kernel void k_biweave_vis_merge_norm_bf16(
+    constant BiweaveVisMergeNormBf16Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int s = int(tgid.x);
+  if (s >= a.S) return;
+  device const float* xrow = a.hidden_f32 + ulong(s) * ulong(a.D);
+  device ushort* yrow = a.out_merged_bf16 + ulong(s) * ulong(a.D);
+
+  threadgroup float s_sum[8];
+  threadgroup float s_sq[8];
+
+  float local_sum = 0.0f;
+  float local_sq = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float x = xrow[c];
+    local_sum += x;
+    local_sq = fma(x, x, local_sq);
+  }
+  float mean = 0.0f, inv_std = 0.0f;
+  muse_vis_ln_stats256(local_sum, local_sq, a.D, a.eps, s_sum, s_sq, lane, sg, mean, inv_std);
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float xn = (xrow[c] - mean) * inv_std;
+    yrow[c] = f32_to_bf16(xn * bf16_to_f32(a.ln_w[c]) + bf16_to_f32(a.ln_b[c]));
+  }
 }
 
 // ---------------------------------------------------------------------------

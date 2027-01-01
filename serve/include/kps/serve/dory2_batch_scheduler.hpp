@@ -160,8 +160,8 @@ template <typename EngineT, typename TelemetryT, typename BatchPromptItemT>
 class Dory2ScoreBatcher {
  public:
   struct ScoreRequest {
-    std::vector<int32_t> prompt_ids;
-    std::vector<int32_t> option_token_ids;
+    std::vector<int32_t> prompt_ids{};
+    std::vector<int32_t> option_token_ids{};
     int32_t loops = 4;
     bool compute_z3_full = false;
     bool return_hidden = false;
@@ -171,6 +171,9 @@ class Dory2ScoreBatcher {
     size_t l37_pool_end = 0u;
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
+    bool has_multimodal_scatter = false;
+    std::vector<Dory2MediaSpanDigest> media_spans{};
+    std::string tenant_scope{};
   };
 
   struct ScoreResponse {
@@ -363,6 +366,18 @@ class Dory2ScoreBatcher {
 
         if (!score_queue_.empty()) {
           batch_loops = score_queue_.front()->req.loops;
+          // Prefer last_batch_loops_ when queued (bounded streak to prevent starvation) so
+          // K=2 and K=4 bursts don't ping-pong thrash loop-keyed prefix snapshots.
+          if (last_batch_loops_ > 0 && same_loops_streak_ < 4 && batch_loops != last_batch_loops_) {
+            for (const auto& cand : score_queue_) {
+              if (cand->req.loops == last_batch_loops_) {
+                batch_loops = last_batch_loops_;
+                break;
+              }
+            }
+          }
+          same_loops_streak_ = (batch_loops == last_batch_loops_) ? (same_loops_streak_ + 1) : 1;
+          last_batch_loops_ = batch_loops;
           score_batch.reserve(std::min(max_batch, score_queue_.size()));
           std::deque<std::shared_ptr<ScoreTask>> remaining;
           while (!score_queue_.empty()) {
@@ -413,9 +428,14 @@ class Dory2ScoreBatcher {
     std::vector<PromptPlanInput> plan_inputs;
     plan_inputs.reserve(n);
     for (const auto& t : batch) {
+      const bool unkeyed_mm = t->req.has_multimodal_scatter && t->req.media_spans.empty();
       plan_inputs.push_back(PromptPlanInput{
           std::span<const int32_t>(t->req.prompt_ids),
-          t->req.allow_prefix_reuse && !t->req.capture_l37_mean,
+          t->req.allow_prefix_reuse && !t->req.capture_l37_mean && !unkeyed_mm,
+          t->req.has_multimodal_scatter,
+          loops,
+          std::span<const Dory2MediaSpanDigest>(t->req.media_spans),
+          t->req.tenant_scope,
           t->req.scope_id,
           t->req.scope_ns});
     }
@@ -510,6 +530,9 @@ class Dory2ScoreBatcher {
                   p.save_snapshot_id,
                   p.save_snapshot_at,
                   std::span<const int32_t>(batch[i]->req.prompt_ids).subspan(0, p.save_snapshot_at),
+                  loops,
+                  batch[i]->req.media_spans,
+                  batch[i]->req.tenant_scope,
                   batch[i]->req.scope_id,
                   batch[i]->req.scope_ns);
             } else {
@@ -579,13 +602,18 @@ class Dory2ScoreBatcher {
         resp.pos = engine_.slot_pos(slot);
         resp.telemetry = std::move(out_tel[k]);
         resp.ok = true;
-        if (batch[i]->req.allow_prefix_reuse) {
-          prefix_cache_.on_slot_committed(
-              slot, batch[i]->req.prompt_ids, batch[i]->req.scope_id, batch[i]->req.scope_ns);
-        } else {
+        const bool unkeyed_mm =
+            batch[i]->req.has_multimodal_scatter && batch[i]->req.media_spans.empty();
+        if (!batch[i]->req.allow_prefix_reuse) {
           std::string rerr;
           (void)engine_.reset_slot(slot, rerr);
           prefix_cache_.on_slot_reset(slot);
+        } else if (unkeyed_mm) {
+          prefix_cache_.invalidate_slot(slot);
+        } else {
+          prefix_cache_.on_slot_committed(
+              slot, batch[i]->req.prompt_ids, loops, batch[i]->req.media_spans,
+              batch[i]->req.tenant_scope, batch[i]->req.scope_id, batch[i]->req.scope_ns);
         }
       } else {
         std::string rerr;
@@ -664,18 +692,24 @@ class Dory2ScoreBatcher {
 
     bool any_empty = false;
     bool any_l37 = false;
+    bool any_mm = false;
     bool all_same_loops = true;
     bool all_same_scope = true;
     bool allow_reuse = true;
     const int32_t group_loops = reqs[0].loops;
     const uint64_t group_scope_id = reqs[0].scope_id;
     const uint64_t group_scope_ns = reqs[0].scope_ns;
+    const std::string& group_tenant_scope = reqs[0].tenant_scope;
     size_t min_len = std::numeric_limits<size_t>::max();
     for (const auto& r : reqs) {
       if (r.prompt_ids.empty()) any_empty = true;
       if (r.capture_l37_mean) any_l37 = true;
+      if (r.has_multimodal_scatter || !r.media_spans.empty()) any_mm = true;
       if (r.loops != group_loops) all_same_loops = false;
-      if (r.scope_id != group_scope_id || r.scope_ns != group_scope_ns) all_same_scope = false;
+      if (r.scope_id != group_scope_id || r.scope_ns != group_scope_ns ||
+          r.tenant_scope != group_tenant_scope) {
+        all_same_scope = false;
+      }
       if (!r.allow_prefix_reuse) allow_reuse = false;
       min_len = std::min(min_len, r.prompt_ids.size());
     }
@@ -700,7 +734,7 @@ class Dory2ScoreBatcher {
       execute_score_group_fallback(reqs, out);
       return;
     } else {
-      if (l_shared < 32u || cfg_.num_slots < 2 || any_empty || any_l37 ||
+      if (l_shared < 32u || cfg_.num_slots < 2 || any_empty || any_l37 || any_mm ||
           !all_same_loops || !all_same_scope) {
         execute_score_group_fallback(reqs, out);
         return;
@@ -730,6 +764,9 @@ class Dory2ScoreBatcher {
           std::span<const int32_t>(prefix_probe),
           allow_reuse,
           kHasSnaps,
+          group_loops,
+          {},
+          group_tenant_scope,
           group_scope_id,
           group_scope_ns);
       if (!anchor_plan.acquired) {
@@ -827,6 +864,9 @@ class Dory2ScoreBatcher {
                   anchor_plan.save_snapshot_id,
                   l_shared,
                   shared_prefix,
+                  group_loops,
+                  {},
+                  group_tenant_scope,
                   group_scope_id,
                   group_scope_ns);
               saved = true;
@@ -838,7 +878,9 @@ class Dory2ScoreBatcher {
         }
       }
       if (allow_reuse) {
-        prefix_cache_.on_slot_committed(anchor_slot, shared_prefix, group_scope_id, group_scope_ns);
+        prefix_cache_.on_slot_committed(
+            anchor_slot, shared_prefix, group_loops, {},
+            group_tenant_scope, group_scope_id, group_scope_ns);
       }
 
       // Step 3: Acquire up to min(Q - 1, num_slots - 1) idle worker slots (respecting pinned slots).
@@ -882,7 +924,8 @@ class Dory2ScoreBatcher {
           out[0].telemetry = std::move(out_tel[0]);
           if (allow_reuse) {
             prefix_cache_.on_slot_committed(
-                anchor_slot, reqs[0].prompt_ids, group_scope_id, group_scope_ns);
+                anchor_slot, reqs[0].prompt_ids, group_loops, {},
+                group_tenant_scope, group_scope_id, group_scope_ns);
           }
         } else {
           out[0].ok = false;
@@ -1010,7 +1053,9 @@ class Dory2ScoreBatcher {
           resp.matched_prefix_len = wave_matched_len[k];
           resp.telemetry = std::move(out_tel[k]);
           if (allow_reuse) {
-            prefix_cache_.on_slot_committed(s, reqs[ridx].prompt_ids, group_scope_id, group_scope_ns);
+            prefix_cache_.on_slot_committed(
+                s, reqs[ridx].prompt_ids, group_loops, {},
+                group_tenant_scope, group_scope_id, group_scope_ns);
           }
           out[ridx] = std::move(resp);
         }
@@ -1049,6 +1094,8 @@ class Dory2ScoreBatcher {
 
   std::atomic<uint64_t> batches_dispatched_{0};
   std::atomic<uint64_t> total_batched_items_{0};
+  int32_t last_batch_loops_ = 0;
+  int32_t same_loops_streak_ = 0;
 };
 
 }  // namespace kps::serve::dory2

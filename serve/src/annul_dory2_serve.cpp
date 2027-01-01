@@ -15,9 +15,14 @@
 #if defined(ANNUL_HAS_CATALYST_METAL)
 #include "kps/keel/dory2_metal_engine.hpp"
 #endif
+#include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/dory2_mm_encoder.hpp"
 #include "kps/keel/dory2_stock_sequence.hpp"
+#include "kps/keel/tokenizer.hpp"
+#include "kps/serve/dory2_batch_scheduler.hpp"
+#include "kps/serve/dory2_biweave_http.hpp"
 #include "kps/serve/dory2_mm_server.hpp"
+#include "kps/serve/dory2_prefix_cache.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/nano_mm_server.hpp"
 #include "kps/serve/nano_substrates.hpp"
@@ -177,7 +182,17 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                       Max context length per slot (default: 4096)\n"
       << "  --chunk <N>, --max-chunk <N>    Prefill chunk size (default: 256; auto >=2048 when slots>=8)\n"
       << "  --device-ordinal <N>            GPU device ordinal (default: 0)\n"
-      << "Multimodal Options:\n"
+      << "Multimodal & Biweave v0.2.0 Options:\n"
+      << "  --biweave-vision-trunk <path>   Biweave Qwen4 ViT safetensors trunk\n"
+      << "  --biweave-vision-proj <path>    Biweave Dory2 H=3072 vision_proj safetensors\n"
+      << "  --biweave-audio-trunk <path>    Biweave Qwen3-ASR 12.5 Hz AuT safetensors trunk\n"
+      << "  --biweave-audio-proj <path>     Biweave Dory2 H=3072 audio_proj safetensors\n"
+      << "  --ast-model <dir>               AstAudioTagger 527-class environmental audio specialist dir\n"
+      << "  --media-root <dir>              Allowed root directory for O_NOFOLLOW local media ingest\n"
+      << "  --vision-max-tokens <N>         Max merged vision tokens per image/frame (default: 1024)\n"
+      << "  --biweave-tts-url <url>         Loopback-only Track-3 TTS sidecar URL (/v1/audio/speech)\n"
+      << "  --biweave-tts-backend <name>    Track-3 TTS backend: qwen3_tts_12hz | voxcpm2\n"
+      << "  --biweave-tts-timeout-ms <N>    Track-3 TTS sidecar HTTP timeout in ms (default: 15000)\n"
       << "  --mm-gemma4-dir <dir>           Gemma-4 archive directory for vision/audio towers\n"
       << "  --pixtral-vision <path>         Pixtral vision safetensors path (native H=3072)\n"
       << "  --vision-backend <auto|pixtral|gemma4>\n"
@@ -244,6 +259,7 @@ void print_usage(const char* argv0) {
       << "  --port <port>                   Listen port (default: 8190)\n"
       << "  --http-threads <N>              Concurrent HTTP workers (default: min(64, max(8, slots*2)))\n"
       << "  --batch-wait-us <N>             Rocket score batch coalesce window in us (default: 1000)\n"
+      << "  --prefix-cache-min-tokens <N>   Min shared prefix length for reuse (default: 16)\n"
       << "  --prefix-cache-max-snapshots <N> Max GPU-resident prefix snapshots (default: 8)\n"
       << "  --no-prefix-cache               Disable automatic GPU prefix cache reuse\n"
       << "  --alias <name>                  Served model ID (default: dory2-4b)\n"
@@ -578,8 +594,45 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       int32_t v = 0;
       if (!parse_i32(need(), v) || v < 0) { err = "invalid " + std::string(a); return false; }
       opts.srv.prefix_cache_snapshots = static_cast<size_t>(v);
+    } else if (a == "--prefix-cache-min-tokens") {
+      int32_t v = 0;
+      if (!parse_i32(need(), v) || v < 0) {
+        err = "invalid --prefix-cache-min-tokens";
+        return false;
+      }
+      opts.srv.prefix_cache_min_tokens = static_cast<size_t>(v);
     } else if (a == "--no-prefix-cache") {
       opts.srv.prefix_cache_enabled = false;
+    } else if (a == "--biweave-vision-trunk") {
+      opts.srv.biweave_vision_trunk_path = std::string(need());
+    } else if (a == "--biweave-vision-proj") {
+      opts.srv.biweave_vision_proj_path = std::string(need());
+    } else if (a == "--biweave-audio-trunk") {
+      opts.srv.biweave_audio_trunk_path = std::string(need());
+    } else if (a == "--biweave-audio-proj") {
+      opts.srv.biweave_audio_proj_path = std::string(need());
+    } else if (a == "--ast-model") {
+      opts.srv.ast_model_dir = std::string(need());
+    } else if (a == "--media-root") {
+      opts.srv.media_root = std::string(need());
+    } else if (a == "--vision-max-tokens") {
+      if (!parse_i32(need(), opts.srv.vision_max_tokens) || opts.srv.vision_max_tokens < 1) {
+        err = "invalid --vision-max-tokens";
+        return false;
+      }
+    } else if (a == "--biweave-tts-url") {
+      opts.srv.biweave_tts_url = std::string(need());
+    } else if (a == "--biweave-tts-backend") {
+      const std::string_view b = need();
+      if (!kps::keel::biweave_tts::parse_biweave_tts_backend(b, opts.srv.biweave_tts_backend)) {
+        err = "invalid --biweave-tts-backend (expected qwen3_tts_12hz or voxcpm2)";
+        return false;
+      }
+    } else if (a == "--biweave-tts-timeout-ms") {
+      if (!parse_i32(need(), opts.srv.biweave_tts_timeout_ms) || opts.srv.biweave_tts_timeout_ms < 500) {
+        err = "invalid --biweave-tts-timeout-ms";
+        return false;
+      }
     } else if (a == "--serve-id") opts.srv.serve_id = std::string(need());
     else if (a == "--max-body-bytes") {
       uint64_t n = 0;
@@ -601,6 +654,21 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     if (!err.empty()) return false;
   }
   opts.srv.bind_host = opts.host;
+  if (!opts.srv.biweave_vision_trunk_path.empty() != !opts.srv.biweave_vision_proj_path.empty()) {
+    err = "--biweave-vision-trunk and --biweave-vision-proj must be provided together";
+    return false;
+  }
+  if (!opts.srv.biweave_audio_trunk_path.empty() != !opts.srv.biweave_audio_proj_path.empty()) {
+    err = "--biweave-audio-trunk and --biweave-audio-proj must be provided together";
+    return false;
+  }
+  if (!opts.srv.biweave_tts_url.empty()) {
+    kps::keel::biweave_tts::ParsedLoopbackUrl parsed_tts{};
+    if (!kps::keel::biweave_tts::parse_and_validate_loopback_tts_url(
+            opts.srv.biweave_tts_url, parsed_tts, err)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -672,6 +740,7 @@ int run_with_engine(CliOptions opts) {
         "DORY2_LOADED backend=%s device=\"%s\" load_sec=%.2f tracked_vram_mib=%.1f "
         "(weights=%.1f kv=%.1f gdp=%.1f scratch=%.1f) driver_delta_mib=%.1f cap_mib=%zu "
         "loops=%d vision_backend=%s vision_ready=%s audio_ready=%s audio_event_ready=%s "
+        "biweave_vision_ready=%d biweave_audio_ready=%d ast_ready=%d biweave_tts_ready=%d "
         "mm_embed_rms=%.6f\n",
         backend_label,
         eng.device_name().c_str(),
@@ -685,9 +754,13 @@ int run_with_engine(CliOptions opts) {
         opts.srv.eng.max_vram_mib,
         opts.srv.eng.default_loops,
         std::string(server.encoder().vision_backend_id()).c_str(),
-        server.encoder().vision_ready() ? "true" : "false",
-        server.encoder().audio_ready() ? "true" : "false",
-        server.encoder().audio_event_ready() ? "true" : "false",
+        (server.encoder().vision_ready() || server.biweave_vision_ready()) ? "true" : "false",
+        (server.encoder().audio_ready() || server.biweave_audio_ready()) ? "true" : "false",
+        (server.encoder().audio_event_ready() || server.biweave_ast_ready()) ? "true" : "false",
+        server.biweave_vision_ready() ? 1 : 0,
+        server.biweave_audio_ready() ? 1 : 0,
+        server.biweave_ast_ready() ? 1 : 0,
+        server.biweave_tts_ready() ? 1 : 0,
         static_cast<double>(server.encoder().effective_mm_embed_rms()));
     std::fflush(stdout);
 
@@ -698,7 +771,10 @@ int run_with_engine(CliOptions opts) {
         (opts.srv.http_threads > 0u)
             ? static_cast<uint64_t>(opts.srv.http_threads)
             : static_cast<uint64_t>(std::min<int32_t>(64, std::max<int32_t>(8, opts.srv.eng.num_slots * 2)));
-    edge_cfg.max_body_bytes = opts.srv.max_body_bytes;
+    edge_cfg.max_body_bytes =
+        (server.biweave_vision_ready() || server.biweave_audio_ready())
+            ? std::max<uint64_t>(opts.srv.max_body_bytes, 64ull << 20)
+            : opts.srv.max_body_bytes;
     edge_cfg.backlog = 64;
     edge_cfg.read_timeout_ms = 60000;
     edge_cfg.keep_alive_idle_ms = 30000;

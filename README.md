@@ -97,6 +97,18 @@ for text, image and audio inputs, decision scoring and multimodal chat.
 The build needs CMake, a C++20 compiler and the PCRE2 headers (`pcre2-devel` on Fedora, `libpcre2-dev` on Debian and
 Ubuntu, `pcre2` in Homebrew).
 
+**Fast check (~15–30 s on a 2-core machine — smallest target that proves Annul builds and runs):**
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
+cmake --build build --target annul_dory2_prefix_batch_test -j
+./build/annul_dory2_prefix_batch_test
+```
+
+*(If you only want a server binary and no tests, pass `-DANNUL_BUILD_TESTS=OFF` and `--target annul_muse_serve` or `--target annul_dory2_serve` with your GPU backend flag below.)*
+
+**Full host test suite (all targets):**
+
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANNUL_BUILD_TESTS=ON
 cmake --build build -j
@@ -154,7 +166,41 @@ cmake --build build-aql --target annul_vellum_serve annul_vellum_executor annul_
   --host 127.0.0.1 --port 8080
 ```
 
-### 4. NVIDIA Ampere RTX 3090 (Clean-Room Catalyst-CUDA `sm_86`, Zero `libcudart`/`libcublas`)
+### 4. NVIDIA GPUs (Clean-Room Catalyst-CUDA `sm_80` / `sm_86` / `sm_89` / `sm_120`, Zero `libcudart`/`libcublas`)
+
+**Option A — `Muse Glimmer 1.5` (30B FITQ2) on a single 8–24 GB NVIDIA GPU (`sm_80` A100, `sm_86` RTX 30xx, `sm_89` RTX 40xx / L4):**
+
+```sh
+# 1. Download a pre-built .cubin for your card (or compile from source below):
+#    https://github.com/Kith-Precision-Services/annul/releases/tag/muse-cuda-cubins-v1
+curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/muse_sm86.cubin
+curl -fLO https://github.com/Kith-Precision-Services/annul/releases/download/muse-cuda-cubins-v1/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+
+# (Or compile from source with nvcc — takes ~5-20 min depending on CPU cores:)
+# nvcc -cubin -arch=sm_86 -O3 -std=c++20 --expt-relaxed-constexpr \
+#   -I keel/include -I keel/src keel/src/catalyst_muse_kernels.cu -o muse_sm86.cubin
+
+# 2. Build annul_muse_serve (zero libcudart/libcublas; only dlopens libcuda.so.1 at run time)
+cmake -S . -B build-cuda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DANNUL_BACKEND_CATALYST_CUDA=ON \
+  -DANNUL_BUILD_TESTS=OFF
+cmake --build build-cuda --target annul_muse_serve -j
+
+# 3. Serve a FITQ2 GGUF from nbKPS/Muse-Glimmer-1.5-30B-FITQ2-GGUF (example: 16-24 GB card, 4.01 bpw)
+./build-cuda/annul_muse_serve \
+  --model /path/to/Muse-Glimmer-1.5-30B-FITQ2-GGUF \
+  --cubin ./muse_sm86.cubin \
+  --gguf /path/to/Muse-Glimmer-1.5-30B-FITQ2-4.01bpw.gguf \
+  --kv-quant tq4 --kv-blendq swa-f16,full-k=tq8 --prefill-iu4 --elastic-kv --graphs \
+  --slots 8 --ctx 131072 \
+  --serve --host 127.0.0.1 --port 8146 --alias muse-glimmer-1.5
+```
+
+*(Swap `muse_sm86.cubin` for `muse_sm80.cubin` on A100 or `muse_sm89.cubin` on RTX 40xx / L4. On an 8 GB card, use `Muse-Glimmer-1.5-30B-FITQ2-2.15bpw.gguf` with `--embed-offload host`. See [`docs/MUSE-GLIMMER-15-BENCHMARKS.md`](docs/MUSE-GLIMMER-15-BENCHMARKS.md) for DFlash-2 speculative decoding and multi-GPU PP8 flags.)*
+
+**Option B — `Vellum` / `Inkling 2 Mini` on NVIDIA Ampere RTX 3090 (`sm_86`, 24 GB GDDR6X):**
 
 ```sh
 # 1. Compile the sm_86 CUBIN (zero-shuffle Ampere INT4/BF16 MMA, 0 local spills)

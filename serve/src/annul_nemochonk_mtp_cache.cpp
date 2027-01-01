@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
       print_usage(std::cout);
       return 0;
     } else if (a == "--model") model_path = need("--model");
-    else if (a == "--hsaco") hsaco_path = need("--hsaco");
+    else if (a == "--hsaco" || a == "--cubin") hsaco_path = need(a == "--cubin" ? "--cubin" : "--hsaco");
     else if (a == "--rows") rows_path = need("--rows");
     else if (a == "--out-dir") out_dir = need("--out-dir");
     else if (a == "--top-k") top_k = std::stoi(need("--top-k"));

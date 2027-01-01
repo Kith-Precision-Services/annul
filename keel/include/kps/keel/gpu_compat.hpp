@@ -235,20 +235,50 @@ __device__ __forceinline__ T __shfl_down(T var, unsigned int delta, int width = 
 // Scheduling hint (AMD-only compiler barrier -> no-op on NVCC).
 __device__ __forceinline__ void __builtin_amdgcn_sched_barrier(int) {}
 
+// AMD v_readfirstlane_b32: broadcast lowest active lane value across the warp.
+template <typename T>
+__device__ __forceinline__ T __builtin_amdgcn_readfirstlane(T v) {
+  const unsigned mask = __activemask();
+  return __shfl_sync(mask, v, __ffs(mask) - 1);
+}
+
 // Fast base-2 exponential -> native SFU exp2f on CUDA.
 __device__ __forceinline__ float __builtin_amdgcn_exp2f(float x) {
   return exp2f(x);
 }
 
 // AMD v_perm_b32(src0=hi, src1=lo, sel) -> NVIDIA PTX prmt.b32(lo, hi, sel4).
-// Each byte of sel (b0..b3) picks a byte index in [0..7] from (hi << 32) | lo.
+// Each byte of sel (b0..b3) picks from (hi << 32) | lo:
+//   0..7: byte index, 8..11: sign-ext of byte (1,3,5,7), 0x0c: literal 0x00, >=0x0d: 0xFF.
+// Note: CUDA __byte_perm ignores bit 3 (0x0c maps to byte 4!), so handle >=8 explicitly.
 __device__ __forceinline__ uint32_t __builtin_amdgcn_perm(
     uint32_t hi, uint32_t lo, uint32_t sel) {
-  const uint32_t s4 = ((sel & 0x0Fu)) |
-                      (((sel >> 8u) & 0x0Fu) << 4u) |
-                      (((sel >> 16u) & 0x0Fu) << 8u) |
-                      (((sel >> 24u) & 0x0Fu) << 12u);
-  return __byte_perm(lo, hi, s4);
+  const uint32_t b0 = sel & 0xFFu;
+  const uint32_t b1 = (sel >> 8u) & 0xFFu;
+  const uint32_t b2 = (sel >> 16u) & 0xFFu;
+  const uint32_t b3 = (sel >> 24u) & 0xFFu;
+  const uint32_t s4 = (b0 & 7u) | ((b1 & 7u) << 4u) | ((b2 & 7u) << 8u) | ((b3 & 7u) << 12u);
+  uint32_t r = __byte_perm(lo, hi, s4);
+  if ((b0 | b1 | b2 | b3) >= 8u) {
+    auto fix_byte = [&](uint32_t b, uint32_t shift) {
+      if (b == 0x0cu) {
+        r &= ~(0xFFu << shift);
+      } else if (b >= 0x0du) {
+        r |= (0xFFu << shift);
+      } else if (b >= 8u) {
+        const uint32_t src_idx = (b - 8u) * 2u + 1u;
+        const uint32_t src_word = (src_idx >= 4u) ? hi : lo;
+        const uint32_t byte_val = (src_word >> ((src_idx & 3u) * 8u)) & 0xFFu;
+        const uint32_t fill = (byte_val & 0x80u) ? 0xFFu : 0x00u;
+        r = (r & ~(0xFFu << shift)) | (fill << shift);
+      }
+    };
+    fix_byte(b0, 0u);
+    fix_byte(b1, 8u);
+    fix_byte(b2, 16u);
+    fix_byte(b3, 24u);
+  }
+  return r;
 }
 
 // FP16x2 -> FP32 dot product accumulate (a.x*b.x + a.y*b.y + acc).
@@ -504,6 +534,106 @@ __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(
     const int32_t v_h1 = __shfl_sync(0xFFFFFFFFu, d_hi1, src_lane);
     c.v[i] += is_hi ? (odd_c ? v_h1 : v_h0) : (odd_c ? v_l1 : v_l0);
 
+    const int32_t w_l2 = __shfl_sync(0xFFFFFFFFu, d_lo2, src_lane);
+    const int32_t w_l3 = __shfl_sync(0xFFFFFFFFu, d_lo3, src_lane);
+    const int32_t w_h2 = __shfl_sync(0xFFFFFFFFu, d_hi2, src_lane);
+    const int32_t w_h3 = __shfl_sync(0xFFFFFFFFu, d_hi3, src_lane);
+    c.v[i + 4] += is_hi ? (odd_c ? w_h3 : w_h2) : (odd_c ? w_l3 : w_l2);
+  }
+  return c;
+}
+
+// Drop-in Wave32 16x16x16 INT8 Tensor Core MMA matching RDNA3.5 iu8_w32 layout,
+// backed by native NVIDIA Ampere+ mma.sync.aligned.m16n8k16.row.col.s32.{s8,u8}.{s8,u8}.s32.
+//   Input a: lane l holds A[l & 15, 0..15] (4 x int32 = 16 x int8)
+//   Input b: lane l holds B[0..15, l & 15] (4 x int32 = 16 x int8)
+//   Acc   c: lane l holds C[2*i + (l >> 4), l & 15] for i = 0..7
+__device__ __forceinline__ kps::keel::gpu_compat::i32_vec8_t
+__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+    bool a_signed,
+    kps::keel::gpu_compat::i32_vec4_t a,
+    bool b_signed,
+    kps::keel::gpu_compat::i32_vec4_t b,
+    kps::keel::gpu_compat::i32_vec8_t c,
+    bool /*clamp*/) {
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  uint32_t a0 = 0u, a1 = 0u, b_lo = 0u, b_hi = 0u;
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t ta0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(a.v[p]), gid);
+    const uint32_t ta1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(a.v[p]), gid + 8);
+    const uint32_t tbl = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b.v[p]), gid);
+    const uint32_t tbh = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b.v[p]), gid + 8);
+    if (tid4 == p) {
+      a0 = ta0;
+      a1 = ta1;
+      b_lo = tbl;
+      b_hi = tbh;
+    }
+  }
+  int32_t d_lo0 = 0, d_lo1 = 0, d_lo2 = 0, d_lo3 = 0;
+  int32_t d_hi0 = 0, d_hi1 = 0, d_hi2 = 0, d_hi3 = 0;
+  if (a_signed && b_signed) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  } else if (!a_signed && b_signed) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  } else if (a_signed && !b_signed) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_lo0), "=r"(d_lo1), "=r"(d_lo2), "=r"(d_lo3)
+        : "r"(a0), "r"(a1), "r"(b_lo), "r"(0), "r"(0), "r"(0), "r"(0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.u8.u8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d_hi0), "=r"(d_hi1), "=r"(d_hi2), "=r"(d_hi3)
+        : "r"(a0), "r"(a1), "r"(b_hi), "r"(0), "r"(0), "r"(0), "r"(0));
+  }
+  const int col = lane & 15;
+  const int hi_half = lane >> 4;
+  const int t_src = (col & 7) >> 1;
+  const bool is_hi = (col >= 8);
+  const bool odd_c = ((col & 1) != 0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int g_src = (i << 1) | hi_half;
+    const int src_lane = (g_src << 2) | t_src;
+    const int32_t v_l0 = __shfl_sync(0xFFFFFFFFu, d_lo0, src_lane);
+    const int32_t v_l1 = __shfl_sync(0xFFFFFFFFu, d_lo1, src_lane);
+    const int32_t v_h0 = __shfl_sync(0xFFFFFFFFu, d_hi0, src_lane);
+    const int32_t v_h1 = __shfl_sync(0xFFFFFFFFu, d_hi1, src_lane);
+    c.v[i] += is_hi ? (odd_c ? v_h1 : v_h0) : (odd_c ? v_l1 : v_l0);
     const int32_t w_l2 = __shfl_sync(0xFFFFFFFFu, d_lo2, src_lane);
     const int32_t w_l3 = __shfl_sync(0xFFFFFFFFu, d_lo3, src_lane);
     const int32_t w_h2 = __shfl_sync(0xFFFFFFFFu, d_hi2, src_lane);

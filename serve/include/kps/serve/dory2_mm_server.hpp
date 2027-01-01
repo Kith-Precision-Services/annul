@@ -31,6 +31,7 @@
 #pragma once
 
 #include "kps/keel/annul_commit.hpp"
+#include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/dory2_arch.hpp"
 #include "kps/keel/dory2_aql_engine.hpp"
 #include "kps/keel/dory2_cuda_engine.hpp"
@@ -48,6 +49,7 @@
 #include "kps/keel/gemma4_preproc.hpp"
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/dory2_batch_scheduler.hpp"
+#include "kps/serve/dory2_biweave_http.hpp"
 #include "kps/serve/dory2_contender_tournament.hpp"
 #include "kps/serve/dory2_zero_token_determinists.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -683,8 +685,22 @@ struct Dory2MmServerConfig {
   // Rocket C=32 batching & automatic GPU-resident prefix cache (annul#307).
   int64_t batch_wait_us{1000};
   bool prefix_cache_enabled{true};
+  size_t prefix_cache_min_tokens{16u};
   size_t prefix_cache_snapshots{8u};
   size_t http_threads{0u};  // 0 => auto min(64, max(8, num_slots * 2))
+
+  // Biweave v0.2.0 shared Vision (Qwen4 ViT), Hearing (Qwen3-ASR AuT), AST & Track-3 TTS sidecar.
+  std::string biweave_vision_trunk_path;
+  std::string biweave_vision_proj_path;
+  std::string biweave_audio_trunk_path;
+  std::string biweave_audio_proj_path;
+  std::string ast_model_dir;
+  std::string media_root;
+  int32_t vision_max_tokens{1024};
+  std::string biweave_tts_url;
+  kps::keel::biweave_tts::BiweaveTtsBackend biweave_tts_backend{
+      kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz};
+  int32_t biweave_tts_timeout_ms{15000};
 
   // Tetractys v3/v4 House Substrates (triggers, route_profile, score_trim, abstain).
   std::string assets_dir;
@@ -722,6 +738,16 @@ struct Dory2MmServerConfig {
   nano_mm::SandwichAskMode dory_json_preface{nano_mm::SandwichAskMode::Off};  // Track D focus header
 };
 
+template <typename E>
+concept HasBiweaveMultimodal = requires(E& e, const E& ce) {
+  { ce.has_vision() } -> std::convertible_to<bool>;
+  { ce.has_audio() } -> std::convertible_to<bool>;
+  { ce.has_ast_tagger() } -> std::convertible_to<bool>;
+  { ce.vision_host_weights_bytes() } -> std::convertible_to<size_t>;
+  { ce.audio_host_weights_bytes() } -> std::convertible_to<size_t>;
+  { ce.modality_bank() } -> std::convertible_to<const kps::keel::biweave::BiweaveModalityBank&>;
+};
+
 template <typename Engine = kps::keel::dory2::Dory2CpuEngine>
   requires Dory2EngineConcept<Engine>
 class Dory2MmServer {
@@ -743,7 +769,59 @@ class Dory2MmServer {
 
     if (!init_auth_and_seed_check(err)) return false;
 
+    if (!cfg_.media_root.empty()) {
+      std::error_code ec;
+      const auto canon = std::filesystem::canonical(cfg_.media_root, ec);
+      if (ec || !std::filesystem::is_directory(canon)) {
+        err = "--media-root is not an accessible directory: " + cfg_.media_root;
+        return false;
+      }
+      cfg_.media_root = canon.string();
+    }
+
     if (!engine_.load(cfg_.eng, err)) return false;
+
+    const bool want_biweave_mm =
+        !cfg_.biweave_vision_trunk_path.empty() || !cfg_.biweave_audio_trunk_path.empty() ||
+        !cfg_.ast_model_dir.empty();
+    if (want_biweave_mm) {
+      if constexpr (HasBiweaveMultimodal<Engine>) {
+        if (!cfg_.biweave_vision_trunk_path.empty()) {
+          if (!engine_.load_biweave_vision_model(
+                  cfg_.biweave_vision_trunk_path, cfg_.biweave_vision_proj_path,
+                  cfg_.vision_max_tokens, err)) {
+            engine_.shutdown();
+            return false;
+          }
+        }
+        if (!cfg_.biweave_audio_trunk_path.empty()) {
+          if (!engine_.load_biweave_audio_model(
+                  cfg_.biweave_audio_trunk_path, cfg_.biweave_audio_proj_path, err)) {
+            engine_.shutdown();
+            return false;
+          }
+        }
+        if (!cfg_.ast_model_dir.empty()) {
+          if (!engine_.load_ast_audio_tagger(cfg_.ast_model_dir, err)) {
+            engine_.shutdown();
+            return false;
+          }
+        }
+      } else {
+        engine_.shutdown();
+        err = "Biweave multimodal flags require a GPU backend (metal/cuda/aql/ze)";
+        return false;
+      }
+    }
+
+    if (!cfg_.biweave_tts_url.empty()) {
+      if (!tts_client_.configure(
+              cfg_.biweave_tts_url, cfg_.biweave_tts_backend,
+              static_cast<uint32_t>(cfg_.biweave_tts_timeout_ms), err)) {
+        engine_.shutdown();
+        return false;
+      }
+    }
 
     // Auto-calibrate DeterministicBridge target RMS to Dory 2.0's measured embed_tokens RMS
     // (~0.0195) unless --mm-projector (CheckpointWeights) or explicit --mm-embed-rms was set.
@@ -891,6 +969,29 @@ class Dory2MmServer {
                state, ask, options, media_markers, format, shots, sandwich_ask)
         .full.text;
   }
+  [[nodiscard]] bool biweave_vision_ready() const noexcept {
+    if constexpr (HasBiweaveMultimodal<Engine>) return engine_.has_vision();
+    else return false;
+  }
+  [[nodiscard]] bool biweave_audio_ready() const noexcept {
+    if constexpr (HasBiweaveMultimodal<Engine>) return engine_.has_audio();
+    else return false;
+  }
+  [[nodiscard]] bool biweave_ast_ready() const noexcept {
+    if constexpr (HasBiweaveMultimodal<Engine>) return engine_.has_ast_tagger();
+    else return false;
+  }
+  [[nodiscard]] bool biweave_tts_ready() const noexcept {
+    return tts_client_.is_configured();
+  }
+  [[nodiscard]] size_t biweave_vision_host_weights_bytes() const noexcept {
+    if constexpr (HasBiweaveMultimodal<Engine>) return engine_.vision_host_weights_bytes();
+    else return 0u;
+  }
+  [[nodiscard]] size_t biweave_audio_host_weights_bytes() const noexcept {
+    if constexpr (HasBiweaveMultimodal<Engine>) return engine_.audio_host_weights_bytes();
+    else return 0u;
+  }
   [[nodiscard]] uint64_t slot_epoch(int32_t slot) const {
     return prefix_cache_.slot_epoch(static_cast<uint32_t>(slot));
   }
@@ -917,6 +1018,9 @@ class Dory2MmServer {
     edge.set_dory_request_handler([this](HttpRequest&& req) {
       return handle_dory_request(std::move(req));
     });
+    edge.set_audio_speech_handler([this](HttpRequest&& req) {
+      return handle_audio_speech(std::move(req));
+    });
     edge.set_health_handler([this]() { return health_json(/*include_commit=*/false); });
     edge.set_props_handler([this]() { return props_json(); });
     edge.set_slots_handler([this]() { return slots_json(); });
@@ -936,9 +1040,13 @@ class Dory2MmServer {
     const size_t tracked_bytes = engine_.tracked_vram_bytes();
     const uint64_t tracked_mib = static_cast<uint64_t>(tracked_bytes / (1024ull * 1024ull));
     const uint64_t rss = nano_mm::query_process_rss_bytes();
-    const bool vis = encoder_.vision_ready();
-    const bool aud = encoder_.audio_ready();
-    const bool ae = encoder_.audio_event_ready();
+    const bool bw_vis = biweave_vision_ready();
+    const bool bw_aud = biweave_audio_ready();
+    const bool bw_ast = biweave_ast_ready();
+    const bool bw_tts = biweave_tts_ready();
+    const bool vis = encoder_.vision_ready() || bw_vis;
+    const bool aud = encoder_.audio_ready() || bw_aud;
+    const bool ae = encoder_.audio_event_ready() || bw_ast;
     const bool vid = vis && encoder_.ingest_tools().has_ffmpeg();
     const bool pdf = vis && (encoder_.ingest_tools().has_pdftoppm() ||
                              encoder_.ingest_tools().has_mutool());
@@ -962,6 +1070,15 @@ class Dory2MmServer {
     out += ",\"vision_ready\":" + std::string(vis ? "true" : "false");
     out += ",\"audio_ready\":" + std::string(aud ? "true" : "false");
     out += ",\"audio_event_ready\":" + std::string(ae ? "true" : "false");
+    out += ",\"biweave_vision_ready\":" + std::string(bw_vis ? "true" : "false");
+    out += ",\"biweave_audio_ready\":" + std::string(bw_aud ? "true" : "false");
+    out += ",\"ast_audio_tagger_ready\":" + std::string(bw_ast ? "true" : "false");
+    out += ",\"biweave_tts_ready\":" + std::string(bw_tts ? "true" : "false");
+    out += ",\"biweave_tts_backend\":" +
+           nano_mm::json_quote(
+               kps::keel::biweave_tts::biweave_tts_backend_name(cfg_.biweave_tts_backend));
+    out += ",\"vision_host_weights_bytes\":" + std::to_string(biweave_vision_host_weights_bytes());
+    out += ",\"audio_host_weights_bytes\":" + std::to_string(biweave_audio_host_weights_bytes());
     out += ",\"supports_causal_rewind\":" +
            std::string(Engine::kSupportsCausalRewind ? "true" : "false");
     out += ",\"supports_loop_telemetry\":" +
@@ -1154,6 +1271,26 @@ class Dory2MmServer {
       return {200, "{\"tokens\":" + detail::fmt_u64_array(ids) + "}", "application/json"};
     }
     return {404, error_json("unknown utility route", "unknown_route"), "application/json"};
+  }
+
+  HttpRouteResponse handle_audio_speech(HttpRequest&& req) {
+    if (!tts_client_.is_configured()) {
+      return {503,
+              "{\"error\":{\"message\":\"Biweave TTS sidecar is not configured (--biweave-tts-url)\"}}",
+              "application/json"};
+    }
+    kps::keel::biweave_tts::BiweaveSpeechRequest sreq{};
+    std::string serr;
+    if (!kps::keel::biweave_tts::parse_and_validate_speech_request(req.body_view(), sreq, serr)) {
+      return {400, "{\"error\":{\"message\":" + nano_mm::json_quote(serr) + "}}", "application/json"};
+    }
+    std::vector<uint8_t> audio_bytes;
+    std::string ctype;
+    if (!tts_client_.synthesize(sreq, audio_bytes, ctype, serr)) {
+      return {502, "{\"error\":{\"message\":" + nano_mm::json_quote(serr) + "}}", "application/json"};
+    }
+    std::string bin_body(reinterpret_cast<const char*>(audio_bytes.data()), audio_bytes.size());
+    return {200, std::move(bin_body), std::move(ctype)};
   }
 
   HttpRouteResponse handle_dory_request(HttpRequest&& req) {
@@ -1814,7 +1951,8 @@ class Dory2MmServer {
       bcfg.default_loops = cfg_.eng.default_loops;
       bcfg.batch_wait_us = cfg_.batch_wait_us;
       bcfg.prefix_cache.num_slots = cfg_.eng.num_slots;
-      bcfg.prefix_cache.enabled = cfg_.prefix_cache_enabled;
+      bcfg.prefix_cache.min_prefix_tokens = cfg_.prefix_cache_min_tokens;
+      bcfg.prefix_cache.enabled = cfg_.prefix_cache_enabled && (cfg_.prefix_cache_min_tokens > 0u);
       bcfg.prefix_cache.max_snapshots = cfg_.prefix_cache_snapshots;
       bcfg.prefix_cache.max_recent_prompt_tokens =
           static_cast<size_t>(std::max<int32_t>(4096, cfg_.eng.max_ctx));
@@ -3845,7 +3983,9 @@ class Dory2MmServer {
       kps::keel::dory2::MultimodalSequence& out_seq,
       std::vector<kps::keel::dory2::MediaInsertionItem>& out_items,
       int& http_status,
-      std::string& err) {
+      std::string& err,
+      std::string_view raw_body = {},
+      std::string_view scope_ns = {}) {
     (void)is_chat;
     uint32_t default_soft = 0u;
     if (!parse_soft_token_override(root, default_soft, http_status, err)) return false;
@@ -3855,6 +3995,148 @@ class Dory2MmServer {
     const auto* msgs_v = root.get("messages");
     const auto prompt_sv = root.get_str("prompt");
     const bool has_msgs = (msgs_v && !msgs_v->is_null());
+
+    // Biweave v0.2.0 native Vision (Qwen4 ViT) + Hearing (Qwen3-ASR AuT) multimodal path
+    // across Catalyst-Metal, Catalyst-CUDA, Catalyst-AQL, and Catalyst-ZE backends.
+    if constexpr (HasBiweaveMultimodal<Engine>) {
+      if (has_msgs && !raw_body.empty() &&
+          (engine_.has_vision() || engine_.has_audio()) &&
+          !encoder_.vision_ready() && !encoder_.audio_ready()) {
+        const auto fields = kps::keel::native_json_wire::object(raw_body);
+        auto mit = fields.find("messages");
+        if (mit != fields.end() && !mit->second.empty()) {
+          const kps::serve::dory2::Dory2MultimodalParseOptions bw_opts{
+              engine_.has_vision(), engine_.has_audio(), cfg_.vision_max_tokens, cfg_.media_root,
+              &engine_.modality_bank()};
+          std::string bw_prompt;
+          kps::serve::dory2::Dory2MultimodalRequest bw_mm;
+          std::string bw_err;
+          const bool enable_thinking = parse_enable_thinking(root);
+          if (!kps::serve::dory2::parse_dory2_chat_messages_json(
+                  mit->second, enable_thinking, bw_opts, bw_prompt, bw_mm, bw_err)) {
+            http_status = 400;
+            err = bw_err;
+            return false;
+          }
+          if (bw_mm.has_multimodal()) {
+            kps::serve::dory2::Dory2TokenizedMultimodalPrompt tok_mm;
+            if (!kps::serve::dory2::tokenize_dory2_multimodal_prompt(
+                    tok_table_, bw_mm, tok_mm, bw_err, scope_ns)) {
+              http_status = 400;
+              err = bw_err;
+              return false;
+            }
+            std::vector<float> vis_embeds;
+            if (!bw_mm.vision_clips.empty()) {
+              double vis_ms = 0.0;
+              if (!engine_.encode_biweave_clips(bw_mm.vision_clips, vis_embeds, vis_ms, bw_err)) {
+                http_status = 500;
+                err = bw_err;
+                return false;
+              }
+            }
+            std::vector<float> aud_embeds;
+            if (!bw_mm.audio_chunks.empty()) {
+              std::vector<std::vector<float>> pcm_chunks;
+              pcm_chunks.reserve(bw_mm.audio_chunks.size());
+              for (const auto& ch : bw_mm.audio_chunks) pcm_chunks.push_back(ch.mono_f32);
+              std::vector<int32_t> chunk_toks;
+              double aud_ms = 0.0;
+              if (!engine_.encode_biweave_audio_chunks(
+                      pcm_chunks, aud_embeds, &chunk_toks, aud_ms, bw_err)) {
+                http_status = 500;
+                err = bw_err;
+                return false;
+              }
+            }
+
+            const size_t H = static_cast<size_t>(engine_.config().hidden_size);
+            std::vector<size_t> clip_bases(bw_mm.vision_clips.size(), 0u);
+            size_t total_vis = 0u;
+            for (size_t ci = 0; ci < bw_mm.vision_clips.size(); ++ci) {
+              clip_bases[ci] = total_vis;
+              total_vis += static_cast<size_t>(
+                  std::max<int32_t>(0, bw_mm.vision_clips[ci].num_merged_tokens));
+            }
+            std::vector<size_t> aud_bases(bw_mm.audio_chunks.size(), 0u);
+            size_t total_aud = 0u;
+            for (size_t ai = 0; ai < bw_mm.audio_chunks.size(); ++ai) {
+              aud_bases[ai] = total_aud;
+              total_aud += static_cast<size_t>(
+                  std::max<int32_t>(0, bw_mm.audio_chunks[ai].num_audio_tokens));
+            }
+
+            out_seq = kps::keel::dory2::MultimodalSequence{};
+            out_items.clear();
+            const size_t T = tok_mm.token_ids.size();
+            out_seq.token_ids.resize(T);
+            out_seq.masked_token_ids.resize(T);
+            out_seq.multimodal_mask.assign(T, 0u);
+            out_seq.position_ids.resize(T);
+            for (size_t t = 0; t < T; ++t) {
+              out_seq.token_ids[t] = static_cast<uint32_t>(tok_mm.token_ids[t]);
+              out_seq.masked_token_ids[t] = static_cast<uint32_t>(tok_mm.token_ids[t]);
+              out_seq.position_ids[t] = static_cast<int32_t>(t);
+            }
+
+            size_t span_cursor = 0u;
+            for (const auto& seg : bw_mm.segments) {
+              if (seg.kind != kps::serve::dory2::Dory2PromptSegmentKind::VisionTokens &&
+                  seg.kind != kps::serve::dory2::Dory2PromptSegmentKind::AudioTokens) {
+                continue;
+              }
+              if (span_cursor >= tok_mm.media_spans.size()) {
+                http_status = 500;
+                err = "biweave span count mismatch";
+                return false;
+              }
+              const auto& dig = tok_mm.media_spans[span_cursor++];
+              const bool is_vis =
+                  (seg.kind == kps::serve::dory2::Dory2PromptSegmentKind::VisionTokens);
+              const size_t src_base = is_vis
+                                          ? (clip_bases[seg.media_index] +
+                                             static_cast<size_t>(seg.token_offset))
+                                          : (aud_bases[seg.media_index] +
+                                             static_cast<size_t>(seg.token_offset));
+              const auto& src_vec = is_vis ? vis_embeds : aud_embeds;
+              const size_t n_tok = static_cast<size_t>(dig.num_tok);
+              if ((src_base + n_tok) * H > src_vec.size() ||
+                  static_cast<size_t>(dig.start_tok) + n_tok > T) {
+                http_status = 500;
+                err = "biweave embedding slice out of bounds";
+                return false;
+              }
+              kps::keel::dory2::MediaSpanRecord rec{};
+              rec.span_start = static_cast<uint32_t>(dig.start_tok);
+              rec.span_len = static_cast<uint32_t>(dig.num_tok);
+              rec.soft_start = static_cast<uint32_t>(dig.start_tok);
+              rec.soft_len = static_cast<uint32_t>(dig.num_tok);
+              rec.kind = is_vis ? kps::keel::gemma4::MediaKind::Image
+                                : kps::keel::gemma4::MediaKind::Audio;
+              rec.content_sha256 = dig.content_sha256;
+              rec.preproc_params_sha256 = dig.params_sha256;
+              out_seq.media_spans.push_back(rec);
+
+              kps::keel::dory2::MediaInsertionItem item{};
+              item.kind = rec.kind;
+              item.num_soft_tokens = static_cast<uint32_t>(dig.num_tok);
+              item.content_sha256 = dig.content_sha256;
+              item.preproc_params_sha256 = dig.params_sha256;
+              item.embeddings.assign(
+                  src_vec.begin() + static_cast<std::ptrdiff_t>(src_base * H),
+                  src_vec.begin() + static_cast<std::ptrdiff_t>((src_base + n_tok) * H));
+              out_items.push_back(std::move(item));
+
+              for (size_t k = 0; k < n_tok; ++k) {
+                out_seq.masked_token_ids[static_cast<size_t>(dig.start_tok) + k] = 0u;
+                out_seq.multimodal_mask[static_cast<size_t>(dig.start_tok) + k] = 1u;
+              }
+            }
+            return true;
+          }
+        }
+      }
+    }
 
     IngestedMediaState media;
     size_t remaining_bytes =
@@ -4082,7 +4364,7 @@ class Dory2MmServer {
     std::string prep_err;
     if (!parse_sequence_request_common(
             root, /*is_chat=*/false, /*allow_raw_tokens=*/true, keeps,
-            seq, items, prep_st, prep_err)) {
+            seq, items, prep_st, prep_err, http_req.body_view(), scope_ns)) {
       return error_result(prep_st, prep_err, "invalid_request_error");
     }
 
@@ -4254,7 +4536,7 @@ class Dory2MmServer {
     std::string prep_err;
     if (!parse_sequence_request_common(
             root, is_chat, /*allow_raw_tokens=*/true, keeps,
-            seq, items, prep_st, prep_err)) {
+            seq, items, prep_st, prep_err, http_req.body_view(), scope_ns)) {
       return error_result(prep_st, prep_err, "invalid_request_error");
     }
 
@@ -7385,6 +7667,7 @@ class Dory2MmServer {
   std::atomic<uint64_t> support_cache_misses_{0u};
 
   Engine engine_;
+  kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client_{};
   std::unique_ptr<ScoreBatcherT> score_batcher_;
   kps::keel::dory2::Dory2MmEncoder encoder_;
   kps::keel::dory2::Dory2MmPrefixCache prefix_cache_;

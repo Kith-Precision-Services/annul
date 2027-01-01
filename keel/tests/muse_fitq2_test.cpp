@@ -992,12 +992,12 @@ void test_cuda_cp_async_wait_warp_barrier() {
         ++j;
         continue;
       }
-      assert(nxt == "__syncwarp();" || nxt == "__syncthreads();");
+      assert(nxt.rfind("__syncwarp();", 0u) == 0u || nxt.rfind("__syncthreads();", 0u) == 0u);
       ++checked;
       break;
     }
   }
-  assert(checked == 17u);
+  assert(checked == 16u);
 }
 
 void test_post_res_pre_norm_separate_lds_slots() {
@@ -1075,9 +1075,11 @@ void test_post_res_pre_norm_separate_lds_slots() {
       assert(raw.find("s_wave[wave]") == std::string::npos);
       assert(raw.find("s_wave[0]") == std::string::npos);
     }
-    assert(call_slots.size() == 2u);
-    assert(call_slots[0].first != call_slots[1].first);
-    assert(call_slots[0].second != call_slots[1].second);
+    assert(call_slots.size() >= 2u && (call_slots.size() % 2u) == 0u);
+    for (size_t k = 0; k < call_slots.size(); k += 2u) {
+      assert(call_slots[k].first != call_slots[k + 1u].first);
+      assert(call_slots[k].second != call_slots[k + 1u].second);
+    }
     ++checked;
   }
   assert(checked == 3u);

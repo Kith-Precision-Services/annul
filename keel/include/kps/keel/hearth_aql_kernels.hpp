@@ -230,6 +230,28 @@ __global__ void __launch_bounds__(128) k_hearth_embed_q8_0(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Biweave Multimodal Vision Row Scatter: h_out[vis_rows[i], 0..D-1] = vis_embeds[i, 0..D-1]
+// Grid: (vn, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_hearth_scatter_rows_f32(
+    const float* __restrict__ vis_embeds,
+    const int32_t* __restrict__ vis_rows,
+    float* __restrict__ h_out,
+    int32_t vn,
+    int32_t D,
+    int32_t M) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  if (i >= vn) return;
+  const int32_t row = vis_rows[i];
+  if (row < 0 || row >= M) return;
+  const float* src = vis_embeds + static_cast<size_t>(i) * static_cast<size_t>(D);
+  float* dst = h_out + static_cast<size_t>(row) * static_cast<size_t>(D);
+  for (int32_t col = static_cast<int32_t>(threadIdx.x); col < D; col += 256) {
+    dst[col] = src[col];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Fused RMSNorm -> F32 + optional BF16 + optional FP16 + optional Q8_1 + optional FP16-paired.
 // Grid: (M, 1, 1), Block: 256 (8 Wave32s, each wave owns full 32-elem blocks).
 // ---------------------------------------------------------------------------

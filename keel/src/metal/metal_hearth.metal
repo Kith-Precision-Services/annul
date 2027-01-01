@@ -181,6 +181,34 @@ kernel void k_hearth_embed_q8_0(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Biweave Multimodal Vision Row Scatter: h_out[vis_rows[i], 0..D-1] = vis_embeds[i, 0..D-1]
+// Grid: (vn, 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+struct HearthScatterRowsArgs {
+  device const float* vis_embeds;
+  device const int*   vis_rows;
+  device float*       h_out;
+  int                 vn;
+  int                 D;
+  int                 M;
+};
+
+kernel void k_hearth_scatter_rows_f32(
+    constant HearthScatterRowsArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const int i = int(tgid.x);
+  if (i >= a.vn) return;
+  const int row = a.vis_rows[i];
+  if (row < 0 || row >= a.M) return;
+  device const float* src = a.vis_embeds + ulong(i) * ulong(a.D);
+  device float* dst = a.h_out + ulong(row) * ulong(a.D);
+  for (int col = int(tid); col < a.D; col += 256) {
+    dst[col] = src[col];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Fused RMSNorm -> F32 + optional BF16 + optional FP16 + optional Q8_1 + optional FP16-paired.
 // Grid: (M, 1, 1), Block: 256.
 // ---------------------------------------------------------------------------

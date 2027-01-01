@@ -88,6 +88,11 @@ struct CliOptions {
   std::string model_dir;
   std::string assistant_dir;
   std::string vision_model_path;
+  std::string biweave_vision_trunk_path;
+  std::string biweave_vision_proj_path;
+  std::string biweave_audio_trunk_path;
+  std::string biweave_audio_proj_path;
+  std::string media_root;
   int32_t vision_max_tokens{1024};
   bool vision_offload_host{false};
   std::string solospec_adapter_path;
@@ -242,6 +247,11 @@ void print_usage(const char* argv0) {
       << "  --model <dir>          Directory with config.json, tokenizer.json, and Safetensors\n"
       << "  --assistant <dir>      Optional DFlash-2 assistant directory for speculative decoding\n"
       << "  --vision-model <path>  Optional Muse Glimmer 1.5 BF16 vision safetensors (or model dir)\n"
+      << "  --biweave-vision-trunk <p> Optional Biweave Qwen4-35B-A3B shared ViT trunk safetensors\n"
+      << "  --biweave-vision-proj <p>  Optional Biweave Muse vision_proj safetensors\n"
+      << "  --biweave-audio-trunk <p>  Optional Biweave Qwen3-ASR-1.7B shared AuT audio trunk safetensors\n"
+      << "  --biweave-audio-proj <p>   Optional Biweave Muse audio_proj safetensors\n"
+      << "  --media-root <dir>         Optional root dir permitting local audio/video file ingest (O_NOFOLLOW jailed)\n"
       << "  --vision-max-tokens <N> Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --vision-offload <gpu|host> Vision weight placement: gpu (VRAM, default) or host (0 MiB idle VRAM, layer-streamed)\n"
       << "  --solospec-adapter <p> Path to SoloSpec LoRA adapter dir or GGUF sidecar ('off' clears)\n"
@@ -588,6 +598,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.assistant_fitq2_gguf_path = std::string(need_val(arg));
     } else if (arg == "--vision-model") {
       opts.vision_model_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-vision-trunk") {
+      opts.biweave_vision_trunk_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-vision-proj") {
+      opts.biweave_vision_proj_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-audio-trunk") {
+      opts.biweave_audio_trunk_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-audio-proj") {
+      opts.biweave_audio_proj_path = std::string(need_val(arg));
+    } else if (arg == "--media-root") {
+      opts.media_root = std::string(need_val(arg));
     } else if (arg == "--vision-max-tokens") {
       int64_t n = 0;
       if (!parse_i64(need_val(arg), n) || n < 64 || n > 4096) {
@@ -1947,7 +1967,13 @@ struct ParsedChatRequest {
   MuseToolSchemas tool_schemas;
   std::vector<std::string> stop_seqs;
   std::vector<kps::keel::muse_vision::PreprocessedMuseImage> images;
+  std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip> biweave_clips;
+  std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord> biweave_audio_chunks;
+  std::vector<kps::serve::MuseMediaOrderItem> media_order;
   uint64_t vision_sig = 0u;
+  [[nodiscard]] bool has_images() const noexcept { return !images.empty() || !biweave_clips.empty(); }
+  [[nodiscard]] bool has_audio() const noexcept { return !biweave_audio_chunks.empty(); }
+  [[nodiscard]] bool has_multimodal() const noexcept { return has_images() || has_audio(); }
   std::string scope_key;     // whose call it is; what is kept of it meets only calls of the same owner. Empty: the shared one
   bool cache_prompt = true;  // false: nothing kept is read for it, and nothing of it is kept
   int32_t cache_ttl_s = 0;   // how long what is kept of it may stay idle; 0: as long as the serve allows
@@ -3793,12 +3819,14 @@ std::string extract_message_content(std::string_view val) {
   return {};
 }
 
-// Appends user message parts into `conv`, decoding inline base64 data-URI images into `req.images`
-// and emitting exact <|image_start|> + N * <|patch|> + <|image_end|> template tokens.
+// Appends user message parts into `conv`, decoding inline base64 data-URI images,
+// OpenAI `input_audio` payloads, and synced video+audio clips into `req` while keeping
+// all untrusted user text inside `.content(...)` spans.
 void append_user_content_with_images(
     std::string_view val,
     const CliOptions& opts,
     bool allow_images,
+    bool allow_audio,
     kps::serve::RenderedPrompt& conv,
     ParsedChatRequest& req) {
   if (val == "null" || val.empty()) return;
@@ -3807,6 +3835,7 @@ void append_user_content_with_images(
     return;
   }
   if (val.front() != '[') return;
+  const bool use_biweave = !opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty();
   bool need_nl = false;
   for (auto part_v : kps::serve::native_json_wire::array(val)) {
     auto pobj = kps::serve::native_json_wire::object(part_v);
@@ -3817,7 +3846,21 @@ void append_user_content_with_images(
     if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
       kps::serve::muse_frame_detail::append_muse_image_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
-          allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig);
+          allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig,
+          use_biweave ? &req.biweave_clips : nullptr, &req.media_order);
+      need_nl = false;
+    } else if (ptype == "input_audio" || ptype == "audio" || ptype == "audio_url") {
+      kps::serve::muse_frame_detail::append_muse_audio_part(
+          kps::serve::muse_frame_detail::fields_of(part_v),
+          allow_audio, conv, &req.biweave_audio_chunks, &req.vision_sig,
+          &req.media_order, opts.media_root);
+      need_nl = false;
+    } else if (ptype == "video_url" || ptype == "input_video" || ptype == "video") {
+      kps::serve::muse_frame_detail::append_muse_video_part(
+          kps::serve::muse_frame_detail::fields_of(part_v),
+          allow_images, allow_audio, opts.vision_max_tokens, conv, &req.vision_sig,
+          use_biweave ? &req.biweave_clips : nullptr, &req.biweave_audio_chunks,
+          &req.media_order, opts.media_root);
       need_nl = false;
     } else if (auto tit = pobj.find("text"); tit != pobj.end() && tit->second != "null") {
       if (need_nl) conv.content("\n");
@@ -3830,7 +3873,8 @@ void append_user_content_with_images(
 ParsedChatRequest parse_openai_chat_request(
     const std::string& json_body,
     const CliOptions& opts,
-    bool allow_images = false) {
+    bool allow_images = false,
+    bool allow_audio = false) {
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
   req.frame = opts.frame;
@@ -4096,9 +4140,15 @@ ParsedChatRequest parse_openai_chat_request(
     frame.someone_wakes = someone_wakes;
     frame.named_tool = req.tool_choice == ToolChoiceMode::Named ? std::string_view(req.forced_tool_name) : std::string_view{};
     frame.allow_images = allow_images;
+    frame.allow_audio = allow_audio;
     frame.vision_max_tokens = opts.vision_max_tokens;
     frame.images = &req.images;
+    frame.biweave_clips = (!opts.biweave_vision_trunk_path.empty() && !opts.biweave_vision_proj_path.empty())
+        ? &req.biweave_clips : nullptr;
+    frame.biweave_audio_chunks = &req.biweave_audio_chunks;
+    frame.media_order = &req.media_order;
     frame.vision_sig = &req.vision_sig;
+    frame.allowed_media_root = opts.media_root;
     req.page = kps::serve::render_muse_page(frame);
     return req;
   }
@@ -4115,7 +4165,7 @@ ParsedChatRequest parse_openai_chat_request(
     } else if (role == "user") {
       conv.tmpl("<|start|>user<|message|>");
       if (auto cit = mobj.find("content"); cit != mobj.end()) {
-        append_user_content_with_images(cit->second, opts, allow_images, conv, req);
+        append_user_content_with_images(cit->second, opts, allow_images, allow_audio, conv, req);
       }
       conv.tmpl("<|eot|>");
     } else if (role == "assistant") {
@@ -4213,7 +4263,7 @@ std::vector<MuseDayPage> muse_day_pages(const kps::keel::TokenizerTable& tok, co
     out.push_back(std::move(page));
   };
   write(today);
-  if (req.page.dated && req.page.answered && req.images.empty()) {
+  if (req.page.dated && req.page.answered && !req.has_multimodal()) {
     for (const int32_t day : earlier) write(day);
   }
   return out;
@@ -5154,6 +5204,10 @@ class MuseScheduler {
         << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
         << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
+        << ",\"biweave_vision_ready\":" << (engine_.has_biweave_vision() ? "true" : "false")
+        << ",\"biweave_audio_ready\":" << (engine_.has_biweave_audio() ? "true" : "false")
+        << ",\"audio_enabled\":" << (engine_.has_audio() ? "true" : "false")
+        << ",\"audio_host_weights_bytes\":" << engine_.audio_host_weights_bytes()
         << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
         << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
         << ",\"dflash_swa_ring_cap\":" << engine_.dflash_swa_ring_cap()
@@ -5229,6 +5283,10 @@ class MuseScheduler {
          << ",\"vision_weights_bytes\":" << engine_.vision_weights_bytes()
          << ",\"vision_host_weights_bytes\":" << engine_.vision_host_weights_bytes()
          << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
+         << ",\"biweave_vision_ready\":" << (engine_.has_biweave_vision() ? "true" : "false")
+         << ",\"biweave_audio_ready\":" << (engine_.has_biweave_audio() ? "true" : "false")
+         << ",\"audio_enabled\":" << (engine_.has_audio() ? "true" : "false")
+         << ",\"audio_host_weights_bytes\":" << engine_.audio_host_weights_bytes()
          << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
          << ",\"dflash_swa_window\":" << engine_.dflash_swa_window()
          << ",\"dflash_swa_ring_cap\":" << engine_.dflash_swa_ring_cap()
@@ -5346,7 +5404,7 @@ class MuseScheduler {
   // The day is set when a page opens and stays for that page: a conversation that goes on after midnight finds its own
   // warm page by the day it was opened on. Any other page opens today. A page gone meanwhile costs one cold read.
   int32_t pick_page(MuseJob& job) const {
-    const bool has_vision = !job.req.images.empty();
+    const bool has_vision = job.req.has_multimodal();
     if (job.days.empty()) return pick_idle_slot(job.as_call(), job.first_message_end, has_vision);
     int32_t sid = pick_idle_slot(job.as_call(job.days.front().toks), job.days.front().opening_end, has_vision);
     const MuseDayPage* page = &job.days.front();
@@ -5791,7 +5849,7 @@ class MuseScheduler {
   // Estimates remaining prefill tokens for SJF warm/short prioritization without mutating slot state.
   int32_t estimate_pending_remaining(const MuseJob& job) const noexcept {
     const int32_t plen = static_cast<int32_t>(job.ptoks.size());
-    if (!job.req.images.empty()) return plen;
+    if (job.req.has_multimodal()) return plen;
     int32_t best_shared = 0;
     if (job.days.empty()) {
       best_shared = engine_.standby_prefix_len(job.as_call());
@@ -5919,7 +5977,7 @@ class MuseScheduler {
     {
       std::lock_guard<std::mutex> lk(q_mu_);
       for (const auto& job : pending_) {
-        if (!job || !job->req.images.empty()) continue;
+        if (!job || job->req.has_multimodal()) continue;
         if (job->page_freshened == std::chrono::steady_clock::time_point{}) {
           job->page_freshened = now;
           back.push_back(job);
@@ -5965,7 +6023,7 @@ class MuseScheduler {
             }
           }
         }
-        if (ring_rests && pending_[pick_idx] && !pending_[pick_idx]->req.images.empty()) {
+        if (ring_rests && pending_[pick_idx] && pending_[pick_idx]->req.has_multimodal()) {
           ring_must_empty_ = true;
           break;
         }
@@ -5991,7 +6049,7 @@ class MuseScheduler {
       const int32_t projected_active = active_job_count() + 1;
       const bool may_draft_now = may_draft_at_admission(*job, projected_active);
       const size_t pool_limit = engine_.kv_pool_limit_bytes();
-      const bool has_vision_req = !job->req.images.empty();
+      const bool has_vision_req = job->req.has_multimodal();
       if (pool_limit > 0u) {
         const int32_t reuse = has_vision_req ? 0 : engine_.reusable_prefix_len(sid, job->as_call(), may_draft_now);
         const int32_t required = static_cast<int32_t>(job->ptoks.size()) + (job->req.max_tokens > 1 ? 1 : 0);
@@ -6041,31 +6099,114 @@ class MuseScheduler {
       std::string gerr;
       if (has_vision_req) {
         did_gpu_work = true;
-        if (!engine_.has_vision()) {
+        if (job->req.has_images() && !engine_.has_vision()) {
           fail_slot_job(sid, 400, "vision model is not loaded on this server", /*untouched=*/true);
+          maybe_refresh_snapshots(q_left, /*force=*/true);
+          continue;
+        }
+        if (job->req.has_audio() && !engine_.has_audio()) {
+          fail_slot_job(sid, 400, "audio model is not loaded on this server", /*untouched=*/true);
           maybe_refresh_snapshots(q_left, /*force=*/true);
           continue;
         }
         kps::keel::MuseGlimmerEngine::ScopedExactLmHead exact_guard(engine_, job_needs_exact_lm_head(*job));
         int32_t first_tok = 0;
         std::vector<float> logits;
-        std::vector<float> vis_embeds;
+        std::vector<float> muse_vis_embeds;
+        std::vector<float> bw_vis_embeds;
+        std::vector<float> bw_aud_embeds;
+        std::vector<int32_t> aud_chunk_toks;
         double vis_ms = 0.0;
-        bool ok = engine_.encode_vision_images(job->req.images, vis_embeds, vis_ms, gerr);
+        double aud_ms = 0.0;
+        bool ok = true;
+        if (!job->req.biweave_clips.empty()) {
+          ok = engine_.encode_biweave_clips(job->req.biweave_clips, bw_vis_embeds, vis_ms, gerr);
+        } else if (!job->req.images.empty()) {
+          ok = engine_.encode_vision_images(job->req.images, muse_vis_embeds, vis_ms, gerr);
+        }
+        if (ok && !job->req.biweave_audio_chunks.empty()) {
+          std::vector<std::vector<float>> pcm_chunks;
+          pcm_chunks.reserve(job->req.biweave_audio_chunks.size());
+          for (const auto& ch : job->req.biweave_audio_chunks) pcm_chunks.push_back(ch.mono_f32);
+          ok = engine_.encode_biweave_audio_chunks(pcm_chunks, bw_aud_embeds, &aud_chunk_toks, aud_ms, gerr);
+        }
+
+        std::vector<float> mm_embeds;
+        if (ok) {
+          const size_t D = static_cast<size_t>(engine_.arch().dim);
+          if (!job->req.media_order.empty()) {
+            std::vector<size_t> img_offs(job->req.images.size(), 0u);
+            for (size_t i = 1; i < job->req.images.size(); ++i) {
+              img_offs[i] = img_offs[i - 1] + static_cast<size_t>(job->req.images[i - 1].num_merged_tokens);
+            }
+            std::vector<size_t> clip_offs(job->req.biweave_clips.size(), 0u);
+            for (size_t i = 1; i < job->req.biweave_clips.size(); ++i) {
+              clip_offs[i] = clip_offs[i - 1] + static_cast<size_t>(job->req.biweave_clips[i - 1].num_merged_tokens);
+            }
+            std::vector<size_t> aud_offs(aud_chunk_toks.size(), 0u);
+            for (size_t i = 1; i < aud_chunk_toks.size(); ++i) {
+              aud_offs[i] = aud_offs[i - 1] + static_cast<size_t>(aud_chunk_toks[i - 1]);
+            }
+            mm_embeds.reserve(muse_vis_embeds.size() + bw_vis_embeds.size() + bw_aud_embeds.size());
+            for (const auto& item : job->req.media_order) {
+              const std::vector<float>* src_vec = nullptr;
+              size_t base_tok = 0u;
+              if (item.kind == kps::serve::MuseMediaKind::MuseImage && item.index < img_offs.size()) {
+                src_vec = &muse_vis_embeds;
+                base_tok = img_offs[item.index] + static_cast<size_t>(item.token_offset);
+              } else if (item.kind == kps::serve::MuseMediaKind::BiweaveVisionClip && item.index < clip_offs.size()) {
+                src_vec = &bw_vis_embeds;
+                base_tok = clip_offs[item.index] + static_cast<size_t>(item.token_offset);
+              } else if (item.kind == kps::serve::MuseMediaKind::BiweaveAudioChunk && item.index < aud_offs.size()) {
+                src_vec = &bw_aud_embeds;
+                base_tok = aud_offs[item.index] + static_cast<size_t>(item.token_offset);
+              }
+              const size_t n_floats = static_cast<size_t>(item.num_tokens) * D;
+              if (src_vec == nullptr || (base_tok * D + n_floats) > src_vec->size()) {
+                ok = false;
+                gerr = "multimodal timeline assembly out of range";
+                break;
+              }
+              const float* p = src_vec->data() + base_tok * D;
+              mm_embeds.insert(mm_embeds.end(), p, p + n_floats);
+            }
+          } else if (!bw_vis_embeds.empty()) {
+            mm_embeds = std::move(bw_vis_embeds);
+          } else if (!muse_vis_embeds.empty()) {
+            mm_embeds = std::move(muse_vis_embeds);
+          } else {
+            mm_embeds = std::move(bw_aud_embeds);
+          }
+        }
         const bool encoded = ok;  // until then the lane has not been touched
         if (ok) {
-          size_t total_vis_toks = 0;
-          for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
-          std::cerr << "[annul_muse] vision encoded " << job->req.images.size()
-                    << " image(s) (" << total_vis_toks << " tok) in " << vis_ms << " ms\n";
+          if (job->req.has_images()) {
+            size_t total_vis_toks = 0;
+            size_t n_vis_items = 0;
+            if (!job->req.biweave_clips.empty()) {
+              n_vis_items = job->req.biweave_clips.size();
+              for (const auto& cl : job->req.biweave_clips) total_vis_toks += static_cast<size_t>(cl.num_merged_tokens);
+            } else {
+              n_vis_items = job->req.images.size();
+              for (const auto& im : job->req.images) total_vis_toks += static_cast<size_t>(im.num_merged_tokens);
+            }
+            std::cerr << "[annul_muse] vision encoded " << n_vis_items
+                      << " item(s) (" << total_vis_toks << " tok) in " << vis_ms << " ms\n";
+          }
+          if (job->req.has_audio()) {
+            size_t total_aud_toks = 0;
+            for (int32_t nt : aud_chunk_toks) total_aud_toks += static_cast<size_t>(nt);
+            std::cerr << "[annul_muse] audio encoded " << job->req.biweave_audio_chunks.size()
+                      << " chunk(s) (" << total_aud_toks << " tok) in " << aud_ms << " ms\n";
+          }
           job->cached_toks = 0;
           ok = engine_.prefill_slot_multimodal(
-              sid, job->ptoks, vis_embeds, job->req.vision_sig,
+              sid, job->ptoks, mm_embeds, job->req.vision_sig,
               first_tok, job->need_logits ? &logits : nullptr, gerr);
           while (!ok && is_oom_error(gerr) && !job->is_cancelled() && engine_.evict_lru_slot(sid)) {
             gerr.clear();
             ok = engine_.prefill_slot_multimodal(
-                sid, job->ptoks, vis_embeds, job->req.vision_sig,
+                sid, job->ptoks, mm_embeds, job->req.vision_sig,
                 first_tok, job->need_logits ? &logits : nullptr, gerr);
           }
         }
@@ -11159,6 +11300,21 @@ int run_self_test() {
       std::cerr << "[annul_muse] self-test failed: invalid --vision-offload must be rejected\n";
       return 1;
     }
+    CliOptions o_bw;
+    if (!parse_args({"annul_muse_serve", "--self-test",
+                     "--biweave-vision-trunk", "/tmp/vis_trunk.safetensors",
+                     "--biweave-vision-proj", "/tmp/vis_proj.safetensors",
+                     "--biweave-audio-trunk", "/tmp/aud_trunk.safetensors",
+                     "--biweave-audio-proj", "/tmp/aud_proj.safetensors",
+                     "--media-root", "/tmp"}, o_bw, perr) ||
+        o_bw.biweave_vision_trunk_path != "/tmp/vis_trunk.safetensors" ||
+        o_bw.biweave_vision_proj_path != "/tmp/vis_proj.safetensors" ||
+        o_bw.biweave_audio_trunk_path != "/tmp/aud_trunk.safetensors" ||
+        o_bw.biweave_audio_proj_path != "/tmp/aud_proj.safetensors" ||
+        o_bw.media_root != "/tmp") {
+      std::cerr << "[annul_muse] self-test failed: Biweave vision/audio CLI flags parse\n";
+      return 1;
+    }
 
     // Verify 3-phase layout rebasing (host slab_base_va == 0 -> transient stage_va) and stage sizing.
     kps::keel::muse_vision::VisionWeightsLayout wl{};
@@ -11425,7 +11581,21 @@ int main(int argc, char** argv) {
               << " block_size=" << engine.dflash2_config().block_size
               << " draft=" << opts.dflash_draft << ")\n";
   }
-  if (!opts.vision_model_path.empty()) {
+  if (!opts.biweave_vision_trunk_path.empty() || !opts.biweave_vision_proj_path.empty()) {
+    if (opts.biweave_vision_trunk_path.empty() || opts.biweave_vision_proj_path.empty()) {
+      std::cerr << "[annul_muse] both --biweave-vision-trunk and --biweave-vision-proj are required\n";
+      return 1;
+    }
+    if (!engine.load_biweave_vision_model(
+            opts.biweave_vision_trunk_path, opts.biweave_vision_proj_path, opts.vision_max_tokens, err)) {
+      std::cerr << "[annul_muse] load_biweave_vision_model failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Biweave Qwen4 shared vision trunk + Muse projector loaded (max_image_tokens="
+              << opts.vision_max_tokens << ", backend=" << (engine.biweave_vis_gpu_ready() ? engine.backend_name() : "cpu")
+              << ", offload=" << (engine.vision_offload_host() ? "host" : "gpu")
+              << ", biweave_vision_ready=true)\n";
+  } else if (!opts.vision_model_path.empty()) {
     if (!engine.load_vision_model(opts.vision_model_path, opts.vision_max_tokens, err)) {
       std::cerr << "[annul_muse] load_vision_model failed: " << err << "\n";
       return 1;
@@ -11439,6 +11609,20 @@ int main(int argc, char** argv) {
                 << (engine.vision_weights_bytes() >> 20)
                 << " MiB BF16, max_image_tokens=" << engine.vision_max_image_tokens() << ")\n";
     }
+  }
+  if (!opts.biweave_audio_trunk_path.empty() || !opts.biweave_audio_proj_path.empty()) {
+    if (opts.biweave_audio_trunk_path.empty() || opts.biweave_audio_proj_path.empty()) {
+      std::cerr << "[annul_muse] both --biweave-audio-trunk and --biweave-audio-proj are required\n";
+      return 1;
+    }
+    if (!engine.load_biweave_audio_model(
+            opts.biweave_audio_trunk_path, opts.biweave_audio_proj_path, err)) {
+      std::cerr << "[annul_muse] load_biweave_audio_model failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Biweave Qwen3-ASR shared audio trunk + Muse audio_proj loaded ("
+              << (engine.audio_host_weights_bytes() >> 20)
+              << " MiB host weights, biweave_audio_ready=true)\n";
   }
   if (const auto sb = engine.standby_stats(); sb.idle_s > 0) {
     std::cerr << "[annul_muse] idle pages move to host memory after " << sb.idle_s << " s\n";
@@ -11964,7 +12148,7 @@ int main(int argc, char** argv) {
       ParsedChatRequest req{};
       try {
         const std::string json_body(http_req.body_view());
-        req = parse_openai_chat_request(json_body, opts, engine.has_vision());
+        req = parse_openai_chat_request(json_body, opts, engine.has_vision(), engine.has_audio());
       } catch (const std::exception& ex) {
         res.http_status = 400;
         res.is_error = true;
@@ -11979,10 +12163,16 @@ int main(int argc, char** argv) {
         return res;
       }
 
-      if (!req.images.empty() && !engine.has_vision()) {
+      if (req.has_images() && !engine.has_vision()) {
         res.http_status = 400;
         res.is_error = true;
         res.body = "{\"error\":{\"message\":\"vision model not loaded on this server\"}}";
+        return res;
+      }
+      if (req.has_audio() && !engine.has_audio()) {
+        res.http_status = 400;
+        res.is_error = true;
+        res.body = "{\"error\":{\"message\":\"audio model not loaded on this server\"}}";
         return res;
       }
 

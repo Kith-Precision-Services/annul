@@ -1168,6 +1168,83 @@ void test_shared_prefix_tail_floor_16() {
               engine.total_prefill_tokens());
 }
 
+void test_dory2_mm_prefix_cache_traps_1_and_2() {
+  using kps::serve::dory2::Dory2MediaSpanDigest;
+
+  PrefixCacheConfig cfg{};
+  cfg.num_slots = 2;
+  cfg.min_prefix_tokens = 16;
+  cfg.max_snapshots = 4;
+  cfg.enabled = true;
+  Dory2SlotPrefixCache cache(cfg);
+
+  auto make_digest = [](int32_t start, int32_t num, uint8_t slot_id, uint8_t tag, std::string scope = {}) {
+    Dory2MediaSpanDigest d{};
+    d.start_tok = start;
+    d.num_tok = num;
+    d.modality_slot_id = slot_id;
+    d.content_sha256.fill(tag);
+    d.params_sha256.fill(static_cast<uint8_t>(tag ^ 0x5Au));
+    d.scope_id = std::move(scope);
+    return d;
+  };
+
+  // Build two prompts with IDENTICAL integer token IDs (placeholder token 11 at [20..52))
+  // representing two DIFFERENT images (imgA vs imgB), followed by different questions.
+  std::vector<int32_t> base_toks(64);
+  for (size_t i = 0; i < 20u; ++i) base_toks[i] = static_cast<int32_t>(100 + i);  // 20 text tokens
+  for (size_t i = 20u; i < 52u; ++i) base_toks[i] = 11;                           // 32 <|patch|> placeholders
+  for (size_t i = 52u; i < 64u; ++i) base_toks[i] = static_cast<int32_t>(500 + i);  // 12 question tokens
+
+  auto q2_toks = base_toks;
+  for (size_t i = 52u; i < 64u; ++i) q2_toks[i] = static_cast<int32_t>(700 + i);  // different question!
+
+  const std::vector<Dory2MediaSpanDigest> spans_img_a = {make_digest(20, 32, 0u, 0xAAu, "tenant1")};
+  const std::vector<Dory2MediaSpanDigest> spans_img_b = {make_digest(20, 32, 0u, 0xBBu, "tenant1")};
+
+  // 1. Direct LCP checks:
+  // Same image + different question -> LCP == 52 (includes full media span [20..52))!
+  assert(Dory2SlotPrefixCache::longest_common_prefix_mm(base_toks, spans_img_a, q2_toks, spans_img_a) == 52u);
+  // Swapped image with IDENTICAL token IDs -> LCP MUST clamp strictly to 20 (before media span)!
+  assert(Dory2SlotPrefixCache::longest_common_prefix_mm(base_toks, spans_img_a, base_toks, spans_img_b) == 20u);
+  // Never split inside a media span (even if token sequence diverges mid-span at token 35)!
+  auto split_toks = base_toks;
+  split_toks[35] = 999;
+  assert(Dory2SlotPrefixCache::longest_common_prefix_mm(base_toks, spans_img_a, split_toks, spans_img_a) == 20u);
+
+  // 2. Commit imgA at loops=4 on slot 0 (with a snapshot at 52).
+  auto p0 = cache.acquire_for_prompt(base_toks, true, true, /*loops=*/4, spans_img_a, "tenant1");
+  assert(p0.acquired && !p0.prefix_hit && p0.slot == 0);
+  cache.on_slot_reset(0);
+  cache.on_snapshot_saved(0, "__dory2_auto_pfx_0", 52u,
+                          std::span<const int32_t>(base_toks).subspan(0, 52u),
+                          /*loops=*/4, spans_img_a, "tenant1");
+  cache.on_slot_committed(0, base_toks, /*loops=*/4, spans_img_a, "tenant1");
+  cache.release_slot(0);
+
+  // 3. Same image + same loops=4 + different question -> PREFIX HIT at 52!
+  auto p_hit = cache.acquire_for_prompt(q2_toks, true, true, /*loops=*/4, spans_img_a, "tenant1");
+  assert(p_hit.acquired && p_hit.prefix_hit && p_hit.needs_rewind && p_hit.matched_prefix_len == 52u);
+  cache.release_slot(p_hit.slot);
+
+  // 4. Trap #2: Same image + SAME tokens + DIFFERENT loops (K=2 vs K=4) -> MUST MISS (no ELR aliasing)!
+  auto p_k2 = cache.acquire_for_prompt(q2_toks, true, true, /*loops=*/2, spans_img_a, "tenant1");
+  assert(p_k2.acquired && !p_k2.prefix_hit && p_k2.needs_reset);
+  cache.release_slot(p_k2.slot);
+
+  // 5. Trap #1: Swapped image (imgB) with IDENTICAL placeholder tokens at loops=4 -> MUST NOT hit snapshot at 52!
+  auto p_swap = cache.acquire_for_prompt(q2_toks, true, true, /*loops=*/4, spans_img_b, "tenant1");
+  assert(p_swap.acquired && !p_swap.prefix_hit && p_swap.needs_reset);
+  cache.release_slot(p_swap.slot);
+
+  // 6. Cross-tenant scope isolation: same image + loops=4 + tenant2 -> MUST MISS!
+  auto p_t2 = cache.acquire_for_prompt(q2_toks, true, true, /*loops=*/4, spans_img_a, "tenant2");
+  assert(p_t2.acquired && !p_t2.prefix_hit && p_t2.needs_reset);
+  cache.release_slot(p_t2.slot);
+
+  std::printf("[PASS] test_dory2_mm_prefix_cache_traps_1_and_2\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1183,6 +1260,7 @@ int main() {
   test_cross_scope_isolation();
   test_single_score_privacy_wipe();
   test_shared_prefix_tail_floor_16();
+  test_dory2_mm_prefix_cache_traps_1_and_2();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }

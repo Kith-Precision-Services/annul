@@ -1173,6 +1173,30 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
+  if (req.target == "/v1/audio/speech") {
+    if (req.method != "POST") {
+      reply(405, req.method + " is not allowed on /v1/audio/speech; POST is required");
+      return;
+    }
+    if (!audio_speech_) {
+      reply(404, "route \"/v1/audio/speech\" is not enabled on this Serve profile");
+      return;
+    }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
+    try {
+      const auto result = audio_speech_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "audio speech handler returned an invalid HTTP response");
+        return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (...) {
+      reply(503, "audio speech handler unavailable");
+    }
+    return;
+  }
+
   if (req.target.starts_with("/v1/dory/")) {
     if (req.method != "POST") {
       reply(405, req.method + " is not allowed on " + req.target + "; POST is required");
