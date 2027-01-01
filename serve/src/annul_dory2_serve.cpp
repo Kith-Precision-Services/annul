@@ -139,6 +139,7 @@ struct CliOptions {
   kps::serve::dory2_mm::Dory2MmServerConfig srv;
   RequestedDevice device = RequestedDevice::Auto;
   bool max_vram_explicit = false;
+  bool user_set_kv_quant = false;
   bool user_set_chunk = false;
   bool user_set_bench_prefill = false;
   bool user_set_bench_decode = false;
@@ -180,9 +181,10 @@ void print_usage(const char* argv0) {
       << "  --max-vram-mib <N>              Hard VRAM/UMA ceiling in MiB (default: backend-specific)\n"
       << "  --slots <N>                     Concurrent KV/GDP slots (default: 1)\n"
       << "  --ctx <N>                       Max context length per slot (default: 4096)\n"
-      << "  --kv-quant <fp16|blendq>        KV cache precision (blendq = K:TQ8 + V:TQ4, 2.61x smaller; default: fp16)\n"
+      << "  --kv-quant <fp16|blendq|tq8>    KV cache precision (tq8 = K:TQ8 + V:TQ8, 1.97x smaller, >43 dB SNR; blendq = K:TQ8 + V:TQ4; default: fp16)\n"
+      << "  --kv-tq8                        Shorthand for --kv-quant tq8\n"
       << "  --kv-blendq                     Shorthand for --kv-quant blendq\n"
-      << "  --elastic-kv                    Enable shared paged BlendQ KV pool (16 tok/page, supports 128k max ctx)\n"
+      << "  --elastic-kv                    Enable shared paged TQ8/BlendQ KV pool (16 tok/page, supports 128k max ctx)\n"
       << "  --kv-pool-tokens <N>            Shared elastic KV pool capacity in tokens (implies --elastic-kv)\n"
       << "  --max-request-tokens <N>        Max tokens per single request/question (e.g. 32768 on 128k slots)\n"
       << "  --slot-idle-ttl-s <N>           Reclaim idle slot KV pages after N seconds (default: 0 = off)\n"
@@ -521,21 +523,32 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       const std::string lv = kps::serve::nano_mm::ascii_lower(need());
       if (!err.empty()) return false;
       if (!kps::keel::dory2::parse_dory2_kv_quant(lv, opts.srv.eng.kv_quant)) {
-        err = "invalid --kv-quant (expected fp16|blendq)";
+        err = "invalid --kv-quant (expected fp16|blendq|tq8)";
         return false;
       }
+      opts.user_set_kv_quant = true;
+    } else if (a == "--kv-tq8") {
+      opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::TQ8;
+      opts.user_set_kv_quant = true;
     } else if (a == "--kv-blendq") {
       opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+      opts.user_set_kv_quant = true;
     } else if (a == "--elastic-kv") {
       opts.srv.eng.elastic_kv = true;
-      opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+      if (!opts.user_set_kv_quant &&
+          opts.srv.eng.kv_quant == kps::keel::dory2::Dory2KvQuant::FP16) {
+        opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+      }
     } else if (a == "--kv-pool-tokens") {
       if (!parse_i32(need(), opts.srv.eng.kv_pool_tokens) || opts.srv.eng.kv_pool_tokens < 16) {
         err = "invalid --kv-pool-tokens";
         return false;
       }
       opts.srv.eng.elastic_kv = true;
-      opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+      if (!opts.user_set_kv_quant &&
+          opts.srv.eng.kv_quant == kps::keel::dory2::Dory2KvQuant::FP16) {
+        opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+      }
     } else if (a == "--max-request-tokens") {
       if (!parse_i32(need(), opts.srv.max_request_tokens) || opts.srv.max_request_tokens < 16) {
         err = "invalid --max-request-tokens";

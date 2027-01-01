@@ -4306,7 +4306,7 @@ inline int dory2_phys_tok(int tok_pos, device const int* pt) {
   return (pt == nullptr) ? tok_pos : ((pt[tok_pos >> 4] << 4) | (tok_pos & 15));
 }
 
-// Quantize and store one 128-dim KV head (K as TQ8, V as TQ4) across 32 SIMD lanes.
+// Quantize and store one 128-dim KV head (K as TQ8, V as TQ4 or TQ8) across 32 SIMD lanes.
 inline void dory2_blendq_quant_write_kv_head(
     device const float* k_head_in,
     device const float* v_head_in,
@@ -4314,7 +4314,8 @@ inline void dory2_blendq_quant_write_kv_head(
     device uchar*       v_row_out,
     uint                kvh,
     uint                vattn,
-    uint                lane) {
+    uint                lane,
+    bool                v_is_tq8 = false) {
   const uint salt = dory2_tq_fwht_kv_salt(int(vattn), int(kvh));
 
   // 1. K -> FWHT-128 -> symmetric int8 TQ8
@@ -4334,9 +4335,25 @@ inline void dory2_blendq_quant_write_kv_head(
     *reinterpret_cast<device half*>(k_row_out + kDory2Tq8KScaleOff + ulong(kvh) * 2ul) = k_scale;
   }
 
-  // 2. V -> FWHT-128 -> Lloyd-Max 4-bit TQ4 with exact MSE-optimal alpha_V
+  // 2. V -> FWHT-128 -> TQ8 symmetric int8 (when v_is_tq8) or Lloyd-Max 4-bit TQ4
   float4 vv = ((device const float4*)v_head_in)[lane];
   dory2_tq_fwht128_simd32(vv, lane, false, salt);
+  if (v_is_tq8) {
+    float v_amax = max(max(fabs(vv.x), fabs(vv.y)), max(fabs(vv.z), fabs(vv.w)));
+    v_amax = simd_max(v_amax);
+    const half v_scale = half(max(v_amax * (1.0f / 127.0f), 1e-8f));
+    const float v_inv_s = (float(v_scale) > 0.0f) ? (1.0f / float(v_scale)) : 0.0f;
+    const uint qv0 = uint(uchar(char(clamp(int(rint(vv.x * v_inv_s)), -127, 127))));
+    const uint qv1 = uint(uchar(char(clamp(int(rint(vv.y * v_inv_s)), -127, 127))));
+    const uint qv2 = uint(uchar(char(clamp(int(rint(vv.z * v_inv_s)), -127, 127))));
+    const uint qv3 = uint(uchar(char(clamp(int(rint(vv.w * v_inv_s)), -127, 127))));
+    ((device uint*)(v_row_out + ulong(kvh) * 128ul))[lane] =
+        qv0 | (qv1 << 8u) | (qv2 << 16u) | (qv3 << 24u);
+    if (lane == 0u) {
+      *reinterpret_cast<device half*>(v_row_out + kDory2Tq8KScaleOff + ulong(kvh) * 2ul) = v_scale;
+    }
+    return;
+  }
   const float uu = simd_sum(dot(vv, vv));
   const float rms = sqrt(uu * (1.0f / 128.0f));
   ushort v_pk = 0u;
@@ -4479,7 +4496,8 @@ inline void dory2_gqa_decode_blendq_sg32_core(
     uint                tid,
     threadgroup float*  s_m,
     threadgroup float*  s_l,
-    threadgroup float4  s_o[4][32]) {
+    threadgroup float4  s_o[4][32],
+    bool                v_is_tq8 = false) {
   const uint sg = tid >> 5u;
   const uint lane = tid & 31u;
   const uint salt = dory2_tq_fwht_kv_salt(int(vattn), int(kvh));
@@ -4493,8 +4511,9 @@ inline void dory2_gqa_decode_blendq_sg32_core(
 
   const ulong k_head_off = ulong(kvh) * 128ul;
   const ulong k_sc_off = kDory2Tq8KScaleOff + ulong(kvh) * 2ul;
-  const ulong v_head_off = ulong(kvh) * 64ul;
-  const ulong v_sc_off = kDory2Tq4VScaleOff + ulong(kvh) * 2ul;
+  const ulong v_row_bytes = v_is_tq8 ? kDory2Tq8KRowBytes : kDory2Tq4VRowBytes;
+  const ulong v_head_off = v_is_tq8 ? k_head_off : (ulong(kvh) * 64ul);
+  const ulong v_sc_off = (v_is_tq8 ? kDory2Tq8KScaleOff : kDory2Tq4VScaleOff) + ulong(kvh) * 2ul;
 
   for (uint tt = sg; tt < seq_len; tt += 4u) {
     const int phys = dory2_phys_tok(int(tt), page_table);
@@ -4510,14 +4529,21 @@ inline void dory2_gqa_decode_blendq_sg32_core(
     const float alpha = exp(m_max - m_new);
     const float p = exp(score - m_new);
 
-    device const uchar* vr = v_cache + ulong(phys) * kDory2Tq4VRowBytes;
-    const ushort v_pk = ((device const ushort*)(vr + v_head_off))[lane];
+    device const uchar* vr = v_cache + ulong(phys) * v_row_bytes;
     const float v_sc = float(*reinterpret_cast<device const half*>(vr + v_sc_off));
-    const float4 vc = float4(
-        dory2_tq4_centroid(v_pk & 15u),
-        dory2_tq4_centroid((v_pk >> 4u) & 15u),
-        dory2_tq4_centroid((v_pk >> 8u) & 15u),
-        dory2_tq4_centroid((v_pk >> 12u) & 15u));
+    float4 vc;
+    if (v_is_tq8) {
+      const uint v_pk4 = ((device const uint*)(vr + v_head_off))[lane];
+      const char4 v_i8 = as_type<char4>(v_pk4);
+      vc = float4(float(v_i8.x), float(v_i8.y), float(v_i8.z), float(v_i8.w));
+    } else {
+      const ushort v_pk = ((device const ushort*)(vr + v_head_off))[lane];
+      vc = float4(
+          dory2_tq4_centroid(v_pk & 15u),
+          dory2_tq4_centroid((v_pk >> 4u) & 15u),
+          dory2_tq4_centroid((v_pk >> 8u) & 15u),
+          dory2_tq4_centroid((v_pk >> 12u) & 15u));
+    }
     const float pv = p * v_sc;
     o_acc = fma(float4(pv), vc, o_acc * alpha);
     l_sum = l_sum * alpha + p;
@@ -4704,7 +4730,8 @@ inline void dory2_gqa_prefill_fa2_blendq_core(
     uint                lane,
     threadgroup half*   sKV,
     threadgroup float   sS[6][8][32],
-    threadgroup half    sP[6][8][32]) {
+    threadgroup half    sP[6][8][32],
+    bool                v_is_tq8 = false) {
   const uint g = sg >> 1u;              // 0..2 GQA head
   const uint m_half = sg & 1u;          // 0..1 (8 rows each)
   const uint qh = kvh * 3u + g;
@@ -4751,8 +4778,9 @@ inline void dory2_gqa_prefill_fa2_blendq_core(
   const uint max_q_pos = pos + min(t0 + 15u, T - 1u);
   const ulong k_head_off = ulong(kvh) * 128ul;
   const ulong k_sc_off = kDory2Tq8KScaleOff + ulong(kvh) * 2ul;
-  const ulong v_head_off = ulong(kvh) * 64ul;
-  const ulong v_sc_off = kDory2Tq4VScaleOff + ulong(kvh) * 2ul;
+  const ulong v_row_bytes = v_is_tq8 ? kDory2Tq8KRowBytes : kDory2Tq4VRowBytes;
+  const ulong v_head_off = v_is_tq8 ? k_head_off : (ulong(kvh) * 64ul);
+  const ulong v_sc_off = (v_is_tq8 ? kDory2Tq8KScaleOff : kDory2Tq4VScaleOff) + ulong(kvh) * 2ul;
 
   for (uint kv0 = 0u; kv0 <= max_q_pos; kv0 += 32u) {
     // Coalesced unpack of BN=32 TQ8 K and TQ4 V rows into sK, sV (rotated space).
@@ -4770,14 +4798,20 @@ inline void dory2_gqa_prefill_fa2_blendq_core(
         const char4 kc = as_type<char4>(k_pk4);
         kh4 = half4(float4(float(kc.x), float(kc.y), float(kc.z), float(kc.w)) * k_sc);
 
-        device const uchar* vr = v_cache + ulong(phys) * kDory2Tq4VRowBytes;
-        const ushort v_pk = ((device const ushort*)(vr + v_head_off))[ld];
+        device const uchar* vr = v_cache + ulong(phys) * v_row_bytes;
         const float v_sc = float(*reinterpret_cast<device const half*>(vr + v_sc_off));
-        vh4 = half4(
-            dory2_tq4_centroid(v_pk & 15u) * v_sc,
-            dory2_tq4_centroid((v_pk >> 4u) & 15u) * v_sc,
-            dory2_tq4_centroid((v_pk >> 8u) & 15u) * v_sc,
-            dory2_tq4_centroid((v_pk >> 12u) & 15u) * v_sc);
+        if (v_is_tq8) {
+          const uint v_pk4 = ((device const uint*)(vr + v_head_off))[ld];
+          const char4 vc = as_type<char4>(v_pk4);
+          vh4 = half4(float4(float(vc.x), float(vc.y), float(vc.z), float(vc.w)) * v_sc);
+        } else {
+          const ushort v_pk = ((device const ushort*)(vr + v_head_off))[ld];
+          vh4 = half4(
+              dory2_tq4_centroid(v_pk & 15u) * v_sc,
+              dory2_tq4_centroid((v_pk >> 4u) & 15u) * v_sc,
+              dory2_tq4_centroid((v_pk >> 8u) & 15u) * v_sc,
+              dory2_tq4_centroid((v_pk >> 12u) & 15u) * v_sc);
+        }
       }
       ((threadgroup half4*)(sK + r * 128u))[ld] = kh4;
       ((threadgroup half4*)(sV + r * 128u))[ld] = vh4;
@@ -4939,7 +4973,200 @@ kernel void k_dory2_gqa_prefill_fa2_packed_blendq(
   threadgroup half  sP[6][8][32];
   dory2_gqa_prefill_fa2_blendq_core(
       q_slice, k_cache, v_cache, slot_pt, out_slice,
-      sl.tok_len, sl.start_pos, kvh, t0, a.vattn, tid, sg, lane, sKV, sS, sP);
+      sl.tok_len, sl.start_pos, kvh, t0, a.vattn, tid, sg, lane, sKV, sS, sP, false);
+}
+
+// ---------------------------------------------------------------------------
+// 7c. Dory 2.0 Full TQ8 KV Cache Entrypoints (K=FWHT-128 TQ8, V=FWHT-128 TQ8)
+// ---------------------------------------------------------------------------
+
+kernel void k_dory2_kv_append_tq8(
+    constant Dory2KvAppendBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const uint kvh = tgid.x;
+  const uint t = tgid.y;
+  if (kvh >= uint(kDory2AttnKvHeads) || t >= a.T) return;
+  const ulong src_off = (ulong(t) * ulong(kDory2AttnKvHeads) + ulong(kvh)) * 128ul;
+  const int phys = dory2_phys_tok(int(a.pos + t), a.page_table);
+  device uchar* k_row = a.k_cache + ulong(phys) * kDory2Tq8KRowBytes;
+  device uchar* v_row = a.v_cache + ulong(phys) * kDory2Tq8KRowBytes;
+  dory2_blendq_quant_write_kv_head(
+      a.k_in + src_off, a.v_in + src_off, k_row, v_row, kvh, a.vattn, lane, true);
+}
+
+kernel void k_dory2_kv_append_tq8_batched(
+    constant Dory2KvAppendBlendqBatchedArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const uint kvh = tgid.x;
+  const uint b = tgid.y;
+  if (kvh >= uint(kDory2AttnKvHeads) || b >= a.B) return;
+  const int sl = a.batch_slots[b];
+  const uint pos = a.batch_pos[b];
+  device const int* slot_pt =
+      (a.page_table != nullptr) ? (a.page_table + ulong(sl) * ulong(a.page_table_stride)) : nullptr;
+  const int phys = dory2_phys_tok(int(pos), slot_pt);
+  const ulong kv_layer = ulong(a.kv_stride_toks) * kDory2Tq8KRowBytes;
+  device uchar* k_row = reinterpret_cast<device uchar*>(a.slot_kv_k_ptrs[sl]) +
+                        ulong(a.vattn) * kv_layer + ulong(phys) * kDory2Tq8KRowBytes;
+  device uchar* v_row = reinterpret_cast<device uchar*>(a.slot_kv_v_ptrs[sl]) +
+                        ulong(a.vattn) * kv_layer + ulong(phys) * kDory2Tq8KRowBytes;
+  const ulong src_off = (ulong(b) * ulong(kDory2AttnKvHeads) + ulong(kvh)) * 128ul;
+  dory2_blendq_quant_write_kv_head(
+      a.k_in + src_off, a.v_in + src_off, k_row, v_row, kvh, a.vattn, lane, true);
+}
+
+kernel void k_dory2_kv_append_tq8_packed(
+    constant Dory2KvAppendBlendqPackedArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const uint kvh = tgid.x;
+  const uint t = tgid.y;
+  const uint si = tgid.z;
+  if (kvh >= uint(kDory2AttnKvHeads) || si >= a.n_slices) return;
+  const Dory2PackedSliceMeta sl = a.slices[si];
+  if (t >= sl.tok_len) return;
+  device const int* slot_pt =
+      (a.page_table != nullptr) ? (a.page_table + ulong(sl.slot) * ulong(a.page_table_stride)) : nullptr;
+  const int phys = dory2_phys_tok(int(sl.start_pos + t), slot_pt);
+  const ulong kv_layer = ulong(a.kv_stride_toks) * kDory2Tq8KRowBytes;
+  device uchar* k_row = reinterpret_cast<device uchar*>(a.slot_kv_k_ptrs[sl.slot]) +
+                        ulong(a.vattn) * kv_layer + ulong(phys) * kDory2Tq8KRowBytes;
+  device uchar* v_row = reinterpret_cast<device uchar*>(a.slot_kv_v_ptrs[sl.slot]) +
+                        ulong(a.vattn) * kv_layer + ulong(phys) * kDory2Tq8KRowBytes;
+  const ulong src_off = (ulong(sl.tok_off + t) * ulong(kDory2AttnKvHeads) + ulong(kvh)) * 128ul;
+  dory2_blendq_quant_write_kv_head(
+      a.k_in + src_off, a.v_in + src_off, k_row, v_row, kvh, a.vattn, lane, true);
+}
+
+kernel void k_dory2_gqa_decode_fast_tq8(
+    constant Dory2GqaSingleBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const uint qh = tgid.x;
+  const uint t = tgid.y;
+  if (qh >= uint(kDory2AttnQHeads) || t >= a.T) return;
+  threadgroup float  s_m[4];
+  threadgroup float  s_l[4];
+  threadgroup float4 s_o[4][32];
+  const ulong q_base = (ulong(t) * ulong(kDory2AttnQHeads) + ulong(qh)) * ulong(kDory2AttnHeadDim);
+  dory2_gqa_decode_blendq_sg32_core(
+      a.q + q_base, a.k_cache, a.v_cache, a.page_table, a.out + q_base,
+      qh / 3u, a.vattn, a.pos + t + 1u, tid, s_m, s_l, s_o, true);
+}
+
+kernel void k_dory2_gqa_attn_tq8(
+    constant Dory2GqaSingleBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const uint qh = tgid.x;
+  const uint t = tgid.y;
+  if (qh >= uint(kDory2AttnQHeads) || t >= a.T) return;
+  threadgroup float  s_m[4];
+  threadgroup float  s_l[4];
+  threadgroup float4 s_o[4][32];
+  const ulong q_base = (ulong(t) * ulong(kDory2AttnQHeads) + ulong(qh)) * ulong(kDory2AttnHeadDim);
+  dory2_gqa_decode_blendq_sg32_core(
+      a.q + q_base, a.k_cache, a.v_cache, a.page_table, a.out + q_base,
+      qh / 3u, a.vattn, a.pos + t + 1u, tid, s_m, s_l, s_o, true);
+}
+
+kernel void k_dory2_gqa_attn_batched_tq8(
+    constant Dory2GqaBatchedBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const uint qh = tgid.x;
+  const uint b = tgid.y;
+  if (qh >= uint(kDory2AttnQHeads) || b >= a.B) return;
+  const int sl = a.batch_slots[b];
+  const uint seq_len = a.batch_pos[b] + 1u;
+  device const int* slot_pt =
+      (a.page_table != nullptr) ? (a.page_table + ulong(sl) * ulong(a.page_table_stride)) : nullptr;
+  const ulong kv_layer = ulong(a.kv_stride_toks) * kDory2Tq8KRowBytes;
+  device const uchar* k_cache =
+      reinterpret_cast<device const uchar*>(a.slot_kv_k_ptrs[sl]) + ulong(a.vattn) * kv_layer;
+  device const uchar* v_cache =
+      reinterpret_cast<device const uchar*>(a.slot_kv_v_ptrs[sl]) + ulong(a.vattn) * kv_layer;
+  threadgroup float  s_m[4];
+  threadgroup float  s_l[4];
+  threadgroup float4 s_o[4][32];
+  const ulong q_base = (ulong(b) * ulong(kDory2AttnQHeads) + ulong(qh)) * ulong(kDory2AttnHeadDim);
+  dory2_gqa_decode_blendq_sg32_core(
+      a.q + q_base, k_cache, v_cache, slot_pt, a.out + q_base,
+      qh / 3u, a.vattn, seq_len, tid, s_m, s_l, s_o, true);
+}
+
+kernel void k_dory2_gqa_decode_packed_tq8(
+    constant Dory2GqaPackedBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  const uint qh = tgid.x;
+  const uint t = tgid.y;
+  const uint si = tgid.z;
+  if (qh >= uint(kDory2AttnQHeads) || si >= a.n_slices) return;
+  const Dory2PackedSliceMeta sl = a.slices[si];
+  if (t >= sl.tok_len) return;
+  device const int* slot_pt =
+      (a.page_table != nullptr) ? (a.page_table + ulong(sl.slot) * ulong(a.page_table_stride)) : nullptr;
+  const ulong kv_layer = ulong(a.kv_stride_toks) * kDory2Tq8KRowBytes;
+  device const uchar* k_cache =
+      reinterpret_cast<device const uchar*>(a.slot_kv_k_ptrs[sl.slot]) + ulong(a.vattn) * kv_layer;
+  device const uchar* v_cache =
+      reinterpret_cast<device const uchar*>(a.slot_kv_v_ptrs[sl.slot]) + ulong(a.vattn) * kv_layer;
+  threadgroup float  s_m[4];
+  threadgroup float  s_l[4];
+  threadgroup float4 s_o[4][32];
+  const ulong q_base = (ulong(sl.tok_off + t) * ulong(kDory2AttnQHeads) + ulong(qh)) * ulong(kDory2AttnHeadDim);
+  dory2_gqa_decode_blendq_sg32_core(
+      a.q + q_base, k_cache, v_cache, slot_pt, a.out + q_base,
+      qh / 3u, a.vattn, sl.start_pos + t + 1u, tid, s_m, s_l, s_o, true);
+}
+
+kernel void k_dory2_gqa_prefill_fa2_tq8(
+    constant Dory2GqaSingleBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const uint kvh = tgid.x;
+  const uint t0 = tgid.y * 16u;
+  if (kvh >= uint(kDory2AttnKvHeads) || t0 >= a.T) return;
+  threadgroup half  sKV[8192];
+  threadgroup float sS[6][8][32];
+  threadgroup half  sP[6][8][32];
+  dory2_gqa_prefill_fa2_blendq_core(
+      a.q, a.k_cache, a.v_cache, a.page_table, a.out,
+      a.T, a.pos, kvh, t0, a.vattn, tid, sg, lane, sKV, sS, sP, true);
+}
+
+kernel void k_dory2_gqa_prefill_fa2_packed_tq8(
+    constant Dory2GqaPackedBlendqArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  const uint kvh = tgid.x;
+  const uint t0 = tgid.y * 16u;
+  const uint si = tgid.z;
+  if (kvh >= uint(kDory2AttnKvHeads) || si >= a.n_slices) return;
+  const Dory2PackedSliceMeta sl = a.slices[si];
+  if (t0 >= sl.tok_len) return;
+  device const int* slot_pt =
+      (a.page_table != nullptr) ? (a.page_table + ulong(sl.slot) * ulong(a.page_table_stride)) : nullptr;
+  const ulong kv_layer = ulong(a.kv_stride_toks) * kDory2Tq8KRowBytes;
+  device const uchar* k_cache =
+      reinterpret_cast<device const uchar*>(a.slot_kv_k_ptrs[sl.slot]) + ulong(a.vattn) * kv_layer;
+  device const uchar* v_cache =
+      reinterpret_cast<device const uchar*>(a.slot_kv_v_ptrs[sl.slot]) + ulong(a.vattn) * kv_layer;
+  device const float* q_slice = a.q + ulong(sl.tok_off) * ulong(kDory2Hidden);
+  device float* out_slice = a.out + ulong(sl.tok_off) * ulong(kDory2Hidden);
+  threadgroup half  sKV[8192];
+  threadgroup float sS[6][8][32];
+  threadgroup half  sP[6][8][32];
+  dory2_gqa_prefill_fa2_blendq_core(
+      q_slice, k_cache, v_cache, slot_pt, out_slice,
+      sl.tok_len, sl.start_pos, kvh, t0, a.vattn, tid, sg, lane, sKV, sS, sP, true);
 }
 
 // ===========================================================================

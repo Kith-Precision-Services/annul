@@ -112,8 +112,8 @@ class Dory2AqlEngine {
       err = "dory2-aql: invalid slots / ctx / chunk parameters";
       return false;
     }
-    if (opts_.elastic_kv && opts_.kv_quant != Dory2KvQuant::BlendQ) {
-      err = "dory2-aql: elastic_kv requires kv_quant == BlendQ";
+    if (opts_.elastic_kv && !dory2_is_tq_kv(opts_.kv_quant)) {
+      err = "dory2-aql: elastic_kv requires kv_quant == BlendQ or TQ8";
       return false;
     }
     const std::string hsaco = !opts_.hsaco_path.empty() ? opts_.hsaco_path : opts_.cubin_path;
@@ -2217,16 +2217,19 @@ class Dory2AqlEngine {
   static constexpr size_t kBatchLogitsChunk = 8u;
 
   [[nodiscard]] bool is_blendq_kv() const noexcept {
-    return opts_.kv_quant == Dory2KvQuant::BlendQ;
+    return dory2_is_tq_kv(opts_.kv_quant);
+  }
+  [[nodiscard]] bool is_tq8_kv() const noexcept {
+    return opts_.kv_quant == Dory2KvQuant::TQ8;
   }
   [[nodiscard]] bool is_elastic_kv() const noexcept {
     return opts_.elastic_kv && kv_pool_.active();
   }
   [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
-    return is_blendq_kv() ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
+    return dory2_kv_k_row_bytes(opts_.kv_quant);
   }
   [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
-    return is_blendq_kv() ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes;
+    return dory2_kv_v_row_bytes(opts_.kv_quant);
   }
   [[nodiscard]] size_t kv_layer_tokens() const noexcept {
     return is_elastic_kv() ? static_cast<size_t>(kv_pool_.total_tokens())
@@ -2593,12 +2596,17 @@ class Dory2AqlEngine {
     k_gemv_bf16_mr8_pair_ = mod_.find_kernel("k_dory2_gemv_bf16_mr8_pair");
     k_relu2_fitq2_prep_x_ = mod_.find_kernel("k_dory2_relu2_fitq2_prep_x");
     if (is_blendq_kv()) {
-      if (!(req("k_dory2_kv_append_blendq", k_kv_append_blendq_) &&
-            req("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_) &&
-            req("k_dory2_gqa_decode_fast_blendq", k_gqa_decode_fast_blendq_) &&
-            req("k_dory2_gqa_attn_blendq", k_gqa_attn_blendq_) &&
-            req("k_dory2_gqa_attn_batched_blendq", k_gqa_attn_batched_blendq_) &&
-            req("k_dory2_gqa_prefill_fa2_blendq", k_gqa_prefill_fa2_blendq_))) {
+      const char* sfx = is_tq8_kv() ? "_tq8" : "_blendq";
+      if (!(req((std::string("k_dory2_kv_append") + sfx).c_str(), k_kv_append_blendq_) &&
+            req((std::string("k_dory2_kv_append") + sfx + "_batched").c_str(),
+                k_kv_append_blendq_batched_) &&
+            req((std::string("k_dory2_gqa_decode_fast") + sfx).c_str(),
+                k_gqa_decode_fast_blendq_) &&
+            req((std::string("k_dory2_gqa_attn") + sfx).c_str(), k_gqa_attn_blendq_) &&
+            req((std::string("k_dory2_gqa_attn_batched") + sfx).c_str(),
+                k_gqa_attn_batched_blendq_) &&
+            req((std::string("k_dory2_gqa_prefill_fa2") + sfx).c_str(),
+                k_gqa_prefill_fa2_blendq_))) {
         return false;
       }
     } else {

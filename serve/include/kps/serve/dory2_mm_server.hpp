@@ -3362,7 +3362,12 @@ class Dory2MmServer {
     key_in.projector_sha256 = encoder_.projector_sha256();
     key_in.mm_embed_rms_bits = encoder_.mm_embed_rms_bits();
     key_in.weight_dtype = current_weight_dtype_tag();
-    key_in.kv_quant = kps::keel::tq_kv::VellumKvQuantMode::FP16;
+    key_in.kv_quant =
+        (cfg_.eng.kv_quant == kps::keel::dory2::Dory2KvQuant::TQ8)
+            ? kps::keel::tq_kv::VellumKvQuantMode::TQ8
+            : ((cfg_.eng.kv_quant == kps::keel::dory2::Dory2KvQuant::BlendQ)
+                   ? kps::keel::tq_kv::VellumKvQuantMode::TQ4
+                   : kps::keel::tq_kv::VellumKvQuantMode::FP16);
     key_in.preproc_version = kps::keel::gemma4::kPreprocVersion;
     key_in.loop_passes = static_cast<uint32_t>(loops);
     key_in.scope_namespace = scope_ns;

@@ -2551,7 +2551,7 @@ __kernel void k_dory2_kv_append_blendq(
 // Shared zero-barrier-in-KV-loop simd16 split-KV causal NoPE GQA BlendQ decode core.
 // Rotates Q ONCE on entry via FWHT-128, dots directly against TQ8 K, accumulates TQ4 V,
 // merges across 8 subgroups, and applies inverse FWHT-128 ONCE on exit.
-inline void dory_gqa_decode_blendq_sg16_core(
+inline void dory_gqa_decode_blendq_sg16_core_ex(
     __global const float* q_vec,
     __global const uchar* k_cache,
     __global const uchar* v_cache,
@@ -2563,7 +2563,8 @@ inline void dory_gqa_decode_blendq_sg16_core(
     int tid,
     __local float* s_m,
     __local float* s_l,
-    __local float s_o[8][128]) {
+    __local float s_o[8][128],
+    int v_is_tq8) {
   int sg = tid >> 4;
   int lane = tid & 15;
   int d0 = lane << 3;
@@ -2582,8 +2583,9 @@ inline void dory_gqa_decode_blendq_sg16_core(
 
   size_t k_head_off = (size_t)kvh * 128u;
   size_t k_sc_off = (size_t)DORY_TQ8_K_SCALE_OFF + (size_t)kvh * 2u;
-  size_t v_head_off = (size_t)kvh * 64u;
-  size_t v_sc_off = (size_t)DORY_TQ4_V_SCALE_OFF + (size_t)kvh * 2u;
+  size_t v_row_bytes = (v_is_tq8 != 0) ? (size_t)DORY_TQ8_K_ROW_BYTES : (size_t)DORY_TQ4_V_ROW_BYTES;
+  size_t v_head_off = (v_is_tq8 != 0) ? k_head_off : ((size_t)kvh * 64u);
+  size_t v_sc_off = ((v_is_tq8 != 0) ? (size_t)DORY_TQ8_K_SCALE_OFF : (size_t)DORY_TQ4_V_SCALE_OFF) + (size_t)kvh * 2u;
 
   __attribute__((opencl_unroll_hint(1)))
   for (uint tt = (uint)sg; tt < seq_len; tt += 8u) {
@@ -2602,14 +2604,28 @@ inline void dory_gqa_decode_blendq_sg16_core(
     float alpha = exp(m_max - m_new);
     float p = exp(score - m_new);
 
-    __global const uchar* v_row = v_cache + (size_t)phys_tok * (size_t)DORY_TQ4_V_ROW_BYTES;
-    uint vpk = ((__global const uint*)(v_row + v_head_off))[lane];
+    __global const uchar* v_row = v_cache + (size_t)phys_tok * v_row_bytes;
     float v_sc = dory_f16_to_f32(*((__global const ushort*)(v_row + v_sc_off)));
     float pv = p * v_sc;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      float cv = intel_sub_group_shuffle(lut_c, (vpk >> (uint)(i * 4)) & 15u);
-      o[i] = fma(pv, cv, o[i] * alpha);
+    if (v_is_tq8 != 0) {
+      uint2 vpk8 = ((__global const uint2*)(v_row + v_head_off))[lane];
+      char4 v0 = as_char4(vpk8.x);
+      char4 v1 = as_char4(vpk8.y);
+      o[0] = fma(pv, (float)v0.s0, o[0] * alpha);
+      o[1] = fma(pv, (float)v0.s1, o[1] * alpha);
+      o[2] = fma(pv, (float)v0.s2, o[2] * alpha);
+      o[3] = fma(pv, (float)v0.s3, o[3] * alpha);
+      o[4] = fma(pv, (float)v1.s0, o[4] * alpha);
+      o[5] = fma(pv, (float)v1.s1, o[5] * alpha);
+      o[6] = fma(pv, (float)v1.s2, o[6] * alpha);
+      o[7] = fma(pv, (float)v1.s3, o[7] * alpha);
+    } else {
+      uint vpk = ((__global const uint*)(v_row + v_head_off))[lane];
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float cv = intel_sub_group_shuffle(lut_c, (vpk >> (uint)(i * 4)) & 15u);
+        o[i] = fma(pv, cv, o[i] * alpha);
+      }
     }
     l_sum = l_sum * alpha + p;
     m_max = m_new;
@@ -2646,6 +2662,23 @@ inline void dory_gqa_decode_blendq_sg16_core(
     ((__global float4*)out_vec)[lane * 2 + 0] = (float4)(ov[0], ov[1], ov[2], ov[3]);
     ((__global float4*)out_vec)[lane * 2 + 1] = (float4)(ov[4], ov[5], ov[6], ov[7]);
   }
+}
+
+inline void dory_gqa_decode_blendq_sg16_core(
+    __global const float* q_vec,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global float* out_vec,
+    __global const int* page_table,
+    uint kvh,
+    uint seq_len,
+    uint vattn,
+    int tid,
+    __local float* s_m,
+    __local float* s_l,
+    __local float s_o[8][128]) {
+  dory_gqa_decode_blendq_sg16_core_ex(
+      q_vec, k_cache, v_cache, out_vec, page_table, kvh, seq_len, vattn, tid, s_m, s_l, s_o, 0);
 }
 
 // Fast zero-barrier-in-KV-loop causal NoPE GQA BlendQ decode attention.
@@ -2940,6 +2973,403 @@ __kernel void k_dory2_gqa_prefill_fa2_blendq(
       dst[lane * 2 + 1] = (float4)(ov[4], ov[5], ov[6], ov[7]);
     }
   }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_prefill_fa2_tq8(
+    __global const float* q,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global float* out,
+    uint T,
+    uint pos,
+    uint vattn,
+    __global const int* page_table) {
+  uint kvh = (uint)get_group_id(0);
+  uint t0 = (uint)get_group_id(1) * 8u;
+  if (kvh >= (uint)DORY_ATTN_KV_HEADS || t0 >= T) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;       // 0..11
+  int lane = tid & 15;     // 0..15
+  int g = sg >> 2;         // 0..2 GQA head within KV head group
+  int d_q = sg & 3;        // 0..3 D-quarter (32 dims each)
+  int q_off = sg << 3;     // subgroup's private 8x32 quarter-Q slice in sQ[96][32]
+  int d_base = d_q << 5;
+  uint salt = dory_tq_kv_salt(vattn, kvh);
+
+  __local ushort sQ[96][32];     // 12 sgs x 8 rows x 32 FP16 (6,144 B)
+  __local union {
+    struct {
+      uint sK[32][65];           // 32 rows x 128 FP16 packed as 64 uints + 1 pad (8,320 B)
+      ushort sV[32][128];        // 32 rows x 128 FP16 (8,192 B)
+    } kv;
+    float sO[24][128];           // 3 GQA heads x 8 rows x 128 FP32 (12,288 B, aliased after KV loop)
+  } sm;
+  __local float sS[3][4][128];   // 3 GQA heads x 4 D-quarters x (8 rows x 16 KV) (6,144 B)
+
+  // Rotate all 24 query rows ONCE at entry (12 sgs x 2 rows/sg = 24 rows) and scatter into sQ.
+  __attribute__((opencl_unroll_hint(1)))
+  for (int step = 0; step < 2; ++step) {
+    int r = (sg << 1) + step;
+    int gr = r >> 3;
+    int mr = r & 7;
+    uint qt = t0 + (uint)mr;
+    uint4 h4 = (uint4)(0u);
+    if (qt < T) {
+      uint qhr = kvh * 3u + (uint)gr;
+      __global const float4* qp = (__global const float4*)(
+          q + ((size_t)qt * (size_t)DORY_ATTN_Q_HEADS + (size_t)qhr) * (size_t)DORY_ATTN_HEAD_DIM);
+      float4 f0 = qp[lane * 2 + 0] * DORY_TQ_INV_SQRT_128;
+      float4 f1 = qp[lane * 2 + 1] * DORY_TQ_INV_SQRT_128;
+      float qv[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+      dory_tq_fwht128_sg16(qv, lane, 0, salt);
+      h4 = (uint4)(
+          as_uint(convert_half2_rte((float2)(qv[0], qv[1]))),
+          as_uint(convert_half2_rte((float2)(qv[2], qv[3]))),
+          as_uint(convert_half2_rte((float2)(qv[4], qv[5]))),
+          as_uint(convert_half2_rte((float2)(qv[6], qv[7]))));
+    }
+    ((__local uint4*)sQ[(gr * 4 + (lane >> 2)) * 8 + mr])[lane & 3] = h4;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  float8 m_max = (float8)(-1e38f);
+  float8 l_sum = (float8)(0.0f);
+  float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f);
+
+  uint max_q_pos = pos + min(t0 + 7u, T - 1u);
+  size_t k_head_off = (size_t)kvh * 128u;
+  size_t k_sc_off = (size_t)DORY_TQ8_K_SCALE_OFF + (size_t)kvh * 2u;
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint kv0 = 0u; kv0 <= max_q_pos; kv0 += 32u) {
+    // Unpack BN=32 TQ8 K and TQ4 V rows into FP16 SLM tiles (512 8-elem chunks across 192 threads).
+    // Within each subgroup, r = idx >> 4 is uniform and u4 = idx & 15 == lane.
+    for (int idx = tid; idx < 512; idx += 192) {
+      int r = idx >> 4;
+      int u4 = idx & 15;
+      uint kv_pos = kv0 + (uint)r;
+      uint4 kv_v = (uint4)(0u);
+      uint4 vv_v = (uint4)(0u);
+      if (kv_pos <= max_q_pos) {
+        uint phys_tok = dory2_phys_tok(kv_pos, page_table);
+        __global const uchar* k_row = k_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
+        uint2 kpk = ((__global const uint2*)(k_row + k_head_off))[u4];
+        float k_sc = dory_f16_to_f32(*((__global const ushort*)(k_row + k_sc_off)));
+        char4 k0 = as_char4(kpk.x);
+        char4 k1 = as_char4(kpk.y);
+        kv_v = (uint4)(
+            as_uint(convert_half2_rte((float2)((float)k0.s0 * k_sc, (float)k0.s1 * k_sc))),
+            as_uint(convert_half2_rte((float2)((float)k0.s2 * k_sc, (float)k0.s3 * k_sc))),
+            as_uint(convert_half2_rte((float2)((float)k1.s0 * k_sc, (float)k1.s1 * k_sc))),
+            as_uint(convert_half2_rte((float2)((float)k1.s2 * k_sc, (float)k1.s3 * k_sc))));
+
+        __global const uchar* v_row = v_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
+        uint2 vpk8 = ((__global const uint2*)(v_row + k_head_off))[u4];
+        float v_sc = dory_f16_to_f32(*((__global const ushort*)(v_row + k_sc_off)));
+        char4 v_lo = as_char4(vpk8.x);
+        char4 v_hi = as_char4(vpk8.y);
+        float vc0 = (float)v_lo.s0 * v_sc;
+        float vc1 = (float)v_lo.s1 * v_sc;
+        float vc2 = (float)v_lo.s2 * v_sc;
+        float vc3 = (float)v_lo.s3 * v_sc;
+        float vc4 = (float)v_hi.s0 * v_sc;
+        float vc5 = (float)v_hi.s1 * v_sc;
+        float vc6 = (float)v_hi.s2 * v_sc;
+        float vc7 = (float)v_hi.s3 * v_sc;
+        vv_v = (uint4)(
+            as_uint(convert_half2_rte((float2)(vc0, vc1))),
+            as_uint(convert_half2_rte((float2)(vc2, vc3))),
+            as_uint(convert_half2_rte((float2)(vc4, vc5))),
+            as_uint(convert_half2_rte((float2)(vc6, vc7))));
+      }
+      int uc = u4 << 2;
+      sm.kv.sK[r][uc + 0] = kv_v.x;
+      sm.kv.sK[r][uc + 1] = kv_v.y;
+      sm.kv.sK[r][uc + 2] = kv_v.z;
+      sm.kv.sK[r][uc + 3] = kv_v.w;
+      ((__local uint4*)sm.kv.sV[r])[u4] = vv_v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int sub = 0; sub < 2; ++sub) {
+      uint kv_sub = kv0 + (uint)(sub << 4);
+      if (kv_sub > max_q_pos) break;
+      uint kv_tok = kv_sub + (uint)lane;
+
+      // 1. Quarter-D QK^T via 2x XMX DPAS.f16
+      float8 Sp = (float8)(0.0f);
+      int kr = (sub << 4) + lane;
+      int ku_base = d_q << 4;
+      __attribute__((opencl_unroll_hint(1)))
+      for (int kb = 0; kb < 2; ++kb) {
+        int kc = (kb << 4) + lane;
+        short8 qa = as_short8((ushort8)(
+            sQ[q_off + 0][kc], sQ[q_off + 1][kc], sQ[q_off + 2][kc], sQ[q_off + 3][kc],
+            sQ[q_off + 4][kc], sQ[q_off + 5][kc], sQ[q_off + 6][kc], sQ[q_off + 7][kc]));
+        int ku = ku_base + (kb << 3);
+        int8 kbv = as_int8((uint8)(
+            sm.kv.sK[kr][ku + 0], sm.kv.sK[kr][ku + 1], sm.kv.sK[kr][ku + 2], sm.kv.sK[kr][ku + 3],
+            sm.kv.sK[kr][ku + 4], sm.kv.sK[kr][ku + 5], sm.kv.sK[kr][ku + 6], sm.kv.sK[kr][ku + 7]));
+        Sp = intel_sub_group_f16_f16_matrix_mad_k16(qa, kbv, Sp);
+      }
+
+      sS[g][d_q][  0 + lane] = Sp.s0; sS[g][d_q][ 16 + lane] = Sp.s1;
+      sS[g][d_q][ 32 + lane] = Sp.s2; sS[g][d_q][ 48 + lane] = Sp.s3;
+      sS[g][d_q][ 64 + lane] = Sp.s4; sS[g][d_q][ 80 + lane] = Sp.s5;
+      sS[g][d_q][ 96 + lane] = Sp.s6; sS[g][d_q][112 + lane] = Sp.s7;
+      barrier(CLK_LOCAL_MEM_FENCE);
+
+      // 2. Online softmax across 16 KV tokens
+      short8 P = (short8)(0);
+      #define _DORY_BQ_FA2_SM(R, PVAL, MVAL, LVAL) do {                                      \
+        uint _qpos = pos + t0 + (uint)(R);                                                   \
+        if (kv_sub <= _qpos) {                                                               \
+          int _ok = (kv_tok <= _qpos && kv_tok <= max_q_pos);                                \
+          int _si = ((R) << 4) + lane;                                                       \
+          float _sv = _ok                                                                    \
+              ? ((sS[g][0][_si] + sS[g][1][_si]) + (sS[g][2][_si] + sS[g][3][_si]))          \
+              : -1e38f;                                                                      \
+          float _rm = sub_group_reduce_max(_sv);                                             \
+          float _mn = fmax((MVAL), _rm);                                                     \
+          float _al = exp((MVAL) - _mn);                                                     \
+          float _pv = _ok ? exp(_sv - _mn) : 0.0f;                                           \
+          float _rs = sub_group_reduce_add(_pv);                                             \
+          (LVAL) = (LVAL) * _al + _rs;                                                       \
+          (MVAL) = _mn;                                                                      \
+          o0.s##R *= _al; o1.s##R *= _al;                                                    \
+          (PVAL) = as_short(convert_half_rte(_pv));                                          \
+        }                                                                                    \
+      } while (0)
+
+      _DORY_BQ_FA2_SM(0, P.s0, m_max.s0, l_sum.s0);
+      _DORY_BQ_FA2_SM(1, P.s1, m_max.s1, l_sum.s1);
+      _DORY_BQ_FA2_SM(2, P.s2, m_max.s2, l_sum.s2);
+      _DORY_BQ_FA2_SM(3, P.s3, m_max.s3, l_sum.s3);
+      _DORY_BQ_FA2_SM(4, P.s4, m_max.s4, l_sum.s4);
+      _DORY_BQ_FA2_SM(5, P.s5, m_max.s5, l_sum.s5);
+      _DORY_BQ_FA2_SM(6, P.s6, m_max.s6, l_sum.s6);
+      _DORY_BQ_FA2_SM(7, P.s7, m_max.s7, l_sum.s7);
+      #undef _DORY_BQ_FA2_SM
+
+      // 3. O_q[8, 32] += P[8, 16] @ V_sub[16, 32] via 2x XMX DPAS.f16
+      int vr = sub << 4;
+      #define _DORY_BQ_FA2_PV(DB, OACC) do {                                                 \
+        int _d = d_base + ((DB) << 4) + lane;                                                \
+        int8 _vb = as_int8((uint8)(                                                          \
+            (uint)sm.kv.sV[vr +  0][_d] | ((uint)sm.kv.sV[vr +  1][_d] << 16u),              \
+            (uint)sm.kv.sV[vr +  2][_d] | ((uint)sm.kv.sV[vr +  3][_d] << 16u),              \
+            (uint)sm.kv.sV[vr +  4][_d] | ((uint)sm.kv.sV[vr +  5][_d] << 16u),              \
+            (uint)sm.kv.sV[vr +  6][_d] | ((uint)sm.kv.sV[vr +  7][_d] << 16u),              \
+            (uint)sm.kv.sV[vr +  8][_d] | ((uint)sm.kv.sV[vr +  9][_d] << 16u),              \
+            (uint)sm.kv.sV[vr + 10][_d] | ((uint)sm.kv.sV[vr + 11][_d] << 16u),              \
+            (uint)sm.kv.sV[vr + 12][_d] | ((uint)sm.kv.sV[vr + 13][_d] << 16u),              \
+            (uint)sm.kv.sV[vr + 14][_d] | ((uint)sm.kv.sV[vr + 15][_d] << 16u)));            \
+        (OACC) = intel_sub_group_f16_f16_matrix_mad_k16(P, _vb, (OACC));                     \
+      } while (0)
+
+      _DORY_BQ_FA2_PV(0, o0);
+      _DORY_BQ_FA2_PV(1, o1);
+      #undef _DORY_BQ_FA2_PV
+
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+  }
+
+  // Stage normalized rotated O rows into aliased sm.sO[24][128], then inverse FWHT-128 ONCE.
+  barrier(CLK_LOCAL_MEM_FENCE);
+  #define _DORY_BQ_FA2_STAGE(R, LVAL) do {                                                   \
+    float _inv = ((LVAL) > 0.0f) ? (1.0f / (LVAL)) : 0.0f;                                   \
+    int _row = (g << 3) + (R);                                                               \
+    sm.sO[_row][d_base +  0 + lane] = o0.s##R * _inv;                                        \
+    sm.sO[_row][d_base + 16 + lane] = o1.s##R * _inv;                                        \
+  } while (0)
+
+  _DORY_BQ_FA2_STAGE(0, l_sum.s0); _DORY_BQ_FA2_STAGE(1, l_sum.s1);
+  _DORY_BQ_FA2_STAGE(2, l_sum.s2); _DORY_BQ_FA2_STAGE(3, l_sum.s3);
+  _DORY_BQ_FA2_STAGE(4, l_sum.s4); _DORY_BQ_FA2_STAGE(5, l_sum.s5);
+  _DORY_BQ_FA2_STAGE(6, l_sum.s6); _DORY_BQ_FA2_STAGE(7, l_sum.s7);
+  #undef _DORY_BQ_FA2_STAGE
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int step = 0; step < 2; ++step) {
+    int r = (sg << 1) + step;
+    int gr = r >> 3;
+    int mr = r & 7;
+    uint qt = t0 + (uint)mr;
+    if (qt < T) {
+      float4 a0 = ((__local const float4*)sm.sO[r])[lane * 2 + 0];
+      float4 a1 = ((__local const float4*)sm.sO[r])[lane * 2 + 1];
+      float ov[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      dory_tq_fwht128_sg16(ov, lane, 1, salt);
+      uint qhr = kvh * 3u + (uint)gr;
+      __global float4* dst = (__global float4*)(
+          out + ((size_t)qt * (size_t)DORY_ATTN_Q_HEADS + (size_t)qhr) * (size_t)DORY_ATTN_HEAD_DIM);
+      dst[lane * 2 + 0] = (float4)(ov[0], ov[1], ov[2], ov[3]);
+      dst[lane * 2 + 1] = (float4)(ov[4], ov[5], ov[6], ov[7]);
+    }
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_kv_append_tq8(
+    __global const float* k_in,
+    __global const float* v_in,
+    __global uchar* k_cache,
+    __global uchar* v_cache,
+    uint T,
+    uint pos,
+    uint vattn,
+    __global const int* page_table) {
+  uint kvh = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (kvh >= (uint)DORY_ATTN_KV_HEADS || t >= T) return;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint salt = dory_tq_kv_salt(vattn, kvh);
+  uint phys_tok = dory2_phys_tok(pos + t, page_table);
+  size_t in_off = ((size_t)t * (size_t)DORY_ATTN_KV_HEADS + (size_t)kvh) * (size_t)DORY_ATTN_HEAD_DIM;
+  if (sg == 0) {
+    __global const float4* k4 = (__global const float4*)(k_in + in_off);
+    float4 a = k4[lane * 2 + 0];
+    float4 b = k4[lane * 2 + 1];
+    float kv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    __global uchar* k_row = k_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
+    dory_tq8_quant_store_sg16(kv, k_row, kvh, lane, salt);
+  } else {
+    __global const float4* v4 = (__global const float4*)(v_in + in_off);
+    float4 a = v4[lane * 2 + 0];
+    float4 b = v4[lane * 2 + 1];
+    float vv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    __global uchar* v_row = v_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
+    dory_tq8_quant_store_sg16(vv, v_row, kvh, lane, salt);
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_decode_fast_tq8(
+    __global const float* q,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global float* out,
+    uint T,
+    uint pos,
+    uint vattn,
+    __global const int* page_table) {
+  uint qh = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
+  __local float s_m[8];
+  __local float s_l[8];
+  __local float s_o[8][128];
+  size_t q_base = ((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
+  dory_gqa_decode_blendq_sg16_core_ex(
+      q + q_base, k_cache, v_cache, out + q_base, page_table,
+      qh / 3u, pos + t + 1u, vattn, (int)get_local_id(0), s_m, s_l, s_o, 1);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_attn_tq8(
+    __global const float* q,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global float* out,
+    uint T,
+    uint pos,
+    uint vattn,
+    __global const int* page_table) {
+  uint qh = (uint)get_group_id(0);
+  uint t = (uint)get_group_id(1);
+  if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
+  __local float s_m[8];
+  __local float s_l[8];
+  __local float s_o[8][128];
+  size_t q_base = ((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
+  dory_gqa_decode_blendq_sg16_core_ex(
+      q + q_base, k_cache, v_cache, out + q_base, page_table,
+      qh / 3u, pos + t + 1u, vattn, (int)get_local_id(0), s_m, s_l, s_o, 1);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_kv_append_tq8_batched(
+    __global const float* k_in,
+    __global const float* v_in,
+    __global const ulong* slot_kv_k_ptrs,
+    __global const ulong* slot_kv_v_ptrs,
+    __global const int* batch_slots,
+    __global const uint* batch_pos,
+    uint vattn,
+    uint kv_layer_stride,
+    uint B,
+    __global const int* page_table,
+    uint page_table_stride) {
+  uint kvh = (uint)get_group_id(0);
+  uint b = (uint)get_group_id(1);
+  if (kvh >= (uint)DORY_ATTN_KV_HEADS || b >= B) return;
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int sl = batch_slots[b];
+  uint pos = batch_pos[b];
+  __global const int* pt =
+      (page_table != 0) ? (page_table + (size_t)sl * (size_t)page_table_stride) : 0;
+  uint phys_tok = dory2_phys_tok(pos, pt);
+  uint salt = dory_tq_kv_salt(vattn, kvh);
+  size_t in_off = ((size_t)b * (size_t)DORY_ATTN_KV_HEADS + (size_t)kvh) * (size_t)DORY_ATTN_HEAD_DIM;
+  size_t kv_off = ((size_t)vattn * (size_t)kv_layer_stride + (size_t)phys_tok) * (size_t)DORY_TQ8_K_ROW_BYTES;
+  if (sg == 0) {
+    __global const float4* k4 = (__global const float4*)(k_in + in_off);
+    float4 a = k4[lane * 2 + 0];
+    float4 b4 = k4[lane * 2 + 1];
+    float kv[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
+    __global uchar* k_row = (__global uchar*)(uintptr_t)slot_kv_k_ptrs[sl] + kv_off;
+    dory_tq8_quant_store_sg16(kv, k_row, kvh, lane, salt);
+  } else {
+    __global const float4* v4 = (__global const float4*)(v_in + in_off);
+    float4 a = v4[lane * 2 + 0];
+    float4 b4 = v4[lane * 2 + 1];
+    float vv[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
+    __global uchar* v_row = (__global uchar*)(uintptr_t)slot_kv_v_ptrs[sl] + kv_off;
+    dory_tq8_quant_store_sg16(vv, v_row, kvh, lane, salt);
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gqa_attn_batched_tq8(
+    __global const float* q,
+    __global const ulong* slot_kv_k_ptrs,
+    __global const ulong* slot_kv_v_ptrs,
+    __global const int* batch_slots,
+    __global const uint* batch_pos,
+    __global float* out,
+    uint vattn,
+    uint kv_layer_stride,
+    uint B,
+    __global const int* page_table,
+    uint page_table_stride) {
+  uint qh = (uint)get_group_id(0);
+  uint b = (uint)get_group_id(1);
+  if (qh >= (uint)DORY_ATTN_Q_HEADS || b >= B) return;
+  int sl = batch_slots[b];
+  uint seq_len = batch_pos[b] + 1u;
+  size_t layer_bytes = (size_t)kv_layer_stride * (size_t)DORY_TQ8_K_ROW_BYTES;
+  __global const uchar* k_cache =
+      (__global const uchar*)(uintptr_t)slot_kv_k_ptrs[sl] + (size_t)vattn * layer_bytes;
+  __global const uchar* v_cache =
+      (__global const uchar*)(uintptr_t)slot_kv_v_ptrs[sl] + (size_t)vattn * layer_bytes;
+  __global const int* pt =
+      (page_table != 0) ? (page_table + (size_t)sl * (size_t)page_table_stride) : 0;
+  __local float s_m[8];
+  __local float s_l[8];
+  __local float s_o[8][128];
+  size_t q_base = ((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
+  dory_gqa_decode_blendq_sg16_core_ex(
+      q + q_base, k_cache, v_cache, out + q_base, pt,
+      qh / 3u, seq_len, vattn, (int)get_local_id(0), s_m, s_l, s_o, 1);
 }
 
 // ===========================================================================

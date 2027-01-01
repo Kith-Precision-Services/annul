@@ -415,11 +415,14 @@ enum class MatrixKind : uint8_t {
 };
 
 // Dory 2.0 KV cache quantization mode (shared across Metal, AQL, ZE, CUDA).
-// BlendQ = K in FWHT-128 TQ8 (8.125 bpw, 1040 B/tok) + V in FWHT-128 TQ4 (4.125 bpw, 528 B/tok),
-// cutting attention KV VRAM and DRAM traffic by 2.61x vs FP16 (4096 B/tok).
+// - BlendQ: K in FWHT-128 TQ8 (8.125 bpw, 1040 B/tok) + V in FWHT-128 TQ4 (4.125 bpw, 528 B/tok),
+//   2.61x smaller than FP16 (367.5 KiB/page across 15 virtual GQA layers x 16 tok/page).
+// - TQ8:    K in FWHT-128 TQ8 (8.125 bpw, 1040 B/tok) + V in FWHT-128 TQ8 (8.125 bpw, 1040 B/tok),
+//   1.97x smaller than FP16 (495.0 KiB/page) with >44 dB SNR on both K and V.
 enum class Dory2KvQuant : uint8_t {
   FP16 = 0,
   BlendQ = 1,
+  TQ8 = 2,
 };
 
 inline constexpr size_t kDory2KvHeads = 8u;
@@ -428,9 +431,26 @@ inline constexpr size_t kDory2Fp16RowBytes = kDory2KvHeads * kDory2HeadDim * 2u;
 inline constexpr size_t kDory2Tq8KPayloadBytes = kDory2KvHeads * kDory2HeadDim;        // 1024 B
 inline constexpr size_t kDory2Tq8KScaleOff = kDory2Tq8KPayloadBytes;                   // 1024 B
 inline constexpr size_t kDory2Tq8KRowBytes = kDory2Tq8KPayloadBytes + kDory2KvHeads * 2u; // 1040 B (16B-aligned)
+inline constexpr size_t kDory2Tq8VPayloadBytes = kDory2Tq8KPayloadBytes;               // 1024 B
+inline constexpr size_t kDory2Tq8VScaleOff = kDory2Tq8KScaleOff;                       // 1024 B
+inline constexpr size_t kDory2Tq8VRowBytes = kDory2Tq8KRowBytes;                       // 1040 B (16B-aligned)
 inline constexpr size_t kDory2Tq4VPayloadBytes = kDory2KvHeads * (kDory2HeadDim / 2u); // 512 B
 inline constexpr size_t kDory2Tq4VScaleOff = kDory2Tq4VPayloadBytes;                   // 512 B
 inline constexpr size_t kDory2Tq4VRowBytes = kDory2Tq4VPayloadBytes + kDory2KvHeads * 2u; // 528 B (16B-aligned)
+
+[[nodiscard]] constexpr bool dory2_is_tq_kv(Dory2KvQuant q) noexcept {
+  return q == Dory2KvQuant::BlendQ || q == Dory2KvQuant::TQ8;
+}
+
+[[nodiscard]] constexpr size_t dory2_kv_k_row_bytes(Dory2KvQuant q) noexcept {
+  return dory2_is_tq_kv(q) ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
+}
+
+[[nodiscard]] constexpr size_t dory2_kv_v_row_bytes(Dory2KvQuant q) noexcept {
+  return (q == Dory2KvQuant::TQ8)
+             ? kDory2Tq8VRowBytes
+             : ((q == Dory2KvQuant::BlendQ) ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes);
+}
 inline constexpr int32_t kDory2KvPageTokens = 16;  // 16 tokens/page (367.5 KiB/page across 15 virtual GQA layers)
 inline constexpr int32_t kDory2KvPageShift = 4;
 inline constexpr int32_t kDory2KvPageMask = kDory2KvPageTokens - 1;
@@ -584,6 +604,7 @@ class Dory2KvPagePool {
   switch (q) {
     case Dory2KvQuant::FP16: return "fp16";
     case Dory2KvQuant::BlendQ: return "blendq_tq8k_tq4v";
+    case Dory2KvQuant::TQ8: return "tq8_tq8k_tq8v";
   }
   return "fp16";
 }
@@ -595,6 +616,10 @@ class Dory2KvPagePool {
   }
   if (s == "blendq" || s == "blendq_tq8k_tq4v" || s == "tq8k_tq4v" || s == "tq8k-tq4v") {
     out = Dory2KvQuant::BlendQ;
+    return true;
+  }
+  if (s == "tq8" || s == "q8" || s == "tq8_tq8k_tq8v" || s == "tq8k_tq8v" || s == "tq8k-tq8v") {
+    out = Dory2KvQuant::TQ8;
     return true;
   }
   return false;

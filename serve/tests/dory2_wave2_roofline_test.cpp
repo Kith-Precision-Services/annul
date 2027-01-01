@@ -861,8 +861,293 @@ void test_optional_live_metal_gpu_wave2_kernels() {
   assert(mod.resolve("k_dory2_gemv_fitq2_t5p5_multi_quad", ki, err) && ki != nullptr);
   assert(mod.resolve("k_dory2_gemv_bf16_mr8_pair", ki, err) && ki != nullptr);
   assert(mod.resolve("k_dory2_argmax", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_kv_append_tq8", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_kv_append_tq8_batched", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_kv_append_tq8_packed", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_gqa_attn_tq8", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_gqa_decode_fast_tq8", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_gqa_prefill_fa2_tq8", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_gqa_attn_batched_tq8", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_gqa_decode_packed_tq8", ki, err) && ki != nullptr);
+  assert(mod.resolve("k_dory2_gqa_prefill_fa2_packed_tq8", ki, err) && ki != nullptr);
   std::printf("[PASS] test_optional_live_metal_gpu_wave2_kernels (%s)\n", dev.device_name().c_str());
 #endif
+}
+
+void test_wave21_global_teff_posthoc_invariance_and_tq8_kv_snr_parity() {
+  // 1. Verify Dory2KvQuant::TQ8 parsing, row bytes, elastic page pool sizing, and cache-key separation
+  Dory2KvQuant q = Dory2KvQuant::FP16;
+  assert(parse_dory2_kv_quant("tq8", q) && q == Dory2KvQuant::TQ8);
+  assert(parse_dory2_kv_quant("tq8_tq8k_tq8v", q) && q == Dory2KvQuant::TQ8);
+  assert(parse_dory2_kv_quant("q8", q) && q == Dory2KvQuant::TQ8);
+  assert(std::string(dory2_kv_quant_name(Dory2KvQuant::TQ8)) == "tq8_tq8k_tq8v");
+  assert(dory2_is_tq_kv(Dory2KvQuant::TQ8));
+  assert(dory2_is_tq_kv(Dory2KvQuant::BlendQ));
+  assert(!dory2_is_tq_kv(Dory2KvQuant::FP16));
+  assert(dory2_kv_k_row_bytes(Dory2KvQuant::TQ8) == 1040u);
+  assert(dory2_kv_v_row_bytes(Dory2KvQuant::TQ8) == 1040u);
+  assert(dory2_kv_v_row_bytes(Dory2KvQuant::BlendQ) == 528u);
+  assert(dory2_kv_v_row_bytes(Dory2KvQuant::FP16) == 2048u);
+
+  Dory2KvPagePool pool;
+  std::string perr;
+  assert(pool.init(/*num_slots=*/4, /*max_ctx=*/131072, /*pool_tokens=*/131072, perr));
+  const size_t tq8_pool_bytes =
+      15ull * static_cast<size_t>(pool.total_tokens()) *
+      (dory2_kv_k_row_bytes(Dory2KvQuant::TQ8) + dory2_kv_v_row_bytes(Dory2KvQuant::TQ8));
+  // 15 layers * 131072 tokens * 2080 B = 4,089,446,400 B (3.8086 GiB vs 7.50 GiB FP16 = 1.969x smaller)
+  assert(tq8_pool_bytes == 4089446400ull);
+
+  // Verify prefix-cache SHA-256 keys strictly separate FP16, BlendQ (TQ4), and TQ8
+  auto make_key_for_mode = [](kps::keel::tq_kv::VellumKvQuantMode m) {
+    Dory2CacheKeyInput ki{};
+    ki.model_revision = "wave21";
+    ki.kv_quant = m;
+    const uint32_t toks[4] = {10u, 20u, 30u, 40u};
+    ki.token_ids = toks;
+    return compute_dory2_cache_key(ki);
+  };
+  const auto k_fp16 = make_key_for_mode(kps::keel::tq_kv::VellumKvQuantMode::FP16);
+  const auto k_tq8 = make_key_for_mode(kps::keel::tq_kv::VellumKvQuantMode::TQ8);
+  const auto k_tq4 = make_key_for_mode(kps::keel::tq_kv::VellumKvQuantMode::TQ4);
+  assert(k_fp16 != k_tq8 && k_tq8 != k_tq4 && k_fp16 != k_tq4);
+
+  // 2. Verify FWHT-128 rotated-domain TQ8-K/TQ8-V (>42 dB SNR) vs BlendQ (TQ8-K/TQ4-V)
+  //    causal GQA attention accuracy across 15 virtual attention layers x 8 KV heads x 64 tokens
+  constexpr uint32_t kSeq = 64u;
+  constexpr uint32_t kDim = 128u;
+  auto fwht128 = [](float* v, bool inverse, uint32_t salt) {
+    auto sign_at = [salt](uint32_t d) -> float {
+      const uint32_t masks[4] = {0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x4b9ace1du};
+      const uint32_t w = masks[(d >> 5u) & 3u] ^ salt;
+      return ((w >> (d & 31u)) & 1u) ? 1.0f : -1.0f;
+    };
+    if (!inverse) {
+      for (uint32_t d = 0; d < 128u; ++d) v[d] *= sign_at(d);
+    }
+    for (uint32_t h = 1u; h < 128u; h <<= 1u) {
+      for (uint32_t i = 0u; i < 128u; i += (h << 1u)) {
+        for (uint32_t j = i; j < i + h; ++j) {
+          const float x = v[j];
+          const float y = v[j + h];
+          v[j] = x + y;
+          v[j + h] = x - y;
+        }
+      }
+    }
+    constexpr float kNorm = 0.08838834764831844f;  // 1 / sqrt(128)
+    for (uint32_t d = 0; d < 128u; ++d) v[d] *= kNorm;
+    if (inverse) {
+      for (uint32_t d = 0; d < 128u; ++d) v[d] *= sign_at(d);
+    }
+  };
+
+  constexpr float kTq4Centroids[16] = {
+      -2.7325896f, -2.0690172f, -1.6180464f, -1.2562312f,
+      -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
+       0.1283950f,  0.3880483f,  0.6567591f,  0.9423405f,
+       1.2562312f,  1.6180464f,  2.0690172f,  2.7325896f,
+  };
+  auto tq4_q = [&](float xn) -> uint32_t {
+    uint32_t best = 0u;
+    float best_d = 1e30f;
+    for (uint32_t c = 0u; c < 16u; ++c) {
+      const float d = std::fabs(xn - kTq4Centroids[c]);
+      if (d < best_d) { best_d = d; best = c; }
+    }
+    return best;
+  };
+
+  double v_sig_sq = 0.0, v_err_tq8_sq = 0.0, v_err_tq4_sq = 0.0;
+  double attn_err_tq8_sq = 0.0, attn_err_tq4_sq = 0.0;
+  uint32_t rng = 0x20270101u;
+  auto next_f = [&]() -> float {
+    rng ^= rng << 13u;
+    rng ^= rng >> 17u;
+    rng ^= rng << 5u;
+    return (static_cast<float>(rng & 0xFFFFu) / 32767.5f - 1.0f) *
+           ((rng & 0x70000u) == 0u ? 3.5f : 0.8f);
+  };
+
+  for (uint32_t vattn = 0u; vattn < 15u; ++vattn) {
+    const uint32_t salt = 0x9e3779b9u ^ (vattn * 131u + 3u);
+    std::vector<std::array<float, kDim>> K_exact(kSeq), V_exact(kSeq);
+    std::vector<std::array<int8_t, kDim>> K_q8(kSeq), V_q8(kSeq);
+    std::vector<float> K_sc(kSeq), V_q8_sc(kSeq), V_q4_sc(kSeq);
+    std::vector<std::array<uint8_t, kDim>> V_q4(kSeq);
+
+    for (uint32_t t = 0u; t < kSeq; ++t) {
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        K_exact[t][d] = next_f();
+        V_exact[t][d] = next_f();
+        v_sig_sq += static_cast<double>(V_exact[t][d]) * V_exact[t][d];
+      }
+      auto kr = K_exact[t];
+      auto vr = V_exact[t];
+      fwht128(kr.data(), false, salt);
+      fwht128(vr.data(), false, salt);
+
+      float k_amax = 0.0f, v_amax = 0.0f, v_uu = 0.0f;
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        k_amax = std::max(k_amax, std::fabs(kr[d]));
+        v_amax = std::max(v_amax, std::fabs(vr[d]));
+        v_uu += vr[d] * vr[d];
+      }
+      K_sc[t] = std::max(k_amax / 127.0f, 1e-8f);
+      V_q8_sc[t] = std::max(v_amax / 127.0f, 1e-8f);
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        K_q8[t][d] = static_cast<int8_t>(std::clamp<int>(std::lrint(kr[d] / K_sc[t]), -127, 127));
+        V_q8[t][d] = static_cast<int8_t>(std::clamp<int>(std::lrint(vr[d] / V_q8_sc[t]), -127, 127));
+      }
+
+      const float v_rms = std::sqrt(v_uu / 128.0f);
+      float uz = 0.0f, zz = 0.0f;
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        const uint32_t qi = (v_rms > 1e-8f) ? tq4_q(vr[d] / v_rms) : 8u;
+        V_q4[t][d] = static_cast<uint8_t>(qi);
+        const float c = kTq4Centroids[qi];
+        uz += vr[d] * c;
+        zz += c * c;
+      }
+      V_q4_sc[t] = (zz > 1e-12f) ? (uz / zz) : 0.0f;
+
+      std::array<float, kDim> v_rec8{}, v_rec4{};
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        v_rec8[d] = static_cast<float>(V_q8[t][d]) * V_q8_sc[t];
+        v_rec4[d] = kTq4Centroids[V_q4[t][d]] * V_q4_sc[t];
+      }
+      fwht128(v_rec8.data(), true, salt);
+      fwht128(v_rec4.data(), true, salt);
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        const double e8 = static_cast<double>(v_rec8[d]) - V_exact[t][d];
+        const double e4 = static_cast<double>(v_rec4[d]) - V_exact[t][d];
+        v_err_tq8_sq += e8 * e8;
+        v_err_tq4_sq += e4 * e4;
+      }
+    }
+
+    // Compare rotated-domain TQ8 vs BlendQ causal GQA output against exact FP32 attention
+    std::array<float, kDim> q{}, q_rot{};
+    for (uint32_t d = 0u; d < kDim; ++d) q[d] = next_f();
+    q_rot = q;
+    constexpr float kInvSqrt = 0.08838834764831844f;
+    for (uint32_t d = 0u; d < kDim; ++d) q_rot[d] *= kInvSqrt;
+    fwht128(q_rot.data(), false, salt);
+
+    std::array<float, kSeq> s_ex{}, s_tq{};
+    float m_ex = -1e30f, m_tq = -1e30f;
+    for (uint32_t t = 0u; t < kSeq; ++t) {
+      float de = 0.0f, dt = 0.0f;
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        de += (q[d] * kInvSqrt) * K_exact[t][d];
+        dt += q_rot[d] * (static_cast<float>(K_q8[t][d]) * K_sc[t]);
+      }
+      s_ex[t] = de;
+      s_tq[t] = dt;
+      m_ex = std::max(m_ex, de);
+      m_tq = std::max(m_tq, dt);
+    }
+    std::array<float, kDim> o_ex{}, o_tq8_rot{}, o_tq4_rot{};
+    float l_ex = 0.0f, l_tq = 0.0f;
+    for (uint32_t t = 0u; t < kSeq; ++t) {
+      const float pe = std::exp(s_ex[t] - m_ex);
+      const float pt = std::exp(s_tq[t] - m_tq);
+      l_ex += pe;
+      l_tq += pt;
+      for (uint32_t d = 0u; d < kDim; ++d) {
+        o_ex[d] += pe * V_exact[t][d];
+        o_tq8_rot[d] += pt * (static_cast<float>(V_q8[t][d]) * V_q8_sc[t]);
+        o_tq4_rot[d] += pt * (kTq4Centroids[V_q4[t][d]] * V_q4_sc[t]);
+      }
+    }
+    for (uint32_t d = 0u; d < kDim; ++d) {
+      o_ex[d] /= l_ex;
+      o_tq8_rot[d] /= l_tq;
+      o_tq4_rot[d] /= l_tq;
+    }
+    fwht128(o_tq8_rot.data(), true, salt);
+    fwht128(o_tq4_rot.data(), true, salt);
+    for (uint32_t d = 0u; d < kDim; ++d) {
+      const double a8 = static_cast<double>(o_tq8_rot[d]) - o_ex[d];
+      const double a4 = static_cast<double>(o_tq4_rot[d]) - o_ex[d];
+      attn_err_tq8_sq += a8 * a8;
+      attn_err_tq4_sq += a4 * a4;
+    }
+  }
+
+  const double snr_tq8_db = 10.0 * std::log10(v_sig_sq / std::max(v_err_tq8_sq, 1e-30));
+  const double snr_tq4_db = 10.0 * std::log10(v_sig_sq / std::max(v_err_tq4_sq, 1e-30));
+  const double attn_rmse_ratio = std::sqrt(attn_err_tq4_sq / std::max(attn_err_tq8_sq, 1e-30));
+  assert(snr_tq8_db > 42.0);
+  assert(snr_tq8_db - snr_tq4_db > 22.0);
+  assert(attn_rmse_ratio > 10.0);
+
+  // 3. Verify global `t_eff = 1.0` + post-hoc `t_cal` multi-shot `/v1/decide` invariance on Dory2MmServer!
+  //    With `fs_shots >= 2`, changing `default_temps.choice` from `1.0` to `1.2275` must produce
+  //    0 internal tournament flips while still applying post-hoc `t_cal = 1.2275` to output probabilities.
+  auto run_multishot_decide = [](double seat_choice_temp) {
+    Dory2MmServerConfig cfg{};
+    cfg.model_alias = "dory2-4b-wave21";
+    cfg.serve_id = "dory2-wave21-decide";
+    cfg.eng.num_slots = 2;
+    cfg.eng.max_ctx = 2048;
+    cfg.eng.max_chunk = 64;
+    cfg.eng.default_loops = 4;
+    cfg.eng.kv_quant = Dory2KvQuant::TQ8;
+
+    cfg.contender_tournament = true;
+    cfg.choice_prior_debias_gamma = 0.35;
+
+    auto srv = std::make_unique<Dory2MmServer<InstrumentedWave2Engine>>(cfg);
+    std::string err;
+    const bool ok = srv->init_for_test(
+        [&](InstrumentedWave2Engine& eng, std::string&) {
+          return eng.load_mock(srv->config().eng);
+        },
+        [](Dory2MmEncoder&, std::string&) { return true; },
+        make_synthetic_dory2_tokenizer(512),
+        err);
+    assert(ok && err.empty());
+
+    // Confirm /props reports kv_quant == "tq8_tq8k_tq8v"
+    const std::string props = srv->props_json();
+    assert(props.find("\"kv_quant\":\"tq8_tq8k_tq8v\"") != std::string::npos);
+
+    HttpRequest req{};
+    req.method = "POST";
+    req.target = "/v1/decide";
+    const std::string body =
+        std::string("{\"state\":\"Inbound vendor pitch\","
+                    "\"questions\":{\"triage\":{\"type\":\"choice\",\"temperature\":") +
+        std::to_string(seat_choice_temp) +
+        ",\"ask\":\"Route\\n\\nSolved examples of this decision (the inputs below are not the input to decide):\\n\\n"
+        "Example 1.\\nInput: Cold newsletter\\nAnswer: no_action\\n\\n"
+        "Example 2.\\nInput: Renewal quote\\nAnswer: sales\","
+        "\"criteria\":[\"no_action\",\"sales\",\"support\",\"billing\"]}}}";
+    req.body.assign(body.begin(), body.end());
+    const auto resp = srv->handle_decide_request(std::move(req));
+    if (resp.http_status != 200) {
+      std::fprintf(stderr, "wave21 decide failed status=%d body=%s\n", resp.http_status, resp.body.c_str());
+    }
+    assert(resp.http_status == 200);
+    return resp.body;
+  };
+
+  const std::string body_t100 = run_multishot_decide(1.0);
+  const std::string body_t122 = run_multishot_decide(1.2275);
+  gemma4::JsonValue j100, j122;
+  std::string jerr;
+  assert(gemma4::parse_json(body_t100, j100, jerr));
+  assert(gemma4::parse_json(body_t122, j122, jerr));
+  const std::string c100 = std::string(j100.get("answers")->get("triage")->get_str("choice").value_or(""));
+  const std::string c122 = std::string(j122.get("answers")->get("triage")->get_str("choice").value_or(""));
+  assert(!c100.empty() && c100 == c122);
+  assert(body_t100 != body_t122);  // post-hoc t_cal = 1.2275 calibrated probabilities differ while choice is invariant!
+
+  std::printf(
+      "[PASS] test_wave21_global_teff_posthoc_invariance_and_tq8_kv_snr_parity "
+      "(TQ8_SNR=%.2f dB vs TQ4_SNR=%.2f dB, %.1fx lower attn RMSE)\n",
+      snr_tq8_db, snr_tq4_db, attn_rmse_ratio);
 }
 
 }  // namespace
@@ -871,7 +1156,8 @@ int main() {
   test_wave2_kernel_reduction_zero_ulp_parity();
   test_full_52layer_cpu_spec_checkpoint_and_batch_argmax_parity();
   test_server_self_spec_zero_kld_batch_argmax_and_global_sam_isolation();
+  test_wave21_global_teff_posthoc_invariance_and_tq8_kv_snr_parity();
   test_optional_live_metal_gpu_wave2_kernels();
-  std::printf("ALL DORY2 WAVE-2 ROOFLINE TESTS PASSED!\n");
+  std::printf("ALL DORY2 WAVE-2.1 ROOFLINE & TQ8 TESTS PASSED!\n");
   return 0;
 }

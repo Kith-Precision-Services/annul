@@ -200,8 +200,8 @@ class Dory2MetalEngine {
       err = "dory2-metal: invalid slots / ctx / chunk parameters";
       return false;
     }
-    if (opts_.elastic_kv && opts_.kv_quant != Dory2KvQuant::BlendQ) {
-      err = "dory2-metal: elastic_kv requires kv_quant == BlendQ";
+    if (opts_.elastic_kv && !dory2_is_tq_kv(opts_.kv_quant)) {
+      err = "dory2-metal: elastic_kv requires kv_quant == BlendQ or TQ8";
       return false;
     }
 
@@ -3007,15 +3007,33 @@ class Dory2MetalEngine {
            req("k_dory2_gqa_attn_batched", k_gqa_attn_batched_) &&
            req("k_dory2_gqa_decode_packed", k_gqa_decode_packed_) &&
            req("k_dory2_gqa_prefill_fa2_packed", k_gqa_prefill_fa2_packed_) &&
-           req("k_dory2_kv_append_blendq", k_kv_append_blendq_) &&
-           req("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_) &&
-           req("k_dory2_kv_append_blendq_packed", k_kv_append_blendq_packed_) &&
-           req("k_dory2_gqa_attn_blendq", k_gqa_attn_blendq_) &&
-           req("k_dory2_gqa_decode_fast_blendq", k_gqa_decode_fast_blendq_) &&
-           req("k_dory2_gqa_prefill_fa2_blendq", k_gqa_prefill_fa2_blendq_) &&
-           req("k_dory2_gqa_attn_batched_blendq", k_gqa_attn_batched_blendq_) &&
-           req("k_dory2_gqa_decode_packed_blendq", k_gqa_decode_packed_blendq_) &&
-           req("k_dory2_gqa_prefill_fa2_packed_blendq", k_gqa_prefill_fa2_packed_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_kv_append_tq8"
+                                                     : "k_dory2_kv_append_blendq",
+               k_kv_append_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_kv_append_tq8_batched"
+                                                     : "k_dory2_kv_append_blendq_batched",
+               k_kv_append_blendq_batched_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_kv_append_tq8_packed"
+                                                     : "k_dory2_kv_append_blendq_packed",
+               k_kv_append_blendq_packed_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_gqa_attn_tq8"
+                                                     : "k_dory2_gqa_attn_blendq",
+               k_gqa_attn_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_gqa_decode_fast_tq8"
+                                                     : "k_dory2_gqa_decode_fast_blendq",
+               k_gqa_decode_fast_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_gqa_prefill_fa2_tq8"
+                                                     : "k_dory2_gqa_prefill_fa2_blendq",
+               k_gqa_prefill_fa2_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_gqa_attn_batched_tq8"
+                                                     : "k_dory2_gqa_attn_batched_blendq",
+               k_gqa_attn_batched_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_gqa_decode_packed_tq8"
+                                                     : "k_dory2_gqa_decode_packed_blendq",
+               k_gqa_decode_packed_blendq_) &&
+           req((opts_.kv_quant == Dory2KvQuant::TQ8) ? "k_dory2_gqa_prefill_fa2_packed_tq8"
+                                                     : "k_dory2_gqa_prefill_fa2_packed_blendq",
+               k_gqa_prefill_fa2_packed_blendq_) &&
            req("k_dory2_seam_entry", k_seam_entry_) &&
            req("k_dory2_state_update_exit", k_state_update_exit_) &&
            req("k_dory2_argmax", k_argmax_) &&
@@ -3641,7 +3659,10 @@ class Dory2MetalEngine {
   }
 
   [[nodiscard]] bool is_blendq() const noexcept {
-    return opts_.kv_quant == Dory2KvQuant::BlendQ;
+    return dory2_is_tq_kv(opts_.kv_quant);
+  }
+  [[nodiscard]] bool is_tq8_kv() const noexcept {
+    return opts_.kv_quant == Dory2KvQuant::TQ8;
   }
 
   [[nodiscard]] bool is_elastic_kv() const noexcept {
@@ -3745,11 +3766,11 @@ class Dory2MetalEngine {
   }
 
   [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
-    return is_blendq() ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
+    return dory2_kv_k_row_bytes(opts_.kv_quant);
   }
 
   [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
-    return is_blendq() ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes;
+    return dory2_kv_v_row_bytes(opts_.kv_quant);
   }
 
   [[nodiscard]] bool allocate_runtime_state(std::string& err) {

@@ -616,7 +616,8 @@ __device__ __forceinline__ void dory_gqa_decode_blendq_warp32_core(
     uint32_t tid,
     float* s_m,
     float* s_l,
-    float s_o[8][128]) noexcept {
+    float s_o[8][128],
+    bool v_is_tq8 = false) noexcept {
   const uint32_t wid = tid >> 5u;
   const uint32_t lane = tid & 31u;
   const uint32_t salt = dory_tq_kv_salt(vattn, kvh);
@@ -634,8 +635,10 @@ __device__ __forceinline__ void dory_gqa_decode_blendq_warp32_core(
 
   const size_t k_head_off = static_cast<size_t>(kvh) * 128ull;
   const size_t k_sc_off = static_cast<size_t>(kDoryTq8KScaleOff) + static_cast<size_t>(kvh) * 2ull;
-  const size_t v_head_off = static_cast<size_t>(kvh) * 64ull;
-  const size_t v_sc_off = static_cast<size_t>(kDoryTq4VScaleOff) + static_cast<size_t>(kvh) * 2ull;
+  const size_t v_row_bytes = v_is_tq8 ? kDoryTq8KRowBytes : kDoryTq4VRowBytes;
+  const size_t v_head_off = v_is_tq8 ? k_head_off : (static_cast<size_t>(kvh) * 64ull);
+  const size_t v_sc_off =
+      static_cast<size_t>(v_is_tq8 ? kDoryTq8KScaleOff : kDoryTq4VScaleOff) + static_cast<size_t>(kvh) * 2ull;
 
   for (uint32_t tt = wid; tt < seq_len; tt += 8u) {
     const uint32_t phys_tok = dory2_phys_tok(tt, page_table);
@@ -653,14 +656,23 @@ __device__ __forceinline__ void dory_gqa_decode_blendq_warp32_core(
     const float alpha = expf(m_max - m_new);
     const float p = expf(score - m_new);
 
-    const uint8_t* v_row = v_cache + static_cast<size_t>(phys_tok) * kDoryTq4VRowBytes;
-    const uint16_t vpk = reinterpret_cast<const uint16_t*>(v_row + v_head_off)[lane];
+    const uint8_t* v_row = v_cache + static_cast<size_t>(phys_tok) * v_row_bytes;
     const float v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
     const float pv = p * v_sc;
-    const float c0 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>(vpk & 0xfu), 16);
-    const float c1 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 4u) & 0xfu), 16);
-    const float c2 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 8u) & 0xfu), 16);
-    const float c3 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 12u) & 0xfu), 16);
+    float c0, c1, c2, c3;
+    if (v_is_tq8) {
+      const uint32_t vpk4 = reinterpret_cast<const uint32_t*>(v_row + v_head_off)[lane];
+      c0 = static_cast<float>(static_cast<int8_t>(vpk4 & 0xffu));
+      c1 = static_cast<float>(static_cast<int8_t>((vpk4 >> 8u) & 0xffu));
+      c2 = static_cast<float>(static_cast<int8_t>((vpk4 >> 16u) & 0xffu));
+      c3 = static_cast<float>(static_cast<int8_t>((vpk4 >> 24u) & 0xffu));
+    } else {
+      const uint16_t vpk = reinterpret_cast<const uint16_t*>(v_row + v_head_off)[lane];
+      c0 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>(vpk & 0xfu), 16);
+      c1 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 4u) & 0xfu), 16);
+      c2 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 8u) & 0xfu), 16);
+      c3 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 12u) & 0xfu), 16);
+    }
     acc.x = fmaf(pv, c0, acc.x * alpha);
     acc.y = fmaf(pv, c1, acc.y * alpha);
     acc.z = fmaf(pv, c2, acc.z * alpha);
@@ -1908,7 +1920,7 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_blendq(
 // Rotates Q ONCE via FWHT-128 on entry, unpacks BN=32 TQ8 K / TQ4 V into SMEM for Tensor Core
 // QK^T and PV, and inverse-rotates O ONCE via FWHT-128 on exit reusing aliased SMEM.
 // Grid: (8, ceil(T / 16), 1), Block: (96, 1, 1).
-__global__ void __launch_bounds__(96) k_dory2_gqa_prefill_fa2_blendq(
+__device__ __forceinline__ void dory_gqa_prefill_fa2_tq_impl(
     const float* __restrict__ q,
     const uint8_t* __restrict__ k_cache,
     const uint8_t* __restrict__ v_cache,
@@ -1916,7 +1928,8 @@ __global__ void __launch_bounds__(96) k_dory2_gqa_prefill_fa2_blendq(
     uint32_t T,
     uint32_t pos,
     uint32_t vattn,
-    const int32_t* __restrict__ page_table) {
+    const int32_t* __restrict__ page_table,
+    bool v_is_tq8) noexcept {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t kvh = blockIdx.x;
   const uint32_t t0 = blockIdx.y * 16u;
@@ -2011,13 +2024,24 @@ __global__ void __launch_bounds__(96) k_dory2_gqa_prefill_fa2_blendq(
         kv_h.x = pack_f32x2_to_f16x2(k0, k1);
         kv_h.y = pack_f32x2_to_f16x2(k2, k3);
 
-        const uint8_t* v_row = v_cache + static_cast<size_t>(phys_tok) * kDoryTq4VRowBytes;
-        const uint16_t vpk = reinterpret_cast<const uint16_t*>(v_row + v_head_off)[lane];
-        const float v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
-        const float v0 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>(vpk & 0xfu), 16) * v_sc;
-        const float v1 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 4u) & 0xfu), 16) * v_sc;
-        const float v2 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 8u) & 0xfu), 16) * v_sc;
-        const float v3 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 12u) & 0xfu), 16) * v_sc;
+        float v0, v1, v2, v3;
+        if (v_is_tq8) {
+          const uint8_t* v_row = v_cache + static_cast<size_t>(phys_tok) * kDoryTq8KRowBytes;
+          const uint32_t vpk4 = reinterpret_cast<const uint32_t*>(v_row + k_head_off)[lane];
+          const float v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + k_sc_off));
+          v0 = static_cast<float>(static_cast<int8_t>(vpk4 & 0xffu)) * v_sc;
+          v1 = static_cast<float>(static_cast<int8_t>((vpk4 >> 8u) & 0xffu)) * v_sc;
+          v2 = static_cast<float>(static_cast<int8_t>((vpk4 >> 16u) & 0xffu)) * v_sc;
+          v3 = static_cast<float>(static_cast<int8_t>((vpk4 >> 24u) & 0xffu)) * v_sc;
+        } else {
+          const uint8_t* v_row = v_cache + static_cast<size_t>(phys_tok) * kDoryTq4VRowBytes;
+          const uint16_t vpk = reinterpret_cast<const uint16_t*>(v_row + v_head_off)[lane];
+          const float v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
+          v0 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>(vpk & 0xfu), 16) * v_sc;
+          v1 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 4u) & 0xfu), 16) * v_sc;
+          v2 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 8u) & 0xfu), 16) * v_sc;
+          v3 = __shfl_sync(0xffffffffu, lut_c, static_cast<int>((vpk >> 12u) & 0xfu), 16) * v_sc;
+        }
         vv_h.x = pack_f32x2_to_f16x2(v0, v1);
         vv_h.y = pack_f32x2_to_f16x2(v2, v3);
       }
@@ -2193,8 +2217,102 @@ __global__ void __launch_bounds__(96) k_dory2_gqa_prefill_fa2_blendq(
     }
   }
 #else
-  (void)q; (void)k_cache; (void)v_cache; (void)out; (void)T; (void)pos; (void)vattn; (void)page_table;
+  (void)q; (void)k_cache; (void)v_cache; (void)out; (void)T; (void)pos; (void)vattn; (void)v_is_tq8; (void)page_table;
 #endif
+}
+
+__global__ void __launch_bounds__(96) k_dory2_gqa_prefill_fa2_blendq(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn,
+    const int32_t* __restrict__ page_table) {
+  dory_gqa_prefill_fa2_tq_impl(q, k_cache, v_cache, out, T, pos, vattn, page_table, false);
+}
+
+__global__ void __launch_bounds__(96) k_dory2_gqa_prefill_fa2_tq8(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn,
+    const int32_t* __restrict__ page_table) {
+  dory_gqa_prefill_fa2_tq_impl(q, k_cache, v_cache, out, T, pos, vattn, page_table, true);
+}
+
+__global__ void __launch_bounds__(64) k_dory2_kv_append_tq8(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn,
+    const int32_t* __restrict__ page_table) {
+  const uint32_t kvh = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  if (kvh >= static_cast<uint32_t>(kDoryAttnKvHeads) || t >= T) return;
+  const uint32_t wid = threadIdx.x >> 5u;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u);
+  const uint32_t salt = dory_tq_kv_salt(vattn, kvh);
+  const uint32_t phys_tok = dory2_phys_tok(pos + t, page_table);
+  const size_t in_off = (static_cast<size_t>(t) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim;
+  if (wid == 0u) {
+    const float4 kv = reinterpret_cast<const float4*>(k_in + in_off)[lane];
+    uint8_t* k_row = k_cache + static_cast<size_t>(phys_tok) * kDoryTq8KRowBytes;
+    dory_tq8_quant_store_warp32(kv, k_row, kvh, lane, salt);
+  } else {
+    const float4 vv = reinterpret_cast<const float4*>(v_in + in_off)[lane];
+    uint8_t* v_row = v_cache + static_cast<size_t>(phys_tok) * kDoryTq8KRowBytes;
+    dory_tq8_quant_store_warp32(vv, v_row, kvh, lane, salt);
+  }
+}
+
+__global__ void __launch_bounds__(256) k_dory2_gqa_decode_fast_tq8(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn,
+    const int32_t* __restrict__ page_table) {
+  const uint32_t qh = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || t >= T) return;
+  __shared__ float s_m[8];
+  __shared__ float s_l[8];
+  __shared__ float s_o[8][128];
+  const size_t q_base = (static_cast<size_t>(t) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
+  dory_gqa_decode_blendq_warp32_core(
+      q + q_base, k_cache, v_cache, out + q_base, page_table,
+      qh / 3u, pos + t + 1u, vattn, threadIdx.x, s_m, s_l, s_o, true);
+}
+
+__global__ void __launch_bounds__(256) k_dory2_gqa_attn_tq8(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn,
+    const int32_t* __restrict__ page_table) {
+  const uint32_t qh = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || t >= T) return;
+  __shared__ float s_m[8];
+  __shared__ float s_l[8];
+  __shared__ float s_o[8][128];
+  const size_t q_base = (static_cast<size_t>(t) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
+  dory_gqa_decode_blendq_warp32_core(
+      q + q_base, k_cache, v_cache, out + q_base, page_table,
+      qh / 3u, pos + t + 1u, vattn, threadIdx.x, s_m, s_l, s_o, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -4002,7 +4120,79 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_blendq(
   const size_t q_base = (static_cast<size_t>(b) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
   dory_gqa_decode_blendq_warp32_core(
       q + q_base, k_cache, v_cache, out + q_base, pt,
-      qh / 3u, seq_len, vattn, threadIdx.x, s_m, s_l, s_o);
+      qh / 3u, seq_len, vattn, threadIdx.x, s_m, s_l, s_o, false);
+}
+
+__global__ void __launch_bounds__(64) k_dory2_kv_append_tq8_batched(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const uint64_t* __restrict__ slot_kv_k_ptrs,
+    const uint64_t* __restrict__ slot_kv_v_ptrs,
+    const int32_t* __restrict__ batch_slots,
+    const uint32_t* __restrict__ batch_pos,
+    uint32_t vattn,
+    uint32_t kv_layer_stride,
+    uint32_t B,
+    const int32_t* __restrict__ page_table,
+    uint32_t page_table_stride) {
+  const uint32_t kvh = blockIdx.x;
+  const uint32_t b = blockIdx.y;
+  if (kvh >= static_cast<uint32_t>(kDoryAttnKvHeads) || b >= B) return;
+  const uint32_t wid = threadIdx.x >> 5u;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u);
+  const int32_t sl = batch_slots[b];
+  const uint32_t pos = batch_pos[b];
+  const int32_t* pt =
+      (page_table != nullptr) ? (page_table + static_cast<size_t>(sl) * page_table_stride) : nullptr;
+  const uint32_t phys_tok = dory2_phys_tok(pos, pt);
+  const uint32_t salt = dory_tq_kv_salt(vattn, kvh);
+  const size_t in_off = (static_cast<size_t>(b) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim;
+  const size_t kv_off =
+      (static_cast<size_t>(vattn) * kv_layer_stride + phys_tok) * kDoryTq8KRowBytes;
+  if (wid == 0u) {
+    const float4 kv = reinterpret_cast<const float4*>(k_in + in_off)[lane];
+    uint8_t* k_row = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slot_kv_k_ptrs[sl])) + kv_off;
+    dory_tq8_quant_store_warp32(kv, k_row, kvh, lane, salt);
+  } else {
+    const float4 vv = reinterpret_cast<const float4*>(v_in + in_off)[lane];
+    uint8_t* v_row = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slot_kv_v_ptrs[sl])) + kv_off;
+    dory_tq8_quant_store_warp32(vv, v_row, kvh, lane, salt);
+  }
+}
+
+__global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_tq8(
+    const float* __restrict__ q,
+    const uint64_t* __restrict__ slot_kv_k_ptrs,
+    const uint64_t* __restrict__ slot_kv_v_ptrs,
+    const int32_t* __restrict__ batch_slots,
+    const uint32_t* __restrict__ batch_pos,
+    float* __restrict__ out,
+    uint32_t vattn,
+    uint32_t kv_layer_stride,
+    uint32_t B,
+    const int32_t* __restrict__ page_table,
+    uint32_t page_table_stride) {
+  const uint32_t qh = blockIdx.x;
+  const uint32_t b = blockIdx.y;
+  if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || b >= B) return;
+  const int32_t sl = batch_slots[b];
+  const uint32_t seq_len = batch_pos[b] + 1u;
+  const size_t layer_bytes = static_cast<size_t>(kv_layer_stride) * kDoryTq8KRowBytes;
+  const uint8_t* k_cache =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_kv_k_ptrs[sl])) +
+      static_cast<size_t>(vattn) * layer_bytes;
+  const uint8_t* v_cache =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_kv_v_ptrs[sl])) +
+      static_cast<size_t>(vattn) * layer_bytes;
+  const int32_t* pt =
+      (page_table != nullptr) ? (page_table + static_cast<size_t>(sl) * page_table_stride) : nullptr;
+  __shared__ float s_m[8];
+  __shared__ float s_l[8];
+  __shared__ float s_o[8][128];
+  const size_t q_base = (static_cast<size_t>(b) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
+  dory_gqa_decode_blendq_warp32_core(
+      q + q_base, k_cache, v_cache, out + q_base, pt,
+      qh / 3u, seq_len, vattn, threadIdx.x, s_m, s_l, s_o, true);
 }
 
 

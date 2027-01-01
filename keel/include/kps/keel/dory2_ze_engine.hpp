@@ -144,8 +144,8 @@ class Dory2ZeEngine {
       err = "dory2-ze: invalid slots / ctx / chunk parameters";
       return false;
     }
-    if (opts_.elastic_kv && opts_.kv_quant != Dory2KvQuant::BlendQ) {
-      err = "dory2-ze: elastic_kv requires BlendQ KV (--kv-quant blendq)";
+    if (opts_.elastic_kv && !dory2_is_tq_kv(opts_.kv_quant)) {
+      err = "dory2-ze: elastic_kv requires BlendQ or TQ8 KV (--kv-quant blendq|tq8)";
       return false;
     }
     const std::string zebin = !opts_.zebin_path.empty()
@@ -2428,12 +2428,17 @@ class Dory2ZeEngine {
     k_unpack_t5p5_i8_ = mod_.find_kernel("k_dory2_unpack_t5p5_i8");
     k_gemm_i8_dpas_ = mod_.find_kernel("k_dory2_gemm_i8_dpas");
     if (use_blendq_kv()) {
-      if (!req("k_dory2_kv_append_blendq", k_kv_append_blendq_) ||
-          !req("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_) ||
-          !req("k_dory2_gqa_attn_blendq", k_gqa_attn_blendq_) ||
-          !req("k_dory2_gqa_decode_fast_blendq", k_gqa_decode_fast_blendq_) ||
-          !req("k_dory2_gqa_prefill_fa2_blendq", k_gqa_prefill_fa2_blendq_) ||
-          !req("k_dory2_gqa_attn_batched_blendq", k_gqa_attn_batched_blendq_)) {
+      const char* sfx = (opts_.kv_quant == Dory2KvQuant::TQ8) ? "_tq8" : "_blendq";
+      if (!req((std::string("k_dory2_kv_append") + sfx).c_str(), k_kv_append_blendq_) ||
+          !req((std::string("k_dory2_kv_append") + sfx + "_batched").c_str(),
+               k_kv_append_blendq_batched_) ||
+          !req((std::string("k_dory2_gqa_attn") + sfx).c_str(), k_gqa_attn_blendq_) ||
+          !req((std::string("k_dory2_gqa_decode_fast") + sfx).c_str(),
+               k_gqa_decode_fast_blendq_) ||
+          !req((std::string("k_dory2_gqa_prefill_fa2") + sfx).c_str(),
+               k_gqa_prefill_fa2_blendq_) ||
+          !req((std::string("k_dory2_gqa_attn_batched") + sfx).c_str(),
+               k_gqa_attn_batched_blendq_)) {
         return false;
       }
     } else {
@@ -4768,16 +4773,16 @@ class Dory2ZeEngine {
   const catalyst_ze::ZeKernelInfo* k_gdp_gated_rmsnorm_ = nullptr;
   const catalyst_ze::ZeKernelInfo* k_gdp_step_m1_fused_ = nullptr;
   [[nodiscard]] bool use_blendq_kv() const noexcept {
-    return opts_.kv_quant == Dory2KvQuant::BlendQ;
+    return dory2_is_tq_kv(opts_.kv_quant);
   }
   [[nodiscard]] bool use_elastic_kv() const noexcept {
     return opts_.elastic_kv && kv_pool_.active();
   }
   [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
-    return use_blendq_kv() ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
+    return dory2_kv_k_row_bytes(opts_.kv_quant);
   }
   [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
-    return use_blendq_kv() ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes;
+    return dory2_kv_v_row_bytes(opts_.kv_quant);
   }
   [[nodiscard]] uint32_t kv_layer_stride_tokens() const noexcept {
     return use_elastic_kv() ? static_cast<uint32_t>(kv_pool_.total_tokens())
