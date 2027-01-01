@@ -1036,6 +1036,9 @@ void run_peer_to_executor_fullstack_loopback_case(bool is_looped, bool inkwell_d
 
   // 1. Run TWO concurrent annul_vellum_peer::generate_turn threads across the real socketpair +
   //    4-slot 0600 MappedVerifyRows file, exercising WideMultiDraftCohort -> Kind::multi_draft!
+  //    A tiny 2 ms decode delay prevents t1 from finishing all 61 synthetic tokens before t2 gets
+  //    scheduled on contended 2-core CI runners.
+  backend.set_decode_delay_ms(2);
   peer::MiniWideToolResult r1{}, r2{};
   std::atomic<int> start_ready{0};
   std::thread t1([&] {
@@ -1056,6 +1059,7 @@ void run_peer_to_executor_fullstack_loopback_case(bool is_looped, bool inkwell_d
   });
   t1.join();
   t2.join();
+  backend.set_decode_delay_ms(0);
 
   assert(r1.tool_name == "read_file" && r1.arguments == "{\"path\":\"example.txt\"}");
   assert(r2.tool_name == "read_file" && r2.arguments == "{\"path\":\"example.txt\"}");
