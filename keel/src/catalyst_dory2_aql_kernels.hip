@@ -10,10 +10,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kps/keel/turboquant_kv.hpp"
+
 #if !defined(DORY2_NO_PIXTRAL_KERNELS)
 #include "kps/keel/gpu_compat.hpp"
 
 namespace kps::keel::hearth_kernels {
+
+__device__ __forceinline__ uint16_t dev_ld_u16(const uint8_t* p) noexcept {
+  uint16_t v;
+  __builtin_memcpy(&v, p, 2);
+  return v;
+}
+
+__device__ __forceinline__ float dev_f16_to_f32(uint16_t bits) noexcept {
+  kps::keel::gpu_compat::fp16_t h;
+  __builtin_memcpy(&h, &bits, 2);
+  return static_cast<float>(h);
+}
 
 __device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) noexcept {
   return __uint_as_float(static_cast<uint32_t>(b) << 16u);
@@ -59,6 +73,14 @@ constexpr int kDoryGdpGroupSize = 12;
 constexpr int kDoryAttnQHeads = 24;
 constexpr int kDoryAttnKvHeads = 8;
 constexpr int kDoryAttnHeadDim = 128;
+
+// Dory 2.0 BlendQ KV layout constants (exact match to dory2_stock_sequence.hpp):
+//   K (TQ8): 8 * 128 B int8 payload + 8 * 2 B FP16 scales at offset 1024 = 1040 B/tok
+//   V (TQ4): 8 *  64 B nibbles      + 8 * 2 B FP16 scales at offset  512 =  528 B/tok
+constexpr uint32_t kDoryTq8KScaleOff = 1024u;
+constexpr uint32_t kDoryTq8KRowBytes = 1040u;
+constexpr uint32_t kDoryTq4VScaleOff = 512u;
+constexpr uint32_t kDoryTq4VRowBytes = 528u;
 
 using fp16_vec8_t = _Float16 __attribute__((ext_vector_type(8)));
 using fp16_vec16_t = _Float16 __attribute__((ext_vector_type(16)));
@@ -2140,6 +2162,463 @@ __global__ void __launch_bounds__(96, 2) k_dory2_gqa_prefill_fa2_wmma(
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Full NoPE Causal GQA Attention — BlendQ KV (K=FWHT-128 TQ8, V=FWHT-128 TQ4)
+//     Bit-exact with kps::keel::tq_kv (turboquant_kv.hpp) and Metal/CUDA/ZE.
+// ---------------------------------------------------------------------------
+
+// Shared Wave32 per-(token, kv_head) BlendQ KV quantization helper.
+// One Wave32 (lane 0..31, 4 contiguous dims/lane) rotates K and V via FWHT-128(salt)
+// and writes K as TQ8 (128B int8 + 2B FP16 scale at +1024) and V as TQ4 (64B nibbles
+// + 2B FP16 MSE-optimal alpha_V at +512).
+__device__ __forceinline__ void dory2_kv_append_blendq_head_impl(
+    const float* __restrict__ k_head_in,
+    const float* __restrict__ v_head_in,
+    uint8_t* __restrict__ k_row_out,
+    uint8_t* __restrict__ v_row_out,
+    uint32_t vattn,
+    uint32_t kvh,
+    uint32_t lane) noexcept {
+  const uint32_t salt =
+      kps::keel::tq_kv::dev_fwht_kv_salt(static_cast<int32_t>(vattn), static_cast<int32_t>(kvh));
+  const uint32_t d4 = lane << 2u;
+  const float tq4_lut = kps::keel::tq_kv::dev_tq4_lut_init(static_cast<int32_t>(lane));
+
+  // K -> FWHT-128(salt) -> TQ8 symmetric int8 [-127..127] + FP16 scale
+  float4 kv = *reinterpret_cast<const float4*>(k_head_in + d4);
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      kv, static_cast<int32_t>(lane), /*inverse=*/false, salt);
+  float amax = fmaxf(fmaxf(fabsf(kv.x), fabsf(kv.y)), fmaxf(fabsf(kv.z), fabsf(kv.w)));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+  }
+  const uint16_t k_scale_bits = f32_to_fp16_bits(fmaxf(amax * (1.0f / 127.0f), 1e-8f));
+  const float k_scale_f = fp16_bits_to_f32(k_scale_bits);
+  auto quant_k_i8 = [k_scale_f](float x) noexcept -> uint32_t {
+    if (!(k_scale_f > 0.0f)) return 0u;
+    int32_t q = static_cast<int32_t>(rintf(x / k_scale_f));
+    q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+    return static_cast<uint32_t>(static_cast<int8_t>(q)) & 0xFFu;
+  };
+  const uint32_t k_pk4 = quant_k_i8(kv.x) | (quant_k_i8(kv.y) << 8u) |
+                         (quant_k_i8(kv.z) << 16u) | (quant_k_i8(kv.w) << 24u);
+  *reinterpret_cast<uint32_t*>(k_row_out + kvh * 128u + d4) = k_pk4;
+  if (lane == 0u) {
+    *reinterpret_cast<uint16_t*>(k_row_out + kDoryTq8KScaleOff + kvh * 2u) = k_scale_bits;
+  }
+
+  // V -> FWHT-128(salt) -> TQ4 Lloyd-Max + exact MSE-optimal alpha_V
+  float4 vv = *reinterpret_cast<const float4*>(v_head_in + d4);
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      vv, static_cast<int32_t>(lane), /*inverse=*/false, salt);
+  float uu = fmaf(vv.x, vv.x, fmaf(vv.y, vv.y, fmaf(vv.z, vv.z, vv.w * vv.w)));
+  uu = warp_reduce_sum(uu);
+  const float rms = sqrtf(uu * (1.0f / 128.0f));
+  uint16_t v_pk4 = 0u;
+  uint16_t v_scale_bits = 0u;
+  if (rms > 1e-12f) {
+    const float inv_rms = 1.0f / rms;
+    const uint32_t q0 = kps::keel::tq_kv::dev_tq4_quantize(vv.x * inv_rms);
+    const uint32_t q1 = kps::keel::tq_kv::dev_tq4_quantize(vv.y * inv_rms);
+    const uint32_t q2 = kps::keel::tq_kv::dev_tq4_quantize(vv.z * inv_rms);
+    const uint32_t q3 = kps::keel::tq_kv::dev_tq4_quantize(vv.w * inv_rms);
+    const float c0 = __shfl(tq4_lut, static_cast<int>(q0), 16);
+    const float c1 = __shfl(tq4_lut, static_cast<int>(q1), 16);
+    const float c2 = __shfl(tq4_lut, static_cast<int>(q2), 16);
+    const float c3 = __shfl(tq4_lut, static_cast<int>(q3), 16);
+    const float uz = warp_reduce_sum(fmaf(vv.x, c0, fmaf(vv.y, c1, fmaf(vv.z, c2, vv.w * c3))));
+    const float zz = warp_reduce_sum(fmaf(c0, c0, fmaf(c1, c1, fmaf(c2, c2, c3 * c3))));
+    const float alpha_v = uz / fmaxf(zz, 1e-12f);
+    v_pk4 = static_cast<uint16_t>(q0 | (q1 << 4u) | (q2 << 8u) | (q3 << 12u));
+    v_scale_bits = f32_to_fp16_bits(alpha_v);
+  }
+  *reinterpret_cast<uint16_t*>(v_row_out + kvh * 64u + (lane << 1u)) = v_pk4;
+  if (lane == 0u) {
+    *reinterpret_cast<uint16_t*>(v_row_out + kDoryTq4VScaleOff + kvh * 2u) = v_scale_bits;
+  }
+}
+
+// Append T tokens of K, V (FP32) into BlendQ KV cache (K=TQ8 1040B/tok, V=TQ4 528B/tok).
+// Grid: (T, 1, 1), Block: (256, 1, 1) (8 Wave32s = 1 wave per KV head 0..7).
+__global__ void __launch_bounds__(256) k_dory2_kv_append_blendq(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn) {
+  const uint32_t t = blockIdx.x;
+  const uint32_t kvh = threadIdx.x >> 5u;
+  const uint32_t lane = threadIdx.x & 31u;
+  if (t >= T || kvh >= static_cast<uint32_t>(kDoryAttnKvHeads)) return;
+
+  const size_t src_off = (static_cast<size_t>(t) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim;
+  uint8_t* k_row = k_cache + static_cast<size_t>(pos + t) * kDoryTq8KRowBytes;
+  uint8_t* v_row = v_cache + static_cast<size_t>(pos + t) * kDoryTq4VRowBytes;
+  dory2_kv_append_blendq_head_impl(
+      k_in + src_off, v_in + src_off, k_row, v_row, vattn, kvh, lane);
+}
+
+// Shared zero-barrier Wave32 cooperative BlendQ decode attention (head_dim=128).
+// Rotates Q ONCE on entry via FWHT-128(salt), dots directly against int8 TQ8 K * k_scale,
+// accumulates O_rot += prob * (tq4_centroid(nibble) * v_scale) via 1-instr permute LUT,
+// merges across active waves, and applies inverse FWHT-128(salt) ONCE on exit.
+__device__ __forceinline__ void dory2_gqa_decode_coop_blendq_impl(
+    const float* __restrict__ q_head,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out_head,
+    uint32_t vattn,
+    uint32_t kvh,
+    uint32_t seq_len) noexcept {
+  constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wid = tid >> 5u;
+  const uint32_t lane = tid & 31u;
+  const uint32_t n_waves = blockDim.x >> 5u;
+  const uint32_t d0 = lane << 2u;  // 0, 4, ..., 124
+  const uint32_t salt =
+      kps::keel::tq_kv::dev_fwht_kv_salt(static_cast<int32_t>(vattn), static_cast<int32_t>(kvh));
+  const float tq4_lut = kps::keel::tq_kv::dev_tq4_lut_init(static_cast<int32_t>(lane));
+
+  float4 qf = *reinterpret_cast<const float4*>(q_head + d0);
+  kps::keel::tq_kv::dev_fwht128_wave32_contig(
+      qf, static_cast<int32_t>(lane), /*inverse=*/false, salt);
+  const float q0 = qf.x * kScale;
+  const float q1 = qf.y * kScale;
+  const float q2 = qf.z * kScale;
+  const float q3 = qf.w * kScale;
+
+  float m_max = -1e38f;
+  float l_sum = 0.0f;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+
+  const size_t k_head_off = static_cast<size_t>(kvh) * kDoryAttnHeadDim + d0;
+  const size_t k_sc_off = static_cast<size_t>(kDoryTq8KScaleOff) + static_cast<size_t>(kvh) * 2u;
+  const size_t v_head_off = static_cast<size_t>(kvh) * (kDoryAttnHeadDim / 2u) + (lane << 1u);
+  const size_t v_sc_off = static_cast<size_t>(kDoryTq4VScaleOff) + static_cast<size_t>(kvh) * 2u;
+
+  for (uint32_t tt = wid; tt < seq_len; tt += n_waves) {
+    const uint8_t* k_row = k_cache + static_cast<size_t>(tt) * kDoryTq8KRowBytes;
+    const uint32_t k_pk4 = *reinterpret_cast<const uint32_t*>(k_row + k_head_off);
+    const float k_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(k_row + k_sc_off));
+    const float k0 = static_cast<float>(static_cast<int8_t>(k_pk4 & 0xFFu));
+    const float k1 = static_cast<float>(static_cast<int8_t>((k_pk4 >> 8u) & 0xFFu));
+    const float k2 = static_cast<float>(static_cast<int8_t>((k_pk4 >> 16u) & 0xFFu));
+    const float k3 = static_cast<float>(static_cast<int8_t>((k_pk4 >> 24u) & 0xFFu));
+    const float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+    const float score = warp_reduce_sum(dot) * k_sc;
+
+    const float m_new = fmaxf(m_max, score);
+    const float alpha = (m_max > -1e20f) ? expf(m_max - m_new) : 0.0f;
+    const float p = expf(score - m_new);
+
+    const uint8_t* v_row = v_cache + static_cast<size_t>(tt) * kDoryTq4VRowBytes;
+    const uint16_t v_pk4 = *reinterpret_cast<const uint16_t*>(v_row + v_head_off);
+    const float v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
+    const float pv = p * v_sc;
+    const float c0 = __shfl(tq4_lut, static_cast<int>(v_pk4 & 0x0Fu), 16);
+    const float c1 = __shfl(tq4_lut, static_cast<int>((v_pk4 >> 4u) & 0x0Fu), 16);
+    const float c2 = __shfl(tq4_lut, static_cast<int>((v_pk4 >> 8u) & 0x0Fu), 16);
+    const float c3 = __shfl(tq4_lut, static_cast<int>((v_pk4 >> 12u) & 0x0Fu), 16);
+    acc0 = fmaf(pv, c0, acc0 * alpha);
+    acc1 = fmaf(pv, c1, acc1 * alpha);
+    acc2 = fmaf(pv, c2, acc2 * alpha);
+    acc3 = fmaf(pv, c3, acc3 * alpha);
+    l_sum = l_sum * alpha + p;
+    m_max = m_new;
+  }
+
+  __shared__ float s_m[8];
+  __shared__ float s_l[8];
+  alignas(16) __shared__ float s_acc[8][kDoryAttnHeadDim];
+
+  if (lane == 0u) {
+    s_m[wid] = m_max;
+    s_l[wid] = l_sum;
+  }
+  *reinterpret_cast<float4*>(&s_acc[wid][d0]) = make_float4(acc0, acc1, acc2, acc3);
+  __syncthreads();
+
+  if (wid == 0u) {
+    float m_all = -1e38f;
+    for (uint32_t w = 0u; w < n_waves; ++w) {
+      if (s_l[w] > 0.0f) {
+        m_all = fmaxf(m_all, s_m[w]);
+      }
+    }
+    float l_all = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (uint32_t w = 0u; w < n_waves; ++w) {
+      const float lw = s_l[w];
+      if (lw > 0.0f) {
+        const float sc = expf(s_m[w] - m_all);
+        l_all += lw * sc;
+        const float4 a = *reinterpret_cast<const float4*>(&s_acc[w][d0]);
+        o0 = fmaf(a.x, sc, o0);
+        o1 = fmaf(a.y, sc, o1);
+        o2 = fmaf(a.z, sc, o2);
+        o3 = fmaf(a.w, sc, o3);
+      }
+    }
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    float4 out_rot = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+    kps::keel::tq_kv::dev_fwht128_wave32_contig(
+        out_rot, static_cast<int32_t>(lane), /*inverse=*/true, salt);
+    *reinterpret_cast<float4*>(out_head + d0) = out_rot;
+  }
+}
+
+// Fast zero-barrier Wave32 cooperative causal NoPE GQA BlendQ decode attention (T < 16).
+// Grid: (24, T, 1), Block: (256, 1, 1).
+__global__ void __launch_bounds__(256) k_dory2_gqa_decode_fast_blendq(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn) {
+  const uint32_t qh = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || t >= T) return;
+
+  const size_t q_off = (static_cast<size_t>(t) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
+  dory2_gqa_decode_coop_blendq_impl(
+      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, pos + t + 1u);
+}
+
+// General entry point routed directly to the zero-barrier cooperative BlendQ decode kernel.
+// Grid: (24, T, 1), Block: (128 or 256, 1, 1).
+__global__ void __launch_bounds__(256) k_dory2_gqa_attn_blendq(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn) {
+  const uint32_t qh = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || t >= T) return;
+
+  const size_t q_off = (static_cast<size_t>(t) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
+  dory2_gqa_decode_coop_blendq_impl(
+      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, pos + t + 1u);
+}
+
+// Tiled FlashAttention-2 Wave32 FP16 WMMA16 Prefill for BlendQ KV (K=TQ8, V=TQ4, T >= 16).
+// Rotates Q[16, 128] ONCE on entry via FWHT-128(salt), unpacks TQ8 K / TQ4 V tiles into
+// shared sK[32][136] & transposed sVT[128][36] (30.25 KiB LDS -> 2 WGs/CU), runs WMMA16
+// in rotated space, and inverse-rotates O ONCE on exit via aliased sKP.sOut (0 extra LDS).
+// Grid: (8 /* kvh */, ceil(T / 16), 1), Block: (96, 1, 1).
+__global__ void __launch_bounds__(96, 2) k_dory2_gqa_prefill_fa2_blendq(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    float* __restrict__ out,
+    uint32_t T,
+    uint32_t pos,
+    uint32_t vattn) {
+  alignas(16) __shared__ _Float16 sQ[3][16][136];
+  alignas(16) __shared__ _Float16 sVT[128][36];
+  union KvProbOutUnion {
+    _Float16 sK[32][136];
+    _Float16 sP[3][16][40];
+    float sOut[3][2][128];
+  };
+  alignas(16) __shared__ KvProbOutUnion sKP;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wid = tid >> 5u;   // 0, 1, 2
+  const uint32_t lane = tid & 31u;  // 0..31
+  const uint32_t l16 = lane & 15u;  // 0..15
+  const uint32_t lhi = lane >> 4u;  // 0..1
+
+  const uint32_t kvh = blockIdx.x;
+  const uint32_t q_base = blockIdx.y * 16u;
+  if (kvh >= static_cast<uint32_t>(kDoryAttnKvHeads) || q_base >= T) return;
+  const uint32_t qh = kvh * 3u + wid;
+
+  constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
+  const uint32_t q_col = lane << 2u;
+  const uint32_t salt =
+      kps::keel::tq_kv::dev_fwht_kv_salt(static_cast<int32_t>(vattn), static_cast<int32_t>(kvh));
+  const float tq4_lut = kps::keel::tq_kv::dev_tq4_lut_init(static_cast<int32_t>(lane));
+
+  // 1. Load Q[16, 128], rotate ONCE via FWHT-128(salt), scale by 1/sqrt(128), store into sQ[wid].
+#pragma unroll 1
+  for (uint32_t r = 0u; r < 16u; ++r) {
+    const uint32_t qr = q_base + r;
+    float4 qf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (qr < T) {
+      qf = *reinterpret_cast<const float4*>(
+          q + (static_cast<size_t>(qr) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim + q_col);
+      kps::keel::tq_kv::dev_fwht128_wave32_contig(
+          qf, static_cast<int32_t>(lane), /*inverse=*/false, salt);
+      qf.x *= kScale;
+      qf.y *= kScale;
+      qf.z *= kScale;
+      qf.w *= kScale;
+    }
+    _Float16 q4[4] = {static_cast<_Float16>(qf.x), static_cast<_Float16>(qf.y),
+                      static_cast<_Float16>(qf.z), static_cast<_Float16>(qf.w)};
+    __builtin_memcpy(&sQ[wid][r][q_col], q4, 8);
+  }
+
+  f32_vec8_t o[8];
+#pragma unroll
+  for (int db = 0; db < 8; ++db) {
+    o[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  }
+  f32_vec8_t m_row = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+  f32_vec8_t l_row = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const uint32_t q_rem = min(16u, T - q_base);
+  const uint32_t max_kv_len = pos + q_base + q_rem;
+  const size_t k_head_base = static_cast<size_t>(kvh) * kDoryAttnHeadDim;
+  const size_t k_sc_off = static_cast<size_t>(kDoryTq8KScaleOff) + static_cast<size_t>(kvh) * 2u;
+  const size_t v_head_base = static_cast<size_t>(kvh) * (kDoryAttnHeadDim / 2u);
+  const size_t v_sc_off = static_cast<size_t>(kDoryTq4VScaleOff) + static_cast<size_t>(kvh) * 2u;
+
+  // 2. Stream K (TQ8) / V (TQ4) in BN=32 causal blocks across [0, max_kv_len).
+  for (uint32_t kv_base = 0u; kv_base < max_kv_len; kv_base += 32u) {
+    // 2.0 Cooperatively unpack K[32, 128] -> sK and V[32, 128] -> transposed sVT[128, 32].
+#pragma unroll 1
+    for (uint32_t step = 0u; step < 6u; ++step) {
+      const uint32_t idx = tid + step * 96u;
+      if (idx < 512u) {
+        const uint32_t r = idx >> 4u;          // 0..31
+        const uint32_t c = (idx & 15u) << 3u;  // 0, 8, ..., 120
+        const uint32_t kv_pos = kv_base + r;
+        const bool valid_kv = (kv_pos < max_kv_len);
+        if (valid_kv) {
+          const uint8_t* k_row = k_cache + static_cast<size_t>(kv_pos) * kDoryTq8KRowBytes;
+          const uint2 k_pk8 = *reinterpret_cast<const uint2*>(k_row + k_head_base + c);
+          const float k_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(k_row + k_sc_off));
+          *reinterpret_cast<uint4*>(&sKP.sK[r][c]) =
+              kps::keel::tq_kv::dev_tq8_unpack8_f16(k_pk8, k_sc);
+        } else {
+          *reinterpret_cast<uint4*>(&sKP.sK[r][c]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        uint32_t v_pk8 = 0u;
+        float v_sc = 0.0f;
+        if (valid_kv) {
+          const uint8_t* v_row = v_cache + static_cast<size_t>(kv_pos) * kDoryTq4VRowBytes;
+          v_pk8 = *reinterpret_cast<const uint32_t*>(v_row + v_head_base + (c >> 1u));
+          v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+          const uint32_t nib = (v_pk8 >> (j * 4u)) & 0x0Fu;
+          sVT[c + j][r] =
+              static_cast<_Float16>(__shfl(tq4_lut, static_cast<int>(nib), 16) * v_sc);
+        }
+      }
+    }
+    __syncthreads();
+
+    // 2a. S[16, 32] = Q_rot[16, 128] @ K_rot[32, 128]^T via 16 Wave32 FP16 WMMAs.
+    f32_vec8_t s0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    f32_vec8_t s1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 2
+    for (uint32_t ks = 0u; ks < 128u; ks += 16u) {
+      const fp16_wmma_frag_t a_frag = ld_fp16_wmma_frag(&sQ[wid][l16][ks], lhi);
+      const fp16_wmma_frag_t b0_frag = ld_fp16_wmma_frag(&sKP.sK[l16][ks], lhi);
+      s0 = dory_wmma_f16(a_frag, b0_frag, s0);
+      const fp16_wmma_frag_t b1_frag = ld_fp16_wmma_frag(&sKP.sK[16u + l16][ks], lhi);
+      s1 = dory_wmma_f16(a_frag, b1_frag, s1);
+    }
+    __syncthreads();
+
+    // 2b. Causal mask + exact FP32 16-lane subgroup online softmax -> sP[wid][16][32].
+    const uint32_t k0 = kv_base + l16;
+    const uint32_t k1 = kv_base + 16u + l16;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      const uint32_t r_in_w = dory_wmma_row_off(lhi, i);
+      const uint32_t qr = q_base + r_in_w;
+      const uint32_t q_pos = pos + qr;
+      const bool valid_q = (qr < T);
+      const bool v0 = valid_q && (k0 <= q_pos);
+      const bool v1 = valid_q && (k1 <= q_pos);
+      const float sv0 = v0 ? s0[i] : -1e30f;
+      const float sv1 = v1 ? s1[i] : -1e30f;
+
+      float rmax = fmaxf(sv0, sv1);
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 8, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 4, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 1, 32));
+
+      const float m_old = m_row[i];
+      const float m_new = fmaxf(m_old, rmax);
+      const float alpha = (m_old > -1e20f && m_new > -1e20f) ? expf(m_old - m_new) : 0.0f;
+      const float p0 = (v0 && m_new > -1e20f) ? expf(sv0 - m_new) : 0.0f;
+      const float p1 = (v1 && m_new > -1e20f) ? expf(sv1 - m_new) : 0.0f;
+
+      float rsum = p0 + p1;
+      rsum += __shfl_xor(rsum, 8, 32);
+      rsum += __shfl_xor(rsum, 4, 32);
+      rsum += __shfl_xor(rsum, 2, 32);
+      rsum += __shfl_xor(rsum, 1, 32);
+
+      m_row[i] = m_new;
+      l_row[i] = l_row[i] * alpha + rsum;
+#pragma unroll
+      for (int db = 0; db < 8; ++db) {
+        o[db][i] *= alpha;
+      }
+
+      sKP.sP[wid][r_in_w][l16] = static_cast<_Float16>(p0);
+      sKP.sP[wid][r_in_w][16u + l16] = static_cast<_Float16>(p1);
+    }
+    __syncthreads();
+
+    // 2c. O_rot[16, 128] += P[16, 32] @ V_rot[32, 128] via 16 Wave32 FP16 WMMAs.
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+      const fp16_wmma_frag_t p_frag = ld_fp16_wmma_frag(&sKP.sP[wid][l16][ks], lhi);
+#pragma unroll
+      for (int db = 0; db < 8; ++db) {
+        const fp16_wmma_frag_t v_frag = ld_fp16_wmma_frag(&sVT[db * 16u + l16][ks], lhi);
+        o[db] = dory_wmma_f16(p_frag, v_frag, o[db]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // 3. Normalize O_rot into aliased sKP.sOut, inverse FWHT-128 ONCE per row, coalesced float4 store.
+#pragma unroll 1
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    const float inv_l = (l_row[i] > 0.0f) ? (1.0f / l_row[i]) : 0.0f;
+#pragma unroll
+    for (int db = 0; db < 8; ++db) {
+      sKP.sOut[wid][lhi][db * 16u + l16] = o[db][i] * inv_l;
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (uint32_t h = 0u; h < 2u; ++h) {
+      const uint32_t qr = q_base + dory_wmma_row_off(h, i);
+      if (qr < T) {
+        float4 ov = *reinterpret_cast<const float4*>(&sKP.sOut[wid][h][q_col]);
+        kps::keel::tq_kv::dev_fwht128_wave32_contig(
+            ov, static_cast<int32_t>(lane), /*inverse=*/true, salt);
+        *reinterpret_cast<float4*>(
+            out + (static_cast<size_t>(qr) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim + q_col) = ov;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 5. ELR Loop Seam Entry & Adaptive-Delta State Update / Exit Kernels
 // ---------------------------------------------------------------------------
 
@@ -3446,6 +3925,71 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched(
 
   const size_t q_off = (static_cast<size_t>(b) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
   dory2_gqa_decode_coop_impl(q + q_off, k_cache, v_cache, out + q_off, qh / 3u, seq_len);
+}
+
+// Batched B-slot single-token BlendQ KV cache append (K=TQ8 1040B/tok, V=TQ4 528B/tok).
+// Grid: (B, 1, 1), Block: (256, 1, 1) (8 Wave32s = 1 wave per KV head 0..7).
+__global__ void __launch_bounds__(256) k_dory2_kv_append_blendq_batched(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const uint64_t* __restrict__ slot_kv_k_ptrs,
+    const uint64_t* __restrict__ slot_kv_v_ptrs,
+    const int32_t* __restrict__ batch_slots,
+    const uint32_t* __restrict__ batch_pos,
+    uint32_t vattn,
+    uint32_t max_ctx,
+    uint32_t B) {
+  const uint32_t b = blockIdx.x;
+  const uint32_t kvh = threadIdx.x >> 5u;
+  const uint32_t lane = threadIdx.x & 31u;
+  if (b >= B || kvh >= static_cast<uint32_t>(kDoryAttnKvHeads)) return;
+
+  const int32_t sl = batch_slots[b];
+  const uint32_t pos = batch_pos[b];
+  const size_t k_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq8KRowBytes;
+  const size_t v_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq4VRowBytes;
+  uint8_t* k_row = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slot_kv_k_ptrs[sl])) +
+                   static_cast<size_t>(vattn) * k_layer_bytes +
+                   static_cast<size_t>(pos) * kDoryTq8KRowBytes;
+  uint8_t* v_row = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slot_kv_v_ptrs[sl])) +
+                   static_cast<size_t>(vattn) * v_layer_bytes +
+                   static_cast<size_t>(pos) * kDoryTq4VRowBytes;
+  const size_t src_off = (static_cast<size_t>(b) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim;
+  dory2_kv_append_blendq_head_impl(
+      k_in + src_off, v_in + src_off, k_row, v_row, vattn, kvh, lane);
+}
+
+// Batched B-slot single-token zero-barrier Wave32 cooperative BlendQ NoPE GQA attention.
+// Supports Block=(256,1,1) (8 waves, B<=2) or Block=(128,1,1) (4 waves, B>2).
+// Grid: (24, B, 1), Block: (128 or 256, 1, 1).
+__global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_blendq(
+    const float* __restrict__ q,
+    const uint64_t* __restrict__ slot_kv_k_ptrs,
+    const uint64_t* __restrict__ slot_kv_v_ptrs,
+    const int32_t* __restrict__ batch_slots,
+    const uint32_t* __restrict__ batch_pos,
+    float* __restrict__ out,
+    uint32_t vattn,
+    uint32_t max_ctx,
+    uint32_t B) {
+  const uint32_t qh = blockIdx.x;
+  const uint32_t b = blockIdx.y;
+  if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || b >= B) return;
+
+  const int32_t sl = batch_slots[b];
+  const uint32_t seq_len = batch_pos[b] + 1u;
+  const size_t k_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq8KRowBytes;
+  const size_t v_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq4VRowBytes;
+  const uint8_t* k_cache =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_kv_k_ptrs[sl])) +
+      static_cast<size_t>(vattn) * k_layer_bytes;
+  const uint8_t* v_cache =
+      reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(slot_kv_v_ptrs[sl])) +
+      static_cast<size_t>(vattn) * v_layer_bytes;
+
+  const size_t q_off = (static_cast<size_t>(b) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
+  dory2_gqa_decode_coop_blendq_impl(
+      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, seq_len);
 }
 
 }  // extern "C"

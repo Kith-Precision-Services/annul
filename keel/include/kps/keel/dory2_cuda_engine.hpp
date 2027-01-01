@@ -305,6 +305,8 @@ class Dory2CudaEngine {
       rt_.shutdown();
     }
     vram_allocated_bytes_ = 0;
+    layer_k_bytes_ = 0;
+    layer_v_bytes_ = 0;
     embed_f32_mmap_.close();
     embed_host_f32_.clear();
     gguf_file_.reset();
@@ -609,18 +611,19 @@ class Dory2CudaEngine {
       return false;
     }
     if (src.pos > 0) {
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t live_kv_bytes = static_cast<size_t>(src.pos) * 1024u * 2u;
+      const size_t live_k_bytes = static_cast<size_t>(src.pos) * kv_k_row_bytes();
+      const size_t live_v_bytes = static_cast<size_t>(src.pos) * kv_v_row_bytes();
       for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
-        const size_t off = static_cast<size_t>(vattn) * layer_kv_bytes;
-        void* dst_k = reinterpret_cast<void*>(static_cast<uintptr_t>(dst.k_cache.dptr + off));
+        const size_t off_k = static_cast<size_t>(vattn) * layer_k_bytes_;
+        const size_t off_v = static_cast<size_t>(vattn) * layer_v_bytes_;
+        void* dst_k = reinterpret_cast<void*>(static_cast<uintptr_t>(dst.k_cache.dptr + off_k));
         const void* src_k =
-            reinterpret_cast<const void*>(static_cast<uintptr_t>(src.k_cache.dptr + off));
-        void* dst_v = reinterpret_cast<void*>(static_cast<uintptr_t>(dst.v_cache.dptr + off));
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(src.k_cache.dptr + off_k));
+        void* dst_v = reinterpret_cast<void*>(static_cast<uintptr_t>(dst.v_cache.dptr + off_v));
         const void* src_v =
-            reinterpret_cast<const void*>(static_cast<uintptr_t>(src.v_cache.dptr + off));
-        if (!rt_.copy_d2d_async(dst_k, src_k, live_kv_bytes, err) ||
-            !rt_.copy_d2d_async(dst_v, src_v, live_kv_bytes, err)) {
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(src.v_cache.dptr + off_v));
+        if (!rt_.copy_d2d_async(dst_k, src_k, live_k_bytes, err) ||
+            !rt_.copy_d2d_async(dst_v, src_v, live_v_bytes, err)) {
           return false;
         }
       }
@@ -1918,8 +1921,8 @@ class Dory2CudaEngine {
 
   struct SlotState {
     int32_t pos = 0;
-    catalyst_cuda::CudaDeviceBuffer k_cache;   // [15, max_ctx, 1024] FP16
-    catalyst_cuda::CudaDeviceBuffer v_cache;   // [15, max_ctx, 1024] FP16
+    catalyst_cuda::CudaDeviceBuffer k_cache;   // [15, max_ctx, kv_k_row_bytes()] (FP16 2048B or TQ8 1040B)
+    catalyst_cuda::CudaDeviceBuffer v_cache;   // [15, max_ctx, kv_v_row_bytes()] (FP16 2048B or TQ4 528B)
     catalyst_cuda::CudaDeviceBuffer gdp_s;     // [56, 96*64*32] FP32
     catalyst_cuda::CudaDeviceBuffer gdp_conv;  // [56, 3*11264] FP32
   };
@@ -2112,6 +2115,32 @@ class Dory2CudaEngine {
       err = std::string("dory2: missing kernel in cubin: ") + name;
       return false;
     };
+    auto opt = [&](const char* name, const catalyst_cuda::CudaKernelInfo*& dst) {
+      dst = nullptr;
+      for (const auto& k : mod_.kernels) {
+        if (k.name == name) {
+          dst = &k;
+          return;
+        }
+      }
+    };
+    if (use_blendq_kv()) {
+      if (!req("k_dory2_kv_append_blendq", k_kv_append_blendq_) ||
+          !req("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_) ||
+          !req("k_dory2_gqa_attn_blendq", k_gqa_attn_blendq_) ||
+          !req("k_dory2_gqa_decode_fast_blendq", k_gqa_decode_fast_blendq_) ||
+          !req("k_dory2_gqa_prefill_fa2_blendq", k_gqa_prefill_fa2_blendq_) ||
+          !req("k_dory2_gqa_attn_batched_blendq", k_gqa_attn_batched_blendq_)) {
+        return false;
+      }
+    } else {
+      opt("k_dory2_kv_append_blendq", k_kv_append_blendq_);
+      opt("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_);
+      opt("k_dory2_gqa_attn_blendq", k_gqa_attn_blendq_);
+      opt("k_dory2_gqa_decode_fast_blendq", k_gqa_decode_fast_blendq_);
+      opt("k_dory2_gqa_prefill_fa2_blendq", k_gqa_prefill_fa2_blendq_);
+      opt("k_dory2_gqa_attn_batched_blendq", k_gqa_attn_batched_blendq_);
+    }
     return req("k_dory2_copy_f32", k_copy_f32_) &&
            req("k_dory2_zero_f32", k_zero_f32_) &&
            req("k_dory2_gather_rows_f32", k_gather_rows_f32_) &&
@@ -2777,16 +2806,18 @@ class Dory2CudaEngine {
 
   [[nodiscard]] bool allocate_runtime_state(std::string& err) {
     slots_.resize(static_cast<size_t>(opts_.num_slots));
-    const size_t kv_bytes_per_slot =
-        static_cast<size_t>(kNumVirtualAttn) * static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
+    layer_k_bytes_ = static_cast<size_t>(opts_.max_ctx) * kv_k_row_bytes();
+    layer_v_bytes_ = static_cast<size_t>(opts_.max_ctx) * kv_v_row_bytes();
+    const size_t k_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * layer_k_bytes_;
+    const size_t v_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * layer_v_bytes_;
     const size_t gdp_s_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
     const size_t gdp_c_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
 
     for (int32_t s = 0; s < opts_.num_slots; ++s) {
       auto& sl = slots_[static_cast<size_t>(s)];
       sl.pos = 0;
-      if (!alloc_vram(kv_bytes_per_slot, sl.k_cache, err) ||
-          !alloc_vram(kv_bytes_per_slot, sl.v_cache, err)) {
+      if (!alloc_vram(k_bytes_per_slot, sl.k_cache, err) ||
+          !alloc_vram(v_bytes_per_slot, sl.v_cache, err)) {
         return false;
       }
       kv_vram_bytes_ += sl.k_cache.size + sl.v_cache.size;
@@ -2852,8 +2883,8 @@ class Dory2CudaEngine {
            alloc_s(z3_gdp_c_bytes, d_z3_gdp_conv_) &&
            alloc_s(z3_gdp_s_bytes, d_z3_gdp_s_post_) &&
            alloc_s(z3_gdp_c_bytes, d_z3_gdp_conv_post_) &&
-           alloc_s(C * 1024u * 2u, d_z3_kv_k_post_) &&
-           alloc_s(C * 1024u * 2u, d_z3_kv_v_post_) &&
+           alloc_s(C * kv_k_row_bytes(), d_z3_kv_k_post_) &&
+           alloc_s(C * kv_v_row_bytes(), d_z3_kv_v_post_) &&
            alloc_s(kMaxBatchOpts * sizeof(int32_t), d_opt_ids_) &&
            alloc_s(kMaxBatchOpts * sizeof(int32_t), d_opt_row_ids_) &&
            alloc_s(kMaxBatchOpts * sizeof(float), d_z4_opt_logits_) &&
@@ -3369,28 +3400,54 @@ class Dory2CudaEngine {
       const uint32_t kvd = 1024u;
       if (T == 1u && use_batched_m1_state) {
         // Device-side slot & pos lookup -> 100% CUDA-Graph-invariant across ALL slots & ALL pos!
-        if (!launch_k(*k_kv_append_fp16_batched_, (kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                      d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
-                      d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
-                      d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
-                      static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
-                      uint32_t{1u}, kvd) ||
-            !launch_k(*k_gqa_attn_batched_, 24u, 1u, 1u, 256u, 1u, 1u, err,
-                      d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
-                      d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
-                      d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
-                      static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
-                      uint32_t{1u})) {
-          return false;
+        if (use_blendq_kv()) {
+          if (!launch_k(*k_kv_append_blendq_batched_, 8u, 1u, 1u, 64u, 1u, 1u, err,
+                        d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
+                        d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
+                        d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                        uint32_t{1u}) ||
+              !launch_k(*k_gqa_attn_batched_blendq_, 24u, 1u, 1u, 256u, 1u, 1u, err,
+                        d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
+                        d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
+                        d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                        uint32_t{1u})) {
+            return false;
+          }
+        } else {
+          if (!launch_k(*k_kv_append_fp16_batched_, (kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                        d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
+                        d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
+                        d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                        uint32_t{1u}, kvd) ||
+              !launch_k(*k_gqa_attn_batched_, 24u, 1u, 1u, 256u, 1u, 1u, err,
+                        d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
+                        d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
+                        d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                        uint32_t{1u})) {
+            return false;
+          }
         }
       } else {
-        const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-        void* kc = ptr_off(sl.k_cache, static_cast<size_t>(vattn) * layer_kv_bytes);
-        void* vc = ptr_off(sl.v_cache, static_cast<size_t>(vattn) * layer_kv_bytes);
-        if (!launch_k(*k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                      d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(), kc, vc, T, pos, kvd) ||
-            !launch_gqa_single_slot(d_q_attn_.dev_void_ptr(), kc, vc, d_attn_out_.dev_void_ptr(),
-                                    T, pos, err)) {
+        void* kc = ptr_off(sl.k_cache, static_cast<size_t>(vattn) * layer_k_bytes_);
+        void* vc = ptr_off(sl.v_cache, static_cast<size_t>(vattn) * layer_v_bytes_);
+        if (use_blendq_kv()) {
+          if (!launch_k(*k_kv_append_blendq_, 8u, T, 1u, 64u, 1u, 1u, err,
+                        d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
+                        kc, vc, T, pos, static_cast<uint32_t>(vattn))) {
+            return false;
+          }
+        } else {
+          if (!launch_k(*k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                        d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(), kc, vc, T, pos, kvd)) {
+            return false;
+          }
+        }
+        if (!launch_gqa_single_slot(d_q_attn_.dev_void_ptr(), kc, vc, d_attn_out_.dev_void_ptr(),
+                                    T, pos, static_cast<uint32_t>(vattn), err)) {
           return false;
         }
       }
@@ -3616,18 +3673,20 @@ class Dory2CudaEngine {
         return false;
       }
 
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t kv_slice_off = static_cast<size_t>(14) * layer_kv_bytes +
-                                  static_cast<size_t>(u_pos) * 1024u * 2u;
-      const uint32_t kv_slice_f32 = T * 512u;
+      const size_t k_slice_off = static_cast<size_t>(14) * layer_k_bytes_ +
+                                 static_cast<size_t>(u_pos) * kv_k_row_bytes();
+      const size_t v_slice_off = static_cast<size_t>(14) * layer_v_bytes_ +
+                                 static_cast<size_t>(u_pos) * kv_v_row_bytes();
+      const uint32_t k_slice_f32 = static_cast<uint32_t>(T * (kv_k_row_bytes() / 4u));
+      const uint32_t v_slice_f32 = static_cast<uint32_t>(T * (kv_v_row_bytes() / 4u));
       if (!launch_k(*k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                     out_s_ptr, d_z3_gdp_s_post_.dev_void_ptr(), out_s_n) ||
           !launch_k(*k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                     out_c_ptr, d_z3_gdp_conv_post_.dev_void_ptr(), out_c_n) ||
-          !launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                    ptr_off(sl.k_cache, kv_slice_off), d_z3_kv_k_post_.dev_void_ptr(), kv_slice_f32) ||
-          !launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                    ptr_off(sl.v_cache, kv_slice_off), d_z3_kv_v_post_.dev_void_ptr(), kv_slice_f32) ||
+          !launch_k(*k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    ptr_off(sl.k_cache, k_slice_off), d_z3_kv_k_post_.dev_void_ptr(), k_slice_f32) ||
+          !launch_k(*k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    ptr_off(sl.v_cache, v_slice_off), d_z3_kv_v_post_.dev_void_ptr(), v_slice_f32) ||
           !launch_k(*k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                     d_z3_gdp_s_.dev_void_ptr(), out_s_ptr, out_s_n) ||
           !launch_k(*k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -3664,10 +3723,10 @@ class Dory2CudaEngine {
                       d_z3_gdp_s_post_.dev_void_ptr(), out_s_ptr, out_s_n) &&
              launch_k(*k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                       d_z3_gdp_conv_post_.dev_void_ptr(), out_c_ptr, out_c_n) &&
-             launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                      d_z3_kv_k_post_.dev_void_ptr(), ptr_off(sl.k_cache, kv_slice_off), kv_slice_f32) &&
-             launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                      d_z3_kv_v_post_.dev_void_ptr(), ptr_off(sl.v_cache, kv_slice_off), kv_slice_f32);
+             launch_k(*k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                      d_z3_kv_k_post_.dev_void_ptr(), ptr_off(sl.k_cache, k_slice_off), k_slice_f32) &&
+             launch_k(*k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                      d_z3_kv_v_post_.dev_void_ptr(), ptr_off(sl.v_cache, v_slice_off), v_slice_f32);
     }
 
     for (int32_t l = 38; l < 52; ++l) {
@@ -3842,31 +3901,55 @@ class Dory2CudaEngine {
       const uint32_t kvd = 1024u;
       if (all_len1) {
         const uint32_t B = static_cast<uint32_t>(slices.size());
-        if (!launch_k(*k_kv_append_fp16_batched_, (kvd + 255u) / 256u, B, 1u, 256u, 1u, 1u, err,
-                      d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
-                      d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
-                      d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
-                      static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B, kvd) ||
-            !launch_k(*k_gqa_attn_batched_, 24u, B, 1u, 256u, 1u, 1u, err,
-                      d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
-                      d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
-                      d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
-                      static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
-          return false;
+        if (use_blendq_kv()) {
+          if (!launch_k(*k_kv_append_blendq_batched_, 8u, B, 1u, 64u, 1u, 1u, err,
+                        d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
+                        d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
+                        d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B) ||
+              !launch_k(*k_gqa_attn_batched_blendq_, 24u, B, 1u, 256u, 1u, 1u, err,
+                        d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
+                        d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
+                        d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
+            return false;
+          }
+        } else {
+          if (!launch_k(*k_kv_append_fp16_batched_, (kvd + 255u) / 256u, B, 1u, 256u, 1u, 1u, err,
+                        d_k_attn_.dev_void_ptr(), d_v_attn_.dev_void_ptr(),
+                        d_slot_kv_k_ptrs_.dev_void_ptr(), d_slot_kv_v_ptrs_.dev_void_ptr(),
+                        d_batch_slots_.dev_void_ptr(), d_batch_pos_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B, kvd) ||
+              !launch_k(*k_gqa_attn_batched_, 24u, B, 1u, 256u, 1u, 1u, err,
+                        d_q_attn_.dev_void_ptr(), d_slot_kv_k_ptrs_.dev_void_ptr(),
+                        d_slot_kv_v_ptrs_.dev_void_ptr(), d_batch_slots_.dev_void_ptr(),
+                        d_batch_pos_.dev_void_ptr(), d_attn_out_.dev_void_ptr(),
+                        static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
+            return false;
+          }
         }
       } else {
-        const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
         for (const auto& ps : slices) {
           const auto& sl = slots_[static_cast<size_t>(ps.slot)];
-          void* kc = ptr_off(sl.k_cache, static_cast<size_t>(vattn) * layer_kv_bytes);
-          void* vc = ptr_off(sl.v_cache, static_cast<size_t>(vattn) * layer_kv_bytes);
+          void* kc = ptr_off(sl.k_cache, static_cast<size_t>(vattn) * layer_k_bytes_);
+          void* vc = ptr_off(sl.v_cache, static_cast<size_t>(vattn) * layer_v_bytes_);
           void* qp = ptr_off(d_q_attn_, static_cast<size_t>(ps.tok_off) * D * sizeof(float));
           void* kp = ptr_off(d_k_attn_, static_cast<size_t>(ps.tok_off) * kvd * sizeof(float));
           void* vp = ptr_off(d_v_attn_, static_cast<size_t>(ps.tok_off) * kvd * sizeof(float));
           void* ao = ptr_off(d_attn_out_, static_cast<size_t>(ps.tok_off) * D * sizeof(float));
-          if (!launch_k(*k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
-                        256u, 1u, 1u, err, kp, vp, kc, vc, ps.tok_len, ps.start_pos, kvd) ||
-              !launch_gqa_single_slot(qp, kc, vc, ao, ps.tok_len, ps.start_pos, err)) {
+          if (use_blendq_kv()) {
+            if (!launch_k(*k_kv_append_blendq_, 8u, ps.tok_len, 1u, 64u, 1u, 1u, err,
+                          kp, vp, kc, vc, ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn))) {
+              return false;
+            }
+          } else {
+            if (!launch_k(*k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
+                          256u, 1u, 1u, err, kp, vp, kc, vc, ps.tok_len, ps.start_pos, kvd)) {
+              return false;
+            }
+          }
+          if (!launch_gqa_single_slot(qp, kc, vc, ao,
+                                      ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), err)) {
             return false;
           }
         }
@@ -4051,19 +4134,21 @@ class Dory2CudaEngine {
       const uint32_t n_opts = static_cast<uint32_t>(opts.size());
       void* out_s_ptr = ptr_off(sl.gdp_s, static_cast<size_t>(kOutGdpFirstSlot) * kGdpSFloats * sizeof(float));
       void* out_c_ptr = ptr_off(sl.gdp_conv, static_cast<size_t>(kOutGdpFirstSlot) * kGdpConvFloats * sizeof(float));
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t kv_slice_off = static_cast<size_t>(14) * layer_kv_bytes +
-                                  static_cast<size_t>(ps.start_pos) * 1024u * 2u;
-      const uint32_t kv_slice_f32 = ps.tok_len * 512u;
+      const size_t k_slice_off = static_cast<size_t>(14) * layer_k_bytes_ +
+                                 static_cast<size_t>(ps.start_pos) * kv_k_row_bytes();
+      const size_t v_slice_off = static_cast<size_t>(14) * layer_v_bytes_ +
+                                 static_cast<size_t>(ps.start_pos) * kv_v_row_bytes();
+      const uint32_t k_slice_f32 = static_cast<uint32_t>(ps.tok_len * (kv_k_row_bytes() / 4u));
+      const uint32_t v_slice_f32 = static_cast<uint32_t>(ps.tok_len * (kv_v_row_bytes() / 4u));
 
       if (!launch_k(*k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                     out_s_ptr, d_z3_gdp_s_post_.dev_void_ptr(), out_s_n) ||
           !launch_k(*k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                     out_c_ptr, d_z3_gdp_conv_post_.dev_void_ptr(), out_c_n) ||
-          !launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                    ptr_off(sl.k_cache, kv_slice_off), d_z3_kv_k_post_.dev_void_ptr(), kv_slice_f32) ||
-          !launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                    ptr_off(sl.v_cache, kv_slice_off), d_z3_kv_v_post_.dev_void_ptr(), kv_slice_f32) ||
+          !launch_k(*k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    ptr_off(sl.k_cache, k_slice_off), d_z3_kv_k_post_.dev_void_ptr(), k_slice_f32) ||
+          !launch_k(*k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    ptr_off(sl.v_cache, v_slice_off), d_z3_kv_v_post_.dev_void_ptr(), v_slice_f32) ||
           !rt_.copy_h2d_async(out_s_ptr, pre_z3_gdp[zi].s.data(), out_s_n * sizeof(float), err) ||
           !rt_.copy_h2d_async(out_c_ptr, pre_z3_gdp[zi].c.data(), out_c_n * sizeof(float), err) ||
           !rt_.copy_h2d_async(d_opt_ids_.dev_void_ptr(), opts.data(), n_opts * sizeof(int32_t), err)) {
@@ -4101,10 +4186,10 @@ class Dory2CudaEngine {
                     d_z3_gdp_s_post_.dev_void_ptr(), out_s_ptr, out_s_n) ||
           !launch_k(*k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                     d_z3_gdp_conv_post_.dev_void_ptr(), out_c_ptr, out_c_n) ||
-          !launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                    d_z3_kv_k_post_.dev_void_ptr(), ptr_off(sl.k_cache, kv_slice_off), kv_slice_f32) ||
-          !launch_k(*k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                    d_z3_kv_v_post_.dev_void_ptr(), ptr_off(sl.v_cache, kv_slice_off), kv_slice_f32)) {
+          !launch_k(*k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    d_z3_kv_k_post_.dev_void_ptr(), ptr_off(sl.k_cache, k_slice_off), k_slice_f32) ||
+          !launch_k(*k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    d_z3_kv_v_post_.dev_void_ptr(), ptr_off(sl.v_cache, v_slice_off), v_slice_f32)) {
         return false;
       }
       auto& dst = z3_opts_out[ps.item_idx];
@@ -4189,10 +4274,31 @@ class Dory2CudaEngine {
   const catalyst_cuda::CudaKernelInfo* k_gdp_scan_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gdp_gated_rmsnorm_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gdp_step_m1_fused_ = nullptr;
+  [[nodiscard]] bool use_blendq_kv() const noexcept {
+    return opts_.kv_quant == Dory2KvQuant::BlendQ;
+  }
+  [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
+    return use_blendq_kv() ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
+  }
+  [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
+    return use_blendq_kv() ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes;
+  }
+
   const catalyst_cuda::CudaKernelInfo* k_kv_append_fp16_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_kv_append_fp16_batched_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_kv_append_blendq_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_kv_append_blendq_batched_ = nullptr;
   [[nodiscard]] bool launch_gqa_single_slot(
-      void* qp, void* kc, void* vc, void* ao, uint32_t T, uint32_t pos, std::string& err) {
+      void* qp, void* kc, void* vc, void* ao, uint32_t T, uint32_t pos, uint32_t vattn,
+      std::string& err) {
+    if (use_blendq_kv()) {
+      if (T >= 16u) {
+        return launch_k(*k_gqa_prefill_fa2_blendq_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
+                        qp, kc, vc, ao, T, pos, vattn);
+      }
+      return launch_k(*k_gqa_decode_fast_blendq_, 24u, T, 1u, 256u, 1u, 1u, err,
+                      qp, kc, vc, ao, T, pos, vattn);
+    }
     if (T >= 16u) {
       return launch_k(*k_gqa_prefill_fa2_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
                       qp, kc, vc, ao, T, pos);
@@ -4205,6 +4311,10 @@ class Dory2CudaEngine {
   const catalyst_cuda::CudaKernelInfo* k_gqa_decode_fast_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gqa_prefill_fa2_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_gqa_attn_batched_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gqa_attn_blendq_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gqa_decode_fast_blendq_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gqa_prefill_fa2_blendq_ = nullptr;
+  const catalyst_cuda::CudaKernelInfo* k_gqa_attn_batched_blendq_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_seam_entry_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_state_update_exit_ = nullptr;
   const catalyst_cuda::CudaKernelInfo* k_argmax_ = nullptr;
@@ -4298,6 +4408,8 @@ class Dory2CudaEngine {
   size_t kv_vram_bytes_ = 0;
   size_t gdp_vram_bytes_ = 0;
   size_t scratch_vram_bytes_ = 0;
+  size_t layer_k_bytes_ = 0;
+  size_t layer_v_bytes_ = 0;
   size_t free_vram_at_init_ = 0;
   size_t free_vram_after_load_ = 0;
 };

@@ -1078,6 +1078,7 @@ class Dory2MmServer {
     out += ",\"loop_max_passes\":4";
     out += ",\"max_ctx\":" + std::to_string(cfg_.eng.max_ctx);
     out += ",\"max_seq\":" + std::to_string(cfg_.eng.max_ctx);
+    out += ",\"kv_quant\":" + nano_mm::json_quote(kps::keel::dory2::dory2_kv_quant_name(cfg_.eng.kv_quant));
     out += ",\"mm_embed_rms\":" +
            nano_mm::json_double(static_cast<double>(encoder_.effective_mm_embed_rms()));
     out += ",\"vision_ready\":" + std::string(vis ? "true" : "false");

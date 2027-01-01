@@ -414,6 +414,44 @@ enum class MatrixKind : uint8_t {
   FTQ2 = 2,
 };
 
+// Dory 2.0 KV cache quantization mode (shared across Metal, AQL, ZE, CUDA).
+// BlendQ = K in FWHT-128 TQ8 (8.125 bpw, 1040 B/tok) + V in FWHT-128 TQ4 (4.125 bpw, 528 B/tok),
+// cutting attention KV VRAM and DRAM traffic by 2.61x vs FP16 (4096 B/tok).
+enum class Dory2KvQuant : uint8_t {
+  FP16 = 0,
+  BlendQ = 1,
+};
+
+inline constexpr size_t kDory2KvHeads = 8u;
+inline constexpr size_t kDory2HeadDim = 128u;
+inline constexpr size_t kDory2Fp16RowBytes = kDory2KvHeads * kDory2HeadDim * 2u;       // 2048 B
+inline constexpr size_t kDory2Tq8KPayloadBytes = kDory2KvHeads * kDory2HeadDim;        // 1024 B
+inline constexpr size_t kDory2Tq8KScaleOff = kDory2Tq8KPayloadBytes;                   // 1024 B
+inline constexpr size_t kDory2Tq8KRowBytes = kDory2Tq8KPayloadBytes + kDory2KvHeads * 2u; // 1040 B (16B-aligned)
+inline constexpr size_t kDory2Tq4VPayloadBytes = kDory2KvHeads * (kDory2HeadDim / 2u); // 512 B
+inline constexpr size_t kDory2Tq4VScaleOff = kDory2Tq4VPayloadBytes;                   // 512 B
+inline constexpr size_t kDory2Tq4VRowBytes = kDory2Tq4VPayloadBytes + kDory2KvHeads * 2u; // 528 B (16B-aligned)
+
+[[nodiscard]] constexpr const char* dory2_kv_quant_name(Dory2KvQuant q) noexcept {
+  switch (q) {
+    case Dory2KvQuant::FP16: return "fp16";
+    case Dory2KvQuant::BlendQ: return "blendq_tq8k_tq4v";
+  }
+  return "fp16";
+}
+
+[[nodiscard]] inline bool parse_dory2_kv_quant(std::string_view s, Dory2KvQuant& out) noexcept {
+  if (s == "fp16" || s == "f16") {
+    out = Dory2KvQuant::FP16;
+    return true;
+  }
+  if (s == "blendq" || s == "blendq_tq8k_tq4v" || s == "tq8k_tq4v" || s == "tq8k-tq4v") {
+    out = Dory2KvQuant::BlendQ;
+    return true;
+  }
+  return false;
+}
+
 struct EngineOptions {
   std::string model_dir;        // BF16 safetensors directory
   std::string gguf_path;        // Optional FTQ2 / Q8_0 / Q6_K / BF16 GGUF path
@@ -430,6 +468,7 @@ struct EngineOptions {
   int32_t max_ctx = 4096;
   int32_t max_chunk = 512;
   size_t max_vram_mib = 16384;  // UMA / VRAM ceiling in MiB (0 = auto on UMA Metal)
+  Dory2KvQuant kv_quant = Dory2KvQuant::FP16;
 };
 
 using Dory2ZeConfig = EngineOptions;

@@ -782,17 +782,19 @@ class Dory2MetalEngine {
     }
 
     if (pos > 0) {
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const uint32_t kv_f32 = static_cast<uint32_t>(pos) * 512u;  // 1024 FP16s = 512 float32s/tok
-      const uint32_t kv_gx = (kv_f32 + 1023u) / 1024u;
+      const uint32_t k_f32 = static_cast<uint32_t>(static_cast<size_t>(pos) * (kv_k_row_bytes() / 4u));
+      const uint32_t v_f32 = static_cast<uint32_t>(static_cast<size_t>(pos) * (kv_v_row_bytes() / 4u));
+      const uint32_t k_gx = (k_f32 + 1023u) / 1024u;
+      const uint32_t v_gx = (v_f32 + 1023u) / 1024u;
       for (int32_t v = 0; v < kNumVirtualAttn; ++v) {
-        const size_t off = static_cast<size_t>(v) * layer_kv_bytes;
-        if (!enqueue_kernel_nb(k_copy_f32_, kv_gx, 1u, 1u, 256u, 1u, 1u, err,
-                               MetalPtr{src.k_cache.gpu_addr + off},
-                               MetalPtr{dst.k_cache.gpu_addr + off}, kv_f32) ||
-            !enqueue_kernel_nb(k_copy_f32_, kv_gx, 1u, 1u, 256u, 1u, 1u, err,
-                               MetalPtr{src.v_cache.gpu_addr + off},
-                               MetalPtr{dst.v_cache.gpu_addr + off}, kv_f32)) {
+        const size_t k_off = static_cast<size_t>(v) * layer_k_bytes_;
+        const size_t v_off = static_cast<size_t>(v) * layer_v_bytes_;
+        if (!enqueue_kernel_nb(k_copy_f32_, k_gx, 1u, 1u, 256u, 1u, 1u, err,
+                               MetalPtr{src.k_cache.gpu_addr + k_off},
+                               MetalPtr{dst.k_cache.gpu_addr + k_off}, k_f32) ||
+            !enqueue_kernel_nb(k_copy_f32_, v_gx, 1u, 1u, 256u, 1u, 1u, err,
+                               MetalPtr{src.v_cache.gpu_addr + v_off},
+                               MetalPtr{dst.v_cache.gpu_addr + v_off}, v_f32)) {
           return false;
         }
       }
@@ -2301,6 +2303,15 @@ class Dory2MetalEngine {
            req("k_dory2_gqa_attn_batched", k_gqa_attn_batched_) &&
            req("k_dory2_gqa_decode_packed", k_gqa_decode_packed_) &&
            req("k_dory2_gqa_prefill_fa2_packed", k_gqa_prefill_fa2_packed_) &&
+           req("k_dory2_kv_append_blendq", k_kv_append_blendq_) &&
+           req("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_) &&
+           req("k_dory2_kv_append_blendq_packed", k_kv_append_blendq_packed_) &&
+           req("k_dory2_gqa_attn_blendq", k_gqa_attn_blendq_) &&
+           req("k_dory2_gqa_decode_fast_blendq", k_gqa_decode_fast_blendq_) &&
+           req("k_dory2_gqa_prefill_fa2_blendq", k_gqa_prefill_fa2_blendq_) &&
+           req("k_dory2_gqa_attn_batched_blendq", k_gqa_attn_batched_blendq_) &&
+           req("k_dory2_gqa_decode_packed_blendq", k_gqa_decode_packed_blendq_) &&
+           req("k_dory2_gqa_prefill_fa2_packed_blendq", k_gqa_prefill_fa2_packed_blendq_) &&
            req("k_dory2_seam_entry", k_seam_entry_) &&
            req("k_dory2_state_update_exit", k_state_update_exit_) &&
            req("k_dory2_argmax", k_argmax_) &&
@@ -2898,18 +2909,32 @@ class Dory2MetalEngine {
                          lm_head_, err);
   }
 
+  [[nodiscard]] bool is_blendq() const noexcept {
+    return opts_.kv_quant == Dory2KvQuant::BlendQ;
+  }
+
+  [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
+    return is_blendq() ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
+  }
+
+  [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
+    return is_blendq() ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes;
+  }
+
   [[nodiscard]] bool allocate_runtime_state(std::string& err) {
     slots_.resize(static_cast<size_t>(opts_.num_slots));
-    const size_t kv_bytes_per_slot =
-        static_cast<size_t>(kNumVirtualAttn) * static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
+    layer_k_bytes_ = static_cast<size_t>(opts_.max_ctx) * kv_k_row_bytes();
+    layer_v_bytes_ = static_cast<size_t>(opts_.max_ctx) * kv_v_row_bytes();
+    const size_t k_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * layer_k_bytes_;
+    const size_t v_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * layer_v_bytes_;
     const size_t gdp_s_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
     const size_t gdp_c_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
 
     for (int32_t s = 0; s < opts_.num_slots; ++s) {
       auto& sl = slots_[static_cast<size_t>(s)];
       sl.pos = 0;
-      if (!alloc_uma_buf(kv_bytes_per_slot, sl.k_cache, err, &kv_vram_bytes_) ||
-          !alloc_uma_buf(kv_bytes_per_slot, sl.v_cache, err, &kv_vram_bytes_)) {
+      if (!alloc_uma_buf(k_bytes_per_slot, sl.k_cache, err, &kv_vram_bytes_) ||
+          !alloc_uma_buf(v_bytes_per_slot, sl.v_cache, err, &kv_vram_bytes_)) {
         return false;
       }
       if (!alloc_uma_buf(gdp_s_bytes, sl.gdp_s, err, &gdp_vram_bytes_) ||
@@ -2970,8 +2995,8 @@ class Dory2MetalEngine {
         uma_s(z3_gdp_c_bytes, d_z3_gdp_conv_) &&
         uma_s(z3_gdp_s_bytes, d_z3_gdp_s_post_) &&
         uma_s(z3_gdp_c_bytes, d_z3_gdp_conv_post_) &&
-        uma_s(C * 1024u * 2u, d_z3_kv_k_post_) &&
-        uma_s(C * 1024u * 2u, d_z3_kv_v_post_) &&
+        uma_s(C * kv_k_row_bytes(), d_z3_kv_k_post_) &&
+        uma_s(C * kv_v_row_bytes(), d_z3_kv_v_post_) &&
         uma_s(max_batch_opts_ * sizeof(int32_t), d_opt_ids_dev_) &&
         uma_s(max_batch_opts_ * sizeof(int32_t), d_opt_row_ids_dev_) &&
         uma_s(max_batch_opts_ * sizeof(float), d_z4_opt_logits_dev_) &&
@@ -3382,7 +3407,17 @@ class Dory2MetalEngine {
 
   [[nodiscard]] bool launch_gqa_single_slot(
       uint64_t q_va, uint64_t kc_va, uint64_t vc_va, uint64_t ao_va,
-      uint32_t T, uint32_t pos, std::string& err) {
+      uint32_t T, uint32_t pos, uint32_t vattn, std::string& err) {
+    if (is_blendq()) {
+      if (T >= 16u) {
+        return enqueue_kernel(k_gqa_prefill_fa2_blendq_, 8u, (T + 15u) / 16u, 1u, 192u, 1u, 1u, err,
+                              MetalPtr{q_va}, MetalPtr{kc_va}, MetalPtr{vc_va}, MetalPtr{ao_va},
+                              T, pos, vattn);
+      }
+      return enqueue_kernel(k_gqa_decode_fast_blendq_, 24u, T, 1u, 128u, 1u, 1u, err,
+                            MetalPtr{q_va}, MetalPtr{kc_va}, MetalPtr{vc_va}, MetalPtr{ao_va},
+                            T, pos, vattn);
+    }
     if (T >= 16u) {
       return enqueue_kernel(k_gqa_prefill_fa2_, 8u, (T + 15u) / 16u, 1u, 192u, 1u, 1u, err,
                             MetalPtr{q_va}, MetalPtr{kc_va}, MetalPtr{vc_va}, MetalPtr{ao_va},
@@ -3567,17 +3602,25 @@ class Dory2MetalEngine {
         return false;
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const uint64_t kc_va = sl.k_cache.gpu_addr + static_cast<size_t>(vattn) * layer_kv_bytes;
-      const uint64_t vc_va = sl.v_cache.gpu_addr + static_cast<size_t>(vattn) * layer_kv_bytes;
-      const uint32_t kvd = 1024u;
-
-      if (!enqueue_kernel(k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{d_k_attn_.gpu_addr}, MetalPtr{d_v_attn_.gpu_addr},
-                          MetalPtr{kc_va}, MetalPtr{vc_va}, T, pos, kvd)) {
-        return false;
+      const uint64_t kc_va = sl.k_cache.gpu_addr + static_cast<size_t>(vattn) * layer_k_bytes_;
+      const uint64_t vc_va = sl.v_cache.gpu_addr + static_cast<size_t>(vattn) * layer_v_bytes_;
+      if (is_blendq()) {
+        if (!enqueue_kernel(k_kv_append_blendq_, 8u, T, 1u, 32u, 1u, 1u, err,
+                            MetalPtr{d_k_attn_.gpu_addr}, MetalPtr{d_v_attn_.gpu_addr},
+                            MetalPtr{kc_va}, MetalPtr{vc_va},
+                            T, pos, static_cast<uint32_t>(vattn))) {
+          return false;
+        }
+      } else {
+        const uint32_t kvd = 1024u;
+        if (!enqueue_kernel(k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                            MetalPtr{d_k_attn_.gpu_addr}, MetalPtr{d_v_attn_.gpu_addr},
+                            MetalPtr{kc_va}, MetalPtr{vc_va}, T, pos, kvd)) {
+          return false;
+        }
       }
-      if (!launch_gqa_single_slot(d_q_attn_.gpu_addr, kc_va, vc_va, d_attn_out_.gpu_addr, T, pos, err)) {
+      if (!launch_gqa_single_slot(d_q_attn_.gpu_addr, kc_va, vc_va, d_attn_out_.gpu_addr,
+                                  T, pos, static_cast<uint32_t>(vattn), err)) {
         return false;
       }
       if (hessians) {
@@ -3809,20 +3852,22 @@ class Dory2MetalEngine {
         return false;
       }
 
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t kv_slice_off = static_cast<size_t>(14) * layer_kv_bytes +
-                                  static_cast<size_t>(u_pos) * 1024u * 2u;
-      const uint32_t kv_slice_f32 = T * 512u;
+      const size_t k_slice_off = static_cast<size_t>(14) * layer_k_bytes_ +
+                                 static_cast<size_t>(u_pos) * kv_k_row_bytes();
+      const size_t v_slice_off = static_cast<size_t>(14) * layer_v_bytes_ +
+                                 static_cast<size_t>(u_pos) * kv_v_row_bytes();
+      const uint32_t k_slice_f32 = T * static_cast<uint32_t>(kv_k_row_bytes() / 4u);
+      const uint32_t v_slice_f32 = T * static_cast<uint32_t>(kv_v_row_bytes() / 4u);
       if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{out_s_va}, MetalPtr{d_z3_gdp_s_post_.gpu_addr}, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{out_c_va}, MetalPtr{d_z3_gdp_conv_post_.gpu_addr}, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{sl.k_cache.gpu_addr + kv_slice_off},
-                          MetalPtr{d_z3_kv_k_post_.gpu_addr}, kv_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{sl.v_cache.gpu_addr + kv_slice_off},
-                          MetalPtr{d_z3_kv_v_post_.gpu_addr}, kv_slice_f32)) {
+          !enqueue_kernel(k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.k_cache.gpu_addr + k_slice_off},
+                          MetalPtr{d_z3_kv_k_post_.gpu_addr}, k_slice_f32) ||
+          !enqueue_kernel(k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.v_cache.gpu_addr + v_slice_off},
+                          MetalPtr{d_z3_kv_v_post_.gpu_addr}, v_slice_f32)) {
         return false;
       }
 
@@ -3865,12 +3910,12 @@ class Dory2MetalEngine {
                             MetalPtr{d_z3_gdp_s_post_.gpu_addr}, MetalPtr{out_s_va}, out_s_n) &&
              enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                             MetalPtr{d_z3_gdp_conv_post_.gpu_addr}, MetalPtr{out_c_va}, out_c_n) &&
-             enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+             enqueue_kernel(k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                             MetalPtr{d_z3_kv_k_post_.gpu_addr},
-                            MetalPtr{sl.k_cache.gpu_addr + kv_slice_off}, kv_slice_f32) &&
-             enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            MetalPtr{sl.k_cache.gpu_addr + k_slice_off}, k_slice_f32) &&
+             enqueue_kernel(k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                             MetalPtr{d_z3_kv_v_post_.gpu_addr},
-                            MetalPtr{sl.v_cache.gpu_addr + kv_slice_off}, kv_slice_f32);
+                            MetalPtr{sl.v_cache.gpu_addr + v_slice_off}, v_slice_f32);
     }
 
     for (int32_t l = 38; l < 52; ++l) {
@@ -4043,8 +4088,67 @@ class Dory2MetalEngine {
         return false;
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
-      const uint32_t kvd = 1024u;
-      if (all_len1) {
+      if (is_blendq()) {
+        if (all_len1) {
+          if (!enqueue_kernel(k_kv_append_blendq_batched_, 8u, n_slices, 1u,
+                              32u, 1u, 1u, err,
+                              MetalPtr{d_k_attn_.gpu_addr}, MetalPtr{d_v_attn_.gpu_addr},
+                              MetalPtr{d_slot_kv_k_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_slot_kv_v_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_batch_slots_dev_.gpu_addr},
+                              MetalPtr{d_batch_pos_dev_.gpu_addr},
+                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                              n_slices) ||
+              !enqueue_kernel(k_gqa_attn_batched_blendq_, 24u, n_slices, 1u, 128u, 1u, 1u, err,
+                              MetalPtr{d_q_attn_.gpu_addr},
+                              MetalPtr{d_slot_kv_k_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_slot_kv_v_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_batch_slots_dev_.gpu_addr},
+                              MetalPtr{d_batch_pos_dev_.gpu_addr},
+                              MetalPtr{d_attn_out_.gpu_addr},
+                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                              n_slices)) {
+            return false;
+          }
+        } else {
+          if (!enqueue_kernel(k_kv_append_blendq_packed_,
+                              8u, max_slice_len, n_slices, 32u, 1u, 1u, err,
+                              MetalPtr{d_k_attn_.gpu_addr}, MetalPtr{d_v_attn_.gpu_addr},
+                              MetalPtr{d_slot_kv_k_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_slot_kv_v_ptrs_dev_.gpu_addr},
+                              MetalPtr{d_packed_slices_dev_.gpu_addr},
+                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                              n_slices)) {
+            return false;
+          }
+          if (max_slice_len >= 16u) {
+            if (!enqueue_kernel(k_gqa_prefill_fa2_packed_blendq_,
+                                8u, (max_slice_len + 15u) / 16u, n_slices, 192u, 1u, 1u, err,
+                                MetalPtr{d_q_attn_.gpu_addr},
+                                MetalPtr{d_slot_kv_k_ptrs_dev_.gpu_addr},
+                                MetalPtr{d_slot_kv_v_ptrs_dev_.gpu_addr},
+                                MetalPtr{d_packed_slices_dev_.gpu_addr},
+                                MetalPtr{d_attn_out_.gpu_addr},
+                                static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                                n_slices)) {
+              return false;
+            }
+          } else {
+            if (!enqueue_kernel(k_gqa_decode_packed_blendq_,
+                                24u, max_slice_len, n_slices, 128u, 1u, 1u, err,
+                                MetalPtr{d_q_attn_.gpu_addr},
+                                MetalPtr{d_slot_kv_k_ptrs_dev_.gpu_addr},
+                                MetalPtr{d_slot_kv_v_ptrs_dev_.gpu_addr},
+                                MetalPtr{d_packed_slices_dev_.gpu_addr},
+                                MetalPtr{d_attn_out_.gpu_addr},
+                                static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                                n_slices)) {
+              return false;
+            }
+          }
+        }
+      } else if (all_len1) {
+        const uint32_t kvd = 1024u;
         if (!enqueue_kernel(k_kv_append_fp16_batched_, (kvd + 255u) / 256u, n_slices, 1u,
                             256u, 1u, 1u, err,
                             MetalPtr{d_k_attn_.gpu_addr}, MetalPtr{d_v_attn_.gpu_addr},
@@ -4066,6 +4170,7 @@ class Dory2MetalEngine {
           return false;
         }
       } else {
+        const uint32_t kvd = 1024u;
         // Single-dispatch multi-slot KV append + FA2/Decode across all B packed slices!
         if (!enqueue_kernel(k_kv_append_fp16_packed_,
                             (max_slice_len * kvd + 255u) / 256u, n_slices, 1u, 256u, 1u, 1u, err,
@@ -4296,21 +4401,23 @@ class Dory2MetalEngine {
           sl.gdp_s.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot) * kGdpSFloats * sizeof(float);
       const uint64_t out_c_va =
           sl.gdp_conv.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot) * kGdpConvFloats * sizeof(float);
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t kv_slice_off = static_cast<size_t>(14) * layer_kv_bytes +
-                                  static_cast<size_t>(ps.start_pos) * 1024u * 2u;
-      const uint32_t kv_slice_f32 = ps.tok_len * 512u;
+      const size_t k_slice_off = static_cast<size_t>(14) * layer_k_bytes_ +
+                                 static_cast<size_t>(ps.start_pos) * kv_k_row_bytes();
+      const size_t v_slice_off = static_cast<size_t>(14) * layer_v_bytes_ +
+                                 static_cast<size_t>(ps.start_pos) * kv_v_row_bytes();
+      const uint32_t k_slice_f32 = ps.tok_len * static_cast<uint32_t>(kv_k_row_bytes() / 4u);
+      const uint32_t v_slice_f32 = ps.tok_len * static_cast<uint32_t>(kv_v_row_bytes() / 4u);
 
       if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{out_s_va}, MetalPtr{d_z3_gdp_s_post_.gpu_addr}, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{out_c_va}, MetalPtr{d_z3_gdp_conv_post_.gpu_addr}, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{sl.k_cache.gpu_addr + kv_slice_off},
-                          MetalPtr{d_z3_kv_k_post_.gpu_addr}, kv_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          MetalPtr{sl.v_cache.gpu_addr + kv_slice_off},
-                          MetalPtr{d_z3_kv_v_post_.gpu_addr}, kv_slice_f32) ||
+          !enqueue_kernel(k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.k_cache.gpu_addr + k_slice_off},
+                          MetalPtr{d_z3_kv_k_post_.gpu_addr}, k_slice_f32) ||
+          !enqueue_kernel(k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.v_cache.gpu_addr + v_slice_off},
+                          MetalPtr{d_z3_kv_v_post_.gpu_addr}, v_slice_f32) ||
           !flush_burst(true, err)) {
         return false;
       }
@@ -4358,12 +4465,12 @@ class Dory2MetalEngine {
                           MetalPtr{d_z3_gdp_s_post_.gpu_addr}, MetalPtr{out_s_va}, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{d_z3_gdp_conv_post_.gpu_addr}, MetalPtr{out_c_va}, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+          !enqueue_kernel(k_copy_f32_, (k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{d_z3_kv_k_post_.gpu_addr},
-                          MetalPtr{sl.k_cache.gpu_addr + kv_slice_off}, kv_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.k_cache.gpu_addr + k_slice_off}, k_slice_f32) ||
+          !enqueue_kernel(k_copy_f32_, (v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           MetalPtr{d_z3_kv_v_post_.gpu_addr},
-                          MetalPtr{sl.v_cache.gpu_addr + kv_slice_off}, kv_slice_f32) ||
+                          MetalPtr{sl.v_cache.gpu_addr + v_slice_off}, v_slice_f32) ||
           !flush_burst(true, err)) {
         return false;
       }
@@ -4457,6 +4564,15 @@ class Dory2MetalEngine {
   const catalyst_metal::MetalKernelInfo* k_gqa_attn_batched_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gqa_decode_packed_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gqa_prefill_fa2_packed_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_kv_append_blendq_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_kv_append_blendq_batched_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_kv_append_blendq_packed_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gqa_attn_blendq_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gqa_decode_fast_blendq_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gqa_prefill_fa2_blendq_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gqa_attn_batched_blendq_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gqa_decode_packed_blendq_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gqa_prefill_fa2_packed_blendq_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_seam_entry_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_state_update_exit_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_argmax_ = nullptr;
@@ -4551,6 +4667,8 @@ class Dory2MetalEngine {
   size_t kv_vram_bytes_ = 0;
   size_t gdp_vram_bytes_ = 0;
   size_t scratch_vram_bytes_ = 0;
+  size_t layer_k_bytes_ = 0;
+  size_t layer_v_bytes_ = 0;
   Dory2BiweaveMultimodal biweave_mm_{};
 };
 

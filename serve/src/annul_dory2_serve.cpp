@@ -180,6 +180,8 @@ void print_usage(const char* argv0) {
       << "  --max-vram-mib <N>              Hard VRAM/UMA ceiling in MiB (default: backend-specific)\n"
       << "  --slots <N>                     Concurrent KV/GDP slots (default: 1)\n"
       << "  --ctx <N>                       Max context length per slot (default: 4096)\n"
+      << "  --kv-quant <fp16|blendq>        KV cache precision (blendq = K:TQ8 + V:TQ4, 2.61x smaller; default: fp16)\n"
+      << "  --kv-blendq                     Shorthand for --kv-quant blendq\n"
       << "  --chunk <N>, --max-chunk <N>    Prefill chunk size (default: 256; auto >=2048 when slots>=8)\n"
       << "  --device-ordinal <N>            GPU device ordinal (default: 0)\n"
       << "Multimodal & Biweave v0.2.0 Options:\n"
@@ -500,6 +502,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         err = "invalid --ctx";
         return false;
       }
+    } else if (a == "--kv-quant") {
+      const std::string lv = kps::serve::nano_mm::ascii_lower(need());
+      if (!err.empty()) return false;
+      if (!kps::keel::dory2::parse_dory2_kv_quant(lv, opts.srv.eng.kv_quant)) {
+        err = "invalid --kv-quant (expected fp16|blendq)";
+        return false;
+      }
+    } else if (a == "--kv-blendq") {
+      opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
     } else if (a == "--chunk" || a == "--max-chunk") {
       if (!parse_i32(need(), opts.srv.eng.max_chunk) || opts.srv.eng.max_chunk < 1) {
         err = "invalid " + std::string(a);
