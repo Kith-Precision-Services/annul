@@ -8206,11 +8206,13 @@ int main(int argc, char** argv) {
         std::string audio_err;
         if (!kps::serve::parse_biweave_chat_audio_output_from_body(
                 http_req.body_view(), audio_out_spec, audio_err)) {
+          res.is_error = true;
           res.http_status = 400;
           res.body = "{\"error\":{\"message\":\"" + json_escape(audio_err) + "\"}}";
           return res;
         }
         if (audio_out_spec.want_audio && !tts_client.is_configured()) {
+          res.is_error = true;
           res.http_status = 503;
           res.body = "{\"error\":{\"message\":\"modalities includes \\\"audio\\\" but Biweave TTS sidecar is not configured (--biweave-tts-url)\"}}";
           return res;
@@ -8227,6 +8229,12 @@ int main(int argc, char** argv) {
                                    &biweave_media)) {
         res.http_status = 400;
         res.body = "{\"error\":{\"message\":\"" + json_escape(perr) + "\"}}";
+        return res;
+      }
+      if (audio_out_spec.want_audio && sp.stream) {
+        res.is_error = true;
+        res.http_status = 400;
+        res.body = "{\"error\":{\"message\":\"modalities includes \\\"audio\\\" is not supported with stream=true; use stream=false or POST /v1/audio/speech\",\"type\":\"invalid_request_error\"}}";
         return res;
       }
       if (!images.empty() && !engine.has_vision()) {

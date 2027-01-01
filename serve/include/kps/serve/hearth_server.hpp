@@ -771,6 +771,12 @@ class HearthServer {
               http_req.body_view(), audio_out_spec, audio_err)) {
         return error_result(400, audio_err, "invalid_request_error");
       }
+      if (audio_out_spec.want_audio && parsed.stream) {
+        return error_result(
+            400,
+            "modalities includes \"audio\" is not supported with stream=true; use stream=false or POST /v1/audio/speech",
+            "invalid_request_error");
+      }
       if (audio_out_spec.want_audio &&
           (cfg_.biweave_tts_client == nullptr || !cfg_.biweave_tts_client->is_configured())) {
         return error_result(

@@ -677,8 +677,15 @@ class HearthAqlEngine final : public HearthAqlBackend {
           return false;
         }
       }
-      std::memcpy(vis_scatter_buf_.host_ptr, embeds_sorted.data(), eb);
-      std::memcpy(vis_scatter_rows_buf_.host_ptr, rows_sorted.data(), rb);
+      void* eb_dst = buf_cpu(vis_scatter_buf_);
+      void* rb_dst = buf_cpu(vis_scatter_rows_buf_);
+      if (!eb_dst || !rb_dst) {
+        clear_pending_embed_overrides();
+        err = "HearthAqlEngine: embed override staging buffer has null host mapping";
+        return false;
+      }
+      std::memcpy(eb_dst, embeds_sorted.data(), eb);
+      std::memcpy(rb_dst, rows_sorted.data(), rb);
       vis_scatter_n_ = static_cast<int32_t>(rows_sorted.size());
     }
 #endif
@@ -806,6 +813,12 @@ class HearthAqlEngine final : public HearthAqlBackend {
       const HearthMixedFrame& frame,
       HearthForwardOutput& out,
       std::string& err) override {
+    struct OverrideGuard {
+      HearthAqlEngine* self = nullptr;
+      ~OverrideGuard() noexcept {
+        if (self) self->clear_pending_embed_overrides();
+      }
+    } override_guard{this};
     if (!model_loaded_) {
       err = "Hearth model not loaded";
       return false;
