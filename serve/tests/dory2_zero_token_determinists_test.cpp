@@ -811,6 +811,62 @@ void test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta() {
 }
 
 
+
+void test_palomar_v2_8_3_subday_hhmm_for_stem_disjoint_anchors_and_utc_stems() {
+  using namespace kps::serve::dory2_det;
+
+  // 1. Sit-15 Red-Team Finding #1 (`v32_policy_action_07016_fs`):
+  //    Sub-day HH:MM arithmetic (`purchase_elapsed_hours = 73 h`, `departure_lead_hours = 21.5 h`),
+  //    zero `for_lead_*`, and strict `purchase` vs `departure` post-anchor disjointness!
+  const std::vector<std::string> rp_states = {
+      "Purchased May 10, 2024 at 09:00, departure May 14, 2024 07:30, contacted May 13, 2024 at 10:00",
+      "Purchased May 10, 2024 at 09:00, contacted May 13, 2024 at 10:00, booked for May 14, 2024 07:30",
+      "Purchased May 10, 2024 at 9:00 AM for departure May 14, 2024 at 7:30 AM; customer contacted May 13, 2024 at 10:00 AM.",
+      "Ticket purchased on 2024-05-10 09:00 UTC, scheduled for 2024-05-14 07:30 UTC flight, contacted 2024-05-13 10:00 UTC.",
+  };
+  const std::vector<std::pair<std::string, std::string>> rp_opts = {
+      {"full_refund", "Full refund if cancelled at least 24 hours before departure or within 48 hours of purchase"},
+      {"credit_only", "Travel credit if more than 48 hours after purchase and at least 24 hours before departure"},
+      {"deny", "Deny refund if less than 24 hours before departure and more than 48 hours after purchase"},
+  };
+  for (const auto& st_s : rp_states) {
+    const auto facts = extract_state_facts(st_s);
+    assert(!facts.quantities.contains("for_lead_days"));
+    assert(!facts.quantities.contains("for_lead_hours"));
+    assert(!facts.quantities.contains("purchase_lead_days"));
+    assert(!facts.quantities.contains("purchase_lead_hours"));
+    const auto led = build_zero_token_factual_ledger(st_s, "Determine ticket refund action.", rp_opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("for_lead_") == std::string::npos);
+    assert(led.rendered_appendix.find("purchase_elapsed_hours (73 h) > 48 h: TRUE [margin: +25 h]") != std::string::npos);
+    assert(led.rendered_appendix.find("_lead_hours (21.5 h) < 24 h: TRUE [margin: -2.5 h]") != std::string::npos);
+  }
+
+  // 2. Sit-15 Red-Team Finding #2 (`re32_rollout_gate_01624_fs`):
+  //    `20:07 UTC` clock prefix stripped cleanly across prose, signed-delta, transition, and KV forms!
+  const std::vector<std::string> rg_states = {
+      "20:07 UTC canary error rate increased by 0.18 pp, p99 latency is 210 ms, soaked for 90 minutes.",
+      "[20:07 UTC] canary error rate delta: 0.18 pp, p99_latency: 210 ms, soak_duration: 90 min",
+      "At 20:07Z canary error rate is 0.18 percentage points above baseline, p99 latency stands at 210 ms, soaked for 90 minutes.",
+  };
+  const std::vector<std::pair<std::string, std::string>> rg_opts = {
+      {"promote", "Promote if soak >= 60 minutes, error rate delta <= 0.10 pp, and p99 latency <= 250 ms"},
+      {"rollback", "Rollback if error rate delta > 0.10 pp or p99 latency > 250 ms"},
+  };
+  for (const auto& rg_s : rg_states) {
+    const auto facts = extract_state_facts(rg_s);
+    for (const auto& [mk, _] : facts.quantities) {
+      assert(mk.find("2007") == std::string::npos);
+      assert(mk.find("utc") == std::string::npos);
+    }
+    const auto led = build_zero_token_factual_ledger(rg_s, "Evaluate canary rollout gate.", rg_opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("2007") == std::string::npos);
+    assert(led.rendered_appendix.find("(0.18 pp) > 0.1 pp: TRUE") != std::string::npos);
+  }
+  std::printf("[PASS] test_palomar_v2_8_3_subday_hhmm_for_stem_disjoint_anchors_and_utc_stems\n");
+}
+
 }  // namespace
 
 int main() {
@@ -826,6 +882,7 @@ int main() {
   test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows();
   test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard();
   test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta();
+  test_palomar_v2_8_3_subday_hhmm_for_stem_disjoint_anchors_and_utc_stems();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }

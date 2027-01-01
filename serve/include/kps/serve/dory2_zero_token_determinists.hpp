@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 //
-// KPS Serve — Palomar v2.8.2 Natural Human-Prose Before->After Deltas & Red-Team-Clean Determinists
+// KPS Serve — Palomar v2.8.3 Sub-Day HH:MM Calendar Timestamps, Anchor Disjointness & UTC Stem Hygiene
 // Zero-Token Numeric/Comparison Determinists for Tetractys v4 (Dory 2.0):
 //
 //   1. Overflow-Free ExactRational (__int128 gcd-normalized p/q with Euclid continued-fraction
@@ -46,6 +46,11 @@
 //        absolute `canary_error_rate` (%) vs delta/tolerance isolation + `canary_*` dominance
 //        over `baseline_*` (P0-3); `purchase_elapsed_days` vs `event_lead_days` synthesis &
 //        disjointness (P0-4); and multi-token `above the baseline error rate` delta tails (P1-1).
+//      - Palomar v2.8.3 Sub-Day HH:MM Calendar Timestamps, Preposition-Free Stems & UTC Stem Hygiene
+//        (THM-51..THM-54): dual civil-day (`*_days`) + exact sub-day rational hour (`*_hours` / `elapsed_time`)
+//        calendar timestamps across `HH:MM[:SS][AM/PM][UTC/Z/+HH:MM]`; preposition-free calendar stems
+//        (zero `for_lead_*`), clause-clamped post-date anchors, and strict purchase-elapsed vs
+//        departure-lead post-anchor disjointness; `HH:MM UTC` clock prefix stripping in metric stems.
 //      - Palomar v2.8.2 Natural Human-Prose Before->After Deltas (THM-48..THM-49): comma-preserving
 //        comparative appositives (`0.46%, against 0.2% before`, `447 ms, up from 420 ms`), parenthetical &
 //        temporal reference isolation (`(was 420 ms)`, `vs 0.20% previously`, `prior to rollout`), 48
@@ -590,7 +595,201 @@ struct ParsedTimestamp {
   std::string raw_iso;
   int64_t epoch_seconds = 0;
   bool has_time = false;
+  int64_t civil_days = 0;
+  std::optional<int32_t> tz_offset_sec = std::nullopt;
 };
+
+// Parses an optional sub-day time-of-day tail immediately following a parsed calendar date:
+//   - `THH:MM[:SS][.fff][Z|+HH:MM|-HH:MM]`
+//   - `[ ,]+(at |@ )?H{1,2}:MM[:SS][ ]?(AM|PM|a.m.|p.m.)?[ ]?(UTC|GMT|Z|EST|PST|+HH:MM...)?`
+// Commits ONLY when a valid `H{1,2}:MM` clock token is verified, leaving non-time tails
+// (`"May 10, 2024 at $120"`, `"May 10, 2024, departure May 14"`) 100% untouched.
+[[nodiscard]] inline bool try_parse_optional_clock_tail(
+    std::string_view sv,
+    size_t date_end_pos,
+    int64_t& out_extra_sec,
+    size_t& out_new_end,
+    std::optional<int32_t>& out_tz_offset_sec) noexcept {
+  out_extra_sec = 0;
+  out_new_end = date_end_pos;
+  out_tz_offset_sec = std::nullopt;
+  if (date_end_pos >= sv.size()) return false;
+
+  size_t p = date_end_pos;
+  if (sv[p] == 'T' || sv[p] == 't') {
+    ++p;
+    if (p >= sv.size() || !std::isdigit(static_cast<unsigned char>(sv[p]))) return false;
+  } else {
+    bool saw_sep = false;
+    if (p < sv.size() && sv[p] == ',') {
+      ++p;
+      saw_sep = true;
+    }
+    while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t')) {
+      ++p;
+      saw_sep = true;
+    }
+    if (!saw_sep || p >= sv.size()) return false;
+    // Optional `"at "` or `"@"` before `H:MM`
+    if (p + 3u <= sv.size() &&
+        (sv[p] == 'a' || sv[p] == 'A') &&
+        (sv[p + 1u] == 't' || sv[p + 1u] == 'T') &&
+        (sv[p + 2u] == ' ' || sv[p + 2u] == '\t')) {
+      p += 3u;
+      while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t')) ++p;
+    } else if (p < sv.size() && sv[p] == '@') {
+      ++p;
+      while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t')) ++p;
+    }
+  }
+
+  // Parse `H` or `HH`
+  if (p >= sv.size() || !std::isdigit(static_cast<unsigned char>(sv[p]))) return false;
+  int hh = 0;
+  size_t h_digits = 0u;
+  while (p < sv.size() && std::isdigit(static_cast<unsigned char>(sv[p])) && h_digits < 3u) {
+    hh = hh * 10 + (sv[p++] - '0');
+    ++h_digits;
+  }
+  if (h_digits == 0u || h_digits > 2u || p >= sv.size() || sv[p] != ':') return false;
+  ++p;  // consume ':'
+
+  // Parse `MM` (strictly 2 digits)
+  if (p + 2u > sv.size() ||
+      !std::isdigit(static_cast<unsigned char>(sv[p])) ||
+      !std::isdigit(static_cast<unsigned char>(sv[p + 1u]))) {
+    return false;
+  }
+  const int mm = (sv[p] - '0') * 10 + (sv[p + 1u] - '0');
+  p += 2u;
+
+  // Optional `:SS` (strictly 2 digits) + optional `.fff` fractional seconds
+  int ss = 0;
+  if (p < sv.size() && sv[p] == ':') {
+    if (p + 3u > sv.size() ||
+        !std::isdigit(static_cast<unsigned char>(sv[p + 1u])) ||
+        !std::isdigit(static_cast<unsigned char>(sv[p + 2u]))) {
+      return false;
+    }
+    ss = (sv[p + 1u] - '0') * 10 + (sv[p + 2u] - '0');
+    p += 3u;
+    if (p + 1u < sv.size() && sv[p] == '.' &&
+        std::isdigit(static_cast<unsigned char>(sv[p + 1u]))) {
+      ++p;
+      while (p < sv.size() && std::isdigit(static_cast<unsigned char>(sv[p]))) ++p;
+    }
+  }
+
+  // Reject malformed extra digits or colons directly attached to `HH:MM[:SS]`
+  if (p < sv.size() && (std::isdigit(static_cast<unsigned char>(sv[p])) || sv[p] == ':')) {
+    return false;
+  }
+  if (mm < 0 || mm > 59 || ss < 0 || ss > 59) return false;
+
+  size_t end_after_clock = p;
+
+  // Optional `AM` / `PM` / `a.m.` / `p.m.`
+  {
+    size_t mp = end_after_clock;
+    while (mp < sv.size() && (sv[mp] == ' ' || sv[mp] == '\t')) ++mp;
+    if (mp < sv.size()) {
+      const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[mp])));
+      if (c0 == 'a' || c0 == 'p') {
+        size_t m_end = 0u;
+        if (mp + 4u <= sv.size() && sv[mp + 1u] == '.' &&
+            (sv[mp + 2u] == 'm' || sv[mp + 2u] == 'M') && sv[mp + 3u] == '.' &&
+            (mp + 4u == sv.size() || !std::isalpha(static_cast<unsigned char>(sv[mp + 4u])))) {
+          m_end = mp + 4u;
+        } else if (mp + 2u <= sv.size() &&
+                   (sv[mp + 1u] == 'm' || sv[mp + 1u] == 'M') &&
+                   (mp + 2u == sv.size() || !std::isalnum(static_cast<unsigned char>(sv[mp + 2u])))) {
+          m_end = mp + 2u;
+        }
+        if (m_end > 0u) {
+          if (hh < 1 || hh > 12) return false;
+          if (c0 == 'a') {
+            if (hh == 12) hh = 0;
+          } else {
+            if (hh < 12) hh += 12;
+          }
+          end_after_clock = m_end;
+        } else if (hh < 0 || hh > 23) {
+          return false;
+        }
+      } else if (hh < 0 || hh > 23) {
+        return false;
+      }
+    } else if (hh < 0 || hh > 23) {
+      return false;
+    }
+  }
+
+  // Reject unknown letters immediately attached to `HH:MM` (except `Z`/`z` or `UTC`/`GMT`)
+  if (end_after_clock == p && p < sv.size() &&
+      std::isalpha(static_cast<unsigned char>(sv[p])) &&
+      sv[p] != 'Z' && sv[p] != 'z') {
+    size_t tw = p;
+    while (tw < sv.size() && std::isalpha(static_cast<unsigned char>(sv[tw]))) ++tw;
+    std::string low_tz;
+    for (size_t k = p; k < tw; ++k) {
+      low_tz.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(sv[k]))));
+    }
+    if (low_tz != "utc" && low_tz != "gmt") return false;
+  }
+
+  // Optional timezone designator (`Z`, `[+-]HH[:MM]`, `UTC`, `GMT`, `EST`, `PDT`, ...)
+  {
+    size_t tp = end_after_clock;
+    while (tp < sv.size() && (sv[tp] == ' ' || sv[tp] == '\t')) ++tp;
+    if (tp < sv.size()) {
+      if ((sv[tp] == 'Z' || sv[tp] == 'z') &&
+          (tp + 1u == sv.size() || !std::isalnum(static_cast<unsigned char>(sv[tp + 1u])))) {
+        out_tz_offset_sec = 0;
+        end_after_clock = tp + 1u;
+      } else if ((sv[tp] == '+' || sv[tp] == '-') && tp + 5u <= sv.size() &&
+                 std::isdigit(static_cast<unsigned char>(sv[tp + 1u])) &&
+                 std::isdigit(static_cast<unsigned char>(sv[tp + 2u]))) {
+        const int sgn = (sv[tp] == '-') ? -1 : 1;
+        const int oh = (sv[tp + 1u] - '0') * 10 + (sv[tp + 2u] - '0');
+        size_t m0 = tp + 3u;
+        if (m0 < sv.size() && sv[m0] == ':') ++m0;
+        if (m0 + 2u <= sv.size() &&
+            std::isdigit(static_cast<unsigned char>(sv[m0])) &&
+            std::isdigit(static_cast<unsigned char>(sv[m0 + 1u])) &&
+            (m0 + 2u == sv.size() || !std::isalnum(static_cast<unsigned char>(sv[m0 + 2u])))) {
+          const int om = (sv[m0] - '0') * 10 + (sv[m0 + 1u] - '0');
+          if (oh <= 14 && om <= 59) {
+            out_tz_offset_sec = static_cast<int32_t>(sgn * (oh * 3600 + om * 60));
+            end_after_clock = m0 + 2u;
+          }
+        }
+      } else if (std::isalpha(static_cast<unsigned char>(sv[tp]))) {
+        size_t tw = tp;
+        while (tw < sv.size() && std::isalpha(static_cast<unsigned char>(sv[tw]))) ++tw;
+        if (tw == sv.size() || !std::isdigit(static_cast<unsigned char>(sv[tw]))) {
+          std::string tz_w;
+          tz_w.reserve(tw - tp);
+          for (size_t k = tp; k < tw; ++k) {
+            tz_w.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(sv[k]))));
+          }
+          if (tz_w == "utc" || tz_w == "gmt") {
+            out_tz_offset_sec = 0;
+            end_after_clock = tw;
+          } else if (tz_w == "est" || tz_w == "edt" || tz_w == "cst" || tz_w == "cdt" ||
+                     tz_w == "mst" || tz_w == "mdt" || tz_w == "pst" || tz_w == "pdt" ||
+                     tz_w == "bst" || tz_w == "cet" || tz_w == "cest" || tz_w == "ist" ||
+                     tz_w == "jst" || tz_w == "kst" || tz_w == "aest" || tz_w == "aedt") {
+            end_after_clock = tw;
+          }
+        }
+      }
+    }
+  }
+
+  out_extra_sec = static_cast<int64_t>(hh) * 3600LL + static_cast<int64_t>(mm) * 60LL + ss;
+  out_new_end = end_after_clock;
+  return true;
+}
 
 [[nodiscard]] inline std::optional<ParsedTimestamp> try_parse_iso_date_prefix(
     std::string_view key, std::string_view sv) {
@@ -611,30 +810,19 @@ struct ParsedTimestamp {
   const int max_d = (m == 2 && leap) ? 29 : kDim[m - 1];
   if (d > max_d) return std::nullopt;
 
-  int64_t sec = days_from_civil(y, static_cast<uint32_t>(m), static_cast<uint32_t>(d)) * 86400LL;
-  bool has_t = false;
+  const int64_t c_days = days_from_civil(y, static_cast<uint32_t>(m), static_cast<uint32_t>(d));
+  int64_t sec = c_days * 86400LL;
+  int64_t extra_sec = 0;
   size_t raw_len = 10u;
-  if (sv.size() >= 16u && (sv[10] == 'T' || sv[10] == 't' || sv[10] == ' ') && sv[13] == ':') {
-    const int h1 = dig(11), h2 = dig(12), m1 = dig(14), m2 = dig(15);
-    if (h1 >= 0 && h2 >= 0 && m1 >= 0 && m2 >= 0) {
-      const int hh = h1 * 10 + h2;
-      const int mm = m1 * 10 + m2;
-      int ss = 0;
-      raw_len = 16u;
-      if (sv.size() >= 19u && sv[16] == ':' && dig(17) >= 0 && dig(18) >= 0) {
-        ss = dig(17) * 10 + dig(18);
-        raw_len = 19u;
-      }
-      if (hh <= 23 && mm <= 59 && ss <= 59) {
-        sec += hh * 3600LL + mm * 60LL + ss;
-        has_t = true;
-        if (raw_len < sv.size() && (sv[raw_len] == 'Z' || sv[raw_len] == 'z')) ++raw_len;
-      }
-    }
+  std::optional<int32_t> tz_off;
+  bool has_t = false;
+  if (try_parse_optional_clock_tail(sv, 10u, extra_sec, raw_len, tz_off)) {
+    sec += extra_sec;
+    has_t = true;
   } else if (sv.size() > 10u && std::isalnum(static_cast<unsigned char>(sv[10]))) {
     return std::nullopt;
   }
-  return ParsedTimestamp{std::string(key), std::string(sv.substr(0, raw_len)), sec, has_t};
+  return ParsedTimestamp{std::string(key), std::string(sv.substr(0, raw_len)), sec, has_t, c_days, tz_off};
 }
 
 [[nodiscard]] inline int lookup_english_month_1_12(std::string_view raw_tok) noexcept;
@@ -741,13 +929,33 @@ struct ParsedTimestamp {
   auto make_ts = [&](int y, int m, int d, size_t consumed, int64_t extra_sec = 0, bool has_t = false)
       -> std::optional<ParsedTimestamp> {
     if (!is_valid_gregorian_ymd(y, m, d)) return std::nullopt;
-    const int64_t sec =
-        days_from_civil(y, static_cast<uint32_t>(m), static_cast<uint32_t>(d)) * 86400LL + extra_sec;
+    std::optional<int32_t> tz_off;
+    if (!has_t) {
+      int64_t tail_sec = 0;
+      size_t new_end = consumed;
+      if (try_parse_optional_clock_tail(sv, consumed, tail_sec, new_end, tz_off)) {
+        extra_sec = tail_sec;
+        consumed = new_end;
+        has_t = true;
+      }
+    }
+    const int64_t c_days = days_from_civil(y, static_cast<uint32_t>(m), static_cast<uint32_t>(d));
+    const int64_t sec = c_days * 86400LL + extra_sec;
     char iso_buf[64];
-    std::snprintf(iso_buf, sizeof(iso_buf), "%04d-%02d-%02d", y, m, d);
-    std::string canon_iso = has_t ? std::string(sv.substr(0, consumed)) : std::string(iso_buf);
+    if (has_t) {
+      const int hh = static_cast<int>((extra_sec / 3600LL) % 24LL);
+      const int mm = static_cast<int>((extra_sec / 60LL) % 60LL);
+      const int ss = static_cast<int>(extra_sec % 60LL);
+      if (ss > 0) {
+        std::snprintf(iso_buf, sizeof(iso_buf), "%04d-%02d-%02dT%02d:%02d:%02d", y, m, d, hh, mm, ss);
+      } else {
+        std::snprintf(iso_buf, sizeof(iso_buf), "%04d-%02d-%02dT%02d:%02d", y, m, d, hh, mm);
+      }
+    } else {
+      std::snprintf(iso_buf, sizeof(iso_buf), "%04d-%02d-%02d", y, m, d);
+    }
     if (out_consumed_in_trimmed != nullptr) *out_consumed_in_trimmed = consumed;
-    return ParsedTimestamp{std::string(key), std::move(canon_iso), sec, has_t};
+    return ParsedTimestamp{std::string(key), std::string(iso_buf), sec, has_t, c_days, tz_off};
   };
 
   // Format 1a: Exact ISO `YYYY-MM-DD`
@@ -941,6 +1149,147 @@ struct ExtractedStateFacts {
     pos = us + 1u;
   }
   return toks;
+}
+
+// Palomar v2.8.3 (THM-53): Strips leading telemetry log clock/timezone prefixes
+// (e.g. `"20:07 UTC canary error rate delta"` -> `2007_utc_canary_error_rate_delta` ->
+// `canary_error_rate_delta`, `"[20:07Z] p99_latency"` -> `p99_latency`,
+// `"2026-03-01 20:07 UTC canary error rate"` -> `canary_error_rate`)
+// while strictly preserving legitimate domain stems (`5xx_...`, `4xx_...`, `p99_...`, `http_500_...`, `24h_...`).
+[[nodiscard]] inline bool is_clock_tz_or_meridiem_token(std::string_view t) noexcept {
+  return t == "utc" || t == "gmt" || t == "z" || t == "est" || t == "edt" ||
+         t == "cst" || t == "cdt" || t == "mst" || t == "mdt" || t == "pst" ||
+         t == "pdt" || t == "bst" || t == "cet" || t == "cest" || t == "ist" ||
+         t == "jst" || t == "kst" || t == "aest" || t == "aedt" ||
+         t == "am" || t == "pm";
+}
+
+[[nodiscard]] inline bool is_collapsed_hhmm_or_hhmmss_digits(std::string_view t) noexcept {
+  if (t.size() < 3u || t.size() > 6u) return false;
+  uint32_t val = 0u;
+  for (unsigned char ch : t) {
+    if (!std::isdigit(ch)) return false;
+    val = val * 10u + static_cast<uint32_t>(ch - '0');
+  }
+  if (t.size() <= 4u) {
+    const uint32_t hh = val / 100u;
+    const uint32_t mm = val % 100u;
+    return hh <= 23u && mm <= 59u;
+  }
+  const uint32_t hh = val / 10000u;
+  const uint32_t mm = (val / 100u) % 100u;
+  const uint32_t ss = val % 100u;
+  return hh <= 23u && mm <= 59u && ss <= 59u;
+}
+
+[[nodiscard]] inline bool is_joined_clock_tz_token(std::string_view t) noexcept {
+  if (t.size() >= 7u && std::isdigit(static_cast<unsigned char>(t[0])) &&
+      std::isdigit(static_cast<unsigned char>(t[1])) && t[2] == 't') {
+    const uint32_t dd = static_cast<uint32_t>((t[0] - '0') * 10 + (t[1] - '0'));
+    if (dd >= 1u && dd <= 31u) {
+      std::string_view rem = t.substr(3u);
+      if (is_collapsed_hhmm_or_hhmmss_digits(rem)) return true;
+      for (std::string_view sfx : {"z", "utc", "gmt"}) {
+        if (rem.size() > sfx.size() && rem.ends_with(sfx) &&
+            is_collapsed_hhmm_or_hhmmss_digits(rem.substr(0u, rem.size() - sfx.size()))) {
+          return true;
+        }
+      }
+    }
+  }
+  for (std::string_view sfx : {"utc", "gmt", "est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt", "am", "pm", "z"}) {
+    if (t.size() > sfx.size() && t.ends_with(sfx) &&
+        is_collapsed_hhmm_or_hhmmss_digits(t.substr(0u, t.size() - sfx.size()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] inline std::string strip_leading_clock_tz_tokens_from_ident(
+    std::string_view ident,
+    bool raw_had_clock_colon = false) {
+  const auto toks = split_ident_tokens(ident);
+  if (toks.size() < 2u) return std::string(ident);
+
+  size_t idx = 0u;
+  if (toks[idx] == "at" || toks[idx] == "logged" || toks[idx] == "timestamp" || toks[idx] == "ts") {
+    ++idx;
+    if (idx < toks.size() && toks[idx] == "at") ++idx;
+  } else if (idx + 1u < toks.size() && toks[idx] == "as" && toks[idx + 1u] == "of") {
+    idx += 2u;
+  }
+
+  if (idx + 2u < toks.size() && toks[idx].size() == 4u &&
+      std::all_of(toks[idx].begin(), toks[idx].end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+    const int yr = std::stoi(toks[idx]);
+    if (yr >= 1970 && yr <= 2200 && toks[idx + 1u].size() <= 2u &&
+        std::all_of(toks[idx + 1u].begin(), toks[idx + 1u].end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+      const int mo = std::stoi(toks[idx + 1u]);
+      if (mo >= 1 && mo <= 12) {
+        if (is_joined_clock_tz_token(toks[idx + 2u])) {
+          idx += 3u;
+          if (idx < toks.size() && is_clock_tz_or_meridiem_token(toks[idx])) ++idx;
+          if (idx < toks.size()) {
+            std::string out_iso;
+            for (size_t k = idx; k < toks.size(); ++k) {
+              if (!out_iso.empty()) out_iso.push_back('_');
+              out_iso += toks[k];
+            }
+            return out_iso;
+          }
+          return std::string(ident);
+        }
+        if (toks[idx + 2u].size() <= 2u &&
+            std::all_of(toks[idx + 2u].begin(), toks[idx + 2u].end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+          const int dy = std::stoi(toks[idx + 2u]);
+          if (dy >= 1 && dy <= 31) idx += 3u;
+        }
+      }
+    }
+  }
+
+  size_t matched_end = 0u;
+  if (idx < toks.size()) {
+    if (is_joined_clock_tz_token(toks[idx])) {
+      matched_end = idx + 1u;
+      if (matched_end < toks.size() && is_clock_tz_or_meridiem_token(toks[matched_end])) {
+        ++matched_end;
+      }
+    } else if (idx + 1u < toks.size() &&
+               is_collapsed_hhmm_or_hhmmss_digits(toks[idx]) &&
+               is_clock_tz_or_meridiem_token(toks[idx + 1u])) {
+      matched_end = idx + 2u;
+      if ((toks[idx + 1u] == "am" || toks[idx + 1u] == "pm") &&
+          matched_end < toks.size() && is_clock_tz_or_meridiem_token(toks[matched_end])) {
+        ++matched_end;
+      }
+    } else if (idx + 2u < toks.size() &&
+               toks[idx].size() <= 2u && toks[idx + 1u].size() == 2u &&
+               std::all_of(toks[idx].begin(), toks[idx].end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+               std::all_of(toks[idx + 1u].begin(), toks[idx + 1u].end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+               std::stoi(toks[idx]) <= 23 && std::stoi(toks[idx + 1u]) <= 59 &&
+               is_clock_tz_or_meridiem_token(toks[idx + 2u])) {
+      matched_end = idx + 3u;
+      if ((toks[idx + 2u] == "am" || toks[idx + 2u] == "pm") &&
+          matched_end < toks.size() && is_clock_tz_or_meridiem_token(toks[matched_end])) {
+        ++matched_end;
+      }
+    } else if (raw_had_clock_colon && idx > 0u && toks[0] == "at" &&
+               is_collapsed_hhmm_or_hhmmss_digits(toks[idx])) {
+      matched_end = idx + 1u;
+    }
+  }
+
+  if (matched_end == 0u || matched_end >= toks.size()) {
+    return std::string(ident);
+  }
+  std::string out;
+  for (size_t k = matched_end; k < toks.size(); ++k) {
+    if (!out.empty()) out.push_back('_');
+    out += toks[k];
+  }
+  return out.empty() ? std::string(ident) : out;
 }
 
 [[nodiscard]] inline bool is_thousands_comma_at(std::string_view s, size_t idx) noexcept {
@@ -1195,10 +1544,11 @@ inline void infer_unit_from_rubric_context(std::string_view ctx_ident, TypedQuan
 // Records a genuine state quantity WITHOUT inserting duplicate shadow clones into `out_quantities`,
 // while registering canonical baseline/canary cohort stems in `out_arm_pairs` for delta synthesis!
 inline void record_state_quantity(
-    const std::string& key,
+    const std::string& raw_key,
     TypedQuantity qty,
     std::map<std::string, TypedQuantity>& out_quantities,
     std::map<std::string, HomologousArmPair>* out_arm_pairs = nullptr) {
+  const std::string key = strip_leading_clock_tz_tokens_from_ident(raw_key);
   if (key.empty() || key.size() > 64u) return;
   infer_unit_from_key_suffix(key, qty);
 
@@ -1926,6 +2276,59 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
 //     "canary has soaked for 38 minutes across 14,200 requests", "burn rate stands at 1.8x"
 //   - Signed deltas: "error rate increased by 0.18 pp", "p99 latency regressed by 14.5%"
 //   - Prose ISO dates: "purchased on 2026-02-10 and requested on 2026-03-15"
+[[nodiscard]] inline bool is_calendar_anchor_stopword(std::string_view t) noexcept {
+  if (t.size() < 3u || is_clock_tz_or_meridiem_token(t)) return true;
+  if (std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+    return true;
+  }
+  static constexpr std::array<std::string_view, 56> kCalStops = {{
+      "for", "the", "and", "but", "was", "were", "are", "has", "had", "have",
+      "been", "being", "from", "with", "within", "into", "onto", "upon", "over", "under",
+      "before", "after", "prior", "ahead", "since", "until", "till", "during", "through",
+      "across", "around", "about", "via", "per", "this", "that", "these", "those",
+      "its", "his", "her", "our", "your", "their", "while", "whereas", "date", "dated",
+      "time", "timed", "timestamp", "day", "set", "scheduled", "due", "held",
+  }};
+  return std::any_of(kCalStops.begin(), kCalStops.end(),
+                     [&](std::string_view w) { return t == w; });
+}
+
+[[nodiscard]] inline std::string sanitize_calendar_ts_stem(std::string_view raw_stem) {
+  auto toks = split_ident_tokens(raw_stem);
+  while (!toks.empty() &&
+         (toks.front().size() <= 2u || is_calendar_anchor_stopword(toks.front()))) {
+    toks.erase(toks.begin());
+  }
+  while (!toks.empty() &&
+         (toks.back().size() <= 2u || is_calendar_anchor_stopword(toks.back()))) {
+    toks.pop_back();
+  }
+  std::string out;
+  for (const auto& t : toks) {
+    if (!out.empty()) out.push_back('_');
+    out += t;
+  }
+  return out;
+}
+
+[[nodiscard]] inline std::string classify_scheduled_calendar_noun(std::string_view t) {
+  if (t == "flight" || t == "flights" || t == "depart" || t == "departs" ||
+      t == "departing" || t == "departure" || t == "boarding" ||
+      t == "sailing" || t == "cruise") {
+    return "departure_date";
+  }
+  if (t == "concert" || t == "game" || t == "match" || t == "show" ||
+      t == "performance" || t == "festival" || t == "event" ||
+      t == "session" || t == "tour" || t == "scheduled") {
+    return "event_date";
+  }
+  if (t == "checkin" || t == "reservation" || t == "stay" ||
+      t == "appointment" || t == "pickup") {
+    return "reservation_date";
+  }
+  return {};
+}
+
 [[nodiscard]] inline std::string classify_calendar_anchor_token(std::string_view t) {
   if (t == "deliver" || t == "delivered" || t == "delivery" ||
       t == "receive" || t == "received" || t == "receipt" ||
@@ -1933,7 +2336,9 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
     return "delivery_date";
   }
   if (t == "purchase" || t == "purchased" || t == "order" || t == "ordered" ||
-      t == "bought" || t == "buy" || t == "checkout" || t == "sale") {
+      t == "bought" || t == "buy" || t == "checkout" || t == "sale" ||
+      t == "booked" || t == "book" || t == "booking" || t == "paid" ||
+      t == "invoiced" || t == "billed") {
     return "purchase_date";
   }
   if (t == "ship" || t == "shipped" || t == "shipment" ||
@@ -2320,48 +2725,85 @@ inline void extract_prose_sentence_facts(
           prev_toks.back() == "of") {
         anchor = "request_date";
       }
-      auto classify_scheduled_noun = [](std::string_view t) -> std::string {
-        if (t == "flight" || t == "depart" || t == "departure") return "departure_date";
-        if (t == "concert" || t == "game" || t == "match" || t == "show" ||
-            t == "performance" || t == "festival" || t == "event" || t == "scheduled") {
-          return "event_date";
-        }
-        if (t == "checkin" || t == "reservation" || t == "stay" || t == "appointment") {
-          return "reservation_date";
-        }
-        return {};
-      };
-      for (auto it = prev_toks.rbegin(); anchor.empty() && it != prev_toks.rend(); ++it) {
-        if (*it == "on" || *it == "at" || *it == "was" || *it == "is" || *it == "date" ||
-            *it == "dated" || *it == "of" || *it == "the" || *it == "as" || *it == "in") {
-          continue;
-        }
-        if (const std::string ca = classify_calendar_anchor_token(*it); !ca.empty()) {
-          anchor = ca;
+      bool latest_prep_is_target_for = false;
+      for (auto pit = prev_toks.rbegin(); pit != prev_toks.rend(); ++pit) {
+        if (*pit == "on" || *pit == "at" || *pit == "in" || *pit == "since" || *pit == "after") {
+          latest_prep_is_target_for = false;
           break;
         }
+        if (*pit == "for") {
+          latest_prep_is_target_for = true;
+          break;
+        }
+      }
+
+      for (auto it = prev_toks.rbegin(); anchor.empty() && it != prev_toks.rend(); ++it) {
         if (scheduled_anchor.empty()) {
-          if (const std::string sa = classify_scheduled_noun(*it); !sa.empty()) {
+          if (const std::string sa = classify_scheduled_calendar_noun(*it); !sa.empty()) {
             scheduled_anchor = sa;
           }
         }
-        if (fallback_anchor.empty() && it->size() >= 3u) {
+        if (*it == "on" || *it == "at" || *it == "was" || *it == "is" || *it == "of" ||
+            *it == "as" || *it == "in" || is_calendar_anchor_stopword(*it)) {
+          continue;
+        }
+        if (const std::string ca = classify_calendar_anchor_token(*it); !ca.empty()) {
+          if (latest_prep_is_target_for && ca == "purchase_date") {
+            continue;
+          }
+          anchor = ca;
+          break;
+        }
+        if (fallback_anchor.empty() && it->size() >= 3u && !is_calendar_anchor_stopword(*it)) {
           fallback_anchor = *it + "_date";
         }
       }
       if (anchor.empty() && !scheduled_anchor.empty()) {
         anchor = scheduled_anchor;
       }
-      if (anchor.empty() && i + consumed < s.size()) {
-        const size_t post_len = std::min<size_t>(44u, s.size() - (i + consumed));
-        const auto post_toks = split_ident_tokens(
-            normalize_key_ident(std::string_view(s).substr(i + consumed, post_len)));
-        for (size_t pi = 0u; pi < std::min<size_t>(6u, post_toks.size()); ++pi) {
-          if (const std::string ca = classify_calendar_anchor_token(post_toks[pi]); !ca.empty()) {
-            anchor = ca;
+      if ((anchor.empty() || latest_prep_is_target_for) && i + consumed < s.size()) {
+        const size_t max_post = std::min<size_t>(44u, s.size() - (i + consumed));
+        const std::string_view raw_post_sv = std::string_view(s).substr(i + consumed, max_post);
+        const std::string low_post = ascii_lower(raw_post_sv);
+        size_t post_cut = low_post.size();
+        for (size_t pk = 0u; pk < low_post.size(); ++pk) {
+          if (low_post[pk] == ',' || low_post[pk] == ';' || low_post[pk] == '.' || low_post[pk] == '\n') {
+            post_cut = pk;
             break;
           }
+          for (std::string_view psep : {" and ", " but ", " while ", " whereas "}) {
+            if (pk + psep.size() <= low_post.size() &&
+                std::string_view(low_post).substr(pk, psep.size()) == psep) {
+              post_cut = pk;
+              break;
+            }
+          }
+          if (post_cut < low_post.size()) break;
         }
+        const auto post_toks = split_ident_tokens(
+            normalize_key_ident(raw_post_sv.substr(0u, post_cut)));
+        for (size_t pi = 0u; pi < std::min<size_t>(6u, post_toks.size()); ++pi) {
+          if (const std::string sa = classify_scheduled_calendar_noun(post_toks[pi]); !sa.empty()) {
+            anchor = sa;
+            break;
+          }
+          if (anchor.empty()) {
+            if (const std::string ca = classify_calendar_anchor_token(post_toks[pi]);
+                !ca.empty() && !(latest_prep_is_target_for && ca == "purchase_date")) {
+              anchor = ca;
+              break;
+            }
+          }
+        }
+      }
+      if (anchor.empty() && latest_prep_is_target_for) {
+        const std::string low_whole = ascii_lower(s);
+        anchor = (low_whole.find("depart") != std::string::npos ||
+                  low_whole.find("flight") != std::string::npos ||
+                  low_whole.find("boarding") != std::string::npos ||
+                  low_whole.find("sailing") != std::string::npos)
+                     ? "departure_date"
+                     : "event_date";
       }
       if (anchor.empty()) {
         anchor = fallback_anchor.empty() ? "event_date" : fallback_anchor;
@@ -2627,7 +3069,8 @@ inline void extract_prose_sentence_facts(
     }
 
     auto resolve_conv_stem = [](std::string_view raw_subj) -> std::string {
-      const auto toks = split_ident_tokens(normalize_key_ident(raw_subj));
+      const auto toks = split_ident_tokens(strip_leading_clock_tz_tokens_from_ident(
+          normalize_key_ident(raw_subj), raw_subj.find(':') != std::string_view::npos));
       bool has_p99 = false, has_p95 = false, has_lat = false, has_err = false;
       for (const auto& t : toks) {
         if (t == "p99") has_p99 = true;
@@ -3055,7 +3498,8 @@ inline void extract_prose_sentence_facts(
   }
 
   auto strip_subject_stopwords = [](std::string_view raw_subj) -> std::string {
-    const auto toks = split_ident_tokens(normalize_key_ident(raw_subj));
+    const auto toks = split_ident_tokens(strip_leading_clock_tz_tokens_from_ident(
+        normalize_key_ident(raw_subj), raw_subj.find(':') != std::string_view::npos));
     std::string res;
     size_t kept = 0u;
     // Keep last <= 5 content words so leading narrative ("During the afternoon window the canary p99 latency")
@@ -4156,7 +4600,8 @@ inline void extract_prose_paragraph_facts(
     }
     const std::string orig_raw_k = raw_k;
     raw_k = extract_parenthesized_window_qualifier(raw_k, out.quantities);
-    std::string base_key = normalize_key_ident(raw_k);
+    std::string base_key = strip_leading_clock_tz_tokens_from_ident(
+        normalize_key_ident(raw_k), raw_k.find(':') != std::string::npos);
     if (const auto canon_sec = canonicalize_arm_token(base_key); !canon_sec.empty()) {
       base_key = std::string(canon_sec);
     }
@@ -4212,7 +4657,11 @@ inline void extract_prose_paragraph_facts(
       continue;
     }
 
-    if (auto ts = try_parse_calendar_date_prefix(key, raw_v, prefer_dmy)) {
+    size_t kv_ts_consumed = 0u;
+    if (auto ts = try_parse_calendar_date_prefix(key, raw_v, prefer_dmy, &kv_ts_consumed)) {
+      if (sanitize_calendar_ts_stem(key).empty()) {
+        ts->key = "event_date";
+      }
       bool dup_ts = false;
       for (auto& existing : out.timestamps) {
         if (existing.epoch_seconds == ts->epoch_seconds) {
@@ -4222,6 +4671,12 @@ inline void extract_prose_paragraph_facts(
       }
       if (!dup_ts) out.timestamps.push_back(*ts);
       out.strings[key] = ts->raw_iso;
+      if (kv_ts_consumed < trim_rv.size()) {
+        const std::string_view rem_ts = std::string_view(trim_rv).substr(kv_ts_consumed);
+        if (std::any_of(rem_ts.begin(), rem_ts.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+          extract_prose_paragraph_facts(rem_ts, out, prefer_dmy);
+        }
+      }
       continue;
     }
 
@@ -4349,6 +4804,35 @@ inline void extract_prose_paragraph_facts(
       break;
     }
   }
+  // Normalize explicit numeric UTC offsets when every sub-day timestamp carries an explicit TZ offset
+  {
+    bool any_has_time = false;
+    bool all_have_tz = true;
+    for (const auto& ts_item : out.timestamps) {
+      if (ts_item.has_time) {
+        any_has_time = true;
+        if (!ts_item.tz_offset_sec.has_value()) {
+          all_have_tz = false;
+          break;
+        }
+      }
+    }
+    if (any_has_time && all_have_tz) {
+      auto floor_div_86400 = [](int64_t s) noexcept -> int64_t {
+        int64_t q = s / 86400LL;
+        int64_t r = s % 86400LL;
+        if (r < 0) --q;
+        return q;
+      };
+      for (auto& ts_item : out.timestamps) {
+        if (ts_item.has_time && ts_item.tz_offset_sec.has_value()) {
+          ts_item.epoch_seconds -= static_cast<int64_t>(*ts_item.tz_offset_sec);
+          ts_item.civil_days = floor_div_86400(ts_item.epoch_seconds);
+        }
+      }
+    }
+  }
+
   auto strip_ts_key_suffix = [](std::string stem) {
     for (std::string_view suf : {"_timestamp", "_datetime", "_date", "_time", "_at", "_ts"}) {
       if (stem.size() > suf.size() && stem.ends_with(suf)) {
@@ -4356,8 +4840,19 @@ inline void extract_prose_paragraph_facts(
         break;
       }
     }
-    return stem;
+    std::string clean = sanitize_calendar_ts_stem(stem);
+    if (clean == "purchased" || clean == "booked") clean = "purchase";
+    else if (clean == "delivered") clean = "delivery";
+    else if (clean == "departed" || clean == "departs" || clean == "departing") clean = "departure";
+    return clean;
   };
+
+  const std::string low_full_state_ts = ascii_lower(state);
+  const bool state_mentions_departure_or_flight =
+      (low_full_state_ts.find("depart") != std::string::npos ||
+       low_full_state_ts.find("flight") != std::string::npos ||
+       low_full_state_ts.find("boarding") != std::string::npos ||
+       low_full_state_ts.find("sailing") != std::string::npos);
 
   if (out.timestamps.size() == 2u) {
     auto sorted_ts = out.timestamps;
@@ -4368,10 +4863,11 @@ inline void extract_prose_paragraph_facts(
     const auto& t0 = sorted_ts.front();
     const auto& t1 = sorted_ts.back();
     const int64_t diff_sec = t1.epoch_seconds - t0.epoch_seconds;
+    const int64_t day_diff = t1.civil_days - t0.civil_days;
     if (diff_sec >= 0) {
       // If t0 is `today`/`request_date` and t1 > t0 is a future freeze/event/departure/expiry date
-      // (e.g. `next freeze starts 2026-03-15, today is 2026-03-02`), emit `<t1>_lead_days`, NEVER
-      // past `elapsed_days`!
+      // (e.g. `next freeze starts 2026-03-15, today is 2026-03-02`), emit `<t1>_lead_days` (+ `_lead_hours`),
+      // NEVER past `elapsed_days`!
       const bool is_today_to_future_span =
           is_request_eval_ts_key(t0.key) && !is_request_eval_ts_key(t1.key) &&
           (diff_sec > 0) &&
@@ -4379,16 +4875,23 @@ inline void extract_prose_paragraph_facts(
       if (is_today_to_future_span) {
         std::string fstem = strip_ts_key_suffix(t1.key);
         if (fstem.empty() || fstem == "starts" || fstem == "opens") fstem = "freeze";
-        out.quantities.try_emplace(
-            fstem + "_lead_days",
-            TypedQuantity{ExactRational(diff_sec, 86400), *lookup_unit("days")});
+        if (day_diff > 0 || (!t0.has_time && !t1.has_time)) {
+          out.quantities.try_emplace(
+              fstem + "_lead_days",
+              TypedQuantity{ExactRational(day_diff, 1), *lookup_unit("days")});
+        }
+        if (t0.has_time || t1.has_time) {
+          out.quantities.try_emplace(
+              fstem + "_lead_hours",
+              TypedQuantity{ExactRational(diff_sec, 3600), *lookup_unit("h")});
+        }
       } else {
         if (t0.has_time || t1.has_time || (diff_sec % 86400LL) != 0) {
           out.quantities["elapsed_time"] =
               TypedQuantity{ExactRational(diff_sec, 3600), *lookup_unit("h")};
         }
         out.quantities["elapsed_days"] =
-            TypedQuantity{ExactRational(diff_sec, 86400), *lookup_unit("days")};
+            TypedQuantity{ExactRational(day_diff, 1), *lookup_unit("days")};
       }
     }
   } else if (out.timestamps.size() >= 3u) {
@@ -4399,8 +4902,8 @@ inline void extract_prose_paragraph_facts(
               });
 
     // Anchor `t_end` to the latest explicit `request_date` / evaluation timestamp whenever
-    // present, separating past lifecycle origins (`ti < end_idx` -> `*_elapsed_days`) from
-    // future scheduled event/flight/expiry dates (`ti > end_idx` -> `*_lead_days`)!
+    // present, separating past lifecycle origins (`ti < end_idx` -> `*_elapsed_days`/`_hours`) from
+    // future scheduled event/flight/expiry dates (`ti > end_idx` -> `*_lead_days`/`_hours`)!
     size_t end_idx = sorted_ts.size() - 1u;
     bool found_req_anchor = false;
     for (size_t ri = sorted_ts.size(); ri-- > 0u;) {
@@ -4425,6 +4928,7 @@ inline void extract_prose_paragraph_facts(
       const auto& t_src = sorted_ts[ti];
       if (found_req_anchor && is_request_eval_ts_key(t_src.key)) continue;
       const int64_t diff_sec = t_end.epoch_seconds - t_src.epoch_seconds;
+      const int64_t day_diff = t_end.civil_days - t_src.civil_days;
       if (diff_sec < 0) continue;
       if (has_strictly_earlier && diff_sec == 0) continue;
       std::string stem = strip_ts_key_suffix(t_src.key);
@@ -4433,20 +4937,40 @@ inline void extract_prose_paragraph_facts(
         stem = "origin";
       }
       if (!stem.empty()) {
-        out.quantities.try_emplace(
-            stem + "_elapsed_days",
-            TypedQuantity{ExactRational(diff_sec, 86400), *lookup_unit("days")});
+        if (day_diff >= 0 && !(has_strictly_earlier && day_diff == 0 && !t_src.has_time && !t_end.has_time)) {
+          out.quantities.try_emplace(
+              stem + "_elapsed_days",
+              TypedQuantity{ExactRational(day_diff, 1), *lookup_unit("days")});
+        }
+        if ((t_src.has_time || t_end.has_time) && diff_sec > 0) {
+          out.quantities.try_emplace(
+              stem + "_elapsed_hours",
+              TypedQuantity{ExactRational(diff_sec, 3600), *lookup_unit("h")});
+        }
       }
     }
     for (size_t ti = end_idx + 1u; ti < sorted_ts.size(); ++ti) {
       const auto& t_fut = sorted_ts[ti];
       const int64_t lead_sec = t_fut.epoch_seconds - t_end.epoch_seconds;
+      const int64_t lead_day_diff = t_fut.civil_days - t_end.civil_days;
       if (lead_sec <= 0) continue;
       std::string fstem = strip_ts_key_suffix(t_fut.key);
-      if (fstem.empty()) fstem = "event";
-      out.quantities.try_emplace(
-          fstem + "_lead_days",
-          TypedQuantity{ExactRational(lead_sec, 86400), *lookup_unit("days")});
+      // Causality invariant: a timestamp strictly in the future after customer contact (`t_fut > t_end`)
+      // is NEVER a past acquisition (`purchase`/`order`/`delivery`) date!
+      if (fstem.empty() || fstem == "purchase" || fstem == "order" || fstem == "bought" ||
+          fstem == "booking" || fstem == "delivery" || fstem == "shipment") {
+        fstem = state_mentions_departure_or_flight ? "departure" : "event";
+      }
+      if (lead_day_diff > 0) {
+        out.quantities.try_emplace(
+            fstem + "_lead_days",
+            TypedQuantity{ExactRational(lead_day_diff, 1), *lookup_unit("days")});
+      }
+      if (t_fut.has_time || t_end.has_time) {
+        out.quantities.try_emplace(
+            fstem + "_lead_hours",
+            TypedQuantity{ExactRational(lead_sec, 3600), *lookup_unit("h")});
+      }
     }
   }
 
@@ -4678,6 +5202,7 @@ struct RubricThreshold {
   if (tok == "conv" || tok == "conversion") return "conversion";
   if (tok == "deliver" || tok == "delivered" || tok == "delivery") return "delivery";
   if (tok == "purchase" || tok == "purchased") return "purchase";
+  if (tok == "book" || tok == "booked" || tok == "booking" || tok == "bookings") return "booking";
   if (tok == "order" || tok == "ordered" || tok == "orders") return "order";
   if (tok == "ship" || tok == "shipped" || tok == "shipping" || tok == "shipment") return "shipment";
   if (tok == "receive" || tok == "received") return "received";
@@ -5169,6 +5694,43 @@ struct RubricThreshold {
     }
   };
 
+  // Prevents previous-clause post-anchor bleed (`"at least 24 hours before departure or within 48 hours of purchase"`)
+  // whenever `rt` supplies its own explicit domain `post_anchor_words`!
+  auto isolate_ctx_when_post_anchored = [&](size_t op_idx, size_t prev_end, RubricThreshold& rt) {
+    if (rt.post_anchor_words.empty() || rt.post_anchor_words == "tolerance" ||
+        rt.post_anchor_words == "relative") {
+      return;
+    }
+    size_t scan0 = (op_idx > 64u) ? (op_idx - 64u) : 0u;
+    if (const size_t last_nl = low.rfind('\n', op_idx > 0 ? op_idx - 1 : 0);
+        last_nl != std::string::npos && last_nl + 1u > scan0 && last_nl < op_idx) {
+      scan0 = last_nl + 1u;
+    }
+    if (prev_end > scan0 && prev_end < op_idx) scan0 = prev_end;
+    size_t hard_cut = scan0;
+    for (size_t k = scan0; k < op_idx; ++k) {
+      if (low[k] == ';' || low[k] == ':' ||
+          (low[k] == '.' && (k + 1u == op_idx || low[k + 1u] == ' ') && !is_non_sentence_period_at(low, k)) ||
+          (low[k] == ',' && !is_thousands_comma_at(low, k))) {
+        hard_cut = k + 1u;
+      } else {
+        for (std::string_view ckw : {
+                 " and ", " or ", " but ", " however ", " yet ", " except ",
+                 " although ", " though ", " whereas ", " provided ",
+                 " if ", " when ", " unless ", " while "}) {
+          if (k + ckw.size() <= op_idx &&
+              std::string_view(low).substr(k, ckw.size()) == ckw) {
+            hard_cut = k + ckw.size();
+            break;
+          }
+        }
+      }
+    }
+    if (hard_cut > scan0) {
+      rt.context_words = normalize_key_ident(std::string_view(low).substr(hard_cut, op_idx - hard_cut));
+    }
+  };
+
   // Detects pre-threshold comparative-baseline delta phrasing such as `"exceeds baseline by >= 25 ms"`
   // or `"above control by 0.20%"`!
   auto detect_pre_comparative_baseline = [](RubricThreshold& rt) {
@@ -5287,6 +5849,7 @@ struct RubricThreshold {
             if (q1.unit.dim == q2.unit.dim && q1.in_base() <= q2.in_base()) {
               RubricThreshold rt{CmpOp::Le, q2, ctx, {}, from_ask_flag, true, q1, false, false};
               inspect_post_threshold_tail(e2, rt);
+              isolate_ctx_when_post_anchored(i, prev_thr_end, rt);
               detect_pre_comparative_baseline(rt);
               out.push_back(std::move(rt));
               prev_thr_end = e2;
@@ -5343,6 +5906,7 @@ struct RubricThreshold {
             if (matched_sv.starts_with("below ")) rt.is_explicit_drop = true;
           }
           inspect_post_threshold_tail(end_p, rt);
+          isolate_ctx_when_post_anchored(i, prev_thr_end, rt);
           detect_pre_comparative_baseline(rt);
           out.push_back(std::move(rt));
           prev_thr_end = end_p;
@@ -5403,6 +5967,7 @@ struct RubricThreshold {
                 RubricThreshold rt{CmpOp::Le, q2, std::move(ctx), {}, from_ask_flag,
                                    true, q1, false, false};
                 inspect_post_threshold_tail(e2, rt);
+                isolate_ctx_when_post_anchored(i, prev_thr_end, rt);
                 detect_pre_comparative_baseline(rt);
                 out.push_back(std::move(rt));
                 prev_thr_end = e2;
@@ -5451,6 +6016,7 @@ struct RubricThreshold {
           RubricThreshold rt{*post_op, std::move(tq), std::move(ctx), {}, from_ask_flag,
                              false, {}, false, false};
           inspect_post_threshold_tail(post_end, rt);
+          isolate_ctx_when_post_anchored(i, prev_thr_end, rt);
           detect_pre_comparative_baseline(rt);
           out.push_back(std::move(rt));
           prev_thr_end = post_end;
@@ -5601,6 +6167,7 @@ struct RubricThreshold {
     };
     auto has_calendar_lifecycle_or_lead_head = [](const std::set<std::string>& s) noexcept {
       return s.contains("purchase") || s.contains("order") || s.contains("bought") ||
+             s.contains("booking") ||
              s.contains("delivery") || s.contains("received") || s.contains("receipt") ||
              s.contains("arrival") || s.contains("shipment") || s.contains("warranty") ||
              s.contains("return") || s.contains("freeze") || s.contains("embargo") ||
@@ -5732,10 +6299,12 @@ struct BesicovitchBindingFeatures {
   //   2) Past lifecycle elapsed spans (`*_elapsed_days`, `purchase`, `delivery`, `shipment`) MUST be
   //      strictly disjoint from future event/departure/freeze lead-time spans (`*_lead_days`, `before event`)!
   const bool m_is_lead_days =
-      metric_key.ends_with("_lead_days") || metric_key.ends_with("_lead_time") || m_stems.contains("lead");
+      metric_key.ends_with("_lead_days") || metric_key.ends_with("_lead_hours") ||
+      metric_key.ends_with("_lead_time") || m_stems.contains("lead");
   const bool m_is_date_elapsed =
       metric_key == "elapsed_days" || metric_key == "elapsed_time" ||
-      metric_key.ends_with("_elapsed_days") || metric_key.ends_with("_elapsed_time") ||
+      metric_key.ends_with("_elapsed_days") || metric_key.ends_with("_elapsed_hours") ||
+      metric_key.ends_with("_elapsed_time") ||
       metric_key.starts_with("days_since_") || metric_key.starts_with("days_after_");
   if (rt.threshold.unit.dim == UnitDim::Time) {
     const bool r_wants_latency =
@@ -5769,27 +6338,71 @@ struct BesicovitchBindingFeatures {
         (r_stems.contains("soak") || r_stems.contains("bake") || r_stems.contains("canary"))) {
       return {};
     }
-    const bool r_has_past_lifecycle_anchor =
-        r_stems.contains("purchase") || r_stems.contains("order") || r_stems.contains("bought") ||
-        r_stems.contains("delivery") || r_stems.contains("received") || r_stems.contains("receipt") ||
-        r_stems.contains("arrival") || r_stems.contains("shipment");
-    const bool r_has_future_event_noun =
-        r_stems.contains("event") || r_stems.contains("concert") || r_stems.contains("flight") ||
-        r_stems.contains("departure") || r_stems.contains("depart") || r_stems.contains("show") ||
-        r_stems.contains("game") || r_stems.contains("match") || r_stems.contains("performance") ||
-        r_stems.contains("festival") || r_stems.contains("reservation") || r_stems.contains("checkin") ||
-        r_stems.contains("appointment") || r_stems.contains("freeze") || r_stems.contains("embargo");
-    const bool r_has_before_prep =
-        r_stems.contains("before") || r_stems.contains("prior") || r_stems.contains("ahead") ||
-        r_stems.contains("until") || r_stems.contains("advance") || r_stems.contains("lead");
+    std::set<std::string> r_post_set;
+    for (const auto& pt : r_post_toks) {
+      const std::string pst = canonical_metric_token(pt);
+      if (pst.size() >= 2u) r_post_set.insert(pst);
+    }
+    auto set_has_past_acq = [](const std::set<std::string>& s) noexcept {
+      return s.contains("purchase") || s.contains("order") || s.contains("bought") ||
+             s.contains("booking") || s.contains("delivery") || s.contains("received") ||
+             s.contains("receipt") || s.contains("arrival") || s.contains("shipment");
+    };
+    auto set_has_future_ev = [](const std::set<std::string>& s) noexcept {
+      return s.contains("event") || s.contains("concert") || s.contains("flight") ||
+             s.contains("departure") || s.contains("depart") || s.contains("boarding") ||
+             s.contains("sailing") || s.contains("cruise") || s.contains("show") ||
+             s.contains("game") || s.contains("match") || s.contains("performance") ||
+             s.contains("festival") || s.contains("reservation") || s.contains("checkin") ||
+             s.contains("appointment") || s.contains("pickup") ||
+             s.contains("freeze") || s.contains("embargo");
+    };
+    auto set_has_before_cue = [](const std::set<std::string>& s) noexcept {
+      return s.contains("before") || s.contains("prior") || s.contains("ahead") ||
+             s.contains("until") || s.contains("advance") || s.contains("lead");
+    };
+    const bool post_has_before = set_has_before_cue(r_post_set);
+    const bool post_has_past_acq = !post_has_before && set_has_past_acq(r_post_set);
+    const bool r_has_past_lifecycle_anchor = set_has_past_acq(r_stems);
+    const bool r_has_future_event_noun = set_has_future_ev(r_stems);
+    const bool r_has_before_prep = set_has_before_cue(r_stems);
+
     const bool r_wants_future_lead =
-        r_has_before_prep || (r_has_future_event_noun && !r_has_past_lifecycle_anchor);
+        post_has_before ||
+        (!post_has_past_acq &&
+         (r_has_before_prep || (r_has_future_event_noun && !r_has_past_lifecycle_anchor)));
     const bool r_wants_past_elapsed =
-        !r_has_before_prep &&
-        (r_has_past_lifecycle_anchor || r_stems.contains("since") ||
-         r_stems.contains("after") || r_stems.contains("post"));
+        post_has_past_acq ||
+        (!r_has_before_prep &&
+         (r_has_past_lifecycle_anchor || r_stems.contains("since") ||
+          r_stems.contains("after") || r_stems.contains("post")));
     if (m_is_date_elapsed && r_wants_future_lead) return {};
     if (m_is_lead_days && r_wants_past_elapsed) return {};
+
+    // Palomar v2.8.3 (THM-54, `v32_policy_action_54153_fs`):
+    // Strict Sub-Anchor Disjointness within Past Lifecycle Elapsed Spans:
+    // `delivery_elapsed_days` (`delivery`/`received`/`receipt`/`arrival`) MUST NEVER bind to an
+    // explicit `purchase`/`order`/`booking` threshold (`"within 14 days of purchase"`), nor vice versa,
+    // nor `shipment_elapsed_days` across `purchase`/`delivery`!
+    if (m_is_date_elapsed) {
+      auto has_acq_sub = [](const std::set<std::string>& st_set) noexcept {
+        return st_set.contains("purchase") || st_set.contains("order") ||
+               st_set.contains("bought") || st_set.contains("booking");
+      };
+      auto has_deliv_sub = [](const std::set<std::string>& st_set) noexcept {
+        return st_set.contains("delivery") || st_set.contains("received") ||
+               st_set.contains("receipt") || st_set.contains("arrival");
+      };
+      auto has_ship_sub = [](const std::set<std::string>& st_set) noexcept {
+        return st_set.contains("shipment") || st_set.contains("dispatch");
+      };
+      const bool m_acq = has_acq_sub(m_stems), m_del = has_deliv_sub(m_stems), m_shp = has_ship_sub(m_stems);
+      const bool r_acq = has_acq_sub(r_stems), r_del = has_deliv_sub(r_stems), r_shp = has_ship_sub(r_stems);
+      if ((m_acq || m_del || m_shp) && (r_acq || r_del || r_shp)) {
+        const bool shares_lifecycle_sub = (m_acq && r_acq) || (m_del && r_del) || (m_shp && r_shp);
+        if (!shares_lifecycle_sub) return {};
+      }
+    }
     if (m_is_lead_days && m_stems.contains("freeze") != r_stems.contains("freeze")) return {};
   }
 
@@ -5942,9 +6555,13 @@ struct BesicovitchBindingFeatures {
   }
 
   BesicovitchBindingFeatures f;
+  const bool subday_cal_affinity =
+      (m_is_date_elapsed || m_is_lead_days) &&
+      m_unit.dim == UnitDim::Time && rt.threshold.unit.dim == UnitDim::Time &&
+      m_unit.to_base < ExactRational(86400, 1) && rt.threshold.unit.to_base < ExactRational(86400, 1);
   f.c_unit = allow_monetary_scalar_promotion
                  ? 1
-                 : ((m_unit.canonical == rt.threshold.unit.canonical) ? 2 : 1);
+                 : (((m_unit.canonical == rt.threshold.unit.canonical) || subday_cal_affinity) ? 2 : 1);
 
   for (const auto& st : m_stems) {
     if (is_structural_mod_token(st)) {
@@ -5978,8 +6595,10 @@ struct BesicovitchBindingFeatures {
          (r_stems.contains("been") && r_stems.contains("out")))) {
       f.c_domain_specific = 1;
       f.c_prox = 1;
-    } else if ((m_stems.contains("purchase") || m_stems.contains("order") || m_stems.contains("bought")) &&
-               (r_stems.contains("purchase") || r_stems.contains("order") || r_stems.contains("bought"))) {
+    } else if ((m_stems.contains("purchase") || m_stems.contains("order") ||
+                m_stems.contains("bought") || m_stems.contains("booking")) &&
+               (r_stems.contains("purchase") || r_stems.contains("order") ||
+                r_stems.contains("bought") || r_stems.contains("booking"))) {
       f.c_domain_specific = 1;
       f.c_prox = 1;
     } else if ((m_stems.contains("delivery") || m_stems.contains("received") ||
@@ -5997,7 +6616,9 @@ struct BesicovitchBindingFeatures {
                 r_stems.contains("game") || r_stems.contains("match") ||
                 r_stems.contains("performance") || r_stems.contains("festival") ||
                 r_stems.contains("reservation") || r_stems.contains("checkin") ||
-                r_stems.contains("appointment"))) {
+                r_stems.contains("appointment") || r_stems.contains("boarding") ||
+                r_stems.contains("sailing") || r_stems.contains("cruise") ||
+                r_stems.contains("pickup"))) {
       f.c_domain_specific = 1;
       f.c_prox = 1;
     } else {
@@ -6357,18 +6978,70 @@ struct AutoLedgerSummary {
           (rt.context_words.find("p99") == std::string::npos) &&
           (rt.context_words.find("p95") == std::string::npos);
 
-      // Apply Rubric-Unique Lifecycle Anchor Inheritance on unanchored calendar-scale tiers!
+      // Apply Rubric-Unique Lifecycle Anchor Inheritance ONLY on single-axis unanchored calendar tiers,
+      // selecting `_hours` on sub-day thresholds and `_days` on civil-day thresholds without bypassing vetoes!
       if (best_feat.c_domain_specific == 0 && is_calendar_scale_threshold) {
-        if (!unique_rubric_elapsed_metric.empty() &&
+        bool has_both_elapsed_and_lead_axes = false;
+        {
+          bool any_el = false, any_ld = false;
+          for (const auto& [qk, qv] : tgt.quantities) {
+            if (qv.unit.dim != UnitDim::Time) continue;
+            if (qk.ends_with("_elapsed_days") || qk.ends_with("_elapsed_hours") || qk.ends_with("_elapsed_time")) {
+              any_el = true;
+            }
+            if ((qk.ends_with("_lead_days") || qk.ends_with("_lead_hours") || qk.ends_with("_lead_time")) &&
+                !qk.starts_with("freeze_")) {
+              any_ld = true;
+            }
+          }
+          has_both_elapsed_and_lead_axes = (any_el && any_ld);
+        }
+        if (!has_both_elapsed_and_lead_axes &&
+            !unique_rubric_elapsed_metric.empty() &&
             tgt.quantities.contains(unique_rubric_elapsed_metric)) {
-          best_metric = unique_rubric_elapsed_metric;
-          best_feat.c_domain_specific = 1;
-          runner_score = -1.0;
+          std::string chosen_u = unique_rubric_elapsed_metric;
+          if (rt.threshold.unit.to_base < ExactRational(86400, 1) && chosen_u.ends_with("_days")) {
+            const std::string h_alt = chosen_u.substr(0u, chosen_u.size() - 5u) + "_hours";
+            if (tgt.quantities.contains(h_alt)) chosen_u = h_alt;
+          }
+          const auto& uq = tgt.quantities.at(chosen_u);
+          if (compute_besicovitch_binding(chosen_u, uq.unit, rt, &tgt).c_unit > 0) {
+            best_metric = chosen_u;
+            best_feat.c_domain_specific = 1;
+            runner_score = -1.0;
+          }
         } else if (!unique_prose_ago_metric.empty() &&
                    tgt.quantities.contains(unique_prose_ago_metric)) {
-          best_metric = unique_prose_ago_metric;
-          best_feat.c_domain_specific = 1;
-          runner_score = -1.0;
+          std::set<std::string> rub_all_stems;
+          for (const auto& rtk : split_ident_tokens(normalize_key_ident(neutral_rubric))) {
+            rub_all_stems.insert(canonical_metric_token(rtk));
+          }
+          std::set<std::string> pm_stems;
+          for (const auto& ptk : split_ident_tokens(unique_prose_ago_metric)) {
+            pm_stems.insert(canonical_metric_token(ptk));
+          }
+          const bool pm_acq = pm_stems.contains("purchase") || pm_stems.contains("order") ||
+                              pm_stems.contains("bought") || pm_stems.contains("booking");
+          const bool pm_del = pm_stems.contains("delivery") || pm_stems.contains("received") ||
+                              pm_stems.contains("receipt") || pm_stems.contains("arrival");
+          const bool rub_acq = rub_all_stems.contains("purchase") || rub_all_stems.contains("order") ||
+                               rub_all_stems.contains("bought") || rub_all_stems.contains("booking");
+          const bool rub_del = rub_all_stems.contains("delivery") || rub_all_stems.contains("received") ||
+                               rub_all_stems.contains("receipt") || rub_all_stems.contains("arrival");
+          const bool rub_lead_only =
+              (rub_all_stems.contains("before") || rub_all_stems.contains("departure") ||
+               rub_all_stems.contains("flight")) && !rub_acq && !rub_del;
+          const bool sub_conflict =
+              rub_lead_only ||
+              (pm_del && rub_acq && !rub_del) ||
+              (pm_acq && rub_del && !rub_acq);
+          const auto& pq = tgt.quantities.at(unique_prose_ago_metric);
+          if (!sub_conflict &&
+              compute_besicovitch_binding(unique_prose_ago_metric, pq.unit, rt, &tgt).c_unit > 0) {
+            best_metric = unique_prose_ago_metric;
+            best_feat.c_domain_specific = 1;
+            runner_score = -1.0;
+          }
         }
       }
 
