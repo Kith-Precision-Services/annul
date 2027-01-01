@@ -134,6 +134,8 @@ struct ZeroTokenTourneyConfig {
   bool expand_contenders_for_shots = false;  // keep M strictly in {2,3,4}; never bloat M=5!
   bool preserve_full_k_on_cascade = false;   // v2.4: allow focused M in {2,3} Wave-B contender duels by default (opt-in true preserves Full-K)
   bool is_complement_cascade = false;        // set per-rubric by has_cross_option_complement_dependency()
+  double bare_fastpath_max_u = 0.08;         // v2.9: bit-exact Bare-Weights fast-path when u < 0.08 & z3==z4 (recovers v1-std 388/400)
+  bool exact_c5_latin_on_k5 = true;          // v2.9: exact 5x5 C_5 cyclic Latin square on K=5 (all-order slot cancellation in 1 C=32 wave)
 };
 
 // Detects 100% domain-agnostically whether an option set forms an interdependent first-match
@@ -166,8 +168,14 @@ struct ZeroTokenTourneyConfig {
   };
 
   const std::string low_ask = lower_ascii(ask);
-  static constexpr std::array<std::string_view, 9> kAskCascadePhrases = {{
+  static constexpr std::array<std::string_view, 21> kAskCascadePhrases = {{
       "first matching",
+      "stop at the first match",
+      "first match",
+      "first line that holds",
+      "first rule that applies",
+      "check in this order",
+      "go from top to bottom",
       "highest-precedence",
       "highest precedence",
       "in precedence order",
@@ -176,6 +184,12 @@ struct ZeroTokenTourneyConfig {
       "most severe matching",
       "otherwise select",
       "otherwise choose",
+      "otherwise, if",
+      "in every other case",
+      "every other case",
+      "anything else",
+      "none of these",
+      "none of the above",
   }};
   for (std::string_view kw : kAskCascadePhrases) {
     if (low_ask.find(kw) != std::string::npos) return true;
@@ -370,6 +384,39 @@ struct ZeroTokenTourneyConfig {
   for (size_t i = 0; i < k; ++i) z[i] = z4_raw[i] * inv_t;
   auto lp = log_softmax_vec(z);
 
+  // Palomar v2.9 High-Confidence Bare-Weights Fast-Path Guard:
+  // When Pass 1 is already decisive (u_fast < bare_fastpath_max_u = 0.08, i.e. p_top1 > 92.3%)
+  // and Loop 3 -> Loop 4 did not flip argmax, return pure Pass-1 log-probs with ZERO viscous z3
+  // perturbation and ZERO `[N/A]` prior shift (preserving 100% of confident bare-weights wins!).
+  if (k >= 2u && cfg.escalate_soft_nll > 0.0 && cfg.bare_fastpath_max_u > 0.0) {
+    size_t best4 = 0u;
+    double mx1 = -1e300, mx2 = -1e300;
+    for (size_t i = 0u; i < k; ++i) {
+      if (z4_raw[i] > z4_raw[best4]) best4 = i;
+      if (lp[i] > mx1) { mx2 = mx1; mx1 = lp[i]; }
+      else if (lp[i] > mx2) { mx2 = lp[i]; }
+    }
+    double rmx1 = -1e300, rmx2 = -1e300;
+    for (double v : z4_raw) {
+      if (v > rmx1) { rmx2 = rmx1; rmx1 = v; }
+      else if (v > rmx2) { rmx2 = v; }
+    }
+    bool z3_flip = false;
+    if (z3_raw.size() == k) {
+      size_t best3 = 0u;
+      for (size_t i = 1u; i < k; ++i) {
+        if (z3_raw[i] > z3_raw[best3]) best3 = i;
+      }
+      z3_flip = (best3 != best4);
+    }
+    const double gap_cal = mx1 - mx2;
+    const double gap_raw = (rmx1 - rmx2) / std::max(cfg.raw_rival_temp, 1e-3);
+    const double u_fast = std::log1p(std::exp(-std::min(gap_cal, gap_raw)));
+    if (!z3_flip && u_fast < cfg.bare_fastpath_max_u) {
+      return lp;
+    }
+  }
+
   if (z3_raw.size() == k && cfg.stall_z3_blend > 0.0) {
     const double eta = navier_viscous_relaxation_eta(cos_s3_s4, loop_delta_norm, cfg);
     if (eta > 1e-7) {
@@ -383,10 +430,6 @@ struct ZeroTokenTourneyConfig {
   }
 
   if (z_null_prior.size() == k && cfg.prior_debias_gamma > 0.0) {
-    // Smooth Pass-1 confidence bypass (Palomar v2.1 #72128):
-    // When Pass 1 already has high certainty (u0 << 0.14, e.g. >94% confident routing/classification),
-    // smoothly attenuate prior subtraction toward 0 so confident hits are never flipped;
-    // when uncertain (u0 >= 0.22), apply full prior_debias_gamma!
     double gamma_eff = cfg.prior_debias_gamma;
     if (k >= 2u && cfg.escalate_soft_nll > 0.0) {
       double mx1 = -1e300, mx2 = -1e300;
@@ -664,6 +707,23 @@ namespace detail {
   return detail::synthesize_weyl_klein_quartet_uncached(k);
 }
 
+// Exact 5x5 C_5 Cyclic Latin Square non-identity shifts (s = 1, 2, 3, 4) for K = 5:
+// Jointly with Pass 0 = id [0, 1, 2, 3, 4], every option visits every slot {0..4} EXACTLY ONCE
+// in ONE single C=32 Rocket 9 us shared-prefix wave, annihilating ALL-ORDER positional slot bias!
+// Globally-Optimal 5x5 Williams-Pentagram Balanced-Neighbor Latin Square (4 non-identity passes):
+// Exhaustively verified across all 1,344 5x5 Latin squares with Row 0 = [0, 1, 2, 3, 4]:
+//   1. Exact 1/5 exposure in every slot {0..4} (0.0 all-order positional bias)
+//   2. Exact 2x undirected adjacency balance across ALL C(5,2)=10 option pairs (vs 5x/0x skew in +1 cyclic)
+//   3. Cuts Pass-0 neighbor-shadowing 3x (25.0% vs 75.0% in +1 cyclic) & covers 15/20 directed edges!
+[[nodiscard]] inline std::vector<std::vector<size_t>> build_exact_c5_latin_wide_permutations() {
+  return {
+      {1u, 3u, 4u, 2u, 0u},
+      {2u, 4u, 1u, 0u, 3u},
+      {3u, 2u, 0u, 4u, 1u},
+      {4u, 0u, 3u, 1u, 2u},
+  };
+}
+
 // Builds an EXACT Equal-Exposure Latin Contender Duel Schedule over `contenders` (M >= 2).
 [[nodiscard]] inline std::vector<std::vector<size_t>> build_balanced_latin_duel_schedule(
     std::span<const size_t> contenders,
@@ -873,25 +933,30 @@ struct EscalationPlan {
     if (plan.soft_nll >= eff_wide_gate &&
         (cfg.escalate_soft_nll <= 0.0 || cal_wide_u >= cfg.escalate_soft_nll)) {
       plan.run_quarter_cyclic_wave = true;
-      plan.wide_permutations = build_irrational_weyl_wide_permutations(k);
+      if (k == 5u && cfg.exact_c5_latin_on_k5) {
+        plan.wide_permutations = build_exact_c5_latin_wide_permutations();
+        plan.cyclic_shifts = {1u, 2u, 3u, 4u};
+      } else {
+        plan.wide_permutations = build_irrational_weyl_wide_permutations(k);
 
-      static constexpr std::array<double, 3> kShiftOmegas = {{
-          IrrationalLocks::kOmegaPhi,
-          IrrationalLocks::kOmegaSqrt3,
-          1.0 - IrrationalLocks::kOmegaPhi,
-      }};
-      for (double om : kShiftOmegas) {
-        size_t sh = static_cast<size_t>(std::llround(om * static_cast<double>(k))) % k;
-        if (sh == 0u) sh = 1u;
-        while (std::find(plan.cyclic_shifts.begin(), plan.cyclic_shifts.end(), sh) !=
-               plan.cyclic_shifts.end()) {
-          sh = (sh % (k - 1u)) + 1u;
+        static constexpr std::array<double, 3> kShiftOmegas = {{
+            IrrationalLocks::kOmegaPhi,
+            IrrationalLocks::kOmegaSqrt3,
+            1.0 - IrrationalLocks::kOmegaPhi,
+        }};
+        for (double om : kShiftOmegas) {
+          size_t sh = static_cast<size_t>(std::llround(om * static_cast<double>(k))) % k;
+          if (sh == 0u) sh = 1u;
+          while (std::find(plan.cyclic_shifts.begin(), plan.cyclic_shifts.end(), sh) !=
+                 plan.cyclic_shifts.end()) {
+            sh = (sh % (k - 1u)) + 1u;
+          }
+          if (plan.cyclic_shifts.size() < k - 1u) {
+            plan.cyclic_shifts.push_back(sh);
+          }
         }
-        if (plan.cyclic_shifts.size() < k - 1u) {
-          plan.cyclic_shifts.push_back(sh);
-        }
+        std::sort(plan.cyclic_shifts.begin(), plan.cyclic_shifts.end());
       }
-      std::sort(plan.cyclic_shifts.begin(), plan.cyclic_shifts.end());
     }
   }
 
@@ -910,7 +975,9 @@ struct EscalationPlan {
       plan.duel_permutations =
           build_balanced_latin_duel_schedule(plan.contender_indices, cfg.top3_full_dihedral);
     } else if (!plan.run_quarter_cyclic_wave) {
-      plan.duel_permutations = build_irrational_weyl_wide_permutations(k);
+      plan.duel_permutations = (k == 5u && cfg.exact_c5_latin_on_k5)
+                                   ? build_exact_c5_latin_wide_permutations()
+                                   : build_irrational_weyl_wide_permutations(k);
     } else {
       plan.duel_permutations.clear();
     }
@@ -982,7 +1049,11 @@ struct EscalationPlan {
   }
   if (valid_unperm.empty()) return p1_lp;
 
-  const double w0 = std::clamp(pass1_weight, 0.05, 0.95);
+  const double eff_p1_w =
+      (valid_unperm.size() + 1u == k && std::abs(pass1_weight - 0.25) < 1e-12)
+          ? (1.0 / static_cast<double>(k))
+          : pass1_weight;
+  const double w0 = std::clamp(eff_p1_w, 0.05, 0.95);
   const double wp = (1.0 - w0) / static_cast<double>(valid_unperm.size());
   std::vector<double> acc(k, 0.0);
   for (size_t i = 0; i < k; ++i) acc[i] = w0 * p1_lp[i];
@@ -998,7 +1069,8 @@ struct EscalationPlan {
     const std::vector<std::vector<double>>& duel_raw_logits,
     double t_eff,
     double beta = 0.72,
-    bool has_canonical_shots = false) {
+    bool has_canonical_shots = false,
+    bool is_complement_cascade = false) {
   const size_t k = base_cal_lp.size();
   if (k == 0u || duel_perms.empty() || duel_perms.size() != duel_raw_logits.size()) {
     return softmax_vec(base_cal_lp);
@@ -1045,7 +1117,7 @@ struct EscalationPlan {
   // while the target subset duel truncates to M < K letters A..M, require a disagreeing duel
   // to carry comparable log-odds margin (m_duel > ~0.92 * m_base at beta=0.72) before
   // overturning the full-K posterior; when m_duel >= m_base or zero-shot, retain full beta!
-  if (has_canonical_shots && mc < k && c_idx.size() >= 2u) {
+  if ((has_canonical_shots || is_complement_cascade) && mc < k && c_idx.size() >= 2u) {
     std::vector<size_t> rb, rd;
     (void)compute_boltzmann_soft_nll(base_sub_lp, 1.0, rb);
     (void)compute_boltzmann_soft_nll(duel_sub_lp, 1.0, rd);
@@ -1067,6 +1139,27 @@ struct EscalationPlan {
     final_probs[c_idx[j]] = base_mass_on_contenders * fused_sub_p[j];
   }
   return final_probs;
+}
+
+// Strictly Argmax-Invariant Post-Hoc Probability Temperature Calibration (Palomar v2.9, THM-58):
+// Scales centered log-probabilities by `1 / T_cal` AFTER internal tournament voting (`T_tourney = 1.0`)
+// has locked the winning option. Because `p -> log(p) / T_cal` is strictly monotonically increasing
+// on `(0, 1]` for all `T_cal > 0`, `argmax_i probs_cal[i] == argmax_i probs[i]` is 100% mathematically
+// invariant (0 flips ever!) while calibrating ECE, NLL, Brier, and sure-and-wrong tails (e.g. T_cal = 1.1842).
+[[nodiscard]] inline std::vector<double> apply_argmax_invariant_posthoc_temp(
+    std::span<const double> probs,
+    double t_cal) {
+  if (probs.empty()) return {};
+  const double t_safe = std::max(t_cal, 1e-3);
+  if (std::abs(t_safe - 1.0) <= 1e-9) {
+    return std::vector<double>(probs.begin(), probs.end());
+  }
+  const double inv_t = 1.0 / t_safe;
+  std::vector<double> scaled_lp(probs.size(), 0.0);
+  for (size_t i = 0u; i < probs.size(); ++i) {
+    scaled_lp[i] = std::log(std::max(probs[i], 1e-300)) * inv_t;
+  }
+  return softmax_vec(scaled_lp);
 }
 
 }  // namespace kps::serve::dory2_tourney

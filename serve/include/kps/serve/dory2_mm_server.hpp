@@ -6248,7 +6248,12 @@ class Dory2MmServer {
           return error_result(400, terr, "invalid_request_error");
         }
         const double t_seat = std::max(default_temps_.for_organ("choice"), 1e-3);
-        const double t_eff = std::max(t_call.value_or(t_seat), 1e-3);
+        const double t_cal = std::max(t_call.value_or(t_seat), 1e-3);
+        // Palomar v2.9 Dual-Temperature Decoupling (THM-58):
+        // Run internal multi-pass tournament log-softmax voting at `t_eff = 1.0` (`T_tourney`) so
+        // post-hoc probability calibration (`t_cal`, e.g. `default_temps.choice = 1.1842`) NEVER
+        // flips a multi-pass tournament winner; apply `t_cal` strictly post-hoc after `best_i` locks!
+        const double t_eff = 1.0;
         const char* t_by = t_call ? "caller" : "seat";
 
         // Full house route_profile attribute marginalization (5 attribute groups -> model probs).
@@ -6273,7 +6278,7 @@ class Dory2MmServer {
         bool tourney_z3_z4_flip = false;
         bool tourney_loop_stalled = false;
         TttSupportBranch ttt_branch;
-        double reported_t = t_eff;
+        double reported_t = t_cal;
 
         if (is_route_ask && req_route_path != "direct" && route_profile_.has_full_profile()) {
           const auto task_kind = nano_mm::RouteProfileSubstrate::parse_task_kind(state_raw);
@@ -6652,7 +6657,9 @@ class Dory2MmServer {
                   const auto* wave_a_shot_opts =
                       (fs_shots.empty() || incomplete_shot_coverage) ? nullptr : &pairs;
                   const double wave_a_pass1_weight =
-                      (wave_a_shot_opts != nullptr) ? tcfg.canonical_shot_id_weight : 0.25;
+                      (wave_a_shot_opts != nullptr)
+                          ? tcfg.canonical_shot_id_weight
+                          : (1.0 / static_cast<double>(1u + plan.wide_permutations.size()));
 
                   std::vector<std::vector<std::pair<std::string, std::string>>> wide_wave;
                   wide_wave.reserve(plan.wide_permutations.size());
@@ -6787,7 +6794,8 @@ class Dory2MmServer {
                   }
                   probs = dory2_tourney::fuse_contender_duel_posterior(
                       cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
-                      tcfg.duel_fusion_beta, duel_shot_opts != nullptr);
+                      tcfg.duel_fusion_beta, duel_shot_opts != nullptr,
+                      tcfg.is_complement_cascade);
                   contender_duel_applied = true;
                   contender_count = plan.contender_indices.size();
                 }
@@ -6959,6 +6967,9 @@ class Dory2MmServer {
             best_i = agg.best_idx;
             perm_js_div = agg.perm_js_div;
             perm_agree_rate = agg.perm_agree_rate;
+          }
+          if (probs.size() == keys.size() && std::abs(t_cal - t_eff) > 1e-9) {
+            probs = dory2_tourney::apply_argmax_invariant_posthoc_temp(probs, t_cal);
           }
         }
 
