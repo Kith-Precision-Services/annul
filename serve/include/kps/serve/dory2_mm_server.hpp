@@ -694,6 +694,8 @@ struct Dory2MmServerConfig {
   size_t prefix_cache_min_tokens{16u};
   size_t prefix_cache_snapshots{8u};
   size_t http_threads{0u};  // 0 => auto min(64, max(8, num_slots * 2))
+  int32_t max_request_tokens{0};  // 0 => cfg.eng.max_ctx; caps single-question prompt+gen (e.g. 32768 on 128k slots)
+  int32_t slot_idle_ttl_s{0};     // 0 => off; reclaims idle slot KV pages after N seconds
 
   // Biweave v0.2.0 shared Vision (Qwen4 ViT), Hearing (Qwen3-ASR AuT), AST & Track-3 TTS sidecar.
   std::string biweave_vision_trunk_path;
@@ -1089,7 +1091,25 @@ class Dory2MmServer {
     out += ",\"loop_max_passes\":4";
     out += ",\"max_ctx\":" + std::to_string(cfg_.eng.max_ctx);
     out += ",\"max_seq\":" + std::to_string(cfg_.eng.max_ctx);
+    const int32_t eff_req_max =
+        (cfg_.max_request_tokens > 0 && cfg_.max_request_tokens < cfg_.eng.max_ctx)
+            ? cfg_.max_request_tokens
+            : cfg_.eng.max_ctx;
+    out += ",\"max_request_tokens\":" + std::to_string(eff_req_max);
     out += ",\"kv_quant\":" + nano_mm::json_quote(kps::keel::dory2::dory2_kv_quant_name(cfg_.eng.kv_quant));
+    out += ",\"elastic_kv\":" + std::string(cfg_.eng.elastic_kv ? "true" : "false");
+    if constexpr (requires(const Engine& ce) { ce.kv_pool_stats(); }) {
+      const auto kps = engine_.kv_pool_stats();
+      if (kps.elastic_enabled) {
+        out += ",\"kv_pool_tokens\":" + std::to_string(kps.total_tokens);
+        out += ",\"kv_pool_used_tokens\":" + std::to_string(kps.used_tokens);
+        out += ",\"kv_pages_free\":" + std::to_string(kps.free_pages);
+        out += ",\"kv_page_tokens\":" + std::to_string(kps.page_tokens);
+      }
+    }
+    if (cfg_.slot_idle_ttl_s > 0) {
+      out += ",\"slot_idle_ttl_s\":" + std::to_string(cfg_.slot_idle_ttl_s);
+    }
     out += ",\"mm_embed_rms\":" +
            nano_mm::json_double(static_cast<double>(encoder_.effective_mm_embed_rms()));
     out += ",\"vision_ready\":" + std::string(vis ? "true" : "false");
@@ -3169,10 +3189,14 @@ class Dory2MmServer {
       err = "empty tokenized input";
       return false;
     }
-    if (out_seq.token_ids.size() > static_cast<size_t>(cfg_.eng.max_ctx)) {
+    const size_t eff_prompt_cap =
+        (cfg_.max_request_tokens > 0 && cfg_.max_request_tokens < cfg_.eng.max_ctx)
+            ? static_cast<size_t>(cfg_.max_request_tokens)
+            : static_cast<size_t>(cfg_.eng.max_ctx);
+    if (out_seq.token_ids.size() > eff_prompt_cap) {
       http_status = 400;
-      err = "prompt exceeds max_ctx (" + std::to_string(out_seq.token_ids.size()) + " > " +
-            std::to_string(cfg_.eng.max_ctx) + ")";
+      err = "prompt exceeds max_request_tokens (" + std::to_string(out_seq.token_ids.size()) +
+            " > " + std::to_string(eff_prompt_cap) + ")";
       return false;
     }
     http_status = 200;
@@ -3192,10 +3216,14 @@ class Dory2MmServer {
       err = "empty tokens array";
       return false;
     }
-    if (raw_tokens.size() > static_cast<size_t>(cfg_.eng.max_ctx)) {
+    const size_t eff_raw_cap =
+        (cfg_.max_request_tokens > 0 && cfg_.max_request_tokens < cfg_.eng.max_ctx)
+            ? static_cast<size_t>(cfg_.max_request_tokens)
+            : static_cast<size_t>(cfg_.eng.max_ctx);
+    if (raw_tokens.size() > eff_raw_cap) {
       http_status = 400;
-      err = "tokens exceed max_ctx (" + std::to_string(raw_tokens.size()) + " > " +
-            std::to_string(cfg_.eng.max_ctx) + ")";
+      err = "tokens exceed max_request_tokens (" + std::to_string(raw_tokens.size()) + " > " +
+            std::to_string(eff_raw_cap) + ")";
       return false;
     }
     out_seq = kps::keel::dory2::MultimodalSequence{};

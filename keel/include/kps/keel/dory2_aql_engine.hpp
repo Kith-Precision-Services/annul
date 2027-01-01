@@ -112,6 +112,10 @@ class Dory2AqlEngine {
       err = "dory2-aql: invalid slots / ctx / chunk parameters";
       return false;
     }
+    if (opts_.elastic_kv && opts_.kv_quant != Dory2KvQuant::BlendQ) {
+      err = "dory2-aql: elastic_kv requires kv_quant == BlendQ";
+      return false;
+    }
     const std::string hsaco = !opts_.hsaco_path.empty() ? opts_.hsaco_path : opts_.cubin_path;
     if (hsaco.empty()) {
       err = "dory2-aql: --hsaco <path> is required";
@@ -262,6 +266,10 @@ class Dory2AqlEngine {
         rt_->free_buffer(sl.gdp_conv);
       }
       slots_.clear();
+      rt_->free_buffer(k_pool_);
+      rt_->free_buffer(v_pool_);
+      rt_->free_buffer(d_page_table_);
+      rt_->free_buffer(d_page_table_stage_);
 
       rt_->free_buffer(d_emb_stage_);
       rt_->free_buffer(d_hidden_);
@@ -333,6 +341,11 @@ class Dory2AqlEngine {
       rt_->shutdown();
     }
     rt_.reset();
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      kv_pool_.reset();
+    }
+    page_table_stride_ = 0;
     vram_allocated_bytes_ = 0;
     weights_vram_bytes_ = 0;
     kv_vram_bytes_ = 0;
@@ -427,6 +440,10 @@ class Dory2AqlEngine {
   [[nodiscard]] size_t kv_vram_bytes() const noexcept { return kv_vram_bytes_; }
   [[nodiscard]] size_t gdp_vram_bytes() const noexcept { return gdp_vram_bytes_; }
   [[nodiscard]] size_t scratch_vram_bytes() const noexcept { return scratch_vram_bytes_; }
+  [[nodiscard]] Dory2KvPoolStats kv_pool_stats() const noexcept {
+    std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+    return kv_pool_.stats();
+  }
   [[nodiscard]] std::string device_name() const {
     if (!rt_ || !rt_->is_initialized()) return "uninitialized";
     const auto& n = rt_->node();
@@ -520,6 +537,7 @@ class Dory2AqlEngine {
     auto& sl = slots_[slot];
     sl.pos = 0;
     if (!erase_slot_snapshots_locked(slot, err)) return false;
+    if (!truncate_slot_kv_pages(slot, 0, err)) return false;
     const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
     const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
     if (!enqueue_kernel(k_zero_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -699,6 +717,7 @@ class Dory2AqlEngine {
                                     snap.gdp_conv_dev.va, sl.gdp_conv.va, n_c)) {
         return false;
       }
+      if (!truncate_slot_kv_pages(slot, snap.pos, err)) return false;
       sl.pos = snap.pos;
       out_pos = snap.pos;
       return true;
@@ -719,6 +738,7 @@ class Dory2AqlEngine {
                                   d_snap_gdp_conv_stage_.va, sl.gdp_conv.va, n_c)) {
       return false;
     }
+    if (!truncate_slot_kv_pages(slot, snap.pos, err)) return false;
     if (!flush_burst(true, err)) return false;
     sl.pos = snap.pos;
     out_pos = snap.pos;
@@ -741,6 +761,22 @@ class Dory2AqlEngine {
 
     const auto& src = slots_[src_slot];
     auto& dst = slots_[dst_slot];
+    if (is_elastic_kv()) {
+      bool dirty = false;
+      {
+        std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+        dirty = kv_pool_.truncate_slot(dst_slot, src.pos);
+        bool ensure_dirty = false;
+        if (!kv_pool_.ensure_pages(dst_slot, src.pos, ensure_dirty, err)) {
+          (void)kv_pool_.truncate_slot(dst_slot, dst.pos);
+          return false;
+        }
+        dirty = dirty || ensure_dirty;
+      }
+      if (dirty) {
+        if (!sync_page_table_slot(dst_slot, err)) return false;
+      }
+    }
     const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
     const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
     if (!enqueue_kernel(k_copy_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -752,20 +788,68 @@ class Dory2AqlEngine {
     if (src.pos > 0) {
       const size_t k_layer_bytes = kv_k_layer_bytes();
       const size_t v_layer_bytes = kv_v_layer_bytes();
-      const uint32_t k_f32 =
-          static_cast<uint32_t>((static_cast<size_t>(src.pos) * kv_k_row_bytes()) / sizeof(float));
-      const uint32_t v_f32 =
-          static_cast<uint32_t>((static_cast<size_t>(src.pos) * kv_v_row_bytes()) / sizeof(float));
-      const uint32_t k_grid = (k_f32 + 1023u) / 1024u;
-      const uint32_t v_grid = (v_f32 + 1023u) / 1024u;
-      for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
-        const size_t k_off = static_cast<size_t>(vattn) * k_layer_bytes;
-        const size_t v_off = static_cast<size_t>(vattn) * v_layer_bytes;
-        if (!enqueue_kernel_nobarrier(k_copy_f32_, k_grid, 1u, 1u, 256u, 1u, 1u, err,
-                                      src.k_cache.va + k_off, dst.k_cache.va + k_off, k_f32) ||
-            !enqueue_kernel_nobarrier(k_copy_f32_, v_grid, 1u, 1u, 256u, 1u, 1u, err,
-                                      src.v_cache.va + v_off, dst.v_cache.va + v_off, v_f32)) {
-          return false;
+      if (is_elastic_kv()) {
+        const int32_t n_pages = (src.pos + kDory2KvPageTokens - 1) / kDory2KvPageTokens;
+        const size_t k_page_bytes = static_cast<size_t>(kDory2KvPageTokens) * kv_k_row_bytes();
+        const size_t v_page_bytes = static_cast<size_t>(kDory2KvPageTokens) * kv_v_row_bytes();
+        std::vector<int32_t> src_pages(static_cast<size_t>(n_pages));
+        std::vector<int32_t> dst_pages(static_cast<size_t>(n_pages));
+        {
+          std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+          const int32_t* srow = kv_pool_.slot_row(src_slot);
+          const int32_t* drow = kv_pool_.slot_row(dst_slot);
+          std::memcpy(src_pages.data(), srow, static_cast<size_t>(n_pages) * sizeof(int32_t));
+          std::memcpy(dst_pages.data(), drow, static_cast<size_t>(n_pages) * sizeof(int32_t));
+        }
+        for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+          const uint64_t k_layer_base = k_pool_.va + static_cast<size_t>(vattn) * k_layer_bytes;
+          const uint64_t v_layer_base = v_pool_.va + static_cast<size_t>(vattn) * v_layer_bytes;
+          for (int32_t lp = 0; lp < n_pages;) {
+            const int32_t src_pp = src_pages[static_cast<size_t>(lp)];
+            const int32_t dst_pp = dst_pages[static_cast<size_t>(lp)];
+            if (src_pp < 0 || dst_pp < 0) {
+              err = "dory2-aql: unmapped page in clone_slot_prefix";
+              return false;
+            }
+            int32_t run = 1;
+            while (lp + run < n_pages &&
+                   src_pages[static_cast<size_t>(lp + run)] == src_pp + run &&
+                   dst_pages[static_cast<size_t>(lp + run)] == dst_pp + run) {
+              ++run;
+            }
+            const uint32_t k_f32 = static_cast<uint32_t>(
+                (static_cast<size_t>(run) * k_page_bytes) / sizeof(float));
+            const uint32_t v_f32 = static_cast<uint32_t>(
+                (static_cast<size_t>(run) * v_page_bytes) / sizeof(float));
+            if (!enqueue_kernel_nobarrier(
+                    k_copy_f32_, (k_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    k_layer_base + static_cast<size_t>(src_pp) * k_page_bytes,
+                    k_layer_base + static_cast<size_t>(dst_pp) * k_page_bytes, k_f32) ||
+                !enqueue_kernel_nobarrier(
+                    k_copy_f32_, (v_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    v_layer_base + static_cast<size_t>(src_pp) * v_page_bytes,
+                    v_layer_base + static_cast<size_t>(dst_pp) * v_page_bytes, v_f32)) {
+              return false;
+            }
+            lp += run;
+          }
+        }
+      } else {
+        const uint32_t k_f32 =
+            static_cast<uint32_t>((static_cast<size_t>(src.pos) * kv_k_row_bytes()) / sizeof(float));
+        const uint32_t v_f32 =
+            static_cast<uint32_t>((static_cast<size_t>(src.pos) * kv_v_row_bytes()) / sizeof(float));
+        const uint32_t k_grid = (k_f32 + 1023u) / 1024u;
+        const uint32_t v_grid = (v_f32 + 1023u) / 1024u;
+        for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+          const size_t k_off = static_cast<size_t>(vattn) * k_layer_bytes;
+          const size_t v_off = static_cast<size_t>(vattn) * v_layer_bytes;
+          if (!enqueue_kernel_nobarrier(k_copy_f32_, k_grid, 1u, 1u, 256u, 1u, 1u, err,
+                                        src.k_cache.va + k_off, dst.k_cache.va + k_off, k_f32) ||
+              !enqueue_kernel_nobarrier(k_copy_f32_, v_grid, 1u, 1u, 256u, 1u, 1u, err,
+                                        src.v_cache.va + v_off, dst.v_cache.va + v_off, v_f32)) {
+            return false;
+          }
         }
       }
     }
@@ -813,6 +897,9 @@ class Dory2AqlEngine {
     auto& sl = slots_[slot];
     if (sl.pos + static_cast<int32_t>(tokens.size()) > opts_.max_ctx) {
       err = "dory2-aql: sequence exceeds max_ctx (" + std::to_string(opts_.max_ctx) + ")";
+      return false;
+    }
+    if (!ensure_slot_kv_pages(slot, sl.pos + static_cast<int32_t>(tokens.size()), err)) {
       return false;
     }
 
@@ -1129,6 +1216,7 @@ class Dory2AqlEngine {
       err = "dory2-aql: loops must be 1..4";
       return false;
     }
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     const size_t B = items.size();
     if (B > static_cast<size_t>(opts_.max_chunk)) {
       err = "dory2-aql: forward_batch_1tok batch size exceeds max_chunk";
@@ -1157,6 +1245,19 @@ class Dory2AqlEngine {
       if (it.option_token_ids.size() > kMaxOptionIds) {
         err = "dory2-aql: option_token_ids exceeds max in forward_batch_1tok";
         return false;
+      }
+    }
+    if (is_elastic_kv()) {
+      for (size_t b = 0; b < B; ++b) {
+        const int32_t sl_idx = items[b].slot;
+        if (!ensure_slot_kv_pages(sl_idx, slots_[static_cast<size_t>(sl_idx)].pos + 1, err)) {
+          std::string rb_err;
+          for (size_t k = 0; k < b; ++k) {
+            const int32_t prev_sl = items[k].slot;
+            (void)truncate_slot_kv_pages(prev_sl, slots_[static_cast<size_t>(prev_sl)].pos, rb_err);
+          }
+          return false;
+        }
       }
     }
 
@@ -1359,6 +1460,21 @@ class Dory2AqlEngine {
             (it.l37_pool_end > it.l37_pool_start && it.l37_pool_start < it.tokens.size());
         l37_starts[b] = has_span ? it.l37_pool_start : 0u;
         l37_ends[b] = has_span ? std::min(it.l37_pool_end, it.tokens.size()) : it.tokens.size();
+      }
+    }
+    if (is_elastic_kv()) {
+      for (size_t b = 0; b < B; ++b) {
+        const auto& it = items[b];
+        const int32_t req_len =
+            slots_[static_cast<size_t>(it.slot)].pos + static_cast<int32_t>(it.tokens.size());
+        if (!ensure_slot_kv_pages(it.slot, req_len, err)) {
+          std::string rb_err;
+          for (size_t k = 0; k < b; ++k) {
+            const int32_t prev_sl = items[k].slot;
+            (void)truncate_slot_kv_pages(prev_sl, slots_[static_cast<size_t>(prev_sl)].pos, rb_err);
+          }
+          return false;
+        }
       }
     }
 
@@ -1634,6 +1750,7 @@ class Dory2AqlEngine {
       err = "dory2-aql: context full";
       return false;
     }
+    if (!ensure_slot_kv_pages(slot, sl.pos + 1, err)) return false;
     gather_embedding_row(token, reinterpret_cast<float*>(d_emb_stage_.cpu_ptr));
     reinterpret_cast<int32_t*>(d_batch_slots_.cpu_ptr)[0] = slot;
     reinterpret_cast<uint32_t*>(d_batch_pos_.cpu_ptr)[0] = static_cast<uint32_t>(sl.pos);
@@ -2021,17 +2138,165 @@ class Dory2AqlEngine {
   [[nodiscard]] bool is_blendq_kv() const noexcept {
     return opts_.kv_quant == Dory2KvQuant::BlendQ;
   }
+  [[nodiscard]] bool is_elastic_kv() const noexcept {
+    return opts_.elastic_kv && kv_pool_.active();
+  }
   [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
     return is_blendq_kv() ? kDory2Tq8KRowBytes : kDory2Fp16RowBytes;
   }
   [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
     return is_blendq_kv() ? kDory2Tq4VRowBytes : kDory2Fp16RowBytes;
   }
+  [[nodiscard]] size_t kv_layer_tokens() const noexcept {
+    return is_elastic_kv() ? static_cast<size_t>(kv_pool_.total_tokens())
+                           : static_cast<size_t>(opts_.max_ctx);
+  }
   [[nodiscard]] size_t kv_k_layer_bytes() const noexcept {
-    return static_cast<size_t>(opts_.max_ctx) * kv_k_row_bytes();
+    return kv_layer_tokens() * kv_k_row_bytes();
   }
   [[nodiscard]] size_t kv_v_layer_bytes() const noexcept {
-    return static_cast<size_t>(opts_.max_ctx) * kv_v_row_bytes();
+    return kv_layer_tokens() * kv_v_row_bytes();
+  }
+  [[nodiscard]] uint64_t slot_k_base_va(int32_t slot) const noexcept {
+    return is_elastic_kv() ? k_pool_.va : slots_[static_cast<size_t>(slot)].k_cache.va;
+  }
+  [[nodiscard]] uint64_t slot_v_base_va(int32_t slot) const noexcept {
+    return is_elastic_kv() ? v_pool_.va : slots_[static_cast<size_t>(slot)].v_cache.va;
+  }
+  [[nodiscard]] uint64_t slot_page_table_va(int32_t slot) const noexcept {
+    if (!is_elastic_kv()) return 0ull;
+    return d_page_table_.va +
+           static_cast<size_t>(slot) * static_cast<size_t>(page_table_stride_) * sizeof(int32_t);
+  }
+
+  [[nodiscard]] bool sync_page_table_slot(int32_t slot, std::string& err) {
+    if (!is_elastic_kv()) return true;
+    const size_t stride = static_cast<size_t>(page_table_stride_);
+    const size_t row_off_i32 = static_cast<size_t>(slot) * stride;
+    const size_t row_off_bytes = row_off_i32 * sizeof(int32_t);
+    auto* stage_row = reinterpret_cast<int32_t*>(d_page_table_stage_.cpu_ptr) + row_off_i32;
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      const int32_t max_p = kv_pool_.max_pages_per_slot();
+      std::memcpy(stage_row, kv_pool_.slot_row(slot),
+                  static_cast<size_t>(max_p) * sizeof(int32_t));
+      for (size_t i = static_cast<size_t>(max_p); i < stride; ++i) stage_row[i] = -1;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    const uint32_t n_words = static_cast<uint32_t>(stride);
+    return enqueue_kernel(k_copy_f32_, (n_words + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          d_page_table_stage_.va + row_off_bytes,
+                          d_page_table_.va + row_off_bytes,
+                          n_words);
+  }
+
+  [[nodiscard]] bool ensure_slot_kv_pages(
+      int32_t slot, int32_t required_seq_len, std::string& err) {
+    if (!is_elastic_kv()) return true;
+    bool dirty = false;
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      if (!kv_pool_.ensure_pages(slot, required_seq_len, dirty, err)) {
+        (void)kv_pool_.truncate_slot(slot, slots_[static_cast<size_t>(slot)].pos);
+        return false;
+      }
+    }
+    if (dirty) {
+      if (!sync_page_table_slot(slot, err)) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool truncate_slot_kv_pages(
+      int32_t slot, int32_t keep_seq_len, std::string& err) {
+    if (!is_elastic_kv()) return true;
+    bool dirty = false;
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      dirty = kv_pool_.truncate_slot(slot, keep_seq_len);
+    }
+    if (dirty) {
+      if (!sync_page_table_slot(slot, err)) return false;
+    }
+    return true;
+  }
+
+  // Saves (to_backup=true) or restores (to_backup=false) logical tokens [start_pos, start_pos+tok_len)
+  // of virtual FullAttn layer 14 between slot KV cache (static or elastic paged) and d_z3_kv_*_post_.
+  [[nodiscard]] bool copy_z3_kv_slice(
+      int32_t slot, uint32_t start_pos, uint32_t tok_len, bool to_backup, std::string& err) {
+    if (tok_len == 0u) return true;
+    const size_t k_row_bytes = kv_k_row_bytes();
+    const size_t v_row_bytes = kv_v_row_bytes();
+    if (!is_elastic_kv()) {
+      const auto& sl = slots_[static_cast<size_t>(slot)];
+      const size_t kv_k_off =
+          static_cast<size_t>(14) * kv_k_layer_bytes() + static_cast<size_t>(start_pos) * k_row_bytes;
+      const size_t kv_v_off =
+          static_cast<size_t>(14) * kv_v_layer_bytes() + static_cast<size_t>(start_pos) * v_row_bytes;
+      const uint32_t kv_k_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(tok_len) * k_row_bytes) / sizeof(float));
+      const uint32_t kv_v_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(tok_len) * v_row_bytes) / sizeof(float));
+      const uint64_t k_src = to_backup ? (sl.k_cache.va + kv_k_off) : d_z3_kv_k_post_.va;
+      const uint64_t k_dst = to_backup ? d_z3_kv_k_post_.va : (sl.k_cache.va + kv_k_off);
+      const uint64_t v_src = to_backup ? (sl.v_cache.va + kv_v_off) : d_z3_kv_v_post_.va;
+      const uint64_t v_dst = to_backup ? d_z3_kv_v_post_.va : (sl.v_cache.va + kv_v_off);
+      return enqueue_kernel(k_copy_f32_, (kv_k_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            k_src, k_dst, kv_k_f32) &&
+             enqueue_kernel(k_copy_f32_, (kv_v_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            v_src, v_dst, kv_v_f32);
+    }
+
+    const uint64_t k_layer_base = k_pool_.va + static_cast<size_t>(14) * kv_k_layer_bytes();
+    const uint64_t v_layer_base = v_pool_.va + static_cast<size_t>(14) * kv_v_layer_bytes();
+    const int32_t first_lp = static_cast<int32_t>(start_pos >> kDory2KvPageShift);
+    const int32_t last_lp = static_cast<int32_t>((start_pos + tok_len - 1u) >> kDory2KvPageShift);
+    std::vector<int32_t> pages(static_cast<size_t>(last_lp - first_lp + 1));
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      const int32_t* row = kv_pool_.slot_row(slot);
+      for (int32_t lp = first_lp; lp <= last_lp; ++lp) {
+        pages[static_cast<size_t>(lp - first_lp)] = row[lp];
+      }
+    }
+    uint32_t done = 0u;
+    bool first = true;
+    while (done < tok_len) {
+      const uint32_t logical_pos = start_pos + done;
+      const int32_t lp = static_cast<int32_t>(logical_pos >> kDory2KvPageShift);
+      const uint32_t in_page = logical_pos & static_cast<uint32_t>(kDory2KvPageMask);
+      const uint32_t take = std::min<uint32_t>(
+          tok_len - done, static_cast<uint32_t>(kDory2KvPageTokens) - in_page);
+      const int32_t pp = pages[static_cast<size_t>(lp - first_lp)];
+      if (pp < 0) {
+        err = "dory2-aql: unmapped page in copy_z3_kv_slice";
+        return false;
+      }
+      const size_t phys_tok =
+          (static_cast<size_t>(pp) << kDory2KvPageShift) | static_cast<size_t>(in_page);
+      const uint64_t k_pool_va = k_layer_base + phys_tok * k_row_bytes;
+      const uint64_t v_pool_va = v_layer_base + phys_tok * v_row_bytes;
+      const uint64_t k_bak_va = d_z3_kv_k_post_.va + static_cast<size_t>(done) * k_row_bytes;
+      const uint64_t v_bak_va = d_z3_kv_v_post_.va + static_cast<size_t>(done) * v_row_bytes;
+      const uint32_t k_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(take) * k_row_bytes) / sizeof(float));
+      const uint32_t v_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(take) * v_row_bytes) / sizeof(float));
+      const uint64_t k_src = to_backup ? k_pool_va : k_bak_va;
+      const uint64_t k_dst = to_backup ? k_bak_va : k_pool_va;
+      const uint64_t v_src = to_backup ? v_pool_va : v_bak_va;
+      const uint64_t v_dst = to_backup ? v_bak_va : v_pool_va;
+      if (!enqueue_kernel_ex(first, k_copy_f32_, (k_f32 + 1023u) / 1024u, 1u, 1u,
+                             256u, 1u, 1u, err, k_src, k_dst, k_f32) ||
+          !enqueue_kernel_nobarrier(k_copy_f32_, (v_f32 + 1023u) / 1024u, 1u, 1u,
+                                    256u, 1u, 1u, err, v_src, v_dst, v_f32)) {
+        return false;
+      }
+      first = false;
+      done += take;
+    }
+    return true;
   }
 
   static void compute_s3_s4_metrics(
@@ -2891,19 +3156,48 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool allocate_runtime_state(std::string& err) {
     slots_.resize(static_cast<size_t>(opts_.num_slots));
-    const size_t k_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * kv_k_layer_bytes();
-    const size_t v_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * kv_v_layer_bytes();
     const size_t gdp_s_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
     const size_t gdp_c_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+
+    if (opts_.elastic_kv) {
+      {
+        std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+        if (!kv_pool_.init(opts_.num_slots, opts_.max_ctx, opts_.kv_pool_tokens, err)) {
+          return false;
+        }
+      }
+      page_table_stride_ = (kv_pool_.max_pages_per_slot() + 3) & ~3;
+      const size_t k_pool_bytes = static_cast<size_t>(kNumVirtualAttn) * kv_k_layer_bytes();
+      const size_t v_pool_bytes = static_cast<size_t>(kNumVirtualAttn) * kv_v_layer_bytes();
+      const size_t pt_bytes = static_cast<size_t>(opts_.num_slots) *
+                              static_cast<size_t>(page_table_stride_) * sizeof(int32_t);
+      if (!alloc_gpu_buf(k_pool_bytes, k_pool_, err, false) ||
+          !alloc_gpu_buf(v_pool_bytes, v_pool_, err, false) ||
+          !alloc_gpu_buf(pt_bytes, d_page_table_, err, false)) {
+        return false;
+      }
+      kv_vram_bytes_ += k_pool_.size + v_pool_.size + d_page_table_.size;
+      if (!alloc_gpu_buf(pt_bytes, d_page_table_stage_, err, true)) {
+        return false;
+      }
+      scratch_vram_bytes_ += d_page_table_stage_.size;
+      std::memset(d_page_table_stage_.cpu_ptr, 0xFF, pt_bytes);
+      std::memset(d_page_table_.cpu_ptr, 0xFF, pt_bytes);
+    }
+
+    const size_t k_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * kv_k_layer_bytes();
+    const size_t v_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * kv_v_layer_bytes();
 
     for (int32_t s = 0; s < opts_.num_slots; ++s) {
       auto& sl = slots_[static_cast<size_t>(s)];
       sl.pos = 0;
-      if (!alloc_gpu_buf(k_bytes_per_slot, sl.k_cache, err, false) ||
-          !alloc_gpu_buf(v_bytes_per_slot, sl.v_cache, err, false)) {
-        return false;
+      if (!opts_.elastic_kv) {
+        if (!alloc_gpu_buf(k_bytes_per_slot, sl.k_cache, err, false) ||
+            !alloc_gpu_buf(v_bytes_per_slot, sl.v_cache, err, false)) {
+          return false;
+        }
+        kv_vram_bytes_ += sl.k_cache.size + sl.v_cache.size;
       }
-      kv_vram_bytes_ += sl.k_cache.size + sl.v_cache.size;
       if (!alloc_gpu_buf(gdp_s_bytes, sl.gdp_s, err, false) ||
           !alloc_gpu_buf(gdp_c_bytes, sl.gdp_conv, err, false)) {
         return false;
@@ -3012,8 +3306,8 @@ class Dory2AqlEngine {
     for (size_t s = 0; s < slots_.size(); ++s) {
       ps[s] = slots_[s].gdp_s.va;
       pc[s] = slots_[s].gdp_conv.va;
-      pk[s] = slots_[s].k_cache.va;
-      pv[s] = slots_[s].v_cache.va;
+      pk[s] = is_elastic_kv() ? k_pool_.va : slots_[s].k_cache.va;
+      pv[s] = is_elastic_kv() ? v_pool_.va : slots_[s].v_cache.va;
     }
     std::atomic_thread_fence(std::memory_order_release);
     return true;
@@ -3466,6 +3760,7 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool run_layer_gpu(
       SlotState& sl,
+      int32_t slot_idx,
       int32_t layer_idx,
       int32_t depth,
       int32_t cond_slot_idx,
@@ -3631,25 +3926,26 @@ class Dory2AqlEngine {
         return false;
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
-      const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * kv_k_layer_bytes();
-      const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * kv_v_layer_bytes();
+      const uint64_t kc_va = slot_k_base_va(slot_idx) + static_cast<size_t>(vattn) * kv_k_layer_bytes();
+      const uint64_t vc_va = slot_v_base_va(slot_idx) + static_cast<size_t>(vattn) * kv_v_layer_bytes();
+      const uint64_t pt_va = slot_page_table_va(slot_idx);
 
       if (is_blendq_kv()) {
         if (!enqueue_kernel(k_kv_append_blendq_, T, 1u, 1u, 256u, 1u, 1u, err,
                             d_k_attn_.va, d_v_attn_.va, kc_va, vc_va,
-                            T, pos, static_cast<uint32_t>(vattn))) {
+                            T, pos, static_cast<uint32_t>(vattn), pt_va)) {
           return false;
         }
         if (T >= 16u) {
           if (!enqueue_kernel(k_gqa_prefill_fa2_blendq_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
                               d_q_attn_.va, kc_va, vc_va, d_attn_out_.va,
-                              T, pos, static_cast<uint32_t>(vattn))) {
+                              T, pos, static_cast<uint32_t>(vattn), pt_va)) {
             return false;
           }
         } else {
           if (!enqueue_kernel(k_gqa_decode_fast_blendq_, 24u, T, 1u, 256u, 1u, 1u, err,
                               d_q_attn_.va, kc_va, vc_va, d_attn_out_.va,
-                              T, pos, static_cast<uint32_t>(vattn))) {
+                              T, pos, static_cast<uint32_t>(vattn), pt_va)) {
             return false;
           }
         }
@@ -3723,7 +4019,7 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool run_chunk_gpu(
       SlotState& sl,
-      int32_t /*slot_idx*/,
+      int32_t slot_idx,
       int32_t chunk,
       int32_t pos,
       int32_t loops,
@@ -3747,7 +4043,7 @@ class Dory2AqlEngine {
     for (int32_t l = 0; l < 14; ++l) {
       const bool skip_pn = allow_fuse && (l > 0);
       const int32_t fuse_next = (allow_fuse && l < 13) ? (l + 1) : -1;
-      if (!run_layer_gpu(sl, l, 0, 0, T, u_pos, d_hidden_.va, hessians, 1.0, err,
+      if (!run_layer_gpu(sl, slot_idx, l, 0, 0, T, u_pos, d_hidden_.va, hessians, 1.0, err,
                          skip_pn, fuse_next, m1_fused)) {
         return false;
       }
@@ -3778,7 +4074,7 @@ class Dory2AqlEngine {
       for (int32_t l = 14; l < 38; ++l) {
         const bool skip_pn = allow_fuse && (l > 14);
         const int32_t fuse_next = (allow_fuse && l < 37) ? (l + 1) : -1;
-        if (!run_layer_gpu(sl, l, depth, cidx, T, u_pos, d_hidden_.va, hessians, depth_w, err,
+        if (!run_layer_gpu(sl, slot_idx, l, depth, cidx, T, u_pos, d_hidden_.va, hessians, depth_w, err,
                            skip_pn, fuse_next, m1_fused)) {
           return false;
         }
@@ -3852,7 +4148,7 @@ class Dory2AqlEngine {
           return false;
         }
         for (int32_t l = 38; l < 52; ++l) {
-          if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, u_pos, d_z3_hidden_.va, nullptr, 1.0, err,
+          if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, 1u, u_pos, d_z3_hidden_.va, nullptr, 1.0, err,
                              l > 38, (l < 51) ? (l + 1) : -1, true)) {
             return false;
           }
@@ -3872,7 +4168,7 @@ class Dory2AqlEngine {
           return false;
         }
         for (int32_t l = 38; l < 52; ++l) {
-          if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, u_pos, d_hidden_.va, hessians, 1.0, err,
+          if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, 1u, u_pos, d_hidden_.va, hessians, 1.0, err,
                              allow_fuse && (l > 38), (allow_fuse && l < 51) ? (l + 1) : -1, true)) {
             return false;
           }
@@ -3882,7 +4178,7 @@ class Dory2AqlEngine {
       }
 
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
+        if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
                            allow_fuse && (l > 38), (allow_fuse && l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -3892,22 +4188,11 @@ class Dory2AqlEngine {
         return false;
       }
 
-      const size_t kv_k_slice_off = static_cast<size_t>(14) * kv_k_layer_bytes() +
-                                    static_cast<size_t>(u_pos) * kv_k_row_bytes();
-      const size_t kv_v_slice_off = static_cast<size_t>(14) * kv_v_layer_bytes() +
-                                    static_cast<size_t>(u_pos) * kv_v_row_bytes();
-      const uint32_t kv_k_slice_f32 =
-          static_cast<uint32_t>((static_cast<size_t>(T) * kv_k_row_bytes()) / sizeof(float));
-      const uint32_t kv_v_slice_f32 =
-          static_cast<uint32_t>((static_cast<size_t>(T) * kv_v_row_bytes()) / sizeof(float));
       if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_s_va, d_z3_gdp_s_post_.va, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_c_va, d_z3_gdp_conv_post_.va, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.k_cache.va + kv_k_slice_off, d_z3_kv_k_post_.va, kv_k_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.v_cache.va + kv_v_slice_off, d_z3_kv_v_post_.va, kv_v_slice_f32)) {
+          !copy_z3_kv_slice(slot_idx, u_pos, T, /*to_backup=*/true, err)) {
         return false;
       }
 
@@ -3919,7 +4204,7 @@ class Dory2AqlEngine {
       }
       const uint32_t T_prev = T - 1u;
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, T_prev, u_pos, d_state_.va, nullptr, 1.0, err,
+        if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, T_prev, u_pos, d_state_.va, nullptr, 1.0, err,
                            l > 38, (l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -3930,7 +4215,7 @@ class Dory2AqlEngine {
         return false;
       }
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va, nullptr, 1.0, err,
+        if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va, nullptr, 1.0, err,
                            l > 38, (l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -3948,14 +4233,11 @@ class Dory2AqlEngine {
                             d_z3_gdp_s_post_.va, out_s_va, out_s_n) &&
              enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                             d_z3_gdp_conv_post_.va, out_c_va, out_c_n) &&
-             enqueue_kernel(k_copy_f32_, (kv_k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                            d_z3_kv_k_post_.va, sl.k_cache.va + kv_k_slice_off, kv_k_slice_f32) &&
-             enqueue_kernel(k_copy_f32_, (kv_v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                            d_z3_kv_v_post_.va, sl.v_cache.va + kv_v_slice_off, kv_v_slice_f32);
+             copy_z3_kv_slice(slot_idx, u_pos, T, /*to_backup=*/false, err);
     }
 
     for (int32_t l = 38; l < 52; ++l) {
-      if (!run_layer_gpu(sl, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
+      if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
                          allow_fuse && (l > 38), (allow_fuse && l < 51) ? (l + 1) : -1, m1_fused)) {
         return false;
       }
@@ -4137,15 +4419,20 @@ class Dory2AqlEngine {
         const uint32_t B = static_cast<uint32_t>(slices.size());
         const uint16_t attn_bx = (B <= 2u) ? 256u : 128u;
         if (is_blendq_kv()) {
+          const uint32_t layer_toks = static_cast<uint32_t>(kv_layer_tokens());
+          const uint64_t pt_va = is_elastic_kv() ? d_page_table_.va : 0ull;
+          const int32_t pt_stride = is_elastic_kv() ? page_table_stride_ : 0;
           if (!enqueue_kernel(k_kv_append_blendq_batched_, B, 1u, 1u, 256u, 1u, 1u, err,
                               d_k_attn_.va, d_v_attn_.va,
                               d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
                               d_batch_slots_.va, d_batch_pos_.va,
-                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B) ||
+                              static_cast<uint32_t>(vattn), layer_toks, B,
+                              pt_va, pt_stride) ||
               !enqueue_kernel(k_gqa_attn_batched_blendq_, 24u, B, 1u, attn_bx, 1u, 1u, err,
                               d_q_attn_.va, d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
                               d_batch_slots_.va, d_batch_pos_.va, d_attn_out_.va,
-                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
+                              static_cast<uint32_t>(vattn), layer_toks, B,
+                              pt_va, pt_stride)) {
             return false;
           }
         } else {
@@ -4168,16 +4455,16 @@ class Dory2AqlEngine {
         const size_t v_layer_bytes = kv_v_layer_bytes();
         for (size_t si = 0; si < slices.size(); ++si) {
           const auto& ps = slices[si];
-          const auto& sl = slots_[static_cast<size_t>(ps.slot)];
-          const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * k_layer_bytes;
-          const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * v_layer_bytes;
+          const uint64_t kc_va = slot_k_base_va(ps.slot) + static_cast<size_t>(vattn) * k_layer_bytes;
+          const uint64_t vc_va = slot_v_base_va(ps.slot) + static_cast<size_t>(vattn) * v_layer_bytes;
+          const uint64_t pt_va = slot_page_table_va(ps.slot);
           const uint64_t k_va = d_k_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
           const uint64_t v_va = d_v_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
           if (is_blendq_kv()) {
             if (!enqueue_kernel_ex(si == 0u, k_kv_append_blendq_, ps.tok_len, 1u, 1u,
                                    256u, 1u, 1u, err,
                                    k_va, v_va, kc_va, vc_va,
-                                   ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn))) {
+                                   ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), pt_va)) {
               return false;
             }
           } else {
@@ -4190,9 +4477,9 @@ class Dory2AqlEngine {
         }
         for (size_t si = 0; si < slices.size(); ++si) {
           const auto& ps = slices[si];
-          const auto& sl = slots_[static_cast<size_t>(ps.slot)];
-          const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * k_layer_bytes;
-          const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * v_layer_bytes;
+          const uint64_t kc_va = slot_k_base_va(ps.slot) + static_cast<size_t>(vattn) * k_layer_bytes;
+          const uint64_t vc_va = slot_v_base_va(ps.slot) + static_cast<size_t>(vattn) * v_layer_bytes;
+          const uint64_t pt_va = slot_page_table_va(ps.slot);
           const uint64_t q_va = d_q_attn_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
           const uint64_t ao_va = d_attn_out_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
           if (is_blendq_kv()) {
@@ -4200,14 +4487,14 @@ class Dory2AqlEngine {
               if (!enqueue_kernel_ex(si == 0u, k_gqa_prefill_fa2_blendq_, 8u, (ps.tok_len + 15u) / 16u, 1u,
                                      96u, 1u, 1u, err,
                                      q_va, kc_va, vc_va, ao_va,
-                                     ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn))) {
+                                     ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), pt_va)) {
                 return false;
               }
             } else {
               if (!enqueue_kernel_ex(si == 0u, k_gqa_decode_fast_blendq_, 24u, ps.tok_len, 1u,
                                      256u, 1u, 1u, err,
                                      q_va, kc_va, vc_va, ao_va,
-                                     ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn))) {
+                                     ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), pt_va)) {
                 return false;
               }
             }
@@ -4416,24 +4703,13 @@ class Dory2AqlEngine {
           sl.gdp_s.va + static_cast<size_t>(kOutGdpFirstSlot) * kGdpSFloats * sizeof(float);
       const uint64_t out_c_va =
           sl.gdp_conv.va + static_cast<size_t>(kOutGdpFirstSlot) * kGdpConvFloats * sizeof(float);
-      const size_t kv_k_slice_off = static_cast<size_t>(14) * kv_k_layer_bytes() +
-                                    static_cast<size_t>(ps.start_pos) * kv_k_row_bytes();
-      const size_t kv_v_slice_off = static_cast<size_t>(14) * kv_v_layer_bytes() +
-                                    static_cast<size_t>(ps.start_pos) * kv_v_row_bytes();
-      const uint32_t kv_k_slice_f32 =
-          static_cast<uint32_t>((static_cast<size_t>(ps.tok_len) * kv_k_row_bytes()) / sizeof(float));
-      const uint32_t kv_v_slice_f32 =
-          static_cast<uint32_t>((static_cast<size_t>(ps.tok_len) * kv_v_row_bytes()) / sizeof(float));
 
       // Save post-s4 state for this slice.
       if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_s_va, d_z3_gdp_s_post_.va, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_c_va, d_z3_gdp_conv_post_.va, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.k_cache.va + kv_k_slice_off, d_z3_kv_k_post_.va, kv_k_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.v_cache.va + kv_v_slice_off, d_z3_kv_v_post_.va, kv_v_slice_f32) ||
+          !copy_z3_kv_slice(ps.slot, ps.start_pos, ps.tok_len, /*to_backup=*/true, err) ||
           !flush_burst(true, err)) {
         return false;
       }
@@ -4454,7 +4730,7 @@ class Dory2AqlEngine {
       if (ps.tok_len > 1u) {
         const uint64_t prefix_va = d_state_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
         for (int32_t l = 38; l < 52; ++l) {
-          if (!run_layer_gpu(sl, l, 0, out_cidx, ps.tok_len - 1u, ps.start_pos, prefix_va,
+          if (!run_layer_gpu(sl, ps.slot, l, 0, out_cidx, ps.tok_len - 1u, ps.start_pos, prefix_va,
                              nullptr, 1.0, err, l > 38, (l < 51) ? (l + 1) : -1, false)) {
             return false;
           }
@@ -4467,7 +4743,7 @@ class Dory2AqlEngine {
         return false;
       }
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va,
+        if (!run_layer_gpu(sl, ps.slot, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va,
                            nullptr, 1.0, err, l > 38, (l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -4483,10 +4759,7 @@ class Dory2AqlEngine {
                           d_z3_gdp_s_post_.va, out_s_va, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           d_z3_gdp_conv_post_.va, out_c_va, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_k_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_z3_kv_k_post_.va, sl.k_cache.va + kv_k_slice_off, kv_k_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_v_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_z3_kv_v_post_.va, sl.v_cache.va + kv_v_slice_off, kv_v_slice_f32) ||
+          !copy_z3_kv_slice(ps.slot, ps.start_pos, ps.tok_len, /*to_backup=*/false, err) ||
           !flush_burst(true, err)) {
         return false;
       }
@@ -4610,6 +4883,14 @@ class Dory2AqlEngine {
   std::vector<SlotState> slots_;
   std::unordered_map<std::string, SlotSnapshot> snapshots_;
 
+  // Shared elastic paged BlendQ KV pool (16 tok/page, active when opts_.elastic_kv == true)
+  Dory2KvPagePool kv_pool_;
+  int32_t page_table_stride_ = 0;
+  catalyst::KfdBuffer k_pool_{};
+  catalyst::KfdBuffer v_pool_{};
+  catalyst::KfdBuffer d_page_table_{};
+  catalyst::KfdBuffer d_page_table_stage_{};
+
   // Shared execution scratch & HostStaging readback buffers
   catalyst::KfdBuffer d_emb_stage_{};
   catalyst::KfdBuffer d_hidden_{};
@@ -4679,6 +4960,7 @@ class Dory2AqlEngine {
   mutable std::mutex aql_submit_mu_;
   mutable std::mutex vram_mu_;
   mutable std::mutex snapshots_mu_;
+  mutable std::mutex kv_pool_mu_;
 
   size_t vram_allocated_bytes_ = 0;
   size_t weights_vram_bytes_ = 0;

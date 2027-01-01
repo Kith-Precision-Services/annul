@@ -2238,7 +2238,12 @@ __device__ __forceinline__ void dory2_kv_append_blendq_head_impl(
   }
 }
 
+__device__ __forceinline__ int dory2_phys_tok(int tok_pos, const int* pt) noexcept {
+  return (pt == nullptr) ? tok_pos : ((pt[tok_pos >> 4] << 4) | (tok_pos & 15));
+}
+
 // Append T tokens of K, V (FP32) into BlendQ KV cache (K=TQ8 1040B/tok, V=TQ4 528B/tok).
+// Supports static contiguous KV (page_table == nullptr) or elastic paged KV (16 tok/page).
 // Grid: (T, 1, 1), Block: (256, 1, 1) (8 Wave32s = 1 wave per KV head 0..7).
 __global__ void __launch_bounds__(256) k_dory2_kv_append_blendq(
     const float* __restrict__ k_in,
@@ -2247,15 +2252,18 @@ __global__ void __launch_bounds__(256) k_dory2_kv_append_blendq(
     uint8_t* __restrict__ v_cache,
     uint32_t T,
     uint32_t pos,
-    uint32_t vattn) {
+    uint32_t vattn,
+    const int* __restrict__ page_table) {
   const uint32_t t = blockIdx.x;
   const uint32_t kvh = threadIdx.x >> 5u;
   const uint32_t lane = threadIdx.x & 31u;
   if (t >= T || kvh >= static_cast<uint32_t>(kDoryAttnKvHeads)) return;
 
   const size_t src_off = (static_cast<size_t>(t) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim;
-  uint8_t* k_row = k_cache + static_cast<size_t>(pos + t) * kDoryTq8KRowBytes;
-  uint8_t* v_row = v_cache + static_cast<size_t>(pos + t) * kDoryTq4VRowBytes;
+  const size_t phys_tok =
+      static_cast<size_t>(dory2_phys_tok(static_cast<int>(pos + t), page_table));
+  uint8_t* k_row = k_cache + phys_tok * kDoryTq8KRowBytes;
+  uint8_t* v_row = v_cache + phys_tok * kDoryTq4VRowBytes;
   dory2_kv_append_blendq_head_impl(
       k_in + src_off, v_in + src_off, k_row, v_row, vattn, kvh, lane);
 }
@@ -2271,7 +2279,8 @@ __device__ __forceinline__ void dory2_gqa_decode_coop_blendq_impl(
     float* __restrict__ out_head,
     uint32_t vattn,
     uint32_t kvh,
-    uint32_t seq_len) noexcept {
+    uint32_t seq_len,
+    const int* __restrict__ page_table) noexcept {
   constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
 
   const uint32_t tid = threadIdx.x;
@@ -2304,7 +2313,9 @@ __device__ __forceinline__ void dory2_gqa_decode_coop_blendq_impl(
   const size_t v_sc_off = static_cast<size_t>(kDoryTq4VScaleOff) + static_cast<size_t>(kvh) * 2u;
 
   for (uint32_t tt = wid; tt < seq_len; tt += n_waves) {
-    const uint8_t* k_row = k_cache + static_cast<size_t>(tt) * kDoryTq8KRowBytes;
+    const size_t phys_tt =
+        static_cast<size_t>(dory2_phys_tok(static_cast<int>(tt), page_table));
+    const uint8_t* k_row = k_cache + phys_tt * kDoryTq8KRowBytes;
     const uint32_t k_pk4 = *reinterpret_cast<const uint32_t*>(k_row + k_head_off);
     const float k_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(k_row + k_sc_off));
     const float k0 = static_cast<float>(static_cast<int8_t>(k_pk4 & 0xFFu));
@@ -2318,7 +2329,7 @@ __device__ __forceinline__ void dory2_gqa_decode_coop_blendq_impl(
     const float alpha = (m_max > -1e20f) ? expf(m_max - m_new) : 0.0f;
     const float p = expf(score - m_new);
 
-    const uint8_t* v_row = v_cache + static_cast<size_t>(tt) * kDoryTq4VRowBytes;
+    const uint8_t* v_row = v_cache + phys_tt * kDoryTq4VRowBytes;
     const uint16_t v_pk4 = *reinterpret_cast<const uint16_t*>(v_row + v_head_off);
     const float v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
     const float pv = p * v_sc;
@@ -2383,14 +2394,15 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_decode_fast_blendq(
     float* __restrict__ out,
     uint32_t T,
     uint32_t pos,
-    uint32_t vattn) {
+    uint32_t vattn,
+    const int* __restrict__ page_table) {
   const uint32_t qh = blockIdx.x;
   const uint32_t t = blockIdx.y;
   if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || t >= T) return;
 
   const size_t q_off = (static_cast<size_t>(t) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
   dory2_gqa_decode_coop_blendq_impl(
-      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, pos + t + 1u);
+      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, pos + t + 1u, page_table);
 }
 
 // General entry point routed directly to the zero-barrier cooperative BlendQ decode kernel.
@@ -2402,14 +2414,15 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_blendq(
     float* __restrict__ out,
     uint32_t T,
     uint32_t pos,
-    uint32_t vattn) {
+    uint32_t vattn,
+    const int* __restrict__ page_table) {
   const uint32_t qh = blockIdx.x;
   const uint32_t t = blockIdx.y;
   if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || t >= T) return;
 
   const size_t q_off = (static_cast<size_t>(t) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
   dory2_gqa_decode_coop_blendq_impl(
-      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, pos + t + 1u);
+      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, pos + t + 1u, page_table);
 }
 
 // Tiled FlashAttention-2 Wave32 FP16 WMMA16 Prefill for BlendQ KV (K=TQ8, V=TQ4, T >= 16).
@@ -2424,7 +2437,8 @@ __global__ void __launch_bounds__(96, 2) k_dory2_gqa_prefill_fa2_blendq(
     float* __restrict__ out,
     uint32_t T,
     uint32_t pos,
-    uint32_t vattn) {
+    uint32_t vattn,
+    const int* __restrict__ page_table) {
   alignas(16) __shared__ _Float16 sQ[3][16][136];
   alignas(16) __shared__ _Float16 sVT[128][36];
   union KvProbOutUnion {
@@ -2487,7 +2501,18 @@ __global__ void __launch_bounds__(96, 2) k_dory2_gqa_prefill_fa2_blendq(
   const size_t v_sc_off = static_cast<size_t>(kDoryTq4VScaleOff) + static_cast<size_t>(kvh) * 2u;
 
   // 2. Stream K (TQ8) / V (TQ4) in BN=32 causal blocks across [0, max_kv_len).
+  // Each BN=32 block spans at most 2 logical 16-token pages -> hoist 2 scalar page lookups per tile.
   for (uint32_t kv_base = 0u; kv_base < max_kv_len; kv_base += 32u) {
+    const uint32_t p0_base =
+        (page_table == nullptr)
+            ? kv_base
+            : static_cast<uint32_t>(page_table[kv_base >> 4u] << 4);
+    const uint32_t p1_base =
+        (page_table == nullptr)
+            ? (kv_base + 16u)
+            : ((kv_base + 16u < max_kv_len)
+                   ? static_cast<uint32_t>(page_table[(kv_base >> 4u) + 1u] << 4)
+                   : 0u);
     // 2.0 Cooperatively unpack K[32, 128] -> sK and V[32, 128] -> transposed sVT[128, 32].
 #pragma unroll 1
     for (uint32_t step = 0u; step < 6u; ++step) {
@@ -2497,8 +2522,10 @@ __global__ void __launch_bounds__(96, 2) k_dory2_gqa_prefill_fa2_blendq(
         const uint32_t c = (idx & 15u) << 3u;  // 0, 8, ..., 120
         const uint32_t kv_pos = kv_base + r;
         const bool valid_kv = (kv_pos < max_kv_len);
+        const size_t phys_kv =
+            valid_kv ? static_cast<size_t>(((r < 16u) ? p0_base : p1_base) | (r & 15u)) : 0u;
         if (valid_kv) {
-          const uint8_t* k_row = k_cache + static_cast<size_t>(kv_pos) * kDoryTq8KRowBytes;
+          const uint8_t* k_row = k_cache + phys_kv * kDoryTq8KRowBytes;
           const uint2 k_pk8 = *reinterpret_cast<const uint2*>(k_row + k_head_base + c);
           const float k_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(k_row + k_sc_off));
           *reinterpret_cast<uint4*>(&sKP.sK[r][c]) =
@@ -2510,7 +2537,7 @@ __global__ void __launch_bounds__(96, 2) k_dory2_gqa_prefill_fa2_blendq(
         uint32_t v_pk8 = 0u;
         float v_sc = 0.0f;
         if (valid_kv) {
-          const uint8_t* v_row = v_cache + static_cast<size_t>(kv_pos) * kDoryTq4VRowBytes;
+          const uint8_t* v_row = v_cache + phys_kv * kDoryTq4VRowBytes;
           v_pk8 = *reinterpret_cast<const uint32_t*>(v_row + v_head_base + (c >> 1u));
           v_sc = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(v_row + v_sc_off));
         }
@@ -3928,6 +3955,7 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched(
 }
 
 // Batched B-slot single-token BlendQ KV cache append (K=TQ8 1040B/tok, V=TQ4 528B/tok).
+// Supports static contiguous KV (page_table == nullptr) or elastic paged KV (16 tok/page).
 // Grid: (B, 1, 1), Block: (256, 1, 1) (8 Wave32s = 1 wave per KV head 0..7).
 __global__ void __launch_bounds__(256) k_dory2_kv_append_blendq_batched(
     const float* __restrict__ k_in,
@@ -3938,7 +3966,9 @@ __global__ void __launch_bounds__(256) k_dory2_kv_append_blendq_batched(
     const uint32_t* __restrict__ batch_pos,
     uint32_t vattn,
     uint32_t max_ctx,
-    uint32_t B) {
+    uint32_t B,
+    const int* __restrict__ page_table,
+    int page_table_stride) {
   const uint32_t b = blockIdx.x;
   const uint32_t kvh = threadIdx.x >> 5u;
   const uint32_t lane = threadIdx.x & 31u;
@@ -3946,20 +3976,27 @@ __global__ void __launch_bounds__(256) k_dory2_kv_append_blendq_batched(
 
   const int32_t sl = batch_slots[b];
   const uint32_t pos = batch_pos[b];
+  const int* slot_pt =
+      (page_table != nullptr)
+          ? (page_table + static_cast<size_t>(sl) * static_cast<size_t>(page_table_stride))
+          : nullptr;
+  const size_t phys_pos =
+      static_cast<size_t>(dory2_phys_tok(static_cast<int>(pos), slot_pt));
   const size_t k_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq8KRowBytes;
   const size_t v_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq4VRowBytes;
   uint8_t* k_row = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slot_kv_k_ptrs[sl])) +
                    static_cast<size_t>(vattn) * k_layer_bytes +
-                   static_cast<size_t>(pos) * kDoryTq8KRowBytes;
+                   phys_pos * kDoryTq8KRowBytes;
   uint8_t* v_row = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(slot_kv_v_ptrs[sl])) +
                    static_cast<size_t>(vattn) * v_layer_bytes +
-                   static_cast<size_t>(pos) * kDoryTq4VRowBytes;
+                   phys_pos * kDoryTq4VRowBytes;
   const size_t src_off = (static_cast<size_t>(b) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim;
   dory2_kv_append_blendq_head_impl(
       k_in + src_off, v_in + src_off, k_row, v_row, vattn, kvh, lane);
 }
 
 // Batched B-slot single-token zero-barrier Wave32 cooperative BlendQ NoPE GQA attention.
+// Supports static contiguous KV (page_table == nullptr) or elastic paged KV (16 tok/page).
 // Supports Block=(256,1,1) (8 waves, B<=2) or Block=(128,1,1) (4 waves, B>2).
 // Grid: (24, B, 1), Block: (128 or 256, 1, 1).
 __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_blendq(
@@ -3971,13 +4008,19 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_blendq(
     float* __restrict__ out,
     uint32_t vattn,
     uint32_t max_ctx,
-    uint32_t B) {
+    uint32_t B,
+    const int* __restrict__ page_table,
+    int page_table_stride) {
   const uint32_t qh = blockIdx.x;
   const uint32_t b = blockIdx.y;
   if (qh >= static_cast<uint32_t>(kDoryAttnQHeads) || b >= B) return;
 
   const int32_t sl = batch_slots[b];
   const uint32_t seq_len = batch_pos[b] + 1u;
+  const int* slot_pt =
+      (page_table != nullptr)
+          ? (page_table + static_cast<size_t>(sl) * static_cast<size_t>(page_table_stride))
+          : nullptr;
   const size_t k_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq8KRowBytes;
   const size_t v_layer_bytes = static_cast<size_t>(max_ctx) * kDoryTq4VRowBytes;
   const uint8_t* k_cache =
@@ -3989,7 +4032,7 @@ __global__ void __launch_bounds__(256) k_dory2_gqa_attn_batched_blendq(
 
   const size_t q_off = (static_cast<size_t>(b) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim;
   dory2_gqa_decode_coop_blendq_impl(
-      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, seq_len);
+      q + q_off, k_cache, v_cache, out + q_off, vattn, qh / 3u, seq_len, slot_pt);
 }
 
 }  // extern "C"

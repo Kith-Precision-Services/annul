@@ -2506,6 +2506,10 @@ inline void dory_tq4_quant_store_sg16(
   }
 }
 
+inline uint dory2_phys_tok(uint tok_pos, __global const int* pt) {
+  return (pt == 0) ? tok_pos : (((uint)pt[tok_pos >> 4u] << 4u) | (tok_pos & 15u));
+}
+
 // Append T tokens of K (FP32 -> TQ8 1040B/tok) and V (FP32 -> TQ4 528B/tok) at `pos`.
 // Grid: (8, T, 1), Local: (32, 1, 1) — sg0 encodes K, sg1 encodes V in parallel.
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -2516,7 +2520,8 @@ __kernel void k_dory2_kv_append_blendq(
     __global uchar* v_cache,
     uint T,
     uint pos,
-    uint vattn) {
+    uint vattn,
+    __global const int* page_table) {
   uint kvh = (uint)get_group_id(0);
   uint t = (uint)get_group_id(1);
   if (kvh >= (uint)DORY_ATTN_KV_HEADS || t >= T) return;
@@ -2524,20 +2529,21 @@ __kernel void k_dory2_kv_append_blendq(
   int sg = tid >> 4;
   int lane = tid & 15;
   uint salt = dory_tq_kv_salt(vattn, kvh);
+  uint phys_tok = dory2_phys_tok(pos + t, page_table);
   size_t in_off = ((size_t)t * (size_t)DORY_ATTN_KV_HEADS + (size_t)kvh) * (size_t)DORY_ATTN_HEAD_DIM;
   if (sg == 0) {
     __global const float4* k4 = (__global const float4*)(k_in + in_off);
     float4 a = k4[lane * 2 + 0];
     float4 b = k4[lane * 2 + 1];
     float kv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    __global uchar* k_row = k_cache + (size_t)(pos + t) * (size_t)DORY_TQ8_K_ROW_BYTES;
+    __global uchar* k_row = k_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
     dory_tq8_quant_store_sg16(kv, k_row, kvh, lane, salt);
   } else {
     __global const float4* v4 = (__global const float4*)(v_in + in_off);
     float4 a = v4[lane * 2 + 0];
     float4 b = v4[lane * 2 + 1];
     float vv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    __global uchar* v_row = v_cache + (size_t)(pos + t) * (size_t)DORY_TQ4_V_ROW_BYTES;
+    __global uchar* v_row = v_cache + (size_t)phys_tok * (size_t)DORY_TQ4_V_ROW_BYTES;
     dory_tq4_quant_store_sg16(vv, v_row, kvh, lane, salt);
   }
 }
@@ -2550,6 +2556,7 @@ inline void dory_gqa_decode_blendq_sg16_core(
     __global const uchar* k_cache,
     __global const uchar* v_cache,
     __global float* out_vec,
+    __global const int* page_table,
     uint kvh,
     uint seq_len,
     uint vattn,
@@ -2580,7 +2587,8 @@ inline void dory_gqa_decode_blendq_sg16_core(
 
   __attribute__((opencl_unroll_hint(1)))
   for (uint tt = (uint)sg; tt < seq_len; tt += 8u) {
-    __global const uchar* k_row = k_cache + (size_t)tt * (size_t)DORY_TQ8_K_ROW_BYTES;
+    uint phys_tok = dory2_phys_tok(tt, page_table);
+    __global const uchar* k_row = k_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
     uint2 kpk = ((__global const uint2*)(k_row + k_head_off))[lane];
     float k_sc = dory_f16_to_f32(*((__global const ushort*)(k_row + k_sc_off)));
     char4 k0 = as_char4(kpk.x);
@@ -2594,7 +2602,7 @@ inline void dory_gqa_decode_blendq_sg16_core(
     float alpha = exp(m_max - m_new);
     float p = exp(score - m_new);
 
-    __global const uchar* v_row = v_cache + (size_t)tt * (size_t)DORY_TQ4_V_ROW_BYTES;
+    __global const uchar* v_row = v_cache + (size_t)phys_tok * (size_t)DORY_TQ4_V_ROW_BYTES;
     uint vpk = ((__global const uint*)(v_row + v_head_off))[lane];
     float v_sc = dory_f16_to_f32(*((__global const ushort*)(v_row + v_sc_off)));
     float pv = p * v_sc;
@@ -2650,7 +2658,8 @@ __kernel void k_dory2_gqa_decode_fast_blendq(
     __global float* out,
     uint T,
     uint pos,
-    uint vattn) {
+    uint vattn,
+    __global const int* page_table) {
   uint qh = (uint)get_group_id(0);
   uint t = (uint)get_group_id(1);
   if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
@@ -2660,7 +2669,7 @@ __kernel void k_dory2_gqa_decode_fast_blendq(
   __local float s_o[8][128];
   size_t q_base = ((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
   dory_gqa_decode_blendq_sg16_core(
-      q + q_base, k_cache, v_cache, out + q_base,
+      q + q_base, k_cache, v_cache, out + q_base, page_table,
       qh / 3u, pos + t + 1u, vattn, (int)get_local_id(0), s_m, s_l, s_o);
 }
 
@@ -2674,7 +2683,8 @@ __kernel void k_dory2_gqa_attn_blendq(
     __global float* out,
     uint T,
     uint pos,
-    uint vattn) {
+    uint vattn,
+    __global const int* page_table) {
   uint qh = (uint)get_group_id(0);
   uint t = (uint)get_group_id(1);
   if (qh >= (uint)DORY_ATTN_Q_HEADS || t >= T) return;
@@ -2684,7 +2694,7 @@ __kernel void k_dory2_gqa_attn_blendq(
   __local float s_o[8][128];
   size_t q_base = ((size_t)t * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
   dory_gqa_decode_blendq_sg16_core(
-      q + q_base, k_cache, v_cache, out + q_base,
+      q + q_base, k_cache, v_cache, out + q_base, page_table,
       qh / 3u, pos + t + 1u, vattn, (int)get_local_id(0), s_m, s_l, s_o);
 }
 
@@ -2700,7 +2710,8 @@ __kernel void k_dory2_gqa_prefill_fa2_blendq(
     __global float* out,
     uint T,
     uint pos,
-    uint vattn) {
+    uint vattn,
+    __global const int* page_table) {
   uint kvh = (uint)get_group_id(0);
   uint t0 = (uint)get_group_id(1) * 8u;
   if (kvh >= (uint)DORY_ATTN_KV_HEADS || t0 >= T) return;
@@ -2772,7 +2783,8 @@ __kernel void k_dory2_gqa_prefill_fa2_blendq(
       uint4 kv_v = (uint4)(0u);
       uint4 vv_v = (uint4)(0u);
       if (kv_pos <= max_q_pos) {
-        __global const uchar* k_row = k_cache + (size_t)kv_pos * (size_t)DORY_TQ8_K_ROW_BYTES;
+        uint phys_tok = dory2_phys_tok(kv_pos, page_table);
+        __global const uchar* k_row = k_cache + (size_t)phys_tok * (size_t)DORY_TQ8_K_ROW_BYTES;
         uint2 kpk = ((__global const uint2*)(k_row + k_head_off))[u4];
         float k_sc = dory_f16_to_f32(*((__global const ushort*)(k_row + k_sc_off)));
         char4 k0 = as_char4(kpk.x);
@@ -2783,7 +2795,7 @@ __kernel void k_dory2_gqa_prefill_fa2_blendq(
             as_uint(convert_half2_rte((float2)((float)k1.s0 * k_sc, (float)k1.s1 * k_sc))),
             as_uint(convert_half2_rte((float2)((float)k1.s2 * k_sc, (float)k1.s3 * k_sc))));
 
-        __global const uchar* v_row = v_cache + (size_t)kv_pos * (size_t)DORY_TQ4_V_ROW_BYTES;
+        __global const uchar* v_row = v_cache + (size_t)phys_tok * (size_t)DORY_TQ4_V_ROW_BYTES;
         uint vpk = ((__global const uint*)(v_row + v_head_off))[u4];
         float v_sc = dory_f16_to_f32(*((__global const ushort*)(v_row + v_sc_off)));
         float vc0 = intel_sub_group_shuffle(lut_c, (vpk >>  0u) & 15u) * v_sc;
@@ -3595,8 +3607,10 @@ __kernel void k_dory2_kv_append_blendq_batched(
     __global const int* batch_slots,
     __global const uint* batch_pos,
     uint vattn,
-    uint max_ctx,
-    uint B) {
+    uint kv_layer_stride,
+    uint B,
+    __global const int* page_table,
+    uint page_table_stride) {
   uint kvh = (uint)get_group_id(0);
   uint b = (uint)get_group_id(1);
   if (kvh >= (uint)DORY_ATTN_KV_HEADS || b >= B) return;
@@ -3605,6 +3619,9 @@ __kernel void k_dory2_kv_append_blendq_batched(
   int lane = tid & 15;
   int sl = batch_slots[b];
   uint pos = batch_pos[b];
+  __global const int* pt =
+      (page_table != 0) ? (page_table + (size_t)sl * (size_t)page_table_stride) : 0;
+  uint phys_tok = dory2_phys_tok(pos, pt);
   uint salt = dory_tq_kv_salt(vattn, kvh);
   size_t in_off = ((size_t)b * (size_t)DORY_ATTN_KV_HEADS + (size_t)kvh) * (size_t)DORY_ATTN_HEAD_DIM;
   if (sg == 0) {
@@ -3612,7 +3629,7 @@ __kernel void k_dory2_kv_append_blendq_batched(
     float4 a = k4[lane * 2 + 0];
     float4 b4 = k4[lane * 2 + 1];
     float kv[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
-    size_t k_off = ((size_t)vattn * (size_t)max_ctx + (size_t)pos) * (size_t)DORY_TQ8_K_ROW_BYTES;
+    size_t k_off = ((size_t)vattn * (size_t)kv_layer_stride + (size_t)phys_tok) * (size_t)DORY_TQ8_K_ROW_BYTES;
     __global uchar* k_row = (__global uchar*)(uintptr_t)slot_kv_k_ptrs[sl] + k_off;
     dory_tq8_quant_store_sg16(kv, k_row, kvh, lane, salt);
   } else {
@@ -3620,7 +3637,7 @@ __kernel void k_dory2_kv_append_blendq_batched(
     float4 a = v4[lane * 2 + 0];
     float4 b4 = v4[lane * 2 + 1];
     float vv[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
-    size_t v_off = ((size_t)vattn * (size_t)max_ctx + (size_t)pos) * (size_t)DORY_TQ4_V_ROW_BYTES;
+    size_t v_off = ((size_t)vattn * (size_t)kv_layer_stride + (size_t)phys_tok) * (size_t)DORY_TQ4_V_ROW_BYTES;
     __global uchar* v_row = (__global uchar*)(uintptr_t)slot_kv_v_ptrs[sl] + v_off;
     dory_tq4_quant_store_sg16(vv, v_row, kvh, lane, salt);
   }
@@ -3637,26 +3654,30 @@ __kernel void k_dory2_gqa_attn_batched_blendq(
     __global const uint* batch_pos,
     __global float* out,
     uint vattn,
-    uint max_ctx,
-    uint B) {
+    uint kv_layer_stride,
+    uint B,
+    __global const int* page_table,
+    uint page_table_stride) {
   uint qh = (uint)get_group_id(0);
   uint b = (uint)get_group_id(1);
   if (qh >= (uint)DORY_ATTN_Q_HEADS || b >= B) return;
 
   int sl = batch_slots[b];
   uint seq_len = batch_pos[b] + 1u;
-  size_t layer_k_bytes = (size_t)max_ctx * (size_t)DORY_TQ8_K_ROW_BYTES;
-  size_t layer_v_bytes = (size_t)max_ctx * (size_t)DORY_TQ4_V_ROW_BYTES;
+  size_t layer_k_bytes = (size_t)kv_layer_stride * (size_t)DORY_TQ8_K_ROW_BYTES;
+  size_t layer_v_bytes = (size_t)kv_layer_stride * (size_t)DORY_TQ4_V_ROW_BYTES;
   __global const uchar* k_cache =
       (__global const uchar*)(uintptr_t)slot_kv_k_ptrs[sl] + (size_t)vattn * layer_k_bytes;
   __global const uchar* v_cache =
       (__global const uchar*)(uintptr_t)slot_kv_v_ptrs[sl] + (size_t)vattn * layer_v_bytes;
+  __global const int* pt =
+      (page_table != 0) ? (page_table + (size_t)sl * (size_t)page_table_stride) : 0;
 
   __local float s_m[8];
   __local float s_l[8];
   __local float s_o[8][128];
   size_t q_base = ((size_t)b * (size_t)DORY_ATTN_Q_HEADS + (size_t)qh) * (size_t)DORY_ATTN_HEAD_DIM;
   dory_gqa_decode_blendq_sg16_core(
-      q + q_base, k_cache, v_cache, out + q_base,
+      q + q_base, k_cache, v_cache, out + q_base, pt,
       qh / 3u, seq_len, vattn, (int)get_local_id(0), s_m, s_l, s_o);
 }

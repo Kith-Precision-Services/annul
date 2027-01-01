@@ -431,6 +431,154 @@ inline constexpr size_t kDory2Tq8KRowBytes = kDory2Tq8KPayloadBytes + kDory2KvHe
 inline constexpr size_t kDory2Tq4VPayloadBytes = kDory2KvHeads * (kDory2HeadDim / 2u); // 512 B
 inline constexpr size_t kDory2Tq4VScaleOff = kDory2Tq4VPayloadBytes;                   // 512 B
 inline constexpr size_t kDory2Tq4VRowBytes = kDory2Tq4VPayloadBytes + kDory2KvHeads * 2u; // 528 B (16B-aligned)
+inline constexpr int32_t kDory2KvPageTokens = 16;  // 16 tokens/page (367.5 KiB/page across 15 virtual GQA layers)
+inline constexpr int32_t kDory2KvPageShift = 4;
+inline constexpr int32_t kDory2KvPageMask = kDory2KvPageTokens - 1;
+
+struct Dory2KvPoolStats {
+  bool elastic_enabled = false;
+  int32_t page_tokens = kDory2KvPageTokens;
+  int32_t total_pages = 0;
+  int32_t used_pages = 0;
+  int32_t free_pages = 0;
+  int32_t total_tokens = 0;
+  int32_t used_tokens = 0;
+};
+
+// Shared host-side paged KV allocator composed across Metal, AQL, ZE, and CUDA engines.
+// Physical KV pool layout: [15 virtual attn layers, total_pages, 16 tokens, row_bytes].
+// Per-slot page table: [num_slots, max_pages_per_slot] int32_t (-1 = unmapped).
+class Dory2KvPagePool {
+ public:
+  void reset() noexcept {
+    num_slots_ = 0;
+    max_pages_per_slot_ = 0;
+    total_pages_ = 0;
+    free_pages_.clear();
+    slot_pages_.clear();
+    host_page_table_.clear();
+  }
+
+  [[nodiscard]] bool init(int32_t num_slots, int32_t max_ctx, int32_t pool_tokens, std::string& err) {
+    reset();
+    if (num_slots < 1 || max_ctx < kDory2KvPageTokens) {
+      err = "Dory2KvPagePool: invalid num_slots or max_ctx";
+      return false;
+    }
+    max_pages_per_slot_ = (max_ctx + kDory2KvPageTokens - 1) / kDory2KvPageTokens;
+    const int64_t full_tokens = static_cast<int64_t>(num_slots) *
+                                static_cast<int64_t>(max_pages_per_slot_) * kDory2KvPageTokens;
+    const int64_t target_tokens =
+        (pool_tokens > 0) ? std::min<int64_t>(pool_tokens, full_tokens)
+                          : std::min<int64_t>(full_tokens, 131072);
+    total_pages_ = static_cast<int32_t>(
+        std::max<int64_t>(1, (target_tokens + kDory2KvPageTokens - 1) / kDory2KvPageTokens));
+    num_slots_ = num_slots;
+    free_pages_.resize(static_cast<size_t>(total_pages_));
+    for (int32_t p = 0; p < total_pages_; ++p) {
+      free_pages_[static_cast<size_t>(p)] = total_pages_ - 1 - p;  // LIFO pop allocates 0, 1, 2...
+    }
+    slot_pages_.assign(static_cast<size_t>(num_slots_), {});
+    host_page_table_.assign(
+        static_cast<size_t>(num_slots_) * static_cast<size_t>(max_pages_per_slot_), -1);
+    return true;
+  }
+
+  [[nodiscard]] bool active() const noexcept { return total_pages_ > 0; }
+  [[nodiscard]] int32_t num_slots() const noexcept { return num_slots_; }
+  [[nodiscard]] int32_t max_pages_per_slot() const noexcept { return max_pages_per_slot_; }
+  [[nodiscard]] int32_t total_pages() const noexcept { return total_pages_; }
+  [[nodiscard]] int32_t total_tokens() const noexcept { return total_pages_ * kDory2KvPageTokens; }
+  [[nodiscard]] const int32_t* host_table_data() const noexcept { return host_page_table_.data(); }
+  [[nodiscard]] size_t host_table_bytes() const noexcept {
+    return host_page_table_.size() * sizeof(int32_t);
+  }
+  [[nodiscard]] const int32_t* slot_row(int32_t slot) const noexcept {
+    return host_page_table_.data() +
+           static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_);
+  }
+  [[nodiscard]] const std::vector<int32_t>& slot_pages(int32_t slot) const noexcept {
+    return slot_pages_[static_cast<size_t>(slot)];
+  }
+  [[nodiscard]] Dory2KvPoolStats stats() const noexcept {
+    Dory2KvPoolStats st{};
+    st.elastic_enabled = active();
+    st.page_tokens = kDory2KvPageTokens;
+    st.total_pages = total_pages_;
+    st.free_pages = static_cast<int32_t>(free_pages_.size());
+    st.used_pages = total_pages_ - st.free_pages;
+    st.total_tokens = total_pages_ * kDory2KvPageTokens;
+    st.used_tokens = st.used_pages * kDory2KvPageTokens;
+    return st;
+  }
+
+  // Ensures `slot` has enough mapped pages for `required_seq_len` tokens.
+  // Sets `out_dirty = true` if the slot's page table row changed.
+  [[nodiscard]] bool ensure_pages(
+      int32_t slot, int32_t required_seq_len, bool& out_dirty, std::string& err) {
+    out_dirty = false;
+    if (slot < 0 || slot >= num_slots_) {
+      err = "Dory2KvPagePool::ensure_pages: invalid slot";
+      return false;
+    }
+    const size_t need =
+        (required_seq_len > 0)
+            ? static_cast<size_t>((required_seq_len + kDory2KvPageTokens - 1) / kDory2KvPageTokens)
+            : 0u;
+    if (need > static_cast<size_t>(max_pages_per_slot_)) {
+      err = "Dory2KvPagePool: sequence length exceeds max_ctx page table capacity";
+      return false;
+    }
+    auto& sp = slot_pages_[static_cast<size_t>(slot)];
+    int32_t* row = host_page_table_.data() +
+                   static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_);
+    while (sp.size() < need) {
+      if (free_pages_.empty()) {
+        err = "Dory2KvPagePool: elastic KV pool exhausted (" +
+              std::to_string(total_tokens()) + " tokens)";
+        return false;
+      }
+      const int32_t pp = free_pages_.back();
+      free_pages_.pop_back();
+      row[sp.size()] = pp;
+      sp.push_back(pp);
+      out_dirty = true;
+    }
+    return true;
+  }
+
+  // Releases pages beyond `keep_seq_len` tokens back to the shared free list.
+  bool truncate_slot(int32_t slot, int32_t keep_seq_len) noexcept {
+    if (slot < 0 || slot >= num_slots_) return false;
+    const size_t keep =
+        (keep_seq_len > 0)
+            ? static_cast<size_t>((keep_seq_len + kDory2KvPageTokens - 1) / kDory2KvPageTokens)
+            : 0u;
+    auto& sp = slot_pages_[static_cast<size_t>(slot)];
+    int32_t* row = host_page_table_.data() +
+                   static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot_);
+    bool dirty = false;
+    while (sp.size() > keep) {
+      const size_t lp = sp.size() - 1u;
+      const int32_t pp = sp.back();
+      sp.pop_back();
+      row[lp] = -1;
+      if (pp >= 0) free_pages_.push_back(pp);
+      dirty = true;
+    }
+    return dirty;
+  }
+
+  bool release_slot(int32_t slot) noexcept { return truncate_slot(slot, 0); }
+
+ private:
+  int32_t num_slots_ = 0;
+  int32_t max_pages_per_slot_ = 0;
+  int32_t total_pages_ = 0;
+  std::vector<int32_t> free_pages_;
+  std::vector<std::vector<int32_t>> slot_pages_;
+  std::vector<int32_t> host_page_table_;
+};
 
 [[nodiscard]] constexpr const char* dory2_kv_quant_name(Dory2KvQuant q) noexcept {
   switch (q) {
@@ -469,6 +617,8 @@ struct EngineOptions {
   int32_t max_chunk = 512;
   size_t max_vram_mib = 16384;  // UMA / VRAM ceiling in MiB (0 = auto on UMA Metal)
   Dory2KvQuant kv_quant = Dory2KvQuant::FP16;
+  bool elastic_kv = false;      // Paged shared BlendQ KV pool (16 tok/page; supports 128k max_ctx)
+  int32_t kv_pool_tokens = 0;   // Shared pool capacity in tokens (0 => auto)
 };
 
 using Dory2ZeConfig = EngineOptions;

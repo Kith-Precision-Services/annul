@@ -182,6 +182,10 @@ void print_usage(const char* argv0) {
       << "  --ctx <N>                       Max context length per slot (default: 4096)\n"
       << "  --kv-quant <fp16|blendq>        KV cache precision (blendq = K:TQ8 + V:TQ4, 2.61x smaller; default: fp16)\n"
       << "  --kv-blendq                     Shorthand for --kv-quant blendq\n"
+      << "  --elastic-kv                    Enable shared paged BlendQ KV pool (16 tok/page, supports 128k max ctx)\n"
+      << "  --kv-pool-tokens <N>            Shared elastic KV pool capacity in tokens (implies --elastic-kv)\n"
+      << "  --max-request-tokens <N>        Max tokens per single request/question (e.g. 32768 on 128k slots)\n"
+      << "  --slot-idle-ttl-s <N>           Reclaim idle slot KV pages after N seconds (default: 0 = off)\n"
       << "  --chunk <N>, --max-chunk <N>    Prefill chunk size (default: 256; auto >=2048 when slots>=8)\n"
       << "  --device-ordinal <N>            GPU device ordinal (default: 0)\n"
       << "Multimodal & Biweave v0.2.0 Options:\n"
@@ -517,6 +521,26 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       }
     } else if (a == "--kv-blendq") {
       opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+    } else if (a == "--elastic-kv") {
+      opts.srv.eng.elastic_kv = true;
+      opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+    } else if (a == "--kv-pool-tokens") {
+      if (!parse_i32(need(), opts.srv.eng.kv_pool_tokens) || opts.srv.eng.kv_pool_tokens < 16) {
+        err = "invalid --kv-pool-tokens";
+        return false;
+      }
+      opts.srv.eng.elastic_kv = true;
+      opts.srv.eng.kv_quant = kps::keel::dory2::Dory2KvQuant::BlendQ;
+    } else if (a == "--max-request-tokens") {
+      if (!parse_i32(need(), opts.srv.max_request_tokens) || opts.srv.max_request_tokens < 16) {
+        err = "invalid --max-request-tokens";
+        return false;
+      }
+    } else if (a == "--slot-idle-ttl-s") {
+      if (!parse_i32(need(), opts.srv.slot_idle_ttl_s) || opts.srv.slot_idle_ttl_s < 0) {
+        err = "invalid --slot-idle-ttl-s";
+        return false;
+      }
     } else if (a == "--chunk" || a == "--max-chunk") {
       if (!parse_i32(need(), opts.srv.eng.max_chunk) || opts.srv.eng.max_chunk < 1) {
         err = "invalid " + std::string(a);
