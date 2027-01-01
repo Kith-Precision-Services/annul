@@ -1245,6 +1245,116 @@ void test_dory2_mm_prefix_cache_traps_1_and_2() {
   std::printf("[PASS] test_dory2_mm_prefix_cache_traps_1_and_2\n");
 }
 
+void test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict() {
+  constexpr int32_t kSlots = 6;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 8;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto shared_pfx = make_seq(30000, 96);
+  const std::vector<int32_t> opts = {11, 22, 33};
+  const uint64_t scope_eph = 0x8000000000000001ull;
+  const uint64_t ns_eph = kps::serve::dory2::hash_scope_ns("ephemeral:1");
+  const uint64_t scope_live = 777ull;
+  const uint64_t ns_live = kps::serve::dory2::hash_scope_ns("default");
+
+  // 1) Pass 1 with proactive `hint_snapshot_at = 96` saves snapshot immediately on cold cache!
+  {
+    ReqT p1{};
+    p1.prompt_ids = concat(shared_pfx, make_seq(40000, 20));
+    p1.option_token_ids = opts;
+    p1.loops = 4;
+    p1.allow_prefix_reuse = true;
+    p1.scope_id = scope_eph;
+    p1.scope_ns = ns_eph;
+    p1.hint_snapshot_at = 96u;
+    auto r1 = batcher.submit_score(std::move(p1));
+    assert(r1.ok && !r1.prefix_hit && r1.pos == 116);
+    assert(batcher.stats().cached_snapshots == 1u);
+    assert(engine.snapshot_calls() == 1u);
+  }
+
+  // 2) Wave-A shared-prefix group immediately hits Pass 1's snapshot at 96 (0 anchor prefill!)
+  //    and records clone hits without falsely incrementing prefix_misses for worker slots!
+  {
+    const size_t toks_before = engine.total_prefill_tokens();
+    const size_t rewinds_before = engine.rewind_calls();
+    const uint64_t misses_before = batcher.stats().prefix_misses;
+    std::vector<ReqT> wave_a;
+    for (size_t i = 0u; i < 3u; ++i) {
+      ReqT r{};
+      r.prompt_ids = concat(shared_pfx, make_seq(50000 + static_cast<int32_t>(i * 30), 20));
+      r.option_token_ids = opts;
+      r.loops = 4;
+      r.allow_prefix_reuse = true;
+      r.scope_id = scope_eph;
+      r.scope_ns = ns_eph;
+      wave_a.push_back(std::move(r));
+    }
+    auto resps = batcher.submit_shared_prefix_group(std::move(wave_a));
+    assert(resps.size() == 3u);
+    for (const auto& r : resps) {
+      assert(r.ok && r.prefix_hit && r.matched_prefix_len == 96u);
+    }
+    // Only 3 tails * 20 tokens = 60 tokens prefilled (ZERO anchor prefix re-prefill!).
+    assert(engine.total_prefill_tokens() - toks_before == 60u);
+    assert(engine.rewind_calls() == rewinds_before + 1u);
+    assert(batcher.stats().prefix_misses == misses_before);
+    assert(batcher.stats().prefix_hits >= 3u);
+    assert(batcher.stats().prefix_tokens_saved >= 3u * 96u);
+  }
+
+  // 3) Plant a live persistent scope on another slot, then evict the ephemeral scope.
+  {
+    const auto live_pfx = make_seq(60000, 80);
+    std::vector<ReqT> live_g;
+    for (size_t i = 0u; i < 2u; ++i) {
+      ReqT r{};
+      r.prompt_ids = concat(live_pfx, make_seq(61000 + static_cast<int32_t>(i * 30), 20));
+      r.option_token_ids = opts;
+      r.loops = 4;
+      r.allow_prefix_reuse = true;
+      r.scope_id = scope_live;
+      r.scope_ns = ns_live;
+      live_g.push_back(std::move(r));
+    }
+    auto lg = batcher.submit_shared_prefix_group(std::move(live_g));
+    assert(lg.size() == 2u && lg[0].ok && lg[1].ok);
+    // Cold group call MUST have proactively saved a snapshot at l_shared == 80!
+    assert(batcher.stats().cached_snapshots >= 2u);
+
+    size_t wiped_count = 0u;
+    batcher.evict_scope(scope_eph, ns_eph, [&](int32_t) { ++wiped_count; });
+    assert(wiped_count >= 1u);
+    // Ephemeral snapshot gone; live snapshot remains intact!
+    assert(batcher.stats().cached_snapshots == 1u);
+
+    // Follow-up on live scope STILL HITS its 80-token snapshot!
+    ReqT live_next{};
+    live_next.prompt_ids = concat(live_pfx, make_seq(65000, 20));
+    live_next.option_token_ids = opts;
+    live_next.loops = 4;
+    live_next.allow_prefix_reuse = true;
+    live_next.scope_id = scope_live;
+    live_next.scope_ns = ns_live;
+    auto lr = batcher.submit_score(std::move(live_next));
+    assert(lr.ok && lr.prefix_hit && lr.matched_prefix_len == 80u);
+  }
+
+  batcher.stop();
+  std::printf("[PASS] test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1261,6 +1371,7 @@ int main() {
   test_single_score_privacy_wipe();
   test_shared_prefix_tail_floor_16();
   test_dory2_mm_prefix_cache_traps_1_and_2();
+  test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }

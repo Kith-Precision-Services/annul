@@ -685,6 +685,7 @@ struct Dory2MmServerConfig {
   uint64_t max_body_bytes{32ull << 20};
   std::vector<uint8_t> scope_hmac_key;
   bool require_authenticated_scope{false};
+  bool allow_unauthenticated_shared_cache{false};
   bool allow_synthetic_tokenizer{false};
   uint64_t rng_seed{0xD022026ull};
 
@@ -1212,17 +1213,32 @@ class Dory2MmServer {
     }
     out += ",\"substrates\":[\"default_temps\",\"score_trim\",\"triggers\",\"facts\","
            "\"journal_rules\",\"route_profile\",\"upper_loop\"]";
+    const bool shared_pfx_effective =
+        cfg_.prefix_cache_enabled &&
+        (!cfg_.scope_hmac_key.empty() ||
+         (!cfg_.require_authenticated_scope &&
+          (is_loopback_bind_host(cfg_.bind_host) || cfg_.allow_unauthenticated_shared_cache)));
+    out += ",\"shared_prefix_cache\":" + std::string(shared_pfx_effective ? "true" : "false");
+    const uint64_t mm_hits = mm_prefix_hits_.load(std::memory_order_relaxed);
+    const uint64_t mm_misses = mm_prefix_misses_.load(std::memory_order_relaxed);
+    const uint64_t mm_saved = mm_prefix_tokens_saved_.load(std::memory_order_relaxed);
+    const uint64_t mm_snaps = static_cast<uint64_t>(prefix_cache_.size());
     if (score_batcher_) {
       const auto st = score_batcher_->stats();
       out += ",\"rocket_batcher\":true"
-             ",\"prefix_hits\":" + std::to_string(st.prefix_hits) +
-             ",\"prefix_misses\":" + std::to_string(st.prefix_misses) +
-             ",\"prefix_tokens_saved\":" + std::to_string(st.prefix_tokens_saved) +
-             ",\"cached_snapshots\":" + std::to_string(st.cached_snapshots) +
+             ",\"prefix_hits\":" + std::to_string(st.prefix_hits + mm_hits) +
+             ",\"prefix_misses\":" + std::to_string(st.prefix_misses + mm_misses) +
+             ",\"prefix_tokens_saved\":" + std::to_string(st.prefix_tokens_saved + mm_saved) +
+             ",\"cached_snapshots\":" +
+             std::to_string(static_cast<uint64_t>(st.cached_snapshots) + mm_snaps) +
              ",\"batches_dispatched\":" + std::to_string(st.batches_dispatched) +
              ",\"avg_batch_size\":" + nano_mm::json_double(st.avg_batch_size);
     } else {
-      out += ",\"rocket_batcher\":false";
+      out += ",\"rocket_batcher\":false"
+             ",\"prefix_hits\":" + std::to_string(mm_hits) +
+             ",\"prefix_misses\":" + std::to_string(mm_misses) +
+             ",\"prefix_tokens_saved\":" + std::to_string(mm_saved) +
+             ",\"cached_snapshots\":" + std::to_string(mm_snaps);
     }
     out += ",\"self_spec\":" + std::string(cfg_.self_spec ? "true" : "false") +
            ",\"self_spec_draft_loops\":" + std::to_string(cfg_.self_spec_loops) +
@@ -2678,7 +2694,8 @@ class Dory2MmServer {
       return false;
     }
 
-    if (cfg_.scope_hmac_key.empty() && is_loopback_bind_host(cfg_.bind_host)) {
+    if (cfg_.scope_hmac_key.empty() &&
+        (is_loopback_bind_host(cfg_.bind_host) || cfg_.allow_unauthenticated_shared_cache)) {
       out_scope.authenticated = true;
       const auto digest = kps::keel::gemma4::sha256_bytes(std::span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(out_ns.data()), out_ns.size()));
@@ -3603,7 +3620,8 @@ class Dory2MmServer {
       uint32_t& out_cached_tokens,
       int& out_status,
       std::string& out_err,
-      const kps::keel::dory2::DoryHiddenCaptureOptions& hidden_capture = {}) {
+      const kps::keel::dory2::DoryHiddenCaptureOptions& hidden_capture = {},
+      uint32_t hint_hoist_len = 0u) {
     out_cached_tokens = 0u;
     out_slot = -1;
     out_lease.reset();
@@ -3619,6 +3637,7 @@ class Dory2MmServer {
     // 1. Choose slot (non-blocking) and optionally consult epoch-fenced prefix cache.
     int32_t slot = -1;
     uint32_t reuse_len = 0u;
+    uint32_t partial_lcp_len = 0u;
     uint64_t reuse_epoch = 0ull;
     std::string reuse_snap_id;
     bool exact_hit_ready = false;
@@ -3652,6 +3671,11 @@ class Dory2MmServer {
             out_status = 403;
             out_err = lcp_res.error;
             return false;
+          }
+          if (lcp_res.hit && !lcp_res.rewind_allowed &&
+              lcp_res.matched_len >= cfg_.prefix_cache_min_tokens &&
+              lcp_res.matched_len < static_cast<uint32_t>(seq.token_ids.size())) {
+            partial_lcp_len = lcp_res.matched_len;
           }
         }
 
@@ -3719,8 +3743,16 @@ class Dory2MmServer {
     out_slot = slot;
     out_lease.emplace(this, slot);
 
+    const bool track_mm_cache_stats =
+        allow_shared_cache && cfg_.prefix_cache_enabled && Engine::kSupportsCausalRewind &&
+        explicit_snapshot_id.empty() && !explicit_reset.has_value() && !explicit_slot.has_value();
+
     if (exact_hit_ready && explicit_snapshot_id.empty() && !explicit_reset.value_or(false)) {
       out_cached_tokens = reuse_len;
+      if (track_mm_cache_stats) {
+        mm_prefix_hits_.fetch_add(1u, std::memory_order_relaxed);
+        mm_prefix_tokens_saved_.fetch_add(out_cached_tokens, std::memory_order_relaxed);
+      }
       out_status = 200;
       return true;
     }
@@ -3914,16 +3946,34 @@ class Dory2MmServer {
       }
     }
 
-    // Optional pre-media prefix hoisting (saves a snapshot strictly before media_spans[0]).
+    // Optional prefix hoisting:
+    //  1) pre-media boundary (strictly before media_spans[0])
+    //  2) detected shared partial LCP boundary from an earlier request in the same scope
+    //  3) caller-supplied structural boundary (e.g. chat system-prompt turn boundary)
     uint32_t cursor = reuse_len;
-    const uint32_t hoist_len =
-        (Engine::kSupportsCausalRewind && allow_shared_cache && reuse_len == 0u &&
-         !seq.media_spans.empty())
-            ? kps::keel::dory2::Dory2MmPrefixCache::pre_media_hoist_length(
-                  static_cast<uint32_t>(seq.token_ids.size()), seq.media_spans)
-            : 0u;
+    const uint32_t min_hoist =
+        static_cast<uint32_t>(std::max<size_t>(16u, cfg_.prefix_cache_min_tokens));
+    const uint32_t seq_len_u32 = static_cast<uint32_t>(seq.token_ids.size());
+    uint32_t hoist_len = 0u;
+    if (Engine::kSupportsCausalRewind && allow_shared_cache && cfg_.prefix_cache_enabled &&
+        reuse_len == 0u) {
+      if (!seq.media_spans.empty()) {
+        hoist_len = kps::keel::dory2::Dory2MmPrefixCache::pre_media_hoist_length(
+            seq_len_u32, seq.media_spans);
+      }
+      if (hoist_len < min_hoist && partial_lcp_len >= min_hoist &&
+          partial_lcp_len < seq_len_u32 &&
+          !kps::keel::dory2::is_inside_media_span(partial_lcp_len, seq.media_spans)) {
+        hoist_len = partial_lcp_len;
+      }
+      if (hoist_len < min_hoist && hint_hoist_len >= min_hoist &&
+          hint_hoist_len < seq_len_u32 &&
+          !kps::keel::dory2::is_inside_media_span(hint_hoist_len, seq.media_spans)) {
+        hoist_len = hint_hoist_len;
+      }
+    }
 
-    if (hoist_len >= 16u && hoist_len < static_cast<uint32_t>(seq.token_ids.size())) {
+    if (hoist_len >= min_hoist && hoist_len < seq_len_u32) {
       if (!run_chunked_prefill_locked(
               slot, seq, items, 0u, hoist_len, 0u, loops, {}, false, false, false,
               transport_cancelled, nullptr, nullptr, out_status, out_err)) {
@@ -3936,9 +3986,13 @@ class Dory2MmServer {
       int32_t spos = 0;
       if (engine_.snapshot_slot(slot, hoist_snap, spos, out_err)) {
         record_auto_snapshot_locked(slot, hoist_snap, spos);
+        std::vector<kps::keel::dory2::MediaSpanRecord> hoist_spans;
+        for (const auto& sp : seq.media_spans) {
+          if (sp.span_start + sp.span_len <= hoist_len) hoist_spans.push_back(sp);
+        }
         const auto hoist_key = make_cache_key(
             scope_ns, loops,
-            std::span<const uint32_t>(seq.token_ids.data(), hoist_len), {});
+            std::span<const uint32_t>(seq.token_ids.data(), hoist_len), hoist_spans);
         std::string perr;
         (void)prefix_cache_.publish_sealed(scope, hoist_key, static_cast<uint32_t>(slot),
                                            hoist_snap, perr);
@@ -4032,6 +4086,14 @@ class Dory2MmServer {
       });
     } else {
       body_ok = run_body(nullptr);
+    }
+    if (body_ok && track_mm_cache_stats) {
+      if (out_cached_tokens > 0u) {
+        mm_prefix_hits_.fetch_add(1u, std::memory_order_relaxed);
+        mm_prefix_tokens_saved_.fetch_add(out_cached_tokens, std::memory_order_relaxed);
+      } else {
+        mm_prefix_misses_.fetch_add(1u, std::memory_order_relaxed);
+      }
     }
     return body_ok;
   }
@@ -5440,6 +5502,21 @@ class Dory2MmServer {
       max_tokens = std::max<int32_t>(1, cfg_.eng.max_ctx - prompt_toks);
     }
 
+    // For chat completions with a system/prefix turn, hint the boundary right before the
+    // second `<|im_start|>` turn so the very next chat call with the same system prompt hits!
+    uint32_t chat_hint_hoist = 0u;
+    if (is_chat && allow_shared_cache && cfg_.prefix_cache_enabled &&
+        seq.token_ids.size() > 32u) {
+      for (size_t ti = 1u; ti + 1u < seq.token_ids.size(); ++ti) {
+        if (seq.token_ids[ti] == kps::keel::dory2::kDory2ImStartTokenId) {
+          if (ti >= std::max<size_t>(16u, cfg_.prefix_cache_min_tokens)) {
+            chat_hint_hoist = static_cast<uint32_t>(ti);
+          }
+          break;
+        }
+      }
+    }
+
     int32_t slot = -1;
     std::optional<SlotLease> lease;
     std::vector<float> logits;
@@ -5452,7 +5529,7 @@ class Dory2MmServer {
             snap_id, save_snap_id, seq, items, loops, option_token_ids,
             compute_z3_full, /*want_logits=*/true, /*want_tel=*/true,
             http_req.transport_cancelled, slot, lease, logits, tel,
-            cached_tokens, exec_st, exec_err)) {
+            cached_tokens, exec_st, exec_err, {}, chat_hint_hoist)) {
       if (exec_st == 503) return busy_result();
       return error_result(exec_st, exec_err,
                           exec_st == 499 ? "request_cancelled" : "engine_error");
@@ -5846,6 +5923,7 @@ class Dory2MmServer {
     TrackedPrompt full;
     TrackedPrompt before_state;
     TrackedPrompt through_state;
+    TrackedPrompt before_options;
     bool has_state{false};
   };
 
@@ -5890,6 +5968,9 @@ class Dory2MmServer {
           parts.through_state = tp;
         }
         tp.tmpl(",\"question\":").content(nano_mm::json_quote(q)).tmpl(",\"options\":[");
+        if (track_state_span) {
+          parts.before_options = tp;
+        }
         for (size_t i = 0u; i < turn_opts.size(); ++i) {
           if (i > 0u) tp.tmpl(",");
           const char lbl[2] = {static_cast<char>('A' + i), '\0'};
@@ -5932,6 +6013,7 @@ class Dory2MmServer {
       tp.content(ask).tmpl("\n");
     }
     tp.tmpl("Respond with ONLY the single option letter:\n");
+    parts.before_options = tp;
     for (size_t i = 0; i < options.size(); ++i) {
       const char letter[4] = {static_cast<char>('A' + i), '.', ' ', '\0'};
       tp.tmpl(letter).content(options[i].first);
@@ -6206,7 +6288,8 @@ class Dory2MmServer {
       DecisionPromptFormat prompt_format = DecisionPromptFormat::DoryJson,
       std::span<const nano_mm::FewShotExample> shots = {},
       bool compute_z3_full = false,
-      const std::vector<std::pair<std::string, std::string>>* shot_options = nullptr) {
+      const std::vector<std::pair<std::string, std::string>>* shot_options = nullptr,
+      bool hint_reuse_prefix = false) {
     out = {};
     if (options.empty() || options.size() > 26u) {
       out_status = 400;
@@ -6272,10 +6355,23 @@ class Dory2MmServer {
       sreq.capture_l37_mean = hcap.capture_l37_mean;
       sreq.l37_pool_start = hcap.l37_pool_start;
       sreq.l37_pool_end = hcap.l37_pool_end;
-      const bool eff_reuse = allow_shared_cache && !hcap.capture_l37_mean;
+      const bool allow_intra_cache = keeps_cache && cfg_.prefix_cache_enabled;
+      const bool eff_reuse = (allow_shared_cache || allow_intra_cache) && !hcap.capture_l37_mean;
       sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
+      if (eff_reuse && hint_reuse_prefix && !parts.before_options.text.empty() &&
+          sreq.prompt_ids.size() >= std::max<size_t>(48u, cfg_.prefix_cache_min_tokens + 16u)) {
+        const auto pfx_ids = tokenize_tracked_prompt(parts.before_options);
+        size_t lcp = 0u;
+        while (lcp < pfx_ids.size() && lcp < seq.token_ids.size() &&
+               pfx_ids[lcp] == seq.token_ids[lcp]) {
+          ++lcp;
+        }
+        if (lcp >= cfg_.prefix_cache_min_tokens) {
+          sreq.hint_snapshot_at = lcp;
+        }
+      }
       auto sresp = score_batcher_->submit_score(std::move(sreq));
       if (!sresp.ok) {
         if (sresp.slot >= 0) invalidate_mm_slot_after_batch_use(sresp.slot, 0);
@@ -6379,6 +6475,7 @@ class Dory2MmServer {
     bool compute_z3_full = false;
     DecisionPromptFormat prompt_format = DecisionPromptFormat::DoryJson;
     std::vector<nano_mm::FewShotExample> shots;
+    std::vector<std::pair<std::string, std::string>> shot_options;
   };
 
   // Evaluates a group of pure-text decision items sharing a common state prefix in ONE
@@ -6422,7 +6519,7 @@ class Dory2MmServer {
       }
       const auto parts = build_dory2_decision_prompt_parts(
           gi.state, gi.ask, gi.options, media.prompt_markers, gi.prompt_format, gi.shots,
-          gi.sandwich_ask, nullptr);
+          gi.sandwich_ask, gi.shot_options.empty() ? nullptr : &gi.shot_options);
       kps::keel::dory2::MultimodalSequence seq;
       std::vector<kps::keel::dory2::MediaInsertionItem> media_items;
       if (!encode_and_build_sequence(
@@ -6445,7 +6542,8 @@ class Dory2MmServer {
       sreq.compute_z3_full = gi.compute_z3_full;
       sreq.return_hidden = gi.capture_last_hidden;
       sreq.capture_l37_mean = false;
-      sreq.allow_prefix_reuse = allow_shared_cache;
+      const bool eff_reuse = allow_shared_cache || (keeps_cache && cfg_.prefix_cache_enabled);
+      sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
       sreqs.push_back(std::move(sreq));
@@ -6457,10 +6555,11 @@ class Dory2MmServer {
       return false;
     }
 
+    const bool eff_reuse = allow_shared_cache || (keeps_cache && cfg_.prefix_cache_enabled);
     auto resps = score_batcher_->submit_shared_prefix_group(std::move(sreqs));
     for (const auto& r : resps) {
       if (r.slot >= 0) {
-        invalidate_mm_slot_after_batch_use(r.slot, (allow_shared_cache && r.ok) ? r.pos : 0);
+        invalidate_mm_slot_after_batch_use(r.slot, (eff_reuse && r.ok) ? r.pos : 0);
       }
     }
     if (resps.size() != n) {
@@ -6535,43 +6634,27 @@ class Dory2MmServer {
     }
     const size_t n = wave_options.size();
     out_wave.resize(n);
-    const bool prefer_hot_slot_snapshot_reuse =
-        allow_shared_cache &&
-        ((!shots.empty() && shot_options != nullptr) ||
-         (shots.empty() && state.size() >= 1024u));
-    if (score_batcher_ && media.payloads.empty() && n > 1u && !prefer_hot_slot_snapshot_reuse) {
-      struct ItemRes {
-        bool ok{false};
-        int status{200};
-        std::string err;
-        ChoiceRawOut out;
-      };
-      std::vector<std::future<ItemRes>> futs;
-      futs.reserve(n);
+    if (score_batcher_ && media.payloads.empty() && n > 1u) {
+      std::vector<SharedChoiceItem> group_items;
+      group_items.reserve(n);
       for (size_t i = 0u; i < n; ++i) {
-        futs.push_back(std::async(std::launch::async, [&, i]() {
-          ItemRes ir;
-          ir.ok = eval_dory2_choice_once(
-              scope, scope_ns, allow_shared_cache, keeps_cache, state, ask, wave_options[i],
-              media, loops, sandwich_ask, /*capture_last_hidden=*/false,
-              /*capture_l37_mean=*/false, transport_cancelled, ir.out, ir.status, ir.err,
-              prompt_format, shots, /*compute_z3_full=*/false, shot_options);
-          return ir;
-        }));
-      }
-      bool all_ok = true;
-      for (size_t i = 0u; i < n; ++i) {
-        auto ir = futs[i].get();
-        if (!ir.ok && all_ok) {
-          all_ok = false;
-          out_status = ir.status;
-          out_err = std::move(ir.err);
+        SharedChoiceItem item{};
+        item.state = std::string(state);
+        item.ask = std::string(ask);
+        item.options = wave_options[i];
+        item.sandwich_ask = sandwich_ask;
+        item.capture_last_hidden = false;
+        item.compute_z3_full = false;
+        item.prompt_format = prompt_format;
+        item.shots.assign(shots.begin(), shots.end());
+        if (shot_options && !shot_options->empty()) {
+          item.shot_options = *shot_options;
         }
-        out_wave[i] = std::move(ir.out);
+        group_items.push_back(std::move(item));
       }
-      if (!all_ok) return false;
-      out_status = 200;
-      return true;
+      return eval_dory2_choice_group_shared_prefix(
+          scope, scope_ns, allow_shared_cache, keeps_cache, group_items, media, loops,
+          transport_cancelled, out_wave, out_status, out_err);
     }
     for (size_t i = 0u; i < n; ++i) {
       if (!eval_dory2_choice_once(
@@ -6865,6 +6948,28 @@ class Dory2MmServer {
       return error_result(400, kerr, "invalid_request_error");
     }
     allow_shared_cache = allow_shared_cache && keeps;
+
+    // Ephemeral unauthenticated scopes still enjoy full intra-request prefix caching
+    // (Pass 1 -> Wave-A -> Wave-B) under their unique isolated `(scope_id, scope_ns)`,
+    // then immediately wipe GPU/Elastic KV pages and snapshots upon request exit so
+    // zero cross-caller data ever survives and `max_snapshots` is never clogged.
+    struct EphemeralScopeCleanup {
+      Dory2MmServer* self = nullptr;
+      uint64_t scope_id = 0;
+      uint64_t scope_ns_hash = 0;
+      bool active = false;
+      ~EphemeralScopeCleanup() {
+        if (active && self && self->score_batcher_) {
+          self->score_batcher_->evict_scope(
+              scope_id, scope_ns_hash, [self = this->self](int32_t slot) {
+                self->invalidate_mm_slot_after_batch_use(slot, 0);
+              });
+        }
+      }
+    };
+    EphemeralScopeCleanup eph_cleanup{
+        this, scope.scope_id, kps::serve::dory2::hash_scope_ns(scope_ns),
+        (!allow_shared_cache && keeps && cfg_.prefix_cache_enabled)};
 
     int32_t loops = cfg_.eng.default_loops;
     int lp_st = 200;
@@ -7458,9 +7563,10 @@ class Dory2MmServer {
         }
         const double t_seat = std::max(default_temps_.for_organ("choice"), 1e-3);
         const double t_cal = std::max(t_call.value_or(t_seat), 1e-3);
-        // Default `t_eff = t_cal` preserves 100% bit-exact v2.8.3 multi-shot & non-cascade calibration;
-        // decouple `t_eff = 1.0` with post-hoc `t_cal` strictly on 0/1-shot K=5 & complement cascades.
-        double t_eff = t_cal;
+        // Decouple internal tournament scoring (`t_eff = 1.0`) from post-hoc temperature
+        // calibration (`t_cal`) globally across ALL shot regimes so seat `default_temps.choice`
+        // never flips tournament gates or argmax choices.
+        const double t_eff = 1.0;
         const char* t_by = t_call ? "caller" : "seat";
 
         // Full house route_profile attribute marginalization (5 attribute groups -> model probs).
@@ -7683,7 +7789,9 @@ class Dory2MmServer {
                                                /*capture_last_hidden=*/legacy_route,
                                                /*capture_l37_mean=*/false, http_req.transport_cancelled,
                                                c_out, c_st, c_err, req_prompt_format, fs_shots,
-                                               want_z3)) {
+                                               want_z3, /*shot_options=*/nullptr,
+                                               /*hint_reuse_prefix=*/tourney_active ||
+                                                   req_w2.choice_rev_margin > 0.0)) {
               if (c_st == 503) return busy_result();
               return error_result(c_st, c_err,
                                   c_st == 499 ? "request_cancelled" : "engine_error");
@@ -7719,11 +7827,7 @@ class Dory2MmServer {
             tcfg.duel_fusion_beta = req_w2.contender_duel_beta;
             tcfg.is_complement_cascade =
                 dory2_tourney::has_cross_option_complement_dependency(eff_ask, pairs);
-            // Palomar v2.9.3 Strict Multi-Shot Firewall:
-            // - When `fs_shots.size() >= 2u`, lock 100% bit-exact v2.8.3 tournament & `t_eff = t_cal`
-            //   behavior across all tracks (recovering full 90/80+ multi-shot fidelity).
-            // - When `fs_shots.size() <= 1u` on K=5 or complement cascades, run `t_eff = 1.0` internal
-            //   Williams-Pentagram C_5 + cascade duel voting followed by argmax-invariant post-hoc `t_cal`.
+            // Palomar v2.9.3 Strict Multi-Shot Firewall (with global `t_eff = 1.0` + post-hoc `t_cal`):
             if (fs_shots.size() >= 2u) {
               tcfg.bare_fastpath_max_u = 0.0;
               tcfg.prior_debias_min_u = 0.0;
@@ -7735,8 +7839,6 @@ class Dory2MmServer {
               tcfg.cascade_top3_gap_margin = tcfg.top3_gap_margin;
               tcfg.cascade_post_cyclic_duel_nll = tcfg.post_cyclic_duel_nll;
               tcfg.cascade_duel_beta = tcfg.duel_fusion_beta;
-            } else if (tcfg.is_complement_cascade || keys.size() == 5u) {
-              t_eff = 1.0;
             }
 
             // Rank 1: Universal cached `[N/A]` null-state prior debias (applies to BOTH
@@ -8636,6 +8738,9 @@ class Dory2MmServer {
   std::atomic<uint64_t> self_spec_accepted_tokens_{0u};
   std::atomic<uint64_t> self_spec_rounds_{0u};
   std::atomic<uint64_t> self_spec_sam_hits_{0u};
+  std::atomic<uint64_t> mm_prefix_hits_{0u};
+  std::atomic<uint64_t> mm_prefix_misses_{0u};
+  std::atomic<uint64_t> mm_prefix_tokens_saved_{0u};
 
   Engine engine_;
   kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client_{};

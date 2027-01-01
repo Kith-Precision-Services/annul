@@ -171,6 +171,7 @@ class Dory2ScoreBatcher {
     size_t l37_pool_end = 0u;
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
+    size_t hint_snapshot_at = 0;
     bool has_multimodal_scatter = false;
     std::vector<Dory2MediaSpanDigest> media_spans{};
     std::string tenant_scope{};
@@ -277,6 +278,22 @@ class Dory2ScoreBatcher {
     cv_.notify_one();
     fut.get();
     return true;
+  }
+
+  // Wipes all cached slots, snapshots, and recent prompt history belonging to an
+  // ephemeral scope (e.g., on unauthenticated /v1/decide request exit) so GPU/Elastic
+  // KV pages are immediately released and zero cross-caller data survives.
+  void evict_scope(
+      uint64_t scope_id,
+      uint64_t scope_ns,
+      std::function<void(int32_t)> on_slot_wiped = {}) {
+    (void)run_exclusive([&](EngineT& eng, Dory2SlotPrefixCache& pc) {
+      pc.evict_scope(scope_id, scope_ns, [&](int32_t slot) {
+        std::string rerr;
+        (void)eng.reset_slot(slot, rerr);
+        if (on_slot_wiped) on_slot_wiped(slot);
+      });
+    });
   }
 
   [[nodiscard]] SchedulerStats stats() const {
@@ -437,7 +454,8 @@ class Dory2ScoreBatcher {
           std::span<const Dory2MediaSpanDigest>(t->req.media_spans),
           t->req.tenant_scope,
           t->req.scope_id,
-          t->req.scope_ns});
+          t->req.scope_ns,
+          t->req.hint_snapshot_at});
     }
 
     auto plans = prefix_cache_.plan_batch(plan_inputs, kHasSnaps);
@@ -825,6 +843,57 @@ class Dory2ScoreBatcher {
       }
 
       // Step 2: Prefill the shared prefix [anchor_offset .. l_shared) ONCE into anchor_slot.
+      // If the planner spotted an earlier cross-request shared boundary `mid_snap_at < l_shared`,
+      // capture that snapshot first so future requests with a different state still hit it, then
+      // finish prefilling to `l_shared` and capture a snapshot at `l_shared` for subsequent waves.
+      bool mid_snap_done = false;
+      if constexpr (kHasSnaps) {
+        if (allow_reuse && anchor_plan.should_save_snapshot &&
+            anchor_plan.save_snapshot_at > anchor_offset &&
+            anchor_plan.save_snapshot_at < l_shared) {
+          const size_t mid_at = anchor_plan.save_snapshot_at;
+          BatchPromptItemT mid_item{};
+          mid_item.slot = anchor_slot;
+          mid_item.tokens = shared_prefix.subspan(anchor_offset, mid_at - anchor_offset);
+          mid_item.option_token_ids = {};
+          mid_item.compute_z3_full = false;
+          if constexpr (requires { mid_item.return_hidden = false; }) {
+            mid_item.return_hidden = false;
+          }
+          std::vector<TelemetryT> dummy_tel;
+          std::string perr;
+          if (!engine_.score_batch_prompts(
+                  std::span<const BatchPromptItemT>(&mid_item, 1u), group_loops, dummy_tel, perr)) {
+            prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
+            std::string rerr;
+            (void)engine_.reset_slot(anchor_slot, rerr);
+            prefix_cache_.on_slot_reset(anchor_slot);
+            prefix_cache_.release_slot(anchor_slot);
+            fail_range(0u, perr.empty() ? "shared-prefix anchor prefill failed" : perr, anchor_slot);
+            return;
+          }
+          int32_t spos = 0;
+          std::string serr;
+          if (engine_.snapshot_slot(anchor_slot, anchor_plan.save_snapshot_id, spos, serr) &&
+              static_cast<size_t>(spos) == mid_at) {
+            prefix_cache_.on_snapshot_saved(
+                anchor_slot,
+                anchor_plan.save_snapshot_id,
+                mid_at,
+                shared_prefix.subspan(0u, mid_at),
+                group_loops,
+                {},
+                group_tenant_scope,
+                group_scope_id,
+                group_scope_ns);
+          } else {
+            prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
+          }
+          anchor_offset = mid_at;
+          mid_snap_done = true;
+        }
+      }
+
       if (anchor_offset < l_shared) {
         BatchPromptItemT pfx_item{};
         pfx_item.slot = anchor_slot;
@@ -838,7 +907,7 @@ class Dory2ScoreBatcher {
         std::string perr;
         if (!engine_.score_batch_prompts(
                 std::span<const BatchPromptItemT>(&pfx_item, 1u), group_loops, dummy_tel, perr)) {
-          if (anchor_plan.should_save_snapshot) {
+          if (anchor_plan.should_save_snapshot && !mid_snap_done) {
             prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
           }
           std::string rerr;
@@ -850,18 +919,27 @@ class Dory2ScoreBatcher {
         }
       }
 
-      // Optionally capture auto-snapshot at l_shared before committing anchor_slot.
-      if (anchor_plan.should_save_snapshot) {
-        bool saved = false;
-        if constexpr (kHasSnaps) {
-          if (allow_reuse && anchor_plan.save_snapshot_at == l_shared) {
+      // Always capture an auto-snapshot at `l_shared` when reuse is enabled and no snapshot
+      // already exists at `l_shared` on `anchor_slot` (so Wave-B / follow-up calls hit in <1 ms!).
+      if constexpr (kHasSnaps) {
+        std::string snap_id_at_l;
+        if (anchor_plan.should_save_snapshot && !mid_snap_done) {
+          snap_id_at_l = anchor_plan.save_snapshot_id;
+        } else if (allow_reuse &&
+                   !prefix_cache_.has_snapshot_at(
+                       anchor_slot, l_shared, group_loops, group_scope_id, group_scope_ns)) {
+          snap_id_at_l = prefix_cache_.reserve_snapshot_for_slot(anchor_slot, false);
+        }
+        if (!snap_id_at_l.empty()) {
+          bool saved = false;
+          if (allow_reuse) {
             int32_t spos = 0;
             std::string serr;
-            if (engine_.snapshot_slot(anchor_slot, anchor_plan.save_snapshot_id, spos, serr) &&
+            if (engine_.snapshot_slot(anchor_slot, snap_id_at_l, spos, serr) &&
                 static_cast<size_t>(spos) == l_shared) {
               prefix_cache_.on_snapshot_saved(
                   anchor_slot,
-                  anchor_plan.save_snapshot_id,
+                  snap_id_at_l,
                   l_shared,
                   shared_prefix,
                   group_loops,
@@ -872,10 +950,12 @@ class Dory2ScoreBatcher {
               saved = true;
             }
           }
+          if (!saved) {
+            prefix_cache_.on_snapshot_aborted(snap_id_at_l);
+          }
         }
-        if (!saved) {
-          prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
-        }
+      } else if (anchor_plan.should_save_snapshot) {
+        prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
       }
       if (allow_reuse) {
         prefix_cache_.on_slot_committed(
@@ -883,16 +963,16 @@ class Dory2ScoreBatcher {
             group_tenant_scope, group_scope_id, group_scope_ns);
       }
 
-      // Step 3: Acquire up to min(Q - 1, num_slots - 1) idle worker slots (respecting pinned slots).
+      // Step 3: Acquire up to min(Q - 1, num_slots - 1) idle worker slots (respecting pinned slots)
+      // without falsely incrementing prefix_misses_.
       const size_t want_workers =
           std::min<size_t>(q_count - 1u, static_cast<size_t>(cfg_.num_slots - 1));
       std::vector<int32_t> worker_slots;
       worker_slots.reserve(want_workers);
       for (size_t w = 0u; w < want_workers; ++w) {
-        auto wplan = prefix_cache_.acquire_for_prompt(
-            std::span<const int32_t>{}, /*allow_prefix_reuse=*/false, /*supports_snapshots=*/false);
-        if (!wplan.acquired) break;
-        worker_slots.push_back(wplan.slot);
+        const int32_t wslot = prefix_cache_.acquire_idle_slot();
+        if (wslot < 0) break;
+        worker_slots.push_back(wslot);
       }
 
       // If all other slots are pinned so only anchor_slot is unpinned, run tail 0 on
@@ -996,6 +1076,7 @@ class Dory2ScoreBatcher {
               break;
             }
             worker_touched[wk] = true;
+            prefix_cache_.note_clone_prefix_hit(l_shared);
             p_hit = true;
             m_len = l_shared;
           }

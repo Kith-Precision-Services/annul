@@ -82,6 +82,7 @@ struct PromptPlanInput {
   std::string_view tenant_scope{};
   uint64_t scope_id = 0;
   uint64_t scope_ns = 0;
+  size_t hint_snapshot_at = 0;
 };
 
 struct SlotAcquirePlan {
@@ -212,6 +213,90 @@ class Dory2SlotPrefixCache {
       bool supports_snapshots) {
     std::lock_guard<std::mutex> lk(mu_);
     return plan_batch_locked(items, supports_snapshots);
+  }
+
+  // Acquires an idle, non-pinned LRU slot directly (for worker slots in shared-prefix
+  // clone waves) without falsely recording a prefix cache miss.
+  [[nodiscard]] int32_t acquire_idle_slot() {
+    std::lock_guard<std::mutex> lk(mu_);
+    const int32_t s = find_lru_idle_slot_locked();
+    if (s < 0) return -1;
+    auto& sl = slots_[static_cast<size_t>(s)];
+    sl.busy = true;
+    sl.last_used_tick = ++tick_;
+    return s;
+  }
+
+  void note_clone_prefix_hit(size_t matched_len) {
+    if (matched_len == 0u) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    ++prefix_hits_;
+    prefix_tokens_saved_ += matched_len;
+  }
+
+  [[nodiscard]] bool has_snapshot_at(
+      int32_t slot,
+      size_t pos,
+      int32_t loops,
+      uint64_t scope_id,
+      uint64_t scope_ns) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return has_snapshot_at_locked(slot, pos, loops, scope_id, scope_ns);
+  }
+
+  [[nodiscard]] std::string reserve_snapshot_for_slot(
+      int32_t slot, bool target_will_reset = false) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!cfg_.enabled || !valid_slot_locked(slot) || snap_pool_.empty()) return {};
+    const size_t idx = reserve_snapshot_entry_locked(slot, target_will_reset);
+    return (idx < snap_pool_.size()) ? snap_pool_[idx].id : std::string{};
+  }
+
+  // Purges all idle slots, snapshots, and recent prompt history belonging to
+  // `(scope_id, scope_ns)` (e.g., ephemeral unauthenticated scope on request exit)
+  // and invokes `on_reset_slot(slot)` outside the cache mutex so GPU/Elastic KV
+  // resources are immediately reclaimed.
+  void evict_scope(
+      uint64_t scope_id,
+      uint64_t scope_ns,
+      const std::function<void(int32_t)>& on_reset_slot) {
+    std::vector<int32_t> slots_to_reset;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (size_t s = 0; s < slots_.size(); ++s) {
+        auto& sl = slots_[s];
+        if (!sl.busy && !sl.tokens.empty() &&
+            sl.scope_id == scope_id && sl.scope_ns == scope_ns) {
+          sl.tokens.clear();
+          sl.media_spans.clear();
+          sl.loops = 0;
+          sl.tenant_scope.clear();
+          sl.scope_id = 0;
+          sl.scope_ns = 0;
+          clear_slot_snapshots_locked(static_cast<int32_t>(s), /*clear_reserved=*/false);
+          slots_to_reset.push_back(static_cast<int32_t>(s));
+        }
+      }
+      for (auto& e : snap_pool_) {
+        if (e.in_use && !e.reserved && e.scope_id == scope_id && e.scope_ns == scope_ns) {
+          e.in_use = false;
+          e.slot = -1;
+          e.pos = 0;
+          e.loops = 0;
+          e.tenant_scope.clear();
+          e.media_spans.clear();
+          e.scope_id = 0;
+          e.scope_ns = 0;
+          e.last_used_tick = 0;
+        }
+      }
+      std::erase_if(recent_prompts_, [scope_id, scope_ns](const RecentPromptEntry& rec) {
+        return rec.scope_id == scope_id && rec.scope_ns == scope_ns;
+      });
+    }
+    if (on_reset_slot) {
+      for (int32_t s : slots_to_reset) on_reset_slot(s);
+    }
   }
 
   void on_slot_reset(int32_t slot) {
@@ -440,6 +525,21 @@ class Dory2SlotPrefixCache {
 
   [[nodiscard]] bool valid_slot_locked(int32_t slot) const noexcept {
     return slot >= 0 && static_cast<size_t>(slot) < slots_.size();
+  }
+
+  [[nodiscard]] bool has_snapshot_at_locked(
+      int32_t slot,
+      size_t pos,
+      int32_t loops,
+      uint64_t scope_id,
+      uint64_t scope_ns) const noexcept {
+    for (const auto& e : snap_pool_) {
+      if (e.in_use && !e.reserved && e.slot == slot && e.pos == pos &&
+          e.loops == loops && e.scope_id == scope_id && e.scope_ns == scope_ns) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void clear_slot_snapshots_locked(int32_t slot, bool clear_reserved) noexcept {
@@ -763,8 +863,26 @@ class Dory2SlotPrefixCache {
       for (size_t i = 0; i < n; ++i) {
         auto& p = plans[i];
         if (!p.acquired || !item_is_cacheable(items[i])) continue;
-        const size_t shared_l = find_shared_prefix_boundary_locked(items[i], items, i);
+        size_t shared_l = find_shared_prefix_boundary_locked(items[i], items, i);
+        if ((shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) &&
+            items[i].hint_snapshot_at >= cfg_.min_prefix_tokens &&
+            items[i].prompt_ids.size() >= 2u) {
+          const size_t max_tail_safe =
+              (items[i].prompt_ids.size() >= 48u) ? (items[i].prompt_ids.size() - 16u)
+                                                  : (items[i].prompt_ids.size() - 1u);
+          const size_t hinted = clamp_outside_media_spans(
+              std::min(items[i].hint_snapshot_at, max_tail_safe), items[i].media_spans);
+          if (hinted >= cfg_.min_prefix_tokens && hinted > p.matched_prefix_len &&
+              hinted > shared_l) {
+            shared_l = hinted;
+          }
+        }
         if (shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) continue;
+        if (!p.needs_reset &&
+            has_snapshot_at_locked(p.slot, shared_l, items[i].loops,
+                                   items[i].scope_id, items[i].scope_ns)) {
+          continue;
+        }
 
         const size_t snap_idx = reserve_snapshot_entry_locked(p.slot, p.needs_reset);
         if (snap_idx < snap_pool_.size()) {

@@ -267,6 +267,9 @@ void print_usage(const char* argv0) {
       << "  --batch-wait-us <N>             Rocket score batch coalesce window in us (default: 1000)\n"
       << "  --prefix-cache-min-tokens <N>   Min shared prefix length for reuse (default: 16)\n"
       << "  --prefix-cache-max-snapshots <N> Max GPU-resident prefix snapshots (default: 8)\n"
+      << "  --shared-prefix-cache           Allow cross-request prefix caching on non-loopback hosts without HMAC\n"
+      << "  --allow-unauthenticated-prefix-cache\n"
+      << "                                  Alias for --shared-prefix-cache\n"
       << "  --no-prefix-cache               Disable automatic GPU prefix cache reuse\n"
       << "  --self-spec                     Enable lossless SAM + ELR self-speculative decoding\n"
       << "  --no-self-spec                  Disable self-speculative decoding (default)\n"
@@ -642,6 +645,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.prefix_cache_min_tokens = static_cast<size_t>(v);
+    } else if (a == "--shared-prefix-cache" || a == "--allow-unauthenticated-prefix-cache") {
+      opts.srv.allow_unauthenticated_shared_cache = true;
     } else if (a == "--no-prefix-cache") {
       opts.srv.prefix_cache_enabled = false;
     } else if (a == "--self-spec") {

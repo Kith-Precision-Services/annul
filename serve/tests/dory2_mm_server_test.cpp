@@ -1998,11 +1998,200 @@ void test_self_speculative_decode_bit_identical_and_telemetry() {
   std::fflush(stdout);
 }
 
+void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
+  std::string err;
+
+  // Ultra-compact prompts (>= 20 byte-tokens on synthetic vocab, <2s on CPU F32 engine).
+  const std::string long_sys = "Classify ops by rubric.";
+  const std::string long_state_1 = "Gateway 504 latency spike.";
+  const std::string long_state_2 = "Staging job 9m slower ok.";
+  const std::string fewshot_ask =
+      "Pick.\n\n"
+      "Solved examples of this decision (the inputs below are not the input to decide):\n\n"
+      "Example 1.\nInput: DB down.\nAnswer: a\n\n"
+      "Example 2.\nInput: OK log.\nAnswer: b";
+
+  auto make_decide_body = [&](const std::string& state, bool cache_prompt) {
+    return "{\"state\":" + kps::serve::nano_mm::json_quote(state) +
+           ",\"cache_prompt\":" + (cache_prompt ? "true" : "false") +
+           ",\"questions\":{\"triage\":{\"type\":\"choice\",\"ask\":" +
+           kps::serve::nano_mm::json_quote(fewshot_ask) +
+           ",\"criteria\":{\"a\":\"Bad\",\"b\":\"Ok\"}}}}";
+  };
+
+  // (a) --host 0.0.0.0 WITHOUT --shared-prefix-cache:
+  //     - Intra-request /v1/decide Wave-A/Wave-B MUST get prefix_hits > 0 & cached_tokens > 0!
+  //     - After request exit, ephemeral scope is wiped (cached_snapshots == 0).
+  //     - Separate unauthenticated /v1/dory/score and /v1/chat/completions MUST have 0 cross-caller hits!
+  {
+    auto cfg = default_test_cfg();
+    cfg.bind_host = "0.0.0.0";
+    cfg.allow_unauthenticated_shared_cache = false;
+    cfg.eng.num_slots = 4;
+    cfg.eng.max_ctx = 1024;
+    cfg.eng.default_loops = 1;
+    cfg.contender_tournament = true;
+    cfg.wide_fanout_cyclic = true;
+    cfg.contender_u_gate = 0.0;  // Force Wave-A/Wave-B escalation inside /v1/decide!
+    TestServerFixture fx(cfg);
+
+    const auto rh0 = http_get(fx.port, "/health");
+    assert(rh0.status == 200);
+    JsonValue jh0;
+    assert(parse_json(rh0.body, jh0, err));
+    assert(jh0.get_bool("shared_prefix_cache") == false);
+
+    // Multi-pass /v1/decide on 0.0.0.0 without --shared-prefix-cache -> intra-request reuse!
+    const auto rd1 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, true));
+    assert(rd1.status == 200);
+    JsonValue jd1;
+    assert(parse_json(rd1.body, jd1, err));
+    assert(jd1.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
+
+    // Parity against cache_prompt:false
+    const auto rd1_nc = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, false));
+    assert(rd1_nc.status == 200);
+    JsonValue jd1_nc;
+    assert(parse_json(rd1_nc.body, jd1_nc, err));
+    assert(jd1.get("answers")->get("triage")->get_str("choice") ==
+           jd1_nc.get("answers")->get("triage")->get_str("choice"));
+
+    const auto rh1 = http_get(fx.port, "/health");
+    assert(rh1.status == 200);
+    JsonValue jh1;
+    assert(parse_json(rh1.body, jh1, err));
+    assert(jh1.get_i64("prefix_hits").value_or(0) > 0);
+    assert(jh1.get_i64("prefix_tokens_saved").value_or(0) > 0);
+    // Ephemeral scope cleanup wiped snapshots on request exit!
+    assert(jh1.get_i64("cached_snapshots").value_or(-1) == 0);
+
+    // Cross-request isolation check: two separate unauthenticated /v1/dory/score calls with
+    // identical prefix MUST get cached_tokens == 0 on call #2!
+    const std::string score_body_1 =
+        "{\"prompt\":" + kps::serve::nano_mm::json_quote(long_sys + " Q1?") +
+        ",\"loops\":1,\"option_token_ids\":[97,98]}";
+    const std::string score_body_2 =
+        "{\"prompt\":" + kps::serve::nano_mm::json_quote(long_sys + " Q1? More.") +
+        ",\"loops\":1,\"option_token_ids\":[97,98]}";
+    const auto rs1 = http_post(fx.port, "/v1/dory/score", score_body_1);
+    const auto rs2 = http_post(fx.port, "/v1/dory/score", score_body_2);
+    assert(rs1.status == 200 && rs2.status == 200);
+    JsonValue js2;
+    assert(parse_json(rs2.body, js2, err));
+    assert(js2.get_i64("cached_tokens").value_or(-1) == 0);
+    assert(js2.get_bool("prefix_hit") == false);
+
+    // Cross-request isolation check on /v1/chat/completions: call #2 MUST get cached_tokens == 0!
+    const std::string chat_1 =
+        "{\"messages\":[{\"role\":\"system\",\"content\":" +
+        kps::serve::nano_mm::json_quote(long_sys) +
+        "},{\"role\":\"user\",\"content\":\"Alpha?\"}],\"max_tokens\":1,\"loops\":1}";
+    const std::string chat_2 =
+        "{\"messages\":[{\"role\":\"system\",\"content\":" +
+        kps::serve::nano_mm::json_quote(long_sys) +
+        "},{\"role\":\"user\",\"content\":\"Beta?\"}],\"max_tokens\":1,\"loops\":1}";
+    const auto rc1 = http_post(fx.port, "/v1/chat/completions", chat_1);
+    const auto rc2 = http_post(fx.port, "/v1/chat/completions", chat_2);
+    assert(rc1.status == 200 && rc2.status == 200);
+    JsonValue jc2;
+    assert(parse_json(rc2.body, jc2, err));
+    assert(jc2.get("usage")->get_i64("cached_tokens").value_or(-1) == 0);
+  }
+
+  // (b) --host 0.0.0.0 WITH --shared-prefix-cache:
+  //     - /health reports shared_prefix_cache: true
+  //     - Consecutive multi-shot /v1/decide calls get cross-request + intra-request prefix hits,
+  //       cached_snapshots > 0, prefix_tokens_saved > 0!
+  //     - Consecutive /v1/chat/completions sharing a system prompt get cached_tokens > 0 on call #2!
+  //     - Consecutive /v1/dory/score calls get cached_tokens > 0 and prefix_hit: true!
+  {
+    auto cfg = default_test_cfg();
+    cfg.bind_host = "0.0.0.0";
+    cfg.allow_unauthenticated_shared_cache = true;
+    cfg.eng.num_slots = 4;
+    cfg.eng.max_ctx = 1024;
+    cfg.eng.default_loops = 1;
+    cfg.contender_tournament = true;
+    cfg.wide_fanout_cyclic = true;
+    cfg.contender_u_gate = 0.0;
+    TestServerFixture fx(cfg);
+
+    const auto rh0 = http_get(fx.port, "/health");
+    assert(rh0.status == 200);
+    JsonValue jh0;
+    assert(parse_json(rh0.body, jh0, err));
+    assert(jh0.get_bool("shared_prefix_cache") == true);
+
+    // Consecutive multi-shot /v1/decide calls with different target states sharing worked examples!
+    const auto rd1 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, true));
+    const auto rd2 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_2, true));
+    const auto rd3 = http_post(fx.port, "/v1/decide", make_decide_body(long_state_1, true));
+    assert(rd1.status == 200 && rd2.status == 200 && rd3.status == 200);
+    JsonValue jd1, jd2, jd3;
+    assert(parse_json(rd1.body, jd1, err) && parse_json(rd2.body, jd2, err) &&
+           parse_json(rd3.body, jd3, err));
+    assert(jd1.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
+    assert(jd2.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
+    assert(jd3.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
+    assert(jd1.get("answers")->get("triage")->get_str("choice") ==
+           jd3.get("answers")->get("triage")->get_str("choice"));
+
+    const auto rh1 = http_get(fx.port, "/health");
+    assert(rh1.status == 200);
+    JsonValue jh1;
+    assert(parse_json(rh1.body, jh1, err));
+    assert(jh1.get_i64("prefix_hits").value_or(0) > 0);
+    assert(jh1.get_i64("cached_snapshots").value_or(0) > 0);
+    assert(jh1.get_i64("prefix_tokens_saved").value_or(0) > 0);
+
+    // Consecutive /v1/dory/score calls with shared prefix -> prefix_hit == true!
+    const std::string score_1 =
+        "{\"prompt\":" + kps::serve::nano_mm::json_quote(long_sys + " Score A.") +
+        ",\"loops\":1,\"option_token_ids\":[97,98]}";
+    const std::string score_2 =
+        "{\"prompt\":" + kps::serve::nano_mm::json_quote(long_sys + " Score A. Tail.") +
+        ",\"loops\":1,\"option_token_ids\":[97,98]}";
+    const auto rs1 = http_post(fx.port, "/v1/dory/score", score_1);
+    const auto rs2 = http_post(fx.port, "/v1/dory/score", score_2);
+    assert(rs1.status == 200 && rs2.status == 200);
+    JsonValue js2;
+    assert(parse_json(rs2.body, js2, err));
+    assert(js2.get_bool("prefix_hit") == true);
+    assert(js2.get_i64("cached_tokens").value_or(0) > 0);
+
+    // Consecutive /v1/chat/completions calls sharing a system prompt -> call #2 hits immediately!
+    const std::string chat_1 =
+        "{\"messages\":[{\"role\":\"system\",\"content\":" +
+        kps::serve::nano_mm::json_quote(long_sys) +
+        "},{\"role\":\"user\",\"content\":\"Alpha?\"}],\"max_tokens\":1,\"loops\":1}";
+    const std::string chat_2 =
+        "{\"messages\":[{\"role\":\"system\",\"content\":" +
+        kps::serve::nano_mm::json_quote(long_sys) +
+        "},{\"role\":\"user\",\"content\":\"Beta?\"}],\"max_tokens\":1,\"loops\":1}";
+    const auto rc1 = http_post(fx.port, "/v1/chat/completions", chat_1);
+    const auto rc2 = http_post(fx.port, "/v1/chat/completions", chat_2);
+    assert(rc1.status == 200 && rc2.status == 200);
+    JsonValue jc2;
+    assert(parse_json(rc2.body, jc2, err));
+    assert(jc2.get("usage")->get_i64("cached_tokens").value_or(0) > 0);
+  }
+
+  std::printf("[PASS] test_prefix_cache_0000_intra_request_isolation_and_shared_flag\n");
+  std::fflush(stdout);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc >= 3 && std::string_view(argv[1]) == "--filter" &&
+      std::string_view(argv[2]) == "prefix_cache") {
+    test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
+    std::cout << "annul_dory2_mm_server_test (prefix_cache): PASS\n";
+    return 0;
+  }
   test_dory_json_prompt_format_single_and_multiturn();
   test_self_speculative_decode_bit_identical_and_telemetry();
+  test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
   TestServerFixture fx(default_test_cfg());
   test_discovery_tokenize_and_reclaim(fx);
   test_fail_closed_errors_auth_oversize_503_and_499(fx);
