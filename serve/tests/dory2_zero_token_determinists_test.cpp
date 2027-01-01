@@ -632,6 +632,149 @@ void test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard() {
   std::printf("[PASS] test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard\n");
 }
 
+void test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta() {
+  using namespace kps::serve::dory2_det;
+
+  // 1. P0-1 (`v32_rollout_gate_20550_fs`): `Soak completed 48 hours, next freeze starts 2026-03-15, today is 2026-03-02`
+  //    MUST bind `soak_duration (48 h)` and NEVER date-derived `elapsed_days (312 h)`!
+  {
+    const std::string state =
+        "Soak completed 48 hours, next freeze starts 2026-03-15, today is 2026-03-02.";
+    const std::string ask = "Select rollout decision based on canary soak duration.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"promote", "Promote when soak >= 72 hours"},
+        {"hold_mid", "Continue soaking when soak is at least 24 hours and soak < 72 hours"},
+        {"abort_early", "Hold early when soak < 24 hours"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("elapsed_days") == std::string::npos);
+    assert(led.rendered_appendix.find("312") == std::string::npos);
+    assert(led.rendered_appendix.find("soak_duration (48 h) >= 72 h: FALSE") != std::string::npos);
+    assert(led.rendered_appendix.find("24 h <= soak_duration (48 h) < 72 h: TRUE [interval]") !=
+           std::string::npos);
+  }
+
+  // 2a. P0-2A (`v32_rollout_gate_40210_fs`, `20952_fs`, `21126_fs`):
+  //     `The canary has 1800 samples collected over a 240-minute soak. Expansion to 25% requires sample >= 2000, soak >= 120 minutes.`
+  {
+    const std::string state =
+        "The canary has 1800 samples collected over a 240-minute soak. "
+        "Expansion to 25% requires sample >= 2000, soak >= 120 minutes, p99 <= 300ms.";
+    const std::string ask = "Evaluate staged rollout expansion.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"expand_50", "Expand to 50% when sample >= 2000 and soak >= 240 minutes"},
+        {"hold_sample", "Hold when sample < 2000"},
+        {"hold_soak", "Hold when soak < 120 minutes"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("requires_sample") == std::string::npos);
+    assert(led.rendered_appendix.find("sample_size (1800 samples) < 2000") != std::string::npos ||
+           led.rendered_appendix.find("sample_size (1800) < 2000") != std::string::npos);
+    assert(led.rendered_appendix.find(": TRUE") != std::string::npos);
+    assert(led.rendered_appendix.find("soak_duration (240 min) >= 240 min: TRUE") != std::string::npos);
+    assert(led.rendered_appendix.find("soak (120 min)") == std::string::npos);
+  }
+
+  // 2b. P0-2B (`re32_policy_action_00799_fs`):
+  //     `Elapsed time since delivery is 65 days (standard return window is 14 days).`
+  {
+    const std::string state =
+        "Elapsed time since delivery is 65 days (standard return window is 14 days).";
+    const std::string ask = "Determine return claim action.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"full_refund", "Approve full refund within 14 days of delivery"},
+        {"partial_credit", "Store credit 15-45 days after delivery"},
+        {"deny_claim", "Deny claim when delivery is over 45 days"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("canary_standard_return_window") == std::string::npos);
+    assert(led.rendered_appendix.find("delivery_elapsed_days (65 days) > 45 days: TRUE") != std::string::npos);
+    assert(led.rendered_appendix.find("delivery_elapsed_days (65 days) <= 14 days: FALSE") != std::string::npos);
+  }
+
+  // 2c. P0-2C (`v32_policy_action_51023_fs`): `invoiced at $4,200 ... valued at or below $5,000`
+  {
+    const std::string state =
+        "Shipment was invoiced at $4,200 under commercial policy covering items valued at or below $5,000.";
+    const std::string ask = "Evaluate claim value tier.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"standard_claim", "Approve standard claim for orders <= $5,000"},
+        {"exec_escalation", "Escalate orders > $5,000"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("purchase_price ($4200) > $5000: FALSE") != std::string::npos);
+    assert(led.rendered_appendix.find("purchase_price ($5000)") == std::string::npos);
+  }
+
+  // 3. P0-3 (`v32_rollout_gate_20518_fs`, `14445_fs`):
+  //    `Baseline error rate is 0.38% and canary error rate is 0.42%, a difference of 0.04 percentage points, well within the 0.1 point tolerance.`
+  //    + `baseline_p99_latency: 175ms, canary_p99_latency: 182ms`
+  {
+    const std::string state =
+        "Baseline error rate is 0.38% and canary error rate is 0.42%, a difference of 0.04 percentage points, "
+        "well within the 0.1 point tolerance. Baseline p99 latency is 175ms and canary p99 latency is 182ms.";
+    const std::string ask = "Select canary gate outcome.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"promote", "Promote if canary error rate <= 0.1% tolerance and p99 latency within baseline SLO <= 200ms"},
+        {"rollback", "Rollback if canary error rate > 0.1% tolerance or p99 latency > 200ms"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("canary_error_rate (0.42%) <= 0.1%") == std::string::npos);
+    assert(led.rendered_appendix.find("canary_error_rate (0.42%) > 0.1%") == std::string::npos);
+    assert(led.rendered_appendix.find("baseline_p99_latency") == std::string::npos);
+    assert(led.rendered_appendix.find("error_rate_delta (0.04%) > 0.1%: FALSE") != std::string::npos);
+    assert(led.rendered_appendix.find("canary_p99_latency (182 ms) > 200 ms: FALSE") != std::string::npos);
+  }
+
+  // 4. P0-4 (`v32_policy_action_13033_fs`): Purchased Mar 2, contacted Mar 22 (20d), event Jun 14 (84d before event)
+  {
+    const std::string state =
+        "Customer purchased tickets for the event on Mar 2, 2026 and contacted support on Mar 22, 2026; "
+        "the event is scheduled on Jun 14, 2026.";
+    const std::string ask = "Determine event ticket cancellation refund.";
+    const std::vector<std::pair<std::string, std::string>> opts = {
+        {"full_refund", "Full refund if requested >= 14 days before the event"},
+        {"no_refund", "No refund if requested < 14 days before the event"},
+    };
+    const auto led = build_zero_token_factual_ledger(state, ask, opts);
+    assert(led.applied);
+    assert(led.rendered_appendix.find("event_elapsed_days") == std::string::npos);
+    assert(led.rendered_appendix.find("(20 days)") == std::string::npos);
+    assert(led.rendered_appendix.find("event_lead_days (84 days)") != std::string::npos);
+  }
+
+  // 5. P1-1 (`re32_train_mega` 180 rows):
+  //    `The canary error rate is 0.09 percentage points above the baseline error rate (tolerance 0.15 points).`
+  {
+    const std::string state =
+        "The canary error rate is 0.09 percentage points above the baseline error rate (tolerance 0.15 points).";
+    const auto led_exp = build_zero_token_factual_ledger(
+        state,
+        "Promote if canary error rate is within 0.15 points of the baseline error rate; rollback otherwise.",
+        {{{"promote", "within 0.15 points of the baseline error rate"},
+          {"rollback", "more than 0.15 points above the baseline error rate"}}});
+    assert(led_exp.applied);
+    assert(led_exp.rendered_appendix.find("error_rate_delta_pp (0.09 pp) <= 0.15 pp: TRUE") !=
+           std::string::npos);
+
+    const auto led_del = build_zero_token_factual_ledger(
+        state,
+        "Evaluate canary error rate against configured tolerance.",
+        {{{"promote", "Within tolerance"}, {"rollback", "Exceeds tolerance"}}});
+    assert(led_del.applied);
+    assert(led_del.rendered_appendix.find("error_rate_delta_pp (0.09 pp) > 0.15 pp: FALSE") !=
+           std::string::npos);
+  }
+
+  std::printf("[PASS] test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta\n");
+}
+
+
 }  // namespace
 
 int main() {
@@ -646,6 +789,7 @@ int main() {
   test_palomar_v2_5_false_true_pruning_and_natural_calendar_windows();
   test_palomar_v2_6_disjoint_ratio_families_and_real_prose_windows();
   test_palomar_v2_7_real_prose_5_gate_rollout_and_future_date_guard();
+  test_palomar_v2_8_redteam_5_p0_p1_inversions_and_mega_delta();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   return 0;
 }
