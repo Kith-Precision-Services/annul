@@ -22,6 +22,13 @@ inline float ze_vis_gelu_exact(float x) {
   return 0.5f * x * (1.0f + erf(x * 0.70710678118654752440f));
 }
 
+inline float ze_vis_gelu_tanh(float x) {
+  if (x > 10.0f) return x;
+  if (x < -10.0f) return 0.0f;
+  float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+  return 0.5f * x * (1.0f + tanh(inner));
+}
+
 // ---------------------------------------------------------------------------
 // 1. Xe2 XMX DPAS.bf16 64x64 GEMM (arbitrary M, N, K; tail-safe).
 //    Grid: (ceil(N/64), ceil(M/64), 1), Local: 256 (4 N-tiles x 4 M-quarters).
@@ -146,7 +153,8 @@ __kernel void k_muse_vis_bf16_wmma64(
         if (out_m < M) {
           size_t idx = (size_t)out_m * (size_t)N + (size_t)gn;
           float v = a[r] + bv;
-          if (act_gelu) v = ze_vis_gelu_exact(v);
+          if (act_gelu == 1) v = ze_vis_gelu_exact(v);
+          else if (act_gelu == 2) v = ze_vis_gelu_tanh(v);
           if (out_f32) {
             float res = add_residual ? (out_f32[idx] + v) : v;
             out_f32[idx] = res;
@@ -469,6 +477,242 @@ __kernel void k_muse_scatter_rows_f32(
   __global const float* sp = src_embeds + (size_t)i * (size_t)D;
   __global float* dp = out_h_f32 + (size_t)dst * (size_t)D;
   for (int c = tid; c < D; c += 256) dp[c] = sp[c];
+}
+
+// ---------------------------------------------------------------------------
+// 9. Biweave Qwen4 ViT: In-place bilinear 4-corner pos_embed add (no ln_pre).
+//    Grid: (S, 1, 1), Local: 256.
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_vis_pos_add_f32(
+    __global float* hidden_f32,
+    __global const ushort* pos_table,
+    __global const int* pos_idx,
+    __global const float* pos_w,
+    int S, int D) {
+  int s = (int)get_group_id(0);
+  if (s >= S) return;
+  int tid = (int)get_local_id(0);
+  __global float* hrow = hidden_f32 + (size_t)s * (size_t)D;
+  int base4 = s * 4;
+  __global const ushort* p0 = pos_table + (size_t)pos_idx[base4 + 0] * (size_t)D;
+  __global const ushort* p1 = pos_table + (size_t)pos_idx[base4 + 1] * (size_t)D;
+  __global const ushort* p2 = pos_table + (size_t)pos_idx[base4 + 2] * (size_t)D;
+  __global const ushort* p3 = pos_table + (size_t)pos_idx[base4 + 3] * (size_t)D;
+  float w0 = pos_w[base4 + 0];
+  float w1 = pos_w[base4 + 1];
+  float w2 = pos_w[base4 + 2];
+  float w3 = pos_w[base4 + 3];
+  for (int c = tid; c < D; c += 256) {
+    float pe = w0 * ze_bf16_to_f32(p0[c]) + w1 * ze_bf16_to_f32(p1[c]) +
+               w2 * ze_bf16_to_f32(p2[c]) + w3 * ze_bf16_to_f32(p3[c]);
+    hrow[c] += pe;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Biweave Qwen4 ViT: Pre-merge merger.norm (two-pass centered LayerNorm).
+//     Grid: (S, 1, 1), Local: 256.
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_vis_merge_norm_bf16(
+    __global const float* hidden_f32,
+    __global const ushort* ln_w,
+    __global const ushort* ln_b,
+    __global ushort* out_merged_bf16,
+    int S, int D, float eps) {
+  int s = (int)get_group_id(0);
+  if (s >= S) return;
+  int tid = (int)get_local_id(0);
+  __global const float* xrow = hidden_f32 + (size_t)s * (size_t)D;
+  __global ushort* yrow = out_merged_bf16 + (size_t)s * (size_t)D;
+  __local float s16[16];
+
+  float local_sum = 0.0f;
+  for (int c = tid; c < D; c += 256) local_sum += xrow[c];
+  float mean = ze_wg256_sum(local_sum, s16, tid) / (float)D;
+
+  float local_var = 0.0f;
+  for (int c = tid; c < D; c += 256) {
+    float d = xrow[c] - mean;
+    local_var = fma(d, d, local_var);
+  }
+  float inv_std = rsqrt(ze_wg256_sum(local_var, s16, tid) / (float)D + eps);
+
+  for (int c = tid; c < D; c += 256) {
+    float xn = (xrow[c] - mean) * inv_std;
+    yrow[c] = ze_f32_to_bf16_rn(xn * ze_bf16_to_f32(ln_w[c]) + ze_bf16_to_f32(ln_b[c]));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Biweave Q8_0 -> BF16 Dequantizer (canonical 34-byte GGUF Q8_0 blocks).
+//     Each simd16 subgroup has uniform Q8_0 block index (idx >> 5) for any
+//     multiple-of-16 local size -> 1 scale broadcast per subgroup, coalesced
+//     BF16 writes into a reusable <= 10.1 MiB L2 scratch tile.
+//     Recommended Grid: (ceil((rows * (cols / 32)) / 8), 1, 1), Local: 256.
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_dequant_q8_0_to_bf16(
+    __global const uchar* src_q8,
+    __global ushort* dst_bf16,
+    int rows,
+    int cols) {
+  if (rows <= 0 || cols <= 0 || (cols & 31) != 0) return;
+  size_t total_elems = (size_t)rows * (size_t)cols;
+  size_t gid = (size_t)get_global_id(0);
+  size_t gstride = (size_t)get_global_size(0);
+  int lane = (int)get_sub_group_local_id();
+
+  for (size_t idx = gid; idx < total_elems; idx += gstride) {
+    size_t blk = idx >> 5u;
+    uint in_blk = (uint)(idx & 31u);
+    __global const uchar* bp = src_q8 + blk * 34u;
+    float d0 = 0.0f;
+    if (lane == 0) {
+      ushort d_bits = (ushort)bp[0] | ((ushort)bp[1] << 8u);
+      d0 = ze_f16_to_f32(d_bits);
+    }
+    float scale = sub_group_broadcast(d0, 0);
+    char q = (char)bp[2u + in_blk];
+    dst_bf16[idx] = ze_f32_to_bf16_rn(scale * (float)q);
+  }
+}
+
+inline void ze_biweave_store_elem(
+    __global float* out_f32,
+    __global ushort* out_bf16,
+    size_t idx,
+    float v,
+    int add_residual,
+    int act_gelu) {
+  if (act_gelu == 1) v = ze_vis_gelu_exact(v);
+  else if (act_gelu == 2) v = ze_vis_gelu_tanh(v);
+  if (out_f32) {
+    float res = add_residual ? (out_f32[idx] + v) : v;
+    out_f32[idx] = res;
+    if (out_bf16) out_bf16[idx] = ze_f32_to_bf16_rn(res);
+  } else if (out_bf16) {
+    out_bf16[idx] = ze_f32_to_bf16_rn(v);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Biweave Direct Q8_0 Weight x F32/BF16 Activation Tiled GEMM (64x64x32).
+//     Zero-spill GRF=128 FP32 tiled GEMM for Qwen3-ASR AuT and ViT fallback.
+//     Explicit float4 accumulators guarantee priv=0, spill=0 on Intel Xe2.
+//     Grid: (ceil(N / 64), ceil(M / 64), 1), Local: 256 (16x16 threads x 4x4).
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_q8_0_gemm_f32(
+    __global const float* X_f32,
+    __global const ushort* X_bf16,
+    __global const uchar* W_q8,
+    __global const float* bias_f32,
+    __global const ushort* bias_bf16,
+    __global float* out_f32,
+    __global ushort* out_bf16,
+    int M, int N, int K,
+    int add_residual, int act_gelu) {
+  if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
+  if (!X_f32 && !X_bf16) return;
+  int tile_n = (int)get_group_id(0) * 64;
+  int tile_m = (int)get_group_id(1) * 64;
+  if (tile_n >= N || tile_m >= M) return;
+
+  int tid = (int)get_local_id(0);
+  int tx = tid & 15;             // 0..15 (N sub-lane, matches simd16 lane)
+  int ty = tid >> 4;             // 0..15 (M sub-lane, matches subgroup id)
+  int load_row = tid >> 2;       // 0..63
+  int load_c = (tid & 3) << 3;   // 0, 8, 16, 24
+  int g_m = tile_m + load_row;
+  int g_n = tile_n + load_row;
+  int nblk = K >> 5;
+  size_t w_row_bytes = (size_t)nblk * 34u;
+
+  // 16,896 B SLM total (stride 33 floats -> zero SLM bank conflicts).
+  __local float sA[64][33];
+  __local float sW[64][33];
+
+  float4 acc0 = (float4)(0.0f);
+  float4 acc1 = (float4)(0.0f);
+  float4 acc2 = (float4)(0.0f);
+  float4 acc3 = (float4)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int blk = 0; blk < nblk; ++blk) {
+    int k0 = blk << 5;
+    if (g_m < M) {
+      size_t x_off = (size_t)g_m * (size_t)K + (size_t)(k0 + load_c);
+      if (X_f32) {
+        __global const float* xp = X_f32 + x_off;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = xp[e];
+      } else {
+        __global const ushort* xp = X_bf16 + x_off;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = ze_bf16_to_f32(xp[e]);
+      }
+    } else {
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = 0.0f;
+    }
+
+    if (g_n < N) {
+      __global const uchar* bp = W_q8 + (size_t)g_n * w_row_bytes + (size_t)blk * 34u;
+      ushort d_bits = (ushort)bp[0] | ((ushort)bp[1] << 8u);
+      float d = ze_f16_to_f32(d_bits);
+      __global const uchar* qp = bp + 2u + load_c;
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        sW[load_row][load_c + e] = d * (float)((char)qp[e]);
+      }
+    } else {
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) sW[load_row][load_c + e] = 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    __attribute__((opencl_unroll_hint(4)))
+    for (int k = 0; k < 32; ++k) {
+      float4 wv = (float4)(
+          sW[tx + 0][k], sW[tx + 16][k], sW[tx + 32][k], sW[tx + 48][k]);
+      acc0 = fma((float4)(sA[ty + 0][k]),  wv, acc0);
+      acc1 = fma((float4)(sA[ty + 16][k]), wv, acc1);
+      acc2 = fma((float4)(sA[ty + 32][k]), wv, acc2);
+      acc3 = fma((float4)(sA[ty + 48][k]), wv, acc3);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  int n0 = tile_n + tx;
+  int n1 = n0 + 16;
+  int n2 = n0 + 32;
+  int n3 = n0 + 48;
+  float b0 = (n0 < N) ? (bias_f32 ? bias_f32[n0] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n0]) : 0.0f)) : 0.0f;
+  float b1 = (n1 < N) ? (bias_f32 ? bias_f32[n1] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n1]) : 0.0f)) : 0.0f;
+  float b2 = (n2 < N) ? (bias_f32 ? bias_f32[n2] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n2]) : 0.0f)) : 0.0f;
+  float b3 = (n3 < N) ? (bias_f32 ? bias_f32[n3] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n3]) : 0.0f)) : 0.0f;
+  float4 bv = (float4)(b0, b1, b2, b3);
+
+  #define ZE_BIWEAVE_Q8_STORE_ROW(ROW_OFF, ACC_V) do { \
+    int out_m = tile_m + ty + (ROW_OFF); \
+    if (out_m < M) { \
+      float4 vv = (ACC_V) + bv; \
+      size_t rbase = (size_t)out_m * (size_t)N; \
+      if (n0 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n0, vv.s0, add_residual, act_gelu); \
+      if (n1 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n1, vv.s1, add_residual, act_gelu); \
+      if (n2 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n2, vv.s2, add_residual, act_gelu); \
+      if (n3 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n3, vv.s3, add_residual, act_gelu); \
+    } \
+  } while (0)
+
+  ZE_BIWEAVE_Q8_STORE_ROW(0, acc0);
+  ZE_BIWEAVE_Q8_STORE_ROW(16, acc1);
+  ZE_BIWEAVE_Q8_STORE_ROW(32, acc2);
+  ZE_BIWEAVE_Q8_STORE_ROW(48, acc3);
+
+  #undef ZE_BIWEAVE_Q8_STORE_ROW
 }
 
 #endif

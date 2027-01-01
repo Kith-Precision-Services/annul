@@ -17,8 +17,10 @@ namespace kps::keel::muse_vision_kernels {
 using kps::keel::gpu_compat::bf16_vec16_t;
 using kps::keel::gpu_compat::f32_vec8_t;
 using kps::keel::hearth_kernels::dev_bf16_to_f32;
+using kps::keel::hearth_kernels::dev_f16_to_f32;
 using kps::keel::hearth_kernels::dev_f32_to_bf16_rn;
 using kps::keel::hearth_kernels::dev_ld_bf16_frag16;
+using kps::keel::hearth_kernels::dev_ld_u16;
 
 __device__ __forceinline__ float vis_gelu_exact(float x) noexcept {
   // Exact erf GELU matching PyTorch ACT2FN["gelu"] (tanh-free).
@@ -949,6 +951,167 @@ extern "C" __global__ void __launch_bounds__(256) k_biweave_vis_merge_norm_bf16(
   for (int32_t c = tid; c < D; c += 256) {
     const float xn = (xrow[c] - mean) * inv_std;
     yrow[c] = dev_f32_to_bf16_rn(xn * dev_bf16_to_f32(ln_w[c]) + dev_bf16_to_f32(ln_b[c]));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Biweave Q8_0 -> BF16 Dequantizer (canonical 34-byte GGUF Q8_0 blocks).
+//     Each 32-lane wave owns one 32-element Q8_0 block (2B FP16 scale + 32B
+//     int8 quants -> coalesced 64B BF16 store into a reusable <= 10.1 MiB
+//     single-matrix L2/MALL scratch tile feeding k_muse_vis_bf16_wmma64).
+//     Grid-stride over blocks so any multiple-of-32 block size works identically.
+//     Recommended Grid: (ceil((rows * (cols / 32)) / 8), 1, 1), Block: 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_biweave_dequant_q8_0_to_bf16(
+    const uint8_t* __restrict__ src_q8,   // [rows, (cols / 32) * 34] canonical GGUF Q8_0
+    uint16_t* __restrict__ dst_bf16,      // [rows, cols] row-major BF16
+    int32_t rows,
+    int32_t cols) {
+  if (rows <= 0 || cols <= 0 || (cols & 31) != 0) return;
+  const size_t n_blocks = static_cast<size_t>(rows) * static_cast<size_t>(cols >> 5);
+  const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+  const size_t wave_gid =
+      (static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+       static_cast<size_t>(threadIdx.x)) >> 5u;
+  const size_t wave_stride =
+      (static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x)) >> 5u;
+  if (wave_stride == 0u) return;
+
+  for (size_t blk = wave_gid; blk < n_blocks; blk += wave_stride) {
+    const uint8_t* bp = src_q8 + blk * 34u;
+    const float d0 = (lane == 0u) ? dev_f16_to_f32(dev_ld_u16(bp)) : 0.0f;
+    const float scale = __shfl(d0, 0, 32);
+    const int8_t q = static_cast<int8_t>(bp[2u + lane]);
+    dst_bf16[(blk << 5u) + lane] = dev_f32_to_bf16_rn(scale * static_cast<float>(q));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Biweave Direct Q8_0 Weight x F32/BF16 Activation Tiled GEMM (64x64x32).
+//     Zero-spill FP32 tiled GEMM for Qwen3-ASR AuT ([1024,1024], [4096,1024],
+//     [1024,4096], [1024,7680]) and Qwen4 ViT fallback (no BF16 scratch tile).
+//     Reads X_f32 if non-null else X_bf16; adds bias_f32 if non-null else
+//     bias_bf16; supports act_gelu (0=linear, 1=exact erf, 2=pytorch tanh),
+//     optional residual add, and dual F32/BF16 outputs.
+//     Grid: (ceil(N / 64), ceil(M / 64), 1), Block: 256 (16x16 threads x 4x4).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_biweave_q8_0_gemm_f32(
+    const float* __restrict__ X_f32,        // [M, K] FP32 activations or null
+    const uint16_t* __restrict__ X_bf16,    // [M, K] BF16 activations or null
+    const uint8_t* __restrict__ W_q8,       // [N, (K / 32) * 34] canonical GGUF Q8_0
+    const float* __restrict__ bias_f32,     // [N] FP32 bias or null
+    const uint16_t* __restrict__ bias_bf16, // [N] BF16 bias or null
+    float* __restrict__ out_f32,            // [M, N] FP32 output or null
+    uint16_t* __restrict__ out_bf16,        // [M, N] BF16 output or null
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t add_residual,
+    int32_t act_gelu) {
+  if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
+  if (!X_f32 && !X_bf16) return;
+  const int32_t tile_n = static_cast<int32_t>(blockIdx.x) * 64;
+  const int32_t tile_m = static_cast<int32_t>(blockIdx.y) * 64;
+  if (tile_n >= N || tile_m >= M) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t tx = tid & 15;             // 0..15 (N sub-lane)
+  const int32_t ty = tid >> 4;             // 0..15 (M sub-lane)
+  const int32_t load_row = tid >> 2;       // 0..63
+  const int32_t load_c = (tid & 3) << 3;   // 0, 8, 16, 24
+  const int32_t g_m = tile_m + load_row;
+  const int32_t g_n = tile_n + load_row;
+  const int32_t nblk = K >> 5;
+  const size_t w_row_bytes = static_cast<size_t>(nblk) * 34u;
+
+  // 16,896 B shared memory total (stride 33 floats -> zero bank conflicts).
+  __shared__ float sA[64][33];
+  __shared__ float sW[64][33];
+
+  float acc[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+  }
+
+  for (int32_t blk = 0; blk < nblk; ++blk) {
+    const int32_t k0 = blk << 5;
+    if (g_m < M) {
+      const size_t x_off = static_cast<size_t>(g_m) * static_cast<size_t>(K) +
+                           static_cast<size_t>(k0 + load_c);
+      if (X_f32) {
+        const float* xp = X_f32 + x_off;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = xp[e];
+      } else {
+        const uint16_t* xp = X_bf16 + x_off;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = dev_bf16_to_f32(xp[e]);
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = 0.0f;
+    }
+
+    if (g_n < N) {
+      const uint8_t* bp = W_q8 + static_cast<size_t>(g_n) * w_row_bytes +
+                          static_cast<size_t>(blk) * 34u;
+      const float d = dev_f16_to_f32(dev_ld_u16(bp));
+      const uint8_t* qp = bp + 2u + load_c;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        sW[load_row][load_c + e] = d * static_cast<float>(static_cast<int8_t>(qp[e]));
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) sW[load_row][load_c + e] = 0.0f;
+    }
+    __syncthreads();
+
+#pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+      float a_reg[4];
+      float w_reg[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) a_reg[i] = sA[ty + i * 16][k];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) w_reg[j] = sW[tx + j * 16][k];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          acc[i][j] = fmaf(a_reg[i], w_reg[j], acc[i][j]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int32_t out_n = tile_n + tx + j * 16;
+    if (out_n >= N) continue;
+    const float bv = bias_f32 ? bias_f32[out_n]
+                              : (bias_bf16 ? dev_bf16_to_f32(bias_bf16[out_n]) : 0.0f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int32_t out_m = tile_m + ty + i * 16;
+      if (out_m < M) {
+        const size_t idx = static_cast<size_t>(out_m) * static_cast<size_t>(N) +
+                           static_cast<size_t>(out_n);
+        float v = acc[i][j] + bv;
+        if (act_gelu == 1) v = vis_gelu_exact(v);
+        else if (act_gelu == 2) v = vis_gelu_tanh(v);
+        if (out_f32) {
+          const float res = add_residual ? (out_f32[idx] + v) : v;
+          out_f32[idx] = res;
+          if (out_bf16) out_bf16[idx] = dev_f32_to_bf16_rn(res);
+        } else if (out_bf16) {
+          out_bf16[idx] = dev_f32_to_bf16_rn(v);
+        }
+      }
+    }
   }
 }
 
