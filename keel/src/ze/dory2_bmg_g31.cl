@@ -4386,9 +4386,12 @@ __kernel void k_dory2_gemv_fitq2_t5p5_mr8_quad(
   __global const uint* rt0 = tiles + (size_t)tr0 * row_stride;
   __global const uint* rt1 = has_t1 ? (tiles + (size_t)tr1 * row_stride) : rt0;
 
-  __local uint __attribute__((aligned(16))) s_w[2][8][352];
-  __local uint* sw0 = s_w[0][sg];
-  __local uint* sw1 = s_w[1][sg];
+  __local union {
+    uint w[2][8][352];
+    float red[8][2][8][16];
+  } __attribute__((aligned(16))) sm;
+  __local uint* sw0 = sm.w[0][sg];
+  __local uint* sw1 = sm.w[1][sg];
 
   float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -4440,10 +4443,10 @@ __kernel void k_dory2_gemv_fitq2_t5p5_mr8_quad(
   }
   #undef _DEC_T5P5_Q
 
-  __local float* s_red = (__local float*)(&s_w[0][0][0]);  // [8][2][8][16] = 2048 floats <= 22.5 KiB
+  barrier(CLK_LOCAL_MEM_FENCE);
   for (uint mi = 0u; mi < m_cnt; ++mi) {
-    s_red[((mi * 2u + 0u) * 8u + (uint)sg) * 16u + (uint)lane] = acc0[mi];
-    s_red[((mi * 2u + 1u) * 8u + (uint)sg) * 16u + (uint)lane] = acc1[mi];
+    sm.red[mi][0][sg][lane] = acc0[mi];
+    sm.red[mi][1][sg][lane] = acc1[mi];
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   uint stride = (out_st > 0u) ? out_st : rows;
@@ -4451,15 +4454,19 @@ __kernel void k_dory2_gemv_fitq2_t5p5_mr8_quad(
     uint mi = (uint)sg;
     uint n0 = (tr0 << 4) + (uint)lane;
     if (n0 < rows) {
-      __local const float* p0 = &s_red[((mi * 2u + 0u) * 8u) * 16u + (uint)lane];
-      float sum0 = p0[0] + p0[16] + p0[32] + p0[48] + p0[64] + p0[80] + p0[96] + p0[112];
+      float sum0 = sm.red[mi][0][0][lane] + sm.red[mi][0][1][lane]
+                 + sm.red[mi][0][2][lane] + sm.red[mi][0][3][lane]
+                 + sm.red[mi][0][4][lane] + sm.red[mi][0][5][lane]
+                 + sm.red[mi][0][6][lane] + sm.red[mi][0][7][lane];
       y[(size_t)(m_base + mi) * (size_t)stride + (size_t)(col_off + n0)] = sum0 * s_eff[n0];
     }
     if (has_t1) {
       uint n1 = (tr1 << 4) + (uint)lane;
       if (n1 < rows) {
-        __local const float* p1 = &s_red[((mi * 2u + 1u) * 8u) * 16u + (uint)lane];
-        float sum1 = p1[0] + p1[16] + p1[32] + p1[48] + p1[64] + p1[80] + p1[96] + p1[112];
+        float sum1 = sm.red[mi][1][0][lane] + sm.red[mi][1][1][lane]
+                   + sm.red[mi][1][2][lane] + sm.red[mi][1][3][lane]
+                   + sm.red[mi][1][4][lane] + sm.red[mi][1][5][lane]
+                   + sm.red[mi][1][6][lane] + sm.red[mi][1][7][lane];
         y[(size_t)(m_base + mi) * (size_t)stride + (size_t)(col_off + n1)] = sum1 * s_eff[n1];
       }
     }
