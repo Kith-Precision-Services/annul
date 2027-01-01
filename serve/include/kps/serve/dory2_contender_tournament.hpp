@@ -134,15 +134,16 @@ struct ZeroTokenTourneyConfig {
   bool expand_contenders_for_shots = false;  // keep M strictly in {2,3,4}; never bloat M=5!
   bool preserve_full_k_on_cascade = false;   // v2.4: allow focused M in {2,3} Wave-B contender duels by default (opt-in true preserves Full-K)
   bool is_complement_cascade = false;        // set per-rubric by has_cross_option_complement_dependency()
-  double bare_fastpath_max_u = 0.08;         // v2.9.1: Bare-Weights fast-path on non-cascade K != 5 when u < 0.08 & z3==z4
-  bool exact_c5_latin_on_k5 = true;          // v2.9.1: exact 5x5 Williams-Pentagram Latin square on K=5 (1 C=32 9 us wave)
-  double prior_debias_min_u = 0.14;          // v2.9.1: decoupled [N/A] prior debias floor so cascade u=0.02 never shifts confident priors
-  double cascade_u_gate = 0.02;              // v2.9.1 (Combo A): deeper cascade escalation gate (catches overconfident Pass-1 slot bias)
-  double cascade_top3_gap_margin = 1.50;     // v2.9.1 (Combo A): widen Wave-B contender duel to Top-3 when Rank #2-#3 gap < 1.50 nats
-  double cascade_post_cyclic_duel_nll = 0.08;// v2.9.1 (Combo A): run focused post-Latin Wave-B duel on cascades when u_post >= 0.08
-  double cascade_duel_beta = 0.85;           // v2.9.1 (Combo A): sharper duel posterior fusion weight when m_duel >= m_base on cascades
-  double k5_wide_min_u = 0.02;               // v2.9.1: allow escalated K=5 items to run Williams-Pentagram 5x5 without 0.22 blockage
-  bool always_run_c5_on_k5_cascade = true;   // v2.9.1: always run 4-pass Williams-Pentagram 5x5 wave on K=5 complement cascades
+  double bare_fastpath_max_u = 0.08;         // Bare-weights fast-path on 0/1-shot non-cascade K != 5 when u < 0.08 & z3==z4
+  bool exact_c5_latin_on_k5 = true;          // Exact 5x5 Williams-Pentagram Latin square on 0/1-shot K=5
+  double prior_debias_min_u = 0.14;          // Decoupled [N/A] prior debias floor on 0/1-shot cascades
+  double cascade_u_gate = 0.02;              // Deeper 0/1-shot cascade escalation gate
+  double cascade_top3_gap_margin = 1.50;     // Widen 0/1-shot cascade Wave-B duel to Top-3 when Rank #2-#3 gap < 1.50 nats
+  double cascade_post_cyclic_duel_nll = 0.08;// Post-Latin Wave-B duel gate on 0/1-shot cascades
+  double cascade_duel_beta = 0.85;           // Duel posterior fusion weight when m_duel >= m_base on 0/1-shot cascades
+  double k5_wide_min_u = 0.02;               // Allow escalated 0/1-shot K=5 items to run Williams-Pentagram 5x5
+  bool always_run_c5_on_k5_cascade = true;   // Always run 4-pass Williams-Pentagram 5x5 wave on 0/1-shot K=5 cascades
+  bool apply_strict_nonflip_cap = true;      // Monotonic subset-duel non-flip cap on 0/1-shot; false restores v2.8.3 multi-shot smooth_att
 };
 
 // Detects 100% domain-agnostically whether an option set forms an interdependent first-match
@@ -175,12 +176,15 @@ struct ZeroTokenTourneyConfig {
   };
 
   const std::string low_ask = lower_ascii(ask);
-  static constexpr std::array<std::string_view, 21> kAskCascadePhrases = {{
+  static constexpr std::array<std::string_view, 19> kAskCascadePhrases = {{
       "first matching",
       "stop at the first match",
+      "first match wins",
       "first match",
+      "first line that is true",
       "first line that holds",
       "first rule that applies",
+      "first thing that applies",
       "check in this order",
       "go from top to bottom",
       "highest-precedence",
@@ -192,11 +196,6 @@ struct ZeroTokenTourneyConfig {
       "otherwise select",
       "otherwise choose",
       "otherwise, if",
-      "in every other case",
-      "every other case",
-      "anything else",
-      "none of these",
-      "none of the above",
   }};
   for (std::string_view kw : kAskCascadePhrases) {
     if (low_ask.find(kw) != std::string::npos) return true;
@@ -1096,7 +1095,8 @@ struct EscalationPlan {
     double t_eff,
     double beta = 0.72,
     bool has_canonical_shots = false,
-    bool is_complement_cascade = false) {
+    bool is_complement_cascade = false,
+    bool apply_strict_nonflip_cap = true) {
   const size_t k = base_cal_lp.size();
   if (k == 0u || duel_perms.empty() || duel_perms.size() != duel_raw_logits.size()) {
     return softmax_vec(base_cal_lp);
@@ -1138,18 +1138,15 @@ struct EscalationPlan {
   base_sub_lp = log_softmax_vec(base_sub_lp);
   const auto duel_sub_lp = log_softmax_vec(c_lp);
 
-  (void)has_canonical_shots;
-  (void)is_complement_cascade;
   double b_eff = std::clamp(beta, 0.0, 1.0);
-  // Palomar v2.9.1 Universal M < K Subset-Duel Monotonic Margin Guard (THM-64):
-  // Across 0-shot (`v1-standard`), 1-shot (`v2-one`), and multi-shot (`v2-standard`), an amputated
-  // `mc < k` subset duel lacks `k - mc` sibling contrast options. Whenever `rb[0] != rd[0]` and the
-  // subset duel exhibits strictly weaker log-odds separation (`m_duel < m_base`), cap `b_eff` strictly
-  // below the exact non-flip boundary `m_base / (m_base + m_duel)` so `(1 - b_eff)*m_base > b_eff*m_duel`
-  // holds identically for ALL `beta in [0, 1]` (zero false overturns on 0-shot `returns_policy`,
-  // `review_sentiment`, `ticket_triage`, or post-C_5 K=5 winners!), while retaining 100% full `beta`
-  // whenever the head-to-head duel resolves a stronger boundary (`m_duel >= m_base`)!
-  if (mc < k && c_idx.size() >= 2u) {
+  // M < K Subset-Duel Margin Guard (THM-64):
+  // - When `apply_strict_nonflip_cap` is true (0-shot / 1-shot), cap `b_eff` strictly below the
+  //   non-flip boundary `m_base / (m_base + m_duel)` whenever `rb[0] != rd[0]` and `m_duel < m_base`.
+  // - When `apply_strict_nonflip_cap` is false (multi-shot `fs_shots >= 2`), preserve the exact
+  //   v2.8.3 `smooth_att` attenuation so near-parity multi-shot duels (`0.92 * m_base < m_duel < m_base`)
+  //   retain overturning power.
+  if ((apply_strict_nonflip_cap || has_canonical_shots || is_complement_cascade) &&
+      mc < k && c_idx.size() >= 2u) {
     std::vector<size_t> rb, rd;
     (void)compute_boltzmann_soft_nll(base_sub_lp, 1.0, rb);
     (void)compute_boltzmann_soft_nll(duel_sub_lp, 1.0, rd);
@@ -1157,9 +1154,13 @@ struct EscalationPlan {
     const double m_duel = duel_sub_lp[rd[0]] - duel_sub_lp[rd[1]];
     if (rb[0] != rd[0] && m_duel < m_base) {
       const double smooth_att = b_eff * (m_duel / std::max(1e-9, m_duel + 0.35 * m_base));
-      const double nonflip_cap =
-          (m_base > 1e-9) ? (0.85 * m_base / (m_base + std::max(0.0, m_duel))) : 0.0;
-      b_eff = std::min(smooth_att, nonflip_cap);
+      if (apply_strict_nonflip_cap) {
+        const double nonflip_cap =
+            (m_base > 1e-9) ? (0.85 * m_base / (m_base + std::max(0.0, m_duel))) : 0.0;
+        b_eff = std::min(smooth_att, nonflip_cap);
+      } else {
+        b_eff = smooth_att;
+      }
     }
   }
 

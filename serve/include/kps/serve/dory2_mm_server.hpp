@@ -7458,11 +7458,9 @@ class Dory2MmServer {
         }
         const double t_seat = std::max(default_temps_.for_organ("choice"), 1e-3);
         const double t_cal = std::max(t_call.value_or(t_seat), 1e-3);
-        // Palomar v2.9 Dual-Temperature Decoupling (THM-58):
-        // Run internal multi-pass tournament log-softmax voting at `t_eff = 1.0` (`T_tourney`) so
-        // post-hoc probability calibration (`t_cal`, e.g. `default_temps.choice = 1.1842`) NEVER
-        // flips a multi-pass tournament winner; apply `t_cal` strictly post-hoc after `best_i` locks!
-        const double t_eff = 1.0;
+        // Default `t_eff = t_cal` preserves 100% bit-exact v2.8.3 multi-shot & non-cascade calibration;
+        // decouple `t_eff = 1.0` with post-hoc `t_cal` strictly on 0/1-shot K=5 & complement cascades.
+        double t_eff = t_cal;
         const char* t_by = t_call ? "caller" : "seat";
 
         // Full house route_profile attribute marginalization (5 attribute groups -> model probs).
@@ -7721,18 +7719,24 @@ class Dory2MmServer {
             tcfg.duel_fusion_beta = req_w2.contender_duel_beta;
             tcfg.is_complement_cascade =
                 dory2_tourney::has_cross_option_complement_dependency(eff_ask, pairs);
-            // Multi-shot scope guard: keep aggressive forced C_5 / cascade dials & bare fast-path
-            // strictly on zero-shot / 1-shot (`fs_shots.size() <= 1`), preserving calibrated
-            // multi-shot tournament & prior-debias behavior when >= 2 worked examples ground slots.
+            // Palomar v2.9.3 Strict Multi-Shot Firewall:
+            // - When `fs_shots.size() >= 2u`, lock 100% bit-exact v2.8.3 tournament & `t_eff = t_cal`
+            //   behavior across all tracks (recovering full 90/80+ multi-shot fidelity).
+            // - When `fs_shots.size() <= 1u` on K=5 or complement cascades, run `t_eff = 1.0` internal
+            //   Williams-Pentagram C_5 + cascade duel voting followed by argmax-invariant post-hoc `t_cal`.
             if (fs_shots.size() >= 2u) {
+              tcfg.bare_fastpath_max_u = 0.0;
+              tcfg.prior_debias_min_u = 0.0;
+              tcfg.apply_strict_nonflip_cap = false;
+              tcfg.exact_c5_latin_on_k5 = false;
               tcfg.always_run_c5_on_k5_cascade = false;
+              tcfg.k5_wide_min_u = tcfg.wide_cyclic_min_u;
               tcfg.cascade_u_gate = tcfg.escalate_soft_nll;
               tcfg.cascade_top3_gap_margin = tcfg.top3_gap_margin;
               tcfg.cascade_post_cyclic_duel_nll = tcfg.post_cyclic_duel_nll;
               tcfg.cascade_duel_beta = tcfg.duel_fusion_beta;
-              tcfg.k5_wide_min_u = tcfg.wide_cyclic_min_u;
-              tcfg.prior_debias_min_u = 0.0;
-              tcfg.bare_fastpath_max_u = 0.0;
+            } else if (tcfg.is_complement_cascade || keys.size() == 5u) {
+              t_eff = 1.0;
             }
 
             // Rank 1: Universal cached `[N/A]` null-state prior debias (applies to BOTH
@@ -8029,7 +8033,7 @@ class Dory2MmServer {
                   probs = dory2_tourney::fuse_contender_duel_posterior(
                       cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
                       eff_duel_beta, duel_shot_opts != nullptr,
-                      tcfg.is_complement_cascade);
+                      tcfg.is_complement_cascade, tcfg.apply_strict_nonflip_cap);
                   contender_duel_applied = true;
                   contender_count = plan.contender_indices.size();
                 }

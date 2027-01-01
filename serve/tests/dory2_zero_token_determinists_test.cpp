@@ -995,6 +995,110 @@ void test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament() {
   assert(p_0shot[0] > p_0shot[1]);
 }
 
+static void test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger() {
+  // 1. Strict 18/18 silence on non-delta prose sentences + wind-verb delta coverage:
+  static constexpr std::array<std::string_view, 18> kSilentCases = {{
+      "We had 12 cooks and 40 plates.",
+      "She is 40 years old and weighs 62 kg.",
+      "It costs 12 euros and weighs 3 kg.",
+      "Table 4 has 6 guests; table 9 has 2 guests.",
+      "We were 5 on the shift and now have 3 ovens.",
+      "Order 1182 was late, order 1190 is ready.",
+      "The oven was 180 at noon and the fridge is 4 now.",
+      "Version 2 was slow; version 3 is out now.",
+      "At 9:10 it was quiet, now it is 10:05.",
+      "He was born in 1984 and is now chef at 2 places.",
+      "On 12 March it was closed, on 14 March it is open.",
+      "Room 7 was cleaned, room 9 is next.",
+      "3 of 5 tests passed yesterday; 4 run now.",
+      "Dose: 5 mg twice a day for 7 days.",
+      "The rule is 20 or more; we need 3 signatures.",
+      "Gate 12 was closed earlier, gate 14 is open now.",
+      "She came at 8 and leaves at 17.",
+      "Call 911 first, then room 4.",
+  }};
+  for (std::string_view sc : kSilentCases) {
+    assert(say_trade_blind_sums(sc).empty());
+  }
+  const auto wind_sums = say_trade_blind_sums("It blows 18 knots now; an hour ago it was 15.");
+  assert(wind_sums.size() == 1u);
+  assert(wind_sums[0].find("+3 knots, +20%") != std::string::npos);
+
+  // 2. Multi-shot v2.8.3 firewall vs 0/1-shot non-flip cap & ask-cascade specificity:
+  const auto base_lp = log_softmax_vec(std::vector<double>{1.00, 0.20, -2.50, -3.00});
+  const std::vector<std::vector<size_t>> dp = {{0u, 1u}, {1u, 0u}};
+  // Near-parity duel separation m_duel = 0.76 < m_base = 0.80 (0.95 * m_base):
+  const std::vector<std::vector<double>> near_duel = {{0.0, 0.76}, {0.76, 0.0}};
+  const auto p_strict = fuse_contender_duel_posterior(
+      base_lp, dp, near_duel, 1.0, 0.72, /*has_canonical_shots=*/true,
+      /*is_complement_cascade=*/false, /*apply_strict_nonflip_cap=*/true);
+  assert(p_strict[0] > p_strict[1]);
+  const auto p_multishot_v283 = fuse_contender_duel_posterior(
+      base_lp, dp, near_duel, 1.0, 0.72, /*has_canonical_shots=*/true,
+      /*is_complement_cascade=*/false, /*apply_strict_nonflip_cap=*/false);
+  assert(p_multishot_v283[1] > p_multishot_v283[0]);
+
+  const std::vector<std::pair<std::string, std::string>> plain_opts = {
+      {"billing", "Invoices and charges"},
+      {"technical", "Product defects"},
+      {"general", "General inquiries"},
+  };
+  assert(!has_cross_option_complement_dependency(
+      "Classify the email; use general for anything else or none of the above.", plain_opts));
+  assert(has_cross_option_complement_dependency(
+      "Rollout policy, first match wins.", plain_opts));
+  assert(has_cross_option_complement_dependency(
+      "Go down this list and stop at the first line that is true.", plain_opts));
+
+  // 3. Compound KV + prose paragraph, semicolon clock-span soak, where-it-was p99, and tail synonym:
+  const std::vector<std::pair<std::string, std::string>> gate_opts = {
+      {"stop_for_people", "Freeze or open SEV1"},
+      {"roll_back", "Error regression"},
+      {"wait_longer", "Insufficient soak or sample"},
+      {"slow_down", "Tail latency regression"},
+      {"promote", "All checks clear"},
+  };
+  const auto compound_led = build_zero_token_factual_ledger(
+      "Errors: 0.64%, against 0.55% before, and p99 moved from 560 ms to 576.8 ms. "
+      "We put the new build of the booking engine on 5% at 10:12; it is 12:42 now, 91k requests so far. "
+      "We have used 16% of the error budget. There is one open incident, a SEV3 in another region.",
+      "Go down this list and stop at the first line that is true. "
+      "1. There is a freeze in force or a SEV1 that is not closed: stop_for_people. "
+      "2. The error rate rose by more than 0.1 percentage points over baseline: roll_back. "
+      "3. It has run for less than 30 minutes, or served fewer than 10,000 requests: wait_longer. "
+      "4. Less than 25% of the error budget is left: slow_down. "
+      "5. The slowest one percent got more than 10% slower: slow_down. "
+      "6. Otherwise: promote.",
+      gate_opts);
+  assert(compound_led.applied && compound_led.sums_applied);
+  assert(compound_led.rendered_appendix.find("errors_pct_change") == std::string::npos);
+  assert(compound_led.rendered_appendix.find("_ms_") == std::string::npos);
+  assert(compound_led.rendered_appendix.find(
+             "active_freeze_or_open_sev1 (freeze=FALSE, open_sev1=FALSE): FALSE") != std::string::npos);
+  assert(compound_led.rendered_appendix.find("errors_delta_pp (0.09 pp) > 0.1 pp: FALSE") != std::string::npos);
+  assert(compound_led.rendered_appendix.find("soak_duration (150 min) < 30 min: FALSE") != std::string::npos);
+  assert(compound_led.rendered_appendix.find("sample_size (91000 requests) < 10000 requests: FALSE") != std::string::npos);
+  assert(compound_led.rendered_appendix.find("remaining_error_budget (84%) < 25%: FALSE") != std::string::npos);
+  assert(compound_led.rendered_appendix.find("p99_pct_change (3%) > 10%: FALSE") != std::string::npos);
+
+  const auto where_led = build_zero_token_factual_ledger(
+      "A change freeze started this morning. The service has soaked for 1 h 2 min on canary and "
+      "has served 48,000 requests. Its error rate went from 0.4% to 0.43%, and p99 is 816 ms where it was 800 ms.",
+      "Rollout policy, first match wins. "
+      "1. A change freeze or an open SEV1 anywhere -> stop_for_people. "
+      "2. The soak is under 45 minutes or there are fewer than 25,000 requests -> wait_longer. "
+      "3. P99 is over 5% slower than before -> slow_down. "
+      "4. Otherwise: promote.",
+      gate_opts);
+  assert(where_led.applied);
+  assert(where_led.rendered_appendix.find("is_816_ms_where_it") == std::string::npos);
+  assert(where_led.rendered_appendix.find("active_freeze_or_open_sev1 (freeze=TRUE, open_sev1=FALSE): TRUE") !=
+         std::string::npos);
+  assert(where_led.rendered_appendix.find("soak_duration (62 min) < 45 min: FALSE") != std::string::npos);
+  assert(where_led.rendered_appendix.find("p99_pct_change (2%) > 5%: FALSE") != std::string::npos);
+  std::printf("[PASS] test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger\n");
+}
+
 int main() {
   test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament();
   test_track_a_release_gate_rate_delta_and_complement_intervals();
@@ -1012,5 +1116,6 @@ int main() {
   test_palomar_v2_8_3_subday_hhmm_for_stem_disjoint_anchors_and_utc_stems();
   std::printf("ALL 4-TRACK ZERO-SIT ZERO-TOKEN DETERMINIST & TOURNAMENT TESTS PASSED!\n");
   test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp();
+  test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger();
   return 0;
 }

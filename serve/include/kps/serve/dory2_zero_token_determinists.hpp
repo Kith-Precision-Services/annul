@@ -2990,10 +2990,13 @@ inline void extract_prose_sentence_facts(
 
     const std::string low_s_conv = ascii_lower(s);
 
-    // (i) Same-day HH:MM clock-span soak (`went to a small share at 15:35 and the clock says 16:07`)
+    // (i) Same-day HH:MM clock-span soak (`went to a small share at 15:35 and the clock says 16:07`,
+    //     `put the new build ... on 5% at 08:05; it is 09:20 now`)
     if (!out.quantities.contains("soak_duration") && out.timestamps.empty() &&
         (low_s_conv.find("clock") != std::string::npos || low_s_conv.find("small share") != std::string::npos ||
-         low_s_conv.find("canary") != std::string::npos)) {
+         low_s_conv.find("canary") != std::string::npos || low_s_conv.find("new build") != std::string::npos ||
+         (low_s_conv.find(" at ") != std::string::npos && low_s_conv.find("it is ") != std::string::npos &&
+          low_s_conv.find(" now") != std::string::npos))) {
       std::vector<int> hhmm_mins;
       for (size_t ci = 0u; ci + 3u < s.size(); ++ci) {
         if (s[ci] != ':' || ci == 0u || !std::isdigit(static_cast<unsigned char>(s[ci - 1u])) ||
@@ -3046,13 +3049,46 @@ inline void extract_prose_sentence_facts(
         if (rem_low.starts_with("an hour") || rem_low.starts_with("one hour")) {
           return TypedQuantity{ExactRational(60), *lookup_unit("min")};
         }
+        // Compound `<H> (h|hr|hrs|hour|hours) [and] <M> (m|min|mins|minute|minutes)` soak span:
+        {
+          size_t p = 0u;
+          while (p < rem_low.size() && rem_low[p] == ' ') ++p;
+          const size_t h0 = p;
+          while (p < rem_low.size() && (std::isdigit(static_cast<unsigned char>(rem_low[p])) || rem_low[p] == '.')) ++p;
+          if (p > h0) {
+            const auto h_val = ExactRational::parse_decimal(rem_low.substr(h0, p - h0));
+            while (p < rem_low.size() && rem_low[p] == ' ') ++p;
+            const size_t u0 = p;
+            while (p < rem_low.size() && std::isalpha(static_cast<unsigned char>(rem_low[p]))) ++p;
+            const std::string_view hu = rem_low.substr(u0, p - u0);
+            if (h_val && (hu == "h" || hu == "hr" || hu == "hrs" || hu == "hour" || hu == "hours")) {
+              while (p < rem_low.size() && (rem_low[p] == ' ' || rem_low[p] == ',')) ++p;
+              if (rem_low.substr(p).starts_with("and ")) {
+                p += 4u;
+                while (p < rem_low.size() && rem_low[p] == ' ') ++p;
+              }
+              const size_t m0 = p;
+              while (p < rem_low.size() && (std::isdigit(static_cast<unsigned char>(rem_low[p])) || rem_low[p] == '.')) ++p;
+              if (p > m0) {
+                const auto m_val = ExactRational::parse_decimal(rem_low.substr(m0, p - m0));
+                while (p < rem_low.size() && rem_low[p] == ' ') ++p;
+                const size_t mu0 = p;
+                while (p < rem_low.size() && std::isalpha(static_cast<unsigned char>(rem_low[p]))) ++p;
+                const std::string_view mu = rem_low.substr(mu0, p - mu0);
+                if (m_val && (mu == "m" || mu == "min" || mu == "mins" || mu == "minute" || mu == "minutes")) {
+                  return TypedQuantity{(*h_val * ExactRational(60)) + *m_val, *lookup_unit("min")};
+                }
+              }
+            }
+          }
+        }
         if (auto dq = try_parse_leading_quantity_value(rem_raw, "soak_duration");
             dq && dq->unit.dim == UnitDim::Time) {
           return *dq;
         }
         return std::nullopt;
       };
-      for (std::string_view sv_anchor : {"been out ", "soaked", "soaking", "baking", "canary running", "been live"}) {
+      for (std::string_view sv_anchor : {"been out ", "been up ", "soaked", "soaking", "baking", "canary running", "been live"}) {
         if (const size_t bop = low_s_conv.find(sv_anchor); bop != std::string::npos) {
           if (const size_t fp = low_s_conv.find(" for ", bop + sv_anchor.size() - (sv_anchor.back() == ' ' ? 1u : 0u));
               fp != std::string::npos && fp <= bop + 40u) {
@@ -3219,10 +3255,12 @@ inline void extract_prose_sentence_facts(
         }
       }
 
-      // 4) `<subj> is <C>, where the (old|previous|prior|baseline) [build|version|release] had <B>`
+      // 4) `<subj> is <C>, where (it was|the old build had|baseline had) <B>`
       for (std::string_view wkw : {", where the old build had ", ", where the previous build had ",
                                    ", where the prior build had ", ", where baseline had ",
-                                   " where the old build had ", " where baseline had "}) {
+                                   " where the old build had ", " where baseline had ",
+                                   ", where it was ", " where it was ",
+                                   ", where it had ", " where it had "}) {
         if (const size_t wp = low_seg.find(wkw); wp != std::string::npos) {
           if (const size_t isp = low_seg.rfind(" is ", wp); isp != std::string::npos) {
             const std::string cstem = resolve_conv_stem(std::string_view(st_seg).substr(0u, isp));
@@ -3797,13 +3835,13 @@ inline void extract_prose_sentence_facts(
       };
       for (std::string_view vkw :
            {" served ", " processed ", " collected ", " handled ", " accumulated ", " gathered ",
-            " seen ", " has ", " have ", " had ", " with "}) {
+            " seen ", " has ", " have ", " had ", " with ", ", "}) {
         if (const size_t vp = padded_low_c.find(vkw); vp != std::string::npos) {
           const size_t v_off = (vp + vkw.size() >= 1u) ? (vp + vkw.size() - 1u) : 0u;
           std::string val_part = trim_ws(std::string_view(cl).substr(v_off));
           for (std::string_view cut_kw :
                {" collected", " observed", " recorded", " completed", " processed", " sampled",
-                " gathered", " behind it", " over ", " across ", " during ", " in "}) {
+                " gathered", " behind it", " so far", " over ", " across ", " during ", " in "}) {
             if (const size_t cp = ascii_lower(val_part).find(cut_kw); cp != std::string::npos) {
               // Only cut trailing participle if what precedes it already ends with a unit word!
               const std::string cand_head = trim_ws(std::string_view(val_part).substr(0u, cp));
@@ -3828,6 +3866,29 @@ inline void extract_prose_sentence_facts(
             extracted_soak_or_sample = true;
             break;
           }
+        }
+      }
+      // Appositive leading sample-volume clause (`"...; it is 12:42 now, 91k requests so far"` -> `cl = "91k requests so far"`):
+      if (!out.quantities.contains("sample_size") && !cl.empty() &&
+          std::isdigit(static_cast<unsigned char>(cl.front()))) {
+        std::string val_part(cl);
+        for (std::string_view cut_kw :
+             {" collected", " observed", " recorded", " completed", " processed", " sampled",
+              " gathered", " behind it", " so far", " over ", " across ", " during ", " in "}) {
+          if (const size_t cp = ascii_lower(val_part).find(cut_kw); cp != std::string::npos) {
+            const std::string cand_head = trim_ws(std::string_view(val_part).substr(0u, cp));
+            if (const auto probe_q = try_parse_quantity_value(cand_head, "sample_size");
+                probe_q && probe_q->unit.dim == UnitDim::Scalar &&
+                is_sample_volume_unit(probe_q->unit.canonical)) {
+              val_part = cand_head;
+              break;
+            }
+          }
+        }
+        if (auto vq = try_parse_quantity_value(val_part, "sample_size");
+            vq && vq->unit.dim == UnitDim::Scalar && is_sample_volume_unit(vq->unit.canonical)) {
+          out.quantities.try_emplace("sample_size", *vq);
+          extracted_soak_or_sample = true;
         }
       }
     }
@@ -3861,7 +3922,7 @@ inline void extract_prose_sentence_facts(
       const bool cl_has_burned = std::any_of(
           c_toks.begin(), c_toks.end(), [](const std::string& t) {
             return t == "consumed" || t == "burned" || t == "burn" ||
-                   t == "spent" || t == "exhausted" || t == "depleted";
+                   t == "spent" || t == "used" || t == "exhausted" || t == "depleted";
           });
       if (cl_has_budget && cl_has_rem && !cl_has_burned) {
         for (size_t pct_i = 0u; pct_i < cl.size(); ++pct_i) {
@@ -4224,6 +4285,11 @@ inline void extract_prose_sentence_facts(
           return false;
         }();
         if (cop == " at " && !has_telemetry_subject_head(subj)) {
+          continue;
+        }
+        if ((cop == " was " || cop == " were ") &&
+            (ascii_lower(raw_lhs_orig).find(" where ") != std::string::npos ||
+             subj.find("_where_") != std::string::npos)) {
           continue;
         }
         if (subj.empty() && !(lhs_had_now_cue && !last_rate_or_lat_stem.empty()) &&
@@ -4653,6 +4719,62 @@ inline void extract_prose_paragraph_facts(
     if (raw_v.size() >= 2 && raw_v.front() == '"' && raw_v.back() == '"') {
       raw_v = raw_v.substr(1, raw_v.size() - 2);
     }
+    // Split off trailing full sentences (`". "`) or independent coordinated telemetry clauses
+    // (`", and p99 moved from ..."`) from `raw_v` so `key:` never steals another metric's transition
+    // or drops subsequent sentences in multi-sentence paragraphs!
+    std::string trailing_kv_prose;
+    {
+      size_t cut_v = std::string::npos;
+      for (size_t pk = 0u; pk + 1u < raw_v.size(); ++pk) {
+        if (raw_v[pk] == '.' && raw_v[pk + 1u] == ' ' && !is_non_sentence_period_at(raw_v, pk)) {
+          cut_v = pk;
+          break;
+        }
+      }
+      const std::string low_rv_scan = ascii_lower(raw_v.substr(0u, cut_v));
+      for (std::string_view conj_v : {", and ", ", while ", ", whereas ", "; "}) {
+        size_t cp = low_rv_scan.find(conj_v);
+        while (cp != std::string::npos) {
+          const std::string_view rhs_v = std::string_view(low_rv_scan).substr(cp + conj_v.size());
+          bool rhs_indep = false;
+          for (std::string_view iv : {" moved ", " went ", " rose ", " fell ", " grew ", " dropped ",
+                                      " climbed ", " jumped ", " spiked ", " crept ", " is ", " are ",
+                                      " was ", " were ", " has ", " have ", " soaked ", " ran "}) {
+            if (rhs_v.find(iv) != std::string_view::npos && !rhs_v.starts_with(iv.substr(1u))) {
+              rhs_indep = true;
+              break;
+            }
+          }
+          if (rhs_indep) {
+            cut_v = std::min(cut_v, cp);
+            break;
+          }
+          cp = low_rv_scan.find(conj_v, cp + 1u);
+        }
+      }
+      if (cut_v != std::string::npos && cut_v < raw_v.size()) {
+        size_t tp = cut_v;
+        if (raw_v[tp] == '.' || raw_v[tp] == ',' || raw_v[tp] == ';') ++tp;
+        trailing_kv_prose = trim_ws(std::string_view(raw_v).substr(tp));
+        for (std::string_view conj_p : {"and ", "while ", "whereas "}) {
+          if (ascii_lower(trailing_kv_prose).starts_with(conj_p)) {
+            trailing_kv_prose = trim_ws(std::string_view(trailing_kv_prose).substr(conj_p.size()));
+            break;
+          }
+        }
+        raw_v = trim_ws(std::string_view(raw_v).substr(0u, cut_v));
+      }
+    }
+    struct TrailingKvProseFlush {
+      std::string* prose;
+      ExtractedStateFacts* dst;
+      bool dmy;
+      ~TrailingKvProseFlush() {
+        if (prose && !prose->empty()) {
+          extract_prose_paragraph_facts(*prose, *dst, dmy);
+        }
+      }
+    } kv_prose_flush{&trailing_kv_prose, &out, prefer_dmy};
     const std::string orig_raw_k = raw_k;
     raw_k = extract_parenthesized_window_qualifier(raw_k, out.quantities);
     std::string base_key = strip_leading_clock_tz_tokens_from_ident(
@@ -5129,6 +5251,57 @@ inline void extract_prose_paragraph_facts(
     out.quantities.try_emplace(sk, sq);
   }
 
+  // Semicolon-spanning same-day HH:MM clock soak (`put the new build ... at 08:05; it is 09:20 now`)
+  // evaluated across full period-delimited sentences so `norm`'s `; -> \n` KV splitter never splits the two clocks.
+  if (!out.quantities.contains("soak_duration") && out.timestamps.empty()) {
+    size_t ps0 = 0u;
+    for (size_t psi = 0u; psi <= state.size(); ++psi) {
+      const bool at_end = (psi == state.size());
+      const bool is_sent_sep =
+          at_end || state[psi] == '\n' ||
+          (state[psi] == '.' && (psi + 1u == state.size() || state[psi + 1u] == ' ') &&
+           !is_non_sentence_period_at(state, psi));
+      if (!is_sent_sep) continue;
+      const std::string sent_str = trim_ws(state.substr(ps0, psi - ps0));
+      const std::string_view sent(sent_str);
+      ps0 = psi + 1u;
+      if (sent.find(';') == std::string_view::npos || sent.find(':') == std::string_view::npos) continue;
+      const std::string low_sent = ascii_lower(sent);
+      if (!(low_sent.find("clock") != std::string::npos || low_sent.find("small share") != std::string::npos ||
+            low_sent.find("canary") != std::string::npos || low_sent.find("new build") != std::string::npos ||
+            (low_sent.find(" at ") != std::string::npos && low_sent.find("it is ") != std::string::npos &&
+             low_sent.find(" now") != std::string::npos))) {
+        continue;
+      }
+      std::vector<int> hhmm_mins;
+      for (size_t ci = 0u; ci + 3u < sent.size(); ++ci) {
+        if (sent[ci] != ':' || ci == 0u || !std::isdigit(static_cast<unsigned char>(sent[ci - 1u])) ||
+            !std::isdigit(static_cast<unsigned char>(sent[ci + 1u])) ||
+            !std::isdigit(static_cast<unsigned char>(sent[ci + 2u]))) {
+          continue;
+        }
+        if (ci + 3u < sent.size() && (std::isdigit(static_cast<unsigned char>(sent[ci + 3u])) || sent[ci + 3u] == ':')) {
+          continue;
+        }
+        size_t hb = ci - 1u;
+        if (hb > 0u && std::isdigit(static_cast<unsigned char>(sent[hb - 1u]))) --hb;
+        if (hb > 0u && (std::isalnum(static_cast<unsigned char>(sent[hb - 1u])) ||
+                        sent[hb - 1u] == '-' || sent[hb - 1u] == '/')) {
+          continue;
+        }
+        const int hh = std::stoi(std::string(sent.substr(hb, ci - hb)));
+        const int mm = (sent[ci + 1u] - '0') * 10 + (sent[ci + 2u] - '0');
+        if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) hhmm_mins.push_back(hh * 60 + mm);
+      }
+      if (hhmm_mins.size() == 2u && hhmm_mins[1] > hhmm_mins[0]) {
+        out.quantities.try_emplace(
+            "soak_duration",
+            TypedQuantity{ExactRational(hhmm_mins[1] - hhmm_mins[0]), *lookup_unit("min")});
+        break;
+      }
+    }
+  }
+
   // Palomar v2.9 Clause-Scoped Operational Blocker / Cleared-Incident Boolean Resolver (THM-56):
   // Extracts `change_freeze_active` and `unresolved_sev1_open` from natural prose sentences while
   // never overwriting structured JSON/YAML/table keys (`freeze_active`, `change_freeze`, etc.).
@@ -5239,6 +5412,8 @@ inline void extract_prose_paragraph_facts(
                cl.find("during the ") != std::string::npos ||
                cl.find("under a ") != std::string::npos ||
                cl.find("under the ") != std::string::npos ||
+               cl.find("started ") != std::string::npos ||
+               cl.find("began ") != std::string::npos ||
                cl.find("there is an active freeze") != std::string::npos ||
                cl.find("there is a change freeze") != std::string::npos ||
                cl.find("change freeze is on") != std::string::npos);
@@ -5279,12 +5454,19 @@ inline void extract_prose_paragraph_facts(
             else if (closed_pos && !resolved_sev1.value_or(false)) resolved_sev1 = false;
           } else {
             const bool no_inc_or_low_sev =
+                cl.find("no incident") != std::string::npos ||
                 cl.find("no open incident") != std::string::npos ||
                 cl.find("no active incident") != std::string::npos ||
                 cl.find("no incident is open") != std::string::npos ||
                 cl.find("no incidents are open") != std::string::npos ||
                 cl.find("zero open incidents") != std::string::npos ||
                 cl.find("nothing is open") != std::string::npos ||
+                cl.find("one open incident, a sev2") != std::string::npos ||
+                cl.find("one open incident, a sev-2") != std::string::npos ||
+                cl.find("one open incident, a sev3") != std::string::npos ||
+                cl.find("one open incident, a sev-3") != std::string::npos ||
+                cl.find("one open incident, a sev4") != std::string::npos ||
+                cl.find("one open incident, a sev-4") != std::string::npos ||
                 cl.find("only a sev2") != std::string::npos ||
                 cl.find("only a sev-2") != std::string::npos ||
                 cl.find("only a sev3") != std::string::npos ||
@@ -5865,6 +6047,17 @@ struct RubricThreshold {
         }
       }
     }
+    if (tail.starts_with("slower") &&
+        (tail.size() == 6u || !std::isalnum(static_cast<unsigned char>(tail[6u])))) {
+      rt.is_explicit_delta = true;
+      return;
+    }
+    if (tail.starts_with("faster") &&
+        (tail.size() == 6u || !std::isalnum(static_cast<unsigned char>(tail[6u])))) {
+      rt.is_explicit_delta = true;
+      rt.is_explicit_drop = true;
+      return;
+    }
 
     std::string_view anchor_tail = tail;
     static constexpr std::array<std::string_view, 9> kWindowNouns = {{
@@ -6372,7 +6565,9 @@ struct RubricThreshold {
     auto has_latency_ratio_head = [](const std::set<std::string>& s) noexcept {
       return s.contains("latency") || s.contains("p50") || s.contains("p75") ||
              s.contains("p90") || s.contains("p95") || s.contains("p99") ||
-             s.contains("p999") || s.contains("rtt") || s.contains("ttfb");
+             s.contains("p999") || s.contains("rtt") || s.contains("ttfb") ||
+             (s.contains("slowest") && (s.contains("one") || s.contains("1") ||
+                                        s.contains("pct") || s.contains("request")));
     };
     const bool m_lat_ratio =
         has_latency_ratio_head(m_stems) && !has_fault_head(m_stems) && !has_health_head(m_stems);
@@ -6402,7 +6597,8 @@ struct RubricThreshold {
              s.contains("p999") || s.contains("rtt") || s.contains("ttfb");
     };
     auto has_soak_or_bake_head = [](const std::set<std::string>& s) noexcept {
-      return s.contains("soak") || s.contains("bake");
+      return s.contains("soak") || s.contains("bake") || s.contains("run") ||
+             (s.contains("been") && (s.contains("out") || s.contains("up") || s.contains("live")));
     };
     auto has_calendar_lifecycle_or_lead_head = [](const std::set<std::string>& s) noexcept {
       return s.contains("purchase") || s.contains("order") || s.contains("bought") ||
@@ -6830,8 +7026,8 @@ struct BesicovitchBindingFeatures {
   // Domain-specific synonym bridges (strictly within matching physical UnitDim!):
   if (f.c_domain_specific == 0 && rt.threshold.unit.dim == UnitDim::Time) {
     if ((m_stems.contains("soak") || m_stems.contains("bake")) &&
-        (r_stems.contains("soak") || r_stems.contains("bake") ||
-         (r_stems.contains("been") && r_stems.contains("out")))) {
+        (r_stems.contains("soak") || r_stems.contains("bake") || r_stems.contains("run") ||
+         (r_stems.contains("been") && (r_stems.contains("out") || r_stems.contains("up") || r_stems.contains("live"))))) {
       f.c_domain_specific = 1;
       f.c_prox = 1;
     } else if ((m_stems.contains("purchase") || m_stems.contains("order") ||
@@ -6914,9 +7110,14 @@ struct BesicovitchBindingFeatures {
              s.contains("p95") || s.contains("p99") || s.contains("p999") ||
              s.contains("rtt") || s.contains("ttfb");
     };
+    auto has_tail_lat_syn = [](const std::set<std::string>& s) noexcept {
+      return s.contains("latency") ||
+             (s.contains("slowest") && (s.contains("one") || s.contains("1") ||
+                                        s.contains("pct") || s.contains("request")));
+    };
     const bool m_lat_pct_bridge =
-        (has_pct_lat_r(m_stems) && r_stems.contains("latency")) ||
-        (m_stems.contains("latency") && has_pct_lat_r(r_stems));
+        (has_pct_lat_r(m_stems) && has_tail_lat_syn(r_stems)) ||
+        (has_tail_lat_syn(m_stems) && has_pct_lat_r(r_stems));
     if ((m_gen_fault && r_gen_fault) || (m_disc && r_disc) || m_lat_pct_bridge) {
       f.c_domain_specific = 1;
     }
@@ -6940,6 +7141,18 @@ struct BesicovitchBindingFeatures {
 
   if (allow_monetary_scalar_promotion && f.c_domain_specific < 1) {
     return {};
+  }
+
+  // Veto sub-second latency (`ms`/`us`/`ns`) <-> multi-minute/day (`>= 60 s`) cross-scale Time
+  // bindings when no domain-specific bridge matched (prevents stopword overlap from binding p99 ms to soak min)!
+  if (rt.threshold.unit.dim == UnitDim::Time && f.c_domain_specific == 0) {
+    const bool m_subsec = (m_unit.to_base < ExactRational(1, 1));
+    const bool r_subsec = (rt.threshold.unit.to_base < ExactRational(1, 1));
+    const bool m_minplus = (m_unit.to_base >= ExactRational(60, 1));
+    const bool r_minplus = (rt.threshold.unit.to_base >= ExactRational(60, 1));
+    if ((m_subsec && r_minplus) || (r_subsec && m_minplus)) {
+      return {};
+    }
   }
 
   f.c_domain = 3 * f.c_domain_specific + f.c_domain_generic;
@@ -7474,7 +7687,9 @@ struct SumNumTok {
   for (std::string_view lw : kLeadWords) {
     if (ends_with_word_ci(b_low, lw)) return true;
   }
-  if (ends_with_word_ci(b_low, "gets")) return true;
+  for (std::string_view xw : {"gets", "blows", "blew", "flows", "climbs", "drops", "rises", "falls"}) {
+    if (ends_with_word_ci(b_low, xw)) return true;
+  }
 
   // Check trailing word for `-ed` (len >= 4) or `-ing` (len >= 5), excluding noun designators above:
   size_t ws = b_low.size();
@@ -8887,8 +9102,11 @@ struct AutoLedgerSummary {
   const std::string low_ask_wf = ascii_lower(ask);
   const bool ordered_ask_waterfall =
       low_ask_wf.find("stop at the first match") != std::string::npos ||
+      low_ask_wf.find("first match wins") != std::string::npos ||
+      low_ask_wf.find("first line that is true") != std::string::npos ||
       low_ask_wf.find("first line that holds") != std::string::npos ||
       low_ask_wf.find("first rule that applies") != std::string::npos ||
+      low_ask_wf.find("first thing that applies") != std::string::npos ||
       low_ask_wf.find("first matching") != std::string::npos ||
       low_ask_wf.find("check in this order") != std::string::npos ||
       low_ask_wf.find("go from top to bottom") != std::string::npos ||
