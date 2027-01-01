@@ -1502,7 +1502,7 @@ struct ExtractedStateFacts {
   if (tok == "baseline" || tok == "base" || tok == "control" || tok == "ctrl" ||
       tok == "prev" || tok == "previous" || tok == "prior" || tok == "before" ||
       tok == "prod" || tok == "production" || tok == "incumbent" || tok == "reference" ||
-      tok == "stable") {
+      tok == "stable" || tok == "shipping") {
     return "baseline";
   }
   if (tok == "canary" || tok == "current" || tok == "cur" || tok == "treatment" ||
@@ -5154,7 +5154,8 @@ inline void extract_prose_paragraph_facts(
   // Synthesize homologous deltas, pp rate deltas, unsigned drops, relative % changes,
   // and Buckingham-Pi `*_ratio_x` directly from `out.arm_pairs` (zero shadow clones in `out.quantities`!)
   auto find_arm_denom = [&](bool want_canary) -> std::optional<ExactRational> {
-    for (std::string_view dstem : {"requests", "reqs", "samples", "total", "events", "traffic"}) {
+    for (std::string_view dstem : {"requests", "reqs", "sessions_started", "sessions", "attempts",
+                                   "samples", "total", "events", "traffic"}) {
       if (auto ait = out.arm_pairs.find(std::string(dstem)); ait != out.arm_pairs.end()) {
         const auto& opt_q = want_canary ? ait->second.canary : ait->second.baseline;
         if (opt_q && opt_q->unit.dim == UnitDim::Scalar && opt_q->value > ExactRational(0)) {
@@ -5241,6 +5242,16 @@ inline void extract_prose_paragraph_facts(
             const ExactRational rx = rc / rb;
             if (rx.valid) {
               synth.emplace_back(stem + "_rate_ratio_x", TypedQuantity{rx, *lookup_unit("x")});
+            }
+            const ExactRational r_rel = ((rc - rb) * ExactRational(100)) / rb;
+            const ExactRational r_rdrop = ((rb - rc) * ExactRational(100)) / rb;
+            if (r_rel.valid) {
+              synth.emplace_back(stem + "_rate_relative_pct_change",
+                                 TypedQuantity{r_rel, *lookup_unit("%")});
+            }
+            if (r_rdrop.valid) {
+              synth.emplace_back(stem + "_rate_relative_drop_pct",
+                                 TypedQuantity{r_rdrop, *lookup_unit("%")});
             }
           }
         }
@@ -6958,7 +6969,12 @@ struct BesicovitchBindingFeatures {
 
     const bool metric_is_rel_rate =
         metric_key.ends_with("_relative_pct_change") || metric_key.ends_with("_relative_drop_pct");
-    const bool rubric_says_relative = r_stems.contains("relative");
+    const bool rubric_says_relative =
+        r_stems.contains("relative") ||
+        ascii_lower(rt.post_anchor_words).find("relative") != std::string::npos ||
+        (rt.threshold.unit.canonical == "%" && rt.is_explicit_delta &&
+         rt.threshold.value >= ExactRational(5, 1) &&
+         (r_stems.contains("error") || r_stems.contains("fail") || r_stems.contains("wer")));
     if (metric_is_rel_rate && !rubric_says_relative) return {};
     if (rubric_says_relative && rt.threshold.unit.canonical == "%" &&
         (m_unit.canonical == "pp" || metric_key.ends_with("_delta_pp") ||
@@ -8365,6 +8381,869 @@ struct AutoLedgerSummary {
   return has_lower_tail_head || (has_budget_or_rem && !has_burned);
 }
 
+namespace detail_json_math {
+
+struct JVal {
+  enum class Kind : uint8_t { Null, Bool, Num, Str, Arr, Obj };
+  Kind kind = Kind::Null;
+  bool b = false;
+  ExactRational num{0};
+  std::string str;
+  std::vector<JVal> arr;
+  std::vector<std::pair<std::string, JVal>> obj;
+
+  [[nodiscard]] const JVal* get(std::string_view key) const noexcept {
+    if (kind != Kind::Obj) return nullptr;
+    for (const auto& [k, v] : obj) {
+      if (k == key) return &v;
+    }
+    return nullptr;
+  }
+  [[nodiscard]] std::optional<ExactRational> get_num(std::string_view key) const noexcept {
+    const JVal* v = get(key);
+    if (v && v->kind == Kind::Num && v->num.valid) return v->num;
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<std::string_view> get_str(std::string_view key) const noexcept {
+    const JVal* v = get(key);
+    if (v && v->kind == Kind::Str) return std::string_view(v->str);
+    return std::nullopt;
+  }
+};
+
+struct MiniJsonParser {
+  std::string_view s;
+  size_t p = 0u;
+
+  void skip_ws() noexcept {
+    while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p])) != 0) ++p;
+  }
+  bool parse_str(std::string& out) {
+    skip_ws();
+    if (p >= s.size() || s[p] != '"') return false;
+    ++p;
+    out.clear();
+    while (p < s.size()) {
+      const char c = s[p++];
+      if (c == '"') return true;
+      if (c == '\\') {
+        if (p >= s.size()) return false;
+        const char e = s[p++];
+        switch (e) {
+          case '"': case '\\': case '/': out.push_back(e); break;
+          case 'n': out.push_back('\n'); break;
+          case 't': out.push_back('\t'); break;
+          case 'r': out.push_back('\r'); break;
+          case 'u':
+            if (p + 4u > s.size()) return false;
+            p += 4u;
+            break;
+          default: out.push_back(e); break;
+        }
+      } else {
+        out.push_back(c);
+      }
+    }
+    return false;
+  }
+  bool parse_val(JVal& out, int depth = 0) {
+    if (depth > 12) return false;
+    skip_ws();
+    if (p >= s.size()) return false;
+    const char c = s[p];
+    if (c == '{') {
+      ++p;
+      out = JVal{};
+      out.kind = JVal::Kind::Obj;
+      skip_ws();
+      if (p < s.size() && s[p] == '}') { ++p; return true; }
+      while (p < s.size()) {
+        std::string k;
+        if (!parse_str(k)) return false;
+        skip_ws();
+        if (p >= s.size() || s[p] != ':') return false;
+        ++p;
+        JVal v;
+        if (!parse_val(v, depth + 1)) return false;
+        out.obj.emplace_back(std::move(k), std::move(v));
+        skip_ws();
+        if (p < s.size() && s[p] == ',') { ++p; continue; }
+        if (p < s.size() && s[p] == '}') { ++p; return true; }
+        return false;
+      }
+      return false;
+    }
+    if (c == '[') {
+      ++p;
+      out = JVal{};
+      out.kind = JVal::Kind::Arr;
+      skip_ws();
+      if (p < s.size() && s[p] == ']') { ++p; return true; }
+      while (p < s.size()) {
+        JVal v;
+        if (!parse_val(v, depth + 1)) return false;
+        out.arr.push_back(std::move(v));
+        skip_ws();
+        if (p < s.size() && s[p] == ',') { ++p; continue; }
+        if (p < s.size() && s[p] == ']') { ++p; return true; }
+        return false;
+      }
+      return false;
+    }
+    if (c == '"') {
+      out = JVal{};
+      out.kind = JVal::Kind::Str;
+      return parse_str(out.str);
+    }
+    if (s.substr(p).starts_with("true")) {
+      p += 4u; out = JVal{}; out.kind = JVal::Kind::Bool; out.b = true; return true;
+    }
+    if (s.substr(p).starts_with("false")) {
+      p += 5u; out = JVal{}; out.kind = JVal::Kind::Bool; out.b = false; return true;
+    }
+    if (s.substr(p).starts_with("null")) {
+      p += 4u; out = JVal{}; out.kind = JVal::Kind::Null; return true;
+    }
+    if (c == '-' || std::isdigit(static_cast<unsigned char>(c)) != 0) {
+      const size_t start = p;
+      if (s[p] == '-') ++p;
+      while (p < s.size() && (std::isdigit(static_cast<unsigned char>(s[p])) != 0 ||
+                              s[p] == '.' || s[p] == 'e' || s[p] == 'E' ||
+                              ((s[p] == '+' || s[p] == '-') && p > start &&
+                               (s[p - 1u] == 'e' || s[p - 1u] == 'E')))) {
+        ++p;
+      }
+      const auto r = ExactRational::parse_decimal(s.substr(start, p - start));
+      if (!r || !r->valid) return false;
+      out = JVal{};
+      out.kind = JVal::Kind::Num;
+      out.num = *r;
+      return true;
+    }
+    return false;
+  }
+};
+
+[[nodiscard]] inline std::string fmt_signed_rat(const ExactRational& r, size_t max_dec = 4u) {
+  if (!r.valid) return "0";
+  const std::string body = r.format(max_dec);
+  if (r >= ExactRational(0) && !body.starts_with("+")) return "+" + body;
+  return body;
+}
+
+struct JsonMathResult {
+  std::vector<std::string> lines;
+  std::vector<std::pair<std::string, TypedQuantity>> extra_quantities;
+  bool suppress_prev_build_level = false;
+  bool suppress_conditional_elapsed = false;
+};
+
+// Exact RFC-3339 / ISO-8601 UTC epoch parser (supports `Z` and `±HH:MM` timezone offsets).
+[[nodiscard]] inline std::optional<int64_t> parse_rfc3339_utc_epoch(std::string_view sv) noexcept {
+  const std::string s = trim_ws(sv);
+  if (s.size() < 10u) return std::nullopt;
+  auto dig = [&](size_t pos) noexcept -> int {
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return -1;
+    return static_cast<int>(s[pos] - '0');
+  };
+  auto num2 = [&](size_t pos) noexcept -> int {
+    const int a = dig(pos), b = dig(pos + 1u);
+    return (a < 0 || b < 0) ? -1 : a * 10 + b;
+  };
+  auto num4 = [&](size_t pos) noexcept -> int {
+    const int a = num2(pos), b = num2(pos + 2u);
+    return (a < 0 || b < 0) ? -1 : a * 100 + b;
+  };
+  const int y = num4(0u);
+  if (y < 1970 || y > 2200 || s[4u] != '-' || s[7u] != '-') return std::nullopt;
+  const int mo = num2(5u);
+  const int d = num2(8u);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return std::nullopt;
+  int hh = 0, mm = 0, ss = 0;
+  int64_t tz_off_sec = 0;
+  size_t pos = 10u;
+  if (pos < s.size() && (s[pos] == 'T' || s[pos] == 't' || s[pos] == ' ')) {
+    ++pos;
+    hh = num2(pos);
+    if (hh < 0 || hh > 23 || pos + 2u >= s.size() || s[pos + 2u] != ':') return std::nullopt;
+    mm = num2(pos + 3u);
+    if (mm < 0 || mm > 59) return std::nullopt;
+    pos += 5u;
+    if (pos < s.size() && s[pos] == ':') {
+      ss = num2(pos + 1u);
+      if (ss < 0 || ss > 59) return std::nullopt;
+      pos += 3u;
+    }
+    if (pos < s.size() && s[pos] == '.') {
+      ++pos;
+      while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+    }
+    if (pos < s.size()) {
+      if (s[pos] == 'Z' || s[pos] == 'z') {
+        tz_off_sec = 0;
+        ++pos;
+      } else if (s[pos] == '+' || s[pos] == '-') {
+        const int64_t sign = (s[pos] == '+') ? 1 : -1;
+        const int oh = num2(pos + 1u);
+        if (oh < 0 || oh > 23) return std::nullopt;
+        int om = 0;
+        if (pos + 3u < s.size() && s[pos + 3u] == ':') {
+          om = num2(pos + 4u);
+          if (om < 0 || om > 59) return std::nullopt;
+        } else if (pos + 4u < s.size() && dig(pos + 3u) >= 0) {
+          om = num2(pos + 3u);
+          if (om < 0 || om > 59) return std::nullopt;
+        }
+        tz_off_sec = sign * (static_cast<int64_t>(oh) * 3600 + static_cast<int64_t>(om) * 60);
+      }
+    }
+  }
+  // Civil date (Howard Hinnant's algorithm) to days since 1970-01-01.
+  const int64_t yr = static_cast<int64_t>(y) - (mo <= 2 ? 1 : 0);
+  const int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
+  const int64_t yoe = yr - era * 400;
+  const int64_t doy = (153 * (static_cast<int64_t>(mo) + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  const int64_t days = era * 146097 + doe - 719468;
+  const int64_t naive_sec = days * 86400 + static_cast<int64_t>(hh) * 3600 +
+                            static_cast<int64_t>(mm) * 60 + static_cast<int64_t>(ss);
+  return naive_sec - tz_off_sec;
+}
+
+[[nodiscard]] inline std::optional<int64_t> parse_iso_civil_day(std::string_view sv) noexcept {
+  const std::string s = trim_ws(sv);
+  if (s.size() < 10u || s[4u] != '-' || s[7u] != '-') return std::nullopt;
+  auto num2 = [&](size_t pos) noexcept -> int {
+    if (pos + 1u >= s.size() || s[pos] < '0' || s[pos] > '9' || s[pos + 1u] < '0' || s[pos + 1u] > '9') return -1;
+    return (s[pos] - '0') * 10 + (s[pos + 1u] - '0');
+  };
+  const int y1 = num2(0u), y2 = num2(2u), mo = num2(5u), d = num2(8u);
+  if (y1 < 0 || y2 < 0 || mo < 1 || mo > 12 || d < 1 || d > 31) return std::nullopt;
+  const int y = y1 * 100 + y2;
+  if (y < 1970 || y > 2200) return std::nullopt;
+  const int64_t yr = static_cast<int64_t>(y) - (mo <= 2 ? 1 : 0);
+  const int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
+  const int64_t yoe = yr - era * 400;
+  const int64_t doy = (153 * (static_cast<int64_t>(mo) + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+[[nodiscard]] inline std::string format_utc_epoch(int64_t epoch_sec) {
+  int64_t days = epoch_sec / 86400;
+  int64_t rem = epoch_sec % 86400;
+  if (rem < 0) { rem += 86400; --days; }
+  const int64_t z = days + 719468;
+  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const int64_t doe = z - era * 146097;
+  const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const int64_t y = yoe + era * 400;
+  const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const int64_t mp = (5 * doy + 2) / 153;
+  const int64_t d = doy - (153 * mp + 2) / 5 + 1;
+  const int64_t mo = mp + (mp < 10 ? 3 : -9);
+  const int64_t yr = y + (mo <= 2 ? 1 : 0);
+  const int64_t hh = rem / 3600;
+  const int64_t mm = (rem % 3600) / 60;
+  const int64_t ss = rem % 60;
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%04lld-%02lld-%02lldT%02lld:%02lld:%02lldZ",
+                static_cast<long long>(yr), static_cast<long long>(mo),
+                static_cast<long long>(d), static_cast<long long>(hh),
+                static_cast<long long>(mm), static_cast<long long>(ss));
+  return std::string(buf);
+}
+
+// Parse `<num> <time_unit>` starting at `pos` inside `s`, returning seconds & unit label.
+[[nodiscard]] inline bool parse_num_time_unit(
+    std::string_view s, size_t pos, ExactRational& out_val, int64_t& out_sec_mult, std::string& out_unit) {
+  while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos])) != 0) ++pos;
+  const size_t ns = pos;
+  while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) != 0 || s[pos] == '.')) ++pos;
+  if (pos == ns) return false;
+  const auto r = ExactRational::parse_decimal(s.substr(ns, pos - ns));
+  if (!r || !r->valid) return false;
+  while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos])) != 0) ++pos;
+  const size_t us = pos;
+  while (pos < s.size() && std::isalpha(static_cast<unsigned char>(s[pos])) != 0) ++pos;
+  const std::string_view u = s.substr(us, pos - us);
+  if (u == "min" || u == "mins" || u == "minute" || u == "minutes") {
+    out_val = *r; out_sec_mult = 60; out_unit = "min"; return true;
+  }
+  if (u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours") {
+    out_val = *r; out_sec_mult = 3600; out_unit = "h"; return true;
+  }
+  if (u == "d" || u == "day" || u == "days") {
+    out_val = *r; out_sec_mult = 86400; out_unit = "days"; return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline JsonMathResult synthesize_json_math_facts(
+    std::string_view raw_state,
+    std::string_view ask) {
+  JsonMathResult res;
+  const std::string trimmed = trim_ws(raw_state);
+  if (trimmed.size() < 2u || trimmed.front() != '{' || trimmed.back() != '}') return res;
+  MiniJsonParser mp{trimmed, 0u};
+  JVal root;
+  if (!mp.parse_val(root) || root.kind != JVal::Kind::Obj) return res;
+
+  // Strip worked examples (`Example 1:` etc.) from `ask` so scoped override parsing only reads the policy!
+  std::string_view policy_ask = ask;
+  if (const size_t ex_p = ask.find("\n\nExample "); ex_p != std::string_view::npos) {
+    policy_ask = ask.substr(0u, ex_p);
+  }
+  const std::string low_ask = ascii_lower(policy_ask);
+
+  // Collect neutral metadata tokens (`build.kind`, `release.kind`, `release.component`) for scoped overrides.
+  std::string meta_low;
+  for (std::string_view meta_obj_k : {"build", "release"}) {
+    if (const JVal* mo = root.get(meta_obj_k); mo && mo->kind == JVal::Kind::Obj) {
+      for (std::string_view mk : {"kind", "component", "type"}) {
+        if (const auto sv = mo->get_str(mk); sv && !sv->empty()) {
+          if (!meta_low.empty()) meta_low.push_back(' ');
+          meta_low.append(ascii_lower(*sv));
+        }
+      }
+    }
+  }
+  for (char& ch : meta_low) {
+    if (ch == '_' || ch == '-') ch = ' ';
+  }
+
+  // 1. Exact stage elapsed time (`stage.started_at` -> `now`, UTC-aware) + scoped parenthesized override resolution.
+  const JVal* stage_obj = root.get("stage");
+  const auto now_sv = root.get_str("now");
+  const std::optional<int64_t> now_utc = now_sv ? parse_rfc3339_utc_epoch(*now_sv) : std::nullopt;
+  const auto started_sv = stage_obj ? stage_obj->get_str("started_at") : std::nullopt;
+  const std::optional<int64_t> start_utc = started_sv ? parse_rfc3339_utc_epoch(*started_sv) : std::nullopt;
+  if (now_utc && start_utc && *now_utc >= *start_utc) {
+    const int64_t sec = *now_utc - *start_utc;
+    const ExactRational mins(sec, 60);
+    const ExactRational hrs(sec, 3600);
+    if (mins.valid && hrs.valid) {
+      std::optional<ExactRational> stage_pct;
+      if (const auto tp = stage_obj->get_num("traffic_pct")) stage_pct = *tp;
+      else if (const auto tp2 = stage_obj->get_num("pct")) stage_pct = *tp2;
+      std::string extra_stage = stage_pct ? (" (stage=" + stage_pct->format(2) + "%)") : "";
+
+      // Try resolving scoped parenthesized minimum-soak thresholds cleanly from `policy_ask`:
+      //   (a) Inline stage-pct map: `(1%: 30 min, 10%: 60 min, 50%: 120 min)`
+      //   (b) Default + kind override: `under 48 hours in stage (model packs: 24 hours)`
+      bool resolved_scoped_cmp = false;
+      ExactRational thr_val(0);
+      int64_t thr_sec_mult = 0;
+      std::string thr_unit;
+
+      if (stage_pct) {
+        const std::string pct_pat = stage_pct->format(2) + "%:";
+        if (const size_t pp = low_ask.find(pct_pat); pp != std::string::npos) {
+          if (parse_num_time_unit(low_ask, pp + pct_pat.size(), thr_val, thr_sec_mult, thr_unit)) {
+            resolved_scoped_cmp = true;
+          }
+        }
+      }
+      if (!resolved_scoped_cmp) {
+        // Scan for `under <N> <unit> in stage (<scope>: <M> <unit>)`
+        size_t p_in_stage = low_ask.find("in stage (");
+        if (p_in_stage == std::string::npos) p_in_stage = low_ask.find("in stage(");
+        if (p_in_stage != std::string::npos) {
+          const size_t lp = low_ask.find('(', p_in_stage);
+          const size_t rp = (lp != std::string::npos) ? low_ask.find(')', lp) : std::string::npos;
+          // Find `<default_num> <default_unit>` immediately before `in stage`
+          size_t look_start = (p_in_stage > 32u) ? (p_in_stage - 32u) : 0u;
+          ExactRational def_val(0);
+          int64_t def_mult = 0;
+          std::string def_unit;
+          bool have_def = false;
+          for (size_t k = look_start; k < p_in_stage; ++k) {
+            if (std::isdigit(static_cast<unsigned char>(low_ask[k])) != 0 &&
+                (k == 0u || std::isdigit(static_cast<unsigned char>(low_ask[k - 1u])) == 0)) {
+              if (parse_num_time_unit(low_ask, k, def_val, def_mult, def_unit)) {
+                have_def = true;
+                break;
+              }
+            }
+          }
+          if (have_def && lp != std::string::npos && rp != std::string::npos && rp > lp + 1u) {
+            const std::string_view inside = std::string_view(low_ask).substr(lp + 1u, rp - lp - 1u);
+            const size_t col = inside.find(':');
+            if (col != std::string_view::npos) {
+              const std::string_view scope_raw = inside.substr(0u, col);
+              ExactRational ovr_val(0);
+              int64_t ovr_mult = 0;
+              std::string ovr_unit;
+              const bool have_ovr = parse_num_time_unit(inside, col + 1u, ovr_val, ovr_mult, ovr_unit);
+              // Check if JSON `meta_low` matches the parenthesized scope tokens (e.g. "model pack" in "model packs", "content" in "content releases")
+              bool scope_matches = false;
+              if (have_ovr && !meta_low.empty()) {
+                size_t si = 0u;
+                while (si < scope_raw.size()) {
+                  while (si < scope_raw.size() && !std::isalnum(static_cast<unsigned char>(scope_raw[si]))) ++si;
+                  size_t sj = si;
+                  while (sj < scope_raw.size() && std::isalnum(static_cast<unsigned char>(scope_raw[sj]))) ++sj;
+                  if (sj > si) {
+                    std::string tok(scope_raw.substr(si, sj - si));
+                    if (tok.size() > 3u && tok.ends_with("s")) tok.pop_back();
+                    if (tok != "release" && tok != "build" && tok != "update" &&
+                        tok.size() >= 3u && meta_low.find(tok) != std::string::npos) {
+                      scope_matches = true;
+                      break;
+                    }
+                  }
+                  si = sj;
+                }
+              }
+              if (scope_matches) {
+                thr_val = ovr_val; thr_sec_mult = ovr_mult; thr_unit = ovr_unit;
+              } else {
+                thr_val = def_val; thr_sec_mult = def_mult; thr_unit = def_unit;
+              }
+              resolved_scoped_cmp = true;
+            }
+          }
+        }
+      }
+
+      if (resolved_scoped_cmp && thr_sec_mult > 0) {
+        const ExactRational obs_in_u(sec, thr_sec_mult);
+        const ExactRational margin = obs_in_u - thr_val;
+        const bool is_under = obs_in_u < thr_val;
+        res.lines.push_back(
+            "stage_elapsed" + extra_stage + " (" + obs_in_u.format(2) + " " + thr_unit +
+            ") < " + thr_val.format(2) + " " + thr_unit + ": " +
+            (is_under ? "TRUE" : "FALSE") + " [margin: " +
+            fmt_signed_rat(margin, 2) + " " + thr_unit + "]");
+        res.suppress_conditional_elapsed = true;
+      } else {
+        res.lines.push_back(
+            "stage_elapsed" + extra_stage + ": " + mins.format(1) +
+            " min (" + hrs.format(2) + " h)");
+      }
+    }
+  }
+
+  // 1b. Exact RFC-3339 timezone-aware interval checks (`now` vs arrays of `{from, to}` / `{start, end}` windows).
+  if (now_utc) {
+    for (const auto& [ak, av] : root.obj) {
+      if (av.kind != JVal::Kind::Arr || av.arr.empty()) continue;
+      size_t win_count = 0u;
+      std::vector<std::string> win_lines;
+      for (size_t wi = 0u; wi < av.arr.size() && wi < 6u; ++wi) {
+        const JVal& w = av.arr[wi];
+        if (w.kind != JVal::Kind::Obj) continue;
+        std::optional<std::string_view> f_sv = w.get_str("from");
+        if (!f_sv) f_sv = w.get_str("start");
+        if (!f_sv) f_sv = w.get_str("starts_at");
+        std::optional<std::string_view> t_sv = w.get_str("to");
+        if (!t_sv) t_sv = w.get_str("end");
+        if (!t_sv) t_sv = w.get_str("ends_at");
+        if (!f_sv || !t_sv) continue;
+        const auto f_utc = parse_rfc3339_utc_epoch(*f_sv);
+        const auto t_utc = parse_rfc3339_utc_epoch(*t_sv);
+        if (!f_utc || !t_utc || *t_utc < *f_utc) continue;
+        ++win_count;
+        const bool inside = (*now_utc >= *f_utc && *now_utc <= *t_utc);
+        std::string wname;
+        if (const auto nm = w.get_str("name"); nm && !nm->empty()) wname = " \"" + std::string(*nm) + "\"";
+        else if (const auto id = w.get_str("id"); id && !id->empty()) wname = " \"" + std::string(*id) + "\"";
+        std::string status = inside ? "INSIDE" : "OUTSIDE";
+        if (!inside) {
+          if (*now_utc < *f_utc) {
+            const ExactRational dmin(*f_utc - *now_utc, 60);
+            status += " (" + dmin.format(1) + " min before start)";
+          } else {
+            const ExactRational dmin(*now_utc - *t_utc, 60);
+            status += " (" + dmin.format(1) + " min after end)";
+          }
+        }
+        win_lines.push_back(
+            "window_check (" + ak + "[" + std::to_string(wi) + "]" + wname +
+            "): now=" + format_utc_epoch(*now_utc) + " vs [" +
+            format_utc_epoch(*f_utc) + " .. " + format_utc_epoch(*t_utc) + "]: " + status);
+      }
+      if (win_count > 0u) {
+        for (auto& wl : win_lines) res.lines.push_back(std::move(wl));
+      }
+    }
+  }
+
+  // 1c. Exact JSON civil-date elapsed days (`received_at` vs nested invoice/order `created`) &
+  //     exact JSON numeric-map sums (`{k1: n1, k2: n2, ...}` with >= 2 numeric entries).
+  if (const auto rec_sv = root.get_str("received_at")) {
+    if (const auto rec_day = parse_iso_civil_day(*rec_sv)) {
+      for (const auto& [ak, av] : root.obj) {
+        if (av.kind == JVal::Kind::Arr && !av.arr.empty() && av.arr[0].kind == JVal::Kind::Obj) {
+          std::optional<std::string_view> c_sv = av.arr[0].get_str("created");
+          if (!c_sv) c_sv = av.arr[0].get_str("created_at");
+          if (!c_sv) c_sv = av.arr[0].get_str("issued_at");
+          if (c_sv) {
+            if (const auto c_day = parse_iso_civil_day(*c_sv); c_day && *rec_day >= *c_day) {
+              const int64_t cdays = *rec_day - *c_day;
+              res.lines.push_back(
+                  "calendar_days (" + ak + "[0].created -> received_at): " +
+                  std::to_string(cdays) + " calendar days");
+            }
+          }
+        }
+      }
+    }
+  }
+  {
+    // Recursive numeric-map sum finder (only maps of >= 2 pure numbers under non-metrics sub-objects,
+    // e.g. `usage.sessions_by_project: {"a": 6, "b": 5}` -> sum = 11).
+    auto scan_num_maps = [&](auto&& self, const JVal& node, const std::string& path, int depth) -> void {
+      if (depth > 4 || node.kind != JVal::Kind::Obj) return;
+      for (const auto& [k, v] : node.obj) {
+        if (k == "metrics" || k == "stage") continue;
+        const std::string sub = path.empty() ? k : (path + "." + k);
+        if (v.kind == JVal::Kind::Obj && v.obj.size() >= 2u && v.obj.size() <= 16u) {
+          bool all_num = true;
+          ExactRational s_val(0);
+          std::string expr;
+          for (size_t i = 0u; i < v.obj.size(); ++i) {
+            if (v.obj[i].second.kind != JVal::Kind::Num || !v.obj[i].second.num.valid) {
+              all_num = false;
+              break;
+            }
+            s_val = s_val + v.obj[i].second.num;
+            if (i > 0u) expr += " + ";
+            expr += v.obj[i].second.num.format(4);
+          }
+          if (all_num && s_val.valid) {
+            res.lines.push_back("sum(" + sub + "): " + expr + " = " + s_val.format(4));
+          } else {
+            self(self, v, sub, depth + 1);
+          }
+        } else if (v.kind == JVal::Kind::Obj) {
+          self(self, v, sub, depth + 1);
+        }
+      }
+    };
+    scan_num_maps(scan_num_maps, root, "", 0);
+  }
+
+  // 1d. Scoped parenthesized minimum-sample overrides (`fewer than <N> ... (<scope>: <M> <noun>)`),
+  //     matching JSON count fields (`checks_completed`, `recordings_transcribed`, `sessions_started`).
+  {
+    const size_t ft_p = low_ask.find("fewer than ");
+    if (ft_p != std::string::npos) {
+      const size_t lp = low_ask.find('(', ft_p);
+      const size_t rp = (lp != std::string::npos && lp < ft_p + 80u) ? low_ask.find(')', lp) : std::string::npos;
+      if (lp != std::string::npos && rp != std::string::npos && rp > lp + 2u) {
+        const std::string_view inside = std::string_view(low_ask).substr(lp + 1u, rp - lp - 1u);
+        const size_t col = inside.find(':');
+        if (col != std::string_view::npos) {
+          const std::string_view scope_raw = inside.substr(0u, col);
+          bool scope_matches = false;
+          if (!meta_low.empty()) {
+            size_t si = 0u;
+            while (si < scope_raw.size()) {
+              while (si < scope_raw.size() && !std::isalnum(static_cast<unsigned char>(scope_raw[si])) &&
+                     scope_raw[si] != '.') {
+                ++si;
+              }
+              size_t sj = si;
+              while (sj < scope_raw.size() && (std::isalnum(static_cast<unsigned char>(scope_raw[sj])) ||
+                                               scope_raw[sj] == '.')) {
+                ++sj;
+              }
+              if (sj > si) {
+                std::string tok(scope_raw.substr(si, sj - si));
+                if (tok.size() > 3u && tok.ends_with("s") && tok != "widget.js") tok.pop_back();
+                if (tok != "release" && tok != "build" && tok != "update" &&
+                    tok.size() >= 3u && meta_low.find(tok) != std::string::npos) {
+                  scope_matches = true;
+                  break;
+                }
+              }
+              si = sj;
+            }
+          }
+          if (scope_matches) {
+            size_t np = col + 1u;
+            while (np < inside.size() && std::isspace(static_cast<unsigned char>(inside[np])) != 0) ++np;
+            std::string num_s;
+            while (np < inside.size() && (std::isdigit(static_cast<unsigned char>(inside[np])) != 0 ||
+                                          inside[np] == ',')) {
+              if (inside[np] != ',') num_s.push_back(inside[np]);
+              ++np;
+            }
+            const auto thr_c = ExactRational::parse_decimal(num_s);
+            if (thr_c && thr_c->valid) {
+              const std::string_view noun_sv = inside.substr(np);
+              std::vector<std::string> noun_toks;
+              size_t ni = 0u;
+              while (ni < noun_sv.size()) {
+                while (ni < noun_sv.size() && !std::isalnum(static_cast<unsigned char>(noun_sv[ni]))) ++ni;
+                size_t nj = ni;
+                while (nj < noun_sv.size() && std::isalnum(static_cast<unsigned char>(noun_sv[nj]))) ++nj;
+                if (nj > ni) {
+                  std::string nt(noun_sv.substr(ni, nj - ni));
+                  if (nt.size() >= 3u) noun_toks.push_back(std::move(nt));
+                }
+                ni = nj;
+              }
+              // Search JSON tree for the unique numeric field matching >= 2 noun tokens (or exact key match).
+              std::string best_k;
+              ExactRational best_v(0);
+              size_t best_hits = 0u;
+              bool tied = false;
+              auto find_cnt = [&](auto&& self, const JVal& node, int depth) -> void {
+                if (depth > 4 || node.kind != JVal::Kind::Obj) return;
+                for (const auto& [k, v] : node.obj) {
+                  if (k == "baseline" || k == "previous_build") continue;
+                  if (v.kind == JVal::Kind::Num && v.num.valid) {
+                    const std::string kl = ascii_lower(k);
+                    size_t hits = 0u;
+                    for (const auto& nt : noun_toks) {
+                      if (kl.find(nt) != std::string::npos) ++hits;
+                    }
+                    if (hits > best_hits) {
+                      best_hits = hits; best_k = k; best_v = v.num; tied = false;
+                    } else if (hits > 0u && hits == best_hits && k != best_k) {
+                      tied = true;
+                    }
+                  } else if (v.kind == JVal::Kind::Obj) {
+                    self(self, v, depth + 1);
+                  }
+                }
+              };
+              find_cnt(find_cnt, root, 0);
+              if (best_hits >= 2u && !tied) {
+                const bool is_under = best_v < *thr_c;
+                const ExactRational margin = best_v - *thr_c;
+                res.lines.push_back(
+                    best_k + " (" + best_v.format(0) + ") < " + thr_c->format(0) + ": " +
+                    (is_under ? "TRUE" : "FALSE") + " [margin: " + fmt_signed_rat(margin, 0) + "]");
+              }
+            }
+          } else {
+            // Default (non-override) branch of `fewer than <N> <default_noun> (<scope>: ...)`:
+            size_t np = ft_p + 11u;
+            while (np < lp && std::isspace(static_cast<unsigned char>(low_ask[np])) != 0) ++np;
+            std::string num_s;
+            while (np < lp && (std::isdigit(static_cast<unsigned char>(low_ask[np])) != 0 ||
+                               low_ask[np] == ',')) {
+              if (low_ask[np] != ',') num_s.push_back(low_ask[np]);
+              ++np;
+            }
+            const auto def_c = ExactRational::parse_decimal(num_s);
+            const std::string_view def_noun = std::string_view(low_ask).substr(np, lp - np);
+            if (def_c && def_c->valid && def_noun.find("session") != std::string_view::npos) {
+              if (const JVal* m_o = root.get("metrics"); m_o && m_o->kind == JVal::Kind::Obj) {
+                if (const JVal* coh = m_o->get("cohorts");
+                    coh && coh->kind == JVal::Kind::Arr && coh->arr.size() == 1u) {
+                  if (const auto s_n = coh->arr[0].get_num("sessions"); s_n && *s_n > ExactRational(0)) {
+                    const bool is_under = *s_n < *def_c;
+                    const ExactRational margin = *s_n - *def_c;
+                    res.lines.push_back(
+                        "cohorts_total_sessions (" + s_n->format(0) + ") < " + def_c->format(0) + ": " +
+                        (is_under ? "TRUE" : "FALSE") + " [margin: " + fmt_signed_rat(margin, 0) + "]");
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const JVal* metrics = root.get("metrics");
+  if (!metrics || metrics->kind != JVal::Kind::Obj) return res;
+
+  // 2. Single-arm & two-arm count ratios inside `metrics` (`canary`/`baseline`/`licence`/etc.).
+  const JVal* can_obj = metrics->get("canary");
+  const JVal* base_obj = metrics->get("baseline");
+
+  struct RatioPairDef {
+    const char* num_k;
+    const char* den_k;
+    const char* label;
+  };
+  static constexpr std::array<RatioPairDef, 4> kCountRatios = {{
+      {"errors", "requests", "error_rate"},
+      {"sessions_failed", "sessions_started", "session_failure_rate"},
+      {"http_5xx", "requests", "http_5xx_rate"},
+      {"activation_errors", "activation_attempts", "activation_error_rate"},
+  }};
+
+  auto emit_pair_ratio = [&](const JVal* obj_c, const JVal* obj_b, std::string_view scope_pfx) {
+    if (!obj_c || obj_c->kind != JVal::Kind::Obj) return;
+    for (const auto& rd : kCountRatios) {
+      const auto nc = obj_c->get_num(rd.num_k);
+      const auto dc = obj_c->get_num(rd.den_k);
+      if (!nc || !dc || !(*dc > ExactRational(0))) continue;
+      const ExactRational rc = (*nc * ExactRational(100)) / *dc;
+      if (!rc.valid) continue;
+      std::string line = std::string(scope_pfx) + rd.label + ": " +
+                         nc->format(0) + "/" + dc->format(0) + " = " +
+                         rc.format(4) + "%";
+      if (obj_b && obj_b->kind == JVal::Kind::Obj) {
+        const auto nb = obj_b->get_num(rd.num_k);
+        const auto db = obj_b->get_num(rd.den_k);
+        if (nb && db && *db > ExactRational(0)) {
+          const ExactRational rb = (*nb * ExactRational(100)) / *db;
+          if (rb.valid) {
+            const ExactRational dpp = rc - rb;
+            line += " vs baseline " + rb.format(4) + "% (delta=" +
+                    fmt_signed_rat(dpp, 4) + " pp";
+            if (rb > ExactRational(0)) {
+              const ExactRational rel = (dpp * ExactRational(100)) / rb;
+              if (rel.valid) line += ", relative=" + fmt_signed_rat(rel, 2) + "%";
+            }
+            line += ")";
+          }
+        }
+      }
+      res.lines.push_back(std::move(line));
+    }
+  };
+  emit_pair_ratio(can_obj, base_obj, "canary_");
+  for (const auto& [mk, mv] : metrics->obj) {
+    if (mk == "canary" || mk == "baseline" || mv.kind != JVal::Kind::Obj) continue;
+    emit_pair_ratio(&mv, nullptr, mk + "_");
+  }
+
+  // 3. Homogeneous object-array sum ratios:
+  //    3a) `cohorts: [{sessions, crashed_sessions, ...}]` (+ optional `previous_build.crash_free_pct`)
+  const JVal* cohorts = metrics->get("cohorts");
+  if (cohorts && cohorts->kind == JVal::Kind::Arr && !cohorts->arr.empty()) {
+    const JVal* prev_b = metrics->get("previous_build");
+    const auto prev_cf = prev_b ? prev_b->get_num("crash_free_pct") : std::nullopt;
+    ExactRational sum_sess(0), sum_crash(0);
+    size_t valid_rows = 0u;
+    std::vector<std::string> row_summaries;
+    for (const auto& row : cohorts->arr) {
+      const auto s_n = row.get_num("sessions");
+      const auto c_n = row.get_num("crashed_sessions");
+      if (!s_n || !c_n || !(*s_n > ExactRational(0))) continue;
+      ++valid_rows;
+      sum_sess = sum_sess + *s_n;
+      sum_crash = sum_crash + *c_n;
+      const ExactRational cf = ExactRational(100) - ((*c_n * ExactRational(100)) / *s_n);
+      std::string lbl;
+      if (const auto ch = row.get_str("chip"); ch && !ch->empty()) lbl = std::string(*ch);
+      else if (const auto dv = row.get_str("device"); dv && !dv->empty()) lbl = std::string(*dv);
+      else if (const auto os = row.get_str("os"); os && !os->empty()) lbl = std::string(*os);
+      else lbl = "row" + std::to_string(valid_rows);
+      std::string rs = lbl + ": " + cf.format(4) + "% (" +
+                       c_n->format(0) + "/" + s_n->format(0) + " crashed";
+      if (prev_cf && prev_cf->valid) {
+        const ExactRational rdiff = cf - *prev_cf;
+        rs += ", delta=" + fmt_signed_rat(rdiff, 4) + " pp";
+        if (rdiff < ExactRational(0)) {
+          rs += " [" + (ExactRational(0) - rdiff).format(4) + " pp below previous_build]";
+        }
+      }
+      rs += ")";
+      row_summaries.push_back(std::move(rs));
+    }
+    if (valid_rows > 0u && sum_sess > ExactRational(0)) {
+      res.suppress_prev_build_level = true;
+      const ExactRational comb_cf = ExactRational(100) - ((sum_crash * ExactRational(100)) / sum_sess);
+      std::string cl = "cohorts_combined_crash_free: 1 - " + sum_crash.format(0) + "/" +
+                       sum_sess.format(0) + " = " + comb_cf.format(4) +
+                       "% (total_sessions=" + sum_sess.format(0) + ")";
+      if (prev_cf && prev_cf->valid) {
+        const ExactRational cdiff = comb_cf - *prev_cf;
+        cl += " vs previous_build " + prev_cf->format(4) + "% (delta=" +
+              fmt_signed_rat(cdiff, 4) + " pp";
+        if (cdiff < ExactRational(0)) {
+          cl += "; " + (ExactRational(0) - cdiff).format(4) + " pp below previous_build";
+        }
+        cl += ")";
+      }
+      res.lines.push_back(std::move(cl));
+      if (row_summaries.size() >= 2u && row_summaries.size() <= 4u) {
+        std::string by_row = "cohorts_by_row: ";
+        for (size_t ri = 0u; ri < row_summaries.size(); ++ri) {
+          if (ri > 0u) by_row += "; ";
+          by_row += row_summaries[ri];
+        }
+        res.lines.push_back(std::move(by_row));
+      }
+      // Single-cohort row: `total_sessions` equals eligible sessions unconditionally -> inject into ledger!
+      if (valid_rows == 1u) {
+        if (const auto sess_u = lookup_unit("sessions")) {
+          res.extra_quantities.emplace_back(
+              "cohorts_sessions", TypedQuantity{sum_sess, *sess_u});
+        }
+      }
+    }
+  }
+
+  //    3b) Paired object arrays with `(attempts, succeeded)` inside `canary` vs `baseline` (e.g. `sso:[...]`)
+  if (can_obj && can_obj->kind == JVal::Kind::Obj) {
+    for (const auto& [ak, av] : can_obj->obj) {
+      if (av.kind != JVal::Kind::Arr || av.arr.empty()) continue;
+      auto sum_att_succ = [](const JVal& arr, ExactRational& out_s, ExactRational& out_a) -> bool {
+        out_s = ExactRational(0);
+        out_a = ExactRational(0);
+        size_t cnt = 0u;
+        for (const auto& row : arr.arr) {
+          const auto a_n = row.get_num("attempts");
+          const auto s_n = row.get_num("succeeded");
+          if (!a_n || !s_n || !(*a_n > ExactRational(0))) continue;
+          out_a = out_a + *a_n;
+          out_s = out_s + *s_n;
+          ++cnt;
+        }
+        return cnt > 0u && out_a > ExactRational(0);
+      };
+      ExactRational cs(0), ca(0);
+      if (!sum_att_succ(av, cs, ca)) continue;
+      const ExactRational c_rate = (cs * ExactRational(100)) / ca;
+      std::string line = "canary_" + ak + "_success: " + cs.format(0) + "/" +
+                         ca.format(0) + " = " + c_rate.format(4) +
+                         "% (attempts=" + ca.format(0) + ")";
+      const JVal* bv = (base_obj && base_obj->kind == JVal::Kind::Obj) ? base_obj->get(ak) : nullptr;
+      if (bv && bv->kind == JVal::Kind::Arr) {
+        ExactRational bs(0), ba(0);
+        if (sum_att_succ(*bv, bs, ba)) {
+          const ExactRational b_rate = (bs * ExactRational(100)) / ba;
+          const ExactRational dpp = c_rate - b_rate;
+          line += " vs baseline " + b_rate.format(4) + "% (delta=" +
+                  fmt_signed_rat(dpp, 4) + " pp)";
+        }
+      }
+      res.lines.push_back(std::move(line));
+    }
+  }
+
+  // 4. Candidate vs Shipping eval pairs (`candidate_<m>` vs `shipping_<m>`, e.g. `wer_pct`)
+  for (const auto& [mk, mv] : metrics->obj) {
+    if (mv.kind != JVal::Kind::Obj) continue;
+    for (const auto& [fk, fv] : mv.obj) {
+      if (!fk.starts_with("candidate_") || fv.kind != JVal::Kind::Num || !fv.num.valid) continue;
+      const std::string suffix = fk.substr(10u);
+      const auto ship_v = mv.get_num("shipping_" + suffix);
+      if (!ship_v || !(*ship_v > ExactRational(0))) continue;
+      const ExactRational d = fv.num - *ship_v;
+      const ExactRational rel = (d * ExactRational(100)) / *ship_v;
+      if (d.valid && rel.valid) {
+        res.lines.push_back(
+            mk + "_" + suffix + ": candidate " + fv.num.format(4) +
+            " vs shipping " + ship_v->format(4) +
+            " (delta=" + fmt_signed_rat(d, 4) + ", relative=" + fmt_signed_rat(rel, 2) + "%)");
+        // Strip `_pct` suffix for clean stem binding (`wer_relative_pct_change` binds to `WER > 5% / > 15%`).
+        std::string stem = suffix;
+        if (stem.ends_with("_pct")) stem.resize(stem.size() - 4u);
+        if (const auto pct_u = lookup_unit("%")) {
+          res.extra_quantities.emplace_back(
+              stem + "_relative_pct_change", TypedQuantity{rel, *pct_u});
+        }
+      }
+    }
+  }
+
+  return res;
+}
+
+}  // namespace detail_json_math
+
 [[nodiscard]] inline AutoLedgerSummary build_zero_token_factual_ledger(
     std::string_view target_state,
     std::string_view ask,
@@ -8423,9 +9302,19 @@ struct AutoLedgerSummary {
     res.sums_applied = !res.sums_counted.empty();
   }
 
-  const ExtractedStateFacts tgt = extract_state_facts(target_state);
+  ExtractedStateFacts tgt = extract_state_facts(target_state);
+  detail_json_math::JsonMathResult json_math;
+  if (opts.include_clause_ledger && rubric_has_quantitative_bound(ask, options)) {
+    json_math = detail_json_math::synthesize_json_math_facts(target_state, ask);
+    for (const auto& [ek, eq] : json_math.extra_quantities) {
+      if (!tgt.quantities.contains(ek)) {
+        tgt.quantities.emplace(ek, eq);
+      }
+    }
+  }
   if (tgt.quantities.empty() && tgt.booleans.empty() &&
-      tgt.timestamps.empty() && example_states.empty() && !res.sums_applied) {
+      tgt.timestamps.empty() && example_states.empty() &&
+      !res.sums_applied && json_math.lines.empty()) {
     return AutoLedgerSummary{};
   }
 
@@ -9070,26 +9959,53 @@ struct AutoLedgerSummary {
     }
   }
 
+  // Apply structured JSON math suppressions (previous_build level & replaced conditional elapsed).
+  if (opts.include_clause_ledger) {
+    if (json_math.suppress_prev_build_level) {
+      std::erase_if(evaluated, [](const BoundClause& bc) {
+        return bc.metric.starts_with("previous_build_");
+      });
+    }
+    if (json_math.suppress_conditional_elapsed) {
+      std::erase_if(evaluated, [](const BoundClause& bc) {
+        return bc.metric == "elapsed_time" || bc.metric == "elapsed_days";
+      });
+    }
+  }
+
   // Pareto-Lock Activation Contract:
   // Zero mutation (`applied = false`) if neither a certified quantitative clause NOR a
-  // quantitative-rubric-gated Trade-Blind Sum-Sayer transition fired!
+  // quantitative-rubric-gated Trade-Blind Sum-Sayer / Structured-JSON Math fact fired!
   if (evaluated.empty()) {
-    if (!res.sums_applied) {
+    if (!res.sums_applied && json_math.lines.empty()) {
       return AutoLedgerSummary{};
     }
-    std::string sums_only = "\nThe sums: ";
-    for (size_t si = 0u; si < res.sums_counted.size(); ++si) {
-      if (si > 0u) sums_only += "; ";
-      sums_only += res.sums_counted[si];
+    std::ostringstream only_ss;
+    if (res.sums_applied && !res.sums_counted.empty()) {
+      only_ss << "\nThe sums: ";
+      for (size_t si = 0u; si < res.sums_counted.size(); ++si) {
+        if (si > 0u) only_ss << "; ";
+        only_ss << res.sums_counted[si];
+      }
+      only_ss << "\n";
     }
-    sums_only.push_back('\n');
-    if (opts.max_appendix_chars > 0u && sums_only.size() > opts.max_appendix_chars) {
-      sums_only.resize(opts.max_appendix_chars);
-      if (sums_only.back() != '\n') sums_only.back() = '\n';
+    if (!json_math.lines.empty()) {
+      only_ss << "\n[Verified JSON Math — exact rational arithmetic, no option labels]:\n";
+      for (const auto& jl : json_math.lines) {
+        only_ss << "- " << jl << "\n";
+      }
     }
-    if (contains_label_leak(sums_only)) return AutoLedgerSummary{};
+    std::string out_only = only_ss.str();
+    const size_t cap = json_math.lines.empty()
+                           ? opts.max_appendix_chars
+                           : std::max<size_t>(opts.max_appendix_chars, 1300u);
+    if (cap > 0u && out_only.size() > cap) {
+      size_t cut = out_only.rfind('\n', cap);
+      if (cut != std::string::npos && cut > 48u) out_only.resize(cut + 1u);
+    }
+    if (contains_label_leak(out_only)) return AutoLedgerSummary{};
     res.applied = true;
-    res.rendered_appendix = std::move(sums_only);
+    res.rendered_appendix = std::move(out_only);
     return res;
   }
 
@@ -9192,6 +10108,13 @@ struct AutoLedgerSummary {
       if (si > 0u) oss << "; ";
       oss << res.sums_counted[si];
     }
+  }
+  if (!json_math.lines.empty()) {
+    oss << "\n[Verified JSON Math — exact rational arithmetic, no option labels]:\n";
+    for (const auto& jl : json_math.lines) {
+      oss << "- " << jl << "\n";
+    }
+    wrote_any = true;
   }
 
   if (ordered_ask_waterfall) {
@@ -9370,8 +10293,11 @@ struct AutoLedgerSummary {
 
   if (!wrote_any) return res;
   std::string out_s = oss.str();
-  if (opts.max_appendix_chars > 0u && out_s.size() > opts.max_appendix_chars) {
-    size_t cut = out_s.rfind('\n', opts.max_appendix_chars);
+  const size_t eff_cap = json_math.lines.empty()
+                             ? opts.max_appendix_chars
+                             : std::max<size_t>(opts.max_appendix_chars, 1300u);
+  if (eff_cap > 0u && out_s.size() > eff_cap) {
+    size_t cut = out_s.rfind('\n', eff_cap);
     if (cut != std::string::npos && cut > 48u) {
       out_s.resize(cut + 1u);
     }
