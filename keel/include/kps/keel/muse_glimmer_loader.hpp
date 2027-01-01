@@ -251,6 +251,9 @@ class MuseSafetensorsArchive {
   }
 
   [[nodiscard]] size_t tensor_count() const noexcept { return tensors_.size(); }
+  [[nodiscard]] const std::unordered_map<std::string, MuseTensorView>& tensors() const noexcept {
+    return tensors_;
+  }
 
  private:
   bool parse_safetensors_blob(const uint8_t* base, size_t sz, const std::string& label, std::string& err) {

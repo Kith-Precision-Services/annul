@@ -108,6 +108,7 @@ class HttpEdge {
   void set_embeddings_request_handler(ChatRequestHandler h) { embeddings_request_ = std::move(h); }
   void set_rerank_request_handler(ChatRequestHandler h) { rerank_request_ = std::move(h); }
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
+  void set_audio_speech_handler(ModelUtilityHandler h) { audio_speech_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
   void set_interweave_handler(TextHandler h) { interweave_ = std::move(h); }
@@ -115,7 +116,6 @@ class HttpEdge {
   void set_props_handler(TextHandler h) { props_ = std::move(h); }
   void set_models_handler(TextHandler h) { models_ = std::move(h); }
   void set_lora_adapters_handler(TextHandler h) { lora_adapters_ = std::move(h); }
-  void set_audio_speech_handler(ModelUtilityHandler h) { audio_speech_ = std::move(h); }
   void set_health_handler(TextHandler h) { health_ = std::move(h); }
   // These diagnostic control routes are wired only by the isolated borrowed
   // qualification profile; the edge itself owns no model/lease policy.
@@ -154,12 +154,12 @@ class HttpEdge {
   ChatRequestHandler embeddings_request_;
   ChatRequestHandler rerank_request_;
   ModelUtilityHandler model_utility_;
+  ModelUtilityHandler audio_speech_;
   TextHandler interweave_;
   TextHandler slots_;
   TextHandler props_;
   TextHandler models_;
   TextHandler lora_adapters_;
-  ModelUtilityHandler audio_speech_;
   TextHandler health_;
   QualificationHandlers qualification_;
   std::string health_note_;

@@ -271,3 +271,48 @@ if(ANNUL_BUILD_TESTS
   endif()
   add_test(NAME annul_biweave_house_wiring_test COMMAND annul_biweave_house_wiring_test)
 endif()
+
+if(NOT TARGET annul_biweave_tts_fitq2_pack
+   AND EXISTS "${ANNUL_REPO_ROOT}/tools/biweave_tts_fitq2_pack.cpp")
+  add_executable(annul_biweave_tts_fitq2_pack
+    "${ANNUL_REPO_ROOT}/tools/biweave_tts_fitq2_pack.cpp")
+  target_include_directories(annul_biweave_tts_fitq2_pack
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_tts_fitq2_pack
+    PRIVATE Threads::Threads)
+  if(APPLE)
+    find_library(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK Accelerate QUIET)
+    if(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK)
+      target_compile_definitions(annul_biweave_tts_fitq2_pack PRIVATE ANNUL_HAS_ACCELERATE=1)
+      target_link_libraries(annul_biweave_tts_fitq2_pack PRIVATE "${ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK}")
+    endif()
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_tts_fitq2_pack)
+  endif()
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_tts_pack_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_tts_pack_test.cpp")
+  add_executable(annul_biweave_tts_pack_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_tts_pack_test.cpp")
+  target_include_directories(annul_biweave_tts_pack_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_tts_pack_test
+    PRIVATE Threads::Threads)
+  if(APPLE)
+    find_library(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK Accelerate QUIET)
+    if(ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK)
+      target_compile_definitions(annul_biweave_tts_pack_test PRIVATE ANNUL_HAS_ACCELERATE=1)
+      target_link_libraries(annul_biweave_tts_pack_test PRIVATE "${ANNUL_BIWEAVE_ACCELERATE_FRAMEWORK}")
+    endif()
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_tts_pack_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_tts_pack_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_tts_pack_test COMMAND annul_biweave_tts_pack_test)
+endif()

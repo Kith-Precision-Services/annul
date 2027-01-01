@@ -1155,6 +1155,23 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
+  if (req.target == "/v1/audio/speech") {
+    if (req.method != "POST") { reply(405, req.method + " is not allowed on /v1/audio/speech; POST is required"); return; }
+    if (!audio_speech_) { reply(503, "Biweave TTS sidecar is not configured (--biweave-tts-url)"); return; }
+    try {
+      const HttpRouteResponse result = audio_speech_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "audio speech handler returned an invalid HTTP response"); return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (const std::exception&) {
+      reply(502, "Biweave TTS sidecar synthesis failed");
+    } catch (...) {
+      reply(503, "audio speech handler unavailable");
+    }
+    return;
+  }
+
   if (req.target == "/tokenize" || req.target == "/apply-template" ||
       req.target == "/cache/reclaim" || req.target == "/slots/evict") {
     if (req.method != "POST") { reply(405, req.target + " requires POST"); return; }
@@ -1254,25 +1271,6 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     const auto body = lora_adapters_();
     if (body.empty()) { reply(503, "LoRA discovery returned no snapshot"); return; }
     send_reply(200, body); return;
-  }
-
-  if (req.target == "/v1/audio/speech") {
-    if (req.method != "POST") { reply(405, "/v1/audio/speech requires POST"); return; }
-    if (!audio_speech_) {
-      reply(503, "Biweave TTS sidecar is not configured (--biweave-tts-url)");
-      return;
-    }
-    try {
-      const HttpRouteResponse response = audio_speech_(std::move(req));
-      if (response.status < 200 || response.status > 599 || response.content_type.empty()) {
-        reply(500, "audio speech handler returned an invalid HTTP response");
-        return;
-      }
-      send_reply(response.status, response.body, response.content_type);
-    } catch (const std::exception&) {
-      reply(502, "Biweave TTS sidecar synthesis failed");
-    }
-    return;
   }
 
   if (req.target == "/v1/annul/qualification/runtime" ||
@@ -1375,7 +1373,7 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   }
 
   reply(404, "unknown route \"" + req.target +
-                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/decide, POST /v1/advise, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
+                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/audio/speech, POST /v1/decide, POST /v1/advise, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
                  "/v1/annul/interweave, GET /slots, GET /props and GET /v1/models");
 }
 
