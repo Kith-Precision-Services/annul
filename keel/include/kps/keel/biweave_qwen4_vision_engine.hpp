@@ -1001,7 +1001,8 @@ class BiweaveQwen4CpuEngine {
         const int32_t seg_start = sched.cu_seqlens[seg];
         const int32_t seg_end = sched.cu_seqlens[seg + 1u];
         const int32_t L = seg_end - seg_start;
-        const int32_t nt_use = std::clamp(nt_sdpa, 1, std::max<int32_t>(1, L));
+        if (L <= 0) continue;
+        const int32_t nt_use = (L < 16) ? 1 : std::clamp(nt_sdpa, 1, L);
         auto sdpa_worker = [&](int32_t tid) {
           const int32_t q0 = (L * tid) / nt_use;
           const int32_t q1 = (L * (tid + 1)) / nt_use;
@@ -1038,7 +1039,7 @@ class BiweaveQwen4CpuEngine {
             }
           }
         };
-        if (nt_use <= 1 || L < 16) {
+        if (nt_use <= 1) {
           sdpa_worker(0);
         } else {
           std::vector<std::thread> pool;
