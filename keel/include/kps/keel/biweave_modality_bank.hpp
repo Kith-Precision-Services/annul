@@ -84,6 +84,11 @@ struct RadialGammaGuard {
         kMuseGlimmer15GammaRmsMin, kMuseGlimmer15GammaRmsMax, kMuseGlimmer15EmbedRmsGammaInit,
         "MuseGlimmer15"};
   }
+  // Canonical NemoChonk-Nano-95B-A7B alias: covers both measured token_embd Q8_0 RMS (~0.019)
+  // and native Pixtral vision adapter RMS (~0.066) inside [0.005, 0.250].
+  [[nodiscard]] static constexpr RadialGammaGuard ForNemoChonkNano() noexcept {
+    return ForMistralNano();
+  }
 };
 
 enum class ModalitySlotId : uint8_t {

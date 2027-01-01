@@ -137,6 +137,12 @@ struct BiweaveQwen3AudioConfig {
     c.adapter_gamma_init = 0.040f;
     return c;
   }
+
+  // Canonical NemoChonk-Nano-95B-A7B alias (H=3072, measured token_embd Q8_0 p50 RMS=0.01915,
+  // LearnedGammaRmsNorm eps=1e-5).
+  static BiweaveQwen3AudioConfig ForNemoChonkNano(int32_t text_hidden_size = 3072) noexcept {
+    return ForMistralNano(text_hidden_size);
+  }
 };
 
 struct BiweaveAudioChunkPlan {
