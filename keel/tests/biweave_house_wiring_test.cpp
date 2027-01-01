@@ -50,20 +50,20 @@ namespace bw = kps::keel::biweave;
 namespace sv = kps::serve;
 
 void test_presets_and_trap4_radial_guards() {
-  // 1. Hearth (oss120b, H=2880, gamma_init=0.080) presets
+  // 1. Hearth (oss120b, H=2880, empirical token_embd Q8_0 p50 RMS=1.750) presets
   const auto oss_vis_def = bv::BiweaveQwen4VisionConfig::ForOss120b();
   const auto oss_vis_2880 = bv::BiweaveQwen4VisionConfig::ForOss120b(2880);
   assert(oss_vis_def.text_hidden_size == 2880);
   assert(oss_vis_2880.text_hidden_size == 2880);
   assert(oss_vis_2880.adapter_norm_mode == bv::BiweaveAdapterNormMode::LearnedGammaRmsNorm);
   assert(std::fabs(oss_vis_2880.adapter_norm_eps - 1e-5f) < 1e-8f);
-  assert(std::fabs(oss_vis_2880.adapter_gamma_init - 0.080f) < 1e-6f);
+  assert(std::fabs(oss_vis_2880.adapter_gamma_init - 1.750f) < 1e-6f);
 
   const auto oss_aud_2880 = ba::BiweaveQwen3AudioConfig::ForOss120b(2880);
   assert(oss_aud_2880.text_hidden_size == 2880);
   assert(oss_aud_2880.adapter_norm_mode == bv::BiweaveAdapterNormMode::LearnedGammaRmsNorm);
   assert(std::fabs(oss_aud_2880.adapter_norm_eps - 1e-5f) < 1e-8f);
-  assert(std::fabs(oss_aud_2880.adapter_gamma_init - 0.080f) < 1e-6f);
+  assert(std::fabs(oss_aud_2880.adapter_gamma_init - 1.750f) < 1e-6f);
 
   const auto oss_tts = bt::BiweaveHiddenToTalkerConfig::ForOss120b();
   assert(oss_tts.llm_hidden_size == 2880 && oss_tts.talker_dim == 2048);
@@ -88,11 +88,11 @@ void test_presets_and_trap4_radial_guards() {
   float g_rms = 0.0f;
   std::string err;
 
-  const std::vector<float> gamma_oss_ok(2880u, 0.080f);
+  const std::vector<float> gamma_oss_ok(2880u, 1.750f);
   assert(bw::validate_projector_gamma_rms(
       bv::BiweaveAdapterNormMode::LearnedGammaRmsNorm, gamma_oss_ok,
       "oss120b.vision", bw::RadialGammaGuard::ForOss120b(), g_rms, err));
-  assert(std::fabs(g_rms - 0.080f) < 1e-5f);
+  assert(std::fabs(g_rms - 1.750f) < 1e-5f);
 
   const std::vector<float> gamma_nano_ok(3072u, 0.040f);
   assert(bw::validate_projector_gamma_rms(
@@ -118,10 +118,10 @@ void test_presets_and_trap4_radial_guards() {
       bv::BiweaveAdapterNormMode::WeightlessRmsNorm, gamma_nano_ok,
       "nano.vision", bw::RadialGammaGuard::ForMistralNano(), g_rms, err));
 
-  // Refuse out-of-window (too small, too large / RMS=1.0, empty, NaN)
+  // Refuse out-of-window (too small, too large / exploded, empty, NaN)
   const std::vector<float> gamma_tiny(64u, 0.0005f);
-  const std::vector<float> gamma_huge(64u, 1.000f);
-  std::vector<float> gamma_nan(64u, 0.080f);
+  const std::vector<float> gamma_huge(64u, 10.000f);
+  std::vector<float> gamma_nan(64u, 1.750f);
   gamma_nan[7] = std::numeric_limits<float>::quiet_NaN();
   assert(!bw::validate_projector_gamma_rms(
       bv::BiweaveAdapterNormMode::LearnedGammaRmsNorm, gamma_tiny,

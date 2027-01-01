@@ -47,9 +47,13 @@ namespace kps::keel::biweave {
 // before serving a single request.
 inline constexpr float kDory2GammaRmsMin = 0.005f;
 inline constexpr float kDory2GammaRmsMax = 0.150f;
-inline constexpr float kOss120bEmbedRmsGammaInit = 0.080f;
-inline constexpr float kOss120bGammaRmsMin = 0.010f;
-inline constexpr float kOss120bGammaRmsMax = 0.250f;
+// Empirical gpt-oss-120b (Hearth) token_embd.weight Q8_0 RMS across vocab slices 0..101000:
+//   mean = 1.754, p50 = 1.747, p10 = 1.554, p90 = 2.051 (raw un-normed embed_q8 into layer 0).
+// Guard window [0.020f, 4.000f] accepts empirically calibrated ~1.75 projectors while still
+// rejecting WeightlessRmsNorm, zeroed, NaN, and exploded gamma vectors fail-closed.
+inline constexpr float kOss120bEmbedRmsGammaInit = 1.750f;
+inline constexpr float kOss120bGammaRmsMin = 0.020f;
+inline constexpr float kOss120bGammaRmsMax = 4.000f;
 inline constexpr float kMistralNanoEmbedRmsGammaInit = 0.040f;
 inline constexpr float kMistralNanoGammaRmsMin = 0.005f;
 inline constexpr float kMistralNanoGammaRmsMax = 0.250f;

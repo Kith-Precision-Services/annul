@@ -20,6 +20,7 @@
 #pragma once
 
 #include "kps/keel/ring_rows.hpp"
+#include "kps/keel/biweave_qwen4_vision_config.hpp"
 #include "kps/keel/turboquant_kv.hpp"
 #include "kps/keel/vellum_hip_backend.hpp"
 
@@ -325,6 +326,40 @@ class HearthAqlBackend {
 
   virtual void invalidate_rings() noexcept = 0;
   virtual bool synchronize(std::string& err) = 0;
+
+  // Optional Biweave multimodal perception hooks (zero-overhead default no-ops for text-only backends).
+  [[nodiscard]] virtual bool has_biweave_vision() const noexcept { return false; }
+  [[nodiscard]] virtual bool has_biweave_audio() const noexcept { return false; }
+  virtual bool encode_biweave_clips(
+      std::span<const biweave_vision::PreprocessedBiweaveClip>,
+      std::vector<float>&,
+      std::string& err,
+      std::string_view = {}) const {
+    err = "HearthAqlBackend: Biweave vision is not supported by this backend";
+    return false;
+  }
+  virtual bool encode_biweave_audio_chunks(
+      std::span<const std::vector<float>>,
+      std::vector<float>&,
+      std::vector<int32_t>*,
+      std::string& err,
+      std::string_view = {}) const {
+    err = "HearthAqlBackend: Biweave audio is not supported by this backend";
+    return false;
+  }
+  virtual bool set_pending_embed_overrides(
+      std::span<const float> vis_embeds_f32,
+      std::span<const int32_t> vis_rows,
+      std::span<const float> aud_embeds_f32,
+      std::span<const int32_t> aud_rows,
+      std::string& err) {
+    if (vis_rows.empty() && aud_rows.empty() && vis_embeds_f32.empty() && aud_embeds_f32.empty()) {
+      return true;
+    }
+    err = "HearthAqlBackend: Biweave embed overrides are not supported by this backend";
+    return false;
+  }
+  virtual void clear_pending_embed_overrides() noexcept {}
 };
 
 }  // namespace kps::keel

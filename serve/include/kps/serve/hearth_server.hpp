@@ -21,6 +21,7 @@
 #include "kps/keel/tokenizer.hpp"
 #include "kps/serve/biweave_house_cli.hpp"
 #include "kps/serve/cpu_draft_stack.hpp"
+#include "kps/serve/hearth_biweave_http.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
@@ -635,6 +636,9 @@ struct HearthServerConfig {
   std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
   kps::keel::biweave::BiweaveHealthStatus biweave{};
   const kps::keel::biweave_tts::BiweaveTtsSidecarClient* biweave_tts_client{nullptr};
+  int32_t biweave_vision_max_tokens{1024};
+  bool grounded_vision_facts{false};
+  bool grounded_audio_facts{false};
 };
 
 class HearthServer {
@@ -812,10 +816,41 @@ class HearthServer {
       }
     }
 
+    HearthBiweavePayload bw_payload{};
+    {
+      HearthBiweaveParseOptions bw_opts{};
+      bw_opts.allow_vision = backend_.has_biweave_vision();
+      bw_opts.allow_audio = backend_.has_biweave_audio();
+      bw_opts.vision_max_tokens = cfg_.biweave_vision_max_tokens;
+      bw_opts.grounded_vision_facts = cfg_.grounded_vision_facts;
+      bw_opts.grounded_audio_facts = cfg_.grounded_audio_facts;
+      std::string bw_err;
+      if (!parse_hearth_biweave_media(http_req.body_view(), bw_opts, bw_payload, bw_err)) {
+        return error_result(400, bw_err, "invalid_request_error");
+      }
+    }
+
     std::string encode_err;
     int32_t first_message_end = 0;
-    auto prompt_tokens = encode_hearth_harmony_prompt(
-        tokenizer_, parsed, encode_err, cfg_.current_date, &first_message_end);
+    std::vector<int32_t> prompt_tokens;
+    std::vector<int32_t> bw_vis_rows;
+    std::vector<int32_t> bw_aud_rows;
+    if (bw_payload.has_media()) {
+      HearthBiweaveTokenizedPrompt bw_tok{};
+      if (!encode_hearth_biweave_prompt(
+              tokenizer_, parsed, bw_payload, cfg_.current_date, bw_tok, encode_err,
+              &first_message_end)) {
+        return error_result(400, "failed to encode Biweave Harmony prompt: " + encode_err,
+                            "invalid_request_error");
+      }
+      prompt_tokens = std::move(bw_tok.token_ids);
+      bw_vis_rows = std::move(bw_tok.vis_rows);
+      bw_aud_rows = std::move(bw_tok.aud_rows);
+      parsed.cache_prompt = false;
+    } else {
+      prompt_tokens = encode_hearth_harmony_prompt(
+          tokenizer_, parsed, encode_err, cfg_.current_date, &first_message_end);
+    }
     if (prompt_tokens.empty()) {
       return error_result(400, "failed to encode Harmony prompt: " + encode_err, "invalid_request_error");
     }
@@ -840,6 +875,9 @@ class HearthServer {
     task->req = std::move(parsed);
     task->prompt_tokens = std::move(prompt_tokens);
     task->first_message_end = first_message_end;
+    task->bw_payload = std::move(bw_payload);
+    task->bw_vis_rows = std::move(bw_vis_rows);
+    task->bw_aud_rows = std::move(bw_aud_rows);
     task->transport_cancelled = std::move(http_req.transport_cancelled);
     task->arrived_at = cfg_.now();
 
@@ -1055,7 +1093,10 @@ class HearthServer {
   [[nodiscard]] std::string models_json() const {
     return "{\"object\":\"list\",\"data\":[{\"id\":" + hearth_json::quote(cfg_.model_alias) +
            ",\"object\":\"model\",\"created\":" + std::to_string(created_epoch_) +
-           ",\"owned_by\":\"kps-annul\"}]}";
+           ",\"owned_by\":\"kps-annul\",\"modalities\":{\"vision\":" +
+           (cfg_.biweave.vision_ready ? "true" : "false") + ",\"video\":" +
+           (cfg_.biweave.vision_ready ? "true" : "false") + ",\"audio\":" +
+           (cfg_.biweave.audio_ready ? "true" : "false") + "}}]}";
   }
 
   // GET /slots JSON array payload.
@@ -1196,6 +1237,12 @@ class HearthServer {
     HearthChatCompletionRequest req;
     std::vector<int32_t> prompt_tokens;
     int32_t first_message_end{0};
+    HearthBiweavePayload bw_payload{};
+    std::vector<int32_t> bw_vis_rows;
+    std::vector<int32_t> bw_aud_rows;
+    std::vector<float> bw_vis_embeds;
+    std::vector<float> bw_aud_embeds;
+    bool bw_encoded{false};
     std::function<bool()> transport_cancelled;
 
     std::atomic<bool> cancelled{false};
@@ -2262,7 +2309,68 @@ class HearthServer {
       const auto t_fwd0 = step_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       kps::keel::HearthForwardOutput out{};
       std::string err;
-      const bool fwd_ok = backend_.forward_mixed_frame(frame, out, err);
+
+      // Stage chunk-local Biweave vision/audio row overrides for any multimodal prefill owner
+      // in this frame (exact zero-overhead no-op when no slot carries Biweave media).
+      bool staged_biweave = false;
+      bool bw_stage_ok = true;
+      {
+        const int32_t hid = backend_.arch().hidden;
+        std::vector<float> f_vis_emb, f_aud_emb;
+        std::vector<int32_t> f_vis_rows, f_aud_rows;
+        int32_t row_cursor = frame.total_decode_rows();
+        for (int32_t i = 0; i < frame.prefill_owners && bw_stage_ok; ++i) {
+          auto& s = *prefill_slots[static_cast<std::size_t>(i)];
+          const auto& span = frame.prefill[static_cast<std::size_t>(i)];
+          if (s.task && s.task->bw_payload.has_media()) {
+            if (!s.task->bw_encoded) {
+              if (!s.task->bw_payload.clips.empty()) {
+                if (!backend_.encode_biweave_clips(
+                        s.task->bw_payload.clips, s.task->bw_vis_embeds, err, s.task->scope_key)) {
+                  bw_stage_ok = false;
+                  break;
+                }
+              }
+              if (!s.task->bw_payload.audio_chunks.empty()) {
+                if (!backend_.encode_biweave_audio_chunks(
+                        s.task->bw_payload.audio_chunks, s.task->bw_aud_embeds, nullptr, err,
+                        s.task->scope_key)) {
+                  bw_stage_ok = false;
+                  break;
+                }
+              }
+              s.task->bw_encoded = true;
+            }
+            const int32_t c0 = span.first_pos;
+            const int32_t c1 = span.first_pos + span.n_rows;
+            const size_t D = static_cast<size_t>(std::max<int32_t>(0, hid));
+            for (size_t k = 0; k < s.task->bw_vis_rows.size(); ++k) {
+              const int32_t pr = s.task->bw_vis_rows[k];
+              if (pr >= c0 && pr < c1 && (k + 1u) * D <= s.task->bw_vis_embeds.size()) {
+                f_vis_rows.push_back(row_cursor + (pr - c0));
+                const float* src = s.task->bw_vis_embeds.data() + k * D;
+                f_vis_emb.insert(f_vis_emb.end(), src, src + D);
+              }
+            }
+            for (size_t k = 0; k < s.task->bw_aud_rows.size(); ++k) {
+              const int32_t pr = s.task->bw_aud_rows[k];
+              if (pr >= c0 && pr < c1 && (k + 1u) * D <= s.task->bw_aud_embeds.size()) {
+                f_aud_rows.push_back(row_cursor + (pr - c0));
+                const float* src = s.task->bw_aud_embeds.data() + k * D;
+                f_aud_emb.insert(f_aud_emb.end(), src, src + D);
+              }
+            }
+          }
+          row_cursor += span.n_rows;
+        }
+        if (bw_stage_ok && (!f_vis_rows.empty() || !f_aud_rows.empty())) {
+          bw_stage_ok = backend_.set_pending_embed_overrides(
+              f_vis_emb, f_vis_rows, f_aud_emb, f_aud_rows, err);
+          staged_biweave = bw_stage_ok;
+        }
+      }
+      const bool fwd_ok = bw_stage_ok && backend_.forward_mixed_frame(frame, out, err);
+      if (staged_biweave) backend_.clear_pending_embed_overrides();
       const auto t_fwd1 = step_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       int32_t trace_emitted = 0, trace_prop = 0, trace_acc = 0;
       const std::size_t expected_floats =
