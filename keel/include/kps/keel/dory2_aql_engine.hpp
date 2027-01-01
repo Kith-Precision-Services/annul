@@ -1776,6 +1776,87 @@ class Dory2AqlEngine {
     return true;
   }
 
+  // Wave-2 Roofline: Reusable GPU-resident speculative checkpoint (0 alloc/free after first round).
+  void spec_clear_checkpoint(int32_t slot) noexcept {
+    if (slot < 0) return;
+    erase_snapshot("__w2_spec_s" + std::to_string(slot));
+  }
+
+  [[nodiscard]] bool spec_save_checkpoint(int32_t slot, int32_t /*draft_loops*/, std::string& err) {
+    int32_t out_p = 0;
+    return snapshot_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+  }
+
+  [[nodiscard]] bool spec_rewind_to_checkpoint(
+      int32_t slot, std::string& err, bool /*full_loop_restore*/ = false) {
+    int32_t out_p = 0;
+    return rewind_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+  }
+
+  // Wave-2 Roofline: Fast batched greedy verify (single MR8 lm_head pass + device argmax, 32 B readback!).
+  [[nodiscard]] bool forward_tokens_argmax_batch(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::vector<int32_t>& out_argmax_ids,
+      std::string& err) {
+    out_argmax_ids.clear();
+    if (tokens.empty()) return true;
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
+    if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
+      err = "dory2-aql: invalid engine/slot";
+      return false;
+    }
+    if (loops < 1 || loops > 4) {
+      err = "dory2-aql: loops must be 1..4";
+      return false;
+    }
+    auto& sl = slots_[slot];
+    const int32_t total = static_cast<int32_t>(tokens.size());
+    if (sl.pos + total > opts_.max_ctx) {
+      err = "dory2-aql: sequence exceeds max_ctx";
+      return false;
+    }
+    for (int32_t tok : tokens) {
+      if (tok < 0 || tok >= cfg_.vocab_size) {
+        err = "dory2-aql: token id out of range";
+        return false;
+      }
+    }
+    if (!ensure_batch_logits_buf(err)) return false;
+    if (!ensure_slot_kv_pages(slot, sl.pos + total, err)) return false;
+    out_argmax_ids.resize(static_cast<size_t>(total));
+    const uint32_t vocab = static_cast<uint32_t>(cfg_.vocab_size);
+    const int32_t max_step = std::min<int32_t>(opts_.max_chunk, static_cast<int32_t>(kBatchLogitsChunk));
+    for (int32_t off = 0; off < total; off += max_step) {
+      const int32_t chunk = std::min<int32_t>(max_step, total - off);
+      float* stage = reinterpret_cast<float*>(d_emb_stage_.cpu_ptr);
+      for (int32_t i = 0; i < chunk; ++i) {
+        gather_embedding_row(tokens[static_cast<size_t>(off + i)], stage + static_cast<size_t>(i) * 3072u);
+      }
+      std::atomic_thread_fence(std::memory_order_release);
+      const uint32_t n_emb = static_cast<uint32_t>(chunk) * 3072u;
+      if (!enqueue_kernel(k_copy_f32_, (n_emb + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          d_emb_stage_.va, d_hidden_.va, n_emb) ||
+          !run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err)) {
+        return false;
+      }
+      sl.pos += chunk;
+      const uint32_t mb = static_cast<uint32_t>(chunk);
+      if (!launch_linear(lm_head_, d_hidden_.va, 0ull, d_batch_logits_.va, mb, 0u, 0u, 0u, err) ||
+          !enqueue_kernel(k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
+                          d_batch_logits_.va, d_argmax_.va, vocab) ||
+          !flush_burst(true, err)) {
+        return false;
+      }
+      const auto* ids = reinterpret_cast<const int32_t*>(d_argmax_.cpu_ptr);
+      for (int32_t i = 0; i < chunk; ++i) {
+        out_argmax_ids[static_cast<size_t>(off + i)] = ids[i];
+      }
+    }
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // 4. Built-in Host FP32 Oracle Parity Check (Text & Multimodal, K=1 & K=4)
   // -------------------------------------------------------------------------
@@ -2504,9 +2585,13 @@ class Dory2AqlEngine {
       }
       return true;
     };
-    // Optional Wave C T5P5 unpack-once INT8 WMMA rocket path (gracefully falls back on older hsacos).
+    // Optional Wave C & Wave-2 Roofline kernels (gracefully fall back on older hsacos).
     k_unpack_t5p5_i8_ = mod_.find_kernel("k_dory2_unpack_t5p5_i8");
     k_gemm_i8_wmma_ = mod_.find_kernel("k_dory2_gemm_i8_wmma");
+    k_gemv_fitq2_t5p5_mr8_quad_ = mod_.find_kernel("k_dory2_gemv_fitq2_t5p5_mr8_quad");
+    k_gemv_q8_0_soa_mr8_ = mod_.find_kernel("k_dory2_gemv_q8_0_soa_mr8");
+    k_gemv_bf16_mr8_pair_ = mod_.find_kernel("k_dory2_gemv_bf16_mr8_pair");
+    k_relu2_fitq2_prep_x_ = mod_.find_kernel("k_dory2_relu2_fitq2_prep_x");
     if (is_blendq_kv()) {
       if (!(req("k_dory2_kv_append_blendq", k_kv_append_blendq_) &&
             req("k_dory2_kv_append_blendq_batched", k_kv_append_blendq_batched_) &&
@@ -3443,12 +3528,15 @@ class Dory2AqlEngine {
     return true;
   }
 
+  // Wave-2 Roofline Default: keep native 6.00-bpw T5P5 tiles (-25.0% LPDDR5X/GDDR6 weight traffic
+  // vs 8.00-bpw unpacked INT8) now that k_dory2_gemv_fitq2_t5p5_mr8_quad fuses up to 4 shared-SUH
+  // projections across M=1..8 in a single launch! Override via ANNUL_DORY2_PREUNPACK_I8=1.
   [[nodiscard]] bool should_preunpack_t5p5() const noexcept {
     if (k_unpack_t5p5_i8_ == nullptr || k_gemm_i8_wmma_ == nullptr) return false;
     if (const char* env = std::getenv("ANNUL_DORY2_PREUNPACK_I8"); env != nullptr && env[0] != '\0') {
-      return env[0] != '0';
+      return env[0] == '1';
     }
-    return opts_.max_vram_mib == 0u || opts_.max_vram_mib >= 14336u;
+    return false;
   }
 
   [[nodiscard]] bool preunpack_t5p5_matrices(std::string& err) {
@@ -3588,6 +3676,17 @@ class Dory2AqlEngine {
           d_t5p5_w_i8_.va, mat.scales.va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
           bias_va, y_va, mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
     }
+    if (M >= 2u && M <= 8u && cid == 5u && bias_va == 0ull && add_mode == 0u &&
+        k_gemv_fitq2_t5p5_mr8_quad_ != nullptr) {
+      const uint32_t tgs = mat.rows >> 4u;
+      return enqueue_kernel_ex(
+          barrier, k_gemv_fitq2_t5p5_mr8_quad_, tgs, 1u, 1u, 256u, 1u, 1u, err,
+          mat.data.va, mat.scales.va, y_va, mat.rows, out_stride, col_offset,
+          uint64_t{0}, uint64_t{0}, uint64_t{0}, uint32_t{0}, uint32_t{0}, uint32_t{0},
+          uint64_t{0}, uint64_t{0}, uint64_t{0}, uint32_t{0}, uint32_t{0}, uint32_t{0},
+          uint64_t{0}, uint64_t{0}, uint64_t{0}, uint32_t{0}, uint32_t{0}, uint32_t{0},
+          tgs, tgs, tgs, d_fitq2_xq8_.va, d_fitq2_xds_.va, uint32_t{1u}, mat.cols, M);
+    }
     if (M >= 2u) {
       if (cid == 5u) {
         return enqueue_kernel_ex(
@@ -3681,7 +3780,14 @@ class Dory2AqlEngine {
         }
       }
       const bool eff_bar = skip_prep_x ? main_barrier : true;
-      if (M >= 8u) {
+      if (M >= 2u && M <= 8u && k_gemv_q8_0_soa_mr8_ != nullptr) {
+        if (!enqueue_kernel_ex(
+                eff_bar, k_gemv_q8_0_soa_mr8_, (mat.rows + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
+                mat.data.va, mat.scales.va, d_q8_x_i32_.va, d_q8_x_d_.va, bias_va, y_va,
+                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+          return false;
+        }
+      } else if (M > 8u) {
         if (!enqueue_kernel_ex(
                 eff_bar, k_gemm_q8_0_soa_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
                 128u, 1u, 1u, err,
@@ -3872,15 +3978,89 @@ class Dory2AqlEngine {
       return true;
     };
 
+    auto try_t5p5_quad = [&](std::span<const AqlSharedProj> sp, bool& handled) -> bool {
+      handled = false;
+      if (T > 8u || k_gemv_fitq2_t5p5_mr8_quad_ == nullptr || sp.size() < 2u || sp.size() > 4u) return true;
+      const auto& m0 = *sp[0].mat;
+      if (m0.kind != MatrixKind::FTQ2 || m0.w_i8.valid() || m0.fitq2_code_id != 5u || m0.helix_rank > 0u) return true;
+      for (size_t i = 1u; i < sp.size(); ++i) {
+        const auto& mi = *sp[i].mat;
+        if (mi.kind != MatrixKind::FTQ2 || mi.w_i8.valid() || mi.fitq2_code_id != 5u ||
+            mi.helix_rank > 0u || !same_fitq2_suh(m0, mi)) {
+          return true;
+        }
+      }
+      const bool reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, m0));
+      if (!reuse) {
+        const uint64_t suh_va = m0.fitq2_has_suh ? m0.suh.va : 0ull;
+        if (!enqueue_kernel(k_fitq2_prep_x_, (m0.cols + 1023u) / 1024u, T, 1u, 256u, 1u, 1u, err,
+                            mixer_in_va, suh_va, d_fitq2_xq8_.va, d_fitq2_xds_.va, T, m0.cols, m0.cols)) {
+          return false;
+        }
+        prepped_ftq2 = &m0;
+      }
+      AqlSharedProj p[4]{};
+      uint32_t pref[5]{0u, 0u, 0u, 0u, 0u};
+      for (size_t i = 0u; i < 4u; ++i) {
+        if (i < sp.size()) {
+          p[i] = sp[i];
+          pref[i + 1u] = pref[i] + (sp[i].mat->rows >> 4u);
+        } else {
+          p[i] = sp[0];
+          pref[i + 1u] = pref[i];
+        }
+      }
+      if (!enqueue_kernel_ex(!reuse || !any_sibling_launched, k_gemv_fitq2_t5p5_mr8_quad_,
+                             pref[sp.size()], (T + 7u) / 8u, 1u, 256u, 1u, 1u, err,
+                             p[0].mat->data.va, p[0].mat->scales.va, p[0].y_va, p[0].mat->rows, p[0].out_stride, p[0].col_offset,
+                             p[1].mat->data.va, p[1].mat->scales.va, p[1].y_va, p[1].mat->rows, p[1].out_stride, p[1].col_offset,
+                             p[2].mat->data.va, p[2].mat->scales.va, p[2].y_va, p[2].mat->rows, p[2].out_stride, p[2].col_offset,
+                             p[3].mat->data.va, p[3].mat->scales.va, p[3].y_va, p[3].mat->rows, p[3].out_stride, p[3].col_offset,
+                             pref[1], pref[2], pref[3], d_fitq2_xq8_.va, d_fitq2_xds_.va,
+                             static_cast<uint32_t>(sp.size()), m0.cols, T)) {
+        return false;
+      }
+      any_sibling_launched = true;
+      handled = true;
+      return true;
+    };
+
     // 3. Dispatch mixer
     if (lw.kind == LayerKind::Gdp) {
-      if (!launch_shared_in(lw.v_proj, d_conv_raw_.va, 11264u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_conv_raw_.va, 11264u, 9216u) ||
-          !launch_shared_in(lw.q_proj, d_conv_raw_.va, 11264u, 10752u) ||
-          !launch_shared_in(lw.z_proj, d_z_buf_.va, 0u, 0u) ||
-          !launch_shared_in(lw.a_proj, d_a_raw_.va, 0u, 0u) ||
-          !launch_shared_in(lw.b_proj, d_b_raw_.va, 0u, 0u)) {
-        return false;
+      const std::array<AqlSharedProj, 4> gdp_q = {{
+          {&lw.v_proj, d_conv_raw_.va, 11264u, 0u},
+          {&lw.k_proj, d_conv_raw_.va, 11264u, 9216u},
+          {&lw.q_proj, d_conv_raw_.va, 11264u, 10752u},
+          {&lw.z_proj, d_z_buf_.va, 0u, 0u},
+      }};
+      bool quad_done = false;
+      if (!try_t5p5_quad(gdp_q, quad_done)) return false;
+      if (!quad_done) {
+        if (!launch_shared_in(lw.v_proj, d_conv_raw_.va, 11264u, 0u) ||
+            !launch_shared_in(lw.k_proj, d_conv_raw_.va, 11264u, 9216u) ||
+            !launch_shared_in(lw.q_proj, d_conv_raw_.va, 11264u, 10752u) ||
+            !launch_shared_in(lw.z_proj, d_z_buf_.va, 0u, 0u)) {
+          return false;
+        }
+      }
+      if (T <= 256u && k_gemv_bf16_mr8_pair_ != nullptr &&
+          lw.a_proj.kind == MatrixKind::BF16 && lw.b_proj.kind == MatrixKind::BF16 &&
+          lw.a_proj.helix_rank == 0u && lw.b_proj.helix_rank == 0u &&
+          (lw.a_proj.rows + lw.b_proj.rows) <= 512u && (lw.a_proj.cols & 7u) == 0u) {
+        const uint32_t tot_r = lw.a_proj.rows + lw.b_proj.rows;
+        if (!enqueue_kernel_ex(!any_sibling_launched, k_gemv_bf16_mr8_pair_,
+                               (tot_r + 3u) / 4u, (T + 7u) / 8u, 1u, 128u, 1u, 1u, err,
+                               lw.a_proj.data.va, lw.b_proj.data.va,
+                               d_a_raw_.va, d_b_raw_.va, mixer_in_va,
+                               lw.a_proj.rows, lw.b_proj.rows, lw.a_proj.cols, T)) {
+          return false;
+        }
+        any_sibling_launched = true;
+      } else {
+        if (!launch_shared_in(lw.a_proj, d_a_raw_.va, 0u, 0u) ||
+            !launch_shared_in(lw.b_proj, d_b_raw_.va, 0u, 0u)) {
+          return false;
+        }
       }
 
       const int32_t vgdp = virtual_gdp_slot(layer_idx, depth);
@@ -3920,10 +4100,19 @@ class Dory2AqlEngine {
         return false;
       }
     } else if (lw.kind == LayerKind::FullAttn) {
-      if (!launch_shared_in(lw.q_proj, d_q_attn_.va, 0u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_k_attn_.va, 0u, 0u) ||
-          !launch_shared_in(lw.v_proj, d_v_attn_.va, 0u, 0u)) {
-        return false;
+      const std::array<AqlSharedProj, 3> attn_q = {{
+          {&lw.q_proj, d_q_attn_.va, 0u, 0u},
+          {&lw.k_proj, d_k_attn_.va, 0u, 0u},
+          {&lw.v_proj, d_v_attn_.va, 0u, 0u},
+      }};
+      bool attn_quad_done = false;
+      if (!try_t5p5_quad(attn_q, attn_quad_done)) return false;
+      if (!attn_quad_done) {
+        if (!launch_shared_in(lw.q_proj, d_q_attn_.va, 0u, 0u) ||
+            !launch_shared_in(lw.k_proj, d_k_attn_.va, 0u, 0u) ||
+            !launch_shared_in(lw.v_proj, d_v_attn_.va, 0u, 0u)) {
+          return false;
+        }
       }
       const int32_t vattn = virtual_attn_slot(layer_idx, depth);
       const uint64_t kc_va = slot_k_base_va(slot_idx) + static_cast<size_t>(vattn) * kv_k_layer_bytes();
@@ -3978,19 +4167,32 @@ class Dory2AqlEngine {
       if (!launch_linear(lw.up_proj, mixer_in_va, 0ull, d_mlp_buf_.va, T, 0u, 0u, 0u, err)) {
         return false;
       }
-      const uint32_t n_mlp = T * 12288u;
-      if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_mlp_buf_.va, n_mlp)) {
-        return false;
-      }
-      if (hessians) {
-        const std::string key = "model.layers." + std::to_string(layer_idx) + ".mlp_act";
-        if (!record_hessian(*hessians, key, d_mlp_buf_.va, T, 12288u, err, hessian_weight)) {
+      if (hessians == nullptr && k_relu2_fitq2_prep_x_ != nullptr &&
+          lw.down_proj.kind == MatrixKind::FTQ2 && lw.down_proj.helix_rank == 0u) {
+        const uint64_t suh_va = lw.down_proj.fitq2_has_suh ? lw.down_proj.suh.va : 0ull;
+        if (!enqueue_kernel(k_relu2_fitq2_prep_x_, (lw.down_proj.cols + 1023u) / 1024u, T, 1u,
+                            256u, 1u, 1u, err,
+                            d_mlp_buf_.va, suh_va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
+                            T, lw.down_proj.cols, lw.down_proj.cols) ||
+            !launch_linear(lw.down_proj, d_mlp_buf_.va, 0ull, d_mixer_out_.va, T, 0u, 0u, 0u, err,
+                           /*skip_prep_x=*/true)) {
           return false;
         }
-      }
-      if (!launch_linear(lw.down_proj, d_mlp_buf_.va, 0ull, d_mixer_out_.va, T, 0u, 0u, 0u, err)) {
-        return false;
+      } else {
+        const uint32_t n_mlp = T * 12288u;
+        if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                            d_mlp_buf_.va, n_mlp)) {
+          return false;
+        }
+        if (hessians) {
+          const std::string key = "model.layers." + std::to_string(layer_idx) + ".mlp_act";
+          if (!record_hessian(*hessians, key, d_mlp_buf_.va, T, 12288u, err, hessian_weight)) {
+            return false;
+          }
+        }
+        if (!launch_linear(lw.down_proj, d_mlp_buf_.va, 0ull, d_mixer_out_.va, T, 0u, 0u, 0u, err)) {
+          return false;
+        }
       }
     }
 
@@ -4861,6 +5063,17 @@ class Dory2AqlEngine {
   const catalyst::AqlKernelInfo* k_argmax_ = nullptr;
   const catalyst::AqlKernelInfo* k_gram_diag_ = nullptr;
   const catalyst::AqlKernelInfo* k_gram_blk128_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemv_fitq2_t5p5_mr8_quad_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemv_q8_0_soa_mr8_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemv_bf16_mr8_pair_ = nullptr;
+  const catalyst::AqlKernelInfo* k_relu2_fitq2_prep_x_ = nullptr;
+
+  struct AqlSharedProj {
+    const AqlDeviceMatrix* mat = nullptr;
+    uint64_t y_va = 0ull;
+    uint32_t out_stride = 0u;
+    uint32_t col_offset = 0u;
+  };
 
   std::vector<int32_t> local_gdp_idx_;
   std::vector<int32_t> local_attn_idx_;

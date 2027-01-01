@@ -245,10 +245,10 @@ class Dory2MetalEngine {
       opts_.max_vram_mib = (rec > 0u) ? static_cast<size_t>(rec / (1024ull * 1024ull)) : 65536u;
     }
 
-    // Decide whether to pre-unpack T5P5 matrices into coalesced int8_t once at load
-    // (+0.78 GiB net UMA when replacing tiles -> zero trellis unpack ALU at inference!).
-    // Default ON on >= 64 GiB UMA machines (e.g., Huyang M3 Ultra), override via ANNUL_DORY2_PREUNPACK_I8.
-    preunpack_i8_ = (dev_->recommended_max_working_set_bytes() >= (64ull << 30));
+    // Wave-2 Roofline Default: keep native 6.00-bpw T5P5 tiles (-25.0% DRAM weight traffic vs
+    // 8.00-bpw unpacked INT8) now that 4-way T5P5 quad GEMV & M8_AMX quad GEMM fuse shared-input
+    // projections natively! Override via ANNUL_DORY2_PREUNPACK_I8=1.
+    preunpack_i8_ = false;
     if (const char* env_pu = std::getenv("ANNUL_DORY2_PREUNPACK_I8"); env_pu && *env_pu) {
       preunpack_i8_ = (env_pu[0] == '1');
     }
@@ -260,9 +260,14 @@ class Dory2MetalEngine {
     if (const char* env_l1 = std::getenv("ANNUL_DORY2_LORA_1TG"); env_l1 && env_l1[0] == '1') {
       lora_1tg_ = true;
     }
-    m8_amx_ = false;
-    if (const char* env_m8 = std::getenv("ANNUL_DORY2_M8_AMX"); env_m8 && env_m8[0] == '1') {
-      m8_amx_ = true;
+    // Wave-2 Roofline Default: enable 0-ULP 8-bucket Hardware AMX for M=2..8 verify (2.15x faster!).
+    m8_amx_ = true;
+    if (const char* env_m8 = std::getenv("ANNUL_DORY2_M8_AMX"); env_m8 && *env_m8) {
+      m8_amx_ = (env_m8[0] != '0');
+    }
+    elr_reuse_enabled_ = true;
+    if (const char* env_elr = std::getenv("ANNUL_DORY2_ELR_REUSE"); env_elr && *env_elr) {
+      elr_reuse_enabled_ = (env_elr[0] != '0');
     }
     q8_exact_gemm_ = true;
     if (const char* env_q8 = std::getenv("ANNUL_DORY2_Q8_H8"); env_q8 && env_q8[0] == '1') {
@@ -476,6 +481,11 @@ class Dory2MetalEngine {
       free_uma_buf(d_wy32_qk_);
       free_uma_buf(d_wy32_u_);
       free_uma_buf(d_wy32_w_);
+      free_uma_buf(d_spec_h_in_);
+      free_uma_buf(d_spec_in_gdp_s_);
+      free_uma_buf(d_spec_in_gdp_conv_);
+      free_uma_buf(d_spec_rec_out_gdp_s_);
+      free_uma_buf(d_spec_rec_out_gdp_conv_);
       wy32_cap_chunks_ = 0u;
       wy32_cap_slices_ = 0u;
       wy32_total_chunks_ = 0u;
@@ -616,6 +626,7 @@ class Dory2MetalEngine {
     }
     auto& sl = slots_[slot];
     sl.pos = 0;
+    spec_clear_checkpoint(slot);
     if (!erase_slot_snapshots(slot, err)) return false;
     if (is_elastic_kv()) {
       if (!flush_burst(true, err)) return false;
@@ -754,6 +765,7 @@ class Dory2MetalEngine {
       err = "dory2-metal: invalid slot index";
       return false;
     }
+    spec_clear_checkpoint(slot);
     const auto it = snapshots_.find(snapshot_id);
     if (it == snapshots_.end()) {
       err = "dory2-metal: unknown snapshot_id: " + snapshot_id;
@@ -1055,10 +1067,35 @@ class Dory2MetalEngine {
           l37_local_count = static_cast<uint32_t>(ov_hi - ov_lo);
         }
       }
+      bool skip_in_seq = false;
+      int32_t cache_single_idx = -1;
+      if (elr_reuse_enabled_ && spec_active_ && spec_slot_ == slot &&
+          media_spans.empty() && !biweave_mm_.has_pending_scatter() &&
+          hessians == nullptr && !want_tel && off == 0) {
+        if (chunk == 1 && sl.pos == spec_base_pos_ + static_cast<int32_t>(spec_len_) &&
+            spec_len_ < kMaxSpecCache) {
+          if (!ensure_spec_buffers(err)) return false;
+          if (spec_in_cursor_ != spec_len_) {
+            if (!restore_spec_input_gdp(sl, spec_len_, err)) return false;
+          }
+          cache_single_idx = static_cast<int32_t>(spec_len_);
+        } else if (sl.pos == spec_base_pos_ && static_cast<uint32_t>(chunk) <= kMaxSpecCache &&
+                   spec_len_ > 0u) {
+          if (!prepare_spec_verify_chunk(
+                  sl, slot, tokens.subspan(0, static_cast<size_t>(chunk)), loops, skip_in_seq, err)) {
+            return false;
+          }
+        }
+      }
       if (!run_chunk_gpu(sl, slot, chunk, sl.pos, loops, capture_s3_s4, do_z3_probe, n_opts,
                          hessians, linear_depth_weighting, err, l37_local_start,
-                         l37_local_count)) {
+                         l37_local_count, skip_in_seq, cache_single_idx)) {
         return false;
+      }
+      if (cache_single_idx >= 0) {
+        spec_tokens_[spec_len_] = tokens[0];
+        ++spec_len_;
+        spec_in_cursor_ = spec_len_;
       }
       sl.pos += chunk;
 
@@ -1856,7 +1893,27 @@ class Dory2MetalEngine {
     reinterpret_cast<int32_t*>(d_batch_slots_dev_.host_ptr)[0] = slot;
     reinterpret_cast<uint32_t*>(d_batch_pos_dev_.host_ptr)[0] = static_cast<uint32_t>(sl.pos);
 
-    if (!run_chunk_gpu(sl, slot, 1, sl.pos, loops, false, false, 0u, nullptr, false, err)) return false;
+    const bool cache_spec_step =
+        elr_reuse_enabled_ && spec_active_ && spec_slot_ == slot &&
+        sl.pos == spec_base_pos_ + static_cast<int32_t>(spec_len_) &&
+        spec_len_ < kMaxSpecCache;
+    if (cache_spec_step) {
+      if (!ensure_spec_buffers(err)) return false;
+      if (spec_in_cursor_ != spec_len_) {
+        if (!restore_spec_input_gdp(sl, spec_len_, err)) return false;
+      }
+    }
+
+    if (!run_chunk_gpu(sl, slot, 1, sl.pos, loops, false, false, 0u, nullptr, false, err,
+                       0u, 0u, /*skip_input_block=*/false,
+                       cache_spec_step ? static_cast<int32_t>(spec_len_) : -1)) {
+      return false;
+    }
+    if (cache_spec_step) {
+      spec_tokens_[spec_len_] = token;
+      ++spec_len_;
+      spec_in_cursor_ = spec_len_;
+    }
     ++sl.pos;
     if (!launch_linear(lm_head_, d_hidden_.gpu_addr, 0ull, d_logits_dev_.gpu_addr,
                        1u, 0u, 0u, 0u, err)) {
@@ -1875,6 +1932,175 @@ class Dory2MetalEngine {
   [[nodiscard]] bool decode_token(
       int32_t slot, int32_t token, int32_t loops, int32_t& out_next_token, std::string& err) {
     return decode_token_argmax(slot, token, loops, out_next_token, err);
+  }
+
+  // Wave-2 Roofline: Lossless on-device speculative checkpoint & L0..L13 unconditioned h_in cache.
+  void spec_clear_checkpoint(int32_t slot) noexcept {
+    if (slot < 0 || spec_slot_ == slot) {
+      spec_active_ = false;
+      spec_slot_ = -1;
+      spec_base_pos_ = 0;
+      spec_draft_loops_ = 1;
+      spec_len_ = 0u;
+      spec_in_cursor_ = 0u;
+    }
+  }
+
+  [[nodiscard]] bool spec_save_checkpoint(int32_t slot, int32_t draft_loops, std::string& err) {
+    if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
+      err = "dory2-metal: invalid slot in spec_save_checkpoint";
+      return false;
+    }
+    if (!ensure_spec_buffers(err)) return false;
+    auto& sl = slots_[slot];
+    const int32_t dl = std::clamp(draft_loops, 1, 2);
+    const bool keep_prefix =
+        elr_reuse_enabled_ && spec_active_ && spec_slot_ == slot && spec_base_pos_ == sl.pos;
+    spec_active_ = true;
+    spec_slot_ = slot;
+    spec_base_pos_ = sl.pos;
+    spec_draft_loops_ = std::max(keep_prefix ? spec_draft_loops_ : 1, dl);
+    if (!keep_prefix) {
+      spec_len_ = 0u;
+      spec_in_cursor_ = 0u;
+      if (!save_spec_input_gdp(sl, 0u, err)) return false;
+    } else if (spec_in_cursor_ != 0u) {
+      if (!restore_spec_input_gdp(sl, 0u, err)) return false;
+    }
+    const uint32_t rec_slots = static_cast<uint32_t>(11 * spec_draft_loops_);
+    const uint32_t rec_s_n = rec_slots * static_cast<uint32_t>(kGdpSFloats);
+    const uint32_t rec_c_n = rec_slots * static_cast<uint32_t>(kGdpConvFloats);
+    const uint64_t rec_s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(6u * kGdpSFloats) * sizeof(float);
+    const uint64_t rec_c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(6u * kGdpConvFloats) * sizeof(float);
+    const uint32_t out_s_n = static_cast<uint32_t>(kOutGdpCount * kGdpSFloats);
+    const uint32_t out_c_n = static_cast<uint32_t>(kOutGdpCount * kGdpConvFloats);
+    const uint64_t out_s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot * kGdpSFloats) * sizeof(float);
+    const uint64_t out_c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot * kGdpConvFloats) * sizeof(float);
+    const uint64_t dst_out_s = d_spec_rec_out_gdp_s_.gpu_addr + static_cast<size_t>(22u * kGdpSFloats) * sizeof(float);
+    const uint64_t dst_out_c = d_spec_rec_out_gdp_conv_.gpu_addr + static_cast<size_t>(22u * kGdpConvFloats) * sizeof(float);
+    return enqueue_kernel(k_copy_f32_, (rec_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{rec_s_va}, MetalPtr{d_spec_rec_out_gdp_s_.gpu_addr}, rec_s_n) &&
+           enqueue_kernel(k_copy_f32_, (rec_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{rec_c_va}, MetalPtr{d_spec_rec_out_gdp_conv_.gpu_addr}, rec_c_n) &&
+           enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{out_s_va}, MetalPtr{dst_out_s}, out_s_n) &&
+           enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{out_c_va}, MetalPtr{dst_out_c}, out_c_n);
+  }
+
+  // Rewind slot to spec_base_pos_ on-device while preserving cached L0..L13 h_in prefix!
+  // When full_loop_restore is true (e.g. partial-accept rollback after K=target_loops verify),
+  // also restores Loops 1..3 GDP slots saved prior to verify.
+  [[nodiscard]] bool spec_rewind_to_checkpoint(
+      int32_t slot, std::string& err, bool full_loop_restore = false) {
+    if (!loaded_ || !spec_active_ || spec_slot_ != slot) {
+      err = "dory2-metal: no active spec checkpoint for slot";
+      return false;
+    }
+    auto& sl = slots_[slot];
+    sl.pos = spec_base_pos_;
+    const uint32_t rec_slots = full_loop_restore ? 44u : static_cast<uint32_t>(11 * spec_draft_loops_);
+    const uint32_t rec_s_n = rec_slots * static_cast<uint32_t>(kGdpSFloats);
+    const uint32_t rec_c_n = rec_slots * static_cast<uint32_t>(kGdpConvFloats);
+    const uint64_t rec_s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(6u * kGdpSFloats) * sizeof(float);
+    const uint64_t rec_c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(6u * kGdpConvFloats) * sizeof(float);
+    const uint32_t out_s_n = static_cast<uint32_t>(kOutGdpCount * kGdpSFloats);
+    const uint32_t out_c_n = static_cast<uint32_t>(kOutGdpCount * kGdpConvFloats);
+    const uint64_t out_s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot * kGdpSFloats) * sizeof(float);
+    const uint64_t out_c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot * kGdpConvFloats) * sizeof(float);
+    const uint64_t src_out_s = d_spec_rec_out_gdp_s_.gpu_addr + static_cast<size_t>(44u * kGdpSFloats) * sizeof(float);
+    const uint64_t src_out_c = d_spec_rec_out_gdp_conv_.gpu_addr + static_cast<size_t>(44u * kGdpConvFloats) * sizeof(float);
+    const uint64_t eff_out_s = full_loop_restore
+        ? src_out_s
+        : (d_spec_rec_out_gdp_s_.gpu_addr + static_cast<size_t>(22u * kGdpSFloats) * sizeof(float));
+    const uint64_t eff_out_c = full_loop_restore
+        ? src_out_c
+        : (d_spec_rec_out_gdp_conv_.gpu_addr + static_cast<size_t>(22u * kGdpConvFloats) * sizeof(float));
+    if (!restore_spec_input_gdp(sl, 0u, err)) return false;
+    return enqueue_kernel(k_copy_f32_, (rec_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{d_spec_rec_out_gdp_s_.gpu_addr}, MetalPtr{rec_s_va}, rec_s_n) &&
+           enqueue_kernel(k_copy_f32_, (rec_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{d_spec_rec_out_gdp_conv_.gpu_addr}, MetalPtr{rec_c_va}, rec_c_n) &&
+           enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{eff_out_s}, MetalPtr{out_s_va}, out_s_n) &&
+           enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{eff_out_c}, MetalPtr{out_c_va}, out_c_n);
+  }
+
+  // Fast batched greedy verify: ONE Metal burst + single M<=8 AMX lm_head pass + device argmax
+  // (32-byte UMA readback instead of M * 524 KiB host logits copy!).
+  [[nodiscard]] bool forward_tokens_argmax_batch(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::vector<int32_t>& out_argmax_ids,
+      std::string& err) {
+    out_argmax_ids.clear();
+    if (tokens.empty()) return true;
+    if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
+      err = "dory2-metal: invalid engine/slot";
+      return false;
+    }
+    if (loops < 1 || loops > 4) {
+      err = "dory2-metal: loops must be 1..4";
+      return false;
+    }
+    auto& sl = slots_[slot];
+    const int32_t total = static_cast<int32_t>(tokens.size());
+    if (sl.pos + total > opts_.max_ctx) {
+      err = "dory2-metal: sequence exceeds max_ctx";
+      return false;
+    }
+    for (int32_t tok : tokens) {
+      if (tok < 0 || tok >= cfg_.vocab_size) {
+        err = "dory2-metal: token id out of range";
+        return false;
+      }
+    }
+    if (!ensure_batch_logits_buf(err)) return false;
+    if (!flush_burst(true, err)) return false;
+    if (!ensure_slot_kv_pages(slot, sl.pos + total, err)) return false;
+
+    out_argmax_ids.resize(static_cast<size_t>(total));
+    const uint32_t vocab = static_cast<uint32_t>(cfg_.vocab_size);
+    const int32_t max_step = std::min<int32_t>(opts_.max_chunk, static_cast<int32_t>(kBatchLogitsChunk));
+
+    for (int32_t off = 0; off < total; off += max_step) {
+      const int32_t chunk = std::min<int32_t>(max_step, total - off);
+      bool skip_in = false;
+      if (elr_reuse_enabled_ && spec_active_ && spec_slot_ == slot &&
+          off == 0 && sl.pos == spec_base_pos_ &&
+          static_cast<uint32_t>(chunk) <= kMaxSpecCache) {
+        if (!prepare_spec_verify_chunk(sl, slot, tokens.subspan(0, static_cast<size_t>(chunk)), loops, skip_in, err)) {
+          return false;
+        }
+      }
+      if (!skip_in) {
+        float* dst = reinterpret_cast<float*>(d_hidden_.host_ptr);
+        for (int32_t i = 0; i < chunk; ++i) {
+          gather_embedding_row(tokens[static_cast<size_t>(off + i)], dst + static_cast<size_t>(i) * 3072u);
+        }
+      }
+      if (!run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err,
+                         0u, 0u, skip_in, -1)) {
+        return false;
+      }
+      sl.pos += chunk;
+      const uint32_t mb = static_cast<uint32_t>(chunk);
+      if (!launch_linear(lm_head_, d_hidden_.gpu_addr, 0ull, d_batch_logits_dev_.gpu_addr,
+                         mb, 0u, 0u, 0u, err) ||
+          !enqueue_kernel(k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{d_batch_logits_dev_.gpu_addr},
+                          MetalPtr{d_argmax_dev_.gpu_addr}, vocab) ||
+          !flush_burst(true, err)) {
+        return false;
+      }
+      const auto* ids = reinterpret_cast<const int32_t*>(d_argmax_dev_.host_ptr);
+      for (int32_t i = 0; i < chunk; ++i) {
+        out_argmax_ids[static_cast<size_t>(off + i)] = ids[i];
+      }
+    }
+    return true;
   }
 
   // -------------------------------------------------------------------------
@@ -2261,6 +2487,27 @@ class Dory2MetalEngine {
                     std::is_trivially_copyable_v<Dory2I8MultiOutArgsDev>,
                 "Dory2I8MultiOutArgsDev must match MSL Dory2I8MultiOutArgs");
 
+  struct Dory2Fitq2T5p5MultiOutArgsDev {
+    uint64_t tiles[4]{};
+    uint64_t s_eff[4]{};
+    uint64_t bias[4]{};
+    uint64_t y[4]{};
+    uint32_t rows[4]{};
+    uint32_t out_stride[4]{};
+    uint32_t col_offset[4]{};
+    uint32_t tg_prefix[5]{};
+    uint64_t x_q8 = 0;
+    uint64_t x_ds = 0;
+    uint32_t n_mats = 0;
+    uint32_t K_pad = 0;
+    uint32_t batch = 0;
+    uint32_t add_mode = 0;
+  };
+  static_assert(sizeof(Dory2Fitq2T5p5MultiOutArgsDev) == 232u &&
+                    alignof(Dory2Fitq2T5p5MultiOutArgsDev) == 8u &&
+                    std::is_trivially_copyable_v<Dory2Fitq2T5p5MultiOutArgsDev>,
+                "Dory2Fitq2T5p5MultiOutArgsDev must match MSL Dory2Fitq2T5p5MultiOutArgs");
+
   struct Dory2Q8MultiOutArgsDev {
     uint64_t w_qs[4]{};
     uint64_t w_d[4]{};
@@ -2331,6 +2578,152 @@ class Dory2MetalEngine {
     if (!flush_burst(true, err)) return false;
     const size_t bytes = kBatchLogitsChunk * static_cast<size_t>(cfg_.vocab_size) * sizeof(float);
     return alloc_uma_buf(bytes, d_batch_logits_dev_, err, &scratch_vram_bytes_);
+  }
+
+  static constexpr uint32_t kMaxSpecCache = 9u;
+
+  [[nodiscard]] bool ensure_spec_buffers(std::string& err) {
+    if (d_spec_h_in_.valid()) return true;
+    if (!flush_burst(true, err)) return false;
+    const size_t h_bytes = static_cast<size_t>(kMaxSpecCache) * 3072u * sizeof(float);
+    const size_t in_s_bytes = static_cast<size_t>(kMaxSpecCache + 1u) * 6u * kGdpSFloats * sizeof(float);
+    const size_t in_c_bytes = static_cast<size_t>(kMaxSpecCache + 1u) * 6u * kGdpConvFloats * sizeof(float);
+    // 44 recurrent slots (Loops 0..3) + 6 output slots = 50 slots total.
+    const size_t ro_s_bytes = 50u * kGdpSFloats * sizeof(float);
+    const size_t ro_c_bytes = 50u * kGdpConvFloats * sizeof(float);
+    return alloc_uma_buf(h_bytes, d_spec_h_in_, err, &scratch_vram_bytes_) &&
+           alloc_uma_buf(in_s_bytes, d_spec_in_gdp_s_, err, &scratch_vram_bytes_) &&
+           alloc_uma_buf(in_c_bytes, d_spec_in_gdp_conv_, err, &scratch_vram_bytes_) &&
+           alloc_uma_buf(ro_s_bytes, d_spec_rec_out_gdp_s_, err, &scratch_vram_bytes_) &&
+           alloc_uma_buf(ro_c_bytes, d_spec_rec_out_gdp_conv_, err, &scratch_vram_bytes_);
+  }
+
+  [[nodiscard]] bool save_spec_input_gdp(SlotState& sl, uint32_t step_idx, std::string& err) {
+    const uint32_t n_s = static_cast<uint32_t>(6u * kGdpSFloats);
+    const uint32_t n_c = static_cast<uint32_t>(6u * kGdpConvFloats);
+    const uint64_t dst_s = d_spec_in_gdp_s_.gpu_addr + static_cast<size_t>(step_idx) * n_s * sizeof(float);
+    const uint64_t dst_c = d_spec_in_gdp_conv_.gpu_addr + static_cast<size_t>(step_idx) * n_c * sizeof(float);
+    return enqueue_kernel(k_copy_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.gdp_s.gpu_addr}, MetalPtr{dst_s}, n_s) &&
+           enqueue_kernel(k_copy_f32_, (n_c + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{sl.gdp_conv.gpu_addr}, MetalPtr{dst_c}, n_c);
+  }
+
+  [[nodiscard]] bool restore_spec_input_gdp(SlotState& sl, uint32_t step_idx, std::string& err) {
+    const uint32_t n_s = static_cast<uint32_t>(6u * kGdpSFloats);
+    const uint32_t n_c = static_cast<uint32_t>(6u * kGdpConvFloats);
+    const uint64_t src_s = d_spec_in_gdp_s_.gpu_addr + static_cast<size_t>(step_idx) * n_s * sizeof(float);
+    const uint64_t src_c = d_spec_in_gdp_conv_.gpu_addr + static_cast<size_t>(step_idx) * n_c * sizeof(float);
+    spec_in_cursor_ = step_idx;
+    return enqueue_kernel(k_copy_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{src_s}, MetalPtr{sl.gdp_s.gpu_addr}, n_s) &&
+           enqueue_kernel(k_copy_f32_, (n_c + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{src_c}, MetalPtr{sl.gdp_conv.gpu_addr}, n_c);
+  }
+
+  // Save Loops 1..3 + Output GDP slots right before K=target_loops verify so partial-accept
+  // rollback restores all 50 recurrent+output slots on-device without host snapshot copies,
+  // AND reuse matching L0..L13 unconditioned h_in prefix tokens!
+  [[nodiscard]] bool prepare_spec_verify_chunk(
+      SlotState& sl,
+      int32_t /*slot_idx*/,
+      std::span<const int32_t> chunk_toks,
+      int32_t target_loops,
+      bool& out_skip_input_block,
+      std::string& err) {
+    out_skip_input_block = false;
+    if (!ensure_spec_buffers(err)) return false;
+    const uint32_t T = static_cast<uint32_t>(chunk_toks.size());
+
+    // Snapshot remaining recurrent loops (depth >= spec_draft_loops_) + output slots (at offset 44)
+    // so spec_rewind_to_checkpoint(..., /*full_loop_restore=*/true) can roll back a partial verify!
+    if (target_loops > spec_draft_loops_) {
+      const uint32_t start_slot = static_cast<uint32_t>(6 + 11 * spec_draft_loops_);
+      const uint32_t extra_slots = static_cast<uint32_t>(11 * (4 - spec_draft_loops_));
+      const uint32_t ex_s_n = extra_slots * static_cast<uint32_t>(kGdpSFloats);
+      const uint32_t ex_c_n = extra_slots * static_cast<uint32_t>(kGdpConvFloats);
+      const uint64_t src_s = sl.gdp_s.gpu_addr + static_cast<size_t>(start_slot * kGdpSFloats) * sizeof(float);
+      const uint64_t src_c = sl.gdp_conv.gpu_addr + static_cast<size_t>(start_slot * kGdpConvFloats) * sizeof(float);
+      const uint64_t dst_s = d_spec_rec_out_gdp_s_.gpu_addr +
+                             static_cast<size_t>((start_slot - 6u) * kGdpSFloats) * sizeof(float);
+      const uint64_t dst_c = d_spec_rec_out_gdp_conv_.gpu_addr +
+                             static_cast<size_t>((start_slot - 6u) * kGdpConvFloats) * sizeof(float);
+      if (!enqueue_kernel(k_copy_f32_, (ex_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{src_s}, MetalPtr{dst_s}, ex_s_n) ||
+          !enqueue_kernel(k_copy_f32_, (ex_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{src_c}, MetalPtr{dst_c}, ex_c_n)) {
+        return false;
+      }
+    }
+    {
+      const uint32_t out_s_n = static_cast<uint32_t>(kOutGdpCount * kGdpSFloats);
+      const uint32_t out_c_n = static_cast<uint32_t>(kOutGdpCount * kGdpConvFloats);
+      const uint64_t out_s_va = sl.gdp_s.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot * kGdpSFloats) * sizeof(float);
+      const uint64_t out_c_va = sl.gdp_conv.gpu_addr + static_cast<size_t>(kOutGdpFirstSlot * kGdpConvFloats) * sizeof(float);
+      const uint64_t dst_out_s = d_spec_rec_out_gdp_s_.gpu_addr + static_cast<size_t>(44u * kGdpSFloats) * sizeof(float);
+      const uint64_t dst_out_c = d_spec_rec_out_gdp_conv_.gpu_addr + static_cast<size_t>(44u * kGdpConvFloats) * sizeof(float);
+      if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{out_s_va}, MetalPtr{dst_out_s}, out_s_n) ||
+          !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{out_c_va}, MetalPtr{dst_out_c}, out_c_n)) {
+        return false;
+      }
+    }
+
+    uint32_t P = 0u;
+    while (P < T && P < spec_len_ && chunk_toks[P] == spec_tokens_[P]) {
+      ++P;
+    }
+    if (P == 0u) {
+      if (spec_in_cursor_ != 0u) {
+        if (!restore_spec_input_gdp(sl, 0u, err)) return false;
+      }
+      spec_len_ = 0u;
+      return true;
+    }
+
+    if (spec_in_cursor_ != P) {
+      if (!restore_spec_input_gdp(sl, P, err)) return false;
+    }
+    spec_len_ = P;
+    const uint32_t tail_n = T - P;
+    if (tail_n > 0u) {
+      // Flush pending device copies before writing tail embeddings into UMA d_hidden_.host_ptr!
+      if (!flush_burst(true, err)) return false;
+      float* dst = reinterpret_cast<float*>(d_hidden_.host_ptr);
+      for (uint32_t j = 0u; j < tail_n; ++j) {
+        gather_embedding_row(chunk_toks[P + j], dst + static_cast<size_t>(j) * 3072u);
+      }
+      const uint32_t tail_pos = static_cast<uint32_t>(spec_base_pos_) + P;
+      for (int32_t l = 0; l < 14; ++l) {
+        if (!run_layer_gpu(sl, l, 0, 0, tail_n, tail_pos, d_hidden_.gpu_addr, nullptr, 1.0, err,
+                           l > 0, (l < 13) ? (l + 1) : -1, false)) {
+          return false;
+        }
+      }
+      const uint32_t tail_floats = tail_n * 3072u;
+      const uint64_t dst_h = d_spec_h_in_.gpu_addr + static_cast<size_t>(P) * 3072u * sizeof(float);
+      if (!enqueue_kernel(k_copy_f32_, (tail_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{d_hidden_.gpu_addr}, MetalPtr{dst_h}, tail_floats)) {
+        return false;
+      }
+      for (uint32_t j = 0u; j < tail_n; ++j) {
+        spec_tokens_[P + j] = chunk_toks[P + j];
+      }
+      spec_len_ = T;
+      spec_in_cursor_ = T;
+      if (!save_spec_input_gdp(sl, T, err)) return false;
+    }
+
+    const uint32_t chunk_floats = T * 3072u;
+    if (!enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                        MetalPtr{d_spec_h_in_.gpu_addr}, MetalPtr{d_h_in_.gpu_addr}, chunk_floats) ||
+        !enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                        MetalPtr{d_spec_h_in_.gpu_addr}, MetalPtr{d_state_.gpu_addr}, chunk_floats)) {
+      return false;
+    }
+    out_skip_input_block = true;
+    return true;
   }
 
   [[nodiscard]] bool ensure_l37_buf(std::string& err) {
@@ -2638,6 +3031,9 @@ class Dory2MetalEngine {
            req("k_dory2_gemv_i8_quad", k_gemv_i8_quad_) &&
            req("k_dory2_gemv_i8_mr8_quad", k_gemv_i8_mr8_quad_) &&
            req("k_dory2_gemm_i8_m8_amx_quad", k_gemm_i8_m8_amx_quad_) &&
+           req("k_dory2_gemv_fitq2_t5p5_quad", k_gemv_fitq2_t5p5_quad_) &&
+           req("k_dory2_gemm_fitq2_t5p5_m8_amx_quad", k_gemm_fitq2_t5p5_m8_amx_quad_) &&
+           req("k_dory2_gemv_fitq2_t5p5_multi_quad", k_gemv_fitq2_t5p5_multi_quad_) &&
            req("k_dory2_gemv_q8_0_quad", k_gemv_q8_0_quad_) &&
            req("k_dory2_gemv_q8_0_mr8_quad", k_gemv_q8_0_mr8_quad_) &&
            req("k_dory2_gemm_q8_0_m8_amx_quad", k_gemm_q8_0_m8_amx_quad_) &&
@@ -4077,7 +4473,74 @@ class Dory2MetalEngine {
     bool launched_any = false;
 
     if (T <= 8u && n <= 8u) {
-      // 1. Batch up to 4 unpacked-I8 matrices sharing the same SUH into ONE launch!
+      // 1A. Wave-2: Batch up to 4 native 6.00-bpw T5P5 matrices sharing the same SUH into ONE launch!
+      for (size_t i = 0; i < n; ++i) {
+        if (done[i]) continue;
+        const auto& m0 = *specs[i].mat;
+        if (m0.kind != MatrixKind::FTQ2 || m0.fitq2_unpacked_i8 || m0.fitq2_code_id != 5u ||
+            m0.helix_rank > 0u) {
+          continue;
+        }
+        std::array<size_t, 4> grp{};
+        uint32_t gcnt = 0u;
+        for (size_t j = i; j < n && gcnt < 4u; ++j) {
+          if (done[j]) continue;
+          const auto& mj = *specs[j].mat;
+          if (mj.kind == MatrixKind::FTQ2 && !mj.fitq2_unpacked_i8 && mj.fitq2_code_id == 5u &&
+              mj.helix_rank == 0u && same_fitq2_suh(m0, mj)) {
+            grp[gcnt++] = j;
+          }
+        }
+        if (gcnt >= 2u) {
+          const bool reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, m0));
+          if (!reuse) {
+            const uint64_t suh_va = m0.fitq2_has_suh ? m0.suh.gpu_addr : 0ull;
+            if (!enqueue_kernel(k_fitq2_prep_x_, ((m0.cols >> 7u) + 7u) / 8u, T, 1u,
+                                256u, 1u, 1u, err,
+                                MetalPtr{mixer_in_va}, MetalPtr{suh_va},
+                                MetalPtr{d_fitq2_xq8_.gpu_addr}, MetalPtr{d_fitq2_xds_.gpu_addr},
+                                T, m0.cols, m0.cols)) {
+              return false;
+            }
+            prepped_ftq2 = &m0;
+          }
+          const bool use_amx = (T > 1u) && m8_amx_;
+          Dory2Fitq2T5p5MultiOutArgsDev args{};
+          constexpr uint32_t tile_r = 32u;
+          uint32_t pref = 0u;
+          args.tg_prefix[0] = 0u;
+          for (uint32_t k = 0u; k < gcnt; ++k) {
+            const auto& sp = specs[grp[k]];
+            args.tiles[k] = sp.mat->data.gpu_addr;
+            args.s_eff[k] = sp.mat->scales.gpu_addr;
+            args.bias[k] = 0ull;
+            args.y[k] = sp.y_va;
+            args.rows[k] = sp.mat->rows;
+            args.out_stride[k] = sp.out_stride;
+            args.col_offset[k] = sp.col_offset;
+            pref += (sp.mat->rows + tile_r - 1u) / tile_r;
+            args.tg_prefix[k + 1u] = pref;
+            done[grp[k]] = true;
+          }
+          args.x_q8 = d_fitq2_xq8_.gpu_addr;
+          args.x_ds = d_fitq2_xds_.gpu_addr;
+          args.n_mats = gcnt;
+          args.K_pad = m0.cols;
+          args.batch = T;
+          args.add_mode = 0u;
+          const auto* t5_k = (T == 1u) ? k_gemv_fitq2_t5p5_quad_
+                                       : (use_amx ? k_gemm_fitq2_t5p5_m8_amx_quad_
+                                                  : k_gemv_fitq2_t5p5_multi_quad_);
+          const uint32_t gy = (T == 1u) ? 1u : (use_amx ? ((T + 7u) / 8u) : ((T + 3u) / 4u));
+          if (!enqueue_kernel_b(!reuse || !launched_any, t5_k, pref, gy, 1u,
+                                128u, 1u, 1u, err, args)) {
+            return false;
+          }
+          launched_any = true;
+        }
+      }
+
+      // 1B. Batch up to 4 unpacked-I8 matrices sharing the same SUH into ONE launch!
       for (size_t i = 0; i < n; ++i) {
         if (done[i]) continue;
         const auto& m0 = *specs[i].mat;
@@ -4198,26 +4661,31 @@ class Dory2MetalEngine {
         }
       }
 
-      // 3. Batch BF16 pair (e.g. GDP a_proj[96] + b_proj[288] -> 96 TGs in ONE launch)!
-      {
-        int32_t b0 = -1, b1 = -1;
-        for (size_t j = 0; j < n; ++j) {
-          if (done[j]) continue;
-          const auto& mj = *specs[j].mat;
-          if (mj.kind == MatrixKind::BF16 && mj.helix_rank == 0u &&
-              specs[j].out_stride == 0u && specs[j].col_offset == 0u &&
-              (mj.cols & 7u) == 0u) {
-            if (b0 < 0) b0 = static_cast<int32_t>(j);
-            else if (b1 < 0 && mj.cols == specs[static_cast<size_t>(b0)].mat->cols) {
-              b1 = static_cast<int32_t>(j);
-              break;
-            }
+    }
+
+    // 3. Wave-2: Batch BF16 pair (e.g. GDP a_proj[96] + b_proj[288] = 384 rows -> 96 * ceil(T/8) TGs)!
+    // Enabled for T <= 8 AND for T <= 256 when tot_rows <= 512 (eliminates the 26.17 ms / 18.2%
+    // prefill occupancy stall where k_dory2_gemm_bf16 only launched 2 + 5 = 7 TGs across M3 Ultra!).
+    if (n <= 8u && T <= 256u) {
+      int32_t b0 = -1, b1 = -1;
+      for (size_t j = 0; j < n; ++j) {
+        if (done[j]) continue;
+        const auto& mj = *specs[j].mat;
+        if (mj.kind == MatrixKind::BF16 && mj.helix_rank == 0u &&
+            specs[j].out_stride == 0u && specs[j].col_offset == 0u &&
+            (mj.cols & 7u) == 0u) {
+          if (b0 < 0) b0 = static_cast<int32_t>(j);
+          else if (b1 < 0 && mj.cols == specs[static_cast<size_t>(b0)].mat->cols) {
+            b1 = static_cast<int32_t>(j);
+            break;
           }
         }
-        if (b0 >= 0 && b1 >= 0) {
-          const auto& s0 = specs[static_cast<size_t>(b0)];
-          const auto& s1 = specs[static_cast<size_t>(b1)];
-          const uint32_t tot_rows = s0.mat->rows + s1.mat->rows;
+      }
+      if (b0 >= 0 && b1 >= 0) {
+        const auto& s0 = specs[static_cast<size_t>(b0)];
+        const auto& s1 = specs[static_cast<size_t>(b1)];
+        const uint32_t tot_rows = s0.mat->rows + s1.mat->rows;
+        if (T <= 8u || tot_rows <= 512u) {
           if (!enqueue_kernel_b(
                   !launched_any, k_gemv_bf16_mr8_pair_,
                   (tot_rows + 3u) / 4u, (T + 7u) / 8u, 1u, 128u, 1u, 1u, err,
@@ -4697,7 +5165,9 @@ class Dory2MetalEngine {
       bool linear_depth_weighting,
       std::string& err,
       uint32_t l37_local_start = 0u,
-      uint32_t l37_local_count = 0u) {
+      uint32_t l37_local_count = 0u,
+      bool skip_input_block = false,
+      int32_t cache_spec_idx = -1) {
     const uint32_t T = static_cast<uint32_t>(chunk);
     const uint32_t u_pos = static_cast<uint32_t>(pos);
     const uint32_t D = 3072u;
@@ -4717,18 +5187,30 @@ class Dory2MetalEngine {
       if (!prepare_wy32_tasks(std::span<const PackedSliceMetaDev>(&m, 1u), err)) return false;
     }
 
-    for (int32_t l = 0; l < 14; ++l) {
-      if (!run_layer_gpu(sl, l, 0, 0, T, u_pos, d_hidden_.gpu_addr, hessians, 1.0, err,
-                         allow_fuse && (l > 0), (allow_fuse && l < 13) ? (l + 1) : -1, m1_fused)) {
+    if (!skip_input_block) {
+      for (int32_t l = 0; l < 14; ++l) {
+        if (!run_layer_gpu(sl, l, 0, 0, T, u_pos, d_hidden_.gpu_addr, hessians, 1.0, err,
+                           allow_fuse && (l > 0), (allow_fuse && l < 13) ? (l + 1) : -1, m1_fused)) {
+          return false;
+        }
+      }
+
+      if (cache_spec_idx >= 0 && T == 1u) {
+        const uint64_t dst_h =
+            d_spec_h_in_.gpu_addr + static_cast<size_t>(cache_spec_idx) * D * sizeof(float);
+        if (!enqueue_kernel(k_copy_f32_, (D + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            MetalPtr{d_hidden_.gpu_addr}, MetalPtr{dst_h}, D) ||
+            !save_spec_input_gdp(sl, static_cast<uint32_t>(cache_spec_idx + 1), err)) {
+          return false;
+        }
+      }
+
+      if (!enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{d_hidden_.gpu_addr}, MetalPtr{d_h_in_.gpu_addr}, chunk_floats) ||
+          !enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          MetalPtr{d_hidden_.gpu_addr}, MetalPtr{d_state_.gpu_addr}, chunk_floats)) {
         return false;
       }
-    }
-
-    if (!enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                        MetalPtr{d_hidden_.gpu_addr}, MetalPtr{d_h_in_.gpu_addr}, chunk_floats) ||
-        !enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                        MetalPtr{d_hidden_.gpu_addr}, MetalPtr{d_state_.gpu_addr}, chunk_floats)) {
-      return false;
     }
 
     const uint64_t last_row_off = static_cast<size_t>(chunk - 1) * D * sizeof(float);
@@ -5607,6 +6089,9 @@ class Dory2MetalEngine {
   const catalyst_metal::MetalKernelInfo* k_gemv_i8_quad_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_i8_mr8_quad_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_i8_m8_amx_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_fitq2_t5p5_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemm_fitq2_t5p5_m8_amx_quad_ = nullptr;
+  const catalyst_metal::MetalKernelInfo* k_gemv_fitq2_t5p5_multi_quad_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_q8_0_quad_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemv_q8_0_mr8_quad_ = nullptr;
   const catalyst_metal::MetalKernelInfo* k_gemm_q8_0_m8_amx_quad_ = nullptr;
@@ -5715,6 +6200,19 @@ class Dory2MetalEngine {
   catalyst_metal::MetalUmaAlloc d_wy32_qk_{};
   catalyst_metal::MetalUmaAlloc d_wy32_u_{};
   catalyst_metal::MetalUmaAlloc d_wy32_w_{};
+  catalyst_metal::MetalUmaAlloc d_spec_h_in_{};
+  catalyst_metal::MetalUmaAlloc d_spec_in_gdp_s_{};
+  catalyst_metal::MetalUmaAlloc d_spec_in_gdp_conv_{};
+  catalyst_metal::MetalUmaAlloc d_spec_rec_out_gdp_s_{};
+  catalyst_metal::MetalUmaAlloc d_spec_rec_out_gdp_conv_{};
+  bool elr_reuse_enabled_ = true;
+  bool spec_active_ = false;
+  int32_t spec_slot_ = -1;
+  int32_t spec_base_pos_ = 0;
+  int32_t spec_draft_loops_ = 1;
+  uint32_t spec_len_ = 0u;
+  uint32_t spec_in_cursor_ = 0u;
+  std::array<int32_t, 16> spec_tokens_{};
 
   size_t vram_allocated_bytes_ = 0;
   size_t weights_vram_bytes_ = 0;

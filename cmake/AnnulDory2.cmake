@@ -87,6 +87,11 @@ annul_add_dory2_test(annul_dory2_mm_encoder_test "keel/tests/dory2_mm_encoder_te
 annul_add_dory2_test(annul_dory2_zero_token_determinists_test
   "serve/tests/dory2_zero_token_determinists_test.cpp")
 if(TARGET annul_serve_vellum_http)
+  annul_add_dory2_test(annul_dory2_wave2_roofline_test
+    "serve/tests/dory2_wave2_roofline_test.cpp"
+    annul_serve_vellum_http)
+endif()
+if(TARGET annul_serve_vellum_http)
   annul_add_dory2_test(annul_dory2_mm_server_test
     "serve/tests/dory2_mm_server_test.cpp"
     annul_serve_vellum_http)

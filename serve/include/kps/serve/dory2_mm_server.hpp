@@ -756,6 +756,20 @@ struct Dory2MmServerConfig {
 };
 
 template <typename E>
+concept HasDory2SpecCheckpoint = requires(E& e, int32_t slot, int32_t dl, std::string& err) {
+  { e.spec_save_checkpoint(slot, dl, err) } -> std::convertible_to<bool>;
+  { e.spec_rewind_to_checkpoint(slot, err, true) } -> std::convertible_to<bool>;
+  { e.spec_clear_checkpoint(slot) };
+};
+
+template <typename E>
+concept HasDory2BatchArgmax =
+    requires(E& e, int32_t slot, std::span<const int32_t> toks, int32_t loops,
+             std::vector<int32_t>& out_ids, std::string& err) {
+      { e.forward_tokens_argmax_batch(slot, toks, loops, out_ids, err) } -> std::convertible_to<bool>;
+    };
+
+template <typename E>
 concept HasBiweaveMultimodal = requires(E& e, const E& ce) {
   { ce.has_vision() } -> std::convertible_to<bool>;
   { ce.has_audio() } -> std::convertible_to<bool>;
@@ -4256,14 +4270,61 @@ class Dory2MmServer {
     }
 
     const bool use_sam = cfg_.self_spec_sam && (temperature <= 0.0);
+    std::string sam_owner_key;
+    if (use_sam) {
+      std::lock_guard<std::mutex> slk(slot_mu_);
+      const uint64_t sc_id =
+          (slot >= 0 && static_cast<size_t>(slot) < slot_states_.size())
+              ? slot_states_[static_cast<size_t>(slot)].scope_id
+              : 0ull;
+      sam_owner_key = "scope_" + std::to_string(sc_id);
+    }
     kps::serve::SuffixAutomaton sam(
         std::max<std::size_t>(256u, static_cast<std::size_t>(cfg_.eng.max_ctx)));
+    std::vector<int32_t> sam_history;
     if (use_sam) {
+      sam_history.reserve(prompt_tokens.size() + static_cast<size_t>(max_tokens) + 4u);
       for (uint32_t pt : prompt_tokens) {
-        sam.extend(static_cast<int32_t>(pt));
+        const int32_t ipt = static_cast<int32_t>(pt);
+        sam.extend(ipt);
+        sam_history.push_back(ipt);
       }
       sam.extend(t0);
+      sam_history.push_back(t0);
     }
+    auto extend_sam_tok = [&](int32_t tok) {
+      if (!use_sam) return;
+      sam.extend(tok);
+      sam_history.push_back(tok);
+    };
+    struct SamTurnIngestGuard {
+      kps::serve::GlobalSamPool* pool{nullptr};
+      const std::vector<int32_t>* hist{nullptr};
+      std::string owner;
+      bool enabled{false};
+      ~SamTurnIngestGuard() {
+        if (enabled && pool && hist && hist->size() >= 8u) {
+          pool->ingest(*hist, owner);
+        }
+      }
+    } sam_ingest_guard{&global_sam_pool_, &sam_history, sam_owner_key, use_sam};
+
+    const int32_t draft_loops = std::clamp(cfg_.self_spec_loops, 1, std::max<int32_t>(1, loops - 1));
+    bool use_fast_spec_ckpt = HasDory2SpecCheckpoint<Engine>;
+    if (const char* env_elr = std::getenv("ANNUL_DORY2_ELR_REUSE"); env_elr && env_elr[0] == '0') {
+      use_fast_spec_ckpt = false;
+    }
+
+    struct SpecCkptCleanup {
+      Engine* eng{nullptr};
+      int32_t slot_id{-1};
+      bool active{false};
+      ~SpecCkptCleanup() {
+        if constexpr (HasDory2SpecCheckpoint<Engine>) {
+          if (active && eng) eng->spec_clear_checkpoint(slot_id);
+        }
+      }
+    } spec_ckpt_guard{&engine_, slot, use_fast_spec_ckpt};
 
     ScopedEngineSnapshot snap_guard{
         &engine_,
@@ -4274,6 +4335,14 @@ class Dory2MmServer {
     bool snap_valid = false;
     auto ensure_snap = [&]() -> bool {
       if (snap_valid) return true;
+      snap_pos = engine_.slot_pos(slot);
+      if constexpr (HasDory2SpecCheckpoint<Engine>) {
+        if (use_fast_spec_ckpt) {
+          if (!engine_.spec_save_checkpoint(slot, draft_loops, out_err)) return false;
+          snap_valid = true;
+          return true;
+        }
+      }
       if (!engine_.snapshot_slot(slot, snap_guard.id, snap_pos, out_err)) {
         return false;
       }
@@ -4281,10 +4350,20 @@ class Dory2MmServer {
       snap_valid = true;
       return true;
     };
+    auto rewind_to_snap = [&](bool after_full_verify) -> bool {
+      if constexpr (HasDory2SpecCheckpoint<Engine>) {
+        if (use_fast_spec_ckpt) {
+          return engine_.spec_rewind_to_checkpoint(slot, out_err, after_full_verify);
+        }
+      }
+      int32_t rpos = 0;
+      return engine_.rewind_slot(slot, snap_guard.id, rpos, out_err);
+    };
 
     std::vector<int32_t> pending = {t0};
-    const int32_t draft_loops = std::clamp(cfg_.self_spec_loops, 1, std::max<int32_t>(1, loops - 1));
     const int32_t draft_len = std::clamp(cfg_.self_spec_draft, 1, 8);
+    int32_t dynamic_gamma = draft_len;
+    int32_t sam_hit_streak = 0;
     const int32_t vocab_size = engine_.config().vocab_size;
     constexpr int32_t kMaxVerifyChunk = 8;
     const int32_t max_pending_before_commit = std::max<int32_t>(2, kMaxVerifyChunk - std::min<int32_t>(draft_len, 4));
@@ -4296,6 +4375,7 @@ class Dory2MmServer {
     std::vector<int32_t> drafts;
     std::vector<std::vector<float>> draft_probs;
     std::vector<int32_t> verify_toks;
+    std::vector<int32_t> verify_argmax_ids;
     std::vector<std::vector<float>> verify_logits;
     std::vector<float> d_logits;
     std::vector<float> t_probs;
@@ -4352,7 +4432,7 @@ class Dory2MmServer {
           break;
         }
         generated.push_back(static_cast<uint64_t>(nxt));
-        if (use_sam) sam.extend(nxt);
+        extend_sam_tok(nxt);
         if (is_nl_tok(nxt) || static_cast<int32_t>(generated.size()) >= max_tokens) break;
         snap_pos = engine_.slot_pos(slot);
         snap_valid = false;
@@ -4364,14 +4444,27 @@ class Dory2MmServer {
       draft_probs.clear();
       bool used_sam = false;
 
-      // Path A: Zero-cost per-request Suffix Automaton (SAM) draft (exact greedy only).
+      // Path A: Zero-cost Suffix Automaton (SAM) draft — per-request O(1) link + owner-scoped
+      // GlobalSamPool cross-turn fallback (exact greedy only, 0.000000 KLD).
       if (use_sam && max_draft_budget >= 2) {
         const int32_t sam_cap = std::min<int32_t>(7, max_draft_budget);
+        const int32_t min_self_match = (sam_hit_streak >= 1) ? 2 : 3;
         int32_t match_len = 0;
-        (void)sam.propose_self_suffix(/*min_match=*/3, sam_cap, vocab_size, drafts,
+        (void)sam.propose_self_suffix(min_self_match, sam_cap, vocab_size, drafts,
                                       &match_len, is_stop_sam);
         while (!drafts.empty() && is_eog_tok(drafts.back())) {
           drafts.pop_back();
+        }
+        const int32_t req_drafts = (match_len == 2) ? 3 : 2;
+        if (static_cast<int32_t>(drafts.size()) < req_drafts) {
+          drafts.clear();
+          int32_t ext_match = 0;
+          (void)global_sam_pool_.propose(
+              sam_history, sam_owner_key, /*min_match=*/4, sam_cap, vocab_size,
+              drafts, &ext_match, is_stop_sam);
+          while (!drafts.empty() && is_eog_tok(drafts.back())) {
+            drafts.pop_back();
+          }
         }
         if (static_cast<int32_t>(drafts.size()) >= 2) {
           used_sam = true;
@@ -4399,7 +4492,7 @@ class Dory2MmServer {
           break;
         }
         generated.push_back(static_cast<uint64_t>(nxt));
-        if (use_sam) sam.extend(nxt);
+        extend_sam_tok(nxt);
         if (is_nl_tok(nxt) || static_cast<int32_t>(generated.size()) >= max_tokens) break;
         snap_pos = engine_.slot_pos(slot);
         snap_valid = false;
@@ -4411,16 +4504,24 @@ class Dory2MmServer {
 
       // Path B: Native ELR K=draft_loops (1 or 2) self-speculative draft.
       if (!used_sam) {
-        const int32_t gamma = std::min<int32_t>(draft_len, max_draft_budget);
+        const int32_t gamma = std::min<int32_t>(dynamic_gamma, max_draft_budget);
         for (int32_t k = 0; k < gamma; ++k) {
           if (transport_cancelled && transport_cancelled()) return 499;
           int32_t d_tok = -1;
           if (temperature <= 0.0) {
             if (k == 0 && pending.size() > 1u) {
-              if (!engine_.forward_tokens(slot, pending, draft_loops, &d_logits, nullptr, out_err)) {
-                return 500;
+              if constexpr (HasDory2BatchArgmax<Engine>) {
+                if (!engine_.forward_tokens_argmax_batch(
+                        slot, pending, draft_loops, verify_argmax_ids, out_err)) {
+                  return 500;
+                }
+                d_tok = verify_argmax_ids.back();
+              } else {
+                if (!engine_.forward_tokens(slot, pending, draft_loops, &d_logits, nullptr, out_err)) {
+                  return 500;
+                }
+                d_tok = kps::keel::dory2::lm_head_argmax(d_logits);
               }
-              d_tok = kps::keel::dory2::lm_head_argmax(d_logits);
             } else {
               const int32_t feed_tok = (k == 0) ? pending[0] : drafts.back();
               if (!engine_.decode_token_argmax(slot, feed_tok, draft_loops, d_tok, out_err)) {
@@ -4446,8 +4547,7 @@ class Dory2MmServer {
           drafts.push_back(d_tok);
           if (is_nl_tok(d_tok)) break;
         }
-        int32_t rpos = 0;
-        if (!engine_.rewind_slot(slot, snap_guard.id, rpos, out_err)) {
+        if (!rewind_to_snap(/*after_full_verify=*/false)) {
           return 500;
         }
       }
@@ -4463,7 +4563,7 @@ class Dory2MmServer {
           break;
         }
         generated.push_back(static_cast<uint64_t>(nxt));
-        if (use_sam) sam.extend(nxt);
+        extend_sam_tok(nxt);
         if (is_nl_tok(nxt) || static_cast<int32_t>(generated.size()) >= max_tokens) break;
         snap_pos = engine_.slot_pos(slot);
         snap_valid = false;
@@ -4476,14 +4576,30 @@ class Dory2MmServer {
       verify_toks.reserve(pending.size() + drafts.size());
       verify_toks.insert(verify_toks.end(), pending.begin(), pending.end());
       verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
-      verify_logits.clear();
-      verify_logits.reserve(verify_toks.size());
-      if (!engine_.forward_tokens(slot, verify_toks, loops, nullptr, &verify_logits, out_err)) {
-        return 500;
+
+      const bool use_gpu_batch_argmax = HasDory2BatchArgmax<Engine> && (temperature <= 0.0);
+      if constexpr (HasDory2BatchArgmax<Engine>) {
+        if (use_gpu_batch_argmax) {
+          if (!engine_.forward_tokens_argmax_batch(
+                  slot, verify_toks, loops, verify_argmax_ids, out_err)) {
+            return 500;
+          }
+          if (verify_argmax_ids.size() != verify_toks.size()) {
+            out_err = "self-spec argmax verify returned unexpected token count";
+            return 500;
+          }
+        }
       }
-      if (verify_logits.size() != verify_toks.size()) {
-        out_err = "self-spec verify returned unexpected logits count";
-        return 500;
+      if (!use_gpu_batch_argmax) {
+        verify_logits.clear();
+        verify_logits.reserve(verify_toks.size());
+        if (!engine_.forward_tokens(slot, verify_toks, loops, nullptr, &verify_logits, out_err)) {
+          return 500;
+        }
+        if (verify_logits.size() != verify_toks.size()) {
+          out_err = "self-spec verify returned unexpected logits count";
+          return 500;
+        }
       }
 
       const size_t base = pending.size() - 1u;
@@ -4495,9 +4611,10 @@ class Dory2MmServer {
       self_spec_draft_tokens_.fetch_add(static_cast<uint64_t>(m), std::memory_order_relaxed);
 
       for (int32_t i = 0; i < m; ++i) {
-        const auto& t_logits = verify_logits[base + static_cast<size_t>(i)];
         if (temperature <= 0.0) {
-          const int32_t t_tok = kps::keel::dory2::lm_head_argmax(t_logits);
+          const int32_t t_tok = use_gpu_batch_argmax
+              ? verify_argmax_ids[base + static_cast<size_t>(i)]
+              : kps::keel::dory2::lm_head_argmax(verify_logits[base + static_cast<size_t>(i)]);
           if (t_tok == drafts[static_cast<size_t>(i)]) {
             ++accepted;
           } else {
@@ -4505,6 +4622,7 @@ class Dory2MmServer {
             break;
           }
         } else {
+          const auto& t_logits = verify_logits[base + static_cast<size_t>(i)];
           compute_sampling_probs(t_logits, temperature, top_p, t_probs);
           const int32_t d = drafts[static_cast<size_t>(i)];
           const auto& d_probs = draft_probs[static_cast<size_t>(i)];
@@ -4544,21 +4662,34 @@ class Dory2MmServer {
 
       self_spec_accepted_tokens_.fetch_add(
           static_cast<uint64_t>(accepted), std::memory_order_relaxed);
-      if (!used_sam && m > 0) {
+      if (used_sam) {
+        sam_hit_streak = (accepted >= 2) ? (sam_hit_streak + 1) : 0;
+      } else if (m > 0) {
         ++elr_rounds_seen;
         const double round_acc = static_cast<double>(accepted) / static_cast<double>(m);
         elr_accept_ema = 0.50 * elr_accept_ema + 0.50 * round_acc;
-        if (round_acc >= 0.75) {
+        if (accepted == m && elr_accept_ema >= 0.85) {
+          dynamic_gamma = std::min<int32_t>(std::max<int32_t>(draft_len, 4), draft_len + 1);
           elr_cooldown_span = 16;
-        } else if (elr_accept_ema < 0.72 || (elr_rounds_seen >= 1 && round_acc < 0.67)) {
+        } else if (round_acc >= 0.75) {
+          dynamic_gamma = draft_len;
+          elr_cooldown_span = 16;
+        } else if (elr_accept_ema >= 0.68 && draft_len >= 3) {
+          dynamic_gamma = 2;
+        } else if (elr_accept_ema < 0.68 || (elr_rounds_seen >= 1 && round_acc < 0.50)) {
+          dynamic_gamma = std::min<int32_t>(draft_len, 2);
           elr_cooldown = elr_cooldown_span;
           elr_cooldown_span = std::min<int32_t>(64, elr_cooldown_span * 2);
         }
       }
 
       if (accepted == m) {
-        next_tok = sample_logits_locked(
-            verify_logits[base + static_cast<size_t>(m)], temperature, top_p, custom_rng);
+        if (use_gpu_batch_argmax) {
+          next_tok = verify_argmax_ids[base + static_cast<size_t>(m)];
+        } else {
+          next_tok = sample_logits_locked(
+              verify_logits[base + static_cast<size_t>(m)], temperature, top_p, custom_rng);
+        }
       }
 
       bool stopped = false;
@@ -4570,7 +4701,7 @@ class Dory2MmServer {
           break;
         }
         generated.push_back(static_cast<uint64_t>(tok));
-        if (use_sam) sam.extend(tok);
+        extend_sam_tok(tok);
         if (is_nl_tok(tok) || static_cast<int32_t>(generated.size()) >= max_tokens) {
           stopped = true;
           break;
@@ -4582,7 +4713,7 @@ class Dory2MmServer {
           stopped = true;
         } else {
           generated.push_back(static_cast<uint64_t>(next_tok));
-          if (use_sam) sam.extend(next_tok);
+          extend_sam_tok(next_tok);
           if (is_nl_tok(next_tok) || static_cast<int32_t>(generated.size()) >= max_tokens) {
             stopped = true;
           }
@@ -4597,10 +4728,9 @@ class Dory2MmServer {
         snap_valid = false;
         pending.assign(1u, next_tok);
       } else {
-        // Partial accept: rewind to snap_spec and fold accepted tokens + corrected token
-        // into pending so the next round verifies them in ONE K=loops pass (zero wasted sync).
-        int32_t rpos = 0;
-        if (!engine_.rewind_slot(slot, snap_guard.id, rpos, out_err)) {
+        // Partial accept: rewind to snap_spec (preserving cached L0..L13 h_in prefix!) and fold
+        // accepted tokens + corrected token into pending for ONE K=loops pass.
+        if (!rewind_to_snap(/*after_full_verify=*/true)) {
           return 500;
         }
         if (stopped) break;
@@ -8743,6 +8873,7 @@ class Dory2MmServer {
   std::atomic<uint64_t> mm_prefix_hits_{0u};
   std::atomic<uint64_t> mm_prefix_misses_{0u};
   std::atomic<uint64_t> mm_prefix_tokens_saved_{0u};
+  kps::serve::GlobalSamPool global_sam_pool_{16u, 65536u};
 
   Engine engine_;
   kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client_{};

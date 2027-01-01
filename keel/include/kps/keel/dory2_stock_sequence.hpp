@@ -1093,6 +1093,7 @@ class Dory2CpuEngine {
     sl.pos = 0;
     sl.outer = Dory2SequenceCache{};
     sl.rec_caches.assign(4u, LoopCache{});
+    spec_clear_checkpoint(slot);
     return true;
   }
 
@@ -1160,6 +1161,7 @@ class Dory2CpuEngine {
       }
       snap = it->second;
     }
+    spec_clear_checkpoint(slot);
     auto& sl = slots_[static_cast<size_t>(slot)];
     sl.pos = snap.pos;
     sl.outer.tokens = snap.pos;
@@ -1266,15 +1268,70 @@ class Dory2CpuEngine {
         }
       }
 
-      // 1. Input block (layers 0..13, unconditioned).
-      std::vector<float> cur = emb;
+      // 1. Input block (layers 0..13, unconditioned — reusable across ELR draft -> verify!).
+      std::vector<float> cur(3072u);
       std::vector<float> nxt(3072u);
-      for (int32_t l = 0; l < 14; ++l) {
-        if (!run_prebound_layer(l, /*cond_idx=*/0, cur, sl.outer.gdp_states,
-                                sl.outer.attn_caches, nxt, eps, err)) {
-          return false;
+      const bool can_use_spec =
+          spec_active_ && spec_slot_ == slot && media_spans.empty() &&
+          !biweave_mm_.has_pending_scatter();
+      const int32_t cur_abs_pos = sl.pos;
+      const int32_t rel_spec = cur_abs_pos - spec_base_pos_;
+      if (can_use_spec && rel_spec >= 0 &&
+          static_cast<size_t>(rel_spec) < spec_entries_.size() &&
+          spec_entries_[static_cast<size_t>(rel_spec)].token == tokens[pos]) {
+        // Exact cached L0..L13 unconditioned h_in + post-token Input GDP & Attn KV state!
+        const auto& ce = spec_entries_[static_cast<size_t>(rel_spec)];
+        cur = ce.h_in;
+        for (const auto& [lid, gs] : ce.in_gdp_after) {
+          sl.outer.gdp_states[lid] = gs;
         }
-        cur.swap(nxt);
+        const size_t want_kv = static_cast<size_t>(cur_abs_pos + 1) * 8u * 128u;
+        for (const auto& [lid, ac_saved] : ce.in_attn_after) {
+          auto& ac = sl.outer.attn_caches[lid];
+          ac.k_hist.assign(ac_saved.k_hist.begin(),
+                           ac_saved.k_hist.begin() + static_cast<std::ptrdiff_t>(std::min(want_kv, ac_saved.k_hist.size())));
+          ac.v_hist.assign(ac_saved.v_hist.begin(),
+                           ac_saved.v_hist.begin() + static_cast<std::ptrdiff_t>(std::min(want_kv, ac_saved.v_hist.size())));
+        }
+      } else {
+        if (can_use_spec && rel_spec >= 0 &&
+            static_cast<size_t>(rel_spec) < spec_entries_.size()) {
+          spec_entries_.resize(static_cast<size_t>(rel_spec));
+          if (rel_spec == 0) {
+            for (const auto& [lid, gs] : spec_base_in_gdp_) sl.outer.gdp_states[lid] = gs;
+          } else {
+            for (const auto& [lid, gs] : spec_entries_.back().in_gdp_after) sl.outer.gdp_states[lid] = gs;
+          }
+          const size_t base_kv = static_cast<size_t>(cur_abs_pos) * 8u * 128u;
+          for (auto& [lid, ac] : sl.outer.attn_caches) {
+            if (lid < 14) {
+              if (ac.k_hist.size() > base_kv) ac.k_hist.resize(base_kv);
+              if (ac.v_hist.size() > base_kv) ac.v_hist.resize(base_kv);
+            }
+          }
+        }
+        cur = emb;
+        for (int32_t l = 0; l < 14; ++l) {
+          if (!run_prebound_layer(l, /*cond_idx=*/0, cur, sl.outer.gdp_states,
+                                  sl.outer.attn_caches, nxt, eps, err)) {
+            return false;
+          }
+          cur.swap(nxt);
+        }
+        if (can_use_spec && rel_spec >= 0 &&
+            static_cast<size_t>(rel_spec) == spec_entries_.size() &&
+            spec_entries_.size() < 12u) {
+          CpuSpecEntry ce{};
+          ce.token = tokens[pos];
+          ce.h_in = cur;
+          for (const auto& [lid, gs] : sl.outer.gdp_states) {
+            if (lid < 14) ce.in_gdp_after[lid] = gs;
+          }
+          for (const auto& [lid, ac] : sl.outer.attn_caches) {
+            if (lid < 14) ce.in_attn_after[lid] = ac;
+          }
+          spec_entries_.push_back(std::move(ce));
+        }
       }
       const std::vector<float> h_in = cur;
 
@@ -1508,6 +1565,98 @@ class Dory2CpuEngine {
     return true;
   }
 
+  void spec_clear_checkpoint(int32_t slot) noexcept {
+    if (slot < 0 || spec_slot_ == slot) {
+      spec_active_ = false;
+      spec_slot_ = -1;
+      spec_base_pos_ = 0;
+      spec_entries_.clear();
+      spec_base_in_gdp_.clear();
+      spec_base_outer_non_in_gdp_.clear();
+      spec_base_rec_gdp_.clear();
+    }
+  }
+
+  [[nodiscard]] bool spec_save_checkpoint(int32_t slot, int32_t /*draft_loops*/, std::string& err) {
+    if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
+      err = "dory2-cpu: invalid slot index";
+      return false;
+    }
+    const auto& sl = slots_[static_cast<size_t>(slot)];
+    const bool keep_prefix = (spec_active_ && spec_slot_ == slot && spec_base_pos_ == sl.pos);
+    spec_active_ = true;
+    spec_slot_ = slot;
+    spec_base_pos_ = sl.pos;
+    if (!keep_prefix) {
+      spec_entries_.clear();
+      spec_base_in_gdp_.clear();
+      for (const auto& [lid, gs] : sl.outer.gdp_states) {
+        if (lid < 14) spec_base_in_gdp_[lid] = gs;
+      }
+    }
+    spec_base_outer_non_in_gdp_.clear();
+    for (const auto& [lid, gs] : sl.outer.gdp_states) {
+      if (lid >= 14) spec_base_outer_non_in_gdp_[lid] = gs;
+    }
+    spec_base_rec_gdp_.resize(sl.rec_caches.size());
+    for (size_t d = 0; d < sl.rec_caches.size(); ++d) {
+      spec_base_rec_gdp_[d] = sl.rec_caches[d].gdp;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool spec_rewind_to_checkpoint(
+      int32_t slot, std::string& err, bool /*full_loop_restore*/ = false) {
+    if (!loaded_ || !spec_active_ || spec_slot_ != slot) {
+      err = "dory2-cpu: no active spec checkpoint";
+      return false;
+    }
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    sl.pos = spec_base_pos_;
+    sl.outer.tokens = spec_base_pos_;
+    for (const auto& [lid, gs] : spec_base_in_gdp_) sl.outer.gdp_states[lid] = gs;
+    for (auto it = sl.outer.gdp_states.begin(); it != sl.outer.gdp_states.end();) {
+      if (it->first >= 14 && spec_base_outer_non_in_gdp_.find(it->first) == spec_base_outer_non_in_gdp_.end()) {
+        it = sl.outer.gdp_states.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const auto& [lid, gs] : spec_base_outer_non_in_gdp_) sl.outer.gdp_states[lid] = gs;
+    const size_t kv_floats = static_cast<size_t>(spec_base_pos_) * 8u * 128u;
+    for (auto& [lid, ac] : sl.outer.attn_caches) {
+      if (lid >= 14 || spec_entries_.empty()) {
+        if (ac.k_hist.size() > kv_floats) ac.k_hist.resize(kv_floats);
+        if (ac.v_hist.size() > kv_floats) ac.v_hist.resize(kv_floats);
+      }
+    }
+    for (size_t d = 0; d < sl.rec_caches.size() && d < spec_base_rec_gdp_.size(); ++d) {
+      sl.rec_caches[d].gdp = spec_base_rec_gdp_[d];
+      for (auto& [_, ac] : sl.rec_caches[d].attn) {
+        if (ac.k_hist.size() > kv_floats) ac.k_hist.resize(kv_floats);
+        if (ac.v_hist.size() > kv_floats) ac.v_hist.resize(kv_floats);
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool forward_tokens_argmax_batch(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::vector<int32_t>& out_argmax_ids,
+      std::string& err) {
+    out_argmax_ids.clear();
+    if (tokens.empty()) return true;
+    std::vector<std::vector<float>> all_logits;
+    if (!forward_tokens(slot, tokens, loops, nullptr, &all_logits, err)) return false;
+    out_argmax_ids.resize(all_logits.size());
+    for (size_t i = 0; i < all_logits.size(); ++i) {
+      out_argmax_ids[i] = lm_head_argmax(all_logits[i]);
+    }
+    return true;
+  }
+
   [[nodiscard]] bool run_parity_check(
       std::span<const int32_t> tokens,
       int32_t loops,
@@ -1701,6 +1850,20 @@ class Dory2CpuEngine {
     std::map<int32_t, GdpState> outer_gdp;
     std::vector<std::map<int32_t, GdpState>> rec_gdp;
   };
+
+  struct CpuSpecEntry {
+    int32_t token = -1;
+    std::vector<float> h_in;
+    std::map<int32_t, GdpState> in_gdp_after;
+    std::map<int32_t, AttnCache> in_attn_after;
+  };
+  bool spec_active_ = false;
+  int32_t spec_slot_ = -1;
+  int32_t spec_base_pos_ = 0;
+  std::vector<CpuSpecEntry> spec_entries_;
+  std::map<int32_t, GdpState> spec_base_in_gdp_;
+  std::map<int32_t, GdpState> spec_base_outer_non_in_gdp_;
+  std::vector<std::map<int32_t, GdpState>> spec_base_rec_gdp_;
 
   [[nodiscard]] static int32_t cond_state_index(int32_t loops, int32_t depth) noexcept {
     return (loops * (loops - 1)) / 2 + depth;

@@ -3015,12 +3015,14 @@ __kernel void k_dory2_state_update_exit(
 // ===========================================================================
 
 // Greedy argmax over vocab logits (lowest-index tie-break).
-// Grid: (1, 1, 1), Local: (256, 1, 1).
+// Grid: (M, 1, 1) (M=1..8), Local: (256, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void k_dory2_argmax(
     __global const float* logits,
     __global int* out_idx,
     uint vocab) {
+  uint row = (uint)get_group_id(0);
+  __global const float* row_logits = logits + (size_t)row * (size_t)vocab;
   int tid = (int)get_local_id(0);
   int sg = tid >> 4;
   int lane = tid & 15;
@@ -3028,8 +3030,8 @@ __kernel void k_dory2_argmax(
   float bv = -1e38f;
   int bi = 0;
   for (uint i = (uint)tid; i < vocab; i += 256u) {
-    float v = logits[i];
-    if (v > bv || (v == bv && (int)i < bi)) {
+    float v = row_logits[i];
+    if (i == (uint)tid || v > bv || (v == bv && (int)i < bi)) {
       bv = v;
       bi = (int)i;
     }
@@ -3058,7 +3060,7 @@ __kernel void k_dory2_argmax(
         gi = si[s];
       }
     }
-    out_idx[0] = gi;
+    out_idx[row] = gi;
   }
 }
 
@@ -3680,4 +3682,356 @@ __kernel void k_dory2_gqa_attn_batched_blendq(
   dory_gqa_decode_blendq_sg16_core(
       q + q_base, k_cache, v_cache, out + q_base, pt,
       qh / 3u, seq_len, vattn, (int)get_local_id(0), s_m, s_l, s_o);
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave-2 Roofline Kernels for Intel Xe2 BMG (M=1..8 Native T5P5 XMX Quad MR8,
+// Q8_0 SOA MR8 lm_head, BF16 Pair MR8, Fused ReLU^2 + FITQ2 Prep-X)
+// ---------------------------------------------------------------------------
+
+// Grid: (ceil((K_pad / 128) / 8), M, 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_relu2_fitq2_prep_x(
+    __global const float* x_f32,
+    __global const uchar* suh_bits,
+    __global char* x_q8,
+    __global float2* x_ds,
+    uint M,
+    uint logical_K,
+    uint K_pad) {
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  int blk = (int)get_group_id(0) * 8 + sg;
+  uint m = (uint)get_group_id(1);
+  if (m >= M || (uint)(blk << 7) >= K_pad) return;
+
+  int c0 = (blk << 7) + (lane << 3);
+  __global const float* xm = x_f32 + (size_t)m * (size_t)logical_K;
+  float v[8];
+  if ((uint)(c0 + 7) < logical_K) {
+    float4 a = fmax((float4)(0.0f), vload4(0, xm + c0));
+    float4 b = fmax((float4)(0.0f), vload4(1, xm + c0));
+    a = a * a;
+    b = b * b;
+    if (suh_bits != 0) {
+      uchar sb = suh_bits[c0 >> 3];
+      v[0] = (sb & 1u) ? -a.x : a.x;
+      v[1] = (sb & 2u) ? -a.y : a.y;
+      v[2] = (sb & 4u) ? -a.z : a.z;
+      v[3] = (sb & 8u) ? -a.w : a.w;
+      v[4] = (sb & 16u) ? -b.x : b.x;
+      v[5] = (sb & 32u) ? -b.y : b.y;
+      v[6] = (sb & 64u) ? -b.z : b.z;
+      v[7] = (sb & 128u) ? -b.w : b.w;
+    } else {
+      v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+      v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    }
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int c = c0 + i;
+      float r = ((uint)c < logical_K) ? fmax(0.0f, xm[c]) : 0.0f;
+      float val = r * r;
+      v[i] = (suh_bits != 0 && (uint)c < logical_K) ? (val * dory_suh_sign_at(suh_bits, c)) : val;
+    }
+  }
+
+  if (suh_bits != 0) {
+    dory_fwht128_simd16(v, lane);
+  }
+
+  float amax = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) amax = fmax(amax, fabs(v[i]));
+  amax = sub_group_reduce_max(amax);
+
+  float d = amax * (1.0f / 127.0f);
+  float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  int q[8];
+  int qsum = 0;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int qi = clamp((int)rint(v[i] * inv_d), -127, 127);
+    q[i] = qi;
+    qsum += qi;
+  }
+  qsum = sub_group_reduce_add(qsum);
+
+  uint n_ksup = K_pad >> 7;
+  if (lane == 0) {
+    x_ds[(size_t)m * (size_t)n_ksup + (size_t)blk] = (float2)(d, d * (float)qsum);
+  }
+  uint pk0 = ((uint)q[0] & 0xFFu) | (((uint)q[1] & 0xFFu) << 8u) |
+             (((uint)q[2] & 0xFFu) << 16u) | (((uint)q[3] & 0xFFu) << 24u);
+  uint pk1 = ((uint)q[4] & 0xFFu) | (((uint)q[5] & 0xFFu) << 8u) |
+             (((uint)q[6] & 0xFFu) << 16u) | (((uint)q[7] & 0xFFu) << 24u);
+  __global uint2* dst = (__global uint2*)(x_q8 + (size_t)m * (size_t)K_pad + (size_t)c0);
+  *dst = (uint2)(pk0, pk1);
+}
+
+// Multi-row M=1..8 Q8_0 SOA GEMV (replaces 64x64 k_gemm_q8_0_dpas cliff at M=2..8!).
+// Grid: (ceil(rows / 16), ceil(batch / 8), 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_q8_0_soa_mr8(
+    __global const uchar* w_qs,
+    __global const ushort* w_d,
+    __global const char* x_qs,
+    __global const float* x_d,
+    __global const float* bias,
+    __global float* y,
+    uint rows,
+    uint cols,
+    uint batch,
+    uint out_stride,
+    uint col_offset,
+    uint add_mode) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint r0 = (uint)get_group_id(0) * 16u + (uint)(sg << 1);
+  uint m_base = (uint)get_group_id(1) * 8u;
+  if (r0 >= rows || m_base >= batch) return;
+  uint m_cnt = min(8u, batch - m_base);
+  int has1 = (r0 + 1u < rows);
+
+  uint n16 = cols >> 4;
+  uint nblk = cols >> 5;
+  __global const uint4* w0 = (__global const uint4*)(w_qs + (size_t)r0 * (size_t)cols);
+  __global const uint4* w1 = has1 ? (__global const uint4*)(w_qs + (size_t)(r0 + 1u) * (size_t)cols) : w0;
+  __global const ushort* d0 = w_d + (size_t)r0 * (size_t)nblk;
+  __global const ushort* d1 = has1 ? (w_d + (size_t)(r0 + 1u) * (size_t)nblk) : d0;
+
+  float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint i = (uint)lane; i < n16; i += 16u) {
+    uint b = i >> 1;
+    uint4 qv0 = w0[i];
+    float wd0 = dory_f16_to_f32(d0[b]);
+    uint4 qv1 = has1 ? w1[i] : qv0;
+    float wd1 = has1 ? dory_f16_to_f32(d1[b]) : 0.0f;
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+      uint m = m_base + mi;
+      uint4 xv = ((__global const uint4*)(x_qs + (size_t)m * (size_t)cols))[i];
+      float xdv = x_d[(size_t)m * (size_t)nblk + (size_t)b];
+      int dp0 = dory_sdot16(qv0, xv);
+      acc0[mi] = fma(wd0 * xdv, (float)dp0, acc0[mi]);
+      if (has1) {
+        int dp1 = dory_sdot16(qv1, xv);
+        acc1[mi] = fma(wd1 * xdv, (float)dp1, acc1[mi]);
+      }
+    }
+  }
+  uint stride = (out_stride > 0u) ? out_stride : rows;
+  float b0 = (bias != 0) ? bias[r0] : 0.0f;
+  float b1 = (has1 && bias != 0) ? bias[r0 + 1u] : 0.0f;
+  for (uint mi = 0u; mi < m_cnt; ++mi) {
+    float v0 = sub_group_reduce_add(acc0[mi]) + b0;
+    float v1 = has1 ? (sub_group_reduce_add(acc1[mi]) + b1) : 0.0f;
+    if (lane == 0) {
+      size_t oi = (size_t)(m_base + mi) * (size_t)stride + (size_t)(col_offset + r0);
+      y[oi] = add_mode ? (y[oi] + v0) : v0;
+      if (has1) {
+        y[oi + 1u] = add_mode ? (y[oi + 1u] + v1) : v1;
+      }
+    }
+  }
+}
+
+// Fused 2-way BF16 MR8 GEMV (GDP a_proj[96] + b_proj[288], M=1..256, zero f32_to_bf16!).
+// Grid: (ceil((rows0 + rows1) / 8), ceil(batch / 8), 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_bf16_mr8_pair(
+    __global const ushort* w0,
+    __global const ushort* w1,
+    __global float* y0,
+    __global float* y1,
+    __global const float* x,
+    uint rows0,
+    uint rows1,
+    uint cols,
+    uint batch) {
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  uint g_row = (uint)get_group_id(0) * 8u + (uint)sg;
+  uint m_base = (uint)get_group_id(1) * 8u;
+  uint tot_rows = rows0 + rows1;
+  if (g_row >= tot_rows || m_base >= batch) return;
+  uint m_cnt = min(8u, batch - m_base);
+  int is1 = (g_row >= rows0);
+  uint r = is1 ? (g_row - rows0) : g_row;
+  uint rows_m = is1 ? rows1 : rows0;
+  __global const uint4* wv = (__global const uint4*)((is1 ? w1 : w0) + (size_t)r * (size_t)cols);
+  __global float* y_dst = is1 ? y1 : y0;
+  uint n_vec = cols >> 3;
+
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint v = (uint)lane; v < n_vec; v += 16u) {
+    uint4 p = wv[v];
+    float fw0 = as_float(((uint)(p.x & 0xFFFFu)) << 16);
+    float fw1 = as_float(p.x & 0xFFFF0000u);
+    float fw2 = as_float(((uint)(p.y & 0xFFFFu)) << 16);
+    float fw3 = as_float(p.y & 0xFFFF0000u);
+    float fw4 = as_float(((uint)(p.z & 0xFFFFu)) << 16);
+    float fw5 = as_float(p.z & 0xFFFF0000u);
+    float fw6 = as_float(((uint)(p.w & 0xFFFFu)) << 16);
+    float fw7 = as_float(p.w & 0xFFFF0000u);
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+      __global const float4* xv = (__global const float4*)(x + (size_t)(m_base + mi) * (size_t)cols);
+      float4 x0 = xv[v * 2u];
+      float4 x1 = xv[v * 2u + 1u];
+      float a = acc[mi];
+      a = fma(fw0, x0.x, a);
+      a = fma(fw1, x0.y, a);
+      a = fma(fw2, x0.z, a);
+      a = fma(fw3, x0.w, a);
+      a = fma(fw4, x1.x, a);
+      a = fma(fw5, x1.y, a);
+      a = fma(fw6, x1.z, a);
+      a = fma(fw7, x1.w, a);
+      acc[mi] = a;
+    }
+  }
+  for (uint mi = 0u; mi < m_cnt; ++mi) {
+    float s = sub_group_reduce_add(acc[mi]);
+    if (lane == 0) {
+      y_dst[(size_t)(m_base + mi) * (size_t)rows_m + (size_t)r] = s;
+    }
+  }
+}
+
+// Native 6.00-bpw T5P5 M=1..8 4-Way Multi-Output XMX DPAS MR8 GEMV (tile_r = 32, 0 ULP diff!).
+// Grid: (tg_total, ceil(batch / 8), 1), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_dory2_gemv_fitq2_t5p5_mr8_quad(
+    __global const uint* tiles0, __global const float* s0, __global float* y0,
+    uint rows0, uint stride0, uint col_off0,
+    __global const uint* tiles1, __global const float* s1, __global float* y1,
+    uint rows1, uint stride1, uint col_off1,
+    __global const uint* tiles2, __global const float* s2, __global float* y2,
+    uint rows2, uint stride2, uint col_off2,
+    __global const uint* tiles3, __global const float* s3, __global float* y3,
+    uint rows3, uint stride3, uint col_off3,
+    uint tg_p1, uint tg_p2, uint tg_p3,
+    __global const char* x_q8,
+    __global const float2* x_ds,
+    uint n_mats,
+    uint K_pad,
+    uint batch) {
+  uint gx = (uint)get_group_id(0);
+  uint m_base = (uint)get_group_id(1) * 8u;
+  if (m_base >= batch) return;
+  uint m_cnt = min(8u, batch - m_base);
+
+  uint mi_mat = 0u;
+  uint tg_base = 0u;
+  if (n_mats > 1u && gx >= tg_p1) { mi_mat = 1u; tg_base = tg_p1; }
+  if (n_mats > 2u && gx >= tg_p2) { mi_mat = 2u; tg_base = tg_p2; }
+  if (n_mats > 3u && gx >= tg_p3) { mi_mat = 3u; tg_base = tg_p3; }
+  uint local_tgx = gx - tg_base;
+
+  __global const uint* tiles = (mi_mat == 0u) ? tiles0 : (mi_mat == 1u) ? tiles1 : (mi_mat == 2u) ? tiles2 : tiles3;
+  __global const float* s_eff= (mi_mat == 0u) ? s0     : (mi_mat == 1u) ? s1     : (mi_mat == 2u) ? s2     : s3;
+  __global float* y          = (mi_mat == 0u) ? y0     : (mi_mat == 1u) ? y1     : (mi_mat == 2u) ? y2     : y3;
+  uint rows                  = (mi_mat == 0u) ? rows0  : (mi_mat == 1u) ? rows1  : (mi_mat == 2u) ? rows2  : rows3;
+  uint out_st                = (mi_mat == 0u) ? stride0: (mi_mat == 1u) ? stride1: (mi_mat == 2u) ? stride2: stride3;
+  uint col_off               = (mi_mat == 0u) ? col_off0:(mi_mat == 1u) ? col_off1:(mi_mat == 2u) ? col_off2:col_off3;
+
+  uint tiles_r = rows >> 4;
+  uint tr0 = local_tgx << 1;
+  if (tr0 >= tiles_r) return;
+  uint tr1 = tr0 + 1u;
+  int has_t1 = (tr1 < tiles_r);
+
+  int lid = (int)get_local_id(0);
+  int sg = lid >> 4;
+  int lane = lid & 15;
+  uint n_ksup = K_pad >> 7;
+  size_t row_stride = (size_t)(K_pad >> 4) * 44u;
+  __global const uint* rt0 = tiles + (size_t)tr0 * row_stride;
+  __global const uint* rt1 = has_t1 ? (tiles + (size_t)tr1 * row_stride) : rt0;
+
+  __local uint __attribute__((aligned(16))) s_w[2][8][352];
+  __local uint* sw0 = s_w[0][sg];
+  __local uint* sw1 = s_w[1][sg];
+
+  float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  #define _DEC_T5P5_Q(P) dory_fitq2_dec16_t5p5_slm((P), (uint)lane)
+  __attribute__((opencl_unroll_hint(1)))
+  for (uint ks = (uint)sg; ks < n_ksup; ks += 8u) {
+    dory_fitq2_copy_ksup_t5p5_to_slm(sw0, rt0 + (size_t)ks * 352u, lane);
+    if (has_t1) dory_fitq2_copy_ksup_t5p5_to_slm(sw1, rt1 + (size_t)ks * 352u, lane);
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+    uint4 lo00 = _DEC_T5P5_Q(sw0 + 0u * 44u), hi00 = _DEC_T5P5_Q(sw0 + 1u * 44u);
+    uint4 lo01 = _DEC_T5P5_Q(sw0 + 2u * 44u), hi01 = _DEC_T5P5_Q(sw0 + 3u * 44u);
+    uint4 lo02 = _DEC_T5P5_Q(sw0 + 4u * 44u), hi02 = _DEC_T5P5_Q(sw0 + 5u * 44u);
+    uint4 lo03 = _DEC_T5P5_Q(sw0 + 6u * 44u), hi03 = _DEC_T5P5_Q(sw0 + 7u * 44u);
+    int8 w8_00 = as_int8((uint8)(lo00, hi00));
+    int8 w8_01 = as_int8((uint8)(lo01, hi01));
+    int8 w8_02 = as_int8((uint8)(lo02, hi02));
+    int8 w8_03 = as_int8((uint8)(lo03, hi03));
+
+    int8 w8_10 = (int8)(0), w8_11 = (int8)(0), w8_12 = (int8)(0), w8_13 = (int8)(0);
+    if (has_t1) {
+      w8_10 = as_int8((uint8)(_DEC_T5P5_Q(sw1 + 0u * 44u), _DEC_T5P5_Q(sw1 + 1u * 44u)));
+      w8_11 = as_int8((uint8)(_DEC_T5P5_Q(sw1 + 2u * 44u), _DEC_T5P5_Q(sw1 + 3u * 44u)));
+      w8_12 = as_int8((uint8)(_DEC_T5P5_Q(sw1 + 4u * 44u), _DEC_T5P5_Q(sw1 + 5u * 44u)));
+      w8_13 = as_int8((uint8)(_DEC_T5P5_Q(sw1 + 6u * 44u), _DEC_T5P5_Q(sw1 + 7u * 44u)));
+    }
+
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+      uint m = m_base + mi;
+      __global const ushort* x_u16 = (__global const ushort*)(x_q8 + (size_t)m * (size_t)K_pad);
+      float2 ds = x_ds[(size_t)m * (size_t)n_ksup + (size_t)ks];
+      short4 ax = as_short4(intel_sub_group_block_read_us4(x_u16 + ((size_t)ks << 6)));
+      int isum0 = 0;
+      isum0 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s0, w8_00, isum0);
+      isum0 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s1, w8_01, isum0);
+      isum0 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s2, w8_02, isum0);
+      isum0 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s3, w8_03, isum0);
+      acc0[mi] = fma(ds.x, (float)isum0, acc0[mi]);
+      if (has_t1) {
+        int isum1 = 0;
+        isum1 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s0, w8_10, isum1);
+        isum1 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s1, w8_11, isum1);
+        isum1 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s2, w8_12, isum1);
+        isum1 = intel_sub_group_i8_i8_matrix_mad_k32(ax.s3, w8_13, isum1);
+        acc1[mi] = fma(ds.x, (float)isum1, acc1[mi]);
+      }
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  #undef _DEC_T5P5_Q
+
+  __local float* s_red = (__local float*)(&s_w[0][0][0]);  // [8][2][8][16] = 2048 floats <= 22.5 KiB
+  for (uint mi = 0u; mi < m_cnt; ++mi) {
+    s_red[((mi * 2u + 0u) * 8u + (uint)sg) * 16u + (uint)lane] = acc0[mi];
+    s_red[((mi * 2u + 1u) * 8u + (uint)sg) * 16u + (uint)lane] = acc1[mi];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint stride = (out_st > 0u) ? out_st : rows;
+  if ((uint)sg < m_cnt) {
+    uint mi = (uint)sg;
+    uint n0 = (tr0 << 4) + (uint)lane;
+    if (n0 < rows) {
+      __local const float* p0 = &s_red[((mi * 2u + 0u) * 8u) * 16u + (uint)lane];
+      float sum0 = p0[0] + p0[16] + p0[32] + p0[48] + p0[64] + p0[80] + p0[96] + p0[112];
+      y[(size_t)(m_base + mi) * (size_t)stride + (size_t)(col_off + n0)] = sum0 * s_eff[n0];
+    }
+    if (has_t1) {
+      uint n1 = (tr1 << 4) + (uint)lane;
+      if (n1 < rows) {
+        __local const float* p1 = &s_red[((mi * 2u + 1u) * 8u) * 16u + (uint)lane];
+        float sum1 = p1[0] + p1[16] + p1[32] + p1[48] + p1[64] + p1[80] + p1[96] + p1[112];
+        y[(size_t)(m_base + mi) * (size_t)stride + (size_t)(col_off + n1)] = sum1 * s_eff[n1];
+      }
+    }
+  }
 }

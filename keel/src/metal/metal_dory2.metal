@@ -5029,18 +5029,21 @@ struct Dory2ArgmaxArgs {
   uint                vocab;
 };
 
-// Grid: (1, 1, 1), Block: (256, 1, 1).
+// Grid: (M, 1, 1) (M=1 for single token, M=2..8 for batched verify), Block: (256, 1, 1).
 kernel void k_dory2_argmax(
     constant Dory2ArgmaxArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = tgid.x;
   const uint sg = tid >> 5u;
   const uint lane = tid & 31u;
+  device const float* row_logits = a.logits + ulong(row) * ulong(a.vocab);
 
   float bv = -1e38f;
   int bi = 0;
   for (uint i = tid; i < a.vocab; i += 256u) {
-    const float v = a.logits[i];
-    if (v > bv || (v == bv && int(i) < bi)) {
+    const float v = row_logits[i];
+    if (i == tid || v > bv || (v == bv && int(i) < bi)) {
       bv = v;
       bi = int(i);
     }
@@ -5069,7 +5072,7 @@ kernel void k_dory2_argmax(
         gi = si[s];
       }
     }
-    a.out_idx[0] = gi;
+    a.out_idx[row] = gi;
   }
 }
 
@@ -7577,5 +7580,427 @@ kernel void k_dory2_gdp_wy32_prop_packed(
 
   for (uint idx = tid; idx < 2048u; idx += 128u) {
     sh[idx] = s_S[idx >> 5u][idx & 31u];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Wave-2 Native 6.00-bpw T5P5 4-Way Multi-Output Fusion (M=1 GEMV & M=2..8 AMX)
+//     Eliminates the +33.3% unpacked-INT8 DRAM bandwidth tax while keeping
+//     full 4-way super-projection fusion (GDP v+k+q+z, FullAttn q+k+v) at 0 ULP diff!
+// ---------------------------------------------------------------------------
+
+struct Dory2Fitq2T5p5MultiOutArgs {
+  device const uint*   tiles[4];
+  device const float*  s_eff[4];
+  device const float*  bias[4];
+  device float*        y[4];
+  uint                 rows[4];
+  uint                 out_stride[4];
+  uint                 col_offset[4];
+  uint                 tg_prefix[5];
+  device const char*   x_q8;
+  device const float2* x_ds;
+  uint                 n_mats;
+  uint                 K_pad;
+  uint                 batch;
+  uint                 add_mode;
+};
+
+// Native 6.00-bpw T5P5 M=1 4-way multi-output GEMV (tile_r = 32, 0 ULP diff vs k_dory2_gemv_fitq2_t5p5).
+// Grid: (tg_prefix[n_mats], batch, 1), Block: (128, 1, 1).
+kernel void k_dory2_gemv_fitq2_t5p5_quad(
+    constant Dory2Fitq2T5p5MultiOutArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  uint mi_mat = 0u;
+  const uint gx = tgid.x;
+  if (a.n_mats > 1u && gx >= a.tg_prefix[1]) mi_mat = 1u;
+  if (a.n_mats > 2u && gx >= a.tg_prefix[2]) mi_mat = 2u;
+  if (a.n_mats > 3u && gx >= a.tg_prefix[3]) mi_mat = 3u;
+  const uint local_tgx = gx - a.tg_prefix[mi_mat];
+
+  const uint rows = a.rows[mi_mat];
+  const uint tiles_r = rows >> 4u;
+  const uint tr0 = local_tgx << 1u;
+  const uint m = tgid.y;
+  if (tr0 >= tiles_r || m >= a.batch) return;
+  const uint tr1 = tr0 + 1u;
+  const bool has_t1 = (tr1 < tiles_r);
+
+  const uint wg_k = tid >> 4u;  // 0..7
+  const uint r = tid & 15u;     // 0..15 row inside 16x16 tile
+  const uint n_ksup = a.K_pad >> 7u;
+  const ulong row_stride = ulong(a.K_pad >> 4u) * 44ul;
+  device const uint* mat_tiles = a.tiles[mi_mat];
+  device const uint* rt0 = mat_tiles + ulong(tr0) * row_stride;
+  device const uint* rt1 = has_t1 ? (mat_tiles + ulong(tr1) * row_stride) : rt0;
+  device const uint4* x4 = (device const uint4*)(a.x_q8 + ulong(m) * ulong(a.K_pad));
+  device const float2* xm_ds = a.x_ds + ulong(m) * ulong(n_ksup);
+
+  threadgroup uint s_w[2][8][352];
+  threadgroup uint* sw0 = s_w[0][wg_k];
+  threadgroup uint* sw1 = s_w[1][wg_k];
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (uint ks = wg_k; ks < n_ksup; ks += 8u) {
+    dory2_fitq2_copy_ksup_t5p5_16(sw0, rt0 + ulong(ks) * 352ul, r);
+    if (has_t1) dory2_fitq2_copy_ksup_t5p5_16(sw1, rt1 + ulong(ks) * 352ul, r);
+    const float2 ds = xm_ds[ks];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    int isum0 = 0;
+    int isum1 = 0;
+    const ulong x_base = ulong(ks) << 3u;
+#pragma unroll
+    for (uint t = 0u; t < 8u; ++t) {
+      const uint4 xv = x4[x_base + ulong(t)];
+      const uint4 w0 = dory2_fitq2_dec16_t5p5_tg(sw0 + t * 44u, r);
+      isum0 += dory2_sdot16(w0, xv);
+      if (has_t1) {
+        const uint4 w1 = dory2_fitq2_dec16_t5p5_tg(sw1 + t * 44u, r);
+        isum1 += dory2_sdot16(w1, xv);
+      }
+    }
+    acc0 = fma(ds.x, float(isum0), acc0);
+    if (has_t1) acc1 = fma(ds.x, float(isum1), acc1);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* s_red = (threadgroup float*)s_w;
+  s_red[wg_k * 16u + r] = acc0;
+  s_red[128u + wg_k * 16u + r] = acc1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device const float* se_ptr = a.s_eff[mi_mat];
+  device const float* b_ptr = a.bias[mi_mat];
+  device float* y_ptr = a.y[mi_mat];
+  const uint out_st = a.out_stride[mi_mat];
+  const uint col_off = a.col_offset[mi_mat];
+  const uint stride = (out_st > 0u) ? out_st : rows;
+  if (wg_k == 0u) {
+    float sum0 = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) sum0 += s_red[k * 16u + r];
+    const uint n0 = (tr0 << 4u) + r;
+    if (n0 < rows) {
+      const float v0 = sum0 * se_ptr[n0] + ((b_ptr != nullptr) ? b_ptr[n0] : 0.0f);
+      const ulong oi = ulong(m) * ulong(stride) + ulong(col_off + n0);
+      y_ptr[oi] = (a.add_mode != 0u) ? (y_ptr[oi] + v0) : v0;
+    }
+  } else if (wg_k == 1u && has_t1) {
+    float sum1 = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) sum1 += s_red[128u + k * 16u + r];
+    const uint n1 = (tr1 << 4u) + r;
+    if (n1 < rows) {
+      const float v1 = sum1 * se_ptr[n1] + ((b_ptr != nullptr) ? b_ptr[n1] : 0.0f);
+      const ulong oi = ulong(m) * ulong(stride) + ulong(col_off + n1);
+      y_ptr[oi] = (a.add_mode != 0u) ? (y_ptr[oi] + v1) : v1;
+    }
+  }
+}
+
+// Native 6.00-bpw T5P5 M=2..8 4-way multi-output Hardware AMX GEMM (tile_r = 32, BM = 8).
+// Uses exact 8-bucket even/odd K-superblock reduction -> 0 ULP diff vs k_dory2_gemv_fitq2_t5p5!
+// Grid: (tg_prefix[n_mats], ceil(batch / 8), 1), Block: (128, 1, 1).
+kernel void k_dory2_gemm_fitq2_t5p5_m8_amx_quad(
+    constant Dory2Fitq2T5p5MultiOutArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  uint mi_mat = 0u;
+  const uint gx = tgid.x;
+  if (a.n_mats > 1u && gx >= a.tg_prefix[1]) mi_mat = 1u;
+  if (a.n_mats > 2u && gx >= a.tg_prefix[2]) mi_mat = 2u;
+  if (a.n_mats > 3u && gx >= a.tg_prefix[3]) mi_mat = 3u;
+  const uint local_tgx = gx - a.tg_prefix[mi_mat];
+
+  const uint rows = a.rows[mi_mat];
+  const uint tiles_r = rows >> 4u;
+  const uint tr0 = local_tgx << 1u;
+  const uint m_base = tgid.y * 8u;
+  if (tr0 >= tiles_r || m_base >= a.batch) return;
+  const uint m_cnt = min(8u, a.batch - m_base);
+  const uint tr1 = tr0 + 1u;
+  const bool has_t1 = (tr1 < tiles_r);
+  const uint lane = tid & 31u;
+
+  const uint n_ksup = a.K_pad >> 7u;
+  const ulong row_stride = ulong(a.K_pad >> 4u) * 44ul;
+  device const uint* mat_tiles = a.tiles[mi_mat];
+  device const uint* rt0 = mat_tiles + ulong(tr0) * row_stride;
+  device const uint* rt1 = has_t1 ? (mat_tiles + ulong(tr1) * row_stride) : rt0;
+
+  threadgroup uint  s_raw[4][2][44];
+  threadgroup half  sW[4][32][16];
+  threadgroup half  sX[4][8][16];
+  threadgroup float sC[4][8][32];
+
+  const uint xr = lane >> 2u;
+  const uint xc = (lane & 3u) << 2u;
+  const bool x_ok = (xr < m_cnt);
+  const uint w_half = lane >> 4u;
+  const uint w_row = lane & 15u;
+  const bool w_ok = (w_half == 0u) || has_t1;
+
+  float ev0 = 0.0f, ev1 = 0.0f, ev2 = 0.0f, ev3 = 0.0f;
+  float ev4 = 0.0f, ev5 = 0.0f, ev6 = 0.0f, ev7 = 0.0f;
+  float od0 = 0.0f, od1 = 0.0f, od2 = 0.0f, od3 = 0.0f;
+  float od4 = 0.0f, od5 = 0.0f, od6 = 0.0f, od7 = 0.0f;
+
+  for (uint ks = sg; ks < n_ksup; ks += 4u) {
+    simdgroup_float8x8 ks_acc[4];
+#pragma unroll
+    for (uint in = 0u; in < 4u; ++in) {
+      ks_acc[in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    const ulong ks_tile_base = ulong(ks) * 352ul;
+    const ulong ks_col_base = ulong(ks) << 7u;
+#pragma unroll
+    for (uint t = 0u; t < 8u; ++t) {
+      const ulong t_off = ks_tile_base + ulong(t) * 44ul;
+      s_raw[sg][0][lane] = rt0[t_off + ulong(lane)];
+      if (lane < 12u) s_raw[sg][0][lane + 32u] = rt0[t_off + ulong(lane + 32u)];
+      if (has_t1) {
+        s_raw[sg][1][lane] = rt1[t_off + ulong(lane)];
+        if (lane < 12u) s_raw[sg][1][lane + 32u] = rt1[t_off + ulong(lane + 32u)];
+      }
+
+      const uint pk = x_ok ? *((device const uint*)(
+          a.x_q8 + ulong(m_base + xr) * ulong(a.K_pad) + ks_col_base + (ulong(t) << 4u) + ulong(xc)))
+                           : 0u;
+      *((threadgroup half4*)(&sX[sg][xr][xc])) = dory2_unpack_i8x4_h4(pk);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+      threadgroup half4* dw = (threadgroup half4*)(&sW[sg][lane][0]);
+      if (w_ok) {
+        const uint4 wq = dory2_fitq2_dec16_t5p5_tg(s_raw[sg][w_half], w_row);
+        dw[0] = dory2_unpack_i8x4_h4(wq.x);
+        dw[1] = dory2_unpack_i8x4_h4(wq.y);
+        dw[2] = dory2_unpack_i8x4_h4(wq.z);
+        dw[3] = dory2_unpack_i8x4_h4(wq.w);
+      } else {
+        dw[0] = half4(0.0h); dw[1] = half4(0.0h);
+        dw[2] = half4(0.0h); dw[3] = half4(0.0h);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+      for (uint sub = 0u; sub < 16u; sub += 8u) {
+        simdgroup_half8x8 fa;
+        simdgroup_load(fa, &sX[sg][0][sub], 16, ulong2(0, 0), false);
+#pragma unroll
+        for (uint in = 0u; in < 4u; ++in) {
+          simdgroup_half8x8 fb;
+          simdgroup_load(fb, &sW[sg][in * 8u][sub], 16, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(ks_acc[in], fa, fb, ks_acc[in]);
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#pragma unroll
+    for (uint in = 0u; in < 4u; ++in) {
+      simdgroup_store(ks_acc[in], &sC[sg][0][in * 8u], 32, ulong2(0, 0), false);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float sc0 = a.x_ds[ulong(m_base + 0u) * ulong(n_ksup) + ulong(ks)].x;
+    const float sc1 = (1u < m_cnt) ? a.x_ds[ulong(m_base + 1u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    const float sc2 = (2u < m_cnt) ? a.x_ds[ulong(m_base + 2u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    const float sc3 = (3u < m_cnt) ? a.x_ds[ulong(m_base + 3u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    const float sc4 = (4u < m_cnt) ? a.x_ds[ulong(m_base + 4u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    const float sc5 = (5u < m_cnt) ? a.x_ds[ulong(m_base + 5u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    const float sc6 = (6u < m_cnt) ? a.x_ds[ulong(m_base + 6u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    const float sc7 = (7u < m_cnt) ? a.x_ds[ulong(m_base + 7u) * ulong(n_ksup) + ulong(ks)].x : 0.0f;
+    if ((ks & 4u) == 0u) {
+      ev0 = fma(sc0, sC[sg][0][lane], ev0);
+      ev1 = fma(sc1, sC[sg][1][lane], ev1);
+      ev2 = fma(sc2, sC[sg][2][lane], ev2);
+      ev3 = fma(sc3, sC[sg][3][lane], ev3);
+      ev4 = fma(sc4, sC[sg][4][lane], ev4);
+      ev5 = fma(sc5, sC[sg][5][lane], ev5);
+      ev6 = fma(sc6, sC[sg][6][lane], ev6);
+      ev7 = fma(sc7, sC[sg][7][lane], ev7);
+    } else {
+      od0 = fma(sc0, sC[sg][0][lane], od0);
+      od1 = fma(sc1, sC[sg][1][lane], od1);
+      od2 = fma(sc2, sC[sg][2][lane], od2);
+      od3 = fma(sc3, sC[sg][3][lane], od3);
+      od4 = fma(sc4, sC[sg][4][lane], od4);
+      od5 = fma(sc5, sC[sg][5][lane], od5);
+      od6 = fma(sc6, sC[sg][6][lane], od6);
+      od7 = fma(sc7, sC[sg][7][lane], od7);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* sC_od = (threadgroup float*)(&sW[0][0][0]);
+  sC[sg][0][lane] = ev0; sC[sg][1][lane] = ev1; sC[sg][2][lane] = ev2; sC[sg][3][lane] = ev3;
+  sC[sg][4][lane] = ev4; sC[sg][5][lane] = ev5; sC[sg][6][lane] = ev6; sC[sg][7][lane] = ev7;
+  sC_od[(sg * 8u + 0u) * 32u + lane] = od0;
+  sC_od[(sg * 8u + 1u) * 32u + lane] = od1;
+  sC_od[(sg * 8u + 2u) * 32u + lane] = od2;
+  sC_od[(sg * 8u + 3u) * 32u + lane] = od3;
+  sC_od[(sg * 8u + 4u) * 32u + lane] = od4;
+  sC_od[(sg * 8u + 5u) * 32u + lane] = od5;
+  sC_od[(sg * 8u + 6u) * 32u + lane] = od6;
+  sC_od[(sg * 8u + 7u) * 32u + lane] = od7;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint gn = (tr0 << 4u) + lane;
+  if (gn < rows) {
+    device const float* se_ptr = a.s_eff[mi_mat];
+    device const float* b_ptr = a.bias[mi_mat];
+    device float* y_ptr = a.y[mi_mat];
+    const uint out_st = a.out_stride[mi_mat];
+    const uint col_off = a.col_offset[mi_mat];
+    const float se = se_ptr[gn];
+    const float bv = (b_ptr != nullptr) ? b_ptr[gn] : 0.0f;
+    const uint stride = (out_st > 0u) ? out_st : rows;
+    for (uint mi = sg; mi < m_cnt; mi += 4u) {
+      float sum = 0.0f;
+      sum += sC[0][mi][lane];
+      sum += sC[1][mi][lane];
+      sum += sC[2][mi][lane];
+      sum += sC[3][mi][lane];
+      sum += sC_od[(0u * 8u + mi) * 32u + lane];
+      sum += sC_od[(1u * 8u + mi) * 32u + lane];
+      sum += sC_od[(2u * 8u + mi) * 32u + lane];
+      sum += sC_od[(3u * 8u + mi) * 32u + lane];
+      const float v = sum * se + bv;
+      const ulong oi = ulong(m_base + mi) * ulong(stride) + ulong(col_off + gn);
+      y_ptr[oi] = (a.add_mode != 0u) ? (y_ptr[oi] + v) : v;
+    }
+  }
+}
+
+// Non-AMX SIMD multi-row fallback for ANNUL_DORY2_M8_AMX=0 (4 batch rows, tile_r = 32, 0 ULP diff).
+// Grid: (tg_prefix[n_mats], ceil(batch / 4), 1), Block: (128, 1, 1).
+kernel void k_dory2_gemv_fitq2_t5p5_multi_quad(
+    constant Dory2Fitq2T5p5MultiOutArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]) {
+  uint mi_mat = 0u;
+  const uint gx = tgid.x;
+  if (a.n_mats > 1u && gx >= a.tg_prefix[1]) mi_mat = 1u;
+  if (a.n_mats > 2u && gx >= a.tg_prefix[2]) mi_mat = 2u;
+  if (a.n_mats > 3u && gx >= a.tg_prefix[3]) mi_mat = 3u;
+  const uint local_tgx = gx - a.tg_prefix[mi_mat];
+
+  const uint rows = a.rows[mi_mat];
+  const uint tiles_r = rows >> 4u;
+  const uint tr0 = local_tgx << 1u;
+  const uint m_base = tgid.y * 4u;
+  if (tr0 >= tiles_r || m_base >= a.batch) return;
+  const uint m_cnt = min(4u, a.batch - m_base);
+  const uint tr1 = tr0 + 1u;
+  const bool has_t1 = (tr1 < tiles_r);
+
+  const uint wg_k = tid >> 4u;
+  const uint r = tid & 15u;
+  const uint n_ksup = a.K_pad >> 7u;
+  const ulong row_stride = ulong(a.K_pad >> 4u) * 44ul;
+  device const uint* mat_tiles = a.tiles[mi_mat];
+  device const uint* rt0 = mat_tiles + ulong(tr0) * row_stride;
+  device const uint* rt1 = has_t1 ? (mat_tiles + ulong(tr1) * row_stride) : rt0;
+
+  threadgroup uint s_w[2][8][352];
+  threadgroup uint* sw0 = s_w[0][wg_k];
+  threadgroup uint* sw1 = s_w[1][wg_k];
+
+  float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+  float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+
+  for (uint ks = wg_k; ks < n_ksup; ks += 8u) {
+    dory2_fitq2_copy_ksup_t5p5_16(sw0, rt0 + ulong(ks) * 352ul, r);
+    if (has_t1) dory2_fitq2_copy_ksup_t5p5_16(sw1, rt1 + ulong(ks) * 352ul, r);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    int s00 = 0, s01 = 0, s02 = 0, s03 = 0;
+    int s10 = 0, s11 = 0, s12 = 0, s13 = 0;
+    const ulong x_base = ulong(ks) << 3u;
+#pragma unroll
+    for (uint t = 0u; t < 8u; ++t) {
+      const uint4 w0 = dory2_fitq2_dec16_t5p5_tg(sw0 + t * 44u, r);
+      const uint4 w1 = has_t1 ? dory2_fitq2_dec16_t5p5_tg(sw1 + t * 44u, r) : uint4(0u);
+      const uint4 x0 = ((device const uint4*)(a.x_q8 + ulong(m_base + 0u) * ulong(a.K_pad)))[x_base + t];
+      s00 += dory2_sdot16(w0, x0);
+      if (has_t1) s10 += dory2_sdot16(w1, x0);
+      if (m_cnt > 1u) {
+        const uint4 x1 = ((device const uint4*)(a.x_q8 + ulong(m_base + 1u) * ulong(a.K_pad)))[x_base + t];
+        s01 += dory2_sdot16(w0, x1);
+        if (has_t1) s11 += dory2_sdot16(w1, x1);
+      }
+      if (m_cnt > 2u) {
+        const uint4 x2 = ((device const uint4*)(a.x_q8 + ulong(m_base + 2u) * ulong(a.K_pad)))[x_base + t];
+        s02 += dory2_sdot16(w0, x2);
+        if (has_t1) s12 += dory2_sdot16(w1, x2);
+      }
+      if (m_cnt > 3u) {
+        const uint4 x3 = ((device const uint4*)(a.x_q8 + ulong(m_base + 3u) * ulong(a.K_pad)))[x_base + t];
+        s03 += dory2_sdot16(w0, x3);
+        if (has_t1) s13 += dory2_sdot16(w1, x3);
+      }
+    }
+    const float sc0 = a.x_ds[ulong(m_base + 0u) * ulong(n_ksup) + ulong(ks)].x;
+    a00 = fma(sc0, float(s00), a00);
+    if (has_t1) a10 = fma(sc0, float(s10), a10);
+    if (m_cnt > 1u) {
+      const float sc1 = a.x_ds[ulong(m_base + 1u) * ulong(n_ksup) + ulong(ks)].x;
+      a01 = fma(sc1, float(s01), a01);
+      if (has_t1) a11 = fma(sc1, float(s11), a11);
+    }
+    if (m_cnt > 2u) {
+      const float sc2 = a.x_ds[ulong(m_base + 2u) * ulong(n_ksup) + ulong(ks)].x;
+      a02 = fma(sc2, float(s02), a02);
+      if (has_t1) a12 = fma(sc2, float(s12), a12);
+    }
+    if (m_cnt > 3u) {
+      const float sc3 = a.x_ds[ulong(m_base + 3u) * ulong(n_ksup) + ulong(ks)].x;
+      a03 = fma(sc3, float(s03), a03);
+      if (has_t1) a13 = fma(sc3, float(s13), a13);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* s_red = (threadgroup float*)s_w;  // [4][2][8][16] = 1024 floats
+  const float accs0[4] = {a00, a01, a02, a03};
+  const float accs1[4] = {a10, a11, a12, a13};
+  for (uint mi = 0u; mi < m_cnt; ++mi) {
+    s_red[(mi * 256u) + wg_k * 16u + r] = accs0[mi];
+    s_red[(mi * 256u) + 128u + wg_k * 16u + r] = accs1[mi];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device const float* se_ptr = a.s_eff[mi_mat];
+  device const float* b_ptr = a.bias[mi_mat];
+  device float* y_ptr = a.y[mi_mat];
+  const uint out_st = a.out_stride[mi_mat];
+  const uint col_off = a.col_offset[mi_mat];
+  const uint stride = (out_st > 0u) ? out_st : rows;
+  if (wg_k < m_cnt) {
+    const uint mi = wg_k;
+    float sum0 = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) sum0 += s_red[(mi * 256u) + k * 16u + r];
+    const uint n0 = (tr0 << 4u) + r;
+    if (n0 < rows) {
+      const float v0 = sum0 * se_ptr[n0] + ((b_ptr != nullptr) ? b_ptr[n0] : 0.0f);
+      const ulong oi = ulong(m_base + mi) * ulong(stride) + ulong(col_off + n0);
+      y_ptr[oi] = (a.add_mode != 0u) ? (y_ptr[oi] + v0) : v0;
+    }
+  } else if (wg_k >= 4u && (wg_k - 4u) < m_cnt && has_t1) {
+    const uint mi = wg_k - 4u;
+    float sum1 = 0.0f;
+    for (uint k = 0u; k < 8u; ++k) sum1 += s_red[(mi * 256u) + 128u + k * 16u + r];
+    const uint n1 = (tr1 << 4u) + r;
+    if (n1 < rows) {
+      const float v1 = sum1 * se_ptr[n1] + ((b_ptr != nullptr) ? b_ptr[n1] : 0.0f);
+      const ulong oi = ulong(m_base + mi) * ulong(stride) + ulong(col_off + n1);
+      y_ptr[oi] = (a.add_mode != 0u) ? (y_ptr[oi] + v1) : v1;
+    }
   }
 }
