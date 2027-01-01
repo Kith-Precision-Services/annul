@@ -1782,11 +1782,331 @@ void test_dynamic_concurrency_crossover_e2e(
   });
 }
 
+void test_biweave_full_tts_and_fail_closed_media() {
+  namespace bt = kps::keel::biweave_tts;
+
+  // 1. CLI parsing for all 5 Biweave Track-3 TTS flags + SSRF/validation fail-closed.
+  {
+    const char* argv_ok[] = {
+        "annul_muse_serve",
+        "--model", "/tmp/fake-muse",
+        "--biweave-tts-url", "http://127.0.0.1:18199",
+        "--biweave-tts-backend", "qwen3_tts",
+        "--biweave-tts-timeout-ms", "7500",
+        "--biweave-tts-default-voice", "kps_house",
+        "--biweave-hidden-to-talker", "/tmp/h2t.safetensors",
+    };
+    CliOptions opts{};
+    std::string err;
+    assert(parse_cli(static_cast<int>(std::size(argv_ok)), const_cast<char**>(argv_ok), opts, err));
+    assert(opts.biweave_tts_url == "http://127.0.0.1:18199");
+    assert(opts.biweave_tts_backend == bt::BiweaveTtsBackend::Qwen3Tts12Hz);
+    assert(opts.biweave_tts_timeout_ms == 7500);
+    assert(opts.biweave_tts_default_voice == "kps_house");
+    assert(opts.biweave_hidden_to_talker_path == "/tmp/h2t.safetensors");
+
+    const char* argv_vox[] = {
+        "annul_muse_serve", "--model", "/tmp/fake-muse",
+        "--biweave-tts-url", "http://[::1]:18200",
+        "--biweave-tts-backend", "voxcpm2",
+    };
+    CliOptions opts_vox{};
+    assert(parse_cli(static_cast<int>(std::size(argv_vox)), const_cast<char**>(argv_vox), opts_vox, err));
+    assert(opts_vox.biweave_tts_backend == bt::BiweaveTtsBackend::VoxCpm2);
+
+    // SSRF & invalid flag refusals.
+    for (const char* bad_url : {"http://example.com:8199", "http://198.51.100.10:8199", "https://127.0.0.1:8199"}) {
+      const char* argv_bad[] = {"annul_muse_serve", "--model", "/tmp/fake-muse", "--biweave-tts-url", bad_url};
+      CliOptions bad_opts{};
+      assert(!parse_cli(static_cast<int>(std::size(argv_bad)), const_cast<char**>(argv_bad), bad_opts, err));
+    }
+    {
+      const char* argv_bad_b[] = {"annul_muse_serve", "--model", "/tmp/fake-muse", "--biweave-tts-backend", "unknown_tts"};
+      CliOptions bad_opts{};
+      assert(!parse_cli(static_cast<int>(std::size(argv_bad_b)), const_cast<char**>(argv_bad_b), bad_opts, err));
+    }
+    {
+      const char* argv_bad_t[] = {"annul_muse_serve", "--model", "/tmp/fake-muse", "--biweave-tts-timeout-ms", "100"};
+      CliOptions bad_opts{};
+      assert(!parse_cli(static_cast<int>(std::size(argv_bad_t)), const_cast<char**>(argv_bad_t), bad_opts, err));
+    }
+  }
+
+  // 2. Chat modalities/audio parsing + pre-decode fail-closed 503/400 gate.
+  {
+    CliOptions opts{};
+    opts.biweave_tts_default_voice = "kps_house";
+
+    const auto plain = parse_openai_chat_request(body("S", {"hello"}), opts);
+    assert(!plain.audio_out.want_audio);
+    assert(plain.audio_out.voice == "kps_house");
+
+    const auto full = parse_openai_chat_request(
+        with(body("S", {"hello"}), R"("modalities":["text","audio"],"audio":{"voice":"annul_v1","format":"wav","speed":1.25})"),
+        opts);
+    assert(full.audio_out.want_audio);
+    assert(full.audio_out.voice == "annul_v1");
+    assert(full.audio_out.format == "wav");
+    assert(std::fabs(full.audio_out.speed - 1.25) < 1e-6);
+
+    // Pre-decode fail-closed 503 when unconfigured.
+    bt::BiweaveTtsSidecarClient unconfigured_tts{};
+    int gate_status = 0;
+    std::string gate_err;
+    assert(check_muse_chat_audio_gate(plain, unconfigured_tts, gate_status, gate_err) && gate_status == 200);
+    assert(!check_muse_chat_audio_gate(full, unconfigured_tts, gate_status, gate_err) && gate_status == 503);
+
+    // Unconfigured POST /v1/audio/speech fails closed with 503.
+    const auto sp_503 = handle_muse_audio_speech_request(R"({"input":"Hello"})", unconfigured_tts, "kps_house");
+    assert(sp_503.status == 503);
+  }
+
+  // 3. Live loopback mock TTS sidecar + live HttpEdge /v1/audio/speech & full-duplex chat TTS.
+  {
+    const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(sfd >= 0);
+    const int one = 1;
+    (void)::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(::bind(sfd, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+    socklen_t slen = sizeof(sa);
+    assert(::getsockname(sfd, reinterpret_cast<sockaddr*>(&sa), &slen) == 0);
+    const uint16_t mock_port = ntohs(sa.sin_port);
+    assert(::listen(sfd, 16) == 0);
+
+    std::atomic<bool> mock_stop{false};
+    std::mutex cap_mu;
+    std::vector<std::string> captured_payloads;
+    std::thread mock_thr([&]() {
+      while (!mock_stop.load(std::memory_order_acquire)) {
+        timeval tv{0, 50000};
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sfd, &rfds);
+        if (::select(sfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+        const int cfd = ::accept(sfd, nullptr, nullptr);
+        if (cfd < 0) continue;
+        std::string req_raw;
+        char buf[4096];
+        while (true) {
+          const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+          if (n <= 0) break;
+          req_raw.append(buf, static_cast<size_t>(n));
+          const size_t sep = req_raw.find("\r\n\r\n");
+          if (sep != std::string::npos) {
+            const std::string cl_s = kps::serve::dory2::extract_http_header_value(req_raw, "content-length");
+            const size_t cl = cl_s.empty() ? 0u : static_cast<size_t>(std::strtoull(cl_s.c_str(), nullptr, 10));
+            if (req_raw.size() >= sep + 4u + cl) break;
+          }
+        }
+        const size_t sep = req_raw.find("\r\n\r\n");
+        if (sep != std::string::npos) {
+          std::lock_guard<std::mutex> lk(cap_mu);
+          captured_payloads.push_back(req_raw.substr(sep + 4u));
+        }
+        // Return 240 mono PCM16 samples (480 bytes) at 24 kHz.
+        std::vector<float> sine(240u, 0.25f);
+        const auto pcm = bt::float_pcm_to_pcm16_le(sine);
+        std::ostringstream resp;
+        resp << "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: " << pcm.size()
+             << "\r\nConnection: close\r\n\r\n";
+        const std::string hdr = resp.str();
+        (void)::send(cfd, hdr.data(), hdr.size(), 0);
+        (void)::send(cfd, pcm.data(), pcm.size(), 0);
+        ::close(cfd);
+      }
+      ::close(sfd);
+    });
+
+    bt::BiweaveTtsSidecarClient tts_client{};
+    std::string cfg_err;
+    assert(tts_client.configure(
+        "http://127.0.0.1:" + std::to_string(mock_port),
+        bt::BiweaveTtsBackend::Qwen3Tts12Hz, 5000u, cfg_err));
+
+    // Streaming + modalities=["audio"] fails closed with 400 before decode.
+    {
+      CliOptions opts{};
+      const auto st_req = parse_openai_chat_request(
+          with(body("S", {"hello"}), R"("stream":true,"modalities":["text","audio"])"), opts);
+      int st_status = 0;
+      std::string st_err;
+      assert(!check_muse_chat_audio_gate(st_req, tts_client, st_status, st_err) && st_status == 400);
+    }
+
+    // Wire HttpEdge live on ephemeral loopback port to exercise POST /v1/audio/speech end-to-end.
+    kps::serve::HttpEdgeConfig ecfg{};
+    ecfg.host = "127.0.0.1";
+    ecfg.port = 0;
+    ecfg.workers = 2;
+    kps::serve::HttpEdge edge(ecfg);
+    edge.set_audio_speech_handler([&](kps::serve::HttpRequest&& r) {
+      return handle_muse_audio_speech_request(r.body_view(), tts_client, "kps_house");
+    });
+    std::string edge_err;
+    assert(edge.start(&edge_err));
+    const uint16_t edge_port = edge.bound_port();
+    std::thread edge_thr([&]() { edge.serve_forever(); });
+
+    auto http_call = [&](std::string_view method, std::string_view target, std::string_view body_str) {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      assert(fd >= 0);
+      sockaddr_in sin{};
+      sin.sin_family = AF_INET;
+      sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      sin.sin_port = htons(edge_port);
+      assert(::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0);
+      std::ostringstream oss;
+      oss << method << " " << target << " HTTP/1.1\r\n"
+          << "Host: 127.0.0.1:" << edge_port << "\r\n"
+          << "Content-Type: application/json\r\n"
+          << "Content-Length: " << body_str.size() << "\r\n"
+          << "Connection: close\r\n\r\n"
+          << body_str;
+      const std::string wire = oss.str();
+      assert(::send(fd, wire.data(), wire.size(), 0) == static_cast<ssize_t>(wire.size()));
+      std::string raw;
+      char b[4096];
+      while (true) {
+        const ssize_t n = ::recv(fd, b, sizeof(b), 0);
+        if (n <= 0) break;
+        raw.append(b, static_cast<size_t>(n));
+      }
+      ::close(fd);
+      return raw;
+    };
+
+    // GET /v1/audio/speech -> 405.
+    const std::string r_get = http_call("GET", "/v1/audio/speech", "");
+    assert(r_get.find("HTTP/1.1 405") == 0u);
+
+    // POST /v1/audio/speech with <think> block -> 200 valid 24 kHz RIFF WAV + default voice.
+    const std::string r_wav = http_call(
+        "POST", "/v1/audio/speech",
+        R"({"input":"<think>private thought</think>Hello from Muse!"})");
+    assert(r_wav.find("HTTP/1.1 200") == 0u);
+    assert(r_wav.find("Content-Type: audio/wav") != std::string::npos);
+    const size_t wsep = r_wav.find("\r\n\r\n");
+    assert(wsep != std::string::npos);
+    const std::string wav_body = r_wav.substr(wsep + 4u);
+    assert(wav_body.size() == 44u + 480u);
+    assert(wav_body.substr(0, 4) == "RIFF" && wav_body.substr(8, 4) == "WAVE");
+    {
+      std::lock_guard<std::mutex> lk(cap_mu);
+      assert(!captured_payloads.empty());
+      assert(captured_payloads.back().find("Hello from Muse!") != std::string::npos);
+      assert(captured_payloads.back().find("private thought") == std::string::npos);
+      assert(captured_payloads.back().find(R"("voice":"kps_house")") != std::string::npos);
+    }
+
+    // POST /v1/audio/speech with pcm format -> 200 audio/pcm raw bytes.
+    const std::string r_pcm = http_call(
+        "POST", "/v1/audio/speech",
+        R"({"input":"Raw PCM test.","response_format":"pcm"})");
+    assert(r_pcm.find("HTTP/1.1 200") == 0u);
+    assert(r_pcm.find("Content-Type: audio/pcm") != std::string::npos);
+    const size_t psep = r_pcm.find("\r\n\r\n");
+    assert(psep != std::string::npos && r_pcm.substr(psep + 4u).size() == 480u);
+
+    // Full-duplex chat completion with <think> + Muse to=self reasoning stripped + 0-diff text-only proof!
+    MuseParsedOutput parsed{};
+    parsed.reasoning = "internal muse self reasoning";
+    parsed.content = "<think>never speak this</think>Spoken answer ready.";
+
+    kps::serve::dory2::Dory2ChatAudioOutputSpec text_only_spec{};
+    text_only_spec.want_audio = false;
+    const std::string baseline_json = format_muse_chat_completion_json(
+        "chatcmpl-text", 7, "muse-glimmer-1.5", parsed, "stop", 12, 8, 2, 3, false);
+    const auto res_text = format_muse_chat_completion_with_tts(
+        tts_client, text_only_spec, "chatcmpl-text", 7, "muse-glimmer-1.5",
+        parsed, "stop", 12, 8, 2, 3, false);
+    assert(res_text.http_status == 200);
+    assert(res_text.body == baseline_json);  // Strictly 0-diff byte-identical!
+    assert(res_text.body.find(R"("audio":)") == std::string::npos);
+
+    kps::serve::dory2::Dory2ChatAudioOutputSpec voice_spec{};
+    voice_spec.want_audio = true;
+    voice_spec.voice = "kps_house";
+    voice_spec.format = "wav";
+    voice_spec.speed = 1.0;
+    const auto res_voice = format_muse_chat_completion_with_tts(
+        tts_client, voice_spec, "chatcmpl-voice", 8, "muse-glimmer-1.5",
+        parsed, "stop", 12, 8, 2, 3, false);
+    assert(res_voice.http_status == 200);
+    assert(res_voice.body.find(R"("audio":{"id":"audio_muse","data":")") != std::string::npos);
+    assert(res_voice.body.find(R"("transcript":"Spoken answer ready.")") != std::string::npos);
+    assert(res_voice.body.find(R"("sample_rate_hz":24000)") != std::string::npos);
+    {
+      std::lock_guard<std::mutex> lk(cap_mu);
+      assert(captured_payloads.back().find("Spoken answer ready.") != std::string::npos);
+      assert(captured_payloads.back().find("never speak this") == std::string::npos);
+      assert(captured_payloads.back().find("internal muse self reasoning") == std::string::npos);
+    }
+
+    edge.stop();
+    edge_thr.join();
+    mock_stop.store(true, std::memory_order_release);
+    mock_thr.join();
+  }
+
+  // 4. GET /health exposes biweave_tts_ready, biweave_tts_backend, biweave_voice_loop_ready.
+  {
+    kps::keel::MuseGlimmerEngine eng;
+    CliOptions opts{};
+    opts.biweave_tts_backend = bt::BiweaveTtsBackend::VoxCpm2;
+    MuseScheduler sched_off(eng, tokenizer(), opts, nullptr, /*biweave_tts_ready=*/false);
+    const std::string h_off = sched_off.health_json();
+    assert(h_off.find(R"("biweave_tts_ready":false)") != std::string::npos);
+    assert(h_off.find(R"("biweave_tts_backend":"voxcpm2")") != std::string::npos);
+    assert(h_off.find(R"("biweave_voice_loop_ready":false)") != std::string::npos);
+    sched_off.stop();
+
+    opts.biweave_tts_backend = bt::BiweaveTtsBackend::Qwen3Tts12Hz;
+    MuseScheduler sched_on(eng, tokenizer(), opts, nullptr, /*biweave_tts_ready=*/true);
+    const std::string h_on = sched_on.health_json();
+    assert(h_on.find(R"("biweave_tts_ready":true)") != std::string::npos);
+    assert(h_on.find(R"("biweave_tts_backend":"qwen3_tts_12hz")") != std::string::npos);
+    assert(h_on.find(R"("biweave_voice_loop_ready":false)") != std::string::npos);  // audio trunk not loaded
+    sched_on.stop();
+  }
+
+  // 5. Fail-closed media verification: image/audio/video requests MUST fail closed (never silently dropped)
+  //    when vision/audio is not loaded, across Today and Welcome/Maker frames, typed and untyped!
+  {
+    const std::array<const char*, 5> media_bodies = {
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"what is in this image?"}]}]})",
+        R"({"messages":[{"role":"user","content":[{"image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"untyped image"}]}]})",
+        R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"transcribe"}]}]})",
+        R"({"messages":[{"role":"user","content":[{"input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"untyped audio"}]}]})",
+        R"({"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}]}]})",
+    };
+    for (kps::serve::MuseFrame fr : {kps::serve::MuseFrame::Today, kps::serve::MuseFrame::Welcome}) {
+      CliOptions opts{};
+      opts.frame = fr;
+      for (const char* jb : media_bodies) {
+        bool refused = false;
+        try {
+          (void)parse_openai_chat_request(jb, opts, /*allow_images=*/false, /*allow_audio=*/false);
+        } catch (const std::exception&) {
+          refused = true;
+        }
+        assert(refused);
+      }
+    }
+  }
+
+  std::printf("[PASS] Biweave Full Track-3 TTS (CLI, /v1/audio/speech, modalities:[text,audio], 0-diff text-only, /health, fail-closed media)\n");
+}
+
 }  // namespace
 
 int main() {
   test_the_fields_are_read_from_the_body();
   test_reasoning_request_and_response_formatting();
+  test_biweave_full_tts_and_fail_closed_media();
   test_ferry_weight_identity_signature();
   test_the_word_map_keeps_owners_apart();
   test_the_idle_switch_means_one_thing();

@@ -21,17 +21,21 @@
 #include "kps/keel/biweave_vision_adapter.hpp"
 #include "kps/keel/gemma4_mm_cache.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -39,9 +43,36 @@ namespace kps::keel::biweave {
 
 // Empirical Dory2 (Tetractys v4) embed_tokens.weight RMS = 0.019915 (p50 = 0.020216).
 // Trap #4 fail-closed radial guard: rejects WeightlessRmsNorm (RMS=1.0, 2,500x L2 power shock
-// into GDP conv1d) as well as zeroed/NaN/exploded gamma vectors before serving a single request.
+// into GDP conv1d / un-normed embedding streams) as well as zeroed/NaN/exploded gamma vectors
+// before serving a single request.
 inline constexpr float kDory2GammaRmsMin = 0.005f;
 inline constexpr float kDory2GammaRmsMax = 0.150f;
+inline constexpr float kOss120bEmbedRmsGammaInit = 0.080f;
+inline constexpr float kOss120bGammaRmsMin = 0.010f;
+inline constexpr float kOss120bGammaRmsMax = 0.250f;
+inline constexpr float kMistralNanoEmbedRmsGammaInit = 0.040f;
+inline constexpr float kMistralNanoGammaRmsMin = 0.005f;
+inline constexpr float kMistralNanoGammaRmsMax = 0.250f;
+
+struct RadialGammaGuard {
+  float min_rms = kDory2GammaRmsMin;
+  float max_rms = kDory2GammaRmsMax;
+  float nominal_gamma = 0.020f;
+  const char* target_name = "Dory2";
+
+  [[nodiscard]] static constexpr RadialGammaGuard ForDory2() noexcept {
+    return RadialGammaGuard{kDory2GammaRmsMin, kDory2GammaRmsMax, 0.020f, "Dory2"};
+  }
+  [[nodiscard]] static constexpr RadialGammaGuard ForOss120b() noexcept {
+    return RadialGammaGuard{
+        kOss120bGammaRmsMin, kOss120bGammaRmsMax, kOss120bEmbedRmsGammaInit, "oss120b"};
+  }
+  [[nodiscard]] static constexpr RadialGammaGuard ForMistralNano() noexcept {
+    return RadialGammaGuard{
+        kMistralNanoGammaRmsMin, kMistralNanoGammaRmsMax, kMistralNanoEmbedRmsGammaInit,
+        "MistralNano"};
+  }
+};
 
 enum class ModalitySlotId : uint8_t {
   VisionPrimaryQwen4Vit = 0,
@@ -80,19 +111,23 @@ struct ModalitySlotDescriptor {
   std::string note;
 };
 
-// Fail-closed Trap #4 radial energy validator for Dory2ForCausalLM projectors.
-[[nodiscard]] inline bool validate_dory2_projector_gamma_rms(
+// Fail-closed Trap #4 radial energy validator shared across un-normed embedding hosts
+// (Dory2ForCausalLM, Hearth / oss120b, Mistral / Nano Nemochonk).
+[[nodiscard]] inline bool validate_projector_gamma_rms(
     biweave_vision::BiweaveAdapterNormMode norm_mode,
     std::span<const float> norm_gamma,
     const char* label,
+    const RadialGammaGuard& guard,
     float& out_gamma_rms,
     std::string& err) {
   out_gamma_rms = 0.0f;
+  const std::string target = (guard.target_name != nullptr) ? guard.target_name : "LLM";
   if (norm_mode != biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm ||
       norm_gamma.empty()) {
-    err = std::string(label) +
-          ": Dory2 requires LearnedGammaRmsNorm (*.norm.gamma tensor calibrated to ~0.020); "
-          "refusing WeightlessRmsNorm (RMS=1.0) projector to prevent 2,500x GDP conv1d radial shock";
+    err = std::string(label) + ": " + target +
+          " requires LearnedGammaRmsNorm (*.norm.gamma tensor calibrated to ~" +
+          std::to_string(guard.nominal_gamma) +
+          "); refusing WeightlessRmsNorm (RMS=1.0) projector to prevent radial power shock";
     return false;
   }
   double sum_sq = 0.0;
@@ -105,13 +140,267 @@ struct ModalitySlotDescriptor {
   }
   const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(norm_gamma.size())));
   out_gamma_rms = rms;
-  if (!std::isfinite(rms) || rms < kDory2GammaRmsMin || rms > kDory2GammaRmsMax) {
-    err = std::string(label) + ": Dory2 projector gamma_rms=" + std::to_string(rms) +
-          " outside safe calibrated window [" + std::to_string(kDory2GammaRmsMin) + ", " +
-          std::to_string(kDory2GammaRmsMax) + "] (expected ~0.020)";
+  if (!std::isfinite(rms) || rms < guard.min_rms || rms > guard.max_rms) {
+    err = std::string(label) + ": " + target + " projector gamma_rms=" + std::to_string(rms) +
+          " outside safe calibrated window [" + std::to_string(guard.min_rms) + ", " +
+          std::to_string(guard.max_rms) + "] (expected ~" + std::to_string(guard.nominal_gamma) +
+          ")";
     return false;
   }
   return true;
+}
+
+// Fail-closed Trap #4 radial energy validator for Dory2ForCausalLM projectors.
+[[nodiscard]] inline bool validate_dory2_projector_gamma_rms(
+    biweave_vision::BiweaveAdapterNormMode norm_mode,
+    std::span<const float> norm_gamma,
+    const char* label,
+    float& out_gamma_rms,
+    std::string& err) {
+  return validate_projector_gamma_rms(
+      norm_mode, norm_gamma, label, RadialGammaGuard::ForDory2(), out_gamma_rms, err);
+}
+
+// Zero-diff disjoint multimodal row-override table shared across Dory2, Hearth, and Nemochonk.
+// When `active() == false` (no media staged), every scatter call is a guaranteed 0.0-ULP no-op.
+class BiweaveEmbedOverrides {
+ public:
+  struct ScopedClear {
+    BiweaveEmbedOverrides* owner = nullptr;
+    ~ScopedClear() {
+      if (owner != nullptr) owner->clear();
+    }
+  };
+
+  [[nodiscard]] bool active() const noexcept { return active_ && !entries_.empty(); }
+  [[nodiscard]] size_t count() const noexcept { return active_ ? entries_.size() : 0u; }
+  [[nodiscard]] int32_t hidden_size() const noexcept { return active_ ? hidden_size_ : 0; }
+
+  void clear() noexcept {
+    entries_.clear();
+    embeds_.clear();
+    hidden_size_ = 0;
+    active_ = false;
+  }
+
+  // Stage vision and/or audio `[hidden_size]` FP32 rows. Passing empty spans clears state.
+  // Fails closed on negative indices, size mismatch, or duplicate/overlapping row indices.
+  [[nodiscard]] bool stage(
+      std::span<const float> vis_embeds_f32,
+      std::span<const int32_t> vis_rows,
+      std::span<const float> aud_embeds_f32,
+      std::span<const int32_t> aud_rows,
+      int32_t hidden_size,
+      std::string& err) {
+    clear();
+    if (vis_rows.empty() && aud_rows.empty()) {
+      if (!vis_embeds_f32.empty() || !aud_embeds_f32.empty()) {
+        err = "BiweaveEmbedOverrides: non-empty embeds with empty row indices";
+        return false;
+      }
+      return true;
+    }
+    if (hidden_size <= 0) {
+      err = "BiweaveEmbedOverrides: invalid hidden_size";
+      return false;
+    }
+    const size_t D = static_cast<size_t>(hidden_size);
+    if (vis_embeds_f32.size() != vis_rows.size() * D) {
+      err = "BiweaveEmbedOverrides: vision embedding size mismatch";
+      return false;
+    }
+    if (aud_embeds_f32.size() != aud_rows.size() * D) {
+      err = "BiweaveEmbedOverrides: audio embedding size mismatch";
+      return false;
+    }
+
+    const size_t total_rows = vis_rows.size() + aud_rows.size();
+    std::unordered_set<int32_t> seen;
+    seen.reserve(total_rows * 2u);
+    entries_.reserve(total_rows);
+    embeds_.reserve(total_rows * D);
+
+    auto stage_group = [&](std::span<const float> embs, std::span<const int32_t> rows,
+                           const char* label) -> bool {
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const int32_t r = rows[i];
+        if (r < 0) {
+          err = std::string("BiweaveEmbedOverrides: negative ") + label + " row index";
+          clear();
+          return false;
+        }
+        if (!seen.insert(r).second) {
+          err = "BiweaveEmbedOverrides: duplicate or overlapping multimodal scatter row index";
+          clear();
+          return false;
+        }
+        const size_t slot_idx = entries_.size();
+        entries_.push_back(Entry{r, slot_idx});
+        const float* src = embs.data() + i * D;
+        embeds_.insert(embeds_.end(), src, src + D);
+      }
+      return true;
+    };
+
+    if (!stage_group(vis_embeds_f32, vis_rows, "vision") ||
+        !stage_group(aud_embeds_f32, aud_rows, "audio")) {
+      return false;
+    }
+
+    std::sort(entries_.begin(), entries_.end(),
+              [](const Entry& a, const Entry& b) noexcept { return a.row < b.row; });
+    hidden_size_ = hidden_size;
+    active_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool validate_bounds(int32_t total_tokens, std::string& err) const {
+    if (!active_ || entries_.empty()) return true;
+    if (total_tokens <= 0 || entries_.back().row >= total_tokens) {
+      err = "BiweaveEmbedOverrides: staged scatter row index out of sequence bounds";
+      return false;
+    }
+    return true;
+  }
+
+  // Overlays any staged rows in `[chunk_off, chunk_off + chunk_len)` onto `chunk_emb_f32`.
+  // Exact 0.0-ULP no-op when `!active()`.
+  [[nodiscard]] bool apply_chunk(
+      float* chunk_emb_f32,
+      int32_t chunk_off,
+      int32_t chunk_len,
+      int32_t total_tokens,
+      int32_t hidden_size,
+      std::string& err) const {
+    if (!active_ || entries_.empty()) return true;
+    if (chunk_emb_f32 == nullptr || chunk_off < 0 || chunk_len < 0 ||
+        total_tokens < chunk_off + chunk_len || hidden_size != hidden_size_) {
+      err = "BiweaveEmbedOverrides: invalid chunk geometry or hidden_size mismatch";
+      return false;
+    }
+    if (!validate_bounds(total_tokens, err)) return false;
+    const size_t D = static_cast<size_t>(hidden_size);
+    const int32_t chunk_end = chunk_off + chunk_len;
+    auto it = std::lower_bound(
+        entries_.begin(), entries_.end(), chunk_off,
+        [](const Entry& e, int32_t target) noexcept { return e.row < target; });
+    for (; it != entries_.end() && it->row < chunk_end; ++it) {
+      const int32_t local_row = it->row - chunk_off;
+      std::memcpy(
+          chunk_emb_f32 + static_cast<size_t>(local_row) * D,
+          embeds_.data() + it->embed_slot * D,
+          D * sizeof(float));
+    }
+    return true;
+  }
+
+  // Extract contiguous chunk-local `(local_rows, embeds)` arrays for GPU scatter kernels.
+  [[nodiscard]] bool slice_chunk(
+      int32_t chunk_off,
+      int32_t chunk_len,
+      int32_t total_tokens,
+      std::vector<int32_t>& out_local_rows,
+      std::vector<float>& out_embeds,
+      std::string& err) const {
+    out_local_rows.clear();
+    out_embeds.clear();
+    if (!active_ || entries_.empty()) return true;
+    if (chunk_off < 0 || chunk_len < 0 || total_tokens < chunk_off + chunk_len) {
+      err = "BiweaveEmbedOverrides: invalid chunk slice geometry";
+      return false;
+    }
+    if (!validate_bounds(total_tokens, err)) return false;
+    const size_t D = static_cast<size_t>(hidden_size_);
+    const int32_t chunk_end = chunk_off + chunk_len;
+    auto it = std::lower_bound(
+        entries_.begin(), entries_.end(), chunk_off,
+        [](const Entry& e, int32_t target) noexcept { return e.row < target; });
+    for (; it != entries_.end() && it->row < chunk_end; ++it) {
+      out_local_rows.push_back(it->row - chunk_off);
+      const float* src = embeds_.data() + it->embed_slot * D;
+      out_embeds.insert(out_embeds.end(), src, src + D);
+    }
+    return true;
+  }
+
+  // Materialize all staged rows in ascending row order as contiguous `(rows, embeds)` buffers.
+  void materialize_contiguous(
+      std::vector<int32_t>& out_rows,
+      std::vector<float>& out_embeds) const {
+    out_rows.clear();
+    out_embeds.clear();
+    if (!active_ || entries_.empty() || hidden_size_ <= 0) return;
+    const size_t D = static_cast<size_t>(hidden_size_);
+    out_rows.reserve(entries_.size());
+    out_embeds.reserve(entries_.size() * D);
+    for (const auto& e : entries_) {
+      out_rows.push_back(e.row);
+      const float* src = embeds_.data() + e.embed_slot * D;
+      out_embeds.insert(out_embeds.end(), src, src + D);
+    }
+  }
+
+  // Full-sequence scatter convenience (clears pending state on return, including on error).
+  [[nodiscard]] bool scatter_into_sequence(
+      std::span<float> seq_emb_f32,
+      int32_t total_tokens,
+      int32_t hidden_size,
+      std::string& err) {
+    ScopedClear guard{this};
+    if (total_tokens < 0 || hidden_size <= 0 ||
+        seq_emb_f32.size() != static_cast<size_t>(total_tokens) * static_cast<size_t>(hidden_size)) {
+      err = "BiweaveEmbedOverrides: invalid sequence embedding buffer geometry";
+      return false;
+    }
+    return apply_chunk(seq_emb_f32.data(), 0, total_tokens, total_tokens, hidden_size, err);
+  }
+
+ private:
+  struct Entry {
+    int32_t row = 0;
+    size_t embed_slot = 0;
+  };
+
+  std::vector<Entry> entries_;
+  std::vector<float> embeds_;
+  int32_t hidden_size_ = 0;
+  bool active_ = false;
+};
+
+// Shared `/health` readiness descriptor composed across Dory2, Hearth, and Nemochonk servers.
+struct BiweaveHealthStatus {
+  bool vision_ready = false;
+  bool audio_ready = false;
+  bool ast_audio_tagger_ready = false;
+  bool tts_ready = false;
+  std::string tts_backend = "qwen3_tts_12hz";
+  size_t vision_host_weights_bytes = 0u;
+  size_t audio_host_weights_bytes = 0u;
+
+  [[nodiscard]] bool voice_loop_ready() const noexcept { return audio_ready && tts_ready; }
+};
+
+inline void append_biweave_health_json_fields(
+    std::string& out,
+    const BiweaveHealthStatus& st) {
+  out += ",\"biweave_vision_ready\":";
+  out += st.vision_ready ? "true" : "false";
+  out += ",\"biweave_audio_ready\":";
+  out += st.audio_ready ? "true" : "false";
+  out += ",\"ast_audio_tagger_ready\":";
+  out += st.ast_audio_tagger_ready ? "true" : "false";
+  out += ",\"biweave_tts_ready\":";
+  out += st.tts_ready ? "true" : "false";
+  out += ",\"biweave_voice_loop_ready\":";
+  out += st.voice_loop_ready() ? "true" : "false";
+  out += ",\"biweave_tts_backend\":\"";
+  for (char c : st.tts_backend) {
+    if (c == '"' || c == '\\') out.push_back('\\');
+    out.push_back(c);
+  }
+  out += "\"";
+  out += ",\"vision_host_weights_bytes\":" + std::to_string(st.vision_host_weights_bytes);
+  out += ",\"audio_host_weights_bytes\":" + std::to_string(st.audio_host_weights_bytes);
 }
 
 class BiweaveModalityBank {
@@ -131,17 +420,17 @@ class BiweaveModalityBank {
       const std::filesystem::path& projector_path,
       const biweave_vision::BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
-      bool enforce_dory2_gamma_guard,
+      std::optional<RadialGammaGuard> gamma_guard,
       std::string& err) {
     biweave_vision::BiweaveVisionPipeline candidate;
     if (!candidate.load(trunk_path, projector_path, cfg, max_image_tokens, err)) {
       return false;
     }
     float g_rms = 0.0f;
-    if (enforce_dory2_gamma_guard) {
-      if (!validate_dory2_projector_gamma_rms(
+    if (gamma_guard.has_value()) {
+      if (!validate_projector_gamma_rms(
               candidate.projector().norm_mode, candidate.projector().norm_gamma,
-              "vision.primary.qwen4_vit", g_rms, err)) {
+              "vision.primary.qwen4_vit", *gamma_guard, g_rms, err)) {
         return false;
       }
     }
@@ -156,23 +445,37 @@ class BiweaveModalityBank {
     return true;
   }
 
-  // ---- Optional Vision Specialist (vision.specialist.doc_ocr) ----
-  [[nodiscard]] bool load_vision_specialist(
+  [[nodiscard]] bool load_vision_primary(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       const biweave_vision::BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
       bool enforce_dory2_gamma_guard,
       std::string& err) {
+    return load_vision_primary(
+        trunk_path, projector_path, cfg, max_image_tokens,
+        enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
+                                  : std::nullopt,
+        err);
+  }
+
+  // ---- Optional Vision Specialist (vision.specialist.doc_ocr) ----
+  [[nodiscard]] bool load_vision_specialist(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      const biweave_vision::BiweaveQwen4VisionConfig& cfg,
+      int32_t max_image_tokens,
+      std::optional<RadialGammaGuard> gamma_guard,
+      std::string& err) {
     biweave_vision::BiweaveVisionPipeline candidate;
     if (!candidate.load(trunk_path, projector_path, cfg, max_image_tokens, err)) {
       return false;
     }
     float g_rms = 0.0f;
-    if (enforce_dory2_gamma_guard) {
-      if (!validate_dory2_projector_gamma_rms(
+    if (gamma_guard.has_value()) {
+      if (!validate_projector_gamma_rms(
               candidate.projector().norm_mode, candidate.projector().norm_gamma,
-              "vision.specialist.doc_ocr", g_rms, err)) {
+              "vision.specialist.doc_ocr", *gamma_guard, g_rms, err)) {
         return false;
       }
     }
@@ -187,22 +490,36 @@ class BiweaveModalityBank {
     return true;
   }
 
+  [[nodiscard]] bool load_vision_specialist(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      const biweave_vision::BiweaveQwen4VisionConfig& cfg,
+      int32_t max_image_tokens,
+      bool enforce_dory2_gamma_guard,
+      std::string& err) {
+    return load_vision_specialist(
+        trunk_path, projector_path, cfg, max_image_tokens,
+        enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
+                                  : std::nullopt,
+        err);
+  }
+
   // ---- Primary Hearing (hearing.primary.qwen3_aut, 12.5 Hz) ----
   [[nodiscard]] bool load_hearing_primary(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       const biweave_audio::BiweaveQwen3AudioConfig& cfg,
-      bool enforce_dory2_gamma_guard,
+      std::optional<RadialGammaGuard> gamma_guard,
       std::string& err) {
     biweave_audio::BiweaveAudioPipeline candidate;
     if (!candidate.load(trunk_path, projector_path, cfg, err)) {
       return false;
     }
     float g_rms = 0.0f;
-    if (enforce_dory2_gamma_guard) {
-      if (!validate_dory2_projector_gamma_rms(
+    if (gamma_guard.has_value()) {
+      if (!validate_projector_gamma_rms(
               candidate.projector().norm_mode, candidate.projector().norm_gamma,
-              "hearing.primary.qwen3_aut", g_rms, err)) {
+              "hearing.primary.qwen3_aut", *gamma_guard, g_rms, err)) {
         return false;
       }
     }
@@ -215,6 +532,19 @@ class BiweaveModalityBank {
     d.weights_bytes = aud_primary_.trunk_bytes() + aud_primary_.projector_bytes();
     d.calibrated_gamma_rms = g_rms;
     return true;
+  }
+
+  [[nodiscard]] bool load_hearing_primary(
+      const std::filesystem::path& trunk_path,
+      const std::filesystem::path& projector_path,
+      const biweave_audio::BiweaveQwen3AudioConfig& cfg,
+      bool enforce_dory2_gamma_guard,
+      std::string& err) {
+    return load_hearing_primary(
+        trunk_path, projector_path, cfg,
+        enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
+                                  : std::nullopt,
+        err);
   }
 
   // ---- Hearing Specialist #2 (hearing.specialist.ast_events) ----

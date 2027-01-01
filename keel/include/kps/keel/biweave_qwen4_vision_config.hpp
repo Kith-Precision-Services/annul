@@ -76,6 +76,7 @@ struct BiweaveQwen4VisionConfig {
   int32_t text_hidden_size = 6656;
   BiweaveAdapterNormMode adapter_norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
   float adapter_norm_eps = 1e-5f;
+  float adapter_gamma_init = 1.0f;
 
   [[nodiscard]] int32_t spatial_unit_px() const noexcept {
     return patch_size * spatial_merge_size;  // 32 px
@@ -98,22 +99,34 @@ struct BiweaveQwen4VisionConfig {
     c.text_hidden_size = 6656;
     c.adapter_norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
     c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 1.0f;
     return c;
   }
 
-  static BiweaveQwen4VisionConfig ForOss120b() noexcept {
+  static BiweaveQwen4VisionConfig ForOss120b(int32_t text_hidden_size = 2880) noexcept {
     BiweaveQwen4VisionConfig c;
-    c.text_hidden_size = 2880;
+    c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 2880;
     c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
     c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 0.080f;
     return c;
   }
 
-  static BiweaveQwen4VisionConfig ForDory2() noexcept {
+  static BiweaveQwen4VisionConfig ForDory2(int32_t text_hidden_size = 3072) noexcept {
     BiweaveQwen4VisionConfig c;
-    c.text_hidden_size = 3072;
+    c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 3072;
     c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
     c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 0.020f;
+    return c;
+  }
+
+  static BiweaveQwen4VisionConfig ForMistralNano(int32_t text_hidden_size = 3072) noexcept {
+    BiweaveQwen4VisionConfig c;
+    c.text_hidden_size = (text_hidden_size > 0) ? text_hidden_size : 3072;
+    c.adapter_norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+    c.adapter_norm_eps = 1e-5f;
+    c.adapter_gamma_init = 0.040f;
     return c;
   }
 };

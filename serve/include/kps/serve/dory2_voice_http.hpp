@@ -881,7 +881,8 @@ struct Dory2ChatAudioOutputSpec {
     std::string_view assistant_text,
     std::string& out_json_fragment,
     int& out_http_status,
-    std::string& err) {
+    std::string& err,
+    std::string_view audio_id = "audio_dory2") {
   out_json_fragment.clear();
   out_http_status = 200;
   if (!spec.want_audio) return true;
@@ -915,7 +916,8 @@ struct Dory2ChatAudioOutputSpec {
 
   const std::string b64 = encode_base64_bytes(audio_bytes);
   std::ostringstream oss;
-  oss << ",\"audio\":{\"id\":\"audio_dory2\",\"data\":\"" << b64
+  oss << ",\"audio\":{\"id\":\"" << voice_json_escape(audio_id.empty() ? std::string_view("audio_dory2") : audio_id)
+      << "\",\"data\":\"" << b64
       << "\",\"transcript\":\"" << voice_json_escape(spoken)
       << "\",\"format\":\"" << voice_json_escape(sreq.response_format)
       << "\",\"sample_rate_hz\":" << tts_client.profile().sample_rate_hz << "}";

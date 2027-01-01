@@ -161,6 +161,7 @@ inline bool read_tensor_f32(
 class BiweaveVisionPipeline {
  public:
   [[nodiscard]] bool loaded() const noexcept { return trunk_loaded_ && projector_is_loaded(proj_); }
+  [[nodiscard]] bool is_q8_gguf() const noexcept { return trunk_loaded_ && trunk_.is_q8_gguf; }
   [[nodiscard]] int32_t max_image_tokens() const noexcept { return max_image_tokens_; }
   [[nodiscard]] int32_t text_hidden_size() const noexcept { return proj_.out_dim; }
   [[nodiscard]] size_t trunk_bytes() const noexcept { return trunk_loaded_ ? trunk_.trunk_bf16_bytes : 0u; }

@@ -7,7 +7,9 @@
 // SSE streaming, tool calling, elastic demand-backed 1M-context KV bands, and SWA-safe prefix reuse.
 
 #include "kps/keel/annul_commit.hpp"
+#include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/muse_glimmer_engine.hpp"
+#include "kps/serve/dory2_voice_http.hpp"
 #include "kps/serve/muse_word_check.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/idle_reclaim.hpp"
@@ -92,6 +94,12 @@ struct CliOptions {
   std::string biweave_vision_proj_path;
   std::string biweave_audio_trunk_path;
   std::string biweave_audio_proj_path;
+  std::string biweave_tts_url;
+  kps::keel::biweave_tts::BiweaveTtsBackend biweave_tts_backend{
+      kps::keel::biweave_tts::BiweaveTtsBackend::Qwen3Tts12Hz};
+  int32_t biweave_tts_timeout_ms{15000};
+  std::string biweave_tts_default_voice;
+  std::string biweave_hidden_to_talker_path;
   std::string media_root;
   int32_t vision_max_tokens{1024};
   bool vision_offload_host{false};
@@ -251,6 +259,11 @@ void print_usage(const char* argv0) {
       << "  --biweave-vision-proj <p>  Optional Biweave Muse vision_proj safetensors\n"
       << "  --biweave-audio-trunk <p>  Optional Biweave Qwen3-ASR-1.7B shared AuT audio trunk safetensors\n"
       << "  --biweave-audio-proj <p>   Optional Biweave Muse audio_proj safetensors\n"
+      << "  --biweave-tts-url <url>    Loopback-only Track-3 TTS sidecar URL (127.0.0.1 / localhost / [::1])\n"
+      << "  --biweave-tts-backend <n>  Track-3 TTS backend profile: qwen3_tts | voxcpm2 (default: qwen3_tts)\n"
+      << "  --biweave-tts-timeout-ms <N> Track-3 TTS sidecar HTTP timeout in ms (500..120000, default: 15000)\n"
+      << "  --biweave-tts-default-voice <n> Default voice identifier for Track-3 TTS synthesis\n"
+      << "  --biweave-hidden-to-talker <p> Optional Phase-2 Muse hidden_to_talker safetensors projector\n"
       << "  --media-root <dir>         Optional root dir permitting local audio/video file ingest (O_NOFOLLOW jailed)\n"
       << "  --vision-max-tokens <N> Max merged image tokens per image (64..4096, default: 1024)\n"
       << "  --vision-offload <gpu|host> Vision weight placement: gpu (VRAM, default) or host (0 MiB idle VRAM, layer-streamed)\n"
@@ -606,6 +619,32 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.biweave_audio_trunk_path = std::string(need_val(arg));
     } else if (arg == "--biweave-audio-proj") {
       opts.biweave_audio_proj_path = std::string(need_val(arg));
+    } else if (arg == "--biweave-tts-url") {
+      opts.biweave_tts_url = std::string(need_val(arg));
+    } else if (arg == "--biweave-tts-backend") {
+      const auto b = need_val(arg);
+      if (!err.empty()) return false;
+      if (!kps::keel::biweave_tts::parse_biweave_tts_backend(b, opts.biweave_tts_backend)) {
+        err = "invalid --biweave-tts-backend (expected qwen3_tts or voxcpm2)";
+        return false;
+      }
+    } else if (arg == "--biweave-tts-timeout-ms") {
+      int64_t n = 0;
+      if (!parse_i64(need_val(arg), n) || n < 500 || n > 120000) {
+        err = "invalid --biweave-tts-timeout-ms (expected 500..120000)";
+        return false;
+      }
+      opts.biweave_tts_timeout_ms = static_cast<int32_t>(n);
+    } else if (arg == "--biweave-tts-default-voice") {
+      const auto v = need_val(arg);
+      if (!err.empty()) return false;
+      if (v.empty() || v.size() > 128u || kps::serve::dory2::voice_detail::has_ascii_ctl(v)) {
+        err = "invalid --biweave-tts-default-voice (expected 1..128 printable bytes)";
+        return false;
+      }
+      opts.biweave_tts_default_voice = std::string(v);
+    } else if (arg == "--biweave-hidden-to-talker") {
+      opts.biweave_hidden_to_talker_path = std::string(need_val(arg));
     } else if (arg == "--media-root") {
       opts.media_root = std::string(need_val(arg));
     } else if (arg == "--vision-max-tokens") {
@@ -1135,6 +1174,13 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       return false;
     }
 #endif
+  }
+  if (!opts.biweave_tts_url.empty()) {
+    kps::keel::biweave_tts::ParsedLoopbackUrl parsed_tts{};
+    if (!kps::keel::biweave_tts::parse_and_validate_loopback_tts_url(
+            opts.biweave_tts_url, parsed_tts, err)) {
+      return false;
+    }
   }
   if (opts.model_dir.empty() && !opts.self_test) { err = "--model is required"; return false; }
   return true;
@@ -1970,6 +2016,7 @@ struct ParsedChatRequest {
   std::vector<kps::keel::biweave_vision::PreprocessedBiweaveClip> biweave_clips;
   std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord> biweave_audio_chunks;
   std::vector<kps::serve::MuseMediaOrderItem> media_order;
+  kps::serve::dory2::Dory2ChatAudioOutputSpec audio_out{};
   uint64_t vision_sig = 0u;
   [[nodiscard]] bool has_images() const noexcept { return !images.empty() || !biweave_clips.empty(); }
   [[nodiscard]] bool has_audio() const noexcept { return !biweave_audio_chunks.empty(); }
@@ -3843,19 +3890,29 @@ void append_user_content_with_images(
     if (auto it = pobj.find("type"); it != pobj.end() && it->second != "null") {
       ptype = kps::serve::native_json_wire::string(it->second);
     }
-    if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+    auto has_key = [&](const char* k) {
+      auto it = pobj.find(k);
+      return it != pobj.end() && !it->second.empty() && it->second != "null";
+    };
+    const bool is_img = (ptype == "image_url" || ptype == "input_image" || ptype == "image") ||
+                        (ptype.empty() && (has_key("image_url") || has_key("input_image") || has_key("image")));
+    const bool is_aud = (ptype == "input_audio" || ptype == "audio" || ptype == "audio_url") ||
+                        (ptype.empty() && (has_key("input_audio") || has_key("audio") || has_key("audio_url")));
+    const bool is_vid = (ptype == "video_url" || ptype == "input_video" || ptype == "video") ||
+                        (ptype.empty() && (has_key("video_url") || has_key("input_video") || has_key("video")));
+    if (is_img) {
       kps::serve::muse_frame_detail::append_muse_image_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
           allow_images, opts.vision_max_tokens, conv, &req.images, &req.vision_sig,
           use_biweave ? &req.biweave_clips : nullptr, &req.media_order);
       need_nl = false;
-    } else if (ptype == "input_audio" || ptype == "audio" || ptype == "audio_url") {
+    } else if (is_aud) {
       kps::serve::muse_frame_detail::append_muse_audio_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
           allow_audio, conv, &req.biweave_audio_chunks, &req.vision_sig,
           &req.media_order, opts.media_root);
       need_nl = false;
-    } else if (ptype == "video_url" || ptype == "input_video" || ptype == "video") {
+    } else if (is_vid) {
       kps::serve::muse_frame_detail::append_muse_video_part(
           kps::serve::muse_frame_detail::fields_of(part_v),
           allow_images, allow_audio, opts.vision_max_tokens, conv, &req.vision_sig,
@@ -3878,6 +3935,9 @@ ParsedChatRequest parse_openai_chat_request(
   ParsedChatRequest req{};
   req.effort = opts.reasoning_effort;
   req.frame = opts.frame;
+  if (!opts.biweave_tts_default_voice.empty()) {
+    req.audio_out.voice = opts.biweave_tts_default_voice;
+  }
   bool someone_wakes = false;
   req.max_tokens = opts.max_tokens;
 
@@ -3945,6 +4005,18 @@ ParsedChatRequest parse_openai_chat_request(
   if (auto it = root.find("scope_key"); it != root.end() && it->second != "null") {
     if (!it->second.starts_with('"')) throw std::runtime_error("scope_key must be a string");
     req.scope_key = kps::serve::native_json_wire::string(it->second);
+  }
+  if (auto it = root.find("modalities"); it != root.end() && it->second != "null") {
+    std::string merr;
+    if (!kps::serve::dory2::parse_chat_modalities_json(it->second, req.audio_out.want_audio, merr)) {
+      throw std::runtime_error(merr);
+    }
+  }
+  if (auto it = root.find("audio"); it != root.end() && it->second != "null") {
+    std::string aerr;
+    if (!kps::serve::dory2::parse_chat_audio_output_json(it->second, req.audio_out, aerr)) {
+      throw std::runtime_error(aerr);
+    }
   }
   if (auto it = root.find("parallel_tool_calls"); it != root.end() && it->second != "null") {
     req.parallel_tool_calls = parse_json_bool(it->second, "parallel_tool_calls");
@@ -4658,7 +4730,8 @@ std::string format_muse_chat_completion_json(
     size_t gen_tok_count,
     int32_t cached_toks,
     size_t reasoning_tok_count = 0,
-    bool exclude_reasoning = false) {
+    bool exclude_reasoning = false,
+    std::string_view audio_json_fragment = {}) {
   std::ostringstream oss;
   oss << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"model\":\""
       << json_escape(model_alias) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",";
@@ -4679,12 +4752,94 @@ std::string format_muse_chat_completion_json(
     }
     oss << "]";
   }
+  if (!audio_json_fragment.empty()) {
+    oss << audio_json_fragment;
+  }
   oss << "},\"finish_reason\":\"" << finish_reason << "\"}],\"usage\":{\"prompt_tokens\":"
       << prompt_tok_count << ",\"completion_tokens\":" << gen_tok_count
       << ",\"total_tokens\":" << (prompt_tok_count + gen_tok_count)
       << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cached_toks << "}"
       << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << std::min(reasoning_tok_count, gen_tok_count) << "}}}";
   return oss.str();
+}
+
+[[nodiscard]] bool check_muse_chat_audio_gate(
+    const ParsedChatRequest& req,
+    const kps::keel::biweave_tts::BiweaveTtsSidecarClient& tts_client,
+    int& out_http_status,
+    std::string& out_err) {
+  out_http_status = 200;
+  out_err.clear();
+  if (!req.audio_out.want_audio) return true;
+  if (!tts_client.is_configured()) {
+    out_http_status = 503;
+    out_err = "modalities includes \"audio\" but Biweave TTS sidecar is not configured (--biweave-tts-url)";
+    return false;
+  }
+  if (req.stream) {
+    out_http_status = 400;
+    out_err = "streaming chat completions with modalities=[\"audio\"] is not supported; use stream=false or POST /v1/audio/speech";
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] kps::serve::HttpRouteResponse handle_muse_audio_speech_request(
+    std::string_view json_body,
+    const kps::keel::biweave_tts::BiweaveTtsSidecarClient& tts_client,
+    std::string_view default_voice) {
+  if (!tts_client.is_configured()) {
+    return {503,
+            "{\"error\":{\"message\":\"Biweave TTS sidecar is not configured (--biweave-tts-url)\"}}",
+            "application/json"};
+  }
+  kps::keel::biweave_tts::BiweaveSpeechRequest sreq{};
+  std::string serr;
+  if (!kps::keel::biweave_tts::parse_and_validate_speech_request(
+          json_body, sreq, serr, 32768u, default_voice)) {
+    return {400, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+  }
+  std::vector<uint8_t> audio_bytes;
+  std::string ctype;
+  if (!tts_client.synthesize(sreq, audio_bytes, ctype, serr)) {
+    return {502, "{\"error\":{\"message\":\"" + json_escape(serr) + "\"}}", "application/json"};
+  }
+  std::string bin_body(reinterpret_cast<const char*>(audio_bytes.data()), audio_bytes.size());
+  return {200, std::move(bin_body), std::move(ctype)};
+}
+
+[[nodiscard]] kps::serve::ChatPathResult format_muse_chat_completion_with_tts(
+    const kps::keel::biweave_tts::BiweaveTtsSidecarClient& tts_client,
+    const kps::serve::dory2::Dory2ChatAudioOutputSpec& audio_out,
+    const std::string& comp_id,
+    uint64_t req_seq,
+    std::string_view model_alias,
+    const MuseParsedOutput& parsed,
+    const std::string& finish_reason,
+    size_t prompt_tok_count,
+    size_t gen_tok_count,
+    int32_t cached_toks,
+    size_t reasoning_tok_count = 0,
+    bool exclude_reasoning = false) {
+  kps::serve::ChatPathResult res{};
+  std::string audio_frag;
+  if (audio_out.want_audio) {
+    int tts_status = 200;
+    std::string tts_err;
+    if (!kps::serve::dory2::synthesize_chat_audio_json_field(
+            tts_client, audio_out, parsed.content, audio_frag, tts_status, tts_err, "audio_muse")) {
+      res.http_status = tts_status;
+      res.is_error = true;
+      res.body = "{\"error\":{\"message\":\"" + json_escape(tts_err) + "\"}}";
+      return res;
+    }
+  }
+  res.http_status = 200;
+  res.body = format_muse_chat_completion_json(
+      comp_id, req_seq, model_alias, parsed, finish_reason,
+      prompt_tok_count, gen_tok_count, cached_toks,
+      reasoning_tok_count, exclude_reasoning, audio_frag);
+  return res;
 }
 
 // Producer-backed live SSE stream reading events produced by MuseScheduler.
@@ -4927,11 +5082,15 @@ class MuseScheduler {
       kps::keel::MuseGlimmerEngine& engine,
       const kps::keel::TokenizerTable& tok,
       const CliOptions& opts,
-      const kps::keel::solospec::SoloSpecLiteTreeHead* litetree = nullptr)
+      const kps::keel::solospec::SoloSpecLiteTreeHead* litetree = nullptr,
+      bool biweave_tts_ready = false,
+      bool biweave_hidden_to_talker_ready = false)
       : engine_(engine),
         tok_(tok),
         opts_(opts),
         litetree_(litetree),
+        biweave_tts_ready_(biweave_tts_ready),
+        biweave_hidden_to_talker_ready_(biweave_hidden_to_talker_ready),
         slots_(static_cast<size_t>(std::max(1, engine.max_slots()))),
         page_days_size_(static_cast<size_t>(std::max(1, engine.max_slots())) + kStandbyDays),
         page_days_(std::make_unique<std::atomic<int32_t>[]>(page_days_size_)) {
@@ -5206,6 +5365,13 @@ class MuseScheduler {
         << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
         << ",\"biweave_vision_ready\":" << (engine_.has_biweave_vision() ? "true" : "false")
         << ",\"biweave_audio_ready\":" << (engine_.has_biweave_audio() ? "true" : "false")
+        << ",\"biweave_tts_ready\":" << (biweave_tts_ready_ ? "true" : "false")
+        << ",\"biweave_tts_backend\":\""
+        << kps::keel::biweave_tts::biweave_tts_backend_name(opts_.biweave_tts_backend) << "\""
+        << ",\"biweave_voice_loop_ready\":"
+        << ((engine_.has_biweave_audio() && biweave_tts_ready_) ? "true" : "false")
+        << ",\"biweave_hidden_to_talker_ready\":"
+        << (biweave_hidden_to_talker_ready_ ? "true" : "false")
         << ",\"audio_enabled\":" << (engine_.has_audio() ? "true" : "false")
         << ",\"audio_host_weights_bytes\":" << engine_.audio_host_weights_bytes()
         << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
@@ -5285,6 +5451,13 @@ class MuseScheduler {
          << ",\"vision_max_image_tokens\":" << engine_.vision_max_image_tokens()
          << ",\"biweave_vision_ready\":" << (engine_.has_biweave_vision() ? "true" : "false")
          << ",\"biweave_audio_ready\":" << (engine_.has_biweave_audio() ? "true" : "false")
+         << ",\"biweave_tts_ready\":" << (biweave_tts_ready_ ? "true" : "false")
+         << ",\"biweave_tts_backend\":\""
+         << kps::keel::biweave_tts::biweave_tts_backend_name(opts_.biweave_tts_backend) << "\""
+         << ",\"biweave_voice_loop_ready\":"
+         << ((engine_.has_biweave_audio() && biweave_tts_ready_) ? "true" : "false")
+         << ",\"biweave_hidden_to_talker_ready\":"
+         << (biweave_hidden_to_talker_ready_ ? "true" : "false")
          << ",\"audio_enabled\":" << (engine_.has_audio() ? "true" : "false")
          << ",\"audio_host_weights_bytes\":" << engine_.audio_host_weights_bytes()
          << ",\"dflash_kv_quant\":\"" << (engine_.use_dflash_tq4_kv() ? "tq4" : "fp16") << "\""
@@ -8419,6 +8592,8 @@ class MuseScheduler {
   const kps::keel::TokenizerTable& tok_;
   const CliOptions& opts_;
   const kps::keel::solospec::SoloSpecLiteTreeHead* litetree_{nullptr};
+  bool biweave_tts_ready_{false};
+  bool biweave_hidden_to_talker_ready_{false};
   std::vector<SlotEntry> slots_;
   static constexpr size_t kStandbyDays = 4;  // more days than an idle page outlives
   uint64_t standby_changes_{0};
@@ -11626,6 +11801,38 @@ int main(int argc, char** argv) {
               << (engine.audio_host_weights_bytes() >> 20)
               << " MiB host weights, biweave_audio_ready=true)\n";
   }
+  kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client{};
+  if (!opts.biweave_tts_url.empty()) {
+    if (!tts_client.configure(
+            opts.biweave_tts_url, opts.biweave_tts_backend,
+            static_cast<uint32_t>(opts.biweave_tts_timeout_ms), err)) {
+      std::cerr << "[annul_muse] configure Biweave TTS sidecar failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Biweave Track-3 TTS sidecar configured (backend="
+              << kps::keel::biweave_tts::biweave_tts_backend_name(opts.biweave_tts_backend)
+              << " timeout_ms=" << opts.biweave_tts_timeout_ms
+              << " default_voice="
+              << (opts.biweave_tts_default_voice.empty()
+                      ? std::string(tts_client.profile().default_voice)
+                      : opts.biweave_tts_default_voice)
+              << " biweave_tts_ready=true biweave_voice_loop_ready="
+              << ((engine.has_biweave_audio() && tts_client.is_configured()) ? "true" : "false")
+              << ")\n";
+  }
+  kps::keel::biweave_tts::BiweaveHiddenToTalker hidden_to_talker{};
+  if (!opts.biweave_hidden_to_talker_path.empty()) {
+    if (!hidden_to_talker.load_safetensors(
+            opts.biweave_hidden_to_talker_path,
+            kps::keel::biweave_tts::BiweaveHiddenToTalkerConfig::ForMuse(), err)) {
+      std::cerr << "[annul_muse] load --biweave-hidden-to-talker failed: " << err << "\n";
+      return 1;
+    }
+    std::cerr << "[annul_muse] Biweave Phase-2 hidden_to_talker loaded ("
+              << hidden_to_talker.config().llm_hidden_size << "->"
+              << hidden_to_talker.config().talker_dim
+              << ", " << (hidden_to_talker.bytes() >> 20) << " MiB)\n";
+  }
   if (const auto sb = engine.standby_stats(); sb.idle_s > 0) {
     std::cerr << "[annul_muse] idle pages move to host memory after " << sb.idle_s << " s\n";
   } else if (opts.kv_standby_idle_s > 0) {
@@ -12129,7 +12336,8 @@ int main(int argc, char** argv) {
   if (opts.serve) return ANNUL_MUSE_INSTEAD_OF_SERVING(engine);
 #endif
   if (opts.serve) {
-    MuseScheduler sched(engine, tok, opts, litetree_ptr);
+    MuseScheduler sched(
+        engine, tok, opts, litetree_ptr, tts_client.is_configured(), hidden_to_talker.loaded());
     kps::serve::HttpEdgeConfig cfg{};
     cfg.host = opts.host;
     cfg.port = opts.port;
@@ -12143,6 +12351,10 @@ int main(int argc, char** argv) {
     edge.set_models_handler([&]() {
       return std::string("{\"object\":\"list\",\"data\":[{\"id\":\"") + json_escape(opts.alias) +
              "\",\"object\":\"model\",\"owned_by\":\"annul\"}]}";
+    });
+    edge.set_audio_speech_handler([&](kps::serve::HttpRequest&& http_req) -> kps::serve::HttpRouteResponse {
+      return handle_muse_audio_speech_request(
+          http_req.body_view(), tts_client, opts.biweave_tts_default_voice);
     });
 
     edge.set_chat_request_handler([&](kps::serve::HttpRequest&& http_req) -> kps::serve::ChatPathResult {
@@ -12176,6 +12388,15 @@ int main(int argc, char** argv) {
         res.is_error = true;
         res.body = "{\"error\":{\"message\":\"audio model not loaded on this server\"}}";
         return res;
+      }
+      if (int tts_gate_status = 200; true) {
+        std::string tts_gate_err;
+        if (!check_muse_chat_audio_gate(req, tts_client, tts_gate_status, tts_gate_err)) {
+          res.http_status = tts_gate_status;
+          res.is_error = true;
+          res.body = "{\"error\":{\"message\":\"" + json_escape(tts_gate_err) + "\"}}";
+          return res;
+        }
       }
 
       const int32_t today = muse_day_number(std::time(nullptr));
@@ -12257,12 +12478,10 @@ int main(int argc, char** argv) {
         reasoning_toks = static_cast<size_t>(std::max<int32_t>(0, rt_parser.reasoning_tokens()));
       }
 
-      res.http_status = 200;
-      res.body = format_muse_chat_completion_json(
-          comp_id, req_seq, opts.alias, parsed, finish_reason,
+      return format_muse_chat_completion_with_tts(
+          tts_client, job->req.audio_out, comp_id, req_seq, opts.alias, parsed, finish_reason,
           job->ptoks.size(), job->gen_ids.size(), job->cached_toks,
           reasoning_toks, job->req.exclude_reasoning);
-      return res;
     });
 
     g_active_edge.store(&edge, std::memory_order_release);

@@ -508,8 +508,12 @@ struct BiweaveSpeechRequest {
     std::string_view json_body,
     BiweaveSpeechRequest& out,
     std::string& err,
-    size_t max_input_bytes = 32768u) {
+    size_t max_input_bytes = 32768u,
+    std::string_view default_voice = {}) {
   out = BiweaveSpeechRequest{};
+  if (!default_voice.empty()) {
+    out.voice = std::string(default_voice);
+  }
   try {
     const auto obj = kps::keel::native_json_wire::object(json_body);
     auto read_opt_str = [&](const char* key, std::string& dst, bool& present) -> bool {
@@ -926,6 +930,12 @@ struct BiweaveHiddenToTalkerConfig {
   }
   [[nodiscard]] static BiweaveHiddenToTalkerConfig ForOss120b(int32_t talker_dim = 2048) noexcept {
     return BiweaveHiddenToTalkerConfig{2880, talker_dim};
+  }
+  [[nodiscard]] static BiweaveHiddenToTalkerConfig ForMistralNano(
+      int32_t text_hidden_size = 3072,
+      int32_t talker_dim = 2048) noexcept {
+    return BiweaveHiddenToTalkerConfig{
+        (text_hidden_size > 0) ? text_hidden_size : 3072, talker_dim};
   }
 };
 

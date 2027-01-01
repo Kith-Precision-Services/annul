@@ -12,11 +12,14 @@
 
 #pragma once
 
+#include "kps/keel/biweave_modality_bank.hpp"
+#include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/native_tool_grammar.hpp"
 #include "kps/keel/native_vellum_sampler.hpp"
 #include "kps/keel/slot_idle_ttl.hpp"
 #include "kps/keel/tokenizer.hpp"
+#include "kps/serve/biweave_house_cli.hpp"
 #include "kps/serve/cpu_draft_stack.hpp"
 #include "kps/serve/hearth_harmony.hpp"
 #include "kps/serve/http_edge.hpp"
@@ -630,6 +633,8 @@ struct HearthServerConfig {
   std::shared_ptr<VellumHopVerifier> hop_verifier;  // used when built with ANNUL_WIDE_SIGNED_SCOPE=1
   std::vector<kps::keel::HearthLoraSpec> lora_adapters{};
   std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
+  kps::keel::biweave::BiweaveHealthStatus biweave{};
+  const kps::keel::biweave_tts::BiweaveTtsSidecarClient* biweave_tts_client{nullptr};
 };
 
 class HearthServer {
@@ -731,6 +736,10 @@ class HearthServer {
     edge.set_models_handler([this]() { return models_json(); });
     edge.set_props_handler([this]() { return props_json(); });
     edge.set_lora_adapters_handler([this]() { return lora_adapters_json(); });
+    edge.set_audio_speech_handler([this](HttpRequest&& req) {
+      return handle_biweave_audio_speech_request(cfg_.biweave_tts_client, req.body_view());
+    });
+    edge.set_health_handler([this]() { return health_json(); });
     edge.set_interweave_handler([this]() { return health_json(); });
     edge.set_model_utility_handler([this](HttpRequest&& req) {
       return handle_utility_request(std::move(req));
@@ -754,6 +763,27 @@ class HearthServer {
     auto parsed = parse_hearth_chat_request(http_req.body_view());
     if (!parsed.ok) {
       return error_result(400, parsed.error, "invalid_request_error");
+    }
+    BiweaveChatAudioOutputSpec audio_out_spec{};
+    {
+      std::string audio_err;
+      if (!parse_biweave_chat_audio_output_from_body(
+              http_req.body_view(), audio_out_spec, audio_err)) {
+        return error_result(400, audio_err, "invalid_request_error");
+      }
+      if (audio_out_spec.want_audio && parsed.stream) {
+        return error_result(
+            400,
+            "modalities includes \"audio\" is not supported with stream=true; use stream=false or POST /v1/audio/speech",
+            "invalid_request_error");
+      }
+      if (audio_out_spec.want_audio &&
+          (cfg_.biweave_tts_client == nullptr || !cfg_.biweave_tts_client->is_configured())) {
+        return error_result(
+            503,
+            "modalities includes \"audio\" but Biweave TTS sidecar is not configured (--biweave-tts-url)",
+            "service_unavailable");
+      }
     }
     if (!owner.empty()) parsed.scope_key = owner;
     parsed.cache_ttl_s = kps::keel::named_or_default_s(parsed.cache_ttl_s, cfg_.slot_idle_default_s);
@@ -850,7 +880,18 @@ class HearthServer {
     if (!task->ok) {
       return error_result(task->http_status, task->error_message, "server_error");
     }
-    return ChatPathResult{200, format_completion_json(*task), false, nullptr, {}};
+    std::string audio_json_field;
+    if (audio_out_spec.want_audio) {
+      int audio_status = 200;
+      std::string audio_err;
+      if (!synthesize_biweave_chat_audio_json_field(
+              cfg_.biweave_tts_client, audio_out_spec, task->content,
+              "audio_" + task->completion_id, audio_json_field, audio_status, audio_err)) {
+        return error_result(audio_status, audio_err, "server_error");
+      }
+    }
+    return ChatPathResult{
+        200, format_completion_json(*task, audio_json_field), false, nullptr, {}};
   }
 
   // Convenience overload for direct in-process testing without constructing HttpRequest.
@@ -899,6 +940,9 @@ class HearthServer {
     out.reserve(768);
     out += "{\"status\":\"ok\",\"model\":";
     out += hearth_json::quote(cfg_.model_alias);
+    out += ",\"note\":";
+    out += hearth_json::quote("hearth:" + cfg_.model_alias + ":" +
+                              hearth_speculative_mode_name(cfg_.speculative_mode));
     out += ",\"serve_id\":";
     out += hearth_json::quote(cfg_.serve_id);
     out += ",\"serve_generation\":" + std::to_string(cfg_.serve_generation);
@@ -936,6 +980,7 @@ class HearthServer {
     out += ",\"draft_accepted\":" + std::to_string(ds.accepted);
     out += ",\"draft_accept_rate\":";
     out += rate_buf;
+    kps::keel::biweave::append_biweave_health_json_fields(out, cfg_.biweave);
     out += "}";
     return out;
   }
@@ -952,7 +997,13 @@ class HearthServer {
     out += hearth_json::quote(cfg_.model_path.empty() ? cfg_.model_alias : cfg_.model_path);
     out += ",\"default_generation_settings\":{\"n_ctx\":" + std::to_string(cfg_.max_ctx_per_slot);
     out += ",\"params\":{\"n_predict\":-1,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":0}}";
-    out += ",\"modalities\":{\"vision\":false,\"video\":false,\"audio\":false}";
+    out += ",\"modalities\":{\"vision\":";
+    out += cfg_.biweave.vision_ready ? "true" : "false";
+    out += ",\"video\":";
+    out += cfg_.biweave.vision_ready ? "true" : "false";
+    out += ",\"audio\":";
+    out += cfg_.biweave.audio_ready ? "true" : "false";
+    out += "}";
     out += ",\"lora_adapters_count\":" + std::to_string(cfg_.lora_adapters.size());
     out += ",\"dynamic_loras_count\":" + std::to_string(cfg_.dynamic_loras.size());
     out += ",\"tool_grammar_enabled\":";
@@ -1384,7 +1435,9 @@ class HearthServer {
     return out;
   }
 
-  static std::string format_completion_json(const LaneTask& task) {
+  static std::string format_completion_json(
+      const LaneTask& task,
+      std::string_view audio_json_field = {}) {
     const double accept_rate =
         task.draft_proposed > 0
             ? static_cast<double>(task.draft_accepted) / static_cast<double>(task.draft_proposed)
@@ -1426,6 +1479,9 @@ class HearthServer {
         out += "}}";
       }
       out += "]";
+    }
+    if (!audio_json_field.empty()) {
+      out += audio_json_field;
     }
     out += "},\"finish_reason\":";
     out += hearth_json::quote(task.finish_reason);

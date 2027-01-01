@@ -5,8 +5,10 @@
 // Zero llama.cpp, zero ggml, zero Vulkan, zero ROCm/HIP host linkage.
 
 #include "kps/keel/annul_commit.hpp"
+#include "kps/keel/biweave_tts_sidecar.hpp"
 #include "kps/keel/hearth_aql_backend.hpp"
 #include "kps/keel/tokenizer.hpp"
+#include "kps/serve/biweave_house_cli.hpp"
 #include "kps/serve/hearth_server.hpp"
 #include "kps/serve/http_edge.hpp"
 
@@ -71,6 +73,7 @@ struct CliOptions {
   std::vector<kps::keel::HearthDynamicLoraSpec> dynamic_loras{};
   std::string loop_sidecar_path;
   int32_t loop_passes{0};
+  kps::serve::BiweaveHouseCliOptions biweave{};
   bool show_help{false};
 };
 
@@ -106,7 +109,9 @@ void print_usage(const char* argv0) {
       << "  --prefill-chunk <N>            Max prefill chunk rows per frame (default: 2048)\n"
       << "  --no-aql-rings                 Disable Catalyst AQL replay rings\n"
       << "  --no-tool-grammar              Disable grammar-enforced tool calling (lab probe; default: on)\n"
-      << "  --device <ordinal>             GPU device ordinal (default: 0)\n"
+      << "  --device <ordinal>             GPU device ordinal (default: 0)\n";
+  kps::serve::print_biweave_cli_usage(std::cerr, "Hearth H=2880", /*include_vision_max_tokens=*/true);
+  std::cerr
       << "  --version                      Say which commit this is, and stop\n"
       << "  -h, --help                     Show this message\n";
 }
@@ -348,12 +353,15 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.device_ordinal = static_cast<int32_t>(n);
+    } else if (kps::serve::try_parse_biweave_cli_arg(
+                   argc, argv, i, opts.biweave, /*handle_vision_max_tokens=*/true, err)) {
+      if (!err.empty()) return false;
     } else {
       err = "unknown argument: " + std::string(arg);
       return false;
     }
   }
-  return true;
+  return kps::serve::validate_biweave_cli_options(opts.biweave, err);
 }
 
 }  // namespace
@@ -382,8 +390,8 @@ int main(int argc, char** argv) {
                "Catalyst-AQL Hearth engine is unavailable in this build.\n";
   return 1;
 #else
-  std::unique_ptr<kps::keel::HearthAqlBackend> backend =
-      std::make_unique<kps::keel::HearthAqlEngine>();
+  auto engine = std::make_unique<kps::keel::HearthAqlEngine>();
+  kps::keel::HearthAqlBackend* backend = engine.get();
 
   kps::keel::HearthInitOptions init_opts;
   init_opts.device_ordinal = opts.device_ordinal;
@@ -411,6 +419,38 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // Opt-in Biweave Modality Bank (Qwen4 ViT + Qwen3-ASR AuT + AST AudioSet + Track-3 TTS hook).
+  if (opts.biweave.has_vision_paths()) {
+    if (!engine->load_biweave_vision_model(
+            opts.biweave.vision_trunk_path, opts.biweave.vision_proj_path,
+            opts.biweave.vision_max_tokens, err)) {
+      std::cerr << "annul_hearth_serve: load_biweave_vision_model failed: " << err << "\n";
+      backend->shutdown();
+      return 1;
+    }
+  }
+  if (opts.biweave.has_audio_paths()) {
+    if (!engine->load_biweave_audio_model(
+            opts.biweave.audio_trunk_path, opts.biweave.audio_proj_path, err)) {
+      std::cerr << "annul_hearth_serve: load_biweave_audio_model failed: " << err << "\n";
+      backend->shutdown();
+      return 1;
+    }
+  }
+  if (opts.biweave.has_ast_path()) {
+    if (!engine->load_ast_audio_tagger(opts.biweave.ast_model_dir, err)) {
+      std::cerr << "annul_hearth_serve: load_ast_audio_tagger failed: " << err << "\n";
+      backend->shutdown();
+      return 1;
+    }
+  }
+  kps::keel::biweave_tts::BiweaveTtsSidecarClient tts_client;
+  if (!kps::serve::configure_biweave_tts_client(opts.biweave, tts_client, err)) {
+    std::cerr << "annul_hearth_serve: Track-3 TTS sidecar config failed: " << err << "\n";
+    backend->shutdown();
+    return 1;
+  }
+
   const auto tokenizer = kps::keel::load_tokenizer_from_gguf(opts.model_path);
   if (!tokenizer.loaded || !tokenizer.encode_ready) {
     std::cerr << "annul_hearth_serve: tokenizer load failed: " << tokenizer.note << "\n";
@@ -433,6 +473,9 @@ int main(int argc, char** argv) {
   srv_cfg.enable_tool_grammar = opts.enable_tool_grammar;
   srv_cfg.lora_adapters = opts.lora_adapters;
   srv_cfg.dynamic_loras = opts.dynamic_loras;
+  srv_cfg.biweave = kps::serve::make_biweave_health_status(
+      engine->modality_bank(), tts_client.is_configured(), opts.biweave.tts_backend);
+  srv_cfg.biweave_tts_client = tts_client.is_configured() ? &tts_client : nullptr;
 
   kps::serve::HearthServer server(*backend, tokenizer, srv_cfg);
   if (!server.start(err)) {
@@ -479,6 +522,10 @@ int main(int argc, char** argv) {
             << " draft_max=" << opts.draft_max
             << " loras=" << opts.lora_adapters.size()
             << " dynamic_loras=" << opts.dynamic_loras.size()
+            << " biweave_vision_ready=" << (srv_cfg.biweave.vision_ready ? 1 : 0)
+            << " biweave_audio_ready=" << (srv_cfg.biweave.audio_ready ? 1 : 0)
+            << " ast_ready=" << (srv_cfg.biweave.ast_audio_tagger_ready ? 1 : 0)
+            << " biweave_tts_ready=" << (srv_cfg.biweave.tts_ready ? 1 : 0)
             << "\n";
 
   edge.serve_forever();
