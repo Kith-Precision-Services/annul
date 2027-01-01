@@ -1211,6 +1211,36 @@ void test_decide_advise_systemone_decisions(TestServerFixture& fx) {
     assert(j.get("usage")->get_i64("media_tokens") > 0);
   }
 
+  // 5. Non-alphabetical option-order parity between /v1/systemone and /v1/decisions (kithline0 #73030)
+  {
+    const auto r_s1 = http_post(
+        fx.port, "/v1/systemone",
+        R"({"state":"Invoice paid twice","questions":{"route":{"type":"choice","instructions":"Pick queue",
+            "criteria":{"zebra":"Billing refund","alpha":"Account login","middle":"Shipping delay"}}}})");
+    const auto r_dec = http_post(
+        fx.port, "/v1/decisions",
+        R"({"input":"Invoice paid twice","questions":[{"name":"route","type":"choice","instructions":"Pick queue",
+            "choices":[{"value":"zebra","description":"Billing refund"},
+                       {"value":"alpha","description":"Account login"},
+                       {"value":"middle","description":"Shipping delay"}]}]})");
+    assert(r_s1.status == 200 && r_dec.status == 200);
+    JsonValue js1, jdec;
+    assert(parse_json(r_s1.body, js1, err) && parse_json(r_dec.body, jdec, err));
+    const auto* a_s1 = js1.get("answers")->get("route");
+    const auto* a_dec = &((*jdec.get("answers")->as_array())[0]);
+    assert(a_s1->get_str("choice") == a_dec->get_str("choice"));
+    const auto* p_s1 = a_s1->get("probabilities");
+    const auto* p_dec = a_dec->get("probabilities")->as_array();
+    assert(p_s1 && p_dec && p_dec->size() == 3u);
+    assert(p_s1->ordered_keys() == (std::vector<std::string>{"zebra", "alpha", "middle"}));
+    for (size_t i = 0; i < 3u; ++i) {
+      const std::string k = std::string((*p_dec)[i].get_str("value").value_or(""));
+      const double pd = (*p_dec)[i].get_f64("probability").value_or(-1.0);
+      const double ps = p_s1->get_f64(k).value_or(-2.0);
+      assert(std::fabs(pd - ps) < 1e-6);
+    }
+  }
+
   std::printf("[PASS] test_decide_advise_systemone_decisions\n");
   std::fflush(stdout);
 }

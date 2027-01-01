@@ -320,9 +320,9 @@ cmake --build build-dory2-metal --target annul_dory2_serve -j
   --tokenizer /path/to/tokenizer.json \
   --elastic-kv --kv-quant tq8 --self-spec \
   --loops 4 --ctx 131072 --max-request-tokens 32768 --slots 8 \
-  --biweave-vision-trunk /path/to/Biweave-Lean/q8_0/qwen4_vit_q8_0.gguf \
-  --biweave-vision-proj /path/to/Biweave-Lean/projectors/tetractys-v4/tetractys_v4_biweave_vision_proj_v2_stageA_final.safetensors \
-  --biweave-audio-trunk /path/to/Biweave-Lean/q8_0/qwen3_aut_q8_0.gguf \
+  --biweave-vision-trunk /path/to/Biweave-Lean/biweave_qwen4_vision_trunk_q8_0.gguf \
+  --biweave-vision-proj /path/to/Biweave-Lean/projectors/tetractys-v4/tetractys_v4_biweave_vision_proj_v2_k4_stageB_step1600_2.1542.safetensors \
+  --biweave-audio-trunk /path/to/Biweave-Lean/biweave_qwen3_audio_trunk_q8_0.gguf \
   --biweave-audio-proj /path/to/Biweave-Lean/projectors/tetractys-v4/biweave_dory2_audio_proj_600h.safetensors \
   --serve --host 127.0.0.1 --port 8190
 ```

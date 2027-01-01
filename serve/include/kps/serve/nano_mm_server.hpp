@@ -975,14 +975,27 @@ class NanoMmServer {
     if (state.empty()) {
       return error_result(400, "'state' (or 'input') must be a non-empty string", "invalid_request_error");
     }
-    const auto* qobj = root.get("questions") ? root.get("questions")->as_object() : nullptr;
+    const auto* qval = root.get("questions");
+    const auto* qobj = qval ? qval->as_object() : nullptr;
     if (!qobj || qobj->empty()) {
       return error_result(400, "'questions' must be a non-empty JSON object", "invalid_request_error");
     }
-    // Build the translated decide request, preserving request order of questions.
+    auto ordered_keys_of = [](const kps::keel::gemma4::JsonValue& jv) {
+      std::vector<std::string> ks = jv.ordered_keys();
+      if (ks.empty() && jv.as_object()) {
+        for (const auto& [k, _] : *jv.as_object()) ks.push_back(k);
+        std::sort(ks.begin(), ks.end());
+      }
+      return ks;
+    };
+    const auto q_order = ordered_keys_of(*qval);
+    // Build the translated decide request, preserving exact sender order of questions and criteria.
     std::string body = "{\"state\":" + json_quote(state) + ",\"questions\":{";
     bool first_q = true;
-    for (const auto& [qid, qv] : *qobj) {
+    for (const auto& qid : q_order) {
+      const auto qit = qobj->find(qid);
+      if (qit == qobj->end()) continue;
+      const auto& qv = qit->second;
       if (!qv.as_object()) {
         return error_result(400, "question '" + qid + "' must be a JSON object", "invalid_request_error");
       }
@@ -1017,7 +1030,10 @@ class NanoMmServer {
             crit_json = "{";
             bool first_c = true;
             std::vector<std::pair<std::string, std::string>> crit_examples;
-            for (const auto& [k, v] : *co) {
+            for (const auto& k : ordered_keys_of(*crit)) {
+              const auto cit = co->find(k);
+              if (cit == co->end()) continue;
+              const auto& v = cit->second;
               std::string desc, ex;
               if (!sys1_crit_desc(v, desc, ex)) {
                 return error_result(400, "question '" + qid + "' has malformed criteria for '" + k + "'",
@@ -1076,10 +1092,12 @@ class NanoMmServer {
         if (crit && crit->as_object()) {
           crit_json = "{";
           bool first_c = true;
-          for (const auto& [k, v] : *crit->as_object()) {
+          for (const auto& k : ordered_keys_of(*crit)) {
+            const auto cit = crit->as_object()->find(k);
+            if (cit == crit->as_object()->end()) continue;
             if (!first_c) crit_json.push_back(',');
             first_c = false;
-            crit_json += json_quote(k) + ":" + json_quote(json_value_to_str(v));
+            crit_json += json_quote(k) + ":" + json_quote(json_value_to_str(cit->second));
           }
           crit_json.push_back('}');
         }
@@ -1106,7 +1124,10 @@ class NanoMmServer {
     if (!answers) return error_result(500, "decide pipeline returned no answers", "engine_error");
     std::string out = "{\"model\":" + json_quote(cfg_.model_alias) + ",\"answers\":{";
     bool first_a = true;
-    for (const auto& [qid, qv] : *qobj) {
+    for (const auto& qid : q_order) {
+      const auto qit = qobj->find(qid);
+      if (qit == qobj->end()) continue;
+      const auto& qv = qit->second;
       const auto it = answers->find(qid);
       if (it == answers->end()) {
         return error_result(500, "decide pipeline returned no answer for '" + qid + "'", "engine_error");
@@ -1125,14 +1146,18 @@ class NanoMmServer {
                ",\"probabilities\":{\"yes\":" + json_double(pyes) + ",\"no\":" + json_double(pno) +
                "},\"confidence\":" + json_double(std::max(pyes, pno)) + "}";
       } else if (qtype == "score") {
-        const auto* probs = src.get("probabilities") ? src.get("probabilities")->as_object() : nullptr;
+        const auto* probs_jv = src.get("probabilities");
+        const auto* probs = probs_jv ? probs_jv->as_object() : nullptr;
         const auto* legend = src.get("legend") ? src.get("legend")->as_object() : nullptr;
         std::string best_level;
         double best_p = -1.0;
         std::string prob_json = "{";
         bool first_p = true;
         if (probs) {
-          for (const auto& [idx, pv] : *probs) {
+          for (const auto& idx : ordered_keys_of(*probs_jv)) {
+            const auto pit = probs->find(idx);
+            if (pit == probs->end()) continue;
+            const auto& pv = pit->second;
             const double p = pv.as_number() ?  *pv.as_number() : 0.0;
             const std::string lvl =
                 (legend && legend->count(idx)) ? json_value_to_str(legend->at(idx)) : idx;
@@ -1148,11 +1173,15 @@ class NanoMmServer {
                ",\"probabilities\":" + prob_json +
                ",\"confidence\":" + json_double(std::max(0.0, best_p)) + "}";
       } else {
-        const auto* probs = src.get("probabilities") ? src.get("probabilities")->as_object() : nullptr;
+        const auto* probs_jv = src.get("probabilities");
+        const auto* probs = probs_jv ? probs_jv->as_object() : nullptr;
         std::string prob_json = "{";
         bool first_p = true;
         if (probs) {
-          for (const auto& [k, pv] : *probs) {
+          for (const auto& k : ordered_keys_of(*probs_jv)) {
+            const auto pit = probs->find(k);
+            if (pit == probs->end()) continue;
+            const auto& pv = pit->second;
             if (!first_p) prob_json.push_back(',');
             first_p = false;
             prob_json += json_quote(k) + ":" + json_double(pv.as_number() ?  *pv.as_number() : 0.0);
