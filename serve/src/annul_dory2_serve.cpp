@@ -707,6 +707,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.srv.grounded_visual_facts = true;
     } else if (a == "--auto-roi-crop") {
       opts.srv.auto_roi_crop = true;
+    } else if (a == "--grounded-audio-facts") {
+      opts.srv.grounded_audio_facts = true;
     } else if (a == "--biweave-tts-url") {
       opts.srv.biweave_tts_url = std::string(need());
     } else if (a == "--biweave-tts-backend") {

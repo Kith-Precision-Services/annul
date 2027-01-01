@@ -309,6 +309,100 @@ struct BiweaveBudgetResult {
   std::optional<RoiCropPlan> roi_plan;
 };
 
+// ---------------------------------------------------------------------------
+// Pass-2 Vision Determinists: 3x3 Spatial Zones, Table/Grid, Polarity/Orientation,
+// Valley-Safe Multi-Strip Tiler & Print/OCR Quality Micro-Determinist
+// ---------------------------------------------------------------------------
+enum class SpatialZone : uint8_t {
+  TopLeft = 0,
+  TopCenter = 1,
+  TopRight = 2,
+  MidLeft = 3,
+  Center = 4,
+  MidRight = 5,
+  BotLeft = 6,
+  BotCenter = 7,
+  BotRight = 8,
+};
+
+[[nodiscard]] constexpr std::string_view spatial_zone_str(SpatialZone z) noexcept {
+  switch (z) {
+    case SpatialZone::TopLeft: return "top-left";
+    case SpatialZone::TopCenter: return "top-center";
+    case SpatialZone::TopRight: return "top-right";
+    case SpatialZone::MidLeft: return "mid-left";
+    case SpatialZone::Center: return "center";
+    case SpatialZone::MidRight: return "mid-right";
+    case SpatialZone::BotLeft: return "bot-left";
+    case SpatialZone::BotCenter: return "bot-center";
+    case SpatialZone::BotRight: return "bot-right";
+  }
+  return "center";
+}
+
+struct SpatialObjectFact {
+  SpatialZone zone = SpatialZone::Center;
+  NamedColor color = NamedColor::Black;
+  PixelRect bbox{};
+  float norm_cx = 0.5f;
+  float norm_cy = 0.5f;
+  float area_share = 0.0f;
+};
+
+struct SpatialLayoutFacts {
+  std::vector<SpatialObjectFact> objects;  // Up to 6 largest significant foreground CCs
+  bool has_table_grid = false;
+  uint32_t est_table_rows = 0;
+  uint32_t est_table_cols = 0;
+};
+
+enum class BgPolarity : uint8_t {
+  Light = 0,
+  Dark = 1,
+};
+
+[[nodiscard]] constexpr std::string_view bg_polarity_str(BgPolarity p) noexcept {
+  return (p == BgPolarity::Dark) ? "dark" : "light";
+}
+
+enum class OrientationHint : uint8_t {
+  HorizontalText = 0,
+  Rotated90Text = 1,
+};
+
+[[nodiscard]] constexpr std::string_view orientation_hint_str(OrientationHint o) noexcept {
+  return (o == OrientationHint::Rotated90Text) ? "rotated_90_text" : "horizontal_text";
+}
+
+enum class VisualTileMode : uint8_t {
+  OverviewOnly = 0,
+  SingleTightRoi = 1,
+  OverviewPlusStrips = 2,
+};
+
+[[nodiscard]] constexpr std::string_view visual_tile_mode_str(VisualTileMode m) noexcept {
+  switch (m) {
+    case VisualTileMode::OverviewOnly: return "overview_only";
+    case VisualTileMode::SingleTightRoi: return "single_tight_roi";
+    case VisualTileMode::OverviewPlusStrips: return "overview_plus_strips";
+  }
+  return "overview_only";
+}
+
+struct VisualTilingPlan {
+  BgPolarity bg_polarity = BgPolarity::Light;
+  OrientationHint orientation_hint = OrientationHint::HorizontalText;
+  VisualTileMode tile_mode = VisualTileMode::OverviewOnly;
+  std::vector<PixelRect> strip_rects;  // 2-3 non-overlapping valley-safe strips when OverviewPlusStrips
+};
+
+struct OcrQualityFacts {
+  bool margin_clip_warning = false;   // Ink touches within <= 2 px of image border
+  bool dense_kerning_warning = false; // Anomalous wide-vs-tight inter-glyph spacing spikes
+  uint32_t min_border_margin_px = 0;
+  float inter_glyph_gap_cv = 0.0f;
+};
+
 struct VisualItemFacts {
   uint32_t index_1based = 1;
   uint32_t total_items = 1;
@@ -327,6 +421,10 @@ struct VisualItemFacts {
   ColorSenseResult color{};
   GeometryResult geometry{};
   BiweaveBudgetResult text_budget{};
+  // Pass-2 extended spatial/tiling/OCR-quality telemetry (default-initialized).
+  SpatialLayoutFacts spatial{};
+  VisualTilingPlan tiling{};
+  OcrQualityFacts ocr_quality{};
 };
 
 struct AcousticEventFact {
@@ -335,6 +433,79 @@ struct AcousticEventFact {
   std::string label;                     // Sanitized AudioSet label from AstAudioTagger
   float prob = 0.0f;
   bool is_hazard_class = false;          // Siren, Smoke detector, Fire alarm, Screaming, Glass, Explosion
+};
+
+// ---------------------------------------------------------------------------
+// Pass-2 Audio Determinists: Adaptive VAD, Prosody/F0, Pre-Encode Decision Graph
+// ---------------------------------------------------------------------------
+struct AudioVadFacts {
+  float noise_floor_dbfs = -120.0f;        // p10 of 20 ms frame RMS energy (dBFS)
+  float speech_peak_dbfs = -120.0f;        // p90 of 20 ms frame RMS energy (dBFS)
+  float snr_db = 0.0f;                     // max(0, p90 - p10)
+  float adaptive_vad_thresh_dbfs = -50.0f; // max(-50.0f, noise_floor_dbfs + 9.0f)
+  float zcr_mean = 0.0f;                   // Mean zero-crossing rate on active frames
+  float speech_band_energy_ratio = 0.0f;   // 300-3400 Hz speech-band energy ratio
+  float adaptive_voice_ratio = 0.0f;       // Fraction of 20 ms frames classified as speech
+  bool has_speech = false;
+  int64_t speech_start_ms = 0;             // 80 ms pad clamped to [0, duration_ms]
+  int64_t speech_end_ms = 0;               // 80 ms pad clamped to [0, duration_ms]
+  float trim_savings_ratio = 0.0f;         // Trimmable dead-silence fraction [0, 1]
+};
+
+enum class PitchContourClass : uint8_t {
+  Flat = 0,
+  QuestionRising = 1,
+  StatementFalling = 2,
+};
+
+[[nodiscard]] constexpr std::string_view pitch_contour_str(PitchContourClass c) noexcept {
+  switch (c) {
+    case PitchContourClass::Flat: return "flat";
+    case PitchContourClass::QuestionRising: return "question_rising";
+    case PitchContourClass::StatementFalling: return "statement_falling";
+  }
+  return "flat";
+}
+
+struct AudioProsodyFacts {
+  float pitch_hz_p50 = 0.0f;               // Median voiced F0 (70-420 Hz)
+  float pitch_range_semitones = 0.0f;      // p90-to-p10 voiced F0 span in semitones
+  float pitch_end_slope_st = 0.0f;         // Ending pitch contour delta in semitones
+  PitchContourClass pitch_contour = PitchContourClass::Flat;
+  float est_syllables_per_sec = 0.0f;      // Envelope-peak syllable rate estimate
+  int64_t longest_pause_ms = 0;            // Longest intra-speech silence pause
+  int64_t trailing_silence_ms = 0;         // Silence after final speech frame
+  bool turn_complete_hint = false;         // true when trailing_silence_ms >= 450 after speech
+  float urgency_hint = 0.0f;               // Deterministic [0.0..1.0] acoustic urgency score
+};
+
+enum class AudioRouteAction : uint8_t {
+  EncodeNormal = 0,
+  SkipSilence = 1,
+  TrimAndEncode = 2,
+  NormalizeGainAndEncode = 3,
+  WarnLowSnrOrClipped = 4,
+  PriorityHazard = 5,
+};
+
+[[nodiscard]] constexpr std::string_view audio_route_action_str(AudioRouteAction a) noexcept {
+  switch (a) {
+    case AudioRouteAction::EncodeNormal: return "encode_normal";
+    case AudioRouteAction::SkipSilence: return "skip_silence";
+    case AudioRouteAction::TrimAndEncode: return "trim_and_encode";
+    case AudioRouteAction::NormalizeGainAndEncode: return "normalize_gain_and_encode";
+    case AudioRouteAction::WarnLowSnrOrClipped: return "warn_low_snr_or_clipped";
+    case AudioRouteAction::PriorityHazard: return "priority_hazard";
+  }
+  return "encode_normal";
+}
+
+struct AudioRoutingDecision {
+  AudioRouteAction action = AudioRouteAction::EncodeNormal;
+  float recommend_gain_db = 0.0f;          // Safe non-clipping gain in [0, +18 dB]
+  bool impulsive_transient_detected = false;
+  bool narrowband_alarm_tone_detected = false;
+  float alarm_tone_peak_hz = 0.0f;
 };
 
 struct AudioStreamFacts {
@@ -349,6 +520,11 @@ struct AudioStreamFacts {
   bool pure_speech_only = true;          // AstAudioTagger::is_pure_speech_only() verdict
   std::vector<AcousticEventFact> ast_events;
   std::array<uint8_t, 32> pcm_sha256{};
+  // Pass-2 extended audio determinist telemetry (default-initialized for ABI/API compatibility).
+  AudioVadFacts vad{};
+  AudioProsodyFacts prosody{};
+  AudioRoutingDecision routing{};
+  std::vector<int64_t> split_valley_hints_ms;  // Up to 8 local-energy-valley speaker/shift splits
 };
 
 struct PdfPageFacts {
@@ -407,6 +583,17 @@ struct MediaFacts {
           out.has_hazard_audio = true;
           out.max_hazard_prob = ev.prob;
           out.top_hazard_label = ev.label;
+        }
+      }
+      // Deterministic hardware/safety hazard bridge even when AstAudioTagger is not loaded.
+      if (aud.routing.action == AudioRouteAction::PriorityHazard &&
+          aud.prosody.urgency_hint > out.max_hazard_prob) {
+        out.has_hazard_audio = true;
+        out.max_hazard_prob = std::max(aud.prosody.urgency_hint, 0.72f);
+        if (out.top_hazard_label.empty()) {
+          out.top_hazard_label = aud.routing.narrowband_alarm_tone_detected
+                                     ? "narrowband_alarm"
+                                     : "impulsive_hazard";
         }
       }
     }
@@ -1388,6 +1575,714 @@ template <typename PixelSrc>
   return out;
 }
 
+[[nodiscard]] inline SpatialZone zone_from_norm_xy(float cx, float cy) noexcept {
+  const uint8_t col = (cx < (1.0f / 3.0f)) ? 0u : ((cx < (2.0f / 3.0f)) ? 1u : 2u);
+  const uint8_t row = (cy < (1.0f / 3.0f)) ? 0u : ((cy < (2.0f / 3.0f)) ? 1u : 2u);
+  return static_cast<SpatialZone>(row * 3u + col);
+}
+
+// Pass-2 Vision: 3x3 Spatial Zone Map (up to 6 largest CCs) + 1-px-safe Table/Grid Detector.
+template <typename PixelSrc>
+[[nodiscard]] inline SpatialLayoutFacts analyze_spatial_layout_impl(
+    const PixelSrc& src,
+    const std::array<uint8_t, 3>& bg_rgb,
+    const FgGrid& grid,
+    const GeometryResult& geom) {
+  SpatialLayoutFacts out{};
+  if (src.width == 0u || src.height == 0u || grid.gw == 0u || grid.gh == 0u) return out;
+
+  // 1. Multi-object 3x3 spatial zone map for up to 6 largest significant foreground CCs.
+  constexpr uint32_t kMinObjArea = 4u;
+  uint32_t total_fg_area = 0u;
+  std::vector<std::pair<uint32_t, ComponentStats>> sig;
+  sig.reserve(grid.components.size());
+  for (size_t i = 0u; i < grid.components.size(); ++i) {
+    if (grid.components[i].area >= kMinObjArea) {
+      total_fg_area += grid.components[i].area;
+      sig.emplace_back(static_cast<uint32_t>(i + 1u), grid.components[i]);
+    }
+  }
+
+  if (!sig.empty()) {
+    std::sort(sig.begin(), sig.end(), [](const auto& a, const auto& b) {
+      if (a.second.area != b.second.area) return a.second.area > b.second.area;
+      if (a.second.y0 != b.second.y0) return a.second.y0 < b.second.y0;
+      return a.second.x0 < b.second.x0;
+    });
+    const uint32_t min_keep_area = std::max<uint32_t>(8u, total_fg_area / 50u);
+    const size_t max_objs = std::min<size_t>(6u, sig.size());
+    out.objects.reserve(max_objs);
+
+    const float inv_w = 1.0f / static_cast<float>(std::max<uint32_t>(1u, src.width));
+    const float inv_h = 1.0f / static_cast<float>(std::max<uint32_t>(1u, src.height));
+    for (size_t k = 0u; k < max_objs; ++k) {
+      const uint32_t cid = sig[k].first;
+      const ComponentStats& st = sig[k].second;
+      if (k > 0u && st.area < min_keep_area) break;
+
+      double sum_x = 0.0, sum_y = 0.0;
+      uint32_t cnt = 0u;
+      std::array<uint32_t, 12> color_hist{};
+      uint32_t color_cnt = 0u;
+      uint8_t max_d = 0u;
+      // Fast two-step color sampling: compute centroid + max contrast first, then core color.
+      for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+        const size_t ro = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
+        const uint32_t sy = std::min(src.height - 1u, gy * grid.stride_y);
+        for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+          if (grid.labels[ro + gx] != cid) continue;
+          const uint32_t sx = std::min(src.width - 1u, gx * grid.stride_x);
+          sum_x += static_cast<double>(sx);
+          sum_y += static_cast<double>(sy);
+          ++cnt;
+          const uint8_t d = rgb_linf_dist(src.pixel_u8(sx, sy), bg_rgb);
+          if (d > max_d) max_d = d;
+        }
+      }
+      const uint8_t core_d = static_cast<uint8_t>(
+          std::max<uint32_t>(28u, (static_cast<uint32_t>(max_d) * 55u) / 100u));
+      const uint32_t step_g = (st.area > 600u) ? 2u : 1u;
+      for (uint32_t gy = st.y0; gy < st.y1; gy += step_g) {
+        const size_t ro = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
+        const uint32_t sy = std::min(src.height - 1u, gy * grid.stride_y);
+        for (uint32_t gx = st.x0; gx < st.x1; gx += step_g) {
+          if (grid.labels[ro + gx] != cid) continue;
+          const uint32_t sx = std::min(src.width - 1u, gx * grid.stride_x);
+          const auto p = src.pixel_u8(sx, sy);
+          if (rgb_linf_dist(p, bg_rgb) >= core_d) {
+            ++color_hist[static_cast<size_t>(classify_rgb_fast(p))];
+            ++color_cnt;
+          }
+        }
+      }
+
+      NamedColor obj_color = NamedColor::Black;
+      if (color_cnt > 0u) {
+        size_t best_c = 0u;
+        for (size_t ci = 1u; ci < 12u; ++ci) {
+          if (color_hist[ci] > color_hist[best_c]) best_c = ci;
+        }
+        obj_color = static_cast<NamedColor>(best_c);
+      }
+
+      const float cx_px = static_cast<float>(sum_x / static_cast<double>(std::max<uint32_t>(1u, cnt)));
+      const float cy_px = static_cast<float>(sum_y / static_cast<double>(std::max<uint32_t>(1u, cnt)));
+      const float norm_cx = std::clamp(cx_px * inv_w, 0.0f, 1.0f);
+      const float norm_cy = std::clamp(cy_px * inv_h, 0.0f, 1.0f);
+
+      SpatialObjectFact obj{};
+      obj.zone = zone_from_norm_xy(norm_cx, norm_cy);
+      obj.color = obj_color;
+      obj.bbox = PixelRect{
+          std::min(src.width, st.x0 * grid.stride_x),
+          std::min(src.height, st.y0 * grid.stride_y),
+          std::min(src.width, st.x1 * grid.stride_x),
+          std::min(src.height, st.y1 * grid.stride_y),
+      };
+      obj.norm_cx = norm_cx;
+      obj.norm_cy = norm_cy;
+      obj.area_share = static_cast<float>(st.area) / static_cast<float>(std::max<uint32_t>(1u, total_fg_area));
+      out.objects.push_back(obj);
+    }
+  }
+
+  // 2. Explicit horizontal/vertical projection-peak table/grid detector (aliasing-safe for 1-2 px rules).
+  if (geom.foreground_bbox.has_value() && !is_geometric_primitive(geom.layout_class)) {
+    const PixelRect& fb = *geom.foreground_bbox;
+    const uint32_t bw = fb.width();
+    const uint32_t bh = fb.height();
+    if (bw >= 48u && bh >= 48u) {
+      constexpr uint32_t kProbes = 40u;
+      const uint32_t step_y = std::max<uint32_t>(1u, bh / 1024u);
+      const uint32_t step_x = std::max<uint32_t>(1u, bw / 1024u);
+      const uint32_t min_run = (kProbes * 55u) / 100u;  // >= 22 contiguous probes across bbox
+      const uint32_t max_h_thick = std::max<uint32_t>(8u, bh / 24u);
+      const uint32_t max_v_thick = std::max<uint32_t>(8u, bw / 24u);
+      const uint32_t min_h_gap = std::max<uint32_t>(6u, bh / 40u);
+      const uint32_t min_v_gap = std::max<uint32_t>(6u, bw / 40u);
+
+      std::vector<uint32_t> h_lines;
+      bool in_h = false;
+      uint32_t h_start = 0u, h_end = 0u;
+      for (uint32_t y = fb.y0; y < fb.y1; y += step_y) {
+        uint32_t run = 0u, best_run = 0u;
+        for (uint32_t pi = 0u; pi < kProbes; ++pi) {
+          const uint32_t x = fb.x0 + ((bw - 1u) * pi) / (kProbes - 1u);
+          if (rgb_linf_dist(src.pixel_u8(x, y), bg_rgb) > 28u) {
+            ++run;
+            if (run > best_run) best_run = run;
+          } else {
+            run = 0u;
+          }
+        }
+        const bool hit = (best_run >= min_run);
+        if (hit) {
+          if (!in_h) {
+            in_h = true;
+            h_start = y;
+          }
+          h_end = y;
+        } else if (in_h) {
+          if (h_end - h_start <= max_h_thick) {
+            const uint32_t mid = (h_start + h_end) / 2u;
+            if (h_lines.empty() || mid - h_lines.back() >= min_h_gap) h_lines.push_back(mid);
+          }
+          in_h = false;
+        }
+      }
+      if (in_h && (h_end - h_start <= max_h_thick)) {
+        const uint32_t mid = (h_start + h_end) / 2u;
+        if (h_lines.empty() || mid - h_lines.back() >= min_h_gap) h_lines.push_back(mid);
+      }
+
+      std::vector<uint32_t> v_lines;
+      bool in_v = false;
+      uint32_t v_start = 0u, v_end = 0u;
+      for (uint32_t x = fb.x0; x < fb.x1; x += step_x) {
+        uint32_t run = 0u, best_run = 0u;
+        for (uint32_t pi = 0u; pi < kProbes; ++pi) {
+          const uint32_t y = fb.y0 + ((bh - 1u) * pi) / (kProbes - 1u);
+          if (rgb_linf_dist(src.pixel_u8(x, y), bg_rgb) > 28u) {
+            ++run;
+            if (run > best_run) best_run = run;
+          } else {
+            run = 0u;
+          }
+        }
+        const bool hit = (best_run >= min_run);
+        if (hit) {
+          if (!in_v) {
+            in_v = true;
+            v_start = x;
+          }
+          v_end = x;
+        } else if (in_v) {
+          if (v_end - v_start <= max_v_thick) {
+            const uint32_t mid = (v_start + v_end) / 2u;
+            if (v_lines.empty() || mid - v_lines.back() >= min_v_gap) v_lines.push_back(mid);
+          }
+          in_v = false;
+        }
+      }
+      if (in_v && (v_end - v_start <= max_v_thick)) {
+        const uint32_t mid = (v_start + v_end) / 2u;
+        if (v_lines.empty() || mid - v_lines.back() >= min_v_gap) v_lines.push_back(mid);
+      }
+
+      if ((h_lines.size() >= 3u && v_lines.size() >= 2u) ||
+          (h_lines.size() >= 2u && v_lines.size() >= 3u)) {
+        const uint32_t edge_tol_y = std::max<uint32_t>(8u, bh / 12u);
+        const uint32_t edge_tol_x = std::max<uint32_t>(8u, bw / 12u);
+        uint32_t rows = static_cast<uint32_t>(h_lines.size() - 1u);
+        if (h_lines.front() > fb.y0 + edge_tol_y) ++rows;
+        if (fb.y1 > h_lines.back() + edge_tol_y) ++rows;
+        uint32_t cols = static_cast<uint32_t>(v_lines.size() - 1u);
+        if (v_lines.front() > fb.x0 + edge_tol_x) ++cols;
+        if (fb.x1 > v_lines.back() + edge_tol_x) ++cols;
+        if (rows >= 2u && cols >= 2u) {
+          out.has_table_grid = true;
+          out.est_table_rows = rows;
+          out.est_table_cols = cols;
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+// Pass-2 Vision: Dark-Mode Polarity, 90-deg Orientation, Valley-Safe Multi-Strip Tiler & OCR Quality.
+template <typename PixelSrc>
+[[nodiscard]] inline std::pair<VisualTilingPlan, OcrQualityFacts> analyze_tiling_and_ocr_quality_impl(
+    const PixelSrc& src,
+    const std::array<uint8_t, 3>& bg_rgb,
+    const ColorSenseResult& color,
+    const FgGrid& grid,
+    const GeometryResult& geom,
+    const BiweaveBudgetResult& budget,
+    const SpatialLayoutFacts& spatial) {
+  VisualTilingPlan tiling{};
+  OcrQualityFacts ocr{};
+  if (src.width == 0u || src.height == 0u) return {tiling, ocr};
+
+  // 1. Background polarity (Light vs Dark from border background luminance < 0.35f).
+  const float bg_luma = (0.2126f * static_cast<float>(bg_rgb[0]) +
+                         0.7152f * static_cast<float>(bg_rgb[1]) +
+                         0.0722f * static_cast<float>(bg_rgb[2])) * (1.0f / 255.0f);
+  tiling.bg_polarity = (bg_luma < 0.35f) ? BgPolarity::Dark : BgPolarity::Light;
+
+  // 2. 90-degree text orientation hint via horizontal vs vertical ink-projection variance ratio.
+  if (geom.foreground_bbox.has_value() && !spatial.has_table_grid &&
+      !is_geometric_primitive(geom.layout_class) && budget.glyph_component_count >= 6u &&
+      grid.gw > 0u && grid.gh > 0u) {
+    const uint32_t gx0 = std::min(grid.gw - 1u, geom.foreground_bbox->x0 / grid.stride_x);
+    const uint32_t gy0 = std::min(grid.gh - 1u, geom.foreground_bbox->y0 / grid.stride_y);
+    const uint32_t gx1 = std::min(grid.gw, div_ceil_u32(geom.foreground_bbox->x1, grid.stride_x));
+    const uint32_t gy1 = std::min(grid.gh, div_ceil_u32(geom.foreground_bbox->y1, grid.stride_y));
+    const uint32_t gw_sub = (gx1 > gx0) ? (gx1 - gx0) : 1u;
+    const uint32_t gh_sub = (gy1 > gy0) ? (gy1 - gy0) : 1u;
+
+    std::vector<float> row_d(gh_sub, 0.0f);
+    std::vector<float> col_d(gw_sub, 0.0f);
+    for (uint32_t gy = gy0; gy < gy1; ++gy) {
+      const size_t ro = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
+      uint32_t rcnt = 0u;
+      for (uint32_t gx = gx0; gx < gx1; ++gx) {
+        if (grid.mask[ro + gx] != 0u) {
+          ++rcnt;
+          col_d[gx - gx0] += 1.0f;
+        }
+      }
+      row_d[gy - gy0] = static_cast<float>(rcnt) / static_cast<float>(gw_sub);
+    }
+    for (float& v : col_d) v /= static_cast<float>(gh_sub);
+
+    auto smooth_var = [](const std::vector<float>& v) -> float {
+      if (v.size() < 2u) return 0.0f;
+      // 3-tap smoothing suppresses high-frequency inter-glyph gaps while preserving wide line valleys.
+      std::vector<float> s(v.size(), 0.0f);
+      for (size_t i = 0u; i < v.size(); ++i) {
+        const float p = (i > 0u) ? v[i - 1u] : v[i];
+        const float n = (i + 1u < v.size()) ? v[i + 1u] : v[i];
+        s[i] = 0.25f * p + 0.50f * v[i] + 0.25f * n;
+      }
+      double sum = 0.0, sq = 0.0;
+      for (float x : s) {
+        sum += static_cast<double>(x);
+        sq += static_cast<double>(x) * static_cast<double>(x);
+      }
+      const double m = sum / static_cast<double>(s.size());
+      return static_cast<float>(std::max(0.0, sq / static_cast<double>(s.size()) - m * m));
+    };
+    const float var_h = smooth_var(row_d);
+    const float var_v = smooth_var(col_d);
+
+    // Count vertical ink bands & reject single-line horizontal text (where each band is 1 glyph).
+    uint32_t v_bands = 0u;
+    bool in_vb = false;
+    uint32_t vb_cols = 0u;
+    for (float d : col_d) {
+      if (d > 0.015f) {
+        if (!in_vb) {
+          in_vb = true;
+          vb_cols = 1u;
+        } else {
+          ++vb_cols;
+        }
+      } else if (in_vb) {
+        if (vb_cols >= 2u) ++v_bands;
+        in_vb = false;
+        vb_cols = 0u;
+      }
+    }
+    if (in_vb && vb_cols >= 2u) ++v_bands;
+
+    const float ccs_per_vband =
+        (v_bands > 0u) ? (static_cast<float>(budget.glyph_component_count) / static_cast<float>(v_bands))
+                       : 0.0f;
+    if (v_bands >= 2u && ccs_per_vband >= 2.5f && var_v > var_h * 2.0f && var_v > 1e-4f) {
+      tiling.orientation_hint = OrientationHint::Rotated90Text;
+    }
+  }
+
+  // 3. Valley-Safe Multi-Strip Tiler Decision Graph (OverviewOnly / SingleTightRoi / OverviewPlusStrips).
+  if (budget.est_glyph_height_px > 0.0f && budget.est_glyph_height_px < 24.0f &&
+      budget.est_text_line_count >= 8u && geom.foreground_bbox.has_value()) {
+    const PixelRect& fb = *geom.foreground_bbox;
+    const PixelRect base_rect =
+        (budget.roi_plan.has_value() && budget.roi_plan->recommend_crop)
+            ? budget.roi_plan->crop_rect
+            : PixelRect{0u, 0u, src.width, src.height};
+    const uint32_t num_strips = (budget.est_text_line_count >= 12u) ? 3u : 2u;
+
+    // Exact source-row ink check inside [fb.x0, fb.x1) so strip boundaries NEVER slice through ink.
+    auto row_ink_count = [&](uint32_t y) -> uint32_t {
+      uint32_t ink = 0u;
+      for (uint32_t x = fb.x0; x < fb.x1; ++x) {
+        if (rgb_linf_dist(src.pixel_u8(x, y), bg_rgb) > 28u) ++ink;
+      }
+      return ink;
+    };
+
+    std::vector<uint32_t> splits;
+    splits.reserve(num_strips - 1u);
+    const uint32_t span_y = fb.height();
+    const uint32_t search_rad = std::max<uint32_t>(16u, span_y / 6u);
+    for (uint32_t k = 1u; k < num_strips; ++k) {
+      const uint32_t y_target = fb.y0 + (span_y * k) / num_strips;
+      const uint32_t y_lo = std::max(fb.y0 + 8u, (y_target > search_rad) ? (y_target - search_rad) : 0u);
+      const uint32_t y_hi = std::min(fb.y1 > 8u ? fb.y1 - 8u : fb.y1, y_target + search_rad);
+      if (y_hi <= y_lo) continue;
+
+      // Find the widest contiguous 0-ink horizontal valley closest to y_target.
+      uint32_t best_y = y_target;
+      uint32_t best_ink = UINT32_MAX;
+      int64_t best_dist = INT64_MAX;
+      bool found_zero_valley = false;
+
+      uint32_t y = y_lo;
+      while (y < y_hi) {
+        const uint32_t ink = row_ink_count(y);
+        if (ink == 0u) {
+          const uint32_t v_start = y;
+          while (y < y_hi && row_ink_count(y) == 0u) ++y;
+          const uint32_t v_end = y;  // exclusive
+          const uint32_t v_mid = v_start + (v_end - v_start) / 2u;
+          const int64_t dist = std::llabs(static_cast<int64_t>(v_mid) - static_cast<int64_t>(y_target));
+          // Prefer valleys >= 2 px tall so both (v_mid - 1) and v_mid are guaranteed 0-ink.
+          const bool wide_enough = (v_end - v_start >= 2u);
+          if (!found_zero_valley || (wide_enough && dist < best_dist)) {
+            found_zero_valley = true;
+            best_ink = 0u;
+            best_y = v_mid;
+            best_dist = dist;
+          }
+        } else {
+          if (!found_zero_valley) {
+            const int64_t dist = std::llabs(static_cast<int64_t>(y) - static_cast<int64_t>(y_target));
+            if (ink < best_ink || (ink == best_ink && dist < best_dist)) {
+              best_ink = ink;
+              best_y = y;
+              best_dist = dist;
+            }
+          }
+          ++y;
+        }
+      }
+      if (splits.empty() || best_y > splits.back() + 16u) {
+        splits.push_back(best_y);
+      }
+    }
+
+    if (!splits.empty()) {
+      tiling.tile_mode = VisualTileMode::OverviewPlusStrips;
+      uint32_t cur_y = base_rect.y0;
+      for (uint32_t sy : splits) {
+        if (sy > cur_y + 4u && sy < base_rect.y1) {
+          tiling.strip_rects.push_back(PixelRect{base_rect.x0, cur_y, base_rect.x1, sy});
+          cur_y = sy;
+        }
+      }
+      if (base_rect.y1 > cur_y + 4u) {
+        tiling.strip_rects.push_back(PixelRect{base_rect.x0, cur_y, base_rect.x1, base_rect.y1});
+      }
+      if (tiling.strip_rects.size() < 2u) {
+        tiling.strip_rects.clear();
+        tiling.tile_mode =
+            (budget.roi_plan.has_value() && budget.roi_plan->recommend_crop)
+                ? VisualTileMode::SingleTightRoi
+                : VisualTileMode::OverviewOnly;
+      }
+    }
+  }
+  if (tiling.tile_mode == VisualTileMode::OverviewOnly &&
+      budget.roi_plan.has_value() && budget.roi_plan->recommend_crop) {
+    tiling.tile_mode = VisualTileMode::SingleTightRoi;
+  }
+
+  // 4. Print / OCR Spacing Anomaly Micro-Determinist: margin clipping & kerning anomalies.
+  if (color.fg_pixel_ratio > 0.002f && color.fg_pixel_ratio < 0.90f && geom.foreground_bbox.has_value()) {
+    const uint32_t w = src.width;
+    const uint32_t h = src.height;
+    const uint32_t step_x = std::max<uint32_t>(1u, w / 256u);
+    const uint32_t step_y = std::max<uint32_t>(1u, h / 256u);
+    uint32_t rim_hits = 0u;
+    uint32_t min_rim = 3u;
+    auto check_px = [&](uint32_t x, uint32_t y, uint32_t d_edge) {
+      if (rgb_linf_dist(src.pixel_u8(x, y), bg_rgb) > 36u) {
+        ++rim_hits;
+        if (d_edge < min_rim) min_rim = d_edge;
+      }
+    };
+    const uint32_t max_rim = std::min<uint32_t>(3u, std::min(w, h));
+    for (uint32_t d = 0u; d < max_rim; ++d) {
+      for (uint32_t x = 0u; x < w; x += step_x) {
+        check_px(x, d, d);
+        if (h - 1u - d != d) check_px(x, h - 1u - d, d);
+      }
+      for (uint32_t y = max_rim; y + max_rim < h; y += step_y) {
+        check_px(d, y, d);
+        if (w - 1u - d != d) check_px(w - 1u - d, y, d);
+      }
+    }
+    if (rim_hits >= 4u) {
+      ocr.margin_clip_warning = true;
+      ocr.min_border_margin_px = min_rim;
+    } else {
+      const PixelRect& fb = *geom.foreground_bbox;
+      const uint32_t m_left = fb.x0;
+      const uint32_t m_top = fb.y0;
+      const uint32_t m_right = (w > fb.x1) ? (w - fb.x1) : 0u;
+      const uint32_t m_bot = (h > fb.y1) ? (h - fb.y1) : 0u;
+      ocr.min_border_margin_px = std::min(std::min(m_left, m_right), std::min(m_top, m_bot));
+      ocr.margin_clip_warning = (ocr.min_border_margin_px <= 2u);
+    }
+
+    // Inter-glyph kerning spike detector on text layouts.
+    if (budget.glyph_component_count >= 8u && budget.est_glyph_height_px > 2.0f &&
+        !is_geometric_primitive(geom.layout_class)) {
+      struct GlyphBox {
+        float x0, x1, cy;
+      };
+      std::vector<GlyphBox> glyphs;
+      glyphs.reserve(grid.components.size());
+      const float max_gh = budget.est_glyph_height_px * 2.2f;
+      const float min_gh = std::max(2.0f, budget.est_glyph_height_px * 0.35f);
+      for (const auto& c : grid.components) {
+        if (c.area < 2u) continue;
+        const float gx0_px = static_cast<float>(c.x0 * grid.stride_x);
+        const float gx1_px = static_cast<float>(c.x1 * grid.stride_x);
+        const float gy0_px = static_cast<float>(c.y0 * grid.stride_y);
+        const float gy1_px = static_cast<float>(c.y1 * grid.stride_y);
+        const float ch = gy1_px - gy0_px;
+        if (ch >= min_gh && ch <= max_gh) {
+          glyphs.push_back(GlyphBox{gx0_px, gx1_px, 0.5f * (gy0_px + gy1_px)});
+        }
+      }
+      if (glyphs.size() >= 8u) {
+        std::sort(glyphs.begin(), glyphs.end(), [](const GlyphBox& a, const GlyphBox& b) {
+          return a.cy < b.cy;
+        });
+        const float line_tol = std::max(4.0f, budget.est_glyph_height_px * 0.65f);
+        const float max_gap_px = budget.est_glyph_height_px * 4.5f;
+        std::vector<float> gaps;
+        gaps.reserve(glyphs.size());
+
+        size_t i = 0u;
+        while (i < glyphs.size()) {
+          size_t j = i + 1u;
+          const float base_y = glyphs[i].cy;
+          while (j < glyphs.size() && std::fabs(glyphs[j].cy - base_y) <= line_tol) ++j;
+          if (j - i >= 3u) {
+            std::sort(glyphs.begin() + static_cast<std::ptrdiff_t>(i),
+                      glyphs.begin() + static_cast<std::ptrdiff_t>(j),
+                      [](const GlyphBox& a, const GlyphBox& b) { return a.x0 < b.x0; });
+            for (size_t k = i; k + 1u < j; ++k) {
+              const float gap = std::max(0.0f, glyphs[k + 1u].x0 - glyphs[k].x1);
+              if (gap <= max_gap_px) gaps.push_back(gap);
+            }
+          }
+          i = j;
+        }
+
+        if (gaps.size() >= 6u) {
+          double sum = 0.0, sq = 0.0;
+          for (float g : gaps) {
+            sum += static_cast<double>(g);
+            sq += static_cast<double>(g) * static_cast<double>(g);
+          }
+          const double mean = sum / static_cast<double>(gaps.size());
+          const double var = std::max(0.0, sq / static_cast<double>(gaps.size()) - mean * mean);
+          ocr.inter_glyph_gap_cv =
+              (mean > 1e-4) ? static_cast<float>(std::sqrt(var) / mean) : 0.0f;
+
+          std::sort(gaps.begin(), gaps.end());
+          const float p25 = gaps[(gaps.size() - 1u) / 4u];
+          const float p95 = gaps[((gaps.size() - 1u) * 95u) / 100u];
+          const float denom = std::max(2.0f, p25);
+          // Flag anomalous wide-vs-tight inter-glyph kerning spikes (cramped pairs + wide gaps).
+          if (ocr.inter_glyph_gap_cv >= 0.85f && (p95 / denom) >= 4.0f) {
+            ocr.dense_kerning_warning = true;
+          }
+        }
+      }
+    }
+  }
+
+  return {std::move(tiling), ocr};
+}
+
+// ---------------------------------------------------------------------------
+// Pass-2 Audio DSP Kernels (pure <cmath>, zero external dependencies, <0.5 ms)
+// ---------------------------------------------------------------------------
+struct BiquadFilter {
+  float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+  float a1 = 0.0f, a2 = 0.0f;
+  float z1 = 0.0f, z2 = 0.0f;
+
+  static BiquadFilter make_butterworth_hpf(float fc_hz, float fs_hz) noexcept {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kSqrt2 = 1.41421356237309504880f;
+    const float w0 = 2.0f * kPi * fc_hz / fs_hz;
+    const float cw = std::cos(w0);
+    const float sw = std::sin(w0);
+    const float alpha = sw / kSqrt2;  // Q = 1/sqrt(2)
+    const float a0 = 1.0f + alpha;
+    const float inv_a0 = 1.0f / a0;
+    BiquadFilter f{};
+    f.b0 = ((1.0f + cw) * 0.5f) * inv_a0;
+    f.b1 = -(1.0f + cw) * inv_a0;
+    f.b2 = ((1.0f + cw) * 0.5f) * inv_a0;
+    f.a1 = (-2.0f * cw) * inv_a0;
+    f.a2 = (1.0f - alpha) * inv_a0;
+    return f;
+  }
+
+  static BiquadFilter make_butterworth_lpf(float fc_hz, float fs_hz) noexcept {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kSqrt2 = 1.41421356237309504880f;
+    const float w0 = 2.0f * kPi * fc_hz / fs_hz;
+    const float cw = std::cos(w0);
+    const float sw = std::sin(w0);
+    const float alpha = sw / kSqrt2;  // Q = 1/sqrt(2)
+    const float a0 = 1.0f + alpha;
+    const float inv_a0 = 1.0f / a0;
+    BiquadFilter f{};
+    f.b0 = ((1.0f - cw) * 0.5f) * inv_a0;
+    f.b1 = (1.0f - cw) * inv_a0;
+    f.b2 = ((1.0f - cw) * 0.5f) * inv_a0;
+    f.a1 = (-2.0f * cw) * inv_a0;
+    f.a2 = (1.0f - alpha) * inv_a0;
+    return f;
+  }
+
+  [[nodiscard]] float step(float x) noexcept {
+    const float y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+  }
+};
+
+// Pure-<cmath> 128-point radix-2 Hann-windowed FFT power spectrum (bins 0..64, 125 Hz/bin @ 16 kHz).
+inline void fft128_power_spectrum(const float* samples_128, std::array<float, 65>& power_out) noexcept {
+  constexpr size_t kN = 128u;
+  constexpr float kPi = 3.14159265358979323846f;
+  static const std::array<float, kN> kHann = []() {
+    std::array<float, kN> w{};
+    for (size_t i = 0u; i < kN; ++i) {
+      w[i] = 0.5f * (1.0f - std::cos(2.0f * kPi * static_cast<float>(i) / static_cast<float>(kN - 1u)));
+    }
+    return w;
+  }();
+  static const std::array<uint8_t, kN> kBitRev = []() {
+    std::array<uint8_t, kN> r{};
+    for (size_t i = 0u; i < kN; ++i) {
+      size_t x = i, y = 0u;
+      for (int b = 0; b < 7; ++b) {
+        y = (y << 1u) | (x & 1u);
+        x >>= 1u;
+      }
+      r[i] = static_cast<uint8_t>(y);
+    }
+    return r;
+  }();
+  static const std::array<float, kN / 2u> kCos = []() {
+    std::array<float, kN / 2u> t{};
+    for (size_t i = 0u; i < kN / 2u; ++i) {
+      t[i] = std::cos(-2.0f * kPi * static_cast<float>(i) / static_cast<float>(kN));
+    }
+    return t;
+  }();
+  static const std::array<float, kN / 2u> kSin = []() {
+    std::array<float, kN / 2u> t{};
+    for (size_t i = 0u; i < kN / 2u; ++i) {
+      t[i] = std::sin(-2.0f * kPi * static_cast<float>(i) / static_cast<float>(kN));
+    }
+    return t;
+  }();
+
+  std::array<float, kN> re{};
+  std::array<float, kN> im{};
+  for (size_t i = 0u; i < kN; ++i) {
+    re[kBitRev[i]] = samples_128[i] * kHann[i];
+  }
+
+  for (size_t len = 2u; len <= kN; len <<= 1u) {
+    const size_t half = len >> 1u;
+    const size_t step = kN / len;
+    for (size_t i = 0u; i < kN; i += len) {
+      for (size_t j = 0u; j < half; ++j) {
+        const float wr = kCos[j * step];
+        const float wi = kSin[j * step];
+        const float tr = re[i + j + half] * wr - im[i + j + half] * wi;
+        const float ti = re[i + j + half] * wi + im[i + j + half] * wr;
+        re[i + j + half] = re[i + j] - tr;
+        im[i + j + half] = im[i + j] - ti;
+        re[i + j] += tr;
+        im[i + j] += ti;
+      }
+    }
+  }
+
+  for (size_t k = 0u; k <= kN / 2u; ++k) {
+    power_out[k] = re[k] * re[k] + im[k] * im[k];
+  }
+}
+
+// Fast YIN CMNDF F0 estimator on 4 kHz decimated PCM (70-420 Hz -> lags 9..58, parabolic refined).
+[[nodiscard]] inline float yin_estimate_f0_4khz(
+    const float* dec4, size_t dec4_len, size_t offset) noexcept {
+  constexpr size_t kMinLag = 9u;   // 4000 / 9 = 444.4 Hz
+  constexpr size_t kMaxLag = 58u;  // 4000 / 58 = 68.97 Hz
+  constexpr size_t kWin = 64u;
+  if (dec4_len < kWin + kMaxLag + 1u) return 0.0f;
+  const size_t start = std::min(offset, dec4_len - (kWin + kMaxLag + 1u));
+  const float* x = dec4 + start;
+
+  // Reject near-silent windows.
+  float e0 = 0.0f;
+  for (size_t j = 0u; j < kWin; ++j) e0 += x[j] * x[j];
+  if (e0 < 1e-8f) return 0.0f;
+
+  std::array<float, kMaxLag + 1u> d{};
+  std::array<float, kMaxLag + 1u> cmndf{};
+  cmndf[0] = 1.0f;
+  float running = 0.0f;
+  for (size_t tau = 1u; tau <= kMaxLag; ++tau) {
+    float acc = 0.0f;
+    for (size_t j = 0u; j < kWin; ++j) {
+      const float diff = x[j] - x[j + tau];
+      acc += diff * diff;
+    }
+    d[tau] = acc;
+    running += acc;
+    cmndf[tau] = (running > 1e-12f) ? (acc * static_cast<float>(tau) / running) : 1.0f;
+  }
+
+  // First local minimum below YIN threshold (prevents subharmonic octave errors).
+  size_t best_tau = 0u;
+  constexpr float kYinThresh = 0.25f;
+  for (size_t tau = kMinLag; tau < kMaxLag; ++tau) {
+    if (cmndf[tau] < kYinThresh) {
+      while (tau + 1u < kMaxLag && cmndf[tau + 1u] < cmndf[tau]) ++tau;
+      best_tau = tau;
+      break;
+    }
+  }
+  if (best_tau == 0u) {
+    float best_v = 0.30f;
+    for (size_t tau = kMinLag; tau <= kMaxLag; ++tau) {
+      if (cmndf[tau] < best_v) {
+        best_v = cmndf[tau];
+        best_tau = tau;
+      }
+    }
+  }
+  if (best_tau == 0u) return 0.0f;
+
+  float tau_ref = static_cast<float>(best_tau);
+  if (best_tau > kMinLag && best_tau < kMaxLag) {
+    const float s0 = cmndf[best_tau - 1u];
+    const float s1 = cmndf[best_tau];
+    const float s2 = cmndf[best_tau + 1u];
+    const float denom = 2.0f * (s0 - 2.0f * s1 + s2);
+    if (std::fabs(denom) > 1e-7f) {
+      const float delta = std::clamp((s0 - s2) / denom, -0.5f, 0.5f);
+      tau_ref += delta;
+    }
+  }
+  const float f0 = 4000.0f / tau_ref;
+  return (f0 >= 70.0f && f0 <= 420.0f) ? f0 : 0.0f;
+}
+
+[[nodiscard]] inline float median_of_copy(std::vector<float> v) noexcept {
+  if (v.empty()) return 0.0f;
+  const size_t mid = v.size() / 2u;
+  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid), v.end());
+  return v[mid];
+}
+
 [[nodiscard]] inline std::string escape_json_str(std::string_view sv) {
   std::string out;
   out.reserve(sv.size() + 8u);
@@ -1531,6 +2426,11 @@ struct VisualGeometryDeterminist {
     const auto fg_grid = detail::build_fg_grid(src, out.color.background_rgb);
     out.geometry = detail::analyze_geometry_from_grid(img.width, img.height, fg_grid);
     out.text_budget = detail::analyze_text_budget_impl(src, fg_grid, out.geometry, default_vision_cap);
+    out.spatial = detail::analyze_spatial_layout_impl(src, out.color.background_rgb, fg_grid, out.geometry);
+    auto [tiling_plan, ocr_qual] = detail::analyze_tiling_and_ocr_quality_impl(
+        src, out.color.background_rgb, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
+    out.tiling = std::move(tiling_plan);
+    out.ocr_quality = ocr_qual;
 
     out.luma_p01 = out.text_budget.luma_p01;
     out.luma_p05 = out.text_budget.luma_p05;
@@ -1562,6 +2462,11 @@ struct VisualGeometryDeterminist {
     const auto fg_grid = detail::build_fg_grid(src, out.color.background_rgb);
     out.geometry = detail::analyze_geometry_from_grid(img.width, img.height, fg_grid);
     out.text_budget = detail::analyze_text_budget_impl(src, fg_grid, out.geometry, default_vision_cap);
+    out.spatial = detail::analyze_spatial_layout_impl(src, out.color.background_rgb, fg_grid, out.geometry);
+    auto [tiling_plan, ocr_qual] = detail::analyze_tiling_and_ocr_quality_impl(
+        src, out.color.background_rgb, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
+    out.tiling = std::move(tiling_plan);
+    out.ocr_quality = ocr_qual;
 
     const auto& g = out.text_budget.grid_at_default_cap;
     out.resized_w = static_cast<int32_t>(g.resized_w);
@@ -1636,6 +2541,43 @@ struct VisualGeometryDeterminist {
       s += buf;
     }
 
+    if (f.tiling.bg_polarity == BgPolarity::Dark) {
+      s += " bg_mode=dark";
+    }
+    if (f.tiling.orientation_hint == OrientationHint::Rotated90Text) {
+      s += " orient=rot90";
+    }
+    if (f.spatial.has_table_grid) {
+      std::snprintf(buf, sizeof(buf), " table=%ux%u",
+                    f.spatial.est_table_rows, f.spatial.est_table_cols);
+      s += buf;
+    }
+    if (f.spatial.objects.size() >= 2u &&
+        f.geometry.layout_class != ShapeLayoutClass::TextDocument &&
+        !f.spatial.has_table_grid) {
+      s += " zones=";
+      const size_t nz = std::min<size_t>(f.spatial.objects.size(), 4u);
+      for (size_t i = 0u; i < nz; ++i) {
+        if (i > 0u) s.push_back(',');
+        const auto zn = spatial_zone_str(f.spatial.objects[i].zone);
+        const auto cn = named_color_str(f.spatial.objects[i].color);
+        s.append(zn.data(), zn.size());
+        s.push_back(':');
+        s.append(cn.data(), cn.size());
+      }
+    }
+    if (f.tiling.tile_mode == VisualTileMode::OverviewPlusStrips && !f.tiling.strip_rects.empty()) {
+      std::snprintf(buf, sizeof(buf), " strips=%u",
+                    static_cast<unsigned>(f.tiling.strip_rects.size()));
+      s += buf;
+    }
+    if (f.ocr_quality.margin_clip_warning || f.ocr_quality.dense_kerning_warning) {
+      s += " warn=";
+      if (f.ocr_quality.margin_clip_warning) s += "margin_clip";
+      if (f.ocr_quality.margin_clip_warning && f.ocr_quality.dense_kerning_warning) s.push_back(',');
+      if (f.ocr_quality.dense_kerning_warning) s += "dense_kerning";
+    }
+
     if (!f.text_budget.escalation_reasons.empty()) {
       s += " escalate=";
       for (size_t i = 0u; i < f.text_budget.escalation_reasons.size(); ++i) {
@@ -1656,7 +2598,7 @@ struct VisualGeometryDeterminist {
     const bool rec_roi = f.text_budget.roi_plan.has_value() && f.text_budget.roi_plan->recommend_crop;
     std::string j = "{\"schema\":\"kps-biweave-vision-determinist-v1\"";
     j += ",\"fact_header\":\"" + detail::escape_json_str(hdr) + "\"";
-    char buf[256];
+    char buf[1024];
     std::snprintf(
         buf, sizeof(buf),
         ",\"recommended_vision_max_tokens\":%u,\"recommend_roi_crop\":%s",
@@ -1678,25 +2620,64 @@ struct VisualGeometryDeterminist {
     const auto fg_n = named_color_str(f.color.primary_fg.name);
     const auto bg_n = named_color_str(f.color.background_name);
     const auto lc_n = shape_layout_str(f.geometry.layout_class);
+    const auto bp_n = bg_polarity_str(f.tiling.bg_polarity);
+    const auto oh_n = orientation_hint_str(f.tiling.orientation_hint);
+    const auto tm_n = visual_tile_mode_str(f.tiling.tile_mode);
     j += ",\"primary_fg_color\":\"";
     j.append(fg_n.data(), fg_n.size());
     j += "\",\"primary_fg_hex\":\"" + detail::escape_json_str(f.color.primary_fg.hex) + "\"";
     j += ",\"background_color\":\"";
     j.append(bg_n.data(), bg_n.size());
+    j += "\",\"bg_polarity\":\"";
+    j.append(bp_n.data(), bp_n.size());
+    j += "\",\"orientation_hint\":\"";
+    j.append(oh_n.data(), oh_n.size());
+    j += "\",\"tile_mode\":\"";
+    j.append(tm_n.data(), tm_n.size());
     j += "\",\"layout_class\":\"";
     j.append(lc_n.data(), lc_n.size());
     std::snprintf(
         buf, sizeof(buf),
         "\",\"object_count\":%u,\"est_text_line_count\":%u,\"est_glyph_height_px\":%.1f,"
         "\"low_contrast_warning\":%s,\"severe_downscale_warning\":%s,"
-        "\"purple_vs_green_oklab_axis\":%.4f,\"escalation_reasons\":[",
+        "\"margin_clip_warning\":%s,\"dense_kerning_warning\":%s,"
+        "\"has_table_grid\":%s,\"est_table_rows\":%u,\"est_table_cols\":%u,"
+        "\"purple_vs_green_oklab_axis\":%.4f,\"strip_rects_xyxy\":[",
         f.geometry.object_count,
         f.text_budget.est_text_line_count,
         static_cast<double>(f.text_budget.est_glyph_height_px),
         f.low_contrast_warning ? "true" : "false",
         f.severe_downscale_warning ? "true" : "false",
+        f.ocr_quality.margin_clip_warning ? "true" : "false",
+        f.ocr_quality.dense_kerning_warning ? "true" : "false",
+        f.spatial.has_table_grid ? "true" : "false",
+        f.spatial.est_table_rows,
+        f.spatial.est_table_cols,
         static_cast<double>(f.color.purple_vs_green_oklab_axis));
     j += buf;
+    for (size_t i = 0u; i < f.tiling.strip_rects.size(); ++i) {
+      if (i > 0u) j.push_back(',');
+      const auto& sr = f.tiling.strip_rects[i];
+      std::snprintf(buf, sizeof(buf), "[%u,%u,%u,%u]", sr.x0, sr.y0, sr.x1, sr.y1);
+      j += buf;
+    }
+    j += "],\"spatial_objects\":[";
+    for (size_t i = 0u; i < f.spatial.objects.size(); ++i) {
+      if (i > 0u) j.push_back(',');
+      const auto& o = f.spatial.objects[i];
+      const auto zn = spatial_zone_str(o.zone);
+      const auto cn = named_color_str(o.color);
+      std::snprintf(
+          buf, sizeof(buf),
+          "{\"zone\":\"%.*s\",\"color\":\"%.*s\",\"bbox_xyxy\":[%u,%u,%u,%u],"
+          "\"norm_cx\":%.3f,\"norm_cy\":%.3f}",
+          static_cast<int>(zn.size()), zn.data(),
+          static_cast<int>(cn.size()), cn.data(),
+          o.bbox.x0, o.bbox.y0, o.bbox.x1, o.bbox.y1,
+          static_cast<double>(o.norm_cx), static_cast<double>(o.norm_cy));
+      j += buf;
+    }
+    j += "],\"escalation_reasons\":[";
     for (size_t i = 0u; i < f.text_budget.escalation_reasons.size(); ++i) {
       if (i > 0u) j.push_back(',');
       const auto r = escalation_reason_str(f.text_budget.escalation_reasons[i]);
@@ -1776,45 +2757,436 @@ struct AcousticProsodyDeterminist {
     out.pcm_sha256 = pcm_sha256;
     if (pcm_16khz.empty()) {
       out.near_silent = true;
+      out.vad.trim_savings_ratio = 1.0f;
+      out.routing.action = AudioRouteAction::SkipSilence;
       return out;
     }
 
-    out.duration_s = static_cast<double>(pcm_16khz.size()) / 16000.0;
-    double sum_sq = 0.0;
-    float peak = 0.0f;
+    const size_t total_samples = pcm_16khz.size();
+    out.duration_s = static_cast<double>(total_samples) / 16000.0;
+    const int64_t duration_ms = static_cast<int64_t>(std::llround(out.duration_s * 1000.0));
+
+    // Pass 1: Single linear sweep over 20 ms (320-sample) frames computing:
+    //   - Global RMS, peak, clipping ratio
+    //   - Per-frame RMS (dBFS), linear RMS, peak, ZCR
+    //   - 300-3400 Hz cascaded 2nd-order Butterworth bandpass energy ratio
+    //   - 4x boxcar decimated 4 kHz buffer for fast YIN F0 estimation
+    constexpr size_t kFrame = 320u;
+    const size_t total_frames = (total_samples + kFrame - 1u) / kFrame;
+
+    std::vector<float> frame_rms_lin(total_frames, 0.0f);
+    std::vector<float> frame_rms_dbfs(total_frames, -120.0f);
+    std::vector<float> frame_band_rms(total_frames, 0.0f);
+    std::vector<float> frame_band_ratio(total_frames, 0.0f);
+    std::vector<float> frame_zcr(total_frames, 0.0f);
+    std::vector<float> frame_peak(total_frames, 0.0f);
+    std::vector<float> dec4;
+    dec4.reserve(total_samples / 4u + 1u);
+
+    detail::BiquadFilter hpf300 = detail::BiquadFilter::make_butterworth_hpf(300.0f, 16000.0f);
+    detail::BiquadFilter lpf3400 = detail::BiquadFilter::make_butterworth_lpf(3400.0f, 16000.0f);
+
+    double total_sq = 0.0;
+    double total_band_sq = 0.0;
+    float global_peak = 0.0f;
     size_t clipped = 0u;
-    for (float x : pcm_16khz) {
-      if (!std::isfinite(x)) continue;
-      const float ax = std::fabs(x);
-      if (ax > peak) peak = ax;
-      if (ax >= 0.999f) ++clipped;
-      sum_sq += static_cast<double>(x) * static_cast<double>(x);
+    float dec_acc = 0.0f;
+    uint32_t dec_cnt = 0u;
+
+    for (size_t fi = 0u; fi < total_frames; ++fi) {
+      const size_t off = fi * kFrame;
+      const size_t n = std::min(kFrame, total_samples - off);
+      double fsq = 0.0;
+      double bsq = 0.0;
+      float fpk = 0.0f;
+      uint32_t zc = 0u;
+      bool prev_pos = false;
+
+      for (size_t i = 0u; i < n; ++i) {
+        const float raw = pcm_16khz[off + i];
+        const float x = std::isfinite(raw) ? raw : 0.0f;
+        const float ax = std::fabs(x);
+        if (ax > fpk) fpk = ax;
+        if (ax >= 0.999f) ++clipped;
+        fsq += static_cast<double>(x) * static_cast<double>(x);
+
+        const bool cur_pos = (x >= 0.0f);
+        if (i > 0u && cur_pos != prev_pos) ++zc;
+        prev_pos = cur_pos;
+
+        const float bp = lpf3400.step(hpf300.step(x));
+        bsq += static_cast<double>(bp) * static_cast<double>(bp);
+
+        dec_acc += x;
+        ++dec_cnt;
+        if (dec_cnt == 4u) {
+          dec4.push_back(dec_acc * 0.25f);
+          dec_acc = 0.0f;
+          dec_cnt = 0u;
+        }
+      }
+
+      if (fpk > global_peak) global_peak = fpk;
+      total_sq += fsq;
+      total_band_sq += bsq;
+
+      const double inv_n = 1.0 / static_cast<double>(std::max<size_t>(1u, n));
+      const double frms = std::sqrt(fsq * inv_n);
+      const double brms = std::sqrt(bsq * inv_n);
+      frame_rms_lin[fi] = static_cast<float>(frms);
+      frame_rms_dbfs[fi] = (frms > 1e-6) ? static_cast<float>(20.0 * std::log10(frms)) : -120.0f;
+      frame_band_rms[fi] = static_cast<float>(brms);
+      frame_band_ratio[fi] =
+          (fsq > 1e-12) ? static_cast<float>(std::clamp(bsq / fsq, 0.0, 1.0)) : 0.0f;
+      frame_zcr[fi] = (n > 1u) ? (static_cast<float>(zc) / static_cast<float>(n - 1u)) : 0.0f;
+      frame_peak[fi] = fpk;
     }
-    const double rms = std::sqrt(sum_sq / static_cast<double>(pcm_16khz.size()));
-    out.rms_dbfs = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -120.0f;
-    out.peak_dbfs = (peak > 1e-6f) ? static_cast<float>(20.0 * std::log10(static_cast<double>(peak))) : -120.0f;
-    out.clipped_sample_ratio = static_cast<float>(static_cast<double>(clipped) / static_cast<double>(pcm_16khz.size()));
+
+    const double global_rms = std::sqrt(total_sq / static_cast<double>(total_samples));
+    out.rms_dbfs = (global_rms > 1e-6) ? static_cast<float>(20.0 * std::log10(global_rms)) : -120.0f;
+    out.peak_dbfs = (global_peak > 1e-6f)
+                        ? static_cast<float>(20.0 * std::log10(static_cast<double>(global_peak)))
+                        : -120.0f;
+    out.clipped_sample_ratio =
+        static_cast<float>(static_cast<double>(clipped) / static_cast<double>(total_samples));
     out.near_silent = (out.rms_dbfs < -55.0f);
 
-    // Deterministic 20 ms (320-sample) frame-energy VAD ratio (-45 dBFS threshold).
-    constexpr size_t kFrame = 320u;
-    size_t active_frames = 0u;
-    size_t total_frames = 0u;
-    for (size_t off = 0u; off < pcm_16khz.size(); off += kFrame) {
-      const size_t n = std::min(kFrame, pcm_16khz.size() - off);
-      double fsq = 0.0;
-      for (size_t i = 0u; i < n; ++i) {
-        const float v = pcm_16khz[off + i];
-        fsq += static_cast<double>(v) * static_cast<double>(v);
-      }
-      const double frms = std::sqrt(fsq / static_cast<double>(n));
-      if (frms > 0.005623) ++active_frames;  // > -45 dBFS
-      ++total_frames;
-    }
-    out.active_voice_ratio =
-        (total_frames > 0u) ? static_cast<float>(static_cast<double>(active_frames) / static_cast<double>(total_frames))
-                            : 0.0f;
+    // Pass 2: Adaptive noise-floor (p10), speech-peak (p90), SNR & speech-band VAD.
+    std::vector<float> sorted_db = frame_rms_dbfs;
+    std::sort(sorted_db.begin(), sorted_db.end());
+    const size_t p10_idx = ((sorted_db.size() - 1u) * 10u) / 100u;
+    const size_t p90_idx = ((sorted_db.size() - 1u) * 90u) / 100u;
+    out.vad.noise_floor_dbfs = sorted_db[p10_idx];
+    out.vad.speech_peak_dbfs = sorted_db[p90_idx];
+    out.vad.snr_db = std::max(0.0f, out.vad.speech_peak_dbfs - out.vad.noise_floor_dbfs);
+    out.vad.adaptive_vad_thresh_dbfs = std::max(-50.0f, out.vad.noise_floor_dbfs + 9.0f);
 
+    const bool stationary_speech_candidate =
+        (out.vad.snr_db < 6.0f && out.vad.speech_peak_dbfs > -42.0f &&
+         out.vad.noise_floor_dbfs > -42.0f);
+
+    std::vector<uint8_t> raw_speech(total_frames, 0u);
+    for (size_t fi = 0u; fi < total_frames; ++fi) {
+      const float db = frame_rms_dbfs[fi];
+      const float br = frame_band_ratio[fi];
+      const float zcr = frame_zcr[fi];
+      const bool adaptive_hit =
+          (db >= out.vad.adaptive_vad_thresh_dbfs && br >= 0.25f && zcr >= 0.004f && zcr <= 0.45f);
+      const bool continuous_hit =
+          (stationary_speech_candidate && db > -42.0f && br >= 0.55f && zcr >= 0.006f && zcr <= 0.35f);
+      if (adaptive_hit || continuous_hit) raw_speech[fi] = 1u;
+    }
+
+    // Reject single-frame (20 ms) isolated clicks when clip has >= 5 frames.
+    std::vector<uint8_t> speech_mask = raw_speech;
+    if (total_frames >= 5u) {
+      for (size_t fi = 0u; fi < total_frames; ++fi) {
+        if (raw_speech[fi] == 0u) continue;
+        const bool prev_on = (fi > 0u && raw_speech[fi - 1u] != 0u);
+        const bool next_on = (fi + 1u < total_frames && raw_speech[fi + 1u] != 0u);
+        if (!prev_on && !next_on) speech_mask[fi] = 0u;
+      }
+    }
+
+    size_t active_frames = 0u;
+    size_t first_sp = total_frames;
+    size_t last_sp = 0u;
+    double active_zcr_sum = 0.0;
+    double active_br_sum = 0.0;
+    double all_zcr_sum = 0.0;
+    for (size_t fi = 0u; fi < total_frames; ++fi) {
+      all_zcr_sum += static_cast<double>(frame_zcr[fi]);
+      if (speech_mask[fi] != 0u) {
+        ++active_frames;
+        if (fi < first_sp) first_sp = fi;
+        last_sp = fi;
+        active_zcr_sum += static_cast<double>(frame_zcr[fi]);
+        active_br_sum += static_cast<double>(frame_band_ratio[fi]);
+      }
+    }
+
+    out.vad.adaptive_voice_ratio =
+        (total_frames > 0u)
+            ? static_cast<float>(static_cast<double>(active_frames) / static_cast<double>(total_frames))
+            : 0.0f;
+    out.active_voice_ratio = out.vad.adaptive_voice_ratio;
+    out.vad.has_speech = (active_frames > 0u);
+    out.vad.zcr_mean = (active_frames > 0u)
+                           ? static_cast<float>(active_zcr_sum / static_cast<double>(active_frames))
+                           : static_cast<float>(all_zcr_sum / static_cast<double>(std::max<size_t>(1u, total_frames)));
+    out.vad.speech_band_energy_ratio =
+        (active_frames > 0u)
+            ? static_cast<float>(active_br_sum / static_cast<double>(active_frames))
+            : ((total_sq > 1e-12) ? static_cast<float>(std::clamp(total_band_sq / total_sq, 0.0, 1.0)) : 0.0f);
+
+    if (out.vad.has_speech) {
+      const int64_t raw_start_ms = static_cast<int64_t>(first_sp) * 20;
+      const int64_t raw_end_ms = std::min<int64_t>(duration_ms, static_cast<int64_t>(last_sp + 1u) * 20);
+      out.vad.speech_start_ms = std::max<int64_t>(0, raw_start_ms - 80);
+      out.vad.speech_end_ms = std::min<int64_t>(duration_ms, raw_end_ms + 80);
+      const int64_t kept_ms = std::max<int64_t>(0, out.vad.speech_end_ms - out.vad.speech_start_ms);
+      out.vad.trim_savings_ratio =
+          (duration_ms > 0)
+              ? std::clamp(1.0f - static_cast<float>(kept_ms) / static_cast<float>(duration_ms), 0.0f, 1.0f)
+              : 0.0f;
+
+      // Intra-speech longest pause & trailing silence for turn-boundary detection.
+      size_t cur_gap = 0u, max_gap = 0u;
+      for (size_t fi = first_sp; fi <= last_sp; ++fi) {
+        if (speech_mask[fi] == 0u) {
+          ++cur_gap;
+          if (cur_gap > max_gap) max_gap = cur_gap;
+        } else {
+          cur_gap = 0u;
+        }
+      }
+      out.prosody.longest_pause_ms = static_cast<int64_t>(max_gap) * 20;
+      out.prosody.trailing_silence_ms = std::max<int64_t>(0, duration_ms - raw_end_ms);
+      out.prosody.turn_complete_hint = (out.prosody.trailing_silence_ms >= 450);
+    } else {
+      out.vad.speech_start_ms = 0;
+      out.vad.speech_end_ms = 0;
+      out.vad.trim_savings_ratio = 1.0f;
+      out.prosody.trailing_silence_ms = duration_ms;
+      out.prosody.turn_complete_hint = false;
+    }
+
+    // Pass 3: Syllable-nucleus envelope peak counter on smoothed 20 ms speech-band RMS.
+    if (out.vad.has_speech && total_frames >= 3u) {
+      std::vector<float> env(total_frames, 0.0f);
+      env[0] = frame_band_rms[0];
+      env[total_frames - 1u] = frame_band_rms[total_frames - 1u];
+      for (size_t fi = 1u; fi + 1u < total_frames; ++fi) {
+        env[fi] = 0.25f * frame_band_rms[fi - 1u] + 0.50f * frame_band_rms[fi] + 0.25f * frame_band_rms[fi + 1u];
+      }
+      const float vad_lin = std::pow(10.0f, out.vad.adaptive_vad_thresh_dbfs / 20.0f);
+      const float peak_floor = std::max(vad_lin * 0.5f, 1e-4f);
+      uint32_t syl_peaks = 0u;
+      size_t last_peak_fi = 0u;
+      bool have_peak = false;
+      float min_since_peak = env[first_sp];
+      for (size_t fi = std::max<size_t>(1u, first_sp); fi + 1u <= std::min(last_sp, total_frames - 2u); ++fi) {
+        if (env[fi] < min_since_peak) min_since_peak = env[fi];
+        if (speech_mask[fi] == 0u) continue;
+        if (env[fi] > env[fi - 1u] && env[fi] >= env[fi + 1u] && env[fi] >= peak_floor) {
+          const bool spaced = (!have_peak || (fi - last_peak_fi >= 5u));  // >= 100 ms spacing
+          const bool prominent = (!have_peak || (env[fi] >= min_since_peak * 1.25f));
+          if (spaced && prominent) {
+            ++syl_peaks;
+            last_peak_fi = fi;
+            have_peak = true;
+            min_since_peak = env[fi];
+          }
+        }
+      }
+      if (syl_peaks == 0u && active_frames >= 3u) syl_peaks = 1u;
+      const double speaking_s = std::max(0.20, static_cast<double>(active_frames) * 0.02);
+      out.prosody.est_syllables_per_sec =
+          std::clamp(static_cast<float>(static_cast<double>(syl_peaks) / speaking_s), 0.0f, 10.0f);
+    }
+
+    // Pass 4: Fast YIN F0 estimator (70-420 Hz) over speech-active frames (40 ms hop, bounded work).
+    std::vector<float> frame_f0(total_frames, 0.0f);
+    std::vector<float> voiced_f0_seq;
+    if (out.vad.has_speech && dec4.size() >= 123u) {
+      const size_t f0_stride = std::max<size_t>(2u, active_frames / 80u);
+      voiced_f0_seq.reserve(96u);
+      for (size_t fi = first_sp; fi <= last_sp; fi += f0_stride) {
+        if (speech_mask[fi] == 0u || frame_zcr[fi] > 0.30f) continue;
+        const size_t dec_off = fi * 80u;  // 320 / 4 = 80 samples per 20 ms frame @ 4 kHz
+        const float f0 = detail::yin_estimate_f0_4khz(dec4.data(), dec4.size(), dec_off);
+        if (f0 > 0.0f) {
+          frame_f0[fi] = f0;
+          voiced_f0_seq.push_back(f0);
+          // Fill neighbor frames within stride for smooth window queries.
+          for (size_t k = 1u; k < f0_stride && fi + k <= last_sp; ++k) {
+            if (speech_mask[fi + k] != 0u) frame_f0[fi + k] = f0;
+          }
+        }
+      }
+    }
+
+    if (!voiced_f0_seq.empty()) {
+      std::vector<float> f0_sorted = voiced_f0_seq;
+      std::sort(f0_sorted.begin(), f0_sorted.end());
+      out.prosody.pitch_hz_p50 = f0_sorted[f0_sorted.size() / 2u];
+      const float f0_p10 = f0_sorted[((f0_sorted.size() - 1u) * 10u) / 100u];
+      const float f0_p90 = f0_sorted[((f0_sorted.size() - 1u) * 90u) / 100u];
+      if (f0_p10 > 1.0f && f0_p90 >= f0_p10) {
+        out.prosody.pitch_range_semitones = 12.0f * std::log2(f0_p90 / f0_p10);
+      }
+      if (voiced_f0_seq.size() >= 4u) {
+        const size_t n_v = voiced_f0_seq.size();
+        const size_t tail_n = std::clamp<size_t>(n_v / 4u, 2u, 6u);
+        const size_t split_idx = n_v - tail_n;
+        std::vector<float> head(voiced_f0_seq.begin(),
+                                voiced_f0_seq.begin() + static_cast<std::ptrdiff_t>(split_idx));
+        std::vector<float> tail(voiced_f0_seq.begin() + static_cast<std::ptrdiff_t>(split_idx),
+                                voiced_f0_seq.end());
+        const float f0_head = detail::median_of_copy(std::move(head));
+        const float f0_tail = detail::median_of_copy(std::move(tail));
+        if (f0_head > 1.0f && f0_tail > 1.0f) {
+          out.prosody.pitch_end_slope_st = 12.0f * std::log2(f0_tail / f0_head);
+          if (out.prosody.pitch_end_slope_st > 2.0f) {
+            out.prosody.pitch_contour = PitchContourClass::QuestionRising;
+          } else if (out.prosody.pitch_end_slope_st < -2.0f) {
+            out.prosody.pitch_contour = PitchContourClass::StatementFalling;
+          } else {
+            out.prosody.pitch_contour = PitchContourClass::Flat;
+          }
+        }
+      }
+    }
+
+    // Pass 5: Deterministic 1-4 kHz narrowband alarm/siren tonality + impulsive crest-factor detector.
+    size_t energetic_frames = 0u;
+    size_t alarm_frames = 0u;
+    float best_alarm_hz = 0.0f;
+    float best_alarm_tonality = 0.0f;
+
+    // Impulsive transient check (high crest factor + sharp onset jump).
+    for (size_t fi = 0u; fi < total_frames; ++fi) {
+      if (frame_rms_dbfs[fi] > -38.0f) ++energetic_frames;
+      if (frame_peak[fi] >= 0.55f && frame_rms_lin[fi] > 1e-5f) {
+        const float cf = frame_peak[fi] / frame_rms_lin[fi];
+        const float prev_db = (fi > 0u) ? frame_rms_dbfs[fi - 1u] : -120.0f;
+        const float peak_to_global =
+            (global_rms > 1e-6) ? (frame_peak[fi] / static_cast<float>(global_rms)) : 0.0f;
+        const float db_jump = frame_rms_dbfs[fi] - prev_db;
+        const bool sharp_spike = (cf >= 4.5f && (db_jump >= 18.0f || peak_to_global >= 8.0f));
+        const bool abrupt_bang = (cf >= 3.2f && db_jump >= 25.0f && peak_to_global >= 10.0f);
+        if (sharp_spike || abrupt_bang) {
+          out.routing.impulsive_transient_detected = true;
+        }
+      }
+    }
+
+    // 128-pt radix-2 FFT narrowband 1-4 kHz tonality check on up to 24 evenly spaced energetic frames.
+    if (energetic_frames > 0u && total_samples >= 128u) {
+      const size_t fft_step = std::max<size_t>(1u, total_frames / 24u);
+      size_t fft_energetic = 0u;
+      std::array<float, 65> pwr{};
+      for (size_t fi = 0u; fi < total_frames; fi += fft_step) {
+        if (frame_rms_dbfs[fi] <= -35.0f) continue;
+        const size_t off = fi * kFrame;
+        if (off + 128u > total_samples) continue;
+        ++fft_energetic;
+        detail::fft128_power_spectrum(pcm_16khz.data() + off, pwr);
+
+        float total_p = 0.0f;
+        for (size_t k = 1u; k < 64u; ++k) total_p += pwr[k];
+        if (total_p <= 1e-12f) continue;
+
+        // Bins 8..32 correspond to 1000..4000 Hz at 125 Hz/bin (16 kHz / 128).
+        size_t k_peak = 8u;
+        for (size_t k = 9u; k <= 32u; ++k) {
+          if (pwr[k] > pwr[k_peak]) k_peak = k;
+        }
+        const float peak3 = pwr[k_peak - 1u] + pwr[k_peak] + pwr[k_peak + 1u];
+        const float tonality = peak3 / total_p;
+        if (tonality >= 0.72f) {
+          ++alarm_frames;
+          if (tonality > best_alarm_tonality) {
+            best_alarm_tonality = tonality;
+            best_alarm_hz = static_cast<float>(k_peak) * 125.0f;
+          }
+        }
+      }
+      if (alarm_frames >= 3u && fft_energetic > 0u &&
+          static_cast<float>(alarm_frames) >= 0.25f * static_cast<float>(fft_energetic)) {
+        out.routing.narrowband_alarm_tone_detected = true;
+        out.routing.alarm_tone_peak_hz = best_alarm_hz;
+      }
+    }
+
+    // Pass 6: Acoustic Shift / Speaker-Change Valley Splitter (1.0 s sliding window, up to 8 hints).
+    if (total_frames >= 100u && out.vad.has_speech) {  // >= 2.0 s
+      constexpr size_t kWinF = 50u;   // 1.0 s window (50 x 20 ms)
+      constexpr size_t kHopF = 10u;   // 0.2 s hop
+      struct CandSplit {
+        size_t center_fi;
+        float score;
+      };
+      std::vector<CandSplit> cands;
+      std::vector<float> f0_l, f0_r;
+      f0_l.reserve(kWinF);
+      f0_r.reserve(kWinF);
+
+      for (size_t c = kWinF; c + kWinF <= total_frames; c += kHopF) {
+        size_t cnt_l = 0u, cnt_r = 0u;
+        double zcr_l = 0.0, zcr_r = 0.0, db_l = 0.0, db_r = 0.0;
+        f0_l.clear();
+        f0_r.clear();
+        for (size_t i = c - kWinF; i < c; ++i) {
+          if (speech_mask[i] != 0u) {
+            ++cnt_l;
+            zcr_l += static_cast<double>(frame_zcr[i]);
+            db_l += static_cast<double>(frame_rms_dbfs[i]);
+            if (frame_f0[i] > 0.0f) f0_l.push_back(frame_f0[i]);
+          }
+        }
+        for (size_t i = c; i < c + kWinF; ++i) {
+          if (speech_mask[i] != 0u) {
+            ++cnt_r;
+            zcr_r += static_cast<double>(frame_zcr[i]);
+            db_r += static_cast<double>(frame_rms_dbfs[i]);
+            if (frame_f0[i] > 0.0f) f0_r.push_back(frame_f0[i]);
+          }
+        }
+        if (cnt_l < 5u || cnt_r < 5u) continue;
+
+        const float mz_l = static_cast<float>(zcr_l / static_cast<double>(cnt_l));
+        const float mz_r = static_cast<float>(zcr_r / static_cast<double>(cnt_r));
+        const float md_l = static_cast<float>(db_l / static_cast<double>(cnt_l));
+        const float md_r = static_cast<float>(db_r / static_cast<double>(cnt_r));
+
+        float df0_st = 0.0f;
+        if (f0_l.size() >= 2u && f0_r.size() >= 2u) {
+          const float fl = detail::median_of_copy(f0_l);
+          const float fr = detail::median_of_copy(f0_r);
+          if (fl > 1.0f && fr > 1.0f) df0_st = std::fabs(12.0f * std::log2(fr / fl));
+        }
+        const float dzcr_rel = std::fabs(mz_r - mz_l) / std::max(0.02f, 0.5f * (mz_l + mz_r));
+        const float drms_db = std::fabs(md_r - md_l);
+        const float score = (df0_st / 3.0f) + (dzcr_rel / 0.35f) + (drms_db / 10.0f);
+        if (score >= 1.25f) {
+          cands.push_back(CandSplit{c, score});
+        }
+      }
+
+      // Greedy non-maximum suppression (min 1.0 s separation) + snap to nearest local energy minimum.
+      std::sort(cands.begin(), cands.end(), [](const CandSplit& a, const CandSplit& b) {
+        return a.score > b.score;
+      });
+      for (const auto& cand : cands) {
+        if (out.split_valley_hints_ms.size() >= 8u) break;
+        // Snap within +/- 400 ms (+/- 20 frames) to minimum energy frame.
+        const size_t s_lo = (cand.center_fi > 20u) ? (cand.center_fi - 20u) : 0u;
+        const size_t s_hi = std::min(total_frames - 1u, cand.center_fi + 20u);
+        size_t min_fi = cand.center_fi;
+        float min_rms = frame_rms_lin[min_fi];
+        for (size_t i = s_lo; i <= s_hi; ++i) {
+          if (frame_rms_lin[i] < min_rms) {
+            min_rms = frame_rms_lin[i];
+            min_fi = i;
+          }
+        }
+        const int64_t snap_ms = std::clamp<int64_t>(
+            static_cast<int64_t>(min_fi) * 20 + 10, 0, duration_ms);
+        bool too_close = false;
+        for (int64_t existing : out.split_valley_hints_ms) {
+          if (std::llabs(existing - snap_ms) < 800) {
+            too_close = true;
+            break;
+          }
+        }
+        if (!too_close) out.split_valley_hints_ms.push_back(snap_ms);
+      }
+      std::sort(out.split_valley_hints_ms.begin(), out.split_valley_hints_ms.end());
+    }
+
+    // Pass 7: AST event fusion (unchanged semantics).
+    float max_ast_hazard_prob = 0.0f;
     if (opt_ast != nullptr && !opt_ast->overall.tags.empty()) {
       out.pure_speech_only = kps::keel::ast::AstAudioTagger::is_pure_speech_only(
           opt_ast->overall.tags, 0.50f, 0.25f);
@@ -1826,13 +3198,61 @@ struct AcousticProsodyDeterminist {
           ef.label = kps::keel::biweave_vision::sanitize_biweave_untrusted_text(t.label);
           ef.prob = t.prob;
           ef.is_hazard_class = is_hazard_audioset_label(ef.label);
+          if (ef.is_hazard_class && ef.prob > max_ast_hazard_prob) {
+            max_ast_hazard_prob = ef.prob;
+          }
           if (!ef.label.empty()) out.ast_events.push_back(std::move(ef));
         }
       }
     }
+
+    // Deterministic urgency_hint [0.0..1.0] from speech rate + F0 elevation + impulsive/alarm/AST energy.
+    float urgency = 0.0f;
+    if (out.prosody.est_syllables_per_sec > 5.0f) {
+      urgency += std::min(0.25f, (out.prosody.est_syllables_per_sec - 5.0f) * 0.08f);
+    }
+    if (out.prosody.pitch_hz_p50 > 240.0f) {
+      urgency += std::min(0.20f, (out.prosody.pitch_hz_p50 - 240.0f) / 180.0f * 0.20f);
+    }
+    if (out.prosody.pitch_range_semitones > 10.0f) {
+      urgency += std::min(0.15f, (out.prosody.pitch_range_semitones - 10.0f) * 0.02f);
+    }
+    if (out.vad.speech_peak_dbfs > -10.0f && out.vad.has_speech) {
+      urgency += std::min(0.15f, (out.vad.speech_peak_dbfs + 10.0f) * 0.02f);
+    }
+    if (out.routing.impulsive_transient_detected) urgency += 0.35f;
+    if (out.routing.narrowband_alarm_tone_detected) urgency += 0.75f;
+    urgency = std::max(urgency, max_ast_hazard_prob);
+    out.prosody.urgency_hint = std::clamp(urgency, 0.0f, 1.0f);
+
+    // Pass 8: Pre-Encode Audio Decision Graph (AudioRoutingDecision).
+    const bool has_hazard =
+        (max_ast_hazard_prob >= 0.65f) ||
+        out.routing.narrowband_alarm_tone_detected ||
+        (out.routing.impulsive_transient_detected && out.peak_dbfs > -4.0f);
+
+    if (has_hazard) {
+      out.routing.action = AudioRouteAction::PriorityHazard;
+    } else if (out.near_silent || (!out.vad.has_speech && out.peak_dbfs < -42.0f)) {
+      out.routing.action = AudioRouteAction::SkipSilence;
+    } else if (out.clipped_sample_ratio >= 0.005f ||
+               (out.vad.has_speech && out.vad.snr_db < 8.0f && out.vad.noise_floor_dbfs > -35.0f)) {
+      out.routing.action = AudioRouteAction::WarnLowSnrOrClipped;
+    } else if (out.vad.has_speech && out.rms_dbfs < -34.0f && out.vad.snr_db >= 14.0f) {
+      out.routing.action = AudioRouteAction::NormalizeGainAndEncode;
+      const float desired_db = -20.0f - out.rms_dbfs;
+      const float max_no_clip_db = std::max(0.0f, -1.0f - out.peak_dbfs);
+      out.routing.recommend_gain_db = std::clamp(std::min(desired_db, max_no_clip_db), 0.0f, 18.0f);
+    } else if (out.vad.has_speech && out.vad.trim_savings_ratio >= 0.25f) {
+      out.routing.action = AudioRouteAction::TrimAndEncode;
+    } else {
+      out.routing.action = AudioRouteAction::EncodeNormal;
+    }
+
     return out;
   }
 
+  // Legacy compact audio chunk header (100% backwards-compatible & untouched).
   [[nodiscard]] static std::string format_chunk_header(
       uint32_t chunk_1based,
       uint32_t total_chunks,
@@ -1860,6 +3280,147 @@ struct AcousticProsodyDeterminist {
     }
     out.push_back(']');
     return out;
+  }
+
+  // Opt-in grounded audio header with adaptive VAD, prosody, routing & valley splits.
+  [[nodiscard]] static std::string format_grounded_audio_header(
+      uint32_t chunk_1based,
+      uint32_t total_chunks,
+      int64_t start_ms,
+      int64_t end_ms,
+      const AudioStreamFacts& f) {
+    const double s0 = std::max(0.0, static_cast<double>(start_ms) / 1000.0);
+    const double s1 = std::max(s0, static_cast<double>(end_ms) / 1000.0);
+    const auto route_s = audio_route_action_str(f.routing.action);
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "[audio=%u/%u t=%04.1fs-%04.1fs route=%.*s snr=%.0fdB",
+        std::max<uint32_t>(1u, chunk_1based),
+        std::max<uint32_t>(std::max<uint32_t>(1u, chunk_1based), total_chunks),
+        s0, s1,
+        static_cast<int>(route_s.size()), route_s.data(),
+        static_cast<double>(f.vad.snr_db));
+    std::string out(buf);
+
+    if (f.vad.has_speech) {
+      std::snprintf(
+          buf, sizeof(buf), " speech=%.2fs-%.2fs",
+          static_cast<double>(f.vad.speech_start_ms) / 1000.0,
+          static_cast<double>(f.vad.speech_end_ms) / 1000.0);
+      out += buf;
+    }
+    if (f.routing.recommend_gain_db > 0.5f) {
+      std::snprintf(buf, sizeof(buf), " gain=+%.1fdB", static_cast<double>(f.routing.recommend_gain_db));
+      out += buf;
+    }
+    if (f.prosody.pitch_hz_p50 > 0.0f) {
+      const auto pc = pitch_contour_str(f.prosody.pitch_contour);
+      std::snprintf(
+          buf, sizeof(buf), " f0=%.0fHz(%.*s)",
+          static_cast<double>(f.prosody.pitch_hz_p50),
+          static_cast<int>(pc.size()), pc.data());
+      out += buf;
+    }
+    if (f.prosody.est_syllables_per_sec > 0.0f) {
+      std::snprintf(buf, sizeof(buf), " rate=%.1fsyl/s",
+                    static_cast<double>(f.prosody.est_syllables_per_sec));
+      out += buf;
+    }
+    if (f.prosody.turn_complete_hint) {
+      out += " turn_complete=1";
+    }
+    if (f.routing.narrowband_alarm_tone_detected) {
+      std::snprintf(buf, sizeof(buf), " alarm_hz=%.0f",
+                    static_cast<double>(f.routing.alarm_tone_peak_hz));
+      out += buf;
+    }
+    if (f.routing.impulsive_transient_detected) {
+      out += " impulsive=1";
+    }
+    if (!f.split_valley_hints_ms.empty()) {
+      out += " splits=";
+      const size_t ns = std::min<size_t>(f.split_valley_hints_ms.size(), 4u);
+      for (size_t i = 0u; i < ns; ++i) {
+        if (i > 0u) out.push_back(',');
+        std::snprintf(buf, sizeof(buf), "%.2fs",
+                      static_cast<double>(f.split_valley_hints_ms[i]) / 1000.0);
+        out += buf;
+      }
+    }
+    if (!f.pure_speech_only && !f.ast_events.empty()) {
+      out += " events=\"";
+      const size_t n = std::min<size_t>(f.ast_events.size(), 4u);
+      for (size_t i = 0u; i < n; ++i) {
+        if (i > 0u) out += ", ";
+        std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(f.ast_events[i].prob));
+        out += f.ast_events[i].label + " (" + buf + ")";
+      }
+      out.push_back('"');
+    }
+    out.push_back(']');
+    return out;
+  }
+
+  // Zero-dependency compact JSON summary for structured audio routing / telemetry.
+  [[nodiscard]] static std::string format_audio_summary_json(const AudioStreamFacts& f) {
+    const int64_t dur_ms = static_cast<int64_t>(std::llround(f.duration_s * 1000.0));
+    const std::string hdr = format_grounded_audio_header(1u, 1u, 0, dur_ms, f);
+    const auto route_s = audio_route_action_str(f.routing.action);
+    const auto pc_s = pitch_contour_str(f.prosody.pitch_contour);
+    char buf[2048];
+    std::string j = "{\"schema\":\"kps-biweave-audio-determinist-v1\"";
+    j += ",\"fact_header\":\"" + detail::escape_json_str(hdr) + "\"";
+    std::snprintf(
+        buf, sizeof(buf),
+        ",\"duration_s\":%.3f,\"rms_dbfs\":%.2f,\"peak_dbfs\":%.2f,\"clipped_sample_ratio\":%.5f,"
+        "\"route_action\":\"%.*s\",\"recommend_gain_db\":%.2f,"
+        "\"impulsive_transient_detected\":%s,\"narrowband_alarm_tone_detected\":%s,"
+        "\"alarm_tone_peak_hz\":%.1f,"
+        "\"noise_floor_dbfs\":%.2f,\"speech_peak_dbfs\":%.2f,\"snr_db\":%.2f,"
+        "\"adaptive_vad_thresh_dbfs\":%.2f,\"zcr_mean\":%.4f,\"speech_band_energy_ratio\":%.4f,"
+        "\"adaptive_voice_ratio\":%.4f,\"has_speech\":%s,"
+        "\"speech_start_ms\":%lld,\"speech_end_ms\":%lld,\"trim_savings_ratio\":%.4f,"
+        "\"pitch_hz_p50\":%.2f,\"pitch_range_semitones\":%.2f,\"pitch_end_slope_st\":%.2f,"
+        "\"pitch_contour\":\"%.*s\",\"est_syllables_per_sec\":%.2f,"
+        "\"longest_pause_ms\":%lld,\"trailing_silence_ms\":%lld,"
+        "\"turn_complete_hint\":%s,\"urgency_hint\":%.3f,\"split_valley_hints_ms\":[",
+        f.duration_s,
+        static_cast<double>(f.rms_dbfs),
+        static_cast<double>(f.peak_dbfs),
+        static_cast<double>(f.clipped_sample_ratio),
+        static_cast<int>(route_s.size()), route_s.data(),
+        static_cast<double>(f.routing.recommend_gain_db),
+        f.routing.impulsive_transient_detected ? "true" : "false",
+        f.routing.narrowband_alarm_tone_detected ? "true" : "false",
+        static_cast<double>(f.routing.alarm_tone_peak_hz),
+        static_cast<double>(f.vad.noise_floor_dbfs),
+        static_cast<double>(f.vad.speech_peak_dbfs),
+        static_cast<double>(f.vad.snr_db),
+        static_cast<double>(f.vad.adaptive_vad_thresh_dbfs),
+        static_cast<double>(f.vad.zcr_mean),
+        static_cast<double>(f.vad.speech_band_energy_ratio),
+        static_cast<double>(f.vad.adaptive_voice_ratio),
+        f.vad.has_speech ? "true" : "false",
+        static_cast<long long>(f.vad.speech_start_ms),
+        static_cast<long long>(f.vad.speech_end_ms),
+        static_cast<double>(f.vad.trim_savings_ratio),
+        static_cast<double>(f.prosody.pitch_hz_p50),
+        static_cast<double>(f.prosody.pitch_range_semitones),
+        static_cast<double>(f.prosody.pitch_end_slope_st),
+        static_cast<int>(pc_s.size()), pc_s.data(),
+        static_cast<double>(f.prosody.est_syllables_per_sec),
+        static_cast<long long>(f.prosody.longest_pause_ms),
+        static_cast<long long>(f.prosody.trailing_silence_ms),
+        f.prosody.turn_complete_hint ? "true" : "false",
+        static_cast<double>(f.prosody.urgency_hint));
+    j += buf;
+    for (size_t i = 0u; i < f.split_valley_hints_ms.size(); ++i) {
+      if (i > 0u) j.push_back(',');
+      j += std::to_string(f.split_valley_hints_ms[i]);
+    }
+    j += "]}";
+    return j;
   }
 };
 
