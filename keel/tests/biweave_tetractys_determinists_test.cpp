@@ -429,12 +429,266 @@ void test_nano_substrates_dory2_chatml_truncation_and_route_media_gate() {
   std::cout << "[PASS] nano_substrates Dory2ChatMl, has_media piecewise truncation & RouteMediaRequirements\n";
 }
 
+kps::keel::gemma4::ImageBuffer make_solid_shape_f32(
+    const char* shape,
+    std::array<uint8_t, 3> fg,
+    std::array<uint8_t, 3> bg,
+    uint32_t w,
+    uint32_t h) {
+  kps::keel::gemma4::ImageBuffer img;
+  img.width = w;
+  img.height = h;
+  img.rgb_f32.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+  const float br = static_cast<float>(bg[0]) / 255.0f;
+  const float bgc = static_cast<float>(bg[1]) / 255.0f;
+  const float bb = static_cast<float>(bg[2]) / 255.0f;
+  const float fr = static_cast<float>(fg[0]) / 255.0f;
+  const float fgc = static_cast<float>(fg[1]) / 255.0f;
+  const float fb = static_cast<float>(fg[2]) / 255.0f;
+
+  const int32_t mx = static_cast<int32_t>(static_cast<float>(w) * 0.2f);
+  const int32_t my = static_cast<int32_t>(static_cast<float>(h) * 0.2f);
+  const float cx = static_cast<float>(w) * 0.5f;
+  const float cy = static_cast<float>(h) * 0.5f;
+  const float r = static_cast<float>(std::min(w, h)) * 0.3f;
+  const int32_t x0 = mx;
+  const int32_t x1 = static_cast<int32_t>(w) - mx;
+  const int32_t y0 = my;
+  const int32_t y1 = static_cast<int32_t>(h) - my;
+
+  for (uint32_t y = 0u; y < h; ++y) {
+    for (uint32_t x = 0u; x < w; ++x) {
+      bool inside = false;
+      const int32_t xi = static_cast<int32_t>(x);
+      const int32_t yi = static_cast<int32_t>(y);
+      if (std::strcmp(shape, "circle") == 0) {
+        const float dx = static_cast<float>(xi) - cx;
+        const float dy = static_cast<float>(yi) - cy;
+        inside = (dx * dx + dy * dy <= r * r);
+      } else if (std::strcmp(shape, "square") == 0 || std::strcmp(shape, "rectangle") == 0) {
+        inside = (xi >= x0 && xi <= x1 && yi >= y0 && yi <= y1);
+      } else if (std::strcmp(shape, "triangle") == 0) {
+        if (yi >= y0 && yi <= y1) {
+          const float t = static_cast<float>(yi - y0) / static_cast<float>(std::max<int32_t>(1, y1 - y0));
+          const float half = t * (static_cast<float>(x1 - x0) * 0.5f);
+          inside = (std::fabs(static_cast<float>(xi) - cx) <= half);
+        }
+      } else if (std::strcmp(shape, "glyph_zero") == 0) {
+        // Hollow oval ring (non-convex interior -> single_glyph).
+        const float dx = (static_cast<float>(xi) - cx) / (static_cast<float>(w) * 0.16f);
+        const float dy = (static_cast<float>(yi) - cy) / (static_cast<float>(h) * 0.28f);
+        const float d2 = dx * dx + dy * dy;
+        inside = (d2 <= 1.0f && d2 >= 0.36f);
+      }
+      const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+      img.rgb_f32[o + 0u] = inside ? fr : br;
+      img.rgb_f32[o + 1u] = inside ? fgc : bgc;
+      img.rgb_f32[o + 2u] = inside ? fb : bb;
+    }
+  }
+  return img;
+}
+
+kps::keel::gemma4::ImageBuffer make_synthetic_text_plate_f32(
+    uint32_t w, uint32_t h, uint32_t lines, uint32_t chars_per_line, uint32_t glyph_h,
+    uint32_t char_step_x = 16u, uint32_t line_gap_y = 18u, uint32_t glyph_w = 10u) {
+  kps::keel::gemma4::ImageBuffer img;
+  img.width = w;
+  img.height = h;
+  img.rgb_f32.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 252.0f / 255.0f);
+  for (uint32_t row = 0u; row < lines; ++row) {
+    const uint32_t y0 = 28u + row * (glyph_h + line_gap_y);
+    for (uint32_t col = 0u; col < chars_per_line; ++col) {
+      const uint32_t x0 = 32u + col * char_step_x;
+      if (x0 + glyph_w >= w || y0 + glyph_h >= h) continue;
+      for (uint32_t dy = 0u; dy < glyph_h; ++dy) {
+        for (uint32_t dx = 0u; dx < glyph_w; ++dx) {
+          if (dx < 2u || dy < 2u || dy + 2u >= glyph_h) {
+            const size_t o = (static_cast<size_t>(y0 + dy) * static_cast<size_t>(w) +
+                              static_cast<size_t>(x0 + dx)) * 3u;
+            img.rgb_f32[o + 0u] = 24.0f / 255.0f;
+            img.rgb_f32[o + 1u] = 24.0f / 255.0f;
+            img.rgb_f32[o + 2u] = 28.0f / 255.0f;
+          }
+        }
+      }
+    }
+  }
+  return img;
+}
+
+void test_native_cpp_vision_determinists_suite() {
+  bv::PreprocessedBiweaveClip clip{};
+  clip.grid_t = 1;
+  clip.grid_h = 24;
+  clip.grid_w = 24;
+  clip.merged_h = 12;
+  clip.merged_w = 12;
+  clip.num_merged_tokens = 144;
+  std::array<uint8_t, 32> sha{};
+
+  // 1. Palette & purple/violet vs green/blue CIE OKLab discrimination.
+  struct ColorCase {
+    std::array<uint8_t, 3> rgb;
+    tt::NamedColor expected;
+  };
+  const std::array<ColorCase, 12> color_cases = {{
+      {{220, 30, 30}, tt::NamedColor::Red},
+      {{30, 170, 60}, tt::NamedColor::Green},
+      {{40, 80, 220}, tt::NamedColor::Blue},
+      {{230, 200, 40}, tt::NamedColor::Yellow},
+      {{140, 50, 180}, tt::NamedColor::Purple},
+      {{235, 125, 20}, tt::NamedColor::Orange},
+      {{20, 20, 20}, tt::NamedColor::Black},
+      {{250, 250, 250}, tt::NamedColor::White},
+      {{128, 0, 128}, tt::NamedColor::Purple},
+      {{100, 40, 190}, tt::NamedColor::Purple},
+      {{160, 60, 210}, tt::NamedColor::Purple},
+      {{120, 70, 30}, tt::NamedColor::Brown},
+  }};
+  for (const auto& tc : color_cases) {
+    assert(tt::ColorSenseDeterminist::classify_rgb(tc.rgb) == tc.expected);
+  }
+
+  // Purple vs green opponent axis sign.
+  {
+    const auto purple_tri = make_solid_shape_f32("triangle", {140, 50, 180}, {250, 250, 250}, 384, 384);
+    const auto green_tri = make_solid_shape_f32("triangle", {30, 170, 60}, {250, 250, 250}, 384, 384);
+    const auto rp = tt::VisualGeometryDeterminist::analyze(purple_tri, clip, 1u, 1u, sha);
+    const auto rg = tt::VisualGeometryDeterminist::analyze(green_tri, clip, 1u, 1u, sha);
+    assert(rp.color.primary_fg.name == tt::NamedColor::Purple);
+    assert(rg.color.primary_fg.name == tt::NamedColor::Green);
+    assert(rp.color.purple_vs_green_oklab_axis > 0.15f);
+    assert(rg.color.purple_vs_green_oklab_axis < -0.15f);
+    assert(rp.geometry.layout_class == tt::ShapeLayoutClass::Triangle);
+    assert(rg.geometry.layout_class == tt::ShapeLayoutClass::Triangle);
+    assert(rp.text_budget.recommended_vision_max_tokens == tt::kBiweaveTierTriage);
+  }
+
+  // Dark background + bright purple foreground.
+  {
+    const auto dark_bg = make_solid_shape_f32("circle", {140, 50, 180}, {15, 15, 18}, 256, 256);
+    const auto rd = tt::VisualGeometryDeterminist::analyze(dark_bg, clip, 1u, 1u, sha);
+    assert(rd.color.background_name == tt::NamedColor::Black);
+    assert(rd.color.primary_fg.name == tt::NamedColor::Purple);
+    assert(rd.geometry.layout_class == tt::ShapeLayoutClass::Circle);
+  }
+
+  // 2. All 6 geometry / layout classes: circle, square, rectangle, triangle, single_glyph, text_document.
+  {
+    const auto c_img = make_solid_shape_f32("circle", {220, 30, 30}, {250, 250, 250}, 384, 384);
+    const auto s_img = make_solid_shape_f32("square", {30, 170, 60}, {250, 250, 250}, 384, 384);
+    const auto r_img = make_solid_shape_f32("rectangle", {40, 80, 220}, {250, 250, 250}, 512, 256);
+    const auto t_img = make_solid_shape_f32("triangle", {235, 125, 20}, {250, 250, 250}, 384, 384);
+    const auto g_img = make_solid_shape_f32("glyph_zero", {140, 50, 180}, {250, 250, 250}, 384, 384);
+    const auto d_img = make_synthetic_text_plate_f32(640, 384, 4, 24, 18);
+
+    assert(tt::VisualGeometryDeterminist::analyze(c_img, clip, 1u, 1u, sha).geometry.layout_class ==
+           tt::ShapeLayoutClass::Circle);
+    assert(tt::VisualGeometryDeterminist::analyze(s_img, clip, 1u, 1u, sha).geometry.layout_class ==
+           tt::ShapeLayoutClass::Square);
+    assert(tt::VisualGeometryDeterminist::analyze(r_img, clip, 1u, 1u, sha).geometry.layout_class ==
+           tt::ShapeLayoutClass::Rectangle);
+    assert(tt::VisualGeometryDeterminist::analyze(t_img, clip, 1u, 1u, sha).geometry.layout_class ==
+           tt::ShapeLayoutClass::Triangle);
+
+    const auto rg = tt::VisualGeometryDeterminist::analyze(g_img, clip, 1u, 1u, sha);
+    assert(rg.geometry.layout_class == tt::ShapeLayoutClass::SingleGlyph);
+    assert(rg.color.primary_fg.name == tt::NamedColor::Purple);
+    assert(rg.text_budget.recommended_vision_max_tokens == tt::kBiweaveTierTriage);
+    assert(rg.text_budget.roi_plan.has_value() && rg.text_budget.roi_plan->recommend_crop);
+    assert(rg.text_budget.roi_plan->linear_zoom_gain > 1.4f);
+
+    const auto rd = tt::VisualGeometryDeterminist::analyze(d_img, clip, 1u, 1u, sha);
+    assert(rd.geometry.layout_class == tt::ShapeLayoutClass::TextDocument);
+    assert(rd.text_budget.recommended_vision_max_tokens == tt::kBiweaveTierFine);
+    // Sparse-ink (<5% black on white) regression: must NOT falsely trigger low_contrast_warning!
+    assert(!rd.low_contrast_warning);
+    assert(!rd.text_budget.low_contrast_warning);
+    assert(rd.text_budget.roi_plan.has_value() && rd.text_budget.roi_plan->recommend_crop);
+    assert(rd.text_budget.roi_plan->linear_zoom_gain > 1.2f);
+    assert(rd.text_budget.est_text_line_count >= 3u);
+    assert(rd.text_budget.est_glyph_height_px > 0.0f && rd.text_budget.est_glyph_height_px < 28.0f);
+
+    // Tight ROI cropper returns valid non-empty cropped sub-image.
+    const auto cropped = tt::VisualRoiCropper::crop(d_img, rd.text_budget.roi_plan->crop_rect);
+    assert(cropped.width == rd.text_budget.roi_plan->crop_rect.width());
+    assert(cropped.height == rd.text_budget.roi_plan->crop_rect.height());
+    assert(cropped.rgb_f32.size() ==
+           static_cast<size_t>(cropped.width) * static_cast<size_t>(cropped.height) * 3u);
+  }
+
+  // 3. Washed-out fog MUST trigger low_contrast_warning + LowContrastWarning escalation.
+  {
+    const auto fog = make_solid_shape_f32("circle", {132, 132, 132}, {140, 140, 140}, 256, 256);
+    const auto rf = tt::VisualGeometryDeterminist::analyze(fog, clip, 1u, 1u, sha);
+    assert(rf.low_contrast_warning);
+    assert(rf.text_budget.low_contrast_warning);
+    bool has_lc_reason = false;
+    for (auto r : rf.text_budget.escalation_reasons) {
+      if (r == tt::EscalationReason::LowContrastWarning) has_lc_reason = true;
+    }
+    assert(has_lc_reason);
+  }
+
+  // 4. Medium text -> tier 384 (Inspect); high-res dense document -> tier 1024 (Ultra).
+  {
+    const auto med = make_synthetic_text_plate_f32(640, 384, 2, 8, 30);
+    const auto rm = tt::VisualGeometryDeterminist::analyze(med, clip, 1u, 1u, sha);
+    assert(rm.geometry.layout_class == tt::ShapeLayoutClass::TextDocument);
+    assert(rm.text_budget.recommended_vision_max_tokens == tt::kBiweaveTierInspect);
+
+    const auto dense_hi = make_synthetic_text_plate_f32(1600, 1000, 14, 36, 24, 40u, 40u, 18u);
+    const auto rh = tt::VisualGeometryDeterminist::analyze(dense_hi, clip, 1u, 1u, sha);
+    assert(rh.geometry.layout_class == tt::ShapeLayoutClass::TextDocument);
+    assert(rh.text_budget.recommended_vision_max_tokens == tt::kBiweaveTierUltra);
+  }
+
+  // 5. Grounded header + JSON summary + ImageBuffer vs Rgb8View parity.
+  {
+    const auto tri = make_solid_shape_f32("triangle", {140, 50, 180}, {250, 250, 250}, 384, 384);
+    const auto r_f32 = tt::VisualGeometryDeterminist::analyze(tri, clip, 1u, 1u, sha);
+
+    std::vector<uint8_t> rgb8(tri.rgb_f32.size());
+    for (size_t i = 0u; i < tri.rgb_f32.size(); ++i) {
+      rgb8[i] = static_cast<uint8_t>(std::clamp(tri.rgb_f32[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+    const auto r_u8 = tt::VisualGeometryDeterminist::analyze_rgb8(
+        tt::Rgb8View{tri.width, tri.height, rgb8.data()}, 1u, 1u, tt::kBiweaveTierFine);
+
+    assert(r_f32.color.primary_fg.name == r_u8.color.primary_fg.name);
+    assert(r_f32.geometry.layout_class == r_u8.geometry.layout_class);
+    assert(r_f32.text_budget.recommended_vision_max_tokens ==
+           r_u8.text_budget.recommended_vision_max_tokens);
+
+    // Legacy format_header stays unchanged; format_grounded_header carries full facts.
+    assert(tt::VisualGeometryDeterminist::format_header(r_f32) ==
+           "[img=1/1 grid=12x12 px=384x384]");
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header(r_f32);
+    assert(gh.find("fg_color=purple(") != std::string::npos);
+    assert(gh.find("bg=white") != std::string::npos);
+    assert(gh.find("shape=triangle") != std::string::npos);
+    assert(gh.find("tier=144]") != std::string::npos);
+
+    const std::string js = tt::VisualGeometryDeterminist::format_summary_json(r_f32);
+    kps::keel::gemma4::JsonValue parsed;
+    std::string jerr;
+    assert(kps::keel::gemma4::parse_json(js, parsed, jerr));
+    assert(js.find("\"primary_fg_color\":\"purple\"") != std::string::npos);
+    assert(js.find("\"layout_class\":\"triangle\"") != std::string::npos);
+    assert(js.find("\"recommended_vision_max_tokens\":144") != std::string::npos);
+  }
+
+  std::cout << "[PASS] Native C++20 Vision Determinists (p99-p01 contrast, HSV+OKLab, 6 shapes, ROI crop, escalation, JSON)\n";
+}
+
 }  // namespace
 
 int main() {
   test_modality_bank_and_trap4_gamma_guard();
   test_tetractys_media_determinists_and_urgency_floor();
   test_nano_substrates_dory2_chatml_truncation_and_route_media_gate();
+  test_native_cpp_vision_determinists_suite();
   std::cout << "ALL BIWEAVE TETRACTYS DETERMINISTS TESTS PASSED\n";
   return 0;
 }
