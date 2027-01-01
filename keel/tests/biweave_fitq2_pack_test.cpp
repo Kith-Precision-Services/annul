@@ -336,7 +336,7 @@ void test_tiny_qwen3_aut(const fs::path& tmp_root) {
   bf::BiweavePackOptions opts;
   opts.arch = bf::BiweaveArch::Qwen3Aut;
   opts.model_path = st_path;
-  opts.targets = {"q8_0", "t5p5", "3.50", "2.50"};
+  opts.targets = {"q8_0", "6.00", "t5p5", "3.50", "2.50"};
   opts.out_gguf = dir / "tiny_aut_2p50.gguf";
   opts.dump_bank_json = dir / "tiny_aut_bank.json";
   opts.conv_out_floor = df::Dory2MatFormat::Fitq2T5p5;
@@ -348,33 +348,44 @@ void test_tiny_qwen3_aut(const fs::path& tmp_root) {
   bf::SweepReport rep;
   std::string err;
   assert(bf::run_biweave_fitq2_sweep_and_pack(opts, rep, err));
-  assert(rep.rows.size() == 4u);
+  assert(rep.rows.size() == 5u);
   assert(rep.rows[0].mean_cos > 0.999);  // q8_0
-  assert(rep.rows[1].mean_cos > 0.995);  // t5p5
+  assert(rep.rows[2].mean_cos > 0.995);  // t5p5
 
   // Verify conv_out is NEVER below T5P5 even at aggressive target 2.50!
   for (const auto& r : rep.rows) {
     const auto fmt = r.assigned_formats.at("conv_out.weight");
     assert(fmt == df::Dory2MatFormat::Fitq2T5p5 || fmt == df::Dory2MatFormat::Q8_0);
   }
-  // Verify proj1 & proj2 were included in the quantized bank
-  assert(rep.rows[2].assigned_formats.count("proj1.weight") == 1u);
-  assert(rep.rows[2].assigned_formats.count("proj2.weight") == 1u);
+  // Verify high-BPW target (>= 5.55) starts at Fitq2T5p5 so no matrix is stranded below T5p5
+  for (const auto& kv : rep.rows[1].assigned_formats) {
+    assert(kv.second == df::Dory2MatFormat::Fitq2T5p5 || kv.second == df::Dory2MatFormat::Q8_0);
+  }
+  // Verify default (include_native_proj=false) excludes dead proj1 & proj2 (strict 393-tensor trunk)
+  assert(rep.rows[3].assigned_formats.count("proj1.weight") == 0u);
+  assert(rep.rows[3].assigned_formats.count("proj2.weight") == 0u);
   // Verify SC drift healing ran and accepted matrices without regression
-  assert(rep.rows[3].sc_healed_total > 0u);
+  assert(rep.rows[4].sc_healed_total > 0u);
 
   df::GgufParsedFile parsed;
   assert(df::parse_gguf_header(opts.out_gguf.string(), parsed, err));
   assert(parsed.kvs.at("general.architecture").str_val == "biweave_qwen3_aut");
-  assert(parsed.kvs.at("biweave.has_native_proj").bool_val == true);
+  assert(parsed.kvs.at("biweave.has_native_proj").bool_val == false);
   assert(parsed.tensors.at("conv2d1.weight").dtype == df::kGgufTypeBF16);
   assert(parsed.tensors.at("conv2d2.weight").dtype == df::kGgufTypeBF16);
   assert(parsed.tensors.at("conv2d3.weight").dtype == df::kGgufTypeBF16);
   assert(parsed.tensors.at("conv_out.weight").dtype == df::kGgufTypeI8);
 
-  std::printf("[PASS] test_tiny_qwen3_aut (conv_out_floor=T5P5, sc=%zu/%zu, q8_cos=%.6f, 2.50_cos=%.6f)\n",
-              rep.rows[3].sc_healed_accepted, rep.rows[3].sc_healed_total,
-              rep.rows[0].mean_cos, rep.rows[3].mean_cos);
+  // Verify opt-in --include-native-proj loads proj1 & proj2 when requested
+  bf::detail::BiweavePackModel optin_model;
+  assert(bf::detail::load_qwen3_aut_pack_model(
+      st_path, df::Dory2MatFormat::Fitq2T5p5, optin_model, err, std::nullopt, true));
+  assert(optin_model.aut_has_native_proj == true);
+  assert(optin_model.head_proj1_idx >= 0 && optin_model.head_proj2_idx >= 0);
+
+  std::printf("[PASS] test_tiny_qwen3_aut (conv_out_floor=T5P5, default_no_native_proj=ok, sc=%zu/%zu, q8_cos=%.6f, 2.50_cos=%.6f)\n",
+              rep.rows[4].sc_healed_accepted, rep.rows[4].sc_healed_total,
+              rep.rows[0].mean_cos, rep.rows[4].mean_cos);
 }
 
 // ============================================================================

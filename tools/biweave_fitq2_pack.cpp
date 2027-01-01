@@ -42,7 +42,9 @@ void print_usage(const char* prog) {
       << "  --sc-damp <f>             SC drift healing relative ridge damping (default: 0.02)\n"
       << "  --no-sc-heal              Disable sequential SC student-activation drift healing\n"
       << "  --no-ca-relax             Disable 1D CA iso-budget valley relaxation\n"
+      << "  --min-tier <tier>         Global min FITQ2 tier: t2|t2p5|t3|t3p5|t5p5|q8_0 (default: t2)\n"
       << "  --conv-out-floor <tier>   qwen3_aut conv_out floor: t5p5 | q8_0 (default: t5p5)\n"
+      << "  --include-native-proj     qwen3_aut: include native proj1/proj2 (default: false, 393-tensor trunk)\n"
       << "  --threads <N>             Worker threads (default: hardware_concurrency)\n"
       << "  --csv                     Also print raw CSV comparison table\n"
       << "  --no-verify               Skip post-write GGUF round-trip verification\n"
@@ -127,6 +129,16 @@ int main(int argc, char** argv) {
       opts.enable_sc_heal = false;
     } else if (arg == "--no-ca-relax") {
       opts.enable_ca_relax = false;
+    } else if (arg == "--min-tier") {
+      const char* v = need_val("--min-tier");
+      auto fmt = df::dory2_format_from_name(v);
+      if (!fmt) {
+        std::cerr << "error: unknown --min-tier '" << v << "' (expected t2|t2p5|t3|t3p5|t5p5|q8_0)\n";
+        return 2;
+      }
+      opts.min_tier = *fmt;
+    } else if (arg == "--include-native-proj") {
+      opts.include_native_proj = true;
     } else if (arg == "--conv-out-floor") {
       const std::string v = need_val("--conv-out-floor");
       if (v == "q8_0" || v == "Q8_0") {

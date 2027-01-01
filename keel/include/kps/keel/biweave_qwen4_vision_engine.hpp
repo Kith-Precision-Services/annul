@@ -56,6 +56,8 @@ struct BiweaveQwen4LayerPtrs {
 
 struct BiweaveQwen4WeightsLayout {
   BiweaveQwen4VisionConfig cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15();
+  bool is_q8_gguf = false;
+  int32_t intermediate_size_padded = 0;
   uint64_t slab_base_va = 0;
   size_t total_bytes = 0;
   size_t bound_tensor_count = 0;
@@ -181,6 +183,16 @@ namespace detail {
   float f = 0.0f;
   std::memcpy(&f, &u, sizeof(float));
   return f;
+}
+
+[[nodiscard]] inline uint16_t f32_to_bf16_rn(float f) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(uint32_t));
+  if ((u & 0x7F800000u) == 0x7F800000u) {
+    return static_cast<uint16_t>((u >> 16u) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+  }
+  const uint32_t lsb = (u >> 16u) & 1u;
+  return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16u);
 }
 
 [[nodiscard]] inline uint16_t load_le16(const uint8_t* p) noexcept {
@@ -565,6 +577,118 @@ struct BiweaveQwen4HostTrunk {
   out.is_q8_gguf = true;
   out.bound_tensor_count = ar.tensor_count();
   out.trunk_bf16_bytes = ar.file_bytes();
+  return true;
+}
+
+// Loads a Q8_0 GGUF Qwen4-35B-A3B ViT trunk into a single contiguous GPU slab (or host-offload
+// streaming buffer): Q8_0 linear weights are stored raw for on-the-fly `k_biweave_dequant_q8_0_to_bf16`
+// into an L2/MALL scratch tile, while norms/biases/patch_embed/pos_embed are packed in BF16 so all
+// existing GPU vision kernels run unchanged.
+template <typename AllocFn, typename H2dFn>
+[[nodiscard]] inline bool load_biweave_qwen4_q8_weights_to_slab(
+    const std::filesystem::path& path,
+    BiweaveQwen4WeightsLayout& out,
+    AllocFn&& alloc_slab,
+    H2dFn&& h2d_slab,
+    std::string& err,
+    const BiweaveQwen4VisionConfig& cfg = BiweaveQwen4VisionConfig::ForMuseGlimmer15()) {
+  const std::filesystem::path resolved = resolve_biweave_trunk_path(path);
+  if (resolved.empty() || !biweave_q8::is_gguf_file(resolved)) {
+    err = "BiweaveQwen4Vision: Q8_0 GGUF trunk not found at " + path.string();
+    return false;
+  }
+  BiweaveQwen4HostTrunk host;
+  if (!load_biweave_qwen4_trunk_gguf(resolved, host, err, cfg)) return false;
+  if (host.cfg.num_layers <= 0 ||
+      host.cfg.num_layers > static_cast<int32_t>(out.layers.size())) {
+    err = "BiweaveQwen4Vision GGUF: unsupported num_layers=" + std::to_string(host.cfg.num_layers);
+    return false;
+  }
+
+  struct CopyOp {
+    const uint8_t* src = nullptr;
+    size_t n_bytes = 0;
+    uint64_t* dst_va = nullptr;
+    size_t off = 0;
+  };
+  std::vector<CopyOp> ops;
+  ops.reserve(460);
+  std::vector<std::vector<uint16_t>> bf16_owned;
+  bf16_owned.reserve(320);
+  size_t total = 0;
+  auto align256 = [](size_t v) noexcept { return (v + 255u) & ~size_t{255u}; };
+
+  out = BiweaveQwen4WeightsLayout{};
+  out.cfg = host.cfg;
+  out.is_q8_gguf = true;
+  out.intermediate_size_padded = host.intermediate_size_padded;
+  out.bound_tensor_count = host.bound_tensor_count;
+
+  auto push_bytes = [&](const uint8_t* src, size_t n_bytes, uint64_t* dst_va) {
+    const size_t off = align256(total);
+    total = off + n_bytes;
+    ops.push_back(CopyOp{src, n_bytes, dst_va, off});
+  };
+  auto push_f32_as_bf16 = [&](const std::vector<float>& vals, uint64_t* dst_va) {
+    std::vector<uint16_t> buf(vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) buf[i] = detail::f32_to_bf16_rn(vals[i]);
+    bf16_owned.push_back(std::move(buf));
+    const auto& stored = bf16_owned.back();
+    push_bytes(reinterpret_cast<const uint8_t*>(stored.data()), stored.size() * 2u, dst_va);
+  };
+
+  const size_t pe3d_bytes = static_cast<size_t>(host.cfg.hidden_size) *
+                            static_cast<size_t>(host.cfg.patch_dim_3d()) * 2u;
+  const size_t pos_bytes = static_cast<size_t>(host.cfg.num_position_embeddings) *
+                           static_cast<size_t>(host.cfg.hidden_size) * 2u;
+
+  out.pre_off = 0u;
+  push_bytes(host.patch_embed_3d_w, pe3d_bytes, &out.patch_embed_3d_w);
+  push_f32_as_bf16(host.patch_embed_b_f32, &out.patch_embed_b);
+  push_bytes(host.pos_embed_w, pos_bytes, &out.pos_embed_w);
+  push_bytes(reinterpret_cast<const uint8_t*>(host.patch_embed_2d_f32.data()),
+             host.patch_embed_2d_f32.size() * sizeof(float), &out.patch_embed_2d_f32);
+  total = align256(total);
+  out.pre_bytes = total - out.pre_off;
+
+  for (int32_t l = 0; l < host.cfg.num_layers; ++l) {
+    out.layer_offs[static_cast<size_t>(l)] = total;
+    const auto& src = host.q8_layers[static_cast<size_t>(l)];
+    auto& dst = out.layers[static_cast<size_t>(l)];
+    push_f32_as_bf16(src.norm1_w, &dst.norm1_w);
+    push_f32_as_bf16(src.norm1_b, &dst.norm1_b);
+    push_bytes(src.q_w.data, src.q_w.byte_size, &dst.q_w);
+    push_bytes(src.k_w.data, src.k_w.byte_size, &dst.k_w);
+    push_bytes(src.v_w.data, src.v_w.byte_size, &dst.v_w);
+    push_f32_as_bf16(src.q_b, &dst.q_b);
+    push_f32_as_bf16(src.k_b, &dst.k_b);
+    push_f32_as_bf16(src.v_b, &dst.v_b);
+    push_bytes(src.proj_w.data, src.proj_w.byte_size, &dst.proj_w);
+    push_f32_as_bf16(src.proj_b, &dst.proj_b);
+    push_f32_as_bf16(src.norm2_w, &dst.norm2_w);
+    push_f32_as_bf16(src.norm2_b, &dst.norm2_b);
+    push_bytes(src.fc1_w.data, src.fc1_w.byte_size, &dst.fc1_w);
+    push_f32_as_bf16(src.fc1_b, &dst.fc1_b);
+    push_bytes(src.fc2_w.data, src.fc2_w.byte_size, &dst.fc2_w);
+    push_f32_as_bf16(src.fc2_b, &dst.fc2_b);
+    total = align256(total);
+    out.layer_bytes[static_cast<size_t>(l)] = total - out.layer_offs[static_cast<size_t>(l)];
+  }
+
+  out.post_off = total;
+  push_f32_as_bf16(host.merger_norm_w_f32, &out.merger_norm_w);
+  push_f32_as_bf16(host.merger_norm_b_f32, &out.merger_norm_b);
+  total = align256(total);
+  out.post_bytes = total - out.post_off;
+
+  uint64_t slab_va = 0;
+  if (!alloc_slab(total, &slab_va, err)) return false;
+  out.slab_base_va = slab_va;
+  out.total_bytes = total;
+  for (const auto& op : ops) {
+    if (!h2d_slab(slab_va + op.off, op.src, op.n_bytes, err)) return false;
+    *op.dst_va = slab_va + op.off;
+  }
   return true;
 }
 

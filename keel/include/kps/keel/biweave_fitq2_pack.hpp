@@ -131,7 +131,9 @@ struct BiweavePackOptions {
   bool enable_sc_heal = true;
   bool enable_ca_relax = true;
   double ca_valley_floor_bpw = 3.25;
+  Dory2MatFormat min_tier = Dory2MatFormat::Fitq2T2;          // global floor (e.g. t3p5 skips slow CPU SyAv)
   Dory2MatFormat conv_out_floor = Dory2MatFormat::Fitq2T5p5;  // T5p5 or Q8_0
+  bool include_native_proj = false;  // qwen3_aut: false ignores dead proj1/proj2 to match 393-tensor contract
   std::int32_t calib_clips = 0;      // 0 = auto per arch
   std::int32_t holdout_clips = 0;    // 0 = auto per arch
   std::int64_t calib_max_pixels = 65536;
@@ -1476,7 +1478,8 @@ inline void push_unquant_bf16(BiweavePackModel& m, std::string name,
     Dory2MatFormat conv_out_floor,
     BiweavePackModel& out,
     std::string& err,
-    std::optional<biweave_audio::BiweaveQwen3AudioConfig> cfg_override = std::nullopt) {
+    std::optional<biweave_audio::BiweaveQwen3AudioConfig> cfg_override = std::nullopt,
+    bool include_native_proj = false) {
   const std::filesystem::path resolved = resolve_qwen3_audio_path(path);
   if (resolved.empty()) {
     err = "qwen3_aut: no trunk safetensors found at " + path.string();
@@ -1673,39 +1676,43 @@ inline void push_unquant_bf16(BiweavePackModel& m, std::string name,
                           biweave_shared_suh_seed(BiweaveArch::Qwen3Aut, l, 4u), f2_w);
   }
 
-  // Optional native proj1 [D, D] + proj2 [P2_out, D] (quantized with real Hessians when present).
-  const auto* p1_w = find_t("proj1.weight");
-  const auto* p1_b = find_t("proj1.bias");
-  const auto* p2_w = find_t("proj2.weight");
-  const auto* p2_b = find_t("proj2.bias");
-  if (p1_w && p1_b && p2_w && p2_b && p1_w->shape.size() == 2u && p2_w->shape.size() == 2u &&
-      (p1_w->shape[0] % 16) == 0 && (p1_w->shape[1] % 128) == 0 &&
-      (p2_w->shape[0] % 16) == 0 && (p2_w->shape[1] % 128) == 0) {
-    out.aut_has_native_proj = true;
-    out.aut_proj1_b = tensor_view_to_f32(*p1_b);
-    out.aut_proj2_b = tensor_view_to_f32(*p2_b);
-    push_unquant_f32(out, "proj1.bias", p1_b->shape, out.aut_proj1_b);
-    push_unquant_f32(out, "proj2.bias", p2_b->shape, out.aut_proj2_b);
+  // Optional native proj1 [D, D] + proj2 [P2_out, D]: ignored by default so the packed trunk
+  // matches Biweave's strict 393-tensor ln_post ([N, 1024]) contract (like ViT ignoring merger.mlp.*).
+  // Pass --include-native-proj to opt in for standalone Qwen3-ASR projector quantization.
+  if (include_native_proj) {
+    const auto* p1_w = find_t("proj1.weight");
+    const auto* p1_b = find_t("proj1.bias");
+    const auto* p2_w = find_t("proj2.weight");
+    const auto* p2_b = find_t("proj2.bias");
+    if (p1_w && p1_b && p2_w && p2_b && p1_w->shape.size() == 2u && p2_w->shape.size() == 2u &&
+        (p1_w->shape[0] % 16) == 0 && (p1_w->shape[1] % 128) == 0 &&
+        (p2_w->shape[0] % 16) == 0 && (p2_w->shape[1] % 128) == 0) {
+      out.aut_has_native_proj = true;
+      out.aut_proj1_b = tensor_view_to_f32(*p1_b);
+      out.aut_proj2_b = tensor_view_to_f32(*p2_b);
+      push_unquant_f32(out, "proj1.bias", p1_b->shape, out.aut_proj1_b);
+      push_unquant_f32(out, "proj2.bias", p2_b->shape, out.aut_proj2_b);
 
-    QuantMatrixSpec sp1;
-    sp1.name = "proj1.weight";
-    sp1.layer = n_layers;
-    sp1.rows = static_cast<std::uint32_t>(p1_w->shape[0]);
-    sp1.cols = static_cast<std::uint32_t>(p1_w->shape[1]);
-    sp1.suh_seed = biweave_shared_suh_seed(BiweaveArch::Qwen3Aut, n_layers, 6u);
-    sp1.weight_f32 = tensor_view_to_f32(*p1_w);
-    out.head_proj1_idx = static_cast<std::int32_t>(out.matrices.size());
-    out.matrices.push_back(std::move(sp1));
+      QuantMatrixSpec sp1;
+      sp1.name = "proj1.weight";
+      sp1.layer = n_layers;
+      sp1.rows = static_cast<std::uint32_t>(p1_w->shape[0]);
+      sp1.cols = static_cast<std::uint32_t>(p1_w->shape[1]);
+      sp1.suh_seed = biweave_shared_suh_seed(BiweaveArch::Qwen3Aut, n_layers, 6u);
+      sp1.weight_f32 = tensor_view_to_f32(*p1_w);
+      out.head_proj1_idx = static_cast<std::int32_t>(out.matrices.size());
+      out.matrices.push_back(std::move(sp1));
 
-    QuantMatrixSpec sp2;
-    sp2.name = "proj2.weight";
-    sp2.layer = n_layers;
-    sp2.rows = static_cast<std::uint32_t>(p2_w->shape[0]);
-    sp2.cols = static_cast<std::uint32_t>(p2_w->shape[1]);
-    sp2.suh_seed = biweave_shared_suh_seed(BiweaveArch::Qwen3Aut, n_layers, 7u);
-    sp2.weight_f32 = tensor_view_to_f32(*p2_w);
-    out.head_proj2_idx = static_cast<std::int32_t>(out.matrices.size());
-    out.matrices.push_back(std::move(sp2));
+      QuantMatrixSpec sp2;
+      sp2.name = "proj2.weight";
+      sp2.layer = n_layers;
+      sp2.rows = static_cast<std::uint32_t>(p2_w->shape[0]);
+      sp2.cols = static_cast<std::uint32_t>(p2_w->shape[1]);
+      sp2.suh_seed = biweave_shared_suh_seed(BiweaveArch::Qwen3Aut, n_layers, 7u);
+      sp2.weight_f32 = tensor_view_to_f32(*p2_w);
+      out.head_proj2_idx = static_cast<std::int32_t>(out.matrices.size());
+      out.matrices.push_back(std::move(sp2));
+    }
   }
   return true;
 }
@@ -2868,12 +2875,25 @@ inline bool plan_biweave_target(const BiweavePackModel& model,
 
   for (std::size_t m = 0u; m < n_mat; ++m) {
     ladders[m] = tiers_for_matrix(model.matrices[m]);
-    // Start at T3p5 (or lowest allowed if min_format > T3p5)
+    // For high-BPW targets (>= 5.55), start at T5p5 so Q8_0 promotions can never starve T3p5 -> T5p5.
+    // Otherwise start at T3p5 (or lowest allowed if min_format > start tier).
+    const Dory2MatFormat preferred_start =
+        (target_bpw >= 5.55) ? Dory2MatFormat::Fitq2T5p5 : Dory2MatFormat::Fitq2T3p5;
     std::size_t start_idx = 0u;
+    bool found_preferred = false;
     for (std::size_t ti = 0u; ti < ladders[m].size(); ++ti) {
-      if (ladders[m][ti] == Dory2MatFormat::Fitq2T3p5) {
+      if (ladders[m][ti] == preferred_start) {
         start_idx = ti;
+        found_preferred = true;
         break;
+      }
+    }
+    if (!found_preferred && preferred_start == Dory2MatFormat::Fitq2T5p5) {
+      for (std::size_t ti = 0u; ti < ladders[m].size(); ++ti) {
+        if (ladders[m][ti] == Dory2MatFormat::Fitq2T3p5) {
+          start_idx = ti;
+          break;
+        }
       }
     }
     cur_ti[m] = start_idx;
@@ -3734,12 +3754,27 @@ inline std::string json_escape(std::string_view s) {
   if (opts.arch == BiweaveArch::Qwen4Vit) {
     if (!detail::load_qwen4_vit_pack_model(opts.model_path, model, err)) return false;
   } else if (opts.arch == BiweaveArch::Qwen3Aut) {
-    if (!detail::load_qwen3_aut_pack_model(opts.model_path, opts.conv_out_floor, model, err)) {
+    if (!detail::load_qwen3_aut_pack_model(opts.model_path, opts.conv_out_floor, model, err,
+                                           std::nullopt, opts.include_native_proj)) {
       return false;
     }
   } else {
     if (!detail::load_ast_pack_model(opts.model_path, model, err)) return false;
   }
+  const double global_floor_bpw = dory2_fitq2::dory2_format_nominal_bpw(opts.min_tier);
+  for (auto& sp : model.matrices) {
+    if (dory2_fitq2::dory2_format_nominal_bpw(sp.min_format) + 1e-9 < global_floor_bpw) {
+      sp.min_format = opts.min_tier;
+    }
+  }
+  const auto t_start = std::chrono::steady_clock::now();
+  auto elapsed_sec = [&]() -> double {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+  };
+  std::fprintf(stderr, "[biweave-fitq2 +%.1fs] loaded %s (%zu matrices, min_tier=%s)\n",
+               elapsed_sec(), biweave_arch_name(opts.arch), model.matrices.size(),
+               dory2_fitq2::dory2_format_name(opts.min_tier));
+  std::fflush(stderr);
 
   std::vector<detail::PrecomputedClip> calib_clips, holdout_clips;
   if (opts.arch == BiweaveArch::Qwen4Vit) {
@@ -3751,6 +3786,9 @@ inline std::string json_escape(std::string_view s) {
     err = "calibration or holdout clip set is empty";
     return false;
   }
+  std::fprintf(stderr, "[biweave-fitq2 +%.1fs] precomputed %zu calib + %zu holdout clips\n",
+               elapsed_sec(), calib_clips.size(), holdout_clips.size());
+  std::fflush(stderr);
 
   // Stage 1: Teacher Hessians + Teacher Holdout Reference
   std::vector<detail::MatrixHessian> hessians;
@@ -3766,6 +3804,9 @@ inline std::string json_escape(std::string_view s) {
     model.run_from_layer(-1, holdout_clips[ci], {}, nullptr, teacher_holdout_out[ci], r, d, n_threads);
     teacher_holdout_shapes[ci] = {r, d};
   }
+  std::fprintf(stderr, "[biweave-fitq2 +%.1fs] collected teacher Hessians + holdout ref; starting bank + Cut-1...\n",
+               elapsed_sec());
+  std::fflush(stderr);
 
   // Stage 2: Multi-tier bank + Cut-1 sensitivity
   out_report = SweepReport{};
@@ -3779,6 +3820,9 @@ inline std::string json_escape(std::string_view s) {
                                          teacher_calib_out, opts, out_report.bank, err)) {
     return false;
   }
+  std::fprintf(stderr, "[biweave-fitq2 +%.1fs] bank + Cut-1 complete; running %zu sweep targets...\n",
+               elapsed_sec(), opts.targets.empty() ? 5u : opts.targets.size());
+  std::fflush(stderr);
 
   // Total unquantized byte overhead (for realistic size_mib & total effective_bpw)
   std::uint64_t unquant_bytes = 0u;
@@ -3802,6 +3846,11 @@ inline std::string json_escape(std::string_view s) {
                                      planned_bpw, err)) {
       return false;
     }
+
+    std::fprintf(stderr,
+                 "[biweave-fitq2 +%.1fs] target %zu/%zu (%s) starting (planned=%.3f bpw)...\n",
+                 elapsed_sec(), ti + 1u, targets.size(), tstr.c_str(), planned_bpw);
+    std::fflush(stderr);
 
     std::vector<std::vector<std::uint8_t>> final_blobs;
     std::vector<std::vector<float>> final_deq;
