@@ -461,6 +461,30 @@ __kernel void k_muse_vis_rmsnorm_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 7b. In-place Learned-Gamma RMSNorm (Biweave vision_proj / audio_proj norm.gamma).
+//     Grid: (rows, 1, 1), Local: 256.
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_vis_rmsnorm_gamma_f32(
+    __global float* x_f32, __global const float* gamma_f32, int rows, int D, float eps) {
+  int r = (int)get_group_id(0);
+  if (r >= rows) return;
+  int tid = (int)get_local_id(0);
+  __global float* row = x_f32 + (size_t)r * (size_t)D;
+  __local float s16[16];
+  float ss = 0.0f;
+  for (int c = tid; c < D; c += 256) {
+    float v = row[c];
+    ss = fma(v, v, ss);
+  }
+  float total = ze_wg256_sum(ss, s16, tid);
+  float inv = rsqrt(total / (float)D + eps);
+  for (int c = tid; c < D; c += 256) {
+    row[c] = (row[c] * inv) * gamma_f32[c];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 8. Scatter precomputed vision embeddings into LLM residual h_off rows.
 //    Grid: (n_rows, 1, 1), Local: 256.
 // ---------------------------------------------------------------------------

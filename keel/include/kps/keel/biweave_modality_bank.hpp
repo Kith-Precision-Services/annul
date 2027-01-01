@@ -53,6 +53,9 @@ inline constexpr float kOss120bGammaRmsMax = 0.250f;
 inline constexpr float kMistralNanoEmbedRmsGammaInit = 0.040f;
 inline constexpr float kMistralNanoGammaRmsMin = 0.005f;
 inline constexpr float kMistralNanoGammaRmsMax = 0.250f;
+inline constexpr float kMuseGlimmer15EmbedRmsGammaInit = 1.000f;
+inline constexpr float kMuseGlimmer15GammaRmsMin = 0.250f;
+inline constexpr float kMuseGlimmer15GammaRmsMax = 4.000f;
 
 struct RadialGammaGuard {
   float min_rms = kDory2GammaRmsMin;
@@ -71,6 +74,11 @@ struct RadialGammaGuard {
     return RadialGammaGuard{
         kMistralNanoGammaRmsMin, kMistralNanoGammaRmsMax, kMistralNanoEmbedRmsGammaInit,
         "MistralNano"};
+  }
+  [[nodiscard]] static constexpr RadialGammaGuard ForMuseGlimmer15() noexcept {
+    return RadialGammaGuard{
+        kMuseGlimmer15GammaRmsMin, kMuseGlimmer15GammaRmsMax, kMuseGlimmer15EmbedRmsGammaInit,
+        "MuseGlimmer15"};
   }
 };
 

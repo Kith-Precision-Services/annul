@@ -8123,6 +8123,7 @@ void run_metal_vision_parity_test(const char* hsaco_env) {
   const auto* k_attn = must_resolve("k_muse_vis_attn_f32");
   const auto* k_unperm = must_resolve("k_muse_vis_unperm_ln_shuffle_bf16");
   const auto* k_rms = must_resolve("k_muse_vis_rmsnorm_f32");
+  const auto* k_rms_gamma = must_resolve("k_muse_vis_rmsnorm_gamma_f32");
   const auto* k_scatter = must_resolve("k_muse_scatter_rows_f32");
 
   auto bf16_to_f32 = [](uint16_t h) -> float {
@@ -8502,6 +8503,35 @@ void run_metal_vision_parity_test(const char* hsaco_env) {
     std::memcpy(x.data(), bx.host_ptr, x.size() * 4u);
     assert(max_abs_diff(x, ref) < 1e-5f);
     dev.free_shared(bx);
+  }
+
+  // 7b. k_muse_vis_rmsnorm_gamma_f32 (Dory2/Nemochonk 3072, Hearth 2880, Muse 6656, odd 257 + sign flips)
+  for (int32_t D : {3072, 2880, 6656, 257}) {
+    struct ArgsGamma { uint64_t x, gamma; int32_t rows, D; float eps; };
+    const int32_t rows = 11;
+    const float eps = 1e-5f;
+    std::vector<float> x(static_cast<size_t>(rows) * D);
+    std::vector<float> gamma(static_cast<size_t>(D));
+    for (auto& v : x) v = rand_f(-3.0f, 3.0f);
+    for (int32_t c = 0; c < D; ++c) {
+      const float g = rand_f(0.015f, 1.25f);
+      gamma[static_cast<size_t>(c)] = ((c % 29) == 0) ? -g : g;
+    }
+    std::vector<float> ref = x;
+    for (int32_t r = 0; r < rows; ++r) {
+      double ss = 0.0;
+      for (int32_t c = 0; c < D; ++c) ss += static_cast<double>(ref[r * D + c]) * ref[r * D + c];
+      const float inv = 1.0f / std::sqrt(static_cast<float>(ss / D) + eps);
+      for (int32_t c = 0; c < D; ++c) ref[r * D + c] = (ref[r * D + c] * inv) * gamma[static_cast<size_t>(c)];
+    }
+    auto bx = alloc_copy(x.data(), x.size() * 4u);
+    auto bg = alloc_copy(gamma.data(), gamma.size() * 4u);
+    ArgsGamma ga{bx.gpu_addr, bg.gpu_addr, rows, D, eps};
+    run_k(k_rms_gamma, &ga, sizeof(ga), static_cast<uint32_t>(rows), 1u, 1u, 256u);
+    std::memcpy(x.data(), bx.host_ptr, x.size() * 4u);
+    assert(max_abs_diff(x, ref) < 1e-5f);
+    dev.free_shared(bx);
+    dev.free_shared(bg);
   }
 
   // 8. k_muse_scatter_rows_f32 (unsorted non-contiguous rows, sentinel preservation)

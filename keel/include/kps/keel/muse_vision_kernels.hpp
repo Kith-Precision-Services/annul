@@ -846,6 +846,43 @@ extern "C" __global__ void __launch_bounds__(256) k_muse_vis_rmsnorm_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 7b. In-place Learned-Gamma RMSNorm (Biweave vision_proj / audio_proj norm.gamma).
+//     Grid: (N_merged, 1, 1), Block: 256. Preserves FP32 radial scale & sign flips.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256) k_muse_vis_rmsnorm_gamma_f32(
+    float* __restrict__ x_f32,
+    const float* __restrict__ gamma_f32,
+    int32_t rows,
+    int32_t D,
+    float eps) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  if (r >= rows) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t wave = tid >> 5;
+  const int32_t lane = tid & 31;
+  float* row = x_f32 + static_cast<size_t>(r) * static_cast<size_t>(D);
+
+  __shared__ float s_sq[8];
+  float ss = 0.0f;
+  for (int32_t c = tid; c < D; c += 256) {
+    const float v = row[c];
+    ss = fmaf(v, v, ss);
+  }
+  ss = vis_wave_sum(ss);
+  if (lane == 0) s_sq[wave] = ss;
+  __syncthreads();
+  if (wave == 0) {
+    const float total = vis_wave_sum(lane < 8 ? s_sq[lane] : 0.0f);
+    if (lane == 0) s_sq[0] = rsqrtf(total / static_cast<float>(D) + eps);
+  }
+  __syncthreads();
+  const float inv = s_sq[0];
+  for (int32_t c = tid; c < D; c += 256) {
+    row[c] = (row[c] * inv) * gamma_f32[c];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 8. Scatter precomputed vision embeddings into LLM residual h_off rows.
 //    Grid: (n_rows, 1, 1), Block: 256.
 // ---------------------------------------------------------------------------

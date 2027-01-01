@@ -100,6 +100,16 @@ void test_presets_and_trap4_radial_guards() {
       "nano.audio", bw::RadialGammaGuard::ForMistralNano(), g_rms, err));
   assert(std::fabs(g_rms - 0.040f) < 1e-5f);
 
+  std::vector<float> gamma_muse_ok(6656u, 1.000f);
+  gamma_muse_ok[0] = -1.000f;  // allow learned negative sign-flip channels
+  assert(bw::validate_projector_gamma_rms(
+      bv::BiweaveAdapterNormMode::LearnedGammaRmsNorm, gamma_muse_ok,
+      "muse15.vision", bw::RadialGammaGuard::ForMuseGlimmer15(), g_rms, err));
+  assert(std::fabs(g_rms - 1.000f) < 1e-5f);
+  assert(!bw::validate_projector_gamma_rms(
+      bv::BiweaveAdapterNormMode::LearnedGammaRmsNorm, gamma_nano_ok,
+      "muse15.wrong_scale", bw::RadialGammaGuard::ForMuseGlimmer15(), g_rms, err));
+
   // Refuse WeightlessRmsNorm (RMS=1.0 shock) for both oss120b & MistralNano
   assert(!bw::validate_projector_gamma_rms(
       bv::BiweaveAdapterNormMode::WeightlessRmsNorm, gamma_oss_ok,
