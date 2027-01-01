@@ -546,10 +546,11 @@ __kernel void k_biweave_vis_merge_norm_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 11. Biweave Q8_0 -> BF16 Dequantizer (canonical 34-byte GGUF Q8_0 blocks).
-//     Each simd16 subgroup has uniform Q8_0 block index (idx >> 5) for any
-//     multiple-of-16 local size -> 1 scale broadcast per subgroup, coalesced
-//     BF16 writes into a reusable <= 10.1 MiB L2 scratch tile.
+// 11. Biweave Q8_0 -> BF16 Dequantizer (canonical 34-byte GGUF Q8_0 blocks,
+//     no had128 rotation). Each simd16 subgroup has uniform Q8_0 block index
+//     (idx >> 5) for any multiple-of-16 local size -> 1 scale broadcast per
+//     subgroup, coalesced BF16 writes into a caller-owned per-engine/per-stream
+//     <= 10.1 MiB L2 scratch tile. Zero quants emit exact +0.0 (0x0000) BF16.
 //     Recommended Grid: (ceil((rows * (cols / 32)) / 8), 1, 1), Local: 256.
 // ---------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -575,7 +576,32 @@ __kernel void k_biweave_dequant_q8_0_to_bf16(
     }
     float scale = sub_group_broadcast(d0, 0);
     char q = (char)bp[2u + in_blk];
-    dst_bf16[idx] = ze_f32_to_bf16_rn(scale * (float)q);
+    dst_bf16[idx] = (q == 0) ? (ushort)0u : ze_f32_to_bf16_rn(scale * (float)q);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 11b. Biweave Zero-Tail Clamp Helper for Gear-1 BF16 DPAS Padded Buffers.
+//      Explicitly zeroes columns [active_cols .. stride) of every row (e.g.
+//      Qwen4 ViT Block 134/135 tail [4304 .. 4352)) so uninitialized scratch
+//      bytes can never trigger 0.0f * NaN = NaN on DPAS or corrupt Q8_1 amax.
+//      Grid: (rows, 1, 1), Local: 64.
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_zero_tail_bf16_f32(
+    __global float* buf_f32,
+    __global ushort* buf_bf16,
+    int rows,
+    int stride,
+    int active_cols) {
+  int r = (int)get_group_id(0);
+  if (r >= rows || active_cols < 0 || active_cols >= stride) return;
+  size_t row_base = (size_t)r * (size_t)stride;
+  int tid = (int)get_local_id(0);
+  int lsize = (int)get_local_size(0);
+  for (int c = active_cols + tid; c < stride; c += lsize) {
+    if (buf_f32) buf_f32[row_base + (size_t)c] = 0.0f;
+    if (buf_bf16) buf_bf16[row_base + (size_t)c] = (ushort)0u;
   }
 }
 
@@ -584,8 +610,14 @@ inline void ze_biweave_store_elem(
     __global ushort* out_bf16,
     size_t idx,
     float v,
+    int in_active_n,
     int add_residual,
     int act_gelu) {
+  if (!in_active_n) {
+    if (out_f32) out_f32[idx] = 0.0f;
+    if (out_bf16) out_bf16[idx] = (ushort)0u;
+    return;
+  }
   if (act_gelu == 1) v = ze_vis_gelu_exact(v);
   else if (act_gelu == 2) v = ze_vis_gelu_tanh(v);
   if (out_f32) {
@@ -599,8 +631,11 @@ inline void ze_biweave_store_elem(
 
 // ---------------------------------------------------------------------------
 // 12. Biweave Direct Q8_0 Weight x F32/BF16 Activation Tiled GEMM (64x64x32).
-//     Zero-spill GRF=128 FP32 tiled GEMM for Qwen3-ASR AuT and ViT fallback.
-//     Explicit float4 accumulators guarantee priv=0, spill=0 on Intel Xe2.
+//     Zero-spill GRF=128 FP32 tiled GEMM (canonical GGML_TYPE_Q8_0, no had128)
+//     for Qwen3-ASR AuT and ViT fallback. Explicit float4 accumulators guarantee
+//     priv=0, spill=0 on Intel Xe2.
+//     - n_active > 0: explicitly clamps output columns [n_active .. N) to 0.
+//     - k_active > 0: clamps loads for k >= k_active to 0 without reading X.
 //     Grid: (ceil(N / 64), ceil(M / 64), 1), Local: 256 (16x16 threads x 4x4).
 // ---------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -613,12 +648,16 @@ __kernel void k_biweave_q8_0_gemm_f32(
     __global float* out_f32,
     __global ushort* out_bf16,
     int M, int N, int K,
-    int add_residual, int act_gelu) {
+    int add_residual, int act_gelu,
+    int n_active, int k_active) {
   if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
   if (!X_f32 && !X_bf16) return;
   int tile_n = (int)get_group_id(0) * 64;
   int tile_m = (int)get_group_id(1) * 64;
   if (tile_n >= N || tile_m >= M) return;
+
+  int n_lim = (n_active > 0 && n_active < N) ? n_active : N;
+  int k_lim = (k_active > 0 && k_active < K) ? k_active : K;
 
   int tid = (int)get_local_id(0);
   int tx = tid & 15;             // 0..15 (N sub-lane, matches simd16 lane)
@@ -642,30 +681,35 @@ __kernel void k_biweave_q8_0_gemm_f32(
   __attribute__((opencl_unroll_hint(1)))
   for (int blk = 0; blk < nblk; ++blk) {
     int k0 = blk << 5;
-    if (g_m < M) {
-      size_t x_off = (size_t)g_m * (size_t)K + (size_t)(k0 + load_c);
+    int kc = k0 + load_c;
+    if (g_m < M && kc < k_lim) {
+      size_t x_off = (size_t)g_m * (size_t)K + (size_t)kc;
       if (X_f32) {
         __global const float* xp = X_f32 + x_off;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = xp[e];
+        for (int e = 0; e < 8; ++e) {
+          sA[load_row][load_c + e] = (kc + e < k_lim) ? xp[e] : 0.0f;
+        }
       } else {
         __global const ushort* xp = X_bf16 + x_off;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = ze_bf16_to_f32(xp[e]);
+        for (int e = 0; e < 8; ++e) {
+          sA[load_row][load_c + e] = (kc + e < k_lim) ? ze_bf16_to_f32(xp[e]) : 0.0f;
+        }
       }
     } else {
       #pragma unroll
       for (int e = 0; e < 8; ++e) sA[load_row][load_c + e] = 0.0f;
     }
 
-    if (g_n < N) {
+    if (g_n < n_lim && kc < k_lim) {
       __global const uchar* bp = W_q8 + (size_t)g_n * w_row_bytes + (size_t)blk * 34u;
       ushort d_bits = (ushort)bp[0] | ((ushort)bp[1] << 8u);
       float d = ze_f16_to_f32(d_bits);
       __global const uchar* qp = bp + 2u + load_c;
       #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        sW[load_row][load_c + e] = d * (float)((char)qp[e]);
+        sW[load_row][load_c + e] = (kc + e < k_lim) ? (d * (float)((char)qp[e])) : 0.0f;
       }
     } else {
       #pragma unroll
@@ -689,10 +733,10 @@ __kernel void k_biweave_q8_0_gemm_f32(
   int n1 = n0 + 16;
   int n2 = n0 + 32;
   int n3 = n0 + 48;
-  float b0 = (n0 < N) ? (bias_f32 ? bias_f32[n0] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n0]) : 0.0f)) : 0.0f;
-  float b1 = (n1 < N) ? (bias_f32 ? bias_f32[n1] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n1]) : 0.0f)) : 0.0f;
-  float b2 = (n2 < N) ? (bias_f32 ? bias_f32[n2] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n2]) : 0.0f)) : 0.0f;
-  float b3 = (n3 < N) ? (bias_f32 ? bias_f32[n3] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n3]) : 0.0f)) : 0.0f;
+  float b0 = (n0 < n_lim) ? (bias_f32 ? bias_f32[n0] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n0]) : 0.0f)) : 0.0f;
+  float b1 = (n1 < n_lim) ? (bias_f32 ? bias_f32[n1] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n1]) : 0.0f)) : 0.0f;
+  float b2 = (n2 < n_lim) ? (bias_f32 ? bias_f32[n2] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n2]) : 0.0f)) : 0.0f;
+  float b3 = (n3 < n_lim) ? (bias_f32 ? bias_f32[n3] : (bias_bf16 ? ze_bf16_to_f32(bias_bf16[n3]) : 0.0f)) : 0.0f;
   float4 bv = (float4)(b0, b1, b2, b3);
 
   #define ZE_BIWEAVE_Q8_STORE_ROW(ROW_OFF, ACC_V) do { \
@@ -700,10 +744,10 @@ __kernel void k_biweave_q8_0_gemm_f32(
     if (out_m < M) { \
       float4 vv = (ACC_V) + bv; \
       size_t rbase = (size_t)out_m * (size_t)N; \
-      if (n0 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n0, vv.s0, add_residual, act_gelu); \
-      if (n1 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n1, vv.s1, add_residual, act_gelu); \
-      if (n2 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n2, vv.s2, add_residual, act_gelu); \
-      if (n3 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n3, vv.s3, add_residual, act_gelu); \
+      if (n0 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n0, vv.s0, n0 < n_lim, add_residual, act_gelu); \
+      if (n1 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n1, vv.s1, n1 < n_lim, add_residual, act_gelu); \
+      if (n2 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n2, vv.s2, n2 < n_lim, add_residual, act_gelu); \
+      if (n3 < N) ze_biweave_store_elem(out_f32, out_bf16, rbase + (size_t)n3, vv.s3, n3 < n_lim, add_residual, act_gelu); \
     } \
   } while (0)
 
