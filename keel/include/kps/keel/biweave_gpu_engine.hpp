@@ -888,7 +888,12 @@ class DiscreteGpuDriver {
   std::unordered_map<std::string_view, const catalyst_cuda::CudaKernelInfo*> cuda_kernel_map_{};
 #endif
 #if defined(ANNUL_HAS_CATALYST_AQL)
-  catalyst::KfdRuntime owned_aql_rt_{};
+  static catalyst::KfdRuntimeConfig make_default_aql_cfg() noexcept {
+    catalyst::KfdRuntimeConfig cfg{};
+    cfg.prefer_noncoherent_apu = true;
+    return cfg;
+  }
+  catalyst::KfdRuntime owned_aql_rt_{make_default_aql_cfg()};
   catalyst::KfdRuntime* aql_rt_ptr_ = nullptr;
   bool owns_aql_rt_ = false;
   catalyst::HsacoModule aql_mod_{};

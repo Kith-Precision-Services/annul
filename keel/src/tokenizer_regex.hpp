@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 namespace kps::keel::tokenizer_regex {
-inline bool supported(const std::string& pre){return pre.empty()||pre=="gpt2"||pre=="gpt-2"||pre=="gpt-4o"||pre=="tekken"||pre=="tekken-v15"||pre=="tekken-num3"||pre=="tekken-v13";}
+inline bool supported(const std::string& pre){return pre.empty()||pre=="gpt2"||pre=="gpt-2"||pre=="gpt-4o"||pre=="qwen2"||pre=="tekken"||pre=="tekken-v15"||pre=="tekken-num3"||pre=="tekken-v13";}
 class Pattern {
  pcre2_code* code_{};
  public:
@@ -44,6 +44,10 @@ inline std::vector<std::string> split(const std::string& text,const std::string&
  }
  if(pre=="tekken"||pre=="tekken-v13"){
   static const Pattern pattern(R"rx([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
+  return pattern.split(text);
+ }
+ if(pre=="qwen2"){
+  static const Pattern pattern(R"rx((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx");
   return pattern.split(text);
  }
  if(pre=="gpt-4o"){

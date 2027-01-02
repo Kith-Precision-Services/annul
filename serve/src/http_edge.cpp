@@ -1159,6 +1159,13 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
+  if (req.target == "/v1/audio/voices") {
+    if (req.method != "GET") { reply(405, req.method + " is not allowed on /v1/audio/voices; GET is required"); return; }
+    if (!audio_voices_) { reply(503, "Biweave voice shelf is not configured"); return; }
+    send_reply(200, audio_voices_(), "application/json");
+    return;
+  }
+
   if (req.target == "/v1/audio/speech") {
     if (req.method != "POST") { reply(405, req.method + " is not allowed on /v1/audio/speech; POST is required"); return; }
     if (!audio_speech_) { reply(503, "Biweave TTS sidecar is not configured (--biweave-tts-url)"); return; }

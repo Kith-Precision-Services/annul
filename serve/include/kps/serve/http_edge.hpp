@@ -109,6 +109,7 @@ class HttpEdge {
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
   void set_dory_request_handler(ModelUtilityHandler h) { dory_request_ = std::move(h); }
   void set_audio_speech_handler(ModelUtilityHandler h) { audio_speech_ = std::move(h); }
+  void set_audio_voices_handler(TextHandler h) { audio_voices_ = std::move(h); }
   void set_audio_transcriptions_handler(ModelUtilityHandler h) { audio_transcriptions_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
@@ -155,6 +156,7 @@ class HttpEdge {
   ModelUtilityHandler model_utility_;
   ModelUtilityHandler dory_request_;
   ModelUtilityHandler audio_speech_;
+  TextHandler audio_voices_;
   ModelUtilityHandler audio_transcriptions_;
   TextHandler interweave_;
   TextHandler slots_;
