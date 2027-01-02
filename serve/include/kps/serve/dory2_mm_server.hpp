@@ -1847,8 +1847,7 @@ class Dory2MmServer {
     const auto* answers = resp.get("answers") ? resp.get("answers")->as_object() : nullptr;
     if (!answers) return error_result(500, "decide pipeline returned no answers", "engine_error");
 
-    const bool include_diag =
-        root.get("include_diagnostics") && root.get("include_diagnostics")->as_bool().value_or(false);
+    const bool include_diag = root.get_bool("include_diagnostics").value_or(false);
     std::string out = "{\"model\":" + nano_mm::json_quote(cfg_.model_alias) + ",\"answers\":{";
     bool first_a = true;
     for (const auto& qid : q_order) {
@@ -8248,6 +8247,14 @@ class Dory2MmServer {
         bool fewshot_debias_applied = false;
         bool auto_ledger_applied = false;
         bool unknown_trade_graph_applied = false;
+        size_t auto_ledger_clauses = 0u;
+        size_t utg_parsed_rules = 0u;
+        size_t utg_numeric_rules = 0u;
+        size_t utg_qual_rules = 0u;
+        size_t utg_level_rules = 0u;
+        size_t utg_pct_rules = 0u;
+        size_t utg_delta_rules = 0u;
+        const char* utg_gate_reason = "skipped";
         bool dory_json_preface_applied = false;
         bool choice_prior_debias_applied = false;
         bool wide_fanout_cyclic_applied = false;
@@ -8390,14 +8397,6 @@ class Dory2MmServer {
           }
 
           const std::string raw_state_for_tree = eff_state;
-          size_t auto_ledger_clauses = 0u;
-          size_t utg_parsed_rules = 0u;
-          size_t utg_numeric_rules = 0u;
-          size_t utg_qual_rules = 0u;
-          size_t utg_level_rules = 0u;
-          size_t utg_pct_rules = 0u;
-          size_t utg_delta_rules = 0u;
-          const char* utg_gate_reason = "skipped";
 
           // Rank 2 + Rank 3: 100% label-free, domain-agnostic AutoClauseLedger +
           // Howard Hinnant civil-date spans + WorkedExampleDiff (strictly bitwise no-op
