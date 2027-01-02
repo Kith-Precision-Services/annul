@@ -530,13 +530,13 @@ class Dory2ScoreBatcher {
       }
     }
 
-    // Step 1.5: Warm-prefix GPU D2D fan-out for same-batch misses sharing an identical
-    // scoped prefix with an already-warm item positioned at cur_offset[j] > 0. Eliminates
-    // C=16 thundering-herd misses when one slot holds the template snapshot and sisters
-    // arrive concurrently.
+    // Step 1.5: Warm-prefix GPU D2D fan-out for same-batch items sharing a strictly longer
+    // scoped prefix with an already-warm donor positioned at cur_offset[j] > cur_offset[i].
+    // Upgrades both cold misses (cur_offset == 0) AND short system-prompt hits (e.g. 44 tok)
+    // to a donor's full warm before_state template (~2,500 tok) in <0.5 ms!
     if constexpr (HasDory2SlotClone<EngineT>) {
       for (size_t i = 0; i < n; ++i) {
-        if (!active[i] || cur_offset[i] > 0u || !plan_inputs[i].allow_prefix_reuse ||
+        if (!active[i] || !plan_inputs[i].allow_prefix_reuse ||
             !plan_inputs[i].media_spans.empty()) {
           continue;
         }
@@ -546,7 +546,7 @@ class Dory2ScoreBatcher {
           max_usable = std::min(max_usable, plan_inputs[i].max_prefix_match_len);
         }
         size_t best_j = n;
-        size_t best_len = 0u;
+        size_t best_len = cur_offset[i];
         for (size_t j = 0; j < n; ++j) {
           if (j == i || !active[j] || cur_offset[j] < cfg_.prefix_cache.min_prefix_tokens) {
             continue;
@@ -574,6 +574,8 @@ class Dory2ScoreBatcher {
         if (best_j < n) {
           std::string cerr;
           if (engine_.clone_slot_prefix(plans[best_j].slot, plans[i].slot, cerr)) {
+            const bool was_miss = (cur_offset[i] == 0u);
+            const size_t delta_saved = best_len - cur_offset[i];
             if (plans[i].should_save_snapshot && plans[i].save_snapshot_at <= best_len) {
               prefix_cache_.on_snapshot_aborted(plans[i].save_snapshot_id);
               plans[i].should_save_snapshot = false;
@@ -581,15 +583,19 @@ class Dory2ScoreBatcher {
             cur_offset[i] = best_len;
             plans[i].prefix_hit = true;
             plans[i].matched_prefix_len = best_len;
-            prefix_cache_.note_clone_prefix_hit(best_len, /*replace_miss=*/true);
+            if (was_miss) {
+              prefix_cache_.note_clone_prefix_hit(best_len, /*replace_miss=*/true);
+            } else {
+              prefix_cache_.note_clone_prefix_hit(delta_saved, /*replace_miss=*/false);
+            }
           }
         }
       }
     }
 
     // Step 2: Optional Phase A — batched prefill up to shared-prefix boundary + auto-snapshot,
-    // coalescing cold-burst sisters with identical scoped [0..save_snapshot_at) onto 1 leader
-    // prefill + GPU D2D clone_slot_prefix.
+    // coalescing cold-burst & short-prefix-hit sisters sharing identical scoped
+    // [0..save_snapshot_at) onto 1 leader prefill + GPU D2D clone_slot_prefix.
     if constexpr (kHasSnaps) {
       std::vector<size_t> phase_a_idx;
       std::vector<BatchPromptItemT> phase_a_items;
@@ -600,13 +606,11 @@ class Dory2ScoreBatcher {
           continue;
         }
         if constexpr (HasDory2SlotClone<EngineT>) {
-          if (cur_offset[i] == 0u && plan_inputs[i].allow_prefix_reuse &&
-              plan_inputs[i].media_spans.empty()) {
+          if (plan_inputs[i].allow_prefix_reuse && plan_inputs[i].media_spans.empty()) {
             size_t coalesced_into = phase_a_idx.size();
             for (size_t k = 0; k < phase_a_idx.size(); ++k) {
               const size_t L = phase_a_idx[k];
-              if (cur_offset[L] != 0u || !plan_inputs[L].allow_prefix_reuse ||
-                  !plan_inputs[L].media_spans.empty()) {
+              if (!plan_inputs[L].allow_prefix_reuse || !plan_inputs[L].media_spans.empty()) {
                 continue;
               }
               if (plans[L].save_snapshot_at != p.save_snapshot_at ||
@@ -675,10 +679,16 @@ class Dory2ScoreBatcher {
               for (size_t f : phase_a_followers[k]) {
                 std::string cerr;
                 if (engine_.clone_slot_prefix(p.slot, plans[f].slot, cerr)) {
+                  const bool was_miss = (cur_offset[f] == 0u);
+                  const size_t delta_saved = p.save_snapshot_at - cur_offset[f];
                   cur_offset[f] = p.save_snapshot_at;
                   plans[f].prefix_hit = true;
                   plans[f].matched_prefix_len = p.save_snapshot_at;
-                  prefix_cache_.note_clone_prefix_hit(p.save_snapshot_at, /*replace_miss=*/true);
+                  if (was_miss) {
+                    prefix_cache_.note_clone_prefix_hit(p.save_snapshot_at, /*replace_miss=*/true);
+                  } else {
+                    prefix_cache_.note_clone_prefix_hit(delta_saved, /*replace_miss=*/false);
+                  }
                 }
               }
             }

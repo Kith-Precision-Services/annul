@@ -1003,8 +1003,9 @@ class Dory2SlotPrefixCache {
         auto& p = plans[i];
         if (!p.acquired || !item_is_cacheable(items[i])) continue;
         size_t shared_l = find_shared_prefix_boundary_locked(items[i], items, i);
-        if ((shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) &&
-            items[i].hint_snapshot_at >= cfg_.min_prefix_tokens &&
+        // Never let a short cross-template system-prompt LCP (e.g. 44 tokens) block a
+        // longer explicit before_state template hint (e.g. ~2,500 few-shot tokens)!
+        if (items[i].hint_snapshot_at >= cfg_.min_prefix_tokens &&
             items[i].prompt_ids.size() >= 2u) {
           size_t max_tail_safe =
               (items[i].prompt_ids.size() >= 48u) ? (items[i].prompt_ids.size() - 16u)

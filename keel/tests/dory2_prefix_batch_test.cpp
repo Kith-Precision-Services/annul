@@ -1615,6 +1615,108 @@ static void test_active_ttl_reaper_zero_traffic_reclaims_memory() {
   std::printf("[PASS] test_active_ttl_reaper_zero_traffic_reclaims_memory\n");
 }
 
+static void test_44tok_system_prompt_never_blocks_before_state_hint_or_c4_pair_coalesce() {
+  constexpr int32_t kSlots = 8;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 2000;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 16;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto sys44 = make_seq(100, 44);  // Shared 44-token DoryJson system prompt across ALL templates!
+  const auto tmpl_a = concat(sys44, make_seq(10000, 200));  // 244-token before_state for Template A
+  const auto tmpl_b = concat(sys44, make_seq(20000, 200));  // 244-token before_state for Template B
+  const std::vector<int32_t> opts = {11, 22, 33};
+  const uint64_t sid = 7777ull;
+  const uint64_t sns = kps::serve::dory2::hash_scope_ns("decidebench_v2");
+
+  // 1) Warm Template A (also records Template A into recent_prompts_ with shared 44-tok sys prompt!).
+  {
+    ReqT a1{};
+    a1.prompt_ids = concat(tmpl_a, make_seq(15000, 40));
+    a1.option_token_ids = opts;
+    a1.loops = 4;
+    a1.allow_prefix_reuse = true;
+    a1.scope_id = sid;
+    a1.scope_ns = sns;
+    a1.hint_snapshot_at = 244u;
+    auto r = batcher.submit_score(std::move(a1));
+    assert(r.ok && !r.prefix_hit);
+  }
+
+  // 2) Template B Ticket #1 arrives alone: recent_prompts_ shares 44 tokens with Template A,
+  //    but hint_snapshot_at=244 MUST override 44 and save Template B's FULL 244-token snapshot!
+  {
+    ReqT b1{};
+    b1.prompt_ids = concat(tmpl_b, make_seq(25000, 40));
+    b1.option_token_ids = opts;
+    b1.loops = 4;
+    b1.allow_prefix_reuse = true;
+    b1.scope_id = sid;
+    b1.scope_ns = sns;
+    b1.hint_snapshot_at = 244u;
+    auto r = batcher.submit_score(std::move(b1));
+    assert(r.ok);
+  }
+
+  // 3) Template B Ticket #2 arrives next -> MUST hit FULL 244 tokens (NOT 44 tokens!!)!
+  {
+    const size_t toks_before = engine.total_prefill_tokens();
+    ReqT b2{};
+    b2.prompt_ids = concat(tmpl_b, make_seq(26000, 40));
+    b2.option_token_ids = opts;
+    b2.loops = 4;
+    b2.allow_prefix_reuse = true;
+    b2.scope_id = sid;
+    b2.scope_ns = sns;
+    b2.hint_snapshot_at = 244u;
+    auto r = batcher.submit_score(std::move(b2));
+    assert(r.ok && r.prefix_hit && r.matched_prefix_len == 244u);
+    assert(engine.total_prefill_tokens() - toks_before == 40u);
+  }
+
+  // 4) Pair Template C (2 tickets arriving side-by-side in one batch, even with sys44 in recent_prompts_):
+  //    Phase-A coalescing MUST prefill 244 ONCE and D2D-clone to Ticket #2 (total prefill ~ 244 + 80 = 324)!
+  {
+    const auto tmpl_c = concat(sys44, make_seq(30000, 200));
+    const size_t toks_before = engine.total_prefill_tokens();
+    std::vector<std::thread> th;
+    std::vector<Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreResponse> res(2);
+    std::atomic<int> ready{0};
+    for (size_t i = 0; i < 2; ++i) {
+      th.emplace_back([&, i]() {
+        ReqT c{};
+        c.prompt_ids = concat(tmpl_c, make_seq(35000 + static_cast<int32_t>(i * 100), 40));
+        c.option_token_ids = opts;
+        c.loops = 4;
+        c.allow_prefix_reuse = true;
+        c.scope_id = sid;
+        c.scope_ns = sns;
+        c.hint_snapshot_at = 244u;
+        ready.fetch_add(1, std::memory_order_release);
+        while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+        res[i] = batcher.submit_score(std::move(c));
+      });
+    }
+    for (auto& t : th) t.join();
+    assert(res[0].ok && res[1].ok);
+    const size_t max_hit = std::max(res[0].matched_prefix_len, res[1].matched_prefix_len);
+    assert(max_hit == 244u);
+    assert(engine.total_prefill_tokens() - toks_before == 324u);
+  }
+
+  batcher.stop();
+  std::printf("[PASS] test_44tok_system_prompt_never_blocks_before_state_hint_or_c4_pair_coalesce\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1635,6 +1737,7 @@ int main() {
   test_max_prefix_match_len_and_cache_prompt_false_wall();
   test_c16_burst_d2d_prefix_coalesce_and_warm_fanout();
   test_active_ttl_reaper_zero_traffic_reclaims_memory();
+  test_44tok_system_prompt_never_blocks_before_state_hint_or_c4_pair_coalesce();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }
