@@ -8802,10 +8802,20 @@ class Dory2MmServer {
                         : (tcfg.is_complement_cascade
                                ? tcfg.cascade_post_cyclic_duel_nll
                                : std::max(tcfg.escalate_soft_nll, tcfg.post_cyclic_duel_nll));
-                const bool post_cyclic_still_uncertain = (plan.soft_nll >= eff_post_cyclic_nll);
+                const double post_cyclic_lo =
+                    (eff_post_cyclic_nll <= 0.0)
+                        ? 0.0
+                        : std::max(0.0, eff_post_cyclic_nll - tcfg.post_cyclic_ramp_width);
+                const bool post_cyclic_still_uncertain =
+                    (eff_post_cyclic_nll <= 0.0) || (plan.soft_nll > post_cyclic_lo);
                 const bool post_cyclic_margin_duel =
                     (req_w2.duel_top2_margin > 0.0) &&
                     (nano_mm::top1_top2_gap(probs) < req_w2.duel_top2_margin);
+                const double post_cyclic_beta_scale =
+                    (eff_post_cyclic_nll <= 0.0 || post_cyclic_margin_duel)
+                        ? 1.0
+                        : dory2_tourney::smoothstep_ramp(
+                              plan.soft_nll, post_cyclic_lo, eff_post_cyclic_nll);
                 const bool skip_amputated_cascade_duel =
                     wide_fanout_cyclic_applied && tcfg.preserve_full_k_on_cascade &&
                     tcfg.is_complement_cascade;
@@ -8858,14 +8868,18 @@ class Dory2MmServer {
                     total_cached_tokens += d_item.cached_tokens;
                     duel_raw_logits.push_back(d_item.raw_logits);
                   }
-                  const double eff_duel_beta =
+                  const double base_duel_beta =
                       (tcfg.is_complement_cascade && std::abs(tcfg.duel_fusion_beta - 0.72) < 1e-9)
                           ? tcfg.cascade_duel_beta
                           : tcfg.duel_fusion_beta;
+                  const double eff_duel_beta =
+                      base_duel_beta *
+                      (wide_fanout_cyclic_applied ? post_cyclic_beta_scale : plan.duel_beta_scale);
                   probs = dory2_tourney::fuse_contender_duel_posterior(
                       cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
                       eff_duel_beta, duel_shot_opts != nullptr,
-                      tcfg.is_complement_cascade, tcfg.apply_strict_nonflip_cap);
+                      tcfg.is_complement_cascade, tcfg.apply_strict_nonflip_cap,
+                      tcfg.duel_disagree_temp_gain);
                   contender_duel_applied = true;
                   contender_count = plan.contender_indices.size();
                 }
