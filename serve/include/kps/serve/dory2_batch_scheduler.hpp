@@ -142,6 +142,7 @@ struct BatchSchedulerConfig {
   int32_t default_loops = 4;
   int64_t batch_wait_us = 1000;  // Coalesce window in microseconds (0 when num_slots == 1)
   PrefixCacheConfig prefix_cache{};
+  std::function<void(int32_t)> on_slot_reaped{};  // Called after background TTL reap resets a slot
 };
 
 struct SchedulerStats {
@@ -173,6 +174,7 @@ class Dory2ScoreBatcher {
     uint64_t scope_ns = 0;
     size_t hint_snapshot_at = 0;
     size_t max_prefix_match_len = 0;
+    int32_t cache_ttl_s = 0;
     bool has_multimodal_scatter = false;
     std::vector<Dory2MediaSpanDigest> media_spans{};
     std::string tenant_scope{};
@@ -357,9 +359,17 @@ class Dory2ScoreBatcher {
 
       {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this]() {
-          return stopped_ || !score_queue_.empty() || !exclusive_queue_.empty();
-        });
+        const bool need_ttl_tick =
+            cfg_.prefix_cache.default_ttl_s > 0 || prefix_cache_.has_active_ttl_entries();
+        if (need_ttl_tick) {
+          cv_.wait_for(lk, std::chrono::milliseconds(500), [this]() {
+            return stopped_ || !score_queue_.empty() || !exclusive_queue_.empty();
+          });
+        } else {
+          cv_.wait(lk, [this]() {
+            return stopped_ || !score_queue_.empty() || !exclusive_queue_.empty();
+          });
+        }
 
         if (stopped_ && score_queue_.empty() && exclusive_queue_.empty()) {
           return;
@@ -414,6 +424,10 @@ class Dory2ScoreBatcher {
         }
       }
 
+      // Actively reap expired idle slots, GPU/RAM snapshots, Elastic KV pages, and recent
+      // prompt history even when zero new requests arrive.
+      reap_expired_idle_slots();
+
       if (!score_batch.empty()) {
         execute_score_batch(score_batch, batch_loops);
         // Fairly serve one waiting exclusive request after a score batch so
@@ -459,7 +473,8 @@ class Dory2ScoreBatcher {
           t->req.scope_id,
           t->req.scope_ns,
           t->req.hint_snapshot_at,
-          t->req.max_prefix_match_len});
+          t->req.max_prefix_match_len,
+          t->req.cache_ttl_s});
     }
 
     auto plans = prefix_cache_.plan_batch(plan_inputs, kHasSnaps);
@@ -650,7 +665,8 @@ class Dory2ScoreBatcher {
                   batch[i]->req.media_spans,
                   batch[i]->req.tenant_scope,
                   batch[i]->req.scope_id,
-                  batch[i]->req.scope_ns);
+                  batch[i]->req.scope_ns,
+                  batch[i]->req.cache_ttl_s);
             } else {
               prefix_cache_.on_snapshot_aborted(p.save_snapshot_id);
             }
@@ -743,7 +759,8 @@ class Dory2ScoreBatcher {
         } else {
           prefix_cache_.on_slot_committed(
               slot, batch[i]->req.prompt_ids, loops, batch[i]->req.media_spans,
-              batch[i]->req.tenant_scope, batch[i]->req.scope_id, batch[i]->req.scope_ns);
+              batch[i]->req.tenant_scope, batch[i]->req.scope_id, batch[i]->req.scope_ns,
+              batch[i]->req.cache_ttl_s);
         }
       } else {
         std::string rerr;
@@ -997,7 +1014,8 @@ class Dory2ScoreBatcher {
                 {},
                 group_tenant_scope,
                 group_scope_id,
-                group_scope_ns);
+                group_scope_ns,
+                reqs[0].cache_ttl_s);
           } else {
             prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
           }
@@ -1058,7 +1076,8 @@ class Dory2ScoreBatcher {
                   {},
                   group_tenant_scope,
                   group_scope_id,
-                  group_scope_ns);
+                  group_scope_ns,
+                  reqs[0].cache_ttl_s);
               saved = true;
             }
           }
@@ -1248,7 +1267,8 @@ class Dory2ScoreBatcher {
           if (allow_reuse) {
             prefix_cache_.on_slot_committed(
                 s, reqs[ridx].prompt_ids, group_loops, {},
-                group_tenant_scope, group_scope_id, group_scope_ns);
+                group_tenant_scope, group_scope_id, group_scope_ns,
+                reqs[ridx].cache_ttl_s);
           }
           out[ridx] = std::move(resp);
         }
@@ -1271,6 +1291,19 @@ class Dory2ScoreBatcher {
       for (int32_t wslot : worker_slots) {
         prefix_cache_.release_slot(wslot);
       }
+    }
+  }
+
+  void reap_expired_idle_slots() {
+    const auto expired = prefix_cache_.collect_expired_idle_slots(std::chrono::steady_clock::now());
+    for (int32_t s : expired) {
+      std::string rerr;
+      (void)engine_.reset_slot(s, rerr);
+      prefix_cache_.on_slot_reset(s);
+      if (cfg_.on_slot_reaped) {
+        cfg_.on_slot_reaped(s);
+      }
+      prefix_cache_.release_slot(s);
     }
   }
 

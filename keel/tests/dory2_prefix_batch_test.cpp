@@ -1549,6 +1549,72 @@ static void test_c16_burst_d2d_prefix_coalesce_and_warm_fanout() {
   std::printf("[PASS] test_c16_burst_d2d_prefix_coalesce_and_warm_fanout\n");
 }
 
+static void test_active_ttl_reaper_zero_traffic_reclaims_memory() {
+  constexpr int32_t kSlots = 4;
+  MockDory2Engine engine(kSlots);
+
+  std::atomic<int> reaped_cb_count{0};
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 4;
+  cfg.prefix_cache.default_ttl_s = 300;  // Server cap 300s
+  cfg.prefix_cache.enabled = true;
+  cfg.on_slot_reaped = [&](int32_t) { reaped_cb_count.fetch_add(1, std::memory_order_relaxed); };
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto tmpl_pfx = make_seq(90000, 128);
+  const std::vector<int32_t> opts = {11, 22, 33};
+  const uint64_t sid = 5555ull;
+  const uint64_t sns = kps::serve::dory2::hash_scope_ns("ttl_partner");
+
+  // 1) Ticket #1 warms a snapshot at 128 with caller cache_ttl_s = 1 (< server cap 300s).
+  {
+    ReqT r1{};
+    r1.prompt_ids = concat(tmpl_pfx, make_seq(91000, 32));
+    r1.option_token_ids = opts;
+    r1.loops = 4;
+    r1.allow_prefix_reuse = true;
+    r1.scope_id = sid;
+    r1.scope_ns = sns;
+    r1.hint_snapshot_at = 128u;
+    r1.cache_ttl_s = 1;
+    auto resp = batcher.submit_score(std::move(r1));
+    assert(resp.ok && !resp.prefix_hit);
+    assert(batcher.stats().cached_snapshots == 1u);
+  }
+
+  // 2) Sleep 1.8s with ZERO incoming requests -> background reaper MUST actively reset the
+  //    slot, erase snapshots, invoke on_slot_reaped, and purge recent_prompts_!
+  std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+  assert(batcher.stats().cached_snapshots == 0u);
+  assert(reaped_cb_count.load(std::memory_order_relaxed) >= 1);
+
+  // 3) Follow-up ticket with the exact same template MUST see cached == 0 (full cold prefill)!
+  {
+    const size_t toks_before = engine.total_prefill_tokens();
+    ReqT r2{};
+    r2.prompt_ids = concat(tmpl_pfx, make_seq(92000, 32));
+    r2.option_token_ids = opts;
+    r2.loops = 4;
+    r2.allow_prefix_reuse = true;
+    r2.scope_id = sid;
+    r2.scope_ns = sns;
+    r2.cache_ttl_s = 1;
+    auto resp = batcher.submit_score(std::move(r2));
+    assert(resp.ok && !resp.prefix_hit && resp.matched_prefix_len == 0u);
+    assert(engine.total_prefill_tokens() - toks_before == 160u);
+  }
+
+  batcher.stop();
+  std::printf("[PASS] test_active_ttl_reaper_zero_traffic_reclaims_memory\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1568,6 +1634,7 @@ int main() {
   test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict();
   test_max_prefix_match_len_and_cache_prompt_false_wall();
   test_c16_burst_d2d_prefix_coalesce_and_warm_fanout();
+  test_active_ttl_reaper_zero_traffic_reclaims_memory();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }

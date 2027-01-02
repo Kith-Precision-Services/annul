@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -60,6 +61,7 @@ struct PrefixCacheConfig {
   size_t max_snapshots = 8;
   size_t max_recent_prompts = 64;
   size_t max_recent_prompt_tokens = 8192;
+  int32_t default_ttl_s = 0;  // 0 => no server-enforced idle TTL unless caller sets cache_ttl_s
   bool enabled = true;
   std::function<bool(int32_t)> is_slot_pinned{};
 };
@@ -84,6 +86,7 @@ struct PromptPlanInput {
   uint64_t scope_ns = 0;
   size_t hint_snapshot_at = 0;
   size_t max_prefix_match_len = 0;  // 0 => unbounded (prompt_ids.size() - 1)
+  int32_t cache_ttl_s = 0;          // 0 => inherit default_ttl_s; >0 => expire idle entry after <= N s
 };
 
 struct SlotAcquirePlan {
@@ -301,16 +304,106 @@ class Dory2SlotPrefixCache {
     }
   }
 
+  [[nodiscard]] static int32_t resolve_ttl_s(int32_t req_ttl_s, int32_t server_ttl_s) noexcept {
+    if (req_ttl_s > 0 && server_ttl_s > 0) return std::min(req_ttl_s, server_ttl_s);
+    if (req_ttl_s > 0) return req_ttl_s;
+    if (server_ttl_s > 0) return server_ttl_s;
+    return 0;
+  }
+
+  [[nodiscard]] static bool is_expired_at(
+      std::chrono::steady_clock::time_point last_used_at,
+      int32_t ttl_s,
+      std::chrono::steady_clock::time_point now) noexcept {
+    if (ttl_s <= 0 || last_used_at == std::chrono::steady_clock::time_point{}) return false;
+    return (now - last_used_at) >= std::chrono::seconds(ttl_s);
+  }
+
+  [[nodiscard]] bool has_active_ttl_entries() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cfg_.default_ttl_s > 0) {
+      for (const auto& sl : slots_) {
+        if (!sl.tokens.empty()) return true;
+      }
+      for (const auto& e : snap_pool_) {
+        if (e.in_use) return true;
+      }
+      if (!recent_prompts_.empty()) return true;
+    }
+    for (const auto& sl : slots_) {
+      if (!sl.tokens.empty() && sl.ttl_s > 0) return true;
+    }
+    for (const auto& e : snap_pool_) {
+      if (e.in_use && e.ttl_s > 0) return true;
+    }
+    for (const auto& rec : recent_prompts_) {
+      if (rec.ttl_s > 0) return true;
+    }
+    return false;
+  }
+
+  // Purges expired recent_prompts_ immediately (zeroing token storage) and claims any
+  // expired idle slots (marking busy=true) so the scheduler can call engine_.reset_slot()
+  // to physically free Elastic KV pages, GDP state, and GPU/RAM snapshots even under zero traffic.
+  [[nodiscard]] std::vector<int32_t> collect_expired_idle_slots(
+      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = recent_prompts_.begin(); it != recent_prompts_.end();) {
+      const int32_t eff = resolve_ttl_s(it->ttl_s, cfg_.default_ttl_s);
+      if (is_expired_at(it->last_used_at, eff, now)) {
+        std::fill(it->tokens.begin(), it->tokens.end(), 0);
+        it->tokens.clear();
+        it->tokens.shrink_to_fit();
+        it = recent_prompts_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    std::vector<int32_t> expired_slots;
+    for (size_t s = 0; s < slots_.size(); ++s) {
+      auto& sl = slots_[s];
+      if (sl.busy) continue;
+      if (cfg_.is_slot_pinned && cfg_.is_slot_pinned(static_cast<int32_t>(s))) continue;
+      bool slot_expired = false;
+      if (!sl.tokens.empty()) {
+        const int32_t eff = resolve_ttl_s(sl.ttl_s, cfg_.default_ttl_s);
+        if (is_expired_at(sl.last_used_at, eff, now)) {
+          slot_expired = true;
+        }
+      }
+      if (!slot_expired) {
+        for (const auto& e : snap_pool_) {
+          if (e.in_use && !e.reserved && e.slot == static_cast<int32_t>(s)) {
+            const int32_t eff = resolve_ttl_s(e.ttl_s, cfg_.default_ttl_s);
+            if (is_expired_at(e.last_used_at, eff, now)) {
+              slot_expired = true;
+              break;
+            }
+          }
+        }
+      }
+      if (slot_expired) {
+        sl.busy = true;
+        expired_slots.push_back(static_cast<int32_t>(s));
+      }
+    }
+    return expired_slots;
+  }
+
   void on_slot_reset(int32_t slot) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
     auto& st = slots_[static_cast<size_t>(slot)];
+    std::fill(st.tokens.begin(), st.tokens.end(), 0);
     st.tokens.clear();
     st.media_spans.clear();
     st.loops = 0;
     st.tenant_scope.clear();
     st.scope_id = 0;
     st.scope_ns = 0;
+    st.ttl_s = 0;
+    st.last_used_at = {};
     clear_slot_snapshots_locked(slot, /*clear_reserved=*/false);
   }
 
@@ -348,15 +441,20 @@ class Dory2SlotPrefixCache {
       std::span<const Dory2MediaSpanDigest> media_spans = {},
       std::string_view tenant_scope = {},
       uint64_t scope_id = 0,
-      uint64_t scope_ns = 0) {
+      uint64_t scope_ns = 0,
+      int32_t cache_ttl_s = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
+    const auto now = std::chrono::steady_clock::now();
+    const int32_t eff_ttl = resolve_ttl_s(cache_ttl_s, cfg_.default_ttl_s);
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.assign(prefix_tokens.begin(), prefix_tokens.end());
     st.loops = loops;
     st.tenant_scope.assign(tenant_scope.begin(), tenant_scope.end());
     st.scope_id = scope_id;
     st.scope_ns = scope_ns;
+    st.last_used_at = now;
+    st.ttl_s = eff_ttl;
     st.media_spans.clear();
     for (const auto& sp : media_spans) {
       if (static_cast<size_t>(std::max<int32_t>(0, sp.end_tok())) <= pos) {
@@ -376,6 +474,8 @@ class Dory2SlotPrefixCache {
         e.scope_id = scope_id;
         e.scope_ns = scope_ns;
         e.last_used_tick = ++tick_;
+        e.last_used_at = now;
+        e.ttl_s = eff_ttl;
         return;
       }
     }
@@ -399,9 +499,12 @@ class Dory2SlotPrefixCache {
       std::span<const Dory2MediaSpanDigest> media_spans = {},
       std::string_view tenant_scope = {},
       uint64_t scope_id = 0,
-      uint64_t scope_ns = 0) {
+      uint64_t scope_ns = 0,
+      int32_t cache_ttl_s = 0) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!valid_slot_locked(slot)) return;
+    const auto now = std::chrono::steady_clock::now();
+    const int32_t eff_ttl = resolve_ttl_s(cache_ttl_s, cfg_.default_ttl_s);
     auto& st = slots_[static_cast<size_t>(slot)];
     st.tokens.assign(full_tokens.begin(), full_tokens.end());
     st.loops = loops;
@@ -409,6 +512,8 @@ class Dory2SlotPrefixCache {
     st.media_spans.assign(media_spans.begin(), media_spans.end());
     st.scope_id = scope_id;
     st.scope_ns = scope_ns;
+    st.last_used_at = now;
+    st.ttl_s = eff_ttl;
     for (auto& e : snap_pool_) {
       if (e.reserved && e.reserved_slot == slot) {
         e.reserved = false;
@@ -491,6 +596,8 @@ class Dory2SlotPrefixCache {
     uint64_t scope_ns = 0;
     bool busy = false;
     uint64_t last_used_tick = 0;
+    std::chrono::steady_clock::time_point last_used_at{};
+    int32_t ttl_s = 0;
   };
 
   struct SnapshotEntry {
@@ -506,6 +613,8 @@ class Dory2SlotPrefixCache {
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
     uint64_t last_used_tick = 0;
+    std::chrono::steady_clock::time_point last_used_at{};
+    int32_t ttl_s = 0;
   };
 
   struct RecentPromptEntry {
@@ -515,6 +624,8 @@ class Dory2SlotPrefixCache {
     std::string tenant_scope;
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
+    std::chrono::steady_clock::time_point last_used_at{};
+    int32_t ttl_s = 0;
   };
 
   struct MatchCandidate {
@@ -586,10 +697,14 @@ class Dory2SlotPrefixCache {
       return best;
     }
 
+    const auto now = std::chrono::steady_clock::now();
     for (size_t s = 0; s < slots_.size(); ++s) {
       const auto& sl = slots_[s];
       if (sl.busy || sl.tokens.empty()) continue;
       if (cfg_.is_slot_pinned && cfg_.is_slot_pinned(static_cast<int32_t>(s))) continue;
+      if (is_expired_at(sl.last_used_at, resolve_ttl_s(sl.ttl_s, cfg_.default_ttl_s), now)) {
+        continue;
+      }
       // Trap #2 + Carbon P0 scope fencing: ELR loop conditioning (K=1..4) and all tenant/scope keys MUST match.
       if (sl.loops != item.loops || sl.tenant_scope != item.tenant_scope ||
           sl.scope_id != item.scope_id || sl.scope_ns != item.scope_ns) {
@@ -617,6 +732,9 @@ class Dory2SlotPrefixCache {
         for (size_t j = 0; j < snap_pool_.size(); ++j) {
           const auto& e = snap_pool_[j];
           if (!e.in_use || e.reserved || e.slot != static_cast<int32_t>(s)) continue;
+          if (is_expired_at(e.last_used_at, resolve_ttl_s(e.ttl_s, cfg_.default_ttl_s), now)) {
+            continue;
+          }
           if (e.loops != item.loops || e.tenant_scope != item.tenant_scope ||
               e.scope_id != item.scope_id || e.scope_ns != item.scope_ns) {
             continue;
@@ -676,7 +794,11 @@ class Dory2SlotPrefixCache {
     if (max_usable < cfg_.min_prefix_tokens) return 0;
     size_t best_l = 0;
 
+    const auto now = std::chrono::steady_clock::now();
     for (const auto& prev : recent_prompts_) {
+      if (is_expired_at(prev.last_used_at, resolve_ttl_s(prev.ttl_s, cfg_.default_ttl_s), now)) {
+        continue;
+      }
       if (prev.loops != self.loops || prev.tenant_scope != self.tenant_scope ||
           prev.scope_id != self.scope_id || prev.scope_ns != self.scope_ns) {
         continue;
@@ -779,6 +901,8 @@ class Dory2SlotPrefixCache {
     rec.tenant_scope.assign(item.tenant_scope.begin(), item.tenant_scope.end());
     rec.scope_id = item.scope_id;
     rec.scope_ns = item.scope_ns;
+    rec.last_used_at = std::chrono::steady_clock::now();
+    rec.ttl_s = resolve_ttl_s(item.cache_ttl_s, cfg_.default_ttl_s);
     for (const auto& sp : item.media_spans) {
       if (static_cast<size_t>(std::max<int32_t>(0, sp.end_tok())) <= cap) {
         rec.media_spans.push_back(sp);
@@ -841,6 +965,9 @@ class Dory2SlotPrefixCache {
         p.delta_offset = best_cand.matched_len;
         if (best_cand.needs_rewind && best_cand.snap_idx < snap_pool_.size()) {
           snap_pool_[best_cand.snap_idx].last_used_tick = tick_;
+          snap_pool_[best_cand.snap_idx].last_used_at = std::chrono::steady_clock::now();
+          snap_pool_[best_cand.snap_idx].ttl_s =
+              resolve_ttl_s(items[best_item].cache_ttl_s, cfg_.default_ttl_s);
           p.rewind_snapshot_id = snap_pool_[best_cand.snap_idx].id;
         }
         ++prefix_hits_;

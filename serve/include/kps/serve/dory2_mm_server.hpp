@@ -2416,8 +2416,12 @@ class Dory2MmServer {
       bcfg.prefix_cache.min_prefix_tokens = cfg_.prefix_cache_min_tokens;
       bcfg.prefix_cache.enabled = cfg_.prefix_cache_enabled && (cfg_.prefix_cache_min_tokens > 0u);
       bcfg.prefix_cache.max_snapshots = cfg_.prefix_cache_snapshots;
+      bcfg.prefix_cache.default_ttl_s = cfg_.slot_idle_ttl_s;
       bcfg.prefix_cache.max_recent_prompt_tokens =
-          static_cast<size_t>(std::max<int32_t>(4096, cfg_.eng.max_ctx));
+          static_cast<size_t>(std::max<int32_t>(8192, cfg_.eng.max_ctx));
+      bcfg.on_slot_reaped = [this](int32_t s) {
+        invalidate_mm_slot_after_batch_use(s, 0);
+      };
       bcfg.prefix_cache.is_slot_pinned = [this](int32_t s) -> bool {
         std::lock_guard<std::mutex> slk(slot_mu_);
         if (s < 0 || static_cast<size_t>(s) >= slot_states_.size()) return true;
@@ -2811,6 +2815,18 @@ class Dory2MmServer {
     out_ns = std::string(root.get_str("scope_key").value_or("default"));
     out_scope.caller_id = http_req.caller_request_id.empty() ? out_ns : http_req.caller_request_id;
     out_allow_shared_cache = false;
+    if (const auto* tv = root.get("cache_ttl_s"); tv && !tv->is_null()) {
+      double num = 0.0;
+      std::string terr;
+      if (!nano_mm::parse_finite_json_f64(*tv, "cache_ttl_s", num, terr) ||
+          std::floor(num) != num || num < 1.0) {
+        out_status = 400;
+        out_err = "cache_ttl_s must be an integer >= 1";
+        return false;
+      }
+      const double capped = std::min(num, static_cast<double>(std::numeric_limits<int32_t>::max()));
+      out_scope.cache_ttl_s = static_cast<int32_t>(capped);
+    }
 
     const auto mac_hex = root.get_str("scope_mac_hex");
     if (mac_hex && !mac_hex->empty()) {
@@ -5891,6 +5907,7 @@ class Dory2MmServer {
       sreq.allow_prefix_reuse = allow_prefix_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
+      sreq.cache_ttl_s = scope.cache_ttl_s;
       auto sresp = score_batcher_->submit_score(std::move(sreq));
       if (!sresp.ok) {
         if (sresp.slot >= 0) invalidate_mm_slot_after_batch_use(sresp.slot, 0);
@@ -6440,6 +6457,9 @@ class Dory2MmServer {
     }
     if (const auto* v = root.get("cache_prompt"); v && !v->is_null()) {
       out += ",\"cache_prompt\":" + serialize_json_value(*v);
+    }
+    if (const auto* tv = root.get("cache_ttl_s"); tv && !tv->is_null()) {
+      out += ",\"cache_ttl_s\":" + serialize_json_value(*tv);
     }
     if (const auto* lv = root.get("loops"); lv && !lv->is_null()) {
       out += ",\"loops\":" + serialize_json_value(*lv);
@@ -6999,6 +7019,7 @@ class Dory2MmServer {
       sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
+      sreq.cache_ttl_s = scope.cache_ttl_s;
       if (eff_reuse && hcap.capture_l37_mean) {
         sreq.max_prefix_match_len = hcap.l37_pool_start;
       }
@@ -7208,6 +7229,7 @@ class Dory2MmServer {
       sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
+      sreq.cache_ttl_s = scope.cache_ttl_s;
       sreqs.push_back(std::move(sreq));
     }
 

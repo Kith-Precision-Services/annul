@@ -367,6 +367,7 @@ struct ScopeAuthContext {
   std::string caller_id;
   bool authenticated{false};
   std::array<uint8_t, 32> auth_mac{};
+  int32_t cache_ttl_s{0};  // 0 => inherit server default_ttl_s; >0 => expire idle cache after <= N s
 
   [[nodiscard]] static std::array<uint8_t, 32> sign_scope(
       std::span<const uint8_t> hmac_key,
