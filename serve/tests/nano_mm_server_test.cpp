@@ -878,9 +878,13 @@ void test_server_organs_mm_cache_cancel_and_http() {
     assert(h_resp.find("bf16_weights_fp16_kv_tolerance") != std::string::npos);
     assert(h_resp.find("device_peak_high_water_bytes") != std::string::npos);
 
+    const std::string d_removed = http_roundtrip(
+        port, build_http_post("/v1/decide", "{}"));
+    assert(d_removed.find("404") != std::string::npos);
+
     const std::string d_resp = http_roundtrip(
         port,
-        build_http_post("/v1/decide",
+        build_http_post("/v1/systemone",
                         R"({"state":"Live check","questions":{"q":{"type":"choice","criteria":["a","b"]}}})"));
     assert(d_resp.find("200 OK") != std::string::npos);
     assert(d_resp.find("\"choice\":") != std::string::npos);
@@ -2142,7 +2146,7 @@ void test_fleet_readiness_capacity_scope_and_high_water() {
     // (C+1)-th request over live HTTP/1.1 HttpEdge emits 503 + Retry-After: 1 header on wire!
     {
       const std::string wire503 = http_roundtrip(
-          port, build_http_post("/v1/decide",
+          port, build_http_post("/v1/systemone",
                                 R"({"state":"Wire busy","questions":{"q":{"type":"choice","criteria":["a","b"]}}})"));
       assert(wire503.find("503 Service Unavailable") != std::string::npos);
       assert(wire503.find("Retry-After: 1\r\n") != std::string::npos);

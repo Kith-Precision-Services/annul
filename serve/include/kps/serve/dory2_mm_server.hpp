@@ -19,10 +19,8 @@
 //       POST /v1/chat/completions   (ChatML + <think> + OpenAI multimodal parts + media[] + SSE)
 //       POST /v1/completions        (prompt/tokens/messages + media[] + telemetry)
 //       POST /completion            (alias of /v1/completions)
-//       POST /v1/decide             (decision scoring via option-token logprobs + media[])
-//       POST /v1/advise             (decision scoring + diagnostic why/usage)
-//       POST /v1/systemone          (TypeSafe decision format mapped onto /v1/decide)
-//       POST /v1/decisions          (OpenAI Decisions format mapped onto /v1/decide)
+//       POST /v1/systemone          (TypeSafe zero-token decision scoring + media[])
+//       POST /v1/decisions          (OpenAI Decisions zero-token scoring + media[])
 //   - Epoch-fenced prefix cache (`Dory2MmPrefixCache`) guarding full-attention KV rows
 //     against stale `rewind_slot` across overwrites/resets.
 //   - Non-blocking capacity admission (`503` + `Retry-After`) and cooperative
@@ -1314,15 +1312,24 @@ class Dory2MmServer {
 
   [[nodiscard]] std::string slots_json() const {
     std::lock_guard<std::mutex> lk(slot_mu_);
+    int32_t extra_busy = active_requests_;
+    for (const auto& s : slot_states_) {
+      if (s.in_use && extra_busy > 0) --extra_busy;
+    }
     std::string out = "[";
     for (size_t i = 0; i < slot_states_.size(); ++i) {
       if (i > 0) out.push_back(',');
       const auto& s = slot_states_[i];
+      bool busy = s.in_use;
+      if (!busy && extra_busy > 0) {
+        busy = true;
+        --extra_busy;
+      }
       out += "{\"id\":" + std::to_string(s.slot_id) +
              ",\"seq_len\":" + std::to_string(s.seq_len) +
              ",\"sealed_len\":" + std::to_string(s.sealed_len) +
              ",\"slot_epoch\":" + std::to_string(s.slot_epoch) +
-             ",\"in_use\":" + std::string(s.in_use ? "true" : "false") +
+             ",\"in_use\":" + std::string(busy ? "true" : "false") +
              ",\"scope_id\":" + std::to_string(s.scope_id) + "}";
     }
     out += "]";

@@ -1536,7 +1536,7 @@ void test_batch_b_regressions(TestServerFixture& fx) {
   std::fflush(stdout);
 }
 
-void test_v3_zero_token_dials_ridge_l37_and_substrates() {
+void test_v3_zero_token_dials_ridge_l37_and_substrates(int phase = 0) {
   namespace fs = std::filesystem;
   const fs::path tmp_dir =
       fs::temp_directory_path() / ("dory2_v4_zero_tok_test_" + std::to_string(::getpid()));
@@ -1635,7 +1635,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
 
   // 2. /v1/dory/score carries telemetry_available:true guard on loop-telemetry-capable engines,
   //    and route_model evaluates through full route_profile attribute marginalization!
-  {
+  if (phase == 0 || phase == 1) {
     const auto rs = http_post(
         fx.port, "/v1/dory/score",
         R"({"tokens":[1,65,66,11],"loops":2,"option_token_ids":[65,66]})");
@@ -1685,7 +1685,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
   };
 
   // 3. Zero-token few-shot Ridge TTT (L37 recurrent exit + h_51) + LRU support cache hit!
-  {
+  if (phase == 0 || phase == 1) {
     const std::string body1 = R"({
       "state": "T92",
       "questions": {
@@ -1729,7 +1729,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
 
   // 4. Lazy option-order reversal triggers strictly when margin < choice_rev_margin,
   //    and skips when choice_rev_margin == 0.0; cyclic choice_perms == 2 emits JS div & agree rate.
-  {
+  if (phase == 0 || phase == 1) {
     const auto r_rev = call_internal_v3(
         R"({"state":"b","choice_rev_margin":0.99,"fewshot_zs_fuse":0.0,
             "questions":{"q":{"type":"choice","ask":"P","criteria":["ok","err"]}}})");
@@ -1759,7 +1759,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
   }
 
   // 5. Few-shot prior debiasing (--fewshot-debias-gamma when zs_fuse == 0.0).
-  {
+  if (phase == 0 || phase == 2) {
     const auto r_deb = call_internal_v3(
         R"({"state":"Example 1.\nInput: x\nAnswer: ok\n\nNow decide this input:\ny",
             "fewshot_zs_fuse":0.0,"fewshot_debias_gamma":0.5,"choice_rev_margin":0.0,
@@ -1772,7 +1772,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
   }
 
   // 6. House triggers substrate + internal journal_facts + /v1/systemone & /v1/decisions forwarding.
-  {
+  if (phase == 0 || phase == 2) {
     const auto r_adv = call_internal_v3(
         R"({"state":"exited with status=1/FAILURE kernel panic",
             "questions":{"u":{"type":"urgency","ask":"Urgent?"}}})", true);
@@ -1799,7 +1799,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates() {
   }
 
   // 7. Fail-closed validation on out-of-range v3/v4 decision dials & prompt_format.
-  {
+  if (phase == 0 || phase == 2) {
     const auto rh_v4 = http_get(fx.port, "/health");
     assert(rh_v4.status == 200);
     JsonValue jh_v4;
@@ -2051,26 +2051,25 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
   std::string err;
 
   // Ultra-compact prompts (>= 20 byte-tokens on synthetic vocab, fast on CPU F32 engine).
-  const std::string long_sys = "Classify ops by rubric.";
-  const std::string long_state_1 = "Gateway 504 latency spike.";
-  const std::string long_state_2 = "Staging job 9m slower ok.";
+  const std::string long_sys = "Classify ops rubric.";
+  const std::string long_state_1 = "504 spike.";
+  const std::string long_state_2 = "Job slow ok.";
   const std::string fewshot_ask =
       "Pick.\n\n"
       "Solved examples of this decision (the inputs below are not the input to decide):\n\n"
-      "Example 1.\nInput: DB down.\nAnswer: a\n\n"
-      "Example 2.\nInput: OK log.\nAnswer: b";
+      "Example 1.\nInput: Down.\nAnswer: a";
 
   auto make_decide_body = [&](const std::string& state, bool cache_prompt) {
     return "{\"state\":" + kps::serve::nano_mm::json_quote(state) +
            ",\"loops\":1"
            ",\"cache_prompt\":" + (cache_prompt ? "true" : "false") +
-           ",\"questions\":{\"triage\":{\"type\":\"choice\",\"ask\":" +
+           ",\"questions\":{\"triage\":{\"type\":\"choice\",\"instructions\":" +
            kps::serve::nano_mm::json_quote(fewshot_ask) +
            ",\"criteria\":{\"a\":\"Bad\",\"b\":\"Ok\"}}}}";
   };
 
   // (a) --host 0.0.0.0 WITHOUT --shared-prefix-cache:
-  //     - Intra-request /v1/decide Wave-A/Wave-B MUST get prefix_hits > 0 & cached_tokens > 0!
+  //     - Intra-request /v1/systemone Wave-A/Wave-B MUST get prefix_hits > 0 & cached_tokens > 0!
   //     - After request exit, ephemeral scope is wiped (cached_snapshots == 0).
   //     - Separate unauthenticated /v1/dory/score and /v1/chat/completions MUST have 0 cross-caller hits!
   {
@@ -2080,9 +2079,10 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     cfg.eng.num_slots = 4;
     cfg.eng.max_ctx = 1024;
     cfg.eng.default_loops = 1;
+    cfg.decision_prompt_format = DecisionPromptFormat::NanoPlain;
     cfg.contender_tournament = true;
     cfg.wide_fanout_cyclic = true;
-    cfg.contender_u_gate = 0.0;  // Force Wave-A/Wave-B escalation inside /v1/decide!
+    cfg.contender_u_gate = 0.0;  // Force Wave-A/Wave-B escalation inside /v1/systemone!
     TestServerFixture fx(cfg);
 
     const auto rh0 = http_get(fx.port, "/health");
@@ -2161,6 +2161,7 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
     cfg.eng.num_slots = 4;
     cfg.eng.max_ctx = 1024;
     cfg.eng.default_loops = 1;
+    cfg.decision_prompt_format = DecisionPromptFormat::NanoPlain;
     cfg.contender_tournament = true;
     cfg.wide_fanout_cyclic = true;
     cfg.contender_u_gate = 0.0;
@@ -2233,26 +2234,71 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc >= 3 && std::string_view(argv[1]) == "--filter" &&
-      std::string_view(argv[2]) == "prefix_cache") {
+  std::string_view filt;
+  if (argc >= 3 && std::string_view(argv[1]) == "--filter") {
+    filt = argv[2];
+  }
+  if (filt == "prefix_cache") {
     test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
     std::cout << "annul_dory2_mm_server_test (prefix_cache): PASS\n";
     return 0;
   }
-  test_dory_json_prompt_format_single_and_multiturn();
-  test_self_speculative_decode_bit_identical_and_telemetry();
-  test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
-  {
-    TestServerFixture fx(default_test_cfg());
-    test_discovery_tokenize_and_reclaim(fx);
-    test_fail_closed_errors_auth_oversize_503_and_499(fx);
-    test_dory_snapshot_rewind_score_and_generate(fx);
-    test_batch_b_regressions(fx);
-    test_chat_completions_sse_and_multimodal(fx);
-    test_decide_advise_systemone_decisions(fx);
+  if (filt == "core") {
+    test_dory_json_prompt_format_single_and_multiturn();
+    test_self_speculative_decode_bit_identical_and_telemetry();
+    {
+      TestServerFixture fx(default_test_cfg());
+      test_discovery_tokenize_and_reclaim(fx);
+      test_fail_closed_errors_auth_oversize_503_and_499(fx);
+      test_dory_snapshot_rewind_score_and_generate(fx);
+      test_batch_b_regressions(fx);
+    }
+    std::cout << "annul_dory2_mm_server_test (core): PASS\n";
+    return 0;
   }
-  test_fail_closed_auth_oversize_503_dedicated_fixture();
-  test_v3_zero_token_dials_ridge_l37_and_substrates();
-  std::cout << "annul_dory2_mm_server_test: PASS\n";
-  return 0;
+  if (filt == "organs") {
+    {
+      TestServerFixture fx(default_test_cfg());
+      test_chat_completions_sse_and_multimodal(fx);
+      test_decide_advise_systemone_decisions(fx);
+    }
+    test_fail_closed_auth_oversize_503_dedicated_fixture();
+    std::cout << "annul_dory2_mm_server_test (organs): PASS\n";
+    return 0;
+  }
+  if (filt == "v3_dials") {
+    test_v3_zero_token_dials_ridge_l37_and_substrates(0);
+    std::cout << "annul_dory2_mm_server_test (v3_dials): PASS\n";
+    return 0;
+  }
+  if (filt == "v3_a") {
+    test_v3_zero_token_dials_ridge_l37_and_substrates(1);
+    std::cout << "annul_dory2_mm_server_test (v3_a): PASS\n";
+    return 0;
+  }
+  if (filt == "v3_b") {
+    test_v3_zero_token_dials_ridge_l37_and_substrates(2);
+    std::cout << "annul_dory2_mm_server_test (v3_b): PASS\n";
+    return 0;
+  }
+  if (filt.empty()) {
+    test_dory_json_prompt_format_single_and_multiturn();
+    test_self_speculative_decode_bit_identical_and_telemetry();
+    test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
+    {
+      TestServerFixture fx(default_test_cfg());
+      test_discovery_tokenize_and_reclaim(fx);
+      test_fail_closed_errors_auth_oversize_503_and_499(fx);
+      test_dory_snapshot_rewind_score_and_generate(fx);
+      test_batch_b_regressions(fx);
+      test_chat_completions_sse_and_multimodal(fx);
+      test_decide_advise_systemone_decisions(fx);
+    }
+    test_fail_closed_auth_oversize_503_dedicated_fixture();
+    test_v3_zero_token_dials_ridge_l37_and_substrates();
+    std::cout << "annul_dory2_mm_server_test: PASS\n";
+    return 0;
+  }
+  std::cerr << "Unknown --filter: " << filt << "\n";
+  return 2;
 }

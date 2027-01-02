@@ -3,8 +3,8 @@
 //
 // Clean-room Apache-2.0 Annul Multimodal Nano Server (`NanoMmServer`):
 //   - Endpoints on HttpEdge:
-//       POST /v1/decide
-//       POST /v1/advise
+//       POST /v1/systemone
+//       POST /v1/decisions
 //       POST /v1/chat/completions  (text + multimodal image/audio + SSE + return_logits)
 //       GET  /health               (honest memory breakdown + tolerance-qualified mode)
 //       GET  /props

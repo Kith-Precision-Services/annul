@@ -43,6 +43,11 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1751,7 +1756,7 @@ class Dory2CpuEngine {
     void gemv(const float* w, const float* x, float* y, int32_t out_dim, int32_t in_dim) {
       const unsigned total = static_cast<unsigned>(workers_.size()) + 1u;
       if (total <= 1u ||
-          static_cast<uint64_t>(out_dim) * static_cast<uint64_t>(in_dim) < 4000000ull ||
+          static_cast<uint64_t>(out_dim) * static_cast<uint64_t>(in_dim) < 262144ull ||
           out_dim < static_cast<int32_t>(total * 4u)) {
         run_slice(w, x, y, 0, out_dim, in_dim);
         return;
@@ -1779,7 +1784,100 @@ class Dory2CpuEngine {
    private:
     static void run_slice(
         const float* w, const float* x, float* y, int32_t r0, int32_t r1, int32_t in_dim) noexcept {
-      for (int32_t o = r0; o < r1; ++o) {
+      int32_t o = r0;
+#if defined(__SSE2__)
+      const int32_t n4 = in_dim & ~3;
+      for (; o + 3 < r1; o += 4) {
+        const float* row0 = w + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+        const float* row1 = row0 + static_cast<size_t>(in_dim);
+        const float* row2 = row1 + static_cast<size_t>(in_dim);
+        const float* row3 = row2 + static_cast<size_t>(in_dim);
+        __m128 a0 = _mm_setzero_ps();
+        __m128 a1 = _mm_setzero_ps();
+        __m128 a2 = _mm_setzero_ps();
+        __m128 a3 = _mm_setzero_ps();
+        for (int32_t i = 0; i < n4; i += 4) {
+          const __m128 xv = _mm_loadu_ps(x + i);
+          a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(row0 + i), xv));
+          a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(row1 + i), xv));
+          a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(row2 + i), xv));
+          a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(row3 + i), xv));
+        }
+        auto hsum = [](__m128 v) noexcept -> float {
+          __m128 shuf = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1));
+          __m128 sums = _mm_add_ps(v, shuf);
+          shuf = _mm_movehl_ps(shuf, sums);
+          return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
+        };
+        float s0 = hsum(a0), s1 = hsum(a1), s2 = hsum(a2), s3 = hsum(a3);
+        for (int32_t i = n4; i < in_dim; ++i) {
+          const float xi = x[i];
+          s0 += row0[i] * xi;
+          s1 += row1[i] * xi;
+          s2 += row2[i] * xi;
+          s3 += row3[i] * xi;
+        }
+        y[o] = s0;
+        y[o + 1] = s1;
+        y[o + 2] = s2;
+        y[o + 3] = s3;
+      }
+      for (; o < r1; ++o) {
+        const float* row = w + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+        __m128 a = _mm_setzero_ps();
+        for (int32_t i = 0; i < n4; i += 4) {
+          a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(row + i), _mm_loadu_ps(x + i)));
+        }
+        __m128 shuf = _mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 3, 0, 1));
+        __m128 sums = _mm_add_ps(a, shuf);
+        shuf = _mm_movehl_ps(shuf, sums);
+        float acc = _mm_cvtss_f32(_mm_add_ss(sums, shuf));
+        for (int32_t i = n4; i < in_dim; ++i) acc += row[i] * x[i];
+        y[o] = acc;
+      }
+#elif defined(__ARM_NEON)
+      const int32_t n4 = in_dim & ~3;
+      for (; o + 3 < r1; o += 4) {
+        const float* row0 = w + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+        const float* row1 = row0 + static_cast<size_t>(in_dim);
+        const float* row2 = row1 + static_cast<size_t>(in_dim);
+        const float* row3 = row2 + static_cast<size_t>(in_dim);
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        for (int32_t i = 0; i < n4; i += 4) {
+          const float32x4_t xv = vld1q_f32(x + i);
+          a0 = vmlaq_f32(a0, vld1q_f32(row0 + i), xv);
+          a1 = vmlaq_f32(a1, vld1q_f32(row1 + i), xv);
+          a2 = vmlaq_f32(a2, vld1q_f32(row2 + i), xv);
+          a3 = vmlaq_f32(a3, vld1q_f32(row3 + i), xv);
+        }
+        float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+        for (int32_t i = n4; i < in_dim; ++i) {
+          const float xi = x[i];
+          s0 += row0[i] * xi;
+          s1 += row1[i] * xi;
+          s2 += row2[i] * xi;
+          s3 += row3[i] * xi;
+        }
+        y[o] = s0;
+        y[o + 1] = s1;
+        y[o + 2] = s2;
+        y[o + 3] = s3;
+      }
+      for (; o < r1; ++o) {
+        const float* row = w + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+        float32x4_t a = vdupq_n_f32(0.0f);
+        for (int32_t i = 0; i < n4; i += 4) {
+          a = vmlaq_f32(a, vld1q_f32(row + i), vld1q_f32(x + i));
+        }
+        float acc = vaddvq_f32(a);
+        for (int32_t i = n4; i < in_dim; ++i) acc += row[i] * x[i];
+        y[o] = acc;
+      }
+#else
+      for (; o < r1; ++o) {
         float acc = 0.0f;
         const float* row = w + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
         for (int32_t i = 0; i < in_dim; ++i) {
@@ -1787,6 +1885,7 @@ class Dory2CpuEngine {
         }
         y[o] = acc;
       }
+#endif
     }
 
     void worker_loop(unsigned tid, unsigned total) {
@@ -2033,12 +2132,29 @@ class Dory2CpuEngine {
     if (it == tensor_cache_.end()) {
       ShardTensor t;
       if (!custom_loader_(name, t, err)) return false;
+      const auto exp = expected_shape(name, cfg_);
+      if (exp.shape_verified && exp.shape != t.shape) {
+        err = "dory2-cpu: tensor shape mismatch for " + name;
+        return false;
+      }
+      if (source_mode_ == SourceMode::CustomLoader && t.values.size() >= 1024u) {
+        for (const auto& [_, existing_t] : tensor_cache_) {
+          if (existing_t.values.size() == t.values.size() &&
+              existing_t.shape == t.shape &&
+              std::memcmp(existing_t.values.data(), t.values.data(),
+                          t.values.size() * sizeof(float)) == 0) {
+            out_span = existing_t.values;
+            return true;
+          }
+        }
+      }
       it = tensor_cache_.emplace(name, std::move(t)).first;
-    }
-    const auto exp = expected_shape(name, cfg_);
-    if (exp.shape_verified && exp.shape != it->second.shape) {
-      err = "dory2-cpu: tensor shape mismatch for " + name;
-      return false;
+    } else {
+      const auto exp = expected_shape(name, cfg_);
+      if (exp.shape_verified && exp.shape != it->second.shape) {
+        err = "dory2-cpu: tensor shape mismatch for " + name;
+        return false;
+      }
     }
     out_span = it->second.values;
     return true;

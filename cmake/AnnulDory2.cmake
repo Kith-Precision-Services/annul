@@ -99,7 +99,27 @@ if(TARGET annul_serve_vellum_http)
     "serve/tests/dory2_mm_server_test.cpp"
     annul_serve_vellum_http)
   if(ANNUL_BUILD_DORY2_TESTS AND TARGET annul_dory2_wave2_roofline_test AND TARGET annul_dory2_mm_server_test)
-    set_tests_properties(annul_dory2_wave2_roofline_test annul_dory2_mm_server_test
+    set_tests_properties(annul_dory2_wave2_roofline_test
+      PROPERTIES RUN_SERIAL TRUE)
+    # Split annul_dory2_mm_server_test across five serial CTest invocations so each slice stays
+    # well under the 900s CPU-only runner timeout while exercising 100% of assertions.
+    set_tests_properties(annul_dory2_mm_server_test PROPERTIES DISABLED TRUE)
+    add_test(NAME annul_dory2_mm_server_test_core
+      COMMAND annul_dory2_mm_server_test --filter core)
+    add_test(NAME annul_dory2_mm_server_test_prefix_cache
+      COMMAND annul_dory2_mm_server_test --filter prefix_cache)
+    add_test(NAME annul_dory2_mm_server_test_organs
+      COMMAND annul_dory2_mm_server_test --filter organs)
+    add_test(NAME annul_dory2_mm_server_test_v3_a
+      COMMAND annul_dory2_mm_server_test --filter v3_a)
+    add_test(NAME annul_dory2_mm_server_test_v3_b
+      COMMAND annul_dory2_mm_server_test --filter v3_b)
+    set_tests_properties(
+      annul_dory2_mm_server_test_core
+      annul_dory2_mm_server_test_prefix_cache
+      annul_dory2_mm_server_test_organs
+      annul_dory2_mm_server_test_v3_a
+      annul_dory2_mm_server_test_v3_b
       PROPERTIES RUN_SERIAL TRUE)
   endif()
 endif()
