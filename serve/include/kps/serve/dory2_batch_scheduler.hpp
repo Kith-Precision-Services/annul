@@ -172,6 +172,7 @@ class Dory2ScoreBatcher {
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
     size_t hint_snapshot_at = 0;
+    size_t max_prefix_match_len = 0;
     bool has_multimodal_scatter = false;
     std::vector<Dory2MediaSpanDigest> media_spans{};
     std::string tenant_scope{};
@@ -446,16 +447,19 @@ class Dory2ScoreBatcher {
     plan_inputs.reserve(n);
     for (const auto& t : batch) {
       const bool unkeyed_mm = t->req.has_multimodal_scatter && t->req.media_spans.empty();
+      const bool l37_blocks_reuse =
+          t->req.capture_l37_mean && t->req.max_prefix_match_len == 0u;
       plan_inputs.push_back(PromptPlanInput{
           std::span<const int32_t>(t->req.prompt_ids),
-          t->req.allow_prefix_reuse && !t->req.capture_l37_mean && !unkeyed_mm,
+          t->req.allow_prefix_reuse && !l37_blocks_reuse && !unkeyed_mm,
           t->req.has_multimodal_scatter,
           loops,
           std::span<const Dory2MediaSpanDigest>(t->req.media_spans),
           t->req.tenant_scope,
           t->req.scope_id,
           t->req.scope_ns,
-          t->req.hint_snapshot_at});
+          t->req.hint_snapshot_at,
+          t->req.max_prefix_match_len});
     }
 
     auto plans = prefix_cache_.plan_batch(plan_inputs, kHasSnaps);
@@ -588,8 +592,11 @@ class Dory2ScoreBatcher {
       }
       if constexpr (requires { it.capture_l37_mean = true; }) {
         it.capture_l37_mean = batch[i]->req.capture_l37_mean;
-        it.l37_pool_start = batch[i]->req.l37_pool_start;
-        it.l37_pool_end = batch[i]->req.l37_pool_end;
+        const size_t off = cur_offset[i];
+        it.l37_pool_start =
+            (batch[i]->req.l37_pool_start >= off) ? (batch[i]->req.l37_pool_start - off) : 0u;
+        it.l37_pool_end =
+            (batch[i]->req.l37_pool_end >= off) ? (batch[i]->req.l37_pool_end - off) : 0u;
       }
       phase_b_items.push_back(it);
     }

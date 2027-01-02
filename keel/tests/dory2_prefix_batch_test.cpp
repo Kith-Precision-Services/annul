@@ -1355,6 +1355,105 @@ void test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict() {
   std::printf("[PASS] test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict\n");
 }
 
+static void test_max_prefix_match_len_and_cache_prompt_false_wall() {
+  constexpr int32_t kSlots = 4;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 0;
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 4;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto tmpl_pfx = make_seq(70000, 120);
+  const std::vector<int32_t> opts = {11, 22, 33};
+  const uint64_t shared_sid = 9001ull;
+  const uint64_t shared_ns = kps::serve::dory2::hash_scope_ns("partner_shared_scope");
+
+  // 1) Partner request with cache_prompt=true (allow_prefix_reuse=true) + before_state hint at 120.
+  {
+    ReqT r1{};
+    r1.prompt_ids = concat(tmpl_pfx, make_seq(71000, 40));
+    r1.option_token_ids = opts;
+    r1.loops = 4;
+    r1.allow_prefix_reuse = true;
+    r1.scope_id = shared_sid;
+    r1.scope_ns = shared_ns;
+    r1.hint_snapshot_at = 120u;
+    auto resp = batcher.submit_score(std::move(r1));
+    assert(resp.ok && !resp.prefix_hit && resp.matched_prefix_len == 0u);
+    assert(batcher.stats().cached_snapshots == 1u);
+  }
+
+  // 2) Same scope_key, cache_prompt=false (allow_prefix_reuse=false): MUST NOT read the
+  //    warm 120-token snapshot AND MUST NOT write/pollute any slot or snapshot!
+  {
+    const uint64_t hits_before = batcher.stats().prefix_hits;
+    const size_t snaps_before = batcher.stats().cached_snapshots;
+    const size_t toks_before = engine.total_prefill_tokens();
+    ReqT r_false{};
+    r_false.prompt_ids = concat(tmpl_pfx, make_seq(72000, 40));
+    r_false.option_token_ids = opts;
+    r_false.loops = 4;
+    r_false.allow_prefix_reuse = false;
+    r_false.scope_id = shared_sid;
+    r_false.scope_ns = shared_ns;
+    auto resp = batcher.submit_score(std::move(r_false));
+    assert(resp.ok && !resp.prefix_hit && resp.matched_prefix_len == 0u);
+    assert(batcher.stats().prefix_hits == hits_before);
+    assert(batcher.stats().cached_snapshots == snaps_before);
+    assert(engine.total_prefill_tokens() - toks_before == 160u);  // Full uncached prefill!
+  }
+
+  // 3) Partner ticket #2 with cache_prompt=true + capture_l37_mean & max_prefix_match_len=120:
+  //    MUST hit exact 120-token before_state snapshot (never crossing into [120, 160) pool!).
+  {
+    const size_t toks_before = engine.total_prefill_tokens();
+    ReqT r2{};
+    r2.prompt_ids = concat(tmpl_pfx, make_seq(73000, 40));
+    r2.option_token_ids = opts;
+    r2.loops = 4;
+    r2.allow_prefix_reuse = true;
+    r2.capture_l37_mean = true;
+    r2.l37_pool_start = 120u;
+    r2.l37_pool_end = 150u;
+    r2.max_prefix_match_len = 120u;
+    r2.scope_id = shared_sid;
+    r2.scope_ns = shared_ns;
+    r2.hint_snapshot_at = 120u;
+    auto resp = batcher.submit_score(std::move(r2));
+    assert(resp.ok && resp.prefix_hit && resp.matched_prefix_len == 120u);
+    assert(engine.total_prefill_tokens() - toks_before == 40u);  // Only tail prefilled!
+  }
+
+  // 4) Even if a direct continuation could match 160 tokens, max_prefix_match_len=120 caps
+  //    matched_prefix_len strictly <= 120 so l37_pool_start is never skipped!
+  {
+    ReqT r3{};
+    r3.prompt_ids = concat(tmpl_pfx, concat(make_seq(73000, 40), make_seq(74000, 10)));
+    r3.option_token_ids = opts;
+    r3.loops = 4;
+    r3.allow_prefix_reuse = true;
+    r3.capture_l37_mean = true;
+    r3.l37_pool_start = 120u;
+    r3.l37_pool_end = 155u;
+    r3.max_prefix_match_len = 120u;
+    r3.scope_id = shared_sid;
+    r3.scope_ns = shared_ns;
+    auto resp = batcher.submit_score(std::move(r3));
+    assert(resp.ok && resp.prefix_hit && resp.matched_prefix_len == 120u);
+  }
+
+  batcher.stop();
+  std::printf("[PASS] test_max_prefix_match_len_and_cache_prompt_false_wall\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1372,6 +1471,7 @@ int main() {
   test_shared_prefix_tail_floor_16();
   test_dory2_mm_prefix_cache_traps_1_and_2();
   test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict();
+  test_max_prefix_match_len_and_cache_prompt_false_wall();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }

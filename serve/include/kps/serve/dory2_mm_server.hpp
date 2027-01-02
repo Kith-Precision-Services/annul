@@ -692,7 +692,7 @@ struct Dory2MmServerConfig {
   int64_t batch_wait_us{1000};
   bool prefix_cache_enabled{true};
   size_t prefix_cache_min_tokens{16u};
-  size_t prefix_cache_snapshots{8u};
+  size_t prefix_cache_snapshots{16u};
   size_t http_threads{0u};  // 0 => auto min(64, max(8, num_slots * 2))
   int32_t max_request_tokens{0};  // 0 => cfg.eng.max_ctx; caps single-question prompt+gen (e.g. 32768 on 128k slots)
   int32_t slot_idle_ttl_s{0};     // 0 => off; reclaims idle slot KV pages after N seconds
@@ -6982,20 +6982,47 @@ class Dory2MmServer {
       sreq.l37_pool_start = hcap.l37_pool_start;
       sreq.l37_pool_end = hcap.l37_pool_end;
       const bool allow_intra_cache = keeps_cache && cfg_.prefix_cache_enabled;
-      const bool eff_reuse = (allow_shared_cache || allow_intra_cache) && !hcap.capture_l37_mean;
+      const bool can_reuse_with_l37 =
+          !hcap.capture_l37_mean ||
+          (hcap.l37_pool_end > hcap.l37_pool_start &&
+           hcap.l37_pool_start >= cfg_.prefix_cache_min_tokens);
+      const bool eff_reuse = (allow_shared_cache || allow_intra_cache) && can_reuse_with_l37;
       sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
-      if (eff_reuse && hint_reuse_prefix && !parts.before_options.text.empty() &&
+      if (eff_reuse && hcap.capture_l37_mean) {
+        sreq.max_prefix_match_len = hcap.l37_pool_start;
+      }
+      if (eff_reuse &&
           sreq.prompt_ids.size() >= std::max<size_t>(48u, cfg_.prefix_cache_min_tokens + 16u)) {
-        const auto pfx_ids = tokenize_tracked_prompt(parts.before_options);
-        size_t lcp = 0u;
-        while (lcp < pfx_ids.size() && lcp < seq.token_ids.size() &&
-               pfx_ids[lcp] == seq.token_ids[lcp]) {
-          ++lcp;
+        size_t before_state_lcp = 0u;
+        if (parts.has_state && !parts.before_state.text.empty() &&
+            (!shots.empty() || !hint_reuse_prefix)) {
+          const auto pre_ids = tokenize_tracked_prompt(parts.before_state);
+          while (before_state_lcp < pre_ids.size() &&
+                 before_state_lcp < seq.token_ids.size() &&
+                 pre_ids[before_state_lcp] == seq.token_ids[before_state_lcp]) {
+            ++before_state_lcp;
+          }
         }
-        if (lcp >= cfg_.prefix_cache_min_tokens) {
-          sreq.hint_snapshot_at = lcp;
+        const size_t min_template_hint =
+            shots.empty() ? std::max<size_t>(64u, cfg_.prefix_cache_min_tokens)
+                          : cfg_.prefix_cache_min_tokens;
+        if (before_state_lcp >= min_template_hint) {
+          sreq.hint_snapshot_at = before_state_lcp;
+        } else if (hint_reuse_prefix && !parts.before_options.text.empty()) {
+          const auto pfx_ids = tokenize_tracked_prompt(parts.before_options);
+          size_t lcp = 0u;
+          while (lcp < pfx_ids.size() && lcp < seq.token_ids.size() &&
+                 pfx_ids[lcp] == seq.token_ids[lcp]) {
+            ++lcp;
+          }
+          if (lcp >= cfg_.prefix_cache_min_tokens) {
+            sreq.hint_snapshot_at = lcp;
+          }
+        }
+        if (sreq.max_prefix_match_len > 0u && sreq.hint_snapshot_at > sreq.max_prefix_match_len) {
+          sreq.hint_snapshot_at = sreq.max_prefix_match_len;
         }
       }
       auto sresp = score_batcher_->submit_score(std::move(sreq));

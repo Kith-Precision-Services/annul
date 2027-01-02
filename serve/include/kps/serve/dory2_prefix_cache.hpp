@@ -59,7 +59,7 @@ struct PrefixCacheConfig {
   size_t min_prefix_tokens = 16;
   size_t max_snapshots = 8;
   size_t max_recent_prompts = 64;
-  size_t max_recent_prompt_tokens = 4096;
+  size_t max_recent_prompt_tokens = 8192;
   bool enabled = true;
   std::function<bool(int32_t)> is_slot_pinned{};
 };
@@ -83,6 +83,7 @@ struct PromptPlanInput {
   uint64_t scope_id = 0;
   uint64_t scope_ns = 0;
   size_t hint_snapshot_at = 0;
+  size_t max_prefix_match_len = 0;  // 0 => unbounded (prompt_ids.size() - 1)
 };
 
 struct SlotAcquirePlan {
@@ -576,7 +577,13 @@ class Dory2SlotPrefixCache {
     if (!cfg_.enabled || cfg_.min_prefix_tokens == 0 || prompt_ids.size() < 2u) {
       return best;
     }
-    const size_t max_usable = prompt_ids.size() - 1u;  // Always leave >= 1 delta token.
+    size_t max_usable = prompt_ids.size() - 1u;  // Always leave >= 1 delta token.
+    if (item.max_prefix_match_len > 0u) {
+      max_usable = std::min(max_usable, item.max_prefix_match_len);
+    }
+    if (max_usable < cfg_.min_prefix_tokens) {
+      return best;
+    }
 
     for (size_t s = 0; s < slots_.size(); ++s) {
       const auto& sl = slots_[s];
@@ -661,7 +668,11 @@ class Dory2SlotPrefixCache {
       size_t self_idx) const noexcept {
     const auto prompt_ids = self.prompt_ids;
     if (prompt_ids.size() <= cfg_.min_prefix_tokens || prompt_ids.size() < 2u) return 0;
-    const size_t max_usable = prompt_ids.size() - 1u;
+    size_t max_usable = prompt_ids.size() - 1u;
+    if (self.max_prefix_match_len > 0u) {
+      max_usable = std::min(max_usable, self.max_prefix_match_len);
+    }
+    if (max_usable < cfg_.min_prefix_tokens) return 0;
     size_t best_l = 0;
 
     for (const auto& prev : recent_prompts_) {
@@ -867,9 +878,12 @@ class Dory2SlotPrefixCache {
         if ((shared_l < cfg_.min_prefix_tokens || shared_l <= p.matched_prefix_len) &&
             items[i].hint_snapshot_at >= cfg_.min_prefix_tokens &&
             items[i].prompt_ids.size() >= 2u) {
-          const size_t max_tail_safe =
+          size_t max_tail_safe =
               (items[i].prompt_ids.size() >= 48u) ? (items[i].prompt_ids.size() - 16u)
                                                   : (items[i].prompt_ids.size() - 1u);
+          if (items[i].max_prefix_match_len > 0u) {
+            max_tail_safe = std::min(max_tail_safe, items[i].max_prefix_match_len);
+          }
           const size_t hinted = clamp_outside_media_spans(
               std::min(items[i].hint_snapshot_at, max_tail_safe), items[i].media_spans);
           if (hinted >= cfg_.min_prefix_tokens && hinted > p.matched_prefix_len &&
