@@ -1243,6 +1243,57 @@ void test_close_call_smooth_ramp_and_disagreement_tempering() {
   std::printf("[PASS] test_close_call_smooth_ramp_and_disagreement_tempering\n");
 }
 
+void test_palomar_v2_9_5_universal_inline_policy_json_pairs_and_evidence_pct() {
+  using namespace kps::serve::dory2_det;
+
+  // 1. Fresh unseen inline `Policy ... Request:` civil-calendar diff (zero numbers in `ask`!):
+  const std::string lib_state =
+      "Policy (Harbor Public Library): 1) Standard patrons may return a book without fee if returned "
+      "no more than 14 days after delivery. 2) Returns more than 14 days after delivery incur a late fee. "
+      "Request: The hardcover edition was delivered on 2026-01-20. The patron returned it on 2026-02-05.";
+  const std::vector<std::pair<std::string, std::string>> lib_opts = {
+      {"waive_fee", "No late fee"}, {"charge_fee", "Charge late fee"}};
+  const auto lib_led = build_zero_token_factual_ledger(
+      lib_state, "Which fee decision applies to this library return?", lib_opts);
+  assert(lib_led.applied);
+  assert(lib_led.rendered_appendix.find("16 days") != std::string::npos);
+
+  // 2. Fresh unseen JSON `shipping_*` vs `candidate_*` paired metric diff (`metrics.eval`):
+  const std::string eval_state =
+      R"({"stage":{"pct":10,"started_at":"2026-09-01T00:00:00Z"},"now":"2026-09-02T00:00:00Z",)"
+      R"("metrics":{"eval":{"shipping_cer_pct":4.0,"candidate_cer_pct":5.0}}})";
+  const std::vector<std::pair<std::string, std::string>> eval_opts = {
+      {"promote", "Advance rollout"}, {"pull", "Pull update"}};
+  const auto eval_led = build_zero_token_factual_ledger(
+      eval_state, "Pull update if candidate CER exceeds shipping CER by more than 0.5 pp.", eval_opts);
+  assert(eval_led.applied);
+  assert(eval_led.rendered_appendix.find("eval.cer_pct: candidate 5 vs shipping 4 (delta=+1 pp, relative=+25%)") !=
+         std::string::npos);
+
+  // 3. Fresh unseen `Evidence:` vs `Claim:` exact percentage-change rational check:
+  const std::string ev_state =
+      "Evidence: Lab report v2.4 (2026): throughput was 120 req/s on Tuesday, compared with 150 req/s on Monday. "
+      "Claim: Throughput fell by 20% from Monday to Tuesday.";
+  const std::vector<std::pair<std::string, std::string>> ev_opts = {
+      {"supported", "Supported"}, {"contradicted", "Contradicted"}, {"not_enough_info", "Not enough info"}};
+  const auto ev_led = build_zero_token_factual_ledger(
+      ev_state, "Does the evidence support the claim?", ev_opts);
+  assert(ev_led.applied);
+  assert(ev_led.rendered_appendix.find("150 -> 120 = -30 (-20%)") != std::string::npos);
+
+  // 4. Fresh unseen `issued` / `refunded` calendar anchor tokens:
+  const std::string bill_state =
+      "Invoice INV-9001, issued 2026-02-12. Prior order refunded 2025-05-01. "
+      "Customer requested review on 2026-03-31.";
+  const auto bill_facts = extract_state_facts(bill_state);
+  assert(bill_facts.quantities.contains("purchase_elapsed_days"));
+  assert(bill_facts.quantities.at("purchase_elapsed_days").value == ExactRational(47));
+  assert(bill_facts.quantities.contains("refunded_elapsed_days"));
+  assert(bill_facts.quantities.at("refunded_elapsed_days").value == ExactRational(334));
+
+  std::printf("[PASS] test_palomar_v2_9_5_universal_inline_policy_json_pairs_and_evidence_pct\n");
+}
+
 int main() {
   test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament();
   test_track_a_release_gate_rate_delta_and_complement_intervals();
@@ -1263,5 +1314,6 @@ int main() {
   test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger();
   test_palomar_v2_9_4_structured_json_math_and_relative_rate();
   test_close_call_smooth_ramp_and_disagreement_tempering();
+  test_palomar_v2_9_5_universal_inline_policy_json_pairs_and_evidence_pct();
   return 0;
 }
