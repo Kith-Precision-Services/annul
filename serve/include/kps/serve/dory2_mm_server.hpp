@@ -7230,24 +7230,6 @@ class Dory2MmServer {
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
       sreq.cache_ttl_s = scope.cache_ttl_s;
-      if (eff_reuse &&
-          sreq.prompt_ids.size() >= std::max<size_t>(48u, cfg_.prefix_cache_min_tokens + 16u)) {
-        const auto& hint_tp =
-            (!gi.shots.empty() && parts.has_state && !parts.before_state.text.empty())
-                ? parts.before_state
-                : parts.before_options;
-        if (!hint_tp.text.empty()) {
-          const auto pfx_ids = tokenize_tracked_prompt(hint_tp);
-          size_t lcp = 0u;
-          while (lcp < pfx_ids.size() && lcp < seq.token_ids.size() &&
-                 pfx_ids[lcp] == seq.token_ids[lcp]) {
-            ++lcp;
-          }
-          if (lcp >= cfg_.prefix_cache_min_tokens) {
-            sreq.hint_snapshot_at = lcp;
-          }
-        }
-      }
       sreqs.push_back(std::move(sreq));
     }
 
@@ -7258,12 +7240,7 @@ class Dory2MmServer {
     }
 
     const bool eff_reuse = allow_shared_cache || (keeps_cache && cfg_.prefix_cache_enabled);
-    const bool use_concurrent_batcher =
-        eff_reuse && cfg_.prefix_cache_enabled &&
-        n <= static_cast<size_t>(std::max<int32_t>(1, cfg_.eng.num_slots));
-    auto resps = use_concurrent_batcher
-                     ? score_batcher_->submit_score_group_concurrent(std::move(sreqs))
-                     : score_batcher_->submit_shared_prefix_group(std::move(sreqs));
+    auto resps = score_batcher_->submit_shared_prefix_group(std::move(sreqs));
     for (const auto& r : resps) {
       if (r.slot >= 0) {
         invalidate_mm_slot_after_batch_use(r.slot, (eff_reuse && r.ok) ? r.pos : 0);
