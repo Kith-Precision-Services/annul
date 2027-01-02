@@ -785,7 +785,7 @@ int main(int argc, char** argv) {
   kps::serve::HttpEdgeConfig ecfg{};
   ecfg.host = opts.host;
   ecfg.port = opts.port;
-  ecfg.workers = static_cast<std::uint64_t>(std::max<int32_t>(4, num_slots));
+  ecfg.workers = static_cast<std::uint64_t>(std::max<int32_t>(16, num_slots * 4));
   ecfg.max_body_bytes = 64ull << 20;
   kps::serve::HttpEdge edge(ecfg);
   g_edge_ptr = &edge;
