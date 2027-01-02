@@ -232,6 +232,45 @@ class Dory2ScoreBatcher {
     return fut.get();
   }
 
+  // Enqueues a group of cacheable pure-text scoring items (e.g. a 2-pass contender duel
+  // or 3-4 pass cyclic wave) directly onto score_queue_ under one lock WITHOUT taking
+  // run_exclusive(). Concurrent tickets' duels coalesce into one packed score_batch_prompts
+  // GPU wave and share warm templates via Step 1.5 GPU D2D fan-out.
+  [[nodiscard]] std::vector<ScoreResponse> submit_score_group_concurrent(
+      std::vector<ScoreRequest> reqs) {
+    const size_t n = reqs.size();
+    if (n == 0u) return {};
+    if (n == 1u) return {submit_score(std::move(reqs[0]))};
+
+    std::vector<std::future<ScoreResponse>> futs;
+    futs.reserve(n);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (stopped_) {
+        std::vector<ScoreResponse> out(n);
+        for (size_t i = 0u; i < n; ++i) {
+          out[i].ok = false;
+          out[i].loops = reqs[i].loops;
+          out[i].error = "scheduler stopped";
+        }
+        return out;
+      }
+      for (auto& r : reqs) {
+        if (r.loops < 1 || r.loops > 4) r.loops = cfg_.default_loops;
+        auto task = std::make_shared<ScoreTask>();
+        task->req = std::move(r);
+        futs.push_back(task->promise.get_future());
+        score_queue_.push_back(std::move(task));
+      }
+    }
+    cv_.notify_one();
+
+    std::vector<ScoreResponse> out;
+    out.reserve(n);
+    for (auto& f : futs) out.push_back(f.get());
+    return out;
+  }
+
   // Evaluates a group of pure-text scoring prompts sharing a common prefix (e.g.
   // multi-question /v1/decide or 5-attribute route_model) by prefilling the exact
   // longest common prefix ONCE into an anchor slot, cloning its KV+GDP state into
