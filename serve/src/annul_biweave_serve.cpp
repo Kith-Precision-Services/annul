@@ -77,6 +77,7 @@ struct BiweaveServeOptions {
   std::string ze_pci_bdf;
   bool allow_cpu{false};
   bool enable_graphs{true};
+  bool voice_enable_graphs{true};
   int32_t slots{4};
   bool self_test{false};
 };
@@ -187,6 +188,8 @@ bool parse_args(int argc, char** argv, BiweaveServeOptions& opts, std::string& e
       opts.allow_cpu = true;
     } else if (arg == "--no-graphs") {
       opts.enable_graphs = false;
+    } else if (arg == "--no-voice-graphs") {
+      opts.voice_enable_graphs = false;
     } else if (arg == "--slots") {
       const auto v = need_val(i, arg);
       if (!err.empty()) return false;
@@ -336,6 +339,7 @@ int main(int argc, char** argv) {
     vopts.voice_shelf_dir = opts.voice_shelf_dir;
     vopts.voice_module_path = opts.voice_module_path;
     vopts.gpu = gpu_opts;
+    vopts.gpu.enable_graphs = opts.voice_enable_graphs;
     if (!voice_eng.load(vopts, err)) {
       std::cerr << "[annul_biweave_serve] native GPU voice load failed: " << err << "\n";
       return 1;
