@@ -6672,6 +6672,15 @@ class Dory2MmServer {
     nano_mm::SandwichAskMode dory_json_preface{nano_mm::SandwichAskMode::Off};
   };
 
+  static void canonicalize_fewshot_examples(std::vector<nano_mm::FewShotExample>& examples) {
+    if (examples.size() <= 1u) return;
+    std::stable_sort(examples.begin(), examples.end(),
+                     [](const nano_mm::FewShotExample& a, const nano_mm::FewShotExample& b) {
+                       if (a.label != b.label) return a.label < b.label;
+                       return a.state < b.state;
+                     });
+  }
+
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
     return {cfg_.choice_rev_margin,         cfg_.duel_top2_margin,
             cfg_.fewshot_debias_gamma,      cfg_.fewshot_zs_fuse,
@@ -7938,6 +7947,7 @@ class Dory2MmServer {
               eff_state = fs_split.target_state;
               eff_ask = fs_split.bare_ask;
               fs_shots_vec = fs_split.examples;
+              canonicalize_fewshot_examples(fs_shots_vec);
             }
           } else {
             (void)nano_mm::hoist_fewshot_examples_v3(eff_state, eff_ask);
@@ -8362,6 +8372,7 @@ class Dory2MmServer {
           std::span<const nano_mm::FewShotExample> fs_shots{};
           if (req_prompt_format == DecisionPromptFormat::DoryJson) {
             if (fs_split.found) {
+              canonicalize_fewshot_examples(fs_split.examples);
               eff_state = fs_split.target_state;
               eff_ask = fs_split.bare_ask;
               fs_shots = fs_split.examples;
