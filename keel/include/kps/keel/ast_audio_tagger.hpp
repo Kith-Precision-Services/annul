@@ -106,7 +106,7 @@ struct AstConfig {
 };
 
 struct AstTagOptions {
-  float prob_threshold{0.12f};
+  float prob_threshold{0.05f};
   size_t top_k{5u};
   float silence_rms_threshold{1e-4f};
   float segment_seconds{5.0f};

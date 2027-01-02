@@ -5115,7 +5115,7 @@ struct AcousticProsodyDeterminist {
     std::string out(head);
     if (opt_facts != nullptr && !opt_facts->pure_speech_only && !opt_facts->ast_events.empty()) {
       out += " events=\"";
-      const size_t n = std::min<size_t>(opt_facts->ast_events.size(), 4u);
+      const size_t n = std::min<size_t>(opt_facts->ast_events.size(), 5u);
       for (size_t i = 0u; i < n; ++i) {
         if (i > 0u) out += ", ";
         char pbuf[16];
