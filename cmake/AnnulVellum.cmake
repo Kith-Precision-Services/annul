@@ -642,6 +642,10 @@ if(ANNUL_BUILD_TESTS)
     annul_add_vellum_test(annul_vellum_server_test
       "serve/tests/vellum_server_test.cpp"
       annul_serve_vellum_http)
+    # Full HTTP server / thread-pool tests contend on loopback sockets and CPU
+    # timers under parallel CTest (-j4) on small CI runners; serialize them.
+    set_tests_properties(annul_hearth_server_test annul_vellum_server_test
+      PROPERTIES RUN_SERIAL TRUE)
     annul_add_vellum_test(annul_wide_admission_test
       "serve/tests/wide_admission_test.cpp"
       annul_serve_vellum_http)
@@ -734,6 +738,7 @@ if(ANNUL_BUILD_TESTS)
         target_compile_options(annul_vellum_fullstack_test PRIVATE -UNDEBUG)
       endif()
       add_test(NAME annul_vellum_fullstack_test COMMAND annul_vellum_fullstack_test)
+      set_tests_properties(annul_vellum_fullstack_test PROPERTIES RUN_SERIAL TRUE)
     endif()
   endif()
 endif()
