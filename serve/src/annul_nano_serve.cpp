@@ -2,7 +2,7 @@
 // Copyright (c) 2026 KPS / Annul Contributors
 //
 // Clean-room Apache-2.0 Unified Multimodal Gemma-4 / Kith Nano Serving Binary.
-// Serves /v1/decide, /v1/advise, /v1/chat/completions, /health, /props, /slots,
+// Serves /v1/systemone, /v1/decisions, /v1/chat/completions, /health, /props, /slots,
 // /v1/models, /tokenize, and /cache/reclaim over HttpEdge across Apple Metal,
 // AMD RDNA4 Vulkan, NVIDIA CUDA, and Intel/arm64 CPU.
 

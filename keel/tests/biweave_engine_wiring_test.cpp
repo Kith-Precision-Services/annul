@@ -153,7 +153,31 @@ void test_projector_modes_and_rms_calibration() {
 
   std::filesystem::remove(p_muse);
   std::filesystem::remove(p_oss);
-  std::cout << "[PASS] BiweaveVisionProjector Muse (RMS=1.0) & oss120b (gamma=0.08) parity\n";
+
+  // 3. Anisotropic LearnedGammaRmsNorm with negative sign-flip channels (Dory2 / Muse Stage-1B)
+  std::vector<float> gamma_aniso(static_cast<size_t>(O));
+  for (int32_t c = 0; c < O; ++c) {
+    gamma_aniso[static_cast<size_t>(c)] =
+        ((c % 4) == 0 ? -1.0f : 1.0f) * (0.0185f + 0.002f * static_cast<float>(c));
+  }
+  const auto p_dory = tmp_dir / "biweave_test_proj_dory_aniso.safetensors";
+  write_f32_projector_safetensors(p_dory, I, O, fc1_w, fc1_b, fc2_w, fc2_b, &gamma_aniso);
+  BiweaveVisionProjector proj_dory;
+  assert(load_biweave_vision_projector_safetensors(p_dory, proj_dory, I, O, 1e-5f, err));
+  assert(proj_dory.norm_mode == BiweaveAdapterNormMode::LearnedGammaRmsNorm);
+  assert(proj_dory.norm_gamma.size() == static_cast<size_t>(O));
+  std::vector<float> out_dory;
+  proj_dory.forward(x, 3, out_dory);
+  for (int32_t t = 0; t < 3; ++t) {
+    for (int32_t c = 0; c < O; ++c) {
+      const float got = out_dory[static_cast<size_t>(t * O + c)];
+      const float expected =
+          out_muse[static_cast<size_t>(t * O + c)] * gamma_aniso[static_cast<size_t>(c)];
+      assert(std::abs(got - expected) < 1e-6f);
+    }
+  }
+  std::filesystem::remove(p_dory);
+  std::cout << "[PASS] BiweaveVisionProjector Muse (RMS=1.0), oss120b (0.08) & anisotropic sign-flip gamma parity\n";
 }
 
 void test_scatter_invariance_and_overwrite() {

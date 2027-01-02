@@ -53,6 +53,7 @@ struct HttpEdgeConfig {
 struct HttpRequest {
   std::string method;
   std::string target;
+  std::string content_type;
   std::string body;
   std::uint64_t request_id{0}; // edge-issued lifecycle identity, scoped by the serve generation
   std::string caller_request_id; // optional correlation only; never an owner/lease identity
@@ -101,14 +102,14 @@ class HttpEdge {
   void set_chat_handler(ChatHandler h) { chat_ = std::move(h); chat_request_ = {}; }
   void set_chat_request_handler(ChatRequestHandler h) { chat_request_ = std::move(h); chat_ = {}; }
   void set_completion_request_handler(ChatRequestHandler h) { completion_request_ = std::move(h); }
-  void set_decide_request_handler(ChatRequestHandler h) { decide_request_ = std::move(h); }
-  void set_advise_request_handler(ChatRequestHandler h) { advise_request_ = std::move(h); }
   void set_systemone_request_handler(ChatRequestHandler h) { systemone_request_ = std::move(h); }
   void set_decisions_request_handler(ChatRequestHandler h) { decisions_request_ = std::move(h); }
   void set_embeddings_request_handler(ChatRequestHandler h) { embeddings_request_ = std::move(h); }
   void set_rerank_request_handler(ChatRequestHandler h) { rerank_request_ = std::move(h); }
   void set_model_utility_handler(ModelUtilityHandler h) { model_utility_ = std::move(h); }
+  void set_dory_request_handler(ModelUtilityHandler h) { dory_request_ = std::move(h); }
   void set_audio_speech_handler(ModelUtilityHandler h) { audio_speech_ = std::move(h); }
+  void set_audio_transcriptions_handler(ModelUtilityHandler h) { audio_transcriptions_ = std::move(h); }
   // Read-only runtime sight for the existing Interweave organ. The edge
   // frames it but never constructs or edits the snapshot.
   void set_interweave_handler(TextHandler h) { interweave_ = std::move(h); }
@@ -147,14 +148,14 @@ class HttpEdge {
   ChatHandler chat_;
   ChatRequestHandler chat_request_;
   ChatRequestHandler completion_request_;
-  ChatRequestHandler decide_request_;
-  ChatRequestHandler advise_request_;
   ChatRequestHandler systemone_request_;
   ChatRequestHandler decisions_request_;
   ChatRequestHandler embeddings_request_;
   ChatRequestHandler rerank_request_;
   ModelUtilityHandler model_utility_;
+  ModelUtilityHandler dory_request_;
   ModelUtilityHandler audio_speech_;
+  ModelUtilityHandler audio_transcriptions_;
   TextHandler interweave_;
   TextHandler slots_;
   TextHandler props_;

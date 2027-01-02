@@ -609,13 +609,13 @@ void test_http_edge_32mib_and_routes() {
 
   // Verify 2 MiB body passes framing (previously rejected at 1 MiB).
   const std::string big_body(2u << 20, 'x');
-  const std::string raw = build_http_post("/v1/decide", big_body);
+  const std::string raw = build_http_post("/v1/systemone", big_body);
   const HttpRequest parsed = parse_http_request(raw, cfg.max_body_bytes);
   assert(parsed.ok);
-  assert(parsed.target == "/v1/decide");
+  assert(parsed.target == "/v1/systemone");
   assert(parsed.body_view().size() == (2u << 20));
 
-  // Verify 405 on GET /v1/decide and 503 when handlers are unwired.
+  // Verify 405 on GET /v1/systemone, 503 when /v1/decisions is unwired, and 404 on removed /v1/decide.
   cfg.port = 0;
   cfg.workers = 2;
   HttpEdge edge(cfg);
@@ -624,11 +624,14 @@ void test_http_edge_32mib_and_routes() {
   const uint16_t port = edge.bound_port();
   std::thread t([&] { edge.serve_forever(); });
 
-  const std::string r_get = http_roundtrip(port, "GET /v1/decide HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+  const std::string r_get = http_roundtrip(port, "GET /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
   assert(r_get.find("405 Method Not Allowed") != std::string::npos);
 
-  const std::string r_unwired = http_roundtrip(port, build_http_post("/v1/advise", "{}"));
+  const std::string r_unwired = http_roundtrip(port, build_http_post("/v1/decisions", "{}"));
   assert(r_unwired.find("503 Service Unavailable") != std::string::npos);
+
+  const std::string r_removed = http_roundtrip(port, build_http_post("/v1/decide", "{}"));
+  assert(r_removed.find("404 Not Found") != std::string::npos);
 
   edge.stop();
   t.join();
@@ -875,9 +878,13 @@ void test_server_organs_mm_cache_cancel_and_http() {
     assert(h_resp.find("bf16_weights_fp16_kv_tolerance") != std::string::npos);
     assert(h_resp.find("device_peak_high_water_bytes") != std::string::npos);
 
+    const std::string d_removed = http_roundtrip(
+        port, build_http_post("/v1/decide", "{}"));
+    assert(d_removed.find("404") != std::string::npos);
+
     const std::string d_resp = http_roundtrip(
         port,
-        build_http_post("/v1/decide",
+        build_http_post("/v1/systemone",
                         R"({"state":"Live check","questions":{"q":{"type":"choice","criteria":["a","b"]}}})"));
     assert(d_resp.find("200 OK") != std::string::npos);
     assert(d_resp.find("\"choice\":") != std::string::npos);
@@ -1861,7 +1868,7 @@ void test_http_video_and_pdf_ingest_and_fail_closed() {
         {"-nostdin", "-v", "error", "-y",
          "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=2",
          "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*440*t):s=16000:d=2",
-         "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p",
+         "-c:v", "mpeg4", "-g", "1", "-pix_fmt", "yuv420p",
          "-c:a", "alac", "-ar", "16000", "-ac", "1",
          "-movflags", "+faststart",
          mp4_path.string()},
@@ -2139,7 +2146,7 @@ void test_fleet_readiness_capacity_scope_and_high_water() {
     // (C+1)-th request over live HTTP/1.1 HttpEdge emits 503 + Retry-After: 1 header on wire!
     {
       const std::string wire503 = http_roundtrip(
-          port, build_http_post("/v1/decide",
+          port, build_http_post("/v1/systemone",
                                 R"({"state":"Wire busy","questions":{"q":{"type":"choice","criteria":["a","b"]}}})"));
       assert(wire503.find("503 Service Unavailable") != std::string::npos);
       assert(wire503.find("Retry-After: 1\r\n") != std::string::npos);

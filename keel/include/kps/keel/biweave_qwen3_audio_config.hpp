@@ -137,6 +137,12 @@ struct BiweaveQwen3AudioConfig {
     c.adapter_gamma_init = 0.040f;
     return c;
   }
+
+  // Canonical NemoChonk-Nano-95B-A7B alias (H=3072, measured token_embd Q8_0 p50 RMS=0.01915,
+  // LearnedGammaRmsNorm eps=1e-5).
+  static BiweaveQwen3AudioConfig ForNemoChonkNano(int32_t text_hidden_size = 3072) noexcept {
+    return ForMistralNano(text_hidden_size);
+  }
 };
 
 struct BiweaveAudioChunkPlan {
@@ -387,6 +393,50 @@ struct BiweaveLogMelSpectrogram {
   for (float& v : out.data) {
     v = (std::max(v, floor_val) + 4.0f) * 0.25f;
   }
+  return out;
+}
+
+// Precomputed 16 kHz periodic-Hann DFT + Slaney-128 Mel tables for GPU STFT+Mel slabs.
+struct WhisperStftTablesF32 {
+  int32_t n_fft = 400;
+  int32_t hop_length = 160;
+  int32_t n_freqs = 201;
+  int32_t num_mel_bins = 128;
+  std::vector<float> w_cos;        // [201, 400] hann[n] * cos(2*pi*k*n/400)
+  std::vector<float> w_sin;        // [201, 400] -hann[n] * sin(2*pi*k*n/400)
+  std::vector<float> mel_filters;  // [128, 201] Slaney mel weights
+};
+
+[[nodiscard]] inline WhisperStftTablesF32 build_whisper_stft_tables_f32(
+    const BiweaveQwen3AudioConfig& cfg = BiweaveQwen3AudioConfig::ForMuseGlimmer15()) {
+  WhisperStftTablesF32 out;
+  out.n_fft = cfg.n_fft;
+  out.hop_length = cfg.hop_length;
+  out.n_freqs = cfg.n_fft / 2 + 1;
+  out.num_mel_bins = cfg.num_mel_bins;
+
+  constexpr double kTwoPi = 6.28318530717958647692;
+  std::vector<double> hann(static_cast<size_t>(out.n_fft), 0.0);
+  for (int32_t n = 0; n < out.n_fft; ++n) {
+    hann[static_cast<size_t>(n)] =
+        0.5 - 0.5 * std::cos(kTwoPi * static_cast<double>(n) / static_cast<double>(out.n_fft));
+  }
+
+  out.w_cos.assign(static_cast<size_t>(out.n_freqs) * static_cast<size_t>(out.n_fft), 0.0f);
+  out.w_sin.assign(static_cast<size_t>(out.n_freqs) * static_cast<size_t>(out.n_fft), 0.0f);
+  for (int32_t k = 0; k < out.n_freqs; ++k) {
+    const double base = kTwoPi * static_cast<double>(k) / static_cast<double>(out.n_fft);
+    float* cr = out.w_cos.data() + static_cast<size_t>(k) * static_cast<size_t>(out.n_fft);
+    float* sr = out.w_sin.data() + static_cast<size_t>(k) * static_cast<size_t>(out.n_fft);
+    for (int32_t n = 0; n < out.n_fft; ++n) {
+      const double a = base * static_cast<double>(n);
+      const double hn = hann[static_cast<size_t>(n)];
+      cr[n] = static_cast<float>(hn * std::cos(a));
+      sr[n] = static_cast<float>(-hn * std::sin(a));
+    }
+  }
+  out.mel_filters =
+      mel_detail::build_whisper_mel_filters(out.num_mel_bins, out.n_fft, cfg.sample_rate_hz);
   return out;
 }
 

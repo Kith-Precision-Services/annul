@@ -125,6 +125,9 @@ if(ANNUL_BUILD_TESTS
     target_link_libraries(annul_biweave_dory2_wiring_test
       PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   endif()
+  if(ANNUL_BACKEND_CATALYST_METAL)
+    target_compile_definitions(annul_biweave_dory2_wiring_test PRIVATE ANNUL_HAS_CATALYST_METAL=1)
+  endif()
   if(COMMAND annul_apply_common_flags)
     annul_apply_common_flags(annul_biweave_dory2_wiring_test)
   endif()
@@ -201,6 +204,29 @@ if(ANNUL_BUILD_TESTS
 endif()
 
 if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_nemochonk_wiring_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_nemochonk_wiring_test.cpp")
+  add_executable(annul_biweave_nemochonk_wiring_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_nemochonk_wiring_test.cpp")
+  target_include_directories(annul_biweave_nemochonk_wiring_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include" "${ANNUL_REPO_ROOT}/serve/include")
+  if(TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_nemochonk_wiring_test
+      PRIVATE annul_keel_vellum Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_link_libraries(annul_biweave_nemochonk_wiring_test
+      PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_nemochonk_wiring_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_nemochonk_wiring_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_nemochonk_wiring_test COMMAND annul_biweave_nemochonk_wiring_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
    AND NOT TARGET annul_biweave_q8_runtime_test
    AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_q8_runtime_test.cpp")
   add_executable(annul_biweave_q8_runtime_test
@@ -230,6 +256,44 @@ if(ANNUL_BUILD_TESTS
     target_compile_options(annul_biweave_q8_runtime_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME annul_biweave_q8_runtime_test COMMAND annul_biweave_q8_runtime_test)
+endif()
+
+if(ANNUL_BUILD_TESTS
+   AND NOT TARGET annul_biweave_zero_cpu_gpu_test
+   AND EXISTS "${ANNUL_REPO_ROOT}/keel/tests/biweave_zero_cpu_gpu_test.cpp")
+  add_executable(annul_biweave_zero_cpu_gpu_test
+    "${ANNUL_REPO_ROOT}/keel/tests/biweave_zero_cpu_gpu_test.cpp")
+  target_include_directories(annul_biweave_zero_cpu_gpu_test
+    PRIVATE "${ANNUL_REPO_ROOT}/keel/include")
+  target_link_libraries(annul_biweave_zero_cpu_gpu_test
+    PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  if(APPLE)
+    find_library(ANNUL_BIWEAVE_ACCELERATE Accelerate QUIET)
+    if(ANNUL_BIWEAVE_ACCELERATE)
+      target_compile_definitions(annul_biweave_zero_cpu_gpu_test PRIVATE ANNUL_HAS_ACCELERATE=1)
+      target_link_libraries(annul_biweave_zero_cpu_gpu_test PRIVATE "${ANNUL_BIWEAVE_ACCELERATE}")
+    endif()
+  endif()
+  if(ANNUL_BACKEND_CATALYST_METAL AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_zero_cpu_gpu_test PRIVATE annul_keel_vellum)
+    target_compile_definitions(annul_biweave_zero_cpu_gpu_test
+      PRIVATE
+        ANNUL_HAS_CATALYST_METAL=1
+        ANNUL_CATALYST_METAL_DEFAULT_DIR="${ANNUL_REPO_ROOT}/keel/src/metal")
+  elseif(ANNUL_BACKEND_CATALYST_CUDA AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_zero_cpu_gpu_test PRIVATE annul_keel_vellum)
+    target_compile_definitions(annul_biweave_zero_cpu_gpu_test PRIVATE ANNUL_HAS_CATALYST_CUDA=1)
+  elseif(ANNUL_BACKEND_CATALYST_AQL AND TARGET annul_keel_vellum)
+    target_link_libraries(annul_biweave_zero_cpu_gpu_test PRIVATE annul_keel_vellum)
+    target_compile_definitions(annul_biweave_zero_cpu_gpu_test PRIVATE ANNUL_HAS_CATALYST_AQL=1)
+  endif()
+  if(COMMAND annul_apply_common_flags)
+    annul_apply_common_flags(annul_biweave_zero_cpu_gpu_test)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(annul_biweave_zero_cpu_gpu_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME annul_biweave_zero_cpu_gpu_test COMMAND annul_biweave_zero_cpu_gpu_test)
 endif()
 
 if(ANNUL_BUILD_TESTS

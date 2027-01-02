@@ -143,6 +143,7 @@ struct HeaderView {
   bool has_transfer_encoding{false};
   bool chunked{false};
   std::string content_encoding;
+  std::string content_type;
   bool has_expect{false};
   bool expect_continue{false};
   bool has_freeform_header{false};
@@ -309,6 +310,8 @@ HeaderView scan_headers(std::string_view raw) {
       }
     } else if (name == "content-encoding") {
       h.content_encoding = value;
+    } else if (name == "content-type") {
+      h.content_type = value;
     } else if (name == "x-kps-freeform") {
       if(h.has_freeform_header){fail(h,"duplicate x-kps-freeform header is ambiguous",400);return h;}
       h.has_freeform_header=true;
@@ -666,6 +669,7 @@ static HttpRequest parse_ingress(std::string_view raw, std::uint64_t max_body_by
   const HeaderView h = scan_headers(raw);
   req.method = h.method;
   req.target = h.target;
+  req.content_type = h.content_type;
   req.freeform_raw = h.freeform_raw;
   req.caller_request_id = h.caller_request_id;
   req.vellum_hop_envelope = h.vellum_hop_envelope;
@@ -1158,6 +1162,8 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   if (req.target == "/v1/audio/speech") {
     if (req.method != "POST") { reply(405, req.method + " is not allowed on /v1/audio/speech; POST is required"); return; }
     if (!audio_speech_) { reply(503, "Biweave TTS sidecar is not configured (--biweave-tts-url)"); return; }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
     try {
       const HttpRouteResponse result = audio_speech_(std::move(req));
       if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
@@ -1168,6 +1174,25 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
       reply(502, "Biweave TTS sidecar synthesis failed");
     } catch (...) {
       reply(503, "audio speech handler unavailable");
+    }
+    return;
+  }
+
+  if (req.target == "/v1/audio/transcriptions") {
+    if (req.method != "POST") { reply(405, req.method + " is not allowed on /v1/audio/transcriptions; POST is required"); return; }
+    if (!audio_transcriptions_) { reply(503, "Biweave audio transcription handler is not configured"); return; }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
+    try {
+      const HttpRouteResponse result = audio_transcriptions_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "audio transcription handler returned an invalid HTTP response"); return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (const std::exception&) {
+      reply(500, "audio transcription handler failed");
+    } catch (...) {
+      reply(503, "audio transcription handler unavailable");
     }
     return;
   }
@@ -1190,27 +1215,47 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
     return;
   }
 
-  if (req.target == "/v1/chat/completions" || req.target == "/completion" ||
-      req.target == "/v1/decide" || req.target == "/v1/advise" ||
+  if (req.target.starts_with("/v1/dory/")) {
+    if (req.method != "POST") {
+      reply(405, req.method + " is not allowed on " + req.target + "; POST is required");
+      return;
+    }
+    if (!dory_request_) {
+      reply(404, "Dory route \"" + req.target + "\" is not enabled on this Serve profile");
+      return;
+    }
+    PeerResetWatch peer(fd);
+    req.transport_cancelled = peer.probe();
+    try {
+      const auto result = dory_request_(std::move(req));
+      if (result.status < 200 || result.status > 599 || result.content_type.empty()) {
+        reply(500, "Dory request handler returned an invalid HTTP response");
+        return;
+      }
+      send_reply(result.status, result.body, result.content_type);
+    } catch (...) {
+      reply(503, "Dory request handler unavailable");
+    }
+    return;
+  }
+
+  if (req.target == "/v1/chat/completions" || req.target == "/v1/completions" ||
+      req.target == "/completion" ||
       req.target == "/v1/systemone" || req.target == "/v1/decisions" ||
       req.target == "/v1/embeddings" || req.target == "/v1/rerank" ||
       req.target == "/rerank") {
-    const bool is_completion = (req.target == "/completion");
-    const bool is_decide = (req.target == "/v1/decide");
-    const bool is_advise = (req.target == "/v1/advise");
+    const bool is_completion = (req.target == "/completion" || req.target == "/v1/completions");
     const bool is_systemone = (req.target == "/v1/systemone");
     const bool is_decisions = (req.target == "/v1/decisions");
     const bool is_embeddings = (req.target == "/v1/embeddings");
     const bool is_rerank = (req.target == "/v1/rerank" || req.target == "/rerank");
     const auto& handler = is_completion ? completion_request_
-                        : is_decide     ? decide_request_
-                        : is_advise     ? advise_request_
                         : is_systemone  ? systemone_request_
                         : is_decisions  ? decisions_request_
                         : is_embeddings ? embeddings_request_
                         : is_rerank     ? rerank_request_
                                         : chat_request_;
-    const bool has_compat_chat = (!is_completion && !is_decide && !is_advise && !is_systemone && !is_decisions && !is_embeddings && !is_rerank && static_cast<bool>(chat_));
+    const bool has_compat_chat = (!is_completion && !is_systemone && !is_decisions && !is_embeddings && !is_rerank && static_cast<bool>(chat_));
     if (req.method != "POST") {
       reply(405, req.method + " is not allowed on " + req.target + "; POST is the only method "
                               "this edge implements for it");
@@ -1373,7 +1418,7 @@ void HttpEdge::handle_conn(int fd, bool may_reuse, bool& reusable) {
   }
 
   reply(404, "unknown route \"" + req.target +
-                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/audio/speech, POST /v1/decide, POST /v1/advise, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
+                 "\"; this edge serves POST /v1/chat/completions, POST /completion, POST /v1/audio/speech, POST /v1/audio/transcriptions, POST /v1/systemone, POST /v1/decisions, POST /v1/embeddings, POST /v1/rerank, POST /rerank, POST /tokenize, POST /apply-template, GET /health, and GET "
                  "/v1/annul/interweave, GET /slots, GET /props and GET /v1/models");
 }
 

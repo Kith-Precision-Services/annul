@@ -282,6 +282,171 @@ void test_synthetic_ast_and_formatting() {
   std::printf("[PASS] test_synthetic_ast_and_formatting\n");
 }
 
+void test_synthetic_ced_tiny_and_speech_labels() {
+  const auto tmp = std::filesystem::temp_directory_path() / "annul_ced_tagger_unit_test";
+  std::filesystem::remove_all(tmp);
+  std::filesystem::create_directories(tmp);
+
+  const int32_t H = 24;
+  const int32_t L = 2;
+  const int32_t heads = 3;
+  const int32_t FFN = 96;
+  const int32_t P = 16;
+  const int32_t n_mels = 32;
+  const int32_t target_len = 64;
+  const int32_t f_out = n_mels / P;
+  const int32_t t_out = target_len / P;
+  const std::vector<std::string> labels = {
+      "Speech", "Male speech", "Female speech", "Child speech", "Narration", "Siren"};
+  const int32_t C = static_cast<int32_t>(labels.size());
+
+  std::mt19937 rng(1337u);
+  std::normal_distribution<float> dist(0.0f, 0.05f);
+  std::vector<uint8_t> payload;
+  std::ostringstream hdr;
+  hdr << "{";
+  bool first = true;
+  auto add_tensor = [&](const std::string& name, const std::vector<int64_t>& shape,
+                        const std::vector<float>* override_vals = nullptr) {
+    size_t elems = 1u;
+    for (int64_t d : shape) elems *= static_cast<size_t>(d);
+    const size_t begin = payload.size();
+    std::vector<float> vals(elems);
+    if (override_vals) {
+      assert(override_vals->size() == elems);
+      vals = *override_vals;
+    } else {
+      for (float& v : vals) v = dist(rng);
+    }
+    const size_t nbytes = elems * sizeof(float);
+    payload.resize(begin + nbytes);
+    std::memcpy(payload.data() + begin, vals.data(), nbytes);
+    const size_t end = payload.size();
+    if (!first) hdr << ",";
+    first = false;
+    hdr << "\"" << name << "\":{\"dtype\":\"F32\",\"shape\":[";
+    for (size_t i = 0; i < shape.size(); ++i) {
+      if (i > 0) hdr << ",";
+      hdr << shape[i];
+    }
+    hdr << "],\"data_offsets\":[" << begin << "," << end << "]}";
+  };
+
+  // Include I64 scalar encoder.init_bn.num_batches_tracked just like real mispeech/ced-tiny.
+  {
+    const size_t begin = payload.size();
+    int64_t tracked = 42;
+    payload.resize(begin + sizeof(int64_t));
+    std::memcpy(payload.data() + begin, &tracked, sizeof(int64_t));
+    hdr << "\"encoder.init_bn.num_batches_tracked\":{\"dtype\":\"I64\",\"shape\":[],\"data_offsets\":["
+        << begin << "," << payload.size() << "]}";
+    first = false;
+  }
+
+  auto ones = [](int64_t n) { return std::vector<float>(static_cast<size_t>(n), 1.0f); };
+  auto zeros = [](int64_t n) { return std::vector<float>(static_cast<size_t>(n), 0.0f); };
+  const auto o_m = ones(n_mels);
+  const auto z_m = zeros(n_mels);
+  const auto o_h = ones(H);
+  const auto z_h = zeros(H);
+
+  add_tensor("encoder.init_bn.weight", {n_mels}, &o_m);
+  add_tensor("encoder.init_bn.bias", {n_mels}, &z_m);
+  add_tensor("encoder.init_bn.running_mean", {n_mels}, &z_m);
+  add_tensor("encoder.init_bn.running_var", {n_mels}, &o_m);
+  add_tensor("encoder.patch_embed.proj.weight", {H, 1, P, P});
+  add_tensor("encoder.patch_embed.proj.bias", {H});
+  add_tensor("encoder.freq_pos_embed", {1, H, f_out, 1});
+  add_tensor("encoder.time_pos_embed", {1, H, 1, t_out});
+
+  for (int32_t i = 0; i < L; ++i) {
+    const std::string p = "encoder.blocks." + std::to_string(i) + ".";
+    add_tensor(p + "norm1.weight", {H}, &o_h);
+    add_tensor(p + "norm1.bias", {H}, &z_h);
+    add_tensor(p + "attn.qkv.weight", {3 * H, H});
+    add_tensor(p + "attn.qkv.bias", {3 * H});
+    add_tensor(p + "attn.proj.weight", {H, H});
+    add_tensor(p + "attn.proj.bias", {H});
+    add_tensor(p + "norm2.weight", {H}, &o_h);
+    add_tensor(p + "norm2.bias", {H}, &z_h);
+    add_tensor(p + "mlp.fc1.weight", {FFN, H});
+    add_tensor(p + "mlp.fc1.bias", {FFN});
+    add_tensor(p + "mlp.fc2.weight", {H, FFN});
+    add_tensor(p + "mlp.fc2.bias", {H});
+  }
+  add_tensor("encoder.norm.weight", {H}, &o_h);
+  add_tensor("encoder.norm.bias", {H}, &z_h);
+  add_tensor("outputlayer.0.weight", {H}, &o_h);
+  add_tensor("outputlayer.0.bias", {H}, &z_h);
+  add_tensor("outputlayer.1.weight", {C, H});
+  std::vector<float> cb(static_cast<size_t>(C), -3.0f);
+  cb[5] = 3.0f;  // Siren
+  add_tensor("outputlayer.1.bias", {C}, &cb);
+  hdr << "}";
+
+  std::string hdr_str = hdr.str();
+  while ((hdr_str.size() % 8u) != 0u) hdr_str.push_back(' ');
+  const uint64_t hdr_len = hdr_str.size();
+  std::vector<uint8_t> st_file(8u + hdr_str.size() + payload.size());
+  std::memcpy(st_file.data(), &hdr_len, 8u);
+  std::memcpy(st_file.data() + 8u, hdr_str.data(), hdr_str.size());
+  std::memcpy(st_file.data() + 8u + hdr_str.size(), payload.data(), payload.size());
+  assert(write_bytes(tmp / "model.safetensors", st_file.data(), st_file.size()));
+
+  std::ostringstream cfg;
+  cfg << "{"
+      << "\"model_type\":\"ced\","
+      << "\"name\":\"ced-tiny\","
+      << "\"embed_dim\":" << H << ","
+      << "\"depth\":" << L << ","
+      << "\"num_heads\":" << heads << ","
+      << "\"mlp_ratio\":4.0,"
+      << "\"patch_size\":" << P << ","
+      << "\"patch_stride\":" << P << ","
+      << "\"target_length\":" << target_len << ","
+      << "\"n_mels\":" << n_mels << ","
+      << "\"n_fft\":512,\"win_size\":512,\"hop_size\":160,"
+      << "\"f_min\":0,\"f_max\":8000,\"center\":true,\"pad_last\":true,"
+      << "\"outputdim\":" << C << ","
+      << "\"id2label\":{";
+  for (size_t i = 0; i < labels.size(); ++i) {
+    if (i > 0) cfg << ",";
+    cfg << "\"" << i << "\":\"" << labels[i] << "\"";
+  }
+  cfg << "}}";
+  const std::string cfg_s = cfg.str();
+  assert(write_bytes(tmp / "config.json", cfg_s.data(), cfg_s.size()));
+
+  AstAudioTagger tagger;
+  std::string err;
+  assert(tagger.load(tmp.string(), err));
+  assert(tagger.loaded());
+  assert(tagger.is_ced());
+  assert(tagger.model_name() == "ced-tiny");
+  assert(tagger.weights_sha256_prefix(16u).size() == 16u);
+
+  // Verify CED short speech labels are recognized as speech-core.
+  assert(AstAudioTagger::is_speech_core_label("Male speech"));
+  assert(AstAudioTagger::is_speech_core_label("Female speech"));
+  assert(AstAudioTagger::is_speech_core_label("Child speech"));
+  assert(AstAudioTagger::is_speech_core_label("Narration"));
+  assert(!AstAudioTagger::is_speech_core_label("Siren"));
+
+  // Run waveform through CED-tiny path (both <= target_length and > target_length chunked).
+  std::vector<float> wave(16000u * 2u);
+  for (size_t i = 0; i < wave.size(); ++i) {
+    wave[i] = 0.25f * std::sin(2.0f * 3.14159265f * 1000.0f * static_cast<float>(i) / 16000.0f);
+  }
+  AstTagResult res;
+  assert(tagger.tag_waveform(wave, 16000u, res, err));
+  assert(!res.overall.tags.empty());
+  assert(res.overall.tags[0].label == "Siren");
+  assert(res.overall.tags[0].prob > 0.8f);
+
+  std::filesystem::remove_all(tmp);
+  std::printf("[PASS] test_synthetic_ced_tiny_and_speech_labels\n");
+}
+
 int run_parity(const std::string& model_dir, const std::string& dump_dir) {
   AstAudioTagger tagger;
   std::string err;
@@ -418,6 +583,7 @@ int main(int argc, char** argv) {
     return run_tag_wav(argv[2], argv[3]);
   }
   test_synthetic_ast_and_formatting();
+  test_synthetic_ced_tiny_and_speech_labels();
   test_speech_only_suppression_gate();
   std::printf("ALL ast_audio_tagger_test PASSED\n");
   return 0;

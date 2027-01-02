@@ -3411,6 +3411,8 @@ class MuseGlimmerEngine {
       biweave_vis_proj_fc1_b_va_ = 0u;
       biweave_vis_proj_fc2_w_va_ = 0u;
       biweave_vis_proj_fc2_b_va_ = 0u;
+      biweave_vis_proj_gamma_va_ = 0u;
+      biweave_vis_proj_has_gamma_ = false;
       biweave_vis_proj_out_dim_ = 0;
       biweave_vis_scratch_cap_patches_ = 0;
       biweave_vis_scratch_cap_segs_ = 0;
@@ -8147,6 +8149,7 @@ class MuseGlimmerEngine {
     const GpuKernelInfo* vis_attn_f32 = nullptr;
     const GpuKernelInfo* vis_unperm_ln_shuffle_bf16 = nullptr;
     const GpuKernelInfo* vis_rmsnorm_f32 = nullptr;
+    const GpuKernelInfo* vis_rmsnorm_gamma_f32 = nullptr;
     const GpuKernelInfo* vis_scatter_rows_f32 = nullptr;
     const GpuKernelInfo* biweave_vis_pos_add_f32 = nullptr;
     const GpuKernelInfo* biweave_vis_merge_norm_bf16 = nullptr;
@@ -8318,6 +8321,7 @@ class MuseGlimmerEngine {
     (void)try_find_sub("k_muse_vis_attn_f32", k_.vis_attn_f32);
     (void)try_find_sub("k_muse_vis_unperm_ln_shuffle_bf16", k_.vis_unperm_ln_shuffle_bf16);
     (void)try_find_sub("k_muse_vis_rmsnorm_f32", k_.vis_rmsnorm_f32);
+    (void)try_find_sub("k_muse_vis_rmsnorm_gamma_f32", k_.vis_rmsnorm_gamma_f32);
     (void)try_find_sub("k_muse_scatter_rows_f32", k_.vis_scatter_rows_f32);
     (void)try_find_sub("k_biweave_vis_pos_add_f32", k_.biweave_vis_pos_add_f32);
     (void)try_find_sub("k_biweave_vis_merge_norm_bf16", k_.biweave_vis_merge_norm_bf16);
@@ -36657,6 +36661,8 @@ class MuseGlimmerEngine {
   uint64_t biweave_vis_proj_fc1_b_va_ = 0u;
   uint64_t biweave_vis_proj_fc2_w_va_ = 0u;
   uint64_t biweave_vis_proj_fc2_b_va_ = 0u;
+  uint64_t biweave_vis_proj_gamma_va_ = 0u;
+  bool biweave_vis_proj_has_gamma_ = false;
   int32_t biweave_vis_proj_out_dim_ = 0;
   float biweave_vis_proj_eps_ = 1e-5f;
   int32_t biweave_vis_scratch_cap_patches_ = 0;
@@ -36741,6 +36747,30 @@ class MuseGlimmerEngine {
     // into host streaming buffers when --vision-offload host is requested, keeping 0 MiB idle
     // VRAM) whenever GPU kernels exist. Existing .safetensors paths remain 100% untouched.
     const bool is_q8_gguf = biweave_vis_.is_q8_gguf();
+    const auto& bw_proj = biweave_vis_.projector();
+    if (bw_proj.norm_mode == biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm) {
+      if (bw_proj.norm_gamma.size() != static_cast<size_t>(bw_proj.out_dim)) {
+        err = "MuseGlimmerEngine: Biweave vision_proj.norm.gamma size mismatch";
+        return false;
+      }
+      double gamma_sq = 0.0;
+      for (float g : bw_proj.norm_gamma) {
+        if (!std::isfinite(g)) {
+          err = "MuseGlimmerEngine: non-finite value in Biweave vision_proj.norm.gamma";
+          return false;
+        }
+        gamma_sq += static_cast<double>(g) * static_cast<double>(g);
+      }
+      if (!(gamma_sq > 0.0)) {
+        err = "MuseGlimmerEngine: zeroed Biweave vision_proj.norm.gamma vector";
+        return false;
+      }
+    }
+    const bool bw_proj_norm_ok =
+        bw_proj.norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm ||
+        (bw_proj.norm_mode == biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm &&
+         k_.vis_rmsnorm_gamma_f32 != nullptr &&
+         bw_proj.norm_gamma.size() == static_cast<size_t>(bw_proj.out_dim));
     const bool has_bw_gpu_kernels =
         initialized_ && !pp_active() &&
         k_.vis_bf16_wmma64 != nullptr && k_.vis_layernorm_bf16 != nullptr &&
@@ -36750,7 +36780,7 @@ class MuseGlimmerEngine {
         (!is_q8_gguf ||
          (k_.biweave_dequant_q8_0_to_bf16 != nullptr &&
           k_.biweave_zero_tail_bf16_f32 != nullptr)) &&
-        biweave_vis_.projector().norm_mode == biweave_vision::BiweaveAdapterNormMode::WeightlessRmsNorm;
+        bw_proj_norm_ok;
     if (has_bw_gpu_kernels) {
       const bool offload_host = opts_.vision_offload_host;
       biweave_vision::BiweaveQwen4WeightsLayout next_w{};
@@ -36797,17 +36827,26 @@ class MuseGlimmerEngine {
         const auto fc2_w_bf16 = f32_vec_to_bf16(pr.fc2_w);
         const auto fc2_b_bf16 = f32_vec_to_bf16(pr.fc2_b);
 
+        const bool has_gamma =
+            pr.norm_mode == biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm &&
+            pr.norm_gamma.size() == static_cast<size_t>(pr.out_dim);
+        const size_t gamma_bytes = has_gamma ? (pr.norm_gamma.size() * sizeof(float)) : 0u;
+
         const size_t off_w1 = 0u;
         const size_t off_b1 = align256(off_w1 + fc1_w_bf16.size() * 2u);
         const size_t off_w2 = align256(off_b1 + fc1_b_bf16.size() * 2u);
         const size_t off_b2 = align256(off_w2 + fc2_w_bf16.size() * 2u);
-        const size_t proj_total = align256(off_b2 + fc2_b_bf16.size() * 2u);
+        const size_t off_gamma = align256(off_b2 + fc2_b_bf16.size() * 2u);
+        const size_t proj_total = has_gamma ? align256(off_gamma + gamma_bytes) : off_gamma;
         if (offload_host) {
           std::vector<uint8_t> next_host_proj(proj_total, 0u);
           std::memcpy(next_host_proj.data() + off_w1, fc1_w_bf16.data(), fc1_w_bf16.size() * 2u);
           std::memcpy(next_host_proj.data() + off_b1, fc1_b_bf16.data(), fc1_b_bf16.size() * 2u);
           std::memcpy(next_host_proj.data() + off_w2, fc2_w_bf16.data(), fc2_w_bf16.size() * 2u);
           std::memcpy(next_host_proj.data() + off_b2, fc2_b_bf16.data(), fc2_b_bf16.size() * 2u);
+          if (has_gamma) {
+            std::memcpy(next_host_proj.data() + off_gamma, pr.norm_gamma.data(), gamma_bytes);
+          }
           biweave_vis_weights_ = std::move(next_w);
           biweave_vis_host_weights_ = std::move(next_host_w);
           biweave_vis_host_proj_ = std::move(next_host_proj);
@@ -36815,6 +36854,8 @@ class MuseGlimmerEngine {
           biweave_vis_proj_fc1_b_va_ = off_b1;
           biweave_vis_proj_fc2_w_va_ = off_w2;
           biweave_vis_proj_fc2_b_va_ = off_b2;
+          biweave_vis_proj_gamma_va_ = has_gamma ? off_gamma : 0u;
+          biweave_vis_proj_has_gamma_ = has_gamma;
           biweave_vis_proj_out_dim_ = pr.out_dim;
           biweave_vis_proj_eps_ = pr.norm_eps;
           biweave_vis_offload_host_ = true;
@@ -36825,7 +36866,9 @@ class MuseGlimmerEngine {
               gpu_h2d(next_proj_slab, off_w1, fc1_w_bf16.data(), fc1_w_bf16.size() * 2u, gpu_err) &&
               gpu_h2d(next_proj_slab, off_b1, fc1_b_bf16.data(), fc1_b_bf16.size() * 2u, gpu_err) &&
               gpu_h2d(next_proj_slab, off_w2, fc2_w_bf16.data(), fc2_w_bf16.size() * 2u, gpu_err) &&
-              gpu_h2d(next_proj_slab, off_b2, fc2_b_bf16.data(), fc2_b_bf16.size() * 2u, gpu_err)) {
+              gpu_h2d(next_proj_slab, off_b2, fc2_b_bf16.data(), fc2_b_bf16.size() * 2u, gpu_err) &&
+              (!has_gamma ||
+               gpu_h2d(next_proj_slab, off_gamma, pr.norm_gamma.data(), gamma_bytes, gpu_err))) {
             biweave_vis_weights_ = std::move(next_w);
             biweave_vis_weights_slab_ = std::move(next_trunk_slab);
             biweave_vis_proj_slab_ = std::move(next_proj_slab);
@@ -36833,6 +36876,9 @@ class MuseGlimmerEngine {
             biweave_vis_proj_fc1_b_va_ = biweave_vis_proj_slab_.va + off_b1;
             biweave_vis_proj_fc2_w_va_ = biweave_vis_proj_slab_.va + off_w2;
             biweave_vis_proj_fc2_b_va_ = biweave_vis_proj_slab_.va + off_b2;
+            biweave_vis_proj_gamma_va_ =
+                has_gamma ? (biweave_vis_proj_slab_.va + off_gamma) : 0u;
+            biweave_vis_proj_has_gamma_ = has_gamma;
             biweave_vis_proj_out_dim_ = pr.out_dim;
             biweave_vis_proj_eps_ = pr.norm_eps;
             biweave_vis_offload_host_ = false;
@@ -37272,16 +37318,28 @@ class MuseGlimmerEngine {
             }, err);
       };
 
-      auto emit_proj = [&](GpuBurst& burst, uint64_t w1, uint64_t b1, uint64_t w2, uint64_t b2) -> bool {
-        return emit_gemm(burst, sva(merged_bf16_off), w1, b1, 0ull, sva(proj_mid_bf16_off), N, TD, MD, 0, 1) &&
-               emit_gemm(burst, sva(proj_mid_bf16_off), w2, b2, sva(out_f32_off), 0ull, N, TD, TD, 0, 0) &&
-               burst.emit(
-                   k_.vis_rmsnorm_f32, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
-                   [&](GpuArgPacker& kp) {
-                     return kp.push_ptr(sva(out_f32_off), err) &&
-                            kp.push<int32_t>(N, err) && kp.push<int32_t>(TD, err) &&
-                            kp.push<float>(biweave_vis_proj_eps_, err);
-                   }, err);
+      auto emit_proj = [&](GpuBurst& burst, uint64_t w1, uint64_t b1, uint64_t w2, uint64_t b2, uint64_t gamma_va) -> bool {
+        if (!emit_gemm(burst, sva(merged_bf16_off), w1, b1, 0ull, sva(proj_mid_bf16_off), N, TD, MD, 0, 1) ||
+            !emit_gemm(burst, sva(proj_mid_bf16_off), w2, b2, sva(out_f32_off), 0ull, N, TD, TD, 0, 0)) {
+          return false;
+        }
+        if (biweave_vis_proj_has_gamma_) {
+          return burst.emit(
+              k_.vis_rmsnorm_gamma_f32, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
+              [&](GpuArgPacker& kp) {
+                return kp.push_ptr(sva(out_f32_off), err) &&
+                       kp.push_ptr(gamma_va, err) &&
+                       kp.push<int32_t>(N, err) && kp.push<int32_t>(TD, err) &&
+                       kp.push<float>(biweave_vis_proj_eps_, err);
+              }, err);
+        }
+        return burst.emit(
+            k_.vis_rmsnorm_f32, static_cast<uint32_t>(N), 1u, 1u, 256u, 1u, 1u,
+            [&](GpuArgPacker& kp) {
+              return kp.push_ptr(sva(out_f32_off), err) &&
+                     kp.push<int32_t>(N, err) && kp.push<int32_t>(TD, err) &&
+                     kp.push<float>(biweave_vis_proj_eps_, err);
+            }, err);
       };
 
       if (!biweave_vis_offload_host_) {
@@ -37295,7 +37353,8 @@ class MuseGlimmerEngine {
         }
         if (!emit_merge_norm(burst, biweave_vis_weights_.merger_norm_w, biweave_vis_weights_.merger_norm_b) ||
             !emit_proj(burst, biweave_vis_proj_fc1_w_va_, biweave_vis_proj_fc1_b_va_,
-                       biweave_vis_proj_fc2_w_va_, biweave_vis_proj_fc2_b_va_) ||
+                       biweave_vis_proj_fc2_w_va_, biweave_vis_proj_fc2_b_va_,
+                       biweave_vis_proj_gamma_va_) ||
             !burst.flush(err)) {
           return false;
         }
@@ -37356,7 +37415,8 @@ class MuseGlimmerEngine {
                          sva_stage + biweave_vis_proj_fc1_w_va_,
                          sva_stage + biweave_vis_proj_fc1_b_va_,
                          sva_stage + biweave_vis_proj_fc2_w_va_,
-                         sva_stage + biweave_vis_proj_fc2_b_va_) ||
+                         sva_stage + biweave_vis_proj_fc2_b_va_,
+                         biweave_vis_proj_has_gamma_ ? (sva_stage + biweave_vis_proj_gamma_va_) : 0ull) ||
               !proj_burst.flush(err)) {
             return false;
           }

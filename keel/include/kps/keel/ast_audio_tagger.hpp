@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Annul Contributors
 //
-// Clean-room Apache-2.0 Audio Spectrogram Transformer (AST) audio-event tagger sidecar.
-// Supports Hugging Face MIT/ast-finetuned-audioset-10-10-0.4593 safetensors checkpoints
-// (BSD-3-Clause weights, flat AudioSet class labels from config.json only — zero ontology
-// descriptions or hierarchy, zero PyTorch/ONNX/pickle).
+// Clean-room Apache-2.0 Audio Event Tagger Sidecar (CED-tiny + AST).
+// Supports:
+//   - Apache-2.0 `mispeech/ced-tiny` (5.5M, 22 MB, 48.1 AudioSet mAP, 64-mel HTK STFT ->
+//     AmplitudeToDB(120) -> BatchNorm2d -> 12L ViT H=192 3-head -> mean pool -> 527 classes)
+//   - Legacy AST safetensors / Biweave Q8_0 GGUF checkpoints (128-mel Kaldi fbank ->
+//     12L DeiT-B H=768 12-head -> cls/dist pool -> 527 classes)
+// Flat AudioSet class labels from config.json only — zero PyTorch/ONNX/pickle.
 //
 // Pipeline:
 //   1. WAV (PCM16 / IEEE F32) or raw pcm_f32 decode + Lanczos-3 resample to 16 kHz mono
@@ -55,17 +58,28 @@
 namespace kps::keel::ast {
 
 struct AstConfig {
+  bool is_ced{false};
+  std::string model_name{"ast"};
   int32_t hidden_size{768};
   int32_t num_hidden_layers{12};
   int32_t num_attention_heads{12};
   int32_t intermediate_size{3072};
   float layer_norm_eps{1e-12f};
+  float head_layer_norm_eps{1e-12f};
   int32_t patch_size{16};
   int32_t frequency_stride{10};
   int32_t time_stride{10};
   int32_t max_length{1024};
   int32_t num_mel_bins{128};
   int32_t sampling_rate{16000};
+  int32_t n_fft{512};
+  int32_t win_length{512};
+  int32_t hop_length{160};
+  float f_min{0.0f};
+  float f_max{8000.0f};
+  bool center{true};
+  bool pad_last{true};
+  int32_t max_time_patches{63};
   bool do_normalize{true};
   float norm_mean{-4.2677393f};
   float norm_std{4.5689974f};
@@ -86,7 +100,9 @@ struct AstConfig {
                : 0;
   }
   [[nodiscard]] int32_t num_patches() const noexcept { return freq_out() * time_out(); }
-  [[nodiscard]] int32_t seq_len() const noexcept { return num_patches() + 2; }
+  [[nodiscard]] int32_t seq_len() const noexcept {
+    return is_ced ? num_patches() : (num_patches() + 2);
+  }
 };
 
 struct AstTagOptions {
@@ -162,6 +178,23 @@ namespace detail {
 
 [[nodiscard]] inline double kaldi_mel(double hz) noexcept {
   return 1127.0 * std::log(1.0 + hz / 700.0);
+}
+
+[[nodiscard]] inline double htk_mel(double hz) noexcept {
+  return 2595.0 * std::log10(1.0 + hz / 700.0);
+}
+
+[[nodiscard]] inline double inv_htk_mel(double mel) noexcept {
+  return 700.0 * (std::pow(10.0, mel / 2595.0) - 1.0);
+}
+
+[[nodiscard]] inline size_t reflect_index(int64_t idx, size_t len) noexcept {
+  if (len <= 1u) return 0u;
+  const int64_t period = static_cast<int64_t>(2u * (len - 1u));
+  int64_t m = idx % period;
+  if (m < 0) m += period;
+  if (m >= static_cast<int64_t>(len)) m = period - m;
+  return static_cast<size_t>(m);
 }
 
 // Double-precision power-of-2 real FFT power spectrum [0..n_fft/2] matching
@@ -362,8 +395,13 @@ class AstAudioTagger {
 
   [[nodiscard]] bool loaded() const noexcept { return loaded_; }
   [[nodiscard]] bool is_q8_gguf() const noexcept { return is_q8_gguf_; }
+  [[nodiscard]] bool is_ced() const noexcept { return cfg_.is_ced; }
+  [[nodiscard]] const std::string& model_name() const noexcept { return cfg_.model_name; }
   [[nodiscard]] const AstConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] const std::string& weights_sha256_hex() const noexcept { return weights_sha256_hex_; }
+  [[nodiscard]] std::string weights_sha256_prefix(size_t n = 16u) const {
+    return weights_sha256_hex_.substr(0u, std::min(n, weights_sha256_hex_.size()));
+  }
 
   [[nodiscard]] bool load(const std::string& model_dir, std::string& err) {
     loaded_ = false;
@@ -372,10 +410,15 @@ class AstAudioTagger {
     gguf_archive_.reset();
     tensors_.clear();
     layers_.clear();
+    ced_layers_.clear();
     q8_layers_.clear();
     gguf_f32_storage_.clear();
     mel_fb_.clear();
     hann_window_.clear();
+    ced_bn_scale_.clear();
+    ced_bn_shift_.clear();
+    ced_freq_pos_embed_ = nullptr;
+    ced_time_pos_embed_ = nullptr;
     cfg_ = AstConfig{};
     weights_sha256_hex_.clear();
 
@@ -415,10 +458,71 @@ class AstAudioTagger {
     return true;
   }
 
-  // Extracts Kaldi-compatible log-mel spectrogram [max_length, num_mel_bins] matching
-  // transformers.ASTFeatureExtractor / torchaudio.compliance.kaldi.fbank.
+  // Extracts torchaudio-compatible HTK MelSpectrogram + AmplitudeToDB(top_db=120)
+  // in [num_mel_bins, n_frames] row-major layout matching mispeech/ced-tiny CedFeatureExtractor.
+  void extract_ced_features(std::span<const float> mono_wave,
+                            std::vector<float>& out_mel_ft,
+                            size_t& out_n_frames) const {
+    const uint32_t n_fft = fft_size_;
+    const uint32_t win_len = static_cast<uint32_t>(cfg_.win_length);
+    const uint32_t hop = static_cast<uint32_t>(std::max<int32_t>(1, cfg_.hop_length));
+    const uint32_t n_bins = n_fft / 2u + 1u;
+    const size_t n_mels = static_cast<size_t>(cfg_.num_mel_bins);
+    const int64_t pad = cfg_.center ? static_cast<int64_t>(n_fft / 2u) : 0;
+    const int64_t padded_len = static_cast<int64_t>(mono_wave.size()) + 2 * pad;
+
+    if (mono_wave.empty() || padded_len < static_cast<int64_t>(n_fft)) {
+      out_n_frames = static_cast<size_t>(cfg_.patch_size);
+      out_mel_ft.assign(n_mels * out_n_frames, -100.0f);
+      return;
+    }
+
+    const size_t n_frames = static_cast<size_t>((padded_len - static_cast<int64_t>(n_fft)) / hop + 1);
+    out_n_frames = n_frames;
+    out_mel_ft.assign(n_mels * n_frames, 0.0f);
+
+    std::vector<double> buf(n_fft, 0.0);
+    std::vector<double> re, im, power;
+    const uint32_t win_off = (n_fft > win_len) ? ((n_fft - win_len) / 2u) : 0u;
+    constexpr double kAmin = 1e-10;
+    float max_db = -std::numeric_limits<float>::infinity();
+
+    for (size_t t = 0u; t < n_frames; ++t) {
+      std::fill(buf.begin(), buf.end(), 0.0);
+      const int64_t frame_start = static_cast<int64_t>(t * hop) - pad;
+      for (uint32_t i = 0u; i < win_len; ++i) {
+        const int64_t raw_idx = frame_start + static_cast<int64_t>(win_off + i);
+        const size_t src_idx = detail::reflect_index(raw_idx, mono_wave.size());
+        buf[win_off + i] = static_cast<double>(mono_wave[src_idx]) * hann_window_[i];
+      }
+      detail::fft_r2c_power_f64(buf.data(), n_fft, re, im, power);
+      for (size_t m = 0u; m < n_mels; ++m) {
+        const double* fb = mel_fb_.data() + m * n_bins;
+        double e = 0.0;
+        for (uint32_t k = 0u; k < n_bins; ++k) e += fb[k] * power[k];
+        const float db = static_cast<float>(10.0 * std::log10(std::max(e, kAmin)));
+        out_mel_ft[m * n_frames + t] = db;
+        if (db > max_db) max_db = db;
+      }
+    }
+
+    if (std::isfinite(max_db)) {
+      const float floor_db = max_db - 120.0f;
+      for (float& v : out_mel_ft) {
+        if (v < floor_db) v = floor_db;
+      }
+    }
+  }
+
+  // Extracts features: CED returns [num_mel_bins, n_frames] dB mel-spectrogram;
+  // AST returns Kaldi-compatible log-mel spectrogram [max_length, num_mel_bins].
   void extract_features(std::span<const float> mono_wave,
                         std::vector<float>& out_fbank) const {
+    if (cfg_.is_ced) {
+      size_t n_frames = 0u;
+      extract_ced_features(mono_wave, out_fbank, n_frames);
+      return;
+    }
     const size_t max_len = static_cast<size_t>(cfg_.max_length);
     const size_t n_mels = static_cast<size_t>(cfg_.num_mel_bins);
     out_fbank.assign(max_len * n_mels, 0.0f);
@@ -473,13 +577,238 @@ class AstAudioTagger {
     }
   }
 
-  // Runs full AST DeiT-B forward on pre-extracted [max_length, num_mel_bins] features.
+  // Runs full CED-tiny ViT forward on [num_mel_bins, n_frames] dB mel-spectrogram.
+  [[nodiscard]] bool forward_ced_features(std::span<const float> mel_ft,
+                                          size_t n_frames,
+                                          std::vector<float>& out_logits,
+                                          std::string& err) const {
+    if (!loaded_ || !cfg_.is_ced) {
+      err = "AstAudioTagger(ced) is not loaded";
+      return false;
+    }
+    const size_t n_mels = static_cast<size_t>(cfg_.num_mel_bins);
+    if (n_frames == 0u || mel_ft.size() != n_mels * n_frames) {
+      err = "AstAudioTagger(ced): mel spectrogram size mismatch";
+      return false;
+    }
+
+    const size_t H = static_cast<size_t>(cfg_.hidden_size);
+    const size_t FFN = static_cast<size_t>(cfg_.intermediate_size);
+    const size_t n_heads = static_cast<size_t>(cfg_.num_attention_heads);
+    const size_t Dh = static_cast<size_t>(cfg_.head_dim());
+    const size_t P = static_cast<size_t>(cfg_.patch_size);
+    const size_t f_stride = static_cast<size_t>(cfg_.frequency_stride);
+    const size_t t_stride = static_cast<size_t>(cfg_.time_stride);
+    const size_t f_out = static_cast<size_t>(cfg_.freq_out());
+    const size_t max_len = static_cast<size_t>(cfg_.max_length);
+    const size_t max_t_patches = static_cast<size_t>(cfg_.max_time_patches);
+    const size_t patch_dim = P * P;
+    const size_t C = static_cast<size_t>(cfg_.num_labels);
+    const float eps = cfg_.layer_norm_eps;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+
+    // Apply init_bn across mel channels: y[m, t] = x[m, t] * scale[m] + shift[m].
+    std::vector<float> bn_ft(n_mels * n_frames);
+    for (size_t m = 0u; m < n_mels; ++m) {
+      const float sc = ced_bn_scale_[m];
+      const float sh = ced_bn_shift_[m];
+      const float* src = mel_ft.data() + m * n_frames;
+      float* dst = bn_ft.data() + m * n_frames;
+      for (size_t t = 0u; t < n_frames; ++t) {
+        dst[t] = src[t] * sc + sh;
+      }
+    }
+
+    // Build chunks of width <= max_len (target_length=1012).
+    struct ChunkRange {
+      size_t start = 0u;
+      size_t valid_len = 0u;
+      size_t padded_len = 0u;
+    };
+    std::vector<ChunkRange> chunks;
+    if (n_frames <= max_len) {
+      chunks.push_back({0u, n_frames, std::max<size_t>(n_frames, P)});
+    } else {
+      for (size_t off = 0u; off < n_frames; off += max_len) {
+        const size_t rem = std::min(max_len, n_frames - off);
+        if (rem < max_len) {
+          if (cfg_.pad_last) {
+            chunks.push_back({off, rem, max_len});
+          } else if (rem >= P) {
+            chunks.push_back({off, rem, rem});
+          }
+        } else {
+          chunks.push_back({off, rem, rem});
+        }
+      }
+    }
+    if (chunks.empty()) {
+      err = "AstAudioTagger(ced): no valid spectrogram chunks";
+      return false;
+    }
+
+    std::vector<double> pooled_sum(H, 0.0);
+    size_t total_tokens = 0u;
+
+    std::vector<float> chunk_buf;
+    std::vector<float> patches;
+    std::vector<float> hidden;
+    std::vector<float> ln_buf;
+    std::vector<float> qkv_buf;
+    std::vector<float> q_buf;
+    std::vector<float> k_buf;
+    std::vector<float> v_buf;
+    std::vector<float> ctx_buf;
+    std::vector<float> attn_out;
+    std::vector<float> scores;
+    std::vector<float> inter;
+
+    for (const auto& ch : chunks) {
+      const size_t Tc = ch.padded_len;
+      const size_t t_out = (Tc - P) / t_stride + 1u;
+      if (t_out == 0u || t_out > max_t_patches) {
+        err = "AstAudioTagger(ced): chunk time patches exceed time_pos_embed";
+        return false;
+      }
+      const size_t S = f_out * t_out;
+
+      chunk_buf.assign(n_mels * Tc, 0.0f);
+      for (size_t m = 0u; m < n_mels; ++m) {
+        std::memcpy(chunk_buf.data() + m * Tc,
+                    bn_ft.data() + m * n_frames + ch.start,
+                    ch.valid_len * sizeof(float));
+      }
+
+      patches.resize(S * patch_dim);
+      for (size_t fi = 0u; fi < f_out; ++fi) {
+        const size_t f0 = fi * f_stride;
+        for (size_t ti = 0u; ti < t_out; ++ti) {
+          const size_t t0 = ti * t_stride;
+          float* dst = patches.data() + (fi * t_out + ti) * patch_dim;
+          for (size_t df = 0u; df < P; ++df) {
+            const float* src_row = chunk_buf.data() + (f0 + df) * Tc + t0;
+            std::memcpy(dst + df * P, src_row, P * sizeof(float));
+          }
+        }
+      }
+
+      hidden.resize(S * H);
+      detail::linear_nt_f32(patches.data(), S, patch_dim,
+                            patch_proj_w_, H, patch_proj_b_, hidden.data());
+
+      // Add freq_pos_embed [1, H, f_out, 1] + time_pos_embed [1, H, 1, max_t_patches].
+      for (size_t fi = 0u; fi < f_out; ++fi) {
+        for (size_t ti = 0u; ti < t_out; ++ti) {
+          float* tok = hidden.data() + (fi * t_out + ti) * H;
+          for (size_t c = 0u; c < H; ++c) {
+            tok[c] += ced_freq_pos_embed_[c * f_out + fi] +
+                      ced_time_pos_embed_[c * max_t_patches + ti];
+          }
+        }
+      }
+
+      ln_buf.resize(S * H);
+      qkv_buf.resize(S * 3u * H);
+      q_buf.resize(S * H);
+      k_buf.resize(S * H);
+      v_buf.resize(S * H);
+      ctx_buf.resize(S * H);
+      attn_out.resize(S * H);
+      scores.resize(S * S);
+      inter.resize(S * FFN);
+
+      for (const auto& L : ced_layers_) {
+        detail::layer_norm_f32(hidden.data(), S, H, L.norm1_w, L.norm1_b, eps, ln_buf.data());
+        detail::linear_nt_f32(ln_buf.data(), S, H, L.qkv_w, 3u * H, L.qkv_b, qkv_buf.data());
+        for (size_t s = 0u; s < S; ++s) {
+          const float* row = qkv_buf.data() + s * 3u * H;
+          std::memcpy(q_buf.data() + s * H, row, H * sizeof(float));
+          std::memcpy(k_buf.data() + s * H, row + H, H * sizeof(float));
+          std::memcpy(v_buf.data() + s * H, row + 2u * H, H * sizeof(float));
+        }
+
+        for (size_t h = 0u; h < n_heads; ++h) {
+          const float* qh = q_buf.data() + h * Dh;
+          const float* kh = k_buf.data() + h * Dh;
+          const float* vh = v_buf.data() + h * Dh;
+          float* ch_ptr = ctx_buf.data() + h * Dh;
+#if defined(__APPLE__) && defined(ANNUL_HAS_ACCELERATE)
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                      static_cast<int>(S), static_cast<int>(S), static_cast<int>(Dh),
+                      attn_scale, qh, static_cast<int>(H), kh, static_cast<int>(H),
+                      0.0f, scores.data(), static_cast<int>(S));
+          detail::softmax_rows_inplace(scores.data(), S, S);
+          cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                      static_cast<int>(S), static_cast<int>(Dh), static_cast<int>(S),
+                      1.0f, scores.data(), static_cast<int>(S), vh, static_cast<int>(H),
+                      0.0f, ch_ptr, static_cast<int>(H));
+#else
+          for (size_t qi = 0u; qi < S; ++qi) {
+            const float* qr = qh + qi * H;
+            float* sr = scores.data() + qi * S;
+            for (size_t ki = 0u; ki < S; ++ki) {
+              sr[ki] = kps::keel::gemma4::mm_ops::dot_f32_simd(qr, kh + ki * H, Dh) * attn_scale;
+            }
+          }
+          detail::softmax_rows_inplace(scores.data(), S, S);
+          for (size_t qi = 0u; qi < S; ++qi) {
+            const float* sr = scores.data() + qi * S;
+            float* cr = ch_ptr + qi * H;
+            std::fill(cr, cr + Dh, 0.0f);
+            for (size_t ki = 0u; ki < S; ++ki) {
+              kps::keel::gemma4::mm_ops::axpy_f32_simd(cr, vh + ki * H, sr[ki], Dh);
+            }
+          }
+#endif
+        }
+
+        detail::linear_nt_f32(ctx_buf.data(), S, H, L.proj_w, H, L.proj_b, attn_out.data());
+        detail::add_inplace(hidden.data(), attn_out.data(), S * H);
+
+        detail::layer_norm_f32(hidden.data(), S, H, L.norm2_w, L.norm2_b, eps, ln_buf.data());
+        detail::linear_nt_f32(ln_buf.data(), S, H, L.fc1_w, FFN, L.fc1_b, inter.data());
+        detail::gelu_exact_inplace(inter.data(), S * FFN);
+        detail::linear_nt_f32(inter.data(), S, FFN, L.fc2_w, H, L.fc2_b, attn_out.data());
+        detail::add_inplace(hidden.data(), attn_out.data(), S * H);
+      }
+
+      detail::layer_norm_f32(hidden.data(), S, H, final_ln_w_, final_ln_b_, eps, ln_buf.data());
+      for (size_t s = 0u; s < S; ++s) {
+        const float* row = ln_buf.data() + s * H;
+        for (size_t d = 0u; d < H; ++d) pooled_sum[d] += static_cast<double>(row[d]);
+      }
+      total_tokens += S;
+    }
+
+    std::vector<float> pooled(H);
+    const double inv_toks = 1.0 / static_cast<double>(total_tokens);
+    for (size_t d = 0u; d < H; ++d) {
+      pooled[d] = static_cast<float>(pooled_sum[d] * inv_toks);
+    }
+    std::vector<float> cls_in(H);
+    detail::layer_norm_f32(
+        pooled.data(), 1u, H, cls_ln_w_, cls_ln_b_, cfg_.head_layer_norm_eps, cls_in.data());
+
+    out_logits.resize(C);
+    detail::linear_nt_f32(cls_in.data(), 1u, H, cls_w_, C, cls_b_, out_logits.data());
+    return true;
+  }
+
+  // Runs full AST DeiT-B or CED-tiny ViT forward on pre-extracted features.
   [[nodiscard]] bool forward_features(std::span<const float> fbank,
                                       std::vector<float>& out_logits,
                                       std::string& err) const {
     if (!loaded_) {
       err = "AstAudioTagger is not loaded";
       return false;
+    }
+    if (cfg_.is_ced) {
+      const size_t n_mels = static_cast<size_t>(cfg_.num_mel_bins);
+      if (n_mels == 0u || (fbank.size() % n_mels) != 0u) {
+        err = "AstAudioTagger(ced): fbank size not divisible by num_mel_bins";
+        return false;
+      }
+      return forward_ced_features(fbank, fbank.size() / n_mels, out_logits, err);
     }
     const size_t max_len = static_cast<size_t>(cfg_.max_length);
     const size_t n_mels = static_cast<size_t>(cfg_.num_mel_bins);
@@ -673,11 +1002,12 @@ class AstAudioTagger {
       return true;
     }
 
-    // Overall probabilities: cover full clip even when > max_length (~10.265s) by
+    // Overall probabilities: cover full clip even when > max_length (~10.1-10.265s) by
     // max-pooling head and tail windows.
-    const size_t max_win_samples =
-        static_cast<size_t>(cfg_.max_length - 1) * static_cast<size_t>((cfg_.sampling_rate * 10) / 1000) +
-        static_cast<size_t>((cfg_.sampling_rate * 25) / 1000);
+    const size_t max_win_samples = cfg_.is_ced
+        ? static_cast<size_t>(cfg_.max_length - 1) * static_cast<size_t>(std::max<int32_t>(1, cfg_.hop_length))
+        : (static_cast<size_t>(cfg_.max_length - 1) * static_cast<size_t>((cfg_.sampling_rate * 10) / 1000) +
+           static_cast<size_t>((cfg_.sampling_rate * 25) / 1000));
     std::vector<float> overall_probs(static_cast<size_t>(cfg_.num_labels), 0.0f);
     if (wave.size() <= max_win_samples) {
       std::vector<float> logits;
@@ -808,9 +1138,12 @@ class AstAudioTagger {
   // with no notable non-speech acoustic/music event, so speech-native conformers
   // stay unpolluted by noisy speech sub-labels (e.g. "Speech synthesizer").
   [[nodiscard]] static bool is_speech_core_label(std::string_view lbl) noexcept {
-    return lbl == "Speech" || lbl == "Male speech, man speaking" ||
-           lbl == "Female speech, woman speaking" || lbl == "Child speech, kid speaking" ||
-           lbl == "Conversation" || lbl == "Narration, monologue" ||
+    return lbl == "Speech" ||
+           lbl == "Male speech, man speaking" || lbl == "Male speech" ||
+           lbl == "Female speech, woman speaking" || lbl == "Female speech" ||
+           lbl == "Child speech, kid speaking" || lbl == "Child speech" ||
+           lbl == "Conversation" ||
+           lbl == "Narration, monologue" || lbl == "Narration" ||
            lbl == "Babbling" || lbl == "Speech synthesizer";
   }
 
@@ -900,6 +1233,21 @@ class AstAudioTagger {
     const float* fc2_b{nullptr};
   };
 
+  struct CedLayerWeights {
+    const float* norm1_w{nullptr};
+    const float* norm1_b{nullptr};
+    const float* qkv_w{nullptr};
+    const float* qkv_b{nullptr};
+    const float* proj_w{nullptr};
+    const float* proj_b{nullptr};
+    const float* norm2_w{nullptr};
+    const float* norm2_b{nullptr};
+    const float* fc1_w{nullptr};
+    const float* fc1_b{nullptr};
+    const float* fc2_w{nullptr};
+    const float* fc2_b{nullptr};
+  };
+
   struct Q8LayerWeights {
     std::vector<float> ln_before_w, ln_before_b;
     biweave_q8::Q8MatrixView q_w, k_w, v_w, o_w;
@@ -925,7 +1273,10 @@ class AstAudioTagger {
     if (auto v = ar.get_u32("biweave.max_length")) cfg_.max_length = static_cast<int32_t>(*v);
     if (auto v = ar.get_u32("biweave.num_mel_bins")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
     if (auto v = ar.get_u32("biweave.num_labels")) cfg_.num_labels = static_cast<int32_t>(*v);
-    if (auto v = ar.get_f32("biweave.layer_norm_eps")) cfg_.layer_norm_eps = *v;
+    if (auto v = ar.get_f32("biweave.layer_norm_eps")) {
+      cfg_.layer_norm_eps = *v;
+      cfg_.head_layer_norm_eps = *v;
+    }
     if (auto v = ar.get_f32("biweave.norm_mean")) cfg_.norm_mean = *v;
     if (auto v = ar.get_f32("biweave.norm_std")) cfg_.norm_std = *v;
     if (const auto* labels = ar.get_str_array("biweave.id2label")) {
@@ -1008,24 +1359,76 @@ class AstAudioTagger {
       err = "AST config.json invalid JSON: " + err;
       return false;
     }
-    if (const auto v = root.get_i64("hidden_size")) cfg_.hidden_size = static_cast<int32_t>(*v);
-    if (const auto v = root.get_i64("num_hidden_layers")) {
-      cfg_.num_hidden_layers = static_cast<int32_t>(*v);
+
+    const auto mt = root.get_str("model_type");
+    if (mt && *mt == "ced") {
+      cfg_.is_ced = true;
+      cfg_.model_name = "ced";
+      if (const auto s = root.get_str("name"); s && !s->empty()) cfg_.model_name = *s;
+      cfg_.hidden_size = 192;
+      cfg_.num_hidden_layers = 12;
+      cfg_.num_attention_heads = 3;
+      double mlp_ratio = 4.0;
+      cfg_.layer_norm_eps = 1e-6f;
+      cfg_.head_layer_norm_eps = 1e-5f;
+      cfg_.patch_size = 16;
+      cfg_.frequency_stride = 16;
+      cfg_.time_stride = 16;
+      cfg_.max_length = 1012;
+      cfg_.num_mel_bins = 64;
+      cfg_.sampling_rate = 16000;
+      cfg_.n_fft = 512;
+      cfg_.win_length = 512;
+      cfg_.hop_length = 160;
+      cfg_.f_min = 0.0f;
+      cfg_.f_max = 8000.0f;
+      cfg_.center = true;
+      cfg_.pad_last = true;
+      cfg_.do_normalize = false;
+
+      if (const auto v = root.get_i64("embed_dim")) cfg_.hidden_size = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("depth")) cfg_.num_hidden_layers = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("num_heads")) cfg_.num_attention_heads = static_cast<int32_t>(*v);
+      if (const auto v = root.get_f64("mlp_ratio")) mlp_ratio = *v;
+      cfg_.intermediate_size = static_cast<int32_t>(std::llround(static_cast<double>(cfg_.hidden_size) * mlp_ratio));
+      if (const auto v = root.get_i64("patch_size")) cfg_.patch_size = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("patch_stride")) {
+        cfg_.frequency_stride = static_cast<int32_t>(*v);
+        cfg_.time_stride = static_cast<int32_t>(*v);
+      }
+      if (const auto v = root.get_i64("target_length")) cfg_.max_length = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("n_mels")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("n_fft")) cfg_.n_fft = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("win_size")) cfg_.win_length = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("hop_size")) cfg_.hop_length = static_cast<int32_t>(*v);
+      if (const auto v = root.get_f64("f_min")) cfg_.f_min = static_cast<float>(*v);
+      if (const auto v = root.get_f64("f_max")) cfg_.f_max = static_cast<float>(*v);
+      if (const auto v = root.get_bool("center")) cfg_.center = *v;
+      if (const auto v = root.get_bool("pad_last")) cfg_.pad_last = *v;
+      cfg_.max_time_patches = cfg_.time_out();
+    } else {
+      cfg_.is_ced = false;
+      cfg_.model_name = "ast";
+      if (const auto v = root.get_i64("hidden_size")) cfg_.hidden_size = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("num_hidden_layers")) {
+        cfg_.num_hidden_layers = static_cast<int32_t>(*v);
+      }
+      if (const auto v = root.get_i64("num_attention_heads")) {
+        cfg_.num_attention_heads = static_cast<int32_t>(*v);
+      }
+      if (const auto v = root.get_i64("intermediate_size")) {
+        cfg_.intermediate_size = static_cast<int32_t>(*v);
+      }
+      if (const auto v = root.get_f64("layer_norm_eps")) cfg_.layer_norm_eps = static_cast<float>(*v);
+      cfg_.head_layer_norm_eps = cfg_.layer_norm_eps;
+      if (const auto v = root.get_i64("patch_size")) cfg_.patch_size = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("frequency_stride")) {
+        cfg_.frequency_stride = static_cast<int32_t>(*v);
+      }
+      if (const auto v = root.get_i64("time_stride")) cfg_.time_stride = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("max_length")) cfg_.max_length = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("num_mel_bins")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
     }
-    if (const auto v = root.get_i64("num_attention_heads")) {
-      cfg_.num_attention_heads = static_cast<int32_t>(*v);
-    }
-    if (const auto v = root.get_i64("intermediate_size")) {
-      cfg_.intermediate_size = static_cast<int32_t>(*v);
-    }
-    if (const auto v = root.get_f64("layer_norm_eps")) cfg_.layer_norm_eps = static_cast<float>(*v);
-    if (const auto v = root.get_i64("patch_size")) cfg_.patch_size = static_cast<int32_t>(*v);
-    if (const auto v = root.get_i64("frequency_stride")) {
-      cfg_.frequency_stride = static_cast<int32_t>(*v);
-    }
-    if (const auto v = root.get_i64("time_stride")) cfg_.time_stride = static_cast<int32_t>(*v);
-    if (const auto v = root.get_i64("max_length")) cfg_.max_length = static_cast<int32_t>(*v);
-    if (const auto v = root.get_i64("num_mel_bins")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
 
     const auto* id2lbl = root.get("id2label");
     if (!id2lbl || !id2lbl->as_object() || id2lbl->as_object()->empty()) {
@@ -1057,6 +1460,12 @@ class AstAudioTagger {
       ++expected;
     }
     cfg_.num_labels = static_cast<int32_t>(cfg_.id2label.size());
+    if (const auto v = root.get_i64("outputdim")) {
+      if (static_cast<int32_t>(*v) != cfg_.num_labels) {
+        err = "CED config.json outputdim does not match id2label size";
+        return false;
+      }
+    }
     if (const auto v = root.get_i64("num_labels")) {
       if (static_cast<int32_t>(*v) != cfg_.num_labels) {
         err = "AST config.json num_labels does not match id2label size";
@@ -1076,6 +1485,17 @@ class AstAudioTagger {
     }
     if (const auto v = root.get_i64("sampling_rate")) {
       cfg_.sampling_rate = static_cast<int32_t>(*v);
+    }
+    if (cfg_.is_ced) {
+      if (const auto v = root.get_i64("feature_size")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("n_fft")) cfg_.n_fft = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("win_size")) cfg_.win_length = static_cast<int32_t>(*v);
+      if (const auto v = root.get_i64("hop_size")) cfg_.hop_length = static_cast<int32_t>(*v);
+      if (const auto v = root.get_f64("f_min")) cfg_.f_min = static_cast<float>(*v);
+      if (const auto v = root.get_f64("f_max")) cfg_.f_max = static_cast<float>(*v);
+      if (const auto v = root.get_bool("center")) cfg_.center = *v;
+      cfg_.max_time_patches = cfg_.time_out();
+      return true;
     }
     if (const auto v = root.get_i64("num_mel_bins")) cfg_.num_mel_bins = static_cast<int32_t>(*v);
     if (const auto v = root.get_i64("max_length")) cfg_.max_length = static_cast<int32_t>(*v);
@@ -1112,6 +1532,11 @@ class AstAudioTagger {
       const auto dt = meta.get_str("dtype");
       const auto* shape_jv = meta.get("shape");
       const auto* off_jv = meta.get("data_offsets");
+      if (cfg_.is_ced && dt && *dt == "I64" &&
+          name.size() >= 20u &&
+          name.compare(name.size() - 20u, 20u, ".num_batches_tracked") == 0) {
+        continue;
+      }
       if (!dt || *dt != "F32") {
         err = "AST safetensors requires F32 dtype on tensor: " + name;
         return false;
@@ -1197,7 +1622,87 @@ class AstAudioTagger {
     return it->second.data;
   }
 
+  [[nodiscard]] bool bind_and_validate_ced_weights(std::string& err) {
+    const uint64_t M = static_cast<uint64_t>(cfg_.num_mel_bins);
+    const uint64_t H = static_cast<uint64_t>(cfg_.hidden_size);
+    const uint64_t FFN = static_cast<uint64_t>(cfg_.intermediate_size);
+    const uint64_t P = static_cast<uint64_t>(cfg_.patch_size);
+    const uint64_t FO = static_cast<uint64_t>(cfg_.freq_out());
+    const uint64_t TO = static_cast<uint64_t>(cfg_.max_time_patches);
+    const uint64_t C = static_cast<uint64_t>(cfg_.num_labels);
+
+    const float* bn_w = require_tensor("encoder.init_bn.weight", {M}, err);
+    if (!bn_w) return false;
+    const float* bn_b = require_tensor("encoder.init_bn.bias", {M}, err);
+    if (!bn_b) return false;
+    const float* bn_mean = require_tensor("encoder.init_bn.running_mean", {M}, err);
+    if (!bn_mean) return false;
+    const float* bn_var = require_tensor("encoder.init_bn.running_var", {M}, err);
+    if (!bn_var) return false;
+    ced_bn_scale_.resize(static_cast<size_t>(M));
+    ced_bn_shift_.resize(static_cast<size_t>(M));
+    for (size_t m = 0u; m < static_cast<size_t>(M); ++m) {
+      const double inv_std = 1.0 / std::sqrt(static_cast<double>(bn_var[m]) + 1e-5);
+      const double sc = static_cast<double>(bn_w[m]) * inv_std;
+      ced_bn_scale_[m] = static_cast<float>(sc);
+      ced_bn_shift_[m] = static_cast<float>(static_cast<double>(bn_b[m]) - static_cast<double>(bn_mean[m]) * sc);
+    }
+
+    patch_proj_w_ = require_tensor("encoder.patch_embed.proj.weight", {H, 1u, P, P}, err);
+    if (!patch_proj_w_) return false;
+    patch_proj_b_ = require_tensor("encoder.patch_embed.proj.bias", {H}, err);
+    if (!patch_proj_b_) return false;
+    ced_freq_pos_embed_ = require_tensor("encoder.freq_pos_embed", {1u, H, FO, 1u}, err);
+    if (!ced_freq_pos_embed_) return false;
+    ced_time_pos_embed_ = require_tensor("encoder.time_pos_embed", {1u, H, 1u, TO}, err);
+    if (!ced_time_pos_embed_) return false;
+
+    ced_layers_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
+    for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+      const std::string pfx = "encoder.blocks." + std::to_string(i) + ".";
+      auto& L = ced_layers_[static_cast<size_t>(i)];
+      L.norm1_w = require_tensor(pfx + "norm1.weight", {H}, err);
+      if (!L.norm1_w) return false;
+      L.norm1_b = require_tensor(pfx + "norm1.bias", {H}, err);
+      if (!L.norm1_b) return false;
+      L.qkv_w = require_tensor(pfx + "attn.qkv.weight", {3u * H, H}, err);
+      if (!L.qkv_w) return false;
+      L.qkv_b = require_tensor(pfx + "attn.qkv.bias", {3u * H}, err);
+      if (!L.qkv_b) return false;
+      L.proj_w = require_tensor(pfx + "attn.proj.weight", {H, H}, err);
+      if (!L.proj_w) return false;
+      L.proj_b = require_tensor(pfx + "attn.proj.bias", {H}, err);
+      if (!L.proj_b) return false;
+      L.norm2_w = require_tensor(pfx + "norm2.weight", {H}, err);
+      if (!L.norm2_w) return false;
+      L.norm2_b = require_tensor(pfx + "norm2.bias", {H}, err);
+      if (!L.norm2_b) return false;
+      L.fc1_w = require_tensor(pfx + "mlp.fc1.weight", {FFN, H}, err);
+      if (!L.fc1_w) return false;
+      L.fc1_b = require_tensor(pfx + "mlp.fc1.bias", {FFN}, err);
+      if (!L.fc1_b) return false;
+      L.fc2_w = require_tensor(pfx + "mlp.fc2.weight", {H, FFN}, err);
+      if (!L.fc2_w) return false;
+      L.fc2_b = require_tensor(pfx + "mlp.fc2.bias", {H}, err);
+      if (!L.fc2_b) return false;
+    }
+
+    final_ln_w_ = require_tensor("encoder.norm.weight", {H}, err);
+    if (!final_ln_w_) return false;
+    final_ln_b_ = require_tensor("encoder.norm.bias", {H}, err);
+    if (!final_ln_b_) return false;
+    cls_ln_w_ = require_tensor("outputlayer.0.weight", {H}, err);
+    if (!cls_ln_w_) return false;
+    cls_ln_b_ = require_tensor("outputlayer.0.bias", {H}, err);
+    if (!cls_ln_b_) return false;
+    cls_w_ = require_tensor("outputlayer.1.weight", {C, H}, err);
+    if (!cls_w_) return false;
+    cls_b_ = require_tensor("outputlayer.1.bias", {C}, err);
+    return cls_b_ != nullptr;
+  }
+
   [[nodiscard]] bool bind_and_validate_weights(std::string& err) {
+    if (cfg_.is_ced) return bind_and_validate_ced_weights(err);
     const uint64_t H = static_cast<uint64_t>(cfg_.hidden_size);
     const uint64_t FFN = static_cast<uint64_t>(cfg_.intermediate_size);
     const uint64_t P = static_cast<uint64_t>(cfg_.patch_size);
@@ -1265,15 +1770,62 @@ class AstAudioTagger {
   }
 
   void build_fbank_tables() {
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    const uint32_t n_mels = static_cast<uint32_t>(cfg_.num_mel_bins);
+
+    if (cfg_.is_ced) {
+      fft_size_ = 1u;
+      const uint32_t req_fft = static_cast<uint32_t>(std::max<int32_t>(16, cfg_.n_fft));
+      while (fft_size_ < req_fft) fft_size_ <<= 1u;
+      const uint32_t win_len = static_cast<uint32_t>(std::clamp<int32_t>(cfg_.win_length, 1, static_cast<int32_t>(fft_size_)));
+      const uint32_t n_bins = fft_size_ / 2u + 1u;
+
+      // Periodic=true Hann window (matches torch.hann_window(win_length)).
+      hann_window_.assign(win_len, 0.0);
+      for (uint32_t i = 0u; i < win_len; ++i) {
+        hann_window_[i] = 0.5 - 0.5 * std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(win_len));
+      }
+
+      // torchaudio.functional.melscale_fbanks(mel_scale="htk", norm=None):
+      // HTK mel spacing, triangularized in Hz space.
+      const double sr = static_cast<double>(cfg_.sampling_rate);
+      const double f_min = static_cast<double>(std::max(0.0f, cfg_.f_min));
+      const double f_max = (cfg_.f_max > 0.0f) ? static_cast<double>(cfg_.f_max) : (0.5 * sr);
+      const double m_min = detail::htk_mel(f_min);
+      const double m_max = detail::htk_mel(f_max);
+      std::vector<double> f_pts(n_mels + 2u, 0.0);
+      for (uint32_t j = 0u; j < n_mels + 2u; ++j) {
+        const double m = m_min + (m_max - m_min) * static_cast<double>(j) / static_cast<double>(n_mels + 1u);
+        f_pts[j] = detail::inv_htk_mel(m);
+      }
+      std::vector<double> all_freqs(n_bins, 0.0);
+      for (uint32_t k = 0u; k < n_bins; ++k) {
+        all_freqs[k] = (0.5 * sr) * static_cast<double>(k) / static_cast<double>(n_bins - 1u);
+      }
+      mel_fb_.assign(static_cast<size_t>(n_mels) * n_bins, 0.0);
+      for (uint32_t m = 0u; m < n_mels; ++m) {
+        const double f_left = f_pts[m];
+        const double f_center = f_pts[m + 1u];
+        const double f_right = f_pts[m + 2u];
+        const double down_den = std::max(1e-12, f_center - f_left);
+        const double up_den = std::max(1e-12, f_right - f_center);
+        double* row = mel_fb_.data() + static_cast<size_t>(m) * n_bins;
+        for (uint32_t k = 0u; k < n_bins; ++k) {
+          const double down = (all_freqs[k] - f_left) / down_den;
+          const double up = (f_right - all_freqs[k]) / up_den;
+          row[k] = std::max(0.0, std::min(down, up));
+        }
+      }
+      return;
+    }
+
     const uint32_t frame_len = static_cast<uint32_t>((cfg_.sampling_rate * 25) / 1000);
     fft_size_ = 1u;
     while (fft_size_ < frame_len) fft_size_ <<= 1u;
     const uint32_t n_bins = fft_size_ / 2u + 1u;
-    const uint32_t n_mels = static_cast<uint32_t>(cfg_.num_mel_bins);
 
     // Periodic=false Hann window (matches torchaudio.compliance.kaldi hanning).
     hann_window_.assign(frame_len, 0.0);
-    constexpr double kTwoPi = 6.283185307179586476925286766559;
     const double denom = static_cast<double>(std::max<uint32_t>(1u, frame_len - 1u));
     for (uint32_t i = 0u; i < frame_len; ++i) {
       hann_window_[i] = 0.5 - 0.5 * std::cos(kTwoPi * static_cast<double>(i) / denom);
@@ -1324,7 +1876,12 @@ class AstAudioTagger {
   const float* patch_proj_w_{nullptr};
   const float* patch_proj_b_{nullptr};
   const float* pos_embed_{nullptr};
+  std::vector<float> ced_bn_scale_;
+  std::vector<float> ced_bn_shift_;
+  const float* ced_freq_pos_embed_{nullptr};
+  const float* ced_time_pos_embed_{nullptr};
   std::vector<LayerWeights> layers_;
+  std::vector<CedLayerWeights> ced_layers_;
   std::vector<Q8LayerWeights> q8_layers_;
   const float* final_ln_w_{nullptr};
   const float* final_ln_b_{nullptr};

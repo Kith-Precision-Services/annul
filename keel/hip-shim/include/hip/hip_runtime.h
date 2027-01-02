@@ -250,5 +250,22 @@ __device__ float __ocml_tanh_f32(float x) {
 }
 __device__ double __ocml_log_f64(double x) { return annul_rocm_free_math::log_double(x); }
 __device__ double __ocml_exp_f64(double x) { return annul_rocm_free_math::exp_double(x); }
+__device__ float __ocml_log1p_f32(float x) {
+  if (x == 0.0f) return x;
+  return static_cast<float>(annul_rocm_free_math::log_double(1.0 + static_cast<double>(x)));
+}
+__device__ float __ocml_erf_f32(float x) {
+  const float sign = (x < 0.0f) ? -1.0f : 1.0f;
+  const float ax = (x < 0.0f) ? -x : x;
+  if (ax > 4.0f) return sign;
+  const double a = static_cast<double>(ax);
+  const double t = 1.0 / (1.0 + 0.3275911 * a);
+  const double poly =
+      t * (0.254829592 +
+           t * (-0.284496736 +
+                t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  const double y = 1.0 - poly * annul_rocm_free_math::exp_double(-(a * a));
+  return sign * static_cast<float>(y);
+}
 }
 #endif

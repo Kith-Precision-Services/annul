@@ -266,6 +266,7 @@ enum class EscalationReason : uint8_t {
   SparseBlankCanvasRoiCrop = 2,
   LowContrastWarning = 3,
   SevereDownscaleWarning = 4,
+  ChartOrDiagramAxes = 5,
 };
 
 [[nodiscard]] constexpr std::string_view escalation_reason_str(EscalationReason r) noexcept {
@@ -275,6 +276,7 @@ enum class EscalationReason : uint8_t {
     case EscalationReason::SparseBlankCanvasRoiCrop: return "sparse_blank_canvas_roi_crop";
     case EscalationReason::LowContrastWarning: return "low_contrast_warning";
     case EscalationReason::SevereDownscaleWarning: return "severe_downscale_warning";
+    case EscalationReason::ChartOrDiagramAxes: return "chart_or_diagram_axes";
   }
   return "unknown";
 }
@@ -403,6 +405,46 @@ struct OcrQualityFacts {
   float inter_glyph_gap_cv = 0.0f;
 };
 
+// ---------------------------------------------------------------------------
+// Pass-3 Vision Determinist: Chart, Plot & Flow-Diagram Structure Detector
+// ---------------------------------------------------------------------------
+enum class ChartKind : uint8_t {
+  None = 0,
+  BarChart = 1,
+  LinePlot = 2,
+  ScatterPlot = 3,
+  DiagramFlow = 4,
+};
+
+[[nodiscard]] constexpr std::string_view chart_kind_str(ChartKind k) noexcept {
+  switch (k) {
+    case ChartKind::None: return "none";
+    case ChartKind::BarChart: return "bar_chart";
+    case ChartKind::LinePlot: return "line_plot";
+    case ChartKind::ScatterPlot: return "scatter_plot";
+    case ChartKind::DiagramFlow: return "diagram_flow";
+  }
+  return "none";
+}
+
+struct ChartStructureFacts {
+  ChartKind kind = ChartKind::None;
+  bool has_x_axis = false;
+  bool has_y_axis = false;
+  bool bars_vertical = true;
+  bool recommend_high_res_tier = false;
+  float axis_origin_norm_x = 0.0f;
+  float axis_origin_norm_y = 1.0f;
+  uint32_t x_tick_count = 0;
+  uint32_t y_tick_count = 0;
+  uint32_t gridline_rows = 0;
+  uint32_t gridline_cols = 0;
+  uint32_t estimated_bar_count = 0;
+  uint32_t estimated_series_count = 0;
+  uint32_t recommended_vision_tokens = kBiweaveTierTriage;
+  std::vector<NamedColor> series_colors;
+};
+
 struct VisualItemFacts {
   uint32_t index_1based = 1;
   uint32_t total_items = 1;
@@ -425,6 +467,8 @@ struct VisualItemFacts {
   SpatialLayoutFacts spatial{};
   VisualTilingPlan tiling{};
   OcrQualityFacts ocr_quality{};
+  // Pass-3 chart/diagram structure telemetry (default-initialized).
+  ChartStructureFacts chart{};
 };
 
 struct AcousticEventFact {
@@ -537,12 +581,80 @@ struct PdfPageFacts {
   VisualItemFacts page_visual;
 };
 
+enum class MotionLevel : uint8_t {
+  Static = 0,
+  Low = 1,
+  Moderate = 2,
+  High = 3,
+};
+
+[[nodiscard]] constexpr std::string_view motion_level_str(MotionLevel m) noexcept {
+  switch (m) {
+    case MotionLevel::Static: return "static";
+    case MotionLevel::Low: return "low";
+    case MotionLevel::Moderate: return "moderate";
+    case MotionLevel::High: return "high";
+  }
+  return "static";
+}
+
+struct VideoPairVisualFacts {
+  uint32_t pair_1based = 1;
+  float intra_pair_l1 = 0.0f;            // Mean patch luma |t1 - t0| within Conv3d(t=2) pair
+  float inter_pair_l1 = 0.0f;            // Mean patch luma |cur_t0 - prev_t1| across pair boundary
+  bool is_scene_cut = false;             // Hard shot transition / sudden flash
+  MotionLevel motion_level = MotionLevel::Static;
+  SpatialZone dominant_motion_zone = SpatialZone::Center;
+  NamedColor primary_fg_color = NamedColor::Black;
+};
+
+struct VideoSceneGraphFacts {
+  std::vector<VideoPairVisualFacts> pairs;
+  uint32_t scene_cut_count = 0;
+  uint32_t peak_motion_pair_1based = 1;
+  float mean_motion_l1 = 0.0f;
+  MotionLevel overall_motion = MotionLevel::Static;
+};
+
 struct AvSyncFacts {
   uint32_t num_video_frame_pairs = 0;    // Conv3d t=2 pairs
   bool odd_tail_frame_duplicated = false;
   double video_span_s = 0.0;
   double audio_span_s = 0.0;
   double av_duration_drift_s = 0.0;      // |video_span_s - audio_span_s|
+  VideoSceneGraphFacts scene_graph{};
+};
+
+enum class MultimodalRoutePriority : uint8_t {
+  Standard = 0,
+  FastLowTier = 1,
+  HighDetailOcrChart = 2,
+  SilentAudioTrimmed = 3,
+  HazardImmediate = 4,
+};
+
+[[nodiscard]] constexpr std::string_view multimodal_route_priority_str(MultimodalRoutePriority p) noexcept {
+  switch (p) {
+    case MultimodalRoutePriority::Standard: return "standard";
+    case MultimodalRoutePriority::FastLowTier: return "fast_low_tier";
+    case MultimodalRoutePriority::HighDetailOcrChart: return "high_detail_ocr_chart";
+    case MultimodalRoutePriority::SilentAudioTrimmed: return "silent_audio_trimmed";
+    case MultimodalRoutePriority::HazardImmediate: return "hazard_immediate";
+  }
+  return "standard";
+}
+
+struct MultimodalDecisionGraph {
+  MultimodalRoutePriority priority = MultimodalRoutePriority::Standard;
+  bool hazard_detected = false;
+  float cross_modal_urgency = 0.0f;      // Fused [0.0..1.0] acoustic + visual urgency
+  uint32_t recommended_vision_max_tokens = kBiweaveTierTriage;
+  uint32_t recommended_adaptive_loops = 2;
+  uint32_t chart_or_diagram_count = 0;
+  uint32_t dense_ocr_count = 0;
+  uint32_t trimmable_silent_audio_streams = 0;
+  uint32_t scene_cut_count = 0;
+  std::string top_hazard_source;
 };
 
 struct MediaBudgetFacts {
@@ -563,6 +675,7 @@ struct MediaFacts {
   std::vector<AudioStreamFacts> audio_streams;
   std::optional<AvSyncFacts> av_sync;
   MediaBudgetFacts budget;
+  MultimodalDecisionGraph decision_graph{};
 
   [[nodiscard]] bool empty() const noexcept {
     return images.empty() && pdf_pages.empty() && audio_streams.empty();
@@ -613,6 +726,7 @@ struct MediaFacts {
     for (const auto& img : images) {
       if (img.severe_downscale_warning ||
           img.geometry.layout_class == ShapeLayoutClass::TextDocument ||
+          img.chart.recommend_high_res_tier ||
           img.text_budget.recommended_vision_max_tokens >= kBiweaveTierFine) {
         req.requires_dense_ocr = true;
       }
@@ -2303,6 +2417,392 @@ inline void fft128_power_spectrum(const float* samples_128, std::array<float, 65
   return out;
 }
 
+
+template <typename PixelSrc>
+[[nodiscard]] inline ChartStructureFacts analyze_chart_structure_impl(
+    const PixelSrc& src,
+    const ColorSenseResult& color,
+    const FgGrid& grid,
+    const GeometryResult& geom,
+    const BiweaveBudgetResult& text_budget,
+    const SpatialLayoutFacts& spatial) {
+  ChartStructureFacts out{};
+  if (src.width < 32u || src.height < 32u || grid.gw < 24u || grid.gh < 24u) {
+    return out;
+  }
+  if (is_geometric_primitive(geom.layout_class) ||
+      geom.layout_class == ShapeLayoutClass::Empty ||
+      spatial.has_table_grid ||
+      color.fg_pixel_ratio > 0.45f) {
+    return out;
+  }
+
+  const uint32_t gw = grid.gw;
+  const uint32_t gh = grid.gh;
+  auto mask_at = [&](uint32_t gx, uint32_t gy) noexcept -> uint8_t {
+    return grid.mask[static_cast<size_t>(gy) * static_cast<size_t>(gw) + static_cast<size_t>(gx)];
+  };
+
+  uint32_t best_x_gy = 0u;
+  uint32_t best_x_span = 0u;
+  uint32_t x_span_x0 = 0u, x_span_x1 = 0u;
+  const uint32_t gy_lo = (gh * 45u) / 100u;
+  const uint32_t gy_hi = std::min<uint32_t>(gh - 2u, (gh * 96u) / 100u);
+  for (uint32_t gy = gy_lo; gy <= gy_hi; ++gy) {
+    uint32_t cur_len = 0u, cur_x0 = 0u;
+    uint32_t row_best = 0u, rb_x0 = 0u, rb_x1 = 0u;
+    uint32_t gap_tol = 0u;
+    for (uint32_t gx = 0u; gx < gw; ++gx) {
+      if (mask_at(gx, gy) != 0u) {
+        if (cur_len == 0u) cur_x0 = gx;
+        ++cur_len;
+        gap_tol = 0u;
+        if (cur_len > row_best) {
+          row_best = cur_len;
+          rb_x0 = cur_x0;
+          rb_x1 = gx + 1u;
+        }
+      } else if (cur_len > 0u && gap_tol < 1u && gx + 1u < gw && mask_at(gx + 1u, gy) != 0u) {
+        ++cur_len;
+        ++gap_tol;
+      } else {
+        cur_len = 0u;
+        gap_tol = 0u;
+      }
+    }
+    if (row_best >= (gw * 42u) / 100u) {
+      uint32_t below_fg = 0u;
+      uint32_t below_probes = 0u;
+      const uint32_t py_end = std::min<uint32_t>(gh, gy + 5u);
+      for (uint32_t py = gy + 2u; py < py_end; ++py) {
+        for (uint32_t gx = rb_x0; gx < rb_x1; ++gx) below_fg += mask_at(gx, py);
+        below_probes += (rb_x1 - rb_x0);
+      }
+      if (below_probes > 0u && below_fg * 100u < below_probes * 35u) {
+        if (row_best >= best_x_span) {
+          best_x_span = row_best;
+          best_x_gy = gy;
+          x_span_x0 = rb_x0;
+          x_span_x1 = rb_x1;
+        }
+      }
+    }
+  }
+
+  uint32_t best_y_gx = 0u;
+  uint32_t best_y_span = 0u;
+  uint32_t y_span_y0 = 0u, y_span_y1 = 0u;
+  const uint32_t gx_lo = 2u;
+  const uint32_t gx_hi = std::min<uint32_t>(gw - 2u, (gw * 40u) / 100u);
+  for (uint32_t gx = gx_lo; gx <= gx_hi; ++gx) {
+    uint32_t cur_len = 0u, cur_y0 = 0u;
+    uint32_t col_best = 0u, cb_y0 = 0u, cb_y1 = 0u;
+    uint32_t gap_tol = 0u;
+    for (uint32_t gy = 0u; gy < gh; ++gy) {
+      if (mask_at(gx, gy) != 0u) {
+        if (cur_len == 0u) cur_y0 = gy;
+        ++cur_len;
+        gap_tol = 0u;
+        if (cur_len > col_best) {
+          col_best = cur_len;
+          cb_y0 = cur_y0;
+          cb_y1 = gy + 1u;
+        }
+      } else if (cur_len > 0u && gap_tol < 1u && gy + 1u < gh && mask_at(gx, gy + 1u) != 0u) {
+        ++cur_len;
+        ++gap_tol;
+      } else {
+        cur_len = 0u;
+        gap_tol = 0u;
+      }
+    }
+    if (col_best >= (gh * 38u) / 100u) {
+      uint32_t left_fg = 0u;
+      uint32_t left_probes = 0u;
+      const uint32_t px_start = (gx >= 4u) ? (gx - 4u) : 0u;
+      const uint32_t px_end = (gx >= 1u) ? (gx - 1u) : 0u;
+      for (uint32_t px = px_start; px < px_end; ++px) {
+        for (uint32_t gy = cb_y0; gy < cb_y1; ++gy) left_fg += mask_at(px, gy);
+        left_probes += (cb_y1 - cb_y0);
+      }
+      if (left_probes > 0u && left_fg * 100u < left_probes * 35u) {
+        if (col_best > best_y_span) {
+          best_y_span = col_best;
+          best_y_gx = gx;
+          y_span_y0 = cb_y0;
+          y_span_y1 = cb_y1;
+        }
+      }
+    }
+  }
+
+  out.has_x_axis = (best_x_span >= (gw * 42u) / 100u);
+  out.has_y_axis = (best_y_span >= (gh * 38u) / 100u);
+
+  const uint32_t plot_x0 = out.has_y_axis ? std::min<uint32_t>(gw - 2u, best_y_gx + 2u)
+                                          : (out.has_x_axis ? x_span_x0 : (gw * 8u) / 100u);
+  const uint32_t raw_x1 = out.has_x_axis ? std::max<uint32_t>(plot_x0 + 4u, x_span_x1)
+                                         : (gw * 94u) / 100u;
+  const uint32_t plot_x1 = std::min<uint32_t>(gw, raw_x1);
+  const uint32_t plot_y0 = out.has_y_axis ? std::min<uint32_t>(gh - 1u, y_span_y0)
+                                          : (gh * 8u) / 100u;
+  const uint32_t raw_y1 = out.has_x_axis ? (best_x_gy > 2u ? best_x_gy - 1u : best_x_gy)
+                                         : (out.has_y_axis ? y_span_y1 : (gh * 88u) / 100u);
+  const uint32_t plot_y1 = std::min<uint32_t>(gh, raw_y1);
+  if (plot_x1 <= plot_x0 + 6u || plot_y1 <= plot_y0 + 6u) {
+    return out;
+  }
+
+  out.axis_origin_norm_x = static_cast<float>(out.has_y_axis ? best_y_gx : plot_x0) /
+                           static_cast<float>(std::max<uint32_t>(1u, gw));
+  out.axis_origin_norm_y = static_cast<float>(out.has_x_axis ? best_x_gy : plot_y1) /
+                           static_cast<float>(std::max<uint32_t>(1u, gh));
+
+  if (out.has_x_axis && best_x_gy + 2u < gh) {
+    const uint32_t ty = std::min<uint32_t>(gh - 1u, best_x_gy + 2u);
+    uint32_t run = 0u, ticks = 0u;
+    const uint32_t max_tick_w = std::max<uint32_t>(3u, gw / 24u);
+    for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
+      if (mask_at(gx, ty) != 0u) {
+        ++run;
+      } else if (run > 0u) {
+        if (run <= max_tick_w) ++ticks;
+        run = 0u;
+      }
+    }
+    if (run > 0u && run <= max_tick_w) ++ticks;
+    out.x_tick_count = ticks;
+  }
+  if (out.has_y_axis && best_y_gx >= 2u) {
+    const uint32_t tx = best_y_gx - 2u;
+    uint32_t run = 0u, ticks = 0u;
+    const uint32_t max_tick_h = std::max<uint32_t>(3u, gh / 24u);
+    for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) {
+      if (mask_at(tx, gy) != 0u) {
+        ++run;
+      } else if (run > 0u) {
+        if (run <= max_tick_h) ++ticks;
+        run = 0u;
+      }
+    }
+    if (run > 0u && run <= max_tick_h) ++ticks;
+    out.y_tick_count = ticks;
+  }
+
+  const uint32_t plot_w = plot_x1 - plot_x0;
+  const uint32_t plot_h = plot_y1 - plot_y0;
+  for (uint32_t gy = plot_y0 + 2u; gy + 2u < plot_y1; ++gy) {
+    uint32_t fg = 0u, transitions = 0u;
+    uint8_t prev = 0u;
+    for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
+      const uint8_t m = mask_at(gx, gy);
+      fg += m;
+      if (m != prev) ++transitions;
+      prev = m;
+    }
+    if (transitions >= 8u && fg * 100u >= plot_w * 20u && fg * 100u <= plot_w * 75u) {
+      ++out.gridline_rows;
+    }
+  }
+  for (uint32_t gx = plot_x0 + 2u; gx + 2u < plot_x1; ++gx) {
+    uint32_t fg = 0u, transitions = 0u;
+    uint8_t prev = 0u;
+    for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) {
+      const uint8_t m = mask_at(gx, gy);
+      fg += m;
+      if (m != prev) ++transitions;
+      prev = m;
+    }
+    if (transitions >= 8u && fg * 100u >= plot_h * 20u && fg * 100u <= plot_h * 75u) {
+      ++out.gridline_cols;
+    }
+  }
+
+  std::array<uint32_t, 12> chrom_counts{};
+  uint32_t chrom_total = 0u;
+  uint32_t plot_fg_total = 0u;
+  for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) {
+    const uint32_t sy = std::min(src.height - 1u, gy * grid.stride_y);
+    for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
+      if (mask_at(gx, gy) == 0u) continue;
+      ++plot_fg_total;
+      const uint32_t sx = std::min(src.width - 1u, gx * grid.stride_x);
+      const auto p = src.pixel_u8(sx, sy);
+      if (rgb_linf_dist(p, color.background_rgb) < 36u) continue;
+      const NamedColor nc = classify_rgb_fast(p);
+      if (nc != NamedColor::Black && nc != NamedColor::Gray &&
+          nc != NamedColor::White && nc != color.background_name) {
+        ++chrom_counts[static_cast<size_t>(nc)];
+        ++chrom_total;
+      }
+    }
+  }
+  std::array<size_t, 9> c_ord{0, 1, 2, 3, 4, 5, 6, 7, 8};
+  std::sort(c_ord.begin(), c_ord.end(), [&](size_t a, size_t b) {
+    return chrom_counts[a] > chrom_counts[b];
+  });
+  for (size_t idx : c_ord) {
+    const uint32_t cnt = chrom_counts[idx];
+    if (cnt < 10u || (chrom_total > 0u && cnt * 100u < chrom_total * 5u)) break;
+    out.series_colors.push_back(static_cast<NamedColor>(idx));
+    if (out.series_colors.size() >= 5u) break;
+  }
+
+  auto count_vertical_bars = [&]() -> uint32_t {
+    std::vector<uint8_t> is_bar_col(plot_w, 0u);
+    const uint32_t min_bar_h = std::max<uint32_t>(4u, (plot_h * 12u) / 100u);
+    const uint32_t base_band = std::max<uint32_t>(3u, plot_h / 10u);
+    for (uint32_t i = 0u; i < plot_w; ++i) {
+      const uint32_t gx = plot_x0 + i;
+      uint32_t top_y = plot_y1;
+      uint32_t bot_y = plot_y0;
+      uint32_t fg = 0u;
+      for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) {
+        if (mask_at(gx, gy) != 0u) {
+          if (gy < top_y) top_y = gy;
+          bot_y = gy;
+          ++fg;
+        }
+      }
+      if (fg >= min_bar_h && bot_y + base_band >= plot_y1 - 1u) {
+        const uint32_t span = (bot_y - top_y) + 1u;
+        if (fg * 100u >= span * 74u) {
+          is_bar_col[i] = 1u;
+        }
+      }
+    }
+    uint32_t bars = 0u, run = 0u;
+    const uint32_t min_w = 2u;
+    const uint32_t max_w = std::max<uint32_t>(4u, (plot_w * 28u) / 100u);
+    for (uint32_t i = 0u; i < plot_w; ++i) {
+      if (is_bar_col[i] != 0u) {
+        ++run;
+      } else if (run > 0u) {
+        if (run >= min_w && run <= max_w) ++bars;
+        run = 0u;
+      }
+    }
+    if (run >= min_w && run <= max_w) ++bars;
+    return bars;
+  };
+
+  auto count_horizontal_bars = [&]() -> uint32_t {
+    if (!out.has_y_axis) return 0u;
+    std::vector<uint8_t> is_bar_row(plot_h, 0u);
+    const uint32_t min_bar_w = std::max<uint32_t>(4u, (plot_w * 12u) / 100u);
+    const uint32_t base_band = std::max<uint32_t>(3u, plot_w / 10u);
+    for (uint32_t i = 0u; i < plot_h; ++i) {
+      const uint32_t gy = plot_y0 + i;
+      uint32_t left_x = plot_x1;
+      uint32_t right_x = plot_x0;
+      uint32_t fg = 0u;
+      for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
+        if (mask_at(gx, gy) != 0u) {
+          if (gx < left_x) left_x = gx;
+          right_x = gx;
+          ++fg;
+        }
+      }
+      if (fg >= min_bar_w && left_x <= plot_x0 + base_band) {
+        const uint32_t span = (right_x - left_x) + 1u;
+        if (fg * 100u >= span * 74u) {
+          is_bar_row[i] = 1u;
+        }
+      }
+    }
+    uint32_t bars = 0u, run = 0u;
+    const uint32_t min_h = 2u;
+    const uint32_t max_h = std::max<uint32_t>(4u, (plot_h * 28u) / 100u);
+    for (uint32_t i = 0u; i < plot_h; ++i) {
+      if (is_bar_row[i] != 0u) {
+        ++run;
+      } else if (run > 0u) {
+        if (run >= min_h && run <= max_h) ++bars;
+        run = 0u;
+      }
+    }
+    if (run >= min_h && run <= max_h) ++bars;
+    return bars;
+  };
+
+  const uint32_t v_bars = count_vertical_bars();
+  const uint32_t h_bars = count_horizontal_bars();
+  const bool has_xy_axes = (out.has_x_axis && out.has_y_axis);
+
+  if (v_bars >= 3u || (has_xy_axes && v_bars >= 2u)) {
+    out.kind = ChartKind::BarChart;
+    out.bars_vertical = true;
+    out.estimated_bar_count = v_bars;
+  } else if (h_bars >= 3u || (has_xy_axes && h_bars >= 2u)) {
+    out.kind = ChartKind::BarChart;
+    out.bars_vertical = false;
+    out.estimated_bar_count = h_bars;
+  } else if (has_xy_axes && plot_fg_total >= 12u) {
+    uint32_t small_markers = 0u;
+    uint32_t thin_curve_cols = 0u;
+    const uint32_t max_dot_area = std::max<uint32_t>(12u, (plot_w * plot_h) / 180u);
+    for (const auto& c : grid.components) {
+      if (c.x0 >= plot_x0 && c.x1 <= plot_x1 && c.y0 >= plot_y0 && c.y1 <= plot_y1) {
+        const uint32_t cw = std::max<uint32_t>(1u, c.x1 - c.x0);
+        const uint32_t ch = std::max<uint32_t>(1u, c.y1 - c.y0);
+        if (c.area >= 1u && c.area <= max_dot_area && cw <= 8u && ch <= 8u) {
+          ++small_markers;
+        }
+      }
+    }
+    for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
+      uint32_t col_fg = 0u;
+      for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) col_fg += mask_at(gx, gy);
+      if (col_fg >= 1u && col_fg <= std::max<uint32_t>(6u, plot_h / 12u)) {
+        ++thin_curve_cols;
+      }
+    }
+    if (small_markers >= 6u && thin_curve_cols * 100u < plot_w * 55u) {
+      out.kind = ChartKind::ScatterPlot;
+    } else if (thin_curve_cols * 100u >= plot_w * 32u) {
+      out.kind = ChartKind::LinePlot;
+    }
+  } else if (!has_xy_axes &&
+             geom.layout_class != ShapeLayoutClass::TextDocument &&
+             geom.layout_class != ShapeLayoutClass::SingleGlyph &&
+             text_budget.est_text_line_count <= 8u) {
+    uint32_t box_nodes = 0u;
+    uint32_t zone_mask = 0u;
+    for (const auto& c : grid.components) {
+      const uint32_t cw = (c.x1 > c.x0) ? (c.x1 - c.x0) : 0u;
+      const uint32_t ch = (c.y1 > c.y0) ? (c.y1 - c.y0) : 0u;
+      if (cw >= std::max<uint32_t>(6u, gw / 14u) && cw <= (gw * 75u) / 100u &&
+          ch >= std::max<uint32_t>(5u, gh / 16u) && ch <= (gh * 65u) / 100u &&
+          c.area >= 12u) {
+        ++box_nodes;
+        const float cx = (static_cast<float>(c.x0 + c.x1) * 0.5f) / static_cast<float>(gw);
+        const float cy = (static_cast<float>(c.y0 + c.y1) * 0.5f) / static_cast<float>(gh);
+        zone_mask |= (1u << static_cast<uint32_t>(zone_from_norm_xy(cx, cy)));
+      }
+    }
+    uint32_t distinct_zones = 0u;
+    for (uint32_t z = 0u; z < 9u; ++z) {
+      if ((zone_mask & (1u << z)) != 0u) ++distinct_zones;
+    }
+    if (box_nodes >= 3u && distinct_zones >= 2u) {
+      out.kind = ChartKind::DiagramFlow;
+    }
+  }
+
+  if (out.kind != ChartKind::None) {
+    out.estimated_series_count = std::max<uint32_t>(1u, static_cast<uint32_t>(out.series_colors.size()));
+    out.recommend_high_res_tier = true;
+    const bool dense_chart =
+        (out.estimated_bar_count >= 6u) ||
+        (out.estimated_series_count >= 3u) ||
+        (out.x_tick_count >= 5u) ||
+        (out.y_tick_count >= 5u) ||
+        (text_budget.est_text_line_count >= 4u);
+    out.recommended_vision_tokens = dense_chart ? kBiweaveTierUltra : kBiweaveTierFine;
+  }
+  return out;
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -2431,6 +2931,15 @@ struct VisualGeometryDeterminist {
         src, out.color.background_rgb, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
     out.tiling = std::move(tiling_plan);
     out.ocr_quality = ocr_qual;
+    out.chart = detail::analyze_chart_structure_impl(
+        src, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
+    if (out.chart.recommend_high_res_tier &&
+        out.text_budget.recommended_vision_max_tokens < out.chart.recommended_vision_tokens) {
+      out.text_budget.recommended_vision_max_tokens = out.chart.recommended_vision_tokens;
+      out.text_budget.escalation_reasons.push_back(EscalationReason::ChartOrDiagramAxes);
+      out.text_budget.grid_at_recommended_cap = compute_biweave_grid(
+          src.width, src.height, out.text_budget.recommended_vision_max_tokens);
+    }
 
     out.luma_p01 = out.text_budget.luma_p01;
     out.luma_p05 = out.text_budget.luma_p05;
@@ -2440,6 +2949,62 @@ struct VisualGeometryDeterminist {
     out.laplacian_sharpness = out.text_budget.laplacian_sharpness;
     out.low_contrast_warning = out.text_budget.low_contrast_warning;
     return out;
+  }
+
+  // Zero-CPU pre-resize ImageBuffer entry point: computes exact Biweave smart_resize grid in O(1)
+  // without running CPU Catmull-Rom bicubic resize or allocating patches_2d_f32.
+  [[nodiscard]] static VisualItemFacts analyze_pre_resize(
+      const kps::keel::gemma4::ImageBuffer& img,
+      uint32_t index_1based,
+      uint32_t total_items,
+      const std::array<uint8_t, 32>& content_sha256,
+      const kps::keel::biweave_vision::BiweaveQwen4VisionConfig& vcfg,
+      int32_t max_vision_tokens) {
+    const int32_t eff_tok = std::max<int32_t>(1, max_vision_tokens);
+    const int64_t max_px = static_cast<int64_t>(eff_tok) *
+                           static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                           static_cast<int64_t>(vcfg.spatial_unit_px());
+    kps::keel::biweave_vision::PreprocessedBiweaveClip meta_clip{};
+    if (img.width > 0u && img.height > 0u) {
+      const auto [rh, rw] = kps::keel::biweave_vision::smart_resize_qwen4(
+          static_cast<int32_t>(img.height),
+          static_cast<int32_t>(img.width),
+          vcfg.spatial_unit_px(),
+          std::min<int64_t>(vcfg.image_min_pixels, max_px),
+          max_px);
+      meta_clip.grid_t = 1;
+      meta_clip.grid_h = rh / vcfg.patch_size;
+      meta_clip.grid_w = rw / vcfg.patch_size;
+      meta_clip.merged_h = meta_clip.grid_h / vcfg.spatial_merge_size;
+      meta_clip.merged_w = meta_clip.grid_w / vcfg.spatial_merge_size;
+      meta_clip.num_merged_tokens = meta_clip.merged_h * meta_clip.merged_w;
+    }
+    return analyze(img, meta_clip, index_1based, total_items, content_sha256,
+                   vcfg.patch_size, static_cast<uint32_t>(eff_tok));
+  }
+
+  static void sync_grid_dims(
+      VisualItemFacts& vf,
+      int32_t grid_h,
+      int32_t grid_w,
+      int32_t patch_size = 16,
+      int32_t spatial_merge_size = 2) noexcept {
+    vf.resized_h = grid_h * patch_size;
+    vf.resized_w = grid_w * patch_size;
+    vf.merged_h = grid_h / std::max<int32_t>(1, spatial_merge_size);
+    vf.merged_w = grid_w / std::max<int32_t>(1, spatial_merge_size);
+    const int32_t n_toks = std::max<int32_t>(1, vf.merged_h * vf.merged_w);
+    vf.effective_px_per_tok =
+        static_cast<float>(static_cast<double>(vf.src_w) * static_cast<double>(vf.src_h) /
+                           static_cast<double>(n_toks));
+    vf.severe_downscale_warning = (vf.effective_px_per_tok > 4096.0f);
+    vf.text_budget.grid_at_default_cap.resized_w = static_cast<uint32_t>(std::max<int32_t>(0, vf.resized_w));
+    vf.text_budget.grid_at_default_cap.resized_h = static_cast<uint32_t>(std::max<int32_t>(0, vf.resized_h));
+    vf.text_budget.grid_at_default_cap.merged_h = static_cast<uint32_t>(std::max<int32_t>(0, vf.merged_h));
+    vf.text_budget.grid_at_default_cap.merged_w = static_cast<uint32_t>(std::max<int32_t>(0, vf.merged_w));
+    vf.text_budget.grid_at_default_cap.num_merged_tokens = static_cast<uint32_t>(n_toks);
+    vf.text_budget.grid_at_default_cap.effective_px_per_tok = vf.effective_px_per_tok;
+    vf.text_budget.grid_at_default_cap.severe_downscale_warning = vf.severe_downscale_warning;
   }
 
   // Zero-copy RGB8 hot-path entry point (computes Biweave grid directly without requiring a preprocessed clip).
@@ -2467,6 +3032,15 @@ struct VisualGeometryDeterminist {
         src, out.color.background_rgb, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
     out.tiling = std::move(tiling_plan);
     out.ocr_quality = ocr_qual;
+    out.chart = detail::analyze_chart_structure_impl(
+        src, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
+    if (out.chart.recommend_high_res_tier &&
+        out.text_budget.recommended_vision_max_tokens < out.chart.recommended_vision_tokens) {
+      out.text_budget.recommended_vision_max_tokens = out.chart.recommended_vision_tokens;
+      out.text_budget.escalation_reasons.push_back(EscalationReason::ChartOrDiagramAxes);
+      out.text_budget.grid_at_recommended_cap = compute_biweave_grid(
+          src.width, src.height, out.text_budget.recommended_vision_max_tokens);
+    }
 
     const auto& g = out.text_budget.grid_at_default_cap;
     out.resized_w = static_cast<int32_t>(g.resized_w);
@@ -2551,6 +3125,22 @@ struct VisualGeometryDeterminist {
       std::snprintf(buf, sizeof(buf), " table=%ux%u",
                     f.spatial.est_table_rows, f.spatial.est_table_cols);
       s += buf;
+    }
+    if (f.chart.kind != ChartKind::None) {
+      const auto ck = chart_kind_str(f.chart.kind);
+      s += " chart=";
+      s.append(ck.data(), ck.size());
+      if (f.chart.kind == ChartKind::BarChart && f.chart.estimated_bar_count > 0u) {
+        std::snprintf(buf, sizeof(buf), " bars=%u", f.chart.estimated_bar_count);
+        s += buf;
+      }
+      if (f.chart.estimated_series_count > 0u) {
+        std::snprintf(buf, sizeof(buf), " series=%u", f.chart.estimated_series_count);
+        s += buf;
+      }
+      if (f.chart.has_x_axis && f.chart.has_y_axis) {
+        s += " axes=xy";
+      }
     }
     if (f.spatial.objects.size() >= 2u &&
         f.geometry.layout_class != ShapeLayoutClass::TextDocument &&
@@ -2685,8 +3275,59 @@ struct VisualGeometryDeterminist {
       j.append(r.data(), r.size());
       j.push_back('"');
     }
-    j += "]}";
+    const auto ck_s = chart_kind_str(f.chart.kind);
+    std::snprintf(
+        buf, sizeof(buf),
+        "],\"chart\":{\"kind\":\"%.*s\",\"has_x_axis\":%s,\"has_y_axis\":%s,"
+        "\"estimated_bar_count\":%u,\"estimated_series_count\":%u,"
+        "\"x_tick_count\":%u,\"y_tick_count\":%u,\"series_colors\":[",
+        static_cast<int>(ck_s.size()), ck_s.data(),
+        f.chart.has_x_axis ? "true" : "false",
+        f.chart.has_y_axis ? "true" : "false",
+        f.chart.estimated_bar_count,
+        f.chart.estimated_series_count,
+        f.chart.x_tick_count,
+        f.chart.y_tick_count);
+    j += buf;
+    for (size_t i = 0u; i < f.chart.series_colors.size(); ++i) {
+      if (i > 0u) j.push_back(',');
+      const auto cn = named_color_str(f.chart.series_colors[i]);
+      j.push_back('"');
+      j.append(cn.data(), cn.size());
+      j.push_back('"');
+    }
+    j += "]}}";
     return j;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Determinist 1b: ChartDiagramDeterminist (Standalone Entry Point)
+// ---------------------------------------------------------------------------
+struct ChartDiagramDeterminist {
+  [[nodiscard]] static ChartStructureFacts analyze(const kps::keel::gemma4::ImageBuffer& img) {
+    if (img.width == 0u || img.height == 0u ||
+        img.rgb_f32.size() < static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 3u) {
+      return {};
+    }
+    const detail::ImageBufferPixelSource src{img.width, img.height, img.rgb_f32.data()};
+    const auto color = detail::analyze_color_sense_impl(src);
+    const auto fg_grid = detail::build_fg_grid(src, color.background_rgb);
+    const auto geom = detail::analyze_geometry_from_grid(img.width, img.height, fg_grid);
+    const auto budget = detail::analyze_text_budget_impl(src, fg_grid, geom, kBiweaveTierFine);
+    const auto spatial = detail::analyze_spatial_layout_impl(src, color.background_rgb, fg_grid, geom);
+    return detail::analyze_chart_structure_impl(src, color, fg_grid, geom, budget, spatial);
+  }
+
+  [[nodiscard]] static ChartStructureFacts analyze_rgb8(Rgb8View img) {
+    if (!img.valid()) return {};
+    const detail::Rgb8PixelSource src{img.width, img.height, img.rgb};
+    const auto color = detail::analyze_color_sense_impl(src);
+    const auto fg_grid = detail::build_fg_grid(src, color.background_rgb);
+    const auto geom = detail::analyze_geometry_from_grid(img.width, img.height, fg_grid);
+    const auto budget = detail::analyze_text_budget_impl(src, fg_grid, geom, kBiweaveTierFine);
+    const auto spatial = detail::analyze_spatial_layout_impl(src, color.background_rgb, fg_grid, geom);
+    return detail::analyze_chart_structure_impl(src, color, fg_grid, geom, budget, spatial);
   }
 };
 
@@ -2694,6 +3335,19 @@ struct VisualGeometryDeterminist {
 // Determinist 2: PdfDocumentDeterminist
 // ---------------------------------------------------------------------------
 struct PdfDocumentDeterminist {
+  [[nodiscard]] static int32_t choose_pdf_page_tier(const PdfPageFacts& pf) noexcept {
+    if (pf.page_visual.chart.recommend_high_res_tier ||
+        pf.page_visual.spatial.has_table_grid) {
+      return 1024;
+    }
+    if (pf.is_scanned_image_page) {
+      return (pf.page_visual.text_budget.recommended_vision_max_tokens >= kBiweaveTierUltra)
+                 ? 1024
+                 : 512;
+    }
+    return 256;
+  }
+
   [[nodiscard]] static PdfPageFacts analyze_page(
       int32_t page_1based,
       int32_t total_pages,
@@ -2716,7 +3370,34 @@ struct PdfDocumentDeterminist {
         static_cast<uint32_t>(pf.total_pages), content_sha256);
     const float contrast = pf.page_visual.luma_p99 - pf.page_visual.luma_p01;
     pf.is_scanned_image_page = (pf.pdftotext_char_count < 32 && contrast >= 0.05f);
-    pf.recommended_vision_max_tokens = pf.is_scanned_image_page ? 512 : 256;
+    pf.recommended_vision_max_tokens = choose_pdf_page_tier(pf);
+    return pf;
+  }
+
+  [[nodiscard]] static PdfPageFacts analyze_page_pre_resize(
+      int32_t page_1based,
+      int32_t total_pages,
+      int32_t rendered_dpi,
+      std::string_view pdftotext_text,
+      const kps::keel::gemma4::ImageBuffer& img,
+      const std::array<uint8_t, 32>& content_sha256,
+      const kps::keel::biweave_vision::BiweaveQwen4VisionConfig& vcfg,
+      int32_t max_vision_tokens) {
+    PdfPageFacts pf{};
+    pf.page_1based = std::max<int32_t>(1, page_1based);
+    pf.total_pages = std::max<int32_t>(pf.page_1based, total_pages);
+    pf.rendered_dpi = rendered_dpi;
+    int32_t non_ws = 0;
+    for (unsigned char c : pdftotext_text) {
+      if (c > ' ') ++non_ws;
+    }
+    pf.pdftotext_char_count = non_ws;
+    pf.page_visual = VisualGeometryDeterminist::analyze_pre_resize(
+        img, static_cast<uint32_t>(pf.page_1based),
+        static_cast<uint32_t>(pf.total_pages), content_sha256, vcfg, max_vision_tokens);
+    const float contrast = pf.page_visual.luma_p99 - pf.page_visual.luma_p01;
+    pf.is_scanned_image_page = (pf.pdftotext_char_count < 32 && contrast >= 0.05f);
+    pf.recommended_vision_max_tokens = choose_pdf_page_tier(pf);
     return pf;
   }
 
@@ -3185,23 +3866,58 @@ struct AcousticProsodyDeterminist {
       std::sort(out.split_valley_hints_ms.begin(), out.split_valley_hints_ms.end());
     }
 
-    // Pass 7: AST event fusion (unchanged semantics).
+    // Pass 7: AST/CED event fusion with sub-chunk [start_sec, end_sec] segment localization.
     float max_ast_hazard_prob = 0.0f;
-    if (opt_ast != nullptr && !opt_ast->overall.tags.empty()) {
-      out.pure_speech_only = kps::keel::ast::AstAudioTagger::is_pure_speech_only(
-          opt_ast->overall.tags, 0.50f, 0.25f);
+    if (opt_ast != nullptr && (!opt_ast->overall.tags.empty() || !opt_ast->segments.empty())) {
+      bool any_seg_non_speech = false;
+      for (const auto& seg : opt_ast->segments) {
+        if (!seg.tags.empty() &&
+            !kps::keel::ast::AstAudioTagger::is_pure_speech_only(seg.tags, 0.50f, 0.25f)) {
+          any_seg_non_speech = true;
+          break;
+        }
+      }
+      out.pure_speech_only =
+          !any_seg_non_speech &&
+          kps::keel::ast::AstAudioTagger::is_pure_speech_only(opt_ast->overall.tags, 0.50f, 0.25f);
       if (!out.pure_speech_only) {
-        for (const auto& t : opt_ast->overall.tags) {
-          AcousticEventFact ef{};
-          ef.t_start_s = 0.0f;
-          ef.t_end_s = static_cast<float>(out.duration_s);
-          ef.label = kps::keel::biweave_vision::sanitize_biweave_untrusted_text(t.label);
-          ef.prob = t.prob;
-          ef.is_hazard_class = is_hazard_audioset_label(ef.label);
-          if (ef.is_hazard_class && ef.prob > max_ast_hazard_prob) {
-            max_ast_hazard_prob = ef.prob;
+        if (!opt_ast->segments.empty()) {
+          for (const auto& seg : opt_ast->segments) {
+            if (seg.tags.empty() ||
+                kps::keel::ast::AstAudioTagger::is_pure_speech_only(seg.tags, 0.50f, 0.25f)) {
+              continue;
+            }
+            for (const auto& t : seg.tags) {
+              AcousticEventFact ef{};
+              ef.t_start_s = std::max(0.0f, seg.start_sec);
+              ef.t_end_s = std::max(ef.t_start_s, seg.end_sec);
+              ef.label = kps::keel::biweave_vision::sanitize_biweave_untrusted_text(t.label);
+              ef.prob = t.prob;
+              ef.is_hazard_class = is_hazard_audioset_label(ef.label);
+              if (ef.is_hazard_class && ef.prob > max_ast_hazard_prob) {
+                max_ast_hazard_prob = ef.prob;
+              }
+              if (!ef.label.empty()) out.ast_events.push_back(std::move(ef));
+            }
           }
-          if (!ef.label.empty()) out.ast_events.push_back(std::move(ef));
+        }
+        for (const auto& t : opt_ast->overall.tags) {
+          const std::string clean_lbl =
+              kps::keel::biweave_vision::sanitize_biweave_untrusted_text(t.label);
+          if (is_hazard_audioset_label(clean_lbl) && t.prob > max_ast_hazard_prob) {
+            max_ast_hazard_prob = t.prob;
+          }
+        }
+        if (out.ast_events.empty()) {
+          for (const auto& t : opt_ast->overall.tags) {
+            AcousticEventFact ef{};
+            ef.t_start_s = 0.0f;
+            ef.t_end_s = static_cast<float>(out.duration_s);
+            ef.label = kps::keel::biweave_vision::sanitize_biweave_untrusted_text(t.label);
+            ef.prob = t.prob;
+            ef.is_hazard_class = is_hazard_audioset_label(ef.label);
+            if (!ef.label.empty()) out.ast_events.push_back(std::move(ef));
+          }
         }
       }
     }
@@ -3303,7 +4019,18 @@ struct AcousticProsodyDeterminist {
         static_cast<double>(f.vad.snr_db));
     std::string out(buf);
 
-    if (f.vad.has_speech) {
+    bool ast_says_nonspeech = false;
+    if (!f.pure_speech_only && !f.ast_events.empty()) {
+      ast_says_nonspeech = true;
+      for (const auto& ev : f.ast_events) {
+        if (kps::keel::ast::AstAudioTagger::is_speech_core_label(ev.label) && ev.prob >= 0.25f) {
+          ast_says_nonspeech = false;
+          break;
+        }
+      }
+    }
+
+    if (f.vad.has_speech && !ast_says_nonspeech) {
       std::snprintf(
           buf, sizeof(buf), " speech=%.2fs-%.2fs",
           static_cast<double>(f.vad.speech_start_ms) / 1000.0,
@@ -3357,6 +4084,8 @@ struct AcousticProsodyDeterminist {
         out += f.ast_events[i].label + " (" + buf + ")";
       }
       out.push_back('"');
+    } else if (f.near_silent || f.routing.action == AudioRouteAction::SkipSilence) {
+      out += " events=\"silence / no audible sound\"";
     }
     out.push_back(']');
     return out;
@@ -3425,11 +4154,178 @@ struct AcousticProsodyDeterminist {
 };
 
 // ---------------------------------------------------------------------------
+// Determinist 4a: VideoKeyframeMotionDeterminist (Scene Cuts, 3x3 Motion Zones & FG Color)
+// ---------------------------------------------------------------------------
+struct VideoKeyframeMotionDeterminist {
+  [[nodiscard]] static constexpr MotionLevel classify_motion(float l1) noexcept {
+    if (l1 >= 0.150f) return MotionLevel::High;
+    if (l1 >= 0.055f) return MotionLevel::Moderate;
+    if (l1 >= 0.015f) return MotionLevel::Low;
+    return MotionLevel::Static;
+  }
+
+  [[nodiscard]] static VideoSceneGraphFacts analyze_clip(
+      const kps::keel::biweave_vision::PreprocessedBiweaveClip& clip) {
+    VideoSceneGraphFacts sg{};
+    if (clip.grid_t <= 0 || clip.grid_h <= 0 || clip.grid_w <= 0) return sg;
+    const int32_t T = clip.grid_t;
+    const int32_t GH = clip.grid_h;
+    const int32_t GW = clip.grid_w;
+    const int32_t ms = (clip.merged_h > 0 && GH / clip.merged_h > 0) ? (GH / clip.merged_h) : 2;
+    const int32_t MH = clip.merged_h > 0 ? clip.merged_h : (GH / ms);
+    const int32_t MW = clip.merged_w > 0 ? clip.merged_w : (GW / ms);
+    const size_t patches_per_pair = static_cast<size_t>(GH) * static_cast<size_t>(GW);
+    const bool has_3d =
+        (clip.patches_3d_f32.size() >= static_cast<size_t>(T) * patches_per_pair * 1536u);
+    const bool has_2d =
+        (!has_3d && clip.patches_2d_f32.size() >= static_cast<size_t>(T) * patches_per_pair * 768u);
+    if (!has_3d && !has_2d) return sg;
+
+    sg.pairs.reserve(static_cast<size_t>(T));
+    std::vector<float> prev_t1_luma(patches_per_pair, 0.0f);
+    float total_motion = 0.0f;
+    float peak_motion = -1.0f;
+
+    static constexpr std::array<size_t, 16> kSampleIdx = {
+        18u, 22u, 26u, 30u, 82u, 86u, 90u, 94u,
+        146u, 150u, 154u, 158u, 210u, 214u, 218u, 222u};
+
+    for (int32_t t = 0; t < T; ++t) {
+      VideoPairVisualFacts pf{};
+      pf.pair_1based = static_cast<uint32_t>(t + 1);
+      double sum_intra = 0.0;
+      double sum_inter = 0.0;
+      std::array<double, 9> zone_energy{};
+      std::array<uint32_t, 9> zone_counts{};
+      std::array<uint32_t, 12> fg_hist{};
+      std::array<uint32_t, 12> all_hist{};
+
+      size_t local_patch_idx = 0u;
+      for (int32_t bh = 0; bh < MH; ++bh) {
+        for (int32_t bw = 0; bw < MW; ++bw) {
+          for (int32_t mh = 0; mh < ms; ++mh) {
+            const int32_t gy = bh * ms + mh;
+            for (int32_t mw = 0; mw < ms; ++mw) {
+              const int32_t gx = bw * ms + mw;
+              const size_t spatial_idx =
+                  static_cast<size_t>(gy) * static_cast<size_t>(GW) + static_cast<size_t>(gx);
+              const size_t global_patch =
+                  static_cast<size_t>(t) * patches_per_pair + local_patch_idx++;
+
+              float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f;
+              float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+              if (has_3d) {
+                const float* p = clip.patches_3d_f32.data() + global_patch * 1536u;
+                for (size_t si : kSampleIdx) {
+                  r0 += std::clamp(0.5f * p[0u * 512u + si] + 0.5f, 0.0f, 1.0f);
+                  r1 += std::clamp(0.5f * p[0u * 512u + 256u + si] + 0.5f, 0.0f, 1.0f);
+                  g0 += std::clamp(0.5f * p[1u * 512u + si] + 0.5f, 0.0f, 1.0f);
+                  g1 += std::clamp(0.5f * p[1u * 512u + 256u + si] + 0.5f, 0.0f, 1.0f);
+                  b0 += std::clamp(0.5f * p[2u * 512u + si] + 0.5f, 0.0f, 1.0f);
+                  b1 += std::clamp(0.5f * p[2u * 512u + 256u + si] + 0.5f, 0.0f, 1.0f);
+                }
+              } else {
+                const float* p = clip.patches_2d_f32.data() + global_patch * 768u;
+                for (size_t si : kSampleIdx) {
+                  const float rv = std::clamp(0.5f * p[0u * 256u + si] + 0.5f, 0.0f, 1.0f);
+                  const float gv = std::clamp(0.5f * p[1u * 256u + si] + 0.5f, 0.0f, 1.0f);
+                  const float bv = std::clamp(0.5f * p[2u * 256u + si] + 0.5f, 0.0f, 1.0f);
+                  r0 += rv; r1 += rv;
+                  g0 += gv; g1 += gv;
+                  b0 += bv; b1 += bv;
+                }
+              }
+              constexpr float kInv16 = 1.0f / 16.0f;
+              r0 *= kInv16; g0 *= kInv16; b0 *= kInv16;
+              r1 *= kInv16; g1 *= kInv16; b1 *= kInv16;
+
+              const float l0 = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0;
+              const float l1 = 0.2126f * r1 + 0.7152f * g1 + 0.0722f * b1;
+              const float d_intra = std::fabs(l1 - l0);
+              const float d_inter = (t > 0) ? std::fabs(l0 - prev_t1_luma[spatial_idx]) : 0.0f;
+              prev_t1_luma[spatial_idx] = l1;
+
+              sum_intra += static_cast<double>(d_intra);
+              sum_inter += static_cast<double>(d_inter);
+
+              const float cx = (static_cast<float>(gx) + 0.5f) / static_cast<float>(GW);
+              const float cy = (static_cast<float>(gy) + 0.5f) / static_cast<float>(GH);
+              const size_t zi = static_cast<size_t>(detail::zone_from_norm_xy(cx, cy));
+              const float patch_e = std::max(d_intra, d_inter);
+              zone_energy[zi] += static_cast<double>(patch_e);
+              ++zone_counts[zi];
+
+              const std::array<uint8_t, 3> rgb_u8 = {
+                  detail::f32_to_u8(r1), detail::f32_to_u8(g1), detail::f32_to_u8(b1)};
+              const NamedColor nc = detail::classify_rgb_fast(rgb_u8);
+              ++all_hist[static_cast<size_t>(nc)];
+              if (patch_e >= 0.025f) {
+                ++fg_hist[static_cast<size_t>(nc)];
+              }
+            }
+          }
+        }
+      }
+
+      const double inv_n = 1.0 / static_cast<double>(std::max<size_t>(1u, patches_per_pair));
+      pf.intra_pair_l1 = static_cast<float>(sum_intra * inv_n);
+      pf.inter_pair_l1 = (t > 0) ? static_cast<float>(sum_inter * inv_n) : 0.0f;
+      const float eff_m = std::max(pf.intra_pair_l1, pf.inter_pair_l1);
+      pf.is_scene_cut = (t > 0 && pf.inter_pair_l1 >= 0.22f) || (pf.intra_pair_l1 >= 0.28f);
+      if (pf.is_scene_cut) ++sg.scene_cut_count;
+      pf.motion_level = classify_motion(eff_m);
+
+      size_t best_z = 4u;
+      double best_ze = -1.0;
+      for (size_t z = 0u; z < 9u; ++z) {
+        const double avg_ze =
+            (zone_counts[z] > 0u) ? (zone_energy[z] / static_cast<double>(zone_counts[z])) : 0.0;
+        if (avg_ze > best_ze) {
+          best_ze = avg_ze;
+          best_z = z;
+        }
+      }
+      pf.dominant_motion_zone = static_cast<SpatialZone>(best_z);
+
+      uint32_t moving_total = 0u;
+      for (uint32_t c : fg_hist) moving_total += c;
+      const auto& hist_ref = (moving_total >= 2u) ? fg_hist : all_hist;
+      size_t best_c = 0u;
+      for (size_t ci = 1u; ci < 12u; ++ci) {
+        if (hist_ref[ci] > hist_ref[best_c]) best_c = ci;
+      }
+      pf.primary_fg_color = static_cast<NamedColor>(best_c);
+
+      total_motion += eff_m;
+      if (eff_m > peak_motion) {
+        peak_motion = eff_m;
+        sg.peak_motion_pair_1based = pf.pair_1based;
+      }
+      sg.pairs.push_back(pf);
+    }
+
+    sg.mean_motion_l1 = total_motion / static_cast<float>(std::max<int32_t>(1, T));
+    sg.overall_motion = classify_motion(std::max(sg.mean_motion_l1, peak_motion * 0.65f));
+    return sg;
+  }
+
+  [[nodiscard]] static VideoSceneGraphFacts analyze_frames(
+      std::span<const kps::keel::gemma4::ImageBuffer> frames) {
+    if (frames.empty()) return {};
+    const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
+    const int64_t max_px = 64ll * static_cast<int64_t>(vcfg.spatial_unit_px()) *
+                           static_cast<int64_t>(vcfg.spatial_unit_px());
+    const auto clip = kps::keel::biweave_vision::preprocess_biweave_video_frames(frames, vcfg, max_px);
+    return analyze_clip(clip);
+  }
+};
+
+// ---------------------------------------------------------------------------
 // Determinist 4: TemporalAvSyncDeterminist
 // ---------------------------------------------------------------------------
 struct TemporalAvSyncDeterminist {
   [[nodiscard]] static AvSyncFacts analyze_video(
-      const kps::keel::biweave_vision::BiweaveIngestedVideo& vid) noexcept {
+      const kps::keel::biweave_vision::BiweaveIngestedVideo& vid) {
     AvSyncFacts out{};
     out.num_video_frame_pairs = static_cast<uint32_t>(vid.pairs.size());
     for (const auto& pr : vid.pairs) {
@@ -3445,6 +4341,7 @@ struct TemporalAvSyncDeterminist {
           1000.0;
     }
     out.av_duration_drift_s = std::fabs(out.video_span_s - out.audio_span_s);
+    out.scene_graph = VideoKeyframeMotionDeterminist::analyze_clip(vid.clip);
     return out;
   }
 
@@ -3462,6 +4359,36 @@ struct TemporalAvSyncDeterminist {
                   std::max<uint32_t>(1u, pair_1based),
                   std::max<uint32_t>(std::max<uint32_t>(1u, pair_1based), total_pairs),
                   s0, s1, merged_h, merged_w);
+    return std::string(buf);
+  }
+
+  [[nodiscard]] static std::string format_grounded_video_pair_header(
+      uint32_t pair_1based,
+      uint32_t total_pairs,
+      int64_t start_ms,
+      int64_t end_ms,
+      int32_t merged_h,
+      int32_t merged_w,
+      const VideoPairVisualFacts* pf) {
+    if (pf == nullptr) {
+      return format_video_pair_header(pair_1based, total_pairs, start_ms, end_ms, merged_h, merged_w);
+    }
+    const double s0 = std::max(0.0, static_cast<double>(start_ms) / 1000.0);
+    const double s1 = std::max(s0, static_cast<double>(end_ms) / 1000.0);
+    const auto ml = motion_level_str(pf->motion_level);
+    const auto zn = spatial_zone_str(pf->dominant_motion_zone);
+    const auto fg = named_color_str(pf->primary_fg_color);
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "[video_pair=%u/%u t=%04.1fs-%04.1fs grid=%dx%d motion=%.*s zone=%.*s fg=%.*s%s]",
+        std::max<uint32_t>(1u, pair_1based),
+        std::max<uint32_t>(std::max<uint32_t>(1u, pair_1based), total_pairs),
+        s0, s1, merged_h, merged_w,
+        static_cast<int>(ml.size()), ml.data(),
+        static_cast<int>(zn.size()), zn.data(),
+        static_cast<int>(fg.size()), fg.data(),
+        pf->is_scene_cut ? " cut=1" : "");
     return std::string(buf);
   }
 };
@@ -3512,6 +4439,136 @@ struct BiweaveBudgetDeterminist {
     out.text_tokens_after_trunc = std::min(out.text_tokens_before_trunc, text_budget);
     out.state_text_truncated = (out.text_tokens_after_trunc < out.text_tokens_before_trunc);
     return out;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Determinist 6: MultimodalDecisionGraphDeterminist (Cross-Modal Fusion & Routing)
+// ---------------------------------------------------------------------------
+struct MultimodalDecisionGraphDeterminist {
+  [[nodiscard]] static MultimodalDecisionGraph evaluate(const MediaFacts& mf) {
+    MultimodalDecisionGraph g{};
+    uint32_t max_rec_vis = 0u;
+    bool all_simple_primitives = (!mf.images.empty() && mf.pdf_pages.empty() && !mf.av_sync.has_value());
+    float max_urgency = 0.0f;
+
+    for (const auto& img : mf.images) {
+      max_rec_vis = std::max(max_rec_vis, img.text_budget.recommended_vision_max_tokens);
+      if (img.chart.kind != ChartKind::None) ++g.chart_or_diagram_count;
+      if (img.geometry.layout_class == ShapeLayoutClass::TextDocument ||
+          img.spatial.has_table_grid ||
+          img.text_budget.est_text_line_count >= 6u) {
+        ++g.dense_ocr_count;
+      }
+      if (!is_geometric_primitive(img.geometry.layout_class) || img.chart.kind != ChartKind::None) {
+        all_simple_primitives = false;
+      }
+      if (img.color.primary_fg.name == NamedColor::Red && img.color.primary_fg.fg_share >= 0.25f) {
+        max_urgency = std::max(max_urgency, 0.20f);
+      }
+    }
+
+    for (const auto& pg : mf.pdf_pages) {
+      max_rec_vis = std::max(max_rec_vis, static_cast<uint32_t>(pg.recommended_vision_max_tokens));
+      if (pg.page_visual.chart.kind != ChartKind::None) ++g.chart_or_diagram_count;
+      if (pg.is_scanned_image_page || pg.page_visual.spatial.has_table_grid ||
+          pg.pdftotext_char_count >= 120) {
+        ++g.dense_ocr_count;
+      }
+    }
+
+    for (const auto& aud : mf.audio_streams) {
+      if (aud.routing.action == AudioRouteAction::SkipSilence) {
+        ++g.trimmable_silent_audio_streams;
+      }
+      max_urgency = std::max(max_urgency, aud.prosody.urgency_hint);
+      if (aud.routing.action == AudioRouteAction::PriorityHazard) {
+        g.hazard_detected = true;
+        if (g.top_hazard_source.empty()) {
+          g.top_hazard_source = aud.routing.narrowband_alarm_tone_detected
+                                    ? "narrowband_alarm"
+                                    : "acoustic_hazard";
+        }
+      }
+      for (const auto& ev : aud.ast_events) {
+        if (ev.is_hazard_class && ev.prob >= 0.50f) {
+          g.hazard_detected = true;
+          max_urgency = std::max(max_urgency, ev.prob);
+          g.top_hazard_source = ev.label;
+        }
+      }
+    }
+
+    if (mf.av_sync.has_value()) {
+      g.scene_cut_count = mf.av_sync->scene_graph.scene_cut_count;
+      if (mf.av_sync->scene_graph.overall_motion == MotionLevel::High && g.hazard_detected) {
+        max_urgency = std::min(1.0f, max_urgency + 0.12f);
+      }
+    }
+
+    g.cross_modal_urgency = std::clamp(max_urgency, 0.0f, 1.0f);
+    g.recommended_vision_max_tokens =
+        (max_rec_vis > 0u) ? max_rec_vis : (all_simple_primitives ? 64u : kBiweaveTierTriage);
+
+    if (g.hazard_detected) {
+      g.priority = MultimodalRoutePriority::HazardImmediate;
+      g.recommended_adaptive_loops = 2u;
+    } else if (g.chart_or_diagram_count > 0u || g.dense_ocr_count > 0u) {
+      g.priority = MultimodalRoutePriority::HighDetailOcrChart;
+      g.recommended_adaptive_loops = (g.chart_or_diagram_count > 0u && g.dense_ocr_count > 0u) ? 4u : 3u;
+    } else if (!mf.audio_streams.empty() &&
+               g.trimmable_silent_audio_streams == mf.audio_streams.size() &&
+               mf.images.empty() && mf.pdf_pages.empty()) {
+      g.priority = MultimodalRoutePriority::SilentAudioTrimmed;
+      g.recommended_adaptive_loops = 1u;
+    } else if (all_simple_primitives && mf.audio_streams.empty()) {
+      g.priority = MultimodalRoutePriority::FastLowTier;
+      g.recommended_adaptive_loops = 1u;
+    } else {
+      g.priority = MultimodalRoutePriority::Standard;
+      g.recommended_adaptive_loops = (g.scene_cut_count >= 2u) ? 3u : 2u;
+    }
+    return g;
+  }
+
+  [[nodiscard]] static std::string format_grounded_header(const MultimodalDecisionGraph& g) {
+    const auto pr = multimodal_route_priority_str(g.priority);
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "[mm_graph priority=%.*s vis_tier=%u loops=%u charts=%u ocr=%u silent_skip=%u cuts=%u urgency=%.2f%s]",
+        static_cast<int>(pr.size()), pr.data(),
+        g.recommended_vision_max_tokens,
+        g.recommended_adaptive_loops,
+        g.chart_or_diagram_count,
+        g.dense_ocr_count,
+        g.trimmable_silent_audio_streams,
+        g.scene_cut_count,
+        static_cast<double>(g.cross_modal_urgency),
+        g.hazard_detected ? " hazard=1" : "");
+    return std::string(buf);
+  }
+
+  [[nodiscard]] static std::string format_summary_json(const MultimodalDecisionGraph& g) {
+    const auto pr = multimodal_route_priority_str(g.priority);
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"priority\":\"%.*s\",\"hazard_detected\":%s,\"cross_modal_urgency\":%.3f,"
+        "\"recommended_vision_max_tokens\":%u,\"recommended_adaptive_loops\":%u,"
+        "\"chart_or_diagram_count\":%u,\"dense_ocr_count\":%u,"
+        "\"trimmable_silent_audio_streams\":%u,\"scene_cut_count\":%u,\"top_hazard_source\":\"%s\"}",
+        static_cast<int>(pr.size()), pr.data(),
+        g.hazard_detected ? "true" : "false",
+        static_cast<double>(g.cross_modal_urgency),
+        g.recommended_vision_max_tokens,
+        g.recommended_adaptive_loops,
+        g.chart_or_diagram_count,
+        g.dense_ocr_count,
+        g.trimmable_silent_audio_streams,
+        g.scene_cut_count,
+        detail::escape_json_str(g.top_hazard_source).c_str());
+    return std::string(buf);
   }
 };
 

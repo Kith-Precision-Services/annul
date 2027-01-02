@@ -13,6 +13,10 @@
 #include "kps/keel/dory2_arch.hpp"
 #include "kps/keel/dory2_biweave_adapter.hpp"
 #include "kps/keel/dory2_cuda_engine.hpp"
+#include "kps/keel/dory2_stock_sequence.hpp"
+#if defined(ANNUL_HAS_CATALYST_METAL)
+#include "kps/keel/dory2_metal_engine.hpp"
+#endif
 #include "kps/serve/dory2_biweave_http.hpp"
 #include "kps/serve/dory2_prefix_cache.hpp"
 
@@ -184,6 +188,26 @@ void test_dory2_zero_diff_invariance_and_bounds() {
   std::string err;
   assert(cuda_eng.set_pending_multimodal_scatter({}, {}, {}, {}, err));
   cuda_eng.clear_pending_multimodal_scatter();
+
+#if defined(ANNUL_HAS_CATALYST_METAL)
+  // Verify Dory2MetalEngine compiles & satisfies identical Biweave zero-diff scatter contract.
+  d2::Dory2MetalEngine metal_eng;
+  assert(!metal_eng.has_vision() && !metal_eng.has_biweave_vision());
+  assert(!metal_eng.has_audio() && !metal_eng.has_biweave_audio());
+  assert(!metal_eng.has_ast_tagger());
+  assert(metal_eng.vision_host_weights_bytes() == 0u && metal_eng.audio_host_weights_bytes() == 0u);
+  assert(metal_eng.set_pending_multimodal_scatter({}, {}, {}, {}, err));
+  {
+    const std::vector<float> vis_row(static_cast<size_t>(cfg.hidden_size), 0.25f);
+    const std::vector<float> aud_row(static_cast<size_t>(cfg.hidden_size), -0.25f);
+    const std::array<int32_t, 1> v_idx = {2};
+    const std::array<int32_t, 1> a_idx = {5};
+    const std::array<int32_t, 1> a_overlap = {2};
+    assert(metal_eng.set_pending_multimodal_scatter(vis_row, v_idx, aud_row, a_idx, err));
+    assert(!metal_eng.set_pending_multimodal_scatter(vis_row, v_idx, aud_row, a_overlap, err));
+    metal_eng.clear_pending_multimodal_scatter();
+  }
+#endif
 
   // Exact n_mm == 0 bit-for-bit invariance across multi-chunk prefill.
   d2::Dory2BiweaveMultimodal mm;
@@ -788,12 +812,264 @@ void test_dory2_http_multimodal_parsing_and_prefix_cache() {
             << "sanitization, piecewise scatter tokenization & prefix-cache non-aliasing\n";
 }
 
+void test_dory2_cpu_and_metal_biweave_q8_gguf_load() {
+  // Verify Dory2CpuEngine exposes the exact Biweave multimodal interface used by Dory2MmServer.
+  d2::Dory2CpuEngine cpu_eng;
+  assert(!cpu_eng.has_vision() && !cpu_eng.has_audio() && !cpu_eng.has_ast_tagger());
+  assert(cpu_eng.vision_host_weights_bytes() == 0u && cpu_eng.audio_host_weights_bytes() == 0u);
+
+  const std::filesystem::path vis_gguf =
+      "/tmp/kps-public-staging-v4-biweave/Biweave-Lean/nbKPS__Biweave-Lean-v0.2-GGUF/biweave_qwen4_vision_trunk_q8_0.gguf";
+  const std::filesystem::path aud_gguf =
+      "/tmp/kps-public-staging-v4-biweave/Biweave-Lean/nbKPS__Biweave-Lean-v0.2-GGUF/biweave_qwen3_audio_trunk_q8_0.gguf";
+  const std::filesystem::path ast_gguf = "/tmp/sit13_smoke/ast_q8_0.gguf";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(vis_gguf, ec) ||
+      !std::filesystem::is_regular_file(aud_gguf, ec) ||
+      !std::filesystem::is_regular_file(ast_gguf, ec)) {
+    std::cout << "[SKIP] Local Biweave Q8_0 GGUF trunks not found; CPU/Metal Q8_0 load contract verified statically\n";
+    return;
+  }
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "annul_dory2_q8_gguf_test";
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto vis_proj = tmp_dir / "vis_proj.safetensors";
+  const auto aud_proj = tmp_dir / "aud_proj.safetensors";
+  const float gamma_ok = 0.020f;
+  write_bf16_projector_safetensors(vis_proj, "vision_proj", 4608, 3072, &gamma_ok);
+  write_bf16_projector_safetensors(aud_proj, "audio_proj", 1024, 3072, &gamma_ok);
+
+  std::string err;
+  assert(cpu_eng.load_biweave_vision_model(vis_gguf, vis_proj, 1024, err));
+  assert(cpu_eng.load_biweave_audio_model(aud_gguf, aud_proj, err));
+  assert(cpu_eng.load_ast_audio_tagger(ast_gguf, err));
+  assert(cpu_eng.has_vision() && cpu_eng.has_audio() && cpu_eng.has_ast_tagger());
+  assert(cpu_eng.vision_host_weights_bytes() > 400000000u);
+  assert(cpu_eng.audio_host_weights_bytes() > 300000000u);
+
+#if defined(ANNUL_HAS_CATALYST_METAL)
+  d2::Dory2MetalEngine metal_eng;
+  assert(metal_eng.load_biweave_vision_model(vis_gguf, vis_proj, 1024, err));
+  assert(metal_eng.load_biweave_audio_model(aud_gguf, aud_proj, err));
+  assert(metal_eng.load_ast_audio_tagger(ast_gguf, err));
+  assert(metal_eng.has_vision() && metal_eng.has_audio() && metal_eng.has_ast_tagger());
+#endif
+
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::cout << "[PASS] Dory2CpuEngine + Dory2MetalEngine Q8_0 GGUF Biweave Lean (ViT + AuT + AST) load verified\n";
+}
+
+std::vector<uint8_t> make_png_from_rgb_buffer(uint32_t w, uint32_t h, std::span<const uint8_t> rgb) {
+  assert(rgb.size() == static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+  std::vector<uint8_t> raw;
+  raw.reserve(static_cast<size_t>(h) * (1u + static_cast<size_t>(w) * 3u));
+  for (uint32_t y = 0; y < h; ++y) {
+    raw.push_back(0u);
+    const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+    raw.insert(raw.end(), rgb.begin() + static_cast<std::ptrdiff_t>(ro),
+               rgb.begin() + static_cast<std::ptrdiff_t>(ro + static_cast<size_t>(w) * 3u));
+  }
+  std::vector<uint8_t> zstream = {0x78u, 0x01u};
+  size_t off = 0u;
+  while (off < raw.size()) {
+    const size_t chunk = std::min<size_t>(65535u, raw.size() - off);
+    zstream.push_back((off + chunk == raw.size()) ? 0x01u : 0x00u);
+    const uint16_t len = static_cast<uint16_t>(chunk);
+    push_le16(zstream, len);
+    push_le16(zstream, static_cast<uint16_t>(~len));
+    zstream.insert(zstream.end(), raw.begin() + static_cast<std::ptrdiff_t>(off),
+                   raw.begin() + static_cast<std::ptrdiff_t>(off + chunk));
+    off += chunk;
+  }
+  push_be32(zstream, adler32_sum(raw));
+  auto append_chunk = [](std::vector<uint8_t>& dst, const char type[4], std::span<const uint8_t> body) {
+    push_be32(dst, static_cast<uint32_t>(body.size()));
+    const size_t type_off = dst.size();
+    dst.insert(dst.end(), type, type + 4);
+    dst.insert(dst.end(), body.begin(), body.end());
+    push_be32(dst, crc32_ieee(std::span<const uint8_t>(dst.data() + type_off, 4u + body.size())));
+  };
+  std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+  std::vector<uint8_t> ihdr;
+  push_be32(ihdr, w);
+  push_be32(ihdr, h);
+  ihdr.insert(ihdr.end(), {8u, 2u, 0u, 0u, 0u});
+  append_chunk(png, "IHDR", ihdr);
+  append_chunk(png, "IDAT", zstream);
+  append_chunk(png, "IEND", {});
+  return png;
+}
+
+std::vector<uint8_t> make_silent_wav_16khz_mono(size_t num_samples) {
+  const uint32_t data_bytes = static_cast<uint32_t>(num_samples * 2u);
+  std::vector<uint8_t> wav;
+  wav.reserve(44u + data_bytes);
+  wav.insert(wav.end(), {'R', 'I', 'F', 'F'});
+  push_le32(wav, 36u + data_bytes);
+  wav.insert(wav.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+  push_le32(wav, 16u);
+  push_le16(wav, 1u);
+  push_le16(wav, 1u);
+  push_le32(wav, 16000u);
+  push_le32(wav, 32000u);
+  push_le16(wav, 2u);
+  push_le16(wav, 16u);
+  wav.insert(wav.end(), {'d', 'a', 't', 'a'});
+  push_le32(wav, data_bytes);
+  wav.resize(44u + data_bytes, 0u);
+  return wav;
+}
+
+void test_dory2_http_pass3_multi_image_auto_tier_skip_silence_and_deferred_gpu() {
+  namespace sd2 = kps::serve::dory2;
+  namespace tt = kps::serve::tetractys;
+
+  // 1. Multi-image [img=1/3]..[img=3/3] denominator + auto_vision_tier escalation on BarChart!
+  const uint32_t cw = 512u, ch = 384u;
+  std::vector<uint8_t> solid_sq(cw * ch * 3u, 250u);
+  for (uint32_t y = 80u; y < 304u; ++y) {
+    for (uint32_t x = 144u; x < 368u; ++x) {
+      const size_t o = (static_cast<size_t>(y) * cw + x) * 3u;
+      solid_sq[o + 0u] = 220u;
+      solid_sq[o + 1u] = 32u;
+      solid_sq[o + 2u] = 32u;
+    }
+  }
+  std::vector<uint8_t> chart_rgb(cw * ch * 3u, 252u);
+  auto paint_u8 = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                      uint8_t r, uint8_t g, uint8_t b) {
+    for (uint32_t y = y0; y < y1 && y < ch; ++y) {
+      for (uint32_t x = x0; x < x1 && x < cw; ++x) {
+        const size_t o = (static_cast<size_t>(y) * cw + x) * 3u;
+        chart_rgb[o + 0u] = r;
+        chart_rgb[o + 1u] = g;
+        chart_rgb[o + 2u] = b;
+      }
+    }
+  };
+  paint_u8(64u, 44u, 68u, 330u, 20u, 20u, 26u);
+  paint_u8(64u, 326u, 470u, 330u, 20u, 20u, 26u);
+  paint_u8(105u, 150u, 150u, 326u, 220u, 36u, 36u);
+  paint_u8(195u, 100u, 240u, 326u, 36u, 90u, 225u);
+  paint_u8(285u, 190u, 330u, 326u, 34u, 175u, 65u);
+  paint_u8(375u, 80u, 420u, 326u, 238u, 130u, 24u);
+
+  const std::string sq_b64 = encode_base64(make_png_from_rgb_buffer(cw, ch, solid_sq));
+  const std::string ch_b64 = encode_base64(make_png_from_rgb_buffer(cw, ch, chart_rgb));
+  const std::string small_b64 = encode_base64(make_png_rgb(64, 64));
+
+  const std::string three_img_msgs =
+      R"([{"role":"user","content":[)"
+      R"({"type":"text","text":"Compare these three panels:"},)"
+      R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + sq_b64 + R"("}},)"
+      R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + ch_b64 + R"("}},)"
+      R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" + small_b64 + R"("}})"
+      R"(]}])";
+
+  {
+    sd2::Dory2MultimodalParseOptions opts{};
+    opts.allow_vision = true;
+    opts.allow_audio = true;
+    opts.vision_max_tokens = 512;  // hard ceiling; auto_vision_tier keeps solid square <= 144 while escalating bar chart to 192!
+    opts.auto_vision_tier = true;
+    opts.emit_grounded_visual_facts = true;
+
+    std::string prompt, err;
+    sd2::Dory2MultimodalRequest mm;
+    assert(sd2::parse_dory2_chat_messages_json(three_img_msgs, false, opts, prompt, mm, err));
+    assert(mm.vision_clips.size() == 3u);
+    assert(mm.media_facts.images.size() == 3u);
+
+    // Panel 1 (solid red square): stays at triage cap (<= 144 tokens).
+    assert(mm.vision_clips[0].num_merged_tokens <= 144);
+    // Panel 2 (bar chart): auto-escalates past 144 tokens to capture 512x384 chart bars & axes!
+    assert(mm.media_facts.images[1].chart.kind == tt::ChartKind::BarChart);
+    assert(mm.vision_clips[1].num_merged_tokens == 192);  // 512/32 * 384/32 = 16 * 12 = 192 > 144!
+    // Grid dims & text_budget.grid_at_default_cap stay 100% synced!
+    for (size_t i = 0u; i < 3u; ++i) {
+      const auto& vf = mm.media_facts.images[i];
+      const auto& vc = mm.vision_clips[i];
+      assert(vf.index_1based == static_cast<uint32_t>(i + 1u));
+      assert(vf.total_items == 3u);
+      assert(vf.merged_h * vf.merged_w == vc.num_merged_tokens);
+      assert(static_cast<int32_t>(vf.text_budget.grid_at_default_cap.num_merged_tokens) ==
+             vc.num_merged_tokens);
+    }
+
+    // Verify exact [img=1/3], [img=2/3], [img=3/3] headers in TemplateText segments.
+    bool saw_1_3 = false, saw_2_3 = false, saw_3_3 = false;
+    for (const auto& seg : mm.segments) {
+      if (seg.kind != sd2::Dory2PromptSegmentKind::TemplateText) continue;
+      if (seg.text.find("[img=1/3 ") != std::string::npos) saw_1_3 = true;
+      if (seg.text.find("[img=2/3 ") != std::string::npos &&
+          seg.text.find("chart=bar_chart") != std::string::npos) saw_2_3 = true;
+      if (seg.text.find("[img=3/3 ") != std::string::npos) saw_3_3 = true;
+    }
+    assert(saw_1_3 && saw_2_3 && saw_3_3);
+    assert(mm.media_facts.decision_graph.priority == tt::MultimodalRoutePriority::HighDetailOcrChart);
+    assert(mm.media_facts.decision_graph.chart_or_diagram_count == 1u);
+  }
+
+  // 2. skip_silent_audio = true drops dead-silent AuT scatter tokens while keeping explicit silence header!
+  {
+    const std::string sil_b64 = encode_base64(make_silent_wav_16khz_mono(16000u));
+    const std::string sil_msgs =
+        R"([{"role":"user","content":[)"
+        R"({"type":"text","text":"Did anyone speak?"},)"
+        R"({"type":"input_audio","input_audio":{"data":")" + sil_b64 + R"(","format":"wav"}})"
+        R"(]}])";
+    sd2::Dory2MultimodalParseOptions sopts{};
+    sopts.allow_vision = false;
+    sopts.allow_audio = true;
+    sopts.skip_silent_audio = true;
+    std::string prompt, err;
+    sd2::Dory2MultimodalRequest mm;
+    assert(sd2::parse_dory2_chat_messages_json(sil_msgs, false, sopts, prompt, mm, err));
+    assert(mm.has_multimodal());
+    assert(!mm.has_audio());  // Zero AuT scatter chunks allocated!
+    assert(mm.audio_chunks.empty());
+    assert(mm.media_facts.audio_streams.size() == 1u);
+    assert(mm.media_facts.decision_graph.priority == tt::MultimodalRoutePriority::SilentAudioTrimmed);
+    bool saw_silence_hdr = false;
+    bool saw_boa = false;
+    for (const auto& seg : mm.segments) {
+      if (seg.text.find("events=\"silence / no audible sound\"]") != std::string::npos) {
+        saw_silence_hdr = true;
+      }
+      if (seg.text.find("<|boa|>") != std::string::npos) saw_boa = true;
+    }
+    assert(saw_silence_hdr);
+    assert(!saw_boa);
+  }
+
+  // 3. Deferred zero-CPU GPU image clip & exact CPU materialization fallback parity!
+  {
+    const auto vcfg = bv::BiweaveQwen4VisionConfig::ForDory2();
+    const auto img = make_rgb_image(96, 72);
+    const int64_t max_px = 256ll * vcfg.spatial_unit_px() * vcfg.spatial_unit_px();
+    const auto eager = bv::preprocess_biweave_image(img, vcfg, max_px);
+    auto deferred = bv::make_deferred_biweave_image_clip(img, vcfg, max_px);
+    assert(deferred.has_deferred_gpu_rgb());
+    assert(deferred.patches_2d_f32.empty());
+    assert(deferred.grid_h == eager.grid_h && deferred.grid_w == eager.grid_w);
+    assert(deferred.num_merged_tokens == eager.num_merged_tokens);
+
+    const auto materialized = bv::materialize_biweave_clip_for_cpu(deferred, vcfg);
+    assert(!materialized.has_deferred_gpu_rgb());
+    assert(materialized.patches_2d_f32 == eager.patches_2d_f32);
+  }
+
+  std::cout << "[PASS] Pass-3 HTTP multi-image [1/3..3/3], --auto-vision-tier, --skip-silent-audio & deferred zero-CPU GPU clip parity\n";
+}
+
 }  // namespace
 
 int main() {
   test_dory2_zero_diff_invariance_and_bounds();
   test_dory2_http_multimodal_parsing_and_prefix_cache();
+  test_dory2_http_pass3_multi_image_auto_tier_skip_silence_and_deferred_gpu();
   test_dory2_real_trunks_vision_plus_audio_scatter();
+  test_dory2_cpu_and_metal_biweave_q8_gguf_load();
   std::cout << "ALL BIWEAVE DORY2 WIRING TESTS PASSED\n";
   return 0;
 }

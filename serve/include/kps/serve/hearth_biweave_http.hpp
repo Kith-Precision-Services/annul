@@ -40,6 +40,7 @@ struct HearthBiweaveParseOptions {
   int32_t vision_max_tokens = 1024;
   bool grounded_vision_facts = false;
   bool grounded_audio_facts = false;
+  const kps::keel::biweave::BiweaveModalityBank* modality_bank = nullptr;
 };
 
 struct HearthBiweaveMediaSpan {
@@ -222,8 +223,20 @@ struct HearthBiweaveTokenizedPrompt {
             if (opts.grounded_audio_facts) {
               const auto sha = kps::keel::gemma4::compute_pcm_f32_content_sha256(
                   ch.mono_f32, kps::keel::gemma4::kAudioSampleRate);
+              kps::keel::ast::AstTagResult ast_res;
+              const kps::keel::ast::AstTagResult* ast_ptr = nullptr;
+              if (opts.modality_bank != nullptr && opts.modality_bank->has_ast_tagger()) {
+                bool pure_speech_only = true;
+                std::string ast_err;
+                if (opts.modality_bank->tag_audio_pcm_cached(
+                        ch.mono_f32, kps::keel::gemma4::kAudioSampleRate, sha,
+                        ast_res, pure_speech_only, ast_err)) {
+                  ast_ptr = &ast_res;
+                }
+              }
               const auto afacts = kps::serve::tetractys::AcousticProsodyDeterminist::analyze(
-                  ch.mono_f32, wav.sample_rate, ch.num_audio_tokens, sha, nullptr);
+                  ch.mono_f32, static_cast<int32_t>(kps::keel::gemma4::kAudioSampleRate),
+                  ch.num_audio_tokens, sha, ast_ptr);
               if (!combined.empty()) combined.push_back('\n');
               combined += kps::serve::tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
                   static_cast<uint32_t>(ci + 1u), total_ch, ch.start_ms, ch.end_ms, afacts);

@@ -16485,6 +16485,39 @@ kernel void k_muse_vis_rmsnorm_f32(
   for (int c = int(tid); c < a.D; c += 256) row[c] *= inv;
 }
 
+struct MuseVisRmsnormGammaF32Args {
+  device float*       x_f32;
+  device const float* gamma_f32;
+  int                 rows;
+  int                 D;
+  float               eps;
+};
+
+// 7b. In-place Learned-Gamma RMSNorm (Biweave vision_proj / audio_proj norm.gamma).
+//     Grid: (rows, 1, 1), Block: (256, 1, 1).
+kernel void k_muse_vis_rmsnorm_gamma_f32(
+    constant MuseVisRmsnormGammaF32Args& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]]) {
+  const int r = int(tgid.x);
+  if (r >= a.rows) return;
+  device float* row = a.x_f32 + ulong(r) * ulong(a.D);
+
+  threadgroup float s_sq[8];
+  float ss = 0.0f;
+  for (int c = int(tid); c < a.D; c += 256) {
+    const float v = row[c];
+    ss = fma(v, v, ss);
+  }
+  const float total = metal_tg_sum256(ss, s_sq, lane, sg);
+  const float inv = rsqrt(total / float(a.D) + a.eps);
+  for (int c = int(tid); c < a.D; c += 256) {
+    row[c] = (row[c] * inv) * a.gamma_f32[c];
+  }
+}
+
 struct MuseScatterRowsF32Args {
   device const float* src_embeds;
   device const int*   dst_rows;

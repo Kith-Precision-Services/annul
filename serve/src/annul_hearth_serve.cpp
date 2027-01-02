@@ -129,6 +129,8 @@ bool parse_i64(std::string_view s, int64_t& out) {
 }
 
 bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
+  bool user_set_grounded_vis = false;
+  bool user_set_grounded_aud = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     auto need_val = [&](std::string_view flag) -> std::string_view {
@@ -357,10 +359,18 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.device_ordinal = static_cast<int32_t>(n);
-    } else if (arg == "--grounded-vision-facts") {
+    } else if (arg == "--grounded-vision-facts" || arg == "--grounded-visual-facts") {
       opts.grounded_vision_facts = true;
+      user_set_grounded_vis = true;
+    } else if (arg == "--no-grounded-vision-facts" || arg == "--no-grounded-visual-facts") {
+      opts.grounded_vision_facts = false;
+      user_set_grounded_vis = true;
     } else if (arg == "--grounded-audio-facts") {
       opts.grounded_audio_facts = true;
+      user_set_grounded_aud = true;
+    } else if (arg == "--no-grounded-audio-facts") {
+      opts.grounded_audio_facts = false;
+      user_set_grounded_aud = true;
     } else if (kps::serve::try_parse_biweave_cli_arg(
                    argc, argv, i, opts.biweave, /*handle_vision_max_tokens=*/true, err)) {
       if (!err.empty()) return false;
@@ -369,7 +379,10 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       return false;
     }
   }
-  return kps::serve::validate_biweave_cli_options(opts.biweave, err);
+  if (!kps::serve::validate_biweave_cli_options(opts.biweave, err)) return false;
+  if (opts.biweave.has_vision_paths() && !user_set_grounded_vis) opts.grounded_vision_facts = true;
+  if (opts.biweave.has_audio_paths() && !user_set_grounded_aud) opts.grounded_audio_facts = true;
+  return true;
 }
 
 }  // namespace
@@ -484,6 +497,7 @@ int main(int argc, char** argv) {
   srv_cfg.biweave = kps::serve::make_biweave_health_status(
       engine->modality_bank(), tts_client.is_configured(), opts.biweave.tts_backend);
   srv_cfg.biweave_tts_client = tts_client.is_configured() ? &tts_client : nullptr;
+  srv_cfg.biweave_modality_bank = &engine->modality_bank();
   srv_cfg.biweave_vision_max_tokens = opts.biweave.vision_max_tokens;
   srv_cfg.grounded_vision_facts = opts.grounded_vision_facts;
   srv_cfg.grounded_audio_facts = opts.grounded_audio_facts;

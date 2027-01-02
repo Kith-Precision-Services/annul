@@ -57,6 +57,9 @@ inline constexpr float kOss120bGammaRmsMax = 4.000f;
 inline constexpr float kMistralNanoEmbedRmsGammaInit = 0.040f;
 inline constexpr float kMistralNanoGammaRmsMin = 0.005f;
 inline constexpr float kMistralNanoGammaRmsMax = 0.250f;
+inline constexpr float kMuseGlimmer15EmbedRmsGammaInit = 1.000f;
+inline constexpr float kMuseGlimmer15GammaRmsMin = 0.250f;
+inline constexpr float kMuseGlimmer15GammaRmsMax = 4.000f;
 
 struct RadialGammaGuard {
   float min_rms = kDory2GammaRmsMin;
@@ -75,6 +78,16 @@ struct RadialGammaGuard {
     return RadialGammaGuard{
         kMistralNanoGammaRmsMin, kMistralNanoGammaRmsMax, kMistralNanoEmbedRmsGammaInit,
         "MistralNano"};
+  }
+  [[nodiscard]] static constexpr RadialGammaGuard ForMuseGlimmer15() noexcept {
+    return RadialGammaGuard{
+        kMuseGlimmer15GammaRmsMin, kMuseGlimmer15GammaRmsMax, kMuseGlimmer15EmbedRmsGammaInit,
+        "MuseGlimmer15"};
+  }
+  // Canonical NemoChonk-Nano-95B-A7B alias: covers both measured token_embd Q8_0 RMS (~0.019)
+  // and native Pixtral vision adapter RMS (~0.066) inside [0.005, 0.250].
+  [[nodiscard]] static constexpr RadialGammaGuard ForNemoChonkNano() noexcept {
+    return ForMistralNano();
   }
 };
 
@@ -418,6 +431,24 @@ class BiweaveModalityBank {
     init_default_slot_descriptors();
   }
 
+  static biweave_gpu::BiweaveGpuOptions default_auto_gpu_opts() noexcept {
+    biweave_gpu::BiweaveGpuOptions o{};
+    o.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+    o.require_gpu = false;
+    return o;
+  }
+
+  void clear_pipelines() noexcept {
+    vis_primary_ = {};
+    vis_specialist_ = {};
+    aud_primary_ = {};
+    ast_tagger_.unload();
+    slot_ref(ModalitySlotId::VisionPrimaryQwen4Vit).loaded = false;
+    slot_ref(ModalitySlotId::VisionSpecialistDocOcr).loaded = false;
+    slot_ref(ModalitySlotId::HearingPrimaryQwen3Aut).loaded = false;
+    slot_ref(ModalitySlotId::HearingSpecialistAstEvents).loaded = false;
+  }
+
   // ---- Primary Vision (vision.primary.qwen4_vit) ----
   [[nodiscard]] bool load_vision_primary(
       const std::filesystem::path& trunk_path,
@@ -425,9 +456,10 @@ class BiweaveModalityBank {
       const biweave_vision::BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
       std::optional<RadialGammaGuard> gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     biweave_vision::BiweaveVisionPipeline candidate;
-    if (!candidate.load(trunk_path, projector_path, cfg, max_image_tokens, err)) {
+    if (!candidate.load(trunk_path, projector_path, cfg, max_image_tokens, err, gpu_opts)) {
       return false;
     }
     float g_rms = 0.0f;
@@ -455,12 +487,13 @@ class BiweaveModalityBank {
       const biweave_vision::BiweaveQwen4VisionConfig& cfg,
       int32_t max_image_tokens,
       bool enforce_dory2_gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     return load_vision_primary(
         trunk_path, projector_path, cfg, max_image_tokens,
         enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
                                   : std::nullopt,
-        err);
+        err, gpu_opts);
   }
 
   // ---- Optional Vision Specialist (vision.specialist.doc_ocr) ----
@@ -514,9 +547,10 @@ class BiweaveModalityBank {
       const std::filesystem::path& projector_path,
       const biweave_audio::BiweaveQwen3AudioConfig& cfg,
       std::optional<RadialGammaGuard> gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     biweave_audio::BiweaveAudioPipeline candidate;
-    if (!candidate.load(trunk_path, projector_path, cfg, err)) {
+    if (!candidate.load(trunk_path, projector_path, cfg, err, gpu_opts)) {
       return false;
     }
     float g_rms = 0.0f;
@@ -543,24 +577,30 @@ class BiweaveModalityBank {
       const std::filesystem::path& projector_path,
       const biweave_audio::BiweaveQwen3AudioConfig& cfg,
       bool enforce_dory2_gamma_guard,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
     return load_hearing_primary(
         trunk_path, projector_path, cfg,
         enforce_dory2_gamma_guard ? std::optional<RadialGammaGuard>(RadialGammaGuard::ForDory2())
                                   : std::nullopt,
-        err);
+        err, gpu_opts);
   }
 
   // ---- Hearing Specialist #2 (hearing.specialist.ast_events) ----
   [[nodiscard]] bool load_ast_audio_tagger(
       const std::filesystem::path& model_dir,
-      std::string& err) {
-    if (!ast_tagger_.load(model_dir.string(), err)) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = default_auto_gpu_opts()) {
+    if (!ast_tagger_.load(model_dir, err, gpu_opts)) {
       return false;
     }
     auto& d = slot_ref(ModalitySlotId::HearingSpecialistAstEvents);
     d.loaded = true;
     d.trunk_path = model_dir.string();
+    if (ast_tagger_.is_ced()) {
+      d.license = "Apache-2.0";
+      d.note = "CED 5.5M 527-class AudioSet (Apache-2.0), 5.0s windows + is_pure_speech_only gate";
+    }
     return true;
   }
 
@@ -584,6 +624,25 @@ class BiweaveModalityBank {
   [[nodiscard]] bool has_vision_specialist() const noexcept { return vis_specialist_.loaded(); }
   [[nodiscard]] bool has_hearing_primary() const noexcept { return aud_primary_.loaded(); }
   [[nodiscard]] bool has_ast_tagger() const noexcept { return ast_tagger_.loaded(); }
+  [[nodiscard]] bool vision_gpu_active() const noexcept { return vis_primary_.gpu_active(); }
+  [[nodiscard]] bool hearing_gpu_active() const noexcept { return aud_primary_.gpu_active(); }
+  [[nodiscard]] bool ast_gpu_active() const noexcept { return ast_tagger_.gpu_active(); }
+  [[nodiscard]] uint64_t vision_graph_hits() const noexcept { return vis_primary_.trunk_graph_hits(); }
+  [[nodiscard]] uint64_t vision_graph_captures() const noexcept { return vis_primary_.trunk_graph_captures(); }
+  [[nodiscard]] uint64_t hearing_graph_hits() const noexcept { return aud_primary_.trunk_graph_hits(); }
+  [[nodiscard]] uint64_t hearing_graph_captures() const noexcept { return aud_primary_.trunk_graph_captures(); }
+  [[nodiscard]] const char* vision_primary_backend_name() const noexcept {
+    return vis_primary_.loaded() ? vis_primary_.active_backend_name() : "none";
+  }
+  [[nodiscard]] const char* hearing_primary_backend_name() const noexcept {
+    return aud_primary_.loaded() ? aud_primary_.active_backend_name() : "none";
+  }
+  [[nodiscard]] std::string audio_event_model_name() const {
+    return ast_tagger_.loaded() ? ast_tagger_.model_name() : std::string{};
+  }
+  [[nodiscard]] std::string audio_event_model_sha256_prefix(size_t n = 16u) const {
+    return ast_tagger_.loaded() ? ast_tagger_.weights_sha256_prefix(n) : std::string{};
+  }
   [[nodiscard]] bool is_slot_loaded(ModalitySlotId id) const noexcept {
     return slots_[static_cast<size_t>(id)].loaded;
   }
@@ -602,7 +661,12 @@ class BiweaveModalityBank {
   [[nodiscard]] const biweave_audio::BiweaveAudioPipeline& hearing_primary() const noexcept {
     return aud_primary_;
   }
-  [[nodiscard]] const ast::AstAudioTagger& ast_tagger() const noexcept { return ast_tagger_; }
+  [[nodiscard]] const ast::AstAudioTagger& ast_tagger() const noexcept {
+    return ast_tagger_.cpu_tagger();
+  }
+  [[nodiscard]] const biweave_gpu::BiweaveGpuAstTagger& gpu_ast_tagger() const noexcept {
+    return ast_tagger_;
+  }
 
   // ---- Tenant-Isolated MediaEmbeddingLruCache Access ----
   [[nodiscard]] static std::array<uint8_t, 32> make_scoped_params_sha(
@@ -656,6 +720,38 @@ class BiweaveModalityBank {
     if (!pipe.encode_clips(arr, out_embeds_f32, err)) return false;
     embed_lru_.put(gemma4::MediaKind::Image, content_sha, params_sha,
                    static_cast<uint32_t>(clip.num_merged_tokens), out_embeds_f32);
+    return true;
+  }
+
+  // Zero-CPU raw RGB image ingest: skips CPU PreprocessedBiweaveClip and runs resize+patchify+ViT+proj on GPU.
+  [[nodiscard]] bool encode_vision_rgb_cached(
+      const gemma4::ImageBuffer& img,
+      const std::array<uint8_t, 32>& content_sha,
+      std::string_view scope_id,
+      bool use_specialist,
+      std::vector<float>& out_embeds_f32,
+      int32_t& out_num_tokens,
+      std::string& err) const {
+    const bool specialist_active = use_specialist && vis_specialist_.loaded();
+    const auto& pipe = specialist_active ? vis_specialist_ : vis_primary_;
+    const auto slot_id = specialist_active
+                             ? ModalitySlotId::VisionSpecialistDocOcr
+                             : ModalitySlotId::VisionPrimaryQwen4Vit;
+    const auto& psha = specialist_active ? vis_specialist_proj_sha_ : vis_primary_proj_sha_;
+    const auto params_sha = make_scoped_params_sha(
+        slot_id, psha, static_cast<uint32_t>(pipe.max_image_tokens()),
+        static_cast<uint32_t>(pipe.config().text_hidden_size), scope_id);
+
+    uint32_t cached_toks = 0u;
+    if (embed_lru_.get(gemma4::MediaKind::Image, content_sha, params_sha, out_embeds_f32, cached_toks)) {
+      out_num_tokens = static_cast<int32_t>(cached_toks);
+      lru_hits_.fetch_add(1u, std::memory_order_relaxed);
+      return true;
+    }
+    lru_misses_.fetch_add(1u, std::memory_order_relaxed);
+    if (!pipe.encode_image_rgb(img, out_embeds_f32, out_num_tokens, err)) return false;
+    embed_lru_.put(gemma4::MediaKind::Image, content_sha, params_sha,
+                   static_cast<uint32_t>(out_num_tokens), out_embeds_f32);
     return true;
   }
 
@@ -815,7 +911,7 @@ class BiweaveModalityBank {
   biweave_vision::BiweaveVisionPipeline vis_primary_{};
   biweave_vision::BiweaveVisionPipeline vis_specialist_{};
   biweave_audio::BiweaveAudioPipeline aud_primary_{};
-  ast::AstAudioTagger ast_tagger_{};
+  biweave_gpu::BiweaveGpuAstTagger ast_tagger_{};
   std::array<uint8_t, 32> vis_primary_proj_sha_{};
   std::array<uint8_t, 32> vis_specialist_proj_sha_{};
   std::array<uint8_t, 32> aud_primary_proj_sha_{};

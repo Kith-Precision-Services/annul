@@ -461,6 +461,30 @@ __kernel void k_muse_vis_rmsnorm_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 7b. In-place Learned-Gamma RMSNorm (Biweave vision_proj / audio_proj norm.gamma).
+//     Grid: (rows, 1, 1), Local: 256.
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_muse_vis_rmsnorm_gamma_f32(
+    __global float* x_f32, __global const float* gamma_f32, int rows, int D, float eps) {
+  int r = (int)get_group_id(0);
+  if (r >= rows) return;
+  int tid = (int)get_local_id(0);
+  __global float* row = x_f32 + (size_t)r * (size_t)D;
+  __local float s16[16];
+  float ss = 0.0f;
+  for (int c = tid; c < D; c += 256) {
+    float v = row[c];
+    ss = fma(v, v, ss);
+  }
+  float total = ze_wg256_sum(ss, s16, tid);
+  float inv = rsqrt(total / (float)D + eps);
+  for (int c = tid; c < D; c += 256) {
+    row[c] = (row[c] * inv) * gamma_f32[c];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 8. Scatter precomputed vision embeddings into LLM residual h_off rows.
 //    Grid: (n_rows, 1, 1), Local: 256.
 // ---------------------------------------------------------------------------
@@ -757,6 +781,602 @@ __kernel void k_biweave_q8_0_gemm_f32(
   ZE_BIWEAVE_Q8_STORE_ROW(48, acc3);
 
   #undef ZE_BIWEAVE_Q8_STORE_ROW
+}
+
+// ---------------------------------------------------------------------------
+// 13. Biweave BF16 <-> FP32 Vector Casts & Tiled FP32 GEMM (Conv2d + Projectors)
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_bf16_to_f32(
+    __global const ushort* src_bf16,
+    __global float* dst_f32,
+    int n) {
+  int idx = (int)get_global_id(0);
+  if (idx < n) dst_f32[idx] = ze_bf16_to_f32(src_bf16[idx]);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_f32_to_bf16(
+    __global const float* src_f32,
+    __global ushort* dst_bf16,
+    int n) {
+  int idx = (int)get_global_id(0);
+  if (idx < n) dst_bf16[idx] = ze_f32_to_bf16_rn(src_f32[idx]);
+}
+
+// Grid: (ceil(N / 64), ceil(M / 64), 1), Local: 256.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_f32_gemm_tiled(
+    __global const float* X_f32,
+    __global const float* W_f32,
+    __global const float* bias_f32,
+    __global float* out_f32,
+    int M, int N, int K,
+    int add_residual, int act_gelu) {
+  if (M <= 0 || N <= 0 || K <= 0 || !X_f32 || !W_f32 || !out_f32) return;
+  int tile_n = (int)get_group_id(0) * 64;
+  int tile_m = (int)get_group_id(1) * 64;
+  if (tile_n >= N || tile_m >= M) return;
+
+  int tid = (int)get_local_id(0);
+  int tx = tid & 15;
+  int ty = tid >> 4;
+  int load_row = tid >> 2;
+  int load_c = (tid & 3) << 2;
+  int g_m = tile_m + load_row;
+  int g_n = tile_n + load_row;
+
+  __local float sA[64][17];
+  __local float sW[64][17];
+
+  float4 acc0 = (float4)(0.0f);
+  float4 acc1 = (float4)(0.0f);
+  float4 acc2 = (float4)(0.0f);
+  float4 acc3 = (float4)(0.0f);
+
+  __attribute__((opencl_unroll_hint(1)))
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    int kc = k0 + load_c;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      sA[load_row][load_c + e] =
+          (g_m < M && (kc + e) < K) ? X_f32[(size_t)g_m * (size_t)K + (size_t)(kc + e)] : 0.0f;
+      sW[load_row][load_c + e] =
+          (g_n < N && (kc + e) < K) ? W_f32[(size_t)g_n * (size_t)K + (size_t)(kc + e)] : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      float4 wv = (float4)(sW[tx + 0][k], sW[tx + 16][k], sW[tx + 32][k], sW[tx + 48][k]);
+      acc0 = fma((float4)(sA[ty + 0][k]),  wv, acc0);
+      acc1 = fma((float4)(sA[ty + 16][k]), wv, acc1);
+      acc2 = fma((float4)(sA[ty + 32][k]), wv, acc2);
+      acc3 = fma((float4)(sA[ty + 48][k]), wv, acc3);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  int n0 = tile_n + tx, n1 = n0 + 16, n2 = n0 + 32, n3 = n0 + 48;
+  float4 bv = (float4)(
+      (bias_f32 && n0 < N) ? bias_f32[n0] : 0.0f,
+      (bias_f32 && n1 < N) ? bias_f32[n1] : 0.0f,
+      (bias_f32 && n2 < N) ? bias_f32[n2] : 0.0f,
+      (bias_f32 && n3 < N) ? bias_f32[n3] : 0.0f);
+
+  #define ZE_BIWEAVE_F32_STORE_ROW(ROW_OFF, ACC_V) do { \
+    int out_m = tile_m + ty + (ROW_OFF); \
+    if (out_m < M) { \
+      float4 vv = (ACC_V) + bv; \
+      size_t rbase = (size_t)out_m * (size_t)N; \
+      if (n0 < N) ze_biweave_store_elem(out_f32, 0, rbase + (size_t)n0, vv.s0, 1, add_residual, act_gelu); \
+      if (n1 < N) ze_biweave_store_elem(out_f32, 0, rbase + (size_t)n1, vv.s1, 1, add_residual, act_gelu); \
+      if (n2 < N) ze_biweave_store_elem(out_f32, 0, rbase + (size_t)n2, vv.s2, 1, add_residual, act_gelu); \
+      if (n3 < N) ze_biweave_store_elem(out_f32, 0, rbase + (size_t)n3, vv.s3, 1, add_residual, act_gelu); \
+    } \
+  } while (0)
+
+  ZE_BIWEAVE_F32_STORE_ROW(0, acc0);
+  ZE_BIWEAVE_F32_STORE_ROW(16, acc1);
+  ZE_BIWEAVE_F32_STORE_ROW(32, acc2);
+  ZE_BIWEAVE_F32_STORE_ROW(48, acc3);
+
+  #undef ZE_BIWEAVE_F32_STORE_ROW
+}
+
+// ---------------------------------------------------------------------------
+// 14. Biweave Qwen3-ASR AuT GPU Kernels: FP32 LayerNorm, Conv2d Helpers & SDPA
+// ---------------------------------------------------------------------------
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_layernorm_f32(
+    __global const float* in_f32,
+    __global const float* ln_w,
+    __global const float* ln_b,
+    __global float* out_f32,
+    int rows, int D, float eps) {
+  int r = (int)get_group_id(0);
+  if (r >= rows) return;
+  int tid = (int)get_local_id(0);
+  __global const float* xrow = in_f32 + (size_t)r * (size_t)D;
+  __global float* yrow = out_f32 + (size_t)r * (size_t)D;
+  __local float s16[16];
+
+  float lsum = 0.0f;
+  for (int c = tid; c < D; c += 256) lsum += xrow[c];
+  float mean = ze_wg256_sum(lsum, s16, tid) / (float)D;
+
+  float lvar = 0.0f;
+  for (int c = tid; c < D; c += 256) {
+    float d = xrow[c] - mean;
+    lvar = fma(d, d, lvar);
+  }
+  float inv_std = rsqrt(ze_wg256_sum(lvar, s16, tid) / (float)D + eps);
+  for (int c = tid; c < D; c += 256) {
+    yrow[c] = (xrow[c] - mean) * inv_std * ln_w[c] + ln_b[c];
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_im2col_k3_s2_p1_f32(
+    __global const float* src,
+    __global float* col,
+    int B, int C_in, int H_in, int W_in, int H_out, int W_out) {
+  int K = C_in * 9;
+  int k = (int)get_group_id(0) * 128 + (int)get_local_id(0);
+  int row = (int)get_group_id(1);
+  int out_hw = H_out * W_out;
+  if (k >= K || row >= B * out_hw) return;
+
+  int b = row / out_hw;
+  int rem = row - b * out_hw;
+  int oh = rem / W_out;
+  int ow = rem - oh * W_out;
+  int ic = k / 9;
+  int k9 = k - ic * 9;
+  int kh = k9 / 3;
+  int kw = k9 - kh * 3;
+  int ih = oh * 2 - 1 + kh;
+  int iw = ow * 2 - 1 + kw;
+
+  float val = 0.0f;
+  if (ih >= 0 && ih < H_in && iw >= 0 && iw < W_in) {
+    size_t src_off = (((size_t)b * (size_t)C_in + (size_t)ic) * (size_t)H_in + (size_t)ih) *
+                         (size_t)W_in + (size_t)iw;
+    val = src[src_off];
+  }
+  col[(size_t)row * (size_t)K + (size_t)k] = val;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_nhwc_to_nchw_f32(
+    __global const float* src,
+    __global float* dst,
+    int B, int HW, int C) {
+  int c = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  int row = (int)get_group_id(1);
+  if (c >= C || row >= B * HW) return;
+  int b = row / HW;
+  int hw = row - b * HW;
+  dst[((size_t)b * (size_t)C + (size_t)c) * (size_t)HW + (size_t)hw] =
+      src[(size_t)row * (size_t)C + (size_t)c];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_aut_unpad_f32(
+    __global const float* src_nhwc,
+    __global const int* tok_chunk,
+    __global const int* tok_t,
+    __global float* dst,
+    int N, int F3, int T3, int C) {
+  int CF = C * F3;
+  int idx = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  int tok = (int)get_group_id(1);
+  if (idx >= CF || tok >= N) return;
+  int c = idx / F3;
+  int f = idx - c * F3;
+  int b = tok_chunk[tok];
+  int t = tok_t[tok];
+  size_t src_off = (((size_t)b * (size_t)F3 + (size_t)f) * (size_t)T3 + (size_t)t) *
+                       (size_t)C + (size_t)c;
+  dst[(size_t)tok * (size_t)CF + (size_t)idx] = src_nhwc[src_off];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_aut_add_pos_f32(
+    __global float* hidden,
+    __global const float* pos_table,
+    __global const int* tok_t,
+    int N, int D) {
+  int d = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+  int tok = (int)get_group_id(1);
+  if (d >= D || tok >= N) return;
+  int pt = tok_t[tok];
+  hidden[(size_t)tok * (size_t)D + (size_t)d] += pos_table[(size_t)pt * (size_t)D + (size_t)d];
+}
+
+// Grid: (ceil(max_seg_len / 4), n_heads, n_segs), Local: 128.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_aut_attn_f32(
+    __global const float* q_f32,
+    __global const float* k_f32,
+    __global const float* v_f32,
+    __global const int* cu_lens,
+    __global float* out_f32,
+    int H, int head_dim, int n_segs, float scale) {
+  int seg = (int)get_group_id(2);
+  int h = (int)get_group_id(1);
+  if (seg >= n_segs || h >= H || head_dim > 96) return;
+
+  int seg_start = cu_lens[seg];
+  int seg_end = cu_lens[seg + 1];
+  int seg_len = seg_end - seg_start;
+  int q_base_rel = (int)get_group_id(0) * 4;
+  if (q_base_rel >= seg_len) return;
+
+  int tid = (int)get_local_id(0);
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  int q_row = sg >> 1;
+  int r_par = sg & 1;
+  int row_stride = H * head_dim;
+  int h_off = h * head_dim;
+  int q_rel = q_base_rel + q_row;
+  int q_valid = (q_rel < seg_len);
+  int q_idx = seg_start + q_rel;
+
+  float q_reg[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float o_acc[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float lscale = scale * ZE_LOG2E;
+  if (q_valid) {
+    __global const float* qp = q_f32 + (size_t)q_idx * (size_t)row_stride + (size_t)h_off;
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+      int d = lane + j * 16;
+      if (d < head_dim) q_reg[j] = qp[d] * lscale;
+    }
+  }
+  float m_run = -1e30f;
+  float l_run = 0.0f;
+
+  __local float sK[32][100];
+  __local float sV[32][100];
+  __local float sM[4][2];
+  __local float sL[4][2];
+
+  for (int k0 = 0; k0 < seg_len; k0 += 32) {
+    int k_cnt = min(32, seg_len - k0);
+    for (int idx = tid; idx < k_cnt * head_dim; idx += 128) {
+      int r = idx / head_dim;
+      int d = idx - r * head_dim;
+      size_t goff = (size_t)(seg_start + k0 + r) * (size_t)row_stride + (size_t)h_off + (size_t)d;
+      sK[r][d] = k_f32[goff];
+      sV[r][d] = v_f32[goff];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (q_valid) {
+      for (int r = r_par; r < k_cnt; r += 2) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) {
+          int d = lane + j * 16;
+          if (d < head_dim) dot = fma(q_reg[j], sK[r][d], dot);
+        }
+        float score = sub_group_reduce_add(dot);
+        float m_new = fmax(m_run, score);
+        float alpha = exp2(m_run - m_new);
+        float p = exp2(score - m_new);
+        l_run = l_run * alpha + p;
+        m_run = m_new;
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) {
+          int d = lane + j * 16;
+          if (d < head_dim) o_acc[j] = fma(p, sV[r][d], o_acc[j] * alpha);
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  __local float* sO = (__local float*)sK;
+  if (lane == 0) { sM[q_row][r_par] = m_run; sL[q_row][r_par] = l_run; }
+  __local float* my_o = sO + (size_t)(q_row * 2 + r_par) * 96u;
+  #pragma unroll
+  for (int j = 0; j < 6; ++j) my_o[lane + j * 16] = o_acc[j];
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (q_valid && r_par == 0) {
+    float m0 = sM[q_row][0], m1 = sM[q_row][1];
+    float l0 = sL[q_row][0], l1 = sL[q_row][1];
+    float nm = fmax(m0, m1);
+    float w0 = (l0 > 0.0f) ? exp2(m0 - nm) : 0.0f;
+    float w1 = (l1 > 0.0f) ? exp2(m1 - nm) : 0.0f;
+    float den = l0 * w0 + l1 * w1;
+    float inv_l = (den > 0.0f) ? (1.0f / den) : 0.0f;
+    __local const float* o0p = sO + (size_t)(q_row * 2 + 0) * 96u;
+    __local const float* o1p = sO + (size_t)(q_row * 2 + 1) * 96u;
+    __global float* op = out_f32 + (size_t)q_idx * (size_t)row_stride + (size_t)h_off;
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+      int d = lane + j * 16;
+      if (d < head_dim) op[d] = (o0p[d] * w0 + o1p[d] * w1) * inv_l;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 15. GPU Vision Preprocess: Separable Antialiased Bicubic RGB Resize +
+//     Normalize + Locked (t, bh, bw, mh, mw) Block-Ordered 2D/3D Patchify
+// ---------------------------------------------------------------------------
+inline float ze_bw_bicubic_weight(float x) {
+  float ax = fabs(x);
+  float a = -0.5f;
+  if (ax < 1.0f) return ((a + 2.0f) * ax - (a + 3.0f)) * ax * ax + 1.0f;
+  if (ax < 2.0f) return (((a * ax - 5.0f * a) * ax + 8.0f * a) * ax - 4.0f * a);
+  return 0.0f;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_resize_bicubic_h_f32(
+    __global const float* src_rgb,
+    __global float* tmp_rgb,
+    int src_w, int src_h, int dst_w, int antialias) {
+  int dx = (int)get_global_id(0);
+  int sy = (int)get_global_id(1);
+  if (dx >= dst_w || sy >= src_h) return;
+
+  size_t dst_off = ((size_t)sy * (size_t)dst_w + (size_t)dx) * 3u;
+  if (src_w == dst_w) {
+    size_t src_off = ((size_t)sy * (size_t)src_w + (size_t)dx) * 3u;
+    tmp_rgb[dst_off + 0u] = src_rgb[src_off + 0u];
+    tmp_rgb[dst_off + 1u] = src_rgb[src_off + 1u];
+    tmp_rgb[dst_off + 2u] = src_rgb[src_off + 2u];
+    return;
+  }
+
+  float scale_x = (float)src_w / (float)dst_w;
+  float fscale_x = (antialias != 0 && scale_x > 1.0f) ? scale_x : 1.0f;
+  float support_x = 2.0f * fscale_x;
+  float center = ((float)dx + 0.5f) * scale_x - 0.5f;
+  int x_min = max(0, (int)floor(center - support_x));
+  int x_max = min(src_w - 1, (int)ceil(center + support_x));
+
+  float wsum = 0.0f;
+  for (int sx = x_min; sx <= x_max; ++sx) {
+    wsum += ze_bw_bicubic_weight(((float)sx - center) / fscale_x);
+  }
+  float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 0.0f;
+
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  size_t srow = (size_t)sy * (size_t)src_w * 3u;
+  for (int sx = x_min; sx <= x_max; ++sx) {
+    float w = ze_bw_bicubic_weight(((float)sx - center) / fscale_x) * inv_w;
+    size_t idx = srow + (size_t)sx * 3u;
+    r = fma(src_rgb[idx + 0u], w, r);
+    g = fma(src_rgb[idx + 1u], w, g);
+    b = fma(src_rgb[idx + 2u], w, b);
+  }
+  tmp_rgb[dst_off + 0u] = r;
+  tmp_rgb[dst_off + 1u] = g;
+  tmp_rgb[dst_off + 2u] = b;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_resize_v_patchify(
+    __global const float* tmp0_rgb,
+    __global const float* tmp1_rgb,
+    __global float* out_2d_f32,
+    __global float* out_3d_f32,
+    __global ushort* out_3d_bf16,
+    int src_h, int dst_w, int dst_h, int t_idx,
+    int patch_size, int merge_size, int antialias,
+    float mean0, float mean1, float mean2,
+    float inv_std0, float inv_std1, float inv_std2) {
+  int dx = (int)get_global_id(0);
+  int dy = (int)get_global_id(1);
+  if (dx >= dst_w || dy >= dst_h) return;
+
+  float r0 = 0.0f, g0 = 0.0f, b0 = 0.0f;
+  float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+  int has_f1 = (tmp1_rgb != 0);
+
+  if (src_h == dst_h) {
+    size_t off = ((size_t)dy * (size_t)dst_w + (size_t)dx) * 3u;
+    r0 = tmp0_rgb[off + 0u];
+    g0 = tmp0_rgb[off + 1u];
+    b0 = tmp0_rgb[off + 2u];
+    if (has_f1) {
+      r1 = tmp1_rgb[off + 0u];
+      g1 = tmp1_rgb[off + 1u];
+      b1 = tmp1_rgb[off + 2u];
+    }
+  } else {
+    float scale_y = (float)src_h / (float)dst_h;
+    float fscale_y = (antialias != 0 && scale_y > 1.0f) ? scale_y : 1.0f;
+    float support_y = 2.0f * fscale_y;
+    float center = ((float)dy + 0.5f) * scale_y - 0.5f;
+    int y_min = max(0, (int)floor(center - support_y));
+    int y_max = min(src_h - 1, (int)ceil(center + support_y));
+
+    float wsum = 0.0f;
+    for (int sy = y_min; sy <= y_max; ++sy) {
+      wsum += ze_bw_bicubic_weight(((float)sy - center) / fscale_y);
+    }
+    float inv_w = (wsum > 1e-8f) ? (1.0f / wsum) : 0.0f;
+
+    for (int sy = y_min; sy <= y_max; ++sy) {
+      float w = ze_bw_bicubic_weight(((float)sy - center) / fscale_y) * inv_w;
+      size_t off = ((size_t)sy * (size_t)dst_w + (size_t)dx) * 3u;
+      r0 = fma(tmp0_rgb[off + 0u], w, r0);
+      g0 = fma(tmp0_rgb[off + 1u], w, g0);
+      b0 = fma(tmp0_rgb[off + 2u], w, b0);
+      if (has_f1) {
+        r1 = fma(tmp1_rgb[off + 0u], w, r1);
+        g1 = fma(tmp1_rgb[off + 1u], w, g1);
+        b1 = fma(tmp1_rgb[off + 2u], w, b1);
+      }
+    }
+  }
+
+  float v0_0 = (clamp(r0, 0.0f, 1.0f) - mean0) * inv_std0;
+  float v0_1 = (clamp(g0, 0.0f, 1.0f) - mean1) * inv_std1;
+  float v0_2 = (clamp(b0, 0.0f, 1.0f) - mean2) * inv_std2;
+
+  float v1_0 = has_f1 ? ((clamp(r1, 0.0f, 1.0f) - mean0) * inv_std0) : v0_0;
+  float v1_1 = has_f1 ? ((clamp(g1, 0.0f, 1.0f) - mean1) * inv_std1) : v0_1;
+  float v1_2 = has_f1 ? ((clamp(b1, 0.0f, 1.0f) - mean2) * inv_std2) : v0_2;
+
+  int P = patch_size;
+  int M = merge_size;
+  int gy = dy / P;
+  int py = dy % P;
+  int gx = dx / P;
+  int px = dx % P;
+  int bh = gy / M;
+  int mh = gy % M;
+  int bw = gx / M;
+  int mw = gx % M;
+  int merged_h = dst_h / (P * M);
+  int merged_w = dst_w / (P * M);
+
+  size_t patch_idx = (size_t)(((((t_idx * merged_h + bh) * merged_w + bw) * M + mh) * M + mw));
+  size_t pp = (size_t)(py * P + px);
+  size_t pp_area = (size_t)(P * P);
+
+  if (out_2d_f32) {
+    __global float* dst2 = out_2d_f32 + patch_idx * (3u * pp_area);
+    dst2[0u * pp_area + pp] = v0_0;
+    dst2[1u * pp_area + pp] = v0_1;
+    dst2[2u * pp_area + pp] = v0_2;
+  }
+  if (out_3d_f32) {
+    __global float* dst3 = out_3d_f32 + patch_idx * (6u * pp_area);
+    dst3[0u * pp_area + pp] = v0_0;
+    dst3[1u * pp_area + pp] = v1_0;
+    dst3[2u * pp_area + pp] = v0_1;
+    dst3[3u * pp_area + pp] = v1_1;
+    dst3[4u * pp_area + pp] = v0_2;
+    dst3[5u * pp_area + pp] = v1_2;
+  }
+  if (out_3d_bf16) {
+    __global ushort* dstb = out_3d_bf16 + patch_idx * (6u * pp_area);
+    dstb[0u * pp_area + pp] = ze_f32_to_bf16_rn(v0_0);
+    dstb[1u * pp_area + pp] = ze_f32_to_bf16_rn(v1_0);
+    dstb[2u * pp_area + pp] = ze_f32_to_bf16_rn(v0_1);
+    dstb[3u * pp_area + pp] = ze_f32_to_bf16_rn(v1_1);
+    dstb[4u * pp_area + pp] = ze_f32_to_bf16_rn(v0_2);
+    dstb[5u * pp_area + pp] = ze_f32_to_bf16_rn(v1_2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 16. GPU Audio Preprocess: 16 kHz Reflect-Pad + Periodic Hann STFT (400/160)
+//     + Slaney Whisper-128 Mel Filterbank + Log10 + Global Max-8 Clamp + Chunk Pack
+// ---------------------------------------------------------------------------
+inline int ze_bw_reflect_index(int raw_i, int n_samples) {
+  if (n_samples <= 1) return 0;
+  int idx = raw_i;
+  while (idx < 0 || idx >= n_samples) {
+    if (idx < 0) idx = -idx;
+    if (idx >= n_samples) idx = 2 * (n_samples - 1) - idx;
+  }
+  return idx;
+}
+
+inline float ze_wg256_max(float v, __local float* s16, int tid) {
+  int sg = tid >> 4;
+  int lane = tid & 15;
+  float smx = sub_group_reduce_max(v);
+  if (lane == 0) s16[sg] = smx;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float top = (sg == 0) ? sub_group_reduce_max(s16[lane]) : -1e30f;
+  if (tid == 0) s16[0] = top;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  return s16[0];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_whisper_stft_mel_f32(
+    __global const float* pcm,
+    __global const float* w_cos,
+    __global const float* w_sin,
+    __global const float* mel_filters,
+    __global float* out_mel,
+    __global float* frame_max,
+    int n_samples, int total_frames, int num_mel_bins) {
+  int t = (int)get_group_id(0);
+  if (t >= total_frames) return;
+  int tid = (int)get_local_id(0);
+
+  __local float s_pcm[400];
+  __local float s_mag2[201];
+  __local float s16[16];
+
+  int base_i = t * 160 - 200;
+  for (int n = tid; n < 400; n += 256) {
+    s_pcm[n] = (n_samples > 0) ? pcm[ze_bw_reflect_index(base_i + n, n_samples)] : 0.0f;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  if (tid < 201) {
+    __global const float* wc = w_cos + (size_t)tid * 400u;
+    __global const float* ws = w_sin + (size_t)tid * 400u;
+    float re = 0.0f, im = 0.0f;
+    for (int n = 0; n < 400; ++n) {
+      float x = s_pcm[n];
+      re = fma(x, wc[n], re);
+      im = fma(x, ws[n], im);
+    }
+    s_mag2[tid] = fma(re, re, im * im);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  float my_lm = -1e30f;
+  if (tid < num_mel_bins) {
+    __global const float* mf = mel_filters + (size_t)tid * 201u;
+    float e = 0.0f;
+    for (int k = 0; k < 201; ++k) e = fma(mf[k], s_mag2[k], e);
+    my_lm = log10(fmax(1e-10f, e));
+    out_mel[(size_t)tid * (size_t)total_frames + (size_t)t] = my_lm;
+  }
+  float tot_mx = ze_wg256_max(my_lm, s16, tid);
+  if (tid == 0) frame_max[t] = tot_mx;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_whisper_logmel_norm_f32(
+    __global float* mel,
+    __global const float* frame_max,
+    int total_frames, int num_mel_bins) {
+  int tid = (int)get_local_id(0);
+  __local float s16[16];
+  float local_mx = -1e30f;
+  for (int t = tid; t < total_frames; t += 256) {
+    local_mx = fmax(local_mx, frame_max[t]);
+  }
+  float floor_val = ze_wg256_max(local_mx, s16, tid) - 8.0f;
+  size_t total = (size_t)num_mel_bins * (size_t)total_frames;
+  size_t idx = (size_t)get_group_id(0) * 256u + (size_t)tid;
+  if (idx < total) {
+    mel[idx] = (fmax(mel[idx], floor_val) + 4.0f) * 0.25f;
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k_biweave_pack_mel_chunks_f32(
+    __global const float* mel,
+    __global const int* chunk_starts,
+    __global const int* chunk_lens,
+    __global float* x0_padded,
+    int B, int F0, int T0, int mel_frames) {
+  int t = (int)get_group_id(0) * 64 + (int)get_local_id(0);
+  int f = (int)get_group_id(1);
+  int b = (int)get_group_id(2);
+  if (t >= T0 || f >= F0 || b >= B) return;
+
+  int cstart = chunk_starts[b];
+  int clen = chunk_lens[b];
+  float val = (t < clen) ? mel[(size_t)f * (size_t)mel_frames + (size_t)(cstart + t)] : 0.0f;
+  x0_padded[((size_t)b * (size_t)F0 + (size_t)f) * (size_t)T0 + (size_t)t] = val;
 }
 
 #endif

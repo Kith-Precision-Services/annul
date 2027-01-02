@@ -44,12 +44,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <span>
 #include <string>
@@ -62,367 +64,15 @@
 namespace kps::keel::dory2 {
 
 // ---------------------------------------------------------------------------
-// 1. Utility Helpers (BF16 conversion, Pinned Default Layer Schedule, Mmap)
+// 1. Device Weight Structures (AQL Buffers; shared host types in dory2_stock_sequence.hpp)
 // ---------------------------------------------------------------------------
-
-[[nodiscard]] inline uint16_t f32_to_bf16_rne_host(float f) noexcept {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(u));
-  if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-    return static_cast<uint16_t>((u >> 16u) | 0x0040u);
-  }
-  const uint32_t lsb = (u >> 16u) & 1u;
-  u += 0x7FFFu + lsb;
-  return static_cast<uint16_t>(u >> 16u);
-}
-
-[[nodiscard]] inline float fp16_bits_to_f32_host(uint16_t h) noexcept {
-  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
-  const uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
-  const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-  uint32_t out = 0;
-  if (exp == 0u) {
-    if (mant == 0u) {
-      out = sign;
-    } else {
-      uint32_t m = mant;
-      int32_t e = -14;
-      while ((m & 0x0400u) == 0u) {
-        m <<= 1u;
-        --e;
-      }
-      m &= 0x03FFu;
-      out = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
-    }
-  } else if (exp == 31u) {
-    out = sign | 0x7F800000u | (mant << 13u);
-  } else {
-    out = sign | ((exp + 112u) << 23u) | (mant << 13u);
-  }
-  float f = 0.0f;
-  std::memcpy(&f, &out, sizeof(f));
-  return f;
-}
-
-[[nodiscard]] inline std::vector<std::string> default_dory2_layer_types() {
-  return {
-      "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "full_attention", "mlp",
-      "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "full_attention", "mlp",
-      "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "mlp", "linear_attention",
-      "full_attention",   "mlp", "linear_attention", "mlp", "linear_attention",
-      "mlp",              "linear_attention", "mlp", "linear_attention", "mlp",
-  };
-}
-
-class MmapRegion {
- public:
-  MmapRegion() = default;
-  ~MmapRegion() { close(); }
-  MmapRegion(const MmapRegion&) = delete;
-  MmapRegion& operator=(const MmapRegion&) = delete;
-  MmapRegion(MmapRegion&& o) noexcept : data_(o.data_), size_(o.size_), fd_(o.fd_) {
-    o.data_ = nullptr;
-    o.size_ = 0;
-    o.fd_ = -1;
-  }
-  MmapRegion& operator=(MmapRegion&& o) noexcept {
-    if (this != &o) {
-      close();
-      data_ = o.data_;
-      size_ = o.size_;
-      fd_ = o.fd_;
-      o.data_ = nullptr;
-      o.size_ = 0;
-      o.fd_ = -1;
-    }
-    return *this;
-  }
-
-  [[nodiscard]] bool open(const std::string& path, std::string& err) {
-    close();
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
-      err = "failed to open file: " + path;
-      return false;
-    }
-    struct stat st{};
-    if (::fstat(fd_, &st) != 0 || st.st_size <= 0) {
-      err = "failed to stat file: " + path;
-      close();
-      return false;
-    }
-    size_ = static_cast<size_t>(st.st_size);
-    void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (p == MAP_FAILED) {
-      err = "mmap failed for: " + path;
-      close();
-      return false;
-    }
-    data_ = static_cast<const uint8_t*>(p);
-    return true;
-  }
-
-  void close() noexcept {
-    if (data_ != nullptr && size_ > 0) {
-      ::munmap(const_cast<uint8_t*>(data_), size_);
-    }
-    if (fd_ >= 0) ::close(fd_);
-    data_ = nullptr;
-    size_ = 0;
-    fd_ = -1;
-  }
-
-  [[nodiscard]] const uint8_t* data() const noexcept { return data_; }
-  [[nodiscard]] size_t size() const noexcept { return size_; }
-  [[nodiscard]] bool valid() const noexcept { return data_ != nullptr && size_ > 0; }
-
- private:
-  const uint8_t* data_ = nullptr;
-  size_t size_ = 0;
-  int fd_ = -1;
-};
-
-class MmapSafetensorsDir {
- public:
-  struct Entry {
-    size_t shard_idx = 0;
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t data_offset = 0;
-    uint64_t byte_len = 0;
-  };
-
-  [[nodiscard]] bool open(const std::string& dir, std::string& err) {
-    shards_.clear();
-    entries_.clear();
-    dir_ = dir;
-
-    std::vector<std::string> files;
-    namespace fs = std::filesystem;
-    if (!fs::exists(dir)) {
-      err = "safetensors path does not exist: " + dir;
-      return false;
-    }
-    if (fs::is_regular_file(dir)) {
-      files.push_back(dir);
-    } else {
-      for (const auto& de : fs::directory_iterator(dir)) {
-        if (de.is_regular_file() && de.path().extension() == ".safetensors") {
-          files.push_back(de.path().string());
-        }
-      }
-      std::sort(files.begin(), files.end());
-    }
-    if (files.empty()) {
-      err = "no .safetensors shards found in: " + dir;
-      return false;
-    }
-
-    shards_.reserve(files.size());
-    for (size_t s = 0; s < files.size(); ++s) {
-      MmapRegion mr;
-      if (!mr.open(files[s], err)) return false;
-      if (mr.size() < 8u) {
-        err = "truncated safetensors shard: " + files[s];
-        return false;
-      }
-      uint64_t hlen = 0;
-      std::memcpy(&hlen, mr.data(), sizeof(hlen));
-      if (hlen == 0u || 8u + hlen > mr.size()) {
-        err = "invalid safetensors header length in: " + files[s];
-        return false;
-      }
-      const std::string_view hdr(reinterpret_cast<const char*>(mr.data() + 8u),
-                                 static_cast<size_t>(hlen));
-      if (!parse_header(hdr, s, 8u + hlen, mr.size(), err)) return false;
-      shards_.push_back(std::move(mr));
-    }
-    return !entries_.empty();
-  }
-
-  [[nodiscard]] bool has(const std::string& name) const noexcept {
-    return entries_.find(name) != entries_.end();
-  }
-
-  [[nodiscard]] const Entry* find(const std::string& name) const noexcept {
-    const auto it = entries_.find(name);
-    return (it == entries_.end()) ? nullptr : &it->second;
-  }
-
-  [[nodiscard]] const uint8_t* raw_ptr(const Entry& e) const noexcept {
-    return shards_[e.shard_idx].data() + e.data_offset;
-  }
-
-  [[nodiscard]] bool load_f32(const std::string& name, std::vector<float>& out,
-                              std::vector<int64_t>* out_shape, std::string& err) const {
-    const Entry* e = find(name);
-    if (!e) {
-      err = "tensor not found in safetensors: " + name;
-      return false;
-    }
-    int64_t count = 1;
-    for (int64_t d : e->shape) count *= d;
-    const uint8_t* ptr = raw_ptr(*e);
-    out.resize(static_cast<size_t>(count));
-    if (e->dtype == "BF16") {
-      if (e->byte_len != static_cast<uint64_t>(count) * 2u) {
-        err = "BF16 byte length mismatch: " + name;
-        return false;
-      }
-      const auto* words = reinterpret_cast<const uint16_t*>(ptr);
-      for (int64_t i = 0; i < count; ++i) out[static_cast<size_t>(i)] = bf16_bits_to_f32(words[i]);
-    } else if (e->dtype == "F32") {
-      if (e->byte_len != static_cast<uint64_t>(count) * 4u) {
-        err = "F32 byte length mismatch: " + name;
-        return false;
-      }
-      std::memcpy(out.data(), ptr, static_cast<size_t>(e->byte_len));
-    } else if (e->dtype == "F16") {
-      if (e->byte_len != static_cast<uint64_t>(count) * 2u) {
-        err = "F16 byte length mismatch: " + name;
-        return false;
-      }
-      const auto* words = reinterpret_cast<const uint16_t*>(ptr);
-      for (int64_t i = 0; i < count; ++i) out[static_cast<size_t>(i)] = fp16_bits_to_f32_host(words[i]);
-    } else {
-      err = "unsupported safetensors dtype '" + e->dtype + "' for: " + name;
-      return false;
-    }
-    if (out_shape) *out_shape = e->shape;
-    return true;
-  }
-
-  [[nodiscard]] bool open() const noexcept { return !shards_.empty(); }
-
- private:
-  static void skip_ws(std::string_view s, size_t& i) noexcept {
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
-  }
-
-  static bool parse_json_str(std::string_view s, size_t& i, std::string& out) {
-    skip_ws(s, i);
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    out.clear();
-    while (i < s.size() && s[i] != '"') {
-      if (s[i] == '\\' && i + 1 < s.size()) {
-        ++i;
-        out.push_back(s[i]);
-      } else {
-        out.push_back(s[i]);
-      }
-      ++i;
-    }
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    return true;
-  }
-
-  static bool skip_json_val(std::string_view s, size_t& i) {
-    skip_ws(s, i);
-    if (i >= s.size()) return false;
-    if (s[i] == '"') {
-      std::string dummy;
-      return parse_json_str(s, i, dummy);
-    }
-    if (s[i] == '{' || s[i] == '[') {
-      const char open_c = s[i];
-      const char close_c = (open_c == '{') ? '}' : ']';
-      int depth = 1;
-      ++i;
-      while (i < s.size() && depth > 0) {
-        if (s[i] == '"') {
-          std::string dummy;
-          if (!parse_json_str(s, i, dummy)) return false;
-        } else {
-          if (s[i] == open_c) ++depth;
-          else if (s[i] == close_c) --depth;
-          ++i;
-        }
-      }
-      return depth == 0;
-    }
-    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
-    return true;
-  }
-
-  bool parse_header(std::string_view hdr, size_t shard_idx, uint64_t base_off, size_t file_sz,
-                    std::string& err) {
-    size_t i = 0;
-    skip_ws(hdr, i);
-    if (i >= hdr.size() || hdr[i] != '{') {
-      err = "safetensors header must be a JSON object";
-      return false;
-    }
-    ++i;
-    while (i < hdr.size()) {
-      skip_ws(hdr, i);
-      if (i < hdr.size() && hdr[i] == '}') break;
-      std::string key;
-      if (!parse_json_str(hdr, i, key)) {
-        err = "safetensors header malformed key";
-        return false;
-      }
-      skip_ws(hdr, i);
-      if (i >= hdr.size() || hdr[i] != ':') return false;
-      ++i;
-      if (key == "__metadata__") {
-        if (!skip_json_val(hdr, i)) return false;
-      } else {
-        skip_ws(hdr, i);
-        if (i >= hdr.size() || hdr[i] != '{') return false;
-        const size_t obj_start = i;
-        if (!skip_json_val(hdr, i)) return false;
-        const std::string_view obj = hdr.substr(obj_start, i - obj_start);
-        Entry e{};
-        e.shard_idx = shard_idx;
-        e.dtype = std::string(json_value_after(obj, "dtype", obj));
-        e.shape = parse_int_array(json_value_after(obj, "shape", obj));
-        const auto offs = parse_int_array(json_value_after(obj, "data_offsets", obj));
-        if (offs.size() != 2 || offs[0] < 0 || offs[1] < offs[0]) {
-          err = "invalid data_offsets for tensor: " + key;
-          return false;
-        }
-        e.data_offset = base_off + static_cast<uint64_t>(offs[0]);
-        e.byte_len = static_cast<uint64_t>(offs[1] - offs[0]);
-        if (e.data_offset + e.byte_len > file_sz) {
-          err = "out-of-range data_offsets for tensor: " + key;
-          return false;
-        }
-        entries_[std::move(key)] = std::move(e);
-      }
-      skip_ws(hdr, i);
-      if (i < hdr.size() && hdr[i] == ',') ++i;
-    }
-    return true;
-  }
-
-  std::string dir_;
-  std::vector<MmapRegion> shards_;
-  std::unordered_map<std::string, Entry> entries_;
-};
-
-// ---------------------------------------------------------------------------
-// 2. Engine Configuration, Quant Types, Telemetry & Device Weight Structures
-// ---------------------------------------------------------------------------
-
-enum class MatrixKind : uint8_t {
-  BF16 = 0,
-  Q8_0 = 1,
-  FTQ2 = 2,
-};
 
 struct AqlDeviceMatrix {
   MatrixKind kind = MatrixKind::BF16;
   uint32_t rows = 0;
   uint32_t cols = 0;
   catalyst::KfdBuffer data{};    // BF16 weights, Q8_0 SOA W_qs, or FTQ2 tiles
+  catalyst::KfdBuffer w_i8{};    // Optional load-time pre-unpacked INT8 tile layout for FTQ2 T5P5
   catalyst::KfdBuffer scales{};  // Q8_0 SOA W_d (FP16) or FTQ2 s_eff (FP32)
   catalyst::KfdBuffer suh{};     // FTQ2 suh_bits[cols/8] (optional)
   uint8_t fitq2_code_id = 0;
@@ -437,93 +87,15 @@ struct AqlDeviceMatrix {
   [[nodiscard]] bool valid() const noexcept { return data.valid() && rows > 0 && cols > 0; }
 };
 
-struct EngineOptions {
-  std::string model_dir;        // BF16 safetensors directory
-  std::string gguf_path;        // Optional FTQ2 / Q8_0 / Q6_K / BF16 GGUF path
-  std::string weights_f32_dir;  // Optional per-tensor .f32 weights directory
-  std::string stock_fallback;   // Optional BF16 safetensors fallback for missing .f32 tensors
-  std::string hsaco_path;       // Path to compiled dory2_gfx1151.hsaco
-  std::string cubin_path;       // Alias kept for CLI compatibility
-  int device_ordinal = 0;
-  int32_t default_loops = 4;    // 1..4
-  int32_t num_slots = 1;
-  int32_t max_ctx = 4096;
-  int32_t max_chunk = 512;
-  size_t max_vram_mib = 16384;  // UMA / VRAM ceiling in MiB
-};
-
-#ifndef KPS_KEEL_DORY2_TELEMETRY_TYPE_DEFINED
-#define KPS_KEEL_DORY2_TELEMETRY_TYPE_DEFINED
-struct DoryTelemetryResult {
-  bool valid = false;
-  int32_t loops = 4;
-  double loop_delta_norm = 0.0;  // ||s_K - s_{K-1}||_2 / ||s_{K-1}||_2 at pos n-1
-  double cos_s3_s4 = 1.0;        // cos(s_{K-1}, s_K) at pos n-1
-  std::vector<int32_t> option_token_ids;
-  std::vector<float> z4_options;
-  bool has_z3_full = false;
-  std::vector<float> z3_full_options;
-  std::vector<float> h_final;    // Optional 3072-float final norm_f hidden vector (when return_hidden=true)
-};
-#endif
-
-#ifndef KPS_KEEL_DORY2_BATCH_TYPES_DEFINED
-#define KPS_KEEL_DORY2_BATCH_TYPES_DEFINED
-struct BatchTokenItem {
-  int32_t slot = 0;
-  int32_t token = 0;
-  std::span<const int32_t> option_token_ids{};
-  bool compute_z3_full = false;
-  bool return_hidden = false;
-};
-
-struct BatchPromptItem {
-  int32_t slot = 0;
-  std::span<const int32_t> tokens{};
-  std::span<const int32_t> option_token_ids{};
-  bool compute_z3_full = false;
-  bool return_hidden = false;
-};
-#endif
-
-struct ParityPositionStats {
-  int32_t pos = 0;
-  int32_t token_id = 0;
-  double max_abs = 0.0;
-  double rmse = 0.0;
-  int32_t gpu_top1 = 0;
-  int32_t cpu_top1 = 0;
-  bool top1_match = false;
-  bool top5_match = false;
-};
-
-struct KldEvalReport {
-  int32_t n_tokens = 0;
-  int32_t loops = 1;
-  double mean_kld = 0.0;
-  double max_kld = 0.0;
-  double top1_match_pct = 0.0;
-  double ref_nll = 0.0;
-  double test_nll = 0.0;
-  double ref_ppl = 0.0;
-  double test_ppl = 0.0;
-  double delta_ppl = 0.0;
-};
-
-struct HessianSpace {
-  uint32_t K = 0;
-  uint64_t n_samples = 0;
-  double weighted_samples = 0.0;
-  std::vector<double> diag;
-  std::vector<double> blk128;
-};
-
 // ---------------------------------------------------------------------------
-// 3. Clean-Room Catalyst-AQL Dory 2.0 Engine
+// 2. Clean-Room Catalyst-AQL Dory 2.0 Engine
 // ---------------------------------------------------------------------------
 
 class Dory2AqlEngine {
  public:
+  static constexpr bool kSupportsCausalRewind = true;
+  static constexpr bool kSupportsLoopTelemetry = true;
+
   Dory2AqlEngine() = default;
   ~Dory2AqlEngine() { shutdown(); }
   Dory2AqlEngine(const Dory2AqlEngine&) = delete;
@@ -538,6 +110,10 @@ class Dory2AqlEngine {
     }
     if (opts_.num_slots < 1 || opts_.max_ctx < 16 || opts_.max_chunk < 1) {
       err = "dory2-aql: invalid slots / ctx / chunk parameters";
+      return false;
+    }
+    if (opts_.elastic_kv && !dory2_is_tq_kv(opts_.kv_quant)) {
+      err = "dory2-aql: elastic_kv requires kv_quant == BlendQ or TQ8";
       return false;
     }
     const std::string hsaco = !opts_.hsaco_path.empty() ? opts_.hsaco_path : opts_.cubin_path;
@@ -635,14 +211,18 @@ class Dory2AqlEngine {
   }
 
   void shutdown() noexcept {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     loaded_ = false;
     pending_pkts_.clear();
     kernarg_cursor_ = 0;
     if (rt_ && rt_->is_initialized()) {
       std::string dummy_err;
       (void)rt_->synchronize(dummy_err);
-      for (auto& kv : snapshots_) free_snapshot(kv.second);
-      snapshots_.clear();
+      {
+        std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+        for (auto& kv : snapshots_) free_snapshot(kv.second);
+        snapshots_.clear();
+      }
 
       free_matrix(lm_head_);
       free_matrix(state_update_proj_w_);
@@ -686,6 +266,10 @@ class Dory2AqlEngine {
         rt_->free_buffer(sl.gdp_conv);
       }
       slots_.clear();
+      rt_->free_buffer(k_pool_);
+      rt_->free_buffer(v_pool_);
+      rt_->free_buffer(d_page_table_);
+      rt_->free_buffer(d_page_table_stage_);
 
       rt_->free_buffer(d_emb_stage_);
       rt_->free_buffer(d_hidden_);
@@ -718,6 +302,7 @@ class Dory2AqlEngine {
       rt_->free_buffer(d_q8_x_d_);
       rt_->free_buffer(d_fitq2_xq8_);
       rt_->free_buffer(d_fitq2_xds_);
+      rt_->free_buffer(d_t5p5_w_i8_);
       rt_->free_buffer(d_logits_);
       rt_->free_buffer(d_argmax_);
       rt_->free_buffer(d_gram_diag_);
@@ -752,10 +337,18 @@ class Dory2AqlEngine {
       rt_->free_buffer(d_snap_gdp_conv_stage_);
       rt_->free_buffer(kernarg_slab_);
 
+      // Release shared-KFD Biweave GPU buffers before tearing down the KFD runtime.
+      biweave_mm_.clear_modality_bank();
+
       rt_->unload_hsaco(mod_);
       rt_->shutdown();
     }
     rt_.reset();
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      kv_pool_.reset();
+    }
+    page_table_stride_ = 0;
     vram_allocated_bytes_ = 0;
     weights_vram_bytes_ = 0;
     kv_vram_bytes_ = 0;
@@ -779,19 +372,33 @@ class Dory2AqlEngine {
   [[nodiscard]] bool load_ast_audio_tagger(const std::filesystem::path& model_dir, std::string& err) {
     return biweave_mm_.load_ast_audio_tagger(model_dir, err);
   }
+  [[nodiscard]] biweave_gpu::BiweaveGpuOptions make_biweave_gpu_opts() const {
+    biweave_gpu::BiweaveGpuOptions g{};
+    g.backend = biweave_gpu::BiweaveGpuBackend::Aql;
+    g.require_gpu = false;
+    g.external_aql_runtime = rt_.get();
+    if (const char* env_hsaco = std::getenv("ANNUL_BIWEAVE_HSACO"); env_hsaco && *env_hsaco) {
+      g.module_path = env_hsaco;
+    } else {
+      g.module_path = !opts_.hsaco_path.empty() ? opts_.hsaco_path : opts_.cubin_path;
+    }
+    return g;
+  }
   [[nodiscard]] bool load_biweave_vision_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       int32_t max_image_tokens,
       std::string& err) {
     return biweave_mm_.load_biweave_vision_model(
-        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err);
+        trunk_path, projector_path, max_image_tokens, cfg_.hidden_size, err,
+        make_biweave_gpu_opts());
   }
   [[nodiscard]] bool load_biweave_audio_model(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       std::string& err) {
-    return biweave_mm_.load_biweave_audio_model(trunk_path, projector_path, cfg_.hidden_size, err);
+    return biweave_mm_.load_biweave_audio_model(
+        trunk_path, projector_path, cfg_.hidden_size, err, make_biweave_gpu_opts());
   }
   [[nodiscard]] size_t vision_host_weights_bytes() const noexcept {
     return biweave_mm_.vision_host_weights_bytes();
@@ -850,6 +457,10 @@ class Dory2AqlEngine {
   [[nodiscard]] size_t kv_vram_bytes() const noexcept { return kv_vram_bytes_; }
   [[nodiscard]] size_t gdp_vram_bytes() const noexcept { return gdp_vram_bytes_; }
   [[nodiscard]] size_t scratch_vram_bytes() const noexcept { return scratch_vram_bytes_; }
+  [[nodiscard]] Dory2KvPoolStats kv_pool_stats() const noexcept {
+    std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+    return kv_pool_.stats();
+  }
   [[nodiscard]] std::string device_name() const {
     if (!rt_ || !rt_->is_initialized()) return "uninitialized";
     const auto& n = rt_->node();
@@ -860,14 +471,90 @@ class Dory2AqlEngine {
     return (slot >= 0 && slot < static_cast<int32_t>(slots_.size())) ? slots_[slot].pos : 0;
   }
 
+  [[nodiscard]] bool compute_embed_tokens_rms(
+      size_t sample_rows, float& out_rms, std::string& err) const {
+    if (!loaded_) {
+      err = "dory2-aql: engine not loaded";
+      return false;
+    }
+    return compute_strided_embed_tokens_rms(
+        cfg_.vocab_size, sample_rows,
+        [this](int32_t tok, float* dst, std::string&) {
+          gather_embedding_row(tok, dst);
+          return true;
+        },
+        out_rms, err);
+  }
+
+  // -------------------------------------------------------------------------
+  // Public Auxiliary AQL Surface (for Pixtral gfx1151/gfx1201 Vision Acceleration)
+  // Shares rt_, mod_, kernarg_slab_, and unified max_vram_mib tracking.
+  // -------------------------------------------------------------------------
+  [[nodiscard]] bool alloc_aux_uma_buffer(
+      size_t bytes, catalyst::KfdBuffer& out, std::string& err) {
+    if (!rt_ || !rt_->is_initialized()) {
+      err = "dory2-aql: runtime not initialized";
+      return false;
+    }
+    return alloc_gpu_buf(bytes, out, err, /*host_staging=*/false);
+  }
+
+  [[nodiscard]] std::unique_lock<std::mutex> acquire_aux_submit_lock() const {
+    return std::unique_lock<std::mutex>(aql_submit_mu_);
+  }
+
+  void free_aux_uma_buffer(catalyst::KfdBuffer& buf) noexcept {
+    std::lock_guard<std::mutex> vram_lk(vram_mu_);
+    const size_t sz = buf.size;
+    if (rt_ && rt_->is_initialized() && buf.valid()) {
+      rt_->free_buffer(buf);
+    } else {
+      buf = {};
+    }
+    if (vram_allocated_bytes_ >= sz) {
+      vram_allocated_bytes_ -= sz;
+    } else {
+      vram_allocated_bytes_ = 0u;
+    }
+  }
+
+  [[nodiscard]] const catalyst::AqlKernelInfo* find_kernel(const char* name) const noexcept {
+    if (!rt_ || !rt_->is_initialized() || !name) return nullptr;
+    return mod_.find_kernel(name);
+  }
+
+  template <typename... Args>
+  [[nodiscard]] bool enqueue_aux_kernel(
+      const catalyst::AqlKernelInfo* kern,
+      uint32_t gx, uint32_t gy, uint32_t gz,
+      uint16_t bx, uint16_t by, uint16_t bz,
+      std::string& err,
+      Args... args) {
+    if (!loaded_ || !kern) {
+      err = "dory2-aql: invalid engine state or null aux kernel";
+      return false;
+    }
+    return enqueue_kernel(kern, gx, gy, gz, bx, by, bz, err, args...);
+  }
+
+  [[nodiscard]] bool flush_aux_burst(bool wait_completion, std::string& err) {
+    if (!loaded_) {
+      err = "dory2-aql: engine not loaded";
+      return false;
+    }
+    return flush_burst(wait_completion, err);
+  }
+
   [[nodiscard]] bool reset_slot(int32_t slot, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid slot index";
       return false;
     }
     auto& sl = slots_[slot];
     sl.pos = 0;
-    if (!erase_slot_snapshots(slot, err)) return false;
+    if (!erase_slot_snapshots_locked(slot, err)) return false;
+    if (!truncate_slot_kv_pages(slot, 0, err)) return false;
     const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
     const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
     if (!enqueue_kernel(k_zero_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -884,6 +571,7 @@ class Dory2AqlEngine {
   // -------------------------------------------------------------------------
   [[nodiscard]] bool snapshot_slot(
       int32_t slot, const std::string& snapshot_id, int32_t& out_pos, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid slot index";
       return false;
@@ -975,22 +663,55 @@ class Dory2AqlEngine {
     std::memcpy(snap.gdp_s.data(), d_snap_gdp_s_stage_.cpu_ptr, bytes_s);
     std::memcpy(snap.gdp_conv.data(), d_snap_gdp_conv_stage_.cpu_ptr, bytes_c);
     out_pos = snap.pos;
-    snapshots_[snapshot_id] = std::move(snap);
+    {
+      std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+      snapshots_[snapshot_id] = std::move(snap);
+    }
     return true;
+  }
+
+  bool erase_snapshot(std::string_view snapshot_id) noexcept {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
+    std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+    const auto it = snapshots_.find(std::string(snapshot_id));
+    if (it == snapshots_.end()) return false;
+    if (it->second.on_device && rt_) {
+      std::string dummy;
+      (void)flush_burst(true, dummy);
+    }
+    free_snapshot(it->second);
+    snapshots_.erase(it);
+    return true;
+  }
+
+  void erase_slot_snapshots(int32_t slot) noexcept {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
+    std::string dummy;
+    (void)erase_slot_snapshots_locked(slot, dummy);
+  }
+
+  [[nodiscard]] size_t snapshot_count() const noexcept {
+    std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+    return snapshots_.size();
   }
 
   [[nodiscard]] bool rewind_slot(
       int32_t slot, const std::string& snapshot_id, int32_t& out_pos, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid slot index";
       return false;
     }
-    const auto it = snapshots_.find(snapshot_id);
-    if (it == snapshots_.end()) {
-      err = "dory2-aql: unknown snapshot_id: " + snapshot_id;
-      return false;
+    SlotSnapshot snap{};
+    {
+      std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
+      const auto it = snapshots_.find(snapshot_id);
+      if (it == snapshots_.end()) {
+        err = "dory2-aql: unknown snapshot_id: " + snapshot_id;
+        return false;
+      }
+      snap = it->second;
     }
-    const auto& snap = it->second;
     auto& sl = slots_[slot];
     if (snap.slot != slot) {
       err = "dory2-aql: snapshot '" + snapshot_id + "' belongs to slot " +
@@ -1013,6 +734,7 @@ class Dory2AqlEngine {
                                     snap.gdp_conv_dev.va, sl.gdp_conv.va, n_c)) {
         return false;
       }
+      if (!truncate_slot_kv_pages(slot, snap.pos, err)) return false;
       sl.pos = snap.pos;
       out_pos = snap.pos;
       return true;
@@ -1033,18 +755,132 @@ class Dory2AqlEngine {
                                   d_snap_gdp_conv_stage_.va, sl.gdp_conv.va, n_c)) {
       return false;
     }
+    if (!truncate_slot_kv_pages(slot, snap.pos, err)) return false;
     if (!flush_burst(true, err)) return false;
     sl.pos = snap.pos;
     out_pos = snap.pos;
     return true;
   }
 
+  // Copies live prefix KV [0 .. src.pos) across all 15 virtual FullAttn layers plus full
+  // GDP recurrent/conv state from src_slot -> dst_slot (GPU-resident D2D, stream-ordered).
+  [[nodiscard]] bool clone_slot_prefix(
+      int32_t src_slot, int32_t dst_slot, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
+    if (!loaded_ ||
+        src_slot < 0 || src_slot >= static_cast<int32_t>(slots_.size()) ||
+        dst_slot < 0 || dst_slot >= static_cast<int32_t>(slots_.size()) ||
+        src_slot == dst_slot) {
+      err = "dory2-aql: invalid src/dst slot index for clone_slot_prefix";
+      return false;
+    }
+    if (!erase_slot_snapshots_locked(dst_slot, err)) return false;
+
+    const auto& src = slots_[src_slot];
+    auto& dst = slots_[dst_slot];
+    if (is_elastic_kv()) {
+      bool dirty = false;
+      {
+        std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+        dirty = kv_pool_.truncate_slot(dst_slot, src.pos);
+        bool ensure_dirty = false;
+        if (!kv_pool_.ensure_pages(dst_slot, src.pos, ensure_dirty, err)) {
+          (void)kv_pool_.truncate_slot(dst_slot, dst.pos);
+          return false;
+        }
+        dirty = dirty || ensure_dirty;
+      }
+      if (dirty) {
+        if (!sync_page_table_slot(dst_slot, err)) return false;
+      }
+    }
+    const uint32_t n_s = static_cast<uint32_t>(kNumVirtualGdp * kGdpSFloats);
+    const uint32_t n_c = static_cast<uint32_t>(kNumVirtualGdp * kGdpConvFloats);
+    if (!enqueue_kernel(k_copy_f32_, (n_s + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                        src.gdp_s.va, dst.gdp_s.va, n_s) ||
+        !enqueue_kernel_nobarrier(k_copy_f32_, (n_c + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                                  src.gdp_conv.va, dst.gdp_conv.va, n_c)) {
+      return false;
+    }
+    if (src.pos > 0) {
+      const size_t k_layer_bytes = kv_k_layer_bytes();
+      const size_t v_layer_bytes = kv_v_layer_bytes();
+      if (is_elastic_kv()) {
+        const int32_t n_pages = (src.pos + kDory2KvPageTokens - 1) / kDory2KvPageTokens;
+        const size_t k_page_bytes = static_cast<size_t>(kDory2KvPageTokens) * kv_k_row_bytes();
+        const size_t v_page_bytes = static_cast<size_t>(kDory2KvPageTokens) * kv_v_row_bytes();
+        std::vector<int32_t> src_pages(static_cast<size_t>(n_pages));
+        std::vector<int32_t> dst_pages(static_cast<size_t>(n_pages));
+        {
+          std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+          const int32_t* srow = kv_pool_.slot_row(src_slot);
+          const int32_t* drow = kv_pool_.slot_row(dst_slot);
+          std::memcpy(src_pages.data(), srow, static_cast<size_t>(n_pages) * sizeof(int32_t));
+          std::memcpy(dst_pages.data(), drow, static_cast<size_t>(n_pages) * sizeof(int32_t));
+        }
+        for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+          const uint64_t k_layer_base = k_pool_.va + static_cast<size_t>(vattn) * k_layer_bytes;
+          const uint64_t v_layer_base = v_pool_.va + static_cast<size_t>(vattn) * v_layer_bytes;
+          for (int32_t lp = 0; lp < n_pages;) {
+            const int32_t src_pp = src_pages[static_cast<size_t>(lp)];
+            const int32_t dst_pp = dst_pages[static_cast<size_t>(lp)];
+            if (src_pp < 0 || dst_pp < 0) {
+              err = "dory2-aql: unmapped page in clone_slot_prefix";
+              return false;
+            }
+            int32_t run = 1;
+            while (lp + run < n_pages &&
+                   src_pages[static_cast<size_t>(lp + run)] == src_pp + run &&
+                   dst_pages[static_cast<size_t>(lp + run)] == dst_pp + run) {
+              ++run;
+            }
+            const uint32_t k_f32 = static_cast<uint32_t>(
+                (static_cast<size_t>(run) * k_page_bytes) / sizeof(float));
+            const uint32_t v_f32 = static_cast<uint32_t>(
+                (static_cast<size_t>(run) * v_page_bytes) / sizeof(float));
+            if (!enqueue_kernel_nobarrier(
+                    k_copy_f32_, (k_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    k_layer_base + static_cast<size_t>(src_pp) * k_page_bytes,
+                    k_layer_base + static_cast<size_t>(dst_pp) * k_page_bytes, k_f32) ||
+                !enqueue_kernel_nobarrier(
+                    k_copy_f32_, (v_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                    v_layer_base + static_cast<size_t>(src_pp) * v_page_bytes,
+                    v_layer_base + static_cast<size_t>(dst_pp) * v_page_bytes, v_f32)) {
+              return false;
+            }
+            lp += run;
+          }
+        }
+      } else {
+        const uint32_t k_f32 =
+            static_cast<uint32_t>((static_cast<size_t>(src.pos) * kv_k_row_bytes()) / sizeof(float));
+        const uint32_t v_f32 =
+            static_cast<uint32_t>((static_cast<size_t>(src.pos) * kv_v_row_bytes()) / sizeof(float));
+        const uint32_t k_grid = (k_f32 + 1023u) / 1024u;
+        const uint32_t v_grid = (v_f32 + 1023u) / 1024u;
+        for (int32_t vattn = 0; vattn < kNumVirtualAttn; ++vattn) {
+          const size_t k_off = static_cast<size_t>(vattn) * k_layer_bytes;
+          const size_t v_off = static_cast<size_t>(vattn) * v_layer_bytes;
+          if (!enqueue_kernel_nobarrier(k_copy_f32_, k_grid, 1u, 1u, 256u, 1u, 1u, err,
+                                        src.k_cache.va + k_off, dst.k_cache.va + k_off, k_f32) ||
+              !enqueue_kernel_nobarrier(k_copy_f32_, v_grid, 1u, 1u, 256u, 1u, 1u, err,
+                                        src.v_cache.va + v_off, dst.v_cache.va + v_off, v_f32)) {
+            return false;
+          }
+        }
+      }
+    }
+    dst.pos = src.pos;
+    return true;
+  }
+
   // -------------------------------------------------------------------------
-  // Primitive 1 & Core Forward: Tokens + Optional DoryTelemetry (z4/s3/s4/z3_full/h_final)
+  // Primitive 1 & Core Forward: Multimodal Sequence + Optional DoryTelemetry (z4/s3/s4/z3_full/h_final/L37)
   // -------------------------------------------------------------------------
-  [[nodiscard]] bool forward_tokens_with_telemetry(
+  [[nodiscard]] bool forward_sequence_with_telemetry(
       int32_t slot,
       std::span<const int32_t> tokens,
+      std::span<const Dory2MediaSpan> media_spans,
       int32_t loops,
       std::span<const int32_t> option_token_ids,
       bool compute_z3_full,
@@ -1054,7 +890,7 @@ class Dory2AqlEngine {
       std::vector<std::vector<float>>* out_all_logits = nullptr,
       std::map<std::string, HessianSpace>* hessians = nullptr,
       bool linear_depth_weighting = false,
-      bool return_hidden = false) {
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
     if (!loaded_) {
       err = "dory2-aql: engine not loaded";
       return false;
@@ -1071,11 +907,16 @@ class Dory2AqlEngine {
       err = "dory2-aql: option_token_ids exceeds max " + std::to_string(kMaxOptionIds);
       return false;
     }
+    if (!validate_dory2_media_spans(tokens.size(), media_spans, err)) return false;
     if (tokens.empty()) return true;
 
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     auto& sl = slots_[slot];
     if (sl.pos + static_cast<int32_t>(tokens.size()) > opts_.max_ctx) {
       err = "dory2-aql: sequence exceeds max_ctx (" + std::to_string(opts_.max_ctx) + ")";
+      return false;
+    }
+    if (!ensure_slot_kv_pages(slot, sl.pos + static_cast<int32_t>(tokens.size()), err)) {
       return false;
     }
 
@@ -1087,23 +928,53 @@ class Dory2AqlEngine {
 
     const bool want_tel = (out_telemetry != nullptr);
     const bool want_z3 = want_tel && compute_z3_full && (loops >= 2) && (n_opts > 0u);
-    const bool want_h = want_tel && return_hidden;
+    const bool want_last_hidden = want_tel && hidden_capture.capture_last_hidden;
+    const bool want_l37_mean = want_tel && hidden_capture.capture_l37_mean;
+    const size_t l37_start =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? hidden_capture.l37_pool_start
+            : 0u;
+    const size_t l37_end =
+        (hidden_capture.l37_pool_end > hidden_capture.l37_pool_start &&
+         hidden_capture.l37_pool_start < tokens.size())
+            ? std::min(hidden_capture.l37_pool_end, tokens.size())
+            : tokens.size();
+    std::vector<double> l37_sum(want_l37_mean ? 3072u : 0u, 0.0);
+    size_t l37_count = 0u;
     const int32_t total = static_cast<int32_t>(tokens.size());
+    size_t span_idx = 0u;
     Dory2BiweaveMultimodal::ScopedScatterClear mm_clear_guard{&biweave_mm_};
 
     for (int32_t off = 0; off < total; off += opts_.max_chunk) {
       const int32_t chunk = std::min(opts_.max_chunk, total - off);
       const bool is_last_chunk = (off + chunk == total);
 
-      // 1. Gather embeddings on host directly into CPU-coherent HostStaging buffer.
+      // 1. Gather hard-token embeddings OR scatter soft-token embeddings directly into HostStaging.
       auto* emb_dst = reinterpret_cast<float*>(d_emb_stage_.cpu_ptr);
       for (int32_t t = 0; t < chunk; ++t) {
-        const int32_t tok = tokens[static_cast<size_t>(off + t)];
-        if (tok < 0 || tok >= cfg_.vocab_size) {
-          err = "dory2-aql: token id out of range: " + std::to_string(tok);
-          return false;
+        const size_t seq_pos = static_cast<size_t>(off + t);
+        while (span_idx < media_spans.size() &&
+               seq_pos >= static_cast<size_t>(media_spans[span_idx].soft_start) +
+                              media_spans[span_idx].soft_len) {
+          ++span_idx;
         }
-        gather_embedding_row(tok, emb_dst + static_cast<size_t>(t) * 3072u);
+        float* row_dst = emb_dst + static_cast<size_t>(t) * 3072u;
+        if (span_idx < media_spans.size() &&
+            seq_pos >= static_cast<size_t>(media_spans[span_idx].soft_start) &&
+            seq_pos < static_cast<size_t>(media_spans[span_idx].soft_start) +
+                          media_spans[span_idx].soft_len) {
+          const size_t rel = seq_pos - static_cast<size_t>(media_spans[span_idx].soft_start);
+          std::memcpy(row_dst, media_spans[span_idx].embeddings + rel * 3072u,
+                      3072u * sizeof(float));
+        } else {
+          const int32_t tok = tokens[seq_pos];
+          if (tok < 0 || tok >= cfg_.vocab_size) {
+            err = "dory2-aql: token id out of range: " + std::to_string(tok);
+            return false;
+          }
+          gather_embedding_row(tok, row_dst);
+        }
       }
       if (biweave_mm_.has_pending_scatter()) {
         if (!biweave_mm_.apply_chunk_scatter(emb_dst, off, chunk, total, cfg_.hidden_size, err)) {
@@ -1125,13 +996,26 @@ class Dory2AqlEngine {
       // 2. Run 52-layer ELR forward on GPU for `chunk` tokens starting at `sl.pos`.
       const bool capture_s3_s4 = is_last_chunk && want_tel && (loops >= 2);
       const bool do_z3_probe = is_last_chunk && want_z3;
+      uint32_t l37_local_start = 0u;
+      uint32_t l37_local_count = 0u;
+      if (want_l37_mean) {
+        const size_t c_lo = static_cast<size_t>(off);
+        const size_t c_hi = c_lo + static_cast<size_t>(chunk);
+        const size_t ov_lo = std::max(c_lo, l37_start);
+        const size_t ov_hi = std::min(c_hi, l37_end);
+        if (ov_hi > ov_lo) {
+          l37_local_start = static_cast<uint32_t>(ov_lo - c_lo);
+          l37_local_count = static_cast<uint32_t>(ov_hi - ov_lo);
+        }
+      }
       if (!run_chunk_gpu(sl, slot, chunk, sl.pos, loops, capture_s3_s4, do_z3_probe, n_opts,
-                         hessians, linear_depth_weighting, err)) {
+                         hessians, linear_depth_weighting, err, l37_local_start,
+                         l37_local_count)) {
         return false;
       }
       sl.pos += chunk;
 
-      if (is_last_chunk && want_h) {
+      if (is_last_chunk && want_last_hidden) {
         const uint64_t h_va = d_hidden_.va + static_cast<size_t>(chunk - 1) * 3072u * sizeof(float);
         if (!enqueue_kernel(k_copy_f32_, (3072u + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                             h_va, d_h_final_stage_.va, 3072u)) {
@@ -1141,18 +1025,39 @@ class Dory2AqlEngine {
 
       // 3. LM Head projections.
       if (out_all_logits != nullptr) {
-        for (int32_t t = 0; t < chunk; ++t) {
-          const uint64_t h_va = d_hidden_.va + static_cast<size_t>(t) * 3072u * sizeof(float);
-          if (hessians) {
-            if (!record_hessian(*hessians, "lm_head.in_x", h_va, 1u, 3072u, err)) return false;
+        const size_t vocab = static_cast<size_t>(cfg_.vocab_size);
+        if (hessians == nullptr && chunk > 1) {
+          if (!ensure_batch_logits_buf(err)) return false;
+          for (int32_t off_t = 0; off_t < chunk;
+               off_t += static_cast<int32_t>(kBatchLogitsChunk)) {
+            const uint32_t mb = static_cast<uint32_t>(
+                std::min<int32_t>(static_cast<int32_t>(kBatchLogitsChunk), chunk - off_t));
+            const uint64_t h_va =
+                d_hidden_.va + static_cast<size_t>(off_t) * 3072u * sizeof(float);
+            if (!launch_linear(lm_head_, h_va, 0ull, d_batch_logits_.va, mb, 0u, 0u, 0u, err) ||
+                !flush_burst(true, err)) {
+              return false;
+            }
+            const auto* src = reinterpret_cast<const float*>(d_batch_logits_.cpu_ptr);
+            for (uint32_t i = 0u; i < mb; ++i) {
+              out_all_logits->emplace_back(src + static_cast<size_t>(i) * vocab,
+                                           src + static_cast<size_t>(i + 1u) * vocab);
+            }
           }
-          if (!launch_linear(lm_head_, h_va, 0ull, d_logits_.va, 1u, 0u, 0u, 0u, err)) {
-            return false;
+        } else {
+          for (int32_t t = 0; t < chunk; ++t) {
+            const uint64_t h_va = d_hidden_.va + static_cast<size_t>(t) * 3072u * sizeof(float);
+            if (hessians) {
+              if (!record_hessian(*hessians, "lm_head.in_x", h_va, 1u, 3072u, err)) return false;
+            }
+            if (!launch_linear(lm_head_, h_va, 0ull, d_logits_.va, 1u, 0u, 0u, 0u, err)) {
+              return false;
+            }
+            if (!flush_burst(true, err)) return false;
+            std::vector<float> lv(vocab);
+            std::memcpy(lv.data(), d_logits_.cpu_ptr, lv.size() * sizeof(float));
+            out_all_logits->push_back(std::move(lv));
           }
-          if (!flush_burst(true, err)) return false;
-          std::vector<float> lv(static_cast<size_t>(cfg_.vocab_size));
-          std::memcpy(lv.data(), d_logits_.cpu_ptr, lv.size() * sizeof(float));
-          out_all_logits->push_back(std::move(lv));
         }
         if (is_last_chunk && out_last_logits != nullptr && !out_all_logits->empty()) {
           *out_last_logits = out_all_logits->back();
@@ -1184,6 +1089,17 @@ class Dory2AqlEngine {
         }
         if (!flush_burst(true, err)) return false;
       }
+
+      if (l37_local_count > 0u) {
+        const auto* h37 = reinterpret_cast<const float*>(d_emb_stage_.cpu_ptr);
+        for (uint32_t r = 0u; r < l37_local_count; ++r) {
+          const float* row = h37 + static_cast<size_t>(r) * 3072u;
+          for (size_t d = 0u; d < 3072u; ++d) {
+            l37_sum[d] += static_cast<double>(row[d]);
+          }
+        }
+        l37_count += l37_local_count;
+      }
     }
 
     // 4. Populate DoryTelemetryResult on host.
@@ -1203,9 +1119,10 @@ class Dory2AqlEngine {
         tel.cos_s3_s4 = 1.0;
       }
 
-      if (want_h) {
+      if (want_last_hidden) {
         tel.h_final.resize(3072u);
         std::memcpy(tel.h_final.data(), d_h_final_stage_.cpu_ptr, 3072u * sizeof(float));
+        tel.last_hidden = tel.h_final;
       }
 
       if (n_opts > 0u) {
@@ -1243,10 +1160,57 @@ class Dory2AqlEngine {
           }
         }
       }
+      if (want_l37_mean && l37_count > 0u) {
+        tel.l37_mean_hidden.resize(3072u);
+        const double inv_n = 1.0 / static_cast<double>(l37_count);
+        for (size_t d = 0u; d < 3072u; ++d) {
+          tel.l37_mean_hidden[d] = static_cast<float>(l37_sum[d] * inv_n);
+        }
+      }
       *out_telemetry = std::move(tel);
     }
 
     return true;
+  }
+
+  [[nodiscard]] bool forward_tokens_with_telemetry(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::span<const int32_t> option_token_ids,
+      bool compute_z3_full,
+      std::vector<float>* out_last_logits,
+      DoryTelemetryResult* out_telemetry,
+      std::string& err,
+      std::vector<std::vector<float>>* out_all_logits = nullptr,
+      std::map<std::string, HessianSpace>* hessians = nullptr,
+      bool linear_depth_weighting = false,
+      const DoryHiddenCaptureOptions& hidden_capture = {}) {
+    return forward_sequence_with_telemetry(
+        slot, tokens, {}, loops, option_token_ids, compute_z3_full,
+        out_last_logits, out_telemetry, err, out_all_logits, hessians,
+        linear_depth_weighting, hidden_capture);
+  }
+
+  [[nodiscard]] bool forward_tokens_with_telemetry(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::span<const int32_t> option_token_ids,
+      bool compute_z3_full,
+      std::vector<float>* out_last_logits,
+      DoryTelemetryResult* out_telemetry,
+      std::string& err,
+      std::vector<std::vector<float>>* out_all_logits,
+      std::map<std::string, HessianSpace>* hessians,
+      bool linear_depth_weighting,
+      bool return_hidden) {
+    DoryHiddenCaptureOptions hcap{};
+    hcap.capture_last_hidden = return_hidden;
+    return forward_sequence_with_telemetry(
+        slot, tokens, {}, loops, option_token_ids, compute_z3_full,
+        out_last_logits, out_telemetry, err, out_all_logits, hessians,
+        linear_depth_weighting, hcap);
   }
 
   // -------------------------------------------------------------------------
@@ -1269,6 +1233,7 @@ class Dory2AqlEngine {
       err = "dory2-aql: loops must be 1..4";
       return false;
     }
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     const size_t B = items.size();
     if (B > static_cast<size_t>(opts_.max_chunk)) {
       err = "dory2-aql: forward_batch_1tok batch size exceeds max_chunk";
@@ -1297,6 +1262,19 @@ class Dory2AqlEngine {
       if (it.option_token_ids.size() > kMaxOptionIds) {
         err = "dory2-aql: option_token_ids exceeds max in forward_batch_1tok";
         return false;
+      }
+    }
+    if (is_elastic_kv()) {
+      for (size_t b = 0; b < B; ++b) {
+        const int32_t sl_idx = items[b].slot;
+        if (!ensure_slot_kv_pages(sl_idx, slots_[static_cast<size_t>(sl_idx)].pos + 1, err)) {
+          std::string rb_err;
+          for (size_t k = 0; k < b; ++k) {
+            const int32_t prev_sl = items[k].slot;
+            (void)truncate_slot_kv_pages(prev_sl, slots_[static_cast<size_t>(prev_sl)].pos, rb_err);
+          }
+          return false;
+        }
       }
     }
 
@@ -1425,6 +1403,7 @@ class Dory2AqlEngine {
         }
         if (slices[b].return_hidden) {
           tel.h_final.assign(hf_all + b * 3072u, hf_all + (b + 1u) * 3072u);
+          tel.last_hidden = tel.h_final;
         }
       }
     } else if (out_logits == nullptr) {
@@ -1434,7 +1413,7 @@ class Dory2AqlEngine {
   }
 
   // -------------------------------------------------------------------------
-  // Batched Multi-Slot Zero-Generated-Token Prompt Scoring (C=32 Rocket!)
+  // Batched Multi-Slot Zero-Generated-Token Prompt Scoring (C=32 Rocket + L37/h_51!)
   // -------------------------------------------------------------------------
   [[nodiscard]] bool flush_pending(std::string& err) {
     if (!loaded_) return true;
@@ -1457,12 +1436,17 @@ class Dory2AqlEngine {
       err = "dory2-aql: loops must be 1..4";
       return false;
     }
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (biweave_mm_.has_pending_scatter() && items.size() != 1u) {
       err = "dory2-aql: multimodal scatter requires single-item score_batch_prompts";
       return false;
     }
     const size_t B = items.size();
     std::vector<uint8_t> seen(slots_.size(), 0u);
+    std::vector<std::vector<double>> l37_sums(B);
+    std::vector<size_t> l37_counts(B, 0u);
+    std::vector<size_t> l37_starts(B, 0u);
+    std::vector<size_t> l37_ends(B, 0u);
     for (size_t b = 0; b < B; ++b) {
       const auto& it = items[b];
       if (it.tokens.empty()) {
@@ -1486,9 +1470,26 @@ class Dory2AqlEngine {
         err = "dory2-aql: option_token_ids exceeds max in score_batch_prompts";
         return false;
       }
-      for (int32_t tok : it.tokens) {
-        if (tok < 0 || tok >= cfg_.vocab_size) {
-          err = "dory2-aql: token id out of range in score_batch_prompts";
+      if (!validate_dory2_media_spans(it.tokens.size(), it.media_spans, err)) return false;
+      if (it.capture_l37_mean) {
+        l37_sums[b].assign(3072u, 0.0);
+        const bool has_span =
+            (it.l37_pool_end > it.l37_pool_start && it.l37_pool_start < it.tokens.size());
+        l37_starts[b] = has_span ? it.l37_pool_start : 0u;
+        l37_ends[b] = has_span ? std::min(it.l37_pool_end, it.tokens.size()) : it.tokens.size();
+      }
+    }
+    if (is_elastic_kv()) {
+      for (size_t b = 0; b < B; ++b) {
+        const auto& it = items[b];
+        const int32_t req_len =
+            slots_[static_cast<size_t>(it.slot)].pos + static_cast<int32_t>(it.tokens.size());
+        if (!ensure_slot_kv_pages(it.slot, req_len, err)) {
+          std::string rb_err;
+          for (size_t k = 0; k < b; ++k) {
+            const int32_t prev_sl = items[k].slot;
+            (void)truncate_slot_kv_pages(prev_sl, slots_[static_cast<size_t>(prev_sl)].pos, rb_err);
+          }
           return false;
         }
       }
@@ -1516,27 +1517,50 @@ class Dory2AqlEngine {
       }
       if (active.empty()) break;
 
-      const size_t n_pack = std::min(active.size(), max_chunk);
-      std::vector<size_t> take(n_pack, 0u);
+      std::vector<size_t> pack_items;
+      std::vector<size_t> take;
       if (total_rem <= max_chunk) {
-        for (size_t i = 0; i < n_pack; ++i) {
-          take[i] = items[active[i]].tokens.size() - consumed[active[i]];
+        pack_items = active;
+        take.reserve(active.size());
+        for (size_t b : active) {
+          take.push_back(items[b].tokens.size() - consumed[b]);
         }
       } else {
-        const size_t fair = std::max<size_t>(1u, max_chunk / n_pack);
+        // Pack complete slots up to max_chunk first so tails are not shredded into tiny chunks.
         size_t used = 0u;
-        for (size_t i = 0; i < n_pack; ++i) {
-          const size_t rem = items[active[i]].tokens.size() - consumed[active[i]];
-          take[i] = std::min(rem, fair);
-          used += take[i];
+        std::vector<uint8_t> picked(active.size(), 0u);
+        for (size_t i = 0; i < active.size(); ++i) {
+          const size_t b = active[i];
+          const size_t rem = items[b].tokens.size() - consumed[b];
+          if (used + rem <= max_chunk) {
+            pack_items.push_back(b);
+            take.push_back(rem);
+            used += rem;
+            picked[i] = 1u;
+          }
         }
-        for (size_t i = 0; i < n_pack && used < max_chunk; ++i) {
-          const size_t rem = items[active[i]].tokens.size() - consumed[active[i]];
-          const size_t add = std::min(rem - take[i], max_chunk - used);
-          take[i] += add;
-          used += add;
+        if (pack_items.empty()) {
+          const size_t b = active[0];
+          const size_t rem = items[b].tokens.size() - consumed[b];
+          pack_items.push_back(b);
+          take.push_back(std::min(rem, max_chunk));
+        } else if (used < max_chunk) {
+          const size_t rem_budget = max_chunk - used;
+          if (rem_budget >= 64u) {
+            for (size_t i = 0; i < active.size(); ++i) {
+              if (picked[i]) continue;
+              const size_t b = active[i];
+              const size_t rem = items[b].tokens.size() - consumed[b];
+              if (rem > rem_budget && (rem - rem_budget) >= 64u) {
+                pack_items.push_back(b);
+                take.push_back(rem_budget);
+                break;
+              }
+            }
+          }
         }
       }
+      const size_t n_pack = pack_items.size();
 
       std::vector<PackedSlice> slices;
       slices.reserve(n_pack);
@@ -1548,17 +1572,46 @@ class Dory2AqlEngine {
       bool all_len1 = true;
       uint32_t n_finals = 0u;
       bool any_h_final = false;
+      bool any_l37_in_chunk = false;
+      std::vector<size_t> slice_seq_off(n_pack, 0u);
 
       for (size_t i = 0; i < n_pack; ++i) {
-        const size_t b = active[i];
+        const size_t b = pack_items[i];
         const auto& it = items[b];
         const uint32_t len = static_cast<uint32_t>(take[i]);
         if (len != 1u) all_len1 = false;
         const uint32_t start_pos = static_cast<uint32_t>(slots_[static_cast<size_t>(it.slot)].pos);
         const bool is_fin = (consumed[b] + len == it.tokens.size());
+        slice_seq_off[i] = consumed[b];
+        if (it.capture_l37_mean) {
+          const size_t ov_lo = std::max(consumed[b], l37_starts[b]);
+          const size_t ov_hi = std::min(consumed[b] + len, l37_ends[b]);
+          if (ov_hi > ov_lo) any_l37_in_chunk = true;
+        }
+        size_t sp_idx = 0u;
         for (uint32_t t = 0u; t < len; ++t) {
-          gather_embedding_row(it.tokens[consumed[b] + t],
-                               emb_dst + static_cast<size_t>(tok_cursor + t) * 3072u);
+          const size_t seq_pos = consumed[b] + t;
+          float* row_dst = emb_dst + static_cast<size_t>(tok_cursor + t) * 3072u;
+          while (sp_idx < it.media_spans.size() &&
+                 seq_pos >= static_cast<size_t>(it.media_spans[sp_idx].soft_start) +
+                                it.media_spans[sp_idx].soft_len) {
+            ++sp_idx;
+          }
+          if (sp_idx < it.media_spans.size() &&
+              seq_pos >= static_cast<size_t>(it.media_spans[sp_idx].soft_start) &&
+              seq_pos < static_cast<size_t>(it.media_spans[sp_idx].soft_start) +
+                            it.media_spans[sp_idx].soft_len) {
+            const size_t rel = seq_pos - static_cast<size_t>(it.media_spans[sp_idx].soft_start);
+            std::memcpy(row_dst, it.media_spans[sp_idx].embeddings + rel * 3072u,
+                        3072u * sizeof(float));
+          } else {
+            const int32_t tok = it.tokens[seq_pos];
+            if (tok < 0 || tok >= cfg_.vocab_size) {
+              err = "dory2-aql: token id out of range in score_batch_prompts";
+              return false;
+            }
+            gather_embedding_row(tok, row_dst);
+          }
         }
         if (biweave_mm_.has_pending_scatter()) {
           if (!biweave_mm_.apply_chunk_scatter(
@@ -1604,7 +1657,7 @@ class Dory2AqlEngine {
       if (!run_packed_chunk_gpu(
               slices, tok_cursor, all_len1, loops,
               [&](size_t idx) { return items[idx].option_token_ids; },
-              z3_opts_out, err)) {
+              z3_opts_out, err, any_l37_in_chunk)) {
         return false;
       }
       for (const auto& ps : slices) {
@@ -1626,6 +1679,32 @@ class Dory2AqlEngine {
                 out_telemetry, err)) {
           return false;
         }
+      } else {
+        if (!flush_burst(true, err)) return false;
+      }
+
+      if (any_l37_in_chunk) {
+        const auto* h37_all = reinterpret_cast<const float*>(d_emb_stage_.cpu_ptr);
+        for (size_t i = 0; i < slices.size(); ++i) {
+          const auto& ps = slices[i];
+          const size_t b = ps.item_idx;
+          if (!items[b].capture_l37_mean) continue;
+          const size_t s_lo = slice_seq_off[i];
+          const size_t s_hi = s_lo + ps.tok_len;
+          const size_t ov_lo = std::max(s_lo, l37_starts[b]);
+          const size_t ov_hi = std::min(s_hi, l37_ends[b]);
+          for (size_t p = ov_lo; p < ov_hi; ++p) {
+            const size_t row_idx = ps.tok_off + (p - s_lo);
+            const float* row = h37_all + row_idx * 3072u;
+            for (size_t d = 0u; d < 3072u; ++d) {
+              l37_sums[b][d] += static_cast<double>(row[d]);
+            }
+            ++l37_counts[b];
+          }
+        }
+      }
+
+      if (n_finals > 0u) {
         const auto* s3_all = reinterpret_cast<const float*>(d_batch_s3_.cpu_ptr);
         const auto* s4_all = reinterpret_cast<const float*>(d_batch_s4_.cpu_ptr);
         const auto* hf_all = reinterpret_cast<const float*>(d_batch_h_final_.cpu_ptr);
@@ -1645,10 +1724,16 @@ class Dory2AqlEngine {
           if (ps.return_hidden) {
             const float* src_h = hf_all + static_cast<size_t>(ps.final_rank) * 3072u;
             tel.h_final.assign(src_h, src_h + 3072u);
+            tel.last_hidden = tel.h_final;
+          }
+          if (items[ps.item_idx].capture_l37_mean && l37_counts[ps.item_idx] > 0u) {
+            tel.l37_mean_hidden.resize(3072u);
+            const double inv_n = 1.0 / static_cast<double>(l37_counts[ps.item_idx]);
+            for (size_t d = 0u; d < 3072u; ++d) {
+              tel.l37_mean_hidden[d] = static_cast<float>(l37_sums[ps.item_idx][d] * inv_n);
+            }
           }
         }
-      } else {
-        if (!flush_burst(true, err)) return false;
       }
     }
     return true;
@@ -1664,14 +1749,15 @@ class Dory2AqlEngine {
       std::string& err,
       std::map<std::string, HessianSpace>* hessians = nullptr,
       bool linear_depth_weighting = false) {
-    return forward_tokens_with_telemetry(
-        slot, tokens, loops, {}, false, out_last_logits, nullptr, err,
+    return forward_sequence_with_telemetry(
+        slot, tokens, {}, loops, {}, false, out_last_logits, nullptr, err,
         out_all_logits, hessians, linear_depth_weighting);
   }
 
   // Fast single-token greedy decode step (submits ONE burst, reads 4-byte argmax).
   [[nodiscard]] bool decode_token_argmax(
       int32_t slot, int32_t token, int32_t loops, int32_t& out_next_token, std::string& err) {
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
     if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
       err = "dory2-aql: invalid engine/slot";
       return false;
@@ -1681,6 +1767,7 @@ class Dory2AqlEngine {
       err = "dory2-aql: context full";
       return false;
     }
+    if (!ensure_slot_kv_pages(slot, sl.pos + 1, err)) return false;
     gather_embedding_row(token, reinterpret_cast<float*>(d_emb_stage_.cpu_ptr));
     reinterpret_cast<int32_t*>(d_batch_slots_.cpu_ptr)[0] = slot;
     reinterpret_cast<uint32_t*>(d_batch_pos_.cpu_ptr)[0] = static_cast<uint32_t>(sl.pos);
@@ -1706,11 +1793,101 @@ class Dory2AqlEngine {
     return true;
   }
 
+  // Wave-2 Roofline: Reusable GPU-resident speculative checkpoint (0 alloc/free after first round).
+  void spec_clear_checkpoint(int32_t slot) noexcept {
+    if (slot < 0) return;
+    erase_snapshot("__w2_spec_s" + std::to_string(slot));
+  }
+
+  [[nodiscard]] bool spec_save_checkpoint(int32_t slot, int32_t /*draft_loops*/, std::string& err) {
+    int32_t out_p = 0;
+    return snapshot_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+  }
+
+  [[nodiscard]] bool spec_rewind_to_checkpoint(
+      int32_t slot, std::string& err, bool /*full_loop_restore*/ = false) {
+    int32_t out_p = 0;
+    return rewind_slot(slot, "__w2_spec_s" + std::to_string(slot), out_p, err);
+  }
+
+  // Wave-2 Roofline: Fast batched greedy verify (single MR8 lm_head pass + device argmax, 32 B readback!).
+  [[nodiscard]] bool forward_tokens_argmax_batch(
+      int32_t slot,
+      std::span<const int32_t> tokens,
+      int32_t loops,
+      std::vector<int32_t>& out_argmax_ids,
+      std::string& err) {
+    out_argmax_ids.clear();
+    if (tokens.empty()) return true;
+    std::lock_guard<std::mutex> aql_lk(aql_submit_mu_);
+    if (!loaded_ || slot < 0 || slot >= static_cast<int32_t>(slots_.size())) {
+      err = "dory2-aql: invalid engine/slot";
+      return false;
+    }
+    if (loops < 1 || loops > 4) {
+      err = "dory2-aql: loops must be 1..4";
+      return false;
+    }
+    auto& sl = slots_[slot];
+    const int32_t total = static_cast<int32_t>(tokens.size());
+    if (sl.pos + total > opts_.max_ctx) {
+      err = "dory2-aql: sequence exceeds max_ctx";
+      return false;
+    }
+    for (int32_t tok : tokens) {
+      if (tok < 0 || tok >= cfg_.vocab_size) {
+        err = "dory2-aql: token id out of range";
+        return false;
+      }
+    }
+    if (!ensure_batch_logits_buf(err)) return false;
+    if (!ensure_slot_kv_pages(slot, sl.pos + total, err)) return false;
+    out_argmax_ids.resize(static_cast<size_t>(total));
+    const uint32_t vocab = static_cast<uint32_t>(cfg_.vocab_size);
+    const int32_t max_step = std::min<int32_t>(opts_.max_chunk, static_cast<int32_t>(kBatchLogitsChunk));
+    for (int32_t off = 0; off < total; off += max_step) {
+      const int32_t chunk = std::min<int32_t>(max_step, total - off);
+      float* stage = reinterpret_cast<float*>(d_emb_stage_.cpu_ptr);
+      for (int32_t i = 0; i < chunk; ++i) {
+        gather_embedding_row(tokens[static_cast<size_t>(off + i)], stage + static_cast<size_t>(i) * 3072u);
+      }
+      std::atomic_thread_fence(std::memory_order_release);
+      const uint32_t n_emb = static_cast<uint32_t>(chunk) * 3072u;
+      if (!enqueue_kernel(k_copy_f32_, (n_emb + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          d_emb_stage_.va, d_hidden_.va, n_emb) ||
+          !run_chunk_gpu(sl, slot, chunk, sl.pos, loops, false, false, 0u, nullptr, false, err)) {
+        return false;
+      }
+      sl.pos += chunk;
+      const uint32_t mb = static_cast<uint32_t>(chunk);
+      if (!launch_linear(lm_head_, d_hidden_.va, 0ull, d_batch_logits_.va, mb, 0u, 0u, 0u, err) ||
+          !enqueue_kernel(k_argmax_, mb, 1u, 1u, 256u, 1u, 1u, err,
+                          d_batch_logits_.va, d_argmax_.va, vocab) ||
+          !flush_burst(true, err)) {
+        return false;
+      }
+      const auto* ids = reinterpret_cast<const int32_t*>(d_argmax_.cpu_ptr);
+      for (int32_t i = 0; i < chunk; ++i) {
+        out_argmax_ids[static_cast<size_t>(off + i)] = ids[i];
+      }
+    }
+    return true;
+  }
+
   // -------------------------------------------------------------------------
-  // 4. Built-in Host FP32 Oracle Parity Check (K=1 & K=4)
+  // 4. Built-in Host FP32 Oracle Parity Check (Text & Multimodal, K=1 & K=4)
   // -------------------------------------------------------------------------
   [[nodiscard]] bool run_parity_check(
       std::span<const int32_t> tokens,
+      int32_t loops,
+      std::vector<ParityPositionStats>& out_stats,
+      std::string& err) {
+    return run_multimodal_parity_check(tokens, {}, loops, out_stats, err);
+  }
+
+  [[nodiscard]] bool run_multimodal_parity_check(
+      std::span<const int32_t> tokens,
+      std::span<const Dory2MediaSpan> media_spans,
       int32_t loops,
       std::vector<ParityPositionStats>& out_stats,
       std::string& err) {
@@ -1719,186 +1896,29 @@ class Dory2AqlEngine {
       err = "parity-check against FP32 host oracle requires safetensors or weights-f32-dir";
       return false;
     }
+    if (!validate_dory2_media_spans(tokens.size(), media_spans, err)) return false;
     if (!reset_slot(0, err)) return false;
 
     std::vector<std::vector<float>> gpu_logits;
-    if (!forward_tokens(0, tokens, loops, nullptr, &gpu_logits, err)) return false;
-
-    std::unordered_map<std::string, ShardTensor> host_cache;
-    StockTensorLoader host_load = [&](const std::string& name, ShardTensor& t, std::string& e) -> bool {
-      if (const auto it = host_cache.find(name); it != host_cache.end()) {
-        t = it->second;
-        return true;
-      }
-      if (!load_host_tensor_f32(name, t.values, &t.shape, e)) return false;
-      host_cache.emplace(name, t);
-      return true;
-    };
-
-    ShardTensor m0w, m0b, m2w, m2b, entry_norm, base_alpha;
-    if (!host_load("model.loop_conditioner.mlp.0.weight", m0w, err) ||
-        !host_load("model.loop_conditioner.mlp.0.bias", m0b, err) ||
-        !host_load("model.loop_conditioner.mlp.2.weight", m2w, err) ||
-        !host_load("model.loop_conditioner.mlp.2.bias", m2b, err) ||
-        !host_load("model.loop_seam.entry_norm.weight", entry_norm, err) ||
-        !host_load("model.state_update.base_alpha_raw", base_alpha, err)) {
+    if (!forward_sequence_with_telemetry(
+            0, tokens, media_spans, loops, {}, false, nullptr, nullptr, err, &gpu_logits)) {
       return false;
     }
-    std::vector<float> lm_w_vals;
-    if (!load_host_tensor_f32("lm_head.weight", lm_w_vals, nullptr, err)) return false;
 
-    auto mt_lm_head = [&](std::span<const float> h) -> std::vector<float> {
-      const size_t vocab = static_cast<size_t>(cfg_.vocab_size);
-      std::vector<float> out(vocab);
-      const unsigned n_threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
-      std::vector<std::thread> workers;
-      workers.reserve(n_threads);
-      const size_t chunk = (vocab + n_threads - 1u) / n_threads;
-      for (unsigned tid = 0; tid < n_threads; ++tid) {
-        const size_t r0 = tid * chunk;
-        const size_t r1 = std::min(vocab, r0 + chunk);
-        workers.emplace_back([&, r0, r1]() {
-          for (size_t o = r0; o < r1; ++o) {
-            float acc = 0.0f;
-            const float* row = lm_w_vals.data() + o * 3072u;
-            for (size_t i = 0; i < 3072u; ++i) acc += row[i] * h[i];
-            out[o] = acc;
-          }
-        });
-      }
-      for (auto& th : workers) th.join();
-      return out;
+    StockTensorLoader host_load = [this](const std::string& name, ShardTensor& t, std::string& e) -> bool {
+      return load_host_tensor_f32(name, t.values, &t.shape, e);
     };
-
-    std::vector<std::vector<float>> conds;
-    for (int32_t d = 1; d <= loops; ++d) {
-      auto c = stock_conditioning_vector(
-          static_cast<double>(d) / static_cast<double>(loops),
-          static_cast<double>(loops) / 4.0,
-          m0w.values, m0b.values, m2w.values, m2b.values, err);
-      if (c.size() != 256u) return false;
-      conds.push_back(std::move(c));
-    }
-
-    auto seam_affine = [&](const std::string& prefix, std::span<const float> x,
-                           std::vector<float>& y) -> bool {
-      ShardTensor w, b;
-      if (!host_load(prefix + ".weight", w, err) || !host_load(prefix + ".bias", b, err)) return false;
-      y = gemv_row_major(w.values, x, 3072, static_cast<int32_t>(x.size()));
-      for (size_t i = 0; i < 3072u; ++i) y[i] += b.values[i];
+    auto embed_fn = [this](int32_t tok, float* dst, std::string& e) -> bool {
+      if (tok < 0 || tok >= cfg_.vocab_size) {
+        e = "dory2-aql: token id out of range";
+        return false;
+      }
+      gather_embedding_row(tok, dst);
       return true;
     };
-
-    Dory2SequenceCache outer;
-    struct HostLoopCache {
-      std::map<int32_t, GdpState> gdp;
-      std::map<int32_t, AttnCache> attn;
-    };
-    std::vector<HostLoopCache> rec_caches(static_cast<size_t>(loops));
-
-    for (size_t pos = 0; pos < tokens.size(); ++pos) {
-      std::vector<float> emb(3072);
-      gather_embedding_row(tokens[pos], emb.data());
-      std::vector<float> hidden(3072);
-      if (loops == 1) {
-        if (!stock_k1_token_forward(emb, host_load, cfg_.layer_types, conds[0], outer,
-                                    hidden, 1e-5f, err)) {
-          return false;
-        }
-      } else {
-        std::vector<float> h_in(3072);
-        if (!stock_input_block_forward(emb, host_load, cfg_.layer_types, &outer.gdp_states,
-                                       &outer.attn_caches, h_in, nullptr, 1e-5f, err)) {
-          return false;
-        }
-        std::vector<float> state = h_in;
-        for (int32_t depth = 0; depth < loops; ++depth) {
-          const auto& c = conds[static_cast<size_t>(depth)];
-          auto& hc = rec_caches[static_cast<size_t>(depth)];
-          std::vector<float> loop_input(3072);
-          for (size_t i = 0; i < 3072u; ++i) loop_input[i] = state[i] + h_in[i];
-          std::vector<float> cur = loop_input;
-          if (depth > 0) {
-            const auto nrm = rms_norm_pre(loop_input, entry_norm.values, 1e-5f);
-            std::vector<float> eg, eb, im;
-            if (!seam_affine("model.loop_seam.entry_gamma", c, eg) ||
-                !seam_affine("model.loop_seam.entry_beta", c, eb) ||
-                !seam_affine("model.loop_seam.input_mix", c, im)) {
-              return false;
-            }
-            for (size_t i = 0; i < 3072u; ++i) {
-              cur[i] = (1.0f + eg[i]) * nrm[i] + eb[i] + im[i] * h_in[i];
-            }
-          }
-          for (int32_t layer = 14; layer < 38; ++layer) {
-            const auto& ltype = cfg_.layer_types[static_cast<size_t>(layer)];
-            GdpState dummy;
-            GdpState* gp = &dummy;
-            AttnCache* ap = nullptr;
-            if (ltype == "linear_attention") {
-              if (hc.gdp.find(layer) == hc.gdp.end()) {
-                hc.gdp.emplace(layer, GdpState::zero(kDory2GdpGeometry));
-              }
-              gp = &hc.gdp[layer];
-            } else if (ltype == "full_attention") {
-              ap = &hc.attn[layer];
-            }
-            std::vector<float> nxt(3072);
-            if (!stock_conditioned_layer_forward(cur, ltype, layer, host_load, c, *gp, ap,
-                                                 nxt, 1e-5f, err)) {
-              return false;
-            }
-            cur.swap(nxt);
-          }
-          std::vector<float> upd, ex;
-          if (!seam_affine("model.state_update.proj", loop_input, upd) ||
-              !seam_affine("model.loop_seam.exit_gate", c, ex)) {
-            return false;
-          }
-          const float prior = (depth == 0) ? 1.0f : 0.0f;
-          for (size_t i = 0; i < 3072u; ++i) {
-            const float b = gdp_sigmoid(upd[i]) * gdp_softplus(base_alpha.values[i]);
-            const float ns = state[i] + b * (cur[i] - state[i]);
-            state[i] += (prior + ex[i]) * (ns - state[i]);
-          }
-        }
-        if (!stock_output_k1(state, host_load, cfg_.layer_types, &outer.gdp_states,
-                             &outer.attn_caches, conds.back(), hidden, 1e-5f, err)) {
-          return false;
-        }
-        ++outer.tokens;
-      }
-
-      const auto cpu_logits = mt_lm_head(hidden);
-      const auto& gl = gpu_logits[pos];
-      double max_abs = 0.0, sq = 0.0;
-      for (size_t i = 0; i < cpu_logits.size(); ++i) {
-        const double d = std::abs(static_cast<double>(gl[i]) - static_cast<double>(cpu_logits[i]));
-        max_abs = std::max(max_abs, d);
-        sq += d * d;
-      }
-      auto top5 = [](const std::vector<float>& v) {
-        std::vector<int32_t> idx(v.size());
-        std::iota(idx.begin(), idx.end(), 0);
-        std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
-                          [&](int32_t a, int32_t b) { return v[a] > v[b]; });
-        idx.resize(5);
-        return idx;
-      };
-      const auto g5 = top5(gl);
-      const auto c5 = top5(cpu_logits);
-      ParityPositionStats st{};
-      st.pos = static_cast<int32_t>(pos);
-      st.token_id = tokens[pos];
-      st.max_abs = max_abs;
-      st.rmse = std::sqrt(sq / static_cast<double>(cpu_logits.size()));
-      st.gpu_top1 = g5[0];
-      st.cpu_top1 = c5[0];
-      st.top1_match = (g5[0] == c5[0]);
-      st.top5_match = (g5 == c5);
-      out_stats.push_back(st);
-    }
-    return true;
+    return compare_gpu_logits_against_host_fp32_oracle(
+        cfg_, std::move(host_load), std::move(embed_fn),
+        tokens, media_spans, loops, gpu_logits, out_stats, err);
   }
 
   // -------------------------------------------------------------------------
@@ -2174,8 +2194,8 @@ class Dory2AqlEngine {
 
   struct SlotState {
     int32_t pos = 0;
-    catalyst::KfdBuffer k_cache{};   // [15, max_ctx, 1024] FP16
-    catalyst::KfdBuffer v_cache{};   // [15, max_ctx, 1024] FP16
+    catalyst::KfdBuffer k_cache{};   // [15, max_ctx, kv_k_row_bytes()] FP16 or BlendQ TQ8
+    catalyst::KfdBuffer v_cache{};   // [15, max_ctx, kv_v_row_bytes()] FP16 or BlendQ TQ4
     catalyst::KfdBuffer gdp_s{};     // [56, 96*64*32] FP32
     catalyst::KfdBuffer gdp_conv{};  // [56, 3*11264] FP32
   };
@@ -2213,6 +2233,173 @@ class Dory2AqlEngine {
   static constexpr size_t kMaxBatchOpts = 4096u;
   static constexpr size_t kBatchLogitsChunk = 8u;
 
+  [[nodiscard]] bool is_blendq_kv() const noexcept {
+    return dory2_is_tq_kv(opts_.kv_quant);
+  }
+  [[nodiscard]] bool is_tq8_kv() const noexcept {
+    return opts_.kv_quant == Dory2KvQuant::TQ8;
+  }
+  [[nodiscard]] bool is_elastic_kv() const noexcept {
+    return opts_.elastic_kv && kv_pool_.active();
+  }
+  [[nodiscard]] size_t kv_k_row_bytes() const noexcept {
+    return dory2_kv_k_row_bytes(opts_.kv_quant);
+  }
+  [[nodiscard]] size_t kv_v_row_bytes() const noexcept {
+    return dory2_kv_v_row_bytes(opts_.kv_quant);
+  }
+  [[nodiscard]] size_t kv_layer_tokens() const noexcept {
+    return is_elastic_kv() ? static_cast<size_t>(kv_pool_.total_tokens())
+                           : static_cast<size_t>(opts_.max_ctx);
+  }
+  [[nodiscard]] size_t kv_k_layer_bytes() const noexcept {
+    return kv_layer_tokens() * kv_k_row_bytes();
+  }
+  [[nodiscard]] size_t kv_v_layer_bytes() const noexcept {
+    return kv_layer_tokens() * kv_v_row_bytes();
+  }
+  [[nodiscard]] uint64_t slot_k_base_va(int32_t slot) const noexcept {
+    return is_elastic_kv() ? k_pool_.va : slots_[static_cast<size_t>(slot)].k_cache.va;
+  }
+  [[nodiscard]] uint64_t slot_v_base_va(int32_t slot) const noexcept {
+    return is_elastic_kv() ? v_pool_.va : slots_[static_cast<size_t>(slot)].v_cache.va;
+  }
+  [[nodiscard]] uint64_t slot_page_table_va(int32_t slot) const noexcept {
+    if (!is_elastic_kv()) return 0ull;
+    return d_page_table_.va +
+           static_cast<size_t>(slot) * static_cast<size_t>(page_table_stride_) * sizeof(int32_t);
+  }
+
+  [[nodiscard]] bool sync_page_table_slot(int32_t slot, std::string& err) {
+    if (!is_elastic_kv()) return true;
+    const size_t stride = static_cast<size_t>(page_table_stride_);
+    const size_t row_off_i32 = static_cast<size_t>(slot) * stride;
+    const size_t row_off_bytes = row_off_i32 * sizeof(int32_t);
+    auto* stage_row = reinterpret_cast<int32_t*>(d_page_table_stage_.cpu_ptr) + row_off_i32;
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      const int32_t max_p = kv_pool_.max_pages_per_slot();
+      std::memcpy(stage_row, kv_pool_.slot_row(slot),
+                  static_cast<size_t>(max_p) * sizeof(int32_t));
+      for (size_t i = static_cast<size_t>(max_p); i < stride; ++i) stage_row[i] = -1;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    const uint32_t n_words = static_cast<uint32_t>(stride);
+    return enqueue_kernel(k_copy_f32_, (n_words + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          d_page_table_stage_.va + row_off_bytes,
+                          d_page_table_.va + row_off_bytes,
+                          n_words);
+  }
+
+  [[nodiscard]] bool ensure_slot_kv_pages(
+      int32_t slot, int32_t required_seq_len, std::string& err) {
+    if (!is_elastic_kv()) return true;
+    bool dirty = false;
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      if (!kv_pool_.ensure_pages(slot, required_seq_len, dirty, err)) {
+        (void)kv_pool_.truncate_slot(slot, slots_[static_cast<size_t>(slot)].pos);
+        return false;
+      }
+    }
+    if (dirty) {
+      if (!sync_page_table_slot(slot, err)) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool truncate_slot_kv_pages(
+      int32_t slot, int32_t keep_seq_len, std::string& err) {
+    if (!is_elastic_kv()) return true;
+    bool dirty = false;
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      dirty = kv_pool_.truncate_slot(slot, keep_seq_len);
+    }
+    if (dirty) {
+      if (!sync_page_table_slot(slot, err)) return false;
+    }
+    return true;
+  }
+
+  // Saves (to_backup=true) or restores (to_backup=false) logical tokens [start_pos, start_pos+tok_len)
+  // of virtual FullAttn layer 14 between slot KV cache (static or elastic paged) and d_z3_kv_*_post_.
+  [[nodiscard]] bool copy_z3_kv_slice(
+      int32_t slot, uint32_t start_pos, uint32_t tok_len, bool to_backup, std::string& err) {
+    if (tok_len == 0u) return true;
+    const size_t k_row_bytes = kv_k_row_bytes();
+    const size_t v_row_bytes = kv_v_row_bytes();
+    if (!is_elastic_kv()) {
+      const auto& sl = slots_[static_cast<size_t>(slot)];
+      const size_t kv_k_off =
+          static_cast<size_t>(14) * kv_k_layer_bytes() + static_cast<size_t>(start_pos) * k_row_bytes;
+      const size_t kv_v_off =
+          static_cast<size_t>(14) * kv_v_layer_bytes() + static_cast<size_t>(start_pos) * v_row_bytes;
+      const uint32_t kv_k_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(tok_len) * k_row_bytes) / sizeof(float));
+      const uint32_t kv_v_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(tok_len) * v_row_bytes) / sizeof(float));
+      const uint64_t k_src = to_backup ? (sl.k_cache.va + kv_k_off) : d_z3_kv_k_post_.va;
+      const uint64_t k_dst = to_backup ? d_z3_kv_k_post_.va : (sl.k_cache.va + kv_k_off);
+      const uint64_t v_src = to_backup ? (sl.v_cache.va + kv_v_off) : d_z3_kv_v_post_.va;
+      const uint64_t v_dst = to_backup ? d_z3_kv_v_post_.va : (sl.v_cache.va + kv_v_off);
+      return enqueue_kernel(k_copy_f32_, (kv_k_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            k_src, k_dst, kv_k_f32) &&
+             enqueue_kernel(k_copy_f32_, (kv_v_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                            v_src, v_dst, kv_v_f32);
+    }
+
+    const uint64_t k_layer_base = k_pool_.va + static_cast<size_t>(14) * kv_k_layer_bytes();
+    const uint64_t v_layer_base = v_pool_.va + static_cast<size_t>(14) * kv_v_layer_bytes();
+    const int32_t first_lp = static_cast<int32_t>(start_pos >> kDory2KvPageShift);
+    const int32_t last_lp = static_cast<int32_t>((start_pos + tok_len - 1u) >> kDory2KvPageShift);
+    std::vector<int32_t> pages(static_cast<size_t>(last_lp - first_lp + 1));
+    {
+      std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+      const int32_t* row = kv_pool_.slot_row(slot);
+      for (int32_t lp = first_lp; lp <= last_lp; ++lp) {
+        pages[static_cast<size_t>(lp - first_lp)] = row[lp];
+      }
+    }
+    uint32_t done = 0u;
+    bool first = true;
+    while (done < tok_len) {
+      const uint32_t logical_pos = start_pos + done;
+      const int32_t lp = static_cast<int32_t>(logical_pos >> kDory2KvPageShift);
+      const uint32_t in_page = logical_pos & static_cast<uint32_t>(kDory2KvPageMask);
+      const uint32_t take = std::min<uint32_t>(
+          tok_len - done, static_cast<uint32_t>(kDory2KvPageTokens) - in_page);
+      const int32_t pp = pages[static_cast<size_t>(lp - first_lp)];
+      if (pp < 0) {
+        err = "dory2-aql: unmapped page in copy_z3_kv_slice";
+        return false;
+      }
+      const size_t phys_tok =
+          (static_cast<size_t>(pp) << kDory2KvPageShift) | static_cast<size_t>(in_page);
+      const uint64_t k_pool_va = k_layer_base + phys_tok * k_row_bytes;
+      const uint64_t v_pool_va = v_layer_base + phys_tok * v_row_bytes;
+      const uint64_t k_bak_va = d_z3_kv_k_post_.va + static_cast<size_t>(done) * k_row_bytes;
+      const uint64_t v_bak_va = d_z3_kv_v_post_.va + static_cast<size_t>(done) * v_row_bytes;
+      const uint32_t k_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(take) * k_row_bytes) / sizeof(float));
+      const uint32_t v_f32 =
+          static_cast<uint32_t>((static_cast<size_t>(take) * v_row_bytes) / sizeof(float));
+      const uint64_t k_src = to_backup ? k_pool_va : k_bak_va;
+      const uint64_t k_dst = to_backup ? k_bak_va : k_pool_va;
+      const uint64_t v_src = to_backup ? v_pool_va : v_bak_va;
+      const uint64_t v_dst = to_backup ? v_bak_va : v_pool_va;
+      if (!enqueue_kernel_ex(first, k_copy_f32_, (k_f32 + 1023u) / 1024u, 1u, 1u,
+                             256u, 1u, 1u, err, k_src, k_dst, k_f32) ||
+          !enqueue_kernel_nobarrier(k_copy_f32_, (v_f32 + 1023u) / 1024u, 1u, 1u,
+                                    256u, 1u, 1u, err, v_src, v_dst, v_f32)) {
+        return false;
+      }
+      first = false;
+      done += take;
+    }
+    return true;
+  }
+
   static void compute_s3_s4_metrics(
       const float* s3, const float* s4, double& out_delta_norm, double& out_cos) noexcept {
     double dot = 0.0, n3 = 0.0, n4 = 0.0, diff2 = 0.0;
@@ -2244,6 +2431,7 @@ class Dory2AqlEngine {
   void free_matrix(AqlDeviceMatrix& m) noexcept {
     if (rt_) {
       rt_->free_buffer(m.data);
+      rt_->free_buffer(m.w_i8);
       rt_->free_buffer(m.scales);
       rt_->free_buffer(m.suh);
       rt_->free_buffer(m.helix_v);
@@ -2254,6 +2442,7 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool alloc_gpu_buf(
       size_t bytes, catalyst::KfdBuffer& out, std::string& err, bool host_staging = false) {
+    std::lock_guard<std::mutex> vram_lk(vram_mu_);
     const size_t aligned = std::max<size_t>((bytes + 4095u) & ~size_t{4095u}, 4096u);
     const size_t cap_bytes = opts_.max_vram_mib * 1024ull * 1024ull;
     if (cap_bytes > 0u && vram_allocated_bytes_ + aligned > cap_bytes) {
@@ -2311,7 +2500,8 @@ class Dory2AqlEngine {
     snap.gdp_conv.clear();
   }
 
-  [[nodiscard]] bool erase_slot_snapshots(int32_t slot, std::string& err) {
+  [[nodiscard]] bool erase_slot_snapshots_locked(int32_t slot, std::string& err) {
+    std::lock_guard<std::mutex> snap_lk(snapshots_mu_);
     bool has_dev = false;
     for (const auto& kv : snapshots_) {
       if (kv.second.slot == slot && kv.second.on_device) {
@@ -2415,6 +2605,35 @@ class Dory2AqlEngine {
       }
       return true;
     };
+    // Optional Wave C & Wave-2 Roofline kernels (gracefully fall back on older hsacos).
+    k_unpack_t5p5_i8_ = mod_.find_kernel("k_dory2_unpack_t5p5_i8");
+    k_gemm_i8_wmma_ = mod_.find_kernel("k_dory2_gemm_i8_wmma");
+    k_gemv_fitq2_t5p5_mr8_quad_ = mod_.find_kernel("k_dory2_gemv_fitq2_t5p5_mr8_quad");
+    k_gemv_q8_0_soa_mr8_ = mod_.find_kernel("k_dory2_gemv_q8_0_soa_mr8");
+    k_gemv_bf16_mr8_pair_ = mod_.find_kernel("k_dory2_gemv_bf16_mr8_pair");
+    k_relu2_fitq2_prep_x_ = mod_.find_kernel("k_dory2_relu2_fitq2_prep_x");
+    if (is_blendq_kv()) {
+      const char* sfx = is_tq8_kv() ? "_tq8" : "_blendq";
+      if (!(req((std::string("k_dory2_kv_append") + sfx).c_str(), k_kv_append_blendq_) &&
+            req((std::string("k_dory2_kv_append") + sfx + "_batched").c_str(),
+                k_kv_append_blendq_batched_) &&
+            req((std::string("k_dory2_gqa_decode_fast") + sfx).c_str(),
+                k_gqa_decode_fast_blendq_) &&
+            req((std::string("k_dory2_gqa_attn") + sfx).c_str(), k_gqa_attn_blendq_) &&
+            req((std::string("k_dory2_gqa_attn_batched") + sfx).c_str(),
+                k_gqa_attn_batched_blendq_) &&
+            req((std::string("k_dory2_gqa_prefill_fa2") + sfx).c_str(),
+                k_gqa_prefill_fa2_blendq_))) {
+        return false;
+      }
+    } else {
+      k_kv_append_blendq_ = mod_.find_kernel("k_dory2_kv_append_blendq");
+      k_kv_append_blendq_batched_ = mod_.find_kernel("k_dory2_kv_append_blendq_batched");
+      k_gqa_decode_fast_blendq_ = mod_.find_kernel("k_dory2_gqa_decode_fast_blendq");
+      k_gqa_attn_blendq_ = mod_.find_kernel("k_dory2_gqa_attn_blendq");
+      k_gqa_attn_batched_blendq_ = mod_.find_kernel("k_dory2_gqa_attn_batched_blendq");
+      k_gqa_prefill_fa2_blendq_ = mod_.find_kernel("k_dory2_gqa_prefill_fa2_blendq");
+    }
     return req("k_dory2_copy_f32", k_copy_f32_) &&
            req("k_dory2_zero_f32", k_zero_f32_) &&
            req("k_dory2_gather_rows_f32", k_gather_rows_f32_) &&
@@ -3047,19 +3266,48 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool allocate_runtime_state(std::string& err) {
     slots_.resize(static_cast<size_t>(opts_.num_slots));
-    const size_t kv_bytes_per_slot =
-        static_cast<size_t>(kNumVirtualAttn) * static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
     const size_t gdp_s_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpSFloats * sizeof(float);
     const size_t gdp_c_bytes = static_cast<size_t>(kNumVirtualGdp) * kGdpConvFloats * sizeof(float);
+
+    if (opts_.elastic_kv) {
+      {
+        std::lock_guard<std::mutex> kv_lk(kv_pool_mu_);
+        if (!kv_pool_.init(opts_.num_slots, opts_.max_ctx, opts_.kv_pool_tokens, err)) {
+          return false;
+        }
+      }
+      page_table_stride_ = (kv_pool_.max_pages_per_slot() + 3) & ~3;
+      const size_t k_pool_bytes = static_cast<size_t>(kNumVirtualAttn) * kv_k_layer_bytes();
+      const size_t v_pool_bytes = static_cast<size_t>(kNumVirtualAttn) * kv_v_layer_bytes();
+      const size_t pt_bytes = static_cast<size_t>(opts_.num_slots) *
+                              static_cast<size_t>(page_table_stride_) * sizeof(int32_t);
+      if (!alloc_gpu_buf(k_pool_bytes, k_pool_, err, false) ||
+          !alloc_gpu_buf(v_pool_bytes, v_pool_, err, false) ||
+          !alloc_gpu_buf(pt_bytes, d_page_table_, err, false)) {
+        return false;
+      }
+      kv_vram_bytes_ += k_pool_.size + v_pool_.size + d_page_table_.size;
+      if (!alloc_gpu_buf(pt_bytes, d_page_table_stage_, err, true)) {
+        return false;
+      }
+      scratch_vram_bytes_ += d_page_table_stage_.size;
+      std::memset(d_page_table_stage_.cpu_ptr, 0xFF, pt_bytes);
+      std::memset(d_page_table_.cpu_ptr, 0xFF, pt_bytes);
+    }
+
+    const size_t k_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * kv_k_layer_bytes();
+    const size_t v_bytes_per_slot = static_cast<size_t>(kNumVirtualAttn) * kv_v_layer_bytes();
 
     for (int32_t s = 0; s < opts_.num_slots; ++s) {
       auto& sl = slots_[static_cast<size_t>(s)];
       sl.pos = 0;
-      if (!alloc_gpu_buf(kv_bytes_per_slot, sl.k_cache, err, false) ||
-          !alloc_gpu_buf(kv_bytes_per_slot, sl.v_cache, err, false)) {
-        return false;
+      if (!opts_.elastic_kv) {
+        if (!alloc_gpu_buf(k_bytes_per_slot, sl.k_cache, err, false) ||
+            !alloc_gpu_buf(v_bytes_per_slot, sl.v_cache, err, false)) {
+          return false;
+        }
+        kv_vram_bytes_ += sl.k_cache.size + sl.v_cache.size;
       }
-      kv_vram_bytes_ += sl.k_cache.size + sl.v_cache.size;
       if (!alloc_gpu_buf(gdp_s_bytes, sl.gdp_s, err, false) ||
           !alloc_gpu_buf(gdp_c_bytes, sl.gdp_conv, err, false)) {
         return false;
@@ -3129,8 +3377,8 @@ class Dory2AqlEngine {
            alloc_gpu_s(z3_gdp_c_bytes, d_z3_gdp_conv_) &&
            alloc_gpu_s(z3_gdp_s_bytes, d_z3_gdp_s_post_) &&
            alloc_gpu_s(z3_gdp_c_bytes, d_z3_gdp_conv_post_) &&
-           alloc_gpu_s(C * 1024u * 2u, d_z3_kv_k_post_) &&
-           alloc_gpu_s(C * 1024u * 2u, d_z3_kv_v_post_) &&
+           alloc_gpu_s(C * kv_k_row_bytes(), d_z3_kv_k_post_) &&
+           alloc_gpu_s(C * kv_v_row_bytes(), d_z3_kv_v_post_) &&
            alloc_host_s(kMaxBatchOpts * sizeof(int32_t), d_opt_ids_) &&
            alloc_host_s(kMaxBatchOpts * sizeof(int32_t), d_opt_row_ids_) &&
            alloc_host_s(kMaxBatchOpts * sizeof(float), d_z4_opt_logits_) &&
@@ -3147,6 +3395,20 @@ class Dory2AqlEngine {
            alloc_host_s(max_b * 3072u * sizeof(float), d_batch_s4_) &&
            alloc_host_s(max_b * 3072u * sizeof(float), d_batch_h_final_);
     if (!ok) return false;
+    // Load-time GPU pre-unpack of T5P5 weights into disjoint per-matrix INT8 tile buffers when
+    // UMA headroom allows (eliminates runtime unpack traffic + restores main_bar=false overlap).
+    if (!preunpack_t5p5_matrices(err)) {
+      return false;
+    }
+    const size_t t5p5_scratch_bytes =
+        (k_unpack_t5p5_i8_ != nullptr && k_gemm_i8_wmma_ != nullptr)
+            ? max_t5p5_scratch_bytes()
+            : 0u;
+    if (t5p5_scratch_bytes > 0u) {
+      if (!alloc_gpu_s(t5p5_scratch_bytes, d_t5p5_w_i8_)) {
+        return false;
+      }
+    }
     auto* ps = reinterpret_cast<uint64_t*>(d_slot_gdp_s_ptrs_.cpu_ptr);
     auto* pc = reinterpret_cast<uint64_t*>(d_slot_gdp_conv_ptrs_.cpu_ptr);
     auto* pk = reinterpret_cast<uint64_t*>(d_slot_kv_k_ptrs_.cpu_ptr);
@@ -3154,8 +3416,8 @@ class Dory2AqlEngine {
     for (size_t s = 0; s < slots_.size(); ++s) {
       ps[s] = slots_[s].gdp_s.va;
       pc[s] = slots_[s].gdp_conv.va;
-      pk[s] = slots_[s].k_cache.va;
-      pv[s] = slots_[s].v_cache.va;
+      pk[s] = is_elastic_kv() ? k_pool_.va : slots_[s].k_cache.va;
+      pv[s] = is_elastic_kv() ? v_pool_.va : slots_[s].v_cache.va;
     }
     std::atomic_thread_fence(std::memory_order_release);
     return true;
@@ -3291,6 +3553,115 @@ class Dory2AqlEngine {
     return true;
   }
 
+  // Wave-2 Roofline Default: keep native 6.00-bpw T5P5 tiles (-25.0% LPDDR5X/GDDR6 weight traffic
+  // vs 8.00-bpw unpacked INT8) now that k_dory2_gemv_fitq2_t5p5_mr8_quad fuses up to 4 shared-SUH
+  // projections across M=1..8 in a single launch! Override via ANNUL_DORY2_PREUNPACK_I8=1.
+  [[nodiscard]] bool should_preunpack_t5p5() const noexcept {
+    if (k_unpack_t5p5_i8_ == nullptr || k_gemm_i8_wmma_ == nullptr) return false;
+    if (const char* env = std::getenv("ANNUL_DORY2_PREUNPACK_I8"); env != nullptr && env[0] != '\0') {
+      return env[0] == '1';
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool preunpack_t5p5_matrices(std::string& err) {
+    if (!should_preunpack_t5p5()) return true;
+    constexpr size_t kMaxMatrixBytes = 12288ull * 3072ull;       // 36 MiB cap per matrix
+    constexpr size_t kHeadroomReserve = 512ull * 1024ull * 1024ull;  // Keep >= 512 MiB free headroom
+    const size_t cap_bytes = opts_.max_vram_mib * 1024ull * 1024ull;
+
+    std::vector<AqlDeviceMatrix*> targets;
+    targets.reserve(layers_.size() * 8u + 2u);
+    auto push_layer = [&](LayerDeviceWeights& lw) {
+      AqlDeviceMatrix* mats[] = {
+          &lw.q_proj, &lw.k_proj, &lw.v_proj, &lw.o_proj,
+          &lw.z_proj, &lw.a_proj, &lw.b_proj,
+          &lw.up_proj, &lw.down_proj,
+          &lw.cond_down_proj, &lw.cond_up_proj};
+      for (AqlDeviceMatrix* m : mats) {
+        if (m->valid() && m->kind == MatrixKind::FTQ2 && m->fitq2_code_id == 5u && !m->w_i8.valid()) {
+          targets.push_back(m);
+        }
+      }
+    };
+    // Prioritize 4x-looped recurrent layers (14..37) first, then input (0..13) & output (38..51).
+    for (size_t l = 14u; l < std::min<size_t>(38u, layers_.size()); ++l) push_layer(layers_[l]);
+    for (size_t l = 0u; l < std::min<size_t>(14u, layers_.size()); ++l) push_layer(layers_[l]);
+    for (size_t l = 38u; l < layers_.size(); ++l) push_layer(layers_[l]);
+    if (state_update_proj_w_.valid() && state_update_proj_w_.kind == MatrixKind::FTQ2 &&
+        state_update_proj_w_.fitq2_code_id == 5u && !state_update_proj_w_.w_i8.valid()) {
+      targets.push_back(&state_update_proj_w_);
+    }
+    if (lm_head_.valid() && lm_head_.kind == MatrixKind::FTQ2 &&
+        lm_head_.fitq2_code_id == 5u && !lm_head_.w_i8.valid()) {
+      targets.push_back(&lm_head_);
+    }
+    if (targets.empty()) return true;
+
+    std::atomic_thread_fence(std::memory_order_release);
+    size_t unpacked_count = 0u;
+    size_t unpacked_bytes = 0u;
+    for (AqlDeviceMatrix* m : targets) {
+      const size_t raw_bytes = static_cast<size_t>(m->rows) * static_cast<size_t>(m->cols);
+      if (raw_bytes == 0u || raw_bytes > kMaxMatrixBytes) continue;
+      const size_t aligned = std::max<size_t>((raw_bytes + 4095u) & ~size_t{4095u}, 4096u);
+      if (cap_bytes > 0u && vram_allocated_bytes_ + aligned + kHeadroomReserve > cap_bytes) {
+        continue;
+      }
+      if (!alloc_gpu_buf(raw_bytes, m->w_i8, err, /*host_staging=*/false)) {
+        return false;
+      }
+      weights_vram_bytes_ += m->w_i8.size;
+      const uint32_t tiles_r = m->rows >> 4u;
+      const uint32_t n_ksup = m->cols >> 7u;
+      if (!enqueue_kernel_ex(
+              unpacked_count == 0u, k_unpack_t5p5_i8_, (n_ksup + 3u) / 4u, tiles_r, 1u,
+              128u, 1u, 1u, err,
+              m->data.va, m->w_i8.va, tiles_r, m->cols)) {
+        return false;
+      }
+      ++unpacked_count;
+      unpacked_bytes += m->w_i8.size;
+    }
+    if (unpacked_count > 0u) {
+      if (!flush_burst(true, err)) return false;
+      std::fprintf(stderr,
+                   "[dory2-aql] pre-unpacked %zu/%zu T5P5 matrices to INT8 (%.1f MiB; total UMA %.1f / %zu MiB)\n",
+                   unpacked_count, targets.size(),
+                   static_cast<double>(unpacked_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(vram_allocated_bytes_) / (1024.0 * 1024.0),
+                   opts_.max_vram_mib);
+    }
+    return true;
+  }
+
+  [[nodiscard]] size_t max_t5p5_scratch_bytes() const noexcept {
+    constexpr size_t kMaxScratch = 12288ull * 3072ull;  // 36 MiB (Dory2 MLP up/down)
+    size_t best = 0u;
+    auto consider = [&](const AqlDeviceMatrix& m) {
+      if (m.valid() && m.kind == MatrixKind::FTQ2 && m.fitq2_code_id == 5u && !m.w_i8.valid()) {
+        const size_t sz = static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols);
+        if (sz <= kMaxScratch && sz > best) best = sz;
+      }
+    };
+    for (const auto& lw : layers_) {
+      consider(lw.q_proj);
+      consider(lw.k_proj);
+      consider(lw.v_proj);
+      consider(lw.o_proj);
+      consider(lw.z_proj);
+      consider(lw.a_proj);
+      consider(lw.b_proj);
+      consider(lw.up_proj);
+      consider(lw.down_proj);
+      consider(lw.cond_down_proj);
+      consider(lw.cond_up_proj);
+    }
+    consider(state_update_proj_w_);
+    consider(lm_head_);
+    return best;
+  }
+
   [[nodiscard]] bool launch_fitq2_prepped(
       const AqlDeviceMatrix& mat,
       uint64_t bias_va,
@@ -3303,6 +3674,44 @@ class Dory2AqlEngine {
       bool barrier = true) {
     const uint32_t cid = mat.fitq2_code_id;
     const float centre = mat.fitq2_centre;
+    if (M >= 2u && cid == 5u && k_gemm_i8_wmma_ != nullptr && mat.w_i8.valid()) {
+      return enqueue_kernel_ex(
+          barrier, k_gemm_i8_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+          128u, 1u, 1u, err,
+          mat.w_i8.va, mat.scales.va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
+          bias_va, y_va, mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+    }
+    if (M >= 48u && cid == 5u &&
+        k_unpack_t5p5_i8_ != nullptr && k_gemm_i8_wmma_ != nullptr &&
+        d_t5p5_w_i8_.valid() &&
+        static_cast<size_t>(mat.rows) * static_cast<size_t>(mat.cols) <= d_t5p5_w_i8_.size) {
+      const uint32_t tiles_r = mat.rows >> 4u;
+      const uint32_t n_ksup = mat.cols >> 7u;
+      // Always barrier before unpack (protects shared d_t5p5_w_i8_ against prior sibling GEMM)
+      // and before GEMM (ensures unpack writes are visible in GL2/MALL).
+      if (!enqueue_kernel_ex(
+              true, k_unpack_t5p5_i8_, (n_ksup + 3u) / 4u, tiles_r, 1u,
+              128u, 1u, 1u, err,
+              mat.data.va, d_t5p5_w_i8_.va, tiles_r, mat.cols)) {
+        return false;
+      }
+      return enqueue_kernel_ex(
+          true, k_gemm_i8_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
+          128u, 1u, 1u, err,
+          d_t5p5_w_i8_.va, mat.scales.va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
+          bias_va, y_va, mat.rows, mat.cols, M, out_stride, col_offset, add_mode);
+    }
+    if (M >= 2u && M <= 8u && cid == 5u && bias_va == 0ull && add_mode == 0u &&
+        k_gemv_fitq2_t5p5_mr8_quad_ != nullptr) {
+      const uint32_t tgs = mat.rows >> 4u;
+      return enqueue_kernel_ex(
+          barrier, k_gemv_fitq2_t5p5_mr8_quad_, tgs, 1u, 1u, 256u, 1u, 1u, err,
+          mat.data.va, mat.scales.va, y_va, mat.rows, out_stride, col_offset,
+          uint64_t{0}, uint64_t{0}, uint64_t{0}, uint32_t{0}, uint32_t{0}, uint32_t{0},
+          uint64_t{0}, uint64_t{0}, uint64_t{0}, uint32_t{0}, uint32_t{0}, uint32_t{0},
+          uint64_t{0}, uint64_t{0}, uint64_t{0}, uint32_t{0}, uint32_t{0}, uint32_t{0},
+          tgs, tgs, tgs, d_fitq2_xq8_.va, d_fitq2_xds_.va, uint32_t{1u}, mat.cols, M);
+    }
     if (M >= 2u) {
       if (cid == 5u) {
         return enqueue_kernel_ex(
@@ -3396,7 +3805,14 @@ class Dory2AqlEngine {
         }
       }
       const bool eff_bar = skip_prep_x ? main_barrier : true;
-      if (M >= 8u) {
+      if (M >= 2u && M <= 8u && k_gemv_q8_0_soa_mr8_ != nullptr) {
+        if (!enqueue_kernel_ex(
+                eff_bar, k_gemv_q8_0_soa_mr8_, (mat.rows + 7u) / 8u, 1u, 1u, 128u, 1u, 1u, err,
+                mat.data.va, mat.scales.va, d_q8_x_i32_.va, d_q8_x_d_.va, bias_va, y_va,
+                mat.rows, mat.cols, M, out_stride, col_offset, add_mode)) {
+          return false;
+        }
+      } else if (M > 8u) {
         if (!enqueue_kernel_ex(
                 eff_bar, k_gemm_q8_0_soa_wmma_, (mat.rows + 63u) / 64u, (M + 63u) / 64u, 1u,
                 128u, 1u, 1u, err,
@@ -3475,6 +3891,7 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool run_layer_gpu(
       SlotState& sl,
+      int32_t slot_idx,
       int32_t layer_idx,
       int32_t depth,
       int32_t cond_slot_idx,
@@ -3586,15 +4003,89 @@ class Dory2AqlEngine {
       return true;
     };
 
+    auto try_t5p5_quad = [&](std::span<const AqlSharedProj> sp, bool& handled) -> bool {
+      handled = false;
+      if (T > 8u || k_gemv_fitq2_t5p5_mr8_quad_ == nullptr || sp.size() < 2u || sp.size() > 4u) return true;
+      const auto& m0 = *sp[0].mat;
+      if (m0.kind != MatrixKind::FTQ2 || m0.w_i8.valid() || m0.fitq2_code_id != 5u || m0.helix_rank > 0u) return true;
+      for (size_t i = 1u; i < sp.size(); ++i) {
+        const auto& mi = *sp[i].mat;
+        if (mi.kind != MatrixKind::FTQ2 || mi.w_i8.valid() || mi.fitq2_code_id != 5u ||
+            mi.helix_rank > 0u || !same_fitq2_suh(m0, mi)) {
+          return true;
+        }
+      }
+      const bool reuse = (prepped_ftq2 != nullptr && same_fitq2_suh(*prepped_ftq2, m0));
+      if (!reuse) {
+        const uint64_t suh_va = m0.fitq2_has_suh ? m0.suh.va : 0ull;
+        if (!enqueue_kernel(k_fitq2_prep_x_, (m0.cols + 1023u) / 1024u, T, 1u, 256u, 1u, 1u, err,
+                            mixer_in_va, suh_va, d_fitq2_xq8_.va, d_fitq2_xds_.va, T, m0.cols, m0.cols)) {
+          return false;
+        }
+        prepped_ftq2 = &m0;
+      }
+      AqlSharedProj p[4]{};
+      uint32_t pref[5]{0u, 0u, 0u, 0u, 0u};
+      for (size_t i = 0u; i < 4u; ++i) {
+        if (i < sp.size()) {
+          p[i] = sp[i];
+          pref[i + 1u] = pref[i] + (sp[i].mat->rows >> 4u);
+        } else {
+          p[i] = sp[0];
+          pref[i + 1u] = pref[i];
+        }
+      }
+      if (!enqueue_kernel_ex(!reuse || !any_sibling_launched, k_gemv_fitq2_t5p5_mr8_quad_,
+                             pref[sp.size()], (T + 7u) / 8u, 1u, 256u, 1u, 1u, err,
+                             p[0].mat->data.va, p[0].mat->scales.va, p[0].y_va, p[0].mat->rows, p[0].out_stride, p[0].col_offset,
+                             p[1].mat->data.va, p[1].mat->scales.va, p[1].y_va, p[1].mat->rows, p[1].out_stride, p[1].col_offset,
+                             p[2].mat->data.va, p[2].mat->scales.va, p[2].y_va, p[2].mat->rows, p[2].out_stride, p[2].col_offset,
+                             p[3].mat->data.va, p[3].mat->scales.va, p[3].y_va, p[3].mat->rows, p[3].out_stride, p[3].col_offset,
+                             pref[1], pref[2], pref[3], d_fitq2_xq8_.va, d_fitq2_xds_.va,
+                             static_cast<uint32_t>(sp.size()), m0.cols, T)) {
+        return false;
+      }
+      any_sibling_launched = true;
+      handled = true;
+      return true;
+    };
+
     // 3. Dispatch mixer
     if (lw.kind == LayerKind::Gdp) {
-      if (!launch_shared_in(lw.v_proj, d_conv_raw_.va, 11264u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_conv_raw_.va, 11264u, 9216u) ||
-          !launch_shared_in(lw.q_proj, d_conv_raw_.va, 11264u, 10752u) ||
-          !launch_shared_in(lw.z_proj, d_z_buf_.va, 0u, 0u) ||
-          !launch_shared_in(lw.a_proj, d_a_raw_.va, 0u, 0u) ||
-          !launch_shared_in(lw.b_proj, d_b_raw_.va, 0u, 0u)) {
-        return false;
+      const std::array<AqlSharedProj, 4> gdp_q = {{
+          {&lw.v_proj, d_conv_raw_.va, 11264u, 0u},
+          {&lw.k_proj, d_conv_raw_.va, 11264u, 9216u},
+          {&lw.q_proj, d_conv_raw_.va, 11264u, 10752u},
+          {&lw.z_proj, d_z_buf_.va, 0u, 0u},
+      }};
+      bool quad_done = false;
+      if (!try_t5p5_quad(gdp_q, quad_done)) return false;
+      if (!quad_done) {
+        if (!launch_shared_in(lw.v_proj, d_conv_raw_.va, 11264u, 0u) ||
+            !launch_shared_in(lw.k_proj, d_conv_raw_.va, 11264u, 9216u) ||
+            !launch_shared_in(lw.q_proj, d_conv_raw_.va, 11264u, 10752u) ||
+            !launch_shared_in(lw.z_proj, d_z_buf_.va, 0u, 0u)) {
+          return false;
+        }
+      }
+      if (T <= 256u && k_gemv_bf16_mr8_pair_ != nullptr &&
+          lw.a_proj.kind == MatrixKind::BF16 && lw.b_proj.kind == MatrixKind::BF16 &&
+          lw.a_proj.helix_rank == 0u && lw.b_proj.helix_rank == 0u &&
+          (lw.a_proj.rows + lw.b_proj.rows) <= 512u && (lw.a_proj.cols & 7u) == 0u) {
+        const uint32_t tot_r = lw.a_proj.rows + lw.b_proj.rows;
+        if (!enqueue_kernel_ex(!any_sibling_launched, k_gemv_bf16_mr8_pair_,
+                               (tot_r + 3u) / 4u, (T + 7u) / 8u, 1u, 128u, 1u, 1u, err,
+                               lw.a_proj.data.va, lw.b_proj.data.va,
+                               d_a_raw_.va, d_b_raw_.va, mixer_in_va,
+                               lw.a_proj.rows, lw.b_proj.rows, lw.a_proj.cols, T)) {
+          return false;
+        }
+        any_sibling_launched = true;
+      } else {
+        if (!launch_shared_in(lw.a_proj, d_a_raw_.va, 0u, 0u) ||
+            !launch_shared_in(lw.b_proj, d_b_raw_.va, 0u, 0u)) {
+          return false;
+        }
       }
 
       const int32_t vgdp = virtual_gdp_slot(layer_idx, depth);
@@ -3634,30 +4125,60 @@ class Dory2AqlEngine {
         return false;
       }
     } else if (lw.kind == LayerKind::FullAttn) {
-      if (!launch_shared_in(lw.q_proj, d_q_attn_.va, 0u, 0u) ||
-          !launch_shared_in(lw.k_proj, d_k_attn_.va, 0u, 0u) ||
-          !launch_shared_in(lw.v_proj, d_v_attn_.va, 0u, 0u)) {
-        return false;
-      }
-      const int32_t vattn = virtual_attn_slot(layer_idx, depth);
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
-      const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
-      const uint32_t kvd = 1024u;
-
-      if (!enqueue_kernel(k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_k_attn_.va, d_v_attn_.va, kc_va, vc_va, T, pos, kvd)) {
-        return false;
-      }
-      if (T >= 16u) {
-        if (!enqueue_kernel(k_gqa_prefill_fa2_wmma_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
-                            d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+      const std::array<AqlSharedProj, 3> attn_q = {{
+          {&lw.q_proj, d_q_attn_.va, 0u, 0u},
+          {&lw.k_proj, d_k_attn_.va, 0u, 0u},
+          {&lw.v_proj, d_v_attn_.va, 0u, 0u},
+      }};
+      bool attn_quad_done = false;
+      if (!try_t5p5_quad(attn_q, attn_quad_done)) return false;
+      if (!attn_quad_done) {
+        if (!launch_shared_in(lw.q_proj, d_q_attn_.va, 0u, 0u) ||
+            !launch_shared_in(lw.k_proj, d_k_attn_.va, 0u, 0u) ||
+            !launch_shared_in(lw.v_proj, d_v_attn_.va, 0u, 0u)) {
           return false;
         }
-      } else {
-        if (!enqueue_kernel(k_gqa_decode_fast_, 24u, T, 1u, 256u, 1u, 1u, err,
-                            d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+      }
+      const int32_t vattn = virtual_attn_slot(layer_idx, depth);
+      const uint64_t kc_va = slot_k_base_va(slot_idx) + static_cast<size_t>(vattn) * kv_k_layer_bytes();
+      const uint64_t vc_va = slot_v_base_va(slot_idx) + static_cast<size_t>(vattn) * kv_v_layer_bytes();
+      const uint64_t pt_va = slot_page_table_va(slot_idx);
+
+      if (is_blendq_kv()) {
+        if (!enqueue_kernel(k_kv_append_blendq_, T, 1u, 1u, 256u, 1u, 1u, err,
+                            d_k_attn_.va, d_v_attn_.va, kc_va, vc_va,
+                            T, pos, static_cast<uint32_t>(vattn), pt_va)) {
           return false;
+        }
+        if (T >= 16u) {
+          if (!enqueue_kernel(k_gqa_prefill_fa2_blendq_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
+                              d_q_attn_.va, kc_va, vc_va, d_attn_out_.va,
+                              T, pos, static_cast<uint32_t>(vattn), pt_va)) {
+            return false;
+          }
+        } else {
+          if (!enqueue_kernel(k_gqa_decode_fast_blendq_, 24u, T, 1u, 256u, 1u, 1u, err,
+                              d_q_attn_.va, kc_va, vc_va, d_attn_out_.va,
+                              T, pos, static_cast<uint32_t>(vattn), pt_va)) {
+            return false;
+          }
+        }
+      } else {
+        const uint32_t kvd = 1024u;
+        if (!enqueue_kernel(k_kv_append_fp16_, (T * kvd + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                            d_k_attn_.va, d_v_attn_.va, kc_va, vc_va, T, pos, kvd)) {
+          return false;
+        }
+        if (T >= 16u) {
+          if (!enqueue_kernel(k_gqa_prefill_fa2_wmma_, 8u, (T + 15u) / 16u, 1u, 96u, 1u, 1u, err,
+                              d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+            return false;
+          }
+        } else {
+          if (!enqueue_kernel(k_gqa_decode_fast_, 24u, T, 1u, 256u, 1u, 1u, err,
+                              d_q_attn_.va, kc_va, vc_va, d_attn_out_.va, T, pos)) {
+            return false;
+          }
         }
       }
       if (hessians) {
@@ -3671,19 +4192,32 @@ class Dory2AqlEngine {
       if (!launch_linear(lw.up_proj, mixer_in_va, 0ull, d_mlp_buf_.va, T, 0u, 0u, 0u, err)) {
         return false;
       }
-      const uint32_t n_mlp = T * 12288u;
-      if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_mlp_buf_.va, n_mlp)) {
-        return false;
-      }
-      if (hessians) {
-        const std::string key = "model.layers." + std::to_string(layer_idx) + ".mlp_act";
-        if (!record_hessian(*hessians, key, d_mlp_buf_.va, T, 12288u, err, hessian_weight)) {
+      if (hessians == nullptr && k_relu2_fitq2_prep_x_ != nullptr &&
+          lw.down_proj.kind == MatrixKind::FTQ2 && lw.down_proj.helix_rank == 0u) {
+        const uint64_t suh_va = lw.down_proj.fitq2_has_suh ? lw.down_proj.suh.va : 0ull;
+        if (!enqueue_kernel(k_relu2_fitq2_prep_x_, (lw.down_proj.cols + 1023u) / 1024u, T, 1u,
+                            256u, 1u, 1u, err,
+                            d_mlp_buf_.va, suh_va, d_fitq2_xq8_.va, d_fitq2_xds_.va,
+                            T, lw.down_proj.cols, lw.down_proj.cols) ||
+            !launch_linear(lw.down_proj, d_mlp_buf_.va, 0ull, d_mixer_out_.va, T, 0u, 0u, 0u, err,
+                           /*skip_prep_x=*/true)) {
           return false;
         }
-      }
-      if (!launch_linear(lw.down_proj, d_mlp_buf_.va, 0ull, d_mixer_out_.va, T, 0u, 0u, 0u, err)) {
-        return false;
+      } else {
+        const uint32_t n_mlp = T * 12288u;
+        if (!enqueue_kernel(k_relu2_, (n_mlp + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, err,
+                            d_mlp_buf_.va, n_mlp)) {
+          return false;
+        }
+        if (hessians) {
+          const std::string key = "model.layers." + std::to_string(layer_idx) + ".mlp_act";
+          if (!record_hessian(*hessians, key, d_mlp_buf_.va, T, 12288u, err, hessian_weight)) {
+            return false;
+          }
+        }
+        if (!launch_linear(lw.down_proj, d_mlp_buf_.va, 0ull, d_mixer_out_.va, T, 0u, 0u, 0u, err)) {
+          return false;
+        }
       }
     }
 
@@ -3712,7 +4246,7 @@ class Dory2AqlEngine {
 
   [[nodiscard]] bool run_chunk_gpu(
       SlotState& sl,
-      int32_t /*slot_idx*/,
+      int32_t slot_idx,
       int32_t chunk,
       int32_t pos,
       int32_t loops,
@@ -3721,7 +4255,9 @@ class Dory2AqlEngine {
       uint32_t n_opts,
       std::map<std::string, HessianSpace>* hessians,
       bool linear_depth_weighting,
-      std::string& err) {
+      std::string& err,
+      uint32_t l37_local_start = 0u,
+      uint32_t l37_local_count = 0u) {
     const uint32_t T = static_cast<uint32_t>(chunk);
     const uint32_t u_pos = static_cast<uint32_t>(pos);
     const uint32_t D = 3072u;
@@ -3734,7 +4270,7 @@ class Dory2AqlEngine {
     for (int32_t l = 0; l < 14; ++l) {
       const bool skip_pn = allow_fuse && (l > 0);
       const int32_t fuse_next = (allow_fuse && l < 13) ? (l + 1) : -1;
-      if (!run_layer_gpu(sl, l, 0, 0, T, u_pos, d_hidden_.va, hessians, 1.0, err,
+      if (!run_layer_gpu(sl, slot_idx, l, 0, 0, T, u_pos, d_hidden_.va, hessians, 1.0, err,
                          skip_pn, fuse_next, m1_fused)) {
         return false;
       }
@@ -3765,7 +4301,7 @@ class Dory2AqlEngine {
       for (int32_t l = 14; l < 38; ++l) {
         const bool skip_pn = allow_fuse && (l > 14);
         const int32_t fuse_next = (allow_fuse && l < 37) ? (l + 1) : -1;
-        if (!run_layer_gpu(sl, l, depth, cidx, T, u_pos, d_hidden_.va, hessians, depth_w, err,
+        if (!run_layer_gpu(sl, slot_idx, l, depth, cidx, T, u_pos, d_hidden_.va, hessians, depth_w, err,
                            skip_pn, fuse_next, m1_fused)) {
           return false;
         }
@@ -3802,6 +4338,16 @@ class Dory2AqlEngine {
       }
     }
 
+    // Optional post-K L37 recurrent exit capture into idle d_emb_stage_ (0 extra VRAM).
+    if (l37_local_count > 0u) {
+      const uint64_t l37_src = d_state_.va + static_cast<size_t>(l37_local_start) * D * sizeof(float);
+      const uint32_t l37_n = l37_local_count * D;
+      if (!enqueue_kernel(k_copy_f32_, (l37_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          l37_src, d_emb_stage_.va, l37_n)) {
+        return false;
+      }
+    }
+
     // 3. Output block (layers 38..51)
     const int32_t out_cidx = loops - 1;
     if (!enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -3829,7 +4375,7 @@ class Dory2AqlEngine {
           return false;
         }
         for (int32_t l = 38; l < 52; ++l) {
-          if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, u_pos, d_z3_hidden_.va, nullptr, 1.0, err,
+          if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, 1u, u_pos, d_z3_hidden_.va, nullptr, 1.0, err,
                              l > 38, (l < 51) ? (l + 1) : -1, true)) {
             return false;
           }
@@ -3849,7 +4395,7 @@ class Dory2AqlEngine {
           return false;
         }
         for (int32_t l = 38; l < 52; ++l) {
-          if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, u_pos, d_hidden_.va, hessians, 1.0, err,
+          if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, 1u, u_pos, d_hidden_.va, hessians, 1.0, err,
                              allow_fuse && (l > 38), (allow_fuse && l < 51) ? (l + 1) : -1, true)) {
             return false;
           }
@@ -3859,7 +4405,7 @@ class Dory2AqlEngine {
       }
 
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
+        if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
                            allow_fuse && (l > 38), (allow_fuse && l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -3869,18 +4415,11 @@ class Dory2AqlEngine {
         return false;
       }
 
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t kv_slice_off = static_cast<size_t>(14) * layer_kv_bytes +
-                                  static_cast<size_t>(u_pos) * 1024u * 2u;
-      const uint32_t kv_slice_f32 = T * 512u;
       if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_s_va, d_z3_gdp_s_post_.va, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_c_va, d_z3_gdp_conv_post_.va, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.k_cache.va + kv_slice_off, d_z3_kv_k_post_.va, kv_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.v_cache.va + kv_slice_off, d_z3_kv_v_post_.va, kv_slice_f32)) {
+          !copy_z3_kv_slice(slot_idx, u_pos, T, /*to_backup=*/true, err)) {
         return false;
       }
 
@@ -3892,7 +4431,7 @@ class Dory2AqlEngine {
       }
       const uint32_t T_prev = T - 1u;
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, T_prev, u_pos, d_state_.va, nullptr, 1.0, err,
+        if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, T_prev, u_pos, d_state_.va, nullptr, 1.0, err,
                            l > 38, (l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -3903,7 +4442,7 @@ class Dory2AqlEngine {
         return false;
       }
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va, nullptr, 1.0, err,
+        if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va, nullptr, 1.0, err,
                            l > 38, (l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -3921,14 +4460,11 @@ class Dory2AqlEngine {
                             d_z3_gdp_s_post_.va, out_s_va, out_s_n) &&
              enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                             d_z3_gdp_conv_post_.va, out_c_va, out_c_n) &&
-             enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                            d_z3_kv_k_post_.va, sl.k_cache.va + kv_slice_off, kv_slice_f32) &&
-             enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                            d_z3_kv_v_post_.va, sl.v_cache.va + kv_slice_off, kv_slice_f32);
+             copy_z3_kv_slice(slot_idx, u_pos, T, /*to_backup=*/false, err);
     }
 
     for (int32_t l = 38; l < 52; ++l) {
-      if (!run_layer_gpu(sl, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
+      if (!run_layer_gpu(sl, slot_idx, l, 0, out_cidx, T, u_pos, d_hidden_.va, hessians, 1.0, err,
                          allow_fuse && (l > 38), (allow_fuse && l < 51) ? (l + 1) : -1, m1_fused)) {
         return false;
       }
@@ -4109,52 +4645,99 @@ class Dory2AqlEngine {
       if (all_len1) {
         const uint32_t B = static_cast<uint32_t>(slices.size());
         const uint16_t attn_bx = (B <= 2u) ? 256u : 128u;
-        if (!enqueue_kernel(k_kv_append_fp16_batched_, (kvd + 255u) / 256u, B, 1u,
-                            256u, 1u, 1u, err,
-                            d_k_attn_.va, d_v_attn_.va,
-                            d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
-                            d_batch_slots_.va, d_batch_pos_.va,
-                            static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
-                            B, kvd) ||
-            !enqueue_kernel(k_gqa_attn_batched_, 24u, B, 1u, attn_bx, 1u, 1u, err,
-                            d_q_attn_.va, d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
-                            d_batch_slots_.va, d_batch_pos_.va, d_attn_out_.va,
-                            static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
-          return false;
+        if (is_blendq_kv()) {
+          const uint32_t layer_toks = static_cast<uint32_t>(kv_layer_tokens());
+          const uint64_t pt_va = is_elastic_kv() ? d_page_table_.va : 0ull;
+          const int32_t pt_stride = is_elastic_kv() ? page_table_stride_ : 0;
+          if (!enqueue_kernel(k_kv_append_blendq_batched_, B, 1u, 1u, 256u, 1u, 1u, err,
+                              d_k_attn_.va, d_v_attn_.va,
+                              d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
+                              d_batch_slots_.va, d_batch_pos_.va,
+                              static_cast<uint32_t>(vattn), layer_toks, B,
+                              pt_va, pt_stride) ||
+              !enqueue_kernel(k_gqa_attn_batched_blendq_, 24u, B, 1u, attn_bx, 1u, 1u, err,
+                              d_q_attn_.va, d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
+                              d_batch_slots_.va, d_batch_pos_.va, d_attn_out_.va,
+                              static_cast<uint32_t>(vattn), layer_toks, B,
+                              pt_va, pt_stride)) {
+            return false;
+          }
+        } else {
+          if (!enqueue_kernel(k_kv_append_fp16_batched_, (kvd + 255u) / 256u, B, 1u,
+                              256u, 1u, 1u, err,
+                              d_k_attn_.va, d_v_attn_.va,
+                              d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
+                              d_batch_slots_.va, d_batch_pos_.va,
+                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx),
+                              B, kvd) ||
+              !enqueue_kernel(k_gqa_attn_batched_, 24u, B, 1u, attn_bx, 1u, 1u, err,
+                              d_q_attn_.va, d_slot_kv_k_ptrs_.va, d_slot_kv_v_ptrs_.va,
+                              d_batch_slots_.va, d_batch_pos_.va, d_attn_out_.va,
+                              static_cast<uint32_t>(vattn), static_cast<uint32_t>(opts_.max_ctx), B)) {
+            return false;
+          }
         }
       } else {
-        const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
+        const size_t k_layer_bytes = kv_k_layer_bytes();
+        const size_t v_layer_bytes = kv_v_layer_bytes();
         for (size_t si = 0; si < slices.size(); ++si) {
           const auto& ps = slices[si];
-          const auto& sl = slots_[static_cast<size_t>(ps.slot)];
-          const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
-          const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
+          const uint64_t kc_va = slot_k_base_va(ps.slot) + static_cast<size_t>(vattn) * k_layer_bytes;
+          const uint64_t vc_va = slot_v_base_va(ps.slot) + static_cast<size_t>(vattn) * v_layer_bytes;
+          const uint64_t pt_va = slot_page_table_va(ps.slot);
           const uint64_t k_va = d_k_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
           const uint64_t v_va = d_v_attn_.va + static_cast<size_t>(ps.tok_off) * kvd * sizeof(float);
-          if (!enqueue_kernel_ex(si == 0u, k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
-                                 256u, 1u, 1u, err,
-                                 k_va, v_va, kc_va, vc_va, ps.tok_len, ps.start_pos, kvd)) {
-            return false;
+          if (is_blendq_kv()) {
+            if (!enqueue_kernel_ex(si == 0u, k_kv_append_blendq_, ps.tok_len, 1u, 1u,
+                                   256u, 1u, 1u, err,
+                                   k_va, v_va, kc_va, vc_va,
+                                   ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), pt_va)) {
+              return false;
+            }
+          } else {
+            if (!enqueue_kernel_ex(si == 0u, k_kv_append_fp16_, (ps.tok_len * kvd + 255u) / 256u, 1u, 1u,
+                                   256u, 1u, 1u, err,
+                                   k_va, v_va, kc_va, vc_va, ps.tok_len, ps.start_pos, kvd)) {
+              return false;
+            }
           }
         }
         for (size_t si = 0; si < slices.size(); ++si) {
           const auto& ps = slices[si];
-          const auto& sl = slots_[static_cast<size_t>(ps.slot)];
-          const uint64_t kc_va = sl.k_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
-          const uint64_t vc_va = sl.v_cache.va + static_cast<size_t>(vattn) * layer_kv_bytes;
+          const uint64_t kc_va = slot_k_base_va(ps.slot) + static_cast<size_t>(vattn) * k_layer_bytes;
+          const uint64_t vc_va = slot_v_base_va(ps.slot) + static_cast<size_t>(vattn) * v_layer_bytes;
+          const uint64_t pt_va = slot_page_table_va(ps.slot);
           const uint64_t q_va = d_q_attn_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
           const uint64_t ao_va = d_attn_out_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
-          if (ps.tok_len >= 16u) {
-            if (!enqueue_kernel_ex(si == 0u, k_gqa_prefill_fa2_wmma_, 8u, (ps.tok_len + 15u) / 16u, 1u,
-                                   96u, 1u, 1u, err,
-                                   q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
-              return false;
+          if (is_blendq_kv()) {
+            if (ps.tok_len >= 16u) {
+              if (!enqueue_kernel_ex(si == 0u, k_gqa_prefill_fa2_blendq_, 8u, (ps.tok_len + 15u) / 16u, 1u,
+                                     96u, 1u, 1u, err,
+                                     q_va, kc_va, vc_va, ao_va,
+                                     ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), pt_va)) {
+                return false;
+              }
+            } else {
+              if (!enqueue_kernel_ex(si == 0u, k_gqa_decode_fast_blendq_, 24u, ps.tok_len, 1u,
+                                     256u, 1u, 1u, err,
+                                     q_va, kc_va, vc_va, ao_va,
+                                     ps.tok_len, ps.start_pos, static_cast<uint32_t>(vattn), pt_va)) {
+                return false;
+              }
             }
           } else {
-            if (!enqueue_kernel_ex(si == 0u, k_gqa_decode_fast_, 24u, ps.tok_len, 1u,
-                                   256u, 1u, 1u, err,
-                                   q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
-              return false;
+            if (ps.tok_len >= 16u) {
+              if (!enqueue_kernel_ex(si == 0u, k_gqa_prefill_fa2_wmma_, 8u, (ps.tok_len + 15u) / 16u, 1u,
+                                     96u, 1u, 1u, err,
+                                     q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
+                return false;
+              }
+            } else {
+              if (!enqueue_kernel_ex(si == 0u, k_gqa_decode_fast_, 24u, ps.tok_len, 1u,
+                                     256u, 1u, 1u, err,
+                                     q_va, kc_va, vc_va, ao_va, ps.tok_len, ps.start_pos)) {
+                return false;
+              }
             }
           }
         }
@@ -4206,7 +4789,8 @@ class Dory2AqlEngine {
       int32_t loops,
       OptGetterFn&& get_opts,
       std::vector<std::vector<float>>& z3_opts_out,
-      std::string& err) {
+      std::string& err,
+      bool capture_l37_chunk = false) {
     const uint32_t D = 3072u;
     const float eps = static_cast<float>(cfg_.rms_norm_eps);
     const uint32_t chunk_floats = total_tok * D;
@@ -4279,6 +4863,14 @@ class Dory2AqlEngine {
       }
     }
 
+    // Optional post-K L37 recurrent exit capture for batched Ridge TTT (reuses idle d_emb_stage_).
+    if (capture_l37_chunk) {
+      if (!enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
+                          d_state_.va, d_emb_stage_.va, chunk_floats)) {
+        return false;
+      }
+    }
+
     // 3. Output block (layers 38..51) + optional zero-mutation z3_full probes
     const int32_t out_cidx = loops - 1;
     if (!enqueue_kernel(k_copy_f32_, (chunk_floats + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
@@ -4338,20 +4930,13 @@ class Dory2AqlEngine {
           sl.gdp_s.va + static_cast<size_t>(kOutGdpFirstSlot) * kGdpSFloats * sizeof(float);
       const uint64_t out_c_va =
           sl.gdp_conv.va + static_cast<size_t>(kOutGdpFirstSlot) * kGdpConvFloats * sizeof(float);
-      const size_t layer_kv_bytes = static_cast<size_t>(opts_.max_ctx) * 1024u * 2u;
-      const size_t kv_slice_off = static_cast<size_t>(14) * layer_kv_bytes +
-                                  static_cast<size_t>(ps.start_pos) * 1024u * 2u;
-      const uint32_t kv_slice_f32 = ps.tok_len * 512u;
 
       // Save post-s4 state for this slice.
       if (!enqueue_kernel(k_copy_f32_, (out_s_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_s_va, d_z3_gdp_s_post_.va, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           out_c_va, d_z3_gdp_conv_post_.va, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.k_cache.va + kv_slice_off, d_z3_kv_k_post_.va, kv_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          sl.v_cache.va + kv_slice_off, d_z3_kv_v_post_.va, kv_slice_f32) ||
+          !copy_z3_kv_slice(ps.slot, ps.start_pos, ps.tok_len, /*to_backup=*/true, err) ||
           !flush_burst(true, err)) {
         return false;
       }
@@ -4372,7 +4957,7 @@ class Dory2AqlEngine {
       if (ps.tok_len > 1u) {
         const uint64_t prefix_va = d_state_.va + static_cast<size_t>(ps.tok_off) * D * sizeof(float);
         for (int32_t l = 38; l < 52; ++l) {
-          if (!run_layer_gpu(sl, l, 0, out_cidx, ps.tok_len - 1u, ps.start_pos, prefix_va,
+          if (!run_layer_gpu(sl, ps.slot, l, 0, out_cidx, ps.tok_len - 1u, ps.start_pos, prefix_va,
                              nullptr, 1.0, err, l > 38, (l < 51) ? (l + 1) : -1, false)) {
             return false;
           }
@@ -4385,7 +4970,7 @@ class Dory2AqlEngine {
         return false;
       }
       for (int32_t l = 38; l < 52; ++l) {
-        if (!run_layer_gpu(sl, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va,
+        if (!run_layer_gpu(sl, ps.slot, l, 0, out_cidx, 1u, last_pos, d_z3_hidden_.va,
                            nullptr, 1.0, err, l > 38, (l < 51) ? (l + 1) : -1, false)) {
           return false;
         }
@@ -4401,10 +4986,7 @@ class Dory2AqlEngine {
                           d_z3_gdp_s_post_.va, out_s_va, out_s_n) ||
           !enqueue_kernel(k_copy_f32_, (out_c_n + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
                           d_z3_gdp_conv_post_.va, out_c_va, out_c_n) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_z3_kv_k_post_.va, sl.k_cache.va + kv_slice_off, kv_slice_f32) ||
-          !enqueue_kernel(k_copy_f32_, (kv_slice_f32 + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, err,
-                          d_z3_kv_v_post_.va, sl.v_cache.va + kv_slice_off, kv_slice_f32) ||
+          !copy_z3_kv_slice(ps.slot, ps.start_pos, ps.tok_len, /*to_backup=*/false, err) ||
           !flush_burst(true, err)) {
         return false;
       }
@@ -4440,9 +5022,8 @@ class Dory2AqlEngine {
   MmapRegion embed_f32_mmap_;
   std::vector<float> embed_host_f32_;
   muse_exl3::MixAGgufTensor embed_gguf_tv_{};
-  Dory2BiweaveMultimodal biweave_mm_{};
-
   std::unique_ptr<catalyst::KfdRuntime> rt_;
+  Dory2BiweaveMultimodal biweave_mm_{};
   catalyst::HsacoModule mod_{};
   catalyst::KfdBuffer kernarg_slab_{};
   size_t kernarg_cursor_ = 0;
@@ -4466,6 +5047,8 @@ class Dory2AqlEngine {
   const catalyst::AqlKernelInfo* k_gemm_fitq2_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemv_fitq2_t5p5_ = nullptr;
   const catalyst::AqlKernelInfo* k_gemm_fitq2_t5p5_wmma_ = nullptr;
+  const catalyst::AqlKernelInfo* k_unpack_t5p5_i8_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemm_i8_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_exact_slice_bf16_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_gather_bf16_ = nullptr;
   const catalyst::AqlKernelInfo* k_lm_head_gather_bf16_packed_ = nullptr;
@@ -4493,11 +5076,28 @@ class Dory2AqlEngine {
   const catalyst::AqlKernelInfo* k_gqa_decode_fast_ = nullptr;
   const catalyst::AqlKernelInfo* k_gqa_prefill_fa2_wmma_ = nullptr;
   const catalyst::AqlKernelInfo* k_gqa_attn_batched_ = nullptr;
+  const catalyst::AqlKernelInfo* k_kv_append_blendq_ = nullptr;
+  const catalyst::AqlKernelInfo* k_kv_append_blendq_batched_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gqa_decode_fast_blendq_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gqa_attn_blendq_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gqa_attn_batched_blendq_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gqa_prefill_fa2_blendq_ = nullptr;
   const catalyst::AqlKernelInfo* k_seam_entry_ = nullptr;
   const catalyst::AqlKernelInfo* k_state_update_exit_ = nullptr;
   const catalyst::AqlKernelInfo* k_argmax_ = nullptr;
   const catalyst::AqlKernelInfo* k_gram_diag_ = nullptr;
   const catalyst::AqlKernelInfo* k_gram_blk128_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemv_fitq2_t5p5_mr8_quad_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemv_q8_0_soa_mr8_ = nullptr;
+  const catalyst::AqlKernelInfo* k_gemv_bf16_mr8_pair_ = nullptr;
+  const catalyst::AqlKernelInfo* k_relu2_fitq2_prep_x_ = nullptr;
+
+  struct AqlSharedProj {
+    const AqlDeviceMatrix* mat = nullptr;
+    uint64_t y_va = 0ull;
+    uint32_t out_stride = 0u;
+    uint32_t col_offset = 0u;
+  };
 
   std::vector<int32_t> local_gdp_idx_;
   std::vector<int32_t> local_attn_idx_;
@@ -4519,6 +5119,14 @@ class Dory2AqlEngine {
   // Per-slot state & causal snapshots
   std::vector<SlotState> slots_;
   std::unordered_map<std::string, SlotSnapshot> snapshots_;
+
+  // Shared elastic paged BlendQ KV pool (16 tok/page, active when opts_.elastic_kv == true)
+  Dory2KvPagePool kv_pool_;
+  int32_t page_table_stride_ = 0;
+  catalyst::KfdBuffer k_pool_{};
+  catalyst::KfdBuffer v_pool_{};
+  catalyst::KfdBuffer d_page_table_{};
+  catalyst::KfdBuffer d_page_table_stage_{};
 
   // Shared execution scratch & HostStaging readback buffers
   catalyst::KfdBuffer d_emb_stage_{};
@@ -4552,6 +5160,7 @@ class Dory2AqlEngine {
   catalyst::KfdBuffer d_q8_x_d_{};
   catalyst::KfdBuffer d_fitq2_xq8_{};
   catalyst::KfdBuffer d_fitq2_xds_{};
+  catalyst::KfdBuffer d_t5p5_w_i8_{};
   catalyst::KfdBuffer d_logits_{};
   catalyst::KfdBuffer d_argmax_{};
   catalyst::KfdBuffer d_gram_diag_{};
@@ -4584,6 +5193,11 @@ class Dory2AqlEngine {
   catalyst::KfdBuffer d_batch_logits_{};
   catalyst::KfdBuffer d_snap_gdp_s_stage_{};
   catalyst::KfdBuffer d_snap_gdp_conv_stage_{};
+
+  mutable std::mutex aql_submit_mu_;
+  mutable std::mutex vram_mu_;
+  mutable std::mutex snapshots_mu_;
+  mutable std::mutex kv_pool_mu_;
 
   size_t vram_allocated_bytes_ = 0;
   size_t weights_vram_bytes_ = 0;

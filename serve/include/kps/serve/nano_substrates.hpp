@@ -2580,4 +2580,672 @@ inline std::string build_lm_choice_prompt_text(
   return assemble("", best_body);
 }
 
+// ---------------------------------------------------------------------------
+// Zero-Generated-Token Few-Shot Parsing, Logit Centering & Closed-Form Ridge TTT
+// (Shared verbatim across Tetractys v3 Nano and Tetractys v4 Dory 2.0)
+// ---------------------------------------------------------------------------
+
+struct FewShotExample {
+  std::string state;
+  std::string label;
+};
+
+struct FewShotContext {
+  bool found{false};
+  std::string bare_ask;
+  std::string target_state;
+  std::vector<FewShotExample> examples;
+};
+
+[[nodiscard]] inline std::string_view trim_sv_ws(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+                         sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+                         sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+[[nodiscard]] inline bool has_fewshot_markers(std::string_view text) noexcept {
+  return text.find("Example 1") != std::string_view::npos ||
+         text.find("Examples:") != std::string_view::npos ||
+         text.find("### Example") != std::string_view::npos;
+}
+
+[[nodiscard]] inline size_t find_example_marker(std::string_view body, size_t from,
+                                                bool require_dot) noexcept {
+  size_t cur = from;
+  while (cur < body.size()) {
+    const size_t ep = body.find("Example ", cur);
+    if (ep == std::string_view::npos) return std::string_view::npos;
+    const bool ok_prev =
+        (ep == 0u) || (body[ep - 1u] == '\n') || (body[ep - 1u] == ' ') ||
+        (body[ep - 1u] == '\t') || (body[ep - 1u] == '#');
+    size_t p = ep + 8u;
+    if (!ok_prev || p >= body.size() || !std::isdigit(static_cast<unsigned char>(body[p]))) {
+      cur = p;
+      continue;
+    }
+    while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p]))) ++p;
+    if (p < body.size() && (body[p] == '.' || (!require_dot && body[p] == ':'))) {
+      return ep;
+    }
+    cur = p;
+  }
+  return std::string_view::npos;
+}
+
+inline size_t parse_example_entries(std::string_view body, bool strict_hoist,
+                                    std::vector<FewShotExample>& out_exs) {
+  out_exs.clear();
+  size_t cur = 0u;
+  size_t end_pos = 0u;
+  while (cur < body.size()) {
+    const size_t ep = find_example_marker(body, cur, strict_hoist);
+    if (ep == std::string_view::npos) break;
+    size_t p = ep + 8u;
+    while (p < body.size() && std::isdigit(static_cast<unsigned char>(body[p]))) ++p;
+    ++p;  // skip '.' or ':'
+    const size_t next_ep = find_example_marker(body, p, strict_hoist);
+    const size_t limit = (next_ep == std::string_view::npos) ? body.size() : next_ep;
+
+    size_t in_start = std::string_view::npos;
+    const size_t ip = body.find("\nInput:", p);
+    if (ip != std::string_view::npos && ip < limit) {
+      in_start = ip + 7u;
+    } else if (!strict_hoist) {
+      size_t ws = p;
+      while (ws < limit && (body[ws] == ' ' || body[ws] == '\t' || body[ws] == '\r' ||
+                            body[ws] == '\n')) {
+        ++ws;
+      }
+      if (limit - ws >= 6u && body.substr(ws, 6u) == "Input:") {
+        in_start = ws + 6u;
+      } else {
+        in_start = ws;
+      }
+    } else {
+      break;
+    }
+
+    size_t ap = body.find("\nAnswer:", in_start);
+    if (ap == std::string_view::npos || ap >= limit) {
+      if (strict_hoist) break;
+      ap = body.find(" Answer:", in_start);
+      if (ap == std::string_view::npos || ap >= limit) {
+        cur = limit;
+        continue;
+      }
+    }
+    const size_t ans_start = ap + 8u;
+    size_t ans_end = body.find('\n', ans_start);
+    if (ans_end == std::string_view::npos || ans_end > limit) ans_end = limit;
+    const std::string_view in_sv = trim_sv_ws(body.substr(in_start, ap - in_start));
+    const std::string_view ans_sv = trim_sv_ws(body.substr(ans_start, ans_end - ans_start));
+    if (!in_sv.empty() && !ans_sv.empty()) {
+      out_exs.push_back({std::string(in_sv), std::string(ans_sv)});
+      end_pos = ans_end;
+    }
+    cur = (ans_end >= body.size()) ? body.size()
+                                   : (body[ans_end] == '\n' ? ans_end + 1u : ans_end);
+  }
+  return end_pos;
+}
+
+[[nodiscard]] inline bool find_fewshot_header(std::string_view text, bool include_compact,
+                                              size_t& out_pos, std::string_view& out_hdr) noexcept {
+  static constexpr std::string_view kHoistHeaders[] = {
+      "Solved examples of this decision (the inputs below are not the input to decide):",
+      "Solved examples of this decision, for reference (not the input to decide):",
+      "Solved examples of this decision",
+  };
+  static constexpr std::string_view kCompactHeaders[] = {
+      "Worked examples:",
+      "### Examples:",
+      "### Examples",
+      "Examples:",
+      "### Example",
+  };
+  out_pos = std::string_view::npos;
+  out_hdr = {};
+  auto scan = [&](std::string_view h, bool check_boundary) {
+    size_t from = 0u;
+    while (from < text.size()) {
+      const size_t p = text.find(h, from);
+      if (p == std::string_view::npos) break;
+      bool ok = true;
+      if (check_boundary && p > 0u) {
+        const char prev = text[p - 1u];
+        ok = (prev == '\n' || prev == '\r' || prev == ' ' || prev == '\t');
+      }
+      if (ok && h == "### Example") {
+        const size_t after = p + h.size();
+        ok = (after < text.size() &&
+              (text[after] == ' ' || text[after] == '\t' || text[after] == ':'));
+      }
+      if (ok) {
+        if (out_pos == std::string_view::npos || p < out_pos ||
+            (p == out_pos && h.size() > out_hdr.size())) {
+          out_pos = p;
+          out_hdr = h;
+        }
+        break;
+      }
+      from = p + 1u;
+    }
+  };
+  for (const auto h : kHoistHeaders) scan(h, false);
+  if (include_compact) {
+    for (const auto h : kCompactHeaders) scan(h, true);
+  }
+  return out_pos != std::string_view::npos;
+}
+
+[[nodiscard]] inline bool find_target_split_marker(std::string_view text, size_t from,
+                                                   size_t& out_pos, size_t& out_end) noexcept {
+  static constexpr std::string_view kMarkers[] = {
+      "now decide this input:",
+      "current case:",
+      "now decide:",
+      "now evaluate:",
+      "now classify:",
+      "now answer:",
+      "input to decide:",
+      "target input:",
+      "test input:",
+  };
+  size_t line_start = from;
+  while (line_start < text.size()) {
+    size_t line_end = text.find('\n', line_start);
+    if (line_end == std::string_view::npos) line_end = text.size();
+    const std::string_view line = trim_sv_ws(text.substr(line_start, line_end - line_start));
+    if (!line.empty()) {
+      const std::string low = ascii_lower(line);
+      for (const auto m : kMarkers) {
+        if (low.size() >= m.size() && low.compare(0u, m.size(), m) == 0) {
+          out_pos = line_start;
+          const size_t raw_off =
+              text.substr(line_start, line_end - line_start).find_first_not_of(" \t\r");
+          out_end = line_start + (raw_off == std::string_view::npos ? 0u : raw_off) + m.size();
+          return true;
+        }
+      }
+    }
+    line_start = (line_end >= text.size()) ? text.size() : (line_end + 1u);
+  }
+  return false;
+}
+
+[[nodiscard]] inline FewShotContext extract_fewshot_context(std::string_view state,
+                                                            std::string_view ask) {
+  FewShotContext ctx;
+
+  // 1. style=ask: header or headerless Example block inside `ask`.
+  {
+    size_t hpos = std::string_view::npos;
+    std::string_view hdr;
+    if (find_fewshot_header(ask, /*include_compact=*/true, hpos, hdr)) {
+      const std::string_view body =
+          (hdr == "### Example") ? ask.substr(hpos) : ask.substr(hpos + hdr.size());
+      std::vector<FewShotExample> exs;
+      (void)parse_example_entries(body, /*strict_hoist=*/false, exs);
+      if (!exs.empty()) {
+        ctx.found = true;
+        ctx.bare_ask = std::string(trim_sv_ws(ask.substr(0u, hpos)));
+        ctx.target_state = std::string(state);
+        ctx.examples = std::move(exs);
+        return ctx;
+      }
+    } else {
+      const size_t ep = find_example_marker(ask, 0u, /*require_dot=*/false);
+      if (ep != std::string_view::npos) {
+        std::vector<FewShotExample> exs;
+        (void)parse_example_entries(ask.substr(ep), /*strict_hoist=*/false, exs);
+        if (!exs.empty()) {
+          ctx.found = true;
+          ctx.bare_ask = std::string(trim_sv_ws(ask.substr(0u, ep)));
+          ctx.target_state = std::string(state);
+          ctx.examples = std::move(exs);
+          return ctx;
+        }
+      }
+    }
+  }
+
+  // 2. style=prefix: header or headerless Example block inside `state`, followed by target.
+  {
+    size_t hpos = std::string_view::npos;
+    std::string_view hdr;
+    size_t body_start = std::string_view::npos;
+    size_t pre_end = 0u;
+    if (find_fewshot_header(state, /*include_compact=*/true, hpos, hdr)) {
+      body_start = (hdr == "### Example") ? hpos : (hpos + hdr.size());
+      pre_end = hpos;
+    } else {
+      const size_t ep = find_example_marker(state, 0u, /*require_dot=*/false);
+      if (ep != std::string_view::npos) {
+        body_start = ep;
+        pre_end = ep;
+      }
+    }
+    if (body_start != std::string_view::npos) {
+      size_t tpos = std::string_view::npos;
+      size_t tend = std::string_view::npos;
+      std::vector<FewShotExample> exs;
+      std::string_view target_sv;
+      if (find_target_split_marker(state, body_start, tpos, tend)) {
+        (void)parse_example_entries(state.substr(body_start, tpos - body_start),
+                                    /*strict_hoist=*/false, exs);
+        target_sv = trim_sv_ws(state.substr(tend));
+      } else {
+        const size_t end_rel =
+            parse_example_entries(state.substr(body_start), /*strict_hoist=*/false, exs);
+        if (!exs.empty() && body_start + end_rel < state.size()) {
+          target_sv = trim_sv_ws(state.substr(body_start + end_rel));
+        }
+      }
+      if (!exs.empty() && !target_sv.empty()) {
+        ctx.found = true;
+        const std::string_view trimmed_ask = trim_sv_ws(ask);
+        ctx.bare_ask = trimmed_ask.empty() ? std::string(trim_sv_ws(state.substr(0u, pre_end)))
+                                           : std::string(trimmed_ask);
+        ctx.target_state = std::string(target_sv);
+        ctx.examples = std::move(exs);
+        return ctx;
+      }
+    }
+  }
+
+  return ctx;
+}
+
+inline bool hoist_fewshot_examples_v3(std::string& state, std::string& ask) {
+  size_t hpos = std::string_view::npos;
+  std::string_view header;
+  if (!find_fewshot_header(ask, /*include_compact=*/false, hpos, header)) return false;
+
+  const std::string_view body = std::string_view(ask).substr(hpos + header.size());
+  std::vector<FewShotExample> parsed_exs;
+  (void)parse_example_entries(body, /*strict_hoist=*/true, parsed_exs);
+  if (parsed_exs.empty()) return false;
+
+  std::vector<std::pair<std::string, std::string>> exs;
+  exs.reserve(parsed_exs.size());
+  for (auto& ex : parsed_exs) exs.emplace_back(std::move(ex.label), std::move(ex.state));
+  std::sort(exs.begin(), exs.end());
+  const std::string_view bare_ask = trim_sv_ws(std::string_view(ask).substr(0, hpos));
+  std::string prefix;
+  if (!bare_ask.empty()) {
+    prefix.append(bare_ask);
+    prefix += "\n\n";
+  }
+  prefix.append(header);
+  for (size_t i = 0; i < exs.size(); ++i) {
+    prefix += "\n\nExample " + std::to_string(i + 1) + ".\nInput: " +
+              exs[i].second + "\nAnswer: " + exs[i].first;
+  }
+  prefix += "\n\nNow decide this input:\n";
+  prefix += state;
+  state = std::move(prefix);
+  ask.assign(bare_ask.data(), bare_ask.size());
+  return true;
+}
+
+[[nodiscard]] inline int match_option_key(std::string_view raw_label,
+                                          const std::vector<std::string>& keys) {
+  const std::string_view trimmed = trim_sv_ws(raw_label);
+  if (trimmed.empty()) return -1;
+  for (size_t i = 0u; i < keys.size(); ++i) {
+    if (keys[i] == trimmed) return static_cast<int>(i);
+  }
+  const std::string low = ascii_lower(trimmed);
+  for (size_t i = 0u; i < keys.size(); ++i) {
+    if (ascii_lower(trim_sv_ws(keys[i])) == low) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+[[nodiscard]] inline std::vector<double> center_f64(std::vector<double> v) {
+  if (v.empty()) return v;
+  double mean = 0.0;
+  for (double x : v) mean += x;
+  mean /= static_cast<double>(v.size());
+  for (double& x : v) x -= mean;
+  return v;
+}
+
+[[nodiscard]] inline std::vector<double> log_softmax_f64(const std::vector<double>& logits) {
+  if (logits.empty()) return {};
+  double mx = logits[0];
+  for (double v : logits) mx = std::max(mx, v);
+  double sum_exp = 0.0;
+  for (double v : logits) sum_exp += std::exp(v - mx);
+  const double lse = mx + std::log(std::max(sum_exp, 1e-300));
+  std::vector<double> out(logits.size(), 0.0);
+  for (size_t i = 0u; i < logits.size(); ++i) out[i] = logits[i] - lse;
+  return out;
+}
+
+[[nodiscard]] inline std::vector<double> centered_log_softmax_scaled(
+    const std::vector<double>& raw_logits, double t_eff) {
+  std::vector<double> scaled(raw_logits.size(), 0.0);
+  for (size_t i = 0u; i < raw_logits.size(); ++i) scaled[i] = raw_logits[i] / t_eff;
+  return center_f64(log_softmax_f64(scaled));
+}
+
+[[nodiscard]] inline double top1_top2_gap(const std::vector<double>& probs) noexcept {
+  if (probs.empty()) return 0.0;
+  double top1 = -std::numeric_limits<double>::infinity();
+  double top2 = 0.0;
+  for (double p : probs) {
+    if (p > top1) {
+      top2 = top1;
+      top1 = p;
+    } else if (p > top2) {
+      top2 = p;
+    }
+  }
+  if (top1 == -std::numeric_limits<double>::infinity()) return 0.0;
+  return top1 - std::max(top2, 0.0);
+}
+
+// Strictly convex K-variable Sinkhorn/Platt calibration bias on zero-shot support logits:
+//   b* = argmin_{sum b = 0} -(1/M) sum_m log softmax(z_m + b)_{y_m} + lam * ||b||_2^2
+// 200 steps of zero-sum projected gradient descent (lr = 0.25, stability-clamped for large lam).
+[[nodiscard]] inline std::vector<double> solve_convex_support_bias(
+    const std::vector<std::vector<double>>& z_support,
+    const std::vector<size_t>& y_support,
+    size_t num_classes,
+    double lam) {
+  if (num_classes == 0u || z_support.empty() || z_support.size() != y_support.size() ||
+      !std::isfinite(lam) || lam < 0.0) {
+    return std::vector<double>(num_classes, 0.0);
+  }
+  const size_t m_cnt = z_support.size();
+  for (size_t m = 0u; m < m_cnt; ++m) {
+    if (z_support[m].size() != num_classes || y_support[m] >= num_classes) {
+      return std::vector<double>(num_classes, 0.0);
+    }
+    for (double v : z_support[m]) {
+      if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+    }
+  }
+  std::vector<double> b(num_classes, 0.0);
+  std::vector<double> grad(num_classes, 0.0);
+  std::vector<double> shifted(num_classes, 0.0);
+  std::vector<double> probs(num_classes, 0.0);
+  const double inv_m = 1.0 / static_cast<double>(m_cnt);
+  const double step_lr = std::min(0.25, 1.0 / (0.5 + 2.0 * lam + 1e-6));
+  for (int step = 0; step < 200; ++step) {
+    std::fill(grad.begin(), grad.end(), 0.0);
+    for (size_t m = 0u; m < m_cnt; ++m) {
+      double mx = -std::numeric_limits<double>::infinity();
+      for (size_t c = 0u; c < num_classes; ++c) {
+        const double s = z_support[m][c] + b[c];
+        shifted[c] = s;
+        if (s > mx) mx = s;
+      }
+      double sum_exp = 0.0;
+      for (size_t c = 0u; c < num_classes; ++c) {
+        const double e = std::exp(shifted[c] - mx);
+        probs[c] = e;
+        sum_exp += e;
+      }
+      if (!std::isfinite(sum_exp) || sum_exp <= 0.0) {
+        return std::vector<double>(num_classes, 0.0);
+      }
+      const double inv_s = 1.0 / sum_exp;
+      for (size_t c = 0u; c < num_classes; ++c) {
+        grad[c] += probs[c] * inv_s;
+      }
+      grad[y_support[m]] -= 1.0;
+    }
+    double sum_b = 0.0;
+    for (size_t c = 0u; c < num_classes; ++c) {
+      b[c] -= step_lr * (grad[c] * inv_m + 2.0 * lam * b[c]);
+      if (!std::isfinite(b[c])) return std::vector<double>(num_classes, 0.0);
+      sum_b += b[c];
+    }
+    const double mean_b = sum_b / static_cast<double>(num_classes);
+    for (double& v : b) v -= mean_b;
+  }
+  return b;
+}
+
+inline constexpr size_t kKernelRidgeMaxSupport = 64u;
+
+// Closed-form centered/L2-normalized Kernel Ridge over decision-token hidden states
+// with arbitrary [M, K] target matrix (e.g., zero-sum calibrated residuals Y_onehot - P_cal_zs).
+[[nodiscard]] inline std::vector<double> solve_kernel_ridge_targets(
+    const std::vector<std::vector<float>>& support_h,
+    const std::vector<double>& target_matrix,
+    const std::vector<float>& target_h,
+    size_t num_classes,
+    double mu = 0.25) {
+  if (num_classes == 0u || support_h.empty() || support_h.size() > kKernelRidgeMaxSupport ||
+      target_matrix.size() != support_h.size() * num_classes || target_h.empty() ||
+      !std::isfinite(mu) || mu <= 0.0) {
+    return std::vector<double>(num_classes, 0.0);
+  }
+  const size_t m_cnt = support_h.size();
+  const size_t h_dim = target_h.size();
+  for (float v : target_h) {
+    if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+  }
+  for (double v : target_matrix) {
+    if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+  }
+  for (size_t m = 0u; m < m_cnt; ++m) {
+    if (support_h[m].size() != h_dim) {
+      return std::vector<double>(num_classes, 0.0);
+    }
+    for (float v : support_h[m]) {
+      if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+    }
+  }
+
+  std::vector<double> mean_supp(h_dim, 0.0);
+  for (size_t m = 0u; m < m_cnt; ++m) {
+    for (size_t d = 0u; d < h_dim; ++d) mean_supp[d] += static_cast<double>(support_h[m][d]);
+  }
+  const double inv_m = 1.0 / static_cast<double>(m_cnt);
+  for (double& v : mean_supp) v *= inv_m;
+
+  auto center_norm = [&](const std::vector<float>& raw, std::vector<double>& out) {
+    out.resize(h_dim);
+    double norm2 = 0.0;
+    for (size_t d = 0u; d < h_dim; ++d) {
+      const double c = static_cast<double>(raw[d]) - mean_supp[d];
+      out[d] = c;
+      norm2 += c * c;
+    }
+    const double inv_n = 1.0 / (std::sqrt(norm2) + 1e-6);
+    for (double& v : out) v *= inv_n;
+  };
+
+  std::vector<std::vector<double>> h_supp(m_cnt);
+  for (size_t m = 0u; m < m_cnt; ++m) center_norm(support_h[m], h_supp[m]);
+  std::vector<double> h_tgt;
+  center_norm(target_h, h_tgt);
+
+  std::vector<double> mat(m_cnt * m_cnt, 0.0);
+  std::vector<double> rhs = target_matrix;
+  for (size_t i = 0u; i < m_cnt; ++i) {
+    for (size_t j = i; j < m_cnt; ++j) {
+      double dot = 0.0;
+      for (size_t d = 0u; d < h_dim; ++d) dot += h_supp[i][d] * h_supp[j][d];
+      mat[i * m_cnt + j] = dot;
+      mat[j * m_cnt + i] = dot;
+    }
+    mat[i * m_cnt + i] += mu;
+  }
+
+  for (size_t col = 0u; col < m_cnt; ++col) {
+    size_t piv = col;
+    double piv_abs = std::abs(mat[col * m_cnt + col]);
+    for (size_t row = col + 1u; row < m_cnt; ++row) {
+      const double cand = std::abs(mat[row * m_cnt + col]);
+      if (cand > piv_abs) {
+        piv_abs = cand;
+        piv = row;
+      }
+    }
+    if (!std::isfinite(piv_abs) || piv_abs < 1e-12) {
+      return std::vector<double>(num_classes, 0.0);
+    }
+    if (piv != col) {
+      for (size_t k = col; k < m_cnt; ++k) {
+        std::swap(mat[col * m_cnt + k], mat[piv * m_cnt + k]);
+      }
+      for (size_t c = 0u; c < num_classes; ++c) {
+        std::swap(rhs[col * num_classes + c], rhs[piv * num_classes + c]);
+      }
+    }
+    const double diag = mat[col * m_cnt + col];
+    for (size_t row = col + 1u; row < m_cnt; ++row) {
+      const double factor = mat[row * m_cnt + col] / diag;
+      mat[row * m_cnt + col] = 0.0;
+      for (size_t k = col + 1u; k < m_cnt; ++k) {
+        mat[row * m_cnt + k] -= factor * mat[col * m_cnt + k];
+      }
+      for (size_t c = 0u; c < num_classes; ++c) {
+        rhs[row * num_classes + c] -= factor * rhs[col * num_classes + c];
+      }
+    }
+  }
+  for (size_t row_rev = m_cnt; row_rev > 0u; --row_rev) {
+    const size_t row = row_rev - 1u;
+    const double diag = mat[row * m_cnt + row];
+    for (size_t c = 0u; c < num_classes; ++c) {
+      double sum = rhs[row * num_classes + c];
+      for (size_t k = row + 1u; k < m_cnt; ++k) {
+        sum -= mat[row * m_cnt + k] * rhs[k * num_classes + c];
+      }
+      const double val = sum / diag;
+      if (!std::isfinite(val)) return std::vector<double>(num_classes, 0.0);
+      rhs[row * num_classes + c] = val;
+    }
+  }
+
+  std::vector<double> scores(num_classes, 0.0);
+  for (size_t m = 0u; m < m_cnt; ++m) {
+    double km = 0.0;
+    for (size_t d = 0u; d < h_dim; ++d) km += h_tgt[d] * h_supp[m][d];
+    for (size_t c = 0u; c < num_classes; ++c) {
+      scores[c] += rhs[m * num_classes + c] * km;
+    }
+  }
+  scores = center_f64(std::move(scores));
+  for (double v : scores) {
+    if (!std::isfinite(v)) return std::vector<double>(num_classes, 0.0);
+  }
+  return scores;
+}
+
+[[nodiscard]] inline std::vector<double> solve_kernel_ridge_prototype(
+    const std::vector<std::vector<float>>& support_h,
+    const std::vector<size_t>& support_y,
+    const std::vector<float>& target_h,
+    size_t num_classes,
+    double mu = 0.25) {
+  if (num_classes == 0u || support_h.size() != support_y.size()) {
+    return std::vector<double>(num_classes, 0.0);
+  }
+  std::vector<double> y_onehot(support_h.size() * num_classes, 0.0);
+  for (size_t m = 0u; m < support_y.size(); ++m) {
+    if (support_y[m] >= num_classes) return std::vector<double>(num_classes, 0.0);
+    y_onehot[m * num_classes + support_y[m]] = 1.0;
+  }
+  return solve_kernel_ridge_targets(support_h, y_onehot, target_h, num_classes, mu);
+}
+
+// Center `mid_mean_hidden` (L14 on Gemma-4 / post-K L37 recurrent exit on Dory 2.0) by the
+// per-request task mean across ALL M support examples + target (M + 1 vectors), center `final_h`
+// across the support set, L2-normalize each block independently, then concatenate
+// `[L2_norm(h_mid - mean_mid_task) ; L2_norm(h_final - mean_final_supp)]` into [M][2*H] + [2*H].
+[[nodiscard]] inline bool build_concat_mid_final_ridge_features(
+    const std::vector<std::vector<float>>& support_mid,
+    const std::vector<float>& target_mid,
+    const std::vector<std::vector<float>>& support_final,
+    const std::vector<float>& target_final,
+    std::vector<std::vector<float>>& out_support,
+    std::vector<float>& out_target) {
+  out_support.clear();
+  out_target.clear();
+  const size_t m_cnt = support_mid.size();
+  if (m_cnt == 0u || support_final.size() != m_cnt || target_mid.empty() || target_final.empty()) {
+    return false;
+  }
+  const size_t d_mid = target_mid.size();
+  const size_t d_fin = target_final.size();
+  auto check_block = [&](const std::vector<std::vector<float>>& supp,
+                         const std::vector<float>& tgt, size_t dim) {
+    for (float v : tgt) {
+      if (!std::isfinite(v)) return false;
+    }
+    for (const auto& row : supp) {
+      if (row.size() != dim) return false;
+      for (float v : row) {
+        if (!std::isfinite(v)) return false;
+      }
+    }
+    return true;
+  };
+  if (!check_block(support_mid, target_mid, d_mid) ||
+      !check_block(support_final, target_final, d_fin)) {
+    return false;
+  }
+
+  auto compute_task_mean = [&](const std::vector<std::vector<float>>& supp,
+                               const std::vector<float>& tgt, size_t dim) {
+    std::vector<double> mean(dim, 0.0);
+    for (const auto& row : supp) {
+      for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(row[d]);
+    }
+    for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(tgt[d]);
+    const double inv_n = 1.0 / static_cast<double>(m_cnt + 1u);
+    for (double& v : mean) v *= inv_n;
+    return mean;
+  };
+  auto compute_supp_mean = [&](const std::vector<std::vector<float>>& supp, size_t dim) {
+    std::vector<double> mean(dim, 0.0);
+    for (const auto& row : supp) {
+      for (size_t d = 0u; d < dim; ++d) mean[d] += static_cast<double>(row[d]);
+    }
+    const double inv_m = 1.0 / static_cast<double>(m_cnt);
+    for (double& v : mean) v *= inv_m;
+    return mean;
+  };
+  const auto mean_mid = compute_task_mean(support_mid, target_mid, d_mid);
+  const auto mean_fin = compute_supp_mean(support_final, d_fin);
+
+  auto write_normed = [](const std::vector<float>& raw, const std::vector<double>& mean,
+                         float* dst) {
+    const size_t dim = raw.size();
+    double norm2 = 0.0;
+    for (size_t d = 0u; d < dim; ++d) {
+      const double c = static_cast<double>(raw[d]) - mean[d];
+      norm2 += c * c;
+    }
+    const double inv_n = 1.0 / (std::sqrt(norm2) + 1e-6);
+    for (size_t d = 0u; d < dim; ++d) {
+      dst[d] = static_cast<float>((static_cast<double>(raw[d]) - mean[d]) * inv_n);
+    }
+  };
+
+  const size_t total_d = d_mid + d_fin;
+  out_support.resize(m_cnt, std::vector<float>(total_d, 0.0f));
+  for (size_t m = 0u; m < m_cnt; ++m) {
+    write_normed(support_mid[m], mean_mid, out_support[m].data());
+    write_normed(support_final[m], mean_fin, out_support[m].data() + d_mid);
+  }
+  out_target.assign(total_d, 0.0f);
+  write_normed(target_mid, mean_mid, out_target.data());
+  write_normed(target_final, mean_fin, out_target.data() + d_mid);
+  return true;
+}
+
 }  // namespace kps::serve::nano_mm

@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -84,6 +85,66 @@ struct Config {
   bool loop_input_mixing = true;
   std::vector<std::string> layer_types;  // "linear_attention" | "full_attention" | "mlp"
 };
+
+// Soft-token embedding span for multimodal sequence forward / prefill.
+struct Dory2MediaSpan {
+  std::uint32_t soft_start{0};          // token index in the passed sequence [0..tokens.size())
+  std::uint32_t soft_len{0};            // number of consecutive soft tokens
+  const float* embeddings{nullptr};     // [soft_len * 3072] F32 row-major
+};
+
+// Optional hidden-state capture request for zero-token closed-form Ridge TTT:
+//   - capture_last_hidden: copies post-norm_f pre-lm_head hidden state h_51 ([3072], 12 KiB)
+//     at the final token of the forward call with zero extra forward pass.
+//   - capture_l37_mean: mean-pools post-K recurrent exit hidden state s_K (L37, [3072]) over
+//     [l37_pool_start, l37_pool_end) (or all tokens in the call when start >= end).
+struct DoryHiddenCaptureOptions {
+  bool capture_last_hidden = false;
+  bool capture_l37_mean = false;
+  std::size_t l37_pool_start = 0u;
+  std::size_t l37_pool_end = 0u;
+};
+
+// Loop & option-logit telemetry returned by Dory 2.0 forward_sequence_with_telemetry.
+#ifndef KPS_KEEL_DORY2_TELEMETRY_TYPE_DEFINED
+#define KPS_KEEL_DORY2_TELEMETRY_TYPE_DEFINED
+struct DoryTelemetryResult {
+  bool valid = false;
+  std::int32_t loops = 4;
+  double loop_delta_norm = 0.0;  // ||s_K - s_{K-1}||_2 / ||s_{K-1}||_2 at pos n-1
+  double cos_s3_s4 = 1.0;        // cos(s_{K-1}, s_K) at pos n-1
+  std::vector<std::int32_t> option_token_ids;
+  std::vector<float> z4_options;
+  bool has_z3_full = false;
+  std::vector<float> z3_full_options;
+  std::vector<float> h_final;          // [3072] post-norm_f h_51 (annul#307 return_hidden)
+  std::vector<float> last_hidden;      // [3072] post-norm_f h_51 when capture_last_hidden
+  std::vector<float> l37_mean_hidden;  // [3072] mean-pooled post-K L37 exit when capture_l37_mean
+};
+#endif
+
+#ifndef KPS_KEEL_DORY2_BATCH_TYPES_DEFINED
+#define KPS_KEEL_DORY2_BATCH_TYPES_DEFINED
+struct BatchTokenItem {
+  std::int32_t slot = 0;
+  std::int32_t token = 0;
+  std::span<const std::int32_t> option_token_ids{};
+  bool compute_z3_full = false;
+  bool return_hidden = false;
+};
+
+struct BatchPromptItem {
+  std::int32_t slot = 0;
+  std::span<const std::int32_t> tokens{};
+  std::span<const Dory2MediaSpan> media_spans{};
+  std::span<const std::int32_t> option_token_ids{};
+  bool compute_z3_full = false;
+  bool return_hidden = false;
+  bool capture_l37_mean = false;
+  std::size_t l37_pool_start = 0u;
+  std::size_t l37_pool_end = 0u;
+};
+#endif
 
 // GDP derived dimensions. group_size = value heads sharing one key head.
 [[nodiscard]] inline int32_t gdp_group_size(const Config& c) noexcept {

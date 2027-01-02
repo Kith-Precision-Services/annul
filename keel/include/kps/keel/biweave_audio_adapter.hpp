@@ -16,8 +16,11 @@
 
 #pragma once
 
+#include "kps/keel/biweave_gpu_engine.hpp"
 #include "kps/keel/biweave_qwen3_audio_engine.hpp"
 #include "kps/keel/biweave_vision_adapter.hpp"
+
+#include <memory>
 
 #include <algorithm>
 #include <cmath>
@@ -199,12 +202,36 @@ class BiweaveAudioPipeline {
   [[nodiscard]] int32_t expected_tokens_for_pcm(size_t n_samples) const noexcept {
     return trunk_.cfg.output_tokens_for_pcm_samples(n_samples);
   }
+  [[nodiscard]] bool gpu_active() const noexcept {
+    return gpu_state_ != nullptr && gpu_state_->trunk.gpu_active() && gpu_state_->proj.gpu_active();
+  }
+  [[nodiscard]] const char* active_backend_name() const noexcept {
+    return gpu_active() ? gpu_state_->trunk.active_backend_name() : "cpu";
+  }
+  [[nodiscard]] uint64_t trunk_graph_hits() const noexcept {
+    return gpu_state_ ? gpu_state_->trunk.graph_hits() : 0u;
+  }
+  [[nodiscard]] uint64_t trunk_graph_captures() const noexcept {
+    return gpu_state_ ? gpu_state_->trunk.graph_captures() : 0u;
+  }
+  [[nodiscard]] uint64_t projector_graph_hits() const noexcept {
+    return gpu_state_ ? gpu_state_->proj.graph_hits() : 0u;
+  }
+  [[nodiscard]] uint64_t projector_graph_captures() const noexcept {
+    return gpu_state_ ? gpu_state_->proj.graph_captures() : 0u;
+  }
 
   bool load(
       const std::filesystem::path& trunk_path,
       const std::filesystem::path& projector_path,
       const BiweaveQwen3AudioConfig& cfg,
-      std::string& err) {
+      std::string& err,
+      const biweave_gpu::BiweaveGpuOptions& gpu_opts = []() {
+        biweave_gpu::BiweaveGpuOptions o{};
+        o.backend = biweave_gpu::BiweaveGpuBackend::Auto;
+        o.require_gpu = false;
+        return o;
+      }()) {
     BiweaveQwen3AudioCpuModel next_trunk;
     if (!load_biweave_qwen3_audio_cpu_model(trunk_path, next_trunk, err, cfg)) return false;
 
@@ -213,8 +240,35 @@ class BiweaveAudioPipeline {
             projector_path, next_proj, cfg.d_model, cfg.text_hidden_size, cfg.adapter_norm_eps, err)) {
       return false;
     }
+
+    std::shared_ptr<GpuState> next_gpu;
+    if (gpu_opts.backend != biweave_gpu::BiweaveGpuBackend::Cpu &&
+        (biweave_gpu::has_compiled_biweave_gpu_backend() || gpu_opts.require_gpu)) {
+      auto cand = std::make_shared<GpuState>();
+      std::string g_err;
+      const bool apply_rms = true;
+      std::span<const float> gamma_sp =
+          (next_proj.norm_mode == biweave_vision::BiweaveAdapterNormMode::LearnedGammaRmsNorm)
+              ? std::span<const float>(next_proj.norm_gamma)
+              : std::span<const float>{};
+      if (cand->trunk.load(trunk_path, next_trunk.cfg, gpu_opts, g_err) &&
+          cand->trunk.gpu_active() &&
+          cand->proj.load_weights(next_proj.in_dim, next_proj.out_dim,
+                                  next_proj.fc1_w, next_proj.fc1_b,
+                                  next_proj.fc2_w, next_proj.fc2_b,
+                                  gamma_sp, apply_rms, next_proj.norm_eps,
+                                  gpu_opts, g_err) &&
+          cand->proj.gpu_active()) {
+        next_gpu = std::move(cand);
+      } else if (gpu_opts.require_gpu) {
+        err = "BiweaveAudioPipeline GPU attach failed closed: " + g_err;
+        return false;
+      }
+    }
+
     trunk_ = std::move(next_trunk);
     proj_ = std::move(next_proj);
+    gpu_state_ = std::move(next_gpu);
     trunk_loaded_ = true;
     return true;
   }
@@ -232,6 +286,12 @@ class BiweaveAudioPipeline {
     out_embeds_f32.clear();
     out_num_tokens = 0;
     if (pcm_16khz.empty()) return true;
+
+    if (gpu_active()) {
+      return gpu_state_->trunk.encode_pcm_16khz_and_project(
+          pcm_16khz, gpu_state_->proj, out_embeds_f32, out_num_tokens, err, num_threads);
+    }
+
     const auto mel = compute_whisper_log_mel_128(pcm_16khz, trunk_.cfg);
     if (mel.num_frames <= 0) {
       err = "BiweaveAudioPipeline: PCM produced zero mel frames";
@@ -281,8 +341,13 @@ class BiweaveAudioPipeline {
   }
 
  private:
+  struct GpuState {
+    biweave_gpu::BiweaveGpuAudioExtractor trunk{};
+    biweave_gpu::BiweaveGpuProjector proj{};
+  };
   BiweaveQwen3AudioCpuModel trunk_{};
   BiweaveAudioProjector proj_{};
+  std::shared_ptr<GpuState> gpu_state_{};
   bool trunk_loaded_ = false;
 };
 
